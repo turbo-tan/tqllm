@@ -6,6 +6,9 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ## Unreleased
 
 ### Added
+- Qwen4.0 preparation: a dense Qwen4 graph built on the Flash-Next block (hyper-connection mixer, gated attention with
+  QSA, GDN) with a dense SwiGLU feed-forward, and per-layer embeddings shared with Flash-Next. Ready for the Qwen4 27B
+  weights when they are published; Flash-Next output is unchanged.
 - Flash-Next runtime directional ablation (`tqserve --ablate FILE`): per block, user-supplied unit directions are
   projected out of the attention / GDN output, the FFN output and the hyper-connection streams, with per-block weights
   read from a TQAB file (versions 1-3, up to four stream directions per block). `TQLLM_DEBUG=resdump:FILE` writes the
