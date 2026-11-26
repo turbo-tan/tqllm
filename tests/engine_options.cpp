@@ -38,6 +38,8 @@ int main() {
     expect(o.dense_cache_mb == 0, "--dense-cache-mb 0 turns the cache off");
     expect(parse({"--prefill-borrow", "auto"}).prefill_borrow == "auto" && parse({"--prefill-borrow", "12"}).prefill_borrow == "12", "--prefill-borrow all|auto|N");
     expect(throws({"--prefill-borrow", "some"}), "bad borrow value rejected");
+    expect(d.ablate.empty() && parse({"--ablate", "dirs.tqab"}).ablate == "dirs.tqab" && throws({"--ablate", ""}) && throws({"--ablate"}),
+           "--ablate FILE (Flash-Next directional ablation; absent: off)");
     expect(parse({"--kv", "q8"}).kv_format() == "q8/q8" && parse({"-ctk", "q8_0", "-ctv", "q8_0"}).kv_format() == "q8/q8",
            "--kv q8 and -ctk/-ctv q8_0: the rotated int8 cache on K and V (QSA rows; issue #60)");
     {   // --split layer over N ranks: --tp-world in any order with --tp-rank (alone: two ranks); --split-at takes a list

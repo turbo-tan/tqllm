@@ -55,6 +55,7 @@ struct EngineOptions {
     std::vector<std::string> plugins;          // --plugin PATH (repeatable): weight-format plugins, CUDA builds (docs/guides/plugins.md)
     std::vector<std::string> inexact_patches;  // set by the plugin loader: applied patches not byte-identical to the built-in
     std::string hot_map;       // --hot-map FILE: MiniMax routing counts; the busiest experts are preloaded, the rest stay on disk
+    std::string ablate;        // --ablate FILE: Flash-Next directional ablation from a TQAB file (docs/reference/options.md); empty: off
     bool native_mtp = false;   // --mtp: draft with the model's own MTP (nextn) head, no -md (text-only, greedy, --np 1; depth 4 by default)
     // runtime LoRA adapters (llama.cpp names): --lora FILE / --lora-scaled FILE S (repeatable; ids 0, 1, ... in order),
     // --lora-scale S (the scale of --lora adapters, 1), --lora-init-without-apply (every adapter starts at scale 0). A
