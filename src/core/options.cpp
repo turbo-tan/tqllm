@@ -157,6 +157,10 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
     else if (a == "--tp-port") o.tp_port = std::stoi(value());
     else if (a == "--plugin") o.plugins.push_back(value());
     else if (a == "--hot-map") o.hot_map = value();
+    else if (a == "--ablate") {
+        o.ablate = value();
+        if (o.ablate.empty()) throw std::invalid_argument("--ablate needs a TQAB file");
+    }
     else if (a == "--draft-vocab") o.draft_vocab = value();
     else if (a == "--lora") o.lora.push_back(value()), o.lora_scaled.push_back(std::nanf(""));
     else if (a == "--lora-scaled") {
@@ -204,6 +208,7 @@ const char * engine_options_usage() {
            "          [-md DRAFTER.gguf] [--draft-vocab FILE] [--draft-window N] [--draft-retrieve C] [--no-tree] [--lookup L [--lookup-first K]] [-ub N] [-ncmoe N (first N layers\' MoE experts in host memory)] [--moe-host-mb M|auto [--moe-profile FILE] (least-routed experts in host memory) [--moe-cache-mb C|auto (VRAM cache of recently used host experts, default auto)]]\n"
            "          Flash-Next prefill: [--prefill-chunk N (16384)] [--prefill-sub N (2048)] [--prefill-stage N (192)] [--prefill-reserve-mb N (1000)]\n"
            "          [--prefill-arena-mb N (3800)] [--dense-cache-mb N (600)] [--prefill-borrow auto|all|N (auto)]\n"
+           "          Flash-Next: [--ablate FILE (directional ablation from a TQAB file; docs/reference/options.md)]\n"
            "          [-fit on|off (on)] [-fitt MiB free after loading (768; 256 under WSL)] [-fitc smallest context the fit may set (4096)] [--mtp (draft with the model's own MTP head; text-only, greedy or sampled, --np 1) (not with -md)] [-fitl on|off (on: pick KV / context / prefill buffers to fit and announce them; off: refuse instead)] [--gemm-rows N (prefill FP16 weight blocks of N rows; 0 whole matrices)]\n"
            "          [--slot-reserve MiB free per parallel slot (128)] [--graph-cache captured CUDA graphs kept (256)] [--graph-keep-mb MiB: a graph miss also evicts while less is free (384)]\n";
 }

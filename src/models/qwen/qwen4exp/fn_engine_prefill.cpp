@@ -653,6 +653,10 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
     const bool hold_first = host_res;
     const bool late_first = split_first_token_late(run.head_only, hold_first);
     auto first_token = [&](const float * row) {
+        if (const char * dp = tqllm::debug_cstr("resdump"); dp && *dp && head) {  // debug: the first token's logits beside the residual dump (fn_step.cpp)
+            const auto lg = checkpoint.head_logits_device(row, 1);
+            if (FILE * f = std::fopen((std::string(dp) + ".logits").c_str(), "wb")) { std::fwrite(lg.data(), 4, lg.size(), f); std::fclose(f); }
+        }
         std::vector<int> t = head ? pick(row, 1) : std::vector<int>(1);
         if (late_first) { if (head) S().out_.push_back(t[0]); return; }  // sent after every rank's refill, below
         if (run.head_only) {
