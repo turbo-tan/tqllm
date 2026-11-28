@@ -89,6 +89,12 @@ class FlashNextEngine final : public tqllm::Engine {
         std::vector<std::unique_ptr<Device<float>>> alt_state_, alt_conv_, alt_ple_;
         void swap_alt() { std::swap(seq_, alt_seq_); std::swap(snap_, alt_snap_); snap_state_.swap(alt_state_); snap_conv_.swap(alt_conv_); snap_ple_.swap(alt_ple_); }
         void drop_alt() { alt_seq_.clear(); alt_snap_ = 0; alt_state_.clear(); alt_conv_.clear(); alt_ple_.clear(); }
+        // turn chunks: the state at the last chunk-grid boundary inside the kept message (turn_grid_kept_at), so the same
+        // message with more text in it resumes there instead of reading afresh; valid while the K/V below it is unchanged
+        std::vector<int> grid_seq_; int grid_snap_ = 0;
+        std::vector<std::unique_ptr<Device<float>>> grid_state_, grid_conv_, grid_ple_;
+        void swap_grid() { std::swap(seq_, grid_seq_); std::swap(snap_, grid_snap_); snap_state_.swap(grid_state_); snap_conv_.swap(grid_conv_); snap_ple_.swap(grid_ple_); }
+        void drop_grid() { grid_seq_.clear(); grid_snap_ = 0; grid_state_.clear(); grid_conv_.clear(); grid_ple_.clear(); }
         uint64_t conv_ = 0;  // the conversation this slot's kept state belongs to (0: none)
     };
     // prompts that are not chat prompts keep their state kTail before the end. Such a reused prompt is not byte-identical
@@ -104,6 +110,7 @@ class FlashNextEngine final : public tqllm::Engine {
         return s.model_ ? std::max(reusable_from(s.seq_, s.live_, s.snap_, prompt), reusable_prefix(s.alt_seq_, s.alt_snap_, prompt)) : 0;
     }
     void take_snapshot(SlotState & s);   // copy the recurrent and PLE state at the current position
+    void take_grid_snapshot(SlotState & s);  // the same into the grid state (turn_grid_kept_at)
     // --prompt-cache: the kept sequence's K/V capacity grown to `rows` with its state (kept_sequence_rows); false when the
     // memory does not hold it (the state may be partly grown then: the caller drops it)
     bool grow_kept(DecodeModel & m, size_t rows);
@@ -174,7 +181,7 @@ public:
         auto & sl = slots_[size_t(s)];
         sl.done_ = true; sl.serving_ = false; ep_note_state();
         try { if (sl.model_) { cudaDeviceSynchronize(); cudaGetLastError(); sl.model_.reset(); } } catch (...) {}
-        sl.snap_ = sl.live_ = 0; sl.drop_alt();
+        sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid();
     }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
         const auto lk = ep_lock();

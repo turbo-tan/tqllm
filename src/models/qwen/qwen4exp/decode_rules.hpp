@@ -382,6 +382,21 @@ inline int turn_kept_at(const std::vector<int> & starts, int from) { return !sta
 // 24-token follow-ups 2.5 s layer-major). kTurnShort is the layer-major floor (kLayerMajorChunkMin); kTurnStep is the
 // decode-size block a reused part already used (reused_read_rows: one step of every row did not fit at 128K).
 constexpr int kTurnShort = 256, kTurnStep = 8;
+// The second state a turn prompt keeps: the last chunk-grid boundary inside the message that holds position upto - 1
+// (upto: the kept message start, or the prompt's end), past `from`. A longer version of that message (more text pasted
+// into the same message, a document sent again with more of it) resumes there and reads the chunks a cold read reads,
+// since the grid counts from the message's own start. 0 when the message has no inner boundary.
+inline int turn_grid_kept_at(const std::vector<int> & starts, int from, int upto, int grid) {
+    if (grid <= 0 || upto <= 1) return 0;
+    const auto next = std::upper_bound(starts.begin(), starts.end(), upto - 1);
+    const int seg = next == starts.begin() ? 0 : *(next - 1);
+    const int g = seg + (upto - 1 - seg) / grid * grid;
+    return g > seg && g > from ? g : 0;
+}
+// --split layer, one sequence: the turn-chunk grid. A constant of the server like the plan's grid (a turn's chunks must
+// not depend on its length), sized for the two-rank pipeline (8K chunks pipeline better over two cards than the 16K plan grid). 2x RTX 3090,
+// ISTA IQ3_S, 32K: first token 8.4 s in 8K chunks, 8.9 s in the 16K plan grid.
+constexpr int kSplitTurnGrid = 8192;
 // the end of the piece of a turn prompt that begins at t (a whole chunk, or a kTurnStep step of a short chunk)
 inline int turn_piece_end(const std::vector<int> & starts, int t, int prompt, int chunk) {
     const int e = turn_chunk_end(starts, t, prompt, chunk);

@@ -697,6 +697,26 @@ int main() {
         }
         check(turn_min_chunk(5) == 256 && turn_min_chunk(300) == 512 && turn_min_chunk(2047) == 2048 && turn_min_chunk(9000) == 2048,
               "a short new part plans its own rows (256-token steps), from 2048 the usual floor");
+        {   // one long message, then the same message with more text pasted in: the second kept state (turn_grid_kept_at)
+            const int G = 8192, gen = 31738;  // a 31.7K-token message, its generation prompt at 31738
+            const std::vector<int> s1 = {gen};
+            check(turn_grid_kept_at(s1, 0, gen, G) == 24576, "kept at the message's last grid boundary before the generation prompt");
+            check(turn_grid_kept_at(s1, 24576, gen, G) == 0 && turn_grid_kept_at({}, 0, 5000, G) == 0 && turn_grid_kept_at({}, 0, 8192, G) == 0,
+                  "nothing past the resume point, nothing in a message without an inner boundary");
+            check(turn_grid_kept_at({1500, 3000}, 0, 3000, 1024) == 2524 && turn_grid_kept_at({1500, 3000}, 0, 2524, 1024) == 0,
+                  "boundaries count from the message's own start");
+            auto chunks = [](const std::vector<int> & s, int from, int P, int ch) {
+                std::vector<int> e; for (int b = from; b < P; b = e.back()) e.push_back(turn_chunk_end(s, b, P, ch)); return e; };
+            bool same = true;
+            for (int longer : {gen + 1, gen + 5000, 67598, 120000}) {  // the longer message's generation prompt
+                const std::vector<int> s2 = {longer};
+                const auto cold = chunks(s2, 0, longer + 3, G), resumed = chunks(s2, 24576, longer + 3, G);
+                same = same && std::find(cold.begin(), cold.end(), 24576) != cold.end()
+                       && std::vector<int>(std::find(cold.begin(), cold.end(), 24576) + 1, cold.end()) == resumed;
+            }
+            check(same, "a longer version of the message: its cold read ends a chunk at the kept boundary and continues as the resumed read");
+            check(kSplitTurnGrid == 8192, "--split layer: the turn grid is a constant of the server");
+        }
     }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

@@ -48,6 +48,17 @@ void FlashNextEngine::arena_resize(size_t bytes) {
     ck(cudaMalloc(&f_.arena.base, bytes)); f_.arena.size = bytes; f_.arena.used = 0;
 }
 
+void FlashNextEngine::take_grid_snapshot(SlotState & s) {
+    auto & m = *s.model_; const size_t L = m.rec.size();
+    s.grid_state_.resize(L); s.grid_conv_.resize(L); s.grid_ple_.resize(L);
+    auto copy = [](std::unique_ptr<Device<float>> & dst, const std::unique_ptr<Device<float>> & src) {
+        if (!src) { dst.reset(); return; }
+        if (!dst || dst->count != src->count) { PersistentAlloc keep; dst.reset(); dst = std::make_unique<Device<float>>(src->count); }
+        ck(cudaMemcpyAsync(dst->p, src->p, src->count * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
+    };
+    for (size_t l = 0; l < L; ++l) { copy(s.grid_state_[l], m.rec[l].state); copy(s.grid_conv_[l], m.rec[l].history); copy(s.grid_ple_[l], m.ple_past[l]); }
+}
+
 void FlashNextEngine::take_snapshot(SlotState & s) {
     auto & m = *s.model_; const size_t L = m.rec.size();
     if (s.stash_) {  // prefill_ahead: the restored snapshot stays as alt_ (fresh buffers below)
@@ -182,6 +193,8 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
     int P0 = !caching() ? 0 : chat ? (S().model_ ? reusable_prefix(S().seq_, S().snap_, prompt) : 0) : reuse(S(), prompt);  // prompt positions [0, P0) come from this slot's last request
     // the state before an idle prefill (prefill_ahead): the client sent the answer back otherwise than expected
     if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().alt_seq_, S().alt_snap_, prompt))) S().swap_alt();
+    // the same message with more text in it: the state kept at its last grid boundary (turn_grid_kept_at)
+    if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().grid_seq_, S().grid_snap_, prompt))) { S().swap_grid(); S().drop_grid(); }
     if (!S().stash_) S().drop_alt();
     // a kept sequence has the capacity of the request that built it (cached_sequence_rows / multi_sequence_rows): a request
     // it does not hold grows it (kept_sequence_rows); only when the memory cannot hold that is the prompt read afresh
@@ -195,6 +208,7 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
                           : P0 ? size_t(S().model_->kv_capacity)
                           : caching() ? cached_sequence_rows(prompt.size(), count, size_t(slot_context())) : prompt.size() + count + 16;
     const bool live = !chat && P0 && P0 == S().live_;  // the last reply's own state: no restore
+    if (P0 < S().grid_snap_) S().drop_grid();  // the K/V below the grid state is read again
     S().snap_ = S().live_ = 0;  // set again once this prefill has completed
     if (!P0) { S().model_.reset(); if (caching()) S().conv_ = ++conv_clock_; }  // a new conversation in this slot
     S().prompt_res_.reset();
@@ -320,6 +334,7 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
     const bool snap_at_start = live && !snap;
     if (snap_at_start) take_snapshot(S());  // a short next message: the same prompt again restores here
     int grid = 0;  // turn: the chunk grid inside a message (a constant of the server, set with the plan)
+    int gsnap = 0;  // turn: the second state to keep, at the kept message's last grid boundary (0: none)
     auto chunk_end = [&](int b, int ch) {
         if (turn) return turn_piece_end(starts, b, P, grid > 0 ? std::min(grid, ch) : ch);
         const int e = std::min(P, b + ch); return snap > b && snap < e ? snap : e; };
@@ -420,6 +435,8 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
             const auto whole = tqllm::prefill_choice(sh_whole, tune_for, whole_T, fixed_room, mtp_bank, 0, grid0, block0);
             plan_cap = seq_cap; plan_T = T; tu = tu_now;
             grid = whole.chunk; block = whole.block;
+            // --split layer, one sequence: the split pipeline's own constant grid (kSplitTurnGrid)
+            if (f_.cp->run.split && f_.cp->run.head_only && !f_.cp->run.tune.chunk_set) grid = kSplitTurnGrid;  // the same on every rank
             // the plan's chunk below the grid only matters for a message longer than that chunk
             bool cut = false;
             for (int b = P0, e; b < P && !cut; b = e) { e = turn_chunk_end(starts, b, P, grid); cut = e - b > chunk; }
@@ -428,9 +445,11 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
                 std::fprintf(stderr, "tqllm: turn chunks: grid %d, selection block %d (this prompt: %d of %d tokens, %zu message starts, chunk %d)%s\n", grid, block, T, P, starts.size(), chunk,
                              cut ? ": a message is longer than the plan's chunk, this read can differ from a cold one" : "");
             told_grid = grid; told_block = block;
+            if (!cut && !S().stash_) gsnap = turn_grid_kept_at(starts, P0, snap ? snap : P, grid);
             chunk = std::min(chunk, grid);
         }
         if (f_.cp->run.split) { int cb[2] = {chunk, block}; DecodeModel::split_agree(*f_.cp->run.split, cb, 2); chunk = cb[0]; block = cb[1]; }
+        if (f_.cp->run.split) DecodeModel::split_min(*f_.cp->run.split, &gsnap);  // every rank keeps the grid state, or none
         tu = tune_for(chunk, block); arena_req = tu.arena_bytes;
         tqllm::PrefillPlan plan;
         {   // a multi-chunk prompt clears the MTP bank before its trunk, so its room comes back to the plan
@@ -612,6 +631,7 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
         if (host_res && head && !kv_inline) ck(cudaMemcpyAsync(f_.res_host + size_t(b) * W, S().model_->res_keep->p, size_t(e - b) * W * sizeof(float), cudaMemcpyDeviceToHost, nullptr));
         if (host_res) mem_note("chunk done");
         else if (head && !kv_inline) { catch_up(b, e, S().model_->res_keep->p); lap(mtp_ms, tl); }
+        if (gsnap && e == gsnap) take_grid_snapshot(S());
         if (e == snap) take_snapshot(S());
         tqllm::prefill_completed(nullptr, uint32_t(e), uint32_t(P));
     };
@@ -737,6 +757,7 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
     if (g_arena && tqllm::debug_cstr("arena")) std::fprintf(stderr, "tqllm: prefill %d tokens, arena high %.0f MB of %.0f\n", P, g_arena->high / 1048576.0, g_arena->size / 1048576.0);
     S().done_ = int(S().out_.size()) >= S().generate_ || is_eos(S().out_.back());
     if (caching()) { S().seq_ = ids; S().snap_ = snap ? snap : keep_snap; if (snap || snap_at_start) S().snap_rows_ = step_rows; }
+    if (caching() && gsnap) { S().grid_seq_ = ids; S().grid_snap_ = gsnap; }
     (void) c;
 }
 
@@ -757,7 +778,7 @@ bool FlashNextEngine::prefill_ahead(int s, const std::vector<uint32_t> & prefix)
     catch (const std::exception & e) {
         std::fprintf(stderr, "tqllm: idle prefill of the returned answer failed: %s\n", e.what());
         abort_prefill();
-        sl.stash_ = false; sl.done_ = true; sl.serving_ = false; sl.model_.reset(); sl.snap_ = sl.live_ = 0; sl.drop_alt();
+        sl.stash_ = false; sl.done_ = true; sl.serving_ = false; sl.model_.reset(); sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid();
         first_token_hook_ = std::move(hook); ep_note_state(); return false;
     }
     first_token_hook_ = std::move(hook);
