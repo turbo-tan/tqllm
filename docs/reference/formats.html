@@ -167,7 +167,7 @@ td.n { font-family: var(--mono); }
       <thead><tr><th>Family</th><th>Types</th><th>Where it comes from</th></tr></thead>
       <tbody>
         <tr><td><b>GGUF K-quants and IQ</b></td><td>Q4_K ... Q8_0, IQ1_S ... IQ4_XS</td><td>Standard llama.cpp GGUF files (IQ grids from llama.cpp, MIT)</td></tr>
-        <tr><td><b>GSQ-RCO</b></td><td>IQ3_S experts, Q2 dialect (type 302)</td><td>ISTA-DASLab GSQ GGUFs, e.g. Qwen3.8-Flash-Next</td></tr>
+        <tr><td><b>GSQ-RCO</b></td><td>IQ3_S and Q2_0 experts (Q2 dialect, type 302); Q5_0 shared-expert projections (loaded exactly as INT8)</td><td>ISTA-DASLab GSQ GGUFs, e.g. Qwen3.8-Flash-Next IQ3_S and Q2_0</td></tr>
         <tr><td><b>EXL3 trellis</b></td><td>X3 (type 320)</td><td>Hugging Face EXL3 folders served in place, e.g. MiniMax-M3.1-Flash</td></tr>
         <tr><td><b>Float</b></td><td>MXFP8, BF16, F16, F32</td><td>Safetensors folders and GGUF</td></tr>
       </tbody>

@@ -1,0 +1,45 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Greedy token: stage 0 reduces `span` logits per workgroup to (max, first index); stage 1 (one workgroup) reduces the
+// partials and writes the winning id. Ties go to the lower index, as a host argmax does.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer L { float logits[]; };
+layout(std430, binding = 1) buffer PV { float partial_v[]; };
+layout(std430, binding = 2) buffer PI { uint partial_i[]; };
+layout(std430, binding = 3) writeonly buffer R { uint result; } res;
+layout(push_constant) uniform Push { uint n, span, stage; } p;
+shared float sv[256];
+shared uint si[256];
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    float best = -1.0 / 0.0;
+    uint idx = 0xffffffffu;
+    if (p.stage == 0u) {
+        const uint begin = gl_WorkGroupID.x * p.span, end = min(begin + p.span, p.n);
+        for (uint i = begin + t; i < end; i += 256u) {
+            const float v = logits[i];
+            if (v > best) { best = v; idx = i; }
+        }
+    } else {
+        for (uint i = t; i < p.n; i += 256u) {
+            const float v = partial_v[i];
+            const uint k = partial_i[i];
+            if (v > best || (v == best && k < idx)) { best = v; idx = k; }
+        }
+    }
+    sv[t] = best; si[t] = idx;
+    barrier();
+    for (uint w = 128u; w > 0u; w >>= 1) {
+        if (t < w) {
+            const float v = sv[t + w];
+            const uint k = si[t + w];
+            if (v > sv[t] || (v == sv[t] && k < si[t])) { sv[t] = v; si[t] = k; }
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        if (p.stage == 0u) { partial_v[gl_WorkGroupID.x] = sv[0]; partial_i[gl_WorkGroupID.x] = si[0]; }
+        else res.result = si[0];
+    }
+}

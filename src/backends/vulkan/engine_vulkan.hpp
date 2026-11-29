@@ -1,0 +1,26 @@
+#pragma once
+// The Vulkan engine (engine_vulkan.cpp): dense Qwen3.5 GGUF (Gated DeltaNet + gated attention) with GGUF Q4_K / Q5_K /
+// Q6_K / Q8_0 weights read as stored, FP32 activations, FP16 K/V cache. One token per step; greedy head on the GPU.
+#include "../../engine/engine.hpp"
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace tqllm {
+// the GGUF is a model this engine serves (dense qwen35, no MTP layers); `why` names what it is not
+bool vulkan_qwen35_supported(const std::filesystem::path & model, std::string * why = nullptr);
+// the logits of the last sampling step of a Vulkan engine (host copy; tools and gates only)
+std::vector<float> vulkan_last_logits(Engine & engine);
+// GPU time per kernel of one decode step at position `pos` (the first 255 dispatches, serialised), as a table
+std::string vulkan_profile(Engine & engine, uint32_t token, uint32_t pos);
+// GPU time per kernel of one prefill pass over the first tokens (up to one chunk) from position 0, serialised
+std::string vulkan_profile_prefill(Engine & engine, const std::vector<uint32_t> & tokens);
+// MoE engine: seconds spent so far in GPU segments (submit to fence) and in the CPU experts (routing included)
+std::pair<double, double> vulkan_moe_seconds(Engine & engine);
+// share of routed expert selections so far that ran on the card (hot experts)
+double vulkan_moe_hit_rate(Engine & engine);
+std::unique_ptr<Engine> make_vulkan_qwen35_engine(const std::string & weights, const std::string & tokenizer, uint32_t context,
+                                                  int slots, const EngineOptions & options);
+}  // namespace tqllm

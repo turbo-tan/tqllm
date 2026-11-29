@@ -24,6 +24,9 @@ class DecodeGraphs {
     struct Slot { cudaGraphExec_t exec = nullptr; cudaEvent_t done = nullptr; };
     GraphWarmup warm_;
     std::map<Key, std::vector<Slot>> pools_;
+    // execs of released owners by shape (kind, rows, nodes), at most kExecsPerShape each: a new owner's first capture of a
+    // shape updates one in place instead of instantiating (a new conversation's warm-up paid ~13 ms of instantiations)
+    std::map<std::tuple<int, int, size_t>, std::vector<Slot>> spare_;
     size_t launched_ = 0, instantiated_ = 0;
     static void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(std::string("decode graphs: ") + cudaGetErrorString(e)); }
 public:
@@ -37,7 +40,11 @@ public:
         auto & pool = pools_[Key{owner, kind, n, nodes}];
         Slot * slot = nullptr;
         for (auto & g : pool) if (cudaEventQuery(g.done) == cudaSuccess) { slot = &g; break; }
-        if (!slot && pool.size() < kExecsPerShape) { pool.push_back({}); slot = &pool.back(); ck(cudaEventCreateWithFlags(&slot->done, cudaEventDisableTiming)); }
+        if (!slot && pool.size() < kExecsPerShape) {
+            auto sp = spare_.find({kind, n, nodes});
+            if (sp != spare_.end() && !sp->second.empty()) { pool.push_back(sp->second.back()); sp->second.pop_back(); slot = &pool.back(); }
+            else { pool.push_back({}); slot = &pool.back(); ck(cudaEventCreateWithFlags(&slot->done, cudaEventDisableTiming)); }
+        }
         if (!slot) { slot = &pool.front(); ck(cudaEventSynchronize(slot->done)); }
         if (slot->exec) {
             cudaGraphExecUpdateResultInfo info;
@@ -52,18 +59,23 @@ public:
         ck(cudaGraphLaunch(slot->exec, stream));
         ck(cudaEventRecord(slot->done, stream));
     }
-    // a finished model: its warm-up counts and execs go (a launch still queued finishes first)
+    // a finished model: its warm-up counts go, its execs become spares of their shape up to kExecsPerShape (the rest are
+    // destroyed; a launch still queued finishes first). The spares are bounded by the shapes, not by the owners (G2).
     void release(uint64_t owner) {
         warm_.forget(owner);
         for (auto it = pools_.lower_bound(Key{owner, -(1 << 30), -(1 << 30), 0}); it != pools_.end() && it->first.owner == owner;) {
+            auto & spares = spare_[{it->first.kind, it->first.n, it->first.nodes}];
             for (auto & g : it->second) {
-                if (g.done) { cudaEventSynchronize(g.done); cudaEventDestroy(g.done); }
+                if (g.done) cudaEventSynchronize(g.done);
+                if (g.exec && g.done && spares.size() < kExecsPerShape) { spares.push_back(g); continue; }
+                if (g.done) cudaEventDestroy(g.done);
                 if (g.exec) cudaGraphExecDestroy(g.exec);
             }
             it = pools_.erase(it);
         }
     }
     size_t execs() const { size_t k = 0; for (const auto & [key, pool] : pools_) for (const auto & g : pool) k += g.exec != nullptr; return k; }
+    size_t spare_execs() const { size_t k = 0; for (const auto & [key, v] : spare_) k += v.size(); return k; }
     size_t warm_entries() const { return warm_.size(); }
     size_t instantiated() const { return instantiated_; }
 };

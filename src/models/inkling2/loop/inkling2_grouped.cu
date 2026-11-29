@@ -98,7 +98,7 @@ __global__ void tile_off_k(const int * counts, int E, int * tile_off) {
 }
 
 // decode rows r0 .. r0 + 63, columns k0 .. k0 + 63 of expert e to BF16 in s[64][LDS]: thread = (row, 16 columns).
-// FMT 1 MXFP8 rows, FMT 2 NVF4 planes (see ExpertMat)
+// FMT 1 MXFP8 rows, FMT 2 NVF4 planes, FMT 6 Q8 rows (see ExpertMat)
 template <int FMT>
 __device__ __forceinline__ void decode_tile(const ExpertMat & m, int e, int cols, int r0, int k0, __nv_bfloat16 (*s)[LDS]) {
     const int r = threadIdx.x / 4, q = threadIdx.x % 4, c0 = k0 + q * 16;
@@ -113,6 +113,16 @@ __device__ __forceinline__ void decode_tile(const ExpertMat & m, int e, int cols
             const float2 a = e2m1x2(cw.x >> (8 * j)), b = e2m1x2(cw.y >> (8 * j));
             v[2 * j] = (a.x * sc) * g; v[2 * j + 1] = (a.y * sc) * g;
             v[8 + 2 * j] = (b.x * sc) * g; v[8 + 2 * j + 1] = (b.y * sc) * g;
+        }
+    } else if constexpr (FMT == 6) {  // Q8 rows: int8 x FP16 per 32 (the one rounding: the product to BF16)
+        const uint8_t * row = (m.wp ? m.wp[e] : m.w + size_t(e) * m.stride) + size_t(r0 + r) * (cols + cols / 16);
+        const float sc = __half2float(__ldg(reinterpret_cast<const __half *>(row + cols) + c0 / 32));
+        const uint32_t * cp = reinterpret_cast<const uint32_t *>(row + c0);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t c = __ldg(cp + j);
+#pragma unroll
+            for (int b = 0; b < 4; ++b) v[j * 4 + b] = float(int8_t(uint8_t(c >> (8 * b)))) * sc;
         }
     } else {
         const uint8_t * row = (m.wp ? m.wp[e] : m.w + size_t(e) * m.stride) + size_t(r0 + r) * (cols + cols / 32);
@@ -561,6 +571,7 @@ void grouped_gate_up(const ExpertMat & g, const ExpertMat & u, int rows, int col
     if (A <= 0) return;
     if (g.fmt == 2) launch<2, true>(g, u, rows, cols, x, A, E, topk, order, counts, offsets, tile_off, act, gc, uc, s);
     else if (g.fmt == 1) launch<1, true>(g, u, rows, cols, x, A, E, topk, order, counts, offsets, tile_off, act, gc, uc, s);
+    else if (g.fmt == 6) launch<6, true>(g, u, rows, cols, x, A, E, topk, order, counts, offsets, tile_off, act, gc, uc, s);
     else throw std::runtime_error("inkling2 grouped experts: format");
 }
 
@@ -569,6 +580,7 @@ void grouped_down(const ExpertMat & d, int rows, int cols, const __nv_bfloat16 *
     if (A <= 0) return;
     if (d.fmt == 2) launch<2, false>(d, d, rows, cols, act, A, E, 1, order, counts, offsets, tile_off, y, 0.0f, 0.0f, s);
     else if (d.fmt == 1) launch<1, false>(d, d, rows, cols, act, A, E, 1, order, counts, offsets, tile_off, y, 0.0f, 0.0f, s);
+    else if (d.fmt == 6) launch<6, false>(d, d, rows, cols, act, A, E, 1, order, counts, offsets, tile_off, y, 0.0f, 0.0f, s);
     else throw std::runtime_error("inkling2 grouped experts: format");
 }
 
@@ -673,7 +685,7 @@ __global__ void __launch_bounds__(64) decode_tqt3_bf16_k(ExpertMat m, int rows, 
 
 void experts_decode_bf16(const ExpertMat & m, int E, int rows, int cols, int ldrows, __nv_bfloat16 * out, cudaStream_t s) {
     if (rows % BM || cols % BK) throw std::runtime_error("inkling2 experts_decode_bf16: rows % 64 or cols % 64");
-    if (m.fmt >= 3) {
+    if (fmt_tqt(m.fmt)) {
         if (m.fmt == 3) decode_tqt_bf16_k<<<dim3(cols / 128, rows, E), 64, 0, s>>>(m, rows, cols, ldrows, out);
         else if (m.fmt == 5) decode_tqt3_bf16_k<<<dim3(cols / 128, rows, E), 64, 0, s>>>(m, rows, cols, ldrows, out);
         else decode_tqt2_bf16_k<<<dim3(cols / 128, rows, E), 64, 0, s>>>(m, rows, cols, ldrows, out);
@@ -682,6 +694,7 @@ void experts_decode_bf16(const ExpertMat & m, int E, int rows, int cols, int ldr
     const dim3 grid(cols / BK, rows / BM, E);
     if (m.fmt == 2) decode_bf16_k<2><<<grid, 256, 0, s>>>(m, rows, cols, ldrows, out);
     else if (m.fmt == 1) decode_bf16_k<1><<<grid, 256, 0, s>>>(m, rows, cols, ldrows, out);
+    else if (m.fmt == 6) decode_bf16_k<6><<<grid, 256, 0, s>>>(m, rows, cols, ldrows, out);
     else throw std::runtime_error("inkling2 experts_decode_bf16: format");
 }
 

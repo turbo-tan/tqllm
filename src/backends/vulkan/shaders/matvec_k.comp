@@ -1,0 +1,91 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// y[row] (+)= W[row] . x for Q4_K (FMT 12) / Q5_K (FMT 13), ROWS rows per workgroup. Lane t takes the 32-weight slice
+// `part` = t % 8 of block t / 8 (+ 8 per step): 16 low-nibble weights of group 2j and 16 high-nibble weights of group 2j+1
+// (j = part / 2, columns 16 (part % 2) ..), read as one 16-byte load, and keeps its 32 activations in registers for
+// all ROWS rows. Per slice: d * scale * sum(q x) - dmin * min * sum(x). The block header (d, dmin, 12 scale bytes) is
+// its first 16 bytes: one load.
+// GLU: the buffer holds gate rows then up rows (p.rows each); a workgroup computes ROWS / 2 rows of both and writes
+// y[r] = silu(gate . x) * (up . x).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer W { uint w32[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer W4 { uvec4 w4[]; };  // binding 0's buffer again, 16-byte view
+layout(push_constant) uniform Push { uint cols, rows, row_words, accumulate; } p;
+#if FMT == 12
+const uint BW = 36u, QS = 1u;   // block words, first 16-byte unit of qs
+#else
+const uint BW = 44u, QS = 3u;
+#endif
+shared float red[8];
+uint sbyte(uvec4 hd, uint n) { return (hd[1u + (n >> 2)] >> (8u * (n & 3u))) & 0xffu; }
+void scale_min(uvec4 hd, uint k, out float sc, out float mn) {
+    if (k < 4u) { sc = float(sbyte(hd, k) & 63u); mn = float(sbyte(hd, k + 4u) & 63u); }
+    else {
+        sc = float((sbyte(hd, k + 4u) & 0xfu) | ((sbyte(hd, k - 4u) >> 6) << 4));
+        mn = float((sbyte(hd, k + 4u) >> 4) | ((sbyte(hd, k) >> 6) << 4));
+    }
+}
+#ifdef GLU
+const uint OUT = ROWS / 2u;
+#else
+const uint OUT = ROWS;
+#endif
+vec4 nib(uint u, uint shift) { return vec4((u >> shift) & 0xfu, (u >> (shift + 8u)) & 0xfu, (u >> (shift + 16u)) & 0xfu, (u >> (shift + 24u)) & 0xfu); }
+#if FMT == 13
+vec4 hbit(uint u, uint bit) { return vec4((u >> bit) & 1u, (u >> (bit + 8u)) & 1u, (u >> (bit + 16u)) & 1u, (u >> (bit + 24u)) & 1u) * 16.0; }
+#endif
+void main() {
+    const uint t = gl_LocalInvocationID.x, part = t & 7u, j = part >> 1, h = part & 1u;
+    const uint row0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * OUT;
+    const uint blocks = p.cols / 256u;
+    float acc[ROWS];
+    for (uint r = 0u; r < ROWS; ++r) acc[r] = 0.0;
+    for (uint b = t >> 3; b < blocks; b += 8u) {
+        const uint xo = (b * 256u + 64u * j + 16u * h) / 4u;
+        vec4 xl[4], xh[4];
+        for (uint k = 0u; k < 4u; ++k) { xl[k] = x4[xo + k]; xh[k] = x4[xo + 8u + k]; }
+        const float sl = dot(xl[0] + xl[1] + xl[2] + xl[3], vec4(1.0)), sh = dot(xh[0] + xh[1] + xh[2] + xh[3], vec4(1.0));
+        for (uint r = 0u; r < ROWS; ++r) {
+#ifdef GLU
+            const uint row = min(row0 + r % OUT, p.rows - 1u) + (r < OUT ? 0u : p.rows);
+#else
+            const uint row = min(row0 + r, p.rows - 1u);
+#endif
+            const uint bb = row * p.row_words + b * BW;
+            const uvec4 q = w4[bb / 4u + QS + 2u * j + h];
+#if FMT == 13
+            const uvec4 qh = w4[bb / 4u + 1u + h];
+#endif
+            float lo = 0.0, hi = 0.0;
+            for (uint k = 0u; k < 4u; ++k) {
+#if FMT == 12
+                lo += dot(nib(q[k], 0u), xl[k]);
+                hi += dot(nib(q[k], 4u), xh[k]);
+#else
+                lo += dot(nib(q[k], 0u) + hbit(qh[k], 2u * j), xl[k]);
+                hi += dot(nib(q[k], 4u) + hbit(qh[k], 2u * j + 1u), xh[k]);
+#endif
+            }
+            const uvec4 hd = w4[bb / 4u];
+            const vec2 dm = unpackHalf2x16(hd.x);
+            float s0, m0, s1, m1;
+            scale_min(hd, 2u * j, s0, m0);
+            scale_min(hd, 2u * j + 1u, s1, m1);
+            acc[r] += dm.x * (s0 * lo + s1 * hi) - dm.y * (m0 * sl + m1 * sh);
+        }
+    }
+    float total[ROWS];
+    for (uint r = 0u; r < ROWS; ++r) WG_SUM(acc[r], red, total[r]);
+    for (uint r = 0u; r < OUT; ++r) {
+        const uint row = row0 + r;
+#ifdef GLU
+        const float v = total[r] * (sigmoid(total[r]) * total[r + OUT]);  // silu_mul.comp's order
+#else
+        const float v = total[r];
+#endif
+        if (t == 0u && row < p.rows) y[row] = p.accumulate != 0u ? y[row] + v : v;
+    }
+}

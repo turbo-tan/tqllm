@@ -2,8 +2,9 @@
 
 `--split layer` runs one model across two NVIDIA GPUs in the same PC: each GPU holds half the layers, its share of the
 KV cache and state, so a model that does not fit one card runs on two, and a model that does fits a longer context.
-The output is the same as on one GPU (greedy text identical, token for token). It does not make one request faster: the
-two cards work one after the other and pass one small message per step.
+The output is the same as on one GPU (greedy text identical, token for token). For dense models it does not make one
+request faster: the two cards work one after the other and pass one small message per step. Flash-Next is the
+exception: each card holds more experts per layer, so fewer come over PCIe (see the two RTX 3090 rows below).
 
 Works for the dense Qwen3.5 / 3.6 / 3.8 27B GGUFs and for Flash-Next.
 
@@ -56,6 +57,22 @@ but not that of either card alone, because each generation's kernels round diffe
 | Qwen3.8-27B TQ_L (15 GB) | 262K context, with the K/V cache, LM head and token table moved to host memory (60 tok/s) | 262K context with everything on the GPUs (20.4 GB per card, 60 tok/s) |
 | Qwen3.8-27B TQ_L, speed | 61.6 tok/s; with the DFlash2 drafter up to 384 tok/s; 4 users 146.6 tok/s total | the same within 2 % (61.4, 377, 147.6 tok/s), same text |
 | Flash-Next (GSQ IQ3_S) | 24 GB card + 64 GB RAM: about 106 tok/s (one user), 185 of 512 experts per layer on the card | each card holds half the layers and about twice the experts per layer: code prompts 157-181 tok/s with MTP, 180-224 with the DFlash2 drafter (PENDING re-measure with the per-request pick); chat 112-120; 64K / 128K about 100 (same text as one card) |
+
+## Flash-Next on two RTX 3090s (1.9.0)
+
+One PC, two RTX 3090s (x16 each, no NVLink), 125 GB RAM; the ISTA-DASLab GSQ-RCO IQ3_S GGUF with the MTP head
+(`.tqfn` manifest), exact, one user, `--context 131072`. Each card holds half the layers and more experts per layer, so
+a single request decodes faster than on one card. tok/s (first token in brackets):
+
+| prompt | one RTX 3090 | two RTX 3090s, `--split layer` |
+|---|---|---|
+| 32K tokens | 101.7 (12.1 s) | 153.4 (8.4 s) |
+| 64K tokens, after the 32K request (prompt cache) | - | 151.0 (11.9 s) |
+| short prompts (json / python / btree / chat / chat) | 137.4 / 123.2 / 143.1 / 120.1 / 119.4 | 184.8 / 189.3 / 188.4 / 138.4 / 130.8 |
+
+Same text on one card and on two. During decode, the expert banks the prefill borrowed refill in the background while
+each card waits for the other (`TQLLM_DEBUG=drip` logs it), and without `--prefill-chunk` the prompt is cut into chunks
+sized for the two cards' pipeline (32K: four 8K chunks).
 
 ## How much the link costs
 

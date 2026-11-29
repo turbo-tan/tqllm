@@ -159,14 +159,15 @@ class Cli(unittest.TestCase):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as d:
             exe = Path(d) / "tqserve"; exe.write_text("")
-            orig = cli.server, cli.sys.platform, cli.linux_command
+            orig = cli.server, cli.sys.platform, cli.linux_command, cli.check_driver
             cli.server, cli.sys.platform = (lambda: exe), "linux"
             cli.linux_command = lambda args, native=None: [native] + list(args)
+            cli.check_driver = lambda: None
             try:
                 self.assertEqual(cli.server_command(["--port", "9001"], False), [str(exe), "--port", "9001"])
                 self.assertEqual(cli.server_command([], False, native="/opt/tqserve"), ["/opt/tqserve"])  # --native wins
             finally:
-                cli.server, cli.sys.platform, cli.linux_command = orig
+                cli.server, cli.sys.platform, cli.linux_command, cli.check_driver = orig
 
     def test_linux_own_model_downloads_nothing(self):
         c = cli.linux_command(["--model", "/models/x.gguf"], vram=24, download=self.fake)
@@ -237,6 +238,108 @@ class Cli(unittest.TestCase):
         self.assertTrue(p.endswith("m.gguf"))
         with self.assertRaises(SystemExit):
             cli.hub_model("someone/Repo", self.fake, list_files=lambda r: ["a.gguf", "b.gguf"])
+
+    # Linux driver checks and tqllm doctor (1.9.0)
+    def test_driver_missing_says_how_to_install(self):
+        m = cli.driver_problem("", True)
+        self.assertIn("no NVIDIA driver", m)
+        self.assertIn("580", m)
+
+    def test_driver_too_old(self):
+        m = cli.driver_problem("550.120, NVIDIA GeForce RTX 3090, 24576\n", True)
+        self.assertIn("550.120 is older than 580", m)
+
+    def test_driver_ok_but_libcuda_missing(self):
+        self.assertIn("libcuda.so.1", cli.driver_problem("580.95.05, NVIDIA GeForce RTX 3090, 24576", False))
+
+    def test_driver_ok(self):
+        self.assertIsNone(cli.driver_problem("590.44.01, NVIDIA GB10, [N/A]\n", True))
+
+    def test_serve_refuses_before_starting_without_a_driver(self):
+        orig = cli.sys.platform
+        cli.sys.platform = "linux"
+        try:
+            with self.assertRaises(SystemExit) as e:
+                cli.check_driver(query=lambda: "", libcuda=lambda: False)
+            self.assertIn("no NVIDIA driver", str(e.exception))
+            cli.check_driver(query=lambda: "580.95.05, RTX 3090, 24576", libcuda=lambda: True)  # no exit
+        finally:
+            cli.sys.platform = orig
+
+    def _doctor(self, smi, libcuda, libs, version_rc=0):
+        import io
+        d = Path(self.tmp.name)
+        exe = d / "tqserve"; exe.write_text("")
+        lib = d / "lib"; lib.mkdir(exist_ok=True)
+        for f in (cli.CUDA_LIBS if libs else ()):
+            (lib / f).write_text("")
+        ran = []
+
+        class R:
+            returncode, stdout, stderr = version_rc, "tqserve 0123abcd\n", "boom\n"
+
+        out = io.StringIO()
+        orig = cli.sys.platform
+        cli.sys.platform = "linux"
+        try:
+            rc = cli.doctor(query=lambda: smi, libcuda=lambda: libcuda, exe=exe, lib_dir=lib, models=d / "models",
+                            run=lambda *a, **k: ran.append(a) or R(), out=out)
+        finally:
+            cli.sys.platform = orig
+        return rc, out.getvalue(), ran
+
+    def test_doctor_ready(self):
+        rc, text, ran = self._doctor("580.95.05, NVIDIA GeForce RTX 3090, 24576", True, True)
+        self.assertEqual(rc, 0, text)
+        self.assertIn("tqserve 0123abcd", text)
+        self.assertIn("ready", text)
+
+    def test_doctor_without_driver_fails_and_does_not_start_tqserve(self):
+        rc, text, ran = self._doctor("", False, True)
+        self.assertEqual(rc, 1)
+        self.assertIn("no NVIDIA driver", text)
+        self.assertEqual(ran, [])
+
+    def test_doctor_names_missing_pip_cuda_libs(self):
+        rc, text, _ = self._doctor("580.95.05, RTX 3090, 24576", True, False)
+        self.assertEqual(rc, 1)
+        self.assertIn("libcublas.so.13", text)
+
+    def test_doctor_reports_tqserve_failure(self):
+        rc, text, _ = self._doctor("580.95.05, RTX 3090, 24576", True, True, version_rc=2)
+        self.assertEqual(rc, 1)
+        self.assertIn("exit 2", text)
+
+    def test_docker_fallback_uses_this_release(self):
+        self.assertEqual(cli.IMAGE, "ghcr.io/turbo-tan/tqllm:" + cli.image_tag(cli.package_version()))
+        self.assertNotIn("1.6.0", cli.IMAGE)
+        self.assertEqual(cli.image_tag("1.9.0.post1"), "1.9.0")
+        self.assertEqual(cli.image_tag("1.9.0"), "1.9.0")
+
+    def test_tqserve_command_checks_the_driver_before_exec(self):
+        d = Path(self.tmp.name); exe = d / "tqserve"; exe.write_text("")
+        orig = cli.server, cli.sys.platform, cli.gpu_query, cli.os.execv
+        execs = []
+        cli.server, cli.sys.platform, cli.gpu_query = (lambda: exe), "linux", (lambda: "")
+        cli.os.execv = lambda *a: execs.append(a)
+        try:
+            with self.assertRaises(SystemExit) as e:
+                cli.tqserve_main()
+            self.assertIn("no NVIDIA driver", str(e.exception))
+            self.assertEqual(execs, [])
+            cli.server = lambda: d / "missing"
+            with self.assertRaises(SystemExit) as e:
+                cli.tqserve_main()
+            self.assertIn("missing from the package", str(e.exception))
+        finally:
+            cli.server, cli.sys.platform, cli.gpu_query, cli.os.execv = orig
+
+    def test_version_flag(self):
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(cli.main(["--version"]), 0)
+        self.assertIn(cli.package_version(), buf.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

@@ -341,6 +341,7 @@ void observe_result(const std::shared_ptr<tqserve::Monitor::Request> & observati
 }
 
 int main(int argc, char ** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--version") { std::printf("tqserve %s\n", TQLLM_COMMIT); return 0; }  // the engine commit (/health "engine")
     tqllm::check_env_flags("tqserve");
 #if TQLLM_WITH_CUDA
     tqserve::free_mb_probe() = [] {  // CUDA only: Metal has no free-memory query, and a fake "0 MB" misled (issue #24)

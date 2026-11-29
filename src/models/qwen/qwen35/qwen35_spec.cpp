@@ -1,6 +1,8 @@
 // qwen35 engine: speculative decoding (DFlash, MTP, verify, slots). The class is declared in qwen35_engine.hpp.
 #include "qwen35_rules.hpp"
 #include "qwen35_engine.hpp"
+#include "core/debug.hpp"
+#include "core/prompt_change.hpp"
 
 namespace tqllm {
 namespace qwen35_detail {
@@ -235,6 +237,7 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
     if (P0 < pc_anchor) pc_anchor = 0;
     if (pc_sys && pc_shared(pc_seq, false, pc_sys, prompt) != pc_sys) pc_sys = 0;  // kept only while the prompt shares it
     pc_live = false;
+    if (pc_on && images.empty()) tqllm::note_prompt_change(pc_seq, prompt, P0, tqllm::debug_on("reuse"));
     if (pc_on) pc_seq.assign(prompt.begin(), prompt.end());
     if (P0) std::fprintf(stderr, "tqllm: prompt cache: %u of %u prompt tokens reused\n", P0, P);
     if (kv_cmp && opt.kv_compact_turn && cmp_pos) cmp_reset();  // --kv-compact-at turn: the new tokens see exact KV

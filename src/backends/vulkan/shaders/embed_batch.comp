@@ -1,0 +1,18 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// out[t] = row ids[t] of a GGUF-packed embedding matrix, one workgroup per token.
+#include "common.glsl"
+#include "quant.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 1) writeonly buffer Out { float o[]; };
+layout(std430, binding = 2) readonly buffer Ids { uint ids[]; };
+layout(push_constant) uniform Push { uint cols, row_words; } p;
+void main() {
+    const uint t = gl_WorkGroupID.x, base = ids[t] * p.row_words, ob = t * p.cols;
+    float v[16];
+    uint i0, i1;
+    for (uint ci = gl_LocalInvocationID.x; ci < p.cols / 16u; ci += gl_WorkGroupSize.x) {
+        chunk_values(base, ci, v, i0, i1);
+        for (uint k = 0u; k < 8u; ++k) { o[ob + i0 + k] = v[k]; o[ob + i1 + k] = v[8u + k]; }
+    }
+}

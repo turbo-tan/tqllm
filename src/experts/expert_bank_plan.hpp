@@ -179,6 +179,11 @@ public:
         state_ = State::Borrowed;
         return borrowed_;
     }
+    // a bank released for this prompt outside the borrow (the kept K/V's growth): refilled with the borrowed ones
+    void adopt(int layer) {
+        if (state_ != State::Borrowed) throw std::logic_error("BankLedger::adopt: nothing borrowed");
+        if (!borrowed(layer)) borrowed_.push_back(layer);
+    }
     bool borrowed(int layer) const { return std::find(borrowed_.begin(), borrowed_.end(), layer) != borrowed_.end(); }
     const std::vector<int> & borrowed_layers() const { return borrowed_; }
     size_t borrowed_bytes() const { return borrowed_bytes_; }

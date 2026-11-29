@@ -1,0 +1,22 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Per value head (one workgroup each): o = rmsnorm(o) * weight * silu(z), in place.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer O { float o[]; };
+layout(std430, binding = 1) readonly buffer Z { float z[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(push_constant) uniform Push { uint dv; float eps; } p;
+shared float red[8];
+void main() {
+    const uint base = gl_WorkGroupID.x * p.dv;
+    float ss = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < p.dv; i += gl_WorkGroupSize.x) ss = fma(o[base + i], o[base + i], ss);
+    float total;
+    WG_SUM(ss, red, total);
+    const float f = 1.0 / sqrt(total / float(p.dv) + p.eps);
+    for (uint i = gl_LocalInvocationID.x; i < p.dv; i += gl_WorkGroupSize.x) {
+        const float zv = z[base + i];
+        o[base + i] = o[base + i] * f * w[i] * (zv * sigmoid(zv));
+    }
+}

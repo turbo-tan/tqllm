@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 // Flash-Next decode decisions that change exactness or memory, as pure functions (no CUDA) so tests/decode_rules.cpp can
 // check them on any machine.
 #include <algorithm>
@@ -74,6 +75,13 @@ inline size_t kv_page_bytes(size_t n, size_t granule) {
     const size_t page = std::max(granule, kKvPageBytes / granule * granule);
     return std::min(page, (std::max<size_t>(n, 1) + granule - 1) / granule * granule);
 }
+// The rows kept on the device after a long prompt (kv_to_host): `keep` per card's share of the attention layers. Under
+// --split layer a card holds 1 / world of them, so it keeps world x keep positions: 2x RTX 3090, ISTA IQ3_S, moving the
+// old rows cost first token and decode alike (64K after 32K: 11.6 s / 156-160 tok/s against 11.2 s / 161 kept; a cold
+// 122.7K read 29.5 s / 136 against 28.8 s / 142; same text).
+inline size_t kv_host_keep(size_t keep, int world) { return keep * size_t(std::max(1, world)); }
+// a buffer moves its old rows only past twice that
+inline bool kv_host_moves(size_t len, size_t keep, int world) { return len > 2 * kv_host_keep(keep, world); }
 // After a long prompt the pages wholly older than the newest `keep` rows go to host memory: [0, kv_host_front) of a buffer
 // with rows_per_page rows per page (decode reads them through the gather); the device keeps keep .. keep + one page of rows.
 inline size_t kv_host_front(size_t len, size_t keep, size_t rows_per_page) {
@@ -277,7 +285,46 @@ inline bool preload_all_experts(int bank_slots, int experts) { return experts > 
 inline size_t refill_load_count(size_t held, int bank_slots, int experts) {
     return preload_all_experts(bank_slots, experts) ? held : std::min<size_t>(held, 1);
 }
+// ... and under --split layer (`drip`) the rest of the held experts queue for the bank's empty slots
+// (MixedExpertCache::drip_refill, in each decode step after this rank's layers, while the other rank runs its own):
+// left to decode's misses they came back on the step's path (2x 3090, 64K answer: rank 1 streamed 13 GB of misses in
+// its first 3.6 s against 3 GB after short prompts; all reloaded at the refill, decode 140 -> 170 tok/s but TTFT +1 s).
+// That includes a bank with a slot for every expert: reloaded whole at the refill, rank 0's layer-0 bank held the 32K
+// prompt's first token 0.84 s (8K chunks borrow it); its device maps (full_bank) wait until every expert is back.
+struct RefillLoad { size_t now = 0, later = 0; };
+inline RefillLoad refill_load(size_t held, int bank_slots, int experts, bool drip) {
+    if (!drip) return {refill_load_count(held, bank_slots, experts), 0};
+    const size_t now = std::min<size_t>(held, 1);
+    return {now, held - now};
+}
+// --split layer (head_only), a multi-chunk prompt: the last rank sends the first token once every rank's post-prompt
+// work is done (MTP layer, K/V move, refill), so none of it lands in the first decode steps (sent at the pick, rank 0
+// published it and its first step then waited for the last rank's refill: 2x 3090, 64K after 32K, ~0.13 s). A rank
+// that finished its layers before the last one drains its refill queue meanwhile (its link is idle there: rank 0
+// waited 1.6 s at 64K) instead of dripping it into decode.
+inline bool split_first_token_late(bool head_only, bool multi_chunk) { return head_only && multi_chunk; }
+inline bool split_drain_refill(bool head_only, bool multi_chunk, bool head) { return split_first_token_late(head_only, multi_chunk) && !head; }
+// a decode / verify forward of at most this many rows drips refill experts, at most kDripBytes per forward: about a
+// third of the 3090 link's ~20 GB/s over the other rank's half of a 20-30 ms step
+constexpr int kDripRows = 64;
+constexpr size_t kDripBytes = size_t(192) << 20;
 
+// --split layer, one sequence: the prompt's chunk (no --prefill-chunk given). The ranks pipeline the chunks, so the first
+// token waits for about b * T * (1 + 1 / C) + a * (C + 1): one chunk of the other rank on top of a rank's whole share, and
+// a fixed cost per chunk (a ~ 0.3 s: every lent layer streams its experts again; b ~ 0.15 ms per row on a 3090 rank).
+// C = sqrt(b * T / a) chunks: 2x 3090, 32K 4 x 8K (the 16K chunks left the last rank idle for the first one's 2.9 s),
+// 120K 8 x 15K, at most the engine chunk, at least 4K.
+inline int split_prefill_chunk(int new_tokens, int chunk) {
+    if (new_tokens <= 0 || chunk <= 0) return chunk;
+    const int c = std::max(1, int(std::lround(std::sqrt(double(new_tokens) / 2000.0))));
+    const int size = ((new_tokens + c - 1) / c + 1023) / 1024 * 1024;
+    return std::max(std::min(chunk, 4096), std::min(chunk, size));
+}
+// --exact off: a prefill block's dense FP16 GEMMs accumulate in fp16. GeForce Ampere runs fp32-accumulate HMMA at half
+// rate (3090, cuBLAS 4096 x 8192 x 2048: 2.24 ms fp32 accumulate, 1.15 ms fp16); the dense GEMMs were 2.4 of the 5.9 s a
+// split rank computes for a 32K prompt. Decode / verify blocks and --exact on keep fp32 accumulate (the exact text).
+constexpr int kFastAccRows = 256;
+inline bool fast_accumulate(bool exact, int rows) { return !exact && rows >= kFastAccRows; }
 // QSA raw indexer keys: a ring of the newest cells plus a pinned host mirror on discrete GPUs (~0.9 GB of VRAM back at
 // 128K); on unified memory (GB10) pinned host memory is the same memory, so the full array stays (no mirror, no D2H per
 // append). Returns the ring's cells (0: the default ring).
@@ -382,6 +429,33 @@ inline int turn_kept_at(const std::vector<int> & starts, int from) { return !sta
 // 24-token follow-ups 2.5 s layer-major). kTurnShort is the layer-major floor (kLayerMajorChunkMin); kTurnStep is the
 // decode-size block a reused part already used (reused_read_rows: one step of every row did not fit at 128K).
 constexpr int kTurnShort = 256, kTurnStep = 8;
+// The second state a turn prompt keeps: the last chunk-grid boundary inside the message that holds position upto - 1
+// (upto: the kept message start, or the prompt's end), past `from`. A longer version of that message (more text pasted
+// into the same message, a document sent again with more of it) resumes there and reads the chunks a cold read reads,
+// since the grid counts from the message's own start. 0 when the message has no inner boundary.
+inline int turn_grid_kept_at(const std::vector<int> & starts, int from, int upto, int grid) {
+    if (grid <= 0 || upto <= 1) return 0;
+    const auto next = std::upper_bound(starts.begin(), starts.end(), upto - 1);
+    const int seg = next == starts.begin() ? 0 : *(next - 1);
+    const int g = seg + (upto - 1 - seg) / grid * grid;
+    return g > seg && g > from ? g : 0;
+}
+// The third state a turn prompt keeps: the last selection-block boundary inside that message, when it falls inside a grid
+// chunk (it is taken there while the chunk's layers run, prefill_layer state_cut). The bits do not depend on where a chunk
+// boundary sits as long as every boundary is a multiple of the block from the message start (2x RTX 3090, ISTA IQ3_S: 8K and
+// 10K grids read 32K and 64K alike, a 12032 grid did not), so a longer message resumes there and still reads as cold.
+// 0 when that boundary is the grid's own (turn_grid_kept_at keeps it) or not past `from`.
+inline int turn_block_kept_at(const std::vector<int> & starts, int from, int upto, int grid, int block) {
+    if (grid <= 0 || block <= 0 || grid % block || upto <= 1) return 0;
+    const auto next = std::upper_bound(starts.begin(), starts.end(), upto - 1);
+    const int seg = next == starts.begin() ? 0 : *(next - 1);
+    const int g = seg + (upto - 1 - seg) / block * block;
+    return g > seg && g > from && (g - seg) % grid ? g : 0;
+}
+// --split layer, one sequence: the turn-chunk grid. A constant of the server like the plan's grid (a turn's chunks must
+// not depend on its length), sized for the two-rank pipeline: the chunk split_prefill_chunk picks at 32K. 2x RTX 3090,
+// ISTA IQ3_S, 32K: first token 8.4 s in 8K chunks, 8.9 s in the 16K plan grid.
+constexpr int kSplitTurnGrid = 8192;
 // the end of the piece of a turn prompt that begins at t (a whole chunk, or a kTurnStep step of a short chunk)
 inline int turn_piece_end(const std::vector<int> & starts, int t, int prompt, int chunk) {
     const int e = turn_chunk_end(starts, t, prompt, chunk);
@@ -437,44 +511,43 @@ inline bool kv_host_on(const char * env, bool vmm, bool unified) {
     return vmm && !unified;
 }
 
-// Tail skip runs in --exact off (Strata's default route-tail-skip; --exact on never skips): rank R = 8 of the top-k. 3090, 11-19
-// (11-19): KLD vs exact 0.022 (R 9 0.018, R 7 0.026), Q8_0 ruler 0.0787 -> 0.0818,
-// GSM8K-200 0.965 -> 0.975, decode json +21 %, chat +5 %, 32K +25 %, 128K +30 % over exact (skip alone, no CPU pool).
-constexpr int kTailSkipRank = 8;
-inline int tail_skip_rank(bool exact) { return exact ? 0 : kTailSkipRank; }
+// Tail skip runs in --exact off (idea: Strata's route-tail-skip; --exact on never skips): each token's ranks R and lower of
+// the top-k (tail_skip_targets, per token). One card: R = 8, the skip saves expert copies (3090, 1.9.0 hash prompts: decode
+// as the old rule, ranks 9 / 10 lose 5-13 %); KLD vs exact 0.066. --split layer: R = 10, each rank's banks hold its layers'
+// hot experts and a skipped expert is read anyway for another row, so the step time is the same for R 8-10 (2x 3090 32K:
+// 22.0-22.6 ms) and only quality moves: KLD vs exact 0.066 (R 8) / 0.043 (9) / 0.025 (10). (11-19: KLD 0.022 and decode
+// +21-30 % on one 3090 were for the old non-resident-only block rule, which was not deterministic.)
+constexpr int kTailSkipRank = 8, kTailSkipRankSplit = 10;
+inline int tail_skip_rank(bool exact, bool split = false) { return exact ? 0 : split ? kTailSkipRankSplit : kTailSkipRank; }
 // A skipped assignment (weight 0) never becomes a CPU miss pool column: its output is multiplied by 0, and its target, the
 // token's first choice, is already the token's own column when it is missed (a second column of the same (token, expert)
 // is wasted work, and n rows x topk duplicates overflow the pool job's 64 columns). When that target goes to the CPU the
 // skipped assignment takes the same resident placeholder.
 inline bool cpu_column(bool skipped, bool runs_on_cpu) { return runs_on_cpu && !skipped; }
-// Approximate tail skip (tail_skip_rank; Strata's default route-tail-skip): per assignment of routed (tokens x topk ids), the
-// replacement expert or -1 to keep. An expert whose best rank over the block is R-th or lower and that is not resident goes
-// to its token's first choice (rank 0, always computed) with weight 0. Any block size (the first version stopped at 4 tokens,
-// so 5-draft verify blocks never skipped).
+// Approximate tail skip (tail_skip_rank; idea: Strata's route-tail-skip): per assignment of routed (tokens x topk ids), the
+// replacement expert or -1 to keep. A token's assignments of rank R or lower (0-based R - 1 and up) go to its first choice
+// (rank 0, always computed) with weight 0. Per token, so a row's output does not depend on the other rows of its verify
+// block (verify stays batch-invariant: the text does not depend on the draft count) nor on the banks. Until 11-29 an expert
+// was skipped only when it was not resident and every row of the block ranked it R-th or lower: the same request twice
+// on one server answered differently (2x 3090: other banks, and a first verify block of 2 rows instead of 6). An expert
+// some row keeps is read anyway, so the bytes read per call are the same as with the block rule.
 // Skipped assignments' weight: false = 0 and the token's other weights unchanged (Strata's route-tail-skip); true = the
 // other weights scaled so the token's sum stays 1 (the router's top-k weights are renormalised to sum 1).
 constexpr bool kTailSkipRenorm = false;
-// With a host tier (experts read from the GGUF on demand) tail skip keeps what the tier holds and skips only what would be a
-// drive read (a tier copy is ~0.2 ms, a SATA read ~5 ms). Replay of the .77 routing (GPU 177 slots/layer + 8441 tier
-// blocks, R 8): the same drive reads per step as skipping every expert off the card (json 104 / 104, chat1 10 / 10), with
-// 1/3 to 1/2 of the skipped assignments (chat1 3.4 -> 1.1 %, 32K 5.0 -> 1.9 %), so most of the approximation lands on the
-// slowest misses only.
-inline bool tail_skip_keeps(bool on_card, bool in_host_tier) { return on_card || in_host_tier; }
-template <class Resident>
-inline std::vector<int> tail_skip_targets(const std::vector<int> & routed, int topk, int r, Resident resident) {
+inline std::vector<int> tail_skip_targets(const std::vector<int> & routed, int topk, int r) {
     std::vector<int> out(routed.size(), -1);
     if (r <= 0 || topk <= 0) return out;
-    auto best = [&](int e) { int b = topk; for (size_t a = 0; a < routed.size(); ++a) if (routed[a] == e) b = std::min(b, int(a % size_t(topk))); return b; };
-    for (size_t a = 0; a < routed.size(); ++a) {
-        const int e = routed[a];
-        if (best(e) < r - 1 || resident(e)) continue;
-        out[a] = routed[a / size_t(topk) * size_t(topk)];
-    }
+    for (size_t a = 0; a < routed.size(); ++a)
+        if (int(a % size_t(topk)) >= r - 1) out[a] = routed[a / size_t(topk) * size_t(topk)];
     return out;
 }
 
 // Adaptive draft length: draft again only while the last draft's top probability reaches tau (tau <= 0: fixed count).
 inline bool keep_drafting(float tau, float last_draft_probability) { return !(tau > 0.f && last_draft_probability < tau); }
+// One sequence's MTP tau. 0.9 cut the 32K answer's chain to one draft in 46 % of its steps (2.82 tokens per step against
+// Strata's 3.71; an extra draft costs ~2 ms of verify, a kept token is worth ~7 ms). 2x 3090, interleaved A/B, same text:
+// 0.75 32K 140 -> 153 tok/s, short code +1-5 %, chats +1-3 %; 0.6 lost 3-4 % on json, 0.3 / fixed 5 drafts lost 6-9 % on chats.
+constexpr float kDraftTau = 0.75f;
 // DFlash2 chain cut (Dflash2Drafter::set_tau: a chain stops at its first draft below this probability among its position's 16
 // best). With every expert resident (GB10) each further verify row reads more distinct experts, so unsure drafts cost more
 // than they keep: 0.35 (Strata's CUDA --draft-conf). Discrete cards keep the full chain (0.9 lost 10 % on 2x 4090, 11-14).

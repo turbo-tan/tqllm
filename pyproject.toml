@@ -6,7 +6,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "tqllm"
-version = "1.8.4"
+version = "1.9.0"
 description = "tqLLM: fast exact LLM serving (tqserve for Apple Silicon and Linux with NVIDIA)"
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -27,6 +27,7 @@ mlx = ["mlx==0.32.4; sys_platform == 'darwin' and platform_machine == 'arm64'", 
 
 [project.scripts]
 tqllm = "tqllm.cli:main"
+tqserve = "tqllm.cli:tqserve_main"
 
 [project.urls]
 Homepage = "https://tqllm.com"

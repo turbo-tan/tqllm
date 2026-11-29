@@ -29,7 +29,7 @@ constexpr int kDedupCols = 8, kDedupStride = 2 + 2 * kDedupCols;
 constexpr int kDedupGridGroups = 128;
 // u4h family members with a dedup kernel (k_expert_matvec_dedup / _dedup2)
 inline bool k_expert_dedup_fmt(int fmt) {
-    return fmt == 0 || fmt == 1 || (fmt >= 4 && fmt <= 7) || fmt == 10 || (fmt >= 13 && fmt <= 16);
+    return fmt == 0 || fmt == 1 || fmt == 2 || (fmt >= 4 && fmt <= 7) || fmt == 10 || fmt == 12 || (fmt >= 13 && fmt <= 16);
 }
 void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const __half * x, __nv_bfloat16 * y,
                            int rows, int cols, const int * dmap, int groups, cudaStream_t stream);
@@ -75,6 +75,10 @@ void tile_expert_rows_device(char * p, int count, int rows, int k, int bpb, cuda
 int calibrate_dedup_pf(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, int rows, int cols,
                        int slots, cudaStream_t stream);
 void set_dedup_pf_min(int fmt, int groups);
+// IQ3_XXS / IQ2_S dedup launches take the decode kernel of quant_u4h_dedup.inc (same bits); calibrate_dedup_pf keeps it only
+// where it is faster; set_dedup_fast switches it (tests)
+void set_dedup_fast(int fmt, bool on);
+bool dedup_fast_enabled(int fmt);
 int dedup_pf_threshold(int fmt);
 void k_expert_matvec_dedup2(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
                             __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t stream);

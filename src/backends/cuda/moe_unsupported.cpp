@@ -17,7 +17,7 @@ bool is_glm5next_gguf(const std::string & path) {
     return a == "glm5-next" || a == "glm5next";
 }
 bool is_minimax_gguf(const std::string & path) { return gguf_architecture(path) == "minimax-m3"; }
-std::unique_ptr<Engine> make_glm5next_engine(const std::string &, uint32_t) { unavailable("GLM-5.3-Flash"); }
+std::unique_ptr<Engine> make_glm5next_engine(const std::string &, uint32_t, const std::string &, int, const TpConfig &) { unavailable("GLM-5.3-Flash"); }
 std::unique_ptr<Engine> make_minimax_engine(const std::string &, uint32_t, const std::string &, const std::string &, const TpConfig &,
                                             const std::string &, const std::string &) {
     unavailable("MiniMax-M3.1-Flash");

@@ -1,0 +1,79 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Y[t][row] (+)= W[row] . X[t] for n tokens: one wave computes 64 rows x 64 tokens with 8 x 8 register tiles. Per
+// 32-column window, lane l decodes the 32 weights of row r0 + l that fall in the window (four 16-weight chunks, the
+// half of each that lies there) into As[k][row]; the activations go to Bs[k][token]; then each lane reads two 16-byte
+// rows of A and two of B per k for 64 FMAs. FMT 15 = Q6_K split layout.
+#define Q6S_SCALES p.q6_scales
+#define Q6S_D p.q6_d
+#define Q8S_D p.q6_d
+layout(push_constant) uniform Push { uint cols, rows, row_words, n, accumulate, q6_scales, q6_d; } p;
+#include "common.glsl"
+#include "quant.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+const uint BM = 64u, BN = 64u, BK = 32u;
+shared vec4 As[BK * BM / 4u];
+shared vec4 Bs[BK * BN / 4u];
+// chunk and half of window w that slot q (0..3) decodes
+void window_chunk(uint w, uint q, out uint ci, out uint hf) {
+#if FMT == 12 || FMT == 13
+    const uint b = w >> 3, wi = w & 7u;
+    ci = b * 16u + 4u * (wi >> 1) + q; hf = wi & 1u;
+#elif FMT == 14 || FMT == 15
+    const uint b = w >> 3, wi = w & 7u, ww = wi & 3u;
+    ci = b * 16u + 8u * (wi >> 2) + 4u * (ww & 1u) + q; hf = ww >> 1;
+#else
+    ci = 2u * w + (q >> 1); hf = q & 1u;
+#endif
+}
+void main() {
+    const uint lane = gl_LocalInvocationID.x, r0 = gl_WorkGroupID.x * BM, t0 = gl_WorkGroupID.y * BN;
+    const uint tm = lane % 8u, tn = lane / 8u;
+    vec4 acc[8][2];  // acc[j][g]: token 8 tn + j, rows 8 tm + 4 g ..
+    for (uint j = 0u; j < 8u; ++j) { acc[j][0] = vec4(0.0); acc[j][1] = vec4(0.0); }
+    const uint lrow = min(r0 + lane, p.rows - 1u);
+#if FMT == 15
+    const uint base = lrow * (p.cols / 256u);
+#elif FMT == 16
+    const uint base = lrow * (p.cols / 32u);
+#else
+    const uint base = lrow * p.row_words;
+#endif
+    float v[16];
+    uint i0, i1, ci, hf;
+    for (uint k0 = 0u; k0 < p.cols; k0 += BK) {
+        barrier();
+        for (uint q = 0u; q < 4u; ++q) {
+            window_chunk(k0 / BK, q, ci, hf);
+            chunk_values(base, ci, v, i0, i1);
+            const uint c0 = (hf == 0u ? i0 : i1) - k0;
+            for (uint e = 0u; e < 8u; ++e) As[((c0 + e) * BM + lane) / 4u][lane % 4u] = hf == 0u ? v[e] : v[8u + e];
+        }
+        for (uint i = lane; i < BK * BN; i += 64u) {
+            const uint t = i / BK, k = i % BK;
+            Bs[(k * BN + t) / 4u][t % 4u] = t0 + t < p.n ? x[(t0 + t) * p.cols + k0 + k] : 0.0;
+        }
+        barrier();
+        for (uint k = 0u; k < BK; ++k) {
+            const vec4 a0 = As[(k * BM) / 4u + 2u * tm], a1 = As[(k * BM) / 4u + 2u * tm + 1u];
+            const vec4 b0 = Bs[(k * BN) / 4u + 2u * tn], b1 = Bs[(k * BN) / 4u + 2u * tn + 1u];
+            for (uint j = 0u; j < 4u; ++j) {
+                acc[j][0] = fma(a0, vec4(b0[j]), acc[j][0]); acc[j][1] = fma(a1, vec4(b0[j]), acc[j][1]);
+                acc[4u + j][0] = fma(a0, vec4(b1[j]), acc[4u + j][0]); acc[4u + j][1] = fma(a1, vec4(b1[j]), acc[4u + j][1]);
+            }
+        }
+    }
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint t = t0 + 8u * tn + j;
+        if (t >= p.n) continue;
+        for (uint g = 0u; g < 2u; ++g)
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint row = r0 + 8u * tm + 4u * g + i;
+                if (row >= p.rows) continue;
+                const uint at = t * p.rows + row;
+                y[at] = p.accumulate != 0u ? y[at] + acc[j][g][i] : acc[j][g][i];
+            }
+    }
+}

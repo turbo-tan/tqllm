@@ -68,7 +68,7 @@ component live in the same folder. Dependencies point down only, and `tests/test
         v
   src/engine/                Model (opens a file, asks the registry for the engine, forwards every call): backend
                              neutral, no CUDA / Metal include; engine interface (engine.hpp) and registry (registry.hpp)
-  src/backends/<platform>/   one folder per platform: cuda/, metal/, android/. builtin_<platform>.cpp lists the engines
+  src/backends/<platform>/   one folder per platform: cuda/, metal/, android/, vulkan/. builtin_<platform>.cpp lists the engines
                              that platform serves (register_builtin_engines), beside its loaders and its engine code.
                              Engine level: may use models, components and core; no model includes a backend.
         |

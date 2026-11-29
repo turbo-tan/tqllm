@@ -16,15 +16,78 @@ hf download thinkingmachines/Inkling-2-Mini --local-dir models/Inkling-2-Mini
 
 ```sh
 docker run --rm --gpus all -p 127.0.0.1:8086:8086 -v "$PWD/models:/models:ro" --entrypoint tqserve \
-  ghcr.io/turbo-tan/tqllm:1.7.0 --model /models/Inkling-2-Mini --jinja --host 0.0.0.0 --port 8086
+  ghcr.io/turbo-tan/tqllm:1.9.0 --model /models/Inkling-2-Mini --jinja --host 0.0.0.0 --port 8086
 ```
 
 - `--jinja` uses the model's own chat template (tool calls, the thinking split).
 - `--mtp` drafts with the model's own MTP head (greedy requests).
 - `--exact off` trades a little accuracy for speed: INT8 dense weights on every card, and on Blackwell / DGX Spark the
   prompt experts on the FP4 tensor cores (KLD 0.0096, top-1 96.0 % against BF16; the exact path is 0.0023 / 98.4 %).
-- 16 GB cards: the 20 GB checkpoint does not fit, so part of the experts stream from system RAM each token; decode drops
-  to about 23 tok/s at 8K on an RTX 5060 Ti. A smaller file for 16 GB cards is planned.
+- 16 GB cards: the 20 GB checkpoint does not fit. Put a TQT expert overlay next to it
+  ([YTan2000/Inkling-2-Mini-TQT](https://huggingface.co/YTan2000/Inkling-2-Mini-TQT), `tqt-16gb/tqt_experts.gguf`,
+  13.06 GB, copied into the model folder as `tqt_experts.gguf`); tqLLM loads it automatically. On cards under 24 GB the
+  prompt chunk is 1024 rows and the routed experts grow into the memory left free after the load (within
+  `--expert-budget-mb`). RTX 5060 Ti 16 GB, 32 GB system RAM, `--context 32768 --exact off -md Inkling-2-Mini-DFlash2`,
+  tqLLM 1.9.0: 125 of 128 experts per layer on the card, decode 69-158 tok/s on five prompts (one user, thinking off).
+
+### Many users at once (`--np N`, NVIDIA)
+
+`--np N` serves N requests together: every decode step runs all running requests in one batched forward, and each
+request's text is the text it gets alone (greedy, or sampled with the same seed). `--context` is split over the slots.
+
+```sh
+tqserve --model <Inkling-2-Mini folder> --jinja --np 32 --context 131072 -md <Inkling-2-Mini-DFlash2 folder>
+```
+
+- K/V live in a page pool sized beside all routed experts. A request takes pages for its prompt plus 256 answer
+  tokens, then more as its answer grows. When the pool is full, rows wait a step; requests that do not fit queue.
+  RTX 3090, `--np 32 --context 131072`: 3.2-4.2 GB of pages (3.2 GB with `-md`), all 128 experts per layer on the card.
+- A greedy request running alone decodes with the drafter (`-md` / `--mtp`); as soon as a second request runs, all
+  decode in the batched step without drafts.
+- Sampling under `--np`: temperature / top-k / top-p over the tokens whose softcapped logit is within 16 x
+  temperature of the best one (probability above exp(-16) = 1.1e-7 of the best token's), ties by token id. `--np 1`
+  keeps its top 1,024 tokens; the dropped tokens together hold under 2e-4 of the probability.
+- With `--np > 1` short prompt chunks (up to 128 tokens) run the routed experts on the decode kernels (TTFT); their
+  greedy text can differ from `--np 1` at near-ties. `--np 1` is unchanged.
+
+RTX 3090 (same machine as Strata 0.2.23 / engine 0.1.69, SQ-20, `--parallel 32`), 32 distinct coding + json prompts,
+max 512 tokens, greedy, tok/s with all requests running (aggregate = tokens / wall):
+
+| users | tqLLM steady | tqLLM aggregate | Strata steady | Strata aggregate | last user's first token tqLLM / Strata |
+|---|---|---|---|---|---|
+| 8 | 325 | 275 | 211 | 179 | 0.38 / 1.07 s |
+| 16 | 451 | 365 | 291 | 253 | 0.76 / 2.13 s |
+| 32 | 599 | 453 | 295 | 242 | 1.51 / 5.06 s |
+
+### GGUF files (llama.cpp's `inkling2_loop`, community quants and fine-tunes; NVIDIA)
+
+`--model FILE.gguf` loads the files made with llama.cpp's converter (ggml-org, unsloth, bartowski, fine-tunes such as
+AtomicChat's Uncensored), with the same speed paths as the folder: `-md` DFlash2 drafter (the folder
+`Inkling-2-Mini-DFlash2`), the spec policy, `--exact on|off`, the residency fit on small cards. `--mtp` needs the
+checkpoint folder (a GGUF has no `mtp.safetensors`); use `-md` instead.
+
+What the loader does with each tensor (it prints a line for everything that is not stored as the engine runs it):
+
+| stored as | runs as |
+|---|---|
+| NVFP4 experts (+ the per-expert `.scale`) | the engine's NVFP4 records, same codes and scales (bit for bit: unsloth UD-Q4_K_XL equals the folder on every NVFP4 layer) |
+| Q8_0 experts (layers 20-23 of the official quants, the folder's MXFP8 layers) | int8 x FP16-scale rows as stored (decode / verify on the warp kernels) |
+| other expert types (Q4_K, Q5_0, IQ4_XS, BF16, ...: fine-tunes) | requantised to NVFP4 at load (lossy) |
+| BF16 / Q8_0 dense, other dense types | BF16 (Q8_0 and K-quants rounded to BF16) |
+
+Measured on one RTX 3090 (tqLLM 1.9.0, `-md Inkling-2-Mini-DFlash2 --context 32768`, exact,
+thinking off, median decode tok/s over 5 prompts per type, the 11-27 race client):
+
+| model | summary | json | math |
+|---|---|---|---|
+| checkpoint folder | 135.6 | 265.6 | 238.4 |
+| unsloth UD-Q4_K_XL GGUF | 143.7 | 284.8 | 230.2 |
+| AtomicChat Uncensored AD-Q4_K GGUF (16.5 GB; experts requantised to NVFP4) | 163.8 | 307.3 | 249.2 |
+
+Greedy ids against llama.cpp b12816 `llama-server` on the same GGUF: llama.cpp's own decode and its prefill of the same
+text disagree at near-ties, so ids match up to those points. Teacher-forced over the five gate prompts (ggml-org NVFP4),
+tqLLM's token differs from llama-server's prefill top-1 at 2 of 226 positions (log-prob margins 0.20 / 0.30), llama-server's
+own decode at 6 of 232 (margins 0.13 - 0.30).
 
 ## Speed against other engines (NVIDIA, 2026-11-23, tqLLM 1.7.0)
 
@@ -95,7 +158,9 @@ tqserve --model <folder> --jinja --np 1 --context 32768 -md <Inkling-2-Mini-DFla
   (`src/models/inkling2/loop/inkling2_rows.hpp`: dense on the 8 x 8 matrix unit, routed experts read once per run of
   rows, attention over keys in absolute-position blocks), so row j of a block equals the j-th decode step
   (`inkling2-mlx-check --rowcheck 8`, `--spec 0`: spec == plain 5/5, exit 1 otherwise). The engine chooses the drafts
-  per round from measured acceptance and round time; `--draft-max N` fixes it.
+  per round from measured acceptance and round time; `--draft-max N` fixes it. On CUDA these measurements (plain step
+  time, step time per verify window, the drafter's confidence calibration) carry over between requests, so from the
+  second request on a reply drafts from its first step instead of timing two plain steps first.
 - Turn reuse: the state after a prompt's prefill is kept; a next request whose prompt starts with that prompt and
   continues at a message start (a chat follow-up) resumes there and prefills only the new messages, with the tokens a
   fresh server gives (prefill chunks restart at message starts past 1024; `inkling2-mlx-check --turns N`).

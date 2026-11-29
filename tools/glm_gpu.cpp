@@ -44,7 +44,9 @@ int main(int argc, char ** argv) {
         std::vector<uint32_t> prompt, force, draft;
         int gen = 8;
         uint32_t context = 2048;
-        bool stepwise = false;
+        bool stepwise = false, plain_too = false;
+        int slots = 1;
+        bool profile_prefill = false;
         int spec = 0;
         std::string dspark;
         tqllm::TpConfig tp;
@@ -55,10 +57,13 @@ int main(int argc, char ** argv) {
             else if (a == "--gen" && i + 1 < argc) gen = std::stoi(argv[++i]);
             else if (a == "--force" && i + 1 < argc) force = parse_ids(argv[++i]);
             else if (a == "--context" && i + 1 < argc) context = uint32_t(std::stoul(argv[++i]));
-            else if (a == "--step") stepwise = true;  // prompt one token at a time (default: chunked verify)
+            else if (a == "--step") stepwise = true;
+            else if (a == "--plain") plain_too = true;
+            else if (a == "--profile-prefill") profile_prefill = true;  // nsys capture range = the chunked prompt, not decode
+            else if (a == "--np" && i + 1 < argc) slots = std::stoi(argv[++i]);  // GLM tensor-parallel follower: rank 0's --np  // with --dspark: then a plain greedy decode (tqserve's plain path), tokens compared  // prompt one token at a time (default: chunked verify)
             else if (a == "--spec" && i + 1 < argc) spec = std::stoi(argv[++i]);
             else if (a == "--draft" && i + 1 < argc) draft = parse_ids(argv[++i]);
-            else if (a == "--dspark" && i + 1 < argc) dspark = argv[++i];  // MiniMax: DSpark draft GGUF, --spec D drafts
+            else if (a == "--dspark" && i + 1 < argc) dspark = argv[++i];  // MiniMax: DSpark draft GGUF; GLM: DFlash2 GGUF; --spec D drafts (GLM 0: adaptive)
             else if (a == "--tp-rank" && i + 1 < argc) tp.rank = std::stoi(argv[++i]), tp.world = 2;  // MiniMax on two linked boxes
             else if (a == "--tp-peer" && i + 1 < argc) tp.peer = argv[++i];
             else if (a == "--tp-port" && i + 1 < argc) tp.port = std::stoi(argv[++i]);
@@ -67,7 +72,7 @@ int main(int argc, char ** argv) {
         }
         if (prompt.empty()) throw std::runtime_error("--tokens is empty");
         auto e = tqllm::is_minimax_gguf(argv[1]) ? tqllm::make_minimax_engine(argv[1], context, dspark, "", tp, hot_map)
-                                                  : tqllm::make_glm5next_engine(argv[1], context);
+                                                  : tqllm::make_glm5next_engine(argv[1], context, dspark, slots, tp);
         std::vector<float> lg(e->vocab());
         auto top4 = [&](const char * tag, size_t i, uint32_t in) {
             if (cudaMemcpy(lg.data(), e->logits(), lg.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
@@ -94,9 +99,28 @@ int main(int argc, char ** argv) {
             std::printf("\ndecode: %zu tokens in %.3f s = %.2f tok/s\nspec: %llu steps, %llu drafted, %llu accepted (%.2f tokens per step)\n",
                         toks.size(), st[3] / 1e6, toks.size() / (st[3] / 1e6), (unsigned long long)st[0], (unsigned long long)st[1],
                         (unsigned long long)st[2], st[0] ? double(toks.size()) / double(st[0]) : 0.0);
-            return 0;
+            std::printf("prefill: %zu tokens in %.3f s = %.1f tok/s\n", prompt.size(), st[4] / 1e6, prompt.size() / (st[4] / 1e6));
+            if (!plain_too) return 0;
+            // tqserve's plain path: the prompt but its last token in chunks, then one step per token
+            const auto q0 = std::chrono::steady_clock::now();
+            if (prompt.size() > 1) e->prefill_state(std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), 0);
+            uint32_t nx = e->step(prompt.back(), uint32_t(prompt.size() - 1), true, nullptr);
+            const auto q1 = std::chrono::steady_clock::now();
+            std::vector<uint32_t> plain{nx};
+            for (uint32_t p = uint32_t(prompt.size()); plain.size() < toks.size(); ++p)
+                plain.push_back(nx = e->step(nx, p, true, nullptr));
+            const double ds = std::chrono::duration<double>(std::chrono::steady_clock::now() - q1).count();
+            std::printf("plain:");
+            for (auto t : plain) std::printf(" %u", t);
+            size_t same = 0;
+            while (same < toks.size() && same < plain.size() && toks[same] == plain[same]) ++same;
+            std::printf("\nplain decode: %zu tokens in %.3f s = %.2f tok/s; prefill %.1f tok/s\n%s: %zu of %zu drafted tokens equal the plain decode\n",
+                        plain.size() - 1, ds, (plain.size() - 1) / ds, prompt.size() / std::chrono::duration<double>(q1 - q0).count(),
+                        same == toks.size() ? "MATCH" : "DIFF", same, toks.size());
+            return same == toks.size() ? 0 : 2;
         }
         uint32_t pos = 0, next = 0;
+        if (profile_prefill) cudaProfilerStart();
         const auto p0 = std::chrono::steady_clock::now();
         if (stepwise || !force.empty()) {
             for (size_t i = 0; i < prompt.size(); ++i) { e->step(prompt[i], pos++, true, nullptr); next = top4("prompt", i, prompt[i]); }
@@ -114,7 +138,8 @@ int main(int argc, char ** argv) {
             for (size_t i = 0; i + 1 < force.size(); ++i) { e->step(force[i], pos++, true, nullptr); top4("forced", i, force[i]); }
             return 0;
         }
-        cudaProfilerStart();  // nsys --capture-range=cudaProfilerApi: decode only
+        if (profile_prefill) { cudaDeviceSynchronize(); cudaProfilerStop(); }
+        else cudaProfilerStart();  // nsys --capture-range=cudaProfilerApi: decode only
         const auto t0 = std::chrono::steady_clock::now();
         std::printf("gen:");
         long committed = 0;

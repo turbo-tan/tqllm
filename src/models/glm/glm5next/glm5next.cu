@@ -1,6 +1,7 @@
 // GLM-5.3-Flash (glm5-next) decode kernels; see glm5next_kernels.cuh. Same math as tools/glm_ref.cpp.
 #include "glm5next_kernels.cuh"
 
+#include <algorithm>
 #include <cfloat>
 #include <stdexcept>
 
@@ -158,20 +159,22 @@ __global__ void kda_recur_k(const float * q, const float * k, const float * v, c
     }
 }
 
-// DIM == blockDim.x: thread b keeps state column b in registers for the whole chunk (one read, one write of the
-// state per call). Same operations in the same order as kda_recur_k.
+// DIM == blockDim.x: thread b owns state column b, held in shared memory (DIM x DIM FP32, one read and one write of the
+// state per call). It was a register array, which spilled (1.6 KB stack a thread, GB10: 27.8 ms for a 512-token chunk of
+// 64 heads, 0.11 ms a decode step; now 5.8 / 0.034 ms). The arithmetic is the register kernel's as compiled: there the
+// decay product fed the key dot product rounded, and the update contracted to fma(S, e, k * dl) on the unrounded decay,
+// so the state is rewritten once, in the second pass, with that fma (bit-identical: GB10 microbench at 1 / 8 / 512 tokens).
 template <int DIM>
 __global__ void __launch_bounds__(DIM) kda_recur_reg_k(const float * q, const float * k, const float * v, const float * g,
                                                        const float * beta, const float * S, float * S_out, float * o,
                                                        int heads, int n, int qkv_stride) {
+    extern __shared__ float col[];  // [a][b]: row a of column b at col[a * DIM + b]
     __shared__ float qs[DIM], ks[DIM], e[DIM];
     __shared__ float red[32];
     const int h = blockIdx.x, b = threadIdx.x;
     const float * Sr = S + size_t(h) * DIM * DIM;
     float * St = S_out ? S_out + size_t(h) * DIM * DIM : const_cast<float *>(S) + size_t(h) * DIM * DIM;
-    float col[DIM];
-#pragma unroll
-    for (int a = 0; a < DIM; ++a) col[a] = Sr[size_t(a) * DIM + b];
+    for (int a = 0; a < DIM; ++a) col[a * DIM + b] = Sr[size_t(a) * DIM + b];
     for (int t = 0; t < n; ++t) {
         const size_t qb = size_t(t) * qkv_stride + size_t(h) * DIM, gb = (size_t(t) * heads + h) * DIM;
         const float qv = q[qb + b], kv = k[qb + b];
@@ -182,23 +185,22 @@ __global__ void __launch_bounds__(DIM) kda_recur_reg_k(const float * q, const fl
         e[b] = expf(g[gb + b]);
         __syncthreads();
         float sk = 0.f;
-#pragma unroll
+#pragma unroll 16
         for (int a = 0; a < DIM; ++a) {
-            col[a] = col[a] * e[a];
-            sk += col[a] * ks[a];
+            const float c = col[a * DIM + b] * e[a];
+            sk += c * ks[a];
         }
         const float dl = (v[qb + b] - sk) * beta[t * heads + h];
         float acc = 0.f;
-#pragma unroll
+#pragma unroll 16
         for (int a = 0; a < DIM; ++a) {
-            col[a] = col[a] + ks[a] * dl;
-            acc += col[a] * qs[a];
+            col[a * DIM + b] = __fmaf_rn(col[a * DIM + b], e[a], __fmul_rn(ks[a], dl));
+            acc += col[a * DIM + b] * qs[a];
         }
         o[gb + b] = acc;
         __syncthreads();
     }
-#pragma unroll
-    for (int a = 0; a < DIM; ++a) St[size_t(a) * DIM + b] = col[a];
+    for (int a = 0; a < DIM; ++a) St[size_t(a) * DIM + b] = col[a * DIM + b];
 }
 
 // one block per head
@@ -227,6 +229,31 @@ __global__ void mla_qabs_k(const float * q, const __half * kb, float * qabs, int
         float acc = 0.f;
         for (int i = 0; i < dk; ++i) acc += __half2float(row[i]) * qh[i];
         qabs[size_t(row_id) * R + j] = acc;
+    }
+}
+
+// a few tokens (a verify block): block per head, each head matrix read once for all of them; per (token, j) the same
+// products in the same order as mla_qabs_k
+template <int NT>
+__global__ void mla_qabs_n_k(const float * q, const __half * kb, float * qabs, int R, int dk, int heads, int n_all) {
+    extern __shared__ float qh[];  // [n][dk]
+    const int h = blockIdx.x, t0 = blockIdx.y * NT, n = min(NT, n_all - t0);  // grid y: groups of NT tokens
+    q += size_t(t0) * heads * dk;
+    qabs += size_t(t0) * heads * R;
+    for (int i = threadIdx.x; i < n * dk; i += blockDim.x) qh[i] = q[(size_t(i / dk) * heads + h) * dk + i % dk];
+    __syncthreads();
+    for (int j = threadIdx.x; j < R; j += blockDim.x) {
+        const __half * row = kb + (size_t(h) * R + j) * dk;
+        float acc[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = 0.f;
+        for (int i = 0; i < dk; ++i) {
+            const float w = __half2float(row[i]);
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+                if (t < n) acc[t] += w * qh[t * dk + i];
+        }
+        for (int t = 0; t < n; ++t) qabs[(size_t(t) * heads + h) * R + j] = acc[t];
     }
 }
 
@@ -287,6 +314,34 @@ __global__ void mla_vb_k(const float * kv, const __half * vb, float * out, __hal
     }
 }
 
+// a few tokens: block per head, as mla_qabs_n_k
+template <int NT>
+__global__ void mla_vb_n_k(const float * kv, const __half * vb, float * out, __half * outh, int R, int dv, int heads, int n_all) {
+    extern __shared__ float kh[];  // [n][R]
+    const int h = blockIdx.x, t0 = blockIdx.y * NT, n = min(NT, n_all - t0);
+    kv += size_t(t0) * heads * R;
+    out += size_t(t0) * heads * dv;
+    if (outh) outh += size_t(t0) * heads * dv;
+    for (int j = threadIdx.x; j < n * R; j += blockDim.x) kh[j] = kv[(size_t(j / R) * heads + h) * R + j % R];
+    __syncthreads();
+    for (int i = threadIdx.x; i < dv; i += blockDim.x) {
+        const __half * row = vb + (size_t(h) * dv + i) * R;
+        float acc[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = 0.f;
+        for (int j = 0; j < R; ++j) {
+            const float w = __half2float(row[j]);
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+                if (t < n) acc[t] += w * kh[t * R + j];
+        }
+        for (int t = 0; t < n; ++t) {
+            const size_t o = (size_t(t) * heads + h) * dv + i;
+            out[o] = acc[t];
+            if (outh) outh[o] = __float2half(acc[t]);
+        }
+    }
+}
 
 __global__ void swiglu_k(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out, int n, float limit) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -344,7 +399,11 @@ void glm_kda_recur(const float * q, const float * k, const float * v, const floa
                    float * S_out, float * o, int heads, int dim, cudaStream_t s, int n, int qkv_stride) {
     if (dim % 32 || dim > 1024) throw std::invalid_argument("glm_kda_recur: head dim must be a multiple of 32, <= 1024");
     const int stride = qkv_stride ? qkv_stride : 3 * heads * dim;
-    if (dim == 128) kda_recur_reg_k<128><<<heads, 128, 0, s>>>(q, k, v, g, beta, S, S_out, o, heads, n, stride);
+    if (dim == 128) {
+        static const bool attr = cudaFuncSetAttribute(kda_recur_reg_k<128>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 128 * 4) == cudaSuccess;
+        if (!attr) throw std::runtime_error("glm_kda_recur: 64 KB of shared memory per block is not available");
+        kda_recur_reg_k<128><<<heads, 128, 128 * 128 * sizeof(float), s>>>(q, k, v, g, beta, S, S_out, o, heads, n, stride);
+    }
     else kda_recur_k<<<heads, dim, size_t(3) * dim * sizeof(float), s>>>(q, k, v, g, beta, S, S_out, o, heads, dim, n, stride);
     check_launch();
 }
@@ -375,7 +434,8 @@ void glm_kda_out(const float * o, const float * g2, const float * w, float * y, 
     check_launch();
 }
 void glm_mla_qabs(const float * q, const __half * kb, float * qabs, int heads, int R, int dk, cudaStream_t s, int n) {
-    mla_qabs_k<<<dim3(heads, n), 256, size_t(dk) * sizeof(float), s>>>(q, kb, qabs, R, dk);
+    if (n > 1) mla_qabs_n_k<8><<<dim3(heads, (n + 7) / 8), 256, size_t(std::min(n, 8)) * dk * sizeof(float), s>>>(q, kb, qabs, R, dk, heads, n);
+    else mla_qabs_k<<<dim3(heads, n), 256, size_t(dk) * sizeof(float), s>>>(q, kb, qabs, R, dk);
     check_launch();
 }
 void glm_mla_attn(const float * qabs, const float * lat, float * kv, int heads, int R, int n, float scale, cudaStream_t s,
@@ -403,7 +463,8 @@ void glm_copy_rows_at(const float * src, __half * dst, int R, int n, const int *
 }
 void glm_mla_vb(const float * kv, const __half * vb, float * out, __half * outh, int heads, int R, int dv, cudaStream_t s,
                 int n) {
-    mla_vb_k<<<dim3(heads, n), 256, size_t(R) * sizeof(float), s>>>(kv, vb, out, outh, R, dv);
+    if (n > 1) mla_vb_n_k<8><<<dim3(heads, (n + 7) / 8), 256, size_t(std::min(n, 8)) * R * sizeof(float), s>>>(kv, vb, out, outh, R, dv, heads, n);
+    else mla_vb_k<<<dim3(heads, n), 256, size_t(R) * sizeof(float), s>>>(kv, vb, out, outh, R, dv);
     check_launch();
 }
 void glm_swiglu(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out, int n, float limit, cudaStream_t s) {

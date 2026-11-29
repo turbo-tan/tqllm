@@ -140,6 +140,31 @@ void Dflash2Drafter::mm(const Rows & m, const __nv_bfloat16 * x, __nv_bfloat16 *
     }
 }
 
+void Dflash2Drafter::set_sequences(int n) {
+    if (n < 1) throw std::invalid_argument("DFlash2 drafter: at least one sequence");
+    const size_t kd = size_t(kvheads_) * hd_;
+    if (rings_.empty()) {
+        rings_.emplace_back();
+        for (const auto & y : L_) { rings_[0].push_back(y.kc); rings_[0].push_back(y.vc); }
+    }
+    while (int(rings_.size()) < n) {
+        std::vector<__nv_bfloat16 *> r;
+        for (size_t l = 0; l < L_.size(); ++l)
+            for (int side = 0; side < 2; ++side) {
+                auto * p = static_cast<__nv_bfloat16 *>(dev(size_t(ring_) * kd * 2));
+                ck(cudaMemsetAsync(p, 0, size_t(ring_) * kd * 2, s_));
+                r.push_back(p);
+            }
+        rings_.push_back(std::move(r));
+    }
+}
+
+void Dflash2Drafter::select_sequence(int s) {
+    if (rings_.empty() && s == 0) return;
+    if (s < 0 || s >= int(rings_.size())) throw std::invalid_argument("DFlash2 drafter: no sequence " + std::to_string(s));
+    for (size_t l = 0; l < L_.size(); ++l) { L_[l].kc = rings_[size_t(s)][2 * l]; L_[l].vc = rings_[size_t(s)][2 * l + 1]; }
+}
+
 void Dflash2Drafter::inject(const __nv_bfloat16 * feats, int n, uint32_t pos0) {
     if (n <= 0) return;
     const int H = hidden_, kd = kvheads_ * hd_, ts = w_kv_all_.rows;

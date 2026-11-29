@@ -1,13 +1,18 @@
 """tqllm [serve] [--qsa | --flash-next] [--native PATH] [--foreground] [tqserve options]
                                          start the server in the background (also with no command) and return once it
                                          answers; the first run downloads the model and drafter. --foreground: stay attached
-    Apple Silicon: the packaged Metal server. Linux + NVIDIA: the Docker image (or --native PATH/tqserve), the model picked
+    Apple Silicon: the packaged Metal server. Linux + NVIDIA: the packaged CUDA tqserve (pip), else the Docker image (or
+    --native PATH/tqserve); the driver is checked first (580+). The model is picked
     by the card's memory (Qwen3.8-27B TQ3_4S-v2 on 20 GB+, TQ_S below), or Qwen3.8 Flash-Next with --flash-next.
 tqllm pull [--qsa | --flash-next]       download them only
 tqllm claude | codex | opencode [--port N] [--native PATH] [args]
                                          start a coding agent pointed at the server; starts the server first when none
                                          answers on the port (it keeps running: tqllm stop)
-tqllm stop                               stop a server tqllm started (its log: ~/.cache/tqllm/server.log)"""
+tqllm stop                               stop a server tqllm started (its log: ~/.cache/tqllm/server.log)
+tqllm doctor                             check this machine: NVIDIA driver (580+), libcuda, the packaged tqserve, the CUDA
+                                         libraries from pip, GPU memory, disk space for models
+tqllm --version                          the package version
+tqserve [options]                        the packaged server itself (tqserve --help)"""
 import json
 import os
 import platform
@@ -26,7 +31,26 @@ TQ_L = "Qwen3.8-27B-TQ_L.gguf"  # 14.7 GB: the file for Macs below LARGE_MAC_GB
 TQ_L_QSA = "Qwen3.8-27B-TQ_L-QSA.gguf"  # 14.8 GB: TQ_L with the QSA indexers (preferred when published)
 LARGE_MAC_GB = 40
 PORT = 8086  # tqserve's default
-IMAGE = "ghcr.io/turbo-tan/tqllm:1.6.0"
+
+
+def package_version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("tqllm")
+    except Exception:  # running from a source tree
+        from . import __version__
+        return __version__
+
+
+def image_tag(version) -> str:
+    """The Docker tag of a package version: 1.9.0.post1 runs the 1.9.0 image (wheel-only fixes get no image)."""
+    import re
+    m = re.match(r"\d+\.\d+\.\d+", version)
+    return m.group(0) if m else "latest"
+
+
+IMAGE = f"ghcr.io/turbo-tan/tqllm:{image_tag(package_version())}"  # the Docker fallback: the image of this release
+MIN_DRIVER = 580  # CUDA 13
 # Linux / NVIDIA: (repo, file) per model; files keep their repo subfolder under the models folder
 TQ34S_REPO, TQ34S = "YTan2000/Qwen3.8-27B-TQ3_4S", "Qwen3.8-27B-TQ3_4S-v2.gguf"  # 24 GB cards
 TQ_S = "Qwen3.8-27B-TQ_S.gguf"  # 16 GB cards
@@ -141,6 +165,123 @@ def vram_gb() -> float:
         return float(out[0]) / 1024 if out else 0.0
     except (OSError, ValueError, subprocess.SubprocessError):
         return 0.0
+
+
+def gpu_query():
+    """nvidia-smi's driver / name / memory lines ("" without a driver)."""
+    try:
+        return subprocess.run(["nvidia-smi", "--query-gpu=driver_version,name,memory.total", "--format=csv,noheader,nounits"],
+                              capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def libcuda_loads() -> bool:
+    try:
+        import ctypes
+        ctypes.CDLL("libcuda.so.1")
+        return True
+    except OSError:
+        return False
+
+
+def driver_problem(smi_out, libcuda_ok):
+    """None when the NVIDIA driver can run tqserve, else what to fix (one message)."""
+    lines = [l for l in (smi_out or "").splitlines() if l.strip()]
+    if not lines:
+        return ("no NVIDIA driver found (nvidia-smi is missing or sees no GPU). tqLLM on Linux needs an NVIDIA RTX 30 / 40 / 50 "
+                f"or GB10 with driver {MIN_DRIVER} or newer; Ubuntu: sudo ubuntu-drivers install (or apt install "
+                f"nvidia-driver-{MIN_DRIVER}), then reboot. In a container: docker run --gpus all")
+    ver = lines[0].split(",")[0].strip()
+    try:
+        major = int(ver.split(".")[0])
+    except ValueError:
+        major = 0
+    if major < MIN_DRIVER:
+        return (f"NVIDIA driver {ver} is older than {MIN_DRIVER} (tqserve is built with CUDA 13); Ubuntu: sudo apt install "
+                f"nvidia-driver-{MIN_DRIVER} (or newer), then reboot")
+    if not libcuda_ok:
+        return ("libcuda.so.1 (the NVIDIA driver's CUDA library) does not load although nvidia-smi works; reinstall the driver's "
+                "libraries (Ubuntu: libnvidia-compute-<version>), or in a container start it with --gpus all")
+    return None
+
+
+def check_driver(query=None, libcuda=None):
+    problem = driver_problem((query or gpu_query)(), (libcuda or libcuda_loads)())
+    if problem:
+        raise SystemExit("tqllm: " + problem + "\n(tqllm doctor checks the rest)")
+
+
+def pip_cuda_lib_dir() -> Path:
+    return Path(__file__).resolve().parent.parent / "nvidia" / "cu13" / "lib"
+
+
+CUDA_LIBS = ("libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13", "libcusolver.so.12", "libcusparse.so.12",
+             "libnvJitLink.so.13")
+
+
+def doctor(query=None, libcuda=None, exe=None, lib_dir=None, models=None, run=subprocess.run,
+           out=sys.stdout):
+    """Print one line per check; 0 when tqserve can run here."""
+    query, libcuda = query or gpu_query, libcuda or libcuda_loads
+    linux = sys.platform == "linux"
+    rows, bad = [], 0
+
+    def row(ok, name, detail, required=True):
+        nonlocal bad
+        bad += (not ok) and required
+        rows.append(f"{'ok  ' if ok else ('FAIL' if required else 'note')}  {name:<16} {detail}")
+
+    row(True, "tqllm", f"{package_version()} (Python {platform.python_version()}, {sys.platform} {platform.machine()})")
+    if linux:
+        smi = query()
+        problem = driver_problem(smi, True)
+        lines = [l for l in smi.splitlines() if l.strip()]
+        row(problem is None, "NVIDIA driver", problem or "; ".join(", ".join(p.strip() for p in l.split(",")) + " MiB"
+                                                                   for l in lines))
+        lc = libcuda()
+        row(lc, "libcuda.so.1", "loads" if lc else "does not load (the driver's CUDA library; in a container: --gpus all)")
+        d = lib_dir or pip_cuda_lib_dir()
+        missing = [f for f in CUDA_LIBS if not (d / f).exists()]
+        row(not missing, "CUDA libs (pip)", f"{d}" if not missing else "missing " + ", ".join(missing)
+            + ": pip install --force-reinstall tqllm")
+    exe = exe or server()
+    if not exe.exists():
+        row(False, "tqserve", f"missing from the package ({exe}): pip install --force-reinstall tqllm")
+    elif linux and (bad or not libcuda()):
+        row(False, "tqserve", f"{exe} (not started: fix the lines above first)")
+    else:
+        try:
+            r = run([str(exe), "--version"], capture_output=True, text=True, timeout=60)
+            v = (r.stdout.strip().splitlines() or [""])[-1]
+            row(r.returncode == 0, "tqserve", f"{v} ({exe})" if r.returncode == 0 else
+                f"exit {r.returncode}: {(r.stderr.strip().splitlines() or [''])[-1]}")
+        except (OSError, subprocess.SubprocessError) as e:
+            row(False, "tqserve", f"does not start: {e}")
+    m = models or models_dir()
+    probe = m
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    free = shutil.disk_usage(probe).free / 2**30
+    row(free >= 20, "disk", f"{free:.0f} GB free for models in {m} (27B: 13-17 GB, Flash-Next: 80 GB; TQLLM_HOME moves it)",
+        required=False)
+    if linux:
+        row(bool(shutil.which("docker")), "docker", "found (needed only for --split / multi-GPU: the image)"
+            if shutil.which("docker") else "not installed (optional: the packaged tqserve serves one GPU without it)",
+            required=False)
+    print("\n".join(rows), file=out)
+    print("tqllm doctor: " + ("ready: tqllm serve" if not bad else f"{bad} problem(s) above"), file=out)
+    return 1 if bad else 0
+
+
+def tqserve_main():
+    """The `tqserve` console script: the packaged server binary, arguments passed through."""
+    exe = server()
+    if not exe.exists():
+        raise SystemExit(f"tqserve is missing from the package ({exe}): pip install --force-reinstall tqllm")
+    if sys.platform == "linux":  # the binary needs libcuda even for --help
+        check_driver()
+    os.execv(str(exe), [str(exe)] + sys.argv[1:])
 
 
 def linux_plan(vram, flash_next=False):
@@ -334,6 +475,7 @@ def server_command(args, mac, native=None):
         return [str(exe)] + serve_args(args)
     if sys.platform != "linux":
         raise SystemExit("tqllm serve runs on Apple Silicon Macs and on Linux with an NVIDIA card")
+    check_driver()
     if not native and server().exists():  # pip install tqllm on Linux: the packaged CUDA tqserve
         native = str(server())
     if not native and not shutil.which("docker"):
@@ -391,6 +533,9 @@ def without(args, name):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("-V", "--version"):
+        print(f"tqllm {package_version()}")
+        return 0
     if argv and argv[0] in ("-h", "--help"):
         print(__doc__ + f"\nmodels: {models_dir()} (TQLLM_HOME overrides)")
         return 0
@@ -404,6 +549,8 @@ def main(argv=None):
         return 0
     if cmd == "stop":
         return stop_server()
+    if cmd == "doctor":
+        return doctor()
     if cmd == "serve":
         native = None if mac else option(rest, "--native")
         args = without(rest, "--native")
@@ -427,7 +574,7 @@ def main(argv=None):
         model = tqllm_model(port, cmd)
         context = server_context(port) if cmd == "claude" else None
         os.execve(exe, [exe] + agent_args(cmd, args, model, port, context), agent_env(cmd, port, model=model))
-    raise SystemExit(f"unknown command {cmd!r}: tqllm serve | pull | stop | " + " | ".join(AGENTS))
+    raise SystemExit(f"unknown command {cmd!r}: tqllm serve | pull | stop | doctor | " + " | ".join(AGENTS))
 
 
 if __name__ == "__main__":

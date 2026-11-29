@@ -203,9 +203,88 @@ void glm_dsa_select(const float * q, const float * w, const float * pooled, int 
     check_launch();
 }
 
+// HG heads of one token per block: each latent cell row is read once for all of them (the heads share the cells and
+// the latent cache), not once per head. Per head the same products, orders and reductions as mla_sparse_k: the scores
+// lane-strided over the latent with a warp sum, the softmax with the block's max / sum over the cells, the value sum in
+// cell order, so the same bits. GB10 2,800-token prompt at TP2: 2.2 of 9.3 s GPU in mla_sparse_k.
+template <class LT, int HG>
+__global__ void mla_sparse_g_k(const float * qabs, const LT * lat, float * kv, int R, const int * cells, const int * count,
+                               int stride, float scale, int heads) {
+    extern __shared__ float sh[];  // qa [HG][R], p [HG][stride]
+    __shared__ float red[32], zs[HG];
+    float * qa = sh, * p = sh + size_t(HG) * R;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const int h0 = blockIdx.x * HG, t = blockIdx.y, n = count[t];
+    const int * cl = cells + size_t(t) * stride;
+    for (int x = threadIdx.x; x < HG * R; x += blockDim.x) qa[x] = qabs[(size_t(t) * heads + h0 + x / R) * R + x % R];
+    __syncthreads();
+    for (int i = warp; i < n; i += nw) {
+        const LT * row = lat + size_t(cl[i]) * R;
+        float acc[HG];
+#pragma unroll
+        for (int g = 0; g < HG; ++g) acc[g] = 0.f;
+        for (int j = lane; j < R; j += 32) {
+            const float v = lat_f(row[j]);
+#pragma unroll
+            for (int g = 0; g < HG; ++g) acc[g] += qa[g * R + j] * v;
+        }
+#pragma unroll
+        for (int g = 0; g < HG; ++g) {
+            const float a = warp_sum(acc[g]);
+            if (lane == 0) p[size_t(g) * stride + i] = a * scale;
+        }
+    }
+    __syncthreads();
+    for (int g = 0; g < HG; ++g) {
+        float * pg = p + size_t(g) * stride;
+        float m = -FLT_MAX;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) m = fmaxf(m, pg[i]);
+        m = block_max(m, red);
+        float z = 0.f;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) z += (pg[i] = expf(pg[i] - m));
+        z = block_sum(z, red);
+        if (threadIdx.x == 0) zs[g] = z;
+        __syncthreads();
+    }
+    for (int j = threadIdx.x; j < R; j += blockDim.x) {
+        float acc[HG];
+#pragma unroll
+        for (int g = 0; g < HG; ++g) acc[g] = 0.f;
+        for (int i = 0; i < n; ++i) {
+            const float v = lat_f(lat[size_t(cl[i]) * R + j]);
+#pragma unroll
+            for (int g = 0; g < HG; ++g) acc[g] += p[size_t(g) * stride + i] * v;
+        }
+#pragma unroll
+        for (int g = 0; g < HG; ++g) kv[(size_t(t) * heads + h0 + g) * R + j] = acc[g] / zs[g];
+    }
+}
+
+static bool tqllm_glm_sparse_per_head = false;  // tests: the per-head kernel, the reference of the grouped one
+void glm_mla_sparse_per_head(bool on) { tqllm_glm_sparse_per_head = on; }
 template <class LT>
 void mla_sparse(const float * qabs, const LT * lat, float * kv, int heads, int R, const int * cells, const int * count, int stride,
                 float scale, int tokens, cudaStream_t s) {
+    constexpr int HG = 8;
+    // grouped only for prompt chunks: at a few tokens it has 8x fewer blocks and is slower (GB10 1 token 0.53 vs 1.17 ms,
+    // 752 tokens 85 vs 73 ms)
+    if (heads % HG == 0 && tokens >= 64 && !tqllm_glm_sparse_per_head) {
+        const size_t shg = size_t(HG) * (R + stride) * sizeof(float);
+        static const int optin = [] {
+            int dev = 0, v = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+            v -= 1024;  // the kernel's static shared memory (the reductions) counts toward the limit
+            if (cudaFuncSetAttribute(mla_sparse_g_k<LT, HG>, cudaFuncAttributeMaxDynamicSharedMemorySize, v) == cudaSuccess) return v;
+            cudaGetLastError();
+            return 0;
+        }();
+        if (shg <= size_t(optin)) {
+            mla_sparse_g_k<LT, HG><<<dim3(unsigned(heads / HG), unsigned(tokens)), 256, shg, s>>>(qabs, lat, kv, R, cells, count, stride, scale, heads);
+            check_launch();
+            return;
+        }
+    }
     const size_t sh = size_t(R + stride) * sizeof(float);
     if (sh > 48 * 1024) throw std::invalid_argument("glm_mla_attn_sparse: cell list beyond shared memory");
     mla_sparse_k<LT><<<dim3(unsigned(heads), unsigned(tokens)), 256, sh, s>>>(qabs, lat, kv, R, cells, count, stride, scale);

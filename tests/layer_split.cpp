@@ -10,7 +10,7 @@ static bool covers_once(const std::vector<tqllm::LayerRange> & r, uint32_t layer
     return at == layers;
 }
 int main() {
-    using tqllm::layer_range; using tqllm::split_ranges; using tqllm::bounds_by_budget;
+    using tqllm::layer_range; using tqllm::split_ranges; using tqllm::bounds_by_budget; using tqllm::pipelined_forward;
     const std::vector<uint32_t> even;
     const auto a = layer_range(64, 0, 2, even), b = layer_range(64, 1, 2, even);
     check(a.lo == 0 && a.hi == 32 && b.lo == 32 && b.hi == 64, "64 layers on two GPUs: 32 + 32");
@@ -18,6 +18,12 @@ int main() {
     check(c.hi == d.lo && c.lo == 0 && d.hi == 65, "odd count: contiguous, covers every layer");
     const auto e = layer_range(64, 0, 2, {40}), f = layer_range(64, 1, 2, {40});
     check(e.hi == 40 && f.lo == 40 && f.hi == 64, "--split-at 40");
+    check(pipelined_forward(false, 16384, 256, true, false) && pipelined_forward(false, 64, 256, true, false),
+          "a multi-chunk prompt's chunks, its 64-row snapshot tail too, take the pipelined send");
+    check(!pipelined_forward(false, 64, 256, false, false) && !pipelined_forward(false, 8, 256, false, false),
+          "decode / verify forwards and a short prompt keep the divergence check");
+    check(!pipelined_forward(true, 16384, 256, true, false) && !pipelined_forward(false, 16384, 256, true, true),
+          "rows to every rank or a DFlash2 capture: never pipelined");
     check(layer_range(64, 0, 1, even).hi == 64, "one GPU: every layer");
     check(a.owns(31) && !a.owns(32) && b.owns(32) && a.first() && !b.first(), "ownership");
     check(throws([] { layer_range(64, 0, 2, {64}); }), "--split-at out of range refused");

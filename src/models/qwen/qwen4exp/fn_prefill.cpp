@@ -206,11 +206,13 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     if (st.ids_cap < size_t(A)) { if (st.ids_host) ck(cudaFreeHost(st.ids_host)); st.ids_cap = std::max({size_t(A), 2 * st.ids_cap, size_t(1) << 20});
                                  ck(cudaMallocHost(reinterpret_cast<void **>(&st.ids_host), st.ids_cap * 4)); }
     const PrefillSink base{wide, pf_inject->p, pf_xr->p, pf_routed->p, pf_weights->p, pf_sw->p, pf_sd->p, 0, wide_b};
+    const bool cut = !state_cuts.empty() && on_state_cut && !att_override; cut_calls += cut;
     for (int d = 0; d < n; d += sub) {
         const int nd = std::min(sub, n - d); ArenaMark scratch;
         auto rows = std::make_unique<Device<float>>(Device<float>::View{}, wide ? wide + size_t(d) * width : nullptr, size_t(nd) * width);
         PrefillSink sk = base; sk.off = d;
         layer_forward(layer, rows, nd, ple_rows ? ple_rows + size_t(d) * h : nullptr, att_override, cache, nullptr, &sk);
+        if (cut) for (const auto & [off, w] : state_cuts) if (d + nd == off) { on_state_cut(layer, w); ++cut_fired[w & 1]; }
     }
     lmark(0);
     ck(cudaMemcpyAsync(st.ids_host, pf_routed->p, size_t(A) * 4, cudaMemcpyDeviceToHost, nullptr)); ck(cudaStreamSynchronize(nullptr));

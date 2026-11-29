@@ -407,6 +407,23 @@ void dequantize_host(uint32_t type, const void * src, float * dst, int64_t n) {
             }
             return;
         }
+        case GGML_NVFP4: {  // ggml: per 64, 4 UE4M3 scales (bit 7 unused, 0x7F = 0), 16 values each: byte j = values j, j + 8
+            if (n < 0 || n % 64) break;
+            static const float e2m1[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+            for (int64_t b = 0; b < n / 64; ++b) {
+                const uint8_t * blk = s + b * 36;
+                for (int g = 0; g < 4; ++g) {
+                    const uint8_t e = blk[g] & 0x7F;
+                    const float d = e == 0 || e == 0x7F ? 0.f : e4m3_to_float(e);
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t q = blk[4 + 8 * g + j];
+                        dst[b * 64 + 16 * g + j] = e2m1[q & 15] * d;
+                        dst[b * 64 + 16 * g + j + 8] = e2m1[q >> 4] * d;
+                    }
+                }
+            }
+            return;
+        }
         case GGML_FP8T:  // per 128: F32 scale, 128 E4M3
             if (n < 0 || n % 128) break;
             for (int64_t b = 0; b < n / 128; ++b) {

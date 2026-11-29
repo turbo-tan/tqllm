@@ -1,0 +1,53 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Gated attention for one new token, split over the context (flash decoding): workgroup (query head h, chunk c) scores
+// positions [c * CHUNK, (c + 1) * CHUNK) and writes its partial softmax: the chunk max m, sum l = sum exp(s - m) and
+// acc = sum exp(s - m) v. attention_merge.comp combines the chunks. Chunks past the current position write l = 0.
+// Scores: one subgroup per position at a time, each lane 4 dims of q and k (8-byte loads of the FP16 cache).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Q { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer KC { uvec2 kc[]; };   // FP16 pairs: [context][kv_heads * hd / 4]
+layout(std430, binding = 2) readonly buffer VC { float16_t vc[]; };
+layout(std430, binding = 3) writeonly buffer P { float part[]; };  // [heads][chunks][2 + hd]: m, l, acc
+layout(std430, binding = 4) readonly buffer Step { uint token; uint pos; } s;
+layout(push_constant) uniform Push { uint heads, kv_heads, hd, q_stride, chunks; float scale; } p;
+const uint CHUNK = 128u;
+shared float sc[CHUNK];
+shared float red[32];
+void main() {
+    const uint h = gl_WorkGroupID.x, c = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
+    const uint kvh = h / (p.heads / p.kv_heads), width = p.kv_heads * p.hd, koff = kvh * p.hd;
+    const uint base = (h * p.chunks + c) * (2u + p.hd);
+    const uint first = c * CHUNK;
+    if (first > s.pos) {  // uniform per workgroup
+        if (t == 0u) { part[base] = -1.0 / 0.0; part[base + 1u] = 0.0; }
+        return;
+    }
+    const uint count = min(CHUNK, s.pos + 1u - first);
+    const uint lane = gl_SubgroupInvocationID, lanes = gl_SubgroupSize, sg = gl_SubgroupID, groups = gl_NumSubgroups;
+    const uint per_lane = p.hd / 4u / lanes;  // vec4 units per lane (hd 256, 64 lanes: 1)
+    vec4 qv[4];
+    for (uint u = 0u; u < per_lane; ++u) qv[u] = q4[(h * p.q_stride) / 4u + lane + u * lanes];
+    for (uint i = sg; i < count; i += groups) {
+        const uint row = ((first + i) * width + koff) / 4u;
+        float d = 0.0;
+        for (uint u = 0u; u < per_lane; ++u) {
+            const uvec2 k2 = kc[row + lane + u * lanes];
+            d += dot(qv[u], vec4(unpackHalf2x16(k2.x), unpackHalf2x16(k2.y)));
+        }
+        d = subgroupAdd(d);
+        if (subgroupElect()) sc[i] = d * p.scale;
+    }
+    barrier();
+    float m = -1.0 / 0.0;
+    for (uint i = 0u; i < count; ++i) m = max(m, sc[i]);
+    float l = 0.0, acc = 0.0;
+    for (uint i = 0u; i < count; ++i) {
+        const float e = exp(sc[i] - m);
+        l += e;
+        if (t < p.hd) acc = fma(e, float(vc[(first + i) * width + koff + t]), acc);
+    }
+    if (t < p.hd) part[base + 2u + t] = acc;
+    if (t == 0u) { part[base] = m; part[base + 1u] = l; }
+}

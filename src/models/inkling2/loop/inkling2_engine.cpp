@@ -2,7 +2,7 @@
 // with the MTP drafter (--mtp: mtp.safetensors in the folder) (spec == plain, src/models/inkling2/loop/inkling2_model.hpp),
 // sampled decode (temperature / top-k / top-p on the host from the full logits) without the drafter.
 #include "inkling2_model.hpp"
-#include "inkling2_spec_policy.hpp"
+#include "spec_depth_policy.hpp"
 #include "debug.hpp"
 
 #include "../../../engine/engine.hpp"
@@ -27,10 +27,12 @@ constexpr uint32_t kEos = 200006;  // generation_config eos_token_id
 class Inkling2Engine final : public Engine {
 public:
     // drafter: -md FOLDER (a DFlash2 drafter folder), else --mtp (the DSpark head in the checkpoint's mtp.safetensors)
-    Inkling2Engine(const std::string & dir, uint32_t context, bool mtp, bool exact, const std::string & draft_model, int expert_kernels)
+    // slots > 1 (--np): batched plain decoding over the slots (Inkling2Model::step_batch); a greedy request running alone
+    // keeps the model's single-sequence state (the workspace it was prefilled in) and decodes there with the drafter
+    Inkling2Engine(const std::string & dir, uint32_t context, bool mtp, bool exact, const std::string & draft_model, int expert_kernels, int slots)
         : m_(dir, int(context), prompt_chunk(), false, SIZE_MAX, exact,
-             Inkling2Model::drafter_bytes(!draft_model.empty() ? draft_model : mtp ? dir : std::string()), expert_kernels),
-          context_(context) {
+             Inkling2Model::drafter_bytes(!draft_model.empty() ? draft_model : mtp ? dir : std::string()), expert_kernels, slots),
+          context_(context), np_(std::max(1, slots)), gen_(size_t(std::max(1, slots))) {
         if (!draft_model.empty()) {
             m_.enable_mtp(draft_model);
             mtp_ = true;
@@ -39,7 +41,11 @@ public:
             m_.enable_mtp(dir);
             mtp_ = true;
         }
+        m_.grow_residency(kRuntimeMargin);
     }
+    // device memory left free after the load for what a request still allocates (RTX 5060 Ti 16 GB, 13.06 GB TQT + DFlash2,
+    // 32K: 64 MB ran out mid-request, 256 MB peaked at 15.69 of 16.3 GB; 768 MB kept 6 experts a layer off the card, -10-30 %)
+    static constexpr size_t kRuntimeMargin = size_t(256) << 20;
     uint32_t step(uint32_t token, uint32_t pos, bool sample, float * capture) override {
         if (capture) throw std::runtime_error("inkling2: hidden-state capture is not supported");
         if (pos == 0) { m_.reset(); ctx_.clear(); keep_.clear(); }
@@ -60,20 +66,227 @@ public:
         ctx_.insert(ctx_.end(), pend_.begin(), pend_.begin() + std::min<size_t>(size_t(k), pend_.size()));
         pend_.clear();
     }
+    // ---- --np N: per-slot generation state, prompts prefilled in the model's workspace, decode steps batched ----
+    struct Gen {
+        std::vector<uint32_t> out;
+        uint32_t tok = 0, count = 0;
+        bool done = true, ignore_eos = false;
+        float temp = 0.f, top_p = 1.f;
+        int top_k = 0;
+        std::mt19937_64 rng{0};
+        uint64_t steps = 0, prefill_us = 0, drafted = 0, accepted = 0;
+        std::chrono::steady_clock::time_point t1;
+    };
+    int slots() const override { return np_; }
+    void select_slot(int s) override {
+        if (s < 0 || s >= np_) throw std::runtime_error("inkling2: no slot " + std::to_string(s));
+        cur_ = s;
+    }
+    void spec_abort(int s) override {
+        if (np_ > 1 && s >= 0 && s < np_) { if (owner_ == s) owner_ = -1; gen_[size_t(s)] = Gen{}; m_.release_seq(s); }
+    }
+    void begin_slot(const std::vector<uint32_t> & prompt, uint32_t count) {
+        if (prompt.empty()) throw std::runtime_error("inkling2: empty prompt");
+        if (prompt.size() + 8 >= context_) throw std::runtime_error("inkling2: prompt fills the context");
+        Gen & g = gen_[size_t(cur_)];
+        if (owner_ == cur_) owner_ = -1;
+        evict();  // the workspace is about to hold this prompt
+        g.out.clear(); g.steps = g.drafted = g.accepted = 0; g.count = count; g.done = true;
+        m_.release_seq(cur_);
+        // K / V pages for the prompt and the first kGrowAhead answer tokens; steps add pages as the answer grows
+        if (!m_.reserve_seq(cur_, int(prompt.size()) + int(std::min<uint32_t>(count, kGrowAhead)) + 2))
+            throw std::runtime_error("inkling2: out of memory: no K/V pages for " + std::to_string(prompt.size() + count) + " positions beside the running requests");
+        const auto t0 = std::chrono::steady_clock::now();
+        m_.reset();  // the workspace, in the aligned chunks of a single-slot prefill from 0
+        const size_t chunk = size_t(m_.chunk());
+        std::vector<int> p(prompt.begin(), prompt.end());
+        int first = -1, last_n = 0;
+        bool cands = false;
+        for (size_t i = 0; i < p.size(); i += chunk) {
+            const int n = int(std::min<size_t>(chunk, p.size() - i));
+            last_n = n;
+            if (i + chunk >= p.size() && g.temp <= 0.f) first = m_.forward_prompt_greedy(p.data() + i, n);  // greedy: no logits row
+            else if (i + chunk >= p.size() && m_.fast_sampling()) { m_.forward_prompt_sample(p.data() + i, n, g.temp, g.top_k > 0 ? g.top_k : 1024); cands = true; }
+            else m_.forward(p.data() + i, n, 1, lg_);
+        }
+        const auto tf = std::chrono::steady_clock::now();
+        bool alone = mtp_ && g.temp <= 0.f;
+        for (int o = 0; o < np_ && alone; ++o) alone = o == cur_ || gen_[size_t(o)].done;
+        if (!alone) m_.save_seq(cur_);
+        g.t1 = std::chrono::steady_clock::now();
+        if (tqllm::debug_on("npstat"))
+            std::fprintf(stderr, "inkling2: slot %d prompt %zu: prefill %.1f ms, save %.1f ms\n", cur_, prompt.size(),
+                         std::chrono::duration<double, std::milli>(tf - t0).count(), std::chrono::duration<double, std::milli>(g.t1 - tf).count());
+        g.prefill_us = uint64_t(std::chrono::duration<double, std::micro>(g.t1 - t0).count());
+        if (first >= 0) g.tok = uint32_t(first);
+        else if (cands) g.tok = pick_sampled(0, last_n - 1, g);
+        else g.tok = pick_full(lg_.data(), g);
+        g.done = count == 0;
+        if (!g.done) emit_slot(g, g.tok);
+        if (alone && !g.done) take_owner();
+        else if (alone) m_.save_seq(cur_);
+    }
+    // --np: the greedy request decoding alone in the workspace with the drafter (-1: none). Its state moves to its slot's
+    // pages (evict) as soon as another request needs the workspace or a batched step; it is exactly the state the
+    // batched rows would have reached (drafted decoding == plain decoding), so the request's text does not change.
+    int owner_ = -1;
+    double st_in_ = 0, st_gap_ = 0, st_rows_ = 0;
+    uint64_t st_n_ = 0;
+    std::chrono::steady_clock::time_point st_last_;
+    static constexpr uint32_t kGrowAhead = 256;
+    void take_owner() {
+        Gen & g = gen_[size_t(cur_)];
+        out_.swap(g.out); g.out.clear();
+        tok_ = g.tok; count_ = g.count; done_ = g.done; ignore_eos_ = g.ignore_eos; temp_ = 0.f; fixed_d_ = 0;
+        steps_ = drafted_ = accepted_ = 0;
+        pol_.next_request(0);
+        owner_ = cur_;
+    }
+    void give_back(Gen & g) {  // the single-sequence decode state back into the slot's generation state
+        g.out.swap(out_); out_.clear();
+        g.tok = tok_; g.done = done_; g.steps += steps_; g.drafted += drafted_; g.accepted += accepted_;
+        owner_ = -1;
+    }
+    void evict() {
+        if (owner_ < 0) return;
+        const int q = owner_;
+        Gen & g = gen_[size_t(q)];
+        if (!g.done || !done_) {
+            if (!m_.reserve_seq(q, m_.length() + 2)) throw std::runtime_error("inkling2: out of memory: no K/V pages to move the running request");
+            m_.save_seq(q);
+        }
+        give_back(g);
+    }
+    void step_slots(const int * ids_in, int n_in, bool * done) {
+        evict();
+        // rows whose next position needs a page the pool does not have wait a step; if none can run, the longest
+        // answer ends here (a prefix of its text alone) so the others go on
+        std::vector<int> ids, at;
+        for (int i = 0; i < n_in; ++i) {
+            if (done) done[i] = false;
+            if (m_.reserve_seq(ids_in[i], m_.seq_length(ids_in[i]) + 2 + int(kGrowAhead / 8))) { ids.push_back(ids_in[i]); at.push_back(i); }
+        }
+        if (ids.empty()) {
+            int w = 0;
+            for (int i = 1; i < n_in; ++i) if (m_.seq_length(ids_in[i]) > m_.seq_length(ids_in[w])) w = i;
+            std::fprintf(stderr, "inkling2: K/V pool full: slot %d's answer ends at %zu tokens so the others can run\n", ids_in[w], gen_[size_t(ids_in[w])].out.size());
+            gen_[size_t(ids_in[w])].done = true;
+            if (done) done[w] = true;
+            return;
+        }
+        const int n = int(ids.size());
+        std::vector<int> tok(static_cast<size_t>(n)), next(static_cast<size_t>(n));
+        bool sampled = false;
+        for (int i = 0; i < n; ++i) {
+            const Gen & g = gen_.at(size_t(ids[i]));
+            if (g.done) throw std::runtime_error("inkling2: a batched step on a finished slot");
+            if (m_.seq_length(ids[i]) + 2 >= int(context_)) throw std::runtime_error("inkling2: context full");
+            tok[size_t(i)] = int(g.tok);
+            sampled = sampled || g.temp > 0.f;
+        }
+        const bool fast = sampled && m_.fast_sampling();
+        std::vector<float> temps(static_cast<size_t>(n), 0.f);
+        std::vector<int> topk(static_cast<size_t>(n), 1024);
+        for (int i = 0; i < n; ++i) {
+            const Gen & g = gen_[size_t(ids[size_t(i)])];
+            temps[size_t(i)] = g.temp; topk[size_t(i)] = g.top_k > 0 ? g.top_k : 1024;
+        }
+        if (sampled && !fast) blg_.resize(size_t(n) * m_.vocab());
+        const auto t0 = std::chrono::steady_clock::now();
+        m_.step_batch(tok.data(), ids.data(), n, next.data(), sampled && !fast ? blg_.data() : nullptr, fast ? temps.data() : nullptr, topk.data());
+        if (tqllm::debug_on("npstat")) {  // TQLLM_DEBUG=npstat: every 64 batched steps, rows, step ms and ms between steps
+            const auto t1 = std::chrono::steady_clock::now();
+            st_in_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (st_n_) st_gap_ += std::chrono::duration<double, std::milli>(t0 - st_last_).count();
+            st_rows_ += n; st_last_ = t1;
+            if (++st_n_ % 64 == 0) {
+                std::fprintf(stderr, "inkling2: 64 steps: %.1f rows, step %.2f ms, between steps %.2f ms\n", st_rows_ / 64.0, st_in_ / 64.0, st_gap_ / 64.0);
+                st_in_ = st_gap_ = st_rows_ = 0;
+            }
+        }
+        for (int i = 0; i < n; ++i) {
+            Gen & g = gen_[size_t(ids[i])];
+            g.tok = g.temp <= 0.f ? uint32_t(next[size_t(i)]) : fast ? pick_sampled(i, i, g) : pick_full(blg_.data() + size_t(i) * m_.vocab(), g);
+            ++g.steps;
+            emit_slot(g, g.tok);
+            if (m_.seq_length(ids[i]) + 2 >= int(context_)) g.done = true;
+            if (done) done[at[size_t(i)]] = g.done;
+        }
+    }
+    void spec_step(const int * ids, int n, bool * done) override {
+        if (np_ < 2) throw std::runtime_error("inkling2: batched steps need --np > 1");
+        step_slots(ids, n, done);
+    }
+    // --np sampling: temperature / top-k / top-p over the tokens within Kn::kSampleWindow x temperature of the best
+    // softcapped logit (tokens further down have probability < exp(-30) of the best's; the --np 1 sampler keeps them in
+    // its top-1024 window), ties by token id. The same window from the device candidates (pick_sampled) or a full logits
+    // row (pick_full), so a seeded request draws the same tokens alone and beside others.
+    uint32_t pick_window(std::vector<std::pair<float, int>> & c, Gen & g) const {
+        float x0 = -INFINITY;
+        for (const auto & e : c) x0 = std::max(x0, e.first);
+        const float floor_ = x0 - kSampleWindowHost * g.temp;
+        c.erase(std::remove_if(c.begin(), c.end(), [&](const std::pair<float, int> & e) { return e.first < floor_; }), c.end());
+        std::sort(c.begin(), c.end(), [](const std::pair<float, int> & a, const std::pair<float, int> & b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        const int k = std::min<int>(int(c.size()), g.top_k > 0 ? g.top_k : 1024);
+        std::vector<double> p(static_cast<size_t>(k));
+        double z = 0;
+        for (int i = 0; i < k; ++i) { p[size_t(i)] = std::exp(double(c[size_t(i)].first - c[0].first) / g.temp); z += p[size_t(i)]; }
+        int keep = k;
+        double cum = 0;
+        for (int i = 0; i < k; ++i) { cum += p[size_t(i)] / z; if (cum >= g.top_p) { keep = i + 1; break; } }
+        std::discrete_distribution<int> dist(p.begin(), p.begin() + keep);
+        return uint32_t(c[size_t(dist(g.rng))].second);
+    }
+    static constexpr float kSampleWindowHost = 16.0f;  // == tqllm_cuda::inkling2::kSampleWindow
+    uint32_t pick_full(const float * x, Gen & g) const {
+        const size_t V = size_t(m_.vocab());
+        if (g.temp <= 0.f) return uint32_t(std::max_element(x, x + V) - x);
+        std::vector<std::pair<float, int>> c;
+        const float x0 = *std::max_element(x, x + V), floor_ = x0 - kSampleWindowHost * g.temp;
+        for (size_t v = 0; v < V; ++v) if (x[v] >= floor_) c.emplace_back(x[v], int(v));
+        return pick_window(c, g);
+    }
+    // row: the candidates' row; fin_row: the hidden row for the full-logits fallback (more candidates than the buffer)
+    uint32_t pick_sampled(int row, int fin_row, Gen & g) {
+        std::vector<std::pair<float, int>> c;
+        const bool fits = m_.sample_list(row, c);
+        if (tqllm::debug_on("npstat")) {  // candidates a sampled token had (-1: more than the buffer)
+            static std::vector<int> seen;
+            seen.push_back(fits ? int(c.size()) : -1);
+            if (seen.size() == 256) {
+                std::sort(seen.begin(), seen.end());
+                std::fprintf(stderr, "inkling2: sampled candidates over 256 tokens: min %d median %d p90 %d max %d, %d over the buffer\n", seen.front(),
+                             seen[128], seen[230], seen.back(), int(std::count(seen.begin(), seen.end(), -1)));
+                seen.clear();
+            }
+        }
+        if (!fits) {
+            std::vector<float> lg;
+            m_.row_logits(fin_row, lg);
+            return pick_full(lg.data(), g);
+        }
+        return pick_window(c, g);
+    }
+    void emit_slot(Gen & g, uint32_t t) {
+        g.out.push_back(t);
+        if ((t == kEos && !g.ignore_eos) || g.out.size() >= g.count) g.done = true;
+    }
     bool has_drafter() const override { return mtp_; }
     bool native_mtp() const override { return mtp_; }
     std::string kernels() const override { return m_.kernels(); }
     // the engine picks each step's drafts (Inkling2SpecPolicy): tqserve then passes depth 0, not the MTP default of 4
     bool adaptive_depth() const override { return mtp_; }
-    void set_ignore_eos(bool on) override { ignore_eos_ = on; }
+    void set_ignore_eos(bool on) override { if (np_ > 1) gen_[size_t(cur_)].ignore_eos = on; else ignore_eos_ = on; }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float) override {
         temp_ = temperature > 0.f ? temperature : 0.f;
         top_p_ = top_p > 0.f && top_p <= 1.f ? top_p : 1.f;
         top_k_ = top_k;
         rng_.seed(seed);
+        if (np_ > 1) { Gen & g = gen_[size_t(cur_)]; g.temp = temp_; g.top_p = top_p_; g.top_k = top_k_; g.rng.seed(seed); }
     }
     bool incremental() const override { return true; }
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int d) override {
+        if (np_ > 1) { begin_slot(prompt, count); return; }
         if (prompt.empty()) throw std::runtime_error("inkling2: empty prompt");
         if (prompt.size() + 8 >= context_) throw std::runtime_error("inkling2: prompt fills the context");
         out_.clear(); steps_ = drafted_ = accepted_ = 0; count_ = count;
@@ -101,11 +314,26 @@ public:
         t1_ = std::chrono::steady_clock::now();
         prefill_us_ = uint64_t(std::chrono::duration<double, std::micro>(t1_ - t0).count());
         tok_ = pick(0);
-        pol_ = Inkling2SpecPolicy(fixed_d_);
+        pol_.next_request(fixed_d_);
         done_ = count == 0;
         if (!done_) emit(tok_);
     }
     bool spec_advance() override {
+        if (np_ > 1) {
+            if (owner_ == cur_) {  // alone in the workspace: the --np 1 step with the drafter
+                if (done_) return false;
+                if (!m_.reserve_seq(cur_, m_.length() + 2 + Inkling2SpecPolicy::kMaxL + 1)) { evict(); }
+                else return advance1();
+            }
+            Gen & g = gen_[size_t(cur_)];  // one slot running: the batched step with one row (the same arithmetic)
+            if (g.done) return false;
+            bool d = false;
+            step_slots(&cur_, 1, &d);
+            return !d;
+        }
+        return advance1();
+    }
+    bool advance1() {
         if (done_) return false;
         const int room = int(context_) - m_.length() - 1;
         if (room <= 1) { done_ = true; return false; }
@@ -120,6 +348,7 @@ public:
             if (mtp_ && temp_ <= 0.f) pol_.plain_done(own ? std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count() : -1.0);
             ctx_.push_back(uint32_t(t));
             ++steps_;
+            trace(0, 0, 0, std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count(), own);
             emit(tok_);
             return !done_;
         }
@@ -133,6 +362,7 @@ public:
             L = pol_.window(conf.data(), int(d.size()));
         } else m_.draft(int(tok_), d, L);
         L = std::min<int>(L, int(d.size()));
+        draft_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
         std::vector<int> blk(size_t(L) + 1);
         blk[0] = int(tok_);
         for (int i = 0; i < L; ++i) blk[size_t(i) + 1] = d[size_t(i)];
@@ -145,12 +375,31 @@ public:
         pol_.spec_done(a, L, secs, conf.empty() ? nullptr : conf.data());
         ctx_.insert(ctx_.end(), blk.begin(), blk.begin() + a + 1);
         ++steps_; drafted_ += uint64_t(L); accepted_ += uint64_t(a);
+        trace(int(d.size()), L, a, std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count(), secs > 0);
         for (int i = 0; i < a && !done_; ++i) emit(uint32_t(d[size_t(i)]));
         tok_ = uint32_t(nx[a]);
         if (!done_) emit(tok_);
         return !done_;
     }
+    // TQLLM_DEBUG=steptrace: one line per decode step: drafted, verified window, accepted, step ms, own timing (no expert move)
+    void trace(int drafted, int L, int a, double secs, bool own) const {
+        static const bool on = tqllm::debug_on("steptrace");
+        if (on) std::fprintf(stderr, "INKSTEP %llu drafted %d window %d accepted %d ms %.3f draft_ms %.3f own %d\n", (unsigned long long) steps_, drafted, L, a,
+                             secs * 1e3, drafted ? draft_s_ * 1e3 : 0.0, int(own));
+    }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
+        if (np_ > 1) {
+            Gen & g = gen_[size_t(cur_)];
+            if (owner_ == cur_) give_back(g);
+            if (stats) {
+                stats[0] = g.steps; stats[1] = g.drafted; stats[2] = g.accepted;
+                stats[3] = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - g.t1).count());
+                stats[4] = g.prefill_us;
+            }
+            g.done = true;
+            m_.release_seq(cur_);
+            return std::move(g.out);
+        }
         if (stats) {
             stats[0] = steps_; stats[1] = drafted_; stats[2] = accepted_;
             stats[3] = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1_).count());
@@ -158,8 +407,9 @@ public:
         }
         return std::move(out_);
     }
-    const std::vector<uint32_t> & spec_tokens(int) const override { return out_; }
+    const std::vector<uint32_t> & spec_tokens(int s) const override { return np_ > 1 && s != owner_ ? gen_.at(size_t(s)).out : out_; }
     std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & prompt, uint32_t count, int d, uint64_t * stats) override {
+        if (np_ > 1) select_slot(0);
         spec_begin(prompt, count, d);
         while (spec_advance()) {}
         return spec_finish(stats);
@@ -200,6 +450,9 @@ private:
     }
     Inkling2Model m_;
     uint32_t context_;
+    int np_ = 1, cur_ = 0;
+    std::vector<Gen> gen_;
+    std::vector<float> blg_;  // batched step logits (sampled rows)
     bool mtp_ = false, ignore_eos_ = false, done_ = true;
     float temp_ = 0.f, top_p_ = 1.f;
     int top_k_ = 0, fixed_d_ = 0;
@@ -212,14 +465,17 @@ private:
     size_t reused_ = 0;
     uint32_t tok_ = 0, count_ = 0;
     uint64_t steps_ = 0, drafted_ = 0, accepted_ = 0, prefill_us_ = 0;
+    double draft_s_ = 0;  // the last spec step's draft time (TQLLM_DEBUG=steptrace)
     Inkling2SpecPolicy pol_;
     std::chrono::steady_clock::time_point t1_;
 };
 }  // namespace
 
 std::unique_ptr<Engine> make_inkling2_engine(const std::string & dir, uint32_t context, bool mtp, bool exact, const std::string & draft_model,
-                                            int expert_kernels) {
-    return std::make_unique<Inkling2Engine>(dir, context, mtp, exact, draft_model, expert_kernels);
+                                            int expert_kernels, int slots) {
+    if (mtp && draft_model.empty() && !std::filesystem::is_directory(dir))  // before the load: a GGUF has no mtp.safetensors
+        throw std::runtime_error("inkling2: --mtp reads mtp.safetensors of the checkpoint folder; with a GGUF use -md DIR (a DFlash2 drafter folder)");
+    return std::make_unique<Inkling2Engine>(dir, context, mtp, exact, draft_model, expert_kernels, slots);
 }
 
 }  // namespace tqllm

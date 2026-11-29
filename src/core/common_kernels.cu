@@ -36,6 +36,33 @@ __global__ void mv_splitk_k(const float * w, const float * x, float * partial, i
     if (threadIdx.x == 0) partial[(size_t(t) * rows + r) * splits + sp] = acc;
 }
 
+// grid (rows, splits, input groups of NT): the same column slices and block sums as mv_splitk_k for NT inputs at once
+// (each weight read once per group instead of once per input; per input the same products in the same order, so the
+// same bits). A prompt chunk of 512 rows re-read the FP32 mHC / router / gate matrices 512 times (GB10 1.5K prompt: 2.5 s
+// of 14 s GPU time).
+template <int NT>
+__global__ void mv_splitk_n_k(const float * w, const float * x, float * partial, int rows, int cols, int splits, int n_all) {
+    __shared__ float red[32];
+    const int r = blockIdx.x, sp = blockIdx.y, t0 = blockIdx.z * NT, n = min(NT, n_all - t0);
+    x += size_t(t0) * cols;
+    partial += size_t(t0) * rows * splits;
+    const int per = (cols + splits - 1) / splits, c0 = sp * per, c1 = min(cols, c0 + per);
+    const float * row = w + size_t(r) * cols;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.f;
+    for (int c = c0 + threadIdx.x; c < c1; c += blockDim.x) {
+        const float wv = row[c];
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            if (t < n) acc[t] += wv * x[size_t(t) * cols + c];
+    }
+    for (int t = 0; t < n; ++t) {
+        const float v = block_sum(acc[t], red);
+        if (threadIdx.x == 0) partial[(size_t(t) * rows + r) * splits + sp] = v;
+    }
+}
+
 __global__ void splitk_sum_k(const float * partial, float * y, int count, int splits) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
@@ -123,7 +150,9 @@ void mv_f32(const float * w, const float * x, float * y, int rows, int cols, int
 }
 void mv_f32_splitk(const float * w, const float * x, float * y, float * partial, int rows, int cols, int n, int splits,
                        cudaStream_t s) {
-    mv_splitk_k<<<dim3(rows, splits, n), 256, 0, s>>>(w, x, partial, rows, cols, splits);
+    // groups of 8 inputs (16 / 32 spill: GB10 2,800 x 288 x 4096 takes 16 / 22 / 41 ms at 8 / 16 / 32)
+    if (n > 1) mv_splitk_n_k<8><<<dim3(rows, splits, (n + 7) / 8), 256, 0, s>>>(w, x, partial, rows, cols, splits, n);
+    else mv_splitk_k<<<dim3(rows, splits, n), 256, 0, s>>>(w, x, partial, rows, cols, splits);
     check_launch("common kernel: ");
     splitk_sum_k<<<blocks(rows * n, 256), 256, 0, s>>>(partial, y, rows * n, splits);
     check_launch("common kernel: ");

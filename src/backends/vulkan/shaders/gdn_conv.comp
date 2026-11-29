@@ -1,0 +1,21 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Gated DeltaNet causal conv for one token: out[j] = silu(sum_t hist[t][j] w[j][t] + x[j] w[j][K-1]); the history
+// (K-1 rows of width) shifts by one row.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) buffer H { float hist[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform Push { uint width, kernel; } p;
+void main() {
+    const uint j = gl_GlobalInvocationID.x;
+    if (j >= p.width) return;
+    const uint K = p.kernel;
+    float sum = x[j] * w[j * K + K - 1u];
+    for (uint t = 0u; t + 1u < K; ++t) sum = fma(hist[t * p.width + j], w[j * K + t], sum);
+    o[j] = sum * sigmoid(sum);
+    for (uint t = 0u; t + 2u < K; ++t) hist[t * p.width + j] = hist[(t + 1u) * p.width + j];
+    hist[(K - 2u) * p.width + j] = x[j];
+}

@@ -38,7 +38,7 @@ template <int QG> struct AttnDecodeSmem { float qs[QG][HD], rsv[QG][DR], wm[4][Q
 
 // decode / verify: block (split, kv head g, query i) of 128, warp w < QG prepares query head g * QG + w; every warp then
 // takes every 4th key of the split and scores it against all QG heads (one K / V read per group)
-template <int QG>
+template <int QG, bool PAGED = false>
 __device__ __forceinline__ void attn_decode_body(const inkling2::Blk & b, const Inkling2AttnArgs & a, AttnDecodeSmem<QG> & S) {
     const int split = b.x, g = b.y, i = b.z, t = b.t, lane = t % 32, warp = t / 32;
     const int pos = *a.dpos + i;
@@ -73,7 +73,9 @@ __device__ __forceinline__ void attn_decode_body(const inkling2::Blk & b, const 
     const float scale = rsqrtf(float(HD));
     const int hh = lane >> 4, r = lane & 15;
     for (int key = k0 + warp; key < k1; key += 4) {
-        const size_t row = (size_t(a.ring ? key % a.ring : key) * a.kvheads + g) * HD + lane * 4;
+        const int lr = a.ring ? key % a.ring : key;
+        const int pr = PAGED ? a.pages[lr / inkling2::kPageRows] * inkling2::kPageRows + lr % inkling2::kPageRows : lr;
+        const size_t row = (size_t(pr) * a.kvheads + g) * HD + lane * 4;
         const __nv_bfloat162 * kp = reinterpret_cast<const __nv_bfloat162 *>(a.kc + row);
         const __nv_bfloat162 * vp = reinterpret_cast<const __nv_bfloat162 *>(a.vc + row);
         const float2 ka = __bfloat1622float2(kp[0]), kb = __bfloat1622float2(kp[1]);

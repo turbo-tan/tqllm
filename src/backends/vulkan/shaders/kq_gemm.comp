@@ -1,0 +1,150 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// Resident experts' matrix rows for many (token, expert) pairs at once (prompt chunks), bit-identical to the CPU experts
+// (cpu_kquant.cpp, kq_matvec) and to kq_rows.comp: the same integer block sums, then block = d * float(isum) -
+// dmin * float(msum) (Q6_K: d * float(isum - 32 corr)) and row = sum over blocks in order of x_d[b] * block, each float
+// operation rounded once. A workgroup computes 64 rows x up to 64 pairs of one slot (one entry of the tile list): per
+// 16-column step the weights are decoded into shared memory as sub-block scale x code and the int8 activations widened,
+// the lanes accumulate 4 rows x 4 pairs in FP32 (|step sum| < 2^24: exact) and move each step into int32. FMT: 12 Q4_K,
+// 13 Q5_K, 14 Q6_K, in the file layout (the hot pools).
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer W { uint8_t wb[]; };
+layout(std430, binding = 0) readonly buffer W32 { uint w32[]; };
+layout(std430, binding = 1) readonly buffer X { uint xw[]; };       // int8 activations [act][cols], 4 per word
+layout(std430, binding = 2) readonly buffer XD { float xd[]; };     // [act][cols / 256]
+layout(std430, binding = 3) readonly buffer XS { int16_t xs[]; };   // [act][cols / 16]
+layout(std430, binding = 4) readonly buffer Tiles { uvec4 tiles[]; };  // slot, first pair, pairs (<= 64), -
+layout(std430, binding = 5) readonly buffer Pairs { uvec2 pairs[]; };  // activation row, output row
+layout(std430, binding = 6) writeonly buffer Y { float y[]; };      // [output row][rows]
+layout(push_constant) uniform Push { uint cols, rows, row_bytes, slot_bytes; } p;
+#if FMT == 12
+const uint BB = 144u, GROUPS = 8u;
+#elif FMT == 13
+const uint BB = 176u, GROUPS = 8u;
+#else
+const uint BB = 210u, GROUPS = 16u;
+#endif
+shared vec4 As[16 * 64 / 4];   // [k][row]: scale x code
+shared vec4 Bs[16 * 64 / 4];   // [k][pair]: int8 activation
+shared int sc[64][16];         // per row: the sub-block scales of the block (Q4_K / Q5_K: 8 of 32 values, Q6_K: 16 of 16)
+shared int m16[64][16];        // per row: the coefficient of each 16-value activation sum (Q4_K / Q5_K: min, Q6_K: scale)
+shared float rd[64], rdm[64];  // per row: d, dmin
+shared int ts[64][16];         // per pair: the activation's 16-value sums of the block
+shared float td[64];           // per pair: the activation's block scale
+
+uint byte_at(uint at) { return uint(wb[at]); }
+float half_at(uint at) { return unpackHalf2x16(byte_at(at) | (byte_at(at + 1u) << 8)).x; }
+
+void main() {
+    const uvec4 tile = tiles[gl_WorkGroupID.y];
+    const uint lane = gl_LocalInvocationID.x, tm = lane % 16u, tn = lane / 16u, r0 = gl_WorkGroupID.x * 64u;
+    const uint slot_base = tile.x * p.slot_bytes;
+    const uint nb = p.cols / 256u;
+    // the lane's decode jobs: row lr (4 columns 4 lc ..), pair lr's activation (4 columns 4 lc ..)
+    const uint lr = lane / 4u, lc = lane % 4u;
+    const uint wrow = slot_base + min(r0 + lr, p.rows - 1u) * p.row_bytes;
+    const uint act = pairs[tile.y + min(lr, tile.z - 1u)].x;
+    precise vec4 s[4];
+    ivec4 iacc[4];
+    for (uint j = 0u; j < 4u; ++j) { s[j] = vec4(0.0); iacc[j] = ivec4(0); }
+    for (uint b = 0u; b < nb; ++b) {
+        barrier();
+        if (lane < 64u) {  // row metadata of block b
+            const uint blk = slot_base + min(r0 + lane, p.rows - 1u) * p.row_bytes + b * BB;
+#if FMT == 12 || FMT == 13
+            rd[lane] = half_at(blk); rdm[lane] = half_at(blk + 2u);
+            for (uint j = 0u; j < 8u; ++j) {
+                int d, m;
+                const uint q = blk + 4u;
+                if (j < 4u) { d = int(byte_at(q + j) & 63u); m = int(byte_at(q + j + 4u) & 63u); }
+                else {
+                    d = int((byte_at(q + j + 4u) & 0xfu) | ((byte_at(q + j - 4u) >> 6) << 4));
+                    m = int((byte_at(q + j + 4u) >> 4) | ((byte_at(q + j) >> 6) << 4));
+                }
+                sc[lane][j] = d;
+                m16[lane][2u * j] = m; m16[lane][2u * j + 1u] = m;
+            }
+#else
+            rd[lane] = half_at(blk + 208u);
+            for (uint g = 0u; g < 16u; ++g) { const int v = int(int8_t(wb[blk + 192u + g])); sc[lane][g] = v; m16[lane][g] = v; }
+#endif
+        } else if (lane < 128u) {  // pair metadata of block b
+            const uint t = lane - 64u, a = pairs[tile.y + min(t, tile.z - 1u)].x;
+            td[t] = xd[a * nb + b];
+            for (uint g = 0u; g < 16u; ++g) ts[t][g] = int(xs[a * (p.cols / 16u) + 16u * b + g]);
+        }
+        barrier();
+        for (uint st = 0u; st < 16u; ++st) {
+            const uint cb = 16u * st + 4u * lc;  // column in the block of this lane's 4 weights / activations
+            {
+                const uint blk = wrow + b * BB;
+                uint c[4];
+#if FMT == 12 || FMT == 13
+                const uint g = cb / 32u, hi = g % 2u;
+                const uint qv = w32[(blk + (FMT == 12 ? 16u : 48u) + 32u * (cb / 64u) + (cb % 32u)) / 4u] >> (4u * hi);
+#if FMT == 13
+                const uint hv = w32[(blk + 16u + (cb % 32u)) / 4u] >> g;
+#endif
+                for (uint e = 0u; e < 4u; ++e) {
+                    c[e] = (qv >> (8u * e)) & 0xfu;
+#if FMT == 13
+                    c[e] |= ((hv >> (8u * e)) & 1u) << 4;
+#endif
+                }
+#else
+                const uint g = cb / 16u, n = cb / 128u, l = cb % 128u;
+                for (uint e = 0u; e < 4u; ++e) {
+                    const uint lo = byte_at(blk + 64u * n + (l + e) % 64u), hb = byte_at(blk + 128u + 32u * n + (l + e) % 32u);
+                    c[e] = ((lo >> (4u * (l / 64u))) & 0xfu) | (((hb >> (2u * (l / 32u))) & 3u) << 4);
+                }
+#endif
+                const int scale = sc[lr][g];
+                for (uint e = 0u; e < 4u; ++e) As[((4u * lc + e) * 64u + lr) / 4u][lr % 4u] = float(scale * int(c[e]));
+                const int u = int(xw[(act * p.cols + 256u * b + cb) / 4u]);
+                for (uint e = 0u; e < 4u; ++e) Bs[((4u * lc + e) * 64u + lr) / 4u][lr % 4u] = float(bitfieldExtract(u, int(8u * e), 8));
+            }
+            barrier();
+            vec4 f[4];
+            for (uint j = 0u; j < 4u; ++j) f[j] = vec4(0.0);
+            [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+                const vec4 a = As[k * 16u + tm], x = Bs[k * 16u + tn];
+                for (uint j = 0u; j < 4u; ++j) f[j] = fma(a, vec4(x[j]), f[j]);
+            }
+            for (uint j = 0u; j < 4u; ++j) iacc[j] += ivec4(f[j]);
+            barrier();
+        }
+        // block end: the integer sums are final; the float steps of kq_matvec, in its order
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint t = 4u * tn + j;
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint r = 4u * tm + i;
+                int ms = 0;
+                for (uint g = 0u; g < 16u; ++g) ms += m16[r][g] * ts[t][g];
+#if FMT == 14
+                precise float v = rd[r] * float(iacc[j][i] - 32 * ms);
+#else
+                precise float t1 = rd[r] * float(iacc[j][i]);
+                precise float t2 = rdm[r] * float(ms);
+                precise float v = t1 - t2;
+#endif
+                precise float tt = td[t] * v;
+                s[j][i] = s[j][i] + tt;
+            }
+            iacc[j] = ivec4(0);
+        }
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint t = 4u * tn + j;
+        if (t >= tile.z) continue;
+        const uint orow = pairs[tile.y + t].y;
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint r = r0 + 4u * tm + i;
+            if (r < p.rows) y[orow * p.rows + r] = s[j][i];
+        }
+    }
+}

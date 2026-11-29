@@ -628,6 +628,18 @@ struct K3 final : WeightFormat {
                        cudaStream_t stream) const override {
         expert_matvec_u4h(2, m, x, y, rows, ids, n, topk, per_expert_input, stream);
     }
+    // verify blocks (GLM-5.3-Flash Q3_K experts): one read of an expert for every row routed to it, per row the same
+    // k split and reduction as expert_matvec (test-expert-dedup)
+    bool has_expert_dedup() const override { return true; }
+    void expert_matvec_dedup(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * dmap, int groups, cudaStream_t s) const override {
+        tqllm_cuda::k_expert_matvec_dedup(2, static_cast<const uint8_t *>(m.p), m.aux, x, y, rows, m.cols, dmap, groups, s);
+    }
+    void expert_matvec_dedup2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows,
+                              const int * dmap, int groups, cudaStream_t s) const override {
+        if (a.cols != b.cols) throw std::runtime_error("K3: paired dedup experts need equal columns");
+        tqllm_cuda::k_expert_matvec_dedup2(2, static_cast<const uint8_t *>(a.p), a.aux, static_cast<const uint8_t *>(b.p), b.aux, x, ya, yb,
+                                           rows, a.cols, dmap, groups, s);
+    }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
         return gemm_ld(m, x, y, n, m.rows, s);
     }
@@ -1073,9 +1085,9 @@ struct Udq final : WeightFormat {
         tqllm_cuda::k_expert_matvec(fmt, static_cast<const uint8_t *>(m.p), m.aux, x, y,
                                   rows, m.cols, ids, n, topk, per_expert_input, stream);
     }
-    // IQ2_XXS / IQ2_XS / IQ2_S: the dedup kernels (one read of an expert's weights for all verify rows that route to it);
-    // per row the same k split, MMA order and warp reduction as the per-assignment kernel, so the same output bits
-    bool has_expert_dedup() const override { return fmt >= 8 && fmt <= 10; }
+    // IQ2_XXS / IQ2_XS / IQ2_S, Q2_K: the dedup kernels (one read of an expert's weights for all verify rows that route to
+    // it); per row the same k split, MMA order and warp reduction as the per-assignment kernel, so the same output bits
+    bool has_expert_dedup() const override { return (fmt >= 8 && fmt <= 10) || fmt == 12; }
     void expert_matvec_dedup(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * dmap, int groups, cudaStream_t s) const override {
         tqllm_cuda::k_expert_matvec_dedup(fmt, static_cast<const uint8_t *>(m.p), m.aux, x, y, rows, m.cols, dmap, groups, s);
     }

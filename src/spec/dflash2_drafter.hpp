@@ -35,6 +35,10 @@ public:
     size_t device_bytes() const { return bytes_; }
     // stop a chain at the first draft below this probability among its position's 16 best (0: always block - 1)
     void set_tau(float t) { tau_ = t; }
+    // Several sequences (serving slots) share the weights; each has its own K/V ring. Sequence 0 exists from the start;
+    // inject / draft run on the selected one.
+    void set_sequences(int n);
+    void select_sequence(int s);
 
     // features [n][features()] BF16 of positions pos0 .. pos0 + n - 1 into every layer's K/V ring
     void inject(const __nv_bfloat16 * feats, int n, uint32_t pos0);
@@ -62,6 +66,7 @@ private:
     uint32_t mask_id_ = 0;
     std::vector<int> layers_;
     std::vector<Layer> L_;
+    std::vector<std::vector<__nv_bfloat16 *>> rings_;  // per sequence: [layer * 2 + side] K / V ring
     Mat fc_, sel_hidden_;
     Rows w_kv_all_;
     const float * enc_norm_ = nullptr, * out_norm_ = nullptr;

@@ -348,14 +348,38 @@ template<bool WIDE, bool STAGE = false> __global__ void __launch_bounds__(256) d
     }
 }
 }
+static size_t dedup_smem(int k) { return size_t(tqllm_cuda::kDedupCols) * k * sizeof(__half); }  // k < 3072: at most 48 KB
+static size_t dedup_staged(int k) { return dedup_smem(k) + size_t(64) * (k / 64) * 18; }    // + the block's 64 rows of weights
+int gsq_q2_dedup_variant(int k, size_t smem_optin) { return k >= 3072 ? 0 : dedup_staged(k) <= smem_optin ? 1 : 2; }
+// Flash-Next gate / up (k = 2560) stage 86 KB: over the default 48 KB, so they ran the narrow form (byte loads from global
+// memory, 302 us a call, 39 % of a GB10 decode step on ISTA's Q2_0 file); the opt-in limit (~99 KB on sm_86 / sm_12x) fits it
+static size_t dedup_optin() {
+    static const size_t v = [] {
+        int dev = 0, b = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&b, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return size_t(48 * 1024);
+        }
+        return std::max(size_t(48 * 1024), size_t(b));
+    }();
+    return v;
+}
 void gsq_q2_expert_dedup(const void * w, const __half * x, __nv_bfloat16 * y, int r, int k, const int * dmap, int groups, cudaStream_t s) {
     shape(w, x, y, r, k, 1, 1);
     if (!dmap || groups <= 0 || groups > 65535) throw std::invalid_argument("GSQ Q2_0: invalid dedup map");
     const unsigned gy = unsigned(std::min(groups, tqllm_cuda::kDedupGridGroups));
-    if (k >= 3072) { dot_dedup<true><<<dim3(unsigned((r + 7) / 8), gy), 256, 0, s>>>(static_cast<const unsigned char *>(w), x, y, r, k, dmap, groups); return; }
-    const size_t smem = size_t(tqllm_cuda::kDedupCols) * k * sizeof(__half);  // k < 3072: at most 48 KB
-    const size_t staged = smem + size_t(64) * (k / 64) * 18;  // + the block's 64 rows of weights
-    if (staged <= 48 * 1024) {
+    const int variant = gsq_q2_dedup_variant(k, dedup_optin());
+    if (variant == 0) { dot_dedup<true><<<dim3(unsigned((r + 7) / 8), gy), 256, 0, s>>>(static_cast<const unsigned char *>(w), x, y, r, k, dmap, groups); return; }
+    const size_t smem = dedup_smem(k), staged = dedup_staged(k);
+    if (variant == 1) {
+        if (staged > 48 * 1024) {
+            static size_t raised = 0;  // the kernel's opt-in, raised once per larger size (a host-side attribute, not per stream)
+            if (staged > raised) {
+                if (cudaFuncSetAttribute(dot_dedup<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(staged)) != cudaSuccess)
+                    throw std::runtime_error("GSQ Q2_0: dedup shared memory opt-in failed");
+                raised = staged;
+            }
+        }
         dot_dedup<false, true><<<dim3(unsigned((r + 63) / 64), gy), 256, staged, s>>>(static_cast<const unsigned char *>(w), x, y, r, k, dmap, groups);
         return;
     }

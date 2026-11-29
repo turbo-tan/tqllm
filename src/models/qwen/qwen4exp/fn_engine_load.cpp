@@ -285,7 +285,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                                                run.small_card, f.tier != nullptr);
         f.drafts = plan.drafts;
         if (plan.adaptive) {
-            run.draft_tau = 0.9f;
+            run.draft_tau = tqllm::flashnext::kDraftTau;
             run.predict_n = 6;
         }
     }
@@ -752,8 +752,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               seen.push_back(id);
               const int pf = tqllm_cuda::calibrate_dedup_pf(id, static_cast<const uint8_t *>(g.p), g.aux, static_cast<const uint8_t *>(u.p), u.aux,
                                                             c.expert_ff, c.hidden, g.rows / c.expert_ff, nullptr);
-              if (pf == INT32_MAX) std::fprintf(stderr, "tqllm: paired %s experts: no prefetch (never faster here)\n", g.fmt->name());
-              else std::fprintf(stderr, "tqllm: paired %s experts: prefetch from %d groups\n", g.fmt->name(), pf);
+              const char * fast = tqllm_cuda::dedup_fast_enabled(id) ? ", decode kernel" : "";
+              if (pf == INT32_MAX) std::fprintf(stderr, "tqllm: paired %s experts: no prefetch (never faster here)%s\n", g.fmt->name(), fast);
+              else std::fprintf(stderr, "tqllm: paired %s experts: prefetch from %d groups%s\n", g.fmt->name(), pf, fast);
           }
       }
       // spec_begin grows pinned residuals to the actual prompt, not the configured slot capacity.

@@ -1,0 +1,26 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// gdn_conv.comp over n consecutive tokens (x and out [n][width]); each channel walks the tokens in order.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) buffer H { float hist[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform Push { uint width, kernel, n; } p;
+void main() {
+    const uint j = gl_GlobalInvocationID.x;
+    if (j >= p.width) return;
+    const uint K = p.kernel;
+    float h[8];  // kernel <= 9
+    for (uint t = 0u; t + 1u < K; ++t) h[t] = hist[t * p.width + j];
+    for (uint t = 0u; t < p.n; ++t) {
+        const float xv = x[t * p.width + j];
+        float sum = xv * w[j * K + K - 1u];
+        for (uint u = 0u; u + 1u < K; ++u) sum = fma(h[u], w[j * K + u], sum);
+        o[t * p.width + j] = sum * sigmoid(sum);
+        for (uint u = 0u; u + 2u < K; ++u) h[u] = h[u + 1u];
+        h[K - 2u] = xv;
+    }
+    for (uint t = 0u; t + 1u < K; ++t) hist[t * p.width + j] = h[t];
+}

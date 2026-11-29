@@ -78,6 +78,8 @@ size_t glm_dsa_select_bytes(int tokens, int P);
 void glm_dsa_select(const float * q, const float * w, const float * pooled, int D, int r, int pools, int tokens, int pos0,
                     void * scratch, size_t scratch_bytes, int * cells, int * count, int stride, cudaStream_t s);
 // glm_mla_attn over each token's cell list instead of every position before it
+// tests: true runs the per-head sparse attention kernel (the grouped one must give its bits)
+void glm_mla_sparse_per_head(bool on);
 void glm_mla_attn_sparse(const float * qabs, const float * lat, float * kv, int heads, int R, const int * cells,
                          const int * count, int stride, float scale, int tokens, cudaStream_t s);
 void glm_mla_attn_sparse(const float * qabs, const __half * lat, float * kv, int heads, int R, const int * cells,

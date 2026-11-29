@@ -145,6 +145,13 @@ struct TrunkPlan { int recv_from = -1, send_to = -1, root = 0; uint32_t lo = 0, 
 inline TrunkPlan trunk_plan(const LayerRange & lr, int rank, int world) {
     return {rank > 0 ? rank - 1 : -1, rank + 1 < world ? rank + 1 : -1, world - 1, lr.lo, lr.hi};
 }
+// A head_only forward sends its rows to the next rank from a staging copy on a second stream (the rank goes on with its next
+// chunk) when it has kPipeRows+ rows, or is any chunk of a multi-chunk prompt: its kTail snapshot tail (64 rows) ran under
+// the divergence check (an all-gather), which made the first rank wait for the last rank's previous chunk before it ran
+// its own tail (2x 3090, 32K: 0.55 s of the first token). Decode / verify forwards and one-chunk prompts keep the check.
+inline bool pipelined_forward(bool to_all, int rows, int pipe_rows, bool prompt_chunk, bool capture) {
+    return !to_all && !capture && (rows >= pipe_rows || prompt_chunk);
+}
 // Host RAM per rank (Flash-Next on discrete cards: `limited`, `cap` = the expert bytes its box can pin and keep its reserve):
 // the ranks that cannot hold even the cheapest layer (refused at start), and whether the last rank, which also holds the
 // head's prompt buffers, has the least room while another rank has more (then the box with the most RAM should be last)

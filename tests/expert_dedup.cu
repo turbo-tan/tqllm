@@ -123,8 +123,75 @@ static void run(uint32_t type, int rows, int cols, bool per_expert, const std::v
     }
     std::printf("dedup %s rows %d cols %d per_expert %d: %d groups for %d assignments, bit-identical\n", m.fmt->name(), rows, cols, per_expert, groups, A);
 }
+// The IQ3_XXS / IQ2_S decode kernel (quant_u4h_dedup.inc) against u4h_matvec_k's dedup launch it replaces, single and
+// paired, tiled and not: d drawn over every finite FP16 (zero, subnormal, negative, large) when wide_d, 1-8 columns per
+// group, more groups than the launch grid, and the padded device map.
+static void fast_vs_old(uint32_t type, int rows, int cols, const std::vector<int> & slots, bool wide_d) {
+    const int experts = 6;
+    uint64_t elems = 0, bytes = 0; require(gguf_block_layout(type, elems, bytes), "block layout");
+    std::mt19937 rng(type * 7 + rows + cols + int(slots.size()) + wide_d);
+    std::vector<char> raw(size_t(experts) * rows * cols / elems * bytes);
+    for (auto & b : raw) b = char(rng());
+    for (size_t b = 0; b < raw.size(); b += bytes) {
+        uint16_t d = uint16_t(rng());
+        if (!wide_d) { const auto h = __float2half_rn(0.02f); std::memcpy(&d, &h, 2); }
+        else while ((d & 0x7C00) == 0x7C00) d = uint16_t(rng());  // inf / NaN scales make every output NaN
+        std::memcpy(raw.data() + b, &d, 2);
+    }
+    std::vector<std::unique_ptr<Device<char>>> owned;
+    Upload up = [&](const void * h, size_t nb) { owned.push_back(std::make_unique<Device<char>>(nb)); check(cudaMemcpy(owned.back()->p, h, nb, cudaMemcpyHostToDevice)); return (const void *)owned.back()->p; };
+    const Mat m = weight_format(type)->load(raw, experts * rows, cols, up, nullptr);
+    const int fmt = m.fmt->u4h_id();
+    require(tqllm_cuda::dedup_fast_enabled(fmt), "decode dedup kernel not enabled for this format");
+    const int A = int(slots.size()), n = A / 4;
+    std::vector<__half> x(size_t(cols) * n);
+    for (auto & v : x) v = __float2half_rn(float(int(rng() % 2001) - 1000) / 1000.f);
+    Device<__half> dx(x.size()); dx.put(x);
+    int groups = 0; auto map = dedup_map(slots, 4, false, groups);
+    map.resize(map.size() + size_t(200) * tqllm_cuda::kDedupStride, -1);
+    Device<int> dm(map.size()); dm.put(map);
+    const int bpb = tqllm_cuda::tiled_block_bytes(fmt);
+    const size_t tb = size_t(experts) * rows * (cols / 32) * bpb;
+    std::vector<char> h(tb), tiled(tb);
+    check(cudaMemcpy(h.data(), m.p, tb, cudaMemcpyDeviceToHost));
+    tqllm_cuda::tile_expert_rows(h.data(), tiled.data(), experts * rows, cols, bpb);
+    Device<char> dt(tb); check(cudaMemcpy(dt.p, tiled.data(), tb, cudaMemcpyHostToDevice));
+    for (bool tl : {false, true}) {
+        Mat mm = m; if (tl) mm.p = dt.p;
+        tqllm_cuda::set_tiled_experts(tl);
+        std::vector<__nv_bfloat16> out[2][3];
+        for (int fast = 0; fast < 2; ++fast) {
+            tqllm_cuda::set_dedup_fast(fmt, fast == 1);
+            Device<__nv_bfloat16> y1(size_t(A) * rows), ya(size_t(A) * rows), yb(size_t(A) * rows);
+            mm.fmt->expert_matvec_dedup(mm, dx.p, y1.p, rows, dm.p, groups + (tl ? 200 : 0), nullptr);
+            mm.fmt->expert_matvec_dedup2(mm, mm, dx.p, ya.p, yb.p, rows, dm.p, groups + (tl ? 0 : 200), nullptr);
+            check(cudaDeviceSynchronize());
+            out[fast][0] = y1.get(size_t(A) * rows), out[fast][1] = ya.get(size_t(A) * rows), out[fast][2] = yb.get(size_t(A) * rows);
+        }
+        tqllm_cuda::set_dedup_fast(fmt, true);
+        tqllm_cuda::set_tiled_experts(false);
+        for (int q = 0; q < 3; ++q)
+            require(std::memcmp(out[0][q].data(), out[1][q].data(), out[0][q].size() * 2) == 0, "decode dedup kernel differs from u4h_matvec_k");
+    }
+    std::printf("decode dedup kernel %s rows %d cols %d, %d groups, d %s: bit-identical to u4h_matvec_k (single, paired, tiled or not)\n",
+                m.fmt->name(), rows, cols, groups, wide_d ? "every finite FP16" : "0.02");
+}
+static std::vector<int> group_sizes() {  // groups of 1, 2, 3, 6, 8 and 8 columns, 7 tokens
+    std::vector<int> s;
+    const int sizes[] = {1, 2, 3, 6, 8, 8};
+    for (int e = 0; e < 6; ++e) s.insert(s.end(), size_t(sizes[e]), e);
+    return s;
+}
 int main() {
     try {
+        for (uint32_t type : {uint32_t(GGML_IQ3_XXS), uint32_t(GGML_IQ2_S)})
+            for (bool wide : {false, true}) {
+                fast_vs_old(type, 64, 2560, kLight, wide);
+                fast_vs_old(type, 640, 2560, heavy(), wide);
+                fast_vs_old(type, 32, 256, many(), wide);
+                fast_vs_old(type, 64, 768, skipped(), wide);
+                fast_vs_old(type, 32, 2560, group_sizes(), wide);
+            }
         for (bool pe : {false, true}) {
             run(GGML_IQ4_NL, 40, 256, pe);
             run(GGML_IQ3_XXS, 40, 512, pe);
@@ -152,6 +219,11 @@ int main() {
             run(GGML_IQ3_S, 40, 768, pe, skipped());
             run(GGML_IQ3_XXS, 40, 2560, pe, skipped());
             run(GGML_GSQ_Q2_0, 136, 640, pe, skipped());
+            run(GGML_Q2_K, 40, 4096, pe, heavy());  // GLM-5.3-Flash experts: gate / up (Q2_K), down (Q3_K / Q2_K)
+            run(GGML_Q2_K, 24, 2048, pe, many());
+            run(GGML_Q3_K, 40, 4096, pe, heavy());
+            run(GGML_Q3_K, 24, 2048, pe, skipped());
+            run(GGML_Q4_K, 40, 4096, pe, heavy());
         }
         std::puts("expert dedup PASS");
     } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }

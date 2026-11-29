@@ -154,13 +154,15 @@ struct Engine {
 // `slots` sequences share the weights; each gets `context` positions.
 // GLM-5.3-Flash (GGUF arch glm5-next / glm5next), src/models/glm/glm5next/glm5next.cpp; split GGUFs open from any shard
 bool is_glm5next_gguf(const std::string & path);
-std::unique_ptr<Engine> make_glm5next_engine(const std::string & path, uint32_t context);
 bool is_minimax_gguf(const std::string & path);
 // Inkling-2-Mini (HF folder, Inkling2LoopForConditionalGeneration), src/models/inkling2/loop; MTP from mtp.safetensors
 std::unique_ptr<Engine> make_inkling2_engine(const std::string & dir, uint32_t context, bool mtp, bool exact = true, const std::string & draft_model = {},
-                                            int expert_kernels = -1);
+                                            int expert_kernels = -1, int slots = 1);
 // tensor parallelism over linked boxes: world ranks, rank 0 at peer:port (rank 0 listens there for the others)
 struct TpConfig { int rank = 0, world = 1; std::string peer; int port = 29600; };
+// draft: a DFlash2 GGUF (-md); slots: --np; tp: tensor parallel over boxes (rank 0 serves, rank 1 runs glm-gpu --tp-rank 1)
+std::unique_ptr<Engine> make_glm5next_engine(const std::string & path, uint32_t context, const std::string & draft = {}, int slots = 1,
+                                             const TpConfig & tp = {});
 std::unique_ptr<Engine> make_minimax_engine(const std::string & path, uint32_t context, const std::string & draft = "",
                                             const std::string & tokenizer = "", const TpConfig & tp = {},
                                             const std::string & hot_map = "",  // routing counts: preload the hot experts
