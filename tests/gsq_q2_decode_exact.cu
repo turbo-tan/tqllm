@@ -32,8 +32,8 @@ __global__ void old_dot_warp(const unsigned char * weights, const __half * x, __
     if (!lane) y[int64_t(assignment) * rows + row] = __float2bfloat16_rn(expert < 0 || expert >= experts ? nanf("") : sum);
 }
 
-int main() {
-    const int rows = 2560, cols = 640, experts = 64, topk = 10, n = 4, A = n * topk, DS = tqllm_cuda::kDedupStride, DC = tqllm_cuda::kDedupCols;
+static bool run(int rows, int cols) {
+    const int experts = 64, topk = 10, n = 4, A = n * topk, DS = tqllm_cuda::kDedupStride, DC = tqllm_cuda::kDedupCols;
     std::mt19937 rng(5);
     std::vector<unsigned char> w(size_t(experts) * rows * (cols / 64) * 18);
     for (auto & b : w) b = rng() & 255;
@@ -62,14 +62,26 @@ int main() {
         }
         int * dm; cudaMalloc(&dm, map.size() * 4); cudaMemcpy(dm, map.data(), map.size() * 4, cudaMemcpyHostToDevice);
         tqllm_cuda::gsq_q2_expert_dedup(dw, dx, y2, rows, cols, dm, g, nullptr);
-        if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("FAIL cuda\n"); return 1; }
+        if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("FAIL cuda\n"); return false; }
         std::vector<uint16_t> a(size_t(A) * rows), b(a.size()), c(a.size());
         cudaMemcpy(a.data(), y0, a.size() * 2, cudaMemcpyDeviceToHost); cudaMemcpy(b.data(), y1, b.size() * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(c.data(), y2, c.size() * 2, cudaMemcpyDeviceToHost);
         const bool g1 = std::memcmp(a.data(), b.data(), a.size() * 2) == 0, g2 = std::memcmp(a.data(), c.data(), a.size() * 2) == 0;
-        std::printf("%s input: grouped %s, dedup %s\n", per ? "assignment" : "token", g1 ? "equal" : "DIFFERS", g2 ? "equal" : "DIFFERS");
+        std::printf("[%d x %d] %s input: grouped %s, dedup %s\n", rows, cols, per ? "assignment" : "token", g1 ? "equal" : "DIFFERS", g2 ? "equal" : "DIFFERS");
         ok = ok && g1 && g2; cudaFree(dm);
     }
+    cudaFree(dw); cudaFree(dx); cudaFree(di); cudaFree(y0); cudaFree(y1); cudaFree(y2);
+    return ok;
+}
+
+int main() {
+    // Flash-Next shapes: down (2560 x 640) and gate / up (640 x 2560: 86 KB staged, over the default 48 KB)
+    bool ok = run(2560, 640) && run(640, 2560);
+    // variant rule: k = 2560 stages its rows when the device's opt-in limit allows (it took the narrow form at 48 KB)
+    const bool rule = tqllm_cuda::gsq_q2_dedup_variant(2560, 101376) == 1 && tqllm_cuda::gsq_q2_dedup_variant(2560, 49152) == 2 &&
+                      tqllm_cuda::gsq_q2_dedup_variant(640, 49152) == 1 && tqllm_cuda::gsq_q2_dedup_variant(4096, 101376) == 0;
+    if (!rule) std::printf("FAIL: dedup variant rule\n");
+    ok = ok && rule;
     std::printf(ok ? "PASS gsq_q2_decode_exact\n" : "FAIL gsq_q2_decode_exact\n");
     return ok ? 0 : 1;
 }

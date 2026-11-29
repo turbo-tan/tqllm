@@ -11,6 +11,10 @@ flags:
     kind: user
     default: "-"
     doc: "N: prefill chunk rows for tqmlx-dflash (>= 128; 2048 is the measured best)"
+  - name: TQLLM_VK_DEVICE
+    kind: user
+    default: "-"
+    doc: "N: Vulkan builds use physical device N (vulkaninfo order) instead of the first discrete GPU"
   - name: TQLLM_DEBUG
     kind: debug
     default: "off"

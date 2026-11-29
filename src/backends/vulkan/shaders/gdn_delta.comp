@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Gated DeltaNet recurrence for one token. Workgroup (head h, block of `rows` state rows); each lane holds dk / WG
+// columns of a row in registers. Per row r: S_r *= decay; delta = (v_r - S_r . k) * beta; S_r += delta k; out_r = S_r . q.
+// decay = exp(softplus(alpha + dt_bias) * a), beta = sigmoid(beta_in). Value head h reads key head h % kh (GGUF order).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer F { float f[]; };       // conv output: q [kh][dk], k [kh][dk], v [vh][dv]
+layout(std430, binding = 1) readonly buffer A { float alpha[]; };
+layout(std430, binding = 2) readonly buffer B { float beta[]; };
+layout(std430, binding = 3) readonly buffer NA { float a[]; };      // ssm_a (negative)
+layout(std430, binding = 4) readonly buffer DT { float dt_bias[]; };
+layout(std430, binding = 5) buffer S { float state[]; };            // [vh][dv][dk]
+layout(std430, binding = 6) writeonly buffer O { float o[]; };      // [vh][dv]
+layout(push_constant) uniform Push { uint kh, vh, dk, dv, rows; } p;
+shared float red[8];
+const uint PER = 2u;
+void main() {
+    const uint h = gl_WorkGroupID.x, r0 = gl_WorkGroupID.y * p.rows, t = gl_LocalInvocationID.x, n = gl_WorkGroupSize.x;
+    const float dt = alpha[h] + dt_bias[h];
+    const float softplus = max(dt, 0.0) + log(1.0 + exp(-abs(dt)));
+    const float decay = exp(softplus * a[h]), b = sigmoid(beta[h]);
+    const uint qo = (h % p.kh) * p.dk, ko = (p.kh + h % p.kh) * p.dk, vo = 2u * p.kh * p.dk + h * p.dv;
+    const uint per = PER;  // dk == PER * WG (the host checks)
+    float kr[PER], qr[PER];
+    for (uint c = 0u; c < per; ++c) { kr[c] = f[ko + t + c * n]; qr[c] = f[qo + t + c * n]; }
+    for (uint r = r0; r < min(r0 + p.rows, p.dv); ++r) {
+        const uint sb = (h * p.dv + r) * p.dk;
+        float sr[PER];
+        float kd = 0.0;
+        for (uint c = 0u; c < per; ++c) { sr[c] = state[sb + t + c * n] * decay; kd = fma(sr[c], kr[c], kd); }
+        float kdot;
+        WG_SUM(kd, red, kdot);
+        const float delta = (f[vo + r] - kdot) * b;
+        float od = 0.0;
+        for (uint c = 0u; c < per; ++c) { sr[c] = fma(delta, kr[c], sr[c]); od = fma(sr[c], qr[c], od); state[sb + t + c * n] = sr[c]; }
+        float out_r;
+        WG_SUM(od, red, out_r);
+        if (t == 0u) o[h * p.dv + r] = out_r;
+    }
+}

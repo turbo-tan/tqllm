@@ -12,6 +12,10 @@
 #include <random>
 #include <vector>
 
+// every CUDA call checked: beside other GPU tests (ctest -j) an allocation can fail; unchecked, the kernels then wrote
+// nowhere and the test failed with a wrong-looking result ("k3 copy relative MSE 1.0000" with 240 MB free) instead of the error
+#define CK(x) do { const cudaError_t ck_ = (x); if (ck_ != cudaSuccess) { std::printf("FAIL: %s: %s\n", #x, cudaGetErrorString(ck_)); return 1; } } while (0)
+
 int main() {
     const int rows = 30000, k = 1024, nc = 6;
     std::mt19937 rng(5);
@@ -21,22 +25,22 @@ int main() {
     for (auto & v : w8) v = int8_t(std::max(-127.f, std::min(127.f, std::round(nd(rng) * 40.f))));
     for (auto & s : sc) s = __float2half(0.0008f * (0.5f + std::abs(nd(rng))));
     int8_t * dw8; __half * dsc, * dx; uint8_t * dw4; __half2 * dsm; float * da, * dfull, * dex, * dvals; uint32_t * did, * dtok; void * scr;
-    cudaMalloc(&dw8, w8.size()); cudaMalloc(&dsc, sc.size() * 2); cudaMalloc(&dw4, size_t(rows) * k / 2);
-    cudaMalloc(&dsm, size_t(rows) * k / 32 * 4); cudaMalloc(&dx, size_t(nc) * k * 2); cudaMalloc(&da, size_t(nc) * rows * 4);
-    cudaMalloc(&dfull, size_t(nc) * rows * 4); cudaMalloc(&dex, nc * 16 * 4); cudaMalloc(&did, nc * 16 * 4);
-    cudaMalloc(&dtok, nc * 4); cudaMalloc(&dvals, nc * 16 * 4); cudaMalloc(&scr, size_t(nc) * 64 * 16 * 8);
-    cudaMemcpy(dw8, w8.data(), w8.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dsc, sc.data(), sc.size() * 2, cudaMemcpyHostToDevice);
+    CK(cudaMalloc(&dw8, w8.size())); CK(cudaMalloc(&dsc, sc.size() * 2)); CK(cudaMalloc(&dw4, size_t(rows) * k / 2));
+    CK(cudaMalloc(&dsm, size_t(rows) * k / 32 * 4)); CK(cudaMalloc(&dx, size_t(nc) * k * 2)); CK(cudaMalloc(&da, size_t(nc) * rows * 4));
+    CK(cudaMalloc(&dfull, size_t(nc) * rows * 4)); CK(cudaMalloc(&dex, nc * 16 * 4)); CK(cudaMalloc(&did, nc * 16 * 4));
+    CK(cudaMalloc(&dtok, nc * 4)); CK(cudaMalloc(&dvals, nc * 16 * 4)); CK(cudaMalloc(&scr, size_t(nc) * 64 * 16 * 8));
+    CK(cudaMemcpy(dw8, w8.data(), w8.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dsc, sc.data(), sc.size() * 2, cudaMemcpyHostToDevice));
     tqllm_cuda::u4h_from_i8h(dw8, dsc, dw4, dsm, int64_t(rows) * k, nullptr);
     uint8_t * dw3, * dkr; float * da3, * dex3; uint32_t * did3;
-    cudaMalloc(&dw3, size_t(rows) * k / 256 * 96); cudaMalloc(&dkr, size_t(rows) * k / 256 * 20);
-    cudaMalloc(&da3, size_t(nc) * rows * 4); cudaMalloc(&dex3, nc * 16 * 4); cudaMalloc(&did3, nc * 16 * 4);
+    CK(cudaMalloc(&dw3, size_t(rows) * k / 256 * 96)); CK(cudaMalloc(&dkr, size_t(rows) * k / 256 * 20));
+    CK(cudaMalloc(&da3, size_t(nc) * rows * 4)); CK(cudaMalloc(&dex3, nc * 16 * 4)); CK(cudaMalloc(&did3, nc * 16 * 4));
     tqllm_cuda::k3_from_i8h(dw8, dsc, dw3, dkr, int64_t(rows) * k, nullptr);
     {  // the k3 copy dequantises to within half a step of the int8 head
-        __half * dq; cudaMalloc(&dq, size_t(rows) * k * 2);
+        __half * dq; CK(cudaMalloc(&dq, size_t(rows) * k * 2));
         tqllm_cuda::k3_dequant_h(dw3, dkr, dq, rows, k, nullptr);
         std::vector<__half> h(size_t(rows) * k);
-        cudaMemcpy(h.data(), dq, h.size() * 2, cudaMemcpyDeviceToHost);
+        CK(cudaMemcpy(h.data(), dq, h.size() * 2, cudaMemcpyDeviceToHost));
         cudaFree(dq);
         double se = 0, sw = 0;
         for (size_t i = 0; i < h.size(); ++i) {
@@ -63,7 +67,7 @@ int main() {
         std::vector<__half> x(size_t(nc) * k);
         for (int c = 0; c < nc; ++c)
             for (int i = 0; i < k; ++i) x[size_t(c) * k + size_t(i)] = __float2half(nd(rng) * (0.6f + 0.5f * float(c + trial % 3)));
-        cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice);
+        CK(cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice));
         tqllm_cuda::u4h_matvec(dw4, dsm, dx, da, rows, k, nc, st);
         tqllm_cuda::topk16_big(da, rows, nc, dvals, did, scr, st);
         tqllm_cuda::i8h_rescore_argmax(dw8, dsc, dx, did, k, nc, dtok, st, dex);
@@ -96,9 +100,9 @@ int main() {
             for (int j = 0; j < 16; ++j) eid[size_t(c) * 16 + j] = o[size_t(j)], eex[size_t(c) * 16 + j] = f[o[size_t(j)]];
         }
         uint32_t * deid; float * deex;
-        cudaMalloc(&deid, eid.size() * 4); cudaMalloc(&deex, eex.size() * 4);
-        cudaMemcpy(deid, eid.data(), eid.size() * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(deex, eex.data(), eex.size() * 4, cudaMemcpyHostToDevice);
+        CK(cudaMalloc(&deid, eid.size() * 4)); CK(cudaMalloc(&deex, eex.size() * 4));
+        CK(cudaMemcpy(deid, eid.data(), eid.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(deex, eex.data(), eex.size() * 4, cudaMemcpyHostToDevice));
         for (float t : temps) for (float tp : top_ps) for (int tk : top_ks) for (int pen = 0; pen < 2; ++pen) {
             tqllm::SamplingParams sp{t, tp, pen ? 0.8f : 0.f, tk};
             sp.repeat = pen ? 1.2f : 1.f;

@@ -1,0 +1,28 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// x += sum_i w_i * y_i + sigmoid(shared gate logit) * shared, the routed sum over the token's experts in selection order
+// (each y_i from the card, dout[slot], or from the CPU, ycpu[slot]), every operation rounded once: the same result
+// wherever each expert ran.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer C { float ycpu[]; };
+layout(std430, binding = 2) readonly buffer D { float dout[]; };
+layout(std430, binding = 3) readonly buffer Sel { uint k; uint src[8]; float w[8]; } sel;  // src: bit 8 = card, low bits = slot
+layout(std430, binding = 4) readonly buffer S { float shared_out[]; };
+layout(std430, binding = 5) readonly buffer L { float logits[]; };
+layout(push_constant) uniform Push { uint n, gate_at; } p;
+void main() {
+    const uint r = gl_GlobalInvocationID.x;
+    if (r >= p.n) return;
+    precise float sum = 0.0;
+    for (uint i = 0u; i < sel.k; ++i) {
+        const uint s = sel.src[i] & 0xffu;
+        const float y = (sel.src[i] & 0x100u) != 0u ? dout[s * p.n + r] : ycpu[s * p.n + r];
+        precise float t = sel.w[i] * y;
+        sum = sum + t;
+    }
+    precise float shp = sigmoid(logits[p.gate_at]) * shared_out[r];
+    precise float add = sum + shp;
+    x[r] = x[r] + add;
+}

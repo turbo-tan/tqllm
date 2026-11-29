@@ -15,6 +15,8 @@
 #include "nlohmann/json.hpp"  // tqllm::Json
 #include "graph_capture.hpp"
 #include "inkling2_residency.hpp"
+#include "inkling2_experts.hpp"
+#include "inkling2_gguf.hpp"
 #include "device_free_cuda.hpp"
 
 #include <cublas_v2.h>
@@ -47,6 +49,10 @@ void ck(cudaError_t e, const char * what) {
 void cb(cublasStatus_t e, const char * what) {
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error(std::string("inkling2: cuBLAS ") + what + " " + std::to_string(int(e)));
 }
+using tqllm::inkling2_experts::Dev;
+using tqllm::inkling2_experts::Pinned;
+using tqllm::inkling2_experts::Experts;
+namespace EX = tqllm::inkling2_experts;
 float bf16_f(uint16_t v) { uint32_t u = uint32_t(v) << 16; float f; std::memcpy(&f, &u, 4); return f; }
 float half_f(uint16_t h) {  // IEEE binary16 -> float (Q8_0 block scales)
     const uint32_t s = uint32_t(h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 1023u;
@@ -60,46 +66,15 @@ float half_f(uint16_t h) {  // IEEE binary16 -> float (Q8_0 block scales)
     return v;
 }
 
-struct Dev {
-    void * p = nullptr;
-    Dev() = default;
-    explicit Dev(size_t n) { if (n) ck(cudaMalloc(&p, n), "malloc"); }
-    ~Dev() { if (p) cudaFree(p); }
-    Dev(Dev && o) noexcept : p(std::exchange(o.p, nullptr)) {}
-    Dev & operator=(Dev && o) noexcept { if (this != &o) { if (p) cudaFree(p); p = std::exchange(o.p, nullptr); } return *this; }
-    template <class T> T * as() const { return static_cast<T *>(p); }
-};
 
 // a dense projection: BF16 [rows][cols], or (int8 dense mode) INT8 rows + per-row scales in q8 / sc (d then empty)
 // dense matrix: BF16 rows, or INT8 rows + per-row scales (--exact off), or TQT / TQT2 / TQT3 planes from a dense-TQT
 // overlay (tq.fmt >= 3: few tokens run the one-expert TQT down kernel on the rotated input, prompt chunks decode to BF16)
 struct Mat {
     Dev d, q8, sc, tqw, tqa; K::ExpertMat tq; int rows = 0, cols = 0;
-    const bf16 * w() const { return d.as<bf16>(); }
+    const bf16 * hw = nullptr;  // the rows in mapped host memory instead of d
+    const bf16 * w() const { return hw ? hw : d.as<bf16>(); }
     bool tqt() const { return tq.fmt >= 3; }
-};
-// page-locked host memory mapped into the device address space (experts that do not fit the device stream from it)
-struct Pinned {
-    void * p = nullptr;
-    Pinned() = default;
-    explicit Pinned(size_t n) { if (n) ck(cudaHostAlloc(&p, n, cudaHostAllocMapped), "host alloc"); }
-    ~Pinned() { if (p) cudaFreeHost(p); }
-    Pinned(Pinned && o) noexcept : p(std::exchange(o.p, nullptr)) {}
-    Pinned & operator=(Pinned && o) noexcept { if (this != &o) { if (p) cudaFreeHost(p); p = std::exchange(o.p, nullptr); } return *this; }
-    template <class T> T * as() const { return static_cast<T *>(p); }
-};
-// routed-expert stack: MXFP8 rows as stored, or NVFP4 repacked into NVF4 planes (codes / scales + global). Loaded to
-// pinned host memory; place() moves the whole stack to the device, or `slots` experts of it (the rest stream from the
-// host through the pointer tables wp / ap)
-struct Experts {
-    Dev d, aux, wp, ap; Pinned hw, ha;
-    int rows = 0, cols = 0, E = 0, slots = 0;
-    std::vector<int> slot_of, expert_of;  // partial residency: expert -> slot (-1: host), slot -> expert
-    tqllm_cuda::inkling2::ExpertMat m;
-    // BF16 prompt copies (big cards only): eg.bgu holds gate + up [E][2 rows][cols], ed.bdn the down [E][rows][cols]
-    Dev bgu, bdn;
-    size_t bytes() const { return (m.stride + m.aux_stride) * size_t(E); }
-    size_t bf16_bytes() const { return size_t(rows) * cols * 2 * size_t(E); }
 };
 struct Ctrl { Mat down, fg; Dev FT, GT; };  // fg: forget then gain rows, BF16 [2 D][rank] (few tokens); FT / GT: transposed [rank][D] (prompts)
 
@@ -137,9 +112,63 @@ struct Inkling2Model::Impl {
     std::vector<Layer> Ls;
     Mat out;
     Dev embed, embed_norm, out_norm, out_q, msg_q, ucount;  // ucount: routed assignments per (layer, expert) since load
-    Pinned embed_host;
+    Pinned embed_host, head_host;
     const bf16 * embed_ptr = nullptr;  // the table on the device, or mapped host memory when the experts need the room  // msg_q F32 [core layers][4][D] (q, k, v, ffn)
     std::vector<Slot> slots;
+    // --np N: each sequence's own caches and conv states per visit (sliding rings of window + kSmallN rows: a prompt is
+    // prefilled in `slots` (the workspace) and its last window copied over, save_seq); seq_tab: their device pointers
+    // [nseq][visits][K::kRowTab]; a batched step (bat rows) reads row i's sequence / position from rseq / rpos
+    int nseq = 1, bat = 0;
+    // K / V of the sequences: a pool of pages (K::kPageRows rows each), a page table per (sequence, visit) of maxp entries;
+    // sliding visits keep a ring of seq_ring rows (window + kSmallN rounded up to pages), full visits one row a position.
+    // A request reserves its pages at the start (prompt + answer), so a step never runs out; out of pages -> queued.
+    struct SeqVisit { float * conv[4] = {}; std::vector<int> pages; };
+    std::vector<std::vector<SeqVisit>> seqs;
+    std::vector<Dev> seq_mem;  // one block per sequence (thousands of small allocations would each round up)
+    std::vector<int> seq_len, ring_of, free_pages;
+    int seq_ring = 0, maxp = 0, pool_pages = 0;
+    Dev seq_tab, rseq, rpos, kpool, vpool, page_tab, kv_map;
+    size_t kv_map_bytes = 0;
+    std::vector<int> seq_cap;  // positions each sequence's pages hold
+    int * h_rows = nullptr, * h_btok = nullptr;  // pinned [2][nseq]: sequences, positions; [nseq] tokens
+    std::vector<cudaGraphExec_t> bgraphs, bgraphs_s;  // the batched greedy step of n rows (n - 1) without / with sampled rows
+    // sampled rows (--np): their candidate tokens (K::sample_candidates) in pinned memory after a step; samp: this step has some
+    static constexpr int kSampleCap = 8192;
+    bool samp = false;
+    Dev s_idx, s_val, s_cnt, s_nx, s_temp, s_topk, s_st;
+    int * h_scnt = nullptr, * h_sidx = nullptr, * h_topk = nullptr;
+    float * h_sval = nullptr, * h_temp = nullptr;
+    K::Rows rows_of(int v) const {
+        return K::Rows{seq_tab.as<void *>(), rseq.as<int>(), rpos.as<int>(), int(slots.size()), v, ring_of[size_t(v)], kpool.as<bf16>(), vpool.as<bf16>()};
+    }
+    // pages visit v of a sequence needs to hold `tokens` positions
+    int pages_for(int v, int tokens) const {
+        const int rows = ring_of[size_t(v)] ? std::min(tokens, ring_of[size_t(v)]) : tokens;
+        return (rows + K::kPageRows - 1) / K::kPageRows;
+    }
+    // sequence q holds pages for `tokens` positions (false: not enough free pages, nothing taken)
+    bool reserve_seq(int q, int tokens) {
+        tokens = std::min(tokens, context);
+        size_t need = 0;
+        auto & sv = seqs.at(size_t(q));
+        for (size_t v = 0; v < sv.size(); ++v) need += size_t(std::max(0, pages_for(int(v), tokens) - int(sv[v].pages.size())));
+        if (need == 0) { seq_cap[size_t(q)] = std::max(seq_cap[size_t(q)], tokens); return true; }
+        if (need > free_pages.size()) return false;
+        std::vector<int> tab(size_t(maxp) * sv.size(), 0);
+        for (size_t v = 0; v < sv.size(); ++v) {
+            auto & pg = sv[v].pages;
+            while (int(pg.size()) < pages_for(int(v), tokens)) { pg.push_back(free_pages.back()); free_pages.pop_back(); }
+            std::copy(pg.begin(), pg.end(), tab.begin() + v * maxp);
+        }
+        ck(cudaMemcpyAsync(page_tab.as<int>() + size_t(q) * sv.size() * maxp, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice, s), "page table");
+        ck(cudaStreamSynchronize(s), "page table");
+        seq_cap[size_t(q)] = std::max(seq_cap[size_t(q)], tokens);
+        return true;
+    }
+    void release_seq(int q) {
+        for (auto & v : seqs.at(size_t(q))) { free_pages.insert(free_pages.end(), v.pages.begin(), v.pages.end()); v.pages.clear(); }
+        seq_len[size_t(q)] = 0; seq_cap[size_t(q)] = 0;
+    }
     bool dumped = false, hf_attention = false;
     std::vector<std::vector<int>> * route_log = nullptr;  // the top-k ids of every visit call, in call order
     Dev stats;
@@ -158,7 +187,7 @@ struct Inkling2Model::Impl {
     bool greedy_step = false;
     // workspace
     Dev ids, x0, hA, hB, P, B1[2], O17[2], a3, msgs, gt[3], r, m, oconv, mconv, tmp;
-    Dev arn;  // attn_res_norm split-k scratch (n <= kSmallN), allocated and zeroed before any capture
+    Dev arn, arn_wide;  // attn_res_norm split-k scratch (n <= kSmallN; --np: up to kMaxWideRows), allocated and zeroed before any capture
     Dev xq, xk, xv, q, rs, sink, gate, kraw, vraw, kt, vt, kdyn, vdyn, att, o, xb, eids, ewts, rlog, yg, yu, act, yd, moe, z, g64, msgfa, fin, logits16,
         logits, part, gorder, gcounts, goffsets, gtile, pq, pr, gdedup;
     // BF16 expert prompt path (big cards): gathered inputs, gate+up GEMM out, down GEMM out, host counts / offsets
@@ -228,6 +257,7 @@ struct Inkling2Model::Impl {
         m.tqw = upload(codes.data(), codes.size()); m.tqa = upload(sc.data(), sc.size());
         m.tq.w = m.tqw.as<uint8_t>(); m.tq.aux = m.tqa.as<uint8_t>(); m.tq.fmt = fmt;
         m.tq.stride = R * nb * cb; m.tq.aux_stride = R * nb * 2;
+        dq_plan.dense(R, C);
         if (!tq_xh.p) {  // made at load: decode steps run inside graph capture, which cannot allocate
             tq_xh = Dev(size_t(K::kSmallN) * 8192 * 2);
             std::vector<int> z(K::kSmallN, 0); std::vector<float> one(K::kSmallN, 1.0f);
@@ -250,6 +280,7 @@ struct Inkling2Model::Impl {
         }
         m.d = raw(n, GGML_BF16);
         if (int8_dense && !small && m.cols % 16 == 0) {
+            dq_plan.dense(size_t(m.rows), size_t(m.cols), n == "output.weight");
             m.q8 = Dev(size_t(m.rows) * m.cols); m.sc = Dev(size_t(m.rows) * 4);
             K::quantize_rows_i8(m.w(), m.q8.as<int8_t>(), m.sc.as<float>(), m.rows, m.cols, s);
             ck(cudaStreamSynchronize(s), "quantize");
@@ -270,6 +301,20 @@ struct Inkling2Model::Impl {
             x.hw = Pinned(b.size());
             std::memcpy(x.hw.p, b.data(), b.size());
             x.m.fmt = 1; x.m.stride = size_t(x.rows) * (C + C / 32);
+        } else if (t.type == GGML_Q8_0) {  // GGUF Q8_0 blocks (FP16 d + 32 int8) -> Q8 rows: cols int8, then the row's cols / 32 FP16 scales
+            if (C % 32 || b.size() != R * C / 32 * 34) throw std::runtime_error("inkling2: " + n + " bytes");
+            const size_t rb = C + C / 16;
+            x.hw = Pinned(R * rb);
+            uint8_t * out = x.hw.as<uint8_t>();
+            parallel_blocks(int64_t(R), [&](int64_t r) {
+                const auto * row = reinterpret_cast<const uint8_t *>(b.data()) + size_t(r) * C / 32 * 34;
+                uint8_t * o = out + size_t(r) * rb;
+                for (size_t k = 0; k < C / 32; ++k) {
+                    std::memcpy(o + C + 2 * k, row + k * 34, 2);
+                    std::memcpy(o + 32 * k, row + k * 34 + 2, 32);
+                }
+            });
+            x.m.fmt = 6; x.m.stride = size_t(x.rows) * rb;
         } else if (t.type == GGML_NVFP4G) {
             const size_t nb = C / 128, ab = C / 16 + 4;
             if (C % 128 || b.size() != R * nb * 76) throw std::runtime_error("inkling2: " + n + " bytes");
@@ -336,54 +381,17 @@ struct Inkling2Model::Impl {
         }
         return x;
     }
-    const uint8_t * host_dev(const Pinned & h) {  // the device address of mapped host memory
-        void * d = nullptr;
-        ck(cudaHostGetDevicePointer(&d, h.p, 0), "host map");
-        return static_cast<const uint8_t *>(d);
-    }
-    // the whole stack to the device, or `slots` experts (the first `slots`, until replan_experts() picks by use)
-    void place(Experts & x, int slots) {
-        x.slots = std::min(slots, x.E);
-        const size_t A = x.m.aux_stride, W = x.m.stride;
-        if (x.slots == x.E) {
-            x.d = upload(x.hw.p, W * x.E);
-            if (A) x.aux = upload(x.ha.p, A * x.E);
-            x.hw = Pinned(); x.ha = Pinned();
-            x.m.w = x.d.as<uint8_t>(); x.m.aux = x.aux.as<uint8_t>(); x.m.wp = x.m.ap = nullptr;
-            return;
-        }
-        x.d = Dev(W * size_t(std::max(1, x.slots))); if (A) x.aux = Dev(A * size_t(std::max(1, x.slots)));
-        x.wp = Dev(size_t(x.E) * sizeof(void *)); x.ap = Dev(size_t(x.E) * sizeof(void *));
-        x.slot_of.assign(size_t(x.E), -1); x.expert_of.assign(size_t(x.slots), -1);
-        for (int e = 0; e < x.slots; ++e) { x.slot_of[size_t(e)] = e; x.expert_of[size_t(e)] = e; }
-        x.m.w = x.m.aux = nullptr;
-        x.m.wp = x.wp.as<const uint8_t *>(); x.m.ap = A ? x.ap.as<const uint8_t *>() : nullptr;
-        for (int e = 0; e < x.slots; ++e) upload_slot(x, e, e);
-        write_tables(x);
-    }
-    void upload_slot(Experts & x, int slot, int e) {
-        const size_t A = x.m.aux_stride, W = x.m.stride;
-        ck(cudaMemcpyAsync(x.d.as<uint8_t>() + W * slot, x.hw.as<uint8_t>() + W * e, W, cudaMemcpyHostToDevice, s), "slot");
-        if (A) ck(cudaMemcpyAsync(x.aux.as<uint8_t>() + A * slot, x.ha.as<uint8_t>() + A * e, A, cudaMemcpyHostToDevice, s), "slot");
-    }
-    void write_tables(Experts & x) {
-        const size_t A = x.m.aux_stride, W = x.m.stride;
-        const uint8_t * hw = host_dev(x.hw), * ha = A ? host_dev(x.ha) : nullptr;
-        std::vector<const uint8_t *> w(size_t(x.E)), a(size_t(x.E));
-        for (int e = 0; e < x.E; ++e) {
-            const int sl = x.slot_of[size_t(e)];
-            w[size_t(e)] = sl >= 0 ? x.d.as<uint8_t>() + W * sl : hw + W * e;
-            a[size_t(e)] = A ? (sl >= 0 ? x.aux.as<uint8_t>() + A * sl : ha + A * e) : nullptr;
-        }
-        ck(cudaMemcpyAsync(x.wp.p, w.data(), w.size() * sizeof(void *), cudaMemcpyHostToDevice, s), "tables");
-        ck(cudaMemcpyAsync(x.ap.p, a.data(), a.size() * sizeof(void *), cudaMemcpyHostToDevice, s), "tables");
-        ck(cudaStreamSynchronize(s), "tables");
-    }
+    const uint8_t * host_dev(const Pinned & h) { return EX::host_dev(h); }  // the device address of mapped host memory
+    // the whole stack to the device, or `slots` experts (inkling2_experts.hpp)
+    void place(Experts & x, int slots) { EX::place(x, slots, s); }
+    void upload_slot(Experts & x, int slot, int e) { EX::upload_slot(x, slot, e, s); }
+    void write_tables(Experts & x) { EX::write_tables(x, s); }
     // device memory for the routed experts after everything else: all of them when they fit, else the same share of
     // every layer's experts (the embedding table moves to mapped host memory first: one row per token crosses the bus)
     size_t expert_budget = SIZE_MAX, drafter_keep = 0;
     bool mma_experts = true, mma_dense = true;  // decode / verify kernel families, fixed at load (choose_kernels)
     int expert_force = -1;                       // --expert-kernels: 1 tensor cores, 0 warp, -1 the rule (expert_family_mma)
+    bool mma_ok = false;                         // the expert format has tensor-core kernels
     std::string kernel_note;                     // what choose_kernels picked (/health)
     size_t dev_mem = 0;
     int resident_share = 0;  // experts per 128 kept on the device (128: all)
@@ -398,7 +406,7 @@ struct Inkling2Model::Impl {
     // the same text on every start (#105). The timings on layer 0's experts and a D x D projection are logged only.
     void choose_kernels() {
         const Layer & Y = Ls[0];
-        const bool mma_ok = K::expert_mma_ok(Y.eg.m, Y.ed.m, I, D);
+        mma_ok = K::expert_mma_ok(Y.eg.m, Y.ed.m, I, D);
         if (!mma_ok && expert_force == 1) std::fprintf(stderr, "inkling2: --expert-kernels tensor: this expert format has no tensor-core kernels; warp kernels\n");
         mma_experts = K::expert_family_mma(expert_force, mma_ok, resident_share, Y.eg.E);
         const int n8 = K::kSmallN, A = n8 * topk;
@@ -426,7 +434,7 @@ struct Inkling2Model::Impl {
             float ms = 0; ck(cudaEventElapsedTime(&ms, a, b), "ev");
             return double(ms) * 1000.0 / 20;
         };
-        const bool tqt = Y.eg.m.fmt >= 3;
+        const bool tqt = K::fmt_tqt(Y.eg.m.fmt);
         auto warp = [&](int n) {
             if (tqt) {
                 K::rotate_h(bx.as<bf16>(), bxh.as<__half>(), D, n, s);
@@ -492,6 +500,10 @@ struct Inkling2Model::Impl {
             b = budget();
         }
         const int E_ = Ls[0].eg.E;
+        if (tqllm::debug_on("mem"))
+            std::fprintf(stderr, "inkling2 mem: experts %.2f GB, budget %.2f GB (keep 1.54 GB + drafter %.2f GB + TQT prompt %.2f GB), embed on %s\n",
+                         double(total) / 1e9, double(b) / 1e9, double(drafter_keep) / 1e9,
+                         tqt_group ? double(tqt_fixed_bytes() + size_t(tqt_group) * tqt_per_expert_bytes()) / 1e9 : 0.0, embed_host.p ? "host" : "device");
         resident_share = total <= b ? E_ : std::max(topk, int(double(b) / double(total) * E_));
         for (auto & Y : Ls) { place(Y.eg, resident_share); place(Y.eu, resident_share); place(Y.ed, resident_share); }
         ck(cudaStreamSynchronize(s), "place");
@@ -557,6 +569,32 @@ struct Inkling2Model::Impl {
         ucount = Dev(size_t(L) * E_ * 4);
         ck(cudaMemset(ucount.p, 0, size_t(L) * E_ * 4), "counts");
     }
+    // After the load (drafter included): the memory the budget held back but nothing took (the drafter's conversion peak,
+    // part of the fixed reserve) goes to more resident experts. The experts stay behind the pointer tables even when all of
+    // them fit: graphs captured at load (the drafter's warm-up) read the tables, so rewriting them keeps those graphs valid,
+    // where a switch to one contiguous block freed the slots they point to (illegal address). Returns the experts added.
+    int grow_residency(size_t margin) {
+        const int E_ = Ls[0].eg.E;
+        if (resident_share >= E_) return 0;
+        size_t fr = 0, tot = 0;
+        ck(cudaMemGetInfo(&fr, &tot), "mem info");
+        size_t per = 0;  // device bytes of one more expert in every layer (gate, up, down)
+        for (const auto & Y : Ls) per += (Y.eg.m.stride + Y.eg.m.aux_stride) + (Y.eu.m.stride + Y.eu.m.aux_stride) + (Y.ed.m.stride + Y.ed.m.aux_stride);
+        const int add = EX::grow_count(fr, margin, per, resident_share, E_, expert_budget);
+        if (add <= 0) return 0;
+        const int share = resident_share + add;
+        for (auto & Y : Ls)
+            for (Experts * x : {&Y.eg, &Y.eu, &Y.ed}) EX::grow(*x, share, s);
+        ck(cudaStreamSynchronize(s), "grow");
+        resident_share = std::min(share, E_);
+        mma_experts = K::expert_family_mma(expert_force, mma_ok, resident_share, E_);
+        const size_t comma = kernel_note.find(',');
+        kernel_note = std::string("experts ") + (mma_experts ? "tensor cores" : "warp kernels") + (expert_force < 0 ? " (auto)" : " (--expert-kernels)") +
+                      (comma == std::string::npos ? std::string() : kernel_note.substr(comma));
+        std::fprintf(stderr, "inkling2: %d more experts per layer on the device after the load: %d of %d resident -> %s\n", add, resident_share, E_,
+                     kernel_note.c_str());
+        return add;
+    }
     // partial residency: per layer the resident_share experts routed most so far (since load) move to the device
     std::vector<float> route_hist;  // decayed routed counts per (layer, expert), host side
     Inkling2ReplanClock replan_clock;  // re-plan every kEvery decode steps (plain tokens and verify blocks)
@@ -582,19 +620,7 @@ struct Inkling2Model::Impl {
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return c[a] > c[b]; });
             std::vector<char> want(static_cast<size_t>(E_), 0);
             for (int i = 0; i < resident_share; ++i) want[size_t(order[size_t(i)])] = 1;
-            for (Experts * x : {&Ls[l].eg, &Ls[l].eu, &Ls[l].ed}) {
-                std::vector<int> free_slots;
-                for (int sl = 0; sl < x->slots; ++sl)
-                    if (!want[size_t(x->expert_of[size_t(sl)])]) { x->slot_of[size_t(x->expert_of[size_t(sl)])] = -1; free_slots.push_back(sl); }
-                for (int e = 0; e < E_; ++e)
-                    if (want[size_t(e)] && x->slot_of[size_t(e)] < 0) {
-                        const int sl = free_slots.back(); free_slots.pop_back();
-                        x->slot_of[size_t(e)] = sl; x->expert_of[size_t(sl)] = e;
-                        upload_slot(*x, sl, e);
-                        ++moved;
-                    }
-                write_tables(*x);
-            }
+            for (Experts * x : {&Ls[l].eg, &Ls[l].eu, &Ls[l].ed}) moved += EX::replan(*x, want, s);
         }
         return moved;
     }
@@ -619,6 +645,8 @@ struct Inkling2Model::Impl {
 
     void load(const std::string & path) {
         f = gguf_open(path);
+        if (inkling2_gguf_is(f))  // llama.cpp's inkling2_loop GGUF (community files): the folder's names and layouts
+            for (const auto & note : inkling2_gguf_adapt(f)) std::fprintf(stderr, "inkling2: GGUF: %s\n", note.c_str());
         if (f.str("general.architecture") != "inkling2-loop") throw std::runtime_error("inkling2: not an inkling2-loop model: " + path);
         const std::string A = "inkling2-loop.";
         auto num = [&](const char * k) { return f.num(A + k); };
@@ -699,14 +727,29 @@ struct Inkling2Model::Impl {
     }
 
     void alloc() {
+        const auto note = [](const char * w) {
+            if (!tqllm::debug_on("mem")) return;
+            size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) std::fprintf(stderr, "inkling2 mem:   %-26s used %6.2f GB\n", w, double(tot - fr) / 1e9);
+        };
         if (out.d.p) {  // exact BF16 head: its INT8 copy and the per-row bounds (0.46 GB)
             hq8 = Dev(size_t(V) * D); hsc = Dev(size_t(V) * 4); hbound = Dev(size_t(V) * 4);
             K::quantize_rows_i8(out.w(), hq8.as<int8_t>(), hsc.as<float>(), V, D, s);
             K::head_bound_build(out.w(), hq8.as<int8_t>(), hsc.as<float>(), hbound.as<float>(), V, D, s);
         }
-        happrox = Dev(size_t(K::kSmallN) * V * 4); hcells = Dev(16); dtok = Dev(size_t(K::kSmallN) * 4);
-        ck(cudaMemsetAsync(hcells.p, 0, 16, s), "cells");
-        ck(cudaHostAlloc(&h_next, size_t(K::kSmallN) * 4, cudaHostAllocDefault), "pinned");
+        happrox = Dev(size_t(std::max(K::kSmallN, nseq)) * V * 4); hcells = Dev(size_t(std::max(1, nseq)) * 16); dtok = Dev(size_t(std::max(K::kSmallN, nseq)) * 4);
+        ck(cudaMemsetAsync(hcells.p, 0, size_t(std::max(1, nseq)) * 16, s), "cells");
+        ck(cudaHostAlloc(&h_next, size_t(std::max(K::kSmallN, nseq)) * 4, cudaHostAllocDefault), "pinned");
+        if (dq_plan.bytes) { dq_scratch = Dev(dq_plan.bytes); dq_bytes = dq_plan.bytes; }
+        note("head copies");
+        if (nseq > 1 && out.d.p) {  // --np: greedy steps read the INT8 copy and rescore a few BF16 rows: those stay in host memory
+            const size_t hb = size_t(out.rows) * out.cols * 2;
+            head_host = Pinned(hb);
+            ck(cudaMemcpy(head_host.p, out.d.p, hb, cudaMemcpyDeviceToHost), "head to host");
+            out.d = Dev();
+            out.hw = reinterpret_cast<const bf16 *>(host_dev(head_host));
+            note("BF16 LM head in host memory (--np)");
+        }
         const int n = chunk, nslots = L + (passes - 1) * (core1 - core0);
         slots.resize(nslots);
         for (int i = 0; i < nslots; ++i) {
@@ -719,14 +762,84 @@ struct Inkling2Model::Impl {
             const int C[4] = {G * HD, G * HD, D, D};
             for (int c = 0; c < 4; ++c) sl.conv[c] = Dev(size_t(C[c]) * 3 * 4);
         }
+        note("KV slots");
+        if (nseq > 1) {
+            if (nseq > chunk) throw std::runtime_error("inkling2: --np above the prompt chunk");
+            seqs.resize(size_t(nseq));
+            seq_len.assign(size_t(nseq), 0); seq_cap.assign(size_t(nseq), 0);
+            const int C[4] = {G * HD, G * HD, D, D};
+            const auto align = [](size_t b) { return (b + 255) & ~size_t(255); };
+            seq_ring = ((window + K::kSmallN + K::kPageRows - 1) / K::kPageRows) * K::kPageRows;
+            if (seq_ring >= context) seq_ring = 0;
+            maxp = (context + K::kPageRows - 1) / K::kPageRows;
+            ring_of.assign(size_t(nslots), 0);
+            size_t bytes = 0, all = 0;  // conv states per sequence; pages for every sequence at its full context
+            for (int i = 0; i < nslots; ++i) {
+                const int l = i < L ? i : core0 + (i - L) % (core1 - core0);
+                ring_of[size_t(i)] = Ls[size_t(l)].full ? 0 : seq_ring;
+                for (int c = 0; c < 4; ++c) bytes += align(size_t(C[c]) * 12);
+                all += size_t(pages_for(i, context));
+            }
+            all *= size_t(nseq);
+            // the pool: every sequence at its full context when that fits beside all routed experts, else what does
+            // (TQLLM_DEBUG=inkling_pages:N sets it); at least 512 positions a sequence
+            const size_t page = size_t(K::kPageRows) * G * HD * 2 * 2;  // K + V
+            size_t expert_total = 0, fr = 0, tot = 0;
+            for (const auto & Y : Ls) expert_total += Y.eg.bytes() + Y.eu.bytes() + Y.ed.bytes();
+            ck(cudaMemGetInfo(&fr, &tot), "mem info");
+            // what the load still allocates after the pool: chunk scratch, cuBLAS / graphs, grow_residency's margin (RTX 3090,
+            // np 32: 0.57 GB measured); place_experts keeps more at first and grow_residency moves the rest of the experts in
+            const size_t later = (size_t(768) << 20) + size_t(nseq) * bytes + drafter_keep;
+            const size_t room = fr > expert_total + later ? fr - expert_total - later : 0;
+            size_t floor_ = 0;
+            for (int i = 0; i < nslots; ++i) floor_ += size_t(pages_for(i, std::min(512, context)));
+            floor_ *= size_t(nseq);
+            pool_pages = int(std::max(floor_, std::min(all, room / page)));
+            if (const int forced = tqllm::debug_int("inkling_pages"); forced > 0) pool_pages = forced;
+            kpool = Dev(size_t(pool_pages) * page / 2); vpool = Dev(size_t(pool_pages) * page / 2);
+            free_pages.resize(size_t(pool_pages));
+            for (int i = 0; i < pool_pages; ++i) free_pages[size_t(i)] = pool_pages - 1 - i;
+            page_tab = Dev(size_t(nseq) * nslots * maxp * 4);
+            std::fprintf(stderr, "inkling2: --np %d: K/V pool %d pages of %d positions (%.2f GB, %.0f%% of every slot at its full context %d; free %.2f GB, experts %.2f GB)\n", nseq,
+                         pool_pages, K::kPageRows, double(pool_pages) * page / 1e9, 100.0 * double(pool_pages) / double(all), context, fr / 1e9, expert_total / 1e9);
+            std::vector<void *> tab;
+            for (size_t q = 0; q < seqs.size(); ++q) {
+                seq_mem.emplace_back(bytes);
+                ck(cudaMemsetAsync(seq_mem.back().p, 0, bytes, s), "sequence state");
+                char * at = seq_mem.back().as<char>();
+                seqs[q].resize(size_t(nslots));
+                for (int i = 0; i < nslots; ++i) {
+                    SeqVisit & v = seqs[q][size_t(i)];
+                    for (int c = 0; c < 4; ++c) { v.conv[c] = reinterpret_cast<float *>(at); at += align(size_t(C[c]) * 12); }
+                    tab.insert(tab.end(), {page_tab.as<int>() + (q * nslots + size_t(i)) * maxp, nullptr, v.conv[0], v.conv[1], v.conv[2], v.conv[3]});
+                }
+            }
+            seq_tab = Dev(tab.size() * sizeof(void *));
+            ck(cudaMemcpy(seq_tab.p, tab.data(), tab.size() * sizeof(void *), cudaMemcpyHostToDevice), "seq table");
+            rseq = Dev(size_t(nseq) * 4); rpos = Dev(size_t(nseq) * 4);
+            ck(cudaMallocHost(&h_rows, size_t(nseq) * 8), "pinned"); ck(cudaMallocHost(&h_btok, size_t(nseq) * 4), "pinned");
+            bgraphs.assign(size_t(nseq), nullptr); bgraphs_s.assign(size_t(nseq), nullptr);
+            s_idx = Dev(size_t(nseq) * kSampleCap * 4); s_val = Dev(size_t(nseq) * kSampleCap * 4); s_cnt = Dev(size_t(nseq) * 4);
+            s_nx = Dev(size_t(nseq) * 4); s_temp = Dev(size_t(nseq) * 4); s_topk = Dev(size_t(nseq) * 4); s_st = Dev(size_t(nseq) * 16);
+            ck(cudaMallocHost(&h_topk, size_t(nseq) * 4), "pinned");
+            ck(cudaMallocHost(&h_scnt, size_t(nseq) * 4), "pinned"); ck(cudaMallocHost(&h_sidx, size_t(nseq) * kSampleCap * 4), "pinned");
+            ck(cudaMallocHost(&h_sval, size_t(nseq) * kSampleCap * 4), "pinned"); ck(cudaMallocHost(&h_temp, size_t(nseq) * 4), "pinned");
+            note("sequence states (--np)");
+        }
         const size_t nD = size_t(n) * D * 4;
         ids = Dev(size_t(n) * 4);
         x0 = Dev(nD); hA = Dev(nD); hB = Dev(nD); P = Dev(nD); r = Dev(nD); m = Dev(nD); oconv = Dev(nD); mconv = Dev(nD); tmp = Dev(nD);
         for (int i = 0; i < 2; ++i) { B1[i] = Dev(nD); O17[i] = Dev(nD); }
         for (auto & g : gt) g = Dev(nD);
         a3 = Dev(nD * 3); msgs = Dev(nD * 4);
+        note("F32 chunk scratch");
         arn = Dev(size_t(K::attn_res_norm_scratch_words(K::kSmallN, D)) * 4);
         ck(cudaMemsetAsync(arn.as<float>(), 0, size_t(K::attn_res_norm_scratch_words(K::kSmallN, D)) * 4, s), "attn scratch");
+        if (nseq > 1) {
+            const size_t w = size_t(K::attn_res_wide_scratch_words(K::kMaxWideRows, D)) * 4;
+            arn_wide = Dev(w);
+            ck(cudaMemsetAsync(arn_wide.p, 0, w, s), "attn scratch");
+        }
         const size_t nD2 = size_t(n) * D * 2;
         xq = Dev(nD2); xk = Dev(nD2); xv = Dev(nD2); o = Dev(nD2); xb = Dev(nD2); moe = Dev(nD2); fin = Dev(nD2);
         q = Dev(size_t(n) * H * HD * 2); gate = Dev(size_t(n) * H * HD * 2); att = Dev(size_t(n) * H * HD * 2);
@@ -740,10 +853,11 @@ struct Inkling2Model::Impl {
         z = Dev(size_t(n) * 2 * D * 2 * 3); g64 = Dev(size_t(n) * rank * 2 * 3);  // up to three gates at once
         msgfa = Dev(size_t(n) * 2 * D * 4 * 3);
         grow_logits(std::max(1, std::min(n, K::kSmallN)));
-        int pf = tqllm_cuda::inkling2_attention_decode_floats(H, K::kSmallN, kSplitsFull);
+        int pf = tqllm_cuda::inkling2_attention_decode_floats(H, std::max(K::kSmallN, nseq), kSplitsFull);
         pq = Dev(size_t(n) * H * HD * 2); pr = Dev(size_t(n) * H * DR * 4);  // prompt attention scratch
-        gdedup = Dev(size_t(1 + K::kSmallN * topk * (1 + K::kSmallN)) * 4);
-        xh16 = Dev(size_t(K::kSmallN) * D * 2); acth16 = Dev(size_t(K::kSmallN) * topk * I * 2);
+        const int wide = std::max(K::kMaxWideExpertRows, nseq);  // --np: the batched step's rows; short prompt chunks
+        gdedup = Dev(size_t(1 + wide * topk * (1 + K::kSmallN)) * 4);
+        xh16 = Dev(size_t(wide) * D * 2); acth16 = Dev(size_t(wide) * topk * I * 2);
         if (hf_attention) pf = std::max(pf, tqllm_cuda::inkling2_attention_partial_floats(H, n, context));
         part = Dev(size_t(pf) * 4);
         dlen = Dev(4);
@@ -759,6 +873,8 @@ struct Inkling2Model::Impl {
         want_rows = want;
         for (auto & g : graphs) if (g) { cudaGraphExecDestroy(g); g = nullptr; }  // they hold the old buffers
         for (auto & g : vgraphs) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        for (auto & g : bgraphs) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        for (auto & g : bgraphs_s) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
     }
     // Y[n][rows] = X[n][cols] W^T, BF16 in / out, F32 accumulate
     void gemm(const bf16 * W, int rows, int cols, const bf16 * X, void * Y, int n, bool f32 = false) {
@@ -798,6 +914,19 @@ struct Inkling2Model::Impl {
         gemm(dq_scratch.as<bf16>(), W.rows, W.cols, g.x, g.y, n, false);
     }
     void project(const K::GemvSeg * sg, int ns, int n, bool head = false) {  // head: the LM head (K::gemv_rows for few tokens)
+        if (bat && n > K::kSmallN) {  // --np rows: each weight tile once for all rows, else the few-token kernels 8 rows at a time
+            if (!head && K::gemv_wide(sg, ns, n, s)) return;
+            for (int r0 = 0; r0 < n; r0 += K::kSmallN) {
+                K::GemvSeg t[K::kMaxSegs];
+                for (int i = 0; i < ns; ++i) {
+                    t[i] = sg[i];
+                    t[i].x += size_t(r0) * sg[i].ldx;
+                    t[i].y = static_cast<char *>(sg[i].y) + size_t(r0) * sg[i].ldy * (sg[i].f32 ? 4 : 2);
+                }
+                project(t, ns, std::min(K::kSmallN, n - r0), head);
+            }
+            return;
+        }
         K::GemvSeg plain[K::kMaxSegs]; int np = 0;
         for (int i = 0; i < ns; ++i) {
             if (sg[i].tq) project_tqt(sg[i], n);
@@ -816,7 +945,9 @@ struct Inkling2Model::Impl {
             gemm(W, sg[i].rows, sg[i].K, sg[i].x, sg[i].y, n, sg[i].f32 != 0);
         }
     }
+    // prompt-chunk BF16 scratch for dense TQT / INT8 matrices: sized at load (Inkling2PromptScratch), made in alloc()
     size_t dq_bytes = 0;
+    Inkling2PromptScratch dq_plan;
     // message gates of the streams c0 .. c0 + count - 1 (inputs h[i], messages msg[i], outputs y[i])
     void msg_gates(const Layer & Y, int c0, int count, const float * const * h, const float * const * msg, float * const * y, int n) {
         K::GemvSeg sg[4];
@@ -826,7 +957,7 @@ struct Inkling2Model::Impl {
             sg[i] = seg(Y.ctrl[c0 + i].down, zi, g64.as<bf16>() + size_t(i) * n * rank);
         }
         project(sg, count, n);
-        if (n > K::kSmallN) {  // prompt chunks: the tile kernel (weights read once per 8 tokens)
+        if (n > K::kSmallN && !bat) {  // prompt chunks: the tile kernel (weights read once per 8 tokens)
             for (int i = 0; i < count; ++i)
                 K::msg_gate_out(g64.as<bf16>() + size_t(i) * n * rank, Y.ctrl[c0 + i].FT.as<bf16>(), Y.ctrl[c0 + i].GT.as<bf16>(), h[i], msg[i], y[i], n, D,
                                 rank, s);
@@ -839,6 +970,14 @@ struct Inkling2Model::Impl {
         project(sg, count, n);
         for (int i = 0; i < count; ++i) K::msg_gate_combine(msgfa.as<float>() + size_t(i) * n * 2 * D, h[i], msg[i], y[i], n, D, s);
     }
+    // depth attention: --np rows keep the few-token arithmetic for any number of rows
+    void k_attn_res(const K::States & st, const float * q, int nq, float * out, int n, int D_, float * sc, cudaStream_t st_) {
+        if (bat) K::attn_res_few(st, q, nq, out, n, D_, sc, st_, arn_wide.as<float>()); else K::attn_res(st, q, nq, out, n, D_, sc, st_);
+    }
+    void k_attn_res_norm(const K::States & st, const float * q, int nq, float * out, const float * const * w, bf16 * const * y, int n, int D_, float e,
+                         float * sc, cudaStream_t st_) {
+        if (bat) K::attn_res_norm_few(st, q, nq, out, w, y, n, D_, e, sc, st_, arn_wide.as<float>()); else K::attn_res_norm(st, q, nq, out, w, y, n, D_, e, sc, st_);
+    }
     int slot_of(int l, int pass) const { return pass == 0 || l < core0 || l >= core1 ? l : L + (pass - 1) * (core1 - core0) + (l - core0); }
     // decode attention: splits of a query's span (full / windowed layers)
     static constexpr int kSplitsFull = 64, kSplitsWindow = 16;
@@ -848,7 +987,8 @@ struct Inkling2Model::Impl {
     void visit(int l, int pass, const float * h, std::vector<const float *> B, const float * msg, float * hout, int n) {
         const Layer & Y = Ls[l];
         Slot & S = slots[slot_of(l, pass)];
-        const bool boundary = l % 6 == 0, small = n <= K::kSmallN;
+        const bool boundary = l % 6 == 0, small = n <= K::kSmallN || bat;
+        const K::Rows R = bat ? rows_of(slot_of(l, pass)) : K::Rows{};
         const size_t nD = size_t(n) * D;
         float * a = a3.as<float>();
         K::States st{};
@@ -869,12 +1009,12 @@ struct Inkling2Model::Impl {
         if (fused_in) {
             const float * w[3] = {nq_, nk_, nv_};
             bf16 * y[3] = {xq.as<bf16>(), xk.as<bf16>(), xv.as<bf16>()};
-            K::attn_res_norm(states(Bh), Y.attn_q.as<float>(), nstreams, nullptr, w, y, n, D, eps, arn.as<float>(), s);
+            k_attn_res_norm(states(Bh), Y.attn_q.as<float>(), nstreams, nullptr, w, y, n, D, eps, arn.as<float>(), s);
             sq = sk = sv = nullptr;
         }
         else if (l == 0) { sq = sk = sv = h; }
-        else if (!Y.full) { st = states(Bh); K::attn_res(st, Y.attn_q.as<float>(), 1, a, n, D, arn.as<float>(), s); sq = sk = sv = a; }
-        else { st = states(Bh); K::attn_res(st, Y.attn_q.as<float>(), 3, a, n, D, arn.as<float>(), s); sq = a; sk = a + nD; sv = a + 2 * nD; }
+        else if (!Y.full) { st = states(Bh); k_attn_res(st, Y.attn_q.as<float>(), 1, a, n, D, arn.as<float>(), s); sq = sk = sv = a; }
+        else { st = states(Bh); k_attn_res(st, Y.attn_q.as<float>(), 3, a, n, D, arn.as<float>(), s); sq = a; sk = a + nD; sv = a + 2 * nD; }
         if (msg) {
             const float * hin[3] = {sq, sk, sv}, * mi[3] = {msg, msg + nD, msg + 2 * nD};
             float * yo[3] = {gt[0].as<float>(), gt[1].as<float>(), gt[2].as<float>()};
@@ -910,7 +1050,8 @@ struct Inkling2Model::Impl {
                 cv.s[i] = K::ConvStaticA{raw[i], w[i], S.conv[i].as<float>(), nullptr, y[i], n, C, nullptr, 0, hist(S, i)};
                 cv.d[i] = K::ConvDynamicA{raw[i], w[i], dyn[i], S.conv[i].as<float>(), y[i], n, C, hist(S, i)};
             }
-            K::conv_kv_finish(cv, n, s);
+            if (bat) K::conv_kv_finish_rows(cv, R, n, s);
+            else K::conv_kv_finish(cv, n, s);
         } else if (Y.full) {
             K::conv_dynamic(kraw.as<bf16>(), Y.kconv.as<float>(), kdyn.as<bf16>(), S.conv[0].as<float>(), kt.as<bf16>(), n, C, s, hist(S, 0));
             K::conv_dynamic(vraw.as<bf16>(), Y.vconv.as<float>(), vdyn.as<bf16>(), S.conv[1].as<float>(), vt.as<bf16>(), n, C, s, hist(S, 1));
@@ -931,7 +1072,8 @@ struct Inkling2Model::Impl {
             at.dpos = dlen.as<int>();
             if (small) {
                 at.splits = Y.full ? kSplitsFull : kSplitsWindow;
-                tqllm_cuda::inkling2_attention_decode(at, s);
+                if (bat) tqllm_cuda::inkling2_attention_decode_rows(at, R, s);
+                else tqllm_cuda::inkling2_attention_decode(at, s);
             } else {
                 tqllm_cuda::inkling2_attention_prompt(at, pq.as<bf16>(), pr.as<float>(), s);
             }
@@ -940,8 +1082,9 @@ struct Inkling2Model::Impl {
         project(sg, 1, n);
         // r = h + bf16(conv(o)) (F32), or bf16(conv(o)) alone at a block boundary
         const float * res = boundary ? oconv.as<float>() : r.as<float>();
-        K::conv_static(o.as<bf16>(), Y.aconv.as<float>(), S.conv[2].as<float>(), const_cast<float *>(res), nullptr, n, D, s, boundary ? nullptr : h, false,
-                       hist(S, 2));
+        if (bat) K::conv_static_rows(o.as<bf16>(), Y.aconv.as<float>(), R, 2, const_cast<float *>(res), nullptr, n, D, boundary ? nullptr : h, false, s);
+        else K::conv_static(o.as<bf16>(), Y.aconv.as<float>(), S.conv[2].as<float>(), const_cast<float *>(res), nullptr, n, D, s, boundary ? nullptr : h, false,
+                            hist(S, 2));
         std::vector<const float *> Bl = B;
         if (boundary) Bl.push_back(h);
         Bl.push_back(res);
@@ -949,9 +1092,9 @@ struct Inkling2Model::Impl {
         if (!msg) {
             const float * w[1] = {Y.ffn_norm.as<float>()};
             bf16 * y[1] = {xb.as<bf16>()};
-            K::attn_res_norm(st, Y.ffn_q.as<float>(), 1, nullptr, w, y, n, D, eps, arn.as<float>(), s);
+            k_attn_res_norm(st, Y.ffn_q.as<float>(), 1, nullptr, w, y, n, D, eps, arn.as<float>(), s);
         } else {
-            K::attn_res(st, Y.ffn_q.as<float>(), 1, m.as<float>(), n, D, arn.as<float>(), s);
+            k_attn_res(st, Y.ffn_q.as<float>(), 1, m.as<float>(), n, D, arn.as<float>(), s);
             const float * mi = m.as<float>();
             if (msg) {
                 const float * hin[1] = {mi}, * mm[1] = {msg + 3 * nD};
@@ -969,29 +1112,50 @@ struct Inkling2Model::Impl {
             ck(cudaMemcpyAsync(route_log->back().data(), eids.p, size_t(n) * topk * 4, cudaMemcpyDeviceToHost, s), "route log");
             ck(cudaStreamSynchronize(s), "route log");
         }
-        if (small && mma_experts && K::expert_mma_ok(Y.eg.m, Y.ed.m, I, D)) {  // decode and verify: tensor cores, a token's bits independent of n
-            K::expert_mma(Y.eg.m, Y.eu.m, Y.ed.m, I, D, xb.as<bf16>(), eids.as<int>(), ewts.as<float>(), gdedup.as<int>(), act.as<bf16>(), yd.as<bf16>(),
-                          moe.as<bf16>(), n, topk, gcap, ucap, s, xh16.as<__half>(), acth16.as<__half>());
-        } else if (small && Y.eg.m.fmt >= 3 && n > 1 && Y.eg.m.fmt == Y.eu.m.fmt) {  // TQT verify blocks: each routed expert's rows read once per block
-            K::rotate_h(xb.as<bf16>(), xh16.as<__half>(), D, n, s);
-            K::expert_dedup_tqt(Y.eg.m, Y.eu.m, Y.ed.m, I, D, xh16.as<__half>(), eids.as<int>(), ewts.as<float>(), gdedup.as<int>(), act.as<bf16>(),
-                                acth16.as<__half>(), yd.as<bf16>(), moe.as<bf16>(), n, topk, gcap, ucap, s);
-        } else if (small && Y.eg.m.fmt >= 3) {  // TQT: the weights live in TQ4's rotated basis, so the activations rotate per 128 (FP16)
-            K::rotate_h(xb.as<bf16>(), xh16.as<__half>(), D, n, s);
-            K::expert_gate_up(Y.eg.m, Y.eu.m, I, D, xb.as<bf16>(), eids.as<int>(), act.as<bf16>(), n, topk, gcap, ucap, s, xh16.as<__half>());
-            K::rotate_h(act.as<bf16>(), acth16.as<__half>(), I, n * topk, s);
-            K::expert_down(Y.ed.m, D, I, act.as<bf16>(), eids.as<int>(), ewts.as<float>(), moe.as<bf16>(), n, topk, s, acth16.as<__half>());
-        } else if (small && n > 1) {
-            K::expert_dedup(Y.eg.m, Y.eu.m, Y.ed.m, I, D, xb.as<bf16>(), eids.as<int>(), ewts.as<float>(), gdedup.as<int>(), act.as<bf16>(), yd.as<bf16>(),
-                            moe.as<bf16>(), n, topk, gcap, ucap, s);
+        // routed experts of rows [r0, r0 + nr) (nr <= kSmallN) on the decode / verify kernels: a token's bits do not depend
+        // on how many rows run together
+        auto few_rows = [&](int r0, int nr) {
+            bf16 * xr = xb.as<bf16>() + size_t(r0) * D; const int * ir = eids.as<int>() + size_t(r0) * topk;
+            const float * wr = ewts.as<float>() + size_t(r0) * topk; bf16 * mr = moe.as<bf16>() + size_t(r0) * D;
+            if (mma_experts && K::expert_mma_ok(Y.eg.m, Y.ed.m, I, D)) {  // decode and verify: tensor cores, a token's bits independent of n
+                K::expert_mma(Y.eg.m, Y.eu.m, Y.ed.m, I, D, xr, ir, wr, gdedup.as<int>(), act.as<bf16>(), yd.as<bf16>(),
+                              mr, nr, topk, gcap, ucap, s, xh16.as<__half>(), acth16.as<__half>());
+            } else if (K::fmt_tqt(Y.eg.m.fmt) && nr > 1 && Y.eg.m.fmt == Y.eu.m.fmt) {  // TQT verify blocks: each routed expert's rows read once per block
+                K::rotate_h(xr, xh16.as<__half>(), D, nr, s);
+                K::expert_dedup_tqt(Y.eg.m, Y.eu.m, Y.ed.m, I, D, xh16.as<__half>(), ir, wr, gdedup.as<int>(), act.as<bf16>(),
+                                    acth16.as<__half>(), yd.as<bf16>(), mr, nr, topk, gcap, ucap, s);
+            } else if (K::fmt_tqt(Y.eg.m.fmt)) {  // TQT: the weights live in TQ4's rotated basis, so the activations rotate per 128 (FP16)
+                K::rotate_h(xr, xh16.as<__half>(), D, nr, s);
+                K::expert_gate_up(Y.eg.m, Y.eu.m, I, D, xr, ir, act.as<bf16>(), nr, topk, gcap, ucap, s, xh16.as<__half>());
+                K::rotate_h(act.as<bf16>(), acth16.as<__half>(), I, nr * topk, s);
+                K::expert_down(Y.ed.m, D, I, act.as<bf16>(), ir, wr, mr, nr, topk, s, acth16.as<__half>());
+            } else if (nr > 1) {
+                K::expert_dedup(Y.eg.m, Y.eu.m, Y.ed.m, I, D, xr, ir, wr, gdedup.as<int>(), act.as<bf16>(), yd.as<bf16>(),
+                                mr, nr, topk, gcap, ucap, s);
+            } else {
+                K::expert_gate_up(Y.eg.m, Y.eu.m, I, D, xr, ir, act.as<bf16>(), nr, topk, gcap, ucap, s);
+                K::expert_down(Y.ed.m, D, I, act.as<bf16>(), ir, wr, mr, nr, topk, s);
+            }
+        };
+        // --np rows and (with --np > 1) short prompt chunks: the decode kernels with each distinct expert of the chunk read
+        // once per 8 of its members (a 36-token prompt on the grouped GEMM: 3.6 ms a visit on an RTX 3090, 170 ms of its
+        // 220 ms prefill). --np 1 keeps the grouped GEMM for prompts: the short-chunk path passes the KLD gate (chunk 64
+        // 0.00236 vs 2048 0.00263) but changes 2 of 5 greedy golden prompts at near-ties (3 of 5 < the gate's 4)
+        if (n > K::kSmallN && (bat || (nseq > 1 && n <= K::kMaxWideExpertRows)) && n <= K::kMaxWideExpertRows && !hf_attention && mma_experts &&
+            K::expert_mma_ok(Y.eg.m, Y.ed.m, I, D)) {
+            K::expert_mma_wide(Y.eg.m, Y.eu.m, Y.ed.m, I, D, xb.as<bf16>(), eids.as<int>(), ewts.as<float>(), gdedup.as<int>(), act.as<bf16>(), yd.as<bf16>(),
+                               moe.as<bf16>(), n, topk, gcap, ucap, s, xh16.as<__half>(), acth16.as<__half>());
         } else if (small) {
-            K::expert_gate_up(Y.eg.m, Y.eu.m, I, D, xb.as<bf16>(), eids.as<int>(), act.as<bf16>(), n, topk, gcap, ucap, s);
-            K::expert_down(Y.ed.m, D, I, act.as<bf16>(), eids.as<int>(), ewts.as<float>(), moe.as<bf16>(), n, topk, s);
+            for (int r0 = 0; r0 < n; r0 += K::kSmallN) few_rows(r0, std::min(K::kSmallN, n - r0));
+        } else if (K::tqt_few_row_prompt(Y.eg.m.fmt, bf16_experts, n)) {
+            // small card, short prompt chunk: the grouped path decodes every expert of the layer to BF16 whatever the chunk's
+            // length (16 GB, ~4 s a prompt); 8 rows at a time on the decode kernels read only the routed experts
+            for (int r0 = 0; r0 < n; r0 += K::kSmallN) few_rows(r0, std::min(K::kSmallN, n - r0));
         } else {  // prompt chunk: assignments grouped by expert, tensor-core GEMM
             const int A = n * topk;
             int * go = gorder.as<int>(), * gc = gcounts.as<int>(), * gf = goffsets.as<int>(), * gt_ = gtile.as<int>();
             K::group_assignments(eids.as<int>(), A, E, go, gc, gf, gt_, s);
-            if (Y.eg.m.fmt >= 3) {  // TQT / TQT2: BF16 copies of the original-basis weights (resident, or decoded G experts at a time), cuBLAS per expert
+            if (K::fmt_tqt(Y.eg.m.fmt)) {  // TQT / TQT2: BF16 copies of the original-basis weights (resident, or decoded G experts at a time), cuBLAS per expert
                 ck(cudaMemcpyAsync(h_gc, gcounts.p, size_t(E) * 4, cudaMemcpyDeviceToHost, s), "counts");
                 ck(cudaMemcpyAsync(h_gf, goffsets.p, size_t(E) * 4, cudaMemcpyDeviceToHost, s), "offsets");
                 ck(cudaStreamSynchronize(s), "group");
@@ -1037,7 +1201,8 @@ struct Inkling2Model::Impl {
                 K::moe_combine(yd.as<bf16>(), ewts.as<float>(), moe.as<bf16>(), n, D, topk, s);
             }
         }
-        K::conv_static(moe.as<bf16>(), Y.mconv.as<float>(), S.conv[3].as<float>(), hout, nullptr, n, D, s, res, true, hist(S, 3));  // bf16(res + bf16(conv))
+        if (bat) K::conv_static_rows(moe.as<bf16>(), Y.mconv.as<float>(), R, 3, hout, nullptr, n, D, res, true, s);
+        else K::conv_static(moe.as<bf16>(), Y.mconv.as<float>(), S.conv[3].as<float>(), hout, nullptr, n, D, s, res, true, hist(S, 3));  // bf16(res + bf16(conv))
     }
 
     // ---- MTP drafter (DSpark block of 8 + rnn_hidden Markov head; sglang inkling2_mtp.py) ----
@@ -1629,7 +1794,7 @@ struct Inkling2Model::Impl {
         const float * X0 = x0.as<float>(), * Pp = P.as<float>();
         std::vector<const float *> B;
         for (int l = 0; l < core0; ++l) {
-            if (mtp_on && l == 5) K::mtp_tap(cur, n, D, taps.as<bf16>(), 0, 4, s);  // MTP taps: the partial entering visits 5, 23, 41
+            if (mtp_on && !bat && l == 5) K::mtp_tap(cur, n, D, taps.as<bf16>(), 0, 4, s);  // MTP taps: the partial entering visits 5, 23, 41
             visit(l, 0, cur, B, nullptr, nxt, n);
             dump_rows(nxt, n);
             if (l == 0) B = {X0};
@@ -1646,11 +1811,11 @@ struct Inkling2Model::Impl {
                 if (p > 0) {
                     K::States st{}; st.count = 2;
                     st.s[0] = B1[(p - 1) % 2].as<float>(); st.s[1] = O17[(p - 1) % 2].as<float>();
-                    K::attn_res(st, msg_q.as<float>() + size_t(l - core0) * 4 * D, 4, msgs.as<float>(), n, D, arn.as<float>(), s);
+                    k_attn_res(st, msg_q.as<float>() + size_t(l - core0) * 4 * D, 4, msgs.as<float>(), n, D, arn.as<float>(), s);
                     msg = msgs.as<float>();
                 }
                 if (l == mid) ck(cudaMemcpyAsync(b1, cur, bytes, cudaMemcpyDeviceToDevice, s), "copy");
-                if (mtp_on && ((p == 1 && l == 11) || (p == 2 && l == 17))) K::mtp_tap(cur, n, D, taps.as<bf16>(), p, 4, s);
+                if (mtp_on && !bat && ((p == 1 && l == 11) || (p == 2 && l == 17))) K::mtp_tap(cur, n, D, taps.as<bf16>(), p, 4, s);
                 visit(l, p, cur, B, msg, nxt, n);
                 dump_rows(nxt, n);
                 if (l == core0) B = {X0, Pp};
@@ -1669,16 +1834,27 @@ struct Inkling2Model::Impl {
         std::vector<const float *> Bh = B; Bh.push_back(cur);
         K::States st{}; st.count = int(Bh.size());
         for (size_t i = 0; i < Bh.size(); ++i) st.s[i] = Bh[i];
-        K::attn_res(st, out_q.as<float>(), 1, m.as<float>(), n, D, arn.as<float>(), s);
+        k_attn_res(st, out_q.as<float>(), 1, m.as<float>(), n, D, arn.as<float>(), s);
         K::rms_norm(m.as<float>(), out_norm.as<float>(), tmp.as<float>(), fin.as<bf16>(), n, D, eps, s);
-        if (mtp_on) K::mtp_tap(tmp.as<float>(), n, D, taps.as<bf16>(), 3, 4, s);  // and the final normed state (visit 48)
+        if (mtp_on && !bat) K::mtp_tap(tmp.as<float>(), n, D, taps.as<bf16>(), 3, 4, s);  // and the final normed state (visit 48)
         dump_rows(tmp.as<float>(), n);
         if (dump) { std::fclose(dump); dump = nullptr; }
         const bf16 * last = fin.as<bf16>() + size_t(n - want) * D;
         if (greedy_step) {  // the greedy token of each of the `want` rows, no logits
             if (hq8.p) {
                 const K::HeadBound hb{out.w(), hq8.as<int8_t>(), hsc.as<float>(), hbound.as<float>(), V, D, V};
-                K::head_greedy(hb, last, want, fcap, happrox.as<float>(), hcells.as<unsigned long long>(), dtok.as<int>(), nullptr, s);
+                if (bat) K::head_greedy_rows(hb, last, want, fcap, happrox.as<float>(), hcells.as<unsigned long long>(), dtok.as<int>(), s);
+                else K::head_greedy(hb, last, want, fcap, happrox.as<float>(), hcells.as<unsigned long long>(), dtok.as<int>(), nullptr, s);
+                if (samp) {  // the sampled rows' candidates and their exact logits, from the scores the greedy head just made
+                    ck(cudaMemcpyAsync(s_temp.p, h_temp, size_t(want) * 4, cudaMemcpyHostToDevice, s), "temps");
+                    ck(cudaMemcpyAsync(s_topk.p, h_topk, size_t(want) * 4, cudaMemcpyHostToDevice, s), "top-k");
+                    K::sample_candidates(hb, last, want, fcap, happrox.as<float>(), dtok.as<int>(), s_temp.as<float>(), s_topk.as<int>(), s_nx.as<float>(),
+                                         s_st.as<float>(), kSampleCap,
+                                         s_idx.as<int>(), s_cnt.as<int>(), s_val.as<float>(), s);
+                    ck(cudaMemcpyAsync(h_scnt, s_cnt.p, size_t(want) * 4, cudaMemcpyDeviceToHost, s), "candidates");
+                    ck(cudaMemcpyAsync(h_sidx, s_idx.p, size_t(want) * kSampleCap * 4, cudaMemcpyDeviceToHost, s), "candidates");
+                    ck(cudaMemcpyAsync(h_sval, s_val.p, size_t(want) * kSampleCap * 4, cudaMemcpyDeviceToHost, s), "candidates");
+                }
             } else {
                 K::GemvSeg sg = seg(out, last, logits16.p);
                 project(&sg, 1, want, true);
@@ -1810,6 +1986,118 @@ struct Inkling2Model::Impl {
         return true;
     }
 
+    // a prompt chunk's greedy next token (the last row through the exact greedy head, no logits: --np keeps the BF16 head
+    // in host memory, where a full logits row reads all of it over the bus)
+    // the same with the candidates of a sampled first token (temperature temp > 0; fast_sampling): sample_list(0, ...)
+    int forward_prompt_sample(const int * tokens, int n, float temp, int topk) {
+        h_temp[0] = temp; h_topk[0] = topk; samp = true;
+        try { const int t = forward_prompt_greedy(tokens, n); samp = false; return t; } catch (...) { samp = false; throw; }
+    }
+    int forward_prompt_greedy(const int * tokens, int n) {
+        if (n <= 0 || n > chunk) throw std::runtime_error("inkling2: chunk size");
+        if (len + n > context) throw std::runtime_error("inkling2: context full");
+        if (verifying) throw std::runtime_error("inkling2: prompt inside a verify block");
+        grow_logits(1);
+        *h_len = len;
+        greedy_step = true;
+        try { step(tokens, n, 1, nullptr); } catch (...) { greedy_step = false; throw; }
+        greedy_step = false;
+        ck(cudaStreamSynchronize(s), "prompt greedy");
+        if (mtp_on) mtp_context(len, n);  // the prompt becomes draft context, as in forward()
+        len += n;
+        return *h_next;
+    }
+    // --np: one greedy decode token for each of n sequences (tokens[i] at position seq_len[seq[i]]): next[i]; logits (may be
+    // null): also the softcapped logits [n][V] (sampled rows). Each row equals that sequence's own forward_greedy bitwise.
+    bool fast_sampling() const { return nseq > 1 && hq8.p; }
+    // sampled row i of the last step / prompt (fast_sampling): its candidates (softcapped logit, token), false when they
+    // did not fit kSampleCap (then row_logits gives the full row)
+    bool sample_list(int i, std::vector<std::pair<float, int>> & c) const {
+        c.clear();
+        const int m = h_scnt[i];
+        if (m > kSampleCap) return false;
+        for (int j = 0; j < m; ++j) c.emplace_back(h_sval[size_t(i) * kSampleCap + j], h_sidx[size_t(i) * kSampleCap + j]);
+        return true;
+    }
+    // the full softcapped logits of row i of the last batched step (rows: the step's n) or prompt (row 0)
+    void row_logits(int i, std::vector<float> & lg) {
+        grow_logits(1);
+        K::GemvSeg sg = seg(out, fin.as<bf16>() + size_t(i) * D, logits16.p);
+        const int keep = bat; bat = 0;
+        project(&sg, 1, 1, true);
+        bat = keep;
+        K::to_f32(logits16.as<bf16>(), logits.as<float>(), size_t(V), s);
+        K::softcap(logits.as<float>(), size_t(V), fcap, s);
+        lg.resize(size_t(V));
+        ck(cudaMemcpyAsync(lg.data(), logits.p, size_t(V) * 4, cudaMemcpyDeviceToHost, s), "row logits");
+        ck(cudaStreamSynchronize(s), "row logits");
+    }
+    void step_batch(const int * tokens, const int * seq, int n, int * next, float * logits_out, const float * temps = nullptr, const int * topk = nullptr) {
+        if (nseq < 2) throw std::runtime_error("inkling2: a batched step needs --np > 1");
+        if (n < 1 || n > nseq || verify_n) throw std::runtime_error("inkling2: batched step shape");
+        for (int i = 0; i < n; ++i) {
+            if (seq[i] < 0 || seq[i] >= nseq) throw std::runtime_error("inkling2: no sequence " + std::to_string(seq[i]));
+            if (seq_len[size_t(seq[i])] + 1 > seq_cap[size_t(seq[i])]) throw std::runtime_error("inkling2: a sequence past its reserved K/V pages");
+            for (int j = 0; j < i; ++j) if (seq[j] == seq[i]) throw std::runtime_error("inkling2: a sequence twice in one step");
+            h_rows[i] = seq[i]; h_rows[nseq + i] = seq_len[size_t(seq[i])];
+        }
+        grow_logits(n);
+        std::memcpy(h_btok, tokens, size_t(n) * 4);
+        samp = false;
+        if (temps && fast_sampling())
+            for (int i = 0; i < n; ++i) { h_temp[i] = temps[i]; h_topk[i] = topk ? topk[i] : 1024; samp = samp || temps[i] > 0.f; }
+        // every launch reads the rows' sequences / positions / tokens from device or pinned memory: one graph per n
+        auto body = [&](float * lg) {
+            ck(cudaMemcpyAsync(rseq.p, h_rows, size_t(n) * 4, cudaMemcpyHostToDevice, s), "rows");
+            ck(cudaMemcpyAsync(rpos.p, h_rows + nseq, size_t(n) * 4, cudaMemcpyHostToDevice, s), "rows");
+            step(h_btok, n, n, lg);
+        };
+        bat = n;
+        try {
+            greedy_step = !logits_out;
+            if (!logits_out && !route_log && !dump && !hf_attention) {
+                cudaGraphExec_t & g = (samp ? bgraphs_s : bgraphs)[size_t(n - 1)];
+                if (!g) g = instantiate_graph(capture_graph(s, [&] { body(nullptr); }));
+                ck(cudaGraphLaunch(g, s), "graph launch");
+            } else {
+                body(logits_out);
+            }
+        } catch (...) { bat = 0; greedy_step = false; samp = false; throw; }
+        bat = 0; greedy_step = false; samp = false;
+        ck(cudaStreamSynchronize(s), "batched step");
+        if (logits_out)  // the argmax of the softcapped logits (lowest index on ties) = head_greedy's token
+            for (int i = 0; i < n; ++i) next[i] = int(std::max_element(logits_out + size_t(i) * V, logits_out + size_t(i + 1) * V) - (logits_out + size_t(i) * V));
+        else std::memcpy(next, h_next, size_t(n) * 4);
+        for (int i = 0; i < n; ++i) ++seq_len[size_t(seq[i])];
+    }
+    // after a prefill in the workspace: sequence q takes its state (conv states, full-attention rows, the sliding window)
+    void save_seq(int q) {
+        if (q < 0 || q >= int(seqs.size())) throw std::runtime_error("inkling2: no sequence " + std::to_string(q));
+        const int C[4] = {G * HD, G * HD, D, D};
+        std::vector<int2> map;
+        std::vector<std::pair<size_t, size_t>> runs;  // per visit: first map entry, count
+        for (size_t v = 0; v < slots.size(); ++v) {
+            Slot & a = slots[v];
+            SeqVisit & b = seqs[size_t(q)][v];
+            for (int c = 0; c < 4; ++c) ck(cudaMemcpyAsync(b.conv[c], a.conv[c].p, size_t(C[c]) * 12, cudaMemcpyDeviceToDevice, s), "save conv");
+            const int rg = ring_of[v], t0 = rg ? std::max(0, len - window) : 0;
+            if (len > seq_cap[size_t(q)]) throw std::runtime_error("inkling2: save_seq beyond the reserved pages");
+            const size_t first = map.size();
+            for (int t = t0; t < len; ++t) {
+                const int lr = rg ? t % rg : t;
+                map.push_back(int2{a.ring ? t % a.ring : t, b.pages[size_t(lr / K::kPageRows)] * K::kPageRows + lr % K::kPageRows});
+            }
+            runs.emplace_back(first, map.size() - first);
+        }
+        if (kv_map_bytes < map.size() * sizeof(int2)) { ck(cudaStreamSynchronize(s), "map"); kv_map = Dev(map.size() * sizeof(int2)); kv_map_bytes = map.size() * sizeof(int2); }
+        if (!map.empty()) ck(cudaMemcpyAsync(kv_map.p, map.data(), map.size() * sizeof(int2), cudaMemcpyHostToDevice, s), "kv map");
+        for (size_t v = 0; v < slots.size(); ++v)
+            K::copy_kv_rows(slots[v].kc.as<bf16>(), slots[v].vc.as<bf16>(), kpool.as<bf16>(), vpool.as<bf16>(), kv_map.as<int2>() + runs[v].first,
+                            int(runs[v].second), G * HD, s);
+        ck(cudaStreamSynchronize(s), "save sequence");
+        seq_len[size_t(q)] = len;
+    }
+
     void reset() {
         const int C[4] = {G * HD, G * HD, D, D};
         for (auto & sl : slots)
@@ -1819,16 +2107,26 @@ struct Inkling2Model::Impl {
     }
 };
 
+namespace {
+// TQLLM_DEBUG=mem: device memory in use after each load stage (where a 16 GB card's memory goes)
+void mem_note(const char * stage) {
+    if (!tqllm::debug_on("mem")) return;
+    size_t fr = 0, tot = 0;
+    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) return;
+    std::fprintf(stderr, "inkling2 mem: %-28s used %6.2f GB, free %6.2f GB\n", stage, double(tot - fr) / 1e9, double(fr) / 1e9);
+}
+}  // namespace
+
 int inkling2_prompt_chunk() {
     int dev = 0; cudaDeviceProp pr{};
     if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&pr, dev) != cudaSuccess) return 2048;
-    return pr.totalGlobalMem >= (size_t(64) << 30) ? 8192 : 2048;
+    return inkling2_prompt_chunk_for(pr.totalGlobalMem);
 }
 int Inkling2Model::chunk() const { return p_->chunk; }
 std::string Inkling2Model::kernels() const { return p_->kernel_note; }
 
 Inkling2Model::Inkling2Model(const std::string & path, int context, int chunk, bool hf_attention, size_t expert_budget, bool exact, size_t drafter_bytes,
-                             int expert_kernels)
+                             int expert_kernels, int seqs)
     : p_(std::make_unique<Impl>()) {
     {
         int dev = 0; cudaDeviceProp pr{};
@@ -1839,6 +2137,7 @@ Inkling2Model::Inkling2Model(const std::string & path, int context, int chunk, b
         p_->dev_mem = pr.totalGlobalMem;
     }
     p_->hf_attention = hf_attention;
+    p_->nseq = std::max(1, seqs);
     p_->context = context;
     p_->chunk = chunk;
     ck(cudaStreamCreate(&p_->s), "stream");
@@ -1847,11 +2146,16 @@ Inkling2Model::Inkling2Model(const std::string & path, int context, int chunk, b
     p_->expert_budget = expert_budget;
     p_->drafter_keep = drafter_bytes;
     p_->expert_force = expert_kernels;
+    mem_note("start (context, cuBLAS)");
     p_->load(path);
+    mem_note("weights loaded (no experts)");
     p_->alloc();
+    mem_note("buffers (KV, scratch)");
     p_->place_experts();
+    mem_note("experts placed");
     p_->choose_kernels();
     p_->reset();
+    mem_note("kernels chosen, reset");
 }
 Inkling2Model::~Inkling2Model() {
     for (auto & g : p_->graphs) if (g) cudaGraphExecDestroy(g);
@@ -1862,6 +2166,11 @@ Inkling2Model::~Inkling2Model() {
     if (p_->h_gc) cudaFreeHost(p_->h_gc);
     if (p_->h_gf) cudaFreeHost(p_->h_gf);
     if (p_->h_next) cudaFreeHost(p_->h_next);
+    if (p_->h_rows) cudaFreeHost(p_->h_rows);
+    if (p_->h_btok) cudaFreeHost(p_->h_btok);
+    for (void * h : {(void *) p_->h_topk, (void *) p_->h_scnt, (void *) p_->h_sidx, (void *) p_->h_sval, (void *) p_->h_temp}) if (h) cudaFreeHost(h);
+    for (auto & g : p_->bgraphs_s) if (g) cudaGraphExecDestroy(g);
+    for (auto & g : p_->bgraphs) if (g) cudaGraphExecDestroy(g);
     if (p_->blas) cublasDestroy(p_->blas);
     if (p_->s) cudaStreamDestroy(p_->s);
 }
@@ -1872,7 +2181,7 @@ void Inkling2Model::log_routes(std::vector<std::vector<int>> * log) { p_->route_
 int Inkling2Model::length() const { return p_->len; }
 int Inkling2Model::replan_experts() { return p_->replan_experts(); }
 bool Inkling2Model::take_replanned() { const bool r = p_->replanned; p_->replanned = false; return r; }
-void Inkling2Model::enable_mtp(const std::string & dir) { p_->enable_mtp(dir); }
+void Inkling2Model::enable_mtp(const std::string & dir) { p_->enable_mtp(dir); mem_note("drafter enabled"); }
 void Inkling2Model::draft(int anchor, std::vector<int> & tokens, int steps) { p_->draft(anchor, tokens, steps); }
 bool Inkling2Model::dflash_drafter() const { return p_->dflash; }
 void Inkling2Model::draft(int anchor, std::vector<int> & tokens, int steps, std::vector<float> & conf) {
@@ -1895,8 +2204,22 @@ void Inkling2Model::draft_trace(const std::vector<int> & tokens, int anchor, std
 void Inkling2Model::verify(const int * tokens, int n, std::vector<float> & logits) { p_->verify(tokens, n, logits); }
 void Inkling2Model::commit(int keep) { p_->commit(keep); }
 int Inkling2Model::resident_experts() const { return p_->resident_share; }
+int Inkling2Model::grow_residency(size_t margin) { const int a = p_->grow_residency(margin); mem_note("residency grown"); return a; }
 int Inkling2Model::vocab() const { return p_->V; }
 int Inkling2Model::forward_greedy(int token) { return p_->forward_greedy(token); }
+void Inkling2Model::step_batch(const int * tokens, const int * seqs, int n, int * next, float * logits, const float * temps, const int * topk) {
+    p_->step_batch(tokens, seqs, n, next, logits, temps, topk);
+}
+bool Inkling2Model::fast_sampling() const { return p_->fast_sampling(); }
+bool Inkling2Model::sample_list(int i, std::vector<std::pair<float, int>> & c) const { return p_->sample_list(i, c); }
+void Inkling2Model::row_logits(int i, std::vector<float> & lg) { p_->row_logits(i, lg); }
+int Inkling2Model::forward_prompt_sample(const int * tokens, int n, float temp, int topk) { return p_->forward_prompt_sample(tokens, n, temp, topk); }
+void Inkling2Model::save_seq(int seq) { p_->save_seq(seq); }
+int Inkling2Model::seq_length(int seq) const { return p_->seq_len.at(size_t(seq)); }
+int Inkling2Model::sequences() const { return p_->nseq; }
+int Inkling2Model::forward_prompt_greedy(const int * tokens, int n) { return p_->forward_prompt_greedy(tokens, n); }
+bool Inkling2Model::reserve_seq(int seq, int tokens) { return p_->reserve_seq(seq, tokens); }
+void Inkling2Model::release_seq(int seq) { p_->release_seq(seq); }
 void Inkling2Model::snapshot() { p_->snapshot(); }
 void Inkling2Model::verify_greedy(const int * tokens, int n, int * next) { p_->verify_greedy(tokens, n, next); }
 bool Inkling2Model::restore() { return p_->restore(); }

@@ -1,8 +1,8 @@
-// Inkling-2-Mini spec / plain choice (src/models/inkling2/loop/inkling2_spec_policy.hpp): two plain steps first; spec
+// Inkling-2-Mini spec / plain choice (src/spec/spec_depth_policy.hpp): two plain steps first; spec
 // steps that keep gaining fewer tokens per second than plain steps (measured, after kWarm of them) switch to kPlainRun
 // plain steps, then kProbe spec steps; each losing probe doubles the plain run; one bad step alone does not switch;
 // winning spec stays; a fixed depth always drafts.
-#include "inkling2_spec_policy.hpp"
+#include "spec_depth_policy.hpp"
 
 #include <cstdio>
 
@@ -27,6 +27,25 @@ int main() {
         check(plain == 2 * tqllm::Inkling2SpecPolicy::kPlainRun, "a losing probe doubles the plain run");
         for (int i = 0; i < tqllm::Inkling2SpecPolicy::kProbe; ++i) { const int L = p.next(100); check(L > 0, "probe again"); p.spec_done(6, L, 0.020); }
         for (int i = 0; i < 6; ++i) { const int L = p.next(100); check(L > 0, "a winning probe returns to spec"); p.spec_done(6, L, 0.020); }
+    }
+    {   // the next request on the same engine: spec from its first step once a plain step time is known; a fresh policy
+        // (or one that never measured a plain step) still takes two plain steps; a new fixed depth starts over
+        tqllm::Inkling2SpecPolicy p;
+        p.next(100); p.next(100); p.plain_done(0.010); p.plain_done(0.010);
+        for (int i = 0; i < 6; ++i) { const int L = p.next(100); p.spec_done(3, L, 0.020); }
+        p.next_request(0);
+        check(p.next(100) > 0 && p.next(100) > 0, "next request: spec from the first step (the plain reference is kept)");
+        tqllm::Inkling2SpecPolicy q;
+        q.next_request(0);
+        check(q.next(100) == 0 && q.next(100) == 0, "no plain reference yet: two plain steps");
+        p.next_request(3);
+        check(p.next(100) == 0, "a new fixed depth starts over");
+        tqllm::Inkling2SpecPolicy r;
+        r.next(100); r.next(100); r.plain_done(0.010); r.plain_done(0.010);
+        for (int i = 0; i < tqllm::Inkling2SpecPolicy::kWarm; ++i) { const int L = r.next(100); r.spec_done(1, L, 0.025); }
+        check(r.next(100) == 0, "losing spec: a plain run");
+        r.next_request(0);
+        check(r.next(100) > 0, "the next request does not inherit the plain run");
     }
     {   // one bad step among good ones: stays spec (plain 10 ms; spec 20 ms, 4 tokens, once 1 token)
         tqllm::Inkling2SpecPolicy p;

@@ -51,6 +51,8 @@ __device__ __forceinline__ float wht32(float v, int lane) {
 
 #include "quant_u4h.inc"
 
+#include "quant_u4h_dedup.inc"
+
 #include "quant_misc.inc"
 
 // one thread per 32-weight block of one expert: the block moves to its tile_expert_rows position
@@ -130,6 +132,23 @@ void set_dedup_mt(int fmt, int paired_mt, int single_mt) {
     g_dedup_mt[fmt][0] = paired_mt, g_dedup_mt[fmt][1] = single_mt;
 }
 
+// the decode dedup kernel of quant_u4h_dedup.inc (IQ3_XXS, IQ2_S; the same bits as u4h_matvec_k) for tiled expert banks
+// (the layout it was measured on: untiled IQ3_XXS ran 4-10 % slower): on unless calibrate_dedup_pf timed it slower on this GPU
+// or set_dedup_fast turned it off
+static bool g_tiled_experts = false;  // host copy of c_tiled_experts
+static bool g_dedup_fast_off[32] = {};
+void set_dedup_fast(int fmt, bool on) { if (fmt >= 0 && fmt < 32) g_dedup_fast_off[fmt] = !on; }
+bool dedup_fast_enabled(int fmt) { return fmt >= 0 && fmt < 32 && dedup_fast_fmt(fmt) && !g_dedup_fast_off[fmt]; }
+static bool dedup_fast_launch(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
+                              __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t stream) {
+    if (!g_tiled_experts || !dedup_fast_enabled(fmt) || rows % (16 * dedup_fast_mt(fmt)) || cols % 256) return false;
+    const dim3 grid(unsigned(rows / (16 * dedup_fast_mt(fmt))), unsigned(std::min(groups, kDedupGridGroups)), wb ? 2u : 1u);
+    const auto * sa = static_cast<const __half2 *>(auxa), * sb = static_cast<const __half2 *>(auxb);
+    if (fmt == 5) u4h_dedup_k<5, dedup_fast_mt(5)><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, dmap, groups, wb, sb, yb);
+    else u4h_dedup_k<10, dedup_fast_mt(10)><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, dmap, groups, wb, sb, yb);
+    return true;
+}
+
 void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const __half * x, __nv_bfloat16 * y,
                            int rows, int cols, const int * dmap, int groups, cudaStream_t stream) {
     if (!w || !aux || !x || !y || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
@@ -138,6 +157,7 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
     // groups 371 -> 330 us, the paired gate / up launch below stays at MT 1: IQ3_XXS 572 -> 611 us with MT 2)
     // groups beyond the grid are walked by its blocks (a device-built map is padded with slot -1 after its groups)
     // row tiles per block: dedup_mt (per format, default 2)
+    if (dedup_fast_launch(fmt, w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, dmap, groups, stream)) return;
     const int mt = dedup_mt(fmt, false);
     const dim3 grid(unsigned((rows + 16 * mt - 1) / (16 * mt)), unsigned(std::min(groups, kDedupGridGroups)));
     const auto * sc = static_cast<const __half2 *>(aux);
@@ -146,6 +166,7 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
     switch (fmt) {
         case 0: TQ_DEDUP(0); break;
         case 1: TQ_DEDUP(1); break;
+        case 2: TQ_DEDUP(2); break;
         case 4: TQ_DEDUP(4); break;
         case 5: TQ_DEDUP(5); break;
         case 6: TQ_DEDUP(6); break;
@@ -153,6 +174,7 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
         case 8: TQ_DEDUP(8); break;
         case 9: TQ_DEDUP(9); break;
         case 10: TQ_DEDUP(10); break;
+        case 12: TQ_DEDUP(12); break;
         case 13: TQ_DEDUP(13); break;
         case 14: TQ_DEDUP(14); break;
         case 15: TQ_DEDUP(15); break;
@@ -163,7 +185,7 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
 #undef TQ_DEDUP_MT
 }
 
-void set_tiled_experts(bool on) { const int v = on ? 1 : 0; cudaMemcpyToSymbol(c_tiled_experts, &v, sizeof v); }
+void set_tiled_experts(bool on) { const int v = on ? 1 : 0; g_tiled_experts = on; cudaMemcpyToSymbol(c_tiled_experts, &v, sizeof v); }
 int tiled_block_bytes(int fmt) { return tiled_bpb(fmt); }
 void tile_expert_rows(const char * src, char * dst, int rows, int k, int bpb) {
     const int nb = k / 32;
@@ -218,6 +240,7 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
 // paired dedup launch with the prefetching variant on or off (both bit-identical, test-expert-dedup)
 static void dedup2_launch(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
                           __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, bool pf, cudaStream_t stream) {
+    if (!pf && dedup_fast_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, stream)) return;
     const int mt = pf ? 1 : dedup_mt(fmt, true);  // the prefetching variant is MT 1 only
     const dim3 grid(unsigned((rows + 16 * mt - 1) / (16 * mt)), unsigned(std::min(groups, kDedupGridGroups)), 2u);
     const auto * sa = static_cast<const __half2 *>(auxa); const auto * sb = static_cast<const __half2 *>(auxb);
@@ -226,6 +249,7 @@ static void dedup2_launch(int fmt, const uint8_t * wa, const void * auxa, const 
     switch (fmt) {
         case 0: TQ_DEDUP2(0); break;
         case 1: TQ_DEDUP2(1); break;
+        case 2: TQ_DEDUP2(2); break;
         case 4: TQ_DEDUP2(4); break;
         case 5: TQ_DEDUP2(5); break;
         case 6: TQ_DEDUP2(6); break;
@@ -233,6 +257,7 @@ static void dedup2_launch(int fmt, const uint8_t * wa, const void * auxa, const 
         case 8: TQ_DEDUP2(8); break;
         case 9: TQ_DEDUP2(9); break;
         case 10: TQ_DEDUP2(10); break;
+        case 12: TQ_DEDUP2(12); break;
         case 13: TQ_DEDUP2(13); break;
         case 14: TQ_DEDUP2(14); break;
         case 15: TQ_DEDUP2(15); break;
@@ -271,6 +296,31 @@ int calibrate_dedup_pf(int fmt, const uint8_t * wa, const void * auxa, const uin
     int found = 0;
     if (ok) {
         cudaMemsetAsync(x, 0, size_t(ntok) * cols * 2, stream);
+        // first the decode dedup kernel against u4h_matvec_k at a decode count (32 groups), 7 interleaved rounds, median: it
+        // stays on only if at least 2 % faster here; the prefetch threshold below is then timed against the kernel kept
+        if (dedup_fast_enabled(fmt) && slots >= 32) {
+            std::vector<int> map(size_t(R) * 32 * kDedupStride, -1);
+            for (int r = 0; r < R; ++r)
+                for (int g = 0; g < 32; ++g) {
+                    int * e = map.data() + (size_t(r) * 32 + g) * kDedupStride;
+                    e[0] = int((int64_t(r) * 32 + g) * 37 % slots); e[1] = C;
+                    for (int c = 0; c < C; ++c) { e[2 + c] = (g + c) % ntok; e[2 + kDedupCols + c] = g * C + c; }
+                }
+            cudaMemcpyAsync(dm, map.data(), map.size() * 4, cudaMemcpyHostToDevice, stream);
+            std::vector<float> t[2];
+            for (int round = 0; round < 7; ++round)
+                for (int v = 0; v < 2; ++v) {
+                    set_dedup_fast(fmt, v == 1);
+                    auto run = [&](int i) { dedup2_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dm + size_t(i % R) * 32 * kDedupStride, 32, false, stream); };
+                    for (int i = 0; i < 4; ++i) run(i);
+                    cudaEventRecord(e0, stream);
+                    for (int i = 0; i < 12; ++i) run(i);
+                    cudaEventRecord(e1, stream); cudaEventSynchronize(e1);
+                    float ms = 0; cudaEventElapsedTime(&ms, e0, e1); t[v].push_back(ms);
+                }
+            for (auto & v : t) std::sort(v.begin(), v.end());
+            set_dedup_fast(fmt, t[1][3] < 0.98f * t[0][3]);
+        }
         std::vector<float> t_pf(counts.size()), t_np(counts.size());
         for (size_t ci = 0; ci < counts.size(); ++ci) {
             const int G = counts[ci];

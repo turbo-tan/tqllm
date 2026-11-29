@@ -21,6 +21,9 @@ void moe_topk(const float * logits, int * ids, float * weights, float * shared_w
 // Approximate tail skip: weights[t][i] = 0 where skip[t][i] != 0; renorm scales each token's other weights so the token's
 // sum is unchanged (n tokens x topk, one launch per layer call instead of one memset per skipped assignment)
 void moe_skip_weights(float * weights, const int * skip, int n, int topk, bool renorm, cudaStream_t);
+// The same tail skip on the device (decode_rules.hpp tail_skip_targets, then moe_skip_weights): a token's assignments of
+// rank r or lower take its first choice with weight 0, in place; r <= 0: no-op.
+void moe_tail_skip(int * ids, float * weights, int n, int topk, int r, bool renorm, cudaStream_t);
 // TQLLM_DEBUG=keep_map pruning: logits[t][e] += mask[e] (0 kept / -inf pruned) for e < experts, rows of stride ld
 void logits_mask(float * logits, const float * mask, int n, int ld, int experts, cudaStream_t);
 // moe_topk on two routings in one launch (this layer's and the next layer's prediction); e <= 1024, warp path.

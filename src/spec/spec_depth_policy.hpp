@@ -27,6 +27,14 @@ class Inkling2SpecPolicy {
 public:
     static constexpr int kPlainRun = 8, kPlainMax = 64, kWarm = 4, kProbe = 2, kMaxL = 7, kExplore = 8;
     explicit Inkling2SpecPolicy(int fixed_depth = 0) : fixed_(fixed_depth) {}
+    // The next request on the same engine: the device's measurements (plain step time, step time per window, the
+    // drafter's calibration, the acceptance record) stay, the request's own control (plain runs, probes) starts over, and
+    // with a plain step time already measured it starts with spec steps. Two plain steps per request for a reference the
+    // engine already had cost a 25-50 token json answer ~22 ms of ~190 (3090, 11-28: 266 vs Maya's 283 tok/s).
+    void next_request(int fixed_depth) {
+        if (fixed_depth != fixed_) { *this = Inkling2SpecPolicy(fixed_depth); return; }
+        plain_left_ = t_plain_ > 0 ? 0 : 2; since_ = 0; run_ = kPlainRun; probing_ = false;
+    }
     // drafts for the next step, 0 = a plain step
     int next(int room) {
         if (plain_left_ > 0) { --plain_left_; return 0; }

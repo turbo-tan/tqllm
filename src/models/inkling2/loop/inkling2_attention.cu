@@ -127,6 +127,17 @@ __global__ void __launch_bounds__(128) attn_decode_k(Inkling2AttnArgs a) {
     __shared__ AttnDecodeSmem<QG> S;
     attn_decode_body<QG>(inkling2::blk_of_launch(), a, S);
 }
+// block (split, kv head, row): attn_decode_k for the row's query alone, on its sequence's caches
+template <int QG>
+__global__ void __launch_bounds__(128) attn_decode_rows_k(Inkling2AttnArgs a, inkling2::Rows r) {
+    __shared__ AttnDecodeSmem<QG> S;
+    const int i = blockIdx.z;
+    void * const * p = r.tab + (size_t(r.rseq[i]) * r.visits + r.visit) * inkling2::kRowTab;
+    a.q += size_t(i) * a.heads * HD; a.rs += size_t(i) * a.heads * DR;
+    a.kc = r.kpool; a.vc = r.vpool; a.pages = static_cast<const int *>(p[0]); a.ring = r.ring; a.dpos = r.rpos + i;
+    a.part += size_t(i) * a.heads * a.splits * PART;
+    attn_decode_body<QG, true>(inkling2::Blk{int(blockIdx.x), int(blockIdx.y), 0, int(threadIdx.x), int(blockDim.x), 0}, a, S);
+}
 }  // namespace
 
 int inkling2_attention_partial_floats(int heads, int nq, int context) {
@@ -162,6 +173,19 @@ void inkling2_attention_decode(const Inkling2AttnArgs & a, cudaStream_t s) {
         default: return;
     }
     attn_merge_k<<<dim3(a.heads, a.nq), 128, 0, s>>>(a, a.splits);
+}
+
+void inkling2_attention_decode_rows(const Inkling2AttnArgs & a, const inkling2::Rows & r, cudaStream_t s) {
+    if (a.nq <= 0) return;
+    const dim3 grid(a.splits, a.kvheads, a.nq);
+    switch (a.heads / a.kvheads) {
+        case 1: attn_decode_rows_k<1><<<grid, 128, 0, s>>>(a, r); break;
+        case 2: attn_decode_rows_k<2><<<grid, 128, 0, s>>>(a, r); break;
+        case 3: attn_decode_rows_k<3><<<grid, 128, 0, s>>>(a, r); break;
+        case 4: attn_decode_rows_k<4><<<grid, 128, 0, s>>>(a, r); break;
+        default: return;
+    }
+    attn_merge_k<<<dim3(a.heads, a.nq), 128, 0, s>>>(a, a.splits);  // row i's partials sit where a query i of one sequence puts them
 }
 
 void inkling2_kv_finish(const __nv_bfloat16 * k, const __nv_bfloat16 * v, __nv_bfloat16 * kc, __nv_bfloat16 * vc, int n, int kvheads,

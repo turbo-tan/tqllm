@@ -107,9 +107,47 @@ struct Q8_0 final : WeightFormat {
         throw std::runtime_error("Q8_0 is a loader; matrices run as I8H");
     }
 };
+// Q5_0 (GGUF 6) loader: FP16 d, qh[4] (bit j = the 5th bit of element j), qs[16] (low nibbles = elements 0..15, high =
+// 16..31); value = (q - 16) d with q in 0 .. 31, so q - 16 fits int8 and the block loads into I8H exactly (as Q8_0). ISTA's
+// GSQ-RCO Flash-Next Q2_0 file keeps some shared-expert projections in Q5_0 (the engine had no loader: "native stage
+// projection format unsupported").
+struct Q5_0 final : WeightFormat {
+    const char * name() const override { return "Q5_0"; }
+    Basis basis() const override { return Basis::Plain; }
+    Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
+        const int64_t nb = int64_t(rows) * cols / 32;
+        if (cols % 32 || raw.size() != size_t(nb) * 22) throw std::invalid_argument("Q5_0: invalid matrix shape or byte count");
+        std::vector<int8_t> q(size_t(nb) * 32);
+        std::vector<__half> sc(size_t(nb) * 2);
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t * blk = reinterpret_cast<const uint8_t *>(raw.data()) + b * 22;
+            __half d;
+            std::memcpy(&d, blk, 2);
+            sc[2 * b] = sc[2 * b + 1] = d;
+            uint32_t qh;
+            std::memcpy(&qh, blk + 2, 4);
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t v = blk[6 + j];
+                q[b * 32 + j] = int8_t(int((v & 15) | (((qh >> j) & 1) << 4)) - 16);
+                q[b * 32 + j + 16] = int8_t(int((v >> 4) | (((qh >> (j + 16)) & 1) << 4)) - 16);
+            }
+        }
+        const void * p = up(q.data(), q.size());
+        const void * a = up(sc.data(), sc.size() * sizeof(__half));
+        if (cols % 64 == 0) tqllm_cuda::u4h_family_tune(15, static_cast<const uint8_t *>(p), a, rows, cols, s);
+        return {p, 1000, rows, cols, a, weight_format(1000)};
+    }
+    void matvec(const Mat &, const __half *, __nv_bfloat16 *, int, cudaStream_t) const override {
+        throw std::runtime_error("Q5_0 is a loader; matrices run as I8H");
+    }
+    void dequant_h(const Mat &, __half *, cudaStream_t) const override {
+        throw std::runtime_error("Q5_0 is a loader; matrices run as I8H");
+    }
+};
 }  // namespace
 void register_i8h() {  // no weight_format() lookups here (runs inside the registry's call_once)
     register_weight_format(1000, std::make_unique<I8h>());
     register_weight_format(8, std::make_unique<Q8_0>());
+    register_weight_format(6, std::make_unique<Q5_0>());
 }
 }  // namespace tqllm::formats

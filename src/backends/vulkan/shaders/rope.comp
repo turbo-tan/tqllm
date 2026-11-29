@@ -1,0 +1,17 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// NeoX RoPE in place on the first `rot` dims of each head: pairs (i, i + rot / 2), angle pos * theta^(-2i / rot).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Step { uint token; uint pos; } s;
+layout(push_constant) uniform Push { uint heads, stride, rot; float log2_theta; } p;
+void main() {
+    const uint half_rot = p.rot / 2u, id = gl_GlobalInvocationID.x;
+    if (id >= p.heads * half_rot) return;
+    const uint h = id / half_rot, i = id % half_rot, at = h * p.stride + i;
+    const float angle = float(s.pos) * exp2(-2.0 * float(i) / float(p.rot) * p.log2_theta);
+    const float c = cos(angle), sn = sin(angle), a = x[at], b = x[at + half_rot];
+    x[at] = a * c - b * sn;
+    x[at + half_rot] = a * sn + b * c;
+}

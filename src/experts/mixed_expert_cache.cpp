@@ -142,6 +142,10 @@ struct MixedExpertCache::State {
     char * pf_staging = nullptr; size_t pf_bytes = 0;            // prefetch: one DMA per expert, then one scatter launch
     int pf_strict_from = 1 << 30;  // set_prefetch_strict: caller index from which prefetches are admitted strictly
     Prepacked prepacked; bool registered = false; uint64_t prefetch_count = 0, prefetch_used = 0;
+    std::map<int, std::deque<int>> refill_queue;  // queue_refill / drip_refill
+    cudaStream_t drip = nullptr; cudaEvent_t drip_done = nullptr; bool drip_flying = false;
+    // paths that rebuild or rewrite banks without prepare()'s wait on a bank's ready event wait for the drip first
+    void drip_quiesce() { if (drip_flying) { checked(cudaStreamSynchronize(drip)); drip_flying = false; } }
     // experts read from the GGUF on demand: the host RAM tier is the prepacked source (host_expert_tier.hpp). Its blocks
     // are reused once the miss stream has passed the epoch that last read them (tier_ev), or after a device sync (fence).
     HostExpertTier * tier = nullptr; cudaEvent_t tier_ev = nullptr; uint64_t tier_ev_mark = 0; bool tier_ev_pending = false;
@@ -210,6 +214,8 @@ struct MixedExpertCache::State {
         for (cudaEvent_t e : spare_events) cudaEventDestroy(e);
         auto & traces = link_traces(); traces.erase(std::remove(traces.begin(), traces.end(), &trace), traces.end());
         if (own_miss) cudaStreamDestroy(own_miss);
+        if (drip_done) cudaEventDestroy(drip_done);
+        if (drip) cudaStreamDestroy(drip);
         banks.clear();
         if (staging_ready) cudaEventDestroy(staging_ready);
         if (staging_alt_ready) cudaEventDestroy(staging_alt_ready);
@@ -911,6 +917,82 @@ void MixedExpertCache::prefetch_impl(int layer, const std::vector<int> & ids, cu
     if (!bank->ready) checked(cudaEventCreateWithFlags(&bank->ready, cudaEventDisableTiming));
     checked(cudaEventRecord(bank->ready, copy)); bank->pending = true;
 }
+void MixedExpertCache::queue_refill(int layer, const std::vector<int> & ids) {
+    auto & s = *state_;
+    if (layer < 0 || layer >= s.layers) return;
+    std::vector<int> v;
+    for (int id : ids) if (id >= 0 && id < s.experts) v.push_back(id);
+    const uint64_t * f = s.frequency.data() + size_t(layer) * s.experts;
+    std::stable_sort(v.begin(), v.end(), [f](int a, int b) { return f[a] > f[b]; });
+    if (v.empty()) s.refill_queue.erase(layer); else s.refill_queue[layer].assign(v.begin(), v.end());
+}
+bool MixedExpertCache::refill_queued() const { return !state_->refill_queue.empty(); }
+int MixedExpertCache::drip_refill(size_t budget) {
+    auto & s = *state_;
+    if (s.refill_queue.empty()) return 0;
+    if (!s.prepacked || !s.registered || s.tier) { s.refill_queue.clear(); return 0; }  // pageable or tiered source: misses only
+    if (s.drip_flying) {
+        const cudaError_t q = cudaEventQuery(s.drip_done);
+        if (q == cudaErrorNotReady) return 0;
+        checked(q); s.drip_flying = false;
+    }
+    if (!s.drip) {
+        int least = 0, greatest = 0; checked(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        checked(cudaStreamCreateWithPriority(&s.drip, cudaStreamNonBlocking, least));
+        checked(cudaEventCreateWithFlags(&s.drip_done, cudaEventDisableTiming));
+    }
+    // the layers in the order they run: each bank's copies go together and its ready event follows them, so a layer's
+    // next prepare waits for its own copies only (an event after the whole batch held the first layer for all of it)
+    size_t per_layer = 0;
+    for (const auto & [layer, q] : s.refill_queue) {
+        const auto b = s.banks.find(layer);
+        if (b != s.banks.end()) per_layer = std::max(per_layer, State::expert_bytes(*b->second));
+    }
+    const size_t quota = drip_quota(budget, per_layer, s.refill_queue.size());
+    size_t used = 0; int issued = 0;
+    for (auto it = s.refill_queue.begin(); it != s.refill_queue.end() && used < budget;) {
+        const int layer = it->first; auto & q = it->second;
+        const auto b = s.banks.find(layer);
+        State::Bank * bank = b == s.banks.end() ? nullptr : b->second.get();
+        int here = 0;
+        while (bank && size_t(here) < quota && used < budget) {
+            int slot = -1;
+            for (int j = 0; j < bank->cap; ++j) if (bank->ids[size_t(j)] < 0) { slot = j; break; }
+            while (!q.empty() && std::find(bank->ids.begin(), bank->ids.end(), q.front()) != bank->ids.end()) q.pop_front();
+            const char * src = slot >= 0 && !q.empty() ? s.prepacked(layer, q.front()) : nullptr;
+            if (!src) { q.clear(); break; }  // no empty slot or nothing left
+            const int id = q.front(); q.pop_front();
+            if (!here && bank->pending && bank->ready) checked(cudaStreamWaitEvent(s.drip, bank->ready, 0));
+            size_t off = 0;
+            for (int p = 0; p < 3; ++p) {
+                const auto & d = bank->matrices[p];
+                checked(cudaMemcpyAsync(static_cast<char *>(const_cast<void *>(d.p)) + size_t(slot) * bank->stride[p], src + off, bank->stride[p],
+                                        cudaMemcpyHostToDevice, s.drip));
+                off += bank->stride[p];
+                if (bank->aux_stride[p]) {
+                    checked(cudaMemcpyAsync(static_cast<char *>(const_cast<void *>(d.aux)) + size_t(slot) * bank->aux_stride[p], src + off,
+                                            bank->aux_stride[p], cudaMemcpyHostToDevice, s.drip));
+                    off += bank->aux_stride[p];
+                }
+            }
+            // age 0: a queued expert the answer does not route to is the first victim, never one it uses
+            bank->ids[size_t(slot)] = id; bank->ages[size_t(slot)] = 0; bank->inflight[size_t(slot)] = 1;
+            s.counters.transfer_bytes += off; s.counters.pf_copy_bytes += off; ++s.prefetch_count;
+            used += off; ++issued; ++here;
+        }
+        if (here) {
+            if (!bank->ready) checked(cudaEventCreateWithFlags(&bank->ready, cudaEventDisableTiming));
+            checked(cudaEventRecord(bank->ready, s.drip)); bank->pending = true;
+        }
+        if (!bank || q.empty()) it = s.refill_queue.erase(it); else ++it;
+    }
+    if (tqllm::debug_on("drip")) {
+        size_t left = 0; for (const auto & [l, q] : s.refill_queue) left += q.size();
+        std::fprintf(stderr, "DRIP %d experts %.1f MB, %zu layers / %zu experts still queued\n", issued, used / 1048576.0, s.refill_queue.size(), left);
+    }
+    if (issued) { checked(cudaEventRecord(s.drip_done, s.drip)); s.drip_flying = true; }
+    return issued;
+}
 void MixedExpertCache::set_miss_stream(cudaStream_t m) {
     auto & s = *state_;
     if (!m) { if (s.own_miss) checked(cudaStreamSynchronize(s.own_miss)); s.miss_stream = nullptr; s.bound = nullptr; return; }
@@ -1011,7 +1093,7 @@ int MixedExpertCache::plan_slots_at_most(int layer, int slots) {
     return s.layer_cap[size_t(layer)];
 }
 int MixedExpertCache::regrow(size_t keep_free) {
-    auto & s = *state_; if (s.layer_target.empty()) return 0;
+    auto & s = *state_; s.drip_quiesce(); if (s.layer_target.empty()) return 0;
     // the targets go back to the plan: a shrink_to_free for an earlier request's state (a kept K/V grown for a longer
     // prompt) lowered them, and every later short request then ran on the smaller banks with the memory left free
     // (RTX 3090, 32K then 128K: 12.0 of 15.8 GB of banks and ~3.7 GB free for every short row after it)
@@ -1037,7 +1119,7 @@ int MixedExpertCache::regrow(size_t keep_free) {
     return n;
 }
 int MixedExpertCache::shrink_to_free(size_t need, int floor_slots) {
-    auto & s = *state_;
+    auto & s = *state_; s.drip_quiesce();
     if (s.layer_cap.empty()) s.layer_cap.assign(size_t(s.layers), s.capacity);
     std::vector<int> caps(size_t(s.layers)), floor(size_t(s.layers), std::max(1, floor_slots)); std::vector<size_t> sb(size_t(s.layers));
     for (int l = 0; l < s.layers; ++l) {
@@ -1065,7 +1147,7 @@ int MixedExpertCache::shrink_to_free(size_t need, int floor_slots) {
     return n;
 }
 int MixedExpertCache::grow_into(size_t keep_free, int max_slots) {
-    auto & s = *state_;
+    auto & s = *state_; s.drip_quiesce();
     if (s.layer_cap.empty()) s.layer_cap.assign(size_t(s.layers), s.capacity);  // uniform slots: the per-layer caps start equal
     size_t per = 0; for (const auto & [l, b] : s.banks) per += s.slot_bytes(l);  // one more slot in every banked layer
     size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
@@ -1133,7 +1215,7 @@ MixedExpertCache::BankState MixedExpertCache::bank_state(int layer) const {
     return st;
 }
 void MixedExpertCache::bank_import(int layer, const BankState & st) {
-    auto & s = *state_; auto & b = *s.banks.at(layer);
+    auto & s = *state_; s.drip_quiesce(); auto & b = *s.banks.at(layer);
     if (int(st.ids.size()) != b.cap || int(st.ages.size()) != b.cap || int(st.freq.size()) != s.experts)
         throw std::invalid_argument("mixed cache: imported bank state has the wrong shape");
     b.ids = st.ids; b.ages = st.ages; std::fill(b.speculative.begin(), b.speculative.end(), 0); std::fill(b.inflight.begin(), b.inflight.end(), 0); std::fill(b.pf_age.begin(), b.pf_age.end(), 0);
@@ -1203,6 +1285,7 @@ void MixedExpertCache::release_bank(int layer) {
         s.tier->unpin_all();
     }
     for (int id : it->second->ids) if (id >= 0) ++s.counters.evictions;
+    s.refill_queue.erase(layer);
     if (s.active == layer) s.active = -1;
     ++s.counters.bank_drops; s.banks.erase(it);
 }
@@ -1226,7 +1309,7 @@ void apply_layer_slots(MixedExpertCache & cache, const std::string & experts_pat
 uint64_t MixedExpertCache::clock() const { return state_->clock; }
 void MixedExpertCache::set_clock(uint64_t c) { state_->clock = c; }
 void MixedExpertCache::clear() {
-    auto & s = *state_; s.wait_misses_impl(); checked(cudaStreamSynchronize(s.stream)); s.active = -1; s.banks.clear();
+    auto & s = *state_; s.wait_misses_impl(); checked(cudaStreamSynchronize(s.stream)); s.active = -1; s.banks.clear(); s.refill_queue.clear();
     std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); s.counters = {}; s.peak = s.clock = 0;
 }
 }

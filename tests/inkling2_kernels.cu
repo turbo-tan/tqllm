@@ -1325,6 +1325,198 @@ void test_experts_mma(int fmt) {
     cudaFree(dx); cudaFree(act); cudaFree(yd); cudaFree(out); cudaFree(dids); cudaFree(groups); cudaFree(dw); cudaFree(xh); cudaFree(acth);
 }
 
+// --np sampling: for 12 rows at once (temperatures 0.3 .. 1.5, top-k 1024 or 40), sample_candidates holds every token
+// of the row's window (softcapped logit within kSampleWindow x T of the best, then the top-k by value) with the exact
+// value of the full logits row; a greedy row (T = 0) gets none
+void test_sample_candidates() {
+    const int V = 6000, D = 2304, N = 12, cap_n = 8192;
+    const float cap = 30.0f;
+    const auto W = randv(size_t(V) * D, 0.05f);
+    bf16 * dw = up(to_bf(W));
+    int8_t * dq = nullptr; float * dsc = nullptr, * dbound = nullptr;
+    ck(cudaMalloc(&dq, size_t(V) * D), "q"); ck(cudaMalloc(&dsc, V * 4), "sc"); ck(cudaMalloc(&dbound, V * 4), "b");
+    K::quantize_rows_i8(dw, dq, dsc, V, D, 0);
+    K::head_bound_build(dw, dq, dsc, dbound, V, D, 0);
+    std::vector<float> xs;
+    for (int r = 0; r < N; ++r) { const auto x = randv(D, r % 4 == 3 ? 8.0f : 1.0f); xs.insert(xs.end(), x.begin(), x.end()); }
+    bf16 * dx = up(to_bf(xs));
+    float * approx = nullptr, * nx = nullptr, * st = nullptr, * val = nullptr, * dlog = nullptr;
+    unsigned long long * cells = nullptr;
+    int * tok = nullptr, * idx = nullptr, * cnt = nullptr;
+    bf16 * dl16 = nullptr;
+    ck(cudaMalloc(&approx, size_t(N) * V * 4), "a"); ck(cudaMalloc(&nx, N * 4), "nx"); ck(cudaMalloc(&st, N * 16), "st");
+    ck(cudaMalloc(&val, size_t(N) * cap_n * 4), "v"); ck(cudaMalloc(&idx, size_t(N) * cap_n * 4), "i"); ck(cudaMalloc(&cnt, N * 4), "c");
+    ck(cudaMalloc(&cells, N * 16), "cells"); ck(cudaMemset(cells, 0, N * 16), "cells"); ck(cudaMalloc(&tok, N * 4), "tok");
+    ck(cudaMalloc(&dl16, V * 2), "l16"); ck(cudaMalloc(&dlog, V * 4), "lg");
+    std::vector<float> temps(N);
+    std::vector<int> topk(N);
+    for (int r = 0; r < N; ++r) { temps[r] = r == 5 ? 0.0f : 0.3f + 0.1f * r; topk[r] = r % 3 == 2 ? 40 : 1024; }
+    float * dt = up(temps);
+    int * dk = up(topk);
+    const K::HeadBound hb{dw, dq, dsc, dbound, V, D, V};
+    K::head_greedy_rows(hb, dx, N, cap, approx, cells, tok, 0);
+    K::sample_candidates(hb, dx, N, cap, approx, tok, dt, dk, nx, st, cap_n, idx, cnt, val, 0);
+    ck(cudaDeviceSynchronize(), "candidates");
+    const auto hc = down(cnt, N);
+    const auto hi = down(idx, size_t(N) * cap_n);
+    const auto hv = down(val, size_t(N) * cap_n);
+    bool ok_ = true;
+    int total = 0;
+    for (int r = 0; r < N; ++r) {
+        K::GemvSeg sg{dw, dx + size_t(r) * D, dl16, V, D, D, V, 0};
+        K::gemv_rows(&sg, 1, 1, 0);
+        K::to_f32(dl16, dlog, V, 0);
+        K::softcap(dlog, V, cap, 0);
+        const auto lg = down(dlog, V);
+        if (temps[r] <= 0.0f) { ok_ = ok_ && hc[r] == 0; continue; }
+        ok_ = ok_ && hc[r] <= cap_n;
+        std::vector<std::pair<float, int>> win;
+        const float x0 = *std::max_element(lg.begin(), lg.end());
+        for (int v = 0; v < V; ++v) if (lg[v] >= x0 - K::kSampleWindow * temps[r]) win.emplace_back(lg[v], v);
+        std::sort(win.begin(), win.end(), [](const auto & a, const auto & b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        win.resize(std::min<size_t>(win.size(), size_t(topk[r])));
+        total += int(hc[r]);
+        for (const auto & e : win) {
+            bool found = false;
+            for (int j = 0; j < hc[r] && !found; ++j)
+                found = hi[size_t(r) * cap_n + j] == e.second && std::memcmp(&hv[size_t(r) * cap_n + j], &e.first, 4) == 0;
+            ok_ = ok_ && found;
+        }
+    }
+    std::printf("  (%d candidates over %d sampled rows)\n", total, N - 1);
+    report("sample_candidates hold every window token, exact values", 0.0, 0.0, ok_);
+    for (void * p : {(void *) dw, (void *) dq, (void *) dsc, (void *) dbound, (void *) dx, (void *) approx, (void *) nx, (void *) st, (void *) val, (void *) idx,
+                     (void *) cnt, (void *) cells, (void *) tok, (void *) dl16, (void *) dlog, (void *) dt, (void *) dk})
+        cudaFree(p);
+}
+
+// --np rows: depth attention (+ norms) of 37 rows in 8-row launches == each row alone (nq 1 / 3 / 4, with and without
+// out); the one-block-per-token variant for n > 8 sums in another order (the c16 mismatch): it differs
+void test_attn_res_few() {
+    const int D = 2304, N = 37, S = 4;
+    std::vector<std::vector<float>> sv;
+    std::vector<float *> sd;
+    for (int i = 0; i < S; ++i) { sv.push_back(randv(size_t(N) * D, 1.0f)); sd.push_back(up(sv.back())); }
+    K::States st{}; st.count = S;
+    for (int i = 0; i < S; ++i) st.s[i] = sd[i];
+    float * q = up(randv(size_t(4) * D, 0.05f)), * scratch = nullptr, * out = nullptr;
+    const int words = K::attn_res_norm_scratch_words(K::kSmallN, D);
+    ck(cudaMalloc(&scratch, size_t(words) * 4), "scratch"); ck(cudaMemset(scratch, 0, size_t(words) * 4), "scratch");
+    ck(cudaMalloc(&out, size_t(4) * N * D * 4), "out");
+    std::vector<float *> w(4);
+    bf16 * y[4];
+    for (int i = 0; i < 4; ++i) { w[i] = up(randv(size_t(D), 1.0f)); ck(cudaMalloc(&y[i], size_t(N) * D * 2), "y"); }
+    float * wide = nullptr;
+    const size_t ww = size_t(K::attn_res_wide_scratch_words(K::kMaxWideRows, D)) * 4;
+    ck(cudaMalloc(&wide, ww), "wide"); ck(cudaMemset(wide, 0, ww), "wide");
+    bool all = true, other_differs = false;
+    for (int use_wide = 0; use_wide < 2; ++use_wide)
+    for (int nq : {1, 3, 4})
+        for (int with_out = 0; with_out < 2; ++with_out) {
+            float * o = with_out ? out : nullptr;
+            auto run = [&](bool few, std::vector<float> & ro, std::vector<std::vector<bf16>> & ry) {
+                if (few) K::attn_res_norm_few(st, q, nq, o, w.data(), y, N, D, 1e-6f, scratch, 0, use_wide ? wide : nullptr);
+                else K::attn_res_norm(st, q, nq, o, w.data(), y, N, D, 1e-6f, scratch, 0);
+                ck(cudaDeviceSynchronize(), "attn_res_norm");
+                if (o) ro = down(out, size_t(nq) * N * D);
+                ry.clear();
+                for (int i = 0; i < nq; ++i) ry.push_back(down(y[i], size_t(N) * D));
+            };
+            std::vector<float> fo, bo;
+            std::vector<std::vector<bf16>> fy, by;
+            run(true, fo, fy);
+            run(false, bo, by);
+            for (int i = 0; i < nq; ++i) other_differs = other_differs || std::memcmp(fy[i].data(), by[i].data(), fy[i].size() * 2) != 0;
+            for (int t = 0; t < N; ++t) {  // row t alone
+                K::States s1 = st;
+                for (int i = 0; i < S; ++i) s1.s[i] = sd[i] + size_t(t) * D;
+                bf16 * y1[4];
+                for (int i = 0; i < 4; ++i) y1[i] = y[i];
+                K::attn_res_norm(s1, q, nq, o, w.data(), y1, 1, D, 1e-6f, scratch, 0);
+                ck(cudaDeviceSynchronize(), "attn_res_norm 1");
+                for (int i = 0; i < nq; ++i) {
+                    const auto r = down(y[i], size_t(D));
+                    all = all && std::memcmp(r.data(), fy[i].data() + size_t(t) * D, size_t(D) * 2) == 0;
+                    if (o) {
+                        const auto ro = down(out + size_t(i) * D, size_t(D));  // [nq][1][D]
+                        all = all && std::memcmp(ro.data(), fo.data() + (size_t(i) * N + t) * D, size_t(D) * 4) == 0;
+                    }
+                }
+            }
+        }
+    std::printf("  (wide scratch: %d rows a launch)\n", K::attn_res_wide_rows());
+    report("attn_res_norm_few 37 rows == each row alone (nq 1/3/4, 8-row and wide launches)", 0.0, 0.0, all);
+    cudaFree(wide);
+    report("  (the n > 8 one-block-per-token variant differs from it)", 0.0, 0.0, other_differs);
+    for (auto p : sd) cudaFree(p);
+    for (int i = 0; i < 4; ++i) { cudaFree(w[i]); cudaFree(y[i]); }
+    cudaFree(q); cudaFree(scratch); cudaFree(out);
+}
+
+// --np rows: expert_mma_wide over N tokens (experts with more than 8 members get several groups) and gemv_wide (5 tiles of
+// 8 tokens in one launch) give every token the bits of its own 1-token call
+void test_wide(int fmt) {
+    const int E = 16, topk = 8, D = 2304, I = 1152, N = 37;
+    const float gc = 4.0f, uc = 25.0f;
+    ExpertBank G, U, Dn;
+    if (fmt >= 3) { make_bank_tqt(G, E, I, D, fmt); make_bank_tqt(U, E, I, D, fmt); make_bank_tqt(Dn, E, D, I, fmt); }
+    else { make_bank(G, fmt, E, I, D); make_bank(U, fmt, E, I, D); make_bank(Dn, fmt, E, D, I); }
+    const auto X = randv(size_t(N) * D, 1.0f);
+    std::vector<int> ids(size_t(N) * topk);
+    std::vector<float> wts(ids.size());
+    for (int t = 0; t < N; ++t) {
+        std::vector<int> p(E);
+        for (int e = 0; e < E; ++e) p[e] = e;
+        std::shuffle(p.begin(), p.end(), rng);
+        for (int k = 0; k < topk; ++k) { ids[t * topk + k] = p[k]; wts[t * topk + k] = 0.5f + float(rng() % 100) / 100.0f; }
+    }
+    bf16 * dx = up(to_bf(X)), * act = nullptr, * yd = nullptr, * out = nullptr;
+    int * dids = up(ids), * groups = nullptr;
+    float * dw = up(wts);
+    ck(cudaMalloc(&act, size_t(N) * topk * I * 2), "act"); ck(cudaMalloc(&yd, size_t(N) * topk * D * 2), "yd");
+    ck(cudaMalloc(&out, size_t(N) * D * 2), "out"); ck(cudaMalloc(&groups, size_t(1 + N * topk * 9) * 4), "groups");
+    __half * xh = nullptr, * acth = nullptr;
+    ck(cudaMalloc(&xh, size_t(N) * D * 2), "xh"); ck(cudaMalloc(&acth, size_t(N) * topk * I * 2), "acth");
+    K::expert_mma_wide(G.m, U.m, Dn.m, I, D, dx, dids, dw, groups, act, yd, out, N, topk, gc, uc, 0, xh, acth);
+    ck(cudaDeviceSynchronize(), "expert_mma_wide");
+    const auto aw = from_bf(down(act, size_t(N) * topk * I)), ow = from_bf(down(out, size_t(N) * D));
+    bool bit = true;
+    for (int t = 0; t < N; ++t) {
+        K::expert_mma(G.m, U.m, Dn.m, I, D, dx + size_t(t) * D, dids + t * topk, dw + t * topk, groups, act, yd, out, 1, topk, gc, uc, 0, xh, acth);
+        ck(cudaDeviceSynchronize(), "expert_mma");
+        const auto a1 = from_bf(down(act, size_t(topk) * I)), o1 = from_bf(down(out, size_t(D)));
+        bit = bit && std::memcmp(a1.data(), aw.data() + size_t(t) * topk * I, a1.size() * 4) == 0 &&
+              std::memcmp(o1.data(), ow.data() + size_t(t) * D, o1.size() * 4) == 0;
+    }
+    char name[96];
+    std::snprintf(name, sizeof name, "expert_mma_wide fmt %d, %d tokens == 1 token each", fmt, N);
+    report(name, 0.0, 0.0, bit);
+    cudaFree(dx); cudaFree(act); cudaFree(yd); cudaFree(out); cudaFree(dids); cudaFree(groups); cudaFree(dw); cudaFree(xh); cudaFree(acth);
+    if (fmt != 2) return;
+    // dense: two segments (BF16 and F32 out), 37 tokens in one launch == each token alone
+    const int R0 = 3072, R1 = 384;
+    const auto W0 = randv(size_t(R0) * D, 0.05f), W1 = randv(size_t(R1) * D, 0.05f);
+    bf16 * dW0 = up(to_bf(W0)), * dW1 = up(to_bf(W1)), * dX = up(to_bf(X)), * y0 = nullptr;
+    float * y1 = nullptr;
+    ck(cudaMalloc(&y0, size_t(N) * R0 * 2), "y0"); ck(cudaMalloc(&y1, size_t(N) * R1 * 4), "y1");
+    K::GemvSeg sg[2] = {K::GemvSeg{dW0, dX, y0, R0, D, D, R0, 0}, K::GemvSeg{dW1, dX, y1, R1, D, D, R1, 1}};
+    const bool ran = K::gemv_wide(sg, 2, N, 0);
+    ck(cudaDeviceSynchronize(), "gemv_wide");
+    const auto w0 = down(y0, size_t(N) * R0);
+    const auto w1 = down(y1, size_t(N) * R1);
+    bool gb = ran;
+    for (int t = 0; t < N; ++t) {
+        K::GemvSeg s1[2] = {K::GemvSeg{dW0, dX + size_t(t) * D, y0, R0, D, D, R0, 0}, K::GemvSeg{dW1, dX + size_t(t) * D, y1, R1, D, D, R1, 1}};
+        K::gemv(s1, 2, 1, 0);
+        ck(cudaDeviceSynchronize(), "gemv");
+        const auto a0 = down(y0, size_t(R0));
+        const auto a1 = down(y1, size_t(R1));
+        gb = gb && std::memcmp(a0.data(), w0.data() + size_t(t) * R0, size_t(R0) * 2) == 0 && std::memcmp(a1.data(), w1.data() + size_t(t) * R1, size_t(R1) * 4) == 0;
+    }
+    report("gemv_wide 37 tokens == 1 token each (BF16, F32 out)", 0.0, 0.0, gb);
+    cudaFree(dW0); cudaFree(dW1); cudaFree(dX); cudaFree(y0); cudaFree(y1);
+}
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
@@ -1365,12 +1557,22 @@ int main() {
         bool same = true;  // the same inputs give the same pick on every call (no clock, no state)
         for (int i = 0; i < 1000; ++i) same = same && K::expert_family_mma(-1, true, m, E) && !K::expert_family_mma(-1, true, m - 1, E);
         report("expert kernel family rule (residency, --expert-kernels)", 0.0, 0.0, rule && force && same);
+        // short TQT prompt chunks on cards without BF16 expert copies take the decode kernels (16 GB TTFT), others the grouped path
+        const bool few = K::tqt_few_row_prompt(3, false, 1) && K::tqt_few_row_prompt(5, false, K::kTqtFewPromptRows) &&
+                         !K::tqt_few_row_prompt(3, false, K::kTqtFewPromptRows + 1) && !K::tqt_few_row_prompt(3, true, 8) &&
+                         !K::tqt_few_row_prompt(2, false, 8);
+        report("short TQT prompt chunk path (rows, format, BF16 copies)", 0.0, 0.0, few);
     }
     test_experts_mma(2);
     test_experts_mma(1);
     test_experts_mma(3);
     test_experts_mma(4);
     test_experts_mma(5);
+    test_attn_res_few();
+    test_sample_candidates();
+    test_wide(2);
+    test_wide(1);
+    test_wide(3);
     std::printf(ok ? "inkling2-kernels: PASS\n" : "inkling2-kernels: FAIL\n");
     return ok ? 0 : 1;
 }

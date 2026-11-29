@@ -15,7 +15,7 @@
 // --expert-budget-mb N: device memory for the routed experts (the rest stream from mapped host memory);
 // --handover (golden/mt): prompt -> decode hand-over KLD; --greedy-debug NAME (golden/bin): one prompt's paths per step.
 #include "inkling2_model.hpp"
-#include "inkling2_spec_policy.hpp"
+#include "spec_depth_policy.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_profiler_api.h>
@@ -556,6 +556,7 @@ int run_spec(const std::string & model, const std::string & mt, const std::strin
     for (int c : ctxs) prompts.emplace_back("ctx" + std::to_string(c), std::vector<int>(fill.begin(), fill.begin() + c));
     Inkling2Model m(model, std::max(maxc, 64) + N + 64, chunk, false, g_budget, g_exact, Inkling2Model::drafter_bytes(g_drafter.empty() ? model : g_drafter), g_kernels);
     m.enable_mtp(g_drafter.empty() ? model : g_drafter);
+    m.grow_residency(size_t(768) << 20);  // as tqserve: the memory left free after the load holds more experts
     bool all = true;
     for (const auto & [name, pin] : prompts) {
         const auto p = gen_plain(m, pin, chunk, N);

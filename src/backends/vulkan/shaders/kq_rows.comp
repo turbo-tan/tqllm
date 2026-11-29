@@ -1,0 +1,129 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Matrix rows of GPU-resident experts on an int8-quantised activation, bit-identical to the CPU experts
+// (src/experts/cpu_kquant.cpp): per 256-weight block the integer sums (code x activation, scaled per sub-block by the
+// block's integer scales; the minimum / offset term from the 16-value activation sums) are exact in any order; then
+// block = d * float(isum) - dmin * float(msum) (Q6_K: d * float(isum - 32 corr)) and row = sum over blocks in order of
+// x_d[b] * block, every operation rounded once (precise: no fused multiply-add), as the CPU code does.
+// Lane = (row, 32-weight part); workgroup z = the token's z-th resident expert (hits: count, slots), whose rows start at
+// slot * rows in the pool. X: [z][q bytes | d floats | sum16 int16] when X_PER_HIT, else one activation for all.
+// FMT: 12 Q4_K, 13 Q5_K, 14 Q6_K, all in the file layout. A lane's 32 products are small integers (|sum| < 2^24), so they
+// are summed exactly in FP32 FMAs and converted back.
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer W { uint8_t wb[]; };
+layout(std430, binding = 1) readonly buffer X { uint xw[]; };   // int8 activations, 4 per word
+#if FMT == 14
+layout(std430, binding = 6) readonly buffer W16 { uint16_t w16[]; };  // binding 0's buffer again: Q6_K blocks are 2-byte aligned
+#else
+layout(std430, binding = 6) readonly buffer W32 { uint w32[]; };      // binding 0's buffer again: 4-byte aligned blocks
+#endif
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer Hits { uint count; uint slot[8]; float weight[8]; } hits;
+layout(std430, binding = 4) readonly buffer XD { float xd[]; };
+layout(std430, binding = 5) readonly buffer XS { int16_t xs[]; };
+layout(push_constant) uniform Push { uint cols, rows, row_bytes, per_hit; } p;
+#if FMT == 12
+const uint BB = 144u;
+#elif FMT == 13
+const uint BB = 176u;
+#else
+const uint BB = 210u;
+#endif
+shared int ip[64];
+shared int mp[64];
+shared float bv[64];
+uint byte_at(uint at) { return uint(wb[at]); }
+void scale_min(uint sc, uint j, out int d, out int m) {
+    if (j < 4u) { d = int(byte_at(sc + j) & 63u); m = int(byte_at(sc + j + 4u) & 63u); }
+    else {
+        d = int((byte_at(sc + j + 4u) & 0xfu) | ((byte_at(sc + j - 4u) >> 6) << 4));
+        m = int((byte_at(sc + j + 4u) >> 4) | ((byte_at(sc + j) >> 6) << 4));
+    }
+}
+float half_at(uint at) { return unpackHalf2x16(byte_at(at) | (byte_at(at + 1u) << 8)).x; }
+void main() {
+    const uint z = gl_WorkGroupID.z;
+    if (z >= hits.count) return;
+    const uint lane = gl_LocalInvocationID.x, parts = p.cols / 32u, per_wg = 64u / parts;
+    const uint lr = lane / parts, part = lane % parts, b = part / 8u, sub = part % 8u;
+    const uint row = gl_WorkGroupID.x * per_wg + lr;
+    const bool live = lr < per_wg && row < p.rows;
+    // the activation of this expert: q [cols] int8, d [cols / 256] float, sums [cols / 16] int16
+    const uint xo = p.per_hit != 0u ? z * p.cols : 0u, xdo = p.per_hit != 0u ? z * (p.cols / 256u) : 0u, xso = p.per_hit != 0u ? z * (p.cols / 16u) : 0u;
+    int isum = 0, msum = 0;
+    if (live) {
+        const uint blk = (hits.slot[z] * p.rows + row) * p.row_bytes + b * BB;
+        const uint xq0 = xo + b * 256u;
+        float xv[32];
+        for (uint w = 0u; w < 8u; ++w) {
+            const int u = int(xw[(xq0 + (FMT == 14 ? 128u * (sub / 4u) + 32u * (sub % 4u) : 32u * sub)) / 4u + w]);
+            for (uint e = 0u; e < 4u; ++e) xv[4u * w + e] = float(bitfieldExtract(u, int(8u * e), 8));
+        }
+#if FMT == 12 || FMT == 13
+        const uint jj = sub / 2u, hi = sub % 2u;
+        float dot = 0.0;
+        for (uint w = 0u; w < 8u; ++w) {
+#if FMT == 12
+            const uint qv = w32[(blk + 16u + 32u * jj) / 4u + w] >> (4u * hi);
+#else
+            const uint qv = w32[(blk + 48u + 32u * jj) / 4u + w] >> (4u * hi), hv = w32[(blk + 16u) / 4u + w] >> sub;
+#endif
+            for (uint e = 0u; e < 4u; ++e) {
+#if FMT == 12
+                const uint c = (qv >> (8u * e)) & 0xfu;
+#else
+                const uint c = ((qv >> (8u * e)) & 0xfu) | (((hv >> (8u * e)) & 1u) << 4);
+#endif
+                dot = fma(float(c), xv[4u * w + e], dot);
+            }
+        }
+        int sc, mn;
+        scale_min(blk + 4u, sub, sc, mn);
+        isum = sc * int(dot);
+        msum = mn * (int(xs[xso + 16u * b + 2u * sub]) + int(xs[xso + 16u * b + 2u * sub + 1u]));
+#else
+        const uint n = sub / 4u, k = sub % 4u, g = 8u * n + 2u * k;
+        float d0 = 0.0, d1 = 0.0;
+        for (uint w = 0u; w < 16u; ++w) {
+            const uint lo = uint(w16[(blk + 64u * n + (k % 2u) * 32u) / 2u + w]), hb = uint(w16[(blk + 128u + 32u * n) / 2u + w]);
+            for (uint e = 0u; e < 2u; ++e) {
+                const uint l8 = (lo >> (8u * e)) & 0xffu, h8 = (hb >> (8u * e)) & 0xffu;
+                const uint c = (k < 2u ? (l8 & 0xfu) : (l8 >> 4)) | (((h8 >> (2u * k)) & 3u) << 4);
+                if (w < 8u) d0 = fma(float(c), xv[2u * w + e], d0); else d1 = fma(float(c), xv[2u * w + e], d1);
+            }
+        }
+        const int s0 = int(int8_t(byte_at(blk + 192u + g))), s1 = int(int8_t(byte_at(blk + 192u + g + 1u)));
+        isum = s0 * int(d0) + s1 * int(d1);
+        msum = s0 * int(xs[xso + 16u * b + g]) + s1 * int(xs[xso + 16u * b + g + 1u]);
+#endif
+    }
+    ip[lane] = isum; mp[lane] = msum;
+    barrier();
+    if (live && sub == 0u) {  // one lane per (row, block): the block's exact integer sums, then its value
+        int is = 0, ms = 0;
+        for (uint s8 = 0u; s8 < 8u; ++s8) { is += ip[lane + s8]; ms += mp[lane + s8]; }
+        const uint blk = (hits.slot[z] * p.rows + row) * p.row_bytes + b * BB;
+#if FMT == 14
+        precise float v = half_at(blk + 208u) * float(is - 32 * ms);
+#else
+        precise float t1 = half_at(blk) * float(is);
+        precise float t2 = half_at(blk + 2u) * float(ms);
+        precise float v = t1 - t2;
+#endif
+        bv[lane / 8u] = v;
+    }
+    barrier();
+    if (live && part == 0u) {  // the row: blocks in order, s = s + d_b * block_b
+        precise float s = 0.0;
+        const uint b0 = lane / 8u;
+        for (uint k = 0u; k < parts / 8u; ++k) {
+            precise float t = xd[xdo + k] * bv[b0 + k];
+            s = s + t;
+        }
+        y[z * p.rows + row] = s;
+    }
+}

@@ -305,6 +305,23 @@ __global__ void skip_weights_k(float * w, const int * skip, int n, int topk, int
     const float f = renorm && all - cut > 0.f ? all / (all - cut) : 1.f;
     for (int i = 0; i < topk; ++i) r[i] = m[i] ? 0.f : renorm ? r[i] * f : r[i];
 }
+__global__ void tail_skip_k(int * ids, float * w, int n, int topk, int r, int renorm) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    float * x = w + int64_t(t) * topk; int * id = ids + int64_t(t) * topk;
+    float all = 0.f, off = 0.f;
+    for (int i = 0; i < topk; ++i) { all += x[i]; if (i >= r - 1) off += x[i]; }
+    const float f = renorm && all - off > 0.f ? all / (all - off) : 1.f;
+    for (int i = 0; i < topk; ++i) {
+        if (i >= r - 1) { x[i] = 0.f; id[i] = id[0]; }
+        else if (renorm) x[i] *= f;
+    }
+}
+void moe_tail_skip(int * ids, float * weights, int n, int topk, int r, bool renorm, cudaStream_t stream) {
+    if (n <= 0 || topk <= 0 || !ids || !weights) throw std::invalid_argument("moe_tail_skip: invalid shape or pointer");
+    if (r <= 0) return;
+    tail_skip_k<<<(n + 127) / 128, 128, 0, stream>>>(ids, weights, n, topk, r, renorm ? 1 : 0);
+}
 void moe_skip_weights(float * weights, const int * skip, int n, int topk, bool renorm, cudaStream_t stream) {
     if (n <= 0 || topk <= 0 || !weights || !skip) throw std::invalid_argument("moe_skip_weights: invalid shape or pointer");
     skip_weights_k<<<(n + 127) / 128, 128, 0, stream>>>(weights, skip, n, topk, renorm ? 1 : 0);

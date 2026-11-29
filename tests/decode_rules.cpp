@@ -101,6 +101,9 @@ int main() {
         check(per == 2048 && len - front * per >= keep && len - front * per < keep + per, "128K: the device keeps 32K .. 34K rows");
         check(kv_host_front(len, keep, 32768) == 2 && len - 2 * 32768 > 57000, "the old 32 MB page kept 57K of 123K rows on the device");
         check(kv_host_front(20000, keep, per) == 0 && kv_host_front(len, keep, 0) == 0, "shorter than the window: nothing moves");
+        check(kv_host_keep(32768, 1) == 32768 && kv_host_keep(32768, 2) == 65536 && kv_host_keep(32768, 0) == 32768
+              && kv_host_moves(67601, 32768, 1) && !kv_host_moves(67601, 32768, 2) && !kv_host_moves(122683, 32768, 2) && kv_host_moves(140000, 32768, 2),
+              "--split layer over 2 cards keeps twice the rows: nothing moves up to 128K");
     }
     // batched steps at high np (3090, 11-03): fewer drafts per slot instead of one slot at a time
     check(batch_drafts(2, 3, 10, 145, 512) == 3, "np 2, 145 slots: 8 rows x 10 fit, full drafts");
@@ -421,7 +424,21 @@ int main() {
           "banks that hold every expert are filled at start-up; smaller banks keep the first-use fill");
     check(refill_load_count(153, 153, 512) == 1 && refill_load_count(0, 153, 512) == 0,
           "a discrete card's lent bank is rebuilt at its slot count with one held expert; decode's misses fill the rest");
+    check(fast_accumulate(false, 256) && fast_accumulate(false, 8192) && !fast_accumulate(false, 255) && !fast_accumulate(true, 8192),
+          "--exact off: prefill blocks (256+ rows) accumulate the dense FP16 GEMMs in fp16; decode blocks and --exact on keep fp32");
     check(refill_load_count(512, 512, 512) == 512, "a bank that holds every expert (GB10) reloads them all (device maps)");
+    { const auto a = refill_load(153, 153, 512, true), b = refill_load(153, 153, 512, false), g = refill_load(512, 512, 512, false);
+      check(a.now == 1 && a.later == 152 && b.now == 1 && b.later == 0 && g.now == 512 && g.later == 0,
+            "--split layer: a lent bank loads one held expert at the refill and queues the rest for its empty slots; one GPU leaves them to misses; GB10 loads all"); }
+    check(reused_read_rows(false, 8192, 35924, 9216) == 8192 && reused_read_rows(false, 0, 35924, 9216) == 9216,
+          "a restore reads at the snapshot's step, not this prompt's chunk (the first chunk's host prep must use the same rows)");
+    check(split_prefill_chunk(31741, 16384) == 8192 && split_prefill_chunk(35924, 16384) == 9216 && split_prefill_chunk(67601, 16384) == 12288 &&
+          split_prefill_chunk(120000, 16384) == 15360 && split_prefill_chunk(300000, 16384) == 16384 && split_prefill_chunk(3000, 16384) == 4096 &&
+          split_prefill_chunk(31741, 2048) == 2048, "--split layer prompt chunk: ~sqrt(T / 2000) pipelined chunks, 4K .. the engine chunk");
+    check(keep_drafting(kDraftTau, 0.8f) && !keep_drafting(kDraftTau, 0.7f) && keep_drafting(0.f, 0.1f),
+          "MTP chain: another draft while the last one's probability reaches 0.75 (0.9 stopped the 32K answer at one draft in 46 % of steps)");
+    { const auto f = refill_load(512, 512, 512, true);
+      check(f.now == 1 && f.later == 511, "--split layer on a discrete card: a bank with a slot for every expert drips too (reloaded whole it held the first token 0.84 s)"); }
     check(layer_graphs(false, 8) && layer_graphs(false, 9), "RTX 3090 / 4090 (sm_86 / sm_89) keep the decode graphs");
     check(!layer_graphs(false, 12), "RTX 5090 (sm_120, PCIe) launches the kernels directly");
     // the pinned residual buffer of a multi-chunk prefill: pinned at start-up when the host easily holds it (pinning it per
@@ -453,33 +470,38 @@ int main() {
     check(!kv_host_on(nullptr, true, true), "GB10 (unified memory): off by default");
     check(!kv_host_on(nullptr, false, false), "no VMM granule: plain allocations");
     check(!kv_host_on("0", true, false) && kv_host_on("1", true, true), "TQFN_KV_HOST=0 / 1 forces it");
-    // approximate tail skip (Strata's default route-tail-skip): a token's expert ranked R-th or lower that is not resident is
-    // replaced by the token's first choice with weight 0; never when the first choice itself would be skipped; any block size
+    // approximate tail skip (Strata's route-tail-skip): a token's assignments of rank R or lower are replaced by the token's
+    // first choice with weight 0, resident or not, whatever the other rows route; never the first choice itself
     {
         const int topk = 4;  // two tokens x top-4: token 0 routes 1,2,3,4; token 1 routes 5,6,7,8
         const std::vector<int> routed{1, 2, 3, 4, 5, 6, 7, 8};
-        auto resident = [](int e) { return e != 3 && e != 4 && e != 5 && e != 8; };  // 3, 4, 5, 8 would be misses
-        const auto skip = tail_skip_targets(routed, topk, 3, resident);  // R = 3: ranks 3 and 4 (0-based 2, 3) may be skipped
-        check(skip == std::vector<int>{-1, -1, 1, 1, -1, -1, -1, 5}, "missing ranks 3-4 go to the token's first choice (5 is loaded "
-              "anyway, missing or not)");
-        check(tail_skip_targets(std::vector<int>{1, 3, 9, 4, 6, 7, 3, 2}, topk, 3, resident)[6] == -1,
-              "expert 3 is rank 2 for token 1 but rank 1 for token 0 (its best rank): kept");
+        const auto skip = tail_skip_targets(routed, topk, 3);  // R = 3: ranks 3 and 4 (0-based 2, 3) are skipped
+        check(skip == std::vector<int>{-1, -1, 1, 1, -1, -1, 5, 5}, "ranks 3-4 go to the token's first choice");
+        {  // per token: token 1's rank-3 expert 3 is skipped although token 0 ranks it 2nd, and a token's targets are the same
+           // alone and in a block (verify stays batch-invariant: the text does not follow the draft count)
+            const std::vector<int> blk{1, 3, 9, 4, 6, 7, 3, 2}, alone{6, 7, 3, 2};
+            const auto b2 = tail_skip_targets(blk, topk, 3), b1 = tail_skip_targets(alone, topk, 3);
+            check(b2[6] == 6 && std::equal(b1.begin(), b1.end(), b2.begin() + 4), "tail skip is per token, independent of the block");
+        }
         std::vector<int> big(8 * topk); for (int i = 0; i < int(big.size()); ++i) big[size_t(i)] = i;
-        const auto eight = tail_skip_targets(big, topk, 3, [](int e) { return e % topk == 0; });
-        check(std::count(eight.begin(), eight.end(), -1) == 8 * topk - 16, "an 8-token verify block skips too (the old rule stopped at 4 tokens)");
-        check(tail_skip_targets(routed, topk, 0, resident) == std::vector<int>(routed.size(), -1), "R = 0: off");
+        const auto eight = tail_skip_targets(big, topk, 3);
+        check(std::count(eight.begin(), eight.end(), -1) == 8 * 2, "an 8-token verify block skips too (the old rule stopped at 4 tokens)");
+        check(tail_skip_targets(routed, topk, 0) == std::vector<int>(routed.size(), -1), "R = 0: off");
+        // the same routed ids give the same targets on every call: the rule up to 11-29 skipped only non-resident experts, so
+        // the same request twice on one server (2x 3090) answered differently once the banks held other experts
+        check(tail_skip_targets(routed, topk, 3) == skip && tail_skip_targets(big, topk, 3) == eight,
+              "tail skip is a function of the routed ids only (no residency, no host tier)");
         // the rule: --exact off skips at rank 8, --exact on never
         check(tail_skip_rank(true) == 0 && tail_skip_rank(false) == kTailSkipRank && kTailSkipRank == 8, "--exact off: R = 8; --exact on: off");
-        check(tail_skip_targets(routed, topk, tail_skip_rank(true), resident) == std::vector<int>(routed.size(), -1), "--exact on: nothing skipped");
+        check(tail_skip_rank(false, true) == 10 && tail_skip_rank(true, true) == 0 && tail_skip_rank(false, false) == 8,
+              "--exact off: R = 10 with --split layer (no copies saved there, KLD 0.025 vs 0.066), R = 8 on one card");
+        check(tail_skip_targets(std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 10, tail_skip_rank(false, true)) ==
+              std::vector<int>{-1, -1, -1, -1, -1, -1, -1, -1, -1, 1}, "--split layer: only each token's 10th expert is skipped");
+        check(tail_skip_targets(routed, topk, tail_skip_rank(true)) == std::vector<int>(routed.size(), -1), "--exact on: nothing skipped");
         // a skipped assignment never becomes a CPU pool column, even when its target (the token's first choice) is missed; a
         // second column of the same (token, expert) is wasted CPU work and can pass the pool job's 64 columns
         check(cpu_column(false, true) && !cpu_column(true, true) && !cpu_column(true, false) && !cpu_column(false, false),
               "skipped: no CPU column; kept and missed: a CPU column");
-        // with a host tier only what the drive would serve is skipped: 3 sits in the tier (a copy), 4 is on the drive only
-        auto tiered = [&](int e) { return tail_skip_keeps(resident(e), e == 3); };
-        check(tail_skip_targets(routed, topk, 3, tiered) == std::vector<int>{-1, -1, -1, 1, -1, -1, -1, 5},
-              "host tier: expert 3 (in the tier) kept, 4 (drive only) skipped");
-        check(tail_skip_keeps(true, false) && tail_skip_keeps(false, true) && !tail_skip_keeps(false, false), "kept when on the card or in the tier");
         // the host tier's elastic chunks: a full 128K prompt's buffers + 2 GB of reserve; a long prompt keeps its buffers +
         // the full reserve, decode and one-chunk prompts the decode reserve
         const uint64_t G = uint64_t(1) << 30, rows = 8192, kv = 24576;
@@ -697,6 +719,42 @@ int main() {
         }
         check(turn_min_chunk(5) == 256 && turn_min_chunk(300) == 512 && turn_min_chunk(2047) == 2048 && turn_min_chunk(9000) == 2048,
               "a short new part plans its own rows (256-token steps), from 2048 the usual floor");
+        {   // one long message, then the same message with more text pasted in: the second kept state (turn_grid_kept_at)
+            const int G = 8192, gen = 31738;  // a 31.7K-token message, its generation prompt at 31738
+            const std::vector<int> s1 = {gen};
+            check(turn_grid_kept_at(s1, 0, gen, G) == 24576, "kept at the message's last grid boundary before the generation prompt");
+            check(turn_grid_kept_at(s1, 24576, gen, G) == 0 && turn_grid_kept_at({}, 0, 5000, G) == 0 && turn_grid_kept_at({}, 0, 8192, G) == 0,
+                  "nothing past the resume point, nothing in a message without an inner boundary");
+            check(turn_grid_kept_at({1500, 3000}, 0, 3000, 1024) == 2524 && turn_grid_kept_at({1500, 3000}, 0, 2524, 1024) == 0,
+                  "boundaries count from the message's own start");
+            auto chunks = [](const std::vector<int> & s, int from, int P, int ch) {
+                std::vector<int> e; for (int b = from; b < P; b = e.back()) e.push_back(turn_chunk_end(s, b, P, ch)); return e; };
+            bool same = true;
+            for (int longer : {gen + 1, gen + 5000, 67598, 120000}) {  // the longer message's generation prompt
+                const std::vector<int> s2 = {longer};
+                const auto cold = chunks(s2, 0, longer + 3, G), resumed = chunks(s2, 24576, longer + 3, G);
+                same = same && std::find(cold.begin(), cold.end(), 24576) != cold.end()
+                       && std::vector<int>(std::find(cold.begin(), cold.end(), 24576) + 1, cold.end()) == resumed;
+            }
+            check(same, "a longer version of the message: its cold read ends a chunk at the kept boundary and continues as the resumed read");
+            check(turn_block_kept_at(s1, 0, gen, G, 2048) == 30720 && turn_block_kept_at(s1, 30720, gen, G, 2048) == 0,
+                  "the third kept state: the message's last selection-block boundary, past the resume point");
+            check(turn_block_kept_at({}, 0, 24577, G, 2048) == 0 && turn_block_kept_at({}, 0, 27000, G, 2048) == 26624,
+                  "none on the grid's own boundary (turn_grid_kept_at keeps it), else the block inside the chunk");
+            check(turn_block_kept_at({1500, 3000}, 0, 2300, 1024, 512) == 2012 && turn_block_kept_at({1500, 3000}, 0, 3000, 1024, 512) == 0 && turn_block_kept_at(s1, 0, gen, G, 3000) == 0,
+                  "blocks count from the message's own start; a block that does not divide the grid keeps nothing");
+            {   // resumed at the block state: the cold read's grid chunks from there (the first one short)
+                const std::vector<int> s2 = {40049, 67594};
+                const auto res = chunks(s2, 30720, 67601, G);
+                check(res == std::vector<int>({32768, 40049, 48241, 56433, 64625, 67594, 67601}),
+                      "resumed at 30720: 2048 rows to the grid, the cold read's chunks after it");
+            }
+            check(split_first_token_late(true, true) && !split_first_token_late(true, false) && !split_first_token_late(false, true)
+                  && split_drain_refill(true, true, false) && !split_drain_refill(true, true, true) && !split_drain_refill(true, false, false),
+                  "--split layer, a multi-chunk prompt: the first token after every rank's refill; the ranks before the last drain theirs");
+            check(kSplitTurnGrid == 8192 && split_prefill_chunk(31741, 32768) == kSplitTurnGrid,
+                  "--split layer: the turn grid is the chunk the split pipeline picks at 32K, a constant of the server");
+        }
     }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

@@ -2,6 +2,27 @@
 
 [Documentation](../README.md) / [Project home](../../README.md)
 
+## pip on Linux (Ubuntu 22.04 / 24.04)
+
+One NVIDIA GPU (RTX 30 / 40 / 50 or GB10) with driver 580 or newer. The wheel is prebuilt (no compiler, no CUDA
+toolkit): tqserve comes inside it and NVIDIA's CUDA 13 runtime libraries come as pip packages (about 1 GB).
+
+```sh
+sudo apt install python3-venv                # Ubuntu 22.04 / 24.04
+nvidia-smi                                   # driver 580+? Else: sudo ubuntu-drivers install (or nvidia-driver-580), reboot
+python3 -m venv ~/tqllm && . ~/tqllm/bin/activate
+pip install tqllm
+tqllm doctor                                 # driver, libcuda, tqserve, CUDA libraries, disk
+tqllm serve                                  # downloads the model on the first run, then serves http://127.0.0.1:8086/v1
+```
+
+- `tqserve` is on the venv's PATH too (`tqserve --help`, `tqserve --model FILE.gguf ...`).
+- Ubuntu 20.04 and other distributions with glibc older than 2.34 are not supported by the wheel (manylinux_2_34): use
+  the Docker image below.
+- In a container, start it with `--gpus all` (NVIDIA Container Toolkit); without it `tqllm doctor` reports that
+  `libcuda.so.1` does not load.
+- Two GPUs (`--split layer`) need NCCL, which only the Docker image has.
+
 ## Get the image
 
 The prebuilt image is public on the GitHub container registry and on Docker Hub. One multi-platform tag covers x86-64

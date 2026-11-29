@@ -1,5 +1,6 @@
 // Flash-Next decode: speculative MTP steps per slot and token selection.
 #include "fn_engine.hpp"
+#include "fn_phases.hpp"
 
 namespace tqllm::flashnext {
 
@@ -57,6 +58,11 @@ void FlashNextEngine::trace_step(int slots, int drafts, const std::vector<std::p
         std::string line = "STEPTRACE " + std::to_string(++n) + " slots " + std::to_string(slots) + " drafts " + std::to_string(drafts) +
                            " waves " + std::to_string(f_.cp->rt.trace_waves) + " minslots " + std::to_string(f_.cp->rt.trace_min_slots) +
                            " ms " + ms + " plain " + std::to_string(f_.cp->rt.trace_plain) + " inst " + std::to_string(inst - inst0);
+        // miss / miss_mb / drip_mb: this rank's demand misses and their H2D bytes, and the bytes queued experts dripped back
+        static uint64_t miss0 = 0, mb0 = 0, pf0 = 0; const auto cs = f_.cache->stats();
+        char mx[96]; std::snprintf(mx, sizeof mx, " miss %llu miss_mb %.0f drip_mb %.0f", (unsigned long long) (cs.misses - miss0),
+                                   (cs.miss_copy_bytes - mb0) / 1048576.0, (cs.pf_copy_bytes - pf0) / 1048576.0);
+        line += mx; miss0 = cs.misses; mb0 = cs.miss_copy_bytes; pf0 = cs.pf_copy_bytes;
         t_last = now; inst0 = inst;
         for (size_t i = 0; i < per_slot.size(); ++i) { const auto & [len, toks] = per_slot[i]; line += " |s" + std::to_string(i < slot_ids.size() ? slot_ids[i] : -1) + ":" + std::to_string(len); for (int t : toks) line += " " + std::to_string(t); }
         std::fprintf(stderr, "%s\n", line.c_str());
@@ -98,6 +104,7 @@ bool FlashNextEngine::spec_advance() {
     if (S().steps_ == 8 && tqllm::debug_on("mem")) ledger("decode step 8");
     bind();
     refill_borrowed();  // no-op unless an earlier refill ran out of memory
+    auto & ph = tqllm::flashnext::Phases::get(); ph.step(); ph.mark("start");
     auto & checkpoint = *f_.cp; const int drafts = f_.drafts;
     const int y = S().out_.back();
     const bool dfl_on = f_.drafter && slots_.size() == 1 && f_.dfl_feat;
@@ -124,23 +131,30 @@ bool FlashNextEngine::spec_advance() {
             dr.assign(d.begin(), d.end());
         } else dr = S().model_->mtp_drafts(S().d1_, drafts);
     }
+    ph.mark("drafted");
     if (run.head_only) from_head(run, dr);
+    ph.mark("blocked");
     std::vector<int> block{y}; block.insert(block.end(), dr.begin(), dr.end());
     auto rows = S().model_->step(block);
+    ph.mark("trunk");
     std::vector<int> v = head ? pick(rows->p, int(block.size())) : std::vector<int>(block.size());
     if (run.head_only) from_head(run, v);
+    ph.mark("picked");
     int m = 1; while (m <= int(dr.size()) && v[m - 1] == dr[m - 1]) ++m;
     const size_t out0 = S().out_.size();
     if (dfl_on && head) drafter_done(S().pick_, which, m, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     for (int i = 0; i < m && int(S().out_.size()) < S().generate_; ++i) { S().out_.push_back(v[i]); if (is_eos(v[i])) { m = i + 1; break; } }
     m = committed_rows(m, int(S().out_.size()) - int(out0));  // a max_tokens cut keeps the state at the output's end
     S().model_->accept(m); count_step(S(), dr.size(), m);
+    ph.mark("accepted");
     if (dfl_on && head) f_.drafter->inject(f_.dfl_feat->p, m, pos0);  // the target features of the committed rows (captured by the step)
     trace_step(1, int(dr.size()), {{S().out_.size(), std::vector<int>(v.begin(), v.begin() + m)}}, {-1});
     // no decode-time bank growth: growing every bank at the first decode step rebuilt all 48 banks and cut the hit rate
     // (3090 one card, 32K after short chats: 80 -> 88 % hit, 50.1 -> 80.9 tok/s without; 2x4090 split 8K: 26-36 -> 101)
     if (head && mtp_after_step(drafts, bool(f_.drafter))) S().d1_ = S().model_->mtp_batch(std::vector<int>(v.begin(), v.begin() + m), S().model_->res_keep->p);
+    ph.mark("catchup");
     S().done_ = int(S().out_.size()) >= S().generate_ || is_eos(S().out_.back());
+    if (S().done_) ph.report(run.split ? run.split->rank() : 0);
     if (S().done_ && f_.cp->rt.profile_decode_req) { ck(cudaDeviceSynchronize()); ck(cudaProfilerStop()); f_.cp->rt.profile_decode_req = false; }
     if (S().done_) remember_copy(S());
     if (S().done_) { S().model_->set_spec(false); ck(cudaDeviceSynchronize());

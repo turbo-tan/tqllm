@@ -1,0 +1,22 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Per segment (one workgroup each): out = in * scale / sqrt(sum(in^2) / n + eps) * (weight). Segment g reads
+// in[g * in_stride + y * tok_in ...] and writes out[g * out_stride + y * tok_out ...] (y: the workgroup row, a token). mode bit 0: multiply by weight[0..n); bit 1: L2 (sum, not mean).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer In { float xi[]; };
+layout(std430, binding = 1) writeonly buffer Out { float xo[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(push_constant) uniform Push { uint n, in_stride, out_stride, mode; float eps, scale; uint tok_in, tok_out; } p;
+shared float red[8];
+void main() {
+    const uint ib = gl_WorkGroupID.x * p.in_stride + gl_WorkGroupID.y * p.tok_in, ob = gl_WorkGroupID.x * p.out_stride + gl_WorkGroupID.y * p.tok_out;
+    float ss = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < p.n; i += gl_WorkGroupSize.x) ss = fma(xi[ib + i], xi[ib + i], ss);
+    float total;
+    WG_SUM(ss, red, total);
+    const float f = p.scale / sqrt(((p.mode & 2u) != 0u ? total : total / float(p.n)) + p.eps);
+    barrier();  // in == out is allowed: every read above happens before any write
+    for (uint i = gl_LocalInvocationID.x; i < p.n; i += gl_WorkGroupSize.x)
+        xo[ob + i] = (p.mode & 1u) != 0u ? xi[ib + i] * f * w[i] : xi[ib + i] * f;
+}

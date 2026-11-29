@@ -514,6 +514,10 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         const bool dedup_gu = n > 1 && mg.fmt->has_expert_dedup() && mu.fmt->has_expert_dedup(), dedup_dn = n > 1 && md.fmt->has_expert_dedup();
         Device<int> maps(size_t(A) * (1 + 2 * DS));
         int * slots_p = maps.p, * gu = maps.p + A, * dn = gu + size_t(A) * DS;
+        // --exact off: the split path's tail skip (decode_rules.hpp tail_skip_targets) on the device, so a layer gives the same
+        // output whether or not its bank holds every expert (the path follows the bank, the text must not)
+        if (trunk) tqllm_cuda::moe_tail_skip(routed.p, weights.p, n, c.topk, tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)),
+                                             tqllm::flashnext::kTailSkipRenorm, nullptr);
         tqllm_cuda::moe_dedup_maps(routed.p, full_slots, A, c.topk, slots_p, dedup_gu ? gu : nullptr, dedup_dn ? dn : nullptr, A, nullptr);
         Device<__nv_bfloat16> eg(size_t(A) * c.expert_ff), eu(eg.count), ed(size_t(A) * h);
         Device<__half> ax(eg.count);
@@ -564,15 +568,13 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         shared_expert(xr.p);
         ck(cudaEventSynchronize(ids_ready)); auto h1 = clk::now();
         std::vector<int> routed_ids(ids_host.p, ids_host.p + A);
-        // --exact off: tail skip (approximate; idea: Strata v0.1.42 route-tail-skip): an expert that is not resident and that
-        // every token of this call ranks R-th or lower is neither copied nor computed. Its assignments get weight 0 (other
-        // weights unchanged) and point at the token's first choice (computed anyway).
-        const int tail_skip = tqllm::flashnext::tail_skip_rank(cp.run.exact);
+        // --exact off: tail skip (approximate; idea: Strata v0.1.42 route-tail-skip): a token's assignments of rank R or lower
+        // get weight 0 (other weights unchanged) and point at the token's first choice (computed anyway), resident or not and
+        // whatever the other rows route (decode_rules.hpp tail_skip_targets); an expert no row keeps is not copied.
+        const int tail_skip = tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split));
         const int * skip_mask = nullptr;  // per assignment: skipped (for the CPU pool below)
         if (tail_skip > 0 && trunk) {  // decode_rules.hpp tail_skip_targets: any verify block size
-            auto * tier = cache.host_tier();  // a tier holds it: a copy, not a drive read (decode_rules.hpp tail_skip_keeps)
-            const auto to = tqllm::flashnext::tail_skip_targets(routed_ids, c.topk, tail_skip, [&](int e) {
-                return tqllm::flashnext::tail_skip_keeps(cache.resident(layer, e), tier && tier->peek(layer, e) >= 0); });
+            const auto to = tqllm::flashnext::tail_skip_targets(routed_ids, c.topk, tail_skip);
             static uint64_t skipped = 0, seen = 0;
             static struct Report { ~Report() { std::printf("TAIL_SKIP assignments skipped %llu of %llu\n", (unsigned long long) skipped, (unsigned long long) seen); } } report;
             // the mask goes up from this layer's own pinned buffer (rewritten one step later, after this layer's routed-id sync)

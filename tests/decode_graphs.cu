@@ -1,6 +1,6 @@
 // Flash-Next decode graphs (fn_graphs.hpp) under request churn: many owners (DecodeModels) each warm up, capture and
 // launch a step graph, then end. Released owners leave no execs, no warm-up entries and no device memory behind; a new
-// owner's first calls run plain; an owner that is never released keeps its execs (what every finished request did when
+// owner's first calls run plain and its captures update a released owner's execs of the same shape; an owner that is never released keeps its execs (what every finished request did when
 // graphs were keyed by the model's address: G2). The launched graphs ran (a counter).
 #include "fn_graphs.hpp"
 #include <cuda_runtime.h>
@@ -49,6 +49,17 @@ int main() {
     expect(g.execs() == 0 && g.warm_entries() == 0, "released owners leave no execs and no warm-up entries");
     expect(free1 + (size_t(8) << 20) >= free0, "device memory after " + std::to_string(owners) + " owners within 8 MiB of after 10 (" +
            std::to_string((long long)(free0 - free1) >> 10) + " KiB used)");
+    // a new owner after a released one with the same shapes updates the released owner's execs: no instantiation
+    {
+        const uint64_t a = next_graph_owner(), b = next_graph_owner();
+        for (int s = 0; s < steps; ++s) for (int l = 0; l < layers; ++l) step(g, a, l, 3, counter);
+        check(cudaStreamSynchronize(cudaStreamPerThread)); g.release(a);
+        const size_t before = g.instantiated();
+        for (int s = 0; s < steps; ++s) for (int l = 0; l < layers; ++l) step(g, b, l, 3, counter);
+        check(cudaStreamSynchronize(cudaStreamPerThread)); g.release(b);
+        expect(g.instantiated() == before, "a new owner reuses a released owner's execs (" + std::to_string(g.instantiated() - before) + " instantiated)");
+        expect(g.execs() == 0, "released owners leave no live execs");
+    }
     // not released (the address-keyed tables of 56e34552 kept every finished request's execs)
     for (int o = 0; o < 20; ++o) { const uint64_t owner = next_graph_owner(); for (int s = 0; s < steps; ++s) for (int l = 0; l < layers; ++l) step(g, owner, l, 2, counter); }
     check(cudaStreamSynchronize(cudaStreamPerThread));

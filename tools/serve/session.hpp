@@ -226,6 +226,16 @@ inline std::string trim_incomplete_utf8(std::string s) {
 
 // Optional prompt renderer (llama.cpp --jinja style): renders messages / tools / template kwargs with a Jinja chat template
 // instead of the native Qwen layout. Set by tqserve when --jinja or --chat-template-file is given.
+// Thinking off with a template that opens the thinking block whatever enable_thinking says (GLM-5.3-Flash ends the
+// prompt with <|assistant|><think>): close it, as the template writes an earlier turn without reasoning (<think></think>),
+// so the reply is the answer. Nothing for a template that closes the block itself (Qwen) or opens none.
+inline std::string close_open_thinking(const std::string & prompt) {
+    const auto & open = serve_options().think_open;
+    size_t end = prompt.size();
+    while (end > 0 && (prompt[end - 1] == '\n' || prompt[end - 1] == ' ')) --end;
+    if (open.empty() || end < open.size() || prompt.compare(end - open.size(), open.size(), open) != 0) return {};
+    return serve_options().think_close;
+}
 using PromptRenderer = std::function<std::string(const tqllm::Json & messages, const tqllm::Json * tools, const tqllm::Json & kwargs)>;
 
 inline ChatRequest parse_request(const std::string & body, uint32_t default_max_tokens, const std::string & system,
@@ -431,7 +441,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 req.tools = tools && tools->kind == tqllm::Json::Array && !tools->arr.empty();
                 req.prompt_text = (*renderer)(msgs, req.tools ? tools : nullptr, kw);
                 if (!req.thinking && !(req.tools && serve_options().think_off_without_tools)) {
-                    req.prompt_text += serve_options().think_off;
+                    req.prompt_text += serve_options().think_off.empty() ? close_open_thinking(req.prompt_text) : serve_options().think_off;
                     req.answer_open = !serve_options().think_off.empty() && serve_options().think_off_ends_at_close;
                 }
                 req.ok = true;

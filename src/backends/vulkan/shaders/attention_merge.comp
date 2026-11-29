@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Combines attention_split.comp's chunks for each query head and applies the output gate:
+// out = sum_c exp(m_c - M) acc_c / sum_c exp(m_c - M) l_c * sigmoid(gate).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer P { float part[]; };
+layout(std430, binding = 2) writeonly buffer O { float o[]; };
+layout(std430, binding = 3) readonly buffer Step { uint token; uint pos; } s;
+layout(push_constant) uniform Push { uint heads, hd, q_stride, chunks; } p;
+const uint CHUNK = 128u;
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    if (t >= p.hd) return;
+    const uint used = s.pos / CHUNK + 1u;
+    float M = -1.0 / 0.0;
+    for (uint c = 0u; c < used; ++c) M = max(M, part[(h * p.chunks + c) * (2u + p.hd)]);
+    float l = 0.0, acc = 0.0;
+    for (uint c = 0u; c < used; ++c) {
+        const uint b = (h * p.chunks + c) * (2u + p.hd);
+        const float w = exp(part[b] - M);
+        l = fma(w, part[b + 1u], l);
+        acc = fma(w, part[b + 2u + t], acc);
+    }
+    o[h * p.hd + t] = acc / l * sigmoid(q[h * p.q_stride + p.hd + t]);
+}

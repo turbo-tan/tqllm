@@ -402,15 +402,29 @@ public:
     const __half * half_weight(const std::string & name, int rows, int cols, int tokens, std::unique_ptr<Device<__half>> & wh) const {
         return dense_half(name, half_key(name, rows, cols), size_t(rows) * cols, tokens, [&](__half * d) { fill_half(name, rows, cols, d); }, wh);
     }
+    // FP16 x FP16 GEMM, rows x tokens over cols (weight transposed), into y (FP16 or FP32, leading dimension ldy):
+    // fp16 accumulate with an FP16 result (widened for an FP32 y) when fast_accumulate, else fp32 accumulate as before
+    void gemm_hh(const __half * w, const __half * x, void * y, cudaDataType yt, int rows, int tokens, int cols, int ldy, const std::string & what) const {
+        if (tqllm::flashnext::fast_accumulate(run.exact, tokens)) {
+            const __half one = __float2half(1.f), zero = __float2half(0.f);
+            std::unique_ptr<Device<__half>> t; __half * yh = static_cast<__half *>(y);
+            if (yt != CUDA_R_16F) { t = std::make_unique<Device<__half>>(size_t(ldy) * tokens); yh = t->p; }
+            require(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &one, w, CUDA_R_16F, cols, x, CUDA_R_16F, cols, &zero,
+                                 yh, CUDA_R_16F, ldy, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS, "fp16-accumulate GEMM failed: " + what);
+            if (t) tqllm_cuda::h_to_f32(yh, static_cast<float *>(y), int64_t(ldy) * tokens, nullptr);
+            return;
+        }
+        const float alpha = 1.f, beta = 0.f;
+        require(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &alpha, w, CUDA_R_16F, cols, x, CUDA_R_16F, cols, &beta,
+                             y, yt, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS, what);
+    }
     // an FP16 image times the weight's FP16 copy, FP16 out (fp32 accumulate, one rounding): the HC mixer's up projection
     void project_hh(const std::string & name, const __half * x, __half * y, int cols, int rows, int tokens) const {
         const auto & t = file(name).file().tensors.at(name);
         require(t.ne == std::vector<uint64_t>{uint64_t(cols), uint64_t(rows)} && half_copy_ok(name), "FP16 projection: " + name);
         std::unique_ptr<Device<__half>> wh;
         const __half * w = dense_half(name, half_key(name, rows, cols), size_t(rows) * cols, tokens, [&](__half * d) { fill_half(name, rows, cols, d); }, wh);
-        const float alpha = 1.f, beta = 0.f;
-        require(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &alpha, w, CUDA_R_16F, cols, x, CUDA_R_16F, cols, &beta,
-                             y, CUDA_R_16F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS, "fp16 GEMM failed: " + name);
+        gemm_hh(w, x, y, CUDA_R_16F, rows, tokens, cols, rows, "fp16 GEMM failed: " + name);
     }
     // two projections of one FP16 image (the HC mixer's down and inject) in one dense FP16 GEMM over the stacked weight
     // [a rows | b rows | zero rows to a multiple of 8]: y is [tokens][ld], ld = (ra + rb) rounded up to 8. The image is
@@ -428,10 +442,7 @@ public:
             fill_half(a, ra, cols, d); fill_half(b, rb, cols, d + size_t(ra) * cols);
             if (ld > ra + rb) ck(cudaMemsetAsync(d + size_t(ra + rb) * cols, 0, size_t(ld - ra - rb) * cols * sizeof(__half), nullptr));
         }, wh);
-        const float alpha = 1.f, beta = 0.f;
-        require(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, ld, tokens, cols, &alpha, w, CUDA_R_16F, cols, x, CUDA_R_16F, cols, &beta,
-                             y, CUDA_R_32F, ld, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS,
-                "stacked fp16 GEMM failed: " + a);
+        gemm_hh(w, x, y, CUDA_R_32F, ld, tokens, cols, ld, "stacked fp16 GEMM failed: " + a);
         return true;
     }
     void project_h_bf16w(const std::string & name, const __half * x, float * y, int cols, int rows, int tokens) const {
@@ -448,10 +459,7 @@ public:
             PersistentAlloc keep; auto buffer = std::make_unique<Device<char>>(size_t(rows) * cols * sizeof(__half));
             tqllm_cuda::bf16_to_h(b, reinterpret_cast<__half *>(buffer->p), rows * cols, nullptr); r->mem.push_back(std::move(buffer));
         }
-        const float alpha = 1.f, beta = 0.f;
-        require(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &alpha, r->mem[0]->p, CUDA_R_16F, cols,
-                             x, CUDA_R_16F, cols, &beta, y, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS,
-                "FP16-image projection failed: " + name);
+        gemm_hh(reinterpret_cast<const __half *>(r->mem[0]->p), x, y, CUDA_R_32F, rows, tokens, cols, rows, "FP16-image projection failed: " + name);
     }
     // Resident raw BF16 tensor on the device (decode GEMVs read it directly).
     const __nv_bfloat16 * bf16_device(const std::string & name) const {
@@ -729,11 +737,8 @@ public:
             if (dense_deq > 0 && tokens >= dense_deq) {
                 std::unique_ptr<Device<__half>> wh;
                 const __half * whp = dense_half(name, matrix.p, size_t(rows) * cols, tokens, [&](__half * w) { matrix.fmt->dequant_h(matrix, w, nullptr); }, wh);
-                const float alpha = 1.f, beta = 0.f;
-                require(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &alpha, whp, CUDA_R_16F, cols,
-                                     xp, CUDA_R_16F, cols, &beta, output_h ? static_cast<void *>(output_h) : static_cast<void *>(output),
-                                     output_h ? CUDA_R_16F : CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
-                        == CUBLAS_STATUS_SUCCESS, "dense fp16 GEMM failed: " + name);
+                gemm_hh(whp, xp, output_h ? static_cast<void *>(output_h) : static_cast<void *>(output), output_h ? CUDA_R_16F : CUDA_R_32F,
+                        rows, tokens, cols, rows, "dense fp16 GEMM failed: " + name);
                 if (!resident) ck(cudaDeviceSynchronize());
                 return;
             }
@@ -808,9 +813,7 @@ public:
                 if (!shared) tqllm_cuda::vis_f32_to_h(input, xh.p, int64_t(xh.count), nullptr);
                 std::unique_ptr<Device<__half>> wh;
                 const __half * w = dense_half(name, matrix, size_t(rows) * cols, tokens, [&](__half * d) { tqllm_cuda::vis_f32_to_h(matrix, d, int64_t(rows) * cols, nullptr); }, wh);
-                const float alpha = 1.f, beta = 0.f;
-                require(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &alpha, w, CUDA_R_16F, cols, shared ? half_ : xh.p, CUDA_R_16F, cols,
-                                     &beta, output, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS, "F32 weight fp16 GEMM failed: " + name);
+                gemm_hh(w, shared ? half_ : xh.p, output, CUDA_R_32F, rows, tokens, cols, rows, "F32 weight fp16 GEMM failed: " + name);
                 return;
             }
             cublasHandle_t handle = blas_;

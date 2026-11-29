@@ -1,6 +1,7 @@
 #pragma once
 #include "weight_format.hpp"
 #include "gguf_mapped.hpp"
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <future>
@@ -9,6 +10,13 @@
 #include <vector>
 
 namespace tqllm {
+
+// drip_refill's experts per queued layer per call: the budget split over the layers, at least one. Size_t throughout: the
+// drain (a budget of SIZE_MAX / 4) truncated to an int quota of 0 at the 32K prompt's 8 layers x 1.9 MB, so rank 0 issued
+// none of its 3632 queued experts before the first token and dripped them into decode instead.
+inline size_t drip_quota(size_t budget, size_t per_layer, size_t layers) {
+    return per_layer && layers ? std::max<size_t>(1, budget / (per_layer * layers)) : 0;
+}
 
 struct ExpertCacheStats {
     uint64_t hits = 0, misses = 0, evictions = 0, transfer_bytes = 0;
@@ -101,6 +109,14 @@ public:
     // Same, for the layer about to run: the copies wait only for the bank's last release (its previous use), not for
     // work enqueued since, so they overlap the layer's attention. Returns false when the bank cannot take it yet.
     bool prefetch_released(int layer, const std::vector<int> & expert_ids, cudaStream_t copy_stream);
+    // A bank lent to a prompt and rebuilt with few of the experts it held: the rest wait in a refill queue (most used
+    // first) and drip_refill loads them into the bank's empty slots, never over a held expert, from the registered
+    // prepacked pack on its own low-priority stream: at most `budget` bytes per call, one expert per layer in turn, and
+    // nothing while the previous call's copies still fly. A bank's next prepare waits for its copies. Returns the experts
+    // issued. release_bank / clear drop a layer's queue.
+    void queue_refill(int layer, const std::vector<int> & expert_ids);
+    int drip_refill(size_t budget);
+    bool refill_queued() const;
     // Split mode: misses upload on their own stream; the compute stream waits only in wait_misses(), so routed
     // experts that hit (last_missed() == 0 per assignment of the last prepare) can run while misses land.
     void set_miss_stream(cudaStream_t);

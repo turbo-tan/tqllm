@@ -1,0 +1,264 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// Y[t][row] (+)= W[row] . X[t] for n prompt tokens. A workgroup of 256 lanes (4 waves) computes 128 rows x BN tokens;
+// per 16-column step every weight of the tile is decoded once into shared memory (lane = one row, 8 columns) and the
+// activations staged beside it, then each lane accumulates 8 rows x BN / 16 tokens from 16-byte shared reads. The
+// tiles are double-buffered: the next step's raw blocks and activations are loaded into registers before this step's
+// FMAs and decoded into the other buffer after them (one barrier per step). Shared memory 2 x 16 x (128 + BN) x 4 bytes:
+// 32 KB at BN = 128, so two workgroups (8 waves, <= 128 VGPRs) share a CU. FMT: 12 Q4_K, 13 Q5_K, 15 Q6_K split,
+// 16 Q8_0 split, 0 F32. Diagnostics (wrong results, bench only): NOLOAD (AHEAD 2), NOXLOAD (AHEAD 1).
+#define Q6S_SCALES p.q6_scales
+#define Q6S_D p.q6_d
+#define Q8S_D p.q6_d
+layout(push_constant) uniform Push { uint cols, rows, row_words, n, accumulate, q6_scales, q6_d; } p;
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer W1 { uint w32[]; };
+layout(std430, binding = 0) readonly buffer W2 { uvec2 w64[]; };
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w128[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 2) buffer Y4 { vec4 y4[]; };
+#ifndef BNT
+#define BNT 128
+#endif
+#ifndef AHEAD
+#define AHEAD 1  // steps of loads in flight (2: up to 152 VGPRs, slower on the RX 580 once the walks are staggered)
+#endif
+// each workgroup starts its walk over the columns at its own step, ((workgroup id & SMASK) * SMUL) % steps: with row
+// strides of a multiple of 2 KB (Q8_0 at 2048 columns, FP32 activation rows) the 64 rows one load instruction touches
+// sit in one memory channel, and workgroups in lockstep all queue on it (Q8_0 2048 columns: 1.9 TFLOP/s unstaggered,
+// 3.7 staggered; 2080 columns: 4.0). A small spread (SMASK 7) keeps long-K walks close enough to share activations in L2.
+#ifndef SMASK
+#define SMASK 0xffffffffu
+#endif
+#ifndef SMUL
+#define SMUL 37u
+#endif
+const uint BM = 128u, BK = 16u, BN = BNT, GN = BN / 64u;
+shared vec4 As[2][BK * BM / 4u];  // [buffer][k][row]
+shared vec4 Bs[2][BK * BN / 4u];  // [buffer][k][token]
+
+// raw bits of one lane's 8 weights (row, columns c0 .. c0 + 7): h / d per 256-column block (Q4_K / Q5_K header, Q6_K
+// scales + d word), loaded once per block; q / e (quants, extra bits; Q8_0 also its d word) every step. Loaded values
+// are not touched until decode, so the loads stay in flight across the FMAs.
+struct Raw { uvec4 h; uvec2 q; uvec2 e; uint d; uint dh; };
+
+#if FMT == 12 || FMT == 13
+// 6-bit scale and minimum of group k (0..7) from the header words h.y .. h.w (ggml's get_scale_min_k4)
+uint hbyte(uvec4 h, uint n) { return (h[1u + (n >> 2)] >> (8u * (n & 3u))) & 0xffu; }
+void scale_min(uvec4 h, uint k, out float sc, out float mn) {
+    if (k < 4u) {
+        sc = float(hbyte(h, k) & 63u);
+        mn = float(hbyte(h, k + 4u) & 63u);
+    } else {
+        sc = float((hbyte(h, k + 4u) & 0xfu) | ((hbyte(h, k - 4u) >> 6) << 4));
+        mn = float((hbyte(h, k + 4u) >> 4) | ((hbyte(h, k) >> 6) << 4));
+    }
+}
+#endif
+
+// base: the row's first word (Q4_K / Q5_K / F32) or first block (Q6_K / Q8_0 split)
+void load_block(inout Raw r, uint base, uint c0) {
+#if FMT == 12 || FMT == 13
+    r.h = w128[(base + (c0 >> 8) * (FMT == 12 ? 36u : 44u)) / 4u];
+#elif FMT == 15
+    const uint blk = base + (c0 >> 8);
+    r.h = w128[(Q6S_SCALES + blk * 4u) / 4u];
+    r.d = w32[Q6S_D + blk / 2u];
+    r.dh = blk & 1u;  // which half of the d word
+#endif
+}
+void load_step(inout Raw r, uint base, uint c0) {
+#if FMT == 12 || FMT == 13
+    const uint cb = c0 & 255u, j = cb >> 6, l = cb & 31u;
+    const uint bb = base + (c0 >> 8) * (FMT == 12 ? 36u : 44u);
+#if FMT == 12
+    r.q = w64[(bb + 4u + 8u * j + l / 4u) / 2u];
+#else
+    r.q = w64[(bb + 12u + 8u * j + l / 4u) / 2u];
+    r.e = w64[(bb + 4u + l / 4u) / 2u];
+#endif
+#elif FMT == 15
+    const uint blk = base + (c0 >> 8), cb = c0 & 255u, n = cb >> 7, lc = cb & 127u;
+    r.q = w64[(blk * 48u + (n * 64u + (lc & 63u)) / 4u) / 2u];
+    r.e = w64[(blk * 48u + 32u + (n * 32u + (lc & 31u)) / 4u) / 2u];
+#elif FMT == 16
+    const uint blk = base + (c0 >> 5);
+    r.q = w64[(blk * 8u + (c0 & 31u) / 4u) / 2u];
+    r.d = w32[Q8S_D + blk / 2u];
+    r.dh = blk & 1u;
+#elif FMT == 0
+    r.h = w128[(base + c0) / 4u];
+    r.e = w128[(base + c0) / 4u + 1u].xy;
+    r.q = w128[(base + c0) / 4u + 1u].zw;
+#endif
+}
+// the raw data of the step at column kc (re-loading the block data when the step is among the first `ahead` of a block,
+// which covers every block a lane's chain of steps enters); a uniform branch
+void load_raw(inout Raw r, uint base, uint kc, uint lh, uint ahead) {
+#if FMT == 12 || FMT == 13 || FMT == 15
+    if ((kc & 255u) < ahead * BK) load_block(r, base, kc + 8u * lh);
+#endif
+    load_step(r, base, kc + 8u * lh);
+}
+
+void decode(Raw r, uint c0, out float v[8]) {
+#if FMT == 12 || FMT == 13
+    const uint cb = c0 & 255u, j = cb >> 6, hi = (cb >> 5) & 1u, sub = 2u * j + hi;
+    const vec2 dm = unpackHalf2x16(r.h.x);
+    float sc, mn;
+    scale_min(r.h, sub, sc, mn);
+    const float d = dm.x * sc, m = dm.y * mn;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint a = (r.q.x >> (8u * i + 4u * hi)) & 0xfu, b = (r.q.y >> (8u * i + 4u * hi)) & 0xfu;
+#if FMT == 13
+        a |= ((r.e.x >> (8u * i + sub)) & 1u) << 4;
+        b |= ((r.e.y >> (8u * i + sub)) & 1u) << 4;
+#endif
+        v[i] = d * float(a) - m;
+        v[4u + i] = d * float(b) - m;
+    }
+#elif FMT == 15
+    const uint cb = c0 & 255u, n = cb >> 7, lc = cb & 127u, ks = n * 8u + lc / 16u;
+    const uint ls = 4u * (lc >> 6), hs = 2u * ((lc >> 5) & 3u);
+    const float dd = unpackHalf2x16(r.d >> (16u * r.dh)).x;
+    const float d = dd * float(bitfieldExtract(int(r.h[ks >> 2]), int(8u * (ks & 3u)), 8));
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint a = ((r.q.x >> (8u * i + ls)) & 0xfu) | (((r.e.x >> (8u * i + hs)) & 3u) << 4);
+        const uint b = ((r.q.y >> (8u * i + ls)) & 0xfu) | (((r.e.y >> (8u * i + hs)) & 3u) << 4);
+        v[i] = d * (float(a) - 32.0);
+        v[4u + i] = d * (float(b) - 32.0);
+    }
+#elif FMT == 16
+    const float d = unpackHalf2x16(r.d >> (16u * r.dh)).x;
+    for (uint i = 0u; i < 4u; ++i) {
+        v[i] = d * float(bitfieldExtract(int(r.q.x), int(8u * i), 8));
+        v[4u + i] = d * float(bitfieldExtract(int(r.q.y), int(8u * i), 8));
+    }
+#elif FMT == 0
+    for (uint i = 0u; i < 4u; ++i) {
+        v[i] = uintBitsToFloat(r.h[i]);
+        v[4u + i] = i < 2u ? uintBitsToFloat(r.e[i]) : uintBitsToFloat(r.q[i - 2u]);
+    }
+#endif
+}
+
+// decode one step's weights and stage its activations into buffer `buf`
+void fill(uint buf, Raw r, vec4 xr[GN], uint k0, uint lr, uint lh, uint tt, uint tc) {
+    float v[8];
+    decode(r, k0 + 8u * lh, v);
+    for (uint e = 0u; e < 8u; ++e) As[buf][((8u * lh + e) * BM + lr) / 4u][lr % 4u] = v[e];
+    for (uint g = 0u; g < GN; ++g) {
+        const uint c = tc + g * (256u / BN);
+        for (uint e = 0u; e < 4u; ++e) Bs[buf][((4u * c + e) * BN + tt) / 4u][tt % 4u] = xr[g][e];
+    }
+}
+void compute(uint buf, uint tm, uint tn, inout vec4 acc[GN * 4u][2]) {
+    [[unroll]] for (uint k = 0u; k < BK; ++k) {  // unrolled: the compiler issues the shared reads ahead of the FMAs
+        const vec4 a0 = As[buf][(k * BM) / 4u + tm], a1 = As[buf][(k * BM + 64u) / 4u + tm];
+        for (uint g = 0u; g < GN; ++g) {
+            const vec4 b = Bs[buf][(k * BN + 64u * g) / 4u + tn];
+            for (uint j = 0u; j < 4u; ++j) {
+                acc[4u * g + j][0] = fma(a0, vec4(b[j]), acc[4u * g + j][0]);
+                acc[4u * g + j][1] = fma(a1, vec4(b[j]), acc[4u * g + j][1]);
+            }
+        }
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, r0 = gl_WorkGroupID.x * BM, t0 = gl_WorkGroupID.y * BN;
+    const uint tm = tid % 16u, tn = tid / 16u;
+    // the lane's decode job: row lr of the tile, columns 8 lh .. 8 lh + 7 of each step
+    const uint lr = tid & 127u, lh = tid >> 7, lrow = min(r0 + lr, p.rows - 1u);
+#if FMT == 15
+    const uint base = lrow * (p.cols / 256u);
+#elif FMT == 16
+    const uint base = lrow * (p.cols / 32u);
+#elif FMT == 0
+    const uint base = lrow * p.cols;
+#else
+    const uint base = lrow * p.row_words;
+#endif
+    // activation jobs: token tt of the tile, 4-column group tc (+ 4 per extra 64 tokens)
+    const uint tt = tid % BN, tc = tid / BN;
+    vec4 acc[GN * 4u][2];  // acc[token j of 4 tn + 64 g][row group]: rows 4 tm .. and 64 + 4 tm ..
+    for (uint j = 0u; j < GN * 4u; ++j) { acc[j][0] = vec4(0.0); acc[j][1] = vec4(0.0); }
+    // past the last token the lane stages a valid token's activations: those outputs are never stored
+    const uint xrow = min(t0 + tt, p.n - 1u) * (p.cols / 4u);
+    const uint steps = p.cols / BK;
+    const uint off = (((gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) & SMASK) * SMUL) % steps;
+#define KCOL(s) ((((s) + off) % steps) * BK)
+#if AHEAD == 1
+    Raw ra;
+    load_block(ra, base, KCOL(0u) + 8u * lh);
+    load_step(ra, base, KCOL(0u) + 8u * lh);
+    vec4 xa[GN];
+    for (uint g = 0u; g < GN; ++g) xa[g] = x4[xrow + KCOL(0u) / 4u + tc + g * (256u / BN)];
+    for (uint s = 0u; s < steps; ++s) {
+        fill(s & 1u, ra, xa, KCOL(s), lr, lh, tt, tc);
+        barrier();
+        // the next step's raw data, in flight during the FMAs (unconditional: after the last step it re-reads the
+        // first, so no branch merges the registers and the loads are not waited on before the FMAs)
+        const uint kn = KCOL(s + 1u);
+        load_raw(ra, base, kn, lh, 1u);
+#ifndef NOXLOAD  // diagnostic: activations of the first step only (wrong results)
+        for (uint g = 0u; g < GN; ++g) xa[g] = x4[xrow + kn / 4u + tc + g * (256u / BN)];
+#endif
+        compute(s & 1u, tm, tn, acc);
+    }
+#else
+    // two steps in flight: step s + 2's loads have two steps of FMAs to arrive (steps is even: columns % 32 == 0)
+    Raw ra, rb;
+    load_block(ra, base, KCOL(0u) + 8u * lh); load_step(ra, base, KCOL(0u) + 8u * lh);
+    load_block(rb, base, KCOL(1u) + 8u * lh); load_step(rb, base, KCOL(1u) + 8u * lh);
+    vec4 xa[GN], xb[GN];
+    for (uint g = 0u; g < GN; ++g) {
+        xa[g] = x4[xrow + KCOL(0u) / 4u + tc + g * (256u / BN)];
+        xb[g] = x4[xrow + KCOL(1u) / 4u + tc + g * (256u / BN)];
+    }
+    for (uint s = 0u; s < steps; s += 2u) {
+        fill(0u, ra, xa, KCOL(s), lr, lh, tt, tc);
+        barrier();
+#ifndef NOLOAD  // diagnostic: no global loads after the first steps (wrong results)
+        {
+            const uint kn = KCOL(s + 2u);
+            load_raw(ra, base, kn, lh, 2u);
+            for (uint g = 0u; g < GN; ++g) xa[g] = x4[xrow + kn / 4u + tc + g * (256u / BN)];
+        }
+#endif
+        compute(0u, tm, tn, acc);
+        fill(1u, rb, xb, KCOL(s + 1u), lr, lh, tt, tc);
+        barrier();
+#ifndef NOLOAD
+        {
+            const uint kn = KCOL(s + 3u);
+            load_raw(rb, base, kn, lh, 2u);
+            for (uint g = 0u; g < GN; ++g) xb[g] = x4[xrow + kn / 4u + tc + g * (256u / BN)];
+        }
+#endif
+        compute(1u, tm, tn, acc);
+    }
+#endif
+    for (uint g = 0u; g < GN; ++g)
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint t = t0 + 64u * g + 4u * tn + j;
+            if (t >= p.n) continue;
+            for (uint h = 0u; h < 2u; ++h) {
+                const uint row = r0 + 64u * h + 4u * tm;
+                if (row >= p.rows) continue;
+                const vec4 a = acc[4u * g + j][h];
+                if (p.rows % 4u == 0u) {
+                    const uint at = (t * p.rows + row) / 4u;
+                    y4[at] = p.accumulate != 0u ? y4[at] + a : a;
+                } else {
+                    for (uint i = 0u; i < 4u && row + i < p.rows; ++i) {
+                        const uint at = t * p.rows + row + i;
+                        y[at] = p.accumulate != 0u ? y[at] + a[i] : a[i];
+                    }
+                }
+            }
+        }
+}

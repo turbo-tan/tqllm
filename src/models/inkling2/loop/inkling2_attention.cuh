@@ -10,6 +10,8 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include "inkling2_kernels.cuh"
+
 namespace tqllm_cuda {
 
 struct Inkling2AttnArgs {
@@ -27,6 +29,7 @@ struct Inkling2AttnArgs {
     int nq = 1, pos0 = 0, heads = 24, kvheads = 8, window = 0, rel_extent = 1024;
     int ring = 0;                           // > 0: key t sits in cache row t % ring (windowed layers), else row t
     const int * dpos = nullptr;             // decode: device copy of pos0 (graph-invariant launches)
+    const int * pages = nullptr;            // --np rows: the sequence's page table (logical row r -> pages[r / 16] * 16 + r % 16)
     int splits = 0;                         // decode: fixed split count of every query's span
     bool log_scale = false;
     // the transformers reference's eager BF16 arithmetic (scores, scaling, bias, probabilities, P.V rounded to BF16), for
@@ -45,6 +48,9 @@ void inkling2_attention(const Inkling2AttnArgs & a, cudaStream_t s);
 // Position from a.dpos (device), F32 only (no hf_bf16).
 int inkling2_attention_decode_floats(int heads, int nq, int splits);
 void inkling2_attention_decode(const Inkling2AttnArgs & a, cudaStream_t s);
+// --np N: a.nq rows, row i a query of sequence r.rseq[i] at r.rpos[i] reading that sequence's K / V (r.tab); a.kc / a.vc /
+// a.dpos unused. Each row's arithmetic is inkling2_attention_decode's for that query alone. part: _decode_floats(heads, nq, splits).
+void inkling2_attention_decode_rows(const Inkling2AttnArgs & a, const inkling2::Rows & r, cudaStream_t s);
 
 // Prompt chunks on tensor cores (inkling2_prompt_attn.cu): flash-attention over 64-key tiles, no splits, P.V in FP16; positions from a.dpos. Scratch: qbuf BF16 [nq][heads][128], rbuf F32 [nq][heads][16].
 void inkling2_attention_prompt(const Inkling2AttnArgs & a, __nv_bfloat16 * qbuf, float * rbuf, cudaStream_t s);

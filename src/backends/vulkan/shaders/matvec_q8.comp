@@ -1,0 +1,37 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// y[row] (+)= W[row] . x for Q8_0 in the split layout (vk_layout.hpp), ROWS rows per workgroup: lane t takes 32-weight
+// blocks t, t + 64, ... (two 16-byte loads of codes) and keeps their activations in registers for all ROWS rows.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer W { uint w32[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer W4 { uvec4 w4[]; };
+layout(push_constant) uniform Push { uint cols, rows, d_word, accumulate; } p;
+shared float red[8];
+vec4 codes(uint u) { const int s = int(u); return vec4(bitfieldExtract(s, 0, 8), bitfieldExtract(s, 8, 8), bitfieldExtract(s, 16, 8), bitfieldExtract(s, 24, 8)); }
+void main() {
+    const uint t = gl_LocalInvocationID.x, blocks = p.cols / 32u;
+    const uint row0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * ROWS;
+    float acc[ROWS];
+    for (uint r = 0u; r < ROWS; ++r) acc[r] = 0.0;
+    for (uint b = t; b < blocks; b += 64u) {
+        vec4 xv[8];
+        for (uint k = 0u; k < 8u; ++k) xv[k] = x4[b * 8u + k];
+        for (uint r = 0u; r < ROWS; ++r) {
+            const uint blk = min(row0 + r, p.rows - 1u) * blocks + b;
+            const uvec4 q0 = w4[blk * 2u], q1 = w4[blk * 2u + 1u];
+            const float d = unpackHalf2x16(w32[p.d_word + (blk >> 1)] >> (16u * (blk & 1u))).x;
+            float s = 0.0;
+            for (uint k = 0u; k < 4u; ++k) { s += dot(codes(q0[k]), xv[k]); s += dot(codes(q1[k]), xv[4u + k]); }
+            acc[r] = fma(d, s, acc[r]);
+        }
+    }
+    for (uint r = 0u; r < ROWS; ++r) {
+        float total;
+        WG_SUM(acc[r], red, total);
+        const uint row = row0 + r;
+        if (t == 0u && row < p.rows) y[row] = p.accumulate != 0u ? y[row] + total : total;
+    }
+}

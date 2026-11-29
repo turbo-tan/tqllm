@@ -119,10 +119,11 @@ void one_slot(int slots, const char * what) {
 }  // namespace
 
 void register_builtin_engines() {
-    register_engine({"inkling2", [](const std::filesystem::path & p) { return hf_folder_arch(p.string()) == "inkling2-loop"; },
+    register_engine({"inkling2", [](const std::filesystem::path & p) {  // the checkpoint folder, or llama.cpp's inkling2_loop GGUF
+                         return hf_folder_arch(p.string()) == "inkling2-loop" || (p.extension() == ".gguf" && gguf_architecture(p.string()) == "inkling2_loop");
+                     },
                      [](const std::string & m, const std::string &, uint32_t c, int slots, const EngineOptions & o) {
-                         one_slot(slots, "Inkling-2-Mini");
-                         return make_inkling2_engine(m, c, o.native_mtp, o.exact, o.draft_model, o.expert_kernels);  // --mtp: the DSpark head in mtp.safetensors; -md: a DFlash2 folder
+                         return make_inkling2_engine(m, c, o.native_mtp, o.exact, o.draft_model, o.expert_kernels, slots);  // --mtp: the DSpark head in mtp.safetensors; -md: a DFlash2 folder
                      },
                      true});  // exact: spec == plain, verify blocks == single steps
     register_engine({"minimax", [](const std::filesystem::path & p) { return gguf_like(p) && is_minimax_gguf(p.string()); },
@@ -135,9 +136,11 @@ void register_builtin_engines() {
                      },
                      false});
     register_engine({"glm5next", [](const std::filesystem::path & p) { return gguf_like(p) && is_glm5next_gguf(p.string()); },
-                     [](const std::string & m, const std::string &, uint32_t c, int slots, const EngineOptions &) {
-                         one_slot(slots, "GLM-5.3-Flash");
-                         return make_glm5next_engine(m, c);
+                     [](const std::string & m, const std::string &, uint32_t c, int slots, const EngineOptions & o) {
+                         TpConfig tp;
+                         tp.rank = o.tp_rank; tp.world = o.tp_world; tp.peer = o.tp_peer; tp.port = o.tp_port;
+                         if (tp.world > 1 && tp.rank != 0) throw std::invalid_argument("tqserve is rank 0; rank 1 runs glm-gpu --tp-rank 1");
+                         return make_glm5next_engine(m, c, o.draft_model, slots, tp);  // -md: a DFlash2 GGUF; --np: batched slots
                      },
                      false});
     register_engine({"qwen3-gguf", [](const std::filesystem::path& p) {

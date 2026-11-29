@@ -28,6 +28,7 @@ enum GgmlType : uint32_t {
     GGML_IQ4_XS = 23,
     GGML_IQ1_M = 29,
     GGML_BF16 = 30,
+    GGML_NVFP4 = 40,     // ggml NVFP4 per 64: 4 UE4M3 scales (one per 16), 32 B of E2M1 (low nibble = j, high = j + 8)
     GGML_TQ3_4S = 46,
     GGML_TQ4 = 300, GGML_TQ3 = 301,  // TQLLM-only ids
     GGML_TQMLX_TILED3 = 310, GGML_TQMLX_TILED4 = 311, GGML_TQMLX_MMA8_3 = 312, GGML_TQMLX_MMA8_4 = 313,  // tq_mlx kernel-ready layouts

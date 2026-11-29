@@ -1,0 +1,91 @@
+# Vulkan compute backend (src/backends/vulkan): any Vulkan 1.2 GPU with 8 / 16-bit storage, built for old cards first
+# (AMD Polaris on Mesa RADV: wave64, no FP16 math, no int8 dot). Shaders are GLSL compiled to SPIR-V at build time.
+find_package(Vulkan REQUIRED)
+find_program(TQLLM_GLSLANG NAMES glslangValidator glslang REQUIRED)
+set(TQ_VK_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/vulkan)
+set(TQ_VK_GEN ${CMAKE_CURRENT_BINARY_DIR}/generated/vk)
+file(MAKE_DIRECTORY ${TQ_VK_GEN})
+# name|source|defines (comma separated)|storage buffers|push constant bytes
+set(TQ_VK_SHADERS
+  "matvec_f32|matvec|FMT=0|3|16" "matvec_q8_0|matvec|FMT=8|3|16" "matvec_q4_k|matvec|FMT=12|3|16" "matvec_q5_k|matvec|FMT=13|3|16" "matvec_q6_k|matvec|FMT=14|3|16"
+  "mvk_q4_k_r1|matvec_k|FMT=12,ROWS=1|4|16" "mvk_q4_k_r2|matvec_k|FMT=12,ROWS=2|4|16" "mvk_q4_k_r4|matvec_k|FMT=12,ROWS=4|4|16" "mvk_q4_k_r8|matvec_k|FMT=12,ROWS=8|4|16" "mvk_q4_k_r16|matvec_k|FMT=12,ROWS=16|4|16"
+  "mvk_q5_k_r1|matvec_k|FMT=13,ROWS=1|4|16" "mvk_q5_k_r2|matvec_k|FMT=13,ROWS=2|4|16" "mvk_q5_k_r4|matvec_k|FMT=13,ROWS=4|4|16" "mvk_q5_k_r8|matvec_k|FMT=13,ROWS=8|4|16"
+  "mvk_q4_k_glu_r4|matvec_k|FMT=12,ROWS=4,GLU=1|4|16" "mvk_q4_k_glu_r8|matvec_k|FMT=12,ROWS=8,GLU=1|4|16"
+  "mvk_q5_k_glu_r4|matvec_k|FMT=13,ROWS=4,GLU=1|4|16"
+  "mvq8_r1|matvec_q8|ROWS=1|4|16" "mvq8_r2|matvec_q8|ROWS=2|4|16" "mvq8_r4|matvec_q8|ROWS=4|4|16"
+  "mm2_q8s|matmul|FMT=16,MR=2,FMACHAIN=1|3|28"
+  "mvq6_r1|matvec_q6|ROWS=1|4|20" "mvq6_r2|matvec_q6|ROWS=2|4|20" "mvq6_r4|matvec_q6|ROWS=4|4|20" "mvq6_r8|matvec_q6|ROWS=8|4|20"
+  "mm_q4_k_m2t32|matmul|FMT=12,MR=2,TOKENS=32|3|28" "mm_q4_k_m4t16|matmul|FMT=12,MR=4,TOKENS=16|3|28" "mm_q4_k_m2t16|matmul|FMT=12,MR=2,TOKENS=16|3|28" "mm_q4_k_m4t32|matmul|FMT=12,MR=4,TOKENS=32|3|28" "mm_q4_k_s2t32|matmul|FMT=12,MR=2,TOKENS=32,SCALARX=1|3|28" "mm_q4_k_s4t32|matmul|FMT=12,MR=4,TOKENS=32,SCALARX=1|3|28" "mm_q4_k_s2t64|matmul|FMT=12,MR=2,TOKENS=64,SCALARX=1|3|28" "mm_q4_k_s1t32|matmul|FMT=12,MR=1,TOKENS=32,SCALARX=1|3|28" "mm_q4_k_nox|matmul|FMT=12,MR=2,TOKENS=32,NOX=1|3|28" "mm_q4_k_fc2t32|matmul|FMT=12,MR=2,TOKENS=32,FMACHAIN=1|3|28" "mm_q4_k_fc2t16|matmul|FMT=12,MR=2,TOKENS=16,FMACHAIN=1|3|28" "mm_q4_k_fc4t16|matmul|FMT=12,MR=4,TOKENS=16,FMACHAIN=1|3|28" "mm_q4_k_fc1t32|matmul|FMT=12,MR=1,TOKENS=32,FMACHAIN=1|3|28"
+  "mmt_q8_0|matmul_tiled|FMT=8|3|28" "mmt_q4_k|matmul_tiled|FMT=12|3|28" "mmt_q5_k|matmul_tiled|FMT=13|3|28" "mmt_q6s|matmul_tiled|FMT=15|3|28" "mmt64_q4_k|matmul_tiled|FMT=12,BNT=64|3|28" "mmt64r8_q4_k|matmul_tiled|FMT=12,BNT=64,TMR=8|3|28" "mmt32r8_q4_k|matmul_tiled|FMT=12,BNT=32,TMR=8|3|28"
+  "mm8_q8_0|matmul_t8|FMT=8|3|28" "mm8_q4_k|matmul_t8|FMT=12|3|28" "mm8_q5_k|matmul_t8|FMT=13|3|28" "mm8_q6s|matmul_t8|FMT=15|3|28"
+  "mm2_q8_0|matmul|FMT=8,MR=2,FMACHAIN=1|3|28" "mm2_q4_k|matmul|FMT=12,MR=2,FMACHAIN=1|3|28" "mm2_q5_k|matmul|FMT=13,MR=2,FMACHAIN=1|3|28" "mm2_q6s|matmul|FMT=15,MR=2,FMACHAIN=1|3|28"
+  "gemm_q4_k|gemm|FMT=12,SMASK=7u,SMUL=4u|3|28" "gemm_q5_k|gemm|FMT=13|3|28" "gemm_q6s|gemm|FMT=15,SMASK=15u,SMUL=9u|3|28" "gemm_q8s|gemm|FMT=16|3|28" "gemm_f32|gemm|FMT=0|3|28"
+  "mms_q4_k|mm_small|FMT=12|3|28" "mms_q5_k|mm_small|FMT=13|3|28" "mms_q6s|mm_small|FMT=15|3|28" "mms_q8s|mm_small|FMT=16|3|28" "mms_f32|mm_small|FMT=0|3|28"
+  "gemm64_q4_k|gemm|FMT=12,BNT=64,SMASK=7u,SMUL=4u|3|28" "gemm64_q5_k|gemm|FMT=13,BNT=64|3|28" "gemm64_q6s|gemm|FMT=15,BNT=64,SMASK=15u,SMUL=9u|3|28" "gemm64_q8s|gemm|FMT=16,BNT=64|3|28" "gemm64_f32|gemm|FMT=0,BNT=64|3|28" "gemm_q4_k_a2|gemm|FMT=12,AHEAD=2,SMASK=7u,SMUL=4u|3|28" "gemm_q4_k_noload|gemm|FMT=12,AHEAD=2,NOLOAD=1|3|28"
+  "gemm_q4_k_s37|gemm|FMT=12|3|28" "gemm_q5_k_s7x4|gemm|FMT=13,SMASK=7u,SMUL=4u|3|28" "gemm_q5_k_s15x9|gemm|FMT=13,SMASK=15u,SMUL=9u|3|28"
+  "gemm_q6s_s37|gemm|FMT=15|3|28" "gemm_q6s_a2|gemm|FMT=15,AHEAD=2,SMASK=15u,SMUL=9u|3|28" "gemm_q6s_nox|gemm|FMT=15,NOXLOAD=1,SMASK=15u,SMUL=9u|3|28" "gemm_q8s_s15x9|gemm|FMT=16,SMASK=15u,SMUL=9u|3|28"
+  "matmul_q8_0|matmul|FMT=8|3|28" "matmul_q4_k|matmul|FMT=12|3|28" "matmul_q5_k|matmul|FMT=13|3|28" "matmul_q6s|matmul|FMT=15|3|28"
+  "embed_batch_q8_0|embed_batch|FMT=8|3|8" "embed_batch_q4_k|embed_batch|FMT=12|3|8" "embed_batch_q5_k|embed_batch|FMT=13|3|8"
+  "embed_batch_q6_k|embed_batch|FMT=14|3|8" "rope_batch|rope_batch||2|24" "kv_store_batch|kv_store_batch||5|8"
+  "gdn_conv_batch|gdn_conv_batch||4|12" "gdn_delta_batch|gdn_delta_batch||7|28" "attention_prefill|attention_prefill||5|20"
+  "embed_q8_0|embed|FMT=8|3|8" "embed_q4_k|embed|FMT=12|3|8" "embed_q5_k|embed|FMT=13|3|8" "embed_q6_k|embed|FMT=14|3|8"
+  "norm|norm||3|32" "rope|rope||2|16" "kv_store|kv_store||5|4" "attention|attention||5|20" "attention_split|attention_split||5|24" "attention_merge|attention_merge||4|16"
+  "gdn_conv|gdn_conv||4|8" "gdn_delta|gdn_delta||7|20" "gdn_out|gdn_out||3|8" "silu_mul|silu_mul||2|4" "moe_combine|moe_combine||6|8" "moe_combine_batch|moe_combine_batch||4|12" "kq_gemm_q4_k|kq_gemm|FMT=12|7|16" "kq_gemm_q5_k|kq_gemm|FMT=13|7|16" "kq_gemm_q6_k|kq_gemm|FMT=14|7|16" "kq_rows_q4_k|kq_rows|FMT=12|7|16" "kq_rows_q5_k|kq_rows|FMT=13|7|16" "kq_rows_q6_k|kq_rows|FMT=14|7|16" "argmax|argmax||4|12")
+set(TQ_VK_HEADERS)
+set(TQ_VK_INCLUDES "")
+set(TQ_VK_TABLE "")
+foreach(entry IN LISTS TQ_VK_SHADERS)
+  string(REPLACE "|" ";" parts "${entry}")
+  list(GET parts 0 name)
+  list(GET parts 1 source)
+  list(GET parts 2 defines)
+  list(GET parts 3 buffers)
+  list(GET parts 4 push)
+  set(flags)
+  if(defines)
+    string(REPLACE "," ";" defs "${defines}")
+    foreach(d IN LISTS defs)
+      list(APPEND flags "-D${d}")
+    endforeach()
+  endif()
+  set(out ${TQ_VK_GEN}/${name}.spv.h)
+  add_custom_command(OUTPUT ${out}
+    COMMAND ${TQLLM_GLSLANG} -V --target-env vulkan1.2 -S comp ${flags} -I${TQ_VK_SRC}/shaders --vn spv_${name} -o ${out}
+            ${TQ_VK_SRC}/shaders/${source}.comp
+    DEPENDS ${TQ_VK_SRC}/shaders/${source}.comp ${TQ_VK_SRC}/shaders/common.glsl ${TQ_VK_SRC}/shaders/quant.glsl
+    COMMENT "SPIR-V ${name}" VERBATIM)
+  list(APPEND TQ_VK_HEADERS ${out})
+  string(APPEND TQ_VK_INCLUDES "#include \"${name}.spv.h\"\n")
+  string(APPEND TQ_VK_TABLE "{\"${name}\", spv_${name}, sizeof(spv_${name}) / 4, ${buffers}, ${push}},\n")
+endforeach()
+file(CONFIGURE OUTPUT ${TQ_VK_GEN}/vk_shader_headers.inc CONTENT "${TQ_VK_INCLUDES}")
+file(CONFIGURE OUTPUT ${TQ_VK_GEN}/vk_shader_table.inc CONTENT "${TQ_VK_TABLE}")
+add_custom_target(tqvk_shaders DEPENDS ${TQ_VK_HEADERS})
+# the backend's sources go into tqllm itself: register_builtin_engines() (builtin_vulkan.cpp) is called by registry.cpp
+set(TQLLM_VULKAN_SOURCES src/experts/cpu_moe.cpp src/experts/cpu_kquant.cpp ${TQ_VK_SRC}/vk_device.cpp ${TQ_VK_SRC}/vk_shaders.cpp ${TQ_VK_SRC}/engine_vulkan.cpp
+    ${TQ_VK_SRC}/builtin_vulkan.cpp)
+target_sources(tqllm PRIVATE ${TQLLM_VULKAN_SOURCES} src/engine/model.cpp src/engine/registry.cpp src/formats/weight/dequant.cpp
+               src/core/gguf_mapped.cpp)
+add_dependencies(tqllm tqvk_shaders)
+target_include_directories(tqllm PRIVATE ${TQ_VK_GEN} ${TQ_VK_SRC})
+target_link_libraries(tqllm PUBLIC Vulkan::Vulkan Threads::Threads)
+target_compile_definitions(tqllm PUBLIC TQLLM_WITH_VULKAN=1)
+add_executable(tqvk-run tools/tqvk_run.cpp)
+target_include_directories(tqvk-run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(tqvk-run PRIVATE tqllm)
+install(TARGETS tqvk-run RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(BUILD_TESTING)
+  # kernel oracles against host dequantisation (src/formats/weight/dequant.cpp); exit 77 (skipped) without a Vulkan GPU
+  add_executable(test-vulkan-ops tests/vulkan_ops.cpp)
+  target_include_directories(test-vulkan-ops PRIVATE ${TQ_VK_SRC} ${TQ_VK_GEN} ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/experts)
+  target_link_libraries(test-vulkan-ops PRIVATE tqllm)
+  add_test(NAME vulkan-ops COMMAND test-vulkan-ops)
+  set_tests_properties(vulkan-ops PROPERTIES SKIP_RETURN_CODE 77 LABELS vulkan)
+endif()
+# the OpenAI-compatible server over the Vulkan engine (tools/tqserve.cpp: its CUDA parts are under TQLLM_WITH_CUDA)
+add_executable(tqserve tools/tqserve.cpp)
+target_include_directories(tqserve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tools ${CMAKE_CURRENT_SOURCE_DIR}/src
+                           ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_link_libraries(tqserve PRIVATE tqllm tqjinja)
+target_compile_definitions(tqserve PRIVATE TQLLM_COMMIT="${TQLLM_COMMIT}")
+install(TARGETS tqserve RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

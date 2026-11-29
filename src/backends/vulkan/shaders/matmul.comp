@@ -1,0 +1,100 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Y[t][row] (+)= W[row] . X[t] for n tokens (prompt processing). Workgroup = LANES * MR rows x TOK tokens: lane l owns
+// rows l, l + LANES, ... (MR of them), decodes their 16-weight chunks (quant.glsl) into registers and dots them with every token
+// of the tile; the tile's activations (TOK x 128 columns) sit in shared memory and every lane of a wave reads the same
+// address (broadcast), once per MR rows.
+// FMT 15 is Q6_K in the split layout (push: scales / d word offsets).
+#define Q6S_SCALES p.q6_scales
+#define Q6S_D p.q6_d
+#define Q8S_D p.q6_d
+layout(push_constant) uniform Push { uint cols, rows, row_words, n, accumulate, q6_scales, q6_d; } p;
+#include "common.glsl"
+#include "quant.glsl"
+#ifndef LANES
+#define LANES 64
+#endif
+layout(local_size_x = LANES) in;
+layout(std430, binding = 1) restrict readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+#ifndef MR
+#define MR 1
+#endif
+#ifndef TOKENS
+#define TOKENS 32
+#endif
+const uint TOK = TOKENS, KW = 128u;
+#ifndef SCALARX
+shared vec4 xs[TOK * KW / 4u];
+#endif
+void main() {
+    const uint lane = gl_LocalInvocationID.x, t0 = gl_WorkGroupID.y * TOK;
+    const uint nt = min(TOK, p.n - t0);
+    uint base[MR];
+    for (uint m = 0u; m < MR; ++m) {
+        const uint row = min(gl_WorkGroupID.x * LANES * MR + m * LANES + lane, p.rows - 1u);
+#if FMT == 15
+        base[m] = row * (p.cols / 256u);
+#elif FMT == 16
+        base[m] = row * (p.cols / 32u);
+#else
+        base[m] = row * p.row_words;
+#endif
+    }
+    float acc[MR][TOK];
+    for (uint m = 0u; m < MR; ++m) for (uint t = 0u; t < TOK; ++t) acc[m][t] = 0.0;
+    float v[16];
+    uint i0, i1;
+    for (uint k0 = 0u; k0 < p.cols; k0 += KW) {
+#ifndef SCALARX
+        barrier();
+        for (uint i = lane; i < TOK * KW / 4u; i += LANES) {
+            const uint t = i / (KW / 4u), c = i % (KW / 4u);
+            xs[i] = t < nt ? x4[((t0 + t) * p.cols + k0) / 4u + c] : vec4(0.0);
+        }
+        barrier();
+#endif
+        for (uint k = 0u; k < KW / 16u; ++k) {
+            vec4 w[MR][4];
+            uint a, b;
+            for (uint m = 0u; m < MR; ++m) {
+                chunk_values(base[m], k0 / 16u + k, v, i0, i1);
+                a = (i0 - k0) / 4u; b = (i1 - k0) / 4u;  // the same for every row
+                w[m][0] = vec4(v[0], v[1], v[2], v[3]); w[m][1] = vec4(v[4], v[5], v[6], v[7]);
+                w[m][2] = vec4(v[8], v[9], v[10], v[11]); w[m][3] = vec4(v[12], v[13], v[14], v[15]);
+            }
+            for (uint t = 0u; t < TOK; ++t) {
+#ifdef SCALARX
+                // the same address in every lane: scalar loads on GCN (no LDS, no vector memory)
+                const uint o = (min(t0 + t, p.n - 1u) * p.cols + k0) / 4u;
+                const vec4 x0 = x4[o + a], x1 = x4[o + a + 1u], x2 = x4[o + b], x3 = x4[o + b + 1u];
+#elif defined(NOX)  // diagnostic: no activation loads (wrong results; the bench's upper bound)
+                const vec4 x0 = vec4(float(t)), x1 = x0, x2 = x0, x3 = x0;
+#else
+                const uint o = t * (KW / 4u);
+                const vec4 x0 = xs[o + a], x1 = xs[o + a + 1u], x2 = xs[o + b], x3 = xs[o + b + 1u];
+#endif
+                for (uint m = 0u; m < MR; ++m) {
+#ifdef FMACHAIN  // one FMA per weight into the accumulator (dot + adds cost 1.3 VALU per weight)
+                    float a = acc[m][t];
+                    for (uint c = 0u; c < 4u; ++c) a = fma(w[m][0][c], x0[c], a);
+                    for (uint c = 0u; c < 4u; ++c) a = fma(w[m][1][c], x1[c], a);
+                    for (uint c = 0u; c < 4u; ++c) a = fma(w[m][2][c], x2[c], a);
+                    for (uint c = 0u; c < 4u; ++c) a = fma(w[m][3][c], x3[c], a);
+                    acc[m][t] = a;
+#else
+                    acc[m][t] += dot(w[m][0], x0) + dot(w[m][1], x1) + dot(w[m][2], x2) + dot(w[m][3], x3);
+#endif
+                }
+            }
+        }
+    }
+    for (uint m = 0u; m < MR; ++m) {
+        const uint row = gl_WorkGroupID.x * LANES * MR + m * LANES + lane;
+        if (row >= p.rows) continue;
+        for (uint t = 0u; t < nt; ++t) {
+            const uint at = (t0 + t) * p.rows + row;
+            y[at] = p.accumulate != 0u ? y[at] + acc[m][t] : acc[m][t];
+        }
+    }
+}

@@ -3,9 +3,52 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
-## Unreleased
+## 1.9.0 (2026-11-29)
+
+### Performance
+- Flash-Next `--exact off` (CUDA): prefill blocks of 256+ rows accumulate the dense FP16 GEMMs in fp16 (GeForce Ampere
+  runs fp32-accumulate HMMA at half rate), and the route-tail skip is per token (each token's experts from rank 8 on one card, rank 10 with
+  `--split layer`, get weight 0, resident or not), so the same request gives the same text every time: before, the skip followed which experts
+  were resident and the rest of the verify block, and a repeated request answered differently. 2x RTX 3090,
+  `--split layer`: 32K first token 7.5-7.6 s (exact 8.1 s), decode 145-146 tok/s; 64K after 32K 10.1 s, 176-182 tok/s;
+  GSM8K-200 0.985; one RTX 3090: 32K first token 11.5 -> 10.3 s, short prompts as before;
+  KLD vs `--exact on` 0.025 (`--split layer`) / 0.066 (one card; the old skip 0.022). `--exact on` unchanged.
+- Flash-Next with `--split layer` (one sequence): expert banks lent to the prompt's prefill refill in the background
+  during decode (queued experts copied into empty slots while the rank waits for the other one, at most 192 MB a step)
+  instead of coming back as misses on the step's path; prompt chunks are sized for the two-rank pipeline when no
+  `--prefill-chunk` is given (32K: 4 x 8K); a multi-chunk prompt's 64-row snapshot tail is pipelined instead of
+  synchronised across ranks. 2x RTX 3090, ISTA GSQ-RCO IQ3_S + MTP, exact: 32K first token
+  9.4 -> 8.4 s, decode 130-134 -> 153 tok/s; 64K after the 32K request 12.1 -> 11.9 s, 140 -> 151 tok/s; same text.
+- Flash-Next with `--split layer`, long prompts: a long single message sent again with more text keeps its state at the
+  last 2048-token boundary (the 64K request after the 32K one reuses 30,720 tokens); when the K/V grows, expert banks are
+  lent whole; the first token waits for every rank's refill; the K/V stays on the device; repeated experts in a block
+  are grouped once (dedup kernel). 2x RTX 3090, exact: 64K after 32K first token 13.3 -> 10.8-10.9 s, decode 146 ->
+  162-163 tok/s; a cold 64K prompt 16.9 -> 16.3 s; 32K level (8.1-8.2 s, 156 tok/s); same text as a cold
+  read and as one card.
+- Flash-Next: a new conversation reuses the graph executables of a finished one (rank 0's instantiations at the start
+  of decode 16 -> 4, about 12 ms of the first 20 steps at 32K).
+- Flash-Next, one sequence: the MTP draft chain stops at a draft probability under 0.75 (was 0.9). 2x RTX 3090: 32K
+  decode 140 -> 153 tok/s, short prompts level or up to +5 %, same text. One GB10 (Q2_0 file, 64K prompt): decode level.
+- Flash-Next with the GSQ-RCO Q2_0 GGUF: the Q2_0 expert rows are staged in shared memory up to the device's opt-in limit
+  (the gate / up rows ran the narrow form). One GB10, 64K prompt: decode 115 tok/s (71.6 with the narrow form), same
+  bits.
+- Inkling-2-Mini (CUDA) with a drafter: the drafting policy keeps its device measurements (plain step time, step time per
+  verify window, the drafter's confidence calibration) from one request to the next and resets only the request's own
+  control, so a request no longer starts with two plain steps. RTX 3090, exact, DFlash2, json prompts (25-51-token
+  answers): median 266 -> 279-302 tok/s; same text.
+- Inkling-2-Mini on 16 GB cards: the routed experts grow into the memory left free after the load (within
+  `--expert-budget-mb`), and the prompt chunk is 1024 rows on cards under 24 GB, which leaves room for more experts.
+  RTX 5060 Ti 16 GB, 13.06 GB TQT file + DFlash2, `--exact off`, 32K context: 117 -> 125 of 128 experts resident.
+- Inkling-2-Mini, TQT files on small cards: prompt chunks of up to 256 rows run 8 rows at a time on the decode kernels
+  (first token about 2x sooner on short prompts).
 
 ### Fixed
+- Flash-Next: the ISTA-DASLab GSQ-RCO Q2_0 GGUF did not load ("native stage projection format unsupported"): its
+  shared-expert projections are Q5_0, which now loads exactly into INT8.
+- Inkling-2-Mini on 16 GB cards: long prompts with the prompt cache off ran out of memory, then hit an illegal address.
+  The prompt-chunk scratch is now sized at load, before the experts fill the card (15K tokens: first token ~31 s, 30K
+  ~62 s on an RTX 5060 Ti). A failed device allocation names its size, the free memory and the caller.
+- Inkling-2-Mini: the drafted verify step's expert grouping read token ids past its input (compute-sanitizer).
 - Flash-Next prompt cache: a follow-up turn's reply is now byte-identical to a cold read of the same prompt. It was not,
   because the turn resumed 64 tokens before the last prompt's end (or after its reply) and the prefill kernels give other
   numbers for other chunk sizes (RTX 3090, ISTA IQ3_XXS, 5-turn chats: 16 of 16 follow-ups differed). Chat prompts now
@@ -14,6 +57,13 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   state is kept at the generation prompt. While idle the server prefills the answer as the client will send it back.
   Follow-up questions after a 28.5K paste: 0.22-0.30 s to the first token (0.26 s before); a 110K chat's follow-up 0.20 s
   (1.04 s). tqserve now runs that idle prefill when `--prompt-cache` is not given (Flash-Next keeps the cache by default).
+  A long single message sent again with more text in it (the turn chunks keep state only at a message's end) now
+  resumes at the message's last chunk-grid boundary and reads the chunks a cold read reads, so its reply equals a cold
+  read (2x RTX 3090, 64K after 32K: first token 17.5 -> 13.3 s, then 10.8 s with the 2048 boundary above).
+- Flash-Next `--split layer`: the background refill's per-step quota was truncated to 0, so the lent banks' experts
+  came back as misses at the start of decode. They are now drained before the first token. 2x RTX 3090, exact: 32K
+  decode 155.6 -> 159.8-163.0 tok/s, first token unchanged (8.1-8.3 s); 64K after 32K 163-166 tok/s.
+- GLM-5.3-Flash with the reasoning off: the reply opens the answer (the template's prompt ends in an open thinking tag).
 - Qwen3.8-27B with `--lora`: prompt chunks run the adapters as GEMMs (cuBLAS) instead of one row at a time (#81). GB10,
   the reporter's command line with the Hermes LoRA: prefill 567 -> 1251 tok/s (1412 without the adapter).
 - Streaming on `/v1/responses` and `/v1/messages`: the server sends a heartbeat event (`response.in_progress` / `ping`)
@@ -21,6 +71,50 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   Agent on the Responses API: 12 s for short prompts) cut answers short during a long prefill or while a tool call is
   generated, and kept the partial text as the final answer or gave up after three tries (#81). Chat completions keep
   SSE comments as before, now also after the first token.
+
+### Added
+- Inkling-2-Mini `--np N` (NVIDIA): N requests decode together in one batched step, with per-request state, paged K/V,
+  the drafter at low occupancy and sampling on the device (tokens within exp(-16) of the best one;
+  [Inkling guide](docs/models/inkling2.md)). RTX 3090, `--np 32 -md`, 32 distinct prompts, 512 tokens: 8 users 273
+  tok/s aggregate (322 steady), 32 users 461 (610 steady), last first token 1.52 s; every greedy reply equals the same
+  prompt alone.
+- Inkling-2-Mini loads llama.cpp `inkling2_loop` GGUFs (community quants and fine-tunes, CUDA): NVFP4 experts map bit
+  for bit onto the engine's records, Q8_0 experts run as int8 rows, other expert types are requantised to NVFP4 at load.
+  RTX 3090, DFlash2, exact: unsloth UD-Q4_K_XL summary / json / math 143.7 / 284.8 / 230.2 tok/s (checkpoint folder
+  135.6 / 265.6 / 238.4).
+- Vulkan backend, experimental, off by default (`-DTQLLM_VULKAN=ON`; [Vulkan guide](docs/guides/vulkan.md)): Qwen3.5
+  dense and Qwen3.6 MoE GGUFs on Vulkan 1.2 cards without FP16 math or int8 dot products, first the AMD RX 580; MoE
+  experts on the CPU with the most used ones in free VRAM. RX 580 8 GB: Qwen3.5-9B Q4_K_M decode 27.7 tok/s, prompt 215
+  tok/s; Qwen3.6-35B-A3B UD-Q4_K_XL decode 27.9 tok/s, prompt 146 tok/s (llama.cpp Vulkan on the same box: 27.2 / 203,
+  22.8 / 121).
+- GLM-5.3-Flash (GB10): DFlash2 drafting (`-md`), `--np`, and tensor parallel over two GB10s (`--tp-rank` /
+  `--tp-world` / `--tp-peer`; the ranks refuse a mismatched `--np` / `--context` before loading). One GB10, chat / code
+  decode 12.9 / 13.2 -> 20.8-23.8 / 22.2-26.1 tok/s, prompt (2,800 tokens) 106 -> 168-199 tok/s; two GB10s 37.1 / 37.9
+  tok/s, prompt 447 tok/s, 4 users 41.4 tok/s aggregate (one GB10 25.5); drafted replies equal plain ones.
+- Prompt cache (27B, Flash-Next): when most of a long previous prompt cannot be reused, or with `TQLLM_DEBUG=reuse`, the
+  log shows where the new prompt first differs from the previous one (#112).
+- `pip install tqllm` on Linux: `tqllm doctor` checks the NVIDIA driver (580+), libcuda, the packaged tqserve, the CUDA
+  libraries from pip, GPU memory and disk; `tqllm serve` and the new `tqserve` command check the driver first and say what
+  to install instead of failing on a missing `libcuda.so.1`; the Docker fallback uses this release's image (was 1.6.0);
+  `tqllm --version`. Install steps for Ubuntu 22.04 / 24.04 in the [quick start](docs/guides/quickstart.md); Ubuntu 20.04
+  (glibc 2.31) is not supported by the wheel (manylinux_2_34).
+- `tqserve --version` prints the engine commit (`tqserve <commit>`, as `/health` "engine") and exits.
+- `TQLLM_DEBUG` keys: `steptrace` (Inkling-2-Mini: one line per decode step: drafted, verified window, accepted, step
+  time, the draft's share), `mem` (Inkling-2-Mini: device memory per load stage and buffer), `drip` (Flash-Next
+  `--split layer`: each background refill call), `profile_req` now also logs the expert-bank refill's phases.
+
+### Tests
+- `head_sampler`: every CUDA call checked and the test run serially; beside other GPU tests (`ctest -j`) an allocation
+  failed unchecked and the test reported a wrong result (the library code was not affected).
+- New: expert-cache drip, Q5_0 loader, dedup grouping bounds, Inkling-2 expert slots / growth, `--lora` tensor map,
+  `tqserve --version` engine commit, kept turn-grid state (decode_rules), graph exec reuse (decode_graphs), prompt
+  change position, Inkling-2 GGUF name map / repack, GLM tensor-parallel mismatch.
+
+### Known issue
+- Flash-Next with the prompt cache on (the default): a long prompt made of many messages (chat or agent history, e.g.
+  100 messages in 64K tokens) is prefilled in per-message turn chunks, so its first token is much slower than with the
+  cache off (one RTX 3090, 64K, 102 messages: 201 s vs 23 s; one GB10: 62 s vs 39 s). Single long messages are not
+  affected. Workaround: `--prompt-cache off`. Fix planned for 1.9.1.
 
 ## 1.8.4 (2026-11-26)
 

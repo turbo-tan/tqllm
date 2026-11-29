@@ -197,6 +197,20 @@ int main() {
         ok(ledger.state() == BankLedger::State::Refilled, "the request is closed");
     }
 
+    {   // adopt: a bank released before the borrow (the kept K/V's growth) is refilled with the borrowed ones
+        std::vector<size_t> bank(6, 500 * MB);
+        MockDevice dev(8 * size_t(1024) * MB, bank);
+        BankLedger ledger(dev.ops());
+        bool early = false;
+        try { ledger.adopt(5); } catch (const std::logic_error &) { early = true; }
+        ok(early, "adopt before the borrow is refused");
+        dev.present[5] = 0;  // lent by the growth
+        const auto got = ledger.borrow(400 * MB, BorrowMode::Auto, 0, 0);
+        ledger.adopt(5); ledger.adopt(5);
+        ok(ledger.borrowed(5) && ledger.borrowed_layers().size() == got.size() + 1, "the lent bank joins the borrowed ones once");
+        ledger.buffers_released();
+        ok(ledger.refill() == int(got.size()) + 1 && dev.present[5] == 1, "and comes back with them");
+    }
     {   // shrink_caps (11-05): slots come back from the largest layers, never below the floor, until enough is free
         const std::vector<int> caps = {150, 120, 160, 100}; const std::vector<int> floor(4, 120); const std::vector<size_t> sb(4, 100);
         const auto a = tqllm::shrink_caps(caps, floor, sb, 2500);

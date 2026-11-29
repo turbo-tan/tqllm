@@ -1,5 +1,6 @@
 // qwen35 engine: loading and allocation. The class is declared in qwen35_engine.hpp.
 #include "qwen35_engine.hpp"
+#include "qwen35_lora_map.hpp"
 #include "cuda_compat.hpp"
 #include <cstdio>
 #include <cstring>
@@ -266,21 +267,22 @@ void Qwen35Engine::load_lora() {
             const std::string k = kind;
             // the matrix the adapted part lives in, and its rows there (the load stacks ffn_gate + ffn_up into w_gu and
             // attn_q + attn_k + attn_v into w_mix, in that order, when the formats allow)
-            const int F = int(cfg.ffn), hd = int(cfg.head_dim), qr = (cfg.gated_attention ? 2 : 1) * int(cfg.heads) * hd,
-                      kvr = int(cfg.kvheads) * hd;
+            const LoraTarget tg = lora_target(k, cfg.full[size_t(l)], cfg.gated_attention, int(cfg.heads), int(cfg.kvheads),
+                                              int(cfg.head_dim), int(cfg.ffn), L.w_gu.p != nullptr, cfg.full[size_t(l)] && L.w_mix.p != nullptr);
             Mat * m = nullptr;
-            int row0 = 0, rows = 0;
-            auto part = [&](Mat & fused, int r0, int nr, Mat & alone) {
-                if (fused.p) { m = &fused; row0 = r0; rows = nr; } else { m = &alone; rows = alone.rows; }
-            };
-            if (k == "attn_output") m = &L.wo;
-            else if (k == "ssm_out") m = &L.w_out;
-            else if (k == "ffn_down") m = &L.w_down;
-            else if (k == "ffn_gate") part(L.w_gu, 0, F, L.w_gate);
-            else if (k == "ffn_up") part(L.w_gu, F, F, L.w_up);
-            else if (cfg.full[size_t(l)] && k == "attn_q") part(L.w_mix, 0, qr, L.wq);
-            else if (cfg.full[size_t(l)] && k == "attn_k") part(L.w_mix, qr, kvr, L.wk);
-            else if (cfg.full[size_t(l)] && k == "attn_v") part(L.w_mix, qr + kvr, kvr, L.wv);
+            switch (tg.which) {
+                case LoraTarget::AttnOutput: m = &L.wo; break;
+                case LoraTarget::SsmOut: m = &L.w_out; break;
+                case LoraTarget::FfnDown: m = &L.w_down; break;
+                case LoraTarget::FfnGate: m = tg.fused ? &L.w_gu : &L.w_gate; break;
+                case LoraTarget::FfnUp: m = tg.fused ? &L.w_gu : &L.w_up; break;
+                case LoraTarget::AttnQ: m = tg.fused ? &L.w_mix : &L.wq; break;
+                case LoraTarget::AttnK: m = tg.fused ? &L.w_mix : &L.wk; break;
+                case LoraTarget::AttnV: m = tg.fused ? &L.w_mix : &L.wv; break;
+                case LoraTarget::None: break;
+            }
+            const int row0 = tg.row0;
+            int rows = tg.rows;
             if (!m)
                 throw std::invalid_argument("--lora " + path + ": " + name +
                                             ": adapters on attn_q / attn_k / attn_v / attn_output, ffn_gate / ffn_up / ffn_down and "

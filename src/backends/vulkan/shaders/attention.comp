@@ -1,0 +1,50 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Gated attention for one new token, one workgroup per query head (Qwen3.5: q and its gate interleaved per head,
+// q rows already normalised and rotated). Positions are taken in tiles of WG with an online softmax, so the context
+// length is not bounded by shared memory. out = softmax(q K^T * scale) V * sigmoid(gate).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer KC { float16_t kc[]; };
+layout(std430, binding = 2) readonly buffer VC { float16_t vc[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(std430, binding = 4) readonly buffer Step { uint token; uint pos; } s;
+layout(push_constant) uniform Push { uint heads, kv_heads, hd, q_stride; float scale; } p;
+shared float qs[256];
+shared float ps[256];
+shared float red[32];
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_LocalInvocationID.x, n = gl_WorkGroupSize.x;
+    const uint kvh = h / (p.heads / p.kv_heads), width = p.kv_heads * p.hd, koff = kvh * p.hd;
+    if (t < p.hd) qs[t] = q[h * p.q_stride + t];
+    barrier();
+    float m = -1.0 / 0.0, l = 0.0, acc = 0.0;
+    for (uint t0 = 0u; t0 <= s.pos; t0 += n) {
+        const uint i = t0 + t;
+        float sc = -1.0 / 0.0;
+        if (i <= s.pos) {
+            float d = 0.0;
+            const uint kb = i * width + koff;
+            for (uint j = 0u; j < p.hd; ++j) d = fma(qs[j], float(kc[kb + j]), d);
+            sc = d * p.scale;
+        }
+        float tile_max;
+        WG_MAX(sc, red, tile_max);
+        const float mn = max(m, tile_max);
+        const float e = i <= s.pos ? exp(sc - mn) : 0.0;
+        float tile_sum;
+        WG_SUM(e, red, tile_sum);
+        ps[t] = e;
+        barrier();
+        const float corr = exp(m - mn);
+        l = l * corr + tile_sum;
+        acc *= corr;
+        const uint count = min(n, s.pos + 1u - t0);
+        if (t < p.hd)
+            for (uint k = 0u; k < count; ++k) acc = fma(ps[k], float(vc[(t0 + k) * width + koff + t]), acc);
+        m = mn;
+        barrier();
+    }
+    if (t < p.hd) o[h * p.hd + t] = acc / l * sigmoid(q[h * p.q_stride + p.hd + t]);
+}

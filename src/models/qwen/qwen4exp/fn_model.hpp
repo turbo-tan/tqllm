@@ -2,6 +2,7 @@
 #include <chrono>
 // Flash-Next model: DecodeModel (decode, layer-major prefill, MTP drafting) and the packed expert file.
 #include "fn_layers.hpp"
+#include "fn_phases.hpp"
 #include "expert_parallel.hpp"
 #include "decode_rules.hpp"
 #include "fn_cpu_experts.hpp"
@@ -26,6 +27,7 @@ struct DecodeModel {
     bool prefetch_on = !tqllm::debug_on("no_guess"); cudaStream_t copy_stream = nullptr, miss_stream = nullptr;  // TQLLM_DEBUG=no_guess: no next-layer guess copies (A/B)
     // speculative decoding: per-token rollback state, final wide residual rows of the last step, MTP head state
     bool spec = false; int spec_pos0 = 0, spec_n = 0; size_t spec_hist0 = 0;
+    bool prompt_chunks = false;  // the forwards of a multi-chunk prompt's prefill are under way (tqllm::pipelined_forward)
     std::vector<std::unique_ptr<Device<float>>> ple_saved, ple_old;
     std::unique_ptr<Device<float>> pingpong[2];  // prefill residual between layers (layer scratch is reset)
     std::unique_ptr<Device<float>> res_keep;
@@ -39,9 +41,11 @@ struct DecodeModel {
         size_t freed = 0;
         for (size_t l = 0; l <= att.size(); ++l) {  // the trunk's attention layers, then the MTP layer (index L, its own gather)
             auto & a = l < att.size() ? att[l] : mtp_att;
-            if (!a.k || !a.k->vmm || a.len <= 2 * keep) continue;
+            const int world = cp.run.split && !cp.run.small_card ? int(cp.run.ranges.size()) : 1;  // measured on 24 GB cards
+            if (!a.k || !a.k->vmm || !tqllm::flashnext::kv_host_moves(size_t(a.len), size_t(keep), world)) continue;
             const size_t row = a.k->bytes / size_t(kv_cap(a, cp.rt.kv_capacity));
-            const size_t cut = std::min(a.k->on_host.size(), tqllm::flashnext::kv_host_front(size_t(a.len), size_t(keep), a.k->page_rows(row)));
+            const size_t kept = tqllm::flashnext::kv_host_keep(size_t(keep), world);
+            const size_t cut = std::min(a.k->on_host.size(), tqllm::flashnext::kv_host_front(size_t(a.len), kept, a.k->page_rows(row)));
             for (size_t i = 0; i < cut; ++i) for (KvBuf * b : {a.k.get(), a.v.get()})
                 if (!b->on_host[i] && b->move(i, true)) freed += b->page;
             if (a.k->any_host()) make_host_gather(cp, int(l));  // decode reads these rows through it: made before the bank refill
@@ -188,7 +192,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
         tqllm::TpComm & tp = *r.split;
         const bool to_all = !r.head_only || cp.rt.rows_to_all;
         // every rank takes the same branch: the same rows, flags and capture on all of them
-        const bool pipelined = !to_all && nrows >= kPipeRows && !(cap_layers && cap_out);
+        const bool pipelined = tqllm::pipelined_forward(to_all, nrows, kPipeRows, prompt_chunks, cap_layers && cap_out);
         if (!pipelined) split_check(tp, uint64_t(bytes));
         auto & sc = split_comm();
         if (pipelined) {  // the split stream's ops follow what the compute stream did so far (the rows buffer's last writes)
@@ -210,12 +214,17 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
         auto feat_slot = [&](int i) { return cap_out + size_t(i) * size_t(h); };
         auto stage_out = [&](int i) { ck(cudaMemcpy2DAsync(tmp->p, frow, feat_slot(i), pitch, frow, size_t(nrows), cudaMemcpyDeviceToDevice, nullptr)); };
         auto stage_in = [&](int i) { ck(cudaMemcpy2DAsync(feat_slot(i), pitch, tmp->p, frow, frow, size_t(nrows), cudaMemcpyDeviceToDevice, nullptr)); };
+        // the lent banks' queued experts (drip_refill) go while this rank waits for the others: before it posts the receive
+        // of the rows (the ranks before it run their layers) and after it sent them on (the ranks after it run theirs), so
+        // neither the copies nor the host's ~5 us per piece sit on this rank's own layers, head or drafts
+        const bool drip = spec && !pipelined && nrows <= tqllm::flashnext::kDripRows && experts.refill_queued();
         for (const auto & op : ops) {
+            if (drip && op.kind == tqllm::TrunkOp::recv_rows) experts.drip_refill(tqllm::flashnext::kDripBytes);
             if ((op.kind == tqllm::TrunkOp::send_feat || op.kind == tqllm::TrunkOp::recv_feat || op.kind == tqllm::TrunkOp::bcast_feat) &&
                 (!tmp || tmp->count < need)) { PersistentAlloc keep; tmp = std::make_unique<Device<__nv_bfloat16>>(need); }
             switch (op.kind) {
             case tqllm::TrunkOp::recv_rows:
-                if (!pipelined) { tp.recv(rows(), bytes, op.peer, nullptr); break; }
+                if (!pipelined) { if (spec) tqllm::flashnext::Phases::get().mark("pre-recv"); tp.recv(rows(), bytes, op.peer, nullptr); if (spec) tqllm::flashnext::Phases::get().mark("recv"); break; }
                 tp.recv(rows(), bytes, op.peer, sc.stream);
                 ck(cudaEventRecord(sc.done, sc.stream)); sc.pending = true;
                 ck(cudaStreamWaitEvent(nullptr, sc.done, 0));
@@ -223,6 +232,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
             case tqllm::TrunkOp::layers:
                 if (tm) { ck(cudaDeviceSynchronize()); t1 = clk::now(); }
                 for (uint32_t l = r.lr.lo; l < r.lr.hi; ++l) layer(int(l));
+                if (spec && !pipelined) tqllm::flashnext::Phases::get().mark("layers");
                 if (tm) { ck(cudaDeviceSynchronize()); t2 = clk::now(); }
                 break;
             case tqllm::TrunkOp::send_rows: {
@@ -231,7 +241,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
                     try { PersistentAlloc keep; sc.staging.reset(); sc.staging = std::make_unique<Device<float>>(floats); }
                     catch (const std::exception &) { cudaGetLastError(); sc.staging.reset(); }
                 }
-                if (!pipelined || !sc.staging) { split_join(); tp.send(rows(), bytes, op.peer, nullptr); break; }
+                if (!pipelined || !sc.staging) { split_join(); tp.send(rows(), bytes, op.peer, nullptr); if (spec) tqllm::flashnext::Phases::get().mark("sent"); if (drip) experts.drip_refill(tqllm::flashnext::kDripBytes); break; }
                 if (sc.sending) ck(cudaStreamWaitEvent(nullptr, sc.sent, 0));  // the previous chunk left the staging buffer
                 ck(cudaMemcpyAsync(sc.staging->p, rows(), bytes, cudaMemcpyDeviceToDevice, nullptr));
                 ck(cudaEventRecord(sc.ready, nullptr));
@@ -241,7 +251,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
                 sc.pending = sc.sending = true;
                 break;
             }
-            case tqllm::TrunkOp::bcast_rows: tp.broadcast(rows(), bytes, op.peer, nullptr); break;
+            case tqllm::TrunkOp::bcast_rows: tp.broadcast(rows(), bytes, op.peer, nullptr); if (spec && !pipelined) tqllm::flashnext::Phases::get().mark("bcast"); break;
             case tqllm::TrunkOp::send_feat: stage_out(op.feat); tp.send(tmp->p, fbytes, op.peer, nullptr); break;
             case tqllm::TrunkOp::recv_feat: tp.recv(tmp->p, fbytes, op.peer, nullptr); stage_in(op.feat); break;
             case tqllm::TrunkOp::bcast_feat:
@@ -350,6 +360,10 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     // on the device (BF16 when the layers take them) between layers. done(c, head_rows): after the last layer, chunk c's
     // final rows are in res_keep and head_rows its [n][hidden] head input, in chunk order.
     void step_outer(const std::vector<std::vector<int>> & chunks, const std::function<void(size_t, const Device<float> &)> & done);
+    // a turn's kept states inside a chunk (turn_grid_kept_at / turn_block_kept_at): prefill_layer calls on_state_cut(layer,
+    // which) once rows [0, offset) of the chunk have run through the layer's mixer, at a sub-chunk boundary; cut_calls /
+    // cut_fired count the trunk layers that ran / took it
+    std::vector<std::pair<int, int>> state_cuts; int cut_calls = 0, cut_fired[2] = {0, 0}; std::function<void(int, int)> on_state_cut;
     bool pf_hold_next = false;  // step_outer: a layer's staged experts stay for the next chunk (no next-layer prefetch yet)
 
     // One verify pass over several sequences (this model first): row-independent work (projections, router, experts)

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <set>
@@ -125,6 +126,23 @@ int main() try {
             std::printf("query %d: pickable pools %d, cells %d (%s), attention max err %.2e\n", qp, pick, count[size_t(t)],
                         same ? "same set" : "DIFFERENT set", aerr);
             if (!same || aerr > 1e-4) ++failures;
+        }
+        {   // 16 heads over the same cells: the grouped kernel (8 heads a block) == the per-head kernel, bit for bit
+            const int H16 = 16;
+            const auto qa16 = rnd(size_t(nt) * H16 * R);
+            float * dqa16 = up(qa16), * k1, * k2;
+            ck(cudaMalloc(&k1, size_t(nt) * H16 * R * sizeof(float)));
+            ck(cudaMalloc(&k2, size_t(nt) * H16 * R * sizeof(float)));
+            tqllm_cuda::glm_mla_sparse_per_head(true);
+            tqllm_cuda::glm_mla_attn_sparse(dqa16, dlat, k1, H16, R, dcells, dcount, stride, scale, nt, nullptr);
+            tqllm_cuda::glm_mla_sparse_per_head(false);
+            tqllm_cuda::glm_mla_attn_sparse(dqa16, dlat, k2, H16, R, dcells, dcount, stride, scale, nt, nullptr);
+            ck(cudaDeviceSynchronize());
+            const auto a1 = down(k1, size_t(nt) * H16 * R), a2 = down(k2, size_t(nt) * H16 * R);
+            const bool bits = std::memcmp(a1.data(), a2.data(), a1.size() * sizeof(float)) == 0;
+            std::printf("query group at %d: grouped sparse attention (16 heads) %s the per-head kernel\n", pos0, bits ? "bit-identical to" : "DIFFERS from");
+            if (!bits) ++failures;
+            cudaFree(dqa16); cudaFree(k1); cudaFree(k2);
         }
         cudaFree(dq); cudaFree(dw); cudaFree(dqa); cudaFree(dkv); cudaFree(dcells); cudaFree(dcount); cudaFree(scratch); cudaFree(dlat);
     }

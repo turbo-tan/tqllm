@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -367,6 +368,37 @@ void test_chunks() {
         ys.insert(ys.end(), r.begin(), r.end());
     }
     compare("chunk == steps: mv_f32", host(y, size_t(n) * rows), ys, 0.f);
+    // split-K FP32 matvec (mHC mixes, router): a verify block's columns at once == one column at a time
+    for (int nc : {2, n, 8, 9, 20, 70}) {
+        const int r2 = 24, c2 = 16384, sp = 32;
+        auto W2 = rnd(size_t(r2) * c2), x2 = rnd(size_t(nc) * c2);
+        float * dW2 = dev(W2), * dx2 = dev(x2), * dy2 = dev0<float>(size_t(nc) * r2), * dy1 = dev0<float>(size_t(r2)),
+              * part = dev0<float>(size_t(nc) * r2 * sp);
+        tqllm_cuda::common::mv_f32_splitk(dW2, dx2, dy2, part, r2, c2, nc, sp, nullptr);
+        std::vector<float> s1;
+        for (int t = 0; t < nc; ++t) {
+            tqllm_cuda::common::mv_f32_splitk(dW2, dx2 + size_t(t) * c2, dy1, part, r2, c2, 1, sp, nullptr);
+            const auto r = host(dy1, size_t(r2));
+            s1.insert(s1.end(), r.begin(), r.end());
+        }
+        compare(("chunk == steps: mv_f32 split-K, " + std::to_string(nc) + " columns").c_str(), host(dy2, s1.size()), s1, 0.f);
+    }
+    {   // a prompt chunk's MLA absorbed query / value in groups of 8 tokens (20 tokens: two full groups and a partial one)
+        const int nt = 20;
+        auto q20 = rnd(size_t(nt) * heads * dk), kv20 = rnd(size_t(nt) * heads * R);
+        float * dq20 = dev(q20), * dkv20 = dev(kv20), * qa20 = dev0<float>(size_t(nt) * heads * R), * o20 = dev0<float>(size_t(nt) * heads * dv);
+        tqllm_cuda::glm_mla_qabs(dq20, dkb, qa20, heads, R, dk, nullptr, nt);
+        tqllm_cuda::glm_mla_vb(dkv20, dvb, o20, nullptr, heads, R, dv, nullptr, nt);
+        std::vector<float> qs, os;
+        for (int t = 0; t < nt; ++t) {
+            tqllm_cuda::glm_mla_qabs(dq20 + size_t(t) * heads * dk, dkb, qa1, heads, R, dk, nullptr);
+            tqllm_cuda::glm_mla_vb(dkv20 + size_t(t) * heads * R, dvb, out1, nullptr, heads, R, dv, nullptr);
+            const auto a = host(qa1, size_t(heads) * R), b = host(out1, size_t(heads) * dv);
+            qs.insert(qs.end(), a.begin(), a.end()); os.insert(os.end(), b.begin(), b.end());
+        }
+        compare("chunk == steps: mla absorbed query, 20 tokens", host(qa20, qs.size()), qs, 0.f);
+        compare("chunk == steps: mla value, 20 tokens", host(o20, os.size()), os, 0.f);
+    }
 }
 // KDA rollback for speculative verify: a block of n tokens, then commit(m) replaying the first m tokens, must give the
 // state, the conv history and the outputs of m single-token steps.

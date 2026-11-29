@@ -1,0 +1,68 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Y[t][row] (+)= W[row] . X[t] for matrices with few rows (GDN alpha / beta: 32), where a 128-row GEMM tile would leave
+// the card idle: a workgroup takes 32 rows x 4 tokens, lane l the 16-column chunk l (cols <= 16 x 256), whose
+// activations it loads once; per row it decodes its chunk, dots it with the 4 tokens and the workgroup sums the lanes.
+#define Q6S_SCALES p.q6_scales
+#define Q6S_D p.q6_d
+#define Q8S_D p.q6_d
+layout(push_constant) uniform Push { uint cols, rows, row_words, n, accumulate, q6_scales, q6_d; } p;
+#include "common.glsl"
+#include "quant.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+const uint TS = 4u, RG = 32u;
+shared float part[8][RG * TS];  // per subgroup (8 at subgroup size 32)
+void main() {
+    const uint lane = gl_LocalInvocationID.x, r0 = gl_WorkGroupID.x * RG, t0 = gl_WorkGroupID.y * TS;
+    const uint nr = min(RG, p.rows - r0);
+    const bool live = lane < p.cols / 16u;
+    const uint ci = live ? lane : 0u;
+    // the chunk's columns (the same for every row of a format)
+    float v[16];
+    uint i0, i1;
+#if FMT == 15
+    chunk_values(r0 * (p.cols / 256u), ci, v, i0, i1);
+#elif FMT == 16
+    chunk_values(r0 * (p.cols / 32u), ci, v, i0, i1);
+#elif FMT == 0
+    chunk_values(r0 * p.cols, ci, v, i0, i1);
+#else
+    chunk_values(r0 * p.row_words, ci, v, i0, i1);
+#endif
+    vec4 xs[TS][4];
+    for (uint t = 0u; t < TS; ++t) {
+        const uint o = min(t0 + t, p.n - 1u) * (p.cols / 4u);
+        xs[t][0] = x4[o + i0 / 4u]; xs[t][1] = x4[o + i0 / 4u + 1u];
+        xs[t][2] = x4[o + i1 / 4u]; xs[t][3] = x4[o + i1 / 4u + 1u];
+    }
+    for (uint r = 0u; r < nr; ++r) {
+        const uint row = r0 + r;
+#if FMT == 15
+        chunk_values(row * (p.cols / 256u), ci, v, i0, i1);
+#elif FMT == 16
+        chunk_values(row * (p.cols / 32u), ci, v, i0, i1);
+#elif FMT == 0
+        chunk_values(row * p.cols, ci, v, i0, i1);
+#else
+        chunk_values(row * p.row_words, ci, v, i0, i1);
+#endif
+        const vec4 w0 = vec4(v[0], v[1], v[2], v[3]), w1 = vec4(v[4], v[5], v[6], v[7]);
+        const vec4 w2 = vec4(v[8], v[9], v[10], v[11]), w3 = vec4(v[12], v[13], v[14], v[15]);
+        for (uint t = 0u; t < TS; ++t) {
+            float a = live ? dot(w0, xs[t][0]) + dot(w1, xs[t][1]) + dot(w2, xs[t][2]) + dot(w3, xs[t][3]) : 0.0;
+            a = subgroupAdd(a);
+            if (subgroupElect()) part[gl_SubgroupID][r * TS + t] = a;
+        }
+    }
+    barrier();
+    for (uint i = lane; i < nr * TS; i += 256u) {
+        const uint r = i / TS, t = i % TS;
+        if (t0 + t >= p.n) continue;
+        float s = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) s += part[g][i];
+        const uint at = (t0 + t) * p.rows + r0 + r;
+        y[at] = p.accumulate != 0u ? y[at] + s : s;
+    }
+}

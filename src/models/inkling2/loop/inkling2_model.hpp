@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace tqllm {
@@ -26,7 +27,7 @@ public:
     // exact (default): BF16 dense weights as the checkpoint; --exact off: the device's fast dense format
     // (inkling2_int8_dense), gated by KLD / PPL against the BF16 path
     Inkling2Model(const std::string & path, int context, int chunk = 64, bool hf_attention = false, size_t expert_budget = SIZE_MAX,
-                  bool exact = true, size_t drafter_bytes = 0, int expert_kernels = -1);
+                  bool exact = true, size_t drafter_bytes = 0, int expert_kernels = -1, int seqs = 1);
     ~Inkling2Model();
     Inkling2Model(const Inkling2Model &) = delete;
     Inkling2Model & operator=(const Inkling2Model &) = delete;
@@ -56,6 +57,8 @@ public:
     // true once after a step that also re-planned the resident experts (the spec policy leaves that step's time out)
     bool take_replanned();
     int resident_experts() const;  // experts per layer on the device (of 128)
+    // after the load and enable_mtp(): free device memory beyond `margin` holds more resident experts; returns those added
+    int grow_residency(size_t margin);
     // MTP (mtp.safetensors in dir; before the first forward): every committed token's target taps become draft context.
     // draft(anchor, steps): the first `steps` (<= 7) greedy draft tokens of the block after `anchor` at position length(). verify(tokens, n <= 8): the target over
     // the block (all n logits), then commit(keep): keep its first keep tokens (conv states rolled back, the rest dropped).
@@ -77,6 +80,28 @@ public:
     // verify() without logits: next[i] = the greedy token after tokens[0 .. i] (exact, as argmax of verify()'s rows)
     void verify_greedy(const int * tokens, int n, int * next);
     int vocab() const;
+    // --np N (seqs > 1): N sequences with their own caches beside the single sequence above, which serves as the prefill
+    // workspace: forward() a prompt there, then save_seq(q) hands its state to sequence q. step_batch: one greedy token for
+    // each of n distinct sequences at once (tokens[i] at position seq_length(seqs[i])), next[n]; logits: also the softcapped
+    // logits [n][vocab()] (may be null). Row i equals sequence seqs[i]'s forward_greedy alone, bitwise.
+    void save_seq(int seq);
+    // temps (may be null): each row's temperature; rows > 0 also get their sampling candidates (fast_sampling())
+    void step_batch(const int * tokens, const int * seqs, int n, int * next, float * logits = nullptr, const float * temps = nullptr, const int * topk = nullptr);
+    // --np sampling without a logits row from the host-side head: after a step (or forward_prompt_sample) the candidates
+    // (softcapped logit, token) of sampled row i: every token within kSampleWindow x temperature of the best, exact
+    // values; false when the row had more than the buffer holds: row_logits(i) then gives the full row
+    bool fast_sampling() const;
+    bool sample_list(int i, std::vector<std::pair<float, int>> & c) const;
+    void row_logits(int i, std::vector<float> & lg);
+    int forward_prompt_sample(const int * tokens, int n, float temp, int topk);
+    int seq_length(int seq) const;
+    int sequences() const;
+    // forward() of a prompt chunk returning the greedy token after its last row instead of logits (no MTP context)
+    int forward_prompt_greedy(const int * tokens, int n);
+    // K / V pages for `tokens` positions of a sequence (before its save_seq; false: the pool is short, nothing taken);
+    // release_seq gives them back when its request ends
+    bool reserve_seq(int seq, int tokens);
+    void release_seq(int seq);
 
 private:
     struct Impl;

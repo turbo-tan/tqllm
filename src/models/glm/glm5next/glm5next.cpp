@@ -20,7 +20,12 @@
 #include "packed_experts.hpp"
 #include "cpu_kquant.hpp"
 #include "cpu_pool.hpp"
+#include "dflash2_drafter.hpp"
+#include "glm5next_spec.hpp"
+#include "glm5next_plan.hpp"
+#include "spec_depth_policy.hpp"  // measured spec / plain choice and draft depth (shared with Inkling-2)
 #include "weight_format.hpp"
+#include "tp_comm.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -29,10 +34,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -83,7 +90,7 @@ struct Layer {
     // KDA
     M wqkv, wo, fgb, f_b, g_b;  // wqkv = q | k | v rows; fgb = f_a | g_a | beta rows
     const float * conv = nullptr, * dt_bias = nullptr, * A = nullptr, * o_norm = nullptr;
-    Buf hist, state;
+    float * hist = nullptr, * state = nullptr;  // the bound slot's conv history and recurrent state (Slot)
     // speculative rollback (verify + commit): the state / history before the block, and the block's own KDA inputs, so
     // commit(k) reruns the recurrence for the first k tokens and rebuilds the conv history - bit-identical to k single
     // steps. `saved` is the number of rows kept in kqkv / kconv / kg / kbeta (the raw projections rebuild the conv history,
@@ -100,7 +107,8 @@ struct Layer {
     // bias; idx_kg [ctx][2D] FP16 key | gate per position, idx_pool [ctx / r][D] FP32 pool keys
     M idx_k, idx_g, idx_q, idx_w;
     const float * idx_ln_w = nullptr, * idx_ln_b = nullptr, * idx_ape = nullptr;
-    Buf idx_kg, idx_pool;
+    __half * idx_kg = nullptr;  // the bound slot's (Slot)
+    float * idx_pool = nullptr;
     // FFN
     M gate, up, down, router, sh_gate, sh_up, sh_down;
     Mat e_gate, e_up, e_down;
@@ -111,23 +119,41 @@ struct Layer {
 
 class Glm5NextEngine final : public Engine {
 public:
-    Glm5NextEngine(const std::string & path, uint32_t context) : context_(context ? context : 4096) {
+    Glm5NextEngine(const std::string & path, uint32_t context, const std::string & draft, int slots, const TpConfig & tp)
+        : context_(context ? context : 4096), slot_(size_t(std::max(1, slots))) {
+        if (tp.world > 1) {  // both boxes reach this before loading: NCCL comes up first, then each loads its share
+            tp_ = std::make_unique<TpComm>(tp.rank, tp.world, tp.peer, tp.port);
+            R_ = tp.rank; W_ = tp.world;
+        }
         ck(cudaStreamCreate(&stream_));
         meta_ = gguf_open(path);
         configure();
+        if (slots > 1 && bank_mode_) throw std::runtime_error("glm5next: --np > 1 needs the whole expert stack on the device (no expert banks)");
+        if (tp_ && bank_mode_) throw std::runtime_error("glm5next: tensor parallel needs the whole expert stack on the device (no expert banks)");
+        if (tp_ && R_ != 0 && !draft.empty()) throw std::runtime_error("glm5next: the drafter runs on rank 0 only");
+        if (tp_) {  // the ranks' slots and per-slot context must agree, before either loads (a mismatch hung the first batched step)
+            const std::pair<uint32_t, int32_t> mine{context_, int32_t(slot_.size())};
+            std::vector<std::pair<uint32_t, int32_t>> all(static_cast<size_t>(W_));
+            tp_->ctl_all_gather(&mine, all.data(), sizeof mine);
+            if (const auto err = glm_tp_mismatch(all); !err.empty()) throw std::runtime_error(err);
+        }
         open_maps();
         load();
+        if (!draft.empty()) draft_bytes_ = size_t(std::filesystem::file_size(draft)) + (size_t(256) << 20);
         alloc();
+        if (!draft.empty()) open_drafter(draft);
         dump_ = tqllm::debug_on("glm_dump");
         // the bank path decides on the host which experts a layer needs, so it cannot be one captured graph
-        use_graph_ = !dump_ && !bank_mode_ && !tqllm::debug_on("glm_no_graph");
+        use_graph_ = !dump_ && !bank_mode_ && !tp_ && !tqllm::debug_on("glm_no_graph");
     }
     ~Glm5NextEngine() override {
+        try { stop_followers(); } catch (...) {}
         // the bank frees its device banks through the engine's stream, so it goes before that stream is destroyed
         report_bank();
         bank_.reset();
+        drafter_.reset();
         // the latent cache's memory object holds the engine's stream, so the store, pool and memory go first
-        lat_store_.reset();
+        for (auto & sl : slot_) sl.lat.reset();
         lat_pool_.reset();
         kvmem_.reset();
         if (cublas_) cublasDestroy(cublas_);
@@ -136,16 +162,17 @@ public:
             if (packed_pinned_) cudaHostUnregister(const_cast<char *>(packed_->map));
             ::munmap(const_cast<char *>(packed_->map), packed_->bytes);
         }
-        if (graph_) cudaGraphExecDestroy(graph_);
+        for (auto & sl : slot_) if (sl.graph) cudaGraphExecDestroy(sl.graph);
         if (h_pos_) cudaFreeHost(h_pos_);
         if (h_embed_) cudaFreeHost(h_embed_);
+        if (h_dfl_emb_) cudaFreeHost(h_dfl_emb_);
         if (stream_) cudaStreamDestroy(stream_);
     }
 
     uint32_t step(uint32_t token, uint32_t pos, bool sample, float * capture) override {
         if (capture) throw std::runtime_error("glm5next: hidden-state capture is not supported");
         uint32_t next = 0;
-        run(&token, 1, pos, sample ? &next : nullptr);
+        run_mirrored(&token, 1, pos, sample ? &next : nullptr);
         return next;
     }
     // Prompt / verify: chunks of up to chunk_ tokens; every matrix is read once per chunk and every position gets its
@@ -155,10 +182,11 @@ public:
     bool prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos0) override {
         if (tokens.empty()) return true;
         if (pos0 + uint32_t(tokens.size()) + 1 > context_) throw std::runtime_error("glm5next: prefill beyond the context");
-        run(tokens.data(), int(tokens.size()), pos0, nullptr);
+        run_mirrored(tokens.data(), int(tokens.size()), pos0, nullptr);
         return true;
     }
     void verify(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next) override {
+        mirror(kOpVerify, n, int(pos), 0, tokens);
         begin_block(n, pos);
         run(tokens, n, pos, next);
         in_block_ = false;
@@ -172,6 +200,7 @@ public:
     // overwrite them.
     void commit(int k) override {
         if (k == verified_) return;
+        mirror(kOpCommit, 0, k, 0);
         if (k < 1 || k > verified_) throw std::runtime_error("glm5next: commit(" + std::to_string(k) + ") outside the verified block of " +
                                                              std::to_string(verified_));
         // check every layer first: a half-rolled-back model is worse than a throw
@@ -184,9 +213,9 @@ public:
         for (auto & Y : L_) {
             if (!Y.recurrent) continue;
             tqllm_cuda::glm_kda_recur(Y.kconv.as<float>(), Y.kconv.as<float>() + d, Y.kconv.as<float>() + 2 * d,
-                                      Y.kg.as<float>(), Y.kbeta.as<float>(), Y.state0.as<float>(), Y.state.as<float>(),
+                                      Y.kg.as<float>(), Y.kbeta.as<float>(), Y.state0.as<float>(), Y.state,
                                       rb_out_.as<float>(), heads_, kda_dim_, stream_, k, 3 * d);
-            tqllm_cuda::glm_kda_hist_rollback(Y.hist0.as<float>(), Y.kqkv.as<float>(), Y.hist.as<float>(), d, conv_, k, stream_,
+            tqllm_cuda::glm_kda_hist_rollback(Y.hist0.as<float>(), Y.kqkv.as<float>(), Y.hist, d, conv_, k, stream_,
                                               3 * d, d);
             Y.saved = 0;
         }
@@ -200,7 +229,313 @@ public:
     uint32_t eos() const override { return eos_; }
     uint32_t context() const override { return context_; }
 
+    // -md: greedy decode with the DFlash2 drafter. Each step drafts L tokens after the last one and verifies the block
+    // [last, drafts] in one forward; the kept prefix is what L + 1 single steps would emit, and commit() rolls the KDA
+    // state back to it. L comes from Inkling2SpecPolicy (measured acceptance and step times; L = 0 is a plain step), so
+    // drafting only runs while it is faster. The drafter reads the mean of the 4 mHC streams after its target layers for
+    // every committed position (prompt chunks, plain steps, the kept rows of a block).
+    bool has_drafter() const override { return bool(drafter_); }
+    void set_ignore_eos(bool on) override { ignore_eos_ = on; }
+    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int d) override {
+        if (prompt.empty()) throw std::runtime_error("glm5next: empty prompt");
+        if (prompt.size() + 1 >= context_) throw std::runtime_error("glm5next: prompt fills the context");
+        G() = Gen{};
+        G().count = count;
+        G().policy = Inkling2SpecPolicy(d > 0 ? std::min(d, max_drafts()) : 0);
+        const auto t0 = std::chrono::steady_clock::now();
+        // the plain path's arithmetic: all but the last token as prompt chunks, the last one as a single step
+        if (prompt.size() > 1) run_mirrored(prompt.data(), int(prompt.size()) - 1, 0, nullptr);
+        uint32_t next = 0;
+        verify(&prompt.back(), 1, uint32_t(prompt.size() - 1), &next);
+        G().tok = next;
+        G().pos = uint32_t(prompt.size());
+        G().t1 = std::chrono::steady_clock::now();
+        G().prefill_us = uint64_t(std::chrono::duration<double, std::micro>(G().t1 - t0).count());
+        G().done = count == 0;
+    }
+    bool spec_advance() override {
+        if (G().done) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        const int room = std::min<int>(max_drafts() + 1, int(context_ - G().pos) - 1);
+        int L = room > 1 ? G().policy.next(room) : 0;
+        std::vector<uint32_t> blk{G().tok};
+        if (L > 0) {
+            const auto dr = drafter_->draft(G().tok, G().pos, L, dfl_embed(), dfl_head());
+            blk.insert(blk.end(), dr.begin(), dr.end());
+            L = int(dr.size());
+        }
+        std::vector<uint32_t> v(blk.size());
+        verify(blk.data(), int(blk.size()), G().pos, v.data());
+        const int k = glm_spec_kept(blk.data(), v.data(), L);
+        const int rows = glm_spec_append(G().out, blk.data(), k, G().count, eog_, ignore_eos_, G().done);
+        if (L > 0) {
+            commit(rows);
+            capture_feats(rows);
+            drafter_->inject(featbf_.as<bf16>(), rows, G().pos);
+        }
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (L > 0) G().policy.spec_done(k, L, secs); else G().policy.plain_done(secs);
+        if (tqllm::debug_on("draft")) std::fprintf(stderr, "glm5next draft pos %u drafted %d kept %d %.1f ms\n", G().pos, L, k, secs * 1e3);
+        ++G().steps; G().drafted += uint64_t(L); G().accepted += uint64_t(k);
+        G().tok = v[size_t(k)];
+        G().pos += uint32_t(k + 1);
+        if (G().pos + 1 >= context_) G().done = true;
+        return !G().done;
+    }
+    std::vector<uint32_t> spec_finish(uint64_t * stats) override {
+        if (tqllm::debug_on("accept"))
+            std::fprintf(stderr, "glm5next spec: steps %llu drafted %llu accepted %llu (%.2f tokens per step, %d spec steps)\n",
+                         (unsigned long long)G().steps, (unsigned long long)G().drafted, (unsigned long long)G().accepted,
+                         G().steps ? double(G().out.size()) / double(G().steps) : 0.0, G().policy.spec_steps());
+        if (stats) {
+            stats[0] = G().steps; stats[1] = G().drafted; stats[2] = G().accepted;
+            stats[3] = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - G().t1).count());
+            stats[4] = G().prefill_us;
+        }
+        auto out = std::move(G().out);
+        G() = Gen{};
+        return out;
+    }
+    const std::vector<uint32_t> & spec_tokens(int s) const override { return slot_.at(size_t(s)).gen.out; }
+    int slots() const override { return int(slot_.size()); }
+    void select_slot(int s) override {
+        if (s < 0 || s >= int(slot_.size())) throw std::runtime_error("glm5next: no slot " + std::to_string(s));
+        bind(s);
+    }
+    void spec_abort(int s) override { slot_.at(size_t(s)).gen = Gen{}; }
+    // --np N: one plain greedy step for every listed slot in one forward (one token each). Weights and routed experts are
+    // read once for all rows; the conv / recurrent state, the latent cache and the indexer run per row on its own slot.
+    // Every row is the arithmetic of that slot's single step, so N slots reply what N --np 1 requests would.
+    void spec_step(const int * ids, int n, bool * done) override {
+        if (n < 1 || n > chunk_) throw std::runtime_error("glm5next: a batched step of " + std::to_string(n) + " slots (at most " +
+                                                          std::to_string(chunk_) + ")");
+        // with the drafter: each slot drafts within an even share of the chunk_ verify rows (glm_spec_share), and its
+        // block is verified beside the others' in the same forward; the kept prefix, the rollback (commit_slot) and the
+        // drafter's features follow per slot exactly as in spec_advance
+        const int share = drafter_ ? glm_spec_share(chunk_, n) : 0;
+        std::vector<uint32_t> rt, rp;
+        std::vector<int> rs, off(static_cast<size_t>(n)), L(static_cast<size_t>(n), 0);
+        for (int i = 0; i < n; ++i) {
+            auto & g = slot_.at(size_t(ids[i])).gen;
+            if (g.done) throw std::runtime_error("glm5next: a batched step on a finished slot");
+            off[size_t(i)] = int(rt.size());
+            rt.push_back(g.tok); rp.push_back(g.pos); rs.push_back(ids[i]);
+            const int room = std::min<int>(share + 1, int(context_ - g.pos) - 1);
+            int Li = share > 0 && room > 1 ? std::min(g.policy.next(room), share) : 0;
+            if (Li > 0) {
+                drafter_->select_sequence(ids[i]);
+                const auto dr = drafter_->draft(g.tok, g.pos, Li, dfl_embed(), dfl_head());
+                Li = int(dr.size());
+                for (int j = 0; j < Li; ++j) { rt.push_back(dr[size_t(j)]); rp.push_back(g.pos + uint32_t(j) + 1); rs.push_back(ids[i]); }
+            }
+            L[size_t(i)] = Li;
+        }
+        const int total = int(rt.size());
+        std::vector<uint32_t> next(static_cast<size_t>(total));
+        forward_rows(rt.data(), rs.data(), rp.data(), total, next.data(), share == 0);
+        if (share > 0) capture_feats(total);
+        for (int i = 0; i < n; ++i) {
+            auto & g = slot_[size_t(ids[i])].gen;
+            const int o = off[size_t(i)], Li = L[size_t(i)];
+            const int k = glm_spec_kept(rt.data() + o, next.data() + o, Li);
+            const int rows = glm_spec_append(g.out, rt.data() + o, k, g.count, eog_, ignore_eos_, g.done);
+            if (share > 0) {
+                if (Li > 0) commit_slot(ids[i], rows, Li + 1);
+                drafter_->select_sequence(ids[i]);
+                drafter_->inject(featbf_.as<bf16>() + size_t(o) * drafter_->features(), rows, g.pos);
+                if (Li > 0) g.policy.spec_done(k, Li, -1.0);  // the step's time is the batch's: acceptance only
+            }
+            ++g.steps; g.drafted += uint64_t(Li); g.accepted += uint64_t(k);
+            g.tok = next[size_t(o + k)];
+            g.pos += uint32_t(k + 1);
+            if (g.pos + 1 >= context_) g.done = true;
+            done[i] = g.done;
+        }
+        if (drafter_) drafter_->select_sequence(cur_);
+    }
+    std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & prompt, uint32_t count, int d, uint64_t * stats) override {
+        spec_begin(prompt, count, d);
+        while (spec_advance()) {}
+        return spec_finish(stats);
+    }
+
 private:
+    struct Gen {
+        std::vector<uint32_t> out;
+        uint32_t count = 0, tok = 0, pos = 0;
+        bool done = true;
+        uint64_t steps = 0, drafted = 0, accepted = 0, prefill_us = 0;
+        std::chrono::steady_clock::time_point t1;
+        Inkling2SpecPolicy policy;
+    };
+    // per serving slot (--np): the recurrent / conv state, the latent rows, the indexer cache, the request, the decode graph
+    struct Slot {
+        std::vector<Buf> hist, state, idx_kg, idx_pool;  // per layer (empty where the layer has none)
+        std::unique_ptr<KvStore> lat;
+        Gen gen;
+        cudaGraphExec_t graph = nullptr;
+        bool warmed = false;
+        // a drafted block of this slot inside a batched step (spec_step): the pre-block conv history / state and the
+        // block's KDA inputs per recurrent layer, so commit_slot() rolls back as commit() does for the bound slot
+        std::vector<Buf> rb_hist0, rb_state0, rb_qkv, rb_conv, rb_g, rb_beta;
+    };
+    std::vector<Slot> slot_;
+    int cur_ = 0;
+    Gen & G() { return slot_[size_t(cur_)].gen; }
+    const Gen & G() const { return slot_[size_t(cur_)].gen; }
+    // the layers' state pointers (and the drafter's ring) follow slot s
+    void bind(int s) {
+        mirror(kOpBind, 0, s, 0);
+        auto & sl = slot_[size_t(s)];
+        for (size_t l = 0; l < L_.size(); ++l) {
+            auto & Y = L_[l];
+            Y.hist = sl.hist[l].as<float>(); Y.state = sl.state[l].as<float>();
+            Y.idx_kg = sl.idx_kg[l].as<__half>(); Y.idx_pool = sl.idx_pool[l].as<float>();
+        }
+        cur_ = s;
+        if (drafter_) drafter_->select_sequence(s);
+    }
+    bool ignore_eos_ = false;
+    std::vector<uint32_t> eog_;
+    // DFlash2 (-md): the drafter, its target layers' slots in the feature rows, and the feature rows of the last forward:
+    // feat_ FP32 [rows][layers * H] written per target layer, featbf_ the BF16 copy the drafter reads
+    std::unique_ptr<Dflash2Drafter> drafter_;
+    std::vector<int> feat_slot_;  // per layer: its column block in the feature rows, -1 if not a target layer
+    int feat_rows_ = 0;           // rows the last forward wrote (a prompt chunk, a block)
+    Buf feat_, featbf_, dfl_x32_, dfl_emb_;
+    float * h_dfl_emb_ = nullptr;
+    int max_drafts() const { return drafter_ ? std::min(drafter_->block(), chunk_) - 1 : 0; }
+
+    void open_drafter(const std::string & path) {
+        drafter_ = std::make_unique<Dflash2Drafter>(path, H_, vocab_, rms_eps_, stream_);
+        drafter_->set_sequences(int(slot_.size()));
+        drafter_->select_sequence(cur_);
+        feat_slot_.assign(L_.size(), -1);
+        const auto & tl = drafter_->target_layers();
+        for (size_t k = 0; k < tl.size(); ++k) {
+            if (tl[k] < 0 || tl[k] >= int(L_.size())) throw std::runtime_error("glm5next: drafter target layer outside the model");
+            feat_slot_[size_t(tl[k])] = int(k);
+        }
+        const size_t F = size_t(drafter_->features()), N = size_t(pchunk_), B = size_t(drafter_->block());
+        feat_ = Buf(N * F * sizeof(float)); featbf_ = Buf(N * F * sizeof(bf16));
+        dfl_x32_ = Buf(B * H_ * sizeof(float)); dfl_emb_ = Buf(B * H_ * sizeof(float));
+        ck(cudaHostAlloc(&h_dfl_emb_, B * H_ * sizeof(float), cudaHostAllocDefault));
+        std::fprintf(stderr, "glm5next: DFlash2 drafter %s (%.2f GB, block %d, %zu target layers)\n", path.c_str(),
+                     drafter_->device_bytes() / 1e9, drafter_->block(), tl.size());
+    }
+    // the feature rows of the last forward as BF16 (rows <= feat_rows_)
+    void capture_feats(int rows) {
+        if (rows > feat_rows_) throw std::runtime_error("glm5next: drafter features for more rows than the forward wrote");
+        tqllm_cuda::f32_to_bf16(feat_.as<float>(), featbf_.as<bf16>(), int64_t(rows) * drafter_->features(), stream_);
+    }
+    Dflash2Drafter::EmbedFn dfl_embed() {
+        return [this](const std::vector<uint32_t> & toks, bf16 * out, cudaStream_t s) {
+            const auto & et = tensor("token_embd.weight");
+            uint64_t el = 0, by = 0;
+            gguf_block_layout(et.type, el, by);
+            ck(cudaStreamSynchronize(s));  // h_dfl_emb_ is reused
+            for (size_t t = 0; t < toks.size(); ++t)
+                dequantize_host(et.type, bytes("token_embd.weight").data + size_t(toks[t]) * (uint64_t(H_) / el * by),
+                                h_dfl_emb_ + t * H_, H_);
+            ck(cudaMemcpyAsync(dfl_emb_.p, h_dfl_emb_, toks.size() * H_ * sizeof(float), cudaMemcpyHostToDevice, s));
+            tqllm_cuda::f32_to_bf16(dfl_emb_.as<float>(), out, int64_t(toks.size()) * H_, s);
+        };
+    }
+    // the target's LM head on the drafter's normed rows, at most chunk_ rows per matvec (the head has no prompt GEMM)
+    Dflash2Drafter::HeadFn dfl_head() {
+        return [this](const bf16 * x, int n, float * logits, cudaStream_t s) {
+            tqllm_cuda::common::bf16_to_f32(x, dfl_x32_.as<float>(), n * H_, s);
+            for (int r = 0; r < n; r += chunk_)
+                mv(out_, dfl_x32_.as<float>() + size_t(r) * H_, logits + size_t(r) * vocab_, std::min(chunk_, n - r));
+        };
+    }
+
+    // tensor parallel over W_ boxes (rank R_): this rank's heads and ff share; the attention and FFN outputs are summed
+    // over the ranks (NCCL). Rank 0 serves; every call that changes the model's state goes to the other ranks first over
+    // the host control channel (op, n, a, b, payload), and they make the same call (follow()).
+    std::unique_ptr<TpComm> tp_;
+    int R_ = 0, W_ = 1;
+    bool mirroring_ = false;  // inside a mirrored call: the calls it makes are not sent again
+    enum Op : int32_t { kOpStop = -1, kOpRun = 1, kOpVerify = 2, kOpCommit = 3, kOpBind = 4, kOpRows = 5, kOpCommitSlot = 6 };
+    void reduce(float * x, size_t n) { if (tp_) tp_->all_reduce_sum(x, n, stream_); }
+    void mirror(Op op, int n, int a, int b, const uint32_t * toks = nullptr, const uint32_t * extra = nullptr, int nextra = 0) {
+        if (!tp_ || R_ != 0 || mirroring_) return;
+        const int32_t h[5] = {int32_t(op), n, a, b, nextra};
+        tp_->ctl_send(h, sizeof h);
+        if (n > 0 && toks) tp_->ctl_send(toks, size_t(n) * 4);
+        if (nextra > 0) tp_->ctl_send(extra, size_t(nextra) * 4);
+    }
+    struct Mirroring {  // the nested calls of a mirrored one stay local
+        bool & f; bool was;
+        explicit Mirroring(bool & x) : f(x), was(x) { f = true; }
+        ~Mirroring() { f = was; }
+    };
+    void run_mirrored(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next) {
+        mirror(kOpRun, n, int(pos), 0, tokens);
+        Mirroring m(mirroring_);
+        run(tokens, n, pos, next);
+    }
+public:
+    void follow() override {
+        if (!tp_ || R_ == 0) throw std::runtime_error("glm5next: follow() is for tensor-parallel ranks > 0");
+        std::vector<uint32_t> toks, extra;
+        for (;;) {
+            int32_t h[5] = {};
+            tp_->ctl_recv(h, sizeof h);
+            const int n = h[1];
+            toks.resize(size_t(std::max(0, n))); extra.resize(size_t(std::max(0, h[4])));
+            if (h[0] == kOpRun || h[0] == kOpVerify || h[0] == kOpRows) if (n > 0) tp_->ctl_recv(toks.data(), size_t(n) * 4);
+            if (h[4] > 0) tp_->ctl_recv(extra.data(), extra.size() * 4);
+            switch (h[0]) {
+            case kOpStop: return;
+            case kOpRun: run(toks.data(), n, uint32_t(h[2]), nullptr); break;
+            case kOpVerify: verify(toks.data(), n, uint32_t(h[2]), nullptr); break;
+            case kOpCommit: commit(h[2]); break;
+            case kOpBind: bind(h[2]); break;
+            case kOpCommitSlot: commit_slot(h[2], h[3], n); break;
+            case kOpRows: {
+                std::vector<int> ids(extra.begin() + n, extra.begin() + 2 * n);
+                std::vector<uint32_t> next(static_cast<size_t>(n));
+                forward_rows(toks.data(), ids.data(), extra.data(), n, next.data());
+                break;
+            }
+            default: throw std::runtime_error("glm5next: unknown op from rank 0");
+            }
+        }
+    }
+    void stop_followers() override {
+        if (!tp_ || R_ != 0 || stopped_) return;
+        stopped_ = true;
+        mirror(kOpStop, 0, 0, 0);
+    }
+private:
+    bool stopped_ = false;
+    size_t draft_bytes_ = 0;  // the drafter's device bytes, about (the prompt chunk is chosen before it loads)
+    int mvcols_ = 1;          // the widest matvec a loaded format runs (BF16 scratch rows of a non-GEMM matvec)
+    static size_t mem_available() {
+        std::FILE * f = std::fopen("/proc/meminfo", "r");
+        if (!f) return 0;
+        char key[64]; unsigned long long kb = 0; size_t out = 0;
+        while (std::fscanf(f, "%63s %llu kB", key, &kb) == 2)
+            if (std::string(key) == "MemAvailable:") { out = size_t(kb) << 10; break; }
+        std::fclose(f);
+        return out;
+    }
+    // device bytes per prompt-chunk row of the buffers alloc() sizes by the chunk (the same expressions)
+    size_t chunk_row_bytes() const {
+        const size_t d = size_t(heads_) * kda_dim_, H = size_t(H_), tk = size_t(topk_), ef = size_t(expert_ff_);
+        const size_t wide = std::max({d, size_t(ff_), size_t(sh_ff_)});
+        size_t f = 12 * H + 2 * H + 64 + 4 + 16 + 3 * d + 3 * d + d + 1024 + size_t(heads_) + 2 * wide + d + size_t(q_lora_) +
+                   size_t(heads_) * dk_ + 2 * size_t(heads_) * kv_lora_ + size_t(heads_) * dv_ + size_t(experts_) + tk + H + max_split_ +
+                   size_t(kv_lora_) + 4 * H /* pinned embeddings */ + size_t(experts_) /* expert groups */;
+        size_t h = 4 * H + std::max({4 * H, d, size_t(ff_), size_t(q_lora_), size_t(heads_) * dv_, tk * ef}) + 2 * tk * ef +
+                   tk * std::max({ef, size_t(ff_), size_t(sh_ff_)}) + tk * H;
+        size_t b = 4 * f + 2 * h + 8 * tk + 2 * (H + tk * ef) /* MMQ q8_1 activations */;
+        if (dsa_) b += 4 * (2 * size_t(idx_dim_) + size_t(idx_heads_) * idx_dim_ + idx_heads_ + size_t(index_topk_ + kpool_) + 1);
+        if (draft_bytes_) b += 6 * 5 * H;  // the drafter's feature rows (FP32 + BF16, up to 5 target layers)
+        return b;
+    }
+
     GgufFile meta_;
     std::string a_;
     cudaStream_t stream_ = nullptr;
@@ -224,6 +559,7 @@ private:
     // GEMM, the routed experts as grouped int8 GEMMs (MMQ), the head on the chunk's last row only; pchunk_ == chunk_
     // when the experts have no grouped GEMM (bank mode, a format without MMQ)
     int pchunk_ = 512;
+    size_t pchunk_fp16_ = 0;
     Buf wdq_, moe_counts_, moe_groups_, mq_x_, mq_a_, mq_tiles_;
     cublasHandle_t cublas_ = nullptr;
     // the verify block being recorded: rows saved so far across its chunks (a single step records nothing)
@@ -235,8 +571,8 @@ private:
     Buf d_pos_, lat_stage_;
     int * h_pos_ = nullptr;
     float * h_embed_ = nullptr;
-    cudaGraphExec_t graph_ = nullptr;
-    bool use_graph_ = true, warmed_ = false;
+    bool use_graph_ = true;
+    Buf d_rows_pos_;  // --np batched step: each row's position
     std::vector<std::unique_ptr<MappedGguf>> maps_;
     std::map<std::string, const MappedGguf *> map_of_;
     std::vector<Buf> owned_;
@@ -246,11 +582,10 @@ private:
     // paged policies of the same store are what put the oldest rows in host RAM on the 3090.
     std::unique_ptr<KvMemory> kvmem_;
     std::unique_ptr<KvPool> lat_pool_;
-    std::unique_ptr<KvStore> lat_store_;
     M out_;
     const float * out_norm_ = nullptr;
     // activations / scratch
-    Buf S_, S2_, x_, xn_, xh_, mix_, post_, comb_, fo_, bfa_, bfb_, scratch_h_, proj_, cv_, g1_, fa_, beta_, o_, og_, g2_,
+    Buf S_, S2_, x_, xn_, xh_, mix_, post_, comb_, fo_, bfa_, scratch_h_, proj_, cv_, g1_, fa_, beta_, o_, og_, g2_,
         qr_, q_, qabs_, kvh_, att_, logits_, d_arg_, d_ids_, d_w_, ye_g_, ye_u_, act_, yd_, sh_, embed_;
     int max_rows_ = 0, fdim_ = 0, gdim_ = 0;
     size_t max_split_ = 0;
@@ -284,6 +619,7 @@ private:
     static constexpr int kPfHistory = 3;  // tokens of routing to re-prefetch after a bank eviction
     std::vector<std::vector<uint8_t>> seen_;  // per MoE layer: the experts its routing reached this prompt
     Buf d_slots_;
+    Buf slot_iota_, dedup_gu_, dedup_dn_;  // verify blocks: slot of expert e = e (the whole stack), the dedup maps
     static constexpr int kSmallRows = 512;
     static int splits(int cols) { return std::max(1, std::min(64, cols / 512)); }
 
@@ -315,11 +651,16 @@ private:
         gate_lb_ = float(num("kda.gate_lower_bound")); w_scale_ = float(meta_.num(a_ + "expert_weights_scale", 0));
         w_norm_ = meta_.num(a_ + "expert_weights_norm", 0) != 0;
         eos_ = uint32_t(meta_.num("tokenizer.ggml.eos_token_id", 0));
+        eog_ = {eos_};
+        for (const char * k : {"tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"})
+            if (meta_.kv.count(k)) eog_.push_back(uint32_t(meta_.num(k)));
         if (int(num("hyper_connection.count")) != 4) throw std::runtime_error("glm5next: mHC with hc != 4");
         if (meta_.num(a_ + "expert_gating_func", 2) != 2) throw std::runtime_error("glm5next: only sigmoid MoE gating");
         if (meta_.num(a_ + "rope.dimension_count", 0) != 0) throw std::runtime_error("glm5next: only the nope-only MLA");
         if (meta_.tensors.count("blk.0.attn_q.weight") && heads_ * kda_dim_ != int(meta_.tensors.at("blk.0.attn_q.weight").ne[1]))
             throw std::runtime_error("glm5next: KDA heads x head_dim differs from attn_q");
+        if (heads_ % W_) throw std::runtime_error("glm5next: " + std::to_string(heads_) + " heads do not split over " + std::to_string(W_) + " ranks");
+        heads_ /= W_;  // from here on: this rank's KDA / MLA heads
         for (const auto & [n, t] : meta_.tensors) dsa_ = dsa_ || (idx_dim_ > 0 && n.find(".indexer.attn_k.weight") != std::string::npos);
         if (context_ > uint32_t(index_topk_)) {
             if (!dsa_) throw std::runtime_error("glm5next: context " + std::to_string(context_) + " > indexer top_k " +
@@ -380,66 +721,110 @@ private:
     }
     // several matrices with the same input, stacked by rows into one (same GGUF type and columns): one launch, the input
     // read once; per output row the same arithmetic as the separate matrices
-    M mat_rows(const std::vector<std::string> & names) {
+    // Tensor parallel (--tp-world 2): each rank loads its share of the same GGUF. kWhole: every rank the whole tensor;
+    // kRows: rows [R / W, (R + 1) / W) of each matrix (of each expert in a stack); kCols: that column range, on the type's
+    // block boundaries (every quantised row slices into whole blocks)
+    enum Part { kWhole = 0, kRows = 1, kCols = 2 };
+    int part_rows(const std::string & n, Part p) const { const int r = int(tensor(n).ne[1]); return p == kRows ? r / W_ : r; }
+    int part_cols(const std::string & n, Part p) const { const int c = int(tensor(n).ne[0]); return p == kCols ? c / W_ : c; }
+    std::vector<char> raw_of(const std::string & n, Part p) const {
+        const auto & t = tensor(n);
+        const auto b = bytes(n);
+        if (p == kWhole || W_ == 1) return std::vector<char>(b.data, b.data + b.size);
+        const int64_t cols = int64_t(t.ne[0]), rows = int64_t(t.ne[1]), parts = t.ne.size() > 2 ? int64_t(t.ne[2]) : 1;
+        const size_t row_bytes = b.size / size_t(rows * parts);
+        const int nr = part_rows(n, p), r0 = p == kRows ? R_ * nr : 0, nc = part_cols(n, p), c0e = p == kCols ? R_ * nc : 0;
+        uint64_t el = 0, by = 0;
+        if (!gguf_block_layout(t.type, el, by) || !el || c0e % int(el) || nc % int(el) || int64_t(nr) * W_ != (p == kRows ? rows : nr * W_))
+            throw std::runtime_error("glm5next: " + n + " does not split over " + std::to_string(W_) + " ranks");
+        (void) cols;
+        const size_t c0 = size_t(c0e) / el * by, cb = size_t(nc) / el * by;
+        std::vector<char> out(size_t(parts) * nr * cb);
+        char * o = out.data();
+        for (int64_t q = 0; q < parts; ++q)
+            for (int r = 0; r < nr; ++r, o += cb) std::memcpy(o, b.data + (size_t(q * rows + r0 + r) * row_bytes + c0), cb);
+        return out;
+    }
+    std::vector<float> f32_of(const std::string & n, Part p) const {
+        auto v = host_f32(n);
+        if (p == kWhole || W_ == 1) return v;
+        const int cols = int(tensor(n).ne[0]), nr = part_rows(n, p), nc = part_cols(n, p);
+        const int r0 = p == kRows ? R_ * nr : 0, c0 = p == kCols ? R_ * nc : 0;
+        std::vector<float> out(size_t(nr) * nc);
+        for (int r = 0; r < nr; ++r) std::memcpy(out.data() + size_t(r) * nc, v.data() + size_t(r0 + r) * cols + c0, size_t(nc) * 4);
+        return out;
+    }
+    // a contiguous 1 / W share of a vector or a per-head stack (dt bias, A, conv taps, the MLA head matrices)
+    std::vector<float> share(std::vector<float> v) const {
+        if (W_ == 1) return v;
+        const size_t q = v.size() / size_t(W_);
+        return std::vector<float>(v.begin() + long(q * size_t(R_)), v.begin() + long(q * size_t(R_ + 1)));
+    }
+    const float * vec_share(const std::string & n) {
+        const auto v = share(host_f32(n));
+        return static_cast<const float *>(put(v.data(), v.size() * 4));
+    }
+    M mat_rows(const std::vector<std::string> & names, const std::vector<Part> & parts = {}) {
         const auto & t0 = tensor(names[0]);
+        auto part = [&](size_t i) { return i < parts.size() ? parts[i] : kWhole; };
         M r;
         r.cols = int(t0.ne[0]);
         bool same_type = true;
-        for (const auto & n : names) {
+        for (size_t i = 0; i < names.size(); ++i) {
+            const auto & n = names[i];
             const auto & t = tensor(n);
-            if (t.ne.size() != 2 || int(t.ne[0]) != r.cols) throw std::runtime_error("glm5next: cannot stack " + n);
+            if (t.ne.size() != 2 || int(t.ne[0]) != r.cols || part(i) == kCols) throw std::runtime_error("glm5next: cannot stack " + n);
             same_type = same_type && t.type == t0.type;
-            r.rows += int(t.ne[1]);
+            r.rows += part_rows(n, part(i));
         }
         // FP32 rows take any mix of source types; a weight format needs one type
         if (r.rows > kSmallRows && !same_type) throw std::runtime_error("glm5next: stacked matrices of different types: " + names[0]);
         const WeightFormat * wf = r.rows <= kSmallRows ? nullptr : weight_format(t0.type);
         if (wf) {
             std::vector<char> raw;
-            for (const auto & n : names) { const auto b = bytes(n); raw.insert(raw.end(), b.data, b.data + b.size); }
+            for (size_t i = 0; i < names.size(); ++i) { const auto b = raw_of(names[i], part(i)); raw.insert(raw.end(), b.begin(), b.end()); }
             r.m = wf->load(raw, r.rows, r.cols, [this](const void * h, size_t s) { return put(h, s); }, stream_);
             if (!r.m.fmt || r.m.fmt->basis() != Basis::Plain) throw std::runtime_error("glm5next: stacked " + names[0] + " format");
             chunk_ = std::min(chunk_, r.m.fmt->max_matvec_cols());
+            mvcols_ = std::max(mvcols_, r.m.fmt->max_matvec_cols());
         } else {
             std::vector<float> v;
-            for (const auto & n : names) { const auto x = host_f32(n); v.insert(v.end(), x.begin(), x.end()); }
+            for (size_t i = 0; i < names.size(); ++i) { const auto x = f32_of(names[i], part(i)); v.insert(v.end(), x.begin(), x.end()); }
             r.f32 = static_cast<const float *>(put(v.data(), v.size() * 4));
             if (r.rows <= kSmallRows) max_split_ = std::max(max_split_, size_t(r.rows) * splits(r.cols));
         }
         max_rows_ = std::max(max_rows_, r.rows);
         return r;
     }
-    M mat(const std::string & n) {
+    M mat(const std::string & n, Part p = kWhole) {
         const auto & t = tensor(n);
         if (t.ne.size() != 2) throw std::runtime_error("glm5next: " + n + " is not a matrix");
         M r;
-        r.cols = int(t.ne[0]); r.rows = int(t.ne[1]);
+        r.cols = part_cols(n, p); r.rows = part_rows(n, p);
         // few rows (mHC mixes 24, KDA gates 64 / 128, MLA latent 512): FP32 rows and a split-K kernel; the format kernels
         // give such a matrix only a handful of blocks
         const WeightFormat * wf = r.rows <= kSmallRows ? nullptr : weight_format(t.type);
         if (wf) {
-            const auto b = bytes(n);
-            const std::vector<char> raw(b.data, b.data + b.size);
+            const auto raw = raw_of(n, p);
             r.m = wf->load(raw, r.rows, r.cols, [this](const void * h, size_t s) { return put(h, s); }, stream_);
             if (!r.m.fmt || r.m.fmt->basis() != Basis::Plain)
                 throw std::runtime_error("glm5next: " + n + " loads into a rotated or engine-handled format");
         } else {
-            const auto v = host_f32(n);
+            const auto v = f32_of(n, p);
             r.f32 = static_cast<const float *>(put(v.data(), v.size() * 4));
             if (r.rows <= kSmallRows) max_split_ = std::max(max_split_, size_t(r.rows) * splits(r.cols));
         }
         max_rows_ = std::max(max_rows_, r.rows);
-        if (r.m.fmt) chunk_ = std::min(chunk_, r.m.fmt->max_matvec_cols());
+        if (r.m.fmt) chunk_ = std::min(chunk_, r.m.fmt->max_matvec_cols()), mvcols_ = std::max(mvcols_, r.m.fmt->max_matvec_cols());
         return r;
     }
-    Mat experts(const std::string & n) {
+    Mat experts(const std::string & n, Part p = kWhole) {
         const auto & t = tensor(n);
         if (t.ne.size() != 3 || int(t.ne[2]) != experts_) throw std::runtime_error("glm5next: " + n + " is not an expert stack");
         const WeightFormat * wf = weight_format(t.type);
         if (!wf) throw std::runtime_error("glm5next: no weight format for expert type " + std::to_string(t.type));
-        const auto b = bytes(n);
-        const std::vector<char> raw(b.data, b.data + b.size);
-        Mat m = wf->load(raw, int(t.ne[1] * t.ne[2]), int(t.ne[0]), [this](const void * h, size_t s) { return put(h, s); }, stream_);
+        const auto raw = raw_of(n, p);
+        Mat m = wf->load(raw, part_rows(n, p) * experts_, part_cols(n, p), [this](const void * h, size_t s) { return put(h, s); }, stream_);
         if (!m.fmt || !m.fmt->has_expert_matvec() || m.fmt->basis() != Basis::Plain)
             throw std::runtime_error("glm5next: " + n + " has no grouped-expert kernel");
         chunk_ = std::min(chunk_, m.fmt->max_matvec_cols());
@@ -548,7 +933,7 @@ private:
     }
     // per-head matrices of the latent MLA ([heads][rows][cols] FP16 on the device)
     const __half * heads_f16(const std::string & n) {
-        const auto v = host_f32(n);
+        const auto v = share(host_f32(n));  // [heads][rows][cols]: this rank's heads
         std::vector<__half> h(v.size());
         for (size_t i = 0; i < v.size(); ++i) h[i] = __float2half(v[i]);
         return static_cast<const __half *>(put(h.data(), h.size() * sizeof(__half)));
@@ -569,21 +954,23 @@ private:
                 Y.hc_fn[k] = mat(h + "_fn.weight"); Y.hc_base[k] = vec(h + "_base.weight"); Y.hc_scale[k] = vec(h + "_scale.weight");
             }
             if (Y.recurrent) {
-                Y.wqkv = mat_rows({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"});
-                Y.fgb = mat_rows({p + "ssm_f_a.weight", p + "ssm_g_a.weight", p + "ssm_beta.weight"});
-                Y.f_b = mat(p + "ssm_f_b.weight"); Y.g_b = mat(p + "ssm_g_b.weight");
+                // tensor parallel: this rank's KDA heads (q / k / v, f_b / g_b and beta rows, conv taps, dt bias, A), the low-rank
+                // f_a / g_a whole; the output projection's matching columns, summed over the ranks after it
+                Y.wqkv = mat_rows({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"}, {kRows, kRows, kRows});
+                Y.fgb = mat_rows({p + "ssm_f_a.weight", p + "ssm_g_a.weight", p + "ssm_beta.weight"}, {kWhole, kWhole, kRows});
+                Y.f_b = mat(p + "ssm_f_b.weight", kRows); Y.g_b = mat(p + "ssm_g_b.weight", kRows);
                 fdim_ = int(tensor(p + "ssm_f_a.weight").ne[1]); gdim_ = int(tensor(p + "ssm_g_a.weight").ne[1]);
                 std::vector<float> cw;
                 for (const char * c : {"ssm_conv1d_q.weight", "ssm_conv1d_k.weight", "ssm_conv1d_v.weight"}) {
-                    const auto v = host_f32(p + c);
+                    const auto v = share(host_f32(p + c));
                     if (v.size() != size_t(heads_) * kda_dim_ * conv_) throw std::runtime_error("glm5next: conv shape " + p + c);
                     cw.insert(cw.end(), v.begin(), v.end());
                 }
                 Y.conv = static_cast<const float *>(put(cw.data(), cw.size() * 4));
-                Y.dt_bias = vec(p + "ssm_dt.bias"); Y.A = vec(p + "ssm_a"); Y.o_norm = vec(p + "ssm_norm.weight");
+                Y.dt_bias = vec_share(p + "ssm_dt.bias"); Y.A = vec_share(p + "ssm_a"); Y.o_norm = vec(p + "ssm_norm.weight");
             } else {
                 Y.q_a = mat(p + "attn_q_a.weight"); Y.q_a_norm = vec(p + "attn_q_a_norm.weight");
-                Y.q_b = mat(p + "attn_q_b.weight"); Y.kv_a = mat(p + "attn_kv_a_mqa.weight");
+                Y.q_b = mat(p + "attn_q_b.weight", kRows); Y.kv_a = mat(p + "attn_kv_a_mqa.weight");  // this rank's MLA heads
                 Y.kv_a_norm = vec(p + "attn_kv_a_norm.weight");
                 Y.kb = heads_f16(p + "attn_k_b.weight"); Y.vb = heads_f16(p + "attn_v_b.weight");
                 if (dsa_ && meta_.tensors.count(p + "indexer.attn_k.weight")) {
@@ -593,9 +980,9 @@ private:
                     Y.idx_ape = vec(p + "indexer_compressor_ape.weight");
                 }
             }
-            Y.wo = mat(p + "attn_output.weight");
+            Y.wo = mat(p + "attn_output.weight", kCols);
             if (int(l) < dense_lead_) {
-                Y.gate = mat(p + "ffn_gate.weight"); Y.up = mat(p + "ffn_up.weight"); Y.down = mat(p + "ffn_down.weight");
+                Y.gate = mat(p + "ffn_gate.weight", kRows); Y.up = mat(p + "ffn_up.weight", kRows); Y.down = mat(p + "ffn_down.weight", kCols);
             } else {
                 Y.router = mat(p + "ffn_gate_inp.weight"); Y.probs_bias = vec(p + "exp_probs_b.bias");
                 if (bank_mode_) {  // the experts come from the shared bank: only their loaded layout matters here
@@ -612,17 +999,18 @@ private:
                         bank_bytes_ += size_t(slots_) * part.size();  // the default budget of the fixed-slot path
                     }
                 } else {
-                    Y.e_gate = experts(p + "ffn_gate_exps.weight"); Y.e_up = experts(p + "ffn_up_exps.weight");
-                    Y.e_down = experts(p + "ffn_down_exps.weight");
+                    // tensor parallel: half of every expert's ff (gate / up rows, down columns), as the shared experts
+                    Y.e_gate = experts(p + "ffn_gate_exps.weight", kRows); Y.e_up = experts(p + "ffn_up_exps.weight", kRows);
+                    Y.e_down = experts(p + "ffn_down_exps.weight", kCols);
                 }
-                Y.sh_gate = mat(p + "ffn_gate_shexp.weight"); Y.sh_up = mat(p + "ffn_up_shexp.weight");
-                Y.sh_down = mat(p + "ffn_down_shexp.weight");
+                Y.sh_gate = mat(p + "ffn_gate_shexp.weight", kRows); Y.sh_up = mat(p + "ffn_up_shexp.weight", kRows);
+                Y.sh_down = mat(p + "ffn_down_shexp.weight", kCols);
             }
             std::fprintf(stderr, "\rglm5next: loaded layer %zu / %zu", l + 1, L_.size());
         }
         if (bank_mode_) open_bank();
         out_norm_ = vec("output_norm.weight");
-        out_ = mat("output.weight");
+        if (R_ == 0) out_ = mat("output.weight");  // the head (and the drafter) live on rank 0
         std::fprintf(stderr, "\n");
     }
 
@@ -634,7 +1022,29 @@ private:
         return true;
     }
     void alloc() {
-        if (!experts_have_mmq()) pchunk_ = chunk_;
+        if (experts_have_mmq()) {  // prompt chunk from the memory left after the weights: larger passes re-read the experts less
+            int dev = 0, integrated = 0;
+            ck(cudaGetDevice(&dev));
+            ck(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
+            size_t free = 0, total = 0;
+            ck(cudaMemGetInfo(&free, &total));
+            if (integrated) free = std::max(free, mem_available());  // a GB10's page cache is reclaimable
+            size_t fixed = draft_bytes_;
+            for (const auto & Y : L_) {  // the slots' recurrent state and latent / indexer caches, the FP16 GEMM image
+                if (Y.recurrent) fixed += slot_.size() * (size_t(heads_) * kda_dim_ * kda_dim_ + size_t(9) * heads_ * kda_dim_) * 4;
+                else fixed += slot_.size() * size_t(context_) * (size_t(kv_lora_) * 2 + size_t(idx_dim_) * 4);
+                for (const M * w : {&Y.wqkv, &Y.wo, &Y.q_b, &Y.gate, &Y.up, &Y.down})
+                    if (w->rows && !w->f32) pchunk_fp16_ = std::max(pchunk_fp16_, size_t(w->rows) * w->cols * 2);
+            }
+            fixed += pchunk_fp16_;
+            pchunk_ = glm_prompt_chunk(free, fixed, chunk_row_bytes(), integrated ? size_t(4) << 30 : size_t(1) << 30);
+            if (tp_) {  // every rank runs the same chunks (the all-reduces pair up): the smallest any rank can hold
+                std::vector<int32_t> all(static_cast<size_t>(W_));
+                const int32_t mine = pchunk_;
+                tp_->ctl_all_gather(&mine, all.data(), sizeof mine);
+                for (int32_t c : all) pchunk_ = std::min(pchunk_, int(c));
+            }
+        } else pchunk_ = chunk_;
         pchunk_ = std::max(pchunk_, chunk_);
         const int d = heads_ * kda_dim_, N = pchunk_;
         auto f = [](size_t n) { return Buf(n * sizeof(float)); };
@@ -658,7 +1068,8 @@ private:
         xh_ = Buf(size_t(N) * 4 * H_ * sizeof(__half)); mix_ = f(size_t(N) * 64); post_ = f(size_t(N) * 4);
         comb_ = f(size_t(N) * 16); fo_ = f(size_t(N) * H_);
         const int widest = std::max({max_rows_, topk_ * std::max(expert_ff_, H_), 4 * H_, d, ff_});
-        bfa_ = Buf(size_t(N) * widest * sizeof(bf16)); bfb_ = Buf(size_t(N) * widest * sizeof(bf16));
+        // the BF16 outputs of a matvec (a prompt chunk wider than the matvec runs the FP16 GEMM, which writes FP32 itself)
+        bfa_ = Buf(size_t(std::min(N, std::max(mvcols_, chunk_))) * widest * sizeof(bf16));
         scratch_h_ = Buf(size_t(N) * std::max({4 * H_, d, ff_, q_lora_, heads_ * dv_, topk_ * expert_ff_}) * sizeof(__half));
         proj_ = f(size_t(N) * 3 * d); cv_ = f(size_t(N) * 3 * d); g1_ = f(size_t(N) * d); fa_ = f(size_t(N) * 1024);
         beta_ = f(size_t(N) * heads_); o_ = f(size_t(N) * std::max({d, ff_, sh_ff_})); og_ = f(size_t(N) * std::max({d, ff_, sh_ff_})); g2_ = f(size_t(N) * d);
@@ -667,6 +1078,14 @@ private:
         logits_ = f(std::max(size_t(chunk_) * vocab_, size_t(N) * experts_)); d_arg_ = Buf(size_t(N) * sizeof(int));
         d_ids_ = Buf(size_t(N) * topk_ * sizeof(int)); d_w_ = f(size_t(N) * topk_);
         d_slots_ = Buf(size_t(N) * topk_ * sizeof(int));  // the bank's slot ids of one chunk's assignments
+        if (!bank_mode_) {
+            std::vector<int> iota(static_cast<size_t>(experts_));
+            for (int e = 0; e < experts_; ++e) iota[size_t(e)] = e;
+            slot_iota_ = Buf(iota.size() * sizeof(int));
+            ck(cudaMemcpy(slot_iota_.p, iota.data(), iota.size() * sizeof(int), cudaMemcpyHostToDevice));
+            const size_t maps = size_t(chunk_) * topk_ * tqllm_cuda::kDedupStride * sizeof(int);
+            dedup_gu_ = Buf(maps); dedup_dn_ = Buf(maps);
+        }
         ye_g_ = Buf(size_t(N) * topk_ * expert_ff_ * sizeof(bf16)); ye_u_ = Buf(size_t(N) * topk_ * expert_ff_ * sizeof(bf16));
         act_ = Buf(size_t(N) * topk_ * std::max(expert_ff_, std::max(ff_, sh_ff_)) * sizeof(__half));
         yd_ = Buf(size_t(N) * topk_ * H_ * sizeof(bf16)); sh_ = f(size_t(N) * H_);
@@ -677,16 +1096,23 @@ private:
         int nlat = 0;
         for (auto & Y : L_) if (!Y.recurrent) Y.lat = nlat++;
         kvmem_ = make_cuda_kv_memory(stream_);
-        lat_pool_ = std::make_unique<KvPool>(*kvmem_, KvGeometry{nlat, size_t(kv_lora_) * sizeof(__half), 0, int64_t(context_)}, 1, 0);
-        lat_store_ = kv_store_policy("flat")->make(*lat_pool_, int64_t(context_));
-        if (!lat_store_->reserve(int64_t(context_))) throw std::runtime_error("glm5next: the latent cache does not fit");
+        const int ns = int(slot_.size());
+        lat_pool_ = std::make_unique<KvPool>(*kvmem_, KvGeometry{nlat, size_t(kv_lora_) * sizeof(__half), 0, int64_t(context_)}, ns, 0);
+        for (auto & sl : slot_) {
+            sl.lat = kv_store_policy("flat")->make(*lat_pool_, int64_t(context_));
+            if (!sl.lat->reserve(int64_t(context_))) throw std::runtime_error("glm5next: the latent cache does not fit");
+            sl.hist.resize(L_.size()); sl.state.resize(L_.size()); sl.idx_kg.resize(L_.size()); sl.idx_pool.resize(L_.size());
+        }
+        d_rows_pos_ = Buf(size_t(std::max(ns, chunk_)) * sizeof(int));
         if (dsa_) {
             const int D = idx_dim_, pools = int(context_) / kpool_ + 1;
             for (auto & Y : L_)
-                if (!Y.recurrent && Y.idx_k.rows) {
-                    Y.idx_kg = Buf(size_t(dsa_ring()) * 2 * D * sizeof(__half));
-                    Y.idx_pool = f(size_t(pools) * D);
-                }
+                if (!Y.recurrent && Y.idx_k.rows)
+                    for (auto & sl : slot_) {
+                        const size_t l = size_t(&Y - L_.data());
+                        sl.idx_kg[l] = Buf(size_t(dsa_ring()) * 2 * D * sizeof(__half));
+                        sl.idx_pool[l] = f(size_t(pools) * D);
+                    }
             dsa_k_ = f(size_t(N) * D); dsa_g_ = f(size_t(N) * D);
             dsa_q_ = f(size_t(N) * idx_heads_ * D); dsa_w_ = f(size_t(N) * idx_heads_);
             const int stride = index_topk_ + kpool_ - 1;
@@ -695,19 +1121,24 @@ private:
             dsa_scr_ = Buf(dsa_scr_bytes_);
         }
         for (auto & Y : L_) {
-            if (Y.recurrent) {
-                Y.hist = f(size_t(3) * (conv_ - 1) * d);
-                Y.state = f(size_t(heads_) * kda_dim_ * kda_dim_);
-            }
+            if (Y.recurrent)
+                for (auto & sl : slot_) {
+                    const size_t l = size_t(&Y - L_.data());
+                    sl.hist[l] = f(size_t(3) * (conv_ - 1) * d);
+                    sl.state[l] = f(size_t(heads_) * kda_dim_ * kda_dim_);
+                }
         }
-        reset();
+        {
+            Mirroring m(mirroring_);  // every rank does this itself at load
+            for (int sidx = int(slot_.size()) - 1; sidx >= 0; --sidx) { bind(sidx); reset(); }
+        }
     }
     void reset() {
         const int d = heads_ * kda_dim_;
         for (auto & Y : L_) if (Y.recurrent) {
             Y.saved = 0;
-            ck(cudaMemsetAsync(Y.hist.p, 0, size_t(3) * (conv_ - 1) * d * sizeof(float), stream_));
-            ck(cudaMemsetAsync(Y.state.p, 0, size_t(heads_) * kda_dim_ * kda_dim_ * sizeof(float), stream_));
+            ck(cudaMemsetAsync(Y.hist, 0, size_t(3) * (conv_ - 1) * d * sizeof(float), stream_));
+            ck(cudaMemsetAsync(Y.state, 0, size_t(heads_) * kda_dim_ * kda_dim_ * sizeof(float), stream_));
         }
         verified_ = 0;
         in_block_ = false;
@@ -729,6 +1160,13 @@ private:
 
     // y[n][rows] = W x[n] (x FP32 [n][cols])
     void mv(const M & w, const float * x, float * y, int n) {
+        if (w.f32 && n > chunk_ && cublas_) {  // a prompt chunk: FP32 GEMM (the split-K kernel re-reads the matrix per 8 rows)
+            const float one = 1.f, zero = 0.f;
+            if (cublasSgemm(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, w.rows, n, w.cols, &one, w.f32, w.cols, x, w.cols, &zero, y, w.rows) !=
+                CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("glm5next: cuBLAS FP32 GEMM failed");
+            return;
+        }
         if (w.f32) {
             if (w.rows <= kSmallRows)
                 tqllm_cuda::common::mv_f32_splitk(w.f32, x, y, partial_.as<float>(), w.rows, w.cols, n, splits(w.cols), stream_);
@@ -803,8 +1241,8 @@ private:
             keep(Y.kconv, size_t(n) * 3 * d);
             keep(Y.kg, size_t(n) * d);
             keep(Y.kbeta, size_t(n) * heads_);
-            ck(cudaMemcpyAsync(Y.hist0.p, Y.hist.p, size_t(3) * (conv_ - 1) * d * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
-            ck(cudaMemcpyAsync(Y.state0.p, Y.state.p, size_t(heads_) * kda_dim_ * kda_dim_ * sizeof(float), cudaMemcpyDeviceToDevice,
+            ck(cudaMemcpyAsync(Y.hist0.p, Y.hist, size_t(3) * (conv_ - 1) * d * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+            ck(cudaMemcpyAsync(Y.state0.p, Y.state, size_t(heads_) * kda_dim_ * kda_dim_ * sizeof(float), cudaMemcpyDeviceToDevice,
                                stream_));
             Y.saved = 0;
         }
@@ -831,7 +1269,14 @@ private:
         mv(Y.wqkv, xn, pq, n);
         const bool rb = in_block_;
         float * cv = cv_.as<float>();  // same layout
-        tqllm_cuda::glm_kda_conv(pq, Y.hist.as<float>(), Y.conv, cv, d, conv_, stream_, n, 3 * d, d);
+        if (rows_slot_)  // batched slots: each slot's rows (one, or a drafted block) on its own conv history
+            for (int i = 0; i < n;) {
+                const int sl = rows_slot_[i], c = seg_len(i, n);
+                tqllm_cuda::glm_kda_conv(pq + size_t(i) * 3 * d, slot_[size_t(sl)].hist[size_t(l)].as<float>(), Y.conv,
+                                         cv + size_t(i) * 3 * d, d, conv_, stream_, c, 3 * d, d);
+                i += c;
+            }
+        else tqllm_cuda::glm_kda_conv(pq, Y.hist, Y.conv, cv, d, conv_, stream_, n, 3 * d, d);
         if (dump_) {
             const char * nm[3] = {"kda_q_conv", "kda_k_conv", "kda_v_conv"};
             for (int i = 0; i < 3; ++i) {
@@ -854,8 +1299,25 @@ private:
         if (rb) save_kda(Y, n);
         // the state updates in place, exactly as in a single step: the pre-block snapshot is in state0, and commit(k)
         // replays the first k tokens of the block into `state` from it
-        tqllm_cuda::glm_kda_recur(cv, cv + d, cv + 2 * d, g1_.as<float>(), beta_.as<float>(), Y.state.as<float>(), nullptr,
-                                  o_.as<float>(), heads_, kda_dim_, stream_, n, 3 * d);
+        if (rows_slot_)
+            for (int i = 0; i < n;) {
+                auto & S = slot_[size_t(rows_slot_[i])];
+                const int c = seg_len(i, n);
+                const float * cvi = cv + size_t(i) * 3 * d;
+                if (c > 1) {  // a drafted block: its inputs, for commit_slot
+                    const size_t L = size_t(l);
+                    ck(cudaMemcpyAsync(S.rb_qkv[L].p, pq + size_t(i) * 3 * d, size_t(c) * 3 * d * 4, cudaMemcpyDeviceToDevice, stream_));
+                    ck(cudaMemcpyAsync(S.rb_conv[L].p, cvi, size_t(c) * 3 * d * 4, cudaMemcpyDeviceToDevice, stream_));
+                    ck(cudaMemcpyAsync(S.rb_g[L].p, g1_.as<float>() + size_t(i) * d, size_t(c) * d * 4, cudaMemcpyDeviceToDevice, stream_));
+                    ck(cudaMemcpyAsync(S.rb_beta[L].p, beta_.as<float>() + size_t(i) * heads_, size_t(c) * heads_ * 4, cudaMemcpyDeviceToDevice,
+                                       stream_));
+                }
+                tqllm_cuda::glm_kda_recur(cvi, cvi + d, cvi + 2 * d, g1_.as<float>() + size_t(i) * d, beta_.as<float>() + size_t(i) * heads_,
+                                          S.state[size_t(l)].as<float>(), nullptr, o_.as<float>() + size_t(i) * d, heads_, kda_dim_, stream_, c, 3 * d);
+                i += c;
+            }
+        else tqllm_cuda::glm_kda_recur(cv, cv + d, cv + 2 * d, g1_.as<float>(), beta_.as<float>(), Y.state, nullptr,
+                                       o_.as<float>(), heads_, kda_dim_, stream_, n, 3 * d);
         dump("kda_scan_out", l, o_.as<float>(), size_t(n) * d);
         tqllm_cuda::common::gather_cols(fgb, fg, fdim_, gdim_, n, og_.as<float>(), stream_);     // g_a -> og_ scratch
         mv(Y.g_b, og_.as<float>(), g2_.as<float>(), n);
@@ -868,7 +1330,88 @@ private:
     }
 
     // one row per cached position of this MLA layer, from the shared latent cache
-    __half * latent(int l) const { return static_cast<__half *>(lat_store_->base(L_[size_t(l)].lat, true)); }
+    __half * latent(int l, int s) const { return static_cast<__half *>(slot_[size_t(s)].lat->base(L_[size_t(l)].lat, true)); }
+    __half * latent(int l) const { return latent(l, cur_); }
+    // batched slots (spec_step): per row its slot and position (null outside forward_rows); a slot's rows are contiguous
+    const int * rows_slot_ = nullptr;
+    const uint32_t * rows_pos_ = nullptr;
+    int seg_len(int i, int n) const {
+        int c = 1;
+        while (i + c < n && rows_slot_[i + c] == rows_slot_[i]) ++c;
+        return c;
+    }
+    // before a batched step with drafted blocks: each such slot's conv history and state (the replay's starting point)
+    void snapshot_slots(const int * ids, int n) {
+        const int d = heads_ * kda_dim_;
+        for (int i = 0; i < n;) {
+            int c = 1;
+            while (i + c < n && ids[i + c] == ids[i]) ++c;
+            if (c > 1) {
+                auto & S = slot_[size_t(ids[i])];
+                auto keep = [](Buf & b, size_t floats) { if (b.bytes < floats * sizeof(float)) b = Buf(floats * sizeof(float)); };
+                for (auto * v : {&S.rb_hist0, &S.rb_state0, &S.rb_qkv, &S.rb_conv, &S.rb_g, &S.rb_beta}) v->resize(L_.size());
+                for (size_t l = 0; l < L_.size(); ++l) {
+                    if (!L_[l].recurrent) continue;
+                    keep(S.rb_hist0[l], size_t(3) * (conv_ - 1) * d); keep(S.rb_state0[l], size_t(heads_) * kda_dim_ * kda_dim_);
+                    keep(S.rb_qkv[l], size_t(chunk_) * 3 * d); keep(S.rb_conv[l], size_t(chunk_) * 3 * d);
+                    keep(S.rb_g[l], size_t(chunk_) * d); keep(S.rb_beta[l], size_t(chunk_) * heads_);
+                    ck(cudaMemcpyAsync(S.rb_hist0[l].p, S.hist[l].p, size_t(3) * (conv_ - 1) * d * 4, cudaMemcpyDeviceToDevice, stream_));
+                    ck(cudaMemcpyAsync(S.rb_state0[l].p, S.state[l].p, size_t(heads_) * kda_dim_ * kda_dim_ * 4, cudaMemcpyDeviceToDevice, stream_));
+                }
+                keep(rb_out_, size_t(chunk_) * d);
+            }
+            i += c;
+        }
+    }
+    // keep the first k of the nver rows slot s verified in the last batched step (commit() for a slot that is not bound)
+    void commit_slot(int s, int k, int nver) {
+        if (k == nver) return;
+        if (k < 1 || k > nver) throw std::runtime_error("glm5next: commit_slot outside the block");
+        mirror(kOpCommitSlot, nver, s, k);
+        const int d = heads_ * kda_dim_;
+        auto & S = slot_[size_t(s)];
+        for (size_t l = 0; l < L_.size(); ++l) {
+            if (!L_[l].recurrent) continue;
+            tqllm_cuda::glm_kda_recur(S.rb_conv[l].as<float>(), S.rb_conv[l].as<float>() + d, S.rb_conv[l].as<float>() + 2 * d,
+                                      S.rb_g[l].as<float>(), S.rb_beta[l].as<float>(), S.rb_state0[l].as<float>(), S.state[l].as<float>(),
+                                      rb_out_.as<float>(), heads_, kda_dim_, stream_, k, 3 * d);
+            tqllm_cuda::glm_kda_hist_rollback(S.rb_hist0[l].as<float>(), S.rb_qkv[l].as<float>(), S.hist[l].as<float>(), d, conv_, k,
+                                              stream_, 3 * d, d);
+        }
+    }
+
+    // the sequence-bound part of an MLA layer, one row per slot: the latent row into its slot's cache, the indexer cache,
+    // the attention over that slot's positions (n = 1 calls, as each slot's own step)
+    void mla_rows(Layer & Y, int l, int n, float scale) {
+        const int D = idx_dim_, stride = index_topk_ + kpool_ - 1, R = kv_lora_;
+        bool sparse = false;
+        for (int i = 0; i < n; ++i) sparse = sparse || (Y.idx_k.rows && rows_pos_[i] + 1 > uint32_t(index_topk_));
+        if (sparse) {
+            mv(Y.idx_q, qr_.as<float>(), dsa_q_.as<float>(), n);
+            mv(Y.idx_w, xn_.as<float>(), dsa_w_.as<float>(), n);
+        }
+        for (int i = 0; i < n; ++i) {
+            auto & sl = slot_[size_t(rows_slot_[i])];
+            __half * cache = latent(l, rows_slot_[i]);
+            const int * dp = d_rows_pos_.as<int>() + i;
+            const size_t qa = size_t(i) * heads_ * R;
+            tqllm_cuda::glm_copy_rows_at(lat_stage_.as<float>() + size_t(i) * R, cache, R, 1, dp, stream_);
+            if (Y.idx_k.rows)
+                tqllm_cuda::glm_dsa_store(dsa_k_.as<float>() + size_t(i) * D, dsa_g_.as<float>() + size_t(i) * D, Y.idx_ln_w, Y.idx_ln_b,
+                                          sl.idx_kg[size_t(l)].as<__half>(), Y.idx_ape, sl.idx_pool[size_t(l)].as<float>(), idx_dim_, kpool_,
+                                          ln_eps_, 1, dp, 0, dsa_ring(), stream_);
+            if (Y.idx_k.rows && rows_pos_[i] + 1 > uint32_t(index_topk_)) {
+                tqllm_cuda::glm_dsa_select(dsa_q_.as<float>() + size_t(i) * idx_heads_ * D, dsa_w_.as<float>() + size_t(i) * idx_heads_,
+                                           sl.idx_pool[size_t(l)].as<float>(), D, kpool_, index_topk_ / kpool_, 1, int(rows_pos_[i]), dsa_scr_.p,
+                                           dsa_scr_bytes_, dsa_cells_.as<int>() + size_t(i) * stride, dsa_count_.as<int>() + i, stride, stream_);
+                tqllm_cuda::glm_mla_attn_sparse(qabs_.as<float>() + qa, cache, kvh_.as<float>() + qa, heads_, R, dsa_cells_.as<int>() + size_t(i) * stride,
+                                                dsa_count_.as<int>() + i, stride, scale, 1, stream_);
+            } else {
+                const uint32_t bound = Y.idx_k.rows ? std::min(context_, uint32_t(index_topk_)) : context_;
+                tqllm_cuda::glm_mla_attn(qabs_.as<float>() + qa, cache, kvh_.as<float>() + qa, heads_, R, int(bound), scale, stream_, 1, dp);
+            }
+        }
+    }
 
     void mla(Layer & Y, int l, uint32_t pos, int n) {
         const float * xn = xn_.as<float>();
@@ -881,15 +1424,26 @@ private:
         mv(Y.kv_a, xn, lat, n);
         tqllm_cuda::common::rmsnorm(lat, Y.kv_a_norm, lat, nullptr, kv_lora_, rms_eps_, stream_, n);
         dump("kv_cmpr", l, lat, size_t(n) * kv_lora_);
+        const float scale = 1.f / std::sqrt(float(dk_));
+        if (rows_slot_) {
+            tqllm_cuda::glm_mla_qabs(q_.as<float>(), Y.kb, qabs_.as<float>(), heads_, kv_lora_, dk_, stream_, n);
+            if (Y.idx_k.rows) {
+                mv(Y.idx_k, xn, dsa_k_.as<float>(), n);
+                mv(Y.idx_g, xn, dsa_g_.as<float>(), n);
+            }
+            mla_rows(Y, l, n, scale);
+            tqllm_cuda::glm_mla_vb(kvh_.as<float>(), Y.vb, att_.as<float>(), nullptr, heads_, kv_lora_, dv_, stream_, n);
+            mv(Y.wo, att_.as<float>(), fo_.as<float>(), n);
+            return;
+        }
         __half * cache = latent(l);
         tqllm_cuda::glm_copy_rows_at(lat, cache, kv_lora_, n, d_pos_.as<int>(), stream_);
         tqllm_cuda::glm_mla_qabs(q_.as<float>(), Y.kb, qabs_.as<float>(), heads_, kv_lora_, dk_, stream_, n);
-        const float scale = 1.f / std::sqrt(float(dk_));
         if (Y.idx_k.rows) {  // indexer key | gate rows and the pools these tokens complete (positions on the device: graphs)
             mv(Y.idx_k, xn, dsa_k_.as<float>(), n);
             mv(Y.idx_g, xn, dsa_g_.as<float>(), n);
-            tqllm_cuda::glm_dsa_store(dsa_k_.as<float>(), dsa_g_.as<float>(), Y.idx_ln_w, Y.idx_ln_b, Y.idx_kg.as<__half>(), Y.idx_ape,
-                                      Y.idx_pool.as<float>(), idx_dim_, kpool_, ln_eps_, n, d_pos_.as<int>(), 0, dsa_ring(), stream_);
+            tqllm_cuda::glm_dsa_store(dsa_k_.as<float>(), dsa_g_.as<float>(), Y.idx_ln_w, Y.idx_ln_b, Y.idx_kg, Y.idx_ape,
+                                      Y.idx_pool, idx_dim_, kpool_, ln_eps_, n, d_pos_.as<int>(), 0, dsa_ring(), stream_);
         }
         if (Y.idx_k.rows && pos + uint32_t(n) > uint32_t(index_topk_)) {  // past index_topk_ positions: the indexer's cells
             mv(Y.idx_q, qr_.as<float>(), dsa_q_.as<float>(), n);
@@ -898,7 +1452,7 @@ private:
             for (int t0 = 0; t0 < n; t0 += kDsaGroup) {
                 const int nt = std::min(kDsaGroup, n - t0);
                 tqllm_cuda::glm_dsa_select(dsa_q_.as<float>() + size_t(t0) * idx_heads_ * D, dsa_w_.as<float>() + size_t(t0) * idx_heads_,
-                                           Y.idx_pool.as<float>(), D, kpool_, index_topk_ / kpool_, nt, int(pos) + t0, dsa_scr_.p,
+                                           Y.idx_pool, D, kpool_, index_topk_ / kpool_, nt, int(pos) + t0, dsa_scr_.p,
                                            dsa_scr_bytes_, dsa_cells_.as<int>() + size_t(t0) * stride, dsa_count_.as<int>() + t0, stride,
                                            stream_);
             }
@@ -944,6 +1498,10 @@ private:
                               w_scale_, stream_, n);
         const int fe = Y.e_gate.rows / experts_;
         if (n > chunk_) { moe_grouped(Y, n, fe); return; }
+        if (n > 1 && Y.e_gate.fmt->has_expert_dedup() && Y.e_up.fmt->has_expert_dedup() && Y.e_down.fmt->has_expert_dedup()) {
+            moe_dedup(Y, n, fe);
+            return;
+        }
         bool done = false;
         if (Y.e_gate.fmt == Y.e_up.fmt && Y.paired != 0) {  // one launch for gate and up (same kernel per row)
             try {
@@ -963,6 +1521,24 @@ private:
         tqllm_cuda::glm_swiglu(ye_g_.as<bf16>(), ye_u_.as<bf16>(), act_.as<__half>(), n * topk_ * fe, Y.clamp_exp, stream_);
         Y.e_down.fmt->expert_matvec(Y.e_down, act_.as<__half>(), yd_.as<bf16>(), H_, d_ids_.as<int>(), n, topk_, true, stream_);
         ffn(Y.sh_gate, Y.sh_up, Y.sh_down, xn, Y.clamp_sh, sh_.as<float>(), n);
+        tqllm_cuda::moe_common::moe_sum(yd_.as<bf16>(), d_w_.as<float>(), sh_.as<float>(), fo_.as<float>(), topk_, H_, stream_, n);
+    }
+
+    // a verify block: one read of each routed expert for all the block's rows that route to it (dedup kernels: per row the
+    // same k split and reduction as expert_matvec, so a block row equals the single step's row bit for bit)
+    void moe_dedup(Layer & Y, int n, int fe) {
+        const int A = n * topk_;
+        int * gu = dedup_gu_.as<int>(), * dn = dedup_dn_.as<int>();
+        tqllm_cuda::moe_dedup_maps(d_ids_.as<int>(), slot_iota_.as<int>(), A, topk_, d_slots_.as<int>(), gu, dn, A, stream_);
+        const __half * xh = xh_.as<__half>();
+        if (Y.e_gate.fmt == Y.e_up.fmt) Y.e_gate.fmt->expert_matvec_dedup2(Y.e_gate, Y.e_up, xh, ye_g_.as<bf16>(), ye_u_.as<bf16>(), fe, gu, A, stream_);
+        else {
+            Y.e_gate.fmt->expert_matvec_dedup(Y.e_gate, xh, ye_g_.as<bf16>(), fe, gu, A, stream_);
+            Y.e_up.fmt->expert_matvec_dedup(Y.e_up, xh, ye_u_.as<bf16>(), fe, gu, A, stream_);
+        }
+        tqllm_cuda::glm_swiglu(ye_g_.as<bf16>(), ye_u_.as<bf16>(), act_.as<__half>(), A * fe, Y.clamp_exp, stream_);
+        Y.e_down.fmt->expert_matvec_dedup(Y.e_down, act_.as<__half>(), yd_.as<bf16>(), H_, dn, A, stream_);
+        ffn(Y.sh_gate, Y.sh_up, Y.sh_down, xn_.as<float>(), Y.clamp_sh, sh_.as<float>(), n);
         tqllm_cuda::moe_common::moe_sum(yd_.as<bf16>(), d_w_.as<float>(), sh_.as<float>(), fo_.as<float>(), topk_, H_, stream_, n);
     }
 
@@ -1169,6 +1745,8 @@ private:
         for (int i = 0; i < n; i += step) {
             const int c = std::min(step, n - i);
             forward(tokens + i, c, pos + uint32_t(i));
+            // committed rows go to the drafter now; a drafting block's rows wait for commit() (spec_advance)
+            if (drafter_ && !in_block_) { capture_feats(c); drafter_->inject(featbf_.as<bf16>(), c, pos + uint32_t(i)); }
             if (!next) continue;
             const int rows = last_rows_;
             tqllm_cuda::common::argmax_rows(logits_.as<float>(), vocab_, rows, d_arg_.as<int>(), stream_);
@@ -1200,22 +1778,64 @@ private:
         // a block being recorded runs its chunks (including a trailing chunk of one token) through the same code, so the
         // captured single-token graph is not an option inside one
         if (n == 1 && use_graph_ && !in_block_ && (!dsa_ || pos + 1 <= uint32_t(index_topk_))) {
-            if (graph_) { ck(cudaGraphLaunch(graph_, stream_)); last_rows_ = 1; return; }
-            if (warmed_) {  // capture the body once; probes (FP32 outputs, paired experts) are settled by the warm step
+            auto & sl = slot_[size_t(cur_)];  // one graph per slot: it holds that slot's state pointers
+            if (sl.graph) { ck(cudaGraphLaunch(sl.graph, stream_)); last_rows_ = 1; feat_rows_ = 1; return; }
+            if (sl.warmed) {  // capture the body once; probes (FP32 outputs, paired experts) are settled by the warm step
                 cudaGraph_t g = nullptr;
                 ck(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
                 body(1, pos);
                 ck(cudaStreamEndCapture(stream_, &g));
-                ck(cudaGraphInstantiate(&graph_, g, 0));
+                ck(cudaGraphInstantiate(&sl.graph, g, 0));
                 cudaGraphDestroy(g);
-                ck(cudaGraphLaunch(graph_, stream_));
+                ck(cudaGraphLaunch(sl.graph, stream_));
                 last_rows_ = 1;
                 return;
             }
-            warmed_ = true;
+            sl.warmed = true;
         }
         body(n, pos);
         if (in_block_) rec_off_ += n;
+    }
+
+    // spec_step: row i = token tok[i] of slot ids[i] at position pos[i]; next[i] = its argmax
+    void forward_rows(const uint32_t * tok, const int * ids, const uint32_t * pos, int n, uint32_t * next, bool inject = true) {
+        const auto & et = tensor("token_embd.weight");
+        uint64_t el = 0, by = 0;
+        gguf_block_layout(et.type, el, by);
+        for (int t = 0; t < n; ++t) {
+            if (int(tok[t]) >= vocab_) throw std::runtime_error("glm5next: token id beyond the vocabulary");
+            if (pos[t] + 1 > context_) throw std::runtime_error("glm5next: position beyond the context");
+            float * r = h_embed_ + size_t(t) * 4 * H_;
+            dequantize_host(et.type, bytes("token_embd.weight").data + size_t(tok[t]) * (uint64_t(H_) / el * by), r, H_);
+            for (int i = 1; i < 4; ++i) std::copy(r, r + H_, r + size_t(i) * H_);
+        }
+        std::vector<int> hp(pos, pos + n);
+        if (tp_ && R_ == 0) {
+            std::vector<uint32_t> payload(pos, pos + n);
+            for (int i = 0; i < n; ++i) payload.push_back(uint32_t(ids[i]));
+            mirror(kOpRows, n, 0, 0, tok, payload.data(), 2 * n);
+        }
+        ck(cudaStreamSynchronize(stream_));
+        snapshot_slots(ids, n);
+        ck(cudaMemcpyAsync(S_.p, h_embed_, size_t(n) * 4 * H_ * sizeof(float), cudaMemcpyHostToDevice, stream_));
+        ck(cudaMemcpyAsync(d_rows_pos_.p, hp.data(), size_t(n) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+        rows_slot_ = ids, rows_pos_ = pos;
+        try { body(n, pos[0]); } catch (...) { rows_slot_ = nullptr, rows_pos_ = nullptr; throw; }
+        rows_slot_ = nullptr, rows_pos_ = nullptr;
+        if (R_ != 0) { ck(cudaStreamSynchronize(stream_)); return; }  // a follower: no head, no drafter
+        tqllm_cuda::common::argmax_rows(logits_.as<float>(), vocab_, n, d_arg_.as<int>(), stream_);
+        std::vector<int> v(static_cast<size_t>(n));
+        ck(cudaMemcpyAsync(v.data(), d_arg_.p, size_t(n) * sizeof(int), cudaMemcpyDeviceToHost, stream_));
+        if (drafter_ && inject) {  // each row's features go to its slot's drafter ring (drafted blocks: the caller, kept rows only)
+            capture_feats(n);
+            for (int i = 0; i < n; ++i) {
+                drafter_->select_sequence(ids[i]);
+                drafter_->inject(featbf_.as<bf16>() + size_t(i) * drafter_->features(), 1, pos[i]);
+            }
+            drafter_->select_sequence(cur_);
+        }
+        ck(cudaStreamSynchronize(stream_));
+        for (int i = 0; i < n; ++i) next[i] = uint32_t(v[size_t(i)]);
     }
 
     void body(int n, uint32_t pos) {
@@ -1229,6 +1849,7 @@ private:
             tqllm_cuda::common::rmsnorm(x_.as<float>(), Y.attn_norm, xn_.as<float>(), nullptr, H_, rms_eps_, stream_, n);
             dump("attn_norm", l, xn_.as<float>(), size_t(n) * H_);
             if (Y.recurrent) kda(Y, l, n); else mla(Y, l, pos, n);
+            reduce(fo_.as<float>(), size_t(n) * H_);  // each rank's heads add their part of the output projection
             hc_post(l, "hc_attn_post", n);
             hc_pre(Y, 1, l, "hc_ffn_pre", n);
             tqllm_cuda::common::rmsnorm(x_.as<float>(), Y.ffn_norm, xn_.as<float>(), nullptr, H_, rms_eps_, stream_, n);
@@ -1240,15 +1861,23 @@ private:
             } else {
                 moe_stack(Y, n);
             }
+            reduce(fo_.as<float>(), size_t(n) * H_);  // routed + shared partial sums of this rank's ff share
             dump("ffn_out", l, fo_.as<float>(), size_t(n) * H_);
             hc_post(l, "l_out", n);
+            if (drafter_ && feat_slot_[li] >= 0) {  // the drafter's tap: the 4 streams' mean, into this layer's column block
+                tqllm_cuda::glm_hc_mean(S_.as<float>(), x_.as<float>(), H_, stream_, n);
+                const size_t F = size_t(drafter_->features());
+                ck(cudaMemcpy2DAsync(feat_.as<float>() + size_t(feat_slot_[li]) * H_, F * sizeof(float), x_.p, size_t(H_) * sizeof(float),
+                                     size_t(H_) * sizeof(float), size_t(n), cudaMemcpyDeviceToDevice, stream_));
+            }
         }
+        feat_rows_ = n;
         tqllm_cuda::glm_hc_mean(S_.as<float>(), x_.as<float>(), H_, stream_, n);
         dump("hc_head", -1, x_.as<float>(), size_t(n) * H_);
         tqllm_cuda::common::rmsnorm(x_.as<float>(), out_norm_, xn_.as<float>(), nullptr, H_, rms_eps_, stream_, n);
         dump("result_norm", -1, xn_.as<float>(), size_t(n) * H_);
         const int rows = n > chunk_ ? 1 : n;  // a prompt chunk needs its last token's logits only
-        mv(out_, xn_.as<float>() + size_t(n - rows) * H_, logits_.as<float>(), rows);
+        if (R_ == 0) mv(out_, xn_.as<float>() + size_t(n - rows) * H_, logits_.as<float>(), rows);
         dump("result_output", -1, logits_.as<float>(), size_t(rows) * vocab_);
         last_rows_ = rows;
     }
@@ -1261,8 +1890,9 @@ bool is_glm5next_gguf(const std::string & path) {
     return a == "glm5-next" || a == "glm5next";
 }
 
-std::unique_ptr<Engine> make_glm5next_engine(const std::string & path, uint32_t context) {
-    return std::make_unique<Glm5NextEngine>(path, context);
+std::unique_ptr<Engine> make_glm5next_engine(const std::string & path, uint32_t context, const std::string & draft, int slots,
+                                             const TpConfig & tp) {
+    return std::make_unique<Glm5NextEngine>(path, context, draft, slots, tp);
 }
 
 }  // namespace tqllm

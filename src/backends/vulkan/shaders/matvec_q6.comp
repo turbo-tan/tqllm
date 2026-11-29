@@ -1,0 +1,52 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// y[row] (+)= W[row] . x for Q6_K in the split layout (vk_layout.hpp), ROWS rows per workgroup. Lane t takes slice
+// part = t % 8 = (n, g, lh) of block t / 8 (+ 8 per step): 16 bytes of ql and 16 of qh, i.e. 16 weights of columns
+// 128n + 32g + 16lh .. (low nibbles) and 16 of columns + 64 (high nibbles). Codes are stored + 32:
+// d * scale * (sum(q x) - 32 sum(x)).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer W { uint w32[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer W4 { uvec4 w4[]; };  // binding 0's buffer again, 16-byte view
+layout(push_constant) uniform Push { uint cols, rows, scales_word, d_word, accumulate; } p;
+shared float red[8];
+vec4 code(uint l, uint lshift, uint h, uint hshift) {
+    return vec4(((l >> lshift) & 0xfu) | (((h >> hshift) & 3u) << 4), ((l >> (lshift + 8u)) & 0xfu) | (((h >> (hshift + 8u)) & 3u) << 4),
+                ((l >> (lshift + 16u)) & 0xfu) | (((h >> (hshift + 16u)) & 3u) << 4),
+                ((l >> (lshift + 24u)) & 0xfu) | (((h >> (hshift + 24u)) & 3u) << 4));
+}
+float scale(uvec4 sc, uint k) { return float(bitfieldExtract(int(sc[k >> 2]), int(8u * (k & 3u)), 8)); }
+void main() {
+    const uint t = gl_LocalInvocationID.x, part = t & 7u, n = part >> 2, g = (part >> 1) & 1u, lh = part & 1u;
+    const uint row0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * ROWS;
+    const uint blocks = p.cols / 256u;
+    float acc[ROWS];
+    for (uint r = 0u; r < ROWS; ++r) acc[r] = 0.0;
+    for (uint b = t >> 3; b < blocks; b += 8u) {
+        const uint xo = (b * 256u + 128u * n + 32u * g + 16u * lh) / 4u;
+        vec4 xl[4], xh[4];
+        for (uint k = 0u; k < 4u; ++k) { xl[k] = x4[xo + k]; xh[k] = x4[xo + 16u + k]; }
+        const float sl = dot(xl[0] + xl[1] + xl[2] + xl[3], vec4(1.0)), sh = dot(xh[0] + xh[1] + xh[2] + xh[3], vec4(1.0));
+        for (uint r = 0u; r < ROWS; ++r) {
+            const uint row = min(row0 + r, p.rows - 1u), blk = row * blocks + b;
+            const uvec4 ql = w4[blk * 12u + 4u * n + 2u * g + lh], qh = w4[blk * 12u + 8u + 2u * n + lh];
+            float lo = 0.0, hi = 0.0;
+            for (uint k = 0u; k < 4u; ++k) {
+                lo += dot(code(ql[k], 0u, qh[k], 2u * g), xl[k]);
+                hi += dot(code(ql[k], 4u, qh[k], 4u + 2u * g), xh[k]);
+            }
+            const uint kl = 8u * n + lh + 2u * g;
+            const uvec4 sc = w4[p.scales_word / 4u + blk];
+            const float d = unpackHalf2x16(w32[p.d_word + (blk >> 1)] >> (16u * (blk & 1u))).x;
+            acc[r] += d * (scale(sc, kl) * (lo - 32.0 * sl) + scale(sc, kl + 4u) * (hi - 32.0 * sh));
+        }
+    }
+    for (uint r = 0u; r < ROWS; ++r) {
+        float total;
+        WG_SUM(acc[r], red, total);
+        const uint row = row0 + r;
+        if (t == 0u && row < p.rows) y[row] = p.accumulate != 0u ? y[row] + total : total;
+    }
+}

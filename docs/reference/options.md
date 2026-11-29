@@ -14,7 +14,7 @@ Docker variables: `MODEL_FILE`, `TOKENIZER_FILE`, `DRAFT_MODEL_FILE`, `DRAFT_VOC
 
 | Option | Default | What it does |
 |---|---|---|
-| `--model FILE` / `--model-dir DIR` | | the GGUF (or a safetensors directory) to serve |
+| `--model FILE` / `--model-dir DIR` | | the GGUF (or a safetensors directory) to serve; Inkling-2-Mini also from llama.cpp `inkling2_loop` GGUFs ([inkling2.md](../models/inkling2.md)) |
 | `--tokenizer FILE` | the GGUF itself | only for safetensors or a deliberate override |
 | `--host IPv4`, `--port N` | 127.0.0.1, 8086 | where the API listens |
 | `--context N` | 2048 | context per server, split evenly across `--np` slots; the memory fit may lower it |
@@ -50,7 +50,7 @@ Long forms of short options: `-ctk` / `--cache-type-k`, `-ctv` / `--cache-type-v
 | `--hot-map FILE` | none | MiniMax: routing counts; the busiest experts are preloaded, the rest stay on disk |
 | `--plugin PATH` | none | load a weight-format plugin (repeatable, CUDA builds): new GGUF types or kernel patches; each must pass the format contract at load ([plugins](../guides/plugins.md)) |
 | `--tp-rank R [--tp-world N] --tp-peer IP [--tp-port P]` | single box; 2 ranks; port 29600 | one process per GPU: this process's rank, the number of ranks (2 when only `--tp-rank` is given), rank 0's address (every other rank connects to it). MiniMax: two linked boxes (rank 1 runs `glm-gpu MODEL --tokens 1 --tp-rank 1 ...`) |
-| `--split layer [--split-at A,B,...]` | off; layers by each GPU's free memory | one model over N GPUs (one PC or several boxes), one `tqserve` per GPU (`--tp-rank 0` serves, the others `--tp-rank R --tp-world N --tp-peer ADDR` follow); same output as one GPU; `--split-at` gives the first layer of rank 1, 2, ... by hand. Dense Qwen3.5 / 3.6 / 3.8 GGUFs and Flash-Next; see docs/guides/multi-gpu.md |
+| `--split layer [--split-at A,B,...]` | off; layers by each GPU's free memory | one model over N GPUs (one PC or several boxes), one `tqserve` per GPU (`--tp-rank 0` serves, the others `--tp-rank R --tp-world N --tp-peer ADDR` follow); same output as one GPU; `--split-at` gives the first layer of rank 1, 2, ... by hand. Dense Qwen3.5 / 3.6 / 3.8 GGUFs and Flash-Next; see docs/guides/multi-gpu.md. Flash-Next, one sequence: without `--prefill-chunk` the prompt chunk is sized for the ranks' pipeline (about sqrt(tokens / 2000) chunks, 4K to 16K rows), and expert banks lent to the prefill refill in the background during decode |
 | `--split experts` | off | Flash-Next (`.tqfn`, every expert resident) over two linked boxes: `--tp-rank 0` and `--tp-rank 1 --tp-peer ADDR` both serve users (e.g. behind `--peer`); while rank 1 has no request of its own it computes the experts e % 2 == 1 of rank 0's decode steps (NCCL; build with `-DTQLLM_NCCL_DIR`). Same output as one box |
 | `--yarn-orig-ctx N` `--yarn-ext-factor F` `--yarn-attn-factor F` `--yarn-beta-fast F` `--yarn-beta-slow F` | model metadata | YaRN context extension, llama.cpp meanings (with `--rope-scaling yarn`) |
 | Flash-Next prefill: `--prefill-chunk N` `--prefill-sub N` `--prefill-stage N` | 16384, 2048, 192 | rows per prefill chunk, per sub-batch, and per expert stage |
@@ -69,6 +69,11 @@ prefill is split at every message start from position 1024 (turn chunks), on a c
 prompt's reply can differ in the last digits from the same prompt with `--prompt-cache off`; with the cache on, a resumed
 turn gives the same text as a cold read of the same prompt. Chats whose last message starts before position 1024 read
 exactly as with the cache off. `--prompt-cache off` reads every prompt afresh.
+
+Flash-Next with `--exact off` gives the same text for the same request on every run (1.9.0). It prefills with fp16
+accumulation and skips each token's weakest routed experts from a fixed rank: rank 10 with `--split layer` (KLD vs exact
+0.025, GSM8K-200 0.985 vs 0.980), rank 8 on one card, where skipping also saves expert copies (KLD 0.066; the rule
+before 1.9.0 skipped only experts not on the card, KLD 0.022, but its text then depended on what the card held).
 
 `--expert-kernels auto|tensor|warp` (Inkling-2-Mini on CUDA, default auto) picks the routed-expert kernels. The two
 families round differently, so they give different greedy text; auto picks by a fixed rule (tensor cores when the format
@@ -89,7 +94,7 @@ prints one `WARN --exact on with ...` line per option, runs the asked option, an
 | Engine | What `--exact off` changes | `--exact on`, and its conflicts |
 |---|---|---|
 | Qwen3.8 27B, CUDA | int8 prefill GEMMs on RTX 30 / 40 / 50, FP8 on GB10 | FP16 prefill; conflicts: `--prefill-int8 on`, `--prefill-fp8 on`, a lossy `-ctk` / `-ctv` / `--kv` |
-| Flash-Next (.tqfn), CUDA | the CPU miss pool (`TQFN_CPU_MISS`) and route-tail skip: a non-resident expert that every token of a decode call ranks 8th or lower is not computed (weight 0; KLD 0.022 vs `--exact on`) | no CPU miss pool, no tail skip; conflicts: `TQFN_CPU_MISS`, `TQFN_PREFILL_INT8`, `TQFN_DENSE_INT8` |
+| Flash-Next (.tqfn), CUDA | the CPU miss pool (`TQFN_CPU_MISS`) and route-tail skip: each token's experts of rank 8 and lower (one card) or rank 10 (`--split layer`) get weight 0 in decode / verify blocks (per token, resident or not: the text is deterministic and independent of the draft count), and prefill blocks of 256+ rows accumulate the dense FP16 GEMMs in fp16 | no CPU miss pool, no tail skip; conflicts: `TQFN_CPU_MISS`, `TQFN_PREFILL_INT8`, `TQFN_DENSE_INT8` |
 | Qwen3.8 27B, Metal | int8 KV from 32K keys, int8-query verify attention (KL 0.003-0.010 vs `--exact on` at 32K-128K) | BF16 KV while it fits; when memory forces int8 KV (one `WARN`), the int8-query attention, whose rows equal their single-row calls bit for bit, so greedy spec output still equals plain decoding |
 | MiniMax, GLM | (their only path) | no exact path yet: they run their approximate path with a WARN |
 
@@ -216,7 +221,8 @@ prefill FP16 weight blocks of 2048 rows (choose yourself with --kv, -ub, --gemm-
 | Option / variable | What it does |
 |---|---|
 | `--list-kv`, `--list-flags` | KV formats; every environment flag with its status |
-| `TQLLM_DEBUG=key,...` | memlog, profile, steps, stageprof, matvec, tune, prefill, draft, tree_chain, sample_chain, tf_dump:FILE, fakeq_k:N, fakeq_v:N |
+| `--version` | prints the engine commit (`tqserve <commit>`, the same as `/health` "engine") and exits; only as the sole argument |
+| `TQLLM_DEBUG=key,...` | memlog, profile, steps, stageprof, matvec, tune, prefill, draft, tree_chain, sample_chain, tf_dump:FILE, fakeq_k:N, fakeq_v:N; reuse (prompt cache: where each prompt first differs from the previous one; without the key this line is printed only when most of a long previous prompt could not be reused); Inkling-2-Mini: steptrace (one line per decode step), mem (device memory per load stage); Flash-Next: drip (`--split layer` background expert refill), profile_req:N (one request's host timeline and bank refill phases); the others in [FLAGS.md](../FLAGS.md) |
 | `TQLLM_MATVEC_RULE=BITS:KERNEL[:PF],...` | override the decode matvec kernel per format (e.g. `3:legacy:0`) |
 
 ## Request sampling numbers
