@@ -136,6 +136,14 @@ inline int grow_count(size_t free_bytes, size_t margin, size_t per_expert, int s
     }
     return int(std::min<size_t>(size_t(E - share), room / per_expert));
 }
+// --np K / V pool pages: every sequence's pages at its full context come before resident experts (experts keep at least
+// `expert_floor` bytes, the rest of the experts read from host memory), so a request never runs out of pages for an
+// answer within its context; less than all only when even that does not fit, never under `floor_pages`
+inline size_t pool_pages(size_t free_bytes, size_t later, size_t expert_floor, size_t all_pages, size_t floor_pages, size_t page_bytes) {
+    const size_t keep = later + expert_floor;
+    const size_t room = free_bytes > keep ? free_bytes - keep : 0;
+    return std::max(floor_pages, std::min(all_pages, page_bytes ? room / page_bytes : 0));
+}
 // grow a partially resident stack to `share` slots: the new slots in their own block (d2), filled with experts not yet on
 // the device, and the tables rewritten. The stack stays behind the tables even at share == E: graphs captured over the
 // tables keep reading them, and the first block (which they may point into) is never freed or moved. Once per stack.

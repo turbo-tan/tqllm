@@ -3,6 +3,23 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## 1.9.1 (2026-11-30)
+
+### Fixed
+- Inkling-2-Mini `--np`: with many users writing long answers at once, the K/V memory ran out and the server ended the
+  longest answer early (a prefix of its text alone, reported as finish_reason "stop"). Now that answer pauses instead:
+  its K/V moves to host memory, the other requests go on, and it resumes from the same bytes when memory frees up, so
+  every answer equals the same request alone. The experts stay on the card as in 1.9.0 (keeping memory for every
+  user's full context instead left 72 of 128 experts resident on an RTX 3090: 62 vs 461 tok/s at 32 users). RTX 3090,
+  official checkpoint + DFlash2, `--np 32`, 32 different drawing prompts (up to 4,000 tokens each): 1.9.0 ended 9 of
+  32 answers early; 1.9.1 ends none (78 pauses), and all 32 equal their runs alone. 1 / 8 / 32 users with 512-token
+  answers: 225 / 255 / 444 tok/s (1.9.0: 224 / 273 / 461).
+- An answer the server has to end before end-of-sequence or `max_tokens` now reports finish_reason "length" and logs a
+  warning (it said "stop").
+
+### Tests
+- `inkling2_experts`: the K/V pool sizing rule (`pool_pages`).
+
 ## 1.9.0 (2026-11-29)
 
 ### Performance

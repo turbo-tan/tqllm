@@ -78,6 +78,7 @@ void Model::spec_step(const std::vector<int> & slots, std::vector<char> & done) 
     done.assign(d.get(), d.get() + slots.size());
 }
 std::vector<uint32_t> Model::spec_finish(uint64_t * stats) { return impl_->e->spec_finish(stats); }
+bool Model::spec_cut(int slot) const { return impl_->e->spec_cut(slot); }
 const std::vector<uint32_t> & Model::spec_tokens(int slot) const { return impl_->e->spec_tokens(slot); }
 uint32_t Model::prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const { return impl_->e->prefix_reuse(slot, prompt); }
 bool Model::share_kept(int slot, const std::vector<uint32_t> & prompt) { select_slot(slot); return impl_->e->share_kept(prompt); }

@@ -102,6 +102,9 @@ public:
     // release_seq gives them back when its request ends
     bool reserve_seq(int seq, int tokens);
     void release_seq(int seq);
+    // a running sequence's K / V pages to host memory (pages back to the pool) and back again; resume_seq: false = no pages yet
+    void pause_seq(int seq);
+    bool resume_seq(int seq, int tokens);
 
 private:
     struct Impl;

@@ -1,2 +1,2 @@
 """tqLLM: the `tqllm` command (serve / pull) around the bundled tqserve binary."""
-__version__ = "1.9.0"  # fallback when run from a source tree (pyproject.toml has the release version)
+__version__ = "1.9.1"  # fallback when run from a source tree (pyproject.toml has the release version)

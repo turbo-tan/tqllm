@@ -203,6 +203,10 @@ private:
         model_.select_slot(s);
         uint64_t st[5] = {};
         finish(tokenizer_, job->req, model_.spec_finish(st), job->result);
+        if (model_.spec_cut(s)) {  // the engine ended this answer early (out of K / V pages): not a natural stop
+            job->result.finish_reason = "length";
+            std::fprintf(stderr, "tqserve: WARN slot %d: the answer was cut at %u tokens (out of K/V memory beside the other requests): finish_reason length\n", s, job->result.completion_tokens);
+        }
         set_timings(job->result, st);
         {  // what the router reads: this slot now holds the conversation; measured rates for the cost model
             std::lock_guard<std::mutex> lock(mutex_);

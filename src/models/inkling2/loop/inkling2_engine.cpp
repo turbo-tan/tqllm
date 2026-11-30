@@ -70,7 +70,7 @@ public:
     struct Gen {
         std::vector<uint32_t> out;
         uint32_t tok = 0, count = 0;
-        bool done = true, ignore_eos = false;
+        bool done = true, ignore_eos = false, cut = false, paused = false;
         float temp = 0.f, top_p = 1.f;
         int top_k = 0;
         std::mt19937_64 rng{0};
@@ -91,7 +91,7 @@ public:
         Gen & g = gen_[size_t(cur_)];
         if (owner_ == cur_) owner_ = -1;
         evict();  // the workspace is about to hold this prompt
-        g.out.clear(); g.steps = g.drafted = g.accepted = 0; g.count = count; g.done = true;
+        g.out.clear(); g.steps = g.drafted = g.accepted = 0; g.count = count; g.done = true; g.cut = false; g.paused = false;
         m_.release_seq(cur_);
         // K / V pages for the prompt and the first kGrowAhead answer tokens; steps add pages as the answer grows
         if (!m_.reserve_seq(cur_, int(prompt.size()) + int(std::min<uint32_t>(count, kGrowAhead)) + 2))
@@ -159,18 +159,38 @@ public:
     }
     void step_slots(const int * ids_in, int n_in, bool * done) {
         evict();
-        // rows whose next position needs a page the pool does not have wait a step; if none can run, the longest
-        // answer ends here (a prefix of its text alone) so the others go on
+        // rows whose next position needs a page the pool does not have wait a step; a paused row comes back when its pages
+        // fit again. If none can run, the longest running answer pauses (its K / V to host memory, Inkling2Model::pause_seq)
+        // so the others go on, and resumes unchanged later; only a single row that cannot grow ends here (finish "length")
         std::vector<int> ids, at;
+        int running = 0;
         for (int i = 0; i < n_in; ++i) {
             if (done) done[i] = false;
-            if (m_.reserve_seq(ids_in[i], m_.seq_length(ids_in[i]) + 2 + int(kGrowAhead / 8))) { ids.push_back(ids_in[i]); at.push_back(i); }
+            Gen & g = gen_[size_t(ids_in[i])];
+            const int want = m_.seq_length(ids_in[i]) + 2 + int(kGrowAhead / 8);
+            if (g.paused) {
+                if (!m_.resume_seq(ids_in[i], want)) continue;
+                g.paused = false;
+                if (tqllm::debug_on("npstat")) std::fprintf(stderr, "inkling2: slot %d resumes at %zu tokens\n", ids_in[i], g.out.size());
+            }
+            ++running;
+            if (m_.reserve_seq(ids_in[i], want)) { ids.push_back(ids_in[i]); at.push_back(i); }
         }
         if (ids.empty()) {
-            int w = 0;
-            for (int i = 1; i < n_in; ++i) if (m_.seq_length(ids_in[i]) > m_.seq_length(ids_in[w])) w = i;
-            std::fprintf(stderr, "inkling2: K/V pool full: slot %d's answer ends at %zu tokens so the others can run\n", ids_in[w], gen_[size_t(ids_in[w])].out.size());
-            gen_[size_t(ids_in[w])].done = true;
+            int w = -1;
+            for (int i = 0; i < n_in; ++i)
+                if (!gen_[size_t(ids_in[i])].paused && (w < 0 || m_.seq_length(ids_in[i]) > m_.seq_length(ids_in[w]))) w = i;
+            if (w < 0) return;  // every row paused: the next step resumes what fits
+            Gen & g = gen_[size_t(ids_in[w])];
+            if (running > 1) {
+                m_.pause_seq(ids_in[w]);
+                g.paused = true;
+                std::fprintf(stderr, "inkling2: K/V pool full: slot %d pauses at %zu tokens (K/V to host memory) so the others can run\n", ids_in[w], g.out.size());
+                return;
+            }
+            std::fprintf(stderr, "inkling2: K/V pool full: slot %d's answer ends at %zu tokens (no other answer to pause)\n", ids_in[w], g.out.size());
+            g.done = true;
+            g.cut = true;
             if (done) done[w] = true;
             return;
         }
@@ -271,6 +291,7 @@ public:
         g.out.push_back(t);
         if ((t == kEos && !g.ignore_eos) || g.out.size() >= g.count) g.done = true;
     }
+    bool spec_cut(int s) const override { return np_ > 1 && s >= 0 && s < np_ && gen_[size_t(s)].cut; }
     bool has_drafter() const override { return mtp_; }
     bool native_mtp() const override { return mtp_; }
     std::string kernels() const override { return m_.kernels(); }
