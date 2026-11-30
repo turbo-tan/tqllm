@@ -14,10 +14,11 @@ with an OpenAI-compatible HTTP server.
 
 [Quick start](docs/guides/quickstart.md) | [Documentation](docs/README.md) | [Benchmarks](docs/BENCHMARKS.md) | [Credits](docs/CREDITS.md)
 
-**New in [1.9.2](https://github.com/turbo-tan/tqllm/releases/tag/v1.9.2)** ([all changes](CHANGELOG.md)):
+**New in [1.9.4](https://github.com/turbo-tan/tqllm/releases/tag/v1.9.4)** ([all changes](CHANGELOG.md)):
 
 ![tqLLM 1.8.1](https://tqllm.com/assets/tqllm-1.8.1.png)
 
+- **1.9.4:** Flash-Next on two GPUs (`--split layer`) with several users at once no longer fails with "the ranks diverged".
 - **1.9.2:** Inkling-2-Mini with many users writing long answers: 32 different drawing prompts at once on one RTX 3090
   finish in 184 s (1.9.1: 273 s; Strata 0.2.23 `--parallel 32` on a second RTX 3090 in the same box: 378 s), first on
   all 32, every answer the same text as alone. Inkling-2-Mini on an 8 GB AMD RX 580 + 64 GB RAM through Vulkan: 18.5

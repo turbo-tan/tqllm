@@ -136,6 +136,20 @@ inline int batch_drafts(int active, int drafts, int topk, int slots, int experts
     }
     return -1;
 }
+// --split layer: a rank holds only its own layers' expert banks, so the batch shape of a multi-slot step (drafts per slot,
+// rows per verify) must come from the fewest slots over every rank's layers. A per-rank value made the ranks verify blocks
+// of different sizes ("the ranks diverged" at np 8, 11-30). per_rank_fewest[r]: rank r's own smallest bank.
+inline int split_batch_drafts(int active, int drafts, int topk, const std::vector<int> & per_rank_fewest, int experts) {
+    int fewest = experts;
+    for (const int f : per_rank_fewest) fewest = std::min(fewest, f);
+    return batch_drafts(active, drafts, topk, fewest, experts);
+}
+// --split layer: a new request is admitted only when it fits on every rank's card (per_rank_fits[r] = 1 when rank r has
+// room); one rank refusing while another admits made them run different requests ("the ranks diverged", 11-30)
+inline bool split_admit(const std::vector<int> & per_rank_fits) {
+    for (const int f : per_rank_fits) if (!f) return false;
+    return true;
+}
 // One sequence with both drafters: DFlash2's full chain wins code (2x4090 split 11-14: json 224 vs MTP 181 tok/s), MTP
 // wins prose (chat 120 vs 112, 112 vs 98). Per request, the drafter with the higher recent tokens per second drafts; the
 // other is tried for kPickProbe steps every kPickEvery steps so its rate stays current. Both keep their state fed.
