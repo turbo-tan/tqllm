@@ -91,7 +91,7 @@ static void gate_prefill_test() {
     std::vector<__half> zh(count); for (int i = 0; i < count; ++i) zh[i] = __float2half_rn(z[i]); dzh.put(zh);
     for (bool silu : {false, true}) {
         const auto & want = silu ? slu : sig;
-        tqllm_cuda::fn_gated_rms(dx.p, dz.p, dw.p, dy.p, heads, dim, tokens, eps, nullptr, silu);
+        tqllm_cuda::fn_gated_rms(dx.p, dz.p, dw.p, dy.p, heads, dim, tokens, eps, nullptr, nullptr, silu);
         const auto got = dy.get(); compare(got, want);
         tqllm_cuda::fn_gated_rms_h(dx.p, dz.p, dw.p, dh.p, heads, dim, tokens, eps, nullptr, silu);
         const auto h = dh.get();
