@@ -23,4 +23,8 @@ std::pair<double, double> vulkan_moe_seconds(Engine & engine);
 double vulkan_moe_hit_rate(Engine & engine);
 std::unique_ptr<Engine> make_vulkan_qwen35_engine(const std::string & weights, const std::string & tokenizer, uint32_t context,
                                                   int slots, const EngineOptions & options);
+std::vector<float> vulkan_inkling_last_logits(Engine & engine);
+bool vulkan_inkling_supported(const std::filesystem::path & model);
+std::unique_ptr<Engine> make_vulkan_inkling_engine(const std::string & weights, const std::string & tokenizer, uint32_t context,
+                                                   int slots, const EngineOptions & options);
 }  // namespace tqllm

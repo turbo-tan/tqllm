@@ -2,8 +2,11 @@
 #include "cpu_kquant.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 
 #if defined(__x86_64__)  // GCC / Clang: target attributes and __builtin_cpu_supports (MSVC takes the scalar path, as cpu_expert_matvec.cpp)
 #include <immintrin.h>
@@ -12,7 +15,7 @@
 
 namespace tqllm { namespace cpu {
 namespace {
-constexpr uint32_t kQ2K = 10, kQ3K = 11, kQ4K = 12, kQ5K = 13, kQ6K = 14, kNVFP4 = 40;
+constexpr uint32_t kQ8 = 8, kQ2K = 10, kQ3K = 11, kQ4K = 12, kQ5K = 13, kQ6K = 14, kNVFP4 = 40;
 
 float h2f(uint16_t h) {
     const uint32_t s = uint32_t(h & 0x8000) << 16, e = (h >> 10) & 0x1F, m = h & 0x3FF;
@@ -142,22 +145,29 @@ float q6k_block(const uint8_t * b, const int8_t * q, const int16_t * s16) {
 // activation; per activation block (256 values, the last may be shorter) block = sum over its groups in order of
 // d_g * float(isum_g); row = sum over blocks in order of x_d[k] * block. Inkling-2's routed experts.
 const int8_t kNvfp4Codes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
-float ue4m3_half(uint8_t b) {
-    const int x = b & 0x7F, e = x >> 3, m = x & 7;
-    if (x == 0 || x == 0x7F) return 0.f;
-    return (e == 0 ? std::ldexp(float(m), -9) : std::ldexp(1.f + float(m) / 8.f, e - 7)) * 0.5f;
-}
+constexpr auto nvfp4_half_scales = [] {
+    std::array<float, 128> values{};
+    for (uint32_t code = 0; code < 127; ++code) {
+        const uint32_t exponent = code >> 3, mantissa = code & 7;
+        values[code] = exponent == 0 ? float(mantissa) / 1024.f
+                                    : std::bit_cast<float>(((exponent + 119) << 23) | (mantissa << 20));
+    }
+    return values;
+}();
+
+float ue4m3_half(uint8_t b) { return nvfp4_half_scales[b & 0x7f]; }
+template<int ActivationBlock>
 void nvfp4_rows_scalar(const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
     const int64_t rb = int64_t(cols / 64) * 36;
-    const int nb = (cols + 255) / 256;
+    const int nb = (cols + ActivationBlock - 1) / ActivationBlock;
     for (int r = r0; r < r1; ++r) {
         const uint8_t * row = W + int64_t(r) * rb;
         float s = 0.f;
         for (int k = 0; k < nb; ++k) {
-            const int groups = std::min(256, cols - 256 * k) / 16;
+            const int groups = std::min(ActivationBlock, cols - ActivationBlock * k) / 16;
             float bv = 0.f;
             for (int g = 0; g < groups; ++g) {
-                const int c0 = 256 * k + 16 * g;
+                const int c0 = ActivationBlock * k + 16 * g;
                 const uint8_t * blk = row + int64_t(c0 / 64) * 36;
                 const int sub = (c0 / 16) % 4;
                 const int8_t * q = x.q.data() + c0;
@@ -171,6 +181,22 @@ void nvfp4_rows_scalar(const uint8_t * W, int cols, const Xq & x, int r0, int r1
             s += x.d[size_t(k)] * bv;
         }
         y[r - r0] = s;
+    }
+}
+
+template<int ActivationBlock>
+void q8_rows_scalar(const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
+    const int blocks = cols / 32;
+    for (int r = r0; r < r1; ++r) {
+        float sum = 0.f;
+        const uint8_t * row = W + int64_t(r) * blocks * 34;
+        for (int b = 0; b < blocks; ++b) {
+            const uint8_t * packed = row + b * 34;
+            int dot = 0;
+            for (int i = 0; i < 32; ++i) dot += int(int8_t(packed[2 + i])) * x.q[b * 32 + i];
+            sum += (h2f(rd16(packed)) * x.d[b / (ActivationBlock / 32)]) * float(dot);
+        }
+        y[r - r0] = sum;
     }
 }
 
@@ -452,38 +478,119 @@ __attribute__((target("avx2,fma,f16c"))) void q6k_rows_mm_avx2(const uint8_t * W
 }
 // NVFP4 rows: two 16-groups per 32-byte vector (codes looked up with pshufb, signed x signed through abs / sign), the
 // integer sums then the scalar kernel's float steps in its order
-__attribute__((target("avx2,fma,f16c"))) void nvfp4_rows_avx2(const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
+__attribute__((target("avx2"))) inline __m256i nvfp4_weights32(const uint8_t * codes, __m128i lut, __m128i mask) {
+    const auto q = _mm_loadu_si128(reinterpret_cast<const __m128i *>(codes));
+    const auto lo = _mm_and_si128(q, mask), hi = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
+    return _mm256_set_m128i(_mm_shuffle_epi8(lut, _mm_unpackhi_epi64(lo, hi)),
+                            _mm_shuffle_epi8(lut, _mm_unpacklo_epi64(lo, hi)));
+}
+
+template <int N, int ActivationBlock>
+__attribute__((target("avx2,fma,f16c"))) void nvfp4_rows_avx2(const uint8_t * W, int cols, const Xq * const * x, int r0, int r1, float * const * y) {
     const int64_t rb = int64_t(cols / 64) * 36;
-    const int nb = (cols + 255) / 256;
+    const int nb = (cols + ActivationBlock - 1) / ActivationBlock;
     const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kNvfp4Codes)), m4 = _mm_set1_epi8(0xF);
     const __m256i ones = _mm256_set1_epi16(1);
     for (int r = r0; r < r1; ++r) {
         const uint8_t * row = W + int64_t(r) * rb;
-        float s = 0.f;
+        float sum[N]{};
         for (int k = 0; k < nb; ++k) {
-            const int groups = std::min(256, cols - 256 * k) / 16;
-            float bv = 0.f;
-            for (int g = 0; g < groups; g += 2) {  // groups g, g + 1 share a 64-weight block (g even)
-                const int c0 = 256 * k + 16 * g;
+            const int groups = std::min(ActivationBlock, cols - ActivationBlock * k) / 16;
+            float block[N]{};
+            int g = 0;
+            for (; g + 4 <= groups; g += 4) {
+                const int c0 = ActivationBlock * k + 16 * g;
+                const uint8_t * blk = row + int64_t(c0 / 64) * 36;
+                const auto wa = nvfp4_weights32(blk + 4, lut, m4);
+                const auto wb = nvfp4_weights32(blk + 20, lut, m4);
+                const auto aa = _mm256_abs_epi8(wa), ab = _mm256_abs_epi8(wb);
+                const auto scales = _mm_set_ps(ue4m3_half(blk[3]), ue4m3_half(blk[2]), ue4m3_half(blk[1]), ue4m3_half(blk[0]));
+                for (int j = 0; j < N; ++j) {
+                    const int8_t * act = x[j]->q.data() + c0;
+                    const auto xa = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(act));
+                    const auto xb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(act + 32));
+                    const auto pa = _mm256_madd_epi16(_mm256_maddubs_epi16(aa, _mm256_sign_epi8(xa, wa)), ones);
+                    const auto pb = _mm256_madd_epi16(_mm256_maddubs_epi16(ab, _mm256_sign_epi8(xb, wb)), ones);
+                    const auto h = _mm256_hadd_epi32(pa, pb);
+                    const auto sums = _mm256_hadd_epi32(h, h);
+                    const auto ordered = _mm_unpacklo_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
+                    alignas(16) float terms[4];
+                    _mm_store_ps(terms, _mm_mul_ps(scales, _mm_cvtepi32_ps(ordered)));
+                    for (float term : terms) block[j] += term;
+                }
+            }
+            for (; g < groups; g += 2) {  // groups g, g + 1 share a 64-weight block (g even)
+                const int c0 = ActivationBlock * k + 16 * g;
                 const uint8_t * blk = row + int64_t(c0 / 64) * 36;
                 const int sub = (c0 / 16) % 4;
                 const __m128i qb = _mm_loadu_si128(reinterpret_cast<const __m128i *>(blk + 4 + 8 * sub));
                 const __m128i lo = _mm_and_si128(qb, m4), hi = _mm_and_si128(_mm_srli_epi16(qb, 4), m4);
                 const __m128i a = _mm_shuffle_epi8(lut, _mm_unpacklo_epi64(lo, hi)), b = _mm_shuffle_epi8(lut, _mm_unpackhi_epi64(lo, hi));
                 const __m256i w = _mm256_set_m128i(b, a);
-                const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x.q.data() + c0));
-                const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(xv, w)), ones);
-                alignas(32) int32_t v[8];
-                _mm256_store_si256(reinterpret_cast<__m256i *>(v), p);
-                const int32_t i0 = v[0] + v[1] + v[2] + v[3], i1 = v[4] + v[5] + v[6] + v[7];
-                bv += ue4m3_half(blk[sub]) * float(i0);
-                bv += ue4m3_half(blk[sub + 1]) * float(i1);
+                const __m256i abs_w = _mm256_sign_epi8(w, w);
+                const float scale0 = ue4m3_half(blk[sub]), scale1 = ue4m3_half(blk[sub + 1]);
+                for (int j = 0; j < N; ++j) {
+                    const auto xv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[j]->q.data() + c0));
+                    const auto p = _mm256_madd_epi16(_mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(xv, w)), ones);
+                    const auto h = _mm256_hadd_epi32(p, p);
+                    const auto sums = _mm256_hadd_epi32(h, h);
+                    block[j] += scale0 * float(_mm_cvtsi128_si32(_mm256_castsi256_si128(sums)));
+                    block[j] += scale1 * float(_mm_cvtsi128_si32(_mm256_extracti128_si256(sums, 1)));
+                }
             }
-            s += x.d[size_t(k)] * bv;
+            for (int j = 0; j < N; ++j) sum[j] += x[j]->d[size_t(k)] * block[j];
         }
-        y[r - r0] = s;
+        for (int j = 0; j < N; ++j) y[j][r - r0] = sum[j];
     }
 }
+template<int ActivationBlock>
+__attribute__((target("avx2,fma,f16c"))) void q8_rows_avx2(const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
+    const int blocks = cols / 32;
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int r = r0; r < r1; ++r) {
+        float sum = 0.f;
+        const uint8_t * row = W + int64_t(r) * blocks * 34;
+        for (int b = 0; b < blocks; ++b) {
+            const uint8_t * packed = row + b * 34;
+            const auto w = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(packed + 2));
+            const auto q = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x.q.data() + b * 32));
+            const auto products = _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(q, w));
+            const int dot = hsum_epi32(_mm256_madd_epi16(products, ones));
+            sum += (_cvtsh_ss(rd16(packed)) * x.d[b / (ActivationBlock / 32)]) * float(dot);
+        }
+        y[r - r0] = sum;
+    }
+}
+
+
+__attribute__((target("avx2"))) void quantize_x_block_avx2(const float * x, int len, float & delta,
+                                                           int8_t * quant, int16_t * sums, int sum_count) {
+    const __m256 sign = _mm256_set1_ps(-0.f);
+    __m256 maximum = _mm256_setzero_ps();
+    for (int i = 0; i < len; i += 8)
+        maximum = _mm256_max_ps(maximum, _mm256_andnot_ps(sign, _mm256_loadu_ps(x + i)));
+    auto pair = _mm_max_ps(_mm256_castps256_ps128(maximum), _mm256_extractf128_ps(maximum, 1));
+    pair = _mm_max_ps(pair, _mm_movehl_ps(pair, pair));
+    pair = _mm_max_ss(pair, _mm_shuffle_ps(pair, pair, 1));
+    delta = _mm_cvtss_f32(pair) / 127.f;
+    const __m256 inverse = _mm256_set1_ps(delta > 0.f ? 1.f / delta : 0.f);
+    const __m128i ones8 = _mm_set1_epi8(1), ones16 = _mm_set1_epi16(1);
+    int group = 0;
+    for (; group < len / 16; ++group) {
+        const auto lo = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + 16 * group), inverse));
+        const auto hi = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + 16 * group + 8), inverse));
+        const auto l = _mm_packs_epi32(_mm256_castsi256_si128(lo), _mm256_extracti128_si256(lo, 1));
+        const auto h = _mm_packs_epi32(_mm256_castsi256_si128(hi), _mm256_extracti128_si256(hi, 1));
+        const auto q = _mm_max_epi8(_mm_packs_epi16(l, h), _mm_set1_epi8(-127));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(quant + 16 * group), q);
+        auto sum = _mm_madd_epi16(_mm_maddubs_epi16(ones8, q), ones16);
+        sum = _mm_hadd_epi32(sum, sum);
+        sum = _mm_hadd_epi32(sum, sum);
+        sums[group] = int16_t(_mm_cvtsi128_si32(sum));
+    }
+    std::fill(sums + group, sums + sum_count, int16_t{0});
+}
+
 bool have_avx2() {
     static const bool v = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
     return v;
@@ -503,44 +610,70 @@ void matvec(BlockFn f, int bb, const uint8_t * W, int cols, const Xq & x, int r0
 }
 }  // namespace
 
-void quantize_x(const float * x, int cols, Xq & out) {
-    const int nb = (cols + 255) / 256;  // a last block shorter than 256 (a multiple of 16) for NVFP4 rows of e.g. 1152
+void quantize_x(const float * x, int cols, Xq & out, int block) {
+    if (block != 32 && block != 256) throw std::invalid_argument("unsupported expert activation block");
+    const int nb = (cols + block - 1) / block;
+    const int sum_count = block / 16;
+    out.block = block;
     out.cols = cols;
     out.q.resize(size_t(cols));
     out.d.resize(size_t(nb));
-    out.sum16.resize(size_t(nb) * 16);
+    out.sum16.resize(size_t(nb) * sum_count);
     for (int k = 0; k < nb; ++k) {
-        const float * xb = x + 256 * k;
-        const int len = std::min(256, cols - 256 * k);
+        const float * xb = x + block * k;
+        const int len = std::min(block, cols - block * k);
+#ifdef TQ_KQ_X86
+        if (have_avx2()) {
+            quantize_x_block_avx2(xb, len, out.d[size_t(k)], out.q.data() + block * k, out.sum16.data() + sum_count * k, sum_count);
+            continue;
+        }
+#endif
         float amax = 0.f;
         for (int i = 0; i < len; ++i) amax = std::max(amax, std::fabs(xb[i]));
         const float d = amax / 127.f, id = d > 0.f ? 1.f / d : 0.f;
         out.d[size_t(k)] = d;
-        for (int g = 0; g < 16; ++g) {
+        for (int g = 0; g < sum_count; ++g) {
             int s = 0;
-            if (16 * g >= len) { out.sum16[size_t(16 * k + g)] = 0; continue; }
+            if (16 * g >= len) { out.sum16[size_t(sum_count * k + g)] = 0; continue; }
             for (int i = 0; i < 16; ++i) {
                 const int v = int(std::lrintf(xb[16 * g + i] * id));
-                out.q[size_t(256 * k + 16 * g + i)] = int8_t(std::clamp(v, -127, 127));
-                s += out.q[size_t(256 * k + 16 * g + i)];
+                out.q[size_t(block * k + 16 * g + i)] = int8_t(std::clamp(v, -127, 127));
+                s += out.q[size_t(block * k + 16 * g + i)];
             }
-            out.sum16[size_t(16 * k + g)] = int16_t(s);
+            out.sum16[size_t(sum_count * k + g)] = int16_t(s);
         }
     }
 }
 
-bool kq_supported(uint32_t type) { return block_bytes(type) != 0; }
-int64_t kq_row_bytes(uint32_t type, int cols) { return type == kNVFP4 ? int64_t(cols / 64) * 36 : int64_t(cols / 256) * block_bytes(type); }
+bool kq_supported(uint32_t type) { return type == kQ8 || block_bytes(type) != 0; }
+int64_t kq_row_bytes(uint32_t type, int cols) { if (type == kQ8) return int64_t(cols / 32) * 34; return type == kNVFP4 ? int64_t(cols / 64) * 36 : int64_t(cols / 256) * block_bytes(type); }
 
 void kq_matvec_scalar(uint32_t type, const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
-    if (type == kNVFP4) { nvfp4_rows_scalar(W, cols, x, r0, r1, y); return; }
+    if (type == kQ8) {
+        (x.block == 32 ? q8_rows_scalar<32> : q8_rows_scalar<256>)(W, cols, x, r0, r1, y);
+        return;
+    }
+    if (type == kNVFP4) {
+        (x.block == 32 ? nvfp4_rows_scalar<32> : nvfp4_rows_scalar<256>)(W, cols, x, r0, r1, y);
+        return;
+    }
+    if (x.block != 256) throw std::invalid_argument("K-quant weights require 256-column activation blocks");
     const BlockFn f = type == kQ2K ? q2k_block : type == kQ3K ? q3k_block : type == kQ4K ? q4k_block : type == kQ5K ? q5k_block : q6k_block;
     matvec(f, block_bytes(type), W, cols, x, r0, r1, y);
 }
 
 void kq_matvec(uint32_t type, const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
+    if (x.block != 256 && type != kNVFP4 && type != kQ8) throw std::invalid_argument("K-quant weights require 256-column activation blocks");
 #ifdef TQ_KQ_X86
-    if (have_avx2() && type == kNVFP4) { nvfp4_rows_avx2(W, cols, x, r0, r1, y); return; }
+    if (have_avx2() && type == kQ8) {
+        (x.block == 32 ? q8_rows_avx2<32> : q8_rows_avx2<256>)(W, cols, x, r0, r1, y);
+        return;
+    }
+    if (have_avx2() && type == kNVFP4) {
+        const Xq * x_ptr = &x;
+        (x.block == 32 ? nvfp4_rows_avx2<1, 32> : nvfp4_rows_avx2<1, 256>)(W, cols, &x_ptr, r0, r1, &y);
+        return;
+    }
     if (have_avx2()) {
         (type == kQ2K ? q2k_rows_avx2 : type == kQ3K ? q3k_rows_avx2 : type == kQ4K ? q4k_rows_avx2 : type == kQ5K ? q5k_rows_avx2
                                                                                                       : q6k_rows_avx2)(W, cols, x, r0, r1, y);
@@ -551,7 +684,22 @@ void kq_matvec(uint32_t type, const uint8_t * W, int cols, const Xq & x, int r0,
 }
 
 void kq_matmul(uint32_t type, const uint8_t * W, int cols, const Xq * const * x, int m, int r0, int r1, float * const * y) {
+    for (int j = 0; j < m; ++j) {
+        if (x[j]->block != x[0]->block || (x[j]->block != 256 && type != kNVFP4 && type != kQ8))
+            throw std::invalid_argument("incompatible activation quant blocks in expert matmul");
+    }
 #ifdef TQ_KQ_X86
+    if (have_avx2() && type == kNVFP4) {
+        int j = 0;
+        const bool short_block = m > 0 && x[0]->block == 32;
+        const auto mat4 = short_block ? nvfp4_rows_avx2<4, 32> : nvfp4_rows_avx2<4, 256>;
+        const auto mat2 = short_block ? nvfp4_rows_avx2<2, 32> : nvfp4_rows_avx2<2, 256>;
+        const auto mat1 = short_block ? nvfp4_rows_avx2<1, 32> : nvfp4_rows_avx2<1, 256>;
+        for (; j + 4 <= m; j += 4) mat4(W, cols, x + j, r0, r1, y + j);
+        if (j + 2 <= m) { mat2(W, cols, x + j, r0, r1, y + j); j += 2; }
+        if (j < m) mat1(W, cols, x + j, r0, r1, y + j);
+        return;
+    }
     if (have_avx2() && (type == kQ4K || type == kQ5K)) { q45k_rows_mm_avx2(type == kQ5K, W, cols, x, m, r0, r1, y); return; }
     if (have_avx2() && type == kQ6K) { q6k_rows_mm_avx2(W, cols, x, m, r0, r1, y); return; }
 #endif

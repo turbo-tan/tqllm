@@ -9,14 +9,14 @@
 
 namespace tqllm { namespace cpu {
 
-// x quantised per 256 values: q[k], d[k / 256] (x = q * d), sums of q per 16 values (the K-quant min terms)
+// x = q[k] * d[k / block], with sums per 16 values for K-quant min terms
 struct Xq {
-    int cols = 0;
+    int cols = 0, block = 256;
     std::vector<int8_t> q;
     std::vector<float> d;
     std::vector<int16_t> sum16;
 };
-void quantize_x(const float * x, int cols, Xq & out);  // cols: a multiple of 256 (NVFP4 rows: of 64; the last block shorter)
+void quantize_x(const float * x, int cols, Xq & out, int block = 256);  // block 32 only for Q8_0/NVFP4
 
 // GGML type ids: Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, NVFP4 40 (ggml's: per 64, 4 UE4M3 scales; no K-quant mins)
 bool kq_supported(uint32_t type);

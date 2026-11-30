@@ -14,7 +14,7 @@ layout(std430, binding = WBINDING) readonly buffer Weights { uint w32[]; };
 layout(std430, binding = WBINDING) readonly buffer Weights { uint16_t w16[]; };
 #endif
 
-#if FMT == 0
+#if FMT == 0 || FMT == 30
 const uint BLOCK_WORDS = 16u, BLOCK_COLS = 16u;
 #elif FMT == 12
 const uint BLOCK_WORDS = 36u, BLOCK_COLS = 256u;
@@ -51,6 +51,10 @@ void chunk_values(uint base, uint ci, out float v[16], out uint i0, out uint i1)
     for (uint k = 0u; k < 16u; ++k) v[k] = uintBitsToFloat(w32[base + ci * 16u + k]);
     i0 = ci * 16u;
     i1 = i0 + 8u;
+#elif FMT == 30
+    i0 = ci * 16u;
+    i1 = i0 + 8u;
+    for (uint k = 0u; k < 16u; ++k) v[k] = uintBitsToFloat(uint(w16[base + i0 + k]) << 16u);
 #elif FMT == 12 || FMT == 13
     const uint b = ci >> 4, c = ci & 15u, j = c >> 2, q = c & 3u;
     const uint bb = base + b * BLOCK_WORDS;

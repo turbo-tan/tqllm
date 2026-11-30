@@ -147,7 +147,7 @@ void inkling2_unflip_static_taps(const float * gguf_ck, float * static_kc, size_
 
 bool inkling2_gguf_is(const GgufFile & f) { return f.has("general.architecture") && f.str("general.architecture") == "inkling2_loop"; }
 
-std::vector<std::string> inkling2_gguf_adapt(GgufFile & f) {
+std::vector<std::string> inkling2_gguf_adapt(GgufFile & f, InklingExpertLayout layout) {
     if (!inkling2_gguf_is(f)) throw std::runtime_error("inkling2 GGUF: " + f.path + " is not an inkling2_loop GGUF");
     const std::string S = "inkling2_loop.", A = "inkling2-loop.";
     auto src_num = [&](const std::string & k) {
@@ -244,7 +244,7 @@ std::vector<std::string> inkling2_gguf_adapt(GgufFile & f) {
             if (t.ne[1] < rows_keep) throw std::runtime_error("inkling2 GGUF: " + n + " has fewer rows than the vocabulary");
             t.ne[1] = rows_keep; t.bytes = rows_keep * rb;
         }
-        if (t.type == GGML_BF16 || t.type == GGML_Q8_0) {
+        if (t.type == GGML_BF16 || t.type == GGML_Q8_0 || (layout == InklingExpertLayout::gguf_rows && t.type == GGML_F32)) {
             if (t.type == GGML_Q8_0) ++dense_converted["Q8_0"];
             return t;
         }
@@ -256,8 +256,10 @@ std::vector<std::string> inkling2_gguf_adapt(GgufFile & f) {
         const GgufTensor w = at(n);
         if (w.ne.size() != 3 || w.ne[2] != uint64_t(E) || row0 + nrows > w.ne[1]) throw std::runtime_error("inkling2 GGUF: " + n + " shape " + gguf_shape_string(w));
         const uint64_t cols = w.ne[0], rb = row_bytes(w.type, cols, n), per = rb * w.ne[1];
-        if (w.type == GGML_Q8_0) {  // as stored: the engine's Q8 rows kernels read d x int8 exactly
-            GgufTensor t; t.type = GGML_Q8_0; t.ne = {cols, nrows, w.ne[2]}; t.bytes = rb * nrows * w.ne[2]; t.file = w.file;
+        if (layout == InklingExpertLayout::gguf_rows && w.type != GGML_NVFP4 && w.type != GGML_Q8_0)
+            throw std::runtime_error("inkling2 GGUF: unsupported native expert format " + type_str(w.type) + " in " + n);
+        if (w.type == GGML_Q8_0 || layout == InklingExpertLayout::gguf_rows) {
+            GgufTensor t; t.type = w.type; t.ne = {cols, nrows, w.ne[2]}; t.bytes = rb * nrows * w.ne[2]; t.file = w.file;
             for (uint64_t e = 0; e < w.ne[2]; ++e) {
                 GgufTensor p; p.file = w.file; p.offset = w.offset + e * per + row0 * rb; p.bytes = rb * nrows;
                 t.parts.push_back(p);
@@ -368,7 +370,7 @@ std::vector<std::string> inkling2_gguf_adapt(GgufFile & f) {
             if (r.ne.size() != 2) throw std::runtime_error("inkling2 GGUF: attn_rel_bias shape");
             const uint64_t dr = r.ne[0], ext = r.ne[1];
             const std::string nm = d + "attn_rel_bias.weight";
-            T[d + "attn_rel_proj.weight"] = built({ext, dr}, GGML_BF16, [r, nm, dr, ext, read_f32] {
+            T[d + "attn_rel_proj.weight"] = built({ext, dr}, layout == InklingExpertLayout::gguf_rows ? GGML_F32 : GGML_BF16, [r, nm, dr, ext, read_f32] {
                 const auto v = read_f32(r, nm);
                 std::vector<float> o(v.size());
                 for (uint64_t e = 0; e < ext; ++e)
@@ -376,12 +378,12 @@ std::vector<std::string> inkling2_gguf_adapt(GgufFile & f) {
                 return o;
             }, nm);
         }
-        T[d + "attn_rel_clip.weight"] = as_bf16(d + "attn_rel_clip.weight");
-        T[d + "attn_q_clip.weight"] = as_bf16(d + "attn_q_clip.weight");
+        T[d + "attn_rel_clip.weight"] = layout == InklingExpertLayout::gguf_rows ? at(d + "attn_rel_clip.weight") : as_bf16(d + "attn_rel_clip.weight");
+        T[d + "attn_q_clip.weight"] = layout == InklingExpertLayout::gguf_rows ? at(d + "attn_q_clip.weight") : as_bf16(d + "attn_q_clip.weight");
         T[d + "attn_post_conv.weight"] = at(d + "attn_post_conv.weight");
         T[d + "ffn_post_conv.weight"] = at(d + "ffn_post_conv.weight");
         T[d + "ffn_norm.weight"] = at(d + "ffn_norm.weight");
-        T[d + "ffn_gate_inp.weight"] = as_bf16(d + "ffn_gate_inp.weight");
+        T[d + "ffn_gate_inp.weight"] = layout == InklingExpertLayout::gguf_rows ? at(d + "ffn_gate_inp.weight") : as_bf16(d + "ffn_gate_inp.weight");
         T[d + "exp_probs_b.bias"] = at(d + "exp_probs_b.bias");
         if (has(d + "ffn_gate_up_exps.weight")) {  // [gate rows 0 .. I); up rows I .. 2 I) per expert (the converter de-interleaved w13)
             const GgufTensor gu = at(d + "ffn_gate_up_exps.weight");
@@ -393,12 +395,24 @@ std::vector<std::string> inkling2_gguf_adapt(GgufFile & f) {
             T[d + "ffn_up_exps.weight"] = experts(d + "ffn_up_exps.weight", 0, uint64_t(I), d + "ffn_up_exps.scale");
         }
         T[d + "ffn_down_exps.weight"] = experts(d + "ffn_down_exps.weight", 0, uint64_t(D), d + "ffn_down_exps.scale");
+        if (layout == InklingExpertLayout::gguf_rows) {
+            for (const std::string projection : {"gate", "up", "down"}) {
+                const std::string dest = d + "ffn_" + projection + "_exps";
+                const std::string source = projection != "down" && has(d + "ffn_gate_up_exps.weight")
+                    ? d + "ffn_gate_up_exps.scale" : dest + ".scale";
+                if (T.at(dest + ".weight").type != GGML_NVFP4 || !has(source)) continue;
+                auto scale = at(source);
+                if (scale.type != GGML_F32 || scale.ne != std::vector<uint64_t>{uint64_t(E)})
+                    throw std::runtime_error("inkling2 GGUF: " + source + " is not F32 [experts]");
+                T[dest + ".scale"] = std::move(scale);
+            }
+        }
         if (l >= core0 && l < core1)
             for (const char * g : {"q", "k", "v", "ffn"}) {
                 const std::string s = d + "loop_" + g + "_ctrl_", o = d + "loop_ctrl_" + g + "_";
-                T[o + "down.weight"] = as_bf16(s + "down.weight");
-                T[o + "gain.weight"] = as_bf16(s + "gain.weight");
-                T[o + "forget.weight"] = as_bf16(s + "forget.weight");
+                T[o + "down.weight"] = layout == InklingExpertLayout::gguf_rows ? at(s + "down.weight") : as_bf16(s + "down.weight");
+                T[o + "gain.weight"] = layout == InklingExpertLayout::gguf_rows ? at(s + "gain.weight") : as_bf16(s + "gain.weight");
+                T[o + "forget.weight"] = layout == InklingExpertLayout::gguf_rows ? at(s + "forget.weight") : as_bf16(s + "forget.weight");
             }
     }
     for (const auto & [t, c] : dense_converted)

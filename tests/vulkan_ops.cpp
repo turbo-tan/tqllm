@@ -2,12 +2,15 @@
 // when the machine has no Vulkan GPU. --bench: matvec bandwidth on decode-sized matrices.
 #include "dequant.hpp"
 #include "gguf.hpp"
+#include "models/inkling2/loop/inkling2_gguf.hpp"
 #include "vk_device.hpp"
 #include "vk_layout.hpp"
 #include "vk_shaders.hpp"
 #include "cpu_kquant.hpp"
 #include "cpu_moe.hpp"
+#include "inkling_situ.hpp"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -73,6 +76,163 @@ std::vector<float> randoms(size_t n, float lo = -1.f, float hi = 1.f) {
 }
 float sigmoid(float x) { return 1.f / (1.f + std::exp(-x)); }
 bool close(double a, double b, double tol) { return std::isfinite(a) && std::abs(a - b) <= tol; }
+
+void test_inkling_projections(vk::Device & d, const std::string & path) {
+    auto file = gguf_open(path);
+    inkling2_gguf_adapt(file, InklingExpertLayout::gguf_rows);
+    for (const char * name : {"blk.0.attn_q.weight", "blk.0.attn_sink.weight"}) {
+        const auto & matrix = file.tensors.at(name);
+        const uint32_t cols = matrix.ne.at(0), rows = matrix.ne.at(1);
+        if (matrix.type != GGML_Q8_0 && matrix.type != GGML_BF16) throw std::runtime_error(name);
+        const auto packed = file.read(matrix);
+        const auto x = randoms(cols);
+        auto w = upload(d, packed.data(), packed.size()), input = upload(d, x), out = d.device_buffer(rows * 4);
+        const bool bf16 = matrix.type == GGML_BF16;
+        const uint32_t push[] = {cols, rows, bf16 ? cols : words(matrix.type, cols), 0};
+        Graph graph(d);
+        graph.dispatch(d.pipeline(bf16 ? "matvec_bf16" : "matvec_q8_0"), {w, input, out}, push, sizeof(push), rows);
+        graph.run();
+        auto result = download(d, out, rows);
+        std::vector<float> row(cols);
+        double worst = 0;
+        for (uint32_t r = 0; r < rows; ++r) {
+            dequantize_host(matrix.type, packed.data() + r * (packed.size() / rows), row.data(), cols);
+            double ref = 0, mag = 0;
+            for (uint32_t c = 0; c < cols; ++c) {
+                const double product = double(row[c]) * x[c];
+                ref += product;
+                mag += std::abs(product);
+            }
+            worst = std::max(worst, std::abs(result[r] - ref) / (mag + 1e-12));
+            expect(close(result[r], ref, 1e-5 * mag + 1e-7), name);
+        }
+        std::printf("%s rows=%u cols=%u max normalized error %.3g\n", name, rows, cols, worst);
+    }
+}
+
+void test_inkling_batch_projections(vk::Device & d) {
+    constexpr uint32_t cols = 2304, rows = 137, count = 4;
+    const auto x = randoms(cols * count);
+    const auto input = upload(d, x);
+    const auto result = d.device_buffer(rows * count * sizeof(float));
+    auto single_input = d.device_buffer(cols * sizeof(float));
+    const auto single_result = d.device_buffer(rows * sizeof(float));
+    for (uint32_t type : {GGML_Q8_0, GGML_F32, GGML_BF16}) {
+        const bool q8 = type == GGML_Q8_0;
+        std::vector<unsigned char> bytes;
+        if (q8) {
+            const auto packed = random_rows(type, cols, rows);
+            bytes = vk::q8_split(packed.data(), size_t(cols) * rows / 32);
+        } else {
+            const auto values = randoms(size_t(cols) * rows, -0.5f, 0.5f);
+            bytes.resize(values.size() * (type == GGML_F32 ? 4 : 2));
+            if (type == GGML_F32) std::memcpy(bytes.data(), values.data(), bytes.size());
+            else for (size_t i = 0; i < values.size(); ++i) {
+                const uint16_t bf16 = uint16_t(std::bit_cast<uint32_t>(values[i]) >> 16u);
+                std::memcpy(bytes.data() + 2 * i, &bf16, 2);
+            }
+        }
+        const auto weight = upload(d, bytes.data(), bytes.size());
+        const char * scalar = q8 ? "mvq8_r2" : type == GGML_F32 ? "matvec_f32" : "matvec_bf16";
+        const uint32_t push[] = {cols, rows, q8 ? vk::q8_d_word(size_t(cols) * rows / 32) : cols, 0};
+        const uint32_t groups = q8 ? (rows + 1) / 2 : rows;
+        const auto dispatch = [&](Graph & graph, const std::string & kernel, const Buffer & in, const Buffer & out) {
+            if (q8) graph.dispatch(d.pipeline(kernel), {weight, in, out, weight}, push, sizeof(push), groups);
+            else graph.dispatch(d.pipeline(kernel), {weight, in, out}, push, sizeof(push), groups);
+        };
+        Graph batch(d), one(d);
+        dispatch(batch, std::string(scalar) + "_q4", input, result);
+        dispatch(one, scalar, single_input, single_result);
+        batch.run();
+        const auto combined = download(d, result, rows * count);
+        for (uint32_t t = 0; t < count; ++t) {
+            d.upload(single_input, 0, x.data() + t * cols, cols * sizeof(float));
+            one.run();
+            const auto expected = download(d, single_result, rows);
+            expect(std::memcmp(combined.data() + t * rows, expected.data(), rows * sizeof(float)) == 0,
+                   "Inkling batch projection matches type " + std::to_string(type));
+        }
+    }
+}
+
+void test_inkling_kv_checkpoints(vk::Device & d) {
+    constexpr uint32_t width = 128, ring = 8, count = 4, start = 6;
+    constexpr size_t history_cells = 6 * width;
+    const auto k = randoms(count * width), v = randoms(count * width);
+    const auto w = upload(d, randoms(2 * width * 4, -0.2f, 0.2f));
+    const auto current = randoms(history_cells);
+    const auto dyn_values = randoms(count * 8, -0.2f, 0.2f);
+    const auto batch_k = upload(d, k), batch_v = upload(d, v), batch_dyn = upload(d, dyn_values);
+    auto history = d.device_buffer(count * history_cells * sizeof(float));
+    auto one_history = upload(d, current);
+    auto keys = d.device_buffer(ring * width * sizeof(uint16_t));
+    auto values = d.device_buffer(ring * width * sizeof(uint16_t));
+    auto one_keys = d.device_buffer(ring * width * sizeof(uint16_t));
+    auto one_values = d.device_buffer(ring * width * sizeof(uint16_t));
+    const std::vector<uint16_t> zero(ring * width);
+    for (auto * buffer : {&keys, &values, &one_keys, &one_values})
+        d.upload(*buffer, 0, zero.data(), zero.size() * sizeof(uint16_t));
+    d.upload(history, 0, current.data(), current.size() * sizeof(float));
+    auto one_k = d.device_buffer(width * sizeof(float)), one_v = d.device_buffer(width * sizeof(float));
+    auto one_dyn = d.device_buffer(8 * sizeof(float));
+    auto step = d.host_buffer(2 * sizeof(uint32_t));
+    const struct { uint32_t width, ring, full; float clip, eps; } push{width, ring, 1, 3.f, 1e-6f};
+    Graph batch(d), single(d);
+    batch.dispatch(d.pipeline("inkling_kv_update_q4"),
+        {batch_k, batch_v, w, history, keys, values, step, batch_dyn}, &push, sizeof(push), 1, 2);
+    single.dispatch(d.pipeline("inkling_kv_update"),
+        {one_k, one_v, w, one_history, one_keys, one_values, step, one_dyn}, &push, sizeof(push), 1, 2);
+    auto * position = static_cast<uint32_t *>(step.mapped) + 1;
+    *position = start;
+    batch.run();
+    std::vector<float> ref(history_cells), got(history_cells);
+    for (uint32_t t = 0; t < count; ++t) {
+        *position = start + t;
+        d.upload(one_k, 0, k.data() + t * width, width * sizeof(float));
+        d.upload(one_v, 0, v.data() + t * width, width * sizeof(float));
+        d.upload(one_dyn, 0, dyn_values.data() + t * 8, 8 * sizeof(float));
+        single.run();
+        d.download(one_history, 0, ref.data(), history_cells * sizeof(float));
+        const size_t slot = t + 1 < count ? t + 1 : 0;
+        d.download(history, slot * history_cells * sizeof(float), got.data(), history_cells * sizeof(float));
+        expect(std::memcmp(ref.data(), got.data(), history_cells * sizeof(float)) == 0,
+               "Inkling KV convolution checkpoint " + std::to_string(t + 1));
+    }
+    for (const auto & pair : {std::pair{&keys, &one_keys}, std::pair{&values, &one_values}}) {
+        std::vector<uint16_t> full(ring * width), serial(full.size());
+        d.download(*pair.first, 0, full.data(), full.size() * sizeof(uint16_t));
+        d.download(*pair.second, 0, serial.data(), serial.size() * sizeof(uint16_t));
+        expect(full == serial, "Inkling four-token KV ring matches serial across wrap");
+    }
+}
+
+void test_bf16_matvec(vk::Device & d) {
+    constexpr uint32_t rows = 7, cols = 2304;
+    std::vector<uint16_t> weights(rows * cols);
+    for (size_t i = 0; i < weights.size(); ++i)
+        weights[i] = uint16_t(0x3e00u + ((i * 73u) % 512u) + ((i & 2u) ? 0x8000u : 0u));
+    auto x = randoms(cols);
+    Buffer wb = upload(d, weights.data(), weights.size() * 2), xb = upload(d, x);
+    Buffer yb = upload(d, std::vector<float>(rows, 0.5f));
+    for (uint32_t accumulate : {0u, 1u}) {
+        Graph graph(d);
+        const uint32_t push[] = {cols, rows, cols, accumulate};
+        graph.dispatch(d.pipeline("matvec_bf16"), {wb, xb, yb}, push, sizeof(push), rows);
+        graph.run();
+        auto y = download(d, yb, rows);
+        for (uint32_t r = 0; r < rows; ++r) {
+            std::vector<float> row(cols);
+            dequantize_host(GGML_BF16, weights.data() + r * cols, row.data(), cols);
+            double ref = 0, magnitude = 0;
+            for (uint32_t c = 0; c < cols; ++c) {
+                double product = double(row[c]) * x[c];
+                ref += product;
+                magnitude += std::abs(product);
+            }
+            expect(close(y[r], (1 + accumulate) * ref, 2e-5 * magnitude), "BF16 matvec row " + std::to_string(r));
+        }
+    }
+}
 
 void test_matvec(vk::Device & d) {
     for (uint32_t type : {GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K})
@@ -356,6 +516,129 @@ void test_batch_kernels(vk::Device & d) {
 
 // GPU-resident expert rows (kq_rows.comp) bit-identical to the CPU experts (cpu_kquant.cpp) on the same int8 activation,
 // for every format and both shapes of the Qwen3.6 MoE (2048 -> 512 gate / up, 512 -> 2048 down), several hits per token
+// the card's SiTU + int8 requantization equals situ::activate (the CPU path of a non-resident expert) bit for bit, on
+// random rows with extremes, both activation block sizes and a short last block (ff 1152 = 4.5 x 256)
+void test_inkling_activation_blocks(vk::Device & d) {
+    constexpr uint32_t cols = 1152, nh = 3;
+    const float gc = 4.f, uc = 25.f;
+    std::normal_distribution<float> nd(0.f, 3.f);
+    std::vector<float> gu(size_t(2) * nh * cols);
+    std::uniform_real_distribution<float> mag(-3.f, 2.3f);  // |x| from 1e-3 to 200, both signs
+    for (size_t i = 0; i < gu.size(); ++i) gu[i] = (i % 2 ? nd(rng) : std::copysign(std::pow(10.f, mag(rng)), nd(rng)));
+    const float extremes[] = {0.f, -0.f, 1e-30f, -1e-30f, 1e-8f, 40.f, -40.f, 90.f, -90.f, 300.f, -300.f, 1e6f, -1e6f};
+    for (size_t i = 0; i < std::size(extremes); ++i) { gu[i * 7] = extremes[i]; gu[cols + i * 11] = extremes[i]; }
+    for (uint32_t i = 0; i < cols; ++i) gu[size_t(2) * 2 * cols + i] = 0.f;  // hit 2: an all-zero gate (scale 0)
+    struct { uint32_t count, slots[8]; float factors[16]; } hits{nh, {}, {1.f, 1.f, 0.37f, 2.5f, 1.f, 1.f}};
+    auto gate = upload(d, gu), selected = upload(d, &hits, sizeof(hits));
+    for (uint32_t block : {32u, 256u}) {
+        const uint32_t blocks = (cols + block - 1) / block;
+        std::vector<float> scales(size_t(nh) * blocks + 1, -1.f);
+        std::vector<int8_t> quantized(size_t(nh) * cols + 4, -128);
+        auto scale_buffer = upload(d, scales);
+        auto output = upload(d, quantized.data(), quantized.size());
+        const struct { uint32_t cols, block; float gate, up, inv_gate, inv_up; } push{cols, block, gc, uc, 1.f / gc, 1.f / uc};
+        Graph graph(d);
+        graph.dispatch(d.pipeline("inkling_expert_activate"), {gate, selected, output, scale_buffer}, &push, sizeof(push), (cols + 255) / 256, nh);
+        graph.run();
+        d.download(output, 0, quantized.data(), quantized.size());
+        d.download(scale_buffer, 0, scales.data(), scales.size() * sizeof(float));
+        for (uint32_t h = 0; h < nh; ++h) {
+            std::vector<float> g(gu.begin() + size_t(2 * h) * cols, gu.begin() + size_t(2 * h + 1) * cols);
+            cpu::Xq x;
+            situ::activate(g.data(), gu.data() + size_t(2 * h + 1) * cols, cols, hits.factors[2 * h], hits.factors[2 * h + 1], gc, uc, int(block), x);
+            for (uint32_t i = 0; i < cols; ++i)  // the AVX2 path (activate) equals the scalar one
+                expect(situ::u32(g[i]) == situ::u32(situ::value(gu[size_t(2 * h) * cols + i] * hits.factors[2 * h], gu[size_t(2 * h + 1) * cols + i] * hits.factors[2 * h + 1], gc, 1.f / gc, uc, 1.f / uc)),
+                       "SiTU AVX2 != scalar at " + std::to_string(i));
+            for (uint32_t b = 0; b < blocks; ++b)
+                if (std::memcmp(&x.d[b], &scales[size_t(h) * blocks + b], 4)) {
+                    uint32_t at = b * block;  // the CPU block max
+                    for (uint32_t i = b * block; i < std::min(cols, (b + 1) * block); ++i) if (std::fabs(g[i]) > std::fabs(g[at])) at = i;
+                    const float gi = gu[size_t(2 * h) * cols + at] * hits.factors[2 * h], ui = gu[size_t(2 * h + 1) * cols + at] * hits.factors[2 * h + 1];
+                    std::printf("SiTU mismatch h %u block %u (%u): card scale %a cpu %a; max at %u: g %a u %a cpu v %a\n", h, b, block, scales[size_t(h) * blocks + b], x.d[b], at, gi, ui, g[at]);
+                    break;
+                }
+            expect(std::memcmp(x.d.data(), scales.data() + size_t(h) * blocks, blocks * sizeof(float)) == 0, "SiTU block scales: card != CPU");
+            expect(std::memcmp(x.q.data(), quantized.data() + size_t(h) * cols, cols) == 0, "SiTU int8 values: card != CPU");
+        }
+        expect(scales.back() == -1.f && quantized[size_t(nh) * cols] == -128, "activation tail guard");
+    }
+    // accuracy against the libm formula (the exact steps above replace std::tanh / std::exp)
+    float worst = 0.f;
+    for (int i = 0; i < 20000; ++i) {
+        const float g = nd(rng) * 3.f, u = nd(rng) * 10.f;
+        const double ref = double(gc) * std::tanh(double(g) / gc) / (1.0 + std::exp(-double(g))) * double(uc) * std::tanh(double(u) / uc);
+        const float v = situ::value(g, u, gc, 1.f / gc, uc, 1.f / uc);
+        worst = std::max(worst, float(std::abs(v - ref) / std::max(1e-3, std::abs(ref))));
+    }
+    expect(worst < 1e-5f, "SiTU accuracy vs libm: " + std::to_string(worst));
+}
+
+void test_nvfp4_rows(vk::Device & d, bool bench, const GgufFile * weights = nullptr, uint32_t format = GGML_NVFP4, bool fma_dot = false, int activation_block = 256, uint32_t row_lanes = 16) {
+    for (const uint32_t cols : {1152u, 2304u}) {
+        const uint32_t rows = weights ? (cols == 1152 ? 2304u : 1152u) : bench ? 2304u : 111u;
+        const size_t rb = size_t(cpu::kq_row_bytes(format, int(cols)));
+        std::vector<char> pool;
+        if (weights) {
+            const auto & w = weights->tensors.at(cols == 1152 ? "blk.0.ffn_down_exps.weight" : "blk.0.ffn_gate_exps.weight");
+            if (w.type != GGML_NVFP4 || w.ne[0] != cols || w.ne[1] != rows || w.parts.size() < 3)
+                throw std::runtime_error("expected Inkling NVFP4 expert rows");
+            for (size_t expert : {0, 57, 121}) {
+                const auto bytes = weights->read(w.parts.at(expert));
+                pool.insert(pool.end(), bytes.begin(), bytes.end());
+            }
+        } else {
+            const auto fixture = random_rows(format, cols, rows * 3);
+            pool.assign(fixture.begin(), fixture.end());
+        }
+        const uint32_t count = 2, slots[] = {2, 0};
+        uint32_t hits[17] = {count, slots[0], slots[1]};
+        std::vector<cpu::Xq> activations(count);
+        std::vector<int8_t> q;
+        std::vector<float> scales;
+        for (auto & activation : activations) {
+            auto x = randoms(cols, -2.f, 2.f);
+            cpu::quantize_x(x.data(), int(cols), activation, activation_block);
+            q.insert(q.end(), activation.q.begin(), activation.q.end());
+            scales.insert(scales.end(), activation.d.begin(), activation.d.end());
+        }
+        Buffer wb = upload(d, pool.data(), pool.size()), qb = upload(d, q.data(), q.size());
+        Buffer sb = upload(d, scales), hb = upload(d, hits, sizeof(hits));
+        Buffer yb = d.device_buffer(count * rows * sizeof(float));
+        const bool q8 = format == GGML_Q8_0;
+        const std::string pipeline = q8
+            ? std::string(fma_dot ? "inkling_q8_rows_fma" : "inkling_q8_rows") + (activation_block == 32 ? "_32" : "")
+            : activation_block == 32 ? (row_lanes == 8 ? "nvfp4_rows_fma8_32" : "nvfp4_rows_32")
+            : !fma_dot ? "nvfp4_rows"
+            : row_lanes == 16 ? "nvfp4_rows_fma" : "nvfp4_rows_fma" + std::to_string(row_lanes);
+        for (uint32_t per_hit : {0u, 1u}) {
+            const uint32_t rows_per_group = 64 / row_lanes;
+            const uint32_t push[] = {cols, rows, uint32_t(rb), per_hit};
+            Graph graph(d);
+            const int reps = bench ? 20 : 1;
+            graph.timestamp(0);
+            for (int i = 0; i < reps; ++i)
+                graph.dispatch(d.pipeline(pipeline), {wb, qb, yb, hb, sb}, push, sizeof(push), (rows + rows_per_group - 1) / rows_per_group, 1, count + 1);
+            graph.barrier();
+            graph.timestamp(1);
+            graph.run();
+            if (bench) graph.run();
+            const auto deltas = d.timestamps(2);
+            const auto y = download(d, yb, count * rows);
+            std::vector<float> ref(rows);
+            for (uint32_t h = 0; h < count; ++h) {
+                cpu::kq_matvec(format, reinterpret_cast<const uint8_t *>(pool.data()) + slots[h] * rows * rb, int(cols), activations[per_hit ? h : 0],
+                               0, int(rows), ref.data());
+                expect(std::memcmp(ref.data(), y.data() + h * rows, rows * sizeof(float)) == 0,
+                       "Inkling GPU expert type " + std::to_string(format) + " differs from CPU at width " + std::to_string(cols));
+            }
+            if (bench) {
+                const double ns = double(deltas[1] - deltas[0]) * d.timestamp_ns() / reps;
+                std::printf("%s %ux%u x%u: %.1f us, %.1f GB/s\n", pipeline.c_str(), rows, cols, count, ns / 1e3, count * rows * rb / ns);
+            }
+        }
+    }
+}
+
 void test_kq_rows(vk::Device & d) {
     for (uint32_t type : {GGML_Q4_K, GGML_Q5_K, GGML_Q6_K})
         for (uint32_t cols : {2048u, 512u}) {
@@ -556,6 +839,108 @@ void test_rope_silu_argmax(vk::Device & d) {
         uint32_t got;
         std::memcpy(&got, res.mapped, 4);
         expect(got == a, "argmax vocab " + std::to_string(vocab) + " got " + std::to_string(got));
+    }
+}
+
+void test_inkling_attention(vk::Device & d, bool fp16_cache) {
+    constexpr uint32_t hd = 128, rel = 16, record = hd * 2 + rel + 1;
+    constexpr uint32_t heads = 6, kv_heads = 2, extent = 101, queries = 7, pos = 137;
+    const uint32_t step[] = {0, pos};
+    auto input = randoms(queries * heads * record, -3.f, 3.f);
+    for (uint32_t q = 0; q < queries; ++q) input[(q * heads + 2) * record + record - 1] = 13.f;
+    const auto weights = randoms(heads * (hd + rel) + rel * extent, -1.4f, 1.4f);
+    auto to_bf16 = [](float x) {
+        uint32_t bits = std::bit_cast<uint32_t>(x);
+        return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+    };
+    auto from_bf16 = [](uint16_t x) { return std::bit_cast<float>(uint32_t(x) << 16); };
+    const auto & pipeline = d.pipeline(fp16_cache ? "inkling_attention_fp16" : "inkling_attention");
+    auto cache_store = [&](float x) { return fp16_cache ? float_to_half(x) : to_bf16(x); };
+    auto cache_load = [&](uint16_t x) { return fp16_cache ? half_to_float(x) : from_bf16(x); };
+    Buffer ib = upload(d, input), wb = upload(d, weights), sb = upload(d, step, sizeof(step));
+    const size_t output_size = queries * heads * hd;
+    for (uint32_t window : {0u, 129u}) {
+        const uint32_t ring = window ? window + queries - 1 : 0;
+        const uint32_t rows = ring ? ring : pos + queries;
+        const auto kf = randoms(size_t(rows) * kv_heads * hd, -1.35f, 1.35f);
+        const auto vf = randoms(kf.size(), -2.f, 2.f);
+        std::vector<uint16_t> k(kf.size()), v(vf.size());
+        std::transform(kf.begin(), kf.end(), k.begin(), cache_store);
+        std::transform(vf.begin(), vf.end(), v.begin(), cache_store);
+        Buffer kb = upload(d, k.data(), k.size() * sizeof(uint16_t));
+        Buffer vb = upload(d, v.data(), v.size() * sizeof(uint16_t));
+        Buffer ob = d.device_buffer(output_size * sizeof(float));
+        struct {
+            uint32_t heads, kv_heads, window, ring, extent, first_query;
+            float q_clip, rel_clip, log_floor, log_alpha;
+        } push{heads, kv_heads, window, ring, extent, 0, 22.627417f, 8.f, 64.f, window ? 0.f : 0.1f};
+        {
+            Graph graph(d);
+            graph.dispatch(pipeline, {ib, kb, vb, wb, ob, sb}, &push, sizeof(push), heads, queries);
+            graph.run();
+        }
+        const auto batch = download(d, ob, output_size);
+        {
+            Graph graph(d);
+            for (uint32_t q = 0; q < queries; ++q) {
+                push.first_query = q;
+                graph.dispatch(pipeline, {ib, kb, vb, wb, ob, sb}, &push, sizeof(push), heads);
+            }
+            graph.run();
+        }
+        const auto single = download(d, ob, output_size);
+        expect(batch == single, "Inkling attention verify block equals individual queries");
+        double worst = 0;
+        for (uint32_t q = 0; q < queries; ++q) {
+            const uint32_t query_pos = pos + q, first = window ? query_pos + 1 - window : 0;
+            const float tau = 1.f + push.log_alpha * std::log(std::max(float(query_pos + 1) / push.log_floor, 1.f));
+            for (uint32_t h = 0; h < heads; ++h) {
+                const uint32_t base = (q * heads + h) * record;
+                const auto kv_row = [=](uint32_t t) { return ((ring ? t % ring : t) * kv_heads + h / (heads / kv_heads)) * hd; };
+                auto query = [&](uint32_t offset, uint32_t count, float clip) {
+                    std::vector<float> out(count);
+                    double norm = 0;
+                    for (uint32_t i = 0; i < count; ++i) {
+                        out[i] = input[base + offset + i] * weights[h * (hd + rel) + offset + i];
+                        norm += double(out[i]) * out[i];
+                    }
+                    const float scale = std::min(1.0, clip / (std::sqrt(norm) + 1e-6));
+                    for (float & x : out)
+                        x = fp16_cache ? (x * scale) * tau : from_bf16(to_bf16(tau * from_bf16(to_bf16(x * scale))));
+                    return out;
+                };
+                const auto qv = query(0, hd, push.q_clip);
+                const auto rv = query(hd, rel, push.rel_clip);
+                const double sink = input[base + record - 1];
+                double max_score = sink;
+                std::vector<double> scores;
+                for (uint32_t t = first; t <= query_pos; ++t) {
+                    double dot = 0;
+                    for (uint32_t i = 0; i < hd; ++i) dot += double(qv[i]) * cache_load(k[kv_row(t) + i]);
+                    dot /= std::sqrt(double(hd));
+                    const uint32_t dist = query_pos - t;
+                    if (dist < extent)
+                        for (uint32_t i = 0; i < rel; ++i)
+                            dot += double(rv[i]) * weights[heads * (hd + rel) + i * extent + dist];
+                    max_score = std::max(max_score, dot);
+                    scores.push_back(dot);
+                }
+                double denom = std::exp(sink - max_score);
+                std::vector<double> value(hd, 0);
+                for (uint32_t t = first; t <= query_pos; ++t) {
+                    const double mass = std::exp(scores[t - first] - max_score);
+                    denom += mass;
+                    for (uint32_t i = 0; i < hd; ++i) value[i] += mass * cache_load(v[kv_row(t) + i]);
+                }
+                for (uint32_t i = 0; i < hd; ++i) {
+                    const double ref = value[i] / denom * sigmoid(input[base + hd + rel + i]);
+                    const auto actual = batch[(q * heads + h) * hd + i];
+                    worst = std::max(worst, std::abs(actual - ref));
+                    expect(close(actual, ref, 3e-5), "Inkling Vulkan attention vs CPU oracle");
+                }
+            }
+        }
+        std::printf("Inkling attention %s window=%u: 7/7 single vs batch, max absolute error %.3g\n", fp16_cache ? "FP16" : "BF16", window, worst);
     }
 }
 
@@ -946,9 +1331,41 @@ int main(int argc, char ** argv) {
         if (argc > 1 && std::string(argv[1]) == "--bench-matmul") { bench_matmul(*d); return 0; }
         if (argc > 1 && std::string(argv[1]) == "--bench-gemm") { bench_gemm(*d, argc > 2 ? argv[2] : ""); return 0; }
         if (argc > 1 && std::string(argv[1]) == "--bench-experts") { bench_kq_rows(*d); bench_kq_gemm(*d); return 0; }
+        if ((argc == 2 || argc == 3) && std::string(argv[1]) == "--bench-nvfp4") {
+            if (argc == 3) {
+                auto weights = gguf_open(argv[2]);
+                inkling2_gguf_adapt(weights, InklingExpertLayout::gguf_rows);
+                test_nvfp4_rows(*d, true, &weights);
+                test_nvfp4_rows(*d, true, &weights, GGML_NVFP4, true);
+            } else {
+                test_nvfp4_rows(*d, true);
+                test_nvfp4_rows(*d, true, nullptr, GGML_NVFP4, true);
+                test_nvfp4_rows(*d, true, nullptr, GGML_NVFP4, true, 256, 8);
+                test_nvfp4_rows(*d, true, nullptr, GGML_Q8_0);
+                test_nvfp4_rows(*d, true, nullptr, GGML_Q8_0, true);
+            }
+            return failures ? 1 : 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--inkling-projections") {
+            test_inkling_projections(*d, argv[2]);
+            return failures ? 1 : 0;
+        }
         test_matvec(*d);
+        test_bf16_matvec(*d);
+        test_inkling_batch_projections(*d);
+        test_inkling_kv_checkpoints(*d);
         test_glu(*d);
         test_kq_rows(*d);
+        test_inkling_activation_blocks(*d);
+        test_nvfp4_rows(*d, false);
+        test_nvfp4_rows(*d, false, nullptr, GGML_Q8_0);
+        test_nvfp4_rows(*d, false, nullptr, GGML_NVFP4, true);
+        test_nvfp4_rows(*d, false, nullptr, GGML_NVFP4, true, 32);
+        test_nvfp4_rows(*d, false, nullptr, GGML_NVFP4, true, 256, 8);
+        test_nvfp4_rows(*d, false, nullptr, GGML_NVFP4, true, 32, 8);
+        test_nvfp4_rows(*d, false, nullptr, GGML_Q8_0, false, 32);
+        test_nvfp4_rows(*d, false, nullptr, GGML_Q8_0, true);
+        test_nvfp4_rows(*d, false, nullptr, GGML_Q8_0, true, 32);
         test_moe_combine(*d);
         test_matmul(*d);
         test_gemm(*d);
@@ -957,6 +1374,8 @@ int main(int argc, char ** argv) {
         test_norm(*d);
         test_rope_silu_argmax(*d);
         test_attention(*d);
+        test_inkling_attention(*d, false);
+        test_inkling_attention(*d, true);
         test_gdn(*d);
     } catch (const std::exception & e) {
         std::cerr << "error: " << e.what() << '\n';

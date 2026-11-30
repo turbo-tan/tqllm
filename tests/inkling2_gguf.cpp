@@ -191,6 +191,26 @@ static void synthetic() {
     b.write();
     const GgufFile src = f;  // the llama.cpp view, for value checks
     GgufFile g = f;
+    GgufFile native = src;
+    bool rejected = false;
+    try { inkling2_gguf_adapt(native, InklingExpertLayout::gguf_rows); }
+    catch (const std::runtime_error & e) { rejected = std::string(e.what()).find("unsupported native expert format") != std::string::npos; }
+    CHECK(rejected, "native layout must reject unsupported experts");
+    native = src;
+    for (const char * n : {"ffn_gate_up_exps.weight", "ffn_down_exps.weight"})
+        native.tensors[std::string("blk.2.") + n] = src.tensors.at(std::string("blk.1.") + n);
+    inkling2_gguf_adapt(native, InklingExpertLayout::gguf_rows);
+    const auto packed = src.read(src.tensors.at("blk.0.ffn_gate_up_exps.weight"));
+    for (const std::string projection : {"gate", "up"}) {
+        const std::string dest = "blk.0.ffn_" + projection + "_exps";
+        const auto & weight = native.tensors.at(dest + ".weight");
+        CHECK(weight.type == GGML_NVFP4 && weight.parts.size() == E, "native expert type and count");
+        const auto bytes = native.read(weight);
+        const size_t per = packed.size() / (2 * E);
+        for (int e = 0; e < E; ++e)
+            CHECK(std::memcmp(bytes.data() + e * per, packed.data() + (2 * e + (projection == "up")) * per, per) == 0, "native expert bytes");
+        CHECK(native.read(native.tensors.at(dest + ".scale")) == src.read(src.tensors.at("blk.0.ffn_gate_up_exps.scale")), "native scales");
+    }
     const auto notes = inkling2_gguf_adapt(g);
     CHECK(g.str("general.architecture") == "inkling2-loop", "arch");
     CHECK(g.str("tokenizer.ggml.pre") == "inkling2", "tokenizer keys kept");
@@ -380,10 +400,30 @@ static void compare_real(const std::string & folder, const std::string & gguf) {
     }
 }
 
+static void check_native_file(const std::string & path) {
+    auto f = gguf_open(path);
+    inkling2_gguf_adapt(f, InklingExpertLayout::gguf_rows);
+    int nvfp4 = 0, q8 = 0;
+    for (int l = 0; l < int(f.num("inkling2-loop.block_count")); ++l) {
+        const std::string prefix = "blk." + std::to_string(l) + ".ffn_";
+        for (const char * proj : {"gate", "up", "down"}) {
+            const auto & w = f.tensors.at(prefix + proj + "_exps.weight");
+            CHECK(w.parts.size() == w.ne.at(2), "native expert slice count");
+            const auto bytes = gguf_tensor_bytes(w.type, {w.ne[0], w.ne[1]}, proj);
+            for (const auto & part : w.parts) CHECK(part.bytes == bytes, "native expert slice length");
+            if (w.type == GGML_NVFP4) ++nvfp4;
+            else if (w.type == GGML_Q8_0) ++q8;
+            else CHECK(false, "unexpected native expert type");
+        }
+    }
+    std::printf("Native expert matrices: %d NVFP4, %d Q8_0\n", nvfp4, q8);
+}
+
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     repack_helpers();
     synthetic();
+    if (argc == 2) check_native_file(argv[1]);
     if (argc == 3) compare_real(argv[1], argv[2]);
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     std::printf("inkling2 GGUF adapter: OK\n");

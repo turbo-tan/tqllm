@@ -59,6 +59,8 @@ public:
     int resident_experts() const;  // experts per layer on the device (of 128)
     // after the load and enable_mtp(): free device memory beyond `margin` holds more resident experts; returns those added
     int grow_residency(size_t margin);
+    // --np: with every expert resident, free memory beyond margin goes to the K / V pool (before the first request)
+    int grow_pool(size_t margin);
     // MTP (mtp.safetensors in dir; before the first forward): every committed token's target taps become draft context.
     // draft(anchor, steps): the first `steps` (<= 7) greedy draft tokens of the block after `anchor` at position length(). verify(tokens, n <= 8): the target over
     // the block (all n logits), then commit(keep): keep its first keep tokens (conv states rolled back, the rest dropped).
@@ -105,6 +107,9 @@ public:
     // a running sequence's K / V pages to host memory (pages back to the pool) and back again; resume_seq: false = no pages yet
     void pause_seq(int seq);
     bool resume_seq(int seq, int tokens);
+    // pages sequence seq still needs for `tokens` positions (a paused one: all of them); pages the pool has free
+    int pages_needed(int seq, int tokens) const;
+    int pages_free() const;
 
 private:
     struct Impl;

@@ -1,0 +1,132 @@
+#version 450
+// Resident NVFP4 experts. Each lane computes one 16-weight group with exact integer products.
+// Walk groups and activation blocks in CPU order so moving an expert between RAM and VRAM
+// preserves its output. Per-expert scales are applied by the caller.
+// Four rows per wave on Polaris. Inkling columns are 1152 or 2304.
+#ifndef ROW_LANES
+#define ROW_LANES 16u
+#endif
+#ifndef ACT_BLOCK
+#define ACT_BLOCK 256u
+#endif
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Weights { uint weights[]; };
+layout(std430, binding = 1) readonly buffer Activation { uint activation[]; };
+layout(std430, binding = 2) writeonly buffer Output { float output_rows[]; };
+#ifdef BATCH_PAIRS
+struct Hit { uint slot, token; float gate_scale, up_scale; };
+layout(std430, binding = 3) readonly buffer Hits { uint count; Hit pair[]; } hits;
+#else
+layout(std430, binding = 3) readonly buffer Hits { uint count; uint slot[8]; float weight[8]; } hits;
+#endif
+layout(std430, binding = 4) readonly buffer Scales { float x_scales[]; };
+layout(push_constant) uniform Push { uint cols, rows, row_bytes, per_hit; } p;
+shared float group_value[64 / ROW_LANES][144];
+shared float block_value[64 / ROW_LANES][(2304u + ACT_BLOCK - 1u) / ACT_BLOCK];
+
+int e2m1(uint code) {
+    const int magnitude = int((0xc8643210u >> (4u * (code & 7u))) & 15u);
+    return (code & 8u) == 0u ? magnitude : -magnitude;
+}
+
+#if defined(FMA_DOT)
+vec4 fp4_float(uint codes, uint shift) {
+    const uvec4 nibble = (uvec4(codes) >> (uvec4(0, 8, 16, 24) + shift)) & 15u;
+    const vec4 mag = vec4((uvec4(0xc8643210u) >> (4u * (nibble & 7u))) & 15u);
+    return uintBitsToFloat(floatBitsToUint(mag) ^ ((nibble & 8u) << 28u));
+}
+#endif
+
+float ue4m3_half(uint byte_value) {
+    const uint code = byte_value & 127u;
+    const uint exponent = code >> 3u, mantissa = code & 7u;
+    if (code == 127u) return 0.0;
+    if (exponent == 0u) return float(mantissa) * (1.0 / 1024.0);
+    return uintBitsToFloat(((exponent + 119u) << 23u) | (mantissa << 20u));
+}
+
+float group_dot(uint group, uint row_base, uint x_pair) {
+    const uint sub = group & 3u, block = row_base + (group / 4u) * 9u;
+    const uint packed_lo = weights[block + 1u + 2u * sub];
+    const uint packed_hi = weights[block + 2u + 2u * sub];
+    const float scale = ue4m3_half(weights[block] >> (8u * sub));
+    const uint x_base = x_pair * (p.cols / 4u) + 4u * group;
+#if defined(FMA_DOT)
+    // The four dot products operate on values normalized by 127. The maximum
+    // rescaled sum is 24384, so rounding recovers its exact integer value.
+    const float sum = dot(fp4_float(packed_lo, 0u), unpackSnorm4x8(activation[x_base]))
+        + dot(fp4_float(packed_hi, 0u), unpackSnorm4x8(activation[x_base + 1u]))
+        + dot(fp4_float(packed_lo, 4u), unpackSnorm4x8(activation[x_base + 2u]))
+        + dot(fp4_float(packed_hi, 4u), unpackSnorm4x8(activation[x_base + 3u]));
+    return scale * roundEven(sum * 127.0);
+#else
+    int dot = 0;
+    for (uint word = 0u; word < 2u; ++word) {
+        const uint codes = word == 0u ? packed_lo : packed_hi;
+        const int lo = int(activation[x_base + word]);
+        const int hi = int(activation[x_base + word + 2u]);
+        for (int i = 0; i < 4; ++i) {
+            const uint packed = codes >> uint(8 * i);
+            dot += e2m1(packed & 15u) * bitfieldExtract(lo, 8 * i, 8);
+            dot += e2m1((packed >> 4u) & 15u) * bitfieldExtract(hi, 8 * i, 8);
+        }
+    }
+    return scale * float(dot);
+#endif
+}
+
+void main() {
+    const uint hit = gl_WorkGroupID.z;
+    if (hit >= hits.count) return;
+#ifdef BATCH_PAIRS
+    const uint slot = hits.pair[hit].slot;
+    const uint x_pair = p.per_hit == 0u ? hits.pair[hit].token : hit;
+#else
+    const uint slot = hits.slot[hit];
+    const uint x_pair = p.per_hit == 0u ? 0u : hit;
+#endif
+    const uint local_row = gl_LocalInvocationID.x / ROW_LANES;
+    const uint row = gl_WorkGroupID.x * (64u / ROW_LANES) + local_row;
+    const uint lane = gl_LocalInvocationID.x % ROW_LANES, groups = p.cols / 16u;
+    const uint stride = (p.cols + ACT_BLOCK - 1u) / ACT_BLOCK;
+    const uint row_base = ((slot * p.rows + row) * p.row_bytes) / 4u;
+
+#ifdef SHORT_ACT_BLOCK
+    // One lane owns both scale groups, preserving their addition order.
+    for (uint block = lane; block < stride && row < p.rows; block += ROW_LANES) {
+        const uint first = block * 2u;
+        precise float sum = group_dot(first, row_base, x_pair);
+        if (first + 1u < groups) sum += group_dot(first + 1u, row_base, x_pair);
+        block_value[local_row][block] = x_scales[x_pair * stride + block] * sum;
+    }
+#else
+    for (uint group = lane; group < groups && row < p.rows; group += ROW_LANES) {
+        group_value[local_row][group] = group_dot(group, row_base, x_pair);
+    }
+    barrier();
+    // One lane per activation block. The final block can be shorter than 256 columns.
+#if !defined(SHORT_ACT_BLOCK) && !defined(FLEX_LANES)
+    if (lane < stride && row < p.rows) {
+        precise float sum = 0.0;
+        for (uint i = 16u * lane; i < min(16u * (lane + 1u), groups); ++i)
+            sum = sum + group_value[local_row][i];
+        block_value[local_row][lane] = x_scales[x_pair * stride + lane] * sum;
+    }
+#else
+    for (uint block = lane; block < stride && row < p.rows; block += ROW_LANES) {
+        const uint width = ACT_BLOCK / 16u;
+        precise float sum = 0.0;
+        for (uint i = width * block; i < min(width * (block + 1u), groups); ++i)
+            sum = sum + group_value[local_row][i];
+        block_value[local_row][block] = x_scales[x_pair * stride + block] * sum;
+    }
+#endif
+#endif
+    barrier();
+    if (lane == 0u && row < p.rows) {
+        precise float sum = 0.0;
+        for (uint block = 0u; block < stride; ++block) sum = sum + block_value[local_row][block];
+        output_rows[hit * p.rows + row] = sum;
+    }
+}
+
