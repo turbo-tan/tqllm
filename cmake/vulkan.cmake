@@ -7,11 +7,30 @@ set(TQ_VK_GEN ${CMAKE_CURRENT_BINARY_DIR}/generated/vk)
 file(MAKE_DIRECTORY ${TQ_VK_GEN})
 # name|source|defines (comma separated)|storage buffers|push constant bytes
 set(TQ_VK_SHADERS
-  "matvec_f32|matvec|FMT=0|3|16" "matvec_q8_0|matvec|FMT=8|3|16" "matvec_q4_k|matvec|FMT=12|3|16" "matvec_q5_k|matvec|FMT=13|3|16" "matvec_q6_k|matvec|FMT=14|3|16"
+  "inkling_attention|inkling_attention||6|40" "inkling_attention_fp16|inkling_attention|F16_KV=1|6|40"
+  "inkling_kv_update|inkling_kv_update||8|20" "inkling_attention_pack|inkling_attention_pack||5|0"
+  "inkling_kv_update_q4|inkling_kv_update|QUERIES=4|8|20"
+  "inkling_expert_activate|inkling_expert_activate||4|24"
+  "inkling_q8_rows|inkling_q8_rows||5|16" "inkling_q8_rows_32|inkling_q8_rows|ACT_BLOCK=32u|5|16"
+  "inkling_q8_rows_fma|inkling_q8_rows|FMA_DOT=1|5|16" "inkling_q8_rows_fma_32|inkling_q8_rows|FMA_DOT=1,ACT_BLOCK=32u|5|16"
+  "inkling_q8_batch_fma|inkling_q8_rows|FMA_DOT=1,BATCH_PAIRS=1|5|16"
+  "inkling_q8_batch_fma_32|inkling_q8_rows|FMA_DOT=1,BATCH_PAIRS=1,ACT_BLOCK=32u|5|16"
+  "nvfp4_rows|nvfp4_rows||5|16" "nvfp4_rows_fma|nvfp4_rows|FMA_DOT=1|5|16"
+  "nvfp4_rows_fma8|nvfp4_rows|FMA_DOT=1,ROW_LANES=8u,FLEX_LANES=1|5|16"
+  "nvfp4_rows_fma8_32|nvfp4_rows|FMA_DOT=1,ROW_LANES=8u,ACT_BLOCK=32u,SHORT_ACT_BLOCK=1|5|16"
+  "nvfp4_batch_fma8|nvfp4_rows|FMA_DOT=1,BATCH_PAIRS=1,ROW_LANES=8u,FLEX_LANES=1|5|16"
+  "nvfp4_batch_fma8_32|nvfp4_rows|FMA_DOT=1,BATCH_PAIRS=1,ROW_LANES=8u,ACT_BLOCK=32u,SHORT_ACT_BLOCK=1|5|16"
+  "nvfp4_rows_32|nvfp4_rows|ACT_BLOCK=32u,SHORT_ACT_BLOCK=1,FMA_DOT=1|5|16"
+  "inkling_q8_batch|inkling_q8_rows|BATCH_PAIRS=1|5|16" "inkling_q8_batch_32|inkling_q8_rows|BATCH_PAIRS=1,ACT_BLOCK=32u|5|16"
+  "nvfp4_batch|nvfp4_rows|BATCH_PAIRS=1,FMA_DOT=1|5|16" "nvfp4_batch_32|nvfp4_rows|BATCH_PAIRS=1,FMA_DOT=1,ACT_BLOCK=32u,SHORT_ACT_BLOCK=1|5|16"
+  "inkling_expert_activate_batch|inkling_expert_activate|BATCH_PAIRS=1|4|24"
+  "matvec_bf16|matvec|FMT=30|3|16" "matvec_f32|matvec|FMT=0|3|16" "matvec_q8_0|matvec|FMT=8|3|16" "matvec_q4_k|matvec|FMT=12|3|16" "matvec_q5_k|matvec|FMT=13|3|16" "matvec_q6_k|matvec|FMT=14|3|16"
   "mvk_q4_k_r1|matvec_k|FMT=12,ROWS=1|4|16" "mvk_q4_k_r2|matvec_k|FMT=12,ROWS=2|4|16" "mvk_q4_k_r4|matvec_k|FMT=12,ROWS=4|4|16" "mvk_q4_k_r8|matvec_k|FMT=12,ROWS=8|4|16" "mvk_q4_k_r16|matvec_k|FMT=12,ROWS=16|4|16"
   "mvk_q5_k_r1|matvec_k|FMT=13,ROWS=1|4|16" "mvk_q5_k_r2|matvec_k|FMT=13,ROWS=2|4|16" "mvk_q5_k_r4|matvec_k|FMT=13,ROWS=4|4|16" "mvk_q5_k_r8|matvec_k|FMT=13,ROWS=8|4|16"
   "mvk_q4_k_glu_r4|matvec_k|FMT=12,ROWS=4,GLU=1|4|16" "mvk_q4_k_glu_r8|matvec_k|FMT=12,ROWS=8,GLU=1|4|16"
   "mvk_q5_k_glu_r4|matvec_k|FMT=13,ROWS=4,GLU=1|4|16"
+  "mvq8_r1_q4|matvec_q8|ROWS=1,QUERIES=4|4|16" "mvq8_r2_q4|matvec_q8|ROWS=2,QUERIES=4|4|16"
+  "matvec_f32_q4|matvec|FMT=0,QUERIES=4|3|16" "matvec_bf16_q4|matvec|FMT=30,QUERIES=4|3|16"
   "mvq8_r1|matvec_q8|ROWS=1|4|16" "mvq8_r2|matvec_q8|ROWS=2|4|16" "mvq8_r4|matvec_q8|ROWS=4|4|16"
   "mm2_q8s|matmul|FMT=16,MR=2,FMACHAIN=1|3|28"
   "mvq6_r1|matvec_q6|ROWS=1|4|20" "mvq6_r2|matvec_q6|ROWS=2|4|20" "mvq6_r4|matvec_q6|ROWS=4|4|20" "mvq6_r8|matvec_q6|ROWS=8|4|20"
@@ -62,11 +81,13 @@ file(CONFIGURE OUTPUT ${TQ_VK_GEN}/vk_shader_headers.inc CONTENT "${TQ_VK_INCLUD
 file(CONFIGURE OUTPUT ${TQ_VK_GEN}/vk_shader_table.inc CONTENT "${TQ_VK_TABLE}")
 add_custom_target(tqvk_shaders DEPENDS ${TQ_VK_HEADERS})
 # the backend's sources go into tqllm itself: register_builtin_engines() (builtin_vulkan.cpp) is called by registry.cpp
-set(TQLLM_VULKAN_SOURCES src/experts/cpu_moe.cpp src/experts/cpu_kquant.cpp ${TQ_VK_SRC}/vk_device.cpp ${TQ_VK_SRC}/vk_shaders.cpp ${TQ_VK_SRC}/engine_vulkan.cpp
-    ${TQ_VK_SRC}/builtin_vulkan.cpp)
+set(TQLLM_VULKAN_SOURCES src/models/inkling2/loop/inkling2_gguf.cpp src/experts/cpu_moe.cpp src/experts/cpu_kquant.cpp ${TQ_VK_SRC}/vk_device.cpp ${TQ_VK_SRC}/vk_shaders.cpp ${TQ_VK_SRC}/engine_vulkan.cpp
+    ${TQ_VK_SRC}/builtin_vulkan.cpp ${TQ_VK_SRC}/engine_inkling_vulkan.cpp)
 target_sources(tqllm PRIVATE ${TQLLM_VULKAN_SOURCES} src/engine/model.cpp src/engine/registry.cpp src/formats/weight/dequant.cpp
                src/core/gguf_mapped.cpp)
 add_dependencies(tqllm tqvk_shaders)
+# inkling_situ.hpp must not be fused into fma: its mul / add steps equal the activation shader's bit for bit
+set_source_files_properties(${TQ_VK_SRC}/engine_inkling_vulkan.cpp tests/vulkan_ops.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 target_include_directories(tqllm PRIVATE ${TQ_VK_GEN} ${TQ_VK_SRC})
 target_link_libraries(tqllm PUBLIC Vulkan::Vulkan Threads::Threads)
 target_compile_definitions(tqllm PUBLIC TQLLM_WITH_VULKAN=1)

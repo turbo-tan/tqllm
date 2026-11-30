@@ -42,10 +42,13 @@ public:
             mtp_ = true;
         }
         m_.grow_residency(kRuntimeMargin);
+        m_.grow_pool(kPoolMargin);
     }
     // device memory left free after the load for what a request still allocates (RTX 5060 Ti 16 GB, 13.06 GB TQT + DFlash2,
     // 32K: 64 MB ran out mid-request, 256 MB peaked at 15.69 of 16.3 GB; 768 MB kept 6 experts a layer off the card, -10-30 %)
     static constexpr size_t kRuntimeMargin = size_t(256) << 20;
+    // what --np steps still allocate after the pool grows (batched-step graphs, cuBLAS; RTX 3090, np 32: 0.26 GB measured)
+    static constexpr size_t kPoolMargin = size_t(640) << 20;
     uint32_t step(uint32_t token, uint32_t pos, bool sample, float * capture) override {
         if (capture) throw std::runtime_error("inkling2: hidden-state capture is not supported");
         if (pos == 0) { m_.reset(); ctx_.clear(); keep_.clear(); }
@@ -71,6 +74,7 @@ public:
         std::vector<uint32_t> out;
         uint32_t tok = 0, count = 0;
         bool done = true, ignore_eos = false, cut = false, paused = false;
+        uint64_t paused_at = 0;
         float temp = 0.f, top_p = 1.f;
         int top_k = 0;
         std::mt19937_64 rng{0};
@@ -134,6 +138,8 @@ public:
     uint64_t st_n_ = 0;
     std::chrono::steady_clock::time_point st_last_;
     static constexpr uint32_t kGrowAhead = 256;
+    static constexpr uint32_t kResumeRoom = 512;  // positions a resumed answer and every running row can grow before a pause
+    uint64_t pause_clock_ = 0;
     void take_owner() {
         Gen & g = gen_[size_t(cur_)];
         out_.swap(g.out); g.out.clear();
@@ -159,40 +165,59 @@ public:
     }
     void step_slots(const int * ids_in, int n_in, bool * done) {
         evict();
-        // rows whose next position needs a page the pool does not have wait a step; a paused row comes back when its pages
-        // fit again. If none can run, the longest running answer pauses (its K / V to host memory, Inkling2Model::pause_seq)
-        // so the others go on, and resumes unchanged later; only a single row that cannot grow ends here (finish "length")
-        std::vector<int> ids, at;
-        int running = 0;
+        // every running row takes its next step: when the pool is short, the longest running answer pauses (its K / V to host
+        // memory, Inkling2Model::pause_seq) until the rest fit, and resumes unchanged later. A paused answer comes back,
+        // oldest pause first, only when it and every running row can grow kResumeRoom positions: resuming as soon as its
+        // pages fit took the room the running rows grow into and paused it (or another) again a few steps later (1.9.1, RTX
+        // 3090, 32 long answers: 240 pauses). Only a single row that cannot grow ends here (finish "length")
+        const auto want = [&](int q) { return m_.seq_length(q) + 2 + int(kGrowAhead / 8); };
+        std::vector<int> run, wait;
         for (int i = 0; i < n_in; ++i) {
             if (done) done[i] = false;
-            Gen & g = gen_[size_t(ids_in[i])];
-            const int want = m_.seq_length(ids_in[i]) + 2 + int(kGrowAhead / 8);
-            if (g.paused) {
-                if (!m_.resume_seq(ids_in[i], want)) continue;
-                g.paused = false;
-                if (tqllm::debug_on("npstat")) std::fprintf(stderr, "inkling2: slot %d resumes at %zu tokens\n", ids_in[i], g.out.size());
-            }
-            ++running;
-            if (m_.reserve_seq(ids_in[i], want)) { ids.push_back(ids_in[i]); at.push_back(i); }
+            (gen_[size_t(ids_in[i])].paused ? wait : run).push_back(i);
         }
-        if (ids.empty()) {
-            int w = -1;
-            for (int i = 0; i < n_in; ++i)
-                if (!gen_[size_t(ids_in[i])].paused && (w < 0 || m_.seq_length(ids_in[i]) > m_.seq_length(ids_in[w]))) w = i;
-            if (w < 0) return;  // every row paused: the next step resumes what fits
+        const auto run_need = [&](int room) {  // pages the running rows need for their next step (room 0) or room more positions
+            int need = 0;
+            for (const int i : run) need += m_.pages_needed(ids_in[i], room ? m_.seq_length(ids_in[i]) + room : want(ids_in[i]));
+            return need;
+        };
+        while (run.size() > 1 && run_need(0) > m_.pages_free()) {
+            size_t w = 0;
+            for (size_t k = 1; k < run.size(); ++k)
+                if (m_.seq_length(ids_in[run[k]]) > m_.seq_length(ids_in[run[w]])) w = k;
+            const int q = ids_in[run[w]];
+            Gen & g = gen_[size_t(q)];
+            m_.pause_seq(q);
+            g.paused = true; g.paused_at = ++pause_clock_;
+            std::fprintf(stderr, "inkling2: K/V pool full: slot %d pauses at %zu tokens (K/V to host memory) so the others can run\n", q, g.out.size());
+            run.erase(run.begin() + std::ptrdiff_t(w));
+        }
+        if (run.size() == 1 && run_need(0) > m_.pages_free()) {
+            const int w = run[0];
             Gen & g = gen_[size_t(ids_in[w])];
-            if (running > 1) {
-                m_.pause_seq(ids_in[w]);
-                g.paused = true;
-                std::fprintf(stderr, "inkling2: K/V pool full: slot %d pauses at %zu tokens (K/V to host memory) so the others can run\n", ids_in[w], g.out.size());
-                return;
-            }
             std::fprintf(stderr, "inkling2: K/V pool full: slot %d's answer ends at %zu tokens (no other answer to pause)\n", ids_in[w], g.out.size());
             g.done = true;
             g.cut = true;
             if (done) done[w] = true;
             return;
+        }
+        std::sort(wait.begin(), wait.end(), [&](int x, int y) { return gen_[size_t(ids_in[x])].paused_at < gen_[size_t(ids_in[y])].paused_at; });
+        for (const int i : wait) {
+            const int q = ids_in[i];
+            const int room = run.empty() ? 0 : int(kResumeRoom);
+            const int need = m_.pages_needed(q, room ? m_.seq_length(q) + room : want(q)) + run_need(room);
+            if (need > m_.pages_free()) break;  // oldest first: a later pause does not jump the queue
+            if (!m_.resume_seq(q, want(q))) break;
+            gen_[size_t(q)].paused = false;
+            if (tqllm::debug_on("npstat")) std::fprintf(stderr, "inkling2: slot %d resumes at %zu tokens\n", q, gen_[size_t(q)].out.size());
+            run.push_back(i);
+        }
+        if (run.empty()) return;
+        std::sort(run.begin(), run.end());
+        std::vector<int> ids, at;
+        for (const int i : run) {
+            if (!m_.reserve_seq(ids_in[i], want(ids_in[i]))) throw std::runtime_error("inkling2: K/V pages counted free but not taken");
+            ids.push_back(ids_in[i]); at.push_back(i);
         }
         const int n = int(ids.size());
         std::vector<int> tok(static_cast<size_t>(n)), next(static_cast<size_t>(n));

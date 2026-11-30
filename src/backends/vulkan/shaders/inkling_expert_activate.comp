@@ -1,0 +1,103 @@
+#version 450
+// Form the SiTU hidden row and quantize it in the same blocks as the CPU down projection.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer GateUp { float gu[]; };
+#ifdef BATCH_PAIRS
+struct Hit { uint slot, token; float gate_scale, up_scale; };
+layout(std430, binding = 1) readonly buffer Hits { uint count; Hit pair[]; } hits;
+#else
+layout(std430, binding = 1) readonly buffer Factors {
+    uint count;
+    uint slot[8];
+    float factors[16];
+} hits;
+#endif
+layout(std430, binding = 2) writeonly buffer Hidden { uint packed[]; };
+layout(std430, binding = 3) writeonly buffer HiddenScales { float scales[]; };
+layout(push_constant) uniform Push { uint cols, block_size; float gate_cap; float up_cap; float inv_gate_cap; float inv_up_cap; } p;
+shared float maxima[64];
+
+// the same IEEE steps as situ:: in inkling_situ.hpp (constants as bits), so card and CPU activations are equal. Every
+// a * b + c is a rounded product then a rounded sum (precise: never fused): RADV on Polaris runs GLSL mad_() unfused, the
+// CPU fused, which left a bit of difference
+float mad_(precise float a, precise float b, precise float c) { precise float m = a * b; precise float r = m + c; return r; }
+float rcp_nr(precise float d) {
+    precise float r = uintBitsToFloat(0x7EF311C3u - floatBitsToUint(d));
+    for (int i = 0; i < 4; ++i) { precise float nd = -d; precise float e = mad_(nd, r, 1.0); r = mad_(r, e, r); }
+    return r;
+}
+float reduce(precise float x, out float s) {
+    precise float xl = x * uintBitsToFloat(0x3fb8aa3bu);
+    precise float n = roundEven(xl);
+    precise float nn = -n;
+    precise float r = mad_(nn, uintBitsToFloat(0x3f317200u), x);
+    r = mad_(nn, uintBitsToFloat(0x35bfbe8eu), r);
+    precise float q = uintBitsToFloat(0x39500d01u);
+    q = mad_(q, r, uintBitsToFloat(0x3ab60b61u));
+    q = mad_(q, r, uintBitsToFloat(0x3c088889u));
+    q = mad_(q, r, uintBitsToFloat(0x3d2aaaabu));
+    q = mad_(q, r, uintBitsToFloat(0x3e2aaaabu));
+    q = mad_(q, r, uintBitsToFloat(0x3f000000u));
+    s = uintBitsToFloat(uint(int(n) + 127) << 23u);
+    precise float r2 = r * r;
+    precise float m = mad_(r2, q, r);
+    return m;
+}
+float tanh9(precise float y) {
+    float s;
+    precise float q = reduce(y + y, s);
+    precise float s1 = s - 1.0;
+    precise float e = mad_(q, s, s1);
+    precise float d = e + 2.0;
+    precise float rd = rcp_nr(d);
+    precise float t = e * rd;
+    return t;
+}
+
+void main() {
+    const uint hit = gl_WorkGroupID.y;
+    if (hit >= hits.count) return;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint lanes_per_block = p.block_size / 4u;
+    const uint block_lane = lane % lanes_per_block;
+    const uint base = (gl_WorkGroupID.x * 64u + lane) * 4u;
+#ifdef BATCH_PAIRS
+    const float gs = hits.pair[hit].gate_scale, us = hits.pair[hit].up_scale;
+#else
+    const float gs = hits.factors[hit * 2u], us = hits.factors[hit * 2u + 1u];
+#endif
+    vec4 values = vec4(0.0);
+    if (base < p.cols) {
+        for (uint i = 0u; i < 4u; ++i) {
+            precise float g = gu[hit * p.cols * 2u + base + i] * gs;
+            precise float u = gu[(hit * 2u + 1u) * p.cols + base + i] * us;
+            precise float yg = clamp(g * p.inv_gate_cap, -9.0, 9.0);
+            precise float yu = clamp(u * p.inv_up_cap, -9.0, 9.0);
+            precise float tg = tanh9(yg);
+            precise float tu = tanh9(yu);
+            float s;
+            precise float xg = clamp(-g, -80.0, 80.0);
+            precise float q = reduce(xg, s);
+            precise float ex = mad_(q, s, s);
+            precise float den = 1.0 + ex;
+            precise float sig = rcp_nr(den);
+            precise float c = (((p.gate_cap * tg) * sig) * p.up_cap) * tu;
+            values[i] = c;
+        }
+    }
+    const vec4 m = abs(values);
+    maxima[lane] = max(max(m.x, m.y), max(m.z, m.w));
+    barrier();
+    for (uint stride = lanes_per_block / 2u; stride > 0u; stride /= 2u) {
+        if (block_lane < stride) maxima[lane] = max(maxima[lane], maxima[lane + stride]);
+        barrier();
+    }
+    precise float scale = maxima[lane - block_lane] * uintBitsToFloat(0x3c010204u);
+    if (block_lane == 0u && base < p.cols) scales[hit * ((p.cols + p.block_size - 1u) / p.block_size) + base / p.block_size] = scale;
+    if (base < p.cols) {
+        precise float inverse = scale > 0.0 ? rcp_nr(scale) : 0.0;
+        ivec4 q = ivec4(clamp(roundEven(values * inverse), vec4(-127.0), vec4(127.0)));
+        packed[(hit * p.cols + base) / 4u] = (uint(q.x) & 255u) | ((uint(q.y) & 255u) << 8u)
+            | ((uint(q.z) & 255u) << 16u) | ((uint(q.w) & 255u) << 24u);
+    }
+}

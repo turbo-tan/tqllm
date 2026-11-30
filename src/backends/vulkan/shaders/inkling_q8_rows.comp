@@ -1,0 +1,68 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Four Q8_0 rows per wave. Each lane computes a 32-weight block using the same
+// quantized activation as the CPU path. The final lane adds blocks in row order.
+#ifndef ACT_BLOCK
+#define ACT_BLOCK 256u
+#endif
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Weights { uint16_t weights[]; };
+layout(std430, binding = 1) readonly buffer Activation { uint activation[]; };
+layout(std430, binding = 2) writeonly buffer Output { float output_rows[]; };
+#ifdef BATCH_PAIRS
+struct Hit { uint slot, token; float gate_scale, up_scale; };
+layout(std430, binding = 3) readonly buffer Hits { uint count; Hit pair[]; } hits;
+#else
+layout(std430, binding = 3) readonly buffer Hits { uint count; uint slot[8]; float weight[8]; } hits;
+#endif
+layout(std430, binding = 4) readonly buffer Scales { float x_scales[]; };
+layout(push_constant) uniform Push { uint cols, rows, row_bytes, per_hit; } p;
+shared float partial[4][72];
+
+void main() {
+    const uint hit = gl_WorkGroupID.z;
+    if (hit >= hits.count) return;
+    const uint local_row = gl_LocalInvocationID.x / 16u;
+    const uint row = 4u * gl_WorkGroupID.x + local_row;
+    const uint lane = gl_LocalInvocationID.x % 16u;
+    const uint blocks = p.cols / 32u, n_scales = (p.cols + ACT_BLOCK - 1u) / ACT_BLOCK;
+#ifdef BATCH_PAIRS
+    const uint slot = hits.pair[hit].slot;
+    const uint x_pair = p.per_hit == 0u ? hits.pair[hit].token : hit;
+#else
+    const uint slot = hits.slot[hit];
+    const uint x_pair = p.per_hit == 0u ? 0u : hit;
+#endif
+    const uint row_base = ((slot * p.rows + row) * p.row_bytes) / 2u;
+    for (uint block = lane; block < blocks && row < p.rows; block += 16u) {
+        const uint wb = row_base + block * 17u;
+        const uint xb = x_pair * (p.cols / 4u) + block * 8u;
+#ifdef FMA_DOT
+        float scaled_sum = 0.0;
+        for (uint i = 0u; i < 8u; ++i) {
+            const int w = int(uint(weights[wb + i * 2u + 1u]) | (uint(weights[wb + i * 2u + 2u]) << 16u));
+            const vec4 codes = vec4(bitfieldExtract(w, 0, 8), bitfieldExtract(w, 8, 8),
+                                    bitfieldExtract(w, 16, 8), bitfieldExtract(w, 24, 8));
+            scaled_sum += dot(codes, unpackSnorm4x8(activation[xb + i]));
+        }
+        const float sum = roundEven(scaled_sum * 127.0);
+#else
+        int sum = 0;
+        for (uint i = 0u; i < 8u; ++i) {
+            const int x = int(activation[xb + i]);
+            const int w = int(uint(weights[wb + i * 2u + 1u]) | (uint(weights[wb + i * 2u + 2u]) << 16u));
+            for (int j = 0; j < 4; ++j) sum += bitfieldExtract(w, 8 * j, 8) * bitfieldExtract(x, 8 * j, 8);
+        }
+#endif
+        precise float scale = unpackHalf2x16(uint(weights[wb])).x * x_scales[x_pair * n_scales + block / (ACT_BLOCK / 32u)];
+        partial[local_row][block] = scale * float(sum);
+    }
+    barrier();
+    if (lane == 0u && row < p.rows) {
+        precise float result = 0.0;
+        for (uint block = 0u; block < blocks; ++block) result = result + partial[local_row][block];
+        output_rows[hit * p.rows + row] = result;
+    }
+}

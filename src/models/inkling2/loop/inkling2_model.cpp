@@ -127,6 +127,8 @@ struct Inkling2Model::Impl {
     std::vector<Dev> seq_mem;  // one block per sequence (thousands of small allocations would each round up)
     std::vector<int> seq_len, ring_of, free_pages;
     int seq_ring = 0, maxp = 0, pool_pages = 0;
+    size_t all_pages = 0;  // pages for every sequence at its full context
+    bool pool_forced = false;
     Dev seq_tab, rseq, rpos, kpool, vpool, page_tab, kv_map;
     size_t kv_map_bytes = 0;
     std::vector<int> seq_cap;  // positions each sequence's pages hold
@@ -146,12 +148,19 @@ struct Inkling2Model::Impl {
         const int rows = ring_of[size_t(v)] ? std::min(tokens, ring_of[size_t(v)]) : tokens;
         return (rows + K::kPageRows - 1) / K::kPageRows;
     }
+    // pages sequence q still needs to hold `tokens` positions
+    int pages_needed(int q, int tokens) const {
+        tokens = std::min(tokens, context);
+        int need = 0;
+        const auto & sv = seqs.at(size_t(q));
+        for (size_t v = 0; v < sv.size(); ++v) need += std::max(0, pages_for(int(v), tokens) - int(sv[v].pages.size()));
+        return need;
+    }
     // sequence q holds pages for `tokens` positions (false: not enough free pages, nothing taken)
     bool reserve_seq(int q, int tokens) {
         tokens = std::min(tokens, context);
-        size_t need = 0;
         auto & sv = seqs.at(size_t(q));
-        for (size_t v = 0; v < sv.size(); ++v) need += size_t(std::max(0, pages_for(int(v), tokens) - int(sv[v].pages.size())));
+        const size_t need = size_t(pages_needed(q, tokens));
         if (need == 0) { seq_cap[size_t(q)] = std::max(seq_cap[size_t(q)], tokens); return true; }
         if (need > free_pages.size()) return false;
         std::vector<int> tab(size_t(maxp) * sv.size(), 0);
@@ -636,6 +645,32 @@ struct Inkling2Model::Impl {
                      kernel_note.c_str());
         return add;
     }
+    // --np, after grow_residency: with every expert resident, the memory still free beyond `margin` goes to the K / V pool
+    // (the load reserves the drafter's conversion peak, which the pool sizing cannot count on; RTX 3090, np 32: 3.22 ->
+    // 3.79 GB, 32 long answers at once 207 -> 184 s). Before the first request only: no page is taken and no batched-step
+    // graph holds the pool yet. Returns the pages added
+    int grow_pool(size_t margin) {
+        if (seqs.empty() || pool_forced || resident_share < Ls[0].eg.E || size_t(pool_pages) >= all_pages) return 0;
+        if (int(free_pages.size()) != pool_pages) return 0;
+        size_t fr = 0, tot = 0;
+        ck(cudaStreamSynchronize(s), "pool");
+        ck(cudaMemGetInfo(&fr, &tot), "mem info");
+        const size_t page = size_t(K::kPageRows) * G * HD * 2 * 2;
+        if (fr <= margin) return 0;
+        const size_t add = std::min(all_pages - size_t(pool_pages), (fr - margin) / page);
+        if (add < size_t(pool_pages) / 64) return 0;  // under 1.6 %: not worth the reallocation
+        const int old = pool_pages;
+        kpool = Dev(); vpool = Dev();
+        pool_pages = old + int(add);
+        kpool = Dev(size_t(pool_pages) * page / 2); vpool = Dev(size_t(pool_pages) * page / 2);
+        free_pages.resize(size_t(pool_pages));
+        for (int i = 0; i < pool_pages; ++i) free_pages[size_t(i)] = pool_pages - 1 - i;
+        for (auto & g : bgraphs) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        for (auto & g : bgraphs_s) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        std::fprintf(stderr, "inkling2: --np: every expert resident: K/V pool %d -> %d pages (%.2f GB, %.0f%% of every slot at its full context)\n", old,
+                     pool_pages, double(pool_pages) * page / 1e9, 100.0 * double(pool_pages) / double(all_pages));
+        return int(add);
+    }
     // partial residency: per layer the resident_share experts routed most so far (since load) move to the device
     std::vector<float> route_hist;  // decayed routed counts per (layer, expert), host side
     Inkling2ReplanClock replan_clock;  // re-plan every kEvery decode steps (plain tokens and verify blocks)
@@ -838,7 +873,8 @@ struct Inkling2Model::Impl {
             for (int i = 0; i < nslots; ++i) floor_ += size_t(pages_for(i, std::min(512, context)));
             floor_ *= size_t(nseq);
             pool_pages = int(EX::pool_pages(fr, later, expert_total, all, floor_, page));
-            if (const int forced = tqllm::debug_int("inkling_pages"); forced > 0) pool_pages = forced;
+            all_pages = all;
+            if (const int forced = tqllm::debug_int("inkling_pages"); forced > 0) { pool_pages = forced; pool_forced = true; }
             kpool = Dev(size_t(pool_pages) * page / 2); vpool = Dev(size_t(pool_pages) * page / 2);
             free_pages.resize(size_t(pool_pages));
             for (int i = 0; i < pool_pages; ++i) free_pages[size_t(i)] = pool_pages - 1 - i;
@@ -2248,6 +2284,7 @@ void Inkling2Model::verify(const int * tokens, int n, std::vector<float> & logit
 void Inkling2Model::commit(int keep) { p_->commit(keep); }
 int Inkling2Model::resident_experts() const { return p_->resident_share; }
 int Inkling2Model::grow_residency(size_t margin) { const int a = p_->grow_residency(margin); mem_note("residency grown"); return a; }
+int Inkling2Model::grow_pool(size_t margin) { const int a = p_->grow_pool(margin); mem_note("pool grown"); return a; }
 int Inkling2Model::vocab() const { return p_->V; }
 int Inkling2Model::forward_greedy(int token) { return p_->forward_greedy(token); }
 void Inkling2Model::step_batch(const int * tokens, const int * seqs, int n, int * next, float * logits, const float * temps, const int * topk) {
@@ -2265,6 +2302,8 @@ bool Inkling2Model::reserve_seq(int seq, int tokens) { return p_->reserve_seq(se
 void Inkling2Model::release_seq(int seq) { p_->release_seq(seq); }
 void Inkling2Model::pause_seq(int seq) { p_->pause_seq(seq); }
 bool Inkling2Model::resume_seq(int seq, int tokens) { return p_->resume_seq(seq, tokens); }
+int Inkling2Model::pages_needed(int seq, int tokens) const { return p_->pages_needed(seq, tokens); }
+int Inkling2Model::pages_free() const { return int(p_->free_pages.size()); }
 void Inkling2Model::snapshot() { p_->snapshot(); }
 void Inkling2Model::verify_greedy(const int * tokens, int n, int * next) { p_->verify_greedy(tokens, n, next); }
 bool Inkling2Model::restore() { return p_->restore(); }

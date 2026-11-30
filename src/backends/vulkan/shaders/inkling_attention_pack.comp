@@ -1,0 +1,20 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Q { float query[]; };
+layout(std430, binding = 1) readonly buffer R { float relative[]; };
+layout(std430, binding = 2) readonly buffer G { float gate[]; };
+layout(std430, binding = 3) readonly buffer S { float sink[]; };
+layout(std430, binding = 4) writeonly buffer Output { float packed[]; };
+
+void main() {
+    const uint head = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
+    const uint record = gl_WorkGroupID.y * gl_NumWorkGroups.x + head;
+    const uint base = record * 273u;
+    for (uint i = lane; i < 128u; i += 64u) {
+        packed[base + i] = query[record * 128u + i];
+        packed[base + 144u + i] = gate[record * 128u + i];
+    }
+    if (lane < 16u) packed[base + 128u + lane] = relative[record * 16u + lane];
+    if (lane == 0u) packed[base + 272u] = sink[record];
+}

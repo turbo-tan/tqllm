@@ -1,0 +1,61 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer K { float projected_k[]; };
+layout(std430, binding = 1) readonly buffer V { float projected_v[]; };
+layout(std430, binding = 2) readonly buffer Weights { float weights[]; };
+layout(std430, binding = 3) buffer History { float history[]; };
+layout(std430, binding = 4) writeonly buffer Keys { uint16_t keys[]; };
+layout(std430, binding = 5) writeonly buffer Values { uint16_t values[]; };
+layout(std430, binding = 6) readonly buffer Step { uint token; uint pos; } step;
+layout(std430, binding = 7) readonly buffer Dynamic { float dynamic_weights[]; };
+layout(push_constant) uniform Push { uint width, rows, full; float clip, eps; } p;
+
+shared float reduce[16];
+#ifndef QUERIES
+#define QUERIES 1
+#endif
+
+void main() {
+    const uint which = gl_WorkGroupID.y, head = gl_WorkGroupID.x;
+    const uint i = head * 128u + gl_LocalInvocationID.x;
+    const uint state = (which * p.width + i) * 3u;
+    const uint weight = which * p.width * 4u;
+    for (uint t = 0u; t < QUERIES; ++t) {
+        const uint pos = step.pos + t, input_element = t * p.width + i;
+        const float current = which == 0u ? projected_k[input_element] : projected_v[input_element];
+        const uint available = min(pos, 3u);
+        const vec4 x = vec4(available >= 3u ? history[state] : 0.0,
+                            available >= 2u ? history[state + 1u] : 0.0,
+                            available >= 1u ? history[state + 2u] : 0.0, current);
+        precise float sum = 0.0;
+        for (uint tap = 0u; tap < 4u; ++tap) {
+            const uint reverse_tap = 3u - tap;
+            const uint dyn = ((t * 2u + which) * p.width / 128u + head) * 4u + reverse_tap;
+            const float w = p.full == 0u ? weights[weight + i * 4u + tap]
+                : weights[weight + reverse_tap * p.width + i] + dynamic_weights[dyn];
+            sum = sum + x[tap] * w;
+        }
+        history[state] = x[1];
+        history[state + 1u] = x[2];
+        history[state + 2u] = current;
+#if QUERIES > 1
+        if (t + 1u < QUERIES) {
+            const uint checkpoint = (t + 1u) * p.width * 6u + state;
+            history[checkpoint] = x[1];
+            history[checkpoint + 1u] = x[2];
+            history[checkpoint + 2u] = current;
+        }
+#endif
+        precise float value = (current + sum) * (p.full == 0u ? 1.0 / sqrt(5.0) : 1.0 / 3.0);
+        float squares;
+        WG_SUM(value * value, reduce, squares);
+        const uint cell = (pos % p.rows) * p.width + i;
+        if (which == 0u)
+            keys[cell] = uint16_t(packHalf2x16(vec2(value * min(1.0, p.clip / max(1e-6, sqrt(squares))), 0.0)));
+        else
+            values[cell] = uint16_t(packHalf2x16(vec2(value * (1.0 / sqrt(squares / 128.0 + p.eps)), 0.0)));
+    }
+}

@@ -3,6 +3,32 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## 1.9.2 (2026-11-30)
+
+### Performance
+- Inkling-2-Mini `--np`: when the K/V pool is short, every running answer still takes its step together and the longest
+  one pauses until the rest fit; a paused answer comes back (oldest first) only when it and every running answer have
+  room for 512 more positions. 1.9.1 skipped answers that found no page and resumed a paused one as soon as it fit, so
+  it paused again a few steps later (240 pauses for 32 long answers). With every expert resident, the memory left after
+  the load also goes to the K/V pool (RTX 3090, `--np 32`: 3.22 -> 3.79 GB). RTX 3090, 32 different drawing prompts at
+  once (up to 4,000 tokens each): all done 273 -> 184 s, median 238 -> 135 s, first 164 -> 62 s, 284 -> 420 tok/s, 16
+  pauses, every answer the same text as 1.9.1; Strata 0.2.23 `--parallel 32` on a second RTX 3090 in the same box, same
+  prompts, 378 s (tqLLM first on 32 of 32). 1 / 8 / 32 users with 512-token answers: 225 / 273 / 460 tok/s, 32/32 equal to the prompt alone.
+
+### Added
+- Vulkan: Inkling-2-Mini (`inkling2_loop` GGUF, NVFP4 and Q8_0 experts) on AMD Polaris and newer: dense layers on the
+  card, the most routed experts in VRAM, the rest on AVX2 CPU kernels; greedy decoding with prompt lookup (four-token
+  verify, same text as one-token decoding) in `tqserve` and `tqvk-run`. RX 580 8 GB + Ryzen 5 3600, five short prompts,
+  64 tokens: 18.5 tok/s (llama.cpp b12816, its fastest placement with the same text, same GGUF and box: 11.6); prompt
+  lookup adds up to 1.5x on repetitive output (an SVG drawing: 17.7 -> 26.7 tok/s) and little on prose or code (-4 % to
+  +6 %). A resident expert and a CPU expert give the same bits
+  (the expert activation takes the same unfused IEEE steps on both; RADV runs GLSL `fma` unfused on Polaris), so a reply
+  does not depend on earlier requests. docs/guides/vulkan.md.
+
+### Tests
+- `vulkan-ops`: the card's expert activation and int8 requantization equal the CPU's bit for bit (random rows with
+  extremes, 32- and 256-value blocks, a short last block); `inkling2_experts`: the K/V pool growth rule.
+
 ## 1.9.1 (2026-11-30)
 
 ### Fixed

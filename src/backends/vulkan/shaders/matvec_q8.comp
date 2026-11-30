@@ -10,28 +10,46 @@ layout(std430, binding = 2) buffer Y { float y[]; };
 layout(std430, binding = 3) readonly buffer W4 { uvec4 w4[]; };
 layout(push_constant) uniform Push { uint cols, rows, d_word, accumulate; } p;
 shared float red[8];
+#ifndef QUERIES
+#define QUERIES 1
+#endif
 vec4 codes(uint u) { const int s = int(u); return vec4(bitfieldExtract(s, 0, 8), bitfieldExtract(s, 8, 8), bitfieldExtract(s, 16, 8), bitfieldExtract(s, 24, 8)); }
 void main() {
     const uint t = gl_LocalInvocationID.x, blocks = p.cols / 32u;
     const uint row0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * ROWS;
-    float acc[ROWS];
-    for (uint r = 0u; r < ROWS; ++r) acc[r] = 0.0;
+    float acc[ROWS][QUERIES];
+    for (uint r = 0u; r < ROWS; ++r)
+        for (uint j = 0u; j < QUERIES; ++j) acc[r][j] = 0.0;
     for (uint b = t; b < blocks; b += 64u) {
-        vec4 xv[8];
-        for (uint k = 0u; k < 8u; ++k) xv[k] = x4[b * 8u + k];
+        vec4 xv[QUERIES][8];
+        for (uint j = 0u; j < QUERIES; ++j)
+            for (uint k = 0u; k < 8u; ++k) xv[j][k] = x4[j * (p.cols / 4u) + b * 8u + k];
         for (uint r = 0u; r < ROWS; ++r) {
             const uint blk = min(row0 + r, p.rows - 1u) * blocks + b;
             const uvec4 q0 = w4[blk * 2u], q1 = w4[blk * 2u + 1u];
             const float d = unpackHalf2x16(w32[p.d_word + (blk >> 1)] >> (16u * (blk & 1u))).x;
-            float s = 0.0;
-            for (uint k = 0u; k < 4u; ++k) { s += dot(codes(q0[k]), xv[k]); s += dot(codes(q1[k]), xv[4u + k]); }
-            acc[r] = fma(d, s, acc[r]);
+            vec4 a[4], c[4];
+            for (uint k = 0u; k < 4u; ++k) {
+                a[k] = codes(q0[k]);
+                c[k] = codes(q1[k]);
+            }
+            for (uint j = 0u; j < QUERIES; ++j) {
+                float sum = 0.0;
+                for (uint k = 0u; k < 4u; ++k) {
+                    sum += dot(a[k], xv[j][k]);
+                    sum += dot(c[k], xv[j][4u + k]);
+                }
+                acc[r][j] = fma(d, sum, acc[r][j]);
+            }
         }
     }
     for (uint r = 0u; r < ROWS; ++r) {
-        float total;
-        WG_SUM(acc[r], red, total);
         const uint row = row0 + r;
-        if (t == 0u && row < p.rows) y[row] = p.accumulate != 0u ? y[row] + total : total;
+        for (uint j = 0u; j < QUERIES; ++j) {
+            float total;
+            WG_SUM(acc[r][j], red, total);
+            const uint index = j * p.rows + row;
+            if (t == 0u && row < p.rows) y[index] = p.accumulate != 0u ? y[index] + total : total;
+        }
     }
 }

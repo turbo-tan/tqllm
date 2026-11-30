@@ -14,10 +14,16 @@ with an OpenAI-compatible HTTP server.
 
 [Quick start](docs/guides/quickstart.md) | [Documentation](docs/README.md) | [Benchmarks](docs/BENCHMARKS.md) | [Credits](docs/CREDITS.md)
 
-**New in [1.9.0](https://github.com/turbo-tan/tqllm/releases/tag/v1.9.0)** ([all changes](CHANGELOG.md)):
+**New in [1.9.2](https://github.com/turbo-tan/tqllm/releases/tag/v1.9.2)** ([all changes](CHANGELOG.md)):
 
 ![tqLLM 1.8.1](https://tqllm.com/assets/tqllm-1.8.1.png)
 
+- **1.9.2:** Inkling-2-Mini with many users writing long answers: 32 different drawing prompts at once on one RTX 3090
+  finish in 184 s (1.9.1: 273 s; Strata 0.2.23 `--parallel 32` on a second RTX 3090 in the same box: 378 s), first on
+  all 32, every answer the same text as alone. Inkling-2-Mini on an 8 GB AMD RX 580 + 64 GB RAM through Vulkan: 18.5
+  tok/s, 1.6x llama.cpp on the same box; up to 1.5x more with prompt lookup on repetitive output such as SVG
+  ([Vulkan guide](docs/guides/vulkan.md)).
+- **1.9.1:** `--np` long answers pause to host memory instead of ending early.
 - **1.9.0:** Flash-Next on two RTX 3090s (`--split layer`, exact): 32K prompt first token 8.1 s, decode 159-163 tok/s;
   64K after it 10.8 s, 163-166 tok/s (one card: 12.1 s, 102 tok/s; [multi-GPU guide](docs/guides/multi-gpu.md));
   `--exact off` now gives the same text on every run; the ISTA-DASLab GSQ-RCO Q2_0 GGUF loads, and on a GB10 decodes at
@@ -52,7 +58,7 @@ Checked on the release build: the model loads and answers fixed questions correc
 |---|---|---|---|
 | Qwen3.8-27B and fine-tunes (e.g. Qwopus3.8) | TQ3_4S, TQ_L / TQ4, K-quant and IQ GGUFs; EXL3 folders; DFlash2 and MTP drafters | NVIDIA, 16 GB and up; DGX Spark / GB10 | unit tests; model check from 1.6.0 |
 | Qwen3.8-27B on a Mac | mlx-community 4-bit, TQ_L, QSA files ([Mac guide](docs/guides/mac.md)) | Apple Silicon (48 GB tested) | unit tests; model check from 1.6.0 |
-| Inkling-2-Mini (26B looped MoE, 3.4B active) | the official checkpoint folder (NVFP4 / MXFP8 experts, BF16 dense) | NVIDIA 24 GB and up; DGX Spark / GB10; Apple Silicon (48 GB tested) | passed (exact KLD gate on 3090, GB10, M5 Pro) |
+| Inkling-2-Mini (26B looped MoE, 3.4B active) | the official checkpoint folder (NVFP4 / MXFP8 experts, BF16 dense); llama.cpp `inkling2_loop` GGUFs | NVIDIA 16 GB and up; DGX Spark / GB10; Apple Silicon (48 GB tested); AMD RX 580 8 GB + 64 GB RAM (Vulkan, GGUF) | passed (exact KLD gate on 3090, GB10, M5 Pro) |
 | Qwen3.8-Flash-Next (125B MoE, 6B active) | `.tqfn` manifest over the public IQ3_S or Q2_0 GGUF, tqLLM's own file, Unsloth Dynamic v3.1 GGUFs, NVIDIA NVFP4 experts | 24 GB GPU + 64 GB RAM; DGX Spark / GB10 | passed |
 | Qwen3.5 / Qwen3.6 27B | same formats as Qwen3.8-27B (same architecture) | NVIDIA | not re-run for 1.7.0 |
 | GLM-5.3-Flash, MiniMax-M3.1-Flash | GSQ GGUF; EXL3 folder ([guide](docs/guides/gb10-big-moe.md)) | one GB10, one request | not re-run for 1.7.0 |

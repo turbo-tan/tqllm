@@ -1,5 +1,5 @@
 // The engines a Vulkan build serves, in match order (first match wins). Not built for Vulkan yet (each refuses at load
-// with its own message instead of "no engine"): MoE GGUFs (qwen35moe, Inkling-2, Flash-Next), MTP / DFlash drafting,
+// with its own message instead of "no engine"): MoE GGUFs (Flash-Next), MTP / DFlash drafting,
 // TQ3 / TQ4 / GSQ / X3 / EXL3 / TQT formats, multi-slot serving, sampling, image input.
 #include "../../engine/registry.hpp"
 #include "engine_vulkan.hpp"
@@ -17,6 +17,7 @@ std::unique_ptr<Engine> refuse(const std::string & w, const std::string &, uint3
 void register_builtin_engines() {
     register_engine({"qwen35-vulkan", [](const std::filesystem::path & p) { return vulkan_qwen35_supported(p); },
                      &make_vulkan_qwen35_engine});
+    register_engine({"inkling2-vulkan", &vulkan_inkling_supported, &make_vulkan_inkling_engine});
     register_engine({"gguf-not-vulkan", &any_gguf, &refuse});
 }
 }  // namespace tqllm

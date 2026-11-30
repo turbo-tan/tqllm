@@ -1,0 +1,88 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// An independent (head, query) workgroup keeps verification arithmetic
+// independent of the number of queries in the dispatch.
+layout(local_size_x = 128) in;
+// Query, relative state, output gate, and sink per head.
+layout(std430, binding = 0) readonly buffer Input { float inputs[]; };
+layout(std430, binding = 1) readonly buffer Keys { uint16_t keys[]; };
+layout(std430, binding = 2) readonly buffer Values { uint16_t values[]; };
+// Per-head query and relative scales, then the relative bias table [16][extent].
+layout(std430, binding = 3) readonly buffer Weights { float weights[]; };
+layout(std430, binding = 4) writeonly buffer Output { float outputs[]; };
+layout(std430, binding = 5) readonly buffer Step { uint token; uint pos; } step;
+layout(push_constant) uniform Push {
+    uint heads, kv_heads, window, ring, extent, first_query;
+    float query_clip, rel_clip, log_floor, log_alpha;
+} p;
+
+const uint HD = 128u, REL = 16u, INPUT_STRIDE = 2u * HD + REL + 1u;
+shared float q[HD], rel[REL], probs[128], reduce[16];
+
+#if defined(F16_KV)
+float round_query(float value) { return value; }
+float cache_float(uint16_t x) { return unpackHalf2x16(uint(x)).x; }
+#else
+float round_query(float value) {
+    uint bits = floatBitsToUint(value);
+    return uintBitsToFloat((bits + 0x7fffu + ((bits >> 16u) & 1u)) & 0xffff0000u);
+}
+float cache_float(uint16_t x) { return uintBitsToFloat(uint(x) << 16u); }
+#endif
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x, head = gl_WorkGroupID.x;
+    const uint query = p.first_query + gl_WorkGroupID.y, pos = step.pos + query;
+    const uint base = (query * p.heads + head) * INPUT_STRIDE;
+    const uint kv_width = p.kv_heads * HD, kv_offset = head / (p.heads / p.kv_heads) * HD;
+    const uint scale_base = head * (HD + REL);
+    const float qx = inputs[base + lane] * weights[scale_base + lane];
+    const float rx = lane < REL ? inputs[base + HD + lane] * weights[scale_base + HD + lane] : 0.0;
+    float qnorm, rnorm;
+    WG_SUM(qx * qx, reduce, qnorm);
+    WG_SUM(rx * rx, reduce, rnorm);
+    const float tau = 1.0 + p.log_alpha * log(max(float(pos + 1u) / p.log_floor, 1.0));
+    q[lane] = round_query(tau * round_query(qx * min(1.0, p.query_clip / (sqrt(qnorm) + 1e-6))));
+    if (lane < REL)
+        rel[lane] = round_query(tau * round_query(rx * min(1.0, p.rel_clip / (sqrt(rnorm) + 1e-6))));
+    barrier();
+
+    const uint first = p.window != 0u && pos + 1u > p.window ? pos + 1u - p.window : 0u;
+    const uint rel_base = p.heads * (HD + REL);
+    float max_score = inputs[base + INPUT_STRIDE - 1u], denom = 1.0, value = 0.0;
+    for (uint tile = first; tile <= pos; tile += gl_WorkGroupSize.x) {
+        const uint i = tile + lane;
+        float score = -1.0 / 0.0;
+        if (i <= pos) {
+            const uint row = p.ring != 0u ? i % p.ring : i;
+            const uint kb = row * kv_width + kv_offset;
+            float kdot = 0.0, rdot = 0.0;
+            for (uint d = 0u; d < HD; ++d) kdot = fma(q[d], cache_float(keys[kb + d]), kdot);
+            const uint dist = pos - i;
+            if (dist < p.extent)
+                for (uint d = 0u; d < REL; ++d) rdot = fma(rel[d], weights[rel_base + d * p.extent + dist], rdot);
+            score = fma(kdot, inversesqrt(float(HD)), rdot);
+        }
+        float tile_max;
+        WG_MAX(score, reduce, tile_max);
+        const float next_max = max(max_score, tile_max);
+        const float e = i <= pos ? exp(score - next_max) : 0.0;
+        float tile_sum;
+        WG_SUM(e, reduce, tile_sum);
+        probs[lane] = e;
+        barrier();
+        const float correction = exp(max_score - next_max);
+        denom = denom * correction + tile_sum;
+        value *= correction;
+        const uint last = min(pos + 1u, tile + gl_WorkGroupSize.x);
+        for (uint t = tile; t < last; ++t) {
+            const uint row = p.ring != 0u ? t % p.ring : t;
+            value = fma(probs[t - tile], cache_float(values[row * kv_width + kv_offset + lane]), value);
+        }
+        max_score = next_max;
+        barrier();
+    }
+    outputs[(query * p.heads + head) * HD + lane] = value / denom * sigmoid(inputs[base + HD + REL + lane]);
+}

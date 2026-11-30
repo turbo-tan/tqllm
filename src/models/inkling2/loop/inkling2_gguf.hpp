@@ -23,7 +23,8 @@ struct GgufFile;
 bool inkling2_gguf_is(const GgufFile & f);
 // rewrite f in place into the inkling2-loop view; returns one line per lossy conversion (empty: every tensor as stored
 // or repacked bit for bit). Throws, naming the tensor and its type, on what the engine cannot consume.
-std::vector<std::string> inkling2_gguf_adapt(GgufFile & f);
+enum class InklingExpertLayout { engine_records, gguf_rows };
+std::vector<std::string> inkling2_gguf_adapt(GgufFile & f, InklingExpertLayout layout = InklingExpertLayout::engine_records);
 
 // ---- pure helpers (tests/inkling2_gguf.cpp) ----
 // one row of ggml NVFP4 (cols / 64 blocks of 36 B: 4 UE4M3 scales, 32 B of E2M1; byte j of group g = values 16 g + j
