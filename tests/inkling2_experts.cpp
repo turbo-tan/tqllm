@@ -67,6 +67,21 @@ int main() {
     check(EX::grow_count(50, 100, 100, 5, 16, SIZE_MAX) == 0, "grow_count: free below the margin adds none");
     check(EX::grow_count(1000, 100, 100, 16, 16, SIZE_MAX) == 0, "grow_count: all resident adds none");
 
+    // pool_pages (1.9.0 bug, RTX 3090 --np 32 --context 131072): free 21.45 GB, experts 15.72 GB, later 1.3 GB, 65.5 KB pages,
+    // 148,945 pages for every slot at 4096. 1.9.0 kept all experts first (expert_floor = all experts): 3.22 GB = 33 %, and
+    // 32 long answers ran out of pages and ended early. Now the pages come first and the experts keep at least top-k.
+    {
+        const size_t page = 65536 + 1536, all = 148945, floor_pages = 32 * 32, GB = 1000000000ull;
+        check(EX::pool_pages(size_t(21.45 * GB), size_t(1.3 * GB), size_t(15.72 * GB), all, floor_pages, page) < all,
+              "pool_pages: experts first (the 1.9.0 rule) leaves slots short");
+        check(EX::pool_pages(size_t(21.45 * GB), size_t(1.3 * GB), size_t(15.72 * GB) * 8 / 128, all, floor_pages, page) == all,
+              "pool_pages: pages first covers every slot at its full context");
+        check(EX::pool_pages(4 * GB, 1300000000ull, GB, all, floor_pages, page) == (4 * GB - 1300000000ull - GB) / page,
+              "pool_pages: a small card gets what fits");
+        check(EX::pool_pages(size_t(1 * GB), size_t(1.3 * GB), size_t(1 * GB), all, floor_pages, page) == floor_pages,
+              "pool_pages: never under the floor");
+    }
+
     {   // partial -> grow -> replan
         EX::Experts x; make(x);
         EX::place(x, 5, s);

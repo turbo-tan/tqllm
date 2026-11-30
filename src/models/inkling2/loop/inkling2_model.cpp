@@ -168,6 +168,47 @@ struct Inkling2Model::Impl {
     void release_seq(int q) {
         for (auto & v : seqs.at(size_t(q))) { free_pages.insert(free_pages.end(), v.pages.begin(), v.pages.end()); v.pages.clear(); }
         seq_len[size_t(q)] = 0; seq_cap[size_t(q)] = 0;
+        if (size_t(q) < parked.size()) { parked[size_t(q)] = Pinned(); parked_n[size_t(q)].clear(); }
+    }
+    // --np pause: sequence q's K / V pages go to pinned host memory and back to the pool (its conv states stay in seq_mem);
+    // resume_seq takes pages again and copies the same bytes back in the same order, so the answer goes on unchanged
+    std::vector<Pinned> parked;
+    std::vector<std::vector<int>> parked_n;  // per sequence: pages per visit when it paused
+    size_t page_half() const { return size_t(K::kPageRows) * G * HD * 2; }  // one page of K (or V), bytes
+    void pause_seq(int q) {
+        auto & sv = seqs.at(size_t(q));
+        const size_t half = page_half();
+        size_t n = 0;
+        for (const auto & v : sv) n += v.pages.size();
+        Pinned h(2 * n * half);
+        char * at = static_cast<char *>(h.p);
+        std::vector<int> cnt;
+        for (const auto & v : sv) {
+            cnt.push_back(int(v.pages.size()));
+            for (const int pg : v.pages) {
+                ck(cudaMemcpyAsync(at, kpool.as<char>() + size_t(pg) * half, half, cudaMemcpyDeviceToHost, s), "pause k"); at += half;
+                ck(cudaMemcpyAsync(at, vpool.as<char>() + size_t(pg) * half, half, cudaMemcpyDeviceToHost, s), "pause v"); at += half;
+            }
+        }
+        ck(cudaStreamSynchronize(s), "pause");
+        for (auto & v : sv) { free_pages.insert(free_pages.end(), v.pages.begin(), v.pages.end()); v.pages.clear(); }
+        seq_cap[size_t(q)] = 0;  // seq_len stays: the answer resumes at the same position
+        parked[size_t(q)] = std::move(h); parked_n[size_t(q)] = std::move(cnt);
+    }
+    bool resume_seq(int q, int tokens) {
+        if (!reserve_seq(q, tokens)) return false;
+        auto & sv = seqs.at(size_t(q));
+        const size_t half = page_half();
+        const char * at = static_cast<const char *>(parked[size_t(q)].p);
+        for (size_t v = 0; v < sv.size(); ++v)
+            for (int i = 0; i < parked_n[size_t(q)][v]; ++i) {
+                const int pg = sv[v].pages[size_t(i)];
+                ck(cudaMemcpyAsync(kpool.as<char>() + size_t(pg) * half, at, half, cudaMemcpyHostToDevice, s), "resume k"); at += half;
+                ck(cudaMemcpyAsync(vpool.as<char>() + size_t(pg) * half, at, half, cudaMemcpyHostToDevice, s), "resume v"); at += half;
+            }
+        ck(cudaStreamSynchronize(s), "resume");
+        parked[size_t(q)] = Pinned(); parked_n[size_t(q)].clear();
+        return true;
     }
     bool dumped = false, hf_attention = false;
     std::vector<std::vector<int>> * route_log = nullptr;  // the top-k ids of every visit call, in call order
@@ -767,6 +808,7 @@ struct Inkling2Model::Impl {
             if (nseq > chunk) throw std::runtime_error("inkling2: --np above the prompt chunk");
             seqs.resize(size_t(nseq));
             seq_len.assign(size_t(nseq), 0); seq_cap.assign(size_t(nseq), 0);
+            parked.resize(size_t(nseq)); parked_n.assign(size_t(nseq), {});
             const int C[4] = {G * HD, G * HD, D, D};
             const auto align = [](size_t b) { return (b + 255) & ~size_t(255); };
             seq_ring = ((window + K::kSmallN + K::kPageRows - 1) / K::kPageRows) * K::kPageRows;
@@ -781,8 +823,10 @@ struct Inkling2Model::Impl {
                 all += size_t(pages_for(i, context));
             }
             all *= size_t(nseq);
-            // the pool: every sequence at its full context when that fits beside all routed experts, else what does
-            // (TQLLM_DEBUG=inkling_pages:N sets it); at least 512 positions a sequence
+            // the pool: every sequence at its full context when that fits beside all routed experts, else what does (resident
+            // experts matter more: pages first left 72 of 128 resident on a 3090 at np 32, 62 vs 461 tok/s); a sequence that
+            // finds no page pauses to host memory (pause_seq) instead of ending (TQLLM_DEBUG=inkling_pages:N sets the pool);
+            // at least 512 positions a sequence
             const size_t page = size_t(K::kPageRows) * G * HD * 2 * 2;  // K + V
             size_t expert_total = 0, fr = 0, tot = 0;
             for (const auto & Y : Ls) expert_total += Y.eg.bytes() + Y.eu.bytes() + Y.ed.bytes();
@@ -790,11 +834,10 @@ struct Inkling2Model::Impl {
             // what the load still allocates after the pool: chunk scratch, cuBLAS / graphs, grow_residency's margin (RTX 3090,
             // np 32: 0.57 GB measured); place_experts keeps more at first and grow_residency moves the rest of the experts in
             const size_t later = (size_t(768) << 20) + size_t(nseq) * bytes + drafter_keep;
-            const size_t room = fr > expert_total + later ? fr - expert_total - later : 0;
             size_t floor_ = 0;
             for (int i = 0; i < nslots; ++i) floor_ += size_t(pages_for(i, std::min(512, context)));
             floor_ *= size_t(nseq);
-            pool_pages = int(std::max(floor_, std::min(all, room / page)));
+            pool_pages = int(EX::pool_pages(fr, later, expert_total, all, floor_, page));
             if (const int forced = tqllm::debug_int("inkling_pages"); forced > 0) pool_pages = forced;
             kpool = Dev(size_t(pool_pages) * page / 2); vpool = Dev(size_t(pool_pages) * page / 2);
             free_pages.resize(size_t(pool_pages));
@@ -2220,6 +2263,8 @@ int Inkling2Model::sequences() const { return p_->nseq; }
 int Inkling2Model::forward_prompt_greedy(const int * tokens, int n) { return p_->forward_prompt_greedy(tokens, n); }
 bool Inkling2Model::reserve_seq(int seq, int tokens) { return p_->reserve_seq(seq, tokens); }
 void Inkling2Model::release_seq(int seq) { p_->release_seq(seq); }
+void Inkling2Model::pause_seq(int seq) { p_->pause_seq(seq); }
+bool Inkling2Model::resume_seq(int seq, int tokens) { return p_->resume_seq(seq, tokens); }
 void Inkling2Model::snapshot() { p_->snapshot(); }
 void Inkling2Model::verify_greedy(const int * tokens, int n, int * next) { p_->verify_greedy(tokens, n, next); }
 bool Inkling2Model::restore() { return p_->restore(); }
