@@ -5,7 +5,7 @@ Gates (per fixture):
   - token ids identical to HF;
   - last-token logits rel-RMS vs HF FP32 <= max(1e-2, HF BF16's own rel-RMS vs HF FP32): a BF16-activation engine
     must be no less accurate than the reference framework at the same dtype (HF BF16 sits at 1.7-3.2e-2, so the
-    ROADMAP's initial 1e-2 ceiling is below the dtype floor — see docs/EXECUTION_QUEUE.md, Q4 log);
+    ROADMAP's initial 1e-2 ceiling is below the dtype floor - see docs/EXECUTION_QUEUE.md, Q4 log);
   - 32 greedy tokens identical to HF FP32 (the numerical truth), except a characterised near-tie: the first
     divergence is accepted only if the chosen token is FP32's runner-up and the FP32 top-2 margin at that step is
     <= NEAR_TIE logits (tests/golden/greedy_margins_fp32.json). Tokens after an accepted tie are not compared.

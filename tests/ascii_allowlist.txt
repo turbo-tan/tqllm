@@ -1,0 +1,5 @@
+# Files that need non-ASCII characters (tools/check_tree.py). Code and comments elsewhere are ASCII (AGENTS.md).
+tests/tokenizer_parity.py  # multilingual tokenizer inputs
+tests/test_pplx_converter.py  # BPE byte markers (U+0120)
+tests/test_relbench.py  # UTF-8 text in the WikiText fixture
+tools/tqkld.cpp  # prints llama.cpp's perplexity summary format (+-, Delta) so the same parsers read both

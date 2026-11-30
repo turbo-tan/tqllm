@@ -30,7 +30,7 @@ command-line options (`docs/CONFIG.md`).
 
 | Flag | Default | What it does | Use instead |
 |---|---|---|---|
-| `TQLLM_DEBUG` | off | "comma list of diagnostics: memlog (device memory per load stage), profile (spec round phases), steps (decode step timings), stageprof (eager verify, per-stage time), matvec (kernel picks), tune (load-time tuner picks), prefill (progress), draft (first draft / accept decisions), tree_chain (tree verify as a chain), sample_chain (sampled requests draft one chain instead of the token tree), tf_dump:FILE (teacher-forced argmax per prompt position), fakeq_k:N / fakeq_v:N (quantise-dequantise K / V to N bits), qsa_mass:N (27B QSA: for N sparse verify blocks, eagerly, the share of row 0's dense attention on its selected keys per layer); Flash-Next / MoE diagnostics: arena, fn_prefill_log, cpu_check, qsa_check, qsa_tc_check (QSA indexer: tensor-core top-k sets vs the fp32 scores, counts on stderr), pf_mmq_check:N, profile_req:N, profile_decode, route_dump:FILE, resdump:FILE (Flash-Next: each prompt chunk writes the last position's wide residual after the embedding and every trunk layer to FILE, and the first token's logits to FILE.logits, for computing --ablate directions; docs/reference/options.md), pred_dump:FILE, dump_gdn:FILE, expert_profile:FILE, keep_map:FILE, moe_profile:FILE, moe_dump:DIR[@L] (qwen35 MoE expert inputs of prefill chunks, layer L only with @L; Flash-Next: moe_dump:A-B:DIR, the routed experts' FP16 inputs and routes of trunk layers A..B per forward, for expert quantisers), minimax_dump:FILE, minimax_routes:FILE, inkling2_dump:FILE (Inkling-2-Mini: x0, every visit output and the final state of the first forward, F32 [n][D] each), reuse (Inkling-2-Mini serving: each request's conversation-reuse path and reused prompt tokens on stderr), stagemap (MiniMax verify-step stage map), accept (MiniMax acceptance per draft depth), dump_feats:DIR / replay_feats:DIR (DSpark drafter training rows), glm_dump, glm_no_graph, graphs (each CUDA graph cache miss with the cache size, evictions and free device memory), moe_nan (Flash-Next decode split path: every layer call's routed-expert outputs checked for non-finite values; synchronises, slow), composite_serial (composite matrix parts one after another on the main stream instead of concurrently: A/B, same results), mtp_eager (one-token MTP draft passes eagerly instead of as captured graphs: A/B, same results), commit_overlap (opt-in: --mtp commit replay on a side stream overlapping the draft passes; same results, single slot only so far), iq4_i8_twopass (int8 prefill: IQ4_XS weights through FP16 and the quantise pass instead of straight to int8: A/B, same results), i8_nosmooth (int8 prefill without the SmoothQuant column scales on plain-basis weights: A/B), i8_alpha:X (int8 prefill SmoothQuant strength, default 0.75), i8_own_w8 (int8 weight scratch allocated on its own instead of inside the FP16 prefill scratch: A/B), calib_dump:LAYERS:DIR (27B prefill: the FP16 inputs of the quantised matrices of LAYERS, e.g. 0-3 or 4+9, appended to DIR as L<layer>_<role>.x16 + .json for weight quantisers; skips decode, graph capture and the load-time calibration; docs/guides/tqv12.md); Metal: no_matrix_unit (the M1-M4 paths on an M5: MLX affine weights, no tensor-op attention), no_tg1024 (custom kernels at most 384 threads per threadgroup, as an M1 Max: the fused GDN step and the QSA block selection at 256, the decode / prefill rms norms through MLX; issue |  |
+| `TQLLM_DEBUG` | off | comma list of diagnostics, each key or key:value; every key is in config/debug_keys.yaml and the Debug keys table below |  |
 
 ## Retired (the tool stops; use the replacement)
 
@@ -70,8 +70,127 @@ command-line options (`docs/CONFIG.md`).
 | `TQLLM_TQ4_TUNE_LOG` | - | removed | TQLLM_DEBUG=tune |
 | `TQLLM_TREE` | - | removed | tree verify is on with -md; --no-tree turns it off |
 | `TQLLM_TREE_CHAIN` | - | removed | TQLLM_DEBUG=tree_chain |
-| `TQLLM_VRAM_MARGIN_MB` | - | removed | -fitt MiB (-fit on|off) |
+| `TQLLM_VRAM_MARGIN_MB` | - | removed | -fitt MiB (-fit on\|off) |
 | `TQFN_TAIL_SKIP` | - | removed | --exact off (tail skip at rank 8) |
+
+## Debug keys (`TQLLM_DEBUG=key,key:value,...`)
+
+Generated from `config/debug_keys.yaml`.
+
+| Key | Value | What it does |
+|---|---|---|
+| `accept` |  | MiniMax acceptance per draft depth |
+| `arena` |  | Flash-Next: the prefill arena's high-water mark per prompt |
+| `attn_one_part` |  | Qwen3.5 gated attention: one-part attention instead of the two-part chain (A/B) |
+| `build_split` |  | Metal Qwen3.5: host graph-build time per stage |
+| `calib_dump` | LAYERS:DIR | 27B prefill: the FP16 inputs of the quantised matrices of LAYERS, e.g. 0-3 or 4+9, appended to DIR as L<layer>_<role>.x16 + .json for weight quantisers; skips decode, graph capture and the load-time calibration; docs/guides/tqv12.md |
+| `capture_throw` | L | a layer-L graph capture fails after its mixer core: tests the plain rerun |
+| `commit_overlap` |  | opt-in: --mtp commit replay on a side stream overlapping the draft passes; same results, single slot only so far |
+| `composite_serial` |  | composite matrix parts one after another on the main stream instead of concurrently: A/B, same results |
+| `count_nodes` |  | Metal Qwen3.5: count MLX dispatches per forward stage |
+| `cpu_check` |  | Flash-Next CPU expert pool: int8 vs fp32 and packed-row rebuild checks at exit; Vulkan Inkling: no resident expert plan |
+| `cuda_fault` | N | tqserve: the N-th admitted request faults the GPU (tests the lost-context path) |
+| `decode` |  | Qwen3.5: decode progress on stderr |
+| `dflash_rankstats` |  | Metal DFlash2: the rank of each accepted token among the drafter's 16 candidates |
+| `dflash_spec_only` | 1 | tqmlx-dflash bench: speculative runs only (no plain reference run) |
+| `dflash_warm_tokens` | N | tqmlx-dflash bench: warm-up runs stop after N tokens |
+| `draft` |  | first draft / accept decisions |
+| `draft_bench` | N | tqmlx-dflash bench: N synchronous draft calls after the prefill; prints the median ms and exits |
+| `draft_split` |  | Metal DFlash2: host time of the first layer's draft parts, no sync |
+| `draft_split_sync` |  | Metal DFlash2: as draft_split, evaluating at each mark (GPU time per part) |
+| `draft_stages` |  | tqmlx-dflash bench: time the draft-ahead draft per stage |
+| `drip` |  | expert caches: each background refill drip (experts, MB, still queued) on stderr |
+| `dump_feats` | DIR | DSpark drafter training data: the target layers' rows per request |
+| `dump_gdn` | FILE | Flash-Next: Gated DeltaNet layer dumps (turns off the FP16 input images so the dump sees fp32 rows) |
+| `expert_profile` | FILE | Flash-Next: int32 routing counts [layers][experts] (tools/fn_expert_profile.py); the banks start with each layer's most-routed experts |
+| `fakeq_k` | N | quantise-dequantise K to N bits before the cache write (KV quality experiments) |
+| `fakeq_v` | N | quantise-dequantise K / V to N bits |
+| `fn_prefill_log` |  | Flash-Next: the prefill plan and turn-chunk grid of every prompt |
+| `full_head` |  | the full int8 head, every row; with sampling the exact draw from every logit: the reference for the screened head |
+| `glm_dump` |  | GLM-5.3-Flash: per-layer dumps (runs without CUDA graphs) |
+| `glm_no_graph` |  | GLM-5.3-Flash: no captured layer graphs (A/B) |
+| `graphs` |  | each CUDA graph cache miss with the cache size, evictions and free device memory |
+| `head3` |  | the LM head's first pass in 3 bits, k3: 0.22 GB less VRAM for Qwen3.8; sampling stays exact, greedy keeps the top-16 shortlist |
+| `head_check` |  | exact sampling: every sampled column also drawn from all int8 logits, and the first-pass error in estimated sigmas; slow |
+| `i8_alpha` | X | int8 prefill SmoothQuant strength, default 0.75 |
+| `i8_nosmooth` |  | int8 prefill without the SmoothQuant column scales on plain-basis weights: A/B |
+| `i8_own_w8` |  | int8 weight scratch allocated on its own instead of inside the FP16 prefill scratch: A/B |
+| `inject_split` |  | Metal DFlash2: the parts of one inject (layer 0), no sync |
+| `inject_split_sync` |  | Metal DFlash2: as inject_split, evaluating at each mark |
+| `inkling2_dump` | FILE | Inkling-2-Mini: x0, every visit output and the final state of the first forward, F32 [n][D] each |
+| `inkling_activation_32` |  | Vulkan Inkling: 32-column activation blocks instead of 256 (A/B) |
+| `inkling_batch_cpu_control` |  | Vulkan Inkling: batched router logits on the CPU (A/B) |
+| `inkling_pages` | N | Inkling-2-Mini: force the expert pool to N pages |
+| `inkling_q8_cold` |  | Vulkan Inkling: Q8_0 expert layers stay cold (not resident) |
+| `inkling_q8_fma_dot` |  | Vulkan Inkling: the fused-FMA Q8 dot shaders |
+| `inkling_wide_down` |  | Vulkan Inkling: the wide down-projection shader for non-Q8 experts |
+| `iq4_i8_twopass` |  | int8 prefill: IQ4_XS weights through FP16 and the quantise pass instead of straight to int8: A/B, same results |
+| `keep_map` | FILE | Flash-Next expert pruning: int32 [layers][experts], each expert's index in a compact pack or -1 (pruned) |
+| `kl_rows` | K | tqmlx-probe: the K worst rows of each chunk by KL |
+| `kl_slice` | N | tqmlx-probe: mean KL per N-position slice of the prompt |
+| `lattice_split` |  | Metal DFlash2: host time of building each part of one lattice, no sync |
+| `matvec` |  | kernel picks |
+| `mem` |  | Flash-Next / Inkling: memory ledger at load, prefill plan and decode step 8 |
+| `memlog` |  | device memory per load stage |
+| `minimax_dump` | FILE | MiniMax: the residual stream after every layer, {int32 layer, pos, n; float [n][H]} records (tools/minimax_ref.py) |
+| `minimax_routes` | FILE | MiniMax: int64 routing counts [layers][experts] at exit (includes rejected verify rows) |
+| `moe_dump` | DIR[@L] | qwen35 MoE expert inputs of prefill chunks, layer L only with @L; Flash-Next: moe_dump:A-B:DIR, the routed experts' FP16 inputs and routes of trunk layers A..B per forward, for expert quantisers |
+| `moe_nan` |  | Flash-Next decode split path: every layer call's routed-expert outputs checked for non-finite values; synchronises, slow |
+| `moe_profile` | FILE | qwen35 MoE: per-layer expert routing counts written at exit |
+| `mtp_eager` |  | one-token MTP draft passes eagerly instead of as captured graphs: A/B, same results |
+| `no_far` |  | drafter ring window only |
+| `no_guess` |  | Flash-Next: no next-layer expert guess copies in decode: A/B of the guess prefetch |
+| `no_matrix_unit` |  | the M1-M4 paths on an M5: MLX affine weights, no tensor-op attention |
+| `no_tg1024` |  | custom kernels at most 384 threads per threadgroup, as an M1 Max: the fused GDN step and the QSA block selection at 256, the decode / prefill rms norms through MLX; issue #55 |
+| `no_turn_reuse` |  | Metal: every request prefills its whole prompt; the cold arm of a turn-reuse A/B |
+| `nostream` |  | one submission per forward |
+| `npstat` |  | Inkling-2-Mini --np: per slot prompt prefill and state save times |
+| `park` |  | Flash-Next prompt cache: every park / evict of a conversation state on stderr |
+| `pc_verify` |  | Flash-Next prompt cache: a reused prefix re-read and compared with the cached state |
+| `pf_mmq_check` | N | Flash-Next int8 prefill: the first N MMQ GEMMs checked against the reference GEMM |
+| `phases` |  | Flash-Next: per decode step, stream and host time of each phase (drafts, trunk, head, accept, MTP catch-up) at each request end |
+| `pred_dump` | FILE | Flash-Next: routed and predicted next-layer expert ids per trunk layer call (offline cache simulation) |
+| `prefill` |  | progress |
+| `prefill_path` | old | Qwen3.5: the previous prefill weight path (A/B) |
+| `profile` |  | spec round phases |
+| `profile_decode` | 1 | with profile_req: the capture covers that request's decode instead of its prefill |
+| `profile_req` | N | cudaProfilerStart at the N-th request's prefill, stop after it (nsys --capture-range=cudaProfilerApi); also times the first LM-head use |
+| `qsa_check` |  | QSA indexer: the top-k selection compared with a full sort |
+| `qsa_mass` | N | 27B QSA: for N sparse verify blocks, eagerly, the share of row 0's dense attention on its selected keys per layer |
+| `qsa_tc_check` |  | QSA indexer: tensor-core top-k sets vs the fp32 scores, counts on stderr |
+| `replay_feats` | DIR | DSpark: replay a dump_feats directory instead of the live rows |
+| `reqlog` |  | tqserve: one line per request (prefill and decode tok/s, draft acceptance) |
+| `resdump` | FILE | Flash-Next: each prompt chunk writes the last position's wide residual after the embedding and every trunk layer to FILE, and the first token's logits to FILE.logits, for computing --ablate directions; docs/reference/options.md |
+| `retr_share` |  | Metal DFlash2: retrieval shares the first layer's gathered keys (A/B) |
+| `retr_split` |  | Metal DFlash2: host time of the retrieval parts of one draft, no sync |
+| `reuse` |  | Inkling-2-Mini serving: each request's conversation-reuse path and reused prompt tokens on stderr |
+| `rot_ba` |  | Qwen3.5: rotated-basis b/a projection inputs through BF16 (A/B) |
+| `rot_router` |  | Qwen3.5: router input from the rotated basis (A/B) |
+| `route` |  | tqserve router: each routing decision (box, reuse, fetch) on stderr |
+| `route_dump` | FILE | Flash-Next: routed expert ids per trunk layer call, {int32 layer, n; ids} records |
+| `sample_chain` |  | sampled requests draft one chain instead of the token tree |
+| `sample_stats` |  | exact sampling: re-score rounds per sampled column, cumulative, at each reply end |
+| `seqmem` |  | Flash-Next: each per-sequence K/V buffer request on stderr |
+| `situ_check` |  | Vulkan Inkling: GPU expert activations compared bitwise with the CPU (mismatch count on stderr) |
+| `split` |  | Flash-Next --split layer: every collective in order (where two ranks' sequences part) |
+| `splittime` |  | Flash-Next split prefill: per-part times for blocks of 256+ rows |
+| `stagemap` |  | MiniMax verify-step stage map |
+| `stageprof` |  | eager verify, per-stage time |
+| `state_fetch_stall` | MS | tqserve --state-peer: delay each state fetch by MS (tests the re-prefill fallback) |
+| `steps` |  | decode step timings |
+| `steptrace` |  | Flash-Next / Inkling: one line per decode step (slots, drafts, accepted tokens) to find where np N differs from np 1 |
+| `stream_group` | N | a draft-ahead verify submits every N layers, default 4 |
+| `tf_dump` | FILE | teacher-forced argmax per prompt position |
+| `tq_gemm` | off | TQ3 / TQ4 weights: no batched GEMM path (A/B) |
+| `tree_chain` |  | tree verify as a chain |
+| `tree_children` | N | Metal token tree: children per node |
+| `tree_edge` | X | Metal token tree: edge probability floor |
+| `tree_rows` | N | token-tree verify rows, 16 or 32 |
+| `tree_tau` | X | Metal token tree: expansion threshold |
+| `tune` |  | load-time tuner picks |
+| `wired_mib` | N | Metal: the wired-memory limit in MiB instead of the device's recommended working set |
+| `x3sq` |  | X3 weights: the int8-activation sq GEMV at n == 1 (faster, not row-invariant; A/B) |
+| `x3v` |  | X3 weights: the x3v GEMV path (A/B) |
 
 ## Removed in 1.5.0 (no effect; use the replacement)
 

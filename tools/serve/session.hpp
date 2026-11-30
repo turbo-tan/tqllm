@@ -835,7 +835,7 @@ inline std::vector<uint32_t> prepare(const tqllm::Tokenizer & tokenizer, const C
                                      DecodeResult & result, uint32_t & count, PreparedImages * images = nullptr) {
     auto prompt = tokenizer.encode(req.prompt_text);
     // MiniMax M3 conditions every sequence on its beginning-of-document token (the chat template's first token); a raw
-    // completion without it degenerates from the first token ("def f():" -> "   二:\n   2:\n ..."), so it is added
+    // completion without it degenerates from the first token ("def f():" -> garbage such as a CJK numeral, then "2:", ...), so it is added
     if (!req.chat) {
         const uint32_t bod = tokenizer.special_id("]~!b[");
         if (bod != ~0u && (prompt.empty() || prompt.front() != bod)) prompt.insert(prompt.begin(), bod);

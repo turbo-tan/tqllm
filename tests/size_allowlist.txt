@@ -1,0 +1,6 @@
+# Source files over tools/check_tree.py's MAX_LINES (2000), with their line count today. The list may only shrink: a file
+# that grows past its entry fails, and so does an entry that no longer applies. Split a file instead of adding it here.
+src/models/inkling2/loop/inkling2_kernels.cu 2578
+src/models/inkling2/loop/inkling2_model.cpp 2311
+src/models/qwen/qwen35/qwen35_forward.cpp 2135
+src/models/qwen/qwen4exp/qwen4exp.cu 2386

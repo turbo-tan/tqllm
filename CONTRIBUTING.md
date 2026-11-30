@@ -20,8 +20,12 @@ Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a map of the code.
 5. **No private paths or hosts** in shipped files. `tests/test_no_private_paths.py` checks this.
 6. **The repository holds the product only.** Benchmark dumps, experiment notes, agent handovers, logs and internal
    labels stay out; results that matter go into docs as measured rows. `tests/test_public_tree.py` checks this on every
-   pull request (CI job "public tree"). Install the same check as a pre-commit hook once per clone:
-   `git config core.hooksPath tools/dev/hooks`.
+   pull request (CI job "public tree").
+7. **Lint before you push.** `tools/lint.sh` (about 2 s, no build) checks tree hygiene (no trailing whitespace, CR
+   line endings or tabs in code, a final newline, ASCII in code, unique file names under `src/`, no source file over
+   2,000 lines: `tools/check_tree.py`), the flag and `TQLLM_DEBUG` key registries (`config/flags.yaml`,
+   `config/debug_keys.yaml`), source layering and the public-tree rules. CI runs it on every pull request (job "lint");
+   install it as a pre-commit hook once per clone: `git config core.hooksPath tools/dev/hooks`.
 
 ## Build and test
 
@@ -84,7 +88,7 @@ Weight formats turn a GGUF tensor into a device matrix and supply its kernels. T
    up to `max_matvec_cols()` columns), `dequant_h()` (FP16 for the prefill GEMM), and the optional `gemm()`,
    `matvec_ld()` and `row_bytes()` when the format can do them.
 2. Put its CUDA kernels in `src/formats/weight/<name>.cu`, next to its host code.
-3. Register it: add `register_<name>()` to the list in [src/formats/weight/registry.cpp](src/formats/weight/registry.cpp) with the
+3. Register it: add `register_<name>()` to the list in [src/formats/weight/weight_registry.cpp](src/formats/weight/weight_registry.cpp) with the
    GGUF type id it loads. Ids of 300 and above are reserved for tqLLM-only formats; pick the next free one and say so in
    the PR.
 4. If the format has more than one decode kernel, add rows to the rule table in

@@ -192,7 +192,7 @@ void bench_gemm(int rows, int k, std::mt19937& rng) {
 }
 
 // Decode / verify shapes: the 16-row kernel pads any m <= 16 to a 16-row tile, so this prints what one matmul costs
-// per input-row count (µs, weight GB/s, effective TFLOPS) - the numbers the step attends to.
+// per input-row count (us, weight GB/s, effective TFLOPS) - the numbers the step attends to.
 void bench_rows(int rows, int k, std::mt19937& rng) {
     std::vector<uint8_t> codes(size_t(rows) * k);
     for (auto& c : codes) c = uint8_t(rng() & 15u);

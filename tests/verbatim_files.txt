@@ -1,0 +1,3 @@
+# Byte-exact copies of upstream files (tools/check_tree.py skips their content checks): changing a byte changes what
+# the parity tests compare.
+tests/template/qwen38_chat_template.jinja  # the model's chat template, as shipped

@@ -12,10 +12,16 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 KINDS = ("user", "debug", "retired")
 
 
+def strip_comment(raw):
+    """the line without a trailing ' # comment'; a quoted value keeps every '#' inside it (\"issue #55\" cut a doc short)"""
+    m = re.match(r'(\s*(?:-\s*)?\w+:\s*)(".*")\s*(?:#.*)?$', raw)
+    return (m.group(1) + m.group(2)) if m else raw.split(" #")[0].rstrip()
+
+
 def load(path="config/flags.yaml", fields=("kind", "default", "doc", "replaced_by")):
     flags, cur = [], None
     for raw in (ROOT / path).read_text().splitlines():
-        line = raw.split(" #")[0].rstrip() if not raw.lstrip().startswith("#") else ""
+        line = "" if raw.lstrip().startswith("#") else strip_comment(raw)
         m = re.match(r"\s*-\s*name:\s*(\S+)$", line)
         if m:
             cur = {"name": m.group(1), **{k: "" for k in fields}}
@@ -30,6 +36,22 @@ def load(path="config/flags.yaml", fields=("kind", "default", "doc", "replaced_b
     for f in flags:
         assert all(f[k] for k in fields if k in ("since", "use")) and f.get("kind", "user") in KINDS, f
     return flags
+
+
+def load_debug_keys():
+    """config/debug_keys.yaml: every TQLLM_DEBUG key (name, value, doc)"""
+    keys = load("config/debug_keys.yaml", ("value", "doc"))
+    assert all(k["doc"] for k in keys), [k["name"] for k in keys if not k["doc"]]
+    return keys
+
+
+def used_debug_keys():
+    """TQLLM_DEBUG keys read through tqllm::debug_on / debug_cstr / debug_int / debug_value in src/ and tools/"""
+    keys = set()
+    for p in list(ROOT.glob("src/**/*.[ch]pp")) + list(ROOT.glob("tools/**/*.[ch]pp")) + list(ROOT.glob("src/**/*.cu*")) + \
+             list(ROOT.glob("src/**/*.mm")) + list(ROOT.glob("src/**/*.h")) + list(ROOT.glob("src/**/*.inc")):
+        keys |= set(re.findall(r'debug_(?:on|cstr|int|value)\(\s*"([a-z0-9_]+)"', p.read_text(errors="ignore")))
+    return keys
 
 
 def load_removed():
@@ -69,14 +91,23 @@ inline const Flag * find(const char * name) {{
 """
 
 
-def gen_md(flags, removed):
+def cell(s):
+    return s.replace("|", "\\|")
+
+
+def gen_md(flags, removed, debug_keys=()):
     out = ["# TQLLM flags", "", "Generated from `config/flags.yaml` (`tools/gen_flags.py`). `tqserve --list-flags` prints the same table;",
            "every tool stops at start-up when a retired name is set and warns about unknown `TQLLM_*` names. Settings are",
            "command-line options (`docs/CONFIG.md`).", ""]
     titles = {"user": "Environment", "debug": "Debug", "retired": "Retired (the tool stops; use the replacement)"}
     for k in KINDS:
         out += [f"## {titles[k]}", "", "| Flag | Default | What it does | Use instead |", "|---|---|---|---|"]
-        out += [f"| `{f['name']}` | {f['default']} | {f['doc']} | {f['replaced_by']} |" for f in flags if f["kind"] == k]
+        out += [f"| `{f['name']}` | {cell(f['default'])} | {cell(f['doc'])} | {cell(f['replaced_by'])} |" for f in flags if f["kind"] == k]
+        out.append("")
+    if debug_keys:
+        out += ["## Debug keys (`TQLLM_DEBUG=key,key:value,...`)", "", "Generated from `config/debug_keys.yaml`.", "",
+                "| Key | Value | What it does |", "|---|---|---|"]
+        out += [f"| `{k['name']}` | {cell(k['value'])} | {cell(k['doc'])} |" for k in debug_keys]
         out.append("")
     for since in sorted({r["since"] for r in removed}, reverse=True):
         out += [f"## Removed in {since} (no effect; use the replacement)", "", "| Flag | Use instead |", "|---|---|"]
@@ -105,8 +136,8 @@ def foreign_env_reads():
 
 
 def main():
-    flags, removed = load(), load_removed()
-    hpp, md = gen_hpp(flags), gen_md(flags, removed)
+    flags, removed, debug_keys = load(), load_removed(), load_debug_keys()
+    hpp, md = gen_hpp(flags), gen_md(flags, removed, debug_keys)
     targets = {ROOT / "src/core/flags_gen.hpp": hpp, ROOT / "docs/FLAGS.md": md}
     if "--check" not in sys.argv:
         for p, t in targets.items():
@@ -124,9 +155,12 @@ def main():
     gone = {r["name"] for r in removed}
     bad += [f"{n} is in config/flags_removed.yaml and registered again" for n in sorted(gone & reg)]
     bad += [f"{n} is in config/flags_removed.yaml and read in the code again" for n in sorted(gone & used)]
+    dk, dused = {k["name"] for k in debug_keys}, used_debug_keys()
+    bad += [f"TQLLM_DEBUG={n} is read in the code but not in config/debug_keys.yaml" for n in sorted(dused - dk)]
+    bad += [f"TQLLM_DEBUG={n} is in config/debug_keys.yaml but read nowhere" for n in sorted(dk - dused)]
     for b in bad:
         print("FLAGS:", b)
-    print("flags registry:", "FAIL" if bad else f"ok ({len(flags)} flags)")
+    print("flags registry:", "FAIL" if bad else f"ok ({len(flags)} flags, {len(debug_keys)} debug keys)")
     return 1 if bad else 0
 
 

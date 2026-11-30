@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
     uint32_t x = 4242;
     for (auto& t : prompt) {x = x * 1103515245u + 12345u; t = 1000 + (x >> 8) % 40000;}
     for (auto& t : block) {x = x * 1103515245u + 12345u; t = 1000 + (x >> 8) % 40000;}
-    
+
     for (const std::string mode : {"tree", "chain", "wide"}) {
         const auto& parents = mode == "chain" ? chain : mode == "wide" ? wide : tree;
         const int n = int(parents.size());

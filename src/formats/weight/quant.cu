@@ -645,7 +645,7 @@ void q6k_row(const void * w, int row, __nv_bfloat16 * y, int k, cudaStream_t s) 
 // One thread per element of one IQ3_S row (raw GGUF layout: 110 bytes per 256 weights).
 // Block: d(FP16,0:2) | qs[64](2:66) | qh[8](66:74) | signs[32](74:106) | scales[4](106:110).
 // Decode mirrors the proven iq3_dequant_h_k path: value = db * (iq3_code(grid, signs) - 16),
-// db = d * (1 + 2 * scale_nibble).  Dual-mode: dtok==nullptr → single row; else multi-token.
+// db = d * (1 + 2 * scale_nibble).  Dual-mode: dtok==nullptr -> single row; else multi-token.
 __global__ void iq3s_row_k(const uint8_t * w, int row, __nv_bfloat16 * y, int k, const uint32_t * dtok = nullptr) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= k) return;
@@ -661,7 +661,7 @@ __global__ void iq3s_row_k(const uint8_t * w, int row, __nv_bfloat16 * y, int k,
     const uint32_t qs_byte = blk[2 + ib * 8 + wi];
     const uint32_t qh_bit  = (blk[66 + ib] >> wi) & 1u;
     // signs word assembled from bytes: raw GGUF blocks are 110-byte-strided, so blk+74+4*ib is
-    // NOT 4-byte aligned — a uint32_t load here would fault. Byte loads are always safe.
+    // NOT 4-byte aligned - a uint32_t load here would fault. Byte loads are always safe.
     const uint32_t sg = uint32_t(blk[74 + ib * 4]) | (uint32_t(blk[75 + ib * 4]) << 8) |
                         (uint32_t(blk[76 + ib * 4]) << 16) | (uint32_t(blk[77 + ib * 4]) << 24);
     const uint32_t sc_nib  = (blk[106 + ib / 2] >> (4 * (ib % 2))) & 0xFu;

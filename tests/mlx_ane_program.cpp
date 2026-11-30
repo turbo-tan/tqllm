@@ -201,7 +201,7 @@ int main() {
 
                 const auto measure = [&](bool rotate, double& relL2, double& worstRow, int& finite) {
                     tqllm::mlx_backend::ane_program_set_input_rotate(rotate);
-                    
+
                     auto prog = AneProgram::open(C, rows, H, 1);
                     prog->bind_weights(0, wg.data<mx::float16_t>(), wu.data<mx::float16_t>(), wd.data<mx::float16_t>());
                     std::vector<uint16_t> y(size_t(rows) * H);

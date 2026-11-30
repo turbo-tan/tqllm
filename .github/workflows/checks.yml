@@ -28,6 +28,18 @@ jobs:
       - name: Public tree and private-path checks
         run: python3 -m unittest tests/test_public_tree.py tests/test_no_private_paths.py -v
 
+  # seconds, no build: tree hygiene, flag / debug-key registries, layering (tools/lint.sh; also the pre-commit hook)
+  lint:
+    name: lint (tree hygiene, registries, layering)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools/lint.sh
+        run: tools/lint.sh
+      - name: The checkers catch what they claim to
+        run: python3 -m unittest tests/test_check_tree.py -v
+
   cpu:
     name: cpu build and tests
     runs-on: ubuntu-24.04

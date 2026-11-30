@@ -11,11 +11,11 @@ if(NOT TARGET jaccl::jaccl AND MLX_DIR AND EXISTS "${MLX_DIR}/../jaccl/jacclTarg
   include("${MLX_DIR}/../jaccl/jacclTargets.cmake")
 endif()
 enable_language(OBJCXX)
-add_library(tqmlx STATIC src/backends/metal/tq4.cpp src/backends/metal/tq3.cpp src/backends/metal/q6.cpp src/backends/metal/q8.cpp
+add_library(tqmlx STATIC src/backends/metal/mlx_tq4.cpp src/backends/metal/mlx_tq3.cpp src/backends/metal/q6.cpp src/backends/metal/q8.cpp
             src/backends/metal/q4_embedding.cpp src/backends/metal/weights.cpp src/backends/metal/kquant.cpp src/spec/draft_tree.cpp src/spec/suffix_copy.cpp)
 target_include_directories(tqmlx PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/metal)
 target_link_libraries(tqmlx PUBLIC mlx tqllm)
-target_sources(tqmlx PRIVATE src/backends/metal/qwen35.cpp src/backends/metal/gdn.cpp src/backends/metal/dflash.cpp src/spec/dflash_mlx.cpp
+target_sources(tqmlx PRIVATE src/backends/metal/mlx_qwen35.cpp src/backends/metal/gdn.cpp src/backends/metal/dflash.cpp src/spec/dflash_mlx.cpp
                src/models/inkling2/loop/inkling2_mlx.cpp src/models/inkling2/loop/inkling2_mlx_draft.cpp src/backends/metal/floatx_nax.cpp
                src/backends/metal/engine_inkling2_mlx.cpp
                src/formats/weight/dequant.cpp src/backends/metal/draft_head.cpp src/backends/metal/prefill.cpp
