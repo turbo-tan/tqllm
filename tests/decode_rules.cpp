@@ -15,6 +15,19 @@ static int failures = 0;
 static void check(bool ok, const std::string & what) { if (!ok) { std::printf("FAIL %s\n", what.c_str()); ++failures; } }
 
 int main() {
+    {  // --split layer, np > 1: every rank must pick the same draft count (11-30 "the ranks diverged" at np 8)
+        const std::vector<int> per_rank{86, 122};  // rank 0's layers' smallest bank, rank 1's
+        const int alone0 = batch_drafts(2, 6, 8, per_rank[0], 512), alone1 = batch_drafts(2, 6, 8, per_rank[1], 512);
+        check(alone0 != alone1, "split: each rank's own banks alone give different draft counts (the failure this guards)");
+        const int agreed = split_batch_drafts(2, 6, 8, per_rank, 512);
+        check(agreed == alone0 && agreed == split_batch_drafts(2, 6, 8, {122, 86}, 512),
+              "split: every rank takes the smallest bank over all ranks, in any rank order");
+        check(split_batch_drafts(8, 4, 10, {150}, 512) == batch_drafts(8, 4, 10, 150, 512), "one rank: as batch_drafts");
+    }
+    {  // --split layer admission: rank 1 short of K/V memory while rank 0 has room (11-30) -> every rank refuses
+        check(!split_admit({1, 0}) && !split_admit({0, 1}), "split: refused on every rank when any rank has no room");
+        check(split_admit({1, 1}) && split_admit({1}) && !split_admit({0}), "split: admitted when every rank has room; one rank as before");
+    }
     const int topk = 10, slots = 150;
     // F39: np 4 verify = 4 sequences x 4 rows; 160 assignments over 60 distinct experts (sequences share experts)
     std::vector<int> routed;

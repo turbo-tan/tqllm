@@ -52,7 +52,7 @@ ctest_rc=$?
 python3 - "$ROOT" "$OUT" "$ctest_rc" "$RECORD" <<'PY'
 import json, os, re, socket, subprocess, sys, xml.etree.ElementTree as ET
 root, out, ctest_rc, record = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
-MODEL_VARS = re.compile(r"TQLLM_TEST_(?:MODEL|DRAFTER|DRAFT_VOCAB|TOKENS|HF_\w+|REF_GGUF)\b|TQLLM_TOK_(?:GGUF|TQTOK)\b|TQLLM_PPLX_\w+")
+MODEL_VARS = re.compile(r"TQLLM_TEST_(?:MODEL|DRAFTER|DRAFT_VOCAB|TOKENS|HF_\w+|REF_GGUF|SPLIT_\w+)\b|TQLLM_TOK_(?:GGUF|TQTOK)\b|TQLLM_PPLX_\w+")
 
 # test name -> executable -> its sources in tests/ (add_executable lines of every CMakeLists.txt)
 cmake = ""

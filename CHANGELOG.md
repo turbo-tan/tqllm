@@ -3,6 +3,21 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## 1.9.4 (2026-11-30)
+
+### Fixed
+- Flash-Next with `--split layer` (one model across two GPUs) and `--np` above 1: requests at once failed with HTTP 500
+  "the ranks diverged". Each rank sized a batched step from its own layers' expert banks, and admitted a new request by
+  its own card's free memory, so the ranks could verify blocks of different sizes or run different requests. Both
+  decisions are now made the same on every rank: the smallest bank over all ranks, and a request is admitted only when it
+  fits on every card. 2x RTX 3090, Flash-Next `--split layer --np 4`, 4 different prompts at once: 1.9.2 failed every
+  request; 1.9.4 answers all, each equal to the same prompt alone (two runs). One GPU, and `--np 1`, are unchanged.
+
+### Tests
+- `decode-rules`: the split batch shape and admission rules (CPU, runs in CI).
+- `split-layer-np`: two GPUs, `--split layer --np 4`, concurrent requests equal to each alone; runs in `tools/gate.sh` when
+  `TQLLM_TEST_SPLIT_TQFN` is set (two-GPU boxes), skipped elsewhere.
+
 ## 1.9.2 (2026-11-30)
 
 ### Performance

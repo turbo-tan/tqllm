@@ -299,7 +299,12 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
         bool others = false;
         for (const auto & sl : slots_) others = others || (&sl != &S() && !sl.done_ && sl.model_);
         const size_t fr2 = tqllm::device_free_bytes();
-        if (others && tqllm::flashnext::request_shrink_bytes(f_.mem_shape, own, fr2 > grow ? fr2 - grow : 0, size_t(256) << 20, fixed))
+        const bool fits = !(others && tqllm::flashnext::request_shrink_bytes(f_.mem_shape, own, fr2 > grow ? fr2 - grow : 0, size_t(256) << 20, fixed));
+        // --split layer: each rank checks its own card's memory; admitted on one and refused on another, the ranks ran
+        // different sets of requests ("the ranks diverged", np 8, 11-30): admitted only where every rank has room
+        std::vector<int> per_rank{fits ? 1 : 0};
+        if (f_.cp->run.split) { int ok = per_rank[0]; DecodeModel::split_min(*f_.cp->run.split, &ok); per_rank.push_back(ok); }
+        if (!tqllm::flashnext::split_admit(per_rank))
             throw std::runtime_error("out of memory: this request's K/V does not fit beside the running requests; it waits for one to finish");
     }
     // only once admitted: a refused request must not reset what the running ones share (their K/V row caches, the trim mark)

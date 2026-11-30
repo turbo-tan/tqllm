@@ -192,7 +192,11 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     // smallest layer vs 122 on average, 1-2 of 8 answers differed at a near tie)
     int fewest = f_.cp->config.experts;
     for (int l = 0; l < f_.cp->config.layers; ++l) if (f_.cache->has_layout(l)) fewest = std::min(fewest, f_.cache->slots(l));
-    const int drafts = batch_drafts(int(act.size()), f_.drafts, topk, fewest, f_.cp->config.experts);
+    // --split layer: the smallest bank over every rank (split_batch_drafts, tests/decode_rules.cpp); each rank alone sees
+    // only its own layers and picked its own draft count ("the ranks diverged" at np 8, 11-30)
+    std::vector<int> per_rank{fewest};
+    if (f_.cp->run.split) { DecodeModel::split_min(*f_.cp->run.split, &fewest); per_rank.push_back(fewest); }
+    const int drafts = split_batch_drafts(int(act.size()), f_.drafts, topk, per_rank, f_.cp->config.experts);
     if (act.size() < 2 || drafts < 0) {
         serial_steps_ += act.size() > 1;
         for (int i : act) { select_slot(ids[i]); done[i] = !spec_advance(); }
