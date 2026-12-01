@@ -109,7 +109,7 @@ component live in the same folder. Dependencies point down only, and `tests/test
 4. K/V memory goes through `src/kv` (KvStore / KvMemory). A model does not allocate its own K/V buffers, so KV
    formats and TqCache work for every architecture.
 5. Weights go through the WeightFormat registry. A new format is its files in `src/formats/weight/` (a folder of its
-   own when it has several) plus one line in `registry.cpp`, and it passes the format tests.
+   own when it has several) plus one line in `weight_registry.cpp`, and it passes the format tests.
 6. Expert routing, expert GEMM and expert caches live in `src/experts` and are shared by every MoE architecture.
    There is no MoE model folder.
 7. Device code (`.cu`, `.cuh`) sits next to the host code of the same component.

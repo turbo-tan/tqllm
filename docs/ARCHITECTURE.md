@@ -10,7 +10,7 @@ HTTP request (tools/tqserve.cpp, tools/serve/)
   -> scheduler and sessions (tools/serve/scheduler.hpp, session.hpp): one slot per concurrent request
   -> tqllm::Model (include/tqllm/model.hpp, src/engine/model.cpp): memory fit, engine choice
   -> Engine (src/engine/engine.hpp), e.g. src/models/qwen/qwen35/qwen35.cpp: prefill, decode step, speculative verify / commit
-       weights  -> WeightFormat registry (src/formats/weight/weight_format.hpp, registry.cpp) -> src/formats/weight/ (host + kernels, quant.cu)
+       weights  -> WeightFormat registry (src/formats/weight/weight_format.hpp, weight_registry.cpp) -> src/formats/weight/ (host + kernels, quant.cu)
        KV cache -> KvFormat registry (src/formats/kv/kv_format.hpp, kv_registry.cpp) -> src/models/qwen/qwen35/attention.cu, src/formats/kv/kv_*.cu
        drafter  -> DFlash2 (src/spec/dflash.cu) or the model's MTP head; token tree / chain verify
   -> streamed tokens and per-request timings back to the client

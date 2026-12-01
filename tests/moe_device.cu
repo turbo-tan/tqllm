@@ -235,7 +235,7 @@ static void grouped_test(unsigned type, int n, bool per_expert, bool use_gemm = 
     ck(cudaStreamSynchronize(stream));
     const auto y = out.get(n * k * rows), yr = ref.get(n * k * rows);
     require(std::memcmp(y.data(), yr.data(), y.size() * 2) == 0, "grouped expert differs from row-sliced reference");
-    ck(cudaGraphExecDestroy(exec)); ck(cudaGraphDestroy(graph)); 
+    ck(cudaGraphExecDestroy(exec)); ck(cudaGraphDestroy(graph));
     for (void * p : allocations) ck(cudaFree(p));
     std::printf("GGUF %2u (%s) grouped %s n=%d per_expert=%d graph replay + tail rows: bit-identical%s\n", sp.type,
                 sp.name, use_gemm ? "GEMM" : "matvec", n, per_expert, sp.legacy_iq3 ? " (vs legacy dense)" : "");
@@ -285,7 +285,7 @@ static void pair_test(unsigned type, int n) {
     const auto y1 = ya.get(n * k * rows), y2 = yb.get(n * k * rows), r1 = ra.get(n * k * rows), r2 = rb.get(n * k * rows);
     require(std::memcmp(y1.data(), r1.data(), y1.size() * 2) == 0, "paired expert (gate) differs from expert_matvec");
     require(std::memcmp(y2.data(), r2.data(), y2.size() * 2) == 0, "paired expert (up) differs from expert_matvec");
-    
+
     for (void * p : allocations) ck(cudaFree(p));
     std::printf("GGUF %2u (%s) paired gate + up n=%d: bit-identical\n", sp.type, sp.name, n);
 }
@@ -417,7 +417,7 @@ static void split_test(unsigned type, int n, bool per_expert, bool use_gemm, con
                      __bfloat162float(y[i]), __bfloat162float(yr[i]));
         throw std::runtime_error("hot / cold split differs from the single launch");
     }
-    
+
     for (void * p : allocations) ck(cudaFree(p));
     std::printf("GGUF %2u (%s) hot/cold split %s n=%d per_expert=%d cold=%zu: bit-identical\n", sp.type, sp.name,
                 use_gemm ? "GEMM" : "matvec", n, per_expert, cold.size());

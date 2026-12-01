@@ -156,7 +156,7 @@ static void run(int cols, int n, bool per_expert, int rows=19) {
     check(cudaGraphLaunch(exec, stream)); check(cudaStreamSynchronize(stream));
     const auto changed_replay = dy.get(y.size());
     require(std::memcmp(changed.data(), changed_replay.data(), changed.size() * sizeof(y[0])) == 0, "Q2 graph ignored changed device IDs");
-    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); 
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph);
     ids[0] = experts; di.put(ids);
     format->expert_matvec(m, dx.p, dy.p, rows, di.p, n, topk, per_expert, nullptr);
     y = dy.get(y.size()); require(std::isnan(__bfloat162float(y[0])), "invalid device expert ID did not fail closed");

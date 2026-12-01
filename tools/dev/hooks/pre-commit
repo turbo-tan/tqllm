@@ -1,7 +1,6 @@
 #!/bin/sh
-# Blocks a commit that adds internal files, labels or secrets to the public tree (tests/test_public_tree.py) or private
-# paths (tests/test_no_private_paths.py). Install once per clone: git config core.hooksPath tools/dev/hooks
-cd "$(git rev-parse --show-toplevel)" || exit 1
-python3 -m unittest -q tests/test_public_tree.py tests/test_no_private_paths.py || {
-  echo "pre-commit: the public tree check failed (see above); experiment records and handovers belong outside this repository" >&2
-  exit 1; }
+# Blocks a commit that breaks tools/lint.sh on the staged files: tree hygiene, the flag registries, source layering, and
+# internal files, labels, secrets or private paths in the public tree. Install once per clone:
+#   git config core.hooksPath tools/dev/hooks
+# CI runs the same checks (job "lint"); `git commit --no-verify` skips the hook for one commit.
+exec "$(git rev-parse --show-toplevel)/tools/lint.sh" --staged

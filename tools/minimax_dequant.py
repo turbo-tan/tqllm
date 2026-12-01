@@ -104,7 +104,7 @@ class Checkpoint:
         return arr
 
     def weight(self, prefix):
-        """Dequantised F32 weight for a module prefix (…proj, …experts.E.w1, …gate)."""
+        """Dequantised F32 weight for a module prefix (...proj, ...experts.E.w1, ...gate)."""
         if prefix + ".weight_packed" in self:
             return dequant_nvfp4(self.raw(prefix + ".weight_packed"), self.raw(prefix + ".weight_scale"),
                                  float(self.raw(prefix + ".weight_global_scale").reshape(-1)[0]))

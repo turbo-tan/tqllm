@@ -86,7 +86,7 @@ struct Ckpt {
         return it->second;
     }
     std::vector<char> raw(const std::string & n) const { return tqllm::safetensors_read(at(n)); }
-    // rows x cols F32 of module `p` (…proj, …experts.E.w1, …norm)
+    // rows x cols F32 of module `p` (...proj, ...experts.E.w1, ...norm)
     std::vector<float> weight(const std::string & p, int64_t & rows, int64_t & cols) const {
         if (has(p + ".weight_packed")) {
             const auto & t = at(p + ".weight_packed");

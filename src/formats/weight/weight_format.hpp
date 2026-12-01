@@ -1,7 +1,7 @@
 #pragma once
 // Weight formats as strategies. A format turns a GGUF tensor into a device matrix and supplies the kernels the engine
 // needs for it; the engine never branches on a format. Add a format: one .cpp in src/formats/ (kernels in
-// src/formats/weight/) plus one line in registry.cpp. GGUF type ids >= 300 are reserved for TQLLM-only formats.
+// src/formats/weight/) plus one line in weight_registry.cpp. GGUF type ids >= 300 are reserved for TQLLM-only formats.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
