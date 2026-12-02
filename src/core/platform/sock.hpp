@@ -119,10 +119,23 @@ inline bool hung_up(const fd_t * fds, size_t n, int ms) {
     for (size_t i = 0; i < n && i < 16; ++i) if (p[i].revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
     return false;
 #else
+#ifdef POLLRDHUP  // Linux: the peer's close shows without reading
+    constexpr short kHup = POLLRDHUP;
+#else  // macOS / BSD: a readable socket whose peek reads 0 bytes is closed
+    constexpr short kHup = POLLIN;
+#endif
     pollfd p[16] = {};
-    for (size_t i = 0; i < n && i < 16; ++i) p[i] = {int(fds[i]), POLLRDHUP, 0};
+    for (size_t i = 0; i < n && i < 16; ++i) p[i] = {int(fds[i]), kHup, 0};
     if (::poll(p, n < 16 ? n : 16, ms) <= 0) return false;
-    for (size_t i = 0; i < n && i < 16; ++i) if (p[i].revents & (POLLRDHUP | POLLHUP | POLLERR)) return true;
+    for (size_t i = 0; i < n && i < 16; ++i) {
+        if (p[i].revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
+#ifdef POLLRDHUP
+        if (p[i].revents & POLLRDHUP) return true;
+#else
+        char c;
+        if ((p[i].revents & POLLIN) && ::recv(int(fds[i]), &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0) return true;
+#endif
+    }
     return false;
 #endif
 }
