@@ -14,11 +14,23 @@
 
 static int failures = 0;
 static void check(bool ok, const char * what) { if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++failures; } }
+static bool same(const std::vector<float> & a, const std::vector<float> & b, const char * what) {
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i)
+        if (a[i] != b[i]) { std::fprintf(stderr, "%s: first difference at %zu of %zu: %g vs %g\n", what, i, a.size(), a[i], b[i]); return false; }
+    return a.size() == b.size();
+}
 
 static std::vector<float> pattern(size_t n, int seed) {
     std::vector<float> v(n);
     for (size_t i = 0; i < n; ++i) v[i] = float((i * 7919u + unsigned(seed) * 104729u) % 1000u) * 0.25f - 100.f;
     return v;
+}
+
+// test data to the device; the device sync orders it before the ops on the test's stream (a pageable cudaMemcpy may return
+// before its copy lands, and need not order with other streams)
+static void up(float * d, const std::vector<float> & v) {
+    cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice);
+    cudaDeviceSynchronize();
 }
 
 static int rank_main(int rank, int port) {
@@ -33,15 +45,15 @@ static int rank_main(int rank, int port) {
         const auto mine = pattern(n, rank), theirs = pattern(n, other);
         std::vector<float> got(n);
         // rank 0 sends first, then receives
-        cudaMemcpy(d, mine.data(), n * 4, cudaMemcpyHostToDevice);
+        up(d, mine);
         if (rank == 0) { tp.send(d, n * 4, other, s); tp.recv(d, n * 4, other, s); }
         else { tp.recv(d, n * 4, other, s); tp.send(d, n * 4, other, s); }
         cudaStreamSynchronize(s);
         cudaMemcpy(got.data(), d, n * 4, cudaMemcpyDeviceToHost);
         // rank 1 echoed rank 0's values back; rank 1 received rank 0's
-        check(got == pattern(n, 0), "send / recv round trip");
+        check(same(got, pattern(n, 0), "round trip"), "send / recv round trip");
         // all_reduce: the sum on both ranks, the same bits
-        cudaMemcpy(d, mine.data(), n * 4, cudaMemcpyHostToDevice);
+        up(d, mine);
         tp.all_reduce_sum(d, n, s);
         cudaStreamSynchronize(s);
         cudaMemcpy(got.data(), d, n * 4, cudaMemcpyDeviceToHost);
@@ -56,7 +68,7 @@ static int rank_main(int rank, int port) {
         float * d = nullptr; float * g = nullptr;
         cudaMalloc(&d, n * 4); cudaMalloc(&g, 2 * n * 4);
         const auto mine = pattern(n, 10 + rank);
-        cudaMemcpy(d, mine.data(), n * 4, cudaMemcpyHostToDevice);
+        up(d, mine);
         tp.all_gather(d, g, n * 4, s);
         tp.broadcast(d, n * 4, 1, s);
         cudaStreamSynchronize(s);
@@ -78,13 +90,13 @@ static int rank_main(int rank, int port) {
         cudaStreamEndCapture(s, &gr);
         check(cudaGraphInstantiate(&ge, gr, 0) == cudaSuccess, "graph instantiate");
         for (int k = 0; k < 3; ++k) {
-            if (rank == 0) { const auto v = pattern(n, 20 + k); cudaMemcpy(d, v.data(), n * 4, cudaMemcpyHostToDevice); }
+            if (rank == 0) up(d, pattern(n, 20 + k));
             cudaGraphLaunch(ge, s);
             cudaStreamSynchronize(s);
             if (rank == 1) {
                 std::vector<float> got(n);
                 cudaMemcpy(got.data(), d, n * 4, cudaMemcpyDeviceToHost);
-                check(got == pattern(n, 20 + k), "graph replay send / recv");
+                check(same(got, pattern(n, 20 + k), "graph"), "graph replay send / recv");
             }
         }
         cudaGraphExecDestroy(ge); cudaGraphDestroy(gr); cudaFree(d);

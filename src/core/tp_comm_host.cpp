@@ -147,7 +147,8 @@ struct TpComm::Impl {
                 }
                 std::memcpy(op->own, op->tmp, op->bytes);
             }
-        } catch (...) {
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "tp: host link %s failed: %s\n", op->kind == Op::kSend ? "send" : op->kind == Op::kRecv ? "recv" : "all-reduce", e.what());
             if (op->dead) *op->dead = true;
             if (op->kind == Op::kRecv && op->link) std::memset(op->link->in, 0, op->bytes);
         }
