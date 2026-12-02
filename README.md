@@ -65,7 +65,8 @@ Checked on the release build: the model loads and answers fixed questions correc
 | GLM-5.3-Flash, MiniMax-M3.1-Flash | GSQ GGUF; EXL3 folder ([guide](docs/guides/gb10-big-moe.md)) | one GB10, one request | not re-run for 1.7.0 |
 
 Not verified yet: Qwen3.5 / 3.6 mixture-of-experts GGUFs (`qwen35moe`, such as Qwen3.6-35B-A3B). The MoE models
-(Flash-Next, GLM-5.3-Flash, MiniMax) do not run on native Windows yet; use WSL 2 there.
+(Flash-Next, GLM-5.3-Flash, MiniMax) do not run on native Windows yet; use WSL 2 there. The dense Qwen3.5 / 3.6 / 3.8
+27B models also run across two GPUs on native Windows (`--split layer`, no NCCL needed: [Windows guide](docs/guides/windows.md#two-gpus)).
 
 ### How much GPU memory it uses
 
