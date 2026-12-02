@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <string>
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX  // windows.h min / max macros break std::min
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
