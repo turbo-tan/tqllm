@@ -105,7 +105,7 @@ src/core/tokenizer.cpp
 src/core/tokenizer_path.hpp
 src/core/tp_comm.cpp
 src/core/tp_comm.hpp
-src/core/tp_comm_host.cpp
+src/core/tp_comm_stub.cpp
 src/core/x3_record.hpp
 src/engine/engine.hpp
 src/engine/fit_context.hpp
