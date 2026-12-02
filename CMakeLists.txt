@@ -73,8 +73,9 @@ else()
 endif()
 add_library(tqllm src/core/runtime.cpp ${TQLLM_OS_SOURCE})
 target_sources(tqllm PRIVATE src/core/tokenizer.cpp src/core/embed_inputs.cpp src/core/options.cpp src/kv/kv_store.cpp src/kv/conversation_state.cpp src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/safetensors.cpp src/experts/moe.cpp src/models/qwen/qwen4exp/qwen4exp.cpp)
-if(NOT WIN32)  # the multi-GPU control star uses POSIX sockets; Windows builds use the TpComm stub
-  target_sources(tqllm PRIVATE src/core/ctl_star.cpp)
+target_sources(tqllm PRIVATE src/core/ctl_star.cpp)  # the multi-GPU control star (POSIX sockets or Winsock)
+if(WIN32)
+  target_link_libraries(tqllm PUBLIC ws2_32)
 endif()
 target_include_directories(tqllm PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_link_libraries(tqllm PRIVATE ${CMAKE_DL_LIBS})
@@ -120,11 +121,9 @@ add_test(NAME device-free COMMAND test-device-free)
 add_executable(test-layer-split tests/layer_split.cpp)  # multi-GPU layer split: each rank's layer range
 add_test(NAME layer-split COMMAND test-layer-split)
 set_tests_properties(layer-split PROPERTIES LABELS cpu)
-if(NOT WIN32)
-  add_executable(test-ctl-star tests/ctl_star.cpp src/core/ctl_star.cpp)  # multi-GPU control star: N ranks over loopback
-  target_link_libraries(test-ctl-star PRIVATE Threads::Threads)
-  add_test(NAME ctl-star COMMAND test-ctl-star)
-endif()
+add_executable(test-ctl-star tests/ctl_star.cpp src/core/ctl_star.cpp)  # multi-GPU control star: N ranks over loopback
+target_link_libraries(test-ctl-star PRIVATE Threads::Threads $<$<BOOL:${WIN32}>:ws2_32>)
+add_test(NAME ctl-star COMMAND test-ctl-star)
 set_tests_properties(ctl-star PROPERTIES LABELS cpu)
 add_executable(test-lockstep tests/lockstep.cpp)  # multi-GPU layer split: rank 1 makes rank 0's engine calls
 target_include_directories(test-lockstep PRIVATE include)
@@ -352,8 +351,14 @@ if(TQLLM_CUDA)
     target_sources(tqllm PRIVATE src/core/tp_comm.cpp)
     target_include_directories(tqllm PRIVATE ${TQLLM_NCCL_INCLUDE})
     target_link_libraries(tqllm PUBLIC ${TQLLM_NCCL_LIB})
-  else()
-    target_sources(tqllm PRIVATE src/core/tp_comm_stub.cpp)
+  else()  # no NCCL (Windows; Linux without libnccl): the ranks pass device data through pinned host memory over TCP
+    target_sources(tqllm PRIVATE src/core/tp_comm_host.cpp)
+  endif()
+  if(BUILD_TESTING)  # the host TpComm on its own (two processes, one GPU), in every CUDA build
+    add_executable(test-tp-comm-host tests/tp_comm_host.cpp src/core/tp_comm_host.cpp src/core/ctl_star.cpp)
+    target_link_libraries(test-tp-comm-host PRIVATE CUDA::cudart Threads::Threads $<$<BOOL:${WIN32}>:ws2_32>)
+    add_test(NAME tp-comm-host COMMAND test-tp-comm-host)
+    set_tests_properties(tp-comm-host PROPERTIES LABELS gpu)
   endif()
   target_include_directories(tqllm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   # llama.cpp's MMQ (MIT, third_party/ggml_mmq): its ggml headers and llama.cpp's compile flags for this unit only
@@ -391,7 +396,7 @@ if(TQLLM_CUDA)
   target_include_directories(tqfeat PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tools)
   target_link_libraries(tqfeat PRIVATE tqllm CUDA::cudart)
   endif()
-  set_source_files_properties(src/core/tp_comm.cpp PROPERTIES COMPILE_DEFINITIONS TQLLM_COMMIT="${TQLLM_COMMIT}")  # ranks check one build
+  set_source_files_properties(src/core/tp_comm.cpp src/core/tp_comm_host.cpp PROPERTIES COMPILE_DEFINITIONS TQLLM_COMMIT="${TQLLM_COMMIT}")  # ranks check one build
   # the Flash-Next engine (src/models/qwen/qwen4exp/fn_*): served by tqserve; tqfn-pack writes its packed experts file
   if(TQLLM_MOE_ENGINES)
   add_library(tqllm-flashnext OBJECT src/models/qwen/qwen4exp/fn_layer_forward.cpp src/models/qwen/qwen4exp/fn_prefill.cpp

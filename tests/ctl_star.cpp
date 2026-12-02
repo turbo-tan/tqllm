@@ -1,7 +1,7 @@
 // The multi-GPU control star (src/core/ctl_star.hpp): three ranks in threads over loopback, any connect order.
 #include "../src/core/ctl_star.hpp"
 
-#include <unistd.h>
+#include <chrono>
 
 #include <atomic>
 #include <cstdio>
@@ -13,7 +13,9 @@
 
 static int failures = 0;
 static void check(bool ok, const char * what) { if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++failures; } }
-static int port_base() { return 20000 + int(getpid() % 20000); }
+static int port_base() {  // a port per run (parallel ctest runs on one box)
+    return 20000 + int(std::chrono::steady_clock::now().time_since_epoch().count() % 20000);
+}
 
 int main() {
     {   // three ranks; rank 2 connects before rank 1; ranks 0 and 2 share a host
@@ -27,7 +29,7 @@ int main() {
         const char * hosts[3] = {"boxA", "boxB", "boxA"};
         auto run = [&](int r) {
             try {
-                if (r == 1) usleep(200000);
+                if (r == 1) std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 if (r == 0) blob[0] = id;
                 tqllm::CtlStar s(r, 3, "127.0.0.1", port, blob[size_t(r)], "abc1234", hosts[r]);
                 local[size_t(r)] = s.local_ranks();
