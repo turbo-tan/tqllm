@@ -88,9 +88,11 @@ split.
 ## Limits
 
 - Two ranks only (two GPUs, or one GPU in each of two machines); more than two are not supported.
-- Built from source, multi-GPU needs NCCL: a system `libnccl-dev` is found by itself, or pass `-DTQLLM_NCCL_DIR=...`
-  (for example the pip package `nvidia-nccl-cu13`: `<venv>/lib/python3.12/site-packages/nvidia/nccl`). The Docker image
-  includes it.
+- Built from source, multi-GPU uses NCCL when the build finds it: a system `libnccl-dev` is found by itself, or pass
+  `-DTQLLM_NCCL_DIR=...` (for example the pip package `nvidia-nccl-cu13`: `<venv>/lib/python3.12/site-packages/nvidia/nccl`).
+  The Docker image includes it. Without NCCL (Windows, or a Linux build without it) the ranks pass data through pinned host
+  memory over TCP instead: same results, a little slower per step (2x RTX 3090, Qwen3.8-27B TQ3_XS, decode: Linux
+  64.8-65.0 tok/s against 66.5 with NCCL; Windows about 2 ms per token, [Windows guide](windows.md#two-gpus)). Every rank must be the same kind of build (checked when they connect).
 
 ## Two machines
 

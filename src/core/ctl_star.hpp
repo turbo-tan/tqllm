@@ -5,6 +5,7 @@
 // Then: point-to-point bytes between rank 0 and a rank, rank 0 to every rank, and an all-gather through rank 0.
 // No CUDA / NCCL: tests/ctl_star.cpp runs three ranks in threads over loopback.
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -27,11 +28,12 @@ public:
     void fan_out(const void * p, size_t n);  // rank 0: the same bytes to every other rank
     // every rank's `bytes` from `mine`, in rank order, into `all` (world x bytes) on every rank
     void all_gather(const void * mine, void * all, size_t bytes);
-    std::vector<int> fds() const;  // the open control sockets (rank 0: one per other rank; others: the one to rank 0)
+    std::vector<std::intptr_t> fds() const;  // the open control sockets (rank 0: one per other rank; others: the one to rank 0)
     void shutdown_all();           // wake every rank blocked on these sockets (a rank went away)
+    std::string peer_ip(int r) const;  // rank 0: the address rank r connected from
 private:
-    int fd_of(int peer) const;
+    std::intptr_t fd_of(int peer) const;
     int rank_ = 0, world_ = 1, local_ = 1;
-    std::vector<int> fd_;  // by rank (-1: none)
+    std::vector<std::intptr_t> fd_;  // sockets by rank (-1: none)
 };
 }  // namespace tqllm

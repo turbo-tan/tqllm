@@ -104,7 +104,7 @@ jobs:
 
       - name: Configure
         shell: pwsh
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DBUILD_TESTING=OFF
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DBUILD_TESTING=ON
 
       - name: Host objects (every C++ file of tqserve, MSVC)
         shell: bash
@@ -117,6 +117,12 @@ jobs:
       - name: tqserve (CUDA kernels and link)
         shell: pwsh
         run: cmake --build build --target tqserve -- -k 0
+
+      - name: Multi-GPU control link (Winsock, loopback)
+        shell: pwsh
+        run: |
+          cmake --build build --target test-ctl-star
+          .\build\test-ctl-star.exe
 
       - name: Everything else (not a gate; lists what does not build on MSVC)
         if: always()

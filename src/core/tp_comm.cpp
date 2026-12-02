@@ -3,14 +3,10 @@
 
 #include <nccl.h>
 
-#include <arpa/inet.h>
+#include "platform/sock.hpp"
+
 #include <cstring>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <stdexcept>
-#include <sys/socket.h>
-#include <unistd.h>
-#include <poll.h>
 #include <atomic>
 #include <cstdio>
 #include <thread>
@@ -54,21 +50,15 @@ TpComm::TpComm(int rank, int world, const std::string & peer, int port) : impl_(
     nck(ncclCommInitRank(&impl_->comm, world, id, rank), "comm init");
     Impl * im = impl_.get();
     im->watchdog = std::thread([im] {
-        const std::vector<int> fds = im->ctl->fds();
-        std::vector<pollfd> p(fds.size());
+        const std::vector<std::intptr_t> fds = im->ctl->fds();
         while (!im->stop) {
-            for (size_t i = 0; i < fds.size(); ++i) p[i] = {fds[i], POLLRDHUP, 0};
-            if (::poll(p.data(), p.size(), 1000) <= 0) continue;
-            for (const auto & x : p)
-                if (x.revents & (POLLRDHUP | POLLHUP | POLLERR)) {
-                    if (im->stop) return;
-                    std::fprintf(stderr, "tp: a rank went away; aborting the communicator\n");
-                    im->aborted = true;
-                    ncclCommAbort(im->comm);
-                    im->comm = nullptr;
-                    im->ctl->shutdown_all();
-                    return;
-                }
+            if (!sock::hung_up(fds.data(), fds.size(), 1000) || im->stop) continue;
+            std::fprintf(stderr, "tp: a rank went away; aborting the communicator\n");
+            im->aborted = true;
+            ncclCommAbort(im->comm);
+            im->comm = nullptr;
+            im->ctl->shutdown_all();
+            return;
         }
     });
 }
