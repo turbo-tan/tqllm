@@ -3,6 +3,14 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Fixed
+- `--split layer`: image input no longer refused. `set_prompt_images` threw on the lockstep engine because an
+  image's embedding rows are rank 0 device memory; the later ranks never needed those rows (only the rank owning the
+  embedding layer scatters them, under `lr_.first()`), but they did need the grid, for the M-RoPE table and the RoPE
+  position delta. Lockstep now carries `{at, nx, ny}` per image and a null `emb` means geometry only.
+
 ## 1.9.5 (2026-12-03)
 
 ### Added

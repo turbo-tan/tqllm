@@ -20,7 +20,13 @@ namespace lockstep {
 enum class Op : uint32_t {
     stop = 1, step, verify, commit, generate_spec, ignore_eos, continuation, penalties, sampling, select_slot, spec_begin,
     spec_advance, spec_abort, spec_step, spec_finish, drafter_features, prefill_state, full_logits, kv_idle_step,
+    prompt_images,
 };
+
+// one image of set_prompt_images on the wire: where its placeholders start and its grid. The embedding rows stay on
+// rank 0: only the rank that owns the embedding layer scatters them into the prompt (Qwen35Engine::verify_body).
+// Every rank needs the geometry, for the M-RoPE table (t, h, w per prompt token) and the RoPE position delta.
+struct ImageSpan { uint32_t at; int32_t nx, ny; };
 
 // one call: [u64 bytes][u32 op][args]
 class Writer {
@@ -146,6 +152,14 @@ inline bool apply(Engine & e, Reader & r) {
     }
     case Op::full_logits: e.set_full_logits(r.get<uint8_t>() != 0); break;
     case Op::kv_idle_step: e.kv_idle_step(); break;
+    case Op::prompt_images: {
+        const auto v = r.vec<ImageSpan>();
+        std::vector<Engine::PromptImage> ims;
+        ims.reserve(v.size());
+        for (const auto & im : v) ims.push_back({im.at, int(im.nx), int(im.ny), nullptr});
+        e.set_prompt_images(ims);
+        break;
+    }
     default: throw std::runtime_error("lockstep: unknown call " + std::to_string(uint32_t(op)));
     }
     if (!r.done()) throw std::runtime_error("lockstep: call has trailing bytes");
@@ -217,8 +231,12 @@ public:
     }
     bool spec_advance() override { call(lockstep::Writer(lockstep::Op::spec_advance)); return e_->spec_advance(); }
     void spec_abort(int s) override { call(lockstep::Writer(lockstep::Op::spec_abort).put(int32_t(s))); e_->spec_abort(s); }
-    void set_prompt_images(const std::vector<PromptImage> &) override {
-        throw std::runtime_error("--split layer: image input is single-GPU only so far");
+    void set_prompt_images(const std::vector<PromptImage> & ims) override {
+        std::vector<lockstep::ImageSpan> v;
+        v.reserve(ims.size());
+        for (const auto & im : ims) v.push_back({im.at, int32_t(im.nx), int32_t(im.ny)});
+        call(lockstep::Writer(lockstep::Op::prompt_images).vec(v.data(), v.size()));
+        e_->set_prompt_images(ims);
     }
     void spec_step(const int * s, int n, bool * done) override {
         std::vector<int32_t> v(s, s + std::max(n, 0));

@@ -1693,8 +1693,15 @@ void Qwen35Engine::set_prompt_images(const std::vector<PromptImage> & ims) {
     if (!cfg.msec[0]) throw std::runtime_error("model has no M-RoPE sections (rope.dimension_sections): no image input");
     const int H = int(cfg.hidden);
     size_t rows = 0;
-    for (const auto & im : ims) rows += size_t(im.nx) * size_t(im.ny);
-    if (rows > mm_img_rows) {
+    bool any_emb = false;
+    for (const auto & im : ims) {
+        rows += size_t(im.nx) * size_t(im.ny);
+        any_emb = any_emb || im.emb != nullptr;
+    }
+    // --split layer: the rows are scattered into the prompt by the rank that owns the embedding layer, so lockstep sends
+    // the geometry alone to the later ranks (emb == nullptr). They still need the table: every rank runs M-RoPE over the
+    // grid for its own layers, and the position delta an image's nx * ny cells introduce.
+    if (any_emb && rows > mm_img_rows) {
         mm_img = Buf(rows * size_t(H) * 2);
         mm_img_rows = rows;
     }
@@ -1703,7 +1710,7 @@ void Qwen35Engine::set_prompt_images(const std::vector<PromptImage> & ims) {
     size_t r0 = 0;
     for (const auto & im : ims) {
         const size_t nt = size_t(im.nx) * size_t(im.ny);
-        tqllm_cuda::f32_to_bf16(im.emb, mm_img.as<bf16>() + r0 * size_t(H), int64_t(nt) * H, stream);
+        if (im.emb) tqllm_cuda::f32_to_bf16(im.emb, mm_img.as<bf16>() + r0 * size_t(H), int64_t(nt) * H, stream);
         mm_pending.push_back({im.at, im.nx, im.ny, r0});
         r0 += nt;
     }
