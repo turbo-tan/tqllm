@@ -607,6 +607,7 @@ struct Inkling2Mlx::Impl {
     // DSpark speculation (enable_draft): draft `depth` tokens after `anchor`, verify [anchor, drafts] in one target
     // forward, keep the longest prefix the target agrees with and roll the rest back. One host sync per step.
     std::unique_ptr<Inkling2MlxDrafter> draft;
+    bool block_drafter = false;  // DFlash2 drafts a whole block in one pass: verify all of it (M5 Pro, five prompts: 7 drafts 90.5 tok/s, adaptive 83.5)
     std::optional<mx::array> taps;  // [n, 4, D] of the last build() when drafting
     void enable_draft(const std::string& folder, Inkling2Mlx::DraftPrecision precision = {}) {
         if (length) throw std::runtime_error("inkling2 MLX: enable the drafter before the first forward");
@@ -614,7 +615,8 @@ struct Inkling2Mlx::Impl {
             if (head_approx.empty() || precision.bf16_head) return project(x, "unembed.weight");
             return mx::quantized_matmul(f32(x), head_approx[0], head_approx[1], head_approx[2], true, kHeadGroup, kHeadBits);
         };
-        if (Inkling2MlxDFlash2::is_drafter_folder(folder))
+        block_drafter = Inkling2MlxDFlash2::is_drafter_folder(folder);
+        if (block_drafter)
             draft = std::make_unique<Inkling2MlxDFlash2>(folder, context, V, head, [this](const mx::array& ids) {
                 return norm_bf16(mx::take(w("embed.weight"), ids, 0), w("embed_norm.weight"));
             }, precision.bf16_projections);
@@ -666,7 +668,7 @@ struct Inkling2Mlx::Impl {
         if (!draft) throw std::runtime_error("inkling2 MLX: speculate needs enable_draft()");
         const bool adaptive = depth == 0;
         const auto started = std::chrono::steady_clock::now();
-        if (adaptive) depth = policy.choose(context - length - 1);
+        if (adaptive) depth = block_drafter ? DepthPolicy::kMax : policy.choose(context - length - 1);
         depth = std::min({depth, Inkling2MlxDrafter::kBlock - 1, context - length - 1});
         if (depth < 1 || anchor >= uint32_t(V)) throw std::invalid_argument("inkling2 MLX speculate depth/anchor/context");
         const int base = length, n = depth + 1;

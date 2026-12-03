@@ -3,9 +3,15 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
-## Unreleased
+## 1.9.5 (2026-12-03)
 
 ### Added
+- Two GPUs on native Windows: `--split layer` runs one dense Qwen3.5 / 3.6 / 3.8 27B model across two NVIDIA GPUs with
+  one `tqserve.exe` per GPU. Windows has no NCCL, so the ranks pass data through pinned host memory over a local TCP
+  connection (also used on Linux builds without libnccl); nothing extra to install. Windows 11 (VM, both cards passed
+  through), 2x RTX 3090, Qwen3.8-27B-TQ3_XS, 32K context, greedy: one GPU 63.9-64.1 tok/s decode, two GPUs 56.7-57.1,
+  the same text on all three prompts, 11.9 GB on each card. For a model that fits one card two GPUs are slower per
+  request; the gain is room for bigger models or longer context. docs/guides/windows.md#two-gpus.
 - Flash-Next runtime directional ablation (`tqserve --ablate FILE`): per block, user-supplied unit directions are
   projected out of the attention / GDN output, the FFN output and the hyper-connection streams, with per-block weights
   read from a TQAB file (versions 1-3, up to four stream directions per block). `TQLLM_DEBUG=resdump:FILE` writes the
@@ -22,6 +28,17 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   FNT7X and five shallow gate / up at FNT4X, shard 41.52 -> 41.57 GB, KLD vs the Q8_0-expert reference 0.1451 -> 0.1361
   (paired -0.0090 +- 0.0026 over 8 x 2048 WikiText-2 tokens), PPL 2.0947 -> 2.0912, decode speed unchanged (RTX 3090,
   131K context).
+
+### Performance
+- Mac (MLX), Inkling-2-Mini with the DFlash2 drafter: every step verifies the drafter's whole block (7 drafts) instead
+  of an adaptive depth. M5 Pro, five prompts (code, math, JSON, prose, summary; reasoning effort none),
+  `--exact off --dense-bits 4`: 83.5 -> 90.3 tok/s mean (fixed depths 3 / 5 / 7: 86.0 / 85.7 / 90.5). The DSpark drafter
+  keeps the adaptive depth.
+
+### Developer
+- `tools/lint`: tree hygiene check, the `TQLLM_DEBUG` key registry, a pre-commit hook and a CI job.
+- `ctest` from a source archive (release tarball, `git archive`): `tree_hygiene` is skipped instead of failing on
+  `git ls-files`.
 
 ## 1.9.4 (2026-11-30)
 

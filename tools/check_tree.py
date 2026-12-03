@@ -27,6 +27,11 @@ def tracked(staged):
     return [f for f in subprocess.check_output(cmd, cwd=ROOT, text=True).splitlines() if f and not f.startswith(SKIP)]
 
 
+def in_git_tree():
+    return subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=ROOT, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
 def allowlist(name):
     p = ROOT / "tests" / name
     rows = [ln.split("#")[0].strip() for ln in p.read_text().splitlines()] if p.exists() else []
@@ -96,6 +101,9 @@ def check_tree(files):
 def main(argv):
     staged = "--staged" in argv
     named = [a for a in argv if not a.startswith("--")]
+    if not named and not in_git_tree():  # a source archive (release tarball, git archive) has no file list to check
+        print("tree hygiene: skipped (not a git checkout)")
+        return 77
     files = named or tracked(staged)
     ascii_ok = set(allowlist("ascii_allowlist.txt"))
     verbatim = set(allowlist("verbatim_files.txt"))
