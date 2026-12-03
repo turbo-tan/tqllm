@@ -14,10 +14,12 @@ with an OpenAI-compatible HTTP server.
 
 [Quick start](docs/guides/quickstart.md) | [Documentation](docs/README.md) | [Benchmarks](docs/BENCHMARKS.md) | [Credits](docs/CREDITS.md)
 
-**New in [1.9.4](https://github.com/turbo-tan/tqllm/releases/tag/v1.9.4)** ([all changes](CHANGELOG.md)):
+**New in [1.9.5](https://github.com/turbo-tan/tqllm/releases/tag/v1.9.5)** ([all changes](CHANGELOG.md)):
 
 ![tqLLM 1.8.1](https://tqllm.com/assets/tqllm-1.8.1.png)
 
+- **1.9.5:** dense 27B models across two GPUs on native Windows (`--split layer`, no NCCL needed,
+  [guide](docs/guides/windows.md#two-gpus)); Inkling-2-Mini on a Mac 8 % faster with the DFlash2 drafter (M5 Pro 83.5 -> 90.3 tok/s).
 - **1.9.4:** Flash-Next on two GPUs (`--split layer`) with several users at once no longer fails with "the ranks diverged".
 - **1.9.2:** Inkling-2-Mini with many users writing long answers: 32 different drawing prompts at once on one RTX 3090
   finish in 184 s (1.9.1: 273 s; Strata 0.2.23 `--parallel 32` on a second RTX 3090 in the same box: 378 s), first on
@@ -66,8 +68,8 @@ Checked on the release build: the model loads and answers fixed questions correc
 
 Not verified yet: Qwen3.5 / 3.6 mixture-of-experts GGUFs (`qwen35moe`, such as Qwen3.6-35B-A3B). The MoE models
 (Flash-Next, GLM-5.3-Flash, MiniMax) do not run on native Windows yet; use WSL 2 there. The dense Qwen3.5 / 3.6 / 3.8
-27B models also run across two GPUs on native Windows (`--split layer`, no NCCL needed; build from `main` until the next
-release: [Windows guide](docs/guides/windows.md#two-gpus)).
+27B models also run across two GPUs on native Windows (`--split layer`, no NCCL needed:
+[Windows guide](docs/guides/windows.md#two-gpus)).
 
 ### How much GPU memory it uses
 

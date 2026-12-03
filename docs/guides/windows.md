@@ -42,8 +42,7 @@ The API is the same as on Linux (`/v1/chat/completions`, `/v1/models`, `/health`
 ## Two GPUs
 
 `--split layer` runs one model across two NVIDIA GPUs in one PC, one `tqserve.exe` per GPU, as on Linux
-([multi-GPU guide](multi-gpu.md)). **Not in release 1.9.4 or earlier:** until the next release, build from `main` (the
-[Build](#build) steps above clone `main`); a 1.9.4 build refuses `--split` on Windows ("this build has no NCCL"). Windows has no NCCL, so the two processes pass data through pinned host memory over a
+([multi-GPU guide](multi-gpu.md)). **Release 1.9.5 or newer** (a 1.9.4 or older build refuses `--split` on Windows: "this build has no NCCL"). Windows has no NCCL, so the two processes pass data through pinned host memory over a
 local TCP connection; nothing extra to install. In two Command Prompts:
 
 ```bat

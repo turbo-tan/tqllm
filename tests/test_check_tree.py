@@ -13,6 +13,15 @@ def issues(name, text, ascii_ok=()):
 
 
 class CheckTree(unittest.TestCase):
+    def test_source_archive_skips(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root, ct.ROOT = ct.ROOT, Path(d)
+            try:
+                self.assertEqual(ct.main([]), 77)
+            finally:
+                ct.ROOT = root
+
     def test_clean_file_passes(self):
         self.assertEqual(issues("src/a.cpp", "int x = 1;\n"), [])
 
