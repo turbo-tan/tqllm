@@ -20,11 +20,11 @@ inline void project_alpha_beta(const Checkpoint & checkpoint, const std::string 
                                int cols, int vh, int n) {
     const std::string an = prefix + "ssm_alpha.weight", bn = prefix + "ssm_beta.weight";
     const bool block_rows = vh <= 16 || (vh <= 1024 && cols >= 1024);  // fn_gemv_bf16_tokens' block-per-row path
-    if (n <= 8 && block_rows && cols % 8 == 0 && checkpoint.bf16_gemv(an) && checkpoint.bf16_gemv(bn)) {
+    if (n <= 8 && block_rows && cols % 8 == 0 && checkpoint.bf16_gemv_here(an) && checkpoint.bf16_gemv_here(bn)) {
         tqllm_cuda::GemvSegs g; g.n = 2;
         g.w[0] = checkpoint.bf16_device(an); g.y[0] = alpha; g.ld[0] = vh; g.start[0] = 0; g.start[1] = vh;
         g.w[1] = checkpoint.bf16_device(bn); g.y[1] = beta; g.ld[1] = vh; g.start[2] = 2 * vh;
-        tqllm_cuda::fn_gemv_bf16_segments(g, x, cols, n, nullptr);
+        tqllm_cuda::fn_gemv_bf16_segments(g, x, cols, n, checkpoint.stream_);
         return;
     }
     if (checkpoint.project_i8h_pair(an, bn, x, alpha, beta, cols, vh, n)) return;
@@ -99,8 +99,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
             if (branch) {
                 const Checkpoint::OnStream on(checkpoint, branch->fork());
                 checkpoint.project(prefix + "attn_gate.weight", input.p, z.p, c.hidden, vh * dim, n);
-                checkpoint.project(prefix + "ssm_alpha.weight", input.p, a.p, c.hidden, vh, n);
-                checkpoint.project(prefix + "ssm_beta.weight", input.p, b.p, c.hidden, vh, n);
+                project_alpha_beta(checkpoint, prefix, input.p, a.p, b.p, c.hidden, vh, n);
             }
             if (half_io) {
                 checkpoint.project(prefix + "attn_qkv.weight", input.p, nullptr, c.hidden, channels, n, qkvh->p);
@@ -527,7 +526,7 @@ inline bool mix_device(const Checkpoint & checkpoint, const std::string & prefix
         if (!inject) branch = nullptr;
         // decode blocks on BF16 mixer weights: down (+ its silu) and inject in one launch, up and the mix in another
         // (tests/glue_fuse.cu: the same bits as the projections, hc_low_silu_bf16 and hc_mix below)
-        if ((!branch || !tqllm::has_mma_m16n8()) && !rs && inject && n <= 8 && checkpoint.bf16_gemv(prefix + "down.weight") && checkpoint.bf16_gemv(prefix + "inject.weight") &&
+        if (!rs && inject && n <= 8 && checkpoint.bf16_gemv(prefix + "down.weight") && checkpoint.bf16_gemv(prefix + "inject.weight") &&
             checkpoint.bf16_gemv(prefix + "up.weight") &&
             tqllm_cuda::hc_down_inject_bf16x(checkpoint.bf16_device(prefix + "down.weight"), checkpoint.bf16_device(prefix + "inject.weight"),
                                              normalized_bf16, low.p, lowb.p, inject, c.hc_low_rank, streams, width, n, streams, nullptr)) {

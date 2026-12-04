@@ -13,6 +13,10 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   Not yet run on a GPU file: `test-fnt-format` covers k = 8 against the independent oracle.
 
 ### Changed
+- Flash-Next (`Qwen4-35B-A3B`) decode launch reductions (rebased from PR #138 onto 2.0.0, bit-identical): top-k and
+  device dedup maps in one launch (`moe_topk_dedup`) on verify steps; fused HC mixer kernels and `alpha+beta` also on a
+  side branch; 32-block MTP draft `softmax_peak`; plain layer 0 on per-layer verify graphs (`FNT` paired gate+up,
+  `w_extra` router+shared-gate, and single-scatter `accept` already landed in 2.0.0).
 - Qwen3.5 / 3.6 / 3.8: the prompt park (`--prompt-park`) also works with one slot. Two clients that take turns on a
   `--np 1` server (e.g. an agent and a chat app) used to evict each other's kept conversation, so every request read its
   whole prompt again; now the conversation that is not being served waits in host memory and comes back on its next

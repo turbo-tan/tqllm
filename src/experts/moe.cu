@@ -131,8 +131,8 @@ __global__ void topk_k(const float * logits, int * ids, float * weights, float *
 // same per-thread sums (j = t, t + 256, ...), the same 128/64/32 tree and the same final warp reduction; the argmax rule
 // (larger value, ties -> lower index) has one answer whatever the order. No block barriers.
 template <int R>
-__device__ __forceinline__ void topk_warp_body(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, float scale) {
-    const int token = blockIdx.x, lane = threadIdx.x;
+__device__ __forceinline__ void topk_warp_body(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, float scale,
+                                               int token, int lane) {
     const float * x = logits + int64_t(token) * (e + 1);
     const float shared_logit = x[e];  // loaded with the row (read at the end)
     float p[8][R];
@@ -206,12 +206,12 @@ __device__ __forceinline__ void topk_warp_body(const float * logits, int * ids, 
 }
 template <int R>
 __global__ void topk_warp_k(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, float scale) {
-    topk_warp_body<R>(logits, ids, weights, shared_weights, e, k, scale);
+    topk_warp_body<R>(logits, ids, weights, shared_weights, e, k, scale, blockIdx.x, threadIdx.x);
 }
 template <int R>
 __global__ void topk_warp_slots_k(const float * logits, const int * slot_of, int * ids, int * slots, float * weights,
                                   float * shared_weights, int e, int k, float scale, int tail_r, int tail_renorm) {
-    topk_warp_body<R>(logits, ids, weights, shared_weights, e, k, scale);
+    topk_warp_body<R>(logits, ids, weights, shared_weights, e, k, scale, blockIdx.x, threadIdx.x);
     const int lane = threadIdx.x, token = blockIdx.x;
     if (!lane) {
         int * id = ids + int64_t(token) * k;
@@ -234,7 +234,7 @@ struct TopkSet { const float * logits; int * ids; float * weights; float * share
 template <int R>
 __global__ void topk_warp2_k(TopkSet a, TopkSet b, int e, int k, float scale) {
     const TopkSet & t = blockIdx.y ? b : a;
-    topk_warp_body<R>(t.logits, t.ids, t.weights, t.shared_weights, e, k, scale);
+    topk_warp_body<R>(t.logits, t.ids, t.weights, t.shared_weights, e, k, scale, blockIdx.x, threadIdx.x);
 }
 
 __global__ void group_k(const int * ids, int * counts, int * groups, int n, int k) {
@@ -903,8 +903,8 @@ void logits_mask(float * logits, const float * mask, int n, int ld, int experts,
 
 namespace {
 __device__ unsigned long long g_dedup_stats[3];  // calls, groups, distinct experts (TQLLM_DEBUG=mem LEDGER)
-__global__ void dedup_maps_k(const int * ids, const int * slot_of, int count, int topk, int * slots, int * gu, int * dn, int groups,
-                             int extra) {
+__device__ __forceinline__ void dedup_maps_body(const int * ids, const int * slot_of, int count, int topk, int * slots, int * gu, int * dn, int groups,
+                                                int extra) {
     constexpr int DS = tqllm_cuda::kDedupStride, DC = tqllm_cuda::kDedupCols;
     __shared__ int slot[1024]; __shared__ unsigned char opens[1024];
     const int a = threadIdx.x;
@@ -937,8 +937,29 @@ __global__ void dedup_maps_k(const int * ids, const int * slot_of, int count, in
         e[2 + col] = part ? a : a / topk; e[2 + DC + col] = a;
     }
 }
+__global__ void dedup_maps_k(const int * ids, const int * slot_of, int count, int topk, int * slots, int * gu, int * dn, int groups,
+                             int extra) {
+    dedup_maps_body(ids, slot_of, count, topk, slots, gu, dn, groups, extra);
+}
+// moe_topk (one warp per token, warp w = token w) then moe_dedup_maps over the ids it wrote, in one block: bit-identical
+template <int R>
+__global__ void topk_dedup_k(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, float scale, int n,
+                             const int * slot_of, int * slots, int * gu, int * dn, int groups) {
+    const int warp = threadIdx.x / 32;
+    if (warp < n) tqllm_cuda::topk_warp_body<R>(logits, ids, weights, shared_weights, e, k, scale, warp, threadIdx.x & 31);
+    __syncthreads();
+    dedup_maps_body(ids, slot_of, n * k, k, slots, gu, dn, groups, -1);
+}
 }
 namespace tqllm_cuda {
+bool moe_topk_dedup(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, int n, float scale,
+                    const int * slot_of, int * slots, int * gu, int * dn, int groups, cudaStream_t stream) {
+    const int count = n * k, threads = std::max(32 * n, (count + 31) / 32 * 32);
+    if (e <= 0 || e > 256 || k <= 0 || k > e || n <= 0 || threads > 1024 || !logits || !ids || !weights || !shared_weights || !slot_of ||
+        groups < count) return false;
+    topk_dedup_k<1><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups);
+    return true;
+}
 void moe_dedup_stats(unsigned long long out[3]) {
     cudaMemcpyFromSymbol(out, g_dedup_stats, sizeof(unsigned long long) * 3);
 }

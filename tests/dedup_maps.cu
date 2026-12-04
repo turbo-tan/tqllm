@@ -102,6 +102,33 @@ int main() {
         ++cases;
         cudaFree(d_ids); cudaFree(d_so); cudaFree(d_slots); cudaFree(d_gu); cudaFree(d_dn);
     }
+    // moe_topk_dedup (top-k and the maps in one launch, 256 experts) = moe_topk then moe_dedup_maps: bit-identical
+    for (int n : {1, 2, 3, 8, 16, 32, 64}) {
+        const int e = 256, k = 8, A = n * k; std::mt19937 rng(77 + n); std::normal_distribution<float> nd(0.f, 2.f);
+        std::vector<float> logits(size_t(n) * (e + 1)); for (auto & v : logits) v = nd(rng);
+        std::vector<int> slot_of(e); std::iota(slot_of.begin(), slot_of.end(), 0); std::shuffle(slot_of.begin(), slot_of.end(), rng);
+        float * d_l, * d_w[2], * d_sw[2]; int * d_so, * d_id[2], * d_sl[2], * d_gu[2], * d_dn[2];
+        check(cudaMalloc(&d_l, logits.size() * 4)); check(cudaMalloc(&d_so, e * 4));
+        check(cudaMemcpy(d_l, logits.data(), logits.size() * 4, cudaMemcpyHostToDevice)); check(cudaMemcpy(d_so, slot_of.data(), e * 4, cudaMemcpyHostToDevice));
+        for (int i = 0; i < 2; ++i) {
+            check(cudaMalloc(&d_w[i], A * 4)); check(cudaMalloc(&d_sw[i], n * 4)); check(cudaMalloc(&d_id[i], A * 4)); check(cudaMalloc(&d_sl[i], A * 4));
+            check(cudaMalloc(&d_gu[i], size_t(A) * DS * 4)); check(cudaMalloc(&d_dn[i], size_t(A) * DS * 4));
+            check(cudaMemset(d_gu[i], 0, size_t(A) * DS * 4)); check(cudaMemset(d_dn[i], 0, size_t(A) * DS * 4));
+        }
+        tqllm_cuda::moe_topk(d_l, d_id[0], d_w[0], d_sw[0], e, k, n, 1.f, nullptr);
+        tqllm_cuda::moe_dedup_maps(d_id[0], d_so, A, k, d_sl[0], d_gu[0], d_dn[0], A, nullptr);
+        const bool ran = tqllm_cuda::moe_topk_dedup(d_l, d_id[1], d_w[1], d_sw[1], e, k, n, 1.f, d_so, d_sl[1], d_gu[1], d_dn[1], A, nullptr);
+        check(cudaDeviceSynchronize());
+        auto get = [&](const void * p, size_t count) { std::vector<int> v(count); check(cudaMemcpy(v.data(), p, count * 4, cudaMemcpyDeviceToHost)); return v; };
+        const bool same = ran && get(d_id[0], A) == get(d_id[1], A) && get(d_w[0], A) == get(d_w[1], A) && get(d_sw[0], n) == get(d_sw[1], n) &&
+                          get(d_sl[0], A) == get(d_sl[1], A) && get(d_gu[0], size_t(A) * DS) == get(d_gu[1], size_t(A) * DS) &&
+                          get(d_dn[0], size_t(A) * DS) == get(d_dn[1], size_t(A) * DS);
+        if (32 * n > 1024) { if (ran) { std::printf("FAIL top-k + maps in one launch: n %d ran past 1024 threads\n", n); ok = false; } }
+        else if (!same) { std::printf("FAIL top-k + maps in one launch: n %d%s\n", n, ran ? "" : " (not launched)"); ok = false; }
+        ++cases;
+        cudaFree(d_l); cudaFree(d_so);
+        for (int i = 0; i < 2; ++i) { cudaFree(d_w[i]); cudaFree(d_sw[i]); cudaFree(d_id[i]); cudaFree(d_sl[i]); cudaFree(d_gu[i]); cudaFree(d_dn[i]); }
+    }
     std::printf("%s: %d cases\n", ok ? "dedup maps OK" : "dedup maps FAILED", cases);
     return ok ? 0 : 1;
 }

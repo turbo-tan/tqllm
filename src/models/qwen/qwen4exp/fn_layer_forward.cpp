@@ -122,7 +122,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // several sequences (segs) only when the maps are built on the device: their split path waits on the routed ids per layer
     // up to 8 rows; with the maps on the device (no host wait in the layer) every verify batch the device maps take
     // (graph_rows_max); each row count keeps its own graphs
-    const bool graph_path = !d_pos && graph_on && spec && (!segs || full_slots) && !sink && n <= tqllm::flashnext::layer_graph_rows(full_slots, c.topk) && g_arena && !g_persistent;
+    // layer 0 of a per-layer verify step runs plain while later layers capture
+    const bool graph_path = !d_pos && graph_on && spec && layer > 0 && (!segs || full_slots) && !sink && n <= tqllm::flashnext::layer_graph_rows(full_slots, c.topk) && g_arena && !g_persistent;
     static const bool dbg_paths = tqllm::debug_on("graphs");
     if (dbg_paths && layer == 0 && !sink) {  // TQLLM_DEBUG=graphs: the path of each decode / verify row count, once
         static std::set<std::tuple<int, bool, bool>> seen;
@@ -357,6 +358,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     const bool fused_f32_rt = !predict && full_slots && !sink && !ep_on && n == 1 && c.experts <= 256 && c.topk <= 32 &&
                               !dump_route && !cp.rt.keep_mask && (h % 4 == 0) && is_f32_rt(prefix);
     std::unique_ptr<Device<int>> next_ids, fused_slots;
+    const bool topk_later = !predict && full_slots && !sink && !ep_on && n > 1 && c.experts <= 256 && n * c.topk <= 1024 && !dump_route &&
+                            !(trunk && tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)) > 0);
     if (fused_f32_rt) {
         fused_slots = std::make_unique<Device<int>>(size_t(c.topk));
         tqllm_cuda::moe_route_topk_slots_f32(cp.dense_device(prefix + "ffn_gate_inp.weight"),
@@ -395,7 +398,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             fused_slots = std::make_unique<Device<int>>(size_t(c.topk));
             tqllm_cuda::moe_topk_slots(logits.p, full_slots, routed.p, fused_slots->p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f,
                                        trunk ? tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)) : 0, tqllm::flashnext::kTailSkipRenorm, nullptr);
-        } else tqllm_cuda::moe_topk(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, nullptr);
+        } else if (!topk_later) tqllm_cuda::moe_topk(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, nullptr);
     }
     if (dump_route)  // TQLLM_DEBUG=moe_dump (fn_moe_dump.hpp)
         tqllm::flashnext::moe_dump_write(layer, n, h, c.topk, mixed.get(), routed.get(), weights.get(), shared_weights.get());
@@ -564,7 +567,11 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             slots_p = maps->p; gu = maps->p + A; dn = gu + size_t(A) * DS;
             if (trunk) tqllm_cuda::moe_tail_skip(routed.p, weights.p, n, c.topk, tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)),
                                                  tqllm::flashnext::kTailSkipRenorm, nullptr);
-            tqllm_cuda::moe_dedup_maps(routed.p, full_slots, A, c.topk, slots_p, dedup_gu ? gu : nullptr, dedup_dn ? dn : nullptr, A, nullptr);
+            if (!topk_later || !tqllm_cuda::moe_topk_dedup(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, full_slots, slots_p,
+                                                           dedup_gu ? gu : nullptr, dedup_dn ? dn : nullptr, A, nullptr)) {
+                if (topk_later) tqllm_cuda::moe_topk(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, nullptr);
+                tqllm_cuda::moe_dedup_maps(routed.p, full_slots, A, c.topk, slots_p, dedup_gu ? gu : nullptr, dedup_dn ? dn : nullptr, A, nullptr);
+            }
         }
         Device<__nv_bfloat16> eg(size_t(A) * c.expert_ff), eu(eg.count), ed(size_t(A) * h);
         Device<__half> ax(eg.count);

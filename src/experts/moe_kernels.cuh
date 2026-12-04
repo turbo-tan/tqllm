@@ -56,6 +56,10 @@ void moe_split_ids(const int * ids, const int * hot_slot, const int * cold_slot,
 // shared expert), as if the ids had been widened by moe_extend_ids first.
 void moe_dedup_maps(const int * ids, const int * slot_of, int count, int topk, int * slots, int * gu, int * dn, int groups,
                     cudaStream_t stream, int extra = -1);
+// moe_topk (scale, n tokens of e <= 256 logits + shared logit) then moe_dedup_maps(ids, slot_of, n * k, k, ...) in one
+// launch, the same outputs; false (nothing launched) outside its shapes
+bool moe_topk_dedup(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, int n, float scale,
+                    const int * slot_of, int * slots, int * gu, int * dn, int groups, cudaStream_t stream);
 // Expert parallelism over two ranks (rank r owns the experts e with e % 2 == r; every rank keeps every expert resident).
 // Per layer a rank runs one expert launch over its own A assignments followed by the peer's Ap (inputs: its own rows, then
 // the peer's). An own assignment of a peer-owned expert goes to the peer when it is among the first `cap` such assignments

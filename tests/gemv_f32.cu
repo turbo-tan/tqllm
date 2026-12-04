@@ -47,7 +47,16 @@ int main() {
                 bool eq = true;
                 for (int t = 0; t < n; ++t) eq = eq && std::memcmp(&l[size_t(t) * (rows + 1)], &y[size_t(t) * rows], size_t(rows) * 4) == 0;
                 std::printf("   strided output %s\n", eq ? "bitwise equal" : "DIFFERS");
-                ok = ok && eq; cudaFree(dl);
+                ok = ok && eq;
+                check(cudaMemset(dl, 0xff, l.size() * 4));
+                tqllm_cuda::fn_gemv_f32_tokens_ld(dw, dx, dl, rows, cols, n, rows + 1, nullptr, dw);
+                check(cudaMemcpy(l.data(), dl, l.size() * 4, cudaMemcpyDeviceToHost));
+                bool eq2 = true;
+                for (int t = 0; t < n; ++t)
+                    eq2 = eq2 && std::memcmp(&l[size_t(t) * (rows + 1)], &y[size_t(t) * rows], size_t(rows) * 4) == 0 &&
+                          std::memcmp(&l[size_t(t) * (rows + 1) + rows], &y[size_t(t) * rows], 4) == 0;
+                std::printf("   router + extra row in one launch %s\n", eq2 ? "bitwise equal" : "DIFFERS");
+                ok = ok && eq2; cudaFree(dl);
             }
             check(cudaGraphExecDestroy(exec)); check(cudaGraphDestroy(graph));
         }

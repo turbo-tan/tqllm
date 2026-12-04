@@ -512,6 +512,8 @@ public:
     // a decode projection of `name` (up to 64 tokens) runs project()'s BF16 GEMV kernels on the calling stream: a fused
     // launch that reproduces those kernels (bit-identical) may take its place
     bool bf16_gemv(const std::string & name) const { return resident && !exact_f32() && !bf16_act() && !stream_ && is_bf16(name); }
+    // bf16_gemv on the current projection stream (stream_ under an OnStream, else the calling stream)
+    bool bf16_gemv_here(const std::string & name) const { return resident && !exact_f32() && !bf16_act() && is_bf16(name); }
     const float * dense_device(const std::string & name) const {
         auto & d = dense_dev_[name];
         // cached only once uploaded: a first use inside a decode graph capture fails its put (the step reruns plain), and a
@@ -612,7 +614,7 @@ public:
         tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, input.p, config.hidden, nullptr);
         r.m.fmt->matvec_f32(r.m, input.p, output.p, 1, nullptr);
         if (conf) {
-            Device<uint32_t> pack(2);
+            Device<uint32_t> pack(2 + tqllm_cuda::kFnSoftmaxPeakScratch);
             tqllm_cuda::fn_softmax_peak(output.p, int(V), reinterpret_cast<float *>(pack.p + 1), nullptr, pack.p);
             const auto got = pack.get();
             std::memcpy(conf, &got[1], sizeof(float));
@@ -661,7 +663,7 @@ public:
         tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, input.p, config.hidden, nullptr);
         r->m.fmt->matvec_f32(r->m, input.p, output.p, 1, nullptr);
         if (conf) {
-            Device<uint32_t> pack(2);
+            Device<uint32_t> pack(2 + tqllm_cuda::kFnSoftmaxPeakScratch);
             tqllm_cuda::fn_softmax_peak(output.p, int(ids->size()), reinterpret_cast<float *>(pack.p + 1), nullptr, pack.p);
             const auto got = pack.get();
             std::memcpy(conf, &got[1], sizeof(float));
