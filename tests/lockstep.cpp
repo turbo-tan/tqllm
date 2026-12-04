@@ -33,6 +33,11 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     void set_continuation(int c) override { o << "continuation " << c << '\n'; }
     int slots() const override { return 4; }
     void select_slot(int s) override { o << "slot " << s << '\n'; }
+    void set_prompt_images(const std::vector<PromptImage> & ims) override {  // geometry only: the rows stay on rank 0
+        o << "images";
+        for (const auto & im : ims) o << ' ' << im.at << ':' << im.nx << 'x' << im.ny;
+        o << '\n';
+    }
     void spec_begin(const std::vector<uint32_t> & p, uint32_t c, int d) override {
         o << "begin " << c << ' ' << d;
         for (auto t : p) o << ' ' << t;
@@ -67,6 +72,8 @@ int main() {
     r0.set_ignore_eos(true);
     r0.set_continuation(2);
     r0.select_slot(3);
+    const float rows[4] = {};
+    r0.set_prompt_images({{2, 3, 2, rows}, {40, 1, 4, rows}});
     r0.spec_begin({1, 2, 3, 70000}, 50, 7);
     bool threw = false;
     try { r0.spec_begin({}, 5, 1); } catch (const std::exception &) { threw = true; }
@@ -91,6 +98,7 @@ int main() {
     check(pipe->q.empty(), "rank 1 read every call");
     check(l0->o.str() == l1->o.str(), "rank 1 made the same calls with the same arguments");
     check(l1->o.str().find("begin 50 7 1 2 3 70000\n") != std::string::npos, "prompt tokens carried");
+    check(l1->o.str().find("images 2:3x2 40:1x4\n") != std::string::npos, "image placeholders and grids carried");
     check(l1->o.str().find("begin 5 1\n") != std::string::npos, "rank 1 also made the failing call and kept following");
     threw = false;
     try { r1.commit(1); } catch (const std::exception &) { threw = true; }

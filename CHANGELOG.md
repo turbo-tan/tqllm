@@ -12,6 +12,16 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   turn. Qwen3.8-27B (TQT), RTX 3090, `--np 1 --prompt-cache on --prompt-park 2`, two real clients at 75K-86K tokens
   alternating: follow-ups 0.6-1.8 s prefill (79-86K of the prompt reused) instead of 50-78 s.
 
+### Fixed
+- `--split layer`: image input no longer refused. `set_prompt_images` threw on the lockstep engine because an
+  image's embedding rows are rank 0 device memory; the later ranks never needed those rows (only the rank owning the
+  embedding layer scatters them, under `lr_.first()`), but they did need the grid, for the M-RoPE table and the RoPE
+  position delta. Lockstep now carries `{at, nx, ny}` per image and a null `emb` means geometry only.
+- Vision encoder: the activation buffers grew to the largest image the process had seen and were never released, so
+  one large image cost that memory for the server's lifetime. They are given back after each encode now. RTX 3090,
+  `mmproj-F16.gguf`, a 2048x1536 image at `--image-max-tokens 4096`: 770 MB still held after the reply, now 106 MB
+  (the rest is one-time cuBLAS workspace and does not grow).
+
 ## 2.0.0 (2026-12-04)
 
 ### Added
