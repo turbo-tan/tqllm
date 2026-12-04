@@ -565,7 +565,8 @@ inline bool mix_device(const Checkpoint & checkpoint, const std::string & prefix
         if (!inject) branch = nullptr;
         // decode blocks on BF16 mixer weights: down (+ its silu) and inject in one launch, up and the mix in another
         // (tests/glue_fuse.cu: the same bits as the projections, hc_low_silu_bf16 and hc_mix below)
-        if ((!branch || !tqllm::has_mma_m16n8()) && !rs && inject && n <= 8 && checkpoint.bf16_gemv(prefix + "down.weight") && checkpoint.bf16_gemv(prefix + "inject.weight") &&
+        // (also with a side branch, on every arch: the fused launch computes inject beside down, so the branch has nothing left to run)
+        if (!rs && inject && n <= 8 && checkpoint.bf16_gemv(prefix + "down.weight") && checkpoint.bf16_gemv(prefix + "inject.weight") &&
             checkpoint.bf16_gemv(prefix + "up.weight") &&
             tqllm_cuda::hc_down_inject_bf16x(checkpoint.bf16_device(prefix + "down.weight"), checkpoint.bf16_device(prefix + "inject.weight"),
                                              normalized_bf16, low.p, lowb.p, inject, c.hc_low_rank, streams, width, n, streams, nullptr)) {
