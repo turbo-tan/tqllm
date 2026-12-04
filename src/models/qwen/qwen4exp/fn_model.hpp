@@ -145,6 +145,8 @@ struct DecodeModel {
         history.reset();
         for (auto & p : ple_past) if (p) ck_zero(*p);
         full_graphs.clear();
+        // a kept model (one slot, fn_engine.hpp keep_for_reuse) must not carry the last request's image rows or M-RoPE table
+        img_rows.clear(); img_emb.clear(); rope_mm.reset(); rope_mm_positions = 0;
         full_graphs.epoch = cp.rt.bank_epoch;
         full_graphs.arena_base = g_arena ? g_arena->base : nullptr;
     }

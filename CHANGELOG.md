@@ -12,6 +12,11 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   turn. Qwen3.8-27B (TQT), RTX 3090, `--np 1 --prompt-cache on --prompt-park 2`, two real clients at 75K-86K tokens
   alternating: follow-ups 0.6-1.8 s prefill (79-86K of the prompt reused) instead of 50-78 s.
 
+### Fixed
+- Flash-Next (qwen4exp) image input: a text request after an image request on a one-slot server reused the kept model
+  with the image's embedding rows and M-RoPE table still set, so the text prompt was read with them. The request reset
+  clears them now. Found by review; not yet reproduced on a GPU.
+
 ## 2.0.0 (2026-12-04)
 
 ### Added
