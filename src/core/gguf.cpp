@@ -321,7 +321,7 @@ GgufFile gguf_open_shard(const std::string & path, GgufDialect dialect) {
     const bool tqt3_c1 = tqt3 != f.kv.end();
     if (tqt3_c1 && tqt3->second.str != "tqt3-c1-v1")
         throw std::runtime_error("GGUF " + path + ": TQT3 code \"" + tqt3->second.str + "\" is not supported (this build has tqt3-c1-v1)");
-    // FNT files: tensor types 330-333 / 338-341 / 342-346 + the code tag
+    // FNT files: tensor types 330-333 / 334-337 / 338-341 / 342 + the code tag
     const auto fnt = f.kv.find("tqllm.fnt.code");
     const bool fnt_c2 = fnt != f.kv.end();
     if (fnt_c2 && fnt->second.str != "fnt-c2w16-v1")

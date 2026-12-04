@@ -6,7 +6,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ## Unreleased
 
 ### Added
-- FNT-k G4 (GGUF types 342-346, proposed ids): FNT-k streams with one FP16 scale per 512 weights (4 blocks of 128),
+- FNT-k G4 (GGUF types 334-337 for k = 4..7 as in tqLLM 2.0.0, 342 for k = 8; proposed ids): FNT-k streams with one FP16 scale per 512 weights (4 blocks of 128),
   k = 4..8, for MoE models whose rows are not multiples of 640. k = 8 (4 bits per weight) is new. Every FNT kernel,
   `dequantize_host` and tests/fnt_format.cu (G4 cases: k 4-8, rows 512 / 1024 / 2048) take it; the 640-group paths are
   unchanged. Qwen4-35B-A3B (RTX 3090, 128K context, MTP): routed experts at FNT8 G4 with the Q4_K_M file's Q6_K down

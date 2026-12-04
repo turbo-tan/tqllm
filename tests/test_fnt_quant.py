@@ -1,7 +1,7 @@
 """tools/convert/qwen4exp/fnt_quant.py (the FNT expert quantiser) on synthetic data, CPU and numpy only.
 
 - code_values() / decode_stream() equal a literal reading of docs/reference/formats.md "FNT" for k = 4..8.
-- Tensor types and scale groups: FNT-k 330-333, FNT-kX 338-341 (640-groups), FNT-k G4 342-346 (512-groups, k up to 8);
+- Tensor types and scale groups: FNT-k 330-333, FNT-kX 338-341 (640-groups), FNT-k G4 334-337 and 342 (512-groups, k up to 8);
   --group auto keeps 640 wherever it divides the row (the Flash-Next files) and takes 512 otherwise (Qwen4-35B-A3B).
 - Rates: the ISTA match-or-beat map without a plan (unchanged), the named Q4_K_M plans, --rates validation.
 - A numpy tail-biting Viterbi gives a stream whose decoded values are the chosen windows' code values, with the
@@ -102,11 +102,11 @@ class TypesAndRates(unittest.TestCase):
     def test_types(self):
         self.assertEqual([F.fnt_type(k, 640) for k in (4, 5, 6, 7)], [330, 331, 332, 333])
         self.assertEqual([F.fnt_type(k, 640, True) for k in (4, 5, 6, 7)], [338, 339, 340, 341])
-        self.assertEqual([F.fnt_type(k, 512) for k in (4, 5, 6, 7, 8)], [342, 343, 344, 345, 346])
+        self.assertEqual([F.fnt_type(k, 512) for k in (4, 5, 6, 7, 8)], [334, 335, 336, 337, 342])
         for kb, g, mix in ((8, 640, False), (3, 512, False), (6, 512, True)):
             with self.assertRaises(ValueError):
                 F.fnt_type(kb, g, mix)
-        for t in list(range(330, 334)) + list(range(338, 347)):
+        for t in range(330, 343):
             kb, g, mix = F.fnt_type_info(t)
             self.assertEqual(F.fnt_type(kb, g, mix), t)
         self.assertIsNone(F.fnt_type_info(12))
@@ -244,9 +244,9 @@ class AssembleVerify(unittest.TestCase):
         e = "blk.{}.ffn_{}_exps.weight"
         self.run_case(1024, 512, [dict(kgu=8, kdn=8, seg=(512, 512)), dict(kgu=7, kdn=0, seg=(512, 512)),
                                   dict(kgu=8, kdn=8, seg=(512, 512))], "2",
-                      {e.format(0, "gate"): 346, e.format(0, "up"): 346, e.format(0, "down"): 346,
-                       e.format(1, "gate"): 345, e.format(1, "up"): 345, e.format(1, "down"): 0,
-                       e.format(2, "gate"): 346, e.format(2, "down"): 0, "token_embd.weight": 0})
+                      {e.format(0, "gate"): 342, e.format(0, "up"): 342, e.format(0, "down"): 342,
+                       e.format(1, "gate"): 337, e.format(1, "up"): 337, e.format(1, "down"): 0,
+                       e.format(2, "gate"): 342, e.format(2, "down"): 0, "token_embd.weight": 0})
 
     def test_640_model_old_outputs(self):
         """Flash-Next-shaped rows (1280 / 640) from encoder outputs without the group key: 640-groups as before"""

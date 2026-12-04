@@ -123,7 +123,7 @@ hot / cold expert store (`hot_map`) re-quantises cold FNT experts through the CP
 
 Qwen4-35B-A3B runs on the Flash-Next engine (arch `qwen4exp`) with 40 layers, 256 experts, top-8, hidden size 2048
 and expert FFN 512. Neither 2048 nor 512 is a multiple of 640, so its experts use **FNT-k G4**: the same code with one
-FP16 scale per 512 weights, k = 4..8 (GGUF types 342-346, proposed ids;
+FP16 scale per 512 weights, k = 4..8 (GGUF types 334-337 for k = 4..7 as in tqLLM 2.0.0, 342 for k = 8; proposed ids;
 [format](../reference/formats.md#fnt-trellis-coded-moe-experts-at-2-to-4-bits-per-weight)). The tool picks the group per
 matrix (`--group auto`: 640 where it divides the row, so Flash-Next files are unchanged) and reads the model sizes from
 the BF16 `config.json` and tensors.

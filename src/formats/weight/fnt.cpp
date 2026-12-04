@@ -12,7 +12,7 @@ namespace {
 // FNT-k / FNT-kX (docs/reference/formats.md "FNT"; GGUF types 330-333 / 338-341 + tqllm.fnt.code = "fnt-c2w16-v1"): per 640 weights an FP16
 // scale + 5 tail-biting trellis streams of k * 8 bytes (128 weights each). Split at load into streams [rows][cols / 128]
 // [k * 8 B] and scales [rows][cols / 640], so a row range is a matrix of its own (expert slots: row_bytes / aux_row_bytes).
-// FNT-k G4 (types 342-346, k = 4..8): the same with one scale per 512 weights (4 streams), group_ = 512.
+// FNT-k G4 (types 334-337 for k = 4..7, 342 for k = 8): the same with one scale per 512 weights (4 streams), group_ = 512.
 // Plain basis for the engine: the kernels rotate their inputs (fnt.cu).
 struct Fnt final : WeightFormat {
     explicit Fnt(uint32_t type)
@@ -79,6 +79,7 @@ struct Fnt final : WeightFormat {
 void register_fnt() {
     for (uint32_t t = GGML_FNT4; t <= GGML_FNT7; ++t) register_weight_format(t, std::make_unique<Fnt>(t));
     for (uint32_t t = GGML_FNT4X; t <= GGML_FNT7X; ++t) register_weight_format(t, std::make_unique<Fnt>(t));
-    for (uint32_t t = GGML_FNT4G4; t <= GGML_FNT8G4; ++t) register_weight_format(t, std::make_unique<Fnt>(t));
+    for (uint32_t t = GGML_FNT4G4; t <= GGML_FNT7G4; ++t) register_weight_format(t, std::make_unique<Fnt>(t));
+    register_weight_format(GGML_FNT8G4, std::make_unique<Fnt>(GGML_FNT8G4));
 }
 }  // namespace tqllm::formats

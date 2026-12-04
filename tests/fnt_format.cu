@@ -5,7 +5,7 @@
 //  - expert_matvec agrees with a double oracle (rotated FP16 inputs) and the plain-basis double product within FP error;
 //  - dedup, grouped (prefill) and the plain matvec give the bits of expert_matvec per column; invalid ids give NaN;
 //  - the same for FNT-kX (types 338-341: the 5 blocks of each 640-group mixed by a 5-point Hartley transform);
-//  - the same for FNT-k G4 (types 342-346: 512-groups of 4 blocks, k = 4..8; rows of 512 / 1024 / 2048).
+//  - the same for FNT-k G4 (types 334-337 and 342: 512-groups of 4 blocks, k = 4..8; rows of 512 / 1024 / 2048).
 #include "weight_format.hpp"
 #include "gguf.hpp"
 #include "dequant.hpp"
@@ -91,7 +91,7 @@ static void rot_group(const __half * x, __half * o, bool mix, int nbk = 5) {  //
 
 static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = false, int nbk = 5) {
     const int experts = 3, topk = 2, G = 128 * nbk;
-    const uint32_t type = (mix ? GGML_FNT4X : nbk == 4 ? GGML_FNT4G4 : GGML_FNT4) + uint32_t(kb - 4);
+    const uint32_t type = nbk == 4 && kb == 8 ? uint32_t(GGML_FNT8G4) : (mix ? GGML_FNT4X : nbk == 4 ? GGML_FNT4G4 : GGML_FNT4) + uint32_t(kb - 4);
     const auto * fmt = weight_format(type);
     require(fmt && fmt->has_expert_matvec() && fmt->has_expert_dedup() && fmt->basis() == Basis::Plain, "FNT format missing");
     std::mt19937 rng(kb * 7919 + cols + n);

@@ -67,11 +67,11 @@ def set_dims(hid, ff, ne, topk=None):
 
 
 def fnt_type(kb, group, mix=False):
-    """GGUF tensor type of FNT-k (group 640, KB 4..7: 330-333, FNT-kX 338-341) or FNT-k G4 (group 512, KB 4..8: 342-346)"""
+    """GGUF tensor type of FNT-k (group 640, KB 4..7: 330-333, FNT-kX 338-341) or FNT-k G4 (group 512, KB 4..7: 334-337, KB 8: 342)"""
     if group == 640 and 4 <= kb <= 7:
         return 330 + kb - 4 + (8 if mix else 0)
     if group == 512 and 4 <= kb <= 8 and not mix:
-        return 342 + kb - 4
+        return 342 if kb == 8 else 334 + kb - 4
     raise ValueError(f"FNT{kb}{'X' if mix else ''} with {group}-weight groups has no tensor type "
                      "(KB 4..7 for 640, 4..8 for 512; the X basis needs 640)")
 
@@ -80,8 +80,10 @@ def fnt_type_info(t):
     """tensor type -> (KB, group, mix), None for a non-FNT type"""
     if 330 <= t <= 333 or 338 <= t <= 341:
         return (t - 330) % 4 + 4, 640, t >= 338
-    if 342 <= t <= 346:
-        return t - 342 + 4, 512, False
+    if 334 <= t <= 337:
+        return t - 334 + 4, 512, False
+    if t == 342:
+        return 8, 512, False
     return None
 
 
