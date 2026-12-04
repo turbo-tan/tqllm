@@ -20,11 +20,12 @@ inline void project_alpha_beta(const Checkpoint & checkpoint, const std::string 
                                int cols, int vh, int n) {
     const std::string an = prefix + "ssm_alpha.weight", bn = prefix + "ssm_beta.weight";
     const bool block_rows = vh <= 16 || (vh <= 1024 && cols >= 1024);  // fn_gemv_bf16_tokens' block-per-row path
-    if (n <= 8 && block_rows && cols % 8 == 0 && checkpoint.bf16_gemv(an) && checkpoint.bf16_gemv(bn)) {
+    // (also on a side branch: the launch goes to the projection stream, checkpoint.stream_)
+    if (n <= 8 && block_rows && cols % 8 == 0 && checkpoint.bf16_gemv_here(an) && checkpoint.bf16_gemv_here(bn)) {
         tqllm_cuda::GemvSegs g; g.n = 2;
         g.w[0] = checkpoint.bf16_device(an); g.y[0] = alpha; g.ld[0] = vh; g.start[0] = 0; g.start[1] = vh;
         g.w[1] = checkpoint.bf16_device(bn); g.y[1] = beta; g.ld[1] = vh; g.start[2] = 2 * vh;
-        tqllm_cuda::fn_gemv_bf16_segments(g, x, cols, n, nullptr);
+        tqllm_cuda::fn_gemv_bf16_segments(g, x, cols, n, checkpoint.stream_);
         return;
     }
     checkpoint.project(an, x, alpha, cols, vh, n);
@@ -84,8 +85,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
         if (branch) {
             const Checkpoint::OnStream on(checkpoint, branch->fork());
             checkpoint.project(prefix + "attn_gate.weight", input.p, z.p, c.hidden, vh * dim, n);
-            checkpoint.project(prefix + "ssm_alpha.weight", input.p, a.p, c.hidden, vh, n);
-            checkpoint.project(prefix + "ssm_beta.weight", input.p, b.p, c.hidden, vh, n);
+            project_alpha_beta(checkpoint, prefix, input.p, a.p, b.p, c.hidden, vh, n);  // one launch on BF16 weights
         }
         if (half_io) {
             checkpoint.project(prefix + "attn_qkv.weight", input.p, nullptr, c.hidden, channels, n, qkvh->p);

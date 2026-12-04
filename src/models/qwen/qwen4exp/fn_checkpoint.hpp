@@ -476,6 +476,8 @@ public:
     // a decode projection of `name` (up to 64 tokens) runs project()'s BF16 GEMV kernels on the calling stream: a fused
     // launch that reproduces those kernels (bit-identical) may take its place
     bool bf16_gemv(const std::string & name) const { return resident && !exact_f32() && !bf16_act() && !stream_ && is_bf16(name); }
+    // bf16_gemv on the current projection stream (stream_ under an OnStream, else the calling stream)
+    bool bf16_gemv_here(const std::string & name) const { return resident && !exact_f32() && !bf16_act() && is_bf16(name); }
     const float * dense_device(const std::string & name) const {
         auto & d = dense_dev_[name];
         // cached only once uploaded: a first use inside a decode graph capture fails its put (the step reruns plain), and a
