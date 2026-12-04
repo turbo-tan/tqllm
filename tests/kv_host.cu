@@ -1,6 +1,7 @@
 // GPU test: KV rows split between device memory and a host-memory tail (KvPool with device_rows) give byte-identical
 // cache contents and attention outputs to an all-device cache, through the real KV-format kernels (prefill chunks and
 // verify blocks that cross the device/host boundary).
+#include "attn_route.hpp"
 #include "kv_format.hpp"
 #include "kv_store.hpp"
 #include "qwen2_kernels.cuh"
@@ -53,6 +54,10 @@ int main() {
     std::vector<__nv_bfloat16> hk(size_t(nbuf) * ts), hq(size_t(nbuf) * heads * hd), ha(hq.size()), hb(hq.size());
 
     for (const char * name : {"tq3", "tq3k-tq2v", "bf16"}) {
+        if (!std::strcmp(name, "tq3k-tq2v") && tqllm_dev::attn_volta()) {  // below sm_80: bf16 and tq3 only
+            std::printf("kv_host %s: skipped (no Volta kernel for this KV format)\n", name);
+            continue;
+        }
         const KvFormat * f = kv_format(name);
         const size_t krow = f->key_bytes(1, kvh, hd), vrow = f->value_bytes(1, kvh, hd);
         void *fk, *fv;
@@ -109,6 +114,10 @@ int main() {
     }
     // staged: old positions evicted to host and staged back before every call (the engine's prefetch), real kernels
     for (const char * name : {"tq3", "tq3k-tq2v"}) {
+        if (!std::strcmp(name, "tq3k-tq2v") && tqllm_dev::attn_volta()) {
+            std::printf("kv_host staged %s: skipped (no Volta kernel for this KV format)\n", name);
+            continue;
+        }
         const KvFormat * f = kv_format(name);
         const size_t krow = f->key_bytes(1, kvh, hd), vrow = f->value_bytes(1, kvh, hd);
         void *fk, *fv;

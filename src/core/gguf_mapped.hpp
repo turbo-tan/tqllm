@@ -37,6 +37,9 @@ public:
     // An engine's in-memory replacement of a whole tensor (e.g. a requantised copy): tensor() returns `bytes` and file()
     // reports `type`; the file's own bytes are no longer read. Not for expert tensors or folders.
     void replace_tensor(const std::string & name, uint32_t type, std::vector<char> bytes);
+    // A tensor `name` that is rows [row0, row0 + rows) of the 2-D tensor `of` (row-major, so contiguous bytes; zero-copy):
+    // llama.cpp's merged shared-input tensors (attn_qkv_gate = attn_qkv rows then attn_gate rows) seen under the split names.
+    void add_row_view(const std::string & name, const std::string & of, uint64_t row0, uint64_t rows);
     GgufBytes expert(const std::string & name, uint64_t index) const;
     // One expert's bytes; for a folder's expert built on read (MLX 4-bit -> Q4_1), also the buffer that owns them.
     std::pair<GgufBytes, std::shared_ptr<const void>> expert_owned(const std::string & name, uint64_t index) const;

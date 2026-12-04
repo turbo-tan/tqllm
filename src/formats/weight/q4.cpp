@@ -1,7 +1,9 @@
 #include "parallel_blocks.hpp"
 #include "matvec_rules.hpp"
 #include "dequant.hpp"
+#include "kpack.hpp"
 #include "quant_kernels.cuh"
+#include "device_caps.hpp"
 #include "weight_format.hpp"
 #include "debug.hpp"
 
@@ -824,16 +826,9 @@ struct Q4_K final : WeightFormat {
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 256) throw std::runtime_error("Q4_K needs a multiple of 256 columns");
         const int64_t nb = int64_t(rows) * cols / 256;
-        std::vector<uint8_t> w4(size_t(nb) * 128, 0), kh(size_t(nb) * 16);
+        std::vector<uint8_t> w4(size_t(nb) * 128), kh(size_t(nb) * 16);
         tqllm::parallel_blocks(nb, [&](int64_t b) {
-            const auto * blk = reinterpret_cast<const uint8_t *>(raw.data()) + b * 144;
-            std::memcpy(kh.data() + b * 16, blk, 16);
-            uint8_t * out = w4.data() + b * 128;
-            for (int e = 0; e < 256; ++e) {  // element e: byte 16 + (e / 64) * 32 + e % 32, high nibble for the second 32
-                const uint8_t q = (blk[16 + (e / 64) * 32 + e % 32] >> ((e / 32) % 2 * 4)) & 0xF;
-                const int grp = e / 16, ei = e % 16, u = ei / 4, j = ei % 4;
-                out[grp * 8 + (u / 2) * 4 + j] |= q << ((u % 2) * 4);
-            }
+            tqllm::kpack::q4k(reinterpret_cast<const uint8_t *>(raw.data()) + b * 144, w4.data() + b * 128, kh.data() + b * 16);
         });
         const void * p = up(w4.data(), w4.size());
         const void * a = up(kh.data(), kh.size());
@@ -912,26 +907,9 @@ struct Q6_K final : WeightFormat {
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 256) throw std::runtime_error("Q6_K needs a multiple of 256 columns");
         const int64_t nb = int64_t(rows) * cols / 256;
-        std::vector<uint8_t> w6(size_t(nb) * 192, 0), kr(size_t(nb) * 20, 0);
-        for (int64_t b = 0; b < nb; ++b) {
-            uint8_t v[256];
-            const auto * blk = reinterpret_cast<const uint8_t *>(raw.data()) + b * 210;
-            std::memcpy(kr.data() + b * 20, blk + 192, 18);
-            const uint8_t * ql = blk, * qh = blk + 128;
-            for (int h = 0; h < 2; ++h, ql += 64, qh += 32)
-                for (int l = 0; l < 32; ++l) {
-                    v[128 * h + l] = uint8_t((ql[l] & 0xF) | ((qh[l] & 3) << 4));
-                    v[128 * h + l + 32] = uint8_t((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4));
-                    v[128 * h + l + 64] = uint8_t((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4));
-                    v[128 * h + l + 96] = uint8_t((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4));
-                }
-            for (int e = 0; e < 256; ++e) {
-                uint8_t * out = w6.data() + size_t(b) * 192 + (e / 32) * 24;
-                const int h = (e % 32) / 16, ei = e % 16, u = ei / 4, j = ei % 4;
-                out[h * 8 + (u / 2) * 4 + j] |= uint8_t((v[e] & 0xF) << ((u % 2) * 4));
-                out[16 + 4 * h + (2 * ei) / 8] |= uint8_t(((v[e] >> 4) & 3) << ((2 * ei) % 8));
-            }
-        }
+        std::vector<uint8_t> w6(size_t(nb) * 192), kr(size_t(nb) * 20);
+        for (int64_t b = 0; b < nb; ++b)
+            tqllm::kpack::q6k(reinterpret_cast<const uint8_t *>(raw.data()) + b * 210, w6.data() + size_t(b) * 192, kr.data() + b * 20);
         const void * p = up(w6.data(), w6.size());
         const void * a = up(kr.data(), kr.size());
         tqllm_cuda::k6_tune(static_cast<const uint8_t *>(p), static_cast<const uint8_t *>(a), rows, cols, s);
@@ -1046,19 +1024,9 @@ struct Q5_K final : WeightFormat {
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 256) throw std::runtime_error("Q5_K needs a multiple of 256 columns");
         const int64_t nb = int64_t(rows) * cols / 256;
-        std::vector<uint8_t> w5(size_t(nb) * 160, 0), kh(size_t(nb) * 16);
+        std::vector<uint8_t> w5(size_t(nb) * 160), kh(size_t(nb) * 16);
         tqllm::parallel_blocks(nb, [&](int64_t b) {
-            const auto * blk = reinterpret_cast<const uint8_t *>(raw.data()) + b * 176;
-            std::memcpy(kh.data() + b * 16, blk, 16);
-            const uint8_t * qh = blk + 16, * qs = blk + 48;
-            for (int e = 0; e < 256; ++e) {
-                const uint8_t q = (qs[(e / 64) * 32 + e % 32] >> ((e / 32) % 2 * 4)) & 0xF;
-                const uint32_t hbit = (qh[e % 32] >> (e / 32)) & 1;
-                uint8_t * out = w5.data() + size_t(b) * 160 + (e / 32) * 20;
-                const int h = (e % 32) / 16, ei = e % 16, u = ei / 4, j = ei % 4;
-                out[h * 8 + (u / 2) * 4 + j] |= q << ((u % 2) * 4);
-                out[16 + (16 * h + ei) / 8] |= uint8_t(hbit << ((16 * h + ei) % 8));
-            }
+            tqllm::kpack::q5k(reinterpret_cast<const uint8_t *>(raw.data()) + b * 176, w5.data() + size_t(b) * 160, kh.data() + b * 16);
         });
         const void * p = up(w5.data(), w5.size());
         const void * a = up(kh.data(), kh.size());
@@ -1275,6 +1243,7 @@ bool WeightFormat::expert_gemm_i8(const Mat & m, const int8_t * xq, const float 
                                    cudaStream_t stream, int mode) const {
     const int id = u4h_id();
     if (id != 1 && id != 4 && id != 5 && id != 6 && id != 7 && id != 10 && id != 13 && id != 14) return false;
+    if (!tqllm::has_mma_m16n8()) return false;  // Volta: the FP16 grouped GEMM (k_expert_gemm, volta_expert.cu)
     tqllm_cuda::k_expert_gemm_i8(id, static_cast<const uint8_t *>(m.p), m.aux, xq, xs, xsum, y, rows, m.cols, counts, groups,
                                  capacity, experts, topk, per_expert_input, stream, mode);
     return true;
@@ -1286,7 +1255,7 @@ bool tile_dense(Mat & m, cudaStream_t s) {
     using formats::DenseTiled;
     static const DenseTiled k6t(7, "K6T", weight_format(formats::ID_K6)), k5t(6, "K5T", weight_format(formats::ID_K5));
     const DenseTiled * t = m.fmt == k6t.base ? &k6t : m.fmt == k5t.base ? &k5t : nullptr;
-    if (!t || !m.p || m.rows % 16 || m.cols % 128) return false;
+    if (!t || !m.p || m.rows % 16 || m.cols % 128 || !tqllm::has_mma_m16n8()) return false;  // the SIMT kernels read untiled rows
     tqllm_cuda::u4h_dense_tile(const_cast<void *>(m.p), t->id, m.rows, m.cols, s);
     tqllm_cuda::u4h_dense_tiled_tune(t->id, static_cast<const uint8_t *>(m.p), m.aux, m.rows, m.cols, s);
     // the tiles are in place before any other stream (a captured decode graph) reads the matrix

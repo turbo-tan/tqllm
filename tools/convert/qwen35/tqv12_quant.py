@@ -361,13 +361,26 @@ def cmd_skeleton(a):
 
 
 # ---------------- capture ----------------
+def torch_cuda_usable(torch):
+    """CUDA is available and this PyTorch build has kernels for the GPU (a wheel without sm_70 sees a V100 but cannot run)"""
+    if not torch.cuda.is_available():
+        return False
+    ma, mi = torch.cuda.get_device_capability()
+    cc = ma * 10 + mi
+    for a in torch.cuda.get_arch_list():
+        n = a.split("_")[-1]
+        if n.isdigit() and (int(n) == cc if a.startswith("sm_") else int(n) <= cc):
+            return True
+    return False
+
+
 def build_h(x16, k, out, basis):
     """H = X^T X of the FP16 rows in x16 (FP32 accumulation) -> out: TQH1, int32 K, int64 tokens, int32 basis, K*K f32"""
     x = np.memmap(x16, dtype=np.float16, mode="r")
     x = x.reshape(-1, k)
     try:
         import torch  # noqa: PLC0415
-        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        dev = "cuda" if torch_cuda_usable(torch) else "cpu"
         torch.backends.cuda.matmul.allow_tf32 = False
         H = torch.zeros(k, k, device=dev)
         for r in range(0, x.shape[0], 8192):

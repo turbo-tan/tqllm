@@ -4,8 +4,11 @@
 //  - dequantize_host (the CPU fallback / cold store) equals the same oracle in FP32: bit-identical;
 //  - expert_matvec agrees with a double oracle (rotated FP16 inputs) and the plain-basis double product within FP error;
 //  - dedup, grouped (prefill) and the plain matvec give the bits of expert_matvec per column; invalid ids give NaN;
-//  - the same for FNT-kX (types 338-341: the 5 blocks of each 640-group mixed by a 5-point Hartley transform).
+//  - the same for FNT-kX (types 338-341: the 5 blocks of each 640-group mixed by a 5-point Hartley transform);
+//  - the same for 512-weight groups (types 334-337: a scale per 4 blocks; Qwen4 MoE rows of 2048 and 512).
+// Each run prints an FNV-1a hash of every kernel output, so the 640-group bits can be compared across builds.
 #include "weight_format.hpp"
+#include "device_caps.hpp"
 #include "gguf.hpp"
 #include "dequant.hpp"
 #include "fnt.cuh"
@@ -31,20 +34,23 @@ template <class T> struct Dev {
 static const uint32_t S1[4] = {0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u};
 static float sgn(int i) { return (S1[i / 32] >> (i % 32)) & 1u ? -1.f : 1.f; }
 
-// independent oracle: the rotated-basis values of one 640-group (FP32: FP16 code times the FP32 scale)
-static void oracle_group(const uint8_t * blk, int kb, float * out) {
+// independent oracle: the rotated-basis values of one group of nb blocks (FP32: FP16 code times the FP32 scale); kb 8 = TQT
+// (tqt-c2-v1: 18-bit window, y = rotl((w * HA + HB) << 14, 16), formats.md "TQT")
+static void oracle_group(const uint8_t * blk, int kb, float * out, int nb = 5) {
+    const bool tqt = kb == 8;
     uint16_t hs; std::memcpy(&hs, blk, 2);
     const float d = half_to_float(hs);
-    for (int b = 0; b < 5; ++b) {
+    for (int b = 0; b < nb; ++b) {
         const uint8_t * B = blk + 2 + b * kb * 8;
         const int nbits = kb * 64;
         for (int p = 0; p < 64; ++p) {
             uint32_t w = 0;
-            for (int i = 15; i >= 0; --i) {  // most significant first, unlike the format's own decoder
+            for (int i = tqt ? 17 : 15; i >= 0; --i) {  // most significant first, unlike the format's own decoder
                 const int bit = (p * kb + i) % nbits;
                 w = (w << 1) | ((B[bit / 8] >> (bit % 8)) & 1u);
             }
-            const uint32_t y = (w * 0x9E3779B1u + 0x7F4A7C15u) % 65536u;
+            const uint32_t x = (w * 0x9E3779B1u + 0x7F4A7C15u) << 14;
+            const uint32_t y = tqt ? (x << 16) | (x >> 16) : (w * 0x9E3779B1u + 0x7F4A7C15u) % 65536u;
             const uint32_t z = y * 0x2C1B3C6Du + 0x9E3779B9u, z2 = z * 0x297A2D39u + 0x7F4A7C15u;
             for (int e = 0; e < 2; ++e) {
                 const uint16_t a = uint16_t((((z >> (16 * e)) & 0x8FFFu) ^ 0x3B60u)), c = uint16_t((((z2 >> (16 * e)) & 0x8FFFu) ^ 0x3B60u));
@@ -81,20 +87,33 @@ static void mix5(float * v) {  // v [5][128] in place
         }
     std::memcpy(v, o, sizeof(o));
 }
-static void rot_group(const __half * x, __half * o, bool mix) {  // one 640-group of an input row in the kernels' basis, FP16
+static void rot_group(const __half * x, __half * o, bool mix, int nb = 5) {  // one group of an input row in the kernels' basis, FP16
     float v[640];
-    for (int b = 0; b < 5; ++b) rot_f(x + b * 128, v + b * 128);
+    for (int b = 0; b < nb; ++b) rot_f(x + b * 128, v + b * 128);
     if (mix) mix5(v);
-    for (int i = 0; i < 640; ++i) o[i] = __float2half_rn(v[i]);
+    for (int i = 0; i < nb * 128; ++i) o[i] = __float2half_rn(v[i]);
+}
+static uint64_t fnv(uint64_t h, const void * p, size_t n) {
+    for (size_t i = 0; i < n; ++i) h = (h ^ static_cast<const uint8_t *>(p)[i]) * 0x100000001b3ull;
+    return h;
 }
 
-static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = false) {
-    const int experts = 3, topk = 2;
-    const uint32_t type = (mix ? GGML_FNT4X : GGML_FNT4) + uint32_t(kb - 4);
-    const auto * fmt = weight_format(type);
+// kb 8: TQT routed experts (type 306 through expert_weight_format: the plain-basis view of the dense TQT layout, G = 128)
+static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = false, int G = 640) {
+    const bool tqt = kb == 8;
+    if (tqt) G = 128;
+    const int experts = 3, topk = 2, nb = G / 128;
+    const uint32_t type = tqt ? uint32_t(GGML_TQT) : (mix ? GGML_FNT4X : G == 512 ? GGML_FNT4G512 : GGML_FNT4) + uint32_t(kb - 4);
+    const auto * fmt = expert_weight_format(type);
     require(fmt && fmt->has_expert_matvec() && fmt->has_expert_dedup() && fmt->basis() == Basis::Plain, "FNT format missing");
+    if (tqt) require(weight_format(type) != fmt && !weight_format(type)->has_expert_matvec() && weight_format(type)->basis() == Basis::Tq4Rot128 &&
+                     gguf_is_trellis(type), "TQT: dense format unchanged, experts through the plain-basis view");
+    else require(fmt == weight_format(type) && gguf_is_fnt(type) && gguf_is_trellis(type) && gguf_fnt_kb(type) == kb &&
+                 gguf_fnt_group(type) == G && gguf_fnt_mix(type) == mix, "FNT type helpers");
+    uint64_t el = 0, by = 0;
+    require(gguf_block_layout(type, el, by) && el == uint64_t(G) && by == 2 + uint64_t(nb) * 8 * kb, "FNT block layout");
     std::mt19937 rng(kb * 7919 + cols + n);
-    const size_t gb = 2 + 40 * size_t(kb), ng = size_t(experts) * rows * (cols / 640);
+    const size_t gb = 2 + size_t(nb) * 8 * kb, ng = size_t(experts) * rows * (cols / G);
     std::vector<char> raw(ng * gb);
     for (size_t g = 0; g < ng; ++g) {
         const float s = 0.01f * float(1 + rng() % 50) * ((rng() & 7) ? 1.f : -1.f);
@@ -102,27 +121,36 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
         std::memcpy(raw.data() + g * gb, &h, 2);
         for (size_t j = 2; j < gb; ++j) raw[g * gb + j] = char(rng() & 255);
     }
-    std::vector<float> rotv(ng * 640), plain(ng * 640);
+    std::vector<float> rotv(ng * G), plain(ng * G);
     for (size_t g = 0; g < ng; ++g) {
-        oracle_group(reinterpret_cast<const uint8_t *>(raw.data()) + g * gb, kb, rotv.data() + g * 640);
-        std::memcpy(plain.data() + g * 640, rotv.data() + g * 640, 640 * 4);
-        if (mix) mix5(plain.data() + g * 640);  // its own inverse
-        for (int b = 0; b < 5; ++b) unrot(plain.data() + g * 640 + b * 128);
+        oracle_group(reinterpret_cast<const uint8_t *>(raw.data()) + g * gb, kb, rotv.data() + g * G, nb);
+        std::memcpy(plain.data() + g * G, rotv.data() + g * G, size_t(G) * 4);
+        if (mix) mix5(plain.data() + g * G);  // its own inverse
+        for (int b = 0; b < nb; ++b) unrot(plain.data() + g * G + b * 128);
     }
-    // CPU dequant (fallback path) = oracle in FP32
-    std::vector<float> host(ng * 640);
-    dequantize_host(type, raw.data(), host.data(), int64_t(ng) * 640);
-    require(std::memcmp(host.data(), plain.data(), host.size() * 4) == 0, "FNT dequantize_host differs from the oracle");
+    // CPU dequant (fallback path) = oracle in FP32 (TQT: the dense format's rotated basis)
+    std::vector<float> host(ng * G);
+    dequantize_host(type, raw.data(), host.data(), int64_t(ng) * G);
+    require(std::memcmp(host.data(), (tqt ? rotv : plain).data(), host.size() * 4) == 0, "FNT dequantize_host differs from the oracle");
     std::vector<const void *> owned;
     auto up = [&](const void * h, size_t bytes) -> const void * {
         void * d = nullptr; check(cudaMalloc(&d, bytes)); check(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice)); owned.push_back(d); return d;
     };
     const Mat m = fmt->load(raw, experts * rows, cols, up, nullptr);
-    Dev<__half> dq(ng * 640);
+    Dev<__half> dq(ng * G);
     fmt->dequant_h(m, dq.p, nullptr);
-    const auto dqh = dq.get(ng * 640);
+    const auto dqh = dq.get(ng * G);
+    uint64_t hash = fnv(0xcbf29ce484222325ull, dqh.data(), dqh.size() * 2);
     for (size_t i = 0; i < dqh.size(); ++i)
         { const __half want = __float2half_rn(plain[i]); require(std::memcmp(&dqh[i], &want, 2) == 0, "FNT dequant_h differs from the oracle"); }
+    if (tqt) {  // the dense TQT kernels decode the same weights (rotated basis, FP16 products): the oracle is the format
+        const auto * dense = weight_format(type);
+        const Mat md = dense->load(raw, experts * rows, cols, up, nullptr);
+        dense->dequant_h(md, dq.p, nullptr);
+        const auto dd = dq.get(ng * G);
+        for (size_t i = 0; i < dd.size(); ++i)
+            { const __half want = __float2half_rn(rotv[i]); require(std::memcmp(&dd[i], &want, 2) == 0, "dense TQT dequant_h differs from the oracle"); }
+    }
     // matvec
     const int A = n * topk, nin = per_expert ? A : n;
     std::vector<int> ids(A);
@@ -135,7 +163,8 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
     fmt->expert_matvec(m, dx.p, dy.p, rows, di.p, n, topk, per_expert, nullptr);
     const auto y = dy.get(size_t(A) * rows);
     std::vector<__half> xr(x.size());
-    for (size_t i = 0; i < x.size(); i += 640) rot_group(x.data() + i, xr.data() + i, mix);
+    for (size_t i = 0; i < x.size(); i += G) rot_group(x.data() + i, xr.data() + i, mix, nb);
+    hash = fnv(hash, y.data(), y.size() * 2);
     double worst = 0, worst_plain = 0;
     for (int a = 0; a < A; ++a)
         for (int r = 0; r < rows; ++r) {
@@ -152,8 +181,26 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
         }
     require(worst < 4e-3, "FNT expert_matvec differs from the rotated double oracle");
     require(worst_plain < 2e-2, "FNT expert_matvec differs from the plain-basis double product");
-    // dedup: groups of distinct experts with their assignments (<= kDedupCols columns each)
+    // dedup + paired dedup2 / matvec2: groups of distinct experts with their assignments (<= kDedupCols columns each)
     {
+        std::vector<char> raw2(ng * gb);
+        for (size_t g = 0; g < ng; ++g) {
+            const float s = 0.01f * float(1 + rng() % 50) * ((rng() & 7) ? 1.f : -1.f);
+            const __half h = __float2half_rn(s);
+            std::memcpy(raw2.data() + g * gb, &h, 2);
+            for (size_t j = 2; j < gb; ++j) raw2[g * gb + j] = char(rng() & 255);
+        }
+        const Mat m2 = fmt->load(raw2, experts * rows, cols, up, nullptr);
+        Dev<__nv_bfloat16> dy2(size_t(A) * rows);
+        fmt->expert_matvec(m2, dx.p, dy2.p, rows, di.p, n, topk, per_expert, nullptr);
+        const auto y2_ref = dy2.get(size_t(A) * rows);
+        if (!per_expert) {
+            Dev<__nv_bfloat16> p2a(size_t(A) * rows), p2b(size_t(A) * rows);
+            fmt->expert_matvec2(m, m2, dx.p, p2a.p, p2b.p, rows, di.p, n, topk, nullptr);
+            const auto pa = p2a.get(size_t(A) * rows), pb = p2b.get(size_t(A) * rows);
+            require(std::memcmp(pa.data(), y.data(), y.size() * 2) == 0 && std::memcmp(pb.data(), y2_ref.data(), y2_ref.size() * 2) == 0,
+                    "FNT expert_matvec2 differs from expert_matvec");
+        }
         constexpr int DS = tqllm_cuda::kDedupStride, DC = tqllm_cuda::kDedupCols;
         std::vector<int> dmap;
         for (int e = 0; e < experts; ++e) {
@@ -168,10 +215,23 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
         }
         const int groups = int(dmap.size() / DS);
         Dev<int> dm(dmap.size()); dm.put(dmap);
-        Dev<__nv_bfloat16> dd(size_t(A) * rows);
+        Dev<__nv_bfloat16> dd(size_t(A) * rows), ddb(size_t(A) * rows);
         fmt->expert_matvec_dedup(m, dx.p, dd.p, rows, dm.p, groups, nullptr);
         const auto yd = dd.get(size_t(A) * rows);
+        hash = fnv(hash, yd.data(), yd.size() * 2);
         require(std::memcmp(yd.data(), y.data(), y.size() * 2) == 0, "FNT dedup differs from expert_matvec");
+        cudaMemset(dd.p, 0, size_t(A) * rows * 2);
+        fmt->expert_matvec_dedup2(m, m2, dx.p, dd.p, ddb.p, rows, dm.p, groups, nullptr);
+        const auto yda = dd.get(size_t(A) * rows), ydb = ddb.get(size_t(A) * rows);
+        require(std::memcmp(yda.data(), y.data(), y.size() * 2) == 0 && std::memcmp(ydb.data(), y2_ref.data(), y2_ref.size() * 2) == 0,
+                "FNT dedup2 differs from expert_matvec");
+        if (!per_expert) {
+            Dev<__nv_bfloat16> ya(size_t(A) * rows), yb(size_t(A) * rows);
+            fmt->expert_matvec2(m, m, dx.p, ya.p, yb.p, rows, di.p, n, topk, nullptr);
+            const auto ha = ya.get(size_t(A) * rows), hb = yb.get(size_t(A) * rows);
+            require(std::memcmp(ha.data(), y.data(), y.size() * 2) == 0 && std::memcmp(hb.data(), y.data(), y.size() * 2) == 0,
+                    "FNT expert_matvec2 differs from expert_matvec");
+        }
     }
     // grouped (prefill)
     {
@@ -182,7 +242,17 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
         Dev<__nv_bfloat16> yg(size_t(A) * rows);
         require(fmt->expert_gemm(m, dx.p, yg.p, rows, dc.p, dg.p, capacity, experts, topk, per_expert, nullptr), "FNT expert_gemm");
         const auto g = yg.get(size_t(A) * rows);
-        require(std::memcmp(g.data(), y.data(), y.size() * 2) == 0, "FNT grouped differs from expert_matvec");
+        hash = fnv(hash, g.data(), g.size() * 2);
+        if (tqllm::has_mma_m16n8()) {
+            require(std::memcmp(g.data(), y.data(), y.size() * 2) == 0, "FNT grouped differs from expert_matvec");
+        } else {
+            double num = 0., den = 0.;
+            for (size_t i = 0; i < g.size(); ++i) {
+                const double a = __bfloat162float(g[i]), b = __bfloat162float(y[i]);
+                num += (a - b) * (a - b); den += b * b;
+            }
+            require(std::sqrt(num / std::max(den, 1e-18)) < 5e-3, "FNT grouped differs from expert_matvec on Volta");
+        }
     }
     // plain matvec of expert 0 (F32) = expert_matvec on assignment rows with id 0, per_expert inputs
     if (per_expert) {
@@ -190,6 +260,7 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
         Dev<float> yf(size_t(nin) * rows);
         fmt->matvec_f32(m0, dx.p, yf.p, nin, nullptr);
         const auto f = yf.get(size_t(nin) * rows);
+        hash = fnv(hash, f.data(), f.size() * 4);
         for (int a = 0; a < A; ++a)
             if (ids[a] == 0)
                 for (int r = 0; r < rows; ++r)
@@ -225,8 +296,8 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
     require(std::isnan(__bfloat162float(dy.get(1)[0])), "FNT invalid expert id did not fail closed");
     check(cudaDeviceSynchronize());
     for (auto * p : owned) cudaFree(const_cast<void *>(p));
-    std::printf("FNT%d%s rows %d cols %d n %d per_expert %d: ok (rel err vs oracle %.2e, vs plain %.2e)\n", kb, mix ? "X" : "", rows, cols, n,
-                int(per_expert), worst, worst_plain);
+    std::printf("%s%d%s/%d rows %d cols %d n %d per_expert %d: ok (rel err vs oracle %.2e, vs plain %.2e) bits %016llx\n", tqt ? "TQT" : "FNT", kb, mix ? "X" : "", G,
+                rows, cols, n, int(per_expert), worst, worst_plain, (unsigned long long)hash);
 }
 
 int main() {
@@ -246,6 +317,24 @@ int main() {
         }
         run(6, 640, 2560, 60, false, true);
         run(5, 2560, 640, 40, true, true);
+        for (int kb = 4; kb <= 7; ++kb) {  // 512-weight groups: Qwen4-35B-A3B gate / up (2048 cols) and down (512 cols)
+            run(kb, 70, 2048, 3, false, false, 512);
+            run(kb, 130, 512, 2, true, false, 512);
+        }
+        run(5, 512, 2048, 1, false, false, 512);
+        run(6, 2048, 512, 1, true, false, 512);
+        run(6, 512, 2048, 60, false, false, 512);
+        run(7, 2048, 512, 40, true, false, 512);
+        run(4, 64, 1536, 5, false, false, 512);  // 3 groups: one k-part
+        // TQT experts (type 306, kb 8, a scale per 128): Qwen4-35B-A3B shapes, then 5 and 20 blocks (Flash-Next widths)
+        run(8, 70, 2048, 3, false);
+        run(8, 130, 512, 2, true);
+        run(8, 512, 2048, 1, false);
+        run(8, 2048, 512, 1, true);
+        run(8, 512, 2048, 60, false);
+        run(8, 2048, 512, 40, true);
+        run(8, 64, 640, 4, false);
+        run(8, 40, 2560, 3, true);
         std::printf("fnt_format: all passed\n");
         return 0;
     } catch (const std::exception & e) {

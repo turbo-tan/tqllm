@@ -121,6 +121,18 @@ void MappedGguf::replace_tensor(const std::string & name, uint32_t type, std::ve
     t.type = type; t.bytes = bytes.size();
     replaced_[name] = std::move(bytes);
 }
+void MappedGguf::add_row_view(const std::string & name, const std::string & of, uint64_t row0, uint64_t rows) {
+    if (folder_) throw std::runtime_error("add_row_view: not for a checkpoint folder: " + name);
+    if (file_.tensors.count(name)) throw std::runtime_error("add_row_view: " + name + " exists");
+    const auto & src = file_.tensors.at(of);
+    if (src.built() || replaced_.count(of) || src.ne.size() != 2 || !rows || row0 > src.ne[1] || rows > src.ne[1] - row0)
+        throw std::runtime_error("add_row_view: " + name + " is not a row range of " + of + " " + gguf_shape_string(src));
+    const uint64_t row_bytes = src.bytes / src.ne[1];
+    if (row_bytes * src.ne[1] != src.bytes) throw std::runtime_error("add_row_view: rows of " + of + " have no whole byte size");
+    GgufTensor t = src;
+    t.ne[1] = rows; t.offset = src.offset + row0 * row_bytes; t.bytes = rows * row_bytes;
+    file_.tensors.emplace(name, std::move(t));
+}
 GgufBytes MappedGguf::tensor(const std::string & name) const {
     if (const auto it = replaced_.find(name); it != replaced_.end()) return {it->second.data(), it->second.size()};
     if (folder_) return folder_->bytes(name, file_.tensors.at(name), file_);

@@ -112,6 +112,18 @@ int main() {
             }
         check(kept, "weights kept resident after the first call", 0);
         check(maxd < 0.01, "split + resident + fused BF16 conversion vs run() (max rel diff, BF16 rounding)", maxd);
+        if (g.mxfp8()) {
+            g.gemm_bf16(dw, nullptr, N, K, M, yb, N, nullptr);
+            cudaDeviceSynchronize();
+            cudaMemcpy(hb.data(), yb, hb.size() * 2, cudaMemcpyDeviceToHost);
+            double md_bf = 0;
+            for (int m = 0; m < M; ++m)
+                for (int n = 0; n < N; ++n) {
+                    const double a = __bfloat162float(hb[size_t(m) * N + n]), b = __half2float(got[size_t(m) * LDO + OFF + n]);
+                    md_bf = std::max(md_bf, std::fabs(a - b) / (std::fabs(b) + 1e-3));
+                }
+            check(md_bf < 0.01, "MXFP8 direct BF16 output vs run() (max rel diff)", md_bf);
+        }
         // verify-sized batches (--draft-max > 7 on GB10: 9-16 tree columns reach the prefill GEMM): every token count
         // must run and match run() on the same tokens
         for (int t : {9, 11, 13, 15, 16, 17}) {

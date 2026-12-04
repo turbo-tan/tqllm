@@ -1,0 +1,378 @@
+#include "quant_u4h.cuh"  // split from quant.cu: grouped expert matvec / GEMM and the decode dedup kernels
+
+namespace {
+#include "quant_u4h_dedup.inc"
+
+// one thread per 32-weight block of one expert: the block moves to its tile_expert_rows position
+__global__ void tile_rows_k(const char * src, char * dst, int rows, int nb, int bpb, int count, size_t stride) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x, per = int64_t(rows) * nb;
+    if (i >= per * count) return;
+    const int64_t e = i / per, j = i % per;
+    const int r = int(j / nb), s = int(j % nb);
+    const int64_t to = (((int64_t(r >> 4) * (nb >> 2) + (s >> 2)) * 16 + (r & 15)) * 4 + (s & 3)) * bpb;
+    const char * a = src + size_t(e) * stride + j * bpb;
+    char * b = dst + size_t(e) * stride + to;
+    for (int q = 0; q < bpb; ++q) b[q] = a[q];
+}
+} // namespace
+
+namespace tqllm_cuda {
+void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half * x,
+                     __nv_bfloat16 * y, int rows, int cols, const int * ids, int n, int topk,
+                     bool per_expert_input, cudaStream_t stream) {
+    if (!tqllm::has_mma_m16n8() && volta::ex_supported(fmt))
+        return volta::ex_matvec(fmt, w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, ids, n * topk, topk, per_expert_input, false, stream);
+    tqllm::require_mma("k_expert_matvec");
+    if (!w || !aux || !x || !y || !ids || rows <= 0 || cols <= 0 ||
+        cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
+        throw std::invalid_argument("k_expert_matvec: invalid shape");
+    const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk));
+    const auto * scales = static_cast<const __half2 *>(aux);
+    // Whole u4h family, not just K4/K5/K6: GROUPED is an indexing change in the same
+    // template the dense kernels use (NCOL 1, MT 1, PF 0), so grouped decode stays
+    // bit-identical to a row-sliced dense matvec (tests/moe_device.cu).
+    // Short k (<= 256 -> 2 warps, <= 512 -> 4 warps) avoids idle warps in the 8-warp loop.
+#define TQ_KEXP_NW(F, NW) u4h_matvec_k<1, __nv_bfloat16, 1, F, 0, true, 1, false, NW><<<grid, (NW) * 32, 0, stream>>>( \
+        w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input)
+#define TQ_KEXP(F) (cols <= 256 ? TQ_KEXP_NW(F, 2) : cols <= 512 ? TQ_KEXP_NW(F, 4) : TQ_KEXP_NW(F, 8))
+    switch (fmt) {
+    case 0: TQ_KEXP(0); break;
+    case 1: TQ_KEXP(1); break;
+    case 2: TQ_KEXP(2); break;
+    case 4: TQ_KEXP(4); break;
+    case 5: TQ_KEXP(5); break;
+    case 6: TQ_KEXP(6); break;
+    case 7: TQ_KEXP(7); break;
+    case 8: TQ_KEXP(8); break;
+    case 9: TQ_KEXP(9); break;
+    case 10: TQ_KEXP(10); break;
+    case 11: TQ_KEXP(11); break;
+    case 12: TQ_KEXP(12); break;
+    case 13: TQ_KEXP(13); break;
+    case 14: TQ_KEXP(14); break;
+    case 15: TQ_KEXP(15); break;
+    case 16: TQ_KEXP(16); break;
+    default: throw std::invalid_argument("k_expert_matvec: unsupported format");
+    }
+#undef TQ_KEXP
+#undef TQ_KEXP_NW
+}
+
+
+// row tiles per CTA of the dedup launches, per u4h format: [0] the paired gate / up launch (default 1), [1] the single
+// launch (default 2). Per row the k split, MMA order and 8-warp reduction do not depend on MT: the same bits.
+static int g_dedup_mt[32][2] = {};
+static int dedup_mt(int fmt, bool paired) {
+    const int v = fmt >= 0 && fmt < 32 ? g_dedup_mt[fmt][paired ? 0 : 1] : 0;
+    return v > 0 ? v : paired ? 1 : 2;
+}
+void set_dedup_mt(int fmt, int paired_mt, int single_mt) {
+    if (fmt < 0 || fmt >= 32) return;
+    if ((paired_mt && paired_mt != 1 && paired_mt != 2) || (single_mt && single_mt != 1 && single_mt != 2 && single_mt != 4))
+        throw std::invalid_argument("set_dedup_mt: paired 1 / 2, single 1 / 2 / 4 (0: default)");
+    g_dedup_mt[fmt][0] = paired_mt, g_dedup_mt[fmt][1] = single_mt;
+}
+
+// the decode dedup kernel of quant_u4h_dedup.inc (IQ3_XXS, IQ2_S; the same bits as u4h_matvec_k) for tiled expert banks
+// (the layout it was measured on: untiled IQ3_XXS ran 4-10 % slower): on unless calibrate_dedup_pf timed it slower on this GPU
+// or set_dedup_fast turned it off
+static bool g_tiled_experts = false;  // host copy of c_tiled_experts
+static bool g_dedup_fast_off[32] = {};
+void set_dedup_fast(int fmt, bool on) { if (fmt >= 0 && fmt < 32) g_dedup_fast_off[fmt] = !on; }
+bool dedup_fast_enabled(int fmt) { return fmt >= 0 && fmt < 32 && dedup_fast_fmt(fmt) && !g_dedup_fast_off[fmt]; }
+static bool dedup_fast_launch(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
+                              __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t stream) {
+    if (!g_tiled_experts || !dedup_fast_enabled(fmt) || rows % (16 * dedup_fast_mt(fmt)) || cols % 256) return false;
+    const dim3 grid(unsigned(rows / (16 * dedup_fast_mt(fmt))), unsigned(std::min(groups, kDedupGridGroups)), wb ? 2u : 1u);
+    const auto * sa = static_cast<const __half2 *>(auxa), * sb = static_cast<const __half2 *>(auxb);
+    if (fmt == 5) u4h_dedup_k<5, dedup_fast_mt(5)><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, dmap, groups, wb, sb, yb);
+    else u4h_dedup_k<10, dedup_fast_mt(10)><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, dmap, groups, wb, sb, yb);
+    return true;
+}
+
+void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const __half * x, __nv_bfloat16 * y,
+                           int rows, int cols, const int * dmap, int groups, cudaStream_t stream) {
+    if (!tqllm::has_mma_m16n8() && volta::ex_supported(fmt))
+        return volta::ex_matvec(fmt, w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, dmap, groups, 1, false, true, stream);
+    tqllm::require_mma("k_expert_matvec_dedup");
+    if (!w || !aux || !x || !y || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
+        throw std::invalid_argument("k_expert_matvec_dedup: invalid shape");
+    // Two 16-row tiles per block (MT 2: per row the same k split and MMA order, bit-identical; GB10 down IQ4_NL 100
+    // groups 371 -> 330 us, the paired gate / up launch below stays at MT 1: IQ3_XXS 572 -> 611 us with MT 2)
+    // groups beyond the grid are walked by its blocks (a device-built map is padded with slot -1 after its groups)
+    // row tiles per block: dedup_mt (per format, default 2)
+    if (dedup_fast_launch(fmt, w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, dmap, groups, stream)) return;
+    const int mt = dedup_mt(fmt, false);
+    const dim3 grid(unsigned((rows + 16 * mt - 1) / (16 * mt)), unsigned(std::min(groups, kDedupGridGroups)));
+    const auto * sc = static_cast<const __half2 *>(aux);
+#define TQ_DEDUP_MT_NW(F, M, NW) u4h_matvec_k<tqllm_cuda::kDedupCols, __nv_bfloat16, M, F, 0, true, 1, false, NW><<<grid, (NW) * 32, 0, stream>>>(w, sc, x, y, rows, cols, 0, nullptr, 0, dmap, 1, false, nullptr, nullptr, nullptr, groups)
+#define TQ_DEDUP_MT(F, M) (cols <= 512 ? TQ_DEDUP_MT_NW(F, M, 4) : TQ_DEDUP_MT_NW(F, M, 8))
+#define TQ_DEDUP(F) (mt == 4 ? TQ_DEDUP_MT(F, 4) : mt == 1 ? TQ_DEDUP_MT(F, 1) : TQ_DEDUP_MT(F, 2))
+    switch (fmt) {
+        case 0: TQ_DEDUP(0); break;
+        case 1: TQ_DEDUP(1); break;
+        case 2: TQ_DEDUP(2); break;
+        case 4: TQ_DEDUP(4); break;
+        case 5: TQ_DEDUP(5); break;
+        case 6: TQ_DEDUP(6); break;
+        case 7: TQ_DEDUP(7); break;
+        case 8: TQ_DEDUP(8); break;
+        case 9: TQ_DEDUP(9); break;
+        case 10: TQ_DEDUP(10); break;
+        case 12: TQ_DEDUP(12); break;
+        case 13: TQ_DEDUP(13); break;
+        case 14: TQ_DEDUP(14); break;
+        case 15: TQ_DEDUP(15); break;
+        case 16: TQ_DEDUP(16); break;
+        default: throw std::invalid_argument("k_expert_matvec_dedup: unsupported format");
+    }
+#undef TQ_DEDUP
+#undef TQ_DEDUP_MT
+#undef TQ_DEDUP_MT_NW
+}
+
+void set_tiled_experts(bool on) {
+    const int v = on ? 1 : 0;
+    g_tiled_experts = on;
+    cudaMemcpyToSymbol(c_tiled_experts, &v, sizeof v);
+    quant_i8_set_tiled(v);
+}
+int tiled_block_bytes(int fmt) { return tiled_bpb(fmt); }
+void tile_expert_rows(const char * src, char * dst, int rows, int k, int bpb) {
+    const int nb = k / 32;
+    for (int r = 0; r < rows; ++r)
+        for (int s = 0; s < nb; ++s) {
+            const int64_t to = (((int64_t(r >> 4) * (nb >> 2) + (s >> 2)) * 16 + (r & 15)) * 4 + (s & 3)) * bpb;
+            std::memcpy(dst + to, src + (int64_t(r) * nb + s) * bpb, size_t(bpb));
+        }
+}
+void tile_expert_rows_device(char * p, int count, int rows, int k, int bpb, cudaStream_t s) {
+    if (!p || count <= 0 || rows % 16 || (k / 32) % 4 || bpb <= 0) throw std::invalid_argument("tile_expert_rows_device: invalid shape");
+    const int nb = k / 32;
+    const size_t stride = size_t(rows) * nb * size_t(bpb);
+    void * tmp = nullptr;
+    if (cudaMallocAsync(&tmp, stride * size_t(count), s) != cudaSuccess) throw std::runtime_error("tile_expert_rows_device: out of memory");
+    cudaMemcpyAsync(tmp, p, stride * size_t(count), cudaMemcpyDeviceToDevice, s);
+    const int64_t n = int64_t(rows) * nb * count;
+    tile_rows_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(static_cast<const char *>(tmp), p, rows, nb, bpb, count, stride);
+    cudaFreeAsync(tmp, s);
+}
+// gate and up in one launch (grid z = 2): same blocks, same per-row math as two k_expert_matvec_dedup calls
+void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
+                      __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * ids, int n, int topk, cudaStream_t stream) {
+    if (!tqllm::has_mma_m16n8() && volta::ex_supported(fmt))
+        return volta::ex_matvec(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, ids, n * topk, topk, false, false, stream);
+    tqllm::require_mma("k_expert_matvec2");
+    if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !ids || rows <= 0 || cols <= 0 ||
+        cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
+        throw std::invalid_argument("k_expert_matvec2: invalid shape");
+    const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk), 2u);
+    const auto * sa = static_cast<const __half2 *>(auxa); const auto * sb = static_cast<const __half2 *>(auxb);
+#define TQ_PAIR(F) u4h_matvec_k<1, __nv_bfloat16, 1, F, 0, true><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 1, nullptr, 0, ids, topk, false, wb, sb, yb)
+    switch (fmt) {
+        case 0: TQ_PAIR(0); break;
+        case 1: TQ_PAIR(1); break;
+        case 2: TQ_PAIR(2); break;
+        case 4: TQ_PAIR(4); break;
+        case 5: TQ_PAIR(5); break;
+        case 6: TQ_PAIR(6); break;
+        case 7: TQ_PAIR(7); break;
+        case 8: TQ_PAIR(8); break;
+        case 9: TQ_PAIR(9); break;
+        case 10: TQ_PAIR(10); break;
+        case 11: TQ_PAIR(11); break;
+        case 12: TQ_PAIR(12); break;
+        case 13: TQ_PAIR(13); break;
+        case 14: TQ_PAIR(14); break;
+        case 15: TQ_PAIR(15); break;
+        case 16: TQ_PAIR(16); break;
+        default: throw std::invalid_argument("k_expert_matvec2: unsupported format");
+    }
+#undef TQ_PAIR
+}
+
+// paired dedup launch with the prefetching variant on or off (both bit-identical, test-expert-dedup)
+static void dedup2_launch(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
+                          __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, bool pf, cudaStream_t stream) {
+    if (!pf && dedup_fast_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, stream)) return;
+    const int mt = pf ? 1 : dedup_mt(fmt, true);  // the prefetching variant is MT 1 only
+    const dim3 grid(unsigned((rows + 16 * mt - 1) / (16 * mt)), unsigned(std::min(groups, kDedupGridGroups)), 2u);
+    const auto * sa = static_cast<const __half2 *>(auxa); const auto * sb = static_cast<const __half2 *>(auxb);
+#define TQ_DEDUP2(F) (mt == 2 ? u4h_matvec_k<tqllm_cuda::kDedupCols, __nv_bfloat16, 2, F, 0, true><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 0, nullptr, 0, dmap, 1, false, wb, sb, yb, groups) : pf ? u4h_matvec_k<tqllm_cuda::kDedupCols, __nv_bfloat16, 1, F, 1, true><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 0, nullptr, 0, dmap, 1, false, wb, sb, yb, groups) \
+                         : u4h_matvec_k<tqllm_cuda::kDedupCols, __nv_bfloat16, 1, F, 0, true><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 0, nullptr, 0, dmap, 1, false, wb, sb, yb, groups))
+    switch (fmt) {
+        case 0: TQ_DEDUP2(0); break;
+        case 1: TQ_DEDUP2(1); break;
+        case 2: TQ_DEDUP2(2); break;
+        case 4: TQ_DEDUP2(4); break;
+        case 5: TQ_DEDUP2(5); break;
+        case 6: TQ_DEDUP2(6); break;
+        case 7: TQ_DEDUP2(7); break;
+        case 8: TQ_DEDUP2(8); break;
+        case 9: TQ_DEDUP2(9); break;
+        case 10: TQ_DEDUP2(10); break;
+        case 12: TQ_DEDUP2(12); break;
+        case 13: TQ_DEDUP2(13); break;
+        case 14: TQ_DEDUP2(14); break;
+        case 15: TQ_DEDUP2(15); break;
+        case 16: TQ_DEDUP2(16); break;
+        default: throw std::invalid_argument("k_expert_matvec_dedup2: unsupported format");
+    }
+#undef TQ_DEDUP2
+}
+
+// group count from which the paired launch takes the prefetching variant, per u4h format: measured at start-up on the
+// real banks (calibrate_dedup_pf); 160 until then (GB10 IQ formats, untiled: 99 groups -2..-6 %, 30 groups +6..+9 %)
+static int g_dedup_pf_min[32] = {};
+static int dedup_pf_min(int fmt) { const int v = fmt >= 0 && fmt < 32 ? g_dedup_pf_min[fmt] : 0; return v > 0 ? v : 160; }
+void set_dedup_pf_min(int fmt, int groups) { if (fmt >= 0 && fmt < 32) g_dedup_pf_min[fmt] = groups; }
+int dedup_pf_threshold(int fmt) { return dedup_pf_min(fmt); }
+
+void k_expert_matvec_dedup2(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
+                            __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t stream) {
+    if (!tqllm::has_mma_m16n8() && volta::ex_supported(fmt))
+        return volta::ex_matvec(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, 1, false, true, stream);
+    tqllm::require_mma("k_expert_matvec_dedup2");
+    if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
+        throw std::invalid_argument("k_expert_matvec_dedup2: invalid shape");
+    dedup2_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, groups >= dedup_pf_min(fmt), stream);
+}
+
+int calibrate_dedup_pf(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, int rows, int cols,
+                       int slots, cudaStream_t stream) {
+    if (!tqllm::has_mma_m16n8()) return dedup_pf_min(fmt);  // Volta: one expert kernel (volta_expert.cu), nothing to calibrate
+    if (fmt < 0 || fmt >= 32 || !wa || !wb || rows <= 0 || cols <= 0 || slots < 16) return dedup_pf_min(fmt);
+    constexpr int C = 2, ntok = 8;  // 2 columns per expert (a 4-8 stream verify block), 8 input rows
+    std::vector<int> counts;
+    for (int g : {16, 32, 48, 64, 96, 128, 160, 192, 256, 320, 384}) if (g <= slots) counts.push_back(g);
+    const int gmax = counts.back(), R = 4;  // R disjoint-ish expert sets per count, rotated so the weights come from DRAM
+    __half * x = nullptr; __nv_bfloat16 * ya = nullptr, * yb = nullptr; int * dm = nullptr; cudaEvent_t e0 = nullptr, e1 = nullptr;
+    const size_t yrows = size_t(gmax) * C;
+    bool ok = cudaMalloc(&x, size_t(ntok) * cols * 2) == cudaSuccess && cudaMalloc(&ya, yrows * rows * 2) == cudaSuccess &&
+              cudaMalloc(&yb, yrows * rows * 2) == cudaSuccess && cudaMalloc(&dm, size_t(R) * gmax * kDedupStride * 4) == cudaSuccess &&
+              cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess;
+    int found = 0;
+    if (ok) {
+        cudaMemsetAsync(x, 0, size_t(ntok) * cols * 2, stream);
+        // first the decode dedup kernel against u4h_matvec_k at a decode count (32 groups), 7 interleaved rounds, median: it
+        // stays on only if at least 2 % faster here; the prefetch threshold below is then timed against the kernel kept
+        if (dedup_fast_enabled(fmt) && slots >= 32) {
+            std::vector<int> map(size_t(R) * 32 * kDedupStride, -1);
+            for (int r = 0; r < R; ++r)
+                for (int g = 0; g < 32; ++g) {
+                    int * e = map.data() + (size_t(r) * 32 + g) * kDedupStride;
+                    e[0] = int((int64_t(r) * 32 + g) * 37 % slots); e[1] = C;
+                    for (int c = 0; c < C; ++c) { e[2 + c] = (g + c) % ntok; e[2 + kDedupCols + c] = g * C + c; }
+                }
+            cudaMemcpyAsync(dm, map.data(), map.size() * 4, cudaMemcpyHostToDevice, stream);
+            std::vector<float> t[2];
+            for (int round = 0; round < 7; ++round)
+                for (int v = 0; v < 2; ++v) {
+                    set_dedup_fast(fmt, v == 1);
+                    auto run = [&](int i) { dedup2_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dm + size_t(i % R) * 32 * kDedupStride, 32, false, stream); };
+                    for (int i = 0; i < 4; ++i) run(i);
+                    cudaEventRecord(e0, stream);
+                    for (int i = 0; i < 12; ++i) run(i);
+                    cudaEventRecord(e1, stream); cudaEventSynchronize(e1);
+                    float ms = 0; cudaEventElapsedTime(&ms, e0, e1); t[v].push_back(ms);
+                }
+            for (auto & v : t) std::sort(v.begin(), v.end());
+            set_dedup_fast(fmt, t[1][3] < 0.98f * t[0][3]);
+        }
+        std::vector<float> t_pf(counts.size()), t_np(counts.size());
+        for (size_t ci = 0; ci < counts.size(); ++ci) {
+            const int G = counts[ci];
+            std::vector<int> map(size_t(R) * G * kDedupStride, -1);
+            for (int r = 0; r < R; ++r)
+                for (int g = 0; g < G; ++g) {
+                    int * e = map.data() + (size_t(r) * G + g) * kDedupStride;
+                    e[0] = int((int64_t(r) * G + g) * 37 % slots); e[1] = C;
+                    for (int c = 0; c < C; ++c) { e[2 + c] = (g + c) % ntok; e[2 + kDedupCols + c] = g * C + c; }
+                }
+            cudaMemcpyAsync(dm, map.data(), map.size() * 4, cudaMemcpyHostToDevice, stream);
+            for (int v = 0; v < 2; ++v) {
+                const bool pf = v == 1;
+                auto run = [&](int i) { dedup2_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dm + size_t(i % R) * G * kDedupStride, G, pf, stream); };
+                for (int i = 0; i < 4; ++i) run(i);
+                cudaEventRecord(e0, stream);
+                for (int i = 0; i < 12; ++i) run(i);
+                cudaEventRecord(e1, stream); cudaEventSynchronize(e1);
+                float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+                (pf ? t_pf : t_np)[ci] = ms;
+            }
+        }
+        // the smallest count from which the prefetching variant is faster at every larger measured count
+        found = INT32_MAX;
+        for (size_t ci = counts.size(); ci-- > 0;) {
+            if (t_pf[ci] < 0.98f * t_np[ci]) found = counts[ci]; else break;
+        }
+        ok = cudaGetLastError() == cudaSuccess;
+    }
+    cudaFree(x); cudaFree(ya); cudaFree(yb); cudaFree(dm);
+    if (e0) cudaEventDestroy(e0); if (e1) cudaEventDestroy(e1);
+    if (!ok) { cudaGetLastError(); return dedup_pf_min(fmt); }
+    set_dedup_pf_min(fmt, found);
+    return found;
+}
+
+void k_expert_gemm(int fmt, const uint8_t * w, const void * aux, const __half * x,
+                   __nv_bfloat16 * y, int rows, int cols, const int * counts, const int * groups,
+                   int capacity, int experts, int topk, bool per_expert_input, cudaStream_t stream) {
+    if (!tqllm::has_mma_m16n8() && volta::ex_supported(fmt))
+        return volta::ex_gemm(fmt, w, aux, x, y, rows, cols, counts, groups, capacity, experts, topk, per_expert_input, stream);
+    tqllm::require_mma("k_expert_gemm");
+    if (!w || !aux || !x || !y || !counts || !groups || rows <= 0 || cols <= 0 ||
+        cols % (fmt == 14 || fmt == 16 ? 128 : 256) || capacity <= 0 || capacity > 65535 * 64 ||
+        experts <= 0 || experts > 65535 || topk <= 0)
+        throw std::invalid_argument("k_expert_gemm: invalid shape");
+    const dim3 grid(unsigned((rows + 63) / 64), unsigned((capacity + 63) / 64), unsigned(experts));
+    const auto * scales = static_cast<const __half2 *>(aux);
+    // Same family coverage as k_expert_matvec: u4h_gemm_k<FMT, GROUPED> is generic in FMT
+    // (its GROUPED branch only reads counts/groups and offsets source_row), so prefill
+    // stays bit-identical to a row-sliced dense gemm().
+    switch (fmt) {
+    case 0: u4h_gemm_k<0, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 1: u4h_gemm_k<1, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 2: u4h_gemm_k<2, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 4: u4h_gemm_k<4, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 5: u4h_gemm_k<5, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 6: u4h_gemm_k<6, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 7: u4h_gemm_k<7, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 8: u4h_gemm_k<8, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 9: u4h_gemm_k<9, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 10: u4h_gemm_k<10, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 11: u4h_gemm_k<11, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 12: u4h_gemm_k<12, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 13: u4h_gemm_k<13, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 14: u4h_gemm_k<14, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 15: u4h_gemm_k<15, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 16: u4h_gemm_k<16, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    default: throw std::invalid_argument("k_expert_gemm: unsupported format");
+    }
+}
+
+// gate + up in one grouped launch with the swiglu epilogue (library only): yh [assignment][rows] half
+void k_expert_gemm_gateup(int fmt, const uint8_t * wg, const void * auxg, const uint8_t * wu, const void * auxu, const __half * x,
+                          __half * yh, int rows, int cols, const int * counts, const int * groups,
+                          int capacity, int experts, int topk, cudaStream_t stream) {
+    tqllm::require_mma("k_expert_gemm_gateup");
+    if (!wg || !auxg || !wu || !auxu || !x || !yh || !counts || !groups || rows <= 0 || cols <= 0 ||
+        cols % (fmt == 14 || fmt == 16 ? 128 : 256) || capacity <= 0 || capacity > 65535 * 64 || experts <= 0 || experts > 65535 || topk <= 0)
+        throw std::invalid_argument("k_expert_gemm_gateup: invalid shape");
+    const dim3 grid(unsigned((rows + 63) / 64), unsigned((capacity + 63) / 64), unsigned(experts));
+    const auto * sg = static_cast<const __half2 *>(auxg); const auto * su = static_cast<const __half2 *>(auxu);
+#define TQ_GU(F) u4h_gemm_k<F, true, __nv_bfloat16, true><<<grid, 256, 0, stream>>>(wg, sg, x, nullptr, rows, cols, capacity, rows, counts, groups, capacity, topk, false, wu, su, yh)
+    switch (fmt) {
+        case 1: TQ_GU(1); break;
+        case 4: TQ_GU(4); break;
+        case 5: TQ_GU(5); break;
+        case 6: TQ_GU(6); break;
+        case 7: TQ_GU(7); break;
+        case 10: TQ_GU(10); break;
+        case 13: TQ_GU(13); break;
+        case 14: TQ_GU(14); break;
+        default: throw std::invalid_argument("k_expert_gemm_gateup: unsupported format");
+    }
+#undef TQ_GU
+}
+} // namespace tqllm_cuda

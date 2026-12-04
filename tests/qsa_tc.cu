@@ -2,6 +2,7 @@
 // (3 rows, 24 heads, 2 kv heads, dim 256, 2048+ selected positions, some invalid / out of range). Outputs must be
 // at the Flash-Next prefill shape; max relative error <= 2e-2 (bf16 Q and P). Prints the time per call of both.
 #include "qwen4exp_kernels.cuh"
+#include "device_caps.hpp"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdio>
@@ -11,6 +12,8 @@
 #include <random>
 #include <vector>
 int main() {
+    int dev = 0, major = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    if (major < 7) { std::printf("qsa_tc: skipped (sm < 70)\n"); return 77; }
     const int heads = 24, kvh = 2, dim = 256, cells = 32768;  // 12 query heads per kv head
     bool ok = true;
     for (int width : {2048, 2560}) for (int tokens : {64, 256}) {

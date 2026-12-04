@@ -1,12 +1,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 // Flash-Next engine load: manifest, checkpoint and expert caches, warm-up, expert slots and the context fit.
 #include <fstream>
 #include <iterator>
+#include <regex>
 #include "debug.hpp"
 #include "device_free.hpp"
 #include "fn_engine.hpp"
+#include "gguf.hpp"
 #include "fn_ablate.hpp"
 #include "core/tp_comm.hpp"
 #include "core/split_bounds.hpp"
@@ -51,57 +54,81 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // expert resident (slots = 512, a GB10) no layer runs short of slots: up to 32, the batched kernels' sequence limit
     // (GdnSeqs / AttnSeqs / QsaBlockJobs kMax); checked once the manifest is read
     require(nslots <= 32, "Flash-Next serves up to --np 32");
-    auto & f = f_; std::ifstream in(manifest); require(bool(in), "cannot open Flash-Next manifest " + manifest);
-    const auto dir = std::filesystem::path(manifest).parent_path();
-    auto resolve = [&](const std::string & v) { return std::filesystem::path(v).is_absolute() ? v : (dir / v).string(); };
+    auto & f = f_;
+    const bool is_gguf = std::filesystem::path(manifest).extension() == ".gguf";
     bool slots_given = false;
-    for (std::string line; std::getline(in, line);) {
-        if (line.empty() || line[0] == '#') continue;
-        const auto eq = line.find('='); require(eq != std::string::npos, "manifest line without '=': " + line);
-        const auto k = line.substr(0, eq), v = line.substr(eq + 1);
-        if (k == "gguf") f.ggufs.push_back(resolve(v)); else if (k == "mtp") f.mtp = resolve(v);
-        else if (k == "dflash") f.dflash = resolve(v);
-        else if (k == "hot_map") f.hot_map_path = resolve(v);
-        else if (k == "cold_verify") { require(v=="fnv" || v=="xxh64", "invalid cold_verify mode"); f.cold_fast=v=="xxh64"; }
-        else if (k == "cold_store") f.cold_store_path = resolve(v);
-        else if (k == "cold_readers") {
-            size_t pos=0; f.cold_readers=std::stoi(v,&pos);
-            require(pos==v.size() && f.cold_readers>=0 && f.cold_readers<=8,"cold_readers requires0..8");
+    if (is_gguf) {
+        const tqllm::GgufFile g = tqllm::gguf_open_shard(manifest);
+        const uint64_t count = uint64_t(g.num("split.count", 1));
+        if (count <= 1) {
+            f.ggufs.push_back(manifest);
+        } else {
+            static const std::regex shard_re(R"((.*)-(\d+)-of-(\d+)\.gguf$)");
+            std::smatch m;
+            require(std::regex_match(manifest, m, shard_re) && std::stoull(m[3].str()) == count,
+                    "split GGUF " + manifest + ": expected a name ending -NNNNN-of-" + std::to_string(count) + ".gguf");
+            const int width = int(m[2].length());
+            for (uint64_t i = 0; i < count; ++i) {
+                char num[32];
+                std::snprintf(num, sizeof num, "%0*llu", width, static_cast<unsigned long long>(i + 1));
+                f.ggufs.push_back(m[1].str() + "-" + num + "-of-" + m[3].str() + ".gguf");
+            }
         }
-        else if(k=="cold_prefetch_k") {
-            size_t pos=0;f.cold_prefetch_k=std::stoi(v,&pos);
-            require(pos==v.size() && f.cold_prefetch_k>=0 && f.cold_prefetch_k<=8,"cold_prefetch_k requires0..8");
+        if (!options.draft_model.empty()) f.mtp = options.draft_model;
+        slots_given = true; f.slots_auto = true; f.slots = kAutoStartSlots;
+    } else {
+        std::ifstream in(manifest); require(bool(in), "cannot open Flash-Next manifest " + manifest);
+        const auto dir = std::filesystem::path(manifest).parent_path();
+        auto resolve = [&](const std::string & v) { return std::filesystem::path(v).is_absolute() ? v : (dir / v).string(); };
+        for (std::string line; std::getline(in, line);) {
+            if (line.empty() || line[0] == '#') continue;
+            const auto eq = line.find('='); require(eq != std::string::npos, "manifest line without '=': " + line);
+            const auto k = line.substr(0, eq), v = line.substr(eq + 1);
+            if (k == "gguf") f.ggufs.push_back(resolve(v)); else if (k == "mtp") f.mtp = resolve(v);
+            else if (k == "dflash") f.dflash = resolve(v);
+            else if (k == "hot_map") f.hot_map_path = resolve(v);
+            else if (k == "cold_verify") { require(v=="fnv" || v=="xxh64", "invalid cold_verify mode"); f.cold_fast=v=="xxh64"; }
+            else if (k == "cold_store") f.cold_store_path = resolve(v);
+            else if (k == "cold_readers") {
+                size_t pos=0; f.cold_readers=std::stoi(v,&pos);
+                require(pos==v.size() && f.cold_readers>=0 && f.cold_readers<=8,"cold_readers requires0..8");
+            }
+            else if(k=="cold_prefetch_k") {
+                size_t pos=0;f.cold_prefetch_k=std::stoi(v,&pos);
+                require(pos==v.size() && f.cold_prefetch_k>=0 && f.cold_prefetch_k<=8,"cold_prefetch_k requires0..8");
+            }
+            else if(k=="cold_streaming") {
+                require(v=="0" || v=="1","cold_streaming requires0 or1");f.cold_streaming=v=="1";
+            }
+            else if(k=="cold_overlap") {
+                size_t pos=0;f.cold_overlap=std::stoi(v,&pos);
+                require(pos==v.size() && f.cold_overlap>=0 && f.cold_overlap<=2,"cold_overlap requires0..2");
+            }
+            else if(k=="cold_mmap") {
+                require(v=="0" || v=="1","cold_mmap requires0 or1");f.cold_mmap=v=="1";
+            }
+            else if(k=="cold_reclaim_hot") {
+                require(v=="0" || v=="1","cold_reclaim_hot requires0 or1");f.cold_reclaim_hot=v=="1";
+            }
+            else if (k == "cold_host_mb") {
+                size_t pos=0;const int mb=std::stoi(v,&pos);
+                require(pos==v.size() && mb>=0 && mb<=65536,"cold_host_mb requires0..65536");
+                f.cold_host.set_capacity(size_t(mb)<<20);
+            }
+            else if (k == "hot_slots") {
+                size_t pos = 0; f.hot_slots = std::stoi(v, &pos);
+                require(pos == v.size() && f.hot_slots >= 1 && f.hot_slots <= 512, "hot_slots requires1..512");
+            }
+            else if (k == "cold_slots") f.cold_slots = std::stoi(v);
+            else if (k == "experts") f.experts = resolve(v); else if (k == "draft_vocab") f.draft_vocab = resolve(v);
+            else if (k == "layer_slots") f.layer_slots = v;
+            else if (k == "slots") { slots_given = true; f.slots_auto = v == "auto"; f.slots = f.slots_auto ? kAutoStartSlots : std::stoi(v); } else if (k == "budget_gb") f.budget_gb = std::stod(v);
+            else if (k == "drafts") f.drafts = std::stoi(v); else if (k == "chunk") f.chunk = std::stoi(v);
+            else if (k == "gsq_rco") f.gsq_rco = v != "0";
+            else throw std::runtime_error("unknown Flash-Next manifest key " + k);
         }
-        else if(k=="cold_streaming") {
-            require(v=="0" || v=="1","cold_streaming requires0 or1");f.cold_streaming=v=="1";
-        }
-        else if(k=="cold_overlap") {
-            size_t pos=0;f.cold_overlap=std::stoi(v,&pos);
-            require(pos==v.size() && f.cold_overlap>=0 && f.cold_overlap<=2,"cold_overlap requires0..2");
-        }
-        else if(k=="cold_mmap") {
-            require(v=="0" || v=="1","cold_mmap requires0 or1");f.cold_mmap=v=="1";
-        }
-        else if(k=="cold_reclaim_hot") {
-            require(v=="0" || v=="1","cold_reclaim_hot requires0 or1");f.cold_reclaim_hot=v=="1";
-        }
-        else if (k == "cold_host_mb") {
-            size_t pos=0;const int mb=std::stoi(v,&pos);
-            require(pos==v.size() && mb>=0 && mb<=65536,"cold_host_mb requires0..65536");
-            f.cold_host.set_capacity(size_t(mb)<<20);
-        }
-        else if (k == "hot_slots") {
-            size_t pos = 0; f.hot_slots = std::stoi(v, &pos);
-            require(pos == v.size() && f.hot_slots >= 1 && f.hot_slots <= 512, "hot_slots requires1..512");
-        }
-        else if (k == "cold_slots") f.cold_slots = std::stoi(v);
-        else if (k == "experts") f.experts = resolve(v); else if (k == "draft_vocab") f.draft_vocab = resolve(v);
-        else if (k == "layer_slots") f.layer_slots = v;
-        else if (k == "slots") { slots_given = true; f.slots_auto = v == "auto"; f.slots = f.slots_auto ? kAutoStartSlots : std::stoi(v); } else if (k == "budget_gb") f.budget_gb = std::stod(v);
-        else if (k == "drafts") f.drafts = std::stoi(v); else if (k == "chunk") f.chunk = std::stoi(v);
-        else if (k == "gsq_rco") f.gsq_rco = v != "0";
-        else throw std::runtime_error("unknown Flash-Next manifest key " + k);
     }
+    if (!options.draft_vocab.empty()) f.draft_vocab = options.draft_vocab;
     require(f.cold_store_path.empty() || !f.hot_map_path.empty(), "cold_store requires hot_map");
     require(!f.hot_slots || !f.hot_map_path.empty(), "hot_slots requires hot_map");
     require(!f.cold_streaming || (f.cold_mmap && f.cold_readers>=2),"cold_streaming requires cold_mmap and at least2 cold_readers");
@@ -109,7 +136,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     require(!f.cold_mmap || !f.cold_store_path.empty(),"cold_mmap requires a persistent cold store");
     require(!f.cold_reclaim_hot || !f.cold_store_path.empty(),"cold_reclaim_hot requires a persistent cold store");
     require(!f.cold_readers || !f.cold_store_path.empty(),"cold_readers requires a persistent cold store");
-    require(!f.ggufs.empty() && !f.mtp.empty(), "manifest needs gguf and mtp lines");
+    require(!f.ggufs.empty() && (is_gguf || !f.mtp.empty()), "manifest needs gguf and mtp lines");
     if (!slots_given) { f.slots_auto = true; f.slots = kAutoStartSlots; }  // sized from the device at start-up
     f.chunk = prefill_chunk(options.tune.chunk, f.chunk);  // --prefill-chunk (16384) over the manifest, also when it has none
     if (!f.draft_vocab.empty()) setenv("TQFN_DRAFT_VOCAB", f.draft_vocab.c_str(), 1);
@@ -136,7 +163,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     f.arena_decode = std::getenv("TQFN_ARENA_MB") ? f.arena.size : std::min(f.arena.size, size_t(std::max(256,
                      slots_.size() > 1 ? kArenaRowMb * std::min(kArenaRowsMax, int(slots_.size()) * (f.drafts + 1)) + 128 : 0)) << 20);
     f.arg_store = {"tqserve", "-"}; for (const auto & g : f.ggufs) f.arg_store.push_back(g);
-    f.arg_store.push_back("--mtp"); f.arg_store.push_back(f.mtp); if (f.gsq_rco) f.arg_store.push_back("--gsq-rco");
+    if (!f.mtp.empty()) { f.arg_store.push_back("--mtp"); f.arg_store.push_back(f.mtp); }
+    if (f.gsq_rco) f.arg_store.push_back("--gsq-rco");
     for (auto & a : f.arg_store) f.argv.push_back(a.data());
     f.fixtures = std::make_unique<Fixtures>();
     f.cp = std::make_unique<Checkpoint>(int(f.argv.size()), f.argv.data()); f.cp->resident = true; f.cp->reclaim_expert_pages=f.cold_reclaim_hot; f.cp->run = options;
@@ -154,7 +182,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         for (int l = 0; l < c.layers; ++l)
             for (const auto & p : checkpoint.expert_payload(l, 0)) cost[size_t(l)] += uint64_t(p.bytes.size) * uint64_t(c.experts);
         std::error_code ec;
-        const uint64_t fixed = uint64_t(std::filesystem::file_size(f.mtp, ec)) + (uint64_t(std::max(0L, run.tune.arena_mb) + 3072) << 20);
+        const uint64_t fixed = (f.mtp.empty() ? 0 : uint64_t(std::filesystem::file_size(f.mtp, ec))) + (uint64_t(std::max(0L, run.tune.arena_mb) + 3072) << 20);
         // a discrete card's rank pins its layers' experts in RAM when they fit (build_pack_in_memory: 60 % of the RAM its box
         // gives each rank), else reads them from the GGUF per miss (2x 3090, .77 with 31 GB pinning nothing for 24 layers:
         // 28-53 tok/s vs 85-114 on one card): its layers are capped at what it can pin, less one layer for the rounding
@@ -173,7 +201,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               const bool head = nslots > 1 || run.split->rank() == run.split->world() - 1;
               const uint64_t head_bytes = head && int(context) > 4096 ? uint64_t(context) * uint64_t(c.hidden) * (uint64_t(c.hc) + 1) * 4 : 0;
               std::error_code mec;
-              const uint64_t fixed_host = tqllm::flashnext::kSplitHostFixed + uint64_t(std::filesystem::file_size(f.mtp, mec));
+              const uint64_t fixed_host = tqllm::flashnext::kSplitHostFixed + (f.mtp.empty() ? 0 : uint64_t(std::filesystem::file_size(f.mtp, mec)));
               const double kvp = pack ? double(kv_tail) / double(pack) : 0.0;
               const uint64_t most = tqllm::flashnext::split_ram_cap(avail, ram, tqllm::flashnext::kSplitHostReserve, head_bytes, kvp, fixed_host);
               const uint64_t cheapest = *std::min_element(cost.begin(), cost.end());
@@ -206,7 +234,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         const uint64_t rows_host = uint64_t(context) * uint64_t(c.hidden) * (nslots > 1 ? uint64_t(c.hc) + 1 : 1) * 4;
         std::error_code mec;
         pack_beside = double(rows_host + attn * tail * 2 * uint64_t(checkpoint.attention_kvheads) * uint64_t(checkpoint.attention_dim) * 2 +
-                             uint64_t(std::filesystem::file_size(f.mtp, mec)) + tqllm::flashnext::kHostTierReserve);
+                             (f.mtp.empty() ? 0 : uint64_t(std::filesystem::file_size(f.mtp, mec))) + tqllm::flashnext::kHostTierReserve);
     }
     const bool pack_in_memory = build_pack_in_memory(!f.experts.empty(), integrated != 0, !f.hot_map_path.empty(), pack_bytes * 1.02, host_ram,
                                                      pack_avail, pack_beside);
@@ -233,7 +261,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         const uint64_t rows_host = uint64_t(context) * uint64_t(c.hidden) * (nslots > 1 || run.split ? uint64_t(c.hc) + 1 : 1) * 4;
         const uint64_t prompt_host = rows_host + attn * tail * 2 * uint64_t(checkpoint.attention_kvheads) * uint64_t(checkpoint.attention_dim) * 2;
         const uint64_t ring = 2 * uint64_t(c.experts) * block;  // the prefill stream ring: a whole layer per half (layer-outer)
-        std::error_code mec; const uint64_t mtp_pack = uint64_t(std::filesystem::file_size(f.mtp, mec));  // pinned below
+        std::error_code mec; const uint64_t mtp_pack = f.mtp.empty() ? 0 : uint64_t(std::filesystem::file_size(f.mtp, mec));  // pinned below
         uint64_t mean = 0; int owned = 0; for (size_t b : layer_bytes) if (b) { mean += b; ++owned; }
         mean = owned ? mean / uint64_t(owned) : 0;
         // the blocks the RAM holds at the mean expert size (each size class gets its share of the bytes)
@@ -286,7 +314,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                                                run.small_card, f.tier != nullptr);
         f.drafts = plan.drafts;
         if (plan.adaptive) {
-            run.draft_tau = tqllm::flashnext::kDraftTau;
+            run.draft_tau = c.experts <= 256 ? 0.88f : tqllm::flashnext::kDraftTau;
             run.predict_n = 6;
         }
     }
@@ -500,23 +528,27 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
             std::fprintf(stderr, "tqllm: per-layer token embedding cached: %.1f GB in %.0f s\n", n / 1e9,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
-    // MTP experts prepacked in pinned memory
+    // MTP experts prepacked in pinned memory (when the checkpoint carries or loads an MTP block)
     // all experts resident (GB10): the MTP block's experts too, so its prefill catch-up can run whole chunks
     const int mtp_slots = std::getenv("TQFN_MTP_SLOTS") ? std::atoi(std::getenv("TQFN_MTP_SLOTS")) : run.small_card ? 64 : (f.slots >= c.experts ? c.experts : 256);
-    f.mtp_cache = std::make_unique<MixedExpertCache>(c.layers + 1, c.experts, c.hidden, c.expert_ff, mtp_slots, size_t(mtp_slots) * (6u << 20) + (64u << 20),
-                    [&checkpoint](int layer, int expert) { return checkpoint.expert_payload(layer, expert); }, nullptr);
-    const auto first = repack_expert(checkpoint, c.layers, 0, run.tile_experts); for (const auto & p : first) f.mtp_block += p.size();
-    ck(cudaMallocHost(reinterpret_cast<void **>(&f.mtp_packed), f.mtp_block * size_t(c.experts)));
-    { std::vector<std::thread> pool; std::atomic<int> next{0};
-      for (int t = 0; t < 16; ++t) pool.emplace_back([&] {
-          for (int e; (e = next++) < c.experts;) {
-              const auto parts = repack_expert(checkpoint, c.layers, e, run.tile_experts); size_t off = 0;
-              for (const auto & p : parts) { std::memcpy(f.mtp_packed + size_t(e) * f.mtp_block + off, p.data(), p.size()); off += p.size(); }
-          }
-      });
-      for (auto & t : pool) t.join(); }
-    char * mp = f.mtp_packed; const size_t mb = f.mtp_block; const int L = c.layers;
-    f.mtp_cache->set_prepacked([mp, mb, L](int layer, int id) -> const char * { return layer == L ? mp + size_t(id) * mb : nullptr; }, true);
+    if (checkpoint.has_mtp) {
+        f.mtp_cache = std::make_unique<MixedExpertCache>(c.layers + 1, c.experts, c.hidden, c.expert_ff, mtp_slots, size_t(mtp_slots) * (6u << 20) + (64u << 20),
+                        [&checkpoint](int layer, int expert) { return checkpoint.expert_payload(layer, expert); }, nullptr);
+        const auto first = repack_expert(checkpoint, c.layers, 0, run.tile_experts); for (const auto & p : first) f.mtp_block += p.size();
+        ck(cudaMallocHost(reinterpret_cast<void **>(&f.mtp_packed), f.mtp_block * size_t(c.experts)));
+        { std::vector<std::thread> pool; std::atomic<int> next{0};
+          for (int t = 0; t < 16; ++t) pool.emplace_back([&] {
+              for (int e; (e = next++) < c.experts;) {
+                  const auto parts = repack_expert(checkpoint, c.layers, e, run.tile_experts); size_t off = 0;
+                  for (const auto & p : parts) { std::memcpy(f.mtp_packed + size_t(e) * f.mtp_block + off, p.data(), p.size()); off += p.size(); }
+              }
+          });
+          for (auto & t : pool) t.join(); }
+        char * mp = f.mtp_packed; const size_t mb = f.mtp_block; const int L = c.layers;
+        f.mtp_cache->set_prepacked([mp, mb, L](int layer, int id) -> const char * { return layer == L ? mp + size_t(id) * mb : nullptr; }, true);
+    } else if (f.dflash.empty()) {
+        f.drafts = 0;
+    }
     if (!options.ablate.empty()) tqllm::flashnext::ablation().load(options.ablate, c.hidden, c.layers);  // --ablate FILE (fn_ablate.hpp): before any capture
     std::fprintf(stderr, "tqllm: Flash-Next ready: %d layers, %d experts, %d slots/layer, context %u, %d drafts\n",
                  c.layers, c.experts, f.slots, context, f.drafts);
@@ -581,7 +613,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
       run.tune.stage = stage_full;  // requests stage their full groups (sized again under the request's borrow)
       (void) checkpoint.head_argmax_rows(rows->p, 1); rows.reset();  // the full LM head loads here, not at the first prompt's first token (1.9 s)
       warm.mtp_experts = f.mtp_cache.get();  // the MTP layer too: its bank and weights, so the first request does not build them
-      (void) warm.mtp_batch(std::vector<int>(ids.begin(), ids.begin() + std::min<size_t>(8, ids.size())), warm.res_keep->p); ck(cudaDeviceSynchronize());
+      if (f.mtp_cache) { (void) warm.mtp_batch(std::vector<int>(ids.begin(), ids.begin() + std::min<size_t>(8, ids.size())), warm.res_keep->p); ck(cudaDeviceSynchronize()); }
       // the indexer's query projection runs only past the QSA budget (2048 positions), which no warm-up step reaches: upload
       // it now, not inside the first long prompt (GB10: 13 x 2.6 MB from the mapped file, 0.3 s of a 3.4K prompt)
       for (int l = 0; l <= c.layers; ++l)
@@ -594,7 +626,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
       }
       // the first long prompt would otherwise grow the staging buffers mid-request (a whole MTP bank in the catch-up, a
       // whole trunk bank in the refill): size them now, the steady state every later request already has
-      f.mtp_cache->reserve_staging(mtp_slots); f.cache->reserve_staging();
+      if (f.mtp_cache) f.mtp_cache->reserve_staging(mtp_slots); f.cache->reserve_staging();
       // several sequences: what one sequence really holds at the full slot context, measured with a one-token probe (trunk
       // and MTP). The estimate below counts the attention state only; at 16K per slot a request start took ~990 MB against
       // 610 kept, so np 4 ran out of memory in the third request (11-01, plans/multi-user-c8-20261031.md)
@@ -608,7 +640,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               if (probe.miss_stream) f.cache->set_miss_stream(probe.miss_stream);
               probe.mtp_experts = f.mtp_cache.get();
               auto pr = probe.step(std::vector<int>{1000}); ck(cudaDeviceSynchronize());
-              (void) probe.mtp_batch(std::vector<int>{1000}, probe.res_keep->p); ck(cudaDeviceSynchronize());
+              if (f.mtp_cache) { (void) probe.mtp_batch(std::vector<int>{1000}, probe.res_keep->p); ck(cudaDeviceSynchronize()); }
               const size_t after = tqllm::device_free_bytes();
               measured_state = before > after ? before - after : 0;
               if (tqllm::debug_on("seqmem")) std::fprintf(stderr, "SEQMEM probe end: %zu MiB\n", measured_state >> 20);
@@ -783,6 +815,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               else std::fprintf(stderr, "tqllm: prompt cache on (default; --prompt-cache off turns it off)\n");
           }
       }
+      { size_t fr_a = 0, tot_a = 0; ck(cudaMemGetInfo(&fr_a, &tot_a));
+        if (slots_.size() == 1 && !run.small_card && !std::getenv("TQFN_ARENA_MB") && fr_a >= (size_t(3) << 30))
+            f.arena_decode = std::max(f.arena_decode, std::min(f.arena_prefill, size_t(512) << 20)); }
       if (f.arena.size != f.arena_decode) {  // start the first request as every later one: decode-sized arena, more room to borrow
           ck(cudaFree(f.arena.base)); ck(cudaMalloc(&f.arena.base, f.arena_decode)); f.arena.size = f.arena_decode; f.arena.used = 0; }
       size_t fr = 0, tot = 0; ck(cudaMemGetInfo(&fr, &tot));

@@ -1,6 +1,7 @@
 #pragma once
 #include <mlx/mlx.h>
 #include <any>
+#include <array>
 #include <functional>
 #include <memory>
 #include <string>
@@ -15,9 +16,17 @@ public:
     // Draft context of m committed tokens: their taps [m, 4, D] (BF16): the states entering applications 5, 23, 41 and
     // the final-norm output, at positions pos0 .. pos0 + m - 1.
     virtual void commit(const mlx::core::array& taps, int pos0) = 0;
+    virtual int window() const { return 0; }
+    virtual void skip(int /*n*/) {}
     // `steps` (1..7) draft tokens after the anchor at `position`: anchor_x0 is the anchor's normalised embedding
     // [1, D] and anchor the token itself ([1] uint32, may be lazy). Returns [steps] uint32, not evaluated.
     virtual mlx::core::array propose(const mlx::core::array& anchor_x0, const mlx::core::array& anchor, int position, int steps) = 0;
+    // Best-first draft tree on GPU (optional): {tokens [nodes], parents [nodes], depths [nodes], anc_mask [nodes],
+    // conv_p [nodes, 3]} with row 0 = anchor.
+    virtual bool supports_tree() const { return false; }
+    virtual std::array<mlx::core::array, 5> propose_tree(const mlx::core::array&, const mlx::core::array&, int, int, int = 3, float = 1.5f) {
+        throw std::logic_error("drafter does not support tree proposals");
+    }
     // Arrays a lazily built step must evaluate with its outputs (the draft context caches).
     virtual std::vector<mlx::core::array> state() const = 0;
     virtual void reset() = 0;
@@ -55,15 +64,22 @@ private:
 class Inkling2MlxDFlash2 final : public Inkling2MlxDrafter {
 public:
     using Head = Inkling2MlxDraft::Head;
+    using Top16Head = std::function<std::pair<mlx::core::array, mlx::core::array>(const mlx::core::array&, int)>;
     // ids [n] uint32 -> the target's normalised input rows [n, D] (embedding + embed_norm, as the target's first visit)
     using Embed = std::function<mlx::core::array(const mlx::core::array&)>;
     // folder: config.json (DFlash2DraftModel) + model.safetensors; vocab: rows of the head that are real tokens.
     // bf16_projections: the projections as stored (tests against the reference); else 8-bit (served).
-    Inkling2MlxDFlash2(const std::string& folder, int context, int vocab, Head head, Embed embed, bool bf16_projections = false);
+    Inkling2MlxDFlash2(const std::string& folder, int context, int vocab, Head head, Embed embed,
+                       bool bf16_projections = false, Top16Head top16_head = nullptr);
     ~Inkling2MlxDFlash2() override;
     static bool is_drafter_folder(const std::string& path);
     void commit(const mlx::core::array& taps, int pos0) override;
+    int window() const override;
+    void skip(int n) override;
     mlx::core::array propose(const mlx::core::array& anchor_x0, const mlx::core::array& anchor, int position, int steps) override;
+    bool supports_tree() const override { return true; }
+    std::array<mlx::core::array, 5> propose_tree(const mlx::core::array& anchor_x0, const mlx::core::array& anchor, int position,
+                                                 int nodes, int children = 3, float tau = 1.5f) override;
     std::vector<mlx::core::array> state() const override;
     void reset() override;
     std::any keep() const override;

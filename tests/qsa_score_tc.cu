@@ -79,7 +79,7 @@ static void run(int blocks, int tokens, int first, int ratio, uint32_t seed, int
 
 int main() {
     int dev = 0, major = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    if (major < 8) { std::printf("qsa score tc: skipped (sm < 80)\n"); return 77; }
+    if (major < 7) { std::printf("qsa score tc: skipped (sm < 70)\n"); return 77; }
     int diff = 0, queries = 0; double worst = 0;
     run(1037, 48, 0, 4, 1, diff, queries, worst);          // ragged tiles, first blocks incomplete
     run(8192, 64, 32700, 4, 2, diff, queries, worst);      // a 32K-position prefill block

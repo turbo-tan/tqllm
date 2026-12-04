@@ -14,10 +14,14 @@ with an OpenAI-compatible HTTP server.
 
 [Quick start](docs/guides/quickstart.md) | [Documentation](docs/README.md) | [Benchmarks](docs/BENCHMARKS.md) | [Credits](docs/CREDITS.md)
 
-**New in [1.9.5](https://github.com/turbo-tan/tqllm/releases/tag/v1.9.5)** ([all changes](CHANGELOG.md)):
+**New in [2.0.0](https://github.com/turbo-tan/tqllm/releases/tag/v2.0.0)** ([all changes](CHANGELOG.md)):
 
 ![tqLLM 1.8.1](https://tqllm.com/assets/tqllm-1.8.1.png)
 
+- **2.0.0:** Qwen4-35B-A3B across CUDA, Mac (to 256K context), and V100 (`TQ_XS` / `TQT` / `UD-IQ4_XS`, MTP +40K vocab);
+  Tesla V100 (`sm_70`) with native Volta HMMA/WMMA kernels (no emulation); MoE experts spill to system RAM by default;
+  tqSense readouts and 2x faster embeddings on GB10; Inkling-2-Mini on a Mac 109.1 tok/s quality-gated, 119.8 tok/s
+  opt-in 4-bit (M5 Pro).
 - **1.9.5:** dense 27B models across two GPUs on native Windows (`--split layer`, no NCCL needed,
   [guide](docs/guides/windows.md#two-gpus)); Inkling-2-Mini on a Mac 8 % faster with the DFlash2 drafter (M5 Pro 83.5 -> 90.3 tok/s).
 - **1.9.4:** Flash-Next on two GPUs (`--split layer`) with several users at once no longer fails with "the ranks diverged".
@@ -180,6 +184,9 @@ single address and sends each request to the box that will answer first (and a c
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing and contribution
 requirements, and [the architecture guide](docs/ARCHITECTURE.md) for the source map.
+Kernel code has a build budget ([AGENTS.md](AGENTS.md) rule 12, `tools/build_budget.txt`): no object may take more
+than the per-object limit to compile, and every GPU arch builds within 5 % of the fastest one; `tools/lint.sh` checks it
+(`tools/check_build_budget.py`), and a file over budget is split, never allowlisted.
 
 Built on work from Qwen, ggml/llama.cpp, Google Research, z-lab, Tom Turney,
 spiritbuun, turboderp ([ExLlamaV3](https://github.com/turboderp-org/exllamav3): the trellis format and kernels behind

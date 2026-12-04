@@ -6,6 +6,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "kv_records.hpp"  // KV cache records and codecs (src/formats/kv)
 
 namespace tqllm_cuda {
 
@@ -30,48 +31,6 @@ struct Turbo4K256 {
     uint32_t w[32];
 };
 static_assert(sizeof(Turbo4K256) == 132);
-// llama.cpp-tq3 TQ3_0 for a 256-dim KV row: 8 blocks of 32 values, each rotated (TQ3_0 signs, 32-point WHT / sqrt(32))
-// and quantised to the 8 TQ3_0 levels with the block's fp16 RMS. Block b's 32 codes: w[3b .. 3b + 2], code i
-// at bits 3i (96-bit little endian), i.e. 12-bit groups of 4 codes.
-struct Tq3KV256 {
-    __half rms[8];
-    uint32_t w[24];
-};
-static_assert(sizeof(Tq3KV256) == 112);
-
-// 2-bit V cache record for a 256-dim row: eight fp16 RMS values and 32 two-bit codes per 32-value block.
-struct Tq2V256 {
-    __half rms[8];
-    uint32_t w[16];
-};
-static_assert(sizeof(Tq2V256) == 80);
-
-// Rotated 8-bit / 4-bit KV rows (same TQ3_0 rotation per 32 values): fp16 scale d per block, value = q * d (q8) or
-// (q - 8) * d (q4, value i in nibble i % 2 of byte i / 2, low nibble first).
-struct Q8KV256 {
-    __half d[8];
-    int8_t q[256];
-};
-static_assert(sizeof(Q8KV256) == 272);
-struct Q4KV256 {
-    __half d[8];
-    uint8_t q[128];
-};
-static_assert(sizeof(Q4KV256) == 144);
-// Trellis-coded 2-bit V row (TCQ; idea from spiritbuun/buun-llama-cpp, own implementation): two 128-value groups of 9 words. Group bits 0..261:
-// 6 initial-state bits, then 128 two-bit symbols; value t = codebook[bits 2t .. 2t + 7] * norm in the group's 128-point
-// WHT basis. Bits 272..287 (high half of word 8): fp16 norm.
-struct Tcq2V256 {
-    uint32_t w[18];
-};
-static_assert(sizeof(Tcq2V256) == 72);
-// Trellis-coded 3-bit K row: two 128-value groups of 13 words; group bits 0..389: 6 initial-state bits, then 128 three-bit symbols;
-// value t = codebook[bits 3t .. 3t + 8] * norm in the group's 128-point WHT basis; bits 400..415 (high half of word 12): fp16 norm.
-struct Tcq3K256 {
-    uint32_t w[26];
-};
-static_assert(sizeof(Tcq3K256) == 104);
-
 // RMSNorm over `rows` vectors of length n: y = bf16(x * rsqrt(mean(x^2) + eps) * w), FP32 math. Qwen3.5's
 // zero-centred norm is this with w = 1 + weight, baked in at load (GGUF files already store 1 + weight).
 // Row r reads x + r*x_stride and writes y + r*y_stride (used to peel q out of the interleaved [q | gate] layout).
@@ -183,25 +142,6 @@ void attention_tq3k_tq2v(const __nv_bfloat16 * q, const Tq3KV256 * kc, const Tq2
                          cudaStream_t);
 void cache_write_multi_tq3k_tq2v(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Tq3KV256 * kc,
                                  Tq2V256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t);
-// Split cache: K and V codecs chosen independently (same attention kernel, codec policies per side; head_dim 256).
-// Tq3: TQ3_0 record (Tq3KV256). Tq2s: scalar 2-bit V record (Tq2V256), V only. Q8 / Q4: rotated Q8KV256 / Q4KV256.
-enum class KvCodec : int { Tq3 = 0, Tq2s = 1, Q8 = 2, Q4 = 3, Tcq2 = 4, Tcq3 = 5 };  // Tcq2: Tcq2V256, V only; Tcq3: Tcq3K256, K only
-// TqCache stand-in for the compacted prefix of a sequence: the main kernels read cache positions from *start (a multiple
-// of 32) and one extra partial covers the stand-in rows. Partial scratch needs one more split than without it.
-struct KvStandIn256 {  // one stand-in row of one KV head: int8 values with an fp16 scale per 32 (272 B)
-    __half s[8];
-    int8_t q[256];
-};
-struct KvCompactSeg {
-    const int * start = nullptr;          // device
-    const KvStandIn256 * k = nullptr;     // [rows][kvheads], original basis
-    const KvStandIn256 * v = nullptr;     // [rows][kvheads], TQ3 rotated basis
-    const float * bias = nullptr;         // [rows][kvheads], log weights
-    const int * n = nullptr;              // device: rows in use
-    float * split_buf = nullptr;          // optional: row-split partials, split_cap x (256 + 2) floats; null: no row splits
-    int split_cap = 0;                    // query-head rows x splits the buffer holds
-};
-size_t kv_compact_split_floats(int nver, int heads);  // split_buf size for verify blocks of up to nver columns
 // TqCache compaction (src/formats/kv/kv_compact.cu). q_ring_write: the n query rows at positions *dpos0.. into a ring of
 // ring_rows rows of `width` values. kv_compact_block: an old block of nb tq3 rows (hk / hv, any device-visible memory)
 // -> m stand-in rows at row0 of ck / cv / cb, fitted to r_used ring queries; scratch of kv_compact_scratch_bytes.
@@ -256,6 +196,17 @@ void attention_mq256_q8_turbo3v(const __nv_bfloat16 * q, const int8_t * kc, cons
 // sequence): every query sees every key. The causal kernel (attention_mq256_prefill) is the same code, CAUSAL = true.
 void attention_mq256_prefill_bidir(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
                                    __nv_bfloat16 * y, const int * dseq0, int nq, int h, int kh, float scale, cudaStream_t);
+// Varlen packed bidirectional attention over multiple independent segments in one launch; vc row stride is v_stride
+// BF16 elements (allows reading V directly from the fused QKV projection without a 2D copy; must be a multiple of 8).
+struct BidirAttnTile {
+    int seg_start;
+    int seg_len;
+    int r0;
+};
+constexpr int kBidirAttnTileRows = 64;
+void attention_mq256_prefill_bidir_varlen(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
+                                          int v_stride, __nv_bfloat16 * y, const BidirAttnTile * tiles, int ntiles,
+                                          int h, int kh, float scale, cudaStream_t);
 // o[i] *= sigmoid(gate) for n tokens: o [n][heads*dim] contiguous, qg of token i at qg0 + i * ts.
 void sigmoid_gate_multi(__nv_bfloat16 * o, const __nv_bfloat16 * qg0, int ts, int n, int heads, int dim, cudaStream_t);
 // act[i][f] = silu(gu[i][f]) * gu[i][F + f] for n tokens, gu rows 2F apart, act [n][F].
@@ -273,8 +224,10 @@ void embed_multi_iq3s(const void * w, const uint32_t * dtok, int n, __nv_bfloat1
 // Per-head gated RMSNorm: y = bf16(w * bf16(x * rsqrt(mean(x^2)+eps)) * silu(z)), w FP32. [heads][dim].
 void gated_rms(const __nv_bfloat16 * x, const __nv_bfloat16 * z, const float * w, __nv_bfloat16 * y, int heads, int dim,
                float eps, cudaStream_t);
-// Same over n tokens: x, y [n][heads * dim] contiguous; z of token i at z0 + i * z_stride.
+// Same over n tokens: x, y [n][heads * dim] contiguous; z of token i at z0 + i * z_stride. w_alt: used instead of w when
+// the device float *sel is nonzero (a tqSense mode's own norm, selected by its adapter scale when the kernel runs)
 void gated_rms_multi(const __nv_bfloat16 * x, const __nv_bfloat16 * z0, int z_stride, int n, const float * w,
-                     __nv_bfloat16 * y, int heads, int dim, float eps, cudaStream_t);
+                     __nv_bfloat16 * y, int heads, int dim, float eps, cudaStream_t, const float * w_alt = nullptr,
+                     const float * sel = nullptr);
 
 } // namespace tqllm_cuda

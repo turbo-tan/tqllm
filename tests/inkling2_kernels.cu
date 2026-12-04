@@ -5,6 +5,7 @@
 // Prompt-chunk kernels: grouped expert GEMM (tensor cores) vs the CPU reference, parallel convolutions vs the per-step ones;
 // the spec-decode conv rollback vs running only the kept tokens; the exact greedy LM head; one depth-attention scratch for every n.
 #include "inkling2_dflash2.cuh"
+#include "device_caps.hpp"
 #include "inkling2_grouped.cuh"
 #include "inkling2_kernels.cuh"
 
@@ -1518,6 +1519,7 @@ void test_wide(int fmt) {
 }
 
 int main() {
+    tqllm::skip_test_without_mma("inkling2-kernels");
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
     test_gemv();

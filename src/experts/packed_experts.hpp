@@ -81,7 +81,7 @@ inline std::array<const WeightFormat *, 3> expert_device_formats(const std::arra
             keep_bytes.emplace_back(static_cast<const char *>(data), static_cast<const char *>(data) + bytes);
             return keep_bytes.back().data();
         };
-        f[p] = weight_format(payload[p].type)
+        f[p] = expert_weight_format(payload[p].type)
                    ->load(std::vector<char>(payload[p].bytes.data, payload[p].bytes.data + payload[p].bytes.size), rows, cols, keep, nullptr)
                    .fmt;
     }
@@ -130,7 +130,7 @@ inline std::array<std::vector<char>, 6> repack_expert(const std::array<ExpertPay
             where.push_back(pieces.back().data());
             return pieces.back().data();
         };
-        const auto m = weight_format(payload[p].type)
+        const auto m = expert_weight_format(payload[p].type)
                            ->load(std::vector<char>(payload[p].bytes.data, payload[p].bytes.data + payload[p].bytes.size), rows, cols,
                                   keep, nullptr);
         for (size_t k = 0; k < pieces.size(); ++k) {

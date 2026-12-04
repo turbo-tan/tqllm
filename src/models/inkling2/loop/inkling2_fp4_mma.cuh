@@ -1,6 +1,7 @@
 #pragma once
 // Minimal Blackwell FP4 MMA primitives for the Inkling expert kernel. Same tile layout and PTX as the vendored
 // ggml_mmq/mma.cuh, without its ggml host dependencies (inkling2-check links only CUDA / cuBLAS).
+#include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -34,9 +35,7 @@ template <typename T>
 static __device__ __forceinline__ void load_ldmatrix(tile<16, 8, T> & t, const T * xs0, int stride) {
     int * xi = reinterpret_cast<int *>(t.x);
     const int * xs = reinterpret_cast<const int *>(xs0) + (threadIdx.x % 16) * stride + (threadIdx.x / 16) * 4;
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(xi[0]), "=r"(xi[1]), "=r"(xi[2]), "=r"(xi[3])
-                 : "l"(xs));
+    tqllm_dev::ldsm_r<4, false>(xi[0], xi[1], xi[2], xi[3], xs);
 }
 
 template <typename T>

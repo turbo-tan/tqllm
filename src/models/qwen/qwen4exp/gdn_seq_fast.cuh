@@ -436,17 +436,20 @@ static void fn_gdn_seq_fast(const float* qk,
              size_t(C * C) +
              size_t(2 * C)) * sizeof(float);
 
-        static bool configured = false;
-        if (!configured) {
-            cudaFuncSetAttribute(gdn_seq_fast_ns::cand_gdn_seq_fast<C, VS_FAST, DIM_FAST>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 int(smem));
-            configured = true;
+        static const bool fast_ok = [&] {
+            int dev = 0, max_smem = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+            if (int(smem) > max_smem) return false;
+            return cudaFuncSetAttribute(gdn_seq_fast_ns::cand_gdn_seq_fast<C, VS_FAST, DIM_FAST>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        int(smem)) == cudaSuccess;
+        }();
+        if (fast_ok) {
+            gdn_seq_fast_ns::cand_gdn_seq_fast<C, VS_FAST, DIM_FAST><<<dim3(vh, DIM_FAST / VS_FAST), 512, smem, s>>>(
+                qk, U, W, Mg, lg, state, next, out, kh, vh, n, chunks);
+            return;
         }
-
-        gdn_seq_fast_ns::cand_gdn_seq_fast<C, VS_FAST, DIM_FAST><<<dim3(vh, DIM_FAST / VS_FAST), 512, smem, s>>>(
-            qk, U, W, Mg, lg, state, next, out, kh, vh, n, chunks);
-        return;
     }
 
     constexpr int VS_GENERIC = 32;

@@ -1,6 +1,7 @@
 // Tree verification primitives: every node of a random tree must give exactly (bit for bit) what its root-to-node
 // path gives as a plain chain, for the Gated DeltaNet recurrence, the causal conv, RoPE and two-part attention (BF16 and
 // the compressed KV codecs).
+#include "attn_route.hpp"
 #include "qwen2_kernels.cuh"
 #include "qwen35_kernels.cuh"
 
@@ -524,6 +525,10 @@ size_t codec_bytes(KvCodec c) {
 // Split-cache two-part attention: node z == its path verified as a chain (rows moved like the commit's gather_path),
 // with 0 or c path tokens already committed; and close to the plain (non-tree) attention of that chain.
 void test_attention_codec(const char * name, KvCodec kcod, KvCodec vcod, int n, int pos, int ctx = 512) {
+    if (tqllm_dev::attn_volta() && (kcod != KvCodec::Tq3 || vcod != KvCodec::Tq3)) {  // below sm_80: tq3 K + V only
+        std::printf("codec %s: skipped (no Volta kernel for this KV format)\n", name);
+        return;
+    }
     const int heads = 24, kvh = 4, dim = 256, nsplit = 18;
     const size_t kr = kvh * codec_bytes(kcod), vr = kvh * codec_bytes(vcod), qw = size_t(heads) * dim;
     bool ok = true;
@@ -595,6 +600,10 @@ void test_attention_codec(const char * name, KvCodec kcod, KvCodec vcod, int n, 
 
 // Codec attention (attention_kv_split): a chain through the tree path == one-query causal decode, bit for bit
 void test_codec_chain_vs_causal(const char * name, KvCodec kcod, KvCodec vcod, int n, int pos) {
+    if (tqllm_dev::attn_volta() && (kcod != KvCodec::Tq3 || vcod != KvCodec::Tq3)) {  // below sm_80: tq3 K + V only
+        std::printf("codec %s: skipped (no Volta kernel for this KV format)\n", name);
+        return;
+    }
     const int heads = 24, kvh = 4, dim = 256, ctx = 512, nsplit = 18;
     const size_t kr = kvh * codec_bytes(kcod), vr = kvh * codec_bytes(vcod), qw = size_t(heads) * dim;
     const auto kv = randb(size_t(ctx) * 2 * kvh * dim), q = randb(size_t(n) * qw);

@@ -1,5 +1,5 @@
 // Decode dedup expert matvec for IQ3_XXS and IQ2_S gate / up (u4h FMT 5, 10; the Flash-Next files' 2-3 bit experts).
-// Included by quant.cu after quant_u4h.inc (kernels only). Same launch grid, per-row k split, MMA order and 8-warp sum as
+// Included by quant_experts.cu after quant_u4h.cuh (kernels only). Same launch grid, per-row k split, MMA order and 8-warp sum as
 // u4h_matvec_k's grouped dedup path, so the same output bits (test-expert-dedup); less work per block: the IQ codes are
 // decoded in the signed-scale form (iq_half_decode.cuh, IQ3_XXS from an FP16 grid), a lane's code / record pointers advance
 // by a fixed stride, and the (tile, chain) units are dealt so that no warp waits at the sum for a longer chain.

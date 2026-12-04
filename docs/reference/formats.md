@@ -112,6 +112,12 @@ prefill dequantisation. Every kernel variant and column count gives the same bit
 (56.6 / 59.9 / 103.9), 5120 x 6144 24.2 / 26.9 / 36.0 (24.1 / 26.5 / 39.1): within 4 % of TQ4 at one column, up to
 13 % slower at 8 (`ffn_down`), faster at 16.
 
+**Routed experts.** A MoE engine loads a type-306 expert tensor through `expert_weight_format(306)`: the same device
+layout (codes and scales as above) seen in the plain basis, run by the FNT trellis kernels (`fnt_kernels.cuh`) with
+k = 8, the 18-bit window and one scale per 128 weights; the kernels rotate their inputs, as FNT's do. Dense TQT matrices
+keep TQ4's rotated basis. `tests/fnt_format.cu` checks the expert paths against an independent decoder and against the
+dense kernels' dequantisation, bit for bit.
+
 ## FNT: trellis-coded MoE experts at 2 to 3.5 bits per weight
 
 FNT-k applies TQT's idea to routed-expert tensors at lower rates: a tail-biting bitshift-trellis code with a 16-bit
@@ -128,6 +134,7 @@ weights (+0.025 bits per weight). On Gaussian data the MSE is 0.0715 / 0.0364 / 
 | Code (32-bit unsigned arithmetic) | y = (w * 0x9E3779B1 + 0x7F4A7C15) & 0xFFFF; z = y * 0x2C1B3C6D + 0x9E3779B9; z2 = z * 0x297A2D39 + 0x7F4A7C15; h(v) = (v & 0x8FFF8FFF) ^ 0x3B603B60 read as two FP16 (low half first): TQT's c2 with a 16-bit window |
 | Weights 2p, 2p+1 | the FP16 sums h(z) + h(z2) (round to nearest even; low halves = weight 2p), times the block's scale, in the rotated basis |
 | Basis | TQ4's per 128 weights (H D / sqrt(128)); the engine sees a plain-basis matrix: every FNT kernel rotates its input itself |
+| 512-weight groups (types 334 / 335 / 336 / 337 for k = 4..7) | the same streams, code and basis with one FP16 scale per 512 weights: FP16 scale + 4 streams of k * 8 bytes (rows a multiple of 512; Qwen4 MoE expert rows of 2048 / 512); same code tag, no group-mixed variant |
 | FNT-kX (types 338 / 339 / 340 / 341) | the same bytes in a basis that also mixes the 5 blocks of each 640-group: after the per-128 rotation, block b' of the group = sum over b of C[b'][b] times block b, C = cas(2 pi b' b / 5) / sqrt(5) (5-point Hartley transform, FP32 constants, symmetric and orthogonal), FMA chain in block order; same code tag |
 
 The encoder (BlockLDLQ with a tail-biting Viterbi search per 128 weights, per-expert Hessians from captured routed

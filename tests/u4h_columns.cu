@@ -15,7 +15,9 @@ int main() {
     const Shape shapes[] = {{320, 10240}, {640, 2560}, {512, 2560}, {2560, 640}, {10240, 2560}, {1792, 1024}};
     const int widths[] = {9, 12, 16, 20, 24, 32, 33, 40, 48, 56, 64};
     bool ok = true;
+    int cc_major = 0; cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
     for (int fmt : {13, 15}) for (const auto & sh : shapes) {
+        if (fmt == 13 && cc_major < 8) continue;  // IQ4_NL-like has only the tensor-core kernel (sm_80+)
         const int rows = sh.rows, k = sh.k, maxc = 64;
         std::vector<uint8_t> w(size_t(rows) * k); for (auto & b : w) b = uint8_t(byte(rng));
         std::vector<__half> aux(size_t(rows) * k / 4); for (auto & a : aux) a = __float2half(0.002f + 0.01f * std::abs(nd(rng)));

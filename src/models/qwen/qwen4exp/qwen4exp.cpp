@@ -54,7 +54,10 @@ void PleHashConfig::validate() const {
 Qwen4ExpConfig qwen4exp_config(const GgufFile & f) {
     if (f.str("general.architecture") != "qwen4exp") throw std::runtime_error("qwen4exp: wrong architecture");
     Qwen4ExpConfig c;
-    c.layers = scalar(f, "block_count"); c.hidden = scalar(f, "embedding_length");
+    // llama.cpp counts the MTP block(s) in block_count (nextn_predict_layers of them at the end); the trunk is the rest
+    const int nextn = f.has("qwen4exp.nextn_predict_layers") ? scalar(f, "nextn_predict_layers", false) : 0;
+    c.layers = scalar(f, "block_count") - nextn; c.hidden = scalar(f, "embedding_length");
+    if (c.layers <= 0) throw std::runtime_error("qwen4exp: no trunk layers (block_count minus nextn_predict_layers)");
     c.experts = scalar(f, "expert_count"); c.topk = scalar(f, "expert_used_count");
     c.expert_ff = scalar(f, "expert_feed_forward_length"); c.shared_ff = scalar(f, "expert_shared_feed_forward_length");
     c.hc = scalar(f, "hyper_connection.count"); c.hc_low_rank = scalar(f, "hyper_connection.low_rank");
@@ -62,6 +65,7 @@ Qwen4ExpConfig qwen4exp_config(const GgufFile & f) {
         throw std::runtime_error("qwen4exp: invalid expert or hyperconnection dimensions");
     if (f.has("qwen4exp.attention.compress_ratios")) {
         c.compress_ratios = int_array(array(f, "attention.compress_ratios", c.layers), "compression ratios");
+        if (c.compress_ratios.size() == size_t(c.layers + nextn)) c.compress_ratios.resize(size_t(c.layers));  // trunk entries
         if (c.compress_ratios.size() != size_t(c.layers)) throw std::runtime_error("qwen4exp: compression array length mismatch");
     } else c.compress_ratios.assign(c.layers, 0);
     if (std::any_of(c.compress_ratios.begin(), c.compress_ratios.end(), [](int ratio) { return ratio > 64; }))
@@ -89,7 +93,8 @@ Qwen4ExpConfig qwen4exp_config(const GgufFile & f) {
     c.ple.validate();
     const auto & mask_key = f.kv.find("qwen4exp.attention.recurrent_layers");
     if (mask_key != f.kv.end()) {
-        const auto mask = array(f, "attention.recurrent_layers", c.layers);
+        auto mask = array(f, "attention.recurrent_layers", c.layers);
+        if (mask.size() == size_t(c.layers + nextn)) mask.resize(size_t(c.layers));
         if (mask.size() != size_t(c.layers) || mask[c.ple_layers[0]] != 1)
             throw std::runtime_error("qwen4exp: PLE requires a recurrent layer");
     } else {
@@ -97,6 +102,19 @@ Qwen4ExpConfig qwen4exp_config(const GgufFile & f) {
         if ((c.ple_layers[0] + 1) % interval == 0) throw std::runtime_error("qwen4exp: PLE requires a recurrent layer");
     }
     return c;
+}
+
+std::vector<MergedSplit> qwen4exp_merged_splits(int blocks, int hc, uint64_t ssm_inner, uint64_t ssm_heads) {
+    if (blocks <= 0 || hc <= 0 || !ssm_inner || !ssm_heads) throw std::runtime_error("qwen4exp: invalid merged-tensor dimensions");
+    std::vector<MergedSplit> out;
+    for (int l = 0; l < blocks; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        out.push_back({p + "hc_attn_down_inject.weight", p + "hc_attn_down.weight", p + "hc_attn_inject.weight", uint64_t(hc)});
+        out.push_back({p + "hc_ffn_down_inject.weight", p + "hc_ffn_down.weight", p + "hc_ffn_inject.weight", uint64_t(hc)});
+        out.push_back({p + "attn_qkv_gate.weight", p + "attn_qkv.weight", p + "attn_gate.weight", ssm_inner});
+        out.push_back({p + "ssm_beta_alpha.weight", p + "ssm_beta.weight", p + "ssm_alpha.weight", ssm_heads});
+    }
+    return out;
 }
 
 PleTokenHistory::PleTokenHistory(PleHashConfig config, size_t capacity)

@@ -12,6 +12,77 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   turn. Qwen3.8-27B (TQT), RTX 3090, `--np 1 --prompt-cache on --prompt-park 2`, two real clients at 75K-86K tokens
   alternating: follow-ups 0.6-1.8 s prefill (79-86K of the prompt reused) instead of 50-78 s.
 
+## 2.0.0 (2026-12-04)
+
+### Added
+- Qwen4-35B-A3B (llama.cpp `qwen4exp` GGUF layout, as written by llama.cpp's converter, PR ggml-org/llama.cpp#33626): the
+  `qwen4` pre-tokenizer (Qwen3.5's split with ignore_merges, as llama.cpp), the MTP block counted in `block_count`
+  (`nextn_predict_layers`) and carried in the trunk GGUF, an MTP GGUF's copies of trunk tensors (token_embd / output)
+  deferred to the trunk, llama.cpp's merged shared-input tensors (`hc_*_down_inject`, `attn_qkv_gate`,
+  `ssm_beta_alpha`) read as zero-copy row views, FNT-k with 512-weight scale groups (GGUF types 334-337), TQT routed
+  experts (type 306), and Mac MLX 256K support (-20.8 GB 256K prefill memory fix, 120.1 tok/s native Mac MTP decode,
+  2,209 tok/s 4K prefill, 8/8 Mac unit tests, 5/5 coherence to 256K). `tools/convert/qwen4` and `tqt-fast` encoder speedup
+  (3.25x faster L0 encode, batched `Wt` + `--refit --order`): TQT GGUF KLD 0.0580 vs BF16 (PPL ratio 1.0086). RTX 3090,
+  unsloth Qwen4-35B-A3B `UD-IQ4_XS` (`--context 16384 --qsa-from 4096`), greedy, thinking off: plain decode 175.9-176.5
+  tok/s; MTP (+40K vocab) 209.7-265.6 fresh chat, 256.7 coding, 303.4 (2K) / 473.0 (8K); prefill 4,542 (2K) / 4,934 (8K)
+  tok/s; 5/5 coherence and `35/35` unit/kernel ctest pass.
+- Tesla V100 (sm_70), native: own Volta kernels instead of tensor-core emulation. Decode GEMV on Volta's HMMA
+  (`mma.sync m8n8k4`, FP16 weights decoded in registers as on sm_80) for U4H / K-quants / I8H / TQ3 / TQ4 / FNT-512 /
+  TQT and IQ3_S / IQ3_XXS / IQ2_S / IQ4_XS / IQ4_NL; own WMMA attention for BF16 KV and TQ3 KV (verify, tree, QSA,
+  prefill); grouped MoE expert decode and prefill kernels with the dense matvec's arithmetic (an expert's output has the
+  same bits grouped, deduplicated or alone). Inkling-2-Mini, MiniMax-M3.1-Flash, X3 weights and compressed KV other than
+  tq3 have no Volta kernels yet and stop with a clear error below sm_80. One device-capability query (`device_caps.hpp`)
+  routes every dispatch; launchers without a Volta kernel give a host error instead of a trap; every dynamic shared-memory
+  opt-in is checked (`set_dyn_smem`: a refused opt-in made later launches fail silently, NaN on the V100). V100-SXM2 16 GB,
+  one stream, greedy, thinking off: Qwen3.8-27B TQ_S 45.3-45.4 tok/s (with tensor-core emulation: 11.3), Qwen3.5-9B
+  Q4_K_M 107.9-108.0; Qwen3.6-35B-A3B UD-Q4_K_XL (`--exact on`, 4,612 of 10,240 experts in host memory) 62.1 / 59.3 /
+  52.2 tok/s, prefill 2,062 (3.3K) / 2,488 (13.6K); Qwen4-35B-A3B `TQ_XS` (`--context 16384 --qsa-from 4096`) 5/5
+  coherence, plain decode 97.0-97.3 tok/s, MTP 71.2-81.4 tok/s, prefill 1,811.2 tok/s (8K).
+- MoE host experts by default (`--moe-host-mb auto`): only what does not fit on the GPU goes to host memory, so a 16 GB
+  card loads Qwen3.6-35B-A3B with no options; a model that fits is unchanged. With `--exact off` (one slot) the experts
+  outside VRAM run on CPU threads (AVX2 int8 K-quant kernels reading the pinned host copy in place) and the VRAM pool
+  follows the routing (adaptive residency); `--exact on` keeps the pure-GPU bits. The fit plans the placement from one
+  measuring load (V100 A3B: 3 loads -> 2).
+- tqSense readouts (`decide` mode): one prefill returns next-token log-probs at many prompt positions, and a list of
+  prompts runs in one call; a long first (system) message keeps its state for one-token requests. RTX 3090, a 12-question
+  chat page: 0.81 s instead of 4.2 s for one request per question; batch equals separate calls bit for bit.
+- pplx embeddings (tqSense `embed` mode): resident BF16 weights, packed variable-length batches, chunked BF16 GDN. GB10,
+  p1213 Q8_0 (Qwen3.5-9B body), median of 5 after warm-up: 64 short queries 2,199 -> 4,527 tok/s (2.06x), 16 long
+  documents 2,945 -> 5,148 tok/s (1.75x), exact mode (cosine >= 0.9999 on 1,997 / 2,000 vectors, FiQA2018 nDCG@10
+  0.5978 -> 0.5965). Opt-in `--exact off --prefill-fp8 on` uses Blackwell MXFP8: 5,657 / 6,467 tok/s (2.57x / 2.20x),
+  FiQA2018 0.5971; the full FiQA2018 run 64m46s -> 28m02s.
+- Blackwell MXFP8 prefill for Qwen3.5 / 3.8 dense models (opt-in, `--exact off --prefill-fp8 on`): `fp8_gemm` runs
+  cuBLASLt MXFP8 (block-32 UE8M0 scales) with BF16 output written directly. Off by default.
+
+### Performance
+- Mac (MLX), Inkling-2-Mini (official checkpoint, NVFP4 / MXFP8 experts) with the DFlash2 drafter: a grouped NAX
+  prefill kernel for the experts (64 rows; MLX `gather_qmm` above 1,536 rows), prefill read-ahead every 8 layer visits,
+  the drafter skipped on non-final prompt chunks, 4-bit DFlash2 projections, an adaptive 6 / 8-node 3-child draft tree
+  and an exact MXFP8 -> NVFP4 epilogue. M5 Pro, the five 1.9.5 prompts (code, math, JSON, prose, summary), one stream,
+  greedy, reasoning effort none, 1,024 tokens, decode tok/s from first to last token, mean of five:
+  - `--exact off --dense-bits 8` (the default, quality-gated: KLD 0.0028 vs BF16, top-1 98.0 %, PPL 5.664 vs BF16
+    5.66): 109.1 tok/s.
+  - `--exact off --dense-bits 4` (opt-in fast mode, not quality-gated: KLD 0.0201 vs BF16, top-1 94.2 %, PPL 5.737):
+    90.3 -> 119.8 tok/s (Splash 1.7.3 on its own file: 119.8).
+  Prompt processing with the drafter, `--exact off --dense-bits 8` (~1K / 3.9K / 7.9K tokens): 1,499 / 1,601 / 1,624 tok/s.
+
+### Fixed
+- Flash-Next prompt cache (`qwen4exp`, `--prompt-cache on`): unified chunk sizing across early host prep and the
+  prefill loop (`prompt_step_rows`), rolled back stale host prep appends in `take_prep`, called `abort_prefill()` on
+  prefill errors after admission so lent expert banks and arenas are released, and reported `prefill_cached_tokens` to
+  the monitor (fixes HTTP 500 `"prefill host prep was made for other tokens"` and follow-up KV OOM on prefix-only cache
+  matches, PR #133).
+
+### Developer
+- Build: the largest CUDA files are split by instantiation set (quant, mmq experts, qwen4exp GEMVs, kv_tq3, tq4, inkling2
+  kernels) and host sources shared by tests compile once (OBJECT libraries): full build 185-203 s -> 117-121 s (Ryzen 9
+  5950X, one arch, ninja -j 32); sm_70 heaviest files 35-47 min -> under a minute (no emulation). `tools/check_build_budget.py`
+  (lint + CI): per-object launch sites, SASS size and compile time, and the archs' build times within 5 % of each other.
+  AGENTS.md rules 12 (small kernel files, build budget) and 13 (native code per arch, no emulation).
+- Tests of kernels that exist only for sm_80+ skip below it (exit 77, `tqllm::skip_test_without_mma`) instead of failing.
+- tests: `volta_gemv`, `volta_expert`, `attn_volta`, `moe_res_take`, `moe_res_stage`, `moe_cpu_pool`, `cpu_kquant`,
+  `fit_context`, `merged-row-views`, `pplx_embed_packed`, readouts.
+
 ## 1.9.5 (2026-12-03)
 
 ### Added

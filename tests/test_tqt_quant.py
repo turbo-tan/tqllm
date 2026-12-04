@@ -44,7 +44,10 @@ def cuda_ok():
     if not HAVE_TORCH or not shutil.which("nvcc"):
         return False
     import torch  # noqa: PLC0415
-    return torch.cuda.is_available()
+    if not torch.cuda.is_available():
+        return False
+    ma, mi = torch.cuda.get_device_capability()  # a wheel without kernels for this GPU (e.g. no sm_70) cannot run the cases
+    return any(a.split("_")[-1] == f"{ma}{mi}" for a in torch.cuda.get_arch_list() if a.startswith("sm_"))
 
 
 class Codec(unittest.TestCase):
@@ -162,6 +165,34 @@ class Encoder(unittest.TestCase):
         q0 = torch.from_numpy(tqt.table()).cuda()[tqt.windows_t(st0)].reshape(N, -1, 128) * sc[..., None]
         e_plain = tqt.rel_err(q0.reshape(N, K), W, H)
         self.assertLess(e_gptq, 0.9 * e_plain)
+
+    def test_gptq_batched(self):
+        import torch  # noqa: PLC0415
+        torch.manual_seed(2)
+        E, N, K = 3, 32, 384
+        X = torch.randn(E, 1024, K, device="cuda") @ (
+            torch.eye(K, device="cuda") + 0.3 * torch.randn(E, K, K, device="cuda") / K ** 0.5
+        )
+        H = torch.bmm(X.transpose(1, 2), X)
+        W = torch.randn(E, N, K, device="cuda") * 0.02
+        st_a, cost_a = tqt.viterbi_async((W[:, :, :128] / 0.02).reshape(-1, 128))
+        self.assertTrue(bool((cost_a > -1e38).all()))
+        self.assertEqual(st_a.shape, (E * N, 64))
+        for order, refit in ((False, False), (True, True)):
+            s_b, st_b, Q_b = tqt.gptq_batched(W, H, gammas=tqt.gammas(3), order=order, refit=refit, wt_metric=False, iters=0)
+            for e in range(E):
+                s_e, st_e, Q_e = tqt.gptq(W[e], H[e], gammas=tqt.gammas(3), order=order, refit=refit)
+                self.assertTrue(torch.equal(s_b[e], s_e))
+                self.assertTrue(torch.equal(st_b[e], st_e))
+                self.assertTrue(torch.allclose(Q_b[e], Q_e, atol=1e-6, rtol=1e-5))
+                raw = tqt.pack(s_b[e].cpu().numpy(), st_b[e].cpu().numpy())
+                self.assertTrue(np.array_equal(tqt.decode(raw.tobytes(), N, K), Q_b[e].cpu().numpy()))
+        s_w, st_w, Q_w = tqt.gptq_batched(W, H, gammas=tqt.gammas(3), order=True, refit=True, wt_metric=True, iters=1)
+        for e in range(E):
+            raw = tqt.pack(s_w[e].cpu().numpy(), st_w[e].cpu().numpy())
+            self.assertTrue(np.array_equal(tqt.decode(raw.tobytes(), N, K), Q_w[e].cpu().numpy()))
+            _, _, Q_ref = tqt.gptq(W[e], H[e], gammas=tqt.gammas(3), order=True, refit=True)
+            self.assertLessEqual(tqt.rel_err(Q_w[e], W[e], H[e]), tqt.rel_err(Q_ref, W[e], H[e]) * 1.02)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@
 #include "serve/embeddings.hpp"
 #include "serve/cuda_health.hpp"
 #include "gguf.hpp"
+#include "tqsense.hpp"
 #include "flags_gen.hpp"
 #if TQLLM_WITH_CUDA
 #include "kv_format.hpp"
@@ -44,8 +45,10 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -175,12 +178,91 @@ template <class F, class G> tqserve::DecodeResult guarded(F && f, G && on_fail, 
 }
 
 #if TQLLM_WITH_CUDA
+// POST /v1/embeddings on a contextual embedding model: (status, body). Tokenizing runs on worker threads here; `on_gpu` runs
+// the forward passes however the caller holds the GPU (the embedding server's lock, or the chat engine's thread).
+std::pair<int, std::string> embed_request(tqllm::PplxEmbedder & m, const tqllm::Tokenizer & tokenizer, const std::string & text,
+                                          const std::string & name, const std::function<void(const std::function<void()> &)> & on_gpu) {
+    constexpr size_t kEmbedBatchTokens = 65536;
+    tqllm::PplxEmbedder * model = &m;
+    int status = 400;
+    std::string body;
+    const auto t_start = std::chrono::steady_clock::now();
+    auto ms_since = [](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
+    const auto r = tqserve::parse_embed_request(text);
+    const std::string dim_error = r.error.empty() ? tqserve::check_dimensions(r, model->dim()) : std::string();
+    if (!r.error.empty() || !dim_error.empty()) {
+        status = 400; body = tqserve::json_error(r.error.empty() ? dim_error : r.error);
+    } else {
+        try {
+            std::vector<std::vector<float>> vectors;
+            // tokenize the entries on worker threads (the tokenizer is read-only and its piece cache is shared)
+            std::vector<tqllm::EmbedInput> ins(r.docs.size());
+            std::vector<std::exception_ptr> errs(r.docs.size());
+            {
+                const size_t nt = std::min<size_t>(r.docs.size(), std::max(1u, std::thread::hardware_concurrency()));
+                std::vector<std::thread> pool;
+                for (size_t t = 0; t < nt; ++t)
+                    pool.emplace_back([&, t] {
+                        for (size_t i = t; i < r.docs.size(); i += nt) {
+                            try {
+                                ins[i] = r.query ? tqllm::embed_query_input(tokenizer, model->prompt(), r.docs[i][0])
+                                                 : tqllm::embed_document_input(tokenizer, model->prompt(), r.docs[i]);
+                            } catch (...) { errs[i] = std::current_exception(); }
+                        }
+                    });
+                for (auto & th : pool) th.join();
+                for (auto & e : errs) if (e) std::rethrow_exception(e);
+            }
+            size_t request_tokens = 0;
+            for (const auto & in : ins) request_tokens += in.ids.size();
+            if (request_tokens > tqserve::kEmbedMaxTokens)
+                throw std::invalid_argument("the request has " + std::to_string(request_tokens) + " tokens; the limit per request is " +
+                                            std::to_string(tqserve::kEmbedMaxTokens));
+            const double t_tok = ms_since(t_start);
+            const auto t_gpu = std::chrono::steady_clock::now();
+            std::vector<tqllm::EmbedInput> batch;
+            size_t tokens = 0, batch_tokens = 0;
+            on_gpu([&] {  // one forward at a time on the one GPU; tokenizing runs outside it
+                auto flush = [&] {
+                    for (auto & v : model->embed_many(batch)) vectors.push_back(std::move(v));
+                    batch.clear(); batch_tokens = 0;
+                };
+                for (auto & in : ins) {  // entries run as segments of one pass, up to kEmbedBatchTokens (64K; the engine splits passes)
+                    if (in.ids.size() > model->max_tokens())
+                        throw std::invalid_argument("input of " + std::to_string(in.ids.size()) + " tokens; the model takes " +
+                                                    std::to_string(model->max_tokens()));
+                    if (!batch.empty() && batch_tokens + in.ids.size() > kEmbedBatchTokens) flush();
+                    tokens += in.ids.size();
+                    batch_tokens += in.ids.size();
+                    batch.push_back(std::move(in));
+                }
+                if (!batch.empty()) flush();
+            });
+            const double t_fwd = ms_since(t_gpu);
+            const auto t_out = std::chrono::steady_clock::now();
+            status = 200; body = tqserve::embed_response(r, vectors, model->dim(), name, tokens);
+            std::fprintf(stderr, "tqserve: embeddings %zu inputs, %zu tokens: parse + tokenize %.1f ms, forward %.1f ms, response %.1f ms\n",
+                         r.docs.size(), tokens, t_tok, t_fwd, ms_since(t_out));
+        } catch (const std::invalid_argument & e) {
+            status = 400; body = tqserve::json_error(e.what());
+        } catch (const std::exception & e) {
+            std::cerr << "tqserve: embeddings failed: " << e.what() << "\n";
+            status = 500; body = tqserve::json_error(std::string("embeddings failed: ") + e.what());
+        }
+    }
+    return {status, body};
+}
+#endif
+
+#if TQLLM_WITH_CUDA
 // A contextual embedding GGUF (pplx-embed-v2-context): POST /v1/embeddings only. Connections run on their own threads;
 // tokenizing runs in parallel, the forward passes one request at a time on the one GPU.
 int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & tokenizer, const std::string & host, int port,
-                     const std::string & name, const std::string & api_key) {
-    constexpr size_t kEmbedBatchTokens = 65536;
-    auto model = tqllm::PplxEmbedder::load(model_path, 0, tqllm::PplxEmbedder::Mode::fast);
+                     const std::string & name, const std::string & api_key, const tqllm::EngineOptions & engine) {
+    if (engine.exact && engine.prefill_fp8 == 1)
+        std::cerr << "tqserve: WARN --exact on with --prefill-fp8 on: keeping BF16 prefill (pass --exact off --prefill-fp8 on for FP8)\n";
+    const tqllm::PplxEmbedOptions eopt{engine.exact, engine.prefill_fp8};
+    auto model = tqllm::PplxEmbedder::load(model_path, 0, tqllm::PplxEmbedder::Mode::fast, nullptr, &eopt);
     {
         const auto t0 = std::chrono::steady_clock::now();
         const size_t n = tokenizer.warm_cache();
@@ -232,69 +314,8 @@ int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & to
             } else if (request.method != "POST") {
                 status = 405; body = tqserve::json_error("POST /v1/embeddings");
             } else {
-                const auto t_start = std::chrono::steady_clock::now();
-                auto ms_since = [](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
-                const auto r = tqserve::parse_embed_request(std::string(request.body.begin(), request.body.end()));
-                const std::string dim_error = r.error.empty() ? tqserve::check_dimensions(r, model->dim()) : std::string();
-                if (!r.error.empty() || !dim_error.empty()) {
-                    status = 400; body = tqserve::json_error(r.error.empty() ? dim_error : r.error);
-                } else {
-                    try {
-                        std::vector<std::vector<float>> vectors;
-                        // tokenize the entries on worker threads (the tokenizer is read-only and its piece cache is shared)
-                        std::vector<tqllm::EmbedInput> ins(r.docs.size());
-                        std::vector<std::exception_ptr> errs(r.docs.size());
-                        {
-                            const size_t nt = std::min<size_t>(r.docs.size(), std::max(1u, std::thread::hardware_concurrency()));
-                            std::vector<std::thread> pool;
-                            for (size_t t = 0; t < nt; ++t)
-                                pool.emplace_back([&, t] {
-                                    for (size_t i = t; i < r.docs.size(); i += nt) {
-                                        try {
-                                            ins[i] = r.query ? tqllm::embed_query_input(tokenizer, model->prompt(), r.docs[i][0])
-                                                             : tqllm::embed_document_input(tokenizer, model->prompt(), r.docs[i]);
-                                        } catch (...) { errs[i] = std::current_exception(); }
-                                    }
-                                });
-                            for (auto & th : pool) th.join();
-                            for (auto & e : errs) if (e) std::rethrow_exception(e);
-                        }
-                        size_t request_tokens = 0;
-                        for (const auto & in : ins) request_tokens += in.ids.size();
-                        if (request_tokens > tqserve::kEmbedMaxTokens)
-                            throw std::invalid_argument("the request has " + std::to_string(request_tokens) + " tokens; the limit per request is " +
-                                                        std::to_string(tqserve::kEmbedMaxTokens));
-                        const double t_tok = ms_since(t_start);
-                        std::lock_guard<std::mutex> lock(gpu);  // one forward at a time on the one GPU; tokenizing runs outside it
-                        const auto t_gpu = std::chrono::steady_clock::now();
-                        std::vector<tqllm::EmbedInput> batch;
-                        size_t tokens = 0, batch_tokens = 0;
-                        auto flush = [&] {
-                            for (auto & v : model->embed_many(batch)) vectors.push_back(std::move(v));
-                            batch.clear(); batch_tokens = 0;
-                        };
-                        for (auto & in : ins) {  // entries run as segments of one pass, up to kEmbedBatchTokens (64K; the engine splits passes)
-                            if (in.ids.size() > model->max_tokens())
-                                throw std::invalid_argument("input of " + std::to_string(in.ids.size()) + " tokens; the model takes " +
-                                                            std::to_string(model->max_tokens()));
-                            if (!batch.empty() && batch_tokens + in.ids.size() > kEmbedBatchTokens) flush();
-                            tokens += in.ids.size();
-                            batch_tokens += in.ids.size();
-                            batch.push_back(std::move(in));
-                        }
-                        if (!batch.empty()) flush();
-                        const double t_fwd = ms_since(t_gpu);
-                        const auto t_out = std::chrono::steady_clock::now();
-                        status = 200; body = tqserve::embed_response(r, vectors, model->dim(), name, tokens);
-                        std::fprintf(stderr, "tqserve: embeddings %zu inputs, %zu tokens: parse + tokenize %.1f ms, forward %.1f ms, response %.1f ms\n",
-                                     r.docs.size(), tokens, t_tok, t_fwd, ms_since(t_out));
-                    } catch (const std::invalid_argument & e) {
-                        status = 400; body = tqserve::json_error(e.what());
-                    } catch (const std::exception & e) {
-                        std::cerr << "tqserve: embeddings failed: " << e.what() << "\n";
-                        status = 500; body = tqserve::json_error(std::string("embeddings failed: ") + e.what());
-                    }
-                }
+                std::tie(status, body) = embed_request(*model, tokenizer, std::string(request.body.begin(), request.body.end()), name,
+                                                       [&](const std::function<void()> & fwd) { std::lock_guard<std::mutex> lock(gpu); fwd(); });
             }
         tqnet::set_send_timeout(client, 30);  // a client that stops reading cannot hold its thread forever
         send_all(client, response(status, body));
@@ -479,7 +500,7 @@ int main(int argc, char ** argv) {
         tqllm::Tokenizer tokenizer;
         tokenizer.load(tokenizer_path);
 #if TQLLM_WITH_CUDA
-        if (tqllm::PplxEmbedder::is_embedding_gguf(model_path)) return serve_embeddings(model_path, tokenizer, host, port, name, api_key);
+        if (tqllm::PplxEmbedder::is_embedding_gguf(model_path)) return serve_embeddings(model_path, tokenizer, host, port, name, api_key, engine);
 #endif
         if (tokenizer.encode("</mm:think>").size() == 1) {  // MiniMax-M3: its own thinking tags; the answer follows the end tag
             auto & so = tqserve::serve_options();
@@ -548,16 +569,75 @@ int main(int argc, char ** argv) {
             }
         }
 #endif
+        // a tqSense file's modes; its embedding modes allocate after the chat engine's memory fit (their add-ons in BF16,
+        // the dequantised weight scratch and one pass of activations), so the fit leaves that much free on top of -fitt
+        std::vector<tqllm::TqSenseMode> tq_modes;
+        if (model_path.size() > 5 && model_path.compare(model_path.size() - 5, 5, ".gguf") == 0) {
+            const auto gf = tqllm::gguf_open(model_path);
+            tq_modes = tqllm::tqsense_modes(gf);
+            uint64_t bytes = 0;
+            for (const auto & m : tq_modes) {
+                if (m.kind != "embedding") continue;
+                for (const auto & [base, ab] : m.lora)
+                    for (const auto * n : {&ab.first, &ab.second}) {
+                        uint64_t e = 1;
+                        for (auto d : gf.tensors.at(*n).ne) e *= d;
+                        bytes += 2 * e;
+                    }
+                bytes += uint64_t(2) << 30;  // scratch and activations of a 12K-token pass (9B: ~1.5 GB)
+            }
+            if (bytes) {
+                const long mb = long(bytes >> 20);
+                engine.fit_target_mb = (engine.fit_target_mb < 0 ? 768 : engine.fit_target_mb) + mb;
+                std::cerr << "tqserve: tqSense embedding modes: the memory fit keeps " << mb << " MiB more free for them\n";
+            }
+        }
         const auto model_ptr = std::make_unique<tqllm::Model>(model_path, tokenizer_path, context / np, int(np), engine);
 #if defined(__GLIBC__)
         malloc_trim(0);
 #endif
         const uint32_t slot_context = model_ptr->context();  // the memory fit may have halved it
         tqllm::Model & model = *model_ptr;
+        // a tqSense model: its causal modes are adapters 0 .. (start at 0: a request without "mode" runs the base), its
+        // embedding modes serve POST /v1/embeddings over the engine's own base matrices
+#if TQLLM_WITH_CUDA
+        std::map<std::string, std::unique_ptr<tqllm::PplxEmbedder>> embedders;
+#endif
         {  // --lora: request defaults (ids in load order)
             auto & ld = tqserve::lora_defaults();
-            ld.paths = engine.lora;
-            for (size_t i = 0; i < engine.lora.size(); ++i) ld.scales.push_back(engine.lora_init(i));
+            const auto & modes = tq_modes;
+            for (const auto & m : modes) {
+                if (m.kind != "causal") { ld.modes.push_back({m.name, -1, 1.f}); continue; }
+                ld.modes.push_back({m.name, int(ld.paths.size()), m.scale});
+                ld.paths.push_back("tqsense:" + m.name);
+                ld.scales.push_back(0.f);
+            }
+            for (size_t i = 0; i < engine.lora.size(); ++i) ld.paths.push_back(engine.lora[i]), ld.scales.push_back(engine.lora_init(i));
+            if (model_ptr->lora_count() != int(ld.paths.size()))
+                throw std::runtime_error("the engine loaded " + std::to_string(model_ptr->lora_count()) + " adapters for " + std::to_string(ld.paths.size()) +
+                                         " modes and --lora files");
+            for (const auto & m : modes) {
+                if (m.kind != "embedding") continue;
+#if TQLLM_WITH_CUDA
+                const auto t0 = std::chrono::steady_clock::now();
+                tqllm::TqSenseEmbed te{m.name, [&model = *model_ptr](const std::string & n, tqllm::WeightView & v) { return model.weight_view(n, v); }};
+                const tqllm::PplxEmbedOptions eopt{engine.exact, engine.prefill_fp8};
+                auto e = tqllm::PplxEmbedder::load(model_path, 0, tqllm::PplxEmbedder::Mode::fast, &te, &eopt);
+                std::vector<tqllm::EmbedInput> warm;
+                warm.push_back(tqllm::embed_document_input(tokenizer, e->prompt(), {"Warm-up document.", "Second chunk."}));
+                e->embed_many(warm);
+                std::cerr << "tqserve: mode " << m.name << ": embeddings (dim " << e->dim() << ", POST /v1/embeddings) ready in "
+                          << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s\n";
+                embedders[m.name] = std::move(e);
+#else
+                throw std::runtime_error("tqSense embedding mode " + m.name + " needs a CUDA build");
+#endif
+            }
+            if (!modes.empty()) {
+                std::string list = "base";
+                for (const auto & m : modes) list += ", " + m.name + " (" + m.kind + ")";
+                std::cerr << "tqserve: tqSense modes: " << list << "; a request picks one with \"mode\"\n";
+            }
         }
         if (engine.split_layers && engine.tp_rank > 0) {  // --split layer: this rank follows rank 0's server
             std::fprintf(stderr, "tqserve: --split layer rank %d loaded; following rank 0\n", engine.tp_rank);
@@ -895,6 +975,29 @@ int main(int argc, char ** argv) {
                     }
                     body += "]";
                 }
+#if TQLLM_WITH_CUDA
+            } else if (request.method == "POST" && request.path == "/v1/embeddings" && !embedders.empty()) {
+                // a tqSense embedding mode: "mode" picks one (default: the only one); the forward runs on the engine's thread
+                // (np > 1) or under the generation lock (np 1), never beside a chat step
+                const std::string text(request.body.begin(), request.body.end());
+                std::string mode = embedders.begin()->first, err;
+                try {
+                    const auto root = tqllm::parse_json(text);
+                    if (const auto * m = root.kind == tqllm::Json::Object ? root.get("mode") : nullptr; m && m->kind != tqllm::Json::Null) {
+                        if (m->kind != tqllm::Json::String || !embedders.count(m->str)) err = "\"mode\" must name an embedding mode of this model";
+                        else mode = m->str;
+                    } else if (embedders.size() > 1) err = "this model has several embedding modes: name one with \"mode\"";
+                } catch (const std::exception & e) { err = e.what(); }
+                if (!err.empty()) {
+                    status = 400; body = tqserve::json_error(err);
+                } else {
+                    auto & em = *embedders.at(mode);
+                    std::tie(status, body) = embed_request(em, tokenizer, text, name, [&](const std::function<void()> & fwd) {
+                        if (scheduler) scheduler->on_engine([&](tqllm::Model &) { fwd(); return 0; });
+                        else { std::lock_guard<std::mutex> g(generation_mutex); fwd(); }
+                    });
+                }
+#endif
             } else if (request.method == "POST" && request.path == "/v1/messages/count_tokens") {
                 body = "{\"input_tokens\":" + std::to_string(request.body.size() / 4) + "}";  // estimate (Claude Code asks)
             } else if (request.method == "POST" && tqserve::api_for_path(request.path) != tqserve::Api::None) {
@@ -1098,7 +1201,17 @@ int main(int argc, char ** argv) {
                         return result;
                     };
                     tqserve::DecodeResult generated;
-                    if (parsed.thinking && parsed.thinking_budget > 0 && static_cast<uint32_t>(parsed.thinking_budget) < parsed.max_tokens) {
+                    std::vector<tqserve::DecodeResult> batch;  // a list of prompts: one result each, back to back
+                    if (!parsed.batch_prompts.empty()) {
+                        for (size_t k = 0; k < parsed.batch_prompts.size() && generated.error.empty(); ++k) {
+                            auto one = parsed;
+                            one.batch_prompts.clear(), one.batch_readouts.clear();
+                            one.prompt_ids = parsed.batch_prompts[k];
+                            one.readouts = parsed.batch_readouts[k];
+                            batch.push_back(run(one));
+                            if (!batch.back().error.empty()) generated = batch.back();
+                        }
+                    } else if (parsed.thinking && parsed.thinking_budget > 0 && static_cast<uint32_t>(parsed.thinking_budget) < parsed.max_tokens) {
                         // thinking budget (Qwen's method): think for at most N tokens; if the block is still open, close it with
                         // the documented sentence and continue the answer from prompt + thinking (one extra prefill)
                         auto phase1 = parsed;
@@ -1136,7 +1249,7 @@ int main(int argc, char ** argv) {
                         status = generated.error.rfind(kFailed, 0) == 0 ? 500 : 400;
                         body = tqserve::json_error(generated.error, status == 500 ? "server_error" : "invalid_request_error");
                     } else {
-                        body = tqserve::completion_json(name, generated, chat);
+                        body = batch.empty() ? tqserve::completion_json(name, generated, chat) : tqserve::completion_json(name, batch, chat);
                         if (api == tqserve::Api::Responses) body = tqserve::chat_to_responses(body, name);
                         else if (api == tqserve::Api::Messages) body = tqserve::chat_to_messages(body, name);
                     }

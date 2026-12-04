@@ -4,6 +4,7 @@
 // (kernels/formats/x3/dispatch.cu). The codec entry points run in f32 (matching llama-paw), so
 // matvec casts x -> f32 and C -> bf16 around them.
 #include "weight_format.hpp"
+#include "device_caps.hpp"
 
 #include "gguf.hpp"
 #include "x3_codecs.hpp"
@@ -175,6 +176,7 @@ struct X3Format final : WeightFormat {
     int max_matvec_cols() const override { return x3::x3_window_enabled() ? x3::XW_MAX_N : 8; }
 
     Mat load(const std::vector<char>& raw, int rows, int cols, const Upload& up, cudaStream_t stream) const override {
+        tqllm::require_mma("X3 weights");
         if (cols % 128 || rows % 128) throw std::runtime_error("x3: dims must be multiples of 128");
         auto d = std::make_unique<X3Desc>();
         d->rows = rows; d->cols = cols;

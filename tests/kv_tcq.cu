@@ -2,6 +2,7 @@
 // row (rotation undone). Compares tq3 / scalar 2-bit / trellis 2-bit V error on Gaussian rows with outliers, and checks
 // the TCQ GPU decode against a host decode of the same record.
 #include "qwen35_kernels.cuh"
+#include "device_caps.hpp"
 #include "tcq2_tables.inc"
 
 #include <cmath>
@@ -40,6 +41,7 @@ static void host_tcq_decode(const tqllm_cuda::Tcq2V256 & r, float * out) {  // 2
 }
 
 int main() {
+    tqllm::skip_test_without_mma("kv_tcq");
     const int KH = 4, H = 4, D = 256, ROWS = 64;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);

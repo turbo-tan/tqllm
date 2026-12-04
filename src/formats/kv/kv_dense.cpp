@@ -17,7 +17,7 @@ struct KvBf16 final : KvFormat {
         const auto * k = static_cast<const __nv_bfloat16 *>(a.keys);
         const auto * v = static_cast<const __nv_bfloat16 *>(a.values);
         const tqllm_cuda::QsaDeviceSelection sel{a.positions, a.valid, a.width};
-        if (a.scores && a.inv)  // grouped: K/V read once per kv head
+        if ((a.scores && a.inv) || (a.tokens >= 32 && tqllm_cuda::qsa_tc_ok(a.heads, a.kvheads, a.head_dim)))  // grouped: K/V read once per kv head
             tqllm_cuda::qsa_attention_grouped(a.query, k, v, sel, a.scores, a.inv, a.output, a.tokens, a.first_cells, a.heads, a.kvheads, a.head_dim, a.stream);
         else
             tqllm_cuda::qsa_attention_direct(a.query, k, v, sel, a.output, a.tokens, a.first_cells, a.heads, a.kvheads, a.head_dim, a.stream);
