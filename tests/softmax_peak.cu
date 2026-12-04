@@ -19,7 +19,7 @@ int main() {
         double mx = -INFINITY; for (float v : x) mx = std::max(mx, double(v));
         double s = 0; for (float v : x) s += std::exp(double(v) - mx);
         const double want = 1.0 / s;
-        float * dx = nullptr, * dout = nullptr; cudaMalloc(&dx, n * 4); cudaMalloc(&dout, 4);
+        float * dx = nullptr, * dout = nullptr; cudaMalloc(&dx, n * 4); cudaMalloc(&dout, 4 * (1 + tqllm_cuda::kFnSoftmaxPeakScratch));
         cudaMemcpy(dx, x.data(), n * 4, cudaMemcpyHostToDevice);
         tqllm_cuda::fn_softmax_peak(dx, n, dout, nullptr);
         float got = 0; cudaMemcpy(&got, dout, 4, cudaMemcpyDeviceToHost); cudaFree(dx); cudaFree(dout);

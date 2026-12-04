@@ -586,7 +586,7 @@ public:
         Device<__half> input(config.hidden); Device<float> output(ids->size());
         tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, input.p, config.hidden, nullptr);
         r->m.fmt->matvec_f32(r->m, input.p, output.p, 1, nullptr);
-        if (conf) { Device<float> pk(1); tqllm_cuda::fn_softmax_peak(output.p, int(ids->size()), pk.p, nullptr); *conf = pk.get()[0]; }
+        if (conf) { Device<float> pk(1 + tqllm_cuda::kFnSoftmaxPeakScratch); tqllm_cuda::fn_softmax_peak(output.p, int(ids->size()), pk.p, nullptr); *conf = pk.get()[0]; }
         return (*ids)[size_t(argmax_rows(output.p, int(ids->size()), 1)[0])];
     }
     // draft_head_argmax_device for every row of a device [count][hidden] F32 block: one weight read, one readback
