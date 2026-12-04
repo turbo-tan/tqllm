@@ -1,5 +1,6 @@
 // tqkbench: TQ3_4S single-column matvec variants on real model shapes; reports effective weight GB/s.
 // Variants are templated so the fastest can be ported to src/formats/weight/quant.cu once it also passes test-quant.
+#include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -236,9 +237,7 @@ void run8(const char * label, const std::vector<Shape> & shapes, const uint4 * w
 // A fragment (row-major 16x16): lane holds rows g=lane/4 and g+8, k = 4*(lane%4)..+3. B (16x8): k = 4*(lane%4)..+3,
 // column n = lane/4. C (16x8): rows g, g+8; columns 2*(lane%4), +1.
 __device__ __forceinline__ void mma16816(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t b) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-                 : "r"(a0), "r"(a1), "r"(b));
+    tqllm_dev::mma_s8_k16r(c[0], c[1], c[2], c[3], a0, a1, b);
 }
 
 // codes for elements 16h + 4t .. +3 of a repacked block, as 4 int8 (PRMT on the int8 codebook)
@@ -423,11 +422,10 @@ void runt2(const char * label, const std::vector<Shape> & shapes, const uint4 * 
 // activations + scales into shared memory with cp.async (double buffered); warp w then runs the tensor-core math on
 // blocks 8w..8w+7 of the stage. Row stride padded by 16 B so the 8 row groups of a fragment hit different banks.
 __device__ __forceinline__ void cp16(void * smem, const void * gmem) {
-    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
+    tqllm_dev::cp_async_cg16(smem, gmem);
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void cp_commit() { tqllm_dev::cp_async_commit(); }
+template <int N> __device__ __forceinline__ void cp_wait() { tqllm_dev::cp_async_wait<N>(); }
 
 template <int NCOL>
 __global__ void __launch_bounds__(128) mvt3(const uint4 * w, const int8_t * xq, const float * xs, __nv_bfloat16 * y,
@@ -544,10 +542,7 @@ void runt3(const char * label, const std::vector<Shape> & shapes, const uint4 * 
 // pair (2t, 2t+1) of each 8-element word is byte t of that word; & 0x77 gives an index into a half2 pair table.
 __device__ __forceinline__ void mma16816h(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                           uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    tqllm_dev::mma_f32_f16_k16r(c[0], c[1], c[2], c[3], a0, a1, a2, a3, b0, b1);
 }
 
 // half2 (s, s) for scale byte `byte` (E3M5 -> fp16 bits: (b << 5) + 0x1800; b == 0 -> 0)

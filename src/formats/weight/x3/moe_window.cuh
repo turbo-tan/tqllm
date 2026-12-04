@@ -3,6 +3,7 @@
 // kernel reads the routing ids on the device and writes one XwMoeList per codec of the bank (an EXL3 pack mixes K
 // per expert), then each codec runs the three window launches over its list read from device memory. The k split
 // depends on the expert shape only, so a token's output is the same at every batch size.
+#include "common.cuh"  // set_dyn_smem
 #include "gemv_window.cuh"
 
 namespace tqllm {
@@ -273,7 +274,7 @@ void xw_moe_gemv_launch(const XwMoeList* L, int items, size_t smem, cudaStream_t
     }();
     static size_t attr_for = 0;
     if (smem > attr_for) {   // the launch's own stage: the 192-slice item is above the 48 KB default
-        cudaFuncSetAttribute(xw_moe_gemv<Codec, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+        tqllm_dev::set_dyn_smem(xw_moe_gemv<Codec, NB>, int(smem), "xw_moe_gemv<Codec, NB>");
         attr_for = smem;
     }
     static size_t last_smem = 0;
@@ -476,7 +477,7 @@ void xw_pmoe_gemv_launch(const XwMoeList* L, int items, size_t smem, cudaStream_
     // the resident grid for this launch's shared memory (49 KB at MiniMax's 96-slice items: two blocks per SM)
     static const int sms = [] {
         const size_t most = size_t(XW_MAX_N) * xw_a_stride(XW_MAX_ITEM_SLICES) * 4;
-        cudaFuncSetAttribute(xw_pmoe_gemv<Codec>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(most));
+        tqllm_dev::set_dyn_smem(xw_pmoe_gemv<Codec>, int(most), "xw_pmoe_gemv<Codec>");
         int v = 1;
         cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, 0);
         return v;

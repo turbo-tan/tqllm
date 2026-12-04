@@ -5,6 +5,7 @@
 //   bias      every stand-in row twice with bias -ln 2                 -> same output again (mass kept)
 //   general   random stand-in rows and biases                          -> matches an FP32 host reference
 #include "qwen2_kernels.cuh"
+#include "device_caps.hpp"
 #include "qwen35_kernels.cuh"
 
 #include <cublas_v2.h>
@@ -93,6 +94,7 @@ static double rel_rms(const std::vector<float> & a, const std::vector<float> & b
 }
 
 int main() {
+    tqllm::skip_test_without_mma("kv_compact");
     const int N = 4096, C = 1024;  // cache positions, stand-in boundary (multiple of 32)
     // the thread's default stream: the synchronous cudaMemcpy calls below are ordered with these kernels (a created
     // blocking stream no longer synchronizes with stream 0 now that it is per thread)

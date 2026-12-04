@@ -1,4 +1,5 @@
 #include <algorithm>
+#include "device_caps.hpp"
 #include "dev_alloc.cuh"
 #include "int8_gemm.cuh"
 
@@ -148,13 +149,7 @@ void int8_i32_to_h_scaled(const int32_t * c, __half * out, int ntok, int ldo, co
     if (ntok > 0 && ldo > 0) i32_scaled_k<__half><<<dim3((ldo + 255) / 256, ntok), 256, 0, s>>>(c, out, ldo, sw, sx);
 }
 
-bool Int8Gemm::supported() {
-    int dev = 0, ma = 0, mi = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return false;
-    cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev);
-    return ma * 10 + mi >= 80;
-}
+bool Int8Gemm::supported() { return tqllm::has_mma_m16n8(); }
 
 bool Int8Gemm::default_on() {
     int dev = 0, ma = 0, mi = 0;

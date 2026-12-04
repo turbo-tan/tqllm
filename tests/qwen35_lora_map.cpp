@@ -1,6 +1,7 @@
 // Qwen3.5 / 3.8 --lora targets (src/models/qwen/qwen35/qwen35_lora_map.hpp): each adapter tensor kind maps to its matrix
 // and, when the load stacked gate + up or q + k + v, to its rows of the stack (Qwen3.8-27B shapes: 24 heads x 256, 4 KV
-// heads, gated attention, FFN 17408). Wrong offsets would add an adapter to another projection's rows (#81).
+// heads, gated attention, FFN 17408), and the linear-attention input projections in their [qkv | z | beta | alpha] stack. Wrong
+// offsets would add an adapter to another projection's rows (#81).
 #include "qwen35_lora_map.hpp"
 
 #include <cstdio>
@@ -28,7 +29,22 @@ int main() {
     check(t("ssm_out", false, true, false).which == LoraTarget::SsmOut, "ssm_out on a linear-attention layer");
     check(t("attn_q", false, true, false).which == LoraTarget::None, "attn_q on a linear-attention layer: refused");
     check(t("ssm_out", true, true, true).which == LoraTarget::None, "ssm_out on a full-attention layer: refused");
-    check(t("attn_qkv", false, true, false).which == LoraTarget::None, "linear-attention input projections: refused");
+    // linear-attention input projections (Qwen3.5-9B shapes: 16 key heads x 128, 32 value heads x 128): [qkv | z | beta | alpha]
+    const tqllm::GdnRows all{tqllm::GdnRows::all, 2 * 16 * 128 + 32 * 128, 32 * 128, 32}, split{tqllm::GdnRows::split, all.qkv, all.z, 32},
+                         sep{tqllm::GdnRows::none, all.qkv, all.z, 32};
+    auto gd = [&](const char * k, const tqllm::GdnRows & g) { return lora_target(k, false, true, H, KV, HD, F, true, false, g); };
+    LoraTarget qkv = gd("attn_qkv", all), z = gd("attn_gate", all), be = gd("ssm_beta", all), al = gd("ssm_alpha", all);
+    check(qkv.which == LoraTarget::GdnQkv && qkv.fused && qkv.row0 == 0 && qkv.rows == all.qkv, "attn_qkv: rows [0, qkv) of the stack");
+    check(z.which == LoraTarget::GdnZ && z.fused && z.row0 == all.qkv && z.rows == all.z, "attn_gate (z): after qkv");
+    check(be.which == LoraTarget::GdnBeta && be.fused && !be.in_ba && be.row0 == all.qkv + all.z && be.rows == 32, "ssm_beta: after z");
+    check(al.which == LoraTarget::GdnAlpha && al.row0 == all.qkv + all.z + 32 && al.rows == 32, "ssm_alpha: after beta (engine order b | a)");
+    LoraTarget be2 = gd("ssm_beta", split), al2 = gd("ssm_alpha", split), z2 = gd("attn_gate", split);
+    check(be2.in_ba && be2.fused && be2.row0 == 0 && al2.in_ba && al2.row0 == 32, "split stack: beta / alpha rows of w_ba");
+    check(!z2.in_ba && z2.row0 == all.qkv, "split stack: z in w_mix after qkv");
+    LoraTarget qkv3 = gd("attn_qkv", sep), al3 = gd("ssm_alpha", sep);
+    check(!qkv3.fused && qkv3.rows == 0 && qkv3.which == LoraTarget::GdnQkv && !al3.fused && al3.which == LoraTarget::GdnAlpha,
+          "unstacked: own matrices, whole");
+    check(t("attn_qkv", true, true, true).which == LoraTarget::None, "attn_qkv on a full-attention layer: refused");
     check(t("token_embd", true, true, true).which == LoraTarget::None, "not a layer matrix: refused");
     std::printf(ok ? "qwen35-lora-map: PASS\n" : "qwen35-lora-map: FAIL\n");
     return ok ? 0 : 1;

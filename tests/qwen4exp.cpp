@@ -55,6 +55,14 @@ int main() {
         bad = valid; bad.kv["qwen4exp.ple.layers"].arr = {3}; rejects([&] { qwen4exp_config(bad); });
         bad = valid; bad.kv["qwen4exp.attention.recurrent_layers"].arr = {1, 0, 1, 0};
         rejects([&] { qwen4exp_config(bad); });
+        {  // llama.cpp layout: block_count counts the MTP block (nextn_predict_layers), arrays have one entry per block
+            auto mtp = valid; mtp.kv["qwen4exp.block_count"].num = 5; mtp.kv["qwen4exp.nextn_predict_layers"].num = 1;
+            mtp.kv["qwen4exp.attention.compress_ratios"].arr = {0, 4, 0, 4, 4};
+            mtp.kv["qwen4exp.attention.recurrent_layers"].arr = {1, 1, 1, 0, 0};
+            const auto m = qwen4exp_config(mtp);
+            require(m.layers == 4 && m.compress_ratios == c.compress_ratios, "block_count with the MTP block: trunk of 4 layers");
+            mtp.kv["qwen4exp.nextn_predict_layers"].num = 5; rejects([&] { qwen4exp_config(mtp); });
+        }
         bad = valid; bad.kv["qwen4exp.expert_used_count"].num = 513.; rejects([&] { qwen4exp_config(bad); });
         bad = valid; bad.kv["qwen4exp.attention.compress_ratios"].arr[1] = 65.; rejects([&] { qwen4exp_config(bad); });
         bad = valid; bad.kv["qwen4exp.ple.eos_token_id"].num = 2147483648.; rejects([&] { qwen4exp_config(bad); });

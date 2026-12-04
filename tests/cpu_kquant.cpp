@@ -1,7 +1,10 @@
 // CPU K-quant expert matvec (src/experts/cpu_kquant.hpp): the AVX2 path equals the portable one, both stay within the
-// int8-activation error of an fp32 dot on dequantize_host's values, for Q2_K .. Q6_K; speed on an expert-sized matrix.
+// int8-activation error of an fp32 dot on dequantize_host's values, for Q2_K / Q3_K / Q4_K / Q5_K / Q6_K; the native K4 / K5 /
+// K6 layouts (the pinned host-expert set, packed by the loaders' kpack.hpp) give the GGUF blocks' results bit for bit, on
+// both paths; speed on an expert-sized matrix.
 #include "../src/experts/cpu_kquant.hpp"
 #include "dequant.hpp"
+#include "kpack.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -142,6 +145,45 @@ int main() {
             }
         }
     }
+    // native layouts: Q4_K -> K4, Q5_K -> K5, Q6_K -> K6, rows [5, 37) of 64 (row addressing), x over 4096 and 512 values
+    for (const uint32_t gg : {12u, 13u, 14u})
+        for (const int kc : {4096, 512}) {
+            const uint32_t kt = gg == 12 ? tqllm::cpu::kK4 : gg == 13 ? tqllm::cpu::kK5 : tqllm::cpu::kK6;
+            const int64_t rb = tqllm::cpu::kq_row_bytes(gg, kc), nb = int64_t(rows) * kc / 256, bb = rb / (kc / 256);
+            std::vector<uint8_t> W(size_t(rb * rows));
+            for (auto & b : W) b = uint8_t(rng());
+            for (int64_t blk = 0; blk < nb; ++blk) {
+                uint8_t * p = W.data() + blk * bb;
+                const uint16_t d = uint16_t(0x1400 + rng() % 0x0800), m = uint16_t(0x1000 + rng() % 0x0800);
+                std::memcpy(p + (gg == 14 ? 208 : 0), &d, 2);
+                if (gg != 14) std::memcpy(p + 2, &m, 2);
+            }
+            const int cb = int(tqllm::cpu::kq_row_bytes(kt, 256)), ab = int(tqllm::cpu::kq_aux_row_bytes(kt, 256));
+            std::vector<uint8_t> codes(size_t(nb * cb)), aux(size_t(nb * ab));
+            for (int64_t blk = 0; blk < nb; ++blk) {
+                const uint8_t * src = W.data() + blk * bb;
+                uint8_t * c = codes.data() + blk * cb, * a = aux.data() + blk * ab;
+                if (gg == 12) tqllm::kpack::q4k(src, c, a);
+                else if (gg == 13) tqllm::kpack::q5k(src, c, a);
+                else tqllm::kpack::q6k(src, c, a);
+            }
+            std::vector<float> x(static_cast<size_t>(kc));
+            std::normal_distribution<float> nd(0.f, 1.f);
+            for (auto & v : x) v = nd(rng);
+            tqllm::cpu::Xq xq;
+            tqllm::cpu::quantize_x(x.data(), kc, xq);
+            const int r0 = 5, r1 = 37;
+            std::vector<float> g_fast(r1 - r0), g_ref(r1 - r0), k_fast(r1 - r0), k_ref(r1 - r0);
+            tqllm::cpu::kq_matvec(gg, W.data(), kc, xq, r0, r1, g_fast.data());
+            tqllm::cpu::kq_matvec_scalar(gg, W.data(), kc, xq, r0, r1, g_ref.data());
+            tqllm::cpu::kq_matvec(kt, codes.data(), aux.data(), kc, xq, r0, r1, k_fast.data());
+            tqllm::cpu::kq_matvec_scalar(kt, codes.data(), aux.data(), kc, xq, r0, r1, k_ref.data());
+            const bool ok_fast = !std::memcmp(g_fast.data(), k_fast.data(), g_fast.size() * 4);
+            const bool ok_ref = !std::memcmp(g_ref.data(), k_ref.data(), g_ref.size() * 4);
+            std::printf("type %u as engine %u, %d cols: avx2 %s, scalar %s\n", gg, kt, kc, ok_fast ? "bit-identical" : "DIFFERS",
+                        ok_ref ? "bit-identical" : "DIFFERS");
+            if (!ok_fast || !ok_ref) ++failures;
+        }
     {  // speed: one GLM expert gate matrix, 2048 x 4096 Q2_K, single thread
         const int R = 2048, C = 4096;
         std::vector<uint8_t> W(size_t(tqllm::cpu::kq_row_bytes(10, C) * R), 0x55);
@@ -194,6 +236,21 @@ int main() {
                             double(R) * C * M / sec / 1e9);
             }
         }
+    }
+    {  // the same expert in the pinned K4 / K5 layout
+        std::vector<uint8_t> gu(size_t(tqllm::cpu::kq_row_bytes(tqllm::cpu::kK4, 2048) * 1024), 0x37), ga(size_t(tqllm::cpu::kq_aux_row_bytes(tqllm::cpu::kK4, 2048) * 1024), 0x11);
+        std::vector<uint8_t> dn(size_t(tqllm::cpu::kq_row_bytes(tqllm::cpu::kK5, 512) * 2048), 0x37), da(size_t(tqllm::cpu::kq_aux_row_bytes(tqllm::cpu::kK5, 512) * 2048), 0x11);
+        std::vector<float> x(2048, 0.25f), y(2048);
+        tqllm::cpu::Xq xq, aq;
+        tqllm::cpu::quantize_x(x.data(), 2048, xq);
+        tqllm::cpu::quantize_x(x.data(), 512, aq);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 50; ++i) {
+            tqllm::cpu::kq_matvec(tqllm::cpu::kK4, gu.data(), ga.data(), 2048, xq, 0, 1024, y.data());
+            tqllm::cpu::kq_matvec(tqllm::cpu::kK5, dn.data(), da.data(), 512, aq, 0, 2048, y.data());
+        }
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / 50;
+        std::printf("K4/K5 expert (pinned layout), one thread: %.0f us (%.1f GB/s)\n", s * 1e6, double(gu.size() + ga.size() + dn.size() + da.size()) / s / 1e9);
     }
     if (failures) return 1;
     std::puts("cpu_kquant: ok");

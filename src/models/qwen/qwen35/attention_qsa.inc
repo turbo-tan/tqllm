@@ -54,17 +54,23 @@ void attention_mq256_qsa(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, cons
     if (!par || !sel || h <= 0 || kh <= 0 || h % kh || h / kh > 16 || nq <= 0 || nsplit < 1 || (nq > 8 && !dep))
         throw std::invalid_argument("QSA attention: two-part verify block, <= 16 heads per KV head");
     constexpr int KS = DIM + 8;
-    const size_t smem = (size_t(MQ_MAXROWS) + 4 * MQ_TILE) * KS * 2 + size_t(MQ_MAXROWS) * (MQ_TILE + 4) * 4;
-    static bool configured = false;
-    if (!configured) {
-        cudaFuncSetAttribute(attn_mq_k<DIM, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
-        configured = true;
+    auto smem_of = [&](bool sb) { return (size_t(MQ_MAXROWS) + (sb ? 2 : 4) * MQ_TILE) * KS * 2 + size_t(MQ_MAXROWS) * (MQ_TILE + 4) * 4; };
+    const bool v70 = tqllm_dev::attn_volta();
+    static const bool sb = tqllm_dev::smem_optin() < smem_of(false);  // V100: one K/V tile buffer
+    const size_t smem = smem_of(sb);
+    if (!v70) {  // sm_80 kernels opt in on their first use
+        static const bool configured = (sb ? tqllm_dev::set_dyn_smem(attn_mq_k<DIM, false, false, true, true>, smem, "attn_mq_k QSA (single buffer)")
+                                           : tqllm_dev::set_dyn_smem(attn_mq_k<DIM, false, false, true>, smem, "attn_mq_k QSA"), true);
+        (void)configured;
     }
     // a block that crosses `from`: the dense cache part first, then the sparse rows' partials replace theirs
     if (mixed) mq_launch<false, false>(q, kc, vc, nullptr, nullptr, y, part, dseq0, nq, h, kh, scale, nsplit, s, 0, par, dep);
     // the cache-part kernel, one row per grid z over that row's selected keys (every split of a sparse row is written)
-    attn_mq_k<DIM, false, false, true><<<dim3(kh, nsplit, nq), DIM, smem, s>>>(q, kc, vc, nullptr, nullptr, part, dseq0, nq, h, kh,
-                                                                              scale, nsplit, 0, nsplit + 1, 1, dep, sel, from);
+#define TQ_QSA_MQ(SBV) attn_mq_k<DIM, false, false, true, SBV><<<dim3(kh, nsplit, nq), DIM, smem, s>>>(q, kc, vc, nullptr, nullptr, part, dseq0, nq, h, kh, \
+                                                                              scale, nsplit, 0, nsplit + 1, 1, dep, sel, from)
+    if (v70) volta_mq_part(q, kc, vc, nullptr, nullptr, VoltaKv::bf16, part, dseq0, nq, h, kh, scale, nsplit, 0, nsplit + 1, 1, dep, sel, from, nq, s);
+    else if (sb) TQ_QSA_MQ(true); else TQ_QSA_MQ(false);
+#undef TQ_QSA_MQ
     attn_blk_k<DIM><<<dim3(h, nq), DIM, 0, s>>>(q, kc, vc, part, dseq0, par, dep, h, kh, scale, nsplit, nsplit + 1, y);
 }
 
@@ -82,12 +88,13 @@ static void ctv_qsa_launch(const __nv_bfloat16 * q, const void * kc, const void 
                            const int32_t * sel, int from, bool mixed) {
     const int g = h / kh, chunk = std::max(1, std::min(8, ctv::MAXR / g));
     if (h % kh || g > ctv::MAXR || nq <= 0 || !sel) throw std::invalid_argument("QSA attention (turbo KV): invalid shape");
+    if (tqllm_dev::attn_volta()) throw std::invalid_argument("QSA attention (turbo KV): no Volta kernel; use the BF16 KV cache");
     for (int off = 0; mixed && off < nq; off += chunk)
         ctv_launch<T4K, T4V>(q + int64_t(off) * h * 256, kc, vc, ksc, y + int64_t(off) * h * 256, part, dseq0, std::min(chunk, nq - off),
                              h, kh, scale, nsplit, s, off);
     static bool configured = false;
     if (!configured) {
-        cudaFuncSetAttribute(attn_ctv_k<T4K, T4V, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(ctv::smem(T4K, T4V)));
+        tqllm_dev::set_dyn_smem(attn_ctv_k<T4K, T4V, true>, int(ctv::smem(T4K, T4V)), "attn_ctv_k<T4K, T4V, true>");
         configured = true;
     }
     attn_ctv_k<T4K, T4V, true><<<dim3(kh, nsplit, nq), 256, ctv::smem(T4K, T4V), s>>>(q, kc, static_cast<const uint8_t *>(vc), ksc, part,

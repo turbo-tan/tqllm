@@ -1,4 +1,5 @@
 #include "tq3_expert_cache.hpp"
+#include "device_caps.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -122,4 +123,7 @@ static void run() {
     require(rejected, "cache ignored device budget");
     std::puts("bounded TQ3 expert cache: cold/warm, eviction, layer ownership, duplicate/per-expert assignments, clear, bounds: PASS");
 }
-int main() { try { run(); return 0; } catch (const std::exception & error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; } }
+int main() {
+    tqllm::skip_test_without_mma("expert_cache");
+    try { run(); return 0; } catch (const std::exception & error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
+}

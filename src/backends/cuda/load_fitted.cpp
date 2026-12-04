@@ -3,7 +3,9 @@
 #include "tqllm/model.hpp"
 #include "debug.hpp"
 #include "../../engine/fit_context.hpp"
+#include "../../models/qwen/qwen35/qwen35_rules.hpp"
 #include "dev_alloc.cuh"
+#include "attn_route.hpp"
 #include "qwen2_kernels.cuh"
 #include "cuda_engines.hpp"
 #include "nlohmann/json.hpp"
@@ -82,19 +84,39 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
     // MoE experts in host memory: --moe-host-mb auto takes what the file needs beyond the free device memory (2 GiB left for
     // KV, buffers and the runtime; the steps below settle the rest); a VRAM cache of recently used host experts (--moe-cache-mb
     // auto) moves the same MiB of experts to host, so the device holds what it would without it
+    long pool_floor = 0;  // adaptive residency with an auto pool: the pool gives VRAM before slower steps (fit_pool_give)
     if (opt.moe_host_mb != 0 || opt.moe_cache_mb > 0) {
         bool moe = false;
+        int stage_layers = 0;  // qwen35moe --exact off with moe_cpu_share 1: CPU threads serve every host expert in decode
+        long expert_mb = 0;    // adaptive residency (one slot): the trunk's routed experts, the pool sized from them
         try {
             const auto g = gguf_open(path);
             const std::string arch = g.has("general.architecture") ? g.str("general.architecture") : std::string();
             moe = g.num(arch + ".expert_count", 0) > 0;
+#if defined(__x86_64__)
+            const bool cpu_isa = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+            const int trunk = int(g.num(arch + ".block_count", 0) - g.num(arch + ".nextn_predict_layers", 0));
+            const bool cpu_experts = moe && arch == "qwen35moe" && tqllm::qwen35::moe_cpu_experts_allowed(opt.exact, 1, cpu_isa);
+            const bool resident = tqllm::qwen35::moe_resident_on(cpu_experts, slots,
+                                                                 tqllm::debug_on("moe_resident") && tqllm::debug_int("moe_resident") == 0);
+            if (cpu_experts && (resident || tqllm::qwen35::moe_cpu_serves_all(tqllm::qwen35::moe_cpu_share(tqllm::debug_cstr("moe_cpu_share")))))
+                stage_layers = trunk;
+            if (resident) {
+                uint64_t b = 0;
+                for (int l = 0; l < trunk; ++l)
+                    for (const char * w : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
+                        if (const auto it = g.tensors.find("blk." + std::to_string(l) + "." + w); it != g.tensors.end()) b += it->second.bytes;
+                expert_mb = long(b >> 20);
+            }
+#endif
         } catch (const std::exception &) {}
         if (!moe) opt.moe_host_mb = 0, opt.moe_cache_mb = 0;
         std::error_code ec;
         const uint64_t file_b = std::filesystem::file_size(path, ec);
         const bool host_auto_mb = opt.moe_host_mb < 0, cache_auto = opt.moe_cache_mb < 0;
-        const MoePlace mp = moe_auto_place(ec ? 0 : file_b, free0, opt.moe_host_mb, opt.moe_cache_mb);
+        const MoePlace mp = moe_auto_place(ec ? 0 : file_b, free0, opt.moe_host_mb, opt.moe_cache_mb, size_t(2) << 30, stage_layers, expert_mb);
         opt.moe_host_mb = mp.host_mb, opt.moe_cache_mb = mp.cache_mb;
+        if (cache_auto) pool_floor = mp.floor_mb;
         if (moe && (host_auto_mb || (cache_auto && mp.cache_mb)))
             std::fprintf(stderr, "tqllm: fit: MoE experts in host memory %ld MiB%s, host-expert cache %ld MiB%s (%.2f GB free on the device)\n",
                          mp.host_mb, host_auto_mb ? " (--moe-host-mb auto)" : "", mp.cache_mb, cache_auto ? " (--moe-cache-mb auto)" : "",
@@ -154,6 +176,29 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
         if (!margin) return make_qwen35_engine(path, tok, c, slots, opt);
         return fit_try_load([&] { return make_qwen35_engine(path, tok, c, slots, opt); }, [] { cudaGetLastError(); });
     };
+    // The placement fit_place computes from a load with all KV, the int8 LM head and the embeddings in host memory (fr free
+    // there; hb / eb the head's / embeddings' device bytes): KV, head and embeddings brought back while the margin holds,
+    // the resident expert pool sized with them. Sets opt and returns true when the placement differs from that load's.
+    auto place_from = [&](size_t fr, size_t round_b, size_t token_b, size_t hb, size_t eb) {
+        FitPlace p = fit_place(ctx, fr, margin, round_b, token_b, hb, eb, user_head, user_embed);
+        bool pool_moved = false;
+        if (const FitPoolKv pk = fit_pool_plan(opt.moe_cache_mb, pool_floor, ctx, fr, margin, round_b, token_b, p.kv_host);
+            pk.cache_mb != opt.moe_cache_mb) {
+            std::fprintf(stderr, "tqllm: fit: resident expert pool %ld -> %ld MiB (%u KV positions on the GPU)\n",
+                         opt.moe_cache_mb, pk.cache_mb, ctx - pk.kv_host);
+            opt.moe_cache_mb = pk.cache_mb, p.kv_host = pk.kv_host, pool_moved = true;
+        }
+        if (pool_floor > 0) p.head_host = p.embed_host = true;  // their MiB serve experts (fit_pool_plan)
+        const bool head = opt.head_host && p.head_host, emb = opt.embed_host && p.embed_host;  // only ever brought back
+        if (!(p.kv_host < uint32_t(opt.kv_host) || head != opt.head_host || emb != opt.embed_host || pool_moved)) return false;
+        opt.kv_host = p.kv_host, opt.head_host = head, opt.embed_host = emb;
+        planned = returned = true;
+        std::fprintf(stderr, "tqllm: fit: %.2f GB free with all KV in host memory: last %u positions stay there%s%s\n",
+                     double(fr) / 1e9, p.kv_host, probe_head && !head ? ", int8 LM head back on the GPU" : "",
+                     probe_embed && !emb ? ", token embeddings back on the GPU" : "");
+        return true;
+    };
+    size_t short_kv = 0, short_head = 0, short_embed = 0, short_round = 0, short_token = 0;  // the last short load's sizes
     for (int step = 0;;) {
         std::unique_ptr<Engine> e = load(ctx);
         size_t fr = 0, tot = 0;
@@ -162,16 +207,8 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
                 measuring = false;
                 host_ok = uint32_t(opt.kv_host);
                 probe_head = opt.head_host, probe_embed = opt.embed_host;
-                const FitPlace p = fit_place(ctx, fr, margin, e->kv_round_bytes(), e->kv_token_bytes(), e->host_placed_bytes(true),
-                                             e->host_placed_bytes(false), user_head, user_embed);
-                const bool head = opt.head_host && p.head_host, emb = opt.embed_host && p.embed_host;  // only ever brought back
-                if (p.kv_host < uint32_t(opt.kv_host) || head != opt.head_host || emb != opt.embed_host) {
+                if (place_from(fr, e->kv_round_bytes(), e->kv_token_bytes(), e->host_placed_bytes(true), e->host_placed_bytes(false))) {
                     e.reset();
-                    opt.kv_host = p.kv_host, opt.head_host = head, opt.embed_host = emb;
-                    planned = returned = true;
-                    std::fprintf(stderr, "tqllm: fit: %.2f GB free with all KV in host memory: last %u positions stay there%s%s\n",
-                                 double(fr) / 1e9, p.kv_host, probe_head && !head ? ", int8 LM head back on the GPU" : "",
-                                 probe_embed && !emb ? ", token embeddings back on the GPU" : "");
                     continue;
                 }
             }
@@ -265,6 +302,8 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
         }
         const bool loaded = bool(e);
         const size_t token_b = e ? e->kv_token_bytes() : 0;
+        if (e) short_kv = e->kv_device_bytes(), short_head = e->host_placeable_bytes(true), short_embed = e->host_placeable_bytes(false),
+               short_round = e->kv_round_bytes(), short_token = token_b;
         e.reset();
         std::string what;
         if (planned) {  // the computed placement missed: the measured head / embedding placement, then the KV step refines
@@ -278,7 +317,25 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
             opt.kv_host = ctx;
             measuring = measured = true;
             step = 2;  // the embedding / head steps are applied; next come the result-changing ones (only if this is short too)
+            // the measuring load's free memory follows from this one: + its device KV, int8 head and embeddings (the
+            // engine reports them). Plan from that and load once more (V100 A3B: 3 loads -> 2); a planned miss falls back
+            // to the KV steps as before
+            const size_t eb = user_embed ? 0 : short_embed;
+            const size_t fr_m = fr + short_kv + short_head + eb;
+            if (loaded && short_kv && fr_m >= margin) {  // no int8 head (two-stage 4-bit head only): short_head 0
+                measuring = false;
+                host_ok = ctx;
+                probe_head = true, probe_embed = opt.embed_host;
+                std::fprintf(stderr, "tqllm: fit: %.2f GB free (< %.2f GB margin); %.2f GB with all KV, the int8 LM head and token "
+                                     "embeddings in host memory (computed, no measuring load)\n", double(fr) / 1e9, double(margin) / 1e9,
+                             double(fr_m) / 1e9);
+                if (!place_from(fr_m, short_round, short_token, short_head, eb)) planned = true;  // the all-host placement as is
+                continue;
+            }
             what = "all KV, the int8 LM head and token embeddings to host memory (measuring)";
+        } else if (const long give = step >= 2 ? fit_pool_give(opt.moe_cache_mb, pool_floor, loaded, fr, margin) : 0; give > 0) {
+            opt.moe_cache_mb -= give;  // before KV to host, smaller prefill buffers, compact KV, weight blocks, context
+            what = "resident expert pool " + std::to_string(opt.moe_cache_mb) + " MiB (" + std::to_string(give) + " MiB back to the GPU)";
         } else for (bool applied = false; !applied; ++step) {
             switch (step) {
             case 0: if (!opt.embed_host) { opt.embed_host = true; what = "token embeddings to host memory"; applied = true; } break;
@@ -286,7 +343,8 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
             case 2: if (!user_pf) { opt.ubatch = 1024; what = "prefill buffers 1024"; applied = true; } break;
             case 3: if (!user_pf) { opt.ubatch = 512; what = "prefill buffers 512"; applied = true; } break;
             // q4 K + trellis 2-bit V: lowest KLD of the compact caches at 64K-200K (results/20261006_kv_longctx_kld)
-            case 4: if (!user_kv) { opt.kv = "q4/tcq2"; what = "KV cache q4/tcq2"; applied = true; } break;
+            // below sm_80 only the BF16 cache has attention kernels
+            case 4: if (!user_kv && !tqllm_dev::attn_volta()) { opt.kv = "q4/tcq2"; what = "KV cache q4/tcq2"; applied = true; } break;
             case 5: if (!opt.gemm_rows) { opt.gemm_rows = 2048; what = "prefill FP16 weight blocks of 2048 rows"; applied = true; } break;
             case 6:  // KV tail to host memory (exact; decode reads it over PCIe) before giving up context
             case 7:  // refine while each step frees memory (the per-token estimate undershoots: buffers grow with the tail)

@@ -1,6 +1,7 @@
 // Shape autotuning under a full device: the tuning scratch must fail closed (throw, context still usable),
 // not launch its timing kernels on null buffers (a sticky illegal address seen by the next unrelated CUDA call).
 #include "quant_kernels.cuh"
+#include "device_caps.hpp"
 #include "device_cap.h"
 
 #include <cuda_runtime.h>
@@ -46,6 +47,7 @@ static void check_case(const char * name, const std::function<void()> & tune) {
 }
 
 int main() {
+    tqllm::skip_test_without_mma("tune_oom");
     // filling the device on unified memory (GB10) takes the host's memory too and has hung a box: skip there
     int dev = 0, integrated = 0;
     if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess && integrated) {

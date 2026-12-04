@@ -134,10 +134,17 @@ Generated from `config/debug_keys.yaml`.
 | `memlog` |  | device memory per load stage |
 | `minimax_dump` | FILE | MiniMax: the residual stream after every layer, {int32 layer, pos, n; float [n][H]} records (tools/minimax_ref.py) |
 | `minimax_routes` | FILE | MiniMax: int64 routing counts [layers][experts] at exit (includes rejected verify rows) |
+| `moe_cpu_share` | R | qwen35moe host experts: the CPU set's share of the host set's profiled routing, 0-1 (A/B; adaptive residency uses 1) |
+| `moe_cpu_stats` |  | qwen35moe CPU expert pool: CPU time per job and GPU + handoff time between jobs, every 4000 jobs |
+| `moe_cpu_threads` | N | qwen35moe CPU expert threads (0: no CPU experts; default one per physical core but one) |
 | `moe_dump` | DIR[@L] | qwen35 MoE expert inputs of prefill chunks, layer L only with @L; Flash-Next: moe_dump:A-B:DIR, the routed experts' FP16 inputs and routes of trunk layers A..B per forward, for expert quantisers |
 | `moe_nan` |  | Flash-Next decode split path: every layer call's routed-expert outputs checked for non-finite values; synchronises, slow |
 | `moe_profile` | FILE | qwen35 MoE: per-layer expert routing counts written at exit |
+| `moe_res_trace` | FILE | qwen35moe adaptive residency: committed routing per position to FILE (offline policy studies) |
+| `moe_resident` | 0 | qwen35moe host experts: 0 turns adaptive residency off (static CPU set, A/B) |
+| `mtp_depth` | N | Qwen4 Metal: override native MTP speculative draft depth (0 disables MTP) |
 | `mtp_eager` |  | one-token MTP draft passes eagerly instead of as captured graphs: A/B, same results |
+| `mtp_tau` | X | Qwen4 Metal: confidence floor on trailing MTP drafts d2+ (drop uncertain trailing drafts before verify) |
 | `no_far` |  | drafter ring window only |
 | `no_guess` |  | Flash-Next: no next-layer expert guess copies in decode: A/B of the guess prefetch |
 | `no_matrix_unit` |  | the M1-M4 paths on an M5: MLX affine weights, no tensor-op attention |

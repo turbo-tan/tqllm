@@ -42,7 +42,7 @@ void set_dedup_mt(int fmt, int paired_mt, int single_mt);
 // groups[z cap + j] (j < counts[z]), input row groups[] / div, writes y[groups[] * rows + r] (bf16).
 size_t mmq_act_bytes(int rows, int k);
 void mmq_quantize_act(const __half * x, int rows, int k, void * yq, cudaStream_t, bool ds4 = false);  // ds4: IQ1_S's scale + sum layout
-void mmq_quantize_act_rows(const __half * x, int rows, int k, const int * rows_of, const int * counts, int cap, int slots, void * yq, cudaStream_t);
+void mmq_quantize_act_rows(const __half * x, int rows, int k, const int * rows_of, const int * counts, int cap, int slots, void * yq, cudaStream_t, bool ds4 = false);
 int mmq_max_tiles(int cap, int slots);
 size_t mmq_warm();  // load the MMQ kernels now; returns the device bytes it cost
 bool mmq_supports(int fmt, int k);
@@ -348,6 +348,21 @@ void q5k_to_i8(const void * q5k, int8_t * w8, __half * sc, int rows, int k, cuda
 // logits[n][r] = sum_k W[r][k] x[n][k], x BF16 [n][k] (not rotated), FP16 tensor cores, ncols 1..12. Output FP32.
 void i8h_matvec(const int8_t * w8, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols,
                 cudaStream_t);
+// High-CTA warp/block-per-row I8H matvec for ncols 1..8 (k % 64 == 0): saturates wide GPUs on short matrices (260/512 rows).
+void i8h_matvec_fast(const int8_t * w8, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols,
+                     cudaStream_t);
+void i8h_matvec_fast_ld(const int8_t * w8, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols,
+                        cudaStream_t, int ldy = 0);
+void i8h_gate_up_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu, const __half * su, const __half * xh,
+                        float * y, __half * yh, int rows, int k, int ncols, cudaStream_t);
+void i8h_matvec_fast_split(const int8_t * w8, const __half * sc, const __half * xh, __half * lowh, float * inject,
+                           int lr, int streams, int k, int ncols, cudaStream_t);
+void i8h_matvec_fast_pair(const int8_t * wa, const __half * sa, const int8_t * wb, const __half * sb,
+                          const __half * xh, float * ya, float * yb, int rows, int k, int ncols, cudaStream_t);
+// Fused Q6_K hc_*_up (4*h x 256) + hc_mix_rs (4 streams -> h): zero logits DRAM round-trip, 100% active warps.
+void k6_hc_up_mix_rs(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * lowh,
+                     const float * rs_x, const float * rs, const float * rs_gamma,
+                     float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t);
 // FP32 [rows][k] -> int8 + FP16 scale per 16 (symmetric, max-abs / 127), the i8h_matvec format.
 void i8h_quantize(const float * x, int8_t * w8, __half * sc, int64_t n, cudaStream_t);
 // Same as i8h_matvec with BF16 output.

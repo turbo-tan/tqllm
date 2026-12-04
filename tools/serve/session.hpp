@@ -8,6 +8,7 @@
 #endif
 #include <src/core/debug.hpp>
 #include "json_out.hpp"
+#include "readouts.hpp"
 
 #if TQLLM_WITH_CUDA
 #include <cuda_runtime.h>
@@ -113,11 +114,15 @@ inline SamplingDefaults & sampling_defaults() {
     return d;
 }
 
-// --lora adapters (ids in load order) and the scales requests without a "lora" field run with (POST /lora-adapters)
+// --lora adapters (ids in load order) and the scales requests without a "lora" field run with (POST /lora-adapters).
+// A tqSense model's causal modes are adapters too (ids 0 .. in file order, before the --lora files); a request picks one
+// with "mode" (apply_mode), and its embedding modes serve POST /v1/embeddings.
 struct LoraDefaults {
     std::mutex mu;
     std::vector<std::string> paths;
     std::vector<float> scales;
+    struct Mode { std::string name; int id = -1; float scale = 1.f; };  // id -1: an embedding mode
+    std::vector<Mode> modes;
 };
 inline LoraDefaults & lora_defaults() {
     static LoraDefaults d;
@@ -146,9 +151,27 @@ inline bool read_lora_list(const tqllm::Json & x, std::vector<float> & scales, s
     return true;
 }
 
+// "mode": "base" runs every adapter at 0; a causal mode runs its adapter at the mode's scale and the others at 0
+inline bool apply_mode(const std::string & mode, std::vector<float> & scales, std::string & error) {
+    const auto & ld = lora_defaults();
+    std::string names = "base";
+    for (const auto & m : ld.modes) names += ", " + m.name;
+    if (mode == "base") { std::fill(scales.begin(), scales.end(), 0.f); return true; }
+    for (const auto & m : ld.modes) {
+        if (m.name != mode) continue;
+        if (m.id < 0) { error = "mode \"" + mode + "\" is an embedding mode: POST /v1/embeddings"; return false; }
+        std::fill(scales.begin(), scales.end(), 0.f);
+        scales[size_t(m.id)] = m.scale;
+        return true;
+    }
+    error = ld.modes.empty() ? "\"mode\" needs a tqSense model (this one has no modes)" : "unknown mode \"" + mode + "\" (modes: " + names + ")";
+    return false;
+}
+
 struct ChatRequest {
     std::shared_ptr<Monitor::Request> observation;  // server-owned counters; never parsed from client JSON
     std::string prompt_text;
+    std::vector<uint32_t> prompt_ids;  // /v1/completions "prompt" given as token ids (OpenAI): used as they are
     std::vector<std::string> stop;
     uint32_t max_tokens = 64;
     bool chat = true;
@@ -170,6 +193,15 @@ struct ChatRequest {
     float frequency_penalty = sampling_defaults().frequency_penalty;
     uint64_t seed = 0;
     std::vector<float> lora;  // scale per --lora adapter for this request (empty: none loaded)
+    std::string mode;         // the tqSense mode it named ("": none)
+    // logprobs of the first generated token: -1 none, else the number of most likely alternatives (OpenAI top_logprobs);
+    // logprob_ids: also these tokens' logprobs (tqLLM extension "logprob_token_ids": an option-code readout)
+    int top_logprobs = -1;
+    std::vector<uint32_t> logprob_ids;
+    std::vector<Readout> readouts;  // tqSense readouts (readouts.hpp): next-token log-probs at prompt positions, one prefill
+    // "prompt": [[ids], ...]: several prompts in one call, each with its readouts (tqserve runs them back to back)
+    std::vector<std::vector<uint32_t>> batch_prompts;
+    std::vector<std::vector<Readout>> batch_readouts;
     bool ignore_eos = false;  // decode to max_tokens through end-of-sequence tokens (vLLM / llama.cpp field)
     bool stream = false;  // SSE (chat.completion.chunk / text_completion chunks, final usage + timings, [DONE])
     std::vector<std::string> images;  // image_url parts in prompt order (data: URIs)
@@ -265,6 +297,41 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
         if (const auto * x = root.get("lora"); x && x->kind != tqllm::Json::Null) {
             std::fill(req.lora.begin(), req.lora.end(), 0.f);
             if (!read_lora_list(*x, req.lora, req.error)) return req;
+        }
+        if (const auto * x = root.get("mode"); x && x->kind != tqllm::Json::Null) {
+            if (x->kind != tqllm::Json::String) { req.error = "\"mode\" must be a string"; return req; }
+            if (const auto * l = root.get("lora"); l && l->kind != tqllm::Json::Null) { req.error = "give \"mode\" or \"lora\", not both"; return req; }
+            if (!apply_mode(x->str, req.lora, req.error)) return req;
+            req.mode = x->str;
+        }
+        {  // logprobs (first generated token only): chat "logprobs": true + "top_logprobs": k; completions "logprobs": k
+            const auto * lp = root.get("logprobs");
+            const auto * tl = root.get("top_logprobs");
+            const auto * ids = root.get("logprob_token_ids");
+            auto count = [&](const tqllm::Json * v, const char * key, int & out) {
+                if (v->kind != tqllm::Json::Number || v->num < 0 || v->num > 20 || std::floor(v->num) != v->num) {
+                    req.error = std::string("\"") + key + "\" must be an integer from 0 to 20"; return false;
+                }
+                out = int(v->num);
+                return true;
+            };
+            if (lp && lp->kind == tqllm::Json::Bool && lp->num != 0) req.top_logprobs = 0;
+            else if (lp && lp->kind == tqllm::Json::Number && !count(lp, "logprobs", req.top_logprobs)) return req;
+            if (tl && tl->kind != tqllm::Json::Null) {
+                if (req.top_logprobs < 0) { req.error = "\"top_logprobs\" needs \"logprobs\": true"; return req; }
+                if (!count(tl, "top_logprobs", req.top_logprobs)) return req;
+            }
+            if (ids && ids->kind != tqllm::Json::Null) {
+                if (ids->kind != tqllm::Json::Array || ids->arr.size() > 4096) { req.error = "\"logprob_token_ids\" must be an array of up to 4096 token ids"; return req; }
+                for (const auto & v : ids->arr) {
+                    if (v.kind != tqllm::Json::Number || v.num < 0 || v.num > 4294967295.0 || std::floor(v.num) != v.num) {
+                        req.error = "\"logprob_token_ids\" must hold token ids"; return req;
+                    }
+                    req.logprob_ids.push_back(uint32_t(v.num));
+                }
+                req.top_logprobs = std::max(req.top_logprobs, 0);
+            }
+            if (req.top_logprobs >= 0 && req.stream) { req.error = "logprobs are returned without \"stream\" only"; return req; }
         }
 
         auto num = [&](const char * key, double & v) {
@@ -396,15 +463,17 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 if (const auto * rk = root.get("chat_template_kwargs"); rk && rk->kind == tqllm::Json::Object)
                     for (const auto & [k, v] : rk->obj) put(k, v);
                 // the resolved effort (minimal/high/max mapped as above): the request's (top level or kwargs) first, then
-                // the server's --chat-template-kwargs, then --reasoning-effort. Without the last step the template's own
-                // default (xhigh) won whenever neither the request nor the server kwargs set one, ignoring
-                // --reasoning-effort.
+                // the server's --chat-template-kwargs, then --reasoning-effort when thinking is on. Skipping the default
+                // effort when thinking is off avoids conflicts in templates that forbid enable_thinking=false with an
+                // active reasoning_effort (e.g. Qwen4).
                 const auto * rkw = root.get("chat_template_kwargs");
                 const bool request_effort = root.get("reasoning_effort") ||
                                             (rkw && rkw->kind == tqllm::Json::Object && rkw->get("reasoning_effort"));
                 const bool server_kwargs_effort = default_kwargs && default_kwargs->kind == tqllm::Json::Object &&
                                                   default_kwargs->get("reasoning_effort");
-                if (request_effort || !server_kwargs_effort) {
+                // thinking off and no effort in the request: none (Qwen4's template refuses enable_thinking=false with
+                // any effort but "off"; Qwen3.8 reads the effort only when thinking)
+                if (request_effort || (!server_kwargs_effort && req.thinking)) {
                     tqllm::Json ev;
                     ev.kind = tqllm::Json::String;
                     ev.str = effort;
@@ -593,11 +662,27 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
             if (!req.thinking) req.prompt_text += "\n</think>\n\n";
         } else {
             const auto * prompt = root.get("prompt");
-            if (!prompt || prompt->kind != tqllm::Json::String || prompt->str.empty()) {
-                req.error = "prompt must be a non-empty string";
+            if (prompt && prompt->kind == tqllm::Json::Array && !prompt->arr.empty() && prompt->arr[0].kind == tqllm::Json::Array) {
+                if (!parse_readout_batch(*prompt, root.get("readouts"), req.batch_prompts, req.batch_readouts, req.error)) return req;
+                if (req.stream) { req.error = "a list of prompts is answered without \"stream\" only"; return req; }
+            } else if (prompt && prompt->kind == tqllm::Json::Array && !prompt->arr.empty()) {  // token ids
+                for (const auto & v : prompt->arr) {
+                    if (v.kind != tqllm::Json::Number || v.num < 0 || v.num > 4294967295.0 || std::floor(v.num) != v.num) {
+                        req.error = "prompt must be a non-empty string or a list of token ids";
+                        return req;
+                    }
+                    req.prompt_ids.push_back(uint32_t(v.num));
+                }
+            } else if (!prompt || prompt->kind != tqllm::Json::String || prompt->str.empty()) {
+                req.error = "prompt must be a non-empty string or a list of token ids";
                 return req;
+            } else {
+                req.prompt_text = prompt->str;
             }
-            req.prompt_text = prompt->str;
+        }
+        if (const auto * ro = root.get("readouts"); ro && ro->kind != tqllm::Json::Null && req.batch_prompts.empty()) {
+            if (req.stream) { req.error = "readouts are returned without \"stream\" only"; return req; }
+            if (!parse_readouts(*ro, req.prompt_ids.size(), req.readouts, req.error)) return req;
         }
         req.ok = true;
     } catch (const std::exception & e) {
@@ -610,7 +695,22 @@ struct ToolCall {
     std::string name, arguments;  // arguments: JSON object text
 };
 
+// logprobs of the first generated token (natural log, softmax over the full vocabulary of the logits it was picked from)
+struct TokenLogprob {
+    uint32_t id = 0;
+    double logprob = 0;
+    std::string token;  // the decoded piece
+};
+struct FirstLogprobs {
+    bool ok = false;
+    TokenLogprob chosen;
+    std::vector<TokenLogprob> top, asked;  // top: most likely first; asked: logprob_token_ids in request order
+};
+
 struct DecodeResult {
+    FirstLogprobs first;
+    std::vector<Readout> readouts;            // the request's readouts, answered in readout_lp
+    std::vector<std::vector<double>> readout_lp;
     std::string text;
     std::string reasoning;  // thinking text (before </think>) when the request thinks
     std::vector<ToolCall> tool_calls;
@@ -625,6 +725,88 @@ struct DecodeResult {
 };
 
 inline void extract_tool_calls(DecodeResult & r);
+
+// "logprobs":{...}, of the first generated token: chat {"content": [{token, logprob, bytes, top_logprobs}]}, completions
+// {"tokens", "token_logprobs", "top_logprobs", "text_offset"}; both with "tqllm_token_logprobs": [{id, token, logprob}] for
+// logprob_token_ids. Entries also carry the token "id" (tqLLM extension).
+inline void logprobs_json(std::string & out, const FirstLogprobs & f, bool chat) {
+    auto num = [](double v) { char b[40]; std::snprintf(b, sizeof b, "%.9g", v); return std::string(b); };
+    auto entry = [&](const TokenLogprob & t, bool bytes) {
+        std::string e = "{\"id\":" + std::to_string(t.id) + ",\"token\":";
+        jstr(e, t.token);
+        e += ",\"logprob\":" + num(t.logprob);
+        if (bytes) {
+            e += ",\"bytes\":[";
+            for (size_t i = 0; i < t.token.size(); ++i) e += (i ? "," : "") + std::to_string(unsigned(static_cast<unsigned char>(t.token[i])));
+            e += "]";
+        }
+        return e;
+    };
+    out += "\"logprobs\":{";
+    if (chat) {
+        std::string c = entry(f.chosen, true) + ",\"top_logprobs\":[";
+        for (size_t i = 0; i < f.top.size(); ++i) c += (i ? "," : "") + entry(f.top[i], true) + "}";
+        out += "\"content\":[" + c + "]}]";
+    } else {
+        out += "\"tokens\":[";
+        jstr(out, f.chosen.token);
+        out += "],\"token_logprobs\":[" + num(f.chosen.logprob) + "],\"top_logprobs\":[{";
+        for (size_t i = 0; i < f.top.size(); ++i) {
+            if (i) out.push_back(',');
+            jstr(out, f.top[i].token);
+            out += ":" + num(f.top[i].logprob);
+        }
+        out += "}],\"text_offset\":[0]";
+    }
+    out += ",\"tqllm_token_logprobs\":[";
+    for (size_t i = 0; i < f.asked.size(); ++i) out += (i ? "," : "") + entry(f.asked[i], false) + "}";
+    out += "]},";
+}
+
+// the first generated token's logprobs (req.top_logprobs >= 0), on the engine thread right after spec_begin: log-softmax
+// over the full vocabulary of the logits the engine picked it from. An engine that cannot give them fails the request.
+inline void read_first_logprobs(const tqllm::Tokenizer & tokenizer, tqllm::Model & model, const ChatRequest & req, uint32_t chosen,
+                                DecodeResult & r) {
+    if (req.top_logprobs < 0) return;
+    std::vector<float> lg;
+    if (!model.first_logits(lg))
+        throw std::runtime_error("logprobs: this model cannot return its logits (it needs a full-vocabulary LM head and no drafter or MTP)");
+    double mx = -INFINITY;
+    for (float v : lg) mx = std::max(mx, double(v));
+    double z = 0;
+    for (float v : lg) z += std::exp(double(v) - mx);
+    const double lse = mx + std::log(z);
+    auto make = [&](uint32_t id) {
+        TokenLogprob t;
+        t.id = id;
+        t.logprob = id < lg.size() ? double(lg[id]) - lse : -INFINITY;
+        t.token = tokenizer.decode({id});
+        return t;
+    };
+    for (uint32_t id : req.logprob_ids)
+        if (id >= lg.size()) throw std::invalid_argument("logprob_token_ids: " + std::to_string(id) + " is outside the vocabulary");
+    r.first.chosen = make(chosen);
+    std::vector<uint32_t> order(lg.size());
+    for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+    const size_t k = std::min<size_t>(size_t(req.top_logprobs), order.size());
+    std::partial_sort(order.begin(), order.begin() + long(k), order.end(), [&](uint32_t a, uint32_t b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
+    for (size_t i = 0; i < k; ++i) r.first.top.push_back(make(order[i]));
+    for (uint32_t id : req.logprob_ids) r.first.asked.push_back(make(id));
+    r.first.ok = true;
+}
+
+// readouts: hand them to the engine before spec_begin, read them right after it (engine thread)
+inline void begin_readouts(tqllm::Model & model, const ChatRequest & req) {
+    std::vector<uint32_t> pos;
+    std::vector<std::vector<uint32_t>> ids;
+    for (const auto & r : req.readouts) pos.push_back(r.pos), ids.push_back(r.ids);
+    if (!pos.empty() && !model.set_readouts(pos, ids)) throw std::runtime_error("readouts: this model cannot return them");
+}
+inline void read_readouts(tqllm::Model & model, const ChatRequest & req, DecodeResult & r) {
+    if (req.readouts.empty()) return;
+    if (!model.readout_logprobs(r.readout_lp)) throw std::runtime_error("readouts: the engine returned none");
+    r.readouts = req.readouts;
+}
 
 // The prompt a chat client's next request most likely begins with: this request's messages plus the reply as it comes
 // back (its content and tool calls; its reasoning too when the client returns reasoning), rendered as any request is, up to
@@ -832,11 +1014,13 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
 
 // Tokenizes the prompt and sets the generation budget; result.error is set when the request cannot run.
 inline std::vector<uint32_t> prepare(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, uint32_t context,
-                                     DecodeResult & result, uint32_t & count, PreparedImages * images = nullptr) {
-    auto prompt = tokenizer.encode(req.prompt_text);
+                                     DecodeResult & result, uint32_t & count, PreparedImages * images = nullptr, uint32_t vocab = 0) {
+    auto prompt = req.prompt_ids.empty() ? tokenizer.encode(req.prompt_text) : req.prompt_ids;
+    for (uint32_t id : req.prompt_ids)
+        if (vocab && id >= vocab) { result.error = "prompt token id " + std::to_string(id) + " is outside the vocabulary"; return prompt; }
     // MiniMax M3 conditions every sequence on its beginning-of-document token (the chat template's first token); a raw
     // completion without it degenerates from the first token ("def f():" -> garbage such as a CJK numeral, then "2:", ...), so it is added
-    if (!req.chat) {
+    if (!req.chat && req.prompt_ids.empty()) {
         const uint32_t bod = tokenizer.special_id("]~!b[");
         if (bod != ~0u && (prompt.empty() || prompt.front() != bod)) prompt.insert(prompt.begin(), bod);
     }
@@ -955,7 +1139,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     uint32_t count = 0;
     const bool incremental = model.has_drafter() || model.incremental();
     PreparedImages images;
-    const auto prompt = prepare(tokenizer, req, context, result, count, incremental ? &images : nullptr);
+    const auto prompt = prepare(tokenizer, req, context, result, count, incremental ? &images : nullptr, model.vocab_size());
     if (!result.error.empty()) return result;
     if (req.observation) req.observation->prefill(result.prompt_tokens);
     // verify path (quantized qwen35 GGUF): chunked prefill, then DFlash2 drafts or one verified token per step.
@@ -967,9 +1151,15 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         model.set_ignore_eos(req.ignore_eos);
         model.set_continuation(req.continuation);
         if (!images.spans.empty()) model.set_prompt_images(images.spans);
+        begin_readouts(model, req);
         { tqllm::PrefillObservation progress(observe_prefill(req.observation));
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth())); }
+        read_readouts(model, req, result);
         if (req.observation) req.observation->decoding();
+        if (req.top_logprobs >= 0) {
+            const auto & first = model.spec_tokens(0);
+            read_first_logprobs(tokenizer, model, req, first.empty() ? 0u : first[0], result);
+        }
         RepeatGuard guard;
         AnswerEnd end{answer_end_id(tokenizer, req)};
         while (model.spec_advance()) {
@@ -982,6 +1172,8 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         set_timings(result, st);
         return result;
     }
+    if (req.top_logprobs >= 0) throw std::runtime_error("logprobs need the verify path (a quantized GGUF model)");
+    if (!req.readouts.empty()) throw std::runtime_error("readouts need the verify path (a quantized GGUF model)");
     const auto t0 = std::chrono::steady_clock::now();
     // engines with a chunked prompt path take all but the last token at once; the rest step token by token
     if (prompt.size() < 2 || !model.prefill_state(std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), 0))
@@ -1133,12 +1325,8 @@ inline void extract_tool_calls(DecodeResult & r) {
 
 inline void usage_timings(std::string & out, const DecodeResult & result);
 
-inline std::string completion_json(const std::string & model, const DecodeResult & result, bool chat) {
-    std::string out = "{\"id\":";
-    jstr(out, chat ? "chatcmpl-tqllm" : "cmpl-tqllm");
-    out += chat ? ",\"object\":\"chat.completion\",\"model\":" : ",\"object\":\"text_completion\",\"model\":";
-    jstr(out, model);
-    out += ",\"choices\":[{\"index\":0,";
+inline void choice_json(std::string & out, const DecodeResult & result, bool chat, size_t index) {
+    out += "{\"index\":" + std::to_string(index) + ",";
     if (chat) {
         out += "\"message\":{\"role\":\"assistant\",\"content\":";
         if (result.tool_calls.empty() || !result.text.empty()) jstr(out, result.text);
@@ -1172,12 +1360,38 @@ inline std::string completion_json(const std::string & model, const DecodeResult
         for (size_t i = 0; i < result.token_ids.size(); ++i) out += (i ? "," : "") + std::to_string(result.token_ids[i]);
         out += "],";
     }
+    if (result.first.ok) logprobs_json(out, result.first, chat);
+    if (!result.readouts.empty()) readouts_json(out, result.readouts, result.readout_lp);
     out += "\"finish_reason\":";
     jstr(out, result.finish_reason);
-    out += "}]";
-    usage_timings(out, result);
+    out += "}";
+}
+
+// one choice per result (a list of prompts: choices[k] answers prompt k); usage and timings summed over them
+inline std::string completion_json(const std::string & model, const std::vector<DecodeResult> & results, bool chat) {
+    std::string out = "{\"id\":";
+    jstr(out, chat ? "chatcmpl-tqllm" : "cmpl-tqllm");
+    out += chat ? ",\"object\":\"chat.completion\",\"model\":" : ",\"object\":\"text_completion\",\"model\":";
+    jstr(out, model);
+    out += ",\"choices\":[";
+    DecodeResult sum;
+    for (size_t k = 0; k < results.size(); ++k) {
+        if (k) out.push_back(',');
+        choice_json(out, results[k], chat, k);
+        sum.prompt_tokens += results[k].prompt_tokens;
+        sum.completion_tokens += results[k].completion_tokens;
+        sum.prefill_ms += results[k].prefill_ms;
+        sum.decode_ms += results[k].decode_ms;
+        sum.draft_n += results[k].draft_n;
+        sum.draft_accepted += results[k].draft_accepted;
+    }
+    out += "]";
+    usage_timings(out, results.size() == 1 ? results[0] : sum);
     out += "}";
     return out;
+}
+inline std::string completion_json(const std::string & model, const DecodeResult & result, bool chat) {
+    return completion_json(model, std::vector<DecodeResult>{result}, chat);
 }
 
 // ,"usage":{...},"timings":{...} (llama.cpp-style engine timings)
@@ -1457,7 +1671,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     DecodeResult result;
     uint32_t count = 0;
     PreparedImages images;
-    const auto prompt = prepare(tokenizer, req, context, result, count, &images);
+    const auto prompt = prepare(tokenizer, req, context, result, count, &images, model.vocab_size());
     if (!result.error.empty()) return result;
     if (req.observation) req.observation->prefill(result.prompt_tokens);
     model.set_sampling(req.temperature, req.top_p, req.top_k, req.seed, req.presence_penalty);

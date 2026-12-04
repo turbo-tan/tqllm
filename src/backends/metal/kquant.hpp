@@ -11,6 +11,12 @@ struct KQuantWeights {
     uint32_t type = 0;
 };
 bool kquant_supported(uint32_t type);
+// Elements and bytes per block for supported K-quant / IQ types (returns {0, 0} if unsupported).
+std::pair<int, int> kquant_block_layout(uint32_t type);
+// Shared Metal header (`kq_value<TYPE>`) and lookup arrays for custom K-quant / IQ Metal kernels.
+const char* kquant_metal_header();
+const mlx::core::array& kquant_grid_array();
+const mlx::core::array& kquant_levels_array();
 KQuantWeights load_kquant_blocks(std::span<const uint8_t> blocks, uint32_t type, int rows, int columns);
 // FP32 [rows, columns]
 mlx::core::array kquant_dequant(const KQuantWeights& weights);

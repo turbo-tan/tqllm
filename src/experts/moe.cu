@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include "moe_kernels.cuh"
+#include "moe_cpu_link.hpp"
 #include "formats/weight/quant_kernels.cuh"
 #include <stdexcept>
 #include <math_constants.h>
@@ -207,6 +208,27 @@ template <int R>
 __global__ void topk_warp_k(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, float scale) {
     topk_warp_body<R>(logits, ids, weights, shared_weights, e, k, scale);
 }
+template <int R>
+__global__ void topk_warp_slots_k(const float * logits, const int * slot_of, int * ids, int * slots, float * weights,
+                                  float * shared_weights, int e, int k, float scale, int tail_r, int tail_renorm) {
+    topk_warp_body<R>(logits, ids, weights, shared_weights, e, k, scale);
+    const int lane = threadIdx.x, token = blockIdx.x;
+    if (!lane) {
+        int * id = ids + int64_t(token) * k;
+        int * sl = slots + int64_t(token) * k;
+        float * w = weights + int64_t(token) * k;
+        if (tail_r > 0) {
+            float all = 0.f, off = 0.f;
+            for (int i = 0; i < k; ++i) { all += w[i]; if (i >= tail_r - 1) off += w[i]; }
+            const float f = tail_renorm && all - off > 0.f ? all / (all - off) : 1.f;
+            for (int i = 0; i < k; ++i) {
+                if (i >= tail_r - 1) { w[i] = 0.f; id[i] = id[0]; }
+                else if (tail_renorm) w[i] *= f;
+            }
+        }
+        for (int i = 0; i < k; ++i) sl[i] = slot_of[id[i]];
+    }
+}
 // Two routings in one launch (blockIdx.y picks the set): each token's selection is topk_warp_k's.
 struct TopkSet { const float * logits; int * ids; float * weights; float * shared_weights; };
 template <int R>
@@ -225,10 +247,14 @@ __global__ void group_k(const int * ids, int * counts, int * groups, int n, int 
     }
 }
 
+__device__ __forceinline__ int cold_of(const int * cold_slot, const int * remap, int e) {
+    const int c = cold_slot[e];
+    return remap && c >= 0 ? remap[c] : c;
+}
 __global__ void split_ids_k(const int * ids, const int * hot_slot, const int * cold_slot, int * hot_ids, int * cold_ids,
-                            int count) {
+                            int count, const int * remap) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) { const int e = ids[i]; hot_ids[i] = hot_slot[e]; cold_ids[i] = cold_slot[e]; }
+    if (i < count) { const int e = ids[i]; hot_ids[i] = hot_slot[e]; cold_ids[i] = cold_of(cold_slot, remap, e); }
 }
 __global__ void count_k(const int * ids, unsigned long long * counts, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -257,7 +283,7 @@ __global__ void sum_strided_k(const __nv_bfloat16 * routed, int slots, const __n
     }
 }
 __global__ void extend_ids_k(const int * ids, const int * hot_slot, const int * cold_slot, int * out, int * cold_out, int k, int count,
-                             int extra) {
+                             int extra, const int * remap) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const int t = i / (k + 1), s = i % (k + 1);
@@ -268,7 +294,7 @@ __global__ void extend_ids_k(const int * ids, const int * hot_slot, const int * 
     }
     const int e = ids[t * k + s];
     out[i] = hot_slot ? hot_slot[e] : e;
-    if (cold_out) cold_out[i] = cold_slot[e];
+    if (cold_out) cold_out[i] = cold_of(cold_slot, remap, e);
 }
 __global__ void sum_k(const __nv_bfloat16 * routed, const __nv_bfloat16 * shared, const float * weights,
                       const float * shared_weights, __nv_bfloat16 * out, int h, int k, int count) {
@@ -335,9 +361,255 @@ void moe_topk(const float * logits, int * ids, float * weights, float * shared_w
 void moe_topk_variant(const float * logits, int * ids, float * weights, float * shared_weights,
                       int e, int k, int n, float scale, bool warp, cudaStream_t stream) {
     if (e <= 0 || e > 4096 || k <= 0 || k > e || n <= 0) throw std::invalid_argument("moe_topk: invalid shape");
-    if (warp && e <= 512) topk_warp_k<2><<<n, 32, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale);
+    if (warp && e <= 256) topk_warp_k<1><<<n, 32, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale);
+    else if (warp && e <= 512) topk_warp_k<2><<<n, 32, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale);
     else if (warp && e <= 1024) topk_warp_k<4><<<n, 32, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale);
     else topk_k<<<n, 256, size_t(e) * sizeof(float), stream>>>(logits, ids, weights, shared_weights, e, k, scale);
+}
+// Parallel 256-thread (8-warp) softmax + top-k + slot_of body for e <= 256 (one expert per thread).
+__device__ __forceinline__ void topk_slots_256_body(const float * row, const int * slot_of, int * ids, int * slots,
+                                                    float * weights, float * shared_weights, int token, int e, int k,
+                                                    float scale, int tail_r, int tail_renorm) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    float v = tid < e ? row[tid] : -CUDART_INF_F;
+    __shared__ float ws[8];
+    __shared__ int wi[8];
+    __shared__ int sel_id[32];
+    __shared__ float sel_w[32];
+    float m = v;
+    for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, d));
+    if (!lane) ws[warp] = m;
+    __syncthreads();
+    if (!warp) {
+        float x = lane < 8 ? ws[lane] : -CUDART_INF_F;
+        for (int d = 4; d; d >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, d));
+        if (!lane) ws[0] = x;
+    }
+    __syncthreads();
+    const float mx = ws[0];
+    float p = tid < e ? expf(v - mx) : 0.f;
+    float s = p;
+    for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
+    if (!lane) ws[warp] = s;
+    __syncthreads();
+    if (!warp) {
+        float x = lane < 8 ? ws[lane] : 0.f;
+        for (int d = 4; d; d >>= 1) x += __shfl_xor_sync(0xffffffffu, x, d);
+        if (!lane) ws[0] = x;
+    }
+    __syncthreads();
+    p = tid < e ? p / ws[0] : -2.f;
+    float selected = 0.f;
+    for (int i = 0; i < k; ++i) {
+        float bv = p; int bi = tid;
+#if __CUDA_ARCH__ >= 800
+        {
+            const unsigned bits = __float_as_uint(bv), key = bits & 0x80000000u ? ~bits : bits | 0x80000000u;
+            const unsigned top = __reduce_max_sync(0xffffffffu, key);
+            bi = int(__reduce_min_sync(0xffffffffu, key == top ? unsigned(bi) : 0xffffffffu));
+            bv = __uint_as_float(top & 0x80000000u ? top & 0x7fffffffu : ~top);
+        }
+#else
+        for (int d = 16; d; d >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, d); const int oi = __shfl_xor_sync(0xffffffffu, bi, d);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+#endif
+        if (!lane) { ws[warp] = bv; wi[warp] = bi; }
+        __syncthreads();
+        if (!warp) {
+            float wv = lane < 8 ? ws[lane] : -CUDART_INF_F;
+            int wbi = lane < 8 ? wi[lane] : e;
+            for (int d = 4; d; d >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, wv, d); const int oi = __shfl_xor_sync(0xffffffffu, wbi, d);
+                if (ov > wv || (ov == wv && oi < wbi)) { wv = ov; wbi = oi; }
+            }
+            if (!lane) { sel_id[i] = wbi; sel_w[i] = wv; }
+        }
+        __syncthreads();
+        if (tid == sel_id[i]) p = -1.f;
+        selected += sel_w[i];
+    }
+    if (!tid) shared_weights[token] = 1.f / (1.f + expf(-row[e]));
+    if (tid < k) {
+        const float factor = (scale == 0.f ? 1.f : scale) / fmaxf(selected, 6.103515625e-5f);
+        float w = sel_w[tid] * factor;
+        int id = sel_id[tid];
+        if (tail_r > 0) {
+            float all = 0.f, off = 0.f;
+            for (int i = 0; i < k; ++i) { const float wi_v = sel_w[i] * factor; all += wi_v; if (i >= tail_r - 1) off += wi_v; }
+            const float f = tail_renorm && all - off > 0.f ? all / (all - off) : 1.f;
+            if (tid >= tail_r - 1) { w = 0.f; id = sel_id[0]; }
+            else if (tail_renorm) w *= f;
+        }
+        ids[int64_t(token) * k + tid] = id;
+        weights[int64_t(token) * k + tid] = w;
+        slots[int64_t(token) * k + tid] = slot_of[id];
+    }
+}
+__global__ void __launch_bounds__(256) topk_slots_256_k(const float * logits, const int * slot_of, int * ids, int * slots,
+                                                        float * weights, float * shared_weights, int e, int k, float scale,
+                                                        int tail_r, int tail_renorm) {
+    const int token = blockIdx.x;
+    topk_slots_256_body(logits + int64_t(token) * (e + 1), slot_of, ids, slots, weights, shared_weights, token, e, k, scale, tail_r, tail_renorm);
+}
+static __device__ unsigned g_route_done = 0u;
+__global__ void __launch_bounds__(256) route_topk_slots_256_f32_k(const float * __restrict__ w_gate, const float * __restrict__ w_shared,
+                                                                  const float * __restrict__ x, float * __restrict__ logits,
+                                                                  const int * __restrict__ slot_of, int * __restrict__ ids,
+                                                                  int * __restrict__ slots, float * __restrict__ weights,
+                                                                  float * __restrict__ shared_weights, int e, int h, int k,
+                                                                  float scale, int tail_r, int tail_renorm) {
+    const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float4 * wr = reinterpret_cast<const float4 *>(row < e ? w_gate + int64_t(row) * h : w_shared);
+    const float4 * xr = reinterpret_cast<const float4 *>(x);
+    const int n4 = h >> 2;
+    float sum = 0.f;
+    for (int i = tid; i < n4; i += 256) {
+        const float4 a = __ldg(wr + i), b = __ldg(xr + i);
+        sum = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, sum))));
+    }
+    for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+    __shared__ float ws[8];
+    __shared__ int is_last;
+    if (!lane) ws[warp] = sum;
+    __syncthreads();
+    if (!tid) {
+        float tot = ws[0] + ws[1] + ws[2] + ws[3] + ws[4] + ws[5] + ws[6] + ws[7];
+        logits[row] = tot;
+        __threadfence();
+        const unsigned prev = atomicAdd(&g_route_done, 1u);
+        is_last = (prev == unsigned(e)) ? 1 : 0;
+        if (is_last) g_route_done = 0u;
+    }
+    __syncthreads();
+    if (is_last) {
+        if (e == 256 && k <= 32 && tail_r == 0) {
+            if (warp == 0) {
+                float vals[8];
+                float mx = -CUDART_INF_F;
+#pragma unroll
+                for (int s = 0; s < 8; ++s) {
+                    vals[s] = logits[s * 32 + lane];
+                    mx = fmaxf(mx, vals[s]);
+                }
+                for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
+                float psum = 0.f;
+#pragma unroll
+                for (int s = 0; s < 8; ++s) { vals[s] = expf(vals[s] - mx); psum += vals[s]; }
+                for (int d = 16; d; d >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, d);
+                const float invs = 1.f / psum;
+#pragma unroll
+                for (int s = 0; s < 8; ++s) vals[s] *= invs;
+                float selected = 0.f;
+                int sel_id = 0;
+                float sel_w = 0.f;
+                for (int i = 0; i < k; ++i) {
+                    float bv = vals[0];
+                    int bi = lane;
+#pragma unroll
+                    for (int s = 1; s < 8; ++s) {
+                        if (vals[s] > bv) { bv = vals[s]; bi = s * 32 + lane; }
+                    }
+                    for (int d = 16; d; d >>= 1) {
+                        const float ov = __shfl_xor_sync(0xffffffffu, bv, d);
+                        const int oi = __shfl_xor_sync(0xffffffffu, bi, d);
+                        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                    }
+#pragma unroll
+                    for (int s = 0; s < 8; ++s) if (bi == s * 32 + lane) vals[s] = -1.f;
+                    if (lane == i) { sel_id = bi; sel_w = bv; }
+                    selected += bv;
+                }
+                if (lane == 0) shared_weights[0] = 1.f / (1.f + expf(-logits[e]));
+                if (lane < k) {
+                    const float factor = (scale == 0.f ? 1.f : scale) / fmaxf(selected, 6.103515625e-5f);
+                    ids[lane] = sel_id;
+                    weights[lane] = sel_w * factor;
+                    slots[lane] = slot_of[sel_id];
+                }
+            }
+            return;
+        }
+        topk_slots_256_body(logits, slot_of, ids, slots, weights, shared_weights, 0, e, k, scale, tail_r, tail_renorm);
+    }
+}
+void moe_route_topk_slots_f32(const float * w_gate, const float * w_shared, const float * x, float * logits,
+                              const int * slot_of, int * ids, int * slots, float * weights, float * shared_weights,
+                              int e, int h, int k, float scale, int tail_r, bool tail_renorm, cudaStream_t stream) {
+    if (e <= 0 || e > 256 || k <= 0 || k > 32 || k > e || (h & 3) || !slot_of || !slots)
+        throw std::invalid_argument("moe_route_topk_slots_f32: invalid shape");
+    route_topk_slots_256_f32_k<<<e + 1, 256, 0, stream>>>(w_gate, w_shared, x, logits, slot_of, ids, slots, weights,
+                                                          shared_weights, e, h, k, scale, tail_r, tail_renorm ? 1 : 0);
+}
+static __device__ __forceinline__ int float_to_ord(float f) {
+    const int b = __float_as_int(f);
+    return b >= 0 ? b : int(unsigned(~b) | 0x80000000u);
+}
+static __device__ __forceinline__ float ord_to_float(int o) {
+    return __int_as_float(o >= 0 ? o : int(unsigned(~o) | 0x80000000u));
+}
+__global__ void __launch_bounds__(256) logits_row_max_k(const float * __restrict__ logits, int V, int * __restrict__ row_max_bits) {
+    const int row = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float * src = logits + int64_t(row) * V;
+    const int stride = int(gridDim.x) * 256;
+    float m = -CUDART_INF_F;
+    for (int i = int(blockIdx.x) * 256 + tid; i < V; i += stride) m = fmaxf(m, __ldg(src + i));
+    for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, d));
+    __shared__ float ws[8];
+    if (!lane) ws[warp] = m;
+    __syncthreads();
+    if (!warp) {
+        float x = lane < 8 ? ws[lane] : -CUDART_INF_F;
+        for (int d = 4; d; d >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, d));
+        if (!lane) atomicMax(&row_max_bits[row], float_to_ord(x));
+    }
+}
+__global__ void __launch_bounds__(256) logits_filter_exp_k(const float * __restrict__ logits, int V, float inv_temp, float delta_thresh,
+                                                           const int * __restrict__ row_max_bits, float * __restrict__ out_p,
+                                                           int * __restrict__ out_id, int * __restrict__ out_count, int max_cand) {
+    const int row = blockIdx.y, tid = threadIdx.x;
+    const float mx = ord_to_float(row_max_bits[row]);
+    const float cut = mx + delta_thresh;
+    const float * src = logits + int64_t(row) * V;
+    const int stride = int(gridDim.x) * 256;
+    float * dp = out_p + int64_t(row) * max_cand;
+    int * di = out_id + int64_t(row) * max_cand;
+    for (int i = int(blockIdx.x) * 256 + tid; i < V; i += stride) {
+        const float v = __ldg(src + i);
+        if (v > cut) {
+            const float p = expf((v - mx) * inv_temp);
+            const int pos = atomicAdd(&out_count[row], 1);
+            if (pos < max_cand) { dp[pos] = p; di[pos] = i; }
+        }
+    }
+}
+void logits_filter_exp(const float * logits, int V, int n, float temp, float min_p,
+                       int * row_max_bits, float * out_p, int * out_id, int * out_count, int max_cand, cudaStream_t stream) {
+    if (!logits || V <= 0 || n <= 0 || temp <= 0.f || max_cand <= 0)
+        throw std::invalid_argument("logits_filter_exp: invalid args");
+    // Initialize row_max_bits to ordered(-inf) = 0x807fffff -> fill via cudaMemsetAsync? Use -INT_MAX via small host/device init.
+    // Simpler: set row_max_bits to 0x80000001 (ord(-inf) is ~0xff800000 | 0x80000000 = 0x807fffff; 0x80000000 is smallest int32).
+    const int init_ord = int(0x80000000u);
+    int h_init[64];
+    for (int i = 0; i < (n < 64 ? n : 64); ++i) h_init[i] = init_ord;
+    for (int off = 0; off < n; off += 64) {
+        const int chunk = n - off < 64 ? n - off : 64;
+        cudaMemcpyAsync(row_max_bits + off, h_init, size_t(chunk) * sizeof(int), cudaMemcpyHostToDevice, stream);
+    }
+    cudaMemsetAsync(out_count, 0, size_t(n) * sizeof(int), stream);
+    const unsigned bx = unsigned(std::min(64, std::max(1, (V + 255) / 256)));
+    logits_row_max_k<<<dim3(bx, unsigned(n)), 256, 0, stream>>>(logits, V, row_max_bits);
+    const float delta_thresh = std::log(min_p) * temp;
+    logits_filter_exp_k<<<dim3(bx, unsigned(n)), 256, 0, stream>>>(logits, V, 1.f / temp, delta_thresh,
+                                                                   row_max_bits, out_p, out_id, out_count, max_cand);
+}
+void moe_topk_slots(const float * logits, const int * slot_of, int * ids, int * slots, float * weights, float * shared_weights,
+                    int e, int k, int n, float scale, int tail_r, bool tail_renorm, cudaStream_t stream) {
+    if (e <= 0 || e > 1024 || k <= 0 || k > e || n <= 0 || !slot_of || !slots) throw std::invalid_argument("moe_topk_slots: invalid shape");
+    if (e <= 256 && k <= 32) topk_slots_256_k<<<n, 256, 0, stream>>>(logits, slot_of, ids, slots, weights, shared_weights, e, k, scale, tail_r, tail_renorm ? 1 : 0);
+    else if (e <= 512) topk_warp_slots_k<2><<<n, 32, 0, stream>>>(logits, slot_of, ids, slots, weights, shared_weights, e, k, scale, tail_r, tail_renorm ? 1 : 0);
+    else topk_warp_slots_k<4><<<n, 32, 0, stream>>>(logits, slot_of, ids, slots, weights, shared_weights, e, k, scale, tail_r, tail_renorm ? 1 : 0);
 }
 void moe_topk2(const float * logits, int * ids, float * weights, float * shared_weights,
                const float * logits2, int * ids2, float * weights2, float * shared_weights2, int e, int k, int n, float scale, cudaStream_t stream) {
@@ -353,9 +625,9 @@ void moe_group(const int * ids, int * counts, int * groups, int e, int n, int k,
     group_k<<<(n * k + 255) / 256, 256, 0, stream>>>(ids, counts, groups, n, k);
 }
 void moe_split_ids(const int * ids, const int * hot_slot, const int * cold_slot, int * hot_ids, int * cold_ids,
-                   int count, cudaStream_t stream) {
+                   int count, cudaStream_t stream, const int * remap) {
     if (count <= 0) return;
-    split_ids_k<<<(count + 255) / 256, 256, 0, stream>>>(ids, hot_slot, cold_slot, hot_ids, cold_ids, count);
+    split_ids_k<<<(count + 255) / 256, 256, 0, stream>>>(ids, hot_slot, cold_slot, hot_ids, cold_ids, count, remap);
 }
 void moe_count(const int * ids, unsigned long long * counts, int count, cudaStream_t stream) {
     if (count <= 0) return;
@@ -365,8 +637,12 @@ struct MoeStageArgs { MoeStageSpan s[kMoeStageSpans]; };
 // wide coalesced reads: zero-copy loads of host memory reach PCIe bandwidth only as long contiguous runs
 __global__ void stage_k(MoeStageArgs a, const int * cold_ids, int * stage_ids) {
     const int slot = blockIdx.y, c = cold_ids[slot];
-    if (blockIdx.x == 0 && blockIdx.z == 0 && threadIdx.x == 0) stage_ids[slot] = c >= 0 ? slot : -1;
-    if (c < 0) return;
+    int first = slot;  // an expert routed by several tokens of the window is copied once, into its first assignment's slot
+    if (c >= 0)
+        for (int j = 0; j < slot; ++j)
+            if (cold_ids[j] == c) { first = j; break; }
+    if (blockIdx.x == 0 && blockIdx.z == 0 && threadIdx.x == 0) stage_ids[slot] = c >= 0 ? first : -1;
+    if (c < 0 || first != slot) return;
     const MoeStageSpan sp = a.s[blockIdx.z];
     const long long n16 = sp.bytes / 16;
     const uint4 * src = static_cast<const uint4 *>(sp.src) + c * n16;
@@ -379,6 +655,18 @@ __global__ void stage_k(MoeStageArgs a, const int * cold_ids, int * stage_ids) {
 #pragma unroll
         for (int u = 0; u < U; ++u) if (i + u * blockDim.x < n16) dst[i + u * blockDim.x] = v[u];
     }
+}
+__global__ void res_take_k(int * cold_ids, const int * slot_of_cold, int * pool_ids, int count) {
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= count) return;
+    const int c = cold_ids[a], s = c >= 0 ? slot_of_cold[c] : -1;
+    pool_ids[a] = s;
+    if (s >= 0) cold_ids[a] = -1;
+}
+void moe_res_take(int * cold_ids, const int * slot_of_cold, int * pool_ids, int count, cudaStream_t stream) {
+    if (count <= 0) return;
+    if (!cold_ids || !slot_of_cold || !pool_ids) throw std::invalid_argument("moe_res_take: null pointer");
+    res_take_k<<<(count + 255) / 256, 256, 0, stream>>>(cold_ids, slot_of_cold, pool_ids, count);
 }
 void moe_stage(const MoeStageSpan (&spans)[kMoeStageSpans], int nspans, const int * cold_ids, int * stage_ids, int count,
                cudaStream_t stream) {
@@ -459,16 +747,100 @@ void moe_cache_fill(const MoeStageSpan (&spans)[kMoeStageSpans], int nspans, con
     cache_fill_k<<<dim3(unsigned(std::max(1, bx)), unsigned(count), unsigned(nspans)), 256, 0, stream>>>(a, fill_src, slot_ids);
 }
 void moe_extend_ids(const int * ids, const int * hot_slot, const int * cold_slot, int * out, int * cold_out, int k, int n,
-                    int extra, cudaStream_t stream) {
+                    int extra, cudaStream_t stream, const int * remap) {
     if (k <= 0 || n <= 0 || (cold_out && !cold_slot)) throw std::invalid_argument("moe_extend_ids: invalid shape");
     const int count = n * (k + 1);
-    extend_ids_k<<<(count + 255) / 256, 256, 0, stream>>>(ids, hot_slot, cold_slot, out, cold_out, k, count, extra);
+    extend_ids_k<<<(count + 255) / 256, 256, 0, stream>>>(ids, hot_slot, cold_slot, out, cold_out, k, count, extra, remap);
 }
 void moe_sum_strided(const __nv_bfloat16 * routed, int slots, const __nv_bfloat16 * shared, int shared_ld, const float * weights,
                      const float * shared_weights, __nv_bfloat16 * out, int hidden, int topk, int n, cudaStream_t stream) {
     const int count = hidden * n;
     sum_strided_k<<<(count + 255) / 256, 256, 0, stream>>>(routed, slots, shared, shared_ld, weights, shared_weights, out, hidden,
                                                            topk, count);
+}
+__global__ void cpu_post_k(const int * ids, int n, int k, int kv, const int * cpu_slot, int layer, const __half * x, int h,
+                           tqllm::MoeCpuReq * req, __half * xmap, unsigned * job, unsigned * want, int * asg, int * cnt,
+                           MoeResLink res) {
+    __shared__ int c;
+    if (threadIdx.x == 0) {  // in assignment order: the threads' plan does not depend on scheduling
+        int m = 0, r = 0;
+        for (int a = 0; a < n * k; ++a) {
+            const int e = ids[a];
+            if (res.log) res.log[a] = e;
+            int s = e >= 0 ? cpu_slot[e] : -1;
+            if (s >= 0 && res.remap && res.remap[res.cold_slot[e]] >= 0) s = -1, ++r;  // resident: the GPU computes it
+            if (s < 0 || m >= tqllm::MoeCpuReq::kMaxAssign) continue;
+            const int t = a / k, o = t * kv + a % k;
+            req->asg[m] = o, req->expert[m] = s, req->token[m] = t, asg[m] = o, ++m;
+        }
+        if (res.stats) res.stats[0] += 1, res.stats[1] += (unsigned long long)m, res.stats[2] += (unsigned long long)r, res.stats[3] += (unsigned long long)(n * k);
+        c = m, *cnt = m;
+        if (m) req->n = n, req->count = m, req->layer = layer;
+    }
+    __syncthreads();
+    if (c == 0) {
+        if (threadIdx.x == 0) *want = 0;
+        return;
+    }
+    const uint4 * src = reinterpret_cast<const uint4 *>(x);
+    uint4 * dst = reinterpret_cast<uint4 *>(xmap);
+    for (int i = threadIdx.x; i < n * h / 8; i += blockDim.x) dst[i] = src[i];
+    __threadfence_system();  // every thread's mapped writes before the job number
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned s = *job + 1;
+        *job = s, *want = s;
+        *reinterpret_cast<volatile unsigned *>(&req->seq) = s;
+    }
+}
+__global__ void cpu_wait_k(const unsigned * want, const volatile unsigned * done, const __nv_bfloat16 * rows, const int * asg,
+                           const int * cnt, __nv_bfloat16 * out, int h) {
+    const unsigned w = *want;
+    if (!w) return;
+    if (threadIdx.x == 0) {
+        unsigned long long t0, t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+        while (int(*done - w) < 0) {
+            __nanosleep(100);
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+            if (t - t0 > 20000000000ull) __trap();  // no answer in 20 s: the CPU threads are gone, fail instead of hanging
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    const int c = *cnt, n16 = h / 8;
+    for (int r = blockIdx.x; r < c; r += gridDim.x) {
+        const uint4 * s = reinterpret_cast<const uint4 *>(rows + size_t(asg[r]) * h);
+        uint4 * d = reinterpret_cast<uint4 *>(out + size_t(asg[r]) * h);
+        for (int i = threadIdx.x; i < n16; i += blockDim.x) d[i] = __ldcv(s + i);  // host rows: never a cached copy
+    }
+}
+void moe_cpu_post(const int * ids, int n, int k, int kv, const int * cpu_slot, int layer, const __half * x, int hidden,
+                  MoeCpuLink link, cudaStream_t stream, MoeResLink res) {
+    if (!ids || !cpu_slot || !x || !link.req || !link.x || !link.job || !link.want || !link.asg || !link.count || n <= 0 ||
+        n > tqllm::MoeCpuReq::kMaxTokens || k <= 0 || kv < k || hidden % 8)
+        throw std::invalid_argument("moe_cpu_post: invalid shape or pointer");
+    if (res.remap && !res.cold_slot) throw std::invalid_argument("moe_cpu_post: a resident table needs the cold slots");
+    cpu_post_k<<<1, 256, 0, stream>>>(ids, n, k, kv, cpu_slot, layer, x, hidden, static_cast<tqllm::MoeCpuReq *>(link.req), link.x,
+                                     link.job, link.want, link.asg, link.count, res);
+}
+__global__ void res_count_k(const int * log, int stride, int a0, int count, int experts, unsigned long long * counts) {
+    const int l = blockIdx.y;
+    for (int a = threadIdx.x; a < count; a += blockDim.x) {
+        const int e = log[size_t(l) * stride + a0 + a];
+        if (e >= 0 && e < experts) atomicAdd(counts + size_t(l) * experts + e, 1ull);
+    }
+}
+void moe_res_count(const int * log, int stride, int layers, int col0, int cols, int k, int experts, unsigned long long * counts,
+                   cudaStream_t stream) {
+    if (cols <= 0 || layers <= 0) return;
+    if (col0 < 0 || (col0 + cols) * k > stride) throw std::invalid_argument("moe_res_count: columns outside the log");
+    res_count_k<<<dim3(1, unsigned(layers)), 128, 0, stream>>>(log, stride, col0 * k, cols * k, experts, counts);
+}
+void moe_cpu_wait(MoeCpuLink link, __nv_bfloat16 * out, int hidden, cudaStream_t stream) {
+    if (!link.out || !link.done || !link.want || !link.asg || !link.count || !out || hidden % 8)
+        throw std::invalid_argument("moe_cpu_wait: invalid pointer");
+    cpu_wait_k<<<8, 256, 0, stream>>>(link.want, link.done, link.out, link.asg, link.count, out, hidden);
 }
 void moe_swiglu(const __nv_bfloat16 * gate, const __nv_bfloat16 * up, __half * act, int count, cudaStream_t stream) {
     swiglu_k<<<(count + 255) / 256, 256, 0, stream>>>(gate, up, act, count);

@@ -206,6 +206,19 @@ void test_jinja_reasoning_effort() {
         check(r.ok, "jinja effort request parses: " + r.error);
         return seen;
     };
+    {  // thinking off without a request effort: no effort reaches the template (Qwen4: enable_thinking=false + xhigh raises)
+        seen.clear();
+        const auto off = tqserve::parse_request(plain, 512, "", true, false, "xhigh", &stub);
+        check(off.ok && seen == "<unset>", "jinja: thinking off (server default) passes no reasoning_effort: " + seen);
+        seen.clear();
+        const auto kw_off = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"enable_thinking":false}})",
+                                                   512, "", true, true, "xhigh", &stub);
+        check(kw_off.ok && seen == "<unset>", "jinja: enable_thinking false passes no reasoning_effort: " + seen);
+        seen.clear();
+        const auto req_off = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"off"})", 512, "", true, false,
+                                                    "xhigh", &stub);
+        check(req_off.ok && seen == "off", "jinja: a request's own effort with thinking off still reaches the template: " + seen);
+    }
     check(effort_kw(plain) == "low", "jinja: server chat_template_kwargs effort beats --reasoning-effort");
     check(effort_kw(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"xhigh"})") == "xhigh",
           "jinja: request effort beats the server chat_template_kwargs");
@@ -397,8 +410,60 @@ void test_next_prompt_prefix() {
     check(tqserve::next_prompt_prefix(R"({"prompt":"raw text"})", reply, false, 512, "", true).empty(), "a completion request has no next prefix");
 }
 
+
+// tqSense modes and logprobs on a request: "mode" -> adapter scales, logprobs fields, a token-id prompt, the logprobs JSON
+void test_tqsense_request() {
+    auto & ld = tqserve::lora_defaults();
+    ld.paths = {"tqsense:decide", "x.gguf"};
+    ld.scales = {0.f, 0.5f};
+    ld.modes = {{"decide", 0, 1.f}, {"embed", -1, 1.f}};
+    const std::string m = R"({"messages":[{"role":"user","content":"hi"}])";
+    auto chat = [&](const std::string & extra) { return tqserve::parse_request(m + extra + "}", 64, "", true); };
+    check(chat(R"(,"mode":"decide")").lora == std::vector<float>{1.f, 0.f}, "mode decide: its adapter at the mode's scale, the rest 0");
+    check(chat(R"(,"mode":"base")").lora == std::vector<float>{0.f, 0.f}, "mode base: every adapter at 0");
+    check(chat("").lora == std::vector<float>{0.f, 0.5f}, "no mode: the defaults");
+    check(chat(R"(,"mode":"embed")").error.find("embedding mode") != std::string::npos, "an embedding mode on chat refused");
+    check(!chat(R"(,"mode":"other")").error.empty(), "an unknown mode refused");
+    check(!chat(R"(,"mode":"decide","lora":[{"id":1,"scale":1}])").error.empty(), "mode and lora together refused");
+    const auto lp = chat(R"(,"logprobs":true,"top_logprobs":5,"logprob_token_ids":[7,9])");
+    check(lp.ok && lp.top_logprobs == 5 && lp.logprob_ids == std::vector<uint32_t>{7, 9}, "chat logprobs + top_logprobs + logprob_token_ids");
+    check(chat("").top_logprobs == -1, "no logprobs by default");
+    check(chat(R"(,"logprob_token_ids":[3])").top_logprobs == 0, "logprob_token_ids alone turns logprobs on");
+    check(!chat(R"(,"logprobs":true,"top_logprobs":21)").error.empty(), "top_logprobs above 20 refused");
+    check(!chat(R"(,"top_logprobs":2)").error.empty(), "top_logprobs without logprobs refused");
+    check(!chat(R"(,"logprobs":true,"stream":true)").error.empty(), "logprobs with stream refused");
+    const auto cp = tqserve::parse_request(R"({"prompt":[5,6,7],"logprobs":3,"mode":"decide"})", 64, "", false);
+    check(cp.ok && cp.prompt_ids == std::vector<uint32_t>{5, 6, 7} && cp.top_logprobs == 3 && cp.lora[0] == 1.f,
+          "completions: token-id prompt, legacy integer logprobs, mode");
+    check(!tqserve::parse_request(R"({"prompt":[5,-1]})", 64, "", false).error.empty(), "a negative token id refused");
+    tqserve::FirstLogprobs f;
+    f.ok = true;
+    f.chosen = {7, -0.25, "yes"};
+    f.top = {{7, -0.25, "yes"}, {9, -1.5, "no"}};
+    f.asked = {{9, -1.5, "no"}};
+    for (const bool is_chat : {true, false}) {
+        std::string out;
+        tqserve::logprobs_json(out, f, is_chat);
+        check(!out.empty() && out.back() == ',', "logprobs JSON ends with a comma (more fields follow)");
+        const auto j = tqllm::parse_json("{" + out.substr(0, out.size() - 1) + "}");
+        const auto * l = j.get("logprobs");
+        check(l && l->get("tqllm_token_logprobs") && l->get("tqllm_token_logprobs")->arr.size() == 1 &&
+              l->get("tqllm_token_logprobs")->arr[0].get("logprob")->num == -1.5, "logprob_token_ids answered by id");
+        if (is_chat) {
+            const auto & c = l->get("content")->arr.at(0);
+            check(c.get("token")->str == "yes" && c.get("logprob")->num == -0.25 && c.get("top_logprobs")->arr.size() == 2 &&
+                  c.get("bytes")->arr.size() == 3, "chat logprobs: content[0] with token, logprob, bytes, top_logprobs");
+        } else {
+            check(l->get("tokens")->arr.at(0).str == "yes" && l->get("token_logprobs")->arr.at(0).num == -0.25 &&
+                  l->get("top_logprobs")->arr.at(0).get("no")->num == -1.5, "completions logprobs: tokens, token_logprobs, top_logprobs");
+        }
+    }
+    ld.paths.clear(); ld.scales.clear(); ld.modes.clear();
+}
+
 int main(int argc, char ** argv) {
     test_next_prompt_prefix();
+    test_tqsense_request();
     {  // finish_reason (GB10 27B 11-18): a reply that ended at end-of-sequence (engine drops the EOS id) said "length"
         const std::vector<uint32_t> short_reply = {5, 6, 7};
         check(tqserve::stopped_without_eos(short_reply, 512, false, 256), "short reply without EOS id stopped at end-of-sequence");

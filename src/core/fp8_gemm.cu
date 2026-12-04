@@ -54,6 +54,58 @@ __global__ void h_to_bf16_scaled_k(const __half * c, __nv_bfloat16 * out, int ld
     const size_t i = size_t(m) * ldo + n;
     out[i] = __float2bfloat16(__half2float(c[i]) * sw[n] * sx[m] * mul);
 }
+
+__global__ void fill_float_k(float * dst, int n, float v) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = v;
+}
+
+__device__ __forceinline__ size_t mxfp8_swiz_idx(int r, int kb, int k_tiles) {
+    return (size_t(r >> 7) * size_t(k_tiles) + size_t(kb >> 2)) * 512 +
+           size_t(r & 31) * 16 + size_t((r & 127) >> 5) * 4 + size_t(kb & 3);
+}
+
+// Quantize row-major FP16 [rows, cols] (stride ld_in, cols % 32 == 0) to FP8 E4M3 + 128x4 swizzled UE8M0 scales.
+// Grid: ((r_pad / 2), (kb_pad / 4)), 256 threads (8 warps = 2 rows x 4 k-blocks). Tail rows/k-blocks write scale 127 (1.0).
+__global__ void __launch_bounds__(256) quant_mxfp8_k(const __half * in, int rows, int cols, int ld_in,
+                                                     uint8_t * out, uint8_t * scale_swiz) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = int(blockIdx.x) * 2 + (warp_id >> 2);
+    const int kb = int(blockIdx.y) * 4 + (warp_id & 3);
+    const int k_blocks = cols >> 5;
+    const int k_tiles = (k_blocks + 3) >> 2;
+    if (r >= rows || kb >= k_blocks) {
+        if (lane == 0) scale_swiz[mxfp8_swiz_idx(r, kb, k_tiles)] = 127;
+        return;
+    }
+    const float v = __half2float(in[size_t(r) * ld_in + kb * 32 + lane]);
+    float amax = fabsf(v);
+    for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    uint8_t sc_u8 = 127;
+    float inv = 1.f;
+    if (amax > 0.f) {
+        const float need = amax * (1.f / kE4M3Max);
+        const uint32_t bits = __float_as_uint(need);
+        int exp_unbiased = int((bits >> 23) & 0xFF) - 127;
+        if (bits & 0x7FFFFFu) ++exp_unbiased;
+        int e_biased = exp_unbiased + 127;
+        if (e_biased < 1) e_biased = 1;
+        if (e_biased > 253) e_biased = 253;
+        sc_u8 = uint8_t(e_biased);
+        inv = __uint_as_float(uint32_t(254 - e_biased) << 23);
+    }
+    const __nv_fp8_e4m3 q(v * inv);
+    out[size_t(r) * cols + kb * 32 + lane] = q.__x;
+    if (lane == 0) scale_swiz[mxfp8_swiz_idx(r, kb, k_tiles)] = sc_u8;
+}
+
+void launch_quant_mxfp8(const __half * in, int rows, int cols, int ld_in, uint8_t * out, uint8_t * scale_swiz, cudaStream_t s) {
+    if (rows <= 0 || cols <= 0) return;
+    const int r_pad = ((rows + 127) / 128) * 128;
+    const int kb_pad = (((cols / 32) + 3) / 4) * 4;
+    quant_mxfp8_k<<<dim3(r_pad / 2, kb_pad / 4), 256, 0, s>>>(in, rows, cols, ld_in, out, scale_swiz);
+}
 }  // namespace
 
 void fp8_h_to_bf16_scaled(const __half * c, __nv_bfloat16 * out, int ntok, int ldo, const float * sw, const float * sx,
@@ -80,6 +132,23 @@ bool Fp8Gemm::supported() {
     return ma * 10 + mi >= 89;
 }
 
+bool Fp8Gemm::mxfp8_supported() {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    int dev = 0, ma = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev);
+    return ma >= 12;
+#else
+    return false;
+#endif
+}
+
+size_t Fp8Gemm::mxfp8_scale_bytes(int rows, int k) {
+    const size_t r_pad = size_t((rows + 127) / 128) * 128;
+    const size_t kb_pad = size_t(((k / 32) + 3) / 4) * 4;
+    return r_pad * kb_pad;
+}
+
 bool Fp8Gemm::default_on() {
     int dev = 0, ma = 0, mi = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
@@ -92,20 +161,33 @@ bool Fp8Gemm::default_on() {
 
 void Fp8Gemm::init(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t resident_bytes) {
     res_budget_ = resident_bytes;
+    mxfp8_ = mxfp8_supported();
     cl(cublasLtCreate(&lt_), "create");
     ck(tqllm_cuda::dev_malloc(&w8_, max_w), "w8");
     ck(tqllm_cuda::dev_malloc(&x8_, max_x), "x8");
     ck(tqllm_cuda::dev_malloc(&sw_, size_t(max_rows) * 4), "sw");
     ck(tqllm_cuda::dev_malloc(&sx_, size_t(max_tok) * 4), "sx");
+    if (mxfp8_) {
+        mx_sw_cap_ = max_w / 32 + size_t(max_rows) * 4 + 262144;
+        mx_sx_cap_ = max_x / 32 + size_t(max_tok) * 4 + 262144;
+        ck(tqllm_cuda::dev_malloc(&mx_sw_, mx_sw_cap_), "mx_sw");
+        ck(tqllm_cuda::dev_malloc(&mx_sx_, mx_sx_cap_), "mx_sx");
+        // Keep sw_ / sx_ at 1/448 so legacy callers invoking fp8_h_to_bf16_scaled(..., kMul) multiply by 1.0
+        const float unit = 1.f / kE4M3Max;
+        if (max_rows > 0) fill_float_k<<<(max_rows + 255) / 256, 256>>>(sw_, max_rows, unit);
+        if (max_tok > 0) fill_float_k<<<(max_tok + 255) / 256, 256>>>(sx_, max_tok, unit);
+    }
     ck(tqllm_cuda::dev_malloc(&ws_, ws_bytes_), "workspace");
 }
 
 Fp8Gemm::~Fp8Gemm() {
     for (auto & [k, r] : res_) {
-        tqllm_cuda::dev_free(r.w8);
-        tqllm_cuda::dev_free(r.sw);
+        if (r.w8) tqllm_cuda::dev_free(r.w8);
+        if (r.sw) tqllm_cuda::dev_free(r.sw);
+        if (r.mx_sw) tqllm_cuda::dev_free(r.mx_sw);
     }
-    for (void * p : {static_cast<void *>(w8_), static_cast<void *>(x8_), static_cast<void *>(sw_), static_cast<void *>(sx_), ws_})
+    for (void * p : {static_cast<void *>(w8_), static_cast<void *>(x8_), static_cast<void *>(sw_), static_cast<void *>(sx_),
+                     static_cast<void *>(mx_sw_), static_cast<void *>(mx_sx_), ws_})
         if (p) tqllm_cuda::dev_free(p);
     if (lt_) cublasLtDestroy(lt_);
 }
@@ -120,7 +202,7 @@ void Fp8Gemm::matmul(const uint8_t * w8, int rows, int k, int tok, __half * y, i
     cl(cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, k, rows, k), "la");
     cl(cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, k, tok, k), "lb");
     cl(cublasLtMatrixLayoutCreate(&lc, CUDA_R_16F, rows, tok, ldo), "lc");
-    const auto key = std::make_tuple(rows, k, tok, ldo);
+    const auto key = std::make_tuple(rows, k, tok, ldo, int(CUDA_R_16F));
     auto it = algos_.find(key);
     if (it == algos_.end()) {
         cublasLtMatmulPreference_t pref;
@@ -166,9 +248,125 @@ void Fp8Gemm::matmul(const uint8_t * w8, int rows, int k, int tok, __half * y, i
     cublasLtMatmulDescDestroy(op);
 }
 
-void Fp8Gemm::quant_x(const __half * x, int ldx, int tok, int k, cudaStream_t s) { fp8_quant_rows(x, tok, k, ldx, x8_, sx_, s); }
+void Fp8Gemm::matmul_mxfp8(const uint8_t * w8, const uint8_t * mx_sw, int rows, int k, int tok, void * y, int ldo,
+                           cudaDataType_t out_type, cudaStream_t s) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    cublasLtMatmulDesc_t op;
+    cl(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "mxfp8 desc");
+    const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    cl(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)), "mxfp8 transa");
+    cl(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)), "mxfp8 transb");
+    const cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+    cl(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)), "mxfp8 a scale mode");
+    cl(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)), "mxfp8 b scale mode");
+    cl(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &mx_sw, sizeof(mx_sw)), "mxfp8 a scale ptr");
+    const uint8_t * mx_sx = mx_sx_;
+    cl(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &mx_sx, sizeof(mx_sx)), "mxfp8 b scale ptr");
+    cublasLtMatrixLayout_t la, lb, lc;
+    cl(cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, k, rows, k), "mxfp8 la");
+    cl(cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, k, tok, k), "mxfp8 lb");
+    cl(cublasLtMatrixLayoutCreate(&lc, out_type, rows, tok, ldo), "mxfp8 lc");
+    const auto key = std::make_tuple(rows, k, tok, ldo, int(out_type));
+    auto it = algos_.find(key);
+    if (it == algos_.end()) {
+        cublasLtMatmulPreference_t pref;
+        cl(cublasLtMatmulPreferenceCreate(&pref), "mxfp8 pref");
+        cl(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes_, sizeof(ws_bytes_)), "mxfp8 pref ws");
+        cublasLtMatmulHeuristicResult_t h[8]{};
+        int nh = 0;
+        cl(cublasLtMatmulAlgoGetHeuristic(lt_, op, la, lb, lc, lc, pref, 8, h, &nh), "mxfp8 heuristic");
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (!nh) throw std::runtime_error("fp8 gemm: no cuBLASLt MXFP8 algorithm for this shape");
+        const float a0 = 1.f, b0 = 0.f;
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        int best = 0;
+        float best_ms = 1e30f;
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(s, &cap);
+        for (int i = 0; i < nh && cap == cudaStreamCaptureStatusNone; ++i) {
+            if (cublasLtMatmul(lt_, op, &a0, w8, la, x8_, lb, &b0, y, lc, y, lc, &h[i].algo, ws_, ws_bytes_, s) != CUBLAS_STATUS_SUCCESS) continue;
+            cudaEventRecord(e0, s);
+            const bool ok = cublasLtMatmul(lt_, op, &a0, w8, la, x8_, lb, &b0, y, lc, y, lc, &h[i].algo, ws_, ws_bytes_, s) == CUBLAS_STATUS_SUCCESS;
+            cudaEventRecord(e1, s);
+            cudaEventSynchronize(e1);
+            float ms = 0.f;
+            cudaEventElapsedTime(&ms, e0, e1);
+            if (ok && ms < best_ms) best_ms = ms, best = i;
+        }
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        it = algos_.emplace(key, h[best].algo).first;
+    }
+    const float alpha = 1.f, beta = 0.f;
+    const std::string shape = "mxfp8 matmul rows " + std::to_string(rows) + " k " + std::to_string(k) + " tok " + std::to_string(tok) +
+                              " ldo " + std::to_string(ldo) + " y%16 " + std::to_string(reinterpret_cast<uintptr_t>(y) % 16);
+    cl(cublasLtMatmul(lt_, op, &alpha, w8, la, x8_, lb, &beta, y, lc, y, lc, &it->second, ws_, ws_bytes_, s), shape.c_str());
+    cublasLtMatrixLayoutDestroy(la);
+    cublasLtMatrixLayoutDestroy(lb);
+    cublasLtMatrixLayoutDestroy(lc);
+    cublasLtMatmulDescDestroy(op);
+#else
+    (void)w8; (void)mx_sw; (void)rows; (void)k; (void)tok; (void)y; (void)ldo; (void)out_type; (void)s;
+    throw std::runtime_error("fp8 gemm: MXFP8 requires CUDA 12.8+");
+#endif
+}
+
+void Fp8Gemm::ensure_mxfp8_w(const void * key, const __half * w, int rows, int k, cudaStream_t s,
+                             const uint8_t *& w8_out, const uint8_t *& mx_sw_out) {
+    const size_t sbytes = mxfp8_scale_bytes(rows, k);
+    auto it = res_.find(key);
+    if (it == res_.end()) {
+        if (!w) throw std::invalid_argument("fp8 gemm: weights neither resident nor given");
+        if (key && res_used_ + size_t(rows) * k <= res_budget_) {
+            Resident r{};
+            ck(tqllm_cuda::dev_malloc(&r.w8, size_t(rows) * k), "resident w8");
+            ck(tqllm_cuda::dev_malloc(&r.mx_sw, sbytes), "resident mx_sw");
+            launch_quant_mxfp8(w, rows, k, k, r.w8, r.mx_sw, s);
+            res_used_ += size_t(rows) * k + sbytes;
+            it = res_.emplace(key, r).first;
+        }
+    }
+    if (it != res_.end()) {
+        w8_out = it->second.w8;
+        mx_sw_out = it->second.mx_sw;
+        return;
+    }
+    if (sbytes > mx_sw_cap_) {
+        if (mx_sw_) tqllm_cuda::dev_free(mx_sw_);
+        mx_sw_cap_ = sbytes;
+        ck(tqllm_cuda::dev_malloc(&mx_sw_, mx_sw_cap_), "mx_sw grow");
+    }
+    launch_quant_mxfp8(w, rows, k, k, w8_, mx_sw_, s);
+    w8_out = w8_;
+    mx_sw_out = mx_sw_;
+}
+
+void Fp8Gemm::quant_x(const __half * x, int ldx, int tok, int k, cudaStream_t s) {
+    if (mxfp8_) {
+        if (k % 32) throw std::invalid_argument("fp8 gemm: MXFP8 requires k to be a multiple of 32");
+        const size_t sbytes = mxfp8_scale_bytes(tok, k);
+        if (sbytes > mx_sx_cap_) {
+            if (mx_sx_) tqllm_cuda::dev_free(mx_sx_);
+            mx_sx_cap_ = sbytes;
+            ck(tqllm_cuda::dev_malloc(&mx_sx_, mx_sx_cap_), "mx_sx grow");
+        }
+        launch_quant_mxfp8(x, tok, k, ldx, x8_, mx_sx_, s);
+        return;
+    }
+    fp8_quant_rows(x, tok, k, ldx, x8_, sx_, s);
+}
 
 void Fp8Gemm::gemm(const void * key, const __half * w, int rows, int k, int tok, __half * y, int ldo, float * sw_out, cudaStream_t s) {
+    if (mxfp8_) {
+        if (k % 32) throw std::invalid_argument("fp8 gemm: MXFP8 requires k to be a multiple of 32");
+        const uint8_t * w8 = nullptr, * mx_sw = nullptr;
+        ensure_mxfp8_w(key, w, rows, k, s, w8, mx_sw);
+        matmul_mxfp8(w8, mx_sw, rows, k, tok, y, ldo, CUDA_R_16F, s);
+        if (sw_out) ck(cudaMemcpyAsync(sw_out, sw_, size_t(rows) * 4, cudaMemcpyDeviceToDevice, s), "mxfp8 compat scales");
+        return;
+    }
     if (k % 16) throw std::invalid_argument("fp8 gemm: k must be a multiple of 16");
     auto it = res_.find(key);
     if (it == res_.end()) {
@@ -195,10 +393,18 @@ void Fp8Gemm::gemm(const void * key, const __half * w, int rows, int k, int tok,
     if (sw_out) ck(cudaMemcpyAsync(sw_out, sw, size_t(rows) * 4, cudaMemcpyDeviceToDevice, s), "row scales");
 }
 
+void Fp8Gemm::gemm_bf16(const void * key, const __half * w, int rows, int k, int tok, __nv_bfloat16 * y, int ldo, cudaStream_t s) {
+    if (!mxfp8_) throw std::logic_error("fp8 gemm: gemm_bf16 requires MXFP8");
+    if (k % 32) throw std::invalid_argument("fp8 gemm: MXFP8 requires k to be a multiple of 32");
+    const uint8_t * w8 = nullptr, * mx_sw = nullptr;
+    ensure_mxfp8_w(key, w, rows, k, s, w8, mx_sw);
+    matmul_mxfp8(w8, mx_sw, rows, k, tok, y, ldo, CUDA_R_16BF, s);
+}
+
 void Fp8Gemm::run(const __half * w, int rows, int k, const __half * x, int ldx, int tok, __half * y, int ldo, cudaStream_t s) {
     quant_x(x, ldx, tok, k, s);
     gemm(nullptr, w, rows, k, tok, y, ldo, nullptr, s);  // transient: the row scales stay in sw_
-    fp8_scale_out(y, ldo, rows, tok, sw_, sx_, kMul, s);
+    if (!mxfp8_) fp8_scale_out(y, ldo, rows, tok, sw_, sx_, kMul, s);
 }
 
 }  // namespace tqllm_cuda

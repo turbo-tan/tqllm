@@ -16,13 +16,14 @@ mlx::core::array gdn_decay(const mlx::core::array& alpha,const mlx::core::array&
     const mlx::core::array& rate,bool compiled=false);
 // conv + silu + q/k normalization in one launch (output layout of gdn_convolve with q, k normalized in place)
 mlx::core::array gdn_pre_fused(const mlx::core::array& joined,const mlx::core::array& weights,int key_heads,float query_scale);
-// bf16 -> rms_norm -> * silu(z) -> bf16 in one launch; y, z [1, m, heads, 128]
-mlx::core::array gdn_post_fused(const mlx::core::array& y,const mlx::core::array& z,const mlx::core::array& weight,float eps);
+// bf16 -> rms_norm -> * (sigmoid or silu)(z) -> bf16 in one launch; y, z [1, m, heads, 128]
+mlx::core::array gdn_post_fused(const mlx::core::array& y,const mlx::core::array& z,const mlx::core::array& weight,float eps,
+    bool sigmoid_gate=false);
 // prefill pack variants: q / k / v (and z) read in place from the pack's FP16 product, bitwise equal to the above
 std::array<mlx::core::array,3> gdn_pre_pack(const mlx::core::array& history,const mlx::core::array& product,int width,
                                             const mlx::core::array& weights,int key_heads,float query_scale);
 mlx::core::array gdn_post_pack(const mlx::core::array& y,const mlx::core::array& product,int offset,
-                               const mlx::core::array& weight,float eps);
+                               const mlx::core::array& weight,float eps,bool sigmoid_gate=false,bool out_bf16=false);
 // One launch for a 1-8 token GDN step: conv + silu, q / k normalization, gates, the scan, the compact tape
 // (normalized keys, decay, deltas), the conv history and the gated norm (bf16 -> rms_norm * silu(z) -> bf16).
 // joined [m + 3, width] (conv history + projection), z [m, vh * 128]; out [m, vh * 128] holds bf16 values as FP16.
@@ -32,7 +33,7 @@ struct GdnStep {
 GdnStep gdn_step_fused(const mlx::core::array& joined,const mlx::core::array& weights,
     const mlx::core::array& alpha,const mlx::core::array& beta,const mlx::core::array& bias,const mlx::core::array& rate,
     const mlx::core::array& z,const mlx::core::array& norm_weight,float eps,float query_scale,
-    const std::optional<mlx::core::array>& state,int key_heads,int value_heads);
+    const std::optional<mlx::core::array>& state,int key_heads,int value_heads,bool sigmoid_gate=false);
 // the same with the conv history prev [3, width] and the projection rows [m, width] as separate inputs (no joined copy).
 // input / ab are either the projected gates alpha, beta [m, vh] or the layer input [m, hidden] and the stacked alpha | beta
 // weights [2 vh, hidden] (FP32, the stored basis): then the kernel projects them itself (j1038: the two 48-row GEMVs and
@@ -41,7 +42,7 @@ GdnStep gdn_step_fused(const mlx::core::array& prev,const mlx::core::array& rows
     const mlx::core::array& input,const mlx::core::array& ab,const mlx::core::array& bias,const mlx::core::array& rate,
     const mlx::core::array& z,const mlx::core::array& norm_weight,float eps,float query_scale,
     const std::optional<mlx::core::array>& state,int key_heads,int value_heads,int row_stride=0,int z_stride=0,int z_offset=0,
-    const mlx::core::array* parents=nullptr,int threads=0);
+    const mlx::core::array* parents=nullptr,int threads=0,bool sigmoid_gate=false);
 // parents (token-tree verify): int32 [m], each row's parent row (-1: follows the history). Conv taps and the
 // recurrence follow the row's ancestors; null is the chain (parent t - 1), bit for bit as before. The returned state
 // and history are then the last row's path only (a tree commit replays its accepted path from the tape).

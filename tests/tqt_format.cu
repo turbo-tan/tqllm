@@ -9,6 +9,7 @@
 //    compute the same product).
 // 5. dequant_i8 == dequant_h + int8_quant_rows (operand and row scales, bitwise); dequant_rows_h == a slice of dequant_h.
 #include "dequant.hpp"
+#include "device_caps.hpp"
 #include "gguf.hpp"
 #include "int8_gemm.cuh"
 #include "quant_kernels.cuh"
@@ -235,7 +236,7 @@ int main(int argc, char ** argv) {
             for (auto & v : xg) v = __float2half(nd(rng));
             auto * dxg = dev(xg);
             auto * yg = dalloc<__nv_bfloat16>(size_t(NG) * R);
-            const bool ran = fmt->has_gemm() && fmt->gemm(m, dxg, yg, NG, nullptr);
+            const bool ran = fmt->gemm(m, dxg, yg, NG, nullptr);
             const auto gy = host(yg, size_t(NG) * R);
             double ge = 0, gr = 0;
             for (int n = 0; n < NG; n += 3)

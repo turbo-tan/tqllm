@@ -71,6 +71,8 @@ struct PluginPatch final : WeightFormat {
         return base->expert_gemm_gateup(g, u, x, y, rows, counts, groups, capacity, experts, topk, s);
     }
     bool has_expert_matvec() const override { return base->has_expert_matvec(); }
+    // a base with its own expert view keeps it (the plugin patches the dense paths); otherwise the wrapper itself
+    const WeightFormat * expert_format() const override { return base->expert_format() == base.get() ? this : base->expert_format(); }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * ids, int n, int topk, bool per,
                        cudaStream_t s) const override { base->expert_matvec(m, x, y, rows, ids, n, topk, per, s); }
     int u4h_id() const override { return base->u4h_id(); }

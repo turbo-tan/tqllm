@@ -1,4 +1,5 @@
 // qwen35 engine: loading and allocation. The class is declared in qwen35_engine.hpp.
+#include "qwen35_rules.hpp"
 #include "qwen35_engine.hpp"
 #include "qwen35_lora_map.hpp"
 #include "cuda_compat.hpp"
@@ -99,8 +100,9 @@ void Qwen35Engine::load_gguf(const GgufFile & f) {
     auto load_moe = [&](Layer & L, const std::string & p, const std::vector<char> & cold, bool force_host) {
         const int E = int(cfg.expert_count), FE = int(cfg.expert_ff), FS = int(cfg.shared_ff);
         L.router = g_f32(f, p + "ffn_gate_inp.weight", uint64_t(E) * H);
-        const int nc = int(std::count(cold.begin(), cold.end(), char(1)));
-        const bool host = nc == E || force_host;
+        const int npcie = int(std::count(cold.begin(), cold.end(), char(1))), ncpu_l = int(std::count(cold.begin(), cold.end(), char(2)));
+        const auto how = tqllm::qwen35::moe_layer_load(E - npcie - ncpu_l, npcie, ncpu_l, force_host);
+        const bool host = how == tqllm::qwen35::MoeLayerLoad::host;
         // the shared expert joins the VRAM experts for decode when its matrices have the experts' type and shape
         // (TQLLM_MOE_FUSE_SHARED=0: off); prefill keeps its dense path
         auto same = [&](const char * sh, const char * ex, int rows, int cols) {
@@ -113,7 +115,7 @@ void Qwen35Engine::load_gguf(const GgufFile & f) {
                           same("ffn_up_shexp.weight", "ffn_up_exps.weight", FE, H) &&
                           same("ffn_down_shexp.weight", "ffn_down_exps.weight", H, FE);
         auto x = [&](const char * sh) { return fuse ? p + sh : std::string(); };
-        if (nc == 0 || host) {
+        if (how != tqllm::qwen35::MoeLayerLoad::split) {
             L.ex_gate = g_exps(f, p + "ffn_gate_exps.weight", E, FE, H, host, x("ffn_gate_shexp.weight"));
             L.ex_up = g_exps(f, p + "ffn_up_exps.weight", E, FE, H, host, x("ffn_up_shexp.weight"));
             L.ex_down = g_exps(f, p + "ffn_down_exps.weight", E, H, FE, host, x("ffn_down_shexp.weight"));
@@ -130,6 +132,19 @@ void Qwen35Engine::load_gguf(const GgufFile & f) {
             if (fuse) L.sh_slot = L.n_hot;  // after the hot routed experts
             L.hot_slot = static_cast<const int *>(put(hs.data(), hs.size() * sizeof(int)));
             L.cold_slot = static_cast<const int *>(put(cs.data(), cs.size() * sizeof(int)));
+            // the CPU set (moe_placement marks it 2): decode leaves it out of the PCIe set and posts it to the CPU threads,
+            // which read it in place from cx_* (native K4 / K5 / K6 rows: no second copy; MoeCpuPool::bind_host_layer)
+            const int ncpu = int(std::count(cold.begin(), cold.end(), char(2)));
+            auto native = [](const Mat & m) { return tqllm::cpu::kq_supported(m.type) && tqllm::cpu::kq_aux_row_bytes(m.type, 256) > 0; };
+            if (ncpu && native(L.cx_gate) && native(L.cx_up) && native(L.cx_down)) {
+                std::vector<int> dec(cs), cpu(size_t(E), -1);
+                for (int e = 0; e < E; ++e)
+                    if (cold[size_t(e)] == 2) dec[size_t(e)] = -1, cpu[size_t(e)] = L.n_cpu++;
+                L.cold_slot_dec = static_cast<const int *>(put(dec.data(), dec.size() * sizeof(int)));
+                L.cpu_slot = static_cast<const int *>(put(cpu.data(), cpu.size() * sizeof(int)));
+                moe_cpu_pending.push_back({int(&L - layer.data()), cold});
+            }
+            if (!L.cold_slot_dec) L.cold_slot_dec = L.cold_slot;
         }
         L.sh_gu = g_cat(f, {{p + "ffn_gate_shexp.weight", FS}, {p + "ffn_up_shexp.weight", FS}}, H);
         if (!L.sh_gu.p) throw std::runtime_error(p + "ffn_{gate,up}_shexp: types cannot be fused");
@@ -139,8 +154,12 @@ void Qwen35Engine::load_gguf(const GgufFile & f) {
             check_grouped_expert_format(*m, p);
     };
     const auto mp = "blk." + std::to_string(cfg.layers) + ".";
-    // the MTP head loads only for --mtp (tqllm::drafters: one drafter per run, never beside DFlash2)
-    if (f.tensors.count(mp + "nextn.eh_proj.weight") && tqllm::drafters(opt).mtp) {
+    // the MTP head loads for --mtp (tqllm::drafters: one drafter per run, never beside DFlash2), and with adaptive residency
+    // without it too (qwen35_rules.hpp mtp_head_loaded: the same pool and placement with and without --mtp)
+    const auto dr = tqllm::drafters(opt);
+    const bool resident = tqllm::qwen35::moe_resident_on(cfg.moe && moe_cpu_wanted(), nslots,
+                                                         tqllm::debug_on("moe_resident") && tqllm::debug_int("moe_resident") == 0);
+    if (f.tensors.count(mp + "nextn.eh_proj.weight") && tqllm::qwen35::mtp_head_loaded(dr.mtp, resident, dr.dflash)) {
         mtp.present = true;
         mtp.eh_proj = g_mat(f, mp + "nextn.eh_proj.weight", H, 2 * H);
         mtp.enorm = g_f32(f, mp + "nextn.enorm.weight", H);
@@ -241,65 +260,129 @@ void Qwen35Engine::load_gguf(const GgufFile & f) {
     qsa_load(f);
 }
 
-// Runtime LoRA adapters (--lora): A in each matrix's input basis (a rotated format reads x rotated per block, so A x =
-// (A R^T)(R x): the rows of A take the same rotation as an activation), B with alpha / rank folded in
-void Qwen35Engine::load_lora() {
-    if (opt.lora.empty()) return;
-    if (!fmt_target) throw std::invalid_argument("--lora needs a quantized GGUF model (the verify path)");
-    if (cfg.moe || tp_) throw std::invalid_argument("--lora: dense single-GPU Qwen3.5 / 3.8 models only so far");
-    lora_n = int(opt.lora.size());
+LoraTarget Qwen35Engine::layer_target(const std::string & name, int & l) const {
+    l = -1;
+    char kind[64] = {};
+    int n = -1;
+    if (std::sscanf(name.c_str(), "blk.%d.%63[^.].weight", &n, kind) != 2 || n < 0 || n >= int(cfg.layers) ||
+        name != "blk." + std::to_string(n) + "." + kind + ".weight")
+        return {};
+    l = n;
+    const Layer & L = layer[size_t(l)];
+    const bool full = cfg.full[size_t(l)];
+    GdnRows gdn{GdnRows::none, int(2 * cfg.lin_kheads * cfg.lin_dk + cfg.lin_vheads * cfg.lin_dv), int(cfg.lin_vheads * cfg.lin_dv),
+                int(cfg.lin_vheads)};
+    if (!full && L.w_mix.p) gdn.stack = L.w_ba.p ? GdnRows::split : GdnRows::all;
+    // the load stacks ffn_gate + ffn_up into w_gu, attn_q + attn_k + attn_v into w_mix, and a linear-attention layer's
+    // qkv + z + beta + alpha into w_mix, in that order, when the formats allow
+    return lora_target(kind, full, cfg.gated_attention, int(cfg.heads), int(cfg.kvheads), int(cfg.head_dim), int(cfg.ffn),
+                       L.w_gu.p != nullptr, full && L.w_mix.p != nullptr, gdn);
+}
+
+// a base matrix read in place by the tqSense embedding mode: an I8H layer matrix (a row range of a stack) or the raw Q8_0
+// token table
+bool Qwen35Engine::weight_view(const std::string & name, WeightView & out) const {
+    if (name == "token_embd.weight") {
+        if (embed.type != GGML_Q8_0 || !embed.p) return false;
+        out = {WeightView::Q8_0, embed.p, nullptr, int(cfg.vocab), int(cfg.hidden)};
+        return true;
+    }
+    int l = -1;
+    const LoraTarget tg = layer_target(name, l);
+    if (l < 0) return false;
+    const Mat * m = target_mat(layer[size_t(l)], tg);
+    if (!m || !m->p || m->type != TYPE_I8H || !m->aux || m->cols % 16) return false;
+    const int row0 = tg.rows ? tg.row0 : 0, rows = tg.rows ? tg.rows : m->rows;
+    out = {WeightView::I8H, static_cast<const int8_t *>(m->p) + size_t(row0) * m->cols,
+           static_cast<const __half *>(m->aux) + size_t(row0) * (m->cols / 16), rows, m->cols};
+    return true;
+}
+
+// the loaded matrix a layer tensor of kind `tg` lives in (its rows there: tg.row0 / tg.rows, 0 = all), or null
+const Mat * Qwen35Engine::target_mat(const Layer & L, const LoraTarget & tg) {
+    switch (tg.which) {
+        case LoraTarget::AttnOutput: return &L.wo;
+        case LoraTarget::SsmOut: return &L.w_out;
+        case LoraTarget::FfnDown: return &L.w_down;
+        case LoraTarget::FfnGate: return tg.fused ? &L.w_gu : &L.w_gate;
+        case LoraTarget::FfnUp: return tg.fused ? &L.w_gu : &L.w_up;
+        case LoraTarget::AttnQ: return tg.fused ? &L.w_mix : &L.wq;
+        case LoraTarget::AttnK: return tg.fused ? &L.w_mix : &L.wk;
+        case LoraTarget::AttnV: return tg.fused ? &L.w_mix : &L.wv;
+        case LoraTarget::GdnQkv: return tg.fused ? &L.w_mix : &L.w_qkv;
+        case LoraTarget::GdnZ: return tg.fused ? &L.w_mix : &L.w_z;
+        case LoraTarget::GdnBeta: return tg.in_ba ? &L.w_ba : tg.fused ? &L.w_mix : &L.w_b;
+        case LoraTarget::GdnAlpha: return tg.in_ba ? &L.w_ba : tg.fused ? &L.w_mix : &L.w_a;
+        case LoraTarget::None: break;
+    }
+    return nullptr;
+}
+
+// Runtime LoRA adapters: a tqSense file's causal modes (tqsense.hpp) as adapters 0 .. k-1, then the --lora files. A in each
+// matrix's input basis (a rotated format reads x rotated per block, so A x = (A R^T)(R x): the rows of A take the same
+// rotation as an activation), B with the scale folded in (alpha / rank for a file; a mode's B carries its own); both 16-bit
+void Qwen35Engine::load_lora(const GgufFile * f) {
+    std::vector<TqSenseMode> modes;
+    if (f)
+        for (auto & m : tqsense_modes(*f))
+            if (m.kind == "causal") modes.push_back(std::move(m));
+    if (opt.lora.empty() && modes.empty()) return;
+    const char * what = modes.empty() ? "--lora" : "tqSense modes";
+    if (!fmt_target) throw std::invalid_argument(std::string(what) + " need a quantized GGUF model (the verify path)");
+    if (cfg.moe || tp_) throw std::invalid_argument(std::string(what) + ": dense single-GPU Qwen3.5 / 3.8 models only so far");
+    const int nmodes = int(modes.size());
+    lora_n = nmodes + int(opt.lora.size());
     auto upload = [&](const void * h, size_t bytes) {
         Buf d(bytes);
         ck(cudaMemcpy(d.p, h, bytes, cudaMemcpyHostToDevice));
         return d;
     };
+    std::vector<float> init(static_cast<size_t>(lora_n), 0.f);  // modes start at 0 (base); files at their --lora scale
     for (int i = 0; i < lora_n; ++i) {
-        const std::string & path = opt.lora[size_t(i)];
-        const LoraFile lf = lora_read(path);
+        const bool is_mode = i < nmodes;
+        const std::string label = is_mode ? "tqSense mode " + modes[size_t(i)].name : "--lora " + opt.lora[size_t(i - nmodes)];
+        LoraFile lf;
+        std::vector<std::string> names;
+        if (is_mode) {
+            for (const auto & kv : modes[size_t(i)].lora) names.push_back(kv.first);
+        } else {
+            lf = lora_read(opt.lora[size_t(i - nmodes)]);
+            for (const auto & kv : lf.tensors) names.push_back(kv.first);
+            init[size_t(i)] = opt.lora_init(size_t(i - nmodes));
+        }
         int rlo = 1 << 30, rhi = 0, rotated = 0;
-        for (const auto & [name, t] : lf.tensors) {
+        for (const auto & name : names) {
+            const LoraTensor t = is_mode ? tqsense_lora(*f, modes[size_t(i)], name) : std::move(lf.tensors.at(name));
             int l = -1;
-            char kind[64] = {};
-            if (std::sscanf(name.c_str(), "blk.%d.%63[^.].weight", &l, kind) != 2 || l < 0 || l >= int(cfg.layers) ||
-                name != "blk." + std::to_string(l) + "." + kind + ".weight")
-                throw std::invalid_argument("--lora " + path + ": " + name + " is not a layer matrix of this model");
-            Layer & L = layer[size_t(l)];
-            const std::string k = kind;
-            // the matrix the adapted part lives in, and its rows there (the load stacks ffn_gate + ffn_up into w_gu and
-            // attn_q + attn_k + attn_v into w_mix, in that order, when the formats allow)
-            const LoraTarget tg = lora_target(k, cfg.full[size_t(l)], cfg.gated_attention, int(cfg.heads), int(cfg.kvheads),
-                                              int(cfg.head_dim), int(cfg.ffn), L.w_gu.p != nullptr, cfg.full[size_t(l)] && L.w_mix.p != nullptr);
-            Mat * m = nullptr;
-            switch (tg.which) {
-                case LoraTarget::AttnOutput: m = &L.wo; break;
-                case LoraTarget::SsmOut: m = &L.w_out; break;
-                case LoraTarget::FfnDown: m = &L.w_down; break;
-                case LoraTarget::FfnGate: m = tg.fused ? &L.w_gu : &L.w_gate; break;
-                case LoraTarget::FfnUp: m = tg.fused ? &L.w_gu : &L.w_up; break;
-                case LoraTarget::AttnQ: m = tg.fused ? &L.w_mix : &L.wq; break;
-                case LoraTarget::AttnK: m = tg.fused ? &L.w_mix : &L.wk; break;
-                case LoraTarget::AttnV: m = tg.fused ? &L.w_mix : &L.wv; break;
-                case LoraTarget::None: break;
-            }
+            const LoraTarget tg = layer_target(name, l);
+            if (l < 0) throw std::invalid_argument(label + ": " + name + " is not a layer matrix of this model");
+            const Layer & L = layer[size_t(l)];
+            const Mat * m = target_mat(L, tg);
+            // the verify path runs the linear-attention input projections only from the one [qkv | z | beta | alpha] stack
+            // (mix_mm -> mm_h)
+            if (m && (tg.which == LoraTarget::GdnQkv || tg.which == LoraTarget::GdnZ || tg.which == LoraTarget::GdnBeta ||
+                      tg.which == LoraTarget::GdnAlpha) && (m != &L.w_mix || L.w_ba.p))
+                throw std::invalid_argument(label + ": " + name + ": linear-attention input adapters need the four projections "
+                                            "stacked in one matrix of one format (this model keeps them apart)");
             const int row0 = tg.row0;
             int rows = tg.rows;
             if (!m)
-                throw std::invalid_argument("--lora " + path + ": " + name +
-                                            ": adapters on attn_q / attn_k / attn_v / attn_output, ffn_gate / ffn_up / ffn_down and "
-                                            "ssm_out are supported so far (not the linear-attention input projections)");
-            if (!m->p) throw std::invalid_argument("--lora " + path + ": the model has no " + name);
+                throw std::invalid_argument(label + ": " + name +
+                                            ": adapters on attn_q / attn_k / attn_v / attn_output, attn_qkv / attn_gate / ssm_beta / "
+                                            "ssm_alpha / ssm_out and ffn_gate / ffn_up / ffn_down are supported");
+            if (!m->p) throw std::invalid_argument(label + ": the model has no " + name);
             if (!rows) rows = m->rows;
             if (t.rows != rows || t.cols != m->cols)
-                throw std::invalid_argument("--lora " + path + ": " + name + " is " + std::to_string(t.rows) + " x " +
+                throw std::invalid_argument(label + ": " + name + " is " + std::to_string(t.rows) + " x " +
                                             std::to_string(t.cols) + ", the model's " + std::to_string(rows) + " x " +
                                             std::to_string(m->cols));
             if (t.rank > tqllm_cuda::kLoraMaxRank || t.cols % 2)
-                throw std::invalid_argument("--lora " + path + ": " + name + ": rank above " +
+                throw std::invalid_argument(label + ": " + name + ": rank above " +
                                             std::to_string(tqllm_cuda::kLoraMaxRank) + " or odd column count");
             const Basis bs = m->fmt ? m->fmt->basis() : Basis::Plain;
             std::vector<float> a = t.a, b = t.b;
-            const float f = lora_factor(lf.alpha, t.rank);
-            for (float & v : b) v *= f;
+            const float fb = is_mode ? 1.f : lora_factor(lf.alpha, t.rank);
+            if (fb != 1.f) for (float & v : b) v *= fb;
             if (bs != Basis::Plain) {  // the engine's own input rotation on the rows of A (BF16 in, FP16 out), power-of-2 scaled
                 float mx = 0.f;
                 for (float v : a) mx = std::max(mx, std::fabs(v));
@@ -323,9 +406,7 @@ void Qwen35Engine::load_lora() {
             p.rank = t.rank;
             p.row0 = row0;
             p.rows = rows;
-            p.a = upload(a.data(), a.size() * 4);
-            p.b = upload(b.data(), b.size() * 4);
-            {   // FP16 A / BF16 B for the prompt-chunk GEMMs (lora_apply_gemm)
+            {
                 std::vector<__half> ah(a.size()); std::vector<bf16> bh(b.size());
                 for (size_t j = 0; j < a.size(); ++j) ah[j] = __float2half(a[j]);
                 for (size_t j = 0; j < b.size(); ++j) bh[j] = __float2bfloat16(b[j]);
@@ -335,13 +416,35 @@ void Qwen35Engine::load_lora() {
             rlo = std::min(rlo, t.rank), rhi = std::max(rhi, t.rank);
             lora_cmax = std::max(lora_cmax, t.cols);
         }
+        int values = 0;
+        if (is_mode) {  // the mode's own small tensors: the engine switches the GDN output norm per slot
+            const TqSenseMode & md = modes[size_t(i)];
+            for (const auto & kv : md.values) {
+                int l = -1;
+                char kind[64] = {};
+                if (std::sscanf(kv.first.c_str(), "blk.%d.%63s", &l, kind) != 2 || l < 0 || l >= int(cfg.layers) ||
+                    std::string(kind) != "ssm_norm.weight" || cfg.full[size_t(l)])
+                    throw std::invalid_argument(label + ": its own " + kv.first +
+                                                ": this engine switches only the linear-attention output norms (ssm_norm) per mode");
+                Layer & L = layer[size_t(l)];
+                if (L.gnorm_alt) throw std::invalid_argument(label + ": another mode already has its own " + kv.first);
+                if (basis_ == Basis::Tq3Rot32)
+                    throw std::invalid_argument(label + ": per-mode output norms are not wired for the TQ3 rotated basis");
+                const auto v = tqsense_value(*f, md, kv.first);
+                if (v.size() != size_t(cfg.lin_dv)) throw std::invalid_argument(label + ": " + kv.first + " has " + std::to_string(v.size()) + " values");
+                lora_vals.push_back(upload(v.data(), v.size() * 4));
+                L.gnorm_alt = lora_vals.back().as<float>();
+                L.gnorm_adapter = i;
+                ++values;
+            }
+        }
         lora_rmax = std::max(lora_rmax, rhi);
-        std::fprintf(stderr, "tqllm: LoRA %d: %s, %zu matrices (%d in a rotated basis), rank %d%s%s, alpha %g, scale %g%s\n", i,
-                     path.c_str(), lf.tensors.size(), rotated, rlo, rlo == rhi ? "" : "..", rlo == rhi ? "" : std::to_string(rhi).c_str(),
-                     double(lf.alpha), double(opt.lora_init(size_t(i))), opt.lora_init_without_apply ? " (until a request sets it)" : "");
+        if (names.empty()) rlo = rhi = 0;
+        std::fprintf(stderr, "tqllm: LoRA %d: %s, %zu matrices (%d in a rotated basis), rank %d%s%s%s, scale %g%s\n", i,
+                     label.c_str(), names.size(), rotated, rlo, rlo == rhi ? "" : "..", rlo == rhi ? "" : std::to_string(rhi).c_str(),
+                     values ? (", " + std::to_string(values) + " own output norms").c_str() : "", double(init[size_t(i)]),
+                     is_mode || opt.lora_init_without_apply ? " (until a request sets it)" : "");
     }
-    std::vector<float> init(static_cast<size_t>(lora_n));
-    for (int i = 0; i < lora_n; ++i) init[size_t(i)] = opt.lora_init(size_t(i));
     lora_slot.assign(size_t(nslots), init);
     std::vector<float> all;
     for (int s = 0; s < nslots; ++s) all.insert(all.end(), init.begin(), init.end());
@@ -522,7 +625,8 @@ void Qwen35Engine::alloc_seq_state() {
 void Qwen35Engine::allocate() {
     const size_t H = cfg.hidden, F = cfg.ffn, hd = cfg.head_dim;
     const size_t lk = size_t(cfg.lin_kheads) * cfg.lin_dk, lv = size_t(cfg.lin_vheads) * cfg.lin_dv;
-    const size_t widest = std::max({H, F, lv, size_t(cfg.heads) * hd, 2 * H, 8 * H});  // 8H: DFlash fc input
+    // 8H: the DFlash fc input (allocate runs before load_dflash): only with a drafter, ~200 MiB of prefill buffers at -ub 4096
+    const size_t widest = std::max({H, F, lv, size_t(cfg.heads) * hd, 2 * H, opt.draft_model.empty() ? size_t(0) : 8 * H});
     {
         size_t fr = 0, tot = 0;
         if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) fr = tot = 0;
@@ -599,6 +703,7 @@ void Qwen35Engine::allocate() {
             moe_counts2 = Buf(cfg.expert_count * sizeof(int)); moe_groups2 = Buf(NBUF * cfg.expert_count * sizeof(int));
             alloc_moe_stage();
             alloc_moe_cache();
+            alloc_moe_cpu();
         }
         if (const char * pf = tqllm::debug_cstr("moe_profile")) {
             moe_prof_path = pf; moe_prof = Buf(size_t(cfg.layers) * cfg.expert_count * 8);
@@ -712,6 +817,7 @@ void Qwen35Engine::allocate() {
         else {
             head8 = Buf(size_t(lm_head.rows) * H);
             head8s = Buf(size_t(lm_head.rows) * H / 16 * 2);
+            placeable_head_b = size_t(lm_head.rows) * H + size_t(lm_head.rows) * H / 16 * 2;
         }
         if (head_host) head8_to_host();
         else if (lm_head.type == GGML_Q5_K)
@@ -747,7 +853,7 @@ void Qwen35Engine::allocate() {
         mtp.draft_head = {put(mtp_draft_q6k_host.data(), mtp_draft_q6k_host.size()), GGML_Q6_K, int(mtp.draft_ids.size()),
                           int(cfg.hidden)};
     std::vector<char>().swap(mtp_draft_q6k_host);
-    if (fmt_target && !cfg.tied && opt.embed_host) {
+    if (fmt_target && !cfg.tied) {
         size_t bytes = 0;  // raw GGUF rows: one token's row is read per lookup
         const size_t n = size_t(embed.rows) * embed.cols;
         if (embed.type == GGML_Q4_K) bytes = n / 256 * 144;
@@ -758,7 +864,8 @@ void Qwen35Engine::allocate() {
         else if (embed.type == GGML_IQ3_S) bytes = n / 256 * 110;
         else if (embed.type == GGML_BF16) bytes = n * 2;
         else if (embed.type == GGML_IQ4_XS) bytes = n / 256 * 136;
-        if (bytes) {
+        if (bytes && !opt.embed_host) placeable_embed_b = bytes;
+        else if (bytes) {
             const void * old = embed.p;
             embed.p = const_cast<void *>(to_mapped_host(old, bytes));
             for (auto & b : tensors)
@@ -807,16 +914,21 @@ void Qwen35Engine::allocate() {
                             if (m->p && m->fmt) mk = std::max(mk, size_t(m->cols));
                     // quantised weights stay resident when they fit with 24 GB to spare (GB10): no FP16 dequant and
                     // weight quantisation per chunk (128K prefill: ~10 % of the kernel time)
+                    const bool use_mx = tqllm_cuda::Fp8Gemm::mxfp8_supported();
                     size_t w8 = 0;
                     for (const auto & L : layer)
                         for (const Mat * m : {&L.w_gate, &L.w_up, &L.w_down, &L.wq, &L.wk, &L.wv, &L.wo, &L.w_qkv, &L.w_z,
                                               &L.w_a, &L.w_b, &L.w_out, &L.w_mix, &L.w_gu})
-                            if (m->p && m->fmt) w8 += size_t(m->rows) * (m->cols + 4);
+                            if (m->p && m->fmt)
+                                w8 += size_t(m->rows) * m->cols +
+                                      (use_mx ? tqllm_cuda::Fp8Gemm::mxfp8_scale_bytes(m->rows, m->cols) : size_t(m->rows) * 4);
                     const size_t resident = prefill_room >= w8 + (size_t(24) << 30) ? w8 : 0;
                     fp8 = std::make_unique<tqllm_cuda::Fp8Gemm>();
                     fp8->init(mx, size_t(NBUF) * mk, int(mr), NBUF, resident);
                     fp8_sw = Buf(size_t(mr) * 4);
-                    std::fprintf(stderr, "tqllm: prefill GEMMs in FP8 (E4M3, per-row x per-token scales%s; --prefill-fp8 off for FP16)\n",
+                    std::fprintf(stderr, "tqllm: prefill GEMMs in %s (%s%s; --prefill-fp8 off for FP16)\n",
+                                 fp8->mxfp8() ? "MXFP8" : "FP8",
+                                 fp8->mxfp8() ? "E4M3, VEC32 UE8M0 scales" : "E4M3, per-row x per-token scales",
                                  resident ? ", weights resident" : "");
                 } else if (opt.prefill_fp8 == 1) {
                     std::fprintf(stderr, "tqllm: --prefill-fp8 needs FP8 tensor cores (sm_89+); FP16 prefill\n");
@@ -868,8 +980,24 @@ void Qwen35Engine::allocate() {
 }
 
 void Qwen35Engine::alloc_moe_cache() {
+    if (res.on) {  // adaptive residency needs every host expert CPU-served and the paired u4h decode path in every split layer
+        const auto paired = [](const Mat & g, const Mat & u) { return g.fmt && g.fmt == u.fmt && g.fmt->u4h_id() >= 0; };
+        const char * why = opt.moe_cache_mb <= 0 || !moe_stage_slots ? "no host-expert cache VRAM"
+                           : moe_cpu_pending.empty() || NVER * int(nslots) > tqllm::MoeCpuReq::kMaxTokens ? "no CPU decode experts" : nullptr;
+        for (const auto & L : layer) {
+            if (why || L.n_cold <= 0) continue;
+            if (L.n_cpu != L.n_cold) why = "a layer's host experts are not all CPU-served (format without a CPU kernel)";
+            else if (!paired(L.ex_gate, L.ex_up) || !paired(L.cx_gate, L.cx_up) || !L.ex_down.fmt || L.ex_down.fmt->u4h_id() < 0 ||
+                     !L.cx_down.fmt || L.cx_down.fmt->u4h_id() < 0) why = "an expert format without the paired u4h decode path";
+        }
+        if (why) {
+            res.on = false;
+            std::fprintf(stderr, "tqllm: MoE adaptive residency off: %s (the CPU set stays fixed)\n", why);
+        }
+    }
     if (opt.moe_cache_mb <= 0 || !moe_stage_slots) return;
     moe_cache_of.assign(layer.size(), -1), moe_cold_base.assign(layer.size(), 0);
+    const bool cpu_bound = !res.on && !moe_cpu_pending.empty() && NVER * int(nslots) <= tqllm::MoeCpuReq::kMaxTokens;  // alloc_moe_cpu
     int total = 0;
     for (size_t l = 0; l < layer.size(); ++l) {
         const auto & L = layer[l];
@@ -889,37 +1017,377 @@ void Qwen35Engine::alloc_moe_cache() {
             if (std::equal(sig.bytes, sig.bytes + tqllm_cuda::kMoeStageSpans, moe_cache[i].bytes) &&
                 std::equal(sig.types, sig.types + 3, moe_cache[i].types)) pool = int(i);
         if (pool < 0) { pool = int(moe_cache.size()); moe_cache.push_back(std::move(sig)); }
-        moe_cache[size_t(pool)].weight += L.n_cold;
+        // decode caches the PCIe set only: CPU-served experts never pass through it (all CPU: no decode pools, the arena
+        // below still stages long prompts)
+        moe_cache[size_t(pool)].weight += L.n_cold - (cpu_bound ? L.n_cpu : 0);
         moe_cache_of[l] = pool;
     }
-    long wsum = 0;
-    for (const auto & c : moe_cache) wsum += c.weight;
     const double budget = double(opt.moe_cache_mb) * 1048576.0;
+    std::vector<long> weight;
+    std::vector<long long> slot_bytes;
+    for (const auto & c : moe_cache) {
+        long long slot_b = 0;
+        for (long long b : c.bytes) slot_b += b;
+        weight.push_back(c.weight), slot_bytes.push_back(slot_b);
+    }
+    std::vector<int> split(moe_cache.size(), 0);
+    // a resident pool has no CLOCK window to hold (any slot count works); a cache needs two steps' windows
+    const int min_slots = res.on ? 1 : 2 * moe_stage_slots;
+    tqllm::qwen35::moe_cache_split(int(moe_cache.size()), weight, slot_bytes, budget, min_slots, split.data());
     size_t used = 0;
     for (size_t i = 0; i < moe_cache.size(); ++i) {
         auto & c = moe_cache[i];
-        long long slot_b = 0;
-        for (long long b : c.bytes) slot_b += b;
-        c.slots = int(budget * double(c.weight) / double(wsum) / double(slot_b));
-        if (c.slots < 2 * moe_stage_slots) {  // too small to keep a step's experts: those layers use the stage
+        c.slots = split[i];
+        if (c.slots < min_slots) {  // too small to keep a step's experts: those layers use the stage
             for (auto & p : moe_cache_of) if (p == int(i)) p = -1;
             c.slots = 0;
             continue;
         }
         for (int j = 0; j < tqllm_cuda::kMoeStageSpans; ++j)
-            if (c.bytes[j]) c.buf[j] = Buf(size_t(c.bytes[j]) * c.slots), used += size_t(c.bytes[j]) * c.slots;
+            if (c.bytes[j]) used += (size_t(c.bytes[j]) * c.slots + 255) / 256 * 256;
         c.key = Buf(size_t(c.slots) * sizeof(int)); ck(cudaMemset(c.key.p, 0xff, size_t(c.slots) * sizeof(int)));
         c.ref = Buf(size_t(c.slots) * sizeof(int)); ck(cudaMemset(c.ref.p, 0, size_t(c.slots) * sizeof(int)));
         c.hand = Buf(sizeof(int)); ck(cudaMemset(c.hand.p, 0, sizeof(int)));
     }
+    // one arena for every pool: a long prompt borrows it as its two layer stages (pf_issue)
+    long long layer_most = 0;
+    for (const auto & L : layer) {
+        if (L.n_cold <= 0) continue;
+        long long b = 0;
+        for (const Mat * m : {&L.cx_gate, &L.cx_up, &L.cx_down})
+            b += (m->rows * (long long)m->fmt->row_bytes(m->cols) + 255) / 256 * 256 +
+                 (m->aux ? (m->rows * (long long)m->fmt->aux_row_bytes(m->cols) + 255) / 256 * 256 : 0);
+        layer_most = std::max(layer_most, b);
+    }
+    if (!used && layer_most > 0 && double(layer_most) <= budget)  // no decode pool (every host expert CPU-served): the arena holds the long-prompt stages
+        used = size_t(std::min<long long>(2 * layer_most, (long long)budget));
     moe_cache_table = Buf(size_t(std::max(1, total)) * sizeof(int));
     ck(cudaMemset(moe_cache_table.p, 0xff, size_t(std::max(1, total)) * sizeof(int)));
+    if (res.on && !used) res.on = false;
+    if (used) {
+        moe_cache_arena = Buf(used);
+        moe_cache_arena_bytes = used;
+        char * at = moe_cache_arena.as<char>();
+        for (auto & c : moe_cache)
+            for (int j = 0; j < tqllm_cuda::kMoeStageSpans; ++j)
+                if (c.slots && c.bytes[j]) c.buf[j] = at, at += (size_t(c.bytes[j]) * c.slots + 255) / 256 * 256;
+        if (res.on) {
+            res_init();
+            int most = 0;
+            for (const auto & c : moe_cache) most = std::max(most, c.slots);
+            moe_pool_ids = Buf(NBUF * (cfg.expert_used + 1) * sizeof(int));
+            moe_counts3 = Buf(size_t(most) * sizeof(int));
+            moe_groups3 = Buf(size_t(NBUF) * most * sizeof(int));
+        }
+        if (res.stage_pool < 0 && size_t(layer_most) <= used) {
+            pf_buf[0] = moe_cache_arena.as<char>();
+            pf_buf[1] = size_t(2 * layer_most) <= used ? pf_buf[0] + layer_most : pf_buf[0];  // one stage: no overlap
+            ck(cudaStreamCreateWithFlags(&pf_copy, cudaStreamNonBlocking));
+            for (int b = 0; b < 2; ++b) {
+                ck(cudaEventCreateWithFlags(&pf_copied[b], cudaEventDisableTiming));
+                ck(cudaEventCreateWithFlags(&pf_used[b], cudaEventDisableTiming));
+            }
+            std::fprintf(stderr, "tqllm: long prompts copy each layer's host experts (%.0f MiB) into %d stage(s) of the cache's VRAM\n",
+                         layer_most / 1048576.0, pf_buf[1] == pf_buf[0] ? 1 : 2);
+        }
+    }
     moe_cache_slot = Buf(size_t(moe_stage_slots) * sizeof(int));
     moe_cache_fill = Buf(size_t(moe_stage_slots) * sizeof(int));
     int slots = 0;
     for (const auto & c : moe_cache) slots += c.slots;
     std::fprintf(stderr, "tqllm: MoE host-expert cache: %d slots in %zu pool(s), %.0f MiB of VRAM (--moe-cache-mb)\n", slots,
                  moe_cache.size(), used / 1048576.0);
+}
+
+void Qwen35Engine::ResCopier::start(int dev, cudaStream_t st, cudaEvent_t a, cudaEvent_t d) {
+    device = dev, s = st, after = a, done = d;
+    th = std::thread([this] {
+        cudaSetDevice(device);
+        std::unique_lock<std::mutex> lk(mu);
+        for (;;) {
+            cv.wait(lk, [&] { return stop || busy; });
+            if (stop) return;
+            auto sd = std::move(src_dst);
+            auto by = std::move(bytes);
+            lk.unlock();
+            cudaError_t e = cudaStreamWaitEvent(s, after, 0);
+            for (size_t i = 0; i < sd.size() && e == cudaSuccess; ++i)
+                e = cudaMemcpyAsync(const_cast<void *>(sd[i][1]), sd[i][0], by[i], cudaMemcpyDefault, s);
+            if (e == cudaSuccess) e = cudaEventRecord(done, s);
+            lk.lock();
+            if (e != cudaSuccess) err = e;
+            busy = false;
+            cv.notify_all();
+        }
+    });
+}
+void Qwen35Engine::ResCopier::submit(std::vector<std::array<const void *, 2>> sd, std::vector<size_t> b) {
+    std::lock_guard<std::mutex> lk(mu);
+    src_dst = std::move(sd), bytes = std::move(b), busy = true;
+    cv.notify_all();
+}
+void Qwen35Engine::ResCopier::join() {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return !busy; });
+    if (err != cudaSuccess) throw std::runtime_error(std::string("MoE residency copy: ") + cudaGetErrorString(err));
+}
+void Qwen35Engine::ResCopier::finish() {
+    if (!th.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        stop = true;
+    }
+    cv.notify_all();
+    th.join();
+}
+
+void Qwen35Engine::res_init() {
+    const int L = int(layer.size()), E = int(cfg.expert_count), K = int(cfg.expert_used);
+    for (int l = 0; l < L; ++l)
+        if (layer[size_t(l)].n_cold > 0 && (moe_cache_of[size_t(l)] < 0 || moe_cache[size_t(moe_cache_of[size_t(l)])].slots <= 0)) {
+            res.on = false;
+            std::fprintf(stderr, "tqllm: MoE adaptive residency off: layer %d has no pool slots (--moe-cache-mb too small)\n", l);
+            return;
+        }
+    int total = 0;
+    for (const auto & Ly : layer) total += std::max(0, Ly.n_cold);
+    res.pool_of.assign(size_t(total), -1), res.layer_of = res.cold_of = res.expert_of = res.pool_of;
+    res.key_of.assign(size_t(L) * E, -1);
+    std::vector<int> cs(static_cast<size_t>(E));
+    for (int l = 0; l < L; ++l) {
+        const auto & Ly = layer[size_t(l)];
+        if (Ly.n_cold <= 0) continue;
+        ck(cudaMemcpy(cs.data(), Ly.cold_slot, size_t(E) * sizeof(int), cudaMemcpyDeviceToHost));
+        for (int e = 0; e < E; ++e) {
+            if (cs[size_t(e)] < 0) continue;
+            const int key = moe_cold_base[size_t(l)] + cs[size_t(e)];
+            res.key_of[size_t(l) * E + e] = key;
+            res.pool_of[size_t(key)] = moe_cache_of[size_t(l)], res.layer_of[size_t(key)] = l;
+            res.cold_of[size_t(key)] = cs[size_t(e)], res.expert_of[size_t(key)] = e;
+        }
+    }
+    {
+        std::vector<int> slots_of(moe_cache.size());
+        for (size_t p = 0; p < moe_cache.size(); ++p) slots_of[p] = moe_cache[p].slots;
+        res.book.init(total, res.pool_of, slots_of);
+    }
+    res.seen.assign(size_t(L) * E, 0);
+    res_counts = Buf(size_t(L) * E * 8);
+    ck(cudaMemset(res_counts.p, 0, size_t(L) * E * 8));
+    res_log = Buf(size_t(L) * kResLogCols * K * sizeof(int));
+    ck(cudaMemset(res_log.p, 0xff, size_t(L) * kResLogCols * K * sizeof(int)));
+    res_stats = Buf(4 * 8);
+    ck(cudaMemset(res_stats.p, 0, 4 * 8));
+    res_counts_h = std::make_unique<HostBuf>(size_t(L) * E * 8 + 4 * 8);
+    ck(cudaStreamCreateWithFlags(&res_copy, cudaStreamNonBlocking));
+    ck(cudaEventCreateWithFlags(&res_unmapped, cudaEventDisableTiming));
+    ck(cudaEventCreateWithFlags(&res_copied, cudaEventDisableTiming));
+    int dev = 0;
+    ck(cudaGetDevice(&dev));
+    res_copier.start(dev, res_copy, res_unmapped, res_copied);
+    // long-prompt stages inside the largest pool's top slots, span by span (pf_dst): a staged prompt unmaps only those
+    // slots (res_begin), not the whole pool
+    int best = -1;
+    for (size_t i = 0; i < moe_cache.size(); ++i)
+        if (moe_cache[i].slots > 0 && (best < 0 || moe_cache[i].slots > moe_cache[size_t(best)].slots)) best = int(i);
+    if (best >= 0) {
+        const auto & c = moe_cache[size_t(best)];
+        long long z = 0;
+        bool ok = true;
+        for (const auto & Ly : layer) {
+            if (Ly.n_cold <= 0) continue;
+            const Mat * m3[3] = {&Ly.cx_gate, &Ly.cx_up, &Ly.cx_down};
+            for (int j = 0; j < 3; ++j) {
+                const long long need[2] = {m3[j]->rows * (long long)m3[j]->fmt->row_bytes(m3[j]->cols),
+                                           m3[j]->aux ? m3[j]->rows * (long long)m3[j]->fmt->aux_row_bytes(m3[j]->cols) : 0};
+                for (int a = 0; a < 2; ++a) {
+                    if (!need[a]) continue;
+                    if (c.bytes[2 * j + a] <= 0) { ok = false; continue; }
+                    z = std::max(z, (need[a] + c.bytes[2 * j + a] - 1) / c.bytes[2 * j + a]);
+                }
+            }
+        }
+        if (ok && z > 0 && z <= c.slots) {
+            const int stages = 2 * z <= c.slots ? 2 : 1;
+            res.stage_pool = best, res.stage_z = int(z), res.stage_slot0 = c.slots - stages * int(z);
+            pf_buf[0] = c.buf[0] + size_t(res.stage_slot0) * size_t(c.bytes[0]);
+            pf_buf[1] = stages == 2 ? pf_buf[0] + size_t(z) * size_t(c.bytes[0]) : pf_buf[0];
+            ck(cudaStreamCreateWithFlags(&pf_copy, cudaStreamNonBlocking));
+            for (int b = 0; b < 2; ++b) {
+                ck(cudaEventCreateWithFlags(&pf_copied[b], cudaEventDisableTiming));
+                ck(cudaEventCreateWithFlags(&pf_used[b], cudaEventDisableTiming));
+            }
+            std::fprintf(stderr, "tqllm: long prompts stage each layer's host experts in %d x %d slots of the resident pool\n", stages, int(z));
+        }
+    }
+    // seed: the pool starts with the profile's next-hottest host experts (expected count per epoch as the score)
+    if (!moe_prof_counts.empty() && moe_prof_counts.size() == size_t(L) * E)
+        for (int l = 0; l < L; ++l) {
+            unsigned long long sum = 0;
+            for (int e = 0; e < E; ++e) sum += moe_prof_counts[size_t(l) * E + e];
+            if (!sum) continue;
+            for (int e = 0; e < E; ++e) {
+                const int key = res.key_of[size_t(l) * E + e];
+                if (key < 0) continue;
+                const unsigned long long c = moe_prof_counts[size_t(l) * E + e];
+                res.book.score[size_t(key)] = tqllm::qwen35::res_seed_score(c, sum, K);
+            }
+        }
+    const auto seed = res.book.swap(total);
+    for (const auto & pk : seed)
+        res_copy_spans(pk[1], pk[2], [&](void * d, const void * s, size_t b) { ck(cudaMemcpy(d, s, b, cudaMemcpyDefault)); });
+    res.book.map_pending();
+    const int seeded = int(seed.size());
+    ck(cudaMemcpy(moe_cache_table.p, res.book.table.data(), res.book.table.size() * sizeof(int), cudaMemcpyHostToDevice));
+    if (const std::string * t = tqllm::debug_value("moe_res_trace"); t && !t->empty()) res.trace = std::fopen(t->c_str(), "w");
+    int slots = 0;
+    for (const auto & c : moe_cache) slots += c.slots;
+    std::fprintf(stderr, "tqllm: MoE adaptive residency: %d host experts, %d pool slots (%d seeded from the profile); placement follows the "
+                 "committed routing every %d tokens\n", total, slots, seeded, tqllm::qwen35::kResEpoch);
+}
+
+void Qwen35Engine::res_upload() {
+    ck(cudaMemcpyAsync(moe_cache_table.p, res.book.table.data(), res.book.table.size() * sizeof(int), cudaMemcpyHostToDevice,
+                       stream));  // pageable: staged now
+}
+
+void Qwen35Engine::res_map_pending() {
+    if (res.book.pending.empty()) return;
+    res_copier.join();
+    ck(cudaStreamWaitEvent(stream, res_copied, 0));
+    res.book.map_pending();
+}
+
+std::vector<uint64_t> Qwen35Engine::res_snapshot() {
+    const size_t n = res.seen.size(), E = cfg.expert_count;
+    auto * h = static_cast<unsigned long long *>(res_counts_h->p);
+    ck(cudaMemcpyAsync(h, res_counts.p, n * 8, cudaMemcpyDeviceToHost, stream));
+    ck(cudaMemcpyAsync(h + n, res_stats.p, 4 * 8, cudaMemcpyDeviceToHost, stream));
+    ck(cudaStreamSynchronize(stream));
+    std::vector<uint64_t> per_key(res.layer_of.size());
+    for (size_t k = 0; k < per_key.size(); ++k) {
+        const size_t i = size_t(res.layer_of[k]) * E + size_t(res.expert_of[k]);
+        per_key[k] = h[i] - res.seen[i];
+    }
+    if (res.trace && res.dclock < 0) {  // a prompt's counts (TQLLM_DEBUG=moe_res_trace)
+        std::fprintf(res.trace, "P %llu\n", (unsigned long long)res.prompt_tokens);
+        for (size_t i = 0; i < n; ++i)
+            if (h[i] != res.seen[i]) std::fprintf(res.trace, "C %zu %zu %llu\n", i / E, i % E, h[i] - res.seen[i]);
+    }
+    std::copy(h, h + n, res.seen.begin());
+    return per_key;
+}
+
+void Qwen35Engine::res_start(const std::vector<std::array<int, 3>> & started) {
+    res_upload();
+    if (started.empty()) return;
+    std::vector<std::array<const void *, 2>> sd;
+    std::vector<size_t> by;
+    size_t mb = 0;
+    for (const auto & pk : started)
+        res_copy_spans(pk[1], pk[2], [&](void * d, const void * s, size_t b) { sd.push_back({s, d}), by.push_back(b), mb += b; });
+    res.swaps += started.size();
+    res.copies_mb += mb >> 20;
+    ck(cudaEventRecord(res_unmapped, stream));  // the copies start after every graph that read the unmapped slots
+    res_copier.submit(std::move(sd), std::move(by));
+}
+
+void Qwen35Engine::res_begin(bool staged) {
+    if (!res.on) return;
+    res_map_pending();
+    res.book.add(res_snapshot());  // the last request's decode after its last boundary: added, no decay
+    if (staged) res.book.unmap_slots(res.stage_pool, res.stage_slot0);  // the stages overwrite those slots
+    res_upload();
+    res.dclock = -1, res.prompt_tokens = 0;
+}
+
+void Qwen35Engine::res_count_prompt(int m) {
+    if (!res.on) return;
+    if (m <= NVER)  // a decode-path chunk logged its routing (moe_cpu_post); grouped chunks counted theirs inline
+        tqllm_cuda::moe_res_count(res_log.as<int>(), kResLogCols * int(cfg.expert_used), int(layer.size()), 0, m, int(cfg.expert_used),
+                                  int(cfg.expert_count), res_counts.as<unsigned long long>(), stream);
+    res.prompt_tokens += uint64_t(m);
+}
+
+void Qwen35Engine::res_prompt_end() {
+    if (!res.on) return;
+    res_map_pending();
+    const auto count = res_snapshot();
+    res_start(res.book.boundary(count, std::max<uint64_t>(1, res.prompt_tokens), tqllm::qwen35::kResSwapMax));
+    res.prompt_tokens = 0;
+    res.dclock = 0;
+    ++res.boundaries;
+}
+
+void Qwen35Engine::res_step(int col0, int cols) {
+    if (!res.on || res.dclock < 0 || tree_mode || cols <= 0) return;
+    const int K = int(cfg.expert_used), L = int(layer.size());
+    tqllm_cuda::moe_res_count(res_log.as<int>(), kResLogCols * K, L, col0, cols, K, int(cfg.expert_count),
+                              res_counts.as<unsigned long long>(), stream);
+    if (res.trace) {  // TQLLM_DEBUG=moe_res_trace: committed routing per position (offline policy studies)
+        std::vector<int> h(size_t(L) * kResLogCols * K);
+        ck(cudaMemcpyAsync(h.data(), res_log.p, h.size() * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        ck(cudaStreamSynchronize(stream));
+        for (int c = col0; c < col0 + cols; ++c) {
+            std::fprintf(res.trace, "D %d", res.dclock + c - col0);
+            for (int l = 0; l < L; ++l)
+                for (int k = 0; k < K; ++k) std::fprintf(res.trace, " %d", h[(size_t(l) * kResLogCols + size_t(c)) * K + size_t(k)]);
+            std::fputc('\n', res.trace);
+        }
+    }
+    const int before = res.dclock;
+    res.dclock += cols;
+    const auto ev = tqllm::qwen35::res_events(before, res.dclock);
+    if (ev.map && !res.book.pending.empty()) res_map_pending(), res_upload();  // the last boundary's copies
+    if (!ev.boundary) return;
+    res_map_pending();
+    res_start(res.book.boundary(res_snapshot(), 0, tqllm::qwen35::kResSwapMax));
+    ++res.boundaries;
+    static const bool stats = tqllm::debug_on("moe_cpu_stats");
+    if (stats && res.boundaries % 16 == 0) res_print_stats();
+}
+
+void Qwen35Engine::res_print_stats() {
+    const auto * h = static_cast<const unsigned long long *>(res_counts_h->p) + res.seen.size();
+    unsigned long long d[4];
+    for (int i = 0; i < 4; ++i) d[i] = h[i] - res.stats_seen[i], res.stats_seen[i] = h[i];
+    const double steps = std::max(1.0, double(d[0]));
+    std::fprintf(stderr, "tqllm: MoE residency: per host layer and token %.2f CPU, %.2f resident, %.2f static of %.2f routed "
+                 "(%llu layer-steps); %llu boundaries, %llu swaps, %llu MiB copied; prompt stages %llu MiB from host, %llu MiB "
+                 "from the pool\n", d[1] / steps, d[2] / steps,
+                 (double(d[3]) - double(d[1]) - double(d[2])) / steps, d[3] / steps, d[0], (unsigned long long)res.boundaries,
+                 (unsigned long long)res.swaps, (unsigned long long)res.copies_mb, (unsigned long long)(res.stage_host_b >> 20),
+                 (unsigned long long)(res.stage_pool_b >> 20));
+}
+
+void Qwen35Engine::alloc_moe_cpu() {
+    if (moe_cpu_pending.empty()) return;
+    if (NVER * int(nslots) > tqllm::MoeCpuReq::kMaxTokens) {  // a batched verify wider than the threads' request: no CPU set
+        for (auto & L : layer) L.cold_slot_dec = L.cold_slot, L.n_cpu = 0;
+        moe_cpu_pending.clear();
+        return;
+    }
+    moe_cpu = std::make_unique<tqllm::MoeCpuPool>(int(cfg.hidden), int(cfg.expert_ff), int(layer.size()));
+    for (const auto & cl : moe_cpu_pending) {
+        auto & L = layer[size_t(cl.layer)];
+        if (moe_cpu->bind_host_layer(cl.layer, L.cx_gate, L.cx_up, L.cx_down, cl.cold) != L.n_cpu)
+            throw std::runtime_error("qwen35moe: CPU decode experts of layer " + std::to_string(cl.layer) + " are not in host memory");
+    }
+    moe_cpu_pending.clear();
+    moe_cpu_dev = Buf((3 + size_t(tqllm::MoeCpuReq::kMaxAssign)) * sizeof(int));
+    ck(cudaMemset(moe_cpu_dev.p, 0, (3 + size_t(tqllm::MoeCpuReq::kMaxAssign)) * sizeof(int)));
+    auto * d = moe_cpu_dev.as<int>();
+    moe_cpu_link = {moe_cpu->req_dev(), static_cast<__half *>(moe_cpu->x_dev()), static_cast<const bf16 *>(moe_cpu->out_dev()),
+                    reinterpret_cast<const unsigned *>(moe_cpu->done_dev()), reinterpret_cast<unsigned *>(d),
+                    reinterpret_cast<unsigned *>(d + 1), d + 3, d + 2};
+    const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
+    // one thread per physical core (SMT counted twice); V100 host (6 cores): 6 threads 1-3 % faster decode than 5 (R4);
+    // TQLLM_DEBUG=moe_cpu_threads:N
+    const int threads = tqllm::debug_on("moe_cpu_threads") ? tqllm::debug_int("moe_cpu_threads") : int(std::max(1u, hw / 2));
+    if (tqllm::debug_on("moe_cpu_stats")) moe_cpu->stats_every(4000);  // DIAG: CPU job vs GPU time per layer
+    moe_cpu->start(threads);
+    std::fprintf(stderr, "tqllm: MoE decode experts on the CPU: %.0f MiB read in place from the pinned host set (%.0f MiB copied), %d threads\n",
+                 moe_cpu->view_bytes() / 1048576.0, moe_cpu->bytes() / 1048576.0, moe_cpu->threads());
 }
 
 void Qwen35Engine::alloc_moe_stage() {
@@ -936,7 +1404,10 @@ void Qwen35Engine::alloc_moe_stage() {
         }
     }
     if (!most[0]) return;
-    moe_stage_slots = 2 * (int(cfg.expert_used) + 1);  // two tokens, routed + fused shared expert
+    // a step's tokens x (routed + fused shared expert): two, or the --mtp verify window (pending token + 4 drafts, the serve
+    // default); a wider window reads its host experts in place. Adaptive residency takes the --mtp window with or without
+    // --mtp: the same VRAM, so the fit sizes the same pool either way (qwen35_rules.hpp mtp_head_loaded)
+    moe_stage_slots = tqllm::qwen35::moe_stage_assignments(opt.native_mtp || res.on, int(cfg.expert_used), true);
     size_t total = 0;
     for (int i = 0; i < tqllm_cuda::kMoeStageSpans; ++i)
         if (most[i]) { moe_stage_buf[i] = Buf(size_t(most[i]) * moe_stage_slots); total += size_t(most[i]) * moe_stage_slots; }
@@ -1237,6 +1708,63 @@ void Qwen35Engine::head8_rows_from_host(int8_t * w, __half * sc, int n) {
         ck(tqllm_cuda::memcpy_batch_async(dst.data() + at, src.data() + at, bytes.data() + at, cnt, stream));
     }
     sync_ck();
+}
+
+Mat Qwen35Engine::g_cat(const GgufFile & f, const std::vector<std::pair<std::string, int>> & parts, int cols) {
+    uint32_t type = 0;
+    bool mixed = false;
+    for (const auto & [name, r] : parts) {
+        const auto & t = gt(f, name);
+        if (t.ne.size() != 2 || t.ne[0] != uint64_t(cols) || t.ne[1] != uint64_t(r))
+            throw std::runtime_error("unexpected shape for " + name);
+        mixed |= type && t.type != type;
+        type = t.type;
+    }
+    // types whose loaders produce Plain-basis formats with strided output
+    static const std::set<uint32_t> ok = {GGML_Q8_0, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K, GGML_IQ3_XXS, GGML_IQ3_S, GGML_IQ4_XS, GGML_IQ4_NL, GGML_Q2_K, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ1_S};
+    const bool combinable =
+        std::all_of(parts.begin(), parts.end(), [&](const auto & pr) { return ok.count(gt(f, pr.first).type) > 0; });
+    if (mixed && !combinable) return {};
+    if (combinable && mixed) {
+        std::vector<Mat> ms;
+        for (const auto & [name, r] : parts) ms.push_back(g_mat(f, name, r, cols));
+        auto c = composite_format(std::move(ms));
+        if (!c) throw std::runtime_error("cannot combine the formats of " + parts[0].first + " and its group");
+        composites.push_back(std::move(c));
+        return composite_mat(*composites.back());
+    }
+    int rows = 0;
+    std::vector<char> host;
+    for (const auto & [name, r] : parts) {
+        const auto d = f.read(gt(f, name));
+        host.insert(host.end(), d.begin(), d.end());
+        rows += r;
+    }
+    if (type == GGML_BF16) return {put(host.data(), host.size()), type, rows, cols};
+    if (type == GGML_F32) {
+        const auto b = f32_to_bf16_host(host);
+        return {put(b.data(), b.size()), GGML_BF16, rows, cols};
+    }
+    if (type == GGML_F16 && !mixed) {  // e.g. llama-quantize COPY keeps ssm_alpha / ssm_beta in F16
+        const auto b = f16_to_bf16_host(host);
+        return {put(b.data(), b.size()), GGML_BF16, rows, cols};
+    }
+    if (const auto * wf = weight_format(type)) return adopt(wf->load(host, rows, cols, uploader(), stream));
+    return {};
+}
+
+const float * Qwen35Engine::g_f32(const GgufFile & f, const std::string & name, uint64_t n) {
+    const auto & t = gt(f, name);
+    if (t.type == GGML_BF16 && t.bytes == n * 2) {  // BF16 vectors (e.g. the MTP block's router in Unsloth MTP files): exact widening
+        const auto raw = f.read(t);
+        std::vector<float> w(n);
+        const auto * h = reinterpret_cast<const uint16_t *>(raw.data());
+        for (uint64_t i = 0; i < n; ++i) { const uint32_t u = uint32_t(h[i]) << 16; std::memcpy(&w[i], &u, 4); }
+        return static_cast<const float *>(put(w.data(), w.size() * 4));
+    }
+    if (t.type != GGML_F32 || t.bytes != n * 4) throw std::runtime_error("expected F32[" + std::to_string(n) + "] " + name);
+    const auto host = f.read(t);
+    return static_cast<const float *>(put(host.data(), host.size()));
 }
 
 }  // namespace qwen35_detail

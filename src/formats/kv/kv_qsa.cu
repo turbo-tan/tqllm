@@ -1,6 +1,9 @@
 // QSA selected attention (Flash-Next's sparse attention over the indexer's chosen positions) on BF16 K/V rows: the
 // decode / verify kernels (direct, split + merge) and the prefill kernels (grouped scalar, tensor-core). Moved from the
 // model folder so the KV formats own sparse attention (AGENTS.md rule 4); the arithmetic is unchanged.
+#include "attn_route.hpp"
+#include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
+#include <mma.h>
 #include <string>
 #include <cstdlib>
 #include <stdexcept>
@@ -546,10 +549,9 @@ void qsa_attention_direct(const float * query, const __nv_bfloat16 * keys, const
 // gathered 32 rows at a time into shared memory; S = Q K^T and O += P V are mma.m16n8k16 (bf16 in, fp32 out) with an
 // online softmax between them (scores never leave the block). Numeric (bf16 Q and P), not bit-identical to the grouped path.
 namespace qsatc {
-constexpr int G = 12, D = 256, TK = 32, QP = D + 8, KP = D + 8, PP = TK + 8;
+constexpr int D = 256, TK = 32, QP = D + 8, KP = D + 8, PP = TK + 8;
 __device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    tqllm_dev::mma_f32_bf16_k16r(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 __device__ __forceinline__ uint32_t pack2(__nv_bfloat16 lo, __nv_bfloat16 hi) {
     return uint32_t(__bfloat16_as_ushort(lo)) | (uint32_t(__bfloat16_as_ushort(hi)) << 16);
@@ -558,14 +560,20 @@ constexpr size_t smem_bytes() { return size_t(16 * QP + 2 * TK * KP + 16 * PP) *
 }  // namespace qsatc
 // NW warps: 4 (each S / softmax / PV share as below) or 8 (two blocks per SM either way: the extra warps add gathers in
 // flight; S stays on warps 0-3, softmax rows and PV output dims split 8 ways; every value is computed in the same order)
-template<int NW> __global__ void __launch_bounds__(NW * 32) qsa_prefill_tc_k(const float * __restrict__ query, const __nv_bfloat16 * __restrict__ keys,
+template<int NW, int G = 12> __global__ void __launch_bounds__(NW * 32) qsa_prefill_tc_k(const float * __restrict__ query, const __nv_bfloat16 * __restrict__ keys,
                                                            const __nv_bfloat16 * __restrict__ values, const int32_t * __restrict__ positions,
                                                            const uint8_t * __restrict__ valid, float * __restrict__ output,
                                                            int width, int first_cells, int kv_heads) {
     using namespace qsatc;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    using namespace nvcuda;
+    using qsa_t = __half;
+#else
+    using qsa_t = __nv_bfloat16;
+#endif
     extern __shared__ __align__(16) unsigned char sm_raw[];
-    __nv_bfloat16 * Qs = reinterpret_cast<__nv_bfloat16 *>(sm_raw);
-    __nv_bfloat16 * Ks = Qs + 16 * QP, * Vs = Ks + TK * KP, * Ps = Vs + TK * KP;
+    qsa_t * Qs = reinterpret_cast<qsa_t *>(sm_raw);
+    qsa_t * Ks = Qs + 16 * QP, * Vs = Ks + TK * KP, * Ps = Vs + TK * KP;
     float * Ss = reinterpret_cast<float *>(Ps + 16 * PP), * mrow = Ss + 16 * TK, * lrow = mrow + 16, * arow = lrow + 16;
     int * cell = reinterpret_cast<int *>(arow + 16), * vflag = cell + TK;  // vflag: the row is valid (a score, 0 when not read)
     const int kv_head = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tq = lane & 3;
@@ -578,12 +586,25 @@ template<int NW> __global__ void __launch_bounds__(NW * 32) qsa_prefill_tc_k(con
     constexpr int NTW = NW * 32, DW = D / NW, JT = DW / 8, RW = 16 / NW;  // threads, PV dims per warp, its n8 tiles, softmax rows
     for (int i = tid; i < 16 * D; i += NTW) {  // rows 12..15 zero
         const int r = i / D, d = i % D;
-        Qs[r * QP + d] = __float2bfloat16(r < G ? query[(int64_t(t) * heads + kv_head * G + r) * D + d] * scale : 0.f);
+        const float qv = r < G ? query[(int64_t(t) * heads + kv_head * G + r) * D + d] * scale : 0.f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        Qs[r * QP + d] = __float2half(qv);
+#else
+        Qs[r * QP + d] = __float2bfloat16(qv);
+#endif
     }
     if (tid < 16) { mrow[tid] = -INFINITY; lrow[tid] = 0.f; }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    constexpr int CPT = (16 * D) / NTW, DPT = D / CPT;
+    const int o_row = tid / DPT, o_d0 = tid % DPT;
+    float o_reg[CPT];
+#pragma unroll
+    for (int k = 0; k < CPT; ++k) o_reg[k] = 0.f;
+#else
     float acc[JT][4];  // warp: output dims warp * DW .. + DW - 1 (JT n8 tiles), rows g / g + 8
 #pragma unroll
     for (int j = 0; j < JT; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+#endif
     for (int base = 0; base < lim; base += TK) {
         __syncthreads();  // previous tile's K / V / P reads are done
         if (tid < TK) {
@@ -603,9 +624,37 @@ template<int NW> __global__ void __launch_bounds__(NW * 32) qsa_prefill_tc_k(con
                 kk = __ldg(reinterpret_cast<const uint4 *>(keys + (int64_t(pos) * kv_heads + kv_head) * D + c8));
                 vv = __ldg(reinterpret_cast<const uint4 *>(values + (int64_t(pos) * kv_heads + kv_head) * D + c8));
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+            auto bf8_to_h8 = [](uint4 v) {
+                const __nv_bfloat16 * b = reinterpret_cast<const __nv_bfloat16 *>(&v);
+                uint4 o; __half * h = reinterpret_cast<__half *>(&o);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) h[j] = __float2half(__bfloat162float(b[j]));
+                return o;
+            };
+            *reinterpret_cast<uint4 *>(Ks + r * KP + c8) = pos >= 0 ? bf8_to_h8(kk) : kk;
+            *reinterpret_cast<uint4 *>(Vs + r * KP + c8) = pos >= 0 ? bf8_to_h8(vv) : vv;
+#else
             *reinterpret_cast<uint4 *>(Ks + r * KP + c8) = kk; *reinterpret_cast<uint4 *>(Vs + r * KP + c8) = vv;
+#endif
         }
         __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        if (warp < 2) {  // S = Q K^T: warp 0/1 -> two 16x16 tiles
+            const int n0 = warp * 16;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> c;
+            wmma::fill_fragment(c, 0.f);
+#pragma unroll 4
+            for (int k0 = 0; k0 < D; k0 += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+                wmma::load_matrix_sync(a, Qs + k0, QP);
+                wmma::load_matrix_sync(b, Ks + n0 * KP + k0, KP);
+                wmma::mma_sync(c, a, b, c);
+            }
+            wmma::store_matrix_sync(Ss + n0, c, TK, wmma::mem_row_major);
+        }
+#else
         if (warp < 4) {   // S = Q K^T: warp w -> keys w * 8 .. + 7 (one n8 tile), k over D
             float c[4] = {0.f, 0.f, 0.f, 0.f};
             const int n0 = warp * 8;
@@ -623,6 +672,7 @@ template<int NW> __global__ void __launch_bounds__(NW * 32) qsa_prefill_tc_k(con
             Ss[g * TK + n0 + tq * 2] = c[0]; Ss[g * TK + n0 + tq * 2 + 1] = c[1];
             Ss[(g + 8) * TK + n0 + tq * 2] = c[2]; Ss[(g + 8) * TK + n0 + tq * 2 + 1] = c[3];
         }
+#endif
         __syncthreads();
         // online softmax: warp w -> rows RW w .. RW w + RW - 1, lane = key
 #pragma unroll
@@ -635,7 +685,11 @@ template<int NW> __global__ void __launch_bounds__(NW * 32) qsa_prefill_tc_k(con
             const float p = m_new == -INFINITY ? 0.f : __expf(sv - m_new);
             float sum = p;
             for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+            Ps[r * PP + lane] = __float2half(p);
+#else
             Ps[r * PP + lane] = __float2bfloat16(p);
+#endif
             __syncwarp();
             if (lane == 0) {
                 const float alpha = m_old == -INFINITY ? 0.f : __expf(m_old - m_new);
@@ -643,6 +697,31 @@ template<int NW> __global__ void __launch_bounds__(NW * 32) qsa_prefill_tc_k(con
             }
         }
         __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        {   // O = alpha O + P V via FP16 wmma staged through Ks (free after S)
+            float * pv_buf = reinterpret_cast<float *>(Ks);
+            constexpr int TW = (D / 16) / NW;
+#pragma unroll
+            for (int j = 0; j < TW; ++j) {
+                const int n0 = (warp * TW + j) * 16;
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> pv;
+                wmma::fill_fragment(pv, 0.f);
+#pragma unroll
+                for (int k0 = 0; k0 < TK; k0 += 16) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b;
+                    wmma::load_matrix_sync(a, Ps + k0, PP);
+                    wmma::load_matrix_sync(b, Vs + k0 * KP + n0, KP);
+                    wmma::mma_sync(pv, a, b, pv);
+                }
+                wmma::store_matrix_sync(pv_buf + n0, pv, D, wmma::mem_row_major);
+            }
+            __syncthreads();
+            const float al = arow[o_row];
+#pragma unroll
+            for (int k = 0; k < CPT; ++k) o_reg[k] = o_reg[k] * al + pv_buf[o_row * D + o_d0 + k * DPT];
+        }
+#else
         {   // O = alpha O + P V: warp w -> output dims w * DW .. + DW - 1, k over the tile's keys
             const float al0 = arow[g], al1 = arow[g + 8];
 #pragma unroll
@@ -663,8 +742,17 @@ template<int NW> __global__ void __launch_bounds__(NW * 32) qsa_prefill_tc_k(con
                 }
             }
         }
+#endif
     }
     __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    if (o_row < G) {
+        const float il = lrow[o_row] > 0.f ? 1.f / lrow[o_row] : 0.f;
+        float * o = output + (int64_t(t) * heads + kv_head * G + o_row) * D;
+#pragma unroll
+        for (int k = 0; k < CPT; ++k) o[o_d0 + k * DPT] = o_reg[k] * il;
+    }
+#else
     const float il0 = lrow[g] > 0.f ? 1.f / lrow[g] : 0.f, il1 = lrow[g + 8] > 0.f ? 1.f / lrow[g + 8] : 0.f;
 #pragma unroll
     for (int j = 0; j < JT; ++j) {
@@ -678,20 +766,20 @@ template<int NW> __global__ void __launch_bounds__(NW * 32) qsa_prefill_tc_k(con
             o[0] = acc[j][2] * il1; o[1] = acc[j][3] * il1;
         }
     }
+#endif
 }
 // qsa_prefill_tc_k<8> with the gathers overlapped (cp.async): K of tile i + 1 loads during tile i's softmax and PV, V of
 // tile i + 1 during S of tile i + 1; the same shared buffers (only the cell lists are doubled) and every value computed in
 // the same order, so the output is bit-identical (test qsa_tc)
 namespace qsatc {
 __device__ __forceinline__ void cp16(void * dst, const void * src, bool on) {
-    const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(d), "l"(src), "r"(on ? 16 : 0));
+    tqllm_dev::cp_async_cg16(dst, src, on ? 16 : 0);
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
+__device__ __forceinline__ void cp_commit() { tqllm_dev::cp_async_commit(); }
+__device__ __forceinline__ void cp_wait1() { tqllm_dev::cp_async_wait<1>(); }
 constexpr size_t smem_pipe_bytes() { return smem_bytes() + 2 * TK * 4; }
 }  // namespace qsatc
-__global__ void __launch_bounds__(256) qsa_prefill_tc_pipe_k(const float * __restrict__ query, const __nv_bfloat16 * __restrict__ keys,
+template<int G = 12> __global__ void __launch_bounds__(256) qsa_prefill_tc_pipe_k(const float * __restrict__ query, const __nv_bfloat16 * __restrict__ keys,
                                                             const __nv_bfloat16 * __restrict__ values, const int32_t * __restrict__ positions,
                                                             const uint8_t * __restrict__ valid, float * __restrict__ output,
                                                             int width, int first_cells, int kv_heads) {
@@ -804,7 +892,7 @@ __global__ void __launch_bounds__(256) qsa_prefill_tc_pipe_k(const float * __res
         __syncthreads();  // PV done (Vs free)
         if (more) issue(Vs, values, b ^ 1); else cp_commit();
     }
-    asm volatile("cp.async.wait_all;\n" ::);
+    tqllm_dev::cp_async_wait_all();
     __syncthreads();
     const float il0 = lrow[g] > 0.f ? 1.f / lrow[g] : 0.f, il1 = lrow[g + 8] > 0.f ? 1.f / lrow[g + 8] : 0.f;
 #pragma unroll
@@ -825,42 +913,50 @@ __global__ void __launch_bounds__(256) qsa_prefill_tc_pipe_k(const float * __res
 static int g_qsa_tc = 3;  // 3: 8 warps with the gathers overlapped (bit-identical to 2)
 void qsa_set_tc(int on) { g_qsa_tc = on; }
 static int qsa_tc_mode() { return g_qsa_tc; }
-static void qsa_tc_attr() {
+template<int G> static void qsa_tc_attr_g() {
     static bool attr = false;
-    if (!attr) { cudaFuncSetAttribute(qsa_prefill_tc_k<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(qsatc::smem_bytes()));
-                 cudaFuncSetAttribute(qsa_prefill_tc_k<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(qsatc::smem_bytes()));
-                 cudaFuncSetAttribute(qsa_prefill_tc_pipe_k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(qsatc::smem_pipe_bytes())); attr = true; }
+    if (!attr) { tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<4, G>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<4>");
+                 tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<8, G>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<8>");
+                 if (!tqllm_dev::attn_volta()) tqllm_dev::set_dyn_smem(qsa_prefill_tc_pipe_k<G>, int(qsatc::smem_pipe_bytes()), "qsa_prefill_tc_pipe_k");
+                 attr = true; }
+}
+template<int G> static void launch_qsa_tc(int tc, const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
+                                          const int32_t * positions, const uint8_t * valid, float * output, int width, int first_cells,
+                                          int kv_heads, int tokens, cudaStream_t stream) {
+    qsa_tc_attr_g<G>();
+    if (tc == 3 && !tqllm_dev::attn_volta()) qsa_prefill_tc_pipe_k<G><<<dim3(kv_heads, tokens), 256, qsatc::smem_pipe_bytes(), stream>>>(query, keys, values, positions, valid, output, width, first_cells, kv_heads);
+    else if (tc >= 2) qsa_prefill_tc_k<8, G><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, positions, valid, output, width, first_cells, kv_heads);
+    else qsa_prefill_tc_k<4, G><<<dim3(kv_heads, tokens), 128, qsatc::smem_bytes(), stream>>>(query, keys, values, positions, valid, output, width, first_cells, kv_heads);
+    ck(cudaPeekAtLastError());
 }
 bool qsa_attention_dense_tc(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values, float * output,
                             int tokens, int first_cells, int heads, int kv_heads, int dim, cudaStream_t stream) {
-    const int tc = qsa_tc_mode();
-    if (tc == 0 || kv_heads <= 0 || heads != 12 * kv_heads || dim != 256 || tokens <= 0 || tokens > 65535 || first_cells <= 0) return false;
+    const int tc = tqllm_dev::attn_volta() ? (qsa_tc_mode() == 0 ? 0 : 2) : qsa_tc_mode();
+    const int g = kv_heads > 0 && heads % kv_heads == 0 ? heads / kv_heads : 0;
+    if (tc == 0 || (g != 12 && g != 8) || dim != 256 || tokens <= 0 || tokens > 65535 || first_cells <= 0) return false;
     if (!query || !keys || !values || !output) throw std::invalid_argument("QSA dense attention: null pointer");
-    qsa_tc_attr();
     const int width = first_cells + tokens - 1;
-    if (tc == 3) qsa_prefill_tc_pipe_k<<<dim3(kv_heads, tokens), 256, qsatc::smem_pipe_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads);
-    else if (tc == 2) qsa_prefill_tc_k<8><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads);
-    else qsa_prefill_tc_k<4><<<dim3(kv_heads, tokens), 128, qsatc::smem_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads);
-    ck(cudaPeekAtLastError());
+    if (g == 12) launch_qsa_tc<12>(tc, query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads, tokens, stream);
+    else launch_qsa_tc<8>(tc, query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads, tokens, stream);
     return true;
+}
+bool qsa_tc_ok(int heads, int kv_heads, int dim) {
+    const int tc = tqllm_dev::attn_volta() ? (qsa_tc_mode() == 0 ? 0 : 2) : qsa_tc_mode();
+    const int g = kv_heads > 0 && heads % kv_heads == 0 ? heads / kv_heads : 0;
+    return tc != 0 && (g == 12 || g == 8) && dim == 256;
 }
 void qsa_attention_grouped(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                            const QsaDeviceSelection & selected, float * scores, float * inv, float * output, int tokens,
                            int first_cells, int heads, int kv_heads, int dim, cudaStream_t stream) {
-    if (!query || !keys || !values || !selected.positions || !selected.valid || !scores || !inv || !output || tokens <= 0 ||
+    const int tc = tqllm_dev::attn_volta() ? (qsa_tc_mode() == 0 ? 0 : 2) : qsa_tc_mode(), g = heads / kv_heads;
+    const bool tc_path = tc != 0 && (g == 12 || g == 8) && dim == 256;
+    if (!query || !keys || !values || !selected.positions || !selected.valid || (!tc_path && (!scores || !inv)) || !output || tokens <= 0 ||
         tokens > 65535 || selected.width <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads ||
         heads / kv_heads > kQsaMaxGroup || dim <= 0 || dim > 256)
         throw std::invalid_argument("QSA grouped attention: invalid dimensions or pointer");
-    const int tc = qsa_tc_mode();
-    if (tc != 0 && heads / kv_heads == 12 && dim == 256) {
-        qsa_tc_attr();
-        if (tc == 3) qsa_prefill_tc_pipe_k<<<dim3(kv_heads, tokens), 256, qsatc::smem_pipe_bytes(), stream>>>(query, keys, values, selected.positions, selected.valid,
-                                                                                                         output, selected.width, first_cells, kv_heads);
-        else if (tc == 2) qsa_prefill_tc_k<8><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, selected.positions, selected.valid,
-                                                                                               output, selected.width, first_cells, kv_heads);
-        else qsa_prefill_tc_k<4><<<dim3(kv_heads, tokens), 128, qsatc::smem_bytes(), stream>>>(query, keys, values, selected.positions, selected.valid,
-                                                                                         output, selected.width, first_cells, kv_heads);
-        ck(cudaPeekAtLastError());
+    if (tc_path) {
+        if (g == 12) launch_qsa_tc<12>(tc, query, keys, values, selected.positions, selected.valid, output, selected.width, first_cells, kv_heads, tokens, stream);
+        else launch_qsa_tc<8>(tc, query, keys, values, selected.positions, selected.valid, output, selected.width, first_cells, kv_heads, tokens, stream);
         return;
     }
     if (heads / kv_heads == 12 && dim == 256) {  // fixed-shape kernel (bitwise equal to the generic one)

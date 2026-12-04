@@ -1,6 +1,7 @@
 // Turbo KV formats with a wide GQA group (MiniCPM-V-4.7 / Qwen3.5-35B-A3B: 16 query heads per 2 KV heads, group 8):
 // an n-token step (verify or prefill chunk) must work and match n 1-token steps (the CTV kernel takes at most 48 query rows per launch).
 #include "kv_format.hpp"
+#include "device_caps.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -66,6 +67,7 @@ static int run(const char * name, int heads, int kvh, int n) {
 }
 
 int main() {
+    tqllm::skip_test_without_mma("kv_turbo_group");
     int fails = 0;
     for (const char * name : {"q8k-turbo3v", "t4k-turbo3v", "t4kv"})
         for (auto [h, kv] : {std::pair{24, 4}, std::pair{16, 2}, std::pair{32, 2}})

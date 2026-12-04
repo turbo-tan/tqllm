@@ -7,6 +7,7 @@
 // References: expert_matvec == the dense matvec of the row-sliced expert (bit for bit), and expert_gemm ==
 // the dense GEMM of the gathered assignments (bit for bit), as tests/moe_device.cu does for the u4h family.
 #include "moe_kernels.cuh"
+#include "device_caps.hpp"
 #include "quant_kernels.cuh"
 #include "weight_format.hpp"
 #include <cuda_bf16.h>
@@ -51,6 +52,7 @@ template <class T> struct Device {
 };
 
 int main() {
+    tqllm::skip_test_without_mma("qwen35_expert_tq3");
     try {
         const int E = 256, rows = 512, cols = 2048, topk = 8;
         const int slots = E + 1;  // the shared expert appended to the routed stack (the engine's decode fusion)

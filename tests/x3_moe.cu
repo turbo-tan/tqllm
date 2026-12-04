@@ -4,6 +4,7 @@
 // Two column widths: 1024 (64 k slices, one k part per part) and 3072 (192 slices, so the routed path splits k into
 // parts and the partial sums of every column go through P in another order).
 #include "weight_format.hpp"
+#include "device_caps.hpp"
 #include "x3_record.hpp"
 #include "window.hpp"
 #include "gguf.hpp"
@@ -79,6 +80,7 @@ template <class T> std::vector<T> down(const T * d, size_t n) { std::vector<T> h
 }  // namespace
 
 int main(int argc, char ** argv) try {
+    tqllm::skip_test_without_mma("x3_moe");
     if (argc > 1 && std::string(argv[1]) == "--gpu-load") return gpu_load(argc > 2 ? std::atof(argv[2]) : 120.0);
     pid_t load = 0;
     {

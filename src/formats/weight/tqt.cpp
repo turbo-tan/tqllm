@@ -1,6 +1,7 @@
 #include "quant_kernels.cuh"
 #include "weight_format.hpp"
 #include "gguf.hpp"
+#include "fnt.cuh"
 
 #include <cstring>
 #include <stdexcept>
@@ -12,24 +13,78 @@ namespace {
 // weights an FP16 scale + 64 bytes of a tail-biting bitshift-trellis stream (2 weights per byte step, 18-bit window, the
 // table-free code c2, tqt.cu); 66 bytes as TQ4. Split at load into codes [rows][cols / 2] (the file's 64 stream bytes
 // unchanged) and scales [rows][cols / 128], the TQ4 layout, so row ranges and the scale handling match TQ4.
+// file bytes [rows * cols / 128][66] -> codes [rows][cols / 2] + scales [rows][cols / 128] (both formats below)
+Mat load_tqt(const std::vector<char> & raw, int rows, int cols, const Upload & up, const WeightFormat * fmt) {
+    if (cols % 128) throw std::runtime_error("TQT: the row length must be a multiple of 128");
+    const int64_t ng = int64_t(rows) * cols / 128;
+    if (raw.size() != size_t(ng) * 66) throw std::runtime_error("TQT: tensor bytes do not match its shape");
+    std::vector<uint8_t> codes(size_t(ng) * 64);
+    std::vector<__half> sc(static_cast<size_t>(ng));
+    for (int64_t g = 0; g < ng; ++g) {
+        std::memcpy(&sc[g], raw.data() + g * 66, 2);
+        std::memcpy(codes.data() + g * 64, raw.data() + g * 66 + 2, 64);
+    }
+    const void * p = up(codes.data(), codes.size());
+    const void * scp = up(sc.data(), sc.size() * sizeof(__half));
+    return {p, GGML_TQT, rows, cols, scp, fmt};
+}
+// Routed TQT experts (expert_weight_format(306)): the same device layout in the plain basis; the trellis kernels
+// (tqt_experts.cu over fnt_kernels.cuh: kb 8, 18-bit window, one scale per 128) rotate their inputs by TQ4's Hadamard.
+struct TqtExperts final : WeightFormat {
+    static constexpr tqllm_cuda::Trellis kCode{8, 128, false};
+    const char * name() const override { return "TQT-experts"; }
+    Basis basis() const override { return Basis::Plain; }
+    Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
+        return load_tqt(raw, rows, cols, up, this);
+    }
+    static const __half * s(const Mat & m) { return static_cast<const __half *>(m.aux); }
+    size_t row_bytes(int cols) const override { return size_t(cols) / 2; }
+    size_t aux_row_bytes(int cols) const override { return size_t(cols) / 128 * 2; }
+    void matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t st) const override {
+        tqllm_cuda::fnt_expert_matvec(kCode, m.p, s(m), x, y, m.rows, m.cols, 1, nullptr, n, 1, true, st);
+    }
+    void matvec_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t st) const override {
+        tqllm_cuda::fnt_matvec_f32(kCode, m.p, s(m), x, y, m.rows, m.cols, n, st);
+    }
+    bool has_expert_matvec() const override { return true; }
+    bool has_expert_matvec2() const override { return true; }
+    void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * ids, int n, int topk,
+                       bool per_expert, cudaStream_t st) const override {
+        if (rows <= 0 || m.rows % rows) throw std::invalid_argument("TQT experts: invalid stacked experts");
+        tqllm_cuda::fnt_expert_matvec(kCode, m.p, s(m), x, y, rows, m.cols, m.rows / rows, ids, n, topk, per_expert, st);
+    }
+    void expert_matvec2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, const int * ids,
+                        int n, int topk, cudaStream_t st) const override {
+        if (rows <= 0 || a.rows % rows || b.rows != a.rows || b.cols != a.cols) throw std::invalid_argument("TQT experts: invalid paired stacked experts");
+        tqllm_cuda::fnt_expert_matvec2(kCode, a.p, s(a), b.p, s(b), x, ya, yb, rows, a.cols, a.rows / rows, ids, n, topk, st);
+    }
+    bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * counts, const int * groups,
+                     int capacity, int experts, int topk, bool per_expert, cudaStream_t st) const override {
+        tqllm_cuda::fnt_expert_grouped(kCode, m.p, s(m), x, y, rows, m.cols, counts, groups, capacity, experts, topk, per_expert, st);
+        return true;
+    }
+    bool has_expert_dedup() const override { return true; }
+    void expert_matvec_dedup(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * dmap, int groups,
+                             cudaStream_t st) const override {
+        tqllm_cuda::fnt_expert_dedup(kCode, m.p, s(m), x, y, rows, m.cols, dmap, groups, st);
+    }
+    void expert_matvec_dedup2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows,
+                              const int * dmap, int groups, cudaStream_t st) const override {
+        if (a.cols != b.cols) throw std::invalid_argument("TQT experts: paired dedup column mismatch");
+        tqllm_cuda::fnt_expert_dedup2(kCode, a.p, s(a), b.p, s(b), x, ya, yb, rows, a.cols, dmap, groups, st);
+    }
+    void dequant_h(const Mat & m, __half * out, cudaStream_t st) const override {
+        tqllm_cuda::fnt_dequant_h(kCode, m.p, s(m), out, m.rows, m.cols, st);
+    }
+};
 struct Tqt final : WeightFormat {
     const char * name() const override { return "TQT"; }
     Basis basis() const override { return Basis::Tq4Rot128; }
     int max_matvec_cols() const override { return 16; }  // single-request tree verify up to 16 nodes (as TQ4)
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
-        if (cols % 128) throw std::runtime_error("TQT: the row length must be a multiple of 128");
-        const int64_t ng = int64_t(rows) * cols / 128;
-        if (raw.size() != size_t(ng) * 66) throw std::runtime_error("TQT: tensor bytes do not match its shape");
-        std::vector<uint8_t> codes(size_t(ng) * 64);
-        std::vector<__half> sc(static_cast<size_t>(ng));
-        for (int64_t g = 0; g < ng; ++g) {
-            std::memcpy(&sc[g], raw.data() + g * 66, 2);
-            std::memcpy(codes.data() + g * 64, raw.data() + g * 66 + 2, 64);
-        }
-        const void * p = up(codes.data(), codes.size());
-        const void * scp = up(sc.data(), sc.size() * sizeof(__half));
-        return {p, GGML_TQT, rows, cols, scp, this};
+        return load_tqt(raw, rows, cols, up, this);
     }
+    const WeightFormat * expert_format() const override { static const TqtExperts e; return &e; }
     static const uint8_t * w(const Mat & m) { return static_cast<const uint8_t *>(m.p); }
     static const __half * s(const Mat & m) { return static_cast<const __half *>(m.aux); }
     bool has_matvec_ld() const override { return true; }
@@ -54,7 +109,7 @@ struct Tqt final : WeightFormat {
         return true;
     }
     // native prefill GEMM (as TQ4): chunks below the cuBLAS crossover and the FP16 path without an FP16 weight copy
-    bool has_gemm() const override { return true; }
+    bool has_gemm() const override { return tqllm::has_mma_m16n8(); }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t st) const override {
         tqllm_cuda::tqt_gemm_h(w(m), s(m), x, y, m.rows, m.cols, n, m.rows, st);
         return true;

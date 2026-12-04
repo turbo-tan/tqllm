@@ -4,6 +4,7 @@
 // inkling2_kv_finish (k L2 clip, v RMS without weight). Cases: a full-attention layer past the log-scale floor (tau > 1),
 // a sliding layer deep in the context, a prefill block from position 0, a sink that takes most of the mass.
 #include "inkling2_attention.cuh"
+#include "device_caps.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -279,6 +280,7 @@ void run(const Case & c, std::mt19937 & rng) {
 }  // namespace
 
 int main() {
+    tqllm::skip_test_without_mma("inkling2-attention");
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
     std::mt19937 rng(11);
