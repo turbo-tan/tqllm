@@ -250,7 +250,10 @@ __global__ void __launch_bounds__(256, KB % 2 ? 2 : 3) k_mma(const uint32_t * __
                                                 const __half * __restrict__ x, T * __restrict__ y, int rows, int cols,
                                                 int experts, const int * __restrict__ ids, int topk, bool per_expert,
                                                 const int * __restrict__ dmap, int ngroups, const int * __restrict__ counts,
-                                                const int * __restrict__ groups, int capacity) {
+                                                const int * __restrict__ groups, int capacity, const uint32_t * __restrict__ w2,
+                                                const __half * __restrict__ sc2, T * __restrict__ y2) {
+    // grid z = 2 (fnt_expert_dedup2): z 1 runs the second matrix (up beside gate) over the same items, the same per-row math
+    if (blockIdx.z) { w = w2; sc = sc2; y = y2; }
     extern __shared__ __align__(16) unsigned char smem[];
     __half * xs = reinterpret_cast<__half *>(smem);
     float * red = reinterpret_cast<float *>(smem + size_t(kCols) * (cols + kXPad) * 2);
@@ -440,16 +443,18 @@ void check(int kb, const void * w, const void * sc, const void * x, const void *
 template <int MODE, class T>
 static void launch_mma(bool mix, int kb, const void * w, const __half * sc, const __half * x, T * y, int rows, int cols, int experts,
                        const int * ids, int topk, bool per_expert, const int * dmap, int ngroups, const int * counts,
-                       const int * groups, int capacity, unsigned gy, cudaStream_t s) {
+                       const int * groups, int capacity, unsigned gy, cudaStream_t s, const void * w2 = nullptr,
+                       const __half * sc2 = nullptr, T * y2 = nullptr) {
     const int KG = cols >= 2560 ? 4 : cols >= 1280 ? 2 : 1, RT = 8 / KG;
-    const dim3 grid(unsigned((rows + RT * 16 - 1) / (RT * 16)), gy);
+    const dim3 grid(unsigned((rows + RT * 16 - 1) / (RT * 16)), gy, w2 ? 2u : 1u);
     const size_t smem = fntk::mma_smem(cols);
     static bool attr[8] = {};
 #define L(K) do { \
         auto kern = mix ? fntk::k_mma<K, MODE, T, true> : fntk::k_mma<K, MODE, T, false>; \
         const int ai = (K - 4) + (mix ? 4 : 0); \
         if (smem > 48 * 1024 && !attr[ai]) { cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)); attr[ai] = true; } \
-        kern<<<grid, 256, smem, s>>>(static_cast<const uint32_t *>(w), sc, x, y, rows, cols, experts, ids, topk, per_expert, dmap, ngroups, counts, groups, capacity); \
+        kern<<<grid, 256, smem, s>>>(static_cast<const uint32_t *>(w), sc, x, y, rows, cols, experts, ids, topk, per_expert, dmap, ngroups, counts, groups, capacity, \
+                                   static_cast<const uint32_t *>(w2), sc2, y2); \
     } while (0)
     FNT_KB(kb, L)
 #undef L
@@ -475,6 +480,13 @@ void fnt_expert_dedup(bool mix, int kb, const void * w, const __half * sc, const
     if (!dmap || groups <= 0 || groups > 65535) throw std::invalid_argument("FNT: invalid dedup map");
     launch_mma<1>(mix, kb, w, sc, x, y, rows, cols, 0, nullptr, 1, true, dmap, groups, nullptr, nullptr, 0,
                   unsigned(std::min(groups, kDedupGridGroups)), s);
+}
+void fnt_expert_dedup2(bool mix, int kb, const void * wa, const __half * sca, __nv_bfloat16 * ya, const void * wb, const __half * scb,
+                       __nv_bfloat16 * yb, const __half * x, int rows, int cols, const int * dmap, int groups, cudaStream_t s) {
+    fntk::check(kb, wa, sca, x, ya, rows, cols); fntk::check(kb, wb, scb, x, yb, rows, cols); check_cols(cols);
+    if (!dmap || groups <= 0 || groups > 65535) throw std::invalid_argument("FNT: invalid dedup map");
+    launch_mma<1>(mix, kb, wa, sca, x, ya, rows, cols, 0, nullptr, 1, true, dmap, groups, nullptr, nullptr, 0,
+                  unsigned(std::min(groups, kDedupGridGroups)), s, wb, scb, yb);
 }
 void fnt_expert_grouped(bool mix, int kb, const void * w, const __half * sc, const __half * x, __nv_bfloat16 * y, int rows, int cols,
                         const int * counts, const int * groups, int capacity, int experts, int topk, bool per_expert, cudaStream_t s) {

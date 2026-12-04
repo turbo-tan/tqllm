@@ -60,6 +60,7 @@ struct Fnt final : WeightFormat {
     }
     void expert_matvec_dedup2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows,
                               const int * dmap, int groups, cudaStream_t st) const override {
+        if (a.cols == b.cols && a.rows == b.rows) { tqllm_cuda::fnt_expert_dedup2(mix_, kb_, a.p, s(a), ya, b.p, s(b), yb, x, rows, a.cols, dmap, groups, st); return; }
         tqllm_cuda::fnt_expert_dedup(mix_, kb_, a.p, s(a), x, ya, rows, a.cols, dmap, groups, st);
         tqllm_cuda::fnt_expert_dedup(mix_, kb_, b.p, s(b), x, yb, rows, b.cols, dmap, groups, st);
     }
