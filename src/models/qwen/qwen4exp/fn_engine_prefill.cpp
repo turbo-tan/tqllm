@@ -278,8 +278,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     const auto lk = ep_lock(); S().serving_ = true;
     // an image prompt (set_prompt_images) is read afresh and leaves no kept state: caching() is off while it runs
     const auto images = std::exchange(S().img_pending_, {});
+    S().images_ = false;
+    if (!images.empty() && sharing()) park_out();  // an image prompt keeps nothing: the slot's conversation waits in the park
     S().images_ = !images.empty();
-    if (sharing()) park_swap(prompt);
+    if (sharing()) park_swap(prompt, count);
     static std::map<int, std::vector<int>> bank_keep;  // lent trunk banks: their resident experts before the prompt
     auto & checkpoint = *f_.cp; const auto & c = checkpoint.config;
     require(!prompt.empty() && prompt.size() + count + 16 <= slot_context(), "prompt plus max_tokens exceeds the slot context");

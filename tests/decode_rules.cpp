@@ -417,6 +417,19 @@ int main() {
         // one slot keeps its conversation too (a chat's next turn read the whole conversation again before)
         check(prompt_cache_keeps(true, 1) && prompt_cache_keeps(true, 8) && !prompt_cache_keeps(false, 1) && !prompt_cache_keeps(false, 8),
               "--prompt-cache on keeps the sequence with one slot as with several");
+        {   // the prompt park's byte budget (park_budget_bytes) and default size (park_spaces)
+            constexpr size_t GB = size_t(1) << 30;
+            check(park_budget_bytes(false, 0, 2 * GB, 62 * GB) == 0, "RTX 3090: no host room above the reserve parks nothing");
+            check(park_budget_bytes(false, 0, 23 * GB, 62 * GB) == (13 * GB) / 2,
+                  "RTX 3090, 62 GB RAM, 23 GB available: half of what is above the 10 GB reserve (the device's ~2 GB free no longer decides)");
+            check(park_budget_bytes(false, 6 * GB, 17 * GB, 62 * GB) == 6 * GB + (7 * GB) / 2, "what the park holds stays in its budget");
+            check(park_budget_bytes(false, 14 * GB, 40 * GB, 62 * GB) == 62 * GB / 4, "at most a quarter of RAM");
+            check(park_budget_bytes(false, 0, 200 * GB, 256 * GB) == 16 * GB, "at most 16 GB");
+            check(park_budget_bytes(false, 0, 40 * GB, 256 * GB) == (8 * GB) / 2, "reserve: an eighth of a large RAM");
+            check(park_budget_bytes(true, 0, 30 * GB, 128 * GB) == 4 * GB && park_budget_bytes(true, 0, 24 * GB, 128 * GB) == 2 * GB &&
+                  park_budget_bytes(true, 1 * GB, 10 * GB, 128 * GB) == 1 * GB, "unified memory: 20 GB reserve, 4 GB cap, as before");
+            check(park_spaces(-1, 1) == 8 && park_spaces(-1, 4) == 16 && park_spaces(3, 1) == 3, "park spaces: 4 per slot, at least 8; N when given");
+        }
         // its kept K/V: this request + the reply + a next message, never the whole slot context
         check(cached_sequence_rows(32000, 512, 131072) == 32000 + 512 + 16 + 4096, "kept sequence: the request plus 4096 rows for the next turn");
         check(cached_sequence_rows(32000, 8192, 131072) == 32000 + 8192 + 16 + 8192 + 2048, "kept sequence: room for a max_tokens reply and a message");
