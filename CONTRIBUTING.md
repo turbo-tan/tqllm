@@ -26,6 +26,14 @@ Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a map of the code.
    2,000 lines: `tools/check_tree.py`), the flag and `TQLLM_DEBUG` key registries (`config/flags.yaml`,
    `config/debug_keys.yaml`), source layering and the public-tree rules. CI runs it on every pull request (job "lint");
    install it as a pre-commit hook once per clone: `git config core.hooksPath tools/dev/hooks`.
+8. **Stay inside the build budget** ([AGENTS.md](AGENTS.md) rule 12). Kernel files are small and build in parallel: one
+   `.cu` per kernel family, shared templates in a `.cuh`, their instantiations spread over several small `.cu` files.
+   `tools/check_build_budget.py` holds every object to the limits in `tools/build_budget.txt`, and `tools/lint.sh`
+   runs it: always the static part (kernel launch sites per `.cu`), and with a build in `build/` (or `BUILD_DIR`) also
+   each object's compile time from `.ninja_log` and its SASS size. A file over budget is split, never allowlisted.
+   Before a change that adds kernels or template instantiations, check every arch you touch on one machine:
+   `tools/check_build_budget.py --archs 86 70 120 --build-root /tmp/budget` builds each arch from scratch, lists the
+   slowest objects and fails when an arch's full build is more than 5 % slower than the fastest arch's.
 
 ## Build and test
 

@@ -58,8 +58,9 @@ int main() {
     expect(parse({"--exact", "on"}).exact && !parse({"--exact", "off"}).exact, "--exact on|off");
     expect(throws({"--exact", "fast"}) && throws({"--mode", "exact"}) && throws({"--allow-inexact"}), "unknown values / old options rejected");
     expect(d.dense_bits == 8 && parse({"--exact", "off", "--dense-bits", "4"}).dense_bits == 4 &&
-           parse({"--dense-bits", "8"}).dense_bits == 8, "--dense-bits 8|4 (default 8)");
-    expect(throws({"--dense-bits", "6"}) && throws({"--dense-bits", "16"}), "--dense-bits only 8 or 4");
+           parse({"--exact", "off", "--dense-bits", "6"}).dense_bits == 6 &&
+           parse({"--dense-bits", "8"}).dense_bits == 8, "--dense-bits 8|6|4 (default 8)");
+    expect(throws({"--dense-bits", "3"}) && throws({"--dense-bits", "16"}), "--dense-bits only 8, 6, or 4");
     expect(d.expert_kernels == -1 && parse({"--expert-kernels", "auto"}).expert_kernels == -1 &&
            parse({"--expert-kernels", "tensor"}).expert_kernels == 1 && parse({"--expert-kernels", "warp"}).expert_kernels == 0,
            "--expert-kernels auto|tensor|warp (default auto)");

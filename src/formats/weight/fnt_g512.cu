@@ -1,0 +1,14 @@
+// FNT-k with 512-weight scale groups (types 334-337; Qwen4 MoE expert rows of 2048 / 512): fnt_kernels.cuh instantiated for
+// 4 blocks per group, plain h128 basis only (no group-mixed variant)
+#include "fnt_kernels.cuh"
+
+namespace tqllm_cuda {
+void trellis_run_g512(const TrellisCall & k) {
+    switch (k.t.kb) {
+        case 4: fntk::run_code<fntk::Fnt512Code<4>, false>(k); break;
+        case 5: fntk::run_code<fntk::Fnt512Code<5>, false>(k); break;
+        case 6: fntk::run_code<fntk::Fnt512Code<6>, false>(k); break;
+        default: fntk::run_code<fntk::Fnt512Code<7>, false>(k); break;
+    }
+}
+}  // namespace tqllm_cuda

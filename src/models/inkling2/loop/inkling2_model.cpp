@@ -242,7 +242,7 @@ struct Inkling2Model::Impl {
         logits, part, gorder, gcounts, goffsets, gtile, pq, pr, gdedup;
     // BF16 expert prompt path (big cards): gathered inputs, gate+up GEMM out, down GEMM out, host counts / offsets
     Dev xg, guo, ygo, ginv;
-    bool bf16_experts = false, fp4_experts = false;
+    bool bf16_experts = false, fp4_experts = false, sm80 = true;  // sm80: BF16 WMMA / cp.async kernels (Volta: no)
     int tqt_group = 0;  // small cards: TQT prompt experts decoded G at a time (chosen at load from free memory; 0: the whole layer)
     bool tqt_experts = false;  // some layer's experts are TQT (fmt 3): few-token kernels read the rotated FP16 activations xh16 / acth16
     Dev xh16, acth16, tqt_bgu, tqt_bdn;  // rotated activations; per-visit BF16 decode of a TQT layer (cards without the whole-model BF16 copies)
@@ -1226,7 +1226,7 @@ struct Inkling2Model::Impl {
                                moe.as<bf16>(), n, topk, gcap, ucap, s, xh16.as<__half>(), acth16.as<__half>());
         } else if (small) {
             for (int r0 = 0; r0 < n; r0 += K::kSmallN) few_rows(r0, std::min(K::kSmallN, n - r0));
-        } else if (K::tqt_few_row_prompt(Y.eg.m.fmt, bf16_experts, n)) {
+        } else if (!sm80 || K::tqt_few_row_prompt(Y.eg.m.fmt, bf16_experts, n)) {  // Volta: the grouped prompt GEMMs need sm_80
             // small card, short prompt chunk: the grouped path decodes every expert of the layer to BF16 whatever the chunk's
             // length (16 GB, ~4 s a prompt); 8 rows at a time on the decode kernels read only the routed experts
             for (int r0 = 0; r0 < n; r0 += K::kSmallN) few_rows(r0, std::min(K::kSmallN, n - r0));
@@ -2213,7 +2213,7 @@ Inkling2Model::Inkling2Model(const std::string & path, int context, int chunk, b
         p_->int8_dense = inkling2_int8_dense(exact, pr.major, pr.minor);
         // --exact off on sm_12x (Blackwell, GB10): prompt experts on the native FP4 block-scaled tensor cores
         p_->fp4_experts = !exact && pr.major >= 12 && K::fp4_mma_available();
-        p_->dev_mem = pr.totalGlobalMem;
+        p_->dev_mem = pr.totalGlobalMem; p_->sm80 = pr.major >= 8;
     }
     p_->hf_attention = hf_attention;
     p_->nseq = std::max(1, seqs);

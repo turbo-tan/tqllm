@@ -10,12 +10,10 @@ constexpr size_t smem() {
 }
 
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void * p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(uint32_t(__cvta_generic_to_shared(p))));
+    tqllm_dev::ldsm_r<4, false>(r[0], r[1], r[2], r[3], p);
 }
 __device__ __forceinline__ void ldsm_x4_t(uint32_t (&r)[4], const void * p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(uint32_t(__cvta_generic_to_shared(p))));
+    tqllm_dev::ldsm_r<4, true>(r[0], r[1], r[2], r[3], p);
 }
 
 __global__ void __launch_bounds__(fap::NW * 32, 1) attn_t4kv_prefill_k(const __nv_bfloat16 * q, const uint8_t * kc,

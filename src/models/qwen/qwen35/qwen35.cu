@@ -400,8 +400,9 @@ __global__ void __launch_bounds__(128) gdn_multi_k(const __nv_bfloat16 * qkv, in
 }
 
 __global__ void gated_rms_multi_k(const __nv_bfloat16 * x, const __nv_bfloat16 * z0, int zs, int heads, const float * w,
-                                  __nv_bfloat16 * y, int dim, float eps) {
+                                  __nv_bfloat16 * y, int dim, float eps, const float * w_alt, const float * sel) {
     __shared__ float sh[32];
+    if (w_alt && *sel != 0.f) w = w_alt;
     const int tkn = blockIdx.x / heads, h = blockIdx.x % heads;
     const int64_t base = int64_t(blockIdx.x) * dim;
     const __nv_bfloat16 * z = z0 + int64_t(tkn) * zs + int64_t(h) * dim;
@@ -918,8 +919,8 @@ void gdn_multi(const __nv_bfloat16 * qkv, int n, const __nv_bfloat16 * a0, const
 }
 
 void gated_rms_multi(const __nv_bfloat16 * x, const __nv_bfloat16 * z0, int z_stride, int n, const float * w,
-                     __nv_bfloat16 * y, int heads, int dim, float eps, cudaStream_t s) {
-    gated_rms_multi_k<<<heads * n, 128, 0, s>>>(x, z0, z_stride, heads, w, y, dim, eps);
+                     __nv_bfloat16 * y, int heads, int dim, float eps, cudaStream_t s, const float * w_alt, const float * sel) {
+    gated_rms_multi_k<<<heads * n, 128, 0, s>>>(x, z0, z_stride, heads, w, y, dim, eps, w_alt, sel);
 }
 
 void rms_f_multi(const __nv_bfloat16 * x, int xts, int xrs, const float * w, __nv_bfloat16 * y, int yts, int yrs,

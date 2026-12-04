@@ -26,12 +26,20 @@ void FlashNextEngine::verify(const uint32_t * tokens, int n, uint32_t pos, uint3
 std::vector<int> FlashNextEngine::pick(const float * rows, int n) {
     auto & checkpoint = *f_.cp;
     if (S().temp_ <= 0.f) return checkpoint.head_argmax_rows(rows, n);
-    const auto lg = checkpoint.head_logits_device(rows, n); const size_t V = lg.size() / size_t(n);
+    std::vector<std::vector<std::pair<float, int>>> fast_cands;
+    const bool gpu_ok = checkpoint.head_filter_exp_device(rows, n, S().temp_, 1e-7f, 4096, fast_cands);
+    std::vector<float> lg;
+    size_t V = 0;
+    if (!gpu_ok) { lg = checkpoint.head_logits_device(rows, n); V = lg.size() / size_t(n); }
     std::vector<int> r(n); std::vector<std::pair<float, int>> cand;
     for (int i = 0; i < n; ++i) {
-        const float * l = lg.data() + size_t(i) * V; float mx = l[0]; for (size_t v = 1; v < V; ++v) mx = std::max(mx, l[v]);
-        cand.clear();
-        for (size_t v = 0; v < V; ++v) { const float p = std::exp((l[v] - mx) / S().temp_); if (p > 1e-9f) cand.push_back({p, int(v)}); }
+        if (gpu_ok) {
+            cand = std::move(fast_cands[size_t(i)]);
+        } else {
+            const float * l = lg.data() + size_t(i) * V; float mx = l[0]; for (size_t v = 1; v < V; ++v) mx = std::max(mx, l[v]);
+            cand.clear();
+            for (size_t v = 0; v < V; ++v) { const float p = std::exp((l[v] - mx) / S().temp_); if (p > 1e-9f) cand.push_back({p, int(v)}); }
+        }
         std::sort(cand.begin(), cand.end(), [](auto a, auto b) { return a.first > b.first; });
         if (S().top_k_ > 0 && int(cand.size()) > S().top_k_) cand.resize(size_t(S().top_k_));
         double total = 0; for (auto & c : cand) total += c.first;
@@ -129,7 +137,7 @@ bool FlashNextEngine::spec_advance() {
         else if (dfl) {  // one sequence with a DFlash2 drafter (manifest dflash=): its block chain instead of MTP drafts
             const auto d = f_.drafter->draft(uint32_t(y), pos0, f_.drafter->block() - 1, dfl_embed(), dfl_head());
             dr.assign(d.begin(), d.end());
-        } else dr = S().model_->mtp_drafts(S().d1_, drafts);
+        } else if (f_.mtp_cache && drafts > 0) dr = S().model_->mtp_drafts(S().d1_, drafts);
     }
     ph.mark("drafted");
     if (run.head_only) from_head(run, dr);
@@ -151,7 +159,7 @@ bool FlashNextEngine::spec_advance() {
     trace_step(1, int(dr.size()), {{S().out_.size(), std::vector<int>(v.begin(), v.begin() + m)}}, {-1});
     // no decode-time bank growth: growing every bank at the first decode step rebuilt all 48 banks and cut the hit rate
     // (3090 one card, 32K after short chats: 80 -> 88 % hit, 50.1 -> 80.9 tok/s without; 2x4090 split 8K: 26-36 -> 101)
-    if (head && mtp_after_step(drafts, bool(f_.drafter))) S().d1_ = S().model_->mtp_batch(std::vector<int>(v.begin(), v.begin() + m), S().model_->res_keep->p);
+    if (head && f_.mtp_cache && mtp_after_step(drafts, bool(f_.drafter))) S().d1_ = S().model_->mtp_batch(std::vector<int>(v.begin(), v.begin() + m), S().model_->res_keep->p);
     ph.mark("catchup");
     S().done_ = int(S().out_.size()) >= S().generate_ || is_eos(S().out_.back());
     if (S().done_) ph.report(run.split ? run.split->rank() : 0);

@@ -177,8 +177,10 @@ struct FnConfig {
     bool prompt_cache = false;  // --prompt-cache on: a slot keeps its sequence and reuses a shared prompt prefix
     bool prompt_cache_set = false;  // --prompt-cache given (else prompt_cache_by_fit may turn it on at start-up)
     int prompt_park = -1;       // --prompt-park N: kept states parked outside the slots (0: off; -1: 4 x slots), at most 4 GB
+    int qsa_from = 0;           // --qsa-from N: sparse attention past N keys (0: model top_k 2048)
     uint32_t im_start = ~0u;    // the chat template's message-start token: with the prompt cache, chat prompts prefill in turn chunks
     std::string ablate;         // --ablate FILE: directional ablation directions and weights (TQAB, fn_ablate.hpp); empty: off
+    std::string draft_model, draft_vocab;  // --model-draft / --draft-vocab CLI overrides when opening a GGUF directly
     bool unified_memory = false;  // the GPU shares system memory (GB10): set at load
     // --split experts: the link to the other rank (rank 0 serves, rank 1 computes its experts of rank 0's decode forwards)
     std::shared_ptr<tqllm::TpComm> ep;
@@ -214,6 +216,7 @@ struct FnRuntime {
     int sub_req = 0;           // the request's dense sub-chunk cap: follows the block (the arena's users scale with it), 0 = --prefill-sub
     int prefill_stage = 0;     // the request's staging slices (experts per half), 0 = the engine's --prefill-stage / small-card clamp
     int prefill_epoch = 0;     // bumped when a prefill releases decode scratch: graph capture warms up again
+    int bank_epoch = 0;        // bumped when expert bank slots/pointers change (regrow, shrink, borrow)
     uint64_t kv_epoch = 0;     // bumped at every request start: device copies of K/V rows (the gather's row cache) start empty
     std::unique_ptr<tqllm_cuda::QsaBatchScratch> qsa_batch;  // QSA selection scratch, sized by qsa_block
     // release_prefill trims the memory pool only when free device memory is below this (the refill and the MTP bank need

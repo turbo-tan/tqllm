@@ -1,4 +1,5 @@
 #include "weight_format.hpp"
+#include "device_caps.hpp"
 #include "gguf.hpp"
 #include "gsq_q2.cuh"
 #include <cmath>
@@ -166,6 +167,7 @@ static void run(int cols, int n, bool per_expert, int rows=19) {
     require(rejected, "Q2 grid overflow accepted");
 }
 int main() {
+    tqllm::skip_test_without_mma("gsq_q2");
     try {
         for (int k : {64, 640, 2560}) for (int n : {1, 2, 4, 6, 8, 12, 200}) for (bool per : {false, true}) run(k, n, per);
         for(int n:{1,2,4,6}) {run(2560,n,false,640);run(640,n,true,2560);}

@@ -236,19 +236,19 @@ inline mlx::core::array qsa_select(const mlx::core::array& q, const mlx::core::a
 // a time (online softmax in FP32); rows that are not sparse leave empty chunks
 inline std::vector<mlx::core::array> qsa_partials(const mlx::core::array& qb, const mlx::core::array& k, const mlx::core::array& v,
                                                   const mlx::core::array& sel, const mlx::core::array& plan, int n, int pw,
-                                                  const mlx::core::array& sc, int from) {
+                                                  const mlx::core::array& sc, int from, int gqa = 6) {
     namespace mx = mlx::core;
     static auto kernel = mx::fast::metal_kernel("tqllm_qsa_partials", {"QB", "K", "V", "SEL", "PLAN", "P", "SC"}, {"PO", "PM", "PL"}, R"METAL(
     const uint lane = thread_index_in_simdgroup, h = simdgroup_index_in_threadgroup;
     const uint c = threadgroup_position_in_grid.x, t = threadgroup_position_in_grid.y, kh = threadgroup_position_in_grid.z;
     const int N = P[0], CAP = P[2];
     const int T = PLAN[t * uint(PW)];
-    const size_t base = (size_t(kh) * uint(NCH) + c) * 96u + h * 16u + t;
+    const size_t base = (size_t(kh) * uint(NCH) + c) * uint(RKH) + h * 16u + t;
     float acc[8];
     for (uint i = 0; i < 8u; ++i) acc[i] = 0.0f;
     float m = -INFINITY, l = 0.0f;
     if (int(t) < N && T >= P[1]) {
-        const device bfloat16_t* qr = QB + (size_t(kh) * 96u + h * 16u + t) * 256u + lane * 8u;
+        const device bfloat16_t* qr = QB + (size_t(kh) * uint(RKH) + h * 16u + t) * 256u + lane * 8u;
         float qv[8];
         for (uint i = 0; i < 8u; ++i) qv[i] = float(qr[i]);
         const float sc = SC;
@@ -273,12 +273,12 @@ inline std::vector<mlx::core::array> qsa_partials(const mlx::core::array& qb, co
     for (uint i = 0; i < 8u; ++i) PO[base * 256u + lane * 8u + i] = acc[i];
     if (lane == 0u) {PM[base] = m; PL[base] = l;}
 )METAL");
-    const int kvh = k.shape(1), cap = k.shape(2);
+    const int kvh = k.shape(1), cap = k.shape(2), rkh = 16 * gqa;
     const std::vector<int32_t> p = {n, from, cap};
     return kernel({qb, k, v, sel, plan, mx::array(p.data(), {3}, mx::int32), sc},
-                  {{kvh, kQsaChunks, 96, 256}, {kvh, kQsaChunks, 96}, {kvh, kQsaChunks, 96}}, {mx::float32, mx::float32, mx::float32},
-                  {32 * 6 * kQsaChunks, 16, kvh}, {32 * 6, 1, 1},
-                  {{"NCH", kQsaChunks}, {"SPAN", kQsaPick * kQsaBlock / kQsaChunks}, {"PICK", kQsaPick}, {"PW", pw}}, std::nullopt,
-                  false, mx::Device(mx::Device::gpu));
+                  {{kvh, kQsaChunks, rkh, 256}, {kvh, kQsaChunks, rkh}, {kvh, kQsaChunks, rkh}}, {mx::float32, mx::float32, mx::float32},
+                  {32 * gqa * kQsaChunks, 16, kvh}, {32 * gqa, 1, 1},
+                  {{"NCH", kQsaChunks}, {"SPAN", kQsaPick * kQsaBlock / kQsaChunks}, {"PICK", kQsaPick}, {"PW", pw}, {"RKH", rkh}},
+                  std::nullopt, false, mx::Device(mx::Device::gpu));
 }
 }  // namespace tqllm::mlx_backend

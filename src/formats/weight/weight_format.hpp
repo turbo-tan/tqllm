@@ -6,6 +6,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "device_caps.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -51,6 +53,11 @@ struct WeightFormat {
     virtual bool expert_gemm(const Mat &, const __half *, __nv_bfloat16 *, int,
                               const int *, const int *, int, int,
                               int, bool, cudaStream_t) const { return false; }
+    virtual bool has_expert_gemm_rot() const { return false; }
+    virtual void rot128_rows(const __half *, __half *, int, int, cudaStream_t) const {}
+    virtual bool expert_gemm_rot(const Mat &, const __half *, __nv_bfloat16 *, int,
+                                 const int *, const int *, int, int,
+                                 int, bool, cudaStream_t) const { return false; }
     // Same as expert_gemm with int8 activations (per-32-block scales + per-16 sums); false: no int8 kernel for this format.
     virtual bool expert_gemm_i8(const Mat &, const int8_t *, const float *, const int16_t *, __nv_bfloat16 *, int,
                                  const int *, const int *, int, int, int, bool, cudaStream_t, int mode) const;
@@ -72,6 +79,7 @@ struct WeightFormat {
     virtual void expert_matvec_dedup2(const Mat &, const Mat &, const __half *, __nv_bfloat16 *, __nv_bfloat16 *, int rows, const int * dmap, int groups, cudaStream_t) const;
     // two stacked matrices of this format (gate, up) over the same device IDs in one launch; per row expert_matvec.
     // Virtual: a format with its own paired expert path (x3) runs both matrices with one build and one launch set.
+    virtual bool has_expert_matvec2() const { return u4h_id() >= 0; }
     virtual void expert_matvec2(const Mat &, const Mat &, const __half *, __nv_bfloat16 *, __nv_bfloat16 *, int rows, const int * ids, int n,
                                 int topk, cudaStream_t) const;
     // FP16 [rows][cols] in basis(), for the cuBLAS prefill GEMM.
@@ -97,7 +105,9 @@ struct WeightFormat {
     virtual size_t aux_row_bytes(int /*cols*/) const { return 0; }
     // Optional kernel for max_matvec_cols() < n < the cuBLAS threshold; false = use dequant + GEMM.
     virtual bool gemm(const Mat &, const __half * /*x*/, __nv_bfloat16 * /*y*/, int /*n*/, cudaStream_t) const { return false; }
-    virtual bool has_gemm() const { return fused_gemm_cols() > 0; }  // gemm() above is implemented (prefill dispatch, prefill_path.hpp)
+    // gemm() above is implemented (prefill dispatch, prefill_path.hpp); the native GEMMs need the m16n8 tensor-core shapes:
+    // without them (Volta) prefill takes dequant + cuBLAS and short blocks the matvec
+    virtual bool has_gemm() const { return fused_gemm_cols() > 0 && tqllm::has_mma_m16n8(); }
     // y [n][rows] F32 through the u4h-family GEMM (weights read once per 64 columns); false: no GEMM for this format
     virtual bool gemm_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const;
     // u4h kernel family id with an F32-output GEMM (u4h_family_gemm_f32), including the UD types that are not u4h_id()
@@ -108,6 +118,10 @@ struct WeightFormat {
     virtual int fused_gemm_cols() const { return 0; }
     // gemm() with output rows ldy apart (y [n][ldy]); false: not supported.
     virtual bool gemm_ld(const Mat &, const __half *, __nv_bfloat16 *, int, int, cudaStream_t) const { return false; }
+    // The format a stacked routed-expert bank of this GGUF type runs as (expert_weight_format): this one, or an expert view
+    // of the same device layout in another basis (TQT: dense matrices in TQ4's rotated basis, experts in the plain basis
+    // with kernels that rotate their inputs, tqt_experts.cu).
+    virtual const WeightFormat * expert_format() const { return this; }
     // Row blocks of a composite matrix (non-null only for composite_format); each is a matrix of its own format.
     virtual const std::vector<Mat> * parts() const { return nullptr; }
 };
@@ -115,6 +129,8 @@ struct WeightFormat {
 // Format that loads GGUF type `gguf_type`, or null. The loaded Mat may point at a different (runtime) format,
 // e.g. Q4_0 loads as W4S when every 128-group shares one scale.
 const WeightFormat * weight_format(uint32_t gguf_type);
+// weight_format(gguf_type)->expert_format(): what the shared expert banks (src/experts) load a routed-expert tensor with
+const WeightFormat * expert_weight_format(uint32_t gguf_type);
 // A resident K6 / K5 matrix (16-row multiple, 128-column multiple) rewritten in place as 16-row x 4-block tiles and switched to
 // its tiled format: the same kernels and output bits, every warp load one contiguous run (GB10 decode matvec ~185 -> ~215
 // GB/s). The tiled Mat is not row-sliceable and has no expert paths. false: format or shape without tiles (Mat unchanged).

@@ -1,6 +1,7 @@
 // Runtime LoRA kernels (src/formats/weight/lora.cuh) against the CPU reference (lora.hpp): y = base + scale * B (A x) for
-// verify widths (1, 8, 16 columns) and a prefill chunk, ranks below / above one kernel pass, scale 0 leaving y
-// bit-identical, and A stored in the TQ4 rotated basis (the rows of A rotated like an activation) reading the rotated x.
+// verify widths (1, 8, 16 columns) and a prefill chunk, ranks below / above one kernel pass and above one thread block
+// (256, 384, 512: tqSense add-ons), scale 0 leaving y bit-identical, and A stored in the TQ4 rotated basis (the rows of A
+// rotated like an activation) reading the rotated x. Both paths read the same FP16 A / BF16 B copies.
 #include <cublas_v2.h>
 #include "formats/weight/lora.cuh"
 #include "formats/weight/lora.hpp"
@@ -71,21 +72,21 @@ static bool run(int rows, int cols, int rank, int n, float scale, bool rotate, s
         for (size_t i = 0; i < a.size(); ++i) a[i] = __half2float(ah[i]) / 256.f;
         cudaFree(dxb), cudaFree(dab), cudaFree(dah);
     }
-    float *da = up(a), *db = up(b), *dt = nullptr, *ds = up(std::vector<float>{scale});
+    std::vector<__half> ah(a.size()); std::vector<__nv_bfloat16> bh(b.size());
+    for (size_t i = 0; i < a.size(); ++i) ah[i] = __float2half(a[i]);
+    for (size_t i = 0; i < b.size(); ++i) bh[i] = __float2bfloat16(b[i]);
+    __half * da16 = up(ah); __nv_bfloat16 * db16 = up(bh);
+    float *dt = nullptr, *ds = up(std::vector<float>{scale});
     check(cudaMalloc(&dt, tqllm_cuda::lora_scratch_floats(n, cols, rank) * 4));
     __nv_bfloat16 * dy = up(y0);
     if (gemm) {
-        std::vector<__half> ah(a.size()); std::vector<__nv_bfloat16> bh(b.size());
-        for (size_t i = 0; i < a.size(); ++i) ah[i] = __float2half(a[i]);
-        for (size_t i = 0; i < b.size(); ++i) bh[i] = __float2bfloat16(b[i]);
-        __half * da16 = up(ah); __nv_bfloat16 * db16 = up(bh);
         float * dg = nullptr; check(cudaMalloc(&dg, size_t(n) * rank * 6));
         tqllm_cuda::lora_apply_gemm(g_blas, da16, db16, rows, cols, rank, dx, dy + row0, n, ld, ds, dg,
                                     reinterpret_cast<__nv_bfloat16 *>(dg + size_t(n) * rank), nullptr);
         check(cudaDeviceSynchronize());
-        cudaFree(da16), cudaFree(db16), cudaFree(dg);
+        cudaFree(dg);
     } else {
-        tqllm_cuda::lora_apply(da, db, rows, cols, rank, dx, dy + row0, n, ld, ds, dt, nullptr);
+        tqllm_cuda::lora_apply(da16, db16, rows, cols, rank, dx, dy + row0, n, ld, ds, dt, nullptr);
     }
     check(cudaDeviceSynchronize());
     const auto y = down(dy, y0.size());
@@ -99,13 +100,13 @@ static bool run(int rows, int cols, int rank, int n, float scale, bool rotate, s
         same &= __bfloat16_as_ushort(y[i]) == __bfloat16_as_ushort(y0[i]);
     }
     // BF16 output rounding: half an ulp of values up to ~4 (0.016), plus the rotation's FP16 / BF16 rounding of x and A
-    const double tol = 0.02 + (rotate ? 0.02 * mag : 1e-3 * mag) + (gemm ? 0.01 * mag : 0.0);  // gemm: BF16 B and t
+    const double tol = 0.02 + (rotate ? 0.02 * mag : 1e-3 * mag) + 0.01 * mag + (gemm ? 0.01 * mag : 0.0);  // BF16 B; gemm: BF16 t
     const bool ok = outside && (scale == 0.f ? same : err <= tol);
-    std::printf("%s rows %5d cols %5d rank %2d n %4d scale %4.1f %s: max |delta| %.4f, max err %.5f%s%s -> %s\n", gemm ? "gemm  " : "kernel", rows, cols, rank,
+    std::printf("%s rows %5d cols %5d rank %3d n %4d scale %4.1f %s: max |delta| %.4f, max err %.5f%s%s -> %s\n", gemm ? "gemm  " : "kernel", rows, cols, rank,
                 n, double(scale), rotate ? "tq4-rot" : "plain  ", mag, err, scale == 0.f ? (same ? " (bit-identical)" : " (changed)") : "",
                 ld == rows ? "" : (" (rows " + std::to_string(row0) + ".." + std::to_string(row0 + rows) + " of " + std::to_string(ld) +
                                    (outside ? ", the rest unchanged)" : ", OTHER ROWS CHANGED)")).c_str(), ok ? "ok" : "FAIL");
-    cudaFree(dx), cudaFree(da), cudaFree(db), cudaFree(dt), cudaFree(ds), cudaFree(dy);
+    cudaFree(dx), cudaFree(da16), cudaFree(db16), cudaFree(dt), cudaFree(ds), cudaFree(dy);
     return ok;
 }
 
@@ -116,7 +117,9 @@ int main() {
         fails += !run(640, 2176, 3, n, 1.f, false, rng);
         fails += !run(640, 2176, 11, n, -0.7f, false, rng);  // two rank passes of the down kernel
     }
-    fails += !run(512, 1024, 64, 5, 1.f, false, rng);    // the largest rank
+    fails += !run(512, 1024, 64, 5, 1.f, false, rng);
+    for (const int rank : {256, 384, 512})  // tqSense add-ons: more ranks than one block has threads (the largest: 512)
+        for (const int n : {1, 9}) fails += !run(1536, 4096, rank, n, 1.f, false, rng);
     fails += !run(640, 2176, 3, 16, 0.f, false, rng);    // scale 0: y unchanged
     fails += !run(640, 2176, 3, 2048, 0.f, false, rng);
     for (const int n : {1, 16, 300}) fails += !run(640, 2176, 3, n, 1.f, true, rng);

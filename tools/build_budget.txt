@@ -1,0 +1,29 @@
+# Build budget (AGENTS.md rule 12), checked by tools/check_build_budget.py (tools/lint.sh, CI). A file over budget is
+# split (one instantiation set per .cu, shared templates in a .cuh), never allowlisted; these limits only go down.
+#
+# Reference machine: AMD Ryzen 9 5950X (16 cores / 32 threads, 125 GB), CUDA 12.9, Release, one CUDA arch per build
+# (CMAKE_CUDA_ARCHITECTURES = 86, 70 or 120), ninja -j 32. Measured 2026-12-04 (tqllm/build-split).
+
+# One object compiled alone (nothing else running) on the reference machine, any arch. Not measurable from a parallel
+# build; check_build_budget.py --archs lists the slowest objects, compile one alone with `ninja -t commands <obj>`.
+object_seconds = 40
+
+# One object's time in .ninja_log of a full `ninja -j <threads>` build on the reference machine. A 32-job build roughly
+# doubles a file's time (tq4_b4_bf16.cu.o: 35 s alone, 75 s in the full sm_86 build), so this is about 2 x object_seconds.
+object_seconds_ninja = 90
+
+# SASS instructions in one object's device code (cuobjdump -xelf; deterministic for an arch and toolkit). ptxas time
+# grows with it (sm_86: about 8-10 k instructions a second alone), but not at one rate for every kernel or arch, so it
+# backs up the time limits rather than replacing them. 350 k sits between inkling2_kernels.cu (304 k, 29 s alone) and the
+# unsplit tq4_b4_bf16.cu (357 k, 36 s alone on sm_86, 41 s on sm_120).
+object_sass_instr = 350000
+# SASS sizes are read for this many of the slowest CUDA objects in .ninja_log (~0.1 s each)
+sass_objects_checked = 40
+
+# Full build wall time of every CUDA arch on one machine: at most this fraction above the fastest arch.
+arch_tolerance = 0.05
+
+# Static, no build: kernel launch sites (<<<) per .cu with its own .inc files. Catches monoliths like the old quant.cu
+# (186) and qwen4exp.cu (141); template fan-out through a shared .cuh (tq4_b4_bf16.cu: 1 site, 234 kernels) is only
+# visible to the build checks above.
+cu_launch_sites = 120

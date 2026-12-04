@@ -54,7 +54,7 @@ struct Tqv12 final : WeightFormat {
         return true;
     }
     // native prefill GEMM (as TQ4): chunks below the cuBLAS crossover and the FP16 path without an FP16 weight copy
-    bool has_gemm() const override { return true; }
+    bool has_gemm() const override { return tqllm::has_mma_m16n8(); }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t st) const override {
         tqllm_cuda::tqv12_gemm_h(w(m), s(m), x, y, m.rows, m.cols, n, m.rows, st);
         return true;

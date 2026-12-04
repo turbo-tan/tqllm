@@ -3,6 +3,7 @@
 // The bank is tiled by the engines' own rule (expert_tile_bpb, as a pinned pack / resident banks are tiled) and every
 // format then runs with the tiled flag on: a format the rule leaves plain must still read its plain bank correctly.
 #include "packed_experts.hpp"
+#include "device_caps.hpp"
 #include "weight_format.hpp"
 #include "gguf.hpp"
 #include "quant_kernels.cuh"
@@ -145,6 +146,7 @@ static void run(uint32_t type, int rows, int cols, bool per_expert) {
     std::printf("\n");
 }
 int main() {
+    tqllm::skip_test_without_mma("expert_gemm_tiled");
     try {
         tqllm_cuda::mmq_warm();  // MMQ kernels need their shared-memory limit set once
         for (bool pe : {false, true}) {

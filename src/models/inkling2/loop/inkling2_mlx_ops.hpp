@@ -59,6 +59,10 @@ inline const mlx::core::array& inkling2_unused() {
     static const mlx::core::array a = [] { auto z = mlx::core::zeros({1}, mlx::core::float32); mlx::core::eval(z); return z; }();
     return a;
 }
+inline const mlx::core::array& inkling2_unused_i32() {
+    static const mlx::core::array a = [] { auto z = mlx::core::zeros({1}, mlx::core::int32); mlx::core::eval(z); return z; }();
+    return a;
+}
 // Depth attention (block attention residuals) in one kernel per row: the states are the finished blocks
 // ([n, D] F32 each, at most 4) and the partial state normalised (unweighted RMS, eps 1e-6); each query [Q <= 4, D]
 // scores them (dot / sqrt(D)), a softmax over the states mixes them. Returns {mix [n, Q, D] F32, the normalised
@@ -223,7 +227,7 @@ inline mlx::core::array inkling2_norm(const mlx::core::array& x, const std::opti
 // With row_scale ([rows] F32, x [rows, heads, d]): the clipped BF16 value times row_scale[row], rounded again (the full
 // layers' log-position query scale), as bf16(f32(clip(x)) * row_scale) in one kernel.
 inline mlx::core::array inkling2_clip(const mlx::core::array& x, float limit, const std::optional<mlx::core::array>& scale,
-                                      const std::optional<mlx::core::array>& row_scale = std::nullopt) {
+                                      const std::optional<mlx::core::array>& row_scale = std::nullopt, bool out_hnd = false) {
     namespace mx = mlx::core;
     const int d = x.shape(-1), vectors = int(x.size() / size_t(d));
     const int groups = scale ? int(scale->size() / size_t(d)) : 1;
@@ -243,11 +247,12 @@ inline mlx::core::array inkling2_clip(const mlx::core::array& x, float limit, co
     }
     const float size = sqrt(simd_sum(ss));
     const float factor = min(float(limit) / (size + 1e-6f), 1.0f);
+    const size_t dst_vec = HND ? ((vec_ % PER_ROW) * size_t(count[0] / PER_ROW) + (vec_ / PER_ROW)) : vec_;
     for (int i = 0; i < PER; ++i) {
         const int c = int(lane) + i * 32;
         if (c < DIM) {
             const bfloat16_t y = bfloat16_t(v[i] * factor);
-            out[vec_ * DIM + c] = ROWED ? bfloat16_t(float(y) * float(rs[vec_ / PER_ROW])) : y;
+            out[dst_vec * DIM + c] = ROWED ? bfloat16_t(float(y) * float(rs[vec_ / PER_ROW])) : y;
         }
     }
 )METAL";
@@ -256,12 +261,71 @@ inline mlx::core::array inkling2_clip(const mlx::core::array& x, float limit, co
     if (row_scale && (x.ndim() < 2 || row_scale->size() * size_t(per_row) != size_t(vectors))) throw std::invalid_argument("Inkling2 clip row scale");
     constexpr int VPT = 8;  // vectors (simdgroups) a threadgroup
     auto s = scale ? mx::astype(*scale, mx::float32) : inkling2_unused();
+    const mx::Shape out_shape = out_hnd ? mx::Shape{1, per_row, vectors / per_row, d} : x.shape();
     return kernel({x, s, mx::array(limit), row_scale ? mx::astype(*row_scale, mx::float32) : inkling2_unused(), inkling2_count(vectors)},
-                  {x.shape()}, {mx::bfloat16},
+                  {out_shape}, {mx::bfloat16},
                   {32 * VPT, (vectors + VPT - 1) / VPT, 1}, {32 * VPT, 1, 1},
                   {{"DIM", d}, {"VPT", VPT}, {"SCALED", bool(scale)}, {"GROUPS", groups}, {"ROWED", bool(row_scale)},
-                   {"PER_ROW", per_row}}, std::nullopt, false,
+                   {"PER_ROW", per_row}, {"HND", int(out_hnd)}}, std::nullopt, false,
                   mx::Device(mx::Device::gpu))[0];
+}
+
+// Fused L2 clip of query [n, H, 128] -> [1, H, n, 128] and rel [n, H, 32] -> [n, H, 32] in one dispatch (-48 launches/step).
+inline std::pair<mlx::core::array, mlx::core::array> inkling2_clip_qr(
+    const mlx::core::array& q, float qlimit, const mlx::core::array& qscale,
+    const mlx::core::array& r, float rlimit, const mlx::core::array& rscale,
+    const std::optional<mlx::core::array>& row_scale = std::nullopt) {
+    namespace mx = mlx::core;
+    const int n = q.shape(0), H = q.shape(1), HD = q.shape(2), DR = r.shape(2);
+    const int vectors = n * H;
+    if (q.ndim() != 3 || r.ndim() != 3 || r.shape(0) != n || r.shape(1) != H || HD > 128 || DR > 32)
+        throw std::invalid_argument("Inkling2 clip_qr shape");
+    static const char* source = R"METAL(
+    constexpr int QPER = (HD + 31) / 32;
+    const uint lane = thread_index_in_simdgroup;
+    const size_t vec_ = size_t(threadgroup_position_in_grid.y) * VPT + simdgroup_index_in_threadgroup;
+    if (vec_ >= size_t(count[0])) return;
+    const size_t head = vec_ % size_t(H), row = vec_ / size_t(H);
+    const float rsv = ROWED ? float(rs[row]) : 1.0f;
+    // 1. query clip -> [1, H, n, HD]
+    float qv[QPER];
+    float qss = 0.0f;
+    for (int i = 0; i < QPER; ++i) {
+        const int c = int(lane) + i * 32;
+        qv[i] = c < HD ? float(q[vec_ * HD + c]) * float(qs[head * HD + c]) : 0.0f;
+        qss += qv[i] * qv[i];
+    }
+    const float qf = min(limits[0] / (sqrt(simd_sum(qss)) + 1e-6f), 1.0f);
+    const size_t qdst = head * size_t(count[0] / H) + row;
+    for (int i = 0; i < QPER; ++i) {
+        const int c = int(lane) + i * 32;
+        if (c < HD) {
+            const bfloat16_t y = bfloat16_t(qv[i] * qf);
+            out_q[qdst * HD + c] = ROWED ? bfloat16_t(float(y) * rsv) : y;
+        }
+    }
+    // 2. rel clip -> [n, H, DR]
+    const int rc = int(lane);
+    const float rv = rc < DR ? float(r[vec_ * DR + rc]) * float(rs_s[head * DR + rc]) : 0.0f;
+    const float rf = min(limits[1] / (sqrt(simd_sum(rv * rv)) + 1e-6f), 1.0f);
+    if (rc < DR) {
+        const bfloat16_t y = bfloat16_t(rv * rf);
+        out_r[vec_ * DR + rc] = ROWED ? bfloat16_t(float(y) * rsv) : y;
+    }
+)METAL";
+    static auto kernel = mx::fast::metal_kernel(
+        "tqllm_inkling2_clip_qr", {"q", "qs", "r", "rs_s", "limits", "rs", "count"}, {"out_q", "out_r"}, source);
+    constexpr int VPT = 8;
+    const float lims[2] = {qlimit, rlimit};
+    auto out = kernel({q, mx::astype(qscale, mx::float32), r, mx::astype(rscale, mx::float32),
+                       mx::array(lims, {2}, mx::float32),
+                       row_scale ? mx::astype(*row_scale, mx::float32) : inkling2_unused(),
+                       inkling2_count(vectors)},
+                      {{1, H, n, HD}, {n, H, DR}}, {mx::bfloat16, mx::bfloat16},
+                      {32 * VPT, (vectors + VPT - 1) / VPT, 1}, {32 * VPT, 1, 1},
+                      {{"HD", HD}, {"DR", DR}, {"H", H}, {"VPT", VPT}, {"ROWED", bool(row_scale)}},
+                      std::nullopt, false, mx::Device(mx::Device::gpu));
+    return {out[0], out[1]};
 }
 }  // namespace tqllm::mlx_backend
 
@@ -334,7 +398,8 @@ inline std::array<mlx::core::array, 3> inkling2_conv(const std::optional<mlx::co
     const std::optional<mlx::core::array>& experts, const std::optional<mlx::core::array>& routes,
     const mlx::core::array& history, const mlx::core::array& taps,
     const std::optional<mlx::core::array>& residual = std::nullopt, std::optional<mlx::core::Dtype> sum_type = std::nullopt,
-    const std::optional<mlx::core::array>& order = std::nullopt) {
+    const std::optional<mlx::core::array>& order = std::nullopt,
+    const std::optional<mlx::core::array>& conv_p = std::nullopt) {
     // order ([n K] uint32, combining): experts holds the rows in another order ([n K, ..., C]) and pair (t, k) is row
     // order[t K + k] (a grouped expert product read without restoring route order first)
     namespace mx = mlx::core;
@@ -385,27 +450,97 @@ inline std::array<mlx::core::array, 3> inkling2_conv(const std::optional<mlx::co
         return float(src[size_t(u) * C + c]);
     };
     const float t0 = taps[c * 4], t1 = taps[c * 4 + 1], t2 = taps[c * 4 + 2], t3 = taps[c * 4 + 3];
-    const float h0 = value(t - 3), h1 = value(t - 2), h2 = value(t - 1), xv = value(t);
+    const int i0 = TREE ? conv_p[t * 3] : t - 3;
+    const int i1 = TREE ? conv_p[t * 3 + 1] : t - 2;
+    const int i2 = TREE ? conv_p[t * 3 + 2] : t - 1;
+    const float h0 = value(i0), h1 = value(i1), h2 = value(i2), xv = value(t);
     const float inv = 1.0f / sqrt(5.0f);
     xin[size_t(t) * C + c] = bfloat16_t(xv);
     const float yv = float(bfloat16_t((h0 * t0 + h1 * t1 + h2 * t2 + xv * t3 + xv) * inv));
     y[size_t(t) * C + c] = OUT(RESIDUAL ? float(res[size_t(t) * C + c]) + yv : yv);
     if (t == N - 1) { next[c] = h1; next[C + c] = h2; next[2 * C + c] = xv; }
 )METAL";
-    static auto parallel = mx::fast::metal_kernel("tqllm_inkling2_conv_rows", {"src", "routes", "history", "taps", "res", "ord", "count"}, {"y", "next", "xin"},
-                                                  parallel_source);
-    const bool wide = n > 8;
+    static auto parallel = mx::fast::metal_kernel("tqllm_inkling2_conv_rows",
+                                                  {"src", "routes", "history", "taps", "res", "ord", "count", "conv_p"},
+                                                  {"y", "next", "xin"}, parallel_source);
+    const bool wide = n > 8 || conv_p.has_value();
     const auto out = sum_type.value_or(mx::bfloat16);
-    auto r = (wide ? parallel : kernel)({in, combine ? mx::astype(*routes, mx::float32) : inkling2_unused(), mx::astype(history, mx::float32),
+    if (wide) {
+        auto r = parallel({in, combine ? mx::astype(*routes, mx::float32) : inkling2_unused(), mx::astype(history, mx::float32),
+                           mx::astype(taps, mx::float32), residual ? *residual : inkling2_unused(),
+                           order ? mx::astype(*order, mx::uint32) : inkling2_unused(), inkling2_count(n),
+                           conv_p ? mx::astype(*conv_p, mx::int32) : inkling2_unused_i32()},
+                          {{n, C}, {3, C}, {n, C}}, {out, mx::float32, mx::bfloat16},
+                          {(C + 255) / 256 * 256, n, 1}, {256, 1, 1},
+                          {{"C", C}, {"K", K}, {"COMBINE", combine}, {"RESIDUAL", residual.has_value()}, {"OUT", out},
+                           {"ORDERED", order.has_value()}, {"TREE", conv_p.has_value()}},
+                          std::nullopt, false, mx::Device(mx::Device::gpu));
+        return {r[0], r[1], r[2]};
+    }
+    auto r = kernel({in, combine ? mx::astype(*routes, mx::float32) : inkling2_unused(), mx::astype(history, mx::float32),
                      mx::astype(taps, mx::float32), residual ? *residual : inkling2_unused(),
                      order ? mx::astype(*order, mx::uint32) : inkling2_unused(), inkling2_count(n)},
                     {{n, C}, {3, C}, {n, C}}, {out, mx::float32, mx::bfloat16},
-                    wide ? std::tuple<int, int, int>{(C + 255) / 256 * 256, n, 1} : std::tuple<int, int, int>{(C + 255) / 256 * 256, 1, 1},
-                    {256, 1, 1},
+                    {(C + 255) / 256 * 256, 1, 1}, {256, 1, 1},
                     {{"C", C}, {"K", K}, {"COMBINE", combine}, {"RESIDUAL", residual.has_value()}, {"OUT", out},
                      {"ORDERED", order.has_value()}},
                     std::nullopt, false, mx::Device(mx::Device::gpu));
     return {r[0], r[1], r[2]};
+}
+
+// Prompt-chunk capped SwiGLU on interleaved [..., 2*I] BF16 gate/up -> [..., I] BF16,
+// avoiding the ~1.5 GB of intermediate F32 tensors from unfused MLX elementwise ops.
+inline mlx::core::array inkling2_swiglu_cap(const mlx::core::array& gu, float gate_cap, float up_cap) {
+    namespace mx = mlx::core;
+    if (gu.ndim() != 3 || gu.shape(2) % 2 != 0) throw std::invalid_argument("Inkling2 swiglu_cap shape");
+    const int d0 = gu.shape(0), d1 = gu.shape(1), I = gu.shape(2) / 2, R = d0 * d1;
+    static const char* source = R"METAL(
+    const int j = int(thread_position_in_grid.x), r = int(thread_position_in_grid.y);
+    if (j >= I) return;
+    const size_t base = (size_t(r) * size_t(I) + size_t(j)) * 2;
+    const float g = float(gu[base]);
+    const float u = float(gu[base + 1]);
+    const float gc = caps[0], uc = caps[1];
+    const float sg = (tanh(g / gc) * gc) * (1.0f / (1.0f + exp(-g)));
+    const float su = tanh(u / uc) * uc;
+    out[size_t(r) * size_t(I) + size_t(j)] = bfloat16_t(sg * su);
+)METAL";
+    static auto kernel = mx::fast::metal_kernel("tqllm_inkling2_swiglu_cap", {"gu", "caps"}, {"out"}, source);
+    const float caps_v[2] = {gate_cap, up_cap};
+    const int tg = (I % 128 == 0) ? 128 : 256;
+    return kernel({mx::astype(gu, mx::bfloat16), mx::array(caps_v, {2}, mx::float32)},
+                  {{d0, d1, I}}, {mx::bfloat16},
+                  {(I + tg - 1) / tg * tg, R, 1}, {tg, 1, 1}, {{"I", I}},
+                  std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+}
+
+// One-pass MoE combine for prompt chunks (n > 8): reads each expert output once instead of 4x inside conv_rows,
+// rounding the weighted sum to BF16 so inkling2_conv(COMBINE=false) is bit-identical to inkling2_conv(COMBINE=true).
+inline mlx::core::array inkling2_moe_combine(const mlx::core::array& experts, const mlx::core::array& routes,
+                                             const std::optional<mlx::core::array>& order) {
+    namespace mx = mlx::core;
+    if (routes.ndim() != 2) throw std::invalid_argument("Inkling2 moe combine routes shape");
+    const int n = routes.shape(0), K = routes.shape(1), C = experts.shape(-1);
+    if (order ? experts.shape() != mx::Shape{n * K, 1, C} : experts.shape() != mx::Shape{n, K, C})
+        throw std::invalid_argument("Inkling2 moe combine experts shape");
+    static const char* source = R"METAL(
+    const int c = int(thread_position_in_grid.x), t = int(thread_position_in_grid.y);
+    if (c >= C) return;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        const size_t row = ORDERED ? size_t(ord[t * K + k]) : size_t(t * K + k);
+        acc += float(src[row * C + c]) * routes[t * K + k];
+    }
+    out[size_t(t) * C + c] = bfloat16_t(acc);
+)METAL";
+    static auto kernel = mx::fast::metal_kernel("tqllm_inkling2_moe_combine", {"src", "routes", "ord"}, {"out"}, source);
+    const int tg = (C % 128 == 0) ? 128 : 256;
+    return kernel({mx::astype(experts, mx::bfloat16), mx::astype(routes, mx::float32),
+                   order ? mx::astype(*order, mx::uint32) : inkling2_unused()},
+                  {{n, C}}, {mx::bfloat16},
+                  {(C + tg - 1) / tg * tg, n, 1}, {tg, 1, 1},
+                  {{"C", C}, {"K", K}, {"ORDERED", order.has_value()}},
+                  std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 }  // namespace tqllm::mlx_backend
 
@@ -535,8 +670,8 @@ inline mlx::core::array inkling2_prompt_attention(const mlx::core::array& q, con
     // the value product in FP16: probabilities in [0, 1] (11-bit, finer than BF16), values RMS-normalised (|v| <= sqrt(128)),
     // so both fit FP16 with the values' BF16 bits kept
     mpp::tensor_ops::matmul2d<descv, metal::execution_simdgroup> opv;
-    auto cpf = opv.template get_left_input_cooperative_tensor<float, float, float>();
-    auto cbv = opv.template get_right_input_cooperative_tensor<float, float, float>();
+    auto cpf = opv.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cbv = opv.template get_right_input_cooperative_tensor<half, half, float>();
     auto cs = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
     auto o0 = opv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(cpf)>, metal::remove_addrspace_t<decltype(cbv)>, float>();
     auto o1 = opv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(cpf)>, metal::remove_addrspace_t<decltype(cbv)>, float>();
@@ -623,13 +758,13 @@ inline mlx::core::array inkling2_prompt_attention(const mlx::core::array& q, con
         }
         // O += P V over the block's two 16-key halves; P's score layout is the left operand's
         for (int kh2 = 0; kh2 < 2; kh2++) {
-            for (short i = 0; i < 8; i++) cpf[i] = p[kh2 * 8 + i];
+            for (short i = 0; i < 8; i++) cpf[i] = half(p[kh2 * 8 + i]);
             for (int b = 0; b < 4; b++) {
                 const int d0 = b * 32;
                 typedef vec<bfloat16_t, 4> b4;
                 const b4 b0 = *(const threadgroup b4*)&Vs[kh2 * 16 + fm][d0 + fn], b1 = *(const threadgroup b4*)&Vs[kh2 * 16 + 8 + fm][d0 + fn];
                 const b4 b2 = *(const threadgroup b4*)&Vs[kh2 * 16 + fm][d0 + 16 + fn], b3 = *(const threadgroup b4*)&Vs[kh2 * 16 + 8 + fm][d0 + 16 + fn];
-                for (short i = 0; i < 4; i++) { cbv[i] = float(b0[i]); cbv[4 + i] = float(b1[i]); cbv[8 + i] = float(b2[i]); cbv[12 + i] = float(b3[i]); }
+                for (short i = 0; i < 4; i++) { cbv[i] = half(b0[i]); cbv[4 + i] = half(b1[i]); cbv[8 + i] = half(b2[i]); cbv[12 + i] = half(b3[i]); }
                 if (b == 0) opv.run(cpf, cbv, o0); else if (b == 1) opv.run(cpf, cbv, o1); else if (b == 2) opv.run(cpf, cbv, o2); else opv.run(cpf, cbv, o3);
             }
         }
@@ -715,7 +850,8 @@ namespace tqllm::mlx_backend {
 // Returns {out [n, C] BF16, next history [3, C] F32}. A threadgroup of 128 a (row, head): in place of the convolution,
 // the reshape and the clip or norm kernels, with the same arithmetic as inkling2_conv / inkling2_clip / inkling2_norm.
 inline std::pair<mlx::core::array, mlx::core::array> inkling2_kv_prep(const mlx::core::array& x, const mlx::core::array& history,
-    const mlx::core::array& taps, const std::optional<mlx::core::array>& dyn, bool clip, float limit) {
+    const mlx::core::array& taps, const std::optional<mlx::core::array>& dyn, bool clip, float limit,
+    const std::optional<mlx::core::array>& conv_p = std::nullopt, bool out_gnh = false) {
     namespace mx = mlx::core;
     const int n = x.shape(0), C = x.shape(1), heads = C / 128;
     if (x.ndim() != 2 || C % 128 || history.shape() != mx::Shape{3, C} || taps.shape() != mx::Shape{C, 4} ||
@@ -726,7 +862,10 @@ inline std::pair<mlx::core::array, mlx::core::array> inkling2_kv_prep(const mlx:
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     const int c = g * 128 + c_in;
     auto value = [&](int u) -> float { return u < 0 ? history[(3 + u) * C + c] : float(src[size_t(u) * C + c]); };
-    const float h0 = value(t - 3), h1 = value(t - 2), h2 = value(t - 1), xv = value(t);
+    const int i0 = TREE ? conv_p[t * 3] : t - 3;
+    const int i1 = TREE ? conv_p[t * 3 + 1] : t - 2;
+    const int i2 = TREE ? conv_p[t * 3 + 2] : t - 1;
+    const float h0 = value(i0), h1 = value(i1), h2 = value(i2), xv = value(t);
     float yv;
     if (DYNAMIC) {
         const auto dr = dyn + size_t(t) * (4 * HEADS) + g * 4;  // constant space when unused
@@ -763,17 +902,106 @@ inline std::pair<mlx::core::array, mlx::core::array> inkling2_kv_prep(const mlx:
         const float total = red[0] + red[1] + red[2] + red[3];
         factor = rsqrt(total / 128.0f + 1e-6f);
     }
-    out[size_t(t) * C + c] = bfloat16_t(yv * factor);
+    if (GNH) out[(size_t(g) * count[0] + t) * 128 + c_in] = bfloat16_t(yv * factor);
+    else out[size_t(t) * C + c] = bfloat16_t(yv * factor);
 )METAL";
-    static auto kernel = mx::fast::metal_kernel("tqllm_inkling2_kv_prep", {"src", "history", "taps", "dyn", "limit", "count"}, {"out", "next"}, source);
+    static auto kernel = mx::fast::metal_kernel("tqllm_inkling2_kv_prep",
+                                                {"src", "history", "taps", "dyn", "limit", "count", "conv_p"},
+                                                {"out", "next"}, source);
     return [&] {
-        auto r = kernel({x, mx::astype(history, mx::float32), mx::astype(taps, mx::float32), dyn ? mx::astype(*dyn, mx::float32) : inkling2_unused(),
-                         mx::array(&limit, {1}, mx::float32), inkling2_count(n)},
-                        {{n, C}, {3, C}}, {mx::bfloat16, mx::float32}, {128 * heads, n, 1}, {128, 1, 1},
-                        {{"C", C}, {"HEADS", heads}, {"DYNAMIC", dyn.has_value()}, {"CLIP", clip}}, std::nullopt, false,
-                        mx::Device(mx::Device::gpu));
+        const mx::Shape out_shape = out_gnh ? mx::Shape{1, heads, n, 128} : mx::Shape{n, C};
+        auto r = kernel({x, mx::astype(history, mx::float32), mx::astype(taps, mx::float32),
+                         dyn ? mx::astype(*dyn, mx::float32) : inkling2_unused(),
+                         mx::array(&limit, {1}, mx::float32), inkling2_count(n),
+                         conv_p ? mx::astype(*conv_p, mx::int32) : inkling2_unused_i32()},
+                        {out_shape, {3, C}}, {mx::bfloat16, mx::float32}, {128 * heads, n, 1}, {128, 1, 1},
+                        {{"C", C}, {"HEADS", heads}, {"DYNAMIC", dyn.has_value()}, {"CLIP", clip}, {"TREE", conv_p.has_value()}, {"GNH", int(out_gnh)}},
+                        std::nullopt, false, mx::Device(mx::Device::gpu));
         return std::pair<mx::array, mx::array>{r[0], r[1]};
     }();
+}
+
+// Fused K+V kv_prep in one dispatch (-48 launches/step, 2x threadgroup occupancy on small n):
+// gx < HEADS runs K (clip), gx >= HEADS runs V (norm), bit-identical to two inkling2_kv_prep calls.
+inline std::array<mlx::core::array, 4> inkling2_kv_prep_pair(
+    const mlx::core::array& xk, const mlx::core::array& hk, const mlx::core::array& tk, const std::optional<mlx::core::array>& dk,
+    const mlx::core::array& xv, const mlx::core::array& hv, const mlx::core::array& tv, const std::optional<mlx::core::array>& dv,
+    float limit, const std::optional<mlx::core::array>& conv_p = std::nullopt) {
+    namespace mx = mlx::core;
+    const int n = xk.shape(0), C = xk.shape(1), heads = C / 128;
+    if (xk.ndim() != 2 || xv.shape() != xk.shape() || C % 128 || hk.shape() != mx::Shape{3, C} || hv.shape() != mx::Shape{3, C})
+        throw std::invalid_argument("Inkling2 kv_prep_pair shape");
+    static const char* source = R"METAL(
+    const int c_in = int(thread_position_in_threadgroup.x);
+    const int gx = int(threadgroup_position_in_grid.x), t = int(threadgroup_position_in_grid.y);
+    const bool is_v = gx >= HEADS;
+    const int g = is_v ? (gx - HEADS) : gx;
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    const int c = g * 128 + c_in;
+    const device bfloat16_t* src = is_v ? src_v : src_k;
+    const device float* hist = is_v ? hist_v : hist_k;
+    const device float* taps = is_v ? taps_v : taps_k;
+    const int i0 = TREE ? conv_p[t * 3] : t - 3;
+    const int i1 = TREE ? conv_p[t * 3 + 1] : t - 2;
+    const int i2 = TREE ? conv_p[t * 3 + 2] : t - 1;
+    auto value = [&](int u) -> float { return u < 0 ? hist[(3 + u) * C + c] : float(src[size_t(u) * C + c]); };
+    const float h0 = value(i0), h1 = value(i1), h2 = value(i2), xval = value(t);
+    float yv;
+    if (DYNAMIC) {
+        const auto dr = (is_v ? dyn_v : dyn_k) + size_t(t) * (4 * HEADS) + g * 4;
+        float sum = xval * (taps[c * 4] + dr[0]);
+        sum += h2 * (taps[c * 4 + 1] + dr[1]);
+        sum += h1 * (taps[c * 4 + 2] + dr[2]);
+        sum += h0 * (taps[c * 4 + 3] + dr[3]);
+        yv = float(bfloat16_t((sum + xval) / 3.0f));
+    } else {
+        yv = float(bfloat16_t((h0 * taps[c * 4] + h1 * taps[c * 4 + 1] + h2 * taps[c * 4 + 2] + xval * taps[c * 4 + 3] + xval) *
+                              (1.0f / sqrt(5.0f))));
+    }
+    if (t == count[0] - 1) {
+        device float* nxt = is_v ? next_v : next_k;
+        nxt[c] = h1; nxt[C + c] = h2; nxt[2 * C + c] = xval;
+    }
+    threadgroup float row[128];
+    threadgroup float red[4];
+    float factor;
+    if (!is_v) {
+        row[c_in] = yv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            float ss = 0.0f;
+            for (int i = 0; i < 4; ++i) { const float v = row[lane + i * 32]; ss += v * v; }
+            const float size = sqrt(simd_sum(ss));
+            if (lane == 0) red[0] = min(float(limit[0]) / (size + 1e-6f), 1.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        factor = red[0];
+        out_k[(size_t(g) * count[0] + t) * 128 + c_in] = bfloat16_t(yv * factor);
+    } else {
+        const float s = simd_sum(yv * yv);
+        if (lane == 0) red[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float total = red[0] + red[1] + red[2] + red[3];
+        factor = rsqrt(total / 128.0f + 1e-6f);
+        out_v[(size_t(g) * count[0] + t) * 128 + c_in] = bfloat16_t(yv * factor);
+    }
+)METAL";
+    static auto kernel = mx::fast::metal_kernel(
+        "tqllm_inkling2_kv_prep_pair",
+        {"src_k", "hist_k", "taps_k", "dyn_k", "src_v", "hist_v", "taps_v", "dyn_v", "limit", "count", "conv_p"},
+        {"out_k", "next_k", "out_v", "next_v"}, source);
+    auto r = kernel({xk, mx::astype(hk, mx::float32), mx::astype(tk, mx::float32),
+                     dk ? mx::astype(*dk, mx::float32) : inkling2_unused(),
+                     xv, mx::astype(hv, mx::float32), mx::astype(tv, mx::float32),
+                     dv ? mx::astype(*dv, mx::float32) : inkling2_unused(),
+                     mx::array(&limit, {1}, mx::float32), inkling2_count(n),
+                     conv_p ? mx::astype(*conv_p, mx::int32) : inkling2_unused_i32()},
+                    {{1, heads, n, 128}, {3, C}, {1, heads, n, 128}, {3, C}},
+                    {mx::bfloat16, mx::float32, mx::bfloat16, mx::float32},
+                    {128 * 2 * heads, n, 1}, {128, 1, 1},
+                    {{"C", C}, {"HEADS", heads}, {"DYNAMIC", dk.has_value()}, {"TREE", conv_p.has_value()}},
+                    std::nullopt, false, mx::Device(mx::Device::gpu));
+    return {r[0], r[1], r[2], r[3]};
 }
 }  // namespace tqllm::mlx_backend
 

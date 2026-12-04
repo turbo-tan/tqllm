@@ -1,0 +1,120 @@
+#pragma once
+// mmq_experts.cu split for build parallelism (AGENTS.md rule 12): the MMQ launch templates, instantiated per weight type
+// in mmq_experts_{iq3,iq2,iq4,iq1_q8}.cu (32 mul_mat_q kernels per type); mmq_experts.cu keeps the activation quantiser,
+// the format switch and the warm-up list. tq_u4h / tq_grp are per-file __constant__ copies: each type file sets its own.
+// Prefill expert GEMMs on llama.cpp's MMQ kernel (vendored in third_party/ggml_mmq, MIT, see NOTICE there), reading
+// tqLLM's expert banks in place: the tile loaders take our bank layout (codes + records, tiled or not), the columns are
+// the layer-major pass's slot groups (counts / groups / cap), the activations are quantised once per input row (token or
+// assignment) and gathered per tile, and the output is bf16 in the pass's [assignment][rows] buffers.
+#define TQ_MMQ 1
+#include "quant_kernels.cuh"
+// ggml-impl.h defines static helpers this unit does not call (-Wunused-function from the host compiler)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "ggml_mmq/common.cuh"
+#include "ggml_mmq/mmq.cuh"
+#pragma GCC diagnostic pop
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
+#include <vector>
+
+namespace tqllm_cuda {
+namespace {
+struct DevInfo { int cc = 0, nsm = 0; size_t smpbo = 0; };
+const DevInfo & dev_info() {
+    static thread_local DevInfo d[16];
+    int id = 0; cudaGetDevice(&id);
+    if (!d[id].cc) {
+        cudaDeviceProp p; cudaGetDeviceProperties(&p, id);
+        d[id].cc = 100 * p.major + 10 * p.minor; d[id].nsm = p.multiProcessorCount; d[id].smpbo = p.sharedMemPerBlockOptin;
+    }
+    return d[id];
+}
+
+template <ggml_type type, int J, bool fallback>
+void launch(const mmq_args & a, cudaStream_t s) {
+    const DevInfo & di = dev_info();
+    const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, di.cc);
+    const int nbytes_shared = int(mmq_get_nbytes_shared(config, di.cc));
+    static bool raised = false;
+    if (!raised) { cudaFuncSetAttribute(mul_mat_q<type, J, fallback>, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared); raised = true; }
+    const dim3 block_dims(32, config.nthreads / 32, 1);
+    const int nty = int((a.nrows_x + config.I - 1) / config.I);
+    const uint3 bpr = init_fastdiv_values(uint32_t(a.ncols_x / ggml_cuda_type_traits<type>::qk));
+    const uint3 one = init_fastdiv_values(1), ntx_fd = one, nch = init_fastdiv_values(uint32_t(a.nchannels_y));
+    // one block per (row tile, listed column tile): only tiles that hold columns are launched, no stream-k fixup
+    const dim3 grid(unsigned(nty), unsigned(a.ncols_max), 1);
+    mul_mat_q<type, J, fallback><<<grid, block_dims, nbytes_shared, s>>>(
+        a.x, a.y, a.ids_dst, a.expert_bounds, a.dst, nullptr, nullptr, bpr, int(a.nrows_x), int(a.ncols_dst), int(a.stride_row_x),
+        int(a.ncols_y), int(a.nrows_dst), one, nch, int(a.stride_channel_x), int(a.stride_channel_y), int(a.stride_channel_dst),
+        one, one, 0, 0, 0, ntx_fd);
+}
+
+struct Plan { const int * counts_host; int slots; int2 * tiles_dev; int tiles_cap; };
+
+template <ggml_type type, bool fallback>
+void switch_j(mmq_args a, const Plan & pl, cudaStream_t s) {
+    const DevInfo & di = dev_info();
+    int jb = 0; int64_t best = INT64_MAX;
+    for (int J = 8; J <= 128; J += 8) {
+        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, di.cc);
+        if (config.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(config, di.cc) > di.smpbo) continue;
+        int64_t cost = 0;  // padded columns, plus a tile's fixed cost (x tile loads, launch) as 32 columns
+        for (int z = 0; z < pl.slots; ++z) cost += int64_t((pl.counts_host[z] + J - 1) / J) * (J + 32);
+        if (cost < best) { jb = J; best = cost; }
+    }
+    static thread_local std::vector<int2> tl;
+    tl.clear();
+    for (int z = 0; z < pl.slots; ++z) for (int j = 0; j * jb < pl.counts_host[z]; ++j) tl.push_back(make_int2(z, j));
+    if (tl.empty()) return;
+    if (int(tl.size()) > pl.tiles_cap) throw std::runtime_error("mmq: tile list larger than its buffer");
+    cudaMemcpyAsync(pl.tiles_dev, tl.data(), tl.size() * sizeof(int2), cudaMemcpyHostToDevice, s);
+    a.ncols_max = int64_t(tl.size());
+    switch (jb) {
+#define TQ_J(j) case j: launch<type, j, fallback>(a, s); break;
+        TQ_J(8) TQ_J(16) TQ_J(24) TQ_J(32) TQ_J(40) TQ_J(48) TQ_J(56) TQ_J(64)
+        TQ_J(72) TQ_J(80) TQ_J(88) TQ_J(96) TQ_J(104) TQ_J(112) TQ_J(120) TQ_J(128)
+#undef TQ_J
+        default: throw std::runtime_error("mmq: no tile size");
+    }
+}
+
+template <ggml_type type>
+void run(const mmq_args & a, const Plan & pl, cudaStream_t s) {
+    if (a.nrows_x % 128 == 0) switch_j<type, false>(a, pl, s);
+    else switch_j<type, true>(a, pl, s);
+}
+}  // namespace
+
+namespace {
+template <ggml_type type, int J> void warm_one() {
+    if constexpr (J <= 128) {
+        cudaFuncAttributes a; cudaFuncGetAttributes(&a, mul_mat_q<type, J, false>);
+        const DevInfo & di = dev_info();
+        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, false, di.cc);
+        if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, di.cc) <= di.smpbo)
+            cudaFuncSetAttribute(mul_mat_q<type, J, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(mmq_get_nbytes_shared(config, di.cc)));
+        warm_one<type, J + 8>();
+    }
+}
+}  // namespace
+namespace mmqx {
+struct RunArgs { mmq_args a; const int * counts_host; int slots; int2 * tiles_dev; int tiles_cap; tq_u4h_desc du; tq_grp_desc dg; };
+// one weight type: this file's tq_u4h / tq_grp, then the launch. Instantiated in that type's file only (TQ_MMQ_TYPE);
+// mmq_experts.cu declares them extern (TQ_MMQ_EXTERN), so it compiles none of the mul_mat_q kernels itself.
+template <ggml_type type> void run_type(const RunArgs & r, cudaStream_t s) {
+    cudaMemcpyToSymbolAsync(tq_u4h, &r.du, sizeof r.du, 0, cudaMemcpyHostToDevice, s);
+    cudaMemcpyToSymbolAsync(tq_grp, &r.dg, sizeof r.dg, 0, cudaMemcpyHostToDevice, s);
+    run<type>(r.a, Plan{r.counts_host, r.slots, r.tiles_dev, r.tiles_cap}, s);
+}
+template <ggml_type type> void warm_type() { warm_one<type, 8>(); }
+}  // namespace mmqx
+}  // namespace tqllm_cuda
+
+#define TQ_MMQ_RUN(T) template void tqllm_cuda::mmqx::run_type<T>(const tqllm_cuda::mmqx::RunArgs &, cudaStream_t)
+#define TQ_MMQ_WARM(T) template void tqllm_cuda::mmqx::warm_type<T>()

@@ -45,7 +45,7 @@ public:
         auto job = std::make_shared<Job>();
         job->req = req;
         job->start = std::chrono::steady_clock::now();
-        job->prompt = prepare(tokenizer_, req, context_, job->result, job->count, &job->images);
+        job->prompt = prepare(tokenizer_, req, context_, job->result, job->count, &job->images, model_.vocab_size());
         if (!job->result.error.empty()) return job->result;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -136,7 +136,7 @@ public:
         job->req = req;
         job->start = std::chrono::steady_clock::now();
         job->stream = true;
-        job->prompt = prepare(tokenizer_, req, context_, job->result, job->count, &job->images);
+        job->prompt = prepare(tokenizer_, req, context_, job->result, job->count, &job->images, model_.vocab_size());
         if (!job->result.error.empty()) return job->result;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -213,7 +213,7 @@ private:
             const auto & r = job->result;
             slot_text_[size_t(s)] = job->req.prompt_text + r.reasoning + r.text;
             slot_tokens_[size_t(s)] = job->prompt;
-            if (r.prompt_tokens > 0) cpt_.add(double(job->req.prompt_text.size()) / r.prompt_tokens);
+            if (r.prompt_tokens > 0 && !job->req.prompt_text.empty()) cpt_.add(double(job->req.prompt_text.size()) / r.prompt_tokens);
             // the rate of the tokens this prefill computed: reused ones cost nothing (counting them read a box ~2.5x faster
             // than it is, and the router then priced a state fetch above a re-prefill, GB10 11-15)
             const double fresh = double(r.prompt_tokens) - double(std::min<uint32_t>(job->reused, r.prompt_tokens));
@@ -338,9 +338,15 @@ private:
                     if (job->req.observation) job->req.observation->prefill(job->result.prompt_tokens);
                     struct HookReset { tqllm::Model & m; ~HookReset() { m.set_first_token_hook(nullptr); } } hook_reset{model_};  // also on a throw
                     if (job->stream) model_.set_first_token_hook([this, &job, s] { publish(*job, model_.spec_tokens(int(s))); });
+                    begin_readouts(model_, job->req);
                     { tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
                     model_.spec_begin(job->prompt, job->count, draft_length()); }
+                    read_readouts(model_, job->req, job->result);
                     if (job->req.observation) job->req.observation->decoding();
+                    if (job->req.top_logprobs >= 0) {
+                        const auto & first = model_.spec_tokens(int(s));
+                        read_first_logprobs(tokenizer_, model_, job->req, first.empty() ? 0u : first[0], job->result);
+                    }
                     // the prefill picked the first token: stream it now, not after every admitted prompt is prefilled
                     // and the first batched step has run (8 prompts at once: each waited for all eight prefills)
                     if (job->stream) publish(*job, model_.spec_tokens(int(s)));

@@ -2,6 +2,7 @@
 // ptx.cuh: the raw PTX / ldmatrix / funnel-shift primitives the X3 kernels build on. Ported
 // verbatim from llama-paw-k25 ggml/src/ggml-cuda/paw-x3.cu (source line comments kept) so the
 // integer windows decode bit-identically to the fork.
+#include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -33,23 +34,15 @@ __device__ __forceinline__ uint32_t fshift(const uint32_t b, const uint32_t a, i
 #define FSHF_IMM(dst, lo, hi, imm) asm("shf.r.wrap.b32 %0, %1, %2, " #imm ";" : "=r"(dst) : "r"(lo), "r"(hi))
 #define BFE16_IMM(dst, src, imm) asm("bfe.u32 %0, %1, " #imm ", 16;" : "=r"(dst) : "r"(src))
 
-__device__ inline void cp_async(void* smem_ptr, const void* glob_ptr) {
-    const int bytes = 16;
-    uint32_t smem = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile(
-        "{\n"
-        "   cp.async.cg.shared.global [%0], [%1], %2;\n"
-        "}\n" :: "r"(smem), "l"(glob_ptr), "n"(bytes)
-    );
-}
+__device__ inline void cp_async(void* smem_ptr, const void* glob_ptr) { tqllm_dev::cp_async_cg16(smem_ptr, glob_ptr); }
 
 __device__ inline void cp_async_fence() {
-    asm volatile("cp.async.commit_group;\n" ::);
+    tqllm_dev::cp_async_commit();
 }
 
 template <int n>
 __device__ inline void cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(n));
+    tqllm_dev::cp_async_wait<n>();
 }
 
 }  // namespace x3

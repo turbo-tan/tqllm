@@ -18,9 +18,20 @@
 // from predecessor s with byte B: w = s << 8 | B. Pass taus [t0, t1); step tau processes pair j = (P - 1 - tau + roll) % P
 // (the stream is decoded forwards, the trellis is searched backwards: the new byte enters at the low end).
 template <int L>
+__global__ void build_ctab_k(__half2 * ctab) {
+    const uint32_t w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= (1u << L)) return;
+    const uint32_t x = (w * HA + HB) << (32 - L);
+    const uint32_t y = __funnelshift_l(x, x, 16);
+    const uint32_t z = y * CC1 + CD1, z2 = z * CC2 + CD2;
+    const uint32_t h1 = (z & 0x8fff8fffu) ^ 0x3b603b60u, h2 = (z2 & 0x8fff8fffu) ^ 0x3b603b60u;
+    ctab[w] = __hadd2(*reinterpret_cast<const __half2 *>(&h1), *reinterpret_cast<const __half2 *>(&h2));
+}
+
+template <int L>
 __global__ void __launch_bounds__(256) viterbi2f_k(const float * __restrict__ X, int nseq, int T, float cmul, uint8_t * out,
                                                    float * cost_out, uint8_t * bp_all, int seq0, int A, int B1,
-                                                   const float * __restrict__ Wt) {
+                                                   const float * __restrict__ Wt, const __half2 * __restrict__ ctab) {
     constexpr int S = 1 << (L - 8), M = 1 << (L - 16), G = 256 / M;
     const int P = T / 2;
     extern __shared__ float sm[];
@@ -36,11 +47,7 @@ __global__ void __launch_bounds__(256) viterbi2f_k(const float * __restrict__ X,
     for (int i = tid; i < T; i += 256) xs[i] = valid ? X[(size_t)seq * T + i] * (1.f / cmul) : 0.f;  // raw code units
     for (int i = tid; i < T; i += 256) ws[i] = (valid && Wt) ? Wt[(size_t)seq * T + i] : 1.f;
     __syncthreads();
-    // window w = hi << (L - 8 + 8 - ...) : w = (s << 8) | B with s = m | hi << (L - 16) -> w = hi << (L - 8) | m << 8 | B
-    uint32_t xb[M];
-#pragma unroll
-    for (int q = 0; q < M; ++q) xb[q] = ((uint32_t)(m << 8) | (uint32_t)(bg * M + q)) * HA + HB;
-    const uint32_t hstep = (1u << (L - 8)) * HA;
+    const uint32_t wbase = (uint32_t)(m << 8) | (uint32_t)(bg * M);
     // tau range [t0, t1) of a pass; bp index tau - t0
     auto run = [&](int roll, int start, int t0, int t1) -> void {
         float * pm = pmA;
@@ -54,21 +61,30 @@ __global__ void __launch_bounds__(256) viterbi2f_k(const float * __restrict__ X,
             uint32_t best[M];
 #pragma unroll
             for (int q = 0; q < M; ++q) best[q] = 0xFFFFFFFFu;
-            uint32_t hterm = 0;
-            for (int hi = 0; hi < 256; ++hi, hterm += hstep) {
+#pragma unroll 1
+            for (int hi = 0; hi < 256; ++hi) {
                 const float p = pm[(uint32_t)m | ((uint32_t)hi << (L - 16))];
+                const __half2 * ptr = &ctab[((uint32_t)hi << (L - 8)) | wbase];
+                if constexpr (M == 4) {
+                    const uint4 cv = __ldg(reinterpret_cast<const uint4 *>(ptr));
+                    const __half2 * cs = reinterpret_cast<const __half2 *>(&cv);
 #pragma unroll
-                for (int q = 0; q < M; ++q) {
-                    const uint32_t x = (xb[q] + hterm) << (32 - L);
-                    const uint32_t y = __funnelshift_l(x, x, 16);
-                    const uint32_t z = y * CC1 + CD1, z2 = z * CC2 + CD2;
-                    const uint32_t h1 = (z & 0x8fff8fffu) ^ 0x3b603b60u, h2 = (z2 & 0x8fff8fffu) ^ 0x3b603b60u;
-                    const __half2 c = __hadd2(*reinterpret_cast<const __half2 *>(&h1), *reinterpret_cast<const __half2 *>(&h2));
-                    const __half2 d = __hsub2(xv, c);
-                    const __half2 dd = __hmul2(__hmul2(d, d), av);
-                    const float cc = p + __half2float(__hadd(__low2half(dd), __high2half(dd)));
-                    const uint32_t key = (__float_as_uint(cc) & 0xFFFFFF00u) | (uint32_t)hi;
-                    best[q] = min(best[q], key);
+                    for (int q = 0; q < 4; ++q) {
+                        const __half2 d = __hsub2(xv, cs[q]);
+                        const __half2 dd = __hmul2(__hmul2(d, d), av);
+                        const float cc = p + __half2float(__hadd(__low2half(dd), __high2half(dd)));
+                        const uint32_t key = (__float_as_uint(cc) & 0xFFFFFF00u) | (uint32_t)hi;
+                        best[q] = min(best[q], key);
+                    }
+                } else {
+#pragma unroll
+                    for (int q = 0; q < M; ++q) {
+                        const __half2 d = __hsub2(xv, __ldg(&ptr[q]));
+                        const __half2 dd = __hmul2(__hmul2(d, d), av);
+                        const float cc = p + __half2float(__hadd(__low2half(dd), __high2half(dd)));
+                        const uint32_t key = (__float_as_uint(cc) & 0xFFFFFF00u) | (uint32_t)hi;
+                        best[q] = min(best[q], key);
+                    }
                 }
             }
 #pragma unroll
@@ -115,26 +131,61 @@ __global__ void __launch_bounds__(256) viterbi2f_k(const float * __restrict__ X,
 
 
 // Wt (optional, [nseq][128]): weight of each squared error in the metric (the block's diag(H), mean 1)
-extern "C" int tqt_viterbi(const float * X, int nseq, float cmul, uint8_t * out, float * cost, int A, int B1, const float * Wt) {
+extern "C" int tqt_viterbi_stream(const float * X, int nseq, float cmul, uint8_t * out, float * cost, int A, int B1,
+                                  const float * Wt, void * stream) {
 #ifndef TQT_L
 #define TQT_L 18
 #endif
     constexpr int L = TQT_L, T = 128, S = 1 << (L - 8), P = T / 2;
     if (A < 1 || A > P / 2 || B1 < 1 || B1 > P / 2) return 4;
+    if (nseq <= 0) return 0;
     const size_t smem = (size_t)(2 * S + 2 * T) * sizeof(float);
     int dev = 0, nsm = 0;
     cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16) return 3;
     cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
-    const int wave = nsm * 4;
-    uint8_t * bp = nullptr;
-    if (cudaMalloc(&bp, (size_t)wave * P * S) != cudaSuccess) return 2;
+    const int max_wave = nsm * 16;
+    const int wave = nseq < max_wave ? nseq : max_wave;
+    const size_t need = (size_t)wave * P * S;
+    static uint8_t * bp_buf[16] = {};
+    static size_t bp_bytes[16] = {};
+    static __half2 * ctab_buf[16] = {};
+    if (!ctab_buf[dev]) {
+        __half2 * ctab_tmp = nullptr;
+        if (cudaMalloc(&ctab_tmp, (1u << L) * sizeof(__half2)) != cudaSuccess) return 2;
+        build_ctab_k<L><<<((1u << L) + 255) / 256, 256, 0, (cudaStream_t)stream>>>(ctab_tmp);
+        int err = (int)cudaGetLastError();
+        if (!err) err = (int)cudaStreamSynchronize((cudaStream_t)stream);
+        if (err) {
+            cudaFree(ctab_tmp);
+            return err;
+        }
+        ctab_buf[dev] = ctab_tmp;
+    }
+    if (need > bp_bytes[dev]) {
+        if (bp_buf[dev]) {
+            cudaStreamSynchronize((cudaStream_t)stream);
+            cudaFree(bp_buf[dev]);
+            bp_buf[dev] = nullptr;
+            bp_bytes[dev] = 0;
+        }
+        if (cudaMalloc(&bp_buf[dev], need) != cudaSuccess) return 2;
+        bp_bytes[dev] = need;
+    }
+    uint8_t * bp = bp_buf[dev];
+    const __half2 * ctab = ctab_buf[dev];
     int err = 0;
     for (int s0 = 0; s0 < nseq; s0 += wave) {
         const int ctas = nseq - s0 < wave ? nseq - s0 : wave;
-        viterbi2f_k<L><<<ctas, 256, smem>>>(X, nseq, T, cmul, out, cost, bp, s0, A, B1, Wt);
+        viterbi2f_k<L><<<ctas, 256, smem, (cudaStream_t)stream>>>(X, nseq, T, cmul, out, cost, bp, s0, A, B1, Wt, ctab);
         if ((err = (int)cudaGetLastError())) break;
     }
+    return err;
+}
+
+
+extern "C" int tqt_viterbi(const float * X, int nseq, float cmul, uint8_t * out, float * cost, int A, int B1, const float * Wt) {
+    int err = tqt_viterbi_stream(X, nseq, cmul, out, cost, A, B1, Wt, nullptr);
     if (!err) err = (int)cudaDeviceSynchronize();
-    cudaFree(bp);
     return err;
 }

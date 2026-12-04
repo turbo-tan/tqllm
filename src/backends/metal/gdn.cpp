@@ -134,7 +134,8 @@ for(uint e=0;e<4u;++e)out[token*WIDTH+seg*128u+lane*4u+e]=x[e];
 std::array<mx::array,3> gdn_pre_pack(const mx::array& history,const mx::array& product,int width,const mx::array& weights,
                                      int kh,float qscale) {
     const int m=product.shape(0),ld=product.shape(1),segs=width/128;
-    if(product.ndim()!=2 || product.dtype()!=mx::float16 || ld<width || width%128 || history.shape()!=mx::Shape{3,width} ||
+    const bool is_bf16=product.dtype()==mx::bfloat16;
+    if(product.ndim()!=2 || (product.dtype()!=mx::float16 && !is_bf16) || ld<width || width%128 || history.shape()!=mx::Shape{3,width} ||
        history.dtype()!=mx::float32 || weights.shape()!=mx::Shape{width,4} || weights.dtype()!=mx::float32 || 2*kh*128>=width)
         throw std::invalid_argument("invalid packed GDN prep dimensions");
     static auto kernel=mx::fast::metal_kernel("tqllm_gdn_pre_pack",{"hist","prod","weights","qscale"},{"q","k","v"},R"METAL(
@@ -144,44 +145,57 @@ uint lane=thread_index_in_simdgroup;
 uint seg=threadgroup_position_in_grid.x*4u+simdgroup_index_in_threadgroup;
 uint token=threadgroup_position_in_grid.y;
 if(seg>=uint(SEGS))return;
-float x[4];
-for(uint e=0;e<4u;++e) {
-    uint col=seg*128u+lane*4u+e;
-    float sum=0.0f;
-    for(uint tap=0;tap<4u;++tap) {
-        uint r=token+tap;
-        float j=r<3u?hist[r*WIDTH+col]:float(bfloat16_t(float(prod[(size_t)(r-3u)*LD+col])));
-        sum=sum+j*weights[col*4u+tap];
+const uint base_col=seg*128u+lane*4u;
+const float4 w0=*(const device float4*)(weights+(base_col+0u)*4u);
+const float4 w1=*(const device float4*)(weights+(base_col+1u)*4u);
+const float4 w2=*(const device float4*)(weights+(base_col+2u)*4u);
+const float4 w3=*(const device float4*)(weights+(base_col+3u)*4u);
+float4 sum=float4(0.0f);
+for(uint tap=0;tap<4u;++tap) {
+    uint r=token+tap;
+    float4 j;
+    if(r<3u) {
+        j=*(const device float4*)(hist+r*WIDTH+base_col);
+    } else {
+        const size_t po=(size_t)(r-3u)*LD+base_col;
+        if(IS_BF16) {
+            const ushort4 u=*(const device ushort4*)((const device ushort*)prod+po);
+            j=float4(as_type<float>(uint(u.x)<<16),as_type<float>(uint(u.y)<<16),
+                     as_type<float>(uint(u.z)<<16),as_type<float>(uint(u.w)<<16));
+        } else {
+            const half4 h=*(const device half4*)((const device half*)prod+po);
+            j=float4(float(bfloat16_t(float(h.x))),float(bfloat16_t(float(h.y))),
+                     float(bfloat16_t(float(h.z))),float(bfloat16_t(float(h.w))));
+        }
     }
-    float rounded=float(bfloat16_t(sum));
+    sum=sum+j*float4(w0[tap],w1[tap],w2[tap],w3[tap]);
+}
+float4 x;
+for(uint e=0;e<4u;++e) {
+    float rounded=float(bfloat16_t(sum[e]));
     float gate=1.0f/(1.0f+exp(-rounded));
     x[e]=float(bfloat16_t(rounded*gate));
 }
 if(seg<2u*uint(KH)) {
-    float ss=0.0f;
-    for(uint e=0;e<4u;++e)ss+=x[e]*x[e];
-    ss=simd_sum(ss);
-    float factor=rsqrt(ss+1e-6f)*(seg<uint(KH)?qscale:1.0f);
-    for(uint e=0;e<4u;++e)x[e]=x[e]*factor;
+    float ss=simd_sum(dot(x,x));
+    x=x*(rsqrt(ss+1e-6f)*(seg<uint(KH)?qscale:1.0f));
 }
 constexpr uint QW=uint(KH)*128u,VW=uint(WIDTH)-2u*QW;
-for(uint e=0;e<4u;++e) {
-    uint c=seg*128u+lane*4u+e;
-    if(c<QW)q[token*QW+c]=x[e];
-    else if(c<2u*QW)k[token*QW+c-QW]=x[e];
-    else v[token*VW+c-2u*QW]=x[e];
-}
+if(base_col<QW) *(device float4*)(q+token*QW+base_col)=x;
+else if(base_col<2u*QW) *(device float4*)(k+token*QW+base_col-QW)=x;
+else *(device float4*)(v+token*VW+base_col-2u*QW)=x;
 )METAL");
     auto out=kernel({mx::contiguous(history),mx::contiguous(product),mx::contiguous(weights),mx::array(qscale)},
         {{m,kh*128},{m,kh*128},{m,width-2*kh*128}},{mx::float32,mx::float32,mx::float32},
-        {((segs+3)/4)*128,m,1},{128,1,1},{{"WIDTH",width},{"SEGS",segs},{"KH",kh},{"LD",ld}},
+        {((segs+3)/4)*128,m,1},{128,1,1},{{"WIDTH",width},{"SEGS",segs},{"KH",kh},{"LD",ld},{"IS_BF16",int(is_bf16)}},
         std::nullopt,false,mx::Device(mx::Device::gpu));
     return {out[0],out[1],out[2]};
 }
 // gdn_post_fused with z read in place from a prefill pack's FP16 product (columns offset .. offset + heads x 128, row
 // stride LD) and rounded as round_product: bitwise equal to gdn_post_fused(y, reshape(round(product slice)))
-mx::array gdn_post_pack(const mx::array& y,const mx::array& product,int offset,const mx::array& weight,float eps) {
-    if(y.ndim()!=4 || y.shape(3)!=128 || y.dtype()!=mx::float32 || product.ndim()!=2 || product.dtype()!=mx::float16 ||
+mx::array gdn_post_pack(const mx::array& y,const mx::array& product,int offset,const mx::array& weight,float eps,bool sigmoid_gate,bool out_bf16) {
+    const bool is_bf16=product.dtype()==mx::bfloat16;
+    if(y.ndim()!=4 || y.shape(3)!=128 || y.dtype()!=mx::float32 || product.ndim()!=2 || (product.dtype()!=mx::float16 && !is_bf16) ||
        product.shape(0)!=y.shape(1) || offset+y.shape(2)*128>product.shape(1) || weight.shape()!=mx::Shape{128} ||
        weight.dtype()!=mx::float32)
         throw std::invalid_argument("invalid packed GDN output dimensions");
@@ -190,23 +204,38 @@ mx::array gdn_post_pack(const mx::array& y,const mx::array& product,int offset,c
 uint lane=thread_index_in_simdgroup;
 uint row=threadgroup_position_in_grid.x*4u+simdgroup_index_in_threadgroup;
 if(row>=uint(ROWS))return;
-float a[4];float ss=0.0f;
-for(uint e=0;e<4u;++e) {a[e]=float(bfloat16_t(y[row*128u+lane*4u+e]));ss+=a[e]*a[e];}
-ss=simd_sum(ss);
-float inv=rsqrt(ss/128.0f+eps);
-const size_t zrow=(size_t)(row/uint(HEADS))*LD+OFFSET+(row%uint(HEADS))*128u;
-for(uint e=0;e<4u;++e) {
-    uint i=row*128u+lane*4u+e;
-    float g=float(bfloat16_t(float(prod[zrow+lane*4u+e])));
-    out[i]=float(bfloat16_t((a[e]*inv*w[lane*4u+e])*(g*(1.0f/(1.0f+exp(-g))))));
+const float4 a_raw=((const device float4*)y)[row*32u+lane];
+const float4 a=float4(float(bfloat16_t(a_raw.x)),float(bfloat16_t(a_raw.y)),
+                      float(bfloat16_t(a_raw.z)),float(bfloat16_t(a_raw.w)));
+float inv=rsqrt(simd_sum(dot(a,a))/128.0f+eps);
+const float4 wv=((const device float4*)w)[lane];
+const size_t zrow=(size_t)(row/uint(HEADS))*LD+OFFSET+(row%uint(HEADS))*128u+lane*4u;
+float4 g;
+if(IS_BF16) {
+    const ushort4 u=*(const device ushort4*)((const device ushort*)prod+zrow);
+    g=float4(as_type<float>(uint(u.x)<<16),as_type<float>(uint(u.y)<<16),
+             as_type<float>(uint(u.z)<<16),as_type<float>(uint(u.w)<<16));
+} else {
+    const half4 h=*(const device half4*)((const device half*)prod+zrow);
+    g=float4(float(bfloat16_t(float(h.x))),float(bfloat16_t(float(h.y))),
+             float(bfloat16_t(float(h.z))),float(bfloat16_t(float(h.w))));
+}
+const float4 gate=1.0f/(1.0f+exp(-g));
+const float4 res=(a*inv*wv)*(SIG_GATE?gate:(g*gate));
+if(OUT_BF16) {
+    for(uint e=0;e<4u;++e)((device bfloat16_t*)out)[row*128u+lane*4u+e]=bfloat16_t(res[e]);
+} else {
+    for(uint e=0;e<4u;++e)((device float*)out)[row*128u+lane*4u+e]=float(bfloat16_t(res[e]));
 }
 )METAL");
-    return kernel({mx::contiguous(y),mx::contiguous(product),mx::contiguous(weight),mx::array(eps)},{y.shape()},{mx::float32},
-        {((rows+3)/4)*128,1,1},{128,1,1},{{"ROWS",rows},{"HEADS",y.shape(2)},{"LD",product.shape(1)},{"OFFSET",offset}},
+    return kernel({mx::contiguous(y),mx::contiguous(product),mx::contiguous(weight),mx::array(eps)},{y.shape()},
+        {out_bf16?mx::bfloat16:mx::float32},{((rows+3)/4)*128,1,1},{128,1,1},
+        {{"ROWS",rows},{"HEADS",y.shape(2)},{"LD",product.shape(1)},{"OFFSET",offset},
+         {"SIG_GATE",int(sigmoid_gate)},{"IS_BF16",int(is_bf16)},{"OUT_BF16",int(out_bf16)}},
         std::nullopt,false,mx::Device(mx::Device::gpu))[0];
 }
-// bf16(y) -> rms_norm(weight, eps) -> * silu(z) -> bf16, one simdgroup per (token, value head)
-mx::array gdn_post_fused(const mx::array& y,const mx::array& z,const mx::array& weight,float eps) {
+// bf16(y) -> rms_norm(weight, eps) -> * (SIG_GATE ? sigmoid(z) : silu(z)) -> bf16, one simdgroup per (token, value head)
+mx::array gdn_post_fused(const mx::array& y,const mx::array& z,const mx::array& weight,float eps,bool sigmoid_gate) {
     if(y.ndim()!=4 || y.shape(3)!=128 || z.shape()!=y.shape() || weight.shape()!=mx::Shape{128} ||
        y.dtype()!=mx::float32 || z.dtype()!=mx::float32 || weight.dtype()!=mx::float32)
         throw std::invalid_argument("invalid fused GDN output dimensions");
@@ -222,11 +251,12 @@ float inv=rsqrt(ss/128.0f+eps);
 for(uint e=0;e<4u;++e) {
     uint i=row*128u+lane*4u+e;
     float g=z[i];
-    out[i]=float(bfloat16_t((a[e]*inv*w[lane*4u+e])*(g*(1.0f/(1.0f+exp(-g))))));
+    float gate=1.0f/(1.0f+exp(-g));
+    out[i]=float(bfloat16_t((a[e]*inv*w[lane*4u+e])*(SIG_GATE?gate:(g*gate))));
 }
 )METAL");
     return kernel({mx::contiguous(y),mx::contiguous(z),mx::contiguous(weight),mx::array(eps)},{y.shape()},{mx::float32},
-        {((rows+3)/4)*128,1,1},{128,1,1},{{"ROWS",rows}},std::nullopt,false,mx::Device(mx::Device::gpu))[0];
+        {((rows+3)/4)*128,1,1},{128,1,1},{{"ROWS",rows},{"SIG_GATE",int(sigmoid_gate)}},std::nullopt,false,mx::Device(mx::Device::gpu))[0];
 }
 
 mx::array gdn_normalize(const mx::array& input,float scale,bool compiled) {
@@ -384,16 +414,16 @@ for(uint t=0;t<M;++t) {
 // 8-lane shuffles, and the gated norm over the 128 rows of each token runs after one barrier. Same per-token arithmetic for m = 1 and m = 16 (verify == AR).
 GdnStep gdn_step_fused(const mx::array& joined,const mx::array& weights,const mx::array& alpha,const mx::array& beta,
     const mx::array& bias,const mx::array& rate,const mx::array& z,const mx::array& norm_weight,float eps,float query_scale,
-    const std::optional<mx::array>& state,int kh,int vh) {
+    const std::optional<mx::array>& state,int kh,int vh,bool sigmoid_gate) {
     if(joined.ndim()!=2 || joined.shape(0)<4)throw std::invalid_argument("invalid fused GDN step dimensions");
     const int n=joined.shape(0),width=joined.shape(1);
     return gdn_step_fused(mx::slice(joined,{0,0},{3,width}),mx::slice(joined,{3,0},{n,width}),weights,alpha,beta,bias,rate,z,
-                          norm_weight,eps,query_scale,state,kh,vh);
+                          norm_weight,eps,query_scale,state,kh,vh,0,0,0,nullptr,0,sigmoid_gate);
 }
 GdnStep gdn_step_fused(const mx::array& prev,const mx::array& rows,const mx::array& weights,const mx::array& input,
     const mx::array& ab,const mx::array& bias,const mx::array& rate,const mx::array& z,const mx::array& norm_weight,
     float eps,float query_scale,const std::optional<mx::array>& state,int kh,int vh,int row_stride,int z_stride,int z_offset,
-    const mx::array* parents,int threads) {
+    const mx::array* parents,int threads,bool sigmoid_gate) {
     const int m=rows.ndim()==2?rows.shape(0):0,width=2*kh*128+vh*128;
     if(threads!=0 && (threads<32 || threads>1024 || (threads&(threads-1))))
         throw std::invalid_argument("fused GDN step threads: a power of two in 32 .. 1024");
@@ -608,7 +638,8 @@ if(M>16)threadgroup_barrier(mem_flags::mem_device);
         for(uint e=0;e<4u;++e) {
             const uint r=lane*4u+e,i=(g*uint(VH)+head)*128u+r;
             const float zz=z[g*uint(ZS)+uint(ZOFF)+head*128u+r];
-            out[i]=half(float(bfloat16_t((a[e]*inv*w[r])*(zz*(1.0f/(1.0f+exp(-zz)))))));  // BF16 value as the FP16 ssm_out input
+            const float gate=1.0f/(1.0f+exp(-zz));
+            out[i]=half(float(bfloat16_t((a[e]*inv*w[r])*(SIG_GATE?gate:(zz*gate)))));  // BF16 value as the FP16 ssm_out input
         }
     }
 }
@@ -625,12 +656,13 @@ if(M>16)threadgroup_barrier(mem_flags::mem_device);
         throw std::invalid_argument("invalid fused GDN step alpha / beta projection");
     // the largest threadgroup this specialization runs at on this GPU (#55): once, on zero inputs of the same shapes
     const auto spec=std::to_string(m)+","+std::to_string(kh)+","+std::to_string(vh)+","+std::to_string(int(abf))+","+std::to_string(hid)+","+
-        std::to_string(rs)+","+std::to_string(zs)+","+std::to_string(z_offset)+","+std::to_string(int(parents!=nullptr));
+        std::to_string(rs)+","+std::to_string(zs)+","+std::to_string(z_offset)+","+std::to_string(int(parents!=nullptr))+","+
+        std::to_string(int(sigmoid_gate));
     const int tg=threads>0?threads:fit_threadgroup("fused GDN step",spec,{1024,512,256,128,64,32},[&](int t) {
         const auto zero=[](const mx::array& a) {return mx::zeros(a.shape(),a.dtype());};
         const auto chain=mx::subtract(mx::arange(m,mx::int32),mx::array(1,mx::int32));
         auto r=gdn_step_fused(zero(prev),zero(rows),zero(weights),zero(input),zero(ab),zero(bias),zero(rate),zero(z),zero(norm_weight),
-                              eps,query_scale,std::nullopt,kh,vh,row_stride,z_stride,z_offset,parents?&chain:nullptr,t);
+                              eps,query_scale,std::nullopt,kh,vh,row_stride,z_stride,z_offset,parents?&chain:nullptr,t,sigmoid_gate);
         mx::eval({r.out,r.state,r.deltas,r.keys,r.decay,r.history});
     });
     if(tg==0)throw std::runtime_error("fused GDN step: this GPU runs none of its threadgroup sizes");
@@ -641,7 +673,7 @@ if(M>16)threadgroup_barrier(mem_flags::mem_device);
         {{m,vh*128},{1,vh,128,128},{m,vh,128},{1,m,kh,128},{1,m,vh},{3,width},{vh,m>16?m:1,128},{vh,m>16?m:1,128}},
         {mx::float16,mx::float32,mx::float32,mx::float32,mx::float32,mx::float32,mx::float32,mx::float32},
         {tg,vh,1},{tg,1,1},{{"M",m},{"KH",kh},{"VH",vh},{"WIDTH",width},{"ABF",int(abf)},{"HID",hid},{"RS",rs},{"ZS",zs},{"ZOFF",z_offset},
-         {"TREE",int(parents!=nullptr)},{"TG",tg}},
+         {"TREE",int(parents!=nullptr)},{"SIG_GATE",int(sigmoid_gate)},{"TG",tg}},
         std::nullopt,false,mx::Device(mx::Device::gpu));
     return {result[0],result[1],result[2],result[3],result[4],result[5]};
 }

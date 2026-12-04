@@ -55,7 +55,7 @@ void hc_combine_norm_rs_h(const __nv_bfloat16 * residual, const float * block_ou
 void wide_unpack(const __nv_bfloat16 * rows, float * out, int64_t count, cudaStream_t);
 void wide_pack(const float * rows, __nv_bfloat16 * out, int64_t count, cudaStream_t);
 void hc_mix_rs(const float * residual, const float * rs, const float * gamma, const float * gate_logits, float * mixed,
-               int hidden, int streams, int tokens, cudaStream_t);
+               int hidden, int streams, int tokens, cudaStream_t, __half * mixed_h = nullptr);
 void hc_mix_rs_h(const float * residual, const float * rs, const float * gamma, const __half * gate_logits, float * mixed,
                  int hidden, int streams, int tokens, cudaStream_t, __half * mixed_h = nullptr, __nv_bfloat16 * mixed_bf16 = nullptr);  // FP16 gate logits; mixed_h: + FP16 image
 void hc_mix_rs_h(const __nv_bfloat16 * residual, const float * rs, const float * gamma, const __half * gate_logits, float * mixed,
@@ -137,10 +137,16 @@ void fn_set_rope_positions(bool on);
 bool fn_attention_prep(const float * qg, const float * k, const float * v, const float * q_weight, const float * k_weight, float * q,
                        __nv_bfloat16 * k_cache, __nv_bfloat16 * v_cache, int heads, int kvheads, int dim, int tokens, int position,
                        int rotary, float theta, float epsilon, cudaStream_t);
+bool fn_attention_prep_dpos(const float * qg, const float * k, const float * v, const float * q_weight, const float * k_weight, float * q,
+                            __nv_bfloat16 * k_cache_base, __nv_bfloat16 * v_cache_base, int heads, int kvheads, int dim, int tokens,
+                            const int * d_pos, int max_pos, int rotary, float theta, float epsilon, cudaStream_t);
 // Correctness path below the indexer's budget; refuses longer contexts instead of omitting QSA.
 void fn_dense_attention(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                         float * out, int heads, int kvheads, int dim, int tokens, int position, cudaStream_t,
                         float * workspace = nullptr);
+void fn_dense_attention_dpos(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
+                             float * out, int heads, int kvheads, int dim, int tokens, const int * d_pos, int max_pos,
+                             cudaStream_t, float * workspace = nullptr);
 // floats of split workspace fn_dense_attention uses (0: none); a caller's workspace keeps the call free of allocations
 // (capturable: a cudaMallocAsync in a CUDA graph becomes graph-owned memory mapped at every launch)
 size_t fn_dense_attention_workspace(int heads, int dim, int tokens, int position);
@@ -173,12 +179,13 @@ bool fn_gemv_bf16x_tokens(const __nv_bfloat16 * w, const __nv_bfloat16 * xb, flo
 // warp per row with up to 8 tokens per weight read, F32 sums; capturable in a CUDA graph (the cuBLAS SGEMM on the legacy stream is not)
 void fn_gemv_f32_tokens(const float * w, const float * x, float * y, int rows, int cols, int tokens, cudaStream_t);
 // the same with output row t at y + t * ldy (the router writes straight into its [n][experts + 1] logits)
-void fn_gemv_f32_tokens_ld(const float * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t);
+void fn_gemv_f32_tokens_ld(const float * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t,
+                           const float * w_extra = nullptr);
 // Prefill chunks on the block-per-row layout (rows <= 16, or rows <= 1024 with cols >= 1024): sums bit-identical to
 // fn_gemv_bf16_tokens, x read once per 8 rows; output row t at y + t * ldy.
 void fn_gemv_bf16_chunk(const __nv_bfloat16 * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t);
 void fn_round_bf16(const float * x, __nv_bfloat16 * xb, int64_t n, cudaStream_t);
-void fn_softmax_peak(const float * x, int n, float * out, cudaStream_t);
+void fn_softmax_peak(const float * x, int n, float * out, cudaStream_t, uint32_t * out_id = nullptr);
 void fn_gemv_bf16_chunk_bx(const __nv_bfloat16 * w, const __nv_bfloat16 * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t);
 // fn_gemv_bf16_tokens on its block-per-row path with output row t at y + t * ldy (same sums, bit-identical).
 void fn_gemv_bf16_tokens_ld(const __nv_bfloat16 * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t, int rows_per_block = 0);
@@ -252,6 +259,10 @@ public:
     QsaRawKeyCache & operator=(const QsaRawKeyCache &) = delete;
     void append(const float * keys, int tokens, cudaStream_t stream);
     void normalize_new(const float * weight, int rotary, float theta, float epsilon, cudaStream_t stream);
+    void reserve_dpos(int max_tokens, cudaStream_t stream);
+    void append_norm_dpos(const float * keys, int tokens, const float * weight, int rotary, float theta, float epsilon,
+                          const int * d_pos, int max_pos, cudaStream_t stream);
+    void advance_dpos(int tokens) { size_ += tokens; normalized_blocks_ = size_ / ratio_; }
     void truncate(int cells);
     int size() const { return size_; }
     int complete_blocks() const { return size_ / ratio_; }
@@ -360,6 +371,9 @@ public:
     QsaIndexer(const QsaIndexer &) = delete;
     QsaIndexer & operator=(const QsaIndexer &) = delete;
     void append(const float * raw_keys, int tokens, const float * key_norm, cudaStream_t stream);
+    void reserve_dpos(int max_tokens, cudaStream_t stream) { keys_.reserve_dpos(max_tokens, stream); }
+    void append_dpos(const float * raw_keys, int tokens, const float * key_norm, const int * d_pos, int max_pos, cudaStream_t stream);
+    void advance_dpos(int tokens) { keys_.advance_dpos(tokens); }
     // append for several indexers of one layer (the same shape), raw key rows [off, off + tokens) each
     static void append_multi(const std::vector<QsaIndexer *> & indexers, const float * raw_keys, const std::vector<int> & off,
                              const std::vector<int> & tokens, const float * key_norm, cudaStream_t stream);
@@ -371,6 +385,8 @@ public:
     // Queries at first_position .. first_position + tokens - 1 in one pass; rows of the result are strided by its width.
     QsaDeviceSelection select_batch(const float * raw_queries, const float * query_norm, int first_position,
                                     int tokens, QsaBatchScratch & scratch, cudaStream_t stream);
+    QsaDeviceSelection select_batch_dpos(const float * raw_queries, const float * query_norm, const int * d_pos,
+                                         int max_pos, int tokens, QsaBatchScratch & scratch, cudaStream_t stream);
     int size() const { return keys_.size(); }
 
 private:

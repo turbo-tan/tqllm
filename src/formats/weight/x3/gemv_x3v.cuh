@@ -9,6 +9,7 @@
 //
 // CFG 0 ("narrow", 512 threads, 2 n-tiles/warp, 16 k-splits) wins at attention sizes; CFG 1
 // ("wide", 256 threads, 4 n-tiles/warp, 8 k-splits) wins at large-n FFN sizes.
+#include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
 #include "had128.cuh"
 #include "x3_layout.hpp"
 #include "ptx.cuh"
@@ -25,12 +26,7 @@ __device__ __forceinline__ void x3v_mma_ab_h(const FragB& a01, const FragB& a23,
     const uint32_t* a1 = reinterpret_cast<const uint32_t*>(&a23);
     const uint32_t* bb = reinterpret_cast<const uint32_t*>(&b);
     uint32_t* cc = reinterpret_cast<uint32_t*>(&c);
-    asm(
-        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-        : "+r"(cc[0]), "+r"(cc[1])
-        : "r"(a0[0]), "r"(a0[1]), "r"(a1[0]), "r"(a1[1]), "r"(bb[0]), "r"(bb[1])
-    );
+    tqllm_dev::mma_f16acc_k16r(cc[0], cc[1], a0[0], a0[1], a1[0], a1[1], bb[0], bb[1]);
 }
 
 // A: (size_m, size_k) half (or f32 when a_f32), B: trellis, C: (size_m, size_n) half or f32.

@@ -9,6 +9,7 @@
 //   TQLLM_MATVEC_RULE="<bits>:<legacy|split16>[:<pf>]"  (several separated by ','), e.g. "3:split16:2,4:legacy"
 //   TQLLM_DEBUG=matvec  print each distinct pick once (bits, cc, rows x k, columns -> kernel / pf, rule)
 #include "debug.hpp"
+#include "device_caps.hpp"
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -56,16 +57,7 @@ inline constexpr Rule RULES[] = {
 };
 constexpr int MAX_BITS = 32;
 
-inline int device_cc() {
-    static const int cc = [] {
-        int dev = 0, ma = 0, mi = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev);
-        return ma * 10 + mi;
-    }();
-    return cc;
-}
+inline int device_cc() { return tqllm::device_caps().cc; }
 
 struct Override {
     bool set = false;

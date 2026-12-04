@@ -1,0 +1,258 @@
+// Volta grouped MoE expert kernels (volta_expert.hpp) and the dense IQ matvec (volta_gemv.hpp, IQ formats) against a CPU
+// reference: the host GGUF dequant of the same blocks times the FP16 activations, FP64 sums. Through the formats' own
+// loaders and entry points (on Volta the routed path is the Volta kernel): per-assignment matvec, the paired gate / up
+// launch, the dedup maps (verify block) and the prefill GEMM, Qwen3.6-35B-A3B and Flash-Next expert formats. On Volta the
+// dedup, paired and GEMM outputs must equal the per-assignment matvec bit for bit. On sm_80+ the routed results are the
+// sm_80 kernels'; built with TQLLM_VOLTA_BODIES the Volta kernels also run there and are compared with them.
+#include "device_caps.hpp"
+#include "formats/weight/dequant.hpp"
+#include "formats/weight/quant_kernels.cuh"
+#include "formats/weight/volta_expert.hpp"
+#include "formats/weight/volta_gemv.hpp"
+#include "formats/weight/weight_format.hpp"
+#include "moe_kernels.cuh"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+std::mt19937 rng(4242);
+int failures = 0;
+std::vector<void *> allocs;
+void * dmalloc(size_t n) { void * p = nullptr; cudaMalloc(&p, n); allocs.push_back(p); return p; }
+const void * upload(const void * h, size_t n) { void * p = dmalloc(n); cudaMemcpy(p, h, n, cudaMemcpyHostToDevice); return p; }
+template <class T> T * dev(const std::vector<T> & v) { return static_cast<T *>(const_cast<void *>(upload(v.data(), v.size() * sizeof(T)))); }
+uint16_t hbits(float f) { const __half h = __float2half(f); uint16_t b; std::memcpy(&b, &h, 2); return b; }
+std::vector<float> down_bf(const __nv_bfloat16 * d, size_t n) {
+    std::vector<__nv_bfloat16> h(n);
+    cudaMemcpy(h.data(), d, n * 2, cudaMemcpyDeviceToHost);
+    std::vector<float> f(n);
+    for (size_t i = 0; i < n; ++i) f[i] = __bfloat162float(h[i]);
+    return f;
+}
+
+struct Fmt { uint32_t type; const char * name; int bytes, bw, d_off; };
+// block bytes, weights per block, offset of the FP16 d that must be finite
+const Fmt kFmts[] = {{12, "Q4_K", 144, 256, 0}, {13, "Q5_K", 176, 256, 0}, {14, "Q6_K", 210, 256, 208}, {8, "Q8_0", 34, 32, 0},
+                     {23, "IQ4_XS", 136, 256, 0}, {20, "IQ4_NL", 18, 32, 0}, {18, "IQ3_XXS", 98, 256, 0},
+                     {21, "IQ3_S", 110, 256, 0}, {22, "IQ2_S", 82, 256, 0},
+                     {334, "FNT4/512", 130, 512, 0}, {335, "FNT5/512", 162, 512, 0},
+                     {336, "FNT6/512", 194, 512, 0}, {337, "FNT7/512", 226, 512, 0},
+                     {331, "FNT5/640", 202, 640, 0}, {339, "FNT5X/640", 202, 640, 0},
+                     {306, "TQT-experts", 66, 128, 0}};
+
+std::vector<char> raw_blocks(const Fmt & f, int64_t nblk) {
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_real_distribution<float> sc(0.002f, 0.02f);
+    std::vector<char> r(size_t(nblk) * f.bytes);
+    for (auto & b : r) b = char(byte(rng));
+    for (int64_t b = 0; b < nblk; ++b) {
+        char * p = r.data() + b * f.bytes;
+        auto set = [&](int off, float v) { const uint16_t h = hbits(v); std::memcpy(p + off, &h, 2); };
+        set(f.d_off, f.type == 14 ? sc(rng) / 8 : f.type == 8 || f.type == 20 ? sc(rng) / 8 : sc(rng) / 4);
+        if (f.type == 12 || f.type == 13) set(2, sc(rng));
+        if (f.type == 14)
+            for (int j = 192; j < 208; ++j) p[j] = char(1 + byte(rng) % 32);
+    }
+    return r;
+}
+
+double rel_rms(const std::vector<float> & got, const std::vector<double> & want) {
+    double se = 0, sr = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (!std::isfinite(got[i])) return 1e9;
+        se += (got[i] - want[i]) * (got[i] - want[i]), sr += want[i] * want[i];
+    }
+    return std::sqrt(se / std::max(sr, 1e-30));
+}
+void check(bool ok, const std::string & what, double v) {
+    std::printf("%-62s %10.3g  %s\n", what.c_str(), v, ok ? "OK" : "FAIL");
+    if (!ok) ++failures;
+}
+
+void test_format(const Fmt & f) {
+    const int E = 6, rows = 48, k = f.bw == 640 ? 640 : 512, n = 7, topk = 3, A = n * topk;
+    const int bpr = k / f.bw;
+    const tqllm::WeightFormat * wf = tqllm::expert_weight_format(f.type);
+    const auto rawg = raw_blocks(f, int64_t(E) * rows * bpr), rawu = raw_blocks(f, int64_t(E) * rows * bpr);
+    auto up = [](const void * h, size_t s) { return upload(h, s); };
+    const tqllm::Mat g = wf->load(rawg, E * rows, k, up, nullptr), u = wf->load(rawu, E * rows, k, up, nullptr);
+    const tqllm::WeightFormat * rf = g.fmt;  // the loader's runtime format (K4, K5, Iq4n, ...)
+    const int u4h = rf->u4h_id();
+    if (!tqllm::has_mma_m16n8() && u4h >= 0 && !tqllm_cuda::volta::ex_supported(u4h)) {
+        std::printf("%s: no Volta expert kernel (u4h %d)\n", f.name, u4h);
+        ++failures;
+        return;
+    }
+    std::vector<float> Wg(size_t(E) * rows * k), Wu(Wg.size());
+    tqllm::dequantize_host(f.type, rawg.data(), Wg.data(), int64_t(Wg.size()));
+    tqllm::dequantize_host(f.type, rawu.data(), Wu.data(), int64_t(Wu.size()));
+    if (f.type == 306) {  // TQT dequantize_host is in Tq4Rot128; TqtExperts runs in Basis::Plain
+        static const uint32_t kS1[4] = {0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u};
+        auto unrot = [&](float * v) {
+            for (int h = 1; h < 128; h *= 2)
+                for (int i = 0; i < 128; ++i)
+                    if (!(i & h)) { const float a = v[i], c = v[i + h]; v[i] = a + c; v[i + h] = a - c; }
+            for (int i = 0; i < 128; ++i)
+                v[i] = v[i] * 0.08838834764831845f * ((kS1[i >> 5] >> (i & 31)) & 1u ? -1.f : 1.f);
+        };
+        for (size_t off = 0; off < Wg.size(); off += 128) unrot(Wg.data() + off), unrot(Wu.data() + off);
+    }
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<__half> x(size_t(A) * k);
+    for (auto & v : x) v = __float2half(nd(rng));
+    std::vector<int> ids(A);
+    for (int t = 0; t < n; ++t)
+        for (int s = 0; s < topk; ++s) ids[size_t(t) * topk + s] = (t * 2 + s * (t % 3 + 1)) % E;
+    const __half * dx = dev(x);
+    const int * di = dev(ids);
+    auto * y1 = static_cast<__nv_bfloat16 *>(dmalloc(size_t(A) * rows * 2)), * y2 = static_cast<__nv_bfloat16 *>(dmalloc(size_t(A) * rows * 2));
+    auto * yg = static_cast<__nv_bfloat16 *>(dmalloc(size_t(A) * rows * 2)), * yu = static_cast<__nv_bfloat16 *>(dmalloc(size_t(A) * rows * 2));
+    auto ref = [&](const std::vector<float> & W, bool per_expert) {
+        std::vector<double> r(size_t(A) * rows);
+        for (int a = 0; a < A; ++a) {
+            const __half * xc = x.data() + size_t(per_expert ? a : a / topk) * k;
+            for (int row = 0; row < rows; ++row) {
+                const float * w = W.data() + (size_t(ids[a]) * rows + row) * k;
+                double s = 0;
+                for (int e = 0; e < k; ++e) s += double(w[e]) * __half2float(xc[e]);
+                r[size_t(a) * rows + row] = s;
+            }
+        }
+        return r;
+    };
+    const auto rg = ref(Wg, false), rgp = ref(Wg, true), ru = ref(Wu, false);
+    const double tol = 6e-3;  // FP16 weights, BF16 output
+    const std::string nm = std::string(f.name) + " (u4h " + std::to_string(u4h) + ")";
+    cudaStream_t s = nullptr;
+
+    rf->expert_matvec(g, dx, y1, rows, di, n, topk, false, s);
+    const auto m1 = down_bf(y1, size_t(A) * rows);
+    check(rel_rms(m1, rg) < tol, nm + " expert matvec vs CPU (rel RMS)", rel_rms(m1, rg));
+    rf->expert_matvec(g, dx, y2, rows, di, n, topk, true, s);
+    const auto m2 = down_bf(y2, size_t(A) * rows);
+    check(rel_rms(m2, rgp) < tol, nm + " expert matvec, input per assignment", rel_rms(m2, rgp));
+
+    if (u4h >= 0 || rf->has_expert_dedup()) {
+        rf->expert_matvec2(g, u, dx, yg, yu, rows, di, n, topk, s);
+        const auto pg = down_bf(yg, size_t(A) * rows), pu = down_bf(yu, size_t(A) * rows);
+        check(rel_rms(pu, ru) < tol, nm + " paired gate / up (up) vs CPU", rel_rms(pu, ru));
+        if (!tqllm::has_mma_m16n8()) check(pg == m1, nm + " paired gate == matvec, bits", 0);
+
+        // dedup maps: one group per distinct expert, its assignments as columns (<= kDedupCols), the input token per column
+        std::vector<int> dm;
+        std::map<int, std::vector<int>> by;
+        for (int a = 0; a < A; ++a) by[ids[a]].push_back(a);
+        int ng = 0;
+        for (auto & [e, as] : by)
+            for (size_t c0 = 0; c0 < as.size(); c0 += tqllm_cuda::kDedupCols) {
+                std::vector<int> grp(tqllm_cuda::kDedupStride, 0);
+                const int nc = int(std::min<size_t>(tqllm_cuda::kDedupCols, as.size() - c0));
+                grp[0] = e, grp[1] = nc;
+                for (int c = 0; c < nc; ++c) grp[2 + c] = as[c0 + c] / topk, grp[2 + tqllm_cuda::kDedupCols + c] = as[c0 + c];
+                dm.insert(dm.end(), grp.begin(), grp.end());
+                ++ng;
+            }
+        const int * dd = dev(dm);
+        cudaMemset(yg, 0, size_t(A) * rows * 2), cudaMemset(yu, 0, size_t(A) * rows * 2);
+        rf->expert_matvec_dedup2(g, u, dx, yg, yu, rows, dd, ng, s);
+        const auto dg = down_bf(yg, size_t(A) * rows);
+        check(rel_rms(dg, rg) < tol, nm + " dedup gate / up (" + std::to_string(ng) + " groups) vs CPU", rel_rms(dg, rg));
+        if (!tqllm::has_mma_m16n8()) check(dg == m1, nm + " dedup == matvec, bits", 0);
+    }
+
+    // prefill GEMM: 70 tokens x topk over the experts
+    const int np = 70, Ap = np * topk;
+    std::vector<int> pid(Ap);
+    for (int a = 0; a < Ap; ++a) pid[size_t(a)] = int((a * 7 + a / topk) % E);
+    std::vector<__half> xp(size_t(np) * k);
+    for (auto & v : xp) v = __float2half(nd(rng));
+    const int * dpid = dev(pid);
+    const __half * dxp = dev(xp);
+    int * counts = static_cast<int *>(dmalloc(E * 4)), * groups = static_cast<int *>(dmalloc(size_t(E) * np * 4));
+    tqllm_cuda::moe_group(dpid, counts, groups, E, np, topk, s);
+    auto * yp = static_cast<__nv_bfloat16 *>(dmalloc(size_t(Ap) * rows * 2)), * ym = static_cast<__nv_bfloat16 *>(dmalloc(size_t(Ap) * rows * 2));
+    if (rf->expert_gemm(g, dxp, yp, rows, counts, groups, np, E, topk, false, s)) {
+        const auto pgm = down_bf(yp, size_t(Ap) * rows);
+        std::vector<double> want(size_t(Ap) * rows);
+        for (int a = 0; a < Ap; ++a)
+            for (int row = 0; row < rows; ++row) {
+                const float * w = Wg.data() + (size_t(pid[a]) * rows + row) * k;
+                double sacc = 0;
+                for (int e = 0; e < k; ++e) sacc += double(w[e]) * __half2float(xp[size_t(a / topk) * k + e]);
+                want[size_t(a) * rows + row] = sacc;
+            }
+        check(rel_rms(pgm, want) < tol, nm + " expert GEMM (70 tokens) vs CPU", rel_rms(pgm, want));
+        if (!tqllm::has_mma_m16n8()) {
+            rf->expert_matvec(g, dxp, ym, rows, dpid, np, topk, false, s);
+            const auto pm = down_bf(ym, size_t(Ap) * rows);
+            if (rf->u4h_id() >= 0) {
+                check(pgm == pm, nm + " GEMM == matvec, bits", 0);
+            } else {
+                std::vector<double> mv_d(pm.size());
+                for (size_t i = 0; i < pm.size(); ++i) mv_d[i] = __bfloat162float(pm[i]);
+                check(rel_rms(pgm, mv_d) < tol, nm + " GEMM vs matvec (rel RMS)", rel_rms(pgm, mv_d));
+            }
+        }
+    } else {
+        check(tqllm::has_mma_m16n8(), nm + " expert GEMM available", 0);
+    }
+
+    // dense matvec of one expert (the format's own entry point; item 2 for the IQ formats)
+    tqllm::Mat one = g;
+    one.rows = rows;
+    auto * yd = static_cast<__nv_bfloat16 *>(dmalloc(size_t(3) * rows * 2));
+    rf->matvec(one, dx, yd, 3, s);
+    std::vector<double> wd(size_t(3) * rows);
+    for (int c = 0; c < 3; ++c)
+        for (int row = 0; row < rows; ++row) {
+            double sacc = 0;
+            for (int e = 0; e < k; ++e) sacc += double(Wg[size_t(row) * k + e]) * __half2float(x[size_t(c) * k + e]);
+            wd[size_t(c) * rows + row] = sacc;
+        }
+    const auto md = down_bf(yd, size_t(3) * rows);
+    check(rel_rms(md, wd) < 2e-2, nm + " dense matvec (3 columns) vs CPU", rel_rms(md, wd));
+
+#ifdef TQLLM_VOLTA_BODIES
+    if (tqllm::has_mma_m16n8() && tqllm_cuda::volta::ex_supported(u4h)) {  // Volta kernels vs the sm_80 ones on this GPU
+        tqllm_cuda::volta::ex_matvec(u4h, static_cast<const uint8_t *>(g.p), g.aux, nullptr, nullptr, dx, y2, nullptr, rows, k, di, A, topk,
+                                     false, false, s);
+        const auto vm = down_bf(y2, size_t(A) * rows);
+        std::vector<double> m1d(m1.begin(), m1.end());
+        check(rel_rms(vm, m1d) < tol, nm + " Volta matvec vs sm_80 matvec", rel_rms(vm, m1d));
+        check(rel_rms(vm, rg) < tol, nm + " Volta matvec vs CPU", rel_rms(vm, rg));
+        tqllm_cuda::volta::ex_gemm(u4h, static_cast<const uint8_t *>(g.p), g.aux, dxp, ym, rows, k, counts, groups, np, E, topk, false, s);
+        const auto vg = down_bf(ym, size_t(Ap) * rows);
+        tqllm_cuda::volta::ex_matvec(u4h, static_cast<const uint8_t *>(g.p), g.aux, nullptr, nullptr, dxp, yp, nullptr, rows, k, dpid, Ap,
+                                     topk, false, false, s);
+        check(vg == down_bf(yp, size_t(Ap) * rows), nm + " Volta GEMM == Volta matvec, bits", 0);
+    }
+#endif
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::printf("%s: CUDA error %s\n", f.name, cudaGetErrorString(cudaGetLastError()));
+        ++failures;
+    }
+}
+}  // namespace
+
+int main() {
+    int dev = 0, major = 0, minor = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    std::printf("sm_%d%d: %s\n", major, minor, tqllm::has_mma_m16n8() ? "routed = sm_80 kernels" : "routed = Volta kernels");
+    for (const auto & f : kFmts) test_format(f);
+    for (void * p : allocs) cudaFree(p);
+    std::printf(failures ? "volta expert: FAILED (%d)\n" : "volta expert: OK\n", failures);
+    return failures ? 1 : 0;
+}

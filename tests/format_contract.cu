@@ -2,12 +2,14 @@
 // against the CPU reference and matvec against a double dot, both passes. A registered format with no CPU reference is a
 // contract gap.
 #include "formats/weight/format_contract.hpp"
+#include "device_caps.hpp"
 #include "gguf.hpp"
 #include <cstdio>
 #include <random>
 #include <vector>
 
 int main() {
+    tqllm::skip_test_without_mma("format_contract");
     std::mt19937 rng(11);
     int tested = 0, fails = 0;
     std::vector<uint32_t> types;

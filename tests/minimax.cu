@@ -1,5 +1,6 @@
 // MiniMax kernels against the same math on the CPU: swigluoai, partial NeoX RoPE, causal GQA attention.
 #include "minimax_kernels.cuh"
+#include "device_caps.hpp"
 #include <cuda_fp8.h>
 #include "common_kernels.cuh"
 #include "moe_common.cuh"
@@ -25,6 +26,7 @@ template <class T> static std::vector<T> host(const T * p, size_t n) {
 static void require(bool ok, const char * what) { if (!ok) throw std::runtime_error(what); }
 
 int main() try {
+    tqllm::skip_test_without_mma("minimax");
     {  // memory guard: the KV it counts is the KV the engine allocates (K + V per KV head, indexer keys; FP16) - the
        // guard counted 2 x 1152 halves per token per layer, twice the 4 x 128 x 2 + 128 the buffers hold (10-24)
         const size_t ctx = 16384, kvh = 4, hd = 128, idim = 128;

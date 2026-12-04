@@ -92,6 +92,10 @@ inline float kq_value(const device uchar* p, uint e, const device uint32_t* grid
 }  // namespace
 
 bool kquant_supported(uint32_t type) {return layout(type).elements > 0;}
+std::pair<int, int> kquant_block_layout(uint32_t type) { auto l = layout(type); return {l.elements, l.bytes}; }
+const char* kquant_metal_header() { return kHeader; }
+const mx::array& kquant_grid_array() { return grid(); }
+const mx::array& kquant_levels_array() { return levels(); }
 
 KQuantWeights load_kquant_blocks(std::span<const uint8_t> blocks, uint32_t type, int rows, int columns) {
     const auto [elements, bytes] = layout(type);

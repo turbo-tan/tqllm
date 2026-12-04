@@ -98,6 +98,12 @@ void Model::verify(const std::vector<uint32_t> & tokens, uint32_t pos, std::vect
 void Model::commit(int accepted) { impl_->e->commit(accepted); }
 void Model::spec_abort(int slot) { impl_->e->spec_abort(slot); }
 const float * Model::verify_logits() const { return impl_->e->verify_logits(); }
+bool Model::first_logits(std::vector<float> & out) const { return impl_->e->first_logits(out); }
+bool Model::set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) {
+    return impl_->e->set_readouts(pos, ids);
+}
+bool Model::readout_logprobs(std::vector<std::vector<double>> & out) { return impl_->e->readout_logprobs(out); }
+bool Model::weight_view(const std::string & name, WeightView & out) const { return impl_->e->weight_view(name, out); }
 void Model::set_full_logits(bool on) { impl_->e->set_full_logits(on); }
 int Model::lora_count() const { return impl_->e->lora_count(); }
 void Model::set_lora(const std::vector<float> & scales) { impl_->e->set_lora(scales); }

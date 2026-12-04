@@ -22,7 +22,8 @@ public:
     // (row-invariance checks: row j must equal the j-th of single-token forwards)
     mlx::core::array forward(std::span<const uint32_t> tokens, bool all_logits = false,
                              std::vector<mlx::core::array>* visit_trace = nullptr,
-                             std::array<double,5>* synchronized_phase_ms = nullptr, bool verify_block = false);
+                             std::array<double,5>* synchronized_phase_ms = nullptr, bool verify_block = false,
+                             bool skip_draft_and_logits = false);
     // One greedy decode step queued on the GPU without waiting: feeds `token` (a [1] array, host value or the
     // result of the previous greedy_step) and returns its argmax token, still being computed. Queue the next
     // step before reading this one (item()) so graph building overlaps the GPU. The step consumes context
@@ -34,6 +35,7 @@ public:
     using DraftPrecision = Inkling2DraftPrecision;
     void enable_draft(const std::string& folder, DraftPrecision precision = {});
     bool drafting() const;
+    int draft_window() const;
     struct Speculation {
         std::vector<uint32_t> tokens;  // the accepted drafts, then the target's own next token (the next anchor)
         int accepted = 0, drafted = 0;

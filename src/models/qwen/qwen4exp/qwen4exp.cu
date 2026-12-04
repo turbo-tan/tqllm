@@ -1,3 +1,4 @@
+#include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
 #include <algorithm>
 #include "qwen4exp_kernels.cuh"
 #include <cuda_bf16.h>
@@ -12,14 +13,11 @@
 #include <mutex>
 #include <tuple>
 #include "gdn_seq_fast.cuh"
+#include "qwen4exp_gemv.cuh"
 
 namespace tqllm_cuda {
 namespace {
-void shape(int hidden, int streams, int tokens) {
-    if (hidden <= 0 || streams <= 0 || tokens <= 0 || int64_t(hidden) * streams > std::numeric_limits<int>::max() ||
-        int64_t(hidden) * streams * tokens > std::numeric_limits<int>::max())
-        throw std::invalid_argument("HC: invalid shape");
-}
+void shape(int hidden, int streams, int tokens) { hc_shape(hidden, streams, tokens); }
 __global__ void init_k(const float * embedding, float * residual, int h, int c, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) residual[i] = embedding[int64_t(i / (c * h)) * h + i % h];
@@ -44,6 +42,7 @@ __global__ void norm_k(const float * x, const float * gamma, float * out, int h,
 // a row of up to kNormKept values per thread stays in registers: its loads are issued together (the strided loop issued one
 // dependent load per value: 7.8 us for a 4 x 2560 decode row block on GB10) and the row is read once; same sums, same order
 constexpr int kNormKept = 16;
+
 __global__ void norm_bf16_k(const float * x, const float * gamma, float * out, __nv_bfloat16 * outb, int h, int c, float eps) {
     const int row = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
     const float * src = x + int64_t(row) * h;
@@ -60,10 +59,16 @@ __global__ void norm_bf16_k(const float * x, const float * gamma, float * out, _
     __shared__ float partial[256];
     partial[tid] = sum;
     __syncthreads();
-    for (int stride = 128; stride; stride >>= 1) {
+    for (int stride = 128; stride >= 32; stride >>= 1) {
         if (tid < stride) partial[tid] += partial[tid + stride];
         __syncthreads();
     }
+    if (tid < 32) {
+        float ws = partial[tid];
+        for (int d = 16; d; d >>= 1) ws += __shfl_xor_sync(0xffffffffu, ws, d);
+        if (!tid) partial[0] = ws;
+    }
+    __syncthreads();
     const float inv = rsqrtf(partial[0] / h + eps);
     if (kept) {
 #pragma unroll
@@ -71,50 +76,19 @@ __global__ void norm_bf16_k(const float * x, const float * gamma, float * out, _
             const int j = tid + nt * k;
             if (j < h) {
                 const float v = __fmul_rn(__fmul_rn(kv[k], inv), gv[k]);
-                out[int64_t(row) * h + j] = v; outb[int64_t(row) * h + j] = __float2bfloat16_rn(v);
+                out[int64_t(row) * h + j] = v; outb[int64_t(row) * h + j] = f32_to_bf16_fast(v);
             }
         }
         return;
     }
     for (int j = tid; j < h; j += nt) {
         const float v = __fmul_rn(__fmul_rn(src[j], inv), gamma[(row % c) * h + j]);
-        out[int64_t(row) * h + j] = v; outb[int64_t(row) * h + j] = __float2bfloat16_rn(v);
+        out[int64_t(row) * h + j] = v; outb[int64_t(row) * h + j] = f32_to_bf16_fast(v);
     }
 }
 // norm_bf16_k without the fp32 output (row scale + BF16 image only); mix_rs_k recomputes the normalized value
 // from the residual, the row scale and gamma with norm_k's two roundings, so its result equals mix_k on norm_k's output
-// the 16-bit image the mixer projections read: BF16 for BF16 mixer weights, FP16 for quantised ones (same rounding of the
-// same fp32 value as the conversion of norm_k's output, so either image equals what the plain path hands the projections)
-template<class T> __device__ __forceinline__ T img16(float v);
-// residual rows stored fp32 (decode, MTP) or BF16 (the layer-major prefill's wide rows): read as fp32, written rounded
-__device__ __forceinline__ float rdf(float v) { return v; }
-__device__ __forceinline__ float rdf(__nv_bfloat16 v) { return __bfloat162float(v); }
-template<class R> __device__ __forceinline__ R wr(float v);
-template<> __device__ __forceinline__ float wr<float>(float v) { return v; }
-template<> __device__ __forceinline__ __nv_bfloat16 wr<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
-template<> __device__ __forceinline__ __nv_bfloat16 img16<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
-template<> __device__ __forceinline__ __half img16<__half>(float v) { return __float2half_rn(v); }
-// outb2 (optional): a BF16 image beside the T image, for a BF16 projection next to a quantised one (8-bit mixers: BF16 inject)
-template<class T, class R = float> __global__ void norm_rs_k(const R * x, const float * gamma, float * rs, T * outb, int h, int c, float eps,
-                                                         __nv_bfloat16 * outb2 = nullptr) {
-    const int row = blockIdx.x, tid = threadIdx.x;
-    const R * src = x + int64_t(row) * h;
-    float sum = 0.f;
-    for (int j = tid; j < h; j += blockDim.x) sum += rdf(src[j]) * rdf(src[j]);
-    __shared__ float partial[256];
-    partial[tid] = sum;
-    __syncthreads();
-    for (int stride = 128; stride; stride >>= 1) {
-        if (tid < stride) partial[tid] += partial[tid + stride];
-        __syncthreads();
-    }
-    const float inv = rsqrtf(partial[0] / h + eps);
-    if (tid == 0) rs[row] = inv;
-    for (int j = tid; j < h; j += blockDim.x)
-    {   const float v = __fmul_rn(__fmul_rn(rdf(src[j]), inv), gamma[(row % c) * h + j]);
-        outb[int64_t(row) * h + j] = img16<T>(v); if (outb2) outb2[int64_t(row) * h + j] = __float2bfloat16_rn(v); }
-}
-__global__ void mix_rs_k(const float * x, const float * rs, const float * gamma, const float * logits, float * out, int h, int c, int count) {
+__global__ void mix_rs_k(const float * x, const float * rs, const float * gamma, const float * logits, float * out, int h, int c, int count, __half * outh) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const int token = i / h, j = i % h;
@@ -125,7 +99,7 @@ __global__ void mix_rs_k(const float * x, const float * rs, const float * gamma,
         const float gate = 1.f / (1.f + expf(-logits[at]));
         sum = __fadd_rn(sum, __fmul_rn(normed, gate));
     }
-    out[i] = sum / c;
+    const float v = sum / c; out[i] = v; if (outh) outh[i] = __float2half_rn(v);
 }
 // mix_rs_k with FP16 gate logits (the mixer's up projection writes them in FP16)
 template<class R> __global__ void mix_rs_h_k(const R * x, const float * rs, const float * gamma, const __half * logits, float * out, int h, int c,
@@ -224,17 +198,23 @@ __global__ void combine_norm_bf16_k(const float * residual, const float * block,
     __shared__ float partial[256];
     partial[tid] = sum;
     __syncthreads();
-    for (int stride = 128; stride; stride >>= 1) {
+    for (int stride = 128; stride >= 32; stride >>= 1) {
         if (tid < stride) partial[tid] += partial[tid + stride];
         __syncthreads();
     }
+    if (tid < 32) {
+        float ws = partial[tid];
+        for (int d = 16; d; d >>= 1) ws += __shfl_xor_sync(0xffffffffu, ws, d);
+        if (!tid) partial[0] = ws;
+    }
+    __syncthreads();
     const float inv = rsqrtf(partial[0] / h + eps);
 #pragma unroll
     for (int k = 0; k < kNormKept; ++k) {
         const int j = tid + nt * k;
         if (j < h) {
             const float v = __fmul_rn(__fmul_rn(kv[k], inv), gv[k]);
-            normed[int64_t(row) * h + j] = v; normb[int64_t(row) * h + j] = __float2bfloat16_rn(v);
+            normed[int64_t(row) * h + j] = v; normb[int64_t(row) * h + j] = f32_to_bf16_fast(v);
         }
     }
 }
@@ -416,30 +396,11 @@ __global__ void fn_gdn_main_multi_k(const float * qkv, const float * qk, const f
 // q and k from fn_gdn_prep_gates_k (q carries 1 / sqrt(dim)), gates [t][head][decay, beta] from it too.
 namespace gdnkh {
 constexpr int S = 128, CB = 32, RG = 4, RPG = S / RG, TB = 8;
-__device__ __forceinline__ void cp16(void * d, const void * g) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((unsigned) __cvta_generic_to_shared(d)), "l"(g));
-#else
-    *reinterpret_cast<float4 *>(d) = *reinterpret_cast<const float4 *>(g);
-#endif
-}
-__device__ __forceinline__ void cp4(void * d, const void * g) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"((unsigned) __cvta_generic_to_shared(d)), "l"(g));
-#else
-    *reinterpret_cast<float *>(d) = *reinterpret_cast<const float *>(g);
-#endif
-}
-__device__ __forceinline__ void commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.commit_group;\n" ::);
-#endif
-}
-__device__ __forceinline__ void wait_prev() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group 1;\n" ::);
-#endif
-}
+// async copies through the shared helpers (plain loads below sm_80)
+__device__ __forceinline__ void cp16(void * d, const void * g) { tqllm_dev::cp_async_cg16(d, g); }
+__device__ __forceinline__ void cp4(void * d, const void * g) { tqllm_dev::cp_async_ca4(d, g); }
+__device__ __forceinline__ void commit() { tqllm_dev::cp_async_commit(); }
+__device__ __forceinline__ void wait_prev() { tqllm_dev::cp_async_wait<1>(); }
 }  // namespace gdnkh
 template <int VPK>
 __global__ void __launch_bounds__(gdnkh::CB * gdnkh::RG) fn_gdn_kh_k(const float * __restrict__ qkv, const float * __restrict__ qk,
@@ -1001,6 +962,12 @@ __global__ void fn_attention_split_k(const float * q, const __nv_bfloat16 * k, c
     attention_split_body(q + (int64_t(token) * heads + head) * dim, k, v, part + ((int64_t(token) * heads + head) * splits + split) * (dim + 2),
                          head / (heads / kvheads), kvheads, dim, pos + token + 1, split, chunk);
 }
+__global__ void fn_attention_split_dpos_k(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
+                                          int heads, int kvheads, int dim, const int * d_pos, int chunk, int splits) {
+    const int head = blockIdx.x, token = blockIdx.y, split = blockIdx.z;
+    attention_split_body(q + (int64_t(token) * heads + head) * dim, k, v, part + ((int64_t(token) * heads + head) * splits + split) * (dim + 2),
+                         head / (heads / kvheads), kvheads, dim, (*d_pos) + token + 1, split, chunk);
+}
 __device__ __forceinline__ int attn_seq_of(const AttnSeqs & s, int row) {
     int q = 0;
     while (q + 1 < s.count && row >= s.off[q + 1]) ++q;
@@ -1047,7 +1014,7 @@ template<int T> __global__ void fn_gemv_bf16_multi_k(const __nv_bfloat16 * w, co
             const float4 xa = reinterpret_cast<const float4 *>(x + int64_t(t) * cols)[2 * v], xb = reinterpret_cast<const float4 *>(x + int64_t(t) * cols)[2 * v + 1];
             const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
             #pragma unroll
-            for (int k = 0; k < 8; ++k) sum[t] += __bfloat162float(wv[k]) * __bfloat162float(__float2bfloat16_rn(xs[k]));
+            for (int k = 0; k < 8; ++k) sum[t] += bf16_to_f32_fast(wv[k]) * f32_round_bf16_fast(xs[k]);
         }
     }
     #pragma unroll
@@ -1072,7 +1039,7 @@ template<int T> __global__ void fn_gemv_bf16_few_k(const __nv_bfloat16 * w, cons
             const float4 xa = reinterpret_cast<const float4 *>(x + int64_t(t) * cols)[2 * v], xb = reinterpret_cast<const float4 *>(x + int64_t(t) * cols)[2 * v + 1];
             const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
             #pragma unroll
-            for (int k = 0; k < 8; ++k) sum[t] += __bfloat162float(wv[k]) * __bfloat162float(__float2bfloat16_rn(xs[k]));
+            for (int k = 0; k < 8; ++k) sum[t] += bf16_to_f32_fast(wv[k]) * f32_round_bf16_fast(xs[k]);
         }
     }
     __shared__ float part[T][8];
@@ -1086,103 +1053,6 @@ template<int T> __global__ void fn_gemv_bf16_few_k(const __nv_bfloat16 * w, cons
         float r = 0.f;
         for (int k = 0; k < int(blockDim.x / 32); ++k) r += part[threadIdx.x][k];
         y[int64_t(threadIdx.x) * ldy + row] = r;
-    }
-}
-// fn_gemv_bf16_few_k for a prefill chunk: R rows x T tokens per block, so x is read once per R rows instead of once
-// per row. Each (row, token) sum keeps fn_gemv_bf16_few_k's order (same thread count, columns per thread, reductions).
-// TF: blockIdx.x is the token tile and blockIdx.y the row block, so the blocks that share weight rows run together and
-// all but the first read them from L2 (more than T tokens in one launch instead of one launch per T tokens)
-template<int R, int T, bool TF = false> __global__ void fn_gemv_bf16_tiles_k(const __nv_bfloat16 * w, const float * x, float * y, int rows,
-                                                            int cols, int tokens, int64_t ldy) {
-    const int row0 = (TF ? blockIdx.y : blockIdx.x) * R, t0 = (TF ? blockIdx.x : blockIdx.y) * T, lane = threadIdx.x & 31, warp = threadIdx.x / 32;
-    float sum[R][T];
-    #pragma unroll
-    for (int r = 0; r < R; ++r)
-        #pragma unroll
-        for (int t = 0; t < T; ++t) sum[r][t] = 0.f;
-#pragma unroll 4  // several columns' weight loads in flight (one accumulation order per sum, as before)
-    for (int v = threadIdx.x; v < cols / 8; v += blockDim.x) {
-        float xs[T][8];
-        #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const int tt = min(t0 + t, tokens - 1);
-            const float4 xa = reinterpret_cast<const float4 *>(x + int64_t(tt) * cols)[2 * v], xb = reinterpret_cast<const float4 *>(x + int64_t(tt) * cols)[2 * v + 1];
-            xs[t][0] = xa.x; xs[t][1] = xa.y; xs[t][2] = xa.z; xs[t][3] = xa.w; xs[t][4] = xb.x; xs[t][5] = xb.y; xs[t][6] = xb.z; xs[t][7] = xb.w;
-        }
-        #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const uint4 packed = reinterpret_cast<const uint4 *>(w + int64_t(min(row0 + r, rows - 1)) * cols)[v];
-            const __nv_bfloat16 * wv = reinterpret_cast<const __nv_bfloat16 *>(&packed);
-            #pragma unroll
-            for (int t = 0; t < T; ++t)
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) sum[r][t] += __bfloat162float(wv[k]) * __bfloat162float(__float2bfloat16_rn(xs[t][k]));
-        }
-    }
-    __shared__ float part[R * T][8];
-    #pragma unroll
-    for (int r = 0; r < R; ++r)
-        #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            float s = sum[r][t];
-            for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
-            if (!lane) part[r * T + t][warp] = s;
-        }
-    __syncthreads();
-    for (int i = threadIdx.x; i < R * T; i += blockDim.x) {
-        const int r = i / T, t = i % T;
-        if (row0 + r >= rows || t0 + t >= tokens) continue;
-        float s = 0.f;
-        for (int k = 0; k < int(blockDim.x / 32); ++k) s += part[i][k];
-        y[int64_t(t0 + t) * ldy + row0 + r] = s;
-    }
-}
-// fn_gemv_bf16_tiles_k on an input already rounded to bf16 (fn_round_bf16): the kernel rounds x to bf16 before every
-// product anyway, so the sums are the same bits and each 8-column load is 16 bytes instead of 32.
-template<int R, int T> __global__ void fn_gemv_bf16x_tiles_k(const __nv_bfloat16 * w, const __nv_bfloat16 * x, float * y, int rows,
-                                                             int cols, int tokens, int64_t ldy) {
-    const int row0 = blockIdx.x * R, t0 = blockIdx.y * T, lane = threadIdx.x & 31, warp = threadIdx.x / 32;
-    float sum[R][T];
-    #pragma unroll
-    for (int r = 0; r < R; ++r)
-        #pragma unroll
-        for (int t = 0; t < T; ++t) sum[r][t] = 0.f;
-#pragma unroll 4  // several columns' weight loads in flight (one accumulation order per sum, as before)
-    for (int v = threadIdx.x; v < cols / 8; v += blockDim.x) {
-        float xs[T][8];
-        #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const uint4 p = reinterpret_cast<const uint4 *>(x + int64_t(min(t0 + t, tokens - 1)) * cols)[v];
-            const __nv_bfloat16 * xv = reinterpret_cast<const __nv_bfloat16 *>(&p);
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) xs[t][k] = __bfloat162float(xv[k]);
-        }
-        #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const uint4 packed = reinterpret_cast<const uint4 *>(w + int64_t(min(row0 + r, rows - 1)) * cols)[v];
-            const __nv_bfloat16 * wv = reinterpret_cast<const __nv_bfloat16 *>(&packed);
-            #pragma unroll
-            for (int t = 0; t < T; ++t)
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) sum[r][t] += __bfloat162float(wv[k]) * xs[t][k];
-        }
-    }
-    __shared__ float part[R * T][8];
-    #pragma unroll
-    for (int r = 0; r < R; ++r)
-        #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            float s = sum[r][t];
-            for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
-            if (!lane) part[r * T + t][warp] = s;
-        }
-    __syncthreads();
-    for (int i = threadIdx.x; i < R * T; i += blockDim.x) {
-        const int r = i / T, t = i % T;
-        if (row0 + r >= rows || t0 + t >= tokens) continue;
-        float s = 0.f;
-        for (int k = 0; k < int(blockDim.x / 32); ++k) s += part[i][k];
-        y[int64_t(t0 + t) * ldy + row0 + r] = s;
     }
 }
 __global__ void fn_round_bf16_k(const float * x, __nv_bfloat16 * xb, int64_t n) {
@@ -1213,7 +1083,7 @@ template<int T> __global__ void fn_gemv_bf16_short_k(const __nv_bfloat16 * w, co
             const float4 xa = reinterpret_cast<const float4 *>(x + int64_t(min(t, tokens - 1 - t0)) * cols)[2 * v], xb = reinterpret_cast<const float4 *>(x + int64_t(min(t, tokens - 1 - t0)) * cols)[2 * v + 1];
             const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
             #pragma unroll
-            for (int k = 0; k < 8; ++k) sum[t] += __bfloat162float(wv[k]) * __bfloat162float(__float2bfloat16_rn(xs[k]));
+            for (int k = 0; k < 8; ++k) sum[t] += bf16_to_f32_fast(wv[k]) * f32_round_bf16_fast(xs[k]);
         }
     }
     #pragma unroll
@@ -1274,70 +1144,6 @@ void hc_norm_bf16(const float * x, const float * gamma, float * out, __nv_bfloat
     if (!x || !gamma || !out || !outb || !std::isfinite(eps) || eps <= 0.f) throw std::invalid_argument("HC norm: invalid pointer or epsilon");
     norm_bf16_k<<<c * n, 256, 0, s>>>(x, gamma, out, outb, h, c, eps);
 }
-// combine_k and norm_rs_bf16_k in one pass over the row (token, stream): out = residual + block * scatter is written
-// once and its sum of squares taken in the same loop (the same per-thread strides and reduction as norm_rs_bf16_k, so rs
-// and the bf16 image are bit-identical to the two kernels); the second pass reads the fresh row back from L2
-// RO = BF16 (layer-major prefill): the sum of squares and the image use the stored (rounded) value the next read sees
-template<class T, class RI = float, class RO = float>
-__global__ void combine_norm_rs_k(const RI * residual, const float * block, const float * inject, RO * out,
-                                  const float * gamma, float * rs, T * outb, int h, int c, float eps, __nv_bfloat16 * outb2 = nullptr) {
-    const int row = blockIdx.x, tid = threadIdx.x, token = row / c, stream = row % c;
-    const float scatter = 2.f / (1.f + expf(-inject[token * c + stream] / c));
-    const RI * res = residual + int64_t(row) * h; const float * blk = block + int64_t(token) * h; RO * dst = out + int64_t(row) * h;
-    float sum = 0.f;
-    for (int j = tid; j < h; j += blockDim.x) {
-        const float v = rdf(wr<RO>(__fadd_rn(rdf(res[j]), __fmul_rn(blk[j], scatter)))); dst[j] = wr<RO>(v); sum += v * v; }
-    __shared__ float partial[256];
-    partial[tid] = sum;
-    __syncthreads();
-    for (int stride = 128; stride; stride >>= 1) {
-        if (tid < stride) partial[tid] += partial[tid + stride];
-        __syncthreads();
-    }
-    const float inv = rsqrtf(partial[0] / h + eps);
-    if (tid == 0) rs[row] = inv;
-    for (int j = tid; j < h; j += blockDim.x)
-    {   const float v = __fmul_rn(__fmul_rn(rdf(dst[j]), inv), gamma[stream * h + j]);
-        outb[int64_t(row) * h + j] = img16<T>(v); if (outb2) outb2[int64_t(row) * h + j] = __float2bfloat16_rn(v); }
-}
-void hc_combine_norm_rs_bf16(const float * residual, const float * block, const float * inject, float * out, const float * gamma,
-                             float * rs, __nv_bfloat16 * outb, int h, int c, int n, float eps, cudaStream_t s) {
-    shape(h, c, n);
-    if (!residual || !block || !inject || !out || !gamma || !rs || !outb || !std::isfinite(eps) || eps <= 0.f)
-        throw std::invalid_argument("HC combine + norm (rs): invalid pointer or epsilon");
-    combine_norm_rs_k<<<c * n, 256, 0, s>>>(residual, block, inject, out, gamma, rs, outb, h, c, eps);
-}
-template<class RI, class RO> static void combine_norm_rs_h_run(const RI * residual, const float * block, const float * inject, RO * out, const float * gamma,
-                                                               float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s, __nv_bfloat16 * outb) {
-    shape(h, c, n);
-    if (!residual || !block || !inject || !out || !gamma || !rs || !outh || !std::isfinite(eps) || eps <= 0.f)
-        throw std::invalid_argument("HC combine + norm (rs, fp16): invalid pointer or epsilon");
-    combine_norm_rs_k<<<c * n, 256, 0, s>>>(residual, block, inject, out, gamma, rs, outh, h, c, eps, outb);
-}
-void hc_combine_norm_rs_h(const float * residual, const float * block, const float * inject, float * out, const float * gamma,
-                          float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s, __nv_bfloat16 * outb) {
-    combine_norm_rs_h_run(residual, block, inject, out, gamma, rs, outh, h, c, n, eps, s, outb); }
-void hc_combine_norm_rs_h(const float * residual, const float * block, const float * inject, __nv_bfloat16 * out, const float * gamma,
-                          float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s, __nv_bfloat16 * outb) {
-    combine_norm_rs_h_run(residual, block, inject, out, gamma, rs, outh, h, c, n, eps, s, outb); }
-void hc_combine_norm_rs_h(const __nv_bfloat16 * residual, const float * block, const float * inject, __nv_bfloat16 * out, const float * gamma,
-                          float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s, __nv_bfloat16 * outb) {
-    combine_norm_rs_h_run(residual, block, inject, out, gamma, rs, outh, h, c, n, eps, s, outb); }
-void hc_norm_rs_bf16(const float * x, const float * gamma, float * rs, __nv_bfloat16 * outb, int h, int c, int n, float eps, cudaStream_t s) {
-    shape(h, c, n);
-    if (!x || !gamma || !rs || !outb || !std::isfinite(eps) || eps <= 0.f) throw std::invalid_argument("HC norm (rs): invalid pointer or epsilon");
-    norm_rs_k<<<c * n, 256, 0, s>>>(x, gamma, rs, outb, h, c, eps);
-}
-template<class R> static void norm_rs_h_run(const R * x, const float * gamma, float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s,
-                                            __nv_bfloat16 * outb) {
-    shape(h, c, n);
-    if (!x || !gamma || !rs || !outh || !std::isfinite(eps) || eps <= 0.f) throw std::invalid_argument("HC norm (rs, fp16): invalid pointer or epsilon");
-    norm_rs_k<<<c * n, 256, 0, s>>>(x, gamma, rs, outh, h, c, eps, outb);
-}
-void hc_norm_rs_h(const float * x, const float * gamma, float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s,
-                  __nv_bfloat16 * outb) { norm_rs_h_run(x, gamma, rs, outh, h, c, n, eps, s, outb); }
-void hc_norm_rs_h(const __nv_bfloat16 * x, const float * gamma, float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s,
-                  __nv_bfloat16 * outb) { norm_rs_h_run(x, gamma, rs, outh, h, c, n, eps, s, outb); }
 __global__ void bf16_rows_to_f32_k(const __nv_bfloat16 * x, float * y, int64_t count) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i < count) y[i] = __bfloat162float(x[i]);
 }
@@ -1352,11 +1158,11 @@ void wide_pack(const float * x, __nv_bfloat16 * y, int64_t count, cudaStream_t s
     if (!x || !y || count <= 0) throw std::invalid_argument("wide pack: invalid shape or pointer");
     f32_rows_to_bf16_k<<<(count + 255) / 256, 256, 0, s>>>(x, y, count);
 }
-void hc_mix_rs(const float * x, const float * rs, const float * gamma, const float * logits, float * out, int h, int c, int n, cudaStream_t s) {
+void hc_mix_rs(const float * x, const float * rs, const float * gamma, const float * logits, float * out, int h, int c, int n, cudaStream_t s, __half * outh) {
     shape(h, c, n);
     if (!x || !rs || !gamma || !logits || !out) throw std::invalid_argument("HC mix (rs): null pointer");
     const int count = h * n;
-    mix_rs_k<<<(int64_t(count) + 255) / 256, 256, 0, s>>>(x, rs, gamma, logits, out, h, c, count);
+    mix_rs_k<<<(int64_t(count) + 255) / 256, 256, 0, s>>>(x, rs, gamma, logits, out, h, c, count, outh);
 }
 template<class R> static void mix_rs_h_run(const R * x, const float * rs, const float * gamma, const __half * logits, float * out, int h, int c, int n,
                                            cudaStream_t s, __half * outh, __nv_bfloat16 * outb) {
@@ -1492,7 +1298,7 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
             constexpr int C = 32, VS = 32;
             const size_t smem = (size_t(VS) * (dim + 1) + 2 * size_t(C) * (dim + 1) + 2 * C * C + size_t(C) * VS + 4 * C) * sizeof(float);
             static bool attr = false;
-            if (!attr) { cudaFuncSetAttribute(fn_gdn_chunk_k<C, VS>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)); attr = true; }
+            if (!attr) { tqllm_dev::set_dyn_smem(fn_gdn_chunk_k<C, VS>, int(smem), "fn_gdn_chunk_k<C, VS>"); attr = true; }
             const int chunks = (n + C - 1) / C;
             float *& gram = g_gdn_ws.gram; size_t & gcap = g_gdn_ws.gcap;
             const size_t gneed = size_t(kh) * chunks * 2 * C * C;
@@ -1508,8 +1314,8 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
                 const size_t ssm = (size_t(VS) * (dim + 1) + 3 * size_t(C) * (dim + 1) + size_t(C) * (VS + 1) + size_t(C) * C + 2 * C) * sizeof(float);
                 static bool wattr = false;
                 if (!wattr) {
-                    cudaFuncSetAttribute(fn_gdn_wy_k<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(wsm));
-                    cudaFuncSetAttribute(fn_gdn_seq_k<C, VS>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(ssm));
+                    tqllm_dev::set_dyn_smem(fn_gdn_wy_k<C>, int(wsm), "fn_gdn_wy_k<C>");
+                    tqllm_dev::set_dyn_smem(fn_gdn_seq_k<C, VS>, int(ssm), "fn_gdn_seq_k<C, VS>");
                     wattr = true;
                 }
                 fn_gdn_wy_k<C><<<dim3(vh, chunks), 256, wsm, s>>>(qkv, qk, gates, U, W, Mg, lg, kh, vh, dim, n);
@@ -1671,6 +1477,15 @@ void fn_dense_attention(const float * q, const __nv_bfloat16 * k, const __nv_bfl
     }
     fn_attention_k<<<dim3(heads, n), 128, (pos + n) * sizeof(float), s>>>(q, k, v, out, heads, kvheads, dim, pos);
 }
+void fn_dense_attention_dpos(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * out,
+                             int heads, int kvheads, int dim, int n, const int * d_pos, int max_pos, cudaStream_t s, float * workspace) {
+    if (heads <= 0 || heads > 65535 || kvheads <= 0 || heads % kvheads || dim <= 0 || dim > 256 || dim % 32 || n <= 0 ||
+        !d_pos || max_pos < 0 || !q || !k || !v || !out || out == q || !workspace)
+        throw std::invalid_argument("Flash-Next dense attention dpos: invalid shape or workspace");
+    const int chunk = 128, splits = (max_pos + n + chunk - 1) / chunk;
+    fn_attention_split_dpos_k<<<dim3(heads, n, splits), 256, (chunk + 8 * dim) * sizeof(float), s>>>(q, k, v, workspace, heads, kvheads, dim, d_pos, chunk, splits);
+    fn_attention_merge_k<<<dim3(heads, n), 128, 0, s>>>(workspace, out, heads, dim, splits);
+}
 static int attn_seqs_rows(const AttnSeqs & seqs, bool need_kv) {
     int rows = 0;
     if (seqs.count <= 0 || seqs.count > AttnSeqs::kMax) throw std::invalid_argument("Flash-Next attention (multi): 1..32 sequences");
@@ -1824,22 +1639,10 @@ void fn_gemv_bf16(const __nv_bfloat16 * w, const float * x, float * y, int rows,
 // Several row-blocks of bf16 weights against the same few-token input in one launch (router + shared gate of this and
 // the next layer). Each row is computed exactly as fn_gemv_bf16_few_k (same threads, same order); outputs go to
 // y[s] + t * ld[s] + row.
-// The segment of a block and its pointers without indexing the parameter struct by a register: g.w[seg] with a computed
-// seg made every thread copy the whole GemvSegs to local memory (the segmented launches ran ~2x slower than
-// fn_gemv_bf16_tiles_k on the same rows). R rows per block: a segment owns ceil(rows / R) consecutive blocks.
-struct SegPick { const __nv_bfloat16 * w; float * y; int64_t ld; int rows, base_block; };
-template<int R> __device__ __forceinline__ SegPick seg_pick(const GemvSegs & g) {
-    SegPick p{g.w[0], g.y[0], g.ld[0], g.start[1] - g.start[0], 0};
-    int base = (g.start[1] - g.start[0] + R - 1) / R;
-#pragma unroll
-    for (int s = 1; s < kGemvSegs; ++s) {
-        if (s < g.n && int(blockIdx.x) >= base) {
-            p = SegPick{g.w[s], g.y[s], g.ld[s], g.start[s + 1] - g.start[s], base};
-            base += (g.start[s + 1] - g.start[s] + R - 1) / R;
-        }
-    }
-    return p;
-}
+// the row-block launchers' instantiations live in qwen4exp_gemv_r*.cu (build parallelism)
+TQ_GEMV_EXTERN_FEW_SEG;
+extern TQ_GEMV_BX(1); extern TQ_GEMV_BX(2); extern TQ_GEMV_BX(4); extern TQ_GEMV_BX(8);
+extern TQ_GEMV_INJ(1); extern TQ_GEMV_INJ(2); extern TQ_GEMV_INJ(4); extern TQ_GEMV_INJ(8);
 template<int T> __global__ void fn_gemv_bf16_seg_k(GemvSegs g, const float * x, int cols) {
     const SegPick sp = seg_pick<1>(g);
     const int row = int(blockIdx.x) - sp.base_block, lane = threadIdx.x & 31, warp = threadIdx.x / 32;
@@ -1855,7 +1658,7 @@ template<int T> __global__ void fn_gemv_bf16_seg_k(GemvSegs g, const float * x, 
             const float4 xa = reinterpret_cast<const float4 *>(x + int64_t(t) * cols)[2 * v], xb = reinterpret_cast<const float4 *>(x + int64_t(t) * cols)[2 * v + 1];
             const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
             #pragma unroll
-            for (int k = 0; k < 8; ++k) sum[t] += __bfloat162float(wv[k]) * __bfloat162float(__float2bfloat16_rn(xs[k]));
+            for (int k = 0; k < 8; ++k) sum[t] += bf16_to_f32_fast(wv[k]) * f32_round_bf16_fast(xs[k]);
         }
     }
     __shared__ float part[T][8];
@@ -1869,55 +1672,6 @@ template<int T> __global__ void fn_gemv_bf16_seg_k(GemvSegs g, const float * x, 
         float r = 0.f;
         for (int k = 0; k < int(blockDim.x / 32); ++k) r += part[threadIdx.x][k];
         sp.y[int64_t(threadIdx.x) * sp.ld + row] = r;
-    }
-}
-// R rows of one segment per block (fn_gemv_bf16_seg_k with the tiles kernel's idea): x is read once per R rows instead of
-// once per row. A segment owns ceil(rows / R) consecutive blocks, its block range starting at the prefix sum over the
-// earlier segments; rows past the segment's end are clamped and never written. Each (row, token) sum keeps seg_k's order
-// (same threads, same columns per thread, same reductions), so the output is bit-identical.
-template<int R, int T> __global__ void fn_gemv_bf16_seg_rows_k(GemvSegs g, const float * x, int cols) {
-    const SegPick sp = seg_pick<R>(g);
-    const int rows = sp.rows, row0 = (int(blockIdx.x) - sp.base_block) * R;
-    const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
-    float sum[R][T];
-    #pragma unroll
-    for (int r = 0; r < R; ++r)
-        #pragma unroll
-        for (int t = 0; t < T; ++t) sum[r][t] = 0.f;
-#pragma unroll 4  // several columns' weight loads in flight (one accumulation order per sum, as before)
-    for (int v = threadIdx.x; v < cols / 8; v += blockDim.x) {
-        float xs[T][8];
-        #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const float4 xa = reinterpret_cast<const float4 *>(x + int64_t(t) * cols)[2 * v], xb = reinterpret_cast<const float4 *>(x + int64_t(t) * cols)[2 * v + 1];
-            xs[t][0] = xa.x; xs[t][1] = xa.y; xs[t][2] = xa.z; xs[t][3] = xa.w; xs[t][4] = xb.x; xs[t][5] = xb.y; xs[t][6] = xb.z; xs[t][7] = xb.w;
-        }
-        #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const uint4 packed = reinterpret_cast<const uint4 *>(sp.w + int64_t(min(row0 + r, rows - 1)) * cols)[v];
-            const __nv_bfloat16 * wv = reinterpret_cast<const __nv_bfloat16 *>(&packed);
-            #pragma unroll
-            for (int t = 0; t < T; ++t)
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) sum[r][t] += __bfloat162float(wv[k]) * __bfloat162float(__float2bfloat16_rn(xs[t][k]));
-        }
-    }
-    __shared__ float part[R * T][8];
-    #pragma unroll
-    for (int r = 0; r < R; ++r)
-        #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            float s = sum[r][t];
-            for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
-            if (!lane) part[r * T + t][warp] = s;
-        }
-    __syncthreads();
-    for (int i = threadIdx.x; i < R * T; i += blockDim.x) {
-        const int r = i / T, t = i % T;
-        if (row0 + r >= rows) continue;
-        float s = 0.f;
-        for (int k = 0; k < int(blockDim.x / 32); ++k) s += part[i][k];
-        sp.y[int64_t(t) * sp.ld + row0 + r] = s;
     }
 }
 // up to 8 tokens per launch: a verify block (5 drafts + 1) reads each weight row once (with chunks of 4 it read it twice);
@@ -1934,26 +1688,6 @@ template <int T> struct ShortL { static void go(unsigned g, int thr, cudaStream_
     fn_gemv_bf16_short_k<T><<<g, thr, 0, s>>>(w, x, y, rows, cols); } };
 template <int T> struct MultiL { static void go(unsigned g, int thr, cudaStream_t s, const __nv_bfloat16 * w, const float * x, float * y, int rows, int cols, int64_t) {
     fn_gemv_bf16_multi_k<T><<<g, thr, 0, s>>>(w, x, y, rows, cols); } };
-// fn_gemv_bf16_tokens' block-per-row path with R rows per block: fn_gemv_bf16_tiles_k (bit-identical to few_k) with one
-// token tile of k tokens.
-template <int R> static void few_rows_by_tokens(int k, int rows, int thr, cudaStream_t s, const __nv_bfloat16 * w, const float * x,
-                                                float * y, int cols, int64_t ldy) {
-    const unsigned g = unsigned((rows + R - 1) / R);
-    switch (k) {
-    case 1: fn_gemv_bf16_tiles_k<R, 1><<<g, thr, 0, s>>>(w, x, y, rows, cols, 1, ldy); break; case 2: fn_gemv_bf16_tiles_k<R, 2><<<g, thr, 0, s>>>(w, x, y, rows, cols, 2, ldy); break;
-    case 3: fn_gemv_bf16_tiles_k<R, 3><<<g, thr, 0, s>>>(w, x, y, rows, cols, 3, ldy); break; case 4: fn_gemv_bf16_tiles_k<R, 4><<<g, thr, 0, s>>>(w, x, y, rows, cols, 4, ldy); break;
-    case 5: fn_gemv_bf16_tiles_k<R, 5><<<g, thr, 0, s>>>(w, x, y, rows, cols, 5, ldy); break; case 6: fn_gemv_bf16_tiles_k<R, 6><<<g, thr, 0, s>>>(w, x, y, rows, cols, 6, ldy); break;
-    case 7: fn_gemv_bf16_tiles_k<R, 7><<<g, thr, 0, s>>>(w, x, y, rows, cols, 7, ldy); break; default: fn_gemv_bf16_tiles_k<R, 8><<<g, thr, 0, s>>>(w, x, y, rows, cols, 8, ldy); break;
-    }
-}
-template <int R> static void seg_rows_by_tokens(int tokens, int blocks, int thr, cudaStream_t s, const GemvSegs & g, const float * x, int cols) {
-    switch (tokens) {
-    case 1: fn_gemv_bf16_seg_rows_k<R, 1><<<blocks, thr, 0, s>>>(g, x, cols); break; case 2: fn_gemv_bf16_seg_rows_k<R, 2><<<blocks, thr, 0, s>>>(g, x, cols); break;
-    case 3: fn_gemv_bf16_seg_rows_k<R, 3><<<blocks, thr, 0, s>>>(g, x, cols); break; case 4: fn_gemv_bf16_seg_rows_k<R, 4><<<blocks, thr, 0, s>>>(g, x, cols); break;
-    case 5: fn_gemv_bf16_seg_rows_k<R, 5><<<blocks, thr, 0, s>>>(g, x, cols); break; case 6: fn_gemv_bf16_seg_rows_k<R, 6><<<blocks, thr, 0, s>>>(g, x, cols); break;
-    case 7: fn_gemv_bf16_seg_rows_k<R, 7><<<blocks, thr, 0, s>>>(g, x, cols); break; default: fn_gemv_bf16_seg_rows_k<R, 8><<<blocks, thr, 0, s>>>(g, x, cols); break;
-    }
-}
 // the R a block-per-row launch takes: R rows per block read x once per R rows, so the grid shrinks R-fold; the GPU still
 // needs blocks in flight, and T tokens per launch give every thread T times the work, so the floor drops from 128 blocks
 // (1-2 tokens) to 24 (a full verify block). Measured on the 3090 step shapes (PROGRESS_GEMV.md): 320 x 10240 wants R=2
@@ -2023,110 +1757,59 @@ void fn_gemv_bf16_segments(const GemvSegs & g, const float * x, int cols, int to
     case 7: fn_gemv_bf16_seg_k<7><<<total, thr, 0, s>>>(g, x, cols); break; default: fn_gemv_bf16_seg_k<8><<<total, thr, 0, s>>>(g, x, cols); break;
     }
 }
-void fn_gemv_bf16_chunk(const __nv_bfloat16 * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t s) {
-    if (rows <= 0 || cols <= 0 || cols % 8 || tokens <= 0 || ldy < rows || !w || !x || !y) throw std::invalid_argument("Flash-Next bf16 chunk gemv: invalid shape or pointer");
-    if (!(rows <= 16 || (rows <= 1024 && cols >= 1024))) throw std::invalid_argument("Flash-Next bf16 chunk gemv: rows take the warp-per-row path");
-    const int thr = std::min(256, std::max(32, (cols / 8 / 4 + 31) / 32 * 32));
-    // Each (row, token) sum depends only on the thread count and the columns per thread, not on the R x T tile, so the
-    // tile is free to choose (same bits): 8 (8 x 8), 16 (16 x 8, default: 0.47 vs 0.56 ms per 2K-token call, same output hash), 164 (16 x 4), 32 (32 x 2:
-    // measured slower, the weight rows are re-read per 2-token tile).
-    constexpr int tile = 16;  // router GEMV tile (8 / 16 / 32 give the same output bits; 16 fastest)
-    if (rows >= 32 && tile == 32) {
-        constexpr int R = 32, T = 2;
-        fn_gemv_bf16_tiles_k<R, T><<<dim3(unsigned((rows + R - 1) / R), unsigned((tokens + T - 1) / T)), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
-        return;
-    }
-    if (rows >= 16 && tile == 16) {
-        constexpr int R = 16, T = 8;
-        fn_gemv_bf16_tiles_k<R, T><<<dim3(unsigned((rows + R - 1) / R), unsigned((tokens + T - 1) / T)), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
-        return;
-    }
-    if (rows >= 16 && tile == 164) {
-        constexpr int R = 16, T = 4;
-        fn_gemv_bf16_tiles_k<R, T><<<dim3(unsigned((rows + R - 1) / R), unsigned((tokens + T - 1) / T)), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
-        return;
-    }
-    constexpr int T = 8;
-    const unsigned tiles = unsigned((tokens + T - 1) / T);
-    if (rows >= 8) fn_gemv_bf16_tiles_k<8, T><<<dim3(unsigned((rows + 7) / 8), tiles), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
-    else fn_gemv_bf16_tiles_k<1, T><<<dim3(unsigned(rows), tiles), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
-}
 // Top softmax probability of one logit row (1 / sum exp(l - max)): the MTP draft confidence (one block).
-__global__ void fn_softmax_peak_k(const float * x, int n, float * out) {
-    __shared__ float red[32]; const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
-    float m = -INFINITY;
-    for (int i = tid; i < n; i += blockDim.x) m = fmaxf(m, x[i]);
-    for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, d));
-    if (!lane) red[warp] = m; __syncthreads();
-    if (tid < 32) { float v = tid < nw ? red[tid] : -INFINITY; for (int d = 16; d; d >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, d)); if (!tid) red[0] = v; }
+__global__ void fn_softmax_peak_k(const float * x, int n, float * out, uint32_t * out_id) {
+    __shared__ float red[32]; __shared__ uint32_t rid[32];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    float m = -INFINITY; uint32_t bi = 0;
+    for (int i = tid; i < n; i += blockDim.x) { const float v = x[i]; if (v > m || (v == m && uint32_t(i) < bi)) { m = v; bi = uint32_t(i); } }
+    for (int d = 16; d; d >>= 1) { const float ov = __shfl_xor_sync(0xffffffffu, m, d); const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, d); if (ov > m || (ov == m && oi < bi)) { m = ov; bi = oi; } }
+    if (!lane) { red[warp] = m; rid[warp] = bi; } __syncthreads();
+    if (tid < 32) { float v = tid < nw ? red[tid] : -INFINITY; uint32_t vi = tid < nw ? rid[tid] : 0u;
+        for (int d = 16; d; d >>= 1) { const float ov = __shfl_xor_sync(0xffffffffu, v, d); const uint32_t oi = __shfl_xor_sync(0xffffffffu, vi, d); if (ov > v || (ov == v && oi < vi)) { v = ov; vi = oi; } }
+        if (!tid) { red[0] = v; if (out_id) *out_id = vi; } }
     __syncthreads(); const float mx = red[0]; __syncthreads();
-    float s = 0.f;
-    for (int i = tid; i < n; i += blockDim.x) s += __expf(x[i] - mx);
+    float s = 0.f; for (int i = tid; i < n; i += blockDim.x) s += __expf(x[i] - mx);
     for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
     if (!lane) red[warp] = s; __syncthreads();
     if (tid < 32) { float v = tid < nw ? red[tid] : 0.f; for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d); if (!tid) *out = 1.f / v; }
 }
-void fn_softmax_peak(const float * x, int n, float * out, cudaStream_t s) {
+void fn_softmax_peak(const float * x, int n, float * out, cudaStream_t s, uint32_t * out_id) {
     if (n <= 0 || !x || !out) throw std::invalid_argument("Flash-Next softmax peak: invalid shape or pointer");
-    fn_softmax_peak_k<<<1, 1024, 0, s>>>(x, n, out);
+    fn_softmax_peak_k<<<1, 1024, 0, s>>>(x, n, out, out_id);
 }
 void fn_round_bf16(const float * x, __nv_bfloat16 * xb, int64_t n, cudaStream_t s) {
     if (n <= 0) return;
     fn_round_bf16_k<<<unsigned((n / 4 + 255) / 256 + 1), 256, 0, s>>>(x, xb, n);
 }
-// fn_gemv_bf16_chunk with x from fn_round_bf16: same bits; 8 x 8 tiles (0.66 vs 0.79 ms for the 16 x 8 fp32-input kernel
-// on the router's 512 x 2560 x 2048 tokens, RTX 3090)
-void fn_gemv_bf16_chunk_bx(const __nv_bfloat16 * w, const __nv_bfloat16 * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t s) {
-    if (rows <= 0 || cols <= 0 || cols % 8 || tokens <= 0 || ldy < rows || !w || !x || !y) throw std::invalid_argument("Flash-Next bf16 chunk gemv: invalid shape or pointer");
-    if (!(rows <= 16 || (rows <= 1024 && cols >= 1024))) throw std::invalid_argument("Flash-Next bf16 chunk gemv: rows take the warp-per-row path");
-    const int thr = std::min(256, std::max(32, (cols / 8 / 4 + 31) / 32 * 32));
-    constexpr int T = 8;
-    const unsigned tiles = unsigned((tokens + T - 1) / T);
-    if (rows >= 8) fn_gemv_bf16x_tiles_k<8, T><<<dim3(unsigned((rows + 7) / 8), tiles), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
-    else fn_gemv_bf16x_tiles_k<1, T><<<dim3(unsigned(rows), tiles), thr, 0, s>>>(w, x, y, rows, cols, tokens, ldy);
-}
 // block per row (as many blocks as rows: the whole GPU busy at 512 router rows), every token of the call in registers, so
 // each weight is read once per call (the block-per-(row, token) kernel read the matrix once per token; a warp-per-row
 // version left the 3090 at 64 blocks: UD decode 125.6 -> 99.4 tok/s)
-template <int T>
-__global__ void __launch_bounds__(256) fn_gemv_f32_k(const float * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy) {
-    __shared__ float red[8][T];
-    const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const float * wr = w + int64_t(r) * cols;
-    float acc[T] = {};
-    for (int c = tid; c < cols; c += 256) {
-        const float wv = wr[c];
-#pragma unroll
-        for (int t = 0; t < T; ++t) if (t < tokens) acc[t] += wv * x[int64_t(t) * cols + c];
-    }
-#pragma unroll
-    for (int t = 0; t < T; ++t) {
-        float v = acc[t];
-        for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
-        if (lane == 0) red[warp][t] = v;
-    }
+template <int T> __global__ void __launch_bounds__(256) fn_gemv_f32_k(const float * w, const float * w_extra, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy) {
+    __shared__ float red[8][T]; const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float * wr = r < rows ? w + int64_t(r) * cols : w_extra; float acc[T] = {};
+    if ((cols & 3) == 0) { const float4 * wr4 = reinterpret_cast<const float4 *>(wr);
+        for (int c = tid, c4 = cols >> 2; c < c4; c += 256) { const float4 wv = __ldg(wr4 + c);
+            #pragma unroll
+            for (int t = 0; t < T; ++t) if (t < tokens) { const float4 xv = __ldg(reinterpret_cast<const float4 *>(x + int64_t(t) * cols) + c); acc[t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w; } }
+    } else for (int c = tid; c < cols; c += 256) { const float wv = wr[c]; for (int t = 0; t < T; ++t) if (t < tokens) acc[t] += wv * x[int64_t(t) * cols + c]; }
+    #pragma unroll
+    for (int t = 0; t < T; ++t) { float v = acc[t]; for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d); if (!lane) red[warp][t] = v; }
     __syncthreads();
-    if (tid < T && tid < tokens) {
-        float v = 0.f;
-        for (int k = 0; k < 8; ++k) v += red[k][tid];
-        y[int64_t(tid) * ldy + r] = v;
-    }
+    if (tid < T && tid < tokens) { float v = 0.f; for (int k = 0; k < 8; ++k) v += red[k][tid]; y[int64_t(tid) * ldy + r] = v; }
 }
-void fn_gemv_f32_tokens_ld(const float * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t s) {
-    if (rows <= 0 || cols <= 0 || tokens <= 0 || ldy < rows || !w || !x || !y) throw std::invalid_argument("Flash-Next f32 gemv: invalid shape or pointer");
-    const unsigned blocks = unsigned(rows);
+void fn_gemv_f32_tokens_ld(const float * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t s, const float * w_extra) {
+    if (rows <= 0 || cols <= 0 || tokens <= 0 || ldy < rows + (w_extra ? 1 : 0) || !w || !x || !y) throw std::invalid_argument("Flash-Next f32 gemv: invalid shape or pointer");
+    const unsigned blocks = unsigned(rows + (w_extra ? 1 : 0));
     for (int t0 = 0; t0 < tokens; t0 += 8) {
-        const int n = std::min(8, tokens - t0);
-        const float * xt = x + int64_t(t0) * cols; float * yt = y + int64_t(t0) * ldy;
-        if (n <= 1) fn_gemv_f32_k<1><<<blocks, 256, 0, s>>>(w, xt, yt, rows, cols, n, ldy);
-        else if (n <= 2) fn_gemv_f32_k<2><<<blocks, 256, 0, s>>>(w, xt, yt, rows, cols, n, ldy);
-        else if (n <= 4) fn_gemv_f32_k<4><<<blocks, 256, 0, s>>>(w, xt, yt, rows, cols, n, ldy);
-        else fn_gemv_f32_k<8><<<blocks, 256, 0, s>>>(w, xt, yt, rows, cols, n, ldy);
+        const int n = std::min(8, tokens - t0); const float * xt = x + int64_t(t0) * cols; float * yt = y + int64_t(t0) * ldy;
+        if (n <= 1) fn_gemv_f32_k<1><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy);
+        else if (n <= 2) fn_gemv_f32_k<2><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy);
+        else if (n <= 4) fn_gemv_f32_k<4><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy);
+        else fn_gemv_f32_k<8><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy);
     }
 }
-void fn_gemv_f32_tokens(const float * w, const float * x, float * y, int rows, int cols, int tokens, cudaStream_t s) {
-    fn_gemv_f32_tokens_ld(w, x, y, rows, cols, tokens, rows, s);
-}
+void fn_gemv_f32_tokens(const float * w, const float * x, float * y, int rows, int cols, int tokens, cudaStream_t s) { fn_gemv_f32_tokens_ld(w, x, y, rows, cols, tokens, rows, s); }
 void fn_gemv_bf16_tokens(const __nv_bfloat16 * w, const float * x, float * y, int rows, int cols, int tokens, cudaStream_t s, int rpb) {
     if (rows <= 0 || cols <= 0 || cols % 8 || tokens <= 0 || !w || !x || !y) throw std::invalid_argument("Flash-Next bf16 gemv: invalid shape or pointer");
     const int warps = 8, blocks = (rows + warps - 1) / warps;
@@ -2142,17 +1825,6 @@ void fn_gemv_bf16_tokens(const __nv_bfloat16 * w, const float * x, float * y, in
         else bf16_by_tokens<MultiL>(k, unsigned(blocks), warps * 32, s, w, xt, yt, rows, cols, int64_t(rows));
     }
 }
-template <int R> static void bx_rows_by_tokens(int k, unsigned g, int thr, cudaStream_t s, const __nv_bfloat16 * w, const __nv_bfloat16 * xb,
-                                               float * y, int rows, int cols) {
-    switch (k) {
-    case 1: fn_gemv_bf16x_tiles_k<R, 1><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 1, rows); break; case 2: fn_gemv_bf16x_tiles_k<R, 2><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 2, rows); break;
-    case 3: fn_gemv_bf16x_tiles_k<R, 3><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 3, rows); break; case 4: fn_gemv_bf16x_tiles_k<R, 4><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 4, rows); break;
-    case 5: fn_gemv_bf16x_tiles_k<R, 5><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 5, rows); break; case 6: fn_gemv_bf16x_tiles_k<R, 6><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 6, rows); break;
-    case 7: fn_gemv_bf16x_tiles_k<R, 7><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 7, rows); break; default: fn_gemv_bf16x_tiles_k<R, 8><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 8, rows); break;
-    }
-}
-// R: half of fn_gemv_bf16_tokens' rows per block (x is half the bytes; GB10 hyper-connection down 320 x 10240, 3-6 tokens
-// 32-37 -> 29.5-30.5 us with cold weights); R does not change the bits
 bool fn_gemv_bf16x_tokens(const __nv_bfloat16 * w, const __nv_bfloat16 * xb, float * y, int rows, int cols, int tokens, cudaStream_t s) {
     if (rows <= 0 || cols <= 0 || cols % 8 || tokens <= 0 || tokens > 8 || !w || !xb || !y) return false;
     if (!(rows <= 16 || (rows <= 1024 && cols >= 1024))) return false;
@@ -2179,73 +1851,6 @@ void fn_gemv_bf16_tokens_ld(const __nv_bfloat16 * w, const float * x, float * y,
 // The hyper-connection down projection (low_rows rows, silu(x / c) of low_bf16_k as its epilogue: fp32 rows and their BF16
 // image) and the inject projection (streams rows) on the same BF16 image in one launch. Each row's sum is
 // fn_gemv_bf16x_tiles_k's (same threads, columns per thread, reductions); R rows of one segment per block.
-template<int R, int T> __global__ void hc_down_inject_k(const __nv_bfloat16 * wd, const __nv_bfloat16 * wi, const __nv_bfloat16 * x,
-                                                        float * low, __nv_bfloat16 * lowb, float * inject, int low_rows, int streams,
-                                                        int cols, int c) {
-    const int nb0 = (low_rows + R - 1) / R, seg = int(blockIdx.x) >= nb0;
-    const int rows = seg ? streams : low_rows, row0 = (seg ? int(blockIdx.x) - nb0 : int(blockIdx.x)) * R;
-    const __nv_bfloat16 * w = seg ? wi : wd;
-    const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
-    float sum[R][T];
-    #pragma unroll
-    for (int r = 0; r < R; ++r)
-        #pragma unroll
-        for (int t = 0; t < T; ++t) sum[r][t] = 0.f;
-#pragma unroll 4
-    for (int v = threadIdx.x; v < cols / 8; v += blockDim.x) {
-        float xs[T][8];
-        #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const uint4 p = reinterpret_cast<const uint4 *>(x + int64_t(t) * cols)[v];
-            const __nv_bfloat16 * xv = reinterpret_cast<const __nv_bfloat16 *>(&p);
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) xs[t][k] = __bfloat162float(xv[k]);
-        }
-        #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const uint4 packed = reinterpret_cast<const uint4 *>(w + int64_t(min(row0 + r, rows - 1)) * cols)[v];
-            const __nv_bfloat16 * wv = reinterpret_cast<const __nv_bfloat16 *>(&packed);
-            #pragma unroll
-            for (int t = 0; t < T; ++t)
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) sum[r][t] += __bfloat162float(wv[k]) * xs[t][k];
-        }
-    }
-    __shared__ float part[R * T][8];
-    #pragma unroll
-    for (int r = 0; r < R; ++r)
-        #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            float s = sum[r][t];
-            for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
-            if (!lane) part[r * T + t][warp] = s;
-        }
-    __syncthreads();
-    for (int i = threadIdx.x; i < R * T; i += blockDim.x) {
-        const int r = i / T, t = i % T;
-        if (row0 + r >= rows) continue;
-        float s = 0.f;
-        for (int k = 0; k < int(blockDim.x / 32); ++k) s += part[i][k];
-        if (seg) inject[int64_t(t) * streams + row0 + r] = s;
-        else {
-            const int64_t at = int64_t(t) * low_rows + row0 + r;
-            const float v = s / c; const float y = v / (1.f + expf(-v)); low[at] = y; lowb[at] = __float2bfloat16_rn(y);
-        }
-    }
-}
-template <int R> static void down_inject_by_tokens(int k, unsigned g, int thr, cudaStream_t s, const __nv_bfloat16 * wd, const __nv_bfloat16 * wi,
-                                                   const __nv_bfloat16 * x, float * low, __nv_bfloat16 * lowb, float * inject, int lr, int st, int cols, int c) {
-    switch (k) {
-    case 1: hc_down_inject_k<R, 1><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
-    case 2: hc_down_inject_k<R, 2><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
-    case 3: hc_down_inject_k<R, 3><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
-    case 4: hc_down_inject_k<R, 4><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
-    case 5: hc_down_inject_k<R, 5><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
-    case 6: hc_down_inject_k<R, 6><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
-    case 7: hc_down_inject_k<R, 7><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
-    default: hc_down_inject_k<R, 8><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
-    }
-}
 bool hc_down_inject_bf16x(const __nv_bfloat16 * wd, const __nv_bfloat16 * wi, const __nv_bfloat16 * xb, float * low, __nv_bfloat16 * lowb,
                           float * inject, int low_rows, int streams, int cols, int tokens, int c, cudaStream_t s) {
     auto block_rows = [&](int rows) { return rows <= 16 || (rows <= 1024 && cols >= 1024); };  // fn_gemv_bf16x_tokens' shapes
@@ -2259,66 +1864,6 @@ bool hc_down_inject_bf16x(const __nv_bfloat16 * wd, const __nv_bfloat16 * wi, co
     case 2: down_inject_by_tokens<2>(tokens, g, thr, s, wd, wi, xb, low, lowb, inject, low_rows, streams, cols, c); break;
     case 4: down_inject_by_tokens<4>(tokens, g, thr, s, wd, wi, xb, low, lowb, inject, low_rows, streams, cols, c); break;
     default: down_inject_by_tokens<8>(tokens, g, thr, s, wd, wi, xb, low, lowb, inject, low_rows, streams, cols, c); break;
-    }
-    return true;
-}
-// The hyper-connection up projection (fn_gemv_bf16_short_k: 8 lanes per row, the same per-row sums) and hc_mix in one launch:
-// a block holds the 4 streams' rows of 8 columns, keeps their logits in shared memory and mixes them as mix_k does.
-// mixed_h / mixed_b (optional): the FP16 / BF16 images of the mixed rows (what a conversion gives).
-template<int T> __global__ void __launch_bounds__(256) hc_up_mix_k(const __nv_bfloat16 * w, const float * x, const float * norm, float * out,
-                                                                   __half * outh, __nv_bfloat16 * outb, int h, int cols) {
-    constexpr int c = 4;
-    const int g = threadIdx.x / 8, sub = threadIdx.x & 7, stream = g / 8, j0 = blockIdx.x * 8, row = stream * h + j0 + g % 8;
-    const uint4 * wr = reinterpret_cast<const uint4 *>(w + int64_t(row) * cols);
-    float sum[T];
-    #pragma unroll
-    for (int t = 0; t < T; ++t) sum[t] = 0.f;
-#pragma unroll 4  // several columns' weight loads in flight (one accumulation order per sum, as short_k)
-    for (int v = sub; v < cols / 8; v += 8) {
-        const uint4 packed = wr[v];
-        const __nv_bfloat16 * wv = reinterpret_cast<const __nv_bfloat16 *>(&packed);
-        #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const float4 xa = reinterpret_cast<const float4 *>(x + int64_t(t) * cols)[2 * v], xb = reinterpret_cast<const float4 *>(x + int64_t(t) * cols)[2 * v + 1];
-            const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) sum[t] += __bfloat162float(wv[k]) * __bfloat162float(__float2bfloat16_rn(xs[k]));
-        }
-    }
-    __shared__ float lg[T][c][8];
-    #pragma unroll
-    for (int t = 0; t < T; ++t) {
-        for (int d = 4; d; d >>= 1) sum[t] += __shfl_xor_sync(0xffffffffu, sum[t], d);
-        if (!sub) lg[t][stream][g % 8] = sum[t];
-    }
-    __syncthreads();
-    if (threadIdx.x >= T * 8) return;
-    const int t = threadIdx.x / 8, jj = threadIdx.x % 8, j = j0 + jj;
-    float acc = 0.f;
-    for (int st = 0; st < c; ++st) {
-        const int64_t at = (int64_t(t) * c + st) * h + j;
-        const float gate = 1.f / (1.f + expf(-lg[t][st][jj]));
-        acc = __fadd_rn(acc, __fmul_rn(norm[at], gate));
-    }
-    const float v = acc / c; const int64_t o = int64_t(t) * h + j;
-    out[o] = v; if (outh) outh[o] = __float2half_rn(v);
-    if (outb) outb[o] = __float2bfloat16_rn(v);
-}
-bool hc_up_mix_bf16(const __nv_bfloat16 * w, const float * low, const float * norm, float * mixed, __half * mixed_h, __nv_bfloat16 * mixed_b,
-                    int h, int c, int low_rows, int tokens, cudaStream_t s) {
-    const int rows = h * c;  // fn_gemv_bf16_tokens' short-row path: !few, cols <= 512, rows >= 2048
-    if (!w || !low || !norm || !mixed || c != 4 || h <= 0 || h % 8 || low_rows <= 0 || low_rows % 8 || low_rows > 512 || rows < 2048 ||
-        tokens <= 0 || tokens > 8) return false;
-    const unsigned g = unsigned(h / 8);
-    switch (tokens) {
-    case 1: hc_up_mix_k<1><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
-    case 2: hc_up_mix_k<2><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
-    case 3: hc_up_mix_k<3><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
-    case 4: hc_up_mix_k<4><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
-    case 5: hc_up_mix_k<5><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
-    case 6: hc_up_mix_k<6><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
-    case 7: hc_up_mix_k<7><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
-    default: hc_up_mix_k<8><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
     }
     return true;
 }
@@ -2346,7 +1891,7 @@ void fn_moe_hc_combine_to(const __nv_bfloat16 * r, const float * w, const float 
 // then k rows, whose warp also converts the same v row). The same floats as fn_norm_rope + f32_to_bf16 + the row copies.
 __global__ void fn_attention_prep_k(const float * qg, const float * k, const float * v, const float * qw, const float * kw, float * q,
                                     __nv_bfloat16 * kc, __nv_bfloat16 * vc, const float2 * tab, int heads, int kvheads, int dim, int n,
-                                    int rotary, float eps) {
+                                    int rotary, float eps, const int * d_pos = nullptr) {
     const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31, qrows = heads * n;
     if (row >= qrows + kvheads * n) return;
     const bool is_q = row < qrows;
@@ -2358,16 +1903,20 @@ __global__ void fn_attention_prep_k(const float * qg, const float * k, const flo
     for (int step = 16; step; step >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, step);
     const float inv = rsqrtf(ss / dim + eps);
     const int half = rotary / 2;
+    const int pos = d_pos ? *d_pos : 0;
+    const float2 * tab_p = tab + int64_t(pos) * half;
+    __nv_bfloat16 * kc_p = kc + int64_t(pos) * kvheads * dim;
+    __nv_bfloat16 * vc_p = vc + int64_t(pos) * kvheads * dim;
     for (int d = lane; d < dim; d += 32) {
         float val = __fmul_rn(__fmul_rn(src[d], inv), weight[d]);
         if (d < rotary) {
-            const float2 cs = tab[int64_t(token) * half + d % half];
+            const float2 cs = tab_p[int64_t(token) * half + d % half];
             const float cosine = cs.x, sine = cs.y;
             const float other = __fmul_rn(__fmul_rn(src[d < half ? d + half : d - half], inv), weight[d < half ? d + half : d - half]);
             val = d < half ? val * cosine - other * sine : val * cosine + other * sine;
         }
         if (is_q) q[int64_t(r) * dim + d] = val;
-        else { kc[int64_t(r) * dim + d] = __float2bfloat16_rn(val); vc[int64_t(r) * dim + d] = __float2bfloat16_rn(v[int64_t(r) * dim + d]); }
+        else { kc_p[int64_t(r) * dim + d] = __float2bfloat16_rn(val); vc_p[int64_t(r) * dim + d] = __float2bfloat16_rn(v[int64_t(r) * dim + d]); }
     }
 }
 bool fn_attention_prep(const float * qg, const float * k, const float * v, const float * q_weight, const float * k_weight, float * q,
@@ -2381,6 +1930,20 @@ bool fn_attention_prep(const float * qg, const float * k, const float * v, const
     const int rows = (heads + kvheads) * n;
     fn_attention_prep_k<<<(rows + 7) / 8, 256, 0, s>>>(qg, k, v, q_weight, k_weight, q, k_cache, v_cache, tab + size_t(pos) * (rot / 2), heads,
                                                       kvheads, dim, n, rot, eps);
+    return true;
+}
+bool fn_attention_prep_dpos(const float * qg, const float * k, const float * v, const float * q_weight, const float * k_weight, float * q,
+                            __nv_bfloat16 * k_cache_base, __nv_bfloat16 * v_cache_base, int heads, int kvheads, int dim, int n,
+                            const int * d_pos, int max_pos, int rot, float theta, float eps, cudaStream_t s) {
+    if (heads <= 0 || kvheads <= 0 || dim <= 0 || n <= 0 || n >= 64 || !d_pos || max_pos < 0 || rot < 2 || rot > dim || rot % 2 ||
+        !std::isfinite(theta) || theta <= 0.f || !std::isfinite(eps) || eps <= 0.f || !qg || !k || !v || !q_weight || !k_weight || !q ||
+        !k_cache_base || !v_cache_base)
+        throw std::invalid_argument("Flash-Next attention prep dpos: invalid shape, pointer or epsilon");
+    const float2 * tab = fn_rope_positions(int64_t(max_pos) + n - 1, rot, theta, s);
+    if (!tab) return false;
+    const int rows = (heads + kvheads) * n;
+    fn_attention_prep_k<<<(rows + 7) / 8, 256, 0, s>>>(qg, k, v, q_weight, k_weight, q, k_cache_base, v_cache_base, tab, heads,
+                                                      kvheads, dim, n, rot, eps, d_pos);
     return true;
 }
 } // namespace tqllm_cuda

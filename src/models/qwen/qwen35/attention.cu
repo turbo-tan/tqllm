@@ -6,6 +6,8 @@
 #include "qwen2_kernels.cuh"
 #include "qwen35_kernels.cuh"
 #include "attention_gen_kernels.cuh"
+#include "attn_route.hpp"
+#include "attn_volta.cuh"
 
 #include <math_constants.h>
 #include <cstdlib>
@@ -169,9 +171,7 @@ __global__ void turbo3_inverse_multi_k(__nv_bfloat16 * data, int heads, int dim,
 
 __device__ __forceinline__ void mma_bf16(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                          uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    tqllm_dev::mma_f32_bf16_k16r(c[0], c[1], c[2], c[3], a0, a1, a2, a3, b0, b1);
 }
 
 __device__ __forceinline__ uint32_t pack_bf16(float x, float y) {
@@ -180,7 +180,7 @@ __device__ __forceinline__ uint32_t pack_bf16(float x, float y) {
 }
 
 __device__ __forceinline__ void cp_async16(void * dst, const void * src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src));
+    tqllm_dev::cp_async_cg16(dst, src);
 }
 
 // Block = 8 warps (DIM == 256), rows = nq * group <= 48 (3 m-tiles). BF16 tensor cores (m16n8k16), work balanced
@@ -193,7 +193,9 @@ __device__ __forceinline__ void cp_async16(void * dst, const void * src) {
 // SEL (QSA, qwen35_qsa.cuh): grid z = one row of the verify block; its keys are the 4 positions of each of its selected
 // blocks sel[z][512], in that order, in place of the cache positions below its split point. A row whose split point is
 // below `from` is left alone (a dense row). The row's partials depend on its own query and selection only.
-template <int DIM, bool Q8, bool TURBO3V, bool SEL = false>
+// SB: one K/V tile buffer instead of two (stage, wait, compute, then stage the next): for GPUs whose shared memory per
+// block is below the double-buffered size (V100: 96 KB); same arithmetic, so the same output bits.
+template <int DIM, bool Q8, bool TURBO3V, bool SEL = false, bool SB = false>
 __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const void * kc_, const void * vc_,
                                                  const __half * ksc, const __half * vsc, float * part,
                                                  const int * dseq0, int nq, int heads, int kvheads, float scale,
@@ -212,17 +214,18 @@ __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const 
     constexpr int KS = DIM + 8;        // row stride (bf16): 528 B -> conflict-free ldmatrix rows
     constexpr int SCS = MQ_TILE + 4;   // score row stride (floats): rows start on different banks
     __nv_bfloat16 * qs = reinterpret_cast<__nv_bfloat16 *>(smem_raw);            // [MAXROWS][KS]
-    constexpr int NB = Q8 ? 1 : 2;                                               // BF16 tile buffers
+    constexpr int NB = (Q8 || SB) ? 1 : 2;                                       // BF16 tile buffers
     static_assert(!TURBO3V, "Turbo3 V is served by attn_ctv_k");
     constexpr bool Q8V = Q8 && !TURBO3V;                                         // int8 V (else Turbo3 V)
     constexpr int V3B = (DIM / 128) * 50;                                        // Turbo3 V bytes per key
     __nv_bfloat16 * kbuf = qs + MQ_MAXROWS * KS;                                 // [NB][TILE][KS]
     __nv_bfloat16 * vbuf = kbuf + NB * MQ_TILE * KS;                             // [NB][TILE][KS]
+    constexpr int NB8 = SB ? 1 : 2;                                              // int8 stage buffers
     int8_t * k8 = reinterpret_cast<int8_t *>(vbuf + NB * MQ_TILE * KS);          // Q8: [2][TILE][DIM]
-    int8_t * v8 = k8 + (Q8 ? 2 * MQ_TILE * DIM : 0);                             // Q8V: [2][TILE][DIM]
-    __half * kss = reinterpret_cast<__half *>(v8 + (Q8V ? 2 * MQ_TILE * DIM : 0)); // Q8: [2][TILE][DIM / 32]
-    __half * vss = kss + (Q8 ? 2 * MQ_TILE * (DIM / 32) : 0);                     // Q8V: [2][TILE][DIM / 32]
-    uint8_t * v3s = reinterpret_cast<uint8_t *>(vss + (Q8V ? 2 * MQ_TILE * (DIM / 32) : 0)); // T3V: [2][TILE][V3B]
+    int8_t * v8 = k8 + (Q8 ? NB8 * MQ_TILE * DIM : 0);                             // Q8V: [2][TILE][DIM]
+    __half * kss = reinterpret_cast<__half *>(v8 + (Q8V ? NB8 * MQ_TILE * DIM : 0)); // Q8: [2][TILE][DIM / 32]
+    __half * vss = kss + (Q8 ? NB8 * MQ_TILE * (DIM / 32) : 0);                     // Q8V: [2][TILE][DIM / 32]
+    uint8_t * v3s = reinterpret_cast<uint8_t *>(vss + (Q8V ? NB8 * MQ_TILE * (DIM / 32) : 0)); // T3V: [2][TILE][V3B]
     float * lut = reinterpret_cast<float *>(v3s + (TURBO3V ? (2 * MQ_TILE * V3B + 15) / 16 * 16 : 0));
     float * sc = lut + (TURBO3V ? 8 : 0);                                        // [MAXROWS][SCS]
     const auto * kc = static_cast<const __nv_bfloat16 *>(kc_), * vc = static_cast<const __nv_bfloat16 *>(vc_);
@@ -249,6 +252,7 @@ __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const 
     auto sh = [](const void * p) { return uint32_t(__cvta_generic_to_shared(p)); };
 
     auto stage = [&](int buf, int t0) {
+        if constexpr (SB) buf = 0;
         const int n = min(MQ_TILE, end - t0);
         if constexpr (Q8) {
             for (int i = t; i < MQ_TILE * (DIM / 16); i += blockDim.x) {
@@ -264,7 +268,7 @@ __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const 
                 cp_async16(kss + (buf * MQ_TILE + t) * (DIM / 32), ksc + si);
                 if constexpr (Q8V) cp_async16(vss + (buf * MQ_TILE + t) * (DIM / 32), vsc + si);
             }
-            asm volatile("cp.async.commit_group;\n" ::);
+            tqllm_dev::cp_async_commit();
         } else {
             for (int i = t; i < MQ_TILE * (DIM / 8); i += blockDim.x) {
                 const int p = i / (DIM / 8), c = i % (DIM / 8);
@@ -280,7 +284,7 @@ __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const 
                     *reinterpret_cast<uint4 *>(dv) = make_uint4(0, 0, 0, 0);
                 }
             }
-            asm volatile("cp.async.commit_group;\n" ::);
+            tqllm_dev::cp_async_commit();
         }
     };
     if (beg < end) stage(0, beg);
@@ -305,13 +309,15 @@ __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const 
         for (int j = 0; j < 4; ++j) o[m][j][0] = o[m][j][1] = o[m][j][2] = o[m][j][3] = 0.f;
 
     int buf = 0;
-    for (int t0 = beg; t0 < end; t0 += stride, buf ^= 1) {
+    for (int t0 = beg; t0 < end; t0 += stride, buf ^= (SB ? 0 : 1)) {
         const int n = min(MQ_TILE, end - t0);
-        if (t0 + stride < end) {
+        if (SB) {
+            tqllm_dev::cp_async_wait<0>();  // single buffer: this tile only; the next is staged after the compute
+        } else if (t0 + stride < end) {
             stage(buf ^ 1, t0 + stride);
-            asm volatile("cp.async.wait_group 1;\n" ::);
+            tqllm_dev::cp_async_wait<1>();
         } else {
-            asm volatile("cp.async.wait_group 0;\n" ::);
+            tqllm_dev::cp_async_wait<0>();
         }
         __syncthreads();
         if constexpr (Q8) {  // int8 x per-32 scale -> BF16 tiles (zero tail rows: 0 * stale NaN in the MMA)
@@ -338,15 +344,13 @@ __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const 
             if constexpr (Q8V) conv(v8, vss, vbuf);
             __syncthreads();
         }
-        const __nv_bfloat16 * ks = kbuf + (Q8 ? 0 : buf) * MQ_TILE * KS, * vs = vbuf + (Q8 ? 0 : buf) * MQ_TILE * KS;
+        const __nv_bfloat16 * ks = kbuf + (Q8 || SB ? 0 : buf) * MQ_TILE * KS, * vs = vbuf + (Q8 || SB ? 0 : buf) * MQ_TILE * KS;
         {
         float c[2][4] = {};
 #pragma unroll
             for (int kk = 0; kk < DIM / 16; kk += 2) {
                 uint32_t b[4];  // keys nt*8 .. +7, dims kk*16 .. kk*16+31
-                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                             : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
-                             : "r"(sh(ks + (nt * 8 + lane % 8) * KS + kk * 16 + (lane / 8) * 8)));
+                tqllm_dev::ldsm_r<4, false>(b[0], b[1], b[2], b[3], tqllm_dev::shared_ptr(sh(ks + (nt * 8 + lane % 8) * KS + kk * 16 + (lane / 8) * 8)));
 #pragma unroll
                 for (int mm = 0; mm < 2; ++mm) {
                     if (mm >= m_n || m_lo + mm >= mt) break;
@@ -354,9 +358,7 @@ __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const 
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
                         uint32_t a[4];
-                        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                                     : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
-                                     : "r"(sh(qs + (m * 16 + lane % 16) * KS + (kk + h) * 16 + (lane / 16) * 8)));
+                        tqllm_dev::ldsm_r<4, false>(a[0], a[1], a[2], a[3], tqllm_dev::shared_ptr(sh(qs + (m * 16 + lane % 16) * KS + (kk + h) * 16 + (lane / 16) * 8)));
                         mma_bf16(c[mm], a[0], a[1], a[2], a[3], b[2 * h], b[2 * h + 1]);
                     }
                 }
@@ -417,9 +419,7 @@ __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const 
             uint32_t b[2][4];  // ldmatrix.trans: V[key][dim] -> B fragments of n-tiles (0,1) and (2,3)
 #pragma unroll
             for (int jp = 0; jp < 2; ++jp)
-                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                             : "=r"(b[jp][0]), "=r"(b[jp][1]), "=r"(b[jp][2]), "=r"(b[jp][3])
-                             : "r"(sh(vs + (kk * 16 + lane % 16) * KS + d0 + jp * 16 + (lane / 16) * 8)));
+                tqllm_dev::ldsm_r<4, true>(b[jp][0], b[jp][1], b[jp][2], b[jp][3], tqllm_dev::shared_ptr(sh(vs + (kk * 16 + lane % 16) * KS + d0 + jp * 16 + (lane / 16) * 8)));
             const int p = kk * 16 + tig * 2;
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
@@ -432,6 +432,8 @@ __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const 
             }
         }
         __syncthreads();
+        if constexpr (SB)
+            if (t0 + stride < end) stage(0, t0 + stride);
     }
     // partial layout (shared with attn_gen_merge_k): [z][head][split][DIM + 2]
     auto out = [&](int r) { return part + ((int64_t(r / g) * heads + kh * g + r % g) * pstride + split) * (DIM + 2); };

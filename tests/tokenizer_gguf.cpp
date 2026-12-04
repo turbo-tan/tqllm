@@ -46,8 +46,8 @@ std::string mock(const std::string & dir, const std::string & pre) {
     w.kv_str("general.architecture", "qwen35");
     w.kv_str("tokenizer.ggml.model", "gpt2");
     w.kv_str("tokenizer.ggml.pre", pre);
-    w.kv_strs("tokenizer.ggml.tokens", {"h", "e", "l", "o", "\xc4\xa0", "he", "ll", "hell", "hello", "<|im_end|>", "[PAD10]", "\xc4\xa0h", "<think>"});
-    w.kv_i32s("tokenizer.ggml.token_type", {1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 5, 1, 4});
+    w.kv_strs("tokenizer.ggml.tokens", {"h", "e", "l", "o", "\xc4\xa0", "he", "ll", "hell", "hello", "<|im_end|>", "[PAD10]", "\xc4\xa0h", "<think>", "helo"});
+    w.kv_i32s("tokenizer.ggml.token_type", {1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 5, 1, 4, 1});
     w.kv_strs("tokenizer.ggml.merges", {"h e", "l l", "he ll", "hell o", "\xc4\xa0 h"});
     w.kv_u32("tokenizer.ggml.eos_token_id", 9);
     const auto path = dir + "/mock_" + pre + ".gguf";
@@ -87,6 +87,13 @@ int main() {
     try { pad_special = t.encode("[PAD10]") == std::vector<uint32_t>{10}; } catch (const std::exception &) {}
     check(!pad_special, "unused padding token is not matched as a special");
     check(t.decode({8, 9, 8}) == "hellohello", "decode skips specials: " + t.decode({8, 9, 8}));
+    check(t.encode("helo") == std::vector<uint32_t>{5, 2, 3}, "qwen35: no merge reaches the piece 'helo': " + join(t.encode("helo")));
+
+    tqllm::Tokenizer q4;  // pre "qwen4": Qwen3.5's split with ignore_merges (a pre-token that is a piece is one token)
+    q4.load(mock(dir.string(), "qwen4"));
+    check(q4.encode("helo") == std::vector<uint32_t>{13}, "qwen4 ignore_merges: 'helo' is one piece: " + join(q4.encode("helo")));
+    check(q4.encode("hel") == std::vector<uint32_t>{5, 2}, "qwen4: a pre-token that is no piece still merges: " + join(q4.encode("hel")));
+    check(q4.encode("helo hello") == std::vector<uint32_t>{13, 4, 8}, "qwen4: words: " + join(q4.encode("helo hello")));
 
     bool threw = false;
     try { tqllm::Tokenizer bad; bad.load(mock(dir.string(), "llama-bpe")); } catch (const std::exception &) { threw = true; }

@@ -1,4 +1,6 @@
 // Dedup grouped expert matvec (one block per unique expert) must equal the per-assignment grouped matvec bit for bit.
+#include "device_caps.hpp"
+#include "volta_expert.hpp"
 #include "weight_format.hpp"
 #include "gguf.hpp"
 #include "quant_kernels.cuh"
@@ -72,6 +74,10 @@ static void run(uint32_t type, int rows, int cols, bool per_expert, const std::v
     const auto * format = weight_format(type); require(format, "format");
     const Mat m = format->load(raw, experts * rows, cols, up, nullptr);
     require(m.fmt->has_expert_matvec() && m.fmt->has_expert_dedup(), "native format lacks grouped / dedup kernels");
+    if (!tqllm::has_mma_m16n8() && !tqllm_cuda::volta::ex_supported(m.fmt->u4h_id())) {  // Volta: volta_expert.cu formats only
+        std::printf("dedup %s: skipped below sm_80 (no Volta expert kernel for this format)\n", m.fmt->name());
+        return;
+    }
     const int A = int(slots.size());
     Device<int> ids(A); ids.put(slots);
     std::vector<__half> x(size_t(cols) * (per_expert ? A : n));
