@@ -44,7 +44,7 @@ struct Tq3_4s final : WeightFormat {
         tqllm_cuda::tq3_dequant_h(m.p, out, m.rows, m.cols, s);
     }
     size_t row_bytes(int cols) const override { return size_t(cols) / 32 * 16; }  // 16-byte blocks of 32, scale inline
-    bool has_gemm() const override { return true; }
+    bool has_gemm() const override { return tqllm::has_mma_m16n8(); }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
         tqllm_cuda::tq3_gemm_h(m.p, x, y, m.rows, m.cols, n, s);
         return true;

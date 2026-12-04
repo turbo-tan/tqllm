@@ -45,7 +45,7 @@ struct Tq3 final : WeightFormat {
     }
     // TQLLM_DEBUG=tq_gemm:off: no native GEMM (the pre-GEMM dequant + cuBLAS path, for A/B and the KLD reference)
     static bool gemm_off() { const std::string * v = tqllm::debug_value("tq_gemm"); return v && *v == "off"; }
-    bool has_gemm() const override { return !gemm_off(); }
+    bool has_gemm() const override { return !gemm_off() && tqllm::has_mma_m16n8(); }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
         if (m.cols % 128 || gemm_off()) return false;
         tqllm_cuda::tq4b3_gemm_h(static_cast<const uint8_t *>(m.p), static_cast<const __half *>(m.aux), x, y, m.rows, m.cols, n, m.rows, s);

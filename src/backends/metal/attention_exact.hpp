@@ -31,7 +31,8 @@ inline int exact_chunk(int t) {
 
 inline bool exact_attention_fits(const mlx::core::array& q, const mlx::core::array& k) {
     return q.ndim() == 4 && k.ndim() == 4 && q.shape(2) >= 1 && q.shape(2) <= 16 && q.shape(3) == 256 &&
-           q.shape(1) == 6 * k.shape(1) && k.dtype() == mlx::core::bfloat16 && k.shape(2) % kExactTile == 0;
+           k.shape(1) > 0 && q.shape(1) >= k.shape(1) && q.shape(1) % k.shape(1) == 0 &&
+           (q.shape(1) / k.shape(1)) <= 16 && k.dtype() == mlx::core::bfloat16 && k.shape(2) % kExactTile == 0;
 }
 
 // Per-row plan [16, 2 + kExactTail] int32: T (keys below run on the matrix unit), the loop's key count, then its key
@@ -69,7 +70,8 @@ inline mlx::core::array decode_attention_exact(const mlx::core::array& q, const 
     namespace mx = mlx::core;
     const int heads = q.shape(1), n = q.shape(2), dim = q.shape(3), kvh = k.shape(1), cap = k.shape(2);
     if (!exact_attention_fits(q, k) || v.shape() != k.shape() || v.dtype() != k.dtype() || length < n || length > cap)
-        throw std::invalid_argument("exact attention: 1-16 rows, 6 query heads per KV head, head dim 256, BF16 cache");
+        throw std::invalid_argument("exact attention: 1-16 rows, GQA <= 16 query heads per KV head, head dim 256, BF16 cache");
+    const int gqa = heads / kvh, rkh = 16 * gqa;
     const int prefix = length - n;
     // the matrix-unit keys of any row end at or below the deepest row's T: chunks up to that bound
     const int deepest = prefix + n - 1 - 15, bound = deepest > 0 ? deepest / kExactTile * kExactTile : 0;
@@ -90,9 +92,9 @@ inline mlx::core::array decode_attention_exact(const mlx::core::array& q, const 
     static auto attend = mx::fast::metal_kernel("tqllm_attn_exact", {"QB", "K", "V", "PLAN", "P", "SC"}, {"PO", "PM", "PL"}, R"METAL(
     using namespace mpp::tensor_ops;
     const ushort sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    const int c = int(threadgroup_position_in_grid.y), kh = int(threadgroup_position_in_grid.z) / (6 / HPT);
+    const int c = int(threadgroup_position_in_grid.y), kh = int(threadgroup_position_in_grid.z) / (GQA / HPT);
     const int BOUND = P[0], CH = P[1], NCH = P[2], CAP = P[3], QMIN = P[5];
-    const int head = int(threadgroup_position_in_grid.z) % (6 / HPT) * HPT + sg;
+    const int head = int(threadgroup_position_in_grid.z) % (GQA / HPT) * HPT + sg;
     const short fm = ((lane >> 2) & 4) | ((lane >> 1) & 3), fn = ((((lane >> 2) & 2) | (lane & 1)) * 4);
     // rows whose own chunk size is not this launch's see no matrix-unit keys here
     const int r0 = PLAN[fm * PW], r1 = PLAN[(fm + 8) * PW];
@@ -101,7 +103,7 @@ inline mlx::core::array decode_attention_exact(const mlx::core::array& q, const 
     while (c1 * 32 < r1) c1 *= 2;
     const int t0 = c0 == CH && r0 < QMIN ? r0 : 0, t1 = c1 == CH && r1 < QMIN ? r1 : 0;
     const float sc = SC;
-    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ((device bfloat*)QB + (size_t(kh) * 96 + head * 16) * 256,
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ((device bfloat*)QB + (size_t(kh) * RKH + head * 16) * 256,
                                                                  dextents<int32_t, 2>(256, 16));
     tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tK((device bfloat*)K + size_t(kh) * CAP * 256, dextents<int32_t, 2>(256, CAP));
     tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tV((device bfloat*)V + size_t(kh) * CAP * 256, dextents<int32_t, 2>(256, CAP));
@@ -149,7 +151,7 @@ inline mlx::core::array decode_attention_exact(const mlx::core::array& q, const 
         opO.run(Pin, va, Oa);
         opO.run(Pin, vb, Ob);
     }
-    const size_t base = (size_t(kh) * NCH + c) * 96 + head * 16;
+    const size_t base = (size_t(kh) * NCH + c) * RKH + head * 16;
     for (int g = 0; g < 16; g++) {
         const int r = fm + (g & 1) * 8, col = (g >> 1) * 16 + fn;
         *(device float4*)(PO + (base + r) * 256 + col) = float4(Oa[4 * g], Oa[4 * g + 1], Oa[4 * g + 2], Oa[4 * g + 3]);
@@ -161,9 +163,9 @@ inline mlx::core::array decode_attention_exact(const mlx::core::array& q, const 
     static auto scores = mx::fast::metal_kernel("tqllm_attn_exact_scores", {"QB", "K", "PLAN", "P", "SC"}, {"TS"}, R"METAL(
     const uint j = thread_position_in_grid.x, r = thread_position_in_grid.y, kh = thread_position_in_grid.z;
     const int t = int(r) & 15, CAP = P[3];
-    const size_t o = (size_t(kh) * 96 + r) * TAIL + j;
+    const size_t o = (size_t(kh) * RKH + r) * TAIL + j;
     if (int(j) >= PLAN[t * PW + 1]) {TS[o] = -INFINITY; return;}
-    const device bfloat16_t* qr = QB + (size_t(kh) * 96 + r) * 256;
+    const device bfloat16_t* qr = QB + (size_t(kh) * RKH + r) * 256;
     const device bfloat16_t* kr = K + (size_t(kh) * CAP + size_t(PLAN[t * PW + 2 + j])) * 256;
     float s = 0.0f;
     for (int d = 0; d < 256; ++d) s = fma(float(qr[d]), float(kr[d]), s);
@@ -176,7 +178,7 @@ inline mlx::core::array decode_attention_exact(const mlx::core::array& q, const 
     if (t >= N) return;
     float m = -INFINITY, den = 0.0f, acc = 0.0f;
     for (int c = 0; c < NCH; ++c) {
-        const size_t i = (size_t(kh) * NCH + c) * 96 + r;
+        const size_t i = (size_t(kh) * NCH + c) * RKH + r;
         const float mc = PM[i];
         if (!(mc > -INFINITY)) continue;
         const float nm = max(m, mc), a = m == nm ? 1.0f : exp(m - nm), b = mc == nm ? 1.0f : exp(mc - nm);
@@ -185,7 +187,7 @@ inline mlx::core::array decode_attention_exact(const mlx::core::array& q, const 
         m = nm;
     }
     const int count = PLAN[t * PW + 1];
-    const device float* ts = TS + (size_t(kh) * 96 + r) * TAIL;
+    const device float* ts = TS + (size_t(kh) * RKH + r) * TAIL;
     for (int j = 0; j < count; ++j) {
         const float s = ts[j], nm = max(m, s), a = m == nm ? 1.0f : exp(m - nm), p = s == nm ? 1.0f : exp(s - nm);
         const float vv = float(V[(size_t(kh) * CAP + size_t(PLAN[t * PW + 2 + j])) * 256 + e]);
@@ -193,14 +195,15 @@ inline mlx::core::array decode_attention_exact(const mlx::core::array& q, const 
         acc = acc * a + p * vv;
         m = nm;
     }
-    Y[((size_t(kh) * 6 + h) * N + t) * 256 + e] = den > 0.0f ? float(bfloat16_t(acc / den)) : 0.0f;
+    Y[((size_t(kh) * GQA + h) * N + t) * 256 + e] = den > 0.0f ? float(bfloat16_t(acc / den)) : 0.0f;
 )METAL");
     auto qb = mx::astype(q, mx::bfloat16);
     if (n < 16) qb = mx::concatenate({qb, mx::zeros({1, heads, 16 - n, dim}, mx::bfloat16)}, 2);
-    qb = mx::reshape(qb, {kvh, 96, dim});
+    qb = mx::reshape(qb, {kvh, rkh, dim});
     const auto SC = mx::array(scale);
-    constexpr int hpt = 2;  // query heads per threadgroup, as the split kernel (j1762 / j1763)
-    const std::vector<std::pair<std::string, mx::fast::TemplateArg>> consts = {{"PW", 2 + kExactTail}, {"TAIL", kExactTail}};
+    const int hpt = (gqa % 2 == 0) ? 2 : 1;  // query heads per threadgroup, as the split kernel (j1762 / j1763)
+    const std::vector<std::pair<std::string, mx::fast::TemplateArg>> consts = {
+        {"PW", 2 + kExactTail}, {"TAIL", kExactTail}, {"GQA", gqa}, {"RKH", rkh}};
     // partials of every launch side by side on the chunk axis; a row's chunks outside its own launch hold no keys
     std::vector<mx::array> po, pm, pl;
     int nch = 0;
@@ -208,10 +211,10 @@ inline mlx::core::array decode_attention_exact(const mlx::core::array& q, const 
         const int nc = std::max(1, (bound + ch - 1) / ch);
         const std::vector<int32_t> p = {bound, ch, nc, cap, n, qmin};
         auto parts = attend({qb, k, v, plan, mx::array(p.data(), {6}, mx::int32), SC},
-                            {{kvh, nc, 96, dim}, {kvh, nc, 96}, {kvh, nc, 96}}, {mx::float32, mx::float32, mx::float32},
-                            {32 * hpt, nc, kvh * (6 / hpt)}, {32 * hpt, 1, 1},
-                            {{"HPT", hpt}, {"PW", 2 + kExactTail}, {"CH0", kExactChunk}}, std::nullopt, false,
-                            mx::Device(mx::Device::gpu));
+                            {{kvh, nc, rkh, dim}, {kvh, nc, rkh}, {kvh, nc, rkh}}, {mx::float32, mx::float32, mx::float32},
+                            {32 * hpt, nc, kvh * (gqa / hpt)}, {32 * hpt, 1, 1},
+                            {{"HPT", hpt}, {"PW", 2 + kExactTail}, {"CH0", kExactChunk}, {"GQA", gqa}, {"RKH", rkh}},
+                            std::nullopt, false, mx::Device(mx::Device::gpu));
         po.push_back(parts[0]); pm.push_back(parts[1]); pl.push_back(parts[2]);
         nch += nc;
     }
@@ -219,16 +222,16 @@ inline mlx::core::array decode_attention_exact(const mlx::core::array& q, const 
         auto qq = qsa->q;
         if (n < 16) qq = mx::concatenate({qq, mx::zeros({16 - n, kQsaHeads, kQsaDim}, mx::float32)}, 0);
         const auto sel = qsa_select(qq, qsa->blocks, plan, n, bound / kQsaBlock, 2 + kExactTail, qsa->from);
-        auto parts = qsa_partials(qb, k, v, sel, plan, n, 2 + kExactTail, SC, qsa->from);
+        auto parts = qsa_partials(qb, k, v, sel, plan, n, 2 + kExactTail, SC, qsa->from, gqa);
         po.push_back(parts[0]); pm.push_back(parts[1]); pl.push_back(parts[2]);
         nch += kQsaChunks;
     }
     if (po.size() > 1) po = {mx::concatenate(po, 1)}, pm = {mx::concatenate(pm, 1)}, pl = {mx::concatenate(pl, 1)};
     const std::vector<int32_t> p = {bound, 0, nch, cap, n};
     const auto P = mx::array(p.data(), {5}, mx::int32);
-    auto ts = scores({qb, k, plan, P, SC}, {{kvh, 96, kExactTail}}, {mx::float32}, {kExactTail, 96, kvh}, {kExactTail, 1, 1},
+    auto ts = scores({qb, k, plan, P, SC}, {{kvh, rkh, kExactTail}}, {mx::float32}, {kExactTail, rkh, kvh}, {kExactTail, 1, 1},
                      consts, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
-    return merge({po[0], pm[0], pl[0], ts, v, plan, P}, {{1, heads, n, dim}}, {mx::float32}, {256, 96, kvh}, {256, 1, 1},
+    return merge({po[0], pm[0], pl[0], ts, v, plan, P}, {{1, heads, n, dim}}, {mx::float32}, {256, rkh, kvh}, {256, 1, 1},
                  consts, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 
@@ -251,7 +254,7 @@ inline bool matrix_unit_available() {
 // compile the exact-attention kernels once at load, so the first request does not pay the Metal compile
 inline void warm_exact_attention_kernels(int heads, int kvheads) {
     namespace mx = mlx::core;
-    if (heads != 6 * kvheads || !matrix_unit_available()) return;
+    if (kvheads <= 0 || heads % kvheads != 0 || heads / kvheads > 16 || !matrix_unit_available()) return;
     auto q = mx::astype(mx::astype(mx::random::normal({1, heads, 16, 256}), mx::bfloat16), mx::float32);
     auto k = mx::astype(mx::random::normal({1, kvheads, 1024, 256}), mx::bfloat16);
     mx::eval(decode_attention_exact(q, k, k, 0.0625f, 1000));
@@ -266,9 +269,10 @@ inline mlx::core::array decode_attention_qsa_int8(const mlx::core::array& q, con
                                                   int length, const QsaRows& qsa) {
     namespace mx = mlx::core;
     const int heads = q.shape(1), n = q.shape(2), dim = q.shape(3), kvh = v8.shape(0), cap = v8.shape(1);
-    if (n < 1 || n > 16 || dim != 256 || heads != 6 * kvh || k8t.ndim() != 4 || k8t.shape(2) != 256 || k8t.shape(3) != 1024 ||
-        length < n || length > cap)
-        throw std::invalid_argument("QSA int8: 1-16 rows, 6 query heads per KV head, head dim 256, int8 K^T blocks of 1024");
+    if (n < 1 || n > 16 || dim != 256 || kvh <= 0 || heads % kvh != 0 || heads / kvh > 16 || k8t.ndim() != 4 ||
+        k8t.shape(2) != 256 || k8t.shape(3) != 1024 || length < n || length > cap)
+        throw std::invalid_argument("QSA int8: 1-16 rows, GQA <= 16 query heads per KV head, head dim 256, int8 K^T blocks of 1024");
+    const int gqa = heads / kvh, rkh = 16 * gqa;
     const int prefix = length - n, deepest = prefix + n - 1 - 15, bound = deepest > 0 ? deepest / kExactTile * kExactTile : 0;
     constexpr int pw = 2 + kExactTail, chunks = kQsaChunks + 1;  // the selected keys, then the loop keys
     const auto plan = shape_constant("exact_rows", {prefix, n}, [&] {return exact_rows_plan(prefix, n, nullptr);});
@@ -277,19 +281,19 @@ inline mlx::core::array decode_attention_qsa_int8(const mlx::core::array& q, con
     const auto sel = qsa_select(qq, qsa.blocks, plan, n, std::max(1, bound / kQsaBlock), pw, qsa.from);
     auto qf = mx::astype(q, mx::float32);
     if (n < 16) qf = mx::concatenate({qf, mx::zeros({1, heads, 16 - n, dim}, mx::float32)}, 2);
-    qf = mx::contiguous(mx::reshape(qf, {kvh, 96, dim}));
+    qf = mx::contiguous(mx::reshape(qf, {kvh, rkh, dim}));
     static auto partials = mx::fast::metal_kernel("tqllm_qsa_partials_int8", {"QF", "KT", "V", "KS", "VS", "SEL", "PLAN", "P", "SC"},
                                                   {"PO", "PM", "PL"}, R"METAL(
     const uint lane = thread_index_in_simdgroup, h = simdgroup_index_in_threadgroup;
     const uint c = threadgroup_position_in_grid.x, t = threadgroup_position_in_grid.y, kh = threadgroup_position_in_grid.z;
     const int N = P[0], CAP = P[2], NBA = P[3];
     const int T = PLAN[t * uint(PW)];
-    const size_t base = (size_t(kh) * uint(NCH) + c) * 96u + h * 16u + t;
+    const size_t base = (size_t(kh) * uint(NCH) + c) * uint(RKH) + h * 16u + t;
     float acc[8];
     for (uint i = 0; i < 8u; ++i) acc[i] = 0.0f;
     float m = -INFINITY, l = 0.0f;
     if (int(t) < N && T >= P[1]) {
-        const device float* qr = QF + (size_t(kh) * 96u + h * 16u + t) * 256u + lane * 8u;
+        const device float* qr = QF + (size_t(kh) * uint(RKH) + h * 16u + t) * 256u + lane * 8u;
         float qv[8];
         for (uint i = 0; i < 8u; ++i) qv[i] = qr[i];
         const float sc = SC;
@@ -325,7 +329,7 @@ inline mlx::core::array decode_attention_qsa_int8(const mlx::core::array& q, con
     if (t >= N) return;
     float m = -INFINITY, den = 0.0f, acc = 0.0f;
     for (int c = 0; c < NCH; ++c) {
-        const size_t i = (size_t(kh) * NCH + c) * 96 + r;
+        const size_t i = (size_t(kh) * NCH + c) * RKH + r;
         const float mc = PM[i];
         if (!(mc > -INFINITY)) continue;
         const float nm = max(m, mc), a = m == nm ? 1.0f : exp(m - nm), b = mc == nm ? 1.0f : exp(mc - nm);
@@ -333,16 +337,16 @@ inline mlx::core::array decode_attention_qsa_int8(const mlx::core::array& q, con
         acc = acc * a + PO[i * 256 + e] * b;
         m = nm;
     }
-    Y[((size_t(kh) * 6 + h) * N + t) * 256 + e] = den > 0.0f ? float(bfloat16_t(acc / den)) : 0.0f;
+    Y[((size_t(kh) * GQA + h) * N + t) * 256 + e] = den > 0.0f ? float(bfloat16_t(acc / den)) : 0.0f;
 )METAL");
     const std::vector<int32_t> p = {n, qsa.from, cap, k8t.shape(1)};
     const auto P = mx::array(p.data(), {4}, mx::int32);
     auto parts = partials({qf, k8t, v8, kscale, vscale, sel, plan, P, mx::array(scale)},
-                          {{kvh, chunks, 96, dim}, {kvh, chunks, 96}, {kvh, chunks, 96}}, {mx::float32, mx::float32, mx::float32},
-                          {32 * 6 * chunks, 16, kvh}, {32 * 6, 1, 1},
-                          {{"NCH", chunks}, {"SPAN", kQsaPick * kQsaBlock / kQsaChunks}, {"PICK", kQsaPick}, {"PW", pw}},
+                          {{kvh, chunks, rkh, dim}, {kvh, chunks, rkh}, {kvh, chunks, rkh}}, {mx::float32, mx::float32, mx::float32},
+                          {32 * gqa * chunks, 16, kvh}, {32 * gqa, 1, 1},
+                          {{"NCH", chunks}, {"SPAN", kQsaPick * kQsaBlock / kQsaChunks}, {"PICK", kQsaPick}, {"PW", pw}, {"RKH", rkh}},
                           std::nullopt, false, mx::Device(mx::Device::gpu));
-    return merge({parts[0], parts[1], parts[2], P}, {{1, heads, n, dim}}, {mx::float32}, {256, 96, kvh}, {256, 1, 1},
-                 {{"NCH", chunks}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+    return merge({parts[0], parts[1], parts[2], P}, {{1, heads, n, dim}}, {mx::float32}, {256, rkh, kvh}, {256, 1, 1},
+                 {{"NCH", chunks}, {"GQA", gqa}, {"RKH", rkh}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 }  // namespace tqllm::mlx_backend

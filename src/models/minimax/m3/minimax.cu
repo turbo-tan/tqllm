@@ -1,3 +1,4 @@
+#include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
 #include "minimax_kernels.cuh"
 #include "common_kernels.cuh"
 #include "moe_common.cuh"
@@ -279,9 +280,7 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
     return *reinterpret_cast<const uint32_t *>(&h);
 }
 __device__ __forceinline__ void mma16816(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    tqllm_dev::mma_f32_f16_k16r(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 __device__ __forceinline__ void stage8(__half * dst, uint4 raw, const __half *) { *reinterpret_cast<uint4 *>(dst) = raw; }
 __device__ __forceinline__ void stage8(__half * dst, uint2 raw, const __nv_fp8_e4m3 *) {

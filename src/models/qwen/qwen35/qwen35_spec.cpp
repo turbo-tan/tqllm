@@ -130,7 +130,14 @@ void Qwen35Engine::verify_body(int n, int max_seq) {
             if (basis_ == Basis::Tq3Rot32) {
                 tqllm_cuda::gated_rms_rot_h(CORE, TL + qkv_dim, rows, n, L.gnorm_w, XH, lvh, dv, cfg.eps, stream);
             } else {
-                tqllm_cuda::gated_rms_multi(CORE, TL + qkv_dim, rows, n, L.gnorm_w, O, lvh, dv, cfg.eps, stream);
+                if (L.gnorm_alt && !segs.empty()) {  // batched verify: each slot's columns with its own request's mode
+                    for (const auto & g : segs)
+                        tqllm_cuda::gated_rms_multi(CORE + size_t(g.col0) * zdim, TL + qkv_dim + size_t(g.col0) * rows, rows, g.n, L.gnorm_w,
+                                                    O + size_t(g.col0) * zdim, lvh, dv, cfg.eps, stream, L.gnorm_alt, gnorm_sel(L, g.slot));
+                } else {
+                    tqllm_cuda::gated_rms_multi(CORE, TL + qkv_dim, rows, n, L.gnorm_w, O, lvh, dv, cfg.eps, stream, L.gnorm_alt,
+                                                gnorm_sel(L, active));
+                }
                 rot_h(O, XH, zdim, n);
             }
             st("gdn_gated_rms+rot");
@@ -181,6 +188,7 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
     // keep MTP: its drafts are deterministic (argmax), so accept() / accept_drafts give exact samples of the target's p.
     const bool use_mtp = opt.native_mtp && mtp.present && mm_pending.empty();
     const bool dfl_on = dfl.present;
+    first_col_ = -1;
     if (use_mtp) {
         if (!mtp.present) throw std::runtime_error("--mtp needs a model with an MTP head");
         if (nslots != 1) throw std::runtime_error("--mtp currently needs --np 1");
@@ -230,8 +238,30 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
         rdelta = int(P) - p;
     }
     // prompt reuse: positions [0, P0) are already cached; a boundary at snap keeps the state for the next request
+    // A one-token request (a readout: logprobs of the next token) on a prompt that fits one prefill chunk runs as that one
+    // chunk from position 0 and keeps no state: one pass over the weights instead of one per message (a system + user
+    // prompt read three times), the same chunk with the cache on or off.
+    const bool one_pass = count == 1 && images.empty() && P <= uint32_t(std::clamp(NPF, 1, NBUF));
+    // A one-token request whose first (system) message is long (a day's option list, with the item in the user message):
+    // the system message ends its own chunk and its state is kept, so later requests that share it prefill only the rest
+    // (cold or resumed, the same two chunks)
+    uint32_t one_sys = 0;
+    if (one_pass && im_start_ != ~0u) {
+        for (uint32_t t = 1; t < P; ++t) if (prompt[t] == im_start_) {one_sys = t; break;}
+        if (one_sys < kSysReadout || one_sys + 2 >= P) one_sys = 0;
+    }
+    // readouts (set_readouts) are this request's only: dropped when it ends, by success or throw
+    struct ReadoutsEnd { Qwen35Engine & e; ~ReadoutsEnd() { e.ro_pos.clear(); e.ro_ids.clear(); } } readouts_end{*this};
+    const uint32_t ro_lo = ro_begin(P, !use_mtp && !dfl_on && images.empty());
     if (pc_on && images.empty()) park_swap(prompt);
-    const uint32_t P0 = pc_on && images.empty() ? pc_match(prompt) : 0;
+    uint32_t P0 = 0;
+    if (pc_on && images.empty() && !one_pass) P0 = pc_match(prompt);
+    else if (pc_on && one_sys && pc_sys == one_sys && pc_shared(pc_seq, false, pc_sys, prompt) == pc_sys) {
+        if (pend_k) set_pending(0);
+        pc_copy(false, pc_system);
+        P0 = pc_sys;
+    }
+    if (P0 > ro_lo) P0 = 0;  // a readout before the kept state: prefill from the start (position 0 resets the state)
     if (pc_on && !P0) pc_conv = ++conv_clock;  // a new conversation in this slot
     if (P0 < pc_snap) pc_snap = 0;
     if (P0 < pc_anchor) pc_anchor = 0;
@@ -256,10 +286,12 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
         // chat prompts: chunks restart at every message start and the state is kept at the last one, so the next turn
         // re-reads only its new messages; prompts without message starts keep the plain grid
         std::vector<uint32_t> starts;
-        if (im_start_ != ~0u && !tf_path)
+        if (one_pass) {
+            if (one_sys) starts.push_back(one_sys);
+        } else if (im_start_ != ~0u && !tf_path)
             for (uint32_t i = 1; i < P; ++i) if (prompt[i] == im_start_) starts.push_back(i);
-        const uint32_t snap = !pc_on ? 0 : !starts.empty() ? kept_state_msg(starts, P, P0) : kept_state_at(P, P0, uint32_t(CH), kTail);
-        const uint32_t sys_at = !pc_on ? 0 : kept_state_sys(starts, P, P0, snap, kSysKeep);
+        const uint32_t snap = !pc_on || one_pass ? 0 : !starts.empty() ? kept_state_msg(starts, P, P0) : kept_state_at(P, P0, uint32_t(CH), kTail);
+        const uint32_t sys_at = !pc_on ? 0 : one_pass ? (one_sys && P0 < one_sys ? one_sys : 0) : kept_state_sys(starts, P, P0, snap, kSysKeep);
         uint32_t anchor_at = 0;  // the turn anchor this prefill saves on its way (0: kept already, or none)
         if (pc_on && user_tok_ != ~0u && !starts.empty()) {
             bool move = false;
@@ -290,10 +322,16 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
         const auto final_top16 = [](int m) { return m <= NVER ? size_t(m - 1) * 16 : size_t(0); };
         // --split layer, one sequence: the first token, the MTP catch-up and the drafter's K/V on the last rank only
         const auto hp = split_head(qwen35::SplitStep::last_chunk);
+        // a prompt this long copies each layer's host experts to VRAM once per grouped chunk (pf_issue); a decode-path chunk
+        // (n <= NVER) inside it reads the host-expert cache, which the stages overwrote, so that cache is emptied first
+        pf_stage_on = P - P0 >= 1024 && pf_buf[0] && nslots == 1;  // the stages are the decode cache's VRAM: one slot only
+        pf_need_sync = pf_stage_on;  // the first stage copy waits for the decode work queued before this prompt
+        res_begin(pf_stage_on);
         try {
             for (uint32_t t = P0, ci = 0; t < P; t += uint32_t(m_last), ++ci) {
                 const int m = int(std::min<uint32_t>(chunk_end(starts, t, P, uint32_t(CH)) - t, snap > t ? snap - t : P));
                 m_last = m;
+                if (qwen35::pf_release_before(pf_stage_on, pf_cache_dirty, m, NVER)) pf_release();
                 positions[2 * ci] = int(t);
                 positions[2 * ci + 1] = int(t) + 1;
                 const bool final = t + uint32_t(m) == P;
@@ -306,8 +344,10 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
                                        cudaMemcpyHostToDevice, stream));
                 verify_async(static_cast<const uint32_t *>(staged_tokens.p) + t, positions + 2 * ci,
                              m, t, final ? h_tok : nullptr, false);
+                ro_gather(t, m);
                 if (tf_host) ck(cudaMemcpyAsync(tf_host + t, v_tok.p, size_t(m) * 4, cudaMemcpyDeviceToHost, stream));
                 commit(m);
+                res_count_prompt(m);
                 if (use_mtp && hp.head_here) {
                     if (final) {
                         sync_ck();
@@ -345,10 +385,12 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
                                  100.0 * done / P, (done - P0) / elapsed);
                 }
             }
+            pf_finish();
             sync_ck();
             mm_chunk = false;
             feat_none = false;
         } catch (...) {
+            pf_finish();
             cudaStreamSynchronize(stream);
             mm_chunk = false;
             feat_none = false;
@@ -362,6 +404,9 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
             }
         }
         if (!use_mtp && hp.head_here) next = h_tok[0];
+        // every logit of the last prompt position is on the device (a registered-format head, or the int8 reference head),
+        // and no drafter / MTP head has run over them: first_logits (logprobs) can read them
+        if (!use_mtp && !dfl_on && hp.head_here && !hp.picks && (lm_head.fmt || full_logits)) first_col_ = int(final_top16(m_last) / 16);
         if (sampling() && !use_mtp && hp.head_here) {  // the last prompt position's top-16 (MTP: sampled in the loop)
             const int tc = int(final_top16(m_last) / 16);
             queue_sample(tc, 1, samp.temperature);
@@ -372,6 +417,10 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
             std::vector<uint32_t> v{next};
             from_last(v);
             next = v.at(0);
+        }
+        if (!ro_pos.empty()) {
+            if (!hp.head_here || hp.picks) throw std::runtime_error("readouts: not with --split layer");
+            ro_finish();
         }
         if (kv_cmp && opt.kv_compact_turn) {  // refit the old blocks on this request's queries before decoding
             const auto tc = std::chrono::steady_clock::now();
@@ -396,6 +445,7 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
     gen.pending = next;
     gen.done = false;
     gen.prefill_ms = last_prefill_ms;
+    res_prompt_end();
     gen.decode_start = std::chrono::steady_clock::now();
     dec_log_tp = gen.decode_start;
 }
@@ -449,7 +499,11 @@ void Qwen35Engine::dflash_step(const int * slots, int ns, bool * done) {
     std::vector<DraftReq> rq;
     for (int i = 0; i < ns; ++i) {
         select_slot(slots[i]);
-        if (!gen.done) rq.push_back({slots[i], gen.pending, gen.pos, std::min(gen.D, per - 1)});
+        if (!gen.done) {
+            int want = std::min(gen.D, per - 1);
+            if (res.on && res.dclock >= 0) want = std::min(want, qwen35::res_room(res.dclock) - 1);  // no verify spans a boundary
+            rq.push_back({slots[i], gen.pending, gen.pos, want});
+        }
     }
     if (tree_mode && dfl.present && rq.size() >= 2 && tree_step_batch(rq, slots, ns, done, p0))
         return;
@@ -506,7 +560,15 @@ void Qwen35Engine::dflash_step(const int * slots, int ns, bool * done) {
     uint64_t key = batch_graph_seed(batch_topk, unsigned(sp)) ^ (uint64_t(qsa.mode) << 44) ^ (uint64_t(rows_all) << 47) ^ (uint64_t(feat_none) << 45);  // stash buffer baked in
     for (const auto & g : segs) key = (key ^ uint64_t((g.slot * 64 + g.n) * 4 + cur_of(g.slot) % NSLOT)) * 1099511628211ull;
     if (qsa.mode && qsa.mass_left > 0) verify_body(col, int(context_));  // TQLLM_DEBUG=qsa_mass reads back per layer
-    else ck(cudaGraphLaunch(cached_verify_graph(kGraphBatch, key, [&] { verify_body(col, int(context_)); }), stream));
+    else if (stage_prof && ns == 1) {  // TQLLM_DEBUG=stageprof: one-slot decode steps eager, per-stage time
+        ck(cudaStreamSynchronize(stream));
+        stage_on = true;
+        stage_t = std::chrono::steady_clock::now();
+        verify_body(col, int(context_));
+        st("zz_tail");
+        stage_on = false;
+        ++stage_acc["_steps"].second;
+    } else ck(cudaGraphLaunch(cached_verify_graph(kGraphBatch, key, [&] { verify_body(col, int(context_)); }), stream));
     feat_none = false;
     std::vector<uint32_t> res(size_t(col) + 1);
     ck(cudaMemcpyAsync(res.data(), v_tok.p, size_t(col) * 4, cudaMemcpyDeviceToHost, stream));
@@ -546,6 +608,7 @@ void Qwen35Engine::dflash_step(const int * slots, int ns, bool * done) {
         ++gen.steps;
         gen.drafted += draft.size();
         gen.accepted += uint64_t(j);
+        const int counted = qwen35::res_counted_columns(draft.data(), j, eos_, gen.out.size(), gen.count);
         bool hit_eos = false;
         for (int k = 0; k < j && gen.out.size() < gen.count && !hit_eos; ++k) {  // the reply ends at an accepted EOS
             gen.out.push_back(draft[size_t(k)]);
@@ -556,6 +619,7 @@ void Qwen35Engine::dflash_step(const int * slots, int ns, bool * done) {
         stash_col0 = g.col0;
         commit(j + 1);
         stash_col0 = 0;
+        if (ns == 1) res_step(g.col0, counted);
         if (dfl.present && hp.head_here) dflash_inject(v_feat.as<bf16>() + size_t(g.col0) * nf * H, j + 1, gen.pos);
         gen.pending = r[j];
         gen.pos += uint32_t(j + 1);
@@ -1043,7 +1107,12 @@ bool Qwen35Engine::mtp_advance() {
     }
     const auto t0 = std::chrono::steady_clock::now();
     auto & draft = gen.mtp_draft;
-    int D = gen.D;
+    // host experts: a verify wider than the stage window would read every host expert in place (qwen35_rules.hpp)
+    const int per_tok = int(cfg.expert_used) + 1;
+    int D = qwen35::mtp_depth_cap(gen.D, moe_stage_slots, per_tok);
+    const bool gated = moe_stage_slots > 0 && D > 0;  // host experts: the depth by its measured cost per token
+    const int room = res.on && res.dclock >= 0 ? qwen35::res_room(res.dclock) - 1 : NVER;
+    if (gated) D = qwen35::mtp_gate_depth(mtp_gate, D, room);
     // --split layer, one sequence: the MTP layer, lookup, accept and sampling on the last rank; it sends the drafts and
     // the accepted count with the next token
     const auto hp = split_head(qwen35::SplitStep::mtp);
@@ -1052,12 +1121,14 @@ bool Qwen35Engine::mtp_advance() {
         // with --lookup-first K) is the draft instead; the MTP cache is rebuilt from the verified tokens either way
         if (opt.lookup > 0) {
             uint32_t lk[NVER];
-            const int n = lookup(lk, std::min(opt.lookup, NVER - 1));
+            const int n = qwen35::mtp_depth_cap(lookup(lk, std::min(opt.lookup, NVER - 1)), moe_stage_slots, per_tok);
             if (n >= (opt.lookup_first > 0 ? opt.lookup_first : D + 1)) {
                 draft.assign(lk, lk + n);
                 D = n;
             }
         }
+        D = std::min(D, room);  // no verify spans a residency boundary
+        if (int(draft.size()) > D) draft.resize(size_t(D));
         while (int(draft.size()) < D)
             draft.push_back(mtp_run(&draft.back(), nullptr, 1, gen.pos + uint32_t(draft.size())));
     }
@@ -1085,6 +1156,7 @@ bool Qwen35Engine::mtp_advance() {
     ++gen.steps;
     gen.drafted += uint64_t(D);
     gen.accepted += uint64_t(j);
+    const int counted = qwen35::res_counted_columns(draft.data(), j, eos_, gen.out.size(), gen.count);
     for (int i = 0; i < j && gen.out.size() < gen.count; ++i) {
         gen.out.push_back(draft[size_t(i)]);
         if (draft[size_t(i)] == stop_) {
@@ -1113,6 +1185,8 @@ bool Qwen35Engine::mtp_advance() {
     gen.t_draft += ms(t0, t1);
     gen.t_verify += ms(t1, t2);
     gen.t_tail += ms(t2, t3);
+    if (gated) qwen35::mtp_gate_update(mtp_gate, D, ms(t0, t3), j + 1);
+    res_step(0, counted);
     dec_progress();
     return !gen.done;
 }

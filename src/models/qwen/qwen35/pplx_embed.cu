@@ -1,20 +1,28 @@
 #include "pplx_embed.hpp"
 
+#include "fp8_gemm.cuh"
 #include "gguf.hpp"
+#include "tqsense.hpp"
 #include "qwen35_kernels.cuh"
 #include "quant_kernels.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
+#include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <unordered_map>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <map>
 #include <stdexcept>
+#include <tuple>
+#include <unordered_map>
 
 namespace tqllm {
 namespace {
@@ -26,7 +34,7 @@ void ck(cublasStatus_t e, const char * what) {
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error(std::string("pplx embed: ") + what + ": cuBLAS status " + std::to_string(int(e)));
 }
 
-constexpr uint32_t kF32 = 0, kQ8 = 8, kBF16 = 30, kTQ4 = 300;
+constexpr uint32_t kF32 = 0, kQ8 = 8, kBF16 = 30, kTQ4 = 300, kI8H = 1000;  // kI8H: a chat engine's matrix (WeightView)
 
 __device__ float warp_sum(float v) {
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -62,6 +70,18 @@ __global__ void k_embed(const void * table, bool f32, const uint32_t * ids, floa
     for (int c = threadIdx.x; c < H; c += blockDim.x)
         out[size_t(blockIdx.x) * H + c] = f32 ? static_cast<const float *>(table)[row + c]
                                               : __uint_as_float(uint32_t(static_cast<const uint16_t *>(table)[row + c]) << 16);
+}
+
+// I8H -> BF16: the product Q8_0 dequantization forms (scale x int8, rounded once), so a shared engine matrix decodes to the
+// same BF16 values as the GGUF's Q8_0 blocks
+__global__ void k_i8h_to_bf16(const int8_t * q, const __half * s, __nv_bfloat16 * out, size_t n) {
+    for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+        out[i] = __float2bfloat16_rn(__half2float(s[i / 16]) * float(q[i]));
+}
+// rows ids[t] of a BF16 table [*][r] -> out [n][r]
+__global__ void k_gather_bf16(const __nv_bfloat16 * table, const uint32_t * ids, __nv_bfloat16 * out, int r) {
+    const size_t t = blockIdx.x;
+    for (int c = threadIdx.x; c < r; c += blockDim.x) out[t * r + c] = table[size_t(ids[t]) * r + c];
 }
 
 // y = x * rsqrt(mean(x^2) + eps) * w, one row of d per block; in place when y == x
@@ -222,13 +242,7 @@ __global__ void k_embed_bf16(const void * table, bool f32, const uint32_t * ids,
         out[size_t(blockIdx.x) * H + c] = f32 ? __float2bfloat16_rn(static_cast<const float *>(table)[row + c])
                                               : static_cast<const __nv_bfloat16 *>(table)[row + c];
 }
-// x = bf16(x + y): the residual add of a BF16 run, after the projection was rounded to BF16 (as HF does). Folding it into
-// the GEMM epilogue (beta 1, one rounding) was 2 % faster but moved the worst chunk away from HF (min cosine 0.9977 ->
-// 0.9902 vs HF bf16, 0.9964 -> 0.9890 vs HF fp32), so it fails the gate's min clause.
-__global__ void k_add_bf16(__nv_bfloat16 * x, const __nv_bfloat16 * y, size_t n) {
-    for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
-        x[i] = __float2bfloat16_rn(__bfloat162float(x[i]) + __bfloat162float(y[i]));
-}
+// x = bf16(x + y): residual add of a BF16 run, fused into k_add_rms_bf16 below.
 __global__ void k_pool_bf16(const __nv_bfloat16 * x, const uint32_t * spans, float * out, int H) {
     const int s = blockIdx.x, c = blockIdx.y * blockDim.x + threadIdx.x;
     if (c >= H) return;
@@ -278,6 +292,19 @@ __global__ void k_tq4_unrot(const uint8_t * w, size_t groups, __nv_bfloat16 * ou
 
 int grid_for(size_t n) { return int(std::min<size_t>((n + 255) / 256, 4096)); }
 
+#include "pplx_embed_kernels.inc"
+
+size_t host_mem_available() {
+    std::ifstream mi("/proc/meminfo");
+    std::string key;
+    size_t kb = 0;
+    while (mi >> key >> kb) {
+        if (key == "MemAvailable:") return kb << 10;
+        mi.ignore(1 << 16, '\n');
+    }
+    return size_t(1) << 50;
+}
+
 struct Buf {
     float * p = nullptr;
     size_t cap = 0;
@@ -294,12 +321,17 @@ struct Buf {
     ~Buf() { if (p) cudaFree(p); }
 };
 
-// a fused projection of the fast mode: resident BF16, or resident GGUF Q8_0 parts dequantized to BF16 just before its GEMM
+// a fused projection of the fast mode: resident BF16, resident FP8, or resident quantized parts decoded to BF16 before GEMM
 struct FMat {
-    __nv_bfloat16 * bf = nullptr;
-    struct Part { uint32_t type; const uint8_t * data; int rows; };  // Q8_0, TQ4 (300) or BF16
+    __nv_bfloat16 * bf16 = nullptr;
+    uint8_t * fp8 = nullptr;
+    float * fp8_sc = nullptr;
+    uint8_t * mx_sc = nullptr;  // Blackwell MXFP8 UE8M0 128x4 swizzled block-32 scales (when non-null)
+    struct Part { uint32_t type; const uint8_t * data; int rows; const void * scales = nullptr; };  // Q8_0, TQ4 (300), I8H (scales) or BF16
     std::vector<Part> q8;  // quantized (or mixed) parts, decoded into the scratch before the GEMM
     int rows = 0, cols = 0;
+    struct Lora { int row0 = 0, rows = 0, rank = 0; const __nv_bfloat16 * a = nullptr, * b = nullptr; };  // a tqSense add-on of a part
+    std::vector<Lora> lora;
 };
 // fast mode: one BF16 matrix per fused projection. Full attention: in = [q+gate | k | v]; GDN: in = [qkv | z | a | b].
 struct FastLayer {
@@ -320,11 +352,28 @@ struct Layer {
 
 class Embedder final : public PplxEmbedder {
 public:
-    Embedder(const std::string & path, int device, Mode mode) : bf16_(mode == Mode::bf16_products), fast_(mode == Mode::fast) {
+    Embedder(const std::string & path, int device, Mode mode, const TqSenseEmbed * ts, const PplxEmbedOptions * opts)
+        : bf16_(mode == Mode::bf16_products), fast_(mode == Mode::fast) {
         ck(cudaSetDevice(device), "set device");
+        if (opts && fast_ && !opts->exact && opts->prefill_fp8 == 1) {
+            if (tqllm_cuda::Fp8Gemm::supported()) fp8_ = true;
+            else std::fprintf(stderr, "tqllm: embed --prefill-fp8 needs FP8 tensor cores (sm_89+); BF16 prefill\n");
+        }
         const auto f = gguf_open(path);
-        if (!f.has("pplx.embedding_length")) throw std::runtime_error("not a contextual embedding GGUF (no pplx.* metadata): " + path);
-        if (f.has("pplx.attention_causal") && f.num("pplx.attention_causal") != 0)
+        std::string X;  // where the pooling metadata lives: pplx.*, or tqsense.<mode>.pplx.*
+        if (ts) {
+            for (auto & m : tqsense_modes(f))
+                if (m.name == ts->mode) mode_ = std::move(m);
+            if (mode_.name.empty() || mode_.kind != "embedding")
+                throw std::runtime_error("pplx embed: " + path + " has no embedding mode " + ts->mode);
+            if (!fast_) throw std::runtime_error("pplx embed: a tqSense embedding mode runs in the fast mode only");
+            shared_ = ts->shared;
+            tqs_ = true;
+            tiled_ = true;  // the qwen35 GGUF base keeps the GDN value heads tiled (llama.cpp's layout)
+            X = mode_.key("");
+        }
+        if (!f.has(X + "pplx.embedding_length")) throw std::runtime_error("not a contextual embedding GGUF (no pplx.* metadata): " + path);
+        if (f.has(X + "pplx.attention_causal") && f.num(X + "pplx.attention_causal") != 0)
             throw std::runtime_error("pplx embed: causal attention is not implemented (pplx.attention_causal)");
         const std::string A = "qwen35.";
         L_ = int(f.num(A + "block_count")); H_ = int(f.num(A + "embedding_length")); I_ = int(f.num(A + "feed_forward_length"));
@@ -337,10 +386,10 @@ public:
         if (dk_ != 128) throw std::runtime_error("pplx embed: GDN head dim " + std::to_string(dk_) + " (128 implemented)");
         const int interval = int(f.num(A + "full_attention_interval"));
         ctx_ = size_t(f.num(A + "context_length"));
-        dim_ = int(f.num("pplx.embedding_length"));
-        prompt_.document_prefix = f.str("pplx.document_prefix");
-        prompt_.boundary_marker = f.str("pplx.boundary_marker");
-        prompt_.query_prefix_id = uint32_t(f.num("pplx.query_prefix_token_id"));
+        dim_ = int(f.num(X + "pplx.embedding_length"));
+        prompt_.document_prefix = f.str(X + "pplx.document_prefix");
+        prompt_.boundary_marker = f.str(X + "pplx.boundary_marker");
+        prompt_.query_prefix_id = uint32_t(f.num(X + "pplx.query_prefix_token_id"));
         const double theta = f.num(A + "rope.freq_base");
         std::vector<float> inv(rot_ / 2);
         for (int i = 0; i < rot_ / 2; ++i) inv[i] = float(1.0 / std::pow(theta, double(2 * i) / rot_));
@@ -354,9 +403,21 @@ public:
         embed_f32_ = te.type == kF32;
         embed_q8_ = te.type == kQ8;
         vocab_ = te.ne[1];
-        const auto raw = f.read(te);
-        ck(cudaMalloc(&embed_, raw.size()), "allocate the token embedding");
-        ck(cudaMemcpy(embed_, raw.data(), raw.size(), cudaMemcpyHostToDevice), "upload the token embedding");
+        WeightView tv;
+        if (shared_ && te.type == kQ8 && shared_(embd_name, tv) && tv.kind == WeightView::Q8_0 && tv.cols == H_ && uint64_t(tv.rows) == vocab_) {
+            embed_ = const_cast<void *>(tv.data);  // the chat engine's table, read in place
+            embed_owned_ = false;
+        } else {
+            const auto raw = f.read(te);
+            ck(cudaMalloc(&embed_, raw.size()), "allocate the token embedding");
+            ck(cudaMemcpy(embed_, raw.data(), raw.size(), cudaMemcpyHostToDevice), "upload the token embedding");
+        }
+        if (tqs_ && mode_.lora.count(embd_name)) {  // the mode's token-table add-on: row id += B[id] A
+            const LoraTensor t = tqsense_lora(f, mode_, embd_name);
+            tok_r_ = t.rank;
+            tok_a_ = upload_bf16(t.a);
+            tok_b_ = upload_bf16(t.b);
+        }
         output_norm_ = weight(f, "output_norm.weight", {uint64_t(H_)});
         proj_ = weight(f, "contextual.projection.weight", {uint64_t(H_), uint64_t(dim_)});
         ck(cublasCreate(&blas_), "cublasCreate");
@@ -400,7 +461,9 @@ public:
     ~Embedder() override {
         if (blas_) cublasDestroy(blas_);
         if (blas_fast_) cublasDestroy(blas_fast_);
-        for (void * p : {static_cast<void *>(conv_zero_), static_cast<void *>(gdn_zero_), static_cast<void *>(dconst_)})
+        if (blas_lt_) cublasLtDestroy(blas_lt_);
+        for (void * p : {static_cast<void *>(conv_zero_), static_cast<void *>(gdn_zero_), static_cast<void *>(dconst_),
+                         static_cast<void *>(lt_ws_), static_cast<void *>(wq_), static_cast<void *>(rowidx_)})
             if (p) cudaFree(p);
         for (int j = 0; j < kSide; ++j) {
             if (conv_scratch_[j]) cudaFree(conv_scratch_[j]);
@@ -410,7 +473,7 @@ public:
         }
         if (forked_) cudaEventDestroy(forked_);
         for (auto * p : owned_) cudaFree(p);
-        if (embed_) cudaFree(embed_);
+        if (embed_ && embed_owned_) cudaFree(embed_);
     }
 
     const EmbedPrompt & prompt() const override { return prompt_; }
@@ -493,17 +556,149 @@ private:
     void load_fast(const GgufFile & f, int interval) {
         ck(cublasCreate(&blas_fast_), "cublasCreate");
         ck(cublasSetStream(blas_fast_, cudaStreamPerThread), "cuBLAS stream");
+        lt_ws_bytes_ = size_t(32) << 20;
+        if (cudaMalloc(&lt_ws_, lt_ws_bytes_) == cudaSuccess) {
+            cublasSetWorkspace(blas_fast_, lt_ws_, lt_ws_bytes_);
+        } else {
+            cudaGetLastError();
+            lt_ws_ = nullptr;
+            lt_ws_bytes_ = 0;
+        }
+        ck(cublasLtCreate(&blas_lt_), "cublasLtCreate");
+
         const uint64_t H = H_, I = I_;
         const int qd = nh_ * hd_, kd = nkv_ * hd_, C = 2 * gh_ * dk_ + vh_ * dv_, V = vh_ * dv_;
-        auto cat = [&](std::initializer_list<std::pair<std::string, std::vector<uint64_t>>> parts) {
+        // Estimate resident BF16 projection footprint to decide whether to promote Q8_0/I8H weights once at load time.
+        size_t bf16_total = 0;
+        size_t max_mat_elems = 0;
+        for (int l = 0; l < L_; ++l) {
+            const bool full = (l + 1) % interval == 0;
+            const size_t rin = full ? size_t(2 * qd + 2 * kd) : size_t(C + V + 2 * vh_);
+            const size_t rout = full ? size_t(qd) : size_t(V);
+            const size_t elems[4] = {rin * H, H * rout, 2 * I * H, H * I};
+            for (size_t e : elems) {
+                bf16_total += e * 2;
+                max_mat_elems = std::max(max_mat_elems, e);
+            }
+        }
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        int integrated = 0, cc_major = 0;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
+        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev);
+        const size_t avail = integrated ? host_mem_available() : free_b;
+        const size_t reserve = tqs_ ? (size_t(16) << 30) : (size_t(5) << 30);
+        const bool promote_bf16 = !fp8_ && (avail >= bf16_total + reserve);
+        const bool promote_fp8 = fp8_ && (avail >= bf16_total / 2 + reserve);
+#if CUDART_VERSION >= 12080
+        mxfp8_ = promote_fp8 && (cc_major >= 12);
+#endif
+
+        // Temporary staging buffers used only during load-time promotion (freed before returning).
+        uint8_t * tmp_raw = nullptr;
+        size_t tmp_raw_cap = 0;
+        __nv_bfloat16 * tmp_bf16 = nullptr;
+        if (promote_fp8) ck(cudaMalloc(&tmp_bf16, max_mat_elems * 2), "FP8 load staging");
+        auto stage_raw = [&](const auto & raw) -> uint8_t * {
+            if (raw.size() > tmp_raw_cap) {
+                if (tmp_raw) cudaFree(tmp_raw);
+                tmp_raw = nullptr;
+                tmp_raw_cap = 0;
+                ck(cudaMalloc(&tmp_raw, raw.size()), "stage quantized weights");
+                tmp_raw_cap = raw.size();
+            }
+            ck(cudaMemcpy(tmp_raw, raw.data(), raw.size(), cudaMemcpyHostToDevice), "upload quantized weights");
+            return tmp_raw;
+        };
+
+        auto cat = [&](std::initializer_list<std::pair<std::string, std::vector<uint64_t>>> parts, bool allow_fp8 = true) {
             FMat mtx;
-            std::vector<float> all;
             for (const auto & [name, ne] : parts) {
                 const auto & t = tensor(f, name);
                 if (t.ne != ne) throw std::runtime_error("pplx embed: " + name + " has shape " + gguf_shape_string(t));
                 mtx.cols = int(ne[0]);
+                if (tqs_ && mode_.lora.count(name)) {
+                    const LoraTensor lt = tqsense_lora(f, mode_, name);
+                    mtx.lora.push_back({mtx.rows, lt.rows, lt.rank, upload_bf16(lt.a), upload_bf16(lt.b)});
+                    lora_rmax_ = std::max(lora_rmax_, lt.rank);
+                }
                 mtx.rows += int(ne[1]);
-                if (t.type == kQ8 || t.type == kTQ4) {
+            }
+            const bool can_fp8 = promote_fp8 && allow_fp8 && (mtx.rows % 16 == 0) && (mtx.cols % 16 == 0);
+            const bool can_res_bf16 = promote_bf16 || (promote_fp8 && !can_fp8);
+            if (can_res_bf16 || can_fp8) {
+                __nv_bfloat16 * dst_mat = nullptr;
+                if (can_fp8) {
+                    dst_mat = tmp_bf16;
+                } else {
+                    ck(cudaMalloc(&dst_mat, size_t(mtx.rows) * mtx.cols * 2), "allocate resident BF16 weights");
+                    owned_.push_back(reinterpret_cast<float *>(dst_mat));
+                }
+                int r0 = 0;
+                for (const auto & [name, ne] : parts) {
+                    const auto & t = tensor(f, name);
+                    const int prows = int(ne[1]);
+                    const size_t n = size_t(prows) * mtx.cols;
+                    __nv_bfloat16 * dst = dst_mat + size_t(r0) * mtx.cols;
+                    WeightView v;
+                    if (shared_ && t.type == kQ8 && shared_(name, v) && v.rows == prows && v.cols == mtx.cols && v.kind != WeightView::None) {
+                        if (v.kind == WeightView::I8H)
+                            k_i8h_to_bf16_vec<<<grid_for(n / 8), 256>>>(static_cast<const int8_t *>(v.data), static_cast<const __half *>(v.scales), n / 8, dst);
+                        else
+                            k_q8_0_to_bf16_vec<<<grid_for(n / 8), 256>>>(static_cast<const uint8_t *>(v.data), n / 8, dst);
+                        ++shared_parts_;
+                    } else if (t.type == kQ8) {
+                        const uint8_t * d = stage_raw(f.read(t));
+                        k_q8_0_to_bf16_vec<<<grid_for(n / 8), 256>>>(d, n / 8, dst);
+                        ck(cudaDeviceSynchronize(), "promote Q8_0");
+                    } else if (t.type == kTQ4) {
+                        const uint8_t * d = stage_raw(f.read(t));
+                        k_tq4_unrot<<<unsigned((n / 128 * 32 + 255) / 256), 256>>>(d, n / 128, dst);
+                        ck(cudaDeviceSynchronize(), "promote TQ4");
+                    } else {
+                        const auto hv = host(f, name, ne);
+                        std::vector<uint16_t> b(hv.size());
+                        for (size_t i = 0; i < hv.size(); ++i) {
+                            uint32_t u; std::memcpy(&u, &hv[i], 4);
+                            b[i] = uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+                        }
+                        ck(cudaMemcpy(dst, b.data(), b.size() * 2, cudaMemcpyHostToDevice), "upload BF16 part");
+                    }
+                    r0 += prows;
+                }
+                if (can_fp8) {
+                    const size_t total = size_t(mtx.rows) * mtx.cols;
+                    ck(cudaMalloc(&mtx.fp8, total), "allocate resident FP8 weights");
+                    owned_.push_back(reinterpret_cast<float *>(mtx.fp8));
+                    if (mxfp8_ && (mtx.cols % 32 == 0)) {
+                        const size_t sb = mxfp8_scale_bytes(mtx.rows, mtx.cols);
+                        ck(cudaMalloc(&mtx.mx_sc, sb), "allocate MXFP8 scales");
+                        ck(cudaMemset(mtx.mx_sc, 127, sb), "init MXFP8 scales");
+                        owned_.push_back(reinterpret_cast<float *>(mtx.mx_sc));
+                        const size_t nblk = size_t(mtx.rows) * size_t(mtx.cols >> 5);
+                        k_bf16_to_mxfp8_swiz<<<unsigned((nblk + 7) / 8), 256>>>(dst_mat, mtx.rows, mtx.cols, mtx.fp8, mtx.mx_sc);
+                    } else {
+                        ck(cudaMalloc(&mtx.fp8_sc, size_t(mtx.rows) * 4), "allocate FP8 scales");
+                        owned_.push_back(mtx.fp8_sc);
+                        k_bf16_to_fp8_rows<<<unsigned(mtx.rows), 256>>>(dst_mat, mtx.cols, mtx.fp8, mtx.fp8_sc);
+                    }
+                    ck(cudaDeviceSynchronize(), "quantize FP8 weights");
+                } else {
+                    mtx.bf16 = dst_mat;
+                }
+                return mtx;
+            }
+            // Fallback (tight VRAM): keep quantized parts on device and decode with vectorized kernels before each GEMM.
+            std::vector<float> all;
+            for (const auto & [name, ne] : parts) {
+                const auto & t = tensor(f, name);
+                WeightView v;
+                if (shared_ && t.type == kQ8 && shared_(name, v) && v.rows == int(ne[1]) && v.cols == int(ne[0]) && v.kind != WeightView::None) {
+                    mtx.q8.push_back({v.kind == WeightView::I8H ? kI8H : kQ8, static_cast<const uint8_t *>(v.data), int(ne[1]), v.scales});
+                    ++shared_parts_;
+                } else if (t.type == kQ8 || t.type == kTQ4) {
                     const auto raw = f.read(t);
                     uint8_t * d = nullptr;
                     ck(cudaMalloc(&d, raw.size()), "allocate quantized weights");
@@ -511,13 +706,13 @@ private:
                     owned_.push_back(reinterpret_cast<float *>(d));
                     mtx.q8.push_back({t.type, d, int(ne[1])});
                 } else {
-                    auto v = host(f, name, ne);
+                    auto hv = host(f, name, ne);
                     mtx.q8.push_back({kBF16, nullptr, int(ne[1])});
-                    all.insert(all.end(), v.begin(), v.end());
+                    all.insert(all.end(), hv.begin(), hv.end());
                 }
             }
             const bool quantized = std::any_of(mtx.q8.begin(), mtx.q8.end(), [](const FMat::Part & p) { return p.type != kBF16; });
-            if (quantized) {  // BF16 parts of a mixed projection: resident BF16, copied into the scratch with the rest
+            if (quantized) {
                 size_t at = 0;
                 for (auto & p : mtx.q8)
                     if (p.type == kBF16) {
@@ -530,55 +725,64 @@ private:
                 return mtx;
             }
             mtx.q8.clear();
-            if (mtx.q8.empty()) mtx.bf = upload_bf16(all);
+            mtx.bf16 = upload_bf16(all);
             return mtx;
         };
         fast_layers_.resize(L_);
         for (int l = 0; l < L_; ++l) {
             auto & y = fast_layers_[l];
             const std::string p = "blk." + std::to_string(l) + ".";
+            const bool edge = (l == 0 || l == L_ - 1);
             y.full = (l + 1) % interval == 0;
             y.attn_norm = weight(f, p + "attn_norm.weight", {H});
             y.post_norm = weight(f, p + "post_attention_norm.weight", {H});
-            y.gu = cat({{p + "ffn_gate.weight", {H, I}}, {p + "ffn_up.weight", {H, I}}});
-            y.down = cat({{p + "ffn_down.weight", {I, H}}});
+            y.gu = cat({{p + "ffn_gate.weight", {H, I}}, {p + "ffn_up.weight", {H, I}}}, !edge);
+            y.down = cat({{p + "ffn_down.weight", {I, H}}}, false);
             if (y.full) {
                 y.rin = 2 * qd + 2 * kd;
                 y.in = cat({{p + "attn_q.weight", {H, uint64_t(2 * qd)}}, {p + "attn_k.weight", {H, uint64_t(kd)}},
-                            {p + "attn_v.weight", {H, uint64_t(kd)}}});
-                y.out = cat({{p + "attn_output.weight", {uint64_t(qd), H}}});
+                            {p + "attn_v.weight", {H, uint64_t(kd)}}}, !edge);
+                y.out = cat({{p + "attn_output.weight", {uint64_t(qd), H}}}, false);
                 y.q_norm = weight(f, p + "attn_q_norm.weight", {uint64_t(hd_)});
                 y.k_norm = weight(f, p + "attn_k_norm.weight", {uint64_t(hd_)});
             } else {
                 y.rin = C + V + 2 * vh_;
                 y.in = cat({{p + "attn_qkv.weight", {H, uint64_t(C)}}, {p + "attn_gate.weight", {H, uint64_t(V)}},
-                            {p + "ssm_alpha.weight", {H, uint64_t(vh_)}}, {p + "ssm_beta.weight", {H, uint64_t(vh_)}}});
-                y.out = cat({{p + "ssm_out.weight", {uint64_t(V), H}}});
+                            {p + "ssm_alpha.weight", {H, uint64_t(vh_)}}, {p + "ssm_beta.weight", {H, uint64_t(vh_)}}}, !edge);
+                y.out = cat({{p + "ssm_out.weight", {uint64_t(V), H}}}, false);
                 y.ssm_a = weight(f, p + "ssm_a", {uint64_t(vh_)});
                 y.dt_bias = weight(f, p + "ssm_dt.bias", {uint64_t(vh_)});
                 y.conv = weight(f, p + "ssm_conv1d.weight", {uint64_t(conv_k_), uint64_t(C)});
                 y.ssm_norm = weight(f, p + "ssm_norm.weight", {uint64_t(dv_)});
             }
         }
+        if (tmp_raw) cudaFree(tmp_raw);
+        if (tmp_bf16) cudaFree(tmp_bf16);
         if (conv_k_ != 4) throw std::runtime_error("pplx embed: the fast path's conv kernel is 4 taps");
-        if (q8_rows_) {  // Q8_0 dequantization: row i of a part is "token" i of the row-gather kernel
-            std::vector<uint32_t> idx(static_cast<size_t>(q8_rows_));
-            for (int i = 0; i < q8_rows_; ++i) idx[size_t(i)] = uint32_t(i);
-            ck(cudaMalloc(&rowidx_, idx.size() * 4), "Q8_0 row index");
-            ck(cudaMemcpy(rowidx_, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice), "Q8_0 row index");
-            ck(cudaMalloc(&wq_, q8_elems_ * 2), "Q8_0 dequantization scratch");
+        if (q8_elems_) ck(cudaMalloc(&wq_, q8_elems_ * 2), "Q8_0 dequantization scratch");
+
+        cudaMemGetInfo(&free_b, &total_b);
+        const size_t avail_after = integrated ? host_mem_available() : free_b;
+        pass_tokens_ = (!tqs_ && avail_after >= (size_t(6) << 30)) ? size_t(24576) : size_t(12288);
+        std::fprintf(stderr, "tqllm: pplx embed: %s weights (%.2f GB), pass_tokens=%zu\n",
+                     mxfp8_ ? "resident MXFP8 (inexact, block-32)" : promote_fp8 ? "resident FP8 (inexact)" : promote_bf16 ? "resident BF16" : "quantized (vectorized dequant)",
+                     double(promote_fp8 ? bf16_total / 2 : bf16_total) / 1e9, pass_tokens_);
+        if (tqs_)
+            std::fprintf(stderr, "tqllm: tqSense mode %s: %d base matrices read in place from the chat engine, add-ons up to rank %d%s\n",
+                         mode_.name.c_str(), shared_parts_, lora_rmax_, tok_r_ ? " (token table too)" : "");
+
+        if (dv_ % gdn_chunk::DV_TILE != 0) {
+            ck(cudaMalloc(&conv_zero_, size_t(3) * C * 2), "conv state"); ck(cudaMemset(conv_zero_, 0, size_t(3) * C * 2), "conv state");
+            for (auto & p : conv_scratch_) ck(cudaMalloc(&p, size_t(3) * C * 2), "conv state");
+            const size_t sb = size_t(vh_) * dk_ * dv_ * 4;
+            ck(cudaMalloc(&gdn_zero_, sb), "gdn state"); ck(cudaMemset(gdn_zero_, 0, sb), "gdn state");
+            for (auto & p : gdn_scratch_) ck(cudaMalloc(&p, sb), "gdn state");
+            for (int j = 0; j < kSide; ++j) {
+                ck(cudaStreamCreateWithFlags(&side_[j], cudaStreamNonBlocking), "segment streams");
+                ck(cudaEventCreateWithFlags(&joined_[j], cudaEventDisableTiming), "segment events");
+            }
+            ck(cudaEventCreateWithFlags(&forked_, cudaEventDisableTiming), "segment events");
         }
-        // per-segment zero history: conv state [3][C] BF16, GDN state [vh][dk][dv] FP32; device ints 0 (rope) and 1 (seq0)
-        ck(cudaMalloc(&conv_zero_, size_t(3) * C * 2), "conv state"); ck(cudaMemset(conv_zero_, 0, size_t(3) * C * 2), "conv state");
-        for (auto & p : conv_scratch_) ck(cudaMalloc(&p, size_t(3) * C * 2), "conv state");
-        const size_t sb = size_t(vh_) * dk_ * dv_ * 4;
-        ck(cudaMalloc(&gdn_zero_, sb), "gdn state"); ck(cudaMemset(gdn_zero_, 0, sb), "gdn state");
-        for (auto & p : gdn_scratch_) ck(cudaMalloc(&p, sb), "gdn state");
-        for (int j = 0; j < kSide; ++j) {
-            ck(cudaStreamCreateWithFlags(&side_[j], cudaStreamNonBlocking), "segment streams");
-            ck(cudaEventCreateWithFlags(&joined_[j], cudaEventDisableTiming), "segment events");
-        }
-        ck(cudaEventCreateWithFlags(&forked_, cudaEventDisableTiming), "segment events");
         const int consts[2] = {0, 1};
         ck(cudaMalloc(&dconst_, sizeof consts), "constants");
         ck(cudaMemcpy(dconst_, consts, sizeof consts, cudaMemcpyHostToDevice), "constants");
@@ -596,119 +800,392 @@ private:
         owned_.push_back(reinterpret_cast<float *>(d));
         return d;
     }
-    // Y[rows][out] = X[rows][in] W[out][in]^T, BF16 in and out, FP32 accumulate (tensor cores)
-    // the BF16 matrix of a fused projection (Q8_0 parts dequantized into the shared scratch, stream 0, just before use)
-    const __nv_bfloat16 * wget(const FMat & m) {
-        if (m.bf) return m.bf;
+    const __nv_bfloat16 * wget_bf16(const FMat & m) {
+        if (m.bf16) return m.bf16;
         int r0 = 0;
         for (const auto & p : m.q8) {
             __nv_bfloat16 * dst = wq_ + size_t(r0) * m.cols;
             const size_t n = size_t(p.rows) * m.cols;
-            if (p.type == kQ8) tqllm_cuda::embed_multi_q8_0(p.data, rowidx_, p.rows, dst, m.cols, 0);
+            if (p.type == kQ8) k_q8_0_to_bf16_vec<<<grid_for(n / 8), 256>>>(p.data, n / 8, dst);
+            else if (p.type == kI8H) k_i8h_to_bf16_vec<<<grid_for(n / 8), 256>>>(reinterpret_cast<const int8_t *>(p.data), static_cast<const __half *>(p.scales), n / 8, dst);
             else if (p.type == kTQ4) k_tq4_unrot<<<unsigned((n / 128 * 32 + 255) / 256), 256>>>(p.data, n / 128, dst);
             else ck(cudaMemcpyAsync(dst, p.data, n * 2, cudaMemcpyDeviceToDevice, 0), "BF16 part");
             r0 += p.rows;
         }
         return wq_;
     }
-    // beta 1: Y += X W^T (the residual add in the GEMM's FP32 epilogue, one BF16 rounding)
-    void gemm_bf16(const __nv_bfloat16 * X, const __nv_bfloat16 * W, __nv_bfloat16 * Y, size_t rows, int in, int out, float beta = 0.f) {
-        const float one = 1.f;
-        ck(cublasGemmEx(blas_fast_, CUBLAS_OP_T, CUBLAS_OP_N, out, int(rows), in, &one, W, CUDA_R_16BF, in, X, CUDA_R_16BF, in,
-                        &beta, Y, CUDA_R_16BF, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "gemm (fast)");
+    // FP8 E4M3 GEMM via cuBLASLt (resident E4M3 weights, per-row x per-token scales, FP16 intermediate -> BF16 output)
+    void gemm_fp8(const __nv_bfloat16 * X, const FMat & M, __nv_bfloat16 * Y, size_t rows, int in, int out) {
+        const int r = int(rows);
+        uint8_t * x8 = reinterpret_cast<uint8_t *>(fp8_x_.get((rows * size_t(in) + 3) / 4));
+        float * sx = fp8_sx_.get(rows);
+        __half * yc = reinterpret_cast<__half *>(fp8_c_.get((rows * size_t(out) + 1) / 2));
+        k_bf16_to_fp8_rows<<<unsigned(r), 256>>>(X, in, x8, sx);
+
+        cublasLtMatmulDesc_t op;
+        ck(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "fp8 desc");
+        const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        ck(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)), "fp8 transa");
+        ck(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)), "fp8 transb");
+        cublasLtMatrixLayout_t la, lb, lc;
+        ck(cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, in, out, in), "fp8 la");
+        ck(cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, in, r, in), "fp8 lb");
+        ck(cublasLtMatrixLayoutCreate(&lc, CUDA_R_16F, out, r, out), "fp8 lc");
+
+        const int rb = (r <= 256) ? 256 : (r <= 1024) ? 1024 : (r <= 4096) ? 4096 : 16384;
+        const auto key = std::make_tuple(out, in, rb);
+        auto it = fp8_algos_.find(key);
+        const float alpha = 1.f / (kFp8Max * kFp8Max), beta = 0.f;
+        auto pick_algo = [&]() {
+            cublasLtMatmulPreference_t pref;
+            ck(cublasLtMatmulPreferenceCreate(&pref), "fp8 pref");
+            ck(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes_, sizeof(lt_ws_bytes_)), "fp8 ws");
+            cublasLtMatmulHeuristicResult_t h[8]{};
+            int nh = 0;
+            ck(cublasLtMatmulAlgoGetHeuristic(blas_lt_, op, la, lb, lc, lc, pref, 8, h, &nh), "fp8 heuristic");
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (!nh) throw std::runtime_error("pplx embed: no cuBLASLt FP8 algorithm for shape");
+            int best = 0;
+            if (nh > 1) {
+                cudaEvent_t e0, e1;
+                cudaEventCreate(&e0); cudaEventCreate(&e1);
+                float best_ms = 1e30f;
+                for (int i = 0; i < nh; ++i) {
+                    if (cublasLtMatmul(blas_lt_, op, &alpha, M.fp8, la, x8, lb, &beta, yc, lc, yc, lc, &h[i].algo, lt_ws_, lt_ws_bytes_, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS) continue;
+                    cudaEventRecord(e0, cudaStreamPerThread);
+                    const bool ok = cublasLtMatmul(blas_lt_, op, &alpha, M.fp8, la, x8, lb, &beta, yc, lc, yc, lc, &h[i].algo, lt_ws_, lt_ws_bytes_, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS;
+                    cudaEventRecord(e1, cudaStreamPerThread);
+                    cudaEventSynchronize(e1);
+                    float ms = 0.f;
+                    cudaEventElapsedTime(&ms, e0, e1);
+                    if (ok && ms < best_ms) best_ms = ms, best = i;
+                }
+                cudaEventDestroy(e0); cudaEventDestroy(e1);
+            }
+            return h[best].algo;
+        };
+        if (it == fp8_algos_.end()) it = fp8_algos_.emplace(key, pick_algo()).first;
+        if (cublasLtMatmul(blas_lt_, op, &alpha, M.fp8, la, x8, lb, &beta, yc, lc, yc, lc, &it->second, lt_ws_, lt_ws_bytes_, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS) {
+            it->second = pick_algo();
+            ck(cublasLtMatmul(blas_lt_, op, &alpha, M.fp8, la, x8, lb, &beta, yc, lc, yc, lc, &it->second, lt_ws_, lt_ws_bytes_, cudaStreamPerThread), "fp8 matmul");
+        }
+        cublasLtMatrixLayoutDestroy(lc);
+        cublasLtMatrixLayoutDestroy(lb);
+        cublasLtMatrixLayoutDestroy(la);
+        cublasLtMatmulDescDestroy(op);
+
+        const int gx = ((out & 7) == 0) ? ((out >> 3) + 255) / 256 : (out + 255) / 256;
+        for (int t0 = 0; t0 < r; t0 += int(kGridY)) {
+            const int nt = std::min(int(kGridY), r - t0);
+            k_fp8_h_to_bf16_scaled_vec<<<dim3(unsigned(gx), unsigned(nt)), 256>>>(
+                yc + size_t(t0) * out, Y + size_t(t0) * out, nt, out, M.fp8_sc, sx + t0, kFp8Max * kFp8Max);
+        }
     }
-    // per-segment work (rope, attention, conv, GDN) of a multi-segment pass runs on kSide streams at once: one segment's
-    // grids are small (a query: a few blocks), so a batch only fills the GPU when its segments overlap
-    int fork(size_t segs) {
-        if (segs < 2) return 0;
-        const int used = int(std::min<size_t>(segs, kSide));
-        ck(cudaEventRecord(forked_, 0), "fork");
-        for (int j = 0; j < used; ++j) ck(cudaStreamWaitEvent(side_[j], forked_, 0), "fork");
-        return used;
+#if CUDART_VERSION >= 12080
+    // Blackwell native MXFP8 (block-32 UE8M0) GEMM via cuBLASLt -> direct BF16 output (zero post-scaling kernel).
+    void gemm_mxfp8(const __nv_bfloat16 * X, const FMat & M, __nv_bfloat16 * Y, size_t rows, int in, int out) {
+        const int r = int(rows);
+        uint8_t * x8 = reinterpret_cast<uint8_t *>(fp8_x_.get((rows * size_t(in) + 3) / 4));
+        const size_t sb_bytes = mxfp8_scale_bytes(r, in);
+        uint8_t * sx = reinterpret_cast<uint8_t *>(fp8_sx_.get((sb_bytes + 3) / 4));
+        if ((r & 127) != 0) {
+            const size_t tile_bytes = size_t(((in >> 5) + 3) >> 2) * 512;
+            ck(cudaMemsetAsync(sx + size_t(r >> 7) * tile_bytes, 127, tile_bytes, 0), "init MXFP8 tail scales");
+        }
+        const size_t nblk = rows * size_t(in >> 5);
+        k_bf16_to_mxfp8_swiz<<<unsigned((nblk + 7) / 8), 256>>>(X, r, in, x8, sx);
+
+        cublasLtMatmulDesc_t op;
+        ck(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "mxfp8 desc");
+        const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        ck(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)), "mxfp8 ta");
+        ck(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)), "mxfp8 tb");
+        const cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        ck(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)), "mxfp8 asm");
+        ck(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)), "mxfp8 bsm");
+        const void * sa = M.mx_sc;
+        const void * sb = sx;
+        ck(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sa, sizeof(sa)), "mxfp8 asp");
+        ck(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sb, sizeof(sb)), "mxfp8 bsp");
+        cublasLtMatrixLayout_t la, lb, lc;
+        ck(cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, in, out, in), "mxfp8 la");
+        ck(cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, in, r, in), "mxfp8 lb");
+        ck(cublasLtMatrixLayoutCreate(&lc, CUDA_R_16BF, out, r, out), "mxfp8 lc");
+
+        const int rb = (r <= 256) ? 256 : (r <= 1024) ? 1024 : (r <= 4096) ? 4096 : 16384;
+        const auto key = std::make_tuple(out, in, rb);
+        auto it = fp8_algos_.find(key);
+        const float one = 1.f, zero = 0.f;
+        auto pick_algo = [&]() {
+            cublasLtMatmulPreference_t pref;
+            ck(cublasLtMatmulPreferenceCreate(&pref), "mxfp8 pref");
+            ck(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes_, sizeof(lt_ws_bytes_)), "mxfp8 ws");
+            cublasLtMatmulHeuristicResult_t h[16]{};
+            int nh = 0;
+            ck(cublasLtMatmulAlgoGetHeuristic(blas_lt_, op, la, lb, lc, lc, pref, 16, h, &nh), "mxfp8 heuristic");
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (!nh) throw std::runtime_error("pplx embed: no cuBLASLt MXFP8 algorithm for shape");
+            int best = 0;
+            if (nh > 1) {
+                cudaEvent_t e0, e1;
+                cudaEventCreate(&e0); cudaEventCreate(&e1);
+                float best_ms = 1e30f;
+                for (int i = 0; i < nh; ++i) {
+                    if (cublasLtMatmul(blas_lt_, op, &one, M.fp8, la, x8, lb, &zero, Y, lc, Y, lc, &h[i].algo, lt_ws_, lt_ws_bytes_, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS) continue;
+                    cudaEventRecord(e0, cudaStreamPerThread);
+                    const bool ok = cublasLtMatmul(blas_lt_, op, &one, M.fp8, la, x8, lb, &zero, Y, lc, Y, lc, &h[i].algo, lt_ws_, lt_ws_bytes_, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS;
+                    cudaEventRecord(e1, cudaStreamPerThread);
+                    cudaEventSynchronize(e1);
+                    float ms = 0.f;
+                    cudaEventElapsedTime(&ms, e0, e1);
+                    if (ok && ms < best_ms) best_ms = ms, best = i;
+                }
+                cudaEventDestroy(e0); cudaEventDestroy(e1);
+            }
+            return h[best].algo;
+        };
+        if (it == fp8_algos_.end()) it = fp8_algos_.emplace(key, pick_algo()).first;
+        if (cublasLtMatmul(blas_lt_, op, &one, M.fp8, la, x8, lb, &zero, Y, lc, Y, lc, &it->second, lt_ws_, lt_ws_bytes_, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS) {
+            it->second = pick_algo();
+            ck(cublasLtMatmul(blas_lt_, op, &one, M.fp8, la, x8, lb, &zero, Y, lc, Y, lc, &it->second, lt_ws_, lt_ws_bytes_, cudaStreamPerThread), "mxfp8 matmul");
+        }
+        cublasLtMatrixLayoutDestroy(lc);
+        cublasLtMatrixLayoutDestroy(lb);
+        cublasLtMatrixLayoutDestroy(la);
+        cublasLtMatmulDescDestroy(op);
     }
-    void join(int used) {
-        for (int j = 0; j < used; ++j) {
-            ck(cudaEventRecord(joined_[j], side_[j]), "join");
-            ck(cudaStreamWaitEvent(0, joined_[j], 0), "join");
+#endif
+    // Exact BF16 GEMM via cuBLASLt with bucketed heuristic autotune (falls back to cublasGemmEx if needed).
+    void gemm_bf16_lt(const __nv_bfloat16 * X, const __nv_bfloat16 * W, __nv_bfloat16 * Y, size_t rows, int in, int out) {
+        const int r = int(rows);
+        const float one = 1.f, zero = 0.f;
+        if (!blas_lt_ || r <= 4096) {
+            ck(cublasGemmEx(blas_fast_, CUBLAS_OP_T, CUBLAS_OP_N, out, r, in, &one, W, CUDA_R_16BF, in,
+                            X, CUDA_R_16BF, in, &zero, Y, CUDA_R_16BF, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "gemm (bf16)");
+            return;
+        }
+        cublasLtMatmulDesc_t op;
+        ck(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "bf16 desc");
+        const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        ck(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)), "bf16 ta");
+        ck(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)), "bf16 tb");
+        cublasLtMatrixLayout_t la, lb, lc;
+        ck(cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, in, out, in), "bf16 la");
+        ck(cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, in, r, in), "bf16 lb");
+        ck(cublasLtMatrixLayoutCreate(&lc, CUDA_R_16BF, out, r, out), "bf16 lc");
+
+        const int rb = (r <= 256) ? 256 : (r <= 1024) ? 1024 : (r <= 4096) ? 4096 : 16384;
+        const auto key = std::make_tuple(out, in, rb);
+        auto it = bf16_algos_.find(key);
+        auto pick_algo = [&]() -> bool {
+            cublasLtMatmulPreference_t pref;
+            ck(cublasLtMatmulPreferenceCreate(&pref), "bf16 pref");
+            ck(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes_, sizeof(lt_ws_bytes_)), "bf16 ws");
+            cublasLtMatmulHeuristicResult_t h[8]{};
+            int nh = 0;
+            cublasLtMatmulAlgoGetHeuristic(blas_lt_, op, la, lb, lc, lc, pref, 8, h, &nh);
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (!nh) return false;
+            int best = 0;
+            if (nh > 1) {
+                cudaEvent_t e0, e1;
+                cudaEventCreate(&e0); cudaEventCreate(&e1);
+                float best_ms = 1e30f;
+                for (int i = 0; i < nh; ++i) {
+                    if (cublasLtMatmul(blas_lt_, op, &one, W, la, X, lb, &zero, Y, lc, Y, lc, &h[i].algo, lt_ws_, lt_ws_bytes_, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS) continue;
+                    cudaEventRecord(e0, cudaStreamPerThread);
+                    const bool ok = cublasLtMatmul(blas_lt_, op, &one, W, la, X, lb, &zero, Y, lc, Y, lc, &h[i].algo, lt_ws_, lt_ws_bytes_, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS;
+                    cudaEventRecord(e1, cudaStreamPerThread);
+                    cudaEventSynchronize(e1);
+                    float ms = 0.f;
+                    cudaEventElapsedTime(&ms, e0, e1);
+                    if (ok && ms < best_ms) best_ms = ms, best = i;
+                }
+                cudaEventDestroy(e0); cudaEventDestroy(e1);
+            }
+            bf16_algos_[key] = h[best].algo;
+            return true;
+        };
+        bool ok = (it != bf16_algos_.end()) || pick_algo();
+        if (ok) {
+            auto & algo = bf16_algos_[key];
+            if (cublasLtMatmul(blas_lt_, op, &one, W, la, X, lb, &zero, Y, lc, Y, lc, &algo, lt_ws_, lt_ws_bytes_, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS) {
+                ok = pick_algo() && cublasLtMatmul(blas_lt_, op, &one, W, la, X, lb, &zero, Y, lc, Y, lc, &bf16_algos_[key], lt_ws_, lt_ws_bytes_, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS;
+            }
+        }
+        cublasLtMatrixLayoutDestroy(lc);
+        cublasLtMatrixLayoutDestroy(lb);
+        cublasLtMatrixLayoutDestroy(la);
+        cublasLtMatmulDescDestroy(op);
+        if (!ok) {
+            ck(cublasGemmEx(blas_fast_, CUBLAS_OP_T, CUBLAS_OP_N, out, r, in, &one, W, CUDA_R_16BF, in,
+                            X, CUDA_R_16BF, in, &zero, Y, CUDA_R_16BF, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm (bf16)");
+        }
+    }
+    // Y[rows][out] = X W^T (exact BF16 Tensor Cores with FP32 accumulate, or MXFP8/FP8 when --exact off --prefill-fp8 on)
+    void mm_bf16(const __nv_bfloat16 * X, const FMat & M, __nv_bfloat16 * Y, size_t rows, int in, int out) {
+#if CUDART_VERSION >= 12080
+        if (M.fp8 && M.mx_sc) {
+            gemm_mxfp8(X, M, Y, rows, in, out);
+        } else
+#endif
+        if (M.fp8) {
+            gemm_fp8(X, M, Y, rows, in, out);
+        } else {
+            gemm_bf16_lt(X, wget_bf16(M), Y, rows, in, out);
+        }
+        if (M.lora.empty()) return;
+        __nv_bfloat16 * t = bget(lt_, rows * size_t(lora_rmax_));
+        const float one = 1.f, zero = 0.f;
+        for (const auto & l : M.lora) {
+            ck(cublasGemmEx(blas_fast_, CUBLAS_OP_T, CUBLAS_OP_N, l.rank, int(rows), in, &one, l.a, CUDA_R_16BF, in, X, CUDA_R_16BF, in,
+                            &zero, t, CUDA_R_16BF, l.rank, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "add-on A x");
+            ck(cublasGemmEx(blas_fast_, CUBLAS_OP_T, CUBLAS_OP_N, l.rows, int(rows), l.rank, &one, l.b, CUDA_R_16BF, l.rank, t, CUDA_R_16BF,
+                            l.rank, &one, Y + l.row0, CUDA_R_16BF, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "add-on B (A x)");
         }
     }
     __nv_bfloat16 * bget(Buf & b, size_t elems) { return reinterpret_cast<__nv_bfloat16 *>(b.get((elems + 1) / 2)); }
 
-    // Segments: the inputs concatenated; GEMMs, norms and the MLP run once over every token, while rope positions, the
-    // conv history, the GDN state and attention restart per segment.
+    // Segments: the inputs concatenated; GEMMs (BF16+FP32acc / FP8), norms, conv, GDN, RoPE and bidirectional attention all run
+    // in single packed varlen launches over every segment (zero per-segment launch loops, zero stream fork/join).
     std::vector<std::vector<float>> forward_fast(const std::vector<const EmbedInput *> & ins, std::vector<std::vector<float>> * layers) {
         std::vector<size_t> off{0};
         size_t m = 0;
         for (const auto * in : ins) { check_input(*in); off.push_back(off.back() + in->ids.size()); m += in->spans.size(); }
         const size_t T = off.back();
+        const size_t align = fp8_ ? size_t(16) : size_t(8);
+        const size_t T_pad = (T + align - 1) & ~(align - 1);
         const int H = H_, qd = nh_ * hd_, kd = nkv_ * hd_, C = 2 * gh_ * dk_ + vh_ * dv_, V = vh_ * dv_;
-        // buffers sized for a full pass on first use (a pass of pass_tokens_; only a longer single input grows them):
-        // a growing buffer is freed and reallocated, and on GB10 a cudaFree of a large buffer stalls (up to 0.2 s each)
-        const size_t Tc = std::max(T, pass_tokens_), mc = std::max<size_t>(m, 4096);
-        uint32_t * ids = reinterpret_cast<uint32_t *>(ids_.get(Tc + 2 * mc + 1));
-        std::vector<uint32_t> hid(T + 2 * m);
+        const int nsegs = int(ins.size());
+        const size_t Tc = std::max(T_pad, pass_tokens_), mc = std::max<size_t>(m, 4096);
+
+        // Pack ids, spans, cu_seqlens, per-token local positions, short/long segment ids, and bidir attention tiles in one H2D copy.
+        std::vector<tqllm_cuda::BidirAttnTile> h_tiles;
+        std::vector<int> h_short, h_long;
+        const int g_attn = nh_ / nkv_;
+        h_tiles.reserve(size_t(nsegs) + (T * size_t(g_attn)) / tqllm_cuda::kBidirAttnTileRows);
+        for (int i = 0; i < nsegs; ++i) {
+            const int s0 = int(off[i]), slen = int(off[i + 1] - off[i]);
+            if (slen <= 64) h_short.push_back(i);
+            else h_long.push_back(i);
+            const int rows = slen * g_attn;
+            for (int r0 = 0; r0 < rows; r0 += tqllm_cuda::kBidirAttnTileRows)
+                h_tiles.push_back({s0, slen, r0});
+        }
+        const int ntiles = int(h_tiles.size()), nshort = int(h_short.size()), nlong = int(h_long.size());
+        const size_t meta_u32 = T + 2 * m + size_t(nsegs + 1) + T + size_t(nshort + nlong) + size_t(ntiles) * 3;
+        const size_t meta_cap = Tc + 2 * mc + std::max<size_t>(size_t(nsegs + 1), 4096) + Tc +
+                                std::max<size_t>(size_t(nsegs), 4096) +
+                                std::max<size_t>(size_t(ntiles), Tc * size_t(g_attn) / tqllm_cuda::kBidirAttnTileRows + 4096) * 3;
+        uint32_t * meta_dev = reinterpret_cast<uint32_t *>(ids_.get(meta_cap));
+        std::vector<uint32_t> hmeta(meta_u32);
         size_t sp = T;
         for (size_t i = 0; i < ins.size(); ++i) {
-            std::copy(ins[i]->ids.begin(), ins[i]->ids.end(), hid.begin() + off[i]);
-            for (auto [b, e] : ins[i]->spans) { hid[sp++] = uint32_t(off[i] + b); hid[sp++] = uint32_t(off[i] + e); }
+            std::copy(ins[i]->ids.begin(), ins[i]->ids.end(), hmeta.begin() + off[i]);
+            for (auto [b, e] : ins[i]->spans) { hmeta[sp++] = uint32_t(off[i] + b); hmeta[sp++] = uint32_t(off[i] + e); }
         }
-        ck(cudaMemcpy(ids, hid.data(), hid.size() * 4, cudaMemcpyHostToDevice), "upload ids");
-        const uint32_t * spans = ids + T;
-        __nv_bfloat16 * x = bget(x_, Tc * H), * h = bget(h_, Tc * H), * y = bget(y_, Tc * H);
+        const size_t off_cu = T + 2 * m;
+        for (int i = 0; i <= nsegs; ++i) hmeta[off_cu + i] = uint32_t(off[i]);
+        const size_t off_pos = off_cu + size_t(nsegs + 1);
+        for (int i = 0; i < nsegs; ++i) {
+            const size_t s0 = off[i], slen = off[i + 1] - s0;
+            for (size_t k = 0; k < slen; ++k) hmeta[off_pos + s0 + k] = uint32_t(k);
+        }
+        const size_t off_short = off_pos + T;
+        const size_t off_long = off_short + size_t(nshort);
+        if (nshort) std::memcpy(hmeta.data() + off_short, h_short.data(), size_t(nshort) * 4);
+        if (nlong) std::memcpy(hmeta.data() + off_long, h_long.data(), size_t(nlong) * 4);
+        const size_t off_tiles = off_long + size_t(nlong);
+        static_assert(sizeof(tqllm_cuda::BidirAttnTile) == 12, "BidirAttnTile must be 3 ints");
+        if (ntiles) std::memcpy(hmeta.data() + off_tiles, h_tiles.data(), size_t(ntiles) * sizeof(tqllm_cuda::BidirAttnTile));
+        ck(cudaMemcpyAsync(meta_dev, hmeta.data(), hmeta.size() * 4, cudaMemcpyHostToDevice, 0), "upload meta");
+
+        const uint32_t * ids = meta_dev;
+        const uint32_t * spans = meta_dev + T;
+        const int * d_cu_seqlens = reinterpret_cast<const int *>(meta_dev + off_cu);
+        const int * d_pos = reinterpret_cast<const int *>(meta_dev + off_pos);
+        const int * d_short = nshort ? reinterpret_cast<const int *>(meta_dev + off_short) : nullptr;
+        const int * d_long = nlong ? reinterpret_cast<const int *>(meta_dev + off_long) : nullptr;
+        const tqllm_cuda::BidirAttnTile * d_tiles = reinterpret_cast<const tqllm_cuda::BidirAttnTile *>(meta_dev + off_tiles);
+
+        __nv_bfloat16 * x = bget(x_, Tc * H);
+        __nv_bfloat16 * h = bget(h_, Tc * H);
+        __nv_bfloat16 * y = bget(y_, Tc * H);
         size_t rmax = size_t(2) * I_;
         for (const auto & ly : fast_layers_) rmax = std::max<size_t>(rmax, ly.rin);
         __nv_bfloat16 * big = bget(a_, Tc * rmax);
+
         if (embed_q8_) tqllm_cuda::embed_multi_q8_0(embed_, ids, int(T), x, H, 0);
         else k_embed_bf16<<<unsigned(T), 256>>>(embed_, embed_f32_, ids, x, H);
+        if (tok_r_) {
+            __nv_bfloat16 * tb = bget(lt_, T * size_t(std::max(tok_r_, lora_rmax_)));
+            k_gather_bf16<<<unsigned(T), 128>>>(tok_b_, ids, tb, tok_r_);
+            const float one = 1.f;
+            ck(cublasGemmEx(blas_fast_, CUBLAS_OP_N, CUBLAS_OP_N, H, int(T), tok_r_, &one, tok_a_, CUDA_R_16BF, H, tb, CUDA_R_16BF, tok_r_,
+                            &one, x, CUDA_R_16BF, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "token add-on");
+        }
+        if (T_pad > T) ck(cudaMemsetAsync(x + T * H, 0, (T_pad - T) * size_t(H) * 2, 0), "zero pad x");
         ck(cudaGetLastError(), "embed");
-        const int * dzero = dconst_, * done = dconst_ + 1;
+
         const float scale = 1.f / std::sqrt(float(hd_));
+        const bool use_chunked_gdn = (dk_ == 128) && (dv_ % gdn_chunk::DV_TILE == 0);
+
         if (layers) layers->clear();
-        for (const auto & ly : fast_layers_) {
-            tqllm_cuda::rms_f_multi(x, H, 0, ly.attn_norm, h, H, 0, H, 1, int(T), eps_, 0);
-            gemm_bf16(h, wget(ly.in), big, T, H, ly.rin);
+        if (!fast_layers_.empty())
+            k_rms_bf16<<<unsigned(T_pad), 256>>>(x, fast_layers_[0].attn_norm, h, H, eps_);
+        for (int l = 0; l < L_; ++l) {
+            const auto & ly = fast_layers_[l];
+            mm_bf16(h, ly.in, big, T_pad, H, ly.rin);
             const int R = ly.rin;
             if (ly.full) {
-                __nv_bfloat16 * q = bget(q_, Tc * std::max(qd, C)), * k = bget(k_, Tc * std::max(kd, V)), * v = bget(v_, Tc * kd), * ao = bget(o_, Tc * std::max(qd, V));
-                ck(cudaMemcpy2DAsync(v, size_t(kd) * 2, big + 2 * qd + kd, size_t(R) * 2, size_t(kd) * 2, T, cudaMemcpyDeviceToDevice, 0), "v");
-                const int used = fork(ins.size());
-                for (size_t i = 0; i < ins.size(); ++i) {
-                    const size_t o = off[i];
-                    const int n = int(off[i + 1] - o);
-                    cudaStream_t st = used ? side_[i % used] : 0;
-                    tqllm_cuda::rms_rope_multi(big + o * R, R, 2 * hd_, ly.q_norm, q + o * qd, qd, hd_, hd_, nh_, n, eps_, rot_, dzero, theta_, st);
-                    tqllm_cuda::rms_rope_multi(big + o * R + 2 * qd, R, hd_, ly.k_norm, k + o * kd, kd, hd_, hd_, nkv_, n, eps_, rot_, dzero, theta_, st);
-                    tqllm_cuda::attention_mq256_prefill_bidir(q + o * qd, k + o * kd, v + o * kd, ao + o * qd, done, n, nh_, nkv_, scale, st);
+                __nv_bfloat16 * q = bget(q_, Tc * std::max(qd, C));
+                __nv_bfloat16 * k = bget(k_, Tc * std::max(kd, V));
+                __nv_bfloat16 * ao = bget(o_, Tc * std::max(qd, V));
+                k_rms_rope_bf16_varlen<<<unsigned(nh_ * T), unsigned(hd_)>>>(
+                    big, R, 2 * hd_, ly.q_norm, q, qd, hd_, hd_, nh_, eps_, rot_, d_pos, inv_freq_);
+                k_rms_rope_bf16_varlen<<<unsigned(nkv_ * T), unsigned(hd_)>>>(
+                    big + 2 * qd, R, hd_, ly.k_norm, k, kd, hd_, hd_, nkv_, eps_, rot_, d_pos, inv_freq_);
+                tqllm_cuda::attention_mq256_prefill_bidir_varlen(q, k, big + 2 * qd + kd, R, ao, d_tiles, ntiles, nh_, nkv_, scale, 0);
+                for (size_t t0 = 0; t0 < T; t0 += kGridY) {
+                    const int nt = int(std::min(kGridY, T - t0));
+                    k_sigmoid_gate_bf16_vec<<<dim3(unsigned((nh_ * (hd_ >> 3) + 255) / 256), unsigned(nt)), 256>>>(
+                        ao + t0 * qd, big + t0 * R, R, nh_, hd_);
                 }
-                join(used);
-                for (size_t t0 = 0; t0 < T; t0 += kGridY)  // grid y = token
-                    tqllm_cuda::sigmoid_gate_multi(ao + t0 * qd, big + t0 * R, R, int(std::min(kGridY, T - t0)), nh_, hd_, 0);
-                gemm_bf16(ao, wget(ly.out), y, T, qd, H); k_add_bf16<<<grid_for(T * H), 256>>>(x, y, T * H);
+                if (T_pad > T) ck(cudaMemsetAsync(ao + T * qd, 0, (T_pad - T) * size_t(qd) * 2, 0), "zero pad ao");
+                mm_bf16(ao, ly.out, y, T_pad, qd, H);
             } else {
-                __nv_bfloat16 * cv = bget(q_, Tc * std::max(qd, C)), * gy = bget(o_, Tc * std::max(qd, V)), * gn = bget(k_, Tc * std::max(kd, V));
-                const int used = fork(ins.size());
-                for (size_t i = 0; i < ins.size(); ++i) {
-                    const size_t o = off[i];
-                    const int n = int(off[i + 1] - o), j = used ? int(i % used) : 0;
-                    cudaStream_t st = used ? side_[j] : 0;
-                    tqllm_cuda::conv_multi(big + o * R, R, n, conv_zero_, conv_scratch_[j], ly.conv, cv + o * C, C, st);
-                    tqllm_cuda::gdn_multi(cv + o * C, n, big + o * R + C + V, big + o * R + C + V + vh_, R, ly.ssm_a, ly.dt_bias,
-                                          gdn_zero_, gdn_scratch_[j], gy + o * V, gh_, vh_, dk_, dv_, false, st);
+                __nv_bfloat16 * cv = bget(q_, Tc * std::max(qd, C));
+                __nv_bfloat16 * gy = bget(o_, Tc * std::max(qd, V));
+                __nv_bfloat16 * gn = bget(k_, Tc * std::max(kd, V));
+                if ((C & 7) == 0 && (R & 7) == 0)
+                    k_conv_varlen_bf16_vec<<<dim3(unsigned(((C >> 3) + 127) / 128), unsigned((T + 31) / 32)), 128>>>(big, R, int(T), d_pos, ly.conv, cv, C);
+                else
+                    k_conv_varlen_bf16<<<dim3(unsigned((C + 127) / 128), unsigned((T + 31) / 32)), 128>>>(big, R, int(T), d_pos, ly.conv, cv, C);
+                if (use_chunked_gdn) {
+                    launch_gdn_varlen<__nv_bfloat16>(cv, big + C + V, big + C + V + vh_, R, ly.ssm_a, ly.dt_bias,
+                                                     d_cu_seqlens, d_short, nshort, d_long, nlong, gy, gh_, vh_, dv_, tiled_, 0);
+                } else {
+                    throw std::runtime_error("pplx embed: GDN requires dk == 128 and dv % 64 == 0");
                 }
-                join(used);
-                tqllm_cuda::gated_rms_multi(gy, big + C, R, int(T), ly.ssm_norm, gn, vh_, dv_, eps_, 0);
-                gemm_bf16(gn, wget(ly.out), y, T, V, H); k_add_bf16<<<grid_for(T * H), 256>>>(x, y, T * H);
+                const int total_rows = int(T) * vh_;
+                k_gated_rms_bf16_warp<<<unsigned((total_rows + 3) / 4), 128>>>(gy, big + C, R, vh_, total_rows, ly.ssm_norm, gn, eps_);
+                if (T_pad > T) ck(cudaMemsetAsync(gn + T * V, 0, (T_pad - T) * size_t(V) * 2, 0), "zero pad gn");
+                mm_bf16(gn, ly.out, y, T_pad, V, H);
             }
-            tqllm_cuda::rms_f_multi(x, H, 0, ly.post_norm, h, H, 0, H, 1, int(T), eps_, 0);
-            gemm_bf16(h, wget(ly.gu), big, T, H, 2 * I_);
-            __nv_bfloat16 * act = bget(b_, Tc * I_);
-            for (size_t t0 = 0; t0 < T; t0 += kGridY)
-                tqllm_cuda::swiglu_multi(big + t0 * 2 * I_, int(std::min(kGridY, T - t0)), I_, act + t0 * I_, 0);
-            gemm_bf16(act, wget(ly.down), y, T, I_, H); k_add_bf16<<<grid_for(T * H), 256>>>(x, y, T * H);
+            k_add_rms_bf16<<<unsigned(T_pad), 256>>>(x, y, ly.post_norm, h, H, eps_);
+            mm_bf16(h, ly.gu, big, T_pad, H, 2 * I_);
+            __nv_bfloat16 * act = bget(b_, Tc * std::max(I_, qd));
+            for (size_t t0 = 0; t0 < T_pad; t0 += kGridY) {
+                const int nt = int(std::min(kGridY, T_pad - t0));
+                k_swiglu_bf16_vec<<<dim3(unsigned(((I_ >> 3) + 255) / 256), unsigned(nt)), 256>>>(big + t0 * 2 * I_, I_, act + t0 * I_);
+            }
+            mm_bf16(act, ly.down, y, T_pad, I_, H);
+            k_add_rms_bf16<<<unsigned(T_pad), 256>>>(x, y, (l + 1 < L_) ? fast_layers_[l + 1].attn_norm : output_norm_, h, H, eps_);
             ck(cudaGetLastError(), "fast layer");
             if (layers) layers->push_back(download_bf16(x, T * H));
         }
-        tqllm_cuda::rms_f_multi(x, H, 0, output_norm_, h, H, 0, H, 1, int(T), eps_, 0);
+        if (fast_layers_.empty())
+            tqllm_cuda::rms_f_multi(x, H, 0, output_norm_, h, H, 0, H, 1, int(T), eps_, 0);
         if (layers) layers->push_back(download_bf16(h, T * H));
         float * pooled = pool_.get(mc * H);
         k_pool_bf16<<<dim3(unsigned(m), unsigned((H + 255) / 256)), 256>>>(h, spans, pooled, H);
@@ -731,8 +1208,12 @@ private:
         return download(f, count);
     }
 
-    static const GgufTensor & tensor(const GgufFile & f, const std::string & name) {
-        const auto it = f.tensors.find(name);
+    // a small tensor or the projection: the tqSense mode's own value when it has one, else the base's
+    const GgufTensor & tensor(const GgufFile & f, const std::string & name) const {
+        std::string n = name;
+        if (tqs_)
+            if (const auto v = mode_.values.find(name); v != mode_.values.end()) n = v->second;
+        const auto it = f.tensors.find(n);
         if (it == f.tensors.end()) throw std::runtime_error("pplx embed: GGUF has no " + name);
         return it->second;
     }
@@ -745,7 +1226,7 @@ private:
     }
     float * weight(const GgufFile & f, const std::string & name, const std::vector<uint64_t> & ne) { return upload(host(f, name, ne)); }
     // F32 host copy of a BF16 / F32 tensor of shape ne (ne[0] contiguous)
-    static std::vector<float> host(const GgufFile & f, const std::string & name, const std::vector<uint64_t> & ne) {
+    std::vector<float> host(const GgufFile & f, const std::string & name, const std::vector<uint64_t> & ne) const {
         const auto & t = tensor(f, name);
         if (t.ne != ne) throw std::runtime_error("pplx embed: " + name + " has shape " + gguf_shape_string(t));
         const auto raw = f.read(t);
@@ -851,16 +1332,17 @@ private:
 
     int L_ = 0, H_ = 0, I_ = 0, nh_ = 0, nkv_ = 0, hd_ = 0, rot_ = 0, conv_k_ = 0, gh_ = 0, vh_ = 0, dk_ = 0, dv_ = 0, dim_ = 0;
     float eps_ = 1e-6f;
-    bool bf16_ = false, fast_ = false;
+    bool bf16_ = false, fast_ = false, fp8_ = false, mxfp8_ = false;
     std::vector<FastLayer> fast_layers_;
     cublasHandle_t blas_fast_ = nullptr;
+    cublasLtHandle_t blas_lt_ = nullptr;
+    void * lt_ws_ = nullptr;
+    size_t lt_ws_bytes_ = 0;
+    std::map<std::tuple<int, int, int>, cublasLtMatmulAlgo_t> fp8_algos_, bf16_algos_;
+    Buf fp8_x_, fp8_sx_, fp8_c_;
     static constexpr int kSide = 8;
-    // 12K tokens per pass: GB10 sweep over the 50 gate docs, 6K / 9K / 12K / 16K / 32K = 41.9 / 42.5 / 44.2 / 43.7 / 35.6K tok/s
-    // (larger passes fall out of L2 in the elementwise kernels)
     static constexpr size_t kGridY = 65535;
-    // 12K tokens per pass: GB10 sweep over the 50 gate docs (first-fit-decreasing packing), 12K / 16K = 51.4K / 50.0K tok/s
-    // median; 6K .. 32K before packing 41.9 / 42.5 / 44.2 / 43.7 / 35.6K (larger passes fall out of L2)
-    static constexpr size_t pass_tokens_ = 12288;
+    size_t pass_tokens_ = 12288;
     __nv_bfloat16 * conv_zero_ = nullptr, * conv_scratch_[kSide] = {};
     float * gdn_zero_ = nullptr, * gdn_scratch_[kSide] = {}, theta_ = 0.f;
     cudaStream_t side_[kSide] = {};
@@ -871,7 +1353,14 @@ private:
     uint64_t vocab_ = 0;
     EmbedPrompt prompt_;
     void * embed_ = nullptr;
-    bool embed_f32_ = false, embed_q8_ = false;
+    bool embed_f32_ = false, embed_q8_ = false, embed_owned_ = true;
+    // tqSense embedding mode: the mode, the base matrices read in place, the GDN value heads in tiled order, the add-ons
+    TqSenseMode mode_;
+    std::function<bool(const std::string &, WeightView &)> shared_;
+    bool tqs_ = false, tiled_ = false;
+    int shared_parts_ = 0, lora_rmax_ = 0, tok_r_ = 0;
+    const __nv_bfloat16 * tok_a_ = nullptr, * tok_b_ = nullptr;
+    Buf lt_;
     int q8_rows_ = 0;
     size_t q8_elems_ = 0;
     uint32_t * rowidx_ = nullptr;
@@ -885,12 +1374,49 @@ private:
 
 }  // namespace
 
-std::unique_ptr<PplxEmbedder> PplxEmbedder::load(const std::string & gguf_path, int device, Mode mode) {
-    return std::make_unique<Embedder>(gguf_path, device, mode);
+std::unique_ptr<PplxEmbedder> PplxEmbedder::load(const std::string & gguf_path, int device, Mode mode,
+                                                 const TqSenseEmbed * tqsense, const PplxEmbedOptions * opts) {
+    return std::make_unique<Embedder>(gguf_path, device, mode, tqsense, opts);
+}
+void pplx_i8h_to_bf16(const void * q, const void * scales, size_t n, void * out) {  // unit test entry (tests/tqsense_embed.cu)
+    if ((n & 15) == 0) k_i8h_to_bf16_vec<<<grid_for(n / 8), 256>>>(static_cast<const int8_t *>(q), static_cast<const __half *>(scales), n / 8, static_cast<__nv_bfloat16 *>(out));
+    else k_i8h_to_bf16<<<grid_for(n), 256>>>(static_cast<const int8_t *>(q), static_cast<const __half *>(scales), static_cast<__nv_bfloat16 *>(out), n);
 }
 
 void pplx_tq4_to_bf16(const void * w, size_t groups, void * out) {  // unit test entry (tests/pplx_tq4.cu)
     k_tq4_unrot<<<unsigned((groups * 32 + 255) / 256), 256>>>(static_cast<const uint8_t *>(w), groups, static_cast<__nv_bfloat16 *>(out));
+}
+
+void pplx_q8_0_to_bf16_vec(const void * q8, int rows, int cols, void * out) {
+    const size_t n8 = (size_t(rows) * size_t(cols)) / 8;
+    k_q8_0_to_bf16_vec<<<grid_for(n8), 256>>>(static_cast<const uint8_t *>(q8), n8, static_cast<__nv_bfloat16 *>(out));
+}
+
+void pplx_add_rms_bf16(void * x, const void * y, const float * w, void * h, int rows, int cols, float eps) {
+    k_add_rms_bf16<<<unsigned(rows), 256>>>(static_cast<__nv_bfloat16 *>(x), static_cast<const __nv_bfloat16 *>(y),
+                                            w, static_cast<__nv_bfloat16 *>(h), cols, eps);
+}
+
+void pplx_conv_varlen_bf16(const void * xin, int x_stride, int T, const int * d_pos, const float * w, void * out, int C) {
+    if ((C & 7) == 0 && (x_stride & 7) == 0)
+        k_conv_varlen_bf16_vec<<<dim3(unsigned(((C >> 3) + 127) / 128), unsigned((T + 31) / 32)), 128>>>(
+            static_cast<const __nv_bfloat16 *>(xin), x_stride, T, d_pos, w, static_cast<__nv_bfloat16 *>(out), C);
+    else
+        k_conv_varlen_bf16<<<dim3(unsigned((C + 127) / 128), unsigned((T + 31) / 32)), 128>>>(
+            static_cast<const __nv_bfloat16 *>(xin), x_stride, T, d_pos, w, static_cast<__nv_bfloat16 *>(out), C);
+}
+
+void pplx_gdn_chunked_varlen(const void * qkv, const void * a0, const void * b0, int ab_stride,
+                             const float * neg_a, const float * dt_bias, const int * cu_seqlens, int num_segs,
+                             void * y, int kheads, int vheads, int dk, int dv, bool tiled) {
+    if (dk != 128 || dv % gdn_chunk::DV_TILE != 0)
+        throw std::invalid_argument("pplx_gdn_chunked_varlen: requires dk == 128 and dv % 64 == 0");
+    // Exercise the BF16-smem chunked WY kernel across all segments in the unit test
+    const dim3 grid(unsigned(num_segs * vheads), unsigned(dv / gdn_chunk::DV_TILE));
+    k_gdn_chunked_varlen_bf16<__nv_bfloat16><<<grid, gdn_chunk::NW * 32, gdn_chunk::smem_bytes(), 0>>>(
+        static_cast<const __nv_bfloat16 *>(qkv), static_cast<const __nv_bfloat16 *>(a0),
+        static_cast<const __nv_bfloat16 *>(b0), ab_stride, neg_a, dt_bias, cu_seqlens, nullptr,
+        static_cast<__nv_bfloat16 *>(y), kheads, vheads, dv, tiled);
 }
 
 bool PplxEmbedder::is_embedding_gguf(const std::string & gguf_path) {

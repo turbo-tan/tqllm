@@ -8,6 +8,7 @@
 #include "../../core/split_bounds.hpp"
 #include "cuda_engines.hpp"
 #include "hf_folder.hpp"
+#include "device_caps.hpp"
 #include "nlohmann/json.hpp"
 
 #include <cuda_runtime.h>
@@ -123,11 +124,13 @@ void register_builtin_engines() {
                          return hf_folder_arch(p.string()) == "inkling2-loop" || (p.extension() == ".gguf" && gguf_architecture(p.string()) == "inkling2_loop");
                      },
                      [](const std::string & m, const std::string &, uint32_t c, int slots, const EngineOptions & o) {
+                         tqllm::require_mma("Inkling-2-Mini (CUDA engine)");
                          return make_inkling2_engine(m, c, o.native_mtp, o.exact, o.draft_model, o.expert_kernels, slots);  // --mtp: the DSpark head in mtp.safetensors; -md: a DFlash2 folder
                      },
                      true});  // exact: spec == plain, verify blocks == single steps
     register_engine({"minimax", [](const std::filesystem::path & p) { return gguf_like(p) && is_minimax_gguf(p.string()); },
                      [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions & o) {
+                         tqllm::require_mma("MiniMax-M3.1-Flash (CUDA engine)");
                          one_slot(slots, "MiniMax-M3.1-Flash");
                          TpConfig tp;
                          tp.rank = o.tp_rank; tp.world = o.tp_world; tp.peer = o.tp_peer; tp.port = o.tp_port;

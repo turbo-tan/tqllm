@@ -1,6 +1,7 @@
 // Inkling-2-Mini grouped routed experts for prompt chunks (see inkling2_grouped.cuh). A block computes 64 weight rows x
 // 64 assignments of one expert: per 64-column step the weight tile is decoded to BF16 in shared memory (exact), the
 // activations of the tile's assignments are gathered, and 8 warps run 16x16x16 BF16 WMMA with F32 accumulators.
+#include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
 #include "inkling2_grouped.cuh"
 #include "tqt_decode.cuh"
 
@@ -34,12 +35,12 @@ __device__ __forceinline__ uint8_t fp32_to_ue4m3(float x) {
 }
 __device__ __forceinline__ float e8m0f(uint8_t s) { return s ? __int_as_float(int(s) << 23) : 5.877472e-39f; }
 __device__ __forceinline__ void cp_async16(void * d, const void * g) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((unsigned) __cvta_generic_to_shared(d)), "l"(g));
+    tqllm_dev::cp_async_cg16(d, g);
 }
 __device__ __forceinline__ void cp_async4(void * d, const void * g) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"((unsigned) __cvta_generic_to_shared(d)), "l"(g));
+    tqllm_dev::cp_async_ca4(d, g);
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_commit() { tqllm_dev::cp_async_commit(); }
 // 16 values -> 8 NVFP4 code bytes + one UE4M3 scale (no row scale: the scale itself carries the magnitude)
 __device__ __forceinline__ void quant16_ep(const float * v, uint8_t * d, uint8_t * sc) {
     __nv_bfloat16 b[16];
@@ -59,7 +60,7 @@ __device__ __forceinline__ void quant16_ep(const float * v, uint8_t * d, uint8_t
     }
     *sc = s;
 }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+template <int N> __device__ __forceinline__ void cp_wait() { tqllm_dev::cp_async_wait<N>(); }
 
 // one block per expert: its count, its offset (assignments of lower experts) and its assignments in ascending order
 __global__ void __launch_bounds__(256) group_k(const int * ids, int A, int * order, int * counts, int * offsets) {
@@ -145,6 +146,9 @@ template <int FMT, bool GU>
 __global__ void __launch_bounds__(256) grouped_k(ExpertMat ma, ExpertMat mb, int rows, int cols, const __nv_bfloat16 * x, int topk, const int * order,
                                                  const int * counts, const int * offsets, const int * tile_off, int E, __nv_bfloat16 * out, float gc,
                                                  float uc) {
+#if TQLLM_SM70_PATH  // BF16 WMMA needs sm_80: Volta prompts use the few-row expert kernels (host routing)
+    __trap();
+#else
     using namespace nvcuda;
     const int tile = blockIdx.y;
     if (tile >= tile_off[E]) return;
@@ -218,6 +222,7 @@ __global__ void __launch_bounds__(256) grouped_k(ExpertMat ma, ExpertMat mb, int
     uint4 * dst = reinterpret_cast<uint4 *>(out + size_t(a) * rows + r0 + i0);
 #pragma unroll
     for (int k = 0; k < RPT / 8; ++k) dst[k] = reinterpret_cast<const uint4 *>(o)[k];
+#endif
 }
 
 // ---- native NVFP4 W4A4 prompt path ----

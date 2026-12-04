@@ -9,9 +9,13 @@
 #include "batch_graph_key.hpp"
 #include "engine.hpp"
 #include <array>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <random>
 #include "nlohmann/json.hpp"
+#include "attn_route.hpp"
 #include "qwen2_kernels.cuh"
 #include "gguf.hpp"
 #include "prefill_chunk.hpp"
@@ -31,6 +35,8 @@
 #include "qwen35_qsa_plan.hpp"
 #include "quant_kernels.cuh"
 #include "moe_kernels.cuh"
+#include "moe_cpu_pool.hpp"
+#include "qwen35_rules.hpp"
 #include "vision_kernels.cuh"
 #include "safetensors.hpp"
 #include "dequant.hpp"
@@ -42,6 +48,8 @@
 #include "tqllm/rope_scaling.hpp"
 #include "weight_format.hpp"
 #include "lora.hpp"
+#include "tqsense.hpp"
+#include "qwen35_lora_map.hpp"
 #include "lora.cuh"
 #include "tqllm/tokenizer.hpp"
 
@@ -136,11 +144,11 @@ public:
                                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             };
             memlog("start");
+            nslots = slots;  // before the load: the host-expert placement depends on it (adaptive residency: one slot)
             if (gguf) load_gguf(*gf);
             else load_safetensors(path);
             memlog("weights");
-            nslots = slots;
-            load_lora();
+            load_lora(gf.get());
             allocate();
             if (lora_n) { lora_t = Buf(tqllm_cuda::lora_scratch_floats(NBUF, lora_cmax, lora_rmax) * 4); lora_g = Buf(size_t(NBUF) * lora_rmax * 6); }
             memlog("buffers");
@@ -197,7 +205,8 @@ public:
     size_t kv_host_bytes() const override { return kv_pool ? kv_pool->bytes(KvTier::host) : 0; }
     size_t kv_device_bytes() const override { return kv_pool ? kv_pool->bytes(KvTier::device) : 0; }
     size_t host_placed_bytes(bool head) const override { return head ? placed_head_b : placed_embed_b; }
-    size_t placed_head_b = 0, placed_embed_b = 0;
+    size_t host_placeable_bytes(bool head) const override { return head ? placeable_head_b : placeable_embed_b; }
+    size_t placed_head_b = 0, placed_embed_b = 0, placeable_head_b = 0, placeable_embed_b = 0;
     size_t kv_round_bytes() const override { return kv_mem ? size_t(nslots) * kv_pool_layers() * 2 * kv_mem->granule() : 0; }
     // TqCache compaction: the next 8K block at cmp_pos is fully in host memory and there are enough recent queries
     bool kv_idle_pending() const override { return !opt.kv_compact_turn && cmp_pending(); }
@@ -266,7 +275,12 @@ private:
     Tokenizer tokenizer;
     std::vector<Buf> tensors;
     // Target KV-cache format (src/formats/kv_*.cpp; -ctk / -ctv / --kv)
-    const KvFormat * kvf = kv_format(opt.kv_format());
+    const KvFormat * kvf = [&] {  // below sm_80 only BF16 and tq3 have attention kernels (attn_volta*.cu)
+        const KvFormat * f = kv_format(opt.kv_format());
+        if (f->compressed() && opt.kv_format() != "tq3" && opt.kv_format() != "tq3/tq3" && tqllm_dev::attn_volta())
+            throw std::runtime_error("KV format " + opt.kv_format() + " has no attention kernels for GPUs below sm_80: use the BF16 KV cache");
+        return f;
+    }();
     // quality experiments: quantise->dequantise K / V before the cache write (see kv_fakequant)
     int fq_k = tqllm::debug_int("fakeq_k");
     int fq_v = tqllm::debug_int("fakeq_v");
@@ -325,6 +339,7 @@ private:
     // shares only that much (a chat template re-renders the previous answer without its think tags).
     static constexpr uint32_t kTail = 64;
     static constexpr uint32_t kSysKeep = 4096;  // a system message this long keeps its own state (kept_state_sys)
+    static constexpr uint32_t kSysReadout = 1024;  // one-token requests: a system message this long keeps its state
     bool pc_on = false, pc_live = false;
     uint32_t pc_snap = 0;
     std::vector<uint32_t> pc_seq;
@@ -580,29 +595,127 @@ private:
     static constexpr int kMoeDedupMax = 1024;  // assignments per moe_dedup_maps call
     Buf moe_iota, moe_dgu, moe_ddn;            // verify-block dedup: identity slot map, gate/up and down group maps
     Buf moe_hot_ids, moe_cold_ids, moe_counts2, moe_groups2;  // --moe-host-mb split
+    Buf moe_pool_ids, moe_counts3, moe_groups3;  // adaptive residency, prompt chunks: pool-resident assignments by slot
     Buf moe_xids;  // decode ids widened by the fused shared expert (no split)
     // --moe-host-mb decode: routed cold experts copied to the device (gate, up, down; weights and scales) before their
     // projections, stage_slots assignments at most; empty when a format's per-expert bytes are not 16-byte multiples
     Buf moe_stage_buf[tqllm_cuda::kMoeStageSpans], moe_stage_ids;
     long long moe_stage_bytes[tqllm_cuda::kMoeStageSpans] = {};
     int moe_stage_slots = 0;
+    tqllm::qwen35::MtpGate mtp_gate;  // --mtp with host experts: drafted vs plain steps (qwen35_rules.hpp)
     // --moe-cache-mb: CLOCK cache of host experts in VRAM, one pool per expert layout (slot stride == the kernels' expert
     // stride), keyed by a global host-expert index (layer base + cold slot)
     struct MoeCache {
         long long bytes[tqllm_cuda::kMoeStageSpans] = {};
         uint32_t types[3] = {};
-        Buf buf[tqllm_cuda::kMoeStageSpans], key, ref, hand;
+        char * buf[tqllm_cuda::kMoeStageSpans] = {};  // views into moe_cache_arena
+        Buf key, ref, hand;
         int slots = 0;
         long weight = 0;
     };
     std::vector<MoeCache> moe_cache;
+    Buf moe_cache_arena; size_t moe_cache_arena_bytes = 0;
+    // long prompts: each layer's host experts copied into VRAM once per chunk by the copy engine (the next layer's copy
+    // beside this layer's work) instead of read in place by the expert GEMMs (2-3 reads of each over PCIe at 4K tokens);
+    // the two buffers are the host-expert cache's VRAM, emptied by such a prompt (pf_finish)
+    bool pf_stage_on = false, pf_cache_dirty = false, pf_need_sync = false;
+    char * pf_buf[2] = {};
+    int pf_layer[2] = {-1, -1};
+    cudaStream_t pf_copy{};
+    cudaEvent_t pf_copied[2]{}, pf_used[2]{};
+    bool pf_staging() const { return pf_stage_on && pf_buf[0]; }
+    void pf_issue(int li, int b);
+    void pf_dst(int li, int b, char ** dst) const;  // where stage b holds layer li's spans (gate, aux, up, aux, down, aux)
+    void pf_release();  // the cache usable again (a short chunk inside a staged prompt reads it)
+    void pf_finish();
     std::vector<int> moe_cache_of, moe_cold_base;  // per layer: pool (-1 none), first global host-expert index
     Buf moe_cache_table, moe_cache_slot, moe_cache_fill;
     void alloc_moe_cache();
     void alloc_moe_stage();
+    // CPU decode experts computed by moe_cpu threads beside the decode graph: the least-routed host experts fixed at load, or
+    // (adaptive residency, res below) every host expert not resident in the pool
+    std::unique_ptr<tqllm::MoeCpuPool> moe_cpu;
+    tqllm_cuda::MoeCpuLink moe_cpu_link;
+    Buf moe_cpu_dev;  // job, want, count, asg[kMaxAssign]
+    void alloc_moe_cpu();
+    struct MoeCpuLayer { int layer = 0; std::vector<char> cold; };  // cold flags (moe_placement) of a layer with a CPU set
+    std::vector<MoeCpuLayer> moe_cpu_pending;  // load -> alloc_moe_cpu
+    bool moe_cpu_wanted() const {
+#if defined(__x86_64__)
+        if (tqllm::debug_on("moe_cpu_threads") && tqllm::debug_int("moe_cpu_threads") <= 0) return false;
+        return tqllm::qwen35::moe_cpu_experts_allowed(opt.exact, opt.moe_host_mb, __builtin_cpu_supports("avx2") &&
+                                                      __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c"));
+#else
+        return false;
+#endif
+    }
     Buf moe_prof; std::string moe_prof_path;  // TQLLM_DEBUG=moe_profile: routing counts [L][E]
     void moe_profile_write();
     void moe_dump(long layer, const char * what, const void * dev, size_t bytes, int n);
+    std::vector<unsigned long long> moe_prof_counts;  // the routing profile moe_placement read ([L][E], empty: none)
+    // Adaptive residency of host experts (qwen35_rules.hpp res_*; --exact off, one slot): every host expert is computable by
+    // the CPU threads, and the moe_cache pools are a VRAM pool that follows the committed text's routing. moe_cache_table
+    // maps a global host-expert key (layer base + cold slot) to its pool slot, -1: the CPU threads compute it. It changes
+    // only at boundaries (prompt end, every kResEpoch committed decode tokens), between graph launches; copies into
+    // unmapped slots run on res_copy (issued by a helper thread) and are mapped at the next boundary.
+    struct MoeRes {
+        bool on = false;
+        int dclock = -1;                           // committed decode positions of this request (-1: before its prompt end)
+        tqllm::qwen35::ResBook book;               // table (host copy of moe_cache_table), owners, scores, pending copies
+        std::vector<int> pool_of, layer_of, cold_of, expert_of;  // per key
+        std::vector<int> key_of;                   // [L][E]: the key of a host expert, -1 for a VRAM one
+        std::vector<unsigned long long> seen;      // counts [L][E] at the last boundary
+        uint64_t prompt_tokens = 0;                // prompt positions counted since the last boundary
+        int stage_pool = -1, stage_slot0 = 0, stage_z = 0;  // long-prompt stages: slots [slot0, slot0 + 2 z) of stage_pool
+        uint64_t boundaries = 0, swaps = 0, copies_mb = 0;
+        uint64_t stage_host_b = 0, stage_pool_b = 0;  // staged prompts' layer stages: bytes from host, from pool slots
+        unsigned long long stats_seen[4] = {};
+        std::FILE * trace = nullptr;               // TQLLM_DEBUG=moe_res_trace:FILE
+    } res;
+    static constexpr int kResLogCols = tqllm::MoeCpuReq::kMaxTokens;
+    Buf res_counts, res_log, res_stats;            // [L][E] u64, [L][kResLogCols * K] int, [4] u64
+    std::unique_ptr<HostBuf> res_counts_h;
+    cudaStream_t res_copy{};
+    cudaEvent_t res_unmapped{}, res_copied{};
+    struct ResCopier {                             // issues a boundary's copies off the decode thread
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool stop = false, busy = false;
+        int device = 0;
+        cudaStream_t s{};
+        cudaEvent_t after{}, done{};
+        std::vector<std::array<const void *, 2>> src_dst;
+        std::vector<size_t> bytes;
+        void start(int dev, cudaStream_t st, cudaEvent_t a, cudaEvent_t d);
+        void submit(std::vector<std::array<const void *, 2>> sd, std::vector<size_t> b);
+        void join();
+        void finish();
+        cudaError_t err = cudaSuccess;
+    } res_copier;
+    void res_init();                               // alloc_moe_cache: pools, keys, staging slots, the profile's seed set
+    void res_upload();
+    void res_map_pending();                        // stream waits for the copies, their keys mapped
+    std::vector<uint64_t> res_snapshot();          // per key: counts since the last boundary (syncs the stream)
+    void res_start(const std::vector<std::array<int, 3>> & started);  // upload the table, copy the new pending experts
+    void res_begin(bool staged);                   // request start (before its prompt)
+    void res_count_prompt(int m);                  // a committed prompt chunk of m positions
+    void res_prompt_end();                         // prompt end: a boundary, dclock 0
+    void res_step(int col0, int cols);             // a decode verify's committed, counted columns
+    void res_print_stats();
+    template <class F> void res_copy_spans(int key, int slot, F && f) {  // f(dst, src, bytes) per span of the expert
+        const auto & Ly = layer[size_t(res.layer_of[size_t(key)])];
+        const auto & P = moe_cache[size_t(res.pool_of[size_t(key)])];
+        const long long c = res.cold_of[size_t(key)];
+        const Mat * m3[3] = {&Ly.cx_gate, &Ly.cx_up, &Ly.cx_down};
+        for (int j = 0; j < 3; ++j) {
+            const Mat & m = *m3[j];
+            const long long per = m.rows / Ly.n_cold;
+            const long long pb = per * (long long)m.fmt->row_bytes(m.cols), ab = m.aux ? per * (long long)m.fmt->aux_row_bytes(m.cols) : 0;
+            f(P.buf[2 * j] + size_t(slot) * size_t(P.bytes[2 * j]), static_cast<const char *>(m.p) + c * pb, size_t(pb));
+            if (ab) f(P.buf[2 * j + 1] + size_t(slot) * size_t(P.bytes[2 * j + 1]), static_cast<const char *>(m.aux) + c * ab, size_t(ab));
+        }
+    }
     // per Gated DeltaNet layer: [n][mix rows] projected inputs of a verify (replayed at commit), double-buffered so a
     // deferred commit (tree mode) can replay the previous step's path while the next verify writes the other buffer
     std::vector<Buf> v_stash2[2];
@@ -745,7 +858,7 @@ private:
     bool cd_pause = false, cd_inner = false;  // load-time prefill calibration; inside mm_h (already written)
     std::map<std::string, long long> cd_tok;
     Buf fp8_sw;                     // row scales of the current gemm_rows output, [ldo]
-    bool fp8_x_ready = false, fp8_used = false;
+    bool fp8_x_ready = false, fp8_used = false, fp8_direct_bf16 = false;
     size_t prefill_room = 0;        // free device memory after the device-resident KV (chunk rule)
     Buf gemm_w, gemm_c, blas_ws;  // prefill cuBLAS path: FP16 weight scratch, FP32 output, capture-safe workspace  // prefill chunks (n > NVER): run the LM head only on the final chunk
     Buf v_feat, feat1, d_x, d_r, d_a, d_b, d_dyn, d_dynf, d_te, d_gate, d_vals, d_idx, d_cand, d_score, d_pos, d_tok, d_kv, d_inj_g, d_inj_kv,
@@ -860,12 +973,24 @@ private:
     // adapter kernels run at all (some scale of the verify's slots nonzero) is part of the graph key (lora_now).
     // row0 / rows: the adapted part's output rows inside a matrix the load fused (ffn_gate / ffn_up in w_gu, attn_q / k / v in
     // w_mix), the whole matrix otherwise
-    struct LoraPiece { int adapter = 0, rank = 0, row0 = 0, rows = 0; Buf a, b, a16, b16; };  // a16 / b16: copies for the prompt GEMMs
+    // Adapters 0 .. k-1 are a tqSense file's causal modes (tqsense.hpp, file order, B already scaled), then the --lora files.
+    // A mode's own GDN output norms (Layer::gnorm_alt) follow its scale the same way: device-side per slot.
+    struct LoraPiece { int adapter = 0, rank = 0, row0 = 0, rows = 0; Buf a16, b16; };  // FP16 A, BF16 B: both paths read them
     std::unordered_map<const Mat *, std::vector<LoraPiece>> lora_of;
     int lora_n = 0, lora_rmax = 0, lora_cmax = 0;
     std::vector<std::vector<float>> lora_slot;  // [slot][adapter]: host copy of d_lscale
     Buf d_lscale, lora_t, lora_g;               // lora_t: A x partials of one matrix (lora_scratch_floats); lora_g: the GEMM path's t + tb
-    void load_lora();
+    std::vector<Buf> lora_vals;                 // the modes' own small tensors (gnorm_alt)
+    void load_lora(const GgufFile * f);
+    // the loaded matrix a layer tensor of kind `tg` lives in (its rows there: tg.row0 / tg.rows, 0 = all), or null
+    static const Mat * target_mat(const Layer & L, const LoraTarget & tg);  // qwen35_load.cpp
+    // the target of a layer tensor "blk.N.<kind>.weight" in the loaded layers (layer -1: not a layer matrix name)
+    LoraTarget layer_target(const std::string & name, int & l) const;
+    bool weight_view(const std::string & name, WeightView & out) const override;
+    // the GDN output norm of the columns [col0, col0 + n) of one slot (its mode's own norm when it runs it)
+    const float * gnorm_sel(const Layer & L, int slot) const {
+        return L.gnorm_alt ? d_lscale.as<float>() + size_t(slot) * lora_n + L.gnorm_adapter : nullptr;
+    }
     bool lora_on(int slot) const {
         for (float v : lora_slot[size_t(slot)]) if (v != 0.f) return true;
         return false;
@@ -899,8 +1024,11 @@ private:
     }
     // out == nullptr (FP16 accumulate only): the FP16 result stays in gemm_c, [n][ldo]
     void gemm_rows(const Mat & m, bf16 * out, int n, int ldo);
-    // rows of m into rows [r_off, r_off + m.rows) of gemm_c ([n][ldo], FP16)
-    void gemm_c_rows(const Mat & m, int n, int ldo, int r_off);
+    // rows of m into rows [r_off, r_off + m.rows) of gemm_c ([n][ldo], FP16) or mx_out (BF16 when MXFP8 direct)
+    void gemm_c_rows(const Mat & m, int n, int ldo, int r_off, bf16 * mx_out = nullptr);
+    // the BF16 output gemm_c_rows may write directly (MXFP8 GEMM), or null; one FP8 / MXFP8 GEMM (qwen35_fp8.cpp)
+    bf16 * mx_direct_out(const Mat & m, bf16 * out, int n, int ldo) const;
+    void fp8_gemm_step(const Mat & m, int np, int ldo, int r_off, bf16 * mx_out);
 
     void rot_h(const bf16 * x, __half * xh, int k, int n) {
         prep_input(basis_, x, xh, k, n);
@@ -937,6 +1065,31 @@ public:
     }
     bool full_logits = tqllm::debug_value("full_head") != nullptr;  // TQLLM_DEBUG=full_head: full-vocabulary int8 head, the reference for the shortlist
     void set_full_logits(bool on) override { full_logits = on; }
+    // column of v_logits holding the last spec_begin's final prompt position with every logit computed, or -1
+    int first_col_ = -1;
+    bool first_logits(std::vector<float> & out) const override {
+        if (first_col_ < 0) return false;
+        out.resize(cfg.vocab);
+        ck(cudaMemcpyAsync(out.data(), v_logits.as<float>() + size_t(first_col_) * lm_head.rows, size_t(cfg.vocab) * 4,
+                           cudaMemcpyDeviceToHost, stream));
+        ck(cudaStreamSynchronize(stream));
+        return true;
+    }
+    // tqSense readouts (qwen35_readouts.cpp): the prompt rows at ro_pos are gathered from v_hid chunk by chunk, then one
+    // final norm + head pass over just those rows and a device log-softmax at their candidate ids
+    std::vector<uint32_t> ro_pos;
+    std::vector<std::vector<uint32_t>> ro_ids;
+    std::vector<std::vector<double>> ro_out;
+    bool ro_ready = false;
+    Buf ro_hid, ro_norm, ro_logits, ro_idx, ro_off, ro_val;
+    size_t ro_hid_rows = 0, ro_idx_n = 0;
+    static constexpr int kReadoutCols = 32;  // head columns per pass (ro_logits: kReadoutCols x vocab FP32)
+    bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) override;
+    bool readout_logprobs(std::vector<std::vector<double>> & out) override;
+    // spec_begin: checks the readouts against the prompt, reserves the row buffer; the lowest position (P if none)
+    uint32_t ro_begin(uint32_t P, bool head_ok);
+    void ro_gather(uint32_t t, int m);  // after the prefill chunk at [t, t + m): its readout rows from v_hid
+    void ro_finish();                   // after the last chunk: the head over the gathered rows, log-probs to the host
     const float * verify_logits() const override { return v_logits.as<float>(); }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence) override;
     void set_penalties(float repeat, float frequency) override;
@@ -996,7 +1149,7 @@ public:
                              (uint64_t(feat_none) << 46);
         if (qsa.mode && qsa.mass_left > 0) {
             verify_body(n, int(bucket));
-        } else if (stage_prof && n <= NVER && !mm_chunk && segs.empty()) {
+        } else if (stage_prof && !mm_chunk && segs.empty()) {  // prefill chunks too (eager either way)
             ck(cudaStreamSynchronize(stream));
             stage_on = true;
             stage_t = std::chrono::steady_clock::now();

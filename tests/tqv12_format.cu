@@ -8,6 +8,7 @@
 //    compute the same product).
 // 5. dequant_i8 == dequant_h + int8_quant_rows (operand and row scales, bitwise); dequant_rows_h == a slice of dequant_h.
 #include "dequant.hpp"
+#include "device_caps.hpp"
 #include "gguf.hpp"
 #include "int8_gemm.cuh"
 #include "quant_kernels.cuh"
@@ -134,6 +135,7 @@ int bench() {
 }  // namespace
 
 int main(int argc, char ** argv) {
+    tqllm::skip_test_without_mma("tqv12-format");
     if (argc > 1 && std::string(argv[1]) == "--bench") return bench();
     std::mt19937 rng(7);
     // 1. GGUF type mapping

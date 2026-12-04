@@ -8,6 +8,8 @@
 // the launch holds, so a batched verify equals one column per launch.
 // Inside a 64-chunk, lane (g, t) holds row g and g + 8, bytes [16 t, 16 t + 16); mma step s takes bytes 4 s .. 4 s + 3 of them
 // as its k slots (2 t, 2 t + 1, 2 t + 8, 2 t + 9), and the activations of column g are read with the same map.
+#include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
+#include "device_caps.hpp"
 #include "quant_kernels.cuh"
 
 #include <cuda_fp16.h>
@@ -23,9 +25,7 @@ __device__ __forceinline__ uint32_t cvt2(uint32_t two) {  // two E4M3 bytes (low
 }
 
 __device__ __forceinline__ void mma16816(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    tqllm_dev::mma_f32_f16_k16r(c[0], c[1], c[2], c[3], a0, a1, a2, a3, b0, b1);
 }
 
 template <int NT, int KS, bool F32>
@@ -101,6 +101,7 @@ __global__ void fp8t_dequant_h_k(const uint8_t * __restrict__ w, const float * _
 
 template <int NT, bool F32>
 void launch_nt(const uint8_t * w, const float * sc, const __half * x, void * y, int rows, int k, int n, cudaStream_t s, int ldy) {
+    tqllm::require_mma("launch_nt");
     const dim3 grid((rows + 15) / 16);
     // fewer CTAs than ~4 per SM: split K wider so the matrix still keeps the memory system busy (fixed per matrix shape)
     if (rows <= 2048) fp8t_matvec_k<NT, 8, F32><<<grid, 256, 0, s>>>(w, sc, x, y, rows, k, n, ldy);

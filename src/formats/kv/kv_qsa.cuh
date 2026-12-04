@@ -26,6 +26,7 @@ void qsa_attention_direct(const float * query, const __nv_bfloat16 * keys, const
 // selected prefill path, so a prompt's first top-k tokens are computed as its later ones. false: shape not covered.
 bool qsa_attention_dense_tc(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values, float * output,
                             int tokens, int first_cells, int heads, int kv_heads, int dim, cudaStream_t);
+bool qsa_tc_ok(int heads, int kv_heads, int dim);
 void qsa_attention_grouped(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                            const QsaDeviceSelection & selected, float * scores, float * inv, float * output, int tokens,
                            int first_cells, int heads, int kv_heads, int dim, cudaStream_t);

@@ -304,7 +304,7 @@ struct MixedExpertCache::State {
     void validate(const ExpertPayload & p, int projection, const Bank * bank = nullptr) const {
         uint64_t block = 0, bytes = 0;
         const int cols = projection == 2 ? ff : hidden, rows = projection == 2 ? hidden : ff;
-        const auto * format = weight_format(p.type);
+        const auto * format = expert_weight_format(p.type);
         if (!format || format->basis() != Basis::Plain || !gguf_block_layout(p.type, block, bytes) ||
             cols % block || !p.bytes.data || p.bytes.size != uint64_t(cols) * rows / block * bytes ||
             (bank && p.type != bank->types[projection]))
@@ -386,7 +386,7 @@ struct MixedExpertCache::State {
             bank->types[p] = sample[p].type; bank->raw_stride[p] = sample[p].bytes.size;
             std::vector<char> zeros(sample[p].bytes.size * capacity, 0);
             Upload put = [&](const void * data, size_t bytes) { return upload(data, bytes, bank->memory, layer); };
-            auto m = weight_format(sample[p].type)->load(zeros, capacity * rows, cols, put, stream);
+            auto m = expert_weight_format(sample[p].type)->load(zeros, capacity * rows, cols, put, stream);
             if (!m.fmt || m.fmt->basis() != Basis::Plain || !m.fmt->row_bytes(cols))  // no grouped kernel: callers slice rows
                 throw std::invalid_argument("mixed cache: native grouped row layout unavailable");
             bank->stride[p] = m.fmt->row_bytes(cols) * rows;
@@ -428,7 +428,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     if (++s.gen == 0) { std::fill(s.mark.begin(), s.mark.end(), 0u); s.gen = 1; }
     std::vector<int> needed; needed.reserve(ids.size());
     for (int id : ids) {
-        if (id < 0 || id >= s.experts) throw std::invalid_argument("mixed cache: expert out of range");
+        if (id < 0 || id >= s.experts) throw std::invalid_argument("mixed cache: expert out of range: layer=" + std::to_string(layer) + " id=" + std::to_string(id) + " experts=" + std::to_string(s.experts) + " n=" + std::to_string(ids.size()));
         if (s.mark[id] != s.gen) { s.mark[id] = s.gen; s.where[id] = -1; needed.push_back(id); }
     }
     std::sort(needed.begin(), needed.end());  // same order as the former std::set: same slot assignment
@@ -576,7 +576,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
                             std::memcpy(s.staging + at, data, bytes); const void * where = s.staging + at; at += bytes; return where;
                         };
                         const auto & payload = incoming[k].second[p];
-                        const auto m = weight_format(payload.type)->load(
+                        const auto m = expert_weight_format(payload.type)->load(
                             std::vector<char>(payload.bytes.data, payload.bytes.data + payload.bytes.size), rows, cols, stage, nullptr);
                         if (m.fmt != bank->matrices[p].fmt || m.type != bank->matrices[p].type)
                             throw std::invalid_argument("mixed cache: per-expert runtime format changed");
@@ -748,7 +748,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
                 offset += bank->stride[p]; s.counters.transfer_bytes += bank->stride[p]; dma_issued = true;
                 continue;
             }
-            const auto m = weight_format(payload[p].type)->load(
+            const auto m = expert_weight_format(payload[p].type)->load(
                 std::vector<char>(payload[p].bytes.data, payload[p].bytes.data + payload[p].bytes.size), rows, cols, stage, nullptr);
             const auto & destination = bank->matrices[p];
             if (m.fmt != destination.fmt || m.type != destination.type) throw std::invalid_argument("mixed cache: per-expert runtime format changed");

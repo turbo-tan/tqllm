@@ -28,34 +28,46 @@ void fp8_h_to_bf16_scaled(const __half * c, __nv_bfloat16 * out, int ntok, int l
 class Fp8Gemm {
 public:
     static constexpr float kMul = 448.f * 448.f;  // the GEMM runs with alpha 1 / 448^2 (FP16 output cannot overflow)
-    static bool supported();  // compute capability >= 8.9
+    static bool supported();        // compute capability >= 8.9
+    static bool mxfp8_supported();  // compute capability >= 12.0 with CUDA 12.8+ (VEC32_UE8M0 scales)
     static bool default_on();  // off everywhere: costs KLD ~0.01 vs FP16 prefill (GB10, 2026-10-09); --prefill-fp8 on opts in
+    static size_t mxfp8_scale_bytes(int rows, int k);
     // buffers sized for W up to max_w elements, X up to max_x elements, max_rows W rows, max_tok tokens;
     // resident_bytes > 0: keep up to that many bytes of quantised weights (keyed by the weight pointer)
     void init(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t resident_bytes = 0);
     ~Fp8Gemm();
+    bool mxfp8() const { return mxfp8_; }
     // one call: W [rows][k] FP16, X [tok][k] FP16 (row stride ldx), Y [tok][ldo] FP16, scaled in place
     void run(const __half * w, int rows, int k, const __half * x, int ldx, int tok, __half * y, int ldo, cudaStream_t s);
 
     // split form: quantise X once for several weights; `cached(key)`: W needs no FP16 copy (resident);
-    // gemm writes Y unscaled and the row scales to sw_out [rows]; apply them with fp8_h_to_bf16_scaled / fp8_scale_out
+    // legacy per-row path writes Y unscaled and row scales to sw_out [rows]; MXFP8 writes Y already scaled
     void quant_x(const __half * x, int ldx, int tok, int k, cudaStream_t s);
     bool cached(const void * key) const { return res_.count(key) != 0; }
     void gemm(const void * key, const __half * w, int rows, int k, int tok, __half * y, int ldo, float * sw_out, cudaStream_t s);
+    // MXFP8 direct BF16 output (requires mxfp8() == true, k % 32 == 0)
+    void gemm_bf16(const void * key, const __half * w, int rows, int k, int tok, __nv_bfloat16 * y, int ldo, cudaStream_t s);
     const float * sx() const { return sx_; }
     size_t resident_used() const { return res_used_; }
 
 private:
     void matmul(const uint8_t * w8, int rows, int k, int tok, __half * y, int ldo, cudaStream_t s);
-    struct Resident { uint8_t * w8; float * sw; };
+    void matmul_mxfp8(const uint8_t * w8, const uint8_t * mx_sw, int rows, int k, int tok, void * y, int ldo,
+                      cudaDataType_t out_type, cudaStream_t s);
+    void ensure_mxfp8_w(const void * key, const __half * w, int rows, int k, cudaStream_t s,
+                        const uint8_t *& w8_out, const uint8_t *& mx_sw_out);
+    struct Resident { uint8_t * w8; float * sw; uint8_t * mx_sw; };
     cublasLtHandle_t lt_ = nullptr;
+    bool mxfp8_ = false;
     uint8_t * w8_ = nullptr, * x8_ = nullptr;
     float * sw_ = nullptr, * sx_ = nullptr;
+    uint8_t * mx_sw_ = nullptr, * mx_sx_ = nullptr;
+    size_t mx_sw_cap_ = 0, mx_sx_cap_ = 0;
     void * ws_ = nullptr;
     size_t ws_bytes_ = size_t(64) << 20;
     size_t res_budget_ = 0, res_used_ = 0;
     std::map<const void *, Resident> res_;
-    std::map<std::tuple<int, int, int, int>, cublasLtMatmulAlgo_t> algos_;
+    std::map<std::tuple<int, int, int, int, int>, cublasLtMatmulAlgo_t> algos_;
 };
 
 }  // namespace tqllm_cuda

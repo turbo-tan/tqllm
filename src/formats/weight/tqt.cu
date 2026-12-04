@@ -19,8 +19,10 @@
 // k split, MMA order and 8-warp reduction do not depend on MT, PF, the grid or the column count: the same numbers in
 // every configuration (tests/tqt_format.cu). No table: the decode is 7 integer ops and one FP16x2 add per pair.
 #include "common.cuh"
+#include "device_caps.hpp"
 #include "quant_kernels.cuh"
 #include "tqt_decode.cuh"
+#include "volta_trellis.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -198,6 +200,10 @@ void tqt_launch(const uint8_t * w, const __half * sc, const __half * xh, OUT * y
     if (k % 128) throw std::invalid_argument("tqt_matvec: k must be a multiple of 128");
     if (nc < 1 || nc > 16) throw std::invalid_argument("tqt_matvec: 1..16 columns");
     if (ldy == 0) ldy = rows;
+    if (!tqllm::has_mma_m16n8()) {
+        volta_trellis::tqt_mv<OUT>(w, sc, xh, y, rows, k, nc, ldy, s);
+        return;
+    }
     const TqtPick p = tqt_pick(rows, k, nc, variant);
     const auto * w4 = reinterpret_cast<const uint4 *>(w);
     auto by = [&](auto ncol_c) {
@@ -274,8 +280,7 @@ namespace tqtg {
 constexpr int BM = 128, BN = 64, BK = 128, LDS = BK + 8;
 constexpr size_t kSmem = size_t(BM + BN) * LDS * sizeof(__half);
 __device__ __forceinline__ void mma16816(uint32_t (&d)[2], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-                 : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    tqllm_dev::mma_f16acc_k16r(d[0], d[1], a[0], a[1], a[2], a[3], b[0], b[1]);
 }
 }  // namespace tqtg
 
@@ -395,8 +400,12 @@ void tqt_dequant_h(const uint8_t * w, const __half * sc, __half * out, int rows,
 void tqt_gemm_h(const uint8_t * w, const __half * sc, const __half * xh, __nv_bfloat16 * y, int rows, int k, int n, int ldy,
                   cudaStream_t s) {
     if (k % 128 || n < 1 || rows < 1) throw std::invalid_argument("tqt_gemm_h: k % 128 == 0, n >= 1");
+    if (!tqllm::has_mma_m16n8()) {
+        volta_trellis::tqt_mv<__nv_bfloat16>(w, sc, xh, y, rows, k, n, ldy, s);
+        return;
+    }
     static const bool attr = [] {
-        cudaFuncSetAttribute(tqt_gemm_h_k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(tqtg::kSmem));
+        tqllm_dev::set_dyn_smem(tqt_gemm_h_k, int(tqtg::kSmem), "tqt_gemm_h_k");
         return true;
     }();
     (void)attr;

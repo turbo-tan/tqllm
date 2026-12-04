@@ -2,6 +2,7 @@
 // cases: adjacent blocks with unequal weight and activation scales (exactly representable x: the int8 path must match the
 // fp64 oracle to fp32 rounding), zero-activation rows (gate/up and down inputs), and the other expert formats vs fp16.
 #include "quant_kernels.cuh"
+#include "device_caps.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -114,6 +115,7 @@ static Res run(const Bank & b, const Act & a, const Routing & r, bool per_expert
 }
 
 int main() {
+    tqllm::skip_test_without_mma("int8_expert_gemm");
     std::mt19937 rng(3);
     const int E = 6, topk = 2, tokens = 200, k = 512, rows = 128;
     const Routing r = route(tokens, E, topk, rng);

@@ -23,6 +23,12 @@ struct Qwen4ExpConfig {
     PleHashConfig ple;
     bool operator==(const Qwen4ExpConfig &) const = default;
 };
+// llama.cpp's merged shared-input tensors (conversion/qwen4exp.py _SHARED_INPUT_MERGES: torch.cat([a, b], dim 0), a's rows
+// then b's) and the split names this engine reads: blk.<l>.<merged> = rows of <a> then rows_b rows of <b>, for blocks
+// 0 .. blocks - 1 (the trunk and the MTP block). rows_b: hc_*_inject = hc count, attn_gate = ssm inner size (value heads x
+// value dim), ssm_alpha = value heads.
+struct MergedSplit { std::string merged, a, b; uint64_t rows_b = 0; };
+std::vector<MergedSplit> qwen4exp_merged_splits(int blocks, int hc, uint64_t ssm_inner, uint64_t ssm_heads);
 Qwen4ExpConfig qwen4exp_config(const GgufFile &);
 
 // One instance per sequence. Rejected speculative tokens are removed before the next append.

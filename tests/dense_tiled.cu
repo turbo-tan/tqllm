@@ -2,6 +2,7 @@
 // engines call (matvec_f32 1..64 columns, matvec / matvec_ld BF16, gemm_f32 / gemm above 64 columns, dequant_h), also on a
 // row-gathered shape (rows not a multiple of 64) and at the LM-head height; formats without tiles stay unchanged.
 #include "formats/weight/weight_format.hpp"
+#include "device_caps.hpp"
 #include "core/gguf.hpp"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -15,6 +16,10 @@ static void check(cudaError_t x) { if (x != cudaSuccess) throw std::runtime_erro
 template <class T> static std::vector<T> get(const T * d, size_t n) { std::vector<T> h(n); check(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost)); return h; }
 
 int main() {
+    if (!tqllm::has_mma_m16n8()) {  // the tiled kernels are the MMA ones: below sm_80 tile_dense declines and rows stay plain
+        std::puts("dense_tiled: SKIP (no tiled layout below sm_80)");
+        return 77;
+    }
     int fails = 0;
     struct Case { uint32_t type; int rows, cols; };
     for (const Case cs : {Case{14, 10240, 2560}, Case{14, 2560, 6144}, Case{14, 528, 2560}, Case{13, 6144, 2560}, Case{13, 2560, 6144}, Case{14, 81920, 2560}}) {

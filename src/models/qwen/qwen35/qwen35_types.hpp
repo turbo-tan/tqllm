@@ -135,6 +135,10 @@ struct Layer {
     // Gated DeltaNet
     Mat w_qkv, w_z, w_a, w_b, w_out;
     const float *conv_w, *neg_a, *dt_bias, *gnorm_w;
+    // a tqSense causal mode's own GDN output norm: used instead of gnorm_w for a slot whose request runs that mode's
+    // adapter (gnorm_adapter) at a nonzero scale
+    const float * gnorm_alt = nullptr;
+    int gnorm_adapter = -1;
     // GGUF path: matrices sharing an input are concatenated row-wise at load and run as one matvec.
     // w_mix = [q|k|v] (attention) or [qkv|z|b|a] (Gated DeltaNet); w_gu = [gate|up].
     Mat w_mix, w_gu;
@@ -147,7 +151,10 @@ struct Layer {
     Mat cx_gate, cx_up, cx_down;
     const int * hot_slot = nullptr;
     const int * cold_slot = nullptr;
-    int n_hot = 0, n_cold = 0;
+    // decode with CPU experts (moe_cpu_pool): cold_slot without the CPU set, and cpu_slot [E] the expert's index in it (-1)
+    const int * cold_slot_dec = nullptr;
+    const int * cpu_slot = nullptr;
+    int n_hot = 0, n_cold = 0, n_cpu = 0;
     const float * router = nullptr;
     const float * sh_gate = nullptr;  // ffn_gate_inp_shexp [H]: sigmoid gate of the shared expert output
 };

@@ -33,6 +33,15 @@ int main() {
             Upload up = [&](const void * h, size_t n) { void * p; check(cudaMalloc(&p, n)); check(cudaMemcpy(p, h, n, cudaMemcpyHostToDevice)); keep.push_back(p); return (const void *) p; };
             m = f->load(raw, rows, cols, up, nullptr);
         } catch (const std::exception & e) { for (void * p : keep) cudaFree(p); continue; }
+        try {  // a format without a kernel on this GPU (sm < 80: the MMA-only formats) says so on its first launch
+            m.fmt->matvec_f32(m, dx, y2, 1, nullptr);
+            check(cudaDeviceSynchronize());
+        } catch (const std::exception & e) {
+            cudaGetLastError();
+            std::printf("%-10s type %2u rows %6d: no matvec on this GPU (%s)\n", f->name(), type, rows, e.what());
+            for (void * p : keep) cudaFree(p);
+            continue;
+        }
         const int step = m.fmt->max_matvec_cols(), claim = m.fmt->max_exact_cols();
         auto per_step = [&](int n) { for (int b0 = 0; b0 < n; b0 += step) m.fmt->matvec_f32(m, dx + size_t(b0) * cols, y2 + size_t(b0) * rows, std::min(step, n - b0), nullptr); };
         std::printf("%-10s type %2u rows %6d step %2d claims %2d:", f->name(), type, rows, step, claim);

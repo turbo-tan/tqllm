@@ -753,6 +753,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     constexpr int nrows = warp_size / threads_per_row;
     const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
 
+    [[maybe_unused]] const int tq_r0 = TQ_ON ? kbx0 / tq_u4h.nbq : 0, tq_sb = TQ_ON ? kbx0 - tq_r0*tq_u4h.nbq : 0;
+
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
         int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
@@ -761,15 +763,30 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + i*stride;
-        const int qs0 = get_int_b4(bxi->qs, txi);
+        if constexpr (TQ_ON) {
+            const int r = tq_r0 + i, sb = tq_sb;
+            const int p = txi >> 3, u = txi & 7, hi = (u & 1) * 4;
+            const uint32_t * w0 = (const uint32_t *) ((const uint8_t *) x + tq_u4h_block_off(r, 8 * sb + 2 * p, 16));
+            const uint32_t * w1 = (const uint32_t *) ((const uint8_t *) x + tq_u4h_block_off(r, 8 * sb + 2 * p + 1, 16));
+            const int q0 = int((__ldg(w0 + (u >> 1)) >> hi) & 0x0F0F0F0Fu);
+            const int q1 = int((__ldg(w1 + (u >> 1)) >> hi) & 0x0F0F0F0Fu);
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+            x_qs[i*sram_stride + 16*p + u + 0] = q0;
+            x_qs[i*sram_stride + 16*p + u + 8] = q1;
+#else
+            x_qs[i*(MMQ_TILE_NE_K + 1) + txi] = q0 | (q1 << 4);
+#endif
+        } else {
+            const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + i*stride;
+            const int qs0 = get_int_b4(bxi->qs, txi);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_qs[i*sram_stride + 16*(txi/8) + txi % 8 + 0] = (qs0 >> 0) & 0x0F0F0F0F;
-        x_qs[i*sram_stride + 16*(txi/8) + txi % 8 + 8] = (qs0 >> 4) & 0x0F0F0F0F;
+            x_qs[i*sram_stride + 16*(txi/8) + txi % 8 + 0] = (qs0 >> 0) & 0x0F0F0F0F;
+            x_qs[i*sram_stride + 16*(txi/8) + txi % 8 + 8] = (qs0 >> 4) & 0x0F0F0F0F;
 #else
-        x_qs[i*(MMQ_TILE_NE_K + 1) + txi] = qs0;
+            x_qs[i*(MMQ_TILE_NE_K + 1) + txi] = qs0;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        }
     }
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -791,6 +808,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             }
 
             const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + i*stride;
+            if constexpr (TQ_ON) {
+                const int r = tq_r0 + i, sb = tq_sb;
+                bxi = (const block_q4_K *) (tq_u4h.rec + ((int64_t) r*tq_u4h.nbq + sb)*16);
+            }
 
             const int * scales = (const int *) bxi->scales;
             const int ksc = threadIdx.x % 2;
@@ -819,6 +840,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         }
 
         const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + i*stride;
+        if constexpr (TQ_ON) {
+            const int r = tq_r0 + i, sb = tq_sb;
+            bxi = (const block_q4_K *) (tq_u4h.rec + ((int64_t) r*tq_u4h.nbq + sb)*16);
+        }
 
         x_dm[i] = bxi->dm;
     }
@@ -832,6 +857,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         }
 
         const block_q4_K * bxi = (const block_q4_K *) x + kbx0 + i*stride + (threadIdx.x % (MMQ_TILE_NE_K/8)) / (QI4_K/8);
+        if constexpr (TQ_ON) {
+            const int r = tq_r0 + i, sb = tq_sb + (threadIdx.x % (MMQ_TILE_NE_K/8)) / (QI4_K/8);
+            bxi = (const block_q4_K *) (tq_u4h.rec + ((int64_t) r*tq_u4h.nbq + sb)*16);
+        }
 
         const int * scales = (const int *) bxi->scales;
 
@@ -864,6 +893,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     constexpr int nrows = warp_size / threads_per_row;
     const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
 
+    [[maybe_unused]] const int tq_r0 = TQ_ON ? kbx0 / tq_u4h.nbq : 0, tq_sb = TQ_ON ? kbx0 - tq_r0*tq_u4h.nbq : 0;
+
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
         int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
@@ -872,27 +903,50 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_q5_K * bxi = (const block_q5_K *) x + kbx0 + i*stride;
-        const int ky = QR5_K*txi;
+        if constexpr (TQ_ON) {
+            const int r = tq_r0 + i, sb = tq_sb;
+            const int p = txi >> 3, u = txi & 7, hi = (u & 1) * 4, hshift = 4 * u;
+            auto spread4_bit4 = [](uint32_t b) {
+                return ((b & 1u) << 4) | ((b & 2u) << 11) | ((b & 4u) << 18) | ((b & 8u) << 25);
+            };
+            const uint8_t * blk0 = (const uint8_t *) x + tq_u4h_block_off(r, 8 * sb + 2 * p, 20);
+            const uint8_t * blk1 = (const uint8_t *) x + tq_u4h_block_off(r, 8 * sb + 2 * p + 1, 20);
+            const uint32_t e0 = (__ldg((const uint32_t *) blk0 + (u >> 1)) >> hi) & 0x0F0F0F0Fu;
+            const uint32_t e1 = (__ldg((const uint32_t *) blk1 + (u >> 1)) >> hi) & 0x0F0F0F0Fu;
+            const uint32_t hb0 = __ldg((const uint32_t *) (blk0 + 16));
+            const uint32_t hb1 = __ldg((const uint32_t *) (blk1 + 16));
+            const int q0 = int(e0 | spread4_bit4((hb0 >> hshift) & 0xFu));
+            const int q1 = int(e1 | spread4_bit4((hb1 >> hshift) & 0xFu));
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+            x_qs[i*sram_stride + 16*p + u + 0] = q0;
+            x_qs[i*sram_stride + 16*p + u + 8] = q1;
+#else
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + 16*p + u + 0] = q0;
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + 16*p + u + 8] = q1;
+#endif
+        } else {
+            const block_q5_K * bxi = (const block_q5_K *) x + kbx0 + i*stride;
+            const int ky = QR5_K*txi;
 
-        const int ql = get_int_b4(bxi->qs, txi);
-        const int ql0 = (ql >> 0) & 0x0F0F0F0F;
-        const int ql1 = (ql >> 4) & 0x0F0F0F0F;
+            const int ql = get_int_b4(bxi->qs, txi);
+            const int ql0 = (ql >> 0) & 0x0F0F0F0F;
+            const int ql1 = (ql >> 4) & 0x0F0F0F0F;
 
-        const int qh = get_int_b4(bxi->qh, txi % (QI5_K/4));
-        const int qh0 = ((qh >> (2 * (txi / (QI5_K/4)) + 0)) << 4) & 0x10101010;
-        const int qh1 = ((qh >> (2 * (txi / (QI5_K/4)) + 1)) << 4) & 0x10101010;
+            const int qh = get_int_b4(bxi->qh, txi % (QI5_K/4));
+            const int qh0 = ((qh >> (2 * (txi / (QI5_K/4)) + 0)) << 4) & 0x10101010;
+            const int qh1 = ((qh >> (2 * (txi / (QI5_K/4)) + 1)) << 4) & 0x10101010;
 
-        const int kq0 = ky - ky % (QI5_K/2) + txi % (QI5_K/4) + 0;
-        const int kq1 = ky - ky % (QI5_K/2) + txi % (QI5_K/4) + QI5_K/4;
+            const int kq0 = ky - ky % (QI5_K/2) + txi % (QI5_K/4) + 0;
+            const int kq1 = ky - ky % (QI5_K/2) + txi % (QI5_K/4) + QI5_K/4;
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        x_qs[i*sram_stride + kq0] = ql0 | qh0;
-        x_qs[i*sram_stride + kq1] = ql1 | qh1;
+            x_qs[i*sram_stride + kq0] = ql0 | qh0;
+            x_qs[i*sram_stride + kq1] = ql1 | qh1;
 #else
-        x_qs[i*(2*MMQ_TILE_NE_K + 1) + kq0] = ql0 | qh0;
-        x_qs[i*(2*MMQ_TILE_NE_K + 1) + kq1] = ql1 | qh1;
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + kq0] = ql0 | qh0;
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + kq1] = ql1 | qh1;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        }
     }
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -914,6 +968,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             }
 
             const block_q5_K * bxi = (const block_q5_K *) x + kbx0 + i*stride;
+            if constexpr (TQ_ON) {
+                const int r = tq_r0 + i, sb = tq_sb;
+                bxi = (const block_q5_K *) (tq_u4h.rec + ((int64_t) r*tq_u4h.nbq + sb)*16);
+            }
 
             const int * scales = (const int *) bxi->scales;
             const int ksc = threadIdx.x % 2;
@@ -942,6 +1000,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         }
 
         const block_q5_K * bxi = (const block_q5_K *) x + kbx0 + i*stride;
+        if constexpr (TQ_ON) {
+            const int r = tq_r0 + i, sb = tq_sb;
+            bxi = (const block_q5_K *) (tq_u4h.rec + ((int64_t) r*tq_u4h.nbq + sb)*16);
+        }
 
         x_dm[i] = bxi->dm;
     }
@@ -956,6 +1018,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         }
 
         const block_q5_K * bxi = (const block_q5_K *) x + kbx0 + i*stride;
+        if constexpr (TQ_ON) {
+            const int r = tq_r0 + i, sb = tq_sb;
+            bxi = (const block_q5_K *) (tq_u4h.rec + ((int64_t) r*tq_u4h.nbq + sb)*16);
+        }
 
         const int * scales = (const int *) bxi->scales;
 

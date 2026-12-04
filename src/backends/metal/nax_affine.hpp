@@ -19,6 +19,7 @@ struct NaxAffine {
     int rows, columns, bits, group;
     bool tq4 = false;  // TQLLM TQ4 codebook: value = FP16 scale * signed level (scales hold FP16 bits, no biases)
     bool q6 = false;   // Q6_K head: 6-bit codes, group 16, int8 sub-scales + FP16 d per 256 columns, value = d * sub * (code - 32)
+    bool mxfp4 = false;  // OCP MXFP4: E2M1 codes, group 32, E8M0 uint8 scales packed as uint16
     int split = 0;     // split-K override (0: by shape); a pack of stacked matrices keeps its members' largest split
 };
 uint64_t nax_affine_bytes(uint64_t rows, uint64_t columns, int bits, int group);
@@ -26,6 +27,7 @@ uint64_t nax_affine_bytes(uint64_t rows, uint64_t columns, int bits, int group);
 // repacked on the GPU into the NAX lane order: the same words as nax_affine_pack of the unpacked codes
 NaxAffine nax_affine_from_quantized(const mlx::core::array& codes, const mlx::core::array& scales,
                                     const mlx::core::array& biases, int group);
+NaxAffine nax_mxfp4_from_quantized(const mlx::core::array& codes, const mlx::core::array& scales);
 NaxAffine nax_affine_load(std::span<const uint8_t> payload, int rows, int columns, int bits, int group);
 // codes [rows, columns] in 0..2^bits-1, scales/biases [rows, columns/group]: the stored payload.
 std::vector<uint8_t> nax_affine_pack(std::span<const uint8_t> codes, std::span<const uint16_t> scales_bf16,

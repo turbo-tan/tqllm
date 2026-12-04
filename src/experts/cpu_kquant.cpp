@@ -15,7 +15,7 @@
 
 namespace tqllm { namespace cpu {
 namespace {
-constexpr uint32_t kQ8 = 8, kQ2K = 10, kQ3K = 11, kQ4K = 12, kQ5K = 13, kQ6K = 14, kNVFP4 = 40;
+constexpr uint32_t kQ8 = 8, kQ2K = 10, kQ3K = 11, kQ4K = 12, kQ5K = 13, kQ6K = 14, kNVFP4 = 40;  // kK4 / kK5 / kK6: cpu_kquant.hpp
 
 float h2f(uint16_t h) {
     const uint32_t s = uint32_t(h & 0x8000) << 16, e = (h >> 10) & 0x1F, m = h & 0x3FF;
@@ -200,6 +200,60 @@ void q8_rows_scalar(const uint8_t * W, int cols, const Xq & x, int r0, int r1, f
     }
 }
 
+// Native K4 / K5 / K6 blocks (src/formats/weight/kpack.hpp): the same integer sums as the GGUF blocks above, in the same
+// float expression, so each result equals the GGUF block's bit for bit. c: codes, h: header / record.
+uint32_t rd32(const uint8_t * p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
+int knib(const uint8_t * c16, int k) {  // K order: the nibble of element k (0..31) of a 32-value group
+    const int ei = k % 16, u = ei / 4;
+    return (c16[8 * (k / 16) + (u / 2) * 4 + ei % 4] >> ((u % 2) * 4)) & 0xF;
+}
+float k4_block(const uint8_t * c, const uint8_t * h, const int8_t * q, const int16_t * s16) {
+    const uint8_t * sc = h + 4;
+    int32_t isum = 0, msum = 0;
+    for (int jj = 0; jj < 4; ++jj) {
+        int s1, m1, s2, m2;
+        scale_min_k4(2 * jj, sc, s1, m1);
+        scale_min_k4(2 * jj + 1, sc, s2, m2);
+        int32_t d1 = 0, d2 = 0;
+        for (int l = 0; l < 32; ++l) {
+            d1 += knib(c + 32 * jj, l) * q[64 * jj + l];
+            d2 += knib(c + 32 * jj + 16, l) * q[64 * jj + 32 + l];
+        }
+        isum += s1 * d1 + s2 * d2;
+        msum += m1 * (s16[4 * jj] + s16[4 * jj + 1]) + m2 * (s16[4 * jj + 2] + s16[4 * jj + 3]);
+    }
+    return h2f(rd16(h)) * float(isum) - h2f(rd16(h + 2)) * float(msum);
+}
+float k5_block(const uint8_t * c, const uint8_t * h, const int8_t * q, const int16_t * s16) {
+    const uint8_t * sc = h + 4;
+    int32_t isum = 0, msum = 0;
+    for (int j = 0; j < 8; ++j) {
+        int s, m;
+        scale_min_k4(j, sc, s, m);
+        const uint8_t * g = c + 20 * j;
+        const uint32_t hb = rd32(g + 16);
+        int32_t dot = 0;
+        for (int l = 0; l < 32; ++l) dot += (knib(g, l) | int(((hb >> l) & 1) << 4)) * q[32 * j + l];
+        isum += s * dot;
+        msum += m * (s16[2 * j] + s16[2 * j + 1]);
+    }
+    return h2f(rd16(h)) * float(isum) - h2f(rd16(h + 2)) * float(msum);
+}
+float k6_block(const uint8_t * c, const uint8_t * h, const int8_t * q, const int16_t * s16) {
+    const int8_t * sc = reinterpret_cast<const int8_t *>(h);
+    int32_t isum = 0;
+    for (int j = 0; j < 8; ++j) {
+        const uint8_t * g = c + 24 * j;
+        for (int half = 0; half < 2; ++half) {
+            int32_t dot = 0;
+            for (int l = 16 * half; l < 16 * half + 16; ++l)
+                dot += (knib(g, l) | (((g[16 + l / 4] >> (2 * (l % 4))) & 3) << 4)) * q[32 * j + l];
+            isum += sc[2 * j + half] * (dot - 32 * s16[2 * j + half]);
+        }
+    }
+    return h2f(rd16(h + 16)) * float(isum);
+}
+
 #ifdef TQ_KQ_X86
 __attribute__((target("avx2,fma,f16c"))) inline int32_t hsum_epi32(__m256i v) {
     __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
@@ -316,6 +370,127 @@ __attribute__((target("avx2,fma,f16c"))) inline float q6k_block_avx2(const uint8
     const int32_t corr = hsum_epi32(_mm256_madd_epi16(scv, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s16))));
     return f16(b + 208) * float(hsum_epi32(acc) - 32 * corr);
 }
+// K4 / K5 / K6 on AVX2: nibbles against x in K order (Xq::qk), the high code bits against x in natural order, each
+// scaled per sub-block; integer sums equal the GGUF blocks' (no int16 saturation: 2 * 15 * 127, 2 * 3 * 127, 2 * 127).
+// byte k = bit k of w (0 / 1)
+__attribute__((target("avx2,fma,f16c"))) inline __m256i bits32(uint32_t w) {
+    const __m256i idx = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i bit = _mm256_set1_epi64x(int64_t(0x8040201008040201ull));
+    const __m256i v = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(int(w)), idx), bit);
+    return _mm256_and_si256(_mm256_cmpeq_epi8(v, bit), _mm256_set1_epi8(1));
+}
+// byte k = 2-bit field k of w (0..3)
+__attribute__((target("avx2,fma,f16c"))) inline __m256i crumbs64(uint64_t w) {
+    const __m256i idx = _mm256_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7);
+    const __m256i v = _mm256_shuffle_epi8(_mm256_set1_epi64x(int64_t(w)), idx);
+    __m256i r = _mm256_and_si256(v, _mm256_set1_epi32(0x00000003));
+    r = _mm256_or_si256(r, _mm256_and_si256(_mm256_srli_epi16(v, 2), _mm256_set1_epi32(0x00000300)));
+    r = _mm256_or_si256(r, _mm256_and_si256(_mm256_srli_epi16(v, 4), _mm256_set1_epi32(0x00030000)));
+    return _mm256_or_si256(r, _mm256_and_si256(_mm256_srli_epi16(v, 6), _mm256_set1_epi32(0x03000000)));
+}
+// the 16 K-order nibble bytes of two 32-value groups as one vector (low lane a, high lane b)
+__attribute__((target("avx2,fma,f16c"))) inline __m256i two16(const uint8_t * a, const uint8_t * b) {
+    return _mm256_set_m128i(_mm_loadu_si128(reinterpret_cast<const __m128i *>(b)), _mm_loadu_si128(reinterpret_cast<const __m128i *>(a)));
+}
+__attribute__((target("avx2,fma,f16c"))) inline float k4_block_avx2(const uint8_t * c, const uint8_t * h, const int8_t * qk,
+                                                                    const int16_t * s16) {
+    const uint8_t * sc = h + 4;
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+    __m256i acc = _mm256_setzero_si256();
+    int32_t msum = 0;
+    for (int jj = 0; jj < 4; ++jj) {
+        int s1, mn1, s2, mn2;
+        scale_min_k4(2 * jj, sc, s1, mn1);
+        scale_min_k4(2 * jj + 1, sc, s2, mn2);
+        const __m256i qv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(c + 32 * jj));
+        const __m256i lo = _mm256_and_si256(qv, m4), hi = _mm256_and_si256(_mm256_srli_epi16(qv, 4), m4);
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(qk + 64 * jj));
+        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(qk + 64 * jj + 32));
+        const __m256i sv = halves(s1, s2);
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(lo, x0), sv));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(hi, x1), sv));
+        msum += mn1 * (s16[4 * jj] + s16[4 * jj + 1]) + mn2 * (s16[4 * jj + 2] + s16[4 * jj + 3]);
+    }
+    return f16(h) * float(hsum_epi32(acc)) - f16(h + 2) * float(msum);
+}
+__attribute__((target("avx2,fma,f16c"))) inline float k5_block_avx2(const uint8_t * c, const uint8_t * h, const int8_t * q,
+                                                                    const int8_t * qk, const int16_t * s16) {
+    const uint8_t * sc = h + 4;
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+    __m256i acc = _mm256_setzero_si256();
+    int32_t msum = 0;
+    for (int jj = 0; jj < 4; ++jj) {
+        int s1, mn1, s2, mn2;
+        scale_min_k4(2 * jj, sc, s1, mn1);
+        scale_min_k4(2 * jj + 1, sc, s2, mn2);
+        const uint8_t * g0 = c + 40 * jj, * g1 = g0 + 20;
+        const __m256i qv = two16(g0, g1);
+        const __m256i lo = _mm256_and_si256(qv, m4), hi = _mm256_and_si256(_mm256_srli_epi16(qv, 4), m4);
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(qk + 64 * jj));
+        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(qk + 64 * jj + 32));
+        const __m256i sv = halves(s1, s2);
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(lo, x0), sv));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(hi, x1), sv));
+        const __m256i n0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(q + 64 * jj));
+        const __m256i n1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(q + 64 * jj + 32));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(bits32(rd32(g0 + 16)), n0), _mm256_set1_epi16(short(16 * s1))));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(bits32(rd32(g1 + 16)), n1), _mm256_set1_epi16(short(16 * s2))));
+        msum += mn1 * (s16[4 * jj] + s16[4 * jj + 1]) + mn2 * (s16[4 * jj + 2] + s16[4 * jj + 3]);
+    }
+    return f16(h) * float(hsum_epi32(acc)) - f16(h + 2) * float(msum);
+}
+__attribute__((target("avx2,fma,f16c"))) inline float k6_block_avx2(const uint8_t * c, const uint8_t * h, const int8_t * q,
+                                                                    const int8_t * qk, const int16_t * s16) {
+    const int8_t * sc = reinterpret_cast<const int8_t *>(h);
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+    __m256i acc = _mm256_setzero_si256();
+    for (int jj = 0; jj < 4; ++jj) {
+        const uint8_t * g0 = c + 48 * jj, * g1 = g0 + 24;
+        const __m256i qv = two16(g0, g1);
+        const __m256i lo = _mm256_and_si256(qv, m4), hi = _mm256_and_si256(_mm256_srli_epi16(qv, 4), m4);
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(qk + 64 * jj));
+        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(qk + 64 * jj + 32));
+        // nibble bytes 0-7, 8-15, 16-23, 24-31: scale groups 4jj .. 4jj + 3 (16 values each)
+        const short a = sc[4 * jj], b = sc[4 * jj + 1], e = sc[4 * jj + 2], f = sc[4 * jj + 3];
+        const __m256i sv = _mm256_setr_epi16(a, a, a, a, b, b, b, b, e, e, e, e, f, f, f, f);
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(lo, x0), sv));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(hi, x1), sv));
+        uint64_t w0, w1;
+        std::memcpy(&w0, g0 + 16, 8);
+        std::memcpy(&w1, g1 + 16, 8);
+        const __m256i n0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(q + 64 * jj));
+        const __m256i n1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(q + 64 * jj + 32));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(crumbs64(w0), n0), halves(16 * a, 16 * b)));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(crumbs64(w1), n1), halves(16 * e, 16 * f)));
+    }
+    const __m256i scv = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i *>(sc)));
+    const int32_t corr = hsum_epi32(_mm256_madd_epi16(scv, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s16))));
+    return f16(h + 16) * float(hsum_epi32(acc) - 32 * corr);
+}
+__attribute__((target("avx2,fma,f16c"))) void k4_rows_avx2(const uint8_t * W, const uint8_t * A, int cols, const Xq & x, int r0, int r1, float * y) {
+    const int nb = cols / 256;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t * row = W + int64_t(r) * nb * 128, * ar = A + int64_t(r) * nb * 16;
+        float s = 0.f;
+        for (int k = 0; k < nb; ++k)
+            s += x.d[size_t(k)] * k4_block_avx2(row + int64_t(k) * 128, ar + int64_t(k) * 16, x.qk.data() + 256 * k, x.sum16.data() + 16 * k);
+        y[r - r0] = s;
+    }
+}
+#define TQ_KQ_ROWS_K(NAME, BLOCK, CB, AB)                                                                               \
+    __attribute__((target("avx2,fma,f16c"))) void NAME(const uint8_t * W, const uint8_t * A, int cols, const Xq & x, int r0, int r1, float * y) { \
+        const int nb = cols / 256;                                                                                      \
+        for (int r = r0; r < r1; ++r) {                                                                                 \
+            const uint8_t * row = W + int64_t(r) * nb * CB, * ar = A + int64_t(r) * nb * AB;                            \
+            float s = 0.f;                                                                                              \
+            for (int k = 0; k < nb; ++k)                                                                                \
+                s += x.d[size_t(k)] * BLOCK(row + int64_t(k) * CB, ar + int64_t(k) * AB, x.q.data() + 256 * k,         \
+                                            x.qk.data() + 256 * k, x.sum16.data() + 16 * k);                            \
+            y[r - r0] = s;                                                                                              \
+        }                                                                                                               \
+    }
+TQ_KQ_ROWS_K(k5_rows_avx2, k5_block_avx2, 160, 16)
+TQ_KQ_ROWS_K(k6_rows_avx2, k6_block_avx2, 192, 20)
 // rows [r0, r1) with the block inlined (no call per block)
 #define TQ_KQ_ROWS(NAME, BLOCK, BB)                                                                                     \
     __attribute__((target("avx2,fma,f16c"))) void NAME(const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) { \
@@ -598,7 +773,12 @@ bool have_avx2() {
 #endif
 
 using BlockFn = float (*)(const uint8_t *, const int8_t *, const int16_t *);
-int block_bytes(uint32_t t) { return t == kQ2K ? 84 : t == kQ3K ? 110 : t == kQ4K ? 144 : t == kQ5K ? 176 : t == kQ6K ? 210 : t == kNVFP4 ? 144 : 0; }
+using KBlockFn = float (*)(const uint8_t *, const uint8_t *, const int8_t *, const int16_t *);
+int block_bytes(uint32_t t) {  // code bytes per 256 values (NVFP4: per 256 too, 4 x 36)
+    return t == kQ2K ? 84 : t == kQ3K ? 110 : t == kQ4K ? 144 : t == kQ5K ? 176 : t == kQ6K ? 210 : t == kNVFP4 ? 144 :
+           t == kK4 ? 128 : t == kK5 ? 160 : t == kK6 ? 192 : 0;
+}
+int aux_bytes(uint32_t t) { return t == kK4 || t == kK5 ? 16 : t == kK6 ? 20 : 0; }
 void matvec(BlockFn f, int bb, const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
     const int nb = cols / 256;
     for (int r = r0; r < r1; ++r) {
@@ -643,12 +823,23 @@ void quantize_x(const float * x, int cols, Xq & out, int block) {
             out.sum16[size_t(sum_count * k + g)] = int16_t(s);
         }
     }
+    // K order (kpack.hpp): per 64 values, byte i of each 32-value group's nibbles holds element P(i) (low) and P(i) + 4
+    out.qk.resize(size_t(cols));
+    for (int b = 0; b < cols / 64; ++b)
+        for (int half = 0; half < 2; ++half)
+            for (int i = 0; i < 16; ++i) {
+                const int P = 16 * (i / 8) + 8 * ((i % 8) / 4) + i % 4;
+                const int8_t * g = out.q.data() + 64 * b + 32 * half;
+                out.qk[size_t(64 * b + 16 * half + i)] = g[P];
+                out.qk[size_t(64 * b + 32 + 16 * half + i)] = g[P + 4];
+            }
 }
 
 bool kq_supported(uint32_t type) { return type == kQ8 || block_bytes(type) != 0; }
 int64_t kq_row_bytes(uint32_t type, int cols) { if (type == kQ8) return int64_t(cols / 32) * 34; return type == kNVFP4 ? int64_t(cols / 64) * 36 : int64_t(cols / 256) * block_bytes(type); }
+int64_t kq_aux_row_bytes(uint32_t type, int cols) { return int64_t(cols / 256) * aux_bytes(type); }
 
-void kq_matvec_scalar(uint32_t type, const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
+void kq_matvec_scalar(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, const Xq & x, int r0, int r1, float * y) {
     if (type == kQ8) {
         (x.block == 32 ? q8_rows_scalar<32> : q8_rows_scalar<256>)(W, cols, x, r0, r1, y);
         return;
@@ -658,11 +849,23 @@ void kq_matvec_scalar(uint32_t type, const uint8_t * W, int cols, const Xq & x, 
         return;
     }
     if (x.block != 256) throw std::invalid_argument("K-quant weights require 256-column activation blocks");
+    if (aux_bytes(type)) {
+        const KBlockFn f = type == kK4 ? k4_block : type == kK5 ? k5_block : k6_block;
+        const int nb = cols / 256, cb = block_bytes(type), ab = aux_bytes(type);
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t * row = W + int64_t(r) * nb * cb, * ar = aux + int64_t(r) * nb * ab;
+            float s = 0.f;
+            for (int k = 0; k < nb; ++k)
+                s += x.d[size_t(k)] * f(row + int64_t(k) * cb, ar + int64_t(k) * ab, x.q.data() + 256 * k, x.sum16.data() + 16 * k);
+            y[r - r0] = s;
+        }
+        return;
+    }
     const BlockFn f = type == kQ2K ? q2k_block : type == kQ3K ? q3k_block : type == kQ4K ? q4k_block : type == kQ5K ? q5k_block : q6k_block;
     matvec(f, block_bytes(type), W, cols, x, r0, r1, y);
 }
 
-void kq_matvec(uint32_t type, const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
+void kq_matvec(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, const Xq & x, int r0, int r1, float * y) {
     if (x.block != 256 && type != kNVFP4 && type != kQ8) throw std::invalid_argument("K-quant weights require 256-column activation blocks");
 #ifdef TQ_KQ_X86
     if (have_avx2() && type == kQ8) {
@@ -675,12 +878,13 @@ void kq_matvec(uint32_t type, const uint8_t * W, int cols, const Xq & x, int r0,
         return;
     }
     if (have_avx2()) {
-        (type == kQ2K ? q2k_rows_avx2 : type == kQ3K ? q3k_rows_avx2 : type == kQ4K ? q4k_rows_avx2 : type == kQ5K ? q5k_rows_avx2
-                                                                                                      : q6k_rows_avx2)(W, cols, x, r0, r1, y);
+        if (aux_bytes(type)) (type == kK4 ? k4_rows_avx2 : type == kK5 ? k5_rows_avx2 : k6_rows_avx2)(W, aux, cols, x, r0, r1, y);
+        else (type == kQ2K ? q2k_rows_avx2 : type == kQ3K ? q3k_rows_avx2 : type == kQ4K ? q4k_rows_avx2 :
+              type == kQ5K ? q5k_rows_avx2 : q6k_rows_avx2)(W, cols, x, r0, r1, y);
         return;
     }
 #endif
-    kq_matvec_scalar(type, W, cols, x, r0, r1, y);
+    kq_matvec_scalar(type, W, aux, cols, x, r0, r1, y);
 }
 
 void kq_matmul(uint32_t type, const uint8_t * W, int cols, const Xq * const * x, int m, int r0, int r1, float * const * y) {

@@ -136,6 +136,17 @@ struct Engine {
     virtual const float * logits() const { return nullptr; }  // device, [vocab] FP32, valid after a sampling step
     virtual const float * verify_logits() const { return nullptr; }  // device, [n][vocab] FP32 of the last verify
     virtual void set_full_logits(bool) {}  // verify computes every logit (int8 head) instead of the two-stage top-16
+    // the full-vocabulary logits (FP32) the last spec_begin picked its first token from, copied to the host; false when the
+    // engine does not have them (a shortlist head, or a drafter / MTP head ran after them). Engine thread, right after
+    // spec_begin (a later step overwrites them).
+    virtual bool first_logits(std::vector<float> & out) const { (void) out; return false; }
+    // tqSense readouts: the next spec_begin also returns the next-token log-probs at these prompt positions (one prefill,
+    // the head only at those rows); ids[i]: the candidates read at pos[i]. false: the engine cannot (nothing is set).
+    virtual bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) { (void) pos, (void) ids; return false; }
+    // after that spec_begin: out[i][j] = log-softmax over the full vocabulary at pos[i], read at ids[i][j]
+    virtual bool readout_logprobs(std::vector<std::vector<double>> & out) { (void) out; return false; }
+    // a base matrix (GGUF tensor name) as the engine holds it on the device, for a reader that shares it (WeightView)
+    virtual bool weight_view(const std::string & name, WeightView & out) const { (void) name, (void) out; return false; }
     virtual void synchronize() = 0;
     virtual uint32_t layers() const = 0;
     virtual uint32_t hidden() const = 0;
@@ -148,6 +159,9 @@ struct Engine {
     virtual size_t kv_round_bytes() const { return 0; }  // most device memory a host tail rounds up (mapping granules)
     // device bytes this load moved to host memory for the LM head (head true) / token embeddings (the fit's placement)
     virtual size_t host_placed_bytes(bool head) const { (void)head; return 0; }
+    // device bytes the int8 LM head (head true) / token embeddings would free in host memory, where this load keeps them on
+    // the device (0: on host already, or unknown); the fit computes a measuring load's free memory from them
+    virtual size_t host_placeable_bytes(bool head) const { (void)head; return 0; }
     virtual bool kv_idle_pending() const { return false; }  // TqCache compaction work is waiting (call kv_idle_step when idle)
     virtual bool kv_idle_step() { return false; }           // compacts one old block; true while more is pending
 };

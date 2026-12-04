@@ -9,7 +9,7 @@ namespace {
 constexpr int kCB = 4, kRB = 8, kThreads = kLoraSlice / 2;
 
 // part [slices][n][rank]
-__global__ void lora_down_k(const float * __restrict__ a, int cols, int rank, const __half * __restrict__ x, int n,
+__global__ void lora_down_k(const __half * __restrict__ a, int cols, int rank, const __half * __restrict__ x, int n,
                             const float * __restrict__ scale, float * __restrict__ part) {
     if (*scale == 0.f) return;
     const int sl = blockIdx.x, j0 = blockIdx.y * kCB, k0 = blockIdx.z * kRB;
@@ -29,7 +29,7 @@ __global__ void lora_down_k(const float * __restrict__ a, int cols, int rank, co
 #pragma unroll
         for (int kk = 0; kk < kRB; ++kk) {
             if (kk >= nk) break;
-            const float2 av = *reinterpret_cast<const float2 *>(a + size_t(k0 + kk) * cols + c);
+            const float2 av = __half22float2(*reinterpret_cast<const __half2 *>(a + size_t(k0 + kk) * cols + c));
 #pragma unroll
             for (int jj = 0; jj < kCB; ++jj) acc[jj][kk] = fmaf(av.x, xv[jj].x, av.y * xv[jj].y + acc[jj][kk]);
         }
@@ -57,23 +57,23 @@ __global__ void lora_down_k(const float * __restrict__ a, int cols, int rank, co
     }
 }
 
-__global__ void lora_up_k(const float * __restrict__ b, int rows, int rank, const float * __restrict__ part, int slices,
+__global__ void lora_up_k(const __nv_bfloat16 * __restrict__ b, int rows, int rank, const float * __restrict__ part, int slices,
                           int n, __nv_bfloat16 * __restrict__ y, int ldy, const float * __restrict__ scale) {
     const float s = *scale;
     if (s == 0.f) return;
     __shared__ float tj[kLoraMaxRank];
     const int j = blockIdx.y;
-    if (threadIdx.x < rank) {
+    for (int k = threadIdx.x; k < rank; k += blockDim.x) {
         float v = 0.f;
-        for (int sl = 0; sl < slices; ++sl) v += part[(size_t(sl) * n + j) * rank + threadIdx.x];
-        tj[threadIdx.x] = v;
+        for (int sl = 0; sl < slices; ++sl) v += part[(size_t(sl) * n + j) * rank + k];
+        tj[k] = v;
     }
     __syncthreads();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows) return;
-    const float * bi = b + size_t(i) * rank;
+    const __nv_bfloat16 * bi = b + size_t(i) * rank;
     float acc = 0.f;
-    for (int k = 0; k < rank; ++k) acc = fmaf(bi[k], tj[k], acc);
+    for (int k = 0; k < rank; ++k) acc = fmaf(__bfloat162float(bi[k]), tj[k], acc);
     __nv_bfloat16 & o = y[size_t(j) * ldy + i];
     o = __float2bfloat16(__bfloat162float(o) + s * acc);
 }
@@ -98,8 +98,8 @@ void lora_apply_gemm(cublasHandle_t h, const __half * a16, const __nv_bfloat16 *
                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 }
 
-void lora_apply(const float * a, const float * b, int rows, int cols, int rank, const __half * x, __nv_bfloat16 * y, int n,
-                int ldy, const float * scale, float * t, cudaStream_t s) {
+void lora_apply(const __half * a, const __nv_bfloat16 * b, int rows, int cols, int rank, const __half * x, __nv_bfloat16 * y,
+                int n, int ldy, const float * scale, float * t, cudaStream_t s) {
     if (n <= 0 || rank <= 0) return;
     const int slices = (cols + kLoraSlice - 1) / kLoraSlice;
     lora_down_k<<<dim3(slices, (n + kCB - 1) / kCB, (rank + kRB - 1) / kRB), kThreads, 0, s>>>(a, cols, rank, x, n, scale, t);

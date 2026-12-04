@@ -2,6 +2,7 @@
 #include "registry.hpp"
 #include "fn_engine.hpp"
 #include "core/tp_comm.hpp"
+#include "gguf.hpp"
 #include "tqllm/tokenizer.hpp"
 
 namespace {
@@ -15,7 +16,7 @@ struct TpChannel final : tqllm::ByteChannel {  // the lockstep calls go over the
 std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, const std::string & tokenizer, uint32_t context, int slots,
                                               const tqllm::EngineOptions & o) {
     FnConfig cfg; cfg.exact = o.exact; cfg.prompt_cache = o.prompt_cache; cfg.prompt_cache_set = o.prompt_cache_set; cfg.prompt_park = o.prompt_park;
-    cfg.ablate = o.ablate;
+    cfg.ablate = o.ablate; cfg.draft_model = o.draft_model; cfg.draft_vocab = o.draft_vocab; cfg.qsa_from = o.qsa_from;
     if (!tokenizer.empty() && (o.prompt_cache || !o.prompt_cache_set)) {  // turn chunks (decode_rules.hpp): the message-start token
         tqllm::Tokenizer tok; tok.load(tokenizer); cfg.im_start = tok.special_id("<|im_start|>");
     }
@@ -46,8 +47,11 @@ std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, cons
     }
     return std::make_unique<FlashNextEngine>(manifest, context, slots, cfg);
 }
-// a model path ending in .tqfn (a manifest of shard / expert / MTP files) selects Flash-Next; this object file is linked
+// a model path ending in .tqfn or a qwen4exp GGUF selects Flash-Next; this object file is linked
 // into tqserve directly (not through the static library), so its registration runs
-const bool registered_flashnext = (tqllm::register_engine({"flashnext", [](const std::filesystem::path & p) { return p.extension() == ".tqfn"; },
+const bool registered_flashnext = (tqllm::register_engine({"flashnext", [](const std::filesystem::path & p) {
+                                                               return p.extension() == ".tqfn" ||
+                                                                      (p.extension() == ".gguf" && tqllm::gguf_architecture(p.string()) == "qwen4exp");
+                                                           },
                                                            &make_flashnext}), true);
 }  // namespace

@@ -17,6 +17,7 @@
 //
 // Rounding matches the f32 path of gemv_x3v.cu: x rounded to half, half * suh, fp32 butterfly, half
 // A; fp16 mma accumulation folded to fp32 every FOLD k slices; fp32 epilogue Hadamard and svh.
+#include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
 #include "had128.cuh"
 #include "ptx.cuh"
 #include "window.hpp"
@@ -132,10 +133,7 @@ __device__ __forceinline__ void xw_mma(const FragB& f0, const FragB& f1, uint32_
     const uint32_t* p0 = reinterpret_cast<const uint32_t*>(&f0);
     const uint32_t* p1 = reinterpret_cast<const uint32_t*>(&f1);
     uint32_t* cc = reinterpret_cast<uint32_t*>(&c);
-    asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-        : "+r"(cc[0]), "+r"(cc[1])
-        : "r"(p0[0]), "r"(p1[0]), "r"(p0[1]), "r"(p1[1]), "r"(act_lo), "r"(act_hi));
+    tqllm_dev::mma_f16acc_k16r(cc[0], cc[1], p0[0], p1[0], p0[1], p1[1], act_lo, act_hi);
 }
 
 // Shared memory of one gemv block: the A stage (n rows, padded stride) or the k-split reduction, whichever is larger.
@@ -312,7 +310,7 @@ template <class Codec, int NB>
 void xw_gemv_launch(const XwList& L, size_t smem, cudaStream_t s) {
     static const int sms = [] {
         const size_t most = xw_gemv_smem(8 * NB, XW_MAX_ITEM_SLICES, NB);   // NB = 2: above the 48 KB default
-        cudaFuncSetAttribute(xw_gemv<Codec, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(most));
+        tqllm_dev::set_dyn_smem(xw_gemv<Codec, NB>, int(most), "xw_gemv<Codec, NB>");
         int v = 1;
         cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, 0);
         return max(1, v);

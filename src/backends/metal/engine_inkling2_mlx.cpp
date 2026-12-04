@@ -59,8 +59,11 @@ public:
             std::fprintf(stderr,"tqserve: turn reuse: %zu of %zu prompt tokens held from the previous turn, prefill %zu\n",from,prompt.size(),prompt.size()-from);
         } else model_.reset();
         kept_={};kept_tokens_.clear();
-        for(auto [p,end]:mlx_backend::inkling2_prefill_chunks(prompt,from,prefill_chunk(0)))
-            logits=model_.forward(std::span<const uint32_t>(prompt).subspan(p,end-p));
+        const int dw=model_.draft_window();
+        for(auto [p,end]:mlx_backend::inkling2_prefill_chunks(prompt,from,prefill_chunk(0))) {
+            const bool skip=(end<prompt.size()) && dw>0 && (prompt.size()-end)>=size_t(dw);
+            logits=model_.forward(std::span<const uint32_t>(prompt).subspan(p,end-p),false,nullptr,nullptr,false,skip);
+        }
         // keep this prompt's end for the next turn (shorter prompts prefill in one chunk anyway)
         if(prompt.size()>=mlx_backend::kTurnMin) {kept_=model_.keep();kept_tokens_=prompt;}
         decode_start_=Clock::now();prefill_us_=uint64_t(std::chrono::duration<double,std::micro>(decode_start_-start).count());

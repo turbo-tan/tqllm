@@ -38,7 +38,7 @@ jobs:
       - name: tools/lint.sh
         run: tools/lint.sh
       - name: The checkers catch what they claim to
-        run: python3 -m unittest tests/test_check_tree.py -v
+        run: python3 -m unittest tests/test_check_tree.py tests/test_check_build_budget.py -v
 
   cpu:
     name: cpu build and tests
@@ -64,6 +64,9 @@ jobs:
 
       - name: Build
         run: cmake --build build -j 4
+
+      - name: Build budget (per-object compile time, AGENTS.md rule 12)
+        run: python3 tools/check_build_budget.py --build-dir build
 
       - name: ctest
         run: ctest --test-dir build --output-on-failure -j 4

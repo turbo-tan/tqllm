@@ -5,6 +5,7 @@
 #include "quant_kernels.cuh"
 #include "weight_format.hpp"
 #include "moe.hpp"
+#include "device_caps.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -218,7 +219,7 @@ static void grouped_test(unsigned type, int n, bool per_expert, bool use_gemm = 
         v.rows = rows;
         v.p = static_cast<const char *>(m.p) + size_t(ids[t * k + s]) * rows * m.fmt->row_bytes(cols);
         v.aux = static_cast<const char *>(m.aux) + size_t(ids[t * k + s]) * rows * m.fmt->aux_row_bytes(cols);
-        if (sp.legacy_iq3) {
+        if (sp.legacy_iq3 && tqllm::has_mma_m16n8()) {  // Volta: the format's matvec is the same Volta kernel family
             // Iq3::matvec() would pick Split16 here (short k), which has no grouped variant;
             // the grouped path IS the legacy u4h kernel, so reference against legacy dense to
             // keep the assertion bit-exact rather than toleranced.
@@ -544,6 +545,8 @@ static void stage_test(unsigned type, int n) {
         std::shuffle(pick.begin(), pick.end(), gen);
         for (int s2 = 0; s2 < k; ++s2) ids[t * k + s2] = (t + s2) % 2 ? -1 : pick[s2];
     }
+    for (int t = 1; t < n; ++t)  // tokens of a verify window share experts: each is staged once
+        if (ids[0] >= 0 && ids[t * k + 1 - t % 2] < 0) ids[t * k + 1 - t % 2] = ids[0];
     const int slots = n * k;
     Device<__half> dx(x.size()); dx.put(x);
     Device<int> di(ids.size()), dsid(slots);
@@ -569,6 +572,12 @@ static void stage_test(unsigned type, int n) {
     const auto a = sg_o.get(n * k * rows), b = rg_o.get(n * k * rows), c = su_o.get(n * k * rows), d = ru_o.get(n * k * rows);
     if (std::memcmp(a.data(), b.data(), a.size() * 2) || std::memcmp(c.data(), d.data(), c.size() * 2))
         throw std::runtime_error("staged cold experts differ from the direct launch");
+    const auto sid = dsid.get(slots);
+    for (int i = 0; i < slots; ++i) {
+        int first = -1;
+        for (int j = 0; j <= i && ids[i] >= 0; ++j) if (ids[j] == ids[i]) { first = j; break; }
+        if (sid[i] != first) throw std::runtime_error("moe_stage: an expert routed twice in a window is staged twice");
+    }
     for (void * p : host) ck(cudaFreeHost(p));
     std::printf("GGUF %2u (%s) staged cold experts (mapped host -> device) n=%d: bit-identical\n", sp.type, sp.name, n);
 }
@@ -725,13 +734,18 @@ int main() {
         // Decode (grouped matvec) and prefill (grouped GEMM) for every format with grouped-expert
         // support -- not just the three that were wired first.
         for (const auto & sp : kSpecs) {
+            // Volta: the loaders whose runtime formats have a volta_expert.cu kernel (not Q2_K, IQ2_XXS, IQ2_XS, IQ1_S)
+            if (!tqllm::has_mma_m16n8() && (sp.type == 10 || sp.type == 16 || sp.type == 17 || sp.type == 19)) {
+                std::printf("GGUF %2u (%s): skipped below sm_80 (no Volta expert kernel for this format)\n", sp.type, sp.name);
+                continue;
+            }
             for (int n : {1, 5, 17}) for (bool per : {false, true}) grouped_test(sp.type, n, per);
             for (int n : {1, 5, 65, 129}) for (bool per : {false, true}) grouped_test(sp.type, n, per, true);
             for (int n : {1, 5, 17}) for (bool per : {false, true}) split_test(sp.type, n, per, false);
             for (int n : {5, 65, 129}) for (bool per : {false, true}) split_test(sp.type, n, per, true);
             for (bool gemm : {false, true}) split_test(sp.type, 5, false, gemm, {4});  // cold set smaller than k
             for (int n : {1, 5}) overlap_test(sp.type, n);
-            for (int n : {1, 2}) stage_test(sp.type, n);
+            for (int n : {1, 2, 5}) stage_test(sp.type, n);
             cache_test(sp.type);
             for (int n : {1, 5}) pair_test(sp.type, n);
         }

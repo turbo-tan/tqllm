@@ -27,10 +27,16 @@ int main(int argc, char ** argv) {
                           Case{330, 162, 2560, 640, "down FNT4"}, Case{333, 282, 2560, 640, "down FNT7"},
                           Case{338, 162, 640, 2560, "gate/up FNT4X"}, Case{339, 202, 640, 2560, "gate/up FNT5X"}, Case{340, 242, 640, 2560, "gate/up FNT6X"},
                           Case{338, 162, 2560, 640, "down FNT4X"}, Case{339, 202, 2560, 640, "down FNT5X"}, Case{340, 242, 2560, 640, "down FNT6X"},
-                          Case{341, 282, 2560, 640, "down FNT7X"}, Case{331, 202, 2560, 640, "down FNT5"}, Case{332, 242, 2560, 640, "down FNT6"}}) {
+                          Case{341, 282, 2560, 640, "down FNT7X"}, Case{331, 202, 2560, 640, "down FNT5"}, Case{332, 242, 2560, 640, "down FNT6"},
+                          // Qwen4-35B-A3B: UD-IQ4_XS (gate/up IQ4_XS, down IQ4_NL / IQ4_XS) vs FNT-512 (334-337) and TQT experts (306)
+                          Case{23, 136, 512, 2048, "gate/up IQ4_XS q4"}, Case{23, 136, 2048, 512, "down IQ4_XS q4"}, Case{20, 144, 2048, 512, "down IQ4_NL q4"},
+                          Case{335, 162, 512, 2048, "gate/up FNT5/512 q4"}, Case{336, 194, 512, 2048, "gate/up FNT6/512 q4"},
+                          Case{337, 226, 2048, 512, "down FNT7/512 q4"}, Case{306, 66, 512, 2048, "gate/up TQT q4"}, Case{306, 66, 2048, 512, "down TQT q4"}}) {
         if (argc > 5 && !std::strstr(cs.what, argv[5])) continue;
-        const bool fnt = (cs.ty >= 330 && cs.ty <= 333) || (cs.ty >= 338 && cs.ty <= 341);  // FNT-k / FNT-kX: bb bytes per 640 weights (FP16 scale first)
-        std::vector<char> raw(size_t(cs.rows) * slots * cs.cols / (fnt ? 640 : 256) * cs.bb);
+        const bool fnt640 = (cs.ty >= 330 && cs.ty <= 333) || (cs.ty >= 338 && cs.ty <= 341);  // FNT-k / FNT-kX: bb bytes per 640 weights (FP16 scale first)
+        const bool fnt = fnt640 || (cs.ty >= 334 && cs.ty <= 337) || cs.ty == 306;  // FNT-512: per 512; TQT: per 128
+        const int be = fnt640 ? 640 : cs.ty == 306 ? 128 : fnt ? 512 : 256;
+        std::vector<char> raw(size_t(cs.rows) * slots * cs.cols / be * cs.bb);
         for (auto & c : raw) c = char(g() & 255);
         const __half d = __float2half(0.001f);
         for (size_t b = 0; b < raw.size() / cs.bb; ++b) {
@@ -44,7 +50,7 @@ int main(int argc, char ** argv) {
             else std::memcpy(raw.data() + b * cs.bb, &d, 2);
         }
         const tqllm::Upload up = [](const void * h, size_t n) { void * p = nullptr; cudaMalloc(&p, n); cudaMemcpy(p, h, n, cudaMemcpyHostToDevice); return static_cast<const void *>(p); };
-        const auto m = tqllm::weight_format(cs.ty)->load(raw, cs.rows * slots, cs.cols, up, nullptr);
+        const auto m = tqllm::expert_weight_format(cs.ty)->load(raw, cs.rows * slots, cs.cols, up, nullptr);
         std::vector<__half> x(size_t(ntok) * cs.cols, __float2half(0.01f));
         __half * dx; cudaMalloc(&dx, x.size() * 2); cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice);
         __nv_bfloat16 * dy; cudaMalloc(&dy, size_t(ntok) * 10 * cs.rows * 2);

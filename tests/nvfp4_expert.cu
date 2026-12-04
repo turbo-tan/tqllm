@@ -2,6 +2,7 @@
 // NVFP4G loader on the u4h kernels (FMT 16): decode expert matvec and prefill grouped GEMM against an fp64 reference of the file
 // values, and the host dequant (the CPU miss pool's fallback) equal to them.
 #include "weight_format.hpp"
+#include "device_caps.hpp"
 #include "gguf.hpp"
 #include "dequant.hpp"
 #include "quant_kernels.cuh"
@@ -105,6 +106,7 @@ static bool run(int rows, int cols) {
     return ok;
 }
 int main() {
+    tqllm::skip_test_without_mma("nvfp4_expert");
     try {
         bool ok = run(640, 2560);  // gate / up
         ok = run(2560, 640) && ok; // down

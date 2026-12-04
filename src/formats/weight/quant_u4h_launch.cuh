@@ -1,0 +1,85 @@
+#pragma once
+// u4h_launch (declared in quant_u4h.cuh): included only by the quant_u4h_*.cu files that instantiate it.
+#include "quant_u4h.cuh"
+
+namespace tqllm_cuda {
+template <class OUT, int FMT, bool DT>
+void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT * y, int rows, int k, int ncols,
+                cudaStream_t s, int mt, const uint32_t * rid, int ldy) {
+    if (!tqllm::has_mma_m16n8()) {  // Volta: SIMT dp4a kernels (volta_gemv.hpp), no tiled layout there (tile_dense)
+        if (DT) throw std::invalid_argument("u4h_matvec: tiled dense matrices have no SIMT kernel");
+        volta::kq_gemv(FMT, w4, sm, xh, y, rows, k, ncols, s, ldy, rid);
+        return;
+    }
+    if (k % 64) throw std::invalid_argument("u4h_matvec: k must be a multiple of 64");
+    // a short matrix with more than 8 columns: one CTA per (16 rows, 8 columns) instead of all column tiles in one CTA, so
+    // the grid fills the GPU (320 rows x 24 columns: 20 -> 60 CTAs on a 48-SM GB10). Same bits per column (test u4h_columns).
+    if (ncols > 8 && ncols <= 64 && (rows + 15) / 16 < 96) {
+        u4h_matvec_k<8, OUT, 1, FMT, 0, false, 1, DT><<<dim3((rows + 15) / 16, (ncols + 7) / 8), 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+        return;
+    }
+    if (mt < 0 && ncols <= 8) {
+        auto & tm = u4h_tuned<FMT + (DT ? 64 : 0)>();
+        const auto it = tm.find({rows, k * 2 + (ncols > 1 ? 1 : 0)});
+        mt = it == tm.end() ? 1 : it->second;
+    }
+    if (ncols <= 8 && mt == 5) {  // MT 1 with prefetch
+        u4h_matvec_k<8, OUT, 1, FMT, 1, false, 1, DT><<<(rows + 15) / 16, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+        return;
+    }
+    if (ncols <= 8 && mt > 1) {
+        if (mt >= 4) u4h_matvec_k<8, OUT, 4, FMT, 0, false, 1, DT><<<(rows + 63) / 64, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+        else u4h_matvec_k<8, OUT, 2, FMT, 0, false, 1, DT><<<(rows + 31) / 32, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+        return;
+    }
+    const int grid = (rows + 15) / 16;
+    // Short k (<= 256 -> 2 warps, <= 512 -> 4 warps) avoids idle warps across all u4h formats.
+    if (ncols <= 8 && k <= 512) {
+        if (ncols == 1) {
+            if (k <= 256) u4h_matvec_k<1, OUT, 1, FMT, 0, false, 1, DT, 2><<<grid, 64, 0, s>>>(w4, sm, xh, y, rows, k, 1, rid, ldy);
+            else u4h_matvec_k<1, OUT, 1, FMT, 0, false, 1, DT, 4><<<grid, 128, 0, s>>>(w4, sm, xh, y, rows, k, 1, rid, ldy);
+        } else {
+            if (k <= 256) u4h_matvec_k<8, OUT, 1, FMT, 0, false, 1, DT, 2><<<grid, 64, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+            else u4h_matvec_k<8, OUT, 1, FMT, 0, false, 1, DT, 4><<<grid, 128, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+        }
+        return;
+    }
+    switch (ncols) {
+        case 1: u4h_matvec_k<1, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 1, rid, ldy); break;
+        case 2: u4h_matvec_k<2, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 2, rid, ldy); break;
+        case 3: u4h_matvec_k<3, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 3, rid, ldy); break;
+        case 4: u4h_matvec_k<4, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 4, rid, ldy); break;
+        case 5: u4h_matvec_k<5, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 5, rid, ldy); break;
+        case 6: u4h_matvec_k<6, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 6, rid, ldy); break;
+        case 7: u4h_matvec_k<7, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 7, rid, ldy); break;
+        case 8: tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_matvec_k<8, OUT, 1, FMT, 0, false, 1, DT>), 256);
+                u4h_matvec_k<8, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 8, rid, ldy); break;
+        default:
+            if (ncols > 8 && ncols <= 16) {
+                // 9..16 columns: shared activation loads pay off (3090: head 248320 x 5120 MT 1 / 2 / 4 = 1478 / 1156 /
+                // 982 us, 5120 x 17408 116 / 81 / 93 us)
+                if (mt < 0) mt = rows >= 65536 ? 4 : 2;
+                if (mt >= 4) tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_matvec_k<16, OUT, 4, FMT, 0, false, 1, DT>), 256);
+                else if (mt == 2) tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_matvec_k<16, OUT, 2, FMT, 0, false, 1, DT>), 256);
+                if (mt >= 4) u4h_matvec_k<16, OUT, 4, FMT, 0, false, 1, DT><<<(rows + 63) / 64, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+                else if (mt == 2) u4h_matvec_k<16, OUT, 2, FMT, 0, false, 1, DT><<<(rows + 31) / 32, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+                else u4h_matvec_k<16, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+            }
+            else if (ncols > 16 && ncols <= 24) u4h_matvec_k<24, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+            // 25-32 columns (np 8 x 4-row blocks): two row tiles per block from 2048 rows halve the activation re-reads
+            // (GB10 IQ4_XS 2560 -> 10240 133 -> 108 us, 12288 rows 164 -> 125); short matrices keep one (640 rows 12 -> 16)
+            else if (ncols > 24 && ncols <= 32 && rows >= 2048) u4h_matvec_k<32, OUT, 2, FMT, 0, false, 1, DT><<<(rows + 31) / 32, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+            else if (ncols > 24 && ncols <= 32) u4h_matvec_k<32, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+            // 33-64 columns (np 16 x 3-4 rows): two 32-column blocks per row block, side by side in the grid, so the weight rows
+            // come from DRAM once instead of once per 32-column launch
+            else if (ncols > 32 && ncols <= 64 && rows >= 2048) u4h_matvec_k<32, OUT, 2, FMT, 0, false, 2, DT><<<(rows + 31) / 32 * 2, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+            else if (ncols > 32 && ncols <= 64) u4h_matvec_k<32, OUT, 1, FMT, 0, false, 2, DT><<<grid * 2, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+            else throw std::invalid_argument("u4h_matvec: 1..64 columns");
+    }
+}
+
+#define TQ_U4H_LAUNCH(OUT, FMT, DT) \
+    template void u4h_launch<OUT, FMT, DT>(const uint8_t *, const __half2 *, const __half *, OUT *, int, int, int, cudaStream_t, int, \
+                                           const uint32_t *, int)
+#define TQ_U4H_BOTH(FMT) TQ_U4H_LAUNCH(float, FMT, false); TQ_U4H_LAUNCH(__nv_bfloat16, FMT, false)
+} // namespace tqllm_cuda
