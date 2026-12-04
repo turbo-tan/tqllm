@@ -2,12 +2,26 @@
 #include "fn_model.hpp"
 #include "debug.hpp"
 #include <cstdio>
+#include <cstring>
 
 DecodeModel::HostPrep DecodeModel::prepare_host(const std::vector<int> & tokens) {
     HostPrep p; p.tokens = tokens; p.hist0 = history.size();
     std::vector<uint64_t> rows(tokens.begin(), tokens.end());
     p.embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
-    const auto ids = history.append_batch(tokens);
+    // image rows: the encoder's embeddings in place of the placeholder's, and the PLE hash of the image token (the reference
+    // hashes an embedding input as ple.image_token_id, or EOS when the file has none)
+    std::vector<int> hashed;
+    for (const auto & im : img_rows) {
+        const int64_t b = std::max<int64_t>(im.at, int64_t(p.hist0)), e = std::min<int64_t>(im.at + im.n, int64_t(p.hist0 + tokens.size()));
+        if (b >= e) continue;
+        if (hashed.empty()) hashed = tokens;
+        for (int64_t q = b; q < e; ++q) {
+            const size_t i = size_t(q - int64_t(p.hist0));
+            std::memcpy(p.embedding.data() + i * size_t(h), img_emb.data() + (im.row0 + size_t(q - im.at)) * size_t(h), size_t(h) * sizeof(float));
+            hashed[i] = c.ple.image ? c.ple.image : c.ple.eos;
+        }
+    }
+    const auto ids = history.append_batch(hashed.empty() ? tokens : hashed);
     std::vector<uint64_t> ple_rows(ids.begin(), ids.end());
     if (cp.run.owns_ple(c)) p.ple = cp.file("per_layer_token_embd.weight").gather_rows("per_layer_token_embd.weight", ple_rows);
     return p;

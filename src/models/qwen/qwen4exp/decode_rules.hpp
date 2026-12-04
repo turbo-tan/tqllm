@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <stdexcept>
 #include <tuple>
 #include <cstdlib>
 #include <cstddef>
@@ -924,6 +925,31 @@ inline std::vector<int> scale_owned_layer_slots(const std::vector<int> & caps, c
     std::vector<int> out(caps.size(), std::min(slots, experts));
     for (size_t i = 0, j = 0; i < caps.size(); ++i) if (owned[i]) out[i] = mine[j++];
     return out;
+}
+
+// Image prompts (Qwen3-VL M-RoPE, as llama.cpp mtmd and the model's own processor place them): an image of nx x ny merged
+// patches whose first placeholder sits at RoPE position p gives its placeholder r the positions (t, h, w) = (p, p + r / nx,
+// p + r % nx), and the token after it RoPE position p + max(nx, ny). A text token has t = h = w. Returns [P][3] (t, h, w)
+// per prompt position, images in prompt order; *end: the RoPE position after the prompt (a later token at K/V position c
+// sits at c - (P - *end)).
+struct ImageSpan { int at = 0, nx = 0, ny = 0; };
+inline std::vector<int> image_rope_positions(int P, const std::vector<ImageSpan> & images, int * end) {
+    std::vector<int> pos(size_t(std::max(P, 0)) * 3);
+    int p = 0; size_t k = 0;
+    for (int i = 0; i < P;) {
+        if (k < images.size() && i == images[k].at) {
+            const auto & im = images[k++];
+            if (im.nx <= 0 || im.ny <= 0 || int64_t(i) + int64_t(im.nx) * im.ny > P) throw std::invalid_argument("image placeholders run past the prompt");
+            const int nt = im.nx * im.ny;
+            for (int r = 0; r < nt; ++r) { int * e = pos.data() + 3 * size_t(i + r); e[0] = p; e[1] = p + r / im.nx; e[2] = p + r % im.nx; }
+            i += nt; p += std::max(im.nx, im.ny);
+        } else {
+            int * e = pos.data() + 3 * size_t(i); e[0] = e[1] = e[2] = p; ++i; ++p;
+        }
+    }
+    if (k != images.size()) throw std::invalid_argument("image placeholders out of order or beyond the prompt");
+    if (end) *end = p;
+    return pos;
 }
 
 }  // namespace tqllm::flashnext

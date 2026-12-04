@@ -349,6 +349,20 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     struct HostRows { std::unique_ptr<float[]> p; size_t n = 0;
                       void alloc(size_t k) { p.reset(new float[k]); n = k; } void clear() { p.reset(); n = 0; }
                       size_t size() const { return n; } const float * data() const { return p.get(); } } prompt_emb;
+    // Image prompts: prompt positions [at, at + n) take rows row0.. of img_emb ([rows][hidden] fp32) as their embeddings
+    // (prepare_host) and hash as the PLE image token; rope_mm is this sequence's M-RoPE table (fn_rope_table_mrope) over
+    // rope_mm_positions K/V positions, set as the RoPE override around its prefill and decode steps (RopeScope)
+    struct ImageRows { int at = 0, n = 0; size_t row0 = 0; };
+    std::vector<ImageRows> img_rows; std::vector<float> img_emb;
+    std::unique_ptr<Device<float2>> rope_mm; int64_t rope_mm_positions = 0;
+    // the RoPE override of a sequence with images for the scope's life (nothing for a text-only sequence)
+    struct RopeScope {
+        bool on = false;
+        explicit RopeScope(const DecodeModel * m) : on(m && m->rope_mm) {
+            if (on) tqllm_cuda::fn_set_rope_override(m->rope_mm->p, m->rope_mm_positions, m->cp.rotary, m->cp.theta); }
+        ~RopeScope() { if (on) tqllm_cuda::fn_set_rope_override(nullptr, 0, 0, 0.f); }
+        RopeScope(const RopeScope &) = delete; RopeScope & operator=(const RopeScope &) = delete;
+    };
 
     // Runs n new tokens through the trunk; returns the head-input rows [n][hidden]; keeps the wide rows in res_keep.
     // next: the tokens of the chunk that follows (its host prep starts now, on a thread).

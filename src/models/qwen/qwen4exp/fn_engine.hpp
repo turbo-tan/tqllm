@@ -101,12 +101,17 @@ class FlashNextEngine final : public tqllm::Engine {
         void swap_block() { std::swap(seq_, block_seq_); std::swap(snap_, block_snap_); snap_state_.swap(block_state_); snap_conv_.swap(block_conv_); snap_ple_.swap(block_ple_); }
         void drop_block() { block_seq_.clear(); block_snap_ = 0; block_state_.clear(); block_conv_.clear(); block_ple_.clear(); }
         uint64_t conv_ = 0;  // the conversation this slot's kept state belongs to (0: none)
+        // image prompts: set_prompt_images' embeddings (host copies) for the next spec_begin; images_ while that request
+        // runs: its prompt is read afresh and nothing of it is kept (the placeholders are the same tokens for any image)
+        struct PendingImage { int at = 0, nx = 0, ny = 0; std::vector<float> emb; };
+        std::vector<PendingImage> img_pending_; bool images_ = false;
     };
     // prompts that are not chat prompts keep their state kTail before the end. Such a reused prompt is not byte-identical
     // to an uncached one at any tail (10de944a: 256, both chunks layer-major, still differed): the prefill kernels are not
     // chunk-size invariant. Chat prompts prefill in turn chunks instead (decode_rules.hpp turn_starts) and are exact.
     static constexpr int kTail = 64;
-    bool caching() const { return tqllm::flashnext::prompt_cache_keeps(f_.cp->run.prompt_cache, slots_.size()); }
+    bool caching() const { return tqllm::flashnext::prompt_cache_keeps(f_.cp->run.prompt_cache, slots_.size()) &&
+                                  (slots_.empty() || !slots_[size_t(cur_)].images_); }
     // turn chunks: the prompt cache is on and the chat template's message-start token is known
     bool turns() const { return caching() && f_.cp->run.im_start != ~0u; }
     // conversations moving between slots, the park and other boxes: several slots only
@@ -114,6 +119,8 @@ class FlashNextEngine final : public tqllm::Engine {
     static int reuse(const SlotState & s, const std::vector<uint32_t> & prompt) {  // prompt tokens [0, live_ or snap_) are reusable
         return s.model_ ? std::max(reusable_from(s.seq_, s.live_, s.snap_, prompt), reusable_prefix(s.alt_seq_, s.alt_snap_, prompt)) : 0;
     }
+    // an image prompt's embedding rows and M-RoPE table into its fresh sequence (fn_engine_prefill.cpp)
+    void attach_images(DecodeModel & m, const std::vector<SlotState::PendingImage> & images, const std::vector<uint32_t> & prompt);
     void take_snapshot(SlotState & s);   // copy the recurrent and PLE state at the current position
     // the same into the grid (which 0, turn_grid_kept_at) or block (1, turn_block_kept_at) state: every layer (-1) or one
     void take_kept(SlotState & s, int which, int layer);
@@ -192,7 +199,9 @@ public:
         sl.done_ = true; sl.serving_ = false; ep_note_state();
         try { if (sl.model_) { cudaDeviceSynchronize(); cudaGetLastError(); sl.model_.reset(); } } catch (...) {}
         sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
+        sl.img_pending_.clear(); sl.images_ = false;
     }
+    void set_prompt_images(const std::vector<PromptImage> & images) override;
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
         const auto lk = ep_lock();
         struct Done { FlashNextEngine & e; SlotState & sl; ~Done() { sl.serving_ = false; e.ep_note_state(); } } done{*this, S()};
@@ -242,6 +251,7 @@ public:
             S().live_ = !S().chat_ && S().model_->position + 1 == int(S().seq_.size()) ? S().model_->position : 0;
         }
         S().prompt_res_.reset();
+        S().images_ = false;  // its sequence went above (no prompt cache for an image prompt)
         return r;
     }
     // out_ holds int ids: an append-only uint32 mirror per slot (only new ids converted; rebuilt after a reset)

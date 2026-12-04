@@ -199,6 +199,53 @@ void FlashNextEngine::pc_verify(const std::vector<int> & ids, int p) {
     ref.reset(); bind();
 }
 
+void FlashNextEngine::set_prompt_images(const std::vector<PromptImage> & images) {
+    const auto & cp = *f_.cp; const int H = cp.config.hidden;
+    require(cp.msec[0] > 0 && cp.msec[1] > 0 && cp.msec[2] > 0, "this model file has no M-RoPE sections (rope.dimension_sections): no image input");
+    require(!cp.run.split && !cp.run.experts, "image input runs on one GPU (not with --split)");
+    require(!f_.drafter, "image input does not run with a DFlash2 drafter (manifest dflash=)");
+    std::vector<SlotState::PendingImage> pend;
+    for (const auto & im : images) {
+        require(im.emb && im.nx > 0 && im.ny > 0, "image embeddings missing");
+        SlotState::PendingImage p; p.at = int(im.at); p.nx = im.nx; p.ny = im.ny;
+        p.emb.resize(size_t(im.nx) * size_t(im.ny) * size_t(H));  // the encoder's rows are model-width (mmproj out_hidden)
+        ck(cudaMemcpy(p.emb.data(), im.emb, p.emb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        pend.push_back(std::move(p));
+    }
+    S().img_pending_ = std::move(pend);
+}
+
+// Qwen3-VL positions (the reference: llama.cpp mtmd / Qwen4's processor): an image of nx x ny merged patches at RoPE position
+// p takes (t, h, w) = (p, p + row, p + column) and advances the next token's position by max(nx, ny), so text after it sits
+// at K/V position - rdelta. Every RoPE of this sequence (attention q / k, the QSA indexer's queries and pooled block keys at
+// their first member, the MTP layer) reads the table built here (fn_set_rope_override).
+void FlashNextEngine::attach_images(DecodeModel & m, const std::vector<SlotState::PendingImage> & images, const std::vector<uint32_t> & prompt) {
+    const auto & cp = *f_.cp; const auto & c = cp.config; const int H = c.hidden, P = int(prompt.size());
+    std::vector<tqllm::flashnext::ImageSpan> spans; size_t rows = 0;
+    for (const auto & im : images) { spans.push_back({im.at, im.nx, im.ny}); rows += size_t(im.nx) * size_t(im.ny); }
+    int end = 0;
+    const std::vector<int> mpos = tqllm::flashnext::image_rope_positions(P, spans, &end);  // decode_rules.hpp
+    m.img_rows.clear(); m.img_emb.assign(rows * size_t(H), 0.f);
+    size_t r0 = 0;
+    for (const auto & im : images) {
+        const int nt = im.nx * im.ny;
+        for (int r = 0; r < nt; ++r)
+            require(!c.ple.image || int(prompt[size_t(im.at + r)]) == c.ple.image, "image embeddings do not match the prompt's image placeholders");
+        std::copy(im.emb.begin(), im.emb.end(), m.img_emb.begin() + long(r0 * size_t(H)));
+        m.img_rows.push_back({im.at, nt, r0}); r0 += size_t(nt);
+    }
+    // the positions the shared tables cover for this sequence (DecodeModel's constructor)
+    m.rope_mm_positions = int64_t(m.kv_capacity) + 64;
+    PersistentAlloc keep;
+    m.rope_mm = std::make_unique<Device<float2>>(size_t(m.rope_mm_positions) * size_t(cp.rotary / 2));
+    {
+        Device<int> dm(mpos.size()); dm.put(mpos);
+        tqllm_cuda::fn_rope_table_mrope(m.rope_mm->p, m.rope_mm_positions, dm.p, P, P - end, cp.rotary, cp.theta, cp.msec[1], cp.msec[2], nullptr);
+        ck(cudaStreamSynchronize(nullptr));
+    }
+    std::fprintf(stderr, "tqllm: image prompt: %zu image(s), %zu of %d prompt tokens, RoPE positions end at %d\n", images.size(), rows, P, end);
+}
+
 void FlashNextEngine::abort_prefill() {
     const auto lk = ep_lock();
     try {
@@ -213,6 +260,9 @@ void FlashNextEngine::abort_prefill() {
 void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) {
     if (auto * e = ep_helper()) e->request_begin();  // before the lock: rank 0's forwards already sent finish first
     const auto lk = ep_lock(); S().serving_ = true;
+    // an image prompt (set_prompt_images) is read afresh and leaves no kept state: caching() is off while it runs
+    const auto images = std::exchange(S().img_pending_, {});
+    S().images_ = !images.empty();
     if (sharing()) park_swap(prompt);
     static std::map<int, std::vector<int>> bank_keep;  // lent trunk banks: their resident experts before the prompt
     auto & checkpoint = *f_.cp; const auto & c = checkpoint.config;
@@ -339,6 +389,8 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
     else S().model_ = std::make_unique<DecodeModel>(checkpoint, *f_.fixtures, *f_.cache, seq_rows);
     S().model_->mtp_experts = f_.mtp_cache.get();
     bind();
+    if (!images.empty()) attach_images(*S().model_, images, prompt);
+    const DecodeModel::RopeScope rope_scope(S().model_.get());  // an image prompt's M-RoPE positions for the prefill below
     const std::vector<int> ids(prompt.begin(), prompt.end());
     if (P0) std::fprintf(stderr, "tqllm: prompt cache: %d of %zu prompt tokens reused\n", P0, prompt.size());
     if (caching()) tqllm::note_prompt_change(S().seq_, prompt, size_t(P0), tqllm::debug_on("reuse"));

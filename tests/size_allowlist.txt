@@ -3,4 +3,4 @@
 src/models/inkling2/loop/inkling2_kernels.cu 2578
 src/models/inkling2/loop/inkling2_model.cpp 2311
 src/models/qwen/qwen35/qwen35_forward.cpp 2135
-src/models/qwen/qwen4exp/qwen4exp.cu 2386
+src/models/qwen/qwen4exp/qwen4exp.cu 2277

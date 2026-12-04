@@ -75,6 +75,7 @@ public:
     int key_heads = 0, value_heads = 0, state_dim = 0, conv_kernel = 0;
     int attention_heads = 0, attention_kvheads = 0, attention_dim = 0, rotary = 0;
     float theta = 0.f;
+    int msec[3] = {0, 0, 0};  // interleaved M-RoPE sections (rope.dimension_sections: t, h, w rotary pairs) for image prompts
     bool cpu_q8_projection = false;
     // Decode mode: projections keep their loaded matrices, dense vectors and the head on the device.
     bool resident = false;
@@ -210,6 +211,8 @@ public:
                 attention_dim = int(metadata.num("qwen4exp.attention.key_length"));
                 rotary = int(metadata.num("qwen4exp.rope.dimension_count"));
                 theta = float(metadata.num("qwen4exp.rope.freq_base"));
+                if (const auto it = metadata.kv.find("qwen4exp.rope.dimension_sections"); it != metadata.kv.end() && it->second.arr.size() >= 3)
+                    for (int i = 0; i < 3; ++i) msec[i] = int(it->second.arr[size_t(i)]);
             } else if (metadata.has("general.architecture")) require(qwen4exp_config(metadata) == config, "shard architecture differs");
             require(metadata.num("split.count", 1) == expected, "shard count differs");
             const int part = int(metadata.num("split.no", 0));
