@@ -335,7 +335,7 @@ void test_pool_end_to_end() {
     for (int nc : {1, 6}) {
         std::vector<std::vector<float>> refs;
         for (int e = 0; e < n_experts; ++e) refs.push_back(run_ref(ex[size_t(e)], nc));
-        // Test packed (tiled=true and tiled=false — TQT is never tiled, so j.tiled must be ignored!) and raw 66B layout.
+        // Test packed (tiled=true and tiled=false -- TQT is never tiled, so j.tiled must be ignored!) and raw 66B layout.
         for (int mode = 0; mode < 3; ++mode) {
             const bool packed = mode < 2;
             const bool tiled = mode == 1;

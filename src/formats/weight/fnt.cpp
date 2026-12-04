@@ -61,13 +61,13 @@ struct Fnt final : WeightFormat {
         tqllm_cuda::fnt_expert_grouped(code(), m.p, s(m), x, y, rows, m.cols, counts, groups, capacity, experts, topk, per_expert, st);
         return true;
     }
-    bool has_expert_gemm_rot() const override { return !tqllm::has_mma_m16n8() && !mix_; }
+    bool has_expert_gemm_rot() const override { return !mix_; }
     void rot128_rows(const __half * x, __half * xr, int rows, int cols, cudaStream_t st) const override {
         tqllm_cuda::fnt_rot128_rows(x, xr, rows, cols, st);
     }
     bool expert_gemm_rot(const Mat & m, const __half * xr, __nv_bfloat16 * y, int rows, const int * counts, const int * groups,
                          int capacity, int experts, int topk, bool per_expert, cudaStream_t st) const override {
-        if (mix_ || tqllm::has_mma_m16n8()) return false;
+        if (mix_) return false;
         tqllm_cuda::fnt_expert_grouped_rot(code(), m.p, s(m), xr, y, rows, m.cols, counts, groups, capacity, experts, topk, per_expert, st);
         return true;
     }
