@@ -218,6 +218,11 @@ void DecodeModel::accept(int m) {
     const int n = spec_n;
     if (m >= n) return;
     require(spec && m >= 1, "accept: speculative state was not recorded");
+    // the conv / PLE history rows of every layer in one scatter launch after the replays (they read only the saved rows;
+    // a cudaMemcpyAsync per row was ~90 copies per step with a host gap each)
+    std::vector<tqllm_cuda::ScatterItem> rows;
+    auto copy_row = [&](float * dst, const float * src, size_t count) {
+        rows.push_back({reinterpret_cast<const char *>(src), reinterpret_cast<char *>(dst), count * sizeof(float)}); };
     for (int layer = 0; layer < c.layers; ++layer) {
         auto & r = rec[layer];
         if (r.state && r.conv_saved) {
@@ -228,7 +233,7 @@ void DecodeModel::accept(int m) {
             for (size_t j = 0; j < taps1; ++j) {  // history = last taps-1 rows of (old history ++ block inputs[0..m))
                 const size_t row = size_t(m) + j;
                 const float * src = row < taps1 ? r.old_history->p + row * ch : r.qkv_saved->p + (row - taps1) * ch;
-                ck(cudaMemcpyAsync(r.history->p + j * ch, src, ch * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
+                copy_row(r.history->p + j * ch, src, ch);
             }
         }
         if (ple_past[layer] && ple_saved[layer]) {
@@ -236,11 +241,12 @@ void DecodeModel::accept(int m) {
             for (size_t j = 0; j < hist_rows; ++j) {
                 const size_t row = size_t(m) + j;
                 const float * src = row < hist_rows ? ple_old[layer]->p + row * width : ple_saved[layer]->p + (row - hist_rows) * width;
-                ck(cudaMemcpyAsync(ple_past[layer]->p + j * width, src, size_t(width) * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
+                copy_row(ple_past[layer]->p + j * width, src, size_t(width));
             }
         }
         if (layer < int(att.size()) && att[layer].k) att[layer].len = spec_pos0 + m;
     }
+    if (!rows.empty()) tqllm_cuda::scatter_copy(rows.data(), int(rows.size()), nullptr);
     history.rollback(spec_hist0 + size_t(m));
     position = spec_pos0 + m;
 }
