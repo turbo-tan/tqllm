@@ -335,7 +335,9 @@ void moe_topk(const float * logits, int * ids, float * weights, float * shared_w
 void moe_topk_variant(const float * logits, int * ids, float * weights, float * shared_weights,
                       int e, int k, int n, float scale, bool warp, cudaStream_t stream) {
     if (e <= 0 || e > 4096 || k <= 0 || k > e || n <= 0) throw std::invalid_argument("moe_topk: invalid shape");
-    if (warp && e <= 512) topk_warp_k<2><<<n, 32, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale);
+    // e <= 256: R = 1 (the R = 2 kernel's second register set is all -inf there: the same sums and selections)
+    if (warp && e <= 256) topk_warp_k<1><<<n, 32, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale);
+    else if (warp && e <= 512) topk_warp_k<2><<<n, 32, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale);
     else if (warp && e <= 1024) topk_warp_k<4><<<n, 32, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale);
     else topk_k<<<n, 256, size_t(e) * sizeof(float), stream>>>(logits, ids, weights, shared_weights, e, k, scale);
 }
