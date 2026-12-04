@@ -751,58 +751,6 @@ __global__ void fn_gated_rms8_k(const float * x, const float * gate, const float
         out[at] = __fmul_rn(__fmul_rn(__fmul_rn(x[at], inv), weight[i]), 1.f / (1.f + expf(-gate[at])));
     }
 }
-__global__ void fn_norm_rope_k(const float * x, const float * weight, float * out,
-                               int heads, int dim, int pos, int rotary, float theta, float eps, int input_heads) {
-    const int row = blockIdx.x, head = row % heads, token = row / heads, lane = threadIdx.x;
-    const float * src = x + (int64_t(token) * heads + head) * dim * input_heads;
-    float ss = 0.f;
-    for (int d = lane; d < dim; d += 32) ss += src[d] * src[d];
-    for (int step = 16; step; step >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, step);
-    const float inv = rsqrtf(ss / dim + eps);
-    const int half = rotary / 2;
-    for (int d = lane; d < dim; d += 32) {
-        float v = __fmul_rn(__fmul_rn(src[d], inv), weight[d]);
-        if (d < rotary) {
-            const int pair = d % half;
-            const double angle = double(pos + token) / pow(double(theta), double(2 * pair) / rotary);
-            const float cosine = float(cos(angle)), sine = float(sin(angle));
-            const float other = __fmul_rn(__fmul_rn(src[d < half ? d + half : d - half], inv), weight[d < half ? d + half : d - half]);
-            v = d < half ? v * cosine - other * sine : v * cosine + other * sine;
-        }
-        out[int64_t(row) * dim + d] = v;
-    }
-}
-// fn_norm_rope_k's cosine / sine per (token, pair) once (the same double expressions, so the same floats), and the norm
-// with 8 rows per block reading them: bit-identical, without the per-head FP64 pow / cos / sin (GB10: FP64 at 1/64 rate)
-__global__ void fn_rope_table_k(float2 * tab, int n, int pos, int rotary, float theta) {
-    const int half = rotary / 2, i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * half) return;
-    const int token = i / half, pair = i % half;
-    const double angle = double(pos + token) / pow(double(theta), double(2 * pair) / rotary);
-    tab[i] = make_float2(float(cos(angle)), float(sin(angle)));
-}
-__global__ void fn_norm_rope_tab_k(const float * x, const float * weight, float * out, const float2 * tab,
-                                   int rows, int heads, int dim, int rotary, float eps, int input_heads) {
-    const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
-    if (row >= rows) return;
-    const int head = row % heads, token = row / heads;
-    const float * src = x + (int64_t(token) * heads + head) * dim * input_heads;
-    float ss = 0.f;
-    for (int d = lane; d < dim; d += 32) ss += src[d] * src[d];
-    for (int step = 16; step; step >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, step);
-    const float inv = rsqrtf(ss / dim + eps);
-    const int half = rotary / 2;
-    for (int d = lane; d < dim; d += 32) {
-        float v = __fmul_rn(__fmul_rn(src[d], inv), weight[d]);
-        if (d < rotary) {
-            const float2 cs = tab[int64_t(token) * half + d % half];
-            const float cosine = cs.x, sine = cs.y;
-            const float other = __fmul_rn(__fmul_rn(src[d < half ? d + half : d - half], inv), weight[d < half ? d + half : d - half]);
-            v = d < half ? v * cosine - other * sine : v * cosine + other * sine;
-        }
-        out[int64_t(row) * dim + d] = v;
-    }
-}
 __global__ void fn_attention_k(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v,
                                float * out, int heads, int kvheads, int dim, int pos) {
     const int head = blockIdx.x, token = blockIdx.y, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
@@ -1397,56 +1345,6 @@ void fn_gated_rms(const float * x, const float * gate, const float * weight, flo
     if (n >= 64) { fn_gated_rms8_k<<<(heads * n + 7) / 8, 256, 0, s>>>(x, gate, weight, out, heads * n, dim, eps); return; }
     fn_gated_rms_k<<<heads * n, 32, 0, s>>>(x, gate, weight, out, dim, eps, out_h);
 }
-static bool g_rope_positions = true;
-void fn_set_rope_positions(bool on) { g_rope_positions = on; }
-// decode / verify blocks read their cosine / sine here instead of an FP64 pow / cos / sin per element (14-18 us per call on
-// GB10, FP64 at 1/64 rate; 36 calls per Flash-Next decode step); 8 bytes x rotary / 2 per position (128K positions: 32 MB
-// at rotary 64), grown to at least twice its size when a position outside a capture passes its end
-const float2 * fn_rope_positions(int64_t last, int rot, float theta, cudaStream_t s) {
-    if (!g_rope_positions || last < 0 || rot < 2 || rot % 2 || !std::isfinite(theta) || theta <= 0.f) return nullptr;
-    struct Table { float2 * p = nullptr; int64_t positions = 0; };
-    static std::mutex mu; static std::map<std::tuple<int, int, float>, Table> tables;
-    int dev = 0; if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return nullptr; }
-    const std::lock_guard<std::mutex> lock(mu);
-    Table & t = tables[{dev, rot, theta}];
-    if (last < t.positions) return t.p;
-    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(s, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) { cudaGetLastError(); return nullptr; }
-    const int half = rot / 2;
-    constexpr int64_t kStep = 8192;
-    const int64_t want = (std::max(last + 1, 2 * t.positions) + kStep - 1) / kStep * kStep;
-    if (want * half > std::numeric_limits<int>::max()) return nullptr;
-    float2 * p = nullptr;
-    if (cudaMalloc(&p, size_t(want) * half * sizeof(float2)) != cudaSuccess) { cudaGetLastError(); return nullptr; }
-    fn_rope_table_k<<<unsigned((want * half + 255) / 256), 256, 0, s>>>(p, int(want), 0, rot, theta);
-    if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("RoPE position table: launch failed");
-    if (t.p) { cudaDeviceSynchronize(); cudaFree(t.p); }
-    t.p = p; t.positions = want;
-    return p;
-}
-void fn_norm_rope(const float * x, const float * weight, float * out, int heads, int dim,
-                  int n, int pos, int rot, float theta, float eps, bool interleaved, cudaStream_t s) {
-    if (heads <= 0 || dim <= 0 || n <= 0 || int64_t(heads) * dim > std::numeric_limits<int>::max() / n ||
-        pos < 0 || int64_t(pos) + n > std::numeric_limits<int>::max() || rot < 2 || rot > dim || rot % 2 ||
-        !std::isfinite(theta) || theta <= 0.f || !std::isfinite(eps) || eps <= 0.f || !x || !weight || !out || out == x || out == weight)
-        throw std::invalid_argument("Flash-Next norm/RoPE: invalid shape, position, pointer or epsilon");
-    if (n >= 64) {  // prefill blocks: the angle table once per token
-        const int half = rot / 2; float2 * tab = nullptr;
-        if (cudaMallocAsync(reinterpret_cast<void **>(&tab), size_t(n) * half * sizeof(float2), s) == cudaSuccess) {
-            fn_rope_table_k<<<(n * half + 255) / 256, 256, 0, s>>>(tab, n, pos, rot, theta);
-            const int rows = heads * n;
-            fn_norm_rope_tab_k<<<(rows + 7) / 8, 256, 0, s>>>(x, weight, out, tab, rows, heads, dim, rot, eps, interleaved ? 2 : 1);
-            cudaFreeAsync(tab, s);
-            return;
-        }
-        cudaGetLastError();
-    } else if (const float2 * tab = fn_rope_positions(int64_t(pos) + n - 1, rot, theta, s)) {
-        const int rows = heads * n;
-        fn_norm_rope_tab_k<<<(rows + 7) / 8, 256, 0, s>>>(x, weight, out, tab + size_t(pos) * (rot / 2), rows, heads, dim, rot, eps, interleaved ? 2 : 1);
-        return;
-    }
-    fn_norm_rope_k<<<heads * n, 32, 0, s>>>(x, weight, out, heads, dim, pos, rot, theta, eps, interleaved ? 2 : 1);
-}
 size_t fn_dense_attention_workspace(int heads, int dim, int n, int pos) {
     if (heads <= 0 || dim <= 0 || n <= 0 || pos < 0 || dim % 32 || dim > 256) return 0;
     const int chunk = 128, max_splits = (pos + n + chunk - 1) / chunk;
@@ -1505,15 +1403,8 @@ static int attn_seqs_splits(const AttnSeqs & seqs) {
 void fn_rope_table_multi(float2 * table, const AttnSeqs & seqs, int rot, float theta, cudaStream_t s) {
     const int n = attn_seqs_rows(seqs, false);
     if (rot < 2 || rot % 2 || !std::isfinite(theta) || theta <= 0.f || !table) throw std::invalid_argument("Flash-Next RoPE table (multi): invalid rotary or pointer");
+    if (fn_rope_override_on()) throw std::runtime_error("image prompt: several sequences in one step (its M-RoPE table is its own)");
     fn_rope_table_multi_k<<<(n * (rot / 2) + 255) / 256, 256, 0, s>>>(table, seqs, n, rot, theta);
-}
-void fn_norm_rope_table(const float * x, const float * weight, float * out, const float2 * table, int heads, int dim, int n,
-                        int rot, float eps, bool interleaved, cudaStream_t s) {
-    if (heads <= 0 || dim <= 0 || n <= 0 || int64_t(heads) * dim > std::numeric_limits<int>::max() / n || rot < 2 || rot > dim || rot % 2 ||
-        !std::isfinite(eps) || eps <= 0.f || !x || !weight || !out || !table || out == x || out == weight)
-        throw std::invalid_argument("Flash-Next norm/RoPE (table): invalid shape, pointer or epsilon");
-    const int rows = heads * n;
-    fn_norm_rope_tab_k<<<(rows + 7) / 8, 256, 0, s>>>(x, weight, out, table, rows, heads, dim, rot, eps, interleaved ? 2 : 1);
 }
 size_t fn_dense_attention_multi_workspace(int heads, int dim, const AttnSeqs & seqs) {
     return size_t(attn_seqs_rows(seqs, false)) * heads * attn_seqs_splits(seqs) * (dim + 2);
