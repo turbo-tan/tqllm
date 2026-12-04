@@ -377,6 +377,15 @@ inline int reused_read_rows(bool from_reply_state, int tail_rows, int new_tokens
     if (from_reply_state && new_tokens < 256) return std::min(chunk, 8);
     return tail_rows > 0 && !from_reply_state ? std::min(chunk, tail_rows) : chunk;
 }
+// The rows a prompt's chunks are cut with (chunk_end in fn_engine_prefill.cpp): a turn prompt reads the plan's chunk on
+// its message grid (the snapshot's tail rows do not apply), any other prompt reused_read_rows. Every user of the cut (the
+// first chunk's early host prep, the layer-outer spans, the chunk loop) takes it from here: the host prep cut its first
+// chunk with reused_read_rows for turn prompts too, so a chat resumed at a kept state whose read had another chunk
+// (snap_rows_ of an earlier, shorter turn) prepared other tokens than the loop read ("prefill host prep was made for other
+// tokens", HTTP 500: Qwen4-35B-A3B, 16384 of 114023 reused after a 32K turn; the idle prefill of long replies too).
+inline int prompt_step_rows(bool turn, bool from_reply_state, int tail_rows, int new_tokens, int chunk) {
+    return turn ? chunk : reused_read_rows(from_reply_state, tail_rows, new_tokens, chunk);
+}
 // --prompt-cache with one sequence: its kept K/V is sized for this request plus room for the next turn (the reply, up to
 // max_tokens, and a new message), not for the slot context (a full context's state costs the banks 27 slots per layer on a
 // 24 GB card). A turn that outgrows it prefills afresh at its own size.

@@ -203,14 +203,29 @@ void FlashNextEngine::abort_prefill() {
     const auto lk = ep_lock();
     try {
         (void) cudaDeviceSynchronize(); (void) cudaGetLastError();
-        if (auto & m = S().model_) { m->release_prefill(); m->pf_borrowed.clear(); m->prompt_emb.clear(); m->keep_embeddings = false; }
+        if (auto & m = S().model_) {
+            // a host prep started for a chunk that never ran: its PLE history append comes off again (and the next read does
+            // not take it for its own first chunk)
+            if (m->prep_next_.valid()) { try { const size_t h0 = m->prep_next_.get().hist0; m->history.rollback(h0); } catch (...) {} }
+            m->release_prefill(); m->pf_borrowed.clear(); m->prompt_emb.clear(); m->keep_embeddings = false;
+        }
         arena_resize(f_.arena_decode);
         refill_borrowed();
     } catch (const std::exception & e) { std::fprintf(stderr, "tqllm: cleanup after a failed prefill: %s\n", e.what()); }
     f_.cp->rt.trim_below = SIZE_MAX;
 }
 
+// A prefill that throws once admitted gives back what it took (abort_prefill: the borrowed banks, the prefill arena and
+// buffers): without it the request's 500 left the banks lent and the next long prompt failed for memory (Qwen4-35B-A3B,
+// 114K again after a failed one: out of memory in qwen4exp_qsa.cu). A request refused at admission (several sequences)
+// took nothing and must not reset what the running requests share, so it is not cleaned up.
 void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) {
+    refused_ = false;
+    try { spec_begin_impl(prompt, count); }
+    catch (...) { if (!refused_) abort_prefill(); refused_ = false; throw; }
+}
+
+void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count) {
     if (auto * e = ep_helper()) e->request_begin();  // before the lock: rank 0's forwards already sent finish first
     const auto lk = ep_lock(); S().serving_ = true;
     if (sharing()) park_swap(prompt);
@@ -304,8 +319,10 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
         // different sets of requests ("the ranks diverged", np 8, 11-30): admitted only where every rank has room
         std::vector<int> per_rank{fits ? 1 : 0};
         if (f_.cp->run.split) { int ok = per_rank[0]; DecodeModel::split_min(*f_.cp->run.split, &ok); per_rank.push_back(ok); }
-        if (!tqllm::flashnext::split_admit(per_rank))
+        if (!tqllm::flashnext::split_admit(per_rank)) {
+            refused_ = true;  // nothing taken yet: spec_begin does not clean up
             throw std::runtime_error("out of memory: this request's K/V does not fit beside the running requests; it waits for one to finish");
+        }
     }
     // only once admitted: a refused request must not reset what the running ones share (their K/V row caches, the trim mark)
     f_.cp->rt.trim_below = SIZE_MAX; ++f_.cp->rt.kv_epoch;
@@ -514,7 +531,7 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
         // experts read from the GGUF on demand: the chunks up to the snapshot run layer-outer when the device holds a whole
         // layer's streamed experts and every chunk's rows (the chunk and block above stay as chosen: the text follows them)
         if (f_.cache->host_tier() && !f_.dfl_feat && !f_.cp->run.split && slots_.size() == 1 && T > chunk) {
-            const int rows = turn ? chunk : reused_read_rows(live, P0 ? S().snap_rows_ : 0, T, chunk);
+            const int rows = prompt_step_rows(turn, live, P0 ? S().snap_rows_ : 0, T, chunk);
             for (int b = P0, e = 0; b < P; b = e) { e = chunk_end(b, rows); spans.push_back({b, e}); }
             if (const int n = tqllm::flashnext::layer_outer_chunks(spans, snap)) {
                 // the largest group of chunks whose rows (BF16 or fp32 wide rows and PLE rows) fit beside the plan, with a
@@ -547,7 +564,7 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
         f_.cp->rt.qsa_block = block; f_.cp->rt.sub_req = block;
         // the first chunk's host prep (embedding + PLE gathers, ~0.4 s at 16K) runs while the banks, KV and arena are set up
         // with the read's own step (a restore reads at the snapshot's step, which can differ from this prompt's chunk)
-        { DecodeModel * m = S().model_.get(); const int rows = reused_read_rows(live, P0 ? S().snap_rows_ : 0, T, chunk);
+        { DecodeModel * m = S().model_.get(); const int rows = prompt_step_rows(turn, live, P0 ? S().snap_rows_ : 0, T, chunk);  // the loop's cut
           std::vector<int> first(ids.begin() + P0, ids.begin() + chunk_end(P0, rows));
           m->prep_next_ = std::async(std::launch::async, [m, first] { return m->prepare_host(first); }); }
         if (T > chunk) f_.mtp_cache->clear();  // a multi-chunk prompt needs the room; one chunk keeps the MTP bank
@@ -673,7 +690,7 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
     // turn chunks: every chunk, one-chunk prompts too (the same pieces cold and resumed; the catch-up below runs others)
     const bool kv_inline = (host_res || turn) && head && mtp_lm && chunk >= 256;
     std::unique_ptr<Device<float>> last_res;  // kv_inline: the prompt's last residual row, for its MTP layer after the trunk
-    const int step_rows = turn ? chunk : reused_read_rows(live, P0 ? S().snap_rows_ : 0, T, chunk);
+    const int step_rows = prompt_step_rows(turn, live, P0 ? S().snap_rows_ : 0, T, chunk);
     // a multi-chunk prompt's forwards (its 64-row snapshot tail too) take the split's pipelined send (pipelined_forward)
     struct PromptChunks { DecodeModel & m; PromptChunks(DecodeModel & d, bool on) : m(d) { m.prompt_chunks = on; } ~PromptChunks() { m.prompt_chunks = false; } }
         prompt_chunks{*S().model_, run.split && run.head_only && host_res};
@@ -713,7 +730,7 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
         else if (head && !kv_inline) { catch_up(b, e, S().model_->res_keep->p); lap(mtp_ms, tl); }
         for (int w = 0; w < 2; ++w) if (kept[w] && e == kept[w]) { take_kept(S(), w, -1); taken[w] = 1; }
         if (e == snap) take_snapshot(S());
-        tqllm::prefill_completed(nullptr, uint32_t(e), uint32_t(P));
+        tqllm::prefill_completed(nullptr, uint32_t(e), uint32_t(P), uint32_t(P0));  // P0: the prompt cache's reused tokens (monitor)
     };
     int b0 = P0;
     for (int g0 = 0; g0 < outer; g0 += outer_group) {
@@ -881,8 +898,7 @@ bool FlashNextEngine::prefill_ahead(int s, const std::vector<uint32_t> & prefix)
     sl.stash_ = true;
     try { spec_begin(p, 1, 0); }
     catch (const std::exception & e) {
-        std::fprintf(stderr, "tqllm: idle prefill of the returned answer failed: %s\n", e.what());
-        abort_prefill();
+        std::fprintf(stderr, "tqllm: idle prefill of the returned answer failed: %s\n", e.what());  // spec_begin cleaned up (abort_prefill)
         sl.stash_ = false; sl.done_ = true; sl.serving_ = false; sl.model_.reset(); sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
         first_token_hook_ = std::move(hook); ep_note_state(); return false;
     }

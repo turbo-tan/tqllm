@@ -769,6 +769,26 @@ int main() {
                   "--split layer: the turn grid is the chunk the split pipeline picks at 32K, a constant of the server");
         }
     }
+    {   // the first chunk's early host prep cuts the chunk the loop reads (prompt_step_rows; Qwen4-35B-A3B, a 32K chat then a
+        // 114K prompt sharing its first 16384 tokens: "prefill host prep was made for other tokens", HTTP 500)
+        // P0: the grid state at 16384 of the first message (the files); tail: snap_rows_ left by the idle prefill of the
+        // returned answer (its own short chunk, turn_min_chunk), which the restore of the grid state does not swap
+        const int P = 114023, P0 = 16384, grid = 16384, chunk = 16384, tail = turn_min_chunk(700);
+        const std::vector<int> s = {31000, 31950, 70000, 114000};  // message starts past kTurnMin
+        const int T = P - P0;
+        auto cut = [&](int b, int rows) { return turn_piece_end(s, b, P, std::min(grid, rows)); };  // chunk_end, turn prompt
+        const int loop_rows = prompt_step_rows(true, false, tail, T, chunk);
+        check(loop_rows == chunk, "turn prompt: chunks of the plan's chunk, the snapshot's tail rows do not apply");
+        check(cut(P0, reused_read_rows(false, tail, T, chunk)) != cut(P0, loop_rows),
+              "turn prompt: the old prep cut (reused_read_rows) differs from the loop's first chunk (the failure this guards)");
+        check(cut(P0, prompt_step_rows(true, false, tail, T, chunk)) == cut(P0, loop_rows) && cut(P0, loop_rows) == 31000,
+              "turn prompt: the prep's first chunk is the loop's (to the next message start)");
+        for (const bool live : {false, true})
+            for (const int t : {0, 8, 2048})
+                for (const int n : {29, 300, 35924})
+                    check(prompt_step_rows(false, live, t, n, 9216) == reused_read_rows(live, t, n, 9216),
+                          "other prompts: reused_read_rows, as before");
+    }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

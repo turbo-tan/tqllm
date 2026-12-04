@@ -3,6 +3,16 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Fixed
+- Flash-Next prompt cache: a prompt that shares only a prefix with the kept conversation (resumed at a kept state inside
+  a message, for example a 38K-token chat followed by a 130K-token prompt that starts with the same files) failed with
+  "prefill host prep was made for other tokens" (HTTP 500): the first chunk's early host prep was cut with the kept
+  state's step, the chunk loop with the plan's chunk. Both now use the same rows (`prompt_step_rows`). A prefill that
+  throws gives its borrowed expert banks and prefill buffers back again (lost in 1.7.0), so the same prompt no longer
+  runs out of memory on the retry. The monitor's `prefill_cached_tokens` reports the reused prompt tokens (was 0).
+
 ## 1.9.5 (2026-12-03)
 
 ### Added

@@ -13,6 +13,19 @@ DecodeModel::HostPrep DecodeModel::prepare_host(const std::vector<int> & tokens)
     return p;
 }
 
+// The chunk's host prep: the one started ahead (prep_next_) when it was made for these tokens. One made for other tokens
+// (a caller that cut its chunks otherwise: fn_engine_prefill.cpp's turn chunks did, prompt_step_rows) is dropped with its
+// PLE history append and the prep is made again, instead of failing the request (HTTP 500).
+DecodeModel::HostPrep DecodeModel::take_prep(const std::vector<int> & tokens) {
+    if (!prep_next_.valid()) return prepare_host(tokens);
+    HostPrep p = prep_next_.get();
+    if (p.tokens == tokens) return p;
+    std::fprintf(stderr, "tqllm: prefill host prep was made for other tokens (%zu, not %zu at position %d): made again\n",
+                 p.tokens.size(), tokens.size(), position);
+    history.rollback(p.hist0);
+    return prepare_host(tokens);
+}
+
 namespace {
 template <typename T>
 void capture_rows(const std::vector<int> * layers, __nv_bfloat16 * out, int64_t stride, int layer, const T * res, int n, int hc, int h) {
@@ -49,9 +62,7 @@ std::unique_ptr<Device<float>> DecodeModel::step(const std::vector<int> & tokens
     const int n = int(tokens.size());
     if (g_arena) g_arena->used = 0;
     const auto t_step0 = std::chrono::steady_clock::now();
-    HostPrep prep;
-    if (prep_next_.valid()) { prep = prep_next_.get(); require(prep.tokens == tokens, "prefill host prep was made for other tokens"); }
-    else prep = prepare_host(tokens);
+    HostPrep prep = take_prep(tokens);
     if (next && !next->empty()) prep_next_ = std::async(std::launch::async, [this, nx = *next] { return prepare_host(nx); });
     spec_pos0 = position; spec_n = n; spec_hist0 = prep.hist0;
     Device<float> de(prep.embedding.size()); de.put(prep.embedding);
@@ -131,9 +142,7 @@ void DecodeModel::step_outer(const std::vector<std::vector<int>> & chunks, const
         const auto & tokens = chunks[i]; auto & k = ck_[i]; k.n = int(tokens.size()); k.pos = position;
         require(k.n >= 256, "layer-outer prefill: a chunk below 256 tokens");
         if (g_arena) g_arena->used = 0;
-        HostPrep prep;
-        if (i == 0 && prep_next_.valid()) { prep = prep_next_.get(); require(prep.tokens == tokens, "prefill host prep was made for other tokens"); }
-        else prep = prepare_host(tokens);
+        HostPrep prep = take_prep(tokens);  // the first chunk's started ahead (spec_begin), the others' made here
         spec_pos0 = position; spec_n = k.n; spec_hist0 = prep.hist0;
         if (keep_embeddings) std::memcpy(prompt_emb.p.get() + size_t(position) * h, prep.embedding.data(), prep.embedding.size() * sizeof(float));
         PersistentAlloc keep;

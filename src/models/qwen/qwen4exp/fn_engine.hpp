@@ -183,6 +183,7 @@ public:
     // a prefill that threw: its buffers go and the banks it borrowed come back (else every later long prompt plans with
     // the banks missing and fails the same way)
     void abort_prefill();
+    bool refused_ = false;  // spec_begin_impl refused the request at admission: it took nothing, no abort_prefill
     bool spec_advance() override;
     void remember_copy(SlotState & sl);
     void spec_abort(int s) override {  // a failed request: the slot no longer counts as running, its state is dropped
