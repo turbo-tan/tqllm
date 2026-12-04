@@ -2055,12 +2055,14 @@ void fn_gemv_bf16_chunk(const __nv_bfloat16 * w, const float * x, float * y, int
 __global__ void fn_softmax_peak_k(const float * x, int n, float * out) {
     __shared__ float red[32]; const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
     float m = -INFINITY;
+#pragma unroll 8  // loads in flight (the per-thread order of every sum stays the same)
     for (int i = tid; i < n; i += blockDim.x) m = fmaxf(m, x[i]);
     for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, d));
     if (!lane) red[warp] = m; __syncthreads();
     if (tid < 32) { float v = tid < nw ? red[tid] : -INFINITY; for (int d = 16; d; d >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, d)); if (!tid) red[0] = v; }
     __syncthreads(); const float mx = red[0]; __syncthreads();
     float s = 0.f;
+#pragma unroll 8
     for (int i = tid; i < n; i += blockDim.x) s += __expf(x[i] - mx);
     for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
     if (!lane) red[warp] = s; __syncthreads();
