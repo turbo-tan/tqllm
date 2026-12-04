@@ -117,7 +117,10 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // several sequences (segs) only when the maps are built on the device: their split path waits on the routed ids per layer
     // up to 8 rows; with the maps on the device (no host wait in the layer) every verify batch the device maps take
     // (graph_rows_max); each row count keeps its own graphs
-    const bool graph_path = graph_on && spec && (!segs || full_slots) && !sink && n <= tqllm::flashnext::layer_graph_rows(full_slots, c.topk) && g_arena && !g_persistent;
+    // layer 0 of a verify step runs plain: the GPU waits idle for the step's first launch (the host just read the previous
+    // step's tokens), and plain launches start it at once while a capture + update + launch kept it idle ~0.1-0.2 ms; the
+    // later layers are captured while layer 0 runs (same kernels either way)
+    const bool graph_path = graph_on && spec && layer > 0 && (!segs || full_slots) && !sink && n <= tqllm::flashnext::layer_graph_rows(full_slots, c.topk) && g_arena && !g_persistent;
     static const bool dbg_paths = tqllm::debug_on("graphs");
     if (dbg_paths && layer == 0 && !sink) {  // TQLLM_DEBUG=graphs: the path of each decode / verify row count, once
         static std::set<std::tuple<int, bool, bool>> seen;
