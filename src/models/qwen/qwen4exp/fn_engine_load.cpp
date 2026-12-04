@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -290,8 +291,34 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                      blocks, mean / 1e6, f.tier ? f.tier->classes() : 0, bytes / 1e9, avail / 1e9, prompt_host / 1e9, ring / 1e9,
                      tqllm::flashnext::kHostTierReserve / 1e9, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
-    run.small_card = f.slots_auto && (!f.experts.empty() || pack_in_memory) && tqllm::device_free_bytes() < (size_t(16) << 30);
+    size_t device_total = 0;
+    const size_t device_free = tqllm::device_free_bytes(&device_total);
+    const bool small_eligible = (!f.experts.empty() || pack_in_memory || on_demand) && f.hot_map_path.empty();
+    run.small_card = tqllm::flashnext::is_small_card(device_free, device_total, small_eligible, f.slots_auto, f.slots, c.experts);
+    // Propagate the small-card KV host-keep default (16384) when the user did not explicitly set TQFN_KV_HOST_KEEP,
+    // so DecodeModel::kv_to_host and prefill regrow share the exact same threshold as memory_plan.hpp.
+    if (run.small_card && !std::getenv("TQFN_KV_HOST_KEEP")) {
+        const std::string keep_s = std::to_string(tqllm::flashnext::default_kv_host_keep(true));
+#ifndef _WIN32
+        setenv("TQFN_KV_HOST_KEEP", keep_s.c_str(), 0);
+#else
+        _putenv_s("TQFN_KV_HOST_KEEP", keep_s.c_str());
+#endif
+    }
     run.parallel = slots_.size() > 1;
+    // Check whether at least one owned trunk layer has expert projections supported by CpuMissPool, so unsupported
+    // trellis formats (e.g. FNT, TQT2, TQT3) never throttle drafts from adaptive 5 down to 3 when TQFN_CPU_MISS is set.
+    bool trunk_cpu_fmt = false;
+    for (int l = 0; l < c.layers; ++l) {
+        if (run.split && !run.lr.owns(uint32_t(l))) continue;
+        const auto pl = checkpoint.expert_payload(l, 0);
+        if (tqllm::flashnext::cpu_miss_supports_type(int(pl[0].type)) &&
+            tqllm::flashnext::cpu_miss_supports_type(int(pl[1].type)) &&
+            tqllm::flashnext::cpu_miss_supports_type(int(pl[2].type))) {
+            trunk_cpu_fmt = true;
+            break;
+        }
+    }
     // One sequence: adaptive draft length (stop below a 0.9 draft probability, next-layer prediction for 6-token blocks):
     // 3090 chat +1.5 %, 32K +3 %; GB10 32K +4.4 %; text identical to drafts=3 (verify is batch-invariant). Not while a
     // CPU expert pool serves the misses: it takes blocks of at most its row budget (decode_rules.hpp sequence_drafts).
@@ -305,13 +332,13 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         return tqllm::flashnext::cpu_pool_rows(tqllm::flashnext::cpu_miss_threads(tqllm::flashnext::cpu_miss_env(),
                                                                                   run.exact, int(std::thread::hardware_concurrency()),
                                                                                   run.small_card && run.parallel, tqllm::flashnext::kCpuMissPoolBuilt,
-                                                                                  f.tier != nullptr, slots_.size() == 1 && !run.small_card), run.small_card);
+                                                                                  f.tier != nullptr, slots_.size() == 1 && !run.small_card, trunk_cpu_fmt), run.small_card);
     };
     if (slots_.size() == 1) {
         const DraftPlan plan = sequence_drafts(f.drafts, run.exact,
                                                tqllm::flashnext::cpu_miss_env(),
                                                int(std::thread::hardware_concurrency()), !f.slots_auto && f.slots >= c.experts,
-                                               run.small_card, f.tier != nullptr);
+                                               run.small_card, f.tier != nullptr, trunk_cpu_fmt);
         f.drafts = plan.drafts;
         if (plan.adaptive) {
             run.draft_tau = c.experts <= 256 ? 0.88f : tqllm::flashnext::kDraftTau;
@@ -423,7 +450,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                 hot_count, c.experts - hot_count, f.cold_slots);
         std::fprintf(stderr, "tqllm: hot cache: %d GPU slots/layer for %d original-format hot experts\n", f.slots, hot_count);
     }
-    size_t device_total = 0; (void) tqllm::device_free_bytes(&device_total);
+    (void) tqllm::device_free_bytes(&device_total);
     f.cache = std::make_unique<MixedExpertCache>(c.layers, c.experts, c.hidden, c.expert_ff, f.slots, bank_budget_bytes(f.slots_auto, f.budget_gb, device_total),
                 [&checkpoint](int layer, int expert) { return checkpoint.expert_payload(layer, expert); }, nullptr);
     ::apply_layer_slots(*f.cache, f.experts, f.slots, f.layer_slots, slots_.size() > 1 ? int(slots_.size()) * c.topk : 0);
@@ -469,12 +496,72 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     const auto span = packed_span(f.packed.base, f.packed.block, f.packed.experts, std::max(0, f.packed.lo), std::min(f.packed.layers, f.packed.hi));
     const size_t file_bytes = f.packed.bytes, held = size_t(span.second - span.first);
     char * host = nullptr; ck(cudaMallocHost(reinterpret_cast<void **>(&host), held));
-    { const int fd = ::open(f.experts.c_str(), O_RDONLY); require(fd >= 0, "cannot reopen " + f.experts);
-      for (size_t done = 0; done < held;) {
-          const ssize_t r = ::pread(fd, host + done, std::min<size_t>(size_t(1) << 28, held - done), off_t(span.first + done));
-          require(r > 0, "short read of " + f.experts); done += size_t(r);
-      }
-      ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd); }
+    {
+        const auto t_load0 = std::chrono::steady_clock::now();
+        constexpr size_t kChunk = size_t(32) << 20;
+        const size_t n_chunks = held ? (held + kChunk - 1) / kChunk : 0;
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t n_threads = std::min<size_t>({size_t(8), std::max<size_t>(1, hw ? hw : 4), std::max<size_t>(1, n_chunks)});
+#ifndef _WIN32
+        const int fd = ::open(f.experts.c_str(), O_RDONLY); require(fd >= 0, "cannot reopen " + f.experts);
+        std::atomic<size_t> next_chunk{0};
+        std::atomic<bool> failed{false};
+        std::mutex err_mu;
+        std::string err_msg;
+        auto worker = [&] {
+            for (;;) {
+                if (failed.load(std::memory_order_relaxed)) break;
+                const size_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                if (ci >= n_chunks) break;
+                const size_t off0 = ci * kChunk;
+                const size_t want = std::min(kChunk, held - off0);
+                size_t done = 0;
+                while (done < want) {
+                    const ssize_t r = ::pread(fd, host + off0 + done, want - done, off_t(span.first + off0 + done));
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (err_msg.empty()) err_msg = "pread failed on " + f.experts + ": " + std::strerror(errno);
+                        failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    if (r == 0) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (err_msg.empty()) err_msg = "short read of " + f.experts;
+                        failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    done += size_t(r);
+                }
+            }
+        };
+        if (n_threads <= 1) {
+            worker();
+        } else {
+            std::vector<std::thread> readers;
+            readers.reserve(n_threads);
+            for (size_t i = 0; i < n_threads; ++i) readers.emplace_back(worker);
+            for (auto & t : readers) t.join();
+        }
+        ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        ::close(fd);
+        require(!failed.load(), err_msg);
+#else
+        std::ifstream ef(f.experts, std::ios::binary);
+        require(bool(ef), "cannot reopen " + f.experts);
+        ef.seekg(std::streamoff(span.first), std::ios::beg);
+        require(bool(ef), "cannot seek " + f.experts);
+        for (size_t done = 0; done < held;) {
+            const size_t want = std::min(kChunk, held - done);
+            ef.read(host + done, std::streamsize(want));
+            const std::streamsize got = ef.gcount();
+            require(got > 0, "short read of " + f.experts);
+            done += size_t(got);
+        }
+#endif
+        std::fprintf(stderr, "tqllm: packed experts loaded into pinned memory: %.1f GB in %.1f s (%zu threads)\n",
+                     double(held) / 1e9, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count(), n_threads);
+    }
     ::munmap(const_cast<char *>(f.packed.map), file_bytes); f.packed.map = host - span.first; f.packed.bytes = held;
     }
     if (!f.packed.tiled) {
@@ -504,7 +591,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     if (f.packed.tiled) { tqllm_cuda::set_tiled_experts(true); run.tile_experts = true; }
     // the CPU pool reads the pinned copy whenever it runs (decode_rules.hpp); the GGUF expert pages would hold the experts twice
     if (tqllm::flashnext::cpu_pool_reads_packed(tqllm::flashnext::cpu_miss_env(), run.exact,
-                                                int(std::thread::hardware_concurrency()), run.small_card && run.parallel, f.tier != nullptr, slots_.size() == 1 && !run.small_card)) {
+                                                int(std::thread::hardware_concurrency()), run.small_card && run.parallel, f.tier != nullptr, slots_.size() == 1 && !run.small_card, trunk_cpu_fmt)) {
         static CpuPackedView pv; pv = CpuPackedView{}; pv.map = f.packed.map; pv.base = f.packed.base; pv.block = f.packed.block;
         pv.sizes = f.packed.sizes; pv.tiled = f.packed.tiled; pv.layers = f.packed.layers;
         for (int l = 0; l < f.packed.layers; ++l) pv.fmt.push_back(expert_u4h_ids(checkpoint, l));
@@ -582,7 +669,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     };
     auto mem_run = [&] {
         tqllm::flashnext::MemRun r; r.context = int(context); r.kv_host = kv_host_enabled();
-        r.kv_host_keep = std::getenv("TQFN_KV_HOST_KEEP") ? std::atoi(std::getenv("TQFN_KV_HOST_KEEP")) : 32768;
+        r.kv_host_keep = tqllm::flashnext::default_kv_host_keep(run.small_card, std::getenv("TQFN_KV_HOST_KEEP"));
         r.sequences = slots_.size(); r.small_card = run.small_card; r.caching = caching(); r.manifest_drafts = f.drafts;
         r.pool_rows = cpu_pool_rows_now(); return r;
     };
@@ -664,8 +751,11 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           // np 4 at 32K ran out of memory in the second request's state (F38)
           const size_t nseq = slots_.size();
           const size_t need = run.small_card ? size_t(512) << 20 : auto_keep_bytes(nseq, state, reserve);
-          if (run.small_card) std::fprintf(stderr, "tqllm: small card: %s, 64 MTP slots, banks up to a 512 MB keep (long prompts borrow banks)\n",
-                                           run.parallel && tqllm::flashnext::cpu_miss_env() < 0 ? "CPU expert pool off (--np > 1; one request keeps it)" : "CPU expert pool");
+          if (run.small_card) std::fprintf(stderr, "tqllm: small card: %s, %d MTP slots, kv_host_keep %d, banks up to a 512 MB keep (long prompts borrow banks)\n",
+                                           !trunk_cpu_fmt ? "CPU expert pool off (unsupported expert format)"
+                                           : run.parallel && tqllm::flashnext::cpu_miss_env() < 0 ? "CPU expert pool off (--np > 1; one request keeps it)"
+                                           : "CPU expert pool",
+                                           mtp_slots, tqllm::flashnext::default_kv_host_keep(run.small_card, std::getenv("TQFN_KV_HOST_KEEP")));
           size_t extra = 0;  // what rebuilding the banks takes beyond the slots themselves (measured, not estimated)
           for (int round = 0; round < 3; ++round) {
               for (int l = 0; l < c.layers; ++l) f.cache->release_bank(l);

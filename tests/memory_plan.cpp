@@ -109,6 +109,29 @@ int main() {
         check(p.verify_min == verify_slot_min(5, fn.topk), "exact small card: the verify floor follows 5 drafts");
     }
 
+    // small-card default kv_host_keep (16384): 64K context with kv_host offloads positions past 32K, freeing device
+    // state for extra expert slots unless the user explicitly overrides kv_host_keep
+    {
+        MemRun big64; big64.context = 65536; big64.kv_host = true; big64.small_card = false;
+        MemRun sm64; sm64.context = 65536; sm64.kv_host = true; sm64.small_card = true;
+        MemRun sm64_ovr = sm64; sm64_ovr.kv_host_keep = 32768;
+        check(effective_kv_host_keep(big64) == 32768 && effective_kv_host_keep(sm64) == 16384 && effective_kv_host_keep(sm64_ovr) == 32768,
+              "effective kv_host_keep: 16384 default on small cards, 32768 on big cards or when overridden");
+        const ContextKeep k_big = context_keep(fn, big64), k_sm = context_keep(fn, sm64), k_ovr = context_keep(fn, sm64_ovr);
+        check(k_sm.state < k_big.state && k_big.state - k_sm.state >= 384 * kMiB,
+              "small card at 64K with kv_host: offloads old K/V past 32K (frees >=384 MiB on 12-layer Flash-Next)");
+        check(k_ovr.state == k_big.state, "explicit kv_host_keep=32768 override on small card disables offload at 64K");
+        // Qwen4-35B-A3B (10 attention layers, 256 experts, top-8, ~61.9 MB/slot) on a 16 GB card at 64K:
+        MemShape q4; q4.attention_layers = 10; q4.kv_heads = 2; q4.head_dim = 256; q4.index_dim = 128; q4.experts = 256; q4.topk = 8;
+        const size_t q4_slot = mb(61.9);
+        const SlotPlan p_def = auto_slot_plan(q4, sm64, mb(11500), q4_slot, 0);
+        const SlotPlan p_ovr = auto_slot_plan(q4, sm64_ovr, mb(11500), q4_slot, 0);
+        check(p_def.tier_a > p_ovr.tier_a, "16 GB Qwen4 at 64K: default kv_host_keep=16384 raises tier_a slots (" +
+              std::to_string(p_def.tier_a) + " vs " + std::to_string(p_ovr.tier_a) + ")");
+        check(p_def.drafts == 5 && p_def.adaptive && p_def.verify_min == verify_slot_min(5, 8),
+              "16 GB Qwen4 without CPU pool: adaptive 5 drafts and 48-slot verify floor");
+    }
+
     // fit check after the banks: slots=auto borrows, a fixed count that cannot hold the context is refused with a smaller one
     {
         MemRun r; r.context = 160000; r.kv_host = true;
