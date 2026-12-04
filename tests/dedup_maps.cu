@@ -125,7 +125,9 @@ int main() {
         const bool same = ran && get(d_id[0], A) == get(d_id[1], A) && get(d_w[0], A) == get(d_w[1], A) && get(d_sw[0], n) == get(d_sw[1], n) &&
                           get(d_sl[0], A) == get(d_sl[1], A) && get(d_gu[0], size_t(A) * DS) == get(d_gu[1], size_t(A) * DS) &&
                           get(d_dn[0], size_t(A) * DS) == get(d_dn[1], size_t(A) * DS);
-        if (!same) { std::printf("FAIL top-k + maps in one launch: n %d%s\n", n, ran ? "" : " (not launched)"); ok = false; }
+        // 32 n threads in one block: n > 32 must decline (the caller then runs moe_topk + moe_dedup_maps)
+        if (32 * n > 1024) { if (ran) { std::printf("FAIL top-k + maps in one launch: n %d ran past 1024 threads\n", n); ok = false; } }
+        else if (!same) { std::printf("FAIL top-k + maps in one launch: n %d%s\n", n, ran ? "" : " (not launched)"); ok = false; }
         ++cases;
         cudaFree(d_l); cudaFree(d_so);
         for (int i = 0; i < 2; ++i) { cudaFree(d_w[i]); cudaFree(d_sw[i]); cudaFree(d_id[i]); cudaFree(d_sl[i]); cudaFree(d_gu[i]); cudaFree(d_dn[i]); }
