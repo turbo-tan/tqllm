@@ -37,6 +37,9 @@ public:
     // An engine's in-memory replacement of a whole tensor (e.g. a requantised copy): tensor() returns `bytes` and file()
     // reports `type`; the file's own bytes are no longer read. Not for expert tensors or folders.
     void replace_tensor(const std::string & name, uint32_t type, std::vector<char> bytes);
+    // gguf_split_rows on this file's table: the parts become tensors of their own, views of the fused tensor's mapped
+    // bytes (tensor(), release_tensor() and warm_tensor() treat them like any stored tensor). Not for folders or replacements.
+    void split_rows(const std::string & name, const std::vector<std::pair<std::string, uint64_t>> & parts);
     GgufBytes expert(const std::string & name, uint64_t index) const;
     // One expert's bytes; for a folder's expert built on read (MLX 4-bit -> Q4_1), also the buffer that owns them.
     std::pair<GgufBytes, std::shared_ptr<const void>> expert_owned(const std::string & name, uint64_t index) const;

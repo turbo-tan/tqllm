@@ -7,6 +7,7 @@
 #include <regex>
 #include <limits>
 #include <map>
+#include <set>
 #include <stdexcept>
 
 namespace tqllm {
@@ -217,6 +218,32 @@ GgufTensor gguf_expert_slice(const GgufTensor & t, uint64_t idx, const std::stri
     s.offset = t.offset + idx * per_expert_bytes;
     s.bytes = per_expert_bytes;
     return s;
+}
+
+void gguf_split_rows(GgufFile & f, const std::string & name, const std::vector<std::pair<std::string, uint64_t>> & parts) {
+    const auto it = f.tensors.find(name);
+    if (it == f.tensors.end()) throw std::runtime_error("GGUF split: no tensor " + name);
+    const GgufTensor t = it->second;
+    if (t.ne.size() != 2 || t.built()) throw std::runtime_error("GGUF split: " + name + " is not a stored 2-D tensor " + gguf_shape_string(t));
+    if (parts.empty()) throw std::runtime_error("GGUF split: " + name + " without parts");
+    const uint64_t row = gguf_tensor_bytes(t.type, {t.ne[0], 1}, name);
+    if (row == 0 || checked_mul(row, t.ne[1], name) != t.bytes) throw std::runtime_error("GGUF split: " + name + " rows are not whole blocks");
+    uint64_t rows = 0; std::set<std::string> names;
+    for (const auto & [part, n] : parts) {
+        if (!names.insert(part).second) throw std::runtime_error("GGUF split: " + name + " names part " + part + " twice");
+        if (n == 0 || n > t.ne[1] - rows) throw std::runtime_error("GGUF split: " + name + " parts exceed its " + std::to_string(t.ne[1]) + " rows");
+        if (part != name && f.tensors.count(part)) throw std::runtime_error("GGUF split: " + name + " and " + part + " are both in the file");
+        rows += n;
+    }
+    if (rows != t.ne[1]) throw std::runtime_error("GGUF split: " + name + " has " + std::to_string(t.ne[1]) + " rows, the parts " + std::to_string(rows));
+    f.tensors.erase(it);
+    uint64_t first = 0;
+    for (const auto & [part, n] : parts) {
+        GgufTensor p = t;
+        p.ne = {t.ne[0], n}; p.offset = t.offset + first * row; p.bytes = n * row;
+        f.tensors[part] = std::move(p);
+        first += n;
+    }
 }
 
 uint64_t gguf_tensor_bytes(uint32_t type, const std::vector<uint64_t> & ne, const std::string & name) {

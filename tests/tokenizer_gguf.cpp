@@ -40,17 +40,18 @@ struct GgufWriter {
     }
 };
 
-std::string mock(const std::string & dir, const std::string & pre) {
+// think_type: <think>'s token type (4 user-defined in the Qwen3.5 / Flash-Next GGUFs, 3 control in llama.cpp's Qwen4 files)
+std::string mock(const std::string & dir, const std::string & pre, int think_type = 4) {
     // byte-level pieces: ' ' is U+0120 ("\xc4\xa0")
     GgufWriter w;
     w.kv_str("general.architecture", "qwen35");
     w.kv_str("tokenizer.ggml.model", "gpt2");
     w.kv_str("tokenizer.ggml.pre", pre);
     w.kv_strs("tokenizer.ggml.tokens", {"h", "e", "l", "o", "\xc4\xa0", "he", "ll", "hell", "hello", "<|im_end|>", "[PAD10]", "\xc4\xa0h", "<think>"});
-    w.kv_i32s("tokenizer.ggml.token_type", {1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 5, 1, 4});
+    w.kv_i32s("tokenizer.ggml.token_type", {1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 5, 1, think_type});
     w.kv_strs("tokenizer.ggml.merges", {"h e", "l l", "he ll", "hell o", "\xc4\xa0 h"});
     w.kv_u32("tokenizer.ggml.eos_token_id", 9);
-    const auto path = dir + "/mock_" + pre + ".gguf";
+    const auto path = dir + "/mock_" + pre + "_" + std::to_string(think_type) + ".gguf";
     w.write(path);
     return path;
 }
@@ -88,6 +89,19 @@ int main() {
     check(!pad_special, "unused padding token is not matched as a special");
     check(t.decode({8, 9, 8}) == "hellohello", "decode skips specials: " + t.decode({8, 9, 8}));
 
+    {  // llama.cpp's Qwen4 GGUFs: pre "qwen4" (the Qwen3.5 split regex) and <think> / <tool_call> ... as control tokens; the
+       // chat template's text still meets them as single tokens, and the ids are the Qwen3.5 GGUF's
+        tqllm::Tokenizer q4;
+        bool loaded = true;
+        try { q4.load(mock(dir.string(), "qwen4", 3)); } catch (const std::exception & e) { loaded = false; check(false, std::string("pre qwen4 loads: ") + e.what()); }
+        if (loaded) {
+            check(q4.encode("<think>hello") == std::vector<uint32_t>{12, 8}, "qwen4: control <think> matched atomically: " + join(q4.encode("<think>hello")));
+            for (const char * text : {"hello hello", "hello<|im_end|>", "<think>hello hello<|im_end|>", "hellohel"})
+                check(q4.encode(text) == t.encode(text), std::string("qwen4 ids equal qwen35 ids on: ") + text);
+            check(q4.decode({12, 8}) == "hello", "qwen4: decode skips the control <think>");
+        }
+    }
+
     bool threw = false;
     try { tqllm::Tokenizer bad; bad.load(mock(dir.string(), "llama-bpe")); } catch (const std::exception &) { threw = true; }
     check(threw, "unsupported pre-tokenizer is rejected");
@@ -108,6 +122,23 @@ int main() {
         std::cout << "real parity: " << std::size(kTexts) << " texts, " << n << " tokens\n";
     } else {
         std::cout << "real parity skipped (set TQLLM_TOK_GGUF and TQLLM_TOK_TQTOK)\n";
+    }
+    // a llama.cpp Qwen4 GGUF (TQLLM_TOK_QWEN4) against a Qwen3.5 / Flash-Next GGUF (TQLLM_TOK_QWEN35): same ids on every text
+    const char * q4path = std::getenv("TQLLM_TOK_QWEN4");
+    const char * q35path = std::getenv("TQLLM_TOK_QWEN35");
+    if (q4path && q35path) {
+        tqllm::Tokenizer a, b;
+        a.load(q4path); b.load(q35path);
+        check(a.eos_id() == b.eos_id(), "qwen4 / qwen35 eos ids match");
+        size_t n = 0;
+        for (const char * text : kTexts) {
+            const auto x = a.encode(text), y = b.encode(text);
+            check(x == y, std::string("qwen4 ids differ on: ") + text + "\n  qwen4  " + join(x) + "\n  qwen35 " + join(y));
+            n += x.size();
+        }
+        for (const char * sp : {"<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"})
+            check(a.encode(sp).size() == 1 && a.encode(sp) == b.encode(sp), std::string("qwen4 special is one token: ") + sp);
+        std::cout << "qwen4 parity: " << std::size(kTexts) << " texts, " << n << " tokens\n";
     }
     std::filesystem::remove_all(dir);
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }

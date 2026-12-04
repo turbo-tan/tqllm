@@ -127,6 +127,37 @@ static void gsq_dialect_test() {
     require(rejected, "truncated GSQ payload accepted");
     std::puts("explicit GSQ dialect, type42 fail closed, Q2_0 code/scale/slice/truncation: PASS");
 }
+// split_rows: a fused matrix's row blocks become tensors of their own, views of the mapped bytes (llama.cpp's fused
+// projection pairs, qwen4exp_fused_splits): same values, no copy, the fused name gone; a replaced tensor is refused
+static void split_rows_test() {
+    std::vector<char> header = {'G', 'G', 'U', 'F'};
+    put<uint32_t>(header, 3); put<uint64_t>(header, 2); put<uint64_t>(header, 0);
+    text(header, "fused"); put<uint32_t>(header, 2); put<uint64_t>(header, 4); put<uint64_t>(header, 6);
+    put<uint32_t>(header, 0); put<uint64_t>(header, 0);
+    text(header, "other"); put<uint32_t>(header, 2); put<uint64_t>(header, 4); put<uint64_t>(header, 2);
+    put<uint32_t>(header, 0); put<uint64_t>(header, 96);
+    header.resize((header.size() + 31) / 32 * 32);
+    std::vector<char> payload;
+    for (int row = 0; row < 8; ++row) for (int col = 0; col < 4; ++col) put<float>(payload, float(row * 10 + col));
+    const auto path = std::filesystem::temp_directory_path() / ("tqllm-split-" + std::to_string(getpid()) + ".gguf");
+    struct Cleanup { std::filesystem::path p; ~Cleanup() { std::filesystem::remove(p); } } cleanup{path};
+    { std::ofstream out(path, std::ios::binary); out.write(header.data(), header.size()); out.write(payload.data(), payload.size()); }
+    MappedGguf mapped(path.string());
+    const char * base = mapped.tensor("fused").data;
+    mapped.split_rows("fused", {{"first", 2}, {"second", 4}});
+    require(!mapped.file().tensors.count("fused"), "fused name kept");
+    const auto a = mapped.tensor("first"), b = mapped.tensor("second");
+    require(a.data == base && a.size == 2 * 16 && b.data == base + 32 && b.size == 4 * 16, "parts are not views of the fused rows");
+    require(mapped.file().tensors.at("second").ne == std::vector<uint64_t>{4, 4}, "part shape");
+    mapped.release_tensor("second");
+    float v[16]; std::memcpy(v, mapped.tensor("second").data, sizeof(v));
+    for (int i = 0; i < 16; ++i) require(v[i] == float((2 + i / 4) * 10 + i % 4), "second part values");
+    mapped.replace_tensor("other", 0, std::vector<char>(32, 0));
+    bool rejected = false;
+    try { mapped.split_rows("other", {{"x", 1}, {"y", 1}}); } catch (const std::exception &) { rejected = true; }
+    require(rejected, "split of a replaced tensor accepted");
+    std::puts("split_rows: fused row blocks as mapped views, values, release, replaced refused: PASS");
+}
 static void large_row_hint_test() {
     // Sparse 1 GiB table: exercise the actual hint path without materializing the table in RAM.
     const uint64_t nrows = uint64_t(1) << 26;
@@ -210,7 +241,7 @@ static void checkpoint_probe(int argc, char ** argv) {
 }
 int main(int argc, char ** argv) {
     try {
-        if (argc > 1) checkpoint_probe(argc, argv); else { unit_test(); gsq_dialect_test(); large_row_hint_test(); }
+        if (argc > 1) checkpoint_probe(argc, argv); else { unit_test(); gsq_dialect_test(); split_rows_test(); large_row_hint_test(); }
         return 0;
     } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
 }

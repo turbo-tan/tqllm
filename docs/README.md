@@ -11,6 +11,7 @@
 | Run on a Mac (Apple Silicon, Metal) | [Mac](guides/mac.md) |
 | Run on an old AMD card (RX 580 and other Vulkan GPUs, experts in RAM) | [Vulkan](guides/vulkan.md) |
 | Run Inkling-2-Mini on a Mac (MLX), with measured speeds and quality gates | [Inkling-2-Mini](models/inkling2.md) |
+| Serve Qwen4-35B-A3B from llama.cpp's GGUFs as they are | [Qwen4](models/qwen4.md) |
 | Run natively on Windows (no WSL) | [Windows](guides/windows.md) |
 | Connect coding agents | [Agent setup](guides/coding-agents.md) |
 | Add DFlash2 or native MTP drafting | [Speculative decoding](guides/speculative-decoding.md) |

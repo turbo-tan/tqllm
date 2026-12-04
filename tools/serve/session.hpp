@@ -43,6 +43,9 @@ struct ServeOptions {
     // <|end_message|> the model can open a thinking message and a second answer; the detokenizer joined all three)
     bool think_off_ends_at_close = false;
     bool keep_high = false;  // the template has its own effort levels (Inkling-2: none .. high, numbers): passed verbatim, the template checks them
+    // the template's levels are xhigh, high, low and off (Qwen4): medium -> high, minimal -> low, max -> xhigh, none -> off,
+    // and thinking off sends "off" (the template refuses enable_thinking=false with any other level)
+    bool qwen4_efforts = false;
 };
 inline ServeOptions & serve_options() {  // set by tqserve's main before the first request
     static ServeOptions o;
@@ -364,12 +367,23 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 if (const auto * et = kw->get("enable_thinking"); et && et->kind == tqllm::Json::Bool) req.thinking = et->num != 0;
                 if (const auto * e = kw->get("reasoning_effort"); e && e->kind == tqllm::Json::String) effort = e->str;
             }
-            if (!serve_options().keep_high) {  // the native Qwen levels; keep_high: the template's own levels, verbatim
+            if (serve_options().qwen4_efforts) {
+                if (effort == "minimal") effort = "low";
+                else if (effort == "medium") effort = "high";
+                else if (effort == "max") effort = "xhigh";
+                else if (effort == "none") effort = "off";
+                if (effort == "off") req.thinking = false;
+                if (!req.thinking) effort = "off";
+                else if (effort != "xhigh" && effort != "high" && effort != "low") {
+                    req.error = "reasoning_effort must be xhigh, high, medium, low or off";
+                    return req;
+                }
+            } else if (!serve_options().keep_high) {  // the native Qwen levels; keep_high: the template's own levels, verbatim
                 if (effort == "minimal") effort = "low";
                 if (effort == "high" || effort == "max") effort = "xhigh";
             }
             std::string effort_text;
-            if (req.thinking && !serve_options().keep_high) {
+            if (req.thinking && !serve_options().keep_high && !serve_options().qwen4_efforts) {
                 if (effort == "xhigh")
                     effort_text = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key "
                                   "assumptions, consider plausible alternatives, and prioritize correctness, consistency, and "

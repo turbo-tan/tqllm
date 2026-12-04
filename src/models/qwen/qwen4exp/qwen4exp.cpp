@@ -1,6 +1,8 @@
 #include "qwen4exp.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -178,6 +180,71 @@ QsaSelection qsa_select_visible(const std::vector<float> & block_scores, int cel
     for (int p = query_position + 1; int(selected.positions.size()) < width && p < cells; ++p) append(p, false);
     if (int(selected.positions.size()) != width) throw std::logic_error("qwen4exp: QSA selection width differs");
     return selected;
+}
+
+std::vector<Qwen4ExpRowSplit> qwen4exp_fused_splits(const GgufFile & metadata, const GgufFile & tensors) {
+    std::vector<Qwen4ExpRowSplit> out;
+    auto dim = [&](const char * key) { return uint64_t(scalar(metadata, key)); };
+    for (const auto & [name, t] : tensors.tensors) {
+        static const std::string weight = ".weight";
+        if (name.size() <= weight.size() || name.compare(name.size() - weight.size(), weight.size(), weight) != 0) continue;
+        const std::string base = name.substr(0, name.size() - weight.size());
+        const size_t dot = base.rfind('.');
+        const std::string prefix = dot == std::string::npos ? std::string() : base.substr(0, dot + 1);
+        const std::string stem = base.substr(prefix.size());
+        Qwen4ExpRowSplit split; split.fused = name;
+        if (stem == "hc_attn_down_inject" || stem == "hc_ffn_down_inject") {
+            const std::string kind = stem.substr(3, stem.find("_down") - 3);  // attn / ffn
+            split.parts = {{prefix + "hc_" + kind + "_down.weight", dim("hyper_connection.low_rank")},
+                           {prefix + "hc_" + kind + "_inject.weight", dim("hyper_connection.count")}};
+        } else if (stem == "attn_qkv_gate") {
+            const uint64_t key = dim("ssm.group_count") * dim("ssm.state_size"), value = dim("ssm.inner_size");
+            split.parts = {{prefix + "attn_qkv.weight", 2 * key + value}, {prefix + "attn_gate.weight", value}};
+        } else if (stem == "ssm_beta_alpha") {
+            const uint64_t heads = dim("ssm.time_step_rank");
+            split.parts = {{prefix + "ssm_beta.weight", heads}, {prefix + "ssm_alpha.weight", heads}};
+        } else continue;
+        uint64_t rows = 0; for (const auto & p : split.parts) rows += p.second;
+        if (t.ne.size() != 2 || t.ne[1] != rows)
+            throw std::runtime_error("qwen4exp: fused tensor " + name + " " + gguf_shape_string(t) + " differs from the model's " +
+                                     std::to_string(rows) + " rows");
+        for (const auto & p : split.parts)
+            if (tensors.tensors.count(p.first)) throw std::runtime_error("qwen4exp: both " + name + " and " + p.first + " in one file");
+        out.push_back(std::move(split));
+    }
+    return out;
+}
+
+bool qwen4exp_mtp_repeat(const std::string & name, const GgufTensor & trunk, const GgufTensor & mtp) {
+    return (name == "output.weight" || name == "token_embd.weight") && trunk.type == mtp.type && trunk.ne == mtp.ne;
+}
+
+Qwen4ExpFiles qwen4exp_model_files(const std::string & gguf) {
+    namespace fs = std::filesystem;
+    const fs::path path(gguf), dir = path.parent_path();
+    const std::string file = path.filename().string();
+    Qwen4ExpFiles out;
+    std::vector<std::string> mtp_names{"mtp-" + file};
+    // <prefix>-NNNNN-of-NNNNN.gguf
+    const size_t of = file.rfind("-of-");
+    auto digits = [&](size_t at) { return std::all_of(file.begin() + long(at), file.begin() + long(at) + 5, [](char c) { return c >= '0' && c <= '9'; }); };
+    const bool split = of != std::string::npos && file.size() == of + 4 + 5 + 5 && of >= 6 && file[of - 6] == '-' && file.compare(file.size() - 5, 5, ".gguf") == 0 &&
+                       digits(of - 5) && digits(of + 4);
+    if (split) {
+        const std::string prefix = file.substr(0, of - 6), count = file.substr(of + 4, 5);
+        const int n = std::stoi(count);
+        if (n < 1) throw std::runtime_error("qwen4exp: invalid shard name " + file);
+        for (int i = 1; i <= n; ++i) {
+            char no[16]; std::snprintf(no, sizeof(no), "%05d", i);
+            const fs::path shard = dir / (prefix + "-" + no + "-of-" + count + ".gguf");
+            if (!fs::is_regular_file(shard)) throw std::runtime_error("qwen4exp: missing shard " + shard.string());
+            out.ggufs.push_back(shard.string());
+        }
+        mtp_names.push_back("mtp-" + prefix + ".gguf");
+    } else out.ggufs.push_back(gguf);
+    for (const auto & m : mtp_names)
+        if (fs::is_regular_file(dir / m)) { out.mtp = (dir / m).string(); break; }
+    return out;
 }
 
 } // namespace tqllm

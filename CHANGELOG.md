@@ -3,6 +3,20 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Added
+- Qwen4 from llama.cpp's GGUFs as they are (ggml-org/Qwen4-35B-A3B-GGUF, Unsloth): `tqserve --model
+  Qwen4-35B-A3B-Q4_K_M.gguf` serves it on the Flash-Next engine with the MTP GGUF found beside it (`mtp-<file>`), no
+  manifest, tokenizer or template file needed (turbo-tan/tqllm#131). The loader reads llama.cpp's four fused
+  projection pairs (`hc_attn_down_inject`, `hc_ffn_down_inject`, `attn_qkv_gate`, `ssm_beta_alpha`) as views of their
+  rows (no copy), uses the model's head and embedding where the MTP GGUF repeats them, and accepts the `qwen4`
+  pre-tokenizer (the Qwen3.5 BPE). Flash-Next files load as before. docs/models/qwen4.md.
+- `--draft-vocab FILE` for Flash-Next / Qwen4 (the MTP head's token list, over the manifest's `draft_vocab=`).
+- Chat templates with Qwen4's reasoning levels (`xhigh`, `high`, `low`, `off`): `medium` maps to `high`, thinking off
+  sends `off`, the default is `high`. Before, `--reasoning off`, `enable_thinking: false` and `medium` made the
+  template raise an error.
+
 ## 1.9.5 (2026-12-03)
 
 ### Added

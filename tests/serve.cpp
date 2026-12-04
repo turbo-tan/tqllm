@@ -211,6 +211,45 @@ void test_jinja_reasoning_effort() {
           "jinja: request effort beats the server chat_template_kwargs");
 }
 
+// Qwen4's chat template (levels xhigh / high / low / off, raise_exception on any other, and on enable_thinking=false with a
+// level other than off): tqserve's names map onto its levels, and thinking off sends "off" (regression: "medium", the
+// default "xhigh" with thinking off and "high" -> "xhigh" all reached the template unchanged)
+void test_qwen4_reasoning_effort() {
+    auto & so = tqserve::serve_options();
+    const bool before = so.qwen4_efforts;
+    so.qwen4_efforts = true;
+    std::string seen; bool thinking = false;
+    const tqserve::PromptRenderer stub = [&](const tqllm::Json &, const tqllm::Json *, const tqllm::Json & kw) {
+        const auto * e = kw.get("reasoning_effort"); const auto * t = kw.get("enable_thinking");
+        seen = e && e->kind == tqllm::Json::String ? e->str : "<unset>";
+        thinking = t && t->kind == tqllm::Json::Bool && t->num != 0;
+        return std::string("<|im_start|>assistant\n<think>");
+    };
+    auto effort_for = [&](const std::string & extra, bool reasoning, const std::string & server_default) {
+        seen.clear();
+        const auto r = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}])" + extra + "}", 512, "", true, reasoning,
+                                              server_default, &stub);
+        check(r.ok, "qwen4 effort request parses: " + r.error);
+        return seen;
+    };
+    check(effort_for("", true, "high") == "high" && thinking, "qwen4: server default high reaches the template");
+    check(effort_for(R"(,"reasoning_effort":"medium")", true, "high") == "high", "qwen4: medium -> high");
+    check(effort_for("", true, "medium") == "high", "qwen4: --reasoning-effort medium -> high");
+    check(effort_for(R"(,"reasoning_effort":"high")", true, "high") == "high", "qwen4: high stays high (not xhigh)");
+    check(effort_for(R"(,"reasoning_effort":"xhigh")", true, "high") == "xhigh", "qwen4: xhigh stays xhigh");
+    check(effort_for(R"(,"reasoning_effort":"minimal")", true, "high") == "low", "qwen4: minimal -> low");
+    check(effort_for(R"(,"reasoning_effort":"max")", true, "high") == "xhigh", "qwen4: max -> xhigh");
+    check(effort_for("", false, "high") == "off" && !thinking, "qwen4: thinking off sends off");
+    check(effort_for(R"(,"chat_template_kwargs":{"enable_thinking":false})", true, "xhigh") == "off" && !thinking,
+          "qwen4: enable_thinking false sends off");
+    check(effort_for(R"(,"reasoning_effort":"none")", true, "high") == "off" && !thinking, "qwen4: none -> off, thinking off");
+    check(effort_for(R"(,"reasoning_effort":"off")", true, "high") == "off" && !thinking, "qwen4: off turns thinking off");
+    const auto bad = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"ultra"})", 512, "", true,
+                                            true, "high", &stub);
+    check(!bad.ok, "qwen4: an unknown level is a request error");
+    so.qwen4_efforts = before;
+}
+
 void test_default_max_tokens() {
     const auto none = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}]})", 8192, "", true);
     check(none.ok && none.max_tokens == 8192, "a request without max_tokens gets the server default (--max-tokens)");
@@ -431,6 +470,7 @@ int main(int argc, char ** argv) {
     (void) argc; (void) argv;
     test_jinja_images();
     test_jinja_reasoning_effort();
+    test_qwen4_reasoning_effort();
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
     test_jinja_images();
     std::cout << "PASS\n";

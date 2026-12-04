@@ -75,7 +75,7 @@ component live in the same folder. Dependencies point down only, and `tests/test
         v
   src/models/<family>/<arch>/      one folder per architecture
         qwen/qwen35          Qwen3.5 / Qwen3.8 dense and qwen35moe; experimental ungated Qwen3 target variant
-        qwen/qwen4exp        Flash-Next
+        qwen/qwen4exp        Flash-Next; Qwen4 (llama.cpp qwen4exp GGUFs)
         qwen/qwen2           the draft-model forward
         glm/glm5next         GLM-5.3-Flash (DSA attention, MoE)
         minimax/m3           MiniMax-M3.1-Flash (GLM kernels through src/experts)

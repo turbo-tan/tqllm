@@ -121,6 +121,11 @@ void MappedGguf::replace_tensor(const std::string & name, uint32_t type, std::ve
     t.type = type; t.bytes = bytes.size();
     replaced_[name] = std::move(bytes);
 }
+void MappedGguf::split_rows(const std::string & name, const std::vector<std::pair<std::string, uint64_t>> & parts) {
+    if (folder_) throw std::runtime_error("split_rows: not for a checkpoint folder: " + name);
+    if (replaced_.count(name)) throw std::runtime_error("split_rows: replaced tensor " + name);
+    gguf_split_rows(file_, name, parts);
+}
 GgufBytes MappedGguf::tensor(const std::string & name) const {
     if (const auto it = replaced_.find(name); it != replaced_.end()) return {it->second.data(), it->second.size()};
     if (folder_) return folder_->bytes(name, file_.tensors.at(name), file_);

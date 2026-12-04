@@ -214,6 +214,7 @@ public:
             require(metadata.num("split.count", 1) == expected, "shard count differs");
             const int part = int(metadata.num("split.no", 0));
             require(part >= 0 && part < expected && parts.insert(part).second, "invalid shard ID");
+            if (!file->folder()) unfused_ += unfuse(*file, files_.empty() ? metadata : files_[0]->file());
             // a Hugging Face folder holds the MTP block too: as the trunk it leaves blk.<layers>.* to --mtp
             const std::string mtp_prefix = "blk." + std::to_string(config.layers) + ".";
             for (const auto & [name, tensor] : metadata.tensors) {
@@ -223,15 +224,31 @@ public:
             files_.push_back(std::move(file));
         }
         require(int(files_.size()) == expected && std::isfinite(epsilon) && epsilon > 0., "incomplete shards or invalid norm epsilon");
+        int repeats = 0;
         for (auto & m : mtp_files_) {
             const std::string mtp_prefix = "blk." + std::to_string(config.layers) + ".";
+            if (!m->folder()) unfused_ += unfuse(*m, files_[0]->file());
             for (const auto & [name, tensor] : m->file().tensors) {
                 if (m->folder() && name.rfind(mtp_prefix, 0) != 0) continue;  // a folder as --mtp: only its MTP block
+                // llama.cpp's mtp-<model>.gguf repeats the output head and the embedding: the trunk's are used
+                if (const auto it = owners_.find(name);
+                    it != owners_.end() && tqllm::qwen4exp_mtp_repeat(name, files_[it->second]->file().tensors.at(name), tensor)) { ++repeats; continue; }
                 require(owners_.emplace(name, files_.size()).second, "duplicate tensor " + name);
             }
             files_.push_back(std::move(m)); has_mtp = true;
         }
         mtp_files_.clear();
+        if (unfused_ || repeats)
+            std::fprintf(stderr, "tqllm: llama.cpp GGUF: %d fused matrices read as their parts (views, no copy); %d repeated MTP-file "
+                         "tensors use the model's\n", unfused_, repeats);
+    }
+    // llama.cpp's fused projection pairs (qwen4exp_fused_splits) as the separate tensors the engine reads: views of the
+    // same mapped rows. A GGUF without them (the Flash-Next files) is left as it is.
+    int unfused_ = 0;
+    static int unfuse(MappedGguf & file, const GgufFile & model) {
+        const auto splits = tqllm::qwen4exp_fused_splits(model, file.file());
+        for (const auto & s : splits) file.split_rows(s.fused, s.parts);
+        return int(splits.size());
     }
     // --exact off: the BF16 hyper-connection mixers' down / up (1.26 of ~4.9 GB a decode step reads) requantised to Q8_0 in
     // memory (llama.cpp's Q8_0 rounding of the same BF16 values); they then take the quantised

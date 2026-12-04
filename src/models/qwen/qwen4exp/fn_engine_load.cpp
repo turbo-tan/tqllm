@@ -51,11 +51,20 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // expert resident (slots = 512, a GB10) no layer runs short of slots: up to 32, the batched kernels' sequence limit
     // (GdnSeqs / AttnSeqs / QsaBlockJobs kMax); checked once the manifest is read
     require(nslots <= 32, "Flash-Next serves up to --np 32");
-    auto & f = f_; std::ifstream in(manifest); require(bool(in), "cannot open Flash-Next manifest " + manifest);
+    auto & f = f_;
+    const bool one_gguf = std::filesystem::path(manifest).extension() == ".gguf";  // the model file itself, not a manifest
+    std::ifstream in;
+    if (one_gguf) {  // llama.cpp's naming: the MTP GGUF beside the model; native GGUF types (no GSQ dialect); slots auto
+        const auto files = tqllm::qwen4exp_model_files(manifest);
+        f.ggufs = files.ggufs; f.mtp = files.mtp; f.gsq_rco = false;
+        require(!f.mtp.empty(), "Flash-Next needs the model's MTP GGUF: put mtp-" + std::filesystem::path(manifest).filename().string() +
+                " beside " + manifest + ", or name it in a .tqfn manifest (mtp=)");
+        std::fprintf(stderr, "tqllm: Flash-Next from %zu GGUF file(s), MTP %s\n", f.ggufs.size(), f.mtp.c_str());
+    } else { in.open(manifest); require(bool(in), "cannot open Flash-Next manifest " + manifest); }
     const auto dir = std::filesystem::path(manifest).parent_path();
     auto resolve = [&](const std::string & v) { return std::filesystem::path(v).is_absolute() ? v : (dir / v).string(); };
     bool slots_given = false;
-    for (std::string line; std::getline(in, line);) {
+    for (std::string line; !one_gguf && std::getline(in, line);) {
         if (line.empty() || line[0] == '#') continue;
         const auto eq = line.find('='); require(eq != std::string::npos, "manifest line without '=': " + line);
         const auto k = line.substr(0, eq), v = line.substr(eq + 1);
@@ -112,6 +121,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     require(!f.ggufs.empty() && !f.mtp.empty(), "manifest needs gguf and mtp lines");
     if (!slots_given) { f.slots_auto = true; f.slots = kAutoStartSlots; }  // sized from the device at start-up
     f.chunk = prefill_chunk(options.tune.chunk, f.chunk);  // --prefill-chunk (16384) over the manifest, also when it has none
+    if (!options.draft_vocab.empty()) f.draft_vocab = options.draft_vocab;  // --draft-vocab over the manifest's
     if (!f.draft_vocab.empty()) setenv("TQFN_DRAFT_VOCAB", f.draft_vocab.c_str(), 1);
     { cudaMemPool_t pool; ck(cudaDeviceGetDefaultMemPool(&pool, 0)); uint64_t keep = UINT64_MAX;
       ck(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &keep)); }

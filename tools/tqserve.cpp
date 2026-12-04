@@ -774,13 +774,22 @@ int main(int argc, char ** argv) {
             }
             std::cerr << "tqserve: chat template: Jinja (" << src.size() << " bytes), llama.cpp's engine\n";
             template_effort = src.find("reasoning_effort") != std::string::npos;
+            // Qwen4's template: levels xhigh / high / low / off, its own default high (session.hpp qwen4_efforts)
+            if (src.find("'xhigh', 'high', 'low', 'off'") != std::string::npos) {
+                tqserve::serve_options().qwen4_efforts = true;
+                if (!effort_set) effort = "high";
+                std::cerr << "tqserve: chat template effort levels xhigh / high / low / off (medium -> high, default " << effort << ")\n";
+            }
         }
     }
 
         if (monitor) {  // levels: the template's reasoning_effort, or the native Qwen layout where the server writes the effort text
-            std::string def = effort == "minimal" ? "low" : (effort == "high" || effort == "max") ? "xhigh" : effort;
-            monitor->reasoning(reasoning, (template_effort || !renderer) ? std::vector<std::string>{"low", "medium", "xhigh"}
-                                                                         : std::vector<std::string>{}, def);
+            const bool q4 = tqserve::serve_options().qwen4_efforts;
+            std::string def = effort == "minimal" ? "low" : q4 ? (effort == "medium" ? "high" : effort == "max" ? "xhigh" : effort)
+                                                               : (effort == "high" || effort == "max") ? "xhigh" : effort;
+            monitor->reasoning(reasoning, q4 ? std::vector<std::string>{"low", "high", "xhigh"}
+                                          : (template_effort || !renderer) ? std::vector<std::string>{"low", "medium", "xhigh"}
+                                                                           : std::vector<std::string>{}, def);
         }
         std::cerr << "tqserve: engine turbo-tan/tqllm " TQLLM_COMMIT "\n";
         std::cerr << "tqserve: listening on " << host << ':' << port << " (model=" << name

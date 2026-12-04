@@ -14,7 +14,7 @@ Docker variables: `MODEL_FILE`, `TOKENIZER_FILE`, `DRAFT_MODEL_FILE`, `DRAFT_VOC
 
 | Option | Default | What it does |
 |---|---|---|
-| `--model FILE` / `--model-dir DIR` | | the GGUF (or a safetensors directory) to serve; Inkling-2-Mini also from llama.cpp `inkling2_loop` GGUFs ([inkling2.md](../models/inkling2.md)) |
+| `--model FILE` / `--model-dir DIR` | | the GGUF (or a safetensors directory) to serve; Inkling-2-Mini also from llama.cpp `inkling2_loop` GGUFs ([inkling2.md](../models/inkling2.md)); Qwen4 from llama.cpp `qwen4exp` GGUFs as they are, with `mtp-<file>` beside it ([qwen4.md](../models/qwen4.md)) |
 | `--tokenizer FILE` | the GGUF itself | only for safetensors or a deliberate override |
 | `--host IPv4`, `--port N` | 127.0.0.1, 8086 | where the API listens |
 | `--context N` | 2048 | context per server, split evenly across `--np` slots; the memory fit may lower it |
@@ -124,7 +124,7 @@ positions to host memory, and time to first token at 128K rises from 134 s to 16
 | Option | Default | What it does |
 |---|---|---|
 | `--reasoning on\|off` | off | thinking mode |
-| `--reasoning-effort low\|medium\|xhigh` | | effort hint for the template |
+| `--reasoning-effort low\|medium\|xhigh` | xhigh | effort hint for the template; a template with Qwen4's levels (`xhigh`, `high`, `low`, `off`) gets `medium` as `high`, `off` when thinking is off, and defaults to `high` |
 | `--reasoning-budget N` (alias `--thinking-budget`) | -1 | thinking token budget (-1 unlimited, 0 end now; llama.cpp semantics) |
 | `--reasoning-budget-message TEXT` | | text inserted when the budget ends the thinking |
 | `--reasoning-answer-reserve N` | 8192 | tokens kept for the answer after a budgeted think (0 = budget counts inside max_tokens) |
@@ -136,7 +136,7 @@ positions to host memory, and time to first token at 128K rises from 134 s to 16
 | Option | Default | What it does |
 |---|---|---|
 | `-md FILE` | | DFlash2 drafter GGUF (exact: the output equals decoding without it) |
-| `--draft-vocab FILE` | | the drafter's token list (65,536 ids) |
+| `--draft-vocab FILE` | | the drafter's token list (65,536 ids); Flash-Next / Qwen4: the MTP head's list, over a manifest's `draft_vocab=` |
 | `--draft-max N` (`--draft N`) | 7 | drafted tokens per step (1-15); hybrid Qwen3.5 / 3.8 models verify at most 8 columns, so 7 is the effective maximum there. MiniMax with its DSpark drafter: unset, the length follows the measured acceptance (1 to the drafter's block of 7); set, it is fixed |
 | `--no-tree` | tree on | verify a single draft chain instead of a token tree |
 | `--draft-window N` | GGUF value | drafter attention window over the context (0 = whole context) |

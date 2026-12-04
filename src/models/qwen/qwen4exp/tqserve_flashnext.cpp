@@ -15,7 +15,7 @@ struct TpChannel final : tqllm::ByteChannel {  // the lockstep calls go over the
 std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, const std::string & tokenizer, uint32_t context, int slots,
                                               const tqllm::EngineOptions & o) {
     FnConfig cfg; cfg.exact = o.exact; cfg.prompt_cache = o.prompt_cache; cfg.prompt_cache_set = o.prompt_cache_set; cfg.prompt_park = o.prompt_park;
-    cfg.ablate = o.ablate;
+    cfg.ablate = o.ablate; cfg.draft_vocab = o.draft_vocab;
     if (!tokenizer.empty() && (o.prompt_cache || !o.prompt_cache_set)) {  // turn chunks (decode_rules.hpp): the message-start token
         tqllm::Tokenizer tok; tok.load(tokenizer); cfg.im_start = tok.special_id("<|im_start|>");
     }
@@ -46,8 +46,11 @@ std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, cons
     }
     return std::make_unique<FlashNextEngine>(manifest, context, slots, cfg);
 }
-// a model path ending in .tqfn (a manifest of shard / expert / MTP files) selects Flash-Next; this object file is linked
-// into tqserve directly (not through the static library), so its registration runs
-const bool registered_flashnext = (tqllm::register_engine({"flashnext", [](const std::filesystem::path & p) { return p.extension() == ".tqfn"; },
-                                                           &make_flashnext}), true);
+// a model path ending in .tqfn (a manifest of shard / expert / MTP files) selects Flash-Next, and so does a GGUF of its
+// architecture (qwen4exp: llama.cpp's Qwen4 files, the MTP GGUF found beside it); this object file is linked into tqserve
+// directly (not through the static library), so its registration runs, ahead of the built-in engines
+const bool registered_flashnext = (tqllm::register_engine({"flashnext", [](const std::filesystem::path & p) {
+                                                               return p.extension() == ".tqfn" ||
+                                                                      (p.extension() == ".gguf" && tqllm::gguf_architecture(p.string()) == "qwen4exp");
+                                                           }, &make_flashnext}), true);
 }  // namespace

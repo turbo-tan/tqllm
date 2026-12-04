@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace tqllm {
@@ -107,6 +108,13 @@ GgufTensor gguf_expert_slice(const GgufTensor & t, uint64_t idx, const std::stri
 
 // Number of experts in a tensor, or 0 if it is not a 3-D expert tensor.
 uint64_t gguf_expert_count(const GgufTensor & t);
+
+struct GgufFile;
+// Splits the 2-D tensor `name` of `f` into consecutive row blocks that become tensors of their own (`parts`: name and
+// rows, in row order, the rows summing to ne[1]). Each part covers whole rows of the same bytes in the same file: a view,
+// nothing is copied or requantised. For files whose converter wrote several matrices that share an input as one (llama.cpp
+// fuses projections this way). Throws on any inconsistency (shape, a row that is not whole blocks, an existing name).
+void gguf_split_rows(GgufFile & f, const std::string & name, const std::vector<std::pair<std::string, uint64_t>> & parts);
 
 // Human-readable shape "[d0,d1,...]" for error messages. Kept next to the reader so loaders and
 // validators report a tensor's declared dims identically instead of each hand-rolling the format.
