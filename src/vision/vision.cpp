@@ -299,6 +299,7 @@ public:
         // merger: 4 consecutive tokens -> [N / 4][4D] -> mm.0 + GELU -> mm.2
         linear(mm0, T, F, N / 4, true);
         linear(mm2, F, d_out.as<float>(), N / 4, false);
+        release_scratch();
         return d_out.as<float>();
     }
 
@@ -347,6 +348,25 @@ private:
         d_s = Dev(size_t(QB) * N * 4);
         d_out = Dev(size_t(N / 4) * proj * 4);
         cap = N;
+    }
+    // The activation buffers are sized for the largest image seen and were never given back, so a process that
+    // encoded one image held that memory for its lifetime -- measured here at ~0.39 GB for a 1024-token image, on a
+    // card already full of weights and KV. That is the wrong trade: a ViT forward over 27 layers dwarfs the cost of
+    // re-allocating ten buffers, so they are handed back as soon as the encode is done and the next image allocates
+    // for its own size. An --image-max-tokens of 4096 made it roughly 1.5 GB.
+    // d_out is deliberately NOT freed: encode() returns a pointer into it, and the caller reads it after we return.
+    void release_scratch() {
+        if (!cap) return;
+        d_cols = Dev();
+        d_pos = Dev();
+        d_x = Dev();
+        d_t = Dev();
+        d_qkv = Dev();
+        d_a = Dev();
+        d_f = Dev();
+        d_h = Dev();
+        d_s = Dev();
+        cap = 0;  // d_out outlives this; reserve() re-makes it at the next image's size
     }
     // y[n][out] = x[n][in] W^T + b (FP16 operands, FP32 accumulate and output), optional GELU
     void linear(const Lin & L, const float * x, float * y, int n, bool gelu) {
