@@ -21,6 +21,9 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   one large image cost that memory for the server's lifetime. They are given back after each encode now. RTX 3090,
   `mmproj-F16.gguf`, a 2048x1536 image at `--image-max-tokens 4096`: 770 MB still held after the reply, now 106 MB
   (the rest is one-time cuBLAS workspace and does not grow).
+- Flash-Next (qwen4exp) image input: a text request after an image request on a one-slot server reused the kept model
+  with the image's embedding rows and M-RoPE table still set, so the text prompt was read with them. The request reset
+  clears them now. Found by review; not yet reproduced on a GPU.
 
 ## 2.0.0 (2026-12-04)
 
