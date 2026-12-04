@@ -174,6 +174,8 @@ bool fn_gemv_bf16x_tokens(const __nv_bfloat16 * w, const __nv_bfloat16 * xb, flo
 void fn_gemv_f32_tokens(const float * w, const float * x, float * y, int rows, int cols, int tokens, cudaStream_t);
 // the same with output row t at y + t * ldy (the router writes straight into its [n][experts + 1] logits)
 void fn_gemv_f32_tokens_ld(const float * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t);
+// fn_gemv_f32_tokens_ld of w's rows and one row w2 (output column rows) in one launch (ldy > rows)
+void fn_gemv_f32_tokens_ld2(const float * w, const float * w2, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t);
 // Prefill chunks on the block-per-row layout (rows <= 16, or rows <= 1024 with cols >= 1024): sums bit-identical to
 // fn_gemv_bf16_tokens, x read once per 8 rows; output row t at y + t * ldy.
 void fn_gemv_bf16_chunk(const __nv_bfloat16 * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t);

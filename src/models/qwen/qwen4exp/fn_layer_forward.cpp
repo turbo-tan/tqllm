@@ -932,8 +932,9 @@ void DecodeModel::router(const std::string & prefix, const float * x, float * lo
         require(cublasSgemm(cp.blas(), CUBLAS_OP_T, CUBLAS_OP_N, 1, n, h, &one, cp.dense_device(prefix + "ffn_gate_inp_shexp.weight"), h,
                             x, h, &zero, logits + c.experts, ld) == CUBLAS_STATUS_SUCCESS, "f32 shared-gate GEMM failed: " + prefix);
     } else {  // decode / verify: the F32 router and shared gate read once per call, all tokens in registers
-        tqllm_cuda::fn_gemv_f32_tokens_ld(cp.dense_device(prefix + "ffn_gate_inp.weight"), x, logits, c.experts, h, n, c.experts + 1, nullptr);
-        tqllm_cuda::fn_gemv_f32_tokens_ld(cp.dense_device(prefix + "ffn_gate_inp_shexp.weight"), x, logits + c.experts, 1, h, n, c.experts + 1, nullptr);
+        // (the shared gate's row as one more block of the router launch: the same sums)
+        tqllm_cuda::fn_gemv_f32_tokens_ld2(cp.dense_device(prefix + "ffn_gate_inp.weight"), cp.dense_device(prefix + "ffn_gate_inp_shexp.weight"),
+                                           x, logits, c.experts, h, n, c.experts + 1, nullptr);
     }
 }
 
