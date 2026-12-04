@@ -10,7 +10,7 @@
 namespace tqllm::formats {
 namespace {
 // FNT-k / FNT-kX (docs/reference/formats.md "FNT"; GGUF types 330-333 / 338-341 + tqllm.fnt.code = "fnt-c2w16-v1"): per 640 weights an FP16
-// scale + 5 tail-biting trellis streams of k * 8 bytes (128 weights each); types 334-337: per 512 weights a scale + 4 streams.
+// scale + 5 tail-biting trellis streams of k * 8 bytes (128 weights each); types 334-337 (k = 8: 342): per 512 weights a scale + 4 streams.
 // Split at load into streams [rows][cols / 128][k * 8 B] and scales [rows][cols / group], so a row range is a matrix of its
 // own (expert slots: row_bytes / aux_row_bytes).
 // Plain basis for the engine: the kernels rotate their inputs (fnt.cu).
@@ -97,5 +97,6 @@ void register_fnt() {
     for (uint32_t t = GGML_FNT4; t <= GGML_FNT7; ++t) register_weight_format(t, std::make_unique<Fnt>(t));
     for (uint32_t t = GGML_FNT4X; t <= GGML_FNT7X; ++t) register_weight_format(t, std::make_unique<Fnt>(t));
     for (uint32_t t = GGML_FNT4G512; t <= GGML_FNT7G512; ++t) register_weight_format(t, std::make_unique<Fnt>(t));
+    register_weight_format(GGML_FNT8G512, std::make_unique<Fnt>(GGML_FNT8G512));
 }
 }  // namespace tqllm::formats
