@@ -253,6 +253,23 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
             }
             require(std::sqrt(num / std::max(den, 1e-18)) < 5e-3, "FNT grouped differs from expert_matvec on Volta");
         }
+        if (fmt->has_expert_gemm_rot()) {
+            Dev<__half> dxr(x.size());
+            Dev<__nv_bfloat16> ygr(size_t(A) * rows);
+            fmt->rot128_rows(dx.p, dxr.p, nin, cols, nullptr);
+            require(fmt->expert_gemm_rot(m, dxr.p, ygr.p, rows, dc.p, dg.p, capacity, experts, topk, per_expert, nullptr), "FNT expert_gemm_rot");
+            const auto gr = ygr.get(size_t(A) * rows);
+            if (tqllm::has_mma_m16n8()) {
+                require(std::memcmp(gr.data(), y.data(), y.size() * 2) == 0, "FNT grouped_rot differs from expert_matvec");
+            } else {
+                double num = 0., den = 0.;
+                for (size_t i = 0; i < gr.size(); ++i) {
+                    const double a = __bfloat162float(gr[i]), b = __bfloat162float(y[i]);
+                    num += (a - b) * (a - b); den += b * b;
+                }
+                require(std::sqrt(num / std::max(den, 1e-18)) < 5e-3, "FNT grouped_rot differs from expert_matvec on Volta");
+            }
+        }
     }
     // plain matvec of expert 0 (F32) = expert_matvec on assignment rows with id 0, per_expert inputs
     if (per_expert) {

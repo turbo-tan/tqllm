@@ -102,9 +102,24 @@ void fnt_expert_grouped(Trellis t, const void * w, const __half * sc, const __ha
     k.counts = counts; k.groups = groups; k.capacity = capacity; k.experts = experts; k.topk = topk; k.per_expert = per_expert; k.gy = ty;
     run(k);
 }
+namespace fntk {
+// Unconditional 128-Hadamard pre-rotation of rows [rows][cols] (sm_70 and sm_80+; safe in-place x == xr).
+__global__ void rot128_rows_k(const __half * x, __half * xr, int64_t nblocks) {
+    const int lane = int(threadIdx.x) & 31;
+    const int64_t stride = int64_t(gridDim.x) * (blockDim.x >> 5);
+    for (int64_t blk = int64_t(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5); blk < nblocks; blk += stride) {
+        const int64_t off = blk * 128;
+        stage_block(x + off, xr + off, lane);
+    }
+}
+}  // namespace fntk
+
 void fnt_rot128_rows(const __half * x, __half * xr, int rows, int cols, cudaStream_t s) {
     if (!x || !xr || rows < 0 || cols <= 0 || cols % 128) throw std::invalid_argument("FNT rot128_rows: invalid shape or pointer");
-    volta_trellis::rot128_rows(x, xr, rows, cols, s);
+    if (rows == 0) return;
+    const int64_t nblocks = int64_t(rows) * (cols / 128);
+    const unsigned grid = unsigned(std::min<int64_t>((nblocks + 7) / 8, 65535));
+    fntk::rot128_rows_k<<<grid, 256, 0, s>>>(x, xr, nblocks);
 }
 void fnt_expert_grouped_rot(Trellis t, const void * w, const __half * sc, const __half * xr, __nv_bfloat16 * y, int rows, int cols,
                             const int * counts, const int * groups, int capacity, int experts, int topk, bool per_expert, cudaStream_t s) {
