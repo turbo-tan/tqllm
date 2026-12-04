@@ -306,18 +306,21 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
 #endif
     }
     run.parallel = slots_.size() > 1;
-    // Check whether at least one owned trunk layer has expert projections supported by CpuMissPool, so unsupported
-    // trellis formats (e.g. FNT, TQT2, TQT3) never throttle drafts from adaptive 5 down to 3 when TQFN_CPU_MISS is set.
-    bool trunk_cpu_fmt = false;
+    // Check whether at least one owned trunk layer has expert projections supported by CpuMissPool, and whether
+    // auto-enable (TQFN_CPU_MISS unset) applies (GGML_TQT is opt-in via explicit TQFN_CPU_MISS=N).
+    bool trunk_cpu_fmt = false, trunk_cpu_auto = false;
     for (int l = 0; l < c.layers; ++l) {
         if (run.split && !run.lr.owns(uint32_t(l))) continue;
         const auto pl = checkpoint.expert_payload(l, 0);
         if (tqllm::flashnext::cpu_miss_supports_type(int(pl[0].type)) &&
             tqllm::flashnext::cpu_miss_supports_type(int(pl[1].type)) &&
-            tqllm::flashnext::cpu_miss_supports_type(int(pl[2].type))) {
+            tqllm::flashnext::cpu_miss_supports_type(int(pl[2].type)))
             trunk_cpu_fmt = true;
-            break;
-        }
+        if (tqllm::flashnext::cpu_miss_auto_type(int(pl[0].type)) &&
+            tqllm::flashnext::cpu_miss_auto_type(int(pl[1].type)) &&
+            tqllm::flashnext::cpu_miss_auto_type(int(pl[2].type)))
+            trunk_cpu_auto = true;
+        if (trunk_cpu_fmt && trunk_cpu_auto) break;
     }
     // One sequence: adaptive draft length (stop below a 0.9 draft probability, next-layer prediction for 6-token blocks):
     // 3090 chat +1.5 %, 32K +3 %; GB10 32K +4.4 %; text identical to drafts=3 (verify is batch-invariant). Not while a
@@ -332,13 +335,13 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         return tqllm::flashnext::cpu_pool_rows(tqllm::flashnext::cpu_miss_threads(tqllm::flashnext::cpu_miss_env(),
                                                                                   run.exact, int(std::thread::hardware_concurrency()),
                                                                                   run.small_card && run.parallel, tqllm::flashnext::kCpuMissPoolBuilt,
-                                                                                  f.tier != nullptr, slots_.size() == 1 && !run.small_card, trunk_cpu_fmt), run.small_card);
+                                                                                  f.tier != nullptr, slots_.size() == 1 && !run.small_card, trunk_cpu_fmt, trunk_cpu_auto), run.small_card);
     };
     if (slots_.size() == 1) {
         const DraftPlan plan = sequence_drafts(f.drafts, run.exact,
                                                tqllm::flashnext::cpu_miss_env(),
                                                int(std::thread::hardware_concurrency()), !f.slots_auto && f.slots >= c.experts,
-                                               run.small_card, f.tier != nullptr, trunk_cpu_fmt);
+                                               run.small_card, f.tier != nullptr, trunk_cpu_fmt, trunk_cpu_auto);
         f.drafts = plan.drafts;
         if (plan.adaptive) {
             run.draft_tau = c.experts <= 256 ? 0.88f : tqllm::flashnext::kDraftTau;
@@ -591,7 +594,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     if (f.packed.tiled) { tqllm_cuda::set_tiled_experts(true); run.tile_experts = true; }
     // the CPU pool reads the pinned copy whenever it runs (decode_rules.hpp); the GGUF expert pages would hold the experts twice
     if (tqllm::flashnext::cpu_pool_reads_packed(tqllm::flashnext::cpu_miss_env(), run.exact,
-                                                int(std::thread::hardware_concurrency()), run.small_card && run.parallel, f.tier != nullptr, slots_.size() == 1 && !run.small_card, trunk_cpu_fmt)) {
+                                                int(std::thread::hardware_concurrency()), run.small_card && run.parallel, f.tier != nullptr, slots_.size() == 1 && !run.small_card, trunk_cpu_fmt, trunk_cpu_auto)) {
         static CpuPackedView pv; pv = CpuPackedView{}; pv.map = f.packed.map; pv.base = f.packed.base; pv.block = f.packed.block;
         pv.sizes = f.packed.sizes; pv.tiled = f.packed.tiled; pv.layers = f.packed.layers;
         for (int l = 0; l < f.packed.layers; ++l) pv.fmt.push_back(expert_u4h_ids(checkpoint, l));
@@ -753,6 +756,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           const size_t need = run.small_card ? size_t(512) << 20 : auto_keep_bytes(nseq, state, reserve);
           if (run.small_card) std::fprintf(stderr, "tqllm: small card: %s, %d MTP slots, kv_host_keep %d, banks up to a 512 MB keep (long prompts borrow banks)\n",
                                            !trunk_cpu_fmt ? "CPU expert pool off (unsupported expert format)"
+                                           : (!trunk_cpu_auto && tqllm::flashnext::cpu_miss_env() <= 0) ? "CPU expert pool opt-in (set TQFN_CPU_MISS=N to enable)"
                                            : run.parallel && tqllm::flashnext::cpu_miss_env() < 0 ? "CPU expert pool off (--np > 1; one request keeps it)"
                                            : "CPU expert pool",
                                            mtp_slots, tqllm::flashnext::default_kv_host_keep(run.small_card, std::getenv("TQFN_KV_HOST_KEEP")));

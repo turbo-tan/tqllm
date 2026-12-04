@@ -591,10 +591,19 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         const cudaStream_t cs = ids_stream;
         ck(cudaMemcpyAsync(ids_host.p, routed.p, size_t(predict ? 2 : 1) * A * 4, cudaMemcpyDeviceToHost, cs));
         static cudaEvent_t ids_ready = [] { cudaEvent_t e; ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); return e; }();
+        // trellis layers without a fast CPU decoder (FNT, TQT2, TQT3) keep their misses on the GPU; TQT (306) runs in CpuMissPool when explicitly enabled
+        const uint32_t t0 = cache.bank_mat(layer, 0).type, t1 = cache.bank_mat(layer, 1).type, t2 = cache.bank_mat(layer, 2).type;
+        const bool cpu_fmt = tqllm::flashnext::cpu_miss_supports_type(int(t0)) &&
+                             tqllm::flashnext::cpu_miss_supports_type(int(t1)) &&
+                             tqllm::flashnext::cpu_miss_supports_type(int(t2));
+        const bool cpu_auto = tqllm::flashnext::cpu_miss_auto_type(int(t0)) &&
+                              tqllm::flashnext::cpu_miss_auto_type(int(t1)) &&
+                              tqllm::flashnext::cpu_miss_auto_type(int(t2));
         static const int cpu_miss = tqllm::flashnext::cpu_miss_threads(tqllm::flashnext::cpu_miss_env(),
                                                                        cp.run.exact, int(std::thread::hardware_concurrency()),
                                                                        cp.run.small_card && cp.run.parallel, tqllm::flashnext::kCpuMissPoolBuilt,
-                                                                       cache.host_tier() != nullptr, !cp.run.parallel && !cp.run.small_card);  // decode_rules.hpp
+                                                                       cache.host_tier() != nullptr, !cp.run.parallel && !cp.run.small_card,
+                                                                       cpu_fmt, cpu_auto);  // decode_rules.hpp
         static std::unique_ptr<CpuMissPool> cpu_pool = cpu_miss > 0 ? std::make_unique<CpuMissPool>(cpu_miss, h, c.expert_ff) : nullptr;
         const bool miss_driven = cpu_pool && !cp.run.small_card;  // decode_rules.hpp runs_on_cpu
         static int cpu_budget = tqllm::flashnext::kCpuMissBudget, calls_at_zero = 0;  // decode_rules.hpp next_cpu_budget
@@ -602,9 +611,6 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         static float * x_host = nullptr; static __nv_bfloat16 * cpu_out = nullptr;
         if (miss_driven && trunk && cpu_budget <= 0) { ++calls_at_zero; if ((cpu_budget = tqllm::flashnext::next_cpu_budget(0, false, calls_at_zero)) > 0) calls_at_zero = 0; }
         const int pool_rows = cp.run.small_card ? tqllm::flashnext::kCpuPoolRows : tqllm::flashnext::kCpuPoolMaxRows;
-        // trellis layers without a fast CPU decoder (FNT, TQT2, TQT3) keep their misses on the GPU; TQT (306) runs in CpuMissPool
-        auto cpu_ok = [](uint32_t t) { return !gguf_is_trellis(t) || t == GGML_TQT; };
-        const bool cpu_fmt = cpu_ok(cache.bank_mat(layer, 0).type) && cpu_ok(cache.bank_mat(layer, 1).type) && cpu_ok(cache.bank_mat(layer, 2).type);
         const bool use_cpu = cpu_pool && trunk && cpu_fmt && n <= pool_rows && (!miss_driven || cpu_budget > 0);
         if (use_cpu) {
             if (!x_host) { ck(cudaMallocHost(reinterpret_cast<void **>(&x_host), size_t(pool_rows) * h * 4));

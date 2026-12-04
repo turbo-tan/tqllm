@@ -56,7 +56,7 @@ inline constexpr Flag ALL[] = {
     {"TQLLM_TREE_CHAIN", Kind::Retired, "-", "removed", "TQLLM_DEBUG=tree_chain"},
     {"TQLLM_VRAM_MARGIN_MB", Kind::Retired, "-", "removed", "-fitt MiB (-fit on|off)"},
     {"TQFN_ARENA_MB", Kind::User, "-", "MB: Flash-Next scratch arena size instead of the measured rule (the high-water mark is printed at exit)", ""},
-    {"TQFN_CPU_MISS", Kind::User, "0", "N: compute up to N missed experts per layer call on the CPU instead of copying them to the GPU (default on small cards with supported expert formats: min(15, cores / 2 - 1); else off)", ""},
+    {"TQFN_CPU_MISS", Kind::User, "0", "N: compute up to N missed experts per layer call on the CPU instead of copying them to the GPU (default on small cards with non-trellis expert formats: min(15, cores / 2 - 1); GGML_TQT opt-in via explicit N > 0; else off)", ""},
     {"TQFN_DENSE_INT8", Kind::User, "0", "1 / 2: int8 activations for the dense prefill projections (per-32 / per-token scales); 0 = fp16 (exact path)", ""},
     {"TQFN_DRAFT_VOCAB", Kind::User, "-", "FILE: the MTP draft vocabulary (overrides the manifest's draft_vocab)", ""},
     {"TQFN_KV", Kind::User, "-", "KV format for Flash-Next attention (name from the KV format registry; default bf16)", ""},

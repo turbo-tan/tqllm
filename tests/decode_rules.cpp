@@ -674,18 +674,29 @@ int main() {
               "explicit TQFN_KV_HOST_KEEP env overrides default");
         check(cpu_miss_supports_type(21) && cpu_miss_supports_type(18) && cpu_miss_supports_type(20) && cpu_miss_supports_type(302) && cpu_miss_supports_type(306),
               "CpuMissPool supports standard GGUF quant types and GGML_TQT (306)");
+        check(cpu_miss_auto_type(21) && cpu_miss_auto_type(18) && !cpu_miss_auto_type(306) && !cpu_miss_auto_type(335),
+              "GGML_TQT (306) is opt-in (auto-enable only for non-trellis formats)");
         check(!cpu_miss_supports_type(307) && !cpu_miss_supports_type(308) && !cpu_miss_supports_type(330) && !cpu_miss_supports_type(334) && !cpu_miss_supports_type(341) && !cpu_miss_supports_type(-1),
               "CpuMissPool excludes TQT2/TQT3/FNT trellis types");
         check(cpu_miss_threads(8, false, 32, false, true, false, false, false) == 0,
               "unsupported trunk format: CPU miss pool stays off even with TQFN_CPU_MISS=8");
+        check(cpu_miss_threads(-1, false, 32, false, true, false, false, true, false) == 0,
+              "TQT (trunk_cpu_auto=false) with TQFN_CPU_MISS unset: pool stays off by default");
+        check(cpu_miss_threads(7, false, 32, false, true, false, false, true, false) == 7,
+              "TQT (trunk_cpu_auto=false) with explicit TQFN_CPU_MISS=7: pool runs with 7 threads");
         check(!cpu_pool_reads_packed(8, false, 32, false, false, false, false),
               "unsupported trunk format: no packed view for CPU pool");
+        check(!cpu_pool_reads_packed(-1, false, 32, false, false, false, true, false),
+              "TQT with TQFN_CPU_MISS unset: no packed view for CPU pool");
         const DraftPlan unsup = sequence_drafts(3, false, 8, 32, false, true, false, false);
         check(unsup.drafts == 5 && unsup.adaptive,
               "unsupported trunk format with TQFN_CPU_MISS=8: keeps adaptive 5 drafts (no unwarranted throttle to 3)");
-        const DraftPlan sup = sequence_drafts(3, false, 8, 32, false, true, false, true);
+        const DraftPlan tqt_auto = sequence_drafts(3, false, -1, 32, false, true, false, true, false);
+        check(tqt_auto.drafts == 5 && tqt_auto.adaptive,
+              "TQT with TQFN_CPU_MISS unset: keeps adaptive 5 drafts");
+        const DraftPlan sup = sequence_drafts(3, false, 8, 32, false, true, false, true, false);
         check(sup.drafts == 3 && !sup.adaptive,
-              "supported trunk format on small card with TQFN_CPU_MISS=8: keeps 3-draft 4-row pool cap");
+              "TQT on small card with explicit TQFN_CPU_MISS=8: keeps 3-draft 4-row pool cap");
     }
     {   // drafter pick: DFlash2 warm-up, MTP warm-up, then the faster one, with a probe of the other every kPickEvery steps
         DrafterPick p; std::vector<int> used;
