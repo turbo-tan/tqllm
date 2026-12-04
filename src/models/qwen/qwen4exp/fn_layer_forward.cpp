@@ -352,6 +352,10 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         if (predict) tqllm_cuda::logits_mask(nl->p, cp.rt.keep_mask + size_t(layer + 1) * c.experts, n, c.experts + 1, c.experts, nullptr);
     }
     std::unique_ptr<Device<int>> next_ids;
+    // every expert resident, no tail skip: the top-k runs inside the device map build below (moe_topk_dedup, one launch)
+    const bool topk_later = !predict && full_slots && !ep_on && c.experts <= 256 && n * c.topk <= 1024 &&
+                            !(trunk && tqllm::flashnext::moe_dump_wants(layer)) &&
+                            !(trunk && tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)) > 0);
     if (predict) {
         Device<float> nw(size_t(n) * c.topk), nsw(n); next_ids = std::make_unique<Device<int>>(Device<int>::View{}, route_ids.p + weights.count, nw.count);
         if (fused) tqllm_cuda::moe_topk2(logits.p, routed.p, weights.p, shared_weights.p, nl->p, next_ids->p, nw.p, nsw.p, c.experts, c.topk, n, 1.f, nullptr);
@@ -359,7 +363,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             tqllm_cuda::moe_topk(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, nullptr);
             tqllm_cuda::moe_topk(nl->p, next_ids->p, nw.p, nsw.p, c.experts, c.topk, n, 1.f, nullptr);
         }
-    } else tqllm_cuda::moe_topk(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, nullptr);
+    } else if (!topk_later) tqllm_cuda::moe_topk(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, nullptr);
     if (trunk && !capturing && tqllm::flashnext::moe_dump_wants(layer))  // TQLLM_DEBUG=moe_dump (fn_moe_dump.hpp)
         tqllm::flashnext::moe_dump_write(layer, n, h, c.topk, mixed.get(), routed.get(), weights.get(), shared_weights.get());
     auto end_capture = [&] {
@@ -525,7 +529,11 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         // output whether or not its bank holds every expert (the path follows the bank, the text must not)
         if (trunk) tqllm_cuda::moe_tail_skip(routed.p, weights.p, n, c.topk, tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)),
                                              tqllm::flashnext::kTailSkipRenorm, nullptr);
-        tqllm_cuda::moe_dedup_maps(routed.p, full_slots, A, c.topk, slots_p, dedup_gu ? gu : nullptr, dedup_dn ? dn : nullptr, A, nullptr);
+        if (!topk_later || !tqllm_cuda::moe_topk_dedup(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, full_slots, slots_p,
+                                                       dedup_gu ? gu : nullptr, dedup_dn ? dn : nullptr, A, nullptr)) {
+            if (topk_later) tqllm_cuda::moe_topk(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, nullptr);
+            tqllm_cuda::moe_dedup_maps(routed.p, full_slots, A, c.topk, slots_p, dedup_gu ? gu : nullptr, dedup_dn ? dn : nullptr, A, nullptr);
+        }
         Device<__nv_bfloat16> eg(size_t(A) * c.expert_ff), eu(eg.count), ed(size_t(A) * h);
         Device<__half> ax(eg.count);
         if (dedup_gu && mg.fmt == mu.fmt) mg.fmt->expert_matvec_dedup2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, gu, A, nullptr);
