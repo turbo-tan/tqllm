@@ -4,8 +4,19 @@
 
 namespace tqllm_cuda {
 
-static __device__ __forceinline__ float i8h_dot16(const int4 & wv, const uint4 & x0, const uint4 & x1) {
+static __device__ __forceinline__ void i8h_unpack16(const int4 & wv, float wf[16]) {
     const int32_t w[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int32_t v = w[i];
+        wf[4 * i + 0] = float(int8_t(v & 0xFF));
+        wf[4 * i + 1] = float(int8_t((v >> 8) & 0xFF));
+        wf[4 * i + 2] = float(int8_t((v >> 16) & 0xFF));
+        wf[4 * i + 3] = float(int8_t(v >> 24));
+    }
+}
+
+static __device__ __forceinline__ float i8h_dot16_f(const float wf[16], const uint4 & x0, const uint4 & x1) {
     const __half2 * hx0 = reinterpret_cast<const __half2 *>(&x0);
     const __half2 * hx1 = reinterpret_cast<const __half2 *>(&x1);
     float d0 = 0.f, d1 = 0.f;
@@ -14,11 +25,10 @@ static __device__ __forceinline__ float i8h_dot16(const int4 & wv, const uint4 &
         const __half2 h0 = i < 2 ? hx0[2 * i] : hx1[2 * (i - 2)];
         const __half2 h1 = i < 2 ? hx0[2 * i + 1] : hx1[2 * (i - 2) + 1];
         const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
-        const int32_t v = w[i];
-        d0 = fmaf(float(int8_t(v & 0xFF)), f0.x, d0);
-        d1 = fmaf(float(int8_t((v >> 8) & 0xFF)), f0.y, d1);
-        d0 = fmaf(float(int8_t((v >> 16) & 0xFF)), f1.x, d0);
-        d1 = fmaf(float(int8_t(v >> 24)), f1.y, d1);
+        d0 = fmaf(wf[4 * i + 0], f0.x, d0);
+        d1 = fmaf(wf[4 * i + 1], f0.y, d1);
+        d0 = fmaf(wf[4 * i + 2], f1.x, d0);
+        d1 = fmaf(wf[4 * i + 3], f1.y, d1);
     }
     return d0 + d1;
 }
@@ -37,12 +47,13 @@ __global__ void __launch_bounds__(128) i8h_matvec_fast_k(const int8_t * __restri
     const int g0 = ONE_ROW ? tid : lane;
     float acc[N] = {};
     for (int g = g0; g < ng; g += step) {
-        const int4 wv = __ldg(wr + g);
+        float wf[16];
+        i8h_unpack16(__ldg(wr + g), wf);
         const float s = __half2float(__ldg(sr + g));
 #pragma unroll
         for (int t = 0; t < N; ++t) {
             const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(t) * k + (g << 4));
-            acc[t] = fmaf(s, i8h_dot16(wv, __ldg(xp), __ldg(xp + 1)), acc[t]);
+            acc[t] = fmaf(s, i8h_dot16_f(wf, __ldg(xp), __ldg(xp + 1)), acc[t]);
         }
     }
     if constexpr (ONE_ROW) {
@@ -67,11 +78,160 @@ __global__ void __launch_bounds__(128) i8h_matvec_fast_k(const int8_t * __restri
     }
 }
 
+// Multi-row-per-warp exact FP32 wide matvec (ncols > 8, !ONE_ROW): each warp computes R rows x B columns
+// simultaneously, sharing each xh load and __half22float2 conversion across all R rows (R-fold fewer xh loads
+// and HADD2.F32 conversions, zero SMEM, zero __syncthreads()). blockIdx.x is the column tile and blockIdx.y is
+// the row block so tiles sharing weight rows hit L2. Bit-identical per (row, col) to i8h_matvec_fast_k.
+template <int R, int B>
+__global__ void __launch_bounds__(128) i8h_matvec_fast_mr_k(const int8_t * __restrict__ w8, const __half * __restrict__ sc,
+                                                               const __half * __restrict__ xh, float * __restrict__ y,
+                                                               int rows, int k, int ncols, int64_t ldy) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int r0 = (int(blockIdx.y) * 4 + warp) * R;
+    const int t0 = int(blockIdx.x) * B;
+    if (r0 >= rows || t0 >= ncols) return;
+    const int nt = min(B, ncols - t0);
+    const int ng = k >> 4;
+    const int4 * wr0 = reinterpret_cast<const int4 *>(w8 + int64_t(r0) * k);
+    const __half * sr0 = sc + int64_t(r0) * ng;
+    const int max_u = rows - 1 - r0;
+    float acc[R][B];
+#pragma unroll
+    for (int u = 0; u < R; ++u)
+#pragma unroll
+        for (int t = 0; t < B; ++t) acc[u][t] = 0.f;
+    for (int g = lane; g < ng; g += 32) {
+        float wf[R][16];
+        float s[R];
+#pragma unroll
+        for (int u = 0; u < R; ++u) {
+            const int64_t ro = int64_t(min(u, max_u)) * ng + g;
+            i8h_unpack16(__ldg(wr0 + ro), wf[u]);
+            s[u] = __half2float(__ldg(sr0 + ro));
+        }
+        const int off = g << 4;
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(min(t0 + t, ncols - 1)) * k + off);
+            const uint4 x0 = __ldg(xp), x1 = __ldg(xp + 1);
+            const __half2 * hx0 = reinterpret_cast<const __half2 *>(&x0);
+            const __half2 * hx1 = reinterpret_cast<const __half2 *>(&x1);
+            float d0[R], d1[R];
+#pragma unroll
+            for (int u = 0; u < R; ++u) { d0[u] = 0.f; d1[u] = 0.f; }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 f0 = __half22float2(i < 2 ? hx0[2 * i] : hx1[2 * (i - 2)]);
+                const float2 f1 = __half22float2(i < 2 ? hx0[2 * i + 1] : hx1[2 * (i - 2) + 1]);
+#pragma unroll
+                for (int u = 0; u < R; ++u) {
+                    d0[u] = fmaf(wf[u][4 * i + 0], f0.x, d0[u]);
+                    d1[u] = fmaf(wf[u][4 * i + 1], f0.y, d1[u]);
+                    d0[u] = fmaf(wf[u][4 * i + 2], f1.x, d0[u]);
+                    d1[u] = fmaf(wf[u][4 * i + 3], f1.y, d1[u]);
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < R; ++u) acc[u][t] = fmaf(s[u], d0[u] + d1[u], acc[u][t]);
+        }
+    }
+#pragma unroll
+    for (int u = 0; u < R; ++u) {
+        if (r0 + u < rows) {
+#pragma unroll
+            for (int t = 0; t < B; ++t) {
+                float v = acc[u][t];
+                for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+                if (!lane && t < nt) y[int64_t(t0 + t) * ldy + r0 + u] = v;
+            }
+        }
+    }
+}
+
+template <int B>
+__global__ void __launch_bounds__(128) i8h_matvec_fast_wide_1row_k(const int8_t * __restrict__ w8, const __half * __restrict__ sc,
+                                                                   const __half * __restrict__ xh, float * __restrict__ y,
+                                                                   int rows, int k, int ncols, int64_t ldy) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int r = int(blockIdx.y);
+    const int t0 = int(blockIdx.x) * B;
+    if (r >= rows || t0 >= ncols) return;
+    const int nt = min(B, ncols - t0);
+    const int ng = k >> 4;
+    const int4 * wr = reinterpret_cast<const int4 *>(w8 + int64_t(r) * k);
+    const __half * sr = sc + int64_t(r) * ng;
+    float acc[B] = {};
+    for (int g = tid; g < ng; g += 128) {
+        float wf[16];
+        i8h_unpack16(__ldg(wr + g), wf);
+        const float s = __half2float(__ldg(sr + g));
+        const int off = g << 4;
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(min(t0 + t, ncols - 1)) * k + off);
+            acc[t] = fmaf(s, i8h_dot16_f(wf, __ldg(xp), __ldg(xp + 1)), acc[t]);
+        }
+    }
+    __shared__ float red[4][B];
+#pragma unroll
+    for (int t = 0; t < B; ++t) {
+        float v = acc[t];
+        for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+        if (!lane) red[warp][t] = v;
+    }
+    __syncthreads();
+    if (tid < nt) {
+        y[int64_t(t0 + tid) * ldy + r] = red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
+    }
+}
+
 static void launch_i8h_fast(const int8_t * w8, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols,
                             cudaStream_t s, int ldy) {
     if (k % 64) throw std::invalid_argument("i8h_matvec_fast: k must be a multiple of 64");
+    if (ncols < 1) throw std::invalid_argument("i8h_matvec_fast: ncols must be >= 1");
     const int64_t ld = ldy ? ldy : rows;
     const bool one_row = (rows < 1024 && k >= 4096) || rows < 256;
+    if (!one_row && rows >= 512 && ncols >= 3) {
+        constexpr int R = 4;
+        const int grid_r = (rows + 4 * R - 1) / (4 * R);
+        if (grid_r <= 65535) {
+            if (ncols > 8) {
+                constexpr int B = 8;
+                const unsigned tiles = unsigned((ncols + B - 1) / B);
+                i8h_matvec_fast_mr_k<R, B><<<dim3(tiles, unsigned(grid_r)), 128, 0, s>>>(w8, sc, xh, y, rows, k, ncols, ld);
+                return;
+            }
+            auto launch_mr = [&](auto tag) {
+                constexpr int B = decltype(tag)::value;
+                i8h_matvec_fast_mr_k<R, B><<<dim3(1u, unsigned(grid_r)), 128, 0, s>>>(w8, sc, xh, y, rows, k, ncols, ld);
+            };
+            switch (ncols) {
+                case 3: launch_mr(std::integral_constant<int, 3>{}); return;
+                case 4: launch_mr(std::integral_constant<int, 4>{}); return;
+                case 5: launch_mr(std::integral_constant<int, 5>{}); return;
+                case 6: launch_mr(std::integral_constant<int, 6>{}); return;
+                case 7: launch_mr(std::integral_constant<int, 7>{}); return;
+                case 8: launch_mr(std::integral_constant<int, 8>{}); return;
+            }
+        }
+    }
+    if (ncols > 8) {
+        if (one_row && rows <= 65535) {
+            constexpr int B = 8;
+            const unsigned tiles = unsigned((ncols + B - 1) / B);
+            i8h_matvec_fast_wide_1row_k<B><<<dim3(tiles, unsigned(rows)), 128, 0, s>>>(w8, sc, xh, y, rows, k, ncols, ld);
+            return;
+        }
+        if (!one_row) {
+            constexpr int R = 4, B = 8;
+            const int grid_r = (rows + 4 * R - 1) / (4 * R);
+            if (grid_r <= 65535) {
+                const unsigned tiles = unsigned((ncols + B - 1) / B);
+                i8h_matvec_fast_mr_k<R, B><<<dim3(tiles, unsigned(grid_r)), 128, 0, s>>>(w8, sc, xh, y, rows, k, ncols, ld);
+                return;
+            }
+        }
+    }
     const int grid = one_row ? rows : (rows + 3) / 4;
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = std::min(8, ncols - c0);
@@ -102,7 +262,6 @@ void i8h_matvec_fast_ld(const int8_t * w8, const __half * sc, const __half * xh,
 
 void i8h_matvec_fast(const int8_t * w8, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols,
                      cudaStream_t s) {
-    if (ncols < 1 || ncols > 8) throw std::invalid_argument("i8h_matvec_fast: 1..8 columns");
     launch_i8h_fast(w8, sc, xh, y, rows, k, ncols, s, 0);
 }
 
@@ -124,16 +283,17 @@ __global__ void __launch_bounds__(ONE_ROW ? 64 : 128) i8h_gate_up_swiglu_k(
     const int g0 = ONE_ROW ? tid : lane;
     float ag[N] = {}, au[N] = {};
     for (int g = g0; g < ng; g += step) {
-        const int4 wvg = __ldg(wrg + g);
+        float wfg[16], wfu[16];
+        i8h_unpack16(__ldg(wrg + g), wfg);
         const float scg = __half2float(__ldg(srg + g));
-        const int4 wvu = __ldg(wru + g);
+        i8h_unpack16(__ldg(wru + g), wfu);
         const float scu = __half2float(__ldg(sru + g));
 #pragma unroll
         for (int t = 0; t < N; ++t) {
             const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(t) * k + (g << 4));
             const uint4 x0 = __ldg(xp), x1 = __ldg(xp + 1);
-            ag[t] = fmaf(scg, i8h_dot16(wvg, x0, x1), ag[t]);
-            au[t] = fmaf(scu, i8h_dot16(wvu, x0, x1), au[t]);
+            ag[t] = fmaf(scg, i8h_dot16_f(wfg, x0, x1), ag[t]);
+            au[t] = fmaf(scu, i8h_dot16_f(wfu, x0, x1), au[t]);
         }
     }
     if constexpr (ONE_ROW) {
@@ -173,10 +333,112 @@ __global__ void __launch_bounds__(ONE_ROW ? 64 : 128) i8h_gate_up_swiglu_k(
     }
 }
 
+template <int R, int N>
+__global__ void __launch_bounds__(128) i8h_gate_up_swiglu_mr_k(
+    const int8_t * __restrict__ wg, const __half * __restrict__ sg,
+    const int8_t * __restrict__ wu, const __half * __restrict__ su,
+    const __half * __restrict__ xh, float * __restrict__ y, __half * __restrict__ yh,
+    int rows, int k) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int r0 = (int(blockIdx.x) * 4 + warp) * R;
+    if (r0 >= rows) return;
+    const int ng = k >> 4;
+    const int4 * wrg0 = reinterpret_cast<const int4 *>(wg + int64_t(r0) * k);
+    const int4 * wru0 = reinterpret_cast<const int4 *>(wu + int64_t(r0) * k);
+    const __half * srg0 = sg + int64_t(r0) * ng;
+    const __half * sru0 = su + int64_t(r0) * ng;
+    const int max_u = rows - 1 - r0;
+    float ag[R][N], au[R][N];
+#pragma unroll
+    for (int u = 0; u < R; ++u)
+#pragma unroll
+        for (int t = 0; t < N; ++t) { ag[u][t] = 0.f; au[u][t] = 0.f; }
+    for (int g = lane; g < ng; g += 32) {
+        float wfg[R][16], wfu[R][16];
+        float scg[R], scu[R];
+#pragma unroll
+        for (int u = 0; u < R; ++u) {
+            const int64_t ro = int64_t(min(u, max_u)) * ng + g;
+            i8h_unpack16(__ldg(wrg0 + ro), wfg[u]);
+            scg[u] = __half2float(__ldg(srg0 + ro));
+            i8h_unpack16(__ldg(wru0 + ro), wfu[u]);
+            scu[u] = __half2float(__ldg(sru0 + ro));
+        }
+        const int off = g << 4;
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(t) * k + off);
+            const uint4 x0 = __ldg(xp), x1 = __ldg(xp + 1);
+            const __half2 * hx0 = reinterpret_cast<const __half2 *>(&x0);
+            const __half2 * hx1 = reinterpret_cast<const __half2 *>(&x1);
+            float dg0[R], dg1[R], du0[R], du1[R];
+#pragma unroll
+            for (int u = 0; u < R; ++u) { dg0[u] = 0.f; dg1[u] = 0.f; du0[u] = 0.f; du1[u] = 0.f; }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 f0 = __half22float2(i < 2 ? hx0[2 * i] : hx1[2 * (i - 2)]);
+                const float2 f1 = __half22float2(i < 2 ? hx0[2 * i + 1] : hx1[2 * (i - 2) + 1]);
+#pragma unroll
+                for (int u = 0; u < R; ++u) {
+                    dg0[u] = fmaf(wfg[u][4 * i + 0], f0.x, dg0[u]);
+                    dg1[u] = fmaf(wfg[u][4 * i + 1], f0.y, dg1[u]);
+                    dg0[u] = fmaf(wfg[u][4 * i + 2], f1.x, dg0[u]);
+                    dg1[u] = fmaf(wfg[u][4 * i + 3], f1.y, dg1[u]);
+                    du0[u] = fmaf(wfu[u][4 * i + 0], f0.x, du0[u]);
+                    du1[u] = fmaf(wfu[u][4 * i + 1], f0.y, du1[u]);
+                    du0[u] = fmaf(wfu[u][4 * i + 2], f1.x, du0[u]);
+                    du1[u] = fmaf(wfu[u][4 * i + 3], f1.y, du1[u]);
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < R; ++u) {
+                ag[u][t] = fmaf(scg[u], dg0[u] + dg1[u], ag[u][t]);
+                au[u][t] = fmaf(scu[u], du0[u] + du1[u], au[u][t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int u = 0; u < R; ++u) {
+        if (r0 + u < rows) {
+#pragma unroll
+            for (int t = 0; t < N; ++t) {
+                float vg = ag[u][t], vu = au[u][t];
+                for (int d = 16; d; d >>= 1) {
+                    vg += __shfl_xor_sync(0xffffffffu, vg, d);
+                    vu += __shfl_xor_sync(0xffffffffu, vu, d);
+                }
+                if (!lane) {
+                    const float v = (vg / (1.f + expf(-vg))) * vu;
+                    const int64_t idx = int64_t(t) * rows + r0 + u;
+                    y[idx] = v;
+                    if (yh) yh[idx] = __float2half(v);
+                }
+            }
+        }
+    }
+}
+
 void i8h_gate_up_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu, const __half * su, const __half * xh,
                         float * y, __half * yh, int rows, int k, int ncols, cudaStream_t s) {
     if (k % 64) throw std::invalid_argument("i8h_gate_up_swiglu: k must be a multiple of 64");
     const bool one_row = rows < 1024;
+    if (!one_row && ncols >= 3) {
+        constexpr int R = 2;
+        const int grid_r = (rows + 4 * R - 1) / (4 * R);
+        auto launch_mr = [&](auto tag) {
+            constexpr int N = decltype(tag)::value;
+            i8h_gate_up_swiglu_mr_k<R, N><<<grid_r, 128, 0, s>>>(wg, sg, wu, su, xh, y, yh, rows, k);
+        };
+        switch (ncols) {
+            case 3: launch_mr(std::integral_constant<int, 3>{}); return;
+            case 4: launch_mr(std::integral_constant<int, 4>{}); return;
+            case 5: launch_mr(std::integral_constant<int, 5>{}); return;
+            case 6: launch_mr(std::integral_constant<int, 6>{}); return;
+            case 7: launch_mr(std::integral_constant<int, 7>{}); return;
+            case 8: launch_mr(std::integral_constant<int, 8>{}); return;
+            default: throw std::invalid_argument("i8h_gate_up_swiglu: 1..8 columns");
+        }
+    }
     const int grid = one_row ? rows : (rows + 3) / 4;
     auto launch = [&](auto tag) {
         constexpr int N = decltype(tag)::value;
@@ -208,12 +470,13 @@ __global__ void __launch_bounds__(128) i8h_matvec_fast_split_k(
     const __half * sr = sc + int64_t(r) * ng;
     float acc[N] = {};
     for (int g = tid; g < ng; g += 128) {
-        const int4 wv = __ldg(wr + g);
+        float wf[16];
+        i8h_unpack16(__ldg(wr + g), wf);
         const float s = __half2float(__ldg(sr + g));
 #pragma unroll
         for (int t = 0; t < N; ++t) {
             const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(t) * k + (g << 4));
-            acc[t] = fmaf(s, i8h_dot16(wv, __ldg(xp), __ldg(xp + 1)), acc[t]);
+            acc[t] = fmaf(s, i8h_dot16_f(wf, __ldg(xp), __ldg(xp + 1)), acc[t]);
         }
     }
     __shared__ float red[4][N];
@@ -270,12 +533,13 @@ __global__ void __launch_bounds__(128) i8h_matvec_fast_pair_k(
     const int g0 = ONE_ROW ? tid : lane;
     float acc[N] = {};
     for (int g = g0; g < ng; g += step) {
-        const int4 wv = __ldg(wr + g);
+        float wf[16];
+        i8h_unpack16(__ldg(wr + g), wf);
         const float s = __half2float(__ldg(sr + g));
 #pragma unroll
         for (int t = 0; t < N; ++t) {
             const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(t) * k + (g << 4));
-            acc[t] = fmaf(s, i8h_dot16(wv, __ldg(xp), __ldg(xp + 1)), acc[t]);
+            acc[t] = fmaf(s, i8h_dot16_f(wf, __ldg(xp), __ldg(xp + 1)), acc[t]);
         }
     }
     if constexpr (ONE_ROW) {
@@ -298,10 +562,95 @@ __global__ void __launch_bounds__(128) i8h_matvec_fast_pair_k(
     }
 }
 
+template <int R, int N>
+__global__ void __launch_bounds__(128) i8h_matvec_fast_pair_mr_k(
+    const int8_t * __restrict__ wa, const __half * __restrict__ sa,
+    const int8_t * __restrict__ wb, const __half * __restrict__ sb,
+    const __half * __restrict__ xh, float * __restrict__ ya, float * __restrict__ yb, int rows, int k) {
+    const int8_t * w8 = blockIdx.y ? wb : wa;
+    const __half * sc = blockIdx.y ? sb : sa;
+    float * y = blockIdx.y ? yb : ya;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int r0 = (int(blockIdx.x) * 4 + warp) * R;
+    if (r0 >= rows) return;
+    const int ng = k >> 4;
+    const int4 * wr0 = reinterpret_cast<const int4 *>(w8 + int64_t(r0) * k);
+    const __half * sr0 = sc + int64_t(r0) * ng;
+    const int max_u = rows - 1 - r0;
+    float acc[R][N];
+#pragma unroll
+    for (int u = 0; u < R; ++u)
+#pragma unroll
+        for (int t = 0; t < N; ++t) acc[u][t] = 0.f;
+    for (int g = lane; g < ng; g += 32) {
+        float wf[R][16];
+        float s[R];
+#pragma unroll
+        for (int u = 0; u < R; ++u) {
+            const int64_t ro = int64_t(min(u, max_u)) * ng + g;
+            i8h_unpack16(__ldg(wr0 + ro), wf[u]);
+            s[u] = __half2float(__ldg(sr0 + ro));
+        }
+        const int off = g << 4;
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(t) * k + off);
+            const uint4 x0 = __ldg(xp), x1 = __ldg(xp + 1);
+            const __half2 * hx0 = reinterpret_cast<const __half2 *>(&x0);
+            const __half2 * hx1 = reinterpret_cast<const __half2 *>(&x1);
+            float d0[R], d1[R];
+#pragma unroll
+            for (int u = 0; u < R; ++u) { d0[u] = 0.f; d1[u] = 0.f; }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 f0 = __half22float2(i < 2 ? hx0[2 * i] : hx1[2 * (i - 2)]);
+                const float2 f1 = __half22float2(i < 2 ? hx0[2 * i + 1] : hx1[2 * (i - 2) + 1]);
+#pragma unroll
+                for (int u = 0; u < R; ++u) {
+                    d0[u] = fmaf(wf[u][4 * i + 0], f0.x, d0[u]);
+                    d1[u] = fmaf(wf[u][4 * i + 1], f0.y, d1[u]);
+                    d0[u] = fmaf(wf[u][4 * i + 2], f1.x, d0[u]);
+                    d1[u] = fmaf(wf[u][4 * i + 3], f1.y, d1[u]);
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < R; ++u) acc[u][t] = fmaf(s[u], d0[u] + d1[u], acc[u][t]);
+        }
+    }
+#pragma unroll
+    for (int u = 0; u < R; ++u) {
+        if (r0 + u < rows) {
+#pragma unroll
+            for (int t = 0; t < N; ++t) {
+                float v = acc[u][t];
+                for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+                if (!lane) y[int64_t(t) * rows + r0 + u] = v;
+            }
+        }
+    }
+}
+
 void i8h_matvec_fast_pair(const int8_t * wa, const __half * sa, const int8_t * wb, const __half * sb,
                           const __half * xh, float * ya, float * yb, int rows, int k, int ncols, cudaStream_t s) {
     if (k % 64) throw std::invalid_argument("i8h_matvec_fast_pair: k must be a multiple of 64");
     const bool one_row = rows < 256;
+    if (!one_row && rows >= 512 && ncols >= 3) {
+        constexpr int R = 4;
+        const dim3 grid(unsigned((rows + 4 * R - 1) / (4 * R)), 2u);
+        auto launch_mr = [&](auto tag) {
+            constexpr int N = decltype(tag)::value;
+            i8h_matvec_fast_pair_mr_k<R, N><<<grid, 128, 0, s>>>(wa, sa, wb, sb, xh, ya, yb, rows, k);
+        };
+        switch (ncols) {
+            case 3: launch_mr(std::integral_constant<int, 3>{}); return;
+            case 4: launch_mr(std::integral_constant<int, 4>{}); return;
+            case 5: launch_mr(std::integral_constant<int, 5>{}); return;
+            case 6: launch_mr(std::integral_constant<int, 6>{}); return;
+            case 7: launch_mr(std::integral_constant<int, 7>{}); return;
+            case 8: launch_mr(std::integral_constant<int, 8>{}); return;
+            default: throw std::invalid_argument("i8h_matvec_fast_pair: 1..8 columns");
+        }
+    }
     const dim3 grid(unsigned(one_row ? rows : (rows + 3) / 4), 2u);
     auto launch = [&](auto tag) {
         constexpr int N = decltype(tag)::value;
