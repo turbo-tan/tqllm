@@ -1,5 +1,6 @@
 // W4S weight format kernels (see src/formats/weight/q4.cpp).
 #include "common.cuh"
+#include "device_caps.hpp"
 #include "qwen2_kernels.cuh"
 #include "qwen35_kernels.cuh"
 #include "quant_kernels.cuh"
@@ -111,6 +112,7 @@ __global__ void w4s_dequant_h_k(const uint8_t * w4, const __half * sc, __half * 
 template <class OUT>
 static void w4s_launch(const uint8_t * w4, const __half * sc, const __half * xh, OUT * y, int rows, int k, int ncols,
                        cudaStream_t s) {
+    tqllm::require_mma("w4s_launch");
     if (k % 128) throw std::invalid_argument("w4s_matvec: k must be a multiple of 128");
     constexpr int MT = 2;
     const int grid = (rows + 16 * MT - 1) / (16 * MT);

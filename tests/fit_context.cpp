@@ -1,4 +1,5 @@
 #include "fit_context.hpp"
+#include "tqllm/options.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <memory>
@@ -146,6 +147,74 @@ int main() {
         const auto cap = tqllm::moe_auto_place(q5, 0, 40000, -1);
         expect("cache capped at 1536 MiB", cap.cache_mb == 1536 && cap.host_mb == 41536);
         expect("no host experts: an explicit cache is dropped", tqllm::moe_auto_place(q5, 0, 0, 800).cache_mb == 0);
+        // the defaults (no option given) are auto: Qwen3.6-35B-A3B UD-Q4_K_XL (22.4 GB) on a 16 GB V100 (16.60 GB free) loads with
+        // host experts, a model that fits keeps every expert on the device
+        const tqllm::EngineOptions d;
+        const auto a3b = tqllm::moe_auto_place(22400000000ull, size_t(16.60e9), d.moe_host_mb, d.moe_cache_mb);
+        expect("defaults: a MoE file larger than the device gets host experts", d.moe_host_mb == -1 && a3b.host_mb > 7000 && a3b.cache_mb > 0);
+        expect("defaults: a MoE file that fits stays on the device", tqllm::moe_auto_place(9ull << 30, size_t(16.60e9), d.moe_host_mb, d.moe_cache_mb).host_mb == 0);
+        // Qwen3.6-35B-A3B UD-Q4_K_M at a 10 GB budget (10.20 GB free), 40 MoE layers: with every host expert on the CPU
+        // threads the cache holds only a long prompt's two layer stages (~2 x 420 MiB), and the rest stays with the VRAM
+        // experts: all-CPU needs less VRAM for the cache, not the full 1536 MiB (fcfd987a: moe_cpu_share:1.0 did not load)
+        const uint64_t q36 = 22663387424ull;
+        const auto pcie = tqllm::moe_auto_place(q36, size_t(10.20e9), -1, -1);
+        const auto cpu = tqllm::moe_auto_place(q36, size_t(10.20e9), -1, -1, size_t(2) << 30, 40);
+        expect("35B 10 GB, PCIe set: the 1536 MiB cache", pcie.cache_mb == 1536);
+        expect("35B 10 GB, CPU set: two layer stages of cache", cpu.cache_mb > 2 * 340 && cpu.cache_mb < 2 * 460);
+        expect("35B 10 GB, CPU set: the cache's spare MiB stay VRAM experts", pcie.host_mb - cpu.host_mb >= 600 &&
+               pcie.host_mb - pcie.cache_mb == cpu.host_mb - cpu.cache_mb);
+        // adaptive residency (one slot): the cache is the resident pool, 9/10 of the VRAM left for the trunk's routed experts
+        // (18,560 MiB in the file); the device holds the same MiB of experts as without it
+        const auto res = tqllm::moe_auto_place(q36, size_t(10.20e9), -1, -1, size_t(2) << 30, 40, 18560);
+        const long vram_experts = 18560 - (res.host_mb - res.cache_mb);
+        expect("35B 10 GB, resident pool: 9/10 of the VRAM experts", res.cache_mb == vram_experts * 9 / 10 && res.cache_mb > 2 * 460);
+        expect("35B 10 GB, resident pool: same device MiB as the static CPU set", res.host_mb - res.cache_mb == cpu.host_mb - cpu.cache_mb);
+        expect("35B 10 GB, resident pool: floor = half the auto pool", res.floor_mb == res.cache_mb / 2);
+        expect("no pool: no floor", cpu.floor_mb == 0 && pcie.floor_mb == 0 &&
+               tqllm::moe_auto_place(q36, size_t(10.20e9), -1, 3553, size_t(2) << 30, 40, 18560).floor_mb == 0);
+        // The pool gives VRAM before KV goes to host (daeb17db at 10 GB, 51200 context, -fitt 320, logs/res188): the
+        // measuring load left 2.09 GB, its placement (all KV + LM head back) ran out of memory, and the ladder moved the last
+        // 25600 positions to host memory (0.5 GB) with a 3553 MiB pool: doc48k decode 23 tok/s.
+        const size_t tok = 20992, marg = size_t(0.39 * GB);  // KV bytes per position (10 attention layers), margin
+        const long pool = 3553, floor = pool / 2;
+        // old ladder (no pool rule): after the planned miss, KV to host (fit_host_next's bisect) and the pool kept
+        expect("reference: the old ladder moves KV to host after the planned miss",
+               tqllm::fit_host_next(51200, 0, false, 0, marg, tok, true, 51200, 0, 0) == 25600);
+        expect("planned miss (out of memory): the pool gives a step first", tqllm::fit_pool_give(pool, floor, false, 0, marg) == tqllm::kFitPoolStepMb);
+        expect("measured shortfall: the pool gives it + slack",
+               tqllm::fit_pool_give(pool, floor, true, size_t(0.19 * GB), marg) == long((size_t(0.20 * GB) + MB - 1) / MB) + tqllm::kFitPoolSlackMb);
+        expect("pool at its floor: the ladder goes on", tqllm::fit_pool_give(floor, floor, false, 0, marg) == 0);
+        expect("no pool (explicit --moe-cache-mb): never", tqllm::fit_pool_give(pool, 0, false, 0, marg) == 0);
+        expect("the pool never goes below its floor", tqllm::fit_pool_give(floor + 100, floor, false, 0, marg) == 100);
+        // the static arm's measuring load (1.07 GB free) kept 20480 positions on host: with a pool they come back
+        const auto p20 = tqllm::fit_pool_for_kv(pool, floor, 20480, tok);
+        expect("measuring plan: 20480 host positions come back on 474 MiB of pool",
+               p20.kv_host == 0 && p20.cache_mb == pool - long((20480ull * tok + MB - 1) / MB) - tqllm::kFitPoolSlackMb);
+        const auto pf = tqllm::fit_pool_for_kv(pool, pool - 200, 51200, tok);
+        expect("measuring plan: only what the pool above its floor holds comes back (whole 1024 blocks)",
+               pf.cache_mb == pool - 200 && pf.kv_host == 51200 - uint32_t((136ull * MB / tok) / 1024 * 1024) && pf.kv_host < 51200);
+        expect("measuring plan: nothing on host, nothing given", tqllm::fit_pool_for_kv(pool, floor, 0, tok).cache_mb == pool);
+        expect("measuring plan: no pool, KV goes to host", tqllm::fit_pool_for_kv(pool, 0, 20480, tok).kv_host == 20480);
+        // 007c1346 at 10 GB (polystrata35f res arm): the measuring load (pool 3218 MiB, all KV / int8 head / embeddings on host)
+        // left 2.28 GB; fit_place brought every KV position and the int8 head (545 MiB) back and 0.51 GB stayed free
+        // (0.12 above the margin). With the pool: KV back, the head and embeddings stay on host, the rest is pool.
+        {
+            const size_t fr = size_t(2.28 * GB), head = 545 * MB, emb = 0;
+            const auto old = tqllm::fit_place(51200, fr, marg, 0, tok, head, emb, false, false);
+            expect("reference: fit_place brings the int8 head back (007c1346)", old.kv_host == 0 && !old.head_host);
+            const auto pp = tqllm::fit_pool_plan(3218, 1609, 51200, fr, marg, 0, tok, old.kv_host);
+            const long want = long((fr - marg - 51200ull * tok) >> 20) - tqllm::kFitPoolSlackMb;
+            std::printf("  pool plan at 10 GB: 3218 -> %ld MiB (+%ld, the head's 545 MiB and the unused spare)\n", pp.cache_mb, pp.cache_mb - 3218);
+            expect("pool plan: every KV position on the GPU", pp.kv_host == 0);
+            expect("pool plan: the spare above margin + KV + slack grows the pool", pp.cache_mb == 3218 + want && want > 545);
+            expect("pool plan: no pool -> fit_place's KV placement, pool unchanged",
+                   tqllm::fit_pool_plan(3218, 0, 51200, fr, marg, 0, tok, 0).cache_mb == 3218);
+            const auto ps = tqllm::fit_pool_plan(pool, floor, 51200, size_t(1.07 * GB), marg, 0, tok, 20480);
+            expect("pool plan: KV short -> the pool gives for it (fit_pool_for_kv)",
+                   ps.kv_host == p20.kv_host && ps.cache_mb == p20.cache_mb);
+            expect("pool plan: no room above the margin -> unchanged",
+                   tqllm::fit_pool_plan(pool, floor, 51200, marg + 51200ull * tok, marg, 0, tok, 0).cache_mb == pool);
+        }
     }
     {   // Qwopus Q4_K_M, 3090, 131072, no drafter (11-02): the load with all KV on host left 5.60 GB, the estimate from it put
         // every position back on the GPU, that load ran out of memory and the fit halved the context twice (32768).

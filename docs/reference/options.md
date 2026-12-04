@@ -45,7 +45,7 @@ Long forms of short options: `-ctk` / `--cache-type-k`, `-ctv` / `--cache-type-v
 | `-fitl on\|off` | on | on: the fit may pick KV codec / context / prefill buffers and announces them; off: refuse to start instead |
 | `-ub N` | engine default | prefill micro-batch rows |
 | `-ncmoe N` | 0 | keep the MoE experts of the first N layers in host memory |
-| `--moe-host-mb M\|auto` `--moe-profile FILE` | off | keep the least-routed MoE experts (by FILE's routing counts) in host memory, M MiB of them |
+| `--moe-host-mb M\|auto` `--moe-profile FILE` | auto | keep the least-routed MoE experts (by FILE's routing counts) in host memory, M MiB of them; auto: what the file needs beyond the free device memory (none when the model fits), 0: off |
 | `--moe-cache-mb C\|auto` | auto | VRAM cache of recently used host experts |
 | `--hot-map FILE` | none | MiniMax: routing counts; the busiest experts are preloaded, the rest stay on disk |
 | `--plugin PATH` | none | load a weight-format plugin (repeatable, CUDA builds): new GGUF types or kernel patches; each must pass the format contract at load ([plugins](../guides/plugins.md)) |
@@ -145,8 +145,8 @@ positions to host memory, and time to first token at 128K rises from 134 s to 16
 ### Runtime LoRA adapters
 
 llama.cpp names and request field. Qwen3.5 / Qwen3.8 dense GGUF models (the verify path: any registered weight format,
-plain or rotated basis). Adapted matrices so far: `attn_output`, `ssm_out`, `ffn_down` (abliteration adapters, e.g. Heretic's
-o_proj / out_proj / down_proj exports); convert a PEFT adapter with llama.cpp's `convert_lora_to_gguf.py --outtype f32`.
+plain or rotated basis; adapted matrices below), e.g. abliteration adapters (Heretic's o_proj / out_proj / down_proj
+exports); convert a PEFT adapter with llama.cpp's `convert_lora_to_gguf.py --outtype f32`.
 
 | Option | Default | What it does |
 |---|---|---|
@@ -160,6 +160,32 @@ adapters it does not list run at 0). `GET /lora-adapters` lists the adapters and
 `POST /lora-adapters` with `[{"id": 0, "scale": 0.5}]` changes the defaults for requests without the field. Each slot
 (`--np`) runs its own request's scales; a slot's kept prompt state is reused only by a request with the same scales.
 Changing a scale needs no graph recapture (the kernels read it from device memory); scale 0 skips the adapter kernels.
+Adapted matrices: `attn_q` / `attn_k` / `attn_v` / `attn_output`, the linear-attention inputs `attn_qkv` / `attn_gate` /
+`ssm_beta` / `ssm_alpha` (when the load stacks all four in one matrix) and `ssm_out`, `ffn_gate` / `ffn_up` / `ffn_down`;
+ranks up to 512.
+
+### tqSense: one GGUF, several modes
+
+A tqSense GGUF (`tools/convert/tqsense/tqsense_build.py`; format in `tqsense_format.py`) holds one Qwen3.5 base and named
+modes: low-rank add-ons of its matrices plus the mode's own small tensors. `tqserve --model FILE.gguf` serves every mode
+from one copy of the base:
+
+- a **causal** mode (e.g. `decide`) is a runtime LoRA adapter (ids 0, 1, ... in file order, before any `--lora`; listed by
+  `GET /lora-adapters` as `tqsense:NAME`); a request runs it with `"mode": "decide"` on `/v1/chat/completions` or
+  `/v1/completions`, the base with `"mode": "base"` or no mode (`"mode"` and `"lora"` are exclusive). The mode's own GDN
+  output norms follow its scale per slot, so `--np N` runs requests of different modes in one batch; a slot's kept prompt
+  state is reused only by a request of the same mode.
+- an **embedding** mode (e.g. `embed`, a pplx-embed-v2-context model) serves `POST /v1/embeddings` (`"mode"` names it when
+  the file has several) beside chat: the contextual pooling and projection as for a pplx GGUF, the add-ons applied to the
+  activations, and the base matrices read in place from the chat engine (no second copy). The forward runs on the engine
+  thread between chat steps. The memory fit keeps the mode's add-ons and one pass of activations free on top of `-fitt`.
+
+`tqsense_merge.py FILE base|MODE OUT` writes the base alone, or a causal mode merged into plain BF16 matrices (test references).
+
+**Logprobs** (any quantized qwen35 GGUF without a drafter or `--mtp`): `"logprobs": true` with `"top_logprobs": k` (chat) or
+`"logprobs": k` (completions), k <= 20, returns the first generated token's natural-log probabilities over the full
+vocabulary, OpenAI-shaped; `"logprob_token_ids": [ids]` adds those tokens' logprobs (`tqllm_token_logprobs`, an option-code
+readout). Only the first generated token carries logprobs (a `max_tokens: 1` scoring call); not with `"stream"`.
 
 ### KV cache and long context (TqCache)
 

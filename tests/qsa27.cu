@@ -3,6 +3,7 @@
 // - a row of a verify block equals its one-token step bit for bit (token key, selection, attention output), for sparse
 //   blocks and for a block that crosses `from`;
 // - with every block below the split point picked, the sparse rows equal dense two-part attention within BF16 rounding.
+#include "attn_route.hpp"
 #include "qwen2_kernels.cuh"
 #include "qwen35_qsa.cuh"
 #include "qwen35_kernels.cuh"
@@ -236,6 +237,10 @@ static void test_codecs(std::mt19937 & rng) {
     auto * par = upload(chain); auto * dep = upload(depth);
     qsa27_pool_blocks(tok, nw, blocks, 0, cap / 4, 1e7f, 1e-6f, nullptr);
     for (const auto & c : cases) {
+        if (tqllm_dev::attn_volta() && (c.k != KvCodec::Tq3 || c.v != KvCodec::Tq3)) {  // below sm_80: tq3 K + V only
+            std::printf("codec %s: skipped (no Volta kernel for this KV format)\n", c.name);
+            continue;
+        }
         auto * kc = dev<uint8_t>(size_t(cap) * kvh * c.krow); auto * vc = dev<uint8_t>(size_t(cap) * kvh * c.vrow);
         const int ts = 2 * kvh * D;
         for (int p = 0; p < cap; p += 16) {
@@ -484,7 +489,8 @@ int main() {
     test_row_equals_step(f);
     test_pick_all(f);
     test_codecs(rng);
-    test_t4kv(rng);
+    if (tqllm_dev::attn_volta()) std::puts("t4kv: skipped (no Volta kernel for this KV format)");  // turbo KV needs sm_80
+    else test_t4kv(rng);
     test_stage_selected();
     check(cudaDeviceSynchronize());
     std::puts(failures ? "qsa27 FAIL" : "qsa27 PASS");

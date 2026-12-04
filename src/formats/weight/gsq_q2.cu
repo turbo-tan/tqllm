@@ -3,6 +3,7 @@
 #include "gsq_q2.cuh"
 #include "quant_kernels.cuh"
 #include "common.cuh"
+#include "device_caps.hpp"
 #include <climits>
 #include <cstdlib>
 #include <stdexcept>
@@ -407,6 +408,7 @@ void gsq_q2_expert_matvec(const void * w, const __half * x, __nv_bfloat16 * y, i
 }
 void gsq_q2_expert_grouped(const void * w, const __half * x, __nv_bfloat16 * y, int r, int k, const int * counts, const int * groups,
                            int capacity, int experts, int topk, bool per_expert, cudaStream_t s) {
+    tqllm::require_mma("gsq_q2_expert_grouped");  // the q2_gemm_grouped MMA tiles; the matvec / dedup paths run on Volta
     shape(w, x, y, r, k, 1, 1);
     if (!counts || !groups || experts <= 0 || experts > 65535 || capacity <= 0 || int64_t(experts) * r > INT_MAX)
         throw std::invalid_argument("GSQ Q2_0: invalid grouped expert dimensions");

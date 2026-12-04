@@ -15,7 +15,8 @@ namespace tqllm::mlx_backend {
 // which attention uses as the virtual sink key without concatenating.
 class MlxKvCache {
 public:
-    explicit MlxKvCache(int context, int window = 0) : capacity_(context), window_(window) {
+    explicit MlxKvCache(int context, int window = 0, bool zero_sink = true)
+        : capacity_(context), window_(window), zero_sink_(zero_sink) {
         if (context <= 0 || window < 0) throw std::invalid_argument("MLX KV capacity");
     }
     int position() const { return position_; }
@@ -44,6 +45,13 @@ public:
         begin_ = end_ - window_;
         start_ = position_ - window_;
     }
+    int window() const { return window_; }
+    void skip_window(int drop) {
+        if (!window_ || drop <= 0) return;
+        position_ += drop;
+        start_ = position_;
+        begin_ = end_;
+    }
     // Speculative decoding: drop the rows after `position` (a rejected verify block). The dropped rows are zeroed
     // so the row after the last kept one is the zero sink key again. Run retain_window() after it, not before:
     // the kept window must still be in the buffer.
@@ -52,12 +60,36 @@ public:
         if (position < start_ || position > position_) throw std::invalid_argument("MLX KV truncate position");
         const int drop = position_ - position;
         if (!drop) return;
-        const int heads = key_->shape(1), dim = key_->shape(3);
-        const auto& zero = zero_rows(heads, drop, dim, key_->dtype());
-        key_ = mx::slice_update(*key_, zero, {0, 0, end_ - drop, 0}, {1, heads, end_, dim});
-        value_ = mx::slice_update(*value_, zero, {0, 0, end_ - drop, 0}, {1, heads, end_, dim});
+        if (zero_sink_) {
+            const int heads = key_->shape(1), dim = key_->shape(3);
+            const auto& zero = zero_rows(heads, drop, dim, key_->dtype());
+            key_ = mx::slice_update(*key_, zero, {0, 0, end_ - drop, 0}, {1, heads, end_, dim});
+            value_ = mx::slice_update(*value_, zero, {0, 0, end_ - drop, 0}, {1, heads, end_, dim});
+        }
         end_ -= drop;
         position_ = position;
+    }
+    // Tree speculative decoding commit: the last `block_n` appended rows sit at [end_ - block_n, end_); keep only
+    // `kept_rows` (indices in 0..block_n-1, starting with 0) compacted in order at [end_ - block_n, end_ - block_n + keep).
+    void commit_tree(int base, int block_n, const std::vector<int>& kept_rows) {
+        namespace mx = mlx::core;
+        const int keep = int(kept_rows.size());
+        if (keep < 1 || keep > block_n || base + block_n != position_)
+            throw std::invalid_argument("MLX KV commit_tree args");
+        int first_diff = 0;
+        while (first_diff < keep && kept_rows[size_t(first_diff)] == first_diff) ++first_diff;
+        if (first_diff < keep) {
+            const int heads = key_->shape(1), dim = key_->shape(3), b0 = end_ - block_n;
+            std::vector<int32_t> idx;
+            idx.reserve(size_t(keep - first_diff));
+            for (int i = first_diff; i < keep; ++i) idx.push_back(int32_t(b0 + kept_rows[size_t(i)]));
+            auto idx_arr = mx::array(idx.data(), {int(idx.size())}, mx::int32);
+            auto k_sel = mx::take(*key_, idx_arr, 2);
+            auto v_sel = mx::take(*value_, idx_arr, 2);
+            key_ = mx::slice_update(*key_, k_sel, {0, 0, b0 + first_diff, 0}, {1, heads, b0 + keep, dim});
+            value_ = mx::slice_update(*value_, v_sel, {0, 0, b0 + first_diff, 0}, {1, heads, b0 + keep, dim});
+        }
+        truncate(base + keep);
     }
     // Visible rows followed by k / v [1, heads, n, dim], without keeping k / v: the next append overwrites them.
     // It writes past the last row, so only for caches that are not read through append()'s zero sink row.
@@ -115,6 +147,7 @@ private:
         begin_ = 0; end_ = kept; rows_ = rows;
     }
     int capacity_, window_, position_ = 0, start_ = 0;
+    bool zero_sink_ = true;
     int begin_ = 0, end_ = 0, rows_ = 0;  // buffer rows [begin_, end_) hold positions [start_, position_)
     std::optional<mlx::core::array> key_, value_;
 };

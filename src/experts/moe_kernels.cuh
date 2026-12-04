@@ -18,6 +18,16 @@ constexpr int kParamCopyMax = 8192;  // bytes per launch (kernel parameters, CUD
 void param_copy(const void * host, size_t bytes, void * dst, cudaStream_t stream);
 void moe_topk(const float * logits, int * ids, float * weights, float * shared_weights,
               int experts, int topk, int n, float scale, cudaStream_t);
+// Fused moe_topk + optional tail_skip + resident slot_of lookup in one warp-per-token launch (e <= 1024, n == 1 decode).
+void moe_topk_slots(const float * logits, const int * slot_of, int * ids, int * slots, float * weights, float * shared_weights,
+                    int experts, int topk, int n, float scale, int tail_skip_r, bool tail_renorm, cudaStream_t);
+// Fused F32 router GEMV + softmax + top-k + slot_of lookup in one launch (n == 1, e <= 256, h % 4 == 0).
+void moe_route_topk_slots_f32(const float * w_gate, const float * w_shared, const float * x, float * logits,
+                              const int * slot_of, int * ids, int * slots, float * weights, float * shared_weights,
+                              int e, int h, int k, float scale, int tail_skip_r, bool tail_renorm, cudaStream_t);
+// GPU logit filter for temperature > 0 sampling: computes row max and collects (exp((l-mx)/T), id) for p > min_p.
+void logits_filter_exp(const float * logits, int V, int n, float temp, float min_p,
+                       int * row_max_bits, float * out_p, int * out_id, int * out_count, int max_cand, cudaStream_t);
 // Approximate tail skip: weights[t][i] = 0 where skip[t][i] != 0; renorm scales each token's other weights so the token's
 // sum is unchanged (n tokens x topk, one launch per layer call instead of one memset per skipped assignment)
 void moe_skip_weights(float * weights, const int * skip, int n, int topk, bool renorm, cudaStream_t);
@@ -35,8 +45,9 @@ void moe_topk_variant(const float * logits, int * ids, float * weights, float * 
 void moe_group(const int * ids, int * counts, int * groups, int experts, int n, int topk, cudaStream_t);
 // Hot / cold expert split: hot_ids[i] = hot_slot[ids[i]] and cold_ids[i] = cold_slot[ids[i]] (-1 where the expert
 // lives in the other set), so one expert launch per set covers every assignment exactly once.
+// remap (adaptive residency): cold_ids[i] = remap[cold_slot[ids[i]]] (the expert's resident pool slot, -1: not resident)
 void moe_split_ids(const int * ids, const int * hot_slot, const int * cold_slot, int * hot_ids, int * cold_ids,
-                   int count, cudaStream_t stream);
+                   int count, cudaStream_t stream, const int * remap = nullptr);
 // Slot and dedup maps of one routed call built on the device, for a layer whose bank holds every expert (slot_of[e]):
 // slots[a] = slot_of[ids[a]]; gu / dn (each count groups of kDedupStride ints, may be null) hold the groups the host
 // build makes (opened in assignment order, up to kDedupCols columns each; inputs: the token for gu, the assignment for
@@ -62,11 +73,16 @@ void moe_dedup_stats(unsigned long long out[3]);
 void moe_count(const int * ids, unsigned long long * counts, int count, cudaStream_t stream);
 // --moe-host-mb: copy the routed host (cold) experts of one layer into a device stage, one slot per assignment.
 // span z: expert c of src (c = cold_ids[a] >= 0) -> dst slot a, `bytes` per expert (16-byte multiples, 16-byte aligned).
-// stage_ids[a] = a when cold_ids[a] >= 0, else -1: the ids of the staged copy for the unchanged expert kernels.
+// stage_ids[a] = the first assignment with the same expert when cold_ids[a] >= 0 (each expert is copied once), else -1:
+// the ids of the staged copy for the unchanged expert kernels.
 struct MoeStageSpan { const void * src = nullptr; void * dst = nullptr; long long bytes = 0; };
 constexpr int kMoeStageSpans = 6;
 void moe_stage(const MoeStageSpan (&spans)[kMoeStageSpans], int nspans, const int * cold_ids, int * stage_ids, int count,
                cudaStream_t stream);
+// Adaptive residency, grouped prompt chunks: an assignment of a pool-resident host expert moves from the host set to the
+// pool. pool_ids[a] = slot_of_cold[cold_ids[a]] (-1: not resident, or not a host expert); where it is >= 0, cold_ids[a]
+// becomes -1. The host set (stage or in place) then holds only the non-resident experts' assignments.
+void moe_res_take(int * cold_ids, const int * slot_of_cold, int * pool_ids, int count, cudaStream_t stream);
 // --moe-cache-mb: CLOCK cache of host experts, one pool per expert layout. For each assignment a with a host expert
 // (cold_ids[a] = c >= 0, key = base + c): hit -> slot_ids[a] = its slot; miss -> a victim slot (never one used by this
 // step), fill_src[a] = c, slot_ids[a] = victim. Single thread: count = n * topk assignments <= slots / 2.
@@ -76,6 +92,26 @@ void moe_cache_lookup(const int * cold_ids, int count, int base, int * table, Mo
 // copy the missed experts (fill_src[a] >= 0) of every span into their cache slots (slot_ids[a]); spans as moe_stage
 void moe_cache_fill(const MoeStageSpan (&spans)[kMoeStageSpans], int nspans, const int * fill_src, const int * slot_ids,
                     int count, cudaStream_t stream);
+// CPU decode experts (src/experts/moe_cpu_pool.hpp). req / x / out / done: device views of the pool's host-mapped
+// records; job, want, count (one int / unsigned each) and asg (MoeCpuReq::kMaxAssign ints) are device memory.
+struct MoeCpuLink {
+    void * req = nullptr; __half * x = nullptr; const __nv_bfloat16 * out = nullptr; const unsigned * done = nullptr;
+    unsigned * job = nullptr; unsigned * want = nullptr; int * asg = nullptr; int * count = nullptr;
+};
+// Adaptive residency (qwen35_rules.hpp res_*): remap[cold_slot[e]] >= 0 is the host expert's resident VRAM pool slot (the
+// GPU computes it); log [n * k] receives this layer's routed ids (counted at commit, moe_res_count); stats [3] += layer
+// steps, CPU assignments, resident assignments. All optional.
+struct MoeResLink { const int * cold_slot = nullptr; const int * remap = nullptr; int * log = nullptr; unsigned long long * stats = nullptr; };
+// post: the assignments of ids [n][k] whose expert has cpu_slot[e] >= 0 and is not resident (output row t * kv + j), the
+// n input rows x [n][hidden] (fp16), then the job number; no job (want = 0) when the step routes nothing to the CPU
+void moe_cpu_post(const int * ids, int n, int k, int kv, const int * cpu_slot, int layer, const __half * x, int hidden,
+                  MoeCpuLink link, cudaStream_t stream, MoeResLink res = {});
+// counts[l][e] += 1 for the routed ids of columns [col0, col0 + cols) in each layer's log row (log [layers][stride], k ids
+// per column, negative or out-of-range ids skipped): the committed positions of the last verify
+void moe_res_count(const int * log, int stride, int layers, int col0, int cols, int k, int experts, unsigned long long * counts,
+                   cudaStream_t stream);
+// wait: until the threads answered the posted job, then their bf16 rows into out at the assignments' rows
+void moe_cpu_wait(MoeCpuLink link, __nv_bfloat16 * out, int hidden, cudaStream_t stream);
 void moe_swiglu(const __nv_bfloat16 * gate, const __nv_bfloat16 * up, __half * act,
                 int count, cudaStream_t);
 void moe_sum(const __nv_bfloat16 * routed, const __nv_bfloat16 * shared, const float * weights,
@@ -83,7 +119,7 @@ void moe_sum(const __nv_bfloat16 * routed, const __nv_bfloat16 * shared, const f
 // decode with the shared expert fused as assignment k of every token: out[t * (k + 1) + s] = s < k ? map(ids[t * k + s])
 // : extra (map = hot_slot when given, else the id); cold_out[...] = cold_slot[id] for s < k, -1 for the shared slot
 void moe_extend_ids(const int * ids, const int * hot_slot, const int * cold_slot, int * out, int * cold_out, int k, int n,
-                    int extra, cudaStream_t stream);
+                    int extra, cudaStream_t stream, const int * remap = nullptr);
 // moe_sum with `slots` routed rows per token (the first topk weighted) and the shared rows `shared_ld` elements apart
 void moe_sum_strided(const __nv_bfloat16 * routed, int slots, const __nv_bfloat16 * shared, int shared_ld, const float * weights,
                      const float * shared_weights, __nv_bfloat16 * out, int hidden, int topk, int n, cudaStream_t);

@@ -18,7 +18,8 @@ target_link_libraries(tqmlx PUBLIC mlx tqllm)
 target_sources(tqmlx PRIVATE src/backends/metal/mlx_qwen35.cpp src/backends/metal/gdn.cpp src/backends/metal/dflash.cpp src/spec/dflash_mlx.cpp
                src/models/inkling2/loop/inkling2_mlx.cpp src/models/inkling2/loop/inkling2_mlx_draft.cpp src/backends/metal/floatx_nax.cpp
                src/backends/metal/engine_inkling2_mlx.cpp
-               src/formats/weight/dequant.cpp src/backends/metal/draft_head.cpp src/backends/metal/prefill.cpp
+               src/backends/metal/mlx_qwen4.cpp src/backends/metal/engine_qwen4_mlx.cpp
+               src/formats/weight/dequant.cpp src/formats/weight/tqsense.cpp src/backends/metal/draft_head.cpp src/backends/metal/prefill.cpp
                src/backends/metal/nax_affine.cpp src/backends/metal/matrix_unit_check.cpp src/backends/metal/prefill_fused.cpp src/backends/metal/ane_program.mm)
 set_source_files_properties(src/backends/metal/ane_program.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 target_link_libraries(tqmlx PUBLIC "-framework Foundation" "-framework Metal" "-framework IOSurface")
@@ -43,7 +44,7 @@ endforeach()
 target_include_directories(tqmlx-dflash PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 if(BUILD_TESTING)
   # GPU tests run with TF32 off (exact FP32 references)
-  foreach(test dense_rows tq4 tq4_affine8 gdn gdn_fuse prefill_fused gdn_scan8 gdn_fast decode_rows kv_int8_append kv_tcq kv_formats_model tree_verify tree_kernels tree_device attention_exact attention_qsa nax_affine dflash dflash_block dflash_retrieve dflash_selector dspine_bridge dflash_top16 sampling_topk sample_rows draft_ahead_math draft_head_rows kquant tq4_basis attention_rows matrix_unit threadgroup_fit inkling2_rows)
+  foreach(test dense_rows tq4 tq4_affine8 gdn gdn_fuse prefill_fused gdn_scan8 gdn_fast decode_rows kv_int8_append kv_tcq kv_formats_model tree_verify tree_kernels tree_device attention_exact attention_qsa nax_affine dflash dflash_block dflash_retrieve dflash_selector dspine_bridge dflash_top16 sampling_topk sample_rows draft_ahead_math draft_head_rows kquant tq4_basis attention_rows matrix_unit threadgroup_fit inkling2_rows qwen4_ops)
     string(REPLACE "_" "-" name ${test})
     add_executable(test-mlx-${name} tests/mlx_${test}.cpp)
     target_link_libraries(test-mlx-${name} PRIVATE tqmlx)

@@ -3,6 +3,7 @@
 // over the whole E4M3 range, row counts that are not multiples of 16 and both split-K shapes; two tensors with different
 // scales row-concatenated keep their own; and the batched-verify invariant (a column's bits do not depend on the width).
 #include "weight_format.hpp"
+#include "device_caps.hpp"
 #include "gguf.hpp"
 #include "dequant.hpp"
 #include "quant_kernels.cuh"
@@ -62,6 +63,7 @@ double ref_dot(const std::vector<float> & W, const std::vector<__half> & x, int 
 }  // namespace
 
 int main() try {
+    tqllm::skip_test_without_mma("fp8t");
     const WeightFormat * wf = weight_format(GGML_FP8T);
     check(wf != nullptr, "FP8T registered");
     if (!wf) { std::printf("fp8t: FAILED\n"); return 1; }

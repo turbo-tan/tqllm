@@ -4,6 +4,7 @@
 // for idle ranks, verify blocks up to 24 rows per rank, hot experts with more than kDedupCols columns, and result caps that
 // overflow (overflowing assignments are computed locally).
 #include "experts/moe_kernels.cuh"
+#include "device_caps.hpp"
 #include "models/qwen/qwen4exp/qwen4exp_kernels.cuh"
 #include "weight_format.hpp"
 #include "gguf.hpp"
@@ -134,6 +135,7 @@ static int run(const Bank & b, int n0, int n1, int pool, int cap, uint32_t seed)
 }
 
 int main() {
+    tqllm::skip_test_without_mma("ep_split");
     try {
         int cases = 0, fails = 0;
         for (uint32_t type : {uint32_t(GGML_NVFP4G), uint32_t(GGML_IQ4_NL), uint32_t(GGML_IQ3_XXS), uint32_t(GGML_Q4_1)}) {

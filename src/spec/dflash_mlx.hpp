@@ -3,6 +3,7 @@
 // src/models/inkling2/loop/inkling2_mlx_draft.cpp): the grouped two-tap dynamic convolution, the top-16 candidates and
 // the selector's greedy walk.
 #include <mlx/mlx.h>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -19,6 +20,20 @@ mlx::core::array dflash_select(const mlx::core::array& mapped,const mlx::core::a
 mlx::core::array dflash_select(const mlx::core::array& mapped,const mlx::core::array& unary,
     const mlx::core::array& gate,const mlx::core::array& successors,
     const mlx::core::array& predecessors,const mlx::core::array& anchor,int count);
-// the 16 largest logits per row, largest first (ties: lower column first): {column ids (uint32), values (float32)} [rows, 16]
-std::pair<mlx::core::array,mlx::core::array> dflash_top16(const mlx::core::array& logits);
+// best-first draft tree on the GPU (one simdgroup, zero host sync): builds `nodes` total rows (row 0 = anchor,
+// rows 1..nodes-1 = best-first expansion over the 7-depth top-16 lattice, up to `children` per node, temperature `tau`,
+// edge weight `edge`). Returns {tokens [nodes] uint32, parents [nodes] int32, depths [nodes] int32,
+// anc_node [nodes, 8] int32 (ancestor row index per depth 0..7, or -1), conv_p [nodes, 3] int32}.
+std::array<mlx::core::array,5> dflash_select_tree(const mlx::core::array& mapped,const mlx::core::array& unary,
+    const mlx::core::array& gate,const mlx::core::array& successors,
+    const mlx::core::array& predecessors,const mlx::core::array& anchor,
+    int nodes,int children=2,float tau=1.0f,float edge=1.0f);
+// Fast path reading successor_table [V, 256] BF16 directly from tail [7, 16] candidates (zero concat / take / cast)
+std::array<mlx::core::array,5> dflash_select_tree_fast(const mlx::core::array& mapped_tail,const mlx::core::array& unary_tail,
+    const mlx::core::array& gate_tail,const mlx::core::array& successor_table,
+    const mlx::core::array& predecessors,const mlx::core::array& anchor,
+    int nodes,int children=2,float tau=1.0f,float edge=1.0f);
+// the 16 largest logits per row in [0, limit) (limit == 0: all columns), largest first (ties: lower column first):
+// {column ids (uint32), values (float32)} [rows, 16]; reads logits directly in float32 / bfloat16 / float16 without copying
+std::pair<mlx::core::array,mlx::core::array> dflash_top16(const mlx::core::array& logits,int limit=0);
 }  // namespace tqllm::mlx_backend

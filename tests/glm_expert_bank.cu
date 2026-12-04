@@ -5,6 +5,7 @@
 // (moe_route, the router glm-ref uses), the expert type mixes of both GLM files (GSQ Q4_K / Q3_K / Q2_K and TQ3_4S
 // IQ2_S + Q2_K), and the packed expert file round trip (a miss is a copy, not a loader repack).
 #include "dequant.hpp"
+#include "device_caps.hpp"
 #include "glm5next_kernels.cuh"
 #include "stacked_experts.hpp"
 #include "expert_bank_plan.hpp"
@@ -502,6 +503,7 @@ void run() {
 }  // namespace
 
 int main() {
+    tqllm::skip_test_without_mma("glm_expert_bank");
     try {
         run();
     } catch (const std::exception & e) {

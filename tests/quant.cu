@@ -1,5 +1,6 @@
 // TQ3_4S / Q6_K kernels vs a CPU reference that follows llama.cpp-tq3's dequantize_row_tq3_4s / dequantize_row_q6_K.
 #include "quant_kernels.cuh"
+#include "device_caps.hpp"
 #include "matvec_rules.hpp"
 #include "qwen35_kernels.cuh"
 #include "dequant.hpp"
@@ -93,6 +94,7 @@ void check(const char * name, const std::vector<float> & got, const std::vector<
 } // namespace
 
 int main() {
+    tqllm::skip_test_without_mma("quant");
     std::mt19937 g(99);
     std::uniform_int_distribution<int> byte(0, 255), sexp(3, 6), smant(0, 31);
     std::normal_distribution<float> nd;

@@ -1,4 +1,4 @@
-// u4h-family matvec / GEMM / int8-activation GEMM kernels and the IQ grids. Included by quant.cu inside its anonymous namespace (kernels only; no includes here).
+// u4h-family matvec / GEMM / int8-activation GEMM kernels and the IQ grids. Included by quant_u4h.cuh inside its anonymous namespace (templates and device data only: no non-template kernel, no includes here).
 // u4h: 4-bit codes + FP16 (scale, min) per 32 weights, w = q * s + m (a Q4_K sub-block carried over exactly up to the
 // FP16 rounding of s and m). Same CTA / quad / k-permutation scheme as i8h_matvec_k: a lane owns a 16-weight group
 // stored as 8 bytes (a lane loads a whole 32-weight block); element e = 4u + j (u = 0..3) of a group is byte j,
@@ -420,8 +420,8 @@ struct U4hTile {
 #endif
 // CT (dense): CT blocks of NCOL columns per row block, adjacent in blockIdx.x so they read the same weight rows together
 // (the second read hits L2); each column's math is unchanged.
-template <int NCOL, class OUT = __nv_bfloat16, int MT = 1, int FMT = 0, int PF = 0, bool GROUPED = false, int CT = 1, bool DT = false>
-__global__ void __launch_bounds__(256, GROUPED ? (PF ? 3 : 4) : U4H_DENSE_MINB) u4h_matvec_k(const uint8_t * w4, const __half2 * sm, const __half * xh,
+template <int NCOL, class OUT = __nv_bfloat16, int MT = 1, int FMT = 0, int PF = 0, bool GROUPED = false, int CT = 1, bool DT = false, int NW = 8>
+__global__ void __launch_bounds__(NW * 32, NW == 2 ? 12 : NW == 4 ? 6 : (GROUPED ? (PF ? 3 : 4) : U4H_DENSE_MINB)) u4h_matvec_k(const uint8_t * w4, const __half2 * sm, const __half * xh,
                                                     OUT * y, int rows, int k, int nc, const uint32_t * rid = nullptr,
                                                     int ldy = 0, const int * expert_ids = nullptr, int topk = 1, bool per_expert_input = false,
                                                     const uint8_t * w4b = nullptr, const __half2 * smb = nullptr, OUT * yb = nullptr,
@@ -451,7 +451,7 @@ __global__ void __launch_bounds__(256, GROUPED ? (PF ? 3 : 4) : U4H_DENSE_MINB) 
     // NT tiles of 8 columns share each decoded weight fragment; MT row tiles of 16 per CTA share each activation load
     // (per row the k split, MMA order and 8-warp reduction do not depend on MT: bit-identical results)
     constexpr int NT = (NCOL + 7) / 8;
-    __shared__ float red[8][32][4 * NT];
+    __shared__ float red[NW][32][4 * NT];
     // grids up to 8 KB are staged in shared memory once per CTA; IQ1_S's 16 KB grid is read through L1 instead (staging
     // it cost each 16-row CTA as many bytes as its weights: MiniMax IQ1_S experts ran at ~150 GB/s on a GB10). Same values.
     constexpr bool GRID_SMEM = ud_grid_words(FMT) <= 2048;
@@ -515,7 +515,7 @@ __global__ void __launch_bounds__(256, GROUPED ? (PF ? 3 : 4) : U4H_DENSE_MINB) 
         loadx(s, s < nb, xn);
         qn.load(w4, sm, k, ra0, rb0, s, nb, s < nb);
     }
-    for (int s0 = warp * 4; s0 < nb; s0 += 32) {
+    for (int s0 = warp * 4; s0 < nb; s0 += NW * 4) {
         const int s = s0 + t;
         const bool ok = s < nb;
         uint4 x[NT][4];
@@ -526,7 +526,7 @@ __global__ void __launch_bounds__(256, GROUPED ? (PF ? 3 : 4) : U4H_DENSE_MINB) 
 #pragma unroll
                 for (int i = 0; i < 4; ++i) x[tt][i] = xn[tt][i];
             qpf = qn;
-            const int sn = s + 32;
+            const int sn = s + NW * 4;
             loadx(sn, sn < nb, xn);
             qn = U4hTile<FMT, GROUPED, DT>();
             qn.load(w4, sm, k, ra0, rb0, sn, nb, sn < nb);
@@ -578,7 +578,7 @@ __global__ void __launch_bounds__(256, GROUPED ? (PF ? 3 : 4) : U4H_DENSE_MINB) 
         if (warp < NT) {
             const int tt = warp;
             float v[4] = {0.f, 0.f, 0.f, 0.f};
-            for (int w2 = 0; w2 < 8; ++w2)
+            for (int w2 = 0; w2 < NW; ++w2)
 #pragma unroll
                 for (int i = 0; i < 4; ++i) v[i] += red[w2][lane][4 * tt + i];
             const int n0 = 8 * tt + 2 * t, n1 = n0 + 1, r = row0 + 16 * m + g;
@@ -815,8 +815,8 @@ __global__ void quant_act_rows_k(const __half * x, const int * rows_of, const in
 }
 __device__ __forceinline__ void mma_s8_k16(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
     constexpr int M = 0x4B400000;
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a0), "r"(a1), "r"(b0), "r"(M), "r"(M), "r"(M), "r"(M));
+    d[0] = d[1] = d[2] = d[3] = M;  // D = A B + M (the int -> float trick's offset)
+    tqllm_dev::mma_s8_k16(d, a0, a1, b0);
 }
 __device__ __forceinline__ float h2lo(uint32_t v) { return __half2float(__ushort_as_half(uint16_t(v & 0xFFFFu))); }
 // 64 rows x 64 columns per CTA, 8 warps: warp w takes row tile w & 3 and k half w >> 2 (blocks 4 (w >> 2) .. + 3 of each
@@ -826,9 +826,8 @@ __device__ __forceinline__ float h2lo(uint32_t v) { return __half2float(__ushort
 // operand is code - OFF and no min term is needed; the other formats use code - 128 and add (128 scale + min) * sum(q).
 __device__ __forceinline__ void mma_s8_k32(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
     constexpr int M = 0x4B400000;
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(M), "r"(M), "r"(M), "r"(M));
+    d[0] = d[1] = d[2] = d[3] = M;
+    tqllm_dev::mma_s8(d, a0, a1, a2, a3, b0, b1);
 }
 template <int FMT> __host__ __device__ constexpr int i8_offset() {  // min == -offset * scale: 0 = generic (min term)
     // IQ4_NL / IQ4_XS: code - 128 is exact (verified against the fp16 kernel and an fp64 oracle). Every other format takes the
@@ -1015,12 +1014,10 @@ __global__ void __launch_bounds__(256) u4h_i8_gemm_k(const uint8_t * w4, const _
 // groups (32 rows = 2 m16) x 2 token groups (64 tokens = 8 n8): 16 tensor-core ops per warp per 32 k. Per-32-scale formats
 // use one m16n8k32 per block, per-16 formats two m16n8k16. Same exact int -> float trick as u4h_i8_gemm_k.
 __device__ __forceinline__ void cp_async16(void * smem, const void * gmem, bool pred) {
-    const unsigned sa = static_cast<unsigned>(__cvta_generic_to_shared(smem));
-    const int n = pred ? 16 : 0;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sa), "l"(gmem), "r"(n));
+    tqllm_dev::cp_async_cg16(smem, gmem, pred ? 16 : 0);
 }
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_async_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_async_commit() { tqllm_dev::cp_async_commit(); }
+__device__ __forceinline__ void cp_async_wait0() { tqllm_dev::cp_async_wait<0>(); }
 template <int FMT, bool TOKEN>
 __global__ void __launch_bounds__(256) u4h_i8v3_gemm_k(const uint8_t * w4, const __half2 * sm, const int8_t * xq, const float * xs,
                                                        const int16_t * xsum, __nv_bfloat16 * y, int rows, int k,
@@ -1165,26 +1162,4 @@ __global__ void __launch_bounds__(256) u4h_i8v3_gemm_k(const uint8_t * w4, const
                 if constexpr (TOKEN) { const int in = cols_in[cl]; value *= in >= 0 ? xs[int64_t(in) * nb] : 0.f; }
                 y[int64_t(groups[col]) * rows + r] = __float2bfloat16_rn(value);
             }
-}
-
-// i8h -> u4h (draft-only copies): per 32 weights, asymmetric min / max 4-bit, codes in the u4h nibble order.
-__global__ void u4h_from_i8h_k(const int8_t * w8, const __half * sc, uint8_t * w4, __half2 * sm, int64_t nblk) {
-    const int64_t b = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (b >= nblk) return;
-    float v[32], lo = 1e30f, hi = -1e30f;
-    for (int i = 0; i < 32; ++i) {
-        v[i] = float(w8[b * 32 + i]) * __half2float(sc[b * 2 + i / 16]);
-        lo = fminf(lo, v[i]);
-        hi = fmaxf(hi, v[i]);
-    }
-    const __half hs = __float2half_rn((hi - lo) / 15.f), hm = __float2half_rn(lo);
-    const float s = __half2float(hs), m = __half2float(hm);
-    uint8_t out[16] = {};
-    for (int e = 0; e < 32; ++e) {
-        const int q = s > 0.f ? max(0, min(15, __float2int_rn((v[e] - m) / s))) : 0;
-        const int grp = e / 16, ei = e % 16, u = ei / 4, j = ei % 4;
-        out[grp * 8 + (u / 2) * 4 + j] |= uint8_t(q << ((u % 2) * 4));
-    }
-    for (int i = 0; i < 16; ++i) w4[b * 16 + i] = out[i];
-    sm[b] = __halves2half2(hs, hm);
 }

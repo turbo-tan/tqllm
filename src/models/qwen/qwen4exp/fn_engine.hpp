@@ -190,6 +190,7 @@ public:
     // a prefill that threw: its buffers go and the banks it borrowed come back (else every later long prompt plans with
     // the banks missing and fails the same way)
     void abort_prefill();
+    bool refused_ = false;  // spec_begin_impl refused the request at admission: it took nothing, no abort_prefill
     bool spec_advance() override;
     void remember_copy(SlotState & sl);
     void spec_abort(int s) override {  // a failed request: the slot no longer counts as running, its state is dropped
@@ -245,7 +246,13 @@ public:
                          (unsigned long long) S().steps_, (unsigned long long) f_.cache->prefetched(), (unsigned long long) f_.cache->prefetch_used(),
                          (unsigned long long) s.pf_pending, (unsigned long long) s.pf_running, (unsigned long long) s.pf_waited_unread, (unsigned long long) s.pf_skipped);
         }
-        if (!caching()) S().model_.reset();
+        if (!caching()) {
+            S().live_ = S().snap_ = 0;
+            S().seq_.clear();
+            const bool keep_for_reuse = slots_.size() == 1 && !f_.cp->run.small_card && S().model_ &&
+                                        !S().model_->any_host_kv() && S().model_->kv_capacity <= 32768;
+            if (!keep_for_reuse) S().model_.reset();
+        }
         else if (slots_.size() == 1 && S().model_ && !S().out_.empty()) {  // the reply's state stays for the next turn
             S().seq_.insert(S().seq_.end(), S().out_.begin(), S().out_.end());
             S().live_ = !S().chat_ && S().model_->position + 1 == int(S().seq_.size()) ? S().model_->position : 0;
@@ -277,7 +284,8 @@ public:
     // (TQFN_SLOT_BATCH=0, a single active slot, more than 64 rows or more experts than cache slots: one slot at a time)
     void spec_step(const int * ids, int n, bool * done) override;
     bool incremental() const override { return true; }
-    bool has_drafter() const override { return true; }
+    bool has_drafter() const override { return f_.cp->has_mtp || f_.drafter != nullptr; }
+    bool native_mtp() const override { return f_.cp->has_mtp; }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) override {
         (void) presence;
         S().temp_ = temperature; S().top_p_ = top_p > 0.f && top_p <= 1.f ? top_p : 1.f; S().top_k_ = top_k; S().rng_.seed(seed ? seed : 0x9e3779b97f4a7c15ull);

@@ -1,4 +1,5 @@
 #include "inkling2_mlx_draft.hpp"
+#include "inkling2_nax.hpp"
 #include "mlx_kv.hpp"
 #include "safetensors.hpp"
 #include "gguf.hpp"
@@ -324,18 +325,128 @@ void Inkling2MlxDraft::reset() {
 // drafter's Inkling patch (sglang_inkling_dflash2.py: capture ids 5 / 23 / 41 / 48, selector softcap after the edge
 // correction, candidates over the real vocabulary).
 namespace {
-// A projection: 8-bit affine (served) or BF16 as stored (tests)
+// A projection: 8-bit affine (for prefill / fallback), 8-bit or 4-bit M5 NAX for <= 16 rows (served), or BF16 (tests)
 struct Proj {
     std::optional<Q8> q;
     std::optional<mx::array> w;
-    mx::array apply(const mx::array& x) const { return q ? linear(x, *q) : bf16(linear(x, *w)); }
+    std::optional<NaxAffine8> nax8;
+    std::optional<NaxAffine4> nax4;
+    mx::array apply(const mx::array& x) const {
+        if (nax4 && x.ndim() == 2 && x.shape(0) <= 16) return inkling2_nax_affine4(x, *nax4);
+        if (nax8 && x.ndim() == 2 && x.shape(0) <= 16) return inkling2_nax_affine8(x, *nax8);
+        return q ? linear(x, *q) : bf16(linear(x, *w));
+    }
     // rows [a, b) of the output (a sub-projection of a stacked one)
     Proj rows(int a, int b) const {
-        if (!q) { auto r = mx::contiguous(mx::slice(*w, {a, 0}, {b, w->shape(1)})); mx::eval(r); return Proj{std::nullopt, r}; }
+        if (!q) { auto r = mx::contiguous(mx::slice(*w, {a, 0}, {b, w->shape(1)})); mx::eval(r); return Proj{std::nullopt, r, std::nullopt, std::nullopt}; }
         auto cut = [&](const mx::array& t) { return mx::contiguous(mx::slice(t, {a, 0}, {b, t.shape(1)})); };  // Q8 evaluates
-        return Proj{Q8(cut(q->w), cut(q->scales), cut(q->biases), q->group), std::nullopt};
+        Q8 sub(cut(q->w), cut(q->scales), cut(q->biases), q->group);
+        std::optional<NaxAffine8> sub_nax;
+        if (nax8 && sub.group == 64 && sub.scales.dtype() == mx::bfloat16) sub_nax = pack_affine8_nax(sub.w, sub.scales, sub.biases);
+        return Proj{std::move(sub), std::nullopt, std::move(sub_nax), std::nullopt};
     }
 };
+
+// Fused DFlash2 commit K/V: K per-head RMSNorm + NeoX RoPE + transpose to [1, G, m, 128] and V transpose in one launch
+std::pair<mx::array, mx::array> dflash_kv_heads(const mx::array& kv, const mx::array& k_norm,
+                                                int G, int pos, float eps, float theta) {
+    const int m = kv.shape(0);
+    static const char* src = R"METAL(
+    const uint d = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    const uint hr = threadgroup_position_in_grid.y;
+    const int h = int(hr / uint(M)), r = int(hr % uint(M));
+    const float xv = float(kv[size_t(r) * (2 * G * 128) + h * 128 + int(d)]);
+    if (h >= G) {
+        v_out[(size_t(h - G) * M + r) * 128 + int(d)] = bfloat16_t(xv);
+        return;
+    }
+    threadgroup float red[4], vals[128];
+    const float s = simd_sum(xv * xv);
+    if (lane == 0u) red[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = rsqrt((red[0] + red[1] + red[2] + red[3]) / 128.0f + float(prm[1]));
+    vals[d] = float(bfloat16_t(xv * inv * float(kn[d])));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint half_d = d & 63u;
+    const float freq = pow(float(prm[2]), -float(2u * half_d) / 128.0f);
+    const float ang = float(int(prm[0]) + r) * freq;
+    const float cs = cos(ang), sn = sin(ang);
+    const float a = vals[half_d], b = vals[half_d + 64u];
+    k_out[(size_t(h) * M + r) * 128 + int(d)] = bfloat16_t(d < 64u ? (a * cs - b * sn) : (a * sn + b * cs));
+)METAL";
+    static auto kernel = mx::fast::metal_kernel("tqllm_dflash_kv_heads", {"kv", "kn", "prm"}, {"k_out", "v_out"}, src);
+    const float prm[3] = {float(pos), eps, theta};
+    auto r = kernel({mx::contiguous(kv), k_norm, mx::array(prm, {3}, mx::float32)},
+                    {{1, G, m, 128}, {1, G, m, 128}}, {mx::bfloat16, mx::bfloat16},
+                    {128, 2 * G * m, 1}, {128, 1, 1},
+                    {{"KT", kv.dtype()}, {"G", G}, {"M", m}},
+                    std::nullopt, false, mx::Device(mx::Device::gpu));
+    return {r[0], r[1]};
+}
+
+// Fused DFlash2 Q/K per-head RMSNorm + NeoX RoPE + transpose to [1, H/G, n, 128] and V transpose in one launch
+std::array<mx::array, 3> dflash_qkv_heads(const mx::array& qkv, const mx::array& q_norm, const mx::array& k_norm,
+                                          int H, int G, int pos, float eps, float theta) {
+    const int n = qkv.shape(0), total_heads = H + 2 * G;
+    static const char* src = R"METAL(
+    const uint d = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    const uint hr = threadgroup_position_in_grid.y;
+    const int h = int(hr / uint(N)), r = int(hr % uint(N));
+    const int total_c = (H + 2 * G) * 128;
+    const float xv = float(qkv[size_t(r) * total_c + h * 128 + int(d)]);
+    if (h >= H + G) {
+        const int vh = h - H - G;
+        v_out[(size_t(vh) * N + r) * 128 + int(d)] = bfloat16_t(xv);
+        return;
+    }
+    threadgroup float red[4], vals[128];
+    const float s = simd_sum(xv * xv);
+    if (lane == 0u) red[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = rsqrt((red[0] + red[1] + red[2] + red[3]) / 128.0f + float(prm[1]));
+    const float nw = h < H ? float(qn[d]) : float(kn[d]);
+    vals[d] = float(bfloat16_t(xv * inv * nw));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint half_d = d & 63u;
+    const float freq = pow(float(prm[2]), -float(2u * half_d) / 128.0f);
+    const float ang = float(int(prm[0]) + r) * freq;
+    const float cs = cos(ang), sn = sin(ang);
+    const float a = vals[half_d], b = vals[half_d + 64u];
+    const bfloat16_t rot = bfloat16_t(d < 64u ? (a * cs - b * sn) : (a * sn + b * cs));
+    if (h < H) q_out[(size_t(h) * N + r) * 128 + int(d)] = rot;
+    else k_out[(size_t(h - H) * N + r) * 128 + int(d)] = rot;
+)METAL";
+    static auto kernel = mx::fast::metal_kernel("tqllm_dflash_qkv_heads", {"qkv", "qn", "kn", "prm"},
+                                                {"q_out", "k_out", "v_out"}, src);
+    const float prm[3] = {float(pos), eps, theta};
+    auto r = kernel({mx::contiguous(qkv), q_norm, k_norm, mx::array(prm, {3}, mx::float32)},
+                    {{1, H, n, 128}, {1, G, n, 128}, {1, G, n, 128}},
+                    {mx::bfloat16, mx::bfloat16, mx::bfloat16},
+                    {128, total_heads * n, 1}, {128, 1, 1},
+                    {{"QT", qkv.dtype()}, {"H", H}, {"G", G}, {"N", n}},
+                    std::nullopt, false, mx::Device(mx::Device::gpu));
+    return {r[0], r[1], r[2]};
+}
+
+// Fused DFlash2 SwiGLU: gu [n, 2*I] -> act [n, I] BF16 = bf16(bf16(g * sigmoid(g)) * u)
+mx::array dflash_swiglu(const mx::array& gu, int I) {
+    const int n = gu.shape(0);
+    static const char* src = R"METAL(
+    const uint col = thread_position_in_grid.x, r = thread_position_in_grid.y;
+    if (col >= uint(I) || r >= uint(N)) return;
+    const float g = float(gu[size_t(r) * (2 * I) + col]);
+    const float u = float(gu[size_t(r) * (2 * I) + I + col]);
+    const float sg = float(bfloat16_t(g / (1.0f + metal::precise::exp(-g))));
+    out[size_t(r) * I + col] = bfloat16_t(sg * u);
+)METAL";
+    static auto kernel = mx::fast::metal_kernel("tqllm_dflash_swiglu", {"gu"}, {"out"}, src);
+    return kernel({mx::contiguous(gu)}, {{n, I}}, {mx::bfloat16},
+                  {((I + 255) / 256) * 256, n, 1}, {256, 1, 1},
+                  {{"GT", gu.dtype()}, {"N", n}, {"I", I}},
+                  std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+}
 }  // namespace
 
 struct Inkling2MlxDFlash2::Impl {
@@ -345,15 +456,17 @@ struct Inkling2MlxDFlash2::Impl {
         MlxKvCache cache;
     };
     std::vector<Layer> layers;
-    std::optional<mx::array> fc_norm, norm, predecessor, successor, mask_row;
+    std::optional<mx::array> fc_norm, norm, predecessor, successor, mask_row, zero_id1, zero_un1;
     std::optional<Proj> fc, selector;
     Inkling2MlxDraft::Head head;
+    Inkling2MlxDFlash2::Top16Head top16_head;
     int D = 0, V = 0, H = 0, G = 0, HD = 0, I = 0, group = 0, rank = 0;
     float eps = 1e-6f, theta = 1e4f;
     std::optional<Trace> trace;
 
-    Impl(const std::string& folder, int context, int vocab, Inkling2MlxDraft::Head run_head, const Embed& embed, bool bf16_proj)
-        : head(std::move(run_head)), V(vocab) {
+    Impl(const std::string& folder, int context, int vocab, Inkling2MlxDraft::Head run_head, const Embed& embed,
+         bool bf16_proj, Inkling2MlxDFlash2::Top16Head run_top16)
+        : head(std::move(run_head)), top16_head(std::move(run_top16)), V(vocab) {
         HfFolder f(folder);
         if (f.architecture() != "DFlash2DraftModel") throw std::runtime_error("inkling2 MLX DFlash2: not a DFlash2DraftModel folder: " + folder);
         const auto* dc = f.section("dflash_config");
@@ -393,35 +506,49 @@ struct Inkling2MlxDFlash2::Impl {
             mx::eval(v);
             return v;
         };
-        auto proj = [&](const std::vector<std::string>& names) {
+        const bool use_nax = !bf16_proj && inkling2_m5_nax();
+        auto proj = [&](const std::vector<std::string>& names, bool mlp4 = false) {
             std::vector<mx::array> parts;
             for (const auto& n : names) parts.push_back(get(n));
             auto w = parts.size() == 1 ? parts[0] : mx::concatenate(parts, 0);
-            if (bf16_proj) { w = mx::contiguous(w); mx::eval(w); return Proj{std::nullopt, w}; }
-            return Proj{Q8::quantize(w), std::nullopt};
+            if (bf16_proj) { w = mx::contiguous(w); mx::eval(w); return Proj{std::nullopt, w, std::nullopt, std::nullopt}; }
+            Q8 q8 = Q8::quantize(w);
+            std::optional<NaxAffine8> nax8;
+            std::optional<NaxAffine4> nax4;
+            if (use_nax && q8.group == 64 && q8.scales.dtype() == mx::bfloat16 && (q8.w.shape(1) * 4) % 64 == 0) {
+                if (mlp4) {
+                    auto q4 = mx::quantize(w, 64, 4);
+                    nax4 = pack_affine4_nax(q4[0], q4[1], q4[2]);
+                } else {
+                    nax8 = pack_affine8_nax(q8.w, q8.scales, q8.biases);
+                }
+            }
+            return Proj{std::move(q8), std::nullopt, std::move(nax8), std::move(nax4)};
         };
         const int qn = H * HD, kn = G * HD;
         for (int l = 0; l < L; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
-            auto qkv = proj({p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"});
+            auto qkv = proj({p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"}, true);
             layers.push_back(Layer{vec(p + "input_layernorm.weight"), vec(p + "post_attention_layernorm.weight"),
                 vec(p + "self_attn.q_norm.weight"), vec(p + "self_attn.k_norm.weight"),
                 vec(p + "attention_conv.base_kernel", {4 * D}), vec(p + "mlp_conv.base_kernel", {4 * D}),
-                qkv, qkv.rows(qn, qn + 2 * kn), proj({p + "self_attn.o_proj.weight"}),
+                qkv, qkv.rows(qn, qn + 2 * kn), proj({p + "self_attn.o_proj.weight"}, true),
                 proj({p + "attention_conv.kernel_projection.weight"}), proj({p + "mlp_conv.kernel_projection.weight"}),
-                proj({p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}), proj({p + "mlp.down_proj.weight"}),
+                proj({p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}, true), proj({p + "mlp.down_proj.weight"}, true),
                 MlxKvCache(context, window)});
         }
-        fc = proj({"fc.weight"});
+        fc = proj({"fc.weight"}, true);
         if (fc->apply(mx::zeros({1, 4 * D}, mx::bfloat16)).shape(1) != D) throw std::runtime_error("inkling2 MLX DFlash2: fc shape");
         fc_norm = vec("hidden_norm.weight"); norm = vec("norm.weight");
-        selector = Proj{std::nullopt, get("candidate_selector.hidden_projection.weight")};
+        selector = Proj{std::nullopt, get("candidate_selector.hidden_projection.weight"), std::nullopt, std::nullopt};
         predecessor = get("candidate_selector.predecessor_codebook"); successor = get("candidate_selector.successor_codebook");
         if (predecessor->shape(1) != rank || predecessor->shape(0) < V || successor->shape() != predecessor->shape())
             throw std::runtime_error("inkling2 MLX DFlash2: selector codebook shape");
         const uint32_t mask = uint32_t(dn("mask_token_id"));
         mask_row = f32(embed(mx::array(&mask, {1}, mx::uint32)));
-        mx::eval(*mask_row);
+        zero_id1 = mx::zeros({1, 16}, mx::uint32);
+        zero_un1 = mx::zeros({1, 16}, mx::float32);
+        mx::eval({*mask_row, *zero_id1, *zero_un1});
         if (mask_row->shape() != mx::Shape{1, D}) throw std::runtime_error("inkling2 MLX DFlash2: target width");
     }
     mx::array rms(const mx::array& x, const mx::array& w) const { return mx::fast::rms_norm(f32(x), w, eps); }
@@ -436,58 +563,74 @@ struct Inkling2MlxDFlash2::Impl {
         return mx::expand_dims(mx::transpose(mx::reshape(x, {x.shape(0), count, HD}), {1, 0, 2}), 0);
     }
     void commit(const mx::array& taps, int pos0) {
-        const int m = taps.shape(0);
+        int m = taps.shape(0);
         if (taps.ndim() != 3 || taps.shape(1) != 4 || taps.shape(2) != D) throw std::invalid_argument("inkling2 MLX DFlash2 taps");
-        // concat(taps 5, 23, 41, 48) -> fc -> hidden_norm: the context rows every layer projects to keys / values
-        auto ctx = bf16(rms(fc->apply(bf16(mx::reshape(taps, {m, 4 * D}))), *fc_norm));
-        const int kn = G * HD;
+        mx::array sub = taps;
+        const int win = layers.empty() ? 0 : layers[0].cache.window();
+        int drop = 0;
+        if (win > 0 && m > win) {
+            drop = m - win;
+            sub = mx::slice(taps, {drop, 0, 0}, {m, 4, D});
+            pos0 += drop;
+            m = win;
+        }
+        auto ctx = bf16(rms(fc->apply(bf16(mx::reshape(sub, {m, 4 * D}))), *fc_norm));
         for (auto& Y : layers) {
+            if (drop > 0) Y.cache.skip_window(drop);
             auto kv = Y.kv.apply(ctx);
-            Y.cache.append(heads(cols(kv, 0, kn), G, Y.k_norm, pos0), bf16(values(cols(kv, kn, 2 * kn), G)));
+            auto [k, v] = dflash_kv_heads(kv, Y.k_norm, G, pos0, eps, theta);
+            Y.cache.append(k, v);
             Y.cache.retain_window();
         }
     }
-    mx::array propose(const mx::array& x0, const mx::array& anchor, int P, int steps) {
-        if (steps < 1 || steps >= kBlock) throw std::invalid_argument("inkling2 MLX DFlash2 steps");
-        const int n = kBlock, qn = H * HD, kn = G * HD;
+    mx::array run_backbone(const mx::array& x0, int P) {
+        const int n = kBlock, qn = H * HD;
         auto x = mx::concatenate({f32(x0), mx::broadcast_to(*mask_row, {n - 1, D})}, 0);
         for (auto& Y : layers) {
-            // attention sublayer: conv(side 0) of the normed rows in, conv(side 1) of its output + the residual out, both
-            // from one kernel projection of the normed rows
             auto normed = bf16(rms(x, Y.in_norm));
             auto kernel = Y.attn_kernel.apply(normed);
-            auto input = dflash_conv(f32(normed), f32(kernel), Y.attn_base, group, 0);
-            auto qkv = Y.qkv.apply(bf16(input));
-            auto q = heads(cols(qkv, 0, qn), H, Y.q_norm, P);
-            auto k = heads(cols(qkv, qn, qn + kn), G, Y.k_norm, P);
-            auto v = bf16(values(cols(qkv, qn + kn, qn + 2 * kn), G));
-            auto [keys, vals] = Y.cache.peek(k, v);  // the context window, then the block's own rows (not causal)
+            auto input = dflash_conv(normed, kernel, Y.attn_base, group, 0);
+            auto qkv = Y.qkv.apply(input);
+            auto [q, k, v] = dflash_qkv_heads(qkv, Y.q_norm, Y.k_norm, H, G, P, eps, theta);
+            auto [keys, vals] = Y.cache.peek(k, v);
             auto att = mx::fast::scaled_dot_product_attention(q, keys, vals, 1.f / std::sqrt(float(HD)), "");
             att = mx::reshape(mx::transpose(mx::squeeze(att, 0), {1, 0, 2}), {n, qn});
-            x = dflash_conv(f32(Y.o.apply(bf16(att))), f32(kernel), Y.attn_base, group, 1, x);
-            // MLP sublayer, the same wrapping
+            x = dflash_conv(Y.o.apply(att), kernel, Y.attn_base, group, 1, x);
             normed = bf16(rms(x, Y.post_norm));
             kernel = Y.mlp_kernel.apply(normed);
-            input = dflash_conv(f32(normed), f32(kernel), Y.mlp_base, group, 0);
-            auto gu = f32(Y.gate_up.apply(bf16(input)));
-            auto g = cols(gu, 0, I), u = cols(gu, I, 2 * I);
-            auto act = bf16(mx::multiply(bf16(mx::multiply(g, mx::sigmoid(g))), u));
-            x = dflash_conv(f32(Y.down.apply(act)), f32(kernel), Y.mlp_base, group, 1, x);
+            input = dflash_conv(normed, kernel, Y.mlp_base, group, 0);
+            auto act = dflash_swiglu(Y.gate_up.apply(input), I);
+            x = dflash_conv(Y.down.apply(act), kernel, Y.mlp_base, group, 1, x);
         }
-        auto hid = bf16(rms(x, *norm));
-        // candidates: the target head over the real tokens (row 0, the anchor's, is not read by the walk)
-        auto logits = mx::contiguous(f32(cols(head(hid), 0, V)));
-        auto [ids, unary] = dflash_top16(logits);
+        return bf16(rms(x, *norm));
+    }
+    mx::array propose(const mx::array& x0, const mx::array& anchor, int P, int steps) {
+        if (steps < 1 || steps >= kBlock) throw std::invalid_argument("inkling2 MLX DFlash2 steps");
+        auto hid = run_backbone(x0, P);
+        auto hid_tail = mx::slice(hid, {1, 0}, {kBlock, D});
+        auto [ids_tail, unary_tail] = top16_head ? top16_head(hid_tail, V) : dflash_top16(head(hid_tail), V);
+        auto ids = mx::concatenate({*zero_id1, ids_tail}, 0);
+        auto unary = mx::concatenate({*zero_un1, unary_tail}, 0);
         auto gate = f32(selector->apply(hid));
         auto succ = f32(mx::take(*successor, ids, 0));
-        auto anchor_id = mx::reshape(mx::astype(anchor, mx::uint32), {});
         trace = Trace{f32(hid), ids, unary};
+        auto anchor_id = mx::reshape(mx::astype(anchor, mx::uint32), {});
         return dflash_select(ids, unary, gate, succ, *predecessor, anchor_id, steps);
+    }
+    std::array<mx::array, 5> propose_tree(const mx::array& x0, const mx::array& anchor, int P, int nodes, int children, float tau) {
+        auto hid = run_backbone(x0, P);
+        const int tail_rows = std::min(kBlock - 1, std::max(1, nodes - 1));
+        auto hid_tail = mx::slice(hid, {1, 0}, {1 + tail_rows, D});
+        auto [ids_tail, unary_tail] = top16_head ? top16_head(hid_tail, V) : dflash_top16(head(hid_tail), V);
+        auto gate_tail = selector->apply(hid_tail);
+        auto anchor_id = mx::reshape(mx::astype(anchor, mx::uint32), {});
+        return dflash_select_tree_fast(ids_tail, unary_tail, gate_tail, *successor, *predecessor, anchor_id, nodes, children, tau, 1.0f);
     }
 };
 
-Inkling2MlxDFlash2::Inkling2MlxDFlash2(const std::string& folder, int context, int vocab, Head head, Embed embed, bool bf16_projections)
-    : p_(std::make_unique<Impl>(folder, context, vocab, std::move(head), embed, bf16_projections)) {}
+Inkling2MlxDFlash2::Inkling2MlxDFlash2(const std::string& folder, int context, int vocab, Head head, Embed embed,
+                                       bool bf16_projections, Top16Head top16_head)
+    : p_(std::make_unique<Impl>(folder, context, vocab, std::move(head), embed, bf16_projections, std::move(top16_head))) {}
 Inkling2MlxDFlash2::~Inkling2MlxDFlash2() = default;
 bool Inkling2MlxDFlash2::is_drafter_folder(const std::string& path) {
     namespace fs = std::filesystem;
@@ -496,8 +639,14 @@ bool Inkling2MlxDFlash2::is_drafter_folder(const std::string& path) {
     try { return HfFolder(path).architecture() == "DFlash2DraftModel"; } catch (const std::exception&) { return false; }
 }
 void Inkling2MlxDFlash2::commit(const mx::array& taps, int pos0) { p_->commit(taps, pos0); }
+int Inkling2MlxDFlash2::window() const { return p_->layers.empty() ? 0 : p_->layers[0].cache.window(); }
+void Inkling2MlxDFlash2::skip(int n) { for (auto& Y : p_->layers) Y.cache.skip_window(n); }
 mx::array Inkling2MlxDFlash2::propose(const mx::array& x0, const mx::array& anchor, int position, int steps) {
     return p_->propose(x0, anchor, position, steps);
+}
+std::array<mx::array, 5> Inkling2MlxDFlash2::propose_tree(const mx::array& x0, const mx::array& anchor, int position,
+                                                          int nodes, int children, float tau) {
+    return p_->propose_tree(x0, anchor, position, nodes, children, tau);
 }
 std::vector<mx::array> Inkling2MlxDFlash2::state() const {
     std::vector<mx::array> out;

@@ -1,4 +1,5 @@
 // DFlash2 kernels vs CPU references.
+#include "attn_route.hpp"
 #include "dflash_kernels.cuh"
 #include "qwen2_kernels.cuh"
 #include "qwen35_kernels.cuh"
@@ -112,6 +113,9 @@ void quant_ref(const float * x, uint8_t * y) {
 
 int main() {
     std::mt19937 g(5);
+    // the turbo / TQ3 KV attention kernels need sm_80 (no Volta kernels): their checks are skipped below sm_80
+    const bool volta = tqllm_dev::attn_volta();
+    auto skip = [](const char * name) { std::printf("%-18s skipped: no Volta kernel for this KV format\n", name); };
     std::normal_distribution<float> nd;
     { // quantizer: fraction of blocks bit-identical to the reference (float op order may flip rare ties)
         const int nb = 4096;
@@ -306,7 +310,8 @@ int main() {
             verdict(name, std::sqrt(se / sr) < 5e-3, d);
         }
     }
-    { // asymmetric Q8-K / Turbo3-V cache writer and attention against CPU reference
+    if (volta) skip("attn_mq_turbo3v");
+    else { // asymmetric Q8-K / Turbo3-V cache writer and attention against CPU reference
         const int heads = 24, kvh = 4, D = 256, seq0 = 37, nq = 8, n = seq0 + nq, ctx = n;
         std::vector<bf16> q(size_t(nq) * heads * D), k(size_t(n) * kvh * D), v(k.size());
         for (auto & x : q) x = __float2bfloat16_rn(nd(g));
@@ -413,7 +418,7 @@ int main() {
         std::snprintf(d, sizeof(d), "attention %.2e; V %.3f; ref mismatches %d/%d", std::sqrt(se / sr), std::sqrt(vse / vsr), vbytes_bad, vnorm_bad);
         verdict("attn_mq_turbo3v", std::sqrt(se / sr) < 8e-3 && std::sqrt(vse / vsr) < 0.4 && vbytes_bad == 0 && vnorm_bad == 0, d);
     }
-    for (int v4 = 0; v4 < 2; ++v4) { // Turbo4-K / Turbo3-V (v4 = 0) or Turbo4-V cache writer + attention vs CPU
+    for (int v4 = 0; v4 < 2 && !volta; ++v4) { // Turbo4-K / Turbo3-V (v4 = 0) or Turbo4-V cache writer + attention vs CPU
         const int heads = 24, kvh = 4, D = 256, seq0 = 45, nq = 8, n = seq0 + nq;
         const int MAG[8] = {6, 18, 31, 44, 58, 75, 96, 127};
         const float B16[7] = {0.022824f, 0.046174f, 0.070671f, 0.097164f, 0.127026f, 0.162947f, 0.212203f};
@@ -528,7 +533,8 @@ int main() {
                       std::sqrt(kse / ksr), code_bad, scale_bad);
         verdict(v4 ? "attn_t4kv" : "attn_t4k_turbo3v", std::sqrt(se / sr) < 1.2e-2 && std::sqrt(kse / ksr) < 0.12 && code_bad <= 4 && scale_bad == 0, d);
     }
-    { // Turbo4 K+V prefill attention (one launch, FA-style) vs the verify kernel in 8-query groups
+    if (volta) skip("attn_t4kv(_prefill)");
+    else { // Turbo4 K+V prefill attention (one launch, FA-style) vs the verify kernel in 8-query groups
         const int heads = 24, kvh = 4, D = 256, nq = 300, n = 1000, s0 = n - nq + 1;
         std::vector<bf16> q(size_t(nq) * heads * D), k(size_t(n) * kvh * D), v(k.size());
         for (auto & x : q) x = __float2bfloat16_rn(nd(g));
@@ -588,7 +594,8 @@ int main() {
             verdict(shape ? "attn_tq3kv_prefill" : "attn_tq3kv_verify", std::isfinite(se) && std::sqrt(se / sr) < 1.5e-2, d);
         }
     }
-    { // TQ3 K + 2-bit V: the K path is shared; compare attention against the established TQ3 K/V path.
+    if (volta) skip("attn_tq3k_tq2v");
+    else { // TQ3 K + 2-bit V: the K path is shared; compare attention against the established TQ3 K/V path.
         const int heads = 24, kvh = 4, D = 256, n = 1000;
         std::vector<bf16> k(size_t(n) * kvh * D), v(k.size());
         for (auto & x : k) x = __float2bfloat16_rn(nd(g) * 2.f);

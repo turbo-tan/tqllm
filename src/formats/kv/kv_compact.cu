@@ -2,6 +2,7 @@
 // TQ3 rotated basis, one log-weight bias per row and KV head) fitted to the layer's recent queries so attention to the
 // block keeps its output and its mass. Runs on the GPU while the server is idle (cuBLAS + cuSOLVER, FP32).
 // Idea: Fast KV Compaction via Attention Matching (arXiv 2602.16284); this code is written from the published description.
+#include "common.cuh"  // set_dyn_smem
 #include "qwen35_kernels.cuh"
 
 #include <cublas_v2.h>
@@ -306,7 +307,7 @@ void kv_topm_select(const float * mass, int nb, int m, int succ, int * sel, cuda
     const int bytes = P * 8;
     static int configured = 0;
     if (bytes > configured) {
-        cudaFuncSetAttribute(topm_select_k, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        tqllm_dev::set_dyn_smem(topm_select_k, bytes, "topm_select_k");
         configured = bytes;
     }
     topm_select_k<<<1, 1024, bytes, s>>>(mass, nb, m, succ, sel);

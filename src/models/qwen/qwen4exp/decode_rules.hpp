@@ -378,6 +378,15 @@ inline int reused_read_rows(bool from_reply_state, int tail_rows, int new_tokens
     if (from_reply_state && new_tokens < 256) return std::min(chunk, 8);
     return tail_rows > 0 && !from_reply_state ? std::min(chunk, tail_rows) : chunk;
 }
+// The rows a prompt's chunks are cut with (chunk_end in fn_engine_prefill.cpp): a turn prompt reads the plan's chunk on
+// its message grid (the snapshot's tail rows do not apply), any other prompt reused_read_rows. Every user of the cut (the
+// first chunk's early host prep, the layer-outer spans, the chunk loop) takes it from here: the host prep cut its first
+// chunk with reused_read_rows for turn prompts too, so a chat resumed at a kept state whose read had another chunk
+// (snap_rows_ of an earlier, shorter turn) prepared other tokens than the loop read ("prefill host prep was made for other
+// tokens", HTTP 500: Qwen4-35B-A3B, 16384 of 114023 reused after a 32K turn; the idle prefill of long replies too).
+inline int prompt_step_rows(bool turn, bool from_reply_state, int tail_rows, int new_tokens, int chunk) {
+    return turn ? chunk : reused_read_rows(from_reply_state, tail_rows, new_tokens, chunk);
+}
 // --prompt-cache with one sequence: its kept K/V is sized for this request plus room for the next turn (the reply, up to
 // max_tokens, and a new message), not for the slot context (a full context's state costs the banks 27 slots per layer on a
 // 24 GB card). A turn that outgrows it prefills afresh at its own size.
@@ -586,6 +595,12 @@ inline std::vector<int> copy_draft(const std::vector<int> & ctx, const std::vect
     if (auto d = search(ctx, int(ctx.size()) - n - 1); !d.empty()) return d;
     for (const auto * h : history) if (h && int(h->size()) > n) if (auto d = search(*h, int(h->size()) - n - 1); !d.empty()) return d;
     return {};
+}
+
+// An MTP GGUF that repeats a trunk tensor outside its MTP block (llama.cpp's Qwen4 MTP file carries token_embd / output
+// copies): the trunk's copy serves when type and shape agree; a differing copy is an error (which would the MTP use?).
+inline bool mtp_copy_of_trunk(uint32_t trunk_type, const std::vector<uint64_t> & trunk_ne, uint32_t mtp_type, const std::vector<uint64_t> & mtp_ne) {
+    return trunk_type == mtp_type && trunk_ne == mtp_ne;
 }
 
 // Rows a decode layer call may have for the CPU expert pool to serve its misses (its pinned input / output buffers).

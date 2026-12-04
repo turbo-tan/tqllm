@@ -24,6 +24,11 @@ int main() {
               "split: every rank takes the smallest bank over all ranks, in any rank order");
         check(split_batch_drafts(8, 4, 10, {150}, 512) == batch_drafts(8, 4, 10, 150, 512), "one rank: as batch_drafts");
     }
+    {  // an MTP GGUF's copies of trunk tensors (Qwen4: token_embd / output): skipped when identical, refused when they differ
+        check(mtp_copy_of_trunk(30, {2048, 248320}, 30, {2048, 248320}), "mtp copy: same type and shape -> the trunk's serves");
+        check(!mtp_copy_of_trunk(30, {2048, 248320}, 8, {2048, 248320}), "mtp copy: another type is refused");
+        check(!mtp_copy_of_trunk(30, {2048, 248320}, 30, {2048, 1000}), "mtp copy: another shape is refused");
+    }
     {  // --split layer admission: rank 1 short of K/V memory while rank 0 has room (11-30) -> every rank refuses
         check(!split_admit({1, 0}) && !split_admit({0, 1}), "split: refused on every rank when any rank has no room");
         check(split_admit({1, 1}) && split_admit({1}) && !split_admit({0}), "split: admitted when every rank has room; one rank as before");
@@ -784,6 +789,26 @@ int main() {
         threw = false;
         try { image_rope_positions(8, {{4, 1, 1}, {2, 1, 1}}, &end); } catch (const std::invalid_argument &) { threw = true; }
         check(threw, "images out of order are refused");
+    }
+    {   // the first chunk's early host prep cuts the chunk the loop reads (prompt_step_rows; Qwen4-35B-A3B, a 32K chat then a
+        // 114K prompt sharing its first 16384 tokens: "prefill host prep was made for other tokens", HTTP 500)
+        // P0: the grid state at 16384 of the first message (the files); tail: snap_rows_ left by the idle prefill of the
+        // returned answer (its own short chunk, turn_min_chunk), which the restore of the grid state does not swap
+        const int P = 114023, P0 = 16384, grid = 16384, chunk = 16384, tail = turn_min_chunk(700);
+        const std::vector<int> s = {31000, 31950, 70000, 114000};  // message starts past kTurnMin
+        const int T = P - P0;
+        auto cut = [&](int b, int rows) { return turn_piece_end(s, b, P, std::min(grid, rows)); };  // chunk_end, turn prompt
+        const int loop_rows = prompt_step_rows(true, false, tail, T, chunk);
+        check(loop_rows == chunk, "turn prompt: chunks of the plan's chunk, the snapshot's tail rows do not apply");
+        check(cut(P0, reused_read_rows(false, tail, T, chunk)) != cut(P0, loop_rows),
+              "turn prompt: the old prep cut (reused_read_rows) differs from the loop's first chunk (the failure this guards)");
+        check(cut(P0, prompt_step_rows(true, false, tail, T, chunk)) == cut(P0, loop_rows) && cut(P0, loop_rows) == 31000,
+              "turn prompt: the prep's first chunk is the loop's (to the next message start)");
+        for (const bool live : {false, true})
+            for (const int t : {0, 8, 2048})
+                for (const int n : {29, 300, 35924})
+                    check(prompt_step_rows(false, live, t, n, 9216) == reused_read_rows(live, t, n, 9216),
+                          "other prompts: reused_read_rows, as before");
     }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

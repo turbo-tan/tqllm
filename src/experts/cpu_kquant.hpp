@@ -9,24 +9,37 @@
 
 namespace tqllm { namespace cpu {
 
-// x = q[k] * d[k / block], with sums per 16 values for K-quant min terms
+// x quantised per `block` values (256; 32 only for Q8_0 / NVFP4): q[k], d[k / block] (x = q * d), sums of q per 16 values
+// (the K-quant min terms); qk: q in the nibble order of the native K4 / K5 / K6 codes (per 64 values: the low nibbles' 32
+// values, then the high nibbles')
 struct Xq {
     int cols = 0, block = 256;
-    std::vector<int8_t> q;
+    std::vector<int8_t> q, qk;
     std::vector<float> d;
     std::vector<int16_t> sum16;
 };
 void quantize_x(const float * x, int cols, Xq & out, int block = 256);  // block 32 only for Q8_0/NVFP4
 
-// GGML type ids: Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, NVFP4 40 (ggml's: per 64, 4 UE4M3 scales; no K-quant mins)
+// GGML type ids: Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, NVFP4 40 (ggml's: per 64, 4 UE4M3 scales; no K-quant mins).
+// Engine ids of the native layouts the Q4_K / Q5_K / Q6_K loaders produce (src/formats/weight/kpack.hpp): K4 1003, K5 1010,
+// K6 1011, codes in W and the per-256 header (K4 / K5: the GGUF block's 16 bytes; K6: 16 int8 scales + FP16 d + 2 pad) in
+// aux. They give bit-identical results to the GGUF block of the same values: the pinned host-expert set is read in place.
+constexpr uint32_t kK4 = 1003, kK5 = 1010, kK6 = 1011;
 bool kq_supported(uint32_t type);
 int64_t kq_row_bytes(uint32_t type, int cols);
-// y[r] = dot(row r of W, x) for rows [r0, r1); W is rows x cols in the GGUF layout of `type`
-void kq_matvec(uint32_t type, const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y);
-// m activations at once (prompt chunks): y[j][r - r0] = dot(row r, x[j]), each block unpacked once; for every j exactly
-// kq_matvec's result (same integer sums, same float steps in the same order)
+int64_t kq_aux_row_bytes(uint32_t type, int cols);  // 0: the GGUF layouts keep their scales inside the block
+// y[r] = dot(row r of W, x) for rows [r0, r1); W is rows x cols in the layout of `type` (aux: K4 / K5 / K6 headers)
+void kq_matvec(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, const Xq & x, int r0, int r1, float * y);
+// m activations at once (prompt chunks, GGUF layouts): y[j][r - r0] = dot(row r, x[j]), each block unpacked once; for every
+// j exactly kq_matvec's result (same integer sums, same float steps in the same order)
 void kq_matmul(uint32_t type, const uint8_t * W, int cols, const Xq * const * x, int m, int r0, int r1, float * const * y);
 // the same with the portable loop (reference, and the path on CPUs without AVX2)
-void kq_matvec_scalar(uint32_t type, const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y);
+void kq_matvec_scalar(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, const Xq & x, int r0, int r1, float * y);
+inline void kq_matvec(uint32_t type, const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
+    kq_matvec(type, W, nullptr, cols, x, r0, r1, y);
+}
+inline void kq_matvec_scalar(uint32_t type, const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
+    kq_matvec_scalar(type, W, nullptr, cols, x, r0, r1, y);
+}
 
 }}  // namespace tqllm::cpu

@@ -125,9 +125,9 @@ void DecodeModel::stage_prefetch(PrefillStage & st, MixedExpertCache & cache, in
 }
 
 void DecodeModel::stage_restart(PrefillStage & st, MixedExpertCache & cache, int layer) {
-    if (st.layer != layer || st.cache != &cache || st.plan.size() <= size_t(st.K)) return;  // one group stays staged
+    if (st.K <= 0 || st.layer != layer || st.cache != &cache || st.plan.size() <= size_t(st.K)) return;  // one group stays staged
     st.plan = stage_plan(cache, layer); st.issued = 0;
-    const int groups = int((st.plan.size() + size_t(st.K) - 1) / size_t(st.K));
+    const int groups = st.K > 0 ? int((st.plan.size() + size_t(st.K) - 1) / size_t(st.K)) : 0;
     for (; st.issued < std::min(groups, 2); ++st.issued) stage_upload(st, cache, layer, st.issued);
 }
 
@@ -142,7 +142,7 @@ void DecodeModel::stage_begin(PrefillStage & st, MixedExpertCache & cache, int l
     if (need > st.half_bytes) { stage_alloc(st, need, st.K); st.cache = &cache; st.layer = layer; st.issued = 0; }  // before any upload
     if (st.outer && lay.host_tier) ring_take(st, cache, layer, lay.block);
     st.plan = stage_plan(cache, layer);
-    const int groups = int((st.plan.size() + size_t(st.K) - 1) / size_t(st.K));
+    const int groups = st.K > 0 ? int((st.plan.size() + size_t(st.K) - 1) / size_t(st.K)) : 0;
     for (; st.issued < std::min(groups, 2); ++st.issued) stage_upload(st, cache, layer, st.issued);
 }
 
@@ -170,11 +170,16 @@ void DecodeModel::release_prefill() {
 void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * ple_rows, MixedExpertCache & cache, AttentionState * att_override,
                                 __nv_bfloat16 * wide_b) {
     const int sub = std::max(16, cp.rt.sub_req > 0 ? std::min(cp.run.tune.sub, cp.rt.sub_req) : cp.run.tune.sub),
-              stage_k = std::max(1, cp.rt.prefill_stage > 0 ? cp.rt.prefill_stage : cp.run.tune.stage);
+              stage_k = cp.rt.prefill_stage < 0 ? 0 : (cp.rt.prefill_stage > 0 ? cp.rt.prefill_stage : cp.run.tune.stage);
     const int K = c.topk, A = n * K, E = c.experts, ff = c.expert_ff;
     auto & st = stage();
     st.blocks = cp.rt.expert_blocks ? &cp.rt.expert_blocks : nullptr;
-    if (!st.copy || st.K != stage_k) {  // staging banks sized for the largest expert block of any layer
+    auto stage_early = [&](int l) {
+        return cache.bank_ready(l) || (size_t(l) < pf_borrowed.size() && pf_borrowed[size_t(l)] && cache.has_layout(l));
+    };
+    const bool needs_stage = stage_k > 0 && (!cache.bank_ready(layer) || cache.slots(layer) < E ||
+                                             (size_t(layer) < pf_borrowed.size() && pf_borrowed[size_t(layer)]));
+    if (needs_stage && (!st.copy || st.K != stage_k)) {  // staging banks sized for the largest expert block of any layer
         size_t need = 0;
         for (int l = 0; l < c.layers; ++l) {
             if (!cache.bank_ready(l) && !cache.has_layout(l)) continue;
@@ -190,10 +195,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
                    grow(pf_axq, size_t(A) * ff); grow(pf_axs, size_t(A) * (ff / 32)); grow(pf_axsum, size_t(A) * (ff / 32) * 2); }
     // a layer's streamed experts are queued before its routing is known (borrowed layers too: no bank, every expert
     // streamed), so their copies overlap the dense part instead of starting after the routing readback
-    auto stage_early = [&](int l) {
-        return cache.bank_ready(l) || (size_t(l) < pf_borrowed.size() && pf_borrowed[size_t(l)] && cache.has_layout(l));
-    };
-    if (st.copy && stage_early(layer)) stage_begin(st, cache, layer);  // usually queued by the previous layer already
+    if (needs_stage && st.copy && stage_early(layer)) stage_begin(st, cache, layer);  // usually queued by the previous layer already
     if (tqllm::debug_on("mem")) {
         size_t fr = 0, tot = 0; ck(cudaMemGetInfo(&fr, &tot));
         cudaMemPool_t pool; uint64_t res = 0, used = 0; ck(cudaDeviceGetDefaultMemPool(&pool, 0));
@@ -235,13 +237,16 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     } else if (!cache.bank_ready(layer)) {  // first use of this layer: its bank takes the most routed experts (later decode hits)
         std::vector<int> top = tqllm::flashnext::bank_experts(cnt, layer, size_t(cache.plan_slots(layer)), cp.rt.cpu_owned); std::sort(top.begin(), top.end());
         cache.prepare(layer, top); ck(cudaStreamSynchronize(nullptr));
-        { size_t off[6]; const auto lay = cache.bank_layout(layer); stage_offsets(lay, stage_k, off);
-          const size_t need = off[5] + align256(size_t(stage_k) * lay.piece[5]);
-          if (!st.copy || st.K != stage_k || need > st.half_bytes) stage_alloc(st, std::max(st.half_bytes, need), stage_k); }
-        stage_begin(st, cache, layer);
+        if (stage_k > 0) {
+            size_t off[6]; const auto lay = cache.bank_layout(layer); stage_offsets(lay, stage_k, off);
+            const size_t need = off[5] + align256(size_t(stage_k) * lay.piece[5]);
+            if (!st.copy || st.K != stage_k || need > st.half_bytes) stage_alloc(st, std::max(st.half_bytes, need), stage_k);
+            stage_begin(st, cache, layer);
+        }
     }
     const auto lay = cache.bank_layout(layer);
-    size_t need = 0; { size_t off[6]; stage_offsets(lay, st.K, off); need = off[5] + align256(size_t(st.K) * lay.piece[5]); }
+    size_t need = 0;
+    if (st.K > 0) { size_t off[6]; stage_offsets(lay, st.K, off); need = off[5] + align256(size_t(st.K) * lay.piece[5]); }
     require(need <= st.half_bytes, "layer-major prefill: staging bank too small for this layer");
     // the groups already queued stay (copied before the routing was known); the rest of the plan is the routed experts
     // the bank does not hold
@@ -251,7 +256,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     // without a prepacked file every routed expert goes through the bank (prepare loads the missing ones)
     for (int e = 0; e < E; ++e) if (cnt[size_t(e)] && !planned[size_t(e)]) (cache.resident(layer, e) || !lay.streamable() ? hot : st.plan).push_back(e);
     require(st.plan.empty() || lay.streamable(), "layer-major prefill: experts to stream but no prepacked expert file (--experts)");
-    const int groups = int((st.plan.size() + size_t(st.K) - 1) / size_t(st.K));
+    const int groups = st.K > 0 ? int((st.plan.size() + size_t(st.K) - 1) / size_t(st.K)) : 0;
     for (; st.issued < std::min(groups, 2); ++st.issued) stage_upload(st, cache, layer, st.issued);
     // per-slot assignment lists of every pass, uploaded once: [counts W][groups W x cap]
     struct Pass { int W, cap; size_t at; std::vector<int> slot_of; };
@@ -295,18 +300,21 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     // the rest. Gate/up read the layer's tokens quantised once; the down input is quantised per pass into pf_eg (dead
     // after the swiglu: the next pass rewrites its own gate rows first).
     auto mmq_on = [&](const Mat & mm) { return tqllm_cuda::mmq_supports(mm.fmt->u4h_id(), mm.cols); };
+    auto mmq_ds4 = [](int fmt) { return fmt == 1 || fmt == 6 || fmt == 11; };
+    const bool gu_ds4 = mmq_ds4(cache.bank_mat(layer, 0).fmt->u4h_id());
     // the q8_1 tiles of the gate/up input and the tile lists live in the prefill arena: the dense part handed it back
     ArenaMark mmq_scratch; std::unique_ptr<Device<uint8_t>> pf_mq; std::unique_ptr<Device<int2>> pf_tiles;
     {
         size_t nt = 1; for (const auto & ps : passes) nt = std::max(nt, size_t(tqllm_cuda::mmq_max_tiles(ps.cap, ps.W)));
         pf_mq = std::make_unique<Device<uint8_t>>(tqllm_cuda::mmq_act_bytes(n, h)); pf_tiles = std::make_unique<Device<int2>>(nt);
-        tqllm_cuda::mmq_quantize_act(pf_xr->p, n, h, pf_mq->p, nullptr);
+        tqllm_cuda::mmq_quantize_act(pf_xr->p, n, h, pf_mq->p, nullptr, gu_ds4);
     }
     static int mmq_checks = tqllm::debug_cstr("pf_mmq_check") ? std::atoi(tqllm::debug_cstr("pf_mmq_check")) : 0;
     auto gemm_mmq = [&](const Mat & mm, const void * yq, int ny, int div, __nv_bfloat16 * y, int rows, const Pass & ps,
                         const __nv_bfloat16 * gate = nullptr, __half * act = nullptr, int fmt_override = -1) {
         const int id = fmt_override >= 0 ? fmt_override : mm.fmt->u4h_id();
         if (!tqllm_cuda::mmq_supports(id, mm.cols)) return false;
+        if (div > 1 && mmq_ds4(id) != gu_ds4) return false;
         const bool ok = tqllm_cuda::mmq_expert_gemm(id, static_cast<const uint8_t *>(mm.p), mm.aux, fmt_override < 0 && cp.run.tile_experts && tqllm_cuda::tiled_block_bytes(id),
                                            rows, mm.cols, pf_idx->p + ps.at, st.idx_host + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W,
                                            div, yq, ny, y, pf_tiles->p, int(pf_tiles->count), nullptr, gate, act);
@@ -332,29 +340,47 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         }
         return ok;
     };
+    const Mat m0_fmt = cache.bank_mat(layer, 0);
+    const bool rot_x = !pf_int8 && !mmq_on(m0_fmt) && m0_fmt.fmt && m0_fmt.fmt->has_expert_gemm_rot();
+    if (rot_x) m0_fmt.fmt->rot128_rows(pf_xr->p, pf_xr->p, n, h, nullptr);
+    auto gemm_rot = [&](const Mat & mm, const __half * x, __nv_bfloat16 * y, int rows, const Pass & ps, bool per_expert) {
+        if (rot_x && mm.fmt && mm.fmt->expert_gemm_rot(mm, x, y, rows, pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W, K, per_expert, nullptr))
+            return;
+        gemm(mm, x, y, rows, ps, per_expert);
+    };
     auto run_pass = [&](const Mat (&m)[3], const Pass & ps) {
         // int8 per projection where the format has the kernel; the fp16 kernel otherwise (same inputs, same outputs)
         const int8_t * xq = pf_int8 ? pf_xq->p : nullptr; const float * xs = pf_int8 ? pf_xs->p : nullptr; const int16_t * xsum = pf_int8 ? pf_xsum->p : nullptr;
         if (!gemm_mmq(m[0], pf_mq->p, n, K, pf_eg->p, ff, ps, nullptr, nullptr, -1) && !gemm_i8(m[0], xq, xs, xsum, pf_eg->p, ff, ps, false))
-            gemm(m[0], pf_xr->p, pf_eg->p, ff, ps, false);
+            gemm_rot(m[0], pf_xr->p, pf_eg->p, ff, ps, false);
         // up on MMQ: the swiglu runs in its epilogue (pf_ax written directly, pf_eu untouched); the other paths keep the pass
         if (!gemm_mmq(m[1], pf_mq->p, n, K, pf_eu->p, ff, ps, pf_eg->p, pf_ax->p, -1)) {
-            if (!gemm_i8(m[1], xq, xs, xsum, pf_eu->p, ff, ps, false)) gemm(m[1], pf_xr->p, pf_eu->p, ff, ps, false);
+            if (!gemm_i8(m[1], xq, xs, xsum, pf_eu->p, ff, ps, false)) gemm_rot(m[1], pf_xr->p, pf_eu->p, ff, ps, false);
             tqllm_cuda::fn_swiglu_bf16_h_groups(pf_eg->p, pf_eu->p, pf_ax->p, pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.W, ps.cap, ff, nullptr);
         }
         if (mmq_on(m[2])) {
             static_assert(sizeof(__nv_bfloat16) == 2, "pf_eg holds the down q8_1 tiles");
             require(tqllm_cuda::mmq_act_bytes(A, ff) <= size_t(A) * ff * 2, "layer-major MMQ: down tiles larger than pf_eg");
-            tqllm_cuda::mmq_quantize_act_rows(pf_ax->p, A, ff, pf_idx->p + ps.at + ps.W, pf_idx->p + ps.at, ps.cap, ps.W, pf_eg->p, nullptr);
+            tqllm_cuda::mmq_quantize_act_rows(pf_ax->p, A, ff, pf_idx->p + ps.at + ps.W, pf_idx->p + ps.at, ps.cap, ps.W, pf_eg->p, nullptr,
+                                              mmq_ds4(m[2].fmt->u4h_id()));
             require(gemm_mmq(m[2], pf_eg->p, A, 1, pf_ed->p, h, ps, nullptr, nullptr, -1), "layer-major MMQ: down GEMM failed");
             return;
         }
         if (pf_int8) tqllm_cuda::k_quant_act_rows(pf_ax->p, pf_idx->p + ps.at + ps.W, pf_idx->p + ps.at, ps.cap, ps.W, 0, ff, pf_axq->p, pf_axs->p, pf_axsum->p, nullptr, pf_int8);
-        if (!gemm_i8(m[2], pf_int8 ? pf_axq->p : nullptr, pf_int8 ? pf_axs->p : nullptr, pf_int8 ? pf_axsum->p : nullptr, pf_ed->p, h, ps, true)) gemm(m[2], pf_ax->p, pf_ed->p, h, ps, true);
+        if (!gemm_i8(m[2], pf_int8 ? pf_axq->p : nullptr, pf_int8 ? pf_axs->p : nullptr, pf_int8 ? pf_axsum->p : nullptr, pf_ed->p, h, ps, true)) {
+            if (rot_x && m[2].fmt && m[2].fmt->has_expert_gemm_rot()) {
+                __half * ax_rot = reinterpret_cast<__half *>(pf_eg->p);
+                m[2].fmt->rot128_rows(pf_ax->p, ax_rot, A, ff, nullptr);
+                gemm_rot(m[2], ax_rot, pf_ed->p, h, ps, true);
+            } else {
+                gemm(m[2], pf_ax->p, pf_ed->p, h, ps, true);
+            }
+        }
     };
     size_t pi = 0;
     if (!hot.empty()) { const Mat m[3] = {cache.bank_mat(layer, 0), cache.bank_mat(layer, 1), cache.bank_mat(layer, 2)}; run_pass(m, passes[pi++]); }
-    size_t off[6]; stage_offsets(lay, st.K, off);
+    size_t off[6] = {};
+    if (st.K > 0) stage_offsets(lay, st.K, off);
     const int next = layer + 1 < c.layers ? layer + 1 : -1;
     for (int g = 0; g < groups; ++g) {
         const int b = (g + st.half0) & 1; ck(cudaStreamWaitEvent(nullptr, st.ready[b], 0));
@@ -390,7 +416,9 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     lmark(2);
     // queue the next layer's first groups now: they land while this layer finishes and the next one's dense part runs
     if (pf_hold_next) {}  // step_outer: the next chunk of this layer reads the same staged experts
-    else if (next >= 0 && stage_early(next)) stage_begin(st, cache, next); else st.layer = -1;
+    else if (next >= 0 && stage_k > 0 && st.copy && stage_early(next) && (!cache.bank_ready(next) || cache.slots(next) < E || (size_t(next) < pf_borrowed.size() && pf_borrowed[size_t(next)])))
+        stage_begin(st, cache, next);
+    else st.layer = -1;
     // combine and the hyper-connection update per sub-chunk (rows of `wide` replaced)
     // --ablate: the FFN output loses coef[t] * dir in the combine (fn_ablate.hpp; coef from the same FFN rows)
     const auto & ab = tqllm::flashnext::ablation();

@@ -15,6 +15,7 @@
 // step. Per row and column the k split, MMA order and 8-warp reduction do not depend on MT, PF, the grid or the column
 // count: the same numbers in every configuration (tests/tqv12_format.cu).
 #include "common.cuh"
+#include "device_caps.hpp"
 #include "quant_kernels.cuh"
 
 #include <cuda_bf16.h>
@@ -237,6 +238,7 @@ void tqv12_go(const uint4 * w, const __half * sc, const __half * xh, OUT * y, in
 template <class OUT>
 void tqv12_launch(const uint8_t * w, const __half * sc, const __half * xh, OUT * y, int rows, int k, int nc, int ldy, int variant,
                   cudaStream_t s) {
+    tqllm::require_mma("tqv12_launch");
     if (k % 128) throw std::invalid_argument("tqv12_matvec: k must be a multiple of 128");
     if (nc < 1 || nc > 16) throw std::invalid_argument("tqv12_matvec: 1..16 columns");
     if (ldy == 0) ldy = rows;
@@ -316,8 +318,7 @@ namespace tqvg {
 constexpr int BM = 128, BN = 64, BK = 128, LDS = BK + 8;
 constexpr size_t kSmem = size_t(BM + BN) * LDS * sizeof(__half);
 __device__ __forceinline__ void mma16816(uint32_t (&d)[2], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-                 : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    tqllm_dev::mma_f16acc_k16r(d[0], d[1], a[0], a[1], a[2], a[3], b[0], b[1]);
 }
 }  // namespace tqvg
 
@@ -434,9 +435,10 @@ void tqv12_dequant_h(const uint8_t * w, const __half * sc, __half * out, int row
 }
 void tqv12_gemm_h(const uint8_t * w, const __half * sc, const __half * xh, __nv_bfloat16 * y, int rows, int k, int n, int ldy,
                   cudaStream_t s) {
+    tqllm::require_mma("tqv12_gemm_h");
     if (k % 128 || n < 1 || rows < 1) throw std::invalid_argument("tqv12_gemm_h: k % 128 == 0, n >= 1");
     static const bool attr = [] {
-        cudaFuncSetAttribute(tqv12_gemm_h_k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(tqvg::kSmem));
+        tqllm_dev::set_dyn_smem(tqv12_gemm_h_k, int(tqvg::kSmem), "tqv12_gemm_h_k");
         return true;
     }();
     (void)attr;

@@ -7,6 +7,7 @@
 // (the engine's matvec_f32) returns exactly those bf16 values widened, at the codec seam and through the registry.
 // No llama-paw needed here (that bit-match lives in the porting notes).
 #include "int8_gemm.cuh"
+#include "device_caps.hpp"
 #include "window.hpp"
 #include "x3.cuh"
 #include "weight_format.hpp"
@@ -535,6 +536,7 @@ void format_dequant_rows_h() {
 }  // namespace
 
 int main() {
+    tqllm::skip_test_without_mma("x3_format");
     int count = 0;
     const x3::X3Codec* table = x3::x3_codec_table(count);
     check(count >= 10, "codec table has the mul1 K rows (K1.0..K6.0) + testscalar");

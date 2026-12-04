@@ -49,6 +49,7 @@ private:
     bool marks_in_letters_ = false;  // Qwen3.5 pre-tokenizer: \p{M} joins letter runs
     bool o200k_ = false;             // MiniMax-M3 pre-tokenizer: o200k-style case-aware letter runs
     bool digits3_ = false;           // GLM-4 / GLM-5 pre-tokenizer: digit runs of up to 3
+    bool ignore_merges_ = false;     // Qwen4 (pre "qwen4", tiktoken-style): a pre-token that is a vocabulary piece is one token
     std::vector<std::tuple<uint32_t, uint32_t, uint8_t>> case_ranges_;  // 16 = Lu / Lt, 32 = Ll
     uint8_t letter_case(uint32_t cp) const;
     std::vector<std::string> pretokenize_o200k(const std::string & text) const;

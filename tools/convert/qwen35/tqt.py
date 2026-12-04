@@ -121,12 +121,13 @@ def _lib():
         _LIB = ctypes.CDLL(str(so))
         _LIB.tqt_viterbi.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_void_p, ctypes.c_void_p,
                                      ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        _LIB.tqt_viterbi_stream.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_void_p, ctypes.c_void_p,
+                                            ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
     return _LIB
 
 
-def viterbi(X, wt=None):
-    """X [n, 128] float32 CUDA tensor in code-value units -> stream bytes uint8 [n, 64] (CUDA tensor).
-    wt: optional [128] or [n, 128] weights of the squared errors in the search metric."""
+def viterbi_async(X, wt=None):
+    """Stream-ordered Viterbi: X [n, 128] float32 CUDA tensor -> (stream uint8 [n, 64], cost float32 [n]), zero sync."""
     import torch  # noqa: PLC0415
     X = X.contiguous().float()
     n = X.shape[0]
@@ -134,11 +135,20 @@ def viterbi(X, wt=None):
         wt = wt.float().expand(n, BLOCK).contiguous()
     out = torch.empty(n, 64, dtype=torch.uint8, device=X.device)
     cost = torch.empty(n, dtype=torch.float32, device=X.device)
-    torch.cuda.synchronize(X.device)
-    r = _lib().tqt_viterbi(ctypes.c_void_p(X.data_ptr()), n, ctypes.c_float(1.0), ctypes.c_void_p(out.data_ptr()),
-                           ctypes.c_void_p(cost.data_ptr()), *PASS1, ctypes.c_void_p(wt.data_ptr() if wt is not None else 0))
+    stream = torch.cuda.current_stream(X.device).cuda_stream
+    with torch.cuda.device(X.device):
+        r = _lib().tqt_viterbi_stream(ctypes.c_void_p(X.data_ptr()), n, ctypes.c_float(1.0), ctypes.c_void_p(out.data_ptr()),
+                                      ctypes.c_void_p(cost.data_ptr()), *PASS1,
+                                      ctypes.c_void_p(wt.data_ptr() if wt is not None else 0), ctypes.c_void_p(stream))
     if r != 0:
-        raise RuntimeError(f"tqt_viterbi: CUDA error {r}")
+        raise RuntimeError(f"tqt_viterbi_stream: CUDA error {r}")
+    return out, cost
+
+
+def viterbi(X, wt=None):
+    """X [n, 128] float32 CUDA tensor in code-value units -> stream bytes uint8 [n, 64] (CUDA tensor).
+    wt: optional [128] or [n, 128] weights of the squared errors in the search metric."""
+    out, cost = viterbi_async(X, wt)
     if not bool((cost > -1e38).all()):
         raise RuntimeError("tqt_viterbi: tail-biting path inconsistent")
     return out
@@ -235,6 +245,154 @@ def gptq(W, H, damp=0.01, gammas=GAMMAS, damp_form="mean", order=False, refit=Fa
         binv = torch.empty_like(bo)
         binv[bo] = torch.arange(nb, device=dev)
         Q, scales, stream = Q[:, inv].contiguous(), scales[:, binv].contiguous(), stream[:, binv].contiguous()
+    return scales, stream, Q
+
+
+def _damped_batched(H, damp, form="mean"):
+    import torch  # noqa: PLC0415
+    H = H.clone()
+    K = H.shape[-1]
+    idx = torch.arange(K, device=H.device)
+    diag = torch.diagonal(H, dim1=1, dim2=2)
+    dead = diag == 0
+    H[:, idx, idx] = torch.where(dead, 1.0, diag)
+    diag = torch.diagonal(H, dim1=1, dim2=2)
+    m = diag.median(dim=1).values if form == "median" else diag.mean(dim=1)
+    H[:, idx, idx] += damp * m[:, None]
+    return H, dead
+
+
+def _chol_u_batched(H):
+    import torch  # noqa: PLC0415
+    L, info = torch.linalg.cholesky_ex(H)
+    if (info != 0).any():
+        bad = info != 0
+        L = L.clone()
+        L[bad] = torch.linalg.cholesky(H[bad].double()).float()
+    Hinv = torch.cholesky_inverse(L)
+    del L
+    U, info = torch.linalg.cholesky_ex(Hinv, upper=True)
+    if (info != 0).any():
+        bad = info != 0
+        U = U.clone()
+        U[bad] = torch.linalg.cholesky(Hinv[bad].double(), upper=True).float()
+    return U
+
+
+def _refit_scales_batched(v, W0_b, Mb, sc):
+    import torch  # noqa: PLC0415
+    vM = torch.bmm(v, Mb)
+    num = (vM * W0_b).sum(-1)
+    den = (vM * v).sum(-1)
+    s2 = (num / den.clamp_min(1e-30)).half().float()
+    return torch.where((den > 1e-20) & (s2 > 0) & torch.isfinite(s2), s2, sc)
+
+
+def gptq_batched(W, H, damp=0.01, gammas=GAMMAS, damp_form="mean", order=False, refit=False, wt_metric=True,
+                 iters=0, codec=None):
+    """Batched BlockLDLQ over E experts: W [E, N, K] float32, H [E, K, K] float32 on one CUDA device.
+    Returns scales fp16 [E, N, K/128], stream uint8 [E, N, K/128, STREAM_BYTES], Q float32 [E, N, K]."""
+    import sys  # noqa: PLC0415
+    import torch  # noqa: PLC0415
+    assert W.ndim == 3 and H.ndim == 3
+    codec = codec or sys.modules[__name__]
+    E, N, K = W.shape
+    assert K % BLOCK == 0
+    nb = K // BLOCK
+    G = len(gammas)
+    dev = W.device
+    tab = codec._table_t(dev)  # noqa: SLF001
+    crms = codec.code_rms()
+    v_async = getattr(codec, "viterbi_async", None)
+    W = W.clone()
+    H, dead = _damped_batched(H, damp, damp_form)
+    W.masked_fill_(dead[:, None, :], 0)
+    if order:
+        bo = torch.diagonal(H, dim1=1, dim2=2).reshape(E, nb, BLOCK).sum(2).argsort(dim=1, descending=True)
+        perm = (bo[:, :, None] * BLOCK + torch.arange(BLOCK, device=dev)).reshape(E, K)
+        W = torch.gather(W, 2, perm[:, None, :].expand(E, N, K)).contiguous()
+        H = torch.gather(H, 1, perm[:, :, None].expand(E, K, K))
+        H = torch.gather(H, 2, perm[:, None, :].expand(E, K, K)).contiguous()
+    U = _chol_u_batched(H)
+    del H
+    scales = torch.empty(E, N, nb, dtype=torch.float16, device=dev)
+    stream = torch.empty(E, N, nb, codec.STREAM_BYTES, dtype=torch.uint8, device=dev)
+    Q = torch.empty_like(W)
+    g_t = torch.tensor(gammas, device=dev, dtype=torch.float32)
+    costs = []
+    for i1 in range(0, K, BLOCK):
+        i2 = i1 + BLOCK
+        W0 = W[:, :, i1:i2]
+        Ui = U[:, i1:i2, i1:i2]
+        Mb = torch.cholesky_inverse(Ui, upper=True)
+        wt = None
+        if wt_metric:
+            wt = torch.diagonal(Mb, dim1=1, dim2=2)
+            wt = (wt / wt.mean(dim=1, keepdim=True).clamp_min(1e-30)).clamp(0.1, 10.0)
+        rms = W0.pow(2).mean(2).sqrt()
+        sc_all = (rms[:, None, :] * (g_t[None, :, None] / crms)).half().float()
+        sc_all = torch.where(sc_all > 0, sc_all, torch.full_like(sc_all, 2.0 ** -24))
+        X_in = (W0[:, None, :, :] / sc_all[:, :, :, None]).reshape(E * G * N, BLOCK)
+        wt_in = wt[:, None, None, :].expand(E, G, N, BLOCK).reshape(E * G * N, BLOCK) if wt is not None else None
+        if v_async is not None:
+            st_all, cost = v_async(X_in, wt=wt_in)
+            costs.append(cost)
+        else:
+            st_all = codec.viterbi(X_in, wt=wt_in)
+        v = tab[codec.windows_t(st_all)].reshape(E, G, N, BLOCK)
+        if refit:
+            W0_gn = W0[:, None, :, :].expand(E, G, N, BLOCK).reshape(E, G * N, BLOCK)
+            sc_all = _refit_scales_batched(v.reshape(E, G * N, BLOCK), W0_gn, Mb, sc_all.reshape(E, G * N)).reshape(E, G, N)
+        q = v * sc_all[:, :, :, None]
+        if G == 1:
+            bs = sc_all[:, 0]
+            bst = st_all.reshape(E, N, codec.STREAM_BYTES)
+            bq = q[:, 0]
+            if iters > 0:
+                d = W0 - bq
+                best_err = (torch.bmm(d, Mb) * d).sum(-1)
+        else:
+            d = W0[:, None, :, :] - q
+            e_all = (torch.bmm(d.reshape(E, G * N, BLOCK), Mb).reshape(E, G, N, BLOCK) * d).sum(-1)
+            best_err, idx = e_all.min(dim=1)
+            bs = torch.gather(sc_all, 1, idx[:, None, :]).squeeze(1)
+            bst = torch.gather(st_all.reshape(E, G, N, codec.STREAM_BYTES), 1,
+                               idx[:, None, :, None].expand(E, 1, N, codec.STREAM_BYTES)).squeeze(1)
+            bq = torch.gather(q, 1, idx[:, None, :, None].expand(E, 1, N, BLOCK)).squeeze(1)
+        for _ in range(iters):
+            wt_1 = wt[:, None, :].expand(E, N, BLOCK).reshape(E * N, BLOCK) if wt is not None else None
+            X2 = (W0 / bs[:, :, None]).reshape(E * N, BLOCK)
+            if v_async is not None:
+                st2, cost2 = v_async(X2, wt=wt_1)
+                costs.append(cost2)
+            else:
+                st2 = codec.viterbi(X2, wt=wt_1)
+            v2 = tab[codec.windows_t(st2)].reshape(E, N, BLOCK)
+            sc2 = _refit_scales_batched(v2, W0, Mb, bs) if refit else bs
+            q2 = v2 * sc2[:, :, None]
+            d2 = W0 - q2
+            e2 = (torch.bmm(d2, Mb) * d2).sum(-1)
+            keep = e2 < best_err
+            best_err = torch.where(keep, e2, best_err)
+            bs = torch.where(keep, sc2, bs)
+            bst = torch.where(keep[:, :, None], st2.reshape(E, N, codec.STREAM_BYTES), bst)
+            bq = torch.where(keep[:, :, None], q2, bq)
+        scales[:, :, i1 // BLOCK] = bs.half()
+        stream[:, :, i1 // BLOCK] = bst
+        Q[:, :, i1:i2] = bq
+        if i2 < K:
+            E1 = torch.linalg.solve_triangular(Ui, W0 - bq, upper=True, left=False)
+            W[:, :, i2:] -= torch.bmm(E1, U[:, i1:i2, i2:])
+    if order:
+        inv = torch.empty_like(perm)
+        inv.scatter_(1, perm, torch.arange(K, device=dev).expand(E, K))
+        binv = torch.empty_like(bo)
+        binv.scatter_(1, bo, torch.arange(nb, device=dev).expand(E, nb))
+        Q = torch.gather(Q, 2, inv[:, None, :].expand(E, N, K)).contiguous()
+        scales = torch.gather(scales, 2, binv[:, None, :].expand(E, N, nb)).contiguous()
+        stream = torch.gather(stream, 2, binv[:, None, :, None].expand(E, N, nb, codec.STREAM_BYTES)).contiguous()
+    if costs and not bool((torch.cat(costs) > -1e38).all()):
+        raise RuntimeError("tqt_viterbi: tail-biting path inconsistent")
     return scales, stream, Q
 
 

@@ -1,0 +1,98 @@
+#pragma once
+#include "kv_tier.hpp"
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+#include <mlx/mlx.h>
+
+namespace tqllm::mlx_backend {
+
+class Qwen4 {
+public:
+    class Snapshot {
+        struct State;
+        std::shared_ptr<const State> state_;
+        friend class Qwen4;
+    };
+    class Verification {
+        struct State;
+        std::shared_ptr<const State> state_;
+        friend class Qwen4;
+    };
+
+    Qwen4(const std::string& path, int context);
+    ~Qwen4();
+
+    mlx::core::array forward(std::span<const uint32_t> tokens, bool all_logits = false);
+    void reset();
+    void release_kv();
+    void reserve_kv(int rows);
+    void kv_format(KvTier tier);
+    KvTier kv_format() const;
+    KvTier choose_kv_format(int rows, int prefill_chunk, size_t other_row_bytes = 0) const;
+    KvPlan plan_kv_format(int prompt_rows, int answer_rows, int prefill_chunk, size_t far_row_bytes) const;
+    KvBudget kv_budget(int prefill_chunk) const;
+
+    bool exact() const;
+    void set_exact(bool on);
+    void qsa_from(int keys);
+    bool qsa_prefix_ready(int position, int rows) const;
+
+    Snapshot checkpoint() const;
+    void restore(const Snapshot& snapshot);
+    Snapshot checkpoint_state() const;
+    void settle() const;
+
+    mlx::core::array verify(std::span<const uint32_t> tokens, Verification& batch);
+    mlx::core::array verify_device(const mlx::core::array& ids, Verification& batch);
+    void accept_prefix(const Verification& batch, size_t count);
+    mlx::core::array verify_tree_device(const mlx::core::array& ids, const std::vector<int32_t>& parents,
+                                        Verification& batch);
+    mlx::core::array verify_tree_device(const mlx::core::array& ids, const mlx::core::array& parents,
+                                        const mlx::core::array& depth, const mlx::core::array& visible,
+                                        Verification& batch);
+    void accept_path(const Verification& batch, const std::vector<int32_t>& rows,
+                     const std::vector<int32_t>* parents = nullptr);
+
+    mlx::core::array embed_tokens(std::span<const uint32_t> tokens) const;
+    mlx::core::array embed_device(const mlx::core::array& ids) const;
+
+    int attention_layers() const;
+    int kv_heads() const;
+    int q_heads() const;
+    int head_dim() const;
+    int context() const;
+    int hidden_size() const;
+    int layer_count() const;
+    int position() const;
+    int vocabulary() const;
+    uint32_t eos_token_id() const;
+    std::string architecture() const;
+
+    bool has_mtp() const;
+    void load_mtp(const std::string& path);
+    void load_draft_vocab(const std::string& path);
+    bool has_draft_vocab() const;
+    mlx::core::array last_hidden() const;
+    mlx::core::array verify_hidden(const Verification& batch, size_t count) const;
+    void mtp_prefill(std::span<const uint32_t> tokens, const mlx::core::array& h_rows);
+    uint32_t mtp_advance(std::span<const uint32_t> tokens, const mlx::core::array& h_rows);
+    std::vector<uint32_t> mtp_drafts(uint32_t d1, int count);
+    std::vector<uint32_t> mtp_advance_drafts(std::span<const uint32_t> tokens, const mlx::core::array& h_rows,
+                                               int count, std::vector<float>* probs = nullptr);
+
+    void profile(bool enabled);
+    void profile_stages(bool enabled);
+    const std::map<std::string, double>& stage_timings() const;
+    std::pair<double, double> timings() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace tqllm::mlx_backend

@@ -44,6 +44,19 @@ inline void load8(const device float* p, thread float* o) {
     const float4 a = *(const device float4*)p, b = *(const device float4*)(p + 4);
     o[0] = a.x; o[1] = a.y; o[2] = a.z; o[3] = a.w; o[4] = b.x; o[5] = b.y; o[6] = b.z; o[7] = b.w;
 }
+inline void load4(const device bfloat16_t* p, thread float* o) {
+    const uint2 u = *(const device uint2*)p;
+    o[0] = as_type<float>(u.x << 16); o[1] = as_type<float>(u.x & 0xffff0000u);
+    o[2] = as_type<float>(u.y << 16); o[3] = as_type<float>(u.y & 0xffff0000u);
+}
+inline void load4(const device half* p, thread float* o) {
+    const half4 h = *(const device half4*)p;
+    o[0] = float(h.x); o[1] = float(h.y); o[2] = float(h.z); o[3] = float(h.w);
+}
+inline void load4(const device float* p, thread float* o) {
+    const float4 f = *(const device float4*)p;
+    o[0] = f.x; o[1] = f.y; o[2] = f.z; o[3] = f.w;
+}
 // E2M1 / E4M3 codes by their bits as halves (exact): E2M1 m at the half's bit 9 is the value / 2^14 (0.5 is the
 // subnormal 2^-15, 1 .. 6 normals); E4M3's 7 magnitude bits at bit 7 are the value / 2^8 (normals and subnormals)
 inline float e2m1_scaled(uint n) { return float(as_type<half>(ushort(((n & 7u) << 9) | ((n & 8u) << 12)))); }
@@ -72,7 +85,7 @@ inline mlx::core::array inkling2_rows_linear(const mlx::core::array& x, const ml
                                              int to = rows_detail::kTO) {
     namespace mx = mlx::core;
     const int n = x.ndim() == 2 ? x.shape(0) : 0, K = w.ndim() == 2 ? w.shape(1) : 0, O = w.ndim() == 2 ? w.shape(0) : 0;
-    if (n < 1 || n > 8 || x.shape(1) != K || K % 8 || (w.dtype() != mx::bfloat16 && w.dtype() != mx::float16 && w.dtype() != mx::float32))
+    if (n < 1 || n > 16 || x.shape(1) != K || K % 8 || (w.dtype() != mx::bfloat16 && w.dtype() != mx::float16 && w.dtype() != mx::float32))
         throw std::invalid_argument("Inkling2 rows linear shape");
     // A narrow product (few outputs, long K: the controllers' down products, the router, the sink logits) splits K over
     // SPLIT simdgroups of one output tile, whole 256-column lane steps each, their sums added in slice order: SPLIT is a
@@ -129,7 +142,7 @@ inline mlx::core::array inkling2_rows_affine(const mlx::core::array& x, const ml
                                              const mlx::core::array& biases, int group, int bits) {
     namespace mx = mlx::core;
     const int n = x.ndim() == 2 ? x.shape(0) : 0, O = codes.shape(0), K = codes.shape(1) * 32 / bits;
-    if (n < 1 || n > 8 || x.shape(1) != K || (bits != 4 && bits != 8) || group % 8 || K % group ||
+    if (n < 1 || n > 16 || x.shape(1) != K || (bits != 4 && bits != 8) || group % 8 || K % group ||
         scales.shape() != mx::Shape{O, K / group} || biases.shape() != scales.shape())
         throw std::invalid_argument("Inkling2 rows affine shape");
     static const char* source = R"METAL(
@@ -351,21 +364,25 @@ inline mlx::core::array inkling2_rows_experts4(const mlx::core::array& x, const 
 // the cache, so a block row equals its decode step bit for bit.
 inline mlx::core::array inkling2_rows_attention(const mlx::core::array& q, const mlx::core::array& keys, const mlx::core::array& values,
                                                 const mlx::core::array& rel, const mlx::core::array& proj, const mlx::core::array& sinks,
-                                                int base, int start, int s, int window, float scale) {
+                                                int base, int start, int s, int window, float scale,
+                                                const std::optional<mlx::core::array>& tree_depths = std::nullopt,
+                                                const std::optional<mlx::core::array>& tree_anc = std::nullopt,
+                                                bool proj_transposed = false) {
     namespace mx = mlx::core;
     const int H = q.shape(1), n = q.shape(2), HD = q.shape(3), G = keys.shape(1), DR = rel.ndim() == 3 ? rel.shape(2) : 0;
-    const int E = proj.ndim() == 2 ? proj.shape(1) : 0;
-    if (q.ndim() != 4 || q.shape(0) != 1 || n < 1 || n > 8 || HD != 128 || keys.ndim() != 4 || keys.shape() != values.shape() ||
-        H % G || keys.shape(2) < s || rel.shape() != mx::Shape{n, H, DR} || proj.shape(0) != DR || DR > 32 ||
-        sinks.shape() != mx::Shape{n, H} || s < 1)
+    const int E = proj.ndim() == 2 ? (proj_transposed ? proj.shape(0) : proj.shape(1)) : 0;
+    const int proj_dr = proj.ndim() == 2 ? (proj_transposed ? proj.shape(1) : proj.shape(0)) : 0;
+    const bool is_tree = tree_depths.has_value();
+    if (q.ndim() != 4 || q.shape(0) != 1 || n < 1 || n > 16 || HD != 128 || keys.ndim() != 4 || keys.shape() != values.shape() ||
+        H % G || keys.shape(2) < s || rel.shape() != mx::Shape{n, H, DR} || proj_dr != DR || DR > 32 ||
+        sinks.shape() != mx::Shape{n, H} || s < 1 || is_tree != tree_anc.has_value())
         throw std::invalid_argument("Inkling2 rows attention shape");
     constexpr int CH = 256;
     const int first = start / CH, last = (base + n - 1) / CH, chunks = last - first + 1;
     // A threadgroup serves up to 8 queries of one key head (its query heads x the block's rows), so each key / value row
-    // is read once for all of them. A chunk's partial per query (M, L, A[4] per lane of simdgroup 0): simdgroup j takes
-    // the chunk's 32 positions 32 j .., one key per lane (its 128-term dot with each query), softmax over the lanes,
-    // values added in lane order; then simdgroup 0 merges j = 0 .. 7 in order. A query's operations do not depend on
-    // the other queries of its threadgroup or on which of the two kernels below runs the chunk.
+    // is read once for all of them. Simdgroup j takes the chunk's 32 logical positions 32 j ..; for past keys all 8
+    // queries share one load; for in-block tree positions (<= 8 lanes), each query reads its own ancestor at depth d.
+    // Then simdgroups 0..7 merge their own query qi = sg in parallel across two 4-query batches (4 barriers per chunk).
     static const std::string prelude = R"METAL(
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     constexpr int QN = (H / G) * N, QB = (QN + 7) / 8;  // queries per key head, their blocks of <= 8
@@ -375,47 +392,83 @@ inline mlx::core::array inkling2_rows_attention(const mlx::core::array& q, const
     const float scale = as_type<float>(params[5]);
     const size_t ks1 = keys_strides[1], ks2 = keys_strides[2], vs1 = values_strides[1], vs2 = values_strides[2];
     threadgroup float qs[8][128];
-    threadgroup float tm[8], tl[8], tacc[8][128];
+    threadgroup float rs[8][32];
+    threadgroup float tm4[4][8], tl4[4][8], tacc4[4][8][128];
     int hq[8], rq[8];  // query qi: head g * (H / G) + (q0 + qi) / N, row (q0 + qi) % N
     for (int qi = 0; qi < 8; ++qi) { const int k = min(q0 + qi, QN - 1); hq[qi] = int(g) * (H / G) + k / N; rq[qi] = k % N; }
-    for (int qi = int(sg); qi < qc; qi += 8)
-        for (int i = 0; i < 4; ++i)  // q read in place by strides (the attention's transposed view: no copy)
+    for (int qi = int(sg); qi < qc; qi += 8) {
+        for (int i = 0; i < 4; ++i)
             qs[qi][lane * 4 + i] = float(q[size_t(hq[qi]) * q_strides[1] + size_t(rq[qi]) * q_strides[2] + size_t(lane * 4 + i) * q_strides[3]]);
+        if (lane < uint(DR))
+            rs[qi][lane] = float(rel[(size_t(rq[qi]) * H + hq[qi]) * DR + lane]);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 )METAL";
     static const std::string chunk_body = R"METAL(
-    float M[8], Lsum[8], A[8][4];
-    for (int qi = 0; qi < 8; ++qi) { M[qi] = -INFINITY; Lsum[qi] = 0.0f; for (int t = 0; t < 4; ++t) A[qi][t] = 0.0f; }
+    float M_my = -INFINITY, L_my = 0.0f, A_my[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     {
         const int p = chunk * 256 + int(sg) * 32 + int(lane);
         const int c = p - start;
         bool visible[8];
+        int dist[8];
+        int c_tree[8];
         bool any = false;
+        const int in_blk = p - base;
         for (int qi = 0; qi < 8; ++qi) {
-            const int d = base + rq[qi] - p;
-            visible[qi] = qi < qc && c >= 0 && c < s && d >= 0 && (window <= 0 || d < window);
+            const int r = rq[qi];
+            const int dp = TREE ? tree_depths[r] : r;
+            int d;
+            c_tree[qi] = c;
+            if (TREE && in_blk >= 0) {
+                const int node = (qi < qc && in_blk < 8) ? tree_anc[r * 8 + in_blk] : -1;
+                d = node >= 0 ? (dp - in_blk) : -1;
+                const int ct = (base - start) + node;
+                c_tree[qi] = ct;
+                visible[qi] = node >= 0 && ct >= 0 && ct < s && d >= 0 && (window <= 0 || d < window);
+            } else {
+                d = base + dp - p;
+                visible[qi] = qi < qc && c >= 0 && c < s && d >= 0 && (window <= 0 || d < window);
+            }
+            dist[qi] = d;
             any = any || visible[qi];
         }
         float dot[8];
         for (int qi = 0; qi < 8; ++qi) dot[qi] = 0.0f;
         if (any) {
-            const device T* kr = keys + g * ks1 + size_t(c) * ks2;
-            for (int i = 0; i < 128; i += 8) {
-                float kv[8];
-                load8(kr + i, kv);
-                for (int qi = 0; qi < 8; ++qi)
-                    if (qi < qc) for (int t = 0; t < 8; ++t) dot[qi] = fma(qs[qi][i + t], kv[t], dot[qi]);
+            if (TREE && in_blk >= 0) {
+                for (int qi = 0; qi < 8; ++qi) {
+                    if (!visible[qi]) continue;
+                    const device T* kr = keys + g * ks1 + size_t(c_tree[qi]) * ks2;
+                    for (int i = 0; i < 128; i += 8) {
+                        float kv[8];
+                        load8(kr + i, kv);
+                        for (int t = 0; t < 8; ++t) dot[qi] = fma(qs[qi][i + t], kv[t], dot[qi]);
+                    }
+                }
+            } else {
+                const device T* kr = keys + g * ks1 + size_t(c) * ks2;
+                for (int i = 0; i < 128; i += 8) {
+                    float kv[8];
+                    load8(kr + i, kv);
+                    for (int qi = 0; qi < 8; ++qi)
+                        if (qi < qc) for (int t = 0; t < 8; ++t) dot[qi] = fma(qs[qi][i + t], kv[t], dot[qi]);
+                }
             }
         }
         float sc[8];
         for (int qi = 0; qi < 8; ++qi) {
             sc[qi] = -INFINITY;
             if (!visible[qi]) continue;
-            const int d = base + rq[qi] - p;
+            const int d = dist[qi];
             float bias = 0.0f;
             if (d < E) {
                 float b = 0.0f;
-                for (int i = 0; i < DR; ++i) b = fma(float(rel[(size_t(rq[qi]) * H + hq[qi]) * DR + i]), float(proj[size_t(i) * E + d]), b);
+                if (PT) {
+                    const device T* pr = proj + size_t(d) * DR;
+                    for (int i = 0; i < DR; ++i) b = fma(rs[qi][i], float(pr[i]), b);
+                } else {
+                    for (int i = 0; i < DR; ++i) b = fma(rs[qi][i], float(proj[size_t(i) * E + d]), b);
+                }
                 bias = float(bfloat16_t(b));
             }
             sc[qi] = fma(dot[qi], scale, bias);
@@ -427,96 +480,112 @@ inline mlx::core::array inkling2_rows_attention(const mlx::core::array& q, const
             pe[qi] = visible[qi] && m[qi] > -INFINITY ? metal::precise::exp(sc[qi] - m[qi]) : 0.0f;
             if (m[qi] > -INFINITY) l[qi] = simd_sum(pe[qi]);
         }
-        // no branch per key: a masked (or underflowed) key adds p = 0 times v = 0, the same ops in a decode step and a
-        // verify block; each value row is read once for all queries
-        const int c0 = chunk * 256 + int(sg) * 32 - start;
+        const int p0 = chunk * 256 + int(sg) * 32;
+        const int c0 = p0 - start;
         bool live = false;
         for (int qi = 0; qi < 8; ++qi) live = live || m[qi] > -INFINITY;
         if (live) for (int i = 0; i < 32; ++i) {
-            const int ci = clamp(c0 + i, 0, s - 1);
-            const device T* vr = values + g * vs1 + size_t(ci) * vs2 + lane * 4;
-            float vv[4];
-            for (int t = 0; t < 4; ++t) vv[t] = float(vr[t]);
-            for (int qi = 0; qi < 8; ++qi) {
-                if (!(m[qi] > -INFINITY)) continue;
-                const float pi = simd_shuffle(pe[qi], ushort(i));
-                for (int t = 0; t < 4; ++t) acc[qi][t] = fma(pi, pi != 0.0f ? vv[t] : 0.0f, acc[qi][t]);
+            const int pi_pos = p0 + i;
+            if (TREE && pi_pos >= base) {
+                const int d_pos = pi_pos - base;
+                for (int qi = 0; qi < 8; ++qi) {
+                    if (!(m[qi] > -INFINITY)) continue;
+                    const float pi = simd_shuffle(pe[qi], ushort(i));
+                    if (pi == 0.0f) continue;
+                    const int node = d_pos < 8 ? tree_anc[rq[qi] * 8 + d_pos] : -1;
+                    if (node < 0) continue;
+                    const int ci = clamp((base - start) + node, 0, s - 1);
+                    float vv[4];
+                    load4(values + g * vs1 + size_t(ci) * vs2 + lane * 4, vv);
+                    for (int t = 0; t < 4; ++t) acc[qi][t] = fma(pi, vv[t], acc[qi][t]);
+                }
+            } else {
+                const int ci = clamp(c0 + i, 0, s - 1);
+                float vv[4];
+                load4(values + g * vs1 + size_t(ci) * vs2 + lane * 4, vv);
+                for (int qi = 0; qi < 8; ++qi) {
+                    if (!(m[qi] > -INFINITY)) continue;
+                    const float pi = simd_shuffle(pe[qi], ushort(i));
+                    for (int t = 0; t < 4; ++t) acc[qi][t] = fma(pi, pi != 0.0f ? vv[t] : 0.0f, acc[qi][t]);
+                }
             }
         }
-        // per query: the 8 simdgroups' partials merged in order by simdgroup 0
-        for (int qi = 0; qi < 8; ++qi) {
-            if (qi >= qc) break;
-            if (lane == 0) { tm[sg] = m[qi]; tl[sg] = l[qi]; }
-            for (int t = 0; t < 4; ++t) tacc[sg][lane * 4 + t] = acc[qi][t];
+        // parallel merge: two 4-query batches (4 barriers per chunk instead of 16), simdgroup sg merges query qi = sg
+        for (int bq = 0; bq < 2; ++bq) {
+            for (int u = 0; u < 4; ++u) {
+                const int qi = bq * 4 + u;
+                if (qi < qc) {
+                    if (lane == 0u) { tm4[u][sg] = m[qi]; tl4[u][sg] = l[qi]; }
+                    for (int t = 0; t < 4; ++t) tacc4[u][sg][lane * 4 + t] = acc[qi][t];
+                }
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0) {
+            if (int(sg) >= bq * 4 && int(sg) < bq * 4 + 4 && int(sg) < qc) {
+                const int u = int(sg) - bq * 4;
                 for (int j = 0; j < 8; ++j) {
-                    const float lj = tl[j];
+                    const float lj = tl4[u][j];
                     if (lj == 0.0f) continue;
-                    const float mj = tm[j], mn = max(M[qi], mj), a = metal::precise::exp(M[qi] - mn), b = metal::precise::exp(mj - mn);
-                    Lsum[qi] = fma(Lsum[qi], a, lj * b);
-                    for (int t = 0; t < 4; ++t) A[qi][t] = fma(A[qi][t], a, tacc[j][lane * 4 + t] * b);
-                    M[qi] = mn;
+                    const float mj = tm4[u][j], mn = max(M_my, mj), a = metal::precise::exp(M_my - mn), b = metal::precise::exp(mj - mn);
+                    L_my = fma(L_my, a, lj * b);
+                    for (int t = 0; t < 4; ++t) A_my[t] = fma(A_my[t], a, tacc4[u][j][lane * 4 + t] * b);
+                    M_my = mn;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 )METAL";
-    // the sink first, then the chunks in order (both paths), query qi
     static const char* merge = R"METAL(
-        if (Lsum[qi] != 0.0f) {
-            const float mn = max(m0[qi], M[qi]), a = metal::precise::exp(m0[qi] - mn), b = metal::precise::exp(M[qi] - mn);
-            l0[qi] = fma(l0[qi], a, Lsum[qi] * b);
-            for (int t = 0; t < 4; ++t) acc0[qi][t] = fma(acc0[qi][t], a, A[qi][t] * b);
-            m0[qi] = mn;
+        if (L_my != 0.0f) {
+            const float mn = max(m0, M_my), a = metal::precise::exp(m0 - mn), b = metal::precise::exp(M_my - mn);
+            l0 = fma(l0, a, L_my * b);
+            for (int t = 0; t < 4; ++t) acc0[t] = fma(acc0[t], a, A_my[t] * b);
+            m0 = mn;
         }
 )METAL";
-    // short spans: one threadgroup per (key head, query block) walks the chunks and merges them as it goes
+    // short spans: one threadgroup per (key head, query block) walks the chunks; simdgroup sg owns query qi = sg
     static const std::string fused_source = prelude + R"METAL(
-    float m0[8], l0[8], acc0[8][4];
-    for (int qi = 0; qi < 8; ++qi) {
-        m0[qi] = float(bfloat16_t(float(sinks[rq[qi] * H + hq[qi]]))); l0[qi] = 1.0f;
-        for (int t = 0; t < 4; ++t) acc0[qi][t] = 0.0f;
-    }
+    float m0 = int(sg) < qc ? float(bfloat16_t(float(sinks[rq[sg] * H + hq[sg]]))) : 0.0f;
+    float l0 = 1.0f, acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int ci = 0; ci < chunks; ++ci) {
         const int chunk = first + ci;
-)METAL" + chunk_body + "        if (sg == 0) for (int qi = 0; qi < qc; ++qi) {\n" + merge + R"METAL(
+)METAL" + chunk_body + "        if (int(sg) < qc) {\n" + merge + R"METAL(
         }
     }
-    if (sg == 0) for (int qi = 0; qi < qc; ++qi)
-        for (int t = 0; t < 4; ++t) out[(size_t(hq[qi]) * N + rq[qi]) * 128 + lane * 4 + t] = T(acc0[qi][t] / l0[qi]);
+    if (int(sg) < qc)
+        for (int t = 0; t < 4; ++t) out[(size_t(hq[sg]) * N + rq[sg]) * 128 + lane * 4 + t] = T(acc0[t] / l0);
 )METAL";
     // long spans: one threadgroup per (key head, query block, chunk), then a merge kernel per (head, row)
     static const std::string chunk_source = prelude + R"METAL(
     const int chunk = first + int(threadgroup_position_in_grid.x);
 )METAL" + chunk_body + R"METAL(
-    if (sg != 0) return;
-    for (int qi = 0; qi < qc; ++qi) {
-        const size_t at = (size_t(hq[qi]) * N + rq[qi]) * chunks + threadgroup_position_in_grid.x;
-        if (lane == 0) { ml[at * 2] = M[qi]; ml[at * 2 + 1] = Lsum[qi]; }
-        for (int t = 0; t < 4; ++t) part[at * 128 + lane * 4 + t] = A[qi][t];
-    }
+    if (int(sg) >= qc) return;
+    const size_t at = (size_t(hq[sg]) * N + rq[sg]) * chunks + threadgroup_position_in_grid.x;
+    if (lane == 0u) { ml[at * 2] = M_my; ml[at * 2 + 1] = L_my; }
+    for (int t = 0; t < 4; ++t) part[at * 128 + lane * 4 + t] = A_my[t];
 )METAL";
     static const std::string combine_source = std::string(R"METAL(
     const uint lane = thread_position_in_threadgroup.x, hr = threadgroup_position_in_grid.y, h = hr / N, r = hr % N;
     const int chunks = params[6];
-    constexpr int qi = 0;
-    float m0[1] = {float(bfloat16_t(float(sinks[r * H + h])))}, l0[1] = {1.0f}, acc0[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    float m0 = float(bfloat16_t(float(sinks[r * H + h]))), l0 = 1.0f, acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int c = 0; c < chunks; ++c) {
         const size_t at = size_t(hr) * chunks + c;
-        float M[1] = {ml[at * 2]}, Lsum[1] = {ml[at * 2 + 1]}, A[1][4];
-        for (int t = 0; t < 4; ++t) A[0][t] = part[at * 128 + lane * 4 + t];
+        const float M_my = ml[at * 2], L_my = ml[at * 2 + 1];
+        float A_my[4];
+        for (int t = 0; t < 4; ++t) A_my[t] = part[at * 128 + lane * 4 + t];
 )METAL") + merge + R"METAL(
     }
-    for (int t = 0; t < 4; ++t) out[(size_t(h) * N + r) * 128 + lane * 4 + t] = T(acc0[0][t] / l0[0]);
+    for (int t = 0; t < 4; ++t) out[(size_t(h) * N + r) * 128 + lane * 4 + t] = T(acc0[t] / l0);
 )METAL";
-    static auto fused_kernel = mx::fast::metal_kernel("tqllm_inkling2_rows_attn_gqa", {"q", "keys", "values", "rel", "proj", "sinks", "params"},
+    static auto fused_kernel = mx::fast::metal_kernel("tqllm_inkling2_rows_attn_gqa",
+                                                      {"q", "keys", "values", "rel", "proj", "sinks", "params", "tree_depths", "tree_anc"},
                                                       {"out"}, fused_source, rows_detail::fp8_header(), false);
-    static auto chunk_kernel = mx::fast::metal_kernel("tqllm_inkling2_rows_attn_gqa_chunks", {"q", "keys", "values", "rel", "proj", "params"},
+    static auto chunk_kernel = mx::fast::metal_kernel("tqllm_inkling2_rows_attn_gqa_chunks",
+                                                      {"q", "keys", "values", "rel", "proj", "params", "tree_depths", "tree_anc"},
                                                       {"ml", "part"}, chunk_source, rows_detail::fp8_header(), false);
     static auto combine_kernel = mx::fast::metal_kernel("tqllm_inkling2_rows_attn_combine", {"ml", "part", "sinks", "params"}, {"out"},
                                                         combine_source);
+    static const mx::array z_i32 = [] { auto z = mx::zeros({1}, mx::int32); mx::eval(z); return z; }();
     int32_t scale_bits;
     std::memcpy(&scale_bits, &scale, 4);
     const int32_t params[7] = {base, start, s, window, first, scale_bits, chunks};
@@ -524,16 +593,18 @@ inline mlx::core::array inkling2_rows_attention(const mlx::core::array& q, const
     if (keys.strides(3) != 1 || values.strides(3) != 1) throw std::invalid_argument("Inkling2 rows attention: head dim not contiguous");
     const auto prm = mx::array(params, {7}, mx::int32);
     const int QB = ((H / G) * n + 7) / 8;
-    const auto qc = mx::astype(q, T), rc = mx::contiguous(mx::astype(rel, proj.dtype())), pc = proj;  // a weight: contiguous
+    const auto qc = mx::astype(q, T), rc = mx::contiguous(mx::astype(rel, proj.dtype())), pc = proj;
     const auto sk = mx::contiguous(sinks);
-    // one fused launch only for spans of 1-2 chunks: a decode step's H threadgroups walking 5 window chunks serially
-    // were slower (attention phase 18.7 vs 16.0 ms a token) than the chunk-parallel pair
+    const auto td = is_tree ? mx::astype(*tree_depths, mx::int32) : z_i32;
+    const auto ta = is_tree ? mx::astype(*tree_anc, mx::int32) : z_i32;
     if (chunks <= 2)
-        return fused_kernel({qc, keys, values, rc, pc, sk, prm}, {{1, H, n, HD}}, {q.dtype()}, {256, G * QB, 1}, {256, 1, 1},
-                            {{"T", T}, {"N", n}, {"H", H}, {"G", G}, {"DR", DR}, {"E", E}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
-    auto parts = chunk_kernel({qc, keys, values, rc, pc, prm}, {{H * n, chunks, 2}, {H * n, chunks, 128}}, {mx::float32, mx::float32},
+        return fused_kernel({qc, keys, values, rc, pc, sk, prm, td, ta}, {{1, H, n, HD}}, {q.dtype()}, {256, G * QB, 1}, {256, 1, 1},
+                            {{"T", T}, {"N", n}, {"H", H}, {"G", G}, {"DR", DR}, {"E", E}, {"TREE", int(is_tree)}, {"PT", int(proj_transposed)}},
+                            std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+    auto parts = chunk_kernel({qc, keys, values, rc, pc, prm, td, ta}, {{H * n, chunks, 2}, {H * n, chunks, 128}}, {mx::float32, mx::float32},
                               {256 * chunks, G * QB, 1}, {256, 1, 1},
-                              {{"T", T}, {"N", n}, {"H", H}, {"G", G}, {"DR", DR}, {"E", E}}, std::nullopt, false, mx::Device(mx::Device::gpu));
+                              {{"T", T}, {"N", n}, {"H", H}, {"G", G}, {"DR", DR}, {"E", E}, {"TREE", int(is_tree)}, {"PT", int(proj_transposed)}},
+                              std::nullopt, false, mx::Device(mx::Device::gpu));
     return combine_kernel({parts[0], parts[1], sk, prm}, {{1, H, n, HD}}, {q.dtype()}, {32, H * n, 1}, {32, 1, 1},
                           {{"T", q.dtype()}, {"N", n}, {"H", H}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }

@@ -40,11 +40,12 @@ struct FloatxExperts {
     }
 
     // sorted: ids are non-decreasing along the flattened batch, which selects the grouped-by-expert kernel.
-    mlx::core::array operator()(const mlx::core::array& x, const mlx::core::array& ids, bool sorted = false) const {
+    mlx::core::array operator()(const mlx::core::array& x, const mlx::core::array& ids, bool sorted = false,
+                                const std::optional<mlx::core::array>& lhs_in = std::nullopt) const {
         // One token ([1, 1, 1, K] x [1, k] ids): its row index is 0 for every expert; passed explicitly (a cached
         // constant) so gather_qmm does not build an arange each call.
-        std::optional<mlx::core::array> lhs;
-        if (!sorted && x.ndim() == 4 && x.shape(0) == 1 && x.shape(1) == 1 && ids.ndim() == 2 && ids.shape(0) == 1)
+        std::optional<mlx::core::array> lhs = lhs_in;
+        if (!lhs && !sorted && x.ndim() == 4 && x.shape(0) == 1 && x.shape(1) == 1 && ids.ndim() == 2 && ids.shape(0) == 1)
             lhs = zero_rows(ids.shape(1));
         return mlx::core::gather_qmm(x, codes, scales, std::nullopt, lhs, ids,
                                      true, group, bits, bits == 4 ? "nvfp4" : "mxfp8", global, sorted);
@@ -55,17 +56,35 @@ struct FloatxExperts {
 // order[r] is the flattened (token * topk + slot) index of sorted row r; restore inverts it.
 struct ExpertGroups {
     mlx::core::array order, restore, ids;
+    static mlx::core::array invert_perm(const mlx::core::array& order) {
+        namespace mx = mlx::core;
+        const uint32_t n = uint32_t(order.shape(0));
+        static const char* source = R"METAL(
+        const uint i = thread_position_in_grid.x;
+        if (i >= count[0]) return;
+        inv[order[i]] = i;
+    )METAL";
+        static auto kernel = mx::fast::metal_kernel("tqllm_invert_perm", {"order", "count"}, {"inv"}, source);
+        return kernel({mx::astype(order, mx::uint32), mx::array(&n, {1}, mx::uint32)},
+                      {{int(n)}}, {mx::uint32},
+                      {(int(n) + 255) / 256 * 256, 1, 1}, {256, 1, 1}, {},
+                      std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+    }
     explicit ExpertGroups(const mlx::core::array& routes)  // [tokens, topk] expert ids
         : order(mlx::core::argsort(mlx::core::reshape(routes, {-1}), 0)),
-          restore(mlx::core::argsort(order, 0)),
+          restore(invert_perm(order)),
           ids(mlx::core::take(mlx::core::reshape(routes, {-1}), order, 0)) {
         if (routes.ndim() != 2) throw std::invalid_argument("expert groups need [tokens, topk] ids");
+    }
+    // Token index for each sorted (token, expert) pair: passed as lhs_indices to gather_qmm to avoid copying [n*topk, D].
+    mlx::core::array token_indices(int topk) const {
+        namespace mx = mlx::core;
+        return mx::floor_divide(order, mx::array(uint32_t(topk), mx::uint32));
     }
     // [tokens, D] -> [tokens * topk, 1, D], one row per routed (token, expert) pair in expert order.
     mlx::core::array gather(const mlx::core::array& x, int topk) const {
         namespace mx = mlx::core;
-        auto token = mx::floor_divide(order, mx::array(uint32_t(topk), mx::uint32));
-        return mx::expand_dims(mx::take(x, token, 0), 1);
+        return mx::expand_dims(mx::take(x, token_indices(topk), 0), 1);
     }
     // [tokens * topk, 1, O] in expert order -> [tokens, topk, O] in route order.
     mlx::core::array scatter(const mlx::core::array& y, int tokens, int topk) const {

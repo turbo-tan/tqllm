@@ -64,9 +64,9 @@ void DecodeModel::mtp_kv_prefill(const std::vector<int> & tokens, const float * 
                              size_t(m) * c.hc, cudaMemcpyDeviceToDevice, nullptr));
         cp.project(nx + "eh_proj.weight", cat.p, res.p, 2 * h, h, m * c.hc);
         // the attention input as layer_forward makes it (hc_attn norm + mix)
-        Device<float> norm(size_t(width) * m), mixed(size_t(h) * m), inject(size_t(c.hc) * m);
-        Device<__nv_bfloat16> normb(size_t(width) * m);
         const bool hc_rs = tqllm::hc_row_scales_only(m, cp.is_bf16(prefix + "hc_attn_down.weight"), cp.is_bf16(prefix + "hc_attn_inject.weight"));
+        Device<float> norm(hc_rs ? 1 : size_t(width) * m), mixed(size_t(h) * m), inject(size_t(c.hc) * m);
+        Device<__nv_bfloat16> normb(size_t(width) * m);
         std::unique_ptr<Device<float>> rs; if (hc_rs) rs = std::make_unique<Device<float>>(size_t(c.hc) * m);
         if (hc_rs) tqllm_cuda::hc_norm_rs_bf16(res.p, attn_gamma, rs->p, normb.p, h, c.hc, m, float(cp.epsilon), nullptr);
         else tqllm_cuda::hc_norm_bf16(res.p, attn_gamma, norm.p, normb.p, h, c.hc, m, float(cp.epsilon), nullptr);

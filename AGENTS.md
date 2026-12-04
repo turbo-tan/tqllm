@@ -119,6 +119,16 @@ component live in the same folder. Dependencies point down only, and `tests/test
 10. Existing ctest names do not change. A new test goes next to the closest existing one and is registered in
     `CMakeLists.txt`.
 11. No new top-level folder, component or layer without the maintainers' agreement.
+12. Kernel files are small and build in parallel. One `.cu` file per kernel family (one weight format's decode GEMV,
+    its prefill GEMM, one attention variant ...); shared templates go in a `.cuh` next to it, and their instantiations
+    are spread over several small `.cu` files (one per weight width x output type, as `tq4_b4_bf16.cu` ...) so no
+    object dominates the build. The lint enforces a build budget, not only a line count: no object may take more than
+    `tools/build_budget.txt`'s per-object limit to compile, and a full build for any GPU arch must take within 5 % of
+    the fastest arch on the same machine. A file over budget is split, never allowlisted.
+13. Every GPU arch runs native code. A missing instruction (Volta has no `mma.m16n8k*`, `ldmatrix`, BF16 math,
+    `cp.async`) is never emulated: kernels that need it trap there, one host capability query routes that arch to its
+    own kernels (Volta: dp4a / FP16 GEMV, dequant + cuBLAS HMMA prefill, FP16 attention), and each path has unit tests
+    and a coherence gate on that GPU before any speed number.
 
 ## Adding a model architecture
 

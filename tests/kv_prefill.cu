@@ -3,6 +3,7 @@
 // Cases: chunk rows equal single queries (short prefix, bit-identical) and stay close when a long prefix is split.
 // --bench CTX NQ K V [REPS]: time one attention call and print an output hash (base vs branch comparisons).
 #include "qwen35_kernels.cuh"
+#include "device_caps.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -162,6 +163,7 @@ void long_prefix_split_close() {
 }  // namespace
 
 int main(int argc, char ** argv) {
+    tqllm::skip_test_without_mma("kv_prefill");
     if (argc >= 6 && std::string(argv[1]) == "--bench") {
         const int ctx = std::atoi(argv[2]), nq = std::atoi(argv[3]), reps = argc > 6 ? std::atoi(argv[6]) : 3;
         const KvCodec kc = codec(argv[4]), vc = codec(argv[5]);

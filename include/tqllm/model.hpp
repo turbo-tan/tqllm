@@ -2,6 +2,7 @@
 #include <functional>
 #include "tqllm/options.hpp"
 #include "tqllm/tokenizer.hpp"
+#include "tqllm/weight_view.hpp"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -34,6 +35,15 @@ public:
     // Full int8-head logits; default off = empirical 4-bit shortlist + int8 candidate re-score.
     // Set before the first forward/verify call on a fresh model (captured graphs retain their head path).
     void set_full_logits(bool on);
+    // The full-vocabulary logits the last spec_begin picked the active slot's first token from (logprobs); false when the
+    // engine cannot give them. Call right after spec_begin.
+    bool first_logits(std::vector<float> & out) const;
+    // tqSense readouts (Engine::set_readouts / readout_logprobs): set before spec_begin, read right after it
+    bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids);
+    bool readout_logprobs(std::vector<std::vector<double>> & out);
+    // A base matrix (GGUF tensor name) as the engine holds it on the device, read in place by another component (the tqSense
+    // embedding mode); false when the engine keeps it in another form. Valid while the model lives.
+    bool weight_view(const std::string & name, WeightView & out) const;
     // Greedy generation with MTP self-speculation; stats (optional, 5 values): steps, drafted, accepted, decode us, prefill us.
     std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & prompt, uint32_t count, int draft,
                                         uint64_t * stats = nullptr);

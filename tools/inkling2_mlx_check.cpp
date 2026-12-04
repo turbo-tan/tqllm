@@ -120,7 +120,7 @@ int main(int argc,char** argv) {
             else if (i+1<argc && a=="--draft") drafter=argv[++i];
             else if (i+1<argc && a=="--runs") runs=std::stoi(argv[++i]);  // --bench repetitions (default 3)
             else if (i+1<argc && a=="--exact") {const std::string v=argv[++i];if(v!="on" && v!="off") throw std::runtime_error("--exact on|off");exact=v=="on";}
-            else if (i+1<argc && a=="--dense-bits") {bits=std::stoi(argv[++i]);if(bits!=8 && bits!=4) throw std::runtime_error("--dense-bits 8|4");}
+            else if (i+1<argc && a=="--dense-bits") {bits=std::stoi(argv[++i]);if(bits!=8 && bits!=6 && bits!=4) throw std::runtime_error("--dense-bits 8|6|4");}
             else throw std::runtime_error("unknown option "+a);
         }
         if (chunk<=0 || decode<=0 || bench<0 || runs<=0) throw std::runtime_error("invalid timing configuration");

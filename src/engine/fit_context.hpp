@@ -1,5 +1,6 @@
 #pragma once
 #include "graph_lru.hpp"
+#include "../models/qwen/qwen35/qwen35_rules.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -183,17 +184,68 @@ inline bool fit_try_return(size_t free_b, size_t margin, size_t min_spare = size
 // of recently used host experts of 12 % of the host share (256..1536 MiB), the host share raised by the same MiB so the
 // device holds what it would without the cache (3090 at a 16 GB cap, MiniCPM-V-4.7 Q5_K_M: 10000 MiB host -> 11200 + 1200
 // cache, P3 54.9 -> 83.5 tok/s). No experts in host memory: no cache.
-struct MoePlace { long host_mb = 0, cache_mb = 0; };
-inline MoePlace moe_auto_place(uint64_t file_b, size_t free_b, long host, long cache, size_t headroom = size_t(2) << 30) {
+// stage_layers > 0: CPU threads serve every host expert in decode (qwen35moe --exact off), so the cache only holds a long
+// prompt's two layer stages: 2.5 x one layer's average host share (layers differ: the 35B-A3B's largest is ~1.1x), and the
+// rest of the 12 % stays with the VRAM experts.
+// expert_mb > 0 (qwen35moe adaptive residency, stage_layers > 0): the cache is the resident pool, most of the VRAM left for
+// routed experts (qwen35::moe_resident_pool_mb: 3/4, at least the two stages); the rest stays a static VRAM core.
+// floor_mb (adaptive residency, auto pool): what the pool keeps when the fit takes VRAM back from it (fit_pool_give): the
+// two stages and half the auto pool. 0: no resident pool, or an explicit --moe-cache-mb (never changed).
+struct MoePlace { long host_mb = 0, cache_mb = 0, floor_mb = 0; };
+inline MoePlace moe_auto_place(uint64_t file_b, size_t free_b, long host, long cache, size_t headroom = size_t(2) << 30,
+                               int stage_layers = 0, long expert_mb = 0) {
     MoePlace r;
     if (host < 0) {
         const double need = double(file_b) + double(headroom) - double(free_b);
         r.host_mb = need > 0 ? long(need / 1048576.0) : 0;
     } else r.host_mb = host;
     if (cache < 0) {
-        r.cache_mb = r.host_mb > 0 ? std::clamp(r.host_mb * 12 / 100, 256L, 1536L) : 0;
+        const long stage = stage_layers > 0 ? r.host_mb * 5 / (2 * long(stage_layers)) : 0;
+        const bool pool = r.host_mb > 0 && stage_layers > 0 && expert_mb > 0;
+        r.cache_mb = r.host_mb <= 0 ? 0 : pool ? qwen35::moe_resident_pool_mb(expert_mb, r.host_mb, stage)
+                   : stage_layers > 0 ? std::min(stage, 1536L) : std::clamp(r.host_mb * 12 / 100, 256L, 1536L);
+        if (pool) r.floor_mb = std::min(r.cache_mb, std::max(stage, r.cache_mb / 2));
         r.host_mb += r.cache_mb;
     } else r.cache_mb = r.host_mb > 0 ? cache : 0;
     return r;
+}
+// Adaptive residency with an auto pool (MoePlace::floor_mb > 0): the pool gives VRAM back before any slower placement
+// (KV positions in host memory, smaller prefill buffers, compact KV, weight blocks, a shorter context), down to its floor;
+// host_mb stays (the pool's experts are host experts too). 35B-A3B UD-Q4_K_M at 10 GB, 51200 context (11-16, daeb17db):
+// the 3553 MiB pool sent 25600 positions to host memory (doc48k decode 23 tok/s), 500 MiB of pool would have held them.
+// MiB the pool gives after a load short of the margin: the measured shortfall (+ kFitPoolSlackMb) when the reading is
+// real, kFitPoolStepMb when it is not (out of memory, saturated); 0 at the floor (the ladder goes on).
+inline constexpr long kFitPoolStepMb = 512, kFitPoolSlackMb = 64;
+inline long fit_pool_give(long cache_mb, long floor_mb, bool loaded, size_t free_b, size_t margin) {
+    if (floor_mb <= 0 || cache_mb <= floor_mb) return 0;
+    const long need = loaded && free_b >= kFreeSaturated && free_b < margin
+                          ? long((margin - free_b + (size_t(1) << 20) - 1) >> 20) + kFitPoolSlackMb : kFitPoolStepMb;
+    return std::min(need, cache_mb - floor_mb);
+}
+// The measuring load's placement (fit_place) with a pool: the KV positions it leaves in host memory come back to the device
+// on the pool's MiB (token_b each, whole `align` blocks), down to the floor.
+struct FitPoolKv { long cache_mb = 0; uint32_t kv_host = 0; };
+inline FitPoolKv fit_pool_for_kv(long cache_mb, long floor_mb, uint32_t kv_host, size_t token_b, uint32_t align = 1024) {
+    FitPoolKv r{cache_mb, kv_host};
+    if (!kv_host || !token_b || !align || floor_mb <= 0 || cache_mb <= floor_mb) return r;
+    const long need = long((uint64_t(kv_host) * token_b + (uint64_t(1) << 20) - 1) >> 20) + kFitPoolSlackMb;
+    if (need <= cache_mb - floor_mb) return {cache_mb - need, 0};
+    const uint64_t back = (uint64_t(cache_mb - floor_mb - kFitPoolSlackMb > 0 ? cache_mb - floor_mb - kFitPoolSlackMb : 0) << 20) /
+                          token_b / align * align;
+    if (!back) return r;
+    return {floor_mb, back >= kv_host ? 0 : kv_host - uint32_t(back)};
+}
+// The measuring load's whole plan with an auto pool (floor_mb > 0): KV first (place_kv_host: fit_place's positions left in
+// host memory, which come back on the pool's MiB as above), then every MiB above the margin goes to the pool, and the int8
+// LM head and the embeddings stay in host memory: decode reads the 4-bit head on the device and 16 int8 rows per column
+// from host (two-stage head), and a few embedding rows, while every pool MiB serves experts each token. 007c1346 at 10 GB
+// (.188, polystrata35f): the head came back on 545 MiB and 0.12 GB above the margin stayed unused, ~360 pool slots.
+inline FitPoolKv fit_pool_plan(long cache_mb, long floor_mb, uint32_t ctx, size_t free_b, size_t margin, size_t round_b,
+                               size_t token_b, uint32_t place_kv_host, uint32_t align = 1024) {
+    if (floor_mb <= 0) return {cache_mb, place_kv_host};
+    if (place_kv_host) return fit_pool_for_kv(cache_mb, floor_mb, place_kv_host, token_b, align);
+    const size_t need = margin + round_b + size_t(ctx) * token_b;
+    const long spare = free_b > need ? long((free_b - need) >> 20) - kFitPoolSlackMb : 0;
+    return {spare > 0 ? cache_mb + spare : cache_mb, 0};
 }
 }  // namespace tqllm

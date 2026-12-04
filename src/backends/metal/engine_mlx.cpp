@@ -78,6 +78,7 @@ public:
     std::vector<uint32_t> spec_finish(uint64_t* stats) override;
     void spec_step(const int*, int, bool*) override;
     bool prefill_ahead(int slot, const std::vector<uint32_t>& prefix) override;
+    bool first_logits(std::vector<float>& out) const override;
     void begin_request(const std::vector<uint32_t>& prompt, uint32_t count, int slot);
 private:
     struct Impl;
@@ -125,12 +126,17 @@ struct MlxQwen35Engine::Impl {
     bool turn_chunks = false, turn_reuse = false;
     uint32_t im_start = ~0u;
     Kept kept;   // at the last prefilled prompt's last message start (its generation prompt)
+    // without a drafter: the state at the end of a long first (system) message, for one-token readouts that share it
+    // (a day's option list in the system message, the item in the user message: each request prefills only its user part)
+    Kept kept_sys;
+    static constexpr uint32_t kSysMin = 1024;
     Kept after;  // at the end of the answer's message, prefilled while idle (prefill_ahead); tokens end with the next message's start
     void drop_state() {  // nothing of an earlier request stays
-        engine->reset(); engine->release_kv(); drafter->reset();
+        engine->reset(); engine->release_kv(); if (drafter) drafter->reset();
         mx::clear_cache();
-        held.clear(); kept = {}; after = {};
+        held.clear(); kept = {}; after = {}; kept_sys = {};
     }
+    std::vector<float> first;  // the last prompt position's logits (first_logits)
     // the active request
     std::vector<uint32_t> output;
     uint32_t count = 0, pending = 0;
@@ -155,7 +161,6 @@ namespace tqllm {
 MlxQwen35Engine::MlxQwen35Engine(const std::string& weights, const std::string& tokenizer, uint32_t context, int slots, const EngineOptions& options)
     : impl_(std::make_unique<Impl>()) {
     if (slots != 1) throw std::invalid_argument("the MLX backend serves one request at a time (--np 1)");
-    if (options.draft_model.empty()) throw std::invalid_argument("the MLX backend needs the DFlash2 drafter (-md DRAFTER.gguf)");
     mlx_backend::apply_release_defaults();
     auto& i = *impl_;
     if (const char* c = std::getenv("TQLLM_MLX_PREFILL_CHUNK")) i.chunk = std::max(128, std::atoi(c));
@@ -163,8 +168,12 @@ MlxQwen35Engine::MlxQwen35Engine(const std::string& weights, const std::string& 
     i.residency = std::make_unique<ScopedWiredLimitHolder>();
     i.engine = std::make_unique<Qwen35>(weights, int(context));
     i.layers_ = uint32_t(i.engine->layer_count()); i.hidden_ = uint32_t(i.engine->hidden_size());
-    i.drafter = std::make_unique<DFlash2>(options.draft_model, *i.engine);
-    i.engine->enable_draft_head4();  // 4-bit proposal head, matrix-unit layout (gated j892)
+    // without -md (a model with no DFlash2 drafter, e.g. a 9B readout model): plain decode, one token a step, and no kept
+    // prompt states (they carry the drafter's rows)
+    if (!options.draft_model.empty()) {
+        i.drafter = std::make_unique<DFlash2>(options.draft_model, *i.engine);
+        i.engine->enable_draft_head4();  // 4-bit proposal head, matrix-unit layout (gated j892)
+    }
     i.exact = options.exact;
     i.engine->set_exact(i.exact);
     i.engine->qsa_from(options.qsa_from);
@@ -172,7 +181,7 @@ MlxQwen35Engine::MlxQwen35Engine(const std::string& weights, const std::string& 
     // with --exact off, or with --prompt-cache on under --exact on before turn reuse. Under --exact on the cache now
     // resumes at kept prefill states instead (exact), so the live state is not kept between requests; a thinking budget's
     // second phase still continues its first (one request)
-    i.tail_reuse = tqllm::tail_prefill_reuse(options) && !(options.exact && options.prompt_cache);
+    i.tail_reuse = i.drafter && tqllm::tail_prefill_reuse(options) && !(options.exact && options.prompt_cache);
     if (i.engine->head_dim() == 256) {
     mlx_backend::warm_compressed_kv_kernels(i.engine->q_heads(), i.engine->kv_heads());
     mlx_backend::warm_split_attention_kernels(i.engine->q_heads(), i.engine->kv_heads());
@@ -180,12 +189,15 @@ MlxQwen35Engine::MlxQwen35Engine(const std::string& weights, const std::string& 
     }
     tqllm::Tokenizer tok; tok.load(tokenizer.empty() ? weights : tokenizer);
     i.eos = tok.eos_id();
-    i.turn_chunks = options.prompt_cache;
+    i.turn_chunks = options.prompt_cache && i.drafter;
     i.turn_reuse = i.turn_chunks && !tqllm::debug_on("no_turn_reuse");
     i.im_start = tok.special_id("<|im_start|>");
     i.context_ = context; i.vocab = uint32_t(i.engine->vocabulary());
-    std::fprintf(stderr, "tqserve: MLX backend, drafter %s, block 16, 4-bit proposal head, exact %s\n", options.draft_model.c_str(),
-                 options.exact ? "on" : "off");
+    if (i.drafter)
+        std::fprintf(stderr, "tqserve: MLX backend, drafter %s, block 16, 4-bit proposal head, exact %s\n", options.draft_model.c_str(),
+                     options.exact ? "on" : "off");
+    else
+        std::fprintf(stderr, "tqserve: MLX backend, no drafter: plain decode, exact %s\n", options.exact ? "on" : "off");
 }
 
 MlxQwen35Engine::~MlxQwen35Engine() = default;  // Impl is complete here
@@ -193,8 +205,9 @@ int MlxQwen35Engine::slots() const {return 1;}
 uint32_t MlxQwen35Engine::context() const {return impl_->context_;}
 bool MlxQwen35Engine::kv_idle_pending() const {return false;}
 bool MlxQwen35Engine::kv_idle_step() {return false;}
-bool MlxQwen35Engine::has_drafter() const {return true;}
+bool MlxQwen35Engine::has_drafter() const {return impl_->drafter != nullptr;}
 bool MlxQwen35Engine::native_mtp() const {return false;}
+bool MlxQwen35Engine::first_logits(std::vector<float>& out) const {out = impl_->first; return !out.empty();}
 bool MlxQwen35Engine::incremental() const {return true;}
 bool MlxQwen35Engine::prefill_state(const std::vector<uint32_t>&, uint32_t) {return false;}  // no chunked plain-decode prompt path: token by token
 void MlxQwen35Engine::select_slot(int slot) {if (slot != 0) throw std::invalid_argument("the MLX backend has one slot");}
@@ -245,7 +258,8 @@ void MlxQwen35Engine::spec_begin(const std::vector<uint32_t>& prompt, uint32_t c
 
 void MlxQwen35Engine::begin_request(const std::vector<uint32_t>& prompt, uint32_t count, int) {
     auto& i = *impl_;
-    i.output.clear(); i.count = count; i.steps = i.drafted = i.accepted = 0; i.decode_us = 0; i.widths.begin(int(prompt.size())); i.drafter->native_block(i.widths.native());
+    i.output.clear(); i.count = count; i.steps = i.drafted = i.accepted = 0; i.decode_us = 0; i.widths.begin(int(prompt.size())); if (i.drafter) i.drafter->native_block(i.widths.native());
+    i.first.clear();
     i.h_build = i.h_submit = i.h_wait = i.h_post = i.h_gap = 0; i.h_inject = i.h_encode = i.h_vsubmit = 0; i.last_advance_end.reset();
     i.sampling = i.temperature > 0.f;
     const auto t0 = Clock::now();
@@ -255,14 +269,22 @@ void MlxQwen35Engine::begin_request(const std::vector<uint32_t>& prompt, uint32_
         i.engine->position() == int(i.held.size()))
         reuse = i.held.size();
     // the longest kept state the prompt begins with: after the answer prefilled while idle, else at the last generation prompt
-    const Impl::Kept* state = reuse || !i.turn_reuse ? nullptr : mlx_backend::turn_shared(i.after.tokens, prompt) ? &i.after :
+    // the system message's end when it is long and the engine has no drafter: chunks break there and the state is kept
+    uint32_t sys_end = 0;
+    if (!i.drafter && i.im_start != ~0u) {
+        for (uint32_t t = 1; t < prompt.size(); ++t) if (prompt[t] == i.im_start) {sys_end = t; break;}
+        if (sys_end < Impl::kSysMin || sys_end + 2 >= prompt.size()) sys_end = 0;
+    }
+    const Impl::Kept* state = reuse ? nullptr
+                            : sys_end && i.kept_sys.at == sys_end && mlx_backend::turn_shared(i.kept_sys.tokens, prompt) ? &i.kept_sys
+                            : !i.turn_reuse ? nullptr : mlx_backend::turn_shared(i.after.tokens, prompt) ? &i.after :
                              mlx_backend::turn_shared(i.kept.tokens, prompt) ? &i.kept : nullptr;
     size_t resume = state ? state->at : 0;
     i.held.clear(); i.held_for_continuation = false;
     if (!reuse && !resume) i.drop_state();  // before the plan: what an unrelated request held is not in use for this one
     bool lean_prefill = false;
     {
-        auto plan = i.engine->plan_kv_format(int(prompt.size()), int(count), i.chunk, i.drafter->far_row_bytes());
+        auto plan = i.engine->plan_kv_format(int(prompt.size()), int(count), i.chunk, i.drafter ? i.drafter->far_row_bytes() : 0);
         // no_far: the drafter's ring window only, what it costs against the far-context retrieval
         bool far = plan.far && !tqllm::debug_on("no_far");
         const bool fits = plan.tier == i.engine->kv_format() && far == i.far;
@@ -270,16 +292,20 @@ void MlxQwen35Engine::begin_request(const std::vector<uint32_t>& prompt, uint32_
         if ((reuse && !fits) || (resume && !(fits && plan.tier == mlx_backend::KvTier::Bf16 &&
                                              i.engine->qsa_prefix_ready(int(resume), int(prompt.size() + count) + 16)))) {
             reuse = resume = 0; i.drop_state();
-            plan = i.engine->plan_kv_format(int(prompt.size()), int(count), i.chunk, i.drafter->far_row_bytes());
+            plan = i.engine->plan_kv_format(int(prompt.size()), int(count), i.chunk, i.drafter ? i.drafter->far_row_bytes() : 0);
             far = plan.far && !tqllm::debug_on("no_far");
         }
         const auto tier = plan.tier;
-        if (resume) {i.engine->restore(state->target); i.drafter->restore(state->drafter);}
-        else if (!reuse) i.engine->kv_format(tier);
+        if (resume) {i.engine->restore(state->target); if (i.drafter) i.drafter->restore(state->drafter);}
+        else {
+            i.kept_sys = {};  // a fresh prefill writes the rows the kept system state stood on
+            if (!reuse) i.engine->kv_format(tier);
+        }
         i.after = {};  // rows past the generation prompt are this request's from here on
         i.engine->reserve_kv(int(prompt.size() + count) + 16);
         i.far = far;
-        i.drafter->far_context(far); i.drafter->reserve_far(int(prompt.size() + count) + 16); lean_prefill = plan.lean;
+        if (i.drafter) {i.drafter->far_context(far); i.drafter->reserve_far(int(prompt.size() + count) + 16);}
+        lean_prefill = plan.lean;
         if (i.exact && tier != mlx_backend::KvTier::Bf16)
             std::fprintf(stderr, "tqserve: WARN --exact on: KV forced to %s by memory for this request (int8 attention: int8 query)\n", mlx_backend::kv_tier_name(tier));
         if (tier != mlx_backend::KvTier::Bf16 || prompt.size() > 32768)
@@ -305,17 +331,25 @@ void MlxQwen35Engine::begin_request(const std::vector<uint32_t>& prompt, uint32_
     const size_t from = reuse ? reuse : resume;
     const uint32_t keep_at = i.turn_reuse ? mlx_backend::turn_kept_at(starts, uint32_t(from)) : 0;
     for (size_t off = from; off < prompt.size();) {
-        const size_t end = i.turn_chunks ? mlx_backend::turn_chunk_end(starts, uint32_t(off), uint32_t(prompt.size()), uint32_t(i.chunk))
-                                         : std::min(prompt.size(), off + size_t(i.chunk));
+        size_t end = i.turn_chunks ? mlx_backend::turn_chunk_end(starts, uint32_t(off), uint32_t(prompt.size()), uint32_t(i.chunk))
+                                   : std::min(prompt.size(), off + size_t(i.chunk));
+        if (sys_end && off < sys_end) end = std::min<size_t>(end, sys_end);
         logits = i.engine->forward(std::span<const uint32_t>(prompt.data() + off, end - off));
-        i.drafter->inject(i.engine->feature_states(), int(off));
-        if (end == keep_at) {
+        if (i.drafter) i.drafter->inject(i.engine->feature_states(), int(off));
+        if (sys_end && end == sys_end && !resume)
+            i.kept_sys = {sys_end, {prompt.begin(), prompt.begin() + sys_end + 2}, i.engine->checkpoint_state(), {}};
+        if (end == keep_at && i.drafter) {
             i.kept = {keep_at, {prompt.begin(), prompt.begin() + keep_at + 2}, i.engine->checkpoint_state(), i.drafter->keep()};
         }
         memlog_point("prefill chunk at", long(off));
         off = end;
     }
     i.pending = mx::argmax(logits).item<uint32_t>();
+    {  // the last prompt position's logits, for first_logits (logprobs of the first token)
+        auto lf = mx::astype(mx::reshape(logits, {-1}), mx::float32);
+        mx::eval(lf);
+        i.first.assign(lf.data<float>(), lf.data<float>() + lf.size());
+    }
     mx::set_cache_limit(size_t(512) << 20);
     // the prefill's cached buffers go back to the system before the decode, lean or not: up to 4 GiB left cached pushed a
     // 256K decode into swap whenever the plan judged it fit (j1446: 21.8 vs 27.3 tok/s on a fresh server)
@@ -336,7 +370,7 @@ void MlxQwen35Engine::begin_request(const std::vector<uint32_t>& prompt, uint32_
     }
     i.output.push_back(i.pending);
     i.ahead.reset();
-    i.tree = i.engine->kv_format() == mlx_backend::KvTier::Bf16;
+    i.tree = i.drafter && i.engine->kv_format() == mlx_backend::KvTier::Bf16;
     i.tree_ahead.reset();
     if (i.tree && i.pending != i.eos && i.output.size() < i.count) {
         // TQLLM_DEBUG=tree_rows:32: a 31-node tree in one 32-row verify (the release default stays 16 rows: j1583 priced
@@ -361,7 +395,7 @@ void MlxQwen35Engine::begin_request(const std::vector<uint32_t>& prompt, uint32_
         i.copy.reset(); i.copy.append(i.prompt.data(), i.prompt.size()); i.copied = 0; i.copy_passes = 0;
         memlog_point("tree draft-ahead started");
     }
-    if (!i.sampling && !i.tree && i.pending != i.eos && i.output.size() < i.count) {
+    if (i.drafter && !i.sampling && !i.tree && i.pending != i.eos && i.output.size() < i.count) {
         i.ahead.emplace(*i.engine, *i.drafter, i.width);
         i.ahead->start(i.pending, i.widths.native() ? i.widths.choose(i.engine->position()) : i.width);
         memlog_point("draft-ahead started");
@@ -376,6 +410,24 @@ bool MlxQwen35Engine::spec_advance() {
     auto& i = *impl_;
     if (!i.active || i.done) return false;
     const uint32_t limit = i.count;
+    if (!i.drafter) {  // plain decode: one token a step
+        if (i.output.size() >= limit) {i.done = true; return false;}
+        const uint32_t tok[1] = {i.pending};
+        auto lg = i.engine->forward(std::span<const uint32_t>(tok, 1));
+        if (i.sampling) {
+            const int k = i.top_k > 0 ? i.top_k : 64;
+            auto scaled = mx::multiply(mx::astype(mx::reshape(lg, {1, -1}), mx::float32), mx::array(1.0f / i.temperature));
+            auto [idx, val] = row_topk(scaled, k);
+            mx::eval(idx, val);
+            i.pending = draw_excluding(filtered_distribution(val.data<float>(), idx.data<uint32_t>(), k, i.top_p), UINT32_MAX, i.rng);
+        } else {
+            i.pending = mx::argmax(lg).item<uint32_t>();
+        }
+        ++i.steps;
+        i.output.push_back(i.pending);
+        i.done = i.output.size() >= limit || i.pending == i.eos;
+        return !i.done;
+    }
     // trellis KV runs its 8-row kernels: at most 7 drafted tokens per step (int8 v12 takes 16 rows)
     const int cap_width = i.engine->kv_format() != mlx_backend::KvTier::Trellis ? i.width : std::min(i.width, 7);
     // draft-ahead: the policy's width goes to the draft issued this step (verified next step); this step verifies at
@@ -527,13 +579,13 @@ std::vector<uint32_t> MlxQwen35Engine::spec_finish(uint64_t* stats) {
     i.residency->request.release();
     if (mlx_backend::keep_state_for(i.tail_reuse, i.continuation, exact_text)) {
         i.held_for_continuation = i.continuation == 1;
-        i.drafter->settle_to_host(i.engine->position());
+        if (i.drafter) i.drafter->settle_to_host(i.engine->position());
         // the next request may run on another thread (tqserve: one per connection): no pending work in what is kept
-        i.engine->settle(); i.drafter->settle();
+        i.engine->settle(); if (i.drafter) i.drafter->settle();
         i.held = i.prompt;
         i.held.insert(i.held.end(), i.output.begin(), i.output.end() - 1);
-    } else if (i.kept.at) {
-        i.engine->settle(); i.drafter->settle();  // the kept rows are read by the next request, maybe on another thread
+    } else if (i.kept.at || i.kept_sys.at) {
+        i.engine->settle(); if (i.drafter) i.drafter->settle();  // the kept rows are read by the next request, maybe on another thread
         mx::clear_cache();  // the prompt's kept state (and the KV rows below it) stays for the next turn
     } else {
         i.drop_state();
