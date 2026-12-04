@@ -131,6 +131,17 @@ void fn_norm_rope(const float * x, const float * weight, float * out, int heads,
 // nullptr inside a capture that would need a larger table, or with fn_set_rope_positions(false) (tests: the reference path).
 const float2 * fn_rope_positions(int64_t last, int rotary, float theta, cudaStream_t);
 void fn_set_rope_positions(bool on);
+// Image prompts (interleaved M-RoPE): one sequence's own table in fn_rope_positions' layout, indexed by K/V position.
+// Position c < npos takes (t, h, w) = mpos[3 c ..] (device ints) per pair (ggml IMROPE: pair j reads h when j % 3 == 1 and
+// j < 3 * sec_h, w when j % 3 == 2 and j < 3 * sec_w, else t); later positions are text at c - rdelta. The same double
+// expressions as fn_rope_positions, so a text position's floats equal the shared table's at its RoPE position.
+void fn_rope_table_mrope(float2 * table, int64_t positions, const int * mpos, int npos, int rdelta, int rotary, float theta,
+                         int sec_h, int sec_w, cudaStream_t);
+// While set (table non-null), every norm / RoPE of this rotary and theta reads `table` (positions rows) in place of the
+// shared one: fn_rope_positions returns it, fn_norm_rope's prefill blocks read it, the multi-sequence table refuses.
+// One sequence at a time (the engine sets it around that sequence's prefill and decode steps); nullptr clears it.
+void fn_set_rope_override(const float2 * table, int64_t positions, int rotary, float theta);
+bool fn_rope_override_on();
 // a decode block (< 64 rows) of one sequence: fn_norm_rope of q (interleaved) and of k, k written as BF16 to k_cache and v
 // converted to BF16 into v_cache (rows [n][kvheads][dim] from the sequence's position), in one launch; bit-identical to
 // fn_norm_rope + fn_norm_rope + f32_to_bf16 x 2 + the row copies. false (nothing launched): no position table (fn_rope_positions)

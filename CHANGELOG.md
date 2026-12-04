@@ -5,6 +5,13 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 
 ## Unreleased
 
+### Changed
+- Qwen3.5 / 3.6 / 3.8: the prompt park (`--prompt-park`) also works with one slot. Two clients that take turns on a
+  `--np 1` server (e.g. an agent and a chat app) used to evict each other's kept conversation, so every request read its
+  whole prompt again; now the conversation that is not being served waits in host memory and comes back on its next
+  turn. Qwen3.8-27B (TQT), RTX 3090, `--np 1 --prompt-cache on --prompt-park 2`, two real clients at 75K-86K tokens
+  alternating: follow-ups 0.6-1.8 s prefill (79-86K of the prompt reused) instead of 50-78 s.
+
 ### Fixed
 - `--split layer`: image input no longer refused. `set_prompt_images` threw on the lockstep engine because an
   image's embedding rows are rank 0 device memory; the later ranks never needed those rows (only the rank owning the

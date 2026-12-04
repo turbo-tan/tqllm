@@ -1791,7 +1791,7 @@ int Qwen35Engine::split_min(int v) {
 
 
 void Qwen35Engine::park_init(int slots) {
-    if (!pc_on || slots < 2 || opt.prompt_park == 0) return;
+    if (!pc_on || slots < 1 || opt.prompt_park == 0) return;  // one slot too: clients taking turns keep their conversations
     // spaces are sized for a typical kept conversation (half the slot's context; each space's buffer is allocated to
     // fit when it is used): sized for the full context, 16 agents of 17K tokens got 13 spaces on a GB10 and 3 lost theirs
     const uint32_t typical = std::max<uint32_t>(context_ / 2, 1);

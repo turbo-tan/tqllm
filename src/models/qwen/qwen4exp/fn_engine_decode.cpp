@@ -111,6 +111,7 @@ bool FlashNextEngine::spec_advance() {
     if (S().done_) return false;
     if (S().steps_ == 8 && tqllm::debug_on("mem")) ledger("decode step 8");
     bind();
+    const DecodeModel::RopeScope rope_scope(S().model_.get());  // an image prompt's M-RoPE positions
     refill_borrowed();  // no-op unless an earlier refill ran out of memory
     auto & ph = tqllm::flashnext::Phases::get(); ph.step(); ph.mark("start");
     auto & checkpoint = *f_.cp; const int drafts = f_.drafts;
@@ -205,7 +206,10 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     std::vector<int> per_rank{fewest};
     if (f_.cp->run.split) { DecodeModel::split_min(*f_.cp->run.split, &fewest); per_rank.push_back(fewest); }
     const int drafts = split_batch_drafts(int(act.size()), f_.drafts, topk, per_rank, f_.cp->config.experts);
-    if (act.size() < 2 || drafts < 0) {
+    // a sequence with images has its own RoPE table (M-RoPE): it steps alone
+    bool images = false;
+    for (int i : act) images = images || (slots_[size_t(ids[i])].model_ && slots_[size_t(ids[i])].model_->rope_mm);
+    if (act.size() < 2 || drafts < 0 || images) {
         serial_steps_ += act.size() > 1;
         for (int i : act) { select_slot(ids[i]); done[i] = !spec_advance(); }
         return;
