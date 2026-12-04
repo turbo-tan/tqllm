@@ -3,6 +3,18 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Changed
+- Flash-Next (Qwen4-35B-A3B) decode: fewer kernel launches per step, the same bits. FNT gate and up in one launch
+  (grid z = 2); the fused HC mixer kernels also when a side branch is on; top-k and the device dedup maps in one launch
+  when every expert is resident; the F32 router and the shared gate in one launch; GDN alpha and beta in one launch on
+  the side branch; the MTP draft softmax peak on 32 blocks; the accept step's conv / PLE history rows in one scatter;
+  layer 0 of a verify step runs plain launches while the later layers are captured. RTX 3090, FNT experts file with
+  MTP drafts: 1608 -> 1197 kernels per decode step, GPU idle 1.28 -> 0.79 ms per step (nsys); decode +12.5 % on short
+  prompts and +7.8 % at 32K, +14-15 % over a GSM8K 250 / MMLU-Pro 140 run with the same tokens generated and the same
+  scores; greedy text identical on every test prompt.
+
 ## 1.9.5 (2026-12-03)
 
 ### Added
