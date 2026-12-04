@@ -1,12 +1,13 @@
-# Making an FNT Flash-Next file
+# Making an FNT file (Qwen3.8-Flash-Next, Qwen4-35B-A3B)
 
 [Documentation](../README.md) / [Project home](../../README.md)
 
 FNT stores Qwen3.8-Flash-Next's routed experts as trellis codes at 2 to 3.5 bits per weight
-([format](../reference/formats.md#fnt-trellis-coded-moe-experts-at-2-to-35-bits-per-weight)). This page makes a file
+([format](../reference/formats.md#fnt-trellis-coded-moe-experts-at-2-to-4-bits-per-weight)). This page makes a file
 from the original Hugging Face weights: every routed-expert tensor of the ISTA-DASLab GSQ-RCO IQ3_XXS file is encoded
 again in FNT, every other tensor (attention, GDN, shared experts, router, embeddings, the n-gram table) is that file's.
-The tool is `tools/convert/qwen4exp/fnt_quant.py`.
+The tool is `tools/convert/qwen4exp/fnt_quant.py`. Qwen4-35B-A3B (the same engine) has [its own section](#qwen4-35b-a3b)
+below.
 
 ## Result (RTX 3090, 59 GiB RAM)
 
@@ -117,3 +118,93 @@ chunk=8192
 
 FNT layers serve their expert cache misses on the GPU (there is no fast CPU decoder for the trellis code), and the
 hot / cold expert store (`hot_map`) re-quantises cold FNT experts through the CPU reference decoder (slow at start-up).
+
+## Qwen4-35B-A3B
+
+Qwen4-35B-A3B runs on the Flash-Next engine (arch `qwen4exp`) with 40 layers, 256 experts, top-8, hidden size 2048
+and expert FFN 512. Neither 2048 nor 512 is a multiple of 640, so its experts use **FNT-k G4**: the same code with one
+FP16 scale per 512 weights, k = 4..8 (GGUF types 342-346, proposed ids;
+[format](../reference/formats.md#fnt-trellis-coded-moe-experts-at-2-to-4-bits-per-weight)). The tool picks the group per
+matrix (`--group auto`: 640 where it divides the row, so Flash-Next files are unchanged) and reads the model sizes from
+the BF16 `config.json` and tensors.
+
+The template is the ggml-org Q4_K_M GGUF with llama.cpp's four fused tensor pairs split into the tensors tqLLM loads
+(`hc_attn_down_inject` / `hc_ffn_down_inject` -> down + inject, `attn_qkv_gate` -> `attn_qkv` + `attn_gate`,
+`ssm_beta_alpha` -> `ssm_beta` + `ssm_alpha`; byte slices, no requantisation). A separate change teaches tqLLM to split
+them at load; until then the split is done offline. Every tensor other than the routed experts is the template's, byte
+for byte. Its experts: gate / up Q4_K in every layer, down Q6_K in 20 layers and Q4_K in the other 20 (4.84 bits per
+weight, 19.50 GB). Rates come from a named plan (`--plan`, template type -> FNT k; down 0 keeps the template tensor):
+
+| plan | gate / up | down | bits per weight | experts |
+|---|---|---|---:|---:|
+| A | FNT6 | FNT7 | 3.20 | 12.88 GB |
+| A- | FNT6 | FNT6 (Q4_K layers) / FNT7 (Q6_K layers) | 3.12 | 12.54 GB |
+| B7 | FNT7 | FNT7 | 3.53 | 14.22 GB |
+| B | FNT8 | FNT8 | 4.03 | 16.23 GB |
+| B+ | FNT8 | FNT8 (Q4_K layers) / Q6_K kept | 4.45 | 17.93 GB |
+| B7+ | FNT7 | FNT8 (Q4_K layers) / Q6_K kept | 4.12 | 16.59 GB |
+
+Before the full encodes, three layers (0, 20, 39) were encoded with `--ref-template`, which prints the template's
+output error under the same Hessians (ratio FNT / template, median over 256 experts): FNT8 gate / up 0.17-0.46, FNT8
+down 0.78 on a Q4_K layer but 9.4-9.6 on the Q6_K layers; plan A lost on almost every tensor (FNT6 gate / up up to 1.73,
+FNT7 down 1.5 on Q4_K layers). Hence B+, which beats the template on every tensor it replaces.
+
+### Result (RTX 3090)
+
+tqLLM 9a813d9 with this format, `--context 131072`, MTP drafter + draft vocabulary, greedy, prompt cache on, all files
+in the same session. KLD: against a reference that is the ggml-org Q4_K_M GGUF with only the routed experts replaced by
+Q8_0 of the BF16 weights (so it measures the expert quantisation alone), llama.cpp base logits, WikiText-2 test 8 x 2048
+tokens, `tqkld`. GSM8K: the first 50 test items, reasoning effort high. Decode: three short prompts, then one prompt of
+~32K and ~121.6K tokens.
+
+| | bits per weight | GGUF | mean KLD | 99 % KLD | same top-1 | PPL | GSM8K-50 | decode tok/s short / 32K / ~121.6K |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Q4_K_M (ggml-org) | 4.84 | 36.0 GB | 0.0475 | 0.570 | 92.08 % | 5.419 | 49/50 | 187.9 / 170.9 / 146.2 |
+| FNT B (FNT8 G4 everywhere) | 4.03 | 32.7 GB | 0.0425 | 0.471 | 92.67 % | 5.400 | 48/50 | 216.3 / 197.4 / - |
+| **FNT B+** (FNT8 G4, Q6_K down kept) | 4.45 | 34.4 GB | **0.0358** | **0.405** | **92.79 %** | 5.374 | 49/50 | 209.7 / 202.9 / 168.0 |
+| FNT B7+ | 4.12 | 33.1 GB | 0.0470 | 0.572 | 92.06 % | 5.369 | 47/50 | 214.6 / 195.5 / - |
+
+The reference PPL is 5.369 (`tqkld`'s base column). All experts stay resident in VRAM with every file; free VRAM after
+the expert banks at 128K context: Q4_K_M 1.3 GB, B+ 2.8 GB, B 4.5 GB. With `--context 1048576` the longest prompt that
+fits is ~585K tokens with B+ (a 574,026-token needle prompt passes) against ~560K with Q4_K_M. FNT decodes faster than
+Q4_K here (fewer expert bytes per token); prefill is unchanged (~2,400 tok/s at 32K and 121.6K). GSM8K differences of
+one or two items are within noise.
+
+### Commands
+
+Calibration capture, encoding and timing as for Flash-Next above (the same 194 prompts, 642K tokens): one capture of
+layers 0-39 is ~107 GB and takes ~12 min on an RTX 3090; encoding takes ~2 min per layer (~80 min per plan); assemble +
+verify ~10 min on the CPU.
+
+```sh
+Q=tools/convert/qwen4exp/fnt_quant.py
+T=Qwen4-35B-A3B-Q4_K_M-split.gguf        # the Q4_K_M template with the fused tensors split
+python3 $Q alloc --template $T --plan B+   # per-layer rates, bits per weight and bytes against the template
+TQLLM_DEBUG=moe_dump:0-39:/data/dump ./build/tqserve --model qwen4-q4km.tqfn --tokenizer flashnext-tokenizer.gguf \
+  --context 16384 --max-tokens 1 --np 1 --port 8086
+for l in $(seq 0 39); do
+  python3 $Q encode --layer $l --bf16 Qwen4-35B-A3B --dump /data/dump --out /data/enc --template $T --plan B+ --ab 32,32 \
+    --ref-template $T
+done
+python3 $Q assemble --template $T --enc /data/enc --out Qwen4-35B-A3B-FNT-B+.gguf
+python3 $Q verify --file Qwen4-35B-A3B-FNT-B+.gguf --enc /data/enc --bf16 Qwen4-35B-A3B --experts 0,97,255
+```
+
+`--ref-template` needs the `gguf` Python package (it dequantises the template's experts on the CPU) and only adds the
+ratios to the log. The file above was assembled from the plan B encoding with `--keep-down
+0,1,2,3,4,7,10,13,16,19,22,25,28,31,34,35,36,37,38,39` (the Q6_K layers), so one encoding gave both B and B+;
+`--plan B+` encodes the same rates and skips the kept down projections. `verify` reports `300 matrices checked, 0 differ`.
+Serve it with the Q4_K_M file's manifest, `gguf=` pointing at the FNT file:
+
+```
+gguf=Qwen4-35B-A3B-FNT-B+.gguf
+mtp=mtp-Qwen4-35B-A3B-Q4_K_M-split.gguf
+draft_vocab=atx_65536.txt
+slots=auto
+chunk=8192
+```
+
+The draft vocabulary and the tokenizer are the Flash-Next ones (`YTan2000/Qwen3.8-Flash-Next-tqLLM`): without the
+draft vocabulary MTP acceptance drops to ~20 %. Qwen4's GGUF names its pre-tokenizer `qwen4`, which tqLLM does not
+accept yet; the Flash-Next tokenizer file has the same tokens and merges, so pass it with `--tokenizer` (and Qwen4's chat
+template, taken from its GGUF, with `--chat-template-file`).

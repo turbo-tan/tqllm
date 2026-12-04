@@ -112,12 +112,13 @@ prefill dequantisation. Every kernel variant and column count gives the same bit
 (56.6 / 59.9 / 103.9), 5120 x 6144 24.2 / 26.9 / 36.0 (24.1 / 26.5 / 39.1): within 4 % of TQ4 at one column, up to
 13 % slower at 8 (`ffn_down`), faster at 16.
 
-## FNT: trellis-coded MoE experts at 2 to 3.5 bits per weight
+## FNT: trellis-coded MoE experts at 2 to 4 bits per weight
 
 FNT-k applies TQT's idea to routed-expert tensors at lower rates: a tail-biting bitshift-trellis code with a 16-bit
 window, k stream bits per pair of weights (k = 4..7, i.e. 2, 2.5, 3 or 3.5 bits per weight) and one FP16 scale per 640
-weights (+0.025 bits per weight). On Gaussian data the MSE is 0.0715 / 0.0364 / 0.0186 / 0.0098 at k = 4 / 5 / 6 / 7
-(rate-distortion bound 0.0625 / 0.0313 / 0.0156 / 0.0078). tqLLM only.
+weights (+0.025 bits per weight; FNT-k G4: per 512 weights, +0.031, and also k = 8, i.e. 4 bits per weight). On
+Gaussian data the MSE is 0.0715 / 0.0364 / 0.0186 / 0.0098 at k = 4 / 5 / 6 / 7 (rate-distortion bound 0.0625 /
+0.0313 / 0.0156 / 0.0078), about 0.0052 at k = 8 (bound 0.0039). tqLLM only.
 
 | | |
 |---|---|
@@ -129,14 +130,19 @@ weights (+0.025 bits per weight). On Gaussian data the MSE is 0.0715 / 0.0364 / 
 | Weights 2p, 2p+1 | the FP16 sums h(z) + h(z2) (round to nearest even; low halves = weight 2p), times the block's scale, in the rotated basis |
 | Basis | TQ4's per 128 weights (H D / sqrt(128)); the engine sees a plain-basis matrix: every FNT kernel rotates its input itself |
 | FNT-kX (types 338 / 339 / 340 / 341) | the same bytes in a basis that also mixes the 5 blocks of each 640-group: after the per-128 rotation, block b' of the group = sum over b of C[b'][b] times block b, C = cas(2 pi b' b / 5) / sqrt(5) (5-point Hartley transform, FP32 constants, symmetric and orthogonal), FMA chain in block order; same code tag |
+| FNT-k G4 (types 342 / 343 / 344 / 345 / 346 for k = 4 / 5 / 6 / 7 / 8) | the same code, streams and basis with one FP16 scale per 512 weights: block = FP16 scale + 4 streams of k * 8 bytes (rows must be a multiple of 512); k = 8 (4 bits per weight, 64-byte streams) exists only here. For models whose rows are not multiples of 640 (Qwen4-35B-A3B: hidden 2048, expert FFN 512). No group-mixed (X) variant; same code tag. The ids are a proposal of this change (the next free tqLLM ids) |
 
 The encoder (BlockLDLQ with a tail-biting Viterbi search per 128 weights, per-expert Hessians from captured routed
 inputs, `tools/convert/qwen4exp/fnt_quant.py`) and the measurements are in the [FNT guide](../guides/fnt.md). On
 Qwen3.8-Flash-Next the routed experts at 2.48 bits per weight (shard 1 41.52 GB instead of 47.04 GB) have a KLD of
-0.145 against a Q8_0-expert reference, against 0.198 for the ISTA-DASLab GSQ-RCO IQ3_XXS experts they replace.
+0.145 against a Q8_0-expert reference, against 0.198 for the ISTA-DASLab GSQ-RCO IQ3_XXS experts they replace. On
+Qwen4-35B-A3B, FNT8 G4 gate / up with FNT8 G4 down where the Q4_K_M file has Q4_K (its Q6_K down tensors kept), 4.45
+bits per weight against 4.84, has a KLD of 0.0358 against 0.0475 for the Q4_K_M experts and decodes 12-19 % faster
+([guide](../guides/fnt.md#qwen4-35b-a3b)).
 
 **Kernels.** Expert matvec, dedup (one read per distinct expert of a verify block) and the prefill grouped GEMM run on
 tensor cores with TQT's k order and give the same bits per row and column (tests/fnt_format.cu, which also checks the
 FP16 dequantisation and `dequantize_host` bit for bit against an independent decoder). `expert-dedup-bench`, RTX 3090,
 16 experts x 2 columns, us per call (the ISTA format each replaces in brackets): gate / up FNT4 22.3 (IQ2_XS 23.5), FNT6
-30.0 (IQ3_S 25.3); down FNT4 17.8 (GSQ Q2_0 32.4), FNT7 24.6 (IQ4_NL 24.7).
+30.0 (IQ3_S 25.3); down FNT4 17.8 (GSQ Q2_0 32.4), FNT7 24.6 (IQ4_NL 24.7). The G4 types use the same kernels
+templated on the blocks per scale (4 or 5); the 640-group paths are unchanged.

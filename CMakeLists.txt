@@ -227,6 +227,7 @@ add_test(NAME nvfp4_gguf COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT
 add_test(NAME nv_modelopt_gguf COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_nv_modelopt_gguf.py)
 add_test(NAME tqv12_quant COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_tqv12_quant.py)  # TQV-12 quantiser (GPTQ case needs PyTorch)
 add_test(NAME tqt_quant COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_tqt_quant.py)  # TQT codec / quantiser (encoder cases need PyTorch, CUDA, nvcc)
+add_test(NAME fnt_quant COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_fnt_quant.py)  # FNT quantiser: codec, types / groups / plans, assemble -> verify (numpy only)
 add_executable(test-gemm-buffer tests/gemm_buffer.cpp)
 target_include_directories(test-gemm-buffer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME gemm-buffer COMMAND test-gemm-buffer)

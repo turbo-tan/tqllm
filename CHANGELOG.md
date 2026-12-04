@@ -3,6 +3,22 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Added
+- FNT-k G4 (GGUF types 342-346, proposed ids): FNT-k streams with one FP16 scale per 512 weights (4 blocks of 128),
+  k = 4..8, for MoE models whose rows are not multiples of 640. k = 8 (4 bits per weight) is new. Every FNT kernel,
+  `dequantize_host` and tests/fnt_format.cu (G4 cases: k 4-8, rows 512 / 1024 / 2048) take it; the 640-group paths are
+  unchanged. Qwen4-35B-A3B (RTX 3090, 128K context, MTP): routed experts at FNT8 G4 with the Q4_K_M file's Q6_K down
+  tensors kept, 4.45 instead of 4.84 bits per weight (GGUF 34.4 instead of 36.0 GB): KLD vs a Q8_0-expert reference
+  0.0475 -> 0.0358, same top token 92.08 -> 92.79 %, GSM8K-50 49/50 both, decode 187.9 -> 209.7 tok/s short and
+  146.2 -> 168.0 tok/s at ~121.6K. docs/guides/fnt.md#qwen4-35b-a3b.
+- `fnt_quant.py`: model sizes from the BF16 checkpoint / the template instead of Flash-Next constants, the scale group per
+  matrix (`--group auto`: 640 where it divides the row, else 512), k = 8, named plans for Q4_K_M templates (`--plan A`,
+  `A-`, `B7`, `B`, `B+`, `B7+`), a kept template down tensor (plan digit 0, `assemble --keep-down`), `encode
+  --ref-template` (the template's output error beside FNT's) and `NVCC_FLAGS` for the Viterbi kernel build. Flash-Next
+  outputs are byte-identical to before. CPU test tests/test_fnt_quant.py (ctest `fnt_quant`).
+
 ## 1.9.5 (2026-12-03)
 
 ### Added

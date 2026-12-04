@@ -57,10 +57,17 @@ enum GgmlType : uint32_t {
     // FNT-kX: the same streams and scales in a basis that also mixes the 5 blocks of each 640-group (5-point Hartley
     // transform after the 128-block Hadamard; docs/reference/formats.md "FNT"), same code tag
     GGML_FNT4X = 338, GGML_FNT5X = 339, GGML_FNT6X = 340, GGML_FNT7X = 341,
+    // FNT-k G4 (k = 4..8): the FNT-k code and basis with one FP16 scale per 512 weights (4 streams of 128), for rows of
+    // 512 / 1024 / 2048 (Qwen4-35B-A3B: hidden 2048, expert FFN 512); 512 weights = FP16 scale + 4 x k * 8 stream bytes.
+    // k = 8 (4 bits per weight) exists only here. Same code tag. No group-mixed (X) variant.
+    GGML_FNT4G4 = 342, GGML_FNT5G4 = 343, GGML_FNT6G4 = 344, GGML_FNT7G4 = 345, GGML_FNT8G4 = 346,
 };
 inline bool gguf_fnt_mix(uint32_t t) { return t >= GGML_FNT4X && t <= GGML_FNT7X; }
-inline bool gguf_is_fnt(uint32_t t) { return (t >= GGML_FNT4 && t <= GGML_FNT7) || gguf_fnt_mix(t); }
-inline int gguf_fnt_kb(uint32_t t) { return int(t - (gguf_fnt_mix(t) ? GGML_FNT4X : GGML_FNT4)) + 4; }
+inline bool gguf_fnt_g4(uint32_t t) { return t >= GGML_FNT4G4 && t <= GGML_FNT8G4; }
+inline bool gguf_is_fnt(uint32_t t) { return (t >= GGML_FNT4 && t <= GGML_FNT7) || gguf_fnt_mix(t) || gguf_fnt_g4(t); }
+inline int gguf_fnt_kb(uint32_t t) { return int(t - (gguf_fnt_mix(t) ? GGML_FNT4X : gguf_fnt_g4(t) ? GGML_FNT4G4 : GGML_FNT4)) + 4; }
+// 128-blocks per FP16 scale: 5 (640 weights) or 4 (512, the G4 types)
+inline int gguf_fnt_gblocks(uint32_t t) { return gguf_fnt_g4(t) ? 4 : 5; }
 
 
 struct GgufTensor {

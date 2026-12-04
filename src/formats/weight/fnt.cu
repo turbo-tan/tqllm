@@ -7,9 +7,10 @@
 // window w = bits [p * KB, p * KB + 16) and decodes it as
 //   y = (w * 0x9E3779B1 + 0x7F4A7C15) & 0xFFFF;  z = y * 0x2C1B3C6D + 0x9E3779B9;  z2 = z * 0x297A2D39 + 0x7F4A7C15;
 //   h(v) = (v & 0x8FFF8FFF) ^ 0x3B603B60 (two FP16);  (weight 2p, weight 2p + 1) = FP16x2 h(z) + h(z2) (round to nearest)
-// times the FP16 scale of the weight's 640-group (5 blocks). The encoder is a tail-biting Viterbi search (BlockLDLQ).
+// times the FP16 scale of the weight's 640-group (5 blocks; FNT-k G4: 512-group, 4 blocks, GB below). The encoder is a
+// tail-biting Viterbi search (BlockLDLQ).
 //
-// Device layout (fnt.cpp load): streams [rows][cols / 128][KB * 8 bytes] and scales [rows][cols / 640] FP16.
+// Device layout (fnt.cpp load): streams [rows][cols / 128][KB * 8 bytes] and scales [rows][cols / (128 GB)] FP16.
 // The matrix stays in the plain basis for the engine (basis() == Plain): every kernel rotates its input itself, per
 // 128-block x' = H D x / sqrt(128) (D = TQ4's signs), in shared memory, before the dot products.
 //
@@ -141,7 +142,8 @@ template <class T> __device__ __forceinline__ T out_cast(float v) {
 // Per row and column: the 5 blocks of a group in one FP32 MMA accumulator, c = s * tmp + c per group, the k-parts summed
 // in part order through shared memory: the same numbers for every kernel, column set and grid (tests/fnt_format.cu).
 constexpr int kCols = 4, kXPad = 8;  // columns per pass (half an MMA n tile: 3 CTAs per SM); FP16 row padding of the staged inputs
-__device__ __forceinline__ int kparts(int cols) { return cols >= 4 * kGroup ? 4 : cols >= 2 * kGroup ? 2 : 1; }
+// k-parts from the groups per row (GB = 5: cols 2560 / 1280 / 640 -> 4 / 2 / 1 as before; GB = 4: 2048 / 1024 / 512)
+__host__ __device__ __forceinline__ int kparts_ng(int ng) { return ng >= 4 ? 4 : ng >= 2 ? 2 : 1; }
 // 5 stream words of row-block blk starting at segment t's first bit (pre-shifted when it is mid-word)
 template <int KB> __device__ __forceinline__ void seg_words(const uint32_t * __restrict__ blk, int t, uint32_t (&E)[5]) {
     constexpr int NW = 2 * KB;
@@ -163,13 +165,13 @@ template <int KB> __device__ __forceinline__ uint32_t seg_pair(const uint32_t (&
 }
 // One pass: rows [row0, row0 + RT * 16) of expert e against nc <= 8 staged columns xs [8][cols + kXPad]; returns the
 // lane's 4 outputs (rows g, g + 8 x columns 2t, 2t + 1) on the k-part-0 warps (valid = true)
-template <int KB>
+template <int KB, int GB>
 __device__ __forceinline__ void mma_pass(const uint32_t * __restrict__ w, const __half * __restrict__ sc, const __half * xs,
                                          int64_t erow0, int rows_left, int cols, float * red, float (&out)[4], bool & valid) {
     constexpr int NW = 2 * KB;
     const int lane = threadIdx.x & 31, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
-    const int KG = kparts(cols), kp = warp % KG, rt = warp / KG;
-    const int ng = cols / kGroup, gpp = ng / KG;  // 640-groups per k-part
+    const int ng = cols / (GB * 128), KG = kparts_ng(ng), kp = warp % KG, rt = warp / KG;
+    const int gpp = ng / KG;  // groups per k-part
     const int nb = cols / 128, xstride = cols + kXPad;
     const int ra = min(rt * 16 + g, rows_left - 1), rb = min(rt * 16 + g + 8, rows_left - 1);
     const uint32_t * wa = w + (erow0 + ra) * int64_t(nb) * NW;
@@ -178,8 +180,8 @@ __device__ __forceinline__ void mma_pass(const uint32_t * __restrict__ w, const 
     for (int gi = kp * gpp; gi < (kp + 1) * gpp; ++gi) {
         float tmp[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-        for (int bb = 0; bb < 5; ++bb) {
-            const int b = gi * 5 + bb;
+        for (int bb = 0; bb < GB; ++bb) {
+            const int b = gi * GB + bb;
             uint32_t Ea[5], Eb[5];
             seg_words<KB>(wa + b * NW, t, Ea);
             seg_words<KB>(wb + b * NW, t, Eb);
@@ -245,7 +247,7 @@ __device__ __forceinline__ void stage_cols(__half * xs, const __half * x, const 
 }
 // work item -> (expert, up to 8 (input row, output row) pairs); MODE 0: assignment a = blockIdx.y (ids, topk; id -1 skipped);
 // 1: dedup map entry; 2: moe_group lists (the expert's tokens 8 at a time)
-template <int KB, int MODE, class T, bool MIX>
+template <int KB, int MODE, class T, bool MIX, int GB>
 __global__ void __launch_bounds__(256, KB % 2 ? 2 : 3) k_mma(const uint32_t * __restrict__ w, const __half * __restrict__ sc,
                                                 const __half * __restrict__ x, T * __restrict__ y, int rows, int cols,
                                                 int experts, const int * __restrict__ ids, int topk, bool per_expert,
@@ -256,7 +258,7 @@ __global__ void __launch_bounds__(256, KB % 2 ? 2 : 3) k_mma(const uint32_t * __
     float * red = reinterpret_cast<float *>(smem + size_t(kCols) * (cols + kXPad) * 2);
     __shared__ int in_rows[kCols], out_rows[kCols];
     const int lane = threadIdx.x & 31, g = lane / 4, t = lane % 4;
-    const int KG = kparts(cols), RT = 8 / KG, rt = (threadIdx.x / 32) / KG;
+    const int KG = kparts_ng(cols / (GB * 128)), RT = 8 / KG, rt = (threadIdx.x / 32) / KG;
     const int row0 = blockIdx.x * RT * 16;
     if (row0 >= rows) return;
     // MODE 0, id -1: the assignment belongs to another launch (the decode split path's hit / miss lists, hot / cold banks):
@@ -284,7 +286,7 @@ __global__ void __launch_bounds__(256, KB % 2 ? 2 : 3) k_mma(const uint32_t * __
             stage_cols<MIX>(xs, x, in_rows, nc, cols);
             __syncthreads();
             float v[4]; bool valid;
-            mma_pass<KB>(w, sc, xs, int64_t(bad ? 0 : expert) * rows + row0, rows_left, cols, red, v, valid);
+            mma_pass<KB, GB>(w, sc, xs, int64_t(bad ? 0 : expert) * rows + row0, rows_left, cols, red, v, valid);
             if (valid) {
                 const int r = rt * 16 + g;
                 const auto put = [&](int col, int rr, float val) {
@@ -299,13 +301,13 @@ __global__ void __launch_bounds__(256, KB % 2 ? 2 : 3) k_mma(const uint32_t * __
 // time (4 MMA n tiles), the 640-groups in order with the inputs staged per group. Per row and token the numbers of
 // k_mma: the same block MMAs per group, product s * tmp per group, the groups summed in order (cols 640 and 2560).
 constexpr int kGemmTok = 32;
-__host__ __device__ constexpr size_t gemm_smem() { return size_t(kGemmTok) * (kGroup + kXPad) * 2; }
-template <int KB, bool MIX>
+__host__ __device__ constexpr size_t gemm_smem(int gb = 5) { return size_t(kGemmTok) * (gb * 128 + kXPad) * 2; }
+template <int KB, bool MIX, int GB>
 __global__ void __launch_bounds__(256, 2) k_gemm(const uint32_t * __restrict__ w, const __half * __restrict__ sc,
                                                  const __half * __restrict__ x, __nv_bfloat16 * __restrict__ y, int rows,
                                                  int cols, const int * __restrict__ counts, const int * __restrict__ groups,
                                                  int capacity, int topk, bool per_expert) {
-    constexpr int NW = 2 * KB, NT = kGemmTok / 8, XS = kGroup + kXPad;
+    constexpr int NW = 2 * KB, NT = kGemmTok / 8, XS = GB * 128 + kXPad, GW = GB * 128;  // GW: weights per group
     extern __shared__ __align__(16) unsigned char smem[];
     __half * xs = reinterpret_cast<__half *>(smem);
     __shared__ int in_rows[kGemmTok], out_rows[kGemmTok];
@@ -314,7 +316,7 @@ __global__ void __launch_bounds__(256, 2) k_gemm(const uint32_t * __restrict__ w
     if (c0 >= count) return;
     const int nc = min(kGemmTok, count - c0);
     const int lane = threadIdx.x & 31, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
-    const int row0 = blockIdx.x * 128 + warp * 16, ng = cols / kGroup, nb = cols / 128;
+    const int row0 = blockIdx.x * 128 + warp * 16, ng = cols / GW, nb = cols / 128;
     if (threadIdx.x < kGemmTok) {
         const int a = threadIdx.x < nc ? groups[int64_t(expert) * capacity + c0 + threadIdx.x] : 0;
         out_rows[threadIdx.x] = a; in_rows[threadIdx.x] = per_expert ? a : a / topk;
@@ -336,11 +338,11 @@ __global__ void __launch_bounds__(256, 2) k_gemm(const uint32_t * __restrict__ w
                 stage_group_mix(x + int64_t(in_rows[tok]) * cols + gi * kGroup, dst, lane);
             }
         } else
-        for (int q = warp; q < kGemmTok * 5; q += 8) {  // stage the group's 5 blocks of every token, rotated
-            const int tok = q / 5, b = q % 5;
+        for (int q = warp; q < kGemmTok * GB; q += 8) {  // stage the group's GB blocks of every token, rotated
+            const int tok = q / GB, b = q % GB;
             __half2 * dst = reinterpret_cast<__half2 *>(xs + tok * XS + b * 128 + 4 * lane);
             if (tok >= nc) { dst[0] = dst[1] = __floats2half2_rn(0.f, 0.f); continue; }
-            const __half2 * src = reinterpret_cast<const __half2 *>(x + int64_t(in_rows[tok]) * cols + gi * kGroup + b * 128 + 4 * lane);
+            const __half2 * src = reinterpret_cast<const __half2 *>(x + int64_t(in_rows[tok]) * cols + gi * GW + b * 128 + 4 * lane);
             const float2 p0 = __half22float2(src[0]), p1 = __half22float2(src[1]);
             float v[4] = {p0.x, p0.y, p1.x, p1.y};
             rot128(v, lane);
@@ -350,8 +352,8 @@ __global__ void __launch_bounds__(256, 2) k_gemm(const uint32_t * __restrict__ w
         __syncthreads();
         float tmp[NT][4] = {};
 #pragma unroll
-        for (int bb = 0; bb < 5; ++bb) {
-            const int b = gi * 5 + bb;
+        for (int bb = 0; bb < GB; ++bb) {
+            const int b = gi * GB + bb;
             uint32_t Ea[5], Eb[5];
             seg_words<KB>(wa + b * NW, t, Ea);
             seg_words<KB>(wb + b * NW, t, Eb);
@@ -387,7 +389,7 @@ __global__ void __launch_bounds__(256, 2) k_gemm(const uint32_t * __restrict__ w
     }
 }
 // FP16 weights in the plain basis: warp per (row, block): decode, scale (FP32 product), unrotate, round
-template <int KB>
+template <int KB, int GB>
 __global__ void k_dequant(const uint32_t * __restrict__ w, const __half * __restrict__ sc, __half * __restrict__ out,
                           int rows, int cols) {
     const int lane = threadIdx.x & 31;
@@ -397,7 +399,7 @@ __global__ void k_dequant(const uint32_t * __restrict__ w, const __half * __rest
     const int b = int(t % nb);
     float v[4];
     lane_w<KB>(w + t * 2 * KB, lane, v);
-    const float s = __half2float(sc[r * (cols / kGroup) + b / 5]);
+    const float s = __half2float(sc[r * (cols / (GB * 128)) + b / GB]);
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] *= s;
     unrot128(v, lane);
@@ -429,24 +431,38 @@ __global__ void k_dequant_mix(const uint32_t * __restrict__ w, const __half * __
         dst[1] = __floats2half2_rn(v[b][2], v[b][3]);
     }
 }
-void check(int kb, const void * w, const void * sc, const void * x, const void * y, int rows, int cols) {
-    if (kb < 4 || kb > 7 || !w || !sc || !x || !y || rows <= 0 || cols <= 0 || cols % kGroup)
-        throw std::invalid_argument("FNT: invalid pointer, bit rate or shape");
+void check(bool mix, int kb, int gblk, const void * w, const void * sc, const void * x, const void * y, int rows, int cols) {
+    if ((gblk != 5 && gblk != 4) || (mix && gblk != 5) || kb < 4 || kb > (gblk == 4 ? 8 : 7) || !w || !sc || !x || !y ||
+        rows <= 0 || cols <= 0 || cols % (gblk * 128))
+        throw std::invalid_argument("FNT: invalid pointer, bit rate, group or shape");
 }
 }  // namespace fntk
 
 #define FNT_KB(kb, F) switch (kb) { case 4: F(4); break; case 5: F(5); break; case 6: F(6); break; default: F(7); break; }
+// G4 types (512-groups): k = 4..8
+#define FNT_KB8(kb, F) switch (kb) { case 4: F(4); break; case 5: F(5); break; case 6: F(6); break; case 7: F(7); break; default: F(8); break; }
 
 template <int MODE, class T>
-static void launch_mma(bool mix, int kb, const void * w, const __half * sc, const __half * x, T * y, int rows, int cols, int experts,
+static void launch_mma(bool mix, int kb, int gblk, const void * w, const __half * sc, const __half * x, T * y, int rows, int cols, int experts,
                        const int * ids, int topk, bool per_expert, const int * dmap, int ngroups, const int * counts,
                        const int * groups, int capacity, unsigned gy, cudaStream_t s) {
-    const int KG = cols >= 2560 ? 4 : cols >= 1280 ? 2 : 1, RT = 8 / KG;
+    const int KG = fntk::kparts_ng(cols / (gblk * 128)), RT = 8 / KG;
     const dim3 grid(unsigned((rows + RT * 16 - 1) / (RT * 16)), gy);
     const size_t smem = fntk::mma_smem(cols);
-    static bool attr[8] = {};
+    static bool attr[13] = {};
+    if (gblk == 4) {  // G4: no mix
+#define L4(K) do { \
+        auto kern = fntk::k_mma<K, MODE, T, false, 4>; \
+        const int ai = 8 + (K - 4); \
+        if (smem > 48 * 1024 && !attr[ai]) { cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)); attr[ai] = true; } \
+        kern<<<grid, 256, smem, s>>>(static_cast<const uint32_t *>(w), sc, x, y, rows, cols, experts, ids, topk, per_expert, dmap, ngroups, counts, groups, capacity); \
+    } while (0)
+        FNT_KB8(kb, L4)
+#undef L4
+        return;
+    }
 #define L(K) do { \
-        auto kern = mix ? fntk::k_mma<K, MODE, T, true> : fntk::k_mma<K, MODE, T, false>; \
+        auto kern = mix ? fntk::k_mma<K, MODE, T, true, 5> : fntk::k_mma<K, MODE, T, false, 5>; \
         const int ai = (K - 4) + (mix ? 4 : 0); \
         if (smem > 48 * 1024 && !attr[ai]) { cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)); attr[ai] = true; } \
         kern<<<grid, 256, smem, s>>>(static_cast<const uint32_t *>(w), sc, x, y, rows, cols, experts, ids, topk, per_expert, dmap, ngroups, counts, groups, capacity); \
@@ -454,47 +470,61 @@ static void launch_mma(bool mix, int kb, const void * w, const __half * sc, cons
     FNT_KB(kb, L)
 #undef L
 }
-static void check_cols(int cols) {
-    if (cols != 640 && cols != 1280 && cols != 2560) throw std::invalid_argument("FNT: kernels take rows of 640, 1280 or 2560");
+static void check_cols(int gblk, int cols) {
+    const int g = gblk * 128;
+    if (cols != g && cols != 2 * g && cols != 4 * g)
+        throw std::invalid_argument(gblk == 4 ? "FNT G4: kernels take rows of 512, 1024 or 2048" : "FNT: kernels take rows of 640, 1280 or 2560");
 }
-void fnt_expert_matvec(bool mix, int kb, const void * w, const __half * sc, const __half * x, __nv_bfloat16 * y, int rows, int cols,
+void fnt_expert_matvec(bool mix, int kb, int gblk, const void * w, const __half * sc, const __half * x, __nv_bfloat16 * y, int rows, int cols,
                        int experts, const int * ids, int n, int topk, bool per_expert, cudaStream_t s) {
-    fntk::check(kb, w, sc, x, y, rows, cols); check_cols(cols);
+    fntk::check(mix, kb, gblk, w, sc, x, y, rows, cols); check_cols(gblk, cols);
     if (n <= 0 || topk <= 0 || int64_t(n) * topk > 65535 || experts <= 0 || int64_t(experts) * rows > INT_MAX)
         throw std::invalid_argument("FNT: invalid expert grid");
-    launch_mma<0>(mix, kb, w, sc, x, y, rows, cols, experts, ids, topk, per_expert, nullptr, 0, nullptr, nullptr, 0, unsigned(n * topk), s);
+    launch_mma<0>(mix, kb, gblk, w, sc, x, y, rows, cols, experts, ids, topk, per_expert, nullptr, 0, nullptr, nullptr, 0, unsigned(n * topk), s);
 }
-void fnt_matvec_f32(bool mix, int kb, const void * w, const __half * sc, const __half * x, float * y, int rows, int cols, int n, cudaStream_t s) {
-    fntk::check(kb, w, sc, x, y, rows, cols); check_cols(cols);
+void fnt_matvec_f32(bool mix, int kb, int gblk, const void * w, const __half * sc, const __half * x, float * y, int rows, int cols, int n, cudaStream_t s) {
+    fntk::check(mix, kb, gblk, w, sc, x, y, rows, cols); check_cols(gblk, cols);
     if (n <= 0 || n > 65535) throw std::invalid_argument("FNT: invalid column count");
-    launch_mma<0>(mix, kb, w, sc, x, y, rows, cols, 1, nullptr, 1, true, nullptr, 0, nullptr, nullptr, 0, unsigned(n), s);
+    launch_mma<0>(mix, kb, gblk, w, sc, x, y, rows, cols, 1, nullptr, 1, true, nullptr, 0, nullptr, nullptr, 0, unsigned(n), s);
 }
-void fnt_expert_dedup(bool mix, int kb, const void * w, const __half * sc, const __half * x, __nv_bfloat16 * y, int rows, int cols,
+void fnt_expert_dedup(bool mix, int kb, int gblk, const void * w, const __half * sc, const __half * x, __nv_bfloat16 * y, int rows, int cols,
                       const int * dmap, int groups, cudaStream_t s) {
-    fntk::check(kb, w, sc, x, y, rows, cols); check_cols(cols);
+    fntk::check(mix, kb, gblk, w, sc, x, y, rows, cols); check_cols(gblk, cols);
     if (!dmap || groups <= 0 || groups > 65535) throw std::invalid_argument("FNT: invalid dedup map");
-    launch_mma<1>(mix, kb, w, sc, x, y, rows, cols, 0, nullptr, 1, true, dmap, groups, nullptr, nullptr, 0,
+    launch_mma<1>(mix, kb, gblk, w, sc, x, y, rows, cols, 0, nullptr, 1, true, dmap, groups, nullptr, nullptr, 0,
                   unsigned(std::min(groups, kDedupGridGroups)), s);
 }
-void fnt_expert_grouped(bool mix, int kb, const void * w, const __half * sc, const __half * x, __nv_bfloat16 * y, int rows, int cols,
+void fnt_expert_grouped(bool mix, int kb, int gblk, const void * w, const __half * sc, const __half * x, __nv_bfloat16 * y, int rows, int cols,
                         const int * counts, const int * groups, int capacity, int experts, int topk, bool per_expert, cudaStream_t s) {
-    fntk::check(kb, w, sc, x, y, rows, cols); check_cols(cols);
+    fntk::check(mix, kb, gblk, w, sc, x, y, rows, cols); check_cols(gblk, cols);
     if (!counts || !groups || experts <= 0 || experts > 65535 || capacity <= 0 || int64_t(experts) * rows > INT_MAX)
         throw std::invalid_argument("FNT: invalid grouped expert dimensions");
     const unsigned ty = unsigned((capacity + fntk::kGemmTok - 1) / fntk::kGemmTok);
     if (ty > 65535) throw std::invalid_argument("FNT: grouped capacity too large");
     const dim3 grid(unsigned((rows + 127) / 128), ty, unsigned(experts));
-#define L(K) do { if (mix) fntk::k_gemm<K, true><<<grid, 256, fntk::gemm_smem(), s>>>(static_cast<const uint32_t *>(w), sc, x, y, rows, cols, counts, groups, capacity, topk, per_expert); \
-                   else fntk::k_gemm<K, false><<<grid, 256, fntk::gemm_smem(), s>>>(static_cast<const uint32_t *>(w), sc, x, y, rows, cols, counts, groups, capacity, topk, per_expert); } while (0)
+    if (gblk == 4) {
+#define L4(K) fntk::k_gemm<K, false, 4><<<grid, 256, fntk::gemm_smem(4), s>>>(static_cast<const uint32_t *>(w), sc, x, y, rows, cols, counts, groups, capacity, topk, per_expert)
+        FNT_KB8(kb, L4)
+#undef L4
+        return;
+    }
+#define L(K) do { if (mix) fntk::k_gemm<K, true, 5><<<grid, 256, fntk::gemm_smem(), s>>>(static_cast<const uint32_t *>(w), sc, x, y, rows, cols, counts, groups, capacity, topk, per_expert); \
+                   else fntk::k_gemm<K, false, 5><<<grid, 256, fntk::gemm_smem(), s>>>(static_cast<const uint32_t *>(w), sc, x, y, rows, cols, counts, groups, capacity, topk, per_expert); } while (0)
     FNT_KB(kb, L)
 #undef L
 }
-void fnt_dequant_h(bool mix, int kb, const void * w, const __half * sc, __half * out, int rows, int cols, cudaStream_t s) {
-    fntk::check(kb, w, sc, out, out, rows, cols);
+void fnt_dequant_h(bool mix, int kb, int gblk, const void * w, const __half * sc, __half * out, int rows, int cols, cudaStream_t s) {
+    fntk::check(mix, kb, gblk, w, sc, out, out, rows, cols);
     const int64_t warps = int64_t(rows) * (cols / (mix ? 640 : 128));
     if ((warps + 7) / 8 > INT_MAX) throw std::invalid_argument("FNT: dequant grid overflow");
+    if (gblk == 4) {
+#define L4(K) fntk::k_dequant<K, 4><<<unsigned((warps + 7) / 8), 256, 0, s>>>(static_cast<const uint32_t *>(w), sc, out, rows, cols)
+        FNT_KB8(kb, L4)
+#undef L4
+        return;
+    }
 #define L(K) do { if (mix) fntk::k_dequant_mix<K><<<unsigned((warps + 7) / 8), 256, 0, s>>>(static_cast<const uint32_t *>(w), sc, out, rows, cols); \
-                   else fntk::k_dequant<K><<<unsigned((warps + 7) / 8), 256, 0, s>>>(static_cast<const uint32_t *>(w), sc, out, rows, cols); } while (0)
+                   else fntk::k_dequant<K, 5><<<unsigned((warps + 7) / 8), 256, 0, s>>>(static_cast<const uint32_t *>(w), sc, out, rows, cols); } while (0)
     FNT_KB(kb, L)
 #undef L
 }

@@ -123,7 +123,7 @@ static int launch(const float * X, const float * Wt, int nseq, uint8_t * out, fl
 #define CASE(l, kb, t) if (L == l && KB == kb && T == t) return launch<l, kb, t>(X, Wt, nseq, out, cost, A, B1);
 extern "C" int fnt_viterbi(const float * X, const float * Wt, int nseq, int L, int KB, int T, uint8_t * out, float * cost,
                            int A, int B1) {
-    CASE(16, 4, 128) CASE(16, 5, 128) CASE(16, 6, 128) CASE(16, 7, 128) CASE(16, 4, 256) CASE(16, 5, 256) CASE(16, 6, 256)
+    CASE(16, 4, 128) CASE(16, 5, 128) CASE(16, 6, 128) CASE(16, 7, 128) CASE(16, 8, 128) CASE(16, 4, 256) CASE(16, 5, 256) CASE(16, 6, 256)
     CASE(14, 4, 128) CASE(14, 5, 128) CASE(14, 6, 128) CASE(14, 5, 256)
     CASE(18, 6, 128) CASE(18, 6, 256)
     CASE(12, 4, 128) CASE(12, 4, 256)
