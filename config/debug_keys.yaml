@@ -176,6 +176,9 @@ keys:
   - name: moe_cpu_threads
     value: "N"
     doc: "qwen35moe CPU expert threads (0: no CPU experts; default one per physical core but one)"
+  - name: layer_dump
+    value: "L:DIR"
+    doc: "Flash-Next: every stage buffer of trunk layer L (mixers, attention block, shared and routed expert outputs, combine) as raw f32 files in DIR, to diff two GPUs stage by stage"
   - name: moe_dump
     value: "DIR[@L]"
     doc: "qwen35 MoE expert inputs of prefill chunks, layer L only with @L; Flash-Next: moe_dump:A-B:DIR, the routed experts' FP16 inputs and routes of trunk layers A..B per forward, for expert quantisers"

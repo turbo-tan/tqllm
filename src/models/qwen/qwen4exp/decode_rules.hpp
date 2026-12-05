@@ -1034,15 +1034,8 @@ inline std::vector<int> image_rope_positions(int P, const std::vector<ImageSpan>
 }
 
 
-// GPUs without the sm_80 tensor-core shapes (V100): routed-expert types checked end to end there (five known answers) are
-// the trellis ones (FNT / TQT: the TQ_XS / TQT files). Qwen4-35B-A3B's Unsloth UD-IQ4_XS file (IQ4_XS gate / up, Q4_K
-// down) answered garbage on a V100 in 2.0.0 and 2.1.0, so such files are refused there with a message, not served.
-inline bool volta_expert_types_ok(uint32_t gate, uint32_t up, uint32_t down) {
-    return tqllm::gguf_is_trellis(gate) && tqllm::gguf_is_trellis(up) && tqllm::gguf_is_trellis(down);
-}
-inline std::string volta_expert_refusal() {
-    return "this model's routed experts are not in a trellis format (FNT / TQT), and only those give correct answers on GPUs "
-           "below sm_80 (Tesla V100) in this release (Unsloth UD files gave wrong text there); use the TQ_XS or TQT file of "
-           "this model, or a GPU with compute capability 8.0 or newer";
-}
+// Expert banks (and the pinned pack they fill from) take the 16-row tiled layout only where the grouped kernels that read it
+// exist (sm_80+). Volta's expert kernels read plain rows: with tiled banks a V100 computed every routed expert of a prompt
+// from shuffled bytes (Qwen4-35B-A3B UD-IQ4_XS garbage, 2.0.0 - 2.1.0). Trellis files (TQ_XS) have no tiled form, so they ran.
+inline bool tile_expert_banks(bool mma_m16n8) { return mma_m16n8; }
 }  // namespace tqllm::flashnext
