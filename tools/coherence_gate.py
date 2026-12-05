@@ -29,7 +29,7 @@ QS = [("capital", "What is the capital of France? Answer in one word.", lambda a
 CONC = [("c_capital", "What is the capital of Japan? One word.", lambda a: "tokyo" in a.lower()),
         ("c_mult", "What is 12 * 12? Just the number.", lambda a: "144" in a),
         ("c_planet", "Which planet is known as the Red Planet? One word.", lambda a: "mars" in a.lower()),
-        ("c_water", "What is the chemical formula of water? Just the formula.", lambda a: "h2o" in a.lower().replace("₂", "2"))]
+        ("c_water", "What is the chemical formula of water? Just the formula.", lambda a: "h2o" in a.lower().replace("\u2082", "2"))]
 
 
 def plain(a):
