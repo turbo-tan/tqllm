@@ -455,12 +455,12 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
 
     // MTP block on n (token, wide residual) pairs: appends n MTP KV entries; returns the argmax after the last pair and
     // keeps its wide output in mtp_h (input of the next chained draft).
-    int mtp_batch(const std::vector<int> & tokens, const float * h_rows);
+    int mtp_batch(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token = -1);
     // The prompt's MTP keys and values without the rest of the MTP layer. The catch-up uses only the last position's MTP
     // output (the first draft), and the attention keys / values of a row depend on that row's input alone, so the other
     // rows need no attention, experts or head. Rows go in 2048-row pieces; the caller runs mtp_batch on the last position.
     // Changes drafts at most (the GEMMs may round differently), never the output.
-    void mtp_kv_prefill(const std::vector<int> & tokens, const float * h_rows, const float * emb);
+    void mtp_kv_prefill(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token, const float * emb);
     // mtp_batch for a long run of prompt positions: the MTP layer runs layer-major (routed experts staged from the pinned
     // MTP copy once per call, grouped GEMMs) instead of in batches small enough for the MTP cache. Same positions, same
     // order; the GEMM path may round differently, which can change drafts but never the output.

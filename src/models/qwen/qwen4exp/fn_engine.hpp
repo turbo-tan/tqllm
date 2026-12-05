@@ -196,7 +196,7 @@ public:
     void refill_borrowed();
     void arena_resize(size_t bytes);
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override;
-    void spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count, bool & agreed_failure);
+    void spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count, tqllm::TpComm * two_rank_single_slot, bool & agreed_failure);
     // a prefill that threw: its buffers go and the banks it borrowed come back (else every later long prompt plans with
     // the banks missing and fails the same way)
     bool abort_prefill();

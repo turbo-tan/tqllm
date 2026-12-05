@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <vector>
 
 static void check(bool ok, const char * msg) {
@@ -12,7 +13,70 @@ static void check(bool ok, const char * msg) {
     }
 }
 
-int main() {
+struct PrefillPeer {
+    uint64_t other = 0;
+    unsigned votes = 0;
+    bool closed = false, disconnected = false;
+    int world() const { return 2; }
+    void ctl_all_gather(const void * mine, void * all, size_t bytes) {
+        check(bytes == sizeof(other), "setup exchanges one vote per rank");
+        ++votes;
+        if (disconnected) throw std::runtime_error("link lost");
+        auto * ranks = static_cast<uint64_t *>(all);
+        ranks[0] = *static_cast<const uint64_t *>(mine);
+        ranks[1] = other;
+    }
+    void shutdown() { closed = true; }
+};
+
+static void short_split_text_setup() {
+    using namespace tqllm::flashnext;
+    constexpr uint64_t failed = std::numeric_limits<uint64_t>::max();
+    for (bool local_failure : {false, true}) {
+        PrefillPeer peer{local_failure ? 0u : failed};
+        auto * split = split_prefill_setup_peer(&peer, 1);
+        auto error = local_failure ? std::make_exception_ptr(std::runtime_error("local setup failed")) : std::exception_ptr{};
+        bool agreed_failure = false;
+        std::string_view expected = local_failure ? "local setup failed" : "prefill setup failed on the other layer rank";
+        bool threw = false;
+        try { agree_split_prefill_phase(split, error, agreed_failure); }
+        catch (const std::runtime_error & e) { threw = e.what() == expected; }
+        check(threw && agreed_failure && peer.votes == 1 && !peer.closed, "a short text request rejects setup on both ranks before schedule exchange");
+
+        peer.other = 0;
+        agree_split_prefill_phase(split, nullptr, agreed_failure);
+        check(!agreed_failure && peer.votes == 2, "the next request can use the link after an agreed failure");
+
+        peer.disconnected = true;
+        threw = false;
+        try { agree_split_prefill_phase(split, nullptr, agreed_failure); }
+        catch (const std::runtime_error &) { threw = true; }
+        check(threw && !agreed_failure && peer.closed, "a broken setup exchange closes the link");
+    }
+}
+
+static void short_image_mtp_embeddings() {
+    using namespace tqllm::flashnext;
+    constexpr int prompt_tokens = 54, width = 2;
+    const std::vector<ImageRows> images = {{12, 2, 0}, {51, 2, 2}};
+    const std::vector<float> projected = {1, 2, 3, 4, 5, 6, 7, 8};
+    // Residual positions [0, 53) pair with prompt tokens [1, 54). The gathered rows include placeholder values.
+    std::vector<float> gathered((prompt_tokens - 1) * width, -1.f);
+    replace_image_embedding_rows(gathered, images, projected, width, 1);
+    auto expected = std::vector<float>(gathered.size(), -1.f);
+    std::copy_n(projected.begin(), 4, expected.begin() + 11 * width);
+    std::copy_n(projected.begin() + 4, 4, expected.begin() + 50 * width);
+    check(gathered == expected, "short image MTP KV fallback uses the actual next-token visual rows and preserves text");
+
+    std::vector<float> resumed(2 * width, -1.f);
+    replace_image_embedding_rows(resumed, images, projected, width, 52);
+    check(resumed == std::vector<float>{7, 8, -1, -1}, "resumed MTP spans use absolute next-token positions");
+}
+
+int main(int argc, char ** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "short-split-text-setup") { short_split_text_setup(); return 0; }
+    if (argc == 2 && std::string_view(argv[1]) == "short-image-mtp-embeddings") { short_image_mtp_embeddings(); return 0; }
+
     const std::vector<uint8_t> rgb_a = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
     const std::vector<uint8_t> rgb_b = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99};
     const uint64_t ka = tqllm::hash_image_rgb(2, 2, 16, 16, rgb_a.data(), rgb_a.size());

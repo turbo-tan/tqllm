@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <exception>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <tuple>
@@ -355,6 +357,30 @@ inline int split_prefill_chunk(int new_tokens, int chunk) {
     const int size = ((new_tokens + c - 1) / c + 1023) / 1024 * 1024;
     return std::max(std::min(chunk, 4096), std::min(chunk, size));
 }
+template<class Peer>
+inline Peer * split_prefill_setup_peer(Peer * split, size_t slots) {
+    return split && split->world() == 2 && slots == 1 ? split : nullptr;
+}
+
+// A local allocation or validation failure must reach both ranks before they transfer rows or start the forward.
+template<class Peer>
+inline void agree_split_prefill_phase(Peer * split, std::exception_ptr error, bool & agreed_failure,
+                                     uint64_t transfer_bytes = 0) {
+    if (split) {
+        constexpr uint64_t failed = std::numeric_limits<uint64_t>::max();
+        const uint64_t mine = error ? failed : transfer_bytes;
+        uint64_t ranks[2] = {};
+        try { split->ctl_all_gather(&mine, ranks, sizeof mine); }
+        catch (...) { split->shutdown(); throw; }
+        agreed_failure = ranks[0] == failed || ranks[1] == failed || ranks[0] != ranks[1];
+        if (!error) {
+            if (ranks[0] == failed || ranks[1] == failed) throw std::runtime_error("prefill setup failed on the other layer rank");
+            if (ranks[0] != ranks[1]) throw std::runtime_error("the layer ranks disagree on the image embedding transfer");
+        }
+    }
+    if (error) std::rethrow_exception(error);
+}
+
 inline bool valid_split_prefill_schedule(int chunk, int block, int grid, bool turn) {
     return chunk > 0 && block > 0 && (!turn || grid > 0);
 }
@@ -1057,6 +1083,18 @@ inline const float * image_embedding_at(const std::vector<ImageRows> & spans, co
             return emb.data() + (span.row0 + size_t(position - span.at)) * width;
     }
     return nullptr;
+}
+inline void replace_image_embedding_rows(std::vector<float> & rows, const std::vector<ImageRows> & spans,
+                                         const std::vector<float> & projected, size_t width, int first_token) {
+    if (projected.empty()) return;
+    const int64_t end_token = int64_t(first_token) + int64_t(rows.size() / width);
+    for (const auto & span : spans) {
+        const int64_t begin = std::max<int64_t>(first_token, span.at);
+        const int64_t end = std::min(end_token, int64_t(span.at) + span.n);
+        if (begin >= end) continue;
+        std::copy_n(projected.data() + (span.row0 + size_t(begin - span.at)) * width, size_t(end - begin) * width,
+                    rows.data() + size_t(begin - first_token) * width);
+    }
 }
 inline std::vector<int> image_rope_positions(int P, const std::vector<ImageSpan> & images, int * end) {
     std::vector<int> pos(size_t(std::max(P, 0)) * 3);
