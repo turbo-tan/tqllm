@@ -68,15 +68,39 @@ struct Fnt final : WeightFormat {
         tqllm_cuda::fnt_expert_grouped(code(), m.p, s(m), x, y, rows, m.cols, counts, groups, capacity, experts, topk, per_expert, st);
         return true;
     }
-    bool has_expert_gemm_rot() const override { return !tqllm::has_mma_m16n8() && !mix_; }
+    bool has_expert_gemm_rot() const override { return !mix_; }
     void rot128_rows(const __half * x, __half * xr, int rows, int cols, cudaStream_t st) const override {
         tqllm_cuda::fnt_rot128_rows(x, xr, rows, cols, st);
     }
+    void swiglu_bf16_h_rot128(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * xr, int rows, int cols, cudaStream_t st) const override {
+        tqllm_cuda::fnt_swiglu_bf16_h_rot128(g, u, xr, rows, cols, st);
+    }
     bool expert_gemm_rot(const Mat & m, const __half * xr, __nv_bfloat16 * y, int rows, const int * counts, const int * groups,
                          int capacity, int experts, int topk, bool per_expert, cudaStream_t st) const override {
-        if (mix_ || tqllm::has_mma_m16n8()) return false;
+        if (mix_) return false;
         tqllm_cuda::fnt_expert_grouped_rot(code(), m.p, s(m), xr, y, rows, m.cols, counts, groups, capacity, experts, topk, per_expert, st);
         return true;
+    }
+    bool expert_gemm_gateup_rot(const Mat & g, const Mat & u, const __half * xr, __half * y, int rows, const int * counts, const int * groups,
+                                int capacity, int experts, int topk, cudaStream_t st) const override {
+        if (mix_ || !tqllm::has_mma_m16n8() || g.fmt != u.fmt || g.cols != u.cols || g.rows != u.rows) return false;
+        tqllm_cuda::fnt_expert_grouped_gateup_rot(code(), g.p, s(g), u.p, s(u), xr, y, rows, g.cols, counts, groups, capacity, experts, topk, st);
+        return true;
+    }
+    bool has_expert_matvec_rot() const override { return !mix_ && tqllm::has_mma_m16n8(); }
+    void expert_matvec_rot(const Mat & m, const __half * xr, __nv_bfloat16 * y, int rows, const int * ids, int n, int topk,
+                           bool per_expert, cudaStream_t st) const override {
+        if (rows <= 0 || m.rows % rows) throw std::invalid_argument(name_ + ": invalid stacked experts");
+        tqllm_cuda::fnt_expert_matvec_rot(code(), m.p, s(m), xr, y, rows, m.cols, m.rows / rows, ids, n, topk, per_expert, st);
+    }
+    void expert_matvec2_rot(const Mat & a, const Mat & b, const __half * xr, __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, const int * ids,
+                            int n, int topk, cudaStream_t st) const override {
+        if (rows <= 0 || a.rows % rows || b.rows != a.rows || b.cols != a.cols) throw std::invalid_argument(name_ + ": invalid paired stacked experts");
+        tqllm_cuda::fnt_expert_matvec2_rot(code(), a.p, s(a), b.p, s(b), xr, ya, yb, rows, a.cols, a.rows / rows, ids, n, topk, st);
+    }
+    void expert_matvec_dedup_rot(const Mat & m, const __half * xr, __nv_bfloat16 * y, int rows, const int * dmap, int groups,
+                                 cudaStream_t st) const override {
+        tqllm_cuda::fnt_expert_dedup_rot(code(), m.p, s(m), xr, y, rows, m.cols, dmap, groups, st);
     }
     bool has_expert_dedup() const override { return true; }
     void expert_matvec_dedup(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * dmap, int groups,
