@@ -30,11 +30,11 @@ void write_fixture(const std::string & path, bool sidecar) {
         {"attention.layer_norm_rms_epsilon", 1}, {"ssm.group_count", 1}, {"ssm.time_step_rank", 1},
         {"ssm.state_size", 32}, {"ssm.conv_kernel", 4}, {"attention.head_count", 2},
         {"attention.head_count_kv", 1}, {"attention.key_length", 32}, {"rope.dimension_count", 32},
-        {"rope.freq_base", 10000},
+        {"rope.freq_base", 10000}, {"ssm.inner_size", 2},
     };
     std::vector<char> header = {'G', 'G', 'U', 'F'};
     put<uint32_t>(header, 3);
-    put<uint64_t>(header, sidecar ? 3 : 0);
+    put<uint64_t>(header, sidecar ? 3 : 2);
     put<uint64_t>(header, sidecar ? 0 : std::size(metadata) + 1);
     uint64_t payload_bytes = 0;
     if (sidecar) {
@@ -58,8 +58,21 @@ void write_fixture(const std::string & path, bool sidecar) {
             put<uint32_t>(header, 4);
             put<uint32_t>(header, value);
         }
+        for (const char * name : {"blk.0.attn_qkv_gate.weight", "blk.0.hc_attn_down_inject.weight"}) {
+            text(header, name);
+            put<uint32_t>(header, 2);
+            put<uint64_t>(header, 64);
+            put<uint64_t>(header, 6);
+            put<uint32_t>(header, GGML_BF16);
+            put<uint64_t>(header, payload_bytes);
+            payload_bytes += 6 * 64 * sizeof(uint16_t);
+        }
     }
-    header.resize((header.size() + 31) / 32 * 32 + payload_bytes);
+    header.resize((header.size() + 31) / 32 * 32);
+    if (sidecar) header.resize(header.size() + payload_bytes);
+    else {
+        for (size_t i = 0; i < payload_bytes / 2; ++i) put<uint16_t>(header, i % (6 * 64) < 4 * 64 ? 0x3f80 : 0x4000);
+    }
     std::ofstream out(path, std::ios::binary);
     require(bool(out.write(header.data(), header.size())), "could not write GGUF fixture");
 }
@@ -87,9 +100,49 @@ void rejects_incompatible_mtp_before_conversion() {
     require(error.find("expert shape differs for blk.1.ffn_down_exps.weight") != std::string::npos,
             "expected a named error for the MTP down shape");
 }
+// Read the halves first, as in warm-up, then request the merged matrix on a one-token step.
+void shares_resident_bf16_rows(Checkpoint & cp) {
+    const std::string qkv = "blk.0.attn_qkv.weight", gate = "blk.0.attn_gate.weight", merged = "blk.0.attn_qkv_gate.weight";
+    Device<float> x(64), split(6), full(6);
+    x.put(std::vector<float>(64, 1.f));
+    require(!cp.project_u4h_pair(qkv, gate, x.p, split.p, split.p + 4, 64, 4, 2, 1), "BF16 took the U4H pair kernel");
+    require(cp.resident_.empty(), "rejecting the BF16 pair uploaded weights");
+    cp.project(qkv, x.p, split.p, 64, 4, 1);
+    cp.project(gate, x.p, split.p + 4, 64, 2, 1);
+    cp.project(merged, x.p, full.p, 64, 6, 1);
+    require(cp.resident_.size() == 1, "the split and merged projections allocated separate weights");
+    const auto * base = cp.bf16_device(merged);
+    require(cp.bf16_device(qkv) == base && cp.bf16_device(gate) == base + 4 * 64, "BF16 view points to the wrong rows");
+    require(full.get() == std::vector<float>{64, 64, 64, 64, 128, 128} && split.get() == full.get(),
+            "merged and split BF16 projections differ from the expected rows");
 }
 
-int main() try {
+void keeps_bf16_rows_of_requantized_parent(Checkpoint & cp) {
+    require(cp.requant_hc_mixers_q8() == 2, "expected the HC parent and down view to become Q8_0");
+    const std::string inject = "blk.0.hc_attn_inject.weight";
+    require(cp.is_bf16(inject), "inject was requantized");
+    const auto * w = cp.bf16_device(inject);
+    std::vector<uint16_t> rows(2 * 64);
+    ck(cudaMemcpy(rows.data(), w, rows.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    require(rows == std::vector<uint16_t>(rows.size(), 0x4000), "inject must use its original BF16 bytes");
+}
+}
+
+int main(int argc, char ** argv) try {
+    if (argc == 2 && std::string(argv[1]) == "bf16-residency") {
+        std::string path = (std::filesystem::temp_directory_path() / ("tqllm-bf16-" + std::to_string(getpid()) + ".gguf")).string();
+        struct Cleanup { const std::string & path; ~Cleanup() { std::filesystem::remove(path); } } cleanup{path};
+        write_fixture(path, false);
+        char program[] = "test-bf16-residency", unused[] = "-";
+        char * args[] = {program, unused, path.data()};
+        Checkpoint cp(std::size(args), args);
+        cp.resident = true;
+        shares_resident_bf16_rows(cp);
+        std::puts("PASS shares_resident_bf16_rows");
+        keeps_bf16_rows_of_requantized_parent(cp);
+        std::puts("PASS keeps_bf16_rows_of_requantized_parent");
+        return 0;
+    }
     rejects_incompatible_mtp_before_conversion();
     std::puts("PASS rejects_incompatible_mtp_before_conversion");
     return 0;

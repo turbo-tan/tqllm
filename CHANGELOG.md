@@ -6,6 +6,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ## Unreleased
 
 ### Fixed
+- Qwen4: reuse resident BF16 weights for merged GGUF tensors and their split row views. A short cached turn
+  could otherwise upload another 48 MiB per recurrent layer on Qwen4-35B-A3B and run out of VRAM.
 - Flash-Next / Qwen4: a layer-major prefill that failed after a multi-chunk prompt left the server without its MTP expert
   bank (the prompt clears it for room, only the catch-up rebuilds it, and the refill of the borrowed banks took that
   memory): every later request failed with "out of memory: expert bank upload of 500 MiB for layer 40" until restart.
