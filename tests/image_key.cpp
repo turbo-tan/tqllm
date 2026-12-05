@@ -1,9 +1,12 @@
 #include "core/image_cache_key.hpp"
 #include "models/qwen/qwen4exp/decode_rules.hpp"
 
+#include <barrier>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 static void check(bool ok, const char * msg) {
@@ -29,6 +32,61 @@ struct PrefillPeer {
     void shutdown() { closed = true; }
 };
 
+struct PrefillLink {
+    using Schedule = tqllm::flashnext::SplitPrefillSchedule;
+    char votes[2][sizeof(Schedule)] = {};
+    size_t sizes[2] = {};
+    std::barrier<> exchange{2};
+};
+
+struct ConnectedPrefillPeer {
+    PrefillLink & link;
+    int rank;
+    bool closed = false;
+    void ctl_all_gather(const void * mine, void * all, size_t bytes) {
+        check(bytes <= sizeof(link.votes[0]), "prefill exchange fits the link");
+        link.sizes[rank] = bytes;
+        std::memcpy(link.votes[rank], mine, bytes);
+        link.exchange.arrive_and_wait();
+        check(link.sizes[0] == link.sizes[1], "the ranks enter the same prefill exchange");
+        auto * dst = static_cast<char *>(all);
+        for (int r = 0; r < 2; ++r) std::memcpy(dst + r * bytes, link.votes[r], bytes);
+        link.exchange.arrive_and_wait();
+    }
+    void shutdown() { closed = true; }
+};
+
+static void recover_after_preschedule_failure() {
+    using namespace tqllm::flashnext;
+    PrefillLink link;
+    auto rank = [&](int rank_id) {
+        ConnectedPrefillPeer peer{link, rank_id};
+        for (bool fail_setup : {true, false}) {
+            bool agreed_failure = false;
+            bool completed = false;
+            try {
+                prepare_split_prefill_phase(&peer, agreed_failure, [&] {
+                    if (fail_setup && rank_id == 1) throw std::runtime_error("local bank setup failed");
+                });
+                const SplitPrefillSchedule mine{256, 0, 0, 0, 1};
+                SplitPrefillSchedule ranks[2] = {};
+                peer.ctl_all_gather(&mine, ranks, sizeof mine);
+                const auto shape = agree_split_prefill_schedule(ranks[0], ranks[1], false);
+                check(shape.chunk == 256, "retry exchanges the unplanned short-text schedule");
+                agree_split_prefill_phase(&peer, nullptr, agreed_failure);
+                completed = true;
+            } catch (const std::runtime_error & e) {
+                const std::string_view expected = rank_id == 1 ? "local bank setup failed" : "prefill setup failed on the other layer rank";
+                check(fail_setup && e.what() == expected, "both ranks report the setup failure");
+            }
+            check(agreed_failure == fail_setup && completed != fail_setup && !peer.closed,
+                  "the failed request is rejected and the retry completes on the same link");
+        }
+    };
+    std::jthread follower(rank, 1);
+    rank(0);
+}
+
 static void short_split_text_setup() {
     using namespace tqllm::flashnext;
     constexpr uint64_t failed = std::numeric_limits<uint64_t>::max();
@@ -53,6 +111,7 @@ static void short_split_text_setup() {
         catch (const std::runtime_error &) { threw = true; }
         check(threw && !agreed_failure && peer.closed, "a broken setup exchange closes the link");
     }
+    recover_after_preschedule_failure();
 }
 
 static void short_image_mtp_embeddings() {

@@ -404,6 +404,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     // while the current one runs on the GPU (step(tokens, &next)); the gathers were 0.25 s of GPU idle per 16K chunk.
     struct HostPrep { std::vector<int> tokens; std::vector<float> embedding, ple; size_t hist0 = 0; };
     HostPrep prepare_host(const std::vector<int> & tokens);
+    void prepare_next(std::vector<int> tokens);
     HostPrep take_prep(const std::vector<int> & tokens);  // prep_next_ when it was made for these tokens, else made now
     std::future<HostPrep> prep_next_;
     bool keep_embeddings = false;      // a multi-chunk prefill keeps the prompt's embeddings for the MTP catch-up
@@ -428,7 +429,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
 
     // Runs n new tokens through the trunk; returns the head-input rows [n][hidden]; keeps the wide rows in res_keep.
     // next: the tokens of the chunk that follows (its host prep starts now, on a thread).
-    std::unique_ptr<Device<float>> step(const std::vector<int> & tokens, const std::vector<int> * next = nullptr);
+    std::unique_ptr<Device<float>> step(const std::vector<int> & tokens, const std::vector<int> * next = nullptr, HostPrep * prepared = nullptr);
     // Layer-outer prefill of consecutive chunks (each of 256+ tokens, in prompt order; experts read from the GGUF on
     // demand): every layer runs over all chunks before the next layer starts, so a layer's streamed experts are read once
     // per prompt instead of once per chunk (a 16K chunk streamed ~24 GB from a SATA drive). The same (layer, chunk) calls

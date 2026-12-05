@@ -381,6 +381,16 @@ inline void agree_split_prefill_phase(Peer * split, std::exception_ptr error, bo
     if (error) std::rethrow_exception(error);
 }
 
+// Only rank-local work belongs in the callback: the failure vote must be its next collective on both ranks.
+template<class Peer, class Phase>
+inline void prepare_split_prefill_phase(Peer * split, bool & agreed_failure, const Phase & phase) {
+    if (!split) { phase(); return; }
+    std::exception_ptr error;
+    try { phase(); }
+    catch (...) { error = std::current_exception(); }
+    agree_split_prefill_phase(split, error, agreed_failure);
+}
+
 inline bool valid_split_prefill_schedule(int chunk, int block, int grid, bool turn) {
     return chunk > 0 && block > 0 && (!turn || grid > 0);
 }
@@ -428,6 +438,7 @@ inline bool image_snapshot_matches(const std::vector<tqllm::ImageSpanKey> & prev
 }
 struct SplitKeptPrefix {
     int rows = 0, live = 0, step_rows = 0, cache_mode = 0;
+    int verify = 0;
 };
 inline bool split_kept_matches(const SplitKeptPrefix & first, const SplitKeptPrefix & second) {
     return first.rows == second.rows &&

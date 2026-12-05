@@ -28,6 +28,10 @@ DecodeModel::HostPrep DecodeModel::prepare_host(const std::vector<int> & tokens)
     return p;
 }
 
+void DecodeModel::prepare_next(std::vector<int> tokens) {
+    prep_next_ = std::async(std::launch::async, [this, tokens = std::move(tokens)] { return prepare_host(tokens); });
+}
+
 // The chunk's host prep: the one started ahead (prep_next_) when it was made for these tokens. One made for other tokens
 // (a caller that cut its chunks otherwise: fn_engine_prefill.cpp's turn chunks did, prompt_step_rows) is dropped with its
 // PLE history append and the prep is made again, instead of failing the request (HTTP 500).
@@ -73,12 +77,12 @@ ResDump & resdump() { static ResDump d; return d; }
 void DecodeModel::capture(int layer, const float * res, int n) { capture_rows(cap_layers, cap_out, cap_stride, layer, res, n, c.hc, h); }
 void DecodeModel::capture(int layer, const __nv_bfloat16 * res, int n) { capture_rows(cap_layers, cap_out, cap_stride, layer, res, n, c.hc, h); }
 
-std::unique_ptr<Device<float>> DecodeModel::step(const std::vector<int> & tokens, const std::vector<int> * next) {
+std::unique_ptr<Device<float>> DecodeModel::step(const std::vector<int> & tokens, const std::vector<int> * next, HostPrep * prepared) {
     const int n = int(tokens.size());
     if (g_arena) g_arena->used = 0;
     const auto t_step0 = std::chrono::steady_clock::now();
-    HostPrep prep = take_prep(tokens);
-    if (next && !next->empty()) prep_next_ = std::async(std::launch::async, [this, nx = *next] { return prepare_host(nx); });
+    HostPrep prep = prepared ? std::move(*prepared) : take_prep(tokens);
+    if (next && !next->empty()) prepare_next(*next);
     spec_pos0 = position; spec_n = n; spec_hist0 = prep.hist0;
     ResDump & dump = resdump(); const bool dumping = dump.on() && !spec;
     const int sparse_from = std::max(2048, cp.run.qsa_from);
