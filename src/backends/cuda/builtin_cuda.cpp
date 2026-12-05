@@ -37,6 +37,8 @@ struct TpChannel final : ByteChannel {
     explicit TpChannel(std::shared_ptr<TpComm> t) : tp(std::move(t)) {}
     void send(const void * p, size_t n) override { tp->ctl_send(p, n); }
     void recv(void * p, size_t n) override { tp->ctl_recv(p, n); }
+    bool alive() const noexcept override { return tp->alive(); }
+    void shutdown() noexcept override { tp->shutdown(); }
     std::shared_ptr<TpComm> tp;
 };
 // --split layer: each rank loads its layers; the ranks first agree on the layer ranges (by each card's free memory, or

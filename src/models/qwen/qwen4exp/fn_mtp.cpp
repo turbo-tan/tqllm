@@ -3,12 +3,14 @@
 #include "fn_model.hpp"
 #include "decode_rules.hpp"
 
-int DecodeModel::mtp_batch(const std::vector<int> & tokens, const float * h_rows) {
+int DecodeModel::mtp_batch(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token) {
     require(mtp_experts, "MTP not loaded (--mtp)");
     const int n = int(tokens.size()), L = c.layers;
     const std::string nx = "blk." + std::to_string(L) + ".nextn.";
     std::vector<uint64_t> rows(tokens.begin(), tokens.end());
-    const auto embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
+    auto embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
+    if (first_prompt_token >= 0)
+        tqllm::flashnext::replace_image_embedding_rows(embedding, img_rows, img_emb, size_t(h), first_prompt_token);
     Device<float> de(embedding.size()), en(embedding.size()), hn(size_t(n) * width), cat(size_t(n) * c.hc * 2 * h); de.put(embedding);
     tqllm_cuda::hc_norm(de.p, cp.dense_device(nx + "enorm.weight"), en.p, h, 1, n, float(cp.epsilon), nullptr);
     tqllm_cuda::hc_norm(h_rows, cp.dense_device(nx + "hnorm.weight"), hn.p, h, c.hc, n, float(cp.epsilon), nullptr);
@@ -28,7 +30,7 @@ int DecodeModel::mtp_batch(const std::vector<int> & tokens, const float * h_rows
     return cp.draft_head_argmax_device(out.p, 1, conf_on ? &draft_conf : nullptr);
 }
 
-void DecodeModel::mtp_kv_prefill(const std::vector<int> & tokens, const float * h_rows, const float * emb) {
+void DecodeModel::mtp_kv_prefill(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token, const float * emb) {
     const int n = int(tokens.size()), L = c.layers;
     const std::string nx = "blk." + std::to_string(L) + ".nextn.", prefix = "blk." + std::to_string(L) + ".";
     const int kvh = cp.attention_kvheads, ad = cp.attention_dim; const size_t row = size_t(kvh) * ad;
@@ -54,7 +56,12 @@ void DecodeModel::mtp_kv_prefill(const std::vector<int> & tokens, const float * 
             std::memcpy(pin[b], emb + size_t(d) * h, size_t(m) * h * sizeof(float));
             ck(cudaMemcpyAsync(de.p, pin[b], size_t(m) * h * sizeof(float), cudaMemcpyHostToDevice, nullptr));
             ck(cudaEventRecord(done[b], nullptr));
-        } else { std::vector<uint64_t> ids(tokens.begin() + d, tokens.begin() + d + m); de.put(cp.file("token_embd.weight").gather_rows("token_embd.weight", ids)); }
+        } else {
+            std::vector<uint64_t> ids(tokens.begin() + d, tokens.begin() + d + m);
+            auto embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", ids);
+            tqllm::flashnext::replace_image_embedding_rows(embedding, img_rows, img_emb, size_t(h), first_prompt_token + d);
+            de.put(embedding);
+        }
         tqllm_cuda::hc_norm(de.p, cp.dense_device(nx + "enorm.weight"), en.p, h, 1, m, float(cp.epsilon), nullptr);
         tqllm_cuda::hc_norm(h_rows + size_t(d) * width, cp.dense_device(nx + "hnorm.weight"), hn.p, h, c.hc, m, float(cp.epsilon), nullptr);
         for (int sidx = 0; sidx < c.hc; ++sidx)

@@ -105,9 +105,9 @@ class FlashNextEngine final : public tqllm::Engine {
         void swap_block() { std::swap(seq_, block_seq_); std::swap(imgs_, block_imgs_); std::swap(snap_, block_snap_); snap_state_.swap(block_state_); snap_conv_.swap(block_conv_); snap_ple_.swap(block_ple_); }
         void drop_block() { block_seq_.clear(); block_imgs_.clear(); block_snap_ = 0; block_state_.clear(); block_conv_.clear(); block_ple_.clear(); }
         uint64_t conv_ = 0;  // the conversation this slot's kept state belongs to (0: none)
-        // image prompts: set_prompt_images' embeddings (host copies) for the next spec_begin
-        struct PendingImage { int at = 0, nx = 0, ny = 0; std::vector<float> emb; uint64_t key = 0; };
-        std::vector<PendingImage> img_pending_;
+        // Every rank keeps the geometry; the trunk input and MTP ranks also keep the host embedding rows.
+        struct PendingImages { std::vector<tqllm::ImageSpanKey> spans; std::vector<float> emb; };
+        PendingImages img_pending_;
     };
     // prompts that are not chat prompts keep their state kTail before the end. Such a reused prompt is not byte-identical
     // to an uncached one at any tail (10de944a: 256, both chunks layer-major, still differed): the prefill kernels are not
@@ -127,7 +127,7 @@ class FlashNextEngine final : public tqllm::Engine {
                         : 0;
     }
     // an image prompt's embedding rows and M-RoPE table into its fresh sequence (fn_engine_prefill.cpp)
-    void attach_images(DecodeModel & m, const std::vector<SlotState::PendingImage> & images, const std::vector<uint32_t> & prompt);
+    void attach_images(DecodeModel & m, SlotState::PendingImages & images, const std::vector<uint32_t> & prompt);
     void take_snapshot(SlotState & s);   // copy the recurrent and PLE state at the current position
     // the same into the grid (which 0, turn_grid_kept_at) or block (1, turn_block_kept_at) state: every layer (-1) or one
     void take_kept(SlotState & s, int which, int layer);
@@ -196,10 +196,10 @@ public:
     void refill_borrowed();
     void arena_resize(size_t bytes);
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override;
-    void spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count);
+    void spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count, tqllm::TpComm * two_rank_single_slot, bool & agreed_failure);
     // a prefill that threw: its buffers go and the banks it borrowed come back (else every later long prompt plans with
     // the banks missing and fails the same way)
-    void abort_prefill();
+    bool abort_prefill(tqllm::TpComm * agreed_split);
     bool refused_ = false;  // spec_begin_impl refused the request at admission: it took nothing, no abort_prefill
     bool spec_advance() override;
     void remember_copy(SlotState & sl);
@@ -210,7 +210,7 @@ public:
         sl.done_ = true; sl.serving_ = false; ep_note_state();
         try { if (sl.model_) { cudaDeviceSynchronize(); cudaGetLastError(); sl.model_.reset(); } } catch (...) {}
         sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
-        sl.img_pending_.clear(); sl.imgs_.clear(); sl.seq_.clear();
+        sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear();
     }
     void set_prompt_images(const std::vector<PromptImage> & images) override;
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {

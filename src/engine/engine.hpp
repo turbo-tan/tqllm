@@ -17,10 +17,13 @@ struct ByteChannel {
     virtual ~ByteChannel() = default;
     virtual void send(const void * p, size_t n) = 0;
     virtual void recv(void * p, size_t n) = 0;
+    virtual bool alive() const noexcept { return true; }
+    virtual void shutdown() noexcept {}
 };
 
 struct Engine {
     virtual ~Engine() = default;
+    virtual bool available() const noexcept { return true; }
     // set by an engine that is one rank of --split layer: Model wraps it in a LockstepEngine over this channel
     std::shared_ptr<ByteChannel> lockstep_channel; int lockstep_rank = 0;
     std::string note;  // what the load chose instead of the defaults or the asked mode (empty: none); Model::fit_note, /health

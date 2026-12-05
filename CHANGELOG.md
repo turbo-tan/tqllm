@@ -40,6 +40,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ### Fixed
 - Qwen4-35B-A3B `UD-Q8_K_XL` on CUDA: convert the draft layer's BF16 routed experts to Q8_0 in memory so the
   grouped expert kernels can run them. The GGUF and target weights are unchanged.
+- Qwen4-35B-A3B: image requests work with two GPUs using `--split layer --np 1`, including native MTP. Only rank 0
+  loads `--mmproj`; the follower builds its own M-RoPE positions and receives embedding rows when MTP is active.
 - `--split layer`: image input no longer refused. `set_prompt_images` threw on the lockstep engine because an
   image's embedding rows are rank 0 device memory; the later ranks never needed those rows (only the rank owning the
   embedding layer scatters them, under `lr_.first()`), but they did need the grid, for the M-RoPE table and the RoPE

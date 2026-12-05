@@ -17,7 +17,8 @@ DecodeModel::HostPrep DecodeModel::prepare_host(const std::vector<int> & tokens)
         if (hashed.empty()) hashed = tokens;
         for (int64_t q = b; q < e; ++q) {
             const size_t i = size_t(q - int64_t(p.hist0));
-            std::memcpy(p.embedding.data() + i * size_t(h), img_emb.data() + (im.row0 + size_t(q - im.at)) * size_t(h), size_t(h) * sizeof(float));
+            if (!img_emb.empty())
+                std::memcpy(p.embedding.data() + i * size_t(h), img_emb.data() + (im.row0 + size_t(q - im.at)) * size_t(h), size_t(h) * sizeof(float));
             hashed[i] = c.ple.image ? c.ple.image : c.ple.eos;
         }
     }
@@ -25,6 +26,10 @@ DecodeModel::HostPrep DecodeModel::prepare_host(const std::vector<int> & tokens)
     std::vector<uint64_t> ple_rows(ids.begin(), ids.end());
     if (cp.run.owns_ple(c)) p.ple = cp.file("per_layer_token_embd.weight").gather_rows("per_layer_token_embd.weight", ple_rows);
     return p;
+}
+
+void DecodeModel::prepare_next(std::vector<int> tokens) {
+    prep_next_ = std::async(std::launch::async, [this, tokens = std::move(tokens)] { return prepare_host(tokens); });
 }
 
 // The chunk's host prep: the one started ahead (prep_next_) when it was made for these tokens. One made for other tokens
@@ -72,12 +77,12 @@ ResDump & resdump() { static ResDump d; return d; }
 void DecodeModel::capture(int layer, const float * res, int n) { capture_rows(cap_layers, cap_out, cap_stride, layer, res, n, c.hc, h); }
 void DecodeModel::capture(int layer, const __nv_bfloat16 * res, int n) { capture_rows(cap_layers, cap_out, cap_stride, layer, res, n, c.hc, h); }
 
-std::unique_ptr<Device<float>> DecodeModel::step(const std::vector<int> & tokens, const std::vector<int> * next) {
+std::unique_ptr<Device<float>> DecodeModel::step(const std::vector<int> & tokens, const std::vector<int> * next, HostPrep * prepared) {
     const int n = int(tokens.size());
     if (g_arena) g_arena->used = 0;
     const auto t_step0 = std::chrono::steady_clock::now();
-    HostPrep prep = take_prep(tokens);
-    if (next && !next->empty()) prep_next_ = std::async(std::launch::async, [this, nx = *next] { return prepare_host(nx); });
+    HostPrep prep = prepared ? std::move(*prepared) : take_prep(tokens);
+    if (next && !next->empty()) prepare_next(*next);
     spec_pos0 = position; spec_n = n; spec_hist0 = prep.hist0;
     ResDump & dump = resdump(); const bool dumping = dump.on() && !spec;
     const int sparse_from = std::max(2048, cp.run.qsa_from);

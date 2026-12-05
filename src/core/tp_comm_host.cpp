@@ -312,7 +312,11 @@ void TpComm::all_reduce_sum(float * x, size_t n, cudaStream_t s) {
     im.launch(std::move(op), s);
     cck(cudaMemcpyAsync(x, im.red_own, bytes, cudaMemcpyHostToDevice, s), "all-reduce copy back");
 }
-bool TpComm::alive() const { return !impl_->aborted; }
+bool TpComm::alive() const noexcept { return !impl_->aborted; }
+void TpComm::shutdown() noexcept {
+    impl_->aborted = true;
+    impl_->ctl->shutdown_all();
+}
 void TpComm::group_begin() {}
 void TpComm::group_end() {}
 void TpComm::ctl_send(const void * buf, size_t bytes) {

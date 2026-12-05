@@ -334,12 +334,12 @@ private:
                     model_.set_penalties(job->req.repeat_penalty, job->req.frequency_penalty);
                     model_.set_ignore_eos(job->req.ignore_eos);
                     model_.set_continuation(job->req.continuation);
-                    if (!job->images.spans.empty()) model_.set_prompt_images(job->images.spans);
                     if (job->req.observation) job->req.observation->prefill(job->result.prompt_tokens);
                     struct HookReset { tqllm::Model & m; ~HookReset() { m.set_first_token_hook(nullptr); } } hook_reset{model_};  // also on a throw
                     if (job->stream) model_.set_first_token_hook([this, &job, s] { publish(*job, model_.spec_tokens(int(s))); });
                     begin_readouts(model_, job->req);
                     { tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
+                    if (!job->images.spans.empty()) model_.set_prompt_images(job->images.spans);
                     model_.spec_begin(job->prompt, job->count, draft_length()); }
                     read_readouts(model_, job->req, job->result);
                     if (job->req.observation) job->req.observation->decoding();

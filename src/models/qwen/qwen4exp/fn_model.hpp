@@ -219,6 +219,11 @@ static void split_min(tqllm::TpComm & tp, int * v) {
     int all[8] = {}; ck(cudaMemcpy(all, d + 1, sizeof(int) * size_t(tp.world()), cudaMemcpyDeviceToHost));
     for (int i = 0; i < tp.world(); ++i) *v = std::min(*v, all[i]);
 }
+static void check_split_readback(tqllm::TpComm & tp) {
+    if (tp.alive()) return;
+    tp.shutdown();
+    throw std::runtime_error("--split layer: lost the rank link during readback");
+}
 // the last rank's values on every rank (head_only: its draft block, picked tokens); n <= 64
 static void split_from_last(tqllm::TpComm & tp, int * v, int n) {
     split_join();
@@ -227,6 +232,7 @@ static void split_from_last(tqllm::TpComm & tp, int * v, int n) {
     ck(cudaMemcpy(d, v, sizeof(int) * size_t(n), cudaMemcpyHostToDevice));
     tp.broadcast(d, sizeof(int) * size_t(n), tp.world() - 1, nullptr);
     ck(cudaMemcpy(v, d, sizeof(int) * size_t(n), cudaMemcpyDeviceToHost));
+    check_split_readback(tp);
 }
 // rank 0's values on every rank (decisions that depend on each card's free memory, e.g. the prefill chunk)
 static void split_agree(tqllm::TpComm & tp, int * v, int n) {
@@ -236,6 +242,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     ck(cudaMemcpy(d, v, sizeof(int) * size_t(n), cudaMemcpyHostToDevice));
     tp.broadcast(d, sizeof(int) * size_t(n), 0, nullptr);
     ck(cudaMemcpy(v, d, sizeof(int) * size_t(n), cudaMemcpyDeviceToHost));
+    check_split_readback(tp);
 }
 // The trunk layers of one forward: all of them, or (--split layer) this rank's [lo, hi) between the boundary hops of the
     // residual rows (`rows()` returns the buffer the next layer reads, `bytes` its size); every rank ends with the trunk output
@@ -397,6 +404,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     // while the current one runs on the GPU (step(tokens, &next)); the gathers were 0.25 s of GPU idle per 16K chunk.
     struct HostPrep { std::vector<int> tokens; std::vector<float> embedding, ple; size_t hist0 = 0; };
     HostPrep prepare_host(const std::vector<int> & tokens);
+    void prepare_next(std::vector<int> tokens);
     HostPrep take_prep(const std::vector<int> & tokens);  // prep_next_ when it was made for these tokens, else made now
     std::future<HostPrep> prep_next_;
     bool keep_embeddings = false;      // a multi-chunk prefill keeps the prompt's embeddings for the MTP catch-up
@@ -408,8 +416,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     // Image prompts: prompt positions [at, at + n) take rows row0.. of img_emb ([rows][hidden] fp32) as their embeddings
     // (prepare_host) and hash as the PLE image token; rope_mm is this sequence's M-RoPE table (fn_rope_table_mrope) over
     // rope_mm_positions K/V positions, set as the RoPE override around its prefill and decode steps (RopeScope)
-    struct ImageRows { int at = 0, n = 0; size_t row0 = 0; };
-    std::vector<ImageRows> img_rows; std::vector<float> img_emb;
+    std::vector<tqllm::flashnext::ImageRows> img_rows; std::vector<float> img_emb;
     std::unique_ptr<Device<float2>> rope_mm; int64_t rope_mm_positions = 0;
     // the RoPE override of a sequence with images for the scope's life (nothing for a text-only sequence)
     struct RopeScope {
@@ -422,7 +429,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
 
     // Runs n new tokens through the trunk; returns the head-input rows [n][hidden]; keeps the wide rows in res_keep.
     // next: the tokens of the chunk that follows (its host prep starts now, on a thread).
-    std::unique_ptr<Device<float>> step(const std::vector<int> & tokens, const std::vector<int> * next = nullptr);
+    std::unique_ptr<Device<float>> step(const std::vector<int> & tokens, const std::vector<int> * next = nullptr, HostPrep * prepared = nullptr);
     // Layer-outer prefill of consecutive chunks (each of 256+ tokens, in prompt order; experts read from the GGUF on
     // demand): every layer runs over all chunks before the next layer starts, so a layer's streamed experts are read once
     // per prompt instead of once per chunk (a 16K chunk streamed ~24 GB from a SATA drive). The same (layer, chunk) calls
@@ -449,12 +456,12 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
 
     // MTP block on n (token, wide residual) pairs: appends n MTP KV entries; returns the argmax after the last pair and
     // keeps its wide output in mtp_h (input of the next chained draft).
-    int mtp_batch(const std::vector<int> & tokens, const float * h_rows);
+    int mtp_batch(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token = -1);
     // The prompt's MTP keys and values without the rest of the MTP layer. The catch-up uses only the last position's MTP
     // output (the first draft), and the attention keys / values of a row depend on that row's input alone, so the other
     // rows need no attention, experts or head. Rows go in 2048-row pieces; the caller runs mtp_batch on the last position.
     // Changes drafts at most (the GEMMs may round differently), never the output.
-    void mtp_kv_prefill(const std::vector<int> & tokens, const float * h_rows, const float * emb);
+    void mtp_kv_prefill(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token, const float * emb);
     // mtp_batch for a long run of prompt positions: the MTP layer runs layer-major (routed experts staged from the pinned
     // MTP copy once per call, grouped GEMMs) instead of in batches small enough for the MTP cache. Same positions, same
     // order; the GEMM path may round differently, which can change drafts but never the output.

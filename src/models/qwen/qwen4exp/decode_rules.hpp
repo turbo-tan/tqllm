@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <exception>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <tuple>
@@ -355,6 +357,59 @@ inline int split_prefill_chunk(int new_tokens, int chunk) {
     const int size = ((new_tokens + c - 1) / c + 1023) / 1024 * 1024;
     return std::max(std::min(chunk, 4096), std::min(chunk, size));
 }
+template<class Peer>
+inline Peer * split_prefill_setup_peer(Peer * split, size_t slots) {
+    return split && split->world() == 2 && slots == 1 ? split : nullptr;
+}
+
+// A local allocation or validation failure must reach both ranks before they transfer rows or start the forward.
+template<class Peer>
+inline void agree_split_prefill_phase(Peer * split, std::exception_ptr error, bool & agreed_failure,
+                                     uint64_t transfer_bytes = 0) {
+    if (split) {
+        constexpr uint64_t failed = std::numeric_limits<uint64_t>::max();
+        const uint64_t mine = error ? failed : transfer_bytes;
+        uint64_t ranks[2] = {};
+        try { split->ctl_all_gather(&mine, ranks, sizeof mine); }
+        catch (...) { split->shutdown(); throw; }
+        agreed_failure = ranks[0] == failed || ranks[1] == failed || ranks[0] != ranks[1];
+        if (!error) {
+            if (ranks[0] == failed || ranks[1] == failed) throw std::runtime_error("prefill setup failed on the other layer rank");
+            if (ranks[0] != ranks[1]) throw std::runtime_error("the layer ranks disagree on the image embedding transfer");
+        }
+    }
+    if (error) std::rethrow_exception(error);
+}
+
+// Only rank-local work belongs in the callback: the failure vote must be its next collective on both ranks.
+template<class Peer, class Phase>
+inline void prepare_split_prefill_phase(Peer * split, bool & agreed_failure, const Phase & phase) {
+    if (!split) { phase(); return; }
+    std::exception_ptr error;
+    try { phase(); }
+    catch (...) { error = std::current_exception(); }
+    agree_split_prefill_phase(split, error, agreed_failure);
+}
+
+inline bool valid_split_prefill_schedule(int chunk, int block, int grid, bool turn) {
+    return chunk > 0 && block > 0 && (!turn || grid > 0);
+}
+struct SplitPrefillSchedule { int chunk, block, grid, planned, explicit_chunk; };
+inline SplitPrefillSchedule agree_split_prefill_schedule(SplitPrefillSchedule first, SplitPrefillSchedule second,
+                                                        bool turn) {
+    if (first.planned != second.planned) throw std::runtime_error("--split layer: ranks disagree on prefill planning");
+    const auto valid = [turn](const SplitPrefillSchedule & s) {
+        return s.planned ? valid_split_prefill_schedule(s.chunk, s.block, s.grid, turn)
+                         : s.chunk > 0 && s.block == 0 && s.grid == 0;
+    };
+    if (!valid(first) || !valid(second)) throw std::runtime_error("--split layer: invalid prefill schedule");
+    if (!first.planned || (turn && (first.explicit_chunk || second.explicit_chunk))) {
+        first.chunk = std::min(first.chunk, second.chunk);
+        first.block = std::min(first.block, second.block);
+        first.grid = std::min(first.grid, second.grid);
+    }
+    return first;
+}
 // --exact off: a prefill block's dense FP16 GEMMs accumulate in fp16. GeForce Ampere runs fp32-accumulate HMMA at half
 // rate (3090, cuBLAS 4096 x 8192 x 2048: 2.24 ms fp32 accumulate, 1.15 ms fp16); the dense GEMMs were 2.4 of the 5.9 s a
 // split rank computes for a 32K prompt. Decode / verify blocks and --exact on keep fp32 accumulate (the exact text).
@@ -373,10 +428,26 @@ template<class A, class B> inline int reusable_prefix(const A & seq, int snap, c
     for (size_t i = 0; i <= size_t(snap); ++i) if (int64_t(seq[i]) != int64_t(prompt[i])) return 0;
     return snap;
 }
+inline bool image_snapshot_matches(const std::vector<tqllm::ImageSpanKey> & prev,
+                                   const std::vector<tqllm::ImageSpanKey> & cur, uint32_t snap) {
+    // The row at snap - 1 may pair with the first image embedding even though no image row is in [0, snap).
+    auto starts_at_snap = [snap](const auto & images) {
+        return std::any_of(images.begin(), images.end(), [snap](const auto & im) { return im.at == snap; });
+    };
+    return tqllm::image_prefix_limit(prev, cur, snap) == snap && !starts_at_snap(prev) && !starts_at_snap(cur);
+}
+struct SplitKeptPrefix {
+    int rows = 0, live = 0, step_rows = 0, cache_mode = 0;
+    int verify = 0;
+};
+inline bool split_kept_matches(const SplitKeptPrefix & first, const SplitKeptPrefix & second) {
+    return first.rows == second.rows &&
+           (first.rows == 0 || (first.live == second.live && first.step_rows == second.step_rows));
+}
 template<class A, class B> inline int reusable_prefix(const A & seq, const std::vector<tqllm::ImageSpanKey> & seq_imgs, int snap,
                                                       const B & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs) {
     const int n = reusable_prefix(seq, snap, prompt);
-    return n > 0 && tqllm::image_prefix_limit(seq_imgs, cur_imgs, uint32_t(n)) == uint32_t(n) ? n : 0;
+    return n > 0 && image_snapshot_matches(seq_imgs, cur_imgs, uint32_t(n)) ? n : 0;
 }
 // --prompt-cache with one sequence: a finished request leaves its state at `live` = prompt + output - 1 (every output token
 // but the last was fed); `seq` = prompt ++ output. A chat's next turn repeats both (the shipped template keeps the empty
@@ -1013,12 +1084,33 @@ inline std::vector<int> scale_owned_layer_slots(const std::vector<int> & caps, c
 // p + r % nx), and the token after it RoPE position p + max(nx, ny). A text token has t = h = w. Returns [P][3] (t, h, w)
 // per prompt position, images in prompt order; *end: the RoPE position after the prompt (a later token at K/V position c
 // sits at c - (P - *end)).
-struct ImageSpan { int at = 0, nx = 0, ny = 0; };
-inline std::vector<int> image_rope_positions(int P, const std::vector<ImageSpan> & images, int * end) {
+struct ImageRows { int at = 0, n = 0; size_t row0 = 0; };
+inline const float * image_embedding_at(const std::vector<ImageRows> & spans, const std::vector<float> & emb,
+                                        size_t width, int position) {
+    if (emb.empty()) return nullptr;
+    for (const auto & span : spans) {
+        if (position >= span.at && position - span.at < span.n)
+            return emb.data() + (span.row0 + size_t(position - span.at)) * width;
+    }
+    return nullptr;
+}
+inline void replace_image_embedding_rows(std::vector<float> & rows, const std::vector<ImageRows> & spans,
+                                         const std::vector<float> & projected, size_t width, int first_token) {
+    if (projected.empty()) return;
+    const int64_t end_token = int64_t(first_token) + int64_t(rows.size() / width);
+    for (const auto & span : spans) {
+        const int64_t begin = std::max<int64_t>(first_token, span.at);
+        const int64_t end = std::min(end_token, int64_t(span.at) + span.n);
+        if (begin >= end) continue;
+        std::copy_n(projected.data() + (span.row0 + size_t(begin - span.at)) * width, size_t(end - begin) * width,
+                    rows.data() + size_t(begin - first_token) * width);
+    }
+}
+inline std::vector<int> image_rope_positions(int P, const std::vector<tqllm::ImageSpanKey> & images, int * end) {
     std::vector<int> pos(size_t(std::max(P, 0)) * 3);
     int p = 0; size_t k = 0;
     for (int i = 0; i < P;) {
-        if (k < images.size() && i == images[k].at) {
+        if (k < images.size() && uint32_t(i) == images[k].at) {
             const auto & im = images[k++];
             if (im.nx <= 0 || im.ny <= 0 || int64_t(i) + int64_t(im.nx) * im.ny > P) throw std::invalid_argument("image placeholders run past the prompt");
             const int nt = im.nx * im.ny;

@@ -23,9 +23,8 @@ enum class Op : uint32_t {
     prompt_images,
 };
 
-// one image of set_prompt_images on the wire: where its placeholders start and its grid. The embedding rows stay on
-// rank 0: only the rank that owns the embedding layer scatters them into the prompt (Qwen35Engine::verify_body).
-// Every rank needs the geometry, for the M-RoPE table (t, h, w per prompt token) and the RoPE position delta.
+// Each rank needs the image's position, grid and cache key. The call carries no embedding pointer; Qwen4 transfers
+// the rows separately when its MTP layer on the last rank needs them.
 struct ImageSpan { uint32_t at; int32_t nx, ny; uint64_t key; };
 
 // one call: [u64 bytes][u32 op][args]
@@ -86,8 +85,11 @@ private:
 };
 
 // rank 1: one call from rank 0 applied to `e`; false at stop
-inline bool apply(Engine & e, Reader & r) {
+inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     const auto op = Op(r.get<uint32_t>());
+    // The sender may already be waiting for this prefill operation. If decoding its arguments fails,
+    // the follower must close the link instead of treating it as a symmetric engine failure.
+    recoverable = op != Op::prompt_images && op != Op::spec_begin;
     switch (op) {
     case Op::stop: return false;
     case Op::step: {
@@ -127,7 +129,10 @@ inline bool apply(Engine & e, Reader & r) {
     case Op::spec_begin: {
         const auto p = r.vec<uint32_t>();
         const auto count = r.get<uint32_t>();
-        e.spec_begin(p, count, r.get<int32_t>());
+        const auto drafts = r.get<int32_t>();
+        if (!r.done()) throw std::runtime_error("lockstep: call has trailing bytes");
+        recoverable = true;
+        e.spec_begin(p, count, drafts);
         break;
     }
     case Op::spec_advance: e.spec_advance(); break;
@@ -157,6 +162,8 @@ inline bool apply(Engine & e, Reader & r) {
         std::vector<Engine::PromptImage> ims;
         ims.reserve(v.size());
         for (const auto & im : v) ims.push_back({im.at, int(im.nx), int(im.ny), nullptr, im.key});
+        if (!r.done()) throw std::runtime_error("lockstep: call has trailing bytes");
+        recoverable = true;
         e.set_prompt_images(ims);
         break;
     }
@@ -177,6 +184,7 @@ public:
     ~LockstepEngine() override {
         try { stop_followers(); } catch (...) {}
     }
+    bool available() const noexcept override { return ch_->alive(); }
     uint32_t step(uint32_t id, uint32_t pos, bool sample, float * capture) override {
         if (capture) throw std::runtime_error("--split layer: hidden-state capture is single-GPU only");
         call(lockstep::Writer(lockstep::Op::step).put(id).put(pos).put(uint8_t(sample)));
@@ -205,14 +213,21 @@ public:
     int slots() const override { return e_->slots(); }
     void follow() override {
         if (rank_ == 0) throw std::runtime_error("lockstep: follow() is for rank 1");
-        for (;;) {
-            lockstep::Reader r(*ch_);
-            try {
-                if (!lockstep::apply(*e_, r)) return;
-            } catch (const std::exception & ex) {
-                // rank 0 runs the same checks on the same input and fails the same call
-                std::fprintf(stderr, "tqllm: rank %d: %s\n", rank_, ex.what());
+        try {
+            for (;;) {
+                lockstep::Reader r(*ch_);
+                bool recoverable = false;
+                try {
+                    if (!lockstep::apply(*e_, r, recoverable)) return;
+                } catch (const std::exception & ex) {
+                    if (!recoverable) throw;
+                    // rank 0 runs the same checks on the same input and fails the same call
+                    std::fprintf(stderr, "tqllm: rank %d: %s\n", rank_, ex.what());
+                }
             }
+        } catch (...) {
+            ch_->shutdown();
+            throw;
         }
     }
     void stop_followers() override {
@@ -281,7 +296,9 @@ private:
     void call(const lockstep::Writer & w) {
         if (rank_ != 0) throw std::runtime_error("lockstep: rank 1 takes calls from rank 0 only (follow())");
         if (stopped_) throw std::runtime_error("lockstep: rank 1 was stopped");
-        w.send(*ch_);
+        if (!available()) throw std::runtime_error("--split layer: rank link is unavailable");
+        try { w.send(*ch_); }
+        catch (...) { ch_->shutdown(); throw; }
     }
     std::unique_ptr<Engine> e_;
     std::shared_ptr<ByteChannel> ch_;

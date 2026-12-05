@@ -1152,9 +1152,9 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         model.set_penalties(req.repeat_penalty, req.frequency_penalty);
         model.set_ignore_eos(req.ignore_eos);
         model.set_continuation(req.continuation);
-        if (!images.spans.empty()) model.set_prompt_images(images.spans);
         begin_readouts(model, req);
         { tqllm::PrefillObservation progress(observe_prefill(req.observation));
+        if (!images.spans.empty()) model.set_prompt_images(images.spans);
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth())); }
         read_readouts(model, req, result);
         if (req.observation) req.observation->decoding();
@@ -1681,7 +1681,6 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     model.set_penalties(req.repeat_penalty, req.frequency_penalty);
         model.set_ignore_eos(req.ignore_eos);
         model.set_continuation(req.continuation);
-    if (!images.spans.empty()) model.set_prompt_images(images.spans);
     // the prefill chooses the first token before its remaining work (MTP catch-up, bank refill): engines with the hook
     // stream it from there, the others right after spec_begin, so the time to first token is the prefill's
     bool live = true, sent = false;
@@ -1695,6 +1694,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     {   struct HookReset { tqllm::Model & m; ~HookReset() { m.set_first_token_hook(nullptr); } } hook_reset{model};
         model.set_first_token_hook(send_first);
         tqllm::PrefillObservation progress(observe_prefill(req.observation));
+        if (!images.spans.empty()) model.set_prompt_images(images.spans);
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth())); }
     if (req.observation) req.observation->decoding();
     RepeatGuard guard;

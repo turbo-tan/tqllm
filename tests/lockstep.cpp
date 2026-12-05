@@ -10,16 +10,20 @@ static void check(bool ok, const char * what) { if (!ok) { std::fprintf(stderr, 
 
 struct Pipe : tqllm::ByteChannel {
     std::deque<char> q;
+    bool closed = false;
     void send(const void * p, size_t n) override { const auto * c = static_cast<const char *>(p); q.insert(q.end(), c, c + n); }
     void recv(void * p, size_t n) override {
         if (q.size() < n) throw std::runtime_error("pipe empty");
         auto * c = static_cast<char *>(p);
         for (size_t i = 0; i < n; ++i) c[i] = q.front(), q.pop_front();
     }
+    bool alive() const noexcept override { return !closed; }
+    void shutdown() noexcept override { closed = true; }
 };
 
 struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     std::ostringstream o;
+    size_t image_pointers = 0;
     uint32_t step(uint32_t id, uint32_t pos, bool s, float *) override { o << "step " << id << ' ' << pos << ' ' << s << '\n'; return id + 1; }
     void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override {
         o << "verify " << pos;
@@ -35,7 +39,10 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     void select_slot(int s) override { o << "slot " << s << '\n'; }
     void set_prompt_images(const std::vector<PromptImage> & ims) override {  // geometry only: the rows stay on rank 0
         o << "images";
-        for (const auto & im : ims) o << ' ' << im.at << ':' << im.nx << 'x' << im.ny;
+        for (const auto & im : ims) {
+            o << ' ' << im.at << ':' << im.nx << 'x' << im.ny << ':' << im.key;
+            image_pointers += (im.emb != nullptr);
+        }
         o << '\n';
     }
     void spec_begin(const std::vector<uint32_t> & p, uint32_t c, int d) override {
@@ -73,7 +80,7 @@ int main() {
     r0.set_continuation(2);
     r0.select_slot(3);
     const float rows[4] = {};
-    r0.set_prompt_images({{2, 3, 2, rows}, {40, 1, 4, rows}});
+    r0.set_prompt_images({{2, 3, 2, rows, 123}, {40, 1, 4, rows, 456}});
     r0.spec_begin({1, 2, 3, 70000}, 50, 7);
     bool threw = false;
     try { r0.spec_begin({}, 5, 1); } catch (const std::exception &) { threw = true; }
@@ -98,7 +105,8 @@ int main() {
     check(pipe->q.empty(), "rank 1 read every call");
     check(l0->o.str() == l1->o.str(), "rank 1 made the same calls with the same arguments");
     check(l1->o.str().find("begin 50 7 1 2 3 70000\n") != std::string::npos, "prompt tokens carried");
-    check(l1->o.str().find("images 2:3x2 40:1x4\n") != std::string::npos, "image placeholders and grids carried");
+    check(l1->o.str().find("images 2:3x2:123 40:1x4:456\n") != std::string::npos, "image placeholders, grids and cache keys carried");
+    check(l0->image_pointers == 2 && l1->image_pointers == 0, "embedding pointers stay on their original rank");
     check(l1->o.str().find("begin 5 1\n") != std::string::npos, "rank 1 also made the failing call and kept following");
     threw = false;
     try { r1.commit(1); } catch (const std::exception &) { threw = true; }
@@ -106,6 +114,14 @@ int main() {
     threw = false;
     try { r0.commit(1); } catch (const std::exception &) { threw = true; }
     check(threw, "no calls after stop");
+
+    auto bad_pipe = std::make_shared<Pipe>();
+    tqllm::LockstepEngine bad_rank(std::make_unique<Log>(), bad_pipe, 1);
+    tqllm::lockstep::Writer(tqllm::lockstep::Op::prompt_images).put(uint64_t(1)).send(*bad_pipe);
+    tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*bad_pipe);
+    threw = false;
+    try { bad_rank.follow(); } catch (const std::exception &) { threw = true; }
+    check(threw && !bad_rank.available(), "unreadable image metadata closes the link and makes the engine unavailable");
     if (failures) { std::fprintf(stderr, "rank 0:\n%s\nrank 1:\n%s", l0->o.str().c_str(), l1->o.str().c_str()); return 1; }
     std::puts("lockstep: ok");
     return 0;

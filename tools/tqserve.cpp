@@ -592,7 +592,7 @@ int main(int argc, char ** argv) {
 #if !TQLLM_WITH_CUDA
         if (!mmproj.empty()) throw std::runtime_error("--mmproj (image input) needs a CUDA build");
 #else
-        if (!mmproj.empty()) {  // before the model, so the context fit sees the encoder's memory
+        if (!mmproj.empty() && (!engine.split_layers || engine.tp_rank == 0)) {  // only the serving rank encodes; fit after its allocation
             const auto pad = tokenizer.encode("<|image_pad|>");
             if (pad.size() != 1) throw std::runtime_error("tokenizer has no <|image_pad|> token");
             vis.pad_id = pad[0];
@@ -650,6 +650,11 @@ int main(int argc, char ** argv) {
             }
         }
         const auto model_ptr = std::make_unique<tqllm::Model>(model_path, tokenizer_path, context / np, int(np), engine);
+#if TQLLM_WITH_CUDA
+        if (vis.enc && uint32_t(vis.enc->embd()) != model_ptr->hidden_size())
+            throw std::runtime_error("--mmproj output width " + std::to_string(vis.enc->embd()) +
+                                     " does not match model hidden width " + std::to_string(model_ptr->hidden_size()));
+#endif
 #if defined(__GLIBC__)
         malloc_trim(0);
 #endif
@@ -955,7 +960,7 @@ int main(int argc, char ** argv) {
                 continue;
             }
             idle.touch();
-            auto handle = [&, client] {
+            auto handle = [&, client](bool & stream_started) {
             tqnet::set_recv_timeout(client, 30);
             tqserve::Request request;
             std::string error;
@@ -983,6 +988,11 @@ int main(int argc, char ** argv) {
                                      request.path == "/lora-adapters";  // request defaults only: never waits for the GPU
             std::unique_lock<std::mutex> hold(single_slot, std::defer_lock);
             if (!scheduler && !status_path) hold.lock();
+            if (!model.available()) {
+                send_all(client, response(503, tqserve::json_error("layer split unavailable: lost a rank", "server_error")));
+                tqnet::close(client);
+                return;
+            }
             std::string body;
             status = 200;
             if (request.method == "GET" && request.path == "/health") {
@@ -1195,6 +1205,7 @@ int main(int argc, char ** argv) {
                     status = 400;
                     body = tqserve::json_error(parsed.error);
                 } else if (parsed.stream) {
+                    stream_started = true;
                     send_all(client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
                                      "Connection: close\r\n\r\n");
                     // a heartbeat whenever the answer is quiet for 5 s (prefill, a tool call held back): a real event of
@@ -1261,7 +1272,7 @@ int main(int argc, char ** argv) {
                         else out.close(generated);
                         prefill_ahead(generated);
                     }
-                    if (!scheduler) model.set_continuation(0);  // a thinking budget's held phase 1 state, if phase 2 did not run
+                    if (!scheduler && model.available()) model.set_continuation(0);  // release a thinking budget's held phase 1 state
                     if (parsed.observation) parsed.observation->finish();
                     heartbeat.stop();  // before the socket closes (its number may be reused at once)
                     tqnet::close(client);
@@ -1317,7 +1328,7 @@ int main(int argc, char ** argv) {
                         generated = run(parsed);
                         prefill_ahead(generated);
                     }
-                    if (!scheduler) model.set_continuation(0);
+                    if (!scheduler && model.available()) model.set_continuation(0);
                     if (!generated.error.empty()) {
                         status = generated.error.rfind(kFailed, 0) == 0 ? 500 : 400;
                         body = tqserve::json_error(generated.error, status == 500 ? "server_error" : "invalid_request_error");
@@ -1344,18 +1355,25 @@ int main(int argc, char ** argv) {
                 }
                 ++inflight;
                 try { std::thread([handle, &inflight, &idle, client] {
-                    try { handle(); }
+                    bool stream_started = false;
+                    try { handle(stream_started); }
                     catch (const std::exception & e) {  // never a silent empty reply: log it and answer 500
                         std::fprintf(stderr, "tqserve: request failed: %s\n", e.what());
-                        send_all(client, response(500, tqserve::json_error(std::string("request failed: ") + e.what()))); tqnet::close(client);
+                        if (!stream_started) send_all(client, response(500, tqserve::json_error(std::string("request failed: ") + e.what())));
+                        tqnet::close(client);
                     }
-                    catch (...) { std::fputs("tqserve: request failed (unknown exception)\n", stderr); send_all(client, response(500, tqserve::json_error("request failed"))); tqnet::close(client); }
+                    catch (...) {
+                        std::fputs("tqserve: request failed (unknown exception)\n", stderr);
+                        if (!stream_started) send_all(client, response(500, tqserve::json_error("request failed")));
+                        tqnet::close(client);
+                    }
                     idle.touch();
                     --inflight;
                 }).detach(); }
                 catch (...) { idle.touch(); --inflight; tqnet::close(client); }
             } else {
-                handle();
+                bool stream_started = false;
+                handle(stream_started);
                 idle.touch();
             }
         }
