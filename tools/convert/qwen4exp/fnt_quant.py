@@ -10,8 +10,8 @@ docs/reference/formats.md "FNT", "TQT").
   verify    decode every FNT tensor of an assembled file with this file's numpy decoder and compare with the encoder's
             streams (byte-identical) and the BF16 source (relative error per tensor)
 
-Format summary: per group of SEG weights of a row (640: types 330-333; 512: types 334-337) an FP16 scale +
-SEG / 128 tail-biting trellis streams of KB * 8 bytes (128 weights each; KB = 4..7 stream bits per weight pair); weight
+Format summary: per group of SEG weights of a row (640: types 330-333; 512: types 334-337, k = 8: 342) an FP16 scale +
+SEG / 128 tail-biting trellis streams of KB * 8 bytes (128 weights each; KB = 4..7 stream bits per weight pair, 8 with 512-groups); weight
 pair p of a stream reads the 16-bit window at bit p * KB and decodes it with code c2; values in TQ4's 128-Hadamard basis.
 --codec tqt writes the experts as TQT (type 306, 66 B per 128 weights, qwen35/tqt.py) instead.
 Model sizes (hidden, expert FF, experts, top-k) come from the template GGUF's qwen4exp keys; without a template the
@@ -35,6 +35,7 @@ import numpy as np
 HID, FF, NE, TOPK = 2560, 640, 512, 10  # Flash-Next; configure() sets them from a template
 T, SEG, L16 = 128, 640, 16
 FNT_GROUPS = (640, 512)
+FNT8_G512 = 342  # k = 8 with 512-weight groups
 FNT_BASE = {640: 330, 512: 334}  # FNT4..FNT7 type ids per group size (FNT-kX mixed: 338-341, 640 only)
 CODE_TAG = "fnt-c2w16-v1"
 HA, HB = 0x9E3779B1, 0x7F4A7C15
@@ -206,6 +207,12 @@ def fnt_type(KB, mix=False, seg=None):
     seg = seg or SEG
     if mix and seg != 640:
         raise ValueError("FNT-kX (5-block mix) exists only for 640-weight groups")
+    if KB == 8:  # 4 bits per weight: only with 512-weight groups (type 342; contributed by Scoobylolo, PR #135)
+        if seg != 512:
+            raise ValueError("FNT8 (k = 8) exists only for 512-weight groups")
+        return FNT8_G512
+    if not 4 <= KB <= 7:
+        raise ValueError(f"FNT k = {KB}: 4..7 (8 with 512-weight groups)")
     return FNT_BASE[seg] + (KB - 4) + (8 if mix else 0)
 
 
@@ -215,6 +222,8 @@ def fnt_kind(typ):
         return (typ - 330) % 4 + 4, typ >= 338, 640
     if 334 <= typ <= 337:
         return typ - 334 + 4, False, 512
+    if typ == FNT8_G512:
+        return 8, False, 512
     return None
 
 
@@ -784,7 +793,7 @@ def main(argv=None):
                    "the per-layer FNT rate from its expert types")
     p.add_argument("--codec", choices=["fnt", "tqt"], default="fnt", help="tqt: TQT experts (type 306)")
     p.add_argument("--group", type=int, choices=FNT_GROUPS, default=None,
-                   help="FNT scale group: 640 (types 330-333, Flash-Next) or 512 (types 334-337); default 640")
+                   help="FNT scale group: 640 (types 330-333, Flash-Next) or 512 (types 334-337, k = 8: 342); default 640")
     p.add_argument("--kb-gu", type=int, default=0)
     p.add_argument("--kb-dn", type=int, default=0)
     p.add_argument("--batch", type=int, default=8)
