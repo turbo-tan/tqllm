@@ -249,7 +249,9 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     if (st.K > 0) { size_t off[6]; stage_offsets(lay, st.K, off); need = off[5] + align256(size_t(st.K) * lay.piece[5]); }
     require(need <= st.half_bytes, "layer-major prefill: staging bank too small for this layer");
     // the groups already queued stay (copied before the routing was known); the rest of the plan is the routed experts
-    // the bank does not hold
+    // the bank does not hold. Discard any stale plan left by an earlier layer when this layer did not call stage_begin
+    // (e.g. a full-bank layer following a partial-bank or borrowed layer).
+    if (st.layer != layer || st.cache != &cache) { st.plan.clear(); st.issued = 0; }
     st.plan.resize(std::min(st.plan.size(), size_t(st.issued) * size_t(st.K)));
     std::vector<char> planned(size_t(E), 0); for (int e : st.plan) planned[size_t(e)] = 1;
     std::vector<int> hot;
@@ -351,12 +353,16 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     auto run_pass = [&](const Mat (&m)[3], const Pass & ps) {
         // int8 per projection where the format has the kernel; the fp16 kernel otherwise (same inputs, same outputs)
         const int8_t * xq = pf_int8 ? pf_xq->p : nullptr; const float * xs = pf_int8 ? pf_xs->p : nullptr; const int16_t * xsum = pf_int8 ? pf_xsum->p : nullptr;
-        if (!gemm_mmq(m[0], pf_mq->p, n, K, pf_eg->p, ff, ps, nullptr, nullptr, -1) && !gemm_i8(m[0], xq, xs, xsum, pf_eg->p, ff, ps, false))
-            gemm_rot(m[0], pf_xr->p, pf_eg->p, ff, ps, false);
-        // up on MMQ: the swiglu runs in its epilogue (pf_ax written directly, pf_eu untouched); the other paths keep the pass
-        if (!gemm_mmq(m[1], pf_mq->p, n, K, pf_eu->p, ff, ps, pf_eg->p, pf_ax->p, -1)) {
-            if (!gemm_i8(m[1], xq, xs, xsum, pf_eu->p, ff, ps, false)) gemm_rot(m[1], pf_xr->p, pf_eu->p, ff, ps, false);
-            tqllm_cuda::fn_swiglu_bf16_h_groups(pf_eg->p, pf_eu->p, pf_ax->p, pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.W, ps.cap, ff, nullptr);
+        if (!(rot_x && m[0].fmt == m[1].fmt && m[0].fmt &&
+              m[0].fmt->expert_gemm_gateup_rot(m[0], m[1], pf_xr->p, pf_ax->p, ff,
+                                               pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W, K, nullptr))) {
+            if (!gemm_mmq(m[0], pf_mq->p, n, K, pf_eg->p, ff, ps, nullptr, nullptr, -1) && !gemm_i8(m[0], xq, xs, xsum, pf_eg->p, ff, ps, false))
+                gemm_rot(m[0], pf_xr->p, pf_eg->p, ff, ps, false);
+            // up on MMQ: the swiglu runs in its epilogue (pf_ax written directly, pf_eu untouched); the other paths keep the pass
+            if (!gemm_mmq(m[1], pf_mq->p, n, K, pf_eu->p, ff, ps, pf_eg->p, pf_ax->p, -1)) {
+                if (!gemm_i8(m[1], xq, xs, xsum, pf_eu->p, ff, ps, false)) gemm_rot(m[1], pf_xr->p, pf_eu->p, ff, ps, false);
+                tqllm_cuda::fn_swiglu_bf16_h_groups(pf_eg->p, pf_eu->p, pf_ax->p, pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.W, ps.cap, ff, nullptr);
+            }
         }
         if (mmq_on(m[2])) {
             static_assert(sizeof(__nv_bfloat16) == 2, "pf_eg holds the down q8_1 tiles");
@@ -418,7 +424,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     if (pf_hold_next) {}  // step_outer: the next chunk of this layer reads the same staged experts
     else if (next >= 0 && stage_k > 0 && st.copy && stage_early(next) && (!cache.bank_ready(next) || cache.slots(next) < E || (size_t(next) < pf_borrowed.size() && pf_borrowed[size_t(next)])))
         stage_begin(st, cache, next);
-    else st.layer = -1;
+    else { st.layer = -1; st.plan.clear(); st.issued = 0; }
     // combine and the hyper-connection update per sub-chunk (rows of `wide` replaced)
     // --ablate: the FFN output loses coef[t] * dir in the combine (fn_ablate.hpp; coef from the same FFN rows)
     const auto & ab = tqllm::flashnext::ablation();

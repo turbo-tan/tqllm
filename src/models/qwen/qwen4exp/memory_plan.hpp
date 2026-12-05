@@ -25,15 +25,19 @@ struct MemShape {
 struct MemRun {
     int context = 0;             // tokens per slot
     bool kv_host = false;        // K/V of positions older than kv_host_keep move to host memory in decode
-    int kv_host_keep = 32768;
+    int kv_host_keep = -1;       // < 0: default (16384 on small cards, 32768 otherwise); >= 0: explicit override
     size_t sequences = 1;        // --np
-    bool small_card = false;     // under 16 GB free with the CPU expert pool
+    bool small_card = false;     // < 16 GiB free or <= 17000 MiB total with partial expert banks
     int pool_rows = 0;           // the decode CPU pool's row budget (0: no pool): decode_rules.hpp cpu_pool_rows
     bool caching = false;        // --prompt-cache: every slot keeps its full context
     int manifest_drafts = 3;
 };
 
 struct ContextKeep { size_t state = 0, reserve = 0; };
+
+inline int effective_kv_host_keep(const MemRun & r) {
+    return r.kv_host_keep >= 0 ? r.kv_host_keep : default_kv_host_keep(r.small_card);
+}
 
 // The device memory a full context keeps beside the banks: its attention state (less the K/V that lives in host memory
 // in decode) and the decode reserve. 2 GB reserve past 64K (the 245K cells at 64 / 72 slots failed with 1 GB; decode
@@ -42,9 +46,10 @@ struct ContextKeep { size_t state = 0, reserve = 0; };
 // 4096 tokens failed "out of memory" with ~90 MB free), 256 MB for several (their keep already holds a measured state per
 // extra sequence; 11-03 np 2 chat decode kept 1.05-1.15 GB free; np 8 at 8K per slot keeps 145 slots / layer).
 inline ContextKeep context_keep(const MemShape & s, const MemRun & r) {
+    const int keep = effective_kv_host_keep(r);
     const size_t kv_row = size_t(2) * size_t(s.kv_heads) * size_t(s.head_dim) * 2;  // K + V bf16 per position
-    const size_t moved = r.kv_host && r.context > 2 * r.kv_host_keep
-        ? size_t(s.attention_layers) * size_t(r.context - 2 * r.kv_host_keep) * kv_row : 0;
+    const size_t moved = r.kv_host && r.context > 2 * keep
+        ? size_t(s.attention_layers) * size_t(r.context - 2 * keep) * kv_row : 0;
     const size_t full = tqllm::prefill_context_bytes(r.context, 16, s.attention_layers, s.kv_heads, s.head_dim, s.index_dim);
     return {full > moved ? full - moved : 0, (r.sequences > 1 ? (r.context > 65536 ? size_t(2048) : size_t(256)) : size_t(1024)) * kMiB};
 }

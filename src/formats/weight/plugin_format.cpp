@@ -70,6 +70,28 @@ struct PluginPatch final : WeightFormat {
                             int capacity, int experts, int topk, cudaStream_t s) const override {
         return base->expert_gemm_gateup(g, u, x, y, rows, counts, groups, capacity, experts, topk, s);
     }
+    bool has_expert_gemm_rot() const override { return base->has_expert_gemm_rot(); }
+    void rot128_rows(const __half * x, __half * xr, int rows, int cols, cudaStream_t s) const override {
+        base->rot128_rows(x, xr, rows, cols, s);
+    }
+    void swiglu_bf16_h_rot128(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * xr, int rows, int cols, cudaStream_t s) const override {
+        base->swiglu_bf16_h_rot128(g, u, xr, rows, cols, s);
+    }
+    bool expert_gemm_rot(const Mat & m, const __half * xr, __nv_bfloat16 * y, int a, const int * b, const int * c, int e, int f, int g, bool h,
+                         cudaStream_t s) const override { return base->expert_gemm_rot(m, xr, y, a, b, c, e, f, g, h, s); }
+    bool expert_gemm_gateup_rot(const Mat & g, const Mat & u, const __half * xr, __half * y, int rows, const int * counts, const int * groups,
+                                int capacity, int experts, int topk, cudaStream_t s) const override {
+        return base->expert_gemm_gateup_rot(g, u, xr, y, rows, counts, groups, capacity, experts, topk, s);
+    }
+    bool has_expert_matvec_rot() const override { return base->has_expert_matvec_rot(); }
+    void expert_matvec_rot(const Mat & m, const __half * xr, __nv_bfloat16 * y, int rows, const int * ids, int n, int topk, bool per,
+                           cudaStream_t s) const override { base->expert_matvec_rot(m, xr, y, rows, ids, n, topk, per, s); }
+    void expert_matvec2_rot(const Mat & a, const Mat & b, const __half * xr, __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows,
+                            const int * ids, int n, int topk, cudaStream_t s) const override {
+        base->expert_matvec2_rot(a, b, xr, ya, yb, rows, ids, n, topk, s);
+    }
+    void expert_matvec_dedup_rot(const Mat & m, const __half * xr, __nv_bfloat16 * y, int rows, const int * dmap, int groups,
+                                 cudaStream_t s) const override { base->expert_matvec_dedup_rot(m, xr, y, rows, dmap, groups, s); }
     bool has_expert_matvec() const override { return base->has_expert_matvec(); }
     // a base with its own expert view keeps it (the plugin patches the dense paths); otherwise the wrapper itself
     const WeightFormat * expert_format() const override { return base->expert_format() == base.get() ? this : base->expert_format(); }

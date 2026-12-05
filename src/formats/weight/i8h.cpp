@@ -72,8 +72,7 @@ struct I8h final : WeightFormat {
     }
     void matvec_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const override {
         if (m.cols % 64) { for (int c = 0; c < n; c += 8) tqllm_cuda::i8h_matvec(static_cast<const int8_t *>(m.p), static_cast<const __half *>(m.aux), x + size_t(c) * m.cols, y + size_t(c) * m.rows, m.rows, m.cols, std::min(8, n - c), s); }
-        else if (n <= 8) tqllm_cuda::i8h_matvec_fast(static_cast<const int8_t *>(m.p), static_cast<const __half *>(m.aux), x, y, m.rows, m.cols, n, s);
-        else tqllm_cuda::u4h_family_matvec_f32(15, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s);
+        else tqllm_cuda::i8h_matvec_fast(static_cast<const int8_t *>(m.p), static_cast<const __half *>(m.aux), x, y, m.rows, m.cols, n, s);
     }
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         tqllm_cuda::i8h_dequant_h(static_cast<const int8_t *>(m.p), static_cast<const __half *>(m.aux), out, m.rows, m.cols,

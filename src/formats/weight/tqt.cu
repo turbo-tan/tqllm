@@ -44,7 +44,7 @@ using namespace tqllm_dev;
 // is smaller than the tile count). L1: the same code as a second instance that prefers L1 over shared memory (prefer_l1,
 // 5-8 columns); the carveout is per function, so 1-column decode keeps the driver default on the plain instance.
 template <int NCOL, int MT, int PF, class OUT, bool L1 = false>
-__global__ void __launch_bounds__(256, 2) tqt_matvec_k(const uint4 * __restrict__ w, const __half * __restrict__ sc,
+__global__ void __launch_bounds__(256, (MT == 1 && PF == 0) ? 3 : 2) tqt_matvec_k(const uint4 * __restrict__ w, const __half * __restrict__ sc,
                                                          const __half * __restrict__ xh, OUT * __restrict__ y, int rows,
                                                          int k, int nc, int ldy) {
     constexpr int NACC = NCOL > 8 ? 8 : 4;
@@ -117,6 +117,43 @@ __global__ void __launch_bounds__(256, 2) tqt_matvec_k(const uint4 * __restrict_
                 }
             }
         };
+        auto step_mt1 = [&](const Q & cur, int b) {
+            float tmp[NACC] = {};
+            const uint4 qa = cur.q[0][0], qb = cur.q[0][1];
+            const uint32_t Ea[5] = {qa.x, qa.y, qa.z, qa.w, cur.nx[0][0]};
+            const uint32_t Eb[5] = {qb.x, qb.y, qb.z, qb.w, cur.nx[0][1]};
+            const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(g) * k + int64_t(b) * 32);
+            const uint4 * xp2 = reinterpret_cast<const uint4 *>(xh + int64_t(g + 8) * k + int64_t(b) * 32);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint4 x0 = g < nc ? __ldg(&xp[i]) : make_uint4(0, 0, 0, 0);
+                uint4 x1 = make_uint4(0, 0, 0, 0);
+                if constexpr (NCOL > 8) {
+                    if (g + 8 < nc) x1 = __ldg(&xp2[i]);
+                }
+                {
+                    const int u = 2 * i;
+                    const uint32_t a01 = tqtk::pair(Ea, 2 * u), a23 = tqtk::pair(Ea, 2 * u + 1);
+                    const uint32_t b01 = tqtk::pair(Eb, 2 * u), b23 = tqtk::pair(Eb, 2 * u + 1);
+                    mma_f16(tmp, a01, b01, a23, b23, x0.x, x0.y);
+                    if constexpr (NCOL > 8) mma_f16(tmp + 4, a01, b01, a23, b23, x1.x, x1.y);
+                }
+                {
+                    const int u = 2 * i + 1;
+                    const uint32_t a01 = tqtk::pair(Ea, 2 * u), a23 = tqtk::pair(Ea, 2 * u + 1);
+                    const uint32_t b01 = tqtk::pair(Eb, 2 * u), b23 = tqtk::pair(Eb, 2 * u + 1);
+                    mma_f16(tmp, a01, b01, a23, b23, x0.z, x0.w);
+                    if constexpr (NCOL > 8) mma_f16(tmp + 4, a01, b01, a23, b23, x1.z, x1.w);
+                }
+            }
+#pragma unroll
+            for (int hh = 0; hh < NACC / 4; ++hh) {
+                c[0][4 * hh + 0] = fmaf(cur.s[0][0], tmp[4 * hh + 0], c[0][4 * hh + 0]);
+                c[0][4 * hh + 1] = fmaf(cur.s[0][0], tmp[4 * hh + 1], c[0][4 * hh + 1]);
+                c[0][4 * hh + 2] = fmaf(cur.s[0][1], tmp[4 * hh + 2], c[0][4 * hh + 2]);
+                c[0][4 * hh + 3] = fmaf(cur.s[0][1], tmp[4 * hh + 3], c[0][4 * hh + 3]);
+            }
+        };
         Q nxt;
         if (warp * 4 < nb) loadq(warp * 4 + t, nxt);
         for (int b0 = warp * 4; b0 < nb; b0 += 32) {
@@ -125,9 +162,13 @@ __global__ void __launch_bounds__(256, 2) tqt_matvec_k(const uint4 * __restrict_
             if constexpr (PF == 1) {  // next step's weights in flight
                 if (b0 + 32 < nb) loadq(b + 32, nxt);
             }
-            uint4 x4[4], x42[4];
-            loadx(b, x4, x42);
-            step(cur, x4, x42);
+            if constexpr (MT == 1) {
+                step_mt1(cur, b);
+            } else {
+                uint4 x4[4], x42[4];
+                loadx(b, x4, x42);
+                step(cur, x4, x42);
+            }
             if constexpr (PF == 0) {
                 if (b0 + 32 < nb) loadq(b + 32, nxt);
             }
@@ -165,21 +206,19 @@ TqtPick tqt_pick(int rows, int k, int nc, int variant) {
         const int v = variant - 1;
         return {(v >> 2) & 1 ? 2 : 1, (v >> 1) & 1, v & 1};
     }
-    // 3090 (test-tqt-format --bench, us; TQ4 in brackets): 1-8 columns one 16-row tile per CTA, no prefetch, one CTA
-    // per tile: 34816 x 5120 113.4 / 133.4 at 1 / 8 columns (109.3 / 130.0), 5120 x 17408 62.0 / 72.0 (60.1 / 63.7),
-    // 16384 x 5120 59.0 / 65.4 (56.6 / 59.9), 5120 x 6144 24.2 / 26.9 (24.1 / 26.5); persistent / prefetch variants
-    // are 0-12 % slower. 9-16 columns: two tiles per CTA (180.5 / 92.2 / 92.4 / 36.0 at 16 columns vs 205.7 / 96.2 /
-    // 103.9 / 39.1 for TQ4; one tile 205.8 / 113.6 / 100.9 / 41.9).
+    // 3090 (cc 8.6): 1-8 columns MT=1; 9-16 columns MT=2 (180.5 / 92.2 / 92.4 / 36.0 vs MT=1 205.8 / 113.6 / 100.9 / 41.9).
+    // Ada / Blackwell (cc 8.9 / 12.0, e.g. 36-SM RTX 5060 Ti): MT=1 with streaming x (80 regs, 3 CTAs/SM) wins every shape
+    // at 9-16 columns (252.8 / 134.3 / 120.1 / 106.1 / 38.9 us vs MT=2 318.9 / 183.3 / 154.7 / 135.1 / 49.4 us).
     (void)rows, (void)k;
-    return nc <= 8 ? TqtPick{1, 0, 0} : TqtPick{2, 0, 0};
+    return (tqllm::device_caps().cc == 86 && nc > 8) ? TqtPick{2, 0, 0} : TqtPick{1, 0, 0};
 }
 
 template <int NCOL, int MT, int PF, class OUT>
 void tqt_go(const uint4 * w, const __half * sc, const __half * xh, OUT * y, int rows, int k, int nc, int ldy, bool persist,
               cudaStream_t s) {
     auto kern = tqt_matvec_k<NCOL, MT, PF, OUT>;
-    // 5-8 columns: the activations every 16-row block re-reads (80-280 KB) stay in L1 (16 columns: no gain measured)
-    const bool l1 = NCOL <= 8 && nc > 4;
+    // 5-16 columns: keep the activations every 16-row block re-reads in L1 (for MT=1, red is 4-8 KB)
+    const bool l1 = nc > 4 && (NCOL <= 8 || MT == 1);
     if (l1) prefer_l1(reinterpret_cast<const void *>(tqt_matvec_k<NCOL, MT, PF, OUT, true>), 256);
     static const int cap = [&] {
         int per_sm = 0, nsm = 0, dev = 0;

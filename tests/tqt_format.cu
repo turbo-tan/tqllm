@@ -10,6 +10,7 @@
 // 5. dequant_i8 == dequant_h + int8_quant_rows (operand and row scales, bitwise); dequant_rows_h == a slice of dequant_h.
 #include "dequant.hpp"
 #include "device_caps.hpp"
+#include "fnt.cuh"
 #include "gguf.hpp"
 #include "int8_gemm.cuh"
 #include "quant_kernels.cuh"
@@ -30,6 +31,12 @@
 #include <vector>
 
 namespace {
+__global__ void ref_swiglu_bf16_h_k(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * o, int64_t n) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = __bfloat162float(g[i]);
+    o[i] = __float2half_rn(__fmul_rn(__fdiv_rn(a, __fadd_rn(1.f, expf(-a))), __bfloat162float(u[i])));
+}
 int failures = 0;
 void check(bool ok, const std::string & what, double v = 0) {
     std::printf("%-78s %.4g %s\n", what.c_str(), v, ok ? "ok" : "FAIL");
@@ -133,10 +140,234 @@ int bench() {
     for (void * p : allocs) cudaFree(p);
     return 0;
 }
+
+// --bench-experts: TQT routed-expert prefill grouped GEMM (unrotated vs pre-rotated) and decode matvec on Qwen4-35B-A3B shapes.
+int bench_experts() {
+    const tqllm::WeightFormat * fmt = tqllm::expert_weight_format(tqllm::GGML_TQT);
+    if (!fmt) { std::fprintf(stderr, "TQT expert format missing\n"); return 1; }
+    tqllm::Upload up = [](const void * h, size_t n) {
+        void * p = nullptr;
+        cudaMalloc(&p, n);
+        cudaMemcpy(p, h, n, cudaMemcpyHostToDevice);
+        allocs.push_back(p);
+        return static_cast<const void *>(p);
+    };
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0); cudaEventCreate(&e1);
+    auto time_us = [&](auto && f) {
+        for (int i = 0; i < 10; ++i) f();
+        std::vector<float> v;
+        for (int it = 0; it < 25; ++it) {
+            cudaEventRecord(e0);
+            for (int r = 0; r < 5; ++r) f();
+            cudaEventRecord(e1);
+            cudaEventSynchronize(e1);
+            float ms = 0; cudaEventElapsedTime(&ms, e0, e1); v.push_back(ms * 200.f);
+        }
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    std::mt19937 rng(11);
+    struct S { int rows, cols; bool pe; int experts, topk; const char * what; };
+    const S shapes[] = {
+        {512, 2048, false, 64, 8, "q4 gate/up E64"},
+        {1024, 2048, false, 64, 8, "q4 gu1024 E64"},
+        {2048, 512, true, 64, 8, "q4 down E64"},
+        {512, 2048, false, 16, 4, "q4 gate/up E16"},
+        {2048, 512, true, 16, 4, "q4 down E16"},
+    };
+    for (const S & s : shapes) {
+        const auto raw = make_blocks(s.experts * s.rows, s.cols, rng);
+        const tqllm::Mat m = fmt->load(raw, s.experts * s.rows, s.cols, up, nullptr);
+        const auto raw2 = make_blocks(s.experts * s.rows, s.cols, rng);
+        const tqllm::Mat m2 = fmt->load(raw2, s.experts * s.rows, s.cols, up, nullptr);
+        const int max_n = 256, max_a = max_n * s.topk;
+        std::vector<__half> x(size_t(s.pe ? max_a : max_n) * s.cols);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        for (auto & v : x) v = __float2half_rn(nd(rng));
+        auto * dx = dev(x);
+        auto * dxr = dalloc<__half>(x.size());
+        auto * dy = dalloc<__nv_bfloat16>(size_t(max_a) * s.rows);
+        auto * dy2 = dalloc<__nv_bfloat16>(size_t(max_a) * s.rows);
+        auto * dax = dalloc<__half>(size_t(max_a) * s.rows);
+        for (const int ntok : {16, 64, 128, 256}) {
+            const int A = ntok * s.topk, nin = s.pe ? A : ntok;
+            std::vector<int> ids(A), counts(s.experts, 0);
+            for (int t = 0; t < ntok; ++t)
+                for (int k = 0; k < s.topk; ++k) {
+                    const int e = int((t * 7 + k * 5 + (rng() % 3)) % s.experts);
+                    ids[t * s.topk + k] = e;
+                    ++counts[e];
+                }
+            int cap = 1;
+            for (int c : counts) cap = std::max(cap, c);
+            std::vector<int> groups(size_t(s.experts) * cap, 0), fill(s.experts, 0);
+            for (int a = 0; a < A; ++a) groups[size_t(ids[a]) * cap + fill[ids[a]]++] = a;
+            auto * dc = dev(counts); auto * dg = dev(groups);
+            const float t_unrot = time_us([&] {
+                fmt->expert_gemm(m, dx, dy, s.rows, dc, dg, cap, s.experts, s.topk, s.pe, nullptr);
+            });
+            const double flops = 2.0 * double(A) * double(s.rows) * double(s.cols);
+            const double wbytes = double(s.experts) * double(s.rows) * double(s.cols) * 66.0 / 128.0;
+            if (fmt->has_expert_gemm_rot()) {
+                const float t_rot_only = time_us([&] { fmt->rot128_rows(dx, dxr, nin, s.cols, nullptr); });
+                const float t_gemm_rot = time_us([&] {
+                    fmt->expert_gemm_rot(m, dxr, dy, s.rows, dc, dg, cap, s.experts, s.topk, s.pe, nullptr);
+                });
+                const float t_both = time_us([&] {
+                    fmt->rot128_rows(dx, dxr, nin, s.cols, nullptr);
+                    fmt->expert_gemm_rot(m, dxr, dy, s.rows, dc, dg, cap, s.experts, s.topk, s.pe, nullptr);
+                });
+                std::printf("%-16s N%4d K%4d tok%3d | unrot %7.1f us (%5.2f TF) | rot %5.1f + gemm_rot %7.1f = %7.1f us (%5.2f TF, %.2fx)\n",
+                            s.what, s.rows, s.cols, ntok, t_unrot, flops / t_unrot / 1e6, t_rot_only, t_gemm_rot, t_both,
+                            flops / t_both / 1e6, t_unrot / t_both);
+                if (!s.pe && tqllm::has_mma_m16n8()) {
+                    const float t_2sep = time_us([&] {
+                        fmt->expert_gemm_rot(m, dxr, dy, s.rows, dc, dg, cap, s.experts, s.topk, false, nullptr);
+                        fmt->expert_gemm_rot(m2, dxr, dy2, s.rows, dc, dg, cap, s.experts, s.topk, false, nullptr);
+                        const int64_t nel = int64_t(A) * s.rows;
+                        ref_swiglu_bf16_h_k<<<unsigned((nel + 255) / 256), 256>>>(dy, dy2, dax, nel);
+                    });
+                    const float t_fused = time_us([&] {
+                        fmt->expert_gemm_gateup_rot(m, m2, dxr, dax, s.rows, dc, dg, cap, s.experts, s.topk, nullptr);
+                    });
+                    std::printf("  gate+up+swiglu N%4d K%4d tok%3d | 2x_rot+swi %7.1f us (%5.2f TF) | fused %7.1f us (%5.2f TF, %.2fx)\n",
+                                s.rows, s.cols, ntok, t_2sep, (2.0 * flops) / t_2sep / 1e6, t_fused, (2.0 * flops) / t_fused / 1e6,
+                                t_2sep / t_fused);
+                }
+            } else {
+                std::printf("%-16s N%4d K%4d tok%3d | unrot %7.1f us (%5.2f TF, %.0f GB/s)\n",
+                            s.what, s.rows, s.cols, ntok, t_unrot, flops / t_unrot / 1e6, wbytes / t_unrot / 1e3);
+            }
+            std::fflush(stdout);
+        }
+        // Decode matvec / dedup timing for E64 shapes (unrotated vs rot128 / fused swiglu_rot128 + pre-rotated)
+        if (s.experts == 64 && s.rows != 1024 && fmt->has_expert_matvec_rot()) {
+            auto * dg_in = dalloc<__nv_bfloat16>(size_t(max_a) * s.cols);
+            auto * du_in = dalloc<__nv_bfloat16>(size_t(max_a) * s.cols);
+            cudaMemset(dg_in, 0x3f, size_t(max_a) * s.cols * 2);
+            cudaMemset(du_in, 0x3f, size_t(max_a) * s.cols * 2);
+            for (const int ntok : {1, 4, 6, 8, 16}) {
+                const int A = ntok * s.topk, nin = s.pe ? A : ntok;
+                std::vector<int> ids(A);
+                for (int t = 0; t < ntok; ++t)
+                    for (int k = 0; k < s.topk; ++k) ids[t * s.topk + k] = int((t * 3 + k * 5) % s.experts);
+                auto * di = dev(ids);
+                constexpr int DS = tqllm_cuda::kDedupStride, DC = tqllm_cuda::kDedupCols;
+                std::vector<int> dmap;
+                for (int e = 0; e < s.experts; ++e) {
+                    std::vector<int> as;
+                    for (int a = 0; a < A; ++a) if (ids[a] == e) as.push_back(a);
+                    for (size_t i = 0; i < as.size(); i += DC) {
+                        std::vector<int> g(DS, 0);
+                        g[0] = e; g[1] = int(std::min<size_t>(DC, as.size() - i));
+                        for (int c = 0; c < g[1]; ++c) { g[2 + c] = s.pe ? as[i + c] : as[i + c] / s.topk; g[2 + DC + c] = as[i + c]; }
+                        dmap.insert(dmap.end(), g.begin(), g.end());
+                    }
+                }
+                auto * dm = dev(dmap);
+                const int ng = int(dmap.size() / DS);
+                if (!s.pe) {
+                    const float t_mv = time_us([&] { fmt->expert_matvec(m, dx, dy, s.rows, di, ntok, s.topk, false, nullptr); });
+                    const float t_mv_r = time_us([&] {
+                        fmt->rot128_rows(dx, dxr, nin, s.cols, nullptr);
+                        fmt->expert_matvec_rot(m, dxr, dy, s.rows, di, ntok, s.topk, false, nullptr);
+                    });
+                    const float t_mv2 = time_us([&] { fmt->expert_matvec2(m, m2, dx, dy, dy2, s.rows, di, ntok, s.topk, nullptr); });
+                    const float t_mv2_r = time_us([&] {
+                        fmt->rot128_rows(dx, dxr, nin, s.cols, nullptr);
+                        fmt->expert_matvec2_rot(m, m2, dxr, dy, dy2, s.rows, di, ntok, s.topk, nullptr);
+                    });
+                    const float t_dd = time_us([&] { fmt->expert_matvec_dedup(m, dx, dy, s.rows, dm, ng, nullptr); });
+                    const float t_dd_r = time_us([&] {
+                        fmt->rot128_rows(dx, dxr, nin, s.cols, nullptr);
+                        fmt->expert_matvec_dedup_rot(m, dxr, dy, s.rows, dm, ng, nullptr);
+                    });
+                    std::printf("  decode %-14s tok%2d | mv %5.1f->%5.1f (%.2fx) mv2 %5.1f->%5.1f (%.2fx) | dd %5.1f->%5.1f (%.2fx) us\n",
+                                s.what, ntok, t_mv, t_mv_r, t_mv / t_mv_r,
+                                t_mv2, t_mv2_r, t_mv2 / t_mv2_r,
+                                t_dd, t_dd_r, t_dd / t_dd_r);
+                } else {
+                    const int64_t nel = int64_t(A) * s.cols;
+                    const float t_mv = time_us([&] {
+                        ref_swiglu_bf16_h_k<<<unsigned((nel + 255) / 256), 256>>>(dg_in, du_in, dxr, nel);
+                        fmt->expert_matvec(m, dxr, dy, s.rows, di, ntok, s.topk, true, nullptr);
+                    });
+                    const float t_mv_r = time_us([&] {
+                        fmt->swiglu_bf16_h_rot128(dg_in, du_in, dxr, A, s.cols, nullptr);
+                        fmt->expert_matvec_rot(m, dxr, dy, s.rows, di, ntok, s.topk, true, nullptr);
+                    });
+                    const float t_dd = time_us([&] {
+                        ref_swiglu_bf16_h_k<<<unsigned((nel + 255) / 256), 256>>>(dg_in, du_in, dxr, nel);
+                        fmt->expert_matvec_dedup(m, dxr, dy, s.rows, dm, ng, nullptr);
+                    });
+                    const float t_dd_r = time_us([&] {
+                        fmt->swiglu_bf16_h_rot128(dg_in, du_in, dxr, A, s.cols, nullptr);
+                        fmt->expert_matvec_dedup_rot(m, dxr, dy, s.rows, dm, ng, nullptr);
+                    });
+                    std::printf("  decode %-14s tok%2d | swi+mv %5.1f->%5.1f (%.2fx) | swi+dd %5.1f->%5.1f (%.2fx) us\n",
+                                s.what, ntok, t_mv, t_mv_r, t_mv / t_mv_r,
+                                t_dd, t_dd_r, t_dd / t_dd_r);
+                }
+                std::fflush(stdout);
+            }
+        }
+    }
+    // FNT-512 (Qwen4-35B-A3B-TQ_XS) gate+up+SwiGLU prefill benchmark
+    if (const tqllm::WeightFormat * f512 = tqllm::expert_weight_format(tqllm::GGML_FNT4G512); f512 && tqllm::has_mma_m16n8()) {
+        const int E = 64, N = 512, K = 2048, topk = 8, kb = 4, G = 512, nb = G / 128;
+        const size_t gb = 2 + size_t(nb) * 8 * kb, ng_b = size_t(E) * N * (K / G);
+        auto mk_fnt = [&] {
+            std::vector<char> raw(ng_b * gb);
+            std::uniform_real_distribution<float> du(0.0002f, 0.0012f);
+            for (size_t g = 0; g < ng_b; ++g) {
+                const uint16_t h = __half_as_ushort(__float2half(du(rng)));
+                std::memcpy(&raw[g * gb], &h, 2);
+                for (size_t j = 2; j < gb; ++j) raw[g * gb + j] = char(rng());
+            }
+            return f512->load(raw, E * N, K, up, nullptr);
+        };
+        const tqllm::Mat fg = mk_fnt(), fu = mk_fnt();
+        const int max_n = 256, max_a = max_n * topk;
+        std::vector<__half> x(size_t(max_n) * K);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        for (auto & v : x) v = __float2half_rn(nd(rng));
+        auto * dxr = dev(x);
+        auto * dy = dalloc<__nv_bfloat16>(size_t(max_a) * N);
+        auto * dy2 = dalloc<__nv_bfloat16>(size_t(max_a) * N);
+        auto * dax = dalloc<__half>(size_t(max_a) * N);
+        for (const int ntok : {16, 64, 128, 256}) {
+            const int A = ntok * topk;
+            std::vector<int> ids(A), counts(E, 0);
+            for (int t = 0; t < ntok; ++t)
+                for (int k = 0; k < topk; ++k) { const int e = int((t * 7 + k * 5 + (rng() % 3)) % E); ids[t * topk + k] = e; ++counts[e]; }
+            int cap = 1; for (int c : counts) cap = std::max(cap, c);
+            std::vector<int> groups(size_t(E) * cap, 0), fill(E, 0);
+            for (int a = 0; a < A; ++a) groups[size_t(ids[a]) * cap + fill[ids[a]]++] = a;
+            auto * dc = dev(counts); auto * dg = dev(groups);
+            const double flops2 = 4.0 * double(A) * double(N) * double(K);
+            const float t_2sep = time_us([&] {
+                f512->expert_gemm_rot(fg, dxr, dy, N, dc, dg, cap, E, topk, false, nullptr);
+                f512->expert_gemm_rot(fu, dxr, dy2, N, dc, dg, cap, E, topk, false, nullptr);
+                const int64_t nel = int64_t(A) * N;
+                ref_swiglu_bf16_h_k<<<unsigned((nel + 255) / 256), 256>>>(dy, dy2, dax, nel);
+            });
+            const float t_fused = time_us([&] {
+                f512->expert_gemm_gateup_rot(fg, fu, dxr, dax, N, dc, dg, cap, E, topk, nullptr);
+            });
+            std::printf("FNT4/512 gu E64  N%4d K%4d tok%3d | 2x_rot+swi %7.1f us (%5.2f TF) | fused %7.1f us (%5.2f TF, %.2fx)\n",
+                        N, K, ntok, t_2sep, flops2 / t_2sep / 1e6, t_fused, flops2 / t_fused / 1e6, t_2sep / t_fused);
+            std::fflush(stdout);
+        }
+    }
+    for (void * p : allocs) cudaFree(p);
+    return 0;
+}
 }  // namespace
 
 int main(int argc, char ** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench") return bench();
+    if (argc > 1 && std::string(argv[1]) == "--bench-experts") return bench_experts();
     std::mt19937 rng(7);
     // 1. GGUF type mapping
     {
@@ -265,6 +496,92 @@ int main(int argc, char ** argv) {
         fmt->dequant_rows_h(m, ds, r0, nr, nullptr);
         const auto hs = host(ds, size_t(nr) * K);
         check(std::memcmp(hs.data(), h.data() + size_t(r0) * K, hs.size() * 2) == 0, tag + "dequant_rows_h == rows of dequant_h");
+    }
+    // 6. TQT routed-expert pre-rotated vs unrotated grouped GEMM + in-place / out-of-place rot128_rows
+    //    (Qwen4-35B-A3B shapes: K=2048 N=512, K=2048 N=1024, K=512 N=2048, plus K=640 tail; ntok=1..256)
+    {
+        const tqllm::WeightFormat * efmt = tqllm::expert_weight_format(tqllm::GGML_TQT);
+        check(efmt && efmt->has_expert_gemm_rot(), "TQT-experts: has_expert_gemm_rot() enabled");
+        if (efmt && efmt->has_expert_gemm_rot()) {
+            struct ExShape { int rows, cols; bool pe; std::vector<int> ntoks; };
+            const ExShape ex_shapes[] = {
+                {512, 2048, false, {1, 7, 16, 33, 60, 64, 128, 256}},
+                {1024, 2048, false, {1, 16, 60, 64, 128, 256}},
+                {70, 2048, false, {1, 16, 60, 64, 128}},
+                {2048, 512, true, {1, 7, 16, 33, 64, 128, 256}},
+                {64, 640, false, {1, 17, 65}},
+            };
+            const int experts = 4, topk = 2;
+            std::normal_distribution<float> nd(0.f, 1.f);
+            for (const auto & es : ex_shapes) {
+                const auto raw = make_blocks(experts * es.rows, es.cols, rng);
+                const tqllm::Mat em = efmt->load(raw, experts * es.rows, es.cols, up, nullptr);
+                const auto raw_u = make_blocks(experts * es.rows, es.cols, rng);
+                const tqllm::Mat em_u = efmt->load(raw_u, experts * es.rows, es.cols, up, nullptr);
+                size_t rot_mismatches = 0, inplace_mismatches = 0, gateup_mismatches = 0;
+                double worst_rel = 0.0;
+                for (const int ntok : es.ntoks) {
+                    const int A = ntok * topk, nin = es.pe ? A : ntok;
+                    std::vector<int> ids(A), counts(experts, 0);
+                    for (int a = 0; a < A; ++a) {
+                        const int e = (a % topk == 0) ? 0 : int(1 + rng() % (experts - 1));
+                        ids[a] = e;
+                        ++counts[e];
+                    }
+                    int cap = 1;
+                    for (int c : counts) cap = std::max(cap, c);
+                    std::vector<int> groups(size_t(experts) * cap, 0), fill(experts, 0);
+                    for (int a = 0; a < A; ++a) groups[size_t(ids[a]) * cap + fill[ids[a]]++] = a;
+                    std::vector<__half> x(size_t(nin) * es.cols);
+                    for (auto & v : x) v = __float2half_rn(nd(rng));
+                    auto * dx = dev(x);
+                    auto * dx_ip = dev(x);
+                    auto * dxr = dalloc<__half>(x.size());
+                    auto * dc = dev(counts);
+                    auto * dg = dev(groups);
+                    auto * y_unrot = dalloc<__nv_bfloat16>(size_t(A) * es.rows);
+                    auto * y_rot = dalloc<__nv_bfloat16>(size_t(A) * es.rows);
+                    const bool ok_u = efmt->expert_gemm(em, dx, y_unrot, es.rows, dc, dg, cap, experts, topk, es.pe, nullptr);
+                    efmt->rot128_rows(dx, dxr, nin, es.cols, nullptr);
+                    efmt->rot128_rows(dx_ip, dx_ip, nin, es.cols, nullptr);
+                    const bool ok_r = efmt->expert_gemm_rot(em, dxr, y_rot, es.rows, dc, dg, cap, experts, topk, es.pe, nullptr);
+                    const auto hr = host(dxr, x.size()), hip = host(dx_ip, x.size());
+                    inplace_mismatches += (std::memcmp(hr.data(), hip.data(), x.size() * 2) != 0);
+                    const auto yu = host(y_unrot, size_t(A) * es.rows), yr = host(y_rot, size_t(A) * es.rows);
+                    if (!ok_u || !ok_r) { ++rot_mismatches; continue; }
+                    if (tqllm::has_mma_m16n8()) {
+                        rot_mismatches += (std::memcmp(yu.data(), yr.data(), yu.size() * 2) != 0);
+                    } else {
+                        double num = 0., den = 0.;
+                        for (size_t i = 0; i < yu.size(); ++i) {
+                            const double a = __bfloat162float(yr[i]), b = __bfloat162float(yu[i]);
+                            num += (a - b) * (a - b); den += b * b;
+                        }
+                        const double rel = std::sqrt(num / std::max(den, 1e-18));
+                        worst_rel = std::max(worst_rel, rel);
+                        rot_mismatches += (rel >= 5e-3);
+                    }
+                    if (!es.pe && tqllm::has_mma_m16n8()) {
+                        auto * yu_rot = dalloc<__nv_bfloat16>(size_t(A) * es.rows);
+                        auto * ax_ref = dalloc<__half>(size_t(A) * es.rows);
+                        auto * ax_fused = dalloc<__half>(size_t(A) * es.rows);
+                        const bool ok_ur = efmt->expert_gemm_rot(em_u, dxr, yu_rot, es.rows, dc, dg, cap, experts, topk, false, nullptr);
+                        const int64_t nel = int64_t(A) * es.rows;
+                        ref_swiglu_bf16_h_k<<<unsigned((nel + 255) / 256), 256>>>(y_rot, yu_rot, ax_ref, nel);
+                        const bool ok_gu = efmt->expert_gemm_gateup_rot(em, em_u, dxr, ax_fused, es.rows, dc, dg, cap, experts, topk, nullptr);
+                        const auto h_ref = host(ax_ref, size_t(nel)), h_fus = host(ax_fused, size_t(nel));
+                        if (!ok_ur || !ok_gu || std::memcmp(h_ref.data(), h_fus.data(), size_t(nel) * 2) != 0) ++gateup_mismatches;
+                    }
+                }
+                const std::string etag = "TQT-experts [N=" + std::to_string(es.rows) + " K=" + std::to_string(es.cols) +
+                                         (es.pe ? " pe=1" : " pe=0") + "] ";
+                check(inplace_mismatches == 0, etag + "rot128_rows in-place == out-of-place", double(inplace_mismatches));
+                check(rot_mismatches == 0, etag + "expert_gemm_rot == expert_gemm (ntok 1..256)",
+                      tqllm::has_mma_m16n8() ? double(rot_mismatches) : worst_rel);
+                if (!es.pe && tqllm::has_mma_m16n8())
+                    check(gateup_mismatches == 0, etag + "expert_gemm_gateup_rot == 2x gemm_rot + BF16 SwiGLU (bit-exact)", double(gateup_mismatches));
+            }
+        }
     }
     const cudaError_t e = cudaDeviceSynchronize();
     check(e == cudaSuccess, std::string("CUDA: ") + cudaGetErrorString(e));
