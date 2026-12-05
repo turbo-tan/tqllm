@@ -46,6 +46,13 @@ inline size_t align256(size_t b) { return (b + 255) / 256 * 256; }
 // (each piece's K copies 256-aligned, as DecodeModel::stage_offsets lays them out). The MTP layer's experts can be larger
 // than the trunk's (IQ4 MTP beside a UD-IQ1_M trunk), so every upload checks this, not only the routed path (11-06).
 inline size_t stage_need(const size_t piece[6], int K) { size_t o = 0; for (int i = 0; i < 6; ++i) o += align256(size_t(K) * piece[i]); return o; }
+// The staged groups a layer's routed experts may run from: the plan entries stage_begin queued for THIS layer (and expert
+// cache), at most issued * K. Groups queued for another layer hold that layer's bytes in its piece layout: a full-bank
+// layer after a staged one (no stage_begin of its own) ran its experts from the previous layer's staging in 2.0.0
+// (garbage scales where the two layers' down layouts differ, e.g. FNT8/512 after Q6_K).
+inline size_t stage_kept(bool queued_for_layer, size_t plan_size, int issued, int K) {
+    return queued_for_layer && issued > 0 && K > 0 ? std::min(plan_size, size_t(issued) * size_t(K)) : 0;
+}
 // Hyper-connection norm of a chunk: more than 64 tokens keep only row scales and a BF16 image (the mix recomputes the
 // normalized rows), valid only when the mixer projections reading them (down, inject) are BF16 and so take that image;
 // a quantized down / inject reads the fp32 rows.

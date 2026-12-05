@@ -183,6 +183,19 @@ int main() {
         const size_t one[6] = {1, 0, 0, 0, 0, 0};
         expect(stage_need(one, 3) == 256, "each piece is 256-aligned");
     }
+    {   // Qwen4-35B-A3B FNT file (12-05): down projections alternate FNT8/512 and Q6_K (tiled) between layers, 256 slots per
+        // layer, a long prompt borrows some banks. Borrowed layer 5 staged its 256 experts in two groups (K = 192); full-bank
+        // layer 6 queues nothing of its own and must not run its experts from layer 5's staged bytes (2.0.0 did: NaN, then
+        // "routed ... to an expert outside 0..255")
+        const size_t fnt8[6] = {524288, 4096, 524288, 4096, 524288, 4096}, q6k[6] = {524288, 4096, 524288, 4096, 786432, 81920};
+        expect(stage_need(fnt8, 192) < stage_need(q6k, 192), "the Q6_K-down layer needs the larger staging half");
+        expect(stage_kept(true, 256, 2, 192) == 256, "the layer's own two queued groups stay");
+        expect(stage_kept(true, 256, 2, 32) == 64, "--prefill-stage 32: the two queued groups of 32");
+        expect(stage_kept(true, 50, 1, 192) == 50, "one partial group");
+        expect(stage_kept(false, 256, 2, 192) == 0, "a full-bank layer after a staged one keeps nothing staged");
+        expect(stage_kept(false, 256, 2, 32) == 0, "nor with --prefill-stage 32");
+        expect(stage_kept(true, 256, 0, 192) == 0 && stage_kept(true, 256, 2, 0) == 0, "nothing queued / staging off");
+    }
     {   // fill_pass_lists (one sweep) == one sweep per pass, ascending order per slot
         const int E = 64, A = 5000; std::vector<int> ids(A); unsigned x = 7; for (auto & v : ids) { x = x * 1103515245u + 12345u; v = int((x >> 8) % E); }
         std::vector<std::vector<int>> so(3, std::vector<int>(E, -1)); std::vector<PassSlots> ps; size_t at = 0;
