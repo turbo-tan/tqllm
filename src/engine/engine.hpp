@@ -17,6 +17,7 @@ struct ByteChannel {
     virtual ~ByteChannel() = default;
     virtual void send(const void * p, size_t n) = 0;
     virtual void recv(void * p, size_t n) = 0;
+    virtual void shutdown() noexcept {}
 };
 
 struct Engine {

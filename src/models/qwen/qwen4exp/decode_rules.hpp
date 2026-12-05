@@ -381,6 +381,13 @@ inline bool image_snapshot_matches(const std::vector<tqllm::ImageSpanKey> & prev
     };
     return tqllm::image_prefix_limit(prev, cur, snap) == snap && !starts_at_snap(prev) && !starts_at_snap(cur);
 }
+struct SplitKeptPrefix {
+    int rows = 0, live = 0, step_rows = 0, cache_mode = 0;
+};
+inline bool split_kept_matches(const SplitKeptPrefix & first, const SplitKeptPrefix & second) {
+    return first.rows == second.rows &&
+           (first.rows == 0 || (first.live == second.live && first.step_rows == second.step_rows));
+}
 template<class A, class B> inline int reusable_prefix(const A & seq, const std::vector<tqllm::ImageSpanKey> & seq_imgs, int snap,
                                                       const B & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs) {
     const int n = reusable_prefix(seq, snap, prompt);
@@ -1022,6 +1029,16 @@ inline std::vector<int> scale_owned_layer_slots(const std::vector<int> & caps, c
 // per prompt position, images in prompt order; *end: the RoPE position after the prompt (a later token at K/V position c
 // sits at c - (P - *end)).
 struct ImageSpan { int at = 0, nx = 0, ny = 0; };
+struct ImageRows { int at = 0, n = 0; size_t row0 = 0; };
+inline const float * image_embedding_at(const std::vector<ImageRows> & spans, const std::vector<float> & emb,
+                                        size_t width, int position) {
+    if (emb.empty()) return nullptr;
+    for (const auto & span : spans) {
+        if (position >= span.at && position - span.at < span.n)
+            return emb.data() + (span.row0 + size_t(position - span.at)) * width;
+    }
+    return nullptr;
+}
 inline std::vector<int> image_rope_positions(int P, const std::vector<ImageSpan> & images, int * end) {
     std::vector<int> pos(size_t(std::max(P, 0)) * 3);
     int p = 0; size_t k = 0;

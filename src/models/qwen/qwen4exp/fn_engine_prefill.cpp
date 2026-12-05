@@ -56,10 +56,13 @@ void FlashNextEngine::refill_borrowed() {
 }
 
 void FlashNextEngine::arena_resize(size_t bytes) {
-    if (f_.arena.size == bytes || !f_.arena.base) return;
-    if (bytes < f_.arena.size && keep_prefill_buffers(f_.cp->run.unified_memory, tqllm::device_free_bytes())) return;  // GB10: the prefill size stays
-    if (bytes < f_.arena.size && f_.arena.size <= (size_t(512) << 20) && !f_.cp->run.small_card && tqllm::device_free_bytes() >= (size_t(1) << 30)) return;
-    ck(cudaDeviceSynchronize()); ck(cudaFree(f_.arena.base)); f_.arena.base = nullptr;
+    if (f_.arena.base) {
+        if (f_.arena.size == bytes) return;
+        if (bytes < f_.arena.size && keep_prefill_buffers(f_.cp->run.unified_memory, tqllm::device_free_bytes())) return;  // GB10: the prefill size stays
+        if (bytes < f_.arena.size && f_.arena.size <= (size_t(512) << 20) && !f_.cp->run.small_card && tqllm::device_free_bytes() >= (size_t(1) << 30)) return;
+        ck(cudaDeviceSynchronize()); ck(cudaFree(f_.arena.base)); f_.arena.base = nullptr;
+        f_.arena.size = f_.arena.used = 0;
+    }
     ck(cudaMalloc(&f_.arena.base, bytes)); f_.arena.size = bytes; f_.arena.used = 0;
 }
 
@@ -203,15 +206,18 @@ void FlashNextEngine::pc_verify(const std::vector<int> & ids, int p) {
 }
 
 // A local allocation or validation failure must reach both ranks before they transfer rows or start the forward.
-static void agree_image_setup(tqllm::TpComm * split, std::exception_ptr error, uint64_t transfer_bytes = 0) {
+static void agree_split_prefill_phase(tqllm::TpComm * split, std::exception_ptr error, bool & agreed_failure,
+                                     uint64_t transfer_bytes = 0) {
     if (split) {
         constexpr uint64_t failed = std::numeric_limits<uint64_t>::max();
         const uint64_t mine = error ? failed : transfer_bytes;
         uint64_t ranks[2] = {};
-        split->ctl_all_gather(&mine, ranks, sizeof mine);
+        try { split->ctl_all_gather(&mine, ranks, sizeof mine); }
+        catch (...) { split->shutdown(); throw; }
+        agreed_failure = ranks[0] == failed || ranks[1] == failed || ranks[0] != ranks[1];
         if (!error) {
-            require(ranks[0] != failed && ranks[1] != failed, "image prompt setup failed on the other layer rank");
-            require(ranks[0] == ranks[1], "the layer ranks disagree on the image embedding transfer");
+            if (ranks[0] == failed || ranks[1] == failed) throw std::runtime_error("prefill setup failed on the other layer rank");
+            if (ranks[0] != ranks[1]) throw std::runtime_error("the layer ranks disagree on the image embedding transfer");
         }
     }
     if (error) std::rethrow_exception(error);
@@ -222,8 +228,9 @@ void FlashNextEngine::set_prompt_images(const std::vector<PromptImage> & images)
     if (images.empty()) return;
     const auto & cp = *f_.cp;
     auto * split = cp.run.split.get();
-    require(!cp.run.experts, "image input does not support --split experts");
-    require(!split || (split->world() == 2 && slots_.size() == 1), "image input with --split layer requires two ranks and --np 1");
+    if (cp.run.experts) throw std::runtime_error("image input does not support --split experts");
+    if (split && (split->world() != 2 || slots_.size() != 1))
+        throw std::runtime_error("image input with --split layer requires two ranks and --np 1");
     const bool input_rank = !split || split->rank() == 0;
     const bool share_rows = split && f_.drafts > 0;
     const size_t width = size_t(cp.config.hidden);
@@ -258,10 +265,16 @@ void FlashNextEngine::set_prompt_images(const std::vector<PromptImage> & images)
     } catch (...) {
         error = std::current_exception();
     }
-    agree_image_setup(split, error, transfer_bytes);
+    bool agreed_failure = false;
+    agree_split_prefill_phase(split, error, agreed_failure, transfer_bytes);
     if (share_rows) {  // MTP pairs the trunk residuals with the next token's embedding on rank 1.
-        if (input_rank) split->ctl_send(pend.emb.data(), transfer_bytes);
-        else split->ctl_recv(pend.emb.data(), transfer_bytes);
+        try {
+            if (input_rank) split->ctl_send(pend.emb.data(), transfer_bytes);
+            else split->ctl_recv(pend.emb.data(), transfer_bytes);
+        } catch (...) {
+            split->shutdown();
+            throw;
+        }
     }
     S().img_pending_ = std::move(pend);
 }
@@ -297,7 +310,7 @@ void FlashNextEngine::attach_images(DecodeModel & m, SlotState::PendingImages & 
     std::fprintf(stderr, "tqllm: image prompt: %zu image(s), %zu of %d prompt tokens, RoPE positions end at %d\n", images.spans.size(), rows, P, end);
 }
 
-void FlashNextEngine::abort_prefill() {
+bool FlashNextEngine::abort_prefill() {
     const auto lk = ep_lock();
     try {
         (void) cudaDeviceSynchronize(); (void) cudaGetLastError();
@@ -309,8 +322,13 @@ void FlashNextEngine::abort_prefill() {
         }
         arena_resize(f_.arena_decode);
         refill_borrowed();
-    } catch (const std::exception & e) { std::fprintf(stderr, "tqllm: cleanup after a failed prefill: %s\n", e.what()); }
+    } catch (const std::exception & e) {
+        f_.cp->rt.trim_below = SIZE_MAX;
+        std::fprintf(stderr, "tqllm: cleanup after a failed prefill: %s\n", e.what());
+        return false;
+    }
     f_.cp->rt.trim_below = SIZE_MAX;
+    return true;
 }
 
 // A prefill that throws once admitted gives back what it took (abort_prefill: the borrowed banks, the prefill arena and
@@ -319,37 +337,84 @@ void FlashNextEngine::abort_prefill() {
 // took nothing and must not reset what the running requests share, so it is not cleaned up.
 void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) {
     refused_ = false;
-    try { spec_begin_impl(prompt, count); }
-    catch (...) { if (!refused_) abort_prefill(); refused_ = false; throw; }
+    auto * image_split = S().img_pending_.spans.empty() ? nullptr : f_.cp->run.split.get();
+    bool agreed_failure = false;
+    try { spec_begin_impl(prompt, count, agreed_failure); }
+    catch (...) {
+        // After the trunk starts, the peer may already be waiting on a different operation. Abort the link before cleanup.
+        if (image_split && !agreed_failure) image_split->shutdown();
+        const bool cleaned = refused_ || abort_prefill();
+        if (image_split && agreed_failure) {
+            if (cleaned) spec_abort(cur_);
+            else image_split->shutdown();
+        }
+        refused_ = false;
+        throw;
+    }
 }
 
-void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count) {
+void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count, bool & agreed_failure) {
     if (auto * e = ep_helper()) e->request_begin();  // before the lock: rank 0's forwards already sent finish first
     const auto lk = ep_lock(); S().serving_ = true;
     auto images = std::exchange(S().img_pending_, {});
     const auto & cur_imgs = images.spans;
     auto * image_split = cur_imgs.empty() ? nullptr : f_.cp->run.split.get();
-    if (sharing()) park_swap(prompt, cur_imgs, count);
+    auto * split = f_.cp->run.split.get();
+    auto * split_prefix = split && split->world() == 2 && slots_.size() == 1 ? split : nullptr;
+    auto prepare = [&](tqllm::TpComm * peers, const auto & phase) {
+        if (!peers) { phase(); return; }
+        std::exception_ptr error;
+        try { phase(); }
+        catch (...) { error = std::current_exception(); }
+        agree_split_prefill_phase(peers, error, agreed_failure);
+    };
     static std::map<int, std::vector<int>> bank_keep;  // lent trunk banks: their resident experts before the prompt
     auto & checkpoint = *f_.cp; const auto & c = checkpoint.config;
-    require(!prompt.empty() && prompt.size() + count + 16 <= slot_context(), "prompt plus max_tokens exceeds the slot context");
     // a chat prompt (turn chunks) resumes only at a kept message start, never from the last reply's own state (live_)
     const bool chat = turns() && turn_prompt(prompt, f_.cp->run.im_start);
-    int P0 = !caching() ? 0 : chat ? (S().model_ ? reusable_prefix(S().seq_, S().imgs_, S().snap_, prompt, cur_imgs) : 0) : reuse(S(), prompt, cur_imgs);  // prompt positions [0, P0) come from this slot's last request
-    // the state before an idle prefill (prefill_ahead): the client sent the answer back otherwise than expected
-    if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().alt_seq_, S().alt_imgs_, S().alt_snap_, prompt, cur_imgs))) S().swap_alt();
-    // the same message with more text in it: the state kept at its last grid boundary (turn_grid_kept_at)
-    if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().block_seq_, S().block_imgs_, S().block_snap_, prompt, cur_imgs))) { S().swap_block(); S().drop_block(); }
-    if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().grid_seq_, S().grid_imgs_, S().grid_snap_, prompt, cur_imgs))) { S().swap_grid(); S().drop_grid(); }
-    if (!S().stash_) S().drop_alt();
+    int P0 = 0;  // prompt positions [0, P0) come from this slot's last request
+    prepare(split_prefix, [&] {
+        require(!prompt.empty() && prompt.size() + count + 16 <= slot_context(), "prompt plus max_tokens exceeds the slot context");
+        if (sharing()) park_swap(prompt, cur_imgs, count);
+        P0 = !caching() ? 0 : chat ? (S().model_ ? reusable_prefix(S().seq_, S().imgs_, S().snap_, prompt, cur_imgs) : 0) : reuse(S(), prompt, cur_imgs);
+        // the state before an idle prefill (prefill_ahead), or at the last block or grid boundary
+        if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().alt_seq_, S().alt_imgs_, S().alt_snap_, prompt, cur_imgs))) S().swap_alt();
+        if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().block_seq_, S().block_imgs_, S().block_snap_, prompt, cur_imgs))) { S().swap_block(); S().drop_block(); }
+        if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().grid_seq_, S().grid_imgs_, S().grid_snap_, prompt, cur_imgs))) { S().swap_grid(); S().drop_grid(); }
+        if (!S().stash_) S().drop_alt();
+    });
+    if (split_prefix) {
+        const SplitKeptPrefix mine{P0, !chat && P0 && P0 == S().live_, P0 ? S().snap_rows_ : 0, caching() ? (chat ? 2 : 1) : 0};
+        SplitKeptPrefix ranks[2];
+        split_prefix->ctl_all_gather(&mine, ranks, sizeof mine);
+        if (ranks[0].cache_mode != ranks[1].cache_mode) {
+            agreed_failure = true;
+            throw std::runtime_error("--split layer: ranks disagree on prompt cache configuration");
+        }
+        if (!split_kept_matches(ranks[0], ranks[1])) {
+            std::fprintf(stderr, "tqllm: prompt cache: layer ranks disagree on the kept state; the prompt is read afresh\n");
+            P0 = 0;
+            S().model_.reset();
+            S().snap_state_.clear(); S().snap_conv_.clear(); S().snap_ple_.clear();
+        }
+    }
     // a kept sequence has the capacity of the request that built it (cached_sequence_rows / multi_sequence_rows): a request
     // it does not hold grows it (kept_sequence_rows); only when the memory cannot hold that is the prompt read afresh
-    if (P0 && !kept_sequence_fits(prompt.size(), count, size_t(S().model_->kv_capacity))) {
-        const size_t rows = kept_sequence_rows(prompt.size(), count, size_t(S().model_->kv_capacity), size_t(slot_context()));
-        // one sequence and a long new part: its plan borrows banks, so the growth takes whole banks lent to it
-        const bool lend = f_.cp->run.split && f_.cp->run.head_only && prompt.size() >= size_t(P0) + 4096;  // measured on the split only
-        int ok = rows && grow_kept(*S().model_, rows, lend) ? 1 : 0;
-        if (f_.cp->run.split) DecodeModel::split_min(*f_.cp->run.split, &ok);  // --split layer: every rank keeps the prefix, or none
+    const bool grow_prefix = P0 && !kept_sequence_fits(prompt.size(), count, size_t(S().model_->kv_capacity));
+    if (P0 && (split_prefix || grow_prefix)) {
+        int ok = 1;
+        prepare(split_prefix, [&] {
+            if (!grow_prefix) return;
+            const size_t rows = kept_sequence_rows(prompt.size(), count, size_t(S().model_->kv_capacity), size_t(slot_context()));
+            // one sequence and a long new part: its plan borrows banks, so the growth takes whole banks lent to it
+            const bool lend = split && f_.cp->run.head_only && prompt.size() >= size_t(P0) + 4096;
+            ok = rows && grow_kept(*S().model_, rows, lend);
+        });
+        if (split_prefix) {
+            int ranks[2] = {};
+            split_prefix->ctl_all_gather(&ok, ranks, sizeof ok);
+            ok = ranks[0] && ranks[1];
+        } else if (split) DecodeModel::split_min(*split, &ok);
         if (!ok) { std::fprintf(stderr, "tqllm: prompt cache: the kept K/V cannot grow to this request: the prompt is read afresh\n"); P0 = 0; }
     }
     size_t seq_rows = slots_.size() > 1 ? tqllm::flashnext::multi_sequence_rows(caching(), prompt.size(), count, size_t(slot_context()))
@@ -458,8 +523,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
     }
     if (tqllm::debug_on("mem")) { std::fprintf(stderr, "LEDGER request of %zu prompt tokens\n", prompt.size()); ledger("request start"); }
-    std::exception_ptr model_error;
-    try {
+    prepare(image_split, [&] {
         if (live) S().model_->set_spec(false);
         else if (P0) restore_snapshot(S(), P0);  // snap_ is already cleared
         else if (reuse_model) S().model_->reset_for_request();
@@ -468,10 +532,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         bind();
         if (!cur_imgs.empty()) attach_images(*S().model_, images, prompt);
         else { S().model_->img_rows.clear(); S().model_->img_emb.clear(); S().model_->rope_mm.reset(); S().model_->rope_mm_positions = 0; }
-    } catch (...) {
-        model_error = std::current_exception();
-    }
-    agree_image_setup(image_split, model_error);
+    });
     const DecodeModel::RopeScope rope_scope(S().model_.get());  // an image prompt's M-RoPE positions for the prefill below
     const std::vector<int> ids(prompt.begin(), prompt.end());
     if (P0) std::fprintf(stderr, "tqllm: prompt cache: %d of %zu prompt tokens reused\n", P0, prompt.size());
@@ -790,20 +851,30 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (kPrefillLog) { ck(cudaDeviceSynchronize());
             std::fprintf(stderr, "tqllm: prefill +%.2f s %s\n", std::chrono::duration<double>(pclk::now() - p0).count(), at); }
     };
-    mem_note("banks borrowed"); stamp("plan + banks borrowed");
-    if (const size_t back = (turn ? turn_lm : kv_back_for_prompt(T, chunk)) ? S().model_->kv_to_device() : 0)
-        std::fprintf(stderr, "tqllm: attention KV: %.0f MB back on the device for this prompt\n", back / 1048576.0);
-    if (host_res) {
-        if (!no_borrow && f_.mtp_cache) f_.mtp_cache->clear();
-        if (tqllm::flashnext::prefill_residuals_on_host(f_.cp->run.head_here(), chunk) && !(need_mtp && chunk >= 256) && f_.res_host_cap < size_t(P) * W) {  // kv_inline below needs none
-            if (f_.res_host) ck(cudaFreeHost(f_.res_host));
-            ck(cudaMallocHost(reinterpret_cast<void **>(&f_.res_host), size_t(P) * W * sizeof(float))); f_.res_host_cap = size_t(P) * W;
+    const bool mtp_lm = f_.mtp_cache != nullptr;  // MTP catch-up layer-major
+    prepare(image_split, [&] {
+        mem_note("banks borrowed"); stamp("plan + banks borrowed");
+        if (image_split && heads_parked && !host_res) { checkpoint.unpark_heads(); heads_parked = 0; }
+        if (const size_t back = (turn ? turn_lm : kv_back_for_prompt(T, chunk)) ? S().model_->kv_to_device() : 0)
+            std::fprintf(stderr, "tqllm: attention KV: %.0f MB back on the device for this prompt\n", back / 1048576.0);
+        if (host_res) {
+            if (!no_borrow && f_.mtp_cache) f_.mtp_cache->clear();
+            if (need_mtp && tqllm::flashnext::prefill_residuals_on_host(f_.cp->run.head_here(), chunk) && f_.res_host_cap < size_t(P) * W) {
+                if (f_.res_host) ck(cudaFreeHost(f_.res_host));
+                f_.res_host = nullptr; f_.res_host_cap = 0;
+                ck(cudaMallocHost(reinterpret_cast<void **>(&f_.res_host), size_t(P) * W * sizeof(float)));
+                f_.res_host_cap = size_t(P) * W;
+            }
         }
-    }
-    mem_note("residual host buffer ready"); stamp("KV + residual host buffer ready");
-    if ((turn ? turn_lm : T >= 256) && chunk >= 256) arena_resize(arena_req);  // layer-major prefill; decode shrinks it again
-    stamp("KV + arena ready");
-    mem_note("prefill arena ready");
+        mem_note("residual host buffer ready"); stamp("KV + residual host buffer ready");
+        if ((turn ? turn_lm : T >= 256) && chunk >= 256) arena_resize(arena_req);  // layer-major prefill; decode shrinks it again
+        stamp("KV + arena ready");
+        mem_note("prefill arena ready");
+        S().model_->keep_embeddings = (host_res || T >= 256) && need_mtp && mtp_lm && chunk >= 256 &&
+                                      (!image_split || checkpoint.run.head_here());
+        S().model_->prompt_emb.clear();  // indexed by position
+        if (S().model_->keep_embeddings) S().model_->prompt_emb.alloc(size_t(P) * size_t(c.hidden));
+    });
     // tokens per MTP catch-up batch (each needs topk unique MTP slots)
     // a cache holding every expert takes any width (the whole chunk: grouped GEMM path); else unique experts <= slots
     const int cw = !f_.mtp_cache ? 1
@@ -812,7 +883,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
            : std::max(1, std::min(16,
                                   f_.mtp_cache->slots() / checkpoint.config.topk)));
     // the catch-up runs the MTP layer layer-major in 1024-position pieces
-    const bool mtp_lm = f_.mtp_cache != nullptr;  // MTP catch-up layer-major
     auto catch_up = [&](int b, int e, const float * res) {  // res: residual rows b..e-1 on the device
         if (mtp_lm && chunk >= 256 && e - b >= 256) {  // layer-major MTP straight from the chunk's rows
             const int piece = tqllm::flashnext::mtp_piece_tokens(e - b);
@@ -831,16 +901,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             S().d1_ = S().model_->mtp_batch(toks, res + size_t(q - b) * W);
         }
     };
-    S().model_->keep_embeddings = (host_res || T >= 256) && need_mtp && mtp_lm && chunk >= 256 &&
-                                  (!image_split || checkpoint.run.head_here());
-    S().model_->prompt_emb.clear();  // indexed by position
-    std::exception_ptr embedding_error;
-    try {
-        if (S().model_->keep_embeddings) S().model_->prompt_emb.alloc(size_t(P) * size_t(c.hidden));
-    } catch (...) {
-        embedding_error = std::current_exception();
-    }
-    agree_image_setup(image_split, embedding_error);
     const bool dfl = f_.drafter && f_.dfl_feat && slots_.size() == 1;
     // head_only (--split layer, one sequence): the first token, the MTP catch-up and the drafter's K/V on the last rank only
     auto & run = f_.cp->run; const bool head = run.head_here();
@@ -886,16 +946,21 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         } else if (e == P) first_token(rows->p + size_t(e - b - 1) * checkpoint.config.hidden);
         if (kv_inline) {
             // the MTP layer's keys / values for this chunk's rows, from the trunk's rows still on the device (no host round
-            // trip); the next tokens' embeddings from the trunk's prep, the chunk's last row gathers its own (its next token
-            // opens the next chunk, whose prep has not run). The prompt's last position (next token = the first output)
-            // runs the whole MTP layer after the trunk.
+            // trip); the next tokens' embeddings from the trunk's prep. At a chunk boundary the next token's row has not
+            // been copied to prompt_emb yet. Gather a text token or use the already available visual row there.
+            // The prompt's last position (next token = the first output) runs the whole MTP layer after the trunk.
             const auto & pemb = S().model_->prompt_emb; const size_t hd = size_t(c.hidden);
             const int ke = std::min(e, P - 1), split = e < P ? e - 1 : ke;
             const float * res = S().model_->res_keep->p;
             auto toks = [&](int x, int y) { return std::vector<int>(ids.begin() + x + 1, ids.begin() + y + 1); };
             if (g_arena) g_arena->used = 0;
             if (split > b) S().model_->mtp_kv_prefill(toks(b, split), res, pemb.size() == size_t(P) * hd ? pemb.data() + size_t(b + 1) * hd : nullptr);
-            if (ke > split) { if (g_arena) g_arena->used = 0; S().model_->mtp_kv_prefill(toks(split, ke), res + size_t(split - b) * W, nullptr); }
+            if (ke > split) {
+                if (g_arena) g_arena->used = 0;
+                const auto & dm = *S().model_;
+                const float * emb = image_embedding_at(dm.img_rows, dm.img_emb, hd, e);
+                S().model_->mtp_kv_prefill(toks(split, ke), res + size_t(split - b) * W, emb);
+            }
             if (e == P) {
                 PersistentAlloc keep; last_res = std::make_unique<Device<float>>(size_t(W));
                 ck(cudaMemcpyAsync(last_res->p, res + size_t(P - 1 - b) * W, size_t(W) * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
@@ -904,7 +969,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             lap(mtp_ms, tl);
         }
         stamp("first token picked");
-        if (host_res && head && !kv_inline && f_.mtp_cache) ck(cudaMemcpyAsync(f_.res_host + size_t(b) * W, S().model_->res_keep->p, size_t(e - b) * W * sizeof(float), cudaMemcpyDeviceToHost, nullptr));
+        if (host_res && need_mtp && head && !kv_inline && f_.mtp_cache) ck(cudaMemcpyAsync(f_.res_host + size_t(b) * W, S().model_->res_keep->p, size_t(e - b) * W * sizeof(float), cudaMemcpyDeviceToHost, nullptr));
         if (host_res) mem_note("chunk done");
         else if (need_mtp && head && !kv_inline && f_.mtp_cache) { catch_up(b, e, S().model_->res_keep->p); lap(mtp_ms, tl); }
         for (int w = 0; w < 2; ++w) if (kept[w] && e == kept[w]) { take_kept(S(), w, -1); taken[w] = 1; }
@@ -961,7 +1026,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         const int rb = cw * std::max(1, 256 / cw);
         std::unique_ptr<Device<float>> res;
         { PersistentAlloc keep; res = std::make_unique<Device<float>>(size_t(rb) * W); }
-        if (!head || !f_.mtp_cache) {
+        if (!need_mtp || !head || !f_.mtp_cache) {
             S().model_->prompt_emb.clear(); S().model_->keep_embeddings = false;
         } else if (kv_inline) {
             if (g_arena) g_arena->used = 0;

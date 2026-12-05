@@ -408,8 +408,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     // Image prompts: prompt positions [at, at + n) take rows row0.. of img_emb ([rows][hidden] fp32) as their embeddings
     // (prepare_host) and hash as the PLE image token; rope_mm is this sequence's M-RoPE table (fn_rope_table_mrope) over
     // rope_mm_positions K/V positions, set as the RoPE override around its prefill and decode steps (RopeScope)
-    struct ImageRows { int at = 0, n = 0; size_t row0 = 0; };
-    std::vector<ImageRows> img_rows; std::vector<float> img_emb;
+    std::vector<tqllm::flashnext::ImageRows> img_rows; std::vector<float> img_emb;
     std::unique_ptr<Device<float2>> rope_mm; int64_t rope_mm_positions = 0;
     // the RoPE override of a sequence with images for the scope's life (nothing for a text-only sequence)
     struct RopeScope {

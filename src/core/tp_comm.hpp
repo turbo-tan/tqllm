@@ -27,6 +27,7 @@ public:
     // the sends / recvs between group_begin and group_end go as one operation (both ranks post theirs in any order)
     void group_begin();
     bool alive() const;  // false once the other rank went away (the communicator was aborted)
+    void shutdown() noexcept;  // control link loss wakes both ranks and aborts their device communication
     void group_end();
     // host control channel (the bootstrap TCP connections, kept open): rank 0's ctl_send goes to every other rank (layer
     // split: each engine call, src/engine/lockstep.hpp), another rank's to rank 0; ctl_recv is the reverse (rank 0

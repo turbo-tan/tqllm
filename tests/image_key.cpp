@@ -53,6 +53,18 @@ int main() {
     check(tqllm::flashnext::reusable_from(seq, img_a, 460, 400, cur, img_b) == 0, "live and snap after replaced image miss");
     check(tqllm::flashnext::reusable_from(seq, img_a, 460, 400, cur, img_a) == 460, "live after matching image hits");
 
+    using tqllm::flashnext::image_embedding_at;
+    const std::vector<tqllm::flashnext::ImageRows> rows = {{12, 1, 0}, {254, 4, 1}};
+    const std::vector<float> embedding = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    check(image_embedding_at(rows, embedding, 2, 256) == embedding.data() + 6, "MTP chunk edge selects the next visual row");
+    check(image_embedding_at(rows, embedding, 2, 258) == nullptr, "MTP text edge gathers its token embedding");
+    check(image_embedding_at(rows, {}, 2, 256) == nullptr, "geometry alone has no visual row");
+
+    using tqllm::flashnext::split_kept_matches;
+    check(!split_kept_matches({0, 0, 0, 2}, {100, 0, 256, 2}), "a prefix imported by only one rank cannot be reused");
+    check(!split_kept_matches({100, 0, 256, 2}, {100, 0, 0, 2}), "a prefix with different resume chunking cannot be reused");
+    check(split_kept_matches({100, 0, 256, 2}, {100, 0, 256, 2}), "matching kept prefixes can be reused");
+
     // Verify clip_image_spans excludes images starting at or spanning past snapshot boundary.
     const auto clipped = tqllm::clip_image_spans(img_a_two, 400);
     check(clipped.size() == 1 && clipped[0].at == 100, "clip keeps only images inside [0, snap)");

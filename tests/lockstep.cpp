@@ -10,12 +10,14 @@ static void check(bool ok, const char * what) { if (!ok) { std::fprintf(stderr, 
 
 struct Pipe : tqllm::ByteChannel {
     std::deque<char> q;
+    bool closed = false;
     void send(const void * p, size_t n) override { const auto * c = static_cast<const char *>(p); q.insert(q.end(), c, c + n); }
     void recv(void * p, size_t n) override {
         if (q.size() < n) throw std::runtime_error("pipe empty");
         auto * c = static_cast<char *>(p);
         for (size_t i = 0; i < n; ++i) c[i] = q.front(), q.pop_front();
     }
+    void shutdown() noexcept override { closed = true; }
 };
 
 struct Log : tqllm::Engine {  // writes each call and its arguments as one line
@@ -111,6 +113,14 @@ int main() {
     threw = false;
     try { r0.commit(1); } catch (const std::exception &) { threw = true; }
     check(threw, "no calls after stop");
+
+    auto bad_pipe = std::make_shared<Pipe>();
+    tqllm::LockstepEngine bad_rank(std::make_unique<Log>(), bad_pipe, 1);
+    tqllm::lockstep::Writer(tqllm::lockstep::Op::prompt_images).put(uint64_t(1)).send(*bad_pipe);
+    tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*bad_pipe);
+    threw = false;
+    try { bad_rank.follow(); } catch (const std::exception &) { threw = true; }
+    check(threw && bad_pipe->closed, "unreadable image metadata closes the link instead of abandoning its sender");
     if (failures) { std::fprintf(stderr, "rank 0:\n%s\nrank 1:\n%s", l0->o.str().c_str(), l1->o.str().c_str()); return 1; }
     std::puts("lockstep: ok");
     return 0;

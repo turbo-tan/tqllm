@@ -196,10 +196,10 @@ public:
     void refill_borrowed();
     void arena_resize(size_t bytes);
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override;
-    void spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count);
+    void spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count, bool & agreed_failure);
     // a prefill that threw: its buffers go and the banks it borrowed come back (else every later long prompt plans with
     // the banks missing and fails the same way)
-    void abort_prefill();
+    bool abort_prefill();
     bool refused_ = false;  // spec_begin_impl refused the request at admission: it took nothing, no abort_prefill
     bool spec_advance() override;
     void remember_copy(SlotState & sl);

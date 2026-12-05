@@ -106,7 +106,7 @@ void from_head(FnConfig & run, std::vector<int> & v) {
     v.assign(buf + 1, buf + 1 + buf[0]);
 }
 }  // namespace
-bool FlashNextEngine::spec_advance() {
+bool FlashNextEngine::spec_advance() try {
     const auto lk = ep_lock();
     if (S().done_) return false;
     if (S().steps_ == 8 && tqllm::debug_on("mem")) ledger("decode step 8");
@@ -187,6 +187,9 @@ bool FlashNextEngine::spec_advance() {
             (unsigned long long)(q.demand_reads-b.demand_reads), (unsigned long long)(q.completed-b.completed));
     }
     return !S().done_;
+} catch (...) {
+    if (f_.cp->run.split && S().model_ && S().model_->rope_mm) f_.cp->run.split->shutdown();
+    throw;
 }
 
 void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
