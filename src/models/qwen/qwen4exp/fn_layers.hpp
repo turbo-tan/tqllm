@@ -106,8 +106,10 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
                 checkpoint.project(prefix + "attn_qkv.weight", input.p, nullptr, c.hidden, channels, n, qkvh->p);
                 checkpoint.project(prefix + "attn_gate.weight", input.p, nullptr, c.hidden, vh * dim, n, zh->p);
             } else {
-                checkpoint.project(prefix + "attn_qkv.weight", input.p, qkv.p, c.hidden, channels, n);
-                if (!branch) checkpoint.project(prefix + "attn_gate.weight", input.p, z.p, c.hidden, vh * dim, n);
+                if (branch || !checkpoint.project_k6h_pair(prefix + "attn_qkv.weight", prefix + "attn_gate.weight", input.p, qkv.p, z.p, c.hidden, channels, vh * dim, n)) {
+                    checkpoint.project(prefix + "attn_qkv.weight", input.p, qkv.p, c.hidden, channels, n);
+                    if (!branch) checkpoint.project(prefix + "attn_gate.weight", input.p, z.p, c.hidden, vh * dim, n);
+                }
             }
             if (!branch) project_alpha_beta(checkpoint, prefix, input.p, a.p, b.p, c.hidden, vh, n);
         }
@@ -274,7 +276,8 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     if (!pre) {
         const Checkpoint::SharedInput shared_in(checkpoint, input.p, size_t(n) * c.hidden, const_cast<__half *>(input_h));
         auto proj_kv = [&] {
-            if (!checkpoint.project_i8h_pair(prefix + "attn_k.weight", prefix + "attn_v.weight", input.p, k.p, v.p, c.hidden, kvheads * dim, n)) {
+            if (!checkpoint.project_i8h_pair(prefix + "attn_k.weight", prefix + "attn_v.weight", input.p, k.p, v.p, c.hidden, kvheads * dim, n) &&
+                !checkpoint.project_k6h_pair(prefix + "attn_k.weight", prefix + "attn_v.weight", input.p, k.p, v.p, c.hidden, kvheads * dim, kvheads * dim, n)) {
                 checkpoint.project(prefix + "attn_k.weight", input.p, k.p, c.hidden, kvheads * dim, n);
                 checkpoint.project(prefix + "attn_v.weight", input.p, v.p, c.hidden, kvheads * dim, n);
             }

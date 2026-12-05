@@ -29,7 +29,7 @@
 namespace tqllm_cuda {
 
 // one kernel call of a trellis matrix (the public entry points in fnt.cu fill it; each code's .cu runs it)
-enum class TrellisOp { MatvecBf16, MatvecBf16Pair, MatvecF32, Dedup, DedupPair, Grouped, GroupedGateUp, Dequant };
+enum class TrellisOp { MatvecBf16, MatvecBf16Pair, MatvecBf16PairSwiglu, MatvecF32, Dedup, DedupPair, Grouped, GroupedGateUp, Dequant, DequantRot };
 struct TrellisCall {
     TrellisOp op;
     Trellis t;
@@ -39,6 +39,7 @@ struct TrellisCall {
     const int * ids; int topk; bool per_expert;
     const int * dmap; int ngroups;
     const int * counts; const int * groups; int capacity;
+    const int * d_slots; int out_stride_rows, out_row_off;
     bool pre_rotated;
     unsigned gy;
     cudaStream_t s;
@@ -570,6 +571,29 @@ __global__ void __launch_bounds__(256, 2) k_gemm(const uint32_t * __restrict__ w
         put(col, row0 + g, tot[nt][0]); put(col + 1, row0 + g, tot[nt][1]); put(col, row0 + g + 8, tot[nt][2]); put(col + 1, row0 + g + 8, tot[nt][3]);
     }
 }
+// Rotated FP16 weights (without unrot128) for selected expert slots into [k_experts][out_stride_rows][cols].
+template <class C>
+__global__ void k_dequant_rot_slots(const uint32_t * __restrict__ w, const __half * __restrict__ sc,
+                                    const int * __restrict__ d_slots, int k_experts,
+                                    int rows_per_exp, int cols, __half * __restrict__ out,
+                                    int out_stride_rows, int out_row_off) {
+    const int lane = threadIdx.x & 31;
+    const int64_t t = int64_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+    const int nb = cols / 128;
+    if (t >= int64_t(k_experts) * rows_per_exp * nb) return;
+    const int b = int(t % nb), r = int((t / nb) % rows_per_exp), ei = int(t / (int64_t(nb) * rows_per_exp));
+    const int sl = d_slots[ei];
+    const int64_t src_row = int64_t(sl) * rows_per_exp + r;
+    float v[4];
+    lane_w<C>(w + (src_row * nb + b) * 2 * C::KB, lane, v);
+    const float s = __half2float(__ldg(sc + src_row * (cols / C::G) + b / C::NB));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= s;
+    const int64_t dst_row = int64_t(ei) * out_stride_rows + out_row_off + r;
+    __half2 * dst = reinterpret_cast<__half2 *>(out + dst_row * cols + b * 128 + 4 * lane);
+    dst[0] = __floats2half2_rn(v[0], v[1]);
+    dst[1] = __floats2half2_rn(v[2], v[3]);
+}
 // Fused pre-rotated gate + up + BF16-rounded SwiGLU grouped prefill GEMM: stages xs4 once per SB-group chunk, then runs
 // gate and up sequentially over xs4 and writes FP16 SwiGLU outputs bit-identical to two k_gemm<C, false, true> launches
 // followed by fn_swiglu_bf16_h_groups.
@@ -885,6 +909,12 @@ template <class C, bool MIX> void run_code(const TrellisCall & k) {
     switch (k.op) {
         case TrellisOp::MatvecBf16: launch_mma<C, 0, __nv_bfloat16, MIX>(k); break;
         case TrellisOp::MatvecBf16Pair: launch_mma2<C, 0, MIX>(k); break;
+        case TrellisOp::MatvecBf16PairSwiglu: {
+            if (tqllm::has_mma_m16n8()) throw std::runtime_error("trellis: MatvecBf16PairSwiglu is Volta-only");
+            volta_trellis::launch_mv2_swiglu<C, MIX>(k.w, k.sc, k.wb, k.scb, k.x, static_cast<__half *>(k.y),
+                                                     k.rows, k.cols, k.experts, k.ids, int(k.gy) / k.topk, k.topk, k.s);
+            break;
+        }
         case TrellisOp::MatvecF32: launch_mma<C, 0, float, MIX>(k); break;
         case TrellisOp::Dedup: launch_mma<C, 1, __nv_bfloat16, MIX>(k); break;
         case TrellisOp::DedupPair: launch_mma2<C, 1, MIX>(k); break;
@@ -958,6 +988,15 @@ template <class C, bool MIX> void run_code(const TrellisCall & k) {
             if ((warps + 7) / 8 > INT_MAX) throw std::invalid_argument("trellis: dequant grid overflow");
             if constexpr (MIX) k_dequant_mix<C><<<unsigned((warps + 7) / 8), 256, 0, k.s>>>(static_cast<const uint32_t *>(k.w), k.sc, static_cast<__half *>(k.y), k.rows, k.cols);
             else k_dequant<C><<<unsigned((warps + 7) / 8), 256, 0, k.s>>>(static_cast<const uint32_t *>(k.w), k.sc, static_cast<__half *>(k.y), k.rows, k.cols);
+            break;
+        }
+        case TrellisOp::DequantRot: {
+            if constexpr (MIX) throw std::invalid_argument("trellis: DequantRot requires non-mix FNT");
+            const int64_t warps = int64_t(k.experts) * k.rows * (k.cols / 128);
+            if ((warps + 7) / 8 > INT_MAX) throw std::invalid_argument("trellis: dequant rot grid overflow");
+            k_dequant_rot_slots<C><<<unsigned((warps + 7) / 8), 256, 0, k.s>>>(
+                static_cast<const uint32_t *>(k.w), k.sc, k.d_slots, k.experts, k.rows, k.cols,
+                static_cast<__half *>(k.y), k.out_stride_rows, k.out_row_off);
             break;
         }
     }

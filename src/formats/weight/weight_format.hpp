@@ -94,6 +94,9 @@ struct WeightFormat {
     virtual bool has_expert_matvec2() const { return u4h_id() >= 0; }
     virtual void expert_matvec2(const Mat &, const Mat &, const __half *, __nv_bfloat16 *, __nv_bfloat16 *, int rows, const int * ids, int n,
                                 int topk, cudaStream_t) const;
+    virtual bool has_expert_matvec2_swiglu() const { return false; }
+    virtual void expert_matvec2_swiglu(const Mat &, const Mat &, const __half *, __half *, int /*rows*/, const int * /*ids*/, int /*n*/,
+                                       int /*topk*/, cudaStream_t) const {}
     // FP16 [rows][cols] in basis(), for the cuBLAS prefill GEMM.
     virtual void dequant_h(const Mat &, __half * out, cudaStream_t) const = 0;
     // Rows [row0, row0 + nrows) of dequant_h into out [nrows][cols], for an engine that has no whole-matrix FP16 scratch

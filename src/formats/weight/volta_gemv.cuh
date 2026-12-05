@@ -436,18 +436,23 @@ void launch(Args a, const __half * x, OUT * y, int ncols, cudaStream_t s) {
     const int lpr = (a.rows < 1024 && ng >= 64) ? 64 : (ng <= 16 ? 16 : 32);
     auto run = [&](const __half * xc, OUT * yc, int nc) {
         if constexpr (std::is_same_v<OUT, float> && HasFastK6Trait<F>::value) {
-            if (nc == 1 && a.rows >= 6144 && ng >= 64) {
+            if (nc == 1 && a.rows >= 65536 && ng >= 64) {
                 simt_k6_k<1, 16, 16><<<unsigned((a.rows + 15) / 16), 256, 0, s>>>(a, xc, yc, 1);
             } else if (lpr == 64) {
-                const dim3 grid(unsigned(a.rows));
-                if (nc == 1) simt_k6_k<1, 64, 1><<<grid, 64, 0, s>>>(a, xc, yc, 1);
-                else if (nc <= 4) simt_k6_k<4, 64, 1><<<grid, 64, 0, s>>>(a, xc, yc, nc);
-                else simt_k6_k<8, 64, 1><<<grid, 64, 0, s>>>(a, xc, yc, nc);
+                const dim3 grid(unsigned((a.rows + 1) / 2));
+                if (nc == 1) simt_k6_k<1, 64, 2><<<grid, 128, 0, s>>>(a, xc, yc, 1);
+                else if (nc <= 4) simt_k6_k<4, 64, 2><<<grid, 128, 0, s>>>(a, xc, yc, nc);
+                else simt_k6_k<8, 64, 2><<<grid, 128, 0, s>>>(a, xc, yc, nc);
             } else if (lpr == 16) {
                 const dim3 grid(unsigned((a.rows + 7) / 8));
                 if (nc == 1) simt_k6_k<1, 16, 8><<<grid, 128, 0, s>>>(a, xc, yc, 1);
                 else if (nc <= 4) simt_k6_k<4, 16, 8><<<grid, 128, 0, s>>>(a, xc, yc, nc);
                 else simt_k6_k<8, 16, 8><<<grid, 128, 0, s>>>(a, xc, yc, nc);
+            } else if (a.rows >= 1024 && a.rows < 65536 && ng >= 64) {
+                const dim3 grid(unsigned((a.rows + 1) / 2));
+                if (nc == 1) simt_k6_k<1, 32, 2><<<grid, 64, 0, s>>>(a, xc, yc, 1);
+                else if (nc <= 4) simt_k6_k<4, 32, 2><<<grid, 64, 0, s>>>(a, xc, yc, nc);
+                else simt_k6_k<8, 32, 2><<<grid, 64, 0, s>>>(a, xc, yc, nc);
             } else {
                 const dim3 grid(unsigned((a.rows + 3) / 4));
                 if (nc == 1) simt_k6_k<1, 32, 4><<<grid, 128, 0, s>>>(a, xc, yc, 1);
@@ -474,4 +479,158 @@ void launch(Args a, const __half * x, OUT * y, int ncols, cudaStream_t s) {
         run(x + int64_t(c0) * a.k, y + int64_t(c0) * a.ld, std::min(8, ncols - c0));
 }
 
+
+template <int MAX_NC, int LPR, int RPC>
+__global__ void __launch_bounds__(LPR * RPC) k6_swiglu_k(
+    Args wa, Args wb, const __half * __restrict__ x, float * __restrict__ out, __half * __restrict__ out_h, int nc) {
+#if TQLLM_VOLTA_BODY
+    __shared__ float sma[LPR == 64 ? RPC : 1][2][MAX_NC], smb[LPR == 64 ? RPC : 1][2][MAX_NC];
+    const int tid = int(threadIdx.x), row_in_cta = tid / LPR, lid = tid & (LPR - 1);
+    const int row = int(blockIdx.x) * RPC + row_in_cta;
+    if (row >= wa.rows) return;
+    const int nb = wa.k / 32;
+    const __half2 off = __float2half2_rn(1056.f);
+    float acc_a[MAX_NC] = {}, acc_b[MAX_NC] = {};
+    auto spread2 = [](uint32_t v) { return ((v & 3u) | ((v & 0xCu) << 6) | ((v & 0x30u) << 12) | ((v & 0xC0u) << 18)) << 4; };
+    for (int sb = lid; sb < nb; sb += LPR) {
+        const auto * qpa = reinterpret_cast<const uint2 *>(wa.w + (int64_t(row) * nb + sb) * 24);
+        const auto * qpb = reinterpret_cast<const uint2 *>(wb.w + (int64_t(row) * nb + sb) * 24);
+        const uint2 qa0 = __ldg(qpa), qa1 = __ldg(qpa + 1), qa2 = __ldg(qpa + 2);
+        const uint2 qb0 = __ldg(qpb), qb1 = __ldg(qpb + 1), qb2 = __ldg(qpb + 2);
+        const uint8_t * rca = static_cast<const uint8_t *>(wa.aux) + (int64_t(row) * (wa.k / 256) + (sb >> 3)) * 20;
+        const uint8_t * rcb = static_cast<const uint8_t *>(wb.aux) + (int64_t(row) * (wb.k / 256) + (sb >> 3)) * 20;
+        const uint32_t sca = __ldg(reinterpret_cast<const uint16_t *>(rca + (sb & 7) * 2));
+        const uint32_t scb = __ldg(reinterpret_cast<const uint16_t *>(rcb + (sb & 7) * 2));
+        const float da = __half2float(__ushort_as_half(static_cast<unsigned short>(__ldg(reinterpret_cast<const uint16_t *>(rca + 16)))));
+        const float db = __half2float(__ushort_as_half(static_cast<unsigned short>(__ldg(reinterpret_cast<const uint16_t *>(rcb + 16)))));
+        const float sa0 = da * float(int8_t(sca & 0xFF)), sa1 = da * float(int8_t(sca >> 8));
+        const float sb0 = db * float(int8_t(scb & 0xFF)), sb1 = db * float(int8_t(scb >> 8));
+        const uint32_t qwa[4] = {qa0.x, qa0.y, qa1.x, qa1.y}, qwb[4] = {qb0.x, qb0.y, qb1.x, qb1.y};
+        for (int c = 0; c < nc; ++c) {
+            const uint4 * xq = reinterpret_cast<const uint4 *>(x + int64_t(c) * wa.k + int64_t(sb) * 32);
+            float da0 = 0.f, da1 = 0.f, db0 = 0.f, db1 = 0.f;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const uint4 xv = __ldg(xq + p);
+                const __half2 * xh = reinterpret_cast<const __half2 *>(&xv);
+                const float2 p0 = __half22float2(xh[0]), p1 = __half22float2(xh[1]), p2 = __half22float2(xh[2]), p3 = __half22float2(xh[3]);
+                const uint32_t hwa = (p < 2 ? qa2.x : qa2.y) >> (16 * (p & 1));
+                const uint32_t wa_lo = (qwa[p] & 0x0F0F0F0Fu) | spread2(hwa & 0xFFu);
+                const uint32_t wa_hi = ((qwa[p] >> 4) & 0x0F0F0F0Fu) | spread2((hwa >> 8) & 0xFFu);
+                const float2 fa0 = __half22float2(__hsub2(u2h(__byte_perm(wa_lo, 0x64646464u, 0x5140)), off));
+                const float2 fa1 = __half22float2(__hsub2(u2h(__byte_perm(wa_lo, 0x64646464u, 0x5342)), off));
+                const float2 fa2 = __half22float2(__hsub2(u2h(__byte_perm(wa_hi, 0x64646464u, 0x5140)), off));
+                const float2 fa3 = __half22float2(__hsub2(u2h(__byte_perm(wa_hi, 0x64646464u, 0x5342)), off));
+                const float dpa = fmaf(fa0.x, p0.x, fmaf(fa0.y, p0.y, fmaf(fa1.x, p1.x, fa1.y * p1.y)))
+                                + fmaf(fa2.x, p2.x, fmaf(fa2.y, p2.y, fmaf(fa3.x, p3.x, fa3.y * p3.y)));
+                const uint32_t hwb = (p < 2 ? qb2.x : qb2.y) >> (16 * (p & 1));
+                const uint32_t wb_lo = (qwb[p] & 0x0F0F0F0Fu) | spread2(hwb & 0xFFu);
+                const uint32_t wb_hi = ((qwb[p] >> 4) & 0x0F0F0F0Fu) | spread2((hwb >> 8) & 0xFFu);
+                const float2 fb0 = __half22float2(__hsub2(u2h(__byte_perm(wb_lo, 0x64646464u, 0x5140)), off));
+                const float2 fb1 = __half22float2(__hsub2(u2h(__byte_perm(wb_lo, 0x64646464u, 0x5342)), off));
+                const float2 fb2 = __half22float2(__hsub2(u2h(__byte_perm(wb_hi, 0x64646464u, 0x5140)), off));
+                const float2 fb3 = __half22float2(__hsub2(u2h(__byte_perm(wb_hi, 0x64646464u, 0x5342)), off));
+                const float dpb = fmaf(fb0.x, p0.x, fmaf(fb0.y, p0.y, fmaf(fb1.x, p1.x, fb1.y * p1.y)))
+                                + fmaf(fb2.x, p2.x, fmaf(fb2.y, p2.y, fmaf(fb3.x, p3.x, fb3.y * p3.y)));
+                if (p < 2) { da0 += dpa; db0 += dpb; } else { da1 += dpa; db1 += dpb; }
+            }
+            acc_a[c] = fmaf(sa0, da0, fmaf(sa1, da1, acc_a[c]));
+            acc_b[c] = fmaf(sb0, db0, fmaf(sb1, db1, acc_b[c]));
+        }
+    }
+    if constexpr (LPR <= 32) {
+        for (int c = 0; c < nc; ++c) {
+            float va = acc_a[c], vb = acc_b[c];
+            for (int d = LPR >> 1; d; d >>= 1) { va += __shfl_xor_sync(0xffffffffu, va, d); vb += __shfl_xor_sync(0xffffffffu, vb, d); }
+            if (lid == 0) {
+                const float v = (va / (1.f + expf(-va))) * vb;
+                const int64_t idx = int64_t(c) * wa.ld + row;
+                out[idx] = v;
+                if (out_h) out_h[idx] = __float2half_rn(v);
+            }
+        }
+    } else {
+        const int half = lid >> 5, lane = lid & 31;
+        for (int c = 0; c < nc; ++c) {
+            float va = acc_a[c], vb = acc_b[c];
+            for (int d = 16; d; d >>= 1) { va += __shfl_xor_sync(0xffffffffu, va, d); vb += __shfl_xor_sync(0xffffffffu, vb, d); }
+            if (lane == 0) { sma[row_in_cta][half][c] = va; smb[row_in_cta][half][c] = vb; }
+        }
+        __syncthreads();
+        if (lid < nc) {
+            const float va = sma[row_in_cta][0][lid] + sma[row_in_cta][1][lid];
+            const float vb = smb[row_in_cta][0][lid] + smb[row_in_cta][1][lid];
+            const float v = (va / (1.f + expf(-va))) * vb;
+            const int64_t idx = int64_t(lid) * wa.ld + row;
+            out[idx] = v;
+            if (out_h) out_h[idx] = __float2half_rn(v);
+        }
+    }
+#endif
+}
+
+template <int MAX_NC, int LPR, int RPC>
+__global__ void __launch_bounds__(LPR * RPC) k6_pair_k(
+    Args wa, Args wb, const __half * __restrict__ x, float * __restrict__ ya, float * __restrict__ yb, int nc) {
+#if TQLLM_VOLTA_BODY
+    __shared__ float sm[LPR == 64 ? RPC : 1][2][MAX_NC];
+    const int tid = int(threadIdx.x), row_in_cta = tid / LPR, lid = tid & (LPR - 1);
+    const int row_idx = int(blockIdx.x) * RPC + row_in_cta;
+    const bool is_b = row_idx >= wa.rows;
+    const int row = is_b ? (row_idx - wa.rows) : row_idx;
+    if (is_b && row >= wb.rows) return;
+    const Args & a = is_b ? wb : wa;
+    float * y = is_b ? yb : ya;
+    const int nb = a.k / 32;
+    const __half2 off = __float2half2_rn(1056.f);
+    float acc[MAX_NC] = {};
+    auto spread2 = [](uint32_t v) { return ((v & 3u) | ((v & 0xCu) << 6) | ((v & 0x30u) << 12) | ((v & 0xC0u) << 18)) << 4; };
+    for (int sb = lid; sb < nb; sb += LPR) {
+        const auto * qp = reinterpret_cast<const uint2 *>(a.w + (int64_t(row) * nb + sb) * 24);
+        const uint2 q0 = __ldg(qp), q1 = __ldg(qp + 1), q2 = __ldg(qp + 2);
+        const uint8_t * rc = static_cast<const uint8_t *>(a.aux) + (int64_t(row) * (a.k / 256) + (sb >> 3)) * 20;
+        const uint32_t sc = __ldg(reinterpret_cast<const uint16_t *>(rc + (sb & 7) * 2));
+        const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(__ldg(reinterpret_cast<const uint16_t *>(rc + 16)))));
+        const float s0 = d * float(int8_t(sc & 0xFF)), s1 = d * float(int8_t(sc >> 8));
+        const uint32_t qw[4] = {q0.x, q0.y, q1.x, q1.y};
+        for (int c = 0; c < nc; ++c) {
+            const uint4 * xq = reinterpret_cast<const uint4 *>(x + int64_t(c) * a.k + int64_t(sb) * 32);
+            float d0 = 0.f, d1 = 0.f;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const uint4 xv = __ldg(xq + p);
+                const __half2 * xh = reinterpret_cast<const __half2 *>(&xv);
+                const uint32_t hw = (p < 2 ? q2.x : q2.y) >> (16 * (p & 1));
+                const uint32_t w_lo = (qw[p] & 0x0F0F0F0Fu) | spread2(hw & 0xFFu);
+                const uint32_t w_hi = ((qw[p] >> 4) & 0x0F0F0F0Fu) | spread2((hw >> 8) & 0xFFu);
+                const float2 p0 = __half22float2(xh[0]), p1 = __half22float2(xh[1]), p2 = __half22float2(xh[2]), p3 = __half22float2(xh[3]);
+                const float2 f0 = __half22float2(__hsub2(u2h(__byte_perm(w_lo, 0x64646464u, 0x5140)), off));
+                const float2 f1 = __half22float2(__hsub2(u2h(__byte_perm(w_lo, 0x64646464u, 0x5342)), off));
+                const float2 f2 = __half22float2(__hsub2(u2h(__byte_perm(w_hi, 0x64646464u, 0x5140)), off));
+                const float2 f3 = __half22float2(__hsub2(u2h(__byte_perm(w_hi, 0x64646464u, 0x5342)), off));
+                const float dp = fmaf(f0.x, p0.x, fmaf(f0.y, p0.y, fmaf(f1.x, p1.x, f1.y * p1.y)))
+                               + fmaf(f2.x, p2.x, fmaf(f2.y, p2.y, fmaf(f3.x, p3.x, f3.y * p3.y)));
+                if (p < 2) d0 += dp; else d1 += dp;
+            }
+            acc[c] = fmaf(s0, d0, fmaf(s1, d1, acc[c]));
+        }
+    }
+    if constexpr (LPR <= 32) {
+        for (int c = 0; c < nc; ++c) {
+            float v = acc[c];
+            for (int d = LPR >> 1; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+            if (lid == 0) y[int64_t(c) * a.ld + row] = v;
+        }
+    } else {
+        const int half = lid >> 5, lane = lid & 31;
+        for (int c = 0; c < nc; ++c) {
+            float v = acc[c];
+            for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+            if (lane == 0) sm[row_in_cta][half][c] = v;
+        }
+        __syncthreads();
+        if (lid < nc) y[int64_t(lid) * a.ld + row] = sm[row_in_cta][0][lid] + sm[row_in_cta][1][lid];
+    }
+#endif
+}
 }  // namespace tqllm_cuda::volta

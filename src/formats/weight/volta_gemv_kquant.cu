@@ -52,4 +52,38 @@ void kq_gemv(int fmt, const uint8_t * w, const void * aux, const __half * x, __n
     kq_dispatch(fmt, w, aux, x, y, rows, k, ncols, s, ldy, rid);
 }
 
+bool kq_k6_swiglu(const uint8_t * wa, const void * axa, const uint8_t * wb, const void * axb, const __half * x,
+                  float * out, __half * out_h, int rows, int k, int ncols, cudaStream_t s) {
+    if (!wa || !axa || !wb || !axb || !x || !out || rows <= 0 || k <= 0 || k % 256 || ncols <= 0 || ncols > 8) return false;
+    const Args aa{wa, axa, rows, k, rows, nullptr}, ab{wb, axb, rows, k, rows, nullptr};
+    const dim3 grid(unsigned((rows + 1) / 2));
+    if (rows < 1024 && k >= 2048) {
+        if (ncols == 1) k6_swiglu_k<1, 64, 2><<<grid, 128, 0, s>>>(aa, ab, x, out, out_h, 1);
+        else if (ncols <= 4) k6_swiglu_k<4, 64, 2><<<grid, 128, 0, s>>>(aa, ab, x, out, out_h, ncols);
+        else k6_swiglu_k<8, 64, 2><<<grid, 128, 0, s>>>(aa, ab, x, out, out_h, ncols);
+    } else {
+        if (ncols == 1) k6_swiglu_k<1, 32, 2><<<grid, 64, 0, s>>>(aa, ab, x, out, out_h, 1);
+        else if (ncols <= 4) k6_swiglu_k<4, 32, 2><<<grid, 64, 0, s>>>(aa, ab, x, out, out_h, ncols);
+        else k6_swiglu_k<8, 32, 2><<<grid, 64, 0, s>>>(aa, ab, x, out, out_h, ncols);
+    }
+    return true;
+}
+bool kq_k6_pair(const uint8_t * wa, const void * axa, const uint8_t * wb, const void * axb, const __half * x,
+                float * ya, float * yb, int rows_a, int rows_b, int k, int ncols, cudaStream_t s) {
+    if (!wa || !axa || !wb || !axb || !x || !ya || !yb || rows_a <= 0 || rows_b <= 0 || k <= 0 || k % 256 || ncols <= 0 || ncols > 8)
+        return false;
+    const Args aa{wa, axa, rows_a, k, rows_a, nullptr}, ab{wb, axb, rows_b, k, rows_b, nullptr};
+    const int tot = rows_a + rows_b;
+    const dim3 grid(unsigned((tot + 1) / 2));
+    if (tot <= 1024 && k >= 2048) {
+        if (ncols == 1) k6_pair_k<1, 64, 2><<<grid, 128, 0, s>>>(aa, ab, x, ya, yb, 1);
+        else if (ncols <= 4) k6_pair_k<4, 64, 2><<<grid, 128, 0, s>>>(aa, ab, x, ya, yb, ncols);
+        else k6_pair_k<8, 64, 2><<<grid, 128, 0, s>>>(aa, ab, x, ya, yb, ncols);
+    } else {
+        if (ncols == 1) k6_pair_k<1, 32, 2><<<grid, 64, 0, s>>>(aa, ab, x, ya, yb, 1);
+        else if (ncols <= 4) k6_pair_k<4, 32, 2><<<grid, 64, 0, s>>>(aa, ab, x, ya, yb, ncols);
+        else k6_pair_k<8, 32, 2><<<grid, 64, 0, s>>>(aa, ab, x, ya, yb, ncols);
+    }
+    return true;
+}
 }  // namespace tqllm_cuda::volta
