@@ -291,10 +291,17 @@ void FlashNextEngine::attach_images(DecodeModel & m, SlotState::PendingImages & 
     std::fprintf(stderr, "tqllm: image prompt: %zu image(s), %zu of %d prompt tokens, RoPE positions end at %d\n", images.spans.size(), rows, P, end);
 }
 
-bool FlashNextEngine::abort_prefill() {
+bool FlashNextEngine::abort_prefill(tqllm::TpComm * agreed_split) {
     const auto lk = ep_lock();
     try {
-        (void) cudaDeviceSynchronize(); (void) cudaGetLastError();
+        if (agreed_split) {
+            if (const auto error = tqllm::clear_stale_cuda_error(); error != cudaSuccess) {
+                agreed_split->shutdown();
+                throw std::runtime_error(std::string("CUDA context lost (") + cudaGetErrorString(error) + "); restart tqserve");
+            }
+        } else {
+            (void) cudaDeviceSynchronize(); (void) cudaGetLastError();
+        }
         if (auto & m = S().model_) {
             // a host prep started for a chunk that never ran: its PLE history append comes off again (and the next read does
             // not take it for its own first chunk)
@@ -324,7 +331,7 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
     catch (...) {
         // Outside an agreed failure the peer may already be waiting on another operation.
         if (two_rank_single_slot && !agreed_failure) two_rank_single_slot->shutdown();
-        const bool cleaned = refused_ || abort_prefill();
+        const bool cleaned = refused_ || abort_prefill(agreed_failure ? two_rank_single_slot : nullptr);
         if (two_rank_single_slot && agreed_failure) {
             if (cleaned) spec_abort(cur_);
             else two_rank_single_slot->shutdown();
