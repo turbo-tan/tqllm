@@ -14,11 +14,11 @@ with an OpenAI-compatible HTTP server.
 
 [Quick start](docs/guides/quickstart.md) | [Documentation](docs/README.md) | [Benchmarks](docs/BENCHMARKS.md) | [Credits](docs/CREDITS.md)
 
-**New in [2.1.1](https://github.com/turbo-tan/tqllm/releases/tag/v2.1.1)** ([all changes](CHANGELOG.md)):
+**New in [2.1.2](https://github.com/turbo-tan/tqllm/releases/tag/v2.1.2)** ([all changes](CHANGELOG.md)):
 
-![tqLLM 2.1.1](https://tqllm.com/assets/tqllm-2.1.1.png)
+![tqLLM 2.1.2](https://tqllm.com/assets/tqllm-2.1.2.png)
 
-- **2.1.1:** 2.1.0 plus a decode fix (RTX 5060 Ti decode +5 % over 2.0.0; 2.1.0 was not published).
+- **2.1.2:** the first 2.1 release (2.1.0 / 2.1.1 were not published): decode fixes on top of 2.1.0, RTX 5060 Ti decode +5 % over 2.0.0, MTP and DFlash2 stable across requests.
 - **2.1.0:** Qwen4-35B-A3B DFlash2 on Mac (M5 Pro: 4K prompts decode 108 tok/s, 2.0.0 84) and tree verification on CUDA; Unsloth UD files fixed on V100 (they gave
   wrong text in 2.0.0), UD-Q8_K_XL with MTP; faster on 16 GB RTX 5060 Ti (#143); a coherence gate on every supported
   (file, GPU) pair before each release.
