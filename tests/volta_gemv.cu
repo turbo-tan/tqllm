@@ -302,6 +302,14 @@ int main(int argc, char ** argv) {
     test_format(14, "Q6_K", 2600, 512, true);
     test_format(8, "Q8_0", 300, 2048, true);
     test_format(8, "Q8_0", 300, 2080, true);  // k not a multiple of 16 x 32: quad pairs with fewer blocks
+    // the Qwen4-35B-A3B Unsloth UD shapes (hyper-connection down / inject row views, shared experts, merged GDN gates)
+    test_format(8, "Q8_0", 4, 8192, true);     // hc_*_inject: 4 rows of the merged down_inject
+    test_format(8, "Q8_0", 256, 8192, true);   // hc_*_down
+    test_format(8, "Q8_0", 64, 2048, true);    // ssm_beta_alpha
+    test_format(8, "Q8_0", 512, 2048, true);   // ffn_gate / up_shexp
+    test_format(8, "Q8_0", 2048, 512, true);   // ffn_down_shexp
+    test_format(14, "Q6_K", 8192, 256, true);  // hc_*_up
+    test_format(13, "Q5_K", 12288, 2048, true); // attn_qkv_gate
     test_format(300, "TQ4", 300, 2048, false);
     test_format(300, "TQ4", 2600, 512, false);
     test_format(301, "TQ3", 300, 2048, false);
