@@ -360,7 +360,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     const auto & cur_imgs = images.spans;
     auto * image_split = cur_imgs.empty() ? nullptr : f_.cp->run.split.get();
     auto * split = f_.cp->run.split.get();
-    auto * split_prefix = split && split->world() == 2 && slots_.size() == 1 ? split : nullptr;
+    auto * two_rank_single_slot = split && split->world() == 2 && slots_.size() == 1 ? split : nullptr;
     auto prepare = [&](tqllm::TpComm * peers, const auto & phase) {
         if (!peers) { phase(); return; }
         std::exception_ptr error;
@@ -373,7 +373,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // a chat prompt (turn chunks) resumes only at a kept message start, never from the last reply's own state (live_)
     const bool chat = turns() && turn_prompt(prompt, f_.cp->run.im_start);
     int P0 = 0;  // prompt positions [0, P0) come from this slot's last request
-    prepare(split_prefix, [&] {
+    prepare(two_rank_single_slot, [&] {
         require(!prompt.empty() && prompt.size() + count + 16 <= slot_context(), "prompt plus max_tokens exceeds the slot context");
         if (sharing()) park_swap(prompt, cur_imgs, count);
         P0 = !caching() ? 0 : chat ? (S().model_ ? reusable_prefix(S().seq_, S().imgs_, S().snap_, prompt, cur_imgs) : 0) : reuse(S(), prompt, cur_imgs);
@@ -383,10 +383,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().grid_seq_, S().grid_imgs_, S().grid_snap_, prompt, cur_imgs))) { S().swap_grid(); S().drop_grid(); }
         if (!S().stash_) S().drop_alt();
     });
-    if (split_prefix) {
+    if (two_rank_single_slot) {
         const SplitKeptPrefix mine{P0, !chat && P0 && P0 == S().live_, P0 ? S().snap_rows_ : 0, caching() ? (chat ? 2 : 1) : 0};
         SplitKeptPrefix ranks[2];
-        split_prefix->ctl_all_gather(&mine, ranks, sizeof mine);
+        two_rank_single_slot->ctl_all_gather(&mine, ranks, sizeof mine);
         if (ranks[0].cache_mode != ranks[1].cache_mode) {
             agreed_failure = true;
             throw std::runtime_error("--split layer: ranks disagree on prompt cache configuration");
@@ -401,18 +401,18 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // a kept sequence has the capacity of the request that built it (cached_sequence_rows / multi_sequence_rows): a request
     // it does not hold grows it (kept_sequence_rows); only when the memory cannot hold that is the prompt read afresh
     const bool grow_prefix = P0 && !kept_sequence_fits(prompt.size(), count, size_t(S().model_->kv_capacity));
-    if (P0 && (split_prefix || grow_prefix)) {
+    if (P0 && (two_rank_single_slot || grow_prefix)) {
         int ok = 1;
-        prepare(split_prefix, [&] {
+        prepare(two_rank_single_slot, [&] {
             if (!grow_prefix) return;
             const size_t rows = kept_sequence_rows(prompt.size(), count, size_t(S().model_->kv_capacity), size_t(slot_context()));
             // one sequence and a long new part: its plan borrows banks, so the growth takes whole banks lent to it
             const bool lend = split && f_.cp->run.head_only && prompt.size() >= size_t(P0) + 4096;
             ok = rows && grow_kept(*S().model_, rows, lend);
         });
-        if (split_prefix) {
+        if (two_rank_single_slot) {
             int ranks[2] = {};
-            split_prefix->ctl_all_gather(&ok, ranks, sizeof ok);
+            two_rank_single_slot->ctl_all_gather(&ok, ranks, sizeof ok);
             ok = ranks[0] && ranks[1];
         } else if (split) DecodeModel::split_min(*split, &ok);
         if (!ok) { std::fprintf(stderr, "tqllm: prompt cache: the kept K/V cannot grow to this request: the prompt is read afresh\n"); P0 = 0; }
@@ -599,6 +599,28 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     std::unique_ptr<Device<float>> last_row;  // heads parked: the last chunk's head row, picked once they are back
     const bool need_mtp = f_.drafts > 0 || bool(f_.drafter);
     bool no_borrow = false;
+    auto finalize_schedule = [&](bool planned) {
+        // Both ranks exchange their proposals, including a rank that skipped planning. Text and image turns share
+        // cached state, so they also use the same rule for choosing the explicit turn grid.
+        if (two_rank_single_slot) {
+            const SplitPrefillSchedule mine{chunk, block, grid, int(planned), int(checkpoint.run.tune.chunk_set)};
+            SplitPrefillSchedule ranks[2] = {};
+            two_rank_single_slot->ctl_all_gather(&mine, ranks, sizeof mine);
+            try {
+                const auto shape = agree_split_prefill_schedule(ranks[0], ranks[1], turn);
+                chunk = shape.chunk; block = shape.block; grid = shape.grid;
+            } catch (...) {
+                agreed_failure = true;
+                throw;
+            }
+        } else if (split && planned) {
+            int shape[] = {chunk, block, grid};
+            DecodeModel::split_agree(*split, shape, 3);
+            chunk = shape[0]; block = shape[1]; grid = shape[2];
+            if (!valid_split_prefill_schedule(chunk, block, grid, turn))
+                throw std::runtime_error("--split layer: invalid prefill schedule");
+        }
+    };
     if ((turn ? turn_lm : T >= 256) && chunk >= 256) {
         const auto & c = checkpoint.config;
         tqllm::PrefillShape sh; sh.hidden = c.hidden; sh.hc = c.hc; sh.expert_ff = c.expert_ff; sh.topk = c.topk; sh.experts = c.experts; sh.layers = c.layers;
@@ -722,21 +744,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             // --split layer, one sequence: the split pipeline's own constant grid (kSplitTurnGrid)
             if (f_.cp->run.split && f_.cp->run.head_only && !f_.cp->run.tune.chunk_set) grid = kSplitTurnGrid;  // the same on every rank
         }
-        // Text and image turns share cached state, so they must negotiate the same explicit turn grid.
-        if (split_prefix && turn && checkpoint.run.tune.chunk_set) {
-            const int shape[] = {chunk, block, grid};
-            int ranks[2][3] = {};
-            split_prefix->ctl_all_gather(shape, ranks, sizeof shape);
-            chunk = std::min(ranks[0][0], ranks[1][0]);
-            block = std::min(ranks[0][1], ranks[1][1]);
-            grid = std::min(ranks[0][2], ranks[1][2]);
-        } else if (split) {
-            int shape[] = {chunk, block, grid};
-            DecodeModel::split_agree(*split, shape, 3);
-            chunk = shape[0]; block = shape[1]; grid = shape[2];
-        }
-        if (split && !valid_split_prefill_schedule(chunk, block, grid, turn))
-            throw std::runtime_error("--split layer: invalid prefill schedule");
+        finalize_schedule(true);
         if (turn) {
             // the plan's chunk below the grid only matters for a message longer than that chunk
             bool cut = false;
@@ -857,7 +865,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
               m->prep_next_ = std::async(std::launch::async, [m, first] { return m->prepare_host(first); }); }
             S().model_->pf_borrowed.assign(size_t(c.layers), 0);
         }
-    }
+    } else finalize_schedule(false);
     const bool host_res = T > chunk && (need_mtp || !no_borrow);
     using pclk = std::chrono::steady_clock; double trunk_ms = 0, mtp_ms = 0; f_.cp->rt.qsa_ms = 0; const auto p0 = pclk::now();
     auto lap = [&](double & acc, pclk::time_point & t) { if (!kPrefillLog) return; ck(cudaDeviceSynchronize()); const auto u = pclk::now();

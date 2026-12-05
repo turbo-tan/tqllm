@@ -68,6 +68,19 @@ int main() {
     check(!valid_split_prefill_schedule(256, 512, 0, true), "a turn schedule requires a positive grid");
     check(valid_split_prefill_schedule(256, 512, 0, false), "a non-turn schedule has no grid");
 
+    // A resumed turn can append many short messages without ever running the layer-major planner.
+    using namespace tqllm::flashnext;
+    constexpr int prefix = 2048, appended = 20000;
+    std::vector<int> starts;
+    for (int p = prefix; p < prefix + appended; p += 160) starts.push_back(p);
+    check(!turn_has_long(starts, prefix, prefix + appended), "the long follow-up contains only short messages");
+    const SplitPrefillSchedule small_card{small_card_chunk(appended, 32768), 0, 0, 0, 0};
+    const SplitPrefillSchedule regular_card{16384, 0, 0, 0, 0};
+    check(appended <= small_card.chunk && appended > regular_card.chunk, "local chunk choices would disagree on pipelining");
+    const auto schedule = agree_split_prefill_schedule(small_card, regular_card, true);
+    check(schedule.chunk == regular_card.chunk && split_first_token_late(true, appended > schedule.chunk),
+          "unplanned split turns agree on the chunk and pipeline despite different card sizes");
+
     // Verify clip_image_spans excludes images starting at or spanning past snapshot boundary.
     const auto clipped = tqllm::clip_image_spans(img_a_two, 400);
     check(clipped.size() == 1 && clipped[0].at == 100, "clip keeps only images inside [0, snap)");
