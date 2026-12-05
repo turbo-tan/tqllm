@@ -333,6 +333,13 @@ struct Iq4n final : WeightFormat {
     int max_exact_cols() const override { return 64; }
     int u4h_id() const override { return 13; }
     bool has_expert_matvec() const override { return true; }
+    bool has_expert_matvec_dedup2_swiglu() const override { return tqllm::has_mma_m16n8(); }
+    void expert_matvec_dedup2_swiglu(const Mat & g, const Mat & u, const __half * x, __half * ax, int rows,
+                                     const int * dmap, int groups, cudaStream_t stream) const override {
+        if (g.cols != u.cols) throw std::runtime_error("IQ4N: paired dedup experts need equal columns");
+        tqllm_cuda::k_expert_matvec_dedup2_swiglu(13, static_cast<const uint8_t *>(g.p), g.aux,
+                                                  static_cast<const uint8_t *>(u.p), u.aux, x, ax, rows, g.cols, dmap, groups, stream);
+    }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                        const int * ids, int n, int topk, bool per_expert_input, cudaStream_t stream) const override {
         tqllm_cuda::k_expert_matvec(13, static_cast<const uint8_t *>(m.p), m.aux, x, y,
@@ -983,6 +990,7 @@ struct DenseTiled final : WeightFormat {
     DenseTiled(int i, const char * n, const WeightFormat * b) : id(i), nm(n), base(b) {}
     const char * name() const override { return nm; }
     Basis basis() const override { return Basis::Plain; }
+    int pair_matvec_id(bool & tiled) const override { tiled = true; return id; }
     int max_matvec_cols() const override { return base->max_matvec_cols(); }
     int max_exact_cols() const override { return base->max_exact_cols(); }
     int max_batch_cols() const override { return base->max_batch_cols(); }
@@ -1123,6 +1131,7 @@ struct UdqLoader final : WeightFormat {
         : fmt(f), nm(n), id(i), gguf_type(t), block_bytes(bb), bpb(b), rb(r) {}
     const char * name() const override { return nm; }
     Basis basis() const override { return Basis::Plain; }
+    int pair_matvec_id(bool & tiled) const override { tiled = true; return id; }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 256) throw std::runtime_error(std::string(nm) + " needs a multiple of 256 columns");
         const int64_t nb = int64_t(rows) * cols / 256;

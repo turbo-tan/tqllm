@@ -13,18 +13,19 @@ struct GdnPre { const float * qkv, * z, * a, * b; float * conv = nullptr; int of
                 std::vector<tqllm_cuda::ScatterItem> * copies = nullptr; };
 inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p, float * result, int n,
                            int layer, const Fixtures * fixtures, RecurrentState * carry, const GdnPre * pre = nullptr, float * raw_out = nullptr,
-                           const __half * input_h = nullptr, const __nv_bfloat16 * input_b = nullptr);
+                           const __half * input_h = nullptr, const __nv_bfloat16 * input_b = nullptr,
+                           const int * d_par = nullptr, const int * d_dep = nullptr);
 // the GDN alpha and beta projections of a decode block (BF16 weights) in one segmented launch: the same bits as two project()
 // calls (tests/glue_fuse.cu); other cases: the two calls
 inline void project_alpha_beta(const Checkpoint & checkpoint, const std::string & prefix, const float * x, float * alpha, float * beta,
                                int cols, int vh, int n) {
     const std::string an = prefix + "ssm_alpha.weight", bn = prefix + "ssm_beta.weight";
     const bool block_rows = vh <= 16 || (vh <= 1024 && cols >= 1024);  // fn_gemv_bf16_tokens' block-per-row path
-    if (n <= 8 && block_rows && cols % 8 == 0 && checkpoint.bf16_gemv(an) && checkpoint.bf16_gemv(bn)) {
+    if (n <= 8 && block_rows && cols % 8 == 0 && checkpoint.bf16_gemv_here(an) && checkpoint.bf16_gemv_here(bn)) {
         tqllm_cuda::GemvSegs g; g.n = 2;
         g.w[0] = checkpoint.bf16_device(an); g.y[0] = alpha; g.ld[0] = vh; g.start[0] = 0; g.start[1] = vh;
         g.w[1] = checkpoint.bf16_device(bn); g.y[1] = beta; g.ld[1] = vh; g.start[2] = 2 * vh;
-        tqllm_cuda::fn_gemv_bf16_segments(g, x, cols, n, nullptr);
+        tqllm_cuda::fn_gemv_bf16_segments(g, x, cols, n, checkpoint.stream_);
         return;
     }
     if (checkpoint.project_i8h_pair(an, bn, x, alpha, beta, cols, vh, n)) return;
@@ -43,7 +44,9 @@ inline std::vector<float> recurrent_forward(const Checkpoint & checkpoint, const
 }
 inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p, float * result, int n,
                            int layer, const Fixtures * fixtures, RecurrentState * carry, const GdnPre * pre, float * raw_out,
-                           const __half * input_h, const __nv_bfloat16 * input_b) {
+                           const __half * input_h, const __nv_bfloat16 * input_b,
+                           const int * d_par, const int * d_dep) {
+    (void) d_dep;
     const auto & c = checkpoint.config;
     const std::string suffix = "-" + std::to_string(layer), prefix = "blk." + std::to_string(layer) + ".";
     const int kh = checkpoint.key_heads, vh = checkpoint.value_heads, dim = checkpoint.state_dim;
@@ -61,6 +64,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
         auto grow = [](std::unique_ptr<Device<float>> & d, size_t count) { if (!d || d->count < count) d = std::make_unique<Device<float>>(count); };
         grow(carry->qkv_saved, size_t(n) * channels); grow(carry->conv_saved, size_t(n) * channels);
         grow(carry->a_saved, size_t(n) * vh); grow(carry->b_saved, size_t(n) * vh);
+        if (d_par) { grow(carry->qk_ws, size_t(n) * 2 * kh * dim); grow(carry->gates_ws, size_t(n) * 2 * vh); }
     }
     const bool half_io = !pre && !direct && !save_spec && !raw_out && n > 64 && !fixtures && !tqllm::debug_cstr("dump_gdn") &&
                          checkpoint.takes_half_input(prefix + "attn_qkv.weight") && checkpoint.takes_half_input(prefix + "attn_gate.weight") &&
@@ -99,14 +103,14 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
             if (branch) {
                 const Checkpoint::OnStream on(checkpoint, branch->fork());
                 checkpoint.project(prefix + "attn_gate.weight", input.p, z.p, c.hidden, vh * dim, n);
-                checkpoint.project(prefix + "ssm_alpha.weight", input.p, a.p, c.hidden, vh, n);
-                checkpoint.project(prefix + "ssm_beta.weight", input.p, b.p, c.hidden, vh, n);
+                project_alpha_beta(checkpoint, prefix, input.p, a.p, b.p, c.hidden, vh, n);
             }
             if (half_io) {
                 checkpoint.project(prefix + "attn_qkv.weight", input.p, nullptr, c.hidden, channels, n, qkvh->p);
                 checkpoint.project(prefix + "attn_gate.weight", input.p, nullptr, c.hidden, vh * dim, n, zh->p);
             } else {
-                if (branch || !checkpoint.project_k6h_pair(prefix + "attn_qkv.weight", prefix + "attn_gate.weight", input.p, qkv.p, z.p, c.hidden, channels, vh * dim, n)) {
+                if (branch || (!checkpoint.project_k6h_pair(prefix + "attn_qkv.weight", prefix + "attn_gate.weight", input.p, qkv.p, z.p, c.hidden, channels, vh * dim, n) &&
+                               !checkpoint.project_u4h_pair(prefix + "attn_qkv.weight", prefix + "attn_gate.weight", input.p, qkv.p, z.p, c.hidden, channels, vh * dim, n))) {
                     checkpoint.project(prefix + "attn_qkv.weight", input.p, qkv.p, c.hidden, channels, n);
                     if (!branch) checkpoint.project(prefix + "attn_gate.weight", input.p, z.p, c.hidden, vh * dim, n);
                 }
@@ -146,8 +150,13 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
     // The conv history and recurrent state go to a second buffer and the pointers swap (no D2D copy).
     if (carry && !carry->history2) { PersistentAlloc keep; carry->history2 = std::make_unique<Device<float>>(carry->history->count); }
     float * hist_out = carry ? carry->history2->p : next_history.p;
-    if (half_io) tqllm_cuda::ple_conv(qkvh->p, carry ? carry->history->p : history.p, conv_weights, convolved.p, hist_out, channels, n, taps, 1, nullptr);
-    else tqllm_cuda::ple_conv(qkv.p, carry ? carry->history->p : history.p, conv_weights, convolved.p, hist_out, channels, n, taps, 1, nullptr);
+    if (d_par) {
+        if (half_io) tqllm_cuda::ple_conv_tree(qkvh->p, carry ? carry->history->p : history.p, conv_weights, d_par, convolved.p, channels, n, taps, 1, nullptr);
+        else tqllm_cuda::ple_conv_tree(qkv.p, carry ? carry->history->p : history.p, conv_weights, d_par, convolved.p, channels, n, taps, 1, nullptr);
+    } else {
+        if (half_io) tqllm_cuda::ple_conv(qkvh->p, carry ? carry->history->p : history.p, conv_weights, convolved.p, hist_out, channels, n, taps, 1, nullptr);
+        else tqllm_cuda::ple_conv(qkv.p, carry ? carry->history->p : history.p, conv_weights, convolved.p, hist_out, channels, n, taps, 1, nullptr);
+    }
     if (carry) std::swap(carry->history, carry->history2);
     if (fixtures && fixtures->has("conv_output_silu" + suffix))
         compare("gdn_convolution" + suffix, convolved.get(), fixtures->values("conv_output_silu" + suffix), .02);
@@ -181,6 +190,9 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
         auto & d = *pre->defer;
         require(d.count < tqllm_cuda::GdnSeqs::kMax, "GDN: too many sequences in one batch");
         d.off[d.count] = pre->off; d.n[d.count] = n; d.state[d.count] = state_in; d.next[d.count] = state_out; ++d.count;
+    } else if (d_par && carry) {
+        tqllm_cuda::fn_gdn_tree(convolved.p, a.p, b.p, neg_a, bias, state_in, out.p, d_par,
+                                carry->qk_ws->p, carry->gates_ws->p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr);
     } else
         tqllm_cuda::fn_gdn(convolved.p, a.p, b.p, neg_a, bias, state_in, state_out, out.p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr);
     if (carry) std::swap(carry->state, carry->state2);
@@ -246,7 +258,8 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                            int layer, const Fixtures * fixtures, AttentionState * carry, const AttnPre * pre = nullptr, float * raw_out = nullptr,
                            const __half * input_h = nullptr, const __nv_bfloat16 * input_b = nullptr,
                            const int * d_pos = nullptr, int d_pos_max = 0,
-                           tqllm_cuda::QsaBatchScratch * qsa_batch_in = nullptr);
+                           tqllm_cuda::QsaBatchScratch * qsa_batch_in = nullptr,
+                           const int * d_par = nullptr, const int * d_dep = nullptr);
 inline std::vector<float> attention_forward(const Checkpoint & checkpoint, const std::vector<float> & mixed,
                                         int layer, const Fixtures * fixtures = nullptr, AttentionState * carry = nullptr) {
     const int n = int(mixed.size() / checkpoint.config.hidden);
@@ -257,7 +270,8 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                            int layer, const Fixtures * fixtures, AttentionState * carry, const AttnPre * pre, float * raw_out,
                            const __half * input_h, const __nv_bfloat16 * input_b,
                            const int * d_pos, int d_pos_max,
-                           tqllm_cuda::QsaBatchScratch * qsa_batch_in) {
+                           tqllm_cuda::QsaBatchScratch * qsa_batch_in,
+                           const int * d_par, const int * d_dep) {
     const auto & c = checkpoint.config;
     const std::string suffix = "-" + std::to_string(layer), prefix = "blk." + std::to_string(layer) + ".";
     const int heads = checkpoint.attention_heads, kvheads = checkpoint.attention_kvheads, dim = checkpoint.attention_dim;
@@ -277,7 +291,8 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
         const Checkpoint::SharedInput shared_in(checkpoint, input.p, size_t(n) * c.hidden, const_cast<__half *>(input_h));
         auto proj_kv = [&] {
             if (!checkpoint.project_i8h_pair(prefix + "attn_k.weight", prefix + "attn_v.weight", input.p, k.p, v.p, c.hidden, kvheads * dim, n) &&
-                !checkpoint.project_k6h_pair(prefix + "attn_k.weight", prefix + "attn_v.weight", input.p, k.p, v.p, c.hidden, kvheads * dim, kvheads * dim, n)) {
+                !checkpoint.project_k6h_pair(prefix + "attn_k.weight", prefix + "attn_v.weight", input.p, k.p, v.p, c.hidden, kvheads * dim, kvheads * dim, n) &&
+                !checkpoint.project_u4h_pair(prefix + "attn_k.weight", prefix + "attn_v.weight", input.p, k.p, v.p, c.hidden, kvheads * dim, kvheads * dim, n)) {
                 checkpoint.project(prefix + "attn_k.weight", input.p, k.p, c.hidden, kvheads * dim, n);
                 checkpoint.project(prefix + "attn_v.weight", input.p, v.p, c.hidden, kvheads * dim, n);
             }
@@ -305,7 +320,12 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     // decode blocks: q / k norm + RoPE, k and v into the cache rows in one launch (fn_attention_prep, the same bits)
     const bool prep = carry && !fixtures && n < 64 && !carry->k->any_host() && !carry->v->any_host() &&
                       (!branch || (branch->join(), true)) &&
-                      (d_pos
+                      (d_par
+                           ? tqllm_cuda::fn_attention_prep_tree(qg.p, k.p, v.p, checkpoint.dense_device(prefix + "attn_q_norm.weight"),
+                                                                checkpoint.dense_device(prefix + "attn_k_norm.weight"), q.p, carry->k->p,
+                                                                carry->v->p, heads, kvheads, dim, n, d_pos, d_dep, d_pos_max, checkpoint.rotary,
+                                                                checkpoint.theta, float(checkpoint.epsilon), nullptr)
+                           : d_pos
                            ? tqllm_cuda::fn_attention_prep_dpos(qg.p, k.p, v.p, checkpoint.dense_device(prefix + "attn_q_norm.weight"),
                                                                 checkpoint.dense_device(prefix + "attn_k_norm.weight"), q.p, carry->k->p,
                                                                 carry->v->p, heads, kvheads, dim, n, d_pos, d_pos_max, checkpoint.rotary,
@@ -352,10 +372,17 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                 PersistentAlloc keep; carry->qsa = std::make_unique<tqllm_cuda::QsaIndexer>(cap, ratio, top_k, iheads, idim,
                                    std::min(checkpoint.rotary, idim), checkpoint.theta, float(checkpoint.epsilon)); }
             if (carry->qsa->size() > pos) carry->qsa->truncate(pos);  // speculative rollback
-            Device<float> ik(size_t(n) * idim);
-            checkpoint.project(prefix + "indexer.k_proj.weight", input.p, ik.p, c.hidden, idim, n);
-            if (d_pos) carry->qsa->append_dpos(ik.p, n, checkpoint.dense_device(prefix + "indexer.k_norm.weight"), d_pos, d_pos_max, nullptr);
-            else carry->qsa->append(ik.p, n, checkpoint.dense_device(prefix + "indexer.k_norm.weight"), nullptr);
+            if (d_par) {
+                if (!carry->ik_saved || carry->ik_saved->count < size_t(n) * idim) {
+                    PersistentAlloc keep; carry->ik_saved = std::make_unique<Device<float>>(size_t(n) * idim);
+                }
+                checkpoint.project(prefix + "indexer.k_proj.weight", input.p, carry->ik_saved->p, c.hidden, idim, n);
+            } else {
+                Device<float> ik(size_t(n) * idim);
+                checkpoint.project(prefix + "indexer.k_proj.weight", input.p, ik.p, c.hidden, idim, n);
+                if (d_pos) carry->qsa->append_dpos(ik.p, n, checkpoint.dense_device(prefix + "indexer.k_norm.weight"), d_pos, d_pos_max, nullptr);
+                else carry->qsa->append(ik.p, n, checkpoint.dense_device(prefix + "indexer.k_norm.weight"), nullptr);
+            }
         }
         if (has_indexer && pos + n > sparse_from) {
             ArenaMark scratch;
@@ -377,12 +404,17 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
             }
             for (int q0 = 0; q0 < n; q0 += qb) {
                 const int nb = std::min(qb, n - q0);
-                const auto sel = d_pos
+                require(!d_par || (q0 == 0 && nb == n), "QSA tree verify requires single batch");
+                const auto sel = d_par
+                    ? carry->qsa->select_batch_tree_dpos(iq.p, qnorm, carry->ik_saved->p, d_pos, d_dep, d_par,
+                                                         checkpoint.dense_device(prefix + "indexer.k_norm.weight"),
+                                                         d_pos_max, nb, *batch_ptr, nullptr)
+                    : d_pos
                     ? carry->qsa->select_batch_dpos(iq.p + size_t(q0) * iheads * idim, qnorm, d_pos, d_pos_max, nb, *batch_ptr, nullptr)
                     : carry->qsa->select_batch(iq.p + size_t(q0) * iheads * idim, qnorm, pos + q0, nb, *batch_ptr, nullptr);
                 const float * qp = q.p + size_t(q0) * heads * dim; float * op = out.p + size_t(q0) * heads * dim;
                 tqllm::KvSelected att{carry->k->p, carry->v->p, qp, op, sel.positions, sel.valid, sel.width, nb,
-                                      (d_pos ? d_pos_max : pos) + q0 + 1, heads, kvheads, dim};
+                                      (d_pos ? d_pos_max : pos) + (d_par ? n : (q0 + 1)), heads, kvheads, dim};
                 ArenaMark block_scratch;
                 std::unique_ptr<Device<float>> sc, inv;
                 const bool tc_qsa = tqllm_cuda::qsa_tc_ok(heads, kvheads, dim) && (!carry->k->vmm || !carry->k->any_host());
@@ -399,13 +431,16 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                     make_host_gather(checkpoint, layer); auto & gather = host_gather(layer);
                     const int written_from = epochs[size_t(layer)] == checkpoint.rt.kv_epoch ? pos : 0;  // a new request: the cache starts empty
                     epochs[size_t(layer)] = checkpoint.rt.kv_epoch;
-                    gather->run(sel.positions, sel.valid, nb, sel.width, pos + q0 + 1, carry->k->p, carry->v->p, nullptr,
+                    gather->run(sel.positions, sel.valid, nb, sel.width, pos + (d_par ? n : (q0 + 1)), carry->k->p, carry->v->p, nullptr,
                                 carry->k->host_rows(row), written_from);
                     att.keys = gather->keys(); att.values = gather->values(); att.positions = gather->positions();
                     att.first_cells = nb * sel.width + 1;  // renumbered cells all lie below this; the causal cut is already applied
                 }
                 kv_fmt().attend_selected(att);
             }
+        } else if (d_par) {
+            Device<float> ws(tqllm_cuda::fn_dense_attention_workspace(heads, dim, n, d_pos_max));
+            tqllm_cuda::fn_dense_attention_tree(q.p, carry->k->p, carry->v->p, out.p, heads, kvheads, dim, n, d_pos, d_par, d_pos_max, nullptr, ws.p);
         } else if (d_pos) {
             Device<float> ws(tqllm_cuda::fn_dense_attention_workspace(heads, dim, n, d_pos_max));
             tqllm_cuda::fn_dense_attention_dpos(q.p, carry->k->p, carry->v->p, out.p, heads, kvheads, dim, n, d_pos, d_pos_max, nullptr, ws.p);

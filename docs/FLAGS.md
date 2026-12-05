@@ -18,6 +18,8 @@ command-line options (`docs/CONFIG.md`).
 | `TQFN_ARENA_MB` | - | MB: Flash-Next scratch arena size instead of the measured rule (the high-water mark is printed at exit) |  |
 | `TQFN_CPU_MISS` | 0 | N: compute up to N missed experts per layer call on the CPU instead of copying them to the GPU (default on small cards with non-trellis expert formats: min(15, cores / 2 - 1); GGML_TQT opt-in via explicit N > 0; else off) |  |
 | `TQFN_DENSE_INT8` | 0 | 1 / 2: int8 activations for the dense prefill projections (per-32 / per-token scales); 0 = fp16 (exact path) |  |
+| `TQFN_DFL_HEAD_K3` | 2 | 0 / 1 / 2: 2 (default) = tiled 3-bit k3 for verify + tiled 4-bit u4h for draft; 1 = k3 for both; 0 = u4h for both |  |
+| `TQFN_DFL_TREE` | 1 | 0 / 1: 1 (default) = DFlash2 multi-branch tree verification; 0 = linear chain verification |  |
 | `TQFN_DRAFT_VOCAB` | - | FILE: the MTP draft vocabulary (overrides the manifest's draft_vocab) |  |
 | `TQFN_KV` | - | KV format for Flash-Next attention (name from the KV format registry; default bf16) |  |
 | `TQFN_KV_HOST` | auto | auto (default): on for discrete GPUs, off on unified memory; 1 / 0 force it. On: K/V older than TQFN_KV_HOST_KEEP positions lives in host memory after a long prompt (frees VRAM for expert banks; decode copies only the selected rows) |  |

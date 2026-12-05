@@ -25,7 +25,7 @@ void FlashNextEngine::ledger(const char * at) const {
 
 void FlashNextEngine::refill_borrowed() {
     for (auto & [l, k] : kv_lent_) if (!k.empty()) f_.cache->prepare(l, k);  // lent by grow_kept with no plan after it
-    if (!kv_lent_.empty()) { kv_lent_.clear(); ck(cudaDeviceSynchronize()); }
+    if (!kv_lent_.empty()) { kv_lent_.clear(); ck(cudaDeviceSynchronize()); ++f_.cp->rt.bank_epoch; }
     auto & led = S().ledger_; if (!led) return;
     using pclk = std::chrono::steady_clock; const auto r0 = pclk::now();
     const size_t all = led->borrowed_total();
@@ -46,12 +46,13 @@ void FlashNextEngine::refill_borrowed() {
     // tiers each refilled bank is sized to what is free (MixedExpertCache choose_cap keeps 256 MB).
     { cudaMemPool_t pool; ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
     lap("pool trim");
-    const int done = led->refill(f_.cp->run.small_card ? size_t(512) << 20 : 0); cudaGetLastError();
+    const size_t sc_keep = (slots_.size() == 1 && f_.slots >= f_.cp->config.experts) ? (size_t(128) << 20) : (size_t(512) << 20);
+    const int done = led->refill(f_.cp->run.small_card ? sc_keep : 0); cudaGetLastError();
     lap("banks");
     ck(cudaDeviceSynchronize());
     lap("sync");
     if (all) std::fprintf(stderr, "tqllm: refilled %d of %zu borrowed expert banks in %.0f ms\n", done, all, std::chrono::duration<double, std::milli>(pclk::now() - r0).count());
-    if (all) S().refilled_ = true;
+    if (all) { S().refilled_ = true; ++f_.cp->rt.bank_epoch; }
     if (S().model_) S().model_->pf_refill.clear();
     led.reset();
 }
@@ -153,6 +154,8 @@ bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend) {
         return false;
     }
     m.kv_capacity = cap; m.history.reserve(size_t(cap));
+    m.full_graphs.clear();
+    m.clear_accept_graphs();
     std::fprintf(stderr, "tqllm: prompt cache: kept K/V grown from %d to %d rows in %.0f ms\n", old, cap,
                  std::chrono::duration<double, std::milli>(clk::now() - t0).count());
     return true;
@@ -323,8 +326,9 @@ bool FlashNextEngine::abort_prefill(tqllm::TpComm * agreed_split) {
 // buffers): without it the request's 500 left the banks lent and the next long prompt failed for memory (Qwen4-35B-A3B,
 // 114K again after a failed one: out of memory in qwen4exp_qsa.cu). A request refused at admission (several sequences)
 // took nothing and must not reset what the running requests share, so it is not cleaned up.
-void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) {
+void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int drafts) {
     refused_ = false;
+    S().req_drafts_ = drafts;
     auto * two_rank_single_slot = split_prefill_setup_peer(f_.cp->run.split.get(), slots_.size());
     bool agreed_failure = false;
     try { spec_begin_impl(prompt, count, two_rank_single_slot, agreed_failure); }
@@ -583,7 +587,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
     } unpark_guard{checkpoint, heads_parked, parking_heads, two_rank_single_slot, agreed_failure};
     std::unique_ptr<Device<float>> last_row;  // heads parked: the last chunk's head row, picked once they are back
-    const bool need_mtp = f_.drafts > 0 || bool(f_.drafter);
+    const bool need_mtp = f_.mtp_cache != nullptr && f_.drafts > 0;
     bool no_borrow = false;
     auto finalize_schedule = [&](bool planned) {
         // Both ranks exchange their proposals, including a rank that skipped planning. Text and image turns share
@@ -686,7 +690,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 if (checkpoint.has_tensor("blk." + std::to_string(l) + ".indexer.k_proj.weight") && !S().model_->att[size_t(l)].k)
                     ++unalloc_attn;
             if (need_mtp && !S().model_->mtp_att.k) ++unalloc_attn;
-            const bool mtp_resident = !need_mtp || (f_.mtp_cache->bank_ready(c.layers) && f_.mtp_cache->slots() >= c.experts);
+            const bool mtp_resident = !need_mtp || !f_.mtp_cache || (f_.mtp_cache->bank_ready(c.layers) && f_.mtp_cache->slots() >= c.experts);
             const size_t free_res = free_now();
             const int up256 = std::min(chunk_cap, std::max(min_chunk, ((T + 255) / 256) * 256));
             std::vector<int> cands;
@@ -985,7 +989,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         S().out_.push_back(t[0]);
         if (first_token_hook_ && !hold_first) first_token_hook_();
     };
-    if (dfl) { S().model_->cap_layers = &f_.drafter->target_layers(); S().model_->cap_out = f_.dfl_feat->p; S().model_->cap_stride = f_.drafter->features(); }
+    if (dfl) { S().model_->cap_layers = &f_.drafter->target_layers(); S().model_->cap_out = f_.dfl_feat->p; S().model_->cap_stride = f_.drafter->features(); S().model_->cap_next_attn_mix = f_.drafter->next_attn_mix(); }
     std::unique_ptr<Device<float>> last_res;  // kv_inline: the prompt's last residual row, for its MTP layer after the trunk
     // a multi-chunk prompt's forwards (its 64-row snapshot tail too) take the split's pipelined send (pipelined_forward)
     struct PromptChunks { DecodeModel & m; PromptChunks(DecodeModel & d, bool on) : m(d) { m.prompt_chunks = on; } ~PromptChunks() { m.prompt_chunks = false; } }

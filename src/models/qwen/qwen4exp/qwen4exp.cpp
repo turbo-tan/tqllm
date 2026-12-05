@@ -163,6 +163,43 @@ std::vector<int32_t> PleTokenHistory::append_batch(const std::vector<int32_t> & 
     }
     return result;
 }
+std::vector<int32_t> PleTokenHistory::append_tree(const std::vector<int32_t> & tokens, const std::vector<int> & parents) {
+    if (tokens.size() != parents.size() || tokens.size() > capacity_ - tokens_.size() ||
+        std::any_of(tokens.begin(), tokens.end(), [](auto t) { return t < 0; }))
+        throw std::runtime_error("qwen4exp: invalid PLE token tree");
+    std::vector<int32_t> result;
+    result.reserve(tokens.size() * config_.offsets.size());
+    std::vector<uint64_t> context(config_.ngram, uint64_t(config_.eos));
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        std::fill(context.begin(), context.end(), uint64_t(config_.eos));
+        context[0] = uint64_t(tokens[i]);
+        int a = int(i), past = 0;
+        for (int back = 1; back < config_.ngram; ++back) {
+            int32_t prior = config_.eos;
+            if (a >= 0) {
+                a = parents[size_t(a)];
+                if (a >= 0) prior = tokens[size_t(a)];
+            }
+            if (a < 0) {
+                ++past;
+                if (size_t(past) > tokens_.size()) break;
+                prior = tokens_[tokens_.size() - size_t(past)];
+            }
+            if (prior == config_.eos) break;
+            context[back] = uint64_t(prior);
+        }
+        uint64_t hash = context[0] * config_.multipliers[0];
+        for (int length = 2; length <= config_.ngram; ++length) {
+            hash ^= context[length - 1] * config_.multipliers[length - 1];
+            for (int g = 0; g < config_.heads_per_ngram; ++g) {
+                const int head = (length - 2) * config_.heads_per_ngram + g;
+                result.push_back(int32_t(hash % config_.vocab_sizes[head] + config_.offsets[head]));
+            }
+        }
+    }
+    tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
+    return result;
+}
 
 QsaSelection qsa_select_visible(const std::vector<float> & block_scores, int cells, int query_position,
                                 int ratio, int top_k) {

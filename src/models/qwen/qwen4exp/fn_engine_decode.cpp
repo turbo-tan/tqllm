@@ -1,6 +1,8 @@
 // Flash-Next decode: speculative MTP steps per slot and token selection.
 #include "fn_engine.hpp"
 #include "fn_phases.hpp"
+#include <cstring>
+#include <map>
 
 namespace tqllm::flashnext {
 
@@ -86,14 +88,58 @@ void FlashNextEngine::remember_copy(SlotState & sl) {
 }
 tqllm::Dflash2Drafter::EmbedFn FlashNextEngine::dfl_embed() {
     return [this](const std::vector<uint32_t> & toks, __nv_bfloat16 * out, cudaStream_t s) {
-        const std::vector<uint64_t> rows(toks.begin(), toks.end());
-        const auto e = f_.cp->file("token_embd.weight").gather_rows("token_embd.weight", rows);
-        Device<float> d(e.size()); d.put(e);
-        tqllm_cuda::f32_to_bf16(d.p, out, int64_t(e.size()), s);
+        const size_t H = size_t(f_.cp->config.hidden);
+        if (const uint8_t * tbl = f_.cp->gpu_embd_q5k()) {
+            static int * h_ids = nullptr;
+            static size_t h_cap = 0;
+            static std::unique_ptr<Device<int>> d_ids;
+            if (h_cap < toks.size()) {
+                if (h_ids) ck(cudaFreeHost(h_ids));
+                ck(cudaMallocHost(reinterpret_cast<void **>(&h_ids), toks.size() * sizeof(int)));
+                h_cap = toks.size();
+            }
+            if (!d_ids || d_ids->count < toks.size()) {
+                PersistentAlloc keep;
+                d_ids = std::make_unique<Device<int>>(toks.size());
+            }
+            for (size_t i = 0; i < toks.size(); ++i) h_ids[i] = int(toks[i]);
+            ck(cudaMemcpyAsync(d_ids->p, h_ids, toks.size() * sizeof(int), cudaMemcpyHostToDevice, s));
+            tqllm_cuda::fn_gather_q5k_rows_bf16(tbl, d_ids->p, out, int(H), int(toks.size()), f_.cp->gpu_embd_vocab(), s);
+            return;
+        }
+        static std::map<const void *, std::pair<uint32_t, std::unique_ptr<Device<__nv_bfloat16>>>> mask_cache;
+        static __nv_bfloat16 * h_anchor = nullptr;
+        static size_t h_cap = 0;
+        if (h_cap < H) {
+            if (h_anchor) ck(cudaFreeHost(h_anchor));
+            ck(cudaMallocHost(reinterpret_cast<void **>(&h_anchor), H * sizeof(__nv_bfloat16)));
+            h_cap = H;
+        }
+        const std::vector<uint64_t> row0{uint64_t(toks[0])};
+        const auto e0 = f_.cp->file("token_embd.weight").gather_rows("token_embd.weight", row0);
+        for (size_t i = 0; i < H; ++i) h_anchor[i] = __float2bfloat16_rn(e0[i]);
+        ck(cudaMemcpyAsync(out, h_anchor, H * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, s));
+        if (toks.size() > 1) {
+            auto & mc = mask_cache[f_.cp.get()];
+            const size_t rest = (toks.size() - 1) * H;
+            if (!mc.second || mc.first != toks[1] || mc.second->count < rest) {
+                PersistentAlloc keep;
+                const std::vector<uint64_t> mrow{uint64_t(toks[1])};
+                const auto em = f_.cp->file("token_embd.weight").gather_rows("token_embd.weight", mrow);
+                std::vector<__nv_bfloat16> mbf(rest);
+                for (size_t i = 0; i < H; ++i) mbf[i] = __float2bfloat16_rn(em[i]);
+                for (size_t j = 1; j < toks.size() - 1; ++j)
+                    std::memcpy(mbf.data() + j * H, mbf.data(), H * sizeof(__nv_bfloat16));
+                mc.second = std::make_unique<Device<__nv_bfloat16>>(rest);
+                mc.second->put(mbf);
+                mc.first = toks[1];
+            }
+            ck(cudaMemcpyAsync(out + H, mc.second->p, rest * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, s));
+        }
     };
 }
 tqllm::Dflash2Drafter::HeadFn FlashNextEngine::dfl_head() {
-    return [this](const __nv_bfloat16 * x, int n, float * logits, cudaStream_t s) { f_.cp->head_logits_bf16(x, n, logits, s); };
+    return [this](const __nv_bfloat16 * x, int n, float * logits, cudaStream_t s) { f_.cp->draft_head_logits_bf16(x, n, logits, s); };
 }
 namespace {
 // head_only (--split layer, one sequence): the last rank's ints (a draft block, picked tokens: at most 63) on every rank
@@ -119,7 +165,8 @@ bool FlashNextEngine::spec_advance() try {
     const bool dfl_on = f_.drafter && slots_.size() == 1 && f_.dfl_feat;
     // head_only: drafting, the head and the MTP layer run on the last rank; it sends the block and the picked tokens
     auto & run = f_.cp->run; const bool head = run.head_here();
-    int which = dfl_on && head ? pick_drafter(S().pick_) : 1;
+    int which = 1;
+    if (dfl_on && head) which = (!f_.mtp_cache || drafts <= 0) ? 0 : pick_drafter(S().pick_);
     // --split layer, every rank drafting: the pick reads wall-clock rates, which differ per rank; rank 0's choice goes to the
     // others so all run the same step (a rank-local pick made rank 0 verify 32 rows while rank 1 ran 8: "the ranks diverged")
     if (dfl_on && run.split && !run.head_only) DecodeModel::split_agree(*run.split, &which, 1);
@@ -131,37 +178,136 @@ bool FlashNextEngine::spec_advance() try {
     if (S().ctx_.size() < S().plen_ + S().out_.size()) S().ctx_.insert(S().ctx_.end(), S().out_.begin() + long(S().ctx_.size() - S().plen_), S().out_.end());
     std::vector<const std::vector<int> *> hist;
     for (auto it = copy_history_.rbegin(); it != copy_history_.rend(); ++it) hist.push_back(&*it);
-    std::vector<int> dr;
-    if (head) {
-        dr = drafts > 0 ? tqllm::flashnext::copy_draft(S().ctx_, hist, 3, drafts) : std::vector<int>{};
-        if (!dr.empty() && dr[0] == S().d1_) ++S().copied_;
-        else if (dfl) {  // one sequence with a DFlash2 drafter (manifest dflash=): its block chain instead of MTP drafts
-            const auto d = f_.drafter->draft(uint32_t(y), pos0, f_.drafter->block() - 1, dfl_embed(), dfl_head());
-            dr.assign(d.begin(), d.end());
-        } else if (f_.mtp_cache && drafts > 0) dr = S().model_->mtp_drafts(S().d1_, drafts);
+    static const bool dfl_tree_cfg = [] {
+        const char * s = std::getenv("TQFN_DFL_TREE");
+        return !s || std::atoi(s) != 0;
+    }();
+    const int dflash_want = dfl && head
+        ? std::min(S().req_drafts_ > 0 ? S().req_drafts_ : (drafts > 0 ? drafts : f_.drafter->block() - 1), f_.drafter->block() - 1)
+        : 0;
+    const bool use_tree = dfl_on && dfl && head && !run.split && dfl_tree_cfg &&
+                          !dflash_use_dcut(f_.slots >= f_.cp->config.experts) && dflash_want > 1;
+    if (use_tree) {
+        const int tree_budget = std::min(7, DecodeModel::FullStepGraphs::kMaxN - 1);
+        std::vector<int> tree_toks, tree_par, tree_dep;
+        f_.drafter->draft_tree(uint32_t(y), pos0, tree_budget, dfl_embed(), dfl_head(), tree_toks, tree_par, tree_dep);
+        bool is_chain = true;
+        for (size_t i = 0; i < tree_par.size(); ++i)
+            if (tree_par[i] != int(i) - 1) { is_chain = false; break; }
+        ph.mark("drafted");
+        ph.mark("blocked");
+        if (is_chain) {
+            auto rows = S().model_->step(tree_toks);
+            ph.mark("trunk");
+            std::vector<int> v = pick(rows->p, int(tree_toks.size()));
+            ph.mark("picked");
+            int m = 1;
+            while (m < int(tree_toks.size()) && v[size_t(m - 1)] == tree_toks[size_t(m)]) ++m;
+            const size_t out0 = S().out_.size();
+            drafter_done(S().pick_, which, m, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            for (int i = 0; i < m && int(S().out_.size()) < S().generate_; ++i) {
+                S().out_.push_back(v[size_t(i)]);
+                if (is_eos(v[size_t(i)])) { m = i + 1; break; }
+            }
+            m = committed_rows(m, int(S().out_.size()) - int(out0));
+            S().model_->accept(m);
+            count_step(S(), tree_toks.size() - 1, m);
+            ph.mark("accepted");
+            f_.drafter->inject(f_.dfl_feat->p, m, pos0);
+            trace_step(1, int(tree_toks.size() - 1), {{S().out_.size(), std::vector<int>(v.begin(), v.begin() + m)}}, {-1});
+            ph.mark("catchup");
+        } else {
+            auto rows = S().model_->step_tree(tree_toks, tree_par, tree_dep);
+            ph.mark("trunk");
+            std::vector<int> v = pick(rows->p, int(tree_toks.size()));
+            ph.mark("picked");
+            std::vector<int> path{0};
+            for (int node = 0;;) {
+                int next = -1;
+                for (int c = node + 1; c < int(tree_toks.size()); ++c)
+                    if (tree_par[size_t(c)] == node && tree_toks[size_t(c)] == v[size_t(node)]) { next = c; break; }
+                if (next < 0) break;
+                path.push_back(next);
+                node = next;
+            }
+            int m = int(path.size());
+            const size_t out0 = S().out_.size();
+            drafter_done(S().pick_, which, m, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            std::vector<int> committed_toks;
+            committed_toks.reserve(size_t(m));
+            for (int i = 0; i < m && int(S().out_.size()) < S().generate_; ++i) {
+                const int tok = v[size_t(path[size_t(i)])];
+                S().out_.push_back(tok);
+                committed_toks.push_back(tok);
+                if (is_eos(tok)) { m = i + 1; break; }
+            }
+            m = committed_rows(m, int(S().out_.size()) - int(out0));
+            path.resize(size_t(m));
+            S().model_->accept_tree(path, tree_toks);
+            count_step(S(), tree_toks.size() - 1, m);
+            ph.mark("accepted");
+            f_.drafter->inject(f_.dfl_feat->p, m, pos0);
+            trace_step(1, int(tree_toks.size() - 1), {{S().out_.size(), committed_toks}}, {-1});
+            ph.mark("catchup");
+        }
+    } else {
+        std::vector<int> dr;
+        float dfl_ms = 0.f;
+        bool dfl_used_dcut = false;
+        std::vector<float> dfl_confs;
+        if (head) {
+            dr = f_.mtp_cache && drafts > 0 ? tqllm::flashnext::copy_draft(S().ctx_, hist, 3, drafts) : std::vector<int>{};
+            if (f_.mtp_cache && !dr.empty() && dr[0] == S().d1_) ++S().copied_;
+            else if (dfl) {  // one sequence with a DFlash2 drafter (manifest dflash=): its block chain instead of MTP drafts
+                const int dlim = S().req_drafts_ > 0 ? S().req_drafts_ : (drafts > 0 ? drafts : f_.drafter->block() - 1);
+                const int want = std::min(dlim, f_.drafter->block() - 1);
+                const auto td0 = std::chrono::steady_clock::now();
+                const auto d = f_.drafter->draft(uint32_t(y), pos0, want, dfl_embed(), dfl_head());
+                dfl_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                int keep = int(d.size());
+                const auto & confs = f_.drafter->last_confs();
+                if (dflash_use_dcut(f_.slots >= f_.cp->config.experts) && !confs.empty() && confs.size() == d.size()) {
+                    dfl_confs = confs;
+                    dfl_used_dcut = true;
+                    const int r = S().dcut_.select_verify_len(dfl_confs.data(), int(dfl_confs.size()), S().temp_ > 0.f ? 2 : 1);
+                    keep = std::max(0, r - 1);
+                }
+                dr.assign(d.begin(), d.begin() + std::min(keep, int(d.size())));
+                if (want > 1 && !dr.empty()) {
+                    auto cdr = tqllm::flashnext::copy_draft(S().ctx_, hist, 3, want);
+                    if (!cdr.empty() && cdr[0] == dr[0] && cdr.size() > dr.size()) dr.assign(cdr.begin(), cdr.end());
+                }
+            } else if (f_.mtp_cache && drafts > 0) dr = S().model_->mtp_drafts(S().d1_, drafts);
+        }
+        ph.mark("drafted");
+        if (run.head_only) from_head(run, dr);
+        ph.mark("blocked");
+        const auto tv0 = std::chrono::steady_clock::now();
+        std::vector<int> block{y}; block.insert(block.end(), dr.begin(), dr.end());
+        auto rows = S().model_->step(block);
+        ph.mark("trunk");
+        std::vector<int> v = head ? pick(rows->p, int(block.size())) : std::vector<int>(block.size());
+        if (run.head_only) from_head(run, v);
+        ph.mark("picked");
+        int m = 1; while (m <= int(dr.size()) && v[m - 1] == dr[m - 1]) ++m;
+        const size_t out0 = S().out_.size();
+        if (dfl_on && head) drafter_done(S().pick_, which, m, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        for (int i = 0; i < m && int(S().out_.size()) < S().generate_; ++i) { S().out_.push_back(v[i]); if (is_eos(v[i])) { m = i + 1; break; } }
+        m = committed_rows(m, int(S().out_.size()) - int(out0));  // a max_tokens cut keeps the state at the output's end
+        S().model_->accept(m); count_step(S(), dr.size(), m);
+        if (dfl_used_dcut) {
+            const float v_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+            S().dcut_.observe(dfl_ms, int(block.size()), v_ms, dfl_confs.data(), int(dfl_confs.size()), m - 1);
+        }
+        ph.mark("accepted");
+        if (dfl_on && head) f_.drafter->inject(f_.dfl_feat->p, m, pos0);  // the target features of the committed rows (captured by the step)
+        trace_step(1, int(dr.size()), {{S().out_.size(), std::vector<int>(v.begin(), v.begin() + m)}}, {-1});
+        // no decode-time bank growth: growing every bank at the first decode step rebuilt all 48 banks and cut the hit rate
+        // (3090 one card, 32K after short chats: 80 -> 88 % hit, 50.1 -> 80.9 tok/s without; 2x4090 split 8K: 26-36 -> 101)
+        const bool dfl_only = dfl_on && !f_.mtp_cache;
+        if (head && f_.mtp_cache && !dfl_only && mtp_after_step(drafts, bool(f_.drafter))) S().d1_ = S().model_->mtp_batch(std::vector<int>(v.begin(), v.begin() + m), S().model_->res_keep->p);
+        ph.mark("catchup");
     }
-    ph.mark("drafted");
-    if (run.head_only) from_head(run, dr);
-    ph.mark("blocked");
-    std::vector<int> block{y}; block.insert(block.end(), dr.begin(), dr.end());
-    auto rows = S().model_->step(block);
-    ph.mark("trunk");
-    std::vector<int> v = head ? pick(rows->p, int(block.size())) : std::vector<int>(block.size());
-    if (run.head_only) from_head(run, v);
-    ph.mark("picked");
-    int m = 1; while (m <= int(dr.size()) && v[m - 1] == dr[m - 1]) ++m;
-    const size_t out0 = S().out_.size();
-    if (dfl_on && head) drafter_done(S().pick_, which, m, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    for (int i = 0; i < m && int(S().out_.size()) < S().generate_; ++i) { S().out_.push_back(v[i]); if (is_eos(v[i])) { m = i + 1; break; } }
-    m = committed_rows(m, int(S().out_.size()) - int(out0));  // a max_tokens cut keeps the state at the output's end
-    S().model_->accept(m); count_step(S(), dr.size(), m);
-    ph.mark("accepted");
-    if (dfl_on && head) f_.drafter->inject(f_.dfl_feat->p, m, pos0);  // the target features of the committed rows (captured by the step)
-    trace_step(1, int(dr.size()), {{S().out_.size(), std::vector<int>(v.begin(), v.begin() + m)}}, {-1});
-    // no decode-time bank growth: growing every bank at the first decode step rebuilt all 48 banks and cut the hit rate
-    // (3090 one card, 32K after short chats: 80 -> 88 % hit, 50.1 -> 80.9 tok/s without; 2x4090 split 8K: 26-36 -> 101)
-    if (head && f_.mtp_cache && mtp_after_step(drafts, bool(f_.drafter))) S().d1_ = S().model_->mtp_batch(std::vector<int>(v.begin(), v.begin() + m), S().model_->res_keep->p);
-    ph.mark("catchup");
     S().done_ = int(S().out_.size()) >= S().generate_ || is_eos(S().out_.back());
     if (S().done_) ph.report(run.split ? run.split->rank() : 0);
     if (S().done_ && f_.cp->rt.profile_decode_req) { ck(cudaDeviceSynchronize()); ck(cudaProfilerStop()); f_.cp->rt.profile_decode_req = false; }

@@ -144,3 +144,84 @@ __global__ void __launch_bounds__(256, MT == 1 ? 4 : 3) u4h_dedup_k(const uint8_
         }
     }
 }
+
+template <int FMT>
+__global__ void __launch_bounds__(256) u4h_dedup2_swiglu_k(const uint8_t * wg, const __half2 * smg,
+                                                            const uint8_t * wu, const __half2 * smu,
+                                                            const __half * xh, __half * ax, int rows, int k,
+                                                            const int * dmaps, int ngroups) {
+    if (dmaps[int64_t(blockIdx.y) * tqllm_cuda::kDedupStride] < 0) return;
+    __shared__ float red_g[8][32][4], red_u[8][32][4];
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
+    const int row0 = int(blockIdx.x) * 16;
+    const uint32_t NEG1024 = 0xE400E400u;
+    const int nb = k / 32;
+    const int ra0 = min(row0 + g, rows - 1), rb0 = min(row0 + g + 8, rows - 1);
+    for (int gi = int(blockIdx.y);; gi += int(gridDim.y)) {
+        if (gi != int(blockIdx.y)) {
+            if (gi >= ngroups || dmaps[int64_t(gi) * tqllm_cuda::kDedupStride] < 0) return;
+            __syncthreads();
+        }
+        const int * dmap = dmaps + int64_t(gi) * tqllm_cuda::kDedupStride;
+        const int source_row = dmap[0] * rows, nc = dmap[1];
+        const int ra = ra0 + source_row, rb = rb0 + source_row;
+        float cg[4] = {}, cu[4] = {};
+        const __half * xg = xh + (g < nc ? int64_t(dmap[2 + g]) * k : 0);
+        for (int s0 = warp * 4; s0 < nb; s0 += 32) {
+            const int s = s0 + t;
+            const bool ok = s < nb;
+            uint4 x[4] = {};
+            if (ok && g < nc) {
+                const uint4 * xp = reinterpret_cast<const uint4 *>(xg + int64_t(s) * 32);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) x[i] = __ldg(&xp[i]);
+            }
+            auto deq = [&](uint32_t w, uint32_t sel, uint32_t su, uint32_t mu) {
+                return hfma2u(hadd2u(__byte_perm(w, 0x64646464u, sel), NEG1024), su, mu);
+            };
+            auto step = [&](const uint8_t * w4, const __half2 * sm, float c[4]) {
+                U4hTile<FMT, true, false> q;
+                q.load(w4, sm, k, ra, rb, s, nb, ok);
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t wa4[4], wb4[4];
+                    q.codes(h, s, ok, nullptr, wa4, wb4);
+                    const uint4 xa = x[2 * h], xb = x[2 * h + 1];
+                    const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const uint32_t d0 = deq(wa4[u], 0x5140, q.sa[h], q.ma[h]), d1 = deq(wb4[u], 0x5140, q.sb[h], q.mb[h]),
+                                       d2 = deq(wa4[u], 0x5342, q.sa[h], q.ma[h]), d3 = deq(wb4[u], 0x5342, q.sb[h], q.mb[h]);
+                        mma_f16(c, d0, d1, d2, d3, xw[2 * u], xw[2 * u + 1]);
+                    }
+                }
+            };
+            step(wg, smg, cg);
+            step(wu, smu, cu);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { red_g[warp][lane][i] = cg[i]; red_u[warp][lane][i] = cu[i]; }
+        __syncthreads();
+        if (warp == 0) {
+            float vg[4] = {}, vu[4] = {};
+            for (int w2 = 0; w2 < 8; ++w2)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { vg[i] += red_g[w2][lane][i]; vu[i] += red_u[w2][lane][i]; }
+            const int n0 = 2 * t, n1 = n0 + 1, r = row0 + g;
+            const int64_t o0 = n0 < nc ? dmap[2 + tqllm_cuda::kDedupCols + n0] : 0;
+            const int64_t o1 = n1 < nc ? dmap[2 + tqllm_cuda::kDedupCols + n1] : 0;
+            auto put = [&](int64_t idx, float gv, float uv) {
+                const float a = __bfloat162float(__float2bfloat16_rn(gv)), b = __bfloat162float(__float2bfloat16_rn(uv));
+                ax[idx] = __float2half_rn(a / (1.f + expf(-a)) * b);
+            };
+            if (r < rows) {
+                if (n0 < nc) put(o0 * rows + r, vg[0], vu[0]);
+                if (n1 < nc) put(o1 * rows + r, vg[1], vu[1]);
+            }
+            if (r + 8 < rows) {
+                if (n0 < nc) put(o0 * rows + r + 8, vg[2], vu[2]);
+                if (n1 < nc) put(o1 * rows + r + 8, vg[3], vu[3]);
+            }
+        }
+    }
+}

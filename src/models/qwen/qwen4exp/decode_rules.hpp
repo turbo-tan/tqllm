@@ -694,6 +694,72 @@ constexpr float kDraftTau = 0.75f;
 // than they keep: 0.35 (Strata's CUDA --draft-conf). Discrete cards keep the full chain (0.9 lost 10 % on 2x 4090, 11-14).
 constexpr float kDflashTauResident = 0.35f;
 inline float dflash_tau(bool every_expert_resident) { return every_expert_resident ? kDflashTauResident : 0.f; }
+inline bool dflash_use_dcut(bool) { return false; }
+
+struct DflashCutState {
+    static constexpr int kMaxR = 16;
+    float draft_ms = 1.33f;
+    float verify_ms[kMaxR]{6.4f, 6.95f, 7.5f, 8.0f, 8.5f, 9.0f, 9.45f, 9.85f,
+                           10.25f, 10.65f, 11.05f, 11.45f, 11.85f, 12.25f, 12.65f, 13.05f};
+    bool warm_v[kMaxR]{};
+    bool seen_v[kMaxR]{};
+    int d_calls = 0;
+    float gamma = 0.85f;
+    bool calibrated_grid = false;
+
+    int select_verify_len(const float * confs, int n_confs, int r_min = 1) const {
+        const int max_r = std::min(kMaxR, 1 + std::max(0, n_confs));
+        r_min = std::clamp(r_min, 1, max_r);
+        int best_r = r_min;
+        float best_rate = -1.f;
+        float surv = 1.f;
+        float exp_toks = 1.f;
+        for (int r = 1; r <= max_r; ++r) {
+            if (r >= 2) {
+                const float c = std::clamp(confs[r - 2], 0.01f, 1.f);
+                surv *= std::pow(c, gamma);
+                exp_toks += surv;
+            }
+            if (r >= r_min) {
+                const float cost = std::max(0.1f, draft_ms + verify_ms[r - 1]);
+                const float rate = exp_toks / cost;
+                if (rate > best_rate) { best_rate = rate; best_r = r; }
+            }
+        }
+        return best_r;
+    }
+
+    void observe(float d_ms, int r, float v_ms, const float * confs, int n_confs, int acc_drafts) {
+        if (d_ms > 0.01f) {
+            if (d_calls == 2) draft_ms = d_ms;
+            else if (d_calls > 2 && d_ms < 2.2f * draft_ms) draft_ms += 0.15f * (d_ms - draft_ms);
+            ++d_calls;
+        }
+        if (r >= 1 && r <= kMaxR && v_ms > 0.1f) {
+            if (!warm_v[r - 1]) {
+                warm_v[r - 1] = true;
+            } else if (!calibrated_grid) {
+                const float slope = 0.055f * v_ms;
+                for (int k = 0; k < kMaxR; ++k) verify_ms[k] = std::max(0.5f, v_ms + float(k - (r - 1)) * slope);
+                calibrated_grid = true;
+                seen_v[r - 1] = true;
+            } else if (!seen_v[r - 1]) {
+                verify_ms[r - 1] = v_ms;
+                seen_v[r - 1] = true;
+            } else if (v_ms < 2.2f * verify_ms[r - 1]) {
+                verify_ms[r - 1] += 0.15f * (v_ms - verify_ms[r - 1]);
+            }
+        }
+        if (r >= 2 && confs && n_confs >= r - 1) {
+            float surv = 1.f, pred = 0.f;
+            for (int k = 0; k < r - 1; ++k) {
+                surv *= std::pow(std::clamp(confs[k], 0.01f, 1.f), gamma);
+                pred += surv;
+            }
+            gamma = std::clamp(gamma + 0.05f * (pred - float(std::max(0, acc_drafts))), 0.35f, 1.8f);
+        }
+    }
+};
 
 // Copy drafts: the continuation (up to max_len tokens) after the latest earlier occurrence of the context's last n
 // tokens, searched in the context itself, then in earlier requests (latest first); empty when none. Exact: the verify

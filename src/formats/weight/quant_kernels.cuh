@@ -55,6 +55,7 @@ void set_tiled_experts(bool on);
 // dense K6 / K5 matrices stored as 16-row x 4-block tiles (quant_u4h.inc dense_tiled_bpb): code bytes per 32 weights or 0
 int dense_tiled_block_bytes(int fmt);
 void u4h_dense_tile(void * w, int fmt, int rows, int k, cudaStream_t);  // in place; rows % 16 == 0, (k / 32) % 4 == 0
+void k5_dense_tile_device(void * w, int rows, int k, cudaStream_t);
 void u4h_dense_tiled_matvec_f32(int fmt, const uint8_t * w, const void * aux, const __half * xh, float * y, int rows, int k, int ncols,
                                 cudaStream_t, int ldy = 0);
 void u4h_dense_tiled_matvec_bf16(int fmt, const uint8_t * w, const void * aux, const __half * xh, __nv_bfloat16 * y, int rows, int k,
@@ -65,6 +66,9 @@ bool u4h_dense_tiled_gemm_f32(int fmt, const uint8_t * w, const void * aux, cons
 void u4h_dense_tiled_gemm(int fmt, const uint8_t * w, const void * aux, const __half * xh, __nv_bfloat16 * y, int rows, int k, int ncols,
                           cudaStream_t, int ldy);
 void u4h_dense_tiled_dequant_h(int fmt, const uint8_t * w, const void * aux, __half * out, int rows, int k, cudaStream_t);
+bool u4h_pair_matvec_f32(int fmt, bool dt, const uint8_t * wa, const void * auxa, int rows_a, float * ya,
+                         const uint8_t * wb, const void * auxb, int rows_b, float * yb,
+                         const __half * xh, int k, int ncols, cudaStream_t);
 int tiled_block_bytes(int fmt);  // code bytes per 32 weights of a tileable u4h format, else 0
 void tile_expert_rows(const char * src, char * dst, int rows, int k, int bpb);
 // the same layout in place on the device for `count` experts stored back to back (rows x k each, data only)
@@ -82,6 +86,8 @@ bool dedup_fast_enabled(int fmt);
 int dedup_pf_threshold(int fmt);
 void k_expert_matvec_dedup2(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
                             __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t stream);
+void k_expert_matvec_dedup2_swiglu(int fmt, const uint8_t * wg, const void * auxg, const uint8_t * wu, const void * auxu, const __half * x,
+                                   __half * ax, int rows, int cols, const int * dmap, int groups, cudaStream_t stream);
 void k_expert_matvec(int fmt, const uint8_t *, const void *, const __half *, __nv_bfloat16 *,
                      int rows, int cols, const int * ids, int n, int topk, bool per_expert_input, cudaStream_t);
 // gate + up of the same format in one launch (grid.z selects the matrix); per row the k_expert_matvec kernel
@@ -359,10 +365,20 @@ void i8h_matvec_fast_split(const int8_t * w8, const __half * sc, const __half * 
                            int lr, int streams, int k, int ncols, cudaStream_t);
 void i8h_matvec_fast_pair(const int8_t * wa, const __half * sa, const int8_t * wb, const __half * sb,
                           const __half * xh, float * ya, float * yb, int rows, int k, int ncols, cudaStream_t);
+// Bit-exact Tensor-Core I8H (FMT 15, m16n8k16) fused decode kernels (ncols 1..8, k % 64 == 0).
+void i8h_mma_pair(const int8_t * wa, const __half * sa, const int8_t * wb, const __half * sb,
+                  const __half * xh, float * ya, float * yb, int rows, int k, int ncols, cudaStream_t);
+void i8h_mma_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu, const __half * su, const __half * xh,
+                    float * y, __half * yh, int rows, int k, int ncols, cudaStream_t);
+void i8h_mma_split_k4(const int8_t * w8, const __half * sc, const __half * xh, __half * lowh, float * inject,
+                      int lr, int streams, int k, int ncols, cudaStream_t);
 // Fused Q6_K hc_*_up (4*h x 256) + hc_mix_rs (4 streams -> h): zero logits DRAM round-trip, 100% active warps.
 void k6_hc_up_mix_rs(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * lowh,
                      const float * rs_x, const float * rs, const float * rs_gamma,
                      float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t);
+void k6_mma_hc_up_mix_rs(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * lowh,
+                         const float * rs_x, const float * rs, const float * rs_gamma,
+                         float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t);
 // FP32 [rows][k] -> int8 + FP16 scale per 16 (symmetric, max-abs / 127), the i8h_matvec format.
 void i8h_quantize(const float * x, int8_t * w8, __half * sc, int64_t n, cudaStream_t);
 // Same as i8h_matvec with BF16 output.
@@ -371,6 +387,8 @@ void i8h_matvec_bf16(const int8_t * w8, const __half * sc, const __half * xh, __
 // Two-stage top-16 per row (rows <= 8) for long rows: stage 1 top-16 per chunk, stage 2 over the candidates.
 // scratch: rows * 64 * 16 * 8 bytes.
 void topk16_big(const float * x, int len, int rows, float * vals, uint32_t * idx, void * scratch, cudaStream_t);
+void k6_rescore_argmax(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * xh,
+                       const uint32_t * cand, int k, int ncols, uint32_t * out, cudaStream_t);
 // argmax over 16 candidate rows per column, re-scored exactly on the int8 head (w8/sc as i8h_matvec)
 void i8h_rescore_argmax(const int8_t * w8, const __half * sc, const __half * xh, const uint32_t * cand, int k,
                         int ncols, uint32_t * out, cudaStream_t, float * scores = nullptr);  // scores: [ncols][16] exact logits
@@ -388,6 +406,12 @@ void u4h_matvec_ids(const uint8_t * w4, const __half2 * sm, const uint32_t * rid
                     int k, int ncols, cudaStream_t);
 void u4h_matvec(const uint8_t * w4, const __half2 * sm, const __half * xh, float * y, int rows, int k, int ncols,
                 cudaStream_t);
+// Fused u4h / k3 matvec + per-column top-16 into vals [ncols][16], idx [ncols][16] (avoids writing full logits).
+size_t u4h_topk16_scratch_bytes(int ncols);
+void u4h_topk16(const uint8_t * w4, const __half2 * sm, const __half * xh, int rows, int k, int ncols,
+                float * vals, uint32_t * idx, void * scratch, cudaStream_t, bool tiled = false);
+void k3_topk16(const uint8_t * w3, const uint8_t * kr, const __half * xh, int rows, int k, int ncols,
+               float * vals, uint32_t * idx, void * scratch, cudaStream_t, bool tiled = false);
 // i8h [n] -> k3 (Q3_K grid, symmetric 3-bit per 16 with int8 scales of an FP16 d per 256; lossy): the 3-bit LM-head
 // first pass. w3 [n / 256][96], kr [n / 256][20] as the k3 format.
 void k3_from_i8h(const int8_t * w8, const __half * sc, uint8_t * w3, uint8_t * kr, int64_t n, cudaStream_t);

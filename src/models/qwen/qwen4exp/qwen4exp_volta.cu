@@ -144,4 +144,44 @@ void hc_norm_rs_h(const float * x, const float * gamma, float * rs, __half * out
                   __nv_bfloat16 * outb) { norm_rs_h_run(x, gamma, rs, outh, h, c, n, eps, s, outb); }
 void hc_norm_rs_h(const __nv_bfloat16 * x, const float * gamma, float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s,
                   __nv_bfloat16 * outb) { norm_rs_h_run(x, gamma, rs, outh, h, c, n, eps, s, outb); }
+template <typename OutT>
+__global__ void fn_gather_q5k_rows_k(const uint8_t * table, const int * ids, OutT * out, int hidden, int n, int vocab) {
+    const int blk = int(blockIdx.x), row = int(blockIdx.y);
+    const int j = int(threadIdx.x) >> 5, l = int(threadIdx.x) & 31;
+    const int id = ids[row];
+    const size_t dst = size_t(row) * size_t(hidden) + size_t(blk) * 256 + size_t(threadIdx.x);
+    if (id < 0 || id >= vocab) {
+        out[dst] = OutT(0.f);
+        return;
+    }
+    const size_t row_bytes = size_t(hidden >> 8) * 176;
+    const uint8_t * b = table + size_t(id) * row_bytes + size_t(blk) * 176;
+    const uint32_t d_dm = *reinterpret_cast<const uint32_t *>(b);
+    const float d = __half2float(__ushort_as_half(uint16_t(d_dm & 0xFFFFu)));
+    const float mn = __half2float(__ushort_as_half(uint16_t(d_dm >> 16)));
+    const uint8_t * sc = b + 4, * qh = b + 16, * q = b + 48;
+    uint8_t s, m;
+    if (j < 4) {
+        s = sc[j] & 63;
+        m = sc[j + 4] & 63;
+    } else {
+        s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4);
+        m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+    }
+    const uint8_t qb = q[32 * (j >> 1) + l];
+    const int v = ((j & 1) ? (qb >> 4) : (qb & 0xF)) + (((qh[l] >> j) & 1) << 4);
+    const float val = __fsub_rn(__fmul_rn(__fmul_rn(d, float(s)), float(v)), __fmul_rn(mn, float(m)));
+    if constexpr (std::is_same_v<OutT, __nv_bfloat16>) out[dst] = __float2bfloat16_rn(val);
+    else out[dst] = val;
+}
+void fn_gather_q5k_rows_f32(const uint8_t * table, const int * ids, float * out, int hidden, int n, int vocab, cudaStream_t s) {
+    if (n <= 0 || hidden <= 0 || (hidden % 256) || !table || !ids || !out || vocab <= 0)
+        throw std::invalid_argument("Flash-Next gather Q5_K f32: invalid shape or pointer");
+    fn_gather_q5k_rows_k<float><<<dim3(hidden / 256, n), 256, 0, s>>>(table, ids, out, hidden, n, vocab);
+}
+void fn_gather_q5k_rows_bf16(const uint8_t * table, const int * ids, __nv_bfloat16 * out, int hidden, int n, int vocab, cudaStream_t s) {
+    if (n <= 0 || hidden <= 0 || (hidden % 256) || !table || !ids || !out || vocab <= 0)
+        throw std::invalid_argument("Flash-Next gather Q5_K bf16: invalid shape or pointer");
+    fn_gather_q5k_rows_k<__nv_bfloat16><<<dim3(hidden / 256, n), 256, 0, s>>>(table, ids, out, hidden, n, vocab);
+}
 }  // namespace tqllm_cuda

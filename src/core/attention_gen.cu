@@ -24,10 +24,12 @@ void attention_gen128(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const _
         throw std::invalid_argument("attention_gen128: ring needs a window, ring % 64 == 0, ring >= window + nq + 64");
     const int nsplit = ring ? (window + nq + CH - 1) / CH + 1 : (max_seq + CH - 1) / CH;
     // Causal target decoding and verification must use the same reduction at every batch width.
-    if (!causal && (h / kh) * nq <= 32)
-        attn_gen_mq_k<128><<<dim3(kh, nsplit), 128, 0, s>>>(q, kc, vc, part, dpos, nq, h, kh, scale, nsplit,
-                                                            causal ? 1 : 0, window, ring);
-    else
+    const int g = h / kh, q_per = 32 / g;
+    if (!causal && q_per > 1) {
+        const int nz = (nq + q_per - 1) / q_per;
+        attn_gen_mq_k<128><<<dim3(kh, nsplit, nz), 128, 0, s>>>(q, kc, vc, part, dpos, nq, h, kh, scale, nsplit,
+                                                                causal ? 1 : 0, window, ring);
+    } else
         attn_gen_split_k<128><<<dim3(kh, nsplit, nq), 128, 0, s>>>(q, kc, vc, part, dpos, nq, h, kh, scale, nsplit,
                                                                    causal ? 1 : 0, window, ring);
     attn_gen_merge_k<128><<<dim3(h, nq), 128, 0, s>>>(part, y, nsplit, h);

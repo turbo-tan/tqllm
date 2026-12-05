@@ -1,3 +1,4 @@
+#include "common.cuh"
 #include "quant_kernels.cuh"
 #include <stdexcept>
 #include <type_traits>
@@ -706,6 +707,18 @@ __global__ void __launch_bounds__(128) k6_hc_up_mix_rs_k(
         q[grp][2] = (w1 & 0x0F0F0F0Fu) | spread2((hi >> 16) & 0xFFu);
         q[grp][3] = ((w1 >> 4) & 0x0F0F0F0Fu) | spread2((hi >> 24) & 0xFFu);
     }
+    float wf[2][16];
+#pragma unroll
+    for (int grp = 0; grp < 2; ++grp) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint32_t qw = q[grp][u];
+            wf[grp][4 * u + 0] = float(int(qw & 0xFFu) - 32);
+            wf[grp][4 * u + 1] = float(int((qw >> 8) & 0xFFu) - 32);
+            wf[grp][4 * u + 2] = float(int((qw >> 16) & 0xFFu) - 32);
+            wf[grp][4 * u + 3] = float(int((qw >> 24) & 0xFFu) - 32);
+        }
+    }
     float acc[N] = {};
 #pragma unroll
     for (int t = 0; t < N; ++t) {
@@ -716,13 +729,12 @@ __global__ void __launch_bounds__(128) k6_hc_up_mix_rs_k(
             float d0 = 0.f, d1 = 0.f;
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
-                const uint32_t qw = q[grp][u];
                 const float2 f0 = __half22float2(xh2[grp * 8 + 2 * u]);
                 const float2 f1 = __half22float2(xh2[grp * 8 + 2 * u + 1]);
-                d0 = fmaf(float(int(qw & 0xFFu) - 32), f0.x, d0);
-                d1 = fmaf(float(int((qw >> 8) & 0xFFu) - 32), f0.y, d1);
-                d0 = fmaf(float(int((qw >> 16) & 0xFFu) - 32), f1.x, d0);
-                d1 = fmaf(float(int((qw >> 24) & 0xFFu) - 32), f1.y, d1);
+                d0 = fmaf(wf[grp][4 * u + 0], f0.x, d0);
+                d1 = fmaf(wf[grp][4 * u + 1], f0.y, d1);
+                d0 = fmaf(wf[grp][4 * u + 2], f1.x, d0);
+                d1 = fmaf(wf[grp][4 * u + 3], f1.y, d1);
             }
             sum_t = fmaf(fa[grp], d0 + d1, sum_t);
         }
@@ -772,6 +784,34 @@ void k6_hc_up_mix_rs(const uint8_t * w6, const uint8_t * kr, bool tiled, const _
         case 8: launch(std::integral_constant<int, 8>{}); break;
         default: throw std::invalid_argument("k6_hc_up_mix_rs: 1..8 columns");
     }
+}
+
+namespace {
+__global__ void k5_dense_tile_k(const uint8_t * __restrict__ src, uint8_t * __restrict__ dst, int rows, int nb) {
+    const int64_t id = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = int64_t(rows) * nb;
+    if (id >= total) return;
+    const int r = int(id / nb), s = int(id % nb);
+    const int64_t soff = (int64_t(r) * nb + s) * 20;
+    const int64_t tb = (int64_t(r >> 4) * (nb >> 2) + (s >> 2)) * 1280;
+    const int slot = ((r & 15) << 2) | (s & 3);
+    const uint32_t * sp = reinterpret_cast<const uint32_t *>(src + soff);
+    uint32_t * dp = reinterpret_cast<uint32_t *>(dst + tb + slot * 16);
+    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = sp[3];
+    *reinterpret_cast<uint32_t *>(dst + tb + 1024 + slot * 4) = sp[4];
+}
+}  // namespace
+
+void k5_dense_tile_device(void * w, int rows, int k, cudaStream_t s) {
+    if (!w || rows % 16 || k % 128) throw std::invalid_argument("k5_dense_tile_device: invalid shape");
+    const int nb = k / 32;
+    const int64_t total = int64_t(rows) * nb;
+    const size_t bytes = size_t(total) * 20;
+    uint8_t * tmp = nullptr;
+    if (cudaMallocAsync(&tmp, bytes, s) != cudaSuccess) throw std::runtime_error("k5_dense_tile_device: out of memory");
+    k5_dense_tile_k<<<unsigned((total + 255) / 256), 256, 0, s>>>(static_cast<const uint8_t *>(w), tmp, rows, nb);
+    cudaMemcpyAsync(w, tmp, bytes, cudaMemcpyDeviceToDevice, s);
+    cudaFreeAsync(tmp, s);
 }
 
 }  // namespace tqllm_cuda

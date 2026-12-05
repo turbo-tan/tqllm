@@ -353,18 +353,18 @@ __device__ __forceinline__ void gdn_main_body(const float * qkv, const float * q
     const int pieces = P > 0 ? P : dim / 32;
     for (int v = 0; v < VPW; ++v) {
         const int64_t base = (int64_t(head) * dim + value0 + v) * dim;
-        for (int r = 0; r < pieces; ++r) column[v][r] = state[base + r * 32 + lane];
+        for (int r = 0; r < pieces; ++r) column[v][r] = __ldg(&state[base + r * 32 + lane]);
     }
     for (int t = 0; t < n; ++t) {
         const float * qp = qk + (int64_t(t) * 2 * kh + key_head) * dim, * kp = qk + (int64_t(t) * 2 * kh + kh + key_head) * dim;
         float q[8], k[8], memory[VPW];
-        for (int r = 0; r < pieces; ++r) { q[r] = qp[r * 32 + lane]; k[r] = kp[r * 32 + lane]; }
+        for (int r = 0; r < pieces; ++r) { q[r] = __ldg(&qp[r * 32 + lane]); k[r] = __ldg(&kp[r * 32 + lane]); }
         for (int v = 0; v < VPW; ++v) { memory[v] = 0.f; for (int r = 0; r < pieces; ++r) memory[v] += column[v][r] * k[r]; }
         for (int delta = 16; delta; delta >>= 1) for (int v = 0; v < VPW; ++v) memory[v] += __shfl_xor_sync(0xffffffffu, memory[v], delta);
-        const float decay = gates[2 * (t * vh + head)], b = gates[2 * (t * vh + head) + 1];
+        const float decay = __ldg(&gates[2 * (t * vh + head)]), b = __ldg(&gates[2 * (t * vh + head) + 1]);
         float result[VPW];
         for (int v = 0; v < VPW; ++v) {
-            const float delta_v = (qkv[int64_t(t) * channels + 2 * kh * dim + head * dim + value0 + v] - decay * memory[v]) * b;
+            const float delta_v = (__ldg(&qkv[int64_t(t) * channels + 2 * kh * dim + head * dim + value0 + v]) - decay * memory[v]) * b;
             result[v] = 0.f;
             for (int r = 0; r < pieces; ++r) { column[v][r] = decay * column[v][r] + k[r] * delta_v; result[v] += column[v][r] * q[r]; }
         }
@@ -1283,7 +1283,7 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
         // stall on load latency with 192 blocks, so 2 (<= 4 tokens) / 4: GB10 4 tokens 79.5 -> 61.7 us, 8 tokens 117.8 -> 90.7
         static const bool unified = [] { int dev = 0, on = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&on, cudaDevAttrIntegrated, dev) == cudaSuccess && on; }();
         static const bool sm70 = [] { int dev = 0, ma = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma == 7; }();
-        const int vpw = g_gdn_vpw ? g_gdn_vpw : (!unified && sm70) ? 2 : !unified ? 8 : n <= 4 ? 2 : 4;
+        const int vpw = g_gdn_vpw ? g_gdn_vpw : (!unified && sm70) ? 2 : !unified ? 4 : n <= 4 ? 2 : 4;
         auto go = [&](auto pc) {  // P = dim / 32 at compile time for dim 128 (as fn_gdn_multi)
             constexpr int P = decltype(pc)::value;
             if (vpw == 2) fn_gdn_main_k<2, P><<<dim3(vh, dim / 8), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n);
@@ -1683,7 +1683,25 @@ void fn_round_bf16(const float * x, __nv_bfloat16 * xb, int64_t n, cudaStream_t 
 template <int T> __global__ void __launch_bounds__(256) fn_gemv_f32_k(const float * w, const float * w_extra, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy) {
     __shared__ float red[8][T]; const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float * wr = r < rows ? w + int64_t(r) * cols : w_extra; float acc[T] = {};
-    if ((cols & 3) == 0) { const float4 * wr4 = reinterpret_cast<const float4 *>(wr);
+    if (cols == 2048) {
+        const float4 * wr4 = reinterpret_cast<const float4 *>(wr);
+        const float4 w0 = __ldg(wr4 + tid), w1 = __ldg(wr4 + tid + 256);
+        float4 x0[T], x1[T];
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if (t < tokens) {
+                const float4 * xp = reinterpret_cast<const float4 *>(x + int64_t(t) * cols);
+                x0[t] = __ldg(xp + tid); x1[t] = __ldg(xp + tid + 256);
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if (t < tokens) {
+                acc[t] += w0.x * x0[t].x + w0.y * x0[t].y + w0.z * x0[t].z + w0.w * x0[t].w;
+                acc[t] += w1.x * x1[t].x + w1.y * x1[t].y + w1.z * x1[t].z + w1.w * x1[t].w;
+            }
+        }
+    } else if ((cols & 3) == 0) { const float4 * wr4 = reinterpret_cast<const float4 *>(wr);
         for (int c = tid, c4 = cols >> 2; c < c4; c += 256) { const float4 wv = __ldg(wr4 + c);
             #pragma unroll
             for (int t = 0; t < T; ++t) if (t < tokens) { const float4 xv = __ldg(reinterpret_cast<const float4 *>(x + int64_t(t) * cols) + c); acc[t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w; } }
@@ -1698,10 +1716,16 @@ void fn_gemv_f32_tokens_ld(const float * w, const float * x, float * y, int rows
     const unsigned blocks = unsigned(rows + (w_extra ? 1 : 0));
     for (int t0 = 0; t0 < tokens; t0 += 8) {
         const int n = std::min(8, tokens - t0); const float * xt = x + int64_t(t0) * cols; float * yt = y + int64_t(t0) * ldy;
-        if (n <= 1) fn_gemv_f32_k<1><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy);
-        else if (n <= 2) fn_gemv_f32_k<2><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy);
-        else if (n <= 4) fn_gemv_f32_k<4><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy);
-        else fn_gemv_f32_k<8><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy);
+        switch (n) {
+            case 1: fn_gemv_f32_k<1><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy); break;
+            case 2: fn_gemv_f32_k<2><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy); break;
+            case 3: fn_gemv_f32_k<3><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy); break;
+            case 4: fn_gemv_f32_k<4><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy); break;
+            case 5: fn_gemv_f32_k<5><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy); break;
+            case 6: fn_gemv_f32_k<6><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy); break;
+            case 7: fn_gemv_f32_k<7><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy); break;
+            default: fn_gemv_f32_k<8><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy); break;
+        }
     }
 }
 void fn_gemv_f32_tokens(const float * w, const float * x, float * y, int rows, int cols, int tokens, cudaStream_t s) { fn_gemv_f32_tokens_ld(w, x, y, rows, cols, tokens, rows, s); }

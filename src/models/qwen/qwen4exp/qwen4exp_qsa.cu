@@ -327,10 +327,11 @@ struct QsaPosSrc {
 };
 
 __global__ void qsa_query_norm_rope_dpos_k(const float * x, const float * weight, float * out, const float2 * tab,
-                                           const int * d_pos, int rows, int heads, int dim, int rotary, float eps) {
+                                           const int * d_pos, int rows, int heads, int dim, int rotary, float eps,
+                                           const int * d_dep = nullptr) {
     const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (row >= rows) return;
-    const int head = row % heads, token = row / heads, pos = *d_pos;
+    const int head = row % heads, token = row / heads, pos = *d_pos, tok_off = d_dep ? d_dep[token] : token;
     const float * src = x + (int64_t(token) * heads + head) * dim;
     float ss = 0.f;
     for (int d = lane; d < dim; d += 32) ss += src[d] * src[d];
@@ -340,7 +341,7 @@ __global__ void qsa_query_norm_rope_dpos_k(const float * x, const float * weight
     for (int d = lane; d < dim; d += 32) {
         float v = __fmul_rn(__fmul_rn(src[d], inv), weight[d]);
         if (d < rotary) {
-            const float2 cs = tab[int64_t(pos + token) * half + d % half];
+            const float2 cs = tab[int64_t(pos + tok_off) * half + d % half];
             const float cosine = cs.x, sine = cs.y;
             const int od = d < half ? d + half : d - half;
             const float other = __fmul_rn(__fmul_rn(src[od], inv), weight[od]);
@@ -351,25 +352,35 @@ __global__ void qsa_query_norm_rope_dpos_k(const float * x, const float * weight
 }
 
 __global__ void expand_selection_batch(const uint64_t * sorted, int32_t * positions, uint8_t * valid,
-                                       int width, int sorted_stride, QsaPosSrc pos_src, int ratio) {
+                                       int width, int sorted_stride, QsaPosSrc pos_src, int ratio,
+                                       const int * d_dep = nullptr, const int * d_par = nullptr) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    __shared__ int path[16];
+    if (d_par && threadIdx.x == 0) {
+        int tmp[16], plen = 0;
+        for (int a = t; a >= 0 && plen < 16; a = d_par[a]) tmp[plen++] = a;
+        for (int k = 0; k < plen; ++k) path[k] = tmp[plen - 1 - k];
+    }
+    if (d_par) __syncthreads();
     if (i >= width) return;
-    const int query_position = pos_src.get() + t;
+    const int pos0 = pos_src.get();
+    const int query_position = pos0 + (d_dep ? d_dep[t] : t);
     const int complete = (query_position + 1) / ratio, tail = (query_position + 1) % ratio;
+    auto map_pos = [&](int lp) { return (!d_par || lp < pos0) ? lp : (pos0 + path[lp - pos0]); };
     sorted += int64_t(t) * sorted_stride; positions += int64_t(t) * width; valid += int64_t(t) * width;
     if (i < tail) {
-        positions[i] = complete * ratio + i;
+        positions[i] = map_pos(complete * ratio + i);
         valid[i] = 1;
         return;
     }
     const int rank = i - tail;
     if (rank < complete * ratio) {
         const int block = int(~uint32_t(sorted[rank / ratio]));
-        positions[i] = block * ratio + rank % ratio;
+        positions[i] = map_pos(block * ratio + rank % ratio);
         valid[i] = 1;
         return;
     }
-    positions[i] = query_position + 1 + rank - complete * ratio;
+    positions[i] = d_par ? (pos0 + 16) : (query_position + 1 + rank - complete * ratio);
     valid[i] = 0;
 }
 
@@ -429,12 +440,12 @@ __global__ void __launch_bounds__(1024) topk_sorted_k(const uint64_t * keys, uin
 // score_pack_fixed_k with the score bits only: the key's low word is ~block, i.e. the index
 template<int RB, int QT, int W>
 __global__ void __launch_bounds__(32 * W) score_bits_k(const float * pooled_keys, const float * query, uint32_t * scores,
-                                                     int blocks, int tokens, QsaPosSrc pos_src, int ratio) {
+                                                     int blocks, int tokens, QsaPosSrc pos_src, int ratio, bool committed_only = false) {
     constexpr int H = 4, DIM = 128, J = DIM / 32;
     __shared__ float4 qs[QT][H][32];
     const int lane = threadIdx.x, t0 = blockIdx.y * QT, block0 = (blockIdx.x * W + threadIdx.y) * RB;
     const int first_position = pos_src.get();
-    const int active_blocks = pos_src.dp ? min(blocks, (first_position + tokens) / ratio) : blocks;
+    const int active_blocks = pos_src.dp ? min(blocks, committed_only ? (first_position / ratio) : ((first_position + tokens) / ratio)) : blocks;
     const int nq = min(QT, tokens - t0);
     for (int i = threadIdx.y * 32 + lane; i < nq * H * 32; i += 32 * W) {
         const int qi = i / (H * 32), h = (i / 32) % H, m = i % 32;
@@ -569,11 +580,11 @@ __global__ void __launch_bounds__(256) score_bits_tc_k(const float * pooled_keys
 // topk_sorted_k on score bits: the need-th largest key is (T << 32 | ~i) for the threshold score T; three radix passes
 // (11, 11, 10 bits) find T and how many keys equal to T it takes (r); ties go by index, smallest first, as the key order does.
 __global__ void __launch_bounds__(1024) topk_bits_k(const uint32_t * scores, uint64_t * out, int blocks, QsaPosSrc pos_src,
-                                                    int ratio, int need_cap) {
+                                                    int ratio, int need_cap, const int * d_dep = nullptr) {
     using Scan = cub::BlockScan<int, 1024>;
     __shared__ typename Scan::TempStorage scan;
     const int t = blockIdx.x, tid = threadIdx.x;
-    const int complete = (pos_src.get() + t + 1) / ratio, need = min(complete, need_cap);
+    const int complete = (pos_src.get() + (d_dep ? d_dep[t] : t) + 1) / ratio, need = min(complete, need_cap);
     if (need <= 0) return;
     scores += int64_t(t) * blocks; out += int64_t(t) * kTopkCap;
     __shared__ unsigned hist[2048];
@@ -1051,6 +1062,10 @@ void QsaIndexer::append(const float * raw_keys, int tokens, const float * key_no
     keys_.normalize_new(key_norm, rotary_, theta_, epsilon_, stream);
 }
 
+const float2 * QsaIndexer::prepare_rope(int max_pos, cudaStream_t stream) {
+    return fn_rope_positions(int64_t(max_pos), rotary_, theta_, stream);
+}
+
 void QsaIndexer::append_dpos(const float * raw_keys, int tokens, const float * key_norm, const int * d_pos, int max_pos, cudaStream_t stream) {
     if (!key_norm || !d_pos) throw std::invalid_argument("QSA indexer dpos: missing key norm or d_pos");
     keys_.append_norm_dpos(raw_keys, tokens, key_norm, rotary_, theta_, epsilon_, d_pos, max_pos, stream);
@@ -1178,6 +1193,93 @@ QsaDeviceSelection QsaIndexer::select_batch_dpos(const float * raw_queries, cons
     topk_bits_k<<<tokens, 1024, 0, stream>>>(bits, scratch.sorted, blocks, QsaPosSrc{0, d_pos}, ratio_, need_cap);
     expand_selection_batch<<<dim3((width + 255) / 256, tokens), 256, 0, stream>>>(
         scratch.sorted, scratch.positions, scratch.valid, width, kTopkCap, QsaPosSrc{0, d_pos}, ratio_);
+    ck(cudaPeekAtLastError());
+    return {scratch.positions, scratch.valid, width};
+}
+
+namespace {
+__global__ void qsa_tree_extra_blocks_k(const float * raw, const float * raw_saved, const float * k_norm, const float * query,
+                                        uint32_t * scores, const int * d_pos, const int * d_par, const float2 * tab,
+                                        int blocks, int ratio, int dim, int ring, int rotary, float epsilon) {
+    constexpr int H = 4;
+    const int t = blockIdx.x, lane = threadIdx.x;
+    const int pos0 = *d_pos;
+    __shared__ int path[16], plen_s;
+    __shared__ float pool_sh[128];
+    if (lane == 0) {
+        int tmp[16], plen = 0;
+        for (int a = t; a >= 0 && plen < 16; a = d_par[a]) tmp[plen++] = a;
+        for (int i = 0; i < plen; ++i) path[i] = tmp[plen - 1 - i];
+        plen_s = plen;
+    }
+    __syncwarp();
+    const int plen = plen_s;
+    const int b0 = pos0 / ratio, b1 = (pos0 + plen) / ratio;
+    const int half = rotary / 2;
+    for (int b = b0; b < b1 && b < blocks; ++b) {
+        for (int d = lane; d < dim; d += 32) {
+            auto key_at = [&](int lp) {
+                return lp < pos0 ? raw[int64_t(lp % ring) * dim + d] : raw_saved[int64_t(path[lp - pos0]) * dim + d];
+            };
+            float sum = key_at(b * ratio);
+            for (int r = 1; r < ratio; ++r) sum = __fadd_rn(sum, key_at(b * ratio + r));
+            pool_sh[d] = __fmul_rn(sum, 1.f / ratio);
+        }
+        __syncwarp();
+        float ss = 0.f;
+        for (int d = lane; d < dim; d += 32) ss += pool_sh[d] * pool_sh[d];
+        for (int delta = 16; delta; delta >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, delta);
+        const float inv = rsqrtf(ss / dim + epsilon);
+        float kreg[4];
+        for (int k = 0; k < 4; ++k) {
+            const int d = lane + 32 * k;
+            float val = __fmul_rn(__fmul_rn(pool_sh[d], inv), k_norm[d]);
+            if (d < rotary) {
+                const float2 cs = tab[int64_t(b) * ratio * half + d % half];
+                const int other = d < half ? d + half : d - half;
+                const float paired = __fmul_rn(__fmul_rn(pool_sh[other], inv), k_norm[other]);
+                val = d < half ? val * cs.x - paired * cs.y : val * cs.x + paired * cs.y;
+            }
+            kreg[k] = val;
+        }
+        float total = 0.f;
+        for (int h = 0; h < H; ++h) {
+            const float * q = query + (int64_t(t) * H + h) * dim;
+            float dot = 0.f;
+            for (int k = 0; k < 4; ++k) dot = fmaf(kreg[k], q[lane + 32 * k], dot);
+            for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+            if (lane == 0) total += fmaxf(dot, 0.f);
+        }
+        if (lane == 0) scores[int64_t(t) * blocks + b] = __float_as_uint(total == 0.f ? 0.f : total);
+    }
+}
+}  // namespace
+
+QsaDeviceSelection QsaIndexer::select_batch_tree_dpos(const float * raw_queries, const float * query_norm,
+                                                       const float * raw_keys_saved, const int * d_pos,
+                                                       const int * d_dep, const int * d_par, const float * key_norm,
+                                                       int max_pos, int tokens, QsaBatchScratch & scratch, cudaStream_t stream) {
+    const int blocks = std::min(scratch.max_blocks, (max_pos + tokens) / ratio_);
+    const int width = scratch.width_cap;
+    const int need_cap = (width - 1) / ratio_ + 1;
+    if (!raw_queries || !query_norm || !raw_keys_saved || !d_pos || !d_dep || !d_par || !key_norm ||
+        tokens <= 0 || tokens > 16 || tokens > scratch.max_queries || !scratch.lean || heads_ != 4 || dim_ != 128 ||
+        blocks <= 0 || need_cap > kTopkCap)
+        throw std::invalid_argument("QSA indexer tree dpos: invalid query batch");
+    const float2 * tab = fn_rope_positions(int64_t(max_pos) + tokens, rotary_, theta_, stream);
+    if (!tab) throw std::runtime_error("QSA indexer tree dpos: RoPE table unavailable inside capture");
+    const int rows = heads_ * tokens;
+    qsa_query_norm_rope_dpos_k<<<(rows + 7) / 8, 256, 0, stream>>>(
+        raw_queries, query_norm, scratch.query, tab, d_pos, rows, heads_, dim_, rotary_, epsilon_, d_dep);
+    uint32_t * bits = reinterpret_cast<uint32_t *>(scratch.keys);
+    score_bits_k<4, 16, 8><<<dim3(unsigned((blocks + 31) / 32), unsigned((tokens + 15) / 16)), dim3(32, 8), 0, stream>>>(
+        keys_.normalized(), scratch.query, bits, blocks, tokens, QsaPosSrc{0, d_pos}, ratio_, true);
+    qsa_tree_extra_blocks_k<<<tokens, 32, 0, stream>>>(
+        keys_.raw(), raw_keys_saved, key_norm, scratch.query, bits, d_pos, d_par, tab, blocks, ratio_, dim_,
+        keys_.ring(), rotary_, epsilon_);
+    topk_bits_k<<<tokens, 1024, 0, stream>>>(bits, scratch.sorted, blocks, QsaPosSrc{0, d_pos}, ratio_, need_cap, d_dep);
+    expand_selection_batch<<<dim3((width + 255) / 256, tokens), 256, 0, stream>>>(
+        scratch.sorted, scratch.positions, scratch.valid, width, kTopkCap, QsaPosSrc{0, d_pos}, ratio_, d_dep, d_par);
     ck(cudaPeekAtLastError());
     return {scratch.positions, scratch.valid, width};
 }

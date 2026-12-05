@@ -1,9 +1,158 @@
 #include "quant_u4h_launch.cuh"  // split from quant.cu: dense u4h_launch for Q6_K (also stored tiled), IQ3_S, IQ3_XXS
 
+namespace {
+template <bool DT>
+__global__ void __launch_bounds__(128) k6_mma_hc_up_mix_rs_k(
+    const uint8_t * __restrict__ w6, const __half2 * __restrict__ kr, const __half * __restrict__ lowh,
+    const float * __restrict__ rs_x, const float * __restrict__ rs, const float * __restrict__ gamma,
+    float * __restrict__ mixed, __half * __restrict__ mixed_h, int h, int nc) {
+    const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int row_base = int(blockIdx.x) * 16;
+    if (row_base >= h) return;
+    const int s = warp;  // stream 0..3
+    const int ra = s * h + min(row_base + g, h - 1), rb = s * h + min(row_base + g + 8, h - 1);
+    const uint32_t NEG1024 = 0xE400E400u;
+    float c[4] = {};
+    for (int sb = t; sb < 8; sb += 4) {
+        uint4 x[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[i] = make_uint4(0, 0, 0, 0);
+        if (g < nc) {
+            const uint4 * xp = reinterpret_cast<const uint4 *>(lowh + int64_t(g) * 256 + int64_t(sb) * 32);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x[i] = __ldg(&xp[i]);
+        }
+        U4hTile<7, false, DT> q;
+        q.load(w6, kr, 256, ra, rb, sb, 8, true);
+        auto deq = [&](uint32_t w, uint32_t sel, uint32_t su, uint32_t mu) {
+            return hfma2u(hadd2u(__byte_perm(w, 0x64646464u, sel), NEG1024), su, mu);
+        };
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            uint32_t wa4[4], wb4[4];
+            q.codes(hh, sb, true, nullptr, wa4, wb4);
+            const uint4 xa = x[2 * hh], xb = x[2 * hh + 1];
+            const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t d0 = deq(wa4[u], 0x5140, q.sa[hh], q.ma[hh]), d1 = deq(wb4[u], 0x5140, q.sb[hh], q.mb[hh]),
+                               d2 = deq(wa4[u], 0x5342, q.sa[hh], q.ma[hh]), d3 = deq(wb4[u], 0x5342, q.sb[hh], q.mb[hh]);
+                mma_f16(c, d0, d1, d2, d3, xw[2 * u], xw[2 * u + 1]);
+            }
+        }
+    }
+    __shared__ float sm[4][8][16];
+    sm[s][2 * t][g] = c[0];
+    sm[s][2 * t + 1][g] = c[1];
+    sm[s][2 * t][g + 8] = c[2];
+    sm[s][2 * t + 1][g + 8] = c[3];
+    __syncthreads();
+    const int col = tid >> 4, dr = tid & 15, j = row_base + dr;
+    if (col < nc && j < h) {
+        float sum = 0.f;
+#pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const int64_t at = (int64_t(col) * 4 + st) * h + j;
+            const float normed = __fmul_rn(__fmul_rn(rs_x[at], rs[col * 4 + st]), gamma[st * h + j]);
+            const float gate = 1.f / (1.f + expf(-sm[st][col][dr]));
+            sum = __fadd_rn(sum, __fmul_rn(normed, gate));
+        }
+        const float v = sum * 0.25f;
+        const int64_t oi = int64_t(col) * h + j;
+        mixed[oi] = v;
+        if (mixed_h) mixed_h[oi] = __float2half_rn(v);
+    }
+}
+
+template <bool DT>
+__global__ void __launch_bounds__(256) k6_rescore_argmax_k(
+    const uint8_t * __restrict__ w6, const __half2 * __restrict__ kr, const __half * __restrict__ xh,
+    const uint32_t * __restrict__ cand, int k, uint32_t * __restrict__ out) {
+    __shared__ float red[8][32][2];
+    __shared__ float sv[16];
+    const int c = int(blockIdx.x), lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int nb = k / 32;
+    const uint32_t ra = cand[c * 16 + g], rb = cand[c * 16 + g + 8];
+    const uint32_t NEG1024 = 0xE400E400u;
+    float acc[4] = {};
+    for (int s0 = warp * 4; s0 < nb; s0 += 32) {
+        const int s = s0 + t;
+        uint4 x[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[i] = make_uint4(0, 0, 0, 0);
+        if (g == 0) {
+            const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(c) * k + int64_t(s) * 32);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x[i] = __ldg(&xp[i]);
+        }
+        U4hTile<7, false, DT> q;
+        q.load(w6, kr, k, int(ra), int(rb), s, nb, true);
+        auto deq = [&](uint32_t w, uint32_t sel, uint32_t su, uint32_t mu) {
+            return hfma2u(hadd2u(__byte_perm(w, 0x64646464u, sel), NEG1024), su, mu);
+        };
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            uint32_t wa4[4], wb4[4];
+            q.codes(h, s, true, nullptr, wa4, wb4);
+            const uint4 xa = x[2 * h], xb = x[2 * h + 1];
+            const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t d0 = deq(wa4[u], 0x5140, q.sa[h], q.ma[h]), d1 = deq(wb4[u], 0x5140, q.sb[h], q.mb[h]),
+                               d2 = deq(wa4[u], 0x5342, q.sa[h], q.ma[h]), d3 = deq(wb4[u], 0x5342, q.sb[h], q.mb[h]);
+                mma_f16(acc, d0, d1, d2, d3, xw[2 * u], xw[2 * u + 1]);
+            }
+        }
+    }
+    red[warp][lane][0] = acc[0];
+    red[warp][lane][1] = acc[2];
+    __syncthreads();
+    if (warp == 0 && t == 0) {
+        float v0 = 0.f, v2 = 0.f;
+        for (int w2 = 0; w2 < 8; ++w2) {
+            v0 += red[w2][lane][0];
+            v2 += red[w2][lane][1];
+        }
+        sv[g] = v0;
+        sv[g + 8] = v2;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bv = sv[0];
+        uint32_t bi = cand[c * 16];
+        for (int j = 1; j < 16; ++j) {
+            const uint32_t id = cand[c * 16 + j];
+            if (sv[j] > bv || (sv[j] == bv && id < bi)) bv = sv[j], bi = id;
+        }
+        out[c] = bi;
+    }
+}
+} // namespace
+
 namespace tqllm_cuda {
 TQ_U4H_BOTH(7);
 TQ_U4H_LAUNCH(float, 7, true);
 TQ_U4H_LAUNCH(__nv_bfloat16, 7, true);
 TQ_U4H_BOTH(4);
 TQ_U4H_BOTH(5);
+
+void k6_rescore_argmax(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * xh,
+                       const uint32_t * cand, int k, int ncols, uint32_t * out, cudaStream_t s) {
+    if (!w6 || !kr || !xh || !cand || !out || k <= 0 || k % 256 || ncols <= 0)
+        throw std::invalid_argument("k6_rescore_argmax: invalid argument");
+    const auto * kh = reinterpret_cast<const __half2 *>(kr);
+    if (tiled) k6_rescore_argmax_k<true><<<ncols, 256, 0, s>>>(w6, kh, xh, cand, k, out);
+    else k6_rescore_argmax_k<false><<<ncols, 256, 0, s>>>(w6, kh, xh, cand, k, out);
+}
+
+void k6_mma_hc_up_mix_rs(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * lowh,
+                         const float * rs_x, const float * rs, const float * gamma,
+                         float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t s) {
+    if (!w6 || !kr || !lowh || !rs_x || !rs || !gamma || !mixed || h <= 0 || h % 16 || ncols < 1 || ncols > 8)
+        throw std::invalid_argument("k6_mma_hc_up_mix_rs: invalid shape");
+    const unsigned grid = unsigned((h + 15) / 16);
+    const auto * kh = reinterpret_cast<const __half2 *>(kr);
+    if (tiled) k6_mma_hc_up_mix_rs_k<true><<<grid, 128, 0, s>>>(w6, kh, lowh, rs_x, rs, gamma, mixed, mixed_h, h, ncols);
+    else k6_mma_hc_up_mix_rs_k<false><<<grid, 128, 0, s>>>(w6, kh, lowh, rs_x, rs, gamma, mixed, mixed_h, h, ncols);
+}
 } // namespace tqllm_cuda

@@ -259,12 +259,13 @@ namespace {
 // log p(c | parent's candidate) = softmax of score[d][parent cand][.] (d == 1: the anchor row 0). Writes the verify
 // block: tok[0] = anchor, then budget nodes parent-before-child, with parents and depths.
 __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const uint32_t * anchor, int B, int budget,
-                              uint32_t * tok, int * par, int * dep, float inv_temp) {
+                              uint32_t * tok, int * par, int * dep, float inv_temp, float min_prob) {
     if (threadIdx.x || blockIdx.x) return;
     constexpr int MAXN = 16, POOL = 256;
     float nlp[MAXN], plp[POOL];
     int ncand[MAXN], ndep[MAXN], pd[POOL], pc[POOL], pp[POOL], np = 0, n = 1;
     tok[0] = *anchor, par[0] = -1, dep[0] = 0, nlp[0] = 0.f, ncand[0] = 0, ndep[0] = 0;
+    for (int i = 1; i <= budget && i < MAXN; ++i) dep[i] = -1;
     auto push = [&](int node) {
         const int d = ndep[node] + 1;
         if (d >= B) return;
@@ -280,10 +281,12 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
         }
     };
     push(0);
+    const float log_min = min_prob > 0.f ? logf(min_prob) : -1e30f;
     while (n < budget + 1 && n < MAXN && np > 0) {
-        int b = 0;
-        for (int i = 1; i < np; ++i)
-            if (plp[i] > plp[b]) b = i;
+        int b = -1;
+        for (int i = 0; i < np; ++i)
+            if (b < 0 || plp[i] > plp[b]) b = i;
+        if (n >= 2 && plp[b] < log_min) break;
         tok[n] = idx[pd[b] * 16 + pc[b]], par[n] = pp[b], dep[n] = pd[b];
         nlp[n] = plp[b], ncand[n] = pc[b], ndep[n] = pd[b];
         --np, plp[b] = plp[np], pd[b] = pd[np], pc[b] = pc[np], pp[b] = pp[np];
@@ -311,8 +314,8 @@ void dflash_chain(const uint32_t * idx, const float * score, int want, uint32_t 
 }
 
 void dflash_tree(const uint32_t * idx, const float * score, const uint32_t * anchor, int B, int budget, uint32_t * tok,
-                 int * par, int * dep, cudaStream_t s) {
-    dflash_tree_k<<<1, 32, 0, s>>>(idx, score, anchor, B, budget, tok, par, dep, 1.f);
+                 int * par, int * dep, cudaStream_t s, float inv_temp, float min_prob) {
+    dflash_tree_k<<<1, 32, 0, s>>>(idx, score, anchor, B, budget, tok, par, dep, inv_temp, min_prob);
 }
 
 void gather_path(const PathGather * descs, int n, const int * cols, int k, int pos, cudaStream_t s) {
