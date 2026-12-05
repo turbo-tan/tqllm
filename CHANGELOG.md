@@ -3,6 +3,16 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Fixed
+- Flash-Next / Qwen4: a layer-major prefill that failed after a multi-chunk prompt left the server without its MTP expert
+  bank (the prompt clears it for room, only the catch-up rebuilds it, and the refill of the borrowed banks took that
+  memory): every later request failed with "out of memory: expert bank upload of 500 MiB for layer 40" until restart.
+  The failed prefill's cleanup now rebuilds the MTP bank before the refill. The staged-group rule from #143 is
+  `stage_kept()` in `prefill_plan.hpp`, pinned in `test-prefill-plan` with the layouts of an FNT file whose down
+  projections alternate FNT8/512 and Q6_K between layers.
+
 ## 2.1.0 (2026-12-05)
 
 ### Fixed

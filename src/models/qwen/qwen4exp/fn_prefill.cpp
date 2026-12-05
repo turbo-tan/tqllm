@@ -253,8 +253,8 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     // the groups already queued stay (copied before the routing was known); the rest of the plan is the routed experts
     // the bank does not hold. Discard any stale plan left by an earlier layer when this layer did not call stage_begin
     // (e.g. a full-bank layer following a partial-bank or borrowed layer).
-    if (!needs_stage || st.layer != layer || st.cache != &cache) { st.plan.clear(); st.issued = 0; }
-    st.plan.resize(std::min(st.plan.size(), size_t(st.issued) * size_t(st.K)));
+    st.plan.resize(tqllm::stage_kept(needs_stage && st.layer == layer && st.cache == &cache, st.plan.size(), st.issued, st.K));
+    if (st.plan.empty()) st.issued = 0;
     std::vector<char> planned(size_t(E), 0); for (int e : st.plan) planned[size_t(e)] = 1;
     std::vector<int> hot;
     // without a prepacked file every routed expert goes through the bank (prepare loads the missing ones)
