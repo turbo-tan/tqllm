@@ -15,6 +15,14 @@ static int failures = 0;
 static void check(bool ok, const std::string & what) { if (!ok) { std::printf("FAIL %s\n", what.c_str()); ++failures; } }
 
 int main() {
+    {   // V100: Unsloth UD expert types (IQ4_XS gate / up, Q4_K down) are refused, trellis (FNT-512, TQT) served
+        using namespace tqllm;
+        check(!flashnext::volta_expert_types_ok(GGML_IQ4_XS, GGML_IQ4_XS, GGML_Q4_K), "volta refuses UD-IQ4_XS experts");
+        check(flashnext::volta_expert_types_ok(GGML_FNT7G512, GGML_FNT7G512, GGML_FNT7G512), "volta serves FNT-512 experts");
+        check(flashnext::volta_expert_types_ok(GGML_TQT, GGML_TQT, GGML_TQT), "volta serves TQT experts");
+        check(!flashnext::volta_expert_types_ok(GGML_FNT7G512, GGML_FNT7G512, GGML_Q4_K), "volta refuses a mixed set");
+        check(flashnext::volta_expert_refusal().find("TQ_XS") != std::string::npos, "refusal names the file to use");
+    }
     {  // --split layer, np > 1: every rank must pick the same draft count (11-30 "the ranks diverged" at np 8)
         const std::vector<int> per_rank{86, 122};  // rank 0's layers' smallest bank, rank 1's
         const int alone0 = batch_drafts(2, 6, 8, per_rank[0], 512), alone1 = batch_drafts(2, 6, 8, per_rank[1], 512);

@@ -3,6 +3,7 @@
 // Flash-Next decode decisions that change exactness or memory, as pure functions (no CUDA) so tests/decode_rules.cpp can
 // check them on any machine.
 #include "image_cache_key.hpp"
+#include "gguf.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -1032,4 +1033,16 @@ inline std::vector<int> image_rope_positions(int P, const std::vector<ImageSpan>
     return pos;
 }
 
+
+// GPUs without the sm_80 tensor-core shapes (V100): routed-expert types checked end to end there (five known answers) are
+// the trellis ones (FNT / TQT: the TQ_XS / TQT files). Qwen4-35B-A3B's Unsloth UD-IQ4_XS file (IQ4_XS gate / up, Q4_K
+// down) answered garbage on a V100 in 2.0.0 and 2.1.0, so such files are refused there with a message, not served.
+inline bool volta_expert_types_ok(uint32_t gate, uint32_t up, uint32_t down) {
+    return tqllm::gguf_is_trellis(gate) && tqllm::gguf_is_trellis(up) && tqllm::gguf_is_trellis(down);
+}
+inline std::string volta_expert_refusal() {
+    return "this model's routed experts are not in a trellis format (FNT / TQT), and only those give correct answers on GPUs "
+           "below sm_80 (Tesla V100) in this release (Unsloth UD files gave wrong text there); use the TQ_XS or TQT file of "
+           "this model, or a GPU with compute capability 8.0 or newer";
+}
 }  // namespace tqllm::flashnext

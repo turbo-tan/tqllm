@@ -322,6 +322,13 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
             trunk_cpu_auto = true;
         if (trunk_cpu_fmt && trunk_cpu_auto) break;
     }
+    if (!tqllm::has_mma_m16n8())
+        for (int l = 0; l < c.layers; ++l) {
+            if (run.split && !run.lr.owns(uint32_t(l))) continue;
+            const auto pl = checkpoint.expert_payload(l, 0);
+            require(tqllm::flashnext::volta_expert_types_ok(uint32_t(pl[0].type), uint32_t(pl[1].type), uint32_t(pl[2].type)),
+                    tqllm::flashnext::volta_expert_refusal());
+        }
     run.trunk_cpu_fmt = trunk_cpu_fmt;
     run.trunk_cpu_auto = trunk_cpu_auto;
     // One sequence: adaptive draft length (stop below a 0.9 draft probability, next-layer prediction for 6-token blocks):
