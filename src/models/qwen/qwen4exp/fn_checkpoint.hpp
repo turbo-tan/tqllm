@@ -840,7 +840,7 @@ public:
         tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, input.p, config.hidden, nullptr);
         r.m.fmt->matvec_f32(r.m, input.p, output.p, 1, nullptr);
         if (conf) {
-            Device<uint32_t> pack(2);
+            Device<uint32_t> pack(2 + tqllm_cuda::kFnSoftmaxPeakScratch);  // id, peak, scratch
             tqllm_cuda::fn_softmax_peak(output.p, int(V), reinterpret_cast<float *>(pack.p + 1), nullptr, pack.p);
             const auto got = pack.get();
             std::memcpy(conf, &got[1], sizeof(float));
@@ -901,7 +901,7 @@ public:
         tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, input.p, config.hidden, nullptr);
         r.m.fmt->matvec_f32(r.m, input.p, output.p, 1, nullptr);
         if (conf) {
-            Device<uint32_t> pack(2);
+            Device<uint32_t> pack(2 + tqllm_cuda::kFnSoftmaxPeakScratch);  // id, peak, scratch
             tqllm_cuda::fn_softmax_peak(output.p, int(ids->size()), reinterpret_cast<float *>(pack.p + 1), nullptr, pack.p);
             const auto got = pack.get();
             std::memcpy(conf, &got[1], sizeof(float));

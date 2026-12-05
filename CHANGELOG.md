@@ -13,6 +13,13 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   `stage_kept()` in `prefill_plan.hpp`, pinned in `test-prefill-plan` with the layouts of an FNT file whose down
   projections alternate FNT8/512 and Q6_K between layers.
 
+### Changed
+- Flash-Next (Qwen4-35B-A3B) decode: fewer kernel launches per step, the same bits. The fused HC mixer kernels
+  (`hc_down_inject_bf16x` / `hc_up_mix_bf16`) also run when a side branch is on, on every arch (sm_80+ ran five
+  launches per mixer there); the MTP draft softmax peak and its argmax run on 32 blocks instead of one (33 -> 10 us
+  per draft). RTX 3090, one 600-token decode (nsys): 1437 -> 1110 kernels per step; decode +6.6 % on short prompts and
+  +6.1 % at 32K on an FNT8/512 experts file (128K context, MTP drafts), +5.5 % short on Q4_K_M; greedy text identical.
+
 ## 2.1.1 (2026-12-05)
 
 2.1.0 was tagged but not published (a decode regression on 16 GB cards); 2.1.1 is 2.1.0 with the fix below.
