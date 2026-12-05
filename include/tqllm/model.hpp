@@ -68,6 +68,7 @@ public:
     std::string fit_note() const;  // what the memory fit chose instead of the defaults (KV, context, buffers), or empty
     std::string kernels() const;   // the kernel families the load picked (Inkling-2-Mini CUDA: experts / dense), or empty
     bool incremental() const;  // spec_begin / spec_advance / spec_finish available (chunked prefill), with or without a drafter
+    bool available() const noexcept;  // false if the engine has lost its layer-split transport
     void select_slot(int slot);
     // Image embeddings for the next spec_begin on the active slot: prompt tokens [at, at + nx * ny) are placeholders;
     // emb: device FP32 [nx * ny][hidden_size()], complete when called (vision models, mmproj encoders).

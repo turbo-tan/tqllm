@@ -63,6 +63,7 @@ bool Model::kv_idle_pending() const { return impl_->e->kv_idle_pending(); }
 bool Model::kv_idle_step() { return impl_->e->kv_idle_step(); }
 bool Model::has_drafter() const { return impl_->e->has_drafter(); }
 bool Model::native_mtp() const { return impl_->e->native_mtp(); }
+bool Model::available() const noexcept { return impl_->e->available(); }
 bool Model::adaptive_depth() const { return impl_->e->adaptive_depth(); }
 std::string Model::fit_note() const { return impl_->e->note; }
 std::string Model::kernels() const { return impl_->e->kernels(); }

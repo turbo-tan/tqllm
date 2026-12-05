@@ -106,6 +106,17 @@ static int rank_main(int rank, int port) {
     tp.ctl_send(&done, sizeof done);
     tp.ctl_recv(&peer_done, sizeof peer_done);
     check(peer_done == 0, "the other rank passed");
+    if (rank == 0) {
+        uint32_t * token = nullptr;
+        cudaMalloc(&token, sizeof(*token));
+        tp.broadcast(token, sizeof(*token), 1, s);  // the peer closes instead of furnishing a token
+        tp.ctl_send(&done, sizeof done);
+        check(cudaStreamSynchronize(s) == cudaSuccess && !tp.alive(), "a receive released by shutdown leaves the transport unavailable");
+        cudaFree(token);
+    } else {
+        tp.ctl_recv(&peer_done, sizeof peer_done);
+        tp.shutdown();
+    }
     cudaStreamDestroy(s);
     std::printf("rank %d: %s\n", rank, failures ? "FAIL" : "ok");
     return failures ? 1 : 0;

@@ -184,6 +184,7 @@ public:
     ~LockstepEngine() override {
         try { stop_followers(); } catch (...) {}
     }
+    bool available() const noexcept override { return ch_->alive(); }
     uint32_t step(uint32_t id, uint32_t pos, bool sample, float * capture) override {
         if (capture) throw std::runtime_error("--split layer: hidden-state capture is single-GPU only");
         call(lockstep::Writer(lockstep::Op::step).put(id).put(pos).put(uint8_t(sample)));
@@ -295,6 +296,7 @@ private:
     void call(const lockstep::Writer & w) {
         if (rank_ != 0) throw std::runtime_error("lockstep: rank 1 takes calls from rank 0 only (follow())");
         if (stopped_) throw std::runtime_error("lockstep: rank 1 was stopped");
+        if (!available()) throw std::runtime_error("--split layer: rank link is unavailable");
         try { w.send(*ch_); }
         catch (...) { ch_->shutdown(); throw; }
     }

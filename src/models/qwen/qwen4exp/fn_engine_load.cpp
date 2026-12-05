@@ -919,8 +919,15 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                                         run.prompt_cache ? "on" : "off", slots_.size(), kept / 1e9, avail / 1e9);
               else std::fprintf(stderr, "tqllm: prompt cache on (default; --prompt-cache off turns it off)\n");
           }
-      }
-      { size_t fr_a = 0, tot_a = 0; ck(cudaMemGetInfo(&fr_a, &tot_a));
+       }
+       if (run.split) {
+           const uint8_t want = run.prompt_cache;
+           uint8_t ranks[tqllm::TpComm::kMaxRanks] = {};
+           run.split->ctl_all_gather(&want, ranks, sizeof want);
+           run.prompt_cache = std::all_of(ranks, ranks + run.split->world(), [](uint8_t rank) { return rank != 0; });
+           if (want && !run.prompt_cache) std::fprintf(stderr, "tqllm: --split layer: prompt cache off on all ranks (another rank declined it)\n");
+       }
+       { size_t fr_a = 0, tot_a = 0; ck(cudaMemGetInfo(&fr_a, &tot_a));
         if (slots_.size() == 1 && !run.small_card && !std::getenv("TQFN_ARENA_MB") && fr_a >= (size_t(3) << 30))
             f.arena_decode = std::max(f.arena_decode, std::min(f.arena_prefill, size_t(512) << 20)); }
       if (f.arena.size != f.arena_decode) {  // start the first request as every later one: decode-sized arena, more room to borrow

@@ -73,8 +73,11 @@ void TpComm::broadcast(void * buf, size_t bytes, int root, cudaStream_t s) { imp
 void TpComm::all_gather(const void * send, void * recv, size_t bytes, cudaStream_t s) { impl_->live(); nck(ncclAllGather(send, recv, bytes, ncclUint8, impl_->comm, s), "all-gather"); }
 void TpComm::send(const void * buf, size_t bytes, int peer, cudaStream_t s) { impl_->live(); nck(ncclSend(buf, bytes, ncclUint8, peer, impl_->comm, s), "send"); }
 void TpComm::recv(void * buf, size_t bytes, int peer, cudaStream_t s) { impl_->live(); nck(ncclRecv(buf, bytes, ncclUint8, peer, impl_->comm, s), "recv"); }
-bool TpComm::alive() const { return !impl_->aborted; }
-void TpComm::shutdown() noexcept { impl_->ctl->shutdown_all(); }
+bool TpComm::alive() const noexcept { return !impl_->aborted; }
+void TpComm::shutdown() noexcept {
+    impl_->aborted = true;
+    impl_->ctl->shutdown_all();
+}
 void TpComm::group_begin() { nck(ncclGroupStart(), "group start"); }
 void TpComm::group_end() { nck(ncclGroupEnd(), "group end"); }
 void TpComm::ctl_send(const void * buf, size_t bytes) {

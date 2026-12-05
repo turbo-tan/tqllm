@@ -721,6 +721,20 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             grid = whole.chunk; block = whole.block;
             // --split layer, one sequence: the split pipeline's own constant grid (kSplitTurnGrid)
             if (f_.cp->run.split && f_.cp->run.head_only && !f_.cp->run.tune.chunk_set) grid = kSplitTurnGrid;  // the same on every rank
+        }
+        if (image_split && turn && checkpoint.run.tune.chunk_set) {
+            const int shape[] = {chunk, block, grid};
+            int ranks[2][3] = {};
+            image_split->ctl_all_gather(shape, ranks, sizeof shape);
+            chunk = std::min(ranks[0][0], ranks[1][0]);
+            block = std::min(ranks[0][1], ranks[1][1]);
+            grid = std::min(ranks[0][2], ranks[1][2]);
+        } else if (split) {
+            int shape[] = {chunk, block, grid};
+            DecodeModel::split_agree(*split, shape, 3);
+            chunk = shape[0]; block = shape[1]; grid = shape[2];
+        }
+        if (turn) {
             // the plan's chunk below the grid only matters for a message longer than that chunk
             bool cut = false;
             for (int b = P0, e; b < P && !cut; b = e) { e = turn_chunk_end(starts, b, P, grid); cut = e - b > chunk; }
@@ -738,7 +752,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 bsnap = turn_block_kept_at(starts, P0, snap ? snap : P, grid, block);
             chunk = std::min(chunk, grid);
         }
-        if (f_.cp->run.split) { int cb[2] = {chunk, block}; DecodeModel::split_agree(*f_.cp->run.split, cb, 2); chunk = cb[0]; block = cb[1]; }
         if (f_.cp->run.split) DecodeModel::split_min(*f_.cp->run.split, &gsnap);  // every rank keeps the grid state, or none
         if (f_.cp->run.split) DecodeModel::split_min(*f_.cp->run.split, &bsnap);
         tu = tune_for(chunk, block); arena_req = tu.arena_bytes;

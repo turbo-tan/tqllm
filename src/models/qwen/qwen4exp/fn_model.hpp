@@ -227,6 +227,10 @@ static void split_from_last(tqllm::TpComm & tp, int * v, int n) {
     ck(cudaMemcpy(d, v, sizeof(int) * size_t(n), cudaMemcpyHostToDevice));
     tp.broadcast(d, sizeof(int) * size_t(n), tp.world() - 1, nullptr);
     ck(cudaMemcpy(v, d, sizeof(int) * size_t(n), cudaMemcpyDeviceToHost));
+    if (!tp.alive()) {
+        tp.shutdown();
+        throw std::runtime_error("--split layer: lost the rank link while receiving tokens");
+    }
 }
 // rank 0's values on every rank (decisions that depend on each card's free memory, e.g. the prefill chunk)
 static void split_agree(tqllm::TpComm & tp, int * v, int n) {

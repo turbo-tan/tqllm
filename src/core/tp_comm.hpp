@@ -26,7 +26,7 @@ public:
     void recv(void * buf, size_t bytes, int peer, cudaStream_t s);
     // the sends / recvs between group_begin and group_end go as one operation (both ranks post theirs in any order)
     void group_begin();
-    bool alive() const;  // false once the other rank went away (the communicator was aborted)
+    bool alive() const noexcept;  // false once the communicator is no longer usable
     void shutdown() noexcept;  // control link loss wakes both ranks and aborts their device communication
     void group_end();
     // host control channel (the bootstrap TCP connections, kept open): rank 0's ctl_send goes to every other rank (layer

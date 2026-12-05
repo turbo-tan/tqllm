@@ -17,6 +17,7 @@ struct Pipe : tqllm::ByteChannel {
         auto * c = static_cast<char *>(p);
         for (size_t i = 0; i < n; ++i) c[i] = q.front(), q.pop_front();
     }
+    bool alive() const noexcept override { return !closed; }
     void shutdown() noexcept override { closed = true; }
 };
 
@@ -120,7 +121,7 @@ int main() {
     tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*bad_pipe);
     threw = false;
     try { bad_rank.follow(); } catch (const std::exception &) { threw = true; }
-    check(threw && bad_pipe->closed, "unreadable image metadata closes the link instead of abandoning its sender");
+    check(threw && !bad_rank.available(), "unreadable image metadata closes the link and makes the engine unavailable");
     if (failures) { std::fprintf(stderr, "rank 0:\n%s\nrank 1:\n%s", l0->o.str().c_str(), l1->o.str().c_str()); return 1; }
     std::puts("lockstep: ok");
     return 0;
