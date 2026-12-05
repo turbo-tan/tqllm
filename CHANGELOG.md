@@ -5,6 +5,18 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 
 ## Unreleased
 
+### Fixed
+- Tesla V100 (`sm_70`): Qwen4-35B-A3B from an Unsloth UD file (IQ4_XS gate / up, Q4_K down experts) answered garbage
+  (2.0.0 listed it as supported without a run on the card). Such files are now refused at load on GPUs below sm_80
+  with a message naming the `TQ_XS` / `TQT` file to use; the `TQ_XS` file is unchanged (five known answers, V100-SXM2
+  16 GB). The MoE prefill also no longer offers the MMQ expert kernels below sm_80 (they have no device code there and
+  left their output unwritten); `test-volta-expert` checks it.
+
+### Process
+- AGENTS.md rule 14: a (model file, GPU) pair is listed as supported only after `tools/coherence_gate.py` passed on
+  that GPU (five known answers incl. an 8.6K-token needle, four questions at once, no garbage); the gate and its unit
+  tests (no GPU needed) are in `tools/`.
+
 ### Added
 - FNT8 with 512-weight groups (GGUF type 342): k = 8, 4 bits per weight (64-byte streams), for Qwen4-35B-A3B expert
   rows of 2048 / 512. Proposed by Scoobylolo in PR #135 (there as types 342-346 for k = 4..8); k = 4..7 keep the ids
