@@ -31,6 +31,19 @@ weights; improvement = their idea, extended or re-implemented by us.
 | Prompt-lookup drafting (`--lookup`) | Apoorv Saxena, [prompt-lookup-decoding](https://github.com/apoorvumang/prompt-lookup-decoding) |
 | Comparison baselines | [Unsloth](https://huggingface.co/unsloth) UD quants; [HyperQwen](https://github.com/syv-ai/HyperQwen); [ExLlamaV3](https://github.com/turboderp-org/exllamav3), turboderp; [vLLM](https://github.com/vllm-project/vllm); Strata, Niko1221; LocalMaxxing |
 
+### Contributors
+
+[@Scoobylolo](https://github.com/Scoobylolo) has contributed 47 commits across 32 merged pull requests, far beyond the
+weight formats in the table above:
+
+| Area | Contribution (pull requests) |
+|---|---|
+| Weight formats and quantisers | TQV-12 and TQT at TQ4's size with their GPTQ / Viterbi quantisers and guides (#56, #59, #61); FNT, the trellis-coded routed-expert format for Flash-Next with its tensor-core kernels and quantiser (#89), FNT-kX and the per-layer-rate quantiser; the proposal of k = 8 with 512-weight groups for Qwen4-35B-A3B (#135) |
+| Flash-Next engine | on-demand expert streaming, pinned expert packs, long-context attention fixes and memory savings, expert dedup kernels, exact resumed turns in the prompt cache (#116), draft reporting (#96), run-time directional ablation (`--ablate`), image input (#136) |
+| Qwen3.5 / 3.8 engine | IQ4_XS GGUF loading, int8 prefill, faster MTP drafting (#33), run-time LoRA adapters (`--lora`, #54), `--embed-host` / `--head-host` (#53), verify-attention and matvec kernels (#69), Gated DeltaNet state storage, prompt park with one slot (#132) |
+| Multi-GPU and vision | `--split layer` image input across the ranks (#130) |
+| Sampling, tools and build | exact draws from the int8 LM head's whole-vocabulary distribution, `tqkld` per-token output, the monitor's phone layout and thinking selector, a warning-free `-Wpedantic` build |
+
 ### Testers
 
 Thank you to the testers from X who ran tqLLM on their own hardware and reported back: 0x443, Ricky Spanish,

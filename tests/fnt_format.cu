@@ -97,6 +97,12 @@ static uint64_t fnv(uint64_t h, const void * p, size_t n) {
     for (size_t i = 0; i < n; ++i) h = (h ^ static_cast<const uint8_t *>(p)[i]) * 0x100000001b3ull;
     return h;
 }
+__global__ static void ref_swiglu_bf16_h_k(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * o, int64_t n) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = __bfloat162float(g[i]);
+    o[i] = __float2half_rn(__fmul_rn(__fdiv_rn(a, __fadd_rn(1.f, expf(-a))), __bfloat162float(u[i])));
+}
 
 // kb 8: TQT routed experts (type 306 through expert_weight_format: the plain-basis view of the dense TQT layout, G = 128)
 static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = false, int G = 640) {
@@ -182,15 +188,15 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
     require(worst < 4e-3, "FNT expert_matvec differs from the rotated double oracle");
     require(worst_plain < 2e-2, "FNT expert_matvec differs from the plain-basis double product");
     // dedup + paired dedup2 / matvec2: groups of distinct experts with their assignments (<= kDedupCols columns each)
+    std::vector<char> raw2(ng * gb);
+    for (size_t g = 0; g < ng; ++g) {
+        const float s = 0.01f * float(1 + rng() % 50) * ((rng() & 7) ? 1.f : -1.f);
+        const __half h = __float2half_rn(s);
+        std::memcpy(raw2.data() + g * gb, &h, 2);
+        for (size_t j = 2; j < gb; ++j) raw2[g * gb + j] = char(rng() & 255);
+    }
+    const Mat m2 = fmt->load(raw2, experts * rows, cols, up, nullptr);
     {
-        std::vector<char> raw2(ng * gb);
-        for (size_t g = 0; g < ng; ++g) {
-            const float s = 0.01f * float(1 + rng() % 50) * ((rng() & 7) ? 1.f : -1.f);
-            const __half h = __float2half_rn(s);
-            std::memcpy(raw2.data() + g * gb, &h, 2);
-            for (size_t j = 2; j < gb; ++j) raw2[g * gb + j] = char(rng() & 255);
-        }
-        const Mat m2 = fmt->load(raw2, experts * rows, cols, up, nullptr);
         Dev<__nv_bfloat16> dy2(size_t(A) * rows);
         fmt->expert_matvec(m2, dx.p, dy2.p, rows, di.p, n, topk, per_expert, nullptr);
         const auto y2_ref = dy2.get(size_t(A) * rows);
@@ -225,6 +231,33 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
         const auto yda = dd.get(size_t(A) * rows), ydb = ddb.get(size_t(A) * rows);
         require(std::memcmp(yda.data(), y.data(), y.size() * 2) == 0 && std::memcmp(ydb.data(), y2_ref.data(), y2_ref.size() * 2) == 0,
                 "FNT dedup2 differs from expert_matvec");
+        if (fmt->has_expert_matvec_rot()) {
+            Dev<__half> dxr_mv(x.size());
+            fmt->rot128_rows(dx.p, dxr_mv.p, nin, cols, nullptr);
+            Dev<__nv_bfloat16> yr1(size_t(A) * rows), yr2(size_t(A) * rows), ydr(size_t(A) * rows);
+            fmt->expert_matvec_rot(m, dxr_mv.p, yr1.p, rows, di.p, n, topk, per_expert, nullptr);
+            const auto hr1 = yr1.get(size_t(A) * rows);
+            require(std::memcmp(hr1.data(), y.data(), y.size() * 2) == 0, "FNT expert_matvec_rot differs from expert_matvec");
+            if (!per_expert) {
+                fmt->expert_matvec2_rot(m, m2, dxr_mv.p, yr1.p, yr2.p, rows, di.p, n, topk, nullptr);
+                const auto ha = yr1.get(size_t(A) * rows), hb = yr2.get(size_t(A) * rows);
+                require(std::memcmp(ha.data(), y.data(), y.size() * 2) == 0 && std::memcmp(hb.data(), y2_ref.data(), y2_ref.size() * 2) == 0,
+                        "FNT expert_matvec2_rot differs from expert_matvec");
+            }
+            fmt->expert_matvec_dedup_rot(m, dxr_mv.p, ydr.p, rows, dm.p, groups, nullptr);
+            const auto hdr = ydr.get(size_t(A) * rows);
+            require(std::memcmp(hdr.data(), y.data(), y.size() * 2) == 0, "FNT expert_matvec_dedup_rot differs from expert_matvec");
+            // swiglu_bf16_h_rot128 == ref_swiglu_bf16_h_k + rot128_rows (bit-exact)
+            if (rows % 128 == 0) {
+                const size_t nel = size_t(A) * rows;
+                Dev<__half> ax_plain(nel), ax_ref(nel), ax_fus(nel);
+                ref_swiglu_bf16_h_k<<<unsigned((nel + 255) / 256), 256>>>(dy.p, dy2.p, ax_plain.p, int64_t(nel));
+                fmt->rot128_rows(ax_plain.p, ax_ref.p, A, rows, nullptr);
+                fmt->swiglu_bf16_h_rot128(dy.p, dy2.p, ax_fus.p, A, rows, nullptr);
+                const auto href = ax_ref.get(nel), hfus = ax_fus.get(nel);
+                require(std::memcmp(href.data(), hfus.data(), nel * 2) == 0, "FNT swiglu_bf16_h_rot128 differs from swiglu + rot128_rows");
+            }
+        }
         if (!per_expert) {
             Dev<__nv_bfloat16> ya(size_t(A) * rows), yb(size_t(A) * rows);
             fmt->expert_matvec2(m, m, dx.p, ya.p, yb.p, rows, di.p, n, topk, nullptr);
@@ -252,6 +285,33 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
                 num += (a - b) * (a - b); den += b * b;
             }
             require(std::sqrt(num / std::max(den, 1e-18)) < 5e-3, "FNT grouped differs from expert_matvec on Volta");
+        }
+        if (fmt->has_expert_gemm_rot()) {
+            Dev<__half> dxr(x.size());
+            Dev<__nv_bfloat16> ygr(size_t(A) * rows);
+            fmt->rot128_rows(dx.p, dxr.p, nin, cols, nullptr);
+            require(fmt->expert_gemm_rot(m, dxr.p, ygr.p, rows, dc.p, dg.p, capacity, experts, topk, per_expert, nullptr), "FNT expert_gemm_rot");
+            const auto gr = ygr.get(size_t(A) * rows);
+            if (tqllm::has_mma_m16n8()) {
+                require(std::memcmp(gr.data(), y.data(), y.size() * 2) == 0, "FNT grouped_rot differs from expert_matvec");
+                if (!per_expert) {
+                    Dev<__nv_bfloat16> ygr2(size_t(A) * rows);
+                    Dev<__half> ax_ref(size_t(A) * rows), ax_fus(size_t(A) * rows);
+                    require(fmt->expert_gemm_rot(m2, dxr.p, ygr2.p, rows, dc.p, dg.p, capacity, experts, topk, false, nullptr), "FNT expert_gemm_rot (up)");
+                    const int64_t nel = int64_t(A) * rows;
+                    ref_swiglu_bf16_h_k<<<unsigned((nel + 255) / 256), 256>>>(ygr.p, ygr2.p, ax_ref.p, nel);
+                    require(fmt->expert_gemm_gateup_rot(m, m2, dxr.p, ax_fus.p, rows, dc.p, dg.p, capacity, experts, topk, nullptr), "FNT expert_gemm_gateup_rot");
+                    const auto hr = ax_ref.get(size_t(nel)), hf = ax_fus.get(size_t(nel));
+                    require(std::memcmp(hr.data(), hf.data(), size_t(nel) * 2) == 0, "FNT expert_gemm_gateup_rot differs from 2x gemm_rot + SwiGLU");
+                }
+            } else {
+                double num = 0., den = 0.;
+                for (size_t i = 0; i < gr.size(); ++i) {
+                    const double a = __bfloat162float(gr[i]), b = __bfloat162float(y[i]);
+                    num += (a - b) * (a - b); den += b * b;
+                }
+                require(std::sqrt(num / std::max(den, 1e-18)) < 5e-3, "FNT grouped_rot differs from expert_matvec on Volta");
+            }
         }
     }
     // plain matvec of expert 0 (F32) = expert_matvec on assignment rows with id 0, per_expert inputs
@@ -289,6 +349,20 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
         fmt->expert_matvec(m, dx.p, ys.p, rows, dm.p, n, topk, per_expert, nullptr);
         require(std::memcmp(ys.get(size_t(A) * rows).data(), y.data(), y.size() * 2) == 0,
                 "FNT hit + miss launches (ids -1 for the other part) differ from one expert_matvec");
+        if (fmt->has_expert_matvec_rot()) {
+            Dev<__half> dxr_hm(x.size());
+            fmt->rot128_rows(dx.p, dxr_hm.p, nin, cols, nullptr);
+            ys.put(fill);
+            fmt->expert_matvec_rot(m, dxr_hm.p, ys.p, rows, dh.p, n, topk, per_expert, nullptr);
+            const auto part_r = ys.get(size_t(A) * rows);
+            for (int a = 0; a < A; ++a)
+                if (hit[a] < 0)
+                    for (int r = 0; r < rows; ++r)
+                        require(std::memcmp(&part_r[size_t(a) * rows + r], &fill[0], 2) == 0, "FNT expert_matvec_rot wrote an assignment with id -1");
+            fmt->expert_matvec_rot(m, dxr_hm.p, ys.p, rows, dm.p, n, topk, per_expert, nullptr);
+            require(std::memcmp(ys.get(size_t(A) * rows).data(), y.data(), y.size() * 2) == 0,
+                    "FNT hit + miss expert_matvec_rot differ from one expert_matvec");
+        }
     }
     // invalid id -> NaN
     ids[0] = experts; di.put(ids);

@@ -33,12 +33,12 @@ __global__ void norm_rs_k(const R * x, const float * gamma, float * rs, T * outb
                     v = make_float4(rdf(b[0]), rdf(b[1]), rdf(b[2]), rdf(b[3]));
                 }
             }
-            kv4[k] = v; sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            kv4[k] = v; sum = hc_sq_acc4(sum, v);
         }
-    } else for (int j = tid; j < h; j += 256) { const float v = rdf(src[j]); sum += v * v; }
-    for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+    } else for (int j = tid; j < h; j += 256) { const float v = rdf(src[j]); sum = hc_sq_acc(sum, v); }
+    for (int d = 16; d; d >>= 1) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, d));
     __shared__ float ws[8]; if (!lane) ws[warp] = sum; __syncthreads();
-    if (!warp) { float v = lane < 8 ? ws[lane] : 0.f; for (int d = 4; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d); if (!lane) { ws[0] = rsqrtf(v / h + eps); rs[row] = ws[0]; } }
+    if (!warp) { float v = lane < 8 ? ws[lane] : 0.f; for (int d = 4; d; d >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, d)); if (!lane) { ws[0] = hc_rsqrt_mean(v, h, eps); rs[row] = ws[0]; } }
     __syncthreads(); const float inv = ws[0];
     if (v4) {
         const float4 * g4 = reinterpret_cast<const float4 *>(gm); T * ob = outb + int64_t(row) * h; __nv_bfloat16 * ob2 = outb2 ? outb2 + int64_t(row) * h : nullptr;
@@ -56,7 +56,7 @@ template<class T, class RI = float, class RO = float>
 __global__ void combine_norm_rs_k(const RI * residual, const float * block, const float * inject, RO * out, const float * gamma,
                                   float * rs, T * outb, int h, int c, float eps, __nv_bfloat16 * outb2 = nullptr) {
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, token = row / c, stream = row % c, n4 = h >> 2;
-    const float scatter = 2.f / (1.f + expf(-inject[token * c + stream] / c));
+    const float scatter = hc_scatter(inject[token * c + stream], c);
     const RI * res = residual + int64_t(row) * h; const float * blk = block + int64_t(token) * h; RO * dst = out + int64_t(row) * h;
     const float * gm = gamma + stream * h; float sum = 0.f; float4 kv4[4];
     const bool v4 = (h & 3) == 0 && h <= 4096;
@@ -85,12 +85,12 @@ __global__ void combine_norm_rs_k(const RI * residual, const float * block, cons
                     reinterpret_cast<uint2 *>(dst)[j] = *reinterpret_cast<const uint2 *>(b);
                 }
             }
-            kv4[k] = v; sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            kv4[k] = v; sum = hc_sq_acc4(sum, v);
         }
-    } else for (int j = tid; j < h; j += 256) { const float v = rdf(wr<RO>(__fadd_rn(rdf(res[j]), __fmul_rn(blk[j], scatter)))); dst[j] = wr<RO>(v); sum += v * v; }
-    for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+    } else for (int j = tid; j < h; j += 256) { const float v = rdf(wr<RO>(__fadd_rn(rdf(res[j]), __fmul_rn(blk[j], scatter)))); dst[j] = wr<RO>(v); sum = hc_sq_acc(sum, v); }
+    for (int d = 16; d; d >>= 1) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, d));
     __shared__ float ws[8]; if (!lane) ws[warp] = sum; __syncthreads();
-    if (!warp) { float v = lane < 8 ? ws[lane] : 0.f; for (int d = 4; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d); if (!lane) { ws[0] = rsqrtf(v / h + eps); rs[row] = ws[0]; } }
+    if (!warp) { float v = lane < 8 ? ws[lane] : 0.f; for (int d = 4; d; d >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, d)); if (!lane) { ws[0] = hc_rsqrt_mean(v, h, eps); rs[row] = ws[0]; } }
     __syncthreads(); const float inv = ws[0];
     if (v4) {
         const float4 * g4 = reinterpret_cast<const float4 *>(gm); T * ob = outb + int64_t(row) * h; __nv_bfloat16 * ob2 = outb2 ? outb2 + int64_t(row) * h : nullptr;

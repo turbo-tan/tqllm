@@ -55,9 +55,21 @@ struct WeightFormat {
                               int, bool, cudaStream_t) const { return false; }
     virtual bool has_expert_gemm_rot() const { return false; }
     virtual void rot128_rows(const __half *, __half *, int, int, cudaStream_t) const {}
+    virtual void swiglu_bf16_h_rot128(const __nv_bfloat16 *, const __nv_bfloat16 *, __half *, int, int, cudaStream_t) const {}
     virtual bool expert_gemm_rot(const Mat &, const __half *, __nv_bfloat16 *, int,
                                  const int *, const int *, int, int,
                                  int, bool, cudaStream_t) const { return false; }
+    // gate and up (same format) on pre-rotated inputs in one launch with BF16-rounded SwiGLU epilogue; y [assignments][rows] half
+    virtual bool expert_gemm_gateup_rot(const Mat & /*g*/, const Mat & /*u*/, const __half * /*xr*/, __half * /*y*/, int /*rows*/,
+                                        const int * /*counts*/, const int * /*groups*/, int /*capacity*/, int /*experts*/, int /*topk*/, cudaStream_t) const { return false; }
+    // Pre-rotated decode matvec / dedup (reads xr directly from L1/L2, zero xs smem, full 8-col dedup MMA)
+    virtual bool has_expert_matvec_rot() const { return false; }
+    virtual void expert_matvec_rot(const Mat &, const __half *, __nv_bfloat16 *, int /*rows*/,
+                                   const int *, int /*n*/, int /*topk*/, bool /*per_expert_input*/, cudaStream_t) const {}
+    virtual void expert_matvec2_rot(const Mat &, const Mat &, const __half *, __nv_bfloat16 *, __nv_bfloat16 *, int /*rows*/,
+                                    const int *, int /*n*/, int /*topk*/, cudaStream_t) const {}
+    virtual void expert_matvec_dedup_rot(const Mat &, const __half *, __nv_bfloat16 *, int /*rows*/,
+                                         const int * /*dmap*/, int /*groups*/, cudaStream_t) const {}
     // Same as expert_gemm with int8 activations (per-32-block scales + per-16 sums); false: no int8 kernel for this format.
     virtual bool expert_gemm_i8(const Mat &, const int8_t *, const float *, const int16_t *, __nv_bfloat16 *, int,
                                  const int *, const int *, int, int, int, bool, cudaStream_t, int mode) const;
