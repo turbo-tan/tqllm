@@ -129,6 +129,15 @@ component live in the same folder. Dependencies point down only, and `tests/test
     `cp.async`) is never emulated: kernels that need it trap there, one host capability query routes that arch to its
     own kernels (Volta: dp4a / FP16 GEMV, dequant + cuBLAS HMMA prefill, FP16 attention), and each path has unit tests
     and a coherence gate on that GPU before any speed number.
+14. Support is a tested claim. A (model file, GPU class) pair is listed as supported in the README, the docs or a model
+    card only after `tools/coherence_gate.py` passed for it on that GPU with the release build (five known answers
+    including an 8.6K-token needle, four different questions at once, no garbage). Without the hardware, write "not
+    run on <GPU>" in the PR, leave the claim out and ask a maintainer to run the gate; never copy a support line from
+    an older doc. Code that cannot answer correctly on an arch refuses at load with a message that names what to use
+    instead (as `volta_expert_types_ok` does for the Volta experts); it never falls through. A kernel built only for
+    sm_80+ compiles to nothing on sm_70 and leaves its output unwritten, so every `supports(...)` / dispatch predicate
+    checks the device capability as well as the format. 2.0.0 listed "V100: UD-IQ4_XS" untested and answered garbage
+    there.
 
 ## Adding a model architecture
 

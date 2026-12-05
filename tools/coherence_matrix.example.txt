@@ -1,0 +1,3 @@
+# tools/coherence_gate.py matrix: one row per (model file, GPU) the README lists as supported. NAME | ENV | tqserve args
+qwen4-35b-a3b-TQ_XS-v100 | CUDA_VISIBLE_DEVICES=0 | --model /models/qwen4-35b-a3b-TQ_XS-start.tqfn --context 16384 --qsa-from 4096 --np 4
+qwen4-35b-a3b-UD-IQ4_XS-3090 | - | --model /models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --context 32768 --qsa-from 4096 --np 4
