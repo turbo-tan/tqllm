@@ -162,6 +162,12 @@ inline int batch_drafts(int active, int drafts, int topk, int slots, int experts
 // --split layer: a rank holds only its own layers' expert banks, so the batch shape of a multi-slot step (drafts per slot,
 // rows per verify) must come from the fewest slots over every rank's layers. A per-rank value made the ranks verify blocks
 // of different sizes ("the ranks diverged" at np 8, 11-30). per_rank_fewest[r]: rank r's own smallest bank.
+// Several sequences step in one shared pass only when the MTP head is loaded: the batched step drafts with it. A
+// DFlash2-only server (no MTP head) steps its sequences one at a time through the DFlash2 path; a sequence with images
+// (its own M-RoPE table) also steps alone.
+inline bool batched_spec_step(int active, int drafts, bool images, bool mtp_loaded) {
+    return active >= 2 && drafts >= 0 && !images && mtp_loaded;
+}
 inline int split_batch_drafts(int active, int drafts, int topk, const std::vector<int> & per_rank_fewest, int experts) {
     int fewest = experts;
     for (const int f : per_rank_fewest) fewest = std::min(fewest, f);

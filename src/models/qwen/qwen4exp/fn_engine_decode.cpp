@@ -358,7 +358,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     // a sequence with images has its own RoPE table (M-RoPE): it steps alone
     bool images = false;
     for (int i : act) images = images || (slots_[size_t(ids[i])].model_ && slots_[size_t(ids[i])].model_->rope_mm);
-    if (act.size() < 2 || drafts < 0 || images) {
+    if (!tqllm::flashnext::batched_spec_step(int(act.size()), drafts, images, bool(f_.mtp_cache))) {
         serial_steps_ += act.size() > 1;
         for (int i : act) { select_slot(ids[i]); done[i] = !spec_advance(); }
         return;
