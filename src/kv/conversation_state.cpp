@@ -169,11 +169,11 @@ private:
 
 namespace {
 constexpr char kMagic[8] = {'T', 'Q', 'S', 'T', 'A', 'T', 'E', '1'};
-constexpr uint32_t kFileVersion = 1;
+constexpr uint32_t kFileVersion = 2;
 }  // namespace
 
 size_t encoded_size(const StateBlob & b) {
-    size_t n = sizeof kMagic + 4 + 8 + 4 + 4 + 8 + b.meta.tokens.size() * 4 + 8 + b.meta.layout.size() + 8 + b.meta.entity.size() + 8;
+    size_t n = sizeof kMagic + 4 + 8 + 4 + 4 + 8 + b.meta.tokens.size() * 4 + 8 + b.meta.layout.size() + 8 + b.meta.entity.size() + 8 + b.meta.images.size() * 24 + 8;
     for (const auto & p : b.parts) n += 1 + 4 + 8 + p.bytes;
     return n;
 }
@@ -184,7 +184,10 @@ bool encode_state_blob(const StateBlob & b, const std::function<bool(const void 
     auto str = [&](const std::string & s) { pod(uint64_t(s.size())); h += s; };
     pod(kFileVersion); pod(b.meta.conv); pod(b.meta.turn); pod(b.meta.positions);
     pod(uint64_t(b.meta.tokens.size())); h.append(reinterpret_cast<const char *>(b.meta.tokens.data()), b.meta.tokens.size() * 4);
-    str(b.meta.layout); str(b.meta.entity); pod(uint64_t(b.parts.size()));
+    str(b.meta.layout); str(b.meta.entity);
+    pod(uint64_t(b.meta.images.size()));
+    for (const auto & im : b.meta.images) { pod(im.at); pod(im.count); pod(im.nx); pod(im.ny); pod(im.key); }
+    pod(uint64_t(b.parts.size()));
     if (!sink(h.data(), h.size())) return false;
     for (const auto & p : b.parts) {
         if (p.memory != StatePart::Memory::Host) return false;
@@ -206,13 +209,19 @@ StateBlob decode_state_blob(const std::function<bool(void *, size_t)> & source, 
     char magic[8]{}; read(magic, sizeof magic);
     if (std::memcmp(magic, kMagic, sizeof magic)) throw std::runtime_error(where + ": not a state file");
     uint32_t v = 0; pod(v);
-    if (v != kFileVersion) throw std::runtime_error(where + ": format version " + std::to_string(v) + ", this build reads " + std::to_string(kFileVersion));
+    if (v != 1 && v != kFileVersion) throw std::runtime_error(where + ": format version " + std::to_string(v) + ", this build reads " + std::to_string(kFileVersion));
     StateBlob b;
     pod(b.meta.conv); pod(b.meta.turn); pod(b.meta.positions);
     uint64_t nt = 0; pod(nt);
     if (nt > (uint64_t(1) << 31)) throw std::runtime_error(where + ": corrupt token count");
     b.meta.tokens.resize(size_t(nt)); read(b.meta.tokens.data(), size_t(nt) * 4);
     str(b.meta.layout); str(b.meta.entity);
+    if (v >= 2) {
+        uint64_t ni = 0; pod(ni);
+        if (ni > (uint64_t(1) << 20)) throw std::runtime_error(where + ": corrupt image count");
+        b.meta.images.resize(size_t(ni));
+        for (auto & im : b.meta.images) { pod(im.at); pod(im.count); pod(im.nx); pod(im.ny); pod(im.key); }
+    }
     uint64_t np = 0; pod(np);
     if (np > (uint64_t(1) << 24)) throw std::runtime_error(where + ": corrupt part count");
     for (uint64_t i = 0; i < np; ++i) {

@@ -8,6 +8,7 @@
 #include "debug.hpp"
 #include "batch_graph_key.hpp"
 #include "engine.hpp"
+#include "image_cache_key.hpp"
 #include <array>
 #include <condition_variable>
 #include <mutex>
@@ -221,38 +222,26 @@ public:
     enum PcBuf { pc_last = 0, pc_system = 1, pc_turn = 2 };  // pc_host, pc_sys_host, pc_anchor_host
     void pc_copy(bool save, int which = pc_last);
     // cache positions of prompt that can be kept (the recurrent state is set to match); the rest is prefilled
-    uint32_t pc_match(const std::vector<uint32_t> & prompt);
+    uint32_t pc_match(const std::vector<uint32_t> & prompt, const std::vector<ImageSpanKey> & cur_imgs = {});
     // prompt tokens slot s would keep (no state change): the scheduler sends an agent's next turn to its slot
+    static uint32_t pc_shared(const std::vector<uint32_t> & seq, const std::vector<ImageSpanKey> & si, bool live, uint32_t snap,
+                              const std::vector<uint32_t> & prompt, const std::vector<ImageSpanKey> & ci) { return tqllm::pc_shared_prefix(seq, si, live, snap, prompt, ci); }
     static uint32_t pc_shared(const std::vector<uint32_t> & seq, bool live, uint32_t snap, const std::vector<uint32_t> & prompt) {
-        const auto P = uint32_t(prompt.size());
-        auto shared = [&](uint32_t n) {
-            return n > 0 && n < P && n <= seq.size() && std::equal(seq.begin(), seq.begin() + n, prompt.begin());
-        };
-        if (live && shared(uint32_t(seq.size()))) return uint32_t(seq.size());
-        return shared(snap) ? snap : 0;
+        static const std::vector<ImageSpanKey> none; return tqllm::pc_shared_prefix(seq, none, live, snap, prompt, none);
     }
-    // with the system-message state and the turn anchor too: the longest that the prompt shares
-    static uint32_t pc_shared(const std::vector<uint32_t> & seq, bool live, uint32_t snap, uint32_t sys, uint32_t anchor,
-                              const std::vector<uint32_t> & prompt) {
-        return std::max({pc_shared(seq, live, snap, prompt), pc_shared(seq, false, sys, prompt), pc_shared(seq, false, anchor, prompt)});
-    }
-    // A failed request (tqserve): its slot's prompt cache may name tokens whose K/V or recurrent state a skipped kernel
-    // never wrote, so nothing of it is reused; the slot's next request prefills from position 0
+    static uint32_t pc_shared(const std::vector<uint32_t> & seq, const std::vector<ImageSpanKey> & si, bool live, uint32_t snap, uint32_t sys,
+                              uint32_t anchor, const std::vector<uint32_t> & prompt, const std::vector<ImageSpanKey> & ci) { return tqllm::pc_shared_prefix(seq, si, live, snap, sys, anchor, prompt, ci); }
     void spec_abort(int s) override {
         if (s < 0 || s >= nslots) return;
-        if (s == active) { pc_drop(); pc_seq.clear(); }
-        else { auto & p = parked[size_t(s)]; p.pc_live = false; p.pc_snap = 0; p.pc_sys = 0; p.pc_anchor = 0; p.pc_seq.clear(); }
+        if (s == active) { pc_drop(); pc_seq.clear(); pc_imgs.clear(); }
+        else { auto & p = parked[size_t(s)]; p.pc_live = false; p.pc_snap = 0; p.pc_sys = 0; p.pc_anchor = 0; p.pc_seq.clear(); p.pc_imgs.clear(); }
     }
-    bool share_kept(const std::vector<uint32_t> & prompt) override;
+    bool share_kept(const std::vector<uint32_t> & prompt) override { return share_kept(prompt, {}); }
+    bool share_kept(const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) override;
     int lora_count() const override { return lora_n; }
     void set_lora(const std::vector<float> & scales) override;
-    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override {
-        if (!pc_on || s < 0 || s >= nslots) return 0;
-        const auto & q = parked[size_t(s)];
-        const uint32_t own = s == active ? pc_shared(pc_seq, pc_live && !opt.exact, pc_snap, pc_sys, pc_anchor, prompt)
-                                         : pc_shared(q.pc_seq, q.pc_live && !opt.exact, q.pc_snap, q.pc_sys, q.pc_anchor, prompt);
-        return std::max(own, park_best(prompt, nullptr));  // a parked state resumes in any slot
-    }
+    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override { return prefix_reuse(s, prompt, {}); }
+    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const override;
     size_t kv_pool_layers() const { return size_t(std::count(cfg.full.begin(), cfg.full.end(), true)); }
 
 private:
@@ -342,7 +331,7 @@ private:
     static constexpr uint32_t kSysReadout = 1024;  // one-token requests: a system message this long keeps its state
     bool pc_on = false, pc_live = false;
     uint32_t pc_snap = 0;
-    std::vector<uint32_t> pc_seq;
+    std::vector<uint32_t> pc_seq; std::vector<ImageSpanKey> pc_imgs;
     std::unique_ptr<HostBuf> pc_host;
     // a second kept state at the end of a long system message (prefill_chunk.hpp kept_state_sys): requests that share the
     // system prompt but not the user message resume there (GB10 27B, 8 x 32K system prompt: each read it again)
@@ -381,8 +370,8 @@ private:
     void restore_kept(StateBlob & b, bool take_state);       // into the active slot; take_state: its pc_host part is taken back
     void park_init(int slots);
     void park_out();
-    void park_swap(const std::vector<uint32_t> & prompt);
-    uint32_t park_best(const std::vector<uint32_t> & prompt, uint64_t * conv) const;
+    void park_swap(const std::vector<uint32_t> & prompt, const std::vector<ImageSpanKey> & cur_imgs = {});
+    uint32_t park_best(const std::vector<uint32_t> & prompt, const std::vector<ImageSpanKey> & cur_imgs, uint64_t * conv) const;
     std::vector<Buf> q_ring, cmp_k, cmp_v, cmp_b;
     std::vector<tqllm_cuda::KvCompactSeg> cmp_seg;
     Buf d_cmp_i, d_stage_off, cmp_scratch, cmp_split;  // d_cmp_i: [start position, stand-in rows]; d_stage_off: [K, V] bytes
@@ -793,7 +782,7 @@ private:
         Gen gen;
         bool pc_live = false;
         uint32_t pc_snap = 0;
-        std::vector<uint32_t> pc_seq;
+        std::vector<uint32_t> pc_seq; std::vector<ImageSpanKey> pc_imgs;
         std::unique_ptr<HostBuf> pc_host;
         uint32_t pc_sys = 0;
         std::unique_ptr<HostBuf> pc_sys_host;
@@ -874,7 +863,7 @@ private:
     Buf v_rpos, mm_tab, mm_img;
     bool mm_chunk = false;
     size_t mm_img_rows = 0;
-    struct PendingImage { uint32_t at; int nx, ny; size_t row0; };
+    struct PendingImage { uint32_t at; int nx, ny; size_t row0; uint64_t key = 0; };
     std::vector<PendingImage> mm_pending;
     // v_pos rows [0, nseg) were just staged in h_pos: stage the RoPE copy (delta per segment) next to it
     void upload_rpos(int nseg, const std::function<int(int)> & delta);
