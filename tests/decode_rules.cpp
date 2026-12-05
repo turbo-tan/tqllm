@@ -900,6 +900,8 @@ int main() {
         check(!batched_spec_step(4, 3, false, false), "no MTP head (DFlash2 only): sequences step one at a time");
         check(!batched_spec_step(1, 3, false, true) && !batched_spec_step(4, 3, true, true) && !batched_spec_step(4, -1, false, true),
               "one sequence, images or no drafts: step alone");
+        // 2.1.0 review: plain decode (no --mtp, so no MTP head) with several users had become serial
+        check(batched_spec_step(4, 0, false, false), "plain decode without an MTP head: four sequences still share one pass");
     }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

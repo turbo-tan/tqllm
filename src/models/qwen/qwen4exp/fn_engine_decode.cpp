@@ -414,7 +414,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
         std::vector<std::vector<int>> t(act.size()); std::vector<const float *> hp(act.size());
         for (size_t a = 0; a < act.size(); ++a) { t[a].assign(vs[a].begin(), vs[a].begin() + ms_acc[a]); hp[a] = ms[a]->res_keep->p; }
         select_slot(ids[act[0]]); bind();
-        d1n = S().model_->mtp_batch_multi(ms, t, hp);
+        if (f_.mtp_cache) d1n = S().model_->mtp_batch_multi(ms, t, hp);  // plain decode without an MTP head: no catch-up
     }
     for (size_t a = 0; a < act.size(); ++a) {
         select_slot(ids[act[a]]); bind(); auto & sl = S();
