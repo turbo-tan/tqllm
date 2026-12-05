@@ -1657,6 +1657,7 @@ __global__ void fn_softmax_peak_k(const float * x, int n, float * out, uint32_t 
     __shared__ float red[32]; __shared__ uint32_t rid[32];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
     float m = -INFINITY; uint32_t bi = 0;
+#pragma unroll 8  // loads in flight (the per-thread order of every sum and comparison stays the same)
     for (int i = tid; i < n; i += blockDim.x) { const float v = x[i]; if (v > m || (v == m && uint32_t(i) < bi)) { m = v; bi = uint32_t(i); } }
     for (int d = 16; d; d >>= 1) { const float ov = __shfl_xor_sync(0xffffffffu, m, d); const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, d); if (ov > m || (ov == m && oi < bi)) { m = ov; bi = oi; } }
     if (!lane) { red[warp] = m; rid[warp] = bi; } __syncthreads();
@@ -1664,7 +1665,9 @@ __global__ void fn_softmax_peak_k(const float * x, int n, float * out, uint32_t 
         for (int d = 16; d; d >>= 1) { const float ov = __shfl_xor_sync(0xffffffffu, v, d); const uint32_t oi = __shfl_xor_sync(0xffffffffu, vi, d); if (ov > v || (ov == v && oi < vi)) { v = ov; vi = oi; } }
         if (!tid) { red[0] = v; if (out_id) *out_id = vi; } }
     __syncthreads(); const float mx = red[0]; __syncthreads();
-    float s = 0.f; for (int i = tid; i < n; i += blockDim.x) s += __expf(x[i] - mx);
+    float s = 0.f;
+#pragma unroll 8
+    for (int i = tid; i < n; i += blockDim.x) s += __expf(x[i] - mx);
     for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
     if (!lane) red[warp] = s; __syncthreads();
     if (tid < 32) { float v = tid < nw ? red[tid] : 0.f; for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d); if (!tid) *out = 1.f / v; }
