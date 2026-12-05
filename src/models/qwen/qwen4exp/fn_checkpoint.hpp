@@ -713,7 +713,6 @@ public:
         if (t.type != GGML_Q6_K) return;
         const int V = int(t.ne[1]), H = config.hidden;
         if (V <= 0 || int(t.ne[0]) != H) return;
-        const int k3_mode = std::getenv("TQFN_DFL_HEAD_K3") ? std::atoi(std::getenv("TQFN_DFL_HEAD_K3")) : 2;
         const auto raw = f.tensor("output.weight");
         const size_t qrow = size_t(H) / 256 * 210;
         auto pack_u4h = [&](int nr_total, const std::vector<int> * ids, bool use_k3) -> std::unique_ptr<DraftHeadU4h> {
@@ -773,10 +772,10 @@ public:
             ck(cudaDeviceSynchronize());
             return du;
         };
-        if (!dfl_head_u4h_) dfl_head_u4h_ = pack_u4h(V, nullptr, k3_mode == 1);
-        if (k3_mode == 2 && !dfl_verify_k3_) dfl_verify_k3_ = pack_u4h(V, nullptr, true);
+        if (!dfl_head_u4h_) dfl_head_u4h_ = pack_u4h(V, nullptr, false);  // drafts: 4-bit u4h; verify: 3-bit k3
+        if (!dfl_verify_k3_) dfl_verify_k3_ = pack_u4h(V, nullptr, true);
         if (const auto * ids = draft_vocab(); ids && !dfl_short_u4h_) {
-            dfl_short_u4h_ = pack_u4h(int(ids->size()), ids, k3_mode == 1);
+            dfl_short_u4h_ = pack_u4h(int(ids->size()), ids, false);
             if (!draft_vocab_dev_) {
                 PersistentAlloc keep;
                 std::vector<uint32_t> uids(ids->begin(), ids->end());

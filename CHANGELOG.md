@@ -13,7 +13,19 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   `stage_kept()` in `prefill_plan.hpp`, pinned in `test-prefill-plan` with the layouts of an FNT file whose down
   projections alternate FNT8/512 and Q6_K between layers.
 
-## 2.1.0 (2026-12-05)
+## 2.1.1 (2026-12-05)
+
+2.1.0 was tagged but not published (a decode regression on 16 GB cards); 2.1.1 is 2.1.0 with the fix below.
+
+### Fixed
+- Qwen4-35B-A3B decode: a debug helper (`TQLLM_DEBUG=layer_dump`) synced the device and copied a buffer to the host on
+  every call in the expert path even when dumping was off. RTX 5060 Ti 16 GB, TQT + MTP, short answers: 93-106 tok/s in
+  2.1.0, 118-139 tok/s now (2.0.0: 109-133); 17.7 -> 14.4 ms per step.
+
+### Changed
+- `TQFN_DFL_HEAD_K3` is retired: the measured default (4-bit draft head, 3-bit verify head) is the only path.
+
+## 2.1.0 (2026-12-05, not published)
 
 ### Fixed
 - Tesla V100 (`sm_70`): Qwen4-35B-A3B from an Unsloth UD file (IQ4_XS gate / up, Q4_K down experts) answered garbage
