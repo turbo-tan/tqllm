@@ -44,16 +44,20 @@ void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT *
         }
         return;
     }
+    auto run1 = [&](auto tag) {
+        constexpr int C = decltype(tag)::value;
+        if constexpr (C >= 2) tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_matvec_k<C, OUT, 1, FMT, 0, false, 1, DT>), 256);
+        u4h_matvec_k<C, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+    };
     switch (ncols) {
-        case 1: u4h_matvec_k<1, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 1, rid, ldy); break;
-        case 2: u4h_matvec_k<2, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 2, rid, ldy); break;
-        case 3: u4h_matvec_k<3, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 3, rid, ldy); break;
-        case 4: u4h_matvec_k<4, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 4, rid, ldy); break;
-        case 5: u4h_matvec_k<5, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 5, rid, ldy); break;
-        case 6: u4h_matvec_k<6, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 6, rid, ldy); break;
-        case 7: u4h_matvec_k<7, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 7, rid, ldy); break;
-        case 8: tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_matvec_k<8, OUT, 1, FMT, 0, false, 1, DT>), 256);
-                u4h_matvec_k<8, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 8, rid, ldy); break;
+        case 1: run1(std::integral_constant<int, 1>{}); break;
+        case 2: run1(std::integral_constant<int, 2>{}); break;
+        case 3: run1(std::integral_constant<int, 3>{}); break;
+        case 4: run1(std::integral_constant<int, 4>{}); break;
+        case 5: run1(std::integral_constant<int, 5>{}); break;
+        case 6: run1(std::integral_constant<int, 6>{}); break;
+        case 7: run1(std::integral_constant<int, 7>{}); break;
+        case 8: run1(std::integral_constant<int, 8>{}); break;
         default:
             if (ncols > 8 && ncols <= 16) {
                 // 9..16 columns: shared activation loads pay off (3090: head 248320 x 5120 MT 1 / 2 / 4 = 1478 / 1156 /

@@ -37,7 +37,31 @@ inline bool exact_attention_fits(const mlx::core::array& q, const mlx::core::arr
 
 // Per-row plan [16, 2 + kExactTail] int32: T (keys below run on the matrix unit), the loop's key count, then its key
 // positions. prefix: keys before the block; visible: the tree's [n, n] ancestor mask (nullptr: causal rows).
+inline mlx::core::array exact_rows_plan_causal(int prefix, int n) {
+    namespace mx = mlx::core;
+    static auto kernel = mx::fast::metal_kernel("tqllm_exact_rows_plan", {"P"}, {"PLAN"}, R"METAL(
+    const int j = int(thread_position_in_grid.x), t = int(thread_position_in_grid.y);
+    const int prefix = P[0], n = P[1], pw = 2 + TAIL;
+    if (t >= n) { PLAN[t * pw + j] = 0; return; }
+    const int low = prefix + t - 15;
+    const int tv = low > 0 ? (low / TILE) * TILE : 0;
+    const int cnt = (prefix - tv) + t + 1;
+    if (j == 0) PLAN[t * pw + j] = tv;
+    else if (j == 1) PLAN[t * pw + j] = cnt;
+    else {
+        const int k = j - 2;
+        PLAN[t * pw + j] = k < cnt ? (tv + k) : 0;
+    }
+)METAL");
+    const std::vector<int32_t> p = {prefix, n};
+    return kernel({mx::array(p.data(), {2}, mx::int32)}, {{16, 2 + kExactTail}}, {mx::int32},
+                  {2 + kExactTail, 16, 1}, {2 + kExactTail, 1, 1},
+                  {{"TAIL", kExactTail}, {"TILE", kExactTile}},
+                  std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+}
+
 inline mlx::core::array exact_rows_plan(int prefix, int n, const mlx::core::array* visible) {
+    if (!visible) return exact_rows_plan_causal(prefix, n);
     namespace mx = mlx::core;
     auto index = mx::arange(n, mx::int32);
     auto vis = visible ? mx::astype(*visible, mx::float32)

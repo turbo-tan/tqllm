@@ -79,6 +79,17 @@ public:
     bool has_draft_vocab() const;
     mlx::core::array last_hidden() const;
     mlx::core::array verify_hidden(const Verification& batch, size_t count) const;
+    void set_dflash_layers(std::vector<int> layers);
+    void set_dflash_capture(bool on);
+    bool dflash_active() const;
+    mlx::core::array dflash_features() const;
+    mlx::core::array verify_features(const Verification& batch, size_t count) const;
+    mlx::core::array verify_features(const Verification& batch, const std::vector<int32_t>& rows) const;
+    void defer_eval(bool on);
+    mlx::core::array lm_head_matmul(const mlx::core::array& x) const;
+    mlx::core::array draft_lm_head_matmul(const mlx::core::array& x) const;
+    const mlx::core::array* draft_vocab_ids() const;
+    void warm_up(int verify_rows = 8);
     void mtp_prefill(std::span<const uint32_t> tokens, const mlx::core::array& h_rows);
     uint32_t mtp_advance(std::span<const uint32_t> tokens, const mlx::core::array& h_rows);
     std::vector<uint32_t> mtp_drafts(uint32_t d1, int count);

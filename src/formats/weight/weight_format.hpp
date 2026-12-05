@@ -82,6 +82,7 @@ struct WeightFormat {
                                const int *, int n, int topk, bool per_expert_input, cudaStream_t) const;
     // u4h-family kernel id (-1: none). Dedup: one block per unique expert, map layout in quant_kernels.cuh.
     virtual int u4h_id() const { return -1; }
+    virtual int pair_matvec_id(bool & tiled) const { tiled = false; return u4h_id(); }
     // kernel format the grouped expert kernels (k_expert_matvec / k_expert_gemm) run this format's banks with: u4h_id, or
     // the UD types' fmt 8..12 (no u4h_id); a TQFN_TILED bank is tiled by this id (packed_experts.hpp expert_tile_bpb)
     virtual int expert_kernel_id() const { return u4h_id(); }
@@ -97,6 +98,9 @@ struct WeightFormat {
     virtual bool has_expert_matvec2_swiglu() const { return false; }
     virtual void expert_matvec2_swiglu(const Mat &, const Mat &, const __half *, __half *, int /*rows*/, const int * /*ids*/, int /*n*/,
                                        int /*topk*/, cudaStream_t) const {}
+    virtual bool has_expert_matvec_dedup2_swiglu() const { return false; }
+    virtual void expert_matvec_dedup2_swiglu(const Mat &, const Mat &, const __half *, __half *, int /*rows*/, const int * /*dmap*/,
+                                             int /*groups*/, cudaStream_t) const {}
     // FP16 [rows][cols] in basis(), for the cuBLAS prefill GEMM.
     virtual void dequant_h(const Mat &, __half * out, cudaStream_t) const = 0;
     // Rows [row0, row0 + nrows) of dequant_h into out [nrows][cols], for an engine that has no whole-matrix FP16 scratch

@@ -18,6 +18,8 @@ command-line options (`docs/CONFIG.md`).
 | `TQFN_ARENA_MB` | - | MB: Flash-Next scratch arena size instead of the measured rule (the high-water mark is printed at exit) |  |
 | `TQFN_CPU_MISS` | 0 | N: compute up to N missed experts per layer call on the CPU instead of copying them to the GPU (default on small cards with non-trellis expert formats: min(15, cores / 2 - 1); GGML_TQT opt-in via explicit N > 0; else off) |  |
 | `TQFN_DENSE_INT8` | 0 | 1 / 2: int8 activations for the dense prefill projections (per-32 / per-token scales); 0 = fp16 (exact path) |  |
+| `TQFN_DFL_HEAD_K3` | 2 | 0 / 1 / 2: 2 (default) = tiled 3-bit k3 for verify + tiled 4-bit u4h for draft; 1 = k3 for both; 0 = u4h for both |  |
+| `TQFN_DFL_TREE` | 1 | 0 / 1: 1 (default) = DFlash2 multi-branch tree verification; 0 = linear chain verification |  |
 | `TQFN_DRAFT_VOCAB` | - | FILE: the MTP draft vocabulary (overrides the manifest's draft_vocab) |  |
 | `TQFN_KV` | - | KV format for Flash-Next attention (name from the KV format registry; default bf16) |  |
 | `TQFN_KV_HOST` | auto | auto (default): on for discrete GPUs, off on unified memory; 1 / 0 force it. On: K/V older than TQFN_KV_HOST_KEEP positions lives in host memory after a long prompt (frees VRAM for expert banks; decode copies only the selected rows) |  |
@@ -91,8 +93,10 @@ Generated from `config/debug_keys.yaml`.
 | `cpu_check` |  | Flash-Next CPU expert pool: int8 vs fp32 and packed-row rebuild checks at exit; Vulkan Inkling: no resident expert plan |
 | `cuda_fault` | N | tqserve: the N-th admitted request faults the GPU (tests the lost-context path) |
 | `decode` |  | Qwen3.5: decode progress on stderr |
+| `df_q8` |  | Qwen4 MLX DFlash2: use Q8 drafter weights instead of 4-bit NAX (A/B) |
 | `dflash_rankstats` |  | Metal DFlash2: the rank of each accepted token among the drafter's 16 candidates |
 | `dflash_spec_only` | 1 | tqmlx-dflash bench: speculative runs only (no plain reference run) |
+| `dflash_tap_offset` | N | Qwen4 MLX DFlash2: override layer offset added to target_layer_ids for next_attn_mix capture (default 1) |
 | `dflash_warm_tokens` | N | tqmlx-dflash bench: warm-up runs stop after N tokens |
 | `draft` |  | first draft / accept decisions |
 | `draft_bench` | N | tqmlx-dflash bench: N synchronous draft calls after the prefill; prints the median ms and exits |

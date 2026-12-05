@@ -66,6 +66,7 @@ class FlashNextEngine final : public tqllm::Engine {
         size_t plan_catchup_bytes_ = 0;             // the plan's catch-up peak: what an overlapped refill must leave free
         bool refilled_ = false;                     // this request's prefill borrowed banks and the refill brought them back
         tqllm::flashnext::DrafterPick pick_{};                      // one sequence with a DFlash2 drafter: which drafter drafts (decode_rules)
+        tqllm::flashnext::DflashCutState dcut_{};                   // cost-aware adaptive verify cutoff for DFlash2
         // per request: offered_ drafts, taken_[m] the steps that kept m tokens (LEDGER decode steps)
         std::vector<int> ctx_; size_t plen_ = 0; uint64_t copied_ = 0;  // prompt + output so far (copy drafts), steps that verified a copy
         std::vector<int> out_; mutable std::vector<uint32_t> out_view_; int generate_ = 0, d1_ = 0; bool done_ = true; uint64_t steps_ = 0, toks_ = 0, offered_ = 0; std::array<uint64_t, 17> taken_{}; uint64_t prefill_us_ = 0, decode_us_ = 0;
@@ -108,6 +109,7 @@ class FlashNextEngine final : public tqllm::Engine {
         // Every rank keeps the geometry; the trunk input and MTP ranks also keep the host embedding rows.
         struct PendingImages { std::vector<tqllm::ImageSpanKey> spans; std::vector<float> emb; };
         PendingImages img_pending_;
+        int req_drafts_ = 0;
     };
     // prompts that are not chat prompts keep their state kTail before the end. Such a reused prompt is not byte-identical
     // to an uncached one at any tail (10de944a: 256, both chunks layer-major, still differed): the prefill kernels are not
@@ -179,7 +181,7 @@ private:
     uint32_t slot_context() const { return context_; }  // Model passes the per-slot context (tqserve: --context / --np)
     // the shared caches copy misses on the active slot's stream
     std::unique_ptr<Device<float>> verify_logits_;
-    void bind() { if (S().model_ && S().model_->miss_stream) { f_.cache->set_miss_stream(S().model_->miss_stream); f_.mtp_cache->set_miss_stream(S().model_->miss_stream); } }
+    void bind() { if (S().model_ && S().model_->miss_stream) { f_.cache->set_miss_stream(S().model_->miss_stream); if (f_.mtp_cache) f_.mtp_cache->set_miss_stream(S().model_->miss_stream); } }
     static bool is_eos(int t) { return t == 248046 || t == 248044; }
     // T > 0: sample each verify position from the target's own distribution; a draft is accepted only if it equals that
     // sample, so the output follows the target exactly (greedy drafts just lower the acceptance)
@@ -195,7 +197,7 @@ public:
     // fits refills on its first use in decode
     void refill_borrowed();
     void arena_resize(size_t bytes);
-    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override;
+    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int drafts) override;
     void spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count, tqllm::TpComm * two_rank_single_slot, bool & agreed_failure);
     // a prefill that threw: its buffers go and the banks it borrowed come back (else every later long prompt plans with
     // the banks missing and fails the same way)
@@ -222,7 +224,9 @@ public:
         if (stats) reply_timings(stats, S());
         std::vector<uint32_t> r(S().out_.begin(), S().out_.end());
         if (tqllm::debug_on("mem")) {  // the decode phase's expert cache traffic (the warm-prompt decode question of 10-17)
-            const auto s = f_.cache->stats(), & b = S().stats_at_decode_, m = f_.mtp_cache->stats(), & mb = S().mtp_stats_at_decode_;
+            const auto s = f_.cache->stats(), & b = S().stats_at_decode_;
+            const auto m = f_.mtp_cache ? f_.mtp_cache->stats() : decltype(s){};
+            const auto & mb = S().mtp_stats_at_decode_;
             std::fprintf(stderr, "LEDGER decode of %zu tokens: expert hits %llu misses %llu evictions %llu bank builds %llu drops %llu (budget %llu, oom %llu) (%.1f %% hit) transfer %.2f GB, banks %.0f MB | MTP hits %llu misses %llu transfer %.2f GB, bank %.0f MB\n", r.size(),
                          (unsigned long long) (s.hits - b.hits), (unsigned long long) (s.misses - b.misses), (unsigned long long) (s.evictions - b.evictions), (unsigned long long) (s.bank_builds - b.bank_builds), (unsigned long long) (s.bank_drops - b.bank_drops), (unsigned long long) (s.drops_budget - b.drops_budget), (unsigned long long) (s.drops_oom - b.drops_oom),
                          100.0 * double(s.hits - b.hits) / std::max<double>(1, double(s.hits - b.hits + s.misses - b.misses)),
@@ -299,7 +303,7 @@ public:
     void spec_step(const int * ids, int n, bool * done) override;
     bool incremental() const override { return true; }
     bool has_drafter() const override { return f_.cp->has_mtp || f_.drafter != nullptr; }
-    bool native_mtp() const override { return f_.cp->has_mtp; }
+    bool native_mtp() const override { return f_.cp->has_mtp && !f_.drafter; }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) override {
         (void) presence;
         S().temp_ = temperature; S().top_p_ = top_p > 0.f && top_p <= 1.f ? top_p : 1.f; S().top_k_ = top_k; S().rng_.seed(seed ? seed : 0x9e3779b97f4a7c15ull);

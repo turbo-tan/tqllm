@@ -1538,5 +1538,119 @@ int main() {
         return 1;
     }
     std::printf("%s\n", failures ? "QUANT TESTS FAILED" : "all quant tests passed");
+    if (!failures) {
+        {   // Check i8h_mma_split_k4 and i8h_mma_swiglu against non-MMA references
+            const int lr = 256, st = 4, rows = lr + st, cols = 8192, nc = 8;
+            std::vector<int8_t> hw(size_t(rows) * cols); std::vector<__half> hsc(size_t(rows) * (cols / 16)), hx(size_t(nc) * cols);
+            std::mt19937 g(99);
+            for (size_t i = 0; i < hw.size(); ++i) hw[i] = int8_t((g() % 11) - 5);
+            for (size_t i = 0; i < hsc.size(); ++i) hsc[i] = __float2half(0.01f * float((g() % 7) + 1));
+            for (size_t i = 0; i < hx.size(); ++i) hx[i] = __float2half(0.05f * float(int(g() % 9) - 4));
+            int8_t * dw; __half * dsc, * dx, * dl0, * dl1; float * di0, * di1;
+            cudaMalloc(&dw, hw.size()); cudaMalloc(&dsc, hsc.size() * 2); cudaMalloc(&dx, hx.size() * 2);
+            cudaMalloc(&dl0, size_t(nc) * lr * 2); cudaMalloc(&dl1, size_t(nc) * lr * 2);
+            cudaMalloc(&di0, size_t(nc) * st * 4); cudaMalloc(&di1, size_t(nc) * st * 4);
+            cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(dsc, hsc.data(), hsc.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+            tqllm_cuda::i8h_matvec_fast_split(dw, dsc, dx, dl0, di0, lr, st, cols, nc, nullptr);
+            tqllm_cuda::i8h_mma_split_k4(dw, dsc, dx, dl1, di1, lr, st, cols, nc, nullptr);
+            auto a0 = host(dl0, size_t(nc) * lr), a1 = host(dl1, size_t(nc) * lr);
+            auto b0 = host(di0, size_t(nc) * st), b1 = host(di1, size_t(nc) * st);
+            float max_l = 0.f, max_i = 0.f;
+            for (size_t i = 0; i < a0.size(); ++i) max_l = std::max(max_l, std::fabs(__half2float(a0[i]) - __half2float(a1[i])));
+            for (size_t i = 0; i < b0.size(); ++i) max_i = std::max(max_i, std::fabs(b0[i] - b1[i]));
+            if (max_l > 5e-3f || max_i > 5e-3f) ++failures;
+            std::printf("i8h_mma_split_k4 check: max_l=%.2e max_i=%.2e %s\n", max_l, max_i, (max_l <= 5e-3f && max_i <= 5e-3f) ? "OK" : "FAIL");
+            cudaFree(dw); cudaFree(dsc); cudaFree(dx); cudaFree(dl0); cudaFree(dl1); cudaFree(di0); cudaFree(di1);
+        }
+        {
+            const int rows = 512, cols = 2048, nc = 8;
+            std::vector<int8_t> hwg(size_t(rows) * cols), hwu(size_t(rows) * cols);
+            std::vector<__half> hsg(size_t(rows) * (cols / 16)), hsu(size_t(rows) * (cols / 16)), hx(size_t(nc) * cols);
+            std::mt19937 g(101);
+            for (size_t i = 0; i < hwg.size(); ++i) { hwg[i] = int8_t((g() % 9) - 4); hwu[i] = int8_t((g() % 9) - 4); }
+            for (size_t i = 0; i < hsg.size(); ++i) { hsg[i] = __float2half(0.01f * float((g() % 7) + 1)); hsu[i] = __float2half(0.01f * float((g() % 7) + 1)); }
+            for (size_t i = 0; i < hx.size(); ++i) hx[i] = __float2half(0.05f * float(int(g() % 9) - 4));
+            int8_t * dwg, * dwu; __half * dsg, * dsu, * dx, * dh0, * dh1; float * dy0, * dy1;
+            cudaMalloc(&dwg, hwg.size()); cudaMalloc(&dwu, hwu.size());
+            cudaMalloc(&dsg, hsg.size() * 2); cudaMalloc(&dsu, hsu.size() * 2); cudaMalloc(&dx, hx.size() * 2);
+            cudaMalloc(&dy0, size_t(nc) * rows * 4); cudaMalloc(&dy1, size_t(nc) * rows * 4);
+            cudaMalloc(&dh0, size_t(nc) * rows * 2); cudaMalloc(&dh1, size_t(nc) * rows * 2);
+            cudaMemcpy(dwg, hwg.data(), hwg.size(), cudaMemcpyHostToDevice); cudaMemcpy(dwu, hwu.data(), hwu.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(dsg, hsg.data(), hsg.size() * 2, cudaMemcpyHostToDevice); cudaMemcpy(dsu, hsu.data(), hsu.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+            tqllm_cuda::i8h_gate_up_swiglu(dwg, dsg, dwu, dsu, dx, dy0, dh0, rows, cols, nc, nullptr);
+            tqllm_cuda::i8h_mma_swiglu(dwg, dsg, dwu, dsu, dx, dy1, dh1, rows, cols, nc, nullptr);
+            auto y0 = host(dy0, size_t(nc) * rows), y1 = host(dy1, size_t(nc) * rows);
+            float max_y = 0.f;
+            for (size_t i = 0; i < y0.size(); ++i) max_y = std::max(max_y, std::fabs(y0[i] - y1[i]));
+            if (max_y > 5e-3f) ++failures;
+            std::printf("i8h_mma_swiglu check: max_y=%.2e %s\n", max_y, max_y <= 5e-3f ? "OK" : "FAIL");
+            cudaFree(dwg); cudaFree(dwu); cudaFree(dsg); cudaFree(dsu); cudaFree(dx); cudaFree(dy0); cudaFree(dy1); cudaFree(dh0); cudaFree(dh1);
+        }
+        cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+        auto bench = [&](const char * name, int iters, auto fn) {
+            for (int i = 0; i < 10; ++i) fn(i);
+            cudaEventRecord(a);
+            for (int i = 0; i < iters; ++i) fn(i);
+            cudaEventRecord(b); cudaEventSynchronize(b);
+            float ms = 0; cudaEventElapsedTime(&ms, a, b);
+            std::printf("BENCH %-24s %.2f us\n", name, 1e3 * ms / iters);
+        };
+        {
+            const int lr = 256, st = 4, rows = lr + st, cols = 8192, nc = 8, copies = 40;
+            int8_t * dw; __half * dsc, * dx, * dlow; float * dinj;
+            cudaMalloc(&dw, size_t(copies) * rows * cols); cudaMalloc(&dsc, size_t(copies) * rows * (cols / 16) * 2);
+            cudaMalloc(&dx, size_t(nc) * cols * 2); cudaMalloc(&dlow, size_t(nc) * lr * 2); cudaMalloc(&dinj, size_t(nc) * st * 4);
+            cudaMemset(dw, 1, size_t(copies) * rows * cols); cudaMemset(dsc, 1, size_t(copies) * rows * (cols / 16) * 2);
+            cudaMemset(dx, 0, size_t(nc) * cols * 2);
+            bench("i8h_mma_split_k4", 400, [&](int i) {
+                const int c = i % copies;
+                tqllm_cuda::i8h_mma_split_k4(dw + size_t(c) * rows * cols, dsc + size_t(c) * rows * (cols / 16), dx, dlow, dinj, lr, st, cols, nc, nullptr);
+            });
+            bench("i8h_matvec_fast_split", 400, [&](int i) {
+                const int c = i % copies;
+                tqllm_cuda::i8h_matvec_fast_split(dw + size_t(c) * rows * cols, dsc + size_t(c) * rows * (cols / 16), dx, dlow, dinj, lr, st, cols, nc, nullptr);
+            });
+            cudaFree(dw); cudaFree(dsc); cudaFree(dx); cudaFree(dlow); cudaFree(dinj);
+        }
+        {
+            const int rows = 512, cols = 2048, nc = 8, copies = 40;
+            int8_t * dwg, * dwu; __half * dsg, * dsu, * dx, * dyh; float * dy;
+            cudaMalloc(&dwg, size_t(copies) * rows * cols); cudaMalloc(&dwu, size_t(copies) * rows * cols);
+            cudaMalloc(&dsg, size_t(copies) * rows * (cols / 16) * 2); cudaMalloc(&dsu, size_t(copies) * rows * (cols / 16) * 2);
+            cudaMalloc(&dx, size_t(nc) * cols * 2); cudaMalloc(&dy, size_t(nc) * rows * 4); cudaMalloc(&dyh, size_t(nc) * rows * 2);
+            cudaMemset(dwg, 1, size_t(copies) * rows * cols); cudaMemset(dwu, 1, size_t(copies) * rows * cols);
+            cudaMemset(dsg, 1, size_t(copies) * rows * (cols / 16) * 2); cudaMemset(dsu, 1, size_t(copies) * rows * (cols / 16) * 2);
+            cudaMemset(dx, 0, size_t(nc) * cols * 2);
+            bench("i8h_mma_swiglu", 400, [&](int i) {
+                const int c = i % copies;
+                tqllm_cuda::i8h_mma_swiglu(dwg + size_t(c) * rows * cols, dsg + size_t(c) * rows * (cols / 16),
+                                           dwu + size_t(c) * rows * cols, dsu + size_t(c) * rows * (cols / 16), dx, dy, dyh, rows, cols, nc, nullptr);
+            });
+            bench("i8h_gate_up_swiglu", 400, [&](int i) {
+                const int c = i % copies;
+                tqllm_cuda::i8h_gate_up_swiglu(dwg + size_t(c) * rows * cols, dsg + size_t(c) * rows * (cols / 16),
+                                               dwu + size_t(c) * rows * cols, dsu + size_t(c) * rows * (cols / 16), dx, dy, dyh, rows, cols, nc, nullptr);
+            });
+            cudaFree(dwg); cudaFree(dwu); cudaFree(dsg); cudaFree(dsu); cudaFree(dx); cudaFree(dy); cudaFree(dyh);
+        }
+        {
+            const int V = 248320, H = 2048, nc = 8;
+            uint8_t * dw4, * dw3, * dkr; __half2 * dsm; __half * dx; float * dv; uint32_t * di; void * dscr;
+            cudaMalloc(&dw4, size_t(V) * (H / 2)); cudaMalloc(&dsm, size_t(V) * (H / 32) * 4);
+            cudaMalloc(&dw3, size_t(V / 256) * (H / 256) * 256 * 96); cudaMalloc(&dkr, size_t(V / 256) * (H / 256) * 256 * 20);
+            cudaMemset(dw4, 1, size_t(V) * (H / 2)); cudaMemset(dsm, 1, size_t(V) * (H / 32) * 4);
+            cudaMemset(dw3, 1, size_t(V / 256) * (H / 256) * 256 * 96); cudaMemset(dkr, 1, size_t(V / 256) * (H / 256) * 256 * 20);
+            cudaMalloc(&dx, size_t(nc) * H * 2); cudaMalloc(&dv, size_t(nc) * 16 * 4); cudaMalloc(&di, size_t(nc) * 16 * 4);
+            cudaMalloc(&dscr, tqllm_cuda::u4h_topk16_scratch_bytes(nc));
+            cudaMemset(dx, 0, size_t(nc) * H * 2);
+            bench("u4h_topk16_tiled", 100, [&](int) { tqllm_cuda::u4h_topk16(dw4, dsm, dx, V, H, nc, dv, di, dscr, nullptr, true); });
+            bench("k3_topk16_tiled", 100, [&](int) { tqllm_cuda::k3_topk16(dw3, dkr, dx, V, H, nc, dv, di, dscr, nullptr, true); });
+            cudaFree(dw4); cudaFree(dsm); cudaFree(dw3); cudaFree(dkr); cudaFree(dx); cudaFree(dv); cudaFree(di); cudaFree(dscr);
+        }
+        cudaEventDestroy(a); cudaEventDestroy(b);
+    }
     return failures ? 1 : 0;
 }

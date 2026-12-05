@@ -5,6 +5,7 @@
 #include <algorithm>
 #include "moe_kernels.cuh"
 #include "moe_cpu_link.hpp"
+#include "core/debug.hpp"
 #include "formats/weight/quant_kernels.cuh"
 #include <stdexcept>
 #include <math_constants.h>
@@ -130,9 +131,10 @@ __global__ void topk_k(const float * logits, int * ids, float * weights, float *
 // One warp per token, bit-identical to topk_k: lane l plays the 256-thread block's threads l + 32 q (q < 8), with the
 // same per-thread sums (j = t, t + 256, ...), the same 128/64/32 tree and the same final warp reduction; the argmax rule
 // (larger value, ties -> lower index) has one answer whatever the order. No block barriers.
-template <int R>
-__device__ __forceinline__ void topk_warp_body(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, float scale) {
-    const int token = blockIdx.x, lane = threadIdx.x;
+template <int R, int K_FIX = 0>
+__device__ __forceinline__ void topk_warp_body(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, float scale,
+                                               int token, int lane) {
+    const int kk = K_FIX > 0 ? K_FIX : k;
     const float * x = logits + int64_t(token) * (e + 1);
     const float shared_logit = x[e];  // loaded with the row (read at the end)
     float p[8][R];
@@ -161,9 +163,10 @@ __device__ __forceinline__ void topk_warp_body(const float * logits, int * ids, 
 #pragma unroll
         for (int r = 0; r < R; ++r) { const int j = lane + 32 * q + 256 * r; p[q][r] = j < e ? p[q][r] / sum : -2.f; }
     float selected = 0.f;
-    constexpr int KR = 32;  // lane 0 keeps up to KR selected weights in registers and writes each once, scaled (no reload)
+    constexpr int KR = K_FIX > 0 ? K_FIX : 32;  // lane 0 keeps up to KR selected weights in registers and writes each once, scaled (no reload)
     float kept[KR];
-    for (int i = 0; i < k; ++i) {
+#pragma unroll
+    for (int i = 0; i < (K_FIX > 0 ? K_FIX : kk); ++i) {
         float value = -CUDART_INF_F; int best = e;
 #pragma unroll
         for (int r = 0; r < R; ++r)
@@ -187,7 +190,7 @@ __device__ __forceinline__ void topk_warp_body(const float * logits, int * ids, 
             if (v > value || (v == value && b < best)) { value = v; best = b; }
         }
 #endif
-        if (!lane) { ids[int64_t(token) * k + i] = best; if (k <= KR) kept[i < KR ? i : 0] = value; else weights[int64_t(token) * k + i] = value; }
+        if (!lane) { ids[int64_t(token) * kk + i] = best; if (kk <= KR) kept[i < KR ? i : 0] = value; else weights[int64_t(token) * kk + i] = value; }
         selected += value;
 #pragma unroll
         for (int r = 0; r < R; ++r)
@@ -197,21 +200,21 @@ __device__ __forceinline__ void topk_warp_body(const float * logits, int * ids, 
     if (!lane) {
         const float total = fmaxf(selected, 6.103515625e-5f);
         const float factor = (scale == 0.f ? 1.f : scale) / total;
-        if (k <= KR) {
+        if (kk <= KR) {
 #pragma unroll
-            for (int i = 0; i < KR; ++i) if (i < k) weights[int64_t(token) * k + i] = kept[i] * factor;
-        } else for (int i = 0; i < k; ++i) weights[int64_t(token) * k + i] *= factor;
+            for (int i = 0; i < KR; ++i) if (i < kk) weights[int64_t(token) * kk + i] = kept[i] * factor;
+        } else for (int i = 0; i < kk; ++i) weights[int64_t(token) * kk + i] *= factor;
         shared_weights[token] = 1.f / (1.f + expf(-shared_logit));
     }
 }
 template <int R>
 __global__ void topk_warp_k(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, float scale) {
-    topk_warp_body<R>(logits, ids, weights, shared_weights, e, k, scale);
+    topk_warp_body<R>(logits, ids, weights, shared_weights, e, k, scale, blockIdx.x, threadIdx.x);
 }
 template <int R>
 __global__ void topk_warp_slots_k(const float * logits, const int * slot_of, int * ids, int * slots, float * weights,
                                   float * shared_weights, int e, int k, float scale, int tail_r, int tail_renorm) {
-    topk_warp_body<R>(logits, ids, weights, shared_weights, e, k, scale);
+    topk_warp_body<R>(logits, ids, weights, shared_weights, e, k, scale, blockIdx.x, threadIdx.x);
     const int lane = threadIdx.x, token = blockIdx.x;
     if (!lane) {
         int * id = ids + int64_t(token) * k;
@@ -234,7 +237,7 @@ struct TopkSet { const float * logits; int * ids; float * weights; float * share
 template <int R>
 __global__ void topk_warp2_k(TopkSet a, TopkSet b, int e, int k, float scale) {
     const TopkSet & t = blockIdx.y ? b : a;
-    topk_warp_body<R>(t.logits, t.ids, t.weights, t.shared_weights, e, k, scale);
+    topk_warp_body<R>(t.logits, t.ids, t.weights, t.shared_weights, e, k, scale, blockIdx.x, threadIdx.x);
 }
 
 __global__ void group_k(const int * ids, int * counts, int * groups, int n, int k) {
@@ -903,12 +906,62 @@ void logits_mask(float * logits, const float * mask, int n, int ld, int experts,
 
 namespace {
 __device__ unsigned long long g_dedup_stats[3];  // calls, groups, distinct experts (TQLLM_DEBUG=mem LEDGER)
-__global__ void dedup_maps_k(const int * ids, const int * slot_of, int count, int topk, int * slots, int * gu, int * dn, int groups,
-                             int extra) {
+__device__ __forceinline__ void dedup_maps_body(const int * ids, const int * slot_of, int count, int topk, int * slots, int * gu, int * dn, int groups,
+                                                int extra, bool stats) {
     constexpr int DS = tqllm_cuda::kDedupStride, DC = tqllm_cuda::kDedupCols;
-    __shared__ int slot[1024]; __shared__ unsigned char opens[1024];
     const int a = threadIdx.x;
-    for (int i = a; i < groups * DS; i += blockDim.x) { if (gu) gu[i] = -1; if (dn) dn[i] = -1; }
+    if (count <= 64 && blockDim.x >= 64) {
+        __shared__ int slot[64];
+        __shared__ unsigned long long open_mask, distinct_mask;
+        if (a < 64) slot[a] = -1;
+        if (a == 0) { open_mask = 0ULL; distinct_mask = 0ULL; }
+        int s = -1;
+        if (a < count) {
+            const int id = extra < 0 ? ids[a] : a % topk == topk - 1 ? extra : ids[a / topk * (topk - 1) + a % topk];
+            s = id >= 0 ? slot_of[id] : -1;
+            slot[a] = s;
+            if (slots) slots[a] = s;
+        }
+        __syncthreads();
+        unsigned long long eq = 0ULL;
+        int rank = 0, total = 0, chunk = 0, col = 0;
+        if (a < count && s >= 0) {
+            for (int b = 0; b < count; ++b) if (slot[b] == s) eq |= (1ULL << b);
+            total = __popcll(eq);
+            rank = __popcll(eq & ((1ULL << a) - 1ULL));
+            chunk = rank / DC;
+            col = rank % DC;
+            if (rank == 0) atomicOr(&distinct_mask, 1ULL << a);
+            if (col == 0) atomicOr(&open_mask, 1ULL << a);
+        }
+        __syncthreads();
+        const unsigned long long om = open_mask;
+        const int groups_here = __popcll(om);
+        if (stats && a == 0) {
+            atomicAdd(&g_dedup_stats[0], 1ull);
+            atomicAdd(&g_dedup_stats[1], (unsigned long long) groups_here);
+            atomicAdd(&g_dedup_stats[2], (unsigned long long) __popcll(distinct_mask));
+        }
+        for (int g = groups_here + a; g < groups; g += blockDim.x) { if (gu) gu[g * DS] = -1; if (dn) dn[g * DS] = -1; }
+        if (a >= count || s < 0) return;
+        int opener = a;
+        if (col != 0) {
+            unsigned long long mm = eq;
+            for (int i = 0; i < chunk * DC; ++i) mm &= mm - 1ULL;
+            opener = __ffsll(mm) - 1;
+        }
+        const int g = __popcll(om & ((1ULL << opener) - 1ULL));
+        const int cols = min(DC, total - chunk * DC);
+        for (int part = 0; part < 2; ++part) {
+            int * e = (part ? dn : gu);
+            if (!e) continue;
+            e += g * DS;
+            if (col == 0) { e[0] = s; e[1] = cols; }
+            e[2 + col] = part ? a : a / topk; e[2 + DC + col] = a;
+        }
+        return;
+    }
+    __shared__ int slot[1024]; __shared__ unsigned char opens[1024];
     // extra >= 0: ids hold topk - 1 routed ids per token and every token's last assignment is expert `extra`
     const int id = a >= count ? -1 : extra < 0 ? ids[a] : a % topk == topk - 1 ? extra : ids[a / topk * (topk - 1) + a % topk];
     const int s = id >= 0 ? slot_of[id] : -1;
@@ -921,7 +974,8 @@ __global__ void dedup_maps_k(const int * ids, const int * slot_of, int count, in
     // LEDGER counters: block-wide counts (a serial count in one thread was O(count^2): np 8 lost 15 % of its decode)
     const int groups_here = __syncthreads_count(a < count && opens[a]);
     const int distinct = __syncthreads_count(a < count && s >= 0 && rank == 0);
-    if (a == 0) { atomicAdd(&g_dedup_stats[0], 1ull); atomicAdd(&g_dedup_stats[1], (unsigned long long) groups_here); atomicAdd(&g_dedup_stats[2], (unsigned long long) distinct); }
+    if (stats && a == 0) { atomicAdd(&g_dedup_stats[0], 1ull); atomicAdd(&g_dedup_stats[1], (unsigned long long) groups_here); atomicAdd(&g_dedup_stats[2], (unsigned long long) distinct); }
+    for (int g = groups_here + a; g < groups; g += blockDim.x) { if (gu) gu[g * DS] = -1; if (dn) dn[g * DS] = -1; }
     if (a >= count || s < 0) return;
     const int chunk = rank / DC, col = rank % DC;
     int opener = a;  // the assignment that opened this one's group: the (chunk * DC)-th of its slot
@@ -937,8 +991,33 @@ __global__ void dedup_maps_k(const int * ids, const int * slot_of, int count, in
         e[2 + col] = part ? a : a / topk; e[2 + DC + col] = a;
     }
 }
+__global__ void dedup_maps_k(const int * ids, const int * slot_of, int count, int topk, int * slots, int * gu, int * dn, int groups,
+                             int extra, bool stats) {
+    constexpr int DS = tqllm_cuda::kDedupStride;
+    for (int i = threadIdx.x; i < groups * DS; i += blockDim.x) { if (gu) gu[i] = -1; if (dn) dn[i] = -1; }
+    __syncthreads();
+    dedup_maps_body(ids, slot_of, count, topk, slots, gu, dn, groups, extra, stats);
+}
+template <int R, int K_FIX = 0>
+__global__ void topk_dedup_k(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, float scale, int n,
+                             const int * slot_of, int * slots, int * gu, int * dn, int groups, bool stats) {
+    const int warp = threadIdx.x / 32;
+    if (warp < n) tqllm_cuda::topk_warp_body<R, K_FIX>(logits, ids, weights, shared_weights, e, k, scale, warp, threadIdx.x & 31);
+    __syncthreads();
+    dedup_maps_body(ids, slot_of, n * k, k, slots, gu, dn, groups, -1, stats);
+}
 }
 namespace tqllm_cuda {
+bool moe_topk_dedup(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, int n, float scale,
+                    const int * slot_of, int * slots, int * gu, int * dn, int groups, cudaStream_t stream) {
+    const int count = n * k, threads = std::max(32 * n, (count + 31) / 32 * 32);
+    if (e <= 0 || e > 256 || k <= 0 || k > e || n <= 0 || threads > 1024 || !logits || !ids || !weights || !shared_weights || !slot_of ||
+        groups < count) return false;
+    const bool stats = tqllm::debug_on("mem");
+    if (k == 8) topk_dedup_k<1, 8><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups, stats);
+    else topk_dedup_k<1, 0><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups, stats);
+    return true;
+}
 void moe_dedup_stats(unsigned long long out[3]) {
     cudaMemcpyFromSymbol(out, g_dedup_stats, sizeof(unsigned long long) * 3);
 }
@@ -946,7 +1025,7 @@ void moe_dedup_maps(const int * ids, const int * slot_of, int count, int topk, i
                     cudaStream_t stream, int extra) {
     if (!ids || !slot_of || count <= 0 || count > 1024 || topk <= 0 || groups < count) throw std::invalid_argument("moe_dedup_maps: invalid shape");
     if (extra >= 0 && topk < 2) throw std::invalid_argument("moe_dedup_maps: an extra expert needs topk >= 2");
-    dedup_maps_k<<<1, (count + 31) / 32 * 32, 0, stream>>>(ids, slot_of, count, topk, slots, gu, dn, groups, extra);
+    dedup_maps_k<<<1, (count + 31) / 32 * 32, 0, stream>>>(ids, slot_of, count, topk, slots, gu, dn, groups, extra, tqllm::debug_on("mem"));
 }
 }
 

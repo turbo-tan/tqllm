@@ -44,6 +44,14 @@ weight formats in the table above:
 | Multi-GPU and vision | `--split layer` image input across the ranks (#130) |
 | Sampling, tools and build | exact draws from the int8 LM head's whole-vocabulary distribution, `tqkld` per-token output, the monitor's phone layout and thinking selector, a warning-free `-Wpedantic` build |
 
+[@Robinlovelace](https://github.com/Robinlovelace) (Robin Lovelace) brought Qwen4-35B-A3B to 16 GB Blackwell cards (RTX 5060 Ti,
+`sm_120`, CUDA 13.1) in #143: faster TQT and FNT-512 expert kernels (pre-rotated MMA decode, fused gate + up + SwiGLU
+prefill GEMM), 16 GB auto-fit and KV host-keep defaults, the 40 x 256 routing profile, parallel expert-pack load, the
+CPU miss pool for experts, `--idle-exit-seconds`, and fixes for a stale prefill staging plan and the `sm_120` tests.
+
+[@fdematos](https://github.com/fdematos) made Qwen4-35B-A3B Unsloth `UD-Q8_K_XL` work with MTP in #148: the draft layer's BF16
+routed experts are converted to Q8_0 in memory so the grouped expert kernels can run them (the file is unchanged).
+
 ### Testers
 
 Thank you to the testers from X who ran tqLLM on their own hardware and reported back: 0x443, Ricky Spanish,

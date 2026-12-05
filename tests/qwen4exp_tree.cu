@@ -1,0 +1,314 @@
+#include "qwen4exp_kernels.cuh"
+#include "qwen4exp.hpp"
+#include "kv_qsa.cuh"
+#include <cuda_bf16.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+void ck(cudaError_t rc) {
+    if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+}
+
+template <class T> struct Dev {
+    T * p = nullptr;
+    size_t n = 0;
+    explicit Dev(size_t count) : n(count) { ck(cudaMalloc(&p, std::max<size_t>(1, count) * sizeof(T))); }
+    explicit Dev(const std::vector<T> & v) : Dev(v.size()) { put(v); }
+    ~Dev() { cudaFree(p); }
+    void put(const std::vector<T> & v) { ck(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); }
+    void put_zero() { ck(cudaMemset(p, 0, n * sizeof(T))); }
+    std::vector<T> get(size_t count) const {
+        std::vector<T> v(count);
+        ck(cudaMemcpy(v.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost));
+        return v;
+    }
+};
+
+std::vector<float> randf(std::mt19937 & rng, size_t n, float lo = -1.f, float hi = 1.f) {
+    std::uniform_real_distribution<float> dist(lo, hi);
+    std::vector<float> v(n);
+    for (auto & x : v) x = dist(rng);
+    return v;
+}
+
+std::vector<int> random_tree(std::mt19937 & rng, int n) {
+    std::vector<int> par(size_t(n), -1);
+    for (int i = 1; i < n; ++i) par[size_t(i)] = std::uniform_int_distribution<int>(0, i - 1)(rng);
+    return par;
+}
+
+std::vector<int> depths_of(const std::vector<int> & par) {
+    std::vector<int> dep(par.size(), 0);
+    for (size_t i = 1; i < par.size(); ++i) dep[i] = dep[size_t(par[i])] + 1;
+    return dep;
+}
+
+std::vector<int> path_of(const std::vector<int> & par, int z) {
+    std::vector<int> p;
+    for (int a = z; a >= 0; a = par[size_t(a)]) p.push_back(a);
+    std::reverse(p.begin(), p.end());
+    return p;
+}
+
+void test_ple_conv_tree() {
+    std::mt19937 rng(101);
+    const int ch = 256, taps = 4;
+    for (int dilation : {1, 3}) {
+        for (int n : {8, 12}) {
+            const auto par = random_tree(rng, n);
+            const auto x = randf(rng, size_t(n) * ch);
+            const auto hist = randf(rng, size_t(taps - 1) * dilation * ch);
+            const auto kern = randf(rng, size_t(ch) * taps, -0.5f, 0.5f);
+            Dev<float> dx(x), dh(hist), dk(kern), dout(size_t(n) * ch);
+            Dev<int> dpar(par);
+            tqllm_cuda::ple_conv_tree(dx.p, dh.p, dk.p, dpar.p, dout.p, ch, n, taps, dilation, nullptr);
+            const auto got = dout.get(size_t(n) * ch);
+
+            for (int z = 0; z < n; ++z) {
+                const auto p = path_of(par, z);
+                const int m = int(p.size());
+                std::vector<float> xp(size_t(m) * ch);
+                for (int i = 0; i < m; ++i)
+                    std::memcpy(&xp[size_t(i) * ch], &x[size_t(p[size_t(i)]) * ch], size_t(ch) * sizeof(float));
+                Dev<float> dxp(xp), dhp(hist), dhn(hist.size()), dr(xp.size());
+                tqllm_cuda::ple_conv(dxp.p, dhp.p, dk.p, dr.p, dhn.p, ch, m, taps, dilation, nullptr);
+                const auto ref = dr.get(xp.size());
+                if (std::memcmp(&got[size_t(z) * ch], &ref[size_t(m - 1) * ch], size_t(ch) * sizeof(float)) != 0)
+                    throw std::runtime_error("ple_conv_tree mismatch vs chain");
+            }
+        }
+    }
+    std::printf("ple_conv_tree: PASS\n");
+}
+
+void test_gdn_tree() {
+    std::mt19937 rng(202);
+    const int kh = 4, vh = 8, dim = 128, ch = (2 * kh + vh) * dim;
+    for (int n : {8, 12}) {
+        const auto par = random_tree(rng, n);
+        const auto qkv = randf(rng, size_t(n) * ch, -0.5f, 0.5f);
+        const auto a = randf(rng, size_t(n) * vh), b = randf(rng, size_t(n) * vh);
+        const auto neg_a = randf(rng, vh, -1.f, -0.1f), bias = randf(rng, vh, -0.5f, 0.5f);
+        const auto st = randf(rng, size_t(vh) * dim * dim, -0.1f, 0.1f);
+        Dev<float> dqkv(qkv), da(a), db(b), dna(neg_a), dbi(bias), dst(st);
+        Dev<float> dout(size_t(n) * vh * dim), qkws(size_t(n) * 2 * kh * dim), gws(size_t(n) * 2 * vh);
+        Dev<int> dpar(par);
+        tqllm_cuda::fn_gdn_tree(dqkv.p, da.p, db.p, dna.p, dbi.p, dst.p, dout.p, dpar.p, qkws.p, gws.p,
+                                kh, vh, dim, n, 1e-6f, nullptr);
+        const auto got = dout.get(size_t(n) * vh * dim);
+
+        for (int z = 0; z < n; ++z) {
+            const auto p = path_of(par, z);
+            const int m = int(p.size());
+            std::vector<float> qkvp(size_t(m) * ch), ap(size_t(m) * vh), bp(size_t(m) * vh);
+            for (int i = 0; i < m; ++i) {
+                std::memcpy(&qkvp[size_t(i) * ch], &qkv[size_t(p[size_t(i)]) * ch], size_t(ch) * sizeof(float));
+                std::memcpy(&ap[size_t(i) * vh], &a[size_t(p[size_t(i)]) * vh], size_t(vh) * sizeof(float));
+                std::memcpy(&bp[size_t(i) * vh], &b[size_t(p[size_t(i)]) * vh], size_t(vh) * sizeof(float));
+            }
+            Dev<float> dqkvp(qkvp), dap(ap), dbp(bp), dstp(st), dnext(st.size()), dr(size_t(m) * vh * dim);
+            tqllm_cuda::fn_gdn(dqkvp.p, dap.p, dbp.p, dna.p, dbi.p, dstp.p, dnext.p, dr.p, kh, vh, dim, m, 1e-6f, nullptr);
+            const auto ref = dr.get(size_t(m) * vh * dim);
+            if (std::memcmp(&got[size_t(z) * vh * dim], &ref[size_t(m - 1) * vh * dim], size_t(vh * dim) * sizeof(float)) != 0)
+                throw std::runtime_error("fn_gdn_tree mismatch vs chain");
+        }
+    }
+    std::printf("fn_gdn_tree: PASS\n");
+}
+
+void test_dense_attention_tree() {
+    std::mt19937 rng(303);
+    const int heads = 8, kvheads = 2, dim = 256, rot = 64;
+    const float theta = 1e6f, eps = 1e-6f;
+    for (int pos : {0, 5, 125, 259}) {
+        const int n = 8, ctx = pos + n + 8;
+        const auto par = random_tree(rng, n);
+        const auto dep = depths_of(par);
+        const auto qg = randf(rng, size_t(n) * heads * dim * 2);
+        const auto k = randf(rng, size_t(n) * kvheads * dim), v = randf(rng, size_t(n) * kvheads * dim);
+        const auto qw = randf(rng, dim, 0.5f, 1.5f), kw = randf(rng, dim, 0.5f, 1.5f);
+        const auto kc_f = randf(rng, size_t(ctx) * kvheads * dim), vc_f = randf(rng, size_t(ctx) * kvheads * dim);
+        std::vector<__nv_bfloat16> kc(kc_f.size()), vc(vc_f.size());
+        for (size_t i = 0; i < kc.size(); ++i) {
+            kc[i] = __float2bfloat16_rn(kc_f[i]);
+            vc[i] = __float2bfloat16_rn(vc_f[i]);
+        }
+        Dev<__nv_bfloat16> dkc(kc), dvc(vc);
+        Dev<float> dqg(qg), dk(k), dv(v), dqw(qw), dkw(kw), dq(size_t(n) * heads * dim), dout(size_t(n) * heads * dim);
+        Dev<int> dpos(std::vector<int>{pos}), dpar(par), ddep(dep);
+        const int dpos_max = std::max(pos, 512);
+        Dev<float> ws(tqllm_cuda::fn_dense_attention_workspace(heads, dim, n, dpos_max));
+        if (!tqllm_cuda::fn_attention_prep_tree(dqg.p, dk.p, dv.p, dqw.p, dkw.p, dq.p, dkc.p, dvc.p,
+                                                heads, kvheads, dim, n, dpos.p, ddep.p, dpos_max, rot, theta, eps, nullptr))
+            throw std::runtime_error("fn_attention_prep_tree failed");
+        tqllm_cuda::fn_dense_attention_tree(dq.p, dkc.p, dvc.p, dout.p, heads, kvheads, dim, n, dpos.p, dpar.p, dpos_max, nullptr, ws.p);
+        const auto got = dout.get(size_t(n) * heads * dim);
+
+        for (int z = 0; z < n; ++z) {
+            const auto p = path_of(par, z);
+            const int m = int(p.size());
+            std::vector<float> qgp(size_t(m) * heads * dim * 2), kp(size_t(m) * kvheads * dim), vp(size_t(m) * kvheads * dim);
+            for (int i = 0; i < m; ++i) {
+                const int node = p[size_t(i)];
+                std::memcpy(&qgp[size_t(i) * heads * dim * 2], &qg[size_t(node) * heads * dim * 2], size_t(heads * dim * 2) * 4);
+                std::memcpy(&kp[size_t(i) * kvheads * dim], &k[size_t(node) * kvheads * dim], size_t(kvheads * dim) * 4);
+                std::memcpy(&vp[size_t(i) * kvheads * dim], &v[size_t(node) * kvheads * dim], size_t(kvheads * dim) * 4);
+            }
+            Dev<__nv_bfloat16> dkcp(kc), dvcp(vc);
+            Dev<float> dqgp(qgp), dkp(kp), dvp(vp), dqp(size_t(m) * heads * dim), drout(size_t(m) * heads * dim);
+            Dev<float> wsp(tqllm_cuda::fn_dense_attention_workspace(heads, dim, m, pos));
+            if (!tqllm_cuda::fn_attention_prep(dqgp.p, dkp.p, dvp.p, dqw.p, dkw.p, dqp.p,
+                                               dkcp.p + size_t(pos) * kvheads * dim, dvcp.p + size_t(pos) * kvheads * dim,
+                                               heads, kvheads, dim, m, pos, rot, theta, eps, nullptr))
+                throw std::runtime_error("fn_attention_prep failed");
+            tqllm_cuda::fn_dense_attention(dqp.p, dkcp.p, dvcp.p, drout.p, heads, kvheads, dim, m, pos, nullptr, wsp.p);
+            const auto ref = drout.get(size_t(m) * heads * dim);
+            if (std::memcmp(&got[size_t(z) * heads * dim], &ref[size_t(m - 1) * heads * dim], size_t(heads * dim) * 4) != 0)
+                throw std::runtime_error("dense attention tree mismatch at pos=" + std::to_string(pos));
+        }
+    }
+    std::printf("dense_attention_tree: PASS\n");
+}
+
+void test_qsa_tree() {
+    std::mt19937 rng(404);
+    const int max_cells = 8192, ratio = 4, top_k = 2048, iheads = 4, idim = 128, rot = 128;
+    const int heads = 8, kvheads = 2, dim = 256, n = 8, pos0 = 4101;
+    const float theta = 1e6f, eps = 1e-6f;
+    const auto knorm = randf(rng, idim, 0.5f, 1.5f), qnorm = randf(rng, idim, 0.5f, 1.5f);
+    const auto init_ik = randf(rng, size_t(pos0) * idim);
+    const auto kv_k = randf(rng, size_t(pos0 + n) * kvheads * dim), kv_v = randf(rng, size_t(pos0 + n) * kvheads * dim);
+    std::vector<__nv_bfloat16> kc(kv_k.size()), vc(kv_v.size());
+    for (size_t i = 0; i < kc.size(); ++i) { kc[i] = __float2bfloat16_rn(kv_k[i]); vc[i] = __float2bfloat16_rn(kv_v[i]); }
+    Dev<float> dkn(knorm), dqn(qnorm), dik0(init_ik);
+    Dev<__nv_bfloat16> dkc(kc), dvc(vc);
+
+    tqllm_cuda::QsaIndexer qsa(max_cells, ratio, top_k, iheads, idim, rot, theta, eps);
+    qsa.append(dik0.p, pos0, dkn.p, nullptr);
+    qsa.reserve_dpos(n, nullptr);
+    tqllm_cuda::QsaBatchScratch scratch(n, max_cells, ratio, top_k);
+
+    const auto par = random_tree(rng, n);
+    const auto dep = depths_of(par);
+    const auto tree_ik = randf(rng, size_t(n) * idim);
+    const auto tree_iq = randf(rng, size_t(n) * iheads * idim);
+    const auto tree_q = randf(rng, size_t(n) * heads * dim);
+    Dev<float> d_ik(tree_ik), d_iq(tree_iq), d_q(tree_q), d_out(size_t(n) * heads * dim);
+    Dev<int> d_pos(std::vector<int>{pos0}), d_par(par), d_dep(dep);
+    const auto sel = qsa.select_batch_tree_dpos(d_iq.p, dqn.p, d_ik.p, d_pos.p, d_dep.p, d_par.p, dkn.p, pos0 + n, n, scratch, nullptr);
+    tqllm_cuda::qsa_attention_direct(d_q.p, dkc.p, dvc.p, sel, d_out.p, n, pos0 + n, heads, kvheads, dim, nullptr);
+    const auto got = d_out.get(size_t(n) * heads * dim);
+    const auto got_pos = [&] {
+        std::vector<int32_t> p(size_t(n) * sel.width);
+        ck(cudaMemcpy(p.data(), sel.positions, p.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        return p;
+    }();
+    const auto got_val = [&] {
+        std::vector<uint8_t> v(size_t(n) * sel.width);
+        ck(cudaMemcpy(v.data(), sel.valid, v.size(), cudaMemcpyDeviceToHost));
+        return v;
+    }();
+
+    float max_diff = 0.f;
+    for (int z = 0; z < n; ++z) {
+        const auto p = path_of(par, z);
+        const int m = int(p.size());
+        std::vector<float> ikp(size_t(m) * idim), iqp(size_t(m) * iheads * idim), qp(size_t(m) * heads * dim);
+        auto kc_p = kc, vc_p = vc;
+        for (int i = 0; i < m; ++i) {
+            const int node = p[size_t(i)];
+            std::memcpy(&ikp[size_t(i) * idim], &tree_ik[size_t(node) * idim], size_t(idim) * 4);
+            std::memcpy(&iqp[size_t(i) * iheads * idim], &tree_iq[size_t(node) * iheads * idim], size_t(iheads * idim) * 4);
+            std::memcpy(&qp[size_t(i) * heads * dim], &tree_q[size_t(node) * heads * dim], size_t(heads * dim) * 4);
+            std::memcpy(&kc_p[size_t(pos0 + i) * kvheads * dim], &kc[size_t(pos0 + node) * kvheads * dim], size_t(kvheads * dim) * 2);
+            std::memcpy(&vc_p[size_t(pos0 + i) * kvheads * dim], &vc[size_t(pos0 + node) * kvheads * dim], size_t(kvheads * dim) * 2);
+        }
+        tqllm_cuda::QsaIndexer qref(max_cells, ratio, top_k, iheads, idim, rot, theta, eps);
+        qref.append(dik0.p, pos0, dkn.p, nullptr);
+        Dev<float> dikp(ikp), diqp(iqp), dqp(qp), doutp(size_t(m) * heads * dim);
+        Dev<__nv_bfloat16> dkcp(kc_p), dvcp(vc_p);
+        qref.append(dikp.p, m, dkn.p, nullptr);
+        const auto rsel = qref.select_batch(diqp.p, dqn.p, pos0, m, scratch, nullptr);
+        tqllm_cuda::qsa_attention_direct(dqp.p, dkcp.p, dvcp.p, rsel, doutp.p, m, pos0 + 1, heads, kvheads, dim, nullptr);
+        const auto ref = doutp.get(size_t(m) * heads * dim);
+        const auto rpos = [&] {
+            std::vector<int32_t> r(size_t(m) * rsel.width);
+            ck(cudaMemcpy(r.data(), rsel.positions, r.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            return r;
+        }();
+        const auto rval = [&] {
+            std::vector<uint8_t> r(size_t(m) * rsel.width);
+            ck(cudaMemcpy(r.data(), rsel.valid, r.size(), cudaMemcpyDeviceToHost));
+            return r;
+        }();
+        if (sel.width != rsel.width) throw std::runtime_error("QSA tree width mismatch");
+        for (int i = 0; i < sel.width; ++i) {
+            const uint8_t gv = got_val[size_t(z) * sel.width + size_t(i)];
+            const uint8_t rv = rval[size_t(m - 1) * rsel.width + size_t(i)];
+            if (gv != rv) throw std::runtime_error("QSA tree valid mismatch at node " + std::to_string(z));
+            if (gv) {
+                const int gp = got_pos[size_t(z) * sel.width + size_t(i)];
+                const int rp = rpos[size_t(m - 1) * rsel.width + size_t(i)];
+                const int exp_gp = rp < pos0 ? rp : (pos0 + p[size_t(rp - pos0)]);
+                if (gp != exp_gp) throw std::runtime_error("QSA tree position mismatch at node " + std::to_string(z));
+            }
+        }
+        for (int e = 0; e < heads * dim; ++e)
+            max_diff = std::max(max_diff, std::fabs(got[size_t(z) * heads * dim + size_t(e)] - ref[size_t(m - 1) * heads * dim + size_t(e)]));
+    }
+    if (max_diff != 0.f) throw std::runtime_error("QSA tree attention diff " + std::to_string(max_diff));
+    std::printf("qsa_tree: PASS (bit-exact, max_diff=%.3e)\n", max_diff);
+}
+
+void test_ple_history_tree() {
+    tqllm::PleHashConfig cfg;
+    cfg.ngram = 4; cfg.heads_per_ngram = 2; cfg.eos = 999; cfg.image = 998;
+    cfg.multipliers = {1315423911ULL, 2654435761ULL, 2246822519ULL, 3266489917ULL};
+    cfg.vocab_sizes = {1024, 1024, 2048, 2048, 4096, 4096};
+    cfg.offsets = {0, 1024, 2048, 4096, 6144, 10240};
+    const int nheads = int(cfg.offsets.size());
+    std::mt19937 rng(404);
+    for (int trial = 0; trial < 4; ++trial) {
+        const std::vector<int32_t> prefix = trial == 0 ? std::vector<int32_t>{}
+            : std::vector<int32_t>{12, (trial == 2 ? 999 : 34), 56, 78, 90};
+        const int n = 10;
+        const auto par = random_tree(rng, n);
+        std::vector<int32_t> toks(n);
+        for (int i = 0; i < n; ++i) toks[size_t(i)] = std::uniform_int_distribution<int32_t>(1, 900)(rng);
+        tqllm::PleTokenHistory tree_h(cfg, 64), ref_h(cfg, 64);
+        tree_h.append_batch(prefix); ref_h.append_batch(prefix);
+        const auto got = tree_h.append_tree(toks, par);
+        if (tree_h.size() != prefix.size() + size_t(n)) throw std::runtime_error("PLE tree size mismatch");
+        for (int z = 0; z < n; ++z) {
+            ref_h.rollback(prefix.size());
+            const auto p = path_of(par, z);
+            std::vector<int32_t> pt(p.size());
+            for (size_t i = 0; i < p.size(); ++i) pt[i] = toks[size_t(p[i])];
+            const auto ref = ref_h.append_batch(pt);
+            for (int g = 0; g < nheads; ++g) {
+                if (got[size_t(z * nheads + g)] != ref[size_t((int(p.size()) - 1) * nheads + g)])
+                    throw std::runtime_error("PLE tree hash mismatch at node " + std::to_string(z));
+            }
+        }
+    }
+    std::printf("ple_history_tree: PASS\n");
+}
+
+}  // namespace
+
+int main() {
+    test_ple_history_tree();
+    test_ple_conv_tree();
+    test_gdn_tree();
+    test_dense_attention_tree();
+    test_qsa_tree();
+    return 0;
+}

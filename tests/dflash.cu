@@ -185,6 +185,59 @@ int main() {
         }
         verdict("topk16", ok, "exact order incl. ties");
     }
+    { // u4h_topk16 & k3_topk16 vs matvec + topk16_big (1 col and 7 cols, tail rows)
+        const int rows = 40963, k = 2048;
+        std::vector<int8_t> w8h(size_t(rows) * k);
+        std::vector<__half> sch(size_t(rows) * (k / 16)), xhh(size_t(7) * k);
+        for (size_t i = 0; i < w8h.size(); ++i) w8h[i] = int8_t((i * 17 + i / 31) % 255 - 127);
+        for (size_t i = 0; i < sch.size(); ++i) sch[i] = __float2half(0.01f * (1.f + float(i % 19)));
+        std::mt19937 rng_topk(42);
+        for (size_t i = 0; i < xhh.size(); ++i) xhh[i] = __float2half(nd(rng_topk));
+        auto * dw8 = dev(w8h); auto * dsc = dev(sch); auto * dx = dev(xhh);
+        uint8_t * dw4 = nullptr, * dw3 = nullptr, * dkr = nullptr; __half2 * dsm = nullptr;
+        float * dlog = nullptr, * dv_ref = nullptr, * dv_fus = nullptr;
+        uint32_t * di_ref = nullptr, * di_fus = nullptr;
+        void * scr_big = nullptr, * scr_fus = nullptr;
+        const size_t nel = size_t(rows) * k;
+        const int pad_rows = (rows + 15) / 16 * 16;
+        cudaMalloc(&dw4, size_t(pad_rows) * (k / 2));
+        cudaMalloc(&dsm, size_t(pad_rows) * (k / 32) * sizeof(__half2));
+        cudaMalloc(&dw3, size_t(pad_rows) * (k / 256) * 96);
+        cudaMalloc(&dkr, size_t(pad_rows) * (k / 256) * 20);
+        cudaMalloc(&dlog, size_t(7) * rows * sizeof(float));
+        cudaMalloc(&dv_ref, 7 * 16 * sizeof(float)); cudaMalloc(&dv_fus, 7 * 16 * sizeof(float));
+        cudaMalloc(&di_ref, 7 * 16 * sizeof(uint32_t)); cudaMalloc(&di_fus, 7 * 16 * sizeof(uint32_t));
+        cudaMalloc(&scr_big, size_t(7) * 64 * 16 * 8);
+        cudaMalloc(&scr_fus, tqllm_cuda::u4h_topk16_scratch_bytes(7));
+        tqllm_cuda::u4h_from_i8h(dw8, dsc, dw4, dsm, int64_t(nel), nullptr);
+        tqllm_cuda::k3_from_i8h(dw8, dsc, dw3, dkr, int64_t(rows / 16 * 16) * k, nullptr);
+        bool ok_u4 = true, ok_k3 = true;
+        std::vector<float> u4_ref_v; std::vector<uint32_t> u4_ref_i;
+        for (int nc : {1, 7}) {
+            tqllm_cuda::u4h_matvec(dw4, dsm, dx, dlog, rows, k, nc, nullptr);
+            tqllm_cuda::topk16_big(dlog, rows, nc, dv_ref, di_ref, scr_big, nullptr);
+            tqllm_cuda::u4h_topk16(dw4, dsm, dx, rows, k, nc, dv_fus, di_fus, scr_fus, nullptr);
+            ok_u4 &= host(di_ref, nc * 16) == host(di_fus, nc * 16) && host(dv_ref, nc * 16) == host(dv_fus, nc * 16);
+            if (nc == 7) { u4_ref_i = host(di_ref, 7 * 16); u4_ref_v = host(dv_ref, 7 * 16); }
+            const int rows_k3 = rows / 16 * 16;
+            tqllm_cuda::k3_matvec(dw3, dkr, dx, dlog, rows_k3, k, nc, nullptr);
+            tqllm_cuda::topk16_big(dlog, rows_k3, nc, dv_ref, di_ref, scr_big, nullptr);
+            tqllm_cuda::k3_topk16(dw3, dkr, dx, rows_k3, k, nc, dv_fus, di_fus, scr_fus, nullptr);
+            ok_k3 &= host(di_ref, nc * 16) == host(di_fus, nc * 16) && host(dv_ref, nc * 16) == host(dv_fus, nc * 16);
+        }
+        tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(dw4), 1, pad_rows, k, 16, nullptr);
+        tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(dsm), 1, pad_rows, k, 4, nullptr);
+        tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(dw3), 1, pad_rows, k, 12, nullptr);
+        tqllm_cuda::u4h_topk16(dw4, dsm, dx, rows, k, 7, dv_fus, di_fus, scr_fus, nullptr, true);
+        ok_u4 &= u4_ref_i == host(di_fus, 7 * 16) && u4_ref_v == host(dv_fus, 7 * 16);
+        const int rows_k3 = rows / 16 * 16;
+        tqllm_cuda::k3_topk16(dw3, dkr, dx, rows_k3, k, 7, dv_fus, di_fus, scr_fus, nullptr, true);
+        ok_k3 &= host(di_ref, 7 * 16) == host(di_fus, 7 * 16) && host(dv_ref, 7 * 16) == host(dv_fus, 7 * 16);
+        cudaFree(dw8); cudaFree(dsc); cudaFree(dx); cudaFree(dw4); cudaFree(dsm); cudaFree(dw3); cudaFree(dkr);
+        cudaFree(dlog); cudaFree(dv_ref); cudaFree(dv_fus); cudaFree(di_ref); cudaFree(di_fus); cudaFree(scr_big); cudaFree(scr_fus);
+        verdict("u4h_topk16", ok_u4, "bit-exact vs u4h_matvec+topk16");
+        verdict("k3_topk16", ok_k3, "bit-exact vs k3_matvec+topk16");
+    }
     { // attention_gen128: causal, non-causal block, sliding window
         const int heads = 32, kvh = 8, D = 128, ctx = 3000, nq = 8;
         std::vector<bf16> q(size_t(nq) * heads * D), kc(size_t(ctx) * kvh * D), vc(kc.size());

@@ -109,12 +109,15 @@ __global__ void __launch_bounds__(128) attn_gen_mq_k(const __nv_bfloat16 * q, co
     __shared__ __align__(16) float sc[MAXR][SCS];
     __shared__ __align__(16) __nv_bfloat16 vs[CHUNK][DIM];
     const int kh = blockIdx.x, split = blockIdx.y, t = threadIdx.x;
-    const int g = heads / kvheads, rows = nq * g, p0 = *dpos;
+    const int g = heads / kvheads, q_per = MAXR / g, q0 = int(blockIdx.z) * q_per;
+    const int nq_here = min(q_per, max(0, nq - q0)), rows = nq_here * g, p0 = *dpos;
     const int lo_min = window > 0 ? max(0, p0 - window + 1) : 0, hi_max = p0 + nq;
+    const int lo_blk = window > 0 ? max(0, p0 + q0 - window + 1) : 0;
+    const int hi_blk = causal ? min(hi_max, p0 + q0 + nq_here) : hi_max;
     const int base = ring ? lo_min / CHUNK * CHUNK : 0;
-    const int start = base + split * CHUNK, a = max(start, lo_min), bnd = min(start + CHUNK, hi_max);
+    const int start = base + split * CHUNK, a = max(start, lo_blk), bnd = min(start + CHUNK, hi_blk);
     const int slot0 = ring ? start % ring : start;
-    auto out = [&](int r) { return part + ((int64_t(r / g) * heads + kh * g + r % g) * nsplit + split) * (DIM + 2); };
+    auto out = [&](int r) { return part + ((int64_t(q0 + r / g) * heads + kh * g + r % g) * nsplit + split) * (DIM + 2); };
     if (a >= bnd) {
         for (int r = t; r < rows; r += blockDim.x) out(r)[DIM] = -CUDART_INF_F, out(r)[DIM + 1] = 0.f;
         return;
@@ -122,7 +125,7 @@ __global__ void __launch_bounds__(128) attn_gen_mq_k(const __nv_bfloat16 * q, co
     const int n = bnd - start;
     for (int i = t; i < rows * DIM; i += blockDim.x) {
         const int r = i / DIM;
-        qs[r][i % DIM] = __bfloat162float(q[(int64_t(r / g) * heads + kh * g + r % g) * DIM + i % DIM]);
+        qs[r][i % DIM] = __bfloat162float(q[(int64_t(q0 + r / g) * heads + kh * g + r % g) * DIM + i % DIM]);
     }
     for (int i = t; i < n * (DIM / 8); i += blockDim.x) {
         const int pp = i / (DIM / 8), c = i % (DIM / 8);
@@ -157,7 +160,7 @@ __global__ void __launch_bounds__(128) attn_gen_mq_k(const __nv_bfloat16 * q, co
         }
         s += __shfl_xor_sync(0xffffffffu, s, 1);
         if (half == 0) {
-            const int p = p0 + r / g, kpos = start + key;
+            const int p = p0 + q0 + r / g, kpos = start + key;
             const int lo = window > 0 ? max(0, p - window + 1) : 0, hi = causal ? p + 1 : hi_max;
             sc[r][key] = key < n && kpos >= lo && kpos < hi ? s * scale : -CUDART_INF_F;
         }

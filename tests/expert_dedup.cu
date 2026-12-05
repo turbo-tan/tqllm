@@ -4,6 +4,7 @@
 #include "weight_format.hpp"
 #include "gguf.hpp"
 #include "quant_kernels.cuh"
+#include "models/qwen/qwen4exp/qwen4exp_kernels.cuh"
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -115,6 +116,15 @@ static void run(uint32_t type, int rows, int cols, bool per_expert, const std::v
         const auto c = ga.get(size_t(A) * rows), d = gb.get(size_t(A) * rows);
         require(std::memcmp(a.data(), c.data(), a.size() * sizeof(a[0])) == 0 && std::memcmp(a.data(), d.data(), a.size() * sizeof(a[0])) == 0,
                 "paired dedup differs from per-assignment grouped matvec");
+        if (m.fmt->has_expert_matvec_dedup2_swiglu()) {
+            Device<__half> ref_ax(size_t(A) * rows), got_ax(size_t(A) * rows);
+            tqllm_cuda::fn_swiglu_bf16_h(ga.p, gb.p, ref_ax.p, int64_t(A) * rows, nullptr);
+            m.fmt->expert_matvec_dedup2_swiglu(m, m, dx.p, got_ax.p, rows, dm.p, groups, nullptr);
+            check(cudaDeviceSynchronize());
+            const auto ra = ref_ax.get(size_t(A) * rows), rb = got_ax.get(size_t(A) * rows);
+            require(std::memcmp(ra.data(), rb.data(), ra.size() * sizeof(ra[0])) == 0,
+                    "paired dedup swiglu differs from dedup2 + fn_swiglu_bf16_h");
+        }
     }
     if (std::string(m.fmt->name()) == "I8H") {  // grouped fmt 15 vs the per-assignment row-sliced matvec MTP used before
         Device<__nv_bfloat16> sl(size_t(A) * rows);
@@ -230,6 +240,8 @@ int main() {
             run(GGML_Q3_K, 40, 4096, pe, heavy());
             run(GGML_Q3_K, 24, 2048, pe, skipped());
             run(GGML_Q4_K, 40, 4096, pe, heavy());
+            run(GGML_IQ4_XS, 40, 2048, pe, heavy());
+            run(GGML_IQ4_XS, 24, 512, pe, skipped());
         }
         std::puts("expert dedup PASS");
     } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }

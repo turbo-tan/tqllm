@@ -13,6 +13,8 @@
 namespace tqllm_cuda {
 // F32 residual and norm tensors use [tokens][streams][hidden], matching reference HC math.
 void hc_init(const float * embedding, float * residual, int hidden, int streams, int tokens, cudaStream_t);
+void fn_gather_q5k_rows_f32(const uint8_t * table, const int * ids, float * out, int hidden, int n, int vocab, cudaStream_t);
+void fn_gather_q5k_rows_bf16(const uint8_t * table, const int * ids, __nv_bfloat16 * out, int hidden, int n, int vocab, cudaStream_t);
 // DFlash2 features: each token's residual [streams][hidden] averaged over the streams, BF16 rows y_stride apart
 void hc_mean_bf16(const float * x, int n, int streams, int hidden, __nv_bfloat16 * y, int64_t y_stride, cudaStream_t);
 void hc_mean_bf16(const __nv_bfloat16 * x, int n, int streams, int hidden, __nv_bfloat16 * y, int64_t y_stride, cudaStream_t);
@@ -158,6 +160,21 @@ void fn_dense_attention(const float * query, const __nv_bfloat16 * keys, const _
 void fn_dense_attention_dpos(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                              float * out, int heads, int kvheads, int dim, int tokens, const int * d_pos, int max_pos,
                              cudaStream_t, float * workspace = nullptr);
+// Tree-verify equivalents (d_par[0]=-1, d_par[i]<i, d_dep[i]=depth of node i); qwen4exp_tree.cu
+void ple_conv_tree(const float * x, const float * history, const float * kernel, const int * d_par, float * out,
+                   int channels, int tokens, int taps, int dilation, cudaStream_t);
+void ple_conv_tree(const __half * x, const float * history, const float * kernel, const int * d_par, float * out,
+                   int channels, int tokens, int taps, int dilation, cudaStream_t);
+void fn_gdn_tree(const float * qkv, const float * alpha, const float * beta, const float * neg_a, const float * bias,
+                 const float * state, float * out, const int * d_par, float * qk_ws, float * gates_ws,
+                 int kheads, int vheads, int dim, int tokens, float epsilon, cudaStream_t);
+bool fn_attention_prep_tree(const float * qg, const float * k, const float * v, const float * q_weight, const float * k_weight,
+                            float * q, __nv_bfloat16 * k_cache_base, __nv_bfloat16 * v_cache_base, int heads, int kvheads, int dim,
+                            int tokens, const int * d_pos, const int * d_dep, int max_pos, int rotary, float theta, float epsilon,
+                            cudaStream_t);
+void fn_dense_attention_tree(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values, float * out,
+                             int heads, int kvheads, int dim, int tokens, const int * d_pos, const int * d_par,
+                             int max_pos, cudaStream_t, float * workspace);
 // floats of split workspace fn_dense_attention uses (0: none); a caller's workspace keeps the call free of allocations
 // (capturable: a cudaMallocAsync in a CUDA graph becomes graph-owned memory mapped at every launch)
 size_t fn_dense_attention_workspace(int heads, int dim, int tokens, int position);
@@ -383,6 +400,7 @@ public:
     QsaIndexer & operator=(const QsaIndexer &) = delete;
     void append(const float * raw_keys, int tokens, const float * key_norm, cudaStream_t stream);
     void reserve_dpos(int max_tokens, cudaStream_t stream) { keys_.reserve_dpos(max_tokens, stream); }
+    const float2 * prepare_rope(int max_pos, cudaStream_t stream);
     void append_dpos(const float * raw_keys, int tokens, const float * key_norm, const int * d_pos, int max_pos, cudaStream_t stream);
     void advance_dpos(int tokens) { keys_.advance_dpos(tokens); }
     // append for several indexers of one layer (the same shape), raw key rows [off, off + tokens) each
@@ -398,6 +416,9 @@ public:
                                     int tokens, QsaBatchScratch & scratch, cudaStream_t stream);
     QsaDeviceSelection select_batch_dpos(const float * raw_queries, const float * query_norm, const int * d_pos,
                                          int max_pos, int tokens, QsaBatchScratch & scratch, cudaStream_t stream);
+    QsaDeviceSelection select_batch_tree_dpos(const float * raw_queries, const float * query_norm, const float * raw_keys_saved,
+                                              const int * d_pos, const int * d_dep, const int * d_par, const float * key_norm,
+                                              int max_pos, int tokens, QsaBatchScratch & scratch, cudaStream_t stream);
     int size() const { return keys_.size(); }
 
 private:

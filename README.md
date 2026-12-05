@@ -14,11 +14,14 @@ with an OpenAI-compatible HTTP server.
 
 [Quick start](docs/guides/quickstart.md) | [Documentation](docs/README.md) | [Benchmarks](docs/BENCHMARKS.md) | [Credits](docs/CREDITS.md)
 
-**New in [2.0.0](https://github.com/turbo-tan/tqllm/releases/tag/v2.0.0)** ([all changes](CHANGELOG.md)):
+**New in [2.1.0](https://github.com/turbo-tan/tqllm/releases/tag/v2.1.0)** ([all changes](CHANGELOG.md)):
 
 ![tqLLM 1.8.1](https://tqllm.com/assets/tqllm-1.8.1.png)
 
-- **2.0.0:** Qwen4-35B-A3B across CUDA, Mac (to 256K context), and V100 (`TQ_XS`, MTP +40K vocab; Unsloth UD files are refused on V100 since 2.1.0, they gave wrong text there);
+- **2.1.0:** Qwen4-35B-A3B DFlash2 on Mac (M5 Pro: 4K prompts decode 108 tok/s, 2.0.0 84) and tree verification on CUDA; Unsloth UD files fixed on V100 (they gave
+  wrong text in 2.0.0), UD-Q8_K_XL with MTP; faster on 16 GB RTX 5060 Ti (#143); a coherence gate on every supported
+  (file, GPU) pair before each release.
+- **2.0.0:** Qwen4-35B-A3B across CUDA, Mac (to 256K context), and V100 (`TQ_XS`, MTP +40K vocab);
   Tesla V100 (`sm_70`) with native Volta HMMA/WMMA kernels (no emulation); MoE experts spill to system RAM by default;
   tqSense readouts and 2x faster embeddings on GB10; Inkling-2-Mini on a Mac 109.1 tok/s quality-gated, 119.8 tok/s
   opt-in 4-bit (M5 Pro).
@@ -192,7 +195,7 @@ Built on work from Qwen, ggml/llama.cpp, Google Research, z-lab, Tom Turney,
 spiritbuun, turboderp ([ExLlamaV3](https://github.com/turboderp-org/exllamav3): the trellis format and kernels behind
 X3 and our EXL3 support), [@Scoobylolo](https://github.com/Scoobylolo) (the TQV-12, TQT and FNT weight formats with their
 quantisers, and a large part of the Flash-Next and Qwen3.8 engine work: 32 merged pull requests, see
-[Credits](docs/CREDITS.md)) and the contributors listed in [Credits](docs/CREDITS.md).
+[Credits](docs/CREDITS.md)), [@Robinlovelace](https://github.com/Robinlovelace) (Robin Lovelace: Qwen4-35B-A3B on 16 GB RTX 5060 Ti cards), [@fdematos](https://github.com/fdematos) (Qwen4 UD-Q8_K_XL with MTP) and the contributors listed in [Credits](docs/CREDITS.md).
 Third-party notices remain in [NOTICE](NOTICE). Thank you to our community testers.
 
 tqLLM is created by David Y. Tan and licensed under Apache-2.0: if you copy or redistribute it, keep the

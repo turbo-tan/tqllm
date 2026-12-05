@@ -568,9 +568,11 @@ __global__ void k5_dequant_h_k(const uint8_t * w5, const uint8_t * kh, __half * 
     const int h = int(g % 2);
     const int64_t row = blk / (k / 32);
     const int sblk = int(blk % (k / 32));
-    const int64_t at = u4h_block_off(int(row), sblk, k / 32, 20, tiled);
-    const uint8_t * b = w5 + at + h * 8;
-    const uint32_t hi = *reinterpret_cast<const uint32_t *>(w5 + at + 16) >> (16 * h);
+    const int64_t at = u4h_block_off(int(row), sblk, k / 32, 20, false);
+    const int64_t tb = (int64_t(row >> 4) * ((k / 32) >> 2) + (sblk >> 2)) * 1280;
+    const int slot = ((int(row) & 15) << 2) | (sblk & 3);
+    const uint8_t * b = (tiled ? w5 + tb + slot * 16 : w5 + at) + h * 8;
+    const uint32_t hi = *reinterpret_cast<const uint32_t *>(tiled ? w5 + tb + 1024 + slot * 4 : w5 + at + 16) >> (16 * h);
     const __half2 s = k4_sm(kh + (row * (k / 256) + sblk / 8) * 16, sblk % 8);
     __align__(16) __half v[16];
 #pragma unroll
@@ -1109,6 +1111,7 @@ int dense_tiled_block_bytes(int fmt) { return dense_tiled_bpb(fmt); }
 void u4h_dense_tile(void * w, int fmt, int rows, int k, cudaStream_t s) {
     const int bpb = dense_tiled_bpb(fmt);
     if (!bpb || rows % 16 || (k / 32) % 4) throw std::invalid_argument("u4h_dense_tile: format or shape without tiles");
+    if (fmt == 6) { k5_dense_tile_device(w, rows, k, s); return; }
     tile_expert_rows_device(static_cast<char *>(w), 1, rows, k, bpb, s);
 }
 void u4h_dense_tiled_matvec_f32(int fmt, const uint8_t * w, const void * aux, const __half * xh, float * y, int rows, int k, int ncols,
@@ -1156,6 +1159,52 @@ void u4h_dense_tiled_dequant_h(int fmt, const uint8_t * w, const void * aux, __h
     if (fmt == 6) k5_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, r, out, ng, k, true);
     else if (fmt == 7) k6_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, r, out, ng, k, true);
     else throw std::invalid_argument("u4h_dense_tiled_dequant_h: format without tiles");
+}
+
+template <int FMT, bool DT>
+static void u4h_pair_dispatch(const uint8_t * wa, const void * auxa, int rows_a, float * ya,
+                              const uint8_t * wb, const void * auxb, int rows_b, float * yb,
+                              const __half * xh, int k, int ncols, int mt, cudaStream_t s) {
+    const auto * sa = reinterpret_cast<const __half2 *>(auxa);
+    const auto * sb = reinterpret_cast<const __half2 *>(auxb);
+    const int ta = (rows_a + 16 * mt - 1) / (16 * mt);
+    const int tb = (rows_b + 16 * mt - 1) / (16 * mt);
+    const int grid = ta + tb;
+    if (mt == 4) {
+        u4h_matvec_k<8, float, 4, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(
+            wa, sa, xh, ya, rows_a, k, ncols, nullptr, 0, nullptr, 1, false, wb, sb, yb, 0, rows_b, ta);
+    } else if (mt == 2) {
+        u4h_matvec_k<8, float, 2, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(
+            wa, sa, xh, ya, rows_a, k, ncols, nullptr, 0, nullptr, 1, false, wb, sb, yb, 0, rows_b, ta);
+    } else if (ncols == 1) {
+        u4h_matvec_k<1, float, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(
+            wa, sa, xh, ya, rows_a, k, 1, nullptr, 0, nullptr, 1, false, wb, sb, yb, 0, rows_b, ta);
+    } else {
+        u4h_matvec_k<8, float, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(
+            wa, sa, xh, ya, rows_a, k, ncols, nullptr, 0, nullptr, 1, false, wb, sb, yb, 0, rows_b, ta);
+    }
+}
+
+bool u4h_pair_matvec_f32(int fmt, bool dt, const uint8_t * wa, const void * auxa, int rows_a, float * ya,
+                         const uint8_t * wb, const void * auxb, int rows_b, float * yb,
+                         const __half * xh, int k, int ncols, cudaStream_t s) {
+    if (!tqllm::has_mma_m16n8() || ncols < 1 || ncols > 8 || k % 64) return false;
+    if ((fmt == 6 || fmt == 7) && k % 256) return false;
+    if (fmt != 6 && fmt != 7 && k % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256)) return false;
+    const int mt = (rows_a + rows_b) >= 4096 ? 2 : 1;
+    if (dt) {
+        if (fmt == 6) { u4h_pair_dispatch<6, true>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true; }
+        if (fmt == 7) { u4h_pair_dispatch<7, true>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true; }
+        return false;
+    }
+    switch (fmt) {
+        case 1: u4h_pair_dispatch<1, false>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true;
+        case 6: u4h_pair_dispatch<6, false>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true;
+        case 7: u4h_pair_dispatch<7, false>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true;
+        case 13: u4h_pair_dispatch<13, false>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true;
+        case 15: u4h_pair_dispatch<15, false>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true;
+        default: return false;
+    }
 }
 
 void udq_tune(int fmt, const uint8_t * w, const uint8_t * rec, int rows, int k, cudaStream_t s) {
@@ -1294,8 +1343,9 @@ void topk16_big(const float * x, int len, int rows, float * vals, uint32_t * idx
     const int chunk = (len + NCH - 1) / NCH;
     auto * cv = static_cast<float *>(scratch);
     auto * ci = reinterpret_cast<uint32_t *>(cv + size_t(rows) * NCH * 16);
-    topk16_chunk_k<<<dim3(NCH, rows), 256, 0, s>>>(x, len, chunk, cv, ci);
-    topk16_merge_k<<<rows, 32, 0, s>>>(cv, ci, NCH * 16, vals, idx);
+    if (chunk <= 256 * 16) topk16_chunk_k<true><<<dim3(NCH, rows), 256, 0, s>>>(x, len, chunk, cv, ci);
+    else topk16_chunk_k<false><<<dim3(NCH, rows), 256, 0, s>>>(x, len, chunk, cv, ci);
+    topk16_merge_k<<<rows, 256, 0, s>>>(cv, ci, NCH * 16, vals, idx);
 }
 
 void bf16_to_h(const __nv_bfloat16 * x, __half * y, int n, cudaStream_t s) {

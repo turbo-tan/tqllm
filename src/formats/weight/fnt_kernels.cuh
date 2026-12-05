@@ -68,7 +68,7 @@ template <class C> __device__ __forceinline__ void load_seg_words(const uint32_t
     }
 }
 template <class C> __device__ __forceinline__ uint32_t load_seg_pair(const uint32_t (&E)[5], int j) {
-    if constexpr (C::KB == 8) return tqtk::pair(E, j);
+    if constexpr (std::is_same_v<C, TqtCode>) return tqtk::pair(E, j);  // FNT8 (16-bit window) decodes through C::dec
     else return seg_pair<C>(E, j);
 }
 // Bank-conflict-free bijection on 16 uint4s per (block, tok): both store (lanes 0..7 varying t0, i) and load (varying tok0, t) hit 8 distinct 4-bank slots.

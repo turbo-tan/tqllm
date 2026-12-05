@@ -161,7 +161,7 @@ __device__ __forceinline__ uint32_t nvf4_codes(uint32_t c) {
 // TQFN_TILED expert banks: the code bytes of 16-row x 4-block tiles are stored lane-contiguous (row-in-tile major, then
 // block-in-quad), so the 32 lanes of a warp load one contiguous run instead of 8 strided row pieces. Same bytes, same math.
 __constant__ int c_tiled_experts = 0;
-__host__ __device__ constexpr int tiled_bpb(int f) { return f == 4 || f == 5 ? 12 : f == 13 || f == 14 || f == 16 ? 16 : f >= 8 && f <= 12 ? ud_bpb(f) : 0; }
+__host__ __device__ constexpr int tiled_bpb(int f) { return f == 4 || f == 5 ? 12 : f == 1 || f == 13 || f == 14 || f == 16 ? 16 : f >= 8 && f <= 12 ? ud_bpb(f) : 0; }
 // dense matrices stored as the same 16-row x 4-block tiles (Q6_K / Q5_K: 24- / 20-byte blocks read 8 rows x 96 / 80 bytes per
 // warp load untiled: ~185 GB/s on a GB10, ~215 tiled); a tiled dense Mat has its own format (DenseTiled, q4.cpp)
 __host__ __device__ constexpr int dense_tiled_bpb(int f) { return f == 7 ? 24 : f == 6 ? 20 : 0; }
@@ -293,18 +293,28 @@ struct U4hTile {
                     pk(__floats2half2_rn(fb, -32.f * fb), sb[h], mb[h]);
                 }
             } else if constexpr (FMT == 6) {
-                const auto * wpa = reinterpret_cast<const uint32_t *>(w4 + u4h_block_off(ra, s, nb, 20, tl));
-                const auto * wpb = reinterpret_cast<const uint32_t *>(w4 + u4h_block_off(rb, s, nb, 20, tl));
-                wa = make_uint4(__ldg(wpa), __ldg(wpa + 1), __ldg(wpa + 2), __ldg(wpa + 3));
-                wb = make_uint4(__ldg(wpb), __ldg(wpb + 1), __ldg(wpb + 2), __ldg(wpb + 3));
-                ha = __ldg(wpa + 4), hb = __ldg(wpb + 4);
+                if constexpr (DT) {
+                    const int64_t qa = (int64_t(ra >> 4) * (nb >> 2) + (s >> 2)) * 1280;
+                    const int64_t qb = (int64_t(rb >> 4) * (nb >> 2) + (s >> 2)) * 1280;
+                    const int oa = ((ra & 15) << 2) | (s & 3), ob = ((rb & 15) << 2) | (s & 3);
+                    wa = __ldg(reinterpret_cast<const uint4 *>(w4 + qa) + oa);
+                    wb = __ldg(reinterpret_cast<const uint4 *>(w4 + qb) + ob);
+                    ha = __ldg(reinterpret_cast<const uint32_t *>(w4 + qa + 1024) + oa);
+                    hb = __ldg(reinterpret_cast<const uint32_t *>(w4 + qb + 1024) + ob);
+                } else {
+                    const auto * wpa = reinterpret_cast<const uint32_t *>(w4 + u4h_block_off(ra, s, nb, 20, tl));
+                    const auto * wpb = reinterpret_cast<const uint32_t *>(w4 + u4h_block_off(rb, s, nb, 20, tl));
+                    wa = make_uint4(__ldg(wpa), __ldg(wpa + 1), __ldg(wpa + 2), __ldg(wpa + 3));
+                    wb = make_uint4(__ldg(wpb), __ldg(wpb + 1), __ldg(wpb + 2), __ldg(wpb + 3));
+                    ha = __ldg(wpa + 4), hb = __ldg(wpb + 4);
+                }
                 const auto * kh = reinterpret_cast<const uint8_t *>(sm);
                 pk(k4_sm(kh + (int64_t(ra) * (k / 256) + s / 8) * 16, s % 8), sa[0], ma[0]);
                 pk(k4_sm(kh + (int64_t(rb) * (k / 256) + s / 8) * 16, s % 8), sb[0], mb[0]);
                 sa[1] = sa[0], ma[1] = ma[0], sb[1] = sb[0], mb[1] = mb[0];
             } else {
-                wa = __ldg(reinterpret_cast<const uint4 *>(w4 + int64_t(ra) * (k / 2) + int64_t(s) * 16));
-                wb = __ldg(reinterpret_cast<const uint4 *>(w4 + int64_t(rb) * (k / 2) + int64_t(s) * 16));
+                wa = __ldg(reinterpret_cast<const uint4 *>(w4 + u4h_block_off(ra, s, nb, 16, tl)));
+                wb = __ldg(reinterpret_cast<const uint4 *>(w4 + u4h_block_off(rb, s, nb, 16, tl)));
                 __half2 pa, pb;
                 if constexpr (FMT == 1) {
                     const auto * kh = reinterpret_cast<const uint8_t *>(sm);
@@ -425,8 +435,15 @@ __global__ void __launch_bounds__(NW * 32, NW == 2 ? 12 : NW == 4 ? 6 : (GROUPED
                                                     OUT * y, int rows, int k, int nc, const uint32_t * rid = nullptr,
                                                     int ldy = 0, const int * expert_ids = nullptr, int topk = 1, bool per_expert_input = false,
                                                     const uint8_t * w4b = nullptr, const __half2 * smb = nullptr, OUT * yb = nullptr,
-                                                    int ngroups = 0) {
+                                                    int ngroups = 0, int rows_b = 0, int tiles_a = 0) {
     if (blockIdx.z) { w4 = w4b; sm = smb; y = yb; }  // second matrix of a paired launch (gate + up)
+    int row0_base = int(blockIdx.x) / CT * 16 * MT;
+    if constexpr (!GROUPED && CT == 1) {
+        if (tiles_a && int(blockIdx.x) >= tiles_a) {
+            w4 = w4b; sm = smb; y = yb; rows = rows_b;
+            row0_base = (int(blockIdx.x) - tiles_a) * 16 * MT;
+        }
+    }
     // dense, columns split over CTAs (short matrices): blockIdx.y is the block of NCOL columns; each column's math is unchanged
     if constexpr (!GROUPED)
         if (const int tile = int(blockIdx.y) + (CT > 1 ? int(blockIdx.x) % CT : 0)) {
@@ -471,7 +488,7 @@ __global__ void __launch_bounds__(NW * 32, NW == 2 ? 12 : NW == 4 ? 6 : (GROUPED
     }
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
     static_assert(CT == 1 || !GROUPED, "u4h_matvec_k: CT is dense only");
-    const int row0 = int(blockIdx.x) / CT * 16 * MT;
+    const int row0 = row0_base;
     const uint32_t NEG1024 = 0xE400E400u;
     const int nb = k / 32;  // a lane owns one 32-weight block (16 B codes + one (s, m) pair) per iteration
     // Dedup: a block walks groups blockIdx.y, + gridDim.y, ... up to ngroups or the first slot -1 (a device-built map is

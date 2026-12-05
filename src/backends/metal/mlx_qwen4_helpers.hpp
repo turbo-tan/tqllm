@@ -1,0 +1,248 @@
+#pragma once
+#include "qwen4_ops.hpp"
+#include "qwen4_moe_kernels.hpp"
+#include "qwen4exp.hpp"
+#include "attention_qsa.hpp"
+#include "kquant.hpp"
+#include "q6.hpp"
+#include "q8.hpp"
+#include <mlx/mlx.h>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
+
+namespace tqllm::mlx_backend {
+
+struct LayerWeights {
+    bool full_attn = false;
+    mlx::core::array hc_attn_norm, hc_ffn_norm;
+    Qwen4Matrix hc_attn_down, hc_attn_up, hc_attn_inject;
+    Qwen4Matrix hc_ffn_down, hc_ffn_up, hc_ffn_inject;
+    std::optional<Qwen4Matrix> hc_attn_di, hc_ffn_di;
+
+    std::optional<Qwen4Matrix> attn_q, attn_k, attn_v, attn_o, attn_qkv_packed;
+    std::optional<mlx::core::array> attn_q_norm, attn_k_norm;
+    std::optional<QsaLayer> qsa;
+
+    std::optional<Qwen4Matrix> gdn_qkv, gdn_z, gdn_a, gdn_b, gdn_out, gdn_qkvz_packed, gdn_ab_packed;
+    std::optional<mlx::core::array> gdn_conv1d, gdn_a_neg, gdn_dt_bias, gdn_norm, gdn_ab_fp32;
+
+    Qwen4Matrix router;
+    Qwen4Matrix shared_gate_inp, shared_gate, shared_up, shared_down;
+    std::optional<Qwen4Matrix> router_sh_packed, shared_gu_packed;
+    Qwen4ExpertBank exps_gate, exps_up, exps_down;
+};
+
+struct PleWeights {
+    int layer = -1;
+    int kernel = 4;
+    int dim = 2048;
+    PleHashConfig hash;
+    std::optional<Qwen4Matrix> table_mlx;
+    std::optional<HostRowTable> table_gguf;
+    std::optional<HostMlxRowTable> table_host;
+    Qwen4Matrix key_proj, value_proj;
+    mlx::core::array norm_key, norm_query, norm_conv, conv1d;
+    PleWeights(Qwen4Matrix kp, Qwen4Matrix vp, mlx::core::array nk, mlx::core::array nq,
+               mlx::core::array nc, mlx::core::array cv)
+        : key_proj(std::move(kp)), value_proj(std::move(vp)),
+          norm_key(std::move(nk)), norm_query(std::move(nq)), norm_conv(std::move(nc)), conv1d(std::move(cv)) {}
+};
+
+struct Cache {
+    std::optional<mlx::core::array> conv, state, ple_conv;
+    int kv_len = 0;
+    int qsa_blocks = 0;
+};
+
+struct PrefixTape {
+    std::optional<mlx::core::array> conv_inputs, conv_prev, conv_rows, states, keys, decay, deltas;
+    std::optional<mlx::core::array> ple_prev, ple_rows;
+};
+
+inline mlx::core::array dequant_q4matrix_f16(const Qwen4Matrix& m) {
+    namespace mx = mlx::core;
+    if (m.gguf) {
+        if (const auto* a = std::get_if<mx::array>(&*m.gguf)) return mx::astype(*a, mx::float16);
+        if (const auto* kq = std::get_if<KQuantWeights>(&*m.gguf)) return mx::astype(kquant_dequant(*kq), mx::float16);
+        if (const auto* q8 = std::get_if<Q8Weights>(&*m.gguf)) {
+            const int cols = q8->blocks.shape(1) * 32;
+            return mx::astype(mx::transpose(q8_matmul(*q8, mx::eye(cols, mx::float16))), mx::float16);
+        }
+        if (const auto* q6 = std::get_if<Q6Weights>(&*m.gguf)) {
+            const int cols = q6->blocks.shape(1) * 256;
+            return mx::astype(mx::transpose(q6_matmul(*q6, mx::eye(cols, mx::float16))), mx::float16);
+        }
+        throw std::runtime_error("qwen4 MLX: unsupported GGUF QSA indexer projection type");
+    }
+    if (m.bits == 0) return mx::astype(m.weight, mx::float16);
+    return mx::astype(mx::dequantize(m.weight, *m.scales, m.biases, m.group, m.bits, m.mode), mx::float16);
+}
+
+inline void pack_layer_matrices(LayerWeights& l) {
+    namespace mx = mlx::core;
+    auto gguf_nax = [](Qwen4Matrix& m) {
+        if (m.gguf) qwen4_maybe_nax(m);
+    };
+    l.hc_attn_di = qwen4_pack_matrices({&l.hc_attn_down, &l.hc_attn_inject});
+    l.hc_ffn_di = qwen4_pack_matrices({&l.hc_ffn_down, &l.hc_ffn_inject});
+    if (l.hc_attn_di) qwen4_maybe_nax_padded(*l.hc_attn_di, false);
+    if (l.hc_ffn_di) qwen4_maybe_nax_padded(*l.hc_ffn_di, false);
+    qwen4_maybe_nax(l.hc_attn_down, false);
+    qwen4_maybe_nax(l.hc_ffn_down, false);
+    qwen4_maybe_nax(l.hc_attn_up, false);
+    qwen4_maybe_nax(l.hc_ffn_up, false);
+    l.router_sh_packed = qwen4_pack_matrices({&l.router, &l.shared_gate_inp});
+    if (!l.router_sh_packed) gguf_nax(l.router);
+    l.shared_gu_packed = qwen4_pack_matrices({&l.shared_gate, &l.shared_up});
+    if (l.shared_gu_packed && (l.shared_gu_packed->gguf ? qwen4_maybe_nax(*l.shared_gu_packed, true) : qwen4_maybe_nax(*l.shared_gu_packed, false))) {
+        l.shared_gate = Qwen4Matrix{mx::array(0.0f)};
+        l.shared_up = Qwen4Matrix{mx::array(0.0f)};
+    } else {
+        qwen4_maybe_nax(l.shared_gate, false);
+        qwen4_maybe_nax(l.shared_up, false);
+    }
+    qwen4_maybe_nax(l.shared_down, true);
+    qwen4_pack_nax_experts(l.exps_gate, true);
+    qwen4_pack_nax_experts(l.exps_up, true);
+    qwen4_pack_nax_experts(l.exps_down, true);
+    if (l.full_attn) {
+        l.attn_qkv_packed = qwen4_pack_matrices({&*l.attn_q, &*l.attn_k, &*l.attn_v});
+        if (l.attn_qkv_packed && qwen4_maybe_nax(*l.attn_qkv_packed)) {
+            l.attn_q.reset();
+            l.attn_k.reset();
+            l.attn_v.reset();
+        } else if (!l.attn_qkv_packed) {
+            if (l.attn_q) qwen4_maybe_nax(*l.attn_q);
+            if (l.attn_k) qwen4_maybe_nax(*l.attn_k);
+            if (l.attn_v) qwen4_maybe_nax(*l.attn_v);
+        }
+        if (l.attn_o) qwen4_maybe_nax(*l.attn_o);
+    } else {
+        l.gdn_qkvz_packed = qwen4_pack_matrices({&*l.gdn_qkv, &*l.gdn_z});
+        if (l.gdn_qkvz_packed && qwen4_maybe_nax(*l.gdn_qkvz_packed)) {
+            l.gdn_qkv.reset();
+            l.gdn_z.reset();
+        } else if (!l.gdn_qkvz_packed) {
+            if (l.gdn_qkv) qwen4_maybe_nax(*l.gdn_qkv);
+            if (l.gdn_z) qwen4_maybe_nax(*l.gdn_z);
+        }
+        l.gdn_ab_packed = qwen4_pack_matrices({&*l.gdn_a, &*l.gdn_b});
+        if (l.gdn_a && l.gdn_b) {
+            auto fa = mx::astype(dequant_q4matrix_f16(*l.gdn_a), mx::float32);
+            auto fb = mx::astype(dequant_q4matrix_f16(*l.gdn_b), mx::float32);
+            if (fa.shape(1) % 128 == 0) l.gdn_ab_fp32 = mx::contiguous(mx::concatenate({fa, fb}, 0));
+        }
+        if (l.gdn_out) qwen4_maybe_nax(*l.gdn_out);
+    }
+}
+
+inline size_t q4_system_available_memory() {
+#ifdef __APPLE__
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &n) != KERN_SUCCESS)
+        return 0;
+    return available_memory(vm.free_count, vm.inactive_count, vm.speculative_count, vm.purgeable_count,
+                            vm.external_page_count) *
+           size_t(vm_kernel_page_size);
+#else
+    return 0;
+#endif
+}
+
+inline Qwen4ExpertBank st_bank(const std::map<std::string, SafeTensor>& index, const Json* qroot, const std::string& module) {
+    auto m = st_mat(index, qroot, module);
+    const int o = m.weight.shape(1);
+    const int k = m.weight.shape(2) * 32 / std::max(1, m.bits);
+    return Qwen4ExpertBank{std::move(m.weight), std::move(m.scales), std::move(m.biases),
+                           m.group, m.bits, std::move(m.mode), 0, 0, 0, o, k};
+}
+
+inline Qwen4ExpertBank quantize_mxfp4_bank(const mlx::core::array& w) {
+    namespace mx = mlx::core;
+    auto q = mx::quantize(w.dtype() == mx::bfloat16 ? w : mx::astype(w, mx::bfloat16), 32, 4, "mxfp4");
+    mx::eval(q);
+    return Qwen4ExpertBank{std::move(q[0]), std::move(q[1]), std::nullopt, 32, 4, "mxfp4",
+                           0, 0, 0, w.shape(1), w.shape(2)};
+}
+
+inline LayerWeights load_st_layer(const std::map<std::string, SafeTensor>& index, const Json* qroot,
+                                  const std::string& s, bool is_full, const mlx::core::array& tiled_order,
+                                  int gdn_w, int hc, int hidden, int kh, int vh, int dk, int dv, int conv) {
+    namespace mx = mlx::core;
+    const bool switch_exps = index.count(s + "mlp.switch_mlp.gate_proj.weight") != 0;
+    std::optional<Qwen4ExpertBank> eg, eu, ed;
+    if (switch_exps) {
+        eg = st_bank(index, qroot, s + "mlp.switch_mlp.gate_proj");
+        eu = st_bank(index, qroot, s + "mlp.switch_mlp.up_proj");
+        ed = st_bank(index, qroot, s + "mlp.switch_mlp.down_proj");
+    } else {
+        const std::string guk = index.count(s + "mlp.experts.gate_up_proj") ? (s + "mlp.experts.gate_up_proj")
+                                                                             : (s + "mlp.experts.gate_up_proj.weight");
+        const std::string dnk = index.count(s + "mlp.experts.down_proj") ? (s + "mlp.experts.down_proj")
+                                                                          : (s + "mlp.experts.down_proj.weight");
+        auto gu = st_read(index, guk);
+        const int e = gu.shape(0), ff = gu.shape(1) / 2, k = gu.shape(2);
+        eg = quantize_mxfp4_bank(mx::slice(gu, {0, 0, 0}, {e, ff, k}));
+        eu = quantize_mxfp4_bank(mx::slice(gu, {0, ff, 0}, {e, 2 * ff, k}));
+        ed = quantize_mxfp4_bank(st_read(index, dnk));
+    }
+    LayerWeights layer{
+        is_full,
+        mx::reshape(st_norm(index, s + "attn_hyper_connection.hc_norm.weight"), {hc, hidden}),
+        mx::reshape(st_norm(index, s + "mlp_hyper_connection.hc_norm.weight"), {hc, hidden}),
+        st_mat(index, qroot, s + "attn_hyper_connection.input_mix_weight_down"),
+        st_mat(index, qroot, s + "attn_hyper_connection.input_mix_weight_up"),
+        st_mat(index, qroot, s + "attn_hyper_connection.block_inject_weight"),
+        st_mat(index, qroot, s + "mlp_hyper_connection.input_mix_weight_down"),
+        st_mat(index, qroot, s + "mlp_hyper_connection.input_mix_weight_up"),
+        st_mat(index, qroot, s + "mlp_hyper_connection.block_inject_weight"),
+        std::nullopt, std::nullopt,
+        std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+        std::nullopt, std::nullopt, std::nullopt,
+        std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+        std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+        st_mat(index, qroot, s + "mlp.gate"),
+        st_mat(index, qroot, s + "mlp.shared_expert_gate"),
+        st_mat(index, qroot, s + "mlp.shared_expert.gate_proj"),
+        st_mat(index, qroot, s + "mlp.shared_expert.up_proj"),
+        st_mat(index, qroot, s + "mlp.shared_expert.down_proj"),
+        std::nullopt, std::nullopt,
+        std::move(*eg), std::move(*eu), std::move(*ed),
+    };
+    if (is_full) {
+        layer.attn_q = st_mat(index, qroot, s + "self_attn.q_proj");
+        layer.attn_k = st_mat(index, qroot, s + "self_attn.k_proj");
+        layer.attn_v = st_mat(index, qroot, s + "self_attn.v_proj");
+        layer.attn_o = st_mat(index, qroot, s + "self_attn.o_proj");
+        layer.attn_q_norm = st_norm(index, s + "self_attn.q_norm.weight");
+        layer.attn_k_norm = st_norm(index, s + "self_attn.k_norm.weight");
+        if (index.count(s + "self_attn.indexer.index_qk_proj.weight")) {
+            auto w16 = dequant_q4matrix_f16(st_mat(index, qroot, s + "self_attn.indexer.index_qk_proj"));
+            auto qn = st_norm(index, s + "self_attn.indexer.q_layernorm.weight");
+            auto kn = st_norm(index, s + "self_attn.indexer.k_layernorm.weight");
+            mx::eval(w16, qn, kn);
+            layer.qsa = QsaLayer{std::move(w16), std::move(qn), kn, kn};
+        }
+    } else {
+        const std::string la = s + "linear_attn.";
+        layer.gdn_qkv = qwen4_permute_matrix_rows(st_mat(index, qroot, la + "in_proj_qkv"), kh, vh, dk, 2 * kh * dk);
+        layer.gdn_z = qwen4_permute_matrix_rows(st_mat(index, qroot, la + "in_proj_z"), kh, vh, dv, 0);
+        layer.gdn_a = qwen4_permute_matrix_rows(st_mat(index, qroot, la + "in_proj_a"), kh, vh, 1, 0);
+        layer.gdn_b = qwen4_permute_matrix_rows(st_mat(index, qroot, la + "in_proj_b"), kh, vh, 1, 0);
+        layer.gdn_out = qwen4_permute_matrix_cols(st_mat(index, qroot, la + "out_proj"), kh, vh, dv);
+        layer.gdn_conv1d = qwen4_permute_rows(st_conv(index, la + "conv1d.weight", gdn_w, conv), kh, vh, dk, 2 * kh * dk);
+        layer.gdn_a_neg = mx::negative(mx::exp(mx::take(st_vec(index, la + "A_log"), tiled_order, 0)));
+        layer.gdn_dt_bias = mx::take(st_vec(index, la + "dt_bias"), tiled_order, 0);
+        layer.gdn_norm = st_vec(index, la + "norm.weight");
+        mx::eval(layer.gdn_qkv->weight, layer.gdn_z->weight, layer.gdn_out->weight,
+               *layer.gdn_conv1d, *layer.gdn_a_neg, *layer.gdn_dt_bias, *layer.gdn_norm);
+    }
+    return layer;
+}
+
+}  // namespace tqllm::mlx_backend

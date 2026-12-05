@@ -7,7 +7,7 @@ struct RecurrentState {
     // speculative mode: state after every token, the block's conv inputs and the history before it (rollback)
     bool spec = false; int last_n = 0; std::unique_ptr<Device<float>> qkv_saved, old_history; std::unique_ptr<Device<float>> state2, history2;  // double buffers
     // TQFN_GDN_REPLAY: keep the block's GDN inputs; accept(m) reruns the first m tokens from state2 (the pre-block state)
-    std::unique_ptr<Device<float>> conv_saved, a_saved, b_saved, replay_out;
+    std::unique_ptr<Device<float>> conv_saved, a_saved, b_saved, replay_out, qk_ws, gates_ws;
     const float * neg_a = nullptr, * bias = nullptr; int kh = 0, vh = 0, dim = 0, channels = 0; float eps = 0.f;
 };
 // Attention K or V rows in one reserved address range, mapped page by page to device or pinned host memory (CUDA VMM,
@@ -108,7 +108,8 @@ inline const tqllm::KvFormat & kv_fmt() {
     return *f;
 }
 struct AttentionState { std::unique_ptr<KvBuf> k, v; int len = 0; int cap = 0;  // cap: this sequence's K/V positions (0: rt.kv_capacity)
-                        std::unique_ptr<tqllm_cuda::QsaIndexer> qsa; };  // QSA indexer keys (beyond the indexer budget)
+                        std::unique_ptr<tqllm_cuda::QsaIndexer> qsa;  // QSA indexer keys (beyond the indexer budget)
+                        std::unique_ptr<Device<float>> ik_saved; };   // tree verify: unpooled indexer keys pending accept_tree
 inline int kv_cap(const AttentionState & a, int global) { return a.cap > 0 ? a.cap : global; }
 // pre: the row-wise projections of this sequence's rows were done for a whole batch (qkv, z, alpha, beta slices);
 // raw_out: write the recurrence output there and stop before the gated norm and the output projection (also batched)

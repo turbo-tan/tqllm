@@ -1,5 +1,7 @@
 #include "engine_qwen4_mlx.hpp"
 #include "qwen4.hpp"
+#include "qwen4_dflash2.hpp"
+#include "sampling.hpp"
 #include "sampling_topk.hpp"
 #include "wired_limit.hpp"
 #include "debug.hpp"
@@ -8,7 +10,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
+#include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -17,6 +22,210 @@ namespace tqllm {
 namespace mx = mlx::core;
 namespace {
 
+class Q4DraftAhead {
+public:
+    Q4DraftAhead(mlx_backend::Qwen4& model, mlx_backend::Qwen4DFlash2& drafter, int width)
+        : model_(model), drafter_(drafter), width_(width) {
+        if (width < 1 || width > 7) throw std::invalid_argument("Qwen4 draft-ahead width must be 1..7");
+    }
+
+    void start(uint32_t pending, int width = 0) {
+        anchor_ = mx::array(pending, mx::uint32);
+        position_ = mx::array(model_.position(), mx::int32);
+        ema_acc_ = 1.5;
+        steps_ = 0;
+        const int nw = clamp_width(width);
+        if (nw >= 6) {
+            tree_nodes_ = 6;
+            is_tree_ = true;
+            drafted_width_ = 0;
+            drafted_.reset();
+            auto nx = drafter_.draft_tree_device_at(*anchor_, *position_, tree_nodes_, 3, 1.12f);
+            mx::async_eval({nx[0], nx[1], nx[2], nx[3]});
+            drafted_tree_ = std::move(nx);
+        } else {
+            is_tree_ = false;
+            drafted_tree_.reset();
+            drafted_width_ = nw;
+            drafted_ = drafter_.draft_device_at(*anchor_, *position_, drafted_width_);
+            mx::async_eval(*drafted_);
+        }
+    }
+
+    bool active() const { return drafted_.has_value() || drafted_tree_.has_value(); }
+    int drafted_width() const { return is_tree_ ? (tree_nodes_ - 1) : drafted_width_; }
+    void stop() {
+        anchor_.reset();
+        position_.reset();
+        drafted_.reset();
+        drafted_tree_.reset();
+        drafted_width_ = 0;
+        is_tree_ = false;
+    }
+
+    struct Step {
+        std::vector<uint32_t> proposed;
+        std::vector<uint32_t> choices;
+        int accepted = 0;
+    };
+
+    Step step(int verify, int next_width = 0) {
+        if (!active()) throw std::logic_error("Qwen4 draft-ahead step before start");
+        const int pos = model_.position();
+        ++steps_;
+        if (is_tree_) {
+            auto tr = *drafted_tree_;
+            const int nodes = tree_nodes_;
+            mlx_backend::Qwen4::Verification ticket;
+            model_.defer_eval(true);
+            mx::array verified(0.0f);
+            try {
+                verified = model_.verify_tree_device(tr[0], tr[1], tr[2], tr[3], ticket);
+            } catch (...) {
+                model_.defer_eval(false);
+                throw;
+            }
+            model_.defer_eval(false);
+
+            auto ch = mx::astype(mx::argmax(verified, -1), mx::uint32);
+            mx::eval(ch);
+            const auto* tok = tr[0].data<uint32_t>();
+            const auto* par = tr[1].data<int32_t>();
+            const auto* tgt = ch.data<uint32_t>();
+
+            std::vector<int32_t> kept{0};
+            Step out;
+            int cur = 0;
+            while (true) {
+                const uint32_t want = tgt[cur];
+                int hit = -1;
+                for (int c = cur + 1; c < nodes; ++c) {
+                    if (par[c] == cur && tok[c] == want) {
+                        hit = c;
+                        break;
+                    }
+                }
+                if (hit < 0) {
+                    out.choices.push_back(want);
+                    break;
+                }
+                out.proposed.push_back(want);
+                out.choices.push_back(want);
+                kept.push_back(hit);
+                cur = hit;
+            }
+            out.accepted = int(out.proposed.size());
+            ema_acc_ = 0.75 * ema_acc_ + 0.25 * double(out.accepted);
+            std::vector<int32_t> hp(par, par + nodes);
+
+            auto next_anchor = mx::array(tgt[cur], mx::uint32);
+            auto rows = mx::array(int32_t(out.accepted + 1), mx::int32);
+            drafter_.inject_device(model_.verify_features(ticket, kept), rows, *position_);
+            auto next_position = mx::add(*position_, rows);
+
+            const bool want_tree = clamp_width(next_width) >= 6;
+            if (want_tree) {
+                const int next_nodes = ema_acc_ >= 2.85 ? 8 : 6;
+                const int next_ch = next_nodes == 8 ? 2 : 3;
+                auto nx = drafter_.draft_tree_device_at(next_anchor, next_position, next_nodes, next_ch, 1.12f);
+                mx::async_eval({nx[0], nx[1], nx[2], nx[3]});
+                drafted_tree_ = std::move(nx);
+                drafted_.reset();
+                tree_nodes_ = next_nodes;
+                is_tree_ = true;
+            } else {
+                const int nw = clamp_width(next_width);
+                auto nx = drafter_.draft_device_at(next_anchor, next_position, nw);
+                mx::async_eval(nx);
+                drafted_ = std::move(nx);
+                drafted_tree_.reset();
+                drafted_width_ = nw;
+                is_tree_ = false;
+            }
+
+            if (model_.position() != pos + nodes)
+                throw std::logic_error("Qwen4 draft-ahead tree verify moved position unexpectedly");
+            model_.accept_path(ticket, kept, &hp);
+            drafter_.settle_device_inject(out.accepted + 1);
+            anchor_ = std::move(next_anchor);
+            position_ = std::move(next_position);
+            return out;
+        }
+
+        if (verify < 1 || verify > drafted_width_)
+            throw std::invalid_argument("Qwen4 draft-ahead verify width mismatch");
+        next_width = clamp_width(next_width);
+        auto drafted = verify == drafted_width_ ? *drafted_ : mx::slice(*drafted_, {0}, {verify});
+        auto block = mx::concatenate({mx::reshape(*anchor_, {1}), drafted}, 0);
+        mlx_backend::Qwen4::Verification ticket;
+        model_.defer_eval(true);
+        mx::array verified(0.0f);
+        try {
+            verified = model_.verify_device(block, ticket);
+        } catch (...) {
+            model_.defer_eval(false);
+            throw;
+        }
+        model_.defer_eval(false);
+
+        auto choices = mx::astype(mx::argmax(verified, -1), mx::uint32);
+        auto equal = mx::astype(mx::equal(mx::slice(choices, {0}, {verify}), drafted), mx::int32);
+        auto accepted = mx::sum(mx::cumprod(equal, 0), false);
+        auto next_anchor = mx::take(choices, accepted);
+        auto rows = mx::add(accepted, mx::array(1, mx::int32));
+        mx::async_eval({choices, accepted, next_anchor, rows});
+
+        drafter_.inject_device(model_.verify_features(ticket, size_t(verify + 1)), rows, *position_);
+        auto next_position = mx::add(*position_, rows);
+        const bool switch_tree = next_width >= 6;
+        std::optional<mx::array> next_chain;
+        std::optional<std::array<mx::array, 4>> next_tree;
+        int next_nodes = ema_acc_ >= 2.85 ? 8 : 6;
+        if (switch_tree) {
+            next_tree = drafter_.draft_tree_device_at(next_anchor, next_position, next_nodes, next_nodes == 8 ? 2 : 3, 1.12f);
+            mx::async_eval({(*next_tree)[0], (*next_tree)[1], (*next_tree)[2], (*next_tree)[3]});
+        } else {
+            next_chain = drafter_.draft_device_at(next_anchor, next_position, next_width);
+            mx::async_eval(*next_chain);
+        }
+        mx::eval({choices, accepted, drafted});
+
+        Step out;
+        out.accepted = accepted.item<int32_t>();
+        out.proposed.assign(drafted.data<uint32_t>(), drafted.data<uint32_t>() + verify);
+        out.choices.assign(choices.data<uint32_t>(), choices.data<uint32_t>() + verify + 1);
+        ema_acc_ = 0.75 * ema_acc_ + 0.25 * double(out.accepted);
+        if (model_.position() != pos + verify + 1)
+            throw std::logic_error("Qwen4 draft-ahead verify moved position unexpectedly");
+        model_.accept_prefix(ticket, size_t(out.accepted + 1));
+        drafter_.settle_device_inject(out.accepted + 1);
+        anchor_ = std::move(next_anchor);
+        position_ = std::move(next_position);
+        if (switch_tree) {
+            drafted_tree_ = std::move(next_tree);
+            drafted_.reset();
+            tree_nodes_ = next_nodes;
+            is_tree_ = true;
+        } else {
+            drafted_ = std::move(next_chain);
+            drafted_tree_.reset();
+            drafted_width_ = next_width;
+            is_tree_ = false;
+        }
+        return out;
+    }
+
+private:
+    int clamp_width(int w) const { return w < 1 || w > width_ ? width_ : w; }
+    mlx_backend::Qwen4& model_;
+    mlx_backend::Qwen4DFlash2& drafter_;
+    int width_, drafted_width_ = 0, tree_nodes_ = 5, steps_ = 0;
+    double ema_acc_ = 3.5;
+    bool is_tree_ = false;
+    std::optional<mx::array> anchor_, position_, drafted_;
+    std::optional<std::array<mx::array, 4>> drafted_tree_;
+};
+
 class MlxQwen4Engine final : public Engine {
     using Clock = std::chrono::steady_clock;
 public:
@@ -24,19 +233,38 @@ public:
         : model_(model, int(context)) {
         model_.set_exact(options.exact);
         model_.qsa_from(options.qsa_from);
-        if (!options.draft_model.empty()) model_.load_mtp(options.draft_model);
+        if (!options.draft_model.empty()) {
+            if (mlx_backend::Qwen4DFlash2::is_drafter_folder(options.draft_model)) {
+                dflash_ = std::make_unique<mlx_backend::Qwen4DFlash2>(options.draft_model, model_);
+                model_.set_dflash_layers(dflash_->feature_layers());
+            } else {
+                model_.load_mtp(options.draft_model);
+            }
+        }
         const char* env_dv = std::getenv("TQFN_DRAFT_VOCAB");
-        const std::string dv = !options.draft_vocab.empty() ? options.draft_vocab : (env_dv ? env_dv : "");
-        if (!dv.empty() && model_.has_mtp()) model_.load_draft_vocab(dv);
+        std::string dv = !options.draft_vocab.empty() ? options.draft_vocab : (env_dv ? env_dv : "");
+        if (dv == "off" || dv == "0" || dv == "none") dv.clear();
+        else if (dv.empty() && dflash_) {
+            namespace fs = std::filesystem;
+            const fs::path mp(model), dp(options.draft_model);
+            for (const fs::path& cand : {mp / "qwen4_40960.txt", mp.parent_path() / "qwen4_40960.txt",
+                                         dp / "qwen4_40960.txt", dp.parent_path() / "qwen4_40960.txt"}) {
+                if (fs::exists(cand)) { dv = cand.string(); break; }
+            }
+        }
+        if (!dv.empty() && (model_.has_mtp() || dflash_)) model_.load_draft_vocab(dv);
+        model_.warm_up(dflash_ ? dflash_->block_size() : 1);
+        if (dflash_) dflash_->warm_up();
         mx::clear_cache();
-        mx::set_cache_limit(size_t(512) << 20);
-        std::fprintf(stderr, "qwen4 MLX: memory active=%.2f GB cache=%.2f GB attn_layers=%d mtp=%s draft_vocab=%s\n",
+        mx::set_cache_limit(size_t(3072) << 20);
+        std::fprintf(stderr, "qwen4 MLX: memory active=%.2f GB cache=%.2f GB attn_layers=%d drafter=%s draft_vocab=%s\n",
                      mx::get_active_memory() / 1e9, mx::get_cache_memory() / 1e9, model_.attention_layers(),
-                     model_.has_mtp() ? "on" : "off", model_.has_draft_vocab() ? "on" : "off");
+                     dflash_ ? "dflash2" : (model_.has_mtp() ? "mtp" : "off"),
+                     model_.has_draft_vocab() ? "on" : "off");
     }
     bool incremental() const override { return true; }
-    bool has_drafter() const override { return model_.has_mtp(); }
-    bool native_mtp() const override { return model_.has_mtp(); }
+    bool has_drafter() const override { return dflash_ != nullptr || model_.has_mtp(); }
+    bool native_mtp() const override { return !dflash_ && model_.has_mtp(); }
     void set_ignore_eos(bool value) override { ignore_eos_ = value; }
     void set_first_token_hook(std::function<void()> hook) override { first_token_ = std::move(hook); }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float) override {
@@ -59,9 +287,13 @@ public:
         } catch (...) {
             done_ = true;
             mtp_active_ = false;
+            dflash_active_ = false;
+            ahead_.reset();
+            residency_.release();
             drafts_.clear();
             output_.clear();
             model_.reset();
+            if (dflash_) dflash_->reset();
             model_.release_kv();
             throw;
         }
@@ -72,9 +304,13 @@ public:
         } catch (...) {
             done_ = true;
             mtp_active_ = false;
+            dflash_active_ = false;
+            ahead_.reset();
+            residency_.release();
             drafts_.clear();
             output_.clear();
             model_.reset();
+            if (dflash_) dflash_->reset();
             model_.release_kv();
             throw;
         }
@@ -83,10 +319,14 @@ public:
         select_slot(slot);
         done_ = true;
         mtp_active_ = false;
+        dflash_active_ = false;
+        ahead_.reset();
+        residency_.release();
         drafts_.clear();
         output_.clear();
         model_.settle();
         model_.reset();
+        if (dflash_) dflash_->reset();
         model_.release_kv();
     }
     const std::vector<uint32_t>& spec_tokens(int slot) const override {
@@ -95,7 +335,10 @@ public:
     }
     std::vector<uint32_t> spec_finish(uint64_t* stats) override {
         done_ = true;
+        ahead_.reset();
+        residency_.release();
         model_.settle();
+        if (dflash_) dflash_->settle_to_host(model_.position());
         if (stats) {
             stats[0] = steps_;
             stats[1] = drafted_;
@@ -123,31 +366,56 @@ private:
             throw std::invalid_argument("Qwen4 Metal prompt exceeds context");
         output_.clear();
         drafts_.clear();
+        ahead_.reset();
         steps_ = drafted_ = accepted_ = 0;
         verify_us_ = draft_us_ = 0;
         pos_hits_.assign(16, 0);
         pos_tries_.assign(16, 0);
         done_ = false;
+        dflash_active_ = dflash_ != nullptr;
         int eff_depth = depth;
-        if (const auto* env_d = tqllm::debug_value("mtp_depth")) eff_depth = std::atoi(env_d->c_str());
-        else if (eff_depth == 4) eff_depth = 1;  // Apple Silicon M5 optimal single-MTP depth (120 tok/s vs 86 at 4)
+        if (const auto* env_d = tqllm::debug_value("mtp_depth")) {
+            eff_depth = std::atoi(env_d->c_str());
+            if (eff_depth == 0) dflash_active_ = false;
+        }
+        else if (!dflash_active_ && eff_depth == 4) eff_depth = 1;  // Apple Silicon M5 optimal single-MTP depth
         mtp_tau_ = 0.f;
         if (const auto* env_t = tqllm::debug_value("mtp_tau")) mtp_tau_ = std::max(0.f, float(std::atof(env_t->c_str())));
-        mtp_active_ = model_.has_mtp() && eff_depth > 0;
-        depth_ = mtp_active_ ? std::clamp(eff_depth, 1, 16) : 0;
+        mtp_active_ = !dflash_active_ && model_.has_mtp() && eff_depth > 0;
+        depth_ = dflash_active_ ? (dflash_->block_size() - 1) : (mtp_active_ ? std::clamp(eff_depth, 1, 16) : 0);
         count_ = std::min(count, uint32_t(model_.context()) - uint32_t(prompt.size()));
         model_.reset();
-        if (prompt.size() > 8192) model_.release_kv();
-        model_.reserve_kv(int(prompt.size() + count_ + 32));
+        if (dflash_) dflash_->reset();
+        const size_t need_kv = prompt.size() + count_ + 32;
+        if (prompt.size() > 8192 || last_kv_need_ > need_kv * 2) model_.release_kv();
+        last_kv_need_ = need_kv;
+        model_.reserve_kv(int(need_kv));
         const auto t0 = Clock::now();
-        const size_t kChunk = prompt.size() <= 16384 ? 2048 : 1024;
-        mx::set_cache_limit(prompt.size() > 8192 ? (size_t(512) << 20) : (size_t(1024) << 20));
+        const size_t kChunk = 2048;
+        mx::set_cache_limit(size_t(3072) << 20);
         mx::array logits(0.0f);
         std::optional<mx::array> prev_h;
+        const size_t tail_start = dflash_active_ && prompt.size() > size_t(dflash_->window())
+                                ? prompt.size() - size_t(dflash_->window()) : 0;
+        const bool log_pf = tqllm::debug_on("prefill") && prompt.size() > kChunk;
         for (size_t at = 0; at < prompt.size(); at += kChunk) {
+            const auto tc0 = Clock::now();
             const size_t take = std::min(kChunk, prompt.size() - at);
+            const bool cap_df = dflash_active_ && (at + take) > tail_start;
+            model_.set_dflash_capture(cap_df);
             logits = model_.forward(std::span<const uint32_t>(prompt).subspan(at, take));
-            if (mtp_active_) {
+            if (dflash_active_) {
+                if (!cap_df) {
+                    dflash_->skip(int(take), int(at));
+                } else if (at < tail_start) {
+                    const int skip = int(tail_start - at);
+                    dflash_->skip(skip, int(at));
+                    auto feats = model_.dflash_features();
+                    dflash_->inject(mx::slice(feats, {skip, 0}, {int(take), feats.shape(1)}), int(tail_start));
+                } else {
+                    dflash_->inject(model_.dflash_features(), int(at));
+                }
+            } else if (mtp_active_) {
                 auto ch = model_.last_hidden();
                 const int m = ch.shape(0), hc = ch.shape(1), hid = ch.shape(2);
                 if (prev_h) {
@@ -161,11 +429,16 @@ private:
                 }
                 prev_h = mx::slice(ch, {m - 1, 0, 0}, {m, hc, hid});
             }
+            if (log_pf) {
+                const double cms = std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
+                std::fprintf(stderr, "PF_CH p=%zu at=%zu take=%zu ms=%.2f tps=%.1f active=%.2f cache=%.2f\n",
+                             prompt.size(), at, take, cms, 1000.0 * double(take) / cms,
+                             mx::get_active_memory() / 1e9, mx::get_cache_memory() / 1e9);
+            }
         }
         decode_start_ = Clock::now();
         prefill_us_ = uint64_t(std::chrono::duration<double, std::micro>(decode_start_ - t0).count());
-        mx::set_cache_limit(size_t(512) << 20);
-        mx::clear_cache();
+        if (!wired_.overridden()) residency_.hold(mx::get_active_memory(), size_t(256) << 20);
         if (prompt.size() >= 2000) {
             const double act = mx::get_active_memory() / 1e9;
             const double held = std::max(0.0, (mx::get_active_memory() - model_.kv_budget(1024).in_use) / 1e9);
@@ -177,7 +450,23 @@ private:
             const uint32_t first = pick(logits);
             emit(first);
             if (first_token_) first_token_();
-            if (mtp_active_ && !done_ && prev_h) {
+            if (dflash_active_ && !done_) {
+                const int room = std::min(depth_, std::max(0, model_.context() - model_.position() - 1));
+                const int rem = std::min(room, int(count_ - output_.size()));
+                if (rem >= 1) {
+                    if (temperature_ == 0.f) {
+                        model_.set_dflash_capture(true);
+                        ahead_.emplace(model_, *dflash_, depth_);
+                        ahead_->start(first, std::min(depth_, room));
+                    } else {
+                        const auto td0 = Clock::now();
+                        auto d = dflash_->draft(first, model_.position(), std::min(depth_, rem));
+                        mx::eval(d);
+                        drafts_.assign(d.data<uint32_t>(), d.data<uint32_t>() + d.shape(0));
+                        draft_us_ += uint64_t(std::chrono::duration<double, std::micro>(Clock::now() - td0).count());
+                    }
+                }
+            } else if (mtp_active_ && !done_ && prev_h) {
                 const int avail = std::min(depth_, std::max(0, model_.context() - model_.position() - 1));
                 const int dlen = std::min(avail, int(count_ - output_.size()));
                 const auto td0 = Clock::now();
@@ -188,6 +477,116 @@ private:
     }
     bool advance_request() {
         if (done_) return false;
+        if (dflash_active_ && ahead_ && ahead_->active()) {
+            const int vwidth = ahead_->drafted_width();
+            const int avail_ctx = model_.context() - model_.position();
+            if (1 + vwidth > avail_ctx || count_ - output_.size() <= 1) {
+                ahead_->stop();
+                dflash_->settle_to_host(model_.position());
+                const uint32_t token = output_.back();
+                auto logits = model_.forward(std::span<const uint32_t>(&token, 1));
+                ++steps_;
+                emit(pick(logits));
+                return !done_;
+            }
+            const auto tv0 = Clock::now();
+            const auto st = ahead_->step(vwidth, depth_);
+            verify_us_ += uint64_t(std::chrono::duration<double, std::micro>(Clock::now() - tv0).count());
+            for (int i = 0; i < vwidth; ++i) {
+                if (size_t(i) < pos_tries_.size()) ++pos_tries_[size_t(i)];
+                if (i < st.accepted && size_t(i) < pos_hits_.size()) ++pos_hits_[size_t(i)];
+            }
+            ++steps_;
+            drafted_ += uint64_t(vwidth);
+            accepted_ += uint64_t(st.accepted);
+            for (int i = 0; i < st.accepted; ++i) {
+                emit(st.proposed[size_t(i)]);
+                if (done_) break;
+            }
+            if (!done_) emit(st.choices[size_t(st.accepted)]);
+            if (done_) {
+                ahead_->stop();
+                dflash_->settle_to_host(model_.position());
+                if (tqllm::debug_on("draft")) {
+                    std::fprintf(stderr, "QWEN4_DFLASH2_STATS steps=%llu drafted=%llu accepted=%llu cycle=%.1fms pos=",
+                                 (unsigned long long)steps_, (unsigned long long)drafted_,
+                                 (unsigned long long)accepted_, verify_us_ / 1e3);
+                    for (int i = 0; i < depth_; ++i)
+                        std::fprintf(stderr, "%s%llu/%llu", i ? "," : "", (unsigned long long)pos_hits_[size_t(i)],
+                                     (unsigned long long)pos_tries_[size_t(i)]);
+                    std::fprintf(stderr, "\n");
+                }
+            }
+            return !done_;
+        }
+        if (dflash_active_) {
+            const int max_verify = std::max(1, model_.context() - model_.position());
+            if (int(1 + drafts_.size()) > max_verify) drafts_.resize(size_t(std::max(0, max_verify - 1)));
+            if (drafts_.empty()) {
+                const uint32_t token = output_.back();
+                auto logits = model_.forward(std::span<const uint32_t>(&token, 1));
+                ++steps_;
+                emit(pick(logits));
+                return !done_;
+            }
+            std::vector<uint32_t> verify_toks;
+            verify_toks.reserve(1 + drafts_.size());
+            verify_toks.push_back(output_.back());
+            verify_toks.insert(verify_toks.end(), drafts_.begin(), drafts_.end());
+            const int pos0 = model_.position();
+            const int want = int(drafts_.size());
+            mlx_backend::Qwen4::Verification batch;
+            model_.set_dflash_capture(true);
+            auto verified = model_.verify(verify_toks, batch);
+            const int rows = want + 1;
+            const int k = top_k_ > 0 ? std::min(top_k_, model_.vocabulary()) : 64;
+            auto scaled = mx::multiply(mx::astype(mx::reshape(verified, {rows, -1}), mx::float32),
+                                       mx::array(1.0f / temperature_));
+            auto [idx, val] = mlx_backend::row_topk(scaled, k);
+            mx::eval(idx, val);
+            const auto* pi = idx.data<uint32_t>();
+            const auto* pv = val.data<float>();
+            std::vector<uint32_t> sampled(size_t(rows), 0u);
+            std::vector<std::pair<double, uint32_t>> dist;
+            int acc = 0;
+            for (; acc < want; ++acc) {
+                dist = mlx_backend::filtered_distribution(pv + acc * k, pi + acc * k, k, top_p_);
+                const auto [taken, tok] = mlx_backend::speculative_pick(dist, drafts_[size_t(acc)], rng_);
+                sampled[size_t(acc)] = tok;
+                if (!taken) break;
+            }
+            if (acc == want) {
+                dist = mlx_backend::filtered_distribution(pv + want * k, pi + want * k, k, top_p_);
+                sampled[size_t(want)] = mlx_backend::draw_excluding(dist, UINT32_MAX, rng_);
+            }
+            const size_t accept_count = size_t(1 + acc);
+            model_.accept_prefix(batch, accept_count);
+            auto feats = model_.verify_features(batch, accept_count);
+            dflash_->inject(feats, pos0);
+            ++steps_;
+            drafted_ += uint64_t(want);
+            accepted_ += uint64_t(acc);
+            for (int i = 0; i < acc; ++i) {
+                emit(drafts_[size_t(i)]);
+                if (done_) break;
+            }
+            const uint32_t bonus = sampled[size_t(acc)];
+            if (!done_) emit(bonus);
+            if (!done_) {
+                const int avail = std::min(depth_, std::max(0, model_.context() - model_.position() - 1));
+                const int dlen = std::min(avail, int(count_ - output_.size()));
+                if (dlen >= 1) {
+                    auto d = dflash_->draft(bonus, model_.position(), dlen);
+                    mx::eval(d);
+                    drafts_.assign(d.data<uint32_t>(), d.data<uint32_t>() + d.shape(0));
+                } else {
+                    drafts_.clear();
+                }
+            } else {
+                drafts_.clear();
+            }
+            return !done_;
+        }
         if (!mtp_active_ || drafts_.empty()) {
             const uint32_t token = output_.back();
             auto logits = model_.forward(std::span<const uint32_t>(&token, 1));
@@ -287,17 +686,22 @@ private:
         done_ = output_.size() >= count_ || (!ignore_eos_ && token == eos());
     }
 
+    mlx_backend::ScopedWiredLimit wired_;
+    mlx_backend::RequestResidency residency_;
     mlx_backend::Qwen4 model_;
+    std::unique_ptr<mlx_backend::Qwen4DFlash2> dflash_;
+    std::optional<Q4DraftAhead> ahead_;
     std::vector<uint32_t> output_, drafts_;
     std::function<void()> first_token_;
     std::mt19937_64 rng_{0};
     Clock::time_point decode_start_;
     uint64_t steps_ = 0, drafted_ = 0, accepted_ = 0, prefill_us_ = 0, verify_us_ = 0, draft_us_ = 0;
+    size_t last_kv_need_ = 0;
     std::vector<uint64_t> pos_hits_, pos_tries_;
     uint32_t count_ = 0;
     float temperature_ = 0.f, top_p_ = 1.f, mtp_tau_ = 0.f;
     int top_k_ = 0, depth_ = 0;
-    bool done_ = true, ignore_eos_ = false, mtp_active_ = false;
+    bool done_ = true, ignore_eos_ = false, mtp_active_ = false, dflash_active_ = false;
 };
 
 }  // namespace

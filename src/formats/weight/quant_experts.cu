@@ -1,4 +1,5 @@
 #include "quant_u4h.cuh"  // split from quant.cu: grouped expert matvec / GEMM and the decode dedup kernels
+#include <cstdlib>
 
 namespace {
 #include "quant_u4h_dedup.inc"
@@ -63,8 +64,10 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
 // launch (default 2). Per row the k split, MMA order and 8-warp reduction do not depend on MT: the same bits.
 static int g_dedup_mt[32][2] = {};
 static int dedup_mt(int fmt, bool paired) {
-    const int v = fmt >= 0 && fmt < 32 ? g_dedup_mt[fmt][paired ? 0 : 1] : 0;
-    return v > 0 ? v : paired ? 1 : 2;
+    if (fmt >= 0 && fmt < 32) {
+        if (const int v = g_dedup_mt[fmt][paired ? 0 : 1]; v > 0) return v;
+    }
+    return paired ? 1 : 2;
 }
 void set_dedup_mt(int fmt, int paired_mt, int single_mt) {
     if (fmt < 0 || fmt >= 32) return;
@@ -236,6 +239,16 @@ void k_expert_matvec_dedup2(int fmt, const uint8_t * wa, const void * auxa, cons
     if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
         throw std::invalid_argument("k_expert_matvec_dedup2: invalid shape");
     dedup2_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, groups >= dedup_pf_min(fmt), stream);
+}
+
+void k_expert_matvec_dedup2_swiglu(int fmt, const uint8_t * wg, const void * auxg, const uint8_t * wu, const void * auxu, const __half * x,
+                                   __half * ax, int rows, int cols, const int * dmap, int groups, cudaStream_t stream) {
+    tqllm::require_mma("k_expert_matvec_dedup2_swiglu");
+    if (fmt != 13 || !wg || !auxg || !wu || !auxu || !x || !ax || !dmap || rows <= 0 || cols <= 0 || cols % 256 || groups <= 0 || groups > 65535)
+        throw std::invalid_argument("k_expert_matvec_dedup2_swiglu: invalid shape");
+    const dim3 grid(unsigned((rows + 15) / 16), unsigned(std::min(groups, kDedupGridGroups)));
+    u4h_dedup2_swiglu_k<13><<<grid, 256, 0, stream>>>(wg, static_cast<const __half2 *>(auxg), wu, static_cast<const __half2 *>(auxu),
+                                                      x, ax, rows, cols, dmap, groups);
 }
 
 int calibrate_dedup_pf(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, int rows, int cols,
