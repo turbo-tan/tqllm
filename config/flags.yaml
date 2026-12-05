@@ -225,9 +225,10 @@ flags:
     default: "0"
     doc: "1 / 2: int8 activations for the dense prefill projections (per-32 / per-token scales); 0 = fp16 (exact path)"
   - name: TQFN_DFL_HEAD_K3
-    kind: user
-    default: "2"
-    doc: "0 / 1 / 2: 2 (default) = tiled 3-bit k3 for verify + tiled 4-bit u4h for draft; 1 = k3 for both; 0 = u4h for both"
+    kind: retired
+    default: "-"
+    doc: "removed"
+    replaced_by: "the measured default (4-bit u4h draft head, 3-bit k3 verify head) is the only path"
   - name: TQFN_DFL_TREE
     kind: user
     default: "1"

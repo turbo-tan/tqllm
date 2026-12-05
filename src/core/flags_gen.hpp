@@ -58,7 +58,7 @@ inline constexpr Flag ALL[] = {
     {"TQFN_ARENA_MB", Kind::User, "-", "MB: Flash-Next scratch arena size instead of the measured rule (the high-water mark is printed at exit)", ""},
     {"TQFN_CPU_MISS", Kind::User, "0", "N: compute up to N missed experts per layer call on the CPU instead of copying them to the GPU (default on small cards with non-trellis expert formats: min(15, cores / 2 - 1); GGML_TQT opt-in via explicit N > 0; else off)", ""},
     {"TQFN_DENSE_INT8", Kind::User, "0", "1 / 2: int8 activations for the dense prefill projections (per-32 / per-token scales); 0 = fp16 (exact path)", ""},
-    {"TQFN_DFL_HEAD_K3", Kind::User, "2", "0 / 1 / 2: 2 (default) = tiled 3-bit k3 for verify + tiled 4-bit u4h for draft; 1 = k3 for both; 0 = u4h for both", ""},
+    {"TQFN_DFL_HEAD_K3", Kind::Retired, "-", "removed", "the measured default (4-bit u4h draft head, 3-bit k3 verify head) is the only path"},
     {"TQFN_DFL_TREE", Kind::User, "1", "0 / 1: 1 (default) = DFlash2 multi-branch tree verification; 0 = linear chain verification", ""},
     {"TQFN_DRAFT_VOCAB", Kind::User, "-", "FILE: the MTP draft vocabulary (overrides the manifest's draft_vocab)", ""},
     {"TQFN_KV", Kind::User, "-", "KV format for Flash-Next attention (name from the KV format registry; default bf16)", ""},

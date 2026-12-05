@@ -64,20 +64,29 @@ void DecodeModel::layer_forward(int layer, std::unique_ptr<Device<float>> & resi
 // hc_row_scales_h), 1 row scales + BF16 image (BF16 mixers), 0 the plain normalized rows
 // TQLLM_DEBUG=layer_dump:L:DIR: every stage buffer of trunk layer L (first uncaptured call), as raw f32 files in DIR, to diff one
 // GPU against another stage by stage (12-05: V100 + Unsloth UD file, divergence after layer 0's FFN input)
-static void layer_dump(int layer, const char * tag, const float * dev, size_t count) {
-    static int want = -2; static std::string dir; static std::set<std::string> done;
+// the dumped layer (-1: off), parsed once; every dump call checks it before any device work (a sync per call on every
+// decode step cost the RTX 5060 Ti 15-20 % decode in 2.1.0)
+static int layer_dump_layer(std::string * dir = nullptr) {
+    static int want = -2; static std::string d;
     if (want == -2) {
         want = -1;
         if (const char * v = tqllm::debug_cstr("layer_dump")) { const std::string t(v); const auto c = t.find(':');
-            if (c != std::string::npos) { want = std::atoi(t.substr(0, c).c_str()); dir = t.substr(c + 1); } }
+            if (c != std::string::npos) { want = std::atoi(t.substr(0, c).c_str()); d = t.substr(c + 1); } }
     }
-    if (layer != want || !dev || !count || !done.insert(tag).second) return;
+    if (dir) *dir = d;
+    return want;
+}
+
+static void layer_dump(int layer, const char * tag, const float * dev, size_t count) {
+    static std::set<std::string> done;
+    std::string dir;
+    if (layer != layer_dump_layer(&dir) || !dev || !count || !done.insert(tag).second) return;
     std::vector<float> v(count); ck(cudaDeviceSynchronize()); ck(cudaMemcpy(v.data(), dev, count * 4, cudaMemcpyDeviceToHost));
     std::ofstream f(dir + "/" + tag + ".f32", std::ios::binary); f.write(reinterpret_cast<const char *>(v.data()), std::streamsize(count * 4));
 }
 
 static void layer_dump(int layer, const char * tag, const __nv_bfloat16 * dev, size_t count) {
-    if (!dev || !count) return;
+    if (layer != layer_dump_layer() || !dev || !count) return;
     std::vector<__nv_bfloat16> v(count); ck(cudaDeviceSynchronize()); ck(cudaMemcpy(v.data(), dev, count * 2, cudaMemcpyDeviceToHost));
     Device<float> tmp(count); std::vector<float> f(count); for (size_t i = 0; i < count; ++i) f[i] = __bfloat162float(v[i]);
     tmp.put(f); layer_dump(layer, tag, tmp.p, count);
