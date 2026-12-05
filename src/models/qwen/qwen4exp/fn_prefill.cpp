@@ -353,12 +353,16 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     auto run_pass = [&](const Mat (&m)[3], const Pass & ps) {
         // int8 per projection where the format has the kernel; the fp16 kernel otherwise (same inputs, same outputs)
         const int8_t * xq = pf_int8 ? pf_xq->p : nullptr; const float * xs = pf_int8 ? pf_xs->p : nullptr; const int16_t * xsum = pf_int8 ? pf_xsum->p : nullptr;
-        if (!gemm_mmq(m[0], pf_mq->p, n, K, pf_eg->p, ff, ps, nullptr, nullptr, -1) && !gemm_i8(m[0], xq, xs, xsum, pf_eg->p, ff, ps, false))
-            gemm_rot(m[0], pf_xr->p, pf_eg->p, ff, ps, false);
-        // up on MMQ: the swiglu runs in its epilogue (pf_ax written directly, pf_eu untouched); the other paths keep the pass
-        if (!gemm_mmq(m[1], pf_mq->p, n, K, pf_eu->p, ff, ps, pf_eg->p, pf_ax->p, -1)) {
-            if (!gemm_i8(m[1], xq, xs, xsum, pf_eu->p, ff, ps, false)) gemm_rot(m[1], pf_xr->p, pf_eu->p, ff, ps, false);
-            tqllm_cuda::fn_swiglu_bf16_h_groups(pf_eg->p, pf_eu->p, pf_ax->p, pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.W, ps.cap, ff, nullptr);
+        if (!(rot_x && m[0].fmt == m[1].fmt && m[0].fmt &&
+              m[0].fmt->expert_gemm_gateup_rot(m[0], m[1], pf_xr->p, pf_ax->p, ff,
+                                               pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W, K, nullptr))) {
+            if (!gemm_mmq(m[0], pf_mq->p, n, K, pf_eg->p, ff, ps, nullptr, nullptr, -1) && !gemm_i8(m[0], xq, xs, xsum, pf_eg->p, ff, ps, false))
+                gemm_rot(m[0], pf_xr->p, pf_eg->p, ff, ps, false);
+            // up on MMQ: the swiglu runs in its epilogue (pf_ax written directly, pf_eu untouched); the other paths keep the pass
+            if (!gemm_mmq(m[1], pf_mq->p, n, K, pf_eu->p, ff, ps, pf_eg->p, pf_ax->p, -1)) {
+                if (!gemm_i8(m[1], xq, xs, xsum, pf_eu->p, ff, ps, false)) gemm_rot(m[1], pf_xr->p, pf_eu->p, ff, ps, false);
+                tqllm_cuda::fn_swiglu_bf16_h_groups(pf_eg->p, pf_eu->p, pf_ax->p, pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.W, ps.cap, ff, nullptr);
+            }
         }
         if (mmq_on(m[2])) {
             static_assert(sizeof(__nv_bfloat16) == 2, "pf_eg holds the down q8_1 tiles");

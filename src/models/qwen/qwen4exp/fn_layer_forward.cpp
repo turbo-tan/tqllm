@@ -571,11 +571,22 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         if (dedup_gu && mg.fmt == mu.fmt) mg.fmt->expert_matvec_dedup2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, gu, A, nullptr);
         else if (dedup_gu) { mg.fmt->expert_matvec_dedup(mg, xr.p, eg.p, c.expert_ff, gu, A, nullptr); mu.fmt->expert_matvec_dedup(mu, xr.p, eu.p, c.expert_ff, gu, A, nullptr); }
         // one row: gate and up in one launch (grid z = 2: the same blocks and per-row math as two launches, test-moe-device pair_test)
+        else if (mg.fmt == mu.fmt && mg.fmt->has_expert_matvec_rot() && (h % 128 == 0)) {
+            Device<__half> xr_r(xr.count);
+            mg.fmt->rot128_rows(xr.p, xr_r.p, n, h, nullptr);
+            mg.fmt->expert_matvec2_rot(mg, mu, xr_r.p, eg.p, eu.p, c.expert_ff, slots_p, n, c.topk, nullptr);
+        }
         else if (mg.fmt == mu.fmt && mg.fmt->has_expert_matvec2()) mg.fmt->expert_matvec2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, slots_p, n, c.topk, nullptr);
         else { mg.fmt->expert_matvec(mg, xr.p, eg.p, c.expert_ff, slots_p, n, c.topk, false, nullptr); mu.fmt->expert_matvec(mu, xr.p, eu.p, c.expert_ff, slots_p, n, c.topk, false, nullptr); }
-        tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(eg.count), nullptr);
-        if (dedup_dn) md.fmt->expert_matvec_dedup(md, ax.p, ed.p, h, dn, A, nullptr);
-        else md.fmt->expert_matvec(md, ax.p, ed.p, h, slots_p, n, c.topk, true, nullptr);
+        if (md.fmt->has_expert_matvec_rot() && (c.expert_ff % 128 == 0)) {
+            md.fmt->swiglu_bf16_h_rot128(eg.p, eu.p, ax.p, A, c.expert_ff, nullptr);
+            if (dedup_dn) md.fmt->expert_matvec_dedup_rot(md, ax.p, ed.p, h, dn, A, nullptr);
+            else md.fmt->expert_matvec_rot(md, ax.p, ed.p, h, slots_p, n, c.topk, true, nullptr);
+        } else {
+            tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(eg.count), nullptr);
+            if (dedup_dn) md.fmt->expert_matvec_dedup(md, ax.p, ed.p, h, dn, A, nullptr);
+            else md.fmt->expert_matvec(md, ax.p, ed.p, h, slots_p, n, c.topk, true, nullptr);
+        }
         if (branch) branch->join();
         moe_out(ed.p);
         cache.add_device_counters(uint64_t(A), 0, 0, 0);
@@ -776,6 +787,12 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             slots_p = maps.p; hit_p = maps.p + A4; miss_p = maps.p + 2 * A4;
             for (int q = 0; q < 5; ++q) dmap[q] = maps.p + dpos[q];
         }
+        const bool gu_rot = !dedup_gu && cache.gate().fmt == cache.up().fmt && cache.gate().fmt->has_expert_matvec_rot() && (h % 128 == 0);
+        std::unique_ptr<Device<__half>> xr_r;
+        if (gu_rot && (hit_n || miss_n)) {
+            xr_r = std::make_unique<Device<__half>>(xr.count);
+            cache.gate().fmt->rot128_rows(xr.p, xr_r->p, n, h, nullptr);
+        }
         auto gate_up = [&](const int * which, int part) {
             auto m = cache.gate(), u = cache.up();
             if (dedup_gu) {
@@ -786,6 +803,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                 return;
             }
             // one row: gate and up in one launch (grid z = 2, per row the two launches' math: test-moe-device pair_test)
+            if (gu_rot) { m.fmt->expert_matvec2_rot(m, u, xr_r->p, eg.p, eu.p, c.expert_ff, which, n, c.topk, nullptr); return; }
             if (m.fmt == u.fmt && m.fmt->has_expert_matvec2()) { m.fmt->expert_matvec2(m, u, xr.p, eg.p, eu.p, c.expert_ff, which, n, c.topk, nullptr); return; }
             m.fmt->expert_matvec(m, xr.p, eg.p, c.expert_ff, which, n, c.topk, false, nullptr);
             u.fmt->expert_matvec(u, xr.p, eu.p, c.expert_ff, which, n, c.topk, false, nullptr);
@@ -793,16 +811,29 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         if (hit_n) gate_up(hit_p, 0);
         issue_prefetch();  // after the hit launches: the GPU has work while the host issues copies
         auto m = cache.down();
+        const bool dn_rot = m.fmt->has_expert_matvec_rot() && (c.expert_ff % 128 == 0);
         if (split_down) {  // miss rows of ax are rewritten below before their down projection reads them
-            tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(eg.count), nullptr);
-            m.fmt->expert_matvec_dedup(m, ax.p, ed.p, h, dmap[3], groups[3], nullptr);
+            if (dn_rot) {
+                m.fmt->swiglu_bf16_h_rot128(eg.p, eu.p, ax.p, A, c.expert_ff, nullptr);
+                m.fmt->expert_matvec_dedup_rot(m, ax.p, ed.p, h, dmap[3], groups[3], nullptr);
+            } else {
+                tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(eg.count), nullptr);
+                m.fmt->expert_matvec_dedup(m, ax.p, ed.p, h, dmap[3], groups[3], nullptr);
+            }
         }
         cache.wait_misses();
         if (miss_n) gate_up(miss_p, 1);
-        tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(eg.count), nullptr);
-        if (split_down) m.fmt->expert_matvec_dedup(m, ax.p, ed.p, h, dmap[4], groups[4], nullptr);
-        else if (dedup_dn) m.fmt->expert_matvec_dedup(m, ax.p, ed.p, h, dmap[2], groups[2], nullptr);
-        else m.fmt->expert_matvec(m, ax.p, ed.p, h, slots_p, n, c.topk, true, nullptr);
+        if (dn_rot) {
+            m.fmt->swiglu_bf16_h_rot128(eg.p, eu.p, ax.p, A, c.expert_ff, nullptr);
+            if (split_down) m.fmt->expert_matvec_dedup_rot(m, ax.p, ed.p, h, dmap[4], groups[4], nullptr);
+            else if (dedup_dn) m.fmt->expert_matvec_dedup_rot(m, ax.p, ed.p, h, dmap[2], groups[2], nullptr);
+            else m.fmt->expert_matvec_rot(m, ax.p, ed.p, h, slots_p, n, c.topk, true, nullptr);
+        } else {
+            tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(eg.count), nullptr);
+            if (split_down) m.fmt->expert_matvec_dedup(m, ax.p, ed.p, h, dmap[4], groups[4], nullptr);
+            else if (dedup_dn) m.fmt->expert_matvec_dedup(m, ax.p, ed.p, h, dmap[2], groups[2], nullptr);
+            else m.fmt->expert_matvec(m, ax.p, ed.p, h, slots_p, n, c.topk, true, nullptr);
+        }
         if (!cpu_rows.empty()) {
             static cudaEvent_t gpu_done = [] { cudaEvent_t e; ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); return e; }();
             ck(cudaEventRecord(gpu_done, nullptr));  // after the hits and the miss copies' kernels are queued
@@ -915,8 +946,14 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         };
         if (kg == 1 && ku == 1 && mg.fmt == mu.fmt) mg.fmt->expert_matvec_dedup2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, dmap.p, groups[0], nullptr);
         else { run(mg, kg, xr.p, eg.p, c.expert_ff, h, false); run(mu, ku, xr.p, eu.p, c.expert_ff, h, false); }
-        tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(eg.count), nullptr);
-        run(md, kd, ax.p, ed.p, h, c.expert_ff, true);
+        if ((kd == 1 || kd == 2) && md.fmt->has_expert_matvec_rot() && (c.expert_ff % 128 == 0)) {
+            md.fmt->swiglu_bf16_h_rot128(eg.p, eu.p, ax.p, A, c.expert_ff, nullptr);
+            if (kd == 1) md.fmt->expert_matvec_dedup_rot(md, ax.p, ed.p, h, dmap.p + size_t(A) * DS, groups[1], nullptr);
+            else md.fmt->expert_matvec_rot(md, ax.p, ed.p, h, routed.p, n, c.topk, true, nullptr);
+        } else {
+            tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(eg.count), nullptr);
+            run(md, kd, ax.p, ed.p, h, c.expert_ff, true);
+        }
         shared_expert(xr.p);
         moe_out(ed.p);
     }
@@ -1005,8 +1042,13 @@ tqllm::ExpertShard flashnext_expert_shard(const Checkpoint & cp, MixedExpertCach
         tqllm_cuda::moe_dedup_maps(local, slots, A, topk, slots_p, gu, dn, A, s);
         if (mg.fmt == mu.fmt) mg.fmt->expert_matvec_dedup2(mg, mu, x, sc->eg.p, sc->eu.p, ff, gu, A, s);
         else { mg.fmt->expert_matvec_dedup(mg, x, sc->eg.p, ff, gu, A, s); mu.fmt->expert_matvec_dedup(mu, x, sc->eu.p, ff, gu, A, s); }
-        tqllm_cuda::fn_swiglu_bf16_h(sc->eg.p, sc->eu.p, sc->ax.p, int64_t(A) * ff, s);
-        md.fmt->expert_matvec_dedup(md, sc->ax.p, y, h, dn, A, s);
+        if (md.fmt->has_expert_matvec_rot() && (ff % 128 == 0)) {
+            md.fmt->swiglu_bf16_h_rot128(sc->eg.p, sc->eu.p, sc->ax.p, A, ff, s);
+            md.fmt->expert_matvec_dedup_rot(md, sc->ax.p, y, h, dn, A, s);
+        } else {
+            tqllm_cuda::fn_swiglu_bf16_h(sc->eg.p, sc->eu.p, sc->ax.p, int64_t(A) * ff, s);
+            md.fmt->expert_matvec_dedup(md, sc->ax.p, y, h, dn, A, s);
+        }
     };
     return sh;
 }
