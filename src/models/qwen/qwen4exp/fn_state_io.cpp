@@ -79,6 +79,7 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_state(int slot) {
 
 std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s) {
     if (!s.model_ || s.snap_ <= 0 || s.seq_.size() <= size_t(s.snap_)) return nullptr;
+    if (!image_snapshot_matches(s.imgs_, s.imgs_, uint32_t(s.snap_))) return nullptr;
     const auto & cp = *f_.cp; DecodeModel & m = *s.model_; const int p = s.snap_, L = cp.config.layers;
     const size_t row = size_t(cp.attention_kvheads) * cp.attention_dim * sizeof(__nv_bfloat16);
     ck(cudaDeviceSynchronize());  // once per export: the QSA host mirrors' queued copies have landed

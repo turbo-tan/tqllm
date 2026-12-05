@@ -592,7 +592,7 @@ int main(int argc, char ** argv) {
 #if !TQLLM_WITH_CUDA
         if (!mmproj.empty()) throw std::runtime_error("--mmproj (image input) needs a CUDA build");
 #else
-        if (!mmproj.empty()) {  // before the model, so the context fit sees the encoder's memory
+        if (!mmproj.empty() && (!engine.split_layers || engine.tp_rank == 0)) {  // only the serving rank encodes; fit after its allocation
             const auto pad = tokenizer.encode("<|image_pad|>");
             if (pad.size() != 1) throw std::runtime_error("tokenizer has no <|image_pad|> token");
             vis.pad_id = pad[0];
@@ -650,6 +650,11 @@ int main(int argc, char ** argv) {
             }
         }
         const auto model_ptr = std::make_unique<tqllm::Model>(model_path, tokenizer_path, context / np, int(np), engine);
+#if TQLLM_WITH_CUDA
+        if (vis.enc && uint32_t(vis.enc->embd()) != model_ptr->hidden_size())
+            throw std::runtime_error("--mmproj output width " + std::to_string(vis.enc->embd()) +
+                                     " does not match model hidden width " + std::to_string(model_ptr->hidden_size()));
+#endif
 #if defined(__GLIBC__)
         malloc_trim(0);
 #endif

@@ -17,7 +17,8 @@ DecodeModel::HostPrep DecodeModel::prepare_host(const std::vector<int> & tokens)
         if (hashed.empty()) hashed = tokens;
         for (int64_t q = b; q < e; ++q) {
             const size_t i = size_t(q - int64_t(p.hist0));
-            std::memcpy(p.embedding.data() + i * size_t(h), img_emb.data() + (im.row0 + size_t(q - im.at)) * size_t(h), size_t(h) * sizeof(float));
+            if (!img_emb.empty())
+                std::memcpy(p.embedding.data() + i * size_t(h), img_emb.data() + (im.row0 + size_t(q - im.at)) * size_t(h), size_t(h) * sizeof(float));
             hashed[i] = c.ple.image ? c.ple.image : c.ple.eos;
         }
     }

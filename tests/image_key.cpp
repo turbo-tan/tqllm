@@ -48,6 +48,8 @@ int main() {
     check(tqllm::flashnext::reusable_prefix(seq, img_a, 400, cur, img_a) == 400, "snap after matching image hits");
     check(tqllm::flashnext::reusable_prefix(seq, img_a, 400, cur, img_b) == 0, "snap after replaced image misses");
     check(tqllm::flashnext::reusable_prefix(seq, img_a, 80, cur, img_b) == 80, "snap before replaced image still hits");
+    check(tqllm::flashnext::reusable_prefix(seq, img_a, 100, cur, img_b) == 0, "MTP snapshot at a replaced image's first token misses");
+    check(tqllm::flashnext::reusable_prefix(seq, img_a, 100, cur, {}) == 0, "MTP snapshot at a removed image's first token misses");
     check(tqllm::flashnext::reusable_from(seq, img_a, 460, 400, cur, img_b) == 0, "live and snap after replaced image miss");
     check(tqllm::flashnext::reusable_from(seq, img_a, 460, 400, cur, img_a) == 460, "live after matching image hits");
 

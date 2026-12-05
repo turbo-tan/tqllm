@@ -20,6 +20,7 @@ struct Pipe : tqllm::ByteChannel {
 
 struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     std::ostringstream o;
+    size_t image_pointers = 0;
     uint32_t step(uint32_t id, uint32_t pos, bool s, float *) override { o << "step " << id << ' ' << pos << ' ' << s << '\n'; return id + 1; }
     void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override {
         o << "verify " << pos;
@@ -35,7 +36,10 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     void select_slot(int s) override { o << "slot " << s << '\n'; }
     void set_prompt_images(const std::vector<PromptImage> & ims) override {  // geometry only: the rows stay on rank 0
         o << "images";
-        for (const auto & im : ims) o << ' ' << im.at << ':' << im.nx << 'x' << im.ny;
+        for (const auto & im : ims) {
+            o << ' ' << im.at << ':' << im.nx << 'x' << im.ny << ':' << im.key;
+            image_pointers += (im.emb != nullptr);
+        }
         o << '\n';
     }
     void spec_begin(const std::vector<uint32_t> & p, uint32_t c, int d) override {
@@ -73,7 +77,7 @@ int main() {
     r0.set_continuation(2);
     r0.select_slot(3);
     const float rows[4] = {};
-    r0.set_prompt_images({{2, 3, 2, rows}, {40, 1, 4, rows}});
+    r0.set_prompt_images({{2, 3, 2, rows, 123}, {40, 1, 4, rows, 456}});
     r0.spec_begin({1, 2, 3, 70000}, 50, 7);
     bool threw = false;
     try { r0.spec_begin({}, 5, 1); } catch (const std::exception &) { threw = true; }
@@ -98,7 +102,8 @@ int main() {
     check(pipe->q.empty(), "rank 1 read every call");
     check(l0->o.str() == l1->o.str(), "rank 1 made the same calls with the same arguments");
     check(l1->o.str().find("begin 50 7 1 2 3 70000\n") != std::string::npos, "prompt tokens carried");
-    check(l1->o.str().find("images 2:3x2 40:1x4\n") != std::string::npos, "image placeholders and grids carried");
+    check(l1->o.str().find("images 2:3x2:123 40:1x4:456\n") != std::string::npos, "image placeholders, grids and cache keys carried");
+    check(l0->image_pointers == 2 && l1->image_pointers == 0, "embedding pointers stay on their original rank");
     check(l1->o.str().find("begin 5 1\n") != std::string::npos, "rank 1 also made the failing call and kept following");
     threw = false;
     try { r1.commit(1); } catch (const std::exception &) { threw = true; }

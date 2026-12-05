@@ -23,9 +23,8 @@ enum class Op : uint32_t {
     prompt_images,
 };
 
-// one image of set_prompt_images on the wire: where its placeholders start and its grid. The embedding rows stay on
-// rank 0: only the rank that owns the embedding layer scatters them into the prompt (Qwen35Engine::verify_body).
-// Every rank needs the geometry, for the M-RoPE table (t, h, w per prompt token) and the RoPE position delta.
+// Each rank needs the image's position, grid and cache key. The call carries no embedding pointer; Qwen4 transfers
+// the rows separately when its MTP layer on the last rank needs them.
 struct ImageSpan { uint32_t at; int32_t nx, ny; uint64_t key; };
 
 // one call: [u64 bytes][u32 op][args]

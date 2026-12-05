@@ -373,10 +373,18 @@ template<class A, class B> inline int reusable_prefix(const A & seq, int snap, c
     for (size_t i = 0; i <= size_t(snap); ++i) if (int64_t(seq[i]) != int64_t(prompt[i])) return 0;
     return snap;
 }
+inline bool image_snapshot_matches(const std::vector<tqllm::ImageSpanKey> & prev,
+                                   const std::vector<tqllm::ImageSpanKey> & cur, uint32_t snap) {
+    // The row at snap - 1 may pair with the first image embedding even though no image row is in [0, snap).
+    auto starts_at_snap = [snap](const auto & images) {
+        return std::any_of(images.begin(), images.end(), [snap](const auto & im) { return im.at == snap; });
+    };
+    return tqllm::image_prefix_limit(prev, cur, snap) == snap && !starts_at_snap(prev) && !starts_at_snap(cur);
+}
 template<class A, class B> inline int reusable_prefix(const A & seq, const std::vector<tqllm::ImageSpanKey> & seq_imgs, int snap,
                                                       const B & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs) {
     const int n = reusable_prefix(seq, snap, prompt);
-    return n > 0 && tqllm::image_prefix_limit(seq_imgs, cur_imgs, uint32_t(n)) == uint32_t(n) ? n : 0;
+    return n > 0 && image_snapshot_matches(seq_imgs, cur_imgs, uint32_t(n)) ? n : 0;
 }
 // --prompt-cache with one sequence: a finished request leaves its state at `live` = prompt + output - 1 (every output token
 // but the last was fed); `seq` = prompt ++ output. A chat's next turn repeats both (the shipped template keeps the empty

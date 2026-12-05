@@ -3,6 +3,8 @@
 #include "debug.hpp"
 #include "fn_engine.hpp"
 #include <cmath>
+#include <exception>
+#include <limits>
 #include <map>
 #include "decode_rules.hpp"
 #include "prefill_observer_cuda.hpp"
@@ -200,18 +202,66 @@ void FlashNextEngine::pc_verify(const std::vector<int> & ids, int p) {
     ref.reset(); bind();
 }
 
+// A local allocation or validation failure must reach both ranks before they transfer rows or start the forward.
+static void agree_image_setup(tqllm::TpComm * split, std::exception_ptr error, uint64_t transfer_bytes = 0) {
+    if (split) {
+        constexpr uint64_t failed = std::numeric_limits<uint64_t>::max();
+        const uint64_t mine = error ? failed : transfer_bytes;
+        uint64_t ranks[2] = {};
+        split->ctl_all_gather(&mine, ranks, sizeof mine);
+        if (!error) {
+            require(ranks[0] != failed && ranks[1] != failed, "image prompt setup failed on the other layer rank");
+            require(ranks[0] == ranks[1], "the layer ranks disagree on the image embedding transfer");
+        }
+    }
+    if (error) std::rethrow_exception(error);
+}
+
 void FlashNextEngine::set_prompt_images(const std::vector<PromptImage> & images) {
-    const auto & cp = *f_.cp; const int H = cp.config.hidden;
-    require(cp.msec[0] > 0 && cp.msec[1] > 0 && cp.msec[2] > 0, "this model file has no M-RoPE sections (rope.dimension_sections): no image input");
-    require(!cp.run.split && !cp.run.experts, "image input runs on one GPU (not with --split)");
-    require(!f_.drafter, "image input does not run with a DFlash2 drafter (manifest dflash=)");
-    std::vector<SlotState::PendingImage> pend;
-    for (const auto & im : images) {
-        require(im.emb && im.nx > 0 && im.ny > 0, "image embeddings missing");
-        SlotState::PendingImage p; p.at = int(im.at); p.nx = im.nx; p.ny = im.ny; p.key = im.key;
-        p.emb.resize(size_t(im.nx) * size_t(im.ny) * size_t(H));  // the encoder's rows are model-width (mmproj out_hidden)
-        ck(cudaMemcpy(p.emb.data(), im.emb, p.emb.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        pend.push_back(std::move(p));
+    S().img_pending_ = {};
+    if (images.empty()) return;
+    const auto & cp = *f_.cp;
+    auto * split = cp.run.split.get();
+    require(!cp.run.experts, "image input does not support --split experts");
+    require(!split || (split->world() == 2 && slots_.size() == 1), "image input with --split layer requires two ranks and --np 1");
+    const bool input_rank = !split || split->rank() == 0;
+    const bool share_rows = split && f_.drafts > 0;
+    const size_t width = size_t(cp.config.hidden);
+    SlotState::PendingImages pend;
+    uint64_t transfer_bytes = 0;
+    std::exception_ptr error;
+    try {
+        require(cp.msec[0] > 0 && cp.msec[1] > 0 && cp.msec[2] > 0, "this model file has no M-RoPE sections (rope.dimension_sections): no image input");
+        require(!f_.drafter, "image input does not run with a DFlash2 drafter (manifest dflash=)");
+        const uint64_t limit = std::min<uint64_t>(slot_context(), std::numeric_limits<int>::max());
+        uint64_t end = 0;
+        size_t rows = 0;
+        pend.spans.reserve(images.size());
+        for (const auto & im : images) {
+            require(im.nx > 0 && im.ny > 0 && (!input_rank || im.emb), "image embeddings missing");
+            const uint64_t count = uint64_t(im.nx) * uint64_t(im.ny);
+            require(im.at >= end && im.at + count <= limit, "image placeholders out of order or beyond the slot context");
+            end = im.at + count;
+            rows += size_t(count);
+            pend.spans.push_back({im.at, uint32_t(count), im.nx, im.ny, im.key});
+        }
+        if (input_rank || share_rows) pend.emb.resize(rows * width);
+        if (input_rank) {
+            float * dst = pend.emb.data();
+            for (size_t i = 0; i < images.size(); ++i) {
+                const size_t n = size_t(pend.spans[i].count) * width;
+                ck(cudaMemcpy(dst, images[i].emb, n * sizeof(float), cudaMemcpyDeviceToHost));
+                dst += n;
+            }
+        }
+        if (share_rows) transfer_bytes = pend.emb.size() * sizeof(float);
+    } catch (...) {
+        error = std::current_exception();
+    }
+    agree_image_setup(split, error, transfer_bytes);
+    if (share_rows) {  // MTP pairs the trunk residuals with the next token's embedding on rank 1.
+        if (input_rank) split->ctl_send(pend.emb.data(), transfer_bytes);
+        else split->ctl_recv(pend.emb.data(), transfer_bytes);
     }
     S().img_pending_ = std::move(pend);
 }
@@ -220,21 +270,21 @@ void FlashNextEngine::set_prompt_images(const std::vector<PromptImage> & images)
 // p takes (t, h, w) = (p, p + row, p + column) and advances the next token's position by max(nx, ny), so text after it sits
 // at K/V position - rdelta. Every RoPE of this sequence (attention q / k, the QSA indexer's queries and pooled block keys at
 // their first member, the MTP layer) reads the table built here (fn_set_rope_override).
-void FlashNextEngine::attach_images(DecodeModel & m, const std::vector<SlotState::PendingImage> & images, const std::vector<uint32_t> & prompt) {
-    const auto & cp = *f_.cp; const auto & c = cp.config; const int H = c.hidden, P = int(prompt.size());
-    std::vector<tqllm::flashnext::ImageSpan> spans; size_t rows = 0;
-    for (const auto & im : images) { spans.push_back({im.at, im.nx, im.ny}); rows += size_t(im.nx) * size_t(im.ny); }
+void FlashNextEngine::attach_images(DecodeModel & m, SlotState::PendingImages & images, const std::vector<uint32_t> & prompt) {
+    const auto & cp = *f_.cp; const int P = int(prompt.size());
+    std::vector<tqllm::flashnext::ImageSpan> spans;
+    for (const auto & im : images.spans) spans.push_back({int(im.at), im.nx, im.ny});
     int end = 0;
     const std::vector<int> mpos = tqllm::flashnext::image_rope_positions(P, spans, &end);  // decode_rules.hpp
-    m.img_rows.clear(); m.img_emb.assign(rows * size_t(H), 0.f);
-    size_t r0 = 0;
-    for (const auto & im : images) {
-        const int nt = im.nx * im.ny;
-        for (int r = 0; r < nt; ++r)
-            require(!c.ple.image || int(prompt[size_t(im.at + r)]) == c.ple.image, "image embeddings do not match the prompt's image placeholders");
-        std::copy(im.emb.begin(), im.emb.end(), m.img_emb.begin() + long(r0 * size_t(H)));
-        m.img_rows.push_back({im.at, nt, r0}); r0 += size_t(nt);
+    m.img_rows.clear();
+    size_t rows = 0;
+    for (const auto & im : images.spans) {
+        for (uint32_t r = 0; r < im.count; ++r)
+            require(!cp.config.ple.image || int(prompt[im.at + r]) == cp.config.ple.image, "image embeddings do not match the prompt's image placeholders");
+        m.img_rows.push_back({int(im.at), int(im.count), rows});
+        rows += im.count;
     }
+    m.img_emb = std::move(images.emb);
     // the positions the shared tables cover for this sequence (DecodeModel's constructor)
     m.rope_mm_positions = int64_t(m.kv_capacity) + 64;
     PersistentAlloc keep;
@@ -244,7 +294,7 @@ void FlashNextEngine::attach_images(DecodeModel & m, const std::vector<SlotState
         tqllm_cuda::fn_rope_table_mrope(m.rope_mm->p, m.rope_mm_positions, dm.p, P, P - end, cp.rotary, cp.theta, cp.msec[1], cp.msec[2], nullptr);
         ck(cudaStreamSynchronize(nullptr));
     }
-    std::fprintf(stderr, "tqllm: image prompt: %zu image(s), %zu of %d prompt tokens, RoPE positions end at %d\n", images.size(), rows, P, end);
+    std::fprintf(stderr, "tqllm: image prompt: %zu image(s), %zu of %d prompt tokens, RoPE positions end at %d\n", images.spans.size(), rows, P, end);
 }
 
 void FlashNextEngine::abort_prefill() {
@@ -276,8 +326,9 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
 void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count) {
     if (auto * e = ep_helper()) e->request_begin();  // before the lock: rank 0's forwards already sent finish first
     const auto lk = ep_lock(); S().serving_ = true;
-    const auto images = std::exchange(S().img_pending_, {});
-    const auto cur_imgs = tqllm::make_image_span_keys(images);
+    auto images = std::exchange(S().img_pending_, {});
+    const auto & cur_imgs = images.spans;
+    auto * image_split = cur_imgs.empty() ? nullptr : f_.cp->run.split.get();
     if (sharing()) park_swap(prompt, cur_imgs, count);
     static std::map<int, std::vector<int>> bank_keep;  // lent trunk banks: their resident experts before the prompt
     auto & checkpoint = *f_.cp; const auto & c = checkpoint.config;
@@ -407,14 +458,20 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
     }
     if (tqllm::debug_on("mem")) { std::fprintf(stderr, "LEDGER request of %zu prompt tokens\n", prompt.size()); ledger("request start"); }
-    if (live) S().model_->set_spec(false);
-    else if (P0) restore_snapshot(S(), P0);  // snap_ is already cleared
-    else if (reuse_model) S().model_->reset_for_request();
-    else S().model_ = std::make_unique<DecodeModel>(checkpoint, *f_.fixtures, *f_.cache, seq_rows);
-    S().model_->mtp_experts = f_.mtp_cache.get();
-    bind();
-    if (!images.empty()) attach_images(*S().model_, images, prompt);
-    else { S().model_->img_rows.clear(); S().model_->img_emb.clear(); S().model_->rope_mm.reset(); S().model_->rope_mm_positions = 0; }
+    std::exception_ptr model_error;
+    try {
+        if (live) S().model_->set_spec(false);
+        else if (P0) restore_snapshot(S(), P0);  // snap_ is already cleared
+        else if (reuse_model) S().model_->reset_for_request();
+        else S().model_ = std::make_unique<DecodeModel>(checkpoint, *f_.fixtures, *f_.cache, seq_rows);
+        S().model_->mtp_experts = f_.mtp_cache.get();
+        bind();
+        if (!cur_imgs.empty()) attach_images(*S().model_, images, prompt);
+        else { S().model_->img_rows.clear(); S().model_->img_emb.clear(); S().model_->rope_mm.reset(); S().model_->rope_mm_positions = 0; }
+    } catch (...) {
+        model_error = std::current_exception();
+    }
+    agree_image_setup(image_split, model_error);
     const DecodeModel::RopeScope rope_scope(S().model_.get());  // an image prompt's M-RoPE positions for the prefill below
     const std::vector<int> ids(prompt.begin(), prompt.end());
     if (P0) std::fprintf(stderr, "tqllm: prompt cache: %d of %zu prompt tokens reused\n", P0, prompt.size());
@@ -774,8 +831,16 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             S().d1_ = S().model_->mtp_batch(toks, res + size_t(q - b) * W);
         }
     };
-    S().model_->keep_embeddings = (host_res || T >= 256) && need_mtp && mtp_lm && chunk >= 256; S().model_->prompt_emb.clear();  // indexed by position
-    if (S().model_->keep_embeddings) S().model_->prompt_emb.alloc(size_t(P) * size_t(c.hidden));
+    S().model_->keep_embeddings = (host_res || T >= 256) && need_mtp && mtp_lm && chunk >= 256 &&
+                                  (!image_split || checkpoint.run.head_here());
+    S().model_->prompt_emb.clear();  // indexed by position
+    std::exception_ptr embedding_error;
+    try {
+        if (S().model_->keep_embeddings) S().model_->prompt_emb.alloc(size_t(P) * size_t(c.hidden));
+    } catch (...) {
+        embedding_error = std::current_exception();
+    }
+    agree_image_setup(image_split, embedding_error);
     const bool dfl = f_.drafter && f_.dfl_feat && slots_.size() == 1;
     // head_only (--split layer, one sequence): the first token, the MTP catch-up and the drafter's K/V on the last rank only
     auto & run = f_.cp->run; const bool head = run.head_here();
