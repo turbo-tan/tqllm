@@ -19,6 +19,8 @@ void fnt_expert_matvec(Trellis, const void * w, const __half * sc, const __half 
 // paired gate + up in one launch: stages and rotates x once in shared memory (bit-identical to two fnt_expert_matvec calls)
 void fnt_expert_matvec2(Trellis, const void * wa, const __half * sca, const void * wb, const __half * scb, const __half * x,
                         __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, int experts, const int * ids, int n, int topk, cudaStream_t);
+void fnt_expert_matvec2_swiglu(Trellis, const void * wa, const __half * sca, const void * wb, const __half * scb, const __half * x,
+                               __half * yh, int rows, int cols, int experts, const int * ids, int n, int topk, cudaStream_t);
 void fnt_matvec_f32(Trellis, const void * w, const __half * sc, const __half * x, float * y, int rows, int cols, int n, cudaStream_t);
 // dedup map (quant_kernels.cuh kDedupStride layout): per column the numbers of fnt_expert_matvec (bit-identical)
 void fnt_expert_dedup(Trellis, const void * w, const __half * sc, const __half * x, __nv_bfloat16 * y, int rows, int cols,
@@ -33,4 +35,12 @@ void fnt_expert_grouped_rot(Trellis, const void * w, const __half * sc, const __
                             const int * counts, const int * groups, int capacity, int experts, int topk, bool per_expert, cudaStream_t);
 // FP16 [rows][cols] in the plain basis
 void fnt_dequant_h(Trellis, const void * w, const __half * sc, __half * out, int rows, int cols, cudaStream_t);
+// Volta Tensor-Core MoE prefill pass (rotates nothing for weights, uses rotated xr + cublasGemmBatchedEx).
+bool fnt_volta_prefill_pass(void * cublas_handle,
+                            Trellis cg, const void * wg, const __half * scg,
+                            Trellis cu, const void * wu, const __half * scu,
+                            Trellis cd, const void * wd, const __half * scd,
+                            const __half * xr, __nv_bfloat16 * ed,
+                            int ff, int h, int topk,
+                            const int * counts_host, const int * groups_dev, int cap, int W, cudaStream_t s);
 }

@@ -1,3 +1,4 @@
+#include "device_caps.hpp"
 #include "weight_format.hpp"
 #include "gguf.hpp"
 #include "fnt.cuh"
@@ -46,6 +47,7 @@ struct Fnt final : WeightFormat {
     }
     bool has_expert_matvec() const override { return true; }
     bool has_expert_matvec2() const override { return true; }
+    bool has_expert_matvec2_swiglu() const override { return !tqllm::has_mma_m16n8(); }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * ids, int n, int topk,
                        bool per_expert, cudaStream_t st) const override {
         if (rows <= 0 || m.rows % rows) throw std::invalid_argument(name_ + ": invalid stacked experts");
@@ -55,6 +57,11 @@ struct Fnt final : WeightFormat {
                         int n, int topk, cudaStream_t st) const override {
         if (rows <= 0 || a.rows % rows || b.rows != a.rows || b.cols != a.cols) throw std::invalid_argument(name_ + ": invalid paired stacked experts");
         tqllm_cuda::fnt_expert_matvec2(code(), a.p, s(a), b.p, s(b), x, ya, yb, rows, a.cols, a.rows / rows, ids, n, topk, st);
+    }
+    void expert_matvec2_swiglu(const Mat & a, const Mat & b, const __half * x, __half * yh, int rows, const int * ids,
+                               int n, int topk, cudaStream_t st) const override {
+        if (rows <= 0 || a.rows % rows || b.rows != a.rows || b.cols != a.cols) throw std::invalid_argument(name_ + ": invalid paired swiglu experts");
+        tqllm_cuda::fnt_expert_matvec2_swiglu(code(), a.p, s(a), b.p, s(b), x, yh, rows, a.cols, a.rows / rows, ids, n, topk, st);
     }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * counts, const int * groups,
                      int capacity, int experts, int topk, bool per_expert, cudaStream_t st) const override {

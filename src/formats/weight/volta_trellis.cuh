@@ -125,6 +125,87 @@ __global__ void rot128_dedup_k(const __half * __restrict__ x, __half * __restric
 #endif
 }
 
+// Fast single-col pre-rotated routed gate+up matvec with fused BF16-rounded SwiGLU epilogue (bit-identical to mv1 + fn_swiglu_bf16_h).
+template <class C, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) ex_simt_mv1_swiglu_k(
+    const uint32_t * __restrict__ wa, const __half * __restrict__ sca,
+    const uint32_t * __restrict__ wb, const __half * __restrict__ scb,
+    const __half * __restrict__ xr, __half * __restrict__ yh,
+    int rows, int cols, int ldy, int experts, const int * __restrict__ ids, int topk) {
+#if TQLLM_VOLTA_BODY
+    const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int r = int(blockIdx.x) * WARPS + warp;
+    if (r >= rows) return;
+    const int g = int(blockIdx.y), e = __ldg(ids + g);
+    if (e < 0) return;
+    if (e >= experts) {
+        if (lane == 0) yh[int64_t(g) * ldy + r] = __float2half_rn(nanf(""));
+        return;
+    }
+    constexpr int NW = 2 * C::KB;
+    constexpr bool H2 = (C::NB >= 4 && C::KB >= 5);
+    const int ng = cols / C::G, nb128 = cols / 128;
+    const int wo = 2 * lane * C::KB, wi = wo >> 5, wsh = wo & 31, wj = wi + 1 == NW ? 0 : wi + 1;
+    const int64_t srow = int64_t(e) * rows + r;
+    const uint32_t * wra = wa + srow * nb128 * NW, * wrb = wb + srow * nb128 * NW;
+    const __half * sca_r = sca + srow * ng, * scb_r = scb + srow * ng;
+    const __half * xp = xr + int64_t(topk == 8 ? (g >> 3) : (g / topk)) * cols;
+    float acc_a = 0.f, acc_b = 0.f;
+    for (int gi = 0; gi < ng; ++gi) {
+        const float sa = __half2float(__ldg(sca_r + gi)), sb = __half2float(__ldg(scb_r + gi));
+        if constexpr (H2) {
+            __half2 h2a = __float2half2_rn(0.f), h2b = __float2half2_rn(0.f);
+#pragma unroll
+            for (int b = 0; b < C::NB; ++b) {
+                const int64_t boff = (int64_t(gi) * C::NB + b) * NW;
+                const __half2 * xh = reinterpret_cast<const __half2 *>(xp + (gi * C::NB + b) * 128 + 4 * lane);
+                const __half2 p0 = __ldg(xh), p1 = __ldg(xh + 1);
+                const uint32_t va = __funnelshift_r(__ldg(wra + boff + wi), __ldg(wra + boff + wj), wsh);
+                const uint32_t c0a = C::dec(va), c1a = C::dec(va >> C::KB);
+                h2a = __hfma2(*reinterpret_cast<const __half2 *>(&c0a), p0, h2a);
+                h2a = __hfma2(*reinterpret_cast<const __half2 *>(&c1a), p1, h2a);
+                const uint32_t vb = __funnelshift_r(__ldg(wrb + boff + wi), __ldg(wrb + boff + wj), wsh);
+                const uint32_t c0b = C::dec(vb), c1b = C::dec(vb >> C::KB);
+                h2b = __hfma2(*reinterpret_cast<const __half2 *>(&c0b), p0, h2b);
+                h2b = __hfma2(*reinterpret_cast<const __half2 *>(&c1b), p1, h2b);
+            }
+            const float2 ta = __half22float2(h2a), tb = __half22float2(h2b);
+            acc_a = fmaf(sa, ta.x + ta.y, acc_a);
+            acc_b = fmaf(sb, tb.x + tb.y, acc_b);
+        } else {
+            float gda = 0.f, gdb = 0.f;
+#pragma unroll
+            for (int b = 0; b < C::NB; ++b) {
+                const int64_t boff = (int64_t(gi) * C::NB + b) * NW;
+                const __half2 * xh = reinterpret_cast<const __half2 *>(xp + (gi * C::NB + b) * 128 + 4 * lane);
+                const float2 p0 = __half22float2(__ldg(xh)), p1 = __half22float2(__ldg(xh + 1));
+                const uint32_t va = __funnelshift_r(__ldg(wra + boff + wi), __ldg(wra + boff + wj), wsh);
+                const uint32_t c0a = C::dec(va), c1a = C::dec(va >> C::KB);
+                const float2 f0a = __half22float2(*reinterpret_cast<const __half2 *>(&c0a));
+                const float2 f1a = __half22float2(*reinterpret_cast<const __half2 *>(&c1a));
+                gda = fmaf(f0a.x, p0.x, fmaf(f0a.y, p0.y, fmaf(f1a.x, p1.x, fmaf(f1a.y, p1.y, gda))));
+                const uint32_t vb = __funnelshift_r(__ldg(wrb + boff + wi), __ldg(wrb + boff + wj), wsh);
+                const uint32_t c0b = C::dec(vb), c1b = C::dec(vb >> C::KB);
+                const float2 f0b = __half22float2(*reinterpret_cast<const __half2 *>(&c0b));
+                const float2 f1b = __half22float2(*reinterpret_cast<const __half2 *>(&c1b));
+                gdb = fmaf(f0b.x, p0.x, fmaf(f0b.y, p0.y, fmaf(f1b.x, p1.x, fmaf(f1b.y, p1.y, gdb))));
+            }
+            acc_a = fmaf(sa, gda, acc_a);
+            acc_b = fmaf(sb, gdb, acc_b);
+        }
+    }
+    for (int d = 16; d; d >>= 1) {
+        acc_a += __shfl_xor_sync(0xffffffffu, acc_a, d);
+        acc_b += __shfl_xor_sync(0xffffffffu, acc_b, d);
+    }
+    if (lane == 0) {
+        const float ga = __bfloat162float(__float2bfloat16_rn(acc_a));
+        const float ub = __bfloat162float(__float2bfloat16_rn(acc_b));
+        yh[int64_t(g) * ldy + r] = __float2half_rn((ga / (1.f + expf(-ga))) * ub);
+    }
+#endif
+}
+
 // Fast single-col pre-rotated routed matvec (zero shared mem, zero barrier, optional __hfma2).
 template <class C, class OUT, bool HAS_B, int WARPS>
 __global__ void __launch_bounds__(WARPS * 32) ex_simt_mv1_k(
@@ -830,6 +911,22 @@ void launch_mv(const void * wa, const __half * sca, const void * wb, const __hal
     }
     dispatch_mv_impl<C, MODE, OUT, MIX, false>(grid, smem, s, wa, sca, wb, scb, x, ya, yb, rows, cols, experts, ids, n, topk, per_expert, dmap, ngroups, nc1, has_b);
 }
+
+template <class C, bool MIX>
+void launch_mv2_swiglu(const void * wa, const __half * sca, const void * wb, const __half * scb, const __half * x,
+                       __half * yh, int rows, int cols, int experts, const int * ids, int n, int topk, cudaStream_t s) {
+    const size_t xr_bytes = size_t(n) * size_t(cols) * sizeof(__half);
+    bool temp_alloc = false;
+    __half * xr = get_xr_scratch(xr_bytes, s, temp_alloc);
+    const int blocks = MIX ? cols / 640 : cols / 128;
+    rot128_matvec_k<MIX><<<dim3(unsigned((blocks + 7) / 8), unsigned(n)), 256, 0, s>>>(x, xr, cols);
+    const dim3 g1(unsigned((rows + 3) / 4), unsigned(n * topk));
+    ex_simt_mv1_swiglu_k<C, 4><<<g1, 128, 0, s>>>(
+        static_cast<const uint32_t *>(wa), sca, static_cast<const uint32_t *>(wb), scb,
+        xr, yh, rows, cols, rows, experts, ids, topk);
+    if (temp_alloc) cudaFreeAsync(xr, s);
+}
+
 
 template <class C, bool MIX, bool PRE_ROT = false>
 void launch_gemm(const void * w, const __half * sc, const __half * x, __nv_bfloat16 * y, int rows, int cols,

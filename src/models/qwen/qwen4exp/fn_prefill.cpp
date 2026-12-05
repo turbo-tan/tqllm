@@ -2,6 +2,7 @@
 #include "debug.hpp"
 #include "fn_model.hpp"
 #include "fn_ablate.hpp"
+#include "fnt.cuh"
 #include "decode_rules.hpp"
 #include "host_expert_tier.hpp"
 
@@ -303,15 +304,17 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     auto mmq_ds4 = [](int fmt) { return fmt == 1 || fmt == 6 || fmt == 11; };
     const bool gu_ds4 = mmq_ds4(cache.bank_mat(layer, 0).fmt->u4h_id());
     // the q8_1 tiles of the gate/up input and the tile lists live in the prefill arena: the dense part handed it back
+    const bool need_mmq = mmq_on(cache.bank_mat(layer, 0)) || mmq_on(cache.bank_mat(layer, 1)) || mmq_on(cache.bank_mat(layer, 2));
     ArenaMark mmq_scratch; std::unique_ptr<Device<uint8_t>> pf_mq; std::unique_ptr<Device<int2>> pf_tiles;
-    {
+    if (need_mmq) {
         size_t nt = 1; for (const auto & ps : passes) nt = std::max(nt, size_t(tqllm_cuda::mmq_max_tiles(ps.cap, ps.W)));
         pf_mq = std::make_unique<Device<uint8_t>>(tqllm_cuda::mmq_act_bytes(n, h)); pf_tiles = std::make_unique<Device<int2>>(nt);
-        tqllm_cuda::mmq_quantize_act(pf_xr->p, n, h, pf_mq->p, nullptr, gu_ds4);
+        tqllm_cuda::mmq_quantize_act(pf_xr->p, n, h, pf_mq ? pf_mq->p : nullptr, nullptr, gu_ds4);
     }
     static int mmq_checks = tqllm::debug_cstr("pf_mmq_check") ? std::atoi(tqllm::debug_cstr("pf_mmq_check")) : 0;
     auto gemm_mmq = [&](const Mat & mm, const void * yq, int ny, int div, __nv_bfloat16 * y, int rows, const Pass & ps,
                         const __nv_bfloat16 * gate = nullptr, __half * act = nullptr, int fmt_override = -1) {
+        if (!need_mmq) return false;
         const int id = fmt_override >= 0 ? fmt_override : mm.fmt->u4h_id();
         if (!tqllm_cuda::mmq_supports(id, mm.cols)) return false;
         if (div > 1 && mmq_ds4(id) != gu_ds4) return false;
@@ -349,12 +352,23 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         gemm(mm, x, y, rows, ps, per_expert);
     };
     auto run_pass = [&](const Mat (&m)[3], const Pass & ps) {
+        if (!pf_int8 && rot_x && gguf_is_fnt(m[0].type) && gguf_is_fnt(m[1].type) && gguf_is_fnt(m[2].type)) {
+            auto tr = [](uint32_t t) -> tqllm_cuda::Trellis {
+                return {gguf_fnt_kb(t), gguf_fnt_group(t), gguf_fnt_mix(t)};
+            };
+            if (tqllm_cuda::fnt_volta_prefill_pass(cp.blas(),
+                    tr(m[0].type), m[0].p, static_cast<const __half *>(m[0].aux),
+                    tr(m[1].type), m[1].p, static_cast<const __half *>(m[1].aux),
+                    tr(m[2].type), m[2].p, static_cast<const __half *>(m[2].aux),
+                    pf_xr->p, pf_ed->p, ff, h, K,
+                    st.idx_host + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W, nullptr)) return;
+        }
         // int8 per projection where the format has the kernel; the fp16 kernel otherwise (same inputs, same outputs)
         const int8_t * xq = pf_int8 ? pf_xq->p : nullptr; const float * xs = pf_int8 ? pf_xs->p : nullptr; const int16_t * xsum = pf_int8 ? pf_xsum->p : nullptr;
-        if (!gemm_mmq(m[0], pf_mq->p, n, K, pf_eg->p, ff, ps, nullptr, nullptr, -1) && !gemm_i8(m[0], xq, xs, xsum, pf_eg->p, ff, ps, false))
+        if (!gemm_mmq(m[0], pf_mq ? pf_mq->p : nullptr, n, K, pf_eg->p, ff, ps, nullptr, nullptr, -1) && !gemm_i8(m[0], xq, xs, xsum, pf_eg->p, ff, ps, false))
             gemm_rot(m[0], pf_xr->p, pf_eg->p, ff, ps, false);
         // up on MMQ: the swiglu runs in its epilogue (pf_ax written directly, pf_eu untouched); the other paths keep the pass
-        if (!gemm_mmq(m[1], pf_mq->p, n, K, pf_eu->p, ff, ps, pf_eg->p, pf_ax->p, -1)) {
+        if (!gemm_mmq(m[1], pf_mq ? pf_mq->p : nullptr, n, K, pf_eu->p, ff, ps, pf_eg->p, pf_ax->p, -1)) {
             if (!gemm_i8(m[1], xq, xs, xsum, pf_eu->p, ff, ps, false)) gemm_rot(m[1], pf_xr->p, pf_eu->p, ff, ps, false);
             tqllm_cuda::fn_swiglu_bf16_h_groups(pf_eg->p, pf_eu->p, pf_ax->p, pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.W, ps.cap, ff, nullptr);
         }
@@ -418,7 +432,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     if (pf_hold_next) {}  // step_outer: the next chunk of this layer reads the same staged experts
     else if (next >= 0 && stage_k > 0 && st.copy && stage_early(next) && (!cache.bank_ready(next) || cache.slots(next) < E || (size_t(next) < pf_borrowed.size() && pf_borrowed[size_t(next)])))
         stage_begin(st, cache, next);
-    else st.layer = -1;
+    else { st.layer = -1; st.cache = nullptr; st.plan.clear(); st.issued = 0; }
     // combine and the hyper-connection update per sub-chunk (rows of `wide` replaced)
     // --ablate: the FFN output loses coef[t] * dir in the combine (fn_ablate.hpp; coef from the same FFN rows)
     const auto & ab = tqllm::flashnext::ablation();

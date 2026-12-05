@@ -20,6 +20,10 @@ void kq_gemv(int fmt, const uint8_t * w, const void * aux, const __half * x, flo
              cudaStream_t s, int ldy = 0, const uint32_t * rid = nullptr);
 void kq_gemv(int fmt, const uint8_t * w, const void * aux, const __half * x, __nv_bfloat16 * y, int rows, int k, int ncols,
              cudaStream_t s, int ldy = 0, const uint32_t * rid = nullptr);
+bool kq_k6_swiglu(const uint8_t * wa, const void * axa, const uint8_t * wb, const void * axb, const __half * x,
+                  float * out, __half * out_h, int rows, int k, int ncols, cudaStream_t s);
+bool kq_k6_pair(const uint8_t * wa, const void * axa, const uint8_t * wb, const void * axb, const __half * x,
+                float * ya, float * yb, int rows_a, int rows_b, int k, int ncols, cudaStream_t s);
 // TQ4 (bits 4) / TQ3 (bits 3) in their device layouts (tq4.cpp / tq3.cpp); x in the Tq4Rot128 basis
 void tq_gemv(int bits, const uint8_t * w, const __half * sc, const __half * x, float * y, int rows, int k, int ncols,
              cudaStream_t s, int ldy = 0);

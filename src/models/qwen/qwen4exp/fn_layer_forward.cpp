@@ -224,8 +224,10 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             {
                 const Checkpoint::SharedInput shared_in(cp, mixed.p, size_t(n) * h, const_cast<__half *>(attn_h));
                 cp.project(pf + "attn_q.weight", mixed.p, qgB.p, h, heads * ad * 2, n);
-                cp.project(pf + "attn_k.weight", mixed.p, kB.p, h, kvh * ad, n);
-                cp.project(pf + "attn_v.weight", mixed.p, vB.p, h, kvh * ad, n);
+                if (!cp.project_k6h_pair(pf + "attn_k.weight", pf + "attn_v.weight", mixed.p, kB.p, vB.p, h, kvh * ad, kvh * ad, n)) {
+                    cp.project(pf + "attn_k.weight", mixed.p, kB.p, h, kvh * ad, n);
+                    cp.project(pf + "attn_v.weight", mixed.p, vB.p, h, kvh * ad, n);
+                }
             }
             std::vector<AttnSeg> as;
             for (const auto & sg : *segs) as.push_back({trunk ? &sg.m->att[layer] : &sg.m->mtp_att, sg.off, sg.n});
@@ -245,8 +247,10 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             Device<float> qkvB(size_t(n) * channels), zB(size_t(n) * vh * sd), aB(size_t(n) * vh), bB(aB.count), roB(zB.count), gB(zB.count);
             {
                 const Checkpoint::SharedInput shared_in(cp, mixed.p, size_t(n) * h, const_cast<__half *>(attn_h));
-                cp.project(pf + "attn_qkv.weight", mixed.p, qkvB.p, h, channels, n);
-                cp.project(pf + "attn_gate.weight", mixed.p, zB.p, h, vh * sd, n);
+                if (!cp.project_k6h_pair(pf + "attn_qkv.weight", pf + "attn_gate.weight", mixed.p, qkvB.p, zB.p, h, channels, vh * sd, n)) {
+                    cp.project(pf + "attn_qkv.weight", mixed.p, qkvB.p, h, channels, n);
+                    cp.project(pf + "attn_gate.weight", mixed.p, zB.p, h, vh * sd, n);
+                }
                 project_alpha_beta(cp, pf, mixed.p, aB.p, bB.p, h, vh, n);
             }
             // decode blocks (each under the chunked kernel's 64 rows): the recurrence of every sequence in one launch
@@ -315,6 +319,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         const bool sh = decode_half_input(cp, prefix + "ffn_down_shexp.weight", n, nullptr);
         Device<__half> saH(sh ? sa.count : 1);
         if (!cp.project_i8h_swiglu(prefix + "ffn_gate_shexp.weight", prefix + "ffn_up_shexp.weight",
+                                   mixed.p, sa.p, sh ? saH.p : nullptr, h, c.shared_ff, n) &&
+            !cp.project_k6h_swiglu(prefix + "ffn_gate_shexp.weight", prefix + "ffn_up_shexp.weight",
                                    mixed.p, sa.p, sh ? saH.p : nullptr, h, c.shared_ff, n)) {
             cp.project(prefix + "ffn_gate_shexp.weight", mixed.p, sg.p, h, c.shared_ff, n);
             cp.project(prefix + "ffn_up_shexp.weight", mixed.p, su.p, h, c.shared_ff, n);
@@ -568,12 +574,16 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         }
         Device<__nv_bfloat16> eg(size_t(A) * c.expert_ff), eu(eg.count), ed(size_t(A) * h);
         Device<__half> ax(eg.count);
-        if (dedup_gu && mg.fmt == mu.fmt) mg.fmt->expert_matvec_dedup2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, gu, A, nullptr);
-        else if (dedup_gu) { mg.fmt->expert_matvec_dedup(mg, xr.p, eg.p, c.expert_ff, gu, A, nullptr); mu.fmt->expert_matvec_dedup(mu, xr.p, eu.p, c.expert_ff, gu, A, nullptr); }
-        // one row: gate and up in one launch (grid z = 2: the same blocks and per-row math as two launches, test-moe-device pair_test)
-        else if (mg.fmt == mu.fmt && mg.fmt->has_expert_matvec2()) mg.fmt->expert_matvec2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, slots_p, n, c.topk, nullptr);
-        else { mg.fmt->expert_matvec(mg, xr.p, eg.p, c.expert_ff, slots_p, n, c.topk, false, nullptr); mu.fmt->expert_matvec(mu, xr.p, eu.p, c.expert_ff, slots_p, n, c.topk, false, nullptr); }
-        tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(eg.count), nullptr);
+        if (!dedup_gu && n == 1 && mg.fmt == mu.fmt && mg.fmt->has_expert_matvec2_swiglu()) {
+            mg.fmt->expert_matvec2_swiglu(mg, mu, xr.p, ax.p, c.expert_ff, slots_p, n, c.topk, nullptr);
+        } else {
+            if (dedup_gu && mg.fmt == mu.fmt) mg.fmt->expert_matvec_dedup2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, gu, A, nullptr);
+            else if (dedup_gu) { mg.fmt->expert_matvec_dedup(mg, xr.p, eg.p, c.expert_ff, gu, A, nullptr); mu.fmt->expert_matvec_dedup(mu, xr.p, eu.p, c.expert_ff, gu, A, nullptr); }
+            // one row: gate and up in one launch (grid z = 2: the same blocks and per-row math as two launches, test-moe-device pair_test)
+            else if (mg.fmt == mu.fmt && mg.fmt->has_expert_matvec2()) mg.fmt->expert_matvec2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, slots_p, n, c.topk, nullptr);
+            else { mg.fmt->expert_matvec(mg, xr.p, eg.p, c.expert_ff, slots_p, n, c.topk, false, nullptr); mu.fmt->expert_matvec(mu, xr.p, eu.p, c.expert_ff, slots_p, n, c.topk, false, nullptr); }
+            tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(eg.count), nullptr);
+        }
         if (dedup_dn) md.fmt->expert_matvec_dedup(md, ax.p, ed.p, h, dn, A, nullptr);
         else md.fmt->expert_matvec(md, ax.p, ed.p, h, slots_p, n, c.topk, true, nullptr);
         if (branch) branch->join();

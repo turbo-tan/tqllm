@@ -1234,9 +1234,10 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
         float * qk = work, * gates = work + size_t(n) * 2 * kh * dim;
         fn_gdn_prep_gates_k<<<dim3(n, kh), 32, 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, eps);
         // the key-head kernel (fn_gdn_kh_k) for prefills of 64+ tokens at the Flash-Next shape (dim 128,
-        // 3 value heads per key head): one launch walks the sub-chunk with the state in registers
-        if (g_gdn_kh > 0 && n >= 64 && dim == 128 && vh == 3 * kh) {
-            fn_gdn_kh_k<3><<<unsigned(kh * (128 / gdnkh::CB)), dim3(gdnkh::CB, gdnkh::RG), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, n);
+        // 2 or 3 value heads per key head: one launch walks the sub-chunk with the state in registers
+        if (g_gdn_kh > 0 && n >= 64 && dim == 128 && (vh == 2 * kh || vh == 3 * kh)) {
+            if (vh == 2 * kh) fn_gdn_kh_k<2><<<unsigned(kh * (128 / gdnkh::CB)), dim3(gdnkh::CB, gdnkh::RG), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, n);
+            else fn_gdn_kh_k<3><<<unsigned(kh * (128 / gdnkh::CB)), dim3(gdnkh::CB, gdnkh::RG), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, n);
             return;
         }
         // from 64 tokens (tests may set another value; 0 = off) prefills use the chunked kernel (C 32, 32 value columns)
@@ -1281,7 +1282,8 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
         // value columns per warp (same per-column order: bit-identical): 8 on discrete cards; unified-memory GPUs (GB10)
         // stall on load latency with 192 blocks, so 2 (<= 4 tokens) / 4: GB10 4 tokens 79.5 -> 61.7 us, 8 tokens 117.8 -> 90.7
         static const bool unified = [] { int dev = 0, on = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&on, cudaDevAttrIntegrated, dev) == cudaSuccess && on; }();
-        const int vpw = g_gdn_vpw ? g_gdn_vpw : !unified ? 8 : n <= 4 ? 2 : 4;
+        static const bool sm70 = [] { int dev = 0, ma = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma == 7; }();
+        const int vpw = g_gdn_vpw ? g_gdn_vpw : (!unified && sm70) ? 2 : !unified ? 8 : n <= 4 ? 2 : 4;
         auto go = [&](auto pc) {  // P = dim / 32 at compile time for dim 128 (as fn_gdn_multi)
             constexpr int P = decltype(pc)::value;
             if (vpw == 2) fn_gdn_main_k<2, P><<<dim3(vh, dim / 8), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n);
@@ -1318,7 +1320,8 @@ void fn_gdn_multi(const float * qkv, const float * alpha, const float * beta, co
     // the row-wise prep and gates once for all rows (per row the same math as per sequence)
     fn_gdn_prep_gates_k<<<dim3(rows, kh), 32, 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, eps);
     static const bool unified = [] { int dev = 0, on = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&on, cudaDevAttrIntegrated, dev) == cudaSuccess && on; }();
-    const int vpw = g_gdn_vpw ? g_gdn_vpw : !unified ? 8 : nmax <= 4 ? 2 : 4;
+    static const bool sm70 = [] { int dev = 0, ma = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma == 7; }();
+    const int vpw = g_gdn_vpw ? g_gdn_vpw : (!unified && sm70) ? 2 : !unified ? 8 : nmax <= 4 ? 2 : 4;
     const unsigned z = unsigned(seqs.count);
     auto go = [&](auto pc) {  // P = dim / 32 at compile time for Flash-Next's dim 128 (same ops, fewer guarded steps)
         constexpr int P = decltype(pc)::value;
