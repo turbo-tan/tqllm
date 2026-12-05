@@ -19,6 +19,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   tokens alternating: follow-ups 0.07-0.38 s prefill instead of 9.1-12.8 s, text identical to each conversation run alone.
 
 ### Fixed
+- Qwen4-35B-A3B `UD-Q8_K_XL` on CUDA: convert the draft layer's BF16 routed experts to Q8_0 in memory so the
+  grouped expert kernels can run them. The GGUF and target weights are unchanged.
 - `--split layer`: image input no longer refused. `set_prompt_images` threw on the lockstep engine because an
   image's embedding rows are rank 0 device memory; the later ranks never needed those rows (only the rank owning the
   embedding layer scatters them, under `lr_.first()`), but they did need the grid, for the M-RoPE table and the RoPE

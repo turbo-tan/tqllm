@@ -624,6 +624,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // all experts resident (GB10): the MTP block's experts too, so its prefill catch-up can run whole chunks
     const int mtp_slots = std::getenv("TQFN_MTP_SLOTS") ? std::atoi(std::getenv("TQFN_MTP_SLOTS")) : run.small_card ? 64 : (f.slots >= c.experts ? c.experts : 256);
     if (checkpoint.has_mtp) {
+        if (const int q = checkpoint.requant_mtp_experts_q8())
+            std::fprintf(stderr, "tqllm: MTP BF16 experts -> Q8_0 (%d tensors)\n", q);
         f.mtp_cache = std::make_unique<MixedExpertCache>(c.layers + 1, c.experts, c.hidden, c.expert_ff, mtp_slots, size_t(mtp_slots) * (6u << 20) + (64u << 20),
                         [&checkpoint](int layer, int expert) { return checkpoint.expert_payload(layer, expert); }, nullptr);
         const auto first = repack_expert(checkpoint, c.layers, 0, run.tile_experts); for (const auto & p : first) f.mtp_block += p.size();

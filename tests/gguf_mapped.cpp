@@ -127,6 +127,28 @@ static void gsq_dialect_test() {
     require(rejected, "truncated GSQ payload accepted");
     std::puts("explicit GSQ dialect, type42 fail closed, Q2_0 code/scale/slice/truncation: PASS");
 }
+static void replaced_expert_test() {
+    std::vector<char> header = {'G', 'G', 'U', 'F'};
+    put<uint32_t>(header, 3); put<uint64_t>(header, 1); put<uint64_t>(header, 0);
+    text(header, "experts"); put<uint32_t>(header, 3);
+    for (uint64_t d : {32u, 1u, 2u}) put<uint64_t>(header, d);
+    put<uint32_t>(header, GGML_BF16); put<uint64_t>(header, 32);
+    header.resize((header.size() + 31) / 32 * 32 + 32 + 128);
+    const auto path = std::filesystem::temp_directory_path() / ("tqllm-replaced-experts-" + std::to_string(getpid()) + ".gguf");
+    struct Cleanup { std::filesystem::path p; ~Cleanup() { std::filesystem::remove(p); } } cleanup{path};
+    { std::ofstream out(path, std::ios::binary); out.write(header.data(), header.size()); }
+
+    MappedGguf mapped(path.string());
+    std::vector<char> q8(68, 0);
+    q8[2] = 17;
+    q8[36] = -23;
+    mapped.replace_tensor("experts", GGML_Q8_0, q8);
+    for (size_t expert = 0; expert < 2; ++expert) {
+        const auto view = mapped.expert_owned("experts", expert).first;
+        require(view.size == 34 && std::memcmp(view.data, q8.data() + expert * 34, view.size) == 0,
+                "replaced expert slice differs from the in-memory weights");
+    }
+}
 static void large_row_hint_test() {
     // Sparse 1 GiB table: exercise the actual hint path without materializing the table in RAM.
     const uint64_t nrows = uint64_t(1) << 26;
@@ -210,7 +232,7 @@ static void checkpoint_probe(int argc, char ** argv) {
 }
 int main(int argc, char ** argv) {
     try {
-        if (argc > 1) checkpoint_probe(argc, argv); else { unit_test(); gsq_dialect_test(); large_row_hint_test(); }
+        if (argc > 1) checkpoint_probe(argc, argv); else { unit_test(); gsq_dialect_test(); replaced_expert_test(); large_row_hint_test(); }
         return 0;
     } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
 }
