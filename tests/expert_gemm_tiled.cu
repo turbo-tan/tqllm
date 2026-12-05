@@ -99,7 +99,7 @@ static void run(uint32_t type, int rows, int cols, bool per_expert) {
         const int fid = m.fmt->gemm_f32_id(), ny = per_expert ? A : n;
         Device<uint8_t> yq(tqllm_cuda::mmq_act_bytes(ny, cols)); Device<int2> tiles(tqllm_cuda::mmq_max_tiles(cap, experts));
         Device<__nv_bfloat16> ym(size_t(A) * rows);
-        tqllm_cuda::mmq_quantize_act(dx.p, ny, cols, yq.p, nullptr, fid == 11);
+        tqllm_cuda::mmq_quantize_act(dx.p, ny, cols, yq.p, nullptr, fid == 1 || fid == 6 || fid == 11);
         require(tqllm_cuda::mmq_expert_gemm(fid, static_cast<const uint8_t *>(m.p), m.aux, false, rows, cols, dcnt.p, cnt.data(), dgrp.p, cap,
                                             experts, per_expert ? 1 : topk, yq.p, ny, ym.p, tiles.p, tqllm_cuda::mmq_max_tiles(cap, experts), nullptr, nullptr, nullptr),
                 std::string(m.fmt->name()) + ": MMQ refused");

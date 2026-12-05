@@ -637,11 +637,79 @@ int main() {
         setenv("TQFN_CPU_MISS", "0", 1); check(cpu_miss_env() == 0, "TQFN_CPU_MISS=0: 0 (pool off)");
         unsetenv("TQFN_CPU_MISS");
     }
-    {   // the built-in Flash-Next routing profile (manifests without layer_slots, e.g. Unsloth files)
+    {   // the built-in Flash-Next routing profiles (manifests without layer_slots, e.g. Unsloth / Qwen4-35B-A3B files)
         const std::string prof = flashnext_layer_profile(48, 512);
         int n = prof.empty() ? 0 : 1; for (char ch : prof) n += ch == ',';
-        check(n == 48, "Flash-Next profile: one entry per layer");
-        check(std::string(flashnext_layer_profile(40, 512)).empty() && std::string(flashnext_layer_profile(48, 256)).empty(), "only for 48 layers x 512 experts");
+        check(n == 48, "Flash-Next 48x512 profile: one entry per layer");
+        const std::string prof40 = flashnext_layer_profile(40, 256);
+        std::vector<int> caps40;
+        for (size_t at = 0; at < prof40.size();) {
+            const size_t e = std::min(prof40.find(',', at), prof40.size());
+            caps40.push_back(std::stoi(prof40.substr(at, e - at)));
+            at = e + 1;
+        }
+        check(caps40.size() == 40, "Qwen4-35B-A3B 40x256 profile: one entry per layer");
+        bool valid40 = caps40.size() == 40;
+        for (int c : caps40) valid40 = valid40 && c >= 1 && c <= 256;
+        check(valid40 && caps40[0] > caps40[19] && caps40[14] > caps40[24] && caps40[39] > caps40[19],
+              "Qwen4-35B-A3B 40x256 profile: valid range and high-entropy layers (0, 14, 39) above low-entropy (19, 24)");
+        for (const int s : {96, 128, 148, 160, 192}) {
+            const auto sc = scale_layer_slots(caps40, s, 256);
+            long sum = 0; int lo = 1 << 30, hi = 0;
+            for (int c : sc) { sum += c; lo = std::min(lo, c); hi = std::max(hi, c); }
+            check(std::abs(sum - long(s) * 40) <= 40 && lo >= verify_slot_min(5, 8) && hi <= 256 && sc[0] > sc[19],
+                  "40x256 profile scaled to " + std::to_string(s) + ": budget kept, above top-8 verify floor, shape kept");
+        }
+        const auto all40 = scale_layer_slots(caps40, 256, 256);
+        check(*std::min_element(all40.begin(), all40.end()) == 256, "40x256 profile at slots=256: every layer keeps all 256");
+        for (int r = 0; r < 2; ++r) {
+            std::vector<bool> owned(40, false);
+            for (size_t l = size_t(r) * 20; l < size_t(r + 1) * 20; ++l) owned[l] = true;
+            const auto mine = scale_owned_layer_slots(caps40, owned, 192, 256);
+            long got = 0; for (size_t l = size_t(r) * 20; l < size_t(r + 1) * 20; ++l) got += mine[l];
+            check(std::abs(got - 192L * 20) <= 20, "40x256 split rank keeps its own 20 x 192 slot budget");
+        }
+        check(std::string(flashnext_layer_profile(40, 512)).empty() && std::string(flashnext_layer_profile(48, 256)).empty(),
+              "other shapes return empty profile");
+    }
+    {   // small-VRAM detection decoupled from slots_auto, small-card kv_host_keep default, and CpuMissPool format check
+        const size_t MiB = size_t(1) << 20, GiB = size_t(1) << 30;
+        check(is_small_card(13 * GiB, 16311 * MiB, true, true, 128, 256), "16 GB card slots=auto: small card");
+        check(is_small_card(13 * GiB, 16311 * MiB, true, false, 148, 256), "16 GB card manual slots=148: small card (decoupled from slots_auto)");
+        check(!is_small_card(13 * GiB, 16311 * MiB, true, false, 256, 256), "16 GB card all experts pinned resident: not small card");
+        check(!is_small_card(13 * GiB, 16311 * MiB, false, true, 128, 256), "unified / hot-cold ineligible: not small card");
+        check(!is_small_card(21 * GiB, 24576 * MiB, true, true, 128, 512) && !is_small_card(21 * GiB, 24576 * MiB, true, false, 160, 512),
+              "24 GB card with 21 GiB free: not small card");
+        check(is_small_card(14 * GiB, 24576 * MiB, true, false, 148, 512), "24 GB card with <16 GiB free: small card");
+        check(default_kv_host_keep(false) == 32768 && default_kv_host_keep(true) == 16384,
+              "kv_host_keep default: 16384 on small cards, 32768 otherwise");
+        check(default_kv_host_keep(true, "32768") == 32768 && default_kv_host_keep(false, "8192") == 8192 && default_kv_host_keep(true, "0") == 0,
+              "explicit TQFN_KV_HOST_KEEP env overrides default");
+        check(cpu_miss_supports_type(21) && cpu_miss_supports_type(18) && cpu_miss_supports_type(20) && cpu_miss_supports_type(302) && cpu_miss_supports_type(306),
+              "CpuMissPool supports standard GGUF quant types and GGML_TQT (306)");
+        check(cpu_miss_auto_type(21) && cpu_miss_auto_type(18) && !cpu_miss_auto_type(306) && !cpu_miss_auto_type(335),
+              "GGML_TQT (306) is opt-in (auto-enable only for non-trellis formats)");
+        check(!cpu_miss_supports_type(307) && !cpu_miss_supports_type(308) && !cpu_miss_supports_type(330) && !cpu_miss_supports_type(334) && !cpu_miss_supports_type(341) && !cpu_miss_supports_type(-1),
+              "CpuMissPool excludes TQT2/TQT3/FNT trellis types");
+        check(cpu_miss_threads(8, false, 32, false, true, false, false, false) == 0,
+              "unsupported trunk format: CPU miss pool stays off even with TQFN_CPU_MISS=8");
+        check(cpu_miss_threads(-1, false, 32, false, true, false, false, true, false) == 0,
+              "TQT (trunk_cpu_auto=false) with TQFN_CPU_MISS unset: pool stays off by default");
+        check(cpu_miss_threads(7, false, 32, false, true, false, false, true, false) == 7,
+              "TQT (trunk_cpu_auto=false) with explicit TQFN_CPU_MISS=7: pool runs with 7 threads");
+        check(!cpu_pool_reads_packed(8, false, 32, false, false, false, false),
+              "unsupported trunk format: no packed view for CPU pool");
+        check(!cpu_pool_reads_packed(-1, false, 32, false, false, false, true, false),
+              "TQT with TQFN_CPU_MISS unset: no packed view for CPU pool");
+        const DraftPlan unsup = sequence_drafts(3, false, 8, 32, false, true, false, false);
+        check(unsup.drafts == 5 && unsup.adaptive,
+              "unsupported trunk format with TQFN_CPU_MISS=8: keeps adaptive 5 drafts (no unwarranted throttle to 3)");
+        const DraftPlan tqt_auto = sequence_drafts(3, false, -1, 32, false, true, false, true, false);
+        check(tqt_auto.drafts == 5 && tqt_auto.adaptive,
+              "TQT with TQFN_CPU_MISS unset: keeps adaptive 5 drafts");
+        const DraftPlan sup = sequence_drafts(3, false, 8, 32, false, true, false, true, false);
+        check(sup.drafts == 3 && !sup.adaptive,
+              "TQT on small card with explicit TQFN_CPU_MISS=8: keeps 3-draft 4-row pool cap");
     }
     {   // drafter pick: DFlash2 warm-up, MTP warm-up, then the faster one, with a probe of the other every kPickEvery steps
         DrafterPick p; std::vector<int> used;

@@ -169,6 +169,8 @@ struct FnConfig {
     // banks sized up to a 512 MB keep (fn_engine_load); TQFN_* variables still override each part
     bool small_card = false;
     bool parallel = false;  // --np > 1: several requests share the card (a small card then runs no CPU expert pool)
+    bool trunk_cpu_fmt = true;   // owned trunk layers have expert formats supported by CpuMissPool
+    bool trunk_cpu_auto = true;  // owned trunk layers auto-enable CpuMissPool when TQFN_CPU_MISS is unset
     // expert slots hold lane-contiguous tiles: only with a packed experts file (cold GGUF uploads stay untiled); --pack-experts
     // writes tiled blocks unless TQFN_TILED=0
     bool tile_experts = false;
