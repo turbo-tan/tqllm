@@ -54,6 +54,17 @@ public:
 class Checkpoint {
     std::vector<std::unique_ptr<MappedGguf>> files_;
     std::map<std::string, size_t> owners_;
+    static constexpr std::array<const char *, 3> expert_suffixes{
+        "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+    void validate_expert_shape(const std::string & name, const GgufTensor & tensor, int projection) const {
+        const uint64_t cols = projection == 2 ? config.expert_ff : config.hidden;
+        const uint64_t rows = projection == 2 ? config.hidden : config.expert_ff;
+        const auto & shape = tensor.ne;
+        if (shape.size() == 3 && shape[0] == cols && shape[1] == rows && shape[2] == uint64_t(config.experts)) return;
+        throw std::runtime_error("expert shape differs for " + name + ": expected [" + std::to_string(cols) +
+                                 "," + std::to_string(rows) + "," + std::to_string(config.experts) +
+                                 "], got " + gguf_shape_string(tensor));
+    }
 public:
     // after the experts are in pinned memory: drop the trunk expert pages, keep every tensor read per token cached
     // the same, for one layer's trunk experts (build_packed drops each layer once it is copied)
@@ -254,9 +265,27 @@ public:
         }
         mtp_files_.clear();
     }
+    // A BF16 tensor rewritten to Q8_0 in memory (llama.cpp's Q8_0 rounding of the same values), for a path that only
+    // takes quantised weights.
+    static bool requant_bf16_tensor_q8(MappedGguf & f, const std::string & name) {
+        const auto & t = f.file().tensors.at(name);
+        if (t.type != GGML_BF16 || t.ne.empty() || t.ne[0] % 32) return false;
+        const auto raw = f.tensor(name); const size_t n = raw.size / 2;
+        std::vector<char> q(n / 32 * 34);
+        const auto * w = reinterpret_cast<const uint16_t *>(raw.data);
+        for (size_t b = 0; b < n / 32; ++b) {
+            float v[32], amax = 0.f;
+            for (int i = 0; i < 32; ++i) { const uint32_t u = uint32_t(w[b * 32 + i]) << 16; std::memcpy(&v[i], &u, 4); amax = std::max(amax, std::fabs(v[i])); }
+            const float d = amax / 127.f, id = d ? 1.f / d : 0.f;
+            const __half dh = __float2half_rn(d);
+            char * o = q.data() + b * 34; std::memcpy(o, &dh, 2);
+            for (int i = 0; i < 32; ++i) o[2 + i] = char(int8_t(std::lround(v[i] * id)));
+        }
+        f.replace_tensor(name, GGML_Q8_0, std::move(q));
+        return true;
+    }
     // --exact off: the BF16 hyper-connection mixers' down / up (1.26 of ~4.9 GB a decode step reads) requantised to Q8_0 in
-    // memory (llama.cpp's Q8_0 rounding of the same BF16 values); they then take the quantised
-    // mixer path. Returns the tensors replaced.
+    // memory; they then take the quantised mixer path. Returns the tensors replaced.
     int requant_hc_mixers_q8() {
         int count = 0;
         for (const auto & [name, idx] : owners_) {
@@ -265,20 +294,26 @@ public:
                                 name.find("hc_ffn_down") != std::string::npos || name.find("hc_ffn_up") != std::string::npos ||
                                 name.rfind("output_hc_down", 0) == 0 || name.rfind("output_hc_up", 0) == 0);
             if (!mixer) continue;
-            auto & f = *files_[idx]; const auto & t = f.file().tensors.at(name);
-            if (t.type != GGML_BF16 || t.ne.empty() || t.ne[0] % 32) continue;
-            const auto raw = f.tensor(name); const size_t n = raw.size / 2;
-            std::vector<char> q(n / 32 * 34);
-            const auto * w = reinterpret_cast<const uint16_t *>(raw.data);
-            for (size_t b = 0; b < n / 32; ++b) {
-                float v[32], amax = 0.f;
-                for (int i = 0; i < 32; ++i) { const uint32_t u = uint32_t(w[b * 32 + i]) << 16; std::memcpy(&v[i], &u, 4); amax = std::max(amax, std::fabs(v[i])); }
-                const float d = amax / 127.f, id = d ? 1.f / d : 0.f;
-                const __half dh = __float2half_rn(d);
-                char * o = q.data() + b * 34; std::memcpy(o, &dh, 2);
-                for (int i = 0; i < 32; ++i) o[2 + i] = char(int8_t(std::lround(v[i] * id)));
-            }
-            f.replace_tensor(name, GGML_Q8_0, std::move(q)); ++count;
+            if (requant_bf16_tensor_q8(*files_[idx], name)) ++count;
+        }
+        return count;
+    }
+    // The MTP head of a UD-Q8 GGUF keeps its routed experts in BF16, a format the shared expert banks cannot run; Q8_0
+    // (I8H at run time) has the grouped kernels. Only the MTP layer changes: its drafts are verified by the full model.
+    int requant_mtp_experts_q8() {
+        const std::string prefix = "blk." + std::to_string(config.layers) + ".";
+        std::array<std::string, expert_suffixes.size()> names;
+        for (int i = 0; i < int(names.size()); ++i) {
+            auto & name = names[i];
+            name = prefix + expert_suffixes[i];
+            validate_expert_shape(name, file(name).file().tensors.at(name), i);
+        }
+        int count = 0;
+        for (const auto & name : names) {
+            auto & source = *files_.at(owners_.at(name));
+            if (source.folder() || source.file().tensors.at(name).type != GGML_BF16) continue;
+            require(requant_bf16_tensor_q8(source, name), "cannot convert BF16 MTP expert to Q8_0: " + name);
+            ++count;
         }
         return count;
     }
@@ -331,24 +366,21 @@ public:
     }
     std::array<GgufBytes, 3> expert(int layer, int id) const {
         std::array<GgufBytes, 3> result;
-        const std::array<std::string, 3> suffix{"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
         for (int i = 0; i < 3; ++i) {
-            const auto name = "blk." + std::to_string(layer) + "." + suffix[i]; const auto & f = file(name);
+            const auto name = "blk." + std::to_string(layer) + "." + expert_suffixes[i]; const auto & f = file(name);
             const auto & t = f.file().tensors.at(name);
-            require(t.type == GGML_TQ3_4S && t.ne == std::vector<uint64_t>{uint64_t(i == 2 ? config.expert_ff : config.hidden),
-                    uint64_t(i == 2 ? config.hidden : config.expert_ff), uint64_t(config.experts)}, "expert shape/type differs");
+            require(t.type == GGML_TQ3_4S, "expert type differs");
+            validate_expert_shape(name, t, i);
             result[i] = f.expert(name, id);
         }
         return result;
     }
     std::array<ExpertPayload, 3> expert_payload(int layer, int id) const {
         std::array<ExpertPayload, 3> result;
-        const std::array<std::string, 3> suffix{"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
         for (int i = 0; i < 3; ++i) {
-            const auto name = "blk." + std::to_string(layer) + "." + suffix[i]; const auto & f = file(name);
+            const auto name = "blk." + std::to_string(layer) + "." + expert_suffixes[i]; const auto & f = file(name);
             const auto & t = f.file().tensors.at(name);
-            require(t.ne == std::vector<uint64_t>{uint64_t(i == 2 ? config.expert_ff : config.hidden),
-                uint64_t(i == 2 ? config.hidden : config.expert_ff), uint64_t(config.experts)}, "mixed expert shape differs");
+            validate_expert_shape(name, t, i);
             auto [bytes, owner] = f.expert_owned(name, id);
             result[i] = {t.type, bytes};
             if (owner) { result[i].owner = std::move(owner); continue; }  // built on read (a folder's MLX 4-bit expert)

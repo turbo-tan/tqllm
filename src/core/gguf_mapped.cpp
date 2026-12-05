@@ -139,8 +139,12 @@ GgufBytes MappedGguf::tensor(const std::string & name) const {
     return checked(file_.tensors.at(name));
 }
 GgufBytes MappedGguf::expert(const std::string & name, uint64_t index) const {
-    if (folder_ && file_.tensors.at(name).make_slice) throw std::runtime_error("hf: " + name + " is built per expert (expert_owned)");
-    return checked(gguf_expert_slice(file_.tensors.at(name), index, name));
+    const auto & tensor = file_.tensors.at(name);
+    if (folder_ && tensor.make_slice) throw std::runtime_error("hf: " + name + " is built per expert (expert_owned)");
+    const auto slice = gguf_expert_slice(tensor, index, name);
+    if (const auto it = replaced_.find(name); it != replaced_.end())
+        return {it->second.data() + (slice.offset - tensor.offset), size_t(slice.bytes)};
+    return checked(slice);
 }
 bool MappedGguf::expert_range(const std::string & name, uint64_t index, std::string & path, uint64_t & offset, size_t & bytes) const {
     if (folder_ || replaced_.count(name)) return false;
