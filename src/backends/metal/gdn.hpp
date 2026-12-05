@@ -42,7 +42,7 @@ GdnStep gdn_step_fused(const mlx::core::array& prev,const mlx::core::array& rows
     const mlx::core::array& input,const mlx::core::array& ab,const mlx::core::array& bias,const mlx::core::array& rate,
     const mlx::core::array& z,const mlx::core::array& norm_weight,float eps,float query_scale,
     const std::optional<mlx::core::array>& state,int key_heads,int value_heads,int row_stride=0,int z_stride=0,int z_offset=0,
-    const mlx::core::array* parents=nullptr,int threads=0,bool sigmoid_gate=false);
+    const mlx::core::array* parents=nullptr,int threads=0,bool sigmoid_gate=false,bool state_f16=false);
 // parents (token-tree verify): int32 [m], each row's parent row (-1: follows the history). Conv taps and the
 // recurrence follow the row's ancestors; null is the chain (parent t - 1), bit for bit as before. The returned state
 // and history are then the last row's path only (a tree commit replays its accepted path from the tape).
@@ -60,11 +60,13 @@ GdnScan gdn_scan8(const mlx::core::array& q,const mlx::core::array& k,const mlx:
     const mlx::core::array& decay,const mlx::core::array& beta,const mlx::core::array& initial);
 // gdn_scan8 with the k / q / v / gate blocks staged in threadgroup memory, equal output; rows 16 or 32 per threadgroup
 GdnScan gdn_scan8_staged(const mlx::core::array& q,const mlx::core::array& k,const mlx::core::array& v,
-                         const mlx::core::array& decay,const mlx::core::array& beta,const mlx::core::array& initial,int rows);
+                         const mlx::core::array& decay,const mlx::core::array& beta,const mlx::core::array& initial,int rows,
+                         bool state_f16=false);
 GdnScan gdn_scan(const mlx::core::array& q,const mlx::core::array& k,
     const mlx::core::array& v,const mlx::core::array& decay,const mlx::core::array& beta,
-    const std::optional<mlx::core::array>& state,bool snapshots=false,bool compact=false);
+    const std::optional<mlx::core::array>& state,bool snapshots=false,bool compact=false,bool state_f16=false);
 mlx::core::array gdn_replay_prefix(const mlx::core::array& keys,
     const mlx::core::array& decay,const mlx::core::array& deltas,
-    const std::optional<mlx::core::array>& initial,int count);
+    const std::optional<mlx::core::array>& initial,int count,
+    const mlx::core::array* row_idx=nullptr,bool state_f16=false);
 }

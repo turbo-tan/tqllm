@@ -314,7 +314,7 @@ for(uint j=0;j<4;++j)*((device float4*)(states+base+4u*j))=float4(s[4*j],s[4*j+1
 // (as Splash's prefill scan, prefill/gdn.metal) instead of every simdgroup reading them from device memory per token;
 // ROWS state rows per threadgroup. The per-row arithmetic is gdn_scan8's, so the outputs are equal bit for bit.
 GdnScan gdn_scan8_staged(const mx::array& q,const mx::array& k,const mx::array& v,const mx::array& decay,const mx::array& beta,
-    const mx::array& initial,int rows) {
+    const mx::array& initial,int rows,bool state_f16) {
     const int m=q.shape(1),kh=q.shape(2),vh=v.shape(2);
     if(rows!=16 && rows!=32)throw std::invalid_argument("gdn_scan8_staged: 16 or 32 rows per threadgroup");
     static auto kernel=mx::fast::metal_kernel("tqllm_gdn_scan8_staged",{"q","k","v","decay","beta","initial"},{"out","states"},R"METAL(
@@ -324,7 +324,10 @@ uint lt=thread_position_in_threadgroup.x,head=threadgroup_position_in_grid.y;
 uint row0=threadgroup_position_in_grid.x*uint(ROWS),lr=lt>>3,row=row0+lr,sub=lt&7u;
 uint base=(head*128u+row)*128u+sub*16u;
 float s[16];
-for(uint j=0;j<4;++j) {float4 a=*((const device float4*)(initial+base+4u*j));s[4*j]=a.x;s[4*j+1]=a.y;s[4*j+2]=a.z;s[4*j+3]=a.w;}
+for(uint j=0;j<4;++j) {
+ float4 a=STATE_F16?float4(*((const device half4*)(initial+base+4u*j))):*((const device float4*)(initial+base+4u*j));
+ s[4*j]=a.x;s[4*j+1]=a.y;s[4*j+2]=a.z;s[4*j+3]=a.w;
+}
 for(uint t0=0;t0<uint(M);t0+=B) {
  threadgroup_barrier(mem_flags::mem_threadgroup);
  for(uint e=lt*4u;e<B*128u;e+=T8*4u) {
@@ -350,15 +353,21 @@ for(uint t0=0;t0<uint(M);t0+=B) {
   if(sub==0)out[((t0+i)*VH+head)*128u+row]=value;
  }
 }
-for(uint j=0;j<4;++j)*((device float4*)(states+base+4u*j))=float4(s[4*j],s[4*j+1],s[4*j+2],s[4*j+3]);
+for(uint j=0;j<4;++j) {
+ const float4 v4=float4(s[4*j],s[4*j+1],s[4*j+2],s[4*j+3]);
+ if(STATE_F16)*((device half4*)(states+base+4u*j))=half4(v4);
+ else *((device float4*)(states+base+4u*j))=v4;
+}
 )METAL");
+    const mx::Dtype st_dt=state_f16?mx::float16:mx::float32;
+    auto init=initial.dtype()==st_dt?initial:mx::astype(initial,st_dt);
     auto r=kernel({mx::contiguous(q),mx::contiguous(k),mx::contiguous(v),mx::contiguous(decay),mx::contiguous(beta),
-            mx::contiguous(initial)},{{1,m,vh,128},{1,vh,128,128}},{mx::float32,mx::float32},{128*8,vh,1},{rows*8,1,1},
-            {{"M",m},{"KH",kh},{"VH",vh},{"ROWS",rows}},std::nullopt,false,mx::Device(mx::Device::gpu));
+            mx::contiguous(init)},{{1,m,vh,128},{1,vh,128,128}},{mx::float32,st_dt},{128*8,vh,1},{rows*8,1,1},
+            {{"M",m},{"KH",kh},{"VH",vh},{"ROWS",rows},{"STATE_F16",int(state_f16)}},std::nullopt,false,mx::Device(mx::Device::gpu));
     return {r[0],r[1],std::nullopt,std::nullopt};
 }
 GdnScan gdn_scan(const mx::array& q,const mx::array& k,const mx::array& v,
-    const mx::array& decay,const mx::array& beta,const std::optional<mx::array>& state,bool snapshots,bool compact) {
+    const mx::array& decay,const mx::array& beta,const std::optional<mx::array>& state,bool snapshots,bool compact,bool state_f16) {
     if(q.ndim()!=4 || q.shape(0)!=1 || q.shape(3)!=128 || q.dtype()!=mx::float32 || k.shape()!=q.shape() ||
        k.dtype()!=mx::float32 || v.ndim()!=4 || v.shape(0)!=1 || v.shape(1)!=q.shape(1) ||
        v.shape(3)!=128 || v.dtype()!=mx::float32 || q.shape(2)<1 || v.shape(2)%q.shape(2) ||
@@ -368,12 +377,14 @@ GdnScan gdn_scan(const mx::array& q,const mx::array& k,const mx::array& v,
     const int m=q.shape(1),kh=q.shape(2),vh=v.shape(2);
     if(compact && (!snapshots || m>16))
         throw std::invalid_argument("compact GDN tape requires prefix snapshots and 1-8 tokens");
-    auto initial=state?*state:mx::zeros({1,vh,128,128});
-    if(initial.shape()!=mx::Shape{1,vh,128,128} || initial.dtype()!=mx::float32)
+    const mx::Dtype st_dt=state_f16?mx::float16:mx::float32;
+    auto initial=state?*state:mx::zeros({1,vh,128,128},st_dt);
+    if(initial.shape()!=mx::Shape{1,vh,128,128} || (initial.dtype()!=mx::float32 && initial.dtype()!=mx::float16))
         throw std::invalid_argument("invalid GDN scan state");
     // long scans: 16 rows per threadgroup (j816: equal output to gdn_scan8, gdn_scan 833 -> 619 ms; tests/mlx_gdn_scan8
     // keeps gdn_scan8 and 32 rows as references)
-    if(!snapshots && !compact && m>=64)return gdn_scan8_staged(q,k,v,decay,beta,initial,16);
+    if(!snapshots && !compact && m>=64)return gdn_scan8_staged(q,k,v,decay,beta,initial,32,state_f16);
+    if(initial.dtype()!=mx::float32)initial=mx::astype(initial,mx::float32);
     static auto kernel=mx::fast::metal_kernel("tqllm_gdn_scan",{"q","k","v","decay","beta","initial"},{"out","states","deltas"},R"METAL(
 uint lane=thread_position_in_threadgroup.x;
 uint row=thread_position_in_grid.y,head=thread_position_in_grid.z;
@@ -423,7 +434,7 @@ GdnStep gdn_step_fused(const mx::array& joined,const mx::array& weights,const mx
 GdnStep gdn_step_fused(const mx::array& prev,const mx::array& rows,const mx::array& weights,const mx::array& input,
     const mx::array& ab,const mx::array& bias,const mx::array& rate,const mx::array& z,const mx::array& norm_weight,
     float eps,float query_scale,const std::optional<mx::array>& state,int kh,int vh,int row_stride,int z_stride,int z_offset,
-    const mx::array* parents,int threads,bool sigmoid_gate) {
+    const mx::array* parents,int threads,bool sigmoid_gate,bool state_f16) {
     const int m=rows.ndim()==2?rows.shape(0):0,width=2*kh*128+vh*128;
     if(threads!=0 && (threads<32 || threads>1024 || (threads&(threads-1))))
         throw std::invalid_argument("fused GDN step threads: a power of two in 32 .. 1024");
@@ -433,7 +444,9 @@ GdnStep gdn_step_fused(const mx::array& prev,const mx::array& rows,const mx::arr
     if(rows.ndim()!=2 || rows.shape(1)!=rs || rs<width || zs<vh*128 || z_offset<0 || z_offset+vh*128>zs)
         throw std::invalid_argument("invalid fused GDN step packed product layout");
     const bool gates_given=input.ndim()==2 && input.shape(1)==vh;  // alpha / beta [m, vh] already projected
-    const bool f32=prev.dtype()==mx::float32 && rows.dtype()==mx::float32 && weights.dtype()==mx::float32 && input.dtype()==mx::float32 &&
+    const bool inp_fp16=!gates_given && input.dtype()==mx::float16;
+    const bool f32=prev.dtype()==mx::float32 && rows.dtype()==mx::float32 && weights.dtype()==mx::float32 &&
+        (inp_fp16 || input.dtype()==mx::float32) &&
         ab.dtype()==mx::float32 && bias.dtype()==mx::float32 && rate.dtype()==mx::float32 && z.dtype()==mx::float32 &&
         norm_weight.dtype()==mx::float32;
     if(!f32 || m<1 || m>32 || kh<1 || vh<kh || vh%kh || width!=2*kh*128+vh*128 || prev.shape()!=mx::Shape{3,width} ||
@@ -441,9 +454,11 @@ GdnStep gdn_step_fused(const mx::array& prev,const mx::array& rows,const mx::arr
        (gates_given && (input.shape()!=mx::Shape{m,vh} || ab.shape()!=input.shape())) || bias.shape()!=mx::Shape{vh} ||
        rate.shape()!=bias.shape() || z.shape()!=mx::Shape{m,zs} || norm_weight.shape()!=mx::Shape{128})
         throw std::invalid_argument("invalid fused GDN step dimensions");
-    auto initial=state?*state:mx::zeros({1,vh,128,128});
-    if(initial.shape()!=mx::Shape{1,vh,128,128} || initial.dtype()!=mx::float32)
+    const mx::Dtype st_dt=state_f16?mx::float16:mx::float32;
+    auto initial=state?(*state):mx::zeros({1,vh,128,128},st_dt);
+    if(initial.shape()!=mx::Shape{1,vh,128,128} || (initial.dtype()!=mx::float32 && initial.dtype()!=mx::float16))
         throw std::invalid_argument("invalid fused GDN step state");
+    if(initial.dtype()!=st_dt)initial=mx::astype(initial,st_dt);
     static const std::string body=R"METAL(
 const uint tid=thread_position_in_threadgroup.x,head=threadgroup_position_in_grid.y;
 const uint khead=head%uint(KH),sub=tid&7u;
@@ -491,12 +506,20 @@ if(ABF) {
     const uint g=tid>>5,lane=tid&31u;
     for(uint gg=g;gg<2u*uint(M);gg+=NSG) {  // one pass for M <= 16 at TG 1024 (32 simdgroups)
         const uint t=gg>>1,which=gg&1u;
-        const device float* xr=A+t*uint(HID)+lane*4u;
         const device float* wr=B+(which*uint(VH)+head)*uint(HID)+lane*4u;
         float acc=0.0f;
-        for(uint c=0;c<uint(HID);c+=128u) {
-            const float4 xv=*((const device float4*)(xr+c)),wv=*((const device float4*)(wr+c));
-            acc+=xv.x*wv.x;acc+=xv.y*wv.y;acc+=xv.z*wv.z;acc+=xv.w*wv.w;
+        if(INP_FP16) {
+            const device half* xr=(const device half*)A+t*uint(HID)+lane*4u;
+            for(uint c=0;c<uint(HID);c+=128u) {
+                const float4 xv=float4(*((const device half4*)(xr+c))),wv=*((const device float4*)(wr+c));
+                acc+=xv.x*wv.x;acc+=xv.y*wv.y;acc+=xv.z*wv.z;acc+=xv.w*wv.w;
+            }
+        } else {
+            const device float* xr=(const device float*)A+t*uint(HID)+lane*4u;
+            for(uint c=0;c<uint(HID);c+=128u) {
+                const float4 xv=*((const device float4*)(xr+c)),wv=*((const device float4*)(wr+c));
+                acc+=xv.x*wv.x;acc+=xv.y*wv.y;acc+=xv.z*wv.z;acc+=xv.w*wv.w;
+            }
         }
         acc=simd_sum(acc);
         if(lane==0)abv[t*2u+which]=float(bfloat16_t(acc));
@@ -546,8 +569,13 @@ for(uint pass=0;pass<1024u/uint(TG);++pass) {
 const uint row=(tid>>3)+pass*(uint(TG)/8u);
 float s[16];
 {
-    const device float* src=initial+(head*128u+row)*128u+sub*16u;
-    for(uint j=0;j<16u;++j)s[j]=src[j];
+    if(STATE_F16) {
+        const device half4* src=(const device half4*)((const device half*)initial+(head*128u+row)*128u+sub*16u);
+        for(uint j=0;j<4u;++j) {const float4 v=float4(src[j]);s[j*4u+0u]=v.x;s[j*4u+1u]=v.y;s[j*4u+2u]=v.z;s[j*4u+3u]=v.w;}
+    } else {
+        const device float4* src=(const device float4*)((const device float*)initial+(head*128u+row)*128u+sub*16u);
+        for(uint j=0;j<4u;++j) {const float4 v=src[j];s[j*4u+0u]=v.x;s[j*4u+1u]=v.y;s[j*4u+2u]=v.z;s[j*4u+3u]=v.w;}
+    }
 }
 // token tree: a token whose parent is not the token just stepped restarts and replays its ancestors (same arithmetic,
 // outputs dropped), so every token sees exactly its own path's state; a chain never replays. Every branch descends from
@@ -567,8 +595,13 @@ for(uint t=0;t<uint(M);++t) {
             for(uint j=0;j<16u;++j)s[j]=s0[j];
             first=depth-1u;
         } else {
-            const device float* src=initial+(head*128u+row)*128u+sub*16u;
-            for(uint j=0;j<16u;++j)s[j]=src[j];
+            if(STATE_F16) {
+                const device half4* src=(const device half4*)((const device half*)initial+(head*128u+row)*128u+sub*16u);
+                for(uint j=0;j<4u;++j) {const float4 v=float4(src[j]);s[j*4u+0u]=v.x;s[j*4u+1u]=v.y;s[j*4u+2u]=v.z;s[j*4u+3u]=v.w;}
+            } else {
+                const device float4* src=(const device float4*)((const device float*)initial+(head*128u+row)*128u+sub*16u);
+                for(uint j=0;j<4u;++j) {const float4 v=src[j];s[j*4u+0u]=v.x;s[j*4u+1u]=v.y;s[j*4u+2u]=v.z;s[j*4u+3u]=v.w;}
+            }
         }
         for(uint c=first;c>0;--c) {
             const uint u=path[c-1u];
@@ -601,8 +634,8 @@ for(uint t=0;t<uint(M);++t) {
         if(M>16)ox[(head*uint(M)+t)*128u+row]=value;else os[t*128u+row]=value;
         deltas[(t*uint(VH)+head)*128u+row]=delta;
     }
-    if(TREE && t==0u)for(uint j=0;j<16u;++j)s0[j]=s[j];
-    if(TREE && par[t]==0) {for(uint j=0;j<16u;++j)s1[j]=s[j];n1=int(t);}
+    if(TREE && t==0u)for(uint j=0;j<16u;++j)s0[TREE?j:0u]=s[j];
+    if(TREE && par[t]==0) {for(uint j=0;j<16u;++j)s1[TREE?j:0u]=s[j];n1=int(t);}
     cur=int(t);
 }
 // the final state is read only when every row is accepted, i.e. when the rows form a chain; a branched tree's accept
@@ -610,8 +643,13 @@ for(uint t=0;t<uint(M);++t) {
 bool chain=true;
 if(TREE)for(uint t=0;t<uint(M);++t)chain=chain && par[t]==int(t)-1;
 if(chain) {
-    device float* dst=state+(head*128u+row)*128u+sub*16u;
-    for(uint j=0;j<16u;++j)dst[j]=s[j];
+    if(STATE_F16) {
+        device half4* dst=(device half4*)((device half*)state+(head*128u+row)*128u+sub*16u);
+        for(uint j=0;j<4u;++j)dst[j]=half4(s[j*4u+0u],s[j*4u+1u],s[j*4u+2u],s[j*4u+3u]);
+    } else {
+        device float4* dst=(device float4*)((device float*)state+(head*128u+row)*128u+sub*16u);
+        for(uint j=0;j<4u;++j)dst[j]=float4(s[j*4u+0u],s[j*4u+1u],s[j*4u+2u],s[j*4u+3u]);
+    }
 }
 }
 // tape: normalized keys (key-head threadgroups), decay, conv history (rows M .. M + 2 of joined)
@@ -652,17 +690,17 @@ if(M>16)threadgroup_barrier(mem_flags::mem_device);
         {"out","state","deltas","keys","decay","history","qx","ox"},body);
     const bool abf=input.ndim()==2 && input.shape(1)!=vh;  // [m, hidden] input + [2 vh, hidden] weights instead of alpha / beta
     const int hid=abf?input.shape(1):0;
-    if(abf && (input.shape(0)!=m || hid<128 || hid%128 || ab.shape()!=mx::Shape{2*vh,hid} || ab.dtype()!=mx::float32 || input.dtype()!=mx::float32))
+    if(abf && (input.shape(0)!=m || hid<128 || hid%128 || ab.shape()!=mx::Shape{2*vh,hid} || ab.dtype()!=mx::float32 || (!inp_fp16 && input.dtype()!=mx::float32)))
         throw std::invalid_argument("invalid fused GDN step alpha / beta projection");
     // the largest threadgroup this specialization runs at on this GPU (#55): once, on zero inputs of the same shapes
-    const auto spec=std::to_string(m)+","+std::to_string(kh)+","+std::to_string(vh)+","+std::to_string(int(abf))+","+std::to_string(hid)+","+
+    const auto spec=std::to_string(m)+","+std::to_string(kh)+","+std::to_string(vh)+","+std::to_string(int(abf))+","+std::to_string(int(inp_fp16))+","+std::to_string(hid)+","+
         std::to_string(rs)+","+std::to_string(zs)+","+std::to_string(z_offset)+","+std::to_string(int(parents!=nullptr))+","+
-        std::to_string(int(sigmoid_gate));
+        std::to_string(int(sigmoid_gate))+","+std::to_string(int(state_f16));
     const int tg=threads>0?threads:fit_threadgroup("fused GDN step",spec,{1024,512,256,128,64,32},[&](int t) {
         const auto zero=[](const mx::array& a) {return mx::zeros(a.shape(),a.dtype());};
         const auto chain=mx::subtract(mx::arange(m,mx::int32),mx::array(1,mx::int32));
         auto r=gdn_step_fused(zero(prev),zero(rows),zero(weights),zero(input),zero(ab),zero(bias),zero(rate),zero(z),zero(norm_weight),
-                              eps,query_scale,std::nullopt,kh,vh,row_stride,z_stride,z_offset,parents?&chain:nullptr,t,sigmoid_gate);
+                              eps,query_scale,std::nullopt,kh,vh,row_stride,z_stride,z_offset,parents?&chain:nullptr,t,sigmoid_gate,state_f16);
         mx::eval({r.out,r.state,r.deltas,r.keys,r.decay,r.history});
     });
     if(tg==0)throw std::runtime_error("fused GDN step: this GPU runs none of its threadgroup sizes");
@@ -671,9 +709,10 @@ if(M>16)threadgroup_barrier(mem_flags::mem_device);
         mx::array(query_scale),mx::contiguous(initial),
         parents?mx::contiguous(*parents):shape_constant("chain_parents",{m},[&] {return mx::subtract(mx::arange(m,mx::int32),mx::array(1,mx::int32));})},
         {{m,vh*128},{1,vh,128,128},{m,vh,128},{1,m,kh,128},{1,m,vh},{3,width},{vh,m>16?m:1,128},{vh,m>16?m:1,128}},
-        {mx::float16,mx::float32,mx::float32,mx::float32,mx::float32,mx::float32,mx::float32,mx::float32},
-        {tg,vh,1},{tg,1,1},{{"M",m},{"KH",kh},{"VH",vh},{"WIDTH",width},{"ABF",int(abf)},{"HID",hid},{"RS",rs},{"ZS",zs},{"ZOFF",z_offset},
-         {"TREE",int(parents!=nullptr)},{"SIG_GATE",int(sigmoid_gate)},{"TG",tg}},
+        {mx::float16,st_dt,mx::float32,mx::float32,mx::float32,mx::float32,mx::float32,mx::float32},
+        {tg,vh,1},{tg,1,1},{{"M",m},{"KH",kh},{"VH",vh},{"WIDTH",width},{"ABF",int(abf)},{"INP_FP16",int(inp_fp16)},
+         {"HID",hid},{"RS",rs},{"ZS",zs},{"ZOFF",z_offset},{"TREE",int(parents!=nullptr)},
+         {"SIG_GATE",int(sigmoid_gate)},{"STATE_F16",int(state_f16)},{"TG",tg}},
         std::nullopt,false,mx::Device(mx::Device::gpu));
     return {result[0],result[1],result[2],result[3],result[4],result[5]};
 }
@@ -684,32 +723,40 @@ if(M>16)threadgroup_barrier(mem_flags::mem_device);
 //   O = diag(g) Q S_j^T + (Q K^T * G, causal incl. diagonal) U_j
 // T by forward substitution (a power-series product loses everything to cancellation on near-identical keys).
 mx::array gdn_replay_prefix(const mx::array& keys,const mx::array& decay,const mx::array& deltas,
-    const std::optional<mx::array>& initial,int count) {
+    const std::optional<mx::array>& initial,int count,const mx::array* row_idx,bool state_f16) {
     if(keys.ndim()!=4 || keys.shape(0)!=1 || keys.shape(2)<1 || keys.shape(3)!=128 || keys.dtype()!=mx::float32 ||
        deltas.ndim()!=3 || deltas.shape(0)!=keys.shape(1) || deltas.shape(1)<1 || deltas.shape(2)!=128 ||
        deltas.dtype()!=mx::float32 || deltas.shape(1)%keys.shape(2) ||
        decay.shape()!=mx::Shape{1,keys.shape(1),deltas.shape(1)} || decay.dtype()!=mx::float32 ||
-       count<1 || count>keys.shape(1) || keys.shape(1)>32)
+       count<1 || count>keys.shape(1) || keys.shape(1)>32 ||
+       (row_idx && (row_idx->shape()!=mx::Shape{count} || row_idx->dtype()!=mx::int32)))
         throw std::invalid_argument("invalid compact GDN prefix tape");
     const int kh=keys.shape(2),vh=deltas.shape(1);
-    auto state=initial?*initial:mx::zeros({1,vh,128,128});
-    if(state.shape()!=mx::Shape{1,vh,128,128} || state.dtype()!=mx::float32)
+    const mx::Dtype st_dt=state_f16?mx::float16:mx::float32;
+    auto state=initial?*initial:mx::zeros({1,vh,128,128},st_dt);
+    if(state.shape()!=mx::Shape{1,vh,128,128} || (state.dtype()!=mx::float32 && state.dtype()!=mx::float16))
         throw std::invalid_argument("invalid compact GDN initial state");
-    static auto replay=mx::fast::metal_kernel("tqllm_gdn_replay_prefix",{"keys","decay","deltas","initial"},{"state"},R"METAL(
+    if(state.dtype()!=st_dt)state=mx::astype(state,st_dt);
+    static auto replay=mx::fast::metal_kernel("tqllm_gdn_replay_prefix",{"keys","decay","deltas","initial","idx"},{"state"},R"METAL(
 uint i=thread_position_in_grid.x;
 if(i>=VH*128u*128u/4u)return;
 uint head=i/(128u*32u),row=(i/32u)%128u,col=(i%32u)*4u;
-float4 s=((const device float4*)initial)[i];
+float4 s=STATE_F16?float4(((const device half4*)initial)[i]):((const device float4*)initial)[i];
 for(uint t=0;t<COUNT;++t) {
- float4 key=*((const device float4*)(keys+(t*KH+head%KH)*128u+col));
- float delta=deltas[(t*VH+head)*128u+row];
- s*=decay[t*VH+head];
+ uint src_t=USE_IDX?uint(idx[t]):t;
+ float4 key=*((const device float4*)(keys+(src_t*KH+head%KH)*128u+col));
+ float delta=deltas[(src_t*VH+head)*128u+row];
+ s*=decay[src_t*VH+head];
  for(uint j=0;j<4;++j)s[j]=s[j]+key[j]*delta;
 }
-((device float4*)state)[i]=s;
+if(STATE_F16)((device half4*)state)[i]=half4(s);
+else ((device float4*)state)[i]=s;
 )METAL");
-    return replay({mx::contiguous(keys),mx::contiguous(decay),mx::contiguous(deltas),mx::contiguous(state)},
-        {{1,vh,128,128}},{mx::float32},{vh*128*32,1,1},{256,1,1},
-        {{"VH",vh},{"KH",kh},{"COUNT",count}},std::nullopt,false,mx::Device(mx::Device::gpu))[0];
+    const mx::array dummy=shape_constant("gdn_replay_idx0",{1},[] {return mx::zeros({1},mx::int32);});
+    return replay({mx::contiguous(keys),mx::contiguous(decay),mx::contiguous(deltas),mx::contiguous(state),
+                   row_idx?mx::contiguous(*row_idx):dummy},
+        {{1,vh,128,128}},{st_dt},{vh*128*32,1,1},{256,1,1},
+        {{"VH",vh},{"KH",kh},{"COUNT",count},{"USE_IDX",int(row_idx!=nullptr)},{"STATE_F16",int(state_f16)}},
+        std::nullopt,false,mx::Device(mx::Device::gpu))[0];
 }
 }

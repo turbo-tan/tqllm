@@ -1,0 +1,44 @@
+#pragma once
+#include <mlx/mlx.h>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace tqllm::mlx_backend {
+
+class Qwen4;
+
+class Qwen4DFlash2 {
+public:
+    Qwen4DFlash2(const std::string& folder, Qwen4& target);
+    ~Qwen4DFlash2();
+
+    static bool is_drafter_folder(const std::string& path);
+
+    const std::vector<int>& feature_layers() const;
+    int block_size() const;
+    int window() const;
+    uint32_t mask_token_id() const;
+
+    void reset();
+    void inject(const mlx::core::array& features, int position);
+    void skip(int count, int position);
+    mlx::core::array draft(uint32_t anchor, int position, int count);
+
+    void inject_device(const mlx::core::array& features, const mlx::core::array& count,
+                       const mlx::core::array& position);
+    void settle_device_inject(int rows);
+    void settle_to_host(int position);
+    mlx::core::array draft_device_at(const mlx::core::array& anchor, const mlx::core::array& position, int count);
+    std::array<mlx::core::array, 4> draft_tree_device_at(const mlx::core::array& anchor,
+                                                          const mlx::core::array& position,
+                                                          int nodes, int children = 3, float tau = 1.55f);
+    void warm_up();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace tqllm::mlx_backend

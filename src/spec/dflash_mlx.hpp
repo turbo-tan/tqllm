@@ -36,4 +36,15 @@ std::array<mlx::core::array,5> dflash_select_tree_fast(const mlx::core::array& m
 // the 16 largest logits per row in [0, limit) (limit == 0: all columns), largest first (ties: lower column first):
 // {column ids (uint32), values (float32)} [rows, 16]; reads logits directly in float32 / bfloat16 / float16 without copying
 std::pair<mlx::core::array,mlx::core::array> dflash_top16(const mlx::core::array& logits,int limit=0);
+// Fused DFlash2 commit K/V (per-head RMSNorm + NeoX RoPE -> [1, G, m, 128] BF16) and Q/K/V split
+std::pair<mlx::core::array,mlx::core::array> dflash_kv_heads(const mlx::core::array& kv,const mlx::core::array& k_norm,
+    int G,const mlx::core::array& pos,float eps,float theta);
+std::pair<mlx::core::array,mlx::core::array> dflash_kv_heads(const mlx::core::array& kv,const mlx::core::array& k_norm,
+    int G,int pos,float eps,float theta);
+std::array<mlx::core::array,3> dflash_qkv_heads(const mlx::core::array& qkv,const mlx::core::array& q_norm,
+    const mlx::core::array& k_norm,int H,int G,const mlx::core::array& pos,float eps,float theta);
+std::array<mlx::core::array,3> dflash_qkv_heads(const mlx::core::array& qkv,const mlx::core::array& q_norm,
+    const mlx::core::array& k_norm,int H,int G,int pos,float eps,float theta);
+// Fused DFlash2 SwiGLU: gu [n, 2*I] -> act [n, I] BF16
+mlx::core::array dflash_swiglu(const mlx::core::array& gu,int I);
 }  // namespace tqllm::mlx_backend

@@ -80,9 +80,12 @@ inline mlx::core::array causal_attention_rows(const mlx::core::array& q, const m
         return parts.size() == 1 ? parts[0] : mx::concatenate(parts, 2);
     }
     if (tree) throw std::invalid_argument("tree attention takes at most 32 verify rows");
-    auto keys = mx::astype(mx::slice(k, {0, 0, 0, 0}, {k.shape(0), k.shape(1), length, k.shape(3)}), mx::float16);
-    auto values = mx::astype(mx::slice(v, {0, 0, 0, 0}, {v.shape(0), v.shape(1), length, v.shape(3)}), mx::float16);
-    auto out = prefill_attention_rows(mx::astype(q, mx::float16), keys, values, scale);
+    const auto kv_dt = (k.dtype() == mx::bfloat16 && v.dtype() == mx::bfloat16) ? mx::bfloat16 : mx::float16;
+    auto keys = mx::slice(k, {0, 0, 0, 0}, {k.shape(0), k.shape(1), length, k.shape(3)});
+    auto values = mx::slice(v, {0, 0, 0, 0}, {v.shape(0), v.shape(1), length, v.shape(3)});
+    if (keys.dtype() != kv_dt) keys = mx::astype(keys, kv_dt);
+    if (values.dtype() != kv_dt) values = mx::astype(values, kv_dt);
+    auto out = prefill_attention_rows(mx::astype(q, kv_dt), keys, values, scale);
     return mx::astype(out, q.dtype());
 }
 }  // namespace tqllm::mlx_backend

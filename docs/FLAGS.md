@@ -93,8 +93,10 @@ Generated from `config/debug_keys.yaml`.
 | `cpu_check` |  | Flash-Next CPU expert pool: int8 vs fp32 and packed-row rebuild checks at exit; Vulkan Inkling: no resident expert plan |
 | `cuda_fault` | N | tqserve: the N-th admitted request faults the GPU (tests the lost-context path) |
 | `decode` |  | Qwen3.5: decode progress on stderr |
+| `df_q8` |  | Qwen4 MLX DFlash2: use Q8 drafter weights instead of 4-bit NAX (A/B) |
 | `dflash_rankstats` |  | Metal DFlash2: the rank of each accepted token among the drafter's 16 candidates |
 | `dflash_spec_only` | 1 | tqmlx-dflash bench: speculative runs only (no plain reference run) |
+| `dflash_tap_offset` | N | Qwen4 MLX DFlash2: override layer offset added to target_layer_ids for next_attn_mix capture (default 1) |
 | `dflash_warm_tokens` | N | tqmlx-dflash bench: warm-up runs stop after N tokens |
 | `draft` |  | first draft / accept decisions |
 | `draft_bench` | N | tqmlx-dflash bench: N synchronous draft calls after the prefill; prints the median ms and exits |

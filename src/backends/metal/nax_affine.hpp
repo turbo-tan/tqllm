@@ -42,6 +42,11 @@ int nax_affine_splits(const NaxAffine& weights);
 // Verify / decode FFN: h = bf16(bf16(silu(bf16(x Wg^T))) x bf16(x Wu^T)), FP32 [m, rows] for m <= 16 rows, gate and up
 // in one launch (4-bit affine or TQ4, matching shapes). Row-invariant like nax_affine_matmul.
 mlx::core::array nax_affine_swiglu(const NaxAffine& gate, const NaxAffine& up, const mlx::core::array& input);
+// Fused HC up-projection + mean(x * sigmoid(up(low))) -> [n, H] F32 for 1 <= n <= 16.
+mlx::core::array nax_affine_hc_up_mix(const NaxAffine& up, const mlx::core::array& x, const mlx::core::array& low,
+                                      bool out_fp16 = false);
+std::pair<mlx::core::array, mlx::core::array> nax_affine_hc_up_mix_dual(
+    const NaxAffine& up, const mlx::core::array& x, const mlx::core::array& low);
 // The stored matrix as FP16 [rows, columns], the values the matmul kernel multiplies.
 mlx::core::array nax_affine_dequant(const NaxAffine& weights);
 // Prefill: dequantize once, then one FP16 GEMM (FP32 accumulate, FP16 output) for many input rows. Not row-invariant

@@ -380,4 +380,108 @@ if(lane < uint(NODES)) {
         std::nullopt,false,mx::Device(mx::Device::gpu));
     return {out[0],out[1],out[2],out[3],out[4]};
 }
+
+std::pair<mx::array,mx::array> dflash_kv_heads(const mx::array& kv,const mx::array& k_norm,
+    int G,const mx::array& pos,float eps,float theta) {
+    const int m=kv.shape(0);
+    static const char* src=R"METAL(
+    const uint d=thread_position_in_threadgroup.x;
+    const uint lane=thread_index_in_simdgroup,sg=simdgroup_index_in_threadgroup;
+    const uint hr=threadgroup_position_in_grid.y;
+    const int h=int(hr/uint(M)),r=int(hr%uint(M));
+    const float xv=float(kv[size_t(r)*(2*G*128)+h*128+int(d)]);
+    if(h>=G) {
+        v_out[(size_t(h-G)*M+r)*128+int(d)]=bfloat16_t(xv);
+        return;
+    }
+    threadgroup float red[4],vals[128];
+    const float s=simd_sum(xv*xv);
+    if(lane==0u) red[sg]=s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv=rsqrt((red[0]+red[1]+red[2]+red[3])/128.0f+float(prm[0]));
+    vals[d]=float(bfloat16_t(xv*inv*float(kn[d])));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint half_d=d&63u;
+    const float freq=pow(float(prm[1]),-float(2u*half_d)/128.0f);
+    const float ang=float(pos_arr[0]+r)*freq;
+    const float cs=cos(ang),sn=sin(ang);
+    const float a=vals[half_d],b=vals[half_d+64u];
+    k_out[(size_t(h)*M+r)*128+int(d)]=bfloat16_t(d<64u?(a*cs-b*sn):(a*sn+b*cs));
+)METAL";
+    static auto kernel=mx::fast::metal_kernel("tqllm_dflash_kv_heads",{"kv","kn","pos_arr","prm"},{"k_out","v_out"},src);
+    const float prm[2]={eps,theta};
+    auto r=kernel({mx::contiguous(kv),k_norm,mx::reshape(mx::astype(pos,mx::int32),{1}),mx::array(prm,{2},mx::float32)},
+                  {{1,G,m,128},{1,G,m,128}},{mx::bfloat16,mx::bfloat16},
+                  {128,2*G*m,1},{128,1,1},{{"KT",kv.dtype()},{"G",G},{"M",m}},
+                  std::nullopt,false,mx::Device(mx::Device::gpu));
+    return {r[0],r[1]};
+}
+
+std::pair<mx::array,mx::array> dflash_kv_heads(const mx::array& kv,const mx::array& k_norm,
+    int G,int pos,float eps,float theta) {
+    return dflash_kv_heads(kv,k_norm,G,mx::array(&pos,{1},mx::int32),eps,theta);
+}
+
+std::array<mx::array,3> dflash_qkv_heads(const mx::array& qkv,const mx::array& q_norm,const mx::array& k_norm,
+    int H,int G,const mx::array& pos,float eps,float theta) {
+    const int n=qkv.shape(0),total_heads=H+2*G;
+    static const char* src=R"METAL(
+    const uint d=thread_position_in_threadgroup.x;
+    const uint lane=thread_index_in_simdgroup,sg=simdgroup_index_in_threadgroup;
+    const uint hr=threadgroup_position_in_grid.y;
+    const int h=int(hr/uint(N)),r=int(hr%uint(N));
+    const int total_c=(H+2*G)*128;
+    const float xv=float(qkv[size_t(r)*total_c+h*128+int(d)]);
+    if(h>=H+G) {
+        const int vh=h-H-G;
+        v_out[(size_t(vh)*N+r)*128+int(d)]=bfloat16_t(xv);
+        return;
+    }
+    threadgroup float red[4],vals[128];
+    const float s=simd_sum(xv*xv);
+    if(lane==0u) red[sg]=s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv=rsqrt((red[0]+red[1]+red[2]+red[3])/128.0f+float(prm[0]));
+    const float nw=h<H?float(qn[d]):float(kn[d]);
+    vals[d]=float(bfloat16_t(xv*inv*nw));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint half_d=d&63u;
+    const float freq=pow(float(prm[1]),-float(2u*half_d)/128.0f);
+    const float ang=float(pos_arr[0]+r)*freq;
+    const float cs=cos(ang),sn=sin(ang);
+    const float a=vals[half_d],b=vals[half_d+64u];
+    const bfloat16_t rot=bfloat16_t(d<64u?(a*cs-b*sn):(a*sn+b*cs));
+    if(h<H) q_out[(size_t(h)*N+r)*128+int(d)]=rot;
+    else k_out[(size_t(h-H)*N+r)*128+int(d)]=rot;
+)METAL";
+    static auto kernel=mx::fast::metal_kernel("tqllm_dflash_qkv_heads",{"qkv","qn","kn","pos_arr","prm"},
+                                              {"q_out","k_out","v_out"},src);
+    const float prm[2]={eps,theta};
+    auto r=kernel({mx::contiguous(qkv),q_norm,k_norm,mx::reshape(mx::astype(pos,mx::int32),{1}),mx::array(prm,{2},mx::float32)},
+                  {{1,H,n,128},{1,G,n,128},{1,G,n,128}},{mx::bfloat16,mx::bfloat16,mx::bfloat16},
+                  {128,total_heads*n,1},{128,1,1},{{"QT",qkv.dtype()},{"H",H},{"G",G},{"N",n}},
+                  std::nullopt,false,mx::Device(mx::Device::gpu));
+    return {r[0],r[1],r[2]};
+}
+
+std::array<mx::array,3> dflash_qkv_heads(const mx::array& qkv,const mx::array& q_norm,const mx::array& k_norm,
+    int H,int G,int pos,float eps,float theta) {
+    return dflash_qkv_heads(qkv,q_norm,k_norm,H,G,mx::array(&pos,{1},mx::int32),eps,theta);
+}
+
+mx::array dflash_swiglu(const mx::array& gu,int I) {
+    const int n=gu.shape(0);
+    static const char* src=R"METAL(
+    const uint col=thread_position_in_grid.x,r=thread_position_in_grid.y;
+    if(col>=uint(I)||r>=uint(N)) return;
+    const float g=float(gu[size_t(r)*(2*I)+col]);
+    const float u=float(gu[size_t(r)*(2*I)+I+col]);
+    const float sg=float(bfloat16_t(g/(1.0f+metal::precise::exp(-g))));
+    out[size_t(r)*I+col]=bfloat16_t(sg*u);
+)METAL";
+    static auto kernel=mx::fast::metal_kernel("tqllm_dflash_swiglu",{"gu"},{"out"},src);
+    return kernel({mx::contiguous(gu)},{{n,I}},{mx::bfloat16},
+                  {((I+255)/256)*256,n,1},{256,1,1},{{"GT",gu.dtype()},{"N",n},{"I",I}},
+                  std::nullopt,false,mx::Device(mx::Device::gpu))[0];
+}
 }  // namespace tqllm::mlx_backend

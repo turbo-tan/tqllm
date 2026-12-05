@@ -717,17 +717,26 @@ int nax_affine_splits(const NaxAffine& w) {
     // TQ4 (one scale per 128 columns, no bias): a 4-way split keeps more weight bytes in flight (j1938: 64-layer FFN chain
     // at 16 rows 34.4 ms with gate|up 4 / down 4 vs 35.2 ms by shape; 2-way and 8-way are slower)
     if (w.tq4 && split < 4 && (w.columns / w.group) % 4 == 0) split = 4;
-    if (w.mxfp4 && (w.rows / 32) < 256 && split < 4 && (w.columns / w.group) % 4 == 0) split = 4;
+    if (w.mxfp4 && (w.rows / 32) < 2048 && split < 4 && (w.columns / w.group) % 4 == 0) split = 4;
     return split;
 }
 
 namespace {
 inline mlx::core::array nax_m_count(int m) {
-    if (m <= 32) {
-        return shape_constant("nax_m_count", {m}, [&] {
-            const uint32_t m32 = uint32_t(m);
-            return mx::array(&m32, {1}, mx::uint32);
-        });
+    if (m >= 1 && m <= 32) {
+        static auto* tbl = [] {
+            auto* v = new std::vector<mx::array>();
+            v->reserve(33);
+            uint32_t z = 0;
+            v->emplace_back(&z, mx::Shape{1}, mx::uint32);
+            for (int i = 1; i <= 32; ++i) {
+                uint32_t u = uint32_t(i);
+                v->emplace_back(&u, mx::Shape{1}, mx::uint32);
+                mx::eval(v->back());
+            }
+            return v;
+        }();
+        return (*tbl)[size_t(m)];
     }
     const uint32_t m32 = uint32_t(m);
     return mx::array(&m32, {1}, mx::uint32);
@@ -783,6 +792,131 @@ mx::array nax_affine_swiglu(const NaxAffine& gate, const NaxAffine& up, const ml
                   {mx::float16}, {gate.rows / 32 / bpt * threads, 1, 1}, {threads, 1, 1},
                   {{"K", gate.columns}, {"N", gate.rows}, {"GS", gate.group}, {"SPLIT", split}, {"TQ4", gate.tq4}, {"MXFP4", gate.mxfp4}},
                   std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+}
+
+namespace {
+const char* kHcUpMixSrc = R"METAL(
+    const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint j_blk = threadgroup_position_in_grid.x;
+    const uint blk = sg * (uint(H) / 32u) + j_blk;
+    threadgroup half Lsh[16 * K];
+    threadgroup float sum_sh[HC * 16 * 32];
+    const uint nload = uint(N) * (uint(K) / 4u);
+    for (uint idx = tid; idx < nload; idx += uint(HC) * 32u)
+        ((threadgroup half4*)Lsh)[idx] = ((const device half4*)L)[idx];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+    for (short i = 0; i < 16; ++i) cc[i] = 0.0f;
+
+    const device uint2* wp = (const device uint2*)W + (size_t(blk) * (uint(K) / 16u)) * 32u + lane;
+    const device ushort* sp = S + (size_t(blk) * (uint(K) / uint(GS))) * 32u;
+    const device ushort* bp = Bz + (size_t(blk) * (uint(K) / uint(GS))) * 32u;
+    for (int g = 0; g < K / GS; ++g) {
+        const float4 s0 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + fn)))
+                              : bf16x4(*(const device ushort4*)(sp + g * 32 + fn));
+        const float4 s1 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + 16 + fn)))
+                              : bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn));
+        const float4 b0 = (TQ4 || MXFP4) ? float4(0.0f) : bf16x4(*(const device ushort4*)(bp + g * 32 + fn));
+        const float4 b1 = (TQ4 || MXFP4) ? float4(0.0f) : bf16x4(*(const device ushort4*)(bp + g * 32 + 16 + fn));
+        for (short t = 0; t < GS / 16; ++t) {
+            const int ks = g * (GS / 16) + t;
+            const half4 a0 = fm < N ? *(const threadgroup half4*)(Lsh + fm * K + ks * 16 + fn) : half4(0.0h);
+            const half4 a1 = (fm + 8) < N ? *(const threadgroup half4*)(Lsh + (fm + 8) * K + ks * 16 + fn) : half4(0.0h);
+            for (short i = 0; i < 4; ++i) { ca[i] = a0[i]; ca[4 + i] = a1[i]; }
+            const uint2 w = wp[ks * 32];
+            if (MXFP4) {
+                for (short i = 0; i < 8; ++i) {
+                    cb[i] = half(float(MXFP4_LEVEL[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
+                    cb[8 + i] = half(float(MXFP4_LEVEL[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
+                }
+            } else if (TQ4) {
+                for (short i = 0; i < 8; ++i) {
+                    cb[i] = half(float(TQ4_LEVEL[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
+                    cb[8 + i] = half(float(TQ4_LEVEL[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
+                }
+            } else {
+                for (short p = 0; p < 4; ++p) {
+                    const uint l0 = (w.x >> (4 * p)) & 0x000F000Fu, l1 = (w.y >> (4 * p)) & 0x000F000Fu;
+                    const float2 q0 = float2(as_type<half2>(l0 | 0x64006400u)) - 1024.0f;
+                    const float2 q1 = float2(as_type<half2>(l1 | 0x64006400u)) - 1024.0f;
+                    const half2 v0 = half2(fma(q0, float2(s0[p]), float2(b0[p])));
+                    const half2 v1 = half2(fma(q1, float2(s1[p]), float2(b1[p])));
+                    cb[p] = v0.x; cb[p + 4] = v0.y; cb[8 + p] = v1.x; cb[12 + p] = v1.y;
+                }
+            }
+            op.run(ca, cb, cc);
+        }
+    }
+    for (short i = 0; i < 16; ++i) {
+        const short r = fm + ((i & 7) >> 2) * 8;
+        if (r < N) {
+            const uint col_l = uint(fn) + (uint(i) >> 3) * 16u + (uint(i) & 3u);
+            const float xv = X[(size_t(r) * uint(HC) + sg) * uint(H) + j_blk * 32u + col_l];
+            sum_sh[(sg * 16u + uint(r)) * 32u + col_l] = xv * (1.0f / (1.0f + metal::exp(-float(cc[i]))));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int r = int(sg); r < N; r += HC) {
+        float tot = 0.0f;
+        for (uint s = 0u; s < uint(HC); ++s) tot += sum_sh[(s * 16u + uint(r)) * 32u + lane];
+        const float outv = tot / float(HC);
+#if HC_DUAL
+        ((device float*)Y)[size_t(r) * uint(H) + j_blk * 32u + lane] = outv;
+        ((device half*)Y16)[size_t(r) * uint(H) + j_blk * 32u + lane] = half(outv);
+#else
+        if (OFP16) ((device half*)Y)[size_t(r) * uint(H) + j_blk * 32u + lane] = half(outv);
+        else ((device float*)Y)[size_t(r) * uint(H) + j_blk * 32u + lane] = outv;
+#endif
+    }
+)METAL";
+}  // namespace
+
+mx::array nax_affine_hc_up_mix(const NaxAffine& up, const mx::array& x, const mx::array& low, bool out_fp16) {
+    if (x.ndim() != 3 || low.ndim() != 2 || x.shape(0) != low.shape(0) || x.shape(0) < 1 || x.shape(0) > 16 ||
+        x.shape(1) < 1 || x.shape(1) > 8 || x.shape(2) % 32 != 0 || low.shape(1) != up.columns ||
+        up.rows != x.shape(1) * x.shape(2) || up.bits != 4 || up.q6 || up.columns > 512 || up.columns % 32 != 0)
+        throw std::invalid_argument("nax affine hc_up_mix: unsupported shape or matrix");
+    static auto kernel = mx::fast::metal_kernel(
+        "tqllm_nax_hc_up_mix16", {"W", "S", "Bz", "X", "L"}, {"Y"},
+        std::string("#define HC_DUAL 0\n") + kHcUpMixSrc, kHeader);
+    const int n = x.shape(0), hc = x.shape(1), H = x.shape(2), K = up.columns;
+    auto x32 = x.dtype() == mx::float32 ? mx::contiguous(x) : mx::contiguous(mx::astype(x, mx::float32));
+    auto low16 = low.dtype() == mx::float16 ? mx::contiguous(low) : mx::contiguous(mx::astype(low, mx::float16));
+    return kernel({up.words, up.scales, up.biases, std::move(x32), std::move(low16)},
+                  {{n, H}}, {out_fp16 ? mx::float16 : mx::float32}, {(H / 32) * 32 * hc, 1, 1}, {32 * hc, 1, 1},
+                  {{"N", n}, {"HC", hc}, {"H", H}, {"K", K}, {"GS", up.group},
+                   {"TQ4", up.tq4}, {"MXFP4", up.mxfp4}, {"OFP16", int(out_fp16)}},
+                  std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+}
+
+std::pair<mx::array, mx::array> nax_affine_hc_up_mix_dual(
+    const NaxAffine& up, const mx::array& x, const mx::array& low) {
+    if (x.ndim() != 3 || low.ndim() != 2 || x.shape(0) != low.shape(0) || x.shape(0) < 1 || x.shape(0) > 16 ||
+        x.shape(1) < 1 || x.shape(1) > 8 || x.shape(2) % 32 != 0 || low.shape(1) != up.columns ||
+        up.rows != x.shape(1) * x.shape(2) || up.bits != 4 || up.q6 || up.columns > 512 || up.columns % 32 != 0)
+        throw std::invalid_argument("nax affine hc_up_mix_dual: unsupported shape or matrix");
+    static auto kernel = mx::fast::metal_kernel(
+        "tqllm_nax_hc_up_mix16_dual", {"W", "S", "Bz", "X", "L"}, {"Y", "Y16"},
+        std::string("#define HC_DUAL 1\n") + kHcUpMixSrc, kHeader);
+    const int n = x.shape(0), hc = x.shape(1), H = x.shape(2), K = up.columns;
+    auto x32 = x.dtype() == mx::float32 ? mx::contiguous(x) : mx::contiguous(mx::astype(x, mx::float32));
+    auto low16 = low.dtype() == mx::float16 ? mx::contiguous(low) : mx::contiguous(mx::astype(low, mx::float16));
+    auto res = kernel({up.words, up.scales, up.biases, std::move(x32), std::move(low16)},
+                      {{n, H}, {n, H}}, {mx::float32, mx::float16}, {(H / 32) * 32 * hc, 1, 1}, {32 * hc, 1, 1},
+                      {{"N", n}, {"HC", hc}, {"H", H}, {"K", K}, {"GS", up.group},
+                       {"TQ4", up.tq4}, {"MXFP4", up.mxfp4}},
+                      std::nullopt, false, mx::Device(mx::Device::gpu));
+    return {std::move(res[0]), std::move(res[1])};
 }
 
 mx::array nax_affine_dequant(const NaxAffine& w) {

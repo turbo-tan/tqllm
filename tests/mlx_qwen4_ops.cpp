@@ -1,5 +1,6 @@
 // Unit test for Qwen4 Metal/MLX primitives: hyper-connections, PLE gate + dilated conv, MoE top-k routing,
 // and GDN head-order permutation against scalar references.
+#include "dflash_mlx.hpp"
 #include "qwen4_ops.hpp"
 #include "qwen4_moe_kernels.hpp"
 #include "attention_exact.hpp"
@@ -475,6 +476,20 @@ void test_fused_hc() {
             mx::eval(e1, e2);
             check(e1.item<float>() < 2e-2f, mode);
             check(e2.item<float>() < 2e-2f, mode);
+            if (m5_matrix_unit()) {
+                Qwen4Matrix up_nax = up;
+                if (qwen4_maybe_nax(up_nax, false)) {
+                    auto ngot = nax_affine_hc_up_mix(*up_nax.nax, x3, low);
+                    auto e3 = mx::max(mx::abs(mx::subtract(ngot, ref)));
+                    auto [nd32, nd16] = nax_affine_hc_up_mix_dual(*up_nax.nax, x3, low);
+                    auto ed32 = mx::max(mx::abs(mx::subtract(nd32, ref)));
+                    auto ed16 = mx::max(mx::abs(mx::subtract(mx::astype(nd16, mx::float32), ref)));
+                    mx::eval(e3, ed32, ed16);
+                    check(e3.item<float>() < 5e-2f, "hc_up_mix_nax");
+                    check(ed32.item<float>() < 5e-2f, "hc_up_mix_dual32");
+                    check(ed16.item<float>() < 5e-2f, "hc_up_mix_dual16");
+                }
+            }
         }
     }
 }
@@ -528,6 +543,43 @@ void test_combine_norm_and_router() {
     check(w_err.item<float>() < 1e-3f, "router_topk_sh_wts");
     check(sw_err.item<float>() < 1e-3f, "router_topk_sh_sw");
     check(id2_err.item<uint32_t>() == 0, "moe_topk_sh_ids");
+
+    // Test fused qwen4_attn_prep + qwen4_attn_gate vs MLX reference & m=1 == m=9 parity
+    {
+        const int m = 9, ah = 16, akvh = 4, ahd = 256, arot = 64, qdim = ah * 2 * ahd, kdim = akvh * ahd;
+        auto bf = [](const mx::array& a) { return mx::astype(mx::astype(a, mx::bfloat16), mx::float32); };
+        auto all = mx::random::normal({m, qdim + 2 * kdim}, mx::float32);
+        auto qnw = mx::add(mx::ones({ahd}, mx::float32), mx::multiply(mx::random::normal({ahd}, mx::float32), mx::array(0.1f)));
+        auto knw = mx::add(mx::ones({ahd}, mx::float32), mx::multiply(mx::random::normal({ahd}, mx::float32), mx::array(0.1f)));
+        auto depth = mx::array({0, 1, 1, 2, 2, 2, 3, 3, 4}, {m}, mx::int32);
+        mx::eval({all, qnw, knw, depth});
+        const int off = 42;
+        auto pos_arr = mx::add(depth, mx::array(off, mx::int32));
+        auto [q_f, k_f, v_f] = qwen4_attn_prep(all, qnw, knw, pos_arr, true, ah, akvh, ahd, arot, 10000000.0f, 1e-6f);
+
+        auto qg = mx::reshape(mx::slice(all, {0, 0}, {m, qdim}), {m, ah, 2 * ahd});
+        auto qr_ref = mx::transpose(mx::reshape(bf(mx::fast::rms_norm(mx::slice(qg, {0,0,0}, {m,ah,ahd}), qnw, 1e-6f)), {1, m, ah, ahd}), {0, 2, 1, 3});
+        auto kr_ref = mx::transpose(mx::reshape(bf(mx::fast::rms_norm(mx::reshape(mx::slice(all, {0, qdim}, {m, qdim + kdim}), {1, m, akvh, ahd}), knw, 1e-6f)), {1, m, akvh, ahd}), {0, 2, 1, 3});
+        qr_ref = bf(mx::transpose(mx::fast::rope(mx::transpose(qr_ref, {2,1,0,3}), arot, false, 10000000.0f, 1.0f, pos_arr), {2,1,0,3}));
+        kr_ref = mx::astype(bf(mx::transpose(mx::fast::rope(mx::transpose(kr_ref, {2,1,0,3}), arot, false, 10000000.0f, 1.0f, pos_arr), {2,1,0,3})), mx::bfloat16);
+        auto vr_ref = mx::astype(bf(mx::transpose(mx::reshape(mx::slice(all, {0, qdim + kdim}, {m, qdim + 2 * kdim}), {1, m, akvh, ahd}), {0, 2, 1, 3})), mx::bfloat16);
+        auto eq = mx::max(mx::abs(mx::subtract(q_f, qr_ref)));
+        auto ek = mx::max(mx::abs(mx::subtract(mx::astype(k_f, mx::float32), mx::astype(kr_ref, mx::float32))));
+        auto ev = mx::max(mx::abs(mx::subtract(mx::astype(v_f, mx::float32), mx::astype(vr_ref, mx::float32))));
+        auto aout = mx::random::normal({1, ah, m, ahd}, mx::float32);
+        auto g_f = qwen4_attn_gate(aout, all, ah, ahd, false);
+        auto g_ref = mx::reshape(bf(mx::multiply(mx::reshape(mx::transpose(aout, {0, 2, 1, 3}), {m, ah, ahd}), mx::sigmoid(mx::slice(qg, {0,0,ahd}, {m,ah,2*ahd})))), {m, ah * ahd});
+        auto eg = mx::max(mx::abs(mx::subtract(g_f, g_ref)));
+        // m=1 vs m=9 exact parity
+        auto [q1, k1, v1] = qwen4_attn_prep(mx::slice(all, {0,0}, {1, qdim + 2 * kdim}), qnw, knw, mx::array(&off, {1}, mx::int32), false, ah, akvh, ahd, arot, 10000000.0f, 1e-6f);
+        auto ep1 = mx::max(mx::abs(mx::subtract(q1, mx::slice(q_f, {0,0,0,0}, {1,ah,1,ahd}))));
+        mx::eval({eq, ek, ev, eg, ep1});
+        check(eq.item<float>() < 1e-2f, "attn_prep_q");
+        check(ek.item<float>() < 1e-2f, "attn_prep_k");
+        check(ev.item<float>() == 0.0f, "attn_prep_v");
+        check(eg.item<float>() < 2e-2f, "attn_gate");
+        check(ep1.item<float>() == 0.0f, "attn_prep_m1_m9_exact");
+    }
     check(w2_err.item<float>() < 1e-3f, "moe_topk_sh_wts");
     check(sw2_err.item<float>() < 1e-3f, "moe_topk_sh_sw");
 
@@ -565,6 +617,7 @@ void test_combine_norm_and_router() {
             auto dsw = mx::array(std::vector<float>{0.75f, 0.25f}.data(), {2, 1}, mx::float32);
             auto dact = qwen4_moe_nax_gu(dx, dids, gb, ub);
             auto dout = qwen4_moe_nax_down_combine(dact, dids, dwts, db, dsh, dsw);
+            auto gout = qwen4_moe_nax_grouped(dx, dids, dwts, gb, ub, db, dsh, dsw);
             auto xr = mx::reshape(mx::astype(dx, mx::bfloat16), {2, 1, 1, Kn});
             auto ref_g = mx::squeeze(mx::gather_qmm(xr, ref_gb.weight, *ref_gb.scales, ref_gb.biases, std::nullopt, dids, true, gs, 4, mode), 2);
             auto ref_u = mx::squeeze(mx::gather_qmm(xr, ref_ub.weight, *ref_ub.scales, ref_ub.biases, std::nullopt, dids, true, gs, 4, mode), 2);
@@ -572,8 +625,10 @@ void test_combine_norm_and_router() {
             auto ref_d = mx::squeeze(mx::gather_qmm(mx::expand_dims(mx::astype(ref_act, mx::bfloat16), 2), ref_db.weight, *ref_db.scales, ref_db.biases, std::nullopt, dids, true, gs, 4, mode), 2);
             auto ref_out = mx::add(mx::sum(mx::multiply(mx::astype(ref_d, mx::float32), mx::reshape(dwts, {2, topk_n, 1})), 1), mx::multiply(dsh, dsw));
             auto derr = mx::max(mx::abs(mx::subtract(dout, ref_out)));
-            mx::eval(derr);
+            auto gerr = mx::max(mx::abs(mx::subtract(gout, ref_out)));
+            mx::eval(derr, gerr);
             check(derr.item<float>() < 0.1f, mode == "mxfp4" ? "moe_nax_dec_mxfp4" : "moe_nax_dec_affine");
+            check(gerr.item<float>() < 0.1f, mode == "mxfp4" ? "moe_nax_grouped_mxfp4" : "moe_nax_grouped_affine");
 
             // Grouped prefill n=48 (hits 0, 1, >16, >32 tokens per expert)
             const int pn = 48;
@@ -935,6 +990,54 @@ void test_mtp_helpers() {
     const auto loaded_ids = qwen4_read_draft_vocab(dv_path.string(), 248320);
     std::filesystem::remove(dv_path);
     check(loaded_ids == keep_ids, "read_draft_vocab");
+
+    // 5. dflash_kv_heads / dflash_qkv_heads device-pos vs host-pos parity
+    auto kn = mx::ones({128}, mx::float32);
+    auto qn = mx::ones({128}, mx::float32);
+    auto kv_in = mx::astype(mx::random::normal({4, 2 * 2 * 128}), mx::bfloat16);
+    auto qkv_in = mx::astype(mx::random::normal({8, (16 + 2 * 2) * 128}), mx::bfloat16);
+    auto pos_dev = mx::array(37, mx::int32);
+    auto [kh, vh] = dflash_kv_heads(kv_in, kn, 2, 37, 1e-6f, 1e7f);
+    auto [kd, vd] = dflash_kv_heads(kv_in, kn, 2, pos_dev, 1e-6f, 1e7f);
+    auto [qh, kh2, vh2] = dflash_qkv_heads(qkv_in, qn, kn, 16, 2, 37, 1e-6f, 1e7f);
+    auto [qd, kd2, vd2] = dflash_qkv_heads(qkv_in, qn, kn, 16, 2, pos_dev, 1e-6f, 1e7f);
+    mx::eval({kh, vh, kd, vd, qh, kh2, vh2, qd, kd2, vd2});
+    check(mx::array_equal(kh, kd).item<bool>() && mx::array_equal(vh, vd).item<bool>(), "dflash_kv_heads_dev_pos");
+    check(mx::array_equal(qh, qd).item<bool>() && mx::array_equal(kh2, kd2).item<bool>() &&
+              mx::array_equal(vh2, vd2).item<bool>(), "dflash_qkv_heads_dev_pos");
+
+    // 6. qwen4_moe_grouped_u8 parity vs qwen4_moe_gu + qwen4_moe_down_combine
+    const int E = 32, K = 512, O_mid = 512, topk = 8, n_tok = 8;
+    auto mk_bank = [&](int rows, int cols, const std::string& mode, int group) {
+        auto w = mx::astype(mx::multiply(mx::random::normal({E, rows, cols}), mx::array(0.05f)), mx::bfloat16);
+        auto q = mx::quantize(w, group, 4, mode);
+        mx::eval(q);
+        std::optional<mx::array> bi = mode == "affine" ? std::optional<mx::array>(q[2]) : std::nullopt;
+        return Qwen4ExpertBank{q[0], q[1], bi, group, 4, mode, 0, 0, 0, rows, cols};
+    };
+    auto x8 = mx::random::normal({n_tok, K}), sh8 = mx::random::normal({n_tok, K}), sw8 = mx::ones({n_tok, 1});
+    std::vector<uint32_t> idv(size_t(n_tok * topk));
+    for (int t = 0; t < n_tok; ++t)
+        for (int s = 0; s < topk; ++s) idv[size_t(t * topk + s)] = uint32_t((t * 3 + s) % E);
+    auto ids8 = mx::array(idv.data(), {n_tok, topk}, mx::uint32);
+    auto wts8 = mx::full({n_tok, topk}, 0.125f, mx::float32);
+    for (const auto& [md, grp] : std::vector<std::pair<std::string, int>>{{"mxfp4", 32}, {"affine", 64}}) {
+        auto gb = mk_bank(O_mid, K, md, grp), ub = mk_bank(O_mid, K, md, grp), db = mk_bank(K, O_mid, md, grp);
+        auto ref = qwen4_moe_down_combine(qwen4_moe_gu(x8, ids8, gb, ub), ids8, wts8, db, sh8, sw8);
+        auto got = qwen4_moe_grouped_u8(x8, ids8, wts8, gb, ub, db, sh8, sw8);
+        auto diff = mx::max(mx::abs(mx::subtract(ref, got)));
+        mx::eval(diff);
+        check(diff.item<float>() < 1e-5f, ("moe_grouped_u8_" + md).c_str());
+        if (m5_matrix_unit() && md == "mxfp4") {
+            qwen4_pack_nax_experts(gb, true);
+            qwen4_pack_nax_experts(ub, true);
+            qwen4_pack_nax_experts(db, true);
+            auto gn = qwen4_moe_nax_prefill(x8, ids8, wts8, gb, ub, db, sh8, sw8);
+            auto d2 = mx::max(mx::abs(mx::subtract(ref, gn)));
+            mx::eval(d2);
+            check(d2.item<float>() < 5e-2f, "moe_nax_prefill_n8");
+        }
+    }
 }
 
 }  // namespace

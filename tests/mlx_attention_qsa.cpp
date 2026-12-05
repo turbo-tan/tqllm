@@ -160,6 +160,25 @@ int main() {
         failures += !near;
         std::printf("%s ATTENTION_QSA int8 rows vs BF16 cache rows: max abs diff %.2e (max %.3f)\n", near ? "PASS" : "FAIL", e8, m8);
     }
+    // (6) float16 block keys (`blocks` F16 == cast F32 reference) + 8-row QSA (`halves == 1`) + causal plan
+    {
+        const int prefix = kQsaFrom + 3616;
+        auto blocks16 = mx::astype(blocks, mx::float16);
+        auto blocks16_f32 = mx::astype(blocks16, mx::float32);
+        mx::eval(blocks16, blocks16_f32);
+        const QsaRows all16{mx::slice(iq, {0, 0, 0}, {8, kQsaHeads, kQsaDim}), blocks16};
+        const QsaRows all32{mx::slice(iq, {0, 0, 0}, {8, kQsaHeads, kQsaDim}), blocks16_f32};
+        auto q8 = mx::slice(q, {0, 0, 0, 0}, {1, heads, 8, dim});
+        auto out16 = decode_attention_exact(q8, k, v, scale, prefix + 8, nullptr, &all16);
+        auto out32 = decode_attention_exact(q8, k, v, scale, prefix + 8, nullptr, &all32);
+        const bool match_f16 = mx::array_equal(out16, out32).item<bool>();
+        auto p_ref = exact_rows_plan(prefix, 8, nullptr);
+        auto p_fast = exact_rows_plan_causal(prefix, 8);
+        const bool match_plan = mx::array_equal(p_ref, p_fast).item<bool>();
+        failures += !(match_f16 && match_plan);
+        std::printf("%s ATTENTION_QSA float16_blocks=%d causal_plan=%d\n",
+                    (match_f16 && match_plan) ? "PASS" : "FAIL", int(match_f16), int(match_plan));
+    }
     std::printf(failures ? "ATTENTION_QSA_FAIL\n" : "ATTENTION_QSA_PASS\n");
     return failures ? 1 : 0;
 }

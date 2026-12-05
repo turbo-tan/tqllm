@@ -7,6 +7,7 @@
 // and the keys from T(x) to the row (16 to 79) stay dense in the exact loop. A row is sparse when T(x) >= `from`;
 // below that it runs the dense exact kernel. Every value a row uses depends only on its own query and the committed
 // cache, in a fixed order, so a tree row equals its one-token step bit for bit.
+#include "matrix_unit.hpp"
 #include "threadgroup_fit.hpp"
 #include <mlx/mlx.h>
 #include <algorithm>
@@ -16,7 +17,7 @@
 #include <vector>
 
 namespace tqllm::mlx_backend {
-constexpr int kQsaBlock = 4, kQsaPick = 512, kQsaHeads = 4, kQsaDim = 128, kQsaRope = 64, kQsaChunks = 4, kQsaSplit = 8;
+constexpr int kQsaBlock = 4, kQsaPick = 512, kQsaHeads = 4, kQsaDim = 128, kQsaRope = 64, kQsaChunks = 16, kQsaSplit = 8;
 constexpr int kQsaFrom = 49152;  // default --qsa-from: below 48K keys the dense 16-row kernel reads about as much (j1887)
 
 struct QsaLayer {
@@ -37,6 +38,50 @@ struct QsaRows {
 // m is, so a verify row and its AR step get the same bits.
 inline mlx::core::array qsa_project(const mlx::core::array& x, const mlx::core::array& w, int o0, int count) {
     namespace mx = mlx::core;
+    const int m = x.shape(0), hidden = x.shape(1);
+    if (hidden % (64 * kQsaSplit)) throw std::invalid_argument("QSA projection: hidden size must split into 64-wide slices");
+    if (count % 32 == 0 && w.dtype() == mx::float16 && m5_matrix_unit()) {
+        static const std::string header = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n";
+        static auto nax = mx::fast::metal_kernel("tqllm_qsa_project_nax", {"X", "W", "P"}, {"Y"}, R"METAL(
+        using namespace mpp::tensor_ops;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint ob = (threadgroup_position_in_grid.y * 4u + sg) * 32u;
+        const uint split = threadgroup_position_in_grid.z % uint(SPLIT);
+        const uint r0 = (threadgroup_position_in_grid.z / uint(SPLIT)) * 16u;
+        const int M = P[0], O0 = P[1], N = P[2];
+        if (int(ob) >= N) return;
+        constexpr int SLICE = H / SPLIT;
+        const int k0 = int(split) * SLICE;
+        tensor<device half, dextents<int32_t, 2>, tensor_inline> tX((device half*)X + size_t(r0) * uint(H), dextents<int32_t, 2>(H, 16));
+        tensor<device half, dextents<int32_t, 2>, tensor_inline> tW((device half*)W + size_t(O0 + int(ob)) * uint(H), dextents<int32_t, 2>(H, 32));
+        constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, execution_simdgroup> op;
+        auto xs0 = tX.template slice<64, 16>(k0, 0);
+        auto ws0 = tW.template slice<64, 32>(k0, 0);
+        auto acc = op.template get_destination_cooperative_tensor<
+            metal::remove_addrspace_t<decltype(xs0)>, metal::remove_addrspace_t<decltype(ws0)>, float>();
+        for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+        for (int k = 0; k < SLICE; k += 64) {
+            auto lx = tX.template slice<64, 16>(k0 + k, 0);
+            auto lw = tW.template slice<64, 32>(k0 + k, 0);
+            op.run(lx, lw, acc);
+        }
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto idx = acc.get_multidimensional_index(i);
+            const uint r = r0 + uint(idx[1]), c = ob + uint(idx[0]);
+            if (r < uint(M) && c < uint(N))
+                Y[(size_t(split) * uint(M) + r) * uint(N) + c] = acc[i];
+        }
+)METAL", header);
+        const int mpad = ((m + 15) / 16) * 16;
+        auto x16 = x.dtype() == mx::float16 ? x : mx::astype(x, mx::float16);
+        if (m < mpad) x16 = mx::concatenate({x16, mx::zeros({mpad - m, hidden}, mx::float16)}, 0);
+        const std::vector<int32_t> p = {m, o0, count};
+        return nax({mx::contiguous(x16), w, mx::array(p.data(), {3}, mx::int32)}, {{kQsaSplit, m, count}},
+                   {mx::float32}, {128, (count + 127) / 128, (mpad / 16) * kQsaSplit}, {128, 1, 1},
+                   {{"H", hidden}, {"SPLIT", kQsaSplit}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+    }
     static auto kernel = mx::fast::metal_kernel("tqllm_qsa_project", {"X", "W", "P"}, {"Y"}, R"METAL(
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
     const uint split = threadgroup_position_in_grid.z % uint(SPLIT), r0 = threadgroup_position_in_grid.z / uint(SPLIT) * 16u;
@@ -68,8 +113,6 @@ inline mlx::core::array qsa_project(const mlx::core::array& x, const mlx::core::
             if (lane == 0u && ob + k < uint(N) && r0 + i < uint(M)) Y[(size_t(split) * uint(M) + r0 + i) * uint(N) + ob + k] = v;
         }
 )METAL");
-    const int m = x.shape(0), hidden = x.shape(1);
-    if (hidden % (64 * kQsaSplit)) throw std::invalid_argument("QSA projection: hidden size must split into 64-wide slices");
     const std::vector<int32_t> p = {m, o0, count};
     return kernel({mx::contiguous(mx::astype(x, mx::float32)), w, mx::array(p.data(), {3}, mx::int32)}, {{kQsaSplit, m, count}},
                   {mx::float32}, {256, (count + 31) / 32, (m + 15) / 16 * kQsaSplit}, {256, 1, 1},
@@ -131,19 +174,26 @@ inline mlx::core::array qsa_select(const mlx::core::array& q, const mlx::core::a
     const uint tid = thread_position_in_threadgroup.x, b0 = threadgroup_position_in_grid.x * 16u, half_ = threadgroup_position_in_grid.y;
     const uint NB = uint(P[2]);
     threadgroup float q[8 * 512];
-    threadgroup float kb[16 * 129];
-    for (uint i = tid; i < 4096u; i += 128u) q[i] = Q[half_ * 4096u + i];
-    for (uint i = tid; i < 2048u; i += 128u) {
-        const uint b = b0 + (i >> 7);
-        kb[(i >> 7) * 129u + (i & 127u)] = b < NB ? BLK[size_t(b) * 128u + (i & 127u)] : 0.0f;
+    threadgroup float kb[16 * 132];
+    for (uint i = tid; i < 1024u; i += 128u) ((threadgroup float4*)q)[i] = ((const device float4*)(Q + half_ * 4096u))[i];
+    for (uint i = tid; i < 512u; i += 128u) {
+        const uint blk_i = i >> 5, e4 = i & 31u, b = b0 + blk_i;
+        float4 kv = float4(0.0f);
+        if (b < NB) {
+            if (IS_F16) kv = float4(((const device half4*)(BLK + size_t(b) * 128u))[e4]);
+            else kv = ((const device float4*)(BLK + size_t(b) * 128u))[e4];
+        }
+        ((threadgroup float4*)(kb + blk_i * 132u))[e4] = kv;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint bl = tid & 15u, r = tid >> 4, b = b0 + bl, t = half_ * 8u + r;
     if (b >= NB) return;
+    const threadgroup float4* k4 = (const threadgroup float4*)(kb + bl * 132u);
     float s = 0.0f;
     for (uint h = 0; h < 4u; ++h) {
+        const threadgroup float4* q4 = (const threadgroup float4*)(q + r * 512u + h * 128u);
         float d = 0.0f;
-        for (uint e = 0; e < 128u; ++e) d = fma(q[r * 512u + h * 128u + e], kb[bl * 129u + e], d);
+        for (uint e = 0; e < 32u; ++e) d += dot(q4[e], k4[e]);
         s += max(d, 0.0f);
     }
     S[size_t(t) * NB + b] = s * 0.08838834764831845f;  // 128^-0.5; scores >= +0, so their bits order as the values
@@ -156,7 +206,7 @@ inline mlx::core::array qsa_select(const mlx::core::array& q, const mlx::core::a
         for (uint i = tid; i < uint(PICK); i += uint(TG)) SEL[t * uint(PICK) + i] = -1;
         return;
     }
-    const uint nb = uint(T) / 4u;
+    const uint nb = uint(T) / 4u, nsg = uint(TG) >> 5;
     const device float* S = SC + size_t(t) * uint(P[2]);
     // radix select of the PICK-th largest bit pattern, 8 bits at a time from the top
     threadgroup atomic_uint hist[256];
@@ -188,6 +238,7 @@ inline mlx::core::array qsa_select(const mlx::core::array& q, const mlx::core::a
     if (tid == 0u) {base[0] = 0u; base[1] = 0u;}
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint c0 = 0; c0 < nb; c0 += uint(TG)) {
+        if (base[0] >= uint(PICK)) break;
         const uint b = c0 + tid;
         const uint u = b < nb ? as_type<uint>(S[b]) : 0u;
         const bool gt = b < nb && u > thr, eq = b < nb && u == thr;
@@ -206,7 +257,7 @@ inline mlx::core::array qsa_select(const mlx::core::array& q, const mlx::core::a
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {
             uint a = 0u, e = 0u;
-            for (uint w = 0; w < uint(TG) / 32u; ++w) {a += wtake[w]; e += wtie[w];}
+            for (uint w = 0u; w < nsg; ++w) {a += wtake[w]; e += wtie[w];}
             base[0] += a; base[1] += e;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -214,16 +265,18 @@ inline mlx::core::array qsa_select(const mlx::core::array& q, const mlx::core::a
 )METAL");
     const std::vector<int32_t> p = {n, from, nbmax};
     const auto P = mx::array(p.data(), {3}, mx::int32);
-    auto sc = scores({mx::contiguous(q), blocks, P}, {{16, nbmax}}, {mx::float32}, {128 * ((nbmax + 15) / 16), 2, 1}, {128, 1, 1},
-                     {}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+    const int halves = (n > 0 && n <= 8) ? 1 : 2;
+    const int is_f16 = blocks.dtype() == mx::float16 ? 1 : 0;
+    auto sc = scores({mx::contiguous(q), blocks, P}, {{halves * 8, nbmax}}, {mx::float32}, {128 * ((nbmax + 15) / 16), halves, 1}, {128, 1, 1},
+                     {{"IS_F16", is_f16}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
     if (threads != 0 && (threads < 32 || threads > 1024 || (threads & (threads - 1))))
         throw std::invalid_argument("qsa_select threads: a power of two in 32 .. 1024");
     auto select = [&](const mx::array& s, const mx::array& pl, const mx::array& p, int tg) {
         return kernel({s, pl, p}, {{16, kQsaPick}}, {mx::int32}, {tg, 16, 1}, {tg, 1, 1}, {{"PICK", kQsaPick}, {"PW", pw}, {"TG", tg}},
                       std::nullopt, false, mx::Device(mx::Device::gpu))[0];
     };
-    // the largest threadgroup the selection runs at on this GPU (#55): once per plan width, on rows that select nothing
-    const int tg = threads > 0 ? threads : fit_threadgroup("QSA block selection", std::to_string(pw), {1024, 512, 256, 128, 64, 32}, [&](int t) {
+    // the largest threadgroup up to 256 the selection runs at on this GPU (fewer warps per barrier at small n)
+    const int tg = threads > 0 ? threads : fit_threadgroup("QSA block selection", std::to_string(pw), {256, 128, 64, 32}, [&](int t) {
         const std::vector<int32_t> none = {0, 0, 1};
         mx::eval(select(mx::zeros({16, 1}, mx::float32), mx::zeros({16 * pw}, mx::int32), mx::array(none.data(), {3}, mx::int32), t));
     });
@@ -248,25 +301,44 @@ inline std::vector<mlx::core::array> qsa_partials(const mlx::core::array& qb, co
     for (uint i = 0; i < 8u; ++i) acc[i] = 0.0f;
     float m = -INFINITY, l = 0.0f;
     if (int(t) < N && T >= P[1]) {
-        const device bfloat16_t* qr = QB + (size_t(kh) * uint(RKH) + h * 16u + t) * 256u + lane * 8u;
-        float qv[8];
-        for (uint i = 0; i < 8u; ++i) qv[i] = float(qr[i]);
+        const device ushort4* q4 = (const device ushort4*)(QB + (size_t(kh) * uint(RKH) + h * 16u + t) * 256u + lane * 8u);
+        const ushort4 qa = q4[0], qb = q4[1];
+        const float4 qf0(as_type<float>(uint(qa.x) << 16), as_type<float>(uint(qa.y) << 16),
+                         as_type<float>(uint(qa.z) << 16), as_type<float>(uint(qa.w) << 16));
+        const float4 qf1(as_type<float>(uint(qb.x) << 16), as_type<float>(uint(qb.y) << 16),
+                         as_type<float>(uint(qb.z) << 16), as_type<float>(uint(qb.w) << 16));
         const float sc = SC;
-        for (uint j = c * uint(SPAN); j < (c + 1u) * uint(SPAN); ++j) {
-            const uint key = uint(SEL[t * uint(PICK) + (j >> 2)]) * 4u + (j & 3u);
-            const size_t row = (size_t(kh) * uint(CAP) + key) * 256u + lane * 8u;
-            float d = 0.0f;
-            for (uint i = 0; i < 8u; ++i) d = fma(qv[i], float(K[row + i]), d);
-            const float s = simd_sum(d) * sc;
-            if (s > m) {
-                const float a = m == -INFINITY ? 0.0f : exp(m - s);
-                l = l * a + 1.0f;
-                for (uint i = 0; i < 8u; ++i) acc[i] = acc[i] * a + float(V[row + i]);
-                m = s;
-            } else {
-                const float p = exp(s - m);
-                l += p;
-                for (uint i = 0; i < 8u; ++i) acc[i] = fma(p, float(V[row + i]), acc[i]);
+        for (uint blk = c * uint(BLK_SPAN); blk < (c + 1u) * uint(BLK_SPAN); ++blk) {
+            const uint key0 = uint(SEL[t * uint(PICK) + blk]) * 4u;
+            const size_t base_row = (size_t(kh) * uint(CAP) + key0) * 256u + lane * 8u;
+            const device ushort4* kp = (const device ushort4*)(K + base_row);
+            float p[4];
+            for (uint k = 0u; k < 4u; ++k) {
+                const ushort4 ka = kp[k * 64u], kb_ = kp[k * 64u + 1u];
+                const float4 kf0(as_type<float>(uint(ka.x) << 16), as_type<float>(uint(ka.y) << 16),
+                                 as_type<float>(uint(ka.z) << 16), as_type<float>(uint(ka.w) << 16));
+                const float4 kf1(as_type<float>(uint(kb_.x) << 16), as_type<float>(uint(kb_.y) << 16),
+                                 as_type<float>(uint(kb_.z) << 16), as_type<float>(uint(kb_.w) << 16));
+                p[k] = simd_sum(dot(qf0, kf0) + dot(qf1, kf1)) * sc;
+            }
+            const float nm = max(m, max(max(p[0], p[1]), max(p[2], p[3])));
+            const float a = m == -INFINITY ? 0.0f : fast::exp(m - nm);
+            l *= a;
+            for (uint i = 0u; i < 8u; ++i) acc[i] *= a;
+            m = nm;
+            const device ushort4* vp = (const device ushort4*)(V + base_row);
+            for (uint k = 0u; k < 4u; ++k) {
+                const float pk = fast::exp(p[k] - nm);
+                l += pk;
+                const ushort4 va = vp[k * 64u], vb_ = vp[k * 64u + 1u];
+                const float4 vf0(as_type<float>(uint(va.x) << 16), as_type<float>(uint(va.y) << 16),
+                                 as_type<float>(uint(va.z) << 16), as_type<float>(uint(va.w) << 16));
+                const float4 vf1(as_type<float>(uint(vb_.x) << 16), as_type<float>(uint(vb_.y) << 16),
+                                 as_type<float>(uint(vb_.z) << 16), as_type<float>(uint(vb_.w) << 16));
+                acc[0] = fma(pk, vf0.x, acc[0]); acc[1] = fma(pk, vf0.y, acc[1]);
+                acc[2] = fma(pk, vf0.z, acc[2]); acc[3] = fma(pk, vf0.w, acc[3]);
+                acc[4] = fma(pk, vf1.x, acc[4]); acc[5] = fma(pk, vf1.y, acc[5]);
+                acc[6] = fma(pk, vf1.z, acc[6]); acc[7] = fma(pk, vf1.w, acc[7]);
             }
         }
     }
@@ -277,8 +349,127 @@ inline std::vector<mlx::core::array> qsa_partials(const mlx::core::array& qb, co
     const std::vector<int32_t> p = {n, from, cap};
     return kernel({qb, k, v, sel, plan, mx::array(p.data(), {3}, mx::int32), sc},
                   {{kvh, kQsaChunks, rkh, 256}, {kvh, kQsaChunks, rkh}, {kvh, kQsaChunks, rkh}}, {mx::float32, mx::float32, mx::float32},
-                  {32 * gqa * kQsaChunks, 16, kvh}, {32 * gqa, 1, 1},
-                  {{"NCH", kQsaChunks}, {"SPAN", kQsaPick * kQsaBlock / kQsaChunks}, {"PICK", kQsaPick}, {"PW", pw}, {"RKH", rkh}},
+                  {32 * gqa * kQsaChunks, n, kvh}, {32 * gqa, 1, 1},
+                  {{"NCH", kQsaChunks}, {"BLK_SPAN", kQsaPick / kQsaChunks}, {"PICK", kQsaPick}, {"PW", pw}, {"RKH", rkh}},
                   std::nullopt, false, mx::Device(mx::Device::gpu));
+}
+// Tiled sparse prefill attention using QSA block scores: tiles queries in kTile=128 rows, scores representative
+// queries per tile via fast FP16 matmul against blocks, selects top kQsaPick=512 far blocks + causal local window,
+// gathers BF16 K/V tiles + boolean causal mask, and runs batched mx::fast::scaled_dot_product_attention.
+inline mlx::core::array prefill_attention_qsa(
+    const mlx::core::array& q, const mlx::core::array& k, const mlx::core::array& v,
+    float scale, int need, const QsaRows& qrows, int start) {
+    namespace mx = mlx::core;
+    constexpr int kTile = 256, kReps = 16, kLocalWin = 256, kFar = kQsaPick * kQsaBlock;
+    const int heads = q.shape(1), m = q.shape(2), dim = q.shape(3), kvh = k.shape(1);
+    const bool exact_causal = (m % kTile == 0) && (start % kQsaBlock == 0) && (start >= kLocalWin);
+    const int kMaxLoc = exact_causal ? (kLocalWin + kTile) : (kLocalWin + kTile + kQsaBlock);
+    const int kMaxK = kFar + kMaxLoc;
+    const int T = (m + kTile - 1) / kTile;
+    const size_t nt = static_cast<size_t>(T);
+    std::vector<int32_t> rep_idx(nt * kReps);
+    std::vector<int32_t> far_ends(nt), end_pos(nt), q_starts(nt), nb_list(nt);
+    for (int t = 0; t < T; ++t) {
+        const int q0 = t * kTile, q1 = std::min(m, q0 + kTile), len = q1 - q0;
+        const int fe = std::max(0, ((start + q0 - kLocalWin) / kQsaBlock) * kQsaBlock);
+        far_ends[size_t(t)] = fe;
+        end_pos[size_t(t)] = start + q1;
+        q_starts[size_t(t)] = start + q0;
+        nb_list[size_t(t)] = fe / kQsaBlock;
+        if (t == T - 1 && len <= kReps) {
+            for (int r = 0; r < kReps; ++r) rep_idx[size_t(t) * kReps + size_t(r)] = q0 + std::min(len - 1, r);
+        } else if (t == T - 1) {
+            const int dense = 12, early = kReps - dense;
+            for (int r = 0; r < early; ++r) {
+                rep_idx[size_t(t) * kReps + size_t(r)] = q0 + (r * (len - dense)) / early;
+            }
+            for (int r = 0; r < dense; ++r) {
+                rep_idx[size_t(t) * kReps + size_t(early + r)] = q1 - dense + r;
+            }
+        } else {
+            for (int r = 0; r < kReps; ++r) {
+                rep_idx[size_t(t) * kReps + size_t(r)] = q0 + std::min(len - 1, (r * len) / kReps);
+            }
+        }
+    }
+    const int nb_max = nb_list.back();
+    auto q_rep = mx::astype(mx::take(qrows.q, mx::array(rep_idx.data(), {T * kReps}, mx::int32), 0), mx::float16);
+    auto bk_sub = mx::slice(qrows.blocks, {0, 0}, {nb_max, kQsaDim});
+    auto bk_t = mx::transpose(bk_sub.dtype() == mx::float16 ? bk_sub : mx::astype(bk_sub, mx::float16));
+    std::vector<mx::array> sc_parts;
+    for (int t0 = 0; t0 < T; t0 += 4) {
+        const int ct = std::min(4, T - t0);
+        auto qr_c = mx::reshape(mx::slice(q_rep, {t0 * kReps, 0, 0}, {(t0 + ct) * kReps, kQsaHeads, kQsaDim}),
+                                {ct * kReps * kQsaHeads, kQsaDim});
+        auto dots = mx::matmul(qr_c, bk_t);
+        auto sc = mx::sum(mx::maximum(mx::reshape(dots, {ct, kReps, kQsaHeads, nb_max}), mx::array(0.0f, mx::float16)), 2);
+        sc_parts.push_back(mx::astype(mx::max(sc, 1), mx::float32));
+    }
+    auto tile_sc = sc_parts.size() == 1 ? sc_parts[0] : mx::concatenate(sc_parts, 0);
+    auto valid_b = mx::less(mx::reshape(mx::arange(nb_max, mx::int32), {1, nb_max}),
+                            mx::reshape(mx::array(nb_list.data(), {T}, mx::int32), {T, 1}));
+    auto masked_sc = mx::where(valid_b, tile_sc, mx::array(-1e9f, mx::float32));
+    auto top_idx = mx::astype(mx::slice(mx::argpartition(mx::negative(masked_sc), kQsaPick - 1, -1), {0, 0}, {T, kQsaPick}),
+                              mx::uint32);
+
+    static auto gather_k = mx::fast::metal_kernel(
+        "tqllm_qsa_prefill_gather", {"K", "V", "TOP", "FAR", "ENDP"}, {"KG", "VG"}, R"METAL(
+    const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint ks0 = threadgroup_position_in_grid.x * 4u, t = threadgroup_position_in_grid.y;
+    const uint far = uint(FAR[t]), endp = uint(ENDP[t]);
+    for (uint koff = 0u; koff < 4u; ++koff) {
+        const uint ks = ks0 + koff;
+        if (ks >= uint(KMAX)) break;
+        const uint src = ks < uint(KFAR)
+            ? TOP[size_t(t) * uint(KPICK) + (ks >> 2)] * 4u + (ks & 3u)
+            : far + (ks - uint(KFAR));
+        device ushort4* dk = (device ushort4*)KG + ((size_t(t) * uint(KVH) + sg) * uint(KMAX) + ks) * uint(D4);
+        device ushort4* dv = (device ushort4*)VG + ((size_t(t) * uint(KVH) + sg) * uint(KMAX) + ks) * uint(D4);
+        if (src < endp) {
+            const device ushort4* sk = (const device ushort4*)K + (size_t(sg) * uint(CAP) + src) * uint(D4);
+            const device ushort4* sv = (const device ushort4*)V + (size_t(sg) * uint(CAP) + src) * uint(D4);
+            for (uint j = lane; j < uint(D4); j += 32u) { dk[j] = sk[j]; dv[j] = sv[j]; }
+        } else {
+            for (uint j = lane; j < uint(D4); j += 32u) { dk[j] = ushort4(0); dv[j] = ushort4(0); }
+        }
+    }
+)METAL");
+    auto far_a = mx::array(far_ends.data(), {T}, mx::int32);
+    auto end_a = mx::array(end_pos.data(), {T}, mx::int32);
+    auto qs_a = mx::array(q_starts.data(), {T}, mx::int32);
+    auto kv_g = gather_k({mx::contiguous(k), mx::contiguous(v), mx::contiguous(top_idx), far_a, end_a},
+                         {{T, kvh, kMaxK, dim}, {T, kvh, kMaxK, dim}}, {mx::bfloat16, mx::bfloat16},
+                         {((kMaxK + 3) / 4) * (32 * kvh), T, 1}, {32 * kvh, 1, 1},
+                         {{"KFAR", kFar}, {"KPICK", kQsaPick}, {"KVH", kvh}, {"KMAX", kMaxK},
+                          {"CAP", k.shape(2)}, {"D4", dim / 4}},
+                         std::nullopt, false, mx::Device(mx::Device::gpu));
+
+    static auto mask_k = mx::fast::metal_kernel(
+        "tqllm_qsa_prefill_mask", {"FAR", "ENDP", "QS"}, {"M"}, R"METAL(
+    const uint ks = thread_position_in_grid.x, r = thread_position_in_grid.y, t = thread_position_in_grid.z;
+    if (ks >= uint(KMAX) || r >= uint(KTILE)) return;
+    bool ok = true;
+    if (ks >= uint(KFAR)) {
+        const int p = FAR[t] + int(ks - uint(KFAR));
+        const int qp = QS[t] + int(r);
+        ok = (p < ENDP[t]) && (p <= qp);
+    }
+    M[((size_t(t) * uint(KTILE) + r) * uint(KMAX)) + ks] = ok;
+)METAL");
+    const int mp = T * kTile;
+    auto qp = mp == m ? q : mx::pad(q, {{0, 0}, {0, 0}, {0, mp - m}, {0, 0}});
+    auto qt = mx::transpose(mx::reshape(qp, {heads, T, kTile, dim}), {1, 0, 2, 3});
+    mx::array out(0.0f);
+    if (exact_causal) {
+        out = mx::fast::scaled_dot_product_attention(qt, kv_g[0], kv_g[1], scale, "causal");
+    } else {
+        auto mask = mask_k({far_a, end_a, qs_a}, {{T, 1, kTile, kMaxK}}, {mx::bool_},
+                           {((kMaxK + 31) / 32) * 32, kTile, T}, {32, 1, 1},
+                           {{"KMAX", kMaxK}, {"KTILE", kTile}, {"KFAR", kFar}},
+                           std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+        out = mx::fast::scaled_dot_product_attention(qt, kv_g[0], kv_g[1], scale, "", mask);
+    }
+    auto merged = mx::reshape(mx::transpose(out, {1, 0, 2, 3}), {1, heads, mp, dim});
+    return mp == m ? merged : mx::slice(merged, {0, 0, 0, 0}, {1, heads, m, dim});
 }
 }  // namespace tqllm::mlx_backend

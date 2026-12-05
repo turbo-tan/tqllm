@@ -38,12 +38,18 @@ keys:
   - name: decode
     value: ""
     doc: "Qwen3.5: decode progress on stderr"
+  - name: df_q8
+    value: ""
+    doc: "Qwen4 MLX DFlash2: use Q8 drafter weights instead of 4-bit NAX (A/B)"
   - name: dflash_rankstats
     value: ""
     doc: "Metal DFlash2: the rank of each accepted token among the drafter's 16 candidates"
   - name: dflash_spec_only
     value: "1"
     doc: "tqmlx-dflash bench: speculative runs only (no plain reference run)"
+  - name: dflash_tap_offset
+    value: "N"
+    doc: "Qwen4 MLX DFlash2: override layer offset added to target_layer_ids for next_attn_mix capture (default 1)"
   - name: dflash_warm_tokens
     value: "N"
     doc: "tqmlx-dflash bench: warm-up runs stop after N tokens"
