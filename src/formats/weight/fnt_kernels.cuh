@@ -68,7 +68,7 @@ template <class C> __device__ __forceinline__ void load_seg_words(const uint32_t
     }
 }
 template <class C> __device__ __forceinline__ uint32_t load_seg_pair(const uint32_t (&E)[5], int j) {
-    if constexpr (C::KB == 8) return tqtk::pair(E, j);
+    if constexpr (std::is_same_v<C, TqtCode>) return tqtk::pair(E, j);  // FNT8 (16-bit window) decodes through C::dec
     else return seg_pair<C>(E, j);
 }
 // Bank-conflict-free bijection on 16 uint4s per (block, tok): both store (lanes 0..7 varying t0, i) and load (varying tok0, t) hit 8 distinct 4-bank slots.
@@ -807,29 +807,6 @@ __global__ void __launch_bounds__(256, 2) k_gemm_gateup(
         put(col,     row0 + g + 8, tot_g[nt][2], tot_u[nt][2]);
         put(col + 1, row0 + g + 8, tot_g[nt][3], tot_u[nt][3]);
     }
-}
-// Rotated FP16 weights (without unrot128) for selected expert slots into [k_experts][out_stride_rows][cols].
-template <class C>
-__global__ void k_dequant_rot_slots(const uint32_t * __restrict__ w, const __half * __restrict__ sc,
-                                    const int * __restrict__ d_slots, int k_experts,
-                                    int rows_per_exp, int cols, __half * __restrict__ out,
-                                    int out_stride_rows, int out_row_off) {
-    const int lane = threadIdx.x & 31;
-    const int64_t t = int64_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
-    const int nb = cols / 128;
-    if (t >= int64_t(k_experts) * rows_per_exp * nb) return;
-    const int b = int(t % nb), r = int((t / nb) % rows_per_exp), ei = int(t / (int64_t(nb) * rows_per_exp));
-    const int sl = d_slots[ei];
-    const int64_t src_row = int64_t(sl) * rows_per_exp + r;
-    float v[4];
-    lane_w<C>(w + (src_row * nb + b) * 2 * C::KB, lane, v);
-    const float s = __half2float(__ldg(sc + src_row * (cols / C::G) + b / C::NB));
-#pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] *= s;
-    const int64_t dst_row = int64_t(ei) * out_stride_rows + out_row_off + r;
-    __half2 * dst = reinterpret_cast<__half2 *>(out + dst_row * cols + b * 128 + 4 * lane);
-    dst[0] = __floats2half2_rn(v[0], v[1]);
-    dst[1] = __floats2half2_rn(v[2], v[3]);
 }
 // FP16 weights in the plain basis: warp per (row, block): decode, scale (FP32 product), unrotate, round
 template <class C>

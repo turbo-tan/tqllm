@@ -1136,47 +1136,6 @@ public:
         }
         return false;
     }
-    bool project_k6h_swiglu(const std::string & gate_name, const std::string & up_name, const float * input,
-                            float * out, __half * out_h, int cols, int rows, int tokens) const {
-        if (tqllm::has_mma_m16n8() || !resident || exact_f32() || cpu_q8_projection || f32_q6_projection || tokens < 1 || tokens > 8 || cols % 256)
-            return false;
-        const auto & tg = file(gate_name).file().tensors.at(gate_name);
-        const auto & tu = file(up_name).file().tensors.at(up_name);
-        if (tg.type != GGML_Q6_K || tu.type != GGML_Q6_K) return false;
-        if (tg.ne != std::vector<uint64_t>{uint64_t(cols), uint64_t(rows)} || tu.ne != tg.ne) return false;
-        auto & rg = resident_[gate_name]; if (!rg) rg = std::make_unique<Resident>();
-        auto & ru = resident_[up_name]; if (!ru) ru = std::make_unique<Resident>();
-        load_native(*rg, gate_name, rows, cols);
-        load_native(*ru, up_name, rows, cols);
-        const bool shared = half_src_ == input && half_count_ == size_t(cols) * tokens;
-        Device<__half> x(shared ? 1 : size_t(cols) * tokens);
-        const __half * xp = shared ? half_ : x.p;
-        if (!shared) tqllm_cuda::vis_f32_to_h(input, x.p, int64_t(x.count), stream_);
-        return tqllm_cuda::volta::kq_k6_swiglu(static_cast<const uint8_t *>(rg->m.p), rg->m.aux,
-                                               static_cast<const uint8_t *>(ru->m.p), ru->m.aux,
-                                               xp, out, out_h, rows, cols, tokens, stream_);
-    }
-    bool project_k6h_pair(const std::string & na, const std::string & nb, const float * input,
-                          float * ya, float * yb, int cols, int rows_a, int rows_b, int tokens) const {
-        if (tqllm::has_mma_m16n8() || !resident || exact_f32() || cpu_q8_projection || f32_q6_projection || tokens < 1 || tokens > 8 || cols % 256)
-            return false;
-        const auto & ta = file(na).file().tensors.at(na);
-        const auto & tb = file(nb).file().tensors.at(nb);
-        if (ta.type != GGML_Q6_K || tb.type != GGML_Q6_K) return false;
-        if (ta.ne != std::vector<uint64_t>{uint64_t(cols), uint64_t(rows_a)} || tb.ne != std::vector<uint64_t>{uint64_t(cols), uint64_t(rows_b)})
-            return false;
-        auto & ra = resident_[na]; if (!ra) ra = std::make_unique<Resident>();
-        auto & rb = resident_[nb]; if (!rb) rb = std::make_unique<Resident>();
-        load_native(*ra, na, rows_a, cols);
-        load_native(*rb, nb, rows_b, cols);
-        const bool shared = half_src_ == input && half_count_ == size_t(cols) * tokens;
-        Device<__half> x(shared ? 1 : size_t(cols) * tokens);
-        const __half * xp = shared ? half_ : x.p;
-        if (!shared) tqllm_cuda::vis_f32_to_h(input, x.p, int64_t(x.count), stream_);
-        return tqllm_cuda::volta::kq_k6_pair(static_cast<const uint8_t *>(ra->m.p), ra->m.aux,
-                                             static_cast<const uint8_t *>(rb->m.p), rb->m.aux,
-                                             xp, ya, yb, rows_a, rows_b, cols, tokens, stream_);
-    }
     static int dense_int8_mode() { static const int v = std::getenv("TQFN_DENSE_INT8") ? std::atoi(std::getenv("TQFN_DENSE_INT8")) : 0; return v; }
     // output_h: FP16 output instead of `output` (null then). The dense FP16 GEMM rounds its fp32 sums to FP16 once; every
     // other path computes fp32 and converts.
