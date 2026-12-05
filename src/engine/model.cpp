@@ -81,7 +81,14 @@ std::vector<uint32_t> Model::spec_finish(uint64_t * stats) { return impl_->e->sp
 bool Model::spec_cut(int slot) const { return impl_->e->spec_cut(slot); }
 const std::vector<uint32_t> & Model::spec_tokens(int slot) const { return impl_->e->spec_tokens(slot); }
 uint32_t Model::prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const { return impl_->e->prefix_reuse(slot, prompt); }
+uint32_t Model::prefix_reuse(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const {
+    return impl_->e->prefix_reuse(slot, prompt, images);
+}
 bool Model::share_kept(int slot, const std::vector<uint32_t> & prompt) { select_slot(slot); return impl_->e->share_kept(prompt); }
+bool Model::share_kept(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) {
+    select_slot(slot);
+    return impl_->e->share_kept(prompt, images);
+}
 std::unique_ptr<StateBlob> Model::export_state(int slot) { return impl_->e->export_state(slot); }
 std::string Model::import_state(int slot, const StateBlob & blob) { return impl_->e->import_state(slot, blob); }
 std::unique_ptr<StateBlob> Model::export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) { return impl_->e->export_state_for(prompt, entity); }

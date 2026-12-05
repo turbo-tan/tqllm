@@ -208,7 +208,7 @@ void FlashNextEngine::set_prompt_images(const std::vector<PromptImage> & images)
     std::vector<SlotState::PendingImage> pend;
     for (const auto & im : images) {
         require(im.emb && im.nx > 0 && im.ny > 0, "image embeddings missing");
-        SlotState::PendingImage p; p.at = int(im.at); p.nx = im.nx; p.ny = im.ny;
+        SlotState::PendingImage p; p.at = int(im.at); p.nx = im.nx; p.ny = im.ny; p.key = im.key;
         p.emb.resize(size_t(im.nx) * size_t(im.ny) * size_t(H));  // the encoder's rows are model-width (mmproj out_hidden)
         ck(cudaMemcpy(p.emb.data(), im.emb, p.emb.size() * sizeof(float), cudaMemcpyDeviceToHost));
         pend.push_back(std::move(p));
@@ -276,21 +276,20 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
 void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count) {
     if (auto * e = ep_helper()) e->request_begin();  // before the lock: rank 0's forwards already sent finish first
     const auto lk = ep_lock(); S().serving_ = true;
-    // an image prompt (set_prompt_images) is read afresh and leaves no kept state: caching() is off while it runs
     const auto images = std::exchange(S().img_pending_, {});
-    S().images_ = !images.empty();
-    if (sharing()) park_swap(prompt);
+    const auto cur_imgs = tqllm::make_image_span_keys(images);
+    if (sharing()) park_swap(prompt, cur_imgs);
     static std::map<int, std::vector<int>> bank_keep;  // lent trunk banks: their resident experts before the prompt
     auto & checkpoint = *f_.cp; const auto & c = checkpoint.config;
     require(!prompt.empty() && prompt.size() + count + 16 <= slot_context(), "prompt plus max_tokens exceeds the slot context");
     // a chat prompt (turn chunks) resumes only at a kept message start, never from the last reply's own state (live_)
     const bool chat = turns() && turn_prompt(prompt, f_.cp->run.im_start);
-    int P0 = !caching() ? 0 : chat ? (S().model_ ? reusable_prefix(S().seq_, S().snap_, prompt) : 0) : reuse(S(), prompt);  // prompt positions [0, P0) come from this slot's last request
+    int P0 = !caching() ? 0 : chat ? (S().model_ ? reusable_prefix(S().seq_, S().imgs_, S().snap_, prompt, cur_imgs) : 0) : reuse(S(), prompt, cur_imgs);  // prompt positions [0, P0) come from this slot's last request
     // the state before an idle prefill (prefill_ahead): the client sent the answer back otherwise than expected
-    if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().alt_seq_, S().alt_snap_, prompt))) S().swap_alt();
+    if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().alt_seq_, S().alt_imgs_, S().alt_snap_, prompt, cur_imgs))) S().swap_alt();
     // the same message with more text in it: the state kept at its last grid boundary (turn_grid_kept_at)
-    if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().block_seq_, S().block_snap_, prompt))) { S().swap_block(); S().drop_block(); }
-    if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().grid_seq_, S().grid_snap_, prompt))) { S().swap_grid(); S().drop_grid(); }
+    if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().block_seq_, S().block_imgs_, S().block_snap_, prompt, cur_imgs))) { S().swap_block(); S().drop_block(); }
+    if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().grid_seq_, S().grid_imgs_, S().grid_snap_, prompt, cur_imgs))) { S().swap_grid(); S().drop_grid(); }
     if (!S().stash_) S().drop_alt();
     // a kept sequence has the capacity of the request that built it (cached_sequence_rows / multi_sequence_rows): a request
     // it does not hold grows it (kept_sequence_rows); only when the memory cannot hold that is the prompt read afresh
@@ -415,6 +414,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     S().model_->mtp_experts = f_.mtp_cache.get();
     bind();
     if (!images.empty()) attach_images(*S().model_, images, prompt);
+    else { S().model_->img_rows.clear(); S().model_->img_emb.clear(); S().model_->rope_mm.reset(); S().model_->rope_mm_positions = 0; }
     const DecodeModel::RopeScope rope_scope(S().model_.get());  // an image prompt's M-RoPE positions for the prefill below
     const std::vector<int> ids(prompt.begin(), prompt.end());
     if (P0) std::fprintf(stderr, "tqllm: prompt cache: %d of %zu prompt tokens reused\n", P0, prompt.size());
@@ -992,9 +992,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     if (f_.cp->rt.profile_decode_req) ck(cudaProfilerStart());
     if (g_arena && tqllm::debug_cstr("arena")) std::fprintf(stderr, "tqllm: prefill %d tokens, arena high %.0f MB of %.0f\n", P, g_arena->high / 1048576.0, g_arena->size / 1048576.0);
     S().done_ = int(S().out_.size()) >= S().generate_ || is_eos(S().out_.back());
-    if (caching()) { S().seq_ = ids; S().snap_ = snap ? snap : keep_snap; if (snap || snap_at_start) S().snap_rows_ = step_rows; }
-    if (caching() && gsnap) { S().grid_seq_ = ids; S().grid_snap_ = gsnap; }
-    if (caching() && bsnap) { S().block_seq_ = ids; S().block_snap_ = bsnap; }
+    if (caching()) { S().seq_ = ids; S().imgs_ = cur_imgs; S().snap_ = snap ? snap : keep_snap; if (snap || snap_at_start) S().snap_rows_ = step_rows; }
+    if (caching() && gsnap) { S().grid_seq_ = ids; S().grid_imgs_ = cur_imgs; S().grid_snap_ = gsnap; }
+    if (caching() && bsnap) { S().block_seq_ = ids; S().block_imgs_ = cur_imgs; S().block_snap_ = bsnap; }
     (void) c;
 }
 
@@ -1002,7 +1002,7 @@ bool FlashNextEngine::prefill_ahead(int s, const std::vector<uint32_t> & prefix)
     if (!turns() || slots_.size() != 1 || s != 0 || f_.cp->run.split || f_.cp->run.experts) return false;
     const auto lk = ep_lock();
     auto & sl = slots_[0];
-    if (!sl.model_ || sl.serving_ || !sl.done_ || sl.snap_ <= 0) return false;
+    if (!sl.model_ || sl.serving_ || !sl.done_ || sl.snap_ <= 0 || !sl.imgs_.empty()) return false;
     std::vector<uint32_t> p = prefix; p.push_back(f_.cp->run.im_start);  // the next message's start: the state is kept there
     const int P0 = reusable_prefix(sl.seq_, sl.snap_, p);
     if (!P0 || int(p.size()) < P0 + 3 || p.size() + 1 + 16 > slot_context()) return false;

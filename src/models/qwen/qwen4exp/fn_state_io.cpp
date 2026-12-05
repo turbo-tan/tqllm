@@ -128,6 +128,7 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s) {
     blob->meta.conv = s.conv_;
     blob->meta.positions = uint32_t(p);
     blob->meta.tokens.assign(s.seq_.begin(), s.seq_.begin() + p + 1);
+    blob->meta.images = tqllm::clip_image_spans(s.imgs_, uint32_t(p));
     blob->meta.layout = state_layout(p);
     return blob;
 }
@@ -220,6 +221,7 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b) {
     m.position = p;
     ck(cudaStreamSynchronize(st));
     s.seq_.assign(b.meta.tokens.begin(), b.meta.tokens.end());
+    s.imgs_ = b.meta.images;
     s.snap_ = p; s.live_ = 0; s.snap_rows_ = 0;
     s.conv_ = b.meta.conv ? b.meta.conv : ++conv_clock_;
     return {};
@@ -238,12 +240,12 @@ void FlashNextEngine::park_init() {
     std::fprintf(stderr, "tqllm: prompt park: up to %d kept conversations outside the slots, pinned host memory min(4 GB, (free - 20 GB) / 2) at each park\n", o.spaces);
 }
 
-int FlashNextEngine::park_best(const std::vector<uint32_t> & prompt, uint64_t * conv) const {
+int FlashNextEngine::park_best(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint64_t * conv) const {
     int best = 0;
     if (conv) *conv = 0;
     if (!park_) return 0;
     park_->for_each([&](const StateMeta & m) {
-        const int n = reusable_prefix(m.tokens, int(m.positions), prompt);
+        const int n = reusable_prefix(m.tokens, m.images, int(m.positions), prompt, cur_imgs);
         if (n > best) { best = n; if (conv) *conv = m.conv; }
     });
     return best;
@@ -273,11 +275,11 @@ size_t FlashNextEngine::park_budget() const {
 
 // before a request on the active slot: if a parked conversation shares more of the prompt than the slot's own kept state,
 // the slot's state is parked and that one is imported into it; a new conversation parks the slot's old one
-void FlashNextEngine::park_swap(const std::vector<uint32_t> & prompt) {
+void FlashNextEngine::park_swap(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs) {
     if (!park_) { static bool tried = false; if (tried) return; tried = true; park_init(); if (!park_) return; }
-    const int own = reuse(S(), prompt);
+    const int own = reuse(S(), prompt, cur_imgs);
     uint64_t conv = 0;
-    const int best = park_best(prompt, &conv);
+    const int best = park_best(prompt, cur_imgs, &conv);
     auto park_out = [&] {
         if (!S().model_ || S().snap_ <= 0) return;
         const size_t budget = park_budget();
@@ -317,7 +319,7 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_state_for(const std::vector<u
     for (size_t s = 0; s < slots_.size(); ++s)
         if (!slots_[s].serving_) { const int n = reuse(slots_[s], prompt); if (n > best) { best = n; slot = int(s); } }
     uint64_t conv = 0;
-    const int parked = park_best(prompt, &conv);
+    const int parked = park_best(prompt, {}, &conv);
     if (parked > best && conv) {  // a copy of the parked state (the parts are shared, read only); the park keeps it
         auto b = park_->take(conv, entity);
         if (!b) return nullptr;  // another entity's state
@@ -354,7 +356,7 @@ void FlashNextEngine::release_state(uint64_t conv) {
     static const bool trace = tqllm::debug_on("park");
     for (size_t i = 0; i < slots_.size(); ++i) {
         auto & s = slots_[i];
-        if (!s.serving_ && s.conv_ == conv) { if (trace) std::fprintf(stderr, "tqllm: park: released conv %llu from slot %zu\n", (unsigned long long) conv, i); s.snap_ = s.live_ = 0; s.seq_.clear(); s.model_.reset(); s.conv_ = 0; }
+        if (!s.serving_ && s.conv_ == conv) { if (trace) std::fprintf(stderr, "tqllm: park: released conv %llu from slot %zu\n", (unsigned long long) conv, i); s.snap_ = s.live_ = 0; s.seq_.clear(); s.imgs_.clear(); s.model_.reset(); s.conv_ = 0; }
     }
 }
 
