@@ -278,7 +278,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     const auto lk = ep_lock(); S().serving_ = true;
     const auto images = std::exchange(S().img_pending_, {});
     const auto cur_imgs = tqllm::make_image_span_keys(images);
-    if (sharing()) park_swap(prompt, cur_imgs);
+    if (sharing()) park_swap(prompt, cur_imgs, count);
     static std::map<int, std::vector<int>> bank_keep;  // lent trunk banks: their resident experts before the prompt
     auto & checkpoint = *f_.cp; const auto & c = checkpoint.config;
     require(!prompt.empty() && prompt.size() + count + 16 <= slot_context(), "prompt plus max_tokens exceeds the slot context");

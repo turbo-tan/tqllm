@@ -116,8 +116,10 @@ class FlashNextEngine final : public tqllm::Engine {
     bool caching() const { return tqllm::flashnext::prompt_cache_keeps(f_.cp->run.prompt_cache, slots_.size()); }
     // turn chunks: the prompt cache is on and the chat template's message-start token is known
     bool turns() const { return caching() && f_.cp->run.im_start != ~0u; }
-    // conversations moving between slots, the park and other boxes: several slots only
-    bool sharing() const { return caching() && slots_.size() > 1; }
+    // conversations moving between slots, the park and other boxes: any slot count (with one slot, clients that take turns
+    // on it keep their conversations in the park; it was several slots only, and every turn of two alternating clients read
+    // its whole prompt again: Qwen4-35B-A3B, 21K / 29K-token agents on one slot, 8.8-12 s per turn)
+    bool sharing() const { return caching(); }
     static int reuse(const SlotState & s, const std::vector<uint32_t> & prompt,
                      const std::vector<tqllm::ImageSpanKey> & cur_imgs = {}) {  // prompt tokens [0, live_ or snap_) are reusable
         return s.model_ ? std::max(reusable_from(s.seq_, s.imgs_, s.live_, s.snap_, prompt, cur_imgs),
@@ -143,14 +145,17 @@ class FlashNextEngine final : public tqllm::Engine {
     // the slot's kept state (snap_) as a conversation state blob, and back into an idle slot (fn_state_io.cpp)
     std::string state_layout(int p) const;
     std::unique_ptr<StateBlob> export_from(SlotState & s);
-    std::string import_into(SlotState & s, const StateBlob & b);
+    // rows: the K/V capacity of the imported sequence (0: the kept position plus room for a next turn, cached_sequence_rows);
+    // not the slot context: a full context's K/V for one imported state took ~3 GB on a 24 GB card
+    std::string import_into(SlotState & s, const StateBlob & b, size_t rows = 0);
     // kept states parked outside the slots (ConversationStateStore "local", the prompt park's rules + a byte budget): a slot
     // a new conversation takes parks its kept state; a follow-up resumes from the park in whichever slot it gets
     std::unique_ptr<tqllm::ConversationStateStore> park_; uint64_t conv_clock_ = 0;
     void park_init();
     size_t park_budget() const;
     int park_best(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint64_t * conv) const;
-    void park_swap(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs = {});  // spec_begin, before the slot's own reuse is decided
+    void park_swap(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint32_t count);  // spec_begin, before the slot's own reuse is decided
+    void park_out();  // the active slot's kept state into the park (when there is room), the slot keeps it too
     void park_note(const char * what, tqllm::ConversationStateStore::Put put) const;
 public:
     std::unique_ptr<StateBlob> export_state(int slot) override;
