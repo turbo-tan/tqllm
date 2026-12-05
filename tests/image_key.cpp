@@ -1,0 +1,60 @@
+#include "core/image_cache_key.hpp"
+#include "models/qwen/qwen4exp/decode_rules.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+static void check(bool ok, const char * msg) {
+    if (!ok) {
+        std::fprintf(stderr, "image_key: FAIL: %s\n", msg);
+        std::exit(1);
+    }
+}
+
+int main() {
+    const std::vector<uint8_t> rgb_a = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const std::vector<uint8_t> rgb_b = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99};
+    const uint64_t ka = tqllm::hash_image_rgb(2, 2, 16, 16, rgb_a.data(), rgb_a.size());
+    const uint64_t kb = tqllm::hash_image_rgb(2, 2, 16, 16, rgb_b.data(), rgb_b.size());
+    const uint64_t kc = tqllm::hash_image_rgb(2, 2, 8, 32, rgb_a.data(), rgb_a.size());
+    check(ka != 0 && kb != 0 && kc != 0, "image hashes are non-zero");
+    check(ka != kb, "different pixels yield different keys");
+    check(ka != kc, "different patch grid yields different keys");
+
+    const std::vector<tqllm::ImageSpanKey> img_a = {{100, 256, 16, 16, ka}};
+    const std::vector<tqllm::ImageSpanKey> img_b = {{100, 256, 16, 16, kb}};
+    const std::vector<tqllm::ImageSpanKey> img_a_shifted = {{104, 256, 16, 16, ka}};
+    const std::vector<tqllm::ImageSpanKey> img_a_unkeyed = {{100, 256, 16, 16, 0}};
+    const std::vector<tqllm::ImageSpanKey> img_a_two = {{100, 256, 16, 16, ka}, {420, 64, 8, 8, kb}};
+
+    // Follow-up turn keeping img_a in history reuses past it.
+    check(tqllm::image_prefix_limit(img_a, img_a, 420) == 420, "same image matches past its span");
+    // Replacing image with same-grid img_b stops right before it (at=100), never false-hits on pad tokens.
+    check(tqllm::image_prefix_limit(img_a, img_b, 420) == 100, "different image with same grid stops before image");
+    // Unkeyed spans must never match across turns past the image.
+    check(tqllm::image_prefix_limit(img_a_unkeyed, img_a_unkeyed, 420) == 100, "unkeyed images never hit");
+    // Shifted placement stops at earlier start.
+    check(tqllm::image_prefix_limit(img_a, img_a_shifted, 420) == 100, "shifted image stops at earlier at");
+    // Stopping before the second diverged image still reuses through the first matching image.
+    check(tqllm::image_prefix_limit(img_a_two, img_a, 500) == 420, "second image missing stops at second image");
+    check(tqllm::image_prefix_limit(img_a, {}, 420) == 100, "text-only prompt stops before cached image");
+    check(tqllm::image_prefix_limit({}, img_a, 420) == 100, "text-only cache stops before new image");
+    check(tqllm::image_prefix_limit(img_a, img_b, 80) == 80, "prefix wholly before image still matches");
+
+    // Verify reusable_prefix / reusable_from overloads (Flash-Next prompt cache).
+    std::vector<uint32_t> seq(500, 7);
+    std::vector<uint32_t> cur(520, 7);
+    check(tqllm::flashnext::reusable_prefix(seq, img_a, 400, cur, img_a) == 400, "snap after matching image hits");
+    check(tqllm::flashnext::reusable_prefix(seq, img_a, 400, cur, img_b) == 0, "snap after replaced image misses");
+    check(tqllm::flashnext::reusable_prefix(seq, img_a, 80, cur, img_b) == 80, "snap before replaced image still hits");
+    check(tqllm::flashnext::reusable_from(seq, img_a, 460, 400, cur, img_b) == 0, "live and snap after replaced image miss");
+    check(tqllm::flashnext::reusable_from(seq, img_a, 460, 400, cur, img_a) == 460, "live after matching image hits");
+
+    // Verify clip_image_spans excludes images starting at or spanning past snapshot boundary.
+    const auto clipped = tqllm::clip_image_spans(img_a_two, 400);
+    check(clipped.size() == 1 && clipped[0].at == 100, "clip keeps only images inside [0, snap)");
+
+    std::printf("image_key: PASS\n");
+    return 0;
+}

@@ -1,6 +1,7 @@
 #pragma once
 #include "monitor.hpp"
 #include "tqllm/model.hpp"
+#include "image_cache_key.hpp"
 #include "tqllm/tokenizer.hpp"
 #include <third_party/nlohmann/json.hpp>
 #if TQLLM_WITH_CUDA
@@ -969,7 +970,7 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
     for (size_t i = 0; i < prompt.size(); ++i)
         if (prompt[i] == v->pad_id) pads.push_back(i);
     if (pads.size() != req.images.size()) return "image placeholders in the text do not match the images";
-    struct Enc { int nx, ny; float * d; };
+    struct Enc { int nx, ny; float * d; uint64_t key; };
     std::vector<Enc> enc;
     auto owned = std::make_shared<std::vector<float *>>();
     images.mem = std::shared_ptr<void>(owned.get(), [owned](void *) {
@@ -992,7 +993,8 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
             owned->push_back(d);
             cudaMemcpyAsync(d, e, n * sizeof(float), cudaMemcpyDeviceToDevice, v->stream);
             if (cudaStreamSynchronize(v->stream) != cudaSuccess) return "vision encoder failed";
-            enc.push_back({nx, ny, d});
+            const uint64_t key = tqllm::hash_image_rgb(w, h, nx, ny, rgb.data(), rgb.size());
+            enc.push_back({nx, ny, d, key});
         }
     }
     std::vector<uint32_t> out;
@@ -1001,7 +1003,7 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
     for (size_t i = 0; i < prompt.size(); ++i) {
         if (k < pads.size() && i == pads[k]) {
             const auto & e = enc[k++];
-            images.spans.push_back({uint32_t(out.size()), e.nx, e.ny, e.d});
+            images.spans.push_back({uint32_t(out.size()), e.nx, e.ny, e.d, e.key});
             out.insert(out.end(), size_t(e.nx) * size_t(e.ny), v->pad_id);
         } else {
             out.push_back(prompt[i]);
