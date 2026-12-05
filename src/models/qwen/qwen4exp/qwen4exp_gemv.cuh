@@ -34,6 +34,23 @@ template<> __device__ __forceinline__ __nv_bfloat16 wr<__nv_bfloat16>(float v) {
 template<class T> __device__ __forceinline__ T img16(float v);
 template<> __device__ __forceinline__ __nv_bfloat16 img16<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
 template<> __device__ __forceinline__ __half img16<__half>(float v) { return __float2half_rn(v); }
+// Shared exact-rounding HC helpers so combine + norm_rs and fused combine_norm_rs emit identical FP32 instructions
+// across compilers (CUDA 13.1 FMA contraction can otherwise differ between unfused and fused callers).
+__device__ __forceinline__ float hc_scatter(float inj, int c) {
+    return __fdiv_rn(2.f, __fadd_rn(1.f, expf(__fdiv_rn(-inj, float(c)))));
+}
+__device__ __forceinline__ float hc_sq_acc(float sum, float v) {
+    return fmaf(v, v, sum);
+}
+__device__ __forceinline__ float hc_sq_acc4(float sum, const float4 & v) {
+    sum = fmaf(v.x, v.x, sum);
+    sum = fmaf(v.y, v.y, sum);
+    sum = fmaf(v.z, v.z, sum);
+    return fmaf(v.w, v.w, sum);
+}
+__device__ __forceinline__ float hc_rsqrt_mean(float sum, int h, float eps) {
+    return rsqrtf(__fadd_rn(__fdiv_rn(sum, float(h)), eps));
+}
 __device__ __forceinline__ float bf16_to_f32_fast(__nv_bfloat16 b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     return __uint_as_float(uint32_t(*reinterpret_cast<const uint16_t *>(&b)) << 16);

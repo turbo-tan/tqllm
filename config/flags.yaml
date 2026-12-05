@@ -219,7 +219,7 @@ flags:
   - name: TQFN_CPU_MISS
     kind: user
     default: "0"
-    doc: "N: compute up to N missed experts per layer call on the CPU instead of copying them to the GPU (default on small cards: min(15, cores / 2 - 1); else off)"
+    doc: "N: compute up to N missed experts per layer call on the CPU instead of copying them to the GPU (default on small cards with non-trellis expert formats: min(15, cores / 2 - 1); GGML_TQT opt-in via explicit N > 0; else off)"
   - name: TQFN_DENSE_INT8
     kind: user
     default: "0"
@@ -238,8 +238,8 @@ flags:
     doc: "auto (default): on for discrete GPUs, off on unified memory; 1 / 0 force it. On: K/V older than TQFN_KV_HOST_KEEP positions lives in host memory after a long prompt (frees VRAM for expert banks; decode copies only the selected rows)"
   - name: TQFN_KV_HOST_KEEP
     kind: user
-    default: "32768"
-    doc: "positions of K/V kept on the device with TQFN_KV_HOST=1"
+    default: "32768 (16384 on small cards)"
+    doc: "positions of K/V kept on the device with TQFN_KV_HOST=1 (16384 on <=16 GB cards so 32K-64K contexts offload old K/V; 32768 otherwise)"
   - name: TQFN_LAYER_SLOTS
     kind: user
     default: "-"

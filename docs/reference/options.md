@@ -4,7 +4,7 @@
 
 ## Options
 
-`tqserve --help` prints the same list. In Docker, the variables below set the common ones and any other option goes
+`tqserve --help` (`-h`) prints the same list. In Docker, the variables below set the common ones and any other option goes
 after the image name (`docker run ... ghcr.io/turbo-tan/tqllm:<tag> --prefill-int8 on`).
 
 Docker variables: `MODEL_FILE`, `TOKENIZER_FILE`, `DRAFT_MODEL_FILE`, `DRAFT_VOCAB_FILE`, `KV_FORMAT`, `CONTEXT`
@@ -27,6 +27,7 @@ Docker variables: `MODEL_FILE`, `TOKENIZER_FILE`, `DRAFT_MODEL_FILE`, `DRAFT_VOC
 | `--api-key KEY` / `--api-key-file FILE` | | require a bearer key |
 | `--mmproj FILE [--image-min-tokens N] [--image-max-tokens N]` | 8, 4096 | vision projector for image input |
 | `--repeat-limit N` | 256 | end a request after N identical tokens in a row (0 off) |
+| `--idle-exit-seconds N` | 0 (off) | shut down cleanly after N seconds with no active request (for on-demand or systemd-activated servers) |
 
 ### More engine options
 

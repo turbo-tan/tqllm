@@ -152,14 +152,14 @@ __global__ void combine_k(const float * residual, const float * block, const flo
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const int token = i / (h * c), stream = (i / h) % c, j = i % h;
-    const float scatter = 2.f / (1.f + expf(-inject[token * c + stream] / c));
+    const float scatter = hc_scatter(inject[token * c + stream], c);
     out[i] = __fadd_rn(residual[i], __fmul_rn(block[token * h + j], scatter));
 }
 // combine_k followed by norm_k in one launch (same arithmetic, same order): row = token * c + stream
 __global__ void combine_norm_k(const float * residual, const float * block, const float * inject, const float * gamma,
                                float * combined, float * normed, int h, int c, float eps) {
     const int row = blockIdx.x, token = row / c, stream = row % c, tid = threadIdx.x;
-    const float scatter = 2.f / (1.f + expf(-inject[token * c + stream] / c));
+    const float scatter = hc_scatter(inject[token * c + stream], c);
     float sum = 0.f;
     for (int j = tid; j < h; j += blockDim.x) {
         const int64_t i = int64_t(row) * h + j;
@@ -184,7 +184,7 @@ __global__ void combine_norm_k(const float * residual, const float * block, cons
 __global__ void combine_norm_bf16_k(const float * residual, const float * block, const float * inject, const float * gamma,
                                     float * combined, float * normed, __nv_bfloat16 * normb, int h, int c, float eps) {
     const int row = blockIdx.x, token = row / c, stream = row % c, tid = threadIdx.x, nt = blockDim.x;
-    const float scatter = 2.f / (1.f + expf(-inject[token * c + stream] / c));
+    const float scatter = hc_scatter(inject[token * c + stream], c);
     float kv[kNormKept], gv[kNormKept];  // gamma is loaded with the row (its latency overlaps the reduction)
     float sum = 0.f;
 #pragma unroll
@@ -834,7 +834,7 @@ template<class R> __global__ void fn_moe_hc_combine_k(const __nv_bfloat16 * r, c
     float fo = v + sw[t] * sh[i];
     if (ar) fo = __fsub_rn(fo, __fmul_rn(coef[t], ar[j]));
     for (int stream = 0; stream < c; ++stream) {
-        const float scatter = 2.f / (1.f + expf(-inject[t * c + stream] / c));
+        const float scatter = hc_scatter(inject[t * c + stream], c);
         const int64_t at = (int64_t(t) * c + stream) * h + j;
         wide[at] = wr<R>(__fadd_rn(rdf(wide[at]), __fmul_rn(fo, scatter)));
     }
@@ -1611,8 +1611,9 @@ static bool bf16_tiles_one_launch(bool few, bool shrt, int tokens, int rows, int
     const unsigned tiles = unsigned((tokens + T - 1) / T);
     if (few) {
         // the token tiles add blocks, so a block can take more rows (x, fp32, is re-read once per row block): the
-        // largest R that still leaves 24 blocks in flight; R does not change the bits
-        int r = pin > 0 ? pin : 16;
+        // largest R that still leaves 24 blocks in flight; cap R <= 8 when thr < 256 so sum[R][8] does not starve
+        // occupancy (512 x 2560 has thr = 96 -> R = 16 spills/limits waves on 36-SM GPUs). R does not change the bits.
+        int r = pin > 0 ? pin : (thr < 256 ? 8 : 16);
         while (pin <= 0 && r > 1 && int64_t((rows + r - 1) / r) * tiles < 24) r /= 2;
         const unsigned rb = unsigned((rows + r - 1) / r);
         switch (r) {
@@ -1766,7 +1767,7 @@ __global__ void fn_moe_hc_combine_to_k(const __nv_bfloat16 * r, const float * w,
     for (int e = 0; e < k; ++e) v += w[t * k + e] * __bfloat162float(r[(int64_t(t) * k + e) * h + j]);
     const float fo = v + sw[t] * sh[i];
     for (int stream = 0; stream < c; ++stream) {
-        const float scatter = 2.f / (1.f + expf(-inject[t * c + stream] / c));
+        const float scatter = hc_scatter(inject[t * c + stream], c);
         const int64_t at = (int64_t(t) * c + stream) * h + j;
         out[at] = __fadd_rn(residual[at], __fmul_rn(fo, scatter));
     }

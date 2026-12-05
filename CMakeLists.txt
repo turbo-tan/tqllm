@@ -1370,6 +1370,13 @@ if(BUILD_TESTING)
     target_include_directories(test-gguf-mapped PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME gguf_mapped COMMAND test-gguf-mapped)
   endif()
+  if(CUDAToolkit_FOUND)
+    add_executable(test-cpu-tqt-miss tests/cpu_tqt_miss.cpp $<TARGET_OBJECTS:tqllm-dequant-host>)
+    target_include_directories(test-cpu-tqt-miss PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp)
+    target_link_libraries(test-cpu-tqt-miss PRIVATE CUDA::cudart Threads::Threads)
+    add_test(NAME cpu_tqt_miss COMMAND test-cpu-tqt-miss)
+    set_tests_properties(cpu_tqt_miss PROPERTIES LABELS cpu)
+  endif()
 
 endif()
 

@@ -138,13 +138,39 @@ int bind_socket(const std::string & host, uint16_t port) {
     return fd;
 }
 
+// Tracks time since startup or last completed request for --idle-exit-seconds N (0 = disabled).
+struct IdleWatch {
+    uint64_t limit_s = 0;
+    std::atomic<int64_t> last_ns{now_ns()};
+    explicit IdleWatch(uint64_t seconds = 0) : limit_s(seconds) {}
+    static int64_t now_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    void touch() { last_ns.store(now_ns(), std::memory_order_relaxed); }
+    bool enabled() const { return limit_s > 0; }
+    bool expired(int inflight) const {
+        if (!limit_s || inflight > 0) return false;
+        const int64_t elapsed_ns = now_ns() - last_ns.load(std::memory_order_relaxed);
+        return elapsed_ns >= int64_t(limit_s) * 1000000000LL;
+    }
+    int poll_ms(int inflight, int max_ms = 500) const {
+        if (!limit_s || inflight > 0) return max_ms;
+        const int64_t rem_ns = int64_t(limit_s) * 1000000000LL - (now_ns() - last_ns.load(std::memory_order_relaxed));
+        if (rem_ns <= 0) return 0;
+        const int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+        return int(std::min<int64_t>(rem_ms, max_ms));
+    }
+};
+
 void usage() {
     std::cerr << "usage: tqserve (--model-dir DIR | --model FILE [--tokenizer FILE]) [--host IPv4] [--port N] [--context N] [--max-tokens N] [--temperature|--temp T --top-p P --top-k K --presence-penalty X --repeat-penalty R --frequency-penalty F (defaults for requests that set none; default greedy, no penalty)] [--reasoning on|off] [--reasoning-effort low|medium|xhigh] [--reasoning-budget N (-1 unlimited, 0 end now; alias --thinking-budget)] [--reasoning-budget-message TEXT] [--reasoning-answer-reserve N (default 8192; 0 = llama.cpp: budget counts inside max_tokens)] [--jinja (default) | --no-jinja] [--chat-template-file FILE] [--chat-template-kwargs JSON] [--mmproj FILE [--image-min-tokens N] [--image-max-tokens N]] "
                  "[--system TEXT] [--name NAME] [--api-key KEY | --api-key-file FILE] [--np N] [--draft-max N (default: DFlash2 7, DSpark 3)] "
-                 "[--monitor-port N (optional separate dashboard port; default: API port)] [--repeat-limit N (default 256, 0 off)] [--peer http://HOST:PORT ...] [--state-listen HOST:PORT] [--state-peer HOST:PORT ...] [--list-kv] [--list-flags]\n"
+                 "[--monitor-port N (optional separate dashboard port; default: API port)] [--repeat-limit N (default 256, 0 off)] [--idle-exit-seconds N (default 0, off)] [--peer http://HOST:PORT ...] [--state-listen HOST:PORT] [--state-peer HOST:PORT ...] [--list-kv] [--list-flags]\n"
               << tqllm::engine_options_usage()
               << "  GET /admin/slots: allocated / active limit / busy / queued; POST /admin/slots {\"slots\": k}: live parallelism (np > 1)\n"
                  "  --np N: serve N requests concurrently (batched verify; drafts with -md, else one token per step); --context is split evenly across them\n"
+                 "  --idle-exit-seconds N: exit cleanly after N seconds with no request in flight (0 = disabled; frees VRAM in on-demand setups)\n"
                  "  --peer URL (repeatable, needs --np > 1): other tqserve boxes with the same model; each chat request goes to the box expected to\n"
                  "    answer first (free slots, decoding load, the K/V a slot already holds for the prompt); POST /admin/route reports a box's status\n";
 }
@@ -258,7 +284,8 @@ std::pair<int, std::string> embed_request(tqllm::PplxEmbedder & m, const tqllm::
 // A contextual embedding GGUF (pplx-embed-v2-context): POST /v1/embeddings only. Connections run on their own threads;
 // tokenizing runs in parallel, the forward passes one request at a time on the one GPU.
 int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & tokenizer, const std::string & host, int port,
-                     const std::string & name, const std::string & api_key, const tqllm::EngineOptions & engine) {
+                     const std::string & name, const std::string & api_key, const tqllm::EngineOptions & engine,
+                     uint64_t idle_exit_seconds) {
     if (engine.exact && engine.prefill_fp8 == 1)
         std::cerr << "tqserve: WARN --exact on with --prefill-fp8 on: keeping BF16 prefill (pass --exact off --prefill-fp8 on for FP8)\n";
     const tqllm::PplxEmbedOptions eopt{engine.exact, engine.prefill_fp8};
@@ -288,6 +315,7 @@ int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & to
 #endif
     std::cerr << "tqserve: engine turbo-tan/tqllm " TQLLM_COMMIT "\n";
     std::cerr << "tqserve: embeddings on " << host << ':' << port << " (model=" << name << ", dim " << model->dim()
+              << (idle_exit_seconds ? ", idle-exit=" + std::to_string(idle_exit_seconds) + "s" : std::string())
               << ", POST /v1/embeddings)\n";
     std::string models = "{\"object\":\"list\",\"data\":[{\"id\":";
     tqserve::jstr(models, name);
@@ -321,13 +349,30 @@ int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & to
         send_all(client, response(status, body));
         tqnet::close(client);
     };
+    IdleWatch idle{idle_exit_seconds};
     while (running) {
+        if (idle.expired(inflight.load())) {
+            std::cerr << "tqserve: idle for " << idle.limit_s << " s with no request in flight; exiting cleanly\n";
+            running = 0;
+            break;
+        }
+        if (idle.enabled()) {
+            auto pf = tqnet::poll_entry(listener, POLLIN);
+            const int pr = tqnet::poll(&pf, 1, idle.poll_ms(inflight.load()));
+            if (pr == 0) continue;
+            if (pr < 0) {
+                const int e = tqnet::last_error();
+                if (!running || tqnet::interrupted(e)) break;
+                continue;
+            }
+        }
         const int client = tqnet::accept(listener);
         if (client < 0) {
             const int e = tqnet::last_error();
             if (!running || tqnet::interrupted(e)) break;
             continue;
         }
+        idle.touch();
         if (inflight >= 64) {
             tqnet::set_send_timeout(client, 5);
             send_all(client, response(503, tqserve::json_error("too many connections")));
@@ -343,11 +388,14 @@ int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & to
                     send_all(client, response(500, tqserve::json_error(std::string("request failed: ") + e.what())));
                     tqnet::close(client);
                 }
+                idle.touch();
                 --inflight;
             }).detach();
-        } catch (...) { --inflight; tqnet::close(client); }
+        } catch (...) { idle.touch(); --inflight; tqnet::close(client); }
     }
     for (; inflight > 0;) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (listener >= 0) tqnet::close(listener);
+    listener = -1;
     return 0;
 }
 #endif
@@ -386,6 +434,7 @@ int main(int argc, char ** argv) {
     std::string budget_message;    // text forced before the end-of-thinking tag when the budget runs out (default none)
     uint32_t answer_reserve = 8192;  // with a thinking budget, max_tokens is raised to at least budget + this, so the answer is not cut off
     uint32_t port = 8086, context = 2048, max_tokens = 16384, np = 1;
+    uint64_t idle_exit_seconds = 0;
     std::string mmproj;
     bool use_jinja = true;  // llama.cpp default: render the prompt with the model's Jinja chat template; --no-jinja = native Qwen layout
     std::string template_file, template_kwargs_text;
@@ -398,6 +447,7 @@ int main(int argc, char ** argv) {
                 if (++i >= argc) throw std::invalid_argument("missing value for " + arg);
                 return argv[i];
             };
+            if (arg == "--help" || arg == "-h") { usage(); return 0; }
             if (arg == "--list-flags") {  // every TQLLM_* flag from config/flags.yaml (kind, default, what it does)
                 static const char * kinds[] = {"env", "debug", "retired"};
                 for (const auto & f : tqllm::flags::ALL)
@@ -446,6 +496,13 @@ int main(int argc, char ** argv) {
             else if (tqllm::parse_engine_option(argc, argv, i, engine)) continue;
             else if (arg == "--draft-max" || arg == "--draft") tqserve::serve_options().draft_max = std::clamp(std::stoi(value()), 1, 15);
             else if (arg == "--repeat-limit") tqserve::serve_options().repeat_limit = static_cast<uint32_t>(std::stoul(value()));
+            else if (arg == "--idle-exit-seconds") {
+                const auto input = value(); size_t consumed = 0;
+                if (input.empty() || input[0] == '-') throw std::invalid_argument("--idle-exit-seconds must be >= 0");
+                const auto v = std::stoull(input, &consumed);
+                if (consumed != input.size()) throw std::invalid_argument("--idle-exit-seconds must be an integer >= 0");
+                idle_exit_seconds = static_cast<uint64_t>(v);
+            }
             else if (arg == "--presence-penalty") tqserve::sampling_defaults().presence_penalty = std::stof(value());
             else if (arg == "--repeat-penalty") tqserve::sampling_defaults().repeat_penalty = std::stof(value());
             else if (arg == "--frequency-penalty") tqserve::sampling_defaults().frequency_penalty = std::stof(value());
@@ -500,7 +557,7 @@ int main(int argc, char ** argv) {
         tqllm::Tokenizer tokenizer;
         tokenizer.load(tokenizer_path);
 #if TQLLM_WITH_CUDA
-        if (tqllm::PplxEmbedder::is_embedding_gguf(model_path)) return serve_embeddings(model_path, tokenizer, host, port, name, api_key, engine);
+        if (tqllm::PplxEmbedder::is_embedding_gguf(model_path)) return serve_embeddings(model_path, tokenizer, host, port, name, api_key, engine, idle_exit_seconds);
 #endif
         if (tokenizer.encode("</mm:think>").size() == 1) {  // MiniMax-M3: its own thinking tags; the answer follows the end tag
             auto & so = tqserve::serve_options();
@@ -865,13 +922,28 @@ int main(int argc, char ** argv) {
         std::cerr << "tqserve: engine turbo-tan/tqllm " TQLLM_COMMIT "\n";
         std::cerr << "tqserve: listening on " << host << ':' << port << " (model=" << name
                   << ", context=" << slot_context << (np > 1 ? " per slot, slots=" + std::to_string(np) : std::string())
+                  << (idle_exit_seconds ? ", idle-exit=" + std::to_string(idle_exit_seconds) + "s" : std::string())
                   << ")\n";
 
+        IdleWatch idle{idle_exit_seconds};
         while (running) {
-            if (!scheduler && inflight == 0 && model.kv_idle_pending()) {  // idle: compact one old block, unless a client is waiting
+            if (idle.expired(inflight.load())) {
+                std::cerr << "tqserve: idle for " << idle.limit_s << " s with no request in flight; exiting cleanly\n";
+                running = 0;
+                break;
+            }
+            const bool kv_idle = !scheduler && inflight == 0 && model.kv_idle_pending();
+            if (kv_idle || idle.enabled()) {  // idle: compact one old block or wake at idle-exit deadline
                 auto pf = tqnet::poll_entry(listener, POLLIN);
-                if (tqnet::poll(&pf, 1, 20) == 0) {
-                    model.kv_idle_step();
+                const int wait_ms = kv_idle ? 20 : idle.poll_ms(inflight.load());
+                const int pr = tqnet::poll(&pf, 1, wait_ms);
+                if (pr == 0) {
+                    if (kv_idle) model.kv_idle_step();
+                    continue;
+                }
+                if (pr < 0) {
+                    const int e = tqnet::last_error();
+                    if (!running || tqnet::interrupted(e)) break;
                     continue;
                 }
             }
@@ -882,6 +954,7 @@ int main(int argc, char ** argv) {
                 std::cerr << "tqserve: accept failed (error " << e << ")\n";
                 continue;
             }
+            idle.touch();
             auto handle = [&, client] {
             tqnet::set_recv_timeout(client, 30);
             tqserve::Request request;
@@ -1270,18 +1343,20 @@ int main(int argc, char ** argv) {
                     send_all(client,response(503,tqserve::json_error("too many connections"))); tqnet::close(client); continue;
                 }
                 ++inflight;
-                try { std::thread([handle, &inflight, client] {
+                try { std::thread([handle, &inflight, &idle, client] {
                     try { handle(); }
                     catch (const std::exception & e) {  // never a silent empty reply: log it and answer 500
                         std::fprintf(stderr, "tqserve: request failed: %s\n", e.what());
                         send_all(client, response(500, tqserve::json_error(std::string("request failed: ") + e.what()))); tqnet::close(client);
                     }
                     catch (...) { std::fputs("tqserve: request failed (unknown exception)\n", stderr); send_all(client, response(500, tqserve::json_error("request failed"))); tqnet::close(client); }
+                    idle.touch();
                     --inflight;
                 }).detach(); }
-                catch (...) { --inflight; tqnet::close(client); }
+                catch (...) { idle.touch(); --inflight; tqnet::close(client); }
             } else {
                 handle();
+                idle.touch();
             }
         }
         scheduler.reset();  // fails queued and running requests so their connection threads can answer

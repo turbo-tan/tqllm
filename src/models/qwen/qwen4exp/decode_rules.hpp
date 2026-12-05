@@ -76,6 +76,24 @@ inline size_t kv_page_bytes(size_t n, size_t granule) {
     const size_t page = std::max(granule, kKvPageBytes / granule * granule);
     return std::min(page, (std::max<size_t>(n, 1) + granule - 1) / granule * granule);
 }
+// Default K/V positions kept on the device when TQFN_KV_HOST_KEEP is unset: 16384 on small-VRAM cards
+// (so 32K-64K contexts offload old K/V to host memory and free 600-1800 MiB for expert slots), 32768 otherwise.
+constexpr int kKvHostKeepDefault = 32768;
+constexpr int kKvHostKeepSmallCard = 16384;
+inline int default_kv_host_keep(bool small_card, const char * env = nullptr) {
+    if (env && *env) return std::atoi(env);
+    return small_card ? kKvHostKeepSmallCard : kKvHostKeepDefault;
+}
+// Small-VRAM discrete card (< 16 GiB free or <= 17000 MiB total): applies to both slots=auto and explicit partial
+// slots=N manifests so 16 GB cards keep the compact dense cache, staging slices, 64 MTP slots and host-KV defaults.
+// Excluded when every expert is explicitly pinned resident (slots >= experts), or on unified / hot-cold paths.
+inline bool is_small_card(size_t free_bytes, size_t total_bytes, bool eligible, bool slots_auto, int slots, int experts) {
+    if (!eligible) return false;
+    if (!slots_auto && experts > 0 && slots >= experts) return false;
+    constexpr size_t kSmallFree = size_t(16) << 30;
+    constexpr size_t kSmallTotal = size_t(17000) << 20;
+    return free_bytes < kSmallFree || (total_bytes > 0 && total_bytes <= kSmallTotal);
+}
 // The rows kept on the device after a long prompt (kv_to_host): `keep` per card's share of the attention layers. Under
 // --split layer a card holds 1 / world of them, so it keeps world x keep positions: 2x RTX 3090, ISTA IQ3_S, moving the
 // old rows cost first token and decode alike (64K after 32K: 11.6 s / 156-160 tok/s against 11.2 s / 161 kept; a cold
@@ -633,11 +651,12 @@ inline int auto_slot_drafts(int manifest_drafts, int chosen, int slots, int expe
     return std::max(chosen, one_sequence_drafts(manifest_drafts, 0, true).drafts);
 }
 // The plan a single sequence's request actually gets: the pool's row limit applies only while the pool serves the misses
-// (cpu_miss_threads: --exact off, or TQFN_CPU_MISS above 0). A 16 GB card that must run exact (107 of 512 experts
-// resident) keeps the adaptive block of one_sequence_drafts (11-11: 1.2K / 8.5K / 25.3K decode 78.6 / 77.0 / 66.6 ->
-// 89.3 / 87.2 / 72.0 tok/s, the same 192 greedy tokens; the pool's 3-draft cap was what held it to 4 rows).
+// (cpu_miss_threads: --exact off, or TQFN_CPU_MISS above 0, and a trunk expert format supported by CpuMissPool). A 16 GB
+// card that must run exact (107 of 512 experts resident) or runs an unsupported trellis format keeps the adaptive block of
+// one_sequence_drafts (11-11: 1.2K / 8.5K / 25.3K decode 78.6 / 77.0 / 66.6 -> 89.3 / 87.2 / 72.0 tok/s, the same 192
+// greedy tokens; the pool's 3-draft cap was what held it to 4 rows).
 inline DraftPlan sequence_drafts(int manifest_drafts, bool exact, int env_threads, int cores, bool every_expert_resident = false,
-                                 bool small_card = true, bool host_tier = false);
+                                 bool small_card = true, bool host_tier = false, bool trunk_cpu_fmt = true, bool trunk_cpu_auto = true);
 
 // CPU-owned experts (small cards, F26): a fixed eighth of each layer's experts, a pure function of (layer, expert), runs
 // on the CPU expert pool and is kept out of the GPU banks; every other expert runs on the GPU, resident or not. Which
@@ -679,30 +698,49 @@ constexpr bool kCpuMissPoolBuilt = false;
 // One sequence on a card that is not small (the 24 GB class, `big_one_sequence`): no pool unless asked. On .77 (3090, PCIe 3)
 // skip 8 with the pool ran 75-118 tok/s, without it 77-119 (11-20, 2 rounds each), and on .188 the pool beside the copy
 // engine's DMA is the platform fault's trigger (20261120_skip3). Small cards keep it (their CPU-owned experts, F26).
+// Whether CpuMissPool can compute an expert projection of GGUF tensor type `type`: supports all non-trellis GGUF
+// formats plus GGML_TQT (306), excluding trellis formats without a fast CPU decoder (TQT2=307, TQT3=308, FNT=330..341).
+inline bool cpu_miss_supports_type(int type) {
+    if (type < 0) return false;
+    if (type == 307 || type == 308) return false;        // GGML_TQT2, GGML_TQT3
+    if (type >= 330 && type <= 341) return false;        // GGML_FNT4..7, FNT4G512..7G512, FNT4X..7X
+    return true;
+}
+// Whether CpuMissPool auto-enables on small cards when TQFN_CPU_MISS is unset (env < 0) and --exact off.
+// GGML_TQT (306) is supported when explicitly requested via TQFN_CPU_MISS=N (for slow-PCIe or low-VRAM hosts),
+// but stays opt-in so 16 GB PCIe Gen4/5 GPUs keep adaptive 5 drafts and GPU DMA (~182 vs 116 tok/s on RTX 5060 Ti).
+inline bool cpu_miss_auto_type(int type) {
+    return cpu_miss_supports_type(type) && type != 306;
+}
 inline int cpu_miss_threads(int env_threads, bool exact, int cores, bool small_card_parallel = false, bool pool_built = kCpuMissPoolBuilt,
-                            bool host_tier = false, bool big_one_sequence = false) {
+                            bool host_tier = false, bool big_one_sequence = false, bool trunk_cpu_fmt = true, bool trunk_cpu_auto = true) {
+    if (!trunk_cpu_fmt) return 0;
     if (env_threads >= 0) return env_threads;
-    if (small_card_parallel || !pool_built || host_tier || big_one_sequence) return 0;
+    if (!trunk_cpu_auto || small_card_parallel || !pool_built || host_tier || big_one_sequence) return 0;
     return exact ? 0 : std::max(1, std::min(15, cores / 2 - 1));
 }
-inline DraftPlan sequence_drafts(int manifest_drafts, bool exact, int env_threads, int cores, bool every_expert_resident, bool small_card, bool host_tier) {
+inline DraftPlan sequence_drafts(int manifest_drafts, bool exact, int env_threads, int cores, bool every_expert_resident, bool small_card, bool host_tier, bool trunk_cpu_fmt, bool trunk_cpu_auto) {
     // the 4-row block is the measured rule for one sequence's pool on any card (a 12 GB 3090: 5 drafts 44.8 / 44.6 tok/s,
     // 3 drafts 49-50); the layer call keeps its own budget (kCpuPoolMaxRows on a discrete card)
-    const int threads = cpu_miss_threads(env_threads, exact, cores, false, kCpuMissPoolBuilt, host_tier, !small_card);
+    const int threads = cpu_miss_threads(env_threads, exact, cores, false, kCpuMissPoolBuilt, host_tier, !small_card, trunk_cpu_fmt, trunk_cpu_auto);
     return one_sequence_drafts(manifest_drafts, cpu_pool_rows(threads, small_card), every_expert_resident);
 }
 // the pool reads missed experts from the pinned packed copy whenever it runs (11-06: the 3090 np 8 --exact off rows fell from
 // 76 / 77 to 68 / 70 tok/s when the pool came from --exact off alone and read the GGUF mapping instead)
 inline bool cpu_pool_reads_packed(int env_threads, bool exact, int cores, bool small_card_parallel = false, bool host_tier = false,
-                                  bool big_one_sequence = false) {
-    return cpu_miss_threads(env_threads, exact, cores, small_card_parallel, kCpuMissPoolBuilt, host_tier, big_one_sequence) > 0;
+                                  bool big_one_sequence = false, bool trunk_cpu_fmt = true, bool trunk_cpu_auto = true) {
+    return cpu_miss_threads(env_threads, exact, cores, small_card_parallel, kCpuMissPoolBuilt, host_tier, big_one_sequence, trunk_cpu_fmt, trunk_cpu_auto) > 0;
 }
-// Per-layer expert-slot profile of Qwen3.8-Flash-Next (48 layers, 512 experts), relative: scale_layer_slots fits it to the
-// card's slot budget. Measured routing popularity (the brain manifests' layer_slots, 10-27). Used when a manifest gives no
-// layer_slots (11-06: Unsloth UD-IQ3_XXS on a 3090 with uniform slots 130.6 / 85.4 tok/s, with this profile 143.3 / 92.4;
-// prompt 8K-32K +1 to +3 %): the routing belongs to the model, not to the file.
+// Per-layer expert-slot profiles for Flash-Next (48 x 512) and Qwen4-35B-A3B (40 x 256), relative: scale_layer_slots fits
+// them to the card's slot budget. Used when a manifest gives no layer_slots (48 x 512: Unsloth UD-IQ3_XXS on a 3090
+// 130.6 / 85.4 -> 143.3 / 92.4 tok/s; 40 x 256: 8-domain held-out decode LRU trace cuts PCIe misses by 8-18 % across
+// 96..192 slots/layer): the routing entropy profile belongs to the model, not to the file.
 inline const char * flashnext_layer_profile(int layers, int experts) {
-    return layers == 48 && experts == 512 ? "314,291,269,160,189,219,248,239,208,135,212,160,227,227,172,128,128,145,227,169,164,197,236,141,152,134,182,137,189,167,167,128,128,135,213,143,153,170,226,128,129,140,161,131,140,140,176,165" : "";
+    if (layers == 48 && experts == 512)
+        return "314,291,269,160,189,219,248,239,208,135,212,160,227,227,172,128,128,145,227,169,164,197,236,141,152,134,182,137,189,167,167,128,128,135,213,143,153,170,226,128,129,140,161,131,140,140,176,165";
+    if (layers == 40 && experts == 256)
+        return "203,174,182,135,155,154,118,122,143,141,121,128,143,155,198,110,115,140,185,87,96,135,162,157,94,126,162,120,128,138,136,122,129,148,159,162,172,159,176,201";
+    return "";
 }
 constexpr int kCpuMissBudget = 4;
 // The next layer call's CPU budget from whether the GPU was still busy (its hits and the miss copies) when the pool
