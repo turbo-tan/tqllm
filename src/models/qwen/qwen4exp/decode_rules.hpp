@@ -1073,7 +1073,6 @@ inline std::vector<int> scale_owned_layer_slots(const std::vector<int> & caps, c
 // p + r % nx), and the token after it RoPE position p + max(nx, ny). A text token has t = h = w. Returns [P][3] (t, h, w)
 // per prompt position, images in prompt order; *end: the RoPE position after the prompt (a later token at K/V position c
 // sits at c - (P - *end)).
-struct ImageSpan { int at = 0, nx = 0, ny = 0; };
 struct ImageRows { int at = 0, n = 0; size_t row0 = 0; };
 inline const float * image_embedding_at(const std::vector<ImageRows> & spans, const std::vector<float> & emb,
                                         size_t width, int position) {
@@ -1096,11 +1095,11 @@ inline void replace_image_embedding_rows(std::vector<float> & rows, const std::v
                     rows.data() + size_t(begin - first_token) * width);
     }
 }
-inline std::vector<int> image_rope_positions(int P, const std::vector<ImageSpan> & images, int * end) {
+inline std::vector<int> image_rope_positions(int P, const std::vector<tqllm::ImageSpanKey> & images, int * end) {
     std::vector<int> pos(size_t(std::max(P, 0)) * 3);
     int p = 0; size_t k = 0;
     for (int i = 0; i < P;) {
-        if (k < images.size() && i == images[k].at) {
+        if (k < images.size() && uint32_t(i) == images[k].at) {
             const auto & im = images[k++];
             if (im.nx <= 0 || im.ny <= 0 || int64_t(i) + int64_t(im.nx) * im.ny > P) throw std::invalid_argument("image placeholders run past the prompt");
             const int nt = im.nx * im.ny;

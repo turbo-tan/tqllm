@@ -267,10 +267,8 @@ void FlashNextEngine::set_prompt_images(const std::vector<PromptImage> & images)
 // their first member, the MTP layer) reads the table built here (fn_set_rope_override).
 void FlashNextEngine::attach_images(DecodeModel & m, SlotState::PendingImages & images, const std::vector<uint32_t> & prompt) {
     const auto & cp = *f_.cp; const int P = int(prompt.size());
-    std::vector<tqllm::flashnext::ImageSpan> spans;
-    for (const auto & im : images.spans) spans.push_back({int(im.at), im.nx, im.ny});
     int end = 0;
-    const std::vector<int> mpos = tqllm::flashnext::image_rope_positions(P, spans, &end);  // decode_rules.hpp
+    const std::vector<int> mpos = tqllm::flashnext::image_rope_positions(P, images.spans, &end);
     m.img_rows.clear();
     size_t rows = 0;
     for (const auto & im : images.spans) {
@@ -867,7 +865,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (kPrefillLog) { ck(cudaDeviceSynchronize());
             std::fprintf(stderr, "tqllm: prefill +%.2f s %s\n", std::chrono::duration<double>(pclk::now() - p0).count(), at); }
     };
-    const bool mtp_lm = f_.mtp_cache != nullptr;  // MTP catch-up layer-major
+    auto & run = checkpoint.run; const bool head = run.head_here();
+    const bool mtp_lm = f_.mtp_cache != nullptr;
+    // The head writes MTP K/V while each trunk chunk's residuals are still on the device.
+    const bool kv_inline = need_mtp && head && mtp_lm && chunk >= kLayerMajorChunkMin;
     prepare([&] {
         mem_note("banks borrowed"); stamp("plan + banks borrowed");
         if (two_rank_single_slot && heads_parked && !host_res) { checkpoint.unpark_heads(); heads_parked = 0; }
@@ -875,7 +876,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             std::fprintf(stderr, "tqllm: attention KV: %.0f MB back on the device for this prompt\n", back / 1048576.0);
         if (host_res) {
             if (!no_borrow && f_.mtp_cache) f_.mtp_cache->clear();
-            if (need_mtp && tqllm::flashnext::prefill_residuals_on_host(f_.cp->run.head_here(), chunk) && f_.res_host_cap < size_t(P) * W) {
+            if (need_mtp && tqllm::flashnext::prefill_residuals_on_host(head, chunk) && f_.res_host_cap < size_t(P) * W) {
                 if (f_.res_host) ck(cudaFreeHost(f_.res_host));
                 f_.res_host = nullptr; f_.res_host_cap = 0;
                 ck(cudaMallocHost(reinterpret_cast<void **>(&f_.res_host), size_t(P) * W * sizeof(float)));
@@ -886,8 +887,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if ((turn ? turn_lm : T >= 256) && chunk >= 256) arena_resize(arena_req);  // layer-major prefill; decode shrinks it again
         stamp("KV + arena ready");
         mem_note("prefill arena ready");
-        S().model_->keep_embeddings = (host_res || T >= 256) && need_mtp && mtp_lm && chunk >= 256 &&
-                                      (cur_imgs.empty() || checkpoint.run.head_here());
+        S().model_->keep_embeddings = kv_inline && (host_res || T >= kLayerMajorChunkMin);
         S().model_->prompt_emb.clear();  // indexed by position
         if (S().model_->keep_embeddings) S().model_->prompt_emb.alloc(size_t(P) * size_t(c.hidden));
     });
@@ -918,8 +918,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
     };
     const bool dfl = f_.drafter && f_.dfl_feat && slots_.size() == 1;
-    // head_only (--split layer, one sequence): the first token, the MTP catch-up and the drafter's K/V on the last rank only
-    auto & run = f_.cp->run; const bool head = run.head_here();
     // a multi-chunk prompt publishes its first token once decode can start (after the last position's MTP layer, the K/V
     // move and the bank refill): published at the pick, the second token followed it 0.25-1.2 s later (3090, 32K / 128K)
     const bool hold_first = host_res;
@@ -940,10 +938,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (first_token_hook_ && !hold_first) first_token_hook_();
     };
     if (dfl) { S().model_->cap_layers = &f_.drafter->target_layers(); S().model_->cap_out = f_.dfl_feat->p; S().model_->cap_stride = f_.drafter->features(); }
-    // a multi-chunk prompt (residuals in host memory, MTP bank dropped) writes the MTP layer's keys / values chunk by chunk
-    // inside the trunk loop: run after the trunk, the catch-up held the second token 0.3 s behind the first (3090, 32K)
-    // turn chunks: every chunk, one-chunk prompts too (the same pieces cold and resumed; the catch-up below runs others)
-    const bool kv_inline = need_mtp && head && mtp_lm && chunk >= 256;
     std::unique_ptr<Device<float>> last_res;  // kv_inline: the prompt's last residual row, for its MTP layer after the trunk
     const int step_rows = prompt_step_rows(turn, live, P0 ? S().snap_rows_ : 0, T, chunk);
     // a multi-chunk prompt's forwards (its 64-row snapshot tail too) take the split's pipelined send (pipelined_forward)
@@ -1040,53 +1034,23 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         mem_note("prefill buffers released");
         if (tqllm::debug_cstr("profile_req")) std::fprintf(stderr, "tqllm: req +%.3f s buffers released\n", std::chrono::duration<double>(pclk::now() - p0).count());
         auto tl = pclk::now();
-        // residual rows staged through a small device buffer, a whole number of catch-up batches, starting at each
-        // chunk boundary so the batches are the ones the interleaved order ran
-        const int rb = cw * std::max(1, 256 / cw);
-        std::unique_ptr<Device<float>> res;
-        { PersistentAlloc keep; res = std::make_unique<Device<float>>(size_t(rb) * W); }
-        if (!need_mtp || !head || !f_.mtp_cache) {
-            S().model_->prompt_emb.clear(); S().model_->keep_embeddings = false;
-        } else if (kv_inline) {
+        if (kv_inline) {
             if (g_arena) g_arena->used = 0;
             S().d1_ = S().model_->mtp_batch({S().out_[0]}, last_res->p); last_res.reset();
             S().model_->release_prefill();
             S().model_->prompt_emb.clear(); S().model_->keep_embeddings = false;
-        } else if (mtp_lm && chunk >= 256) {
-            const int mb = std::min(P, chunk);  // one piece per chunk: the MTP experts are staged once per piece
-            std::unique_ptr<Device<float>> rows;
-            { PersistentAlloc keep; rows = std::make_unique<Device<float>>(size_t(mb) * W); }
-            const auto & pemb = S().model_->prompt_emb; const size_t hd = size_t(c.hidden);
-            std::vector<float> pe;
-            // keys / values for every position but the last, then the full MTP layer for the last one (mtp_kv_prefill)
-            for (int q = P0; q < P; q += mb) {
-                const int qe = std::min(P, q + mb);
-                ck(cudaMemcpyAsync(rows->p, f_.res_host + size_t(q) * W, size_t(qe - q) * W * sizeof(float), cudaMemcpyHostToDevice, nullptr));
-                std::vector<int> toks;
-                for (int i = q; i < qe; ++i) toks.push_back(i + 1 < P ? ids[i + 1] : S().out_[0]);
-                const float * emb = nullptr;
-                if (pemb.size() == size_t(P) * hd) {  // the next tokens' embeddings from the trunk's prep; the last one (the first output) is gathered
-                    pe.resize(size_t(qe - q) * hd);
-                    const int kept = std::min(qe, P - 1) - q;
-                    std::memcpy(pe.data(), pemb.data() + size_t(q + 1) * hd, size_t(kept) * hd * sizeof(float));
-                    if (qe == P) { const auto last = checkpoint.file("token_embd.weight").gather_rows("token_embd.weight", {uint64_t(S().out_[0])});
-                                   std::memcpy(pe.data() + size_t(kept) * hd, last.data(), hd * sizeof(float)); }
-                    emb = pe.data();
+        } else if (need_mtp && head && f_.mtp_cache) {
+            // Stage a whole number of catch-up batches from each chunk boundary.
+            const int rb = cw * std::max(1, 256 / cw);
+            std::unique_ptr<Device<float>> res;
+            { PersistentAlloc keep; res = std::make_unique<Device<float>>(size_t(rb) * W); }
+            for (int b = P0; b < P; b += chunk)
+                for (int q = b, e = std::min(P, b + chunk); q < e; q += rb) {
+                    const int qe = std::min(e, q + rb);
+                    ck(cudaMemcpyAsync(res->p, f_.res_host + size_t(q) * W, size_t(qe - q) * W * sizeof(float), cudaMemcpyHostToDevice, nullptr));
+                    catch_up(q, qe, res->p);
                 }
-                if (g_arena) g_arena->used = 0;
-                const int keep = qe == P ? qe - q - 1 : qe - q;  // the last position runs the whole layer below
-                if (keep > 0) S().model_->mtp_kv_prefill(std::vector<int>(toks.begin(), toks.begin() + keep), rows->p, q + 1, emb);
-                if (qe == P) { if (g_arena) g_arena->used = 0; S().d1_ = S().model_->mtp_batch({toks.back()}, rows->p + size_t(qe - q - 1) * W); }
-            }
-            rows.reset(); S().model_->release_prefill();
-            S().model_->prompt_emb.clear(); S().model_->keep_embeddings = false;
-        } else
-        for (int b = P0; b < P; b += chunk)
-            for (int q = b, e = std::min(P, b + chunk); q < e; q += rb) {
-                const int qe = std::min(e, q + rb);
-                ck(cudaMemcpyAsync(res->p, f_.res_host + size_t(q) * W, size_t(qe - q) * W * sizeof(float), cudaMemcpyHostToDevice, nullptr));
-                catch_up(q, qe, res->p);
-            }
+        }
         lap(mtp_ms, tl);
         mem_note("after MTP catch-up");
         if (tqllm::debug_cstr("profile_req")) std::fprintf(stderr, "tqllm: req +%.3f s after MTP catch-up\n", std::chrono::duration<double>(pclk::now() - p0).count());

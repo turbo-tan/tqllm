@@ -865,18 +865,18 @@ int main() {
     }
     {   // image prompts: Qwen3-VL M-RoPE positions (llama.cpp mtmd): t / h / w over the image grid, text after at + max(nx, ny)
         int end = 0;
-        const auto pos = image_rope_positions(10, {{2, 3, 2}}, &end);  // 2 text, a 3 x 2 image (6 placeholders), 2 text
+        const auto pos = image_rope_positions(10, {{2, 6, 3, 2, 0}}, &end);  // 2 text, a 3 x 2 image (6 placeholders), 2 text
         const std::vector<int> want = {0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 2, 3, 2, 2, 4, 2, 3, 2, 2, 3, 3, 2, 3, 4, 5, 5, 5, 6, 6, 6};
         check(pos == want && end == 7, "image: (t, h, w) = (p, p + r / nx, p + r % nx), the next token at p + max(nx, ny)");
-        const auto tall = image_rope_positions(5, {{0, 1, 4}, }, &end);
+        const auto tall = image_rope_positions(5, {{0, 4, 1, 4, 0}}, &end);
         check(tall[3 * 3 + 1] == 3 && tall[3 * 3 + 2] == 0 && tall[3 * 4] == 4 && end == 5, "a 1 x 4 image: rows advance h, the next token by ny");
         const auto text = image_rope_positions(4, {}, &end);
         check(end == 4 && text[9] == 3 && text[10] == 3 && text[11] == 3, "text only: t = h = w = the position");
         bool threw = false;
-        try { image_rope_positions(5, {{3, 2, 2}}, &end); } catch (const std::invalid_argument &) { threw = true; }
+        try { image_rope_positions(5, {{3, 4, 2, 2, 0}}, &end); } catch (const std::invalid_argument &) { threw = true; }
         check(threw, "an image past the prompt's end is refused");
         threw = false;
-        try { image_rope_positions(8, {{4, 1, 1}, {2, 1, 1}}, &end); } catch (const std::invalid_argument &) { threw = true; }
+        try { image_rope_positions(8, {{4, 1, 1, 1, 0}, {2, 1, 1, 1, 0}}, &end); } catch (const std::invalid_argument &) { threw = true; }
         check(threw, "images out of order are refused");
     }
     {   // the first chunk's early host prep cuts the chunk the loop reads (prompt_step_rows; Qwen4-35B-A3B, a 32K chat then a
