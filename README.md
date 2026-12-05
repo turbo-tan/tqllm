@@ -14,11 +14,14 @@ with an OpenAI-compatible HTTP server.
 
 [Quick start](docs/guides/quickstart.md) | [Documentation](docs/README.md) | [Benchmarks](docs/BENCHMARKS.md) | [Credits](docs/CREDITS.md)
 
-**New in [2.0.0](https://github.com/turbo-tan/tqllm/releases/tag/v2.0.0)** ([all changes](CHANGELOG.md)):
+**New in [2.1.0](https://github.com/turbo-tan/tqllm/releases/tag/v2.1.0)** ([all changes](CHANGELOG.md)):
 
 ![tqLLM 1.8.1](https://tqllm.com/assets/tqllm-1.8.1.png)
 
-- **2.0.0:** Qwen4-35B-A3B across CUDA, Mac (to 256K context), and V100 (`TQ_XS`, MTP +40K vocab; Unsloth UD files are refused on V100 since 2.1.0, they gave wrong text there);
+- **2.1.0:** Qwen4-35B-A3B DFlash2 tree verification (bit-exact with the chain); Unsloth UD files fixed on V100 (they gave
+  wrong text in 2.0.0), UD-Q8_K_XL with MTP; faster on 16 GB RTX 5060 Ti (#143); a coherence gate on every supported
+  (file, GPU) pair before each release.
+- **2.0.0:** Qwen4-35B-A3B across CUDA, Mac (to 256K context), and V100 (`TQ_XS`, MTP +40K vocab);
   Tesla V100 (`sm_70`) with native Volta HMMA/WMMA kernels (no emulation); MoE experts spill to system RAM by default;
   tqSense readouts and 2x faster embeddings on GB10; Inkling-2-Mini on a Mac 109.1 tok/s quality-gated, 119.8 tok/s
   opt-in 4-bit (M5 Pro).

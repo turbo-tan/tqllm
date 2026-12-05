@@ -3,14 +3,23 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
-## Unreleased
+## 2.1.0 (2026-12-05)
 
 ### Fixed
 - Tesla V100 (`sm_70`): Qwen4-35B-A3B from an Unsloth UD file (IQ4_XS gate / up, Q4_K down experts) answered garbage
-  (2.0.0 listed it as supported without a run on the card). Such files are now refused at load on GPUs below sm_80
-  with a message naming the `TQ_XS` / `TQT` file to use; the `TQ_XS` file is unchanged (five known answers, V100-SXM2
-  16 GB). The MoE prefill also no longer offers the MMQ expert kernels below sm_80 (they have no device code there and
-  left their output unwritten); `test-volta-expert` checks it.
+  (2.0.0 listed it as supported without a run on the card). The expert banks, the pinned pack and the host expert tier
+  were written in the 16-row tiled layout that only the sm_80+ grouped kernels read; Volta's expert kernels read plain
+  rows, so every routed expert of a prompt used shuffled weights. Below sm_80 they stay in plain rows now
+  (`tile_expert_banks`, `test-decode-rules`); an expert pack stored tiled on disk is refused there with a message. Found
+  with `TQLLM_DEBUG=layer_dump:L:DIR` (every stage buffer of one layer as raw f32, to diff two GPUs). V100-SXM2 16 GB:
+  `UD-IQ4_XS` and `TQ_XS` pass the coherence gate. The MoE prefill also no longer offers the MMQ expert kernels below
+  sm_80 (they have no device code there); `test-volta-expert` checks it.
+- FNT8 with 512-weight groups (type 342): the GPU decoded its 8-bit streams through TQT's 18-bit window instead of the
+  FNT code, so its expert matvec was 15 % off (`test-fnt-format` on a GPU; CI has none). No published file uses it.
+- Qwen4-35B-A3B with DFlash2 and no MTP head: several requests at once failed with HTTP 500 ("MTP not loaded"); the
+  batched step drafts with the MTP head, so such a server now steps its requests one at a time
+  (`batched_spec_step`, `test-decode-rules`).
+- tqserve says so on the first Ctrl+C (it waits for the running requests; a second Ctrl+C exits at once) (#117).
 
 ### Process
 - AGENTS.md rule 14: a (model file, GPU) pair is listed as supported only after `tools/coherence_gate.py` passed on
@@ -18,11 +27,15 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   tests (no GPU needed) are in `tools/`.
 
 ### Added
+- Qwen4-35B-A3B DFlash2 tree verification on CUDA: several draft branches are verified in one target step, bit-exact
+  with the linear chain (`test-qwen4exp-tree`), with a fast path when the tree is a chain; a fused U4H / K3 matvec +
+  top-16 for the drafter head (`quant_u4h_topk.cu`); `TQFN_DFL_TREE` (1 = tree, 0 = chain) and `TQFN_DFL_HEAD_K3`
+  (drafter head format). Full-step graphs are kept across requests. Neon's RTX 3090 work.
 - FNT8 with 512-weight groups (GGUF type 342): k = 8, 4 bits per weight (64-byte streams), for Qwen4-35B-A3B expert
   rows of 2048 / 512. Proposed by Scoobylolo in PR #135 (there as types 342-346 for k = 4..8); k = 4..7 keep the ids
   334-337 that 2.0.0 shipped, so only k = 8 is new. Kernels: the existing 512-group template instantiated at k = 8
   (`fnt_g512.cu`); host dequant, the loader and `fnt_quant.py` (`--group 512`, rate digit 8, `fnt_viterbi` k = 8) follow.
-  Not yet run on a GPU file: `test-fnt-format` covers k = 8 against the independent oracle.
+  Not yet run on a GPU file: `test-fnt-format` covers k = 8 against the independent oracle (on a GPU since 2.1.0).
 
 ### Changed
 - Qwen3.5 / 3.6 / 3.8: the prompt park (`--prompt-park`) also works with one slot. Two clients that take turns on a
