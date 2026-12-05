@@ -1,4 +1,5 @@
 #include <set>
+#include <fstream>
 #include <tuple>
 #include <chrono>
 // Flash-Next layer forward (decode, verify and short prefill chunks) and the router.
@@ -58,6 +59,26 @@ void DecodeModel::layer_forward(int layer, std::unique_ptr<Device<float>> & resi
 
 // the layer's hyper-connection path for a block of n rows: 2 row scales + FP16 image (mixers through FP16 weight copies,
 // hc_row_scales_h), 1 row scales + BF16 image (BF16 mixers), 0 the plain normalized rows
+// TQLLM_DEBUG=layer_dump:L:DIR: every stage buffer of trunk layer L (first uncaptured call), as raw f32 files in DIR, to diff one
+// GPU against another stage by stage (12-05: V100 + Unsloth UD file, divergence after layer 0's FFN input)
+static void layer_dump(int layer, const char * tag, const float * dev, size_t count) {
+    static int want = -2; static std::string dir; static std::set<std::string> done;
+    if (want == -2) {
+        want = -1;
+        if (const char * v = tqllm::debug_cstr("layer_dump")) { const std::string t(v); const auto c = t.find(':');
+            if (c != std::string::npos) { want = std::atoi(t.substr(0, c).c_str()); dir = t.substr(c + 1); } }
+    }
+    if (layer != want || !dev || !count || !done.insert(tag).second) return;
+    std::vector<float> v(count); ck(cudaDeviceSynchronize()); ck(cudaMemcpy(v.data(), dev, count * 4, cudaMemcpyDeviceToHost));
+    std::ofstream f(dir + "/" + tag + ".f32", std::ios::binary); f.write(reinterpret_cast<const char *>(v.data()), std::streamsize(count * 4));
+}
+
+static void layer_dump(int layer, const char * tag, const __nv_bfloat16 * dev, size_t count) {
+    if (!dev || !count) return;
+    std::vector<__nv_bfloat16> v(count); ck(cudaDeviceSynchronize()); ck(cudaMemcpy(v.data(), dev, count * 2, cudaMemcpyDeviceToHost));
+    Device<float> tmp(count); std::vector<float> f(count); for (size_t i = 0; i < count; ++i) f[i] = __bfloat162float(v[i]);
+    tmp.put(f); layer_dump(layer, tag, tmp.p, count);
+}
 int DecodeModel::hc_path(const std::string & prefix, int n) const {
     bool copies = true;
     for (const char * w : {"hc_attn_down.weight", "hc_ffn_down.weight", "hc_attn_up.weight", "hc_ffn_up.weight", "hc_attn_inject.weight", "hc_ffn_inject.weight"})
@@ -186,6 +207,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         if (segs) for (const auto & sg : *segs) ple_state(*sg.m, sg.off, sg.n);
         else ple_state(*this, 0, n);
         tqllm_cuda::ple_apply(residual->p, gated.p, conv.p, out->p, int(out->count), nullptr); residual = std::move(out);
+    if (!capturing) layer_dump(layer, "after_ple", residual->p, size_t(width) * n);
     }
     // the norms write their BF16 image for the mixer's BF16 projections (no f32 -> bf16 passes); prefill sub-chunks of more
     // than 64 tokens with a BF16 mixer keep no fp32 normalized rows at all (row scales only, the mix recomputes them; exact)
@@ -282,6 +304,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         struct Side { explicit Side(bool v) { tl_side = v; } ~Side() { tl_side = false; } } on(side);  // the cores' branches
         if (attention) attention_core(cp, mixed.p, block.p, n, layer, nullptr, attn ? attn : &att[layer], nullptr, nullptr, attn_h, mixb ? mixb->p : nullptr, d_pos, d_pos_max, qsa_batch_in);
         else recurrent_core(cp, mixed.p, block.p, n, layer, nullptr, &rec[layer], nullptr, nullptr, attn_h, mixb ? mixb->p : nullptr);
+    if (!capturing) { layer_dump(layer, "attn_mixed", mixed.p, size_t(h) * n); layer_dump(layer, "attn_inject", inject.p, size_t(c.hc) * n);
+                      layer_dump(layer, "block", block.p, size_t(h) * n); layer_dump(layer, "residual_in", residual->p, size_t(width) * n); }
     }
     // TQLLM_DEBUG=capture_throw:L: a capture of layer L fails after its mixer core changed the host state (test of the rerun)
     static const int throw_layer = tqllm::debug_cstr("capture_throw") ? std::atoi(tqllm::debug_cstr("capture_throw")) : -1;
@@ -312,6 +336,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     else if (!hc_rsh && mix_device(cp, prefix + "hc_ffn_", norm.p, n, mixed.p, inject.p, normb->p,
                               hc_rs ? comb : nullptr, hc_rs ? rs->p : nullptr, hc_rs ? cp.dense_device(prefix + "hc_ffn_norm.weight") : nullptr, branch,
                               mix_img[1] ? mix_img[1]->p : nullptr)) ffn_img = mix_img[1]->p;
+    if (!capturing) { layer_dump(layer, "comb", comb, size_t(width) * n); layer_dump(layer, "ffn_mixed", mixed.p, size_t(h) * n);
+                      layer_dump(layer, "ffn_inject", inject.p, size_t(c.hc) * n); }
     Device<float> sg(size_t(n) * c.shared_ff), su(sg.count), sa(sg.count), sd(size_t(n) * h), fo(size_t(n) * h);
     auto shared_expert = [&](__half * have = nullptr, float * out = nullptr, cudaStream_t st = nullptr) {
         const Checkpoint::SharedInput shared_in(cp, mixed.p, size_t(n) * h, have);
@@ -437,7 +463,11 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         if (ab.ffn(layer)) { tqllm_cuda::fn_moe_combine(ed, weights.p, sd.p, shared_weights.p, fo.p, h, c.topk, n, nullptr); return; }  // the pair below
         updated = out_res ? std::make_unique<Device<float>>(Device<float>::View{}, out_res, size_t(width) * n)
                           : std::make_unique<Device<float>>(size_t(width) * n);
+        if (!capturing) { layer_dump(layer, "routed_ed", ed, size_t(n) * c.topk * h); layer_dump(layer, "moe_weights", weights.p, size_t(n) * c.topk);
+                          layer_dump(layer, "shared_w", shared_weights.p, size_t(n)); layer_dump(layer, "shared_out", sd.p, size_t(n) * h);
+                          layer_dump(layer, "combined", combined.p, size_t(width) * n); }
         tqllm_cuda::fn_moe_hc_combine_to(ed, weights.p, sd.p, shared_weights.p, inject.p, combined.p, updated->p, h, c.topk, c.hc, n, nullptr);
+        if (!capturing) layer_dump(layer, "updated", updated->p, size_t(width) * n);
     };
     // TQFN_PREFILL_WAVES (default on): a prefill chunk that routes to more experts than the cache holds runs its MoE in
     // waves of at most `slots` experts; each expert is loaded once per layer per chunk (not once per small chunk).
@@ -521,6 +551,10 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                                  std::string("prefill waves: no grouped kernel for ") + mm.fmt->name());
                 };
                 auto m = selected.gate(), u2 = selected.up();
+                if (!capturing && tqllm::debug_cstr("layer_dump") && layer == 0) { static int said = 0; if (said++ < 3)
+                    std::fprintf(stderr, "tqllm: layer_dump: waves path: gate %s (u4h %d, %dx%d), down %s (u4h %d), wave_gemm %d, gemm_fmt %d, W %d, A %d, wcap %d, tiled %d\n",
+                                 m.fmt->name(), m.fmt->u4h_id(), m.rows, m.cols, selected.down().fmt->name(), selected.down().fmt->u4h_id(),
+                                 int(wave_gemm), int(gemm_fmt(m)), W, A, wcap, int(cp.run.tile_experts)); }
                 if (m.fmt == u2.fmt && m.fmt->u4h_id() >= 0 && !(wave_gemm && gemm_fmt(m))) m.fmt->expert_matvec_dedup2(m, u2, xr.p, eg.p, eu.p, c.expert_ff, dmap.p, groups[0], nullptr);
                 else { proj(m, xr.p, eg.p, c.expert_ff, false); proj(u2, xr.p, eu.p, c.expert_ff, false); }
                 tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(eg.count), nullptr);
@@ -532,7 +566,10 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         }
         }
         if (!shared_queued) shared_expert();
+        if (!capturing) { layer_dump(layer, "w_ed", ed.p, ed.count); layer_dump(layer, "w_eg", eg.p, eg.count); layer_dump(layer, "w_eu", eu.p, eu.count);
+                          layer_dump(layer, "w_sd", sd.p, sd.count); layer_dump(layer, "w_weights", weights.p, weights.count); layer_dump(layer, "w_shared_w", shared_weights.p, shared_weights.count); }
         tqllm_cuda::fn_moe_combine(ed.p, weights.p, sd.p, shared_weights.p, fo.p, h, c.topk, n, nullptr);
+        if (!capturing) layer_dump(layer, "w_fo", fo.p, fo.count);
         if (cp.rt.hot_map && trunk) {
             const auto out = fo.get();
             if (std::any_of(out.begin(), out.end(), [](float v) { return !std::isfinite(v); })) {

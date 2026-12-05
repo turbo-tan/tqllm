@@ -243,11 +243,12 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         std::fprintf(stderr, "tqllm: experts read from the GGUF on demand (%s)\n", !f.hot_map_path.empty() ? "hot/cold tiers" :
                      "a pinned pack would not fit this machine's RAM");
     const bool on_demand = f.experts.empty() && !integrated && !pack_in_memory && f.hot_map_path.empty();
+    const bool tile_banks = tqllm::flashnext::tile_expert_banks(tqllm::has_mma_m16n8());  // plain rows below sm_80
     // experts read from the GGUF on demand: a pinned host tier under the banks in the pinned pack's tiled layout (decided
     // before any bank), sized to what RAM is left beside a full-context prompt's host buffers (decode_rules.hpp)
     if (on_demand) {
         const auto t0 = std::chrono::steady_clock::now();
-        f.tier_loader = std::make_unique<tqllm::flashnext::TierLoader>(checkpoint, true);
+        f.tier_loader = std::make_unique<tqllm::flashnext::TierLoader>(checkpoint, tile_banks);
         std::vector<size_t> layer_bytes(size_t(c.layers), 0); uint64_t block = 0;
         for (int l = 0; l < c.layers; ++l) if (!run.split || run.lr.owns(uint32_t(l))) {
             uint64_t b = 0; for (const auto & p : f.tier_loader->parts(l, 0)) b += p.size();
@@ -283,7 +284,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
             f.tier_rows_per_token = rows_host / std::max<uint64_t>(1, context);
             f.tier_kv_per_token = attn * 2 * uint64_t(checkpoint.attention_kvheads) * uint64_t(checkpoint.attention_dim) * 2;
             f.tier_ring_half = uint64_t(c.experts) * block;  // fitted at each request start (after the MTP pack is pinned)
-            tqllm_cuda::set_tiled_experts(true); run.tile_experts = true;  // the tier holds the pinned pack's tiled layout
+            if (tile_banks) { tqllm_cuda::set_tiled_experts(true); run.tile_experts = true; }  // the tier holds the pinned pack's tiled layout
         }
         if (f.tier) std::fprintf(stderr, "tqllm: host expert tier: %d elastic chunks of %.0f MB (attached at each request start while RAM allows)\n",
                                  f.tier->chunks(), tqllm::flashnext::kHostTierChunk / 1048576.0);
@@ -322,13 +323,6 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
             trunk_cpu_auto = true;
         if (trunk_cpu_fmt && trunk_cpu_auto) break;
     }
-    if (!tqllm::has_mma_m16n8())
-        for (int l = 0; l < c.layers; ++l) {
-            if (run.split && !run.lr.owns(uint32_t(l))) continue;
-            const auto pl = checkpoint.expert_payload(l, 0);
-            require(tqllm::flashnext::volta_expert_types_ok(uint32_t(pl[0].type), uint32_t(pl[1].type), uint32_t(pl[2].type)),
-                    tqllm::flashnext::volta_expert_refusal());
-        }
     run.trunk_cpu_fmt = trunk_cpu_fmt;
     run.trunk_cpu_auto = trunk_cpu_auto;
     // One sequence: adaptive draft length (stop below a 0.9 draft probability, next-layer prediction for 6-token blocks):
@@ -576,7 +570,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     }
     ::munmap(const_cast<char *>(f.packed.map), file_bytes); f.packed.map = host - span.first; f.packed.bytes = held;
     }
-    if (!f.packed.tiled) {
+    require(!f.packed.tiled || tile_banks, "this expert pack is stored tiled (sm_80+ layout); below sm_80 use the GGUF, not the pack");
+    if (!f.packed.tiled && tile_banks) {
         for (int l = 0; l < f.packed.layers; ++l) {
             if (!f.packed.has(l)) continue;
             size_t off = 0; const auto bpbs = expert_tile_bpbs(checkpoint, l);  // the grouped kernels' id, not u4h_id (UD types)
@@ -845,7 +840,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           // every bank full (a GB10 keeps every expert resident, no pack): tile them in place as a pack is tiled, so the expert
           // kernels read lane-contiguous tiles (same bits; IQ gate/up -30 % per call at 40-110 groups, expert-dedup-bench 11-11).
           const bool mtp_full = f.mtp_cache && preload_all_experts(f.mtp_cache->slots(), c.experts);
-          if (!f.packed.tiled && f.experts.empty() && layers_filled == c.layers + (mtp_full ? 1 : 0) && (!f.mtp_cache || mtp_full)) {
+          if (!f.packed.tiled && tile_banks && f.experts.empty() && layers_filled == c.layers + (mtp_full ? 1 : 0) && (!f.mtp_cache || mtp_full)) {
               const auto t1 = pclk::now();
               std::vector<int> all(size_t(c.experts)); for (int e = 0; e < c.experts; ++e) all[size_t(e)] = e;
               auto banks = [&](auto && fn) {
