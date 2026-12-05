@@ -64,6 +64,9 @@ int main() {
     check(!split_kept_matches({0, 0, 0, 2}, {100, 0, 256, 2}), "a prefix imported by only one rank cannot be reused");
     check(!split_kept_matches({100, 0, 256, 2}, {100, 0, 0, 2}), "a prefix with different resume chunking cannot be reused");
     check(split_kept_matches({100, 0, 256, 2}, {100, 0, 256, 2}), "matching kept prefixes can be reused");
+    using tqllm::flashnext::valid_split_prefill_schedule;
+    check(!valid_split_prefill_schedule(256, 512, 0, true), "a turn schedule requires a positive grid");
+    check(valid_split_prefill_schedule(256, 512, 0, false), "a non-turn schedule has no grid");
 
     // Verify clip_image_spans excludes images starting at or spanning past snapshot boundary.
     const auto clipped = tqllm::clip_image_spans(img_a_two, 400);

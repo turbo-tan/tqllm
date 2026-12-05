@@ -355,6 +355,9 @@ inline int split_prefill_chunk(int new_tokens, int chunk) {
     const int size = ((new_tokens + c - 1) / c + 1023) / 1024 * 1024;
     return std::max(std::min(chunk, 4096), std::min(chunk, size));
 }
+inline bool valid_split_prefill_schedule(int chunk, int block, int grid, bool turn) {
+    return chunk > 0 && block > 0 && (!turn || grid > 0);
+}
 // --exact off: a prefill block's dense FP16 GEMMs accumulate in fp16. GeForce Ampere runs fp32-accumulate HMMA at half
 // rate (3090, cuBLAS 4096 x 8192 x 2048: 2.24 ms fp32 accumulate, 1.15 ms fp16); the dense GEMMs were 2.4 of the 5.9 s a
 // split rank computes for a 32K prompt. Decode / verify blocks and --exact on keep fp32 accumulate (the exact text).

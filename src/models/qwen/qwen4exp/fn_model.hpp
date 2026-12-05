@@ -219,6 +219,11 @@ static void split_min(tqllm::TpComm & tp, int * v) {
     int all[8] = {}; ck(cudaMemcpy(all, d + 1, sizeof(int) * size_t(tp.world()), cudaMemcpyDeviceToHost));
     for (int i = 0; i < tp.world(); ++i) *v = std::min(*v, all[i]);
 }
+static void check_split_readback(tqllm::TpComm & tp) {
+    if (tp.alive()) return;
+    tp.shutdown();
+    throw std::runtime_error("--split layer: lost the rank link during readback");
+}
 // the last rank's values on every rank (head_only: its draft block, picked tokens); n <= 64
 static void split_from_last(tqllm::TpComm & tp, int * v, int n) {
     split_join();
@@ -227,10 +232,7 @@ static void split_from_last(tqllm::TpComm & tp, int * v, int n) {
     ck(cudaMemcpy(d, v, sizeof(int) * size_t(n), cudaMemcpyHostToDevice));
     tp.broadcast(d, sizeof(int) * size_t(n), tp.world() - 1, nullptr);
     ck(cudaMemcpy(v, d, sizeof(int) * size_t(n), cudaMemcpyDeviceToHost));
-    if (!tp.alive()) {
-        tp.shutdown();
-        throw std::runtime_error("--split layer: lost the rank link while receiving tokens");
-    }
+    check_split_readback(tp);
 }
 // rank 0's values on every rank (decisions that depend on each card's free memory, e.g. the prefill chunk)
 static void split_agree(tqllm::TpComm & tp, int * v, int n) {
@@ -240,6 +242,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     ck(cudaMemcpy(d, v, sizeof(int) * size_t(n), cudaMemcpyHostToDevice));
     tp.broadcast(d, sizeof(int) * size_t(n), 0, nullptr);
     ck(cudaMemcpy(v, d, sizeof(int) * size_t(n), cudaMemcpyDeviceToHost));
+    check_split_readback(tp);
 }
 // The trunk layers of one forward: all of them, or (--split layer) this rank's [lo, hi) between the boundary hops of the
     // residual rows (`rows()` returns the buffer the next layer reads, `bytes` its size); every rank ends with the trunk output

@@ -722,10 +722,11 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             // --split layer, one sequence: the split pipeline's own constant grid (kSplitTurnGrid)
             if (f_.cp->run.split && f_.cp->run.head_only && !f_.cp->run.tune.chunk_set) grid = kSplitTurnGrid;  // the same on every rank
         }
-        if (image_split && turn && checkpoint.run.tune.chunk_set) {
+        // Text and image turns share cached state, so they must negotiate the same explicit turn grid.
+        if (split_prefix && turn && checkpoint.run.tune.chunk_set) {
             const int shape[] = {chunk, block, grid};
             int ranks[2][3] = {};
-            image_split->ctl_all_gather(shape, ranks, sizeof shape);
+            split_prefix->ctl_all_gather(shape, ranks, sizeof shape);
             chunk = std::min(ranks[0][0], ranks[1][0]);
             block = std::min(ranks[0][1], ranks[1][1]);
             grid = std::min(ranks[0][2], ranks[1][2]);
@@ -734,6 +735,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             DecodeModel::split_agree(*split, shape, 3);
             chunk = shape[0]; block = shape[1]; grid = shape[2];
         }
+        if (split && !valid_split_prefill_schedule(chunk, block, grid, turn))
+            throw std::runtime_error("--split layer: invalid prefill schedule");
         if (turn) {
             // the plan's chunk below the grid only matters for a message longer than that chunk
             bool cut = false;
