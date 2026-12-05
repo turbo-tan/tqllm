@@ -18,7 +18,7 @@ with an OpenAI-compatible HTTP server.
 
 ![tqLLM 1.8.1](https://tqllm.com/assets/tqllm-1.8.1.png)
 
-- **2.0.0:** Qwen4-35B-A3B across CUDA, Mac (to 256K context), and V100 (`TQ_XS` / `TQT` / `UD-IQ4_XS`, MTP +40K vocab);
+- **2.0.0:** Qwen4-35B-A3B across CUDA, Mac (to 256K context), and V100 (`TQ_XS`, MTP +40K vocab; Unsloth UD files are refused on V100 since 2.1.0, they gave wrong text there);
   Tesla V100 (`sm_70`) with native Volta HMMA/WMMA kernels (no emulation); MoE experts spill to system RAM by default;
   tqSense readouts and 2x faster embeddings on GB10; Inkling-2-Mini on a Mac 109.1 tok/s quality-gated, 119.8 tok/s
   opt-in 4-bit (M5 Pro).

@@ -1,4 +1,5 @@
 #include "mmq_experts.cuh"
+#include "device_caps.hpp"
 
 // ggml's GGML_ASSERT / GGML_ABORT end here (tqLLM does not link ggml); the bench links libggml and brings its own
 #ifndef TQ_MMQ_LINKS_GGML
@@ -122,12 +123,16 @@ size_t mmq_warm() {
 // at least mmq_max_tiles(cap, slots) int2.
 int mmq_max_tiles(int cap, int slots) { return slots * ((cap + 7) / 8); }
 bool mmq_supports(int fmt, int k) {
+    // the MMQ kernels are built on the sm_80 int8 tensor-core shapes: below sm_80 they have no device code and leave y
+    // unwritten (V100 + UD-IQ4_XS: garbage from layer 0), so the callers take their Volta / SIMT paths there
+    if (!tqllm::has_mma_m16n8()) return false;
     const int qk = fmt == 14 ? 32 : 256;
     return (fmt == 1 || fmt == 4 || fmt == 5 || fmt == 6 || fmt == 8 || fmt == 10 || fmt == 11 || fmt == 13 || fmt == 14) && k % qk == 0 && k % QK8_1_MMQ == 0;
 }
 bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tiled, int rows, int k, const int * counts,
                      const int * counts_host, const int * groups, int cap, int slots, int div, const void * yq, int ny,
                      __nv_bfloat16 * y, int2 * tiles, int tiles_cap, cudaStream_t s, const __nv_bfloat16 * gate, __half * act) {
+    if (!tqllm::has_mma_m16n8()) return false;  // no device code below sm_80 (see mmq_supports)
     ggml_type type; int qk;
     switch (fmt) {
         case 1: type = GGML_TYPE_Q4_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q4_K>::qk; break;

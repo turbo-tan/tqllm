@@ -252,6 +252,12 @@ int main() {
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
     std::printf("sm_%d%d: %s\n", major, minor, tqllm::has_mma_m16n8() ? "routed = sm_80 kernels" : "routed = Volta kernels");
     for (const auto & f : kFmts) test_format(f);
+    // the expert prefill offers MMQ only where its kernels have device code (sm_80+); a V100 that took it got layers whose
+    // expert output was never written (Qwen4-35B-A3B UD-IQ4_XS: garbage text from layer 0 on)
+    for (int fmt : {1, 4, 5, 6, 13, 14})
+        if (tqllm_cuda::mmq_supports(fmt, 2048) != tqllm::has_mma_m16n8()) {
+            std::printf("FAIL mmq_supports(%d) = %d on sm_%d%d\n", fmt, int(tqllm_cuda::mmq_supports(fmt, 2048)), major, minor); ++failures;
+        }
     for (void * p : allocs) cudaFree(p);
     std::printf(failures ? "volta expert: FAILED (%d)\n" : "volta expert: OK\n", failures);
     return failures ? 1 : 0;
