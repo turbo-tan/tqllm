@@ -18,7 +18,7 @@ with an OpenAI-compatible HTTP server.
 
 ![tqLLM 1.8.1](https://tqllm.com/assets/tqllm-1.8.1.png)
 
-- **2.1.0:** Qwen4-35B-A3B DFlash2 tree verification (bit-exact with the chain); Unsloth UD files fixed on V100 (they gave
+- **2.1.0:** Qwen4-35B-A3B DFlash2 on Mac (M5 Pro: 4K prompts decode 108 tok/s, 2.0.0 84) and tree verification on CUDA; Unsloth UD files fixed on V100 (they gave
   wrong text in 2.0.0), UD-Q8_K_XL with MTP; faster on 16 GB RTX 5060 Ti (#143); a coherence gate on every supported
   (file, GPU) pair before each release.
 - **2.0.0:** Qwen4-35B-A3B across CUDA, Mac (to 256K context), and V100 (`TQ_XS`, MTP +40K vocab);

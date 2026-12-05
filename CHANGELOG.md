@@ -27,6 +27,12 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   tests (no GPU needed) are in `tools/`.
 
 ### Added
+- Mac (Metal / MLX), Qwen4-35B-A3B: DFlash2 speculative decoding with an adaptive tree / chain (`-md` a DFlash2
+  drafter, BF16 / Q8 / Q4, `--draft-vocab`), NAX matrix-unit kernels for the experts, dense layers and LM head, a
+  register-lean grouped Q4 MoE for small batches, a 192 MB PLE row cache and faster QSA attention at 32K-64K. Apple M5
+  Pro 48 GB, `Qwen4-35B-A3B-MLX-mxfp4`, greedy, same client as 2.0.0: 4K-token prompt read at 2,040 tok/s (2.0.0:
+  1,697) then 108-109 tok/s decode (83.6); 8K: 2,120 (1,911) then 106-108 tok/s (85.8); 5/5 known answers identical to
+  plain decoding. Neon's work.
 - Qwen4-35B-A3B DFlash2 tree verification on CUDA: several draft branches are verified in one target step, bit-exact
   with the linear chain (`test-qwen4exp-tree`), with a fast path when the tree is a chain; a fused U4H / K3 matvec +
   top-16 for the drafter head (`quant_u4h_topk.cu`); `TQFN_DFL_TREE` (1 = tree, 0 = chain) and `TQFN_DFL_HEAD_K3`
