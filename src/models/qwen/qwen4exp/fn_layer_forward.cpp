@@ -607,14 +607,11 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         const bool cpu_fmt = tqllm::flashnext::cpu_miss_supports_type(int(t0)) &&
                              tqllm::flashnext::cpu_miss_supports_type(int(t1)) &&
                              tqllm::flashnext::cpu_miss_supports_type(int(t2));
-        const bool cpu_auto = tqllm::flashnext::cpu_miss_auto_type(int(t0)) &&
-                              tqllm::flashnext::cpu_miss_auto_type(int(t1)) &&
-                              tqllm::flashnext::cpu_miss_auto_type(int(t2));
         static const int cpu_miss = tqllm::flashnext::cpu_miss_threads(tqllm::flashnext::cpu_miss_env(),
                                                                        cp.run.exact, int(std::thread::hardware_concurrency()),
                                                                        cp.run.small_card && cp.run.parallel, tqllm::flashnext::kCpuMissPoolBuilt,
                                                                        cache.host_tier() != nullptr, !cp.run.parallel && !cp.run.small_card,
-                                                                       cpu_fmt, cpu_auto);  // decode_rules.hpp
+                                                                       cp.run.trunk_cpu_fmt, cp.run.trunk_cpu_auto);  // decode_rules.hpp
         static std::unique_ptr<CpuMissPool> cpu_pool = cpu_miss > 0 ? std::make_unique<CpuMissPool>(cpu_miss, h, c.expert_ff) : nullptr;
         const bool miss_driven = cpu_pool && !cp.run.small_card;  // decode_rules.hpp runs_on_cpu
         static int cpu_budget = tqllm::flashnext::kCpuMissBudget, calls_at_zero = 0;  // decode_rules.hpp next_cpu_budget

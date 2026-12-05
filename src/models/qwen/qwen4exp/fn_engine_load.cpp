@@ -322,6 +322,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
             trunk_cpu_auto = true;
         if (trunk_cpu_fmt && trunk_cpu_auto) break;
     }
+    run.trunk_cpu_fmt = trunk_cpu_fmt;
+    run.trunk_cpu_auto = trunk_cpu_auto;
     // One sequence: adaptive draft length (stop below a 0.9 draft probability, next-layer prediction for 6-token blocks):
     // 3090 chat +1.5 %, 32K +3 %; GB10 32K +4.4 %; text identical to drafts=3 (verify is batch-invariant). Not while a
     // CPU expert pool serves the misses: it takes blocks of at most its row budget (decode_rules.hpp sequence_drafts).
