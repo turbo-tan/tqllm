@@ -2,6 +2,7 @@
 #include <cmath>
 // Flash-Next decode decisions that change exactness or memory, as pure functions (no CUDA) so tests/decode_rules.cpp can
 // check them on any machine.
+#include "image_cache_key.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -371,12 +372,22 @@ template<class A, class B> inline int reusable_prefix(const A & seq, int snap, c
     for (size_t i = 0; i <= size_t(snap); ++i) if (int64_t(seq[i]) != int64_t(prompt[i])) return 0;
     return snap;
 }
+template<class A, class B> inline int reusable_prefix(const A & seq, const std::vector<tqllm::ImageSpanKey> & seq_imgs, int snap,
+                                                      const B & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs) {
+    const int n = reusable_prefix(seq, snap, prompt);
+    return n > 0 && tqllm::image_prefix_limit(seq_imgs, cur_imgs, uint32_t(n)) == uint32_t(n) ? n : 0;
+}
 // --prompt-cache with one sequence: a finished request leaves its state at `live` = prompt + output - 1 (every output token
 // but the last was fed); `seq` = prompt ++ output. A chat's next turn repeats both (the shipped template keeps the empty
 // think block), so it reuses [0, live) and reads only the new message; anything else falls back to the snapshot.
 template<class A, class B> inline int reusable_from(const A & seq, int live, int snap, const B & prompt) {
     const int n = reusable_prefix(seq, live, prompt);
     return n ? n : reusable_prefix(seq, snap, prompt);
+}
+template<class A, class B> inline int reusable_from(const A & seq, const std::vector<tqllm::ImageSpanKey> & seq_imgs, int live, int snap,
+                                                    const B & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs) {
+    const int n = reusable_prefix(seq, seq_imgs, live, prompt, cur_imgs);
+    return n ? n : reusable_prefix(seq, seq_imgs, snap, prompt, cur_imgs);
 }
 // the rows a decode step keeps: the accepted ones, cut where max_tokens ends the request (the state then ends with the
 // output; kept beyond it, a next turn could not reuse it)

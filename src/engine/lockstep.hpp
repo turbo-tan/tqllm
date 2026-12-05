@@ -26,7 +26,7 @@ enum class Op : uint32_t {
 // one image of set_prompt_images on the wire: where its placeholders start and its grid. The embedding rows stay on
 // rank 0: only the rank that owns the embedding layer scatters them into the prompt (Qwen35Engine::verify_body).
 // Every rank needs the geometry, for the M-RoPE table (t, h, w per prompt token) and the RoPE position delta.
-struct ImageSpan { uint32_t at; int32_t nx, ny; };
+struct ImageSpan { uint32_t at; int32_t nx, ny; uint64_t key; };
 
 // one call: [u64 bytes][u32 op][args]
 class Writer {
@@ -156,7 +156,7 @@ inline bool apply(Engine & e, Reader & r) {
         const auto v = r.vec<ImageSpan>();
         std::vector<Engine::PromptImage> ims;
         ims.reserve(v.size());
-        for (const auto & im : v) ims.push_back({im.at, int(im.nx), int(im.ny), nullptr});
+        for (const auto & im : v) ims.push_back({im.at, int(im.nx), int(im.ny), nullptr, im.key});
         e.set_prompt_images(ims);
         break;
     }
@@ -234,7 +234,7 @@ public:
     void set_prompt_images(const std::vector<PromptImage> & ims) override {
         std::vector<lockstep::ImageSpan> v;
         v.reserve(ims.size());
-        for (const auto & im : ims) v.push_back({im.at, int32_t(im.nx), int32_t(im.ny)});
+        for (const auto & im : ims) v.push_back({im.at, int32_t(im.nx), int32_t(im.ny), im.key});
         call(lockstep::Writer(lockstep::Op::prompt_images).vec(v.data(), v.size()));
         e_->set_prompt_images(ims);
     }
@@ -249,6 +249,9 @@ public:
     }
     const std::vector<uint32_t> & spec_tokens(int s) const override { return e_->spec_tokens(s); }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p) const override { return e_->prefix_reuse(s, p); }
+    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) const override {
+        return e_->prefix_reuse(s, p, images);
+    }
     int drafter_features(const std::vector<uint32_t> & t, std::vector<uint16_t> & f) override {
         call(lockstep::Writer(lockstep::Op::drafter_features).vec(t.data(), t.size()));
         return e_->drafter_features(t, f);

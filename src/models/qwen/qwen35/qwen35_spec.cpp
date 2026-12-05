@@ -253,10 +253,11 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
     // readouts (set_readouts) are this request's only: dropped when it ends, by success or throw
     struct ReadoutsEnd { Qwen35Engine & e; ~ReadoutsEnd() { e.ro_pos.clear(); e.ro_ids.clear(); } } readouts_end{*this};
     const uint32_t ro_lo = ro_begin(P, !use_mtp && !dfl_on && images.empty());
-    if (pc_on && images.empty()) park_swap(prompt);
+    const auto cur_imgs = tqllm::make_image_span_keys(images);
+    if (pc_on) park_swap(prompt, cur_imgs);
     uint32_t P0 = 0;
-    if (pc_on && images.empty() && !one_pass) P0 = pc_match(prompt);
-    else if (pc_on && one_sys && pc_sys == one_sys && pc_shared(pc_seq, false, pc_sys, prompt) == pc_sys) {
+    if (pc_on && !one_pass) P0 = pc_match(prompt, cur_imgs);
+    else if (pc_on && one_sys && pc_sys == one_sys && pc_shared(pc_seq, pc_imgs, false, pc_sys, prompt, cur_imgs) == pc_sys) {
         if (pend_k) set_pending(0);
         pc_copy(false, pc_system);
         P0 = pc_sys;
@@ -265,10 +266,10 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
     if (pc_on && !P0) pc_conv = ++conv_clock;  // a new conversation in this slot
     if (P0 < pc_snap) pc_snap = 0;
     if (P0 < pc_anchor) pc_anchor = 0;
-    if (pc_sys && pc_shared(pc_seq, false, pc_sys, prompt) != pc_sys) pc_sys = 0;  // kept only while the prompt shares it
+    if (pc_sys && pc_shared(pc_seq, pc_imgs, false, pc_sys, prompt, cur_imgs) != pc_sys) pc_sys = 0;  // kept only while the prompt shares it
     pc_live = false;
-    if (pc_on && images.empty()) tqllm::note_prompt_change(pc_seq, prompt, P0, tqllm::debug_on("reuse"));
-    if (pc_on) pc_seq.assign(prompt.begin(), prompt.end());
+    if (pc_on) tqllm::note_prompt_change(pc_seq, prompt, P0, tqllm::debug_on("reuse"));
+    if (pc_on) { pc_seq.assign(prompt.begin(), prompt.end()); pc_imgs = cur_imgs; }
     if (P0) std::fprintf(stderr, "tqllm: prompt cache: %u of %u prompt tokens reused\n", P0, P);
     if (kv_cmp && opt.kv_compact_turn && cmp_pos) cmp_reset();  // --kv-compact-at turn: the new tokens see exact KV
     // Queue prefill chunks on one stream and read back only the final next token.

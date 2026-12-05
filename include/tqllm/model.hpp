@@ -75,6 +75,7 @@ public:
         uint32_t at;
         int nx, ny;
         const float * emb;
+        uint64_t key = 0;
     };
     void set_prompt_images(const std::vector<PromptImage> & images);
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft);
@@ -87,7 +88,9 @@ public:
     // ids generated so far by a begun slot (streaming); a reference into the engine, valid until its next step / begin
     const std::vector<uint32_t> & spec_tokens(int slot = 0) const;
     uint32_t prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const;  // prompt tokens the slot would reuse
+    uint32_t prefix_reuse(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const;
     bool share_kept(int slot, const std::vector<uint32_t> & prompt);  // slot's kept prompt state lent to the park (Engine::share_kept)
+    bool share_kept(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images);
     // the slot's kept conversation state as a blob (nullptr: none / unsupported); import into an idle slot ("" or why not)
     std::unique_ptr<StateBlob> export_state(int slot);
     std::string import_state(int slot, const StateBlob & blob);

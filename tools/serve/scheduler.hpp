@@ -288,7 +288,7 @@ private:
                     int best = -1; uint32_t reuse = 0;
                     for (size_t s = 0; s < active_.size(); ++s) {
                         if (active_[s]) continue;
-                        const uint32_t r = queue_.front()->images.spans.empty() ? model_.prefix_reuse(int(s), queue_.front()->prompt) : 0;
+                        const uint32_t r = model_.prefix_reuse(int(s), queue_.front()->prompt, queue_.front()->images.spans);
                         if (best < 0 || r > reuse || (r == reuse && used_[s] < used_[size_t(best)])) { best = int(s); reuse = r; }
                     }
                     if (best < 0) break;
@@ -322,10 +322,10 @@ private:
                 auto & job = active_[s];
                 if (!job || std::find(admitted.begin(), admitted.end(), job) == admitted.end()) continue;
                 try {
-                    if (job->images.spans.empty() && job->prompt.size() > kShareGain) {  // admission.hpp share_source
-                        const int from = share_source(int(active_.size()), int(s), model_.prefix_reuse(int(s), job->prompt),
-                                                      [&](int o) { return model_.prefix_reuse(o, job->prompt); });
-                        if (from >= 0 && model_.share_kept(from, job->prompt) && tqllm::debug_on("park"))
+                    if (job->prompt.size() > kShareGain) {  // admission.hpp share_source
+                        const int from = share_source(int(active_.size()), int(s), model_.prefix_reuse(int(s), job->prompt, job->images.spans),
+                                                      [&](int o) { return model_.prefix_reuse(o, job->prompt, job->images.spans); });
+                        if (from >= 0 && model_.share_kept(from, job->prompt, job->images.spans) && tqllm::debug_on("park"))
                             std::fprintf(stderr, "tqserve: slot %d lends its kept state to slot %d's request\n", from, int(s));
                     }
                     model_.select_slot(int(s));
