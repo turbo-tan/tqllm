@@ -70,6 +70,8 @@ void stop_server(int) {
         std::_Exit(130);
     }
     running = 0;
+    static const char msg[] = "tqserve: stopping after the running requests finish; press Ctrl+C again to exit now\n";
+    std::fwrite(msg, 1, sizeof msg - 1, stderr);
     if (listener >= 0) tqnet::close(listener);
 }
 
