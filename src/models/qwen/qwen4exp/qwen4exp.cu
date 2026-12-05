@@ -1652,29 +1652,46 @@ void fn_gemv_bf16_segments(const GemvSegs & g, const float * x, int cols, int to
     case 7: fn_gemv_bf16_seg_k<7><<<total, thr, 0, s>>>(g, x, cols); break; default: fn_gemv_bf16_seg_k<8><<<total, thr, 0, s>>>(g, x, cols); break;
     }
 }
-// Top softmax probability of one logit row (1 / sum exp(l - max)): the MTP draft confidence (one block).
-__global__ void fn_softmax_peak_k(const float * x, int n, float * out, uint32_t * out_id) {
-    __shared__ float red[32]; __shared__ uint32_t rid[32];
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+// Top softmax probability of one logit row (1 / sum exp(l - max)) and its argmax (ties -> lower index): the MTP draft
+// confidence and token. The sums are those of one 1024-thread block (thread t: x[t], x[t + 1024], ... in order; warp
+// butterflies; the 32 warp values in a final butterfly), with warp w of that block run as block w of a 32-block grid:
+// three launches over 32 SMs instead of one block that streamed the whole row through one SM. Same bits.
+constexpr int kPeakWarps = 32;
+static_assert(3 * kPeakWarps == kFnSoftmaxPeakScratch, "fn_softmax_peak scratch: 32 maxima, 32 sums, 32 ids");
+__device__ __forceinline__ void peak_take(float & m, uint32_t & bi, float ov, uint32_t oi) {
+    if (ov > m || (ov == m && oi < bi)) { m = ov; bi = oi; }
+}
+__global__ void fn_softmax_peak_max_k(const float * x, int n, float * part) {
+    const int lane = threadIdx.x, t = blockIdx.x * 32 + lane;
     float m = -INFINITY; uint32_t bi = 0;
 #pragma unroll 8  // loads in flight (the per-thread order of every sum and comparison stays the same)
-    for (int i = tid; i < n; i += blockDim.x) { const float v = x[i]; if (v > m || (v == m && uint32_t(i) < bi)) { m = v; bi = uint32_t(i); } }
-    for (int d = 16; d; d >>= 1) { const float ov = __shfl_xor_sync(0xffffffffu, m, d); const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, d); if (ov > m || (ov == m && oi < bi)) { m = ov; bi = oi; } }
-    if (!lane) { red[warp] = m; rid[warp] = bi; } __syncthreads();
-    if (tid < 32) { float v = tid < nw ? red[tid] : -INFINITY; uint32_t vi = tid < nw ? rid[tid] : 0u;
-        for (int d = 16; d; d >>= 1) { const float ov = __shfl_xor_sync(0xffffffffu, v, d); const uint32_t oi = __shfl_xor_sync(0xffffffffu, vi, d); if (ov > v || (ov == v && oi < vi)) { v = ov; vi = oi; } }
-        if (!tid) { red[0] = v; if (out_id) *out_id = vi; } }
-    __syncthreads(); const float mx = red[0]; __syncthreads();
+    for (int i = t; i < n; i += kPeakWarps * 32) peak_take(m, bi, x[i], uint32_t(i));
+    for (int d = 16; d; d >>= 1) peak_take(m, bi, __shfl_xor_sync(0xffffffffu, m, d), __shfl_xor_sync(0xffffffffu, bi, d));
+    if (!lane) { part[blockIdx.x] = m; reinterpret_cast<uint32_t *>(part + 2 * kPeakWarps)[blockIdx.x] = bi; }
+}
+__global__ void fn_softmax_peak_sum_k(const float * x, int n, float * part, uint32_t * out_id) {
+    const int lane = threadIdx.x, t = blockIdx.x * 32 + lane;
+    float v = part[lane]; uint32_t vi = reinterpret_cast<const uint32_t *>(part + 2 * kPeakWarps)[lane];
+    for (int d = 16; d; d >>= 1) peak_take(v, vi, __shfl_xor_sync(0xffffffffu, v, d), __shfl_xor_sync(0xffffffffu, vi, d));
+    if (!blockIdx.x && !lane && out_id) *out_id = vi;
+    const float mx = v;
     float s = 0.f;
 #pragma unroll 8
-    for (int i = tid; i < n; i += blockDim.x) s += __expf(x[i] - mx);
+    for (int i = t; i < n; i += kPeakWarps * 32) s += __expf(x[i] - mx);
     for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
-    if (!lane) red[warp] = s; __syncthreads();
-    if (tid < 32) { float v = tid < nw ? red[tid] : 0.f; for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d); if (!tid) *out = 1.f / v; }
+    if (!lane) part[kPeakWarps + blockIdx.x] = s;
+}
+__global__ void fn_softmax_peak_end_k(const float * part, float * out) {
+    float v = part[kPeakWarps + threadIdx.x];
+    for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+    if (!threadIdx.x) *out = 1.f / v;
 }
 void fn_softmax_peak(const float * x, int n, float * out, cudaStream_t s, uint32_t * out_id) {
     if (n <= 0 || !x || !out) throw std::invalid_argument("Flash-Next softmax peak: invalid shape or pointer");
-    fn_softmax_peak_k<<<1, 1024, 0, s>>>(x, n, out, out_id);
+    float * part = out + 1;  // the partials in the caller's buffer (out[1 .. kFnSoftmaxPeakScratch])
+    fn_softmax_peak_max_k<<<kPeakWarps, 32, 0, s>>>(x, n, part);
+    fn_softmax_peak_sum_k<<<kPeakWarps, 32, 0, s>>>(x, n, part, out_id);
+    fn_softmax_peak_end_k<<<1, 32, 0, s>>>(part, out);
 }
 void fn_round_bf16(const float * x, __nv_bfloat16 * xb, int64_t n, cudaStream_t s) {
     if (n <= 0) return;
