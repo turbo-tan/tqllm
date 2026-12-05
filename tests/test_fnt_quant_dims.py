@@ -1,5 +1,5 @@
 """tools/convert/qwen4exp/fnt_quant.py on toy data (CPU, numpy only): model sizes from a template's qwen4exp keys, the FNT
-type ids and row bytes per group size (640: 330-333, 512: 334-337), the 512-group row layout written by fnt_rows and read
+type ids and row bytes per group size (640: 330-333, 512: 334-337 and 342 for k = 8), the 512-group row layout written by fnt_rows and read
 back by decode_rows, TQT expert rows (type 306), and the Flash-Next 640 layout unchanged."""
 import struct
 import sys
@@ -44,7 +44,13 @@ def check_configure():
 def check_types():
     assert [Q.fnt_type(k, seg=640) for k in (4, 5, 6, 7)] == [330, 331, 332, 333]
     assert [Q.fnt_type(k, True, seg=640) for k in (4, 7)] == [338, 341]
-    assert [Q.fnt_type(k, seg=512) for k in (4, 5, 6, 7)] == [334, 335, 336, 337]
+    assert [Q.fnt_type(k, seg=512) for k in (4, 5, 6, 7, 8)] == [334, 335, 336, 337, 342]
+    assert Q.fnt_kind(342) == (8, False, 512) and Q.fnt_row_bytes(2048, 8, 512) == 4 * (2 + 4 * 64)
+    for bad in (lambda: Q.fnt_type(8, seg=640), lambda: Q.fnt_type(3, seg=512), lambda: Q.fnt_type(9, seg=512)):
+        try:
+            bad(); raise AssertionError("no error")
+        except ValueError:
+            pass
     try:
         Q.fnt_type(4, True, seg=512)
         raise AssertionError("FNT-kX accepted for 512 groups")
@@ -176,6 +182,7 @@ def main():
     check_rows(640, 1280, 6, rng)  # Flash-Next layout
     check_rows(512, 2048, 4, rng)
     check_rows(512, 512, 7, rng)
+    check_rows(512, 2048, 8, rng)  # k = 8: 64-byte streams, the window of pair 63 wraps to the stream's first byte
     check_tqt_rows(rng)
     check_assemble_tqt(rng)
     check_assemble_fnt512(rng)

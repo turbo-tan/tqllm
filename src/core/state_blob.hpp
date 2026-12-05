@@ -1,6 +1,7 @@
 #pragma once
 // A kept conversation state as opaque parts (src/kv/conversation_state.hpp stores and moves them; each engine's serialiser
 // alone reads the bytes). Here in core so the Engine interface can name it.
+#include "image_cache_key.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -25,6 +26,7 @@ struct StateMeta {
     uint32_t turn = 0;               // the conversation turn this state ends
     uint32_t positions = 0;          // tokens covered: K/V rows [0, positions), recurrent state at positions
     std::vector<uint32_t> tokens;    // the tokens a next prompt must start with (the engine says how many: Flash-Next adds the one at positions)
+    std::vector<ImageSpanKey> images; // image spans within [0, positions) so prompt reuse verifies image content too
     std::string layout;              // serialiser layout id (model file hash, engine, rank / split, formats); import refuses another
     std::string entity;              // entitlement / legal entity tag: handed out only to a caller with the same tag
 };

@@ -2,6 +2,7 @@
 #include <cmath>
 // Flash-Next decode decisions that change exactness or memory, as pure functions (no CUDA) so tests/decode_rules.cpp can
 // check them on any machine.
+#include "image_cache_key.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -371,12 +372,22 @@ template<class A, class B> inline int reusable_prefix(const A & seq, int snap, c
     for (size_t i = 0; i <= size_t(snap); ++i) if (int64_t(seq[i]) != int64_t(prompt[i])) return 0;
     return snap;
 }
+template<class A, class B> inline int reusable_prefix(const A & seq, const std::vector<tqllm::ImageSpanKey> & seq_imgs, int snap,
+                                                      const B & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs) {
+    const int n = reusable_prefix(seq, snap, prompt);
+    return n > 0 && tqllm::image_prefix_limit(seq_imgs, cur_imgs, uint32_t(n)) == uint32_t(n) ? n : 0;
+}
 // --prompt-cache with one sequence: a finished request leaves its state at `live` = prompt + output - 1 (every output token
 // but the last was fed); `seq` = prompt ++ output. A chat's next turn repeats both (the shipped template keeps the empty
 // think block), so it reuses [0, live) and reads only the new message; anything else falls back to the snapshot.
 template<class A, class B> inline int reusable_from(const A & seq, int live, int snap, const B & prompt) {
     const int n = reusable_prefix(seq, live, prompt);
     return n ? n : reusable_prefix(seq, snap, prompt);
+}
+template<class A, class B> inline int reusable_from(const A & seq, const std::vector<tqllm::ImageSpanKey> & seq_imgs, int live, int snap,
+                                                    const B & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs) {
+    const int n = reusable_prefix(seq, seq_imgs, live, prompt, cur_imgs);
+    return n ? n : reusable_prefix(seq, seq_imgs, snap, prompt, cur_imgs);
 }
 // the rows a decode step keeps: the accepted ones, cut where max_tokens ends the request (the state then ends with the
 // output; kept beyond it, a next turn could not reuse it)
@@ -426,6 +437,22 @@ inline size_t kept_sequence_rows(size_t prompt, size_t max_tokens, size_t kept_r
 // --prompt-cache keeps a sequence's state after its request for any slot count (it was several slots only: a chat on one
 // slot read its whole conversation again every turn, 32K 11.3 s / 128K 46.7 s to the first token on an RTX 3090)
 inline bool prompt_cache_keeps(bool prompt_cache, size_t slots) { return prompt_cache && slots >= 1; }
+// The prompt park's byte budget at each park: what it holds (`held`, its spare export block included) plus half of the
+// memory free above a reserve, at most a cap. Unified memory (GB10): `free_bytes` is the device's (= the system's) free
+// memory, reserve 20 GB, cap 4 GB (at the edge one hung and needed a reboot). A discrete GPU parks in host RAM:
+// `free_bytes` is the host memory this process can still take (MemAvailable within its cgroup), reserve max(10 GB, RAM / 8),
+// cap min(RAM / 4, 16 GB). The discrete rule used the device's free memory before (an RTX 3090 has ~2 GB free beside its
+// expert banks, below the 20 GB reserve), so nothing was ever parked there.
+inline size_t park_budget_bytes(bool unified, size_t held, size_t free_bytes, size_t host_ram) {
+    constexpr size_t GB = size_t(1) << 30;
+    const size_t cap = unified ? 4 * GB : std::min(host_ram / 4, 16 * GB);
+    const size_t keep = unified ? 20 * GB : std::max(10 * GB, host_ram / 8);
+    const size_t extra = free_bytes > keep ? (free_bytes - keep) / 2 : 0;
+    return std::min(cap, held + extra);
+}
+// The prompt park's default size (--prompt-park -1): 4 per slot, at least 8 (with one slot, the clients that take turns
+// on it: an agent, a chat app and their sub-agents); its byte budget decides how many stay
+inline int park_spaces(int asked, size_t slots) { return asked > 0 ? asked : std::max(8, 4 * int(slots)); }
 // Host K/V before a prompt's new part is read: a layer-major chunk (256 new tokens or more) re-reads its whole context, so
 // the old pages come back to the device, into the room its plan borrowed from the banks. A shorter new part (the same
 // prompt again: kTail tokens) runs as decode steps, which read host rows through the gather, and no plan made room for

@@ -80,44 +80,51 @@ class FlashNextEngine final : public tqllm::Engine {
         // chat_: the last prompt was a chat prompt (turn chunks): its state is kept at its last message start only, never at
         // live_ (decode steps read the reply, a cold read reads it as a chunk)
         std::vector<int> seq_; int snap_ = 0, live_ = 0, snap_rows_ = 0; bool chat_ = false;
+        std::vector<tqllm::ImageSpanKey> imgs_;
         bool serving_ = false;  // a request is in this slot (spec_begin .. spec_finish / spec_abort): --split experts rank 1 is not idle
         std::vector<std::unique_ptr<Device<float>>> snap_state_, snap_conv_, snap_ple_;
         // prefill_ahead (one slot, turn chunks): the state at the generation prompt stays as alt_ while the snapshot moves
         // to the end of the answer as the client is expected to send it back; a next prompt that differs there (the client
         // sent the reasoning back, or the same prompt again) resumes from alt_
         std::vector<int> alt_seq_; int alt_snap_ = 0; bool stash_ = false;
+        std::vector<tqllm::ImageSpanKey> alt_imgs_;
         std::vector<std::unique_ptr<Device<float>>> alt_state_, alt_conv_, alt_ple_;
-        void swap_alt() { std::swap(seq_, alt_seq_); std::swap(snap_, alt_snap_); snap_state_.swap(alt_state_); snap_conv_.swap(alt_conv_); snap_ple_.swap(alt_ple_); }
-        void drop_alt() { alt_seq_.clear(); alt_snap_ = 0; alt_state_.clear(); alt_conv_.clear(); alt_ple_.clear(); }
+        void swap_alt() { std::swap(seq_, alt_seq_); std::swap(imgs_, alt_imgs_); std::swap(snap_, alt_snap_); snap_state_.swap(alt_state_); snap_conv_.swap(alt_conv_); snap_ple_.swap(alt_ple_); }
+        void drop_alt() { alt_seq_.clear(); alt_imgs_.clear(); alt_snap_ = 0; alt_state_.clear(); alt_conv_.clear(); alt_ple_.clear(); }
         // turn chunks: the state at the last chunk-grid boundary inside the kept message (turn_grid_kept_at), so the same
         // message with more text in it resumes there instead of reading afresh; valid while the K/V below it is unchanged
         std::vector<int> grid_seq_; int grid_snap_ = 0;
+        std::vector<tqllm::ImageSpanKey> grid_imgs_;
         std::vector<std::unique_ptr<Device<float>>> grid_state_, grid_conv_, grid_ple_;
-        void swap_grid() { std::swap(seq_, grid_seq_); std::swap(snap_, grid_snap_); snap_state_.swap(grid_state_); snap_conv_.swap(grid_conv_); snap_ple_.swap(grid_ple_); }
-        void drop_grid() { grid_seq_.clear(); grid_snap_ = 0; grid_state_.clear(); grid_conv_.clear(); grid_ple_.clear(); }
+        void swap_grid() { std::swap(seq_, grid_seq_); std::swap(imgs_, grid_imgs_); std::swap(snap_, grid_snap_); snap_state_.swap(grid_state_); snap_conv_.swap(grid_conv_); snap_ple_.swap(grid_ple_); }
+        void drop_grid() { grid_seq_.clear(); grid_imgs_.clear(); grid_snap_ = 0; grid_state_.clear(); grid_conv_.clear(); grid_ple_.clear(); }
         // and at the message's last selection-block boundary inside a grid chunk (turn_block_kept_at), taken mid-chunk
         std::vector<int> block_seq_; int block_snap_ = 0;
+        std::vector<tqllm::ImageSpanKey> block_imgs_;
         std::vector<std::unique_ptr<Device<float>>> block_state_, block_conv_, block_ple_;
-        void swap_block() { std::swap(seq_, block_seq_); std::swap(snap_, block_snap_); snap_state_.swap(block_state_); snap_conv_.swap(block_conv_); snap_ple_.swap(block_ple_); }
-        void drop_block() { block_seq_.clear(); block_snap_ = 0; block_state_.clear(); block_conv_.clear(); block_ple_.clear(); }
+        void swap_block() { std::swap(seq_, block_seq_); std::swap(imgs_, block_imgs_); std::swap(snap_, block_snap_); snap_state_.swap(block_state_); snap_conv_.swap(block_conv_); snap_ple_.swap(block_ple_); }
+        void drop_block() { block_seq_.clear(); block_imgs_.clear(); block_snap_ = 0; block_state_.clear(); block_conv_.clear(); block_ple_.clear(); }
         uint64_t conv_ = 0;  // the conversation this slot's kept state belongs to (0: none)
-        // image prompts: set_prompt_images' embeddings (host copies) for the next spec_begin; images_ while that request
-        // runs: its prompt is read afresh and nothing of it is kept (the placeholders are the same tokens for any image)
-        struct PendingImage { int at = 0, nx = 0, ny = 0; std::vector<float> emb; };
-        std::vector<PendingImage> img_pending_; bool images_ = false;
+        // image prompts: set_prompt_images' embeddings (host copies) for the next spec_begin
+        struct PendingImage { int at = 0, nx = 0, ny = 0; std::vector<float> emb; uint64_t key = 0; };
+        std::vector<PendingImage> img_pending_;
     };
     // prompts that are not chat prompts keep their state kTail before the end. Such a reused prompt is not byte-identical
     // to an uncached one at any tail (10de944a: 256, both chunks layer-major, still differed): the prefill kernels are not
     // chunk-size invariant. Chat prompts prefill in turn chunks instead (decode_rules.hpp turn_starts) and are exact.
     static constexpr int kTail = 64;
-    bool caching() const { return tqllm::flashnext::prompt_cache_keeps(f_.cp->run.prompt_cache, slots_.size()) &&
-                                  (slots_.empty() || !slots_[size_t(cur_)].images_); }
+    bool caching() const { return tqllm::flashnext::prompt_cache_keeps(f_.cp->run.prompt_cache, slots_.size()); }
     // turn chunks: the prompt cache is on and the chat template's message-start token is known
     bool turns() const { return caching() && f_.cp->run.im_start != ~0u; }
-    // conversations moving between slots, the park and other boxes: several slots only
-    bool sharing() const { return caching() && slots_.size() > 1; }
-    static int reuse(const SlotState & s, const std::vector<uint32_t> & prompt) {  // prompt tokens [0, live_ or snap_) are reusable
-        return s.model_ ? std::max(reusable_from(s.seq_, s.live_, s.snap_, prompt), reusable_prefix(s.alt_seq_, s.alt_snap_, prompt)) : 0;
+    // conversations moving between slots, the park and other boxes: any slot count (with one slot, clients that take turns
+    // on it keep their conversations in the park; it was several slots only, and every turn of two alternating clients read
+    // its whole prompt again: Qwen4-35B-A3B, 21K / 29K-token agents on one slot, 8.8-12 s per turn)
+    bool sharing() const { return caching(); }
+    static int reuse(const SlotState & s, const std::vector<uint32_t> & prompt,
+                     const std::vector<tqllm::ImageSpanKey> & cur_imgs = {}) {  // prompt tokens [0, live_ or snap_) are reusable
+        return s.model_ ? std::max(reusable_from(s.seq_, s.imgs_, s.live_, s.snap_, prompt, cur_imgs),
+                                   reusable_prefix(s.alt_seq_, s.alt_imgs_, s.alt_snap_, prompt, cur_imgs))
+                        : 0;
     }
     // an image prompt's embedding rows and M-RoPE table into its fresh sequence (fn_engine_prefill.cpp)
     void attach_images(DecodeModel & m, const std::vector<SlotState::PendingImage> & images, const std::vector<uint32_t> & prompt);
@@ -138,14 +145,17 @@ class FlashNextEngine final : public tqllm::Engine {
     // the slot's kept state (snap_) as a conversation state blob, and back into an idle slot (fn_state_io.cpp)
     std::string state_layout(int p) const;
     std::unique_ptr<StateBlob> export_from(SlotState & s);
-    std::string import_into(SlotState & s, const StateBlob & b);
+    // rows: the K/V capacity of the imported sequence (0: the kept position plus room for a next turn, cached_sequence_rows);
+    // not the slot context: a full context's K/V for one imported state took ~3 GB on a 24 GB card
+    std::string import_into(SlotState & s, const StateBlob & b, size_t rows = 0);
     // kept states parked outside the slots (ConversationStateStore "local", the prompt park's rules + a byte budget): a slot
     // a new conversation takes parks its kept state; a follow-up resumes from the park in whichever slot it gets
     std::unique_ptr<tqllm::ConversationStateStore> park_; uint64_t conv_clock_ = 0;
     void park_init();
     size_t park_budget() const;
-    int park_best(const std::vector<uint32_t> & prompt, uint64_t * conv) const;
-    void park_swap(const std::vector<uint32_t> & prompt);  // spec_begin, before the slot's own reuse is decided
+    int park_best(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint64_t * conv) const;
+    void park_swap(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint32_t count);  // spec_begin, before the slot's own reuse is decided
+    void park_out();  // the active slot's kept state into the park (when there is room), the slot keeps it too
     void park_note(const char * what, tqllm::ConversationStateStore::Put put) const;
 public:
     std::unique_ptr<StateBlob> export_state(int slot) override;
@@ -200,7 +210,7 @@ public:
         sl.done_ = true; sl.serving_ = false; ep_note_state();
         try { if (sl.model_) { cudaDeviceSynchronize(); cudaGetLastError(); sl.model_.reset(); } } catch (...) {}
         sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
-        sl.img_pending_.clear(); sl.images_ = false;
+        sl.img_pending_.clear(); sl.imgs_.clear(); sl.seq_.clear();
     }
     void set_prompt_images(const std::vector<PromptImage> & images) override;
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
@@ -249,6 +259,7 @@ public:
         if (!caching()) {
             S().live_ = S().snap_ = 0;
             S().seq_.clear();
+            S().imgs_.clear();
             const bool keep_for_reuse = slots_.size() == 1 && !f_.cp->run.small_card && S().model_ &&
                                         !S().model_->any_host_kv() && S().model_->kv_capacity <= 32768;
             if (!keep_for_reuse) S().model_.reset();
@@ -258,7 +269,6 @@ public:
             S().live_ = !S().chat_ && S().model_->position + 1 == int(S().seq_.size()) ? S().model_->position : 0;
         }
         S().prompt_res_.reset();
-        S().images_ = false;  // its sequence went above (no prompt cache for an image prompt)
         return r;
     }
     // out_ holds int ids: an append-only uint32 mirror per slot (only new ids converted; rebuilt after a reset)
@@ -276,8 +286,12 @@ public:
     // of its own in a cold read too.
     bool prefill_ahead(int s, const std::vector<uint32_t> & prefix) override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override {
+        return prefix_reuse(s, prompt, {});
+    }
+    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const override {
         if (!caching() || s < 0 || s >= int(slots_.size())) return 0;
-        return uint32_t(std::max(reuse(slots_[size_t(s)], prompt), park_best(prompt, nullptr)));  // a parked state resumes in any slot
+        const auto cur_imgs = tqllm::make_image_span_keys(images);
+        return uint32_t(std::max(reuse(slots_[size_t(s)], prompt, cur_imgs), park_best(prompt, cur_imgs, nullptr)));  // a parked state resumes in any slot
     }
     void select_slot(int s) override { require(s >= 0 && s < int(slots_.size()), "Flash-Next slot out of range"); cur_ = s; }
     // one step for every listed slot: each drafts with its own MTP state, one verify pass covers all of them

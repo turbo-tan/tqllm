@@ -5,12 +5,25 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 
 ## Unreleased
 
+### Added
+- FNT8 with 512-weight groups (GGUF type 342): k = 8, 4 bits per weight (64-byte streams), for Qwen4-35B-A3B expert
+  rows of 2048 / 512. Proposed by Scoobylolo in PR #135 (there as types 342-346 for k = 4..8); k = 4..7 keep the ids
+  334-337 that 2.0.0 shipped, so only k = 8 is new. Kernels: the existing 512-group template instantiated at k = 8
+  (`fnt_g512.cu`); host dequant, the loader and `fnt_quant.py` (`--group 512`, rate digit 8, `fnt_viterbi` k = 8) follow.
+  Not yet run on a GPU file: `test-fnt-format` covers k = 8 against the independent oracle.
+
 ### Changed
 - Qwen3.5 / 3.6 / 3.8: the prompt park (`--prompt-park`) also works with one slot. Two clients that take turns on a
   `--np 1` server (e.g. an agent and a chat app) used to evict each other's kept conversation, so every request read its
   whole prompt again; now the conversation that is not being served waits in host memory and comes back on its next
   turn. Qwen3.8-27B (TQT), RTX 3090, `--np 1 --prompt-cache on --prompt-park 2`, two real clients at 75K-86K tokens
   alternating: follow-ups 0.6-1.8 s prefill (79-86K of the prompt reused) instead of 50-78 s.
+- Flash-Next (qwen4exp): the prompt park also works with one slot (the qwen4exp counterpart of the change above), and on
+  discrete GPUs its byte budget comes from the host memory the process can still take (reserve max(10 GB, RAM / 8),
+  cap min(RAM / 4, 16 GB)) instead of the device's free memory, which on an RTX 3090 stayed below the 20 GB reserve so
+  nothing was ever parked. A resumed state gets the K/V of its request plus room for the next turn, not the slot
+  context; a failed import falls back to a full prefill. Qwen4-35B-A3B, RTX 3090, `--np 1`, two agents at 21K / 29K
+  tokens alternating: follow-ups 0.07-0.38 s prefill instead of 9.1-12.8 s, text identical to each conversation run alone.
 
 ### Fixed
 - `--split layer`: image input no longer refused. `set_prompt_images` threw on the lockstep engine because an

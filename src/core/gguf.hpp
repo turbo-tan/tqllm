@@ -58,13 +58,14 @@ enum GgmlType : uint32_t {
     // transform after the 128-block Hadamard; docs/reference/formats.md "FNT"), same code tag
     GGML_FNT4X = 338, GGML_FNT5X = 339, GGML_FNT6X = 340, GGML_FNT7X = 341,
     // FNT-k with 512-weight groups (Qwen4 MoE rows of 2048 / 512): FP16 scale + 4 x k * 8 stream bytes per 512 weights,
-    // the same code, basis and tag; no group-mixed variant
-    GGML_FNT4G512 = 334, GGML_FNT5G512 = 335, GGML_FNT6G512 = 336, GGML_FNT7G512 = 337,
+    // the same code, basis and tag; no group-mixed variant. k = 8 (4 bits per weight, 64-byte streams) exists only with
+    // 512-weight groups: type 342 (334-337 were taken by k = 4..7 in 2.0.0, 338-341 by FNT-kX)
+    GGML_FNT4G512 = 334, GGML_FNT5G512 = 335, GGML_FNT6G512 = 336, GGML_FNT7G512 = 337, GGML_FNT8G512 = 342,
 };
 inline bool gguf_fnt_mix(uint32_t t) { return t >= GGML_FNT4X && t <= GGML_FNT7X; }
-inline bool gguf_fnt_g512(uint32_t t) { return t >= GGML_FNT4G512 && t <= GGML_FNT7G512; }
+inline bool gguf_fnt_g512(uint32_t t) { return (t >= GGML_FNT4G512 && t <= GGML_FNT7G512) || t == GGML_FNT8G512; }
 inline bool gguf_is_fnt(uint32_t t) { return (t >= GGML_FNT4 && t <= GGML_FNT7) || gguf_fnt_mix(t) || gguf_fnt_g512(t); }
-inline int gguf_fnt_kb(uint32_t t) { return int(t - (gguf_fnt_mix(t) ? GGML_FNT4X : gguf_fnt_g512(t) ? GGML_FNT4G512 : GGML_FNT4)) + 4; }
+inline int gguf_fnt_kb(uint32_t t) { return t == GGML_FNT8G512 ? 8 : int(t - (gguf_fnt_mix(t) ? GGML_FNT4X : gguf_fnt_g512(t) ? GGML_FNT4G512 : GGML_FNT4)) + 4; }
 inline int gguf_fnt_group(uint32_t t) { return gguf_fnt_g512(t) ? 512 : 640; }  // weights per FP16 scale
 // trellis-coded types (FNT, TQT, TQT2, TQT3): no fast CPU decoder (the CPU expert pool leaves them on the GPU)
 inline bool gguf_is_trellis(uint32_t t) { return gguf_is_fnt(t) || t == GGML_TQT || t == GGML_TQT2 || t == GGML_TQT3; }
