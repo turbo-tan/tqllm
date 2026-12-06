@@ -99,6 +99,12 @@ struct Engine {
     virtual void set_prompt_images(const std::vector<PromptImage> &) {
         throw std::runtime_error("this model does not take images");
     }
+    // Device memory for work beside the engine between requests (the vision encoder's per-image buffers): an engine that
+    // keeps expert banks releases its least recently used banks until `bytes` are free and returns how many it released
+    // (0: enough was free, or nothing to release); return_device_memory rebuilds them with the experts they held, and
+    // must not throw. Engines without banks keep both no-ops.
+    virtual int lend_device_memory(size_t bytes) { (void) bytes; return 0; }
+    virtual void return_device_memory() noexcept {}
     // Batched step over n slots (each begun with spec_begin): one verify pass for all of them; done[i] = finished.
     virtual void spec_step(const int *, int, bool *) {
         throw std::runtime_error("batched speculative decoding not supported for this model");

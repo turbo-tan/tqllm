@@ -25,7 +25,10 @@ public:
     // token budget per image (llama.cpp image_min_tokens / image_max_tokens)
     virtual void set_token_limits(int min_tokens, int max_tokens) = 0;
     virtual VisionImage preprocess(const uint8_t * rgb, int w, int h) const = 0;
-    // embeddings [nx * ny][embd()] FP32 on the device, row-major over the nx x ny output grid; valid until the next call
+    // device bytes encode() needs free for this image (vision_plan.hpp: its buffers, output copies, a margin)
+    virtual size_t encode_bytes(const VisionImage &) const = 0;
+    // embeddings [nx * ny][embd()] FP32 on the device, row-major over the nx x ny output grid; valid until the next call.
+    // The per-image buffers are freed before it returns, also when it throws (out of memory included).
     virtual const float * encode(const VisionImage &, int & nx, int & ny) = 0;
 };
 

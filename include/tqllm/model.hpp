@@ -79,6 +79,10 @@ public:
         uint64_t key = 0;
     };
     void set_prompt_images(const std::vector<PromptImage> & images);
+    // Device memory for the vision encoder before a request (Engine::lend_device_memory): expert banks released until
+    // `bytes` are free (returns how many; 0 when enough was free), and rebuilt by return_device_memory (never throws).
+    int lend_device_memory(size_t bytes);
+    void return_device_memory() noexcept;
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft);
     bool spec_advance();  // one draft + verify step; false once done
     // Batched step: one verify pass over all listed slots (weights read once); done[i] = slot slots[i] finished.
