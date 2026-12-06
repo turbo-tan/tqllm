@@ -100,13 +100,20 @@ void rejects_incompatible_mtp_before_conversion() {
     require(error.find("expert shape differs for blk.1.ffn_down_exps.weight") != std::string::npos,
             "expected a named error for the MTP down shape");
 }
+
+void rejects_bf16_pair_without_upload(Checkpoint & cp) {
+    Device<float> x(64), split(6);
+    x.put(std::vector<float>(64, 1.f));
+    require(!cp.project_u4h_pair("blk.0.attn_qkv.weight", "blk.0.attn_gate.weight",
+                                 x.p, split.p, split.p + 4, 64, 4, 2, 1), "BF16 took the U4H pair kernel");
+    require(cp.resident_.empty(), "rejecting the BF16 pair uploaded weights");
+}
+
 // Read the halves first, as in warm-up, then request the merged matrix on a one-token step.
 void shares_resident_bf16_rows(Checkpoint & cp) {
     const std::string qkv = "blk.0.attn_qkv.weight", gate = "blk.0.attn_gate.weight", merged = "blk.0.attn_qkv_gate.weight";
     Device<float> x(64), split(6), full(6);
     x.put(std::vector<float>(64, 1.f));
-    require(!cp.project_u4h_pair(qkv, gate, x.p, split.p, split.p + 4, 64, 4, 2, 1), "BF16 took the U4H pair kernel");
-    require(cp.resident_.empty(), "rejecting the BF16 pair uploaded weights");
     cp.project(qkv, x.p, split.p, 64, 4, 1);
     cp.project(gate, x.p, split.p + 4, 64, 2, 1);
     cp.project(merged, x.p, full.p, 64, 6, 1);
@@ -129,7 +136,13 @@ void keeps_bf16_rows_of_requantized_parent(Checkpoint & cp) {
 }
 
 int main(int argc, char ** argv) try {
-    if (argc == 2 && std::string(argv[1]) == "bf16-residency") {
+    if (argc == 1) {
+        rejects_incompatible_mtp_before_conversion();
+        std::puts("PASS rejects_incompatible_mtp_before_conversion");
+    } else {
+        require(argc == 2, "expected one test case name");
+        const std::string test = argv[1];
+        if (test == "bf16_pair") tqllm::skip_test_without_mma("BF16 U4H pair dispatch");
         std::string path = (std::filesystem::temp_directory_path() / ("tqllm-bf16-" + std::to_string(getpid()) + ".gguf")).string();
         struct Cleanup { const std::string & path; ~Cleanup() { std::filesystem::remove(path); } } cleanup{path};
         write_fixture(path, false);
@@ -137,16 +150,14 @@ int main(int argc, char ** argv) try {
         char * args[] = {program, unused, path.data()};
         Checkpoint cp(std::size(args), args);
         cp.resident = true;
-        shares_resident_bf16_rows(cp);
-        std::puts("PASS shares_resident_bf16_rows");
-        keeps_bf16_rows_of_requantized_parent(cp);
-        std::puts("PASS keeps_bf16_rows_of_requantized_parent");
-        return 0;
+        if (test == "bf16_pair") rejects_bf16_pair_without_upload(cp);
+        else if (test == "bf16_residency") shares_resident_bf16_rows(cp);
+        else if (test == "bf16_requantized_parent") keeps_bf16_rows_of_requantized_parent(cp);
+        else throw std::runtime_error("unknown test case: " + test);
+        std::printf("PASS %s\n", argv[1]);
     }
-    rejects_incompatible_mtp_before_conversion();
-    std::puts("PASS rejects_incompatible_mtp_before_conversion");
     return 0;
 } catch (const std::exception & e) {
-    std::fprintf(stderr, "FAIL rejects_incompatible_mtp_before_conversion: %s\n", e.what());
+    std::fprintf(stderr, "FAIL %s: %s\n", argc > 1 ? argv[1] : "rejects_incompatible_mtp_before_conversion", e.what());
     return 1;
 }
