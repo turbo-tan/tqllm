@@ -77,14 +77,16 @@ int main(int argc, char ** argv) try {
     auto text_reply = std::async(std::launch::async, [&] { return scheduler.submit(text); });
     const bool started = active.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
     std::string image_error;
+    bool threw = false;
     if (started) {
         try { image_error = scheduler.submit(image).error; }
-        catch (const std::exception & e) { image_error = e.what(); }
+        catch (const std::exception & e) { threw = true; image_error = e.what(); }
     }
     const bool encoded = vision_entered.exchange(true);
     const auto text_result = text_reply.get();
     if (!started || !encoded) throw std::runtime_error("image preparation did not run beside an active text slot");
     const char * expected = during_encode ? "injected vision allocation failure" : "out of device memory for image embeddings";
+    if (threw != during_encode) throw std::runtime_error("image failure used the wrong error channel");
     if (image_error.find(expected) == std::string::npos) throw std::runtime_error("wrong image error: " + image_error);
     if (!text_result.error.empty()) throw std::runtime_error(text_result.error);
     std::puts("PASS: failed image preparation leaves the active text slot running");
