@@ -70,6 +70,45 @@ void chat_proxy_gate() {
 
 #endif
 
+#if defined(__linux__)
+struct FixtureController {
+    Monitor & m;
+    const std::vector<tqserve::BoxStatus> & boxes;
+    std::shared_ptr<Monitor::Request> job;
+    std::string last_mode;
+
+    void apply(const std::string & mode, int step) {
+        if (mode.empty()) return;
+        if (mode != last_mode) {
+            if (job) {
+                if (last_mode == "decode") job->timings(8192, 128, 1000, 1200, 0, 0);
+                job->finish();
+            }
+            if (mode == "cluster-shift") {
+                auto shifted = boxes;
+                shifted[1].ok = false;
+                m.route_forwarded(m.route(shifted, {true, false, false}, {1}, 822e6), false);
+            }
+            if (mode != "idle" && mode != "empty" && mode != "cluster-shift") job = m.begin();
+            if (mode == "prefill" || mode == "decode") job->prefill(8192);
+            if (mode == "decode") { std::this_thread::sleep_for(std::chrono::seconds(1)); job->progress(8192, 8192); job->decoding(); }
+            if (mode == "failed") job->finish("failed");
+            if (mode == "cancelled") job->finish("cancelled");
+            last_mode = mode;
+        }
+        if (mode == "prefill" && job) job->progress(uint32_t(std::min(8192, (step + 1) * 128)), 8192);
+        if (mode == "decode" && job) job->tokens(uint32_t(step % 512 + 1));
+    }
+};
+
+std::string read_fixture_mode(const std::string & path) {
+    std::ifstream file(path);
+    std::string mode;
+    if (!(file >> mode)) return {};
+    return mode;
+}
+#endif
+
 int main(int argc, char ** argv) {
     try {
         Monitor m({"Sample Qwen engine", "fixture", "Test host", "", 32768, 2});
@@ -99,35 +138,15 @@ int main(int argc, char ** argv) {
         if (argc >= 3 && argc <= 5 && std::string(argv[1]) == "--fixture") {
             tqserve::MonitorServer server(m, "127.0.0.1", 0, argc >= 4 ? argv[3] : "", "", argc == 5 ? uint16_t(std::stoul(argv[4])) : 0);
             std::cout << server.port() << std::endl;
-            std::ifstream initial_file(argv[2]); std::string initial_mode; initial_file >> initial_mode;
+            const std::string initial_mode = read_fixture_mode(argv[2]);
             for (int i = 0; i < (initial_mode == "empty" ? 0 : 6); ++i) {
                 auto history = m.begin(); history->prefill(1024 * uint32_t(i + 1)); history->decoding();
                 history->tokens(128); history->timings(1024 * uint32_t(i + 1), 128, 500 + i * 100, 1500, 140, 110);
                 history->finish(i == 2 ? "cancelled" : "complete");
             }
-            std::shared_ptr<Monitor::Request> job;
-            std::string last_mode;
+            FixtureController fixture{m, boxes, {}, {}};
             for (int step = 0; step < 1200; ++step) {
-                std::ifstream file(argv[2]); std::string mode; file >> mode;
-                if (mode != last_mode) {
-                    if (job) {
-                        if (last_mode=="decode") job->timings(8192,128,1000,1200,0,0);
-                        job->finish();
-                    }
-                    if (mode == "cluster-shift") {
-                        auto shifted = boxes;
-                        shifted[1].ok = false;
-                        m.route_forwarded(m.route(shifted, {true, false, false}, {1}, 822e6), false);
-                    }
-                    if (mode != "idle" && mode != "empty" && mode != "cluster-shift") job = m.begin();
-                    if (mode == "prefill" || mode == "decode") job->prefill(8192);
-                    if (mode == "decode") { std::this_thread::sleep_for(std::chrono::seconds(1)); job->progress(8192,8192); job->decoding(); }
-                    if (mode == "failed") job->finish("failed");
-                    if (mode == "cancelled") job->finish("cancelled");
-                    last_mode = mode;
-                }
-                if (mode == "prefill") job->progress(uint32_t(std::min(8192, (step+1)*128)),8192);
-                if (mode == "decode") job->tokens(uint32_t(step % 512 + 1));
+                fixture.apply(read_fixture_mode(argv[2]), step);
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             return 0;
@@ -230,6 +249,15 @@ int main(int argc, char ** argv) {
         check(get(server.port(), "/api/monitor/v1/snapshot?key=test-key").find("401 Unauthorized") != std::string::npos, "query keys rejected");
         check(get(server.port(), "/api/monitor/v1/snapshot", "test-key", "POST").find("405") != std::string::npos, "read only");
         check(response.find("test-key") == std::string::npos, "no credentials in snapshot");
+        {
+            Monitor fm({"Fixture unit", "fixture", "Test host", "", 32768, 2});
+            FixtureController fixture{fm, boxes, {}, {}};
+            fixture.apply("queued", 0);
+            fixture.apply("", 1);  // simulated mid-truncation read must not finish or spawn a ghost request
+            fixture.apply("cluster-shift", 2);
+            const auto reqs = snapshot(fm).get("requests")->arr;
+            check(reqs.size() == 1 && reqs[0].get("phase")->str == "complete", "empty fixture mode spawned ghost request");
+        }
 #endif
         std::cout << "monitor: all checks passed\n";
         return 0;

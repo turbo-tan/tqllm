@@ -3,11 +3,21 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
-## Unreleased
+## 2.1.2 (2026-12-06)
+
+2.1.0 and 2.1.1 were tagged but not published; 2.1.2 is the first 2.1 release. On top of 2.1.1:
 
 ### Fixed
+- Flash-Next / Qwen4: keep GDN CUDA graph workspaces alive across prefill releases (`fn_gdn_release_workspaces`) and
+  batch size growth, preventing concurrent `--np 16` batches on 16 GB GPUs (RTX 5060 Ti) from replaying captured
+  `fn_gdn_prep_gates_k` kernels into freed or reused K/V cache allocations.
 - Qwen4: reuse resident BF16 weights for merged GGUF tensors and their split row views. A short cached turn
   could otherwise upload another 48 MiB per recurrent layer on Qwen4-35B-A3B and run out of VRAM.
+- Qwen4-35B-A3B: a kept model reused its captured CUDA graphs across requests. The full-step graphs left MTP drafting
+  off from the second request on (RTX 3090: 512 tokens took ~508 steps instead of ~219, decode 120-130 instead of
+  200-280 tok/s); the accept graphs captured state buffers outside their key, so with DFlash2 a request that reallocated
+  one crashed the server ("illegal memory access", third request). Both are rebuilt for each request now; 14 DFlash2
+  requests in a row run clean.
 - Flash-Next / Qwen4: a layer-major prefill that failed after a multi-chunk prompt left the server without its MTP expert
   bank (the prompt clears it for room, only the catch-up rebuilds it, and the refill of the borrowed banks took that
   memory): every later request failed with "out of memory: expert bank upload of 500 MiB for layer 40" until restart.
@@ -22,7 +32,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   per draft). RTX 3090, one 600-token decode (nsys): 1437 -> 1110 kernels per step; decode +6.6 % on short prompts and
   +6.1 % at 32K on an FNT8/512 experts file (128K context, MTP drafts), +5.5 % short on Q4_K_M; greedy text identical.
 
-## 2.1.1 (2026-12-05)
+## 2.1.1 (2026-12-05, not published)
 
 2.1.0 was tagged but not published (a decode regression on 16 GB cards); 2.1.1 is 2.1.0 with the fix below.
 

@@ -165,6 +165,7 @@ struct DecodeModel {
         // captured full-step graphs hold this request's draft / MTP buffers: a kept model rebuilds them (kept ones left every
         // later request's MTP drafts rejected on a 3090: 512 tokens took ~508 steps instead of ~219)
         full_graphs.clear();
+        clear_accept_graphs();  // they capture state buffers outside their key; a new request may reallocate those
         img_rows.clear(); img_emb.clear(); rope_mm.reset(); rope_mm_positions = 0;
         full_graphs.epoch = cp.rt.bank_epoch;
         full_graphs.arena_base = g_arena ? g_arena->base : nullptr;

@@ -356,6 +356,7 @@ private:
                     if (on_prefill_error(e.what(), others) == OnOom::Requeue) {  // queue, not stop: retried after one finishes
                         std::fprintf(stderr, "tqserve: not enough memory for a %zu-token prompt beside %d running: queued until one finishes\n",
                                      job->prompt.size(), others);
+                        abort_slot(int(s));  // the retry starts on a clean slot, not on this prefill's leftovers
                         std::lock_guard<std::mutex> lock(mutex_);
                         wait_until_ = finished_ + 1;
                         queue_.push_front(job);

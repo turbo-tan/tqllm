@@ -1192,30 +1192,72 @@ static int g_gdn_chunk_min = -1;
 static int g_gdn_kh = 1;
 static int g_gdn_vpw = 0;  // per-token kernel's value columns per warp (fn_gdn_set_vpw, tests); 0: by device  // key-head prefill kernel (fn_gdn_set_kh(0): the per-token kernel, tests)
 void fn_gdn_set_chunk_min(int n) { g_gdn_chunk_min = n; }
-// grow-only GDN prefill workspaces (sized by the largest chunk), visible to the server's memory ledger and released after
-// a prompt (decode steps are small)
-static struct { float * work = nullptr; size_t cap = 0; float * gram = nullptr; size_t gcap = 0; float * wbuf = nullptr; size_t wcap = 0; } g_gdn_ws;
-// grows a GDN workspace; inside a CUDA graph capture (decode graphs: the first decode step after a prefill released the
-// workspaces) the buffer is taken outside the graph and the old one freed after the capture
-static bool gdn_ws_grow(float *& p, size_t & cap, size_t need, cudaStream_t s) {
-    static std::vector<float *> later;
-    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone; cudaStreamIsCapturing(s, &cs);
-    const bool capturing = cs != cudaStreamCaptureStatusNone;
-    if (!capturing) { for (float * q : later) cudaFree(q); later.clear(); }
-    if (p) { if (capturing) later.push_back(p); else cudaFree(p); }
-    p = nullptr; cap = 0;
+// Prefill workspaces grow with chunk size and are released after a prompt; decode/verify graphs keep
+// a small persistent scratch buffer (and pin any large captured buffer) so graph replays never dangle.
+static constexpr size_t kGdnDecodeFloats = size_t(3) << 19;  // 6 MB (~378 Flash-Next rows)
+struct GdnBuf {
+    float * p = nullptr;
+    size_t cap = 0;
+    bool captured = false;
+};
+static struct {
+    GdnBuf work, gram, wbuf;
+    float * decode_work = nullptr;
+    size_t decode_cap = 0;
+    std::vector<float *> pinned;
+} g_gdn_ws;
+static std::mutex g_gdn_ws_mu;
+static bool gdn_is_capturing(cudaStream_t s) {
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(s, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone;
+}
+static bool gdn_alloc_persistent(float *& p, size_t need, bool capturing) {
     cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
     if (capturing) cudaThreadExchangeStreamCaptureMode(&mode);
     const bool ok = cudaMalloc(&p, need * sizeof(float)) == cudaSuccess;
     if (capturing) cudaThreadExchangeStreamCaptureMode(&mode);
-    if (ok) cap = need; else { cudaGetLastError(); p = nullptr; }
+    if (!ok) { cudaGetLastError(); p = nullptr; }
     return ok;
 }
-size_t fn_gdn_workspace_bytes() { return (g_gdn_ws.cap + g_gdn_ws.gcap + g_gdn_ws.wcap) * sizeof(float); }
+static float * gdn_ws_acquire(GdnBuf & b, size_t need, cudaStream_t s) {
+    const std::lock_guard<std::mutex> lock(g_gdn_ws_mu);
+    const bool capturing = gdn_is_capturing(s);
+    if (need > b.cap) {
+        if (b.p) {
+            if (capturing || b.captured) g_gdn_ws.pinned.push_back(b.p);
+            else cudaFree(b.p);
+        }
+        b.p = nullptr; b.cap = 0; b.captured = false;
+        if (!gdn_alloc_persistent(b.p, need, capturing)) return nullptr;
+        b.cap = need;
+    }
+    if (capturing) b.captured = true;
+    return b.p;
+}
+static float * gdn_work_acquire(size_t need, cudaStream_t s) {
+    if (need <= kGdnDecodeFloats) {
+        const std::lock_guard<std::mutex> lock(g_gdn_ws_mu);
+        if (!g_gdn_ws.decode_work) {
+            if (gdn_alloc_persistent(g_gdn_ws.decode_work, kGdnDecodeFloats, gdn_is_capturing(s)))
+                g_gdn_ws.decode_cap = kGdnDecodeFloats;
+        }
+        if (g_gdn_ws.decode_work && need <= g_gdn_ws.decode_cap) return g_gdn_ws.decode_work;
+    }
+    return gdn_ws_acquire(g_gdn_ws.work, need, s);
+}
+size_t fn_gdn_workspace_bytes() {
+    const std::lock_guard<std::mutex> lock(g_gdn_ws_mu);
+    return (g_gdn_ws.decode_cap + g_gdn_ws.work.cap + g_gdn_ws.gram.cap + g_gdn_ws.wbuf.cap) * sizeof(float);
+}
 void fn_gdn_release_workspaces() {
     cudaDeviceSynchronize();
-    cudaFree(g_gdn_ws.work); cudaFree(g_gdn_ws.gram); cudaFree(g_gdn_ws.wbuf);
-    g_gdn_ws.work = g_gdn_ws.gram = g_gdn_ws.wbuf = nullptr; g_gdn_ws.cap = g_gdn_ws.gcap = g_gdn_ws.wcap = 0;
+    const std::lock_guard<std::mutex> lock(g_gdn_ws_mu);
+    for (GdnBuf * b : {&g_gdn_ws.work, &g_gdn_ws.gram, &g_gdn_ws.wbuf}) {
+        if (!b->p) continue;
+        if (b->captured) g_gdn_ws.pinned.push_back(b->p);
+        else cudaFree(b->p);
+        b->p = nullptr; b->cap = 0; b->captured = false;
+    }
 }
 void fn_gdn(const float * qkv, const float * alpha, const float * beta, const float * neg_a,
             const float * bias, const float * state, float * next, float * out,
@@ -1228,9 +1270,9 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
         out == qkv || out == alpha || out == beta || out == neg_a || out == bias || out == state)
         throw std::invalid_argument("Flash-Next GDN: invalid shape, pointer, epsilon or buffer alias");
     {
-        float *& work = g_gdn_ws.work; size_t & cap = g_gdn_ws.cap;
         const size_t need = size_t(n) * 2 * kh * dim + size_t(n) * vh * 2;
-        if (need > cap && !gdn_ws_grow(work, cap, need, s)) throw std::runtime_error("Flash-Next GDN: workspace allocation failed");
+        float * work = gdn_work_acquire(need, s);
+        if (!work) throw std::runtime_error("Flash-Next GDN: workspace allocation failed");
         float * qk = work, * gates = work + size_t(n) * 2 * kh * dim;
         fn_gdn_prep_gates_k<<<dim3(n, kh), 32, 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, eps);
         // the key-head kernel (fn_gdn_kh_k) for prefills of 64+ tokens at the Flash-Next shape (dim 128,
@@ -1249,15 +1291,15 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
             static bool attr = false;
             if (!attr) { tqllm_dev::set_dyn_smem(fn_gdn_chunk_k<C, VS>, int(smem), "fn_gdn_chunk_k<C, VS>"); attr = true; }
             const int chunks = (n + C - 1) / C;
-            float *& gram = g_gdn_ws.gram; size_t & gcap = g_gdn_ws.gcap;
             const size_t gneed = size_t(kh) * chunks * 2 * C * C;
-            if (gneed > gcap && !gdn_ws_grow(gram, gcap, gneed, s)) throw std::runtime_error("GDN chunk: gram allocation failed");
+            float * gram = gdn_ws_acquire(g_gdn_ws.gram, gneed, s);
+            if (!gram) throw std::runtime_error("GDN chunk: gram allocation failed");
             constexpr bool wy = true;  // the WY form (739a8fb: 4K prefill 894.5 -> 958.6 tok/s, identical tokens)
             if (wy) {  // parallel per-chunk WY terms, then the sequential state pass
-                float *& wbuf = g_gdn_ws.wbuf; size_t & wcap = g_gdn_ws.wcap;
                 const size_t per = size_t(vh) * chunks;
                 const size_t wneed = per * C * dim * 2 + per * C * C + per * C;
-                if (wneed > wcap && !gdn_ws_grow(wbuf, wcap, wneed, s)) throw std::runtime_error("GDN WY: allocation failed");
+                float * wbuf = gdn_ws_acquire(g_gdn_ws.wbuf, wneed, s);
+                if (!wbuf) throw std::runtime_error("GDN WY: allocation failed");
                 float * U = wbuf, * W = U + per * C * dim, * Mg = W + per * C * dim, * lg = Mg + per * C * C;
                 const size_t wsm = (3 * size_t(C) * (dim + 1) + 2 * size_t(C) * (C + 1) + 3 * C) * sizeof(float);
                 const size_t ssm = (size_t(VS) * (dim + 1) + 3 * size_t(C) * (dim + 1) + size_t(C) * (VS + 1) + size_t(C) * C + 2 * C) * sizeof(float);
@@ -1313,9 +1355,9 @@ void fn_gdn_multi(const float * qkv, const float * alpha, const float * beta, co
         vh > 65535 || (int64_t(2) * kh + vh) * dim * rows > std::numeric_limits<int>::max() || !std::isfinite(eps) || eps <= 0.f ||
         !qkv || !alpha || !beta || !neg_a || !bias || !out)
         throw std::invalid_argument("Flash-Next GDN (multi): invalid shape, pointer or epsilon");
-    float *& work = g_gdn_ws.work; size_t & cap = g_gdn_ws.cap;
     const size_t need = size_t(rows) * 2 * kh * dim + size_t(rows) * vh * 2;
-    if (need > cap && !gdn_ws_grow(work, cap, need, s)) throw std::runtime_error("Flash-Next GDN: workspace allocation failed");
+    float * work = gdn_work_acquire(need, s);
+    if (!work) throw std::runtime_error("Flash-Next GDN: workspace allocation failed");
     float * qk = work, * gates = work + size_t(rows) * 2 * kh * dim;
     // the row-wise prep and gates once for all rows (per row the same math as per sequence)
     fn_gdn_prep_gates_k<<<dim3(rows, kh), 32, 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, eps);

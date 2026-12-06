@@ -239,6 +239,91 @@ static void shape_overflow_test() {
     ck(cudaGetLastError());
     std::puts("Flash-Next shape overflow rejection: PASS");
 }
+static void graph_workspace_lifetime_test() {
+    // Regression test: captured fn_gdn / fn_gdn_multi graphs must survive larger batches and workspace release.
+    constexpr int kh = 16, vh = 32, dim = 128;
+    constexpr float eps = 1e-6f;
+    const int channels = (2 * kh + vh) * dim;
+    const int state_count = vh * dim * dim;
+    constexpr int big_n = 512;
+    Device<float> dx(size_t(big_n) * channels), da(big_n * vh), db(big_n * vh), dn(vh), dw(vh);
+    Device<float> ds(state_count), next(state_count), dy(size_t(big_n) * vh * dim);
+    std::vector<float> hx(size_t(big_n) * channels), ha(big_n * vh), hb(big_n * vh), hn(vh), hw(vh), hs(state_count);
+    for (size_t i = 0; i < hx.size(); ++i) hx[i] = 0.01f * float((int(i * 17) % 19) - 9);
+    for (size_t i = 0; i < ha.size(); ++i) { ha[i] = 0.05f * float((int(i * 7) % 11) - 5); hb[i] = 0.03f * float((int(i * 13) % 9) - 4); }
+    for (int h = 0; h < vh; ++h) { hn[h] = -0.1f - 0.01f * h; hw[h] = 0.05f * h; }
+    for (size_t i = 0; i < hs.size(); ++i) hs[i] = 0.002f * float((int(i * 5) % 13) - 6);
+    dx.put(hx); da.put(ha); db.put(hb); dn.put(hn); dw.put(hw); ds.put(hs);
+
+    cudaStream_t stream = cudaStreamPerThread;
+    tqllm_cuda::fn_gdn_release_workspaces();
+
+    auto run_single = [&] {
+        tqllm_cuda::fn_gdn(dx.p, da.p, db.p, dn.p, dw.p, ds.p, next.p, dy.p, kh, vh, dim, 1, eps, stream);
+    };
+    run_single(); run_single();
+    ck(cudaStreamSynchronize(stream));
+    const std::vector<float> ref_y = dy.get(), ref_next = next.get();
+
+    cudaGraph_t g1 = nullptr; cudaGraphExec_t e1 = nullptr;
+    ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    run_single();
+    ck(cudaStreamEndCapture(stream, &g1));
+    ck(cudaGraphInstantiate(&e1, g1, nullptr, nullptr, 0));
+    ck(cudaGraphDestroy(g1));
+
+    // Also capture fn_gdn_multi before any large prefill or workspace release.
+    Device<float> ds2(state_count), next2(state_count); ds2.put(hs);
+    tqllm_cuda::GdnSeqs seqs{}; seqs.count = 2;
+    seqs.off[0] = 0; seqs.n[0] = 1; seqs.state[0] = ds.p; seqs.next[0] = next.p;
+    seqs.off[1] = 1; seqs.n[1] = 1; seqs.state[1] = ds2.p; seqs.next[1] = next2.p;
+    auto run_multi = [&] {
+        tqllm_cuda::fn_gdn_multi(dx.p, da.p, db.p, dn.p, dw.p, seqs, dy.p, kh, vh, dim, eps, stream);
+    };
+    run_multi(); run_multi();
+    ck(cudaStreamSynchronize(stream));
+    const std::vector<float> ref_my = dy.get(), ref_mn1 = next.get(), ref_mn2 = next2.get();
+
+    cudaGraph_t gm = nullptr; cudaGraphExec_t em = nullptr;
+    ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    run_multi();
+    ck(cudaStreamEndCapture(stream, &gm));
+    ck(cudaGraphInstantiate(&em, gm, nullptr, nullptr, 0));
+    ck(cudaGraphDestroy(gm));
+
+    // Grow and then release workspaces while both graphs stay alive.
+    tqllm_cuda::fn_gdn(dx.p, da.p, db.p, dn.p, dw.p, ds.p, next.p, dy.p, kh, vh, dim, big_n, eps, stream);
+    ck(cudaStreamSynchronize(stream));
+    tqllm_cuda::fn_gdn_release_workspaces();
+
+    // Allocate device buffers over freed space with sentinel values to catch stale writes.
+    constexpr float kSentinel = -98765.f;
+    const size_t pcount = 256 * 1024;
+    Device<float> poison1(pcount), poison2(pcount);
+    poison1.put(std::vector<float>(pcount, kSentinel));
+    poison2.put(std::vector<float>(pcount, kSentinel));
+
+    ck(cudaMemsetAsync(dy.p, 0, dy.n * sizeof(float), stream));
+    ck(cudaMemsetAsync(next.p, 0, next.n * sizeof(float), stream));
+    ck(cudaGraphLaunch(e1, stream));
+    ck(cudaStreamSynchronize(stream));
+    require(dy.get() == ref_y && next.get() == ref_next, "captured fn_gdn corrupted after workspace release");
+
+    ck(cudaMemsetAsync(dy.p, 0, dy.n * sizeof(float), stream));
+    ck(cudaMemsetAsync(next.p, 0, next.n * sizeof(float), stream));
+    ck(cudaMemsetAsync(next2.p, 0, next2.n * sizeof(float), stream));
+    ck(cudaGraphLaunch(em, stream));
+    ck(cudaStreamSynchronize(stream));
+    require(dy.get() == ref_my && next.get() == ref_mn1 && next2.get() == ref_mn2,
+            "captured fn_gdn_multi corrupted after workspace release");
+
+    for (const auto & pv : {poison1.get(), poison2.get()})
+        for (float v : pv) require(v == kSentinel, "captured GDN graph overwrote unrelated buffer");
+
+    ck(cudaGraphExecDestroy(em));
+    ck(cudaGraphExecDestroy(e1));
+    std::puts("Flash-Next GDN captured graph workspace lifetime: PASS");
+}
 int main(int argc, char ** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--shape-overflow") { shape_overflow_test(); return 0; }
@@ -246,6 +331,7 @@ int main(int argc, char ** argv) {
         const bool legacy = argc == 2 && std::string(argv[1]) == "--legacy-gate";
         gate_test(legacy); if (legacy) return 0;
         shape_overflow_test();
+        graph_workspace_lifetime_test();
         for (int n : {1, 5, 17}) for (float scale : {0.f, 1e-8f, .4f}) recurrence_test(2, 6, 32, n, scale);
         recurrence_test(4, 12, 256, 5, .4f);
         recurrence_test(16, 48, 128, 5, .4f);
