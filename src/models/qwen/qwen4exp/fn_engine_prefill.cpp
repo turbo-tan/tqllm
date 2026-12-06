@@ -102,7 +102,9 @@ bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend) {
     if (cap <= old) return true;
     auto & cp = *f_.cp; const auto & c = cp.config;
     using clk = std::chrono::steady_clock; const auto t0 = clk::now();
-    const size_t row = size_t(cp.attention_kvheads) * cp.attention_dim * sizeof(__nv_bfloat16);
+    const auto & kvf = kv_fmt(&cp);
+    const size_t k_row = kvf.key_bytes(1, cp.attention_kvheads, cp.attention_dim);
+    const size_t v_row = kvf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
     bool vmm = false; for (const auto & a : m.att) vmm = vmm || (a.k && a.k->vmm);
     // room: the larger state, plus one layer's new buffers while its old ones still live (a plain K/V buffer is copied);
     // what is short comes from the banks, as for a new sequence beside running ones (never below the verify floor)
@@ -135,7 +137,8 @@ bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend) {
     try {
         ck(cudaDeviceSynchronize());  // the QSA host mirrors' queued copies have landed
         auto grow = [&](AttentionState & a) {
-            if (a.k) for (auto * b : {a.k.get(), a.v.get()}) if (!b->grow(size_t(cap) * row, size_t(a.len) * row)) return false;
+            if (a.k && !a.k->grow(size_t(cap) * k_row, size_t(a.len) * k_row)) return false;
+            if (a.v && !a.v->grow(size_t(cap) * v_row, size_t(a.len) * v_row)) return false;
             if (a.qsa) {  // the indexer keys in a larger indexer: the same cells, blocks and ring tail (import_cells)
                 PersistentAlloc keep;
                 auto q = std::make_unique<tqllm_cuda::QsaIndexer>(cap, 4, 2048, 4, 128, std::min(cp.rotary, 128), cp.theta, float(cp.epsilon));
@@ -434,8 +437,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // needs the room (regrowing then would throw the banks' experts away and rebuild them at the same smaller size)
     // with TQFN_KV_HOST the K/V older than the kept window lives in host memory after the prompt, so only the window's
     // state keeps device room (a long prefill borrows banks for the rest and gives them back)
-    static const bool kv_host = kv_host_enabled();
-    static const size_t kv_keep = std::getenv("TQFN_KV_HOST_KEEP") ? size_t(std::atoi(std::getenv("TQFN_KV_HOST_KEEP"))) : 32768;
+    const bool kv_host = kv_host_enabled(f_.cp.get());
+    const size_t kv_keep = tqllm::flashnext::default_kv_host_keep(f_.cp->run.small_card, std::getenv("TQFN_KV_HOST_KEEP"));
     auto regrow_banks = [&] {
         const size_t state_rows = kv_host ? std::min(seq_rows, 2 * kv_keep) : seq_rows;
         // what the last request's state left goes first, so regrow reads the device's real free memory: the pool's cached
@@ -634,7 +637,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     auto tune_for = [&](int chunk, int block) {
         tqllm::PrefillTuning t = tu;
         t.chunk = chunk; t.sub = std::min(f_.cp->run.tune.sub, block);
-        t.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, attn, checkpoint.attention_kvheads, checkpoint.attention_dim, c.index_dim);
+        t.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, attn, checkpoint.attention_kvheads, checkpoint.attention_dim, c.index_dim, 4, 2048, f_.mem_shape.kv_pos_bytes);
         // the QSA score scratch holds one block of queries: a prompt shorter than the block has only its own (sizing only)
         t.arena_bytes = tqllm::prefill_arena_req(f_.arena_prefill, chunk, std::min(block, plan_T), checkpoint.attention_heads);
         return t;
@@ -715,7 +718,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                     t_nb.chunk = cc; t_nb.sub = c_sub; t_nb.stage = 1;
                     t_nb.mtp_bank_bytes = 0;
                     t_nb.workspace_bytes = size_t(512) << 20;
-                    t_nb.context_bytes = tqllm::prefill_context_bytes(plan_cap, cb, unalloc_attn, checkpoint.attention_kvheads, checkpoint.attention_dim, c.index_dim);
+                    t_nb.context_bytes = tqllm::prefill_context_bytes(plan_cap, cb, unalloc_attn, checkpoint.attention_kvheads, checkpoint.attention_dim, c.index_dim, 4, 2048, f_.mem_shape.kv_pos_bytes);
                     t_nb.arena_bytes = tqllm::prefill_arena_bytes(c_sub) + tqllm_cuda::mmq_act_bytes(cc, c.hidden) +
                                        size_t(c_sub) * size_t(checkpoint.attention_heads) * 2052 * 4 + (size_t(64) << 20);
                     const auto p_nb = tqllm::prefill_plan(sh_nb, t_nb, T, 0);

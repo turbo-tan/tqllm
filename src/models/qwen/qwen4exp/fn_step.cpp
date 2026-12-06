@@ -557,11 +557,16 @@ void DecodeModel::accept_tree(const std::vector<int> & path, const std::vector<i
             if ((row_bytes % 16) == 0) g.push_back({base, int64_t(row_bytes), use_pos});
             else unaligned.push_back({base, row_bytes});
         };
-        const size_t kv_row = size_t(cp.attention_kvheads) * size_t(cp.attention_dim) * sizeof(__nv_bfloat16);
+        const auto & kvf = kv_fmt(&cp);
+        const size_t k_row = kvf.key_bytes(1, cp.attention_kvheads, cp.attention_dim);
+        const size_t v_row = kvf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
+        const size_t bf16_row = size_t(cp.attention_kvheads) * size_t(cp.attention_dim) * sizeof(__nv_bfloat16);
         for (int l = 0; l < c.layers; ++l) {
             if (c.compress_ratios[size_t(l)]) {
-                if (att[size_t(l)].k) push_buf(att[size_t(l)].k->p, kv_row, 1);
-                if (att[size_t(l)].v) push_buf(att[size_t(l)].v->p, kv_row, 1);
+                if (att[size_t(l)].k) push_buf(att[size_t(l)].k->p, k_row, 1);
+                if (att[size_t(l)].v) push_buf(att[size_t(l)].v->p, v_row, 1);
+                if (att[size_t(l)].dense_k) push_buf(att[size_t(l)].dense_k->p, bf16_row, 1);
+                if (att[size_t(l)].dense_v) push_buf(att[size_t(l)].dense_v->p, bf16_row, 1);
                 if (att[size_t(l)].ik_saved) push_buf(att[size_t(l)].ik_saved->p, size_t(128) * sizeof(float), 0);
             } else {
                 const auto & r = rec[size_t(l)];

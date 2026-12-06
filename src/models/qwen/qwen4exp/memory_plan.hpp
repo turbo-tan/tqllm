@@ -20,6 +20,7 @@ struct MemShape {
     int attention_layers = 0;  // layers with QSA indexer keys
     int kv_heads = 0, head_dim = 0, index_dim = 0;
     int experts = 0, topk = 0;
+    size_t kv_pos_bytes = 0;   // 0: default bf16 + conservative indexer; >0: exact format K+V bytes/pos + ring indexer
 };
 
 struct MemRun {
@@ -47,19 +48,23 @@ inline int effective_kv_host_keep(const MemRun & r) {
 // extra sequence; 11-03 np 2 chat decode kept 1.05-1.15 GB free; np 8 at 8K per slot keeps 145 slots / layer).
 inline ContextKeep context_keep(const MemShape & s, const MemRun & r) {
     const int keep = effective_kv_host_keep(r);
-    const size_t kv_row = size_t(2) * size_t(s.kv_heads) * size_t(s.head_dim) * 2;  // K + V bf16 per position
+    const size_t kv_row = s.kv_pos_bytes ? s.kv_pos_bytes : size_t(2) * size_t(s.kv_heads) * size_t(s.head_dim) * 2;  // K + V per position
     const size_t moved = r.kv_host && r.context > 2 * keep
         ? size_t(s.attention_layers) * size_t(r.context - 2 * keep) * kv_row : 0;
-    const size_t full = tqllm::prefill_context_bytes(r.context, 16, s.attention_layers, s.kv_heads, s.head_dim, s.index_dim);
+    const size_t full = tqllm::prefill_context_bytes(r.context, 16, s.attention_layers, s.kv_heads, s.head_dim, s.index_dim, 4, 2048, s.kv_pos_bytes);
     return {full > moved ? full - moved : 0, (r.sequences > 1 ? (r.context > 65536 ? size_t(2048) : size_t(256)) : size_t(1024)) * kMiB};
 }
 
-// One sequence's attention K/V at `context` positions: per attention layer the bf16 K and V rows, the indexer's raw keys
+// One sequence's attention K/V at `context` positions: per attention layer the K and V rows, the indexer's raw keys
 // (fp32) and its pooled block scores (the per-layer part of prefill_context_bytes, without the shared QSA scratch).
 inline size_t sequence_kv_bytes(const MemShape & s, int context, int ratio = 4) {
     const size_t ctx = size_t(std::max(0, context));
-    return size_t(std::max(0, s.attention_layers)) *
-           (2 * ctx * size_t(s.kv_heads) * size_t(s.head_dim) * 2 + ctx * size_t(s.index_dim) * 4 + ctx / size_t(std::max(1, ratio)) * 4);
+    const size_t kv_row = s.kv_pos_bytes ? s.kv_pos_bytes : size_t(2) * size_t(s.kv_heads) * size_t(s.head_dim) * 2;
+    const size_t blocks = ctx / size_t(std::max(1, ratio));
+    const size_t idx_bytes = s.kv_pos_bytes
+        ? size_t(std::min<int64_t>(int64_t(ctx), 4168)) * size_t(s.index_dim) * 4 + blocks * size_t(s.index_dim) * 4
+        : ctx * size_t(s.index_dim) * 4 + blocks * 4;
+    return size_t(std::max(0, s.attention_layers)) * (ctx * kv_row + idx_bytes);
 }
 
 // The state counted per sequence in the slots=auto keep: several sequences without the prompt cache keep what one short

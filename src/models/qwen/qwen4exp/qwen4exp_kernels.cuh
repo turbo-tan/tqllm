@@ -149,10 +149,11 @@ bool fn_rope_override_on();
 // fn_norm_rope + fn_norm_rope + f32_to_bf16 x 2 + the row copies. false (nothing launched): no position table (fn_rope_positions)
 bool fn_attention_prep(const float * qg, const float * k, const float * v, const float * q_weight, const float * k_weight, float * q,
                        __nv_bfloat16 * k_cache, __nv_bfloat16 * v_cache, int heads, int kvheads, int dim, int tokens, int position,
-                       int rotary, float theta, float epsilon, cudaStream_t);
+                       int rotary, float theta, float epsilon, cudaStream_t, bool cache_linear = false);
 bool fn_attention_prep_dpos(const float * qg, const float * k, const float * v, const float * q_weight, const float * k_weight, float * q,
                             __nv_bfloat16 * k_cache_base, __nv_bfloat16 * v_cache_base, int heads, int kvheads, int dim, int tokens,
-                            const int * d_pos, int max_pos, int rotary, float theta, float epsilon, cudaStream_t);
+                            const int * d_pos, int max_pos, int rotary, float theta, float epsilon, cudaStream_t,
+                            bool cache_linear = false);
 // Correctness path below the indexer's budget; refuses longer contexts instead of omitting QSA.
 void fn_dense_attention(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                         float * out, int heads, int kvheads, int dim, int tokens, int position, cudaStream_t,
@@ -171,7 +172,7 @@ void fn_gdn_tree(const float * qkv, const float * alpha, const float * beta, con
 bool fn_attention_prep_tree(const float * qg, const float * k, const float * v, const float * q_weight, const float * k_weight,
                             float * q, __nv_bfloat16 * k_cache_base, __nv_bfloat16 * v_cache_base, int heads, int kvheads, int dim,
                             int tokens, const int * d_pos, const int * d_dep, int max_pos, int rotary, float theta, float epsilon,
-                            cudaStream_t);
+                            cudaStream_t, bool cache_linear = false);
 void fn_dense_attention_tree(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values, float * out,
                              int heads, int kvheads, int dim, int tokens, const int * d_pos, const int * d_par,
                              int max_pos, cudaStream_t, float * workspace);
@@ -450,11 +451,13 @@ public:
     // shared: the per-call buffers (cell marks / map, compact K / V rows, positions) are one set for every shared gather
     // of the process (decode runs the layers one after another on one stream; 12 x 34 MB at 8 x 2051 rows); the row cache
     // stays per gather
-    QsaGather(int max_cells, size_t row_bytes, int cache_rows = 0, int max_rows = 0, bool shared = false);
+    QsaGather(int max_cells, size_t row_bytes, int cache_rows = 0, int max_rows = 0, bool shared = false)
+        : QsaGather(max_cells, row_bytes, row_bytes, cache_rows, max_rows, shared) {}
+    QsaGather(int max_cells, size_t row_k_bytes, size_t row_v_bytes, int cache_rows = 0, int max_rows = 0, bool shared = false);
     ~QsaGather();
     QsaGather(const QsaGather &) = delete;
     QsaGather & operator=(const QsaGather &) = delete;
-    // positions / valid [tokens][width]; query t sees cells below first_cells + t; keys / values: row_bytes per cell.
+    // positions / valid [tokens][width]; query t sees cells below first_cells + t; keys / values: row_k_bytes / row_v_bytes per cell.
     // Every valid pick below its cut gets a compact row index in positions() (-1 otherwise); distinct cells get distinct rows
     // holding the cell's K / V row (their order is not the cell order)
     void run(const int32_t * positions, const uint8_t * valid, int tokens, int width, int first_cells,
@@ -467,7 +470,7 @@ public:
     struct Scratch;
 
 private:
-    size_t row_bytes_ = 0;
+    size_t row_k_bytes_ = 0, row_v_bytes_ = 0;
     Scratch * sc_ = nullptr; std::unique_ptr<Scratch> own_;
     int cache_rows_ = 0; int * tag_ = nullptr; int * claim_ = nullptr; void * ck_ = nullptr; void * cv_ = nullptr;
     unsigned long long * counters_ = nullptr;  // host rows, cache hits

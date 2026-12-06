@@ -15,7 +15,7 @@ struct RecurrentState {
 // keep one pointer and decode reads the selected host rows over PCIe; the freed device memory goes back to expert banks.
 struct KvBuf;
 // Host K/V on (decode_rules.hpp kv_host_on): TQFN_KV_HOST or the default for this GPU, decided once
-inline bool kv_host_enabled();
+inline bool kv_host_enabled(const Checkpoint * cp = nullptr);
 struct KvBuf {
     __nv_bfloat16 * p = nullptr; size_t bytes = 0, page = 0, span = 0; std::vector<uint8_t> on_host; bool vmm = false;
     static tqllm::KvMemory & mem() { static auto m = tqllm::make_cuda_kv_memory(nullptr); return *m; }
@@ -28,12 +28,12 @@ struct KvBuf {
     // most: the bytes a kept sequence may grow to (the slot context's rows; grow): VMM buffers reserve that address range
     // and map only n bytes of it
     size_t reserved = 0;
-    explicit KvBuf(size_t n, size_t most = 0) : bytes(n) {
+    explicit KvBuf(size_t n, size_t most = 0, bool allow_vmm = kv_host_enabled()) : bytes(n) {
         auto & m = mem(); const size_t g = m.granule();
         { static const bool log = tqllm::debug_on("seqmem"); if (log) std::fprintf(stderr, "SEQMEM kvbuf %zu KiB asked\n", n >> 10); }
         // host K/V (kv_host_enabled: discrete GPUs by default): VMM pages, so old ones can move to host memory; else
         // plain allocations
-        if (g && kv_host_enabled()) {
+        if (g && allow_vmm) {
             page = tqllm::flashnext::kv_page_bytes(n, g); span = (n + page - 1) / page * page;
             reserved = std::max(span, (most + page - 1) / page * page);
             if (void * va = m.reserve(reserved)) {
@@ -88,7 +88,8 @@ struct KvBuf {
         return int(n * page / row_bytes);
     }
 };
-inline bool kv_host_enabled() {
+inline bool kv_host_enabled(const Checkpoint * cp) {
+    if (cp && cp->rt.kv_host_mode >= 0) return cp->rt.kv_host_mode != 0;
     static const bool on = [] {
         int dev = 0, unified = 0; cudaGetDevice(&dev);
         if (cudaDeviceGetAttribute(&unified, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) unified = 0;
@@ -96,18 +97,27 @@ inline bool kv_host_enabled() {
     }();
     return on;
 }
-// The K/V format of the attention layers (src/formats/kv): TQFN_KV=<name>, default bf16. Flash-Next attends sparsely, so
+// The K/V format of the attention layers (src/formats/kv): TQFN_KV=<name>, default bf16 (or engine runtime pick). Flash-Next attends sparsely, so
 // the format must implement attend_selected().
-inline const tqllm::KvFormat & kv_fmt() {
+inline const tqllm::KvFormat & kv_fmt(const Checkpoint * cp = nullptr) {
+    if (cp && cp->rt.kv_fmt) return *cp->rt.kv_fmt;
     static const tqllm::KvFormat * f = [] {
-        const char * n = std::getenv("TQFN_KV");
-        const tqllm::KvFormat * x = tqllm::kv_format(n && *n ? n : "bf16");
+        const std::string resolved = tqllm::flashnext::resolve_fn_kv_name(std::getenv("TQFN_KV"));
+        const tqllm::KvFormat * x = tqllm::kv_format(resolved);
         if (!x->selected_ok()) throw std::runtime_error(std::string("Flash-Next: KV format ") + x->name() + " has no selected-position attention");
         return x;
     }();
     return *f;
 }
-struct AttentionState { std::unique_ptr<KvBuf> k, v; int len = 0; int cap = 0;  // cap: this sequence's K/V positions (0: rt.kv_capacity)
+inline tqllm_cuda::QsaKvKind fn_kv_kind(const tqllm::KvFormat & f, bool is_key) {
+    const char * n = f.name();
+    if (std::string(n) == "qsa-q8") return tqllm_cuda::QsaKvKind::Q8;
+    if (std::string(n) == "qsa-q8q4") return is_key ? tqllm_cuda::QsaKvKind::Q8 : tqllm_cuda::QsaKvKind::Q4;
+    return tqllm_cuda::QsaKvKind::Bf16;
+}
+struct AttentionState { std::unique_ptr<KvBuf> k, v;
+                        std::unique_ptr<Device<__nv_bfloat16>> dense_k, dense_v; int dense_cap = 0;
+                        int len = 0; int cap = 0;  // cap: this sequence's K/V positions (0: rt.kv_capacity)
                         std::unique_ptr<tqllm_cuda::QsaIndexer> qsa;  // QSA indexer keys (beyond the indexer budget)
                         std::unique_ptr<Device<float>> ik_saved; };   // tree verify: unpooled indexer keys pending accept_tree
 inline int kv_cap(const AttentionState & a, int global) { return a.cap > 0 ? a.cap : global; }

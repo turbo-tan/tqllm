@@ -31,4 +31,20 @@ void qsa_attention_grouped(const float * query, const __nv_bfloat16 * keys, cons
                            const QsaDeviceSelection & selected, float * scores, float * inv, float * output, int tokens,
                            int first_cells, int heads, int kv_heads, int dim, cudaStream_t);
 
+enum class QsaKvKind : int { Bf16 = 0, Q8 = 1, Q4 = 2 };
+
+void qsa_quantize_kv(const __nv_bfloat16 * k_bf16, const __nv_bfloat16 * v_bf16, void * k_dst, void * v_dst,
+                     int kv_heads, int dim, int n, int pos0, QsaKvKind k_kind, QsaKvKind v_kind,
+                     cudaStream_t stream, const int * d_pos = nullptr,
+                     __nv_bfloat16 * dense_k = nullptr, __nv_bfloat16 * dense_v = nullptr, int dense_cap = 0);
+
+void qsa_attention_selected_fmt(const float * query, const void * keys, const void * values,
+                                const QsaDeviceSelection & selected, float * scores, float * inv, float * output,
+                                int tokens, int first_cells, int heads, int kv_heads, int dim,
+                                QsaKvKind k_kind, QsaKvKind v_kind, cudaStream_t stream);
+
+bool qsa_attention_dense_tc_fmt(const float * query, const void * keys, const void * values, float * output,
+                                int tokens, int first_cells, int heads, int kv_heads, int dim,
+                                QsaKvKind k_kind, QsaKvKind v_kind, cudaStream_t stream);
+
 }  // namespace tqllm_cuda
