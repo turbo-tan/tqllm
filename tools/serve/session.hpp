@@ -1141,7 +1141,7 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
 }
 
 inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & model, const ChatRequest & req,
-                           uint32_t context) {
+                            uint32_t context, bool & slot_started) {
     DecodeResult result;
     uint32_t count = 0;
     const bool incremental = model.has_drafter() || model.incremental();
@@ -1149,6 +1149,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     const auto prompt = prepare(tokenizer, req, context, result, count, incremental ? &images : nullptr, model.vocab_size(), &model);
     if (!result.error.empty()) return result;
     if (req.observation) req.observation->prefill(result.prompt_tokens);
+    slot_started = true;
     // verify path (quantized qwen35 GGUF): chunked prefill, then DFlash2 drafts or one verified token per step.
     // The forward() loop below prefills token by token (one full weight pass per prompt token).
     if (incremental) {
@@ -1673,14 +1674,16 @@ private:
 // np = 1 streaming: begin / advance / finish on the model, `on_tokens` after every step (false: client gone, stop).
 // Models without the verify path (no chunked prefill) get the whole answer from decode(), sent at the end.
 inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Model & model, const ChatRequest & req,
-                                  uint32_t context, const std::function<bool(const std::vector<uint32_t> &)> & on_tokens) {
-    if (!model.has_drafter() && !model.incremental()) return decode(tokenizer, model, req, context);
+                                  uint32_t context, const std::function<bool(const std::vector<uint32_t> &)> & on_tokens,
+                                  bool & slot_started) {
+    if (!model.has_drafter() && !model.incremental()) return decode(tokenizer, model, req, context, slot_started);
     DecodeResult result;
     uint32_t count = 0;
     PreparedImages images;
     const auto prompt = prepare(tokenizer, req, context, result, count, &images, model.vocab_size(), &model);
     if (!result.error.empty()) return result;
     if (req.observation) req.observation->prefill(result.prompt_tokens);
+    slot_started = true;
     model.set_sampling(req.temperature, req.top_p, req.top_k, req.seed, req.presence_penalty);
     if (!req.lora.empty()) model.set_lora(req.lora);
     model.set_penalties(req.repeat_penalty, req.frequency_penalty);

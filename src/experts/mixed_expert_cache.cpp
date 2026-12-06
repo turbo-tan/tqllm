@@ -326,7 +326,7 @@ struct MixedExpertCache::State {
         wait_misses_impl(); checked(cudaDeviceSynchronize());  // no kernel or copy may still use the old bank
         size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
         if (live + need > budget || fr < need + keep_free) return false;
-        auto bank = create(layer, std::array<ExpertPayload, 3>{});
+        auto bank = create(layer, std::array<ExpertPayload, 3>{}, cap);
         const size_t held = size_t(std::count_if(old.ids.begin(), old.ids.end(), [](int id) { return id >= 0; }));
         if (cap >= old.cap && keep.size() == held) {
             // a bank that grows and keeps every expert it held: its slots copied as they are (six copies, not six per
@@ -356,8 +356,8 @@ struct MixedExpertCache::State {
         it->second = std::move(bank);  // the old bank's memory is freed here
         return true;
     }
-    std::unique_ptr<Bank> create(int layer, const std::array<ExpertPayload, 3> & sample) {
-        auto bank = std::make_unique<Bank>(*this, cap_of(layer)); const int capacity = bank->cap;
+    std::unique_ptr<Bank> create(int layer, const std::array<ExpertPayload, 3> & sample, int capacity) {
+        auto bank = std::make_unique<Bank>(*this, capacity);
         // a layer whose bank existed before: its per-slot layout is known, so the bank is just device memory at any slot
         // count (no zero payload repacked on the CPU and uploaded: a slot tier refill at a new size took 4.8 s instead of
         // 0.76 s); every slot starts empty and is written before it is read
@@ -419,9 +419,10 @@ constexpr double kValueDecay = 0.05;
 template <class B> static double slot_value(const B & bank, int j, uint64_t freq, uint64_t clock) {
     return double(freq) / (1.0 + kValueDecay * double(clock - bank.ages[j])) + (clock - bank.pf_age[j] < 50 && bank.pf_age[j] ? 1.0 : 0.0);
 }
-std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & ids) {
+std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & ids, int temporary_slots) {
     auto & s = *state_;
     if (layer < 0 || layer >= s.layers || ids.empty()) throw std::invalid_argument("mixed cache: invalid layer or empty assignments");
+    if (temporary_slots < 0 || temporary_slots > s.experts) throw std::invalid_argument("mixed cache: invalid temporary bank capacity");
     if (!s.layer_calls.empty()) ++s.layer_calls[size_t(layer)];
     ++s.layer_uses[size_t(layer)];
     // flat bookkeeping (no set / map per call): generation stamp = membership, where[] = slot of a needed expert
@@ -433,17 +434,18 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     }
     std::sort(needed.begin(), needed.end());  // same order as the former std::set: same slot assignment
     auto is_needed = [&](int e) { return e >= 0 && s.mark[e] == s.gen; };
-    if (!s.banks.count(layer) && !(layer < int(s.planned.size()) && s.planned[size_t(layer)])) s.choose_cap(layer);
+    const auto it = s.banks.find(layer);
+    State::Bank * bank = it == s.banks.end() ? nullptr : it->second.get();
+    if (!bank && !temporary_slots && !(layer < int(s.planned.size()) && s.planned[size_t(layer)])) s.choose_cap(layer);
     if (layer < int(s.planned.size())) s.planned[size_t(layer)] = 0;
-    if (needed.size() > size_t(s.cap_of(layer))) throw std::invalid_argument("mixed cache: active set exceeds slots");
+    const int capacity = bank ? bank->cap : (temporary_slots ? temporary_slots : s.cap_of(layer));
+    if (needed.size() > size_t(capacity)) throw std::invalid_argument("mixed cache: active set exceeds slots");
     if (s.miss_stream && s.active >= 0) {
         auto & prev = *s.banks.at(s.active);
         if (!prev.released) checked(cudaEventCreateWithFlags(&prev.released, cudaEventDisableTiming));
         checked(cudaEventRecord(prev.released, s.stream)); prev.used = true;
     }
     if (s.miss_pending) s.wait_misses_impl();
-    auto it = s.banks.find(layer);
-    State::Bank * bank = it == s.banks.end() ? nullptr : it->second.get();
     if (bank && bank->pending) {
         ++s.counters.pf_pending;
         const bool running = bank->ready && cudaEventQuery(bank->ready) == cudaErrorNotReady;
@@ -490,7 +492,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         for (const auto & [id, payload] : incoming) for (int p = 0; p < 3; ++p)
             if (payload[p].type != first[p].type) throw std::invalid_argument("mixed cache: types vary within a layer projection");
         s.active = -1;
-        auto created = s.create(layer, first); bank = created.get(); s.banks.emplace(layer, std::move(created)); ++s.counters.bank_builds;
+        auto created = s.create(layer, first, capacity); bank = created.get(); s.banks.emplace(layer, std::move(created)); ++s.counters.bank_builds;
         if (s.prepacked && s.registered) s.grow_pf(kPfBatch * State::expert_bytes(*bank));
     }
     s.active = -1;
@@ -1062,7 +1064,11 @@ ExpertCacheStats MixedExpertCache::stats() const {
 void MixedExpertCache::dump_link(std::FILE * out, const char * why) const { state_->trace.dump(out, why); }
 size_t MixedExpertCache::peak_device_bytes() const { return state_->peak; }
 int MixedExpertCache::slots() const { auto & s = *state_; return s.layer_cap.empty() ? s.capacity : *std::max_element(s.layer_cap.begin(), s.layer_cap.end()); }
-int MixedExpertCache::slots(int layer) const { return state_->cap_of(layer); }
+int MixedExpertCache::slots(int layer) const {
+    const auto & s = *state_;
+    const auto it = s.banks.find(layer);
+    return it == s.banks.end() ? s.cap_of(layer) : it->second->cap;
+}
 void MixedExpertCache::set_layer_slots(const std::vector<int> & caps) {
     auto & s = *state_;
     if (!s.banks.empty()) throw std::logic_error("mixed cache: per-layer slots must be set before the first bank");
@@ -1080,18 +1086,16 @@ void MixedExpertCache::set_layer_tiers(const std::vector<int> & floor, size_t ke
 bool MixedExpertCache::has_layer_tiers() const { return !state_->layer_target.empty(); }
 int MixedExpertCache::plan_slots(int layer) {
     auto & s = *state_;
-    if (!s.banks.count(layer)) { s.choose_cap(layer); if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0); s.planned[size_t(layer)] = 1; }
+    if (const auto it = s.banks.find(layer); it != s.banks.end()) return it->second->cap;
+    s.choose_cap(layer);
+    if (s.planned.empty()) s.planned.resize(size_t(s.layers));
+    s.planned[size_t(layer)] = 1;
     return s.cap_of(layer);
 }
-int MixedExpertCache::plan_slots_at_most(int layer, int slots) {
-    auto & s = *state_;
-    if (s.banks.count(layer)) return s.cap_of(layer);
-    if (s.layer_cap.empty()) s.layer_cap.assign(size_t(s.layers), s.capacity);
+int MixedExpertCache::temporary_bank_slots(int layer, int max_slots) const {
+    const auto & s = *state_;
     const int target = s.layer_target.empty() ? s.cap_of(layer) : s.layer_target[size_t(layer)];
-    s.layer_cap[size_t(layer)] = std::max(1, std::min(slots, target));
-    if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
-    s.planned[size_t(layer)] = 1;  // prepare builds it at this size (no choose_cap)
-    return s.layer_cap[size_t(layer)];
+    return std::clamp(max_slots, 1, target);
 }
 int MixedExpertCache::regrow(size_t keep_free) {
     auto & s = *state_; s.drip_quiesce(); if (s.layer_target.empty()) return 0;

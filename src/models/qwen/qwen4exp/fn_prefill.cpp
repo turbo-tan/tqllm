@@ -275,10 +275,13 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     // of memory: attention KV page", .77 8.5K prompt); the refill after the prompt rebuilds it
     constexpr int kTempBankSlots = 64;
     const bool temp_bank = !lay.streamable() && borrowed && !cache.bank_ready(layer) && !hot.empty();
-    const int bank_cap = hot.empty() ? 0 : temp_bank ? cache.plan_slots_at_most(layer, kTempBankSlots) : cache.plan_slots(layer);
+    const int bank_cap = hot.empty() ? 0 : temp_bank ? cache.temporary_bank_slots(layer, kTempBankSlots) : cache.plan_slots(layer);
     const auto hot_passes = tqllm::flashnext::bank_passes(hot, size_t(bank_cap), [&](int e) { return cache.resident(layer, e); });
     require(hot_passes.size() == 1 || groups == 0, "layer-major prefill: bank passes beside staged experts");
-    if (!hot.empty()) { const auto slots = cache.prepare(layer, hot_passes[0]); plan_pass(hot_passes[0], slots, bank_cap); }
+    if (!hot.empty()) {
+        const auto slots = cache.prepare(layer, hot_passes[0], temp_bank ? bank_cap : 0);
+        plan_pass(hot_passes[0], slots, bank_cap);
+    }
     for (int g = 0; g < groups; ++g) {
         const size_t g0 = size_t(g) * st.K, g1 = std::min(st.plan.size(), g0 + size_t(st.K));
         std::vector<int> ex, sl;

@@ -63,8 +63,15 @@ void FlashNextEngine::check_vision_mode() const {
     require(!run.split || (run.split->world() == 2 && slots_.size() == 1), "image input with --split layer requires two ranks and --np 1");
 }
 
+void FlashNextEngine::check_vision_model() const {
+    const auto & cp = *f_.cp;
+    require(cp.msec[0] > 0 && cp.msec[1] > 0 && cp.msec[2] > 0, "this model file has no M-RoPE sections (rope.dimension_sections): no image input");
+    require(!f_.drafter, "image input does not run with a DFlash2 drafter (manifest dflash=)");
+}
+
 void FlashNextEngine::make_room_for_vision(size_t bytes, size_t extra_headroom) {
     check_vision_mode();
+    check_vision_model();
     constexpr size_t mib = size_t(1) << 20;
     const size_t target = bytes + 64 * mib + extra_headroom;  // Allocation rounding and the vision kernels' own scratch.
     if (tqllm::device_free_bytes() >= target) return;
@@ -85,11 +92,14 @@ void FlashNextEngine::make_room_for_vision(size_t bytes, size_t extra_headroom) 
         if (f_.cache->has_layer_tiers()) {
             const int topk = f_.cp->config.topk;
             const int floor = std::max(int(slots_.size()) * topk, tqllm::flashnext::verify_slot_min(f_.drafts, topk));
+            const auto before_shrink = f_.cache->banks_lru();
+            vision_lent_.insert(before_shrink.begin(), before_shrink.end());
             changed = f_.cache->shrink_to_free(target - before, floor);
+            for (int layer : before_shrink) if (f_.cache->bank_ready(layer)) vision_lent_.erase(layer);
         } else {
-            // A fixed-size bank is recreated on demand at its existing capacity.
             for (int layer : f_.cache->banks_lru()) {
                 if (tqllm::device_free_bytes() >= target) break;
+                vision_lent_.insert(layer);
                 f_.cache->release_bank(layer);
                 ++changed;
             }
@@ -268,8 +278,7 @@ void FlashNextEngine::set_prompt_images(const std::vector<PromptImage> & images)
     uint64_t transfer_bytes = 0;
     std::exception_ptr error;
     try {
-        require(cp.msec[0] > 0 && cp.msec[1] > 0 && cp.msec[2] > 0, "this model file has no M-RoPE sections (rope.dimension_sections): no image input");
-        require(!f_.drafter, "image input does not run with a DFlash2 drafter (manifest dflash=)");
+        check_vision_model();
         const uint64_t limit = std::min<uint64_t>(slot_context(), std::numeric_limits<int>::max());
         uint64_t end = 0;
         size_t rows = 0;
@@ -930,11 +939,17 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         ops.free_bytes = free_now;
         S().ledger_ = std::make_unique<tqllm::BankLedger>(std::move(ops));
         std::vector<int> bankless; for (int l = 0; l < c.layers; ++l) if (!f_.cache->bank_ready(l) && f_.cache->has_layout(l)) bankless.push_back(l);
-        const auto ev0 = tqllm::borrow_banks(*S().ledger_, plan, borrow_all ? tqllm::BorrowMode::All : f_.cp->run.tune.borrow, f_.cp->run.tune.borrow_count, bankless); S().plan_catchup_bytes_ = plan.catchup_peak;
+        auto ev = tqllm::borrow_banks(*S().ledger_, plan, borrow_all ? tqllm::BorrowMode::All : f_.cp->run.tune.borrow, f_.cp->run.tune.borrow_count, bankless); S().plan_catchup_bytes_ = plan.catchup_peak;
         f_.cp->rt.trim_below = S().ledger_->borrowed_bytes() + (f_.mtp_cache ? f_.mtp_cache->peak_device_bytes() : 0) + (size_t(512) << 20);
-        auto ev = ev0;
-        for (const auto & [l, k] : kv_lent_) if (std::find(ev.begin(), ev.end(), l) == ev.end()) { S().ledger_->adopt(l); ev.push_back(l); }
+        auto adopt = [&](int layer) {
+            if (S().ledger_->borrowed(layer)) return;
+            S().ledger_->adopt(layer);
+            ev.push_back(layer);
+        };
+        for (const auto & [l, k] : kv_lent_) adopt(l);
+        for (int layer : vision_lent_) if (!f_.cache->bank_ready(layer)) adopt(layer);
         kv_lent_.clear();
+        vision_lent_.clear();
         S().model_->pf_borrowed.assign(size_t(c.layers), 0);
         if (!ev.empty()) ++f_.cp->rt.bank_epoch;
         for (int l : ev) S().model_->pf_borrowed[size_t(l)] = 1;

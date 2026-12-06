@@ -1228,10 +1228,11 @@ int main(int argc, char ** argv) {
                     };
                     auto run_stream = [&](const tqserve::ChatRequest & r, tqserve::StreamWriter & w) {
                         auto on_tokens = [&](const std::vector<uint32_t> & ids) { return w.update(ids); };
+                        bool slot_started = false;
                         auto result = guarded([&] {
                             return scheduler ? scheduler->submit_stream(r, on_tokens)
-                                             : tqserve::decode_stream(tokenizer, model, r, slot_context, on_tokens);
-                        }, [&] { if (!scheduler) model.spec_abort(0); }, !scheduler);
+                                             : tqserve::decode_stream(tokenizer, model, r, slot_context, on_tokens, slot_started);
+                        }, [&] { if (slot_started) model.spec_abort(0); }, !scheduler);
                         observe_result(r.observation, result);
                         return result;
                     };
@@ -1281,8 +1282,10 @@ int main(int argc, char ** argv) {
                     return;
                 } else {
                     auto run = [&](const tqserve::ChatRequest & r) {
-                        auto result = guarded([&] { return scheduler ? scheduler->submit(r) : tqserve::decode(tokenizer, model, r, slot_context); },
-                                              [&] { if (!scheduler) model.spec_abort(0); }, !scheduler);
+                        bool slot_started = false;
+                        auto result = guarded([&] {
+                            return scheduler ? scheduler->submit(r) : tqserve::decode(tokenizer, model, r, slot_context, slot_started);
+                        }, [&] { if (slot_started) model.spec_abort(0); }, !scheduler);
                         observe_result(r.observation, result);
                         return result;
                     };

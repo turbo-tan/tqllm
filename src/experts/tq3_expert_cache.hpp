@@ -86,7 +86,7 @@ public:
     // Ordered read futures; known staged banks start copying each record before later reads finish.
     using AsyncBatchSource = std::function<std::vector<std::shared_future<std::array<ExpertPayload,3>>>(int,const std::vector<int> &)>;
     void set_async_batch_source(AsyncBatchSource);
-    std::vector<int> prepare(int layer, const std::vector<int> & expert_ids);
+    std::vector<int> prepare(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);
     // Optional source of experts already in the bank row layout: one contiguous block per expert,
     // [gate data][gate aux][up data][up aux][down data][down aux]. Misses then skip the loader repack.
     using Prepacked = std::function<const char *(int layer, int expert)>;
@@ -159,9 +159,8 @@ public:
     int grow_into(size_t keep_free, int max_slots);
     size_t device_staging_bytes() const;  // device staging held (only an unregistered prepacked pack needs it)
     int plan_slots(int layer);  // the slots the layer's next bank gets (sized to the free memory when it has none)
-    // the layer's next bank (it has none) gets `slots` (at most its target) instead of a share of the free memory: a
-    // prefill's temporary bank in memory its plan counted on (experts read from the GGUF on demand). Returns the slots.
-    int plan_slots_at_most(int layer, int slots);
+    // Capacity for a borrowed layer's temporary prefill bank, without changing its decode target.
+    int temporary_bank_slots(int layer, int max_slots) const;
     // rebuilds banks below their target at the target, same experts (copied on the device), while free memory holds it
     // (+ keep_free); the targets first go back to set_layer_tiers' plan (shrink_to_free lowers them for one request)
     int regrow(size_t keep_free);

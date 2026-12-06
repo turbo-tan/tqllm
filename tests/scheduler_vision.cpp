@@ -19,6 +19,7 @@ struct TextEngine final : tqllm::Engine {
         return false;
     }
     void synchronize() override {}
+    bool incremental() const override { return true; }
     int slots() const override { return 2; }
     uint32_t layers() const override { return 1; }
     uint32_t hidden() const override { return 256; }
@@ -51,10 +52,11 @@ struct FailingImage final : tqllm::VisionEncoder {
 }
 
 int main(int argc, char ** argv) try {
-    if (argc != 2) throw std::runtime_error("expected encode or embeddings");
+    if (argc != 2) throw std::runtime_error("expected encode, embeddings, direct, or direct-stream");
     const std::string mode = argv[1];
-    if (mode != "encode" && mode != "embeddings") throw std::runtime_error("expected encode or embeddings");
-    const bool during_encode = mode == "encode";
+    const bool direct = mode == "direct" || mode == "direct-stream";
+    if (!direct && mode != "encode" && mode != "embeddings") throw std::runtime_error("unknown vision test mode");
+    const bool during_encode = mode != "embeddings";
     tqllm::register_engine({"test-scheduler-vision",
         [](const std::filesystem::path & p) { return p == "scheduler-vision.fixture"; },
         [](const std::string &, const std::string &, uint32_t, int, const tqllm::EngineOptions &) -> std::unique_ptr<tqllm::Engine> {
@@ -68,12 +70,28 @@ int main(int argc, char ** argv) try {
     vision.pad_id = 2;
     tqserve::vision() = &vision;
 
-    tqserve::Scheduler scheduler(tokenizer, model, 1024);
-    auto active = text_started.get_future();
     tqserve::ChatRequest text, image;
     text.prompt_ids = {1};
     image.prompt_ids = {2};
     image.images = {"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"};
+    if (direct) {
+        bool slot_started = false;
+        try {
+            if (mode == "direct-stream") {
+                tqserve::decode_stream(tokenizer, model, image, 1024, [](const auto &) { return true; }, slot_started);
+            } else {
+                tqserve::decode(tokenizer, model, image, 1024, slot_started);
+            }
+        } catch (const std::exception & e) {
+            if (slot_started || std::string(e.what()) != "injected vision allocation failure") throw;
+            std::puts("PASS: direct image failure leaves the existing slot untouched");
+            return 0;
+        }
+        throw std::runtime_error("expected failed image preparation");
+    }
+
+    tqserve::Scheduler scheduler(tokenizer, model, 1024);
+    auto active = text_started.get_future();
     auto text_reply = std::async(std::launch::async, [&] { return scheduler.submit(text); });
     const bool started = active.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
     std::string image_error;

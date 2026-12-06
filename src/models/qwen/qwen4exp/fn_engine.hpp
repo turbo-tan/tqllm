@@ -19,6 +19,7 @@
 #include "expert_read_pool.hpp"
 #include "expert_fetch_queue.hpp"
 #include "fn_host_tier.hpp"
+#include <set>
 
 namespace tqllm::flashnext {
 using ColdFetchQueue=ExpertFetchQueue<std::array<ExpertPayload,3>>;
@@ -56,6 +57,7 @@ struct FnServe {
 class FlashNextEngine final : public tqllm::Engine {
     FnServe f_; uint32_t context_;
     void check_vision_mode() const;
+    void check_vision_model() const;
     std::vector<std::vector<int>> copy_history_;  // the last requests' prompt + output, latest last (copy drafts)
     // one sequence per slot (KV, recurrent and MTP state, sampling); weights, expert caches and scratch are shared
     struct SlotState {
@@ -142,6 +144,7 @@ class FlashNextEngine final : public tqllm::Engine {
     // 32K: 8 banks rebuilt in 1.3 s, then 12 lent to the prompt anyway)
     bool grow_kept(DecodeModel & m, size_t rows, bool lend = false);
     std::map<int, std::vector<int>> kv_lent_;  // layer -> its resident experts before grow_kept lent its bank
+    std::set<int> vision_lent_;  // Missing vision banks join the next prefill's borrow without adding to its freed bytes.
     void restore_snapshot(SlotState & s, int p);  // back to position p (= snap_): recurrent / PLE state copied back, K/V and history cut
     // TQLLM_DEBUG=pc_verify: after a restore, prefill [0, p) into a fresh sequence (64-token steps) and print how far each
     // restored state buffer is from it (relative rms; a wrong buffer is ~1, rounding ~1e-3)
