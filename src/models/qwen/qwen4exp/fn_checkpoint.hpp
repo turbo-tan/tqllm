@@ -205,6 +205,7 @@ public:
     int trace_layer = 0;
     Checkpoint(int argc, char ** argv) {
         std::set<int> parts; int expected = 0;
+        std::vector<Bf16ViewGroup> bf16_groups;
         GgufDialect dialect = GgufDialect::Native;
         for (int i = 2; i < argc; ++i) if (std::string(argv[i]) == "--gsq-rco") dialect = GgufDialect::GsqRco;
         for (int i = 2; i < argc; ++i) {
@@ -248,7 +249,7 @@ public:
             if (merged_.empty() && !file->folder() && metadata.has("qwen4exp.ssm.inner_size") && metadata.has("qwen4exp.ssm.time_step_rank"))
                 merged_ = qwen4exp_merged_splits(config.layers + 1, config.hc, uint64_t(metadata.num("qwen4exp.ssm.inner_size", 1)),
                                                  uint64_t(metadata.num("qwen4exp.ssm.time_step_rank", 1)));
-            if (!file->folder()) split_merged(*file);
+            if (!file->folder()) split_merged(*file, bf16_groups);
             // a Hugging Face folder holds the MTP block too: as the trunk it leaves blk.<layers>.* to --mtp
             const std::string mtp_prefix = "blk." + std::to_string(config.layers) + ".";
             for (const auto & [name, tensor] : metadata.tensors) {
@@ -260,7 +261,7 @@ public:
         require(int(files_.size()) == expected && std::isfinite(epsilon) && epsilon > 0., "incomplete shards or invalid norm epsilon");
         if (owners_.count("blk." + std::to_string(config.layers) + ".ffn_gate_inp.weight")) has_mtp = true;
         for (auto & m : mtp_files_) {
-            if (!m->folder()) split_merged(*m);
+            if (!m->folder()) split_merged(*m, bf16_groups);
             const std::string mtp_prefix = "blk." + std::to_string(config.layers) + ".";
             for (const auto & [name, tensor] : m->file().tensors) {
                 if (m->folder() && name.rfind(mtp_prefix, 0) != 0) continue;  // a folder as --mtp: only its MTP block
@@ -279,6 +280,12 @@ public:
             files_.push_back(std::move(m)); has_mtp = true;
         }
         mtp_files_.clear();
+        // A sidecar can override a single name. Share a parent only if all three selected tensors are from its file.
+        for (const auto & [source, m] : bf16_groups) {
+            if (&file(m->merged) != source || &file(m->a) != source || &file(m->b) != source) continue;
+            bf16_view_parent_.emplace(m->a, m->merged);
+            bf16_view_parent_.emplace(m->b, m->merged);
+        }
     }
     // A BF16 tensor rewritten to Q8_0 in memory (llama.cpp's Q8_0 rounding of the same values), for a path that only
     // takes quantised weights.
@@ -335,8 +342,10 @@ public:
     bool has_mtp = false;
     std::vector<std::unique_ptr<MappedGguf>> mtp_files_;
     std::vector<MergedSplit> merged_;  // llama.cpp's merged shared-input tensors -> the split names (row views)
+    using Bf16ViewGroup = std::pair<const MappedGguf *, const MergedSplit *>;
+    std::map<std::string, std::string> bf16_view_parent_;
     // every merged tensor of the plan whose split names the file lacks becomes two zero-copy row views
-    void split_merged(MappedGguf & f) const {
+    void split_merged(MappedGguf & f, std::vector<Bf16ViewGroup> & bf16_groups) const {
         int views = 0;
         for (const auto & m : merged_) {
             const auto & ts = f.file().tensors;
@@ -346,6 +355,7 @@ public:
             require(t.ne.size() == 2 && t.ne[1] > m.rows_b, "merged tensor " + m.merged + " has no room for " + m.b + " " + gguf_shape_string(t));
             f.add_row_view(m.a, m.merged, 0, t.ne[1] - m.rows_b);
             f.add_row_view(m.b, m.merged, t.ne[1] - m.rows_b, m.rows_b);
+            if (t.type == GGML_BF16) bf16_groups.emplace_back(&f, &m);
             ++views;
         }
         if (views) std::fprintf(stderr, "tqllm: %d merged shared-input tensors read as their split row ranges\n", views);
@@ -549,12 +559,17 @@ public:
     const __nv_bfloat16 * bf16_device(const std::string & name) const {
         const auto & f = file(name); const auto & t = f.file().tensors.at(name);
         require(t.type == GGML_BF16, "not a BF16 tensor: " + name);
-        auto & r = resident_[name]; if (!r) r = std::make_unique<Resident>();
+        // HC requantization can replace the parent's bytes while leaving its inject view BF16.
+        const auto view = bf16_view_parent_.find(name);
+        const bool shared = view != bf16_view_parent_.end() && f.file().tensors.at(view->second).type == GGML_BF16;
+        const auto & owner = shared ? view->second : name;
+        const size_t offset = shared ? t.offset - f.file().tensors.at(owner).offset : 0;
+        auto & r = resident_[owner]; if (!r) r = std::make_unique<Resident>();
         if (r->mem.empty()) {
-            PersistentAlloc keep; const auto raw = f.tensor(name); auto buffer = std::make_unique<Device<char>>(raw.size);
+            PersistentAlloc keep; const auto raw = f.tensor(owner); auto buffer = std::make_unique<Device<char>>(raw.size);
             ck(cudaMemcpy(buffer->p, raw.data, raw.size, cudaMemcpyHostToDevice)); r->mem.push_back(std::move(buffer));
         }
-        return reinterpret_cast<const __nv_bfloat16 *>(r->mem[0]->p);
+        return reinterpret_cast<const __nv_bfloat16 *>(r->mem[0]->p + offset);
     }
     bool is_bf16(const std::string & name) const { return file(name).file().tensors.at(name).type == GGML_BF16; }
     // a decode projection of `name` (up to 64 tokens) runs project()'s BF16 GEMV kernels on the calling stream: a fused
@@ -1097,6 +1112,7 @@ public:
             return false;
         const auto & ta = file(na).file().tensors.at(na);
         const auto & tb = file(nb).file().tensors.at(nb);
+        if (ta.type == GGML_BF16 || tb.type == GGML_BF16) return false;
         const auto * fa0 = weight_format(ta.type); const auto * fb0 = weight_format(tb.type);
         if (!fa0 || !fb0 || fa0->basis() != Basis::Plain || fb0->basis() != Basis::Plain) return false;
         if (ta.ne != std::vector<uint64_t>{uint64_t(cols), uint64_t(rows_a)} ||
@@ -1235,16 +1251,12 @@ public:
         if (t.type != GGML_TQ3_4S) {
             if (resident && t.type == GGML_BF16 && !exact_f32() && !bf16_act()) {
                 // BF16 weights stay BF16; activations round to BF16 (llama.cpp's BF16 matmul does the same), F32 accumulate.
-                auto & r = resident_[name]; if (!r) r = std::make_unique<Resident>();
-                if (r->mem.empty()) {
-                    PersistentAlloc keep; auto buffer = std::make_unique<Device<char>>(raw.size);
-                    ck(cudaMemcpy(buffer->p, raw.data, raw.size, cudaMemcpyHostToDevice)); r->mem.push_back(std::move(buffer));
-                }
+                const auto * w = bf16_device(name);
                 if (cols % 8 == 0 && tokens <= 64) {  // decode, verify blocks and short prefill chunks: one weight read per 4 tokens
                     if (bf16_img_ && bf16_src_ == input && bf16_count_ == size_t(cols) * tokens &&
-                        tqllm_cuda::fn_gemv_bf16x_tokens(reinterpret_cast<const __nv_bfloat16 *>(r->mem[0]->p), bf16_img_, output, rows, cols, tokens, stream_))
+                        tqllm_cuda::fn_gemv_bf16x_tokens(w, bf16_img_, output, rows, cols, tokens, stream_))
                         return;  // the input's BF16 image (same bits)
-                    tqllm_cuda::fn_gemv_bf16_tokens(reinterpret_cast<const __nv_bfloat16 *>(r->mem[0]->p), input, output, rows, cols, tokens, stream_);
+                    tqllm_cuda::fn_gemv_bf16_tokens(w, input, output, rows, cols, tokens, stream_);
                     return;
                 }
                 const bool have_img = bf16_img_ && bf16_src_ == input && bf16_count_ == size_t(cols) * tokens;
@@ -1254,8 +1266,8 @@ public:
                     if (have_img) tqllm_cuda::bf16_to_h(bf16_img_, xh.p, int(xh.count), nullptr);
                     else if (!shared) tqllm_cuda::vis_f32_to_h(input, xh.p, int64_t(xh.count), nullptr);
                     std::unique_ptr<Device<__half>> wh;
-                    const __half * whp = dense_half(name, r->mem[0]->p, size_t(rows) * cols, tokens,
-                                                    [&](__half * d) { tqllm_cuda::bf16_to_h(reinterpret_cast<const __nv_bfloat16 *>(r->mem[0]->p), d, rows * cols, nullptr); }, wh);
+                    const __half * whp = dense_half(name, w, size_t(rows) * cols, tokens,
+                                                    [&](__half * d) { tqllm_cuda::bf16_to_h(w, d, rows * cols, nullptr); }, wh);
                     gemm_hh(whp, shared ? half_ : xh.p, output, CUDA_R_32F, rows, tokens, cols, rows, "Volta BF16->FP16 stage projection failed: " + name);
                     return;
                 }
@@ -1265,7 +1277,7 @@ public:
                 cublasHandle_t handle = blas_;
                 if (!handle) { require(cublasCreate(&handle) == CUBLAS_STATUS_SUCCESS, "cannot create BF16 projection handle"); blas_ = handle; }
                 const float alpha = 1.f, beta = 0.f;
-                require(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &alpha, r->mem[0]->p, CUDA_R_16BF, cols,
+                require(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &alpha, w, CUDA_R_16BF, cols,
                                      xbp, CUDA_R_16BF, cols, &beta, output, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
                         == CUBLAS_STATUS_SUCCESS, "BF16 stage projection failed: " + name);
                 return;
