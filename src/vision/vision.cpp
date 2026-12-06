@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -44,6 +45,8 @@ void cb(cublasStatus_t s) {
     if (s != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("vision: cuBLAS error " + std::to_string(int(s)));
 }
 
+struct DeviceOutOfMemory : std::runtime_error { using std::runtime_error::runtime_error; };
+
 struct Dev {
     void * p = nullptr;
     size_t n = 0;
@@ -53,9 +56,9 @@ struct Dev {
         if (error == cudaErrorMemoryAllocation) {
             size_t free = 0, total = 0;
             const auto info = cudaMemGetInfo(&free, &total);
-            throw std::runtime_error(std::string("vision: ") + cudaGetErrorString(error) + " allocating " +
-                                     std::to_string(bytes) + " bytes" +
-                                     (info == cudaSuccess ? " (" + std::to_string(free) + " bytes free)" : ""));
+            throw DeviceOutOfMemory(std::string("vision: ") + cudaGetErrorString(error) + " allocating " +
+                                    std::to_string(bytes) + " bytes" +
+                                    (info == cudaSuccess ? " (" + std::to_string(free) + " bytes free)" : ""));
         }
         ck(error);
     }
@@ -283,33 +286,48 @@ public:
         const size_t half_bytes = size_t(N) * std::max(n_ff, 4 * D) * sizeof(__half);
         const size_t scores_bytes = size_t(QB) * N * sizeof(float);
         const size_t out_bytes = size_t(nx) * ny * proj * sizeof(float);
+        const size_t workspace_bytes = cols_bytes + pos_bytes + 6 * embed_bytes + ff_bytes + half_bytes + scores_bytes + out_bytes;
+        struct Workspace { Dev cols, pos, x, t, qkv, a, f, h, scores, out; };
+        auto allocate = [&] {
+            return Workspace{Dev(cols_bytes), Dev(pos_bytes), Dev(embed_bytes), Dev(embed_bytes), Dev(3 * embed_bytes),
+                             Dev(embed_bytes), Dev(ff_bytes), Dev(half_bytes), Dev(scores_bytes), Dev(out_bytes)};
+        };
         d_out = Dev();
-        if (make_room)
-            make_room(cols_bytes + pos_bytes + 6 * embed_bytes + ff_bytes + half_bytes + scores_bytes + out_bytes);
-        Dev d_cols(cols_bytes), d_pos(pos_bytes), d_x(embed_bytes), d_t(embed_bytes);
-        Dev d_qkv(3 * embed_bytes), d_a(embed_bytes), d_f(ff_bytes), d_h(half_bytes), d_s(scores_bytes), out(out_bytes);
-        ck(cudaMemcpyAsync(d_cols.p, cols.data(), cols.size() * 4, cudaMemcpyHostToDevice, st));
-        ck(cudaMemcpyAsync(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice, st));
-        ck(cudaMemcpyAsync(d_t.p, pos_e.data(), pos_e.size() * 4, cudaMemcpyHostToDevice, st));
-        auto * X = d_x.as<float>();
+        if (make_room) make_room(workspace_bytes);
+        auto ws = [&] {
+            try { return allocate(); }
+            catch (const DeviceOutOfMemory & error) {
+                if (!make_room) throw;
+                // The failed allocation has unwound; give the allocator more room than its free-byte estimate.
+                constexpr size_t retry_headroom_mib = 512;
+                std::fprintf(stderr, "tqllm: %s; retrying with %zu MiB more headroom\n", error.what(), retry_headroom_mib);
+                (void) cudaGetLastError();
+                make_room(workspace_bytes + (retry_headroom_mib << 20));
+                return allocate();
+            }
+        }();
+        ck(cudaMemcpyAsync(ws.cols.p, cols.data(), cols_bytes, cudaMemcpyHostToDevice, st));
+        ck(cudaMemcpyAsync(ws.pos.p, pos.data(), pos_bytes, cudaMemcpyHostToDevice, st));
+        ck(cudaMemcpyAsync(ws.t.p, pos_e.data(), embed_bytes, cudaMemcpyHostToDevice, st));
+        auto * X = ws.x.as<float>();
         {  // X = cols W^T + bias + position embedding (FP32 GEMM)
             const float one = 1.f, zero = 0.f;
-            cb(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, kk, &one, patch_w.as<float>(), kk, d_cols.as<float>(), kk,
+            cb(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, kk, &one, patch_w.as<float>(), kk, ws.cols.as<float>(), kk,
                            &zero, X, D));
             tqllm_cuda::vis_bias(X, patch_b.as<float>(), N, D, false, st);
-            tqllm_cuda::vis_add(X, d_t.as<float>(), int64_t(N) * D, st);
+            tqllm_cuda::vis_add(X, ws.t.as<float>(), int64_t(N) * D, st);
         }
-        auto * T = d_t.as<float>();
-        auto * QKV = d_qkv.as<float>();
-        auto * A = d_a.as<float>();
-        auto * F = d_f.as<float>();
-        auto * H = d_h.as<__half>();
-        auto * S = d_s.as<float>();
+        auto * T = ws.t.as<float>();
+        auto * QKV = ws.qkv.as<float>();
+        auto * A = ws.a.as<float>();
+        auto * F = ws.f.as<float>();
+        auto * H = ws.h.as<__half>();
+        auto * S = ws.scores.as<float>();
         const float scale = 1.f / std::sqrt(float(hd));
         for (const auto & B : blk) {
             tqllm_cuda::vis_layer_norm(X, B.ln1w.as<float>(), B.ln1b.as<float>(), T, N, D, eps, st);
             linear(B.qkv, T, QKV, H, N, false);
-            tqllm_cuda::vis_rope(QKV, d_pos.as<int>(), N, n_head, hd, 3 * D, 10000.f, st);
+            tqllm_cuda::vis_rope(QKV, ws.pos.as<int>(), N, n_head, hd, 3 * D, 10000.f, st);
             attention(QKV, A, S, N, hd, scale);
             linear(B.o, A, T, H, N, false);
             tqllm_cuda::vis_add(X, T, int64_t(N) * D, st);
@@ -321,8 +339,8 @@ public:
         tqllm_cuda::vis_layer_norm(X, post_w.as<float>(), post_b.as<float>(), T, N, D, eps, st);
         // merger: 4 consecutive tokens -> [N / 4][4D] -> mm.0 + GELU -> mm.2
         linear(mm0, T, F, H, N / 4, true);
-        linear(mm2, F, out.as<float>(), H, N / 4, false);
-        d_out = std::move(out);
+        linear(mm2, F, ws.out.as<float>(), H, N / 4, false);
+        d_out = std::move(ws.out);
         return d_out.as<float>();
     }
 

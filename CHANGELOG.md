@@ -7,7 +7,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 
 ### Fixed
 - Flash-Next / Qwen4: make room for the image encoder before prefill when a long cached conversation fills device
-  memory. Only the serving rank borrows VRAM from its expert banks, with no change to image resolution.
+  memory. Only the serving rank borrows VRAM from its expert banks. If CUDA still cannot allocate the image workspace,
+  release its partial buffers and retry once with more headroom, keeping the image resolution.
 
 ## 2.1.2 (2026-12-06)
 

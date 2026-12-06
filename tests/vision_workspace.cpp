@@ -8,10 +8,15 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace {
+constexpr size_t expected_workspace = 64 * (48 + 8 + 6 * 128 + 256 + 256 + 4096) + 16 * 16 * 4;
+std::unordered_set<void *> live_allocations;
+bool inject_failure = false, injected = false;
+
 template<class T>
 void put(std::string & out, T value) {
     out.append(reinterpret_cast<const char *>(&value), sizeof(value));
@@ -82,7 +87,30 @@ void check(cudaError_t error) {
 }
 }
 
-int main() try {
+#ifdef TQLLM_WRAP_VISION_ALLOCATIONS
+extern "C" cudaError_t __real_cudaMalloc(void **, size_t);
+extern "C" cudaError_t __real_cudaFree(void *);
+
+extern "C" cudaError_t __wrap_cudaMalloc(void ** p, size_t bytes) {
+    constexpr size_t score_bytes = 64 * 1024 * sizeof(float);
+    if (inject_failure && !injected && bytes == score_bytes) {
+        injected = true;
+        return cudaErrorMemoryAllocation;
+    }
+    const auto status = __real_cudaMalloc(p, bytes);
+    if (inject_failure && status == cudaSuccess) live_allocations.insert(*p);
+    return status;
+}
+
+extern "C" cudaError_t __wrap_cudaFree(void * p) {
+    live_allocations.erase(p);
+    return __real_cudaFree(p);
+}
+#endif
+
+int main(int argc, char ** argv) try {
+    const bool retry = argc == 2 && std::string(argv[1]) == "retry";
+    if (!retry && argc != 1) throw std::runtime_error("expected no arguments or retry");
     const auto path = std::filesystem::temp_directory_path() / ("tqllm-vision-" + std::to_string(tqllm::os::process_id()) + ".gguf");
     struct RemoveFixture {
         const std::filesystem::path & path;
@@ -92,11 +120,17 @@ int main() try {
     const auto encoder = tqllm::VisionEncoder::load(path.string(), nullptr);
     tqllm::VisionImage image{16, 16, std::vector<float>(3 * 16 * 16, 1.f)};
     int nx = 0, ny = 0;
-    size_t requested = 0;
-    const auto * output = encoder->encode(image, nx, ny, [&](size_t bytes) { requested += bytes; });
-    const size_t expected_workspace = 64 * (48 + 8 + 6 * 128 + 256 + 256 + 4096) + 16 * 16 * 4;
-    if (requested != expected_workspace || nx != 4 || ny != 4)
-        throw std::runtime_error("incorrect workspace budget or image dimensions");
+    int requests = 0;
+    const auto * output = encoder->encode(image, nx, ny, [&](size_t bytes) {
+        if (++requests == 1) {
+            if (bytes != expected_workspace) throw std::runtime_error("incorrect workspace budget");
+            inject_failure = retry;
+        } else if (requests != 2 || !injected || !live_allocations.empty() || bytes <= expected_workspace) {
+            throw std::runtime_error("retry did not release its partial allocations and request extra memory");
+        }
+    });
+    if (requests != (retry ? 2 : 1) || injected != retry || nx != 4 || ny != 4)
+        throw std::runtime_error("incorrect retry count or image dimensions");
     std::vector<float> rows(size_t(nx) * ny * encoder->embd());
     check(cudaMemcpy(rows.data(), output, rows.size() * sizeof(float), cudaMemcpyDeviceToHost));
     if (!std::all_of(rows.begin(), rows.end(), [](float v) { return v == 2.f; }))
