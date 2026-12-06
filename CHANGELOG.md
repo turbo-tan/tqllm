@@ -3,6 +3,16 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Fixed
+- Qwen4-35B-A3B with a quantized QSA K/V format (`qsa-q8` / `qsa-q8q4`, which the loader also picks by itself for long
+  contexts since #157): the MTP block keeps BF16 K/V (its layer-major prefill writes them so, the state park moves them
+  so), but its decode attention read them in the trunk's quantized format, so after the first long prompt every MTP
+  draft was rejected, also on later short requests (RTX 3090, 200K context, 32K-token prompt: 3 of 596 drafts kept,
+  108.8 tok/s; now 331 of 600, 207.1 tok/s; same text). The MTP block's attention now reads BF16, and a kept sequence
+  grows its MTP rows at the BF16 stride.
+
 ## 2.1.2 (2026-12-06)
 
 2.1.0 and 2.1.1 were tagged but not published; 2.1.2 is the first 2.1 release. On top of 2.1.1:
