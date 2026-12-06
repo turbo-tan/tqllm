@@ -45,7 +45,7 @@ public:
         auto job = std::make_shared<Job>();
         job->req = req;
         job->start = std::chrono::steady_clock::now();
-        job->prompt = prepare(tokenizer_, req, context_, job->result, job->count, &job->images, model_.vocab_size());
+        prepare_job(*job);
         if (!job->result.error.empty()) return job->result;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -136,7 +136,7 @@ public:
         job->req = req;
         job->start = std::chrono::steady_clock::now();
         job->stream = true;
-        job->prompt = prepare(tokenizer_, req, context_, job->result, job->count, &job->images, model_.vocab_size());
+        prepare_job(*job);
         if (!job->result.error.empty()) return job->result;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -179,6 +179,14 @@ private:
         uint64_t version = 0;
         RepeatGuard repeat;
     };
+
+    void prepare_job(Job & job) {
+        auto prepare_prompt = [&](tqllm::Model & model) {
+            job.prompt = prepare(tokenizer_, job.req, context_, job.result, job.count, &job.images, model.vocab_size(), &model);
+        };
+        if (job.req.images.empty()) prepare_prompt(model_);
+        else on_engine(prepare_prompt);
+    }
 
     // after a step: the slot's ids go to the stream and through the repeat guard (tripped -> the request ends)
     bool step_done(Job & job, int slot) {

@@ -214,6 +214,7 @@ public:
         sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
         sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear();
     }
+    void make_room_for_vision(size_t bytes) override;
     void set_prompt_images(const std::vector<PromptImage> & images) override;
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
         const auto lk = ep_lock();

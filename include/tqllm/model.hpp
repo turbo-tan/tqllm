@@ -70,6 +70,8 @@ public:
     bool incremental() const;  // spec_begin / spec_advance / spec_finish available (chunked prefill), with or without a drafter
     bool available() const noexcept;  // false if the engine has lost its layer-split transport
     void select_slot(int slot);
+    // Engine thread only, before allocating the local vision workspace (no follower call).
+    void make_room_for_vision(size_t bytes);
     // Image embeddings for the next spec_begin on the active slot: prompt tokens [at, at + nx * ny) are placeholders;
     // emb: device FP32 [nx * ny][hidden_size()], complete when called (vision models, mmproj encoders).
     struct PromptImage {

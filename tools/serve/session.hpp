@@ -959,9 +959,10 @@ inline bool base64_decode(const std::string & in, size_t from, std::vector<uint8
 }
 
 // Each <|image_pad|> of the prompt becomes the image's nx * ny placeholders; embeddings land in `images`.
-inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> & prompt, PreparedImages & images) {
+inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> & prompt, PreparedImages & images,
+                                 tqllm::Model * model) {
 #if !TQLLM_WITH_CUDA
-    (void) req; (void) prompt; (void) images;
+    (void) req; (void) prompt; (void) images; (void) model;
     return "image input needs a CUDA build of tqserve";
 #else
     auto * v = vision();
@@ -986,7 +987,8 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
             int w = 0, h = 0, nx = 0, ny = 0;
             if (!base64_decode(url, comma + 1, bytes) || !tqllm::decode_image(bytes.data(), bytes.size(), rgb, w, h))
                 return "cannot decode image";
-            const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny);
+            const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny,
+                                            [model](size_t bytes) { if (model) model->make_room_for_vision(bytes); });
             const size_t n = size_t(nx) * size_t(ny) * size_t(v->enc->embd());
             float * d = nullptr;
             if (cudaMalloc(&d, n * sizeof(float)) != cudaSuccess) return "out of device memory for image embeddings";
@@ -1016,7 +1018,8 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
 
 // Tokenizes the prompt and sets the generation budget; result.error is set when the request cannot run.
 inline std::vector<uint32_t> prepare(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, uint32_t context,
-                                     DecodeResult & result, uint32_t & count, PreparedImages * images = nullptr, uint32_t vocab = 0) {
+                                     DecodeResult & result, uint32_t & count, PreparedImages * images = nullptr, uint32_t vocab = 0,
+                                     tqllm::Model * model = nullptr) {
     auto prompt = req.prompt_ids.empty() ? tokenizer.encode(req.prompt_text) : req.prompt_ids;
     for (uint32_t id : req.prompt_ids)
         if (vocab && id >= vocab) { result.error = "prompt token id " + std::to_string(id) + " is outside the vocabulary"; return prompt; }
@@ -1027,7 +1030,7 @@ inline std::vector<uint32_t> prepare(const tqllm::Tokenizer & tokenizer, const C
         if (bod != ~0u && (prompt.empty() || prompt.front() != bod)) prompt.insert(prompt.begin(), bod);
     }
     if (!req.images.empty()) {
-        result.error = images ? expand_images(req, prompt, *images) : "this path does not take images";
+        result.error = images ? expand_images(req, prompt, *images, model) : "this path does not take images";
         if (!result.error.empty()) return prompt;
     }
     result.prompt_tokens = static_cast<uint32_t>(prompt.size());
@@ -1141,7 +1144,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     uint32_t count = 0;
     const bool incremental = model.has_drafter() || model.incremental();
     PreparedImages images;
-    const auto prompt = prepare(tokenizer, req, context, result, count, incremental ? &images : nullptr, model.vocab_size());
+    const auto prompt = prepare(tokenizer, req, context, result, count, incremental ? &images : nullptr, model.vocab_size(), &model);
     if (!result.error.empty()) return result;
     if (req.observation) req.observation->prefill(result.prompt_tokens);
     // verify path (quantized qwen35 GGUF): chunked prefill, then DFlash2 drafts or one verified token per step.
@@ -1673,7 +1676,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     DecodeResult result;
     uint32_t count = 0;
     PreparedImages images;
-    const auto prompt = prepare(tokenizer, req, context, result, count, &images, model.vocab_size());
+    const auto prompt = prepare(tokenizer, req, context, result, count, &images, model.vocab_size(), &model);
     if (!result.error.empty()) return result;
     if (req.observation) req.observation->prefill(result.prompt_tokens);
     model.set_sampling(req.temperature, req.top_p, req.top_k, req.seed, req.presence_penalty);

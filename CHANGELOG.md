@@ -3,6 +3,12 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Fixed
+- Flash-Next / Qwen4: make room for the image encoder before prefill when a long cached conversation fills device
+  memory. Only the serving rank borrows VRAM from its expert banks, with no change to image resolution.
+
 ## 2.1.2 (2026-12-06)
 
 2.1.0 and 2.1.1 were tagged but not published; 2.1.2 is the first 2.1 release. On top of 2.1.1:

@@ -68,6 +68,7 @@ bool Model::adaptive_depth() const { return impl_->e->adaptive_depth(); }
 std::string Model::fit_note() const { return impl_->e->note; }
 std::string Model::kernels() const { return impl_->e->kernels(); }
 void Model::select_slot(int slot) { impl_->e->select_slot(slot); }
+void Model::make_room_for_vision(size_t bytes) { impl_->e->make_room_for_vision(bytes); }
 void Model::set_prompt_images(const std::vector<PromptImage> & images) { impl_->e->set_prompt_images(images); }
 void Model::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft) {
     impl_->e->spec_begin(prompt, count, draft);

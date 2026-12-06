@@ -57,6 +57,32 @@ void FlashNextEngine::refill_borrowed() {
     led.reset();
 }
 
+void FlashNextEngine::make_room_for_vision(size_t bytes) {
+    constexpr size_t mib = size_t(1) << 20;
+    const size_t target = bytes + 64 * mib;  // Space for allocation rounding and the vision kernels' own scratch.
+    if (tqllm::device_free_bytes() >= target) return;
+
+    int device = 0;
+    cudaMemPool_t pool;
+    ck(cudaDeviceSynchronize());
+    ck(cudaGetDevice(&device));
+    ck(cudaDeviceGetDefaultMemPool(&pool, device));
+    ck(cudaMemPoolTrimTo(pool, 0));
+    const size_t before = tqllm::device_free_bytes();
+    if (before >= target) return;
+
+    const int topk = f_.cp->config.topk;
+    const int floor = std::max(int(slots_.size()) * topk, tqllm::flashnext::verify_slot_min(f_.drafts, topk));
+    ++f_.cp->rt.bank_epoch;  // The rebuild can change device pointers even if it later throws.
+    const int shrunk = f_.cache->shrink_to_free(target - before, floor);
+    ck(cudaMemPoolTrimTo(pool, 0));
+    const size_t after = tqllm::device_free_bytes();
+    if (shrunk) std::fprintf(stderr, "tqllm: vision: %d expert banks gave slots back; %zu MiB free for a %zu MiB workspace\n",
+                             shrunk, after / mib, (bytes + mib - 1) / mib);
+    require(after >= bytes, "vision: out of memory: need " + std::to_string((bytes + mib - 1) / mib) +
+            " MiB for image encoding, " + std::to_string(after / mib) + " MiB free after shrinking expert banks");
+}
+
 void FlashNextEngine::arena_resize(size_t bytes) {
     if (f_.arena.base) {
         if (f_.arena.size == bytes) return;

@@ -93,6 +93,7 @@ struct Engine {
     // a request in slot s failed (no spec_finish will follow): the slot stops counting as running; engines with
     // per-slot state drop it, since a failed step may have left it half written
     virtual void spec_abort(int s) { (void) s; }
+    virtual void make_room_for_vision(size_t) {}
     // Image embeddings for the next spec_begin on the active slot: prompt tokens [at, at + nx * ny) are the image's
     // placeholders; emb: device FP32 [nx * ny][hidden], row-major over the nx x ny grid, complete when called.
     using PromptImage = Model::PromptImage;
