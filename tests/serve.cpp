@@ -231,6 +231,8 @@ void test_default_max_tokens() {
     check(set.ok && set.max_tokens == 100, "max_tokens from the request");
     const auto big = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":100000})", 8192, "", true);
     check(big.ok && big.max_tokens == 8192, "max_tokens capped at the server default");
+    check(big.asked_max_tokens == 100000, "a capped request keeps what it asked for, so tqserve can say so (#164)");
+    check(set.asked_max_tokens == 0 && none.asked_max_tokens == 0, "no cap note when the request fits");
 }
 
 void test_tool_stream_limit() {

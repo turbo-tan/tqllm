@@ -18,7 +18,7 @@ Docker variables: `MODEL_FILE`, `TOKENIZER_FILE`, `DRAFT_MODEL_FILE`, `DRAFT_VOC
 | `--tokenizer FILE` | the GGUF itself | only for safetensors or a deliberate override |
 | `--host IPv4`, `--port N` | 127.0.0.1, 8086 | where the API listens |
 | `--context N` | 2048 | context per server, split evenly across `--np` slots; the memory fit may lower it |
-| `--max-tokens N` | 16384 | default output cap per request (also the cap for requests that ask for more; thinking counts against it) |
+| `--max-tokens N` | 32768 | default output cap per request (also the cap for requests that ask for more, logged when it lowers one; thinking counts against it) |
 | `--np N` | 1 | requests served at once (batched verify); `GET`/`POST /admin/slots` reads or changes the live limit |
 | `--peer URL` | none | repeatable, needs `--np` > 1: other tqserve boxes serving the same model; each chat request goes to the box expected to answer first (free slots, cached prompt prefix, measured rates; `POST /admin/route`), so N boxes serve as one endpoint |
 | `--state-listen HOST:PORT` | off | needs `--np` > 1 and `--prompt-cache on`: an internal listener on the box-to-box link address (never the API port) that lends this box's kept conversation states to its peers (`POST /v1/state/fetch`, `/v1/state/ack`); with it the `--peer` router balances follow-up turns by load and the box that takes one fetches the conversation's state instead of prefilling it again, when the transfer prices below the prefill (logged with the numbers) |
