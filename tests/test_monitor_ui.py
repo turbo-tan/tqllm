@@ -6,6 +6,7 @@ No application API is mocked. No model or GPU job is started.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -72,6 +73,13 @@ class InferenceFixture(BaseHTTPRequestHandler):
         pass
 
 
+def write_mode(path: Path, value: str) -> None:
+    # Atomic swap prevents test-monitor's polling loop from observing a truncated empty file.
+    tmp = path.with_name(f'.{path.name}.tmp')
+    tmp.write_text(value)
+    os.replace(tmp, path)
+
+
 def main():
     from playwright.sync_api import sync_playwright, expect
     parser = argparse.ArgumentParser()
@@ -83,7 +91,7 @@ def main():
     with tempfile.TemporaryDirectory() as temporary, sync_playwright() as pw:
         mode = Path(temporary) / 'mode'
         for browser_name in ('chromium', 'firefox', 'webkit'):
-            mode.write_text('queued')
+            write_mode(mode, 'queued')
             upstream = ThreadingHTTPServer(('127.0.0.1', 0), InferenceFixture)
             upstream.cancelled = threading.Event()
             upstream.requests = []
@@ -118,10 +126,10 @@ def main():
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'cluster mobile overflow'
                 expect(page.get_by_role('heading', name='Local model placement')).to_be_visible()
                 page.screenshot(path=str(args.output / f'cluster-{browser_name}-mobile.png'), full_page=True)
-                mode.write_text('cluster-shift')
+                write_mode(mode, 'cluster-shift')
                 expect(page.locator('#clusterRoutes li').first).to_contain_text('Route 4')
                 expect(page.locator('#clusterNodes article').nth(1)).to_contain_text('unreachable')
-                mode.write_text('queued')
+                write_mode(mode, 'queued')
                 cluster.click()
                 expect(cluster).to_have_attribute('aria-pressed', 'false')
                 page.set_viewport_size({'width': 1440, 'height': 1080})
@@ -283,7 +291,7 @@ def main():
                 expect(page.locator('#panel-test-count')).to_contain_text('Replaced')
                 page.evaluate('removePanel()')
 
-                mode.write_text('prefill')
+                write_mode(mode, 'prefill')
                 expect(page.locator('#phase')).to_have_text('Prefilling prompt')
                 expect(page.locator('#requests .progress')).to_have_count(1)
                 expect(page.locator('#prefillStatus')).to_be_visible()
@@ -297,7 +305,7 @@ def main():
                 expect(page.locator('#speed')).to_have_text('--')
                 expect(page.locator('#context')).to_contain_text('8,192')
                 page.screenshot(path=str(args.output / f'monitor-{browser_name}-prefill.png'), full_page=True)
-                mode.write_text('decode')
+                write_mode(mode, 'decode')
                 expect(page.locator('#phase')).to_have_text('Generating output')
                 page.wait_for_function("() => document.querySelector('#speed').textContent!=='--'")
                 expect(page.locator('#lensPrefill')).to_contain_text('tok/s')
@@ -321,13 +329,13 @@ def main():
                 page.set_viewport_size({'width': 390, 'height': 844})
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'mobile overflow'
                 page.screenshot(path=str(args.output / f'monitor-{browser_name}-mobile.png'), full_page=True)
-                mode.write_text('idle')
+                write_mode(mode, 'idle')
                 expect(page.locator('#phase')).to_have_text('Ready for your next request')
                 expect(page.locator('#lensPrefill')).to_contain_text('tok/s')
                 expect(page.locator('#lensRate')).to_contain_text('tok/s')
-                mode.write_text('failed')
+                write_mode(mode, 'failed')
                 expect(page.locator('#requests tr').first).to_contain_text('failed')
-                mode.write_text('idle')
+                write_mode(mode, 'idle')
                 expect(page.locator('#phase')).to_have_text('Ready for your next request')
                 expect(page.locator('#speed')).to_have_text('--')
                 page.evaluate("() => { monitorPanels.register({id:'test-count',title:'Stale panel',render:({element})=>{element.textContent='Ready'}}); }")
@@ -345,7 +353,7 @@ def main():
                 results.append({'browser': browser_name, 'passed': True, 'api_mocked': False, 'fixture': True, 'page_errors': errors})
                 # A server without --api-key must not demand a made-up key in chat.
                 upstream.key = ''
-                mode.write_text('empty')
+                write_mode(mode, 'empty')
                 no_key = subprocess.Popen([str(args.binary.resolve()), '--fixture', str(mode), '', str(upstream.server_port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 try:
                     free_port = int(no_key.stdout.readline().strip())
