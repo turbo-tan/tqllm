@@ -1202,4 +1202,13 @@ inline std::vector<int> image_rope_positions(int P, const std::vector<tqllm::Ima
 // exist (sm_80+). Volta's expert kernels read plain rows: with tiled banks a V100 computed every routed expert of a prompt
 // from shuffled bytes (Qwen4-35B-A3B UD-IQ4_XS garbage, 2.0.0 - 2.1.0). Trellis files (TQ_XS) have no tiled form, so they ran.
 inline bool tile_expert_banks(bool mma_m16n8) { return mma_m16n8; }
+// Map CLI / TQFN_KV names (including llama.cpp / --list-kv aliases) onto Flash-Next's QSA-capable KV formats.
+inline std::string resolve_fn_kv_name(const char * raw) {
+    if (!raw || !*raw) return "bf16";
+    const std::string s(raw);
+    if (s == "q8" || s == "q8/q8" || s == "q8_0" || s == "q8_0/q8_0") return "qsa-q8";
+    if (s == "q8/q4" || s == "q8_0/q4_0") return "qsa-q8q4";
+    if (s == "f16" || s == "bf16") return "bf16";
+    return s;
+}
 }  // namespace tqllm::flashnext

@@ -246,9 +246,11 @@ inline std::unique_ptr<tqllm_cuda::QsaGather> & host_gather(int layer) {
 }
 inline void make_host_gather(const Checkpoint & checkpoint, int layer) {
     auto & gather = host_gather(layer); if (gather) return;
-    const size_t row = size_t(checkpoint.attention_kvheads) * checkpoint.attention_dim * sizeof(__nv_bfloat16);
+    const auto & kvf = kv_fmt(&checkpoint);
+    const size_t k_row = kvf.key_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
+    const size_t v_row = kvf.value_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
     PersistentAlloc keep;
-    gather = std::make_unique<tqllm_cuda::QsaGather>(std::max(checkpoint.rt.kv_capacity, checkpoint.rt.kv_capacity_full), row, 16384, 8 * (2048 + 4 - 1),
+    gather = std::make_unique<tqllm_cuda::QsaGather>(std::max(checkpoint.rt.kv_capacity, checkpoint.rt.kv_capacity_full), k_row, v_row, 16384, 8 * (2048 + 4 - 1),
                                                      layer < checkpoint.config.layers);  // the MTP layer's (index layers) keeps its own
 }
 // pre: q (with gate), k, v of this sequence's rows projected for a whole batch; raw_out: write the attention output
@@ -312,29 +314,57 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     const int pos = carry ? carry->len : 0;
     const size_t row = size_t(kvheads) * dim;
     const int cap = carry ? kv_cap(*carry, checkpoint.rt.kv_capacity) : 0;
+    const auto & kvf = kv_fmt(&checkpoint);
+    const auto k_kind = fn_kv_kind(kvf, true), v_kind = fn_kv_kind(kvf, false);
+    const bool quant_kv = k_kind != tqllm_cuda::QsaKvKind::Bf16 || v_kind != tqllm_cuda::QsaKvKind::Bf16;
+    const size_t k_row_bytes = kvf.key_bytes(1, kvheads, dim), v_row_bytes = kvf.value_bytes(1, kvheads, dim);
+    const int sparse_from_approx = std::max(2048, checkpoint.run.qsa_from);
     if (carry) {
-        if (!carry->k) { PersistentAlloc keep; const size_t most = size_t(std::max(cap, checkpoint.rt.kv_capacity_full)) * row * sizeof(__nv_bfloat16);
-                         carry->k = std::make_unique<KvBuf>(size_t(cap) * row * sizeof(__nv_bfloat16), most); carry->v = std::make_unique<KvBuf>(size_t(cap) * row * sizeof(__nv_bfloat16), most); }
+        if (!carry->k) { PersistentAlloc keep;
+                         const size_t most_k = size_t(std::max(cap, checkpoint.rt.kv_capacity_full)) * k_row_bytes;
+                         const size_t most_v = size_t(std::max(cap, checkpoint.rt.kv_capacity_full)) * v_row_bytes;
+                         const bool allow_vmm = kv_host_enabled(&checkpoint);
+                         carry->k = std::make_unique<KvBuf>(size_t(cap) * k_row_bytes, most_k, allow_vmm);
+                         carry->v = std::make_unique<KvBuf>(size_t(cap) * v_row_bytes, most_v, allow_vmm); }
+        if (quant_kv) {
+            if (!carry->dense_k && pos < sparse_from_approx + 64) {
+                PersistentAlloc keep;
+                const int dcap = std::min(cap, sparse_from_approx + 64);
+                carry->dense_k = std::make_unique<Device<__nv_bfloat16>>(size_t(dcap) * row);
+                carry->dense_v = std::make_unique<Device<__nv_bfloat16>>(size_t(dcap) * row);
+                carry->dense_cap = dcap;
+            } else if (carry->dense_k && pos >= sparse_from_approx + 128 && !d_par && !d_pos) {
+                cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                cudaStreamIsCapturing(cudaStreamPerThread, &cs);
+                if (cs == cudaStreamCaptureStatusNone) { carry->dense_k.reset(); carry->dense_v.reset(); carry->dense_cap = 0; }
+            }
+        }
         require(pos + n <= cap, "decode context exceeds the attention KV capacity (pos " + std::to_string(pos) + " + " + std::to_string(n) + " > " + std::to_string(cap) + ")");
     }
     // decode blocks: q / k norm + RoPE, k and v into the cache rows in one launch (fn_attention_prep, the same bits)
+    __nv_bfloat16 * prep_kc = carry ? (quant_kv ? nullptr : carry->k->p) : nullptr;
+    __nv_bfloat16 * prep_vc = carry ? (quant_kv ? nullptr : carry->v->p) : nullptr;
+    Device<__nv_bfloat16> kb(quant_kv || !(carry && !fixtures && n < 64 && !carry->k->any_host() && !carry->v->any_host()) ? k.count : 1);
+    Device<__nv_bfloat16> vb(quant_kv || !(carry && !fixtures && n < 64 && !carry->k->any_host() && !carry->v->any_host()) ? v.count : 1);
+    if (quant_kv) { prep_kc = kb.p; prep_vc = vb.p; }
     const bool prep = carry && !fixtures && n < 64 && !carry->k->any_host() && !carry->v->any_host() &&
                       (!branch || (branch->join(), true)) &&
                       (d_par
                            ? tqllm_cuda::fn_attention_prep_tree(qg.p, k.p, v.p, checkpoint.dense_device(prefix + "attn_q_norm.weight"),
-                                                                checkpoint.dense_device(prefix + "attn_k_norm.weight"), q.p, carry->k->p,
-                                                                carry->v->p, heads, kvheads, dim, n, d_pos, d_dep, d_pos_max, checkpoint.rotary,
-                                                                checkpoint.theta, float(checkpoint.epsilon), nullptr)
+                                                                checkpoint.dense_device(prefix + "attn_k_norm.weight"), q.p, prep_kc,
+                                                                prep_vc, heads, kvheads, dim, n, d_pos, d_dep, d_pos_max, checkpoint.rotary,
+                                                                checkpoint.theta, float(checkpoint.epsilon), nullptr, quant_kv)
                            : d_pos
                            ? tqllm_cuda::fn_attention_prep_dpos(qg.p, k.p, v.p, checkpoint.dense_device(prefix + "attn_q_norm.weight"),
-                                                                checkpoint.dense_device(prefix + "attn_k_norm.weight"), q.p, carry->k->p,
-                                                                carry->v->p, heads, kvheads, dim, n, d_pos, d_pos_max, checkpoint.rotary,
-                                                                checkpoint.theta, float(checkpoint.epsilon), nullptr)
+                                                                checkpoint.dense_device(prefix + "attn_k_norm.weight"), q.p, prep_kc,
+                                                                prep_vc, heads, kvheads, dim, n, d_pos, d_pos_max, checkpoint.rotary,
+                                                                checkpoint.theta, float(checkpoint.epsilon), nullptr, quant_kv)
                            : tqllm_cuda::fn_attention_prep(qg.p, k.p, v.p, checkpoint.dense_device(prefix + "attn_q_norm.weight"),
-                                                           checkpoint.dense_device(prefix + "attn_k_norm.weight"), q.p, carry->k->p + size_t(pos) * row,
-                                                           carry->v->p + size_t(pos) * row, heads, kvheads, dim, n, pos, checkpoint.rotary, checkpoint.theta,
-                                                           float(checkpoint.epsilon), nullptr));
-    Device<__nv_bfloat16> kb(prep ? 1 : k.count), vb(prep ? 1 : v.count);
+                                                           checkpoint.dense_device(prefix + "attn_k_norm.weight"), q.p,
+                                                           quant_kv ? prep_kc : prep_kc + size_t(pos) * row,
+                                                           quant_kv ? prep_vc : prep_vc + size_t(pos) * row,
+                                                           heads, kvheads, dim, n, pos, checkpoint.rotary, checkpoint.theta,
+                                                           float(checkpoint.epsilon), nullptr, quant_kv));
     if (!prep) {
         tqllm_cuda::fn_norm_rope(qg.p, checkpoint.dense_device(prefix + "attn_q_norm.weight"), q.p, heads, dim, n, pos, checkpoint.rotary, checkpoint.theta,
                                 float(checkpoint.epsilon), true, nullptr);
@@ -347,7 +377,12 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     auto out_d = raw_out ? std::make_unique<Device<float>>(Device<float>::View{}, raw_out, q.count) : std::make_unique<Device<float>>(q.count);
     auto & out = *out_d; struct Out { float * p; } projected{result};
     if (carry) {
-        if (!prep) {
+        if (quant_kv) {
+            __nv_bfloat16 * dk = (carry->dense_k && pos < carry->dense_cap) ? carry->dense_k->p : nullptr;
+            __nv_bfloat16 * dv = (carry->dense_v && pos < carry->dense_cap) ? carry->dense_v->p : nullptr;
+            tqllm_cuda::qsa_quantize_kv(kb.p, vb.p, carry->k->p, carry->v->p, kvheads, dim, n, pos, k_kind, v_kind, nullptr, d_pos,
+                                        dk, dv, carry->dense_cap);
+        } else if (!prep) {
             ck(cudaMemcpyAsync(carry->k->p + size_t(pos) * row, kb.p, kb.count * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, nullptr));
             ck(cudaMemcpyAsync(carry->v->p + size_t(pos) * row, vb.p, vb.count * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, nullptr));
         }
@@ -424,31 +459,37 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                 }
                 // part of this layer's K/V in host memory (TQFN_KV_HOST): the selected rows go to one compact device copy
                 // first (read once, wide loads), then the attention reads that copy with the same rows in the same order
-                if (nb < 32 && carry->k->vmm && carry->k->any_host()) {
+                if (nb < 32 && carry->k->vmm && (carry->k->any_host() || carry->v->any_host())) {
                     static std::vector<uint64_t> epochs;
                     if (size_t(layer) >= epochs.size()) epochs.resize(size_t(layer) + 1, 0);
-                    const size_t row = size_t(kvheads) * dim * sizeof(__nv_bfloat16);
                     make_host_gather(checkpoint, layer); auto & gather = host_gather(layer);
                     const int written_from = epochs[size_t(layer)] == checkpoint.rt.kv_epoch ? pos : 0;  // a new request: the cache starts empty
                     epochs[size_t(layer)] = checkpoint.rt.kv_epoch;
+                    const int host_cells = std::max(carry->k->host_rows(k_row_bytes), carry->v->host_rows(v_row_bytes));
                     gather->run(sel.positions, sel.valid, nb, sel.width, pos + (d_par ? n : (q0 + 1)), carry->k->p, carry->v->p, nullptr,
-                                carry->k->host_rows(row), written_from);
+                                host_cells, written_from);
                     att.keys = gather->keys(); att.values = gather->values(); att.positions = gather->positions();
                     att.first_cells = nb * sel.width + 1;  // renumbered cells all lie below this; the causal cut is already applied
                 }
-                kv_fmt().attend_selected(att);
+                kv_fmt(&checkpoint).attend_selected(att);
             }
         } else if (d_par) {
+            const __nv_bfloat16 * dk = quant_kv ? carry->dense_k->p : carry->k->p;
+            const __nv_bfloat16 * dv = quant_kv ? carry->dense_v->p : carry->v->p;
             Device<float> ws(tqllm_cuda::fn_dense_attention_workspace(heads, dim, n, d_pos_max));
-            tqllm_cuda::fn_dense_attention_tree(q.p, carry->k->p, carry->v->p, out.p, heads, kvheads, dim, n, d_pos, d_par, d_pos_max, nullptr, ws.p);
+            tqllm_cuda::fn_dense_attention_tree(q.p, dk, dv, out.p, heads, kvheads, dim, n, d_pos, d_par, d_pos_max, nullptr, ws.p);
         } else if (d_pos) {
+            const __nv_bfloat16 * dk = quant_kv ? carry->dense_k->p : carry->k->p;
+            const __nv_bfloat16 * dv = quant_kv ? carry->dense_v->p : carry->v->p;
             Device<float> ws(tqllm_cuda::fn_dense_attention_workspace(heads, dim, n, d_pos_max));
-            tqllm_cuda::fn_dense_attention_dpos(q.p, carry->k->p, carry->v->p, out.p, heads, kvheads, dim, n, d_pos, d_pos_max, nullptr, ws.p);
-        } else if (n < 32 || !tqllm_cuda::qsa_attention_dense_tc(q.p, carry->k->p, carry->v->p, out.p, n, pos + 1, heads, kvheads, dim, nullptr)) {
+            tqllm_cuda::fn_dense_attention_dpos(q.p, dk, dv, out.p, heads, kvheads, dim, n, d_pos, d_pos_max, nullptr, ws.p);
+        } else if (n < 32 || !tqllm_cuda::qsa_attention_dense_tc_fmt(q.p, carry->k->p, carry->v->p, out.p, n, pos + 1, heads, kvheads, dim, k_kind, v_kind, nullptr)) {
             // prefill blocks below the indexer budget take the tensor-core kernel the selected path uses above it; decode and
             // verify blocks keep the split-K kernel
+            const __nv_bfloat16 * dk = quant_kv ? carry->dense_k->p : carry->k->p;
+            const __nv_bfloat16 * dv = quant_kv ? carry->dense_v->p : carry->v->p;
             Device<float> ws(tqllm_cuda::fn_dense_attention_workspace(heads, dim, n, pos));
-            tqllm_cuda::fn_dense_attention(q.p, carry->k->p, carry->v->p, out.p, heads, kvheads, dim, n, pos, nullptr, ws.p);
+            tqllm_cuda::fn_dense_attention(q.p, dk, dv, out.p, heads, kvheads, dim, n, pos, nullptr, ws.p);
         }
         carry->len += n;
     } else {
@@ -486,7 +527,9 @@ inline bool attention_multi(const Checkpoint & checkpoint, const float * input_p
     const int heads = checkpoint.attention_heads, kvheads = checkpoint.attention_kvheads, dim = checkpoint.attention_dim;
     const int top_k = 2048, ratio = 4, iheads = 4, idim = 128;  // attention_core's QSA shape
     const bool has_indexer = checkpoint.has_tensor(prefix + "indexer.k_proj.weight");
-    if (segs.size() < 2 || segs.size() > size_t(tqllm_cuda::AttnSeqs::kMax) || dim % 32 || dim > 256) return false;
+    if (segs.size() < 2 || segs.size() > size_t(tqllm_cuda::AttnSeqs::kMax) || dim % 32 || dim > 256 ||
+        fn_kv_kind(kv_fmt(&checkpoint), true) != tqllm_cuda::QsaKvKind::Bf16 ||
+        fn_kv_kind(kv_fmt(&checkpoint), false) != tqllm_cuda::QsaKvKind::Bf16) return false;
     int longest = 0;
     for (const auto & sg : segs) {
         if (!sg.carry || sg.n >= 32 || (has_indexer && sg.carry->len + sg.n > top_k) ||

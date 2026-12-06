@@ -38,18 +38,22 @@ struct DecodeModel {
     // After a long prompt: the trunk's K/V pages wholly below len - keep move to pinned host memory (same addresses);
     // returns the device bytes freed. TQFN_KV_HOST_KEEP: positions kept on the device (32768); TQFN_KV_HOST=0: off.
     size_t kv_to_host() {
-        static const int keep = std::getenv("TQFN_KV_HOST_KEEP") ? std::atoi(std::getenv("TQFN_KV_HOST_KEEP")) : 32768;
+        const size_t keep = tqllm::flashnext::default_kv_host_keep(cp.run.small_card, std::getenv("TQFN_KV_HOST_KEEP"));
         size_t freed = 0;
         for (size_t l = 0; l <= att.size(); ++l) {  // the trunk's attention layers, then the MTP layer (index L, its own gather)
             auto & a = l < att.size() ? att[l] : mtp_att;
             const int world = cp.run.split && !cp.run.small_card ? int(cp.run.ranges.size()) : 1;  // measured on 24 GB cards
-            if (!a.k || !a.k->vmm || !tqllm::flashnext::kv_host_moves(size_t(a.len), size_t(keep), world)) continue;
-            const size_t row = a.k->bytes / size_t(kv_cap(a, cp.rt.kv_capacity));
-            const size_t kept = tqllm::flashnext::kv_host_keep(size_t(keep), world);
-            const size_t cut = std::min(a.k->on_host.size(), tqllm::flashnext::kv_host_front(size_t(a.len), kept, a.k->page_rows(row)));
-            for (size_t i = 0; i < cut; ++i) for (KvBuf * b : {a.k.get(), a.v.get()})
-                if (!b->on_host[i] && b->move(i, true)) freed += b->page;
-            if (a.k->any_host()) make_host_gather(cp, int(l));  // decode reads these rows through it: made before the bank refill
+            if (!a.k || !a.k->vmm || !tqllm::flashnext::kv_host_moves(size_t(a.len), keep, world)) continue;
+            const size_t cap = size_t(kv_cap(a, cp.rt.kv_capacity));
+            const size_t k_row = a.k->bytes / cap, v_row = a.v->bytes / cap;
+            const size_t kept = tqllm::flashnext::kv_host_keep(keep, world);
+            const size_t cut_k = std::min(a.k->on_host.size(), tqllm::flashnext::kv_host_front(size_t(a.len), kept, a.k->page_rows(k_row)));
+            const size_t cut_v = std::min(a.v->on_host.size(), tqllm::flashnext::kv_host_front(size_t(a.len), kept, a.v->page_rows(v_row)));
+            for (size_t i = 0; i < cut_k; ++i)
+                if (!a.k->on_host[i] && a.k->move(i, true)) freed += a.k->page;
+            for (size_t i = 0; i < cut_v; ++i)
+                if (!a.v->on_host[i] && a.v->move(i, true)) freed += a.v->page;
+            if (a.k->any_host() || a.v->any_host()) make_host_gather(cp, int(l));  // decode reads these rows through it: made before the bank refill
         }
         return freed;
     }

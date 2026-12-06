@@ -183,6 +183,7 @@ struct FnConfig {
     uint32_t im_start = ~0u;    // the chat template's message-start token: with the prompt cache, chat prompts prefill in turn chunks
     std::string ablate;         // --ablate FILE: directional ablation directions and weights (TQAB, fn_ablate.hpp); empty: off
     std::string draft_model, draft_vocab;  // --model-draft / --draft-vocab CLI overrides when opening a GGUF directly
+    std::string kv;             // --kv FORMAT: attention KV format (empty: TQFN_KV env / auto)
     bool unified_memory = false;  // the GPU shares system memory (GB10): set at load
     // --split experts: the link to the other rank (rank 0 serves, rank 1 computes its experts of rank 0's decode forwards)
     std::shared_ptr<tqllm::TpComm> ep;
@@ -207,6 +208,8 @@ struct FnRuntime {
     // it for long contexts (dense attention over every position, see TQFN_SERVE_ENGINE)
     int kv_capacity = 2048;
     int kv_capacity_full = 0;  // the slot context's K/V capacity (kv_capacity follows each request)
+    const tqllm::KvFormat * kv_fmt = nullptr;  // null: TQFN_KV env / bf16
+    int kv_host_mode = -1;     // -1: auto/env, 0: off, 1: on
     bool cpu_owned = false;    // the CPU expert pool computes the owned experts (decode_rules.hpp cpu_owned); set by the decode pool
     bool profile_decode_req = false;  // TQLLM_DEBUG=profile_decode: the profiled request is in its decode
     double qsa_ms = 0;         // prefill profile (kPrefillLog)

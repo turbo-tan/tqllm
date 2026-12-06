@@ -1,5 +1,6 @@
 #include "kv_format.hpp"
 #include "kv_qsa.cuh"
+#include "kv_records.hpp"
 #include "qwen2_kernels.cuh"
 #include "qwen35_kernels.cuh"
 
@@ -63,7 +64,41 @@ struct KvBf16 final : KvFormat {
 };
 
 }  // namespace
+class KvQsaQuant final : public KvFormat {
+    std::string name_, summary_;
+    tqllm_cuda::QsaKvKind k_kind_, v_kind_;
+public:
+    KvQsaQuant(std::string n, std::string s, tqllm_cuda::QsaKvKind kk, tqllm_cuda::QsaKvKind vk)
+        : name_(std::move(n)), summary_(std::move(s)), k_kind_(kk), v_kind_(vk) {}
+    const char * name() const override { return name_.c_str(); }
+    KvProvenance provenance() const override { return {summary_.c_str(), "TQLLM", "tqllm", "Apache-2.0", "own"}; }
+    size_t key_bytes(int64_t context, int kvheads, int head_dim) const override {
+        const size_t blk = size_t(std::max(1, head_dim)) / 32;
+        return size_t(context) * size_t(kvheads) * blk * (k_kind_ == tqllm_cuda::QsaKvKind::Q8 ? 34 : 18);
+    }
+    size_t value_bytes(int64_t context, int kvheads, int head_dim) const override {
+        const size_t blk = size_t(std::max(1, head_dim)) / 32;
+        return size_t(context) * size_t(kvheads) * blk * (v_kind_ == tqllm_cuda::QsaKvKind::Q8 ? 34 : 18);
+    }
+    void write_and_attend(const KvStep &) const override {
+        throw std::runtime_error("KV format " + name_ + " is for QSA selected attention only");
+    }
+    bool selected_ok() const override { return true; }
+    void attend_selected(const KvSelected & a) const override {
+        tqllm_cuda::QsaDeviceSelection sel{a.positions, a.valid, a.width};
+        tqllm_cuda::qsa_attention_selected_fmt(a.query, a.keys, a.values, sel, a.scores, a.inv, a.output,
+                                               a.tokens, a.first_cells, a.heads, a.kvheads, a.head_dim,
+                                               k_kind_, v_kind_, a.stream);
+    }
+};
+
 void register_kv_dense() {
     register_kv_format("bf16", std::make_unique<KvBf16>());
+    register_kv_format("qsa-q8", std::make_unique<KvQsaQuant>(
+        "qsa-q8", "Unrotated per-32 Q8 (272 B/head) for QSA selected attention",
+        tqllm_cuda::QsaKvKind::Q8, tqllm_cuda::QsaKvKind::Q8));
+    register_kv_format("qsa-q8q4", std::make_unique<KvQsaQuant>(
+        "qsa-q8q4", "Unrotated per-32 Q8 K (272 B) + Q4 V (144 B) for QSA selected attention",
+        tqllm_cuda::QsaKvKind::Q8, tqllm_cuda::QsaKvKind::Q4));
 }
 }  // namespace tqllm::formats

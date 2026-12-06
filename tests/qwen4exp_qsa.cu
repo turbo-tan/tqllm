@@ -1,6 +1,8 @@
 #include <cstring>
 #include "qwen4exp.hpp"
 #include "qwen4exp_kernels.cuh"
+#include "formats/kv/kv_format.hpp"
+#include "formats/kv/kv_qsa.cuh"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -371,8 +373,72 @@ static void check_raw_ring() {
     std::printf("PASS raw_key_ring (%d blocks, ring %d of %d cells)\n", blocks, ring.ring(), cells);
 }
 
+static void check_kv_formats() {
+    const auto * f_bf16 = tqllm::kv_format("bf16");
+    const auto * f_q8 = tqllm::kv_format("qsa-q8");
+    const auto * f_q8q4 = tqllm::kv_format("qsa-q8q4");
+    const auto * f_split_q8 = tqllm::kv_format("q8/q8");
+    const auto * f_tq3 = tqllm::kv_format("tq3");
+    if (!f_bf16->selected_ok() || !f_q8->selected_ok() || !f_q8q4->selected_ok())
+        throw std::runtime_error("QSA KV format should report selected_ok() == true");
+    if (f_split_q8->selected_ok() || f_tq3->selected_ok())
+        throw std::runtime_error("Non-QSA KV format unexpectedly reports selected_ok() == true");
+    bool rejected = false;
+    try {
+        tqllm::KvSelected bad{};
+        f_split_q8->attend_selected(bad);
+    } catch (const std::runtime_error & e) {
+        rejected = std::string(e.what()).find("has no selected-position attention") != std::string::npos;
+    }
+    if (!rejected) throw std::runtime_error("Unsupported KV format did not reject attend_selected cleanly");
+
+    constexpr int cells = 64, width = 16, heads = 4, kv_heads = 2, dim = 256;
+    std::vector<__nv_bfloat16> keys(size_t(cells) * kv_heads * dim), values(keys.size());
+    std::vector<float> query(size_t(heads) * dim);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        keys[i] = __float2bfloat16(std::sin(float(i * 3 + 1) / 19.f));
+        values[i] = __float2bfloat16(std::cos(float(i * 5 + 2) / 23.f));
+    }
+    for (size_t i = 0; i < query.size(); ++i) query[i] = std::sin(float(i * 7 + 3) / 29.f);
+    std::vector<int32_t> positions(width);
+    std::vector<uint8_t> valid(width, 1);
+    for (int i = 0; i < width; ++i) positions[i] = (i * 3) % cells;
+
+    Device<__nv_bfloat16> d_k(keys.size()), d_v(values.size());
+    Device<float> d_q(query.size()), out_ref(query.size()), out_fmt(query.size());
+    Device<int32_t> d_pos(width); Device<uint8_t> d_val(width);
+    d_k.put(keys); d_v.put(values); d_q.put(query); d_pos.put(positions); d_val.put(valid);
+    f_bf16->attend_selected({d_k.p, d_v.p, d_q.p, out_ref.p, d_pos.p, d_val.p, width, 1, cells, heads, kv_heads, dim});
+    const auto ref = out_ref.get(query.size());
+
+    for (auto [fmt, kk, vk, tol] : {
+             std::tuple{f_q8, tqllm_cuda::QsaKvKind::Q8, tqllm_cuda::QsaKvKind::Q8, 0.03f},
+             std::tuple{f_q8q4, tqllm_cuda::QsaKvKind::Q8, tqllm_cuda::QsaKvKind::Q4, 0.16f},
+         }) {
+        const size_t kb = fmt->key_bytes(cells, kv_heads, dim), vb = fmt->value_bytes(cells, kv_heads, dim);
+        const size_t kr = fmt->key_bytes(1, kv_heads, dim), vr = fmt->value_bytes(1, kv_heads, dim);
+        Device<uint8_t> qk(kb), qv(vb);
+        tqllm_cuda::qsa_quantize_kv(d_k.p, d_v.p, qk.p, qv.p, kv_heads, dim, cells, 0, kk, vk, nullptr);
+        tqllm_cuda::QsaGather gather(cells, kr, vr, 16, width, false);
+        gather.run(d_pos.p, d_val.p, 1, width, cells, qk.p, qv.p, nullptr, cells / 2, 0);
+        fmt->attend_selected({gather.keys(), gather.values(), d_q.p, out_fmt.p, gather.positions(), d_val.p, width, 1,
+                              width + 1, heads, kv_heads, dim});
+        const auto got = out_fmt.get(query.size());
+        double diff2 = 0., ref2 = 0.;
+        for (size_t i = 0; i < got.size(); ++i) {
+            diff2 += double(got[i] - ref[i]) * (got[i] - ref[i]);
+            ref2 += double(ref[i]) * ref[i];
+        }
+        const double rel = std::sqrt(diff2 / std::max(ref2, 1e-12));
+        if (!std::isfinite(rel) || rel > tol)
+            throw std::runtime_error(std::string("QSA quantized KV format ") + fmt->name() + " rel_rms " + std::to_string(rel));
+        std::printf("PASS kv_format %s (k_row=%zu v_row=%zu rel_rms=%.4f)\n", fmt->name(), kr, vr, rel);
+    }
+}
+
 int main() {
     try {
+        check_kv_formats();
         check_raw_cache(3, 4, 128);
         check_raw_cache(9, 4, 128);
         check_raw_cache(2051, 4, 128);

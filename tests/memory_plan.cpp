@@ -108,6 +108,17 @@ int main() {
         check(p.drafts == 5 && p.adaptive, "exact small card: the plan's 5-draft adaptive block");
         check(p.verify_min == verify_slot_min(5, fn.topk), "exact small card: the verify floor follows 5 drafts");
     }
+    // Quantized QSA KV formats (qsa-q8 = 544 B/head-pair -> 1088 B/pos for kvheads=2, qsa-q8q4 = 832 B/pos) + ring indexer
+    {
+        MemShape q4_bf; q4_bf.attention_layers = 10; q4_bf.kv_heads = 2; q4_bf.head_dim = 256; q4_bf.index_dim = 128; q4_bf.experts = 256; q4_bf.topk = 8;
+        MemShape q4_q8 = q4_bf; q4_q8.kv_pos_bytes = 1088;
+        MemShape q4_q84 = q4_bf; q4_q84.kv_pos_bytes = 832;
+        MemRun r80; r80.context = 81920; r80.kv_host = false;
+        MemRun r256; r256.context = 262144; r256.kv_host = false;
+        check(sequence_kv_bytes(q4_q8, 81920) < sequence_kv_bytes(q4_bf, 81920), "qsa-q8 80K state smaller than bf16");
+        check(context_keep(q4_q84, r256).state < size_t(2600) * kMiB, "qsa-q8q4 256K state fits under 2.6 GiB (got " + std::to_string(context_keep(q4_q84, r256).state / kMiB) + " MiB)");
+        check(context_keep(q4_q8, r80).state < size_t(1100) * kMiB, "qsa-q8 80K state fits under 1.1 GiB (got " + std::to_string(context_keep(q4_q8, r80).state / kMiB) + " MiB)");
+    }
 
     // small-card default kv_host_keep (16384): 64K context with kv_host offloads positions past 32K, freeing device
     // state for extra expert slots unless the user explicitly overrides kv_host_keep

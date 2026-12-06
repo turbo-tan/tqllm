@@ -115,7 +115,7 @@ __global__ void fn_gdn_tree_main_k(const float * qkv, const float * qk, const fl
 __global__ void fn_attention_prep_tree_k(const float * qg, const float * k, const float * v, const float * qw, const float * kw,
                                          float * q, __nv_bfloat16 * kc, __nv_bfloat16 * vc, const float2 * tab,
                                          int heads, int kvheads, int dim, int n, int rotary, float eps,
-                                         const int * d_pos, const int * d_dep) {
+                                         const int * d_pos, const int * d_dep, bool cache_linear = false) {
     const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31, qrows = heads * n;
     if (row >= qrows + kvheads * n) return;
     const bool is_q = row < qrows;
@@ -128,9 +128,10 @@ __global__ void fn_attention_prep_tree_k(const float * qg, const float * k, cons
     const float inv = rsqrtf(ss / dim + eps);
     const int half = rotary / 2;
     const int pos = *d_pos, depth = d_dep[token];
+    const int cpos = cache_linear ? 0 : pos;
     const float2 * tab_p = tab + int64_t(pos + depth) * half;
-    __nv_bfloat16 * kc_p = kc + int64_t(pos) * kvheads * dim;
-    __nv_bfloat16 * vc_p = vc + int64_t(pos) * kvheads * dim;
+    __nv_bfloat16 * kc_p = kc + int64_t(cpos) * kvheads * dim;
+    __nv_bfloat16 * vc_p = vc + int64_t(cpos) * kvheads * dim;
     for (int d = lane; d < dim; d += 32) {
         float val = __fmul_rn(__fmul_rn(src[d], inv), weight[d]);
         if (d < rotary) {
@@ -314,7 +315,8 @@ void fn_gdn_tree(const float * qkv, const float * alpha, const float * beta, con
 
 bool fn_attention_prep_tree(const float * qg, const float * k, const float * v, const float * q_weight, const float * k_weight,
                             float * q, __nv_bfloat16 * k_cache_base, __nv_bfloat16 * v_cache_base, int heads, int kvheads, int dim,
-                            int n, const int * d_pos, const int * d_dep, int max_pos, int rot, float theta, float eps, cudaStream_t s) {
+                            int n, const int * d_pos, const int * d_dep, int max_pos, int rot, float theta, float eps, cudaStream_t s,
+                            bool cache_linear) {
     if (heads <= 0 || kvheads <= 0 || dim <= 0 || n <= 0 || n > kTreeMaxN || !d_pos || !d_dep || max_pos < 0 ||
         rot < 2 || rot > dim || rot % 2 || !std::isfinite(theta) || theta <= 0.f || !std::isfinite(eps) || eps <= 0.f ||
         !qg || !k || !v || !q_weight || !k_weight || !q || !k_cache_base || !v_cache_base)
@@ -323,7 +325,7 @@ bool fn_attention_prep_tree(const float * qg, const float * k, const float * v, 
     if (!tab) return false;
     const int rows = (heads + kvheads) * n;
     fn_attention_prep_tree_k<<<(rows + 7) / 8, 256, 0, s>>>(qg, k, v, q_weight, k_weight, q, k_cache_base, v_cache_base,
-                                                            tab, heads, kvheads, dim, n, rot, eps, d_pos, d_dep);
+                                                            tab, heads, kvheads, dim, n, rot, eps, d_pos, d_dep, cache_linear);
     return true;
 }
 

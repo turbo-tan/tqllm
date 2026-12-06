@@ -903,6 +903,14 @@ int main() {
         // 2.1.0 review: plain decode (no --mtp, so no MTP head) with several users had become serial
         check(batched_spec_step(4, 0, false, false), "plain decode without an MTP head: four sequences still share one pass");
     }
+    {   check(resolve_fn_kv_name(nullptr) == "bf16" && resolve_fn_kv_name("") == "bf16" &&
+              resolve_fn_kv_name("f16") == "bf16" && resolve_fn_kv_name("bf16") == "bf16" &&
+              resolve_fn_kv_name("q8") == "qsa-q8" && resolve_fn_kv_name("q8/q8") == "qsa-q8" &&
+              resolve_fn_kv_name("q8_0") == "qsa-q8" && resolve_fn_kv_name("qsa-q8") == "qsa-q8" &&
+              resolve_fn_kv_name("q8/q4") == "qsa-q8q4" && resolve_fn_kv_name("q8_0/q4_0") == "qsa-q8q4" &&
+              resolve_fn_kv_name("tq3") == "tq3",
+              "resolve_fn_kv_name maps Q8/Q4 aliases cleanly and preserves unknown/explicit names");
+    }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

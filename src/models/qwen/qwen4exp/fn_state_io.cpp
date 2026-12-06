@@ -81,7 +81,10 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s) {
     if (!s.model_ || s.snap_ <= 0 || s.seq_.size() <= size_t(s.snap_)) return nullptr;
     if (!image_snapshot_matches(s.imgs_, s.imgs_, uint32_t(s.snap_))) return nullptr;
     const auto & cp = *f_.cp; DecodeModel & m = *s.model_; const int p = s.snap_, L = cp.config.layers;
-    const size_t row = size_t(cp.attention_kvheads) * cp.attention_dim * sizeof(__nv_bfloat16);
+    const auto & kvf = kv_fmt(&cp);
+    const size_t row_bf16 = size_t(cp.attention_kvheads) * cp.attention_dim * sizeof(__nv_bfloat16);
+    const size_t row_k = kvf.key_bytes(1, cp.attention_kvheads, cp.attention_dim);
+    const size_t row_v = kvf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
     ck(cudaDeviceSynchronize());  // once per export: the QSA host mirrors' queued copies have landed
     // the parts' sizes, then one pinned block for all of them
     struct Src { StatePart::Kind kind; int layer; size_t bytes; std::function<void(char *, cudaStream_t)> fill; };
@@ -91,8 +94,11 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s) {
         src.push_back({k, l, n, [ptr, n](char * h, cudaStream_t st) { if (n) ck(cudaMemcpyAsync(h, ptr, n, cudaMemcpyDeviceToHost, st)); }});
     };
     auto kv = [&](int l, const AttentionState & a) {
-        for (const KvBuf * b : {a.k.get(), a.v.get()}) {
-            const size_t n = b ? size_t(p) * row : 0; const void * ptr = b ? b->p : nullptr;
+        const KvBuf * bs[2] = {a.k.get(), a.v.get()};
+        const size_t rbs[2] = {l < L ? row_k : row_bf16, l < L ? row_v : row_bf16};
+        for (int side = 0; side < 2; ++side) {
+            const KvBuf * b = bs[side];
+            const size_t n = b ? size_t(p) * rbs[side] : 0; const void * ptr = b ? b->p : nullptr;
             require(!b || a.len >= p, "conversation state export: attention rows end before the kept position");
             src.push_back({StatePart::Kind::KvRows, l, n, [ptr, n](char * h, cudaStream_t st) { if (n) ck(cudaMemcpyAsync(h, ptr, n, cudaMemcpyDeviceToHost, st)); }});
         }
@@ -155,7 +161,10 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
     auto & cp = *f_.cp; const auto & c = cp.config; const int L = c.layers;
     if (b.parts.size() != size_t(6 * L + 4)) return "conversation state import: parts: got " + std::to_string(b.parts.size()) + ", want " + std::to_string(6 * L + 4);
     for (const auto & part : b.parts) if (part.memory != StatePart::Memory::Host) return "conversation state import: a device part (host parts only)";
-    const size_t row = size_t(cp.attention_kvheads) * cp.attention_dim * sizeof(__nv_bfloat16);
+    const auto & kvf_in = kv_fmt(&cp);
+    const size_t row_bf16 = size_t(cp.attention_kvheads) * cp.attention_dim * sizeof(__nv_bfloat16);
+    const size_t row_k_in = kvf_in.key_bytes(1, cp.attention_kvheads, cp.attention_dim);
+    const size_t row_v_in = kvf_in.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
     const size_t gdn_state = size_t(cp.value_heads) * cp.state_dim * cp.state_dim * sizeof(float);
     const size_t gdn_conv = size_t(cp.conv_kernel - 1) * (2 * cp.key_heads + cp.value_heads) * cp.state_dim * sizeof(float);
     const size_t ple = size_t((c.ple_kernel - 1) * c.ple.ngram) * size_t(c.hidden * c.hc) * sizeof(float);
@@ -170,7 +179,9 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
             if (b.parts[base + 2].bytes && b.parts[base + 2].bytes != ple) return bad("PLE rows", l, b.parts[base + 2].bytes, ple);
         }
         const size_t k = l < L ? base + 3 : base;
-        for (size_t j = k; j < k + 2; ++j) if (b.parts[j].bytes && b.parts[j].bytes != size_t(p) * row) return bad("K/V rows", l, b.parts[j].bytes, size_t(p) * row);
+        const size_t rk = l < L ? row_k_in : row_bf16, rv = l < L ? row_v_in : row_bf16;
+        if (b.parts[k].bytes && b.parts[k].bytes != size_t(p) * rk) return bad("K/V rows", l, b.parts[k].bytes, size_t(p) * rk);
+        if (b.parts[k + 1].bytes && b.parts[k + 1].bytes != size_t(p) * rv) return bad("K/V rows", l, b.parts[k + 1].bytes, size_t(p) * rv);
         if (const auto & q = b.parts[k + 2]; q.bytes) {
             const auto * hd = static_cast<const int32_t *>(q.data.get());
             if (q.bytes < 12 || hd[0] != p || hd[1] != p / kQsaRatio || hd[2] < 0 || hd[2] > hd[1] || q.bytes != qsa_bytes(p, hd[2]))
@@ -206,12 +217,16 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
         ck(cudaMemcpyAsync(dst->p, part.data.get(), part.bytes, cudaMemcpyHostToDevice, st));
         if (live) *live = std::make_unique<Device<float>>(part.bytes / sizeof(float));  // the sequence's own buffer: restore_snapshot copies into it
     };
-    auto att = [&](AttentionState & a, size_t k) {
+    const bool allow_vmm = kv_host_enabled(&cp);
+    auto att = [&](AttentionState & a, size_t k, bool is_mtp) {
+        const size_t rk = is_mtp ? row_bf16 : row_k_in, rv = is_mtp ? row_bf16 : row_v_in;
         const int capn = kv_cap(a, cp.rt.kv_capacity);
         if (capn < p) throw std::runtime_error("conversation state import: the attention capacity is below the kept position");
         if (b.parts[k].bytes) {
-            const size_t most = size_t(std::max(capn, cp.rt.kv_capacity_full)) * row;
-            a.k = std::make_unique<KvBuf>(size_t(capn) * row, most); a.v = std::make_unique<KvBuf>(size_t(capn) * row, most);
+            const size_t most_k = size_t(std::max(capn, cp.rt.kv_capacity_full)) * rk;
+            const size_t most_v = size_t(std::max(capn, cp.rt.kv_capacity_full)) * rv;
+            a.k = std::make_unique<KvBuf>(size_t(capn) * rk, most_k, allow_vmm);
+            a.v = std::make_unique<KvBuf>(size_t(capn) * rv, most_v, allow_vmm);
             ck(cudaMemcpyAsync(a.k->p, b.parts[k].data.get(), b.parts[k].bytes, cudaMemcpyHostToDevice, st));
             ck(cudaMemcpyAsync(a.v->p, b.parts[k + 1].data.get(), b.parts[k + 1].bytes, cudaMemcpyHostToDevice, st));
             a.len = p;
@@ -231,9 +246,9 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
         put(s.snap_state_[size_t(l)], &m.rec[size_t(l)].state, b.parts[base]);
         put(s.snap_conv_[size_t(l)], &m.rec[size_t(l)].history, b.parts[base + 1]);
         put(s.snap_ple_[size_t(l)], &m.ple_past[size_t(l)], b.parts[base + 2]);
-        att(m.att[size_t(l)], base + 3);
+        att(m.att[size_t(l)], base + 3, false);
     }
-    att(m.mtp_att, size_t(6) * size_t(L));
+    att(m.mtp_att, size_t(6) * size_t(L), true);
     const auto * ht = static_cast<const int32_t *>(b.parts.back().data.get());
     m.history.assign(std::vector<int32_t>(ht, ht + p));
     m.position = p;
