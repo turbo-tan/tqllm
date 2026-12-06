@@ -939,24 +939,22 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         ops.free_bytes = free_now;
         S().ledger_ = std::make_unique<tqllm::BankLedger>(std::move(ops));
         std::vector<int> bankless; for (int l = 0; l < c.layers; ++l) if (!f_.cache->bank_ready(l) && f_.cache->has_layout(l)) bankless.push_back(l);
-        auto ev = tqllm::borrow_banks(*S().ledger_, plan, borrow_all ? tqllm::BorrowMode::All : f_.cp->run.tune.borrow, f_.cp->run.tune.borrow_count, bankless); S().plan_catchup_bytes_ = plan.catchup_peak;
-        f_.cp->rt.trim_below = S().ledger_->borrowed_bytes() + (f_.mtp_cache ? f_.mtp_cache->peak_device_bytes() : 0) + (size_t(512) << 20);
-        auto adopt = [&](int layer) {
-            if (S().ledger_->borrowed(layer)) return;
-            S().ledger_->adopt(layer);
-            ev.push_back(layer);
-        };
-        for (const auto & [l, k] : kv_lent_) adopt(l);
-        for (int layer : vision_lent_) if (!f_.cache->bank_ready(layer)) adopt(layer);
+        auto & ledger = *S().ledger_;
+        tqllm::borrow_banks(ledger, plan, borrow_all ? tqllm::BorrowMode::All : f_.cp->run.tune.borrow, f_.cp->run.tune.borrow_count, bankless);
+        S().plan_catchup_bytes_ = plan.catchup_peak;
+        f_.cp->rt.trim_below = ledger.borrowed_bytes() + (f_.mtp_cache ? f_.mtp_cache->peak_device_bytes() : 0) + (size_t(512) << 20);
+        for (const auto & [l, k] : kv_lent_) ledger.adopt(l);
+        for (int layer : vision_lent_) if (!f_.cache->bank_ready(layer)) ledger.adopt(layer);
         kv_lent_.clear();
         vision_lent_.clear();
+        const auto & borrowed = ledger.borrowed_layers();
         S().model_->pf_borrowed.assign(size_t(c.layers), 0);
-        if (!ev.empty()) ++f_.cp->rt.bank_epoch;
-        for (int l : ev) S().model_->pf_borrowed[size_t(l)] = 1;
-        if (!ev.empty() || tqllm::debug_on("mem"))
+        if (!borrowed.empty()) ++f_.cp->rt.bank_epoch;
+        for (int l : borrowed) S().model_->pf_borrowed[size_t(l)] = 1;
+        if (!borrowed.empty() || tqllm::debug_on("mem"))
             std::fprintf(stderr, "tqllm: prefill of %d tokens in %d chunks of %d%s: needs %.0f MB (chunk %.0f, catch-up %.0f), released %zu expert banks (%.0f MB), %.0f MB free, %.1f GB of experts to stream\n",
-                         T, plan.chunks, chunk, heads_parked ? " (heads parked)" : "", plan.need / 1048576.0, plan.trunk_peak / 1048576.0, plan.catchup_peak / 1048576.0, ev.size(),
-                         S().ledger_->borrowed_bytes() / 1048576.0, free_now() / 1048576.0, plan.host_copies / 1e9);
+                         T, plan.chunks, chunk, heads_parked ? " (heads parked)" : "", plan.need / 1048576.0, plan.trunk_peak / 1048576.0, plan.catchup_peak / 1048576.0, borrowed.size(),
+                         ledger.borrowed_bytes() / 1048576.0, free_now() / 1048576.0, plan.host_copies / 1e9);
     };
     const bool host_res = T > chunk && (need_mtp || !no_borrow);
     using pclk = std::chrono::steady_clock; double trunk_ms = 0, mtp_ms = 0; pclk::time_point p0;
