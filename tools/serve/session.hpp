@@ -175,6 +175,7 @@ struct ChatRequest {
     std::vector<uint32_t> prompt_ids;  // /v1/completions "prompt" given as token ids (OpenAI): used as they are
     std::vector<std::string> stop;
     uint32_t max_tokens = 64;
+    uint32_t asked_max_tokens = 0;  // the request's own max_tokens when the server cap (--max-tokens) lowered it (#164)
     bool chat = true;
     bool tools = false;  // tool schemas were rendered: parse <tool_call> blocks in the output
     bool thinking = false;  // prompt opens a <think> block: split the output into reasoning_content / content
@@ -373,6 +374,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
             return req;
         }
         if (!max_tokens || req.max_tokens == 0) req.max_tokens = default_max_tokens;  // omitted (Codex never sends it): server default
+        if (req.max_tokens > default_max_tokens) req.asked_max_tokens = req.max_tokens;  // logged by tqserve, not silent (#164)
         req.max_tokens = std::min(req.max_tokens, default_max_tokens);
 
         if (const auto * stop = root.get("stop")) {
