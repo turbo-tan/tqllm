@@ -19,7 +19,6 @@
 #include "expert_read_pool.hpp"
 #include "expert_fetch_queue.hpp"
 #include "fn_host_tier.hpp"
-#include <set>
 
 namespace tqllm::flashnext {
 using ColdFetchQueue=ExpertFetchQueue<std::array<ExpertPayload,3>>;
@@ -63,6 +62,7 @@ class FlashNextEngine final : public tqllm::Engine {
     struct SlotState {
         std::unique_ptr<DecodeModel> model_; std::unique_ptr<Device<float>> prompt_res_;
         std::unique_ptr<tqllm::BankLedger> ledger_;  // this request's borrowed expert banks
+        std::map<int, std::vector<int>> borrowed_experts_;
         tqllm::ExpertCacheStats stats_at_decode_{}, mtp_stats_at_decode_{};  // TQLLM_DEBUG=mem: cache counters when the decode of this request began
         ExpertCacheStats cold_at_decode_{};
         ColdExpertStore::Stats cold_store_at_decode_{};
@@ -144,7 +144,7 @@ class FlashNextEngine final : public tqllm::Engine {
     // 32K: 8 banks rebuilt in 1.3 s, then 12 lent to the prompt anyway)
     bool grow_kept(DecodeModel & m, size_t rows, bool lend = false);
     std::map<int, std::vector<int>> kv_lent_;  // layer -> its resident experts before grow_kept lent its bank
-    std::set<int> vision_lent_;  // Missing vision banks join the next prefill's borrow without adding to its freed bytes.
+    std::map<int, std::vector<int>> vision_lent_;  // Warm experts of whole banks explicitly released for vision.
     void restore_snapshot(SlotState & s, int p);  // back to position p (= snap_): recurrent / PLE state copied back, K/V and history cut
     // TQLLM_DEBUG=pc_verify: after a restore, prefill [0, p) into a fresh sequence (64-token steps) and print how far each
     // restored state buffer is from it (relative rms; a wrong buffer is ~1, rounding ~1e-3)

@@ -1013,6 +1013,14 @@ bool MixedExpertCache::resident(int layer, int expert) const {
     for (int id : it->second->ids) if (id == expert) return true;
     return false;
 }
+std::vector<int> MixedExpertCache::resident_experts(int layer) const {
+    const auto it = state_->banks.find(layer);
+    if (it == state_->banks.end()) return {};
+    std::vector<int> ids;
+    for (int id : it->second->ids) if (id >= 0) ids.push_back(id);
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
 bool MixedExpertCache::full_bank(int layer, std::vector<int> & slot_of) const {
     const auto & s = *state_; auto it = s.banks.find(layer);
     if (it == s.banks.end() || it->second->pending || int(it->second->ids.size()) < s.experts) return false;

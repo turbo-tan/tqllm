@@ -177,6 +177,7 @@ public:
     void reset_usage();                  // forgets the expert frequencies (victim policy), keeps the banks
     void reserve_staging(int min_cap = 0);  // staging for a whole bank (at least min_cap experts), so no prepare grows it mid-request
     bool resident(int layer, int expert) const;  // in the layer's bank now (no side effects)
+    std::vector<int> resident_experts(int layer) const;
     // every expert of the layer sits in its bank with no copy pending: slot_of[expert] = its slot (no side effects)
     bool full_bank(int layer, std::vector<int> & slot_of) const;
     BankLayout bank_layout(int layer) const;                // piece sizes; src0 set when a prepacked source exists

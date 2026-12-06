@@ -1149,7 +1149,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     const auto prompt = prepare(tokenizer, req, context, result, count, incremental ? &images : nullptr, model.vocab_size(), &model);
     if (!result.error.empty()) return result;
     if (req.observation) req.observation->prefill(result.prompt_tokens);
-    slot_started = true;
+    slot_started = images.spans.empty();
     // verify path (quantized qwen35 GGUF): chunked prefill, then DFlash2 drafts or one verified token per step.
     // The forward() loop below prefills token by token (one full weight pass per prompt token).
     if (incremental) {
@@ -1161,6 +1161,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         begin_readouts(model, req);
         { tqllm::PrefillObservation progress(observe_prefill(req.observation));
         if (!images.spans.empty()) model.set_prompt_images(images.spans);
+        slot_started = true;
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth())); }
         read_readouts(model, req, result);
         if (req.observation) req.observation->decoding();
@@ -1683,7 +1684,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     const auto prompt = prepare(tokenizer, req, context, result, count, &images, model.vocab_size(), &model);
     if (!result.error.empty()) return result;
     if (req.observation) req.observation->prefill(result.prompt_tokens);
-    slot_started = true;
+    slot_started = images.spans.empty();
     model.set_sampling(req.temperature, req.top_p, req.top_k, req.seed, req.presence_penalty);
     if (!req.lora.empty()) model.set_lora(req.lora);
     model.set_penalties(req.repeat_penalty, req.frequency_penalty);
@@ -1703,6 +1704,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
         model.set_first_token_hook(send_first);
         tqllm::PrefillObservation progress(observe_prefill(req.observation));
         if (!images.spans.empty()) model.set_prompt_images(images.spans);
+        slot_started = true;
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth())); }
     if (req.observation) req.observation->decoding();
     RepeatGuard guard;

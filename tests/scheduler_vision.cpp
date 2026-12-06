@@ -12,7 +12,18 @@ std::promise<void> text_started;
 std::atomic<bool> vision_entered{false};
 
 struct TextEngine final : tqllm::Engine {
-    void spec_begin(const std::vector<uint32_t> &, uint32_t, int) override { text_started.set_value(); }
+    std::vector<uint32_t> cached;
+    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t, int) override {
+        cached = prompt;
+        text_started.set_value();
+    }
+    void spec_abort(int) override { cached.clear(); }
+    uint32_t prefix_reuse(int, const std::vector<uint32_t> & prompt) const override {
+        return prompt == cached ? uint32_t(cached.size()) : 0;
+    }
+    void set_prompt_images(const std::vector<PromptImage> & images) override {
+        if (!images.empty()) throw std::runtime_error("injected image attachment failure");
+    }
     bool spec_advance() override {
         if (!vision_entered) return true;
         if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("text saw a stale CUDA error");
@@ -30,13 +41,22 @@ struct TextEngine final : tqllm::Engine {
 
 struct FailingImage final : tqllm::VisionEncoder {
     bool during_encode;
-    explicit FailingImage(bool during_encode) : during_encode(during_encode) {}
+    bool attach;
+    float * embedding = nullptr;
+    FailingImage(bool during_encode, bool attach) : during_encode(during_encode), attach(attach) {}
+    ~FailingImage() override { if (embedding) cudaFree(embedding); }
     int embd() const override { return 256; }
     int align() const override { return 1; }
     void set_token_limits(int, int) override {}
     tqllm::VisionImage preprocess(const uint8_t *, int, int) const override { return {}; }
     const float * encode(const tqllm::VisionImage &, int & nx, int & ny, const MakeRoom &) override {
         vision_entered = true;
+        if (attach) {
+            if (cudaMalloc(&embedding, size_t(embd()) * sizeof(float)) != cudaSuccess)
+                throw std::runtime_error("fixture could not allocate an embedding");
+            nx = ny = 1;
+            return embedding;
+        }
         if (during_encode) {
             void * p = nullptr;
             if (cudaMalloc(&p, size_t(1) << 50) == cudaSuccess) {
@@ -52,9 +72,11 @@ struct FailingImage final : tqllm::VisionEncoder {
 }
 
 int main(int argc, char ** argv) try {
-    if (argc != 2) throw std::runtime_error("expected encode, embeddings, direct, or direct-stream");
+    if (argc != 2) throw std::runtime_error("expected a vision failure mode");
     const std::string mode = argv[1];
-    const bool direct = mode == "direct" || mode == "direct-stream";
+    const bool attach = mode == "attach" || mode == "attach-stream";
+    const bool stream = mode == "direct-stream" || mode == "attach-stream";
+    const bool direct = mode == "direct" || stream || attach;
     if (!direct && mode != "encode" && mode != "embeddings") throw std::runtime_error("unknown vision test mode");
     const bool during_encode = mode != "embeddings";
     tqllm::register_engine({"test-scheduler-vision",
@@ -66,7 +88,7 @@ int main(int argc, char ** argv) try {
     tqserve::serve_options().think_open.clear();  // This fixture supplies token IDs, not a loaded vocabulary.
     tqllm::Model model("scheduler-vision.fixture", "", 1024, 2);
     tqserve::Vision vision;
-    vision.enc = std::make_unique<FailingImage>(during_encode);
+    vision.enc = std::make_unique<FailingImage>(during_encode, attach);
     vision.pad_id = 2;
     tqserve::vision() = &vision;
 
@@ -75,15 +97,20 @@ int main(int argc, char ** argv) try {
     image.prompt_ids = {2};
     image.images = {"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"};
     if (direct) {
+        model.spec_begin(text.prompt_ids, 1, 0);
+        if (model.prefix_reuse(0, text.prompt_ids) == 0) throw std::runtime_error("fixture did not cache the prior prefix");
         bool slot_started = false;
         try {
-            if (mode == "direct-stream") {
+            if (stream) {
                 tqserve::decode_stream(tokenizer, model, image, 1024, [](const auto &) { return true; }, slot_started);
             } else {
                 tqserve::decode(tokenizer, model, image, 1024, slot_started);
             }
         } catch (const std::exception & e) {
-            if (slot_started || std::string(e.what()) != "injected vision allocation failure") throw;
+            if (slot_started) model.spec_abort(0);
+            const char * expected = attach ? "injected image attachment failure" : "injected vision allocation failure";
+            if (std::string(e.what()) != expected) throw;
+            if (model.prefix_reuse(0, text.prompt_ids) == 0) throw std::runtime_error("image failure discarded a reusable prefix");
             std::puts("PASS: direct image failure leaves the existing slot untouched");
             return 0;
         }

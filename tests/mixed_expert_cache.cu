@@ -135,6 +135,21 @@ static void run() {
     check(cudaStreamCreateWithFlags(&copies, cudaStreamNonBlocking));
     {
         {
+            MixedExpertCache full_capacity(layers, experts, hidden, ff, experts, budget, source, nullptr);
+            full_capacity.set_prepacked([&](int l, int id) { return blocks[l * experts + id]; }, true);
+            selected = &full_capacity;
+            compare(0, {0, 1, 2, 3, 4, 4});
+            full_capacity.release_bank(0);
+            compare(0, {0, 0});
+            std::vector<int> slot_of;
+            require(full_capacity.slots(0) == experts && !full_capacity.full_bank(0, slot_of),
+                    "a one-expert refill must not qualify as fully resident");
+            compare(0, {1, 4, 0, 0});
+            require(full_capacity.resident(0, 1) && full_capacity.resident(0, 4),
+                    "a packed bank with spare slots can load routed misses without streaming");
+            selected = &cache;
+        }
+        {
             MixedExpertCache current(layers, experts, hidden, ff, slots, budget, source, nullptr);
             current.set_prepacked([&](int l, int id) { return blocks[l * experts + id]; }, true);
             current.set_miss_stream(misses); selected = &current;

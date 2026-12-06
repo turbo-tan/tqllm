@@ -179,8 +179,8 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     auto stage_early = [&](int l) {
         return cache.bank_ready(l) || (size_t(l) < pf_borrowed.size() && pf_borrowed[size_t(l)] && cache.has_layout(l));
     };
-    const bool needs_stage = stage_k > 0 && (!cache.bank_ready(layer) || cache.slots(layer) < E ||
-                                             (size_t(layer) < pf_borrowed.size() && pf_borrowed[size_t(layer)]));
+    const bool bank_can_hold_all = cache.bank_ready(layer) && cache.slots(layer) >= E;
+    const bool needs_stage = stage_k > 0 && !bank_can_hold_all;
     if (needs_stage && (!st.copy || st.K != stage_k)) {  // staging banks sized for the largest expert block of any layer
         size_t need = 0;
         for (int l = 0; l < c.layers; ++l) {
@@ -230,7 +230,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
                     " assignments to an expert outside 0.." + std::to_string(E - 1) + " (first at " + std::to_string(first) + ": " +
                     std::to_string(bad ? ids[first] : 0) + ")"); }
     const bool borrowed = size_t(layer) < pf_borrowed.size() && pf_borrowed[size_t(layer)] && cache.has_layout(layer);
-    if (!cache.bank_ready(layer) && borrowed) {  // every routed expert from staging; refilled right after the prompt
+    if (!cache.bank_ready(layer) && borrowed && stage_k > 0) {  // every routed expert from staging; refilled right after the prompt
         pf_refill[layer] = tqllm::flashnext::bank_experts(cnt, layer, size_t(cache.slots(layer)), cp.rt.cpu_owned);  // most routed first: the refill keeps what its bank holds
         size_t off[6]; const auto lay = cache.bank_layout(layer); stage_offsets(lay, stage_k, off);
         const size_t need = off[5] + align256(size_t(stage_k) * lay.piece[5]);
@@ -248,7 +248,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     }
     const auto lay = cache.bank_layout(layer);
     size_t need = 0;
-    if (st.K > 0) { size_t off[6]; stage_offsets(lay, st.K, off); need = off[5] + align256(size_t(st.K) * lay.piece[5]); }
+    if (needs_stage && st.K > 0) { size_t off[6]; stage_offsets(lay, st.K, off); need = off[5] + align256(size_t(st.K) * lay.piece[5]); }
     require(need <= st.half_bytes, "layer-major prefill: staging bank too small for this layer");
     // the groups already queued stay (copied before the routing was known); the rest of the plan is the routed experts
     // the bank does not hold. Discard any stale plan left by an earlier layer when this layer did not call stage_begin
@@ -257,10 +257,11 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     if (st.plan.empty()) st.issued = 0;
     std::vector<char> planned(size_t(E), 0); for (int e : st.plan) planned[size_t(e)] = 1;
     std::vector<int> hot;
-    // without a prepacked file every routed expert goes through the bank (prepare loads the missing ones)
-    for (int e = 0; e < E; ++e) if (cnt[size_t(e)] && !planned[size_t(e)]) (cache.resident(layer, e) || !lay.streamable() ? hot : st.plan).push_back(e);
-    require(st.plan.empty() || lay.streamable(), "layer-major prefill: experts to stream but no prepacked expert file (--experts)");
-    const int groups = st.K > 0 ? int((st.plan.size() + size_t(st.K) - 1) / size_t(st.K)) : 0;
+    const bool stream_misses = needs_stage && lay.streamable();
+    for (int e = 0; e < E; ++e) if (cnt[size_t(e)] && !planned[size_t(e)])
+        (!stream_misses || cache.resident(layer, e) ? hot : st.plan).push_back(e);
+    require(st.plan.empty() || (stream_misses && st.K == stage_k), "layer-major prefill: experts to stream but no staging workspace");
+    const int groups = st.plan.empty() ? 0 : int((st.plan.size() + size_t(st.K) - 1) / size_t(st.K));
     for (; st.issued < std::min(groups, 2); ++st.issued) stage_upload(st, cache, layer, st.issued);
     // per-slot assignment lists of every pass, uploaded once: [counts W][groups W x cap]
     struct Pass { int W, cap; size_t at; std::vector<int> slot_of; };
@@ -440,7 +441,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     lmark(2);
     // queue the next layer's first groups now: they land while this layer finishes and the next one's dense part runs
     if (pf_hold_next) {}  // step_outer: the next chunk of this layer reads the same staged experts
-    else if (next >= 0 && stage_k > 0 && st.copy && stage_early(next) && (!cache.bank_ready(next) || cache.slots(next) < E || (size_t(next) < pf_borrowed.size() && pf_borrowed[size_t(next)])))
+    else if (next >= 0 && stage_k > 0 && st.copy && stage_early(next) && (!cache.bank_ready(next) || cache.slots(next) < E))
         stage_begin(st, cache, next);
     else { st.layer = -1; st.cache = nullptr; st.plan.clear(); st.issued = 0; }
     // combine and the hyper-connection update per sub-chunk (rows of `wide` replaced)

@@ -39,7 +39,14 @@ void FlashNextEngine::refill_borrowed() {
     auto lap = [&, t = r0](const char * what) mutable { if (phases) { const auto n = pclk::now();
         std::fprintf(stderr, "tqllm: refill %s %.0f ms\n", what, std::chrono::duration<double, std::milli>(n - t).count()); t = n; } };
     int rebuilt = 0;
-    for (int l : refill_rebuilds(led->borrowed_layers(), [this](int l) { return f_.cache->bank_ready(l); })) { f_.cache->release_bank(l); ++rebuilt; }
+    for (int l : refill_rebuilds(led->borrowed_layers(), [this](int l) { return f_.cache->bank_ready(l); })) {
+        if (S().model_) {
+            auto & fallback = S().model_->pf_refill;
+            if (!fallback.count(l)) fallback.emplace(l, f_.cache->resident_experts(l));
+        }
+        f_.cache->release_bank(l);
+        ++rebuilt;
+    }
     lap(rebuilt ? "rebuild releases" : "no rebuilds");
     // small cards: stop while the warm-up's keep (512 MB) is still free; a refill to the last megabyte left the first
     // decode step's bank upload 88 MiB (12 GB, 16K prompt in 2 x 10240): the rest come back as ordinary misses. With slot
@@ -54,6 +61,7 @@ void FlashNextEngine::refill_borrowed() {
     if (all) std::fprintf(stderr, "tqllm: refilled %d of %zu borrowed expert banks in %.0f ms\n", done, all, std::chrono::duration<double, std::milli>(pclk::now() - r0).count());
     if (all) { S().refilled_ = true; ++f_.cp->rt.bank_epoch; }
     if (S().model_) S().model_->pf_refill.clear();
+    S().borrowed_experts_.clear();
     led.reset();
 }
 
@@ -92,14 +100,11 @@ void FlashNextEngine::make_room_for_vision(size_t bytes, size_t extra_headroom) 
         if (f_.cache->has_layer_tiers()) {
             const int topk = f_.cp->config.topk;
             const int floor = std::max(int(slots_.size()) * topk, tqllm::flashnext::verify_slot_min(f_.drafts, topk));
-            const auto before_shrink = f_.cache->banks_lru();
-            vision_lent_.insert(before_shrink.begin(), before_shrink.end());
             changed = f_.cache->shrink_to_free(target - before, floor);
-            for (int layer : before_shrink) if (f_.cache->bank_ready(layer)) vision_lent_.erase(layer);
         } else {
             for (int layer : f_.cache->banks_lru()) {
                 if (tqllm::device_free_bytes() >= target) break;
-                vision_lent_.insert(layer);
+                vision_lent_[layer] = f_.cache->resident_experts(layer);
                 f_.cache->release_bank(layer);
                 ++changed;
             }
@@ -172,8 +177,7 @@ bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend) {
         if (fr < need && lend) {
             for (int l : f_.cache->banks_lru()) {
                 if (tqllm::device_free_bytes() >= need) break;
-                auto & keep = kv_lent_[l];
-                for (int e = 0; e < f_.cache->experts(); ++e) if (f_.cache->resident(l, e)) keep.push_back(e);
+                kv_lent_[l] = f_.cache->resident_experts(l);
                 f_.cache->release_bank(l);
                 cudaMemPool_t pool; ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0));
             }
@@ -417,7 +421,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     auto prepare = [&](const auto & phase) {
         prepare_split_prefill_phase(two_rank_single_slot, agreed_failure, phase);
     };
-    static std::map<int, std::vector<int>> bank_keep;  // lent trunk banks: their resident experts before the prompt
     auto & checkpoint = *f_.cp; const auto & c = checkpoint.config;
     // a chat prompt (turn chunks) resumes only at a kept message start, never from the last reply's own state (live_)
     const bool chat = turns() && turn_prompt(prompt, f_.cp->run.im_start);
@@ -745,15 +748,16 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         // When every expert is already resident in VRAM, prefer a chunk that fits in free memory without borrowing
         // any expert banks (0 GB host streaming, 0 ms bank refill).
         bool all_resident = !turn && !f_.cp->run.split && f_.cp->run.tune.borrow == tqllm::BorrowMode::Auto && !f_.cp->run.tune.chunk_set;
+        std::vector<int> slot_of;
         for (int l = 0; l < c.layers && all_resident; ++l)
-            all_resident = f_.cache->bank_ready(l) && f_.cache->slots(l) >= c.experts;
+            all_resident = f_.cache->full_bank(l, slot_of);
         if (all_resident) {
             int unalloc_attn = 0;
             for (int l = 0; l < c.layers; ++l)
                 if (checkpoint.has_tensor("blk." + std::to_string(l) + ".indexer.k_proj.weight") && !S().model_->att[size_t(l)].k)
                     ++unalloc_attn;
             if (need_mtp && !S().model_->mtp_att.k) ++unalloc_attn;
-            const bool mtp_resident = !need_mtp || !f_.mtp_cache || (f_.mtp_cache->bank_ready(c.layers) && f_.mtp_cache->slots() >= c.experts);
+            const bool mtp_resident = !need_mtp || !f_.mtp_cache || f_.mtp_cache->full_bank(c.layers, slot_of);
             const size_t free_res = free_now();
             const int up256 = std::min(chunk_cap, std::max(min_chunk, ((T + 255) / 256) * 256));
             std::vector<int> cands;
@@ -913,17 +917,22 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         ops.bank_bytes = [this](int l) { return f_.cache->bank_bytes(l); };
         // A lent bank comes back with the experts it held before the prompt (the decode-warmed set): the answer routes
         // like the earlier answers, not like the prompt. A bank that held nothing takes the prompt's most-routed experts.
-        bank_keep.clear();
-        for (auto & [l, k] : kv_lent_) bank_keep[l] = std::move(k);  // grow_kept's lent banks come back with what they held
+        auto & bank_keep = S().borrowed_experts_;
+        bank_keep = kv_lent_;
+        for (const auto & [l, ids] : vision_lent_) if (!f_.cache->bank_ready(l)) bank_keep.try_emplace(l, ids);
         ops.release = [this](int l) {
-            auto & keep = bank_keep[l];
-            for (int e = 0; e < f_.cache->experts(); ++e) if (f_.cache->resident(l, e)) keep.push_back(e);
+            S().borrowed_experts_[l] = f_.cache->resident_experts(l);
             f_.cache->release_bank(l); };
         ops.refill = [this](int l) {
+            const auto & bank_keep = S().borrowed_experts_;
             const auto k = bank_keep.find(l);
             std::vector<int> top;
             if (k != bank_keep.end() && !k->second.empty()) top = k->second;
-            else { auto & m = *S().model_; const auto it = m.pf_refill.find(l); if (it == m.pf_refill.end()) return; top = it->second; }
+            else if (S().model_) {
+                const auto & routed = S().model_->pf_refill;
+                if (const auto it = routed.find(l); it != routed.end()) top = it->second;
+            }
+            if (top.empty()) return false;
             static const bool phases = tqllm::debug_cstr("profile_req") != nullptr;
             const auto t0 = std::chrono::steady_clock::now();
             const int cap = f_.cache->plan_slots(l);
@@ -935,7 +944,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             const auto ld = refill_load(std::min(top.size(), size_t(cap)), cap, f_.cache->experts(), f_.cp->run.split && !f_.cp->run.unified_memory);
             std::vector<int> later(top.begin() + long(ld.now), top.begin() + long(ld.now + ld.later));
             top.resize(ld.now); f_.cache->prepare(l, top);
-            if (!later.empty()) f_.cache->queue_refill(l, later); };
+            if (!later.empty()) f_.cache->queue_refill(l, later);
+            return f_.cache->bank_ready(l); };
         ops.free_bytes = free_now;
         S().ledger_ = std::make_unique<tqllm::BankLedger>(std::move(ops));
         std::vector<int> bankless; for (int l = 0; l < c.layers; ++l) if (!f_.cache->bank_ready(l) && f_.cache->has_layout(l)) bankless.push_back(l);
@@ -944,7 +954,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         S().plan_catchup_bytes_ = plan.catchup_peak;
         f_.cp->rt.trim_below = ledger.borrowed_bytes() + (f_.mtp_cache ? f_.mtp_cache->peak_device_bytes() : 0) + (size_t(512) << 20);
         for (const auto & [l, k] : kv_lent_) ledger.adopt(l);
-        for (int layer : vision_lent_) if (!f_.cache->bank_ready(layer)) ledger.adopt(layer);
         kv_lent_.clear();
         vision_lent_.clear();
         const auto & borrowed = ledger.borrowed_layers();
