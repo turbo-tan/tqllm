@@ -61,6 +61,7 @@ int main(int argc, char ** argv) try {
             return std::make_unique<TextEngine>();
         }});
     tqllm::Tokenizer tokenizer;
+    tqserve::serve_options().think_open.clear();  // This fixture supplies token IDs, not a loaded vocabulary.
     tqllm::Model model("scheduler-vision.fixture", "", 1024, 2);
     tqserve::Vision vision;
     vision.enc = std::make_unique<FailingImage>(during_encode);
