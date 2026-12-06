@@ -974,6 +974,7 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
     struct Enc { int nx, ny; float * d; uint64_t key; };
     std::vector<Enc> enc;
     auto owned = std::make_shared<std::vector<float *>>();
+    owned->reserve(req.images.size());
     images.mem = std::shared_ptr<void>(owned.get(), [owned](void *) {
         for (float * p : *owned) cudaFree(p);
     });
@@ -987,14 +988,15 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
             int w = 0, h = 0, nx = 0, ny = 0;
             if (!base64_decode(url, comma + 1, bytes) || !tqllm::decode_image(bytes.data(), bytes.size(), rgb, w, h))
                 return "cannot decode image";
-            const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny,
-                                            [model](size_t bytes) { if (model) model->make_room_for_vision(bytes); });
+            const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny, [model](size_t bytes, size_t headroom) {
+                if (model) model->make_room_for_vision(bytes, headroom);
+            });
             const size_t n = size_t(nx) * size_t(ny) * size_t(v->enc->embd());
             float * d = nullptr;
             if (cudaMalloc(&d, n * sizeof(float)) != cudaSuccess) return "out of device memory for image embeddings";
             owned->push_back(d);
-            cudaMemcpyAsync(d, e, n * sizeof(float), cudaMemcpyDeviceToDevice, v->stream);
-            if (cudaStreamSynchronize(v->stream) != cudaSuccess) return "vision encoder failed";
+            if (cudaMemcpyAsync(d, e, n * sizeof(float), cudaMemcpyDeviceToDevice, v->stream) != cudaSuccess ||
+                cudaStreamSynchronize(v->stream) != cudaSuccess) return "vision encoder failed";
             const uint64_t key = tqllm::hash_image_rgb(w, h, nx, ny, rgb.data(), rgb.size());
             enc.push_back({nx, ny, d, key});
         }

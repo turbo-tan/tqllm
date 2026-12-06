@@ -16,6 +16,7 @@ namespace {
 constexpr size_t expected_workspace = 64 * (48 + 8 + 6 * 128 + 256 + 256 + 4096) + 16 * 16 * 4;
 std::unordered_set<void *> live_allocations;
 bool inject_failure = false, injected = false;
+size_t allocated_bytes = 0;
 
 template<class T>
 void put(std::string & out, T value) {
@@ -98,7 +99,10 @@ extern "C" cudaError_t __wrap_cudaMalloc(void ** p, size_t bytes) {
         return cudaErrorMemoryAllocation;
     }
     const auto status = __real_cudaMalloc(p, bytes);
-    if (inject_failure && status == cudaSuccess) live_allocations.insert(*p);
+    if (inject_failure && status == cudaSuccess) {
+        live_allocations.insert(*p);
+        allocated_bytes += bytes;
+    }
     return status;
 }
 
@@ -121,16 +125,21 @@ int main(int argc, char ** argv) try {
     tqllm::VisionImage image{16, 16, std::vector<float>(3 * 16 * 16, 1.f)};
     int nx = 0, ny = 0;
     int requests = 0;
-    const auto * output = encoder->encode(image, nx, ny, [&](size_t bytes) {
+    const auto * output = encoder->encode(image, nx, ny, [&](size_t bytes, size_t extra_headroom) {
+        if (bytes != expected_workspace) throw std::runtime_error("incorrect required workspace budget");
         if (++requests == 1) {
-            if (bytes != expected_workspace) throw std::runtime_error("incorrect workspace budget");
+            if (extra_headroom != 0) throw std::runtime_error("unexpected headroom on the first attempt");
             inject_failure = retry;
-        } else if (requests != 2 || !injected || !live_allocations.empty() || bytes <= expected_workspace) {
-            throw std::runtime_error("retry did not release its partial allocations and request extra memory");
+        } else {
+            if (requests != 2 || !injected || !live_allocations.empty() || extra_headroom == 0)
+                throw std::runtime_error("retry did not release its partial allocations and request extra headroom");
+            allocated_bytes = 0;
         }
     });
     if (requests != (retry ? 2 : 1) || injected != retry || nx != 4 || ny != 4)
         throw std::runtime_error("incorrect retry count or image dimensions");
+    if (retry && (allocated_bytes != expected_workspace || live_allocations.size() != 1))
+        throw std::runtime_error("workspace budget did not match the allocations or scratch survived");
     std::vector<float> rows(size_t(nx) * ny * encoder->embd());
     check(cudaMemcpy(rows.data(), output, rows.size() * sizeof(float), cudaMemcpyDeviceToHost));
     if (!std::all_of(rows.begin(), rows.end(), [](float v) { return v == 2.f; }))

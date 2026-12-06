@@ -27,8 +27,8 @@ public:
     virtual void set_token_limits(int min_tokens, int max_tokens) = 0;
     virtual VisionImage preprocess(const uint8_t * rgb, int w, int h) const = 0;
     // embeddings [nx * ny][embd()] FP32 on the device, row-major over the nx x ny output grid; valid until the next call
-    virtual const float * encode(const VisionImage &, int & nx, int & ny,
-                                 const std::function<void(size_t)> & make_room = {}) = 0;
+    using MakeRoom = std::function<void(size_t workspace_bytes, size_t extra_headroom)>;
+    virtual const float * encode(const VisionImage &, int & nx, int & ny, const MakeRoom & make_room = {}) = 0;
 };
 
 // JPEG / PNG / BMP / GIF (first frame) / ... -> RGB8; false if the bytes are not an image

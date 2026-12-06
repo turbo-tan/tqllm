@@ -1077,6 +1077,7 @@ void MixedExpertCache::set_layer_tiers(const std::vector<int> & floor, size_t ke
     s.layer_target = s.layer_cap; s.layer_floor = floor; s.layer_plan = s.layer_target;
     for (int l = 0; l < s.layers; ++l) s.layer_floor[size_t(l)] = std::clamp(floor[size_t(l)], 1, s.layer_target[size_t(l)]);
 }
+bool MixedExpertCache::has_layer_tiers() const { return !state_->layer_target.empty(); }
 int MixedExpertCache::plan_slots(int layer) {
     auto & s = *state_;
     if (!s.banks.count(layer)) { s.choose_cap(layer); if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0); s.planned[size_t(layer)] = 1; }
@@ -1131,6 +1132,7 @@ int MixedExpertCache::shrink_to_free(size_t need, int floor_slots) {
     for (int l = 0; l < s.layers; ++l) {
         if (next[size_t(l)] >= caps[size_t(l)]) continue;
         const auto it = s.banks.find(l);
+        if (it == s.banks.end()) continue;  // Rebuilding a previous bank can evict a later one.
         std::vector<int> held; for (int id : it->second->ids) if (id >= 0) held.push_back(id);
         const uint64_t * fq = s.frequency.data() + size_t(l) * s.experts;  // the most-used experts stay
         std::stable_sort(held.begin(), held.end(), [&](int a, int b) { return fq[a] > fq[b]; });

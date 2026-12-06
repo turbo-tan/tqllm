@@ -246,7 +246,7 @@ public:
     }
     bool spec_advance() override { call(lockstep::Writer(lockstep::Op::spec_advance)); return e_->spec_advance(); }
     void spec_abort(int s) override { call(lockstep::Writer(lockstep::Op::spec_abort).put(int32_t(s))); e_->spec_abort(s); }
-    void make_room_for_vision(size_t bytes) override { e_->make_room_for_vision(bytes); }
+    void make_room_for_vision(size_t bytes, size_t extra_headroom) override { e_->make_room_for_vision(bytes, extra_headroom); }
     void set_prompt_images(const std::vector<PromptImage> & ims) override {
         std::vector<lockstep::ImageSpan> v;
         v.reserve(ims.size());

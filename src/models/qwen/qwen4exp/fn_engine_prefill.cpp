@@ -57,9 +57,16 @@ void FlashNextEngine::refill_borrowed() {
     led.reset();
 }
 
-void FlashNextEngine::make_room_for_vision(size_t bytes) {
+void FlashNextEngine::check_vision_mode() const {
+    const auto & run = f_.cp->run;
+    require(!run.experts, "image input does not support --split experts");
+    require(!run.split || (run.split->world() == 2 && slots_.size() == 1), "image input with --split layer requires two ranks and --np 1");
+}
+
+void FlashNextEngine::make_room_for_vision(size_t bytes, size_t extra_headroom) {
+    check_vision_mode();
     constexpr size_t mib = size_t(1) << 20;
-    const size_t target = bytes + 64 * mib;  // Space for allocation rounding and the vision kernels' own scratch.
+    const size_t target = bytes + 64 * mib + extra_headroom;  // Allocation rounding and the vision kernels' own scratch.
     if (tqllm::device_free_bytes() >= target) return;
 
     int device = 0;
@@ -71,16 +78,29 @@ void FlashNextEngine::make_room_for_vision(size_t bytes) {
     const size_t before = tqllm::device_free_bytes();
     if (before >= target) return;
 
-    const int topk = f_.cp->config.topk;
-    const int floor = std::max(int(slots_.size()) * topk, tqllm::flashnext::verify_slot_min(f_.drafts, topk));
-    ++f_.cp->rt.bank_epoch;  // The rebuild can change device pointers even if it later throws.
-    const int shrunk = f_.cache->shrink_to_free(target - before, floor);
-    ck(cudaMemPoolTrimTo(pool, 0));
+    int changed = 0;
+    // In-place tiled banks have no tiled backing for a reload.
+    if (!f_.expert_banks_tiled_in_place) {
+        ++f_.cp->rt.bank_epoch;  // Rebuilding can change device pointers even if it later throws.
+        if (f_.cache->has_layer_tiers()) {
+            const int topk = f_.cp->config.topk;
+            const int floor = std::max(int(slots_.size()) * topk, tqllm::flashnext::verify_slot_min(f_.drafts, topk));
+            changed = f_.cache->shrink_to_free(target - before, floor);
+        } else {
+            // A fixed-size bank is recreated on demand at its existing capacity.
+            for (int layer : f_.cache->banks_lru()) {
+                if (tqllm::device_free_bytes() >= target) break;
+                f_.cache->release_bank(layer);
+                ++changed;
+            }
+        }
+        ck(cudaMemPoolTrimTo(pool, 0));
+    }
     const size_t after = tqllm::device_free_bytes();
-    if (shrunk) std::fprintf(stderr, "tqllm: vision: %d expert banks gave slots back; %zu MiB free for a %zu MiB workspace\n",
-                             shrunk, after / mib, (bytes + mib - 1) / mib);
+    if (changed) std::fprintf(stderr, "tqllm: vision: %d expert banks lent space; %zu MiB free for a %zu MiB workspace\n",
+                              changed, after / mib, (bytes + mib - 1) / mib);
     require(after >= bytes, "vision: out of memory: need " + std::to_string((bytes + mib - 1) / mib) +
-            " MiB for image encoding, " + std::to_string(after / mib) + " MiB free after shrinking expert banks");
+            " MiB for image encoding, " + std::to_string(after / mib) + " MiB free");
 }
 
 void FlashNextEngine::arena_resize(size_t bytes) {
@@ -238,11 +258,9 @@ void FlashNextEngine::pc_verify(const std::vector<int> & ids, int p) {
 void FlashNextEngine::set_prompt_images(const std::vector<PromptImage> & images) {
     S().img_pending_ = {};
     if (images.empty()) return;
+    check_vision_mode();
     const auto & cp = *f_.cp;
     auto * split = cp.run.split.get();
-    if (cp.run.experts) throw std::runtime_error("image input does not support --split experts");
-    if (split && (split->world() != 2 || slots_.size() != 1))
-        throw std::runtime_error("image input with --split layer requires two ranks and --np 1");
     const bool input_rank = !split || split->rank() == 0;
     const bool share_rows = split && f_.drafts > 0;
     const size_t width = size_t(cp.config.hidden);

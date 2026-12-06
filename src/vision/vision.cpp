@@ -235,8 +235,7 @@ public:
         return im;
     }
 
-    const float * encode(const VisionImage & im, int & nx, int & ny,
-                         const std::function<void(size_t)> & make_room) override {
+    const float * encode(const VisionImage & im, int & nx, int & ny, const MakeRoom & make_room) override {
         const int pw = im.w / patch, ph = im.h / patch;
         if (pw % merge || ph % merge || pw <= 0 || ph <= 0) throw std::runtime_error("vision: image not aligned");
         const int N = pw * ph, kk = 3 * patch * patch, D = n_embd, hd = D / n_head;
@@ -293,7 +292,7 @@ public:
                              Dev(embed_bytes), Dev(ff_bytes), Dev(half_bytes), Dev(scores_bytes), Dev(out_bytes)};
         };
         d_out = Dev();
-        if (make_room) make_room(workspace_bytes);
+        if (make_room) make_room(workspace_bytes, 0);
         auto ws = [&] {
             try { return allocate(); }
             catch (const DeviceOutOfMemory & error) {
@@ -302,7 +301,7 @@ public:
                 constexpr size_t retry_headroom_mib = 512;
                 std::fprintf(stderr, "tqllm: %s; retrying with %zu MiB more headroom\n", error.what(), retry_headroom_mib);
                 (void) cudaGetLastError();
-                make_room(workspace_bytes + (retry_headroom_mib << 20));
+                make_room(workspace_bytes, retry_headroom_mib << 20);
                 return allocate();
             }
         }();

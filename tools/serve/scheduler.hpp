@@ -184,8 +184,19 @@ private:
         auto prepare_prompt = [&](tqllm::Model & model) {
             job.prompt = prepare(tokenizer_, job.req, context_, job.result, job.count, &job.images, model.vocab_size(), &model);
         };
-        if (job.req.images.empty()) prepare_prompt(model_);
-        else on_engine(prepare_prompt);
+        if (job.req.images.empty()) {
+            prepare_prompt(model_);
+            return;
+        }
+        on_engine([&](tqllm::Model & model) {
+            auto recover = [&] {
+                job.images = {};
+                if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
+            };
+            try { prepare_prompt(model); }
+            catch (...) { recover(); throw; }
+            if (!job.result.error.empty()) recover();
+        });
     }
 
     // after a step: the slot's ids go to the stream and through the repeat guard (tripped -> the request ends)

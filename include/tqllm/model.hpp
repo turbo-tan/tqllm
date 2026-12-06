@@ -71,7 +71,7 @@ public:
     bool available() const noexcept;  // false if the engine has lost its layer-split transport
     void select_slot(int slot);
     // Engine thread only, before allocating the local vision workspace (no follower call).
-    void make_room_for_vision(size_t bytes);
+    void make_room_for_vision(size_t workspace_bytes, size_t extra_headroom);
     // Image embeddings for the next spec_begin on the active slot: prompt tokens [at, at + nx * ny) are placeholders;
     // emb: device FP32 [nx * ny][hidden_size()], complete when called (vision models, mmproj encoders).
     struct PromptImage {

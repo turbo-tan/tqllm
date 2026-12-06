@@ -40,6 +40,7 @@ struct FnServe {
     std::vector<std::string> arg_store; std::vector<char *> argv;
     std::unique_ptr<Fixtures> fixtures; std::unique_ptr<Checkpoint> cp;
     std::unique_ptr<MixedExpertCache> cache, mtp_cache; PackedExperts packed; char * mtp_packed = nullptr; size_t mtp_block = 0;
+    bool expert_banks_tiled_in_place = false;
     ScratchArena arena; size_t arena_prefill = 0, arena_decode = 0; int kv_capacity_full = 0;
     tqllm::flashnext::MemShape mem_shape;  // the attention shape, for a request's K/V bytes at its start (several sequences)
     size_t seq_fixed = 0;  // several sequences: one sequence's state beside its K/V (measured at load, sequence_fixed_bytes)
@@ -54,6 +55,7 @@ struct FnServe {
 };
 class FlashNextEngine final : public tqllm::Engine {
     FnServe f_; uint32_t context_;
+    void check_vision_mode() const;
     std::vector<std::vector<int>> copy_history_;  // the last requests' prompt + output, latest last (copy drafts)
     // one sequence per slot (KV, recurrent and MTP state, sampling); weights, expert caches and scratch are shared
     struct SlotState {
@@ -214,7 +216,7 @@ public:
         sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
         sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear();
     }
-    void make_room_for_vision(size_t bytes) override;
+    void make_room_for_vision(size_t bytes, size_t extra_headroom) override;
     void set_prompt_images(const std::vector<PromptImage> & images) override;
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
         const auto lk = ep_lock();
