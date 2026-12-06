@@ -24,6 +24,8 @@ struct Pipe : tqllm::ByteChannel {
 struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     std::ostringstream o;
     size_t image_pointers = 0;
+    bool reject_images = false, images_pending = false;
+    size_t vision_bytes = 0, vision_headroom = 0;
     uint32_t step(uint32_t id, uint32_t pos, bool s, float *) override { o << "step " << id << ' ' << pos << ' ' << s << '\n'; return id + 1; }
     void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override {
         o << "verify " << pos;
@@ -37,7 +39,10 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     void set_continuation(int c) override { o << "continuation " << c << '\n'; }
     int slots() const override { return 4; }
     void select_slot(int s) override { o << "slot " << s << '\n'; }
+    void make_room_for_vision(size_t bytes, size_t headroom) override { vision_bytes = bytes; vision_headroom = headroom; }
     void set_prompt_images(const std::vector<PromptImage> & ims) override {  // geometry only: the rows stay on rank 0
+        if (reject_images && !ims.empty()) throw std::runtime_error("image attachment failed");
+        images_pending = !ims.empty();
         o << "images";
         for (const auto & im : ims) {
             o << ' ' << im.at << ':' << im.nx << 'x' << im.ny << ':' << im.key;
@@ -80,6 +85,7 @@ int main() {
     r0.set_continuation(2);
     r0.select_slot(3);
     const float rows[4] = {};
+    r0.make_room_for_vision(42u << 20, 512u << 20);
     r0.set_prompt_images({{2, 3, 2, rows, 123}, {40, 1, 4, rows, 456}});
     r0.spec_begin({1, 2, 3, 70000}, 50, 7);
     bool threw = false;
@@ -107,6 +113,8 @@ int main() {
     check(l1->o.str().find("begin 50 7 1 2 3 70000\n") != std::string::npos, "prompt tokens carried");
     check(l1->o.str().find("images 2:3x2:123 40:1x4:456\n") != std::string::npos, "image placeholders, grids and cache keys carried");
     check(l0->image_pointers == 2 && l1->image_pointers == 0, "embedding pointers stay on their original rank");
+    check(l0->vision_bytes == (42u << 20) && l0->vision_headroom == (512u << 20) && l1->vision_bytes == 0,
+          "only the serving rank makes room for vision, with a separate retry target");
     check(l1->o.str().find("begin 5 1\n") != std::string::npos, "rank 1 also made the failing call and kept following");
     threw = false;
     try { r1.commit(1); } catch (const std::exception &) { threw = true; }
@@ -114,6 +122,20 @@ int main() {
     threw = false;
     try { r0.commit(1); } catch (const std::exception &) { threw = true; }
     check(threw, "no calls after stop");
+
+    auto image_pipe = std::make_shared<Pipe>();
+    auto * rejecting = new Log, * image_follower = new Log;
+    rejecting->reject_images = true;
+    tqllm::LockstepEngine source(std::unique_ptr<tqllm::Engine>(rejecting), image_pipe, 0);
+    tqllm::LockstepEngine follower(std::unique_ptr<tqllm::Engine>(image_follower), image_pipe, 1);
+    threw = false;
+    try { source.set_prompt_images({{2, 1, 1, rows, 123}}); }
+    catch (const std::exception & e) { threw = std::string(e.what()) == "image attachment failed"; }
+    source.stop_followers();
+    follower.follow();
+    check(threw && !image_follower->images_pending &&
+          image_follower->o.str() == "images 2:1x1:123\nimages\n",
+          "a failed attachment clears the follower's pending images without aborting its slot");
 
     auto bad_pipe = std::make_shared<Pipe>();
     tqllm::LockstepEngine bad_rank(std::make_unique<Log>(), bad_pipe, 1);

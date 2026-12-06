@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -44,11 +45,23 @@ void cb(cublasStatus_t s) {
     if (s != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("vision: cuBLAS error " + std::to_string(int(s)));
 }
 
+struct DeviceOutOfMemory : std::runtime_error { using std::runtime_error::runtime_error; };
+
 struct Dev {
     void * p = nullptr;
     size_t n = 0;
     Dev() = default;
-    explicit Dev(size_t bytes) : n(bytes) { ck(cudaMalloc(&p, bytes)); }
+    explicit Dev(size_t bytes) : n(bytes) {
+        const auto error = cudaMalloc(&p, bytes);
+        if (error == cudaErrorMemoryAllocation) {
+            size_t free = 0, total = 0;
+            const auto info = cudaMemGetInfo(&free, &total);
+            throw DeviceOutOfMemory(std::string("vision: ") + cudaGetErrorString(error) + " allocating " +
+                                    std::to_string(bytes) + " bytes" +
+                                    (info == cudaSuccess ? " (" + std::to_string(free) + " bytes free)" : ""));
+        }
+        ck(error);
+    }
     Dev(Dev && o) noexcept : p(o.p), n(o.n) { o.p = nullptr, o.n = 0; }
     Dev & operator=(Dev && o) noexcept {
         std::swap(p, o.p);
@@ -222,7 +235,7 @@ public:
         return im;
     }
 
-    const float * encode(const VisionImage & im, int & nx, int & ny) override {
+    const float * encode(const VisionImage & im, int & nx, int & ny, const MakeRoom & make_room) override {
         const int pw = im.w / patch, ph = im.h / patch;
         if (pw % merge || ph % merge || pw <= 0 || ph <= 0) throw std::runtime_error("vision: image not aligned");
         const int N = pw * ph, kk = 3 * patch * patch, D = n_embd, hd = D / n_head;
@@ -266,40 +279,67 @@ public:
                         for (int i = 0; i < D; ++i)
                             pe[i] = a[i] * (1 - ddx) * (1 - ddy) + b[i] * ddx * (1 - ddy) + c[i] * (1 - ddx) * ddy + d[i] * ddx * ddy;
                     }
-        reserve(N);
-        ck(cudaMemcpyAsync(d_cols.p, cols.data(), cols.size() * 4, cudaMemcpyHostToDevice, st));
-        ck(cudaMemcpyAsync(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice, st));
-        ck(cudaMemcpyAsync(d_t.p, pos_e.data(), pos_e.size() * 4, cudaMemcpyHostToDevice, st));
-        auto * X = d_x.as<float>();
+        const size_t cols_bytes = cols.size() * sizeof(float), pos_bytes = pos.size() * sizeof(int);
+        const size_t embed_bytes = pos_e.size() * sizeof(float);
+        const size_t ff_bytes = size_t(N) * std::max(n_ff, D) * sizeof(float);
+        const size_t half_bytes = size_t(N) * std::max(n_ff, 4 * D) * sizeof(__half);
+        const size_t scores_bytes = size_t(QB) * N * sizeof(float);
+        const size_t out_bytes = size_t(nx) * ny * proj * sizeof(float);
+        const size_t workspace_bytes = cols_bytes + pos_bytes + 6 * embed_bytes + ff_bytes + half_bytes + scores_bytes + out_bytes;
+        struct Workspace { Dev cols, pos, x, t, qkv, a, f, h, scores, out; };
+        auto allocate = [&] {
+            return Workspace{Dev(cols_bytes), Dev(pos_bytes), Dev(embed_bytes), Dev(embed_bytes), Dev(3 * embed_bytes),
+                             Dev(embed_bytes), Dev(ff_bytes), Dev(half_bytes), Dev(scores_bytes), Dev(out_bytes)};
+        };
+        d_out = Dev();
+        if (make_room) make_room(workspace_bytes, 0);
+        auto ws = [&] {
+            try { return allocate(); }
+            catch (const DeviceOutOfMemory & error) {
+                if (!make_room) throw;
+                // The failed allocation has unwound; give the allocator more room than its free-byte estimate.
+                constexpr size_t retry_headroom_mib = 512;
+                std::fprintf(stderr, "tqllm: %s; retrying with %zu MiB more headroom\n", error.what(), retry_headroom_mib);
+                (void) cudaGetLastError();
+                make_room(workspace_bytes, retry_headroom_mib << 20);
+                return allocate();
+            }
+        }();
+        ck(cudaMemcpyAsync(ws.cols.p, cols.data(), cols_bytes, cudaMemcpyHostToDevice, st));
+        ck(cudaMemcpyAsync(ws.pos.p, pos.data(), pos_bytes, cudaMemcpyHostToDevice, st));
+        ck(cudaMemcpyAsync(ws.t.p, pos_e.data(), embed_bytes, cudaMemcpyHostToDevice, st));
+        auto * X = ws.x.as<float>();
         {  // X = cols W^T + bias + position embedding (FP32 GEMM)
             const float one = 1.f, zero = 0.f;
-            cb(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, kk, &one, patch_w.as<float>(), kk, d_cols.as<float>(), kk,
+            cb(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, kk, &one, patch_w.as<float>(), kk, ws.cols.as<float>(), kk,
                            &zero, X, D));
             tqllm_cuda::vis_bias(X, patch_b.as<float>(), N, D, false, st);
-            tqllm_cuda::vis_add(X, d_t.as<float>(), int64_t(N) * D, st);
+            tqllm_cuda::vis_add(X, ws.t.as<float>(), int64_t(N) * D, st);
         }
-        auto * T = d_t.as<float>();
-        auto * QKV = d_qkv.as<float>();
-        auto * A = d_a.as<float>();
-        auto * F = d_f.as<float>();
+        auto * T = ws.t.as<float>();
+        auto * QKV = ws.qkv.as<float>();
+        auto * A = ws.a.as<float>();
+        auto * F = ws.f.as<float>();
+        auto * H = ws.h.as<__half>();
+        auto * S = ws.scores.as<float>();
         const float scale = 1.f / std::sqrt(float(hd));
         for (const auto & B : blk) {
             tqllm_cuda::vis_layer_norm(X, B.ln1w.as<float>(), B.ln1b.as<float>(), T, N, D, eps, st);
-            linear(B.qkv, T, QKV, N, false);
-            tqllm_cuda::vis_rope(QKV, d_pos.as<int>(), N, n_head, hd, 3 * D, 10000.f, st);
-            attention(QKV, A, N, hd, scale);
-            linear(B.o, A, T, N, false);
+            linear(B.qkv, T, QKV, H, N, false);
+            tqllm_cuda::vis_rope(QKV, ws.pos.as<int>(), N, n_head, hd, 3 * D, 10000.f, st);
+            attention(QKV, A, S, N, hd, scale);
+            linear(B.o, A, T, H, N, false);
             tqllm_cuda::vis_add(X, T, int64_t(N) * D, st);
             tqllm_cuda::vis_layer_norm(X, B.ln2w.as<float>(), B.ln2b.as<float>(), T, N, D, eps, st);
-            linear(B.up, T, F, N, true);
-            linear(B.down, F, T, N, false);
+            linear(B.up, T, F, H, N, true);
+            linear(B.down, F, T, H, N, false);
             tqllm_cuda::vis_add(X, T, int64_t(N) * D, st);
         }
         tqllm_cuda::vis_layer_norm(X, post_w.as<float>(), post_b.as<float>(), T, N, D, eps, st);
         // merger: 4 consecutive tokens -> [N / 4][4D] -> mm.0 + GELU -> mm.2
-        linear(mm0, T, F, N / 4, true);
-        linear(mm2, F, d_out.as<float>(), N / 4, false);
-        release_scratch();
+        linear(mm0, T, F, H, N / 4, true);
+        linear(mm2, F, ws.out.as<float>(), H, N / 4, false);
+        d_out = std::move(ws.out);
         return d_out.as<float>();
     }
 
@@ -313,8 +353,7 @@ private:
     std::vector<float> pos_tab;
     std::vector<Block> blk;
     Lin mm0, mm2;
-    int cap = 0;  // tokens the activation buffers hold
-    Dev d_cols, d_pos, d_x, d_t, d_qkv, d_a, d_f, d_h, d_s, d_out;
+    Dev d_out;
     static constexpr int QB = 1024;  // attention query block (scores QB x N FP32)
 
     Dev up(const std::vector<float> & v) {
@@ -334,53 +373,18 @@ private:
         L.b = up(host_f32(f, p + ".bias", size_t(out)));
         return L;
     }
-    void reserve(int N) {
-        if (N <= cap) return;
-        const size_t D = size_t(n_embd), kk = size_t(3) * patch * patch;
-        d_cols = Dev(size_t(N) * kk * 4);
-        d_pos = Dev(size_t(N) * 2 * 4);
-        d_x = Dev(size_t(N) * D * 4);
-        d_t = Dev(size_t(N) * D * 4);
-        d_qkv = Dev(size_t(N) * 3 * D * 4);
-        d_a = Dev(size_t(N) * D * 4);
-        d_f = Dev(size_t(N) * std::max<size_t>(n_ff, D) * 4);
-        d_h = Dev(size_t(N) * std::max<size_t>(n_ff, 4 * D) * 2);
-        d_s = Dev(size_t(QB) * N * 4);
-        d_out = Dev(size_t(N / 4) * proj * 4);
-        cap = N;
-    }
-    // The activation buffers are sized for the largest image seen and were never given back, so a process that
-    // encoded one image held that memory for its lifetime -- measured here at ~0.39 GB for a 1024-token image, on a
-    // card already full of weights and KV. That is the wrong trade: a ViT forward over 27 layers dwarfs the cost of
-    // re-allocating ten buffers, so they are handed back as soon as the encode is done and the next image allocates
-    // for its own size. An --image-max-tokens of 4096 made it roughly 1.5 GB.
-    // d_out is deliberately NOT freed: encode() returns a pointer into it, and the caller reads it after we return.
-    void release_scratch() {
-        if (!cap) return;
-        d_cols = Dev();
-        d_pos = Dev();
-        d_x = Dev();
-        d_t = Dev();
-        d_qkv = Dev();
-        d_a = Dev();
-        d_f = Dev();
-        d_h = Dev();
-        d_s = Dev();
-        cap = 0;  // d_out outlives this; reserve() re-makes it at the next image's size
-    }
     // y[n][out] = x[n][in] W^T + b (FP16 operands, FP32 accumulate and output), optional GELU
-    void linear(const Lin & L, const float * x, float * y, int n, bool gelu) {
-        tqllm_cuda::vis_f32_to_h(x, d_h.as<__half>(), int64_t(n) * L.in, st);
+    void linear(const Lin & L, const float * x, float * y, __half * half, int n, bool gelu) {
+        tqllm_cuda::vis_f32_to_h(x, half, int64_t(n) * L.in, st);
         const float one = 1.f, zero = 0.f;
-        cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, L.out, n, L.in, &one, L.w.p, CUDA_R_16F, L.in, d_h.p, CUDA_R_16F,
+        cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, L.out, n, L.in, &one, L.w.p, CUDA_R_16F, L.in, half, CUDA_R_16F,
                         L.in, &zero, y, CUDA_R_32F, L.out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         tqllm_cuda::vis_bias(y, L.b.as<float>(), n, L.out, gelu, st);
     }
     // full (non-causal) attention per head, query blocks of QB: out[n][D]
-    void attention(const float * qkv, float * out, int N, int hd, float scale) {
+    void attention(const float * qkv, float * out, float * S, int N, int hd, float scale) {
         const int D = n_embd, ld = 3 * D;
         const float one = 1.f, zero = 0.f;
-        float * S = d_s.as<float>();
         for (int h = 0; h < n_head; ++h)
             for (int q0 = 0; q0 < N; q0 += QB) {
                 const int qb = std::min(QB, N - q0);

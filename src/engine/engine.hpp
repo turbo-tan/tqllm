@@ -93,11 +93,13 @@ struct Engine {
     // a request in slot s failed (no spec_finish will follow): the slot stops counting as running; engines with
     // per-slot state drop it, since a failed step may have left it half written
     virtual void spec_abort(int s) { (void) s; }
+    virtual void make_room_for_vision(size_t, size_t) {}
     // Image embeddings for the next spec_begin on the active slot: prompt tokens [at, at + nx * ny) are the image's
     // placeholders; emb: device FP32 [nx * ny][hidden], row-major over the nx x ny grid, complete when called.
+    // An empty list clears pending images without touching the cached prompt.
     using PromptImage = Model::PromptImage;
-    virtual void set_prompt_images(const std::vector<PromptImage> &) {
-        throw std::runtime_error("this model does not take images");
+    virtual void set_prompt_images(const std::vector<PromptImage> & images) {
+        if (!images.empty()) throw std::runtime_error("this model does not take images");
     }
     // Batched step over n slots (each begun with spec_begin): one verify pass for all of them; done[i] = finished.
     virtual void spec_step(const int *, int, bool *) {

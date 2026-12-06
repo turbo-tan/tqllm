@@ -959,9 +959,10 @@ inline bool base64_decode(const std::string & in, size_t from, std::vector<uint8
 }
 
 // Each <|image_pad|> of the prompt becomes the image's nx * ny placeholders; embeddings land in `images`.
-inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> & prompt, PreparedImages & images) {
+inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> & prompt, PreparedImages & images,
+                                 tqllm::Model * model) {
 #if !TQLLM_WITH_CUDA
-    (void) req; (void) prompt; (void) images;
+    (void) req; (void) prompt; (void) images; (void) model;
     return "image input needs a CUDA build of tqserve";
 #else
     auto * v = vision();
@@ -973,6 +974,7 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
     struct Enc { int nx, ny; float * d; uint64_t key; };
     std::vector<Enc> enc;
     auto owned = std::make_shared<std::vector<float *>>();
+    owned->reserve(req.images.size());
     images.mem = std::shared_ptr<void>(owned.get(), [owned](void *) {
         for (float * p : *owned) cudaFree(p);
     });
@@ -986,13 +988,15 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
             int w = 0, h = 0, nx = 0, ny = 0;
             if (!base64_decode(url, comma + 1, bytes) || !tqllm::decode_image(bytes.data(), bytes.size(), rgb, w, h))
                 return "cannot decode image";
-            const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny);
+            const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny, [model](size_t bytes, size_t headroom) {
+                if (model) model->make_room_for_vision(bytes, headroom);
+            });
             const size_t n = size_t(nx) * size_t(ny) * size_t(v->enc->embd());
             float * d = nullptr;
             if (cudaMalloc(&d, n * sizeof(float)) != cudaSuccess) return "out of device memory for image embeddings";
             owned->push_back(d);
-            cudaMemcpyAsync(d, e, n * sizeof(float), cudaMemcpyDeviceToDevice, v->stream);
-            if (cudaStreamSynchronize(v->stream) != cudaSuccess) return "vision encoder failed";
+            if (cudaMemcpyAsync(d, e, n * sizeof(float), cudaMemcpyDeviceToDevice, v->stream) != cudaSuccess ||
+                cudaStreamSynchronize(v->stream) != cudaSuccess) return "vision encoder failed";
             const uint64_t key = tqllm::hash_image_rgb(w, h, nx, ny, rgb.data(), rgb.size());
             enc.push_back({nx, ny, d, key});
         }
@@ -1016,7 +1020,8 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
 
 // Tokenizes the prompt and sets the generation budget; result.error is set when the request cannot run.
 inline std::vector<uint32_t> prepare(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, uint32_t context,
-                                     DecodeResult & result, uint32_t & count, PreparedImages * images = nullptr, uint32_t vocab = 0) {
+                                     DecodeResult & result, uint32_t & count, PreparedImages * images = nullptr, uint32_t vocab = 0,
+                                     tqllm::Model * model = nullptr) {
     auto prompt = req.prompt_ids.empty() ? tokenizer.encode(req.prompt_text) : req.prompt_ids;
     for (uint32_t id : req.prompt_ids)
         if (vocab && id >= vocab) { result.error = "prompt token id " + std::to_string(id) + " is outside the vocabulary"; return prompt; }
@@ -1027,7 +1032,7 @@ inline std::vector<uint32_t> prepare(const tqllm::Tokenizer & tokenizer, const C
         if (bod != ~0u && (prompt.empty() || prompt.front() != bod)) prompt.insert(prompt.begin(), bod);
     }
     if (!req.images.empty()) {
-        result.error = images ? expand_images(req, prompt, *images) : "this path does not take images";
+        result.error = images ? expand_images(req, prompt, *images, model) : "this path does not take images";
         if (!result.error.empty()) return prompt;
     }
     result.prompt_tokens = static_cast<uint32_t>(prompt.size());
@@ -1136,14 +1141,15 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
 }
 
 inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & model, const ChatRequest & req,
-                           uint32_t context) {
+                            uint32_t context, bool & slot_started) {
     DecodeResult result;
     uint32_t count = 0;
     const bool incremental = model.has_drafter() || model.incremental();
     PreparedImages images;
-    const auto prompt = prepare(tokenizer, req, context, result, count, incremental ? &images : nullptr, model.vocab_size());
+    const auto prompt = prepare(tokenizer, req, context, result, count, incremental ? &images : nullptr, model.vocab_size(), &model);
     if (!result.error.empty()) return result;
     if (req.observation) req.observation->prefill(result.prompt_tokens);
+    slot_started = images.spans.empty();
     // verify path (quantized qwen35 GGUF): chunked prefill, then DFlash2 drafts or one verified token per step.
     // The forward() loop below prefills token by token (one full weight pass per prompt token).
     if (incremental) {
@@ -1155,6 +1161,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         begin_readouts(model, req);
         { tqllm::PrefillObservation progress(observe_prefill(req.observation));
         if (!images.spans.empty()) model.set_prompt_images(images.spans);
+        slot_started = true;
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth())); }
         read_readouts(model, req, result);
         if (req.observation) req.observation->decoding();
@@ -1668,14 +1675,16 @@ private:
 // np = 1 streaming: begin / advance / finish on the model, `on_tokens` after every step (false: client gone, stop).
 // Models without the verify path (no chunked prefill) get the whole answer from decode(), sent at the end.
 inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Model & model, const ChatRequest & req,
-                                  uint32_t context, const std::function<bool(const std::vector<uint32_t> &)> & on_tokens) {
-    if (!model.has_drafter() && !model.incremental()) return decode(tokenizer, model, req, context);
+                                  uint32_t context, const std::function<bool(const std::vector<uint32_t> &)> & on_tokens,
+                                  bool & slot_started) {
+    if (!model.has_drafter() && !model.incremental()) return decode(tokenizer, model, req, context, slot_started);
     DecodeResult result;
     uint32_t count = 0;
     PreparedImages images;
-    const auto prompt = prepare(tokenizer, req, context, result, count, &images, model.vocab_size());
+    const auto prompt = prepare(tokenizer, req, context, result, count, &images, model.vocab_size(), &model);
     if (!result.error.empty()) return result;
     if (req.observation) req.observation->prefill(result.prompt_tokens);
+    slot_started = images.spans.empty();
     model.set_sampling(req.temperature, req.top_p, req.top_k, req.seed, req.presence_penalty);
     if (!req.lora.empty()) model.set_lora(req.lora);
     model.set_penalties(req.repeat_penalty, req.frequency_penalty);
@@ -1695,6 +1704,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
         model.set_first_token_hook(send_first);
         tqllm::PrefillObservation progress(observe_prefill(req.observation));
         if (!images.spans.empty()) model.set_prompt_images(images.spans);
+        slot_started = true;
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth())); }
     if (req.observation) req.observation->decoding();
     RepeatGuard guard;

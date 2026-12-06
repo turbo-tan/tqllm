@@ -68,6 +68,7 @@ struct MockDevice {
         o.refill = [this](int l) {
             if (free_bytes() < bank[size_t(l)]) throw std::runtime_error("out of memory");
             present[size_t(l)] = 1;
+            return true;
         };
         o.free_bytes = [this] { return free_bytes(); };
         return o;
@@ -197,19 +198,36 @@ int main() {
         ok(ledger.state() == BankLedger::State::Refilled, "the request is closed");
     }
 
-    {   // adopt: a bank released before the borrow (the kept K/V's growth) is refilled with the borrowed ones
+    {
         std::vector<size_t> bank(6, 500 * MB);
         MockDevice dev(8 * size_t(1024) * MB, bank);
         BankLedger ledger(dev.ops());
         bool early = false;
         try { ledger.adopt(5); } catch (const std::logic_error &) { early = true; }
         ok(early, "adopt before the borrow is refused");
-        dev.present[5] = 0;  // lent by the growth
-        const auto got = ledger.borrow(400 * MB, BorrowMode::Auto, 0, 0);
+        const size_t need = dev.free_bytes() + 400 * MB;
+        dev.present[5] = 0;  // Already lent to vision (or to the kept K/V).
+        const auto got = ledger.borrow(0, BorrowMode::Auto, 0, need, {5});
         ledger.adopt(5); ledger.adopt(5);
-        ok(ledger.borrowed(5) && ledger.borrowed_layers().size() == got.size() + 1, "the lent bank joins the borrowed ones once");
+        ok(got == std::vector<int>{5} && ledger.borrowed_bytes() == 0,
+           "Auto accounts for a missing bank without crediting its bytes again");
+        ok(ledger.borrowed_layers() == std::vector<int>{5}, "the lent bank stays out of prefill once");
         ledger.buffers_released();
-        ok(ledger.refill() == int(got.size()) + 1 && dev.present[5] == 1, "and comes back with them");
+        ok(ledger.refill() == 1 && dev.present[5] == 1, "the lent bank comes back after prefill");
+    }
+    {
+        MockDevice dev(1024 * MB, {100 * MB, 100 * MB});
+        auto ops = dev.ops();
+        const auto refill = ops.refill;
+        ops.refill = [&](int layer) { return layer != 0 && refill(layer); };
+        BankLedger ledger(std::move(ops));
+        dev.present[0] = dev.present[1] = 0;
+        ledger.borrow(0, BorrowMode::Auto, 0, 0, {0, 1});
+        ledger.buffers_released();
+        ok(ledger.refill() == 1 && !dev.present[0] && dev.present[1], "refill counts only banks that came back");
+        BankLedger next(dev.ops());
+        ok(next.borrow(0, BorrowMode::Auto, 0, dev.free_bytes(), {0}) == std::vector<int>{0} && next.borrowed_bytes() == 0,
+           "the next prefill keeps an unresolved loan without counting the bytes again");
     }
     {   // shrink_caps (11-05): slots come back from the largest layers, never below the floor, until enough is free
         const std::vector<int> caps = {150, 120, 160, 100}; const std::vector<int> floor(4, 120); const std::vector<size_t> sb(4, 100);

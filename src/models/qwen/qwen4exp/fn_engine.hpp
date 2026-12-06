@@ -40,6 +40,7 @@ struct FnServe {
     std::vector<std::string> arg_store; std::vector<char *> argv;
     std::unique_ptr<Fixtures> fixtures; std::unique_ptr<Checkpoint> cp;
     std::unique_ptr<MixedExpertCache> cache, mtp_cache; PackedExperts packed; char * mtp_packed = nullptr; size_t mtp_block = 0;
+    bool expert_banks_tiled_in_place = false;
     ScratchArena arena; size_t arena_prefill = 0, arena_decode = 0; int kv_capacity_full = 0;
     tqllm::flashnext::MemShape mem_shape;  // the attention shape, for a request's K/V bytes at its start (several sequences)
     size_t seq_fixed = 0;  // several sequences: one sequence's state beside its K/V (measured at load, sequence_fixed_bytes)
@@ -54,11 +55,14 @@ struct FnServe {
 };
 class FlashNextEngine final : public tqllm::Engine {
     FnServe f_; uint32_t context_;
+    void check_vision_mode() const;
+    void check_vision_model() const;
     std::vector<std::vector<int>> copy_history_;  // the last requests' prompt + output, latest last (copy drafts)
     // one sequence per slot (KV, recurrent and MTP state, sampling); weights, expert caches and scratch are shared
     struct SlotState {
         std::unique_ptr<DecodeModel> model_; std::unique_ptr<Device<float>> prompt_res_;
         std::unique_ptr<tqllm::BankLedger> ledger_;  // this request's borrowed expert banks
+        std::map<int, std::vector<int>> borrowed_experts_;
         tqllm::ExpertCacheStats stats_at_decode_{}, mtp_stats_at_decode_{};  // TQLLM_DEBUG=mem: cache counters when the decode of this request began
         ExpertCacheStats cold_at_decode_{};
         ColdExpertStore::Stats cold_store_at_decode_{};
@@ -140,6 +144,7 @@ class FlashNextEngine final : public tqllm::Engine {
     // 32K: 8 banks rebuilt in 1.3 s, then 12 lent to the prompt anyway)
     bool grow_kept(DecodeModel & m, size_t rows, bool lend = false);
     std::map<int, std::vector<int>> kv_lent_;  // layer -> its resident experts before grow_kept lent its bank
+    std::map<int, std::vector<int>> vision_lent_;  // Warm experts of whole banks explicitly released for vision.
     void restore_snapshot(SlotState & s, int p);  // back to position p (= snap_): recurrent / PLE state copied back, K/V and history cut
     // TQLLM_DEBUG=pc_verify: after a restore, prefill [0, p) into a fresh sequence (64-token steps) and print how far each
     // restored state buffer is from it (relative rms; a wrong buffer is ~1, rounding ~1e-3)
@@ -214,6 +219,7 @@ public:
         sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
         sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear();
     }
+    void make_room_for_vision(size_t bytes, size_t extra_headroom) override;
     void set_prompt_images(const std::vector<PromptImage> & images) override;
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
         const auto lk = ep_lock();

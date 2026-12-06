@@ -39,6 +39,7 @@ public:
     }
     template <class T> Writer & vec(const T * p, size_t n) {
         put(uint64_t(n));
+        if (!n) return *this;
         const auto * c = reinterpret_cast<const char *>(p);
         b_.insert(b_.end(), c, c + n * sizeof(T));
         return *this;
@@ -77,6 +78,7 @@ public:
 private:
     void take(void * p, size_t n) {
         if (n > b_.size() - at_) throw std::runtime_error("lockstep: truncated call");
+        if (!n) return;
         std::memcpy(p, b_.data() + at_, n);
         at_ += n;
     }
@@ -246,12 +248,25 @@ public:
     }
     bool spec_advance() override { call(lockstep::Writer(lockstep::Op::spec_advance)); return e_->spec_advance(); }
     void spec_abort(int s) override { call(lockstep::Writer(lockstep::Op::spec_abort).put(int32_t(s))); e_->spec_abort(s); }
+    void make_room_for_vision(size_t bytes, size_t extra_headroom) override { e_->make_room_for_vision(bytes, extra_headroom); }
     void set_prompt_images(const std::vector<PromptImage> & ims) override {
         std::vector<lockstep::ImageSpan> v;
         v.reserve(ims.size());
         for (const auto & im : ims) v.push_back({im.at, int32_t(im.nx), int32_t(im.ny), im.key});
         call(lockstep::Writer(lockstep::Op::prompt_images).vec(v.data(), v.size()));
-        e_->set_prompt_images(ims);
+        try { e_->set_prompt_images(ims); }
+        catch (...) {
+            if (!ims.empty() && available()) {
+                try {
+                    call(lockstep::Writer(lockstep::Op::prompt_images).vec<lockstep::ImageSpan>(nullptr, 0));
+                    e_->set_prompt_images({});
+                } catch (const std::exception & cleanup) {
+                    std::fprintf(stderr, "tqllm: could not clear pending images on the layer split: %s\n", cleanup.what());
+                    ch_->shutdown();
+                }
+            }
+            throw;
+        }
     }
     void spec_step(const int * s, int n, bool * done) override {
         std::vector<int32_t> v(s, s + std::max(n, 0));

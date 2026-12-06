@@ -39,7 +39,14 @@ void FlashNextEngine::refill_borrowed() {
     auto lap = [&, t = r0](const char * what) mutable { if (phases) { const auto n = pclk::now();
         std::fprintf(stderr, "tqllm: refill %s %.0f ms\n", what, std::chrono::duration<double, std::milli>(n - t).count()); t = n; } };
     int rebuilt = 0;
-    for (int l : refill_rebuilds(led->borrowed_layers(), [this](int l) { return f_.cache->bank_ready(l); })) { f_.cache->release_bank(l); ++rebuilt; }
+    for (int l : refill_rebuilds(led->borrowed_layers(), [this](int l) { return f_.cache->bank_ready(l); })) {
+        if (S().model_) {
+            auto & fallback = S().model_->pf_refill;
+            if (!fallback.count(l)) fallback.emplace(l, f_.cache->resident_experts(l));
+        }
+        f_.cache->release_bank(l);
+        ++rebuilt;
+    }
     lap(rebuilt ? "rebuild releases" : "no rebuilds");
     // small cards: stop while the warm-up's keep (512 MB) is still free; a refill to the last megabyte left the first
     // decode step's bank upload 88 MiB (12 GB, 16K prompt in 2 x 10240): the rest come back as ordinary misses. With slot
@@ -54,7 +61,61 @@ void FlashNextEngine::refill_borrowed() {
     if (all) std::fprintf(stderr, "tqllm: refilled %d of %zu borrowed expert banks in %.0f ms\n", done, all, std::chrono::duration<double, std::milli>(pclk::now() - r0).count());
     if (all) { S().refilled_ = true; ++f_.cp->rt.bank_epoch; }
     if (S().model_) S().model_->pf_refill.clear();
+    S().borrowed_experts_.clear();
     led.reset();
+}
+
+void FlashNextEngine::check_vision_mode() const {
+    const auto & run = f_.cp->run;
+    require(!run.experts, "image input does not support --split experts");
+    require(!run.split || (run.split->world() == 2 && slots_.size() == 1), "image input with --split layer requires two ranks and --np 1");
+}
+
+void FlashNextEngine::check_vision_model() const {
+    const auto & cp = *f_.cp;
+    require(cp.msec[0] > 0 && cp.msec[1] > 0 && cp.msec[2] > 0, "this model file has no M-RoPE sections (rope.dimension_sections): no image input");
+    require(!f_.drafter, "image input does not run with a DFlash2 drafter (manifest dflash=)");
+}
+
+void FlashNextEngine::make_room_for_vision(size_t bytes, size_t extra_headroom) {
+    check_vision_mode();
+    check_vision_model();
+    constexpr size_t mib = size_t(1) << 20;
+    const size_t target = bytes + 64 * mib + extra_headroom;  // Allocation rounding and the vision kernels' own scratch.
+    if (tqllm::device_free_bytes() >= target) return;
+
+    int device = 0;
+    cudaMemPool_t pool;
+    ck(cudaDeviceSynchronize());
+    ck(cudaGetDevice(&device));
+    ck(cudaDeviceGetDefaultMemPool(&pool, device));
+    ck(cudaMemPoolTrimTo(pool, 0));
+    const size_t before = tqllm::device_free_bytes();
+    if (before >= target) return;
+
+    int changed = 0;
+    // In-place tiled banks have no tiled backing for a reload.
+    if (!f_.expert_banks_tiled_in_place) {
+        ++f_.cp->rt.bank_epoch;  // Rebuilding can change device pointers even if it later throws.
+        if (f_.cache->has_layer_tiers()) {
+            const int topk = f_.cp->config.topk;
+            const int floor = std::max(int(slots_.size()) * topk, tqllm::flashnext::verify_slot_min(f_.drafts, topk));
+            changed = f_.cache->shrink_to_free(target - before, floor);
+        } else {
+            for (int layer : f_.cache->banks_lru()) {
+                if (tqllm::device_free_bytes() >= target) break;
+                vision_lent_[layer] = f_.cache->resident_experts(layer);
+                f_.cache->release_bank(layer);
+                ++changed;
+            }
+        }
+        ck(cudaMemPoolTrimTo(pool, 0));
+    }
+    const size_t after = tqllm::device_free_bytes();
+    if (changed) std::fprintf(stderr, "tqllm: vision: %d expert banks lent space; %zu MiB free for a %zu MiB workspace\n",
+                              changed, after / mib, (bytes + mib - 1) / mib);
+    require(after >= bytes, "vision: out of memory: need " + std::to_string((bytes + mib - 1) / mib) +
+            " MiB for image encoding, " + std::to_string(after / mib) + " MiB free");
 }
 
 void FlashNextEngine::arena_resize(size_t bytes) {
@@ -118,8 +179,7 @@ bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend) {
         if (fr < need && lend) {
             for (int l : f_.cache->banks_lru()) {
                 if (tqllm::device_free_bytes() >= need) break;
-                auto & keep = kv_lent_[l];
-                for (int e = 0; e < f_.cache->experts(); ++e) if (f_.cache->resident(l, e)) keep.push_back(e);
+                kv_lent_[l] = f_.cache->resident_experts(l);
                 f_.cache->release_bank(l);
                 cudaMemPool_t pool; ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0));
             }
@@ -215,11 +275,9 @@ void FlashNextEngine::pc_verify(const std::vector<int> & ids, int p) {
 void FlashNextEngine::set_prompt_images(const std::vector<PromptImage> & images) {
     S().img_pending_ = {};
     if (images.empty()) return;
+    check_vision_mode();
     const auto & cp = *f_.cp;
     auto * split = cp.run.split.get();
-    if (cp.run.experts) throw std::runtime_error("image input does not support --split experts");
-    if (split && (split->world() != 2 || slots_.size() != 1))
-        throw std::runtime_error("image input with --split layer requires two ranks and --np 1");
     const bool input_rank = !split || split->rank() == 0;
     const bool share_rows = split && f_.drafts > 0;
     const size_t width = size_t(cp.config.hidden);
@@ -227,8 +285,7 @@ void FlashNextEngine::set_prompt_images(const std::vector<PromptImage> & images)
     uint64_t transfer_bytes = 0;
     std::exception_ptr error;
     try {
-        require(cp.msec[0] > 0 && cp.msec[1] > 0 && cp.msec[2] > 0, "this model file has no M-RoPE sections (rope.dimension_sections): no image input");
-        require(!f_.drafter, "image input does not run with a DFlash2 drafter (manifest dflash=)");
+        check_vision_model();
         const uint64_t limit = std::min<uint64_t>(slot_context(), std::numeric_limits<int>::max());
         uint64_t end = 0;
         size_t rows = 0;
@@ -367,7 +424,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     auto prepare = [&](const auto & phase) {
         prepare_split_prefill_phase(two_rank_single_slot, agreed_failure, phase);
     };
-    static std::map<int, std::vector<int>> bank_keep;  // lent trunk banks: their resident experts before the prompt
     auto & checkpoint = *f_.cp; const auto & c = checkpoint.config;
     // a chat prompt (turn chunks) resumes only at a kept message start, never from the last reply's own state (live_)
     const bool chat = turns() && turn_prompt(prompt, f_.cp->run.im_start);
@@ -695,15 +751,16 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         // When every expert is already resident in VRAM, prefer a chunk that fits in free memory without borrowing
         // any expert banks (0 GB host streaming, 0 ms bank refill).
         bool all_resident = !turn && !f_.cp->run.split && f_.cp->run.tune.borrow == tqllm::BorrowMode::Auto && !f_.cp->run.tune.chunk_set;
+        std::vector<int> slot_of;
         for (int l = 0; l < c.layers && all_resident; ++l)
-            all_resident = f_.cache->bank_ready(l) && f_.cache->slots(l) >= c.experts;
+            all_resident = f_.cache->full_bank(l, slot_of);
         if (all_resident) {
             int unalloc_attn = 0;
             for (int l = 0; l < c.layers; ++l)
                 if (checkpoint.has_tensor("blk." + std::to_string(l) + ".indexer.k_proj.weight") && !S().model_->att[size_t(l)].k)
                     ++unalloc_attn;
             if (need_mtp && !S().model_->mtp_att.k) ++unalloc_attn;
-            const bool mtp_resident = !need_mtp || !f_.mtp_cache || (f_.mtp_cache->bank_ready(c.layers) && f_.mtp_cache->slots() >= c.experts);
+            const bool mtp_resident = !need_mtp || !f_.mtp_cache || f_.mtp_cache->full_bank(c.layers, slot_of);
             const size_t free_res = free_now();
             const int up256 = std::min(chunk_cap, std::max(min_chunk, ((T + 255) / 256) * 256));
             std::vector<int> cands;
@@ -863,17 +920,22 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         ops.bank_bytes = [this](int l) { return f_.cache->bank_bytes(l); };
         // A lent bank comes back with the experts it held before the prompt (the decode-warmed set): the answer routes
         // like the earlier answers, not like the prompt. A bank that held nothing takes the prompt's most-routed experts.
-        bank_keep.clear();
-        for (auto & [l, k] : kv_lent_) bank_keep[l] = std::move(k);  // grow_kept's lent banks come back with what they held
+        auto & bank_keep = S().borrowed_experts_;
+        bank_keep = kv_lent_;
+        for (const auto & [l, ids] : vision_lent_) if (!f_.cache->bank_ready(l)) bank_keep.try_emplace(l, ids);
         ops.release = [this](int l) {
-            auto & keep = bank_keep[l];
-            for (int e = 0; e < f_.cache->experts(); ++e) if (f_.cache->resident(l, e)) keep.push_back(e);
+            S().borrowed_experts_[l] = f_.cache->resident_experts(l);
             f_.cache->release_bank(l); };
         ops.refill = [this](int l) {
+            const auto & bank_keep = S().borrowed_experts_;
             const auto k = bank_keep.find(l);
             std::vector<int> top;
             if (k != bank_keep.end() && !k->second.empty()) top = k->second;
-            else { auto & m = *S().model_; const auto it = m.pf_refill.find(l); if (it == m.pf_refill.end()) return; top = it->second; }
+            else if (S().model_) {
+                const auto & routed = S().model_->pf_refill;
+                if (const auto it = routed.find(l); it != routed.end()) top = it->second;
+            }
+            if (top.empty()) return false;
             static const bool phases = tqllm::debug_cstr("profile_req") != nullptr;
             const auto t0 = std::chrono::steady_clock::now();
             const int cap = f_.cache->plan_slots(l);
@@ -885,22 +947,26 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             const auto ld = refill_load(std::min(top.size(), size_t(cap)), cap, f_.cache->experts(), f_.cp->run.split && !f_.cp->run.unified_memory);
             std::vector<int> later(top.begin() + long(ld.now), top.begin() + long(ld.now + ld.later));
             top.resize(ld.now); f_.cache->prepare(l, top);
-            if (!later.empty()) f_.cache->queue_refill(l, later); };
+            if (!later.empty()) f_.cache->queue_refill(l, later);
+            return f_.cache->bank_ready(l); };
         ops.free_bytes = free_now;
         S().ledger_ = std::make_unique<tqllm::BankLedger>(std::move(ops));
         std::vector<int> bankless; for (int l = 0; l < c.layers; ++l) if (!f_.cache->bank_ready(l) && f_.cache->has_layout(l)) bankless.push_back(l);
-        const auto ev0 = tqllm::borrow_banks(*S().ledger_, plan, borrow_all ? tqllm::BorrowMode::All : f_.cp->run.tune.borrow, f_.cp->run.tune.borrow_count, bankless); S().plan_catchup_bytes_ = plan.catchup_peak;
-        f_.cp->rt.trim_below = S().ledger_->borrowed_bytes() + (f_.mtp_cache ? f_.mtp_cache->peak_device_bytes() : 0) + (size_t(512) << 20);
-        auto ev = ev0;
-        for (const auto & [l, k] : kv_lent_) if (std::find(ev.begin(), ev.end(), l) == ev.end()) { S().ledger_->adopt(l); ev.push_back(l); }
+        auto & ledger = *S().ledger_;
+        tqllm::borrow_banks(ledger, plan, borrow_all ? tqllm::BorrowMode::All : f_.cp->run.tune.borrow, f_.cp->run.tune.borrow_count, bankless);
+        S().plan_catchup_bytes_ = plan.catchup_peak;
+        f_.cp->rt.trim_below = ledger.borrowed_bytes() + (f_.mtp_cache ? f_.mtp_cache->peak_device_bytes() : 0) + (size_t(512) << 20);
+        for (const auto & [l, k] : kv_lent_) ledger.adopt(l);
         kv_lent_.clear();
+        vision_lent_.clear();
+        const auto & borrowed = ledger.borrowed_layers();
         S().model_->pf_borrowed.assign(size_t(c.layers), 0);
-        if (!ev.empty()) ++f_.cp->rt.bank_epoch;
-        for (int l : ev) S().model_->pf_borrowed[size_t(l)] = 1;
-        if (!ev.empty() || tqllm::debug_on("mem"))
+        if (!borrowed.empty()) ++f_.cp->rt.bank_epoch;
+        for (int l : borrowed) S().model_->pf_borrowed[size_t(l)] = 1;
+        if (!borrowed.empty() || tqllm::debug_on("mem"))
             std::fprintf(stderr, "tqllm: prefill of %d tokens in %d chunks of %d%s: needs %.0f MB (chunk %.0f, catch-up %.0f), released %zu expert banks (%.0f MB), %.0f MB free, %.1f GB of experts to stream\n",
-                         T, plan.chunks, chunk, heads_parked ? " (heads parked)" : "", plan.need / 1048576.0, plan.trunk_peak / 1048576.0, plan.catchup_peak / 1048576.0, ev.size(),
-                         S().ledger_->borrowed_bytes() / 1048576.0, free_now() / 1048576.0, plan.host_copies / 1e9);
+                         T, plan.chunks, chunk, heads_parked ? " (heads parked)" : "", plan.need / 1048576.0, plan.trunk_peak / 1048576.0, plan.catchup_peak / 1048576.0, borrowed.size(),
+                         ledger.borrowed_bytes() / 1048576.0, free_now() / 1048576.0, plan.host_copies / 1e9);
     };
     const bool host_res = T > chunk && (need_mtp || !no_borrow);
     using pclk = std::chrono::steady_clock; double trunk_ms = 0, mtp_ms = 0; pclk::time_point p0;
