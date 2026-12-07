@@ -24,6 +24,8 @@ struct Pipe : tqllm::ByteChannel {
 struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     std::ostringstream o;
     size_t image_pointers = 0;
+    size_t loan_bytes = 0;
+    int returned_loans = 0;
     bool reject_images = false, images_pending = false;
     uint32_t step(uint32_t id, uint32_t pos, bool s, float *) override { o << "step " << id << ' ' << pos << ' ' << s << '\n'; return id + 1; }
     void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override {
@@ -38,6 +40,8 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     void set_continuation(int c) override { o << "continuation " << c << '\n'; }
     int slots() const override { return 4; }
     void select_slot(int s) override { o << "slot " << s << '\n'; }
+    int lend_device_memory(size_t bytes) override { loan_bytes = bytes; return 2; }
+    void return_device_memory() noexcept override { ++returned_loans; }
     void set_prompt_images(const std::vector<PromptImage> & ims) override {  // geometry only: the rows stay on rank 0
         if (reject_images && !ims.empty()) throw std::runtime_error("image attachment failed");
         images_pending = !ims.empty();
@@ -73,7 +77,23 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     uint32_t context() const override { return 1024; }
 };
 
+static void check_local_vision_loan() {
+    auto pipe = std::make_shared<Pipe>();
+    auto * serving = new Log, * follower = new Log;
+    tqllm::LockstepEngine rank0(std::unique_ptr<tqllm::Engine>(serving), pipe, 0);
+    tqllm::LockstepEngine rank1(std::unique_ptr<tqllm::Engine>(follower), pipe, 1);
+    const size_t bytes = size_t(1) << 30;
+    check(rank0.lend_device_memory(bytes) == 2 && serving->loan_bytes == bytes, "vision gets a loan from the serving rank");
+    rank0.return_device_memory();
+    check(serving->returned_loans == 1, "the serving rank returns the vision loan");
+    check(pipe->q.empty(), "vision loans send no lockstep messages");
+    check(rank1.lend_device_memory(bytes) == 0, "the follower does not lend memory to vision");
+    rank1.return_device_memory();
+    check(follower->loan_bytes == 0 && follower->returned_loans == 0, "the follower's engine is untouched");
+}
+
 int main() {
+    check_local_vision_loan();
     auto pipe = std::make_shared<Pipe>();
     auto * l0 = new Log, * l1 = new Log;
     tqllm::LockstepEngine r0(std::unique_ptr<tqllm::Engine>(l0), pipe, 0), r1(std::unique_ptr<tqllm::Engine>(l1), pipe, 1);
