@@ -85,8 +85,10 @@ void FlashNextEngine::refill_borrowed() {
 // The banks lend that room the way grow_kept lends the kept K/V's growth, and come back right after the encode.
 int FlashNextEngine::lend_device_memory(size_t bytes) {
     const auto lk = ep_lock();
-    if (!f_.cache || f_.cp->run.split) return 0;  // a layer split encodes on rank 0 only; its banks stay as the peers have them
-    if (f_.expert_banks_tiled_in_place) return 0;  // banks tiled in place at load have no tiled source to reload from
+    if (!f_.cache || f_.expert_banks_tiled_in_place) return 0;  // banks tiled in place at load have no tiled source to reload from
+    if (const auto & split = f_.cp->run.split) {
+        if (split->rank() != 0 || vision_mode_error() || vision_model_error()) return 0;
+    }
     { cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
     const size_t fr = tqllm::device_free_bytes();
     if (fr >= bytes) return 0;
@@ -131,16 +133,20 @@ void FlashNextEngine::return_device_memory() noexcept {
     }
 }
 
-void FlashNextEngine::check_vision_mode() const {
+const char * FlashNextEngine::vision_mode_error() const {
     const auto & run = f_.cp->run;
-    require(!run.experts, "image input does not support --split experts");
-    require(!run.split || (run.split->world() == 2 && slots_.size() == 1), "image input with --split layer requires two ranks and --np 1");
+    if (run.experts) return "image input does not support --split experts";
+    if (run.split && (run.split->world() != 2 || slots_.size() != 1))
+        return "image input with --split layer requires two ranks and --np 1";
+    return nullptr;
 }
 
-void FlashNextEngine::check_vision_model() const {
+const char * FlashNextEngine::vision_model_error() const {
     const auto & cp = *f_.cp;
-    require(cp.msec[0] > 0 && cp.msec[1] > 0 && cp.msec[2] > 0, "this model file has no M-RoPE sections (rope.dimension_sections): no image input");
-    require(!f_.drafter, "image input does not run with a DFlash2 drafter (manifest dflash=)");
+    if (cp.msec[0] <= 0 || cp.msec[1] <= 0 || cp.msec[2] <= 0)
+        return "this model file has no M-RoPE sections (rope.dimension_sections): no image input";
+    if (f_.drafter) return "image input does not run with a DFlash2 drafter (manifest dflash=)";
+    return nullptr;
 }
 
 void FlashNextEngine::arena_resize(size_t bytes) {
@@ -301,7 +307,7 @@ void FlashNextEngine::pc_verify(const std::vector<int> & ids, int p) {
 void FlashNextEngine::set_prompt_images(const std::vector<PromptImage> & images) {
     S().img_pending_ = {};
     if (images.empty()) return;
-    check_vision_mode();
+    if (const char * error = vision_mode_error()) throw std::runtime_error(error);
     const auto & cp = *f_.cp;
     auto * split = cp.run.split.get();
     const bool input_rank = !split || split->rank() == 0;
@@ -311,7 +317,7 @@ void FlashNextEngine::set_prompt_images(const std::vector<PromptImage> & images)
     uint64_t transfer_bytes = 0;
     std::exception_ptr error;
     try {
-        check_vision_model();
+        if (const char * message = vision_model_error()) throw std::runtime_error(message);
         const uint64_t limit = std::min<uint64_t>(slot_context(), std::numeric_limits<int>::max());
         uint64_t end = 0;
         size_t rows = 0;

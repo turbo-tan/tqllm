@@ -52,6 +52,8 @@ A bug-fix release on top of 2.1.2, with new Volta (V100) kernels, Unsloth UD-Q8_
   resolution. A failed image preparation keeps the cached prefix of a direct request and checks the CUDA context in the
   scheduler; banks already absent stay in the prefill borrow plan without counting their bytes twice, and a temporary
   prefill bank no longer lowers the layer's decode capacity. Banks tiled in place at load are not lent.
+- Flash-Next / Qwen4 images: with `--split layer` on two GPUs and `--np 1`, the serving rank can borrow expert banks
+  for image encoding when a long cached conversation leaves too little VRAM. It returns the banks after encoding.
 
 ### Docs
 - Mac guide: greedy DFlash2 output under `--exact on` equals plain decoding on M5 only; on M1-M4 it can differ (#163).

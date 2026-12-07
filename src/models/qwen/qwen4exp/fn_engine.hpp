@@ -56,8 +56,8 @@ struct FnServe {
 };
 class FlashNextEngine final : public tqllm::Engine {
     FnServe f_; uint32_t context_;
-    void check_vision_mode() const;
-    void check_vision_model() const;
+    const char * vision_mode_error() const;
+    const char * vision_model_error() const;
     std::vector<std::vector<int>> copy_history_;  // the last requests' prompt + output, latest last (copy drafts)
     // one sequence per slot (KV, recurrent and MTP state, sampling); weights, expert caches and scratch are shared
     struct SlotState {
