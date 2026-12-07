@@ -1,4 +1,4 @@
-// tests/image_format.cpp — the container sniff that lets a failed decode name the format.
+// tests/image_format.cpp - the container sniff that lets a failed decode name the format.
 //
 // Cases:                      what the file holds:
 //   png / jpeg / gif / bmp      the signature each container starts with (stb reads all four)

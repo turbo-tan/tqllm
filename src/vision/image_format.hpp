@@ -2,8 +2,8 @@
 // What container a picture arrives in, so a failed decode can say which one.
 //
 // stb_image reads PNG, JPEG, GIF, BMP and TGA (HDR, PSD, PIC and PNM are compiled out in
-// vision.cpp). Every other container — WebP and HEIC/AVIF above all, which is what a browser
-// saves and what a phone produces — fails at decode, and until now the only thing the caller
+// vision.cpp). Every other container - WebP and HEIC/AVIF above all, which is what a browser
+// saves and what a phone produces - fails at decode, and until now the only thing the caller
 // could say was "cannot decode image", with nothing about what the bytes actually were.
 //
 // Header only, no CUDA: the sniff is unit-tested without a GPU (tests/image_format.cpp).
