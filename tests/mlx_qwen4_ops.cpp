@@ -544,6 +544,29 @@ void test_combine_norm_and_router() {
     check(sw_err.item<float>() < 1e-3f, "router_topk_sh_sw");
     check(id2_err.item<uint32_t>() == 0, "moe_topk_sh_ids");
 
+    {  // 8-bit affine router (MLX "mlp.gate"): top-k weights vs dequantized reference (ids skipped: near ties),
+       // n == 1 bit-identical to row 0 of n == 2
+        auto q8 = mx::quantize(w_bf, 64, 8, "affine");
+        mx::eval(q8);
+        Qwen4Matrix r8{q8[0], q8[1], q8[2], 64, 8, "affine", std::nullopt};
+        auto w8 = mx::astype(mx::dequantize(q8[0], q8[1], q8[2], 64, 8, "affine"), mx::float32);
+        auto both8 = mx::matmul(x, mx::transpose(w8));
+        auto [rid8_unused, rwt8] = qwen4_moe_topk(mx::slice(both8, {0, 0}, {n, E}), topk);
+        auto rsw8 = mx::sigmoid(mx::slice(both8, {0, E}, {n, E + 1}));
+        auto [i2, w2, s2] = qwen4_router_topk_sh(x, r8, E, topk);
+        auto [i1, w1, s1] = qwen4_router_topk_sh(mx::slice(x, {0, 0}, {1, H}), r8, E, topk);
+        auto e_w = mx::max(mx::abs(mx::subtract(w2, rwt8)));
+        auto e_sw = mx::max(mx::abs(mx::subtract(s2, rsw8)));
+        auto e1_ids = mx::sum(mx::not_equal(i1, mx::slice(i2, {0, 0}, {1, topk})));
+        auto e1_w = mx::max(mx::abs(mx::subtract(w1, mx::slice(w2, {0, 0}, {1, topk}))));
+        auto e1_sw = mx::max(mx::abs(mx::subtract(s1, mx::slice(s2, {0, 0}, {1, 1}))));
+        mx::eval(e_w, e_sw, e1_ids, e1_w, e1_sw);
+        check(e_w.item<float>() < 1e-3f, "router_topk_sh_q8_wts");
+        check(e_sw.item<float>() < 1e-3f, "router_topk_sh_q8_sw");
+        check(e1_ids.item<uint32_t>() == 0 && e1_w.item<float>() == 0.0f && e1_sw.item<float>() == 0.0f,
+              "router_topk_sh_q8_n1_eq_n2");
+    }
+
     // Test fused qwen4_attn_prep + qwen4_attn_gate vs MLX reference & m=1 == m=9 parity
     {
         const int m = 9, ah = 16, akvh = 4, ahd = 256, arot = 64, qdim = ah * 2 * ahd, kdim = akvh * ahd;

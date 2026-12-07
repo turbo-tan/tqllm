@@ -1088,7 +1088,8 @@ inline std::array<mlx::core::array, 3> qwen4_router_topk_sh(const mlx::core::arr
     auto xin = (xmode != 0 || x.dtype() == mx::float32) ? mx::contiguous(x) : mx::contiguous(mx::astype(x, mx::float32));
     auto s = ok0 ? q4_eps_scalar(0.0f) : *rsh.scales;
     auto b = ok0 ? s : (mxfp4 ? *rsh.scales : *rsh.biases);
-    if (n >= 2 && n <= 8) {
+    // n == 1 with an 8-bit / dense router: one threadgroup would read all E + 1 rows alone; spread the rows instead
+    if ((n >= 2 || !ok4) && n <= 8) {
         static auto proj_kernel = mx::fast::metal_kernel(
             "tqllm_qwen4_router_proj_n", {"X", "W", "S", "B"}, {"Y"}, R"METAL(
     const uint tid = thread_position_in_threadgroup.x;

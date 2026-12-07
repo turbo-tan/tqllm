@@ -542,8 +542,6 @@ struct Qwen4::Impl {
         auto load_gguf_layer = [&](int l, bool is_full) -> LayerWeights {
             const std::string p = "blk." + std::to_string(l) + ".";
             auto sh_gate_inp = load_mat(p + "ffn_gate_inp_shexp.weight");
-            if (auto* v = std::get_if<mx::array>(&*sh_gate_inp.gguf); v && v->ndim() == 1)
-                *v = mx::reshape(*v, {1, hidden});
 
             LayerWeights layer{
                 is_full,
@@ -621,7 +619,6 @@ struct Qwen4::Impl {
                 hcfg.vocab_sizes = gguf_u64_arr(f, a + "ple.head_vocab_sizes");
                 hcfg.validate();
 
-                const int ple_dim = integer("embedding_length_per_layer_input");
                 const int ple_k = integer("ple.conv_kernel");
                 auto cv = load_vec(p + "ple_conv1d.weight");
                 if (cv.shape(0) == ple_k) cv = mx::transpose(cv);
@@ -634,7 +631,8 @@ struct Qwen4::Impl {
                 ple->table_gguf = load_host_table("per_layer_token_embd.weight");
                 ple->layer = l;
                 ple->kernel = ple_k;
-                ple->dim = ple_dim;
+                // embedding_length_per_layer_input is one head's width in llama.cpp GGUFs (128); the projections take all heads
+                ple->dim = int(ple->table_gguf->cols) * int(hcfg.offsets.size());
                 ple->hash = std::move(hcfg);
                 ple_hist = std::make_unique<PleTokenHistory>(ple->hash, size_t(context));
             }

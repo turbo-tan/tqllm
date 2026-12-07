@@ -48,6 +48,9 @@ mx::array load_plain_tensor(const GgufTensor& tensor, std::span<const uint8_t> p
 }
 Matrix load_matrix(const GgufTensor& tensor, std::span<const uint8_t> payload) {
     auto shape = checked_shape(tensor);
+    // llama.cpp writes one-row projections (Qwen4 ffn_gate_inp_shexp) as 1-D vectors: a [1, n] matrix
+    if (shape.size() == 1 && (tensor.type == GGML_F32 || tensor.type == GGML_F16 || tensor.type == GGML_BF16))
+        return mx::reshape(load_plain_tensor(tensor, payload), {1, shape[0]});
     if (shape.size() != 2) throw std::invalid_argument("linear weights must be a matrix");
     switch (tensor.type) {
         case GGML_F32: case GGML_F16: case GGML_BF16: return load_plain_tensor(tensor, payload);
