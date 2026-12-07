@@ -50,7 +50,7 @@ struct FailingImage final : tqllm::VisionEncoder {
     void set_token_limits(int, int) override {}
     tqllm::VisionImage preprocess(const uint8_t *, int, int) const override { return {}; }
     size_t encode_bytes(const tqllm::VisionImage &) const override { return 0; }
-    const float * encode(const tqllm::VisionImage &, int & nx, int & ny) override {
+    const float * encode(const tqllm::VisionImage &, int & nx, int & ny, const MakeRoom &) override {
         vision_entered = true;
         if (attach) {
             if (cudaMalloc(&embedding, size_t(embd()) * sizeof(float)) != cudaSuccess)

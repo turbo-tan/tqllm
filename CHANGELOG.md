@@ -12,9 +12,12 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   draft was rejected, also on later short requests (RTX 3090, 200K context, 32K-token prompt: 3 of 596 drafts kept,
   108.8 tok/s; now 331 of 600, 207.1 tok/s; same text). The MTP block's attention now reads BF16, and a kept sequence
   grows its MTP rows at the BF16 stride.
-- Flash-Next / Qwen4: make room for the image encoder before prefill when a long cached conversation fills device
-  memory. Only the serving rank borrows VRAM from its expert banks. If CUDA still cannot allocate the image workspace,
-  release its partial buffers and retry once with more headroom, keeping the image resolution.
+- Flash-Next / Qwen4 images (#159 by @fdematos, rebased onto #165): with `--np > 1` the scheduler encodes images on its
+  engine thread and lends expert banks there too (#165 did so at `--np 1`). If CUDA still cannot allocate the image
+  workspace, the encoder releases its partial buffers, asks for 512 MiB more and retries once, keeping the image
+  resolution. A failed image preparation keeps the cached prefix of a direct request and checks the CUDA context in the
+  scheduler; banks already absent stay in the prefill borrow plan without counting their bytes twice, and a temporary
+  prefill bank no longer lowers the layer's decode capacity. Banks tiled in place at load are not lent.
 
 ## 2.1.2 (2026-12-06)
 

@@ -998,9 +998,9 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
             int w = 0, h = 0, nx = 0, ny = 0;
             if (!base64_decode(url, comma + 1, bytes) || !tqllm::decode_image(bytes.data(), bytes.size(), rgb, w, h))
                 return "cannot decode image";
-            const auto im = v->enc->preprocess(rgb.data(), w, h);
-            if (room) lent.n += room->lend_device_memory(v->enc->encode_bytes(im));
-            const float * e = v->enc->encode(im, nx, ny);
+            tqllm::VisionEncoder::MakeRoom make_room;
+            if (room) make_room = [&lent](size_t need, size_t extra) { lent.n += lent.m->lend_device_memory(need + extra); };
+            const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny, make_room);
             const size_t n = size_t(nx) * size_t(ny) * size_t(v->enc->embd());
             float * d = nullptr;
             if (cudaMalloc(&d, n * sizeof(float)) != cudaSuccess) return "out of device memory for image embeddings";

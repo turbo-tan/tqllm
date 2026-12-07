@@ -71,6 +71,7 @@ void FlashNextEngine::refill_borrowed() {
 int FlashNextEngine::lend_device_memory(size_t bytes) {
     const auto lk = ep_lock();
     if (!f_.cache || f_.cp->run.split) return 0;  // a layer split encodes on rank 0 only; its banks stay as the peers have them
+    if (f_.expert_banks_tiled_in_place) return 0;  // banks tiled in place at load have no tiled source to reload from
     { cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
     const size_t fr = tqllm::device_free_bytes();
     if (fr >= bytes) return 0;
