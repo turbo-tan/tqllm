@@ -2,6 +2,7 @@
 
 #include "dequant.hpp"
 #include "gguf.hpp"
+#include "vision_plan.hpp"
 #include "vision_kernels.cuh"
 
 #include <cublas_v2.h>
@@ -222,7 +223,26 @@ public:
         return im;
     }
 
+    size_t encode_bytes(const VisionImage & im) const override {
+        return vision_encode_need(shape(), (im.w / patch) * (im.h / patch));
+    }
+
     const float * encode(const VisionImage & im, int & nx, int & ny) override {
+        // a failed encode (cudaMalloc out of memory, a cuBLAS error) gives its buffers back too: they were held until the
+        // next image, beside the prefill that the failed request's caller may still run
+        try {
+            return encode_impl(im, nx, ny);
+        } catch (...) {
+            (void) cudaStreamSynchronize(st);
+            (void) cudaGetLastError();
+            release_scratch();
+            d_out = Dev();  // no caller reads it after a throw
+            throw;
+        }
+    }
+
+private:
+    const float * encode_impl(const VisionImage & im, int & nx, int & ny) {
         const int pw = im.w / patch, ph = im.h / patch;
         if (pw % merge || ph % merge || pw <= 0 || ph <= 0) throw std::runtime_error("vision: image not aligned");
         const int N = pw * ph, kk = 3 * patch * patch, D = n_embd, hd = D / n_head;
@@ -303,7 +323,6 @@ public:
         return d_out.as<float>();
     }
 
-private:
     cudaStream_t st;
     cublasHandle_t blas = nullptr;
     int n_embd = 0, n_ff = 0, n_layer = 0, n_head = 0, patch = 0, proj = 0, merge = 2, pos_side = 0;
@@ -334,19 +353,20 @@ private:
         L.b = up(host_f32(f, p + ".bias", size_t(out)));
         return L;
     }
+    VisionShape shape() const { return {n_embd, n_ff, patch, proj, merge, QB}; }
     void reserve(int N) {
         if (N <= cap) return;
-        const size_t D = size_t(n_embd), kk = size_t(3) * patch * patch;
-        d_cols = Dev(size_t(N) * kk * 4);
-        d_pos = Dev(size_t(N) * 2 * 4);
-        d_x = Dev(size_t(N) * D * 4);
-        d_t = Dev(size_t(N) * D * 4);
-        d_qkv = Dev(size_t(N) * 3 * D * 4);
-        d_a = Dev(size_t(N) * D * 4);
-        d_f = Dev(size_t(N) * std::max<size_t>(n_ff, D) * 4);
-        d_h = Dev(size_t(N) * std::max<size_t>(n_ff, 4 * D) * 2);
-        d_s = Dev(size_t(QB) * N * 4);
-        d_out = Dev(size_t(N / 4) * proj * 4);
+        const VisionBuffers b = vision_buffers(shape(), N);
+        d_cols = Dev(b.cols);
+        d_pos = Dev(b.pos);
+        d_x = Dev(b.x);
+        d_t = Dev(b.t);
+        d_qkv = Dev(b.qkv);
+        d_a = Dev(b.a);
+        d_f = Dev(b.f);
+        d_h = Dev(b.h);
+        d_s = Dev(b.s);
+        d_out = Dev(b.out);
         cap = N;
     }
     // The activation buffers are sized for the largest image seen and were never given back, so a process that
@@ -355,8 +375,8 @@ private:
     // re-allocating ten buffers, so they are handed back as soon as the encode is done and the next image allocates
     // for its own size. An --image-max-tokens of 4096 made it roughly 1.5 GB.
     // d_out is deliberately NOT freed: encode() returns a pointer into it, and the caller reads it after we return.
+    // Unconditional: a reserve() that failed part way left cap at 0 with some buffers already made.
     void release_scratch() {
-        if (!cap) return;
         d_cols = Dev();
         d_pos = Dev();
         d_x = Dev();

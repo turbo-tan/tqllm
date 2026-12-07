@@ -69,6 +69,8 @@ std::string Model::fit_note() const { return impl_->e->note; }
 std::string Model::kernels() const { return impl_->e->kernels(); }
 void Model::select_slot(int slot) { impl_->e->select_slot(slot); }
 void Model::set_prompt_images(const std::vector<PromptImage> & images) { impl_->e->set_prompt_images(images); }
+int Model::lend_device_memory(size_t bytes) { return impl_->e->lend_device_memory(bytes); }
+void Model::return_device_memory() noexcept { impl_->e->return_device_memory(); }
 void Model::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft) {
     impl_->e->spec_begin(prompt, count, draft);
 }

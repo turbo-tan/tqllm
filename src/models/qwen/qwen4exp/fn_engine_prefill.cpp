@@ -57,6 +57,56 @@ void FlashNextEngine::refill_borrowed() {
     led.reset();
 }
 
+// The vision encode runs before the request's prefill, outside its plan: with a long conversation kept on the device only
+// ~300 MB are free beside the banks (RTX 3090, Qwen4-35B-A3B, 55K tokens kept), and a 4096-token image needs ~1.1 GB.
+// The banks lend that room the way grow_kept lends the kept K/V's growth, and come back right after the encode.
+int FlashNextEngine::lend_device_memory(size_t bytes) {
+    const auto lk = ep_lock();
+    if (!f_.cache || f_.cp->run.split) return 0;  // a layer split encodes on rank 0 only; its banks stay as the peers have them
+    { cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
+    const size_t fr = tqllm::device_free_bytes();
+    if (fr >= bytes) return 0;
+    int n = 0; size_t lent = 0;
+    for (int l : f_.cache->banks_lru()) {
+        if (tqllm::device_free_bytes() >= bytes) break;
+        auto & keep = kv_lent_[l];
+        for (int e = 0; e < f_.cache->experts(); ++e) if (f_.cache->resident(l, e)) keep.push_back(e);
+        lent += f_.cache->bank_bytes(l);
+        f_.cache->release_bank(l); ++n;
+        cudaMemPool_t pool; ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0));
+    }
+    if (n) ++f_.cp->rt.bank_epoch;
+    std::fprintf(stderr, "tqllm: image encode needs %zu MB, %zu MB free: lent %d expert banks (%zu MB), %zu MB free\n", bytes >> 20, fr >> 20, n,
+                 lent >> 20, tqllm::device_free_bytes() >> 20);
+    return n;
+}
+
+void FlashNextEngine::return_device_memory() noexcept {
+    const auto lk = ep_lock();
+    if (kv_lent_.empty()) return;
+    using pclk = std::chrono::steady_clock; const auto t0 = pclk::now();
+    const size_t n = kv_lent_.size();
+    try {
+        (void) cudaDeviceSynchronize();
+        { cudaMemPool_t pool; ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
+        // as the prefill's refill (ops.refill): the bank is rebuilt at the slots the free memory gives it now, loaded with
+        // as many of its held experts as refill_load says (prepare refuses more experts than the bank has slots)
+        for (auto it = kv_lent_.begin(); it != kv_lent_.end(); it = kv_lent_.erase(it)) {
+            auto & top = it->second;
+            if (top.empty()) continue;
+            const int cap = f_.cache->plan_slots(it->first);
+            top.resize(refill_load(std::min(top.size(), size_t(cap)), cap, f_.cache->experts(), false).now);
+            f_.cache->prepare(it->first, top);
+        }
+        f_.cache->wait_misses(); ck(cudaDeviceSynchronize()); ++f_.cp->rt.bank_epoch;
+        std::fprintf(stderr, "tqllm: refilled %zu of %zu lent expert banks in %.0f ms\n", n, n,
+                     std::chrono::duration<double, std::milli>(pclk::now() - t0).count());
+    } catch (const std::exception & e) {  // the rest stay in kv_lent_: the next prefill's plan adopts them, or its refill
+        (void) cudaGetLastError(); ++f_.cp->rt.bank_epoch;
+        std::fprintf(stderr, "tqllm: %zu of %zu lent expert banks refilled (%s); the rest refill with the next prompt\n", n - kv_lent_.size(), n, e.what());
+    }
+}
+
 void FlashNextEngine::arena_resize(size_t bytes) {
     if (f_.arena.base) {
         if (f_.arena.size == bytes) return;
