@@ -486,7 +486,8 @@ void launch_nvfp4_grouped(const uint8_t * wg, const uint8_t * auxg, const uint8_
                           uint8_t * acodes, uint8_t * ascales, __nv_bfloat16 * y, cudaStream_t s) {
     constexpr size_t smem = sizeof(Nvfp4Smem<GU, BN_T, M_TILES, BK_T>);
     static const bool attr = [] {
-        tqllm_dev::set_dyn_smem(nvfp4_grouped_k<GU, BN_T, M_TILES, BK_T>, smem, "nvfp4_grouped_k");
+        tqllm_dev::set_dyn_smem(nvfp4_grouped_k<GU, BN_T, M_TILES, BK_T>, sizeof(Nvfp4Smem<GU, BN_T, M_TILES, BK_T>),
+                                "nvfp4_grouped_k");
         return true;
     }();
     (void) attr;
