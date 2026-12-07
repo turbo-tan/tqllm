@@ -17,7 +17,7 @@ struct TpChannel final : tqllm::ByteChannel {  // the lockstep calls go over the
 };
 std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, const std::string & tokenizer, uint32_t context, int slots,
                                               const tqllm::EngineOptions & o) {
-    FnConfig cfg; cfg.exact = o.exact; cfg.prompt_cache = o.prompt_cache; cfg.prompt_cache_set = o.prompt_cache_set; cfg.prompt_park = o.prompt_park;
+    FnConfig cfg; cfg.exact = o.exact; cfg.prompt_cache = o.prompt_cache; cfg.prompt_cache_set = o.prompt_cache_set; cfg.prompt_park = o.prompt_park; cfg.turn_fast = o.turn_fast;
     cfg.ablate = o.ablate; cfg.draft_model = o.draft_model; cfg.draft_vocab = o.draft_vocab; cfg.qsa_from = o.qsa_from; cfg.kv = o.kv;
     if (!tokenizer.empty() && (o.prompt_cache || !o.prompt_cache_set)) {  // turn chunks (decode_rules.hpp): the message-start token
         tqllm::Tokenizer tok; tok.load(tokenizer); cfg.im_start = tok.special_id("<|im_start|>");

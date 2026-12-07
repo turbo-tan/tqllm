@@ -181,6 +181,7 @@ struct FnConfig {
     int prompt_park = -1;       // --prompt-park N: kept states parked outside the slots (0: off; -1: 4 x slots), at most 4 GB
     int qsa_from = 0;           // --qsa-from N: sparse attention past N keys (0: model top_k 2048)
     uint32_t im_start = ~0u;    // the chat template's message-start token: with the prompt cache, chat prompts prefill in turn chunks
+    bool turn_fast = false;     // --turn-chunks fast: turn prompts in plain chunks, cut only at the kept message start (turn_fast_piece_end)
     std::string ablate;         // --ablate FILE: directional ablation directions and weights (TQAB, fn_ablate.hpp); empty: off
     std::string draft_model, draft_vocab;  // --model-draft / --draft-vocab CLI overrides when opening a GGUF directly
     std::string kv;             // --kv FORMAT: attention KV format (empty: TQFN_KV env / auto)

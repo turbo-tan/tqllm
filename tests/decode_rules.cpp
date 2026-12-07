@@ -895,6 +895,18 @@ int main() {
                     check(prompt_step_rows(false, live, t, n, 9216) == reused_read_rows(live, t, n, 9216),
                           "other prompts: reused_read_rows, as before");
     }
+    {   // --turn-chunks fast: plain chunks from the read's start, cut at the kept message start; short pieces in decode steps
+        auto pieces = [](int from, int P, int ch, int kept) {
+            std::vector<int> e; for (int b = from; b < P; b = e.back()) e.push_back(turn_fast_piece_end(from, b, P, ch, kept)); return e; };
+        // 33K in 200 short messages, the generation prompt at 32990: two grid chunks and the rest, then 8-row steps
+        check(pieces(0, 32999, 16384, 32990) == std::vector<int>({16384, 32768, 32990, 32999}),
+              "200 messages: 16K chunks over the message starts, cut at the kept start, the generation prompt whole");
+        check(pieces(32990, 33040, 16384, 33030) == std::vector<int>({32998, 33006, 33014, 33022, 33030, 33038, 33040}),
+              "a short follow-up: decode steps, no plan");
+        check(pieces(0, 1000, 256, 0) == std::vector<int>({256, 512, 768, 1000}), "no kept start: the plain grid");
+        check(turn_fast_has_long(0, 32999, 32990) && !turn_fast_has_long(32990, 33040, 33030) && turn_fast_has_long(100, 500, 0) &&
+              turn_fast_has_long(0, 400, 300) && !turn_fast_has_long(0, 400, 200), "a layer-major piece when a part has kTurnShort tokens or more");
+    }
     {   // 12-05: a DFlash2-only Qwen4 server (no MTP head) answered four requests at once with HTTP 500 ("MTP not loaded")
         check(batched_spec_step(4, 3, false, true), "MTP loaded: four sequences share one pass");
         check(!batched_spec_step(4, 3, false, false), "no MTP head (DFlash2 only): sequences step one at a time");

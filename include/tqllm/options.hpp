@@ -38,6 +38,9 @@ struct EngineOptions {
                                 // part of a new prompt past the shared prefix (on with --kv-compact)
     bool prompt_cache_set = false;  // --prompt-cache given: without it an engine may choose by memory fit (Flash-Next on unified
                                     // memory with --exact off, decode_rules.hpp prompt_cache_by_fit)
+    bool turn_fast = false;  // --turn-chunks fast: chat prompts prefill in plain chunks (cut only at the kept message start),
+                             // not restarted at every message start: as fast as one message, but a resumed turn can differ in its
+                             // last bits from a cold read of the same prompt (exact, the default: the same bits)
     int prompt_park = -1;       // --prompt-park N: kept conversation states parked outside the slots (host memory), so a
                                 // follow-up resumes after its slot served others; -1: from memory, 0: off
     bool kv_stage = true;  // --kv-stage on|off: with --kv-host, old positions move to host and are staged back per layer at
