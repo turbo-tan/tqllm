@@ -18,6 +18,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   resolution. A failed image preparation keeps the cached prefix of a direct request and checks the CUDA context in the
   scheduler; banks already absent stay in the prefill borrow plan without counting their bytes twice, and a temporary
   prefill bank no longer lowers the layer's decode capacity. Banks tiled in place at load are not lent.
+- Flash-Next / Qwen4 images: with `--split layer` on two GPUs and `--np 1`, the serving rank can borrow expert banks
+  for image encoding when a long cached conversation leaves too little VRAM. It returns the banks after encoding.
 
 ## 2.1.2 (2026-12-06)
 
