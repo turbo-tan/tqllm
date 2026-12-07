@@ -92,12 +92,16 @@ DYLD_LIBRARY_PATH="$HOME/.local/mlx-tqllm/lib" ./build/tqserve \
 
 Open `http://localhost:8086/` for the monitor; applications use `http://localhost:8086/v1`.
 
-- `--exact on` is the default: greedy output with the drafter is the same as plain decoding, token for token.
+- `--exact on` is the default. On an M5 (GPU Neural Accelerators) greedy output with the drafter is the same as plain
+  decoding, token for token. On M1-M4 the drafter's multi-token verify uses different Metal kernels from one-token decode,
+  so greedy DFlash2 output can differ from plain decoding after a few dozen tokens (#163); run without `-md` when you
+  need plain-decoding output on those Macs.
 - A thinking budget (`--thinking-budget N`) closes the thinking after N tokens and continues the answer on the
   request's own state: only the closing tag is prefilled, not the whole prompt and thinking again.
 - `--exact off` adds the measured approximations (int8 KV cache from 32K keys and an 8-bit query in attention).
 - The server picks the KV cache format per request from free memory: BF16 while it fits, int8 when it does not
-  (one `WARN` line under `--exact on`). On a 48 GB Mac a 256K-token prompt runs with an int8 cache.
+  (one `WARN` line under `--exact on`; the int8 cache changes the text). On a 48 GB Mac a 256K-token prompt runs with an
+  int8 cache.
 
 ## Memory (48 GB M5 Pro, mlx-community 4-bit + drafter)
 
