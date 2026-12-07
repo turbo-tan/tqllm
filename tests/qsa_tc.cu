@@ -32,8 +32,8 @@ int main() {
         cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice); cudaMemcpy(dp, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dval, val.data(), val.size(), cudaMemcpyHostToDevice);
         tqllm_cuda::QsaDeviceSelection sel; sel.positions = dp; sel.valid = dval; sel.width = width;
-        std::vector<float> out[4]; float us[4]; float * dsc, * dinv; cudaMalloc(&dsc, size_t(tokens) * heads * width * 4); cudaMalloc(&dinv, size_t(tokens) * heads * 4);
-        for (int mode = 0; mode < 4; ++mode) {
+        std::vector<float> out[5]; float us[5]; float * dsc, * dinv; cudaMalloc(&dsc, size_t(tokens) * heads * width * 4); cudaMalloc(&dinv, size_t(tokens) * heads * 4);
+        for (int mode = 0; mode < 5; ++mode) {
             tqllm_cuda::qsa_set_tc(mode);  // 0 grouped, 1 tensor cores 4 warps, 2 tensor cores 8 warps
             tqllm_cuda::qsa_attention_grouped(dq, dk, dv, sel, dsc, dinv, dout, tokens, cells - tokens, heads, kvh, dim, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("CUDA error\n"); return 1; }
@@ -48,7 +48,11 @@ int main() {
         ok = ok && rel < 2e-2;
         const bool same = std::memcmp(out[1].data(), out[2].data(), q.size() * 4) == 0;  // 8 warps: the same values as 4
         const bool pipe = std::memcmp(out[2].data(), out[3].data(), q.size() * 4) == 0;  // overlapped gathers: the same values
-        ok = ok && same && pipe;
+        double rel4 = 0;
+        for (size_t i = 0; i < q.size(); ++i) rel4 = std::max(rel4, double(std::fabs(out[4][i] - out[0][i])));
+        rel4 /= std::max(den, 1e-30);
+        ok = ok && same && pipe && rel4 < 2e-2;
+        std::printf("QSA prefill width %d tokens %d: fast TK64 %.1f us vs 8w %.1f us (%.2fx), max rel err %.2e\n", width, tokens, us[4], us[2], us[2] / us[4], rel4);
         std::printf("QSA prefill width %d tokens %d: overlapped gathers %.1f us vs %.1f us (%.2fx), %s\n", width, tokens, us[3], us[2], us[2] / us[3], pipe ? "bit-identical" : "DIFFERENT");
         std::printf("QSA prefill width %d tokens %d: tensor-core 4 warps %.1f us, 8 warps %.1f us (%.2fx), %s\n", width, tokens, us[1], us[2], us[1] / us[2], same ? "bit-identical" : "DIFFERENT");
         std::printf("QSA prefill width %d tokens %d: grouped %.1f us, tensor-core %.1f us (%.2fx), max rel err %.2e\n",
@@ -104,7 +108,77 @@ int main() {
                     pos, tokens, us_dense, us_split, us_split / us_dense, rel, same ? "bit-identical" : "DIFFERENT");
         cudaFree(dws); cudaFree(dsc); cudaFree(dinv); cudaFree(dk); cudaFree(dv); cudaFree(dq); cudaFree(dout); cudaFree(dp); cudaFree(dval);
     }
-    tqllm_cuda::qsa_set_tc(3);
+    // G=8, width=2051 (Flash-Next Qwen4-35B-A3B shape): exercises 4-token grouped union QSA (qsa_prefill_tc_grp4_k<8>)
+    {
+        const int g8_heads = 16, g8_kvh = 2, g8_width = 2051, g8_tokens = 128, g8_cells = 8192;
+        std::mt19937 rng(4242);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<__nv_bfloat16> k(size_t(g8_cells) * g8_kvh * dim), v(k.size());
+        for (auto & x : k) x = __float2bfloat16(nd(rng));
+        for (auto & x : v) x = __float2bfloat16(nd(rng));
+        std::vector<float> q(size_t(g8_tokens) * g8_heads * dim);
+        for (auto & x : q) x = 0.2f * nd(rng);
+        std::vector<int32_t> pos(size_t(g8_tokens) * g8_width);
+        std::vector<uint8_t> val(pos.size());
+        std::uniform_int_distribution<int> pp(0, g8_cells - 1);
+        for (int t = 0; t < g8_tokens; ++t) {
+            for (int r = 0; r < g8_width; ++r) {
+                // mimic mostly shared blocks + unique per token, unique positions per token
+                pos[size_t(t) * g8_width + r] = (r < 1900) ? (r * 3) : pp(rng);
+                val[size_t(t) * g8_width + r] = (r < 2048) ? 1 : 0;
+            }
+            // guarantee uniqueness of valid positions per token
+            std::vector<char> seen(g8_cells, 0);
+            for (int r = 0; r < g8_width; ++r) if (val[size_t(t) * g8_width + r]) {
+                int p = pos[size_t(t) * g8_width + r];
+                if (p < 0 || p >= g8_cells || seen[p]) val[size_t(t) * g8_width + r] = 0;
+                else seen[p] = 1;
+            }
+        }
+        __nv_bfloat16 * dk, * dv; float * dq, * dout, * dsc, * dinv; int32_t * dp; uint8_t * dval;
+        cudaMalloc(&dk, k.size() * 2); cudaMalloc(&dv, v.size() * 2); cudaMalloc(&dq, q.size() * 4); cudaMalloc(&dout, q.size() * 4);
+        cudaMalloc(&dp, pos.size() * 4); cudaMalloc(&dval, val.size());
+        cudaMalloc(&dsc, size_t(g8_tokens) * g8_heads * g8_width * 4); cudaMalloc(&dinv, size_t(g8_tokens) * g8_heads * 4);
+        cudaMemcpy(dk, k.data(), k.size() * 2, cudaMemcpyHostToDevice); cudaMemcpy(dv, v.data(), v.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice); cudaMemcpy(dp, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dval, val.data(), val.size(), cudaMemcpyHostToDevice);
+        tqllm_cuda::QsaDeviceSelection sel{dp, dval, g8_width};
+        std::vector<float> ref(q.size()), got(q.size());
+        tqllm_cuda::qsa_set_tc(0);
+        tqllm_cuda::qsa_attention_grouped(dq, dk, dv, sel, dsc, dinv, dout, g8_tokens, g8_cells - g8_tokens, g8_heads, g8_kvh, dim, nullptr);
+        cudaDeviceSynchronize(); cudaMemcpy(ref.data(), dout, q.size() * 4, cudaMemcpyDeviceToHost);
+        tqllm_cuda::qsa_set_tc(4);
+        tqllm_cuda::qsa_attention_grouped(dq, dk, dv, sel, dsc, dinv, dout, g8_tokens, g8_cells - g8_tokens, g8_heads, g8_kvh, dim, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("G=8 grp4 CUDA error\n"); return 1; }
+        cudaMemcpy(got.data(), dout, q.size() * 4, cudaMemcpyDeviceToHost);
+        double num = 0, den = 0;
+        for (size_t i = 0; i < q.size(); ++i) { num = std::max(num, double(std::fabs(got[i] - ref[i]))); den = std::max(den, double(std::fabs(ref[i]))); }
+        const double rel = num / std::max(den, 1e-30);
+        ok = ok && rel < 2e-2;
+        auto time_grp = [&](int runs) {
+            cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+            for (int i = 0; i < 3; ++i) tqllm_cuda::qsa_attention_grouped(dq, dk, dv, sel, dsc, dinv, dout, g8_tokens, g8_cells - g8_tokens, g8_heads, g8_kvh, dim, nullptr);
+            cudaEventRecord(a);
+            for (int i = 0; i < runs; ++i) tqllm_cuda::qsa_attention_grouped(dq, dk, dv, sel, dsc, dinv, dout, g8_tokens, g8_cells - g8_tokens, g8_heads, g8_kvh, dim, nullptr);
+            cudaEventRecord(b); cudaEventSynchronize(b);
+            float ms = 0.f; cudaEventElapsedTime(&ms, a, b); cudaEventDestroy(a); cudaEventDestroy(b);
+            return ms * 1e3 / runs;
+        };
+        const double us_grp = time_grp(20);
+        std::printf("QSA G=8 grp4 width %d tokens %d: max rel err %.2e (%.1f us)\n", g8_width, g8_tokens, rel, us_grp);
+        tqllm_cuda::qsa_set_tc(8);
+        tqllm_cuda::qsa_attention_grouped(dq, dk, dv, sel, dsc, dinv, dout, g8_tokens, g8_cells - g8_tokens, g8_heads, g8_kvh, dim, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("G=8 grp8 CUDA error\n"); return 1; }
+        cudaMemcpy(got.data(), dout, q.size() * 4, cudaMemcpyDeviceToHost);
+        double num8 = 0;
+        for (size_t i = 0; i < q.size(); ++i) num8 = std::max(num8, double(std::fabs(got[i] - ref[i])));
+        const double rel8 = num8 / std::max(den, 1e-30);
+        ok = ok && rel8 < 2e-2;
+        const double us_grp8 = time_grp(20);
+        std::printf("QSA G=8 grp8 width %d tokens %d: max rel err %.2e (%.1f us)\n", g8_width, g8_tokens, rel8, us_grp8);
+        cudaFree(dsc); cudaFree(dinv); cudaFree(dk); cudaFree(dv); cudaFree(dq); cudaFree(dout); cudaFree(dp); cudaFree(dval);
+    }
+    tqllm_cuda::qsa_set_tc(4);
     std::printf(ok ? "QSA_TC PASS\n" : "QSA_TC FAIL\n");
     return ok ? 0 : 1;
 }

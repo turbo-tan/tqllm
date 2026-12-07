@@ -75,6 +75,14 @@ int main() {
         const std::vector<int32_t> golden = {2, 14, 27, 41, 3, 12, 26, 56, 3, 19, 36, 42,
                                             8, 19, 27, 49, 7, 15, 32, 55, 6, 14, 28, 48};
         PleTokenHistory history(c.ple, 128);
+        {
+            PleTokenHistory peeked(c.ple, 128);
+            peeked.append_batch({tokens[0], tokens[1]});
+            const std::vector<int32_t> rest(tokens.begin() + 2, tokens.end());
+            const auto peek = peeked.peek_batch(rest);
+            require(peeked.size() == 2, "peek_batch appended");
+            require(peek == peeked.append_batch(rest), "peek_batch rows differ from append_batch");
+        }
         require(history.append_batch(tokens) == golden, "PLE hash differs from independent golden rows");
         auto big_hash = c.ple; big_hash.multipliers = {23703573157769, 20109073645365, 8052911324071};
         PleTokenHistory overflow(big_hash, 8);

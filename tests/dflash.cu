@@ -1,4 +1,5 @@
 // DFlash2 kernels vs CPU references.
+#include "attention_gen.cuh"
 #include "attn_route.hpp"
 #include "dflash_kernels.cuh"
 #include "qwen2_kernels.cuh"
@@ -188,7 +189,7 @@ int main() {
     { // u4h_topk16 & k3_topk16 vs matvec + topk16_big (1 col and 7 cols, tail rows)
         const int rows = 40963, k = 2048;
         std::vector<int8_t> w8h(size_t(rows) * k);
-        std::vector<__half> sch(size_t(rows) * (k / 16)), xhh(size_t(7) * k);
+        std::vector<__half> sch(size_t(rows) * (k / 16)), xhh(size_t(11) * k);
         for (size_t i = 0; i < w8h.size(); ++i) w8h[i] = int8_t((i * 17 + i / 31) % 255 - 127);
         for (size_t i = 0; i < sch.size(); ++i) sch[i] = __float2half(0.01f * (1.f + float(i % 19)));
         std::mt19937 rng_topk(42);
@@ -204,35 +205,45 @@ int main() {
         cudaMalloc(&dsm, size_t(pad_rows) * (k / 32) * sizeof(__half2));
         cudaMalloc(&dw3, size_t(pad_rows) * (k / 256) * 96);
         cudaMalloc(&dkr, size_t(pad_rows) * (k / 256) * 20);
-        cudaMalloc(&dlog, size_t(7) * rows * sizeof(float));
-        cudaMalloc(&dv_ref, 7 * 16 * sizeof(float)); cudaMalloc(&dv_fus, 7 * 16 * sizeof(float));
-        cudaMalloc(&di_ref, 7 * 16 * sizeof(uint32_t)); cudaMalloc(&di_fus, 7 * 16 * sizeof(uint32_t));
-        cudaMalloc(&scr_big, size_t(7) * 64 * 16 * 8);
-        cudaMalloc(&scr_fus, tqllm_cuda::u4h_topk16_scratch_bytes(7));
+        cudaMalloc(&dlog, size_t(11) * rows * sizeof(float));
+        cudaMalloc(&dv_ref, 11 * 16 * sizeof(float)); cudaMalloc(&dv_fus, 11 * 16 * sizeof(float));
+        cudaMalloc(&di_ref, 11 * 16 * sizeof(uint32_t)); cudaMalloc(&di_fus, 11 * 16 * sizeof(uint32_t));
+        cudaMalloc(&scr_big, size_t(11) * 64 * 16 * 8);
+        cudaMalloc(&scr_fus, tqllm_cuda::u4h_topk16_scratch_bytes(11));
         tqllm_cuda::u4h_from_i8h(dw8, dsc, dw4, dsm, int64_t(nel), nullptr);
         tqllm_cuda::k3_from_i8h(dw8, dsc, dw3, dkr, int64_t(rows / 16 * 16) * k, nullptr);
         bool ok_u4 = true, ok_k3 = true;
-        std::vector<float> u4_ref_v; std::vector<uint32_t> u4_ref_i;
-        for (int nc : {1, 7}) {
+        std::vector<float> u4_ref_v[2], k3_ref_v; std::vector<uint32_t> u4_ref_i[2], k3_ref_i;
+        for (int nc : {1, 7, 11}) {
             tqllm_cuda::u4h_matvec(dw4, dsm, dx, dlog, rows, k, nc, nullptr);
             tqllm_cuda::topk16_big(dlog, rows, nc, dv_ref, di_ref, scr_big, nullptr);
             tqllm_cuda::u4h_topk16(dw4, dsm, dx, rows, k, nc, dv_fus, di_fus, scr_fus, nullptr);
             ok_u4 &= host(di_ref, nc * 16) == host(di_fus, nc * 16) && host(dv_ref, nc * 16) == host(dv_fus, nc * 16);
-            if (nc == 7) { u4_ref_i = host(di_ref, 7 * 16); u4_ref_v = host(dv_ref, 7 * 16); }
-            const int rows_k3 = rows / 16 * 16;
-            tqllm_cuda::k3_matvec(dw3, dkr, dx, dlog, rows_k3, k, nc, nullptr);
-            tqllm_cuda::topk16_big(dlog, rows_k3, nc, dv_ref, di_ref, scr_big, nullptr);
-            tqllm_cuda::k3_topk16(dw3, dkr, dx, rows_k3, k, nc, dv_fus, di_fus, scr_fus, nullptr);
-            ok_k3 &= host(di_ref, nc * 16) == host(di_fus, nc * 16) && host(dv_ref, nc * 16) == host(dv_fus, nc * 16);
+            if (nc == 7 || nc == 11) {
+                const int idx = (nc == 11) ? 1 : 0;
+                u4_ref_i[idx] = host(di_ref, nc * 16);
+                u4_ref_v[idx] = host(dv_ref, nc * 16);
+            }
+            if (nc <= 7) {
+                const int rows_k3 = rows / 16 * 16;
+                tqllm_cuda::k3_matvec(dw3, dkr, dx, dlog, rows_k3, k, nc, nullptr);
+                tqllm_cuda::topk16_big(dlog, rows_k3, nc, dv_ref, di_ref, scr_big, nullptr);
+                tqllm_cuda::k3_topk16(dw3, dkr, dx, rows_k3, k, nc, dv_fus, di_fus, scr_fus, nullptr);
+                ok_k3 &= host(di_ref, nc * 16) == host(di_fus, nc * 16) && host(dv_ref, nc * 16) == host(dv_fus, nc * 16);
+                if (nc == 7) { k3_ref_i = host(di_ref, 7 * 16); k3_ref_v = host(dv_ref, 7 * 16); }
+            }
         }
         tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(dw4), 1, pad_rows, k, 16, nullptr);
         tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(dsm), 1, pad_rows, k, 4, nullptr);
         tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(dw3), 1, pad_rows, k, 12, nullptr);
-        tqllm_cuda::u4h_topk16(dw4, dsm, dx, rows, k, 7, dv_fus, di_fus, scr_fus, nullptr, true);
-        ok_u4 &= u4_ref_i == host(di_fus, 7 * 16) && u4_ref_v == host(dv_fus, 7 * 16);
+        for (int nc : {7, 11}) {
+            const int idx = (nc == 11) ? 1 : 0;
+            tqllm_cuda::u4h_topk16(dw4, dsm, dx, rows, k, nc, dv_fus, di_fus, scr_fus, nullptr, true);
+            ok_u4 &= u4_ref_i[idx] == host(di_fus, nc * 16) && u4_ref_v[idx] == host(dv_fus, nc * 16);
+        }
         const int rows_k3 = rows / 16 * 16;
         tqllm_cuda::k3_topk16(dw3, dkr, dx, rows_k3, k, 7, dv_fus, di_fus, scr_fus, nullptr, true);
-        ok_k3 &= host(di_ref, 7 * 16) == host(di_fus, 7 * 16) && host(dv_ref, 7 * 16) == host(dv_fus, 7 * 16);
+        ok_k3 &= k3_ref_i == host(di_fus, 7 * 16) && k3_ref_v == host(dv_fus, 7 * 16);
         cudaFree(dw8); cudaFree(dsc); cudaFree(dx); cudaFree(dw4); cudaFree(dsm); cudaFree(dw3); cudaFree(dkr);
         cudaFree(dlog); cudaFree(dv_ref); cudaFree(dv_fus); cudaFree(di_ref); cudaFree(di_fus); cudaFree(scr_big); cudaFree(scr_fus);
         verdict("u4h_topk16", ok_u4, "bit-exact vs u4h_matvec+topk16");
@@ -833,6 +844,143 @@ int main() {
             ref.push_back(idx[size_t(i) * 16 + pred]);
         }
         verdict("dflash_chain", got == ref, "vs host chain");
+    }
+    { // batched DFlash2 kernels vs single-sequence launches across varying sequence lengths & ring > 0
+        const int S = 4, heads = 16, kvheads = 4, dim = 128, rot = 128, max_n = 8, nq = 6;
+        const int ts = heads * dim, ring = 256, window = 64;
+        const int pos0[S] = {10, 260, 0, 129};
+        const int off[S]  = {0, 2, 0, 1};
+        const int len[S]  = {6, 5, 8, 4};
+        const int cap = 300;
+        const int seq_stride = max_n * ts;
+        const int kv_dim = kvheads * dim;
+        const int kv_seq_stride = max_n * kv_dim;
+
+        // 1) dflash_rope_multi vs S calls to dflash_rope (both strided+offset and flat modes)
+        std::vector<bf16> q_s(size_t(S) * max_n * ts), q_m(size_t(S) * max_n * ts);
+        for (size_t i = 0; i < q_s.size(); ++i) q_s[i] = q_m[i] = __float2bfloat16_rn(nd(g) * 0.5f);
+        auto * dq_s = dev(q_s), * dq_m = dev(q_m);
+        auto * d_pos = dev(std::vector<int>(pos0, pos0 + S));
+        auto * d_off = dev(std::vector<int>(off, off + S));
+        auto * d_len = dev(std::vector<int>(len, len + S));
+        for (int s = 0; s < S; ++s) {
+            tqllm_cuda::dflash_rope(dq_s + size_t(s) * seq_stride + size_t(off[s]) * ts, ts, len[s], heads, dim, rot,
+                                    d_pos + s, 1000000.f, nullptr);
+        }
+        tqllm_cuda::dflash_rope_multi(dq_m, seq_stride, ts, max_n, heads, dim, rot, d_pos, d_off, d_len, S, 1000000.f, nullptr);
+        const auto hqs = host(dq_s, q_s.size()), hqm = host(dq_m, q_m.size());
+        int rope_diff = 0;
+        for (int s = 0; s < S; ++s)
+            for (int t = off[s]; t < off[s] + len[s]; ++t)
+                for (int d = 0; d < ts; ++d) {
+                    const size_t i = size_t(s) * seq_stride + size_t(t) * ts + d;
+                    rope_diff += std::memcmp(&hqs[i], &hqm[i], 2) != 0;
+                }
+        verdict("dflash_rope_multi", rope_diff == 0, "vs single dflash_rope");
+
+        // 2) dflash_cache_write_multi + attention_gen128_multi vs single calls
+        std::vector<bf16> k0(size_t(S) * max_n * kv_dim), v0(size_t(S) * max_n * kv_dim);
+        for (auto & v : k0) v = __float2bfloat16_rn(nd(g) * 0.5f);
+        for (auto & v : v0) v = __float2bfloat16_rn(nd(g) * 0.5f);
+        auto * dk0 = dev(k0), * dv0 = dev(v0);
+        std::vector<bf16 *> kc_s(S), vc_s(S), kc_m(S), vc_m(S);
+        std::vector<bf16> kc_init(size_t(ring) * kv_dim, __float2bfloat16_rn(0.f));
+        for (int s = 0; s < S; ++s) {
+            for (auto & x : kc_init) x = __float2bfloat16_rn(nd(g) * 0.3f);
+            kc_s[s] = dev(kc_init); kc_m[s] = dev(kc_init);
+            for (auto & x : kc_init) x = __float2bfloat16_rn(nd(g) * 0.3f);
+            vc_s[s] = dev(kc_init); vc_m[s] = dev(kc_init);
+        }
+        auto * d_kc_ptrs = dev(kc_m), * d_vc_ptrs = dev(vc_m);
+        for (int s = 0; s < S; ++s) {
+            tqllm_cuda::dflash_cache_write(dk0 + size_t(s) * kv_seq_stride + size_t(off[s]) * kv_dim,
+                                           dv0 + size_t(s) * kv_seq_stride + size_t(off[s]) * kv_dim,
+                                           kv_dim, len[s], kc_s[s], vc_s[s], d_pos + s, kvheads, dim, nullptr, ring);
+        }
+        tqllm_cuda::dflash_cache_write_multi(dk0, dv0, kv_seq_stride, kv_dim, max_n, d_kc_ptrs, d_vc_ptrs,
+                                             d_pos, d_off, d_len, kvheads, dim, S, nullptr, ring);
+        int cw_diff = 0;
+        for (int s = 0; s < S; ++s) {
+            auto ka = host(kc_s[s], size_t(ring) * kv_dim), kb = host(kc_m[s], size_t(ring) * kv_dim);
+            auto va = host(vc_s[s], size_t(ring) * kv_dim), vb = host(vc_m[s], size_t(ring) * kv_dim);
+            for (size_t i = 0; i < ka.size(); ++i) cw_diff += (std::memcmp(&ka[i], &kb[i], 2) != 0) + (std::memcmp(&va[i], &vb[i], 2) != 0);
+        }
+        verdict("dflash_cache_write_multi", cw_diff == 0, "vs single dflash_cache_write");
+
+        const int part_stride = tqllm_cuda::attention_gen_partial_floats(heads, cap, nq);
+        auto * dy_s = dev(std::vector<bf16>(size_t(S) * seq_stride, __float2bfloat16_rn(0.f)));
+        auto * dy_m = dev(std::vector<bf16>(size_t(S) * seq_stride, __float2bfloat16_rn(0.f)));
+        auto * dpart_s = dev(std::vector<float>(part_stride, 0.f));
+        auto * dpart_m = dev(std::vector<float>(size_t(S) * part_stride, 0.f));
+        for (int s = 0; s < S; ++s) {
+            tqllm_cuda::attention_gen128(dq_s + size_t(s) * seq_stride, kc_s[s], vc_s[s], dy_s + size_t(s) * seq_stride,
+                                         dpart_s, d_pos + s, nq, cap, heads, kvheads, 1.f / std::sqrt(float(dim)),
+                                         false, window, nullptr, ring);
+        }
+        tqllm_cuda::attention_gen128_multi(dq_s, d_kc_ptrs, d_vc_ptrs, dy_m, dpart_m, seq_stride, part_stride, d_pos, nq,
+                                           cap, heads, kvheads, 1.f / std::sqrt(float(dim)), false, window, S, nullptr, ring);
+        const auto hys = host(dy_s, size_t(S) * seq_stride), hym = host(dy_m, size_t(S) * seq_stride);
+        float max_attn_err = 0.f;
+        for (int s = 0; s < S; ++s)
+            for (int i = 0; i < nq * ts; ++i) {
+                const size_t idx = size_t(s) * seq_stride + i;
+                max_attn_err = std::max(max_attn_err, std::fabs(__bfloat162float(hys[idx]) - __bfloat162float(hym[idx])));
+            }
+        char ad[64];
+        std::snprintf(ad, sizeof(ad), "max_abs=%.6f", max_attn_err);
+        verdict("attention_gen128_multi", max_attn_err <= 1e-5f, ad);
+
+        // 3) dflash_lattice_multi + dflash_chain_multi vs single calls
+        const int B = 8, vocab = 64, rank = 256, want = B - 1;
+        std::vector<uint32_t> mcand(size_t(S) * B * 16), manch(S);
+        for (auto & c : mcand) c = g() % vocab;
+        for (auto & a : manch) a = g() % vocab;
+        std::vector<float> munary(size_t(S) * B * 16);
+        for (auto & u : munary) u = float(int(nd(g) * 3));
+        std::vector<bf16> mgate(size_t(S) * B * rank), mnext(size_t(vocab) * rank), mprev(size_t(vocab) * rank);
+        for (auto & v : mgate) v = __float2bfloat16_rn(nd(g));
+        for (auto & v : mnext) v = __float2bfloat16_rn(nd(g));
+        for (auto & v : mprev) v = __float2bfloat16_rn(nd(g));
+        auto * dmc = dev(mcand), * dman = dev(manch);
+        auto * dmu = dev(munary);
+        auto * dmg = dev(mgate), * dmn = dev(mnext), * dmp = dev(mprev);
+        auto * dms_s = dev(std::vector<float>(size_t(S) * B * 256, 0.f));
+        auto * dms_m = dev(std::vector<float>(size_t(S) * B * 256, 0.f));
+        for (int s = 0; s < S; ++s) {
+            tqllm_cuda::dflash_lattice(dmc + size_t(s) * B * 16, dmu + size_t(s) * B * 16, dmg + size_t(s) * B * rank,
+                                       rank, {dmn}, {dmp}, 0, B, rank, dms_s + size_t(s) * B * 256, nullptr, dman + s);
+        }
+        tqllm_cuda::dflash_lattice_multi(dmc, dmu, dmg, B * 16, B * rank, B * 256, rank, {dmn}, {dmp},
+                                         B, rank, dms_m, dman, S, nullptr);
+        const auto hs_s = host(dms_s, size_t(S) * B * 256), hs_m = host(dms_m, size_t(S) * B * 256);
+        int lat_diff = 0;
+        for (int s = 0; s < S; ++s)
+            for (int i = 256; i < B * 256; ++i)
+                lat_diff += std::memcmp(&hs_s[size_t(s) * B * 256 + i], &hs_m[size_t(s) * B * 256 + i], 4) != 0;
+        verdict("dflash_lattice_multi", lat_diff == 0, "vs single dflash_lattice");
+
+        auto * dtok_s = dev(std::vector<uint32_t>(size_t(S) * want, 0u));
+        auto * dtok_m = dev(std::vector<uint32_t>(size_t(S) * want, 0u));
+        for (int s = 0; s < S; ++s)
+            tqllm_cuda::dflash_chain(dmc + size_t(s) * B * 16, dms_s + size_t(s) * B * 256, want, dtok_s + size_t(s) * want, nullptr);
+        tqllm_cuda::dflash_chain_multi(dmc, dms_m, B * 16, B * 256, want, dtok_m, S, nullptr);
+        verdict("dflash_chain_multi", host(dtok_s, size_t(S) * want) == host(dtok_m, size_t(S) * want), "vs single dflash_chain");
+
+        // 4) dflash_gather_multi (vectorized and tail)
+        const int gw = 136;
+        std::vector<int> gns = {3, 0, 5, 2}, goffs = {0, 3, 3, 8};
+        std::vector<bf16 *> gsrc_d(size_t(S), nullptr);
+        std::vector<bf16> gref;
+        for (int s = 0; s < S; ++s) {
+            std::vector<bf16> sv(size_t(std::max(1, gns[size_t(s)])) * gw);
+            for (auto & v : sv) v = __float2bfloat16_rn(nd(g));
+            gsrc_d[size_t(s)] = dev(sv);
+            if (gns[size_t(s)] > 0) gref.insert(gref.end(), sv.begin(), sv.end());
+        }
+        auto * d_sptrs = dev(gsrc_d); auto * d_offs = dev(goffs); auto * d_ns = dev(gns);
+        auto * d_gdst = dev(std::vector<bf16>(gref.size()));
+        tqllm_cuda::dflash_gather_multi(d_sptrs, d_offs, d_ns, d_gdst, gw, 5, S, nullptr);
+        verdict("dflash_gather_multi", host(d_gdst, gref.size()) == gref, "bit-exact gather");
     }
     std::printf("%s\n", failures ? "DFLASH TESTS FAILED" : "all dflash tests passed");
     return failures ? 1 : 0;

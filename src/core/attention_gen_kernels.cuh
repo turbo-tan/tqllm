@@ -99,17 +99,17 @@ __global__ void attn_gen_split_k(const __nv_bfloat16 * q, const __nv_bfloat16 * 
 // Same partials as attn_gen_split_k, but one block per (kv head, chunk) serves all nq * g query rows (<= 32), so each
 // K/V chunk is read once instead of once per query. QK: two threads per key (64 dims each, K row in registers).
 template <int DIM>
-__global__ void __launch_bounds__(128) attn_gen_mq_k(const __nv_bfloat16 * q, const __nv_bfloat16 * kc,
-                                                     const __nv_bfloat16 * vc, float * part, const int * dpos, int nq,
-                                                     int heads, int kvheads, float scale, int nsplit, int causal,
-                                                     int window, int ring) {
+__device__ __forceinline__ void attn_gen_mq_body(const __nv_bfloat16 * q, const __nv_bfloat16 * kc,
+                                                   const __nv_bfloat16 * vc, float * part, const int * dpos, int nq,
+                                                   int heads, int kvheads, float scale, int nsplit, int causal,
+                                                   int window, int ring, int z_blk) {
     constexpr int CHUNK = 64, MAXR = 32, HD = DIM / 2, SCS = CHUNK + 4;
     static_assert(DIM == 128, "attn_gen_mq_k: head_dim 128");
     __shared__ __align__(16) float qs[MAXR][DIM];
     __shared__ __align__(16) float sc[MAXR][SCS];
     __shared__ __align__(16) __nv_bfloat16 vs[CHUNK][DIM];
     const int kh = blockIdx.x, split = blockIdx.y, t = threadIdx.x;
-    const int g = heads / kvheads, q_per = MAXR / g, q0 = int(blockIdx.z) * q_per;
+    const int g = heads / kvheads, q_per = MAXR / g, q0 = z_blk * q_per;
     const int nq_here = min(q_per, max(0, nq - q0)), rows = nq_here * g, p0 = *dpos;
     const int lo_min = window > 0 ? max(0, p0 - window + 1) : 0, hi_max = p0 + nq;
     const int lo_blk = window > 0 ? max(0, p0 + q0 - window + 1) : 0;
@@ -201,6 +201,109 @@ __global__ void __launch_bounds__(128) attn_gen_mq_k(const __nv_bfloat16 * q, co
         o[d] = acc[r];
         if (d == 0) o[DIM] = mx[r], o[DIM + 1] = sm[r];
     }
+}
+
+template <int DIM>
+__global__ void __launch_bounds__(128) attn_gen_mq_k(const __nv_bfloat16 * q, const __nv_bfloat16 * kc,
+                                                     const __nv_bfloat16 * vc, float * part, const int * dpos, int nq,
+                                                     int heads, int kvheads, float scale, int nsplit, int causal,
+                                                     int window, int ring) {
+    attn_gen_mq_body<DIM>(q, kc, vc, part, dpos, nq, heads, kvheads, scale, nsplit, causal, window, ring, int(blockIdx.z));
+}
+
+template <int DIM>
+__global__ void __launch_bounds__(128) attn_gen_mq_multi_k(const __nv_bfloat16 * q, const __nv_bfloat16 * const * kc_ptrs,
+                                                           const __nv_bfloat16 * const * vc_ptrs, float * part,
+                                                           int q_seq_stride, int part_seq_stride, const int * dpos,
+                                                           int nq, int heads, int kvheads, float scale, int nsplit,
+                                                           int causal, int window, int ring, int nz) {
+    const int a = int(blockIdx.z) / nz, z_blk = int(blockIdx.z) % nz;
+    attn_gen_mq_body<DIM>(q + int64_t(a) * q_seq_stride, kc_ptrs[a], vc_ptrs[a], part + int64_t(a) * part_seq_stride,
+                          dpos + a, nq, heads, kvheads, scale, nsplit, causal, window, ring, z_blk);
+}
+
+template <int DIM>
+__global__ void attn_gen_split_multi_k(const __nv_bfloat16 * q, const __nv_bfloat16 * const * kc_ptrs,
+                                       const __nv_bfloat16 * const * vc_ptrs, float * part, int q_seq_stride,
+                                       int part_seq_stride, const int * dpos, int nq, int heads, int kvheads,
+                                       float scale, int nsplit, int causal, int window, int ring) {
+    const int a = int(blockIdx.z) / nq, z = int(blockIdx.z) % nq;
+    const __nv_bfloat16 * qa = q + int64_t(a) * q_seq_stride, * kc = kc_ptrs[a], * vc = vc_ptrs[a];
+    float * pa = part + int64_t(a) * part_seq_stride;
+    constexpr int CHUNK = gen_chunk<DIM>();
+    __shared__ float qs[GEN_MAXG][DIM];
+    __shared__ float sc[GEN_MAXG][CHUNK];
+    __shared__ __align__(16) __nv_bfloat16 vs[CHUNK][DIM];
+    __shared__ float mx[GEN_MAXG], sm[GEN_MAXG];
+    const int kh = blockIdx.x, split = blockIdx.y, t = threadIdx.x, g = heads / kvheads;
+    const int da = dpos[a], p = da + z, hi = causal ? p + 1 : da + nq, lo = window > 0 ? max(0, p - window + 1) : 0;
+    const int base = ring ? max(0, da - window + 1) / CHUNK * CHUNK : 0;
+    const int start = base + split * CHUNK, a0 = max(start, lo), bnd = min(start + CHUNK, hi);
+    const int slot0 = ring ? start % ring : start;
+    float * out0 = pa + (int64_t(z) * heads + kh * g) * nsplit * (DIM + 2);
+    if (a0 >= bnd) {
+        if (t < g) { float * o = out0 + (int64_t(t) * nsplit + split) * (DIM + 2); o[DIM] = -CUDART_INF_F; o[DIM + 1] = 0.f; }
+        return;
+    }
+    const int n = bnd - start;
+    for (int i = t; i < g * DIM; i += blockDim.x)
+        qs[i / DIM][i % DIM] = __bfloat162float(qa[(int64_t(z) * heads + kh * g + i / DIM) * DIM + i % DIM]);
+    for (int i = t; i < n * (DIM / 8); i += blockDim.x) {
+        const int pp = i / (DIM / 8), c = i % (DIM / 8);
+        reinterpret_cast<uint4 *>(&vs[pp][0])[c] =
+            reinterpret_cast<const uint4 *>(vc + (int64_t(slot0 + pp) * kvheads + kh) * DIM)[c];
+    }
+    __syncthreads();
+    if (t < CHUNK) {
+        float sacc[GEN_MAXG] = {};
+        const bool live = t < n && start + t >= a0;
+        if (live) {
+            const uint4 * kr = reinterpret_cast<const uint4 *>(kc + (int64_t(slot0 + t) * kvheads + kh) * DIM);
+            for (int c = 0; c < DIM / 8; ++c) {
+                const uint4 raw = kr[c];
+                const __nv_bfloat16 * kv = reinterpret_cast<const __nv_bfloat16 *>(&raw);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) { const float kf = __bfloat162float(kv[e]); for (int h = 0; h < g; ++h) sacc[h] += qs[h][c * 8 + e] * kf; }
+            }
+        }
+        for (int h = 0; h < g; ++h) sc[h][t] = live ? sacc[h] * scale : -CUDART_INF_F;
+    }
+    __syncthreads();
+    const int warp = t / 32, lane = t % 32, nwarps = blockDim.x / 32;
+    for (int h = warp; h < g; h += nwarps) {
+        float m = -CUDART_INF_F;
+        for (int pp = lane; pp < CHUNK; pp += 32) m = fmaxf(m, sc[h][pp]);
+        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        float zz = 0.f;
+        for (int pp = lane; pp < CHUNK; pp += 32) { const float e = sc[h][pp] > -CUDART_INF_F ? expf(sc[h][pp] - m) : 0.f; sc[h][pp] = e; zz += e; }
+        for (int o = 16; o; o >>= 1) zz += __shfl_xor_sync(0xffffffffu, zz, o);
+        if (lane == 0) { mx[h] = m; sm[h] = zz; }
+    }
+    __syncthreads();
+    for (int i = t; i < g * DIM; i += blockDim.x) {
+        const int h = i / DIM, d = i % DIM; float acc = 0.f;
+        for (int pp = 0; pp < n; ++pp) acc += sc[h][pp] * __bfloat162float(vs[pp][d]);
+        float * o = out0 + (int64_t(h) * nsplit + split) * (DIM + 2); o[d] = acc;
+        if (d == 0) { o[DIM] = mx[h]; o[DIM + 1] = sm[h]; }
+    }
+}
+
+template <int DIM> __global__ void attn_gen_merge_multi_k(const float * part, __nv_bfloat16 * y, int q_seq_stride,
+                                                          int part_seq_stride, int nsplit, int heads) {
+    const int h = blockIdx.x, d = threadIdx.x, qz = blockIdx.y, a = blockIdx.z;
+    const float * base = part + int64_t(a) * part_seq_stride + (int64_t(qz) * heads + h) * nsplit * (DIM + 2);
+    __nv_bfloat16 * yo = y + int64_t(a) * q_seq_stride + int64_t(qz) * heads * DIM;
+    float m = -CUDART_INF_F;
+    for (int s = 0; s < nsplit; ++s) m = fmaxf(m, base[s * (DIM + 2) + DIM]);
+    float zz = 0.f, acc = 0.f;
+    for (int s = 0; s < nsplit; ++s) {
+        const float * pp = base + s * (DIM + 2);
+        if (!(pp[DIM + 1] > 0.f)) continue;
+        const float w = expf(pp[DIM] - m);
+        zz += pp[DIM + 1] * w;
+        acc += pp[d] * w;
+    }
+    yo[h * DIM + d] = __float2bfloat16_rn(acc / zz);
 }
 
 // qsa_seq0 (QSA rows of a chain block): only the rows whose split point is >= qsa_from are merged

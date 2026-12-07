@@ -2,12 +2,15 @@
 #include "paw_gguf.hpp"
 #include "hf_folder.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <regex>
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <tuple>
 
 namespace tqllm {
 namespace {
@@ -381,28 +384,90 @@ std::string gguf_architecture(const std::string & path) {
     return f.has("general.architecture") ? f.str("general.architecture") : std::string();
 }
 
-GgufFile gguf_open(const std::string & path, GgufDialect dialect) {
-    if (hf_folder(path)) return hf_open(path);  // a Hugging Face checkpoint folder, opened in place
-    GgufFile f = gguf_open_shard(path, dialect);
+namespace {
+std::string find_alt_shard(const std::filesystem::path & shard0, uint64_t idx, uint64_t count,
+                           const GgufFile & first, GgufDialect dialect) {
+    namespace fs = std::filesystem;
+    const fs::path base = shard0.parent_path().empty() ? fs::path(".") : shard0.parent_path();
+    std::vector<std::tuple<uint64_t, std::string>> cands;
+    std::error_code ec;
+    for (const fs::path & dir : {base / "ngram", base}) {
+        if (!fs::is_directory(dir, ec)) continue;
+        for (const auto & ent : fs::directory_iterator(dir, ec)) {
+            if (!ent.is_regular_file(ec) || ent.path().extension() != ".gguf") continue;
+            if (fs::equivalent(ent.path(), shard0, ec)) continue;
+            const std::string fn = ent.path().filename().string();
+            if (fn.rfind("mmproj", 0) == 0) continue;
+            const uint64_t fsz = ent.file_size(ec);
+            cands.emplace_back(ec ? uint64_t(-1) : fsz, ent.path().string());
+        }
+    }
+    // Prefer the smaller valid matching shard first (e.g. Q8_0 ngram over BF16 ngram when both exist).
+    std::sort(cands.begin(), cands.end());
+    const bool has_tc = first.has("split.tensors.count");
+    const uint64_t tc = has_tc ? uint64_t(first.num("split.tensors.count")) : 0;
+    for (const auto & [sz, cand] : cands) {
+        (void)sz;
+        try {
+            const GgufFile s = gguf_open_shard(cand, dialect);
+            if (uint64_t(s.num("split.no", -1)) != idx || uint64_t(s.num("split.count", 0)) != count) continue;
+            if (has_tc && s.has("split.tensors.count") && uint64_t(s.num("split.tensors.count")) != tc) continue;
+            std::fprintf(stderr, "tqllm: split GGUF shard %llu/%llu resolved via fallback: %s\n",
+                         static_cast<unsigned long long>(idx + 1), static_cast<unsigned long long>(count), cand.c_str());
+            return cand;
+        } catch (const std::exception &) {
+        }
+    }
+    return {};
+}
+}  // namespace
+
+std::vector<std::string> gguf_split_paths(const std::string & path, GgufDialect dialect) {
+    if (hf_folder(path)) return {path};
+    const GgufFile f = gguf_open_shard(path, dialect);
     const uint64_t count = uint64_t(f.num("split.count", 1));
-    if (count <= 1) { paw_adapt(f); return f; }  // paw-dense -> qwen35 view (no-op for every other arch)
+    if (count <= 1) return {path};
     static const std::regex name(R"((.*)-(\d+)-of-(\d+)\.gguf$)");
     std::smatch m;
     if (!std::regex_match(path, m, name) || std::stoull(m[3].str()) != count)
         throw std::runtime_error("split GGUF " + path + ": expected a name ending -NNNNN-of-" + std::to_string(count) + ".gguf");
     const int width = int(m[2].length());
-    auto shard_path = [&](uint64_t i) {
+    auto canonical = [&](uint64_t i) {
         char num[32];
         std::snprintf(num, sizeof num, "%0*llu", width, static_cast<unsigned long long>(i + 1));
         return m[1].str() + "-" + num + "-of-" + m[3].str() + ".gguf";
     };
-    GgufFile all = uint64_t(f.num("split.no", 0)) == 0 ? std::move(f) : gguf_open_shard(shard_path(0), dialect);
+    const std::string shard0 = canonical(0);
+    const GgufFile first = uint64_t(f.num("split.no", 0)) == 0 && path == shard0 ? f : gguf_open_shard(shard0, dialect);
+    std::vector<std::string> out;
+    out.reserve(size_t(count));
+    out.push_back(shard0);
+    for (uint64_t i = 1; i < count; ++i) {
+        std::string p = canonical(i);
+        if (!std::filesystem::exists(p)) {
+            if (const std::string alt = find_alt_shard(shard0, i, count, first, dialect); !alt.empty()) p = alt;
+        }
+        out.push_back(std::move(p));
+    }
+    return out;
+}
+
+GgufFile gguf_open(const std::string & path, GgufDialect dialect) {
+    if (hf_folder(path)) return hf_open(path);  // a Hugging Face checkpoint folder, opened in place
+    const auto paths = gguf_split_paths(path, dialect);
+    if (paths.size() <= 1) {
+        GgufFile f = gguf_open_shard(path, dialect);
+        paw_adapt(f);
+        return f;
+    }
+    const uint64_t count = paths.size();
+    GgufFile all = gguf_open_shard(paths[0], dialect);
     if (uint64_t(all.num("split.no", 0)) != 0 || uint64_t(all.num("split.count", 1)) != count)
-        throw std::runtime_error("split GGUF " + shard_path(0) + ": not the first of " + std::to_string(count) + " shards");
-    all.path = shard_path(0);
+        throw std::runtime_error("split GGUF " + paths[0] + ": not the first of " + std::to_string(count) + " shards");
+    all.path = paths[0];
     for (auto & [n, t] : all.tensors) t.file = all.path;
     for (uint64_t i = 1; i < count; ++i) {
-        const auto p = shard_path(i);
+        const auto & p = paths[i];
         GgufFile s = gguf_open_shard(p, dialect);
         if (uint64_t(s.num("split.no", -1)) != i || uint64_t(s.num("split.count", 0)) != count)
             throw std::runtime_error("split GGUF " + p + ": split.no / split.count do not match its name");

@@ -5,7 +5,7 @@
 struct RecurrentState {
     std::unique_ptr<Device<float>> history, state;
     // speculative mode: state after every token, the block's conv inputs and the history before it (rollback)
-    bool spec = false; int last_n = 0; std::unique_ptr<Device<float>> qkv_saved, old_history; std::unique_ptr<Device<float>> state2, history2;  // double buffers
+    bool spec = false, state_f16 = false; int last_n = 0; std::unique_ptr<Device<float>> qkv_saved, old_history; std::unique_ptr<Device<float>> state2, history2;  // double buffers
     // TQFN_GDN_REPLAY: keep the block's GDN inputs; accept(m) reruns the first m tokens from state2 (the pre-block state)
     std::unique_ptr<Device<float>> conv_saved, a_saved, b_saved, replay_out, qk_ws, gates_ws;
     const float * neg_a = nullptr, * bias = nullptr; int kh = 0, vh = 0, dim = 0, channels = 0; float eps = 0.f;
@@ -82,6 +82,12 @@ struct KvBuf {
     }
     size_t page_rows(size_t row) const { return page / row; }
     bool any_host() const { for (auto h : on_host) if (h) return true; return false; }
+    size_t device_bytes() const {
+        if (!vmm) return bytes;
+        size_t n = 0;
+        for (auto h : on_host) if (!h) n += page;
+        return n;
+    }
     // rows (of row_bytes) of the leading pages in host memory: kv_to_host moves the oldest positions
     int host_rows(size_t row_bytes) const {
         size_t n = 0; while (n < on_host.size() && on_host[n]) ++n;

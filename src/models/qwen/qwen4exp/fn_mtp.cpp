@@ -1,12 +1,14 @@
 // Flash-Next MTP drafting: the MTP layer on prompt rows (catch-up) and drafts from its own output.
 #include <cstring>
 #include "fn_model.hpp"
+#include "core/device_caps.hpp"
 #include "decode_rules.hpp"
 
 int DecodeModel::mtp_batch(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token) {
     require(mtp_experts, "MTP not loaded (--mtp)");
     const int n = int(tokens.size()), L = c.layers;
     const std::string nx = "blk." + std::to_string(L) + ".nextn.";
+    if (const int r = mtp_batch_graph(tokens, h_rows, first_prompt_token); r >= 0) return r;
     std::vector<uint64_t> rows(tokens.begin(), tokens.end());
     auto embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
     if (first_prompt_token >= 0)
@@ -30,13 +32,157 @@ int DecodeModel::mtp_batch(const std::vector<int> & tokens, const float * h_rows
     return cp.draft_head_argmax_device(out.p, 1, conf_on ? &draft_conf : nullptr);
 }
 
+// mtp_batch as one static graph per (rows, position bucket, sparse): the token ids and the position go in through pinned
+// buffers, the embedding rows are gathered on the device, and one readback brings the draft and its peak. -1: not taken
+// (the eager path runs). Each key's first call runs eager so lazy device tables are built outside a capture.
+int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token) {
+    using G = MtpGraphs;
+    const int n = int(tokens.size()), L = c.layers;
+    auto & g = mtp_graphs;
+    const bool kv_dev = mtp_att.k && mtp_att.v && !mtp_att.k->any_host() && !mtp_att.v->any_host();
+    auto eager = [&](const char * why) {  // TQLLM_DEBUG=graphs: why an MTP step ran eager (once per reason)
+        static std::set<std::string> said;
+        if (tqllm::debug_on("graphs") && said.insert(why).second) std::fprintf(stderr, "tqllm: MTP step eager: %s\n", why);
+        return -1;
+    };
+    if (spec && first_prompt_token < 0 && !kv_dev) return eager("MTP K/V on the host");
+    if (!spec || !tqllm::flashnext::mtp_graph_ok(n, G::kMaxN, first_prompt_token >= 0, g_arena && !g_persistent, cp.rt.hot_map != nullptr,
+                                                 bool(cp.run.split), cp.gpu_embd_q5k() != nullptr, kv_dev, mtp_att.len,
+                                                 kv_cap(mtp_att, kv_capacity), g.fail))
+        return spec && first_prompt_token < 0 && n <= G::kMaxN ? eager(g.fail ? "an earlier capture failed" : "no arena, hot/cold, --split, no device embedding table or no K/V room") : -1;
+    const int sparse_from = std::max(2048, cp.run.qsa_from);
+    const bool sparse = mtp_att.len + n > sparse_from;
+    std::vector<int> slot_tmp;
+    if (!mtp_experts->full_bank(L, slot_tmp) || !tqllm::flashnext::device_maps(n, c.topk, mtp_experts->slots(L), c.experts, spec))
+        return eager(("MTP experts not all resident (bank " + std::string(mtp_experts->bank_ready(L) ? "partial" : "missing") + ", " +
+                      std::to_string(mtp_experts->slots(L)) + " slots)").c_str());
+    if (sparse && mtp_att.qsa && !tqllm_cuda::qsa_tc_ok(cp.attention_heads, cp.attention_kvheads, cp.attention_dim)) return eager("no QSA tensor-core path");
+    const void * ak = mtp_att.k->p, * av = mtp_att.v->p;
+    const void * dk = mtp_att.dense_k ? mtp_att.dense_k->p : nullptr, * dv = mtp_att.dense_v ? mtp_att.dense_v->p : nullptr;
+    const void * qr = mtp_att.qsa ? mtp_att.qsa->keys().raw() : nullptr;
+    if (g.epoch != cp.rt.bank_epoch || g.arena_base != g_arena->base || g.cap != kv_capacity || g.att_k != ak || g.att_v != av ||
+        g.dense_k != dk || g.dense_v != dv || g.qsa_raw != qr) {
+        g.clear();
+        g.epoch = cp.rt.bank_epoch; g.arena_base = g_arena->base; g.cap = kv_capacity;
+        g.att_k = ak; g.att_v = av; g.dense_k = dk; g.dense_v = dv; g.qsa_raw = qr;
+    }
+    const int pos_bucket = tqllm::flashnext::decode_pos_bucket(mtp_att.len + n, kv_capacity, sparse);
+    const std::tuple<int, int, int> key{n, pos_bucket, sparse ? 1 : 0};
+    auto it = g.execs.find(key);
+    if (it == g.execs.end() && g.seen.insert(key).second) return -1;
+    if (mtp_att.qsa && mtp_att.qsa->size() > mtp_att.len) mtp_att.qsa->truncate(mtp_att.len);
+    if (it == g.execs.end()) {
+        PersistentAlloc keep;
+        constexpr int MN = G::kMaxN;
+        if (!g.d_toks) g.d_toks = std::make_unique<Device<int>>(MN);
+        if (!g.d_pos) g.d_pos = std::make_unique<Device<int>>(1);
+        if (!g.d_hin) g.d_hin = std::make_unique<Device<float>>(size_t(MN) * width);
+        if (!g.d_de) g.d_de = std::make_unique<Device<float>>(size_t(MN) * h);
+        if (!g.d_en) g.d_en = std::make_unique<Device<float>>(size_t(MN) * h);
+        if (!g.d_hn) g.d_hn = std::make_unique<Device<float>>(size_t(MN) * width);
+        if (!g.d_cat) g.d_cat = std::make_unique<Device<float>>(size_t(MN) * c.hc * 2 * h);
+        if (!g.d_res) g.d_res = std::make_unique<Device<float>>(size_t(MN) * width);
+        if (!g.pp) g.pp = std::make_unique<Device<float>>(size_t(MN) * width);
+        if (!g.d_norm) g.d_norm = std::make_unique<Device<float>>(size_t(width));
+        if (!g.d_out) g.d_out = std::make_unique<Device<float>>(size_t(h));
+        if (!g.d_head_in) g.d_head_in = std::make_unique<Device<__half>>(size_t(h));
+        if (!g.d_logits || g.d_logits->count < size_t(cp.draft_head_rows())) g.d_logits = std::make_unique<Device<float>>(size_t(cp.draft_head_rows()));
+        if (!g.d_pack) g.d_pack = std::make_unique<Device<uint32_t>>(2 + tqllm_cuda::kFnSoftmaxPeakScratch);
+        if (!g.h_toks) ck(cudaHostAlloc(&g.h_toks, size_t(MN) * sizeof(int), cudaHostAllocDefault));
+        if (!g.h_pos) ck(cudaHostAlloc(&g.h_pos, sizeof(int), cudaHostAllocDefault));
+        if (!g.h_pack) ck(cudaHostAlloc(&g.h_pack, 2 * sizeof(uint32_t), cudaHostAllocDefault));
+        if (mtp_att.qsa) {
+            mtp_att.qsa->reserve_dpos(MN, cudaStreamPerThread);
+            mtp_att.qsa->prepare_rope(std::max(mtp_att.len + n + 64, kv_capacity + 64), cudaStreamPerThread);
+        }
+        if (sparse && (!g.qsa_batch || g.qsa_batch->max_blocks < (kv_capacity + 3) / 4 || !g.qsa_batch->lean)) {
+            g.qsa_batch.reset();
+            g.qsa_batch = std::make_unique<tqllm_cuda::QsaBatchScratch>(MN, kv_capacity, 4, 2048);
+            if (!g.qsa_batch->lean) { g.fail = true; return eager("QSA batch scratch not lean"); }
+        }
+    }
+    std::copy(tokens.begin(), tokens.end(), g.h_toks);
+    *g.h_pos = mtp_att.len;
+    ck(cudaMemcpyAsync(g.d_toks->p, g.h_toks, size_t(n) * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
+    ck(cudaMemcpyAsync(g.d_pos->p, g.h_pos, sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
+    ck(cudaMemcpyAsync(g.d_hin->p, h_rows, size_t(n) * width * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    auto finish = [&]() {
+        ck(cudaMemcpyAsync(g.h_pack, g.d_pack->p, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        ple_gather_queued();  // the next block's PLE rows while this step runs on the GPU
+        ck(cudaStreamSynchronize(cudaStreamPerThread));
+        std::memcpy(&draft_conf, &g.h_pack[1], sizeof(float));
+        return cp.draft_head_token(g.h_pack[0]);
+    };
+    if (it != g.execs.end()) {
+        ck(cudaGraphLaunch(it->second, cudaStreamPerThread));
+        mtp_att.len += n;
+        if (mtp_att.qsa) mtp_att.qsa->advance_dpos(n);
+        return finish();
+    }
+    const std::string nx = "blk." + std::to_string(L) + ".nextn.";
+    const int saved_len = mtp_att.len, saved_qsa = mtp_att.qsa ? mtp_att.qsa->size() : 0;
+    const size_t arena_used = g_arena->used, mallocs0 = g_capture_mallocs;
+    try {
+        ck(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+        tqllm_cuda::fn_gather_q5k_rows_f32(cp.gpu_embd_q5k(), g.d_toks->p, g.d_de->p, h, n, cp.gpu_embd_vocab(), nullptr);
+        tqllm_cuda::hc_norm(g.d_de->p, cp.dense_device(nx + "enorm.weight"), g.d_en->p, h, 1, n, float(cp.epsilon), nullptr);
+        tqllm_cuda::hc_norm(g.d_hin->p, cp.dense_device(nx + "hnorm.weight"), g.d_hn->p, h, c.hc, n, float(cp.epsilon), nullptr);
+        for (int sidx = 0; sidx < c.hc; ++sidx)
+            ck(cudaMemcpy2DAsync(g.d_cat->p + size_t(sidx) * 2 * h, size_t(c.hc) * 2 * h * sizeof(float), g.d_en->p, size_t(h) * sizeof(float),
+                                 size_t(h) * sizeof(float), size_t(n), cudaMemcpyDeviceToDevice, nullptr));
+        ck(cudaMemcpy2DAsync(g.d_cat->p + h, size_t(2) * h * sizeof(float), g.d_hn->p, size_t(h) * sizeof(float), size_t(h) * sizeof(float),
+                             size_t(n) * c.hc, cudaMemcpyDeviceToDevice, nullptr));
+        auto residual = std::make_unique<Device<float>>(Device<float>::View{}, g.d_res->p, size_t(n) * width);
+        cp.project(nx + "eh_proj.weight", g.d_cat->p, residual->p, 2 * h, h, n * c.hc);
+        layer_forward_step(L, residual, n, nullptr, &mtp_att, *mtp_experts, nullptr, nullptr, true, g.d_pos->p, pos_bucket, g.pp->p,
+                           sparse ? g.qsa_batch.get() : nullptr);
+        ck(cudaMemcpyAsync(mtp_h->p, residual->p + size_t(n - 1) * width, size_t(width) * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
+        tqllm_cuda::hc_norm(residual->p + size_t(n - 1) * width, cp.dense_device(nx + "hc_head_norm.weight"), g.d_norm->p, h, c.hc, 1,
+                            float(cp.epsilon), nullptr);
+        mix_device(cp, nx + "hc_head_", g.d_norm->p, 1, g.d_out->p, nullptr);
+        cp.draft_head_argmax_into(g.d_out->p, 1, g.d_head_in->p, g.d_logits->p, g.d_pack->p);
+        cudaGraph_t cg = nullptr;
+        ck(cudaStreamEndCapture(cudaStreamPerThread, &cg));
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaGraphInstantiate(&exec, cg, 0));
+        ck(cudaGraphDestroy(cg));
+        g_arena->used = arena_used;
+        const bool keep = tqllm::flashnext::capture_cacheable(mallocs0, g_capture_mallocs);
+        if (keep) { g.execs[key] = exec; full_graphs.state_sig = graph_state_sig(); }
+        if (tqllm::debug_on("graphs"))
+            std::fprintf(stderr, "tqllm: captured MTP step graph n=%d bucket=%d sparse=%d (%s, total %zu)\n", n, pos_bucket, sparse ? 1 : 0,
+                         keep ? "kept" : "not kept: buffers outside the arena", g.execs.size());
+        ck(cudaGraphLaunch(exec, cudaStreamPerThread));
+        const int r = finish();
+        if (!keep) { ck(cudaGraphExecDestroy(exec)); g.fail = true; }  // would re-capture every step
+        return r;
+    } catch (const std::exception & e) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t cg = nullptr; (void) cudaStreamEndCapture(cudaStreamPerThread, &cg);
+            if (cg) cudaGraphDestroy(cg);
+        }
+        cudaGetLastError();
+        g_arena->used = arena_used;
+        mtp_att.len = saved_len;
+        if (mtp_att.qsa && mtp_att.qsa->size() != saved_qsa) mtp_att.qsa->truncate(saved_qsa);
+        g.fail = true;
+        if (tqllm::debug_on("graphs")) std::fprintf(stderr, "tqllm: MTP step graph capture failed (%s): eager from here\n", e.what());
+        return -1;
+    }
+}
+
 void DecodeModel::mtp_kv_prefill(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token, const float * emb) {
     const int n = int(tokens.size()), L = c.layers;
     const std::string nx = "blk." + std::to_string(L) + ".nextn.", prefix = "blk." + std::to_string(L) + ".";
     const int kvh = cp.attention_kvheads, ad = cp.attention_dim; const size_t row = size_t(kvh) * ad;
     AttentionState & a = mtp_att;
     if (!a.k) { PersistentAlloc keep; const int cap = kv_cap(a, cp.rt.kv_capacity); const size_t most = size_t(std::max(cap, cp.rt.kv_capacity_full)) * row * sizeof(__nv_bfloat16);
-                const bool allow_vmm = kv_host_enabled(&cp);
+                const size_t kv_keep = tqllm::flashnext::default_kv_host_keep(cp.run.small_card, std::getenv("TQFN_KV_HOST_KEEP"));
+                const int world = cp.run.split && !cp.run.small_card ? int(cp.run.ranges.size()) : 1;
+                const size_t max_rows = std::max(size_t(cap), size_t(cp.rt.kv_capacity_full));
+                const bool allow_vmm = kv_host_enabled(&cp) &&
+                                       (tqllm::has_mma_m16n8() || tqllm::flashnext::kv_host_moves(max_rows, kv_keep, world));
                 a.k = std::make_unique<KvBuf>(size_t(cap) * row * sizeof(__nv_bfloat16), most, allow_vmm); a.v = std::make_unique<KvBuf>(size_t(cap) * row * sizeof(__nv_bfloat16), most, allow_vmm); }
     require(a.len + n <= kv_cap(a, cp.rt.kv_capacity), "MTP KV exceeds the attention KV capacity");
     const float * attn_gamma = cp.dense_device(prefix + "hc_attn_norm.weight");
@@ -215,6 +361,7 @@ std::vector<int> DecodeModel::mtp_drafts(int d1, int count) {
     const float tau = cp.run.draft_tau;
     for (int i = 1; i < count && tqllm::flashnext::keep_drafting(tau, draft_conf); ++i) {
         ck(cudaMemcpyAsync(hcopy.p, mtp_h->p, size_t(width) * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
+        ple_queue(d.back());  // a block token: its PLE rows are gathered while this draft runs
         d.push_back(mtp_batch({d.back()}, hcopy.p));
     }
     mtp_att.len -= int(d.size()) - 1;

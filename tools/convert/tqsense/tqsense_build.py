@@ -153,15 +153,35 @@ class LowRank:
         nrm = float(d.norm())
         if nrm == 0.0:
             return None
+        amax = float(d.abs().max())
+        if amax > 0: d = d / amax   # unit scale for the randomized SVD (its FP32 power iterations overflowed on BF16 inputs)
         r = min(rank, d.shape[0], d.shape[1])
         torch.manual_seed(0)
         if r >= min(d.shape) - 16:
             U, S, Vh = torch.linalg.svd(d, full_matrices=False)
             V = Vh.T
         else:
-            U, S, V = torch.svd_lowrank(d, q=r + 16, niter=3)
+            try:
+                U, S, V = torch.svd_lowrank(d, q=r + 16, niter=3)
+                if not (torch.isfinite(U).all() and torch.isfinite(S).all() and torch.isfinite(V).all()):
+                    raise RuntimeError("non-finite factors")
+            except RuntimeError:
+                # rank-deficient (e.g. a token table whose unused rows are identical): exact eigen-decomposition of the
+                # small Gram matrix in FP64; d = U S V^T with V the eigenvectors of d^T d (or of d d^T for wide d)
+                dd = d.double()
+                tall = dd.shape[0] >= dd.shape[1]
+                gram = dd.T @ dd if tall else dd @ dd.T
+                ev, vec = torch.linalg.eigh(gram)
+                ev, vec = ev.flip(0)[:r].clamp_min(0), vec.flip(1)[:, :r]
+                S = ev.sqrt()
+                inv = torch.where(S > 0, 1.0 / S, torch.zeros_like(S))
+                if tall:
+                    V = vec; U = (dd @ V) * inv
+                else:
+                    U = vec; V = (dd.T @ U) * inv
+                U, S, V = U.float(), S.float(), V.float()
         U, S, V = U[:, :r], S[:r], V[:, :r]
-        s = S.sqrt()
+        s = (S * amax).sqrt()
         b, a = U * s, (V * s).T
         kept = float(((b @ a).norm() / nrm) ** 2)
         return b.cpu().numpy(), a.contiguous().cpu().numpy(), kept
@@ -288,7 +308,13 @@ def add_embedding_mode(w, mode, lay, st, base, gguf_path, rank, lowrank, log):
         return np.asarray(x, dtype=np.float32).reshape([int(v) for v in reversed(t.shape)])
     stats, values = [], 0
     for name, (hf, _, _) in lay.mats.items():
-        f = lowrank(g(name) - st.f32(hf), rank)  # same (grouped) head order on both sides
+        e, b = g(name), st.f32(hf)
+        if e.shape != b.shape or not np.isfinite(e).all() or not np.isfinite(b).all():
+            raise ValueError(f"embed {name}: shape {e.shape} vs base {b.shape}, finite {np.isfinite(e).all()} / {np.isfinite(b).all()}")
+        try:
+            f = lowrank(e - b, rank)  # same (grouped) head order on both sides
+        except Exception as ex:
+            raise RuntimeError(f"embed {name}: low-rank failed ({ex}); |delta| max {float(np.abs(e - b).max())}") from ex
         if f is not None:
             add_lowrank(w, mode, name, lay.factors(name, f[0], f[1]) + (f[2],), stats)
     for name in lay.vecs:

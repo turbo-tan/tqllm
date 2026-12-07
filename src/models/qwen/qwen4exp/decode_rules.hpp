@@ -145,28 +145,25 @@ inline std::vector<int> lift_layer_floor(std::vector<int> caps, int min_slots, i
 // stepped one slot at a time for 259 of 260 steps: 27 tok/s together against 84-100 at np 1 (11-03).
 // 4+ sequences verify at most 2 drafts each: GB10 np 8, 8 users, 11-11 (one box, both Flash-Next files, texts = np 1):
 // 2 drafts 119 / 124-128 tok/s vs 3 drafts 111-114 / 123-127, 4 drafts 85-94 / 111-113; at 4 users 2 and 3 were level
-constexpr int kManyDraftCap = 2, kManyActive = 4;
+constexpr int kManyDraftCap = 7, kManyActive = 5;
 // Rows of one batched decode / verify step, the one limit the drafts rule, the decode arena (fn_engine_load) and the layer
-// graphs (layer_graph_rows) share: the arena was sized for 102 rows the rule never makes (np 32 x 3: ~1.2 GB unused)
-constexpr int kBatchRowsMax = 64;
+// graphs (layer_graph_rows) share
+constexpr int kBatchRowsMax = 512;
 inline int batch_drafts(int active, int drafts, int topk, int slots, int experts) {
     const int max_rows = kBatchRowsMax;
     if (active < 2) return drafts;
-    if (active >= kManyActive) drafts = std::min(drafts, kManyDraftCap);
+    if (active >= 33 && slots < experts) drafts = 0;
+    else if (active >= kManyActive) drafts = std::min(drafts, kManyDraftCap);
     for (int d = std::max(drafts, 0); d >= 0; --d) {
         const int rows = active * (d + 1);
         if (rows <= max_rows && (slots >= experts || rows * topk <= slots)) return d;
     }
     return -1;
 }
-// --split layer: a rank holds only its own layers' expert banks, so the batch shape of a multi-slot step (drafts per slot,
-// rows per verify) must come from the fewest slots over every rank's layers. A per-rank value made the ranks verify blocks
-// of different sizes ("the ranks diverged" at np 8, 11-30). per_rank_fewest[r]: rank r's own smallest bank.
-// Several sequences step in one shared pass. With drafts the batched step drafts with the MTP head, so a server without
-// it (DFlash2 only) steps them one at a time through the DFlash2 path; without drafts (plain decode) no MTP call is made
-// and they share the pass either way. A sequence with images (its own M-RoPE table) steps alone.
-inline bool batched_spec_step(int active, int drafts, bool images, bool mtp_loaded) {
-    return active >= 2 && drafts >= 0 && !images && (mtp_loaded || drafts == 0);
+// Several sequences step in one shared pass when an MTP or DFlash2 drafter is loaded (or plain decode with drafts == 0).
+// A sequence with images (its own M-RoPE table) steps alone.
+inline bool batched_spec_step(int active, int drafts, bool images, bool spec_loaded) {
+    return active >= 2 && drafts >= 0 && !images && (spec_loaded || drafts == 0);
 }
 inline int split_batch_drafts(int active, int drafts, int topk, const std::vector<int> & per_rank_fewest, int experts) {
     int fewest = experts;
@@ -215,10 +212,10 @@ inline int graph_rows_max(int topk) { return 1024 / std::max(topk, 1); }
 // rows a decode / verify layer runs as a graph: every row of a batch (kBatchRowsMax, within graph_rows_max; the decode arena
 // is sized for as many, so nothing in a captured layer falls back to a pool allocation) with every expert resident (device
 // maps), else 8 (the split path waits on the routed ids on the host); more rows run eager
-inline int layer_graph_rows(bool full_slots, int topk) { return full_slots ? std::min(kBatchRowsMax, graph_rows_max(topk)) : 8; }
-// --np limit: 16 (each layer keeps np x topk slots); 32 when the manifest pins every expert resident (slots >= the expert
-// count, 512 for Flash-Next): no layer runs short of slots, and 32 is the batched kernels' sequence limit
-inline int np_max(bool slots_auto, int slots, int experts) { return !slots_auto && slots >= experts ? 32 : 16; }
+inline int layer_graph_rows(bool full_slots, int topk) { return full_slots ? std::min({kBatchRowsMax, graph_rows_max(topk), 64}) : 8; }
+// --np limit: 16 (each layer keeps np x topk slots); 128 when the manifest pins every expert resident (slots >= the expert
+// count): no layer runs short of slots, and 128 is the batched kernels' sequence limit
+inline int np_max(bool slots_auto, int slots, int experts) { return !slots_auto && slots >= experts ? 128 : 16; }
 // The batched attention's split workspace (rows x heads x splits of 128 positions x (dim + 2) floats, fn_dense_attention_
 // multi_workspace) stays within the 64 MB the one-sequence path blocks its queries to; above it the sequences take that
 // path. Flash-Next's attention layers all carry a QSA indexer, which keeps the batch below 2,048 positions; a file
@@ -232,8 +229,8 @@ inline bool attention_multi_fits(int rows, int heads, int dim, int longest) {
 // its end) when its bank holds every expert: rows up to graph_rows_max, whatever the slot count. Bounding the assignments
 // by the bank's slots as well stopped a 512-slot top-10 bank at 51 rows (np 18-21 at 3 rows, np 26-32 at 2 ran eager
 // with a readback per layer).
-inline bool device_maps(int n, int topk, int bank_slots, int experts, bool spec) {
-    return bank_slots >= experts && (spec || n == 1) && n <= graph_rows_max(topk);
+inline bool device_maps(int n, int topk, int bank_slots, int experts, bool spec, bool need_dedup = true) {
+    return bank_slots >= experts && (spec || n == 1) && (!need_dedup ? n <= kBatchRowsMax : n <= graph_rows_max(topk));
 }
 // A one-sequence decode / verify layer whose maps are built on the device (every expert resident, no host wait in the layer)
 // runs the work that only reads the layer's inputs on a parallel branch (fn_runtime.hpp SideBranch): the shared expert beside
@@ -304,6 +301,8 @@ inline size_t regrow_keep_bytes(size_t base, size_t state_full, int state_tokens
 // cards before Blackwell (3090: chat 86.5 vs 83.9 tok/s without), but on a Blackwell PCIe card the re-capture costs more host
 // time than it saves (5090 + EPYC 7543: chat 154 without vs 128 with)
 inline bool layer_graphs(bool unified_memory, int cc_major) { return unified_memory || cc_major < 12; }
+// Fused conv + GDN recurrence kernel: verified on Blackwell sm_120 (RTX 5060 Ti) and sm_121 (GB10); keep off on older archs.
+inline bool gdn_fused_arch_ok(int cc_major, int cc_minor) { return cc_major == 12 && (cc_minor == 0 || cc_minor == 1); }
 
 // Between requests the engine-wide prefill buffers (staging halves, dense fp16 pool, QSA / GDN scratch) and the larger
 // prefill arena are handed back so a discrete card's expert banks can use the memory. On unified memory
@@ -335,8 +334,9 @@ inline size_t refill_load_count(size_t held, int bank_slots, int experts) {
 // That includes a bank with a slot for every expert: reloaded whole at the refill, rank 0's layer-0 bank held the 32K
 // prompt's first token 0.84 s (8K chunks borrow it); its device maps (full_bank) wait until every expert is back.
 struct RefillLoad { size_t now = 0, later = 0; };
-inline RefillLoad refill_load(size_t held, int bank_slots, int experts, bool drip) {
-    if (!drip) return {refill_load_count(held, bank_slots, experts), 0};
+inline RefillLoad refill_load(size_t held, int bank_slots, int experts, bool drip, bool reload_held = false) {
+    if (!drip && !reload_held) return {refill_load_count(held, bank_slots, experts), 0};
+    if (reload_held && !drip) return {held, 0};
     const size_t now = std::min<size_t>(held, 1);
     return {now, held - now};
 }
@@ -712,12 +712,22 @@ inline bool keep_drafting(float tau, float last_draft_probability) { return !(ta
 // Strata's 3.71; an extra draft costs ~2 ms of verify, a kept token is worth ~7 ms). 2x 3090, interleaved A/B, same text:
 // 0.75 32K 140 -> 153 tok/s, short code +1-5 %, chats +1-3 %; 0.6 lost 3-4 % on json, 0.3 / fixed 5 drafts lost 6-9 % on chats.
 constexpr float kDraftTau = 0.75f;
+// Adaptive MTP tau: 35B MoEs (<= 256 experts) on discrete cards above Volta keep 0.88; Volta small cards (sm_70)
+// measured best at 0.80 (~0.75-0.82) balancing accepted drafts against PCIe expert miss latency.
+inline float mtp_draft_tau(int cc, int experts) {
+    if (experts > 256) return kDraftTau;
+    return (cc / 10 == 7) ? 0.80f : 0.88f;
+}
 // DFlash2 chain cut (Dflash2Drafter::set_tau: a chain stops at its first draft below this probability among its position's 16
 // best). With every expert resident (GB10) each further verify row reads more distinct experts, so unsure drafts cost more
 // than they keep: 0.35 (Strata's CUDA --draft-conf). Discrete cards keep the full chain (0.9 lost 10 % on 2x 4090, 11-14).
 constexpr float kDflashTauResident = 0.35f;
-inline float dflash_tau(bool every_expert_resident) { return every_expert_resident ? kDflashTauResident : 0.f; }
-inline bool dflash_use_dcut(bool) { return false; }
+inline float dflash_tau(bool every_expert_resident) {
+    return every_expert_resident ? kDflashTauResident : 0.f;
+}
+inline bool dflash_use_dcut(bool) {
+    return false;
+}
 
 struct DflashCutState {
     static constexpr int kMaxR = 16;
@@ -728,7 +738,16 @@ struct DflashCutState {
     bool seen_v[kMaxR]{};
     int d_calls = 0;
     float gamma = 0.85f;
+    float slope_frac = 0.055f;
     bool calibrated_grid = false;
+
+    void seed_unified() {
+        static constexpr float kUnifiedVerify[kMaxR] = {
+            7.2f, 13.5f, 16.5f, 18.8f, 20.6f, 22.1f, 23.4f, 24.5f,
+            25.8f, 27.1f, 28.4f, 29.7f, 31.0f, 32.3f, 33.6f, 34.9f};
+        for (int k = 0; k < kMaxR; ++k) verify_ms[k] = kUnifiedVerify[k];
+        slope_frac = 0.105f;
+    }
 
     int select_verify_len(const float * confs, int n_confs, int r_min = 1) const {
         const int max_r = std::min(kMaxR, 1 + std::max(0, n_confs));
@@ -762,7 +781,7 @@ struct DflashCutState {
             if (!warm_v[r - 1]) {
                 warm_v[r - 1] = true;
             } else if (!calibrated_grid) {
-                const float slope = 0.055f * v_ms;
+                const float slope = slope_frac * v_ms;
                 for (int k = 0; k < kMaxR; ++k) verify_ms[k] = std::max(0.5f, v_ms + float(k - (r - 1)) * slope);
                 calibrated_grid = true;
                 seen_v[r - 1] = true;
@@ -789,18 +808,48 @@ struct DflashCutState {
 // keeps only what the model itself emits, so only the tokens per step change.
 inline std::vector<int> copy_draft(const std::vector<int> & ctx, const std::vector<const std::vector<int> *> & history, int n, int max_len) {
     if (n <= 0 || max_len <= 0 || int(ctx.size()) < n) return {};
-    const int * tail = ctx.data() + ctx.size() - size_t(n);
+    const size_t n_u = size_t(n);
+    const int * tail = ctx.data() + ctx.size() - n_u;
+    const int t_last = tail[n - 1];
     auto search = [&](const std::vector<int> & s, int last_start) -> std::vector<int> {
         for (int i = last_start; i >= 0; --i) {
-            if (!std::equal(tail, tail + n, s.begin() + i)) continue;
-            const int b = i + n, e = std::min(int(s.size()), b + max_len);
-            if (b < e) return std::vector<int>(s.begin() + b, s.begin() + e);
+            const size_t b = size_t(i) + n_u;
+            if (b >= s.size() || s[b - 1] != t_last) continue;
+            if (!std::equal(tail, tail + n, s.data() + i)) continue;
+            const size_t e = std::min(s.size(), b + size_t(max_len));
+            std::vector<int> out(e - b);
+            for (size_t j = 0; j < e - b; ++j) out[j] = s[b + j];
+            return out;
         }
         return {};
     };
     if (auto d = search(ctx, int(ctx.size()) - n - 1); !d.empty()) return d;
     for (const auto * h : history) if (h && int(h->size()) > n) if (auto d = search(*h, int(h->size()) - n - 1); !d.empty()) return d;
     return {};
+}
+
+// The draft head (the draft-vocabulary rows of the LM head, read by every MTP catch-up and draft) as Q4_0 when the file's
+// head is wider (F32 / F16 / BF16 / Q8_0 / Q5_x / Q6_K): drafts only change how many tokens a step keeps, never the verified
+// text (the verify reads the full head as stored). 3090, UD-IQ4_XS (Q6_K head, 65K rows): 130 us per MTP call at Q6_K.
+inline bool draft_head_as_q4_0(uint32_t gguf_type) {
+    return gguf_type == 0 || gguf_type == 1 || gguf_type == 30 || gguf_type == 8 || gguf_type == 6 || gguf_type == 7 ||
+           gguf_type == 13 || gguf_type == 14;
+}
+
+// Copy windows (one sequence, MTP): a copy continuation longer than the MTP's window verifies 8 or 16 rows (two more graph
+// sizes, not one per length; Strata's lookup windows are the same sizes) while this request's copies keep being taken whole; otherwise
+// the MTP's window. A copy-heavy answer (code repeating its names, a summary quoting its document) then takes up to 16
+// tokens a step; a missed wide window costs ~2x a step, so one miss halves the rate and three whole takes restore it.
+constexpr int kCopyWideMid = 7, kCopyWideMax = 15;
+constexpr float kCopyWideRate = 0.9f;
+// --exact on keeps the MTP's window: 8- and 15-row verifies take other kernels, so the greedy text would change.
+inline int copy_window(int copy_len, int drafts, float copy_rate, bool exact) {
+    if (exact || copy_len <= drafts || copy_rate < kCopyWideRate) return std::min(copy_len, drafts);
+    return std::max(drafts, copy_len >= kCopyWideMax ? kCopyWideMax : copy_len >= kCopyWideMid ? kCopyWideMid : drafts);
+}
+// the copy rate: per copy step, half the old rate plus half the share of its drafts kept (1 at a request's start)
+inline float copy_rate_after(float rate, int offered, int kept) {
+    return offered > 0 ? 0.5f * rate + 0.5f * float(kept) / float(offered) : rate;
 }
 
 // An MTP GGUF that repeats a trunk tensor outside its MTP block (llama.cpp's Qwen4 MTP file carries token_embd / output
@@ -894,11 +943,25 @@ inline bool cpu_miss_supports_type(int type) {
     if (type >= 330 && type <= 341) return false;        // GGML_FNT4..7, FNT4G512..7G512, FNT4X..7X
     return true;
 }
+// MTP expert slots on a small card: 64 on sm_80+; below sm_80 every expert of a <= 256-expert quantised trunk
+// (BF16 30 / F16 1 / Q8_0 8 trunks: 144), 64 above 256 experts.
+inline int small_card_mtp_slots(bool mma, int experts, int trunk_type) {
+    if (mma || experts > 256) return 64;
+    return (trunk_type == 30 || trunk_type == 1 || trunk_type == 8) ? 144 : experts;
+}
+// Resident Q8_0 (I8H) gate+up/split projection kernel: the mma kernel where the caller picked it, the Volta kernel only
+// below sm_80 (on sm_80+ small matrices it misroutes UD-IQ4_XS), else the fast split-K matvec.
+enum class I8hKernel { Mma, Volta, Fast };
+inline I8hKernel i8h_kernel(bool use_mma, bool has_mma, int tokens, int cols) {
+    if (use_mma) return I8hKernel::Mma;
+    if (!has_mma && tokens >= 2 && cols % 32 == 0) return I8hKernel::Volta;
+    return I8hKernel::Fast;
+}
 // Whether CpuMissPool auto-enables on small cards when TQFN_CPU_MISS is unset (env < 0) and --exact off.
 // GGML_TQT (306) is supported when explicitly requested via TQFN_CPU_MISS=N (for slow-PCIe or low-VRAM hosts),
 // but stays opt-in so 16 GB PCIe Gen4/5 GPUs keep adaptive 5 drafts and GPU DMA (~182 vs 116 tok/s on RTX 5060 Ti).
-inline bool cpu_miss_auto_type(int type) {
-    return cpu_miss_supports_type(type) && type != 306;
+inline bool cpu_miss_auto_type(int type, bool mma = true) {
+    return cpu_miss_supports_type(type) && type != 306 && (mma || (type != 8 && type != 20 && type != 23));
 }
 inline int cpu_miss_threads(int env_threads, bool exact, int cores, bool small_card_parallel = false, bool pool_built = kCpuMissPoolBuilt,
                             bool host_tier = false, bool big_one_sequence = false, bool trunk_cpu_fmt = true, bool trunk_cpu_auto = true) {
@@ -1219,6 +1282,16 @@ inline std::vector<int> image_rope_positions(int P, const std::vector<tqllm::Ima
 // exist (sm_80+). Volta's expert kernels read plain rows: with tiled banks a V100 computed every routed expert of a prompt
 // from shuffled bytes (Qwen4-35B-A3B UD-IQ4_XS garbage, 2.0.0 - 2.1.0). Trellis files (TQ_XS) have no tiled form, so they ran.
 inline bool tile_expert_banks(bool mma_m16n8) { return mma_m16n8; }
+// Auto KV for one long sequence on a discrete card: the most exact format whose context state fits on the device beside
+// every expert bank. When none fits, BF16 with the K/V in host memory (2.1.2): a lossy device K/V that still borrows expert
+// banks halved decode after a 105K prompt on a 3090 (UD-IQ4_XS, qsa-q8q4: 196 -> 97 tok/s) and changed the output.
+enum class AutoKv { Bf16, Q8, Q8Q4, Bf16Host };
+inline AutoKv pick_auto_kv(size_t headroom, size_t need_bf16, size_t need_q8, size_t need_q8q4) {
+    if (need_bf16 <= headroom) return AutoKv::Bf16;
+    if (need_q8 <= headroom) return AutoKv::Q8;
+    if (need_q8q4 <= headroom) return AutoKv::Q8Q4;
+    return AutoKv::Bf16Host;
+}
 // Map CLI / TQFN_KV names (including llama.cpp / --list-kv aliases) onto Flash-Next's QSA-capable KV formats.
 inline std::string resolve_fn_kv_name(const char * raw) {
     if (!raw || !*raw) return "bf16";
@@ -1227,5 +1300,350 @@ inline std::string resolve_fn_kv_name(const char * raw) {
     if (s == "q8/q4" || s == "q8_0/q4_0") return "qsa-q8q4";
     if (s == "f16" || s == "bf16") return "bf16";
     return s;
+}
+
+// Pure per-layer expert kernel selection rule shared across full_slots, cache.split, fallback, and prefill waves.
+// Weight formats expose their capabilities once via ExpertFmtCaps; fn_layer_forward.cpp asks select_expert_path()
+// instead of duplicating branching across paths.
+enum class ExpertFormatKind {
+    U4h, K4, K3, Iq3, Iq3x, K5, K6, Udq10, UdqLow, Udq11, Iq4n, Iq4l, I8h, Nvf4, Q8e,
+    Fnt, FntMix, Tqt, GsqQ2, Tq3_4s, X3, Mxfp8,
+};
+enum class ExpertDispatchMode { FullSlots, CacheSplit, Fallback, Waves };
+enum class GateUpKernel { Dedup2Swiglu, Matvec2Swiglu, Dedup2, Dedup, Matvec2Rot, Matvec2, Matvec, Gemm, Sliced };
+enum class SwigluKernel { Fused, Plain, Rot128 };
+enum class DownKernel { DedupRot, MatvecRot, Dedup, Matvec, Gemm, Sliced };
+
+struct ExpertFmtCaps {
+    int u4h_id = -1;
+    bool is_gsq_q2 = false;
+    bool has_matvec = false;
+    bool has_dedup = false;
+    bool has_matvec2 = false;
+    bool has_matvec2_swiglu = false;
+    bool has_dedup2_swiglu = false;
+    bool has_split_swiglu = false;
+    bool has_matvec_rot = false;
+
+    bool has_u4h_gemm(int cols) const {
+        const int id = u4h_id;
+        return (id == 1 || id == 4 || id == 5 || id == 6 || id == 7 || id == 10 || id == 13 || id == 14 || id == 15 || id == 16 || id == 18) &&
+               cols % (id == 14 || id == 15 || id == 16 || id == 18 ? 128 : 256) == 0;
+    }
+    bool has_gemm(int cols) const {
+        if (is_gsq_q2) return cols % 64 == 0;
+        return has_u4h_gemm(cols);
+    }
+};
+
+inline ExpertFmtCaps expert_fmt_caps(ExpertFormatKind fmt, int cc) {
+    const bool mma = cc >= 80;
+    ExpertFmtCaps c{};
+    switch (fmt) {
+        case ExpertFormatKind::U4h:   c.u4h_id = 0;  c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
+        case ExpertFormatKind::K4:    c.u4h_id = 1;  c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
+        case ExpertFormatKind::K3:    c.u4h_id = -1; c.has_matvec = c.has_dedup = true; break;
+        case ExpertFormatKind::Iq3:   c.u4h_id = 4;  c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
+        case ExpertFormatKind::Iq3x:  c.u4h_id = 5;  c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
+        case ExpertFormatKind::K5:    c.u4h_id = 6;  c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
+        case ExpertFormatKind::K6:    c.u4h_id = 7;  c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
+        case ExpertFormatKind::Udq10: c.u4h_id = 10; c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
+        case ExpertFormatKind::UdqLow:c.u4h_id = -1; c.has_matvec = c.has_dedup = true; break;
+        case ExpertFormatKind::Udq11: c.u4h_id = -1; c.has_matvec = true; break;
+        case ExpertFormatKind::Iq4n:  c.u4h_id = 13; c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_split_swiglu = !mma; c.has_dedup2_swiglu = true; break;
+        case ExpertFormatKind::Iq4l:  c.u4h_id = 14; c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
+        case ExpertFormatKind::I8h:   c.u4h_id = 15; c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
+        case ExpertFormatKind::Nvf4:  c.u4h_id = 16; c.has_matvec = c.has_dedup = c.has_matvec2 = true; break;
+        case ExpertFormatKind::Q8e:   c.u4h_id = 18; c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
+        case ExpertFormatKind::Fnt:
+            c.has_matvec = c.has_dedup = c.has_matvec2 = true;
+            c.has_matvec2_swiglu = c.has_split_swiglu = !mma;
+            c.has_matvec_rot = mma;
+            break;
+        case ExpertFormatKind::FntMix:
+            c.has_matvec = c.has_dedup = c.has_matvec2 = true;
+            break;
+        case ExpertFormatKind::Tqt:
+            c.has_matvec = c.has_dedup = c.has_matvec2 = true;
+            c.has_matvec_rot = mma;
+            break;
+        case ExpertFormatKind::GsqQ2:
+            c.is_gsq_q2 = true;
+            c.has_matvec = c.has_dedup = true;
+            break;
+        case ExpertFormatKind::Tq3_4s:
+        case ExpertFormatKind::X3:
+        case ExpertFormatKind::Mxfp8:
+            c.has_matvec = true;
+            break;
+    }
+    return c;
+}
+
+struct ExpertPathQuery {
+    ExpertDispatchMode mode = ExpertDispatchMode::FullSlots;
+    ExpertFmtCaps gate;
+    ExpertFmtCaps up;
+    ExpertFmtCaps down;
+    bool same_gate_up = true;
+    int rows = 1;
+    int hidden = 0;
+    int expert_ff = 0;
+    bool dedup_allowed = true;
+    bool wave_gemm = false;
+};
+
+struct ExpertPathPlan {
+    bool dedup_gu = false;
+    bool dedup_dn = false;
+    GateUpKernel gate = GateUpKernel::Matvec;
+    GateUpKernel up = GateUpKernel::Matvec;
+    SwigluKernel swiglu = SwigluKernel::Plain;
+    DownKernel down = DownKernel::Matvec;
+};
+
+inline ExpertPathPlan select_expert_path(const ExpertPathQuery & q) {
+    ExpertPathPlan p{};
+    const int n = q.rows;
+    if (q.mode == ExpertDispatchMode::Waves) {
+        auto wave_dedup = [&](const ExpertFmtCaps & c, int cols) {
+            return c.u4h_id >= 0 && !(q.wave_gemm && c.has_u4h_gemm(cols));
+        };
+        const bool dg = wave_dedup(q.gate, q.hidden), du = wave_dedup(q.up, q.hidden), dd = wave_dedup(q.down, q.expert_ff);
+        if (q.same_gate_up && dg) {
+            p.gate = p.up = GateUpKernel::Dedup2;
+        } else {
+            p.gate = dg ? GateUpKernel::Dedup : GateUpKernel::Gemm;
+            p.up = du ? GateUpKernel::Dedup : GateUpKernel::Gemm;
+        }
+        p.swiglu = SwigluKernel::Plain;
+        p.down = dd ? DownKernel::Dedup : DownKernel::Gemm;
+        p.dedup_gu = dg || du;
+        p.dedup_dn = dd;
+        return p;
+    }
+    if (q.mode == ExpertDispatchMode::Fallback) {
+        constexpr int kGroupedMinRows = 65;
+        const bool gav = n >= kGroupedMinRows;
+        auto mode_of = [&](const ExpertFmtCaps & c, int cols) {
+            if (gav && c.has_gemm(cols)) return 0;
+            if (q.dedup_allowed && n > 1 && c.has_dedup) return 1;
+            return c.has_matvec ? 2 : 3;
+        };
+        auto gu_of = [](int m) {
+            return m == 0 ? GateUpKernel::Gemm : m == 1 ? GateUpKernel::Dedup : m == 2 ? GateUpKernel::Matvec : GateUpKernel::Sliced;
+        };
+        const int kg = mode_of(q.gate, q.hidden), ku = mode_of(q.up, q.hidden), kd = mode_of(q.down, q.expert_ff);
+        p.dedup_gu = (kg == 1) || (ku == 1);
+        p.dedup_dn = (kd == 1);
+        if (kg == 1 && ku == 1 && q.same_gate_up) {
+            p.gate = p.up = GateUpKernel::Dedup2;
+        } else {
+            p.gate = gu_of(kg);
+            p.up = gu_of(ku);
+        }
+        const bool dn_rot = (kd == 1 || kd == 2) && q.down.has_matvec_rot && (q.expert_ff % 128 == 0);
+        p.swiglu = dn_rot ? SwigluKernel::Rot128 : SwigluKernel::Plain;
+        if (dn_rot) {
+            p.down = (kd == 1) ? DownKernel::DedupRot : DownKernel::MatvecRot;
+        } else {
+            p.down = kd == 0 ? DownKernel::Gemm : kd == 1 ? DownKernel::Dedup : kd == 2 ? DownKernel::Matvec : DownKernel::Sliced;
+        }
+        return p;
+    }
+
+    // FullSlots runs fused SwiGLU on every arch; CacheSplit runs it when the format enables has_split_swiglu (Volta).
+    const bool dedup_gu = q.dedup_allowed && n > 1 && q.gate.has_dedup && q.up.has_dedup;
+    const bool dedup_dn = q.dedup_allowed && n > 1 && q.down.has_dedup;
+    p.dedup_gu = dedup_gu;
+    p.dedup_dn = dedup_dn;
+    const bool allow_swiglu = q.mode == ExpertDispatchMode::FullSlots ||
+                              (q.mode == ExpertDispatchMode::CacheSplit && q.gate.has_split_swiglu);
+    bool ax_rot = false;
+    if (allow_swiglu && dedup_gu && q.same_gate_up && q.gate.has_dedup2_swiglu) {
+        p.gate = p.up = GateUpKernel::Dedup2Swiglu;
+        p.swiglu = SwigluKernel::Fused;
+    } else if (allow_swiglu && !dedup_gu && n == 1 && q.same_gate_up && q.gate.has_matvec2_swiglu) {
+        p.gate = p.up = GateUpKernel::Matvec2Swiglu;
+        p.swiglu = SwigluKernel::Fused;
+    } else {
+        if (dedup_gu && q.same_gate_up) p.gate = p.up = GateUpKernel::Dedup2;
+        else if (dedup_gu) p.gate = p.up = GateUpKernel::Dedup;
+        else if (q.same_gate_up && q.gate.has_matvec_rot && (q.hidden % 128 == 0)) p.gate = p.up = GateUpKernel::Matvec2Rot;
+        else if (q.same_gate_up && q.gate.has_matvec2) p.gate = p.up = GateUpKernel::Matvec2;
+        else p.gate = p.up = GateUpKernel::Matvec;
+        ax_rot = q.down.has_matvec_rot && (q.expert_ff % 128 == 0);
+        p.swiglu = ax_rot ? SwigluKernel::Rot128 : SwigluKernel::Plain;
+    }
+    p.down = ax_rot ? (dedup_dn ? DownKernel::DedupRot : DownKernel::MatvecRot)
+                    : (dedup_dn ? DownKernel::Dedup : DownKernel::Matvec);
+    return p;
+}
+
+// Per-arch defaults table across the tested targets (sm_70 / 86 / 89 / 120 / 121): centralizes the hardware knobs
+// that previously lived in scattered cc / unified / small_card checks.
+struct ArchSpec {
+    int cc = 0;
+    bool default_unified = false;
+    bool tile_experts = false;
+    bool layer_graphs_discrete = false;
+    bool layer_graphs_unified = false;
+    int gdn_vpw_discrete = 4;
+    int gdn_vpw_multi_discrete = 8;
+    int gdn_vpw_unified_small = 2;
+    int gdn_vpw_unified_large = 4;
+    int gdn_vpw_tree = 4;
+};
+
+inline constexpr ArchSpec kArchSpecs[] = {
+    // cc   unif   tile   g_disc g_unif  vpw_d  vpwm_d vpw_us vpw_ul vpw_tree
+    { 70,  false, false, true,  true,   2,     2,     2,     4,     2 },  // Volta V100
+    { 86,  false, true,  true,  true,   4,     8,     2,     4,     4 },  // Ampere RTX 3090
+    { 89,  false, true,  true,  true,   4,     8,     2,     4,     4 },  // Ada RTX 4090 / 4080
+    { 120, false, true,  false, true,   4,     8,     2,     4,     4 },  // Blackwell discrete (RTX 5060 Ti / 5090)
+    { 121, true,  true,  false, true,   4,     8,     2,     4,     4 },  // Blackwell GB10 (unified)
+};
+
+inline const ArchSpec * find_arch_spec(int cc) {
+    for (const auto & row : kArchSpecs) if (row.cc == cc) return &row;
+    return nullptr;
+}
+
+struct ArchDefaults {
+    int cc = 0;
+    bool unified_memory = false;
+    bool mma_m16n8 = false;
+    bool tile_experts = false;
+    bool layer_graphs = false;
+    bool next_layer_prefetch = true;
+    int drafts = 5;
+    int kv_host_keep = kKvHostKeepDefault;
+    bool cpu_pool_auto = false;
+    int cpu_pool_rows = kCpuPoolMaxRows;
+    int gdn_vpw = 4;
+    int gdn_vpw_multi = 8;
+    int gdn_vpw_tree = 4;
+};
+
+// Volta (sm_70) small cards hold 78-186/256 experts in VRAM; next-layer guess copies thrash PCIe and LRU banks.
+inline bool next_layer_prefetch(int cc, bool small_card) {
+    return !((cc / 10 == 7) && small_card);
+}
+
+inline ArchDefaults arch_defaults(int cc, bool small_card, bool unified_memory, int rows = 1) {
+    const ArchSpec * spec = find_arch_spec(cc);
+    const bool mma = cc >= 80;
+    const bool sm70 = (cc / 10) == 7;
+    ArchDefaults d{};
+    d.cc = cc;
+    d.unified_memory = unified_memory;
+    d.mma_m16n8 = mma;
+    d.tile_experts = spec ? spec->tile_experts : tile_expert_banks(mma);
+    d.layer_graphs = spec ? (unified_memory ? spec->layer_graphs_unified : spec->layer_graphs_discrete)
+                          : layer_graphs(unified_memory, cc / 10);
+    d.next_layer_prefetch = next_layer_prefetch(cc, small_card);
+    d.kv_host_keep = default_kv_host_keep(small_card);
+    d.cpu_pool_auto = small_card && !unified_memory;
+    d.cpu_pool_rows = cpu_pool_rows(1, small_card);
+    d.drafts = one_sequence_drafts(3, d.cpu_pool_auto ? d.cpu_pool_rows : 0, unified_memory).drafts;
+    if (spec) {
+        d.gdn_vpw = unified_memory ? (rows <= 4 ? spec->gdn_vpw_unified_small : spec->gdn_vpw_unified_large) : spec->gdn_vpw_discrete;
+        d.gdn_vpw_multi = unified_memory ? (rows <= 4 ? spec->gdn_vpw_unified_small : spec->gdn_vpw_unified_large) : spec->gdn_vpw_multi_discrete;
+        d.gdn_vpw_tree = (!unified_memory) ? spec->gdn_vpw_tree : 4;
+    } else {
+        d.gdn_vpw = (!unified_memory && sm70) ? 2 : !unified_memory ? 4 : (rows <= 4 ? 2 : 4);
+        d.gdn_vpw_multi = (!unified_memory && sm70) ? 2 : !unified_memory ? 8 : (rows <= 4 ? 2 : 4);
+        d.gdn_vpw_tree = (!unified_memory && sm70) ? 2 : 4;
+    }
+    return d;
+}
+
+inline int gdn_vpw(int cc, bool unified_memory, int rows, bool multi = false, bool tree = false) {
+    const ArchDefaults d = arch_defaults(cc, false, unified_memory, rows);
+    if (tree) return d.gdn_vpw_tree;
+    return multi ? d.gdn_vpw_multi : d.gdn_vpw;
+}
+
+// Section 6: Draft window from live expert miss rate and drafter selection by residency.
+// Longer draft chains touch more distinct spilling experts per step (PCIe copies), while resident VRAM costs 0 copies.
+constexpr double kLiveDraftMissLow = 16.0;
+constexpr double kLiveDraftMissHigh = 128.0;
+
+inline int live_draft_window(int base_drafts, double misses_per_step, bool every_expert_resident, int min_drafts = 2) {
+    if (base_drafts <= 0 || every_expert_resident) return base_drafts;
+    const int floor_drafts = std::min(base_drafts, std::max(1, min_drafts));
+    if (base_drafts <= floor_drafts || misses_per_step <= kLiveDraftMissLow) return base_drafts;
+    if (misses_per_step >= kLiveDraftMissHigh) return floor_drafts;
+    const double frac = (misses_per_step - kLiveDraftMissLow) / (kLiveDraftMissHigh - kLiveDraftMissLow);
+    const int w = int(std::lround(double(base_drafts) - frac * double(base_drafts - floor_drafts)));
+    return std::clamp(w, floor_drafts, base_drafts);
+}
+
+struct LiveDraftWindow {
+    double ema_misses = 0.0;
+    int steps = 0;
+
+    void observe(uint64_t step_misses) {
+        const double m = double(step_misses);
+        ema_misses = steps++ ? 0.75 * ema_misses + 0.25 * m : m;
+    }
+
+    int window(int base_drafts, bool every_expert_resident, int min_drafts = 2) const {
+        if (steps < 2 || every_expert_resident || base_drafts <= 0) return base_drafts;
+        return live_draft_window(base_drafts, ema_misses, every_expert_resident, min_drafts);
+    }
+};
+
+enum class DrafterChoice { None, Mtp, Dflash2 };
+
+// DFlash2 holds ~720 MiB of device memory that goes to expert banks when experts spill; prefer DFlash2 when every
+// expert fits on device, and prefer MTP when experts spill (unless only DFlash2 was provided).
+inline DrafterChoice select_drafter_by_residency(bool dflash_available, bool mtp_available, bool every_expert_resident) {
+    if (dflash_available && (every_expert_resident || !mtp_available)) return DrafterChoice::Dflash2;
+    if (mtp_available) return DrafterChoice::Mtp;
+    return DrafterChoice::None;
+}
+
+// Single-slot runs load DFlash2 when auto-slots or residency picks it; multi-slot batched DFlash2 (~1.3 GB for
+// weights, K/V rings, and feature table) loads only when every expert fits on device (or on unified memory).
+inline bool should_load_dflash(int nslots, bool dflash_available, bool mtp_available,
+                               bool every_expert_resident, bool slots_auto, bool unified_memory) {
+    if (!dflash_available) return false;
+    if (nslots <= 1) {
+        return slots_auto ||
+               select_drafter_by_residency(true, mtp_available, every_expert_resident) == DrafterChoice::Dflash2;
+    }
+    return (every_expert_resident || unified_memory) &&
+           select_drafter_by_residency(true, mtp_available, every_expert_resident) == DrafterChoice::Dflash2;
+}
+// MTP draft / catch-up step as one static graph (fn_mtp.cpp mtp_batch): rows after the prompt (catch-up rows and chained
+// drafts), at most max_n rows, decode arena on, K/V on the device and room for the rows; a failed capture stays eager.
+inline bool mtp_graph_ok(int n, int max_n, bool prompt_rows, bool arena, bool hot_map, bool split, bool device_embd,
+                         bool kv_on_device, int len, int cap, bool failed) {
+    return !prompt_rows && n >= 1 && n <= max_n && arena && !hot_map && !split && device_embd && kv_on_device &&
+           len > 0 && len + n <= cap && !failed;
+}
+// a captured exec is kept only when nothing in the capture fell back to cudaMalloc (those buffers are freed after it)
+inline bool capture_cacheable(size_t mallocs_before, size_t mallocs_after) { return mallocs_before == mallocs_after; }
+// the attention position bucket of a static decode graph: powers of two from 512 up to the capacity (sparse rows on a
+// small capacity use at least 16384)
+inline int decode_pos_bucket(int rows_end, int capacity, bool sparse) {
+    int b = 512;
+    while (b < rows_end && b < capacity) b <<= 1;
+    b = std::min(b, capacity);
+    if (sparse && capacity <= 32768) b = std::min(capacity, std::max(b, 16384));
+    return b;
+}
+// a kept model's captured full-step / MTP graphs survive a new request only when every buffer they hold is where it was
+// (same state signature), the expert banks and the decode arena are the same, and no M-RoPE table (an image prompt) was set
+inline bool keep_request_graphs(uint64_t old_sig, uint64_t new_sig, int old_epoch, int new_epoch, const void * old_arena,
+                                const void * new_arena, bool had_rope) {
+    return !had_rope && old_sig == new_sig && old_epoch == new_epoch && old_arena == new_arena;
+}
+// after a prompt's bank refill, the MTP bank is rebuilt whole when it exists but misses experts it was planned to hold
+// (the catch-up built it in the prefill's tight memory) and the free memory holds it (need: its bytes plus a margin); a
+// cache planned for fewer than every expert keeps its bank
+inline bool rebuild_mtp_bank(bool bank_ready, bool full_bank, int cache_slots, int experts, size_t free_bytes, size_t need_bytes) {
+    return bank_ready && !full_bank && cache_slots >= experts && free_bytes >= need_bytes;
 }
 }  // namespace tqllm::flashnext

@@ -169,47 +169,65 @@ TQ_U4H_BOTH(12);
 TQ_U4H_BOTH(13);
 TQ_U4H_BOTH(14);
 TQ_U4H_BOTH(15);
+TQ_U4H_LAUNCH(float, 15, true);
+TQ_U4H_LAUNCH(__nv_bfloat16, 15, true);
 TQ_U4H_BOTH(16);
+TQ_U4H_BOTH(18);
 
 void i8h_mma_pair(const int8_t * wa, const __half * sa, const int8_t * wb, const __half * sb,
                   const __half * xh, float * ya, float * yb, int rows, int k, int ncols, cudaStream_t s) {
-    if (k % 64 || ncols < 1 || ncols > 8) throw std::invalid_argument("i8h_mma_pair: invalid shape");
+    if (k % 64 || ncols < 1) throw std::invalid_argument("i8h_mma_pair: invalid shape");
     const dim3 grid((rows + 15) / 16, 1, 2);
     const auto * pa = reinterpret_cast<const uint8_t *>(wa);
     const auto * pb = reinterpret_cast<const uint8_t *>(wb);
     const auto * ha = reinterpret_cast<const __half2 *>(sa);
     const auto * hb = reinterpret_cast<const __half2 *>(sb);
-    if (k <= 256)
-        u4h_matvec_k<8, float, 1, 15, 0, false, 1, false, 2><<<grid, 64, 0, s>>>(pa, ha, xh, ya, rows, k, ncols, nullptr, 0, nullptr, 1, false, pb, hb, yb);
-    else if (k <= 512)
-        u4h_matvec_k<8, float, 1, 15, 0, false, 1, false, 4><<<grid, 128, 0, s>>>(pa, ha, xh, ya, rows, k, ncols, nullptr, 0, nullptr, 1, false, pb, hb, yb);
-    else
-        u4h_matvec_k<8, float, 1, 15, 0, false, 1, false, 8><<<grid, 256, 0, s>>>(pa, ha, xh, ya, rows, k, ncols, nullptr, 0, nullptr, 1, false, pb, hb, yb);
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = std::min(8, ncols - c0);
+        const __half * xc = xh + int64_t(c0) * k;
+        float * yac = ya + int64_t(c0) * rows, * ybc = yb + int64_t(c0) * rows;
+        if (k <= 256)
+            u4h_matvec_k<8, float, 1, 15, 0, false, 1, false, 2><<<grid, 64, 0, s>>>(pa, ha, xc, yac, rows, k, nc, nullptr, 0, nullptr, 1, false, pb, hb, ybc);
+        else if (k <= 512)
+            u4h_matvec_k<8, float, 1, 15, 0, false, 1, false, 4><<<grid, 128, 0, s>>>(pa, ha, xc, yac, rows, k, nc, nullptr, 0, nullptr, 1, false, pb, hb, ybc);
+        else
+            u4h_matvec_k<8, float, 1, 15, 0, false, 1, false, 8><<<grid, 256, 0, s>>>(pa, ha, xc, yac, rows, k, nc, nullptr, 0, nullptr, 1, false, pb, hb, ybc);
+    }
 }
 
 void i8h_mma_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu, const __half * su, const __half * xh,
                     float * y, __half * yh, int rows, int k, int ncols, cudaStream_t s) {
-    if (k % 64 || ncols < 1 || ncols > 8) throw std::invalid_argument("i8h_mma_swiglu: invalid shape");
+    if (k % 64 || ncols < 1) throw std::invalid_argument("i8h_mma_swiglu: invalid shape");
     const int grid = (rows + 15) / 16;
     const auto * pg = reinterpret_cast<const uint8_t *>(wg);
     const auto * pu = reinterpret_cast<const uint8_t *>(wu);
     const auto * hg = reinterpret_cast<const __half2 *>(sg);
     const auto * hu = reinterpret_cast<const __half2 *>(su);
-    if (k <= 256)
-        i8h_mma_swiglu_k<2><<<grid, 64, 0, s>>>(pg, hg, pu, hu, xh, y, yh, rows, k, ncols);
-    else if (k <= 512)
-        i8h_mma_swiglu_k<4><<<grid, 128, 0, s>>>(pg, hg, pu, hu, xh, y, yh, rows, k, ncols);
-    else
-        i8h_mma_swiglu_k<8><<<grid, 256, 0, s>>>(pg, hg, pu, hu, xh, y, yh, rows, k, ncols);
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = std::min(8, ncols - c0);
+        const __half * xc = xh + int64_t(c0) * k;
+        float * yc = y + int64_t(c0) * rows;
+        __half * yhc = yh ? yh + int64_t(c0) * rows : nullptr;
+        if (k <= 256)
+            i8h_mma_swiglu_k<2><<<grid, 64, 0, s>>>(pg, hg, pu, hu, xc, yc, yhc, rows, k, nc);
+        else if (k <= 512)
+            i8h_mma_swiglu_k<4><<<grid, 128, 0, s>>>(pg, hg, pu, hu, xc, yc, yhc, rows, k, nc);
+        else
+            i8h_mma_swiglu_k<8><<<grid, 256, 0, s>>>(pg, hg, pu, hu, xc, yc, yhc, rows, k, nc);
+    }
 }
 
 void i8h_mma_split_k4(const int8_t * w8, const __half * sc, const __half * xh, __half * lowh, float * inject,
                       int lr, int streams, int k, int ncols, cudaStream_t s) {
     const int rows = lr + streams, tiles = (rows + 15) / 16;
-    if (k % 64 || ncols < 1 || ncols > 8 || tiles > kSplitMaxTiles)
+    if (k % 64 || ncols < 1 || tiles > kSplitMaxTiles)
         throw std::invalid_argument("i8h_mma_split_k4: invalid shape");
     const dim3 grid(tiles, 4);
-    i8h_mma_split_k4_k<<<grid, 64, 0, s>>>(reinterpret_cast<const uint8_t *>(w8),
-                                            reinterpret_cast<const __half2 *>(sc), xh, lowh, inject, lr, streams, k, ncols);
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = std::min(8, ncols - c0);
+        i8h_mma_split_k4_k<<<grid, 64, 0, s>>>(reinterpret_cast<const uint8_t *>(w8),
+                                                reinterpret_cast<const __half2 *>(sc), xh + int64_t(c0) * k,
+                                                lowh + int64_t(c0) * lr, inject + int64_t(c0) * streams, lr, streams, k, nc);
+    }
 }
 } // namespace tqllm_cuda

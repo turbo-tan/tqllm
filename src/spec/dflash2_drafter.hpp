@@ -12,10 +12,13 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+namespace tqllm_cuda { class Fp8Gemm; }
 
 namespace tqllm {
 
@@ -52,8 +55,15 @@ public:
 
     // features [n][features()] BF16 of positions pos0 .. pos0 + n - 1 into every layer's K/V ring
     void inject(const __nv_bfloat16 * feats, int n, uint32_t pos0);
+    // batched inject over S sequences: shared fc and w_kv_all projections across all committed rows
+    void inject_multi(const std::vector<int> & seqs, const std::vector<const __nv_bfloat16 *> & feats,
+                      const std::vector<int> & ns, const std::vector<uint32_t> & pos0s);
     // a chain of up to `want` (< block) draft tokens after `anchor`, the token at position pos
     std::vector<uint32_t> draft(uint32_t anchor, uint32_t pos, int want, const EmbedFn & embed, const HeadFn & head);
+    // batched greedy chains for S sequences in one shared drafter forward + head pass
+    std::vector<std::vector<uint32_t>> draft_multi(const std::vector<int> & seqs, const std::vector<uint32_t> & anchors,
+                                                   const std::vector<uint32_t> & pos0s, int want,
+                                                   const EmbedFn & embed, const HeadFn & head);
     // best-first token tree of anchor + budget nodes (<= 16 total) in parent-before-child order
     void draft_tree(uint32_t anchor, uint32_t pos, int budget, const EmbedFn & embed, const HeadFn & head,
                     std::vector<int> & tokens, std::vector<int> & parents, std::vector<int> & depths,
@@ -99,10 +109,30 @@ private:
     __half * xh_ = nullptr; size_t xh_cap_ = 0;
     __nv_bfloat16 * part_y_ = nullptr; size_t part_y_cap_ = 0;
     float * part_ = nullptr, * logits_ = nullptr, * vals_ = nullptr, * score_ = nullptr; void * topk_scratch_ = nullptr;
+    size_t topk_scratch_bytes_ = 0;
     uint32_t * idx_ = nullptr, * tok_ = nullptr, * anchor_dev_ = nullptr, * tree_tok_ = nullptr;
     int * pos_ = nullptr, * tree_par_ = nullptr, * tree_dep_ = nullptr;
     HeadTopkFn head_topk_;
     __nv_bfloat16 * inj_g_ = nullptr, * inj_kv_ = nullptr; int inj_cap_ = 0;
+    // batched multi-sequence scratch (grown on demand by draft_multi / inject_multi)
+    int multi_cap_ = 0, mlogits_cap_ = 0;
+    __nv_bfloat16 * mx_ = nullptr, * mr_ = nullptr, * ma_ = nullptr, * mb_ = nullptr, * mt_ = nullptr;
+    __nv_bfloat16 * mo_ = nullptr, * mq_ = nullptr, * mact_ = nullptr, * mdyn_ = nullptr, * mdynf_ = nullptr;
+    __nv_bfloat16 * mte_ = nullptr, * mte_masked_ = nullptr, * mgate_ = nullptr;
+    float * mpart_ = nullptr, * mlogits_ = nullptr, * mvals_ = nullptr, * mvals_masked_ = nullptr, * mscore_ = nullptr;
+    uint32_t * midx_ = nullptr, * midx_masked_ = nullptr, * mtok_ = nullptr, * manchor_dev_ = nullptr;
+    int * mpos_ = nullptr, * moff_ = nullptr, * mn_ = nullptr;
+    __nv_bfloat16 ** mkc_ = nullptr, ** mvc_ = nullptr;
+    const __nv_bfloat16 ** mfeats_ = nullptr;
+    void * mmeta_dev_ = nullptr, * mmeta_inj_dev_ = nullptr;
+    void * mhost_inj_ = nullptr, * mhost_drf_ = nullptr;
+    size_t mhost_inj_cap_ = 0, mhost_drf_cap_ = 0;
+    cudaEvent_t inj_h2d_done_ = nullptr, drf_h2d_done_ = nullptr;
+    __nv_bfloat16 * minj_feats_ = nullptr; int minj_cap_ = 0;
+    std::unique_ptr<tqllm_cuda::Fp8Gemm> fp8_;
+    __half * fp8_tmp_ = nullptr; size_t fp8_tmp_cap_ = 0;
+    void * host_pin(void *& ptr, size_t & cap, size_t bytes);
+    void ensure_multi(int seqs, bool need_logits);
 };
 
 }  // namespace tqllm

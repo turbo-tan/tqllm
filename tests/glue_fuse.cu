@@ -8,6 +8,7 @@
 // - fn_attention_prep == fn_norm_rope (q) + fn_norm_rope (k) + f32_to_bf16 of k and v
 // Every output is compared byte for byte.
 #include "qwen4exp_kernels.cuh"
+#include "fp8_gemm.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -166,7 +167,7 @@ int main() {
         check(same(qkA, qkB, size_t(n) * 2 * kh * dim * 4) && same(gA, gB, size_t(n) * vh * 2 * 4), "gdn prep + gates", n, 0);
         for (void * p : {(void *) qkv, (void *) al, (void *) be, (void *) na, (void *) bi, (void *) qkA, (void *) qkB, (void *) gA, (void *) gB}) cudaFree(p);
     }
-    for (int half : {0, 1}) for (int n : {1, 2, 5, 8, 64, 300}) {  // causal conv + next history (GDN: 10240 channels, 4 taps)
+    for (int half : {0, 1}) for (int n : {1, 2, 5, 8, 16, 17, 64, 65, 300}) {  // causal conv + next history (GDN: 10240 channels, 4 taps)
         const int channels = 10240, taps = 4, hist = taps - 1;
         float * x = upload(size_t(n) * channels, 1.f); __half * xh = upload_h(size_t(n) * channels, 1.f);
         float * hi = upload(size_t(hist) * channels, 1.f), * k = upload(size_t(channels) * taps, .5f);
@@ -184,7 +185,7 @@ int main() {
         check(same(oA, oB, size_t(n) * channels * 4) && same(nA, nB, size_t(hist) * channels * 4), "conv + history", half, n);
         for (void * p : {(void *) x, (void *) xh, (void *) hi, (void *) k, (void *) oA, (void *) oB, (void *) nA, (void *) nB}) cudaFree(p);
     }
-    for (int n = 1; n <= 8; ++n) {  // gated RMS, attention gate and shared-expert SwiGLU with their FP16 images
+    for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 64}) {  // gated RMS, attention gate and shared-expert SwiGLU with their FP16 images
         const int vh = 48, dim = 128, rows = vh * n, heads = 16, ad = 256, ff = 1024;
         float * x = upload(size_t(rows) * dim, 1.f), * gt = upload(size_t(rows) * dim, 2.f), * w = upload(dim, 1.f);
         float * oA = dev<float>(size_t(rows) * dim), * oB = dev<float>(size_t(rows) * dim); __half * hA = dev<__half>(size_t(rows) * dim), * hB = dev<__half>(size_t(rows) * dim);
@@ -230,6 +231,91 @@ int main() {
         cudaDeviceSynchronize();
         check(took && same(qA, qB, qn * 4) && same(kA, kB, kn * 2) && same(vA, vB, kn * 2), "attention q / k / v prep", heads * 100 + kvh, n + 10 * pos);
         for (void * p : {(void *) qg, (void *) k, (void *) v, (void *) qw, (void *) kw, (void *) qA, (void *) qB, (void *) knA, (void *) kA, (void *) vA, (void *) kB, (void *) vB}) cudaFree(p);
+    }
+    for (int n : {70, 256}) {  // hc_up_mix_rs_h (with both FP16 + BF16 out, and FP16-only out)
+        const int hh = 2048, lr = 256, w = hh * c;
+        __half * upw = upload_h(size_t(w) * lr, .05f), * lowh = upload_h(size_t(n) * lr, .5f);
+        __nv_bfloat16 * resb = upload_bf16(size_t(n) * w, 1.f);
+        float * rs = upload(size_t(n) * c, .5f), * gm = upload(w, 1.f);
+        __half * hB = dev<__half>(size_t(n) * hh);
+        __nv_bfloat16 * bB = dev<__nv_bfloat16>(size_t(n) * hh);
+        tqllm_cuda::hc_up_mix_rs_h(upw, lowh, resb, rs, gm, hh, c, lr, n, hB, bB, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<__half> h_upw(size_t(w) * lr), h_lowh(size_t(n) * lr), got_h(size_t(n) * hh);
+        std::vector<__nv_bfloat16> h_res(size_t(n) * w), got_b(size_t(n) * hh);
+        std::vector<float> h_rs(size_t(n) * c), h_gm(w);
+        cudaMemcpy(h_upw.data(), upw, h_upw.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_lowh.data(), lowh, h_lowh.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_res.data(), resb, h_res.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_rs.data(), rs, h_rs.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_gm.data(), gm, h_gm.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(got_h.data(), hB, got_h.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(got_b.data(), bB, got_b.size() * 2, cudaMemcpyDeviceToHost);
+        double eh = 0, rh = 0, eb = 0, rb = 0;
+        for (int t = 0; t < n; t += 17) for (int col = 0; col < hh; col += 31) {
+            float acc = 0.f;
+            for (int s = 0; s < c; ++s) {
+                float dot = 0.f;
+                for (int k = 0; k < lr; ++k) dot += __half2float(h_upw[size_t(s * hh + col) * lr + k]) * __half2float(h_lowh[size_t(t) * lr + k]);
+                const float g = 1.f / (1.f + std::exp(-dot));
+                acc += __bfloat162float(h_res[(size_t(t) * c + s) * hh + col]) * h_rs[t * c + s] * h_gm[s * hh + col] * g;
+            }
+            const float ref_v = acc / float(c);
+            const float dh = __half2float(got_h[size_t(t) * hh + col]) - ref_v;
+            const float db = __bfloat162float(got_b[size_t(t) * hh + col]) - ref_v;
+            eh += dh * dh; rh += ref_v * ref_v; eb += db * db; rb += ref_v * ref_v;
+        }
+        check(std::sqrt(eh / rh) < 5e-3 && std::sqrt(eb / rb) < 5e-3, "hc_up_mix_rs_h", n, 0);
+        for (void * p : {(void *) upw, (void *) lowh, (void *) resb, (void *) rs, (void *) gm, (void *) hB, (void *) bB}) cudaFree(p);
+    }
+    if (tqllm_cuda::Fp8Gemm::mxfp8_supported()) {  // fused MXFP8 gated_rms_h & attention_gate_h vs FP16 + Fp8Gemm
+        const int n = 135;
+        auto check_mxfp8 = [&](const char * label, int cols, __half * h_buf, uint8_t * x8_fused, uint8_t * sx_fused, int heads, int dim) {
+            tqllm_cuda::Fp8Gemm g; g.init(size_t(cols) * 16, size_t(n) * cols, 16, n, 0);
+            uint8_t * rx8 = nullptr, * rsx = nullptr;
+            check(g.prepare_prequant_x(n, cols, &rx8, &rsx), label, heads, 1);
+            __half * hw = upload_h(size_t(16) * cols, .1f);
+            float * yA = dev<float>(size_t(n) * 16), * yB = dev<float>(size_t(n) * 16);
+            g.quant_x(h_buf, cols, n, cols, nullptr);
+            g.gemm_f32(nullptr, hw, 16, cols, n, yA, 16, nullptr);
+            cudaMemcpy(rx8, x8_fused, size_t(n) * cols, cudaMemcpyDeviceToDevice);
+            cudaMemcpy(rsx, sx_fused, tqllm_cuda::Fp8Gemm::mxfp8_scale_bytes(n, cols), cudaMemcpyDeviceToDevice);
+            g.gemm_f32(nullptr, hw, 16, cols, n, yB, 16, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<float> vA(size_t(n) * 16), vB(size_t(n) * 16);
+            cudaMemcpy(vA.data(), yA, vA.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(vB.data(), yB, vB.size() * 4, cudaMemcpyDeviceToHost);
+            double e2 = 0, r2 = 0, ma = 0;
+            for (size_t i = 0; i < vA.size(); ++i) {
+                const double d = double(vA[i]) - double(vB[i]);
+                e2 += d * d; r2 += double(vA[i]) * double(vA[i]);
+                if (std::abs(d) > ma) ma = std::abs(d);
+            }
+            const double rel = std::sqrt(e2 / std::max(r2, 1e-30));
+            if (rel > 1e-3) std::printf("  %s rel=%.6g max_abs=%.6g a0=%.6g b0=%.6g\n", label, rel, ma, vA[0], vB[0]);
+            check(rel <= 1e-3, label, n, cols);
+            for (void * p : {(void *) hw, (void *) yA, (void *) yB}) cudaFree(p);
+        };
+        {
+            const int heads = 32, dim = 128, cols = heads * dim;
+            float * x = upload(size_t(n) * cols, 1.f), * gf = upload(size_t(n) * cols, 1.f), * w = upload(dim, 1.f);
+            __half * h_buf = dev<__half>(size_t(n) * cols);
+            uint8_t * x8 = dev<uint8_t>(size_t(n) * cols), * sx = dev<uint8_t>(tqllm_cuda::Fp8Gemm::mxfp8_scale_bytes(n, cols));
+            tqllm_cuda::fn_gated_rms_h(x, gf, w, h_buf, heads, dim, n, 1e-6f, nullptr);
+            tqllm_cuda::fn_gated_rms_h(x, gf, w, nullptr, heads, dim, n, 1e-6f, nullptr, x8, sx);
+            check_mxfp8("gated_rms_h_mxfp8", cols, h_buf, x8, sx, heads, dim);
+            for (void * p : {(void *) x, (void *) gf, (void *) w, (void *) h_buf, (void *) x8, (void *) sx}) cudaFree(p);
+        }
+        {
+            const int heads = 16, dim = 256, cols = heads * dim;
+            float * in = upload(size_t(n) * cols, 1.f), * qg = upload(size_t(n) * heads * 2 * dim, 1.f);
+            __half * h_buf = dev<__half>(size_t(n) * cols);
+            uint8_t * x8 = dev<uint8_t>(size_t(n) * cols), * sx = dev<uint8_t>(tqllm_cuda::Fp8Gemm::mxfp8_scale_bytes(n, cols));
+            tqllm_cuda::fn_attention_gate_h(in, qg, h_buf, heads, dim, n, nullptr);
+            tqllm_cuda::fn_attention_gate_h(in, qg, nullptr, heads, dim, n, nullptr, x8, sx);
+            check_mxfp8("attention_gate_h_mxfp8", cols, h_buf, x8, sx, heads, dim);
+            for (void * p : {(void *) in, (void *) qg, (void *) h_buf, (void *) x8, (void *) sx}) cudaFree(p);
+        }
     }
     if (cudaGetLastError() != cudaSuccess) { std::puts("glue_fuse: CUDA error"); return 1; }
     std::printf("glue_fuse: %d cases, %d differ\n%s\n", cases, bad, bad ? "GLUE_FUSE FAIL" : "GLUE_FUSE PASS");

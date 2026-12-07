@@ -138,9 +138,13 @@ int main() {
     check(batch_drafts(8, 3, 10, 86, 512) == 0, "np 8, smallest layer 86: 80 routed fit");
     check(batch_drafts(4, 3, 10, 0, 512) == -1, "a lent bank (0 slots): one slot at a time");
     // 4+ sequences: at most 2 drafts each (GB10 np 8, 11-11: 2 drafts +3..6 % over 3, texts = np 1)
-    check(batch_drafts(8, 5, 10, 512, 512) == 2, "every expert resident (GB10), 8 sequences: 2 drafts");
-    check(batch_drafts(16, 5, 10, 512, 512) == 2, "16 sequences: 2 drafts (48 rows within 64)");
-    check(batch_drafts(4, 3, 10, 512, 512) == 2 && batch_drafts(3, 3, 10, 512, 512) == 3, "4 sequences capped at 2, 3 keep their drafts");
+    check(batch_drafts(8, 5, 10, 512, 512) == 5, "every expert resident (GB10), 8 sequences: 5 drafts");
+    check(batch_drafts(16, 7, 10, 512, 512) == 7, "16 sequences: 7 drafts (128 rows within 512)");
+    check(batch_drafts(4, 3, 10, 512, 512) == 3 && batch_drafts(3, 3, 10, 512, 512) == 3, "up to 4 sequences keep their drafts");
+    check(batch_drafts(64, 7, 8, 512, 512) == 7 && batch_drafts(128, 7, 8, 512, 512) == 3,
+          "every expert resident (GB10), 64-128 sequences: drafts fill up to kBatchRowsMax");
+    check(batch_drafts(33, 7, 8, 300, 512) == 0 && batch_drafts(64, 7, 8, 512, 1024) == 0,
+          "not resident, 33+ sequences: plain batched decode (0 drafts)");
     check(batch_drafts(2, 3, 10, 512, 512) == 3, "2 sequences keep their drafts");
     check(batch_drafts(1, 3, 10, 10, 512) == 3, "one sequence: its own drafts");
     // CPU misses: miss-driven on discrete cards (any non-resident expert), the static eighth on small cards (F26)
@@ -200,6 +204,8 @@ int main() {
           "discrete card's pool (64 rows): adaptive, up to 5 (was capped at 3 fixed)");
     check(sequence_drafts(3, false, 15, 32, false, false).adaptive && !sequence_drafts(3, false, 15, 32, false, true).adaptive,
           "--exact off: a discrete card keeps the adaptive block, a small card the pool's 4 rows");
+    check(draft_head_as_q4_0(14) && draft_head_as_q4_0(8) && draft_head_as_q4_0(1) && !draft_head_as_q4_0(2) && !draft_head_as_q4_0(12) &&
+          !draft_head_as_q4_0(23), "draft head: wider heads become Q4_0, 4-bit and smaller ones stay");
     {  // copy drafts
         const std::vector<int> ctx = {5, 1, 2, 3, 9, 8, 7, 4, 1, 2, 3, 6, 6, 1, 2, 3};
         check(copy_draft(ctx, {}, 3, 4) == std::vector<int>({6, 6, 1, 2}), "copy: the latest earlier match wins");
@@ -213,6 +219,16 @@ int main() {
         const std::vector<int> self = {3, 1, 4, 3, 1, 4};
         check(copy_draft(self, {&old}, 3, 2) == std::vector<int>({3, 1}), "copy: the context itself before the history");
         check(copy_draft({1, 2}, {&old}, 3, 2).empty(), "copy: a context shorter than n");
+        check(copy_window(3, 4, 1.f, false) == 3 && copy_window(20, 4, 0.5f, false) == 4, "copy window: a short copy, or a request whose copies miss, keeps the MTP's");
+        check(copy_window(20, 4, 1.f, false) == 15 && copy_window(10, 4, 0.95f, false) == 7 && copy_window(6, 4, 1.f, false) == 4,
+              "copy window: a long copy verifies 16 or 8 rows, nothing between");
+        check(copy_window(30, 15, 1.f, false) == 15, "copy window: never below the MTP's own window");
+        check(copy_window(20, 4, 1.f, true) == 4, "copy window: --exact on keeps the MTP's window");
+        float r = 1.f; r = copy_rate_after(r, 14, 2);
+        check(r < kCopyWideRate && copy_window(20, 4, r, false) == 4, "copy rate: one missed wide window stops the wide ones");
+        r = copy_rate_after(r, 4, 4); r = copy_rate_after(r, 4, 4); r = copy_rate_after(r, 4, 4);
+        check(r >= kCopyWideRate && copy_window(20, 4, r, false) == 15, "copy rate: three whole takes bring them back");
+        check(copy_rate_after(0.7f, 0, 0) == 0.7f, "copy rate: no drafts offered, no change");
     }
     check(auto_slot_drafts(3, 5, 512, 512, 0) == 7, "slots=auto with every expert resident drafts up to 7 (GB10 drafted 5)");
     check(auto_slot_drafts(3, 5, 159, 512, 0) == 5, "slots=auto on a 24 GB card keeps 5");
@@ -462,9 +478,11 @@ int main() {
     check(fast_accumulate(false, 256) && fast_accumulate(false, 8192) && !fast_accumulate(false, 255) && !fast_accumulate(true, 8192),
           "--exact off: prefill blocks (256+ rows) accumulate the dense FP16 GEMMs in fp16; decode blocks and --exact on keep fp32");
     check(refill_load_count(512, 512, 512) == 512, "a bank that holds every expert (GB10) reloads them all (device maps)");
-    { const auto a = refill_load(153, 153, 512, true), b = refill_load(153, 153, 512, false), g = refill_load(512, 512, 512, false);
-      check(a.now == 1 && a.later == 152 && b.now == 1 && b.later == 0 && g.now == 512 && g.later == 0,
-            "--split layer: a lent bank loads one held expert at the refill and queues the rest for its empty slots; one GPU leaves them to misses; GB10 loads all"); }
+    { const auto a = refill_load(153, 153, 512, true), b = refill_load(153, 153, 512, false), g = refill_load(512, 512, 512, false),
+                 v = refill_load(153, 153, 512, false, true);
+      check(a.now == 1 && a.later == 152 && b.now == 1 && b.later == 0 && g.now == 512 && g.later == 0 &&
+            v.now == 153 && v.later == 0,
+            "--split layer: a lent bank loads one held expert at the refill and queues the rest for its empty slots; one GPU leaves them to misses; GB10/Volta single-GPU reload all held"); }
     check(reused_read_rows(false, 8192, 35924, 9216) == 8192 && reused_read_rows(false, 0, 35924, 9216) == 9216,
           "a restore reads at the snapshot's step, not this prompt's chunk (the first chunk's host prep must use the same rows)");
     check(split_prefill_chunk(31741, 16384) == 8192 && split_prefill_chunk(35924, 16384) == 9216 && split_prefill_chunk(67601, 16384) == 12288 &&
@@ -590,28 +608,26 @@ int main() {
 #endif
         check(cpu_miss_threads(4, false, 20, false, false) == 4, "TQFN_CPU_MISS set: asked for even without the kernels (the pool then refuses)");
     }
-    {   // --np limit: 32 only when the manifest pins every expert resident (slots=512), else 16
-        check(np_max(false, 512, 512) == 32, "slots=512 (every expert resident): up to --np 32");
+    {   // --np limit: 128 only when the manifest pins every expert resident (slots=512), else 16
+        check(np_max(false, 512, 512) == 128, "slots=512 (every expert resident): up to --np 128");
         check(np_max(true, 512, 512) == 16 && np_max(false, 511, 512) == 16 && np_max(false, 150, 512) == 16, "slots=auto or fewer than 512: up to --np 16");
-        for (int np = 17; np <= 32; ++np) check(np <= np_max(false, 512, 512) && np > np_max(true, 512, 512), "np 17-32: resident serves, not resident refuses");
-        check(np_max(false, 256, 256) == 32 && np_max(false, 384, 512) == 16, "the model's expert count decides, not 512");
+        for (int np = 17; np <= 128; ++np) check(np <= np_max(false, 512, 512) && np > np_max(true, 512, 512), "np 17-128: resident serves, not resident refuses");
+        check(np_max(false, 256, 256) == 128 && np_max(false, 384, 512) == 16, "the model's expert count decides, not 512");
     }
     {   // layer graphs: up to 1024 / topk rows with every expert resident (device maps), 8 otherwise; more rows run eager
         check(graph_rows_max(10) == 102 && graph_rows_max(8) == 128 && graph_rows_max(0) == 1024, "device maps: 1024 / topk rows");
-        check(kBatchRowsMax * 10 <= 1024 && kBatchRowsMax <= graph_rows_max(10), "a batch's rows fit the device maps (top-10)");
-        for (int n = 33; n <= 64; ++n) check(n <= layer_graph_rows(true, 10), "resident, top-10: 33-64 rows run as graphs");
-        check(65 > layer_graph_rows(true, 10), "resident, top-10: past a batch's 64 rows: eager");
-        int most = 0; for (int a = 2; a <= 32; ++a) most = std::max(most, a * (batch_drafts(a, 5, 10, 512, 512) + 1));
-        check(most <= kBatchRowsMax && most > 51, "np 2-32 with every expert resident: up to 64 rows a step, all within the graph rule");
-        check(layer_graph_rows(false, 10) == 8, "not resident: up to 8 rows graphed, 9 eager");
-    }
-    {   // device maps and the waves readback (fn_layer_forward): a 512-slot bank of 512 top-10 experts, verify rows 52-64
+        check(layer_graph_rows(true, 10) == 64 && kBatchRowsMax == 512, "layer graphs capped at 64 rows");
         for (int n = 1; n <= 64; ++n)
             check(device_maps(n, 10, 512, 512, true) && !reads_routes_for_waves(false, true, n, 10, 512, true),
                   "every expert resident: " + std::to_string(n) + " rows build their maps on the device, no readback");
+        check(!device_maps(graph_rows_max(10) + 1, 10, 512, 512, true), "past 1024 assignments with dedup: host maps");
+        check(device_maps(kBatchRowsMax, 8, 512, 512, true, false) && !device_maps(kBatchRowsMax + 1, 8, 512, 512, true, false),
+              "without dedup: device maps reach kBatchRowsMax");
         check(!device_maps(2, 10, 150, 512, true) && reads_routes_for_waves(false, false, 16, 10, 150, true), "a partial bank keeps the host maps");
         check(!device_maps(4, 10, 512, 512, false) && device_maps(1, 10, 512, 512, false), "prompt chunks keep the host maps");
-        check(!device_maps(graph_rows_max(10) + 1, 10, 512, 512, true), "past 1024 assignments: host maps");
+        check(!device_maps(graph_rows_max(10) + 1, 10, 512, 512, true), "past 1024 assignments with dedup: host maps");
+        check(device_maps(kBatchRowsMax, 8, 512, 512, true, false) && !device_maps(kBatchRowsMax + 1, 8, 512, 512, true, false),
+              "without dedup: device maps reach kBatchRowsMax");
     }
     {   // batched attention workspace (Flash-Next: 24 heads x 256): within 64 MB, else the per-sequence path (blocks of 64 MB)
         check(attention_multi_fits(64, 24, 256, 2048), "64 rows below the indexer budget (2,048): batched");
@@ -691,8 +707,12 @@ int main() {
               "explicit TQFN_KV_HOST_KEEP env overrides default");
         check(cpu_miss_supports_type(21) && cpu_miss_supports_type(18) && cpu_miss_supports_type(20) && cpu_miss_supports_type(302) && cpu_miss_supports_type(306),
               "CpuMissPool supports standard GGUF quant types and GGML_TQT (306)");
-        check(cpu_miss_auto_type(21) && cpu_miss_auto_type(18) && !cpu_miss_auto_type(306) && !cpu_miss_auto_type(335),
-              "GGML_TQT (306) is opt-in (auto-enable only for non-trellis formats)");
+        check(cpu_miss_auto_type(21) && cpu_miss_auto_type(18) &&
+              cpu_miss_auto_type(8, true) && !cpu_miss_auto_type(8, false) &&
+              cpu_miss_auto_type(20, true) && !cpu_miss_auto_type(20, false) &&
+              cpu_miss_auto_type(23, true) && !cpu_miss_auto_type(23, false) &&
+              !cpu_miss_auto_type(306) && !cpu_miss_auto_type(335),
+              "GGML_TQT (306) and Volta (!mma) Q8_0/IQ4_NL/IQ4_XS keep adaptive 5 drafts by default");
         check(!cpu_miss_supports_type(307) && !cpu_miss_supports_type(308) && !cpu_miss_supports_type(330) && !cpu_miss_supports_type(334) && !cpu_miss_supports_type(341) && !cpu_miss_supports_type(-1),
               "CpuMissPool excludes TQT2/TQT3/FNT trellis types");
         check(cpu_miss_threads(8, false, 32, false, true, false, false, false) == 0,
@@ -907,13 +927,28 @@ int main() {
         check(turn_fast_has_long(0, 32999, 32990) && !turn_fast_has_long(32990, 33040, 33030) && turn_fast_has_long(100, 500, 0) &&
               turn_fast_has_long(0, 400, 300) && !turn_fast_has_long(0, 400, 200), "a layer-major piece when a part has kTurnShort tokens or more");
     }
-    {   // 12-05: a DFlash2-only Qwen4 server (no MTP head) answered four requests at once with HTTP 500 ("MTP not loaded")
-        check(batched_spec_step(4, 3, false, true), "MTP loaded: four sequences share one pass");
-        check(!batched_spec_step(4, 3, false, false), "no MTP head (DFlash2 only): sequences step one at a time");
+    {   // batched speculative verify supports both MTP and DFlash2 drafters
+        check(batched_spec_step(4, 3, false, true), "drafter loaded: four sequences share one pass");
+        check(!batched_spec_step(4, 3, false, false), "no drafter loaded: sequences with drafts step one at a time");
         check(!batched_spec_step(1, 3, false, true) && !batched_spec_step(4, 3, true, true) && !batched_spec_step(4, -1, false, true),
               "one sequence, images or no drafts: step alone");
         // 2.1.0 review: plain decode (no --mtp, so no MTP head) with several users had become serial
-        check(batched_spec_step(4, 0, false, false), "plain decode without an MTP head: four sequences still share one pass");
+        check(batched_spec_step(4, 0, false, false), "plain decode without a drafter: four sequences still share one pass");
+    }
+    {   // fused conv+GDN arch gate: Blackwell sm_120/sm_121 only, never Volta/Ampere/Ada/Hopper
+        check(!gdn_fused_arch_ok(7, 0) && !gdn_fused_arch_ok(8, 6) && !gdn_fused_arch_ok(8, 9) && !gdn_fused_arch_ok(9, 0),
+              "gdn_fused_arch_ok: off below Blackwell sm_120");
+        check(gdn_fused_arch_ok(12, 0) && gdn_fused_arch_ok(12, 1),
+              "gdn_fused_arch_ok: enabled on sm_120 and sm_121");
+    }
+    {   // auto KV: the most exact format that fits beside every expert bank, else BF16 with host K/V (never a lossy K/V that
+        // still borrows banks: 3090 UD-IQ4_XS 262K, 12-07, 196 -> 97 tok/s after a 105K prompt)
+        const size_t MB = size_t(1) << 20;
+        check(pick_auto_kv(4000 * MB, 3590 * MB, 1900 * MB, 1300 * MB) == AutoKv::Bf16, "auto kv: bf16 when it fits");
+        check(pick_auto_kv(2000 * MB, 3590 * MB, 1900 * MB, 1300 * MB) == AutoKv::Q8, "auto kv: q8 when only it and q8q4 fit");
+        check(pick_auto_kv(1500 * MB, 3590 * MB, 1900 * MB, 1300 * MB) == AutoKv::Q8Q4, "auto kv: q8q4 when only it fits");
+        check(pick_auto_kv(0, 3590 * MB, 3470 * MB, 3448 * MB) == AutoKv::Bf16Host,
+              "auto kv: nothing fits beside the banks (3090 UD-IQ4_XS 262K) -> bf16 + host K/V, not q8q4");
     }
     {   check(resolve_fn_kv_name(nullptr) == "bf16" && resolve_fn_kv_name("") == "bf16" &&
               resolve_fn_kv_name("f16") == "bf16" && resolve_fn_kv_name("bf16") == "bf16" &&
@@ -922,6 +957,229 @@ int main() {
               resolve_fn_kv_name("q8/q4") == "qsa-q8q4" && resolve_fn_kv_name("q8_0/q4_0") == "qsa-q8q4" &&
               resolve_fn_kv_name("tq3") == "tq3",
               "resolve_fn_kv_name maps Q8/Q4 aliases cleanly and preserves unknown/explicit names");
+    }
+    {   // Section 1: expert-path selection table per (format, cc, rows, dedup) across FullSlots, CacheSplit, Fallback, Waves
+        const int ccs[] = {70, 86, 89, 120, 121};
+        const int row_cases[] = {1, 4, 65};
+        for (int cc : ccs) {
+            const bool mma = cc >= 80;
+            for (int rows : row_cases) {
+                for (bool dedup : {false, true}) {
+                    // IQ4_N: Volta fuses Matvec2Swiglu (rows=1) and Dedup2Swiglu (dedup && rows>1) in both FullSlots & CacheSplit;
+                    // sm_80+ fuses Dedup2Swiglu only on FullSlots when dedup && rows>1; grouped GEMM on Fallback at 65+
+                    const auto iq4n = expert_fmt_caps(ExpertFormatKind::Iq4n, cc);
+                    const auto p_full = select_expert_path({ExpertDispatchMode::FullSlots, iq4n, iq4n, iq4n, true, rows, 2048, 768, dedup, false});
+                    const bool want_d2sw = dedup && rows > 1;
+                    const bool want_m2sw = !mma && rows == 1;
+                    const bool want_d = dedup && rows > 1;
+                    const GateUpKernel want_gu = want_d2sw ? GateUpKernel::Dedup2Swiglu : want_m2sw ? GateUpKernel::Matvec2Swiglu :
+                                                 want_d ? GateUpKernel::Dedup2 : GateUpKernel::Matvec2;
+                    const SwigluKernel want_sw = (want_d2sw || want_m2sw) ? SwigluKernel::Fused : SwigluKernel::Plain;
+                    check(p_full.gate == want_gu, "Iq4n FullSlots gate/up path");
+                    check(p_full.swiglu == want_sw, "Iq4n FullSlots swiglu");
+                    check(p_full.down == (want_d ? DownKernel::Dedup : DownKernel::Matvec), "Iq4n FullSlots down");
+
+                    const auto p_split = select_expert_path({ExpertDispatchMode::CacheSplit, iq4n, iq4n, iq4n, true, rows, 2048, 768, dedup, false});
+                    if (mma) {
+                        check(p_split.gate == (want_d ? GateUpKernel::Dedup2 : GateUpKernel::Matvec2) && p_split.swiglu == SwigluKernel::Plain,
+                              "Iq4n sm_80+ CacheSplit never fuses SwiGLU");
+                    } else {
+                        check(p_split.gate == want_gu && p_split.swiglu == want_sw,
+                              "Iq4n Volta CacheSplit matches FullSlots fused SwiGLU");
+                    }
+
+                    const auto p_fb = select_expert_path({ExpertDispatchMode::Fallback, iq4n, iq4n, iq4n, true, rows, 2048, 768, dedup, false});
+                    check(p_fb.gate == (rows >= 65 ? GateUpKernel::Gemm : want_d ? GateUpKernel::Dedup2 : GateUpKernel::Matvec) &&
+                          p_fb.down == (rows >= 65 ? DownKernel::Gemm : want_d ? DownKernel::Dedup : DownKernel::Matvec),
+                          "Iq4n Fallback grouped GEMM from 65 rows");
+
+                    // FNT (unmixed): Volta uses Matvec2Swiglu at rows=1; sm_80+ uses pre-rotated Matvec2Rot / DedupRot
+                    const auto fnt = expert_fmt_caps(ExpertFormatKind::Fnt, cc);
+                    const auto f_full = select_expert_path({ExpertDispatchMode::FullSlots, fnt, fnt, fnt, true, rows, 2048, 768, dedup, false});
+                    if (!mma && (!dedup || rows == 1)) {
+                        const GateUpKernel want_gu = (!dedup && rows == 1) ? GateUpKernel::Matvec2Swiglu : rows == 1 ? GateUpKernel::Matvec2Swiglu : GateUpKernel::Matvec2;
+                        check(f_full.gate == want_gu && f_full.swiglu == (rows == 1 ? SwigluKernel::Fused : SwigluKernel::Plain) && f_full.down == DownKernel::Matvec,
+                              "Fnt Volta rows=1 uses Matvec2Swiglu without down rot128");
+                    } else if (!mma && dedup && rows > 1) {
+                        check(f_full.gate == GateUpKernel::Dedup2 && f_full.swiglu == SwigluKernel::Plain && f_full.down == DownKernel::Dedup,
+                              "Fnt Volta dedup rows>1 keeps plain SwiGLU and Dedup");
+                    } else if (mma) {
+                        check(f_full.gate == (want_d ? GateUpKernel::Dedup2 : GateUpKernel::Matvec2Rot) &&
+                              f_full.swiglu == SwigluKernel::Rot128 &&
+                              f_full.down == (want_d ? DownKernel::DedupRot : DownKernel::MatvecRot),
+                              "Fnt sm_80+ uses Rot128 + DedupRot/MatvecRot");
+                    }
+                    const auto f_split = select_expert_path({ExpertDispatchMode::CacheSplit, fnt, fnt, fnt, true, rows, 2048, 768, dedup, false});
+                    if (!mma && rows == 1) {
+                        check(f_split.gate == GateUpKernel::Matvec2Swiglu && f_split.swiglu == SwigluKernel::Fused,
+                              "Fnt Volta CacheSplit rows=1 uses Matvec2Swiglu");
+                    } else if (mma) {
+                        check(f_split.swiglu == SwigluKernel::Rot128, "Fnt sm_80+ CacheSplit uses Rot128");
+                    }
+                }
+            }
+            // Mixed gate/up formats (e.g. Unsloth UD K4 gate + K6 up + Iq4n down) and non-128-aligned dims
+            const auto k4 = expert_fmt_caps(ExpertFormatKind::K4, cc);
+            const auto k6 = expert_fmt_caps(ExpertFormatKind::K6, cc);
+            const auto k3 = expert_fmt_caps(ExpertFormatKind::K3, cc);
+            const auto mix = select_expert_path({ExpertDispatchMode::FullSlots, k4, k6, k3, false, 4, 2048, 768, true, false});
+            check(mix.gate == GateUpKernel::Dedup && mix.up == GateUpKernel::Dedup && mix.down == DownKernel::Dedup,
+                  "mixed gate/up formats run separate Dedup launches");
+            const auto k3_1 = select_expert_path({ExpertDispatchMode::FullSlots, k3, k3, k3, true, 1, 2048, 768, true, false});
+            check(k3_1.gate == GateUpKernel::Matvec && k3_1.down == DownKernel::Matvec, "K3 has no matvec2 at rows=1");
+
+            // GSQ_Q2_0 grouped GEMM at cols%64==0 vs X3 plain Matvec even at 65 rows; Waves switches between Dedup and Gemm
+            const auto gsq = expert_fmt_caps(ExpertFormatKind::GsqQ2, cc);
+            const auto x3 = expert_fmt_caps(ExpertFormatKind::X3, cc);
+            const auto gsq_65 = select_expert_path({ExpertDispatchMode::Fallback, gsq, gsq, gsq, true, 65, 1920, 768, true, false});
+            const auto x3_65 = select_expert_path({ExpertDispatchMode::Fallback, x3, x3, x3, true, 65, 2048, 768, true, false});
+            check(gsq_65.gate == GateUpKernel::Gemm && gsq_65.down == DownKernel::Gemm &&
+                  x3_65.gate == GateUpKernel::Matvec && x3_65.down == DownKernel::Matvec,
+                  "GSQ_Q2 uses grouped GEMM at 65+ cols%64; X3 uses Matvec");
+            const auto w_dedup = select_expert_path({ExpertDispatchMode::Waves, k4, k4, k4, true, 128, 2048, 768, true, false});
+            const auto w_gemm = select_expert_path({ExpertDispatchMode::Waves, k4, k4, k4, true, 512, 2048, 768, true, true});
+            const auto w_iq4l_gemm = select_expert_path({ExpertDispatchMode::Waves, expert_fmt_caps(ExpertFormatKind::Iq4l, cc),
+                                                        expert_fmt_caps(ExpertFormatKind::Iq4l, cc), expert_fmt_caps(ExpertFormatKind::Iq4l, cc),
+                                                        true, 512, 1152, 640, true, true});
+            const auto w_q8e_gemm = select_expert_path({ExpertDispatchMode::Waves, expert_fmt_caps(ExpertFormatKind::Q8e, cc),
+                                                       expert_fmt_caps(ExpertFormatKind::Q8e, cc), expert_fmt_caps(ExpertFormatKind::Q8e, cc),
+                                                       true, 512, 1152, 640, true, true});
+            check(w_dedup.gate == GateUpKernel::Dedup2 && w_dedup.down == DownKernel::Dedup &&
+                  w_gemm.gate == GateUpKernel::Gemm && w_gemm.down == DownKernel::Gemm &&
+                  w_iq4l_gemm.gate == GateUpKernel::Gemm && w_q8e_gemm.gate == GateUpKernel::Gemm,
+                  "Waves picks Dedup2/Dedup vs Gemm (with 128 align on Iq4l/Q8e)");
+        }
+    }
+    {   // Section 1: per-arch defaults table (sm_70 / 86 / 89 / 120 / 121)
+        const ArchDefaults v100 = arch_defaults(70, true, false);
+        check(!v100.mma_m16n8 && !v100.tile_experts && v100.layer_graphs && v100.drafts == 3 &&
+              v100.kv_host_keep == kKvHostKeepSmallCard && v100.cpu_pool_auto && v100.cpu_pool_rows == kCpuPoolRows &&
+              v100.gdn_vpw == 2 && v100.gdn_vpw_multi == 2 && v100.gdn_vpw_tree == 2,
+              "sm_70 Volta: plain rows, layer graphs on, vpw 2, small-card drafts/kv_host_keep");
+
+        const ArchDefaults rtx3090 = arch_defaults(86, false, false);
+        check(rtx3090.mma_m16n8 && rtx3090.tile_experts && rtx3090.layer_graphs && rtx3090.drafts == 5 &&
+              rtx3090.kv_host_keep == kKvHostKeepDefault && !rtx3090.cpu_pool_auto &&
+              rtx3090.gdn_vpw == 4 && rtx3090.gdn_vpw_multi == 8 && rtx3090.gdn_vpw_tree == 4,
+              "sm_86 RTX 3090: tiled banks, layer graphs on, vpw 4/8");
+
+        const ArchDefaults ada4090 = arch_defaults(89, false, false);
+        check(ada4090.mma_m16n8 && ada4090.tile_experts && ada4090.layer_graphs && ada4090.drafts == 5 &&
+              ada4090.kv_host_keep == kKvHostKeepDefault &&
+              ada4090.gdn_vpw == 4 && ada4090.gdn_vpw_multi == 8 && ada4090.gdn_vpw_tree == 4,
+              "sm_89 Ada: tiled banks, layer graphs on, vpw 4/8");
+
+        const ArchDefaults bw5060ti = arch_defaults(120, true, false);
+        check(bw5060ti.mma_m16n8 && bw5060ti.tile_experts && !bw5060ti.layer_graphs && bw5060ti.drafts == 3 &&
+              bw5060ti.kv_host_keep == kKvHostKeepSmallCard && bw5060ti.cpu_pool_auto &&
+              bw5060ti.gdn_vpw == 4 && bw5060ti.gdn_vpw_multi == 8 && bw5060ti.gdn_vpw_tree == 4,
+              "sm_120 Blackwell discrete (5060 Ti): layer graphs off, small-card drafts 3 and kv_host_keep 16384");
+
+        const ArchDefaults gb10_s = arch_defaults(121, false, true, 1);
+        const ArchDefaults gb10_l = arch_defaults(121, false, true, 8);
+        check(gb10_s.mma_m16n8 && gb10_s.tile_experts && gb10_s.layer_graphs && gb10_s.drafts == 7 &&
+              gb10_s.kv_host_keep == kKvHostKeepDefault && !gb10_s.cpu_pool_auto &&
+              gb10_s.gdn_vpw == 2 && gb10_s.gdn_vpw_multi == 2 && gb10_l.gdn_vpw == 4 && gb10_l.gdn_vpw_multi == 4 &&
+              gb10_s.gdn_vpw_tree == 4,
+              "sm_121 GB10 unified: layer graphs on, drafts 7, gdn_vpw 2 for <=4 tokens and 4 above");
+    }
+    {   // Section 6: draft window from live miss rate + drafter by residency
+        check(live_draft_window(7, 200.0, true) == 7 && live_draft_window(5, 200.0, true) == 5,
+              "resident experts never trim the draft window regardless of counter input");
+        check(live_draft_window(0, 100.0, false) == 0 && live_draft_window(1, 200.0, false) == 1 &&
+              live_draft_window(5, 0.0, false) == 5 && live_draft_window(5, kLiveDraftMissLow, false) == 5,
+              "zero drafts, single draft, or low miss rate keep base_drafts");
+        const int mid_7 = live_draft_window(7, (kLiveDraftMissLow + kLiveDraftMissHigh) * 0.5, false);
+        const int mid_5 = live_draft_window(5, (kLiveDraftMissLow + kLiveDraftMissHigh) * 0.5, false);
+        check(mid_7 > 2 && mid_7 < 7 && mid_5 > 2 && mid_5 <= 4,
+              "moderate spill trims monotonically toward the floor");
+        check(live_draft_window(7, kLiveDraftMissHigh, false) == 2 &&
+              live_draft_window(7, 300.0, false) == 2 &&
+              live_draft_window(5, 200.0, false, 3) == 3,
+              "heavy spill clamps at min_drafts");
+
+        LiveDraftWindow w{};
+        check(w.window(5, false) == 5, "warmup before observations keeps base_drafts");
+        w.observe(200);
+        check(w.window(5, false) == 5, "single step keeps base_drafts until EMA warms");
+        for (int i = 0; i < 16; ++i) w.observe(180);
+        check(w.window(5, false) == 2 && w.window(5, true) == 5,
+              "sustained high misses trim non-resident window to floor while resident stays full");
+        for (int i = 0; i < 24; ++i) w.observe(0);
+        check(w.window(5, false) == 5, "window recovers back to base_drafts once misses drop");
+
+        check(select_drafter_by_residency(true, true, true) == DrafterChoice::Dflash2,
+              "both available and all experts resident: DFlash2");
+        check(select_drafter_by_residency(true, true, false) == DrafterChoice::Mtp,
+              "both available and experts spill: MTP keeps VRAM for banks");
+        check(select_drafter_by_residency(true, false, false) == DrafterChoice::Dflash2,
+              "DFlash2-only without MTP stays DFlash2 even on spill");
+        check(select_drafter_by_residency(false, true, true) == DrafterChoice::Mtp &&
+              select_drafter_by_residency(false, false, true) == DrafterChoice::None,
+              "MTP-only and no-drafter edge cases");
+
+        check(!should_load_dflash(4, true, false, false, true, false),
+              "multi-slot non-resident discrete card skips batched DFlash2 to protect KV/banks");
+        check(should_load_dflash(1, true, false, false, true, false),
+              "single-slot non-resident discrete card keeps DFlash2");
+        check(should_load_dflash(16, true, false, false, true, true),
+              "multi-slot unified memory (GB10 pre-warmup) loads batched DFlash2");
+        check(!should_load_dflash(16, true, true, false, true, true),
+              "multi-slot dual drafter with spilling experts falls back to MTP");
+        check(should_load_dflash(16, true, true, true, true, false),
+              "multi-slot discrete card loads batched DFlash2 when all experts fit");
+    }
+    {   // MTP step graphs (fn_mtp.cpp mtp_batch_graph)
+        check(mtp_graph_ok(1, 8, false, true, false, false, true, true, 40, 1024, false) &&
+              mtp_graph_ok(5, 8, false, true, false, false, true, true, 40, 1024, false), "draft and catch-up rows take the MTP graph");
+        check(!mtp_graph_ok(3, 8, true, true, false, false, true, true, 40, 1024, false), "prompt rows (image embeddings) stay eager");
+        check(!mtp_graph_ok(9, 8, false, true, false, false, true, true, 40, 1024, false) &&
+              !mtp_graph_ok(0, 8, false, true, false, false, true, true, 40, 1024, false), "row count outside 1..max stays eager");
+        check(!mtp_graph_ok(1, 8, false, false, false, false, true, true, 40, 1024, false), "no decode arena: eager");
+        check(!mtp_graph_ok(1, 8, false, true, true, false, true, true, 40, 1024, false) &&
+              !mtp_graph_ok(1, 8, false, true, false, true, true, true, 40, 1024, false), "hot/cold or --split: eager");
+        check(!mtp_graph_ok(1, 8, false, true, false, false, false, true, 40, 1024, false), "no device embedding table: eager");
+        check(!mtp_graph_ok(1, 8, false, true, false, false, true, false, 40, 1024, false), "host K/V: eager");
+        check(!mtp_graph_ok(1, 8, false, true, false, false, true, true, 0, 1024, false) &&
+              !mtp_graph_ok(2, 8, false, true, false, false, true, true, 1023, 1024, false) &&
+              mtp_graph_ok(1, 8, false, true, false, false, true, true, 1023, 1024, false), "needs a prompt and room for the rows");
+        check(!mtp_graph_ok(1, 8, false, true, false, false, true, true, 40, 1024, true), "a failed capture stays eager");
+        check(capture_cacheable(3, 3) && !capture_cacheable(3, 4), "an exec with a capture-time cudaMalloc is not kept");
+        int a0 = 0, a1 = 0;
+        check(keep_request_graphs(7, 7, 2, 2, &a0, &a0, false), "a kept model with unmoved buffers keeps its graphs");
+        check(!keep_request_graphs(7, 8, 2, 2, &a0, &a0, false), "a moved buffer re-captures");
+        check(!keep_request_graphs(7, 7, 2, 3, &a0, &a0, false), "new expert banks re-capture");
+        check(!keep_request_graphs(7, 7, 2, 2, &a0, &a1, false), "a new decode arena re-captures");
+        check(!keep_request_graphs(7, 7, 2, 2, &a0, &a0, true), "an image prompt's M-RoPE table re-captures");
+        check(rebuild_mtp_bank(true, false, 256, 256, 900, 800), "a partial MTP bank of a full-plan cache is rebuilt after a prompt");
+        check(!rebuild_mtp_bank(true, true, 256, 256, 900, 800) && !rebuild_mtp_bank(false, false, 256, 256, 900, 800),
+              "a full or missing MTP bank is left (a missing one is built by its first use)");
+        check(!rebuild_mtp_bank(true, false, 128, 256, 900, 800), "a cache planned for fewer experts keeps its bank");
+        check(!rebuild_mtp_bank(true, false, 256, 256, 700, 800), "no room after the refill: the partial bank stays");
+        check(decode_pos_bucket(45, 262144, false) == 512 && decode_pos_bucket(513, 262144, false) == 1024 &&
+              decode_pos_bucket(5000, 262144, true) == 8192, "position buckets: powers of two from 512");
+        check(decode_pos_bucket(5000, 8192, true) == 8192 && decode_pos_bucket(300, 256, false) == 256,
+              "position buckets: capped by the capacity, sparse on a small capacity at least 16384 or the capacity");
+    }
+    {   // Volta sm_70 small-card defaults: next-layer guess prefetch off, tau 0.80 for <=256 experts
+        check(!next_layer_prefetch(70, true) && next_layer_prefetch(70, false) && next_layer_prefetch(86, true) && next_layer_prefetch(120, true),
+              "next_layer_prefetch disabled only on Volta sm_70 small cards");
+        check(!arch_defaults(70, true, false).next_layer_prefetch && arch_defaults(86, true, false).next_layer_prefetch,
+              "arch_defaults propagates next_layer_prefetch");
+        check(mtp_draft_tau(70, 256) == 0.80f && mtp_draft_tau(86, 256) == 0.88f && mtp_draft_tau(70, 512) == kDraftTau,
+              "mtp_draft_tau uses 0.80 for 35B MoE on Volta sm_70 and preserves 0.88/kDraftTau elsewhere");
+    }
+    {   // Volta-only kernel and slot choices stay off sm_80+
+        using tqllm::flashnext::I8hKernel;
+        check(i8h_kernel(true, true, 4, 2048) == I8hKernel::Mma && i8h_kernel(false, true, 4, 2048) == I8hKernel::Fast &&
+              i8h_kernel(false, true, 2, 512) == I8hKernel::Fast, "sm_80+: I8H never takes the Volta kernel");
+        check(i8h_kernel(false, false, 2, 512) == I8hKernel::Volta && i8h_kernel(false, false, 1, 512) == I8hKernel::Fast &&
+              i8h_kernel(false, false, 4, 48) == I8hKernel::Fast, "sm_70: Volta I8H kernel for 2+ tokens and cols % 32");
+        check(small_card_mtp_slots(true, 256, 23) == 64 && small_card_mtp_slots(true, 256, 8) == 64,
+              "sm_80+ small card keeps 64 MTP slots");
+        check(small_card_mtp_slots(false, 256, 23) == 256 && small_card_mtp_slots(false, 256, 8) == 144 &&
+              small_card_mtp_slots(false, 256, 30) == 144 && small_card_mtp_slots(false, 512, 23) == 64,
+              "sm_70 small card: all experts for quantised trunks, 144 for 8/16-bit, 64 above 256 experts");
     }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

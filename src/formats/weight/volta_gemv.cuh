@@ -49,6 +49,8 @@ template <class OUT> __device__ __forceinline__ void put(OUT * p, float v) {
 // k blocks a thread takes per step: one, or a format's own group (TQ3: 4 blocks = one 16-byte load per code plane)
 template <class F, class = void> struct HasMinTrait : std::true_type {};
 template <class F> struct HasMinTrait<F, std::void_t<decltype(F::kHasMin)>> : std::bool_constant<F::kHasMin> {};
+template <class F, class = void> struct OneScaleTrait : std::false_type {};
+template <class F> struct OneScaleTrait<F, std::void_t<decltype(F::kOneScale)>> : std::bool_constant<F::kOneScale> {};
 template <class F, class = void> struct HasFastK6Trait : std::false_type {};
 template <class F> struct HasFastK6Trait<F, std::void_t<decltype(F::kFastK6)>> : std::bool_constant<F::kFastK6> {};
 
@@ -56,6 +58,7 @@ template <class F, class = void> struct Group {
     static constexpr int kBPS = 1;
     static constexpr bool kScaleAfter = false;
     static constexpr bool kHasMin = HasMinTrait<F>::value;
+    static constexpr bool kOneScale = OneScaleTrait<F>::value;
     using G = typename F::Blk;
     static __device__ __forceinline__ G load(const Args & a, int r, int g) { return F::load(a, r, g); }
     static __device__ __forceinline__ Dec decode(const G & b, int, int sb) { return F::decode(b, sb); }
@@ -65,6 +68,7 @@ template <class F> struct Group<F, std::enable_if_t<(F::kBPS > 1)>> {
     // the step's blocks share one scale: codes go in unscaled (exact small integers in FP16), the step's sum is scaled once
     static constexpr bool kScaleAfter = F::kScaleAfter;
     static constexpr bool kHasMin = HasMinTrait<F>::value;
+    static constexpr bool kOneScale = OneScaleTrait<F>::value;
     static __device__ __forceinline__ float scale(const typename F::G & b) { return F::scale_g(b); }
     using G = typename F::G;
     static __device__ __forceinline__ G load(const Args & a, int r, int g) { return F::load_g(a, r, g); }
@@ -111,6 +115,7 @@ __global__ void __launch_bounds__(128, TQLLM_VOLTA_MINB) mma_k(Args a, const __h
         const typename Gp::G blk = nblk;
         if (g + 16 < ng) nblk = Gp::load(a, srow, g + 16);
         float t[8] = {}, t2[8] = {};
+        float s0_blk = 0.f, s1_blk = 0.f;
 #pragma unroll
         for (int jb = 0; jb < B; ++jb) {
             const int sb = g * B + jb;
@@ -119,6 +124,7 @@ __global__ void __launch_bounds__(128, TQLLM_VOLTA_MINB) mma_k(Args a, const __h
             fetch_x(jb + 1 < B ? sb + 1 : (g + 16) * B);
             if (have) {
                 w = Gp::decode(blk, jb, sb);
+                s0_blk = w.s0; s1_blk = w.s1;
             } else {
                 xv[0] = xv[1] = xv[2] = xv[3] = make_uint4(0, 0, 0, 0);
                 if (Gp::kScaleAfter)
@@ -133,6 +139,23 @@ __global__ void __launch_bounds__(128, TQLLM_VOLTA_MINB) mma_k(Args a, const __h
                     const uint32_t hi = h2u(__hsub2(u2h(__byte_perm(w.cw[j], 0x64646464u, 0x5342)), off));
                     if (j & 1) mma884(t2, lo, hi, xw[2 * j], xw[2 * j + 1]);
                     else mma884(t, lo, hi, xw[2 * j], xw[2 * j + 1]);
+                }
+            } else if constexpr (!Gp::kHasMin) {
+                // Unscaled integer codes into HMMA m8n8k4, then FP32 block scale multiply via quad-pair shuffle.
+                constexpr int JOrder[8] = {0, 4, 1, 5, 2, 6, 3, 7};
+#pragma unroll
+                for (int ii = 0; ii < 8; ++ii) {
+                    const int j = Gp::kOneScale ? ii : JOrder[ii];
+                    const uint32_t c = w.cw[j] ^ 0x80808080u;
+                    const uint32_t lo = h2u(__hsub2(u2h(__byte_perm(c, 0x64646464u, 0x5140)), off));
+                    const uint32_t hi = h2u(__hsub2(u2h(__byte_perm(c, 0x64646464u, 0x5342)), off));
+                    if constexpr (Gp::kOneScale) {
+                        if (j & 1) mma884(t2, lo, hi, xw[2 * j], xw[2 * j + 1]);
+                        else mma884(t, lo, hi, xw[2 * j], xw[2 * j + 1]);
+                    } else {
+                        if (j < 4) mma884(t, lo, hi, xw[2 * j], xw[2 * j + 1]);
+                        else mma884(t2, lo, hi, xw[2 * j], xw[2 * j + 1]);
+                    }
                 }
             } else {
                 const __half2 s0 = __float2half2_rn(w.s0), s1 = __float2half2_rn(w.s1), m = __float2half2_rn(w.m);
@@ -153,6 +176,19 @@ __global__ void __launch_bounds__(128, TQLLM_VOLTA_MINB) mma_k(Args a, const __h
             const float sa = __shfl_sync(0xFFFFFFFFu, sc, own), sb2 = __shfl_sync(0xFFFFFFFFu, sc, own + 2);
 #pragma unroll
             for (int e = 0; e < 8; ++e) d[e] = fmaf(t[e] + t2[e], (e >> 1) & 1 ? sb2 : sa, d[e]);
+        } else if constexpr (!Gp::kHasMin) {
+            const int own = (lane & 1) + (lane & 28);
+            if constexpr (Gp::kOneScale) {
+                const float sa = __shfl_sync(0xFFFFFFFFu, s0_blk, own), sb2 = __shfl_sync(0xFFFFFFFFu, s0_blk, own + 2);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) d[e] = fmaf(t[e] + t2[e], (e >> 1) & 1 ? sb2 : sa, d[e]);
+            } else {
+                const float sa0 = __shfl_sync(0xFFFFFFFFu, s0_blk, own), sb0 = __shfl_sync(0xFFFFFFFFu, s0_blk, own + 2);
+                const float sa1 = __shfl_sync(0xFFFFFFFFu, s1_blk, own), sb1 = __shfl_sync(0xFFFFFFFFu, s1_blk, own + 2);
+#pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    d[e] = fmaf(t[e], (e >> 1) & 1 ? sb0 : sa0, fmaf(t2[e], (e >> 1) & 1 ? sb1 : sa1, d[e]));
+            }
         }
     }
     const int rb = (lane & 1) + (lane >= 16 ? 4 : 0), cb = lane & 2;
@@ -282,33 +318,65 @@ __global__ void __launch_bounds__(LPR * RPC) simt_k6_k(Args a, const __half * __
         auto spread2 = [](uint32_t v) {
             return ((v & 3u) | ((v & 0xCu) << 6) | ((v & 0x30u) << 12) | ((v & 0xC0u) << 18)) << 4;
         };
-        for (int c = 0; c < nc; ++c) {
-            const uint4 * xq = reinterpret_cast<const uint4 *>(x + int64_t(c) * a.k + int64_t(sb) * 32);
-            float d0 = 0.f, d1 = 0.f;
+        if constexpr (MAX_NC > 1) {
+            __half2 fh[4][4];
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                const uint4 xv = __ldg(xq + p);
-                const __half2 * xh = reinterpret_cast<const __half2 *>(&xv);
                 const uint32_t hw = (p < 2 ? q2.x : q2.y) >> (16 * (p & 1));
                 const uint32_t w_lo = (qw[p] & 0x0F0F0F0Fu) | spread2(hw & 0xFFu);
                 const uint32_t w_hi = ((qw[p] >> 4) & 0x0F0F0F0Fu) | spread2((hw >> 8) & 0xFFu);
-                float dp = 0.f;
-                {
-                    const float2 p0 = __half22float2(xh[0]), p1 = __half22float2(xh[1]);
-                    const float2 f0 = __half22float2(__hsub2(u2h(__byte_perm(w_lo, 0x64646464u, 0x5140)), off));
-                    const float2 f1 = __half22float2(__hsub2(u2h(__byte_perm(w_lo, 0x64646464u, 0x5342)), off));
-                    dp = fmaf(f0.x, p0.x, fmaf(f0.y, p0.y, fmaf(f1.x, p1.x, f1.y * p1.y)));
-                }
-                {
-                    const float2 p0 = __half22float2(xh[2]), p1 = __half22float2(xh[3]);
-                    const float2 f0 = __half22float2(__hsub2(u2h(__byte_perm(w_hi, 0x64646464u, 0x5140)), off));
-                    const float2 f1 = __half22float2(__hsub2(u2h(__byte_perm(w_hi, 0x64646464u, 0x5342)), off));
-                    dp += fmaf(f0.x, p0.x, fmaf(f0.y, p0.y, fmaf(f1.x, p1.x, f1.y * p1.y)));
-                }
-                if (p < 2) d0 += dp;
-                else d1 += dp;
+                fh[p][0] = __hsub2(u2h(__byte_perm(w_lo, 0x64646464u, 0x5140)), off);
+                fh[p][1] = __hsub2(u2h(__byte_perm(w_lo, 0x64646464u, 0x5342)), off);
+                fh[p][2] = __hsub2(u2h(__byte_perm(w_hi, 0x64646464u, 0x5140)), off);
+                fh[p][3] = __hsub2(u2h(__byte_perm(w_hi, 0x64646464u, 0x5342)), off);
             }
-            acc[c] = fmaf(s0, d0, fmaf(s1, d1, acc[c]));
+            for (int c = 0; c < nc; ++c) {
+                const uint4 * xq = reinterpret_cast<const uint4 *>(x + int64_t(c) * a.k + int64_t(sb) * 32);
+                float d0 = 0.f, d1 = 0.f;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const uint4 xv = __ldg(xq + p);
+                    const __half2 * xh = reinterpret_cast<const __half2 *>(&xv);
+                    const float2 p0 = __half22float2(xh[0]), p1 = __half22float2(xh[1]);
+                    const float2 p2 = __half22float2(xh[2]), p3 = __half22float2(xh[3]);
+                    const float2 f0 = __half22float2(fh[p][0]), f1 = __half22float2(fh[p][1]);
+                    const float2 f2 = __half22float2(fh[p][2]), f3 = __half22float2(fh[p][3]);
+                    const float dp = fmaf(f0.x, p0.x, fmaf(f0.y, p0.y, fmaf(f1.x, p1.x, f1.y * p1.y)))
+                                   + fmaf(f2.x, p2.x, fmaf(f2.y, p2.y, fmaf(f3.x, p3.x, f3.y * p3.y)));
+                    if (p < 2) d0 += dp;
+                    else d1 += dp;
+                }
+                acc[c] = fmaf(s0, d0, fmaf(s1, d1, acc[c]));
+            }
+        } else {
+            for (int c = 0; c < nc; ++c) {
+                const uint4 * xq = reinterpret_cast<const uint4 *>(x + int64_t(c) * a.k + int64_t(sb) * 32);
+                float d0 = 0.f, d1 = 0.f;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const uint4 xv = __ldg(xq + p);
+                    const __half2 * xh = reinterpret_cast<const __half2 *>(&xv);
+                    const uint32_t hw = (p < 2 ? q2.x : q2.y) >> (16 * (p & 1));
+                    const uint32_t w_lo = (qw[p] & 0x0F0F0F0Fu) | spread2(hw & 0xFFu);
+                    const uint32_t w_hi = ((qw[p] >> 4) & 0x0F0F0F0Fu) | spread2((hw >> 8) & 0xFFu);
+                    float dp = 0.f;
+                    {
+                        const float2 p0 = __half22float2(xh[0]), p1 = __half22float2(xh[1]);
+                        const float2 f0 = __half22float2(__hsub2(u2h(__byte_perm(w_lo, 0x64646464u, 0x5140)), off));
+                        const float2 f1 = __half22float2(__hsub2(u2h(__byte_perm(w_lo, 0x64646464u, 0x5342)), off));
+                        dp = fmaf(f0.x, p0.x, fmaf(f0.y, p0.y, fmaf(f1.x, p1.x, f1.y * p1.y)));
+                    }
+                    {
+                        const float2 p0 = __half22float2(xh[2]), p1 = __half22float2(xh[3]);
+                        const float2 f0 = __half22float2(__hsub2(u2h(__byte_perm(w_hi, 0x64646464u, 0x5140)), off));
+                        const float2 f1 = __half22float2(__hsub2(u2h(__byte_perm(w_hi, 0x64646464u, 0x5342)), off));
+                        dp += fmaf(f0.x, p0.x, fmaf(f0.y, p0.y, fmaf(f1.x, p1.x, f1.y * p1.y)));
+                    }
+                    if (p < 2) d0 += dp;
+                    else d1 += dp;
+                }
+                acc[c] = fmaf(s0, d0, fmaf(s1, d1, acc[c]));
+            }
         }
     }
     if constexpr (LPR == 16 || LPR == 32) {
@@ -417,7 +485,8 @@ void launch(Args a, const __half * x, OUT * y, int ncols, cudaStream_t s) {
             mma_k<F, OUT><<<grid, 128, 0, s>>>(a, x + int64_t(c0) * a.k, y + int64_t(c0) * a.ld, std::min(8, ncols - c0));
         return;
     }
-    if (a.rows > 16384) {
+    // FP32 output uses HMMA m8n8k4 for non-K6 dense matrices >= 1024 rows (saturates all SMs across 1..8 columns).
+    if (a.rows > 16384 || (!HasFastK6Trait<F>::value && a.rows >= 1024 && a.k >= 512)) {
         for (int c0 = 0; c0 < ncols; c0 += 8) {
             const int nc = std::min(8, ncols - c0);
             const __half * xc = x + int64_t(c0) * a.k;

@@ -2,10 +2,6 @@
 
 namespace {
 
-#include "quant_tq3.inc"
-
-#include "quant_q6k_i8h.inc"
-
 #include "quant_misc.inc"
 } // namespace
 
@@ -34,6 +30,8 @@ void u4h_family_gemm(int fmt, const uint8_t * w, const void * aux, const __half 
         case 14: u4h_gemm_launch<14>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 15: u4h_gemm_launch<15>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 16: u4h_gemm_launch<16>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        case 17: u4h_gemm_launch<17>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        case 18: u4h_gemm_launch<18>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         default: throw std::invalid_argument("u4h_family_gemm: unknown format");
     }
 }
@@ -58,127 +56,11 @@ bool u4h_family_gemm_f32(int fmt, const uint8_t * w, const void * aux, const __h
         case 14: u4h_gemm_launch<14, float>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 15: u4h_gemm_launch<15, float>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 16: u4h_gemm_launch<16, float>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        case 17: u4h_gemm_launch<17, float>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        case 18: u4h_gemm_launch<18, float>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         default: return false;
     }
     return true;
-}
-
-
-void tq3_repack(void * w, int64_t nblocks, cudaStream_t s) {
-    tq3_repack_k<<<int((nblocks + 255) / 256), 256, 0, s>>>(static_cast<uint4 *>(w), nblocks);
-}
-
-void tq3_rotate_i8(const __nv_bfloat16 * x, int8_t * xq, float * xs, int k, cudaStream_t s) {
-    const int nblk = k / 32;
-    tq3_rotate_i8_k<<<(nblk * 32 + 255) / 256, 256, 0, s>>>(x, xq, xs, nblk);
-}
-
-void tq3_matvec_i8(const void * w, const int8_t * xq, const float * xs, __nv_bfloat16 * y, int rows, int k,
-                   cudaStream_t s) {
-    tqllm::require_mma("tq3_matvec_i8");
-    static const Tq3Codebook8 cb = tq3_codebook_i8();
-    constexpr int RPW = 2;
-    tq3_matvec_i8_k<RPW><<<(rows + 8 * RPW - 1) / (8 * RPW), 256, 0, s>>>(
-        static_cast<const uint4 *>(w), reinterpret_cast<const int4 *>(xq), xs, y, rows, k, cb.lo, cb.hi);
-}
-
-void tq3_rotate(const __nv_bfloat16 * x, float * xr, int k, int ncols, cudaStream_t s) {
-    const int blocks = k / 32 * ncols;
-    tq3_rotate_k<<<(blocks * 32 + 255) / 256, 256, 0, s>>>(x, xr, blocks);
-}
-
-void tq3_rotate_f32(const float * x, float * xr, int k, int ncols, cudaStream_t s) {
-    if (!x || !xr || k <= 0 || k % 32 || ncols <= 0 || int64_t(k) * ncols > INT_MAX)
-        throw std::invalid_argument("tq3_rotate_f32: invalid pointer or shape");
-    const int blocks = k / 32 * ncols;
-    tq3_rotate_f32_k<<<(int64_t(blocks) * 32 + 255) / 256, 256, 0, s>>>(x, xr, blocks);
-}
-
-void tq3_matvec_f32_raw(const void * w, const float * xr, float * y, int rows, int k, int ncols, cudaStream_t s) {
-    if (!w || !xr || !y || rows <= 0 || k <= 0 || k % 32 || ncols <= 0 || ncols > 65535 ||
-        int64_t(k) * ncols > INT_MAX || int64_t(rows) * ncols > INT_MAX)
-        throw std::invalid_argument("tq3_matvec_f32_raw: invalid pointer or shape");
-    tq3_matvec_f32_raw_k<false><<<dim3(unsigned(rows), unsigned(ncols)), 256, 0, s>>>(
-        static_cast<const uint4 *>(w), xr, y, rows, k);
-}
-
-void tq3_matvec_f32_repacked(const void * w, const float * xr, float * y, int rows, int k, int ncols, cudaStream_t s) {
-    if (!w || !xr || !y || rows <= 0 || k <= 0 || k % 32 || ncols <= 0 || ncols > 65535 ||
-        int64_t(k) * ncols > INT_MAX || int64_t(rows) * ncols > INT_MAX)
-        throw std::invalid_argument("tq3_matvec_f32_repacked: invalid pointer or shape");
-    tq3_matvec_f32_raw_k<true><<<dim3(unsigned(rows), unsigned(ncols)), 256, 0, s>>>(
-        static_cast<const uint4 *>(w), xr, y, rows, k);
-}
-
-void tq3_matvec(const void * w, const float * xr, __nv_bfloat16 * y, int rows, int k, int ncols, cudaStream_t s) {
-    if (k % 32) throw std::invalid_argument("tq3_matvec: k must be a multiple of 32");
-    if (ncols == 1) {
-        constexpr int RPW = 4;
-        tq3_matvec1_k<RPW><<<(rows + 8 * RPW - 1) / (8 * RPW), 256, 0, s>>>(static_cast<const uint4 *>(w), xr, y, rows, k);
-        return;
-    }
-    switch (ncols) {
-        case 2: return tq3_launch<2>(w, xr, y, rows, k, s);
-        case 3: return tq3_launch<3>(w, xr, y, rows, k, s);
-        case 4: return tq3_launch<4>(w, xr, y, rows, k, s);
-        case 5: return tq3_launch<5>(w, xr, y, rows, k, s);
-        case 6: return tq3_launch<6>(w, xr, y, rows, k, s);
-        case 7: return tq3_launch<7>(w, xr, y, rows, k, s);
-        case 8: return tq3_launch<8>(w, xr, y, rows, k, s);
-        default: throw std::invalid_argument("tq3_matvec: 1..8 columns");
-    }
-}
-
-void tq3_row(const void * w, int row, __nv_bfloat16 * y, int k, cudaStream_t s) {
-    const int nblk = k / 32;
-    tq3_row_k<<<(nblk + 7) / 8, 256, 0, s>>>(static_cast<const uint4 *>(w), row, y, nblk);
-}
-
-void q6k_matvec(const void * w, const float * x, float * y, int rows, int k, int ncols, cudaStream_t s) {
-    if (k % Q6K_BLOCK) throw std::invalid_argument("q6k_matvec: k must be a multiple of 256");
-    switch (ncols) {
-        case 1: return q6k_launch<1>(w, x, y, rows, k, s);
-        case 2: return q6k_launch<2>(w, x, y, rows, k, s);
-        case 3: return q6k_launch<3>(w, x, y, rows, k, s);
-        case 4: return q6k_launch<4>(w, x, y, rows, k, s);
-        case 5: return q6k_launch<5>(w, x, y, rows, k, s);
-        case 6: return q6k_launch<6>(w, x, y, rows, k, s);
-        case 7: return q6k_launch<7>(w, x, y, rows, k, s);
-        case 8: return q6k_launch<8>(w, x, y, rows, k, s);
-        case 9: return q6k_launch<9>(w, x, y, rows, k, s);
-        case 10: return q6k_launch<10>(w, x, y, rows, k, s);
-        case 11: return q6k_launch<11>(w, x, y, rows, k, s);
-        case 12: return q6k_launch<12>(w, x, y, rows, k, s);
-        case 13: return q6k_launch<13>(w, x, y, rows, k, s);
-        case 14: return q6k_launch<14>(w, x, y, rows, k, s);
-        case 15: return q6k_launch<15>(w, x, y, rows, k, s);
-        default: throw std::invalid_argument("q6k_matvec: 1..16 columns");
-    }
-}
-
-void add_sumsq(__nv_bfloat16 * x, const __nv_bfloat16 * y, float * partial, int k, cudaStream_t s) {
-    add_sumsq_k<<<(k + 255) / 256, 256, 0, s>>>(x, y, partial, k);
-}
-
-void sumsq(const __nv_bfloat16 * x, float * partial, int k, cudaStream_t s) {
-    sumsq_k<<<(k + 255) / 256, 256, 0, s>>>(x, partial, k);
-}
-
-void norm_rotate_i8(const __nv_bfloat16 * x, const float * w, const float * partial, float eps, int8_t * xq,
-                    float * xs, int k, cudaStream_t s) {
-    norm_rotate_i8_k<<<(k + 255) / 256, 256, 0, s>>>(x, w, partial, (k + 255) / 256, eps, xq, xs, k);
-}
-
-void argmax_big(const float * x, int n, uint32_t * out, void * scratch, cudaStream_t s) {
-    constexpr int NB = 512;
-    auto * pv = static_cast<float *>(scratch);
-    auto * pi = reinterpret_cast<uint32_t *>(pv + 1024);
-    argmax1_k<<<NB, 256, 0, s>>>(x, n, pv, pi);
-    argmax2_k<<<1, 32, 0, s>>>(pv, pi, NB, out);
-}
-
-void q6k_row(const void * w, int row, __nv_bfloat16 * y, int k, cudaStream_t s) {
-    q6k_row_k<<<(k + 255) / 256, 256, 0, s>>>(static_cast<const uint8_t *>(w), row, y, k);
 }
 
 // One thread per element of one IQ3_S row (raw GGUF layout: 110 bytes per 256 weights).
@@ -246,16 +128,6 @@ void embed_multi_iq4xs(const void * w, const uint32_t * dtok, int n, __nv_bfloat
     iq4xs_row_k<<<dim3((k + 255) / 256, n), 256, 0, s>>>(static_cast<const uint8_t *>(w), 0, y, k, dtok);
 }
 
-void tq3_rotate_h(const __nv_bfloat16 * x, __half * xh, int k, int ncols, cudaStream_t s) {
-    const int blocks = k / 32 * ncols;
-    tq3_rotate_h_k<<<(blocks * 32 + 255) / 256, 256, 0, s>>>(x, xh, blocks);
-}
-
-void norm_rotate_h(const __nv_bfloat16 * x, const float * w, const float * partial, float eps, __half * xh, int k,
-                   int ncols, cudaStream_t s) {
-    norm_rotate_h_k<<<dim3((k + 255) / 256, ncols), 256, 0, s>>>(x, w, partial, (k + 255) / 256, eps, xh, k);
-}
-
 // ---- W4A16 models: u4h weights take un-rotated FP16 activations ----
 __global__ void norm_h_k(const __nv_bfloat16 * x, const float * w, const float * partial, int nparts, float eps,
                          __half * xh, int k) {
@@ -302,6 +174,20 @@ __global__ void i8h_dequant_h_k(const int8_t * w8, const __half * sc, __half * o
     __align__(16) __half v[16];
 #pragma unroll
     for (int e = 0; e < 16; ++e) v[e] = __hmul(__int2half_rn(q[e]), s);
+    reinterpret_cast<uint4 *>(out)[g * 2] = reinterpret_cast<const uint4 *>(v)[0];
+    reinterpret_cast<uint4 *>(out)[g * 2 + 1] = reinterpret_cast<const uint4 *>(v)[1];
+}
+
+__global__ void i8h_tiled_dequant_h_k(const uint8_t * w8, const __half * sc, __half * out, int64_t ngroups, int k) {
+    const int64_t g = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g >= ngroups) return;
+    const int nh = k / 16, r = int(g / nh), gh = int(g % nh), s = gh >> 1;
+    const int4 raw = *reinterpret_cast<const int4 *>(w8 + u4h_block_off(r, s, k / 32, 32, true) + (gh & 1) * 16);
+    const int8_t * q = reinterpret_cast<const int8_t *>(&raw);
+    const __half scv = sc[g];
+    __align__(16) __half v[16];
+#pragma unroll
+    for (int e = 0; e < 16; ++e) v[e] = __hmul(__int2half_rn(q[e]), scv);
     reinterpret_cast<uint4 *>(out)[g * 2] = reinterpret_cast<const uint4 *>(v)[0];
     reinterpret_cast<uint4 *>(out)[g * 2 + 1] = reinterpret_cast<const uint4 *>(v)[1];
 }
@@ -499,39 +385,7 @@ void k3_dequant_h(const uint8_t * w3, const uint8_t * kr, __half * out, int rows
     k3_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w3, kr, out, ng, k);
 }
 
-// UD types: one thread per 16-weight group, the matvec kernel's decoder with the grid read from global memory
-template <int FMT>
-__global__ void udq_dequant_h_k(const uint8_t * w, const uint8_t * kr, __half * out, int64_t ngroups, int k) {
-    const int64_t g = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (g >= ngroups) return;
-    const int64_t blk = g / 2, row = blk / (k / 32);
-    const int h = int(g % 2), sblk = int(blk % (k / 32));
-    const auto * wp = reinterpret_cast<const uint32_t *>(w + blk * ud_bpb(FMT));
-    const uint32_t w0 = wp[0], w1 = ud_bpb(FMT) == 8 ? wp[1] : 0u;
-    const uint8_t * rec = kr + (row * (k / 256) + sblk / 8) * ud_rb(FMT);
-    const uint32_t * grid = nullptr;
-    if constexpr (FMT <= 11) grid = ud_grid_src<FMT>();
-    uint32_t c[4];
-    __half2 sm;
-    ud_group<FMT>(w0, w1, rec, sblk, h, grid, c, sm);
-    __align__(16) __half v[16];
-#pragma unroll
-    for (int e = 0; e < 16; ++e) v[e] = __hfma(__int2half_rn(int((c[e / 4] >> (8 * (e % 4))) & 0xFF)), __low2half(sm), __high2half(sm));
-    reinterpret_cast<uint4 *>(out)[g * 2] = reinterpret_cast<const uint4 *>(v)[0];
-    reinterpret_cast<uint4 *>(out)[g * 2 + 1] = reinterpret_cast<const uint4 *>(v)[1];
-}
-void udq_dequant_h(int fmt, const uint8_t * w, const uint8_t * rec, __half * out, int rows, int k, cudaStream_t s) {
-    const int64_t ng = int64_t(rows) * k / 16;
-    const unsigned nbk = unsigned((ng + 255) / 256);
-    switch (fmt) {
-        case 8: udq_dequant_h_k<8><<<nbk, 256, 0, s>>>(w, rec, out, ng, k); break;
-        case 9: udq_dequant_h_k<9><<<nbk, 256, 0, s>>>(w, rec, out, ng, k); break;
-        case 10: udq_dequant_h_k<10><<<nbk, 256, 0, s>>>(w, rec, out, ng, k); break;
-        case 11: udq_dequant_h_k<11><<<nbk, 256, 0, s>>>(w, rec, out, ng, k); break;
-        case 12: udq_dequant_h_k<12><<<nbk, 256, 0, s>>>(w, rec, out, ng, k); break;
-        default: throw std::invalid_argument("udq_dequant_h: unknown format");
-    }
-}
+// udq_dequant_h moved to quant_u4h_iq2.cu to stay under build launch budget
 // k6: per 32 weights 16 nibble bytes (k4 order) + 2 words of 2-bit highs; 20-byte record (16 int8 scales, d) per 256
 __global__ void k6_dequant_h_k(const uint8_t * w6, const uint8_t * kr, __half * out, int64_t ngroups, int k, bool tiled = false) {
     const int64_t g = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -608,276 +462,8 @@ void embed_multi_q8_0(const void * w, const uint32_t * dtok, int n, __nv_bfloat1
         embed_multi_q8_0_k<<<dim3((k + 255) / 256, std::min(kEmbedGridY, n - t0)), 256, 0, s>>>(static_cast<const uint8_t *>(w), dtok + t0, y + int64_t(t0) * k, k);
 }
 
-void tq3_matvec_h_variant(const void * w, const __half * xh, __nv_bfloat16 * y, int rows, int k, int ncols, int variant,
-                          cudaStream_t s) {
-    tqllm::require_mma("tq3_matvec_h_variant");
-    static const Tq3CodebookU cb = tq3_codebook_u8();
-    const auto * wp = static_cast<const uint4 *>(w);
-    if (ncols > 8) throw std::invalid_argument("tq3_matvec_h_variant: 1..8 columns");
-    switch (variant) {
-        case 1: tq3_matvec_p_k<1><<<(rows + 15) / 16, 256, 0, s>>>(wp, xh, y, rows, k, ncols, cb.lo, cb.hi); break;
-        case 2: tq3_matvec_p_k<2><<<(rows + 31) / 32, 256, 0, s>>>(wp, xh, y, rows, k, ncols, cb.lo, cb.hi); break;
-        case 3: tq3_matvec_hw_k<1, 2><<<(rows + 31) / 32, 256, 0, s>>>(wp, xh, y, rows, k, ncols, cb.lo, cb.hi); break;
-        case 4: tq3_matvec_hw_k<1, 4><<<(rows + 63) / 64, 256, 0, s>>>(wp, xh, y, rows, k, ncols, cb.lo, cb.hi); break;
-        default:
-            if (ncols != 8) throw std::invalid_argument("tq3_matvec_h_variant: default variant at 8 columns");
-            tq3_matvec_h_k<8><<<(rows + 15) / 16, 256, 0, s>>>(wp, xh, y, rows, k, cb.lo, cb.hi);
-    }
-}
-
-// Per-shape kernel variant for <= 8 columns, picked by tq3_tune at load (all variants are bit-identical per column):
-// Tuning scratch: a full device must fail closed here, not time launches that never ran (or ran on null buffers).
-static void tune_scratch(__half ** x, size_t xbytes, __nv_bfloat16 ** y, size_t ybytes, const char * who) {
-    if (cudaMalloc(x, xbytes) != cudaSuccess || cudaMalloc(y, ybytes) != cudaSuccess) {
-        cudaGetLastError();
-        cudaFree(*x);
-        *x = nullptr;
-        throw std::runtime_error(std::string(who) + ": tuning scratch allocation failed");
-    }
-}
-static void tune_done(__half * x, __nv_bfloat16 * y, const char * who) {
-    const cudaError_t e = cudaGetLastError();
-    cudaFree(x);
-    cudaFree(y);
-    if (e != cudaSuccess) throw std::runtime_error(std::string(who) + ": " + cudaGetErrorString(e));
-}
-
-// Time of one launch with the weights out of L2, as decode reads them (each weight once per step, hundreds of MB apart):
-// timing back-to-back launches of one matrix measured L2-resident weights, a GB10's 24 MB L2 holds most dense matrices.
-// The average of `reps` launches, each after writing twice the L2 size of scratch.
-template <class F>
-static float timed_cold(F && launch, int reps, cudaStream_t s) {
-    static size_t bytes = [] { int dev = 0, l2 = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
-                               return std::max<size_t>(size_t(2) * size_t(l2), size_t(8) << 20); }();
-    void * evict = nullptr;
-    if (cudaMalloc(&evict, bytes) != cudaSuccess) { cudaGetLastError(); throw std::runtime_error("tuning: L2 eviction scratch allocation failed"); }
-    cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
-    float total = 0.f;
-    for (int i = 0; i < reps; ++i) {
-        cudaMemsetAsync(evict, i & 0xff, bytes, s);
-        cudaEventRecord(e0, s); launch(); cudaEventRecord(e1, s); cudaEventSynchronize(e1);
-        float ms = 0.f; cudaEventElapsedTime(&ms, e0, e1); total += ms;
-    }
-    cudaEventDestroy(e0); cudaEventDestroy(e1); cudaFree(evict);
-    return total / float(reps);
-}
-
-// 0 narrow, 1 / 2 prefetching with 1 / 2 row tiles, 3 / 4 row-tiled x2 / x4.
-static std::map<std::pair<int, int>, int> & tq3_tuned() {
-    static std::map<std::pair<int, int>, int> m;
-    return m;
-}
-
-// Tuning launches the matvec on the weights it is given: only for device (or managed) memory. A host-side repack (repack_expert's
-// Upload keeps the bytes on the host) must not run GPU kernels on host pointers: without HMM that is an illegal access at load.
-static bool tune_pointer_ok(const void * p) {
-    cudaPointerAttributes a{};
-    if (!p || cudaPointerGetAttributes(&a, p) != cudaSuccess) { cudaGetLastError(); return false; }
-    return a.type == cudaMemoryTypeDevice || a.type == cudaMemoryTypeManaged;
-}
-void tq3_tune(const void * w, int rows, int k, cudaStream_t s) {
-    if (!tqllm::has_mma_m16n8()) return;
-    if (tq3_tuned().count({rows, k}) || !tune_pointer_ok(w)) return;
-    __half * x = nullptr;
-    __nv_bfloat16 * y = nullptr;
-    tune_scratch(&x, size_t(8) * k * 2, &y, size_t(8) * rows * 2, "tq3_tune");
-    cudaMemsetAsync(x, 0, size_t(8) * k * 2, s);
-    int best = 0;
-    float best_ms = 1e30f;
-    for (int v : {0, 1, 2, 3, 4}) {
-        for (int i = 0; i < 3; ++i) tq3_matvec_h_variant(w, x, y, rows, k, 8, v, s);  // warm-up (clocks)
-        const float ms = timed_cold([&] { tq3_matvec_h_variant(w, x, y, rows, k, 8, v, s); }, 12, s);
-        if (ms < best_ms * 0.98f) best_ms = ms, best = v;  // keep the lower variant unless clearly faster
-    }
-    tune_done(x, y, "tq3_tune");
-    tq3_tuned()[{rows, k}] = best;
-    if (tqllm::debug_on("tune")) std::fprintf(stderr, "tq3_tune %d x %d -> variant %d (%.1f us)\n", rows, k, best, best_ms * 1000.f);
-}
-
-void tq3_matvec_h(const void * w, const __half * xh, __nv_bfloat16 * y, int rows, int k, int ncols, cudaStream_t s) {
-    if (!tqllm::has_mma_m16n8()) throw std::runtime_error("TQ3_4S (tq3_matvec_h) has no kernel for GPUs below sm_80");
-    static const Tq3CodebookU cb = tq3_codebook_u8();
-    const auto * wp = static_cast<const uint4 *>(w);
-    const int grid = (rows + 15) / 16;
-    if (ncols <= 8) {  // tuned shape
-        const auto it = tq3_tuned().find({rows, k});
-        if (it != tq3_tuned().end() && (it->second != 0 || ncols == 8)) {
-            tq3_matvec_h_variant(w, xh, y, rows, k, ncols, it->second, s);
-            return;
-        }
-    }
-    // long-K matrices (FFN down) take the prefetching kernel with 2 row tiles per CTA
-    // (ncu, base clocks, 27B verify: 5120 x 17408 at 8 columns 72.4 -> 62.3 us)
-    if (k >= 12288 && ncols <= 8) {
-        tq3_matvec_p_k<2><<<(rows + 31) / 32, 256, 0, s>>>(wp, xh, y, rows, k, ncols, cb.lo, cb.hi);
-        return;
-    }
-    switch (ncols) {
-        case 1: tq3_matvec_h_k<1><<<grid, 256, 0, s>>>(wp, xh, y, rows, k, cb.lo, cb.hi); break;
-        case 2: tq3_matvec_h_k<2><<<grid, 256, 0, s>>>(wp, xh, y, rows, k, cb.lo, cb.hi); break;
-        case 3: tq3_matvec_h_k<3><<<grid, 256, 0, s>>>(wp, xh, y, rows, k, cb.lo, cb.hi); break;
-        case 4: tq3_matvec_h_k<4><<<grid, 256, 0, s>>>(wp, xh, y, rows, k, cb.lo, cb.hi); break;
-        case 5: tq3_matvec_h_k<5><<<grid, 256, 0, s>>>(wp, xh, y, rows, k, cb.lo, cb.hi); break;
-        case 6: tq3_matvec_h_k<6><<<grid, 256, 0, s>>>(wp, xh, y, rows, k, cb.lo, cb.hi); break;
-        case 7: tq3_matvec_h_k<7><<<grid, 256, 0, s>>>(wp, xh, y, rows, k, cb.lo, cb.hi); break;
-        case 8: tq3_matvec_h_k<8><<<grid, 256, 0, s>>>(wp, xh, y, rows, k, cb.lo, cb.hi); break;
-        case 9: tq3_matvec_h_k<9><<<grid, 256, 0, s>>>(wp, xh, y, rows, k, cb.lo, cb.hi); break;
-        case 10: tq3_matvec_h_k<10><<<grid, 256, 0, s>>>(wp, xh, y, rows, k, cb.lo, cb.hi); break;
-        case 11: tq3_matvec_h_k<11><<<grid, 256, 0, s>>>(wp, xh, y, rows, k, cb.lo, cb.hi); break;
-        case 12: tq3_matvec_h_k<12><<<grid, 256, 0, s>>>(wp, xh, y, rows, k, cb.lo, cb.hi); break;
-        default:
-            if (ncols > 12 && ncols <= 32) {
-                auto go = [&](auto nt_c) {  // 2 row tiles per CTA
-                    constexpr int NT = decltype(nt_c)::value;
-                    tq3_matvec_pw_k<NT, 2><<<(rows + 31) / 32, 256, 0, s>>>(wp, xh, y, rows, k, ncols, cb.lo, cb.hi);
-                };
-                if (ncols <= 16) go(std::integral_constant<int, 2>{});
-                else if (ncols <= 24) go(std::integral_constant<int, 3>{});
-                else go(std::integral_constant<int, 4>{});
-            }
-            else throw std::invalid_argument("tq3_matvec_h: 1..32 columns");
-    }
-}
-
-void argmax_cols(const float * x, int len, int ncols, uint32_t * out, void * scratch, cudaStream_t s) {
-    constexpr int NB = 128;  // scratch: ncols * NB (value, index) pairs
-    auto * pv = static_cast<float *>(scratch);
-    auto * pi = reinterpret_cast<uint32_t *>(pv + ncols * NB);
-    argmax_cols1_k<<<dim3(NB, ncols), 256, 0, s>>>(x, len, pv, pi, NB);
-    argmax_cols2_k<<<ncols, 32, 0, s>>>(pv, pi, NB, out);
-}
-
-void embed_multi_tq3(const void * w, const uint32_t * dtok, int n, __nv_bfloat16 * y, int k, cudaStream_t s) {
-    const int nblk = k / 32;
-    tq3_row_k<<<dim3((nblk + 7) / 8, n), 256, 0, s>>>(static_cast<const uint4 *>(w), 0, y, nblk, dtok);
-}
-
-void embed_multi_q6k(const void * w, const uint32_t * dtok, int n, __nv_bfloat16 * y, int k, cudaStream_t s) {
-    q6k_row_k<<<dim3((k + 255) / 256, n), 256, 0, s>>>(static_cast<const uint8_t *>(w), 0, y, k, dtok);
-}
-
 void embed_multi_iq3s(const void * w, const uint32_t * dtok, int n, __nv_bfloat16 * y, int k, cudaStream_t s) {
     iq3s_row_k<<<dim3((k + 255) / 256, n), 256, 0, s>>>(static_cast<const uint8_t *>(w), 0, y, k, dtok);
-}
-
-// Q5_K -> int8 + FP16 scale per 16 (symmetric, max-abs / 127): the affine Q5_K values are not exactly representable,
-// int8 adds about 1/8 of a Q5_K step of error. One thread per 16-group.
-__global__ void q5k_to_i8_k(const uint8_t * w, int8_t * w8, __half * sc, int64_t ngroups) {
-    const int64_t gi = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (gi >= ngroups) return;
-    const uint8_t * blk = w + (gi / 16) * 176;
-    const int e0 = int(gi % 16) * 16, j = e0 / 32;
-    const uint8_t *scr = blk + 4, *qh = blk + 16, *qs = blk + 48;
-    int s, m;
-    if (j < 4) {
-        s = scr[j] & 63;
-        m = scr[j + 4] & 63;
-    } else {
-        s = (scr[j + 4] & 0xF) | ((scr[j - 4] >> 6) << 4);
-        m = (scr[j + 4] >> 4) | ((scr[j] >> 6) << 4);
-    }
-    const float d = __half2float(reinterpret_cast<const __half *>(blk)[0]) * float(s);
-    const float mn = __half2float(reinterpret_cast<const __half *>(blk)[1]) * float(m);
-    float v[16], amax = 0.f;
-    for (int t = 0; t < 16; ++t) {
-        const int l = (e0 + t) % 32;
-        const uint8_t q = qs[32 * (j / 2) + l];
-        const int c = (j % 2 ? q >> 4 : q & 0xF) + ((qh[l] >> j) & 1) * 16;
-        v[t] = d * float(c) - mn;
-        amax = fmaxf(amax, fabsf(v[t]));
-    }
-    const __half sh = __float2half_rn(amax / 127.f);
-    const float st = __half2float(sh), inv = st > 0.f ? 1.f / st : 0.f;
-    for (int t = 0; t < 16; ++t) w8[gi * 16 + t] = int8_t(max(-127, min(127, __float2int_rn(v[t] * inv))));
-    sc[gi] = sh;
-}
-void q5k_to_i8(const void * q5k, int8_t * w8, __half * sc, int rows, int k, cudaStream_t s) {
-    require_device_memory(q5k, "q5k_to_i8 source"); require_device_memory(w8, "q5k_to_i8 int8 rows"); require_device_memory(sc, "q5k_to_i8 scales");
-    const int64_t ng = int64_t(rows) * k / 16;
-    q5k_to_i8_k<<<int((ng + 255) / 256), 256, 0, s>>>(static_cast<const uint8_t *>(q5k), w8, sc, ng);
-}
-void q6k_to_i8(const void * q6k, int8_t * w8, __half * sc, int rows, int k, cudaStream_t s) {
-    require_device_memory(q6k, "q6k_to_i8 source"); require_device_memory(w8, "q6k_to_i8 int8 rows"); require_device_memory(sc, "q6k_to_i8 scales");
-    const int64_t n = int64_t(rows) * k;
-    q6k_to_i8_k<<<int((n + 255) / 256), 256, 0, s>>>(static_cast<const uint8_t *>(q6k), w8, sc, rows, k);
-}
-
-// Exact int8 re-score of 16 candidate rows per column (candidates from the 4-bit head), argmax (ties -> lower id).
-// Weight rounding as in i8h_matvec_k (q * s in FP16), FP32 accumulation. grid = ncols, 16 warps (one per candidate).
-__global__ void __launch_bounds__(512) i8h_rescore_argmax_k(const int8_t * w8, const __half * sc, const __half * xh,
-                                                            const uint32_t * cand, int k, uint32_t * out, float * scores) {
-    __shared__ float sv[16];
-    const int c = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const uint32_t row = cand[c * 16 + warp];
-    const int8_t * wr = w8 + int64_t(row) * k;
-    const __half * sr = sc + int64_t(row) * (k / 16);
-    const __half * xr = xh + int64_t(c) * k;
-    float acc = 0.f;
-    for (int i = lane * 8; i < k; i += 256) {
-        const uint2 wq = __ldg(reinterpret_cast<const uint2 *>(wr + i));
-        const uint4 xq = __ldg(reinterpret_cast<const uint4 *>(xr + i));
-        const __half s = sr[i / 16];
-        const int8_t * wb = reinterpret_cast<const int8_t *>(&wq);
-        const __half * xv = reinterpret_cast<const __half *>(&xq);
-#pragma unroll
-        for (int e = 0; e < 8; ++e) acc += __half2float(__hmul(__int2half_rn(wb[e]), s)) * __half2float(xv[e]);
-    }
-    for (int o = 16; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-    if (lane == 0) {
-        sv[warp] = acc;
-        if (scores) scores[c * 16 + warp] = acc;  // exact logits of the 16 candidates (sampling)
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float bv = sv[0];
-        uint32_t bi = cand[c * 16];
-        for (int j = 1; j < 16; ++j) {
-            const uint32_t id = cand[c * 16 + j];
-            if (sv[j] > bv || (sv[j] == bv && id < bi)) bv = sv[j], bi = id;
-        }
-        out[c] = bi;
-    }
-}
-
-// With the int8 head in host memory (fit, 12/16 GB cards) this is a deliberate zero-copy gather: 16 candidate rows per
-// column, ids from the device's 4-bit top-k inside captured graphs; not guarded (zero_copy_guard.hpp)
-void i8h_rescore_argmax(const int8_t * w8, const __half * sc, const __half * xh, const uint32_t * cand, int k,
-                        int ncols, uint32_t * out, cudaStream_t s, float * scores) {
-    if (k % 256) throw std::invalid_argument("i8h_rescore_argmax: k must be a multiple of 256");
-    i8h_rescore_argmax_k<<<ncols, 512, 0, s>>>(w8, sc, xh, cand, k, out, scores);
-}
-
-
-void i8h_matvec(const int8_t * w8, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols,
-                cudaStream_t s) {
-    if (!tqllm::has_mma_m16n8()) {
-        volta::kq_gemv(15, reinterpret_cast<const uint8_t *>(w8), sc, xh, y, rows, k, ncols, s);
-        return;
-    }
-    const int grid = (rows + 15) / 16;
-    switch (ncols) {
-        case 1: i8h_matvec_k<1><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        case 2: i8h_matvec_k<2><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        case 3: i8h_matvec_k<3><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        case 4: i8h_matvec_k<4><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        case 5: i8h_matvec_k<5><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        case 6: i8h_matvec_k<6><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        case 7: i8h_matvec_k<7><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        case 8: i8h_matvec_k<8><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        case 9: i8h_matvec_k<9><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        case 10: i8h_matvec_k<10><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        case 11: i8h_matvec_k<11><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        case 12: i8h_matvec_k<12><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        case 13: i8h_matvec_k<13><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        case 14: i8h_matvec_k<14><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        case 15: i8h_matvec_k<15><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k); break;
-        default: throw std::invalid_argument("i8h_matvec: 1..16 columns");
-    }
-}
-
-void i8h_quantize(const float * x, int8_t * w8, __half * sc, int64_t n, cudaStream_t s) {
-    const int64_t ng = n / 16;
-    i8h_quantize_k<<<int((ng + 255) / 256), 256, 0, s>>>(x, w8, sc, ng);
 }
 
 static __global__ void bf16_matvec_cols_k(const __nv_bfloat16 * w, const __nv_bfloat16 * x, __nv_bfloat16 * y, int rows,
@@ -907,33 +493,6 @@ void bf16_matvec_cols(const __nv_bfloat16 * w, const __nv_bfloat16 * x, __nv_bfl
                       cudaStream_t s, int ldy) {
     if (k % 256) throw std::invalid_argument("bf16_matvec_cols: k must be a multiple of 256");
     bf16_matvec_cols_k<<<dim3(unsigned((rows + 7) / 8), unsigned(ncols)), 256, 0, s>>>(w, x, y, rows, k, ldy ? ldy : rows);
-}
-
-void i8h_matvec_bf16(const int8_t * w8, const __half * sc, const __half * xh, __nv_bfloat16 * y, int rows, int k,
-                     int ncols, cudaStream_t s, int ldy) {
-    if (!tqllm::has_mma_m16n8()) {
-        volta::kq_gemv(15, reinterpret_cast<const uint8_t *>(w8), sc, xh, y, rows, k, ncols, s, ldy);
-        return;
-    }
-    const int grid = (rows + 15) / 16;
-    switch (ncols) {
-        case 1: i8h_matvec_k<1, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        case 2: i8h_matvec_k<2, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        case 3: i8h_matvec_k<3, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        case 4: i8h_matvec_k<4, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        case 5: i8h_matvec_k<5, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        case 6: i8h_matvec_k<6, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        case 7: i8h_matvec_k<7, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        case 8: i8h_matvec_k<8, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        case 9: i8h_matvec_k<9, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        case 10: i8h_matvec_k<10, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        case 11: i8h_matvec_k<11, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        case 12: i8h_matvec_k<12, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        case 13: i8h_matvec_k<13, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        case 14: i8h_matvec_k<14, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        case 15: i8h_matvec_k<15, __nv_bfloat16><<<grid, 256, 0, s>>>(w8, sc, xh, y, rows, k, ldy); break;
-        default: throw std::invalid_argument("i8h_matvec_bf16: 1..16 columns");
-    }
 }
 
 
@@ -987,6 +546,7 @@ void udq_matvec_bf16(int fmt, const uint8_t * w, const uint8_t * rec, const __ha
         case 10: ud_dispatch_bf16<10>(w, rec, xh, y, rows, k, ncols, s, ldy); break;
         case 11: ud_dispatch_bf16<11>(w, rec, xh, y, rows, k, ncols, s, ldy); break;
         case 12: ud_dispatch_bf16<12>(w, rec, xh, y, rows, k, ncols, s, ldy); break;
+        case 17: ud_dispatch_bf16<17>(w, rec, xh, y, rows, k, ncols, s, ldy); break;
         default: throw std::invalid_argument("udq_matvec: unknown format");
     }
 }
@@ -999,6 +559,7 @@ void udq_matvec(int fmt, const uint8_t * w, const uint8_t * rec, const __half * 
         case 10: u4h_launch<float, 10>(w, r, xh, y, rows, k, ncols, s); break;
         case 11: u4h_launch<float, 11>(w, r, xh, y, rows, k, ncols, s); break;
         case 12: u4h_launch<float, 12>(w, r, xh, y, rows, k, ncols, s); break;
+        case 17: u4h_launch<float, 17>(w, r, xh, y, rows, k, ncols, s); break;
         default: throw std::invalid_argument("udq_matvec: unknown format");
     }
 }
@@ -1080,6 +641,7 @@ void u4h_family_matvec_f32(int fmt, const uint8_t * w, const void * aux, const _
         case 14: u4h_launch<float, 14>(w, a, xh, y, rows, k, ncols, s); break;
         case 15: u4h_launch<float, 15>(w, a, xh, y, rows, k, ncols, s); break;
         case 16: u4h_launch<float, 16>(w, a, xh, y, rows, k, ncols, s); break;
+        case 18: u4h_launch<float, 18>(w, a, xh, y, rows, k, ncols, s); break;
         default: throw std::invalid_argument("u4h_family_matvec_f32: fmt not wired");
     }
 }
@@ -1090,6 +652,7 @@ void u4h_family_tune(int fmt, const uint8_t * w, const void * aux, int rows, int
         case 14: tune_impl<14>(w, a, rows, k, s); break;
         case 15: tune_impl<15>(w, a, rows, k, s); break;
         case 16: tune_impl<16>(w, a, rows, k, s); break;
+        case 18: tune_impl<18>(w, a, rows, k, s); break;
         default: throw std::invalid_argument("u4h_family_tune: fmt not wired");
     }
 }
@@ -1101,6 +664,7 @@ void u4h_family_matvec_bf16(int fmt, const uint8_t * w, const void * aux, const 
         case 14: u4h_launch<__nv_bfloat16, 14>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
         case 15: u4h_launch<__nv_bfloat16, 15>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
         case 16: u4h_launch<__nv_bfloat16, 16>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
+        case 18: u4h_launch<__nv_bfloat16, 18>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
         case 6: u4h_launch<__nv_bfloat16, 6>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
         default: throw std::invalid_argument("u4h_family_matvec: fmt not wired");
     }
@@ -1120,6 +684,7 @@ void u4h_dense_tiled_matvec_f32(int fmt, const uint8_t * w, const void * aux, co
     switch (fmt) {
         case 6: u4h_launch<float, 6, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 7: u4h_launch<float, 7, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        case 15: u4h_launch<float, 15, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         default: throw std::invalid_argument("u4h_dense_tiled_matvec: format without tiles");
     }
 }
@@ -1129,6 +694,7 @@ void u4h_dense_tiled_matvec_bf16(int fmt, const uint8_t * w, const void * aux, c
     switch (fmt) {
         case 6: u4h_launch<__nv_bfloat16, 6, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 7: u4h_launch<__nv_bfloat16, 7, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        case 15: u4h_launch<__nv_bfloat16, 15, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         default: throw std::invalid_argument("u4h_dense_tiled_matvec: format without tiles");
     }
 }
@@ -1136,12 +702,15 @@ void u4h_dense_tiled_tune(int fmt, const uint8_t * w, const void * aux, int rows
     const auto * a = reinterpret_cast<const __half2 *>(aux);
     if (fmt == 6) tune_impl<6, true>(w, a, rows, k, s);
     else if (fmt == 7) tune_impl<7, true>(w, a, rows, k, s);
+    else if (fmt == 15) tune_impl<15, true>(w, a, rows, k, s);
 }
 bool u4h_dense_tiled_gemm_f32(int fmt, const uint8_t * w, const void * aux, const __half * xh, float * y, int rows, int k, int ncols,
                               cudaStream_t s, int ldy) {
     switch (fmt) {
+        case 0: u4h_gemm_launch<0, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
         case 6: u4h_gemm_launch<6, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
         case 7: u4h_gemm_launch<7, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
+        case 15: u4h_gemm_launch<15, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
         default: return false;
     }
 }
@@ -1150,6 +719,7 @@ void u4h_dense_tiled_gemm(int fmt, const uint8_t * w, const void * aux, const __
     switch (fmt) {
         case 6: u4h_gemm_launch<6, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 7: u4h_gemm_launch<7, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        case 15: u4h_gemm_launch<15, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         default: throw std::invalid_argument("u4h_dense_tiled_gemm: format without tiles");
     }
 }
@@ -1158,6 +728,7 @@ void u4h_dense_tiled_dequant_h(int fmt, const uint8_t * w, const void * aux, __h
     const auto * r = static_cast<const uint8_t *>(aux);
     if (fmt == 6) k5_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, r, out, ng, k, true);
     else if (fmt == 7) k6_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, r, out, ng, k, true);
+    else if (fmt == 15) i8h_tiled_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, static_cast<const __half *>(aux), out, ng, k);
     else throw std::invalid_argument("u4h_dense_tiled_dequant_h: format without tiles");
 }
 
@@ -1188,13 +759,23 @@ static void u4h_pair_dispatch(const uint8_t * wa, const void * auxa, int rows_a,
 bool u4h_pair_matvec_f32(int fmt, bool dt, const uint8_t * wa, const void * auxa, int rows_a, float * ya,
                          const uint8_t * wb, const void * auxb, int rows_b, float * yb,
                          const __half * xh, int k, int ncols, cudaStream_t s) {
-    if (!tqllm::has_mma_m16n8() || ncols < 1 || ncols > 8 || k % 64) return false;
+    if (!tqllm::has_mma_m16n8() || ncols < 1 || k % 64) return false;
     if ((fmt == 6 || fmt == 7) && k % 256) return false;
-    if (fmt != 6 && fmt != 7 && k % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256)) return false;
+    if (fmt != 6 && fmt != 7 && k % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256)) return false;
+    if (ncols > 8) {
+        for (int c0 = 0; c0 < ncols; c0 += 8) {
+            if (!u4h_pair_matvec_f32(fmt, dt, wa, auxa, rows_a, ya + int64_t(c0) * rows_a,
+                                     wb, auxb, rows_b, yb + int64_t(c0) * rows_b,
+                                     xh + int64_t(c0) * k, k, std::min(8, ncols - c0), s))
+                return false;
+        }
+        return true;
+    }
     const int mt = (rows_a + rows_b) >= 4096 ? 2 : 1;
     if (dt) {
         if (fmt == 6) { u4h_pair_dispatch<6, true>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true; }
         if (fmt == 7) { u4h_pair_dispatch<7, true>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true; }
+        if (fmt == 15) { u4h_pair_dispatch<15, true>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true; }
         return false;
     }
     switch (fmt) {
@@ -1203,6 +784,7 @@ bool u4h_pair_matvec_f32(int fmt, bool dt, const uint8_t * wa, const void * auxa
         case 7: u4h_pair_dispatch<7, false>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true;
         case 13: u4h_pair_dispatch<13, false>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true;
         case 15: u4h_pair_dispatch<15, false>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true;
+        case 18: u4h_pair_dispatch<18, false>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true;
         default: return false;
     }
 }
@@ -1215,6 +797,7 @@ void udq_tune(int fmt, const uint8_t * w, const uint8_t * rec, int rows, int k, 
         case 10: tune_impl<10>(w, r, rows, k, s); break;
         case 11: tune_impl<11>(w, r, rows, k, s); break;
         case 12: tune_impl<12>(w, r, rows, k, s); break;
+        case 17: tune_impl<17>(w, r, rows, k, s); break;
         default: throw std::invalid_argument("udq_tune: unknown format");
     }
 }
@@ -1228,101 +811,9 @@ void k3_tune(const uint8_t * w3, const uint8_t * kr, int rows, int k, cudaStream
     tune_impl<2>(w3, reinterpret_cast<const __half2 *>(kr), rows, k, s);
 }
 
-// i8h -> k3 (the 3-bit LM-head first pass): per 256 weights an FP16 d and 16 int8 sub-block scales (Q3_K's grid,
-// symmetric codes -4 .. 3 per 16 weights), round to nearest; codes packed in the k3 planes (see the Q3_K loader in q4.cpp).
-__global__ void k3_from_i8h_k(const int8_t * w8, const __half * sc, uint8_t * w3, uint8_t * kr, int64_t nblk) {
-    const int64_t b = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (b >= nblk) return;
-    float scl[16], dmax = 0.f;
-    for (int j = 0; j < 16; ++j) {
-        float lo = 0.f, hi = 0.f;
-        for (int i = 0; i < 16; ++i) {
-            const int e = j * 16 + i;
-            const float v = float(w8[b * 256 + e]) * __half2float(sc[b * 16 + e / 16]);
-            lo = fminf(lo, v), hi = fmaxf(hi, v);
-        }
-        scl[j] = fmaxf(hi / 3.f, -lo / 4.f);
-        dmax = fmaxf(dmax, scl[j]);
-    }
-    const __half hd = __float2half_rn(dmax / 31.f);
-    const float d = __half2float(hd);
-    uint8_t * o = w3 + b * 96;
-    uint8_t * r = kr + b * 20;
-    for (int i = 0; i < 96; ++i) o[i] = 0;
-    for (int j = 0; j < 16; ++j) {
-        const int sj = d > 0.f ? max(scl[j] > 0.f ? 1 : 0, min(31, __float2int_rn(scl[j] / d))) : 0;
-        r[(j / 2) * 2 + j % 2] = uint8_t(int8_t(sj));  // index (32-block % 8) * 2 + half == j
-        const float s = d * float(sj);
-        for (int i = 0; i < 16; ++i) {
-            const int e = j * 16 + i;
-            const float v = float(w8[b * 256 + e]) * __half2float(sc[b * 16 + e / 16]);
-            const int q = s > 0.f ? max(-4, min(3, __float2int_rn(v / s))) : 0;
-            const int code = q + 4;
-            uint8_t * ob = o + (e / 32) * 12;
-            const int g = (e % 32) / 16, ei = e % 16, u = ei / 4, jj = ei % 4;
-            ob[g * 4 + jj] |= uint8_t((code & 3) << (2 * u));
-            ob[8 + jj] |= uint8_t((code >> 2) << (u + 4 * g));
-        }
-    }
-    *reinterpret_cast<__half *>(r + 16) = hd;
-    r[18] = r[19] = 0;
-}
-
-void k3_from_i8h(const int8_t * w8, const __half * sc, uint8_t * w3, uint8_t * kr, int64_t n, cudaStream_t s) {
-    require_device_memory(w8, "k3_from_i8h int8 rows"); require_device_memory(sc, "k3_from_i8h scales");
-    const int64_t nblk = n / 256;
-    k3_from_i8h_k<<<unsigned((nblk + 127) / 128), 128, 0, s>>>(w8, sc, w3, kr, nblk);
-}
-
 void k3_matvec_ids(const uint8_t * w3, const uint8_t * kr, const uint32_t * rid, const __half * xh, float * y, int rows, int k,
                    int ncols, cudaStream_t s) {
     u4h_launch<float, 2>(w3, reinterpret_cast<const __half2 *>(kr), xh, y, rows, k, ncols, s, -1, rid);
-}
-
-void u4h_from_i8h(const int8_t * w8, const __half * sc, uint8_t * w4, __half2 * sm, int64_t n, cudaStream_t s) {
-    require_device_memory(w8, "u4h_from_i8h int8 rows"); require_device_memory(sc, "u4h_from_i8h scales");
-    require_device_memory(w4, "u4h_from_i8h 4-bit rows"); require_device_memory(sm, "u4h_from_i8h 4-bit scales");
-    const int64_t nblk = n / 32;
-    u4h_from_i8h_k<<<unsigned((nblk + 255) / 256), 256, 0, s>>>(w8, sc, w4, sm, nblk);
-}
-
-void tq3_gemm_h(const void * w, const __half * xh, __nv_bfloat16 * y, int rows, int k, int ncols, cudaStream_t s) {
-    tqllm::require_mma("tq3_gemm_h");
-    static const Tq3CodebookU cb = tq3_codebook_u8();
-    const dim3 grid((rows + 63) / 64, (ncols + 63) / 64);
-    tq3_gemm_h_k<true><<<grid, 256, 0, s>>>(static_cast<const uint4 *>(w), xh, y, rows, k, ncols, cb.lo, cb.hi);
-}
-
-void tq3_expert_matvec(const void * w, const __half * x, __nv_bfloat16 * y, int rows, int k,
-                       const int * ids, int n, int topk, bool per_expert, cudaStream_t s) {
-    tqllm::require_mma("tq3_expert_matvec");
-    if (!w || !x || !y || !ids || rows <= 0 || k <= 0 || k % 32 || n <= 0 || topk <= 0 ||
-        int64_t(n) * topk > 65535)
-        throw std::invalid_argument("tq3_expert_matvec: invalid shape or pointer");
-    static const Tq3CodebookU cb = tq3_codebook_u8();
-    const dim3 grid((rows + 15) / 16, n * topk);
-    tq3_matvec_h_k<1, true><<<grid, 256, 0, s>>>(static_cast<const uint4 *>(w), x, y, rows, k,
-                                               cb.lo, cb.hi, ids, topk, per_expert);
-}
-
-void tq3_expert_gemm(const void * w, const __half * x, __nv_bfloat16 * y, int rows, int k,
-                     const int * counts, const int * groups, int capacity, int experts,
-                     int topk, bool per_expert, cudaStream_t s) {
-    tqllm::require_mma("tq3_expert_gemm");
-    if (!w || !x || !y || !counts || !groups || rows <= 0 || k <= 0 || k % 32 || capacity <= 0 ||
-        experts <= 0 || experts > 65535 || topk <= 0 ||
-        (int64_t(capacity) + 63) / 64 > 65535)
-        throw std::invalid_argument("tq3_expert_gemm: invalid shape or pointer");
-    static const Tq3CodebookU cb = tq3_codebook_u8();
-    const dim3 grid((rows + 63) / 64, (capacity + 63) / 64, experts);
-    tq3_gemm_h_k<true, true><<<grid, 256, 0, s>>>(static_cast<const uint4 *>(w), x, y, rows, k, capacity,
-                                               cb.lo, cb.hi, counts, groups, capacity, topk, per_expert);
-}
-
-void tq3_dequant_h(const void * w, __half * out, int rows, int k, cudaStream_t s) {
-    static const Tq3CodebookU cb = tq3_codebook_u8();
-    const int64_t nb = int64_t(rows) * (k / 32);
-    tq3_dequant_h_k<<<unsigned((nb + 255) / 256), 256, 0, s>>>(static_cast<const uint4 *>(w), out, nb, cb.lo, cb.hi);
 }
 
 __global__ void h_to_bf16_k(const __half * x, __nv_bfloat16 * y, int64_t n) {

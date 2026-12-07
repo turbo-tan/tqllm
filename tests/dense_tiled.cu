@@ -22,7 +22,7 @@ int main() {
     }
     int fails = 0;
     struct Case { uint32_t type; int rows, cols; };
-    for (const Case cs : {Case{14, 10240, 2560}, Case{14, 2560, 6144}, Case{14, 528, 2560}, Case{13, 6144, 2560}, Case{13, 2560, 6144}, Case{14, 81920, 2560}}) {
+    for (const Case cs : {Case{14, 10240, 2560}, Case{14, 2560, 6144}, Case{14, 528, 2560}, Case{13, 6144, 2560}, Case{13, 2560, 6144}, Case{14, 81920, 2560}, Case{8, 2048, 4096}, Case{8, 8192, 2048}}) {
         const auto * f = weight_format(cs.type);
         std::mt19937 rng(cs.type * 7 + cs.rows); std::uniform_int_distribution<int> bd(0, 0x3B); std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<char> raw(gguf_tensor_bytes(cs.type, {uint64_t(cs.cols), uint64_t(cs.rows)}, "w"));

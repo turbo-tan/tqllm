@@ -329,7 +329,7 @@ if(TQLLM_CUDA)
     src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/cpu_kquant.cpp src/experts/moe_cpu_pool.cpp
     src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu src/models/qwen/qwen4exp/qwen4exp_volta.cu src/models/qwen/qwen4exp/qwen4exp_tree.cu src/models/qwen/qwen4exp/qwen4exp_gemv_chunk.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r16a.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r16b.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu
-    src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu src/models/qwen/qwen4exp/qwen4exp_qsa.cu src/models/qwen/qwen4exp/qwen4exp_rope.cu src/models/qwen/qwen35/attention.cu src/core/attn_volta.cu src/core/attn_volta_prefill.cu src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu src/models/qwen/qwen35/readout_lse.cu
+    src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu src/models/qwen/qwen4exp/qwen4exp_qsa.cu src/models/qwen/qwen4exp/qwen4exp_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu src/models/qwen/qwen35/attention.cu src/core/attn_volta.cu src/core/attn_volta_prefill.cu src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu src/models/qwen/qwen35/readout_lse.cu
     src/spec/dflash.cu src/spec/dflash2_drafter.cpp src/spec/dspine.cu src/spec/suffix_copy.cpp src/vision/vision.cpp src/vision/vision.cu
     src/core/fp8_gemm.cu src/core/int8_gemm.cu src/experts/mmq_experts.cu src/experts/mmq_experts_iq3.cu src/experts/mmq_experts_iq2.cu
     src/experts/mmq_experts_iq4.cu src/experts/mmq_experts_k4.cu src/experts/mmq_experts_iq1_q8.cu src/experts/mmq_runtime.cpp src/models/inkling2/loop/inkling2_attention.cu src/models/inkling2/loop/inkling2_prompt_attn.cu
@@ -621,7 +621,7 @@ if(TQLLM_CUDA)
   add_test(NAME volta_gemv COMMAND test-volta-gemv)
   add_executable(test-volta-expert tests/volta_expert.cu)  # Volta grouped expert kernels + dense IQ matvec vs a CPU reference
   target_include_directories(test-volta-expert PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/experts)
-  target_link_libraries(test-volta-expert PRIVATE tqllm CUDA::cudart)
+  target_link_libraries(test-volta-expert PRIVATE tqllm CUDA::cudart CUDA::cublas)
   add_test(NAME volta_expert COMMAND test-volta-expert)
   set_tests_properties(volta_gemv PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(test-head-sampler tests/head_sampler.cu)  # exact sampling through the screened two-stage head == every-logit reference
@@ -689,6 +689,10 @@ if(TQLLM_CUDA)
   target_include_directories(test-qwen4exp-tree PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/kv ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-qwen4exp-tree PRIVATE tqllm CUDA::cudart)
   add_test(NAME qwen4exp_tree COMMAND test-qwen4exp-tree)
+  add_executable(test-nvfp4-mma-experts tests/nvfp4_mma_experts.cu)
+  target_include_directories(test-nvfp4-mma-experts PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test-nvfp4-mma-experts PRIVATE tqllm CUDA::cudart)
+  add_test(NAME nvfp4_mma_experts COMMAND test-nvfp4-mma-experts)
   add_executable(test-qsa-gather tests/qsa_gather.cu)
   set_target_properties(test-qsa-gather PROPERTIES CUDA_STANDARD 20)
   target_include_directories(test-qsa-gather PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -875,6 +879,11 @@ if(TQLLM_CUDA)
   target_link_libraries(test-int8-expert-gemm PRIVATE tqllm CUDA::cudart)
   add_test(NAME int8_expert_gemm COMMAND test-int8-expert-gemm)
   set_tests_properties(int8_expert_gemm PROPERTIES SKIP_RETURN_CODE 77)  # sm_80+ only (tqllm::skip_test_without_mma)
+  add_executable(test-i8h-q8-expert-gemm tests/i8h_q8_expert_gemm.cu)
+  target_include_directories(test-i8h-q8-expert-gemm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight)
+  target_link_libraries(test-i8h-q8-expert-gemm PRIVATE tqllm CUDA::cudart)
+  add_test(NAME i8h_q8_expert_gemm COMMAND test-i8h-q8-expert-gemm)
+  set_tests_properties(i8h_q8_expert_gemm PROPERTIES SKIP_RETURN_CODE 77)  # sm_80+ only (tqllm::skip_test_without_mma)
   add_executable(test-tune-oom tests/tune_oom.cu tests/device_cap.cpp)
   target_include_directories(test-tune-oom PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-tune-oom PRIVATE tqllm CUDA::cudart)

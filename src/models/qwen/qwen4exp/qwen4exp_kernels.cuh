@@ -11,6 +11,15 @@
 #include <vector>
 
 namespace tqllm_cuda {
+#ifdef __CUDACC__
+__device__ __forceinline__ float gdn_ld(const float * p, int64_t i, bool f16) {
+    return f16 ? __half2float(__ldg(reinterpret_cast<const __half *>(p) + i)) : __ldg(p + i);
+}
+__device__ __forceinline__ void gdn_st(float * p, int64_t i, float v, bool f16) {
+    if (f16) reinterpret_cast<__half *>(p)[i] = __float2half_rn(v);
+    else p[i] = v;
+}
+#endif
 // F32 residual and norm tensors use [tokens][streams][hidden], matching reference HC math.
 void hc_init(const float * embedding, float * residual, int hidden, int streams, int tokens, cudaStream_t);
 void fn_gather_q5k_rows_f32(const uint8_t * table, const int * ids, float * out, int hidden, int n, int vocab, cudaStream_t);
@@ -40,20 +49,25 @@ void hc_norm_rs_bf16(const float * residual, const float * gamma, float * rs, __
 // the same with an FP16 image (mixer weights in a quantised format read FP16 activations)
 // normalized_bf16 (optional): also the BF16 image, for a BF16 projection beside the quantised one (8-bit mixers: BF16 inject)
 void hc_norm_rs_h(const float * residual, const float * gamma, float * rs, __half * normalized_h, int h, int c, int n, float eps,
-                  cudaStream_t stream, __nv_bfloat16 * normalized_bf16 = nullptr);
+                  cudaStream_t stream, __nv_bfloat16 * normalized_bf16 = nullptr,
+                  uint8_t * mxfp8_out = nullptr, uint8_t * mxfp8_scales = nullptr);
 void hc_combine_norm_rs_h(const float * residual, const float * block_out, const float * inject_logits, float * out, const float * gamma,
                           float * rs, __half * normalized_h, int h, int c, int n, float eps, cudaStream_t stream,
-                          __nv_bfloat16 * normalized_bf16 = nullptr);
+                          __nv_bfloat16 * normalized_bf16 = nullptr,
+                          uint8_t * mxfp8_out = nullptr, uint8_t * mxfp8_scales = nullptr);
 // BF16 wide rows (the layer-major prefill's residual storage): read as fp32, the combined rows written rounded to BF16, their
 // sum of squares and image taken from the rounded values; the fp32-input form writes BF16 rows from fp32 ones (after a PLE)
 void hc_norm_rs_h(const __nv_bfloat16 * residual, const float * gamma, float * rs, __half * normalized_h, int h, int c, int n, float eps,
-                  cudaStream_t stream, __nv_bfloat16 * normalized_bf16 = nullptr);
+                  cudaStream_t stream, __nv_bfloat16 * normalized_bf16 = nullptr,
+                  uint8_t * mxfp8_out = nullptr, uint8_t * mxfp8_scales = nullptr);
 void hc_combine_norm_rs_h(const float * residual, const float * block_out, const float * inject_logits, __nv_bfloat16 * out, const float * gamma,
                           float * rs, __half * normalized_h, int h, int c, int n, float eps, cudaStream_t stream,
-                          __nv_bfloat16 * normalized_bf16 = nullptr);
+                          __nv_bfloat16 * normalized_bf16 = nullptr,
+                          uint8_t * mxfp8_out = nullptr, uint8_t * mxfp8_scales = nullptr);
 void hc_combine_norm_rs_h(const __nv_bfloat16 * residual, const float * block_out, const float * inject_logits, __nv_bfloat16 * out, const float * gamma,
                           float * rs, __half * normalized_h, int h, int c, int n, float eps, cudaStream_t stream,
-                          __nv_bfloat16 * normalized_bf16 = nullptr);
+                          __nv_bfloat16 * normalized_bf16 = nullptr,
+                          uint8_t * mxfp8_out = nullptr, uint8_t * mxfp8_scales = nullptr);
 void wide_unpack(const __nv_bfloat16 * rows, float * out, int64_t count, cudaStream_t);
 void wide_pack(const float * rows, __nv_bfloat16 * out, int64_t count, cudaStream_t);
 void hc_mix_rs(const float * residual, const float * rs, const float * gamma, const float * gate_logits, float * mixed,
@@ -62,6 +76,8 @@ void hc_mix_rs_h(const float * residual, const float * rs, const float * gamma, 
                  int hidden, int streams, int tokens, cudaStream_t, __half * mixed_h = nullptr, __nv_bfloat16 * mixed_bf16 = nullptr);  // FP16 gate logits; mixed_h: + FP16 image
 void hc_mix_rs_h(const __nv_bfloat16 * residual, const float * rs, const float * gamma, const __half * gate_logits, float * mixed,
                  int hidden, int streams, int tokens, cudaStream_t, __half * mixed_h = nullptr, __nv_bfloat16 * mixed_bf16 = nullptr);
+void hc_up_mix_rs_h(const __half * up_w, const __half * lowh, const __nv_bfloat16 * residual, const float * rs, const float * gamma,
+                    int h, int c, int lr, int n, __half * outh, __nv_bfloat16 * outb, cudaStream_t);
 void hc_mix(const float * normalized, const float * gate_logits, float * mixed,
              int hidden, int streams, int tokens, cudaStream_t);
 // Decode blocks (1-8 rows) on BF16 mixer weights, bit-identical to the launches they replace (tests/glue_fuse.cu):
@@ -93,15 +109,33 @@ size_t fn_gdn_workspace_bytes();
 void fn_gdn_release_workspaces();
 void fn_gdn(const float * qkv, const float * alpha, const float * beta, const float * neg_a,
             const float * dt_bias, const float * state, float * next_state, float * out,
-            int kheads, int vheads, int dim, int tokens, float epsilon, cudaStream_t);
+            int kheads, int vheads, int dim, int tokens, float epsilon, cudaStream_t, bool state_f16 = false);
+void fn_gdn_fused(const float * qkv, const float * history, const float * conv_w, float * next_history, float * conv_out,
+                  const float * alpha, const float * beta, const float * neg_a, const float * bias,
+                  const float * state, float * next_state, float * out,
+                  int kh, int vh, int dim, int n, float eps, cudaStream_t, bool state_f16 = false);
+struct GdnFusedSeqs {
+    static constexpr int kMax = 128;
+    int count = 0, off[kMax] = {}, n[kMax] = {};
+    const float * history[kMax] = {};
+    float * next_history[kMax] = {};
+    float * conv_out[kMax] = {};
+    const float * state[kMax] = {};
+    float * next_state[kMax] = {};
+    bool f16 = false;
+};
+void fn_gdn_fused_multi(const float * qkv, const float * conv_w, const float * alpha, const float * beta, const float * neg_a,
+                        const float * bias, const GdnFusedSeqs & seqs, float * out,
+                        int kh, int vh, int dim, float eps, cudaStream_t);
 // Decode blocks of several sequences in one launch: rows [off, off + n) of qkv / alpha / beta / out belong to sequence q
 // (contiguous, in order), which reads state[q] and writes next[q]. Per sequence the same per-token math as fn_gdn
 // (bit-identical) for blocks under the chunked-kernel threshold.
 struct GdnSeqs {
-    static constexpr int kMax = 32;
+    static constexpr int kMax = 128;
     int count = 0, off[kMax] = {}, n[kMax] = {};
     const float * state[kMax] = {};
     float * next[kMax] = {};
+    bool f16 = false;
 };
 void fn_gdn_multi(const float * qkv, const float * alpha, const float * beta, const float * neg_a, const float * dt_bias,
                   const GdnSeqs & seqs, float * out, int kheads, int vheads, int dim, float epsilon, cudaStream_t);
@@ -116,12 +150,15 @@ void fn_gdn_prep_gates(const float * qkv, const float * alpha, const float * bet
                        float * gates, int kh, int vh, int dim, int tokens, float eps, cudaStream_t);
 void h_to_f32(const __half * x, float * y, int64_t n, cudaStream_t);
 // the FP16 image of fn_gated_rms / fn_attention_gate's output (the input of a quantised projection; same values)
-void fn_gated_rms_h(const float * x, const float * gate, const float * weight, __half * out, int heads, int dim, int tokens, float eps, cudaStream_t);
-void fn_gated_rms_h(const float * x, const __half * gate, const float * weight, __half * out, int heads, int dim, int tokens, float eps, cudaStream_t);
+void fn_gated_rms_h(const float * x, const float * gate, const float * weight, __half * out, int heads, int dim, int tokens, float eps, cudaStream_t,
+                    uint8_t * x8 = nullptr, uint8_t * mx_sx = nullptr);
+void fn_gated_rms_h(const float * x, const __half * gate, const float * weight, __half * out, int heads, int dim, int tokens, float eps, cudaStream_t,
+                    uint8_t * x8 = nullptr, uint8_t * mx_sx = nullptr);
 // ple_conv on FP16 input rows (the GDN qkv projection's FP16 output in prefill); history and output stay fp32
 void ple_conv(const __half * x, const float * history, const float * kernel, float * out, float * next_history,
               int channels, int tokens, int taps, int dilation, cudaStream_t);
-void fn_attention_gate_h(const float * in, const float * qg, __half * out, int heads, int dim, int tokens, cudaStream_t);
+void fn_attention_gate_h(const float * in, const float * qg, __half * out, int heads, int dim, int tokens, cudaStream_t,
+                         uint8_t * x8 = nullptr, uint8_t * mx_sx = nullptr);
 // out_h (decode blocks, < 64 rows): also the FP16 image of out (what a conversion of it gives)
 void fn_gated_rms(const float * x, const float * gate, const float * weight, float * out,
                   int heads, int dim, int tokens, float epsilon, cudaStream_t, __half * out_h = nullptr);
@@ -168,7 +205,7 @@ void ple_conv_tree(const __half * x, const float * history, const float * kernel
                    int channels, int tokens, int taps, int dilation, cudaStream_t);
 void fn_gdn_tree(const float * qkv, const float * alpha, const float * beta, const float * neg_a, const float * bias,
                  const float * state, float * out, const int * d_par, float * qk_ws, float * gates_ws,
-                 int kheads, int vheads, int dim, int tokens, float epsilon, cudaStream_t);
+                 int kheads, int vheads, int dim, int tokens, float epsilon, cudaStream_t, bool state_f16 = false);
 bool fn_attention_prep_tree(const float * qg, const float * k, const float * v, const float * q_weight, const float * k_weight,
                             float * q, __nv_bfloat16 * k_cache_base, __nv_bfloat16 * v_cache_base, int heads, int kvheads, int dim,
                             int tokens, const int * d_pos, const int * d_dep, int max_pos, int rotary, float theta, float epsilon,
@@ -182,7 +219,7 @@ size_t fn_dense_attention_workspace(int heads, int dim, int tokens, int position
 // Decode blocks of several sequences in one launch: rows [off, off + n) of the batch are sequence q's tokens at positions
 // pos, pos + 1, ..., its K/V cache k / v. Per sequence the same bits as fn_norm_rope / fn_dense_attention.
 struct AttnSeqs {
-    static constexpr int kMax = 32;
+    static constexpr int kMax = 128;
     int count = 0, off[kMax] = {}, n[kMax] = {}, pos[kMax] = {};
     const __nv_bfloat16 * k[kMax] = {}, * v[kMax] = {};
 };
@@ -255,9 +292,10 @@ void fn_moe_hc_combine_to(const __nv_bfloat16 * routed, const float * weights, c
 // Keys and query are already normalized and rotated: [blocks][dim], [heads][dim].
 // Rectify each head's dot product before summing its contribution to a block.
 void qsa_score_bits(const float * pooled_keys, const float * query, uint32_t * scores, int blocks, int tokens, int first_position,
-                    int ratio, cudaStream_t stream, int tc = -1);
+                    int ratio, cudaStream_t stream, int tc = -1, void * ws = nullptr, size_t ws_bytes = 0);
+// part: the split path's workspace (tokens x 8 x 1024 x 8 B); path -1 picks as decode does, 0 one block per row, 1 split
 void qsa_topk_bits(const uint32_t * scores, uint64_t * out, int blocks, int tokens, int first_position, int ratio, int need_cap,
-                   cudaStream_t stream);
+                   cudaStream_t stream, uint64_t * part = nullptr, int path = -1);
 void qsa_score_blocks(const float * pooled_keys, const float * query, float * scores,
                       int blocks, int heads, int dim, cudaStream_t);
 // pooled_ring: block b of `pooled` at b % pooled_ring (0: linear)
@@ -272,7 +310,7 @@ void qsa_norm_rope_blocks(const float * pooled, const float * weight, float * no
 // A pinned host mirror of every appended key serves a truncate further back than the ring (same values, any rollback).
 // per cache: blocks [first, first + blocks) to pool (raw ring -> pooled) or to norm / RoPE (pooled -> normalized)
 struct QsaBlockJobs {
-    static constexpr int kMax = 32;
+    static constexpr int kMax = 128;
     int count = 0, first[kMax] = {}, blocks[kMax] = {}, ring[kMax] = {}, pring[kMax] = {};  // pring: the pooled ring (0: linear)
     const float * in[kMax] = {};
     float * out[kMax] = {};
@@ -375,6 +413,7 @@ public:
     float * query = nullptr;
     uint64_t * keys = nullptr;
     uint64_t * sorted = nullptr;
+    uint64_t * topk_part = nullptr;
     int * offsets = nullptr;
     void * temp = nullptr;
     size_t temp_bytes = 0;
@@ -426,9 +465,10 @@ public:
     int size() const { return keys_.size(); }
 
 private:
+    void ensure_select();
     QsaRawKeyCache keys_;
-    QsaSelector selector_;
-    int ratio_, heads_, dim_, rotary_;
+    std::unique_ptr<QsaSelector> selector_;
+    int max_cells_, ratio_, top_k_, heads_, dim_, rotary_;
     float theta_, epsilon_;
     float * query_ = nullptr;
     float * scores_ = nullptr;

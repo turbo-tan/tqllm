@@ -1,4 +1,4 @@
-// Q6_K matvec and the int8 + FP16-scale (i8h) LM head kernels. Included by quant.cu inside its anonymous namespace (kernels only; no includes here).
+// Q6_K matvec and the int8 + FP16-scale (i8h) LM head kernels. Included by quant_i8h.cu inside its anonymous namespace (kernels only; no includes here).
 // Q6_K: one warp per row; lane l handles, in each 128-half of a 256 block, elements l, l+32, l+64, l+96.
 template <int N>
 __global__ void __launch_bounds__(256) q6k_matvec_k(const uint8_t * w, const float * x, float * y, int rows, int k) {
@@ -227,4 +227,43 @@ __global__ void __launch_bounds__(256) i8h_matvec_k(const int8_t * w8, const __h
             }
         }
     }
+}
+
+template <int N>
+void q6k_launch(const void * w, const float * x, float * y, int rows, int k, cudaStream_t s) {
+    q6k_matvec_w_k<N><<<(rows + 7) / 8, 256, 0, s>>>(static_cast<const uint8_t *>(w), x, y, rows, k);
+}
+
+__global__ void i8h_quantize_k(const float * x, int8_t * w8, __half * sc, int64_t ngroups) {
+    const int64_t gi = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (gi >= ngroups) return;
+    const float * xg = x + gi * 16;
+    float m = 0.f;
+    for (int i = 0; i < 16; ++i) m = fmaxf(m, fabsf(xg[i]));
+    const __half hs = __float2half_rn(m / 127.f);
+    const float s = __half2float(hs);
+    for (int i = 0; i < 16; ++i) w8[gi * 16 + i] = int8_t(s > 0.f ? max(-127, min(127, __float2int_rn(xg[i] / s))) : 0);
+    sc[gi] = hs;
+}
+
+// i8h -> u4h (draft-only copies): per 32 weights, asymmetric min / max 4-bit, codes in the u4h nibble order.
+__global__ void u4h_from_i8h_k(const int8_t * w8, const __half * sc, uint8_t * w4, __half2 * sm, int64_t nblk) {
+    const int64_t b = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (b >= nblk) return;
+    float v[32], lo = 1e30f, hi = -1e30f;
+    for (int i = 0; i < 32; ++i) {
+        v[i] = float(w8[b * 32 + i]) * __half2float(sc[b * 2 + i / 16]);
+        lo = fminf(lo, v[i]);
+        hi = fmaxf(hi, v[i]);
+    }
+    const __half hs = __float2half_rn((hi - lo) / 15.f), hm = __float2half_rn(lo);
+    const float s = __half2float(hs), m = __half2float(hm);
+    uint8_t out[16] = {};
+    for (int e = 0; e < 32; ++e) {
+        const int q = s > 0.f ? max(0, min(15, __float2int_rn((v[e] - m) / s))) : 0;
+        const int grp = e / 16, ei = e % 16, u = ei / 4, j = ei % 4;
+        out[grp * 8 + (u / 2) * 4 + j] |= uint8_t(q << ((u % 2) * 4));
+    }
+    for (int i = 0; i < 16; ++i) w4[b * 16 + i] = out[i];
+    sm[b] = __halves2half2(hs, hm);
 }

@@ -29,9 +29,101 @@ __device__ __forceinline__ float load_kv_elem(const void * base, int64_t row_idx
         return float(q - 8) * __half2float(r.d[d >> 5]);
     }
 }
+// 8 consecutive elements of a quantized K / V row (d0 % 8 == 0, inside one 32-element scale group) as BF16 into dst
+// (16-byte aligned): the values load_kv_elem gives, one 8 / 4 byte load instead of eight byte loads
+template <tqllm_cuda::QsaKvKind KIND>
+__device__ __forceinline__ void stage_kv8(const void * base, int64_t row_idx, int kv_heads, int kv_head, int d0, __nv_bfloat16 * dst) {
+    const int64_t hr = row_idx * kv_heads + kv_head;
+    __align__(16) __nv_bfloat16 out[8];
+    if constexpr (KIND == tqllm_cuda::QsaKvKind::Q8) {
+        const auto & r = reinterpret_cast<const tqllm_cuda::Q8KV256 *>(base)[hr];
+        const uint2 w = *reinterpret_cast<const uint2 *>(r.q + d0);
+        const float sc = __half2float(r.d[d0 >> 5]);
+        const int8_t * q = reinterpret_cast<const int8_t *>(&w);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) out[j] = __float2bfloat16_rn(float(q[j]) * sc);
+    } else {
+        const auto & r = reinterpret_cast<const tqllm_cuda::Q4KV256 *>(base)[hr];
+        const uint32_t w = *reinterpret_cast<const uint32_t *>(r.q + (d0 >> 1));
+        const float sc = __half2float(r.d[d0 >> 5]);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t b = (w >> (8 * (j >> 1))) & 0xffu;
+            const int q = (j & 1) ? int(b >> 4) : int(b & 0x0f);
+            out[j] = __float2bfloat16_rn(float(q - 8) * sc);
+        }
+    }
+    *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(out);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+template <tqllm_cuda::QsaKvKind K, typename OutT, bool ZeroInvalid>
+__device__ __forceinline__ void unpack_kv_block_to_smem(
+    const void * src_base, OutT * dst_smem, int dst_stride, int rows_cnt, int kv_heads, int kv_head,
+    const int * cell, int cell_base, int tid, int nthreads, int dim) {
+    auto to_out = [](float v) -> OutT {
+        if constexpr (std::is_same_v<OutT, __half>) return __float2half(v);
+        else return __float2bfloat16_rn(v);
+    };
+    if constexpr (K == tqllm_cuda::QsaKvKind::Q8) {
+        const auto * src = reinterpret_cast<const tqllm_cuda::Q8KV256 *>(src_base);
+        const int h16 = dim >> 4;
+        for (int i = tid; i < rows_cnt * h16; i += nthreads) {
+            const int r = i / h16, h = i % h16, pos = cell[cell_base + r];
+            if (!ZeroInvalid && pos < 0) continue;
+            uint4 out[2] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
+            if (pos >= 0) {
+                const auto & rec = src[int64_t(pos) * kv_heads + kv_head];
+                const float d = __half2float(__ldg(&rec.d[h >> 1]));
+                const uint4 qv = __ldg(reinterpret_cast<const uint4 *>(rec.q + h * 16));
+                const int8_t * qp = reinterpret_cast<const int8_t *>(&qv);
+                OutT * ob = reinterpret_cast<OutT *>(out);
+#pragma unroll
+                for (int j = 0; j < 16; ++j) ob[j] = to_out(float(qp[j]) * d);
+            }
+            uint4 * dst = reinterpret_cast<uint4 *>(dst_smem + r * dst_stride + h * 16);
+            dst[0] = out[0]; dst[1] = out[1];
+        }
+    } else if constexpr (K == tqllm_cuda::QsaKvKind::Q4) {
+        const auto * src = reinterpret_cast<const tqllm_cuda::Q4KV256 *>(src_base);
+        const int nb = dim >> 5;
+        for (int i = tid; i < rows_cnt * nb; i += nthreads) {
+            const int r = i / nb, b = i % nb, pos = cell[cell_base + r];
+            if (!ZeroInvalid && pos < 0) continue;
+            uint4 out[4] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0),
+                            make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
+            if (pos >= 0) {
+                const auto & rec = src[int64_t(pos) * kv_heads + kv_head];
+                const float d = __half2float(__ldg(&rec.d[b]));
+                const uint4 qv = __ldg(reinterpret_cast<const uint4 *>(rec.q + b * 16));
+                const uint8_t * qp = reinterpret_cast<const uint8_t *>(&qv);
+                OutT * ob = reinterpret_cast<OutT *>(out);
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t byte = qp[j];
+                    ob[2 * j] = to_out(float(int(byte & 0x0f) - 8) * d);
+                    ob[2 * j + 1] = to_out(float(int(byte >> 4) - 8) * d);
+                }
+            }
+            uint4 * dst = reinterpret_cast<uint4 *>(dst_smem + r * dst_stride + b * 32);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) dst[q] = out[q];
+        }
+    } else {
+        for (int i = tid; i < rows_cnt * dim; i += nthreads) {
+            const int r = i / dim, d = i % dim, pos = cell[cell_base + r];
+            if (ZeroInvalid || pos >= 0) dst_smem[r * dst_stride + d] = to_out(pos >= 0 ? load_kv_elem<K>(src_base, pos, kv_heads, kv_head, d, dim) : 0.f);
+        }
+    }
+}
+#endif
 }  // namespace
 
 namespace tqllm_cuda {
+void qsa_grp_attr_g8();
+bool qsa_launch_grp_g8(int q_grp, const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
+                       const int32_t * positions, const uint8_t * valid, float * output, int width,
+                       int first_cells, int kv_heads, int tokens, cudaStream_t stream);
 namespace {
 void ck(cudaError_t e, int line = __builtin_LINE()) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(cudaGetErrorString(e)) + " (kv_qsa.cu:" + std::to_string(line) + ")");
@@ -177,6 +269,101 @@ __global__ void attention_split(const float * query, const __nv_bfloat16 * keys,
 // same 128-thread max and exp-sum trees and the same value chain per output element (rows in order; past-the-cache rows add
 // fmaf(w, 0, v) in the 8-row part and are skipped in the tail): bit-identical (test-qsa-split-grouped).
 constexpr int kGrpRows = 64;  // K / V rows per staged chunk
+// Specialized 8-head-per-KV-group kernel (DIM=256): 1 warp per head -> 256 threads = 8 warps.
+// Reads each K/V row once per KV head (half the global loads vs HG=4 when group=8) with contiguous uint4 SMEM loads.
+template<int DIM>
+__global__ void __launch_bounds__(256) attention_split_grouped_8h_k(const float * query, const __nv_bfloat16 * keys,
+        const __nv_bfloat16 * values, const int32_t * positions, const uint8_t * valid, float * part, int width, int first_cells,
+        int heads, int kv_heads, int splits) {
+    static_assert(DIM == 256, "attention_split_grouped_8h_k requires DIM=256");
+    constexpr int HG = 8, kRows8 = 32, V16 = DIM * 2 / 16;
+    const int group = heads / kv_heads, hgs = group / HG;
+    const int kv_head = blockIdx.x / hgs, t = blockIdx.y, sp = blockIdx.z, tid = threadIdx.x;
+    const int hl = tid >> 5, lane = tid & 31;
+    const int head = kv_head * group + (blockIdx.x % hgs) * HG + hl, cells = first_cells + t;
+    const int per = (width + splits - 1) / splits, r0 = sp * per, r1 = min(width, r0 + per), nr = max(0, r1 - r0);
+    positions += int64_t(t) * width; valid += int64_t(t) * width;
+    extern __shared__ __align__(16) unsigned char grp_smem[];
+    __nv_bfloat16 * rows = reinterpret_cast<__nv_bfloat16 *>(grp_smem);
+    float * scores = reinterpret_cast<float *>(rows + kRows8 * DIM);
+    int * cell = reinterpret_cast<int *>(scores + HG * per);
+    unsigned char * ok = reinterpret_cast<unsigned char *>(cell + per);
+    float * sc = scores + hl * per;
+    for (int i = tid; i < nr; i += 256) {
+        const int row = r0 + i, pos = positions[row]; const bool v = valid[row];
+        cell[i] = v && pos >= 0 && pos < cells ? pos : -1; ok[i] = v;
+    }
+    const float4 * q4 = reinterpret_cast<const float4 *>(query + (int64_t(t) * heads + head) * DIM);
+    const float4 qa = q4[lane * 2], qb = q4[lane * 2 + 1];
+    const float qr[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+    __syncthreads();
+    auto stage = [&](const __nv_bfloat16 * src, int c0, int cn) {
+        for (int i = tid; i < cn * V16; i += 256) {
+            const int r = i / V16, v = i % V16, cr = cell[c0 + r];
+            if (cr >= 0) reinterpret_cast<uint4 *>(rows + r * DIM)[v] = reinterpret_cast<const uint4 *>(src + (int64_t(cr) * kv_heads + kv_head) * DIM)[v];
+        }
+    };
+    const float inv_sqrt_d = rsqrtf(float(DIM));
+    for (int c0 = 0; c0 < nr; c0 += kRows8) {
+        const int cn = min(kRows8, nr - c0);
+        stage(keys, c0, cn);
+        __syncthreads();
+        for (int r = 0; r < cn; ++r) {
+            const int i = c0 + r;
+            float dot = 0.f;
+            if (cell[i] >= 0) {
+                const uint4 kv = reinterpret_cast<const uint4 *>(rows + r * DIM)[lane];
+                const __nv_bfloat162 * kb = reinterpret_cast<const __nv_bfloat162 *>(&kv);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float2 kf = __bfloat1622float2(kb[k]);
+                    dot = fmaf(qr[2 * k], kf.x, dot);
+                    dot = fmaf(qr[2 * k + 1], kf.y, dot);
+                }
+            }
+            for (int delta = 16; delta; delta >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, delta);
+            if (lane == 0) sc[i] = ok[i] ? dot * inv_sqrt_d : -INFINITY;
+        }
+        __syncthreads();
+    }
+    float maximum = -INFINITY;
+    for (int i = lane; i < nr; i += 32) maximum = fmaxf(maximum, sc[i]);
+    for (int delta = 16; delta; delta >>= 1) maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, delta));
+    const bool finite = isfinite(maximum);
+    float sum = 0.f;
+    if (finite)
+        for (int i = lane; i < nr; i += 32) { const float w = ok[i] ? expf(sc[i] - maximum) : 0.f; sc[i] = w; sum += w; }
+    for (int delta = 16; delta; delta >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, delta);
+    float * out = part + ((int64_t(t) * heads + head) * splits + sp) * (DIM + 2);
+    if (lane == 0) { out[DIM] = maximum; out[DIM + 1] = sum; }
+    float acc[8] = {};
+    for (int c0 = 0; c0 < nr; c0 += kRows8) {
+        const int cn = min(kRows8, nr - c0);
+        __syncthreads();
+        stage(values, c0, cn);
+        __syncthreads();
+        if (finite)
+            for (int r = 0; r < cn; ++r) {
+                const int i = c0 + r;
+                if (cell[i] >= 0) {
+                    const float w = sc[i];
+                    const uint4 vv = reinterpret_cast<const uint4 *>(rows + r * DIM)[lane];
+                    const __nv_bfloat162 * vb = reinterpret_cast<const __nv_bfloat162 *>(&vv);
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const float2 vf = __bfloat1622float2(vb[k]);
+                        acc[2 * k] = fmaf(w, vf.x, acc[2 * k]);
+                        acc[2 * k + 1] = fmaf(w, vf.y, acc[2 * k + 1]);
+                    }
+                }
+            }
+    }
+    float2 * o2 = reinterpret_cast<float2 *>(out);
+    o2[lane * 4]     = make_float2(acc[0], acc[1]);
+    o2[lane * 4 + 1] = make_float2(acc[2], acc[3]);
+    o2[lane * 4 + 2] = make_float2(acc[4], acc[5]);
+    o2[lane * 4 + 3] = make_float2(acc[6], acc[7]);
+}
 template<int HG, int DIM, tqllm_cuda::QsaKvKind KKind = tqllm_cuda::QsaKvKind::Bf16, tqllm_cuda::QsaKvKind VKind = tqllm_cuda::QsaKvKind::Bf16>
 __global__ void __launch_bounds__(128 * HG) attention_split_grouped_k(const float * query, const void * keys,
         const void * values, const int32_t * positions, const uint8_t * valid, float * part, int width, int first_cells,
@@ -204,34 +391,27 @@ __global__ void __launch_bounds__(128 * HG) attention_split_grouped_k(const floa
 #pragma unroll
     for (int i = 0; i < ND; ++i) qreg[i] = q[lane + 32 * i];
     __syncthreads();
-    auto stage_k = [&](int c0, int cn) {
-        if constexpr (KKind == tqllm_cuda::QsaKvKind::Bf16) {
-            const __nv_bfloat16 * src = reinterpret_cast<const __nv_bfloat16 *>(keys);
+    auto stage_side = [&](const void * src_base, auto kind_tag, int c0, int cn) {
+        constexpr tqllm_cuda::QsaKvKind K = decltype(kind_tag)::value;
+        if constexpr (K == tqllm_cuda::QsaKvKind::Bf16) {
+            const __nv_bfloat16 * src = reinterpret_cast<const __nv_bfloat16 *>(src_base);
             for (int i = tid; i < cn * V16; i += 128 * HG) {
                 const int r = i / V16, v = i % V16, cr = cell[c0 + r];
                 if (cr >= 0) reinterpret_cast<uint4 *>(rows + r * DIM)[v] = reinterpret_cast<const uint4 *>(src + (int64_t(cr) * kv_heads + kv_head) * DIM)[v];
             }
         } else {
-            for (int i = tid; i < cn * DIM; i += 128 * HG) {
-                const int r = i / DIM, d = i % DIM, cr = cell[c0 + r];
-                if (cr >= 0) rows[r * DIM + d] = __float2bfloat16_rn(load_kv_elem<KKind>(keys, cr, kv_heads, kv_head, d, DIM));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+            unpack_kv_block_to_smem<K, __nv_bfloat16, false>(src_base, rows, DIM, cn, kv_heads, kv_head, cell, c0, tid, 128 * HG, DIM);
+#else
+            for (int i = tid; i < cn * (DIM / 8); i += 128 * HG) {
+                const int r = i / (DIM / 8), d0 = (i % (DIM / 8)) * 8, cr = cell[c0 + r];
+                if (cr >= 0) stage_kv8<K>(src_base, cr, kv_heads, kv_head, d0, rows + r * DIM + d0);
             }
+#endif
         }
     };
-    auto stage_v = [&](int c0, int cn) {
-        if constexpr (VKind == tqllm_cuda::QsaKvKind::Bf16) {
-            const __nv_bfloat16 * src = reinterpret_cast<const __nv_bfloat16 *>(values);
-            for (int i = tid; i < cn * V16; i += 128 * HG) {
-                const int r = i / V16, v = i % V16, cr = cell[c0 + r];
-                if (cr >= 0) reinterpret_cast<uint4 *>(rows + r * DIM)[v] = reinterpret_cast<const uint4 *>(src + (int64_t(cr) * kv_heads + kv_head) * DIM)[v];
-            }
-        } else {
-            for (int i = tid; i < cn * DIM; i += 128 * HG) {
-                const int r = i / DIM, d = i % DIM, cr = cell[c0 + r];
-                if (cr >= 0) rows[r * DIM + d] = __float2bfloat16_rn(load_kv_elem<VKind>(values, cr, kv_heads, kv_head, d, DIM));
-            }
-        }
-    };
+    auto stage_k = [&](int c0, int cn) { stage_side(keys, std::integral_constant<tqllm_cuda::QsaKvKind, KKind>{}, c0, cn); };
+    auto stage_v = [&](int c0, int cn) { stage_side(values, std::integral_constant<tqllm_cuda::QsaKvKind, VKind>{}, c0, cn); };
     for (int c0 = 0; c0 < nr; c0 += kGrpRows) {
         const int cn = min(kGrpRows, nr - c0);
         stage_k(c0, cn);
@@ -563,6 +743,14 @@ void qsa_attention_direct(const float * query, const __nv_bfloat16 * keys, const
     if (splits > 1 && dim <= 256 && int64_t(tokens) * heads * splits * (dim + 2) <= kQsaSplitPart) {
         float * part = qsa_split_scratch(stream);
         const int per = (selected.width + splits - 1) / splits;
+        const size_t smem8 = size_t(32) * 256 * sizeof(__nv_bfloat16) + size_t(8) * per * sizeof(float) + size_t(per) * (sizeof(int) + 1);
+        if (g_qsa_split_grouped && dim == 256 && (heads / kv_heads) % 8 == 0 && smem8 <= (size_t(48) << 10)) {
+            attention_split_grouped_8h_k<256><<<dim3(heads / 8, tokens, splits), 256, smem8, stream>>>(
+                query, keys, values, selected.positions, selected.valid, part, selected.width, first_cells, heads, kv_heads, splits);
+            attention_merge<<<dim3(heads, tokens), 128, 0, stream>>>(part, output, heads, dim, splits);
+            ck(cudaPeekAtLastError());
+            return;
+        }
         constexpr int HG = 4;
         const size_t smem = size_t(kGrpRows) * 256 * sizeof(__nv_bfloat16) + size_t(HG) * (per + 128) * sizeof(float) + size_t(per) * (sizeof(int) + 1);
         if (g_qsa_split_grouped && dim == 256 && (heads / kv_heads) % HG == 0 && smem <= (size_t(64) << 10)) {
@@ -684,18 +872,23 @@ __global__ void __launch_bounds__(NW * 32) qsa_prefill_tc_k(const float * __rest
 #endif
             }
         } else {
-            for (int i = tid; i < TK * D; i += NTW) {
-                const int r = i / D, d = i % D, pos = cell[r];
-                const float kf = pos >= 0 ? load_kv_elem<KKind>(keys, pos, kv_heads, kv_head, d, D) : 0.f;
-                const float vf = pos >= 0 ? load_kv_elem<VKind>(values, pos, kv_heads, kv_head, d, D) : 0.f;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-                Ks[r * KP + d] = __float2half(kf);
-                Vs[r * KP + d] = __float2half(vf);
+            unpack_kv_block_to_smem<KKind, qsa_t, true>(keys, Ks, KP, TK, kv_heads, kv_head, cell, 0, tid, NTW, D);
+            unpack_kv_block_to_smem<VKind, qsa_t, true>(values, Vs, KP, TK, kv_heads, kv_head, cell, 0, tid, NTW, D);
 #else
-                Ks[r * KP + d] = __float2bfloat16_rn(kf);
-                Vs[r * KP + d] = __float2bfloat16_rn(vf);
-#endif
+            // 8 elements per load (stage_kv8: the values load_kv_elem gives; zero for unread rows): the per-byte gathers made
+            // this kernel 5x slower than the BF16 one (3090, 105K prompt, qsa-q8: 20 ms per 2048-query block)
+            for (int i = tid; i < TK * (D / 8); i += NTW) {
+                const int r = i / (D / 8), c8 = (i % (D / 8)) * 8, pos = cell[r];
+                if (pos >= 0) {
+                    stage_kv8<KKind>(keys, pos, kv_heads, kv_head, c8, Ks + r * KP + c8);
+                    stage_kv8<VKind>(values, pos, kv_heads, kv_head, c8, Vs + r * KP + c8);
+                } else {
+                    *reinterpret_cast<uint4 *>(Ks + r * KP + c8) = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4 *>(Vs + r * KP + c8) = make_uint4(0, 0, 0, 0);
+                }
             }
+#endif
         }
         __syncthreads();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
@@ -837,7 +1030,146 @@ __device__ __forceinline__ void cp16(void * dst, const void * src, bool on) {
 __device__ __forceinline__ void cp_commit() { tqllm_dev::cp_async_commit(); }
 __device__ __forceinline__ void cp_wait1() { tqllm_dev::cp_async_wait<1>(); }
 constexpr size_t smem_pipe_bytes() { return smem_bytes() + 2 * TK * 4; }
+constexpr size_t smem_fast_bytes() { return smem_bytes() + 16 * TK * 4; }
 }  // namespace qsatc
+
+// Fast 8-warp TK=32 tensor-core QSA kernel (<=47KB SMEM -> 2 CTAs/SM): all 8 warps split QK^T along K,
+// ldmatrix.x4 loads Q/K/P/V^T, skips dead heads when G<=8, and orders blocks (token, kv_head) for L2 locality.
+template<int G = 12> __global__ void __launch_bounds__(256) qsa_prefill_tc_fast_k(
+    const float * __restrict__ query, const __nv_bfloat16 * __restrict__ keys,
+    const __nv_bfloat16 * __restrict__ values, const int32_t * __restrict__ positions,
+    const uint8_t * __restrict__ valid, float * __restrict__ output, int width, int first_cells, int kv_heads) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    using namespace qsatc;
+    constexpr int NW = 8, NTW = NW * 32, DW = D / NW, JT = DW / 8;
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    __nv_bfloat16 * Qs = reinterpret_cast<__nv_bfloat16 *>(sm_raw);
+    __nv_bfloat16 * Ks = Qs + 16 * QP, * Vs = Ks + TK * KP, * Ps = Vs + TK * KP;
+    float * Ss = reinterpret_cast<float *>(Ps + 16 * PP), * Ss_hi = Ss + 16 * TK;
+    float * mrow = Ss_hi + 16 * TK, * lrow = mrow + 16, * arow = lrow + 16;
+    int * cell = reinterpret_cast<int *>(arow + 16), * vflag = cell + TK;
+    const int t = blockIdx.x, kv_head = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tq = lane & 3;
+    const int heads = G * kv_heads, cells = first_cells + t;
+    const bool dense = positions == nullptr;
+    if (!dense) { positions += int64_t(t) * width; valid += int64_t(t) * width; }
+    const int lim = dense ? min(width, cells) : width;
+    const float scale = rsqrtf(float(D));
+    for (int i = tid; i < 16 * D; i += NTW) {
+        const int r = i / D, d = i % D;
+        Qs[r * QP + d] = __float2bfloat16(r < G ? query[(int64_t(t) * heads + kv_head * G + r) * D + d] * scale : 0.f);
+    }
+    for (int i = tid; i < 16 * PP; i += NTW) Ps[i] = __float2bfloat16(0.f);
+    if (tid < 16) { mrow[tid] = -INFINITY; lrow[tid] = 0.f; arow[tid] = 0.f; }
+    float acc[JT][4];
+#pragma unroll
+    for (int j = 0; j < JT; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+    for (int base = 0; base < lim; base += TK) {
+        __syncthreads();
+        if (tid < TK) {
+            const int row = base + tid;
+            if (dense) { vflag[tid] = row < lim; cell[tid] = row < lim ? row : -1; }
+            else {
+                const int pos = row < width ? positions[row] : -1;
+                vflag[tid] = row < width && valid[row];
+                cell[tid] = vflag[tid] && pos >= 0 && pos < cells ? pos : -1;
+            }
+        }
+        __syncthreads();
+        for (int i = tid; i < TK * (D / 8); i += NTW) {
+            const int r = i >> 5, c8 = (i & 31) << 3, pos = cell[r];
+            uint4 kk = make_uint4(0, 0, 0, 0), vv = kk;
+            if (pos >= 0) {
+                const int64_t row_off = (int64_t(pos) * kv_heads + kv_head) * D + c8;
+                kk = __ldg(reinterpret_cast<const uint4 *>(keys + row_off));
+                vv = __ldg(reinterpret_cast<const uint4 *>(values + row_off));
+            }
+            *reinterpret_cast<uint4 *>(Ks + r * KP + c8) = kk;
+            *reinterpret_cast<uint4 *>(Vs + r * KP + c8) = vv;
+        }
+        __syncthreads();
+        {
+            float c[4] = {0.f, 0.f, 0.f, 0.f};
+            const int n0 = (warp & 3) * 8;
+            const int k_start = (warp >> 2) * (D / 2);
+            const __nv_bfloat16 * qp_base = Qs + ((lane & 7) + ((lane >> 3) & 1) * 8) * QP + (lane >> 4) * 8;
+            const __nv_bfloat16 * kp_base = Ks + (n0 + (lane & 7)) * KP + ((lane >> 3) & 1) * 8;
+#pragma unroll 4
+            for (int k0 = k_start; k0 < k_start + D / 2; k0 += 16) {
+                uint32_t a[4], b0, b1, t2, t3;
+                tqllm_dev::ldsm_r<4, false>(a[0], a[1], a[2], a[3], qp_base + k0);
+                tqllm_dev::ldsm_r<2, false>(b0, b1, t2, t3, kp_base + k0);
+                mma16816(c, a, b0, b1);
+            }
+            float * Sdst = (warp < 4) ? Ss : Ss_hi;
+            Sdst[g * TK + n0 + tq * 2] = c[0];
+            Sdst[g * TK + n0 + tq * 2 + 1] = c[1];
+            if constexpr (G > 8) {
+                Sdst[(g + 8) * TK + n0 + tq * 2] = c[2];
+                Sdst[(g + 8) * TK + n0 + tq * 2 + 1] = c[3];
+            }
+        }
+        __syncthreads();
+        auto do_soft = [&](int r) {
+            const float sv = !vflag[lane] ? -INFINITY : cell[lane] >= 0 ? (Ss[r * TK + lane] + Ss_hi[r * TK + lane]) : 0.f;
+            float mx = sv;
+            for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            const float m_old = mrow[r], m_new = fmaxf(m_old, mx);
+            const float p = m_new == -INFINITY ? 0.f : __expf(sv - m_new);
+            float sum = p;
+            for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            Ps[r * PP + lane] = __float2bfloat16(p);
+            __syncwarp();
+            if (lane == 0) {
+                const float alpha = m_old == -INFINITY ? 0.f : __expf(m_old - m_new);
+                arow[r] = alpha; lrow[r] = lrow[r] * alpha + sum; mrow[r] = m_new;
+            }
+        };
+        if (warp < G) do_soft(warp);
+        if constexpr (G > 8) { if (warp + 8 < G) do_soft(warp + 8); }
+        __syncthreads();
+        {
+            const float al0 = arow[g], al1 = (G > 8) ? arow[g + 8] : 0.f;
+#pragma unroll
+            for (int j = 0; j < JT; ++j) {
+                acc[j][0] *= al0; acc[j][1] *= al0;
+                if constexpr (G > 8) { acc[j][2] *= al1; acc[j][3] *= al1; }
+            }
+            const __nv_bfloat16 * pp_base = Ps + ((lane & 7) + ((lane >> 3) & 1) * 8) * PP + (lane >> 4) * 8;
+            const __nv_bfloat16 * vp_base = Vs + (((lane >> 3) & 1) * 8 + (lane & 7)) * KP + warp * DW + (lane >> 4) * 8;
+#pragma unroll
+            for (int k0 = 0; k0 < TK; k0 += 16) {
+                uint32_t a[4], b0, b1, b2, b3;
+                tqllm_dev::ldsm_r<4, false>(a[0], a[1], a[2], a[3], pp_base + k0);
+                tqllm_dev::ldsm_r<4, true>(b0, b1, b2, b3, vp_base + k0 * KP);
+                mma16816(acc[0], a, b0, b1);
+                mma16816(acc[1], a, b2, b3);
+                tqllm_dev::ldsm_r<4, true>(b0, b1, b2, b3, vp_base + k0 * KP + 16);
+                mma16816(acc[2], a, b0, b1);
+                mma16816(acc[3], a, b2, b3);
+            }
+        }
+    }
+    __syncthreads();
+    const float il0 = lrow[g] > 0.f ? 1.f / lrow[g] : 0.f;
+    const float il1 = (G > 8 && lrow[g + 8] > 0.f) ? 1.f / lrow[g + 8] : 0.f;
+#pragma unroll
+    for (int j = 0; j < JT; ++j) {
+        const int d = warp * DW + j * 8 + tq * 2;
+        if (g < G) {
+            float * o = output + (int64_t(t) * heads + kv_head * G + g) * D + d;
+            o[0] = acc[j][0] * il0; o[1] = acc[j][1] * il0;
+        }
+        if constexpr (G > 8) {
+            if (g + 8 < G) {
+                float * o = output + (int64_t(t) * heads + kv_head * G + g + 8) * D + d;
+                o[0] = acc[j][2] * il1; o[1] = acc[j][3] * il1;
+            }
+        }
+    }
+#else
+    (void)query; (void)keys; (void)values; (void)positions; (void)valid; (void)output; (void)width; (void)first_cells; (void)kv_heads;
+#endif
+}
 template<int G = 12> __global__ void __launch_bounds__(256) qsa_prefill_tc_pipe_k(const float * __restrict__ query, const __nv_bfloat16 * __restrict__ keys,
                                                             const __nv_bfloat16 * __restrict__ values, const int32_t * __restrict__ positions,
                                                             const uint8_t * __restrict__ valid, float * __restrict__ output,
@@ -969,23 +1301,38 @@ template<int G = 12> __global__ void __launch_bounds__(256) qsa_prefill_tc_pipe_
 }
 // tensor-core prefill attention at 8 warps (test qsa_tc, bit-identical to 4 warps: GB10 1.12-1.28x, RTX 3090 1.24-1.26x);
 // qsa_set_tc(0 / 1 / 2 / 3): the scalar kernel / 4 / 8 warps / 8 warps with overlapped gathers (tests)
-static int g_qsa_tc = 3;  // 3: 8 warps with the gathers overlapped (bit-identical to 2)
+static int g_qsa_tc = 4;  // 4: 8 warps TK=64 ldmatrix (falls back to 2 if SMEM < smem_fast_bytes)
 void qsa_set_tc(int on) { g_qsa_tc = on; }
 static int qsa_tc_mode() { return g_qsa_tc; }
+
 template<int G> static void qsa_tc_attr_g() {
     static bool attr = false;
     if (!attr) { tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<4, G>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<4>");
                  tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<8, G>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<8>");
                  tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<8, G, QsaKvKind::Q8, QsaKvKind::Q8>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<8,q8>");
                  tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<8, G, QsaKvKind::Q8, QsaKvKind::Q4>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<8,q8q4>");
-                 if (!tqllm_dev::attn_volta()) tqllm_dev::set_dyn_smem(qsa_prefill_tc_pipe_k<G>, int(qsatc::smem_pipe_bytes()), "qsa_prefill_tc_pipe_k");
+                 if (!tqllm_dev::attn_volta()) {
+                     tqllm_dev::set_dyn_smem(qsa_prefill_tc_pipe_k<G>, int(qsatc::smem_pipe_bytes()), "qsa_prefill_tc_pipe_k");
+                     if (tqllm_dev::smem_optin() >= qsatc::smem_fast_bytes())
+                         tqllm_dev::set_dyn_smem(qsa_prefill_tc_fast_k<G>, int(qsatc::smem_fast_bytes()), "qsa_prefill_tc_fast_k");
+                     if constexpr (G == 8) qsa_grp_attr_g8();
+                 }
                  attr = true; }
 }
 template<int G> static void launch_qsa_tc(int tc, const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                                           const int32_t * positions, const uint8_t * valid, float * output, int width, int first_cells,
                                           int kv_heads, int tokens, cudaStream_t stream) {
     qsa_tc_attr_g<G>();
-    if (tc == 3 && !tqllm_dev::attn_volta()) qsa_prefill_tc_pipe_k<G><<<dim3(kv_heads, tokens), 256, qsatc::smem_pipe_bytes(), stream>>>(query, keys, values, positions, valid, output, width, first_cells, kv_heads);
+    if constexpr (G == 8) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        const bool capturing = cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone;
+        if (tc == 4 && tokens >= 32 && !capturing && !tqllm_dev::attn_volta()) {
+            if (qsa_launch_grp_g8(4, query, keys, values, positions, valid, output, width, first_cells, kv_heads, tokens, stream)) return;
+        }
+    }
+    if (tc == 4 && !tqllm_dev::attn_volta() && tqllm_dev::smem_optin() >= qsatc::smem_fast_bytes())
+        qsa_prefill_tc_fast_k<G><<<dim3(tokens, kv_heads), 256, qsatc::smem_fast_bytes(), stream>>>(query, keys, values, positions, valid, output, width, first_cells, kv_heads);
+    else if (tc == 3 && !tqllm_dev::attn_volta()) qsa_prefill_tc_pipe_k<G><<<dim3(kv_heads, tokens), 256, qsatc::smem_pipe_bytes(), stream>>>(query, keys, values, positions, valid, output, width, first_cells, kv_heads);
     else if (tc >= 2) qsa_prefill_tc_k<8, G><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, positions, valid, output, width, first_cells, kv_heads);
     else qsa_prefill_tc_k<4, G><<<dim3(kv_heads, tokens), 128, qsatc::smem_bytes(), stream>>>(query, keys, values, positions, valid, output, width, first_cells, kv_heads);
     ck(cudaPeekAtLastError());

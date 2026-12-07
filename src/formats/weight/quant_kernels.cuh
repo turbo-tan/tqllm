@@ -29,7 +29,7 @@ constexpr int kDedupCols = 8, kDedupStride = 2 + 2 * kDedupCols;
 constexpr int kDedupGridGroups = 128;
 // u4h family members with a dedup kernel (k_expert_matvec_dedup / _dedup2)
 inline bool k_expert_dedup_fmt(int fmt) {
-    return fmt == 0 || fmt == 1 || fmt == 2 || (fmt >= 4 && fmt <= 7) || fmt == 10 || fmt == 12 || (fmt >= 13 && fmt <= 16);
+    return fmt == 0 || fmt == 1 || fmt == 2 || (fmt >= 4 && fmt <= 7) || fmt == 10 || fmt == 12 || (fmt >= 13 && fmt <= 18);
 }
 void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const __half * x, __nv_bfloat16 * y,
                            int rows, int cols, const int * dmap, int groups, cudaStream_t stream);
@@ -52,6 +52,7 @@ bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tile
                      const __nv_bfloat16 * gate = nullptr, __half * act = nullptr);
 // TQFN_TILED: grouped expert kernels read lane-contiguous tiles (16 rows x 4 blocks); tile_expert_rows writes them.
 void set_tiled_experts(bool on);
+bool is_tiled_experts();
 // dense K6 / K5 matrices stored as 16-row x 4-block tiles (quant_u4h.inc dense_tiled_bpb): code bytes per 32 weights or 0
 int dense_tiled_block_bytes(int fmt);
 void u4h_dense_tile(void * w, int fmt, int rows, int k, cudaStream_t);  // in place; rows % 16 == 0, (k / 32) % 4 == 0
@@ -88,6 +89,9 @@ void k_expert_matvec_dedup2(int fmt, const uint8_t * wa, const void * auxa, cons
                             __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t stream);
 void k_expert_matvec_dedup2_swiglu(int fmt, const uint8_t * wg, const void * auxg, const uint8_t * wu, const void * auxu, const __half * x,
                                    __half * ax, int rows, int cols, const int * dmap, int groups, cudaStream_t stream);
+bool k_has_expert_matvec2_swiglu(int fmt);
+void k_expert_matvec2_swiglu(int fmt, const uint8_t * wg, const void * auxg, const uint8_t * wu, const void * auxu, const __half * x,
+                             __half * ax, int rows, int cols, const int * ids, int n, int topk, cudaStream_t stream);
 void k_expert_matvec(int fmt, const uint8_t *, const void *, const __half *, __nv_bfloat16 *,
                      int rows, int cols, const int * ids, int n, int topk, bool per_expert_input, cudaStream_t);
 // gate + up of the same format in one launch (grid.z selects the matrix); per row the k_expert_matvec kernel
@@ -232,6 +236,7 @@ void udq_matvec(int fmt, const uint8_t * w, const uint8_t * rec, const __half * 
 void udq_tune(int fmt, const uint8_t * w, const uint8_t * rec, int rows, int k, cudaStream_t);
 void udq_dequant_h(int fmt, const uint8_t * w, const uint8_t * rec, __half * out, int rows, int k, cudaStream_t);
 void i8h_dequant_h(const int8_t * w8, const __half * sc, __half * out, int rows, int k, cudaStream_t);
+void q8e_dequant_h(const int8_t * w8, const __half * sc, __half * out, int rows, int k, cudaStream_t);
 // y[n][rows] = W x[n] for BF16 W [rows][k] (k % 256 == 0), FP32 accumulation in a fixed order: each column is
 // bit-identical for any ncols (small matrices where a cuBLAS GEMM would change algorithm with the column count).
 void bf16_matvec_cols(const __nv_bfloat16 * w, const __nv_bfloat16 * x, __nv_bfloat16 * y, int rows, int k, int ncols,
@@ -372,6 +377,12 @@ void i8h_mma_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu, con
                     float * y, __half * yh, int rows, int k, int ncols, cudaStream_t);
 void i8h_mma_split_k4(const int8_t * w8, const __half * sc, const __half * xh, __half * lowh, float * inject,
                       int lr, int streams, int k, int ncols, cudaStream_t);
+void i8h_fast_split_1col(const int8_t * w8, const __half * sc, const __half * xh, __half * lowh, float * inject,
+                         int lr, int streams, int k, cudaStream_t);
+void i8h_fast_swiglu_1col(const int8_t * wg, const __half * sg, const int8_t * wu, const __half * su, const __half * xh,
+                          float * y, __half * yh, int rows, int k, cudaStream_t);
+void i8h_fast_matvec_1col_f32(const int8_t * w8, const __half * sc, const __half * xh, float * y,
+                              int rows, int k, cudaStream_t);
 // Fused Q6_K hc_*_up (4*h x 256) + hc_mix_rs (4 streams -> h): zero logits DRAM round-trip, 100% active warps.
 void k6_hc_up_mix_rs(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * lowh,
                      const float * rs_x, const float * rs, const float * rs_gamma,

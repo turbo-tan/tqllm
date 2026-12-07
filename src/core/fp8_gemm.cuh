@@ -43,14 +43,19 @@ public:
     // split form: quantise X once for several weights; `cached(key)`: W needs no FP16 copy (resident);
     // legacy per-row path writes Y unscaled and row scales to sw_out [rows]; MXFP8 writes Y already scaled
     void quant_x(const __half * x, int ldx, int tok, int k, cudaStream_t s);
+    bool prepare_prequant_x(int tok, int k, uint8_t ** out_x8, uint8_t ** out_sx);
     bool cached(const void * key) const { return res_.count(key) != 0; }
     void gemm(const void * key, const __half * w, int rows, int k, int tok, __half * y, int ldo, float * sw_out, cudaStream_t s);
-    // MXFP8 direct BF16 output (requires mxfp8() == true, k % 32 == 0)
+    // MXFP8 direct BF16 / F32 output (requires mxfp8() == true, k % 32 == 0)
     void gemm_bf16(const void * key, const __half * w, int rows, int k, int tok, __nv_bfloat16 * y, int ldo, cudaStream_t s);
+    void gemm_f32(const void * key, const __half * w, int rows, int k, int tok, float * y, int ldo, cudaStream_t s);
     const float * sx() const { return sx_; }
     size_t resident_used() const { return res_used_; }
 
 private:
+    cublasLtMatmulAlgo_t pick_algo(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
+                                   cublasLtMatrixLayout_t lc, int rows, int k, int tok, int ldo, int out_type,
+                                   const uint8_t * w8, void * y, float a0, const char * tag, cudaStream_t s);
     void matmul(const uint8_t * w8, int rows, int k, int tok, __half * y, int ldo, cudaStream_t s);
     void matmul_mxfp8(const uint8_t * w8, const uint8_t * mx_sw, int rows, int k, int tok, void * y, int ldo,
                       cudaDataType_t out_type, cudaStream_t s);
@@ -60,6 +65,7 @@ private:
     cublasLtHandle_t lt_ = nullptr;
     bool mxfp8_ = false;
     uint8_t * w8_ = nullptr, * x8_ = nullptr;
+    size_t w8_cap_ = 0, x8_cap_ = 0;
     float * sw_ = nullptr, * sx_ = nullptr;
     uint8_t * mx_sw_ = nullptr, * mx_sx_ = nullptr;
     size_t mx_sw_cap_ = 0, mx_sx_cap_ = 0;

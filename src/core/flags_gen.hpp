@@ -60,6 +60,8 @@ inline constexpr Flag ALL[] = {
     {"TQFN_DENSE_INT8", Kind::User, "0", "1 / 2: int8 activations for the dense prefill projections (per-32 / per-token scales); 0 = fp16 (exact path)", ""},
     {"TQFN_DFL_HEAD_K3", Kind::Retired, "-", "removed", "the measured default (4-bit u4h draft head, 3-bit k3 verify head) is the only path"},
     {"TQFN_DFL_TREE", Kind::User, "1", "0 / 1: 1 (default) = DFlash2 multi-branch tree verification; 0 = linear chain verification", ""},
+    {"TQFN_DFL_TREE_BUDGET", Kind::Debug, "7", "Draft node budget (1..15) for DFlash2 tree verification (total verify tokens = budget + 1)", ""},
+    {"TQFN_COPY_MIN", Kind::Debug, "6", "Minimum copy-draft suffix match length (0 = off) to override DFlash2 tree with a linear copy chain", ""},
     {"TQFN_DRAFT_VOCAB", Kind::User, "-", "FILE: the MTP draft vocabulary (overrides the manifest's draft_vocab)", ""},
     {"TQFN_KV", Kind::User, "-", "KV format for Flash-Next attention (name from the KV format registry; default bf16)", ""},
     {"TQFN_KV_HOST", Kind::User, "auto", "auto (default): on for discrete GPUs, off on unified memory; 1 / 0 force it. On: K/V older than TQFN_KV_HOST_KEEP positions lives in host memory after a long prompt (frees VRAM for expert banks; decode copies only the selected rows)", ""},
@@ -67,6 +69,7 @@ inline constexpr Flag ALL[] = {
     {"TQFN_LAYER_SLOTS", Kind::User, "-", "comma list of expert slots per layer (overrides the packed file's .slots profile)", ""},
     {"TQFN_MTP_SLOTS", Kind::User, "256", "MTP expert slots (every expert when the trunk keeps every expert; 64 on small cards)", ""},
     {"TQFN_PREFILL_INT8", Kind::User, "0", "1 / 2: int8 activations for the layer-major expert GEMMs (per-32 / per-token scales)", ""},
+    {"TQFN_PREFILL_MXFP8", Kind::Debug, "1", "1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens", ""},
     {"TQFN_TAIL_SKIP", Kind::Retired, "-", "removed", "--exact off (tail skip at rank 8)"}
 };
 inline const Flag * find(const char * name) {

@@ -521,7 +521,7 @@ void quantize_act_nvfp4(const __nv_bfloat16 * x, int rows, int cols, uint8_t * c
 
 namespace {
 __global__ void fp4_mma_probe_k(int * out) {
-#if defined(INKLING2_FP4_MMA)
+#if defined(TQLLM_FP4_MMA)
     *out = 1;
 #else
     *out = 0;

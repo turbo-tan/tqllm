@@ -1,11 +1,12 @@
 // Flash-Next layer-major prefill: dense sub-chunks, then the routed experts once per layer from the expert banks and the staged groups.
 #include "debug.hpp"
 #include "fn_model.hpp"
-#include "fnt.cuh"
 #include "fn_ablate.hpp"
 #include "fnt.cuh"
+#include "volta_expert.hpp"
 #include "decode_rules.hpp"
 #include "host_expert_tier.hpp"
+#include "formats/weight/nvfp4_mma_experts.cuh"
 
 std::vector<int> DecodeModel::stage_plan(const MixedExpertCache & cache, int layer) {
     std::vector<int> plan; const bool bank = cache.bank_ready(layer);
@@ -190,7 +191,8 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         if (need) stage_alloc(st, need, stage_k);
     }
     grow(pf_inject, size_t(n) * c.hc); grow(pf_weights, size_t(A)); grow(pf_sw, size_t(n)); grow(pf_xr, size_t(n) * h);
-    grow(pf_routed, size_t(A)); grow(pf_eg, size_t(A) * ff); grow(pf_eu, size_t(A) * ff); grow(pf_ax, size_t(A) * ff);
+    grow(pf_routed, size_t(A));
+    if (tqllm::has_mma_m16n8()) { grow(pf_eg, size_t(A) * ff); grow(pf_eu, size_t(A) * ff); grow(pf_ax, size_t(A) * ff); }
     grow(pf_ed, size_t(A) * h); grow(pf_sd, size_t(n) * h);
     static const int pf_int8 = std::getenv("TQFN_PREFILL_INT8") ? std::atoi(std::getenv("TQFN_PREFILL_INT8")) : 0;  // 1 per-32 scales, 2 per token
     if (pf_int8) { grow(pf_xq, size_t(n) * h); grow(pf_xs, size_t(n) * (h / 32)); grow(pf_xsum, size_t(n) * (h / 32) * 2);
@@ -212,8 +214,10 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
                                  ck(cudaMallocHost(reinterpret_cast<void **>(&st.ids_host), st.ids_cap * 4)); }
     const PrefillSink base{wide, pf_inject->p, pf_xr->p, pf_routed->p, pf_weights->p, pf_sw->p, pf_sd->p, 0, wide_b};
     const bool cut = !state_cuts.empty() && on_state_cut && !att_override; cut_calls += cut;
-    for (int d = 0; d < n; d += sub) {
-        const int nd = std::min(sub, n - d); ArenaMark scratch;
+    const int n_subs = (!tqllm::has_mma_m16n8() && n > sub) ? (n + sub - 1) / sub : 1;
+    const int sub_bal = (!cut && n_subs > 1) ? (n + n_subs - 1) / n_subs : sub;
+    for (int d = 0; d < n; d += sub_bal) {
+        const int nd = std::min(sub_bal, n - d); ArenaMark scratch;
         auto rows = std::make_unique<Device<float>>(Device<float>::View{}, wide ? wide + size_t(d) * width : nullptr, size_t(nd) * width);
         PrefillSink sk = base; sk.off = d;
         layer_forward(layer, rows, nd, ple_rows ? ple_rows + size_t(d) * h : nullptr, att_override, cache, nullptr, &sk);
@@ -311,7 +315,28 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     auto mmq_ds4 = [](int fmt) { return fmt == 1 || fmt == 6 || fmt == 11; };
     const bool gu_ds4 = mmq_ds4(cache.bank_mat(layer, 0).fmt->u4h_id());
     // the q8_1 tiles of the gate/up input and the tile lists live in the prefill arena: the dense part handed it back
-    const bool need_mmq = mmq_on(cache.bank_mat(layer, 0)) || mmq_on(cache.bank_mat(layer, 1)) || mmq_on(cache.bank_mat(layer, 2));
+    const bool nvfp4_mma_on = tqllm_cuda::nvfp4_mma_available() &&
+        cache.bank_mat(layer, 0).fmt && cache.bank_mat(layer, 0).fmt->u4h_id() == 16 &&
+        cache.bank_mat(layer, 1).fmt && cache.bank_mat(layer, 1).fmt->u4h_id() == 16 &&
+        cache.bank_mat(layer, 2).fmt && cache.bank_mat(layer, 2).fmt->u4h_id() == 16 &&
+        (ff % 128 == 0) && (h % 128 == 0);
+    std::unique_ptr<Device<uint8_t>> nv_xc, nv_xs, nv_ac, nv_as;
+    std::unique_ptr<Device<float>> nv_xr;
+    std::unique_ptr<Device<int>> nv_ts, nv_tj, nv_tt;
+    if (nvfp4_mma_on) {
+        size_t nv_max_tiles = 1;
+        for (const auto & ps : passes) nv_max_tiles = std::max(nv_max_tiles, size_t(A + 31) / 32 + size_t(ps.W));
+        nv_xc = std::make_unique<Device<uint8_t>>(size_t(n) * (h >> 1));
+        nv_xs = std::make_unique<Device<uint8_t>>(size_t(n) * (h >> 4));
+        nv_xr = std::make_unique<Device<float>>(size_t(n));
+        tqllm_cuda::nvfp4_quantize_act_h(pf_xr->p, n, h, nv_xc->p, nv_xs->p, nv_xr->p, nullptr);
+        nv_ac = std::make_unique<Device<uint8_t>>(size_t(A) * (ff >> 1));
+        nv_as = std::make_unique<Device<uint8_t>>(size_t(A) * (ff >> 4));
+        nv_ts = std::make_unique<Device<int>>(nv_max_tiles);
+        nv_tj = std::make_unique<Device<int>>(nv_max_tiles);
+        nv_tt = std::make_unique<Device<int>>(1);
+    }
+    const bool need_mmq = !nvfp4_mma_on && (mmq_on(cache.bank_mat(layer, 0)) || mmq_on(cache.bank_mat(layer, 1)) || mmq_on(cache.bank_mat(layer, 2)));
     ArenaMark mmq_scratch; std::unique_ptr<Device<uint8_t>> pf_mq; std::unique_ptr<Device<int2>> pf_tiles;
     if (need_mmq) {
         size_t nt = 1; for (const auto & ps : passes) nt = std::max(nt, size_t(tqllm_cuda::mmq_max_tiles(ps.cap, ps.W)));
@@ -359,6 +384,33 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         gemm(mm, x, y, rows, ps, per_expert);
     };
     auto run_pass = [&](const Mat (&m)[3], const Pass & ps) {
+        if (nvfp4_mma_on && m[0].fmt->u4h_id() == 16 && m[1].fmt->u4h_id() == 16 && m[2].fmt->u4h_id() == 16) {
+            const bool tiled = cp.run.tile_experts && tqllm_cuda::tiled_block_bytes(16) != 0;
+            const int bn = (n * K <= ps.W * 24) ? 32 : ((n * K <= ps.W * 72) ? 64 : 128);
+            const int mt = int(size_t(A + bn - 1) / size_t(bn) + size_t(ps.W));
+            tqllm_cuda::nvfp4_build_slot_tiles(pf_idx->p + ps.at, ps.W, bn, nv_ts->p, nv_tj->p, nv_tt->p, nullptr);
+            tqllm_cuda::nvfp4_grouped_gateup_q(
+                static_cast<const uint8_t *>(m[0].p), m[0].aux, static_cast<const uint8_t *>(m[1].p), m[1].aux,
+                ff, h, tiled, nv_xc->p, nv_xs->p, nv_xr->p, K,
+                pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W,
+                nv_ts->p, nv_tj->p, mt, nv_tt->p, nv_ac->p, nv_as->p, nullptr, bn);
+            tqllm_cuda::nvfp4_grouped_down(
+                static_cast<const uint8_t *>(m[2].p), m[2].aux,
+                h, ff, tiled, nv_ac->p, nv_as->p, nullptr,
+                pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W,
+                nv_ts->p, nv_tj->p, mt, nv_tt->p, pf_ed->p, nullptr, bn);
+            return;
+        }
+        if (!pf_int8 && !rot_x && !tqllm::has_mma_m16n8() &&
+            m[0].fmt && m[1].fmt && m[2].fmt &&
+            m[0].fmt->u4h_id() >= 0 && m[1].fmt->u4h_id() >= 0 && m[2].fmt->u4h_id() >= 0) {
+            if (tqllm_cuda::volta::ex_volta_prefill_pass(cp.blas(),
+                    m[0].fmt->u4h_id(), static_cast<const uint8_t *>(m[0].p), m[0].aux,
+                    m[1].fmt->u4h_id(), static_cast<const uint8_t *>(m[1].p), m[1].aux,
+                    m[2].fmt->u4h_id(), static_cast<const uint8_t *>(m[2].p), m[2].aux,
+                    pf_xr->p, pf_ed->p, ff, h, K,
+                    st.idx_host + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W, nullptr)) return;
+        }
         if (!pf_int8 && rot_x && gguf_is_fnt(m[0].type) && gguf_is_fnt(m[1].type) && gguf_is_fnt(m[2].type)) {
             auto tr = [](uint32_t t) -> tqllm_cuda::Trellis {
                 return {gguf_fnt_kb(t), gguf_fnt_group(t), gguf_fnt_mix(t)};
@@ -371,10 +423,14 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
                     st.idx_host + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W, nullptr)) return;
         }
         // int8 per projection where the format has the kernel; the fp16 kernel otherwise (same inputs, same outputs)
+        grow(pf_eg, size_t(A) * ff); grow(pf_eu, size_t(A) * ff); grow(pf_ax, size_t(A) * ff);
         const int8_t * xq = pf_int8 ? pf_xq->p : nullptr; const float * xs = pf_int8 ? pf_xs->p : nullptr; const int16_t * xsum = pf_int8 ? pf_xsum->p : nullptr;
         if (!(rot_x && m[0].fmt == m[1].fmt && m[0].fmt &&
               m[0].fmt->expert_gemm_gateup_rot(m[0], m[1], pf_xr->p, pf_ax->p, ff,
-                                               pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W, K, nullptr))) {
+                                               pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W, K, nullptr)) &&
+            !(!pf_int8 && !mmq_on(m[0]) && m[0].fmt == m[1].fmt && m[0].fmt &&
+              m[0].fmt->expert_gemm_gateup(m[0], m[1], pf_xr->p, pf_ax->p, ff,
+                                           pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W, K, nullptr))) {
             if (!gemm_mmq(m[0], pf_mq ? pf_mq->p : nullptr, n, K, pf_eg->p, ff, ps, nullptr, nullptr, -1) && !gemm_i8(m[0], xq, xs, xsum, pf_eg->p, ff, ps, false))
                 gemm_rot(m[0], pf_xr->p, pf_eg->p, ff, ps, false);
             // up on MMQ: the swiglu runs in its epilogue (pf_ax written directly, pf_eu untouched); the other paths keep the pass
@@ -448,8 +504,8 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     // --ablate: the FFN output loses coef[t] * dir in the combine (fn_ablate.hpp; coef from the same FFN rows)
     const auto & ab = tqllm::flashnext::ablation();
     const float * adir = ab.ffn(layer) ? ab.dir(layer) : nullptr;
-    for (int d = 0; d < n; d += sub) {
-        const int nd = std::min(sub, n - d); ArenaMark scratch;
+    for (int d = 0; d < n; d += sub_bal) {
+        const int nd = std::min(sub_bal, n - d); ArenaMark scratch;
         std::unique_ptr<Device<float>> coef;
         if (adir) {
             coef = std::make_unique<Device<float>>(size_t(nd));

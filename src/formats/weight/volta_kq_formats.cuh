@@ -82,6 +82,7 @@ struct K5 {
 // int8 scale per 16, FP16 d at byte 16; value d * sc * (code - 32)
 struct K6 {
     static constexpr bool kHasMin = false;
+    static constexpr bool kOneScale = false;
     static constexpr bool kFastK6 = true;
     struct Blk { uint2 q[3]; uint32_t sc; uint32_t d; };
     static __device__ __forceinline__ Blk load(const Args & a, int r, int sb) {
@@ -113,6 +114,7 @@ struct K6 {
 // value d * sc * (code - 4)
 struct K3 {
     static constexpr bool kHasMin = false;
+    static constexpr bool kOneScale = false;
     struct Blk { uint32_t q[3]; uint32_t sc; uint32_t d; };
     static __device__ __forceinline__ Blk load(const Args & a, int r, int sb) {
         Blk b;
@@ -138,6 +140,7 @@ struct K3 {
 // 15 I8H: int8 per weight, FP16 scale per 16
 struct I8h {
     static constexpr bool kHasMin = false;
+    static constexpr bool kOneScale = false;
     struct Blk { uint4 q0, q1; uint32_t sc; };
     static __device__ __forceinline__ Blk load(const Args & a, int r, int sb) {
         const auto * p = reinterpret_cast<const uint4 *>(a.w + int64_t(r) * a.k + int64_t(sb) * 32);
@@ -147,6 +150,22 @@ struct I8h {
         Dec w = {{b.q0.x, b.q0.y, b.q0.z, b.q0.w, b.q1.x, b.q1.y, b.q1.z, b.q1.w}, 0.f, 0.f, 0.f};
         const float2 s = __half22float2(u2h(b.sc));
         w.s0 = s.x, w.s1 = s.y;
+        return w;
+    }
+};
+// 18 Q8E: int8 per weight, FP16 scale per 32
+struct Q8e {
+    static constexpr bool kHasMin = false;
+    static constexpr bool kOneScale = true;
+    struct Blk { uint4 q0, q1; uint16_t sc; };
+    static __device__ __forceinline__ Blk load(const Args & a, int r, int sb) {
+        const auto * p = reinterpret_cast<const uint4 *>(a.w + int64_t(r) * a.k + int64_t(sb) * 32);
+        return {__ldg(p), __ldg(p + 1), __ldg(reinterpret_cast<const uint16_t *>(static_cast<const __half *>(a.aux) + int64_t(r) * (a.k / 32) + sb))};
+    }
+    static __device__ __forceinline__ Dec decode(const Blk & b, int) {
+        Dec w = {{b.q0.x, b.q0.y, b.q0.z, b.q0.w, b.q1.x, b.q1.y, b.q1.z, b.q1.w}, 0.f, 0.f, 0.f};
+        const float s = __half2float(__ushort_as_half(b.sc));
+        w.s0 = s, w.s1 = s;
         return w;
     }
 };

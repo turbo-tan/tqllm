@@ -21,7 +21,8 @@ __global__ void __launch_bounds__(512) cand_gdn_seq_fast(
     int kh,
     int vh,
     int n,
-    int chunks)
+    int chunks,
+    bool state_f16)
 {
     extern __shared__ float sm[];
 
@@ -47,7 +48,7 @@ __global__ void __launch_bounds__(512) cand_gdn_seq_fast(
     for (int i = tid; i < DIM * VS; i += blockDim.x) {
         const int d = i / VS;
         const int v = i - d * VS;
-        S_T[d * ST + v] = __ldg(state + (int64_t(head) * DIM + v0 + v) * DIM + d);
+        S_T[d * ST + v] = tqllm_cuda::gdn_ld(state, (int64_t(head) * DIM + v0 + v) * DIM + d, state_f16);
     }
 
     const int et = tid >> 4;
@@ -261,7 +262,7 @@ __global__ void __launch_bounds__(512) cand_gdn_seq_fast(
     for (int i = tid; i < DIM * VS; i += blockDim.x) {
         const int d = i / VS;
         const int v = i - d * VS;
-        next[(int64_t(head) * DIM + v0 + v) * DIM + d] = S_T[d * ST + v];
+        tqllm_cuda::gdn_st(next, (int64_t(head) * DIM + v0 + v) * DIM + d, S_T[d * ST + v], state_f16);
     }
 }
 
@@ -279,7 +280,8 @@ __global__ void __launch_bounds__(256) cand_gdn_seq_generic(
     int vh,
     int dim,
     int n,
-    int chunks)
+    int chunks,
+    bool state_f16)
 {
     extern __shared__ float sm[];
     const int P = dim + 1;
@@ -300,7 +302,7 @@ __global__ void __launch_bounds__(256) cand_gdn_seq_generic(
     for (int i = tid; i < VS * dim; i += blockDim.x) {
         const int r = i / dim;
         const int d = i - r * dim;
-        S[r * P + d] = state[(int64_t(head) * dim + v0 + r) * dim + d];
+        S[r * P + d] = tqllm_cuda::gdn_ld(state, (int64_t(head) * dim + v0 + r) * dim + d, state_f16);
     }
 
     for (int c = 0; c < chunks; ++c) {
@@ -403,7 +405,7 @@ __global__ void __launch_bounds__(256) cand_gdn_seq_generic(
     for (int i = tid; i < VS * dim; i += blockDim.x) {
         const int r = i / dim;
         const int d = i - r * dim;
-        next[(int64_t(head) * dim + v0 + r) * dim + d] = S[r * P + d];
+        tqllm_cuda::gdn_st(next, (int64_t(head) * dim + v0 + r) * dim + d, S[r * P + d], state_f16);
     }
 }
 
@@ -422,7 +424,8 @@ static void fn_gdn_seq_fast(const float* qk,
                   int dim,
                   int n,
                   int chunks,
-                  cudaStream_t s)
+                  cudaStream_t s,
+                  bool state_f16 = false)
 {
     constexpr int C = 32;
     constexpr int VS_FAST = 64;
@@ -447,7 +450,7 @@ static void fn_gdn_seq_fast(const float* qk,
         }();
         if (fast_ok) {
             gdn_seq_fast_ns::cand_gdn_seq_fast<C, VS_FAST, DIM_FAST><<<dim3(vh, DIM_FAST / VS_FAST), 512, smem, s>>>(
-                qk, U, W, Mg, lg, state, next, out, kh, vh, n, chunks);
+                qk, U, W, Mg, lg, state, next, out, kh, vh, n, chunks, state_f16);
             return;
         }
     }
@@ -469,5 +472,5 @@ static void fn_gdn_seq_fast(const float* qk,
     }
 
     gdn_seq_fast_ns::cand_gdn_seq_generic<C, VS_GENERIC, 128><<<dim3(vh, dim / VS_GENERIC), 256, smem, s>>>(
-        qk, U, W, Mg, lg, state, next, out, kh, vh, dim, n, chunks);
+        qk, U, W, Mg, lg, state, next, out, kh, vh, dim, n, chunks, state_f16);
 }

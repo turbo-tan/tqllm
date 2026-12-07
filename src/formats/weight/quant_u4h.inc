@@ -48,7 +48,7 @@ __device__ __forceinline__ __half2 iq3x_sm(const uint8_t * rec, uint32_t a) {
     return __floats2half2_rn(db, -64.f * db);
 }
 
-// UD low-bit types on the u4h kernel (FMT 8 IQ2_XXS, 9 IQ2_XS, 10 IQ2_S, 11 IQ1_S, 12 Q2_K): per 32 weights 1-2 code
+// UD low-bit types on the u4h kernel (FMT 8 IQ2_XXS, 9 IQ2_XS, 10 IQ2_S, 11 IQ1_S, 12 Q2_K, 17 IQ1_M): per 32 weights 1-2 code
 // words as stored in the GGUF block, per row and 256 weights a record of the block's scalars. Grids: llama.cpp (MIT),
 // used only to read these files (see NOTICE).
 __device__ __align__(16) const uint64_t iq2xxs_grid_d[256] = {
@@ -63,10 +63,11 @@ __device__ __align__(16) const uint64_t iq2s_grid_d[1024] = {
 __device__ __align__(16) const uint64_t iq1s_grid_d[2048] = {
 #include "iq1s_grid.inc"
 };
-__host__ __device__ constexpr int ud_bpb(int f) { return f == 11 ? 4 : 8; }    // code bytes per 32 weights
-__host__ __device__ constexpr int ud_rb(int f) { return f == 8 ? 4 : f == 9 ? 12 : 20; }  // record bytes per 256
+__host__ __device__ constexpr bool ud_is_grid_fmt(int f) { return (f >= 8 && f <= 11) || f == 17; }
+__host__ __device__ constexpr int ud_bpb(int f) { return (f == 11 || f == 17) ? 4 : 8; }    // code bytes per 32 weights
+__host__ __device__ constexpr int ud_rb(int f) { return f == 8 ? 4 : f == 9 ? 12 : f == 17 ? 24 : 20; }  // record bytes per 256
 __host__ __device__ constexpr int ud_grid_words(int f) {
-    return f == 4 ? 512 : f == 5 ? 256 : f == 8 ? 512 : f == 9 ? 1024 : f == 10 ? 2048 : f == 11 ? 4096 : 1;
+    return f == 4 ? 512 : f == 5 ? 256 : f == 8 ? 512 : f == 9 ? 1024 : f == 10 ? 2048 : (f == 11 || f == 17) ? 4096 : 1;
 }
 template <int FMT>
 __device__ __forceinline__ const uint32_t * ud_grid_src() {
@@ -90,6 +91,25 @@ __device__ __forceinline__ void ud_group(uint32_t w0, uint32_t w1, const uint8_t
             c[u] = (x & 3u) | ((x & 0xCu) << 6) | ((x & 0x30u) << 12) | ((x & 0xC0u) << 18);
         }
         sm = __floats2half2_rn(d * float(sc & 0xF), -dm * float(sc >> 4));
+        return;
+    }
+    if constexpr (FMT == 17) {  // IQ1_M: 4 B qs (w0), rec = qh[16] + scales[8] (d scattered in top nibbles of scales[0..3])
+        const int ib = s % 8;
+        const uint16_t * sc = reinterpret_cast<const uint16_t *>(rec + 16);
+        const uint16_t s0 = __ldg(sc), s1 = __ldg(sc + 1), s2 = __ldg(sc + 2), s3 = __ldg(sc + 3);
+        const uint16_t du = uint16_t((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
+        const float d = __half2float(__ushort_as_half(du));
+        const uint16_t sib = (ib / 2 == 0) ? s0 : (ib / 2 == 1) ? s1 : (ib / 2 == 2) ? s2 : s3;
+        const float dl = d * float(2 * ((sib >> (6 * (ib & 1) + 3 * h)) & 0x7) + 1);
+        const uint32_t qhb = __ldg(rec + 2 * ib + h);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int w = 4 * h + u, l = w / 2, hi = u >> 1;
+            const uint32_t idx = ((w0 >> (8 * l)) & 0xFFu) | ((qhb << (8 - 4 * hi)) & 0x700u);
+            const uint32_t add = (qhb & (hi ? 0x80u : 0x08u)) ? 0x07070707u : 0x09090909u;
+            c[u] = (__vadd4(grid[2 * idx + (w & 1)], 0x01010101u) << 3) + add;
+        }
+        sm = __floats2half2_rn(0.125f * dl, -2.f * dl);
         return;
     }
     const float d = __half2float(__ldg(reinterpret_cast<const __half *>(rec)));
@@ -161,10 +181,10 @@ __device__ __forceinline__ uint32_t nvf4_codes(uint32_t c) {
 // TQFN_TILED expert banks: the code bytes of 16-row x 4-block tiles are stored lane-contiguous (row-in-tile major, then
 // block-in-quad), so the 32 lanes of a warp load one contiguous run instead of 8 strided row pieces. Same bytes, same math.
 __constant__ int c_tiled_experts = 0;
-__host__ __device__ constexpr int tiled_bpb(int f) { return f == 4 || f == 5 ? 12 : f == 1 || f == 13 || f == 14 || f == 16 ? 16 : f >= 8 && f <= 12 ? ud_bpb(f) : 0; }
+__host__ __device__ constexpr int tiled_bpb(int f) { return f == 4 || f == 5 ? 12 : f == 1 || f == 13 || f == 14 || f == 16 ? 16 : f == 15 || f == 18 ? 32 : (f >= 8 && f <= 12) || f == 17 ? ud_bpb(f) : 0; }
 // dense matrices stored as the same 16-row x 4-block tiles (Q6_K / Q5_K: 24- / 20-byte blocks read 8 rows x 96 / 80 bytes per
 // warp load untiled: ~185 GB/s on a GB10, ~215 tiled); a tiled dense Mat has its own format (DenseTiled, q4.cpp)
-__host__ __device__ constexpr int dense_tiled_bpb(int f) { return f == 7 ? 24 : f == 6 ? 20 : 0; }
+__host__ __device__ constexpr int dense_tiled_bpb(int f) { return f == 7 ? 24 : f == 6 ? 20 : f == 15 ? 32 : 0; }
 __device__ __forceinline__ int64_t u4h_block_off(int r, int s, int nb, int bpb, bool tiled) {
     if (!tiled) return (int64_t(r) * nb + s) * bpb;
     return (((int64_t(r >> 4) * (nb >> 2) + (s >> 2)) * 16 + (r & 15)) * 4 + (s & 3)) * bpb;
@@ -218,17 +238,25 @@ struct U4hTile {
                 pk(__floats2half2_rn(fa, -128.f * fa), sa[0], ma[0]);
                 pk(__floats2half2_rn(fb, -128.f * fb), sb[0], mb[0]);
                 sa[1] = sa[0], ma[1] = ma[0], sb[1] = sb[0], mb[1] = mb[0];
-            } else if constexpr (FMT == 15) {  // I8H: 32 int8 per 32 weights, FP16 scale per 16
-                const auto * pa = reinterpret_cast<const uint4 *>(w4 + int64_t(ra) * k + int64_t(s) * 32);
-                const auto * pb = reinterpret_cast<const uint4 *>(w4 + int64_t(rb) * k + int64_t(s) * 32);
+            } else if constexpr (FMT == 15 || FMT == 18) {  // I8H (15) / Q8E (18): 32 int8 per 32 weights, FP16 scale per 16 (15) or per 32 (18)
+                const auto * pa = reinterpret_cast<const uint4 *>(w4 + u4h_block_off(ra, s, nb, 32, tl));
+                const auto * pb = reinterpret_cast<const uint4 *>(w4 + u4h_block_off(rb, s, nb, 32, tl));
                 wa = __ldg(pa), wa2 = __ldg(pa + 1), wb = __ldg(pb), wb2 = __ldg(pb + 1);
                 const auto * sh = reinterpret_cast<const __half *>(sm);
+                if constexpr (FMT == 18) {
+                    const float fa = __half2float(__ldg(sh + int64_t(ra) * nb + s));
+                    const float fb = __half2float(__ldg(sh + int64_t(rb) * nb + s));
+                    pk(__floats2half2_rn(fa, -128.f * fa), sa[0], ma[0]);
+                    pk(__floats2half2_rn(fb, -128.f * fb), sb[0], mb[0]);
+                    sa[1] = sa[0], ma[1] = ma[0], sb[1] = sb[0], mb[1] = mb[0];
+                } else {
 #pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const float fa = __half2float(__ldg(sh + int64_t(ra) * (k / 16) + 2 * s + h));
-                    const float fb = __half2float(__ldg(sh + int64_t(rb) * (k / 16) + 2 * s + h));
-                    pk(__floats2half2_rn(fa, -128.f * fa), sa[h], ma[h]);
-                    pk(__floats2half2_rn(fb, -128.f * fb), sb[h], mb[h]);
+                    for (int h = 0; h < 2; ++h) {
+                        const float fa = __half2float(__ldg(sh + int64_t(ra) * (k / 16) + 2 * s + h));
+                        const float fb = __half2float(__ldg(sh + int64_t(rb) * (k / 16) + 2 * s + h));
+                        pk(__floats2half2_rn(fa, -128.f * fa), sa[h], ma[h]);
+                        pk(__floats2half2_rn(fb, -128.f * fb), sb[h], mb[h]);
+                    }
                 }
             } else if constexpr (FMT == 5) {
                 const auto * wpa = reinterpret_cast<const uint32_t *>(w4 + u4h_block_off(ra, s, nb, 12, tl));
@@ -321,7 +349,7 @@ struct U4hTile {
                     pa = k4_sm(kh + (int64_t(ra) * (k / 256) + s / 8) * 16, s % 8);
                     pb = k4_sm(kh + (int64_t(rb) * (k / 256) + s / 8) * 16, s % 8);
                 } else {
-                    pa = sm[int64_t(ra) * nb + s], pb = sm[int64_t(rb) * nb + s];
+                    pa = sm[u4h_block_off(ra, s, nb, 1, tl)], pb = sm[u4h_block_off(rb, s, nb, 1, tl)];
                 }
                 pk(pa, sa[0], ma[0]);
                 pk(pb, sb[0], mb[0]);
@@ -336,6 +364,29 @@ struct U4hTile {
             const uint32_t a2 = h ? (u < 2 ? wa.z : wa.w) : (u < 2 ? wa.x : wa.y), b2 = h ? (u < 2 ? wb.z : wb.w) : (u < 2 ? wb.x : wb.y);
             if constexpr (FMT == 16) { ca = nvf4_codes((a2 >> (16 * (u & 1))) & 0xFFFFu); cb = nvf4_codes((b2 >> (16 * (u & 1))) & 0xFFFFu); }
             else { ca = iq4nl_codes((a2 >> (16 * (u & 1))) & 0xFFFFu); cb = iq4nl_codes((b2 >> (16 * (u & 1))) & 0xFFFFu); }
+        } else if constexpr (FMT == 15 || FMT == 18) {
+            const uint4 & qa = h ? wa2 : wa, & qb = h ? wb2 : wb;
+            ca = (u == 0 ? qa.x : u == 1 ? qa.y : u == 2 ? qa.z : qa.w) ^ 0x80808080u;
+            cb = (u == 0 ? qb.x : u == 1 ? qb.y : u == 2 ? qb.z : qb.w) ^ 0x80808080u;
+        } else if constexpr (FMT == 0 || FMT == 1) {
+            const uint32_t a0 = h ? (u < 2 ? wa.z : wa.w) : (u < 2 ? wa.x : wa.y);
+            const uint32_t b0 = h ? (u < 2 ? wb.z : wb.w) : (u < 2 ? wb.x : wb.y);
+            ca = (a0 >> (4 * (u & 1))) & 0x0F0F0F0Fu;
+            cb = (b0 >> (4 * (u & 1))) & 0x0F0F0F0Fu;
+        } else if constexpr (FMT == 6) {
+            const uint32_t a0 = h ? (u < 2 ? wa.z : wa.w) : (u < 2 ? wa.x : wa.y);
+            const uint32_t b0 = h ? (u < 2 ? wb.z : wb.w) : (u < 2 ? wb.x : wb.y);
+            ca = ((a0 >> (4 * (u & 1))) & 0x0F0F0F0Fu) | (((((ha >> (16 * h + 4 * u)) & 0xF) * 0x00204081u) & 0x01010101u) << 4);
+            cb = ((b0 >> (4 * (u & 1))) & 0x0F0F0F0Fu) | (((((hb >> (16 * h + 4 * u)) & 0xF) * 0x00204081u) & 0x01010101u) << 4);
+        } else if constexpr (FMT == 7) {
+            auto spread2 = [](uint32_t v) {
+                return ((v & 3u) | ((v & 0xCu) << 6) | ((v & 0x30u) << 12) | ((v & 0xC0u) << 18)) << 4;
+            };
+            const uint32_t a0 = h ? (u < 2 ? wa.z : wa.w) : (u < 2 ? wa.x : wa.y);
+            const uint32_t b0 = h ? (u < 2 ? wb.z : wb.w) : (u < 2 ? wb.x : wb.y);
+            const uint32_t xa = h ? ha2 : ha, xb = h ? hb2 : hb;
+            ca = ((a0 >> (4 * (u & 1))) & 0x0F0F0F0Fu) | spread2((xa >> (8 * u)) & 0xFF);
+            cb = ((b0 >> (4 * (u & 1))) & 0x0F0F0F0Fu) | spread2((xb >> (8 * u)) & 0xFF);
         } else if constexpr (FMT == 5) {
             const uint32_t qa = h ? wa.y : wa.x, qb = h ? wb.y : wb.x; const int w = 4 * h + u;
             ca = iq3x_code(grid[(qa >> (8 * u)) & 0xFF], iq3x_signs(wa.z, w)); cb = iq3x_code(grid[(qb >> (8 * u)) & 0xFF], iq3x_signs(wb.z, w));
@@ -357,7 +408,7 @@ struct U4hTile {
                 }
             }
             return;
-        } else if constexpr (FMT == 15) {  // int8 -> code + 128
+        } else if constexpr (FMT == 15 || FMT == 18) {  // int8 -> code + 128
             const uint4 qa = h ? wa2 : wa, qb = h ? wb2 : wb;
             wa4[0] = qa.x ^ 0x80808080u, wa4[1] = qa.y ^ 0x80808080u, wa4[2] = qa.z ^ 0x80808080u, wa4[3] = qa.w ^ 0x80808080u;
             wb4[0] = qb.x ^ 0x80808080u, wb4[1] = qb.y ^ 0x80808080u, wb4[2] = qb.z ^ 0x80808080u, wb4[3] = qb.w ^ 0x80808080u;
@@ -482,7 +533,7 @@ __global__ void __launch_bounds__(NW * 32, NW == 2 ? 12 : NW == 4 ? 6 : (GROUPED
     };
     if constexpr (FMT == 4) stage(iq3s_grid_d, 512);
     if constexpr (FMT == 5) stage(iq3xxs_grid_d, 256);
-    if constexpr (FMT >= 8 && FMT <= 11) {
+    if constexpr (ud_is_grid_fmt(FMT)) {
         if constexpr (GRID_SMEM) stage(ud_grid_src<FMT>(), ud_grid_words(FMT));
         else grid = ud_grid_src<FMT>();
     }
@@ -641,7 +692,7 @@ __global__ void __launch_bounds__(256) u4h_gemm_k(const uint8_t * w4, const __ha
         for (int i = threadIdx.x; i < 512; i += blockDim.x) gsm[i] = iq3s_grid_d[i];
     } else if constexpr (FMT == 5) {
         for (int i = threadIdx.x; i < 256; i += blockDim.x) gsm[i] = iq3xxs_grid_d[i];
-    } else if constexpr (FMT >= 8 && FMT <= 11) {
+    } else if constexpr (ud_is_grid_fmt(FMT)) {
         if constexpr (GRID_SMEM) {
             const uint32_t * src = ud_grid_src<FMT>();
             for (int i = threadIdx.x; i < ud_grid_words(FMT); i += blockDim.x) gsm[i] = src[i];
@@ -850,9 +901,9 @@ template <int FMT> __host__ __device__ constexpr int i8_offset() {  // min == -o
     // IQ4_NL / IQ4_XS: code - 128 is exact (verified against the fp16 kernel and an fp64 oracle). Every other format takes the
     // generic path: operand code - 128 plus (128 scale + min) * sum(q) from the kernel's own (scale, min), exact by construction
     // whatever the format's code offset is (the per-format offset table was wrong for IQ2_S and unverified for IQ3_S).
-    return (FMT == 13 || FMT == 14) ? 128 : 0;
+    return (FMT == 13 || FMT == 14 || FMT == 15 || FMT == 18) ? 128 : 0;
 }
-template <int FMT> __host__ __device__ constexpr bool i8_one_scale() { return FMT == 1 || FMT == 5 || FMT == 6 || FMT == 13 || FMT == 14; }
+template <int FMT> __host__ __device__ constexpr bool i8_one_scale() { return FMT == 1 || FMT == 5 || FMT == 6 || FMT == 13 || FMT == 14 || FMT == 18; }
 // TOKEN: one activation scale per token (xs[row][0]), applied once at the store; the per-block epilogue is then weight
 // scale only (8 scalar instructions per k32 MMA instead of 14). Per-32 scales (TOKEN = false) isolate outliers per block.
 template <int FMT, bool GROUPED, bool TOKEN = false, typename OUT = __nv_bfloat16>
@@ -882,7 +933,7 @@ __global__ void __launch_bounds__(256) u4h_i8_gemm_k(const uint8_t * w4, const _
         for (int i = threadIdx.x; i < 512; i += blockDim.x) gsm[i] = iq3s_grid_d[i];
     } else if constexpr (FMT == 5) {
         for (int i = threadIdx.x; i < 256; i += blockDim.x) gsm[i] = iq3xxs_grid_d[i];
-    } else if constexpr (FMT >= 8 && FMT <= 11) {
+    } else if constexpr (ud_is_grid_fmt(FMT)) {
         if constexpr (GRID_SMEM) {
             const uint32_t * src = ud_grid_src<FMT>();
             for (int i = threadIdx.x; i < ud_grid_words(FMT); i += blockDim.x) gsm[i] = src[i];
@@ -1062,7 +1113,7 @@ __global__ void __launch_bounds__(256) u4h_i8v3_gemm_k(const uint8_t * w4, const
         for (int i = threadIdx.x; i < 512; i += blockDim.x) gsm[i] = iq3s_grid_d[i];
     } else if constexpr (FMT == 5) {
         for (int i = threadIdx.x; i < 256; i += blockDim.x) gsm[i] = iq3xxs_grid_d[i];
-    } else if constexpr (FMT >= 8 && FMT <= 11) {
+    } else if constexpr (ud_is_grid_fmt(FMT)) {
         if constexpr (GRID_SMEM) {
             const uint32_t * src = ud_grid_src<FMT>();
             for (int i = threadIdx.x; i < ud_grid_words(FMT); i += blockDim.x) gsm[i] = src[i];

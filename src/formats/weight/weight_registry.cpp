@@ -34,6 +34,28 @@ void WeightFormat::expert_matvec2(const Mat & a, const Mat & b, const __half * x
                                  rows, a.cols, ids, n, topk, s);
 }
 
+bool WeightFormat::has_expert_matvec2_swiglu() const {
+    return u4h_id() >= 0 && tqllm_cuda::k_has_expert_matvec2_swiglu(u4h_id());
+}
+
+void WeightFormat::expert_matvec2_swiglu(const Mat & a, const Mat & b, const __half * x, __half * ax, int rows,
+                                         const int * ids, int n, int topk, cudaStream_t s) const {
+    if (u4h_id() < 0 || a.cols != b.cols) throw std::runtime_error(std::string(name()) + ": fused paired experts are unsupported");
+    tqllm_cuda::k_expert_matvec2_swiglu(u4h_id(), static_cast<const uint8_t *>(a.p), a.aux,
+                                        static_cast<const uint8_t *>(b.p), b.aux, x, ax, rows, a.cols, ids, n, topk, s);
+}
+
+bool WeightFormat::has_expert_matvec_dedup2_swiglu() const {
+    return u4h_id() >= 0 && tqllm_cuda::k_has_expert_matvec2_swiglu(u4h_id());
+}
+
+void WeightFormat::expert_matvec_dedup2_swiglu(const Mat & a, const Mat & b, const __half * x, __half * ax, int rows,
+                                               const int * dmap, int groups, cudaStream_t s) const {
+    if (u4h_id() < 0 || a.cols != b.cols) throw std::runtime_error(std::string(name()) + ": fused dedup2 experts are unsupported");
+    tqllm_cuda::k_expert_matvec_dedup2_swiglu(u4h_id(), static_cast<const uint8_t *>(a.p), a.aux,
+                                              static_cast<const uint8_t *>(b.p), b.aux, x, ax, rows, a.cols, dmap, groups, s);
+}
+
 void WeightFormat::matvec_f32(const Mat &, const __half *, float *, int, cudaStream_t) const {
     throw std::runtime_error(std::string("weight format ") + name() + " has no FP32-output matvec");
 }
@@ -113,7 +135,7 @@ bool WeightFormat::gemm_f32(const Mat & m, const __half * x, float * y, int n, c
 bool WeightFormat::expert_gemm_gateup(const Mat & g, const Mat & u, const __half * x, __half * y, int rows,
                                       const int * counts, const int * groups, int capacity, int experts, int topk, cudaStream_t s) const {
     const int id = u4h_id();
-    if (id != 1 && id != 4 && id != 5 && id != 6 && id != 7 && id != 10 && id != 13 && id != 14) return false;
+    if (id != 1 && id != 4 && id != 5 && id != 6 && id != 7 && id != 10 && id != 13 && id != 14 && id != 15 && id != 18) return false;
     if (g.fmt != u.fmt || g.cols != u.cols || g.rows != u.rows) return false;
     if (!tqllm::has_mma_m16n8()) return false;  // Volta: gate and up through k_expert_gemm (volta_expert.cu)
     tqllm_cuda::k_expert_gemm_gateup(id, static_cast<const uint8_t *>(g.p), g.aux, static_cast<const uint8_t *>(u.p), u.aux, x, y, rows, g.cols,

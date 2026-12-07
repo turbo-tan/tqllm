@@ -2,6 +2,7 @@
 // Metal/MLX primitives for Qwen4-35B-A3B: hyper-connections, PLE (gated + dilated conv1d),
 // exact softmax top-k MoE routing, and GDN key-head -> tiled-head weight permutation.
 #include "weights.hpp"
+#include "kernel_rows.hpp"
 #include "dequant.hpp"
 #include "nax_affine.hpp"
 #include "matrix_unit.hpp"
@@ -208,7 +209,8 @@ inline mlx::core::array qwen4_swiglu_bf16(const mlx::core::array& gu, bool out_f
     const int n = gu.shape(0), ff = gu.shape(1) / 2;
     const bool is_bf16 = gu.dtype() == mx::bfloat16;
     if (ff % 4 == 0 && (is_bf16 || gu.dtype() == mx::float32)) {
-        static auto kernel4 = mx::fast::metal_kernel("tqllm_qwen4_swiglu4_bf16", {"GU"}, {"Y"}, R"METAL(
+        static auto kernel4 = mx::fast::metal_kernel("tqllm_qwen4_swiglu4_bf16", {"TQ_ROWS", "GU"}, {"Y"}, R"METAL(
+    const int N = TQ_ROWS[0];
         const uint i = thread_position_in_grid.x;
         const uint ff4 = uint(FF4);
         if (i >= uint(N) * ff4) return;
@@ -235,9 +237,9 @@ inline mlx::core::array qwen4_swiglu_bf16(const mlx::core::array& gu, bool out_f
         }
 )METAL");
         const int total = n * (ff / 4);
-        return kernel4({mx::contiguous(gu)}, {{n, ff}}, {out_f16 ? mx::float16 : mx::bfloat16},
+        return kernel4({kernel_rows(n), mx::contiguous(gu)}, {{n, ff}}, {out_f16 ? mx::float16 : mx::bfloat16},
                        {total, 1, 1}, {std::min(256, total), 1, 1},
-                       {{"N", n}, {"FF4", ff / 4}, {"IS_BF16", int(is_bf16)}, {"OUT_F16", int(out_f16)}},
+                       {{"FF4", ff / 4}, {"IS_BF16", int(is_bf16)}, {"OUT_F16", int(out_f16)}},
                        std::nullopt, false, mx::Device(mx::Device::gpu))[0];
     }
     auto g = mx::slice(gu, {0, 0}, {n, ff});
@@ -386,7 +388,8 @@ inline mlx::core::array qwen4_hc_mix(const mlx::core::array& normed, const mlx::
     auto l_in = (l_mode != 0 || logits.dtype() == mx::float32) ? mx::contiguous(logits)
                                                                : mx::contiguous(mx::astype(logits, mx::float32));
     if (h % 4 == 0) {
-        static auto kernel4 = mx::fast::metal_kernel("tqllm_qwen4_hc_mix4", {"X", "L"}, {"Y"}, R"METAL(
+        static auto kernel4 = mx::fast::metal_kernel("tqllm_qwen4_hc_mix4", {"TQ_ROWS", "X", "L"}, {"Y"}, R"METAL(
+    const int N = TQ_ROWS[0];
         const uint i = thread_position_in_grid.x;
         const uint h4 = uint(H4);
         if (i >= uint(N) * h4) return;
@@ -425,12 +428,13 @@ inline mlx::core::array qwen4_hc_mix(const mlx::core::array& normed, const mlx::
         }
 )METAL");
         const int total = n * (h / 4);
-        return kernel4({std::move(x_in), std::move(l_in)},
+        return kernel4({kernel_rows(n), std::move(x_in), std::move(l_in)},
                        {{n, h}}, {o_dt}, {total, 1, 1}, {std::min(256, total), 1, 1},
-                       {{"N", n}, {"C", c}, {"H4", h / 4}, {"XMODE", x_mode}, {"LMODE", l_mode}, {"OMODE", o_mode}},
+                       {{"C", c}, {"H4", h / 4}, {"XMODE", x_mode}, {"LMODE", l_mode}, {"OMODE", o_mode}},
                        std::nullopt, false, mx::Device(mx::Device::gpu))[0];
     }
-    static auto kernel = mx::fast::metal_kernel("tqllm_qwen4_hc_mix", {"X", "L"}, {"Y"}, R"METAL(
+    static auto kernel = mx::fast::metal_kernel("tqllm_qwen4_hc_mix", {"TQ_ROWS", "X", "L"}, {"Y"}, R"METAL(
+    const int N = TQ_ROWS[0];
     const uint i = thread_position_in_grid.x;
     if (i >= uint(N) * uint(H)) return;
     const uint t = i / uint(H), j = i % uint(H);
@@ -448,9 +452,9 @@ inline mlx::core::array qwen4_hc_mix(const mlx::core::array& normed, const mlx::
     else ((device float*)Y)[i] = v;
 )METAL");
     const int total = n * h;
-    return kernel({std::move(x_in), std::move(l_in)},
+    return kernel({kernel_rows(n), std::move(x_in), std::move(l_in)},
                   {{n, h}}, {o_dt}, {total, 1, 1}, {std::min(256, total), 1, 1},
-                  {{"N", n}, {"C", c}, {"H", h}, {"XMODE", x_mode}, {"LMODE", l_mode}, {"OMODE", o_mode}},
+                  {{"C", c}, {"H", h}, {"XMODE", x_mode}, {"LMODE", l_mode}, {"OMODE", o_mode}},
                   std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 
@@ -460,7 +464,8 @@ inline mlx::core::array qwen4_hc_combine(const mlx::core::array& residual, const
     namespace mx = mlx::core;
     const int n = residual.shape(0), c = residual.shape(1), h = residual.shape(2);
     if (h % 4 == 0) {
-        static auto kernel4 = mx::fast::metal_kernel("tqllm_qwen4_hc_combine4", {"R", "B", "INJ"}, {"Y"}, R"METAL(
+        static auto kernel4 = mx::fast::metal_kernel("tqllm_qwen4_hc_combine4", {"TQ_ROWS", "R", "B", "INJ"}, {"Y"}, R"METAL(
+    const int N = TQ_ROWS[0];
         const uint i = thread_position_in_grid.x;
         const uint h4 = uint(H4);
         if (i >= uint(N) * uint(C) * h4) return;
@@ -471,13 +476,14 @@ inline mlx::core::array qwen4_hc_combine(const mlx::core::array& residual, const
         ((device float4*)Y)[i] = fma(b4, float4(scatter), r4);
 )METAL");
         const int total = n * c * (h / 4);
-        return kernel4({mx::contiguous(mx::astype(residual, mx::float32)),
+        return kernel4({kernel_rows(n), mx::contiguous(mx::astype(residual, mx::float32)),
                         mx::contiguous(mx::astype(block_out, mx::float32)),
                         mx::contiguous(mx::astype(inject, mx::float32))},
                        {{n, c, h}}, {mx::float32}, {total, 1, 1}, {std::min(256, total), 1, 1},
-                       {{"N", n}, {"C", c}, {"H4", h / 4}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+                       {{"C", c}, {"H4", h / 4}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
     }
-    static auto kernel = mx::fast::metal_kernel("tqllm_qwen4_hc_combine", {"R", "B", "INJ"}, {"Y"}, R"METAL(
+    static auto kernel = mx::fast::metal_kernel("tqllm_qwen4_hc_combine", {"TQ_ROWS", "R", "B", "INJ"}, {"Y"}, R"METAL(
+    const int N = TQ_ROWS[0];
     const uint i = thread_position_in_grid.x;
     if (i >= uint(N) * uint(C) * uint(H)) return;
     const uint t = i / (uint(C) * uint(H)), s = (i / uint(H)) % uint(C), j = i % uint(H);
@@ -485,11 +491,11 @@ inline mlx::core::array qwen4_hc_combine(const mlx::core::array& residual, const
     Y[i] = R[i] + B[size_t(t) * uint(H) + j] * scatter;
 )METAL");
     const int total = n * c * h;
-    return kernel({mx::contiguous(mx::astype(residual, mx::float32)),
+    return kernel({kernel_rows(n), mx::contiguous(mx::astype(residual, mx::float32)),
                    mx::contiguous(mx::astype(block_out, mx::float32)),
                    mx::contiguous(mx::astype(inject, mx::float32))},
                   {{n, c, h}}, {mx::float32}, {total, 1, 1}, {std::min(256, total), 1, 1},
-                  {{"N", n}, {"C", c}, {"H", h}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+                  {{"C", c}, {"H", h}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 
 // Fused hyper-connection combine + next block per-stream RMSNorm -> {residual_next, normed_next}.
@@ -649,7 +655,8 @@ inline std::pair<mlx::core::array, mlx::core::array> qwen4_ple_conv(
     auto joined = mx::concatenate({mx::astype(history, mx::float32), mx::astype(pn, mx::float32)}, 0);
     const int total = n * width;
     if (tree_parents) {
-        static auto tree_kernel = mx::fast::metal_kernel("tqllm_qwen4_ple_conv_tree", {"J", "W", "PAR"}, {"Y"}, R"METAL(
+        static auto tree_kernel = mx::fast::metal_kernel("tqllm_qwen4_ple_conv_tree", {"TQ_ROWS", "J", "W", "PAR"}, {"Y"}, R"METAL(
+    const int N = TQ_ROWS[0];
     const uint i = thread_position_in_grid.x;
     if (i >= uint(N) * uint(WIDTH)) return;
     const uint t = i / uint(WIDTH), col = i % uint(WIDTH);
@@ -673,14 +680,15 @@ inline std::pair<mlx::core::array, mlx::core::array> qwen4_ple_conv(
     }
     Y[i] = sum / (1.0f + exp(-sum));
 )METAL");
-        auto out = tree_kernel({mx::contiguous(joined), mx::contiguous(mx::astype(weight, mx::float32)), mx::contiguous(*tree_parents)},
+        auto out = tree_kernel({kernel_rows(n), mx::contiguous(joined), mx::contiguous(mx::astype(weight, mx::float32)), mx::contiguous(*tree_parents)},
                                {{n, width}}, {mx::float32}, {total, 1, 1}, {std::min(256, total), 1, 1},
-                               {{"N", n}, {"WIDTH", width}, {"TAPS", taps}, {"DIL", dilation}, {"HIST", hist}},
+                               {{"WIDTH", width}, {"TAPS", taps}, {"DIL", dilation}, {"HIST", hist}},
                                std::nullopt, false, mx::Device(mx::Device::gpu))[0];
         auto next_hist = mx::slice(joined, {n, 0}, {n + hist, width});
         return {out, next_hist};
     }
-    static auto kernel = mx::fast::metal_kernel("tqllm_qwen4_ple_conv", {"J", "W"}, {"Y"}, R"METAL(
+    static auto kernel = mx::fast::metal_kernel("tqllm_qwen4_ple_conv", {"TQ_ROWS", "J", "W"}, {"Y"}, R"METAL(
+    const int N = TQ_ROWS[0];
     const uint i = thread_position_in_grid.x;
     if (i >= uint(N) * uint(WIDTH)) return;
     const uint t = i / uint(WIDTH), col = i % uint(WIDTH);
@@ -691,9 +699,9 @@ inline std::pair<mlx::core::array, mlx::core::array> qwen4_ple_conv(
     }
     Y[i] = sum / (1.0f + exp(-sum));
 )METAL");
-    auto out = kernel({mx::contiguous(joined), mx::contiguous(mx::astype(weight, mx::float32))},
+    auto out = kernel({kernel_rows(n), mx::contiguous(joined), mx::contiguous(mx::astype(weight, mx::float32))},
                       {{n, width}}, {mx::float32}, {total, 1, 1}, {std::min(256, total), 1, 1},
-                      {{"N", n}, {"WIDTH", width}, {"TAPS", taps}, {"DIL", dilation}},
+                      {{"WIDTH", width}, {"TAPS", taps}, {"DIL", dilation}},
                       std::nullopt, false, mx::Device(mx::Device::gpu))[0];
     auto next_hist = mx::slice(joined, {n, 0}, {n + hist, width});
     return {out, next_hist};
@@ -709,7 +717,8 @@ inline std::array<mlx::core::array, 3> qwen4_attn_prep(
     if (hd != 256 || rot < 0 || rot > hd || (rot & 1) != 0 || all.shape(1) != qdim + 2 * kdim)
         throw std::invalid_argument("qwen4_attn_prep: invalid shape");
     static auto kernel = mx::fast::metal_kernel(
-        "tqllm_q4_attn_prep", {"ALL", "QN", "KN", "POS", "TH", "EPS"}, {"Q", "K", "V"}, R"METAL(
+        "tqllm_q4_attn_prep", {"TQ_ROWS", "ALL", "QN", "KN", "POS", "TH", "EPS"}, {"Q", "K", "V"}, R"METAL(
+    const int M = TQ_ROWS[0];
     const uint d = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     const uint block = threadgroup_position_in_grid.x, t = threadgroup_position_in_grid.y;
@@ -770,7 +779,7 @@ inline std::array<mlx::core::array, 3> qwen4_attn_prep(
     uint32_t th_bits = 0;
     std::memcpy(&th_bits, &theta, sizeof(th_bits));
     auto th_arr = shape_constant("q4_rope_th", {int(th_bits)}, [&] { return mx::array(&theta, {1}, mx::float32); });
-    auto res = kernel({mx::contiguous(mx::astype(all, mx::float32)),
+    auto res = kernel({kernel_rows(m), mx::contiguous(mx::astype(all, mx::float32)),
                        mx::contiguous(mx::astype(q_norm, mx::float32)),
                        mx::contiguous(mx::astype(k_norm, mx::float32)),
                        mx::contiguous(mx::astype(pos_arr, mx::int32)),
@@ -778,7 +787,7 @@ inline std::array<mlx::core::array, 3> qwen4_attn_prep(
                       {{1, heads, m, hd}, {1, kvheads, m, hd}, {1, kvheads, m, hd}},
                       {mx::float32, mx::bfloat16, mx::bfloat16},
                       {(heads + 2 * kvheads) * hd, m, 1}, {hd, 1, 1},
-                      {{"M", m}, {"H", heads}, {"KVH", kvheads}, {"HD", hd}, {"ROT", rot},
+                      {{"H", heads}, {"KVH", kvheads}, {"HD", hd}, {"ROT", rot},
                        {"QDIM", qdim}, {"KDIM", kdim}, {"ALL_S", all.shape(1)}, {"POS_ARR", int(pos_per_row)}},
                       std::nullopt, false, mx::Device(mx::Device::gpu));
     return {res[0], res[1], res[2]};
@@ -790,7 +799,8 @@ inline mlx::core::array qwen4_attn_gate(const mlx::core::array& out, const mlx::
     namespace mx = mlx::core;
     const int m = out.shape(2), out_cols = heads * hd;
     static auto kernel = mx::fast::metal_kernel(
-        "tqllm_q4_attn_gate", {"OUT", "ALL"}, {"Y"}, R"METAL(
+        "tqllm_q4_attn_gate", {"TQ_ROWS", "OUT", "ALL"}, {"Y"}, R"METAL(
+    const int M = TQ_ROWS[0];
     const uint i = thread_position_in_grid.x;
     const uint total = uint(M) * uint(H) * uint(HD);
     if (i >= total) return;
@@ -803,10 +813,10 @@ inline mlx::core::array qwen4_attn_gate(const mlx::core::array& out, const mlx::
     else ((device float*)Y)[i] = v;
 )METAL");
     const int total = m * out_cols;
-    return kernel({mx::contiguous(mx::astype(out, mx::float32)), mx::contiguous(mx::astype(all, mx::float32))},
+    return kernel({kernel_rows(m), mx::contiguous(mx::astype(out, mx::float32)), mx::contiguous(mx::astype(all, mx::float32))},
                   {{m, out_cols}}, {out_fp16 ? mx::float16 : mx::float32},
                   {total, 1, 1}, {std::min(256, total), 1, 1},
-                  {{"M", m}, {"H", heads}, {"HD", hd}, {"ALL_S", all.shape(1)}, {"OUT_FP16", int(out_fp16)}},
+                  {{"H", heads}, {"HD", hd}, {"ALL_S", all.shape(1)}, {"OUT_FP16", int(out_fp16)}},
                   std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 

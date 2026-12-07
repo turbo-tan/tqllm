@@ -144,6 +144,29 @@ void test_jinja_images() {
         R"({"messages":[{"role":"system","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]},)"
         R"({"role":"user","content":"hi"}]})", 512, "", true, false, "xhigh", &stub);
     check(!bad.ok, "jinja path refuses images outside user messages");
+    {   // reasoning_effort without enable_thinking (Hermes 12-07): a thinking level turns thinking on; off turns it off
+        check(tqserve::effort_thinks(false, false, true, "high") && tqserve::effort_thinks(false, false, true, "low") &&
+              tqserve::effort_thinks(false, false, true, "xhigh"), "a named level thinks when enable_thinking is not given");
+        check(!tqserve::effort_thinks(true, false, true, "off") && !tqserve::effort_thinks(true, false, true, "none"), "off / none stop thinking");
+        check(!tqserve::effort_thinks(false, false, true, "medium") && tqserve::effort_thinks(true, false, true, "medium"), "medium keeps the default");
+        check(!tqserve::effort_thinks(false, true, true, "high") && tqserve::effort_thinks(true, false, false, "x"), "enable_thinking wins; no effort keeps the default");
+    }
+    {   // tool-call values whose schema type is string stay text (Qwen4 brain check 12-07: machine ".44" arrived as 0.44)
+            const auto tools = tqllm::parse_json(R"([{"type":"function","function":{"name":"slot_status","parameters":{"type":"object",
+                "properties":{"machine":{"type":"string","enum":[".188",".11",".44"]},"timeout_s":{"type":"integer"},
+                "tag":{"type":["string","null"]},"level":{"enum":[1,2]},"kind":{"enum":["a","b"]}}}}}])");
+            const auto sp = tqserve::tool_string_params(tools);
+            check(sp.count("slot_status") && sp.at("slot_status") == std::set<std::string>({"machine", "tag", "kind"}),
+                  "string params: type string, [string, null] and string enums; not integer or numeric enums");
+            const std::string out = "<tool_call>\n<function=slot_status>\n<parameter=machine>\n.44\n</parameter>\n"
+                                    "<parameter=timeout_s>\n30\n</parameter>\n</function>\n</tool_call>";
+            tqserve::DecodeResult a; a.text = out; tqserve::extract_tool_calls(a, &sp);
+            check(a.tool_calls.size() == 1 && a.tool_calls[0].arguments == R"({"machine": ".44", "timeout_s": 30})",
+                  "a string-typed value that looks like a number stays a string; an integer stays a number");
+            tqserve::DecodeResult b; b.text = out; tqserve::extract_tool_calls(b);
+            check(b.tool_calls.size() == 1 && b.tool_calls[0].arguments == R"({"machine": 0.44, "timeout_s": 30})",
+                  "without a schema: the old JSON-or-string rule");
+    }
     {  // Inkling-2 (keep_high): the server default effort "high" with thinking on parses on the Jinja path
         auto & so = tqserve::serve_options();
         const bool kh = so.keep_high;

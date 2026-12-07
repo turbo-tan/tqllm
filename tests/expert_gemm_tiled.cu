@@ -56,12 +56,19 @@ static void run(uint32_t type, int rows, int cols, bool per_expert) {
             const float g = 0.02f; std::memcpy(raw.data() + b, &g, 4); std::memset(raw.data() + b + 4, 0x38, 8);
             continue;
         }
+        if (type == GGML_IQ1_M) {  // FP16 d scattered over top nibbles of scales[0..3] at offset 48
+            uint16_t hu = 0; std::memcpy(&hu, &half, 2);
+            uint16_t sc[4]; std::memcpy(sc, raw.data() + b + 48, 8);
+            for (int j = 0; j < 4; ++j) sc[j] = uint16_t((sc[j] & 0x0FFFu) | (((hu >> (4 * j)) & 0xFu) << 12));
+            std::memcpy(raw.data() + b + 48, sc, 8);
+            continue;
+        }
         std::memcpy(raw.data() + b, &half, 2);
         if (type == GGML_Q4_K) std::memcpy(raw.data() + b + 2, &half, 2);  // Q4_K: d and dmin are both FP16 scales
     }
     std::vector<std::unique_ptr<Device<char>>> owned;
     Upload up = [&](const void * h, size_t nb) { owned.push_back(std::make_unique<Device<char>>(nb)); check(cudaMemcpy(owned.back()->p, h, nb, cudaMemcpyHostToDevice)); return (const void *)owned.back()->p; };
-    const auto * format = weight_format(type); require(format, "format");
+    const auto * format = expert_weight_format(type); require(format, "format");
     const Mat m = format->load(raw, experts * rows, cols, up, nullptr);
     // reference: the dedup matvec, or the per-assignment expert matvec for formats without one (IQ1_S, IQ2_XXS)
     const bool dedup = m.fmt->has_expert_dedup();
@@ -156,9 +163,12 @@ int main() {
             run(GGML_IQ3_S, 64, 512, pe);
             run(GGML_IQ2_S, 48, 256, pe);
             run(GGML_IQ1_S, 64, 512, pe);    // MiniMax-M3.1-Flash experts (layers 8-54), batched prefill
+            run(GGML_IQ1_M, 64, 512, pe);    // GSQ-RCO low-bit routed experts (blk.1 IQ1_M)
             run(GGML_IQ2_XXS, 64, 512, pe);  // MiniMax experts (layers 3-7, 55-59); Flash-Next GSQ-RCO gate/up
             run(GGML_IQ2_XS, 64, 512, pe);   // Flash-Next GSQ-RCO gate/up (layers 0, 2, 4, 5, 9, ...)
             run(GGML_Q4_K, 64, 512, pe);
+            run(GGML_Q5_0, 64, 512, pe);     // Q5_0 -> I8H (15), scale per 16, tiled
+            run(GGML_Q8_0, 64, 512, pe);     // Q8_0 -> Q8E (18), scale per 32, tiled
             run(GGML_NVFP4G, 64, 512, pe);  // NVIDIA's Flash-Next NVFP4 experts (NVF4)
         }
         std::puts("expert gemm tiled PASS");

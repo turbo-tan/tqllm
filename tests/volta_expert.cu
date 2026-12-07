@@ -15,6 +15,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 
 #include <algorithm>
 #include <cmath>
@@ -243,6 +244,133 @@ void test_format(const Fmt & f) {
         ++failures;
     }
 }
+
+void test_volta_tc_prefill() {
+    if (tqllm::has_mma_m16n8()) return;
+    struct Trip { Fmt g, u, d; const char * label; };
+    const Fmt kQ4K{12, "Q4_K", 144, 256, 0}, kQ5K{13, "Q5_K", 176, 256, 0}, kQ6K{14, "Q6_K", 210, 256, 208};
+    const Fmt kQ8{8, "Q8_0", 34, 32, 0}, kIq4x{23, "IQ4_XS", 136, 256, 0}, kIq4n{20, "IQ4_NL", 18, 32, 0};
+    const Fmt kIq3x{18, "IQ3_XXS", 98, 256, 0}, kIq3s{21, "IQ3_S", 110, 256, 0}, kIq2s{22, "IQ2_S", 82, 256, 0};
+    const Trip trips[] = {
+        {kIq4x, kIq4x, kQ4K, "UD-IQ4_XS (IQ4_XS+Q4_K)"},
+        {kQ8, kQ8, kQ8, "UD-Q8_K_XL (Q8_0)"},
+        {kQ5K, kQ5K, kQ5K, "Q5_K"},
+        {kIq3s, kIq3x, kIq2s, "IQ3_S+IQ3_XXS+IQ2_S"},
+        {kQ6K, kQ4K, kIq4n, "Q6_K+Q4_K+IQ4_NL"},
+    };
+    const int E = 6, ff = 256, h = 512, np = 70, topk = 3, A = np * topk;
+    std::normal_distribution<float> nd(0.f, 0.125f);
+    std::vector<__half> x(size_t(np) * h);
+    for (auto & v : x) v = __float2half(nd(rng));
+    std::vector<int> pid(A);
+    for (int a = 0; a < A; ++a) pid[size_t(a)] = int((a * 5 + a / topk) % E);
+    const __half * dx = dev(x);
+    const int * dpid = dev(pid);
+    int * d_cnts = static_cast<int *>(dmalloc(E * 4)), * d_grps = static_cast<int *>(dmalloc(size_t(E) * np * 4));
+    tqllm_cuda::moe_group(dpid, d_cnts, d_grps, E, np, topk, nullptr);
+    std::vector<int> h_cnts(E);
+    cudaMemcpy(h_cnts.data(), d_cnts, E * 4, cudaMemcpyDeviceToHost);
+    auto * ed = static_cast<__nv_bfloat16 *>(dmalloc(size_t(A) * h * 2));
+    cublasHandle_t handle = nullptr;
+    cublasCreate(&handle);
+    auto up = [](const void * p, size_t s) { return upload(p, s); };
+    for (const auto & tr : trips) {
+        const auto rg_raw = raw_blocks(tr.g, int64_t(E) * ff * (h / tr.g.bw));
+        const auto ru_raw = raw_blocks(tr.u, int64_t(E) * ff * (h / tr.u.bw));
+        const auto rd_raw = raw_blocks(tr.d, int64_t(E) * h * (ff / tr.d.bw));
+        const tqllm::Mat mg = tqllm::expert_weight_format(tr.g.type)->load(rg_raw, E * ff, h, up, nullptr);
+        const tqllm::Mat mu = tqllm::expert_weight_format(tr.u.type)->load(ru_raw, E * ff, h, up, nullptr);
+        const tqllm::Mat md = tqllm::expert_weight_format(tr.d.type)->load(rd_raw, E * h, ff, up, nullptr);
+        std::vector<float> Wg(size_t(E) * ff * h), Wu(Wg.size()), Wd(size_t(E) * h * ff);
+        tqllm::dequantize_host(tr.g.type, rg_raw.data(), Wg.data(), int64_t(Wg.size()));
+        tqllm::dequantize_host(tr.u.type, ru_raw.data(), Wu.data(), int64_t(Wu.size()));
+        tqllm::dequantize_host(tr.d.type, rd_raw.data(), Wd.data(), int64_t(Wd.size()));
+        std::vector<double> want(size_t(A) * h, 0.0);
+        for (int a = 0; a < A; ++a) {
+            const int e = pid[size_t(a)], tok = a / topk;
+            std::vector<double> mid(ff);
+            for (int r = 0; r < ff; ++r) {
+                double sg = 0, su = 0;
+                for (int c = 0; c < h; ++c) {
+                    const double xv = __half2float(x[size_t(tok) * h + c]);
+                    sg += double(Wg[(size_t(e) * ff + r) * h + c]) * xv;
+                    su += double(Wu[(size_t(e) * ff + r) * h + c]) * xv;
+                }
+                mid[size_t(r)] = (sg / (1.0 + std::exp(-sg))) * su;
+            }
+            for (int r = 0; r < h; ++r) {
+                double sd = 0;
+                for (int c = 0; c < ff; ++c) sd += double(Wd[(size_t(e) * h + r) * ff + c]) * mid[size_t(c)];
+                want[size_t(a) * h + r] = sd;
+            }
+        }
+        cudaMemset(ed, 0, size_t(A) * h * 2);
+        const bool ok = tqllm_cuda::volta::ex_volta_prefill_pass(handle,
+            mg.fmt->u4h_id(), static_cast<const uint8_t *>(mg.p), mg.aux,
+            mu.fmt->u4h_id(), static_cast<const uint8_t *>(mu.p), mu.aux,
+            md.fmt->u4h_id(), static_cast<const uint8_t *>(md.p), md.aux,
+            dx, ed, ff, h, topk, h_cnts.data(), d_grps, np, E, nullptr);
+        check(ok, std::string("TC prefill pass ran: ") + tr.label, ok ? 0.0 : 1.0);
+        const auto got = down_bf(ed, size_t(A) * h);
+        const double err = rel_rms(got, want);
+        check(err < 6e-3, std::string("TC prefill pass vs CPU (rel RMS): ") + tr.label, err);
+    }
+    cublasDestroy(handle);
+}
+
+// An expert's output must not depend on the experts that share its pass (--exact on: the banks' contents decide which
+// experts a prefill pass holds, so the old bucketed pass changed the text with the request history). Each expert alone in
+// a pass gives the same bits as all experts together, at the model's shapes (Qwen4-35B-A3B: h 2048, ff 512).
+void test_volta_tc_prefill_invariant() {
+    if (tqllm::has_mma_m16n8()) return;
+    const Fmt kQ4K{12, "Q4_K", 144, 256, 0}, kIq4x{23, "IQ4_XS", 136, 256, 0};
+    const int E = 8, ff = 512, h = 2048, topk = 2;
+    const int want_cnt[E] = {300, 150, 75, 70, 40, 36, 20, 9};  // 70 / 36 share a bucket with 75 / 40 in the old pass
+    std::vector<int> pid;
+    for (int e = 0; e < E; ++e) for (int i = 0; i < want_cnt[e]; ++i) pid.push_back(e);
+    if (pid.size() % topk) pid.push_back(0);
+    std::shuffle(pid.begin(), pid.end(), rng);
+    const int A = int(pid.size()), np = A / topk;
+    std::normal_distribution<float> nd(0.f, 0.125f);
+    std::vector<__half> x(size_t(np) * h);
+    for (auto & v : x) v = __float2half(nd(rng));
+    const __half * dx = dev(x);
+    const int * dpid = dev(pid);
+    int * d_cnts = static_cast<int *>(dmalloc(E * 4)), * d_grps = static_cast<int *>(dmalloc(size_t(E) * np * 4));
+    tqllm_cuda::moe_group(dpid, d_cnts, d_grps, E, np, topk, nullptr);
+    std::vector<int> cnt(E);
+    cudaMemcpy(cnt.data(), d_cnts, E * 4, cudaMemcpyDeviceToHost);
+    auto up = [](const void * p, size_t s) { return upload(p, s); };
+    const auto rg = raw_blocks(kIq4x, int64_t(E) * ff * (h / kIq4x.bw)), ru = raw_blocks(kIq4x, int64_t(E) * ff * (h / kIq4x.bw));
+    const auto rd = raw_blocks(kQ4K, int64_t(E) * h * (ff / kQ4K.bw));
+    const tqllm::Mat mg = tqllm::expert_weight_format(kIq4x.type)->load(rg, E * ff, h, up, nullptr);
+    const tqllm::Mat mu = tqllm::expert_weight_format(kIq4x.type)->load(ru, E * ff, h, up, nullptr);
+    const tqllm::Mat md = tqllm::expert_weight_format(kQ4K.type)->load(rd, E * h, ff, up, nullptr);
+    auto * ed = static_cast<__nv_bfloat16 *>(dmalloc(size_t(A) * h * 2));
+    cublasHandle_t handle = nullptr;
+    cublasCreate(&handle);
+    auto pass = [&](const std::vector<int> & counts) {
+        cudaMemset(ed, 0, size_t(A) * h * 2);
+        const bool ok = tqllm_cuda::volta::ex_volta_prefill_pass(handle,
+            mg.fmt->u4h_id(), static_cast<const uint8_t *>(mg.p), mg.aux, mu.fmt->u4h_id(), static_cast<const uint8_t *>(mu.p), mu.aux,
+            md.fmt->u4h_id(), static_cast<const uint8_t *>(md.p), md.aux, dx, ed, ff, h, topk, counts.data(), d_grps, np, E, nullptr);
+        std::vector<uint16_t> out(size_t(A) * h);
+        cudaMemcpy(out.data(), ed, out.size() * 2, cudaMemcpyDeviceToHost);
+        return std::make_pair(ok, out);
+    };
+    const auto all = pass(cnt);
+    check(all.first, "TC prefill pass ran (all experts)", all.first ? 0.0 : 1.0);
+    for (int e = 0; e < E; ++e) {
+        std::vector<int> one(E, 0); one[size_t(e)] = cnt[size_t(e)];
+        const auto solo = pass(one);
+        size_t diff = 0;
+        for (int a = 0; a < A; ++a)
+            if (pid[size_t(a)] == e && std::memcmp(&solo.second[size_t(a) * h], &all.second[size_t(a) * h], size_t(h) * 2)) ++diff;
+        check(solo.first && diff == 0, "TC prefill pass: expert " + std::to_string(e) + " (" + std::to_string(cnt[size_t(e)]) +
+              " tokens) alone == beside the others, bitwise", solo.first ? double(diff) : 1.0);
+    }
+    cublasDestroy(handle);
+}
 }  // namespace
 
 int main() {
@@ -252,6 +380,8 @@ int main() {
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
     std::printf("sm_%d%d: %s\n", major, minor, tqllm::has_mma_m16n8() ? "routed = sm_80 kernels" : "routed = Volta kernels");
     for (const auto & f : kFmts) test_format(f);
+    test_volta_tc_prefill();
+    test_volta_tc_prefill_invariant();
     // the expert prefill offers MMQ only where its kernels have device code (sm_80+); a V100 that took it got layers whose
     // expert output was never written (Qwen4-35B-A3B UD-IQ4_XS: garbage text from layer 0 on)
     for (int fmt : {1, 4, 5, 6, 13, 14})

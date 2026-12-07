@@ -422,40 +422,49 @@ __global__ void __launch_bounds__(128) i8h_gate_up_swiglu_mr_k(
 void i8h_gate_up_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu, const __half * su, const __half * xh,
                         float * y, __half * yh, int rows, int k, int ncols, cudaStream_t s) {
     if (k % 64) throw std::invalid_argument("i8h_gate_up_swiglu: k must be a multiple of 64");
+    if (ncols < 1) throw std::invalid_argument("i8h_gate_up_swiglu: ncols must be >= 1");
     const bool one_row = rows < 1024;
-    if (!one_row && ncols >= 3) {
-        constexpr int R = 2;
-        const int grid_r = (rows + 4 * R - 1) / (4 * R);
-        auto launch_mr = [&](auto tag) {
-            constexpr int N = decltype(tag)::value;
-            i8h_gate_up_swiglu_mr_k<R, N><<<grid_r, 128, 0, s>>>(wg, sg, wu, su, xh, y, yh, rows, k);
-        };
-        switch (ncols) {
-            case 3: launch_mr(std::integral_constant<int, 3>{}); return;
-            case 4: launch_mr(std::integral_constant<int, 4>{}); return;
-            case 5: launch_mr(std::integral_constant<int, 5>{}); return;
-            case 6: launch_mr(std::integral_constant<int, 6>{}); return;
-            case 7: launch_mr(std::integral_constant<int, 7>{}); return;
-            case 8: launch_mr(std::integral_constant<int, 8>{}); return;
-            default: throw std::invalid_argument("i8h_gate_up_swiglu: 1..8 columns");
-        }
+    if (ncols == 1 && one_row) {
+        i8h_fast_swiglu_1col(wg, sg, wu, su, xh, y, yh, rows, k, s);
+        return;
     }
-    const int grid = one_row ? rows : (rows + 3) / 4;
-    auto launch = [&](auto tag) {
-        constexpr int N = decltype(tag)::value;
-        if (one_row) i8h_gate_up_swiglu_k<N, true><<<grid, 64, 0, s>>>(wg, sg, wu, su, xh, y, yh, rows, k);
-        else i8h_gate_up_swiglu_k<N, false><<<grid, 128, 0, s>>>(wg, sg, wu, su, xh, y, yh, rows, k);
-    };
-    switch (ncols) {
-        case 1: launch(std::integral_constant<int, 1>{}); break;
-        case 2: launch(std::integral_constant<int, 2>{}); break;
-        case 3: launch(std::integral_constant<int, 3>{}); break;
-        case 4: launch(std::integral_constant<int, 4>{}); break;
-        case 5: launch(std::integral_constant<int, 5>{}); break;
-        case 6: launch(std::integral_constant<int, 6>{}); break;
-        case 7: launch(std::integral_constant<int, 7>{}); break;
-        case 8: launch(std::integral_constant<int, 8>{}); break;
-        default: throw std::invalid_argument("i8h_gate_up_swiglu: 1..8 columns");
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = std::min(8, ncols - c0);
+        const __half * xc = xh + int64_t(c0) * k;
+        float * yc = y + int64_t(c0) * rows;
+        __half * yhc = yh ? yh + int64_t(c0) * rows : nullptr;
+        if (!one_row && nc >= 3) {
+            constexpr int R = 2;
+            const int grid_r = (rows + 4 * R - 1) / (4 * R);
+            auto launch_mr = [&](auto tag) {
+                constexpr int N = decltype(tag)::value;
+                i8h_gate_up_swiglu_mr_k<R, N><<<grid_r, 128, 0, s>>>(wg, sg, wu, su, xc, yc, yhc, rows, k);
+            };
+            switch (nc) {
+                case 3: launch_mr(std::integral_constant<int, 3>{}); continue;
+                case 4: launch_mr(std::integral_constant<int, 4>{}); continue;
+                case 5: launch_mr(std::integral_constant<int, 5>{}); continue;
+                case 6: launch_mr(std::integral_constant<int, 6>{}); continue;
+                case 7: launch_mr(std::integral_constant<int, 7>{}); continue;
+                case 8: launch_mr(std::integral_constant<int, 8>{}); continue;
+            }
+        }
+        const int grid = one_row ? rows : (rows + 3) / 4;
+        auto launch = [&](auto tag) {
+            constexpr int N = decltype(tag)::value;
+            if (one_row) i8h_gate_up_swiglu_k<N, true><<<grid, 64, 0, s>>>(wg, sg, wu, su, xc, yc, yhc, rows, k);
+            else i8h_gate_up_swiglu_k<N, false><<<grid, 128, 0, s>>>(wg, sg, wu, su, xc, yc, yhc, rows, k);
+        };
+        switch (nc) {
+            case 1: launch(std::integral_constant<int, 1>{}); break;
+            case 2: launch(std::integral_constant<int, 2>{}); break;
+            case 3: launch(std::integral_constant<int, 3>{}); break;
+            case 4: launch(std::integral_constant<int, 4>{}); break;
+            case 5: launch(std::integral_constant<int, 5>{}); break;
+            case 6: launch(std::integral_constant<int, 6>{}); break;
+            case 7: launch(std::integral_constant<int, 7>{}); break;
+            case 8: launch(std::integral_constant<int, 8>{}); break;
+        }
     }
 }
 
@@ -502,17 +511,27 @@ __global__ void __launch_bounds__(128) i8h_matvec_fast_split_k(
 void i8h_matvec_fast_split(const int8_t * w8, const __half * sc, const __half * xh, __half * lowh, float * inject,
                            int lr, int streams, int k, int ncols, cudaStream_t s) {
     if (k % 64) throw std::invalid_argument("i8h_matvec_fast_split: k must be a multiple of 64");
+    if (ncols < 1) throw std::invalid_argument("i8h_matvec_fast_split: ncols must be >= 1");
+    if (ncols == 1) {
+        i8h_fast_split_1col(w8, sc, xh, lowh, inject, lr, streams, k, s);
+        return;
+    }
     const int grid = lr + streams;
-    switch (ncols) {
-        case 1: i8h_matvec_fast_split_k<1><<<grid, 128, 0, s>>>(w8, sc, xh, lowh, inject, lr, streams, k); break;
-        case 2: i8h_matvec_fast_split_k<2><<<grid, 128, 0, s>>>(w8, sc, xh, lowh, inject, lr, streams, k); break;
-        case 3: i8h_matvec_fast_split_k<3><<<grid, 128, 0, s>>>(w8, sc, xh, lowh, inject, lr, streams, k); break;
-        case 4: i8h_matvec_fast_split_k<4><<<grid, 128, 0, s>>>(w8, sc, xh, lowh, inject, lr, streams, k); break;
-        case 5: i8h_matvec_fast_split_k<5><<<grid, 128, 0, s>>>(w8, sc, xh, lowh, inject, lr, streams, k); break;
-        case 6: i8h_matvec_fast_split_k<6><<<grid, 128, 0, s>>>(w8, sc, xh, lowh, inject, lr, streams, k); break;
-        case 7: i8h_matvec_fast_split_k<7><<<grid, 128, 0, s>>>(w8, sc, xh, lowh, inject, lr, streams, k); break;
-        case 8: i8h_matvec_fast_split_k<8><<<grid, 128, 0, s>>>(w8, sc, xh, lowh, inject, lr, streams, k); break;
-        default: throw std::invalid_argument("i8h_matvec_fast_split: 1..8 columns");
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = std::min(8, ncols - c0);
+        const __half * xc = xh + int64_t(c0) * k;
+        __half * lc = lowh + int64_t(c0) * lr;
+        float * ic = inject + int64_t(c0) * streams;
+        switch (nc) {
+            case 1: i8h_matvec_fast_split_k<1><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
+            case 2: i8h_matvec_fast_split_k<2><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
+            case 3: i8h_matvec_fast_split_k<3><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
+            case 4: i8h_matvec_fast_split_k<4><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
+            case 5: i8h_matvec_fast_split_k<5><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
+            case 6: i8h_matvec_fast_split_k<6><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
+            case 7: i8h_matvec_fast_split_k<7><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
+            case 8: i8h_matvec_fast_split_k<8><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
+        }
     }
 }
 
@@ -634,40 +653,45 @@ __global__ void __launch_bounds__(128) i8h_matvec_fast_pair_mr_k(
 void i8h_matvec_fast_pair(const int8_t * wa, const __half * sa, const int8_t * wb, const __half * sb,
                           const __half * xh, float * ya, float * yb, int rows, int k, int ncols, cudaStream_t s) {
     if (k % 64) throw std::invalid_argument("i8h_matvec_fast_pair: k must be a multiple of 64");
-    const bool one_row = rows < 256;
-    if (!one_row && rows >= 512 && ncols >= 3) {
-        constexpr int R = 4;
-        const dim3 grid(unsigned((rows + 4 * R - 1) / (4 * R)), 2u);
-        auto launch_mr = [&](auto tag) {
-            constexpr int N = decltype(tag)::value;
-            i8h_matvec_fast_pair_mr_k<R, N><<<grid, 128, 0, s>>>(wa, sa, wb, sb, xh, ya, yb, rows, k);
-        };
-        switch (ncols) {
-            case 3: launch_mr(std::integral_constant<int, 3>{}); return;
-            case 4: launch_mr(std::integral_constant<int, 4>{}); return;
-            case 5: launch_mr(std::integral_constant<int, 5>{}); return;
-            case 6: launch_mr(std::integral_constant<int, 6>{}); return;
-            case 7: launch_mr(std::integral_constant<int, 7>{}); return;
-            case 8: launch_mr(std::integral_constant<int, 8>{}); return;
-            default: throw std::invalid_argument("i8h_matvec_fast_pair: 1..8 columns");
+    if (ncols < 1) throw std::invalid_argument("i8h_matvec_fast_pair: ncols must be >= 1");
+    const bool one_row = rows < 1024;
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = std::min(8, ncols - c0);
+        const __half * xc = xh + int64_t(c0) * k;
+        float * yac = ya + int64_t(c0) * rows;
+        float * ybc = yb + int64_t(c0) * rows;
+        if (!one_row && rows >= 512 && nc >= 3) {
+            constexpr int R = 4;
+            const dim3 grid(unsigned((rows + 4 * R - 1) / (4 * R)), 2u);
+            auto launch_mr = [&](auto tag) {
+                constexpr int N = decltype(tag)::value;
+                i8h_matvec_fast_pair_mr_k<R, N><<<grid, 128, 0, s>>>(wa, sa, wb, sb, xc, yac, ybc, rows, k);
+            };
+            switch (nc) {
+                case 3: launch_mr(std::integral_constant<int, 3>{}); continue;
+                case 4: launch_mr(std::integral_constant<int, 4>{}); continue;
+                case 5: launch_mr(std::integral_constant<int, 5>{}); continue;
+                case 6: launch_mr(std::integral_constant<int, 6>{}); continue;
+                case 7: launch_mr(std::integral_constant<int, 7>{}); continue;
+                case 8: launch_mr(std::integral_constant<int, 8>{}); continue;
+            }
         }
-    }
-    const dim3 grid(unsigned(one_row ? rows : (rows + 3) / 4), 2u);
-    auto launch = [&](auto tag) {
-        constexpr int N = decltype(tag)::value;
-        if (one_row) i8h_matvec_fast_pair_k<N, true><<<grid, 128, 0, s>>>(wa, sa, wb, sb, xh, ya, yb, rows, k);
-        else i8h_matvec_fast_pair_k<N, false><<<grid, 128, 0, s>>>(wa, sa, wb, sb, xh, ya, yb, rows, k);
-    };
-    switch (ncols) {
-        case 1: launch(std::integral_constant<int, 1>{}); break;
-        case 2: launch(std::integral_constant<int, 2>{}); break;
-        case 3: launch(std::integral_constant<int, 3>{}); break;
-        case 4: launch(std::integral_constant<int, 4>{}); break;
-        case 5: launch(std::integral_constant<int, 5>{}); break;
-        case 6: launch(std::integral_constant<int, 6>{}); break;
-        case 7: launch(std::integral_constant<int, 7>{}); break;
-        case 8: launch(std::integral_constant<int, 8>{}); break;
-        default: throw std::invalid_argument("i8h_matvec_fast_pair: 1..8 columns");
+        const dim3 grid(unsigned(one_row ? rows : (rows + 3) / 4), 2u);
+        auto launch = [&](auto tag) {
+            constexpr int N = decltype(tag)::value;
+            if (one_row) i8h_matvec_fast_pair_k<N, true><<<grid, 128, 0, s>>>(wa, sa, wb, sb, xc, yac, ybc, rows, k);
+            else i8h_matvec_fast_pair_k<N, false><<<grid, 128, 0, s>>>(wa, sa, wb, sb, xc, yac, ybc, rows, k);
+        };
+        switch (nc) {
+            case 1: launch(std::integral_constant<int, 1>{}); break;
+            case 2: launch(std::integral_constant<int, 2>{}); break;
+            case 3: launch(std::integral_constant<int, 3>{}); break;
+            case 4: launch(std::integral_constant<int, 4>{}); break;
+            case 5: launch(std::integral_constant<int, 5>{}); break;
+            case 6: launch(std::integral_constant<int, 6>{}); break;
+            case 7: launch(std::integral_constant<int, 7>{}); break;
+            case 8: launch(std::integral_constant<int, 8>{}); break;
+        }
     }
 }
 

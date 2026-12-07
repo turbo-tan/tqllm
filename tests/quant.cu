@@ -899,6 +899,14 @@ int main() {
         return [&, bb, doff](uint8_t * blk) {
             for (int i = 0; i < bb; ++i) blk[i] = uint8_t(byte(g));
             const __half d = __float2half(0.0004f * (1 + byte(g) % 40));
+            if (doff == 48) {
+                uint16_t hu = 0, sc[4];
+                std::memcpy(&hu, &d, 2);
+                std::memcpy(sc, blk + 48, 8);
+                for (int j = 0; j < 4; ++j) sc[j] = uint16_t((sc[j] & 0x0FFFu) | (((hu >> (4 * j)) & 0xFu) << 12));
+                std::memcpy(blk + 48, sc, 8);
+                return;
+            }
             std::memcpy(blk + doff, &d, 2);
             if (doff == 80) std::memcpy(blk + 82, &d, 2);  // Q2_K dmin
         };
@@ -907,6 +915,7 @@ int main() {
     ud_case("iq2xs_IQ2W", 17, 256, 74, 40, 768, ud_fill(74, 0));
     ud_case("iq2s_IQ2S", 22, 256, 82, 40, 768, ud_fill(82, 0));
     ud_case("iq1s_IQ1S", 19, 256, 50, 40, 768, ud_fill(50, 0));
+    ud_case("iq1m_IQ1M", 29, 256, 56, 40, 768, ud_fill(56, 48));
     ud_case("q2k_K2", 10, 256, 84, 40, 768, ud_fill(84, 80));
     ud_case("iq4xs_IQ4N", 23, 256, 136, 40, 768, ud_fill(136, 0));
     ud_case("q80_I8H", 8, 32, 34, 40, 768, ud_fill(34, 0));

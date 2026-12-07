@@ -415,7 +415,26 @@ __attribute__((target("avx2,fma,f16c"))) static void cpu_prepare_x(const float *
     }
 }
 // x as int8 per 32-block with one scale (CPU numerics)
+__attribute__((target("avx2,fma"))) static void cpu_quant_q8_avx2(const float * x, int n, int8_t * q, float * d) {
+    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    for (int b = 0; b < n / 32; ++b) {
+        __m256 v[4], m = _mm256_setzero_ps();
+        for (int i = 0; i < 4; ++i) {
+            v[i] = _mm256_loadu_ps(x + b * 32 + 8 * i);
+            m = _mm256_max_ps(m, _mm256_and_ps(v[i], absmask));
+        }
+        __m128 l = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+        l = _mm_max_ps(l, _mm_movehl_ps(l, l)); l = _mm_max_ss(l, _mm_shuffle_ps(l, l, 1));
+        const float mx = _mm_cvtss_f32(l), sc = mx / 127.f; d[b] = sc;
+        const __m256 inv = _mm256_set1_ps(sc > 0.f ? 1.f / sc : 0.f);
+        __m256i i32[4]; for (int i = 0; i < 4; ++i) i32[i] = _mm256_cvtps_epi32(_mm256_mul_ps(v[i], inv));
+        const __m256i p16a = _mm256_packs_epi32(i32[0], i32[1]), p16b = _mm256_packs_epi32(i32[2], i32[3]);
+        const __m256i p8 = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p16a, p16b), _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(q + b * 32), p8);
+    }
+}
 inline void cpu_quant_q8(const float * x, int n, int8_t * q, float * d) {
+    if (cpu_tqt_has_avx2() && n % 32 == 0) { cpu_quant_q8_avx2(x, n, q, d); return; }
     for (int b = 0; b < n / 32; ++b) {
         float m = 0.f; for (int j = 0; j < 32; ++j) m = std::max(m, std::fabs(x[b * 32 + j]));
         const float s = m / 127.f, inv = s > 0.f ? 1.f / s : 0.f; d[b] = s;
@@ -622,6 +641,58 @@ __attribute__((target("avx2,fma"))) static void cpu_dot_iq4nl_dev_q8_mc(const ch
     }
     for (int c = 0; c < nc; ++c) out[c] = cpu_hsum(acc[c]);
 }
+// Q8E (fmt 18: 1 fp16 scale per 32), I8H (fmt 15: 2 fp16 scales per 32) straight from pinned device layout, and GGUF Q8_0 fallback
+__attribute__((target("avx2,fma"))) static void cpu_dot_q8e_dev_q8_mc(const char * dev, const void * aux, int r, int nb, bool tiled,
+                                                                      const int8_t * const * xqc, const float * const * xdc, int nc, float * out) {
+    const uint16_t * dh = reinterpret_cast<const uint16_t *>(aux) + int64_t(r) * nb;
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (int b = 0; b < nb; ++b) {
+        __half_raw hr; hr.x = dh[b]; const float d = __half2float(__half(hr));
+        const __m256i wv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(dev + cpu_block_off(r, b, nb, 32, tiled)));
+        const __m256i wa = _mm256_sign_epi8(wv, wv);
+        for (int c = 0; c < nc; ++c) {
+            const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xqc[c] + b * 32));
+            const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(xv, wv)), ones);
+            acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(d * xdc[c][b]), _mm256_cvtepi32_ps(p32), acc[c]);
+        }
+    }
+    for (int c = 0; c < nc; ++c) out[c] = cpu_hsum(acc[c]);
+}
+__attribute__((target("avx2,fma"))) static void cpu_dot_i8h_dev_q8_mc(const char * dev, const void * aux, int r, int nb, bool tiled,
+                                                                      const int8_t * const * xqc, const float * const * xdc, int nc, float * out) {
+    const uint16_t * dh = reinterpret_cast<const uint16_t *>(aux) + int64_t(r) * nb * 2;
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (int b = 0; b < nb; ++b) {
+        __half_raw h0, h1; h0.x = dh[2 * b]; h1.x = dh[2 * b + 1];
+        const float d0 = __half2float(__half(h0)), d1 = __half2float(__half(h1));
+        const __m256 dd = _mm256_setr_ps(d0, d0, d0, d0, d1, d1, d1, d1);
+        const __m256i wv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(dev + cpu_block_off(r, b, nb, 32, tiled)));
+        const __m256i wa = _mm256_sign_epi8(wv, wv);
+        for (int c = 0; c < nc; ++c) {
+            const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xqc[c] + b * 32));
+            const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(xv, wv)), ones);
+            acc[c] = _mm256_fmadd_ps(_mm256_mul_ps(dd, _mm256_set1_ps(xdc[c][b])), _mm256_cvtepi32_ps(p32), acc[c]);
+        }
+    }
+    for (int c = 0; c < nc; ++c) out[c] = cpu_hsum(acc[c]);
+}
+__attribute__((target("avx2,fma"))) static void cpu_dot_q8_0_q8_mc(const uint8_t * w, const int8_t * const * xqc, const float * const * xdc, int nc, int nblocks, float * out) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (int b = 0; b < nblocks; ++b, w += 34) {
+        const float d = cpu_h2f(w);
+        const __m256i wv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w + 2));
+        const __m256i wa = _mm256_sign_epi8(wv, wv);
+        for (int c = 0; c < nc; ++c) {
+            const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xqc[c] + b * 32));
+            const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(xv, wv)), ones);
+            acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(d * xdc[c][b]), _mm256_cvtepi32_ps(p32), acc[c]);
+        }
+    }
+    for (int c = 0; c < nc; ++c) out[c] = cpu_hsum(acc[c]);
+}
 // int8 activation per 32 block in the device IQ4_NL order: even elements, then odd
 inline void cpu_permute_nl(const int8_t * xq, int n, int8_t * out) {
     for (int b = 0; b < n / 32; ++b) for (int i = 0; i < 16; ++i) { out[b * 32 + i] = xq[b * 32 + 2 * i]; out[b * 32 + 16 + i] = xq[b * 32 + 2 * i + 1]; }
@@ -691,6 +762,15 @@ inline const char * cpu_gguf_row(int fmt, const char * dev, const char * aux, in
                 auto e = [&](int i) { return (d[i / 2] >> (4 * (i & 1))) & 0xF; };
                 for (int i = 0; i < 16; ++i) o[8 + ib * 16 + i] = uint8_t(e(i) | (e(i + 16) << 4));
             }
+        }
+        return out;
+    }
+    if (fmt == 15 || fmt == 18) {  // I8H (15: 2 scales/32) / Q8E (18: 1 scale/32) -> Q8_0 (34 B per 32: fp16 d, int8[32])
+        const auto * dh = reinterpret_cast<const uint16_t *>(aux) + int64_t(r) * (fmt == 15 ? nb * 2 : nb);
+        for (int s = 0; s < nb; ++s) {
+            uint8_t * o = reinterpret_cast<uint8_t *>(out) + s * 34;
+            std::memcpy(o, dh + (fmt == 15 ? 2 * s : s), 2);
+            std::memcpy(o + 2, blk32(s, 32), 32);
         }
         return out;
     }
@@ -823,11 +903,14 @@ private:
             for (int m = 0; m < 2; ++m) {
                 const bool tqt = j.type[m] == GGML_TQT && hidden_ % 128 == 0;
                 const bool tqt_packed = tqt && j.dev[m] && j.aux[m];
-                const DotQ8 fast = tqt || hidden_ % 256 ? nullptr : j.type[m] == 18 ? cpu_dot_iq3xxs_q8 : j.type[m] == 21 ? cpu_dot_iq3s_q8 : j.type[m] == 22 ? cpu_dot_iq2s_q8 : nullptr;
+                const bool q8_dev = !tqt && j.dev[m] && j.aux[m] && (j.fmt[m] == 18 || j.fmt[m] == 15) && hidden_ % 32 == 0;
+                const bool q8_raw = !tqt && !q8_dev && j.type[m] == GGML_Q8_0 && hidden_ % 32 == 0;
+                const DotQ8 fast = (tqt || q8_dev || q8_raw || hidden_ % 256) ? nullptr : j.type[m] == 18 ? cpu_dot_iq3xxs_q8 : j.type[m] == 21 ? cpu_dot_iq3s_q8 : j.type[m] == 22 ? cpu_dot_iq2s_q8 : nullptr;
                 using DevDot = void (*)(const char *, const char *, int, int, bool, const int8_t * const *, const float * const *, int, float *);
                 const DevDot dev = !fast || !j.dev[m] ? nullptr : j.fmt[m] == 4 ? cpu_dot_iq3s_dev_q8 : j.fmt[m] == 5 ? cpu_dot_iq3xxs_dev_q8 : j.fmt[m] == 10 ? cpu_dot_iq2s_dev_q8 : nullptr;
+                const bool any_fast = tqt || fast != nullptr || q8_dev || q8_raw;
                 for (int r = r0; r < r1; ++r) {
-                    const char * wr = (dev || tqt) ? nullptr : row_src(j, m, r, hidden_);  // device / TQT layouts are read in place
+                    const char * wr = (dev || tqt || q8_dev) ? nullptr : q8_raw ? (j.w[m] + size_t(r) * j.row_bytes[m]) : row_src(j, m, r, hidden_);  // device / TQT layouts are read in place
                     float fo[64];
                     if (tqt_packed) {
                         const auto * codes = reinterpret_cast<const uint8_t *>(j.dev[m]) + size_t(r) * size_t(hidden_ / 2);
@@ -836,14 +919,21 @@ private:
                     } else if (tqt) {
                         const auto * raw = reinterpret_cast<const uint8_t *>(j.w[m] + size_t(r) * j.row_bytes[m]);
                         cpu_dot_tqt_raw_mc(raw, xrc, j.ncols, hidden_ / 128, fo);
+                    } else if (q8_dev) {
+                        for (int c0 = 0; c0 < j.ncols; c0 += 4) {
+                            if (j.fmt[m] == 18) cpu_dot_q8e_dev_q8_mc(j.dev[m], j.aux[m], r, hidden_ / 32, j.tiled, xqc + c0, xdc + c0, std::min(4, j.ncols - c0), fo + c0);
+                            else cpu_dot_i8h_dev_q8_mc(j.dev[m], j.aux[m], r, hidden_ / 32, j.tiled, xqc + c0, xdc + c0, std::min(4, j.ncols - c0), fo + c0);
+                        }
+                    } else if (q8_raw) {
+                        for (int c0 = 0; c0 < j.ncols; c0 += 4) cpu_dot_q8_0_q8_mc(reinterpret_cast<const uint8_t *>(wr), xqc + c0, xdc + c0, std::min(4, j.ncols - c0), hidden_ / 32, fo + c0);
                     } else if (dev) for (int c0 = 0; c0 < j.ncols; c0 += 4) dev(j.dev[m], j.aux[m], r, hidden_ / 32, j.tiled, xqc + c0, xdc + c0, std::min(4, j.ncols - c0), fo + c0);
                     else if (fast) for (int c0 = 0; c0 < j.ncols; c0 += 4) fast(reinterpret_cast<const uint8_t *>(wr), xqc + c0, xdc + c0, std::min(4, j.ncols - c0), hidden_ / 256, fo + c0);
                     else dequantize_host(j.type[m], wr, row.data(), hidden_);
                     for (int c = 0; c < j.ncols; ++c) {
                         const int t = j.cols_t[c];
-                        const float acc = (tqt || fast) ? fo[c] : cpu_dot_f32(row.data(), x_.data() + size_t(t) * hidden_, hidden_);
+                        const float acc = any_fast ? fo[c] : cpu_dot_f32(row.data(), x_.data() + size_t(t) * hidden_, hidden_);
                         static const bool check = tqllm::debug_cstr("cpu_check") != nullptr;
-                        if (check && (fast || (tqt && j.w[m]))) {
+                        if (check && (fast || q8_dev || q8_raw || (tqt && j.w[m]))) {
                             std::vector<float> ref(hidden_);
                             const char * ref_src = tqt ? (j.w[m] + size_t(r) * j.row_bytes[m]) : (wr ? wr : row_src(j, m, r, hidden_));
                             dequantize_host(j.type[m], ref_src, ref.data(), hidden_);
@@ -865,10 +955,12 @@ private:
             const bool tqt_dn_packed = tqt_dn && j.dev[2] && j.aux[2];
             const bool nl = j.type[2] == 20 && ff_ % 32 == 0, q2 = j.type[2] == GGML_GSQ_Q2_0 && ff_ % 64 == 0;
             const bool nl_dev = nl && j.dev[2] && j.fmt[2] == 14;
+            const bool q8_dn_dev = j.dev[2] && j.aux[2] && (j.fmt[2] == 18 || j.fmt[2] == 15) && ff_ % 32 == 0;
+            const bool q8_dn_raw = !q8_dn_dev && j.type[2] == GGML_Q8_0 && ff_ % 32 == 0;
             // the job's activation is quantised / rotated once per call by its first down item: every item of the job
             // read the same ff values, and redid this for each of its ~30 items (one expert on 15 threads)
             const int jidx = it / chunks; JobAct & qa = act_q_[size_t(jidx)];
-            if (nl || q2 || tqt_dn) {
+            if (nl || q2 || tqt_dn || q8_dn_dev || q8_dn_raw) {
                 int expect = 0;
                 if (qa.state.compare_exchange_strong(expect, 1, std::memory_order_acq_rel)) {
                     if (tqt_dn) {
@@ -922,6 +1014,31 @@ private:
                     const auto * dh = reinterpret_cast<const uint16_t *>(j.aux[2]) + int64_t(r) * (ff_ / 32);
                     for (int c0 = 0; c0 < j.ncols; c0 += 4) cpu_dot_iq4nl_dev_q8_mc(j.dev[2], dh, r, ff_ / 32, j.tiled, xqc + c0, xdc + c0, std::min(4, j.ncols - c0), nlo + c0);
                     for (int c = 0; c < j.ncols; ++c) out_[size_t(j.slot + c) * hidden_ + r] = __float2bfloat16_rn(nlo[c]);
+                    continue;
+                }
+                if (q8_dn_dev || q8_dn_raw) {
+                    const int8_t * xqc[64]; const float * xdc[64];
+                    for (int c = 0; c < j.ncols; ++c) { xqc[c] = aq.data() + size_t(c) * ff_; xdc[c] = ad.data() + size_t(c) * ff_ / 32; }
+                    if (q8_dn_dev) {
+                        for (int c0 = 0; c0 < j.ncols; c0 += 4) {
+                            if (j.fmt[2] == 18) cpu_dot_q8e_dev_q8_mc(j.dev[2], j.aux[2], r, ff_ / 32, j.tiled, xqc + c0, xdc + c0, std::min(4, j.ncols - c0), nlo + c0);
+                            else cpu_dot_i8h_dev_q8_mc(j.dev[2], j.aux[2], r, ff_ / 32, j.tiled, xqc + c0, xdc + c0, std::min(4, j.ncols - c0), nlo + c0);
+                        }
+                    } else {
+                        const uint8_t * wr = reinterpret_cast<const uint8_t *>(j.w[2] + size_t(r) * j.row_bytes[2]);
+                        for (int c0 = 0; c0 < j.ncols; c0 += 4) cpu_dot_q8_0_q8_mc(wr, xqc + c0, xdc + c0, std::min(4, j.ncols - c0), ff_ / 32, nlo + c0);
+                    }
+                    for (int c = 0; c < j.ncols; ++c) out_[size_t(j.slot + c) * hidden_ + r] = __float2bfloat16_rn(nlo[c]);
+                    static const bool check = tqllm::debug_cstr("cpu_check") != nullptr;
+                    if (check) {
+                        std::vector<float> ref(ff_);
+                        dequantize_host(j.type[2], q8_dn_raw ? (j.w[2] + size_t(r) * j.row_bytes[2]) : row_src(j, 2, r, ff_), ref.data(), ff_);
+                        for (int c = 0; c < j.ncols; ++c) {
+                            const float want = cpu_dot_f32(ref.data(), act_.data() + size_t(j.slot + c) * ff_, ff_);
+                            std::lock_guard<std::mutex> l(m_); check_err_ = std::max(check_err_, double(std::fabs(nlo[c] - want)));
+                            check_mag_ = std::max(check_mag_, double(std::fabs(want)));
+                        }
+                    }
                     continue;
                 }
                 const char * wr = row_src(j, 2, r, ff_);

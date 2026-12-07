@@ -36,9 +36,10 @@ static void run(int blocks, int tokens, int first, int ratio, uint32_t seed, int
     Device<float> dk(keys.size()), dq(q.size()); dk.put(keys); dq.put(q);
     const uint32_t poison = 0xdeadbeefu;
     Device<uint32_t> s0(size_t(tokens) * blocks), s1(size_t(tokens) * blocks);
+    Device<uint8_t> ws(size_t(tokens) * 4 * 128 * 4);
     ck(cudaMemset(s0.p, 0xef, s0.n * 4)); ck(cudaMemset(s1.p, 0xef, s1.n * 4));
     tqllm_cuda::qsa_score_bits(dk.p, dq.p, s0.p, blocks, tokens, first, ratio, nullptr, 0);
-    tqllm_cuda::qsa_score_bits(dk.p, dq.p, s1.p, blocks, tokens, first, ratio, nullptr, 1);
+    tqllm_cuda::qsa_score_bits(dk.p, dq.p, s1.p, blocks, tokens, first, ratio, nullptr, 1, ws.p, ws.n);
     ck(cudaDeviceSynchronize());
     const auto a = s0.get(), b = s1.get();
     for (int t = 0; t < tokens; ++t) {
@@ -88,13 +89,17 @@ int main() {
     {
         const int blocks = 30710, tokens = 2048, first = 122838 - 2048;
         Device<float> dk(size_t(blocks) * 128), dq(size_t(tokens) * 512); Device<uint32_t> s(size_t(tokens) * blocks);
+        Device<uint8_t> ws(size_t(tokens) * 4 * 128 * 4);
         ck(cudaMemset(dk.p, 0, dk.n * 4)); ck(cudaMemset(dq.p, 0, dq.n * 4));
-        for (int tc = 0; tc < 2; ++tc) {
-            tqllm_cuda::qsa_score_bits(dk.p, dq.p, s.p, blocks, tokens, first, 4, nullptr, tc); ck(cudaDeviceSynchronize());
+        for (int tc = 0; tc < 3; ++tc) {
+            void * wp = tc == 2 ? ws.p : nullptr;
+            size_t wn = tc == 2 ? ws.n : 0;
+            tqllm_cuda::qsa_score_bits(dk.p, dq.p, s.p, blocks, tokens, first, 4, nullptr, tc ? 1 : 0, wp, wn); ck(cudaDeviceSynchronize());
             const auto t0 = std::chrono::steady_clock::now();
-            for (int r = 0; r < 5; ++r) tqllm_cuda::qsa_score_bits(dk.p, dq.p, s.p, blocks, tokens, first, 4, nullptr, tc);
+            for (int r = 0; r < 5; ++r) tqllm_cuda::qsa_score_bits(dk.p, dq.p, s.p, blocks, tokens, first, 4, nullptr, tc ? 1 : 0, wp, wn);
             ck(cudaDeviceSynchronize());
-            std::printf("qsa score %s: %.2f ms per 2048 queries x %d blocks\n", tc ? "tc" : "fp32",
+            std::printf("qsa score %s: %.2f ms per 2048 queries x %d blocks\n",
+                        tc == 0 ? "fp32" : tc == 1 ? "tc" : "tc+pre_q",
                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5, blocks);
         }
     }

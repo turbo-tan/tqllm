@@ -302,12 +302,71 @@ void test_ple_history_tree() {
     std::printf("ple_history_tree: PASS\n");
 }
 
+void test_gdn_fused() {
+    std::mt19937 rng(9911);
+    const int kh = 16, vh = 32, dim = 128, channels = (2 * kh + vh) * dim;
+    const float eps = 1e-6f;
+    for (int n : {1, 8, 15}) {
+        const auto qkv = randf(rng, size_t(n) * channels, -0.8f, 0.8f);
+        const auto hist = randf(rng, size_t(3) * channels, -0.5f, 0.5f);
+        const auto cw = randf(rng, size_t(channels) * 4, -0.4f, 0.4f);
+        const auto alpha = randf(rng, size_t(n) * vh, -1.f, 1.f);
+        const auto beta = randf(rng, size_t(n) * vh, -1.f, 1.f);
+        const auto nega = randf(rng, vh, -1.5f, -0.1f);
+        const auto bias = randf(rng, vh, -0.5f, 0.5f);
+        const auto st = randf(rng, size_t(vh) * dim * dim, -0.3f, 0.3f);
+
+        Dev<float> dqkv(qkv), dhist(hist), dcw(cw), dalpha(alpha), dbeta(beta), dnega(nega), dbias(bias), dst(st);
+        Dev<float> r_hist(size_t(3) * channels), r_conv(size_t(n) * channels), r_state(size_t(vh) * dim * dim), r_out(size_t(n) * vh * dim);
+        Dev<float> f_hist(size_t(3) * channels), f_conv(size_t(n) * channels), f_state(size_t(vh) * dim * dim), f_out(size_t(n) * vh * dim);
+
+        tqllm_cuda::ple_conv(dqkv.p, dhist.p, dcw.p, r_conv.p, r_hist.p, channels, n, 4, 1, nullptr);
+        tqllm_cuda::fn_gdn(r_conv.p, dalpha.p, dbeta.p, dnega.p, dbias.p, dst.p, r_state.p, r_out.p, kh, vh, dim, n, eps, nullptr);
+
+        tqllm_cuda::fn_gdn_fused(dqkv.p, dhist.p, dcw.p, f_hist.p, f_conv.p, dalpha.p, dbeta.p, dnega.p, dbias.p, dst.p, f_state.p, f_out.p, kh, vh, dim, n, eps, nullptr);
+        ck(cudaDeviceSynchronize());
+
+        auto check_vec = [&](const char * what, const Dev<float> & a, const Dev<float> & b, size_t cnt) {
+            const auto va = a.get(cnt), vb = b.get(cnt);
+            float md = 0.f;
+            for (size_t i = 0; i < cnt; ++i) {
+                if (!std::isfinite(va[i]) || !std::isfinite(vb[i])) throw std::runtime_error(std::string("non-finite ") + what);
+                md = std::max(md, std::fabs(va[i] - vb[i]));
+            }
+            if (md > 1e-5f) throw std::runtime_error(std::string("gdn_fused mismatch on ") + what + ": " + std::to_string(md));
+        };
+        check_vec("hist", r_hist, f_hist, size_t(3) * channels);
+        check_vec("conv", r_conv, f_conv, size_t(n) * channels);
+        check_vec("state", r_state, f_state, size_t(vh) * dim * dim);
+        check_vec("out", r_out, f_out, size_t(n) * vh * dim);
+        if (n == 8) {
+            std::vector<__half> sth(st.size());
+            for (size_t i = 0; i < st.size(); ++i) sth[i] = __float2half_rn(st[i]);
+            Dev<__half> dst_h(sth), r_sh(st.size()), f_sh(st.size());
+            tqllm_cuda::fn_gdn(r_conv.p, dalpha.p, dbeta.p, dnega.p, dbias.p,
+                               reinterpret_cast<const float *>(dst_h.p), reinterpret_cast<float *>(r_sh.p),
+                               r_out.p, kh, vh, dim, n, eps, nullptr, true);
+            tqllm_cuda::fn_gdn_fused(dqkv.p, dhist.p, dcw.p, f_hist.p, f_conv.p, dalpha.p, dbeta.p, dnega.p, dbias.p,
+                                     reinterpret_cast<const float *>(dst_h.p), reinterpret_cast<float *>(f_sh.p),
+                                     f_out.p, kh, vh, dim, n, eps, nullptr, true);
+            ck(cudaDeviceSynchronize());
+            check_vec("out_f16", r_out, f_out, size_t(n) * vh * dim);
+            const auto rs = r_sh.get(st.size()), fs = f_sh.get(st.size());
+            float mds = 0.f;
+            for (size_t i = 0; i < st.size(); ++i) mds = std::max(mds, std::fabs(__half2float(rs[i]) - __half2float(fs[i])));
+            if (mds > 1e-4f) throw std::runtime_error("gdn_fused state_f16 diff: " + std::to_string(mds));
+        }
+    }
+    std::printf("gdn_fused: PASS\n");
+}
+
 }  // namespace
 
 int main() {
     test_ple_history_tree();
     test_ple_conv_tree();
     test_gdn_tree();
+    test_gdn_fused();
     test_dense_attention_tree();
     test_qsa_tree();
     return 0;

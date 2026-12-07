@@ -47,6 +47,8 @@ public:
     std::vector<int32_t> append(int32_t token);
     std::vector<int32_t> append_image();
     std::vector<int32_t> append_batch(const std::vector<int32_t> &);
+    // the rows append_batch would return for these tokens, without appending them (read only: safe beside other readers)
+    std::vector<int32_t> peek_batch(const std::vector<int32_t> &) const;
     std::vector<int32_t> append_tree(const std::vector<int32_t> & tokens, const std::vector<int> & parents);
 };
 

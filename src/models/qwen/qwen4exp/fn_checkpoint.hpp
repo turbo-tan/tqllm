@@ -4,7 +4,9 @@
 #include "decode_rules.hpp"
 #include "device_caps.hpp"
 #include "fn_runtime.hpp"
+#include "fp8_gemm.cuh"
 #include "volta_gemv.hpp"
+#include "dflash_kernels.cuh"
 #include <functional>
 struct Stage { std::string file, name; size_t elements; std::vector<uint64_t> shape; };
 class Fixtures {
@@ -140,7 +142,11 @@ public:
         for (char * h : pk.host) ck(cudaFreeHost(h));
         parked_.erase(it);
     }
-    size_t park_heads() const { return park("output.weight") + park("draft_head"); }
+    size_t park_heads() const {
+        head_in_.reset(); head_out_.reset();
+        head_ids_.reset(); head_scr_.reset(); head_pack_.reset();
+        return park("output.weight") + park("draft_head");
+    }
     // the device bytes park_heads() would hand back, without moving anything (a plan decides with it whether parking can
     // make the prompt one chunk: pinning the copy costs ~0.9 s, so a probe that cannot succeed must not be paid)
     size_t heads_bytes() const {
@@ -167,10 +173,60 @@ public:
     mutable std::unique_ptr<DraftHeadU4h> dfl_head_u4h_, dfl_short_u4h_, dfl_verify_k3_;
     mutable std::unique_ptr<Device<float>> dfl_verify_topv_, dfl_verify_scr_;
     mutable std::unique_ptr<Device<uint32_t>> dfl_verify_topi_, dfl_verify_ids_;
+    mutable std::unique_ptr<Device<float>> dfl_head_logits_;
+    mutable std::unique_ptr<Device<uint8_t>> dfl_head_scr_;
+    mutable std::unique_ptr<Device<uint32_t>> head_arg_scr_;
+    mutable std::unique_ptr<Device<__half>> head_in_;
+    mutable std::unique_ptr<Device<float>> head_out_;
+    mutable std::unique_ptr<Device<uint32_t>> head_ids_, head_scr_, head_pack_;
+    template <class T>
+    static T * head_buf(std::unique_ptr<Device<T>> & buf, std::unique_ptr<Device<T>> & tmp, size_t need, bool cache) {
+        if (cache) {
+            if (!buf || buf->count < need) { PersistentAlloc keep; buf = std::make_unique<Device<T>>(need); }
+            return buf->p;
+        }
+        tmp = std::make_unique<Device<T>>(need);
+        return tmp->p;
+    }
     mutable std::unique_ptr<Device<uint8_t>> gpu_embd_q5k_;
     mutable int gpu_embd_vocab_ = 0;
     mutable cublasHandle_t blas_ = nullptr;
     cublasHandle_t blas() const { if (!blas_) require(cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS, "cannot create cuBLAS handle"); return blas_; }
+    mutable std::unique_ptr<tqllm_cuda::Fp8Gemm> fp8_, head_fp8_;
+    mutable std::unique_ptr<Device<__half>> fp8_tmp_;
+    mutable const __half * fp8_x_ptr_ = nullptr;
+    mutable int fp8_x_tok_ = 0, fp8_x_k_ = 0;
+    static bool prefill_mxfp8_on() {
+        static const int v = std::getenv("TQFN_PREFILL_MXFP8") ? std::atoi(std::getenv("TQFN_PREFILL_MXFP8")) : 1;
+        return v != 0;
+    }
+    bool ensure_fp8() const {
+        if (fp8_) return true;
+        if (run.small_card) return false;
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return false;
+        const size_t fr = tqllm::device_free_bytes();
+        if (fr < (size_t(24) << 30)) return false;
+        PersistentAlloc keep;
+        auto g = std::make_unique<tqllm_cuda::Fp8Gemm>();
+        const size_t res_budget = std::min<size_t>(size_t(4) << 30, fr / 4);
+        g->init(size_t(32) << 20, size_t(32) << 20, 16384, 8192, res_budget);
+        fp8_ = std::move(g);
+        return true;
+    }
+    bool ensure_head_fp8(int rows, int k) const {
+        if (head_fp8_) return true;
+        if (run.small_card) return false;
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return false;
+        const size_t need = size_t(rows) * size_t(k) + tqllm_cuda::Fp8Gemm::mxfp8_scale_bytes(rows, k) + (size_t(64) << 20);
+        if (tqllm::device_free_bytes() < need + (size_t(128) << 20)) return false;
+        PersistentAlloc keep;
+        auto g = std::make_unique<tqllm_cuda::Fp8Gemm>();
+        g->init(size_t(16) << 20, size_t(k) * 256, rows, 256, need);
+        head_fp8_ = std::move(g);
+        return true;
+    }
     // Projections that share one input convert it to FP16 once inside a SharedInput scope (same values as per call).
     mutable const float * half_src_ = nullptr; mutable size_t half_count_ = 0; mutable const __half * half_ = nullptr;
     // a BF16 image of `bf16_src_` made by its producer; BF16 projections of that input use it instead of converting
@@ -195,9 +251,9 @@ public:
             if (c.cpu_q8_projection || !c.resident) return;
             __half * h = have;
             if (!h) { buf = std::make_unique<Device<__half>>(count); tqllm_cuda::vis_f32_to_h(x, buf->p, int64_t(count), nullptr); h = buf->p; }
-            c.half_src_ = x; c.half_count_ = count; c.half_ = h; set = true;
+            c.half_src_ = x; c.half_count_ = count; c.half_ = h; c.fp8_x_ptr_ = nullptr; set = true;
         }
-        ~SharedInput() { if (set) { cp.half_src_ = nullptr; cp.half_ = nullptr; } }
+        ~SharedInput() { if (set) { cp.half_src_ = nullptr; cp.half_ = nullptr; cp.fp8_x_ptr_ = nullptr; } }
     };
     bool validate_gsq_round = false;
     bool f32_q6_projection = false;
@@ -287,17 +343,24 @@ public:
             bf16_view_parent_.emplace(m->b, m->merged);
         }
     }
-    // A BF16 tensor rewritten to Q8_0 in memory (llama.cpp's Q8_0 rounding of the same values), for a path that only
+    // A BF16 or F16 tensor rewritten to Q8_0 in memory (llama.cpp's Q8_0 rounding of the same values), for a path that only
     // takes quantised weights.
     static bool requant_bf16_tensor_q8(MappedGguf & f, const std::string & name) {
         const auto & t = f.file().tensors.at(name);
-        if (t.type != GGML_BF16 || t.ne.empty() || t.ne[0] % 32) return false;
+        if ((t.type != GGML_BF16 && t.type != GGML_F16) || t.ne.empty() || t.ne[0] % 32) return false;
         const auto raw = f.tensor(name); const size_t n = raw.size / 2;
         std::vector<char> q(n / 32 * 34);
         const auto * w = reinterpret_cast<const uint16_t *>(raw.data);
         for (size_t b = 0; b < n / 32; ++b) {
             float v[32], amax = 0.f;
-            for (int i = 0; i < 32; ++i) { const uint32_t u = uint32_t(w[b * 32 + i]) << 16; std::memcpy(&v[i], &u, 4); amax = std::max(amax, std::fabs(v[i])); }
+            for (int i = 0; i < 32; ++i) {
+                if (t.type == GGML_BF16) {
+                    const uint32_t u = uint32_t(w[b * 32 + i]) << 16; std::memcpy(&v[i], &u, 4);
+                } else {
+                    __half h; std::memcpy(&h, &w[b * 32 + i], 2); v[i] = __half2float(h);
+                }
+                amax = std::max(amax, std::fabs(v[i]));
+            }
             const float d = amax / 127.f, id = d ? 1.f / d : 0.f;
             const __half dh = __float2half_rn(d);
             char * o = q.data() + b * 34; std::memcpy(o, &dh, 2);
@@ -320,24 +383,60 @@ public:
         }
         return count;
     }
-    // The MTP head of a UD-Q8 GGUF keeps its routed experts in BF16, a format the shared expert banks cannot run; Q8_0
-    // (I8H at run time) has the grouped kernels. Only the MTP layer changes: its drafts are verified by the full model.
-    int requant_mtp_experts_q8() {
-        const std::string prefix = "blk." + std::to_string(config.layers) + ".";
-        std::array<std::string, expert_suffixes.size()> names;
-        for (int i = 0; i < int(names.size()); ++i) {
-            auto & name = names[i];
-            name = prefix + expert_suffixes[i];
-            validate_expert_shape(name, file(name).file().tensors.at(name), i);
+    // Routed experts in BF16 or F16 have no grouped kernel in the shared expert banks; convert them in memory
+    // to Q8_0 (Q8E at run time) for layers [lo, hi).
+    int requant_bf16_experts_q8(int lo, int hi) {
+        for (int l = lo; l < hi; ++l) {
+            const std::string prefix = "blk." + std::to_string(l) + ".";
+            for (int i = 0; i < int(expert_suffixes.size()); ++i) {
+                const std::string name = prefix + expert_suffixes[i];
+                if (has_tensor(name)) validate_expert_shape(name, file(name).file().tensors.at(name), i);
+            }
         }
         int count = 0;
-        for (const auto & name : names) {
-            auto & source = *files_.at(owners_.at(name));
-            if (source.folder() || source.file().tensors.at(name).type != GGML_BF16) continue;
-            require(requant_bf16_tensor_q8(source, name), "cannot convert BF16 MTP expert to Q8_0: " + name);
-            ++count;
+        for (int l = lo; l < hi; ++l) {
+            const std::string prefix = "blk." + std::to_string(l) + ".";
+            for (int i = 0; i < int(expert_suffixes.size()); ++i) {
+                const std::string name = prefix + expert_suffixes[i];
+                if (!has_tensor(name)) continue;
+                auto & source = *files_.at(owners_.at(name));
+                const uint32_t ty = source.file().tensors.at(name).type;
+                if (source.folder() || (ty != GGML_BF16 && ty != GGML_F16)) continue;
+                require(requant_bf16_tensor_q8(source, name), "cannot convert BF16/F16 expert to Q8_0: " + name);
+                ++count;
+            }
         }
         return count;
+    }
+    int requant_mtp_experts_q8() { return has_mtp ? requant_bf16_experts_q8(config.layers, config.layers + 1) : 0; }
+    // Bytes of the loaded MTP block after in-memory BF16/F16 expert -> Q8_0 conversion (never the full shard size
+    // when --mtp points to a model shard that carries trunk layers too).
+    uint64_t mtp_bytes() const {
+        if (!has_mtp) return 0;
+        const std::string mtp_prefix = "blk." + std::to_string(config.layers) + ".";
+        uint64_t total = 0;
+        for (const auto & [name, idx] : owners_) {
+            if (name.rfind(mtp_prefix, 0) != 0) continue;
+            bool is_split_parent = false;
+            for (const auto & m : merged_) {
+                if (m.merged == name && owners_.count(m.a) && owners_.count(m.b)) {
+                    is_split_parent = true;
+                    break;
+                }
+            }
+            if (is_split_parent) continue;
+            const auto & src = *files_.at(idx);
+            const auto & t = src.file().tensors.at(name);
+            bool is_expert = false;
+            for (const char * suf : expert_suffixes) {
+                if (name == mtp_prefix + suf) { is_expert = true; break; }
+            }
+            uint64_t bytes = t.bytes;
+            if (is_expert && !src.folder() && (t.type == GGML_BF16 || t.type == GGML_F16))
+                bytes = bytes * 34 / 64;
+            total += bytes;
+        }
+        return total;
     }
     bool has_mtp = false;
     std::vector<std::unique_ptr<MappedGguf>> mtp_files_;
@@ -399,6 +498,10 @@ public:
             result[i] = f.expert(name, id);
         }
         return result;
+    }
+    uint32_t expert_type(int layer, int proj) const {
+        const auto name = "blk." + std::to_string(layer) + "." + expert_suffixes[proj];
+        return uint32_t(file(name).file().tensors.at(name).type);
     }
     std::array<ExpertPayload, 3> expert_payload(int layer, int id) const {
         std::array<ExpertPayload, 3> result;
@@ -470,7 +573,19 @@ public:
         };
         const auto raw = f.tensor(name);
         slot.m = format->load(std::vector<char>(raw.data, raw.data + raw.size), rows, cols, upload, nullptr);
-        if (resident) tqllm::tile_dense(slot.m);  // K6 / K5: tiled loads, same bits
+        auto ends_with = [&](const char * suf) {
+            const size_t n = std::strlen(suf);
+            return name.size() >= n && name.compare(name.size() - n, n, suf) == 0;
+        };
+        const bool tile_ok = slot.m.fmt->u4h_id() != 15 ||
+            (!ends_with("attn_k.weight") && !ends_with("attn_v.weight") &&
+             !ends_with("ssm_alpha.weight") && !ends_with("ssm_beta.weight") &&
+             !ends_with("ffn_gate_shexp.weight") && !ends_with("ffn_up_shexp.weight") &&
+             !ends_with("down_inject.weight"));
+        const bool i8h_untiled = slot.m.fmt && slot.m.fmt->u4h_id() == 15 &&
+                                 (tqllm::device_caps().cc < 120 || rows < 256 ||
+                                  name.find("shexp") != std::string::npos || name.find("hc_") != std::string::npos);
+        if (resident && tile_ok && !i8h_untiled) tqllm::tile_dense(slot.m);  // K6 / K5 / I8H: tiled loads, same bits
     }
     // a resident weight the FP16 prefill GEMMs read through an FP16 copy: quantised (dequantised), BF16 or F32 (rounded
     // to nearest; mixer weights sit far inside FP16's range)
@@ -516,21 +631,69 @@ public:
     void project_hh(const std::string & name, const __half * x, __half * y, int cols, int rows, int tokens) const {
         const auto & t = file(name).file().tensors.at(name);
         require(t.ne == std::vector<uint64_t>{uint64_t(cols), uint64_t(rows)} && half_copy_ok(name), "FP16 projection: " + name);
+        if (resident && (rt.block_seqs <= 1 || batch_fp8_active(tokens)) && prefill_mxfp8_on() && tqllm_cuda::Fp8Gemm::mxfp8_supported() &&
+            (cols % 32 == 0) && (rows % 16 == 0) && (tokens >= run.tune.dense_min || batch_fp8_active(tokens)) && ensure_fp8()) {
+            const void * key = half_key(name, rows, cols);
+            const __half * whp = nullptr;
+            if (!fp8_->cached(key)) {
+                const size_t need = size_t(rows) * cols;
+                if (!fp8_tmp_ || fp8_tmp_->count < need) { PersistentAlloc keep; fp8_tmp_ = std::make_unique<Device<__half>>(need); }
+                fill_half(name, rows, cols, fp8_tmp_->p);
+                whp = fp8_tmp_->p;
+            }
+            fp8_->quant_x(x, cols, tokens, cols, nullptr);
+            fp8_x_ptr_ = nullptr;
+            fp8_->gemm(key, whp, rows, cols, tokens, y, rows, nullptr, nullptr);
+            return;
+        }
         std::unique_ptr<Device<__half>> wh;
         const __half * w = dense_half(name, half_key(name, rows, cols), size_t(rows) * cols, tokens, [&](__half * d) { fill_half(name, rows, cols, d); }, wh);
         gemm_hh(w, x, y, CUDA_R_16F, rows, tokens, cols, rows, "fp16 GEMM failed: " + name);
     }
     // two projections of one FP16 image (the HC mixer's down and inject) in one dense FP16 GEMM over the stacked weight
-    // [a rows | b rows | zero rows to a multiple of 8]: y is [tokens][ld], ld = (ra + rb) rounded up to 8. The image is
+    // [a rows | b rows | zero rows to a multiple of 16]: y is [tokens][ld], ld = (ra + rb) rounded up to 16. The image is
     // read once and the GEMM keeps aligned shapes (inject's 4 rows alone took a slow unaligned kernel). Any weights with
     // an FP16 copy (half_copy_ok); false otherwise (the caller then runs the two projections).
-    static int stacked_ld(int ra, int rb) { return (ra + rb + 7) / 8 * 8; }
-    bool project_stacked_h(const std::string & a, const std::string & b, const __half * x, float * y, int cols, int ra, int rb, int tokens) const {
+    static int stacked_ld(int ra, int rb) { return (ra + rb + 15) / 16 * 16; }
+    bool can_mxfp8_stacked_h(const std::string & a, const std::string & b, int cols, int ra, int rb, int tokens) const {
+        if (!resident || (rt.block_seqs > 1 && !batch_fp8_active(tokens)) || !prefill_mxfp8_on() || !tqllm_cuda::Fp8Gemm::mxfp8_supported() ||
+            dense_int8_mode() || f32_q6_projection || (tokens < run.tune.dense_min && !batch_fp8_active(tokens)) || (cols % 32)) return false;
+        const int ld = stacked_ld(ra, rb);
+        if ((ld % 16) != 0) return false;
+        if (!file(a).file().tensors.count(a) || !file(b).file().tensors.count(b)) return false;
+        return half_copy_ok(a) && half_copy_ok(b) && ensure_fp8();
+    }
+    bool prepare_mxfp8_hc_x(const std::string & a, const std::string & b, int cols, int ra, int rb, int tokens,
+                            uint8_t ** out_x8, uint8_t ** out_sx) const {
+        return can_mxfp8_stacked_h(a, b, cols, ra, rb, tokens) && fp8_->prepare_prequant_x(tokens, cols, out_x8, out_sx);
+    }
+    bool project_stacked_h(const std::string & a, const std::string & b, const __half * x, float * y, int cols, int ra, int rb, int tokens,
+                           bool prequant_x = false) const {
         const auto & ta = file(a).file().tensors.at(a), & tb = file(b).file().tensors.at(b);
         require(ta.ne == std::vector<uint64_t>{uint64_t(cols), uint64_t(ra)} && tb.ne == std::vector<uint64_t>{uint64_t(cols), uint64_t(rb)},
                 "stacked projection shape differs: " + a + " / " + b);
         if (!half_copy_ok(a) || !half_copy_ok(b) || dense_int8_mode() || f32_q6_projection) return false;
         const int ld = stacked_ld(ra, rb);
+        if (resident && (rt.block_seqs <= 1 || batch_fp8_active(tokens)) && prefill_mxfp8_on() && tqllm_cuda::Fp8Gemm::mxfp8_supported() &&
+            (cols % 32 == 0) && (ld % 16 == 0) && (tokens >= run.tune.dense_min || batch_fp8_active(tokens)) && ensure_fp8()) {
+            const void * key = static_cast<const char *>(half_key(a, ra, cols)) + 1;
+            const __half * whp = nullptr;
+            if (!fp8_->cached(key)) {
+                const size_t need = size_t(ld) * cols;
+                if (!fp8_tmp_ || fp8_tmp_->count < need) { PersistentAlloc keep; fp8_tmp_ = std::make_unique<Device<__half>>(need); }
+                fill_half(a, ra, cols, fp8_tmp_->p);
+                fill_half(b, rb, cols, fp8_tmp_->p + size_t(ra) * cols);
+                if (ld > ra + rb) ck(cudaMemsetAsync(fp8_tmp_->p + size_t(ra + rb) * cols, 0, size_t(ld - ra - rb) * cols * sizeof(__half), nullptr));
+                whp = fp8_tmp_->p;
+            }
+            if (!prequant_x && !(half_src_ && fp8_x_ptr_ == x && fp8_x_tok_ == tokens && fp8_x_k_ == cols)) {
+                fp8_->quant_x(x, cols, tokens, cols, nullptr);
+                if (half_src_) { fp8_x_ptr_ = x; fp8_x_tok_ = tokens; fp8_x_k_ = cols; }
+            }
+            if (prequant_x) fp8_x_ptr_ = nullptr;
+            fp8_->gemm_f32(key, whp, ld, cols, tokens, y, ld, nullptr);
+            return true;
+        }
         std::unique_ptr<Device<__half>> wh;
         const __half * w = dense_half(a, static_cast<const char *>(half_key(a, ra, cols)) + 1, size_t(ld) * cols, tokens, [&](__half * d) {
             fill_half(a, ra, cols, d); fill_half(b, rb, cols, d + size_t(ra) * cols);
@@ -594,8 +757,55 @@ public:
         const double t_res = ms();
         const size_t V = r->m.rows, H = config.hidden;
         const DraftHeadU4h * vh = dfl_verify_k3_ ? dfl_verify_k3_.get() : dfl_head_u4h_.get();
+        if (count >= 64 && !exact_f32() && !cpu_q8_projection && !f32_q6_projection &&
+            (H % 32) == 0 && (V % 16) == 0 && tqllm_cuda::Fp8Gemm::mxfp8_supported() && ensure_head_fp8(int(V), int(H))) {
+            const void * key = r->m.p;
+            const __half * whp = nullptr;
+            if (!head_fp8_->cached(key)) {
+                const size_t need = size_t(V) * H;
+                if (!fp8_tmp_ || fp8_tmp_->count < need) { PersistentAlloc keep; fp8_tmp_ = std::make_unique<Device<__half>>(need); }
+                r->m.fmt->dequant_h(r->m, fp8_tmp_->p, nullptr);
+                whp = fp8_tmp_->p;
+            }
+            const int chunk = 256;
+            const size_t need_out = size_t(std::min<int>(chunk, count)) * V;
+            const size_t need_scr = size_t(std::min<int>(chunk, count)) * 128 * 2;
+            if (!dfl_head_logits_ || dfl_head_logits_->count < need_out) { PersistentAlloc keep; dfl_head_logits_ = std::make_unique<Device<float>>(need_out); }
+            if (!dfl_verify_ids_ || dfl_verify_ids_->count < size_t(count)) { PersistentAlloc keep; dfl_verify_ids_ = std::make_unique<Device<uint32_t>>(count); }
+            if (!head_arg_scr_ || head_arg_scr_->count < need_scr) { PersistentAlloc keep; head_arg_scr_ = std::make_unique<Device<uint32_t>>(need_scr); }
+            reserve_dfl_head_in(count);
+            tqllm_cuda::vis_f32_to_h(rows, dfl_head_in_->p, int64_t(count) * H, nullptr);
+            std::vector<int> best(static_cast<size_t>(count));
+            for (int b = 0; b < count; b += chunk) {
+                const int cur = std::min(chunk, count - b);
+                head_fp8_->quant_x(dfl_head_in_->p + size_t(b) * H, int(H), cur, int(H), nullptr);
+                head_fp8_->gemm_f32(key, whp, int(V), int(H), cur, dfl_head_logits_->p, int(V), nullptr);
+                tqllm_cuda::argmax_cols(dfl_head_logits_->p, int(V), cur, dfl_verify_ids_->p + b, head_arg_scr_->p, nullptr);
+            }
+            std::vector<uint32_t> got(static_cast<size_t>(count));
+            ck(cudaMemcpy(got.data(), dfl_verify_ids_->p, size_t(count) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            for (int t = 0; t < count; ++t) best[size_t(t)] = int(got[size_t(t)]);
+            return best;
+        }
+        if (!vh && count >= 64 && !exact_f32() && !cpu_q8_projection && !f32_q6_projection && (H % 64) == 0 && tqllm::has_mma_m16n8()) {
+            const int chunk = 64;
+            Device<__half> input(size_t(count) * H);
+            Device<float> output(size_t(chunk) * V);
+            Device<uint32_t> ids(chunk), scratch(size_t(chunk) * 128 * 2);
+            tqllm_cuda::vis_f32_to_h(rows, input.p, int64_t(count) * H, nullptr);
+            std::vector<int> best(static_cast<size_t>(count));
+            bool ok = true;
+            for (int b = 0; b < count; b += chunk) {
+                const int cur = std::min(chunk, count - b);
+                if (!r->m.fmt->gemm_f32(r->m, input.p + size_t(b) * H, output.p, cur, nullptr)) { ok = false; break; }
+                tqllm_cuda::argmax_cols(output.p, int(V), cur, ids.p, scratch.p, nullptr);
+                const auto got = ids.get();
+                for (int t = 0; t < cur; ++t) best[size_t(b + t)] = int(got[t]);
+            }
+            if (ok) return best;
+        }
         if (vh && vh->rows == int(V) && !exact_f32() && !cpu_q8_projection && !f32_q6_projection &&
-            (r->m.fmt->u4h_id() == 7 || std::string(r->m.fmt->name()) == "K6T") && (H % 256) == 0 && count >= 1 && count <= 8 && tqllm::has_mma_m16n8()) {
+            (r->m.fmt->u4h_id() == 7 || std::string(r->m.fmt->name()) == "K6T") && (H % 256) == 0 && count >= 1 && tqllm::has_mma_m16n8()) {
             reserve_dfl_head_in(count);
             auto ensure_f32 = [&](std::unique_ptr<Device<float>> & buf, size_t need) {
                 if (!buf || buf->count < need) { PersistentAlloc keep; buf = std::make_unique<Device<float>>(need); }
@@ -623,14 +833,17 @@ public:
             for (int t = 0; t < count; ++t) best[size_t(t)] = int(got[size_t(t)]);
             return best;
         }
-        Device<__half> input(size_t(count) * H); Device<float> output(size_t(count) * V);
+        const bool cache = !tqllm::has_mma_m16n8() && count <= 16;
+        std::unique_ptr<Device<__half>> tmp_in; std::unique_ptr<Device<float>> tmp_out;
+        __half * const hin = head_buf(head_in_, tmp_in, size_t(count) * H, cache);
+        float * const hout = head_buf(head_out_, tmp_out, size_t(count) * V, cache);
         const double t_alloc = ms();
-        tqllm_cuda::vis_f32_to_h(rows, input.p, int64_t(count) * H, nullptr);
+        tqllm_cuda::vis_f32_to_h(rows, hin, int64_t(count) * H, nullptr);
         const int step = head_step(r->m, count);
         for (int b = 0; b < count; b += step)
-            r->m.fmt->matvec_f32(r->m, input.p + size_t(b) * H, output.p + size_t(b) * V, std::min(step, count - b), nullptr);
+            r->m.fmt->matvec_f32(r->m, hin + size_t(b) * H, hout + size_t(b) * V, std::min(step, count - b), nullptr);
         const double t_launch = ms();
-        auto best = argmax_rows(output.p, int(V), count);
+        auto best = argmax_rows_cached(hout, int(V), count);
         if (req_log) std::fprintf(stderr, "tqllm: head argmax %d rows: resident %.0f ms, alloc %.0f ms, launches %.0f ms, argmax+sync %.0f ms\n",
                                   count, t_res, t_alloc - t_res, t_launch - t_alloc, ms() - t_launch);
         return best;
@@ -641,6 +854,18 @@ public:
         return std::max(1, std::min(count, m.fmt->max_exact_cols()));
     }
     // Device argmax per row (ties -> lowest index, as std::max_element): only the ids leave the GPU.
+    std::vector<int> argmax_rows_cached(const float * logits, int V, int count) const {
+        std::vector<int> best(count);
+        const bool cache = !tqllm::has_mma_m16n8() && count <= 16;
+        std::unique_ptr<Device<uint32_t>> tmp_ids, tmp_scr;
+        uint32_t * const ids = head_buf(head_ids_, tmp_ids, size_t(count), cache);
+        uint32_t * const scr = head_buf(head_scr_, tmp_scr, size_t(count) * 128 * 2, cache);
+        tqllm_cuda::argmax_cols(logits, V, count, ids, scr, nullptr);
+        std::vector<uint32_t> got(static_cast<size_t>(count));
+        ck(cudaMemcpy(got.data(), ids, size_t(count) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        for (int t = 0; t < count; ++t) best[t] = int(got[t]);
+        return best;
+    }
     static std::vector<int> argmax_rows(const float * logits, int V, int count) {
         std::vector<int> best(count);
         Device<uint32_t> ids(count), scratch(size_t(count) * 128 * 2);
@@ -809,6 +1034,27 @@ public:
         const int V = du->rows, H = config.hidden;
         reserve_dfl_head_in(count);
         tqllm_cuda::bf16_to_h(rows, dfl_head_in_->p, int(size_t(count) * H), s);
+        if (count >= 33 && !du->is_k3 && du->tiled && (H % 64) == 0 && tqllm::has_mma_m16n8()) {
+            const int chunk = std::min(count, 256);
+            const size_t need_l = size_t(chunk) * size_t(V);
+            const size_t need_s = size_t(chunk) * 64 * 16 * 8;
+            if (!dfl_head_logits_ || dfl_head_logits_->count < need_l) {
+                PersistentAlloc keep;
+                dfl_head_logits_ = std::make_unique<Device<float>>(need_l);
+            }
+            if (!dfl_head_scr_ || dfl_head_scr_->count < need_s) {
+                PersistentAlloc keep;
+                dfl_head_scr_ = std::make_unique<Device<uint8_t>>(need_s);
+            }
+            for (int b = 0; b < count; b += chunk) {
+                const int cur = std::min(chunk, count - b);
+                tqllm_cuda::u4h_dense_tiled_gemm_f32(0, du->w4->p, du->sm->p, dfl_head_in_->p + size_t(b) * H,
+                                                     dfl_head_logits_->p, V, H, cur, s, V);
+                tqllm_cuda::topk16_big(dfl_head_logits_->p, V, cur, vals + size_t(b) * 16, idx + size_t(b) * 16,
+                                       dfl_head_scr_->p, s);
+            }
+            return;
+        }
         if (du->is_k3)
             tqllm_cuda::k3_topk16(du->w4->p, du->kr->p, dfl_head_in_->p, V, H, count, vals, idx, scratch, s, du->tiled);
         else
@@ -836,6 +1082,24 @@ public:
         const size_t V = r.m.rows, H = config.hidden;
         reserve_dfl_head_in(count);
         tqllm_cuda::bf16_to_h(rows, dfl_head_in_->p, int(size_t(count) * H), s);
+        if (count >= 64 && !exact_f32() && !cpu_q8_projection && !f32_q6_projection &&
+            (H % 32) == 0 && (V % 16) == 0 && tqllm_cuda::Fp8Gemm::mxfp8_supported() && ensure_head_fp8(int(V), int(H))) {
+            const void * key = r.m.p;
+            const __half * whp = nullptr;
+            if (!head_fp8_->cached(key)) {
+                const size_t need = size_t(V) * H;
+                if (!fp8_tmp_ || fp8_tmp_->count < need) { PersistentAlloc keep; fp8_tmp_ = std::make_unique<Device<__half>>(need); }
+                r.m.fmt->dequant_h(r.m, fp8_tmp_->p, s);
+                whp = fp8_tmp_->p;
+            }
+            const int chunk = 256;
+            for (int b = 0; b < count; b += chunk) {
+                const int cur = std::min(chunk, count - b);
+                head_fp8_->quant_x(dfl_head_in_->p + size_t(b) * H, int(H), cur, int(H), s);
+                head_fp8_->gemm_f32(key, whp, int(V), int(H), cur, logits + size_t(b) * V, int(V), s);
+            }
+            return;
+        }
         const int step = std::max(1, r.m.fmt->max_matvec_cols());
         for (int b = 0; b < count; b += step)
             r.m.fmt->matvec_f32(r.m, dfl_head_in_->p + size_t(b) * H, logits + size_t(b) * V, std::min(step, count - b), s);
@@ -851,17 +1115,23 @@ public:
     int head_argmax_device(const float * rows, int count, float * conf = nullptr) const {
         const auto & r = head_resident();
         const size_t V = r.m.rows;
-        Device<__half> input(config.hidden); Device<float> output(V);
-        tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, input.p, config.hidden, nullptr);
-        r.m.fmt->matvec_f32(r.m, input.p, output.p, 1, nullptr);
+        const bool cache = !tqllm::has_mma_m16n8();
+        std::unique_ptr<Device<__half>> tmp_in; std::unique_ptr<Device<float>> tmp_out;
+        __half * const hin = head_buf(head_in_, tmp_in, size_t(config.hidden), cache);
+        float * const hout = head_buf(head_out_, tmp_out, V, cache);
+        tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, hin, config.hidden, nullptr);
+        r.m.fmt->matvec_f32(r.m, hin, hout, 1, nullptr);
         if (conf) {
-            Device<uint32_t> pack(2 + tqllm_cuda::kFnSoftmaxPeakScratch);  // id, peak, scratch
-            tqllm_cuda::fn_softmax_peak(output.p, int(V), reinterpret_cast<float *>(pack.p + 1), nullptr, pack.p);
-            const auto got = pack.get();
+            std::unique_ptr<Device<uint32_t>> tmp_pk;
+            const size_t pksz = 2 + tqllm_cuda::kFnSoftmaxPeakScratch;
+            uint32_t * const pk = head_buf(head_pack_, tmp_pk, pksz, cache);
+            tqllm_cuda::fn_softmax_peak(hout, int(V), reinterpret_cast<float *>(pk + 1), nullptr, pk);
+            std::vector<uint32_t> got(pksz);
+            ck(cudaMemcpy(got.data(), pk, pksz * sizeof(uint32_t), cudaMemcpyDeviceToHost));
             std::memcpy(conf, &got[1], sizeof(float));
             return int(got[0]);
         }
-        return argmax_rows(output.p, int(V), 1)[0];
+        return argmax_rows_cached(hout, int(V), 1)[0];
     }
     // Draft-only head over a token subset (TQFN_DRAFT_VOCAB = "llama-mtp-vocab-v1 V K" header + K ids): the MTP draft
     // argmax reads K rows instead of the full vocabulary. Verification keeps the full head, so output is unchanged.
@@ -898,7 +1168,17 @@ public:
                 ck(cudaMemcpy(buffer->p, data, bytes, cudaMemcpyHostToDevice));
                 const void * ptr = buffer->p; r->mem.push_back(std::move(buffer)); return ptr;
             };
-            r->m = weight_format(t.type)->load(sub, int(ids->size()), config.hidden, upload, nullptr);
+            uint32_t type = t.type;
+            if (tqllm::flashnext::draft_head_as_q4_0(t.type) && config.hidden % 32 == 0) {
+                const size_t H = size_t(config.hidden), q_row = H / 32 * 18;
+                std::vector<char> q4(ids->size() * q_row); std::vector<float> row(H);
+                for (size_t i = 0; i < ids->size(); ++i) {
+                    tqllm::dequantize_host(t.type, sub.data() + i * row_bytes, row.data(), int64_t(H));
+                    tqllm::quantize_q4_0_host(row.data(), q4.data() + i * q_row, int64_t(H));
+                }
+                sub = std::move(q4); type = 2;
+            }
+            r->m = weight_format(type)->load(sub, int(ids->size()), config.hidden, upload, nullptr);
             tqllm::tile_dense(r->m);
             if (!draft_vocab_dev_) {
                 draft_vocab_dev_ = std::make_unique<Device<uint32_t>>(uids.size());
@@ -912,18 +1192,35 @@ public:
         const auto * ids = draft_vocab();
         if (!ids) return head_argmax_device(rows, count, conf);
         const auto & r = draft_head_resident();
-        Device<__half> input(config.hidden); Device<float> output(ids->size());
-        tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, input.p, config.hidden, nullptr);
-        r.m.fmt->matvec_f32(r.m, input.p, output.p, 1, nullptr);
+        const bool cache = !tqllm::has_mma_m16n8();
+        std::unique_ptr<Device<__half>> tmp_in; std::unique_ptr<Device<float>> tmp_out;
+        __half * const hin = head_buf(head_in_, tmp_in, size_t(config.hidden), cache);
+        float * const hout = head_buf(head_out_, tmp_out, ids->size(), cache);
+        tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, hin, config.hidden, nullptr);
+        r.m.fmt->matvec_f32(r.m, hin, hout, 1, nullptr);
         if (conf) {
-            Device<uint32_t> pack(2 + tqllm_cuda::kFnSoftmaxPeakScratch);  // id, peak, scratch
-            tqllm_cuda::fn_softmax_peak(output.p, int(ids->size()), reinterpret_cast<float *>(pack.p + 1), nullptr, pack.p);
-            const auto got = pack.get();
+            std::unique_ptr<Device<uint32_t>> tmp_pk;
+            const size_t pksz = 2 + tqllm_cuda::kFnSoftmaxPeakScratch;
+            uint32_t * const pk = head_buf(head_pack_, tmp_pk, pksz, cache);
+            tqllm_cuda::fn_softmax_peak(hout, int(ids->size()), reinterpret_cast<float *>(pk + 1), nullptr, pk);
+            std::vector<uint32_t> got(pksz);
+            ck(cudaMemcpy(got.data(), pk, pksz * sizeof(uint32_t), cudaMemcpyDeviceToHost));
             std::memcpy(conf, &got[1], sizeof(float));
             return (*ids)[size_t(got[0])];
         }
-        return (*ids)[size_t(argmax_rows(output.p, int(ids->size()), 1)[0])];
+        return (*ids)[size_t(argmax_rows_cached(hout, int(ids->size()), 1)[0])];
     }
+    // draft_head_argmax_device into fixed buffers, capturable: the draft-vocabulary (or vocabulary) index of the last row's
+    // argmax to pack[0], its softmax peak to pack[1] (pack holds 2 + kFnSoftmaxPeakScratch); logits holds draft_head_rows()
+    void draft_head_argmax_into(const float * rows, int count, __half * input, float * logits, uint32_t * pack) const {
+        const auto * ids = draft_vocab();
+        const auto & r = ids ? draft_head_resident() : head_resident();
+        tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, input, config.hidden, nullptr);
+        r.m.fmt->matvec_f32(r.m, input, logits, 1, nullptr);
+        tqllm_cuda::fn_softmax_peak(logits, draft_head_rows(), reinterpret_cast<float *>(pack + 1), nullptr, pack);
+    }
+    int draft_head_rows() const { return draft_vocab() ? int(draft_vocab()->size()) : int(head_resident().m.rows); }
+    int draft_head_token(uint32_t idx) const { return draft_vocab() ? (*draft_vocab())[size_t(idx)] : int(idx); }
     // draft_head_argmax_device for every row of a device [count][hidden] F32 block: one weight read, one readback
     std::vector<int> draft_head_argmax_many(const float * rows, int count) const {
         const auto * ids = draft_vocab();
@@ -931,12 +1228,15 @@ public:
         if (count == 1) return {draft_head_argmax_device(rows, 1)};
         const auto & r = draft_head_resident();
         const size_t K = ids->size(), H = config.hidden;
-        Device<__half> input(size_t(count) * H); Device<float> output(size_t(count) * K);
-        tqllm_cuda::vis_f32_to_h(rows, input.p, int64_t(count) * H, nullptr);
+        const bool cache = !tqllm::has_mma_m16n8() && count <= 16;
+        std::unique_ptr<Device<__half>> tmp_in; std::unique_ptr<Device<float>> tmp_out;
+        __half * const hin = head_buf(head_in_, tmp_in, size_t(count) * H, cache);
+        float * const hout = head_buf(head_out_, tmp_out, size_t(count) * K, cache);
+        tqllm_cuda::vis_f32_to_h(rows, hin, int64_t(count) * H, nullptr);
         const int step = head_step(r.m, count);
         for (int b = 0; b < count; b += step)
-            r.m.fmt->matvec_f32(r.m, input.p + size_t(b) * H, output.p + size_t(b) * K, std::min(step, count - b), nullptr);
-        auto best = argmax_rows(output.p, int(K), count);
+            r.m.fmt->matvec_f32(r.m, hin + size_t(b) * H, hout + size_t(b) * K, std::min(step, count - b), nullptr);
+        auto best = argmax_rows_cached(hout, int(K), count);
         for (auto & v : best) v = (*ids)[size_t(v)];
         return best;
     }
@@ -994,10 +1294,14 @@ public:
         return resident && !cpu_q8_projection && !exact_f32() && ty != GGML_TQ3_4S && ty != GGML_F32 && ty != GGML_BF16 && ty != GGML_F16;
     }
     // Fused gate + up + SwiGLU for two resident Q8_0 (I8H) projections (1..8 tokens).
+    static int batch_fp8_min() { return 65; }
+    bool batch_fp8_active(int tokens) const {
+        return rt.block_seqs > 1 && batch_fp8_min() > 0 && tokens >= batch_fp8_min();
+    }
     bool project_i8h_swiglu(const std::string & gate_name, const std::string & up_name, const float * input,
                             float * out, __half * out_h, int cols, int rows, int tokens) const {
-        if (!resident || exact_f32() || cpu_q8_projection || tokens < 1 || tokens > 8 || cols % 64) return false;
-        const bool use_mma = tqllm::has_mma_m16n8();
+        if (!resident || exact_f32() || cpu_q8_projection || tokens < 1 || (tokens > 8 && rt.block_seqs <= 1) || batch_fp8_active(tokens) || cols % 64) return false;
+        const bool use_mma = tqllm::has_mma_m16n8() && (rows > 1024 || cols > 2048);
         const auto & tg = file(gate_name).file().tensors.at(gate_name);
         const auto & tu = file(up_name).file().tensors.at(up_name);
         if (tg.type != GGML_Q8_0 || tu.type != GGML_Q8_0) return false;
@@ -1010,10 +1314,15 @@ public:
         Device<__half> x(shared ? 1 : size_t(cols) * tokens);
         const __half * xp = shared ? half_ : x.p;
         if (!shared) tqllm_cuda::vis_f32_to_h(input, x.p, int64_t(x.count), stream_);
-        if (use_mma)
+        const auto kern = tqllm::flashnext::i8h_kernel(use_mma, tqllm::has_mma_m16n8(), tokens, cols);
+        if (kern == tqllm::flashnext::I8hKernel::Mma)
             tqllm_cuda::i8h_mma_swiglu(static_cast<const int8_t *>(rg->m.p), static_cast<const __half *>(rg->m.aux),
                                        static_cast<const int8_t *>(ru->m.p), static_cast<const __half *>(ru->m.aux),
                                        xp, out, out_h, rows, cols, tokens, stream_);
+        else if (kern == tqllm::flashnext::I8hKernel::Volta)
+            tqllm_cuda::volta::kq_i8h_swiglu(static_cast<const int8_t *>(rg->m.p), static_cast<const __half *>(rg->m.aux),
+                                             static_cast<const int8_t *>(ru->m.p), static_cast<const __half *>(ru->m.aux),
+                                             xp, out, out_h, rows, cols, tokens, stream_);
         else
             tqllm_cuda::i8h_gate_up_swiglu(static_cast<const int8_t *>(rg->m.p), static_cast<const __half *>(rg->m.aux),
                                            static_cast<const int8_t *>(ru->m.p), static_cast<const __half *>(ru->m.aux),
@@ -1023,16 +1332,41 @@ public:
     // Fused down_inject Q8_0 matvec + split to FP16 lowh [n][lr] and F32 inject [n][streams] (1..8 tokens).
     bool project_i8h_split(const std::string & name, const __half * xp, __half * lowh, float * inject,
                            int cols, int lr, int streams, int tokens) const {
-        if (!resident || exact_f32() || cpu_q8_projection || tokens < 1 || tokens > 8 || cols % 64) return false;
-        const bool use_mma = tqllm::has_mma_m16n8();
+        if (!resident || exact_f32() || cpu_q8_projection || tokens < 1 || (tokens > 8 && rt.block_seqs <= 1) || cols % 64) return false;
+        const bool use_mma = tqllm::has_mma_m16n8() && (lr + streams > 512);
         if (use_mma && (lr + streams > 1024 || cols < 2048)) return false;
         const auto & t = file(name).file().tensors.at(name);
         if (t.type != GGML_Q8_0 || t.ne != std::vector<uint64_t>{uint64_t(cols), uint64_t(lr + streams)}) return false;
         auto & r = resident_[name]; if (!r) r = std::make_unique<Resident>();
         load_native(*r, name, lr + streams, cols);
-        if (use_mma)
+        if (batch_fp8_active(tokens) && !stream_ && !f32_q6_projection && (cols % 32) == 0 &&
+            tqllm_cuda::Fp8Gemm::mxfp8_supported() && ensure_fp8()) {
+            const int rows = lr + streams, ld = (rows + 15) & ~15;
+            const void * key = tqllm::device_free_bytes() > (size_t(1024) << 20) ? r->m.p : nullptr;
+            const __half * whp = nullptr;
+            if (!key || !fp8_->cached(key)) {
+                const size_t need = size_t(ld) * cols;
+                if (!fp8_tmp_ || fp8_tmp_->count < need) { PersistentAlloc keep; fp8_tmp_ = std::make_unique<Device<__half>>(need); }
+                r->m.fmt->dequant_h(r->m, fp8_tmp_->p, nullptr);
+                if (ld > rows) ck(cudaMemsetAsync(fp8_tmp_->p + size_t(rows) * cols, 0, size_t(ld - rows) * cols * sizeof(__half), nullptr));
+                whp = fp8_tmp_->p;
+            }
+            if (!(half_src_ && fp8_x_ptr_ == xp && fp8_x_tok_ == tokens && fp8_x_k_ == cols)) {
+                fp8_->quant_x(xp, cols, tokens, cols, nullptr);
+                if (half_src_) { fp8_x_ptr_ = xp; fp8_x_tok_ = tokens; fp8_x_k_ = cols; }
+            }
+            Device<float> tmp_y(size_t(tokens) * ld);
+            fp8_->gemm_f32(key, whp, ld, cols, tokens, tmp_y.p, ld, nullptr);
+            tqllm_cuda::hc_low_split_h(tmp_y.p, ld, lr, streams, lowh, inject, tokens, nullptr);
+            return true;
+        }
+        const auto kern = tqllm::flashnext::i8h_kernel(use_mma, tqllm::has_mma_m16n8(), tokens, cols);
+        if (kern == tqllm::flashnext::I8hKernel::Mma)
             tqllm_cuda::i8h_mma_split_k4(static_cast<const int8_t *>(r->m.p), static_cast<const __half *>(r->m.aux),
                                          xp, lowh, inject, lr, streams, cols, tokens, stream_);
+        else if (kern == tqllm::flashnext::I8hKernel::Volta)
+            tqllm_cuda::volta::kq_i8h_split(static_cast<const int8_t *>(r->m.p), static_cast<const __half *>(r->m.aux),
+                                            xp, lowh, inject, lr, streams, cols, tokens, stream_);
         else
             tqllm_cuda::i8h_matvec_fast_split(static_cast<const int8_t *>(r->m.p), static_cast<const __half *>(r->m.aux),
                                               xp, lowh, inject, lr, streams, cols, tokens, stream_);
@@ -1041,7 +1375,7 @@ public:
     // Paired Q8_0 matvec for two same-shape matrices sharing one input (e.g. ssm_alpha + ssm_beta, attn_k + attn_v).
     bool project_i8h_pair(const std::string & na, const std::string & nb, const float * input,
                           float * ya, float * yb, int cols, int rows, int tokens) const {
-        if (!resident || exact_f32() || cpu_q8_projection || tokens < 1 || tokens > 8 || cols % 64) return false;
+        if (!resident || exact_f32() || cpu_q8_projection || tokens < 1 || (tokens > 8 && rt.block_seqs <= 1) || batch_fp8_active(tokens) || cols % 64) return false;
         const bool use_mma = tqllm::has_mma_m16n8();
         const auto & ta = file(na).file().tensors.at(na);
         const auto & tb = file(nb).file().tensors.at(nb);
@@ -1108,7 +1442,9 @@ public:
     }
     bool project_u4h_pair(const std::string & na, const std::string & nb, const float * input,
                           float * ya, float * yb, int cols, int rows_a, int rows_b, int tokens) const {
-        if (!tqllm::has_mma_m16n8() || !resident || exact_f32() || cpu_q8_projection || f32_q6_projection || tokens < 1 || tokens > 8 || cols % 64)
+        const bool use_mma = tqllm::has_mma_m16n8();
+        if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || tokens < 1 ||
+            (use_mma ? (tokens > 8 && rt.block_seqs <= 1) : tokens > 16) || batch_fp8_active(tokens) || cols % (use_mma ? 64 : 32))
             return false;
         const auto & ta = file(na).file().tensors.at(na);
         const auto & tb = file(nb).file().tensors.at(nb);
@@ -1124,45 +1460,65 @@ public:
         bool dt_a = false, dt_b = false;
         const int fmt_a = ra->m.fmt->pair_matvec_id(dt_a), fmt_b = rb->m.fmt->pair_matvec_id(dt_b);
         if (fmt_a < 0 || fmt_a != fmt_b || dt_a != dt_b) return false;
+        if (!use_mma && (dt_a || !tqllm_cuda::volta::kq_supported(fmt_a) || (fmt_a != 15 && fmt_a != 18 && fmt_a != 14 && cols % 256)))
+            return false;
         const bool shared = half_src_ == input && half_count_ == size_t(cols) * tokens;
         Device<__half> x(shared ? 1 : size_t(cols) * tokens);
         const __half * xp = shared ? half_ : x.p;
         if (!shared) tqllm_cuda::vis_f32_to_h(input, x.p, int64_t(x.count), stream_);
-        return tqllm_cuda::u4h_pair_matvec_f32(fmt_a, dt_a,
-                                               static_cast<const uint8_t *>(ra->m.p), ra->m.aux, rows_a, ya,
-                                               static_cast<const uint8_t *>(rb->m.p), rb->m.aux, rows_b, yb,
-                                               xp, cols, tokens, stream_);
+        if (use_mma)
+            return tqllm_cuda::u4h_pair_matvec_f32(fmt_a, dt_a,
+                                                   static_cast<const uint8_t *>(ra->m.p), ra->m.aux, rows_a, ya,
+                                                   static_cast<const uint8_t *>(rb->m.p), rb->m.aux, rows_b, yb,
+                                                   xp, cols, tokens, stream_);
+        return tqllm_cuda::volta::kq_pair_f32(fmt_a,
+                                              static_cast<const uint8_t *>(ra->m.p), ra->m.aux, rows_a, ya,
+                                              static_cast<const uint8_t *>(rb->m.p), rb->m.aux, rows_b, yb,
+                                              xp, cols, tokens, stream_);
     }
     // Fused Q6_K hc_*_up (4*h x 256) + hc_mix_rs (1..8 tokens).
     bool project_k6_hc_up_mix_rs(const std::string & name, const __half * lowh,
                                  const float * rs_x, const float * rs, const float * rs_gamma,
                                  float * mixed, __half * mixed_h, int h, int streams, int lr, int tokens) const {
-        if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || streams != 4 || lr != 256 || tokens < 1 || tokens > 8)
+        if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || streams != 4 || lr != 256 || tokens < 1 || (tokens > 8 && rt.block_seqs <= 1) || batch_fp8_active(tokens))
             return false;
         const auto & t = file(name).file().tensors.at(name);
         if (t.type != GGML_Q6_K || t.ne != std::vector<uint64_t>{256u, uint64_t(4 * h)}) return false;
+        auto & r = resident_[name]; if (!r) r = std::make_unique<Resident>();
+        load_native(*r, name, 4 * h, 256);
         if (tqllm::has_mma_m16n8()) {
-            auto & r = resident_[name]; if (!r) r = std::make_unique<Resident>();
-            load_native(*r, name, 4 * h, 256);
             const bool tiled = r->m.fmt && std::string_view(r->m.fmt->name()) == "K6T";
             tqllm_cuda::k6_mma_hc_up_mix_rs(static_cast<const uint8_t *>(r->m.p), static_cast<const uint8_t *>(r->m.aux),
                                              tiled, lowh, rs_x, rs, rs_gamma, mixed, mixed_h, h, tokens, stream_);
             return true;
         }
-        return false;
+        return tqllm_cuda::volta::kq_k6_hc_up_mix_rs(static_cast<const uint8_t *>(r->m.p), r->m.aux,
+                                                     lowh, rs_x, rs, rs_gamma, mixed, mixed_h, h, tokens, stream_);
+    }
+    bool prepare_mxfp8_pre_x(const std::string & name, int cols, int rows, int tokens, uint8_t ** out_x8, uint8_t ** out_sx) const {
+        if (!resident || ((rt.block_seqs > 1 || run.tune.dense_min <= 0 || tokens < run.tune.dense_min) && !batch_fp8_active(tokens)) ||
+            !prefill_mxfp8_on() || dense_int8_mode() || f32_q6_projection || exact_f32() || cpu_q8_projection ||
+            (cols % 32) || (rows % 16) || !tqllm_cuda::Fp8Gemm::mxfp8_supported() || !ensure_fp8())
+            return false;
+        return fp8_->prepare_prequant_x(tokens, cols, out_x8, out_sx);
     }
     static int dense_int8_mode() { static const int v = std::getenv("TQFN_DENSE_INT8") ? std::atoi(std::getenv("TQFN_DENSE_INT8")) : 0; return v; }
     // output_h: FP16 output instead of `output` (null then). The dense FP16 GEMM rounds its fp32 sums to FP16 once; every
     // other path computes fp32 and converts.
-    void project(const std::string & name, const float * input, float * output, int cols, int rows, int tokens, __half * output_h = nullptr) const {
+    void project(const std::string & name, const float * input, float * output, int cols, int rows, int tokens, __half * output_h = nullptr,
+                 bool prequant_x = false) const {
         const auto & f = file(name); const auto & t = f.file().tensors.at(name);
         require(t.ne == std::vector<uint64_t>{uint64_t(cols), uint64_t(rows)},
                 "stage projection shape/type differs: " + name);
         if (output_h) {
             const bool quantised = t.type != GGML_TQ3_4S && t.type != GGML_F32 && t.type != GGML_BF16 && t.type != GGML_F16;
+            const bool mxfp8_h = resident && (rt.block_seqs <= 1 || batch_fp8_active(tokens)) && prefill_mxfp8_on() && tqllm_cuda::Fp8Gemm::mxfp8_supported() &&
+                                 (cols % 32 == 0) && (rows % 16 == 0) &&
+                                 ((run.tune.dense_min > 0 && tokens >= run.tune.dense_min) || batch_fp8_active(tokens)) && ensure_fp8();
+            const int dense_deq_h = !tqllm::has_mma_m16n8() ? 65 : (run.tune.dense_cache_mb > 0 ? run.tune.dense_min : 0);
+            const bool fp16_deq_h = resident && rt.block_seqs <= 1 && dense_deq_h > 0 && tokens >= dense_deq_h;
             const bool dense_h = quantised && !exact_f32() && !(f32_q6_projection && t.type == GGML_Q6_K) && !cpu_q8_projection &&
-                                 !(dense_int8_mode() && tokens > 64 && cols % 64 == 0) && run.tune.dense_cache_mb > 0 &&
-                                 run.tune.dense_min > 0 && tokens >= run.tune.dense_min;
+                                 !(dense_int8_mode() && tokens > 64 && cols % 64 == 0) && (fp16_deq_h || mxfp8_h);
             if (!dense_h) {
                 Device<float> y(size_t(rows) * tokens); project(name, input, y.p, cols, rows, tokens);
                 tqllm_cuda::vis_f32_to_h(y.p, output_h, int64_t(y.count), nullptr); return;
@@ -1195,10 +1551,10 @@ public:
             load_native(*slot, name, rows, cols);
             const Mat & matrix = slot->m;
             require(matrix.fmt && matrix.fmt->basis() == Basis::Plain, "stage loader changed basis");
-            const bool shared = half_src_ == input && half_count_ == size_t(cols) * tokens;
-            Device<__half> x(shared ? 1 : size_t(cols) * tokens);
+            const bool shared = !prequant_x && half_src_ == input && half_count_ == size_t(cols) * tokens;
+            Device<__half> x(shared || prequant_x ? 1 : size_t(cols) * tokens);
             const __half * xp = shared ? half_ : x.p;
-            if (shared) {
+            if (shared || prequant_x) {
             } else if (cpu_q8_projection) {
                 if (cols % 256 == 0 && t.type != GGML_IQ4_NL && !round32_gpu_side(name)) tqllm_cuda::gsq_q8k_round_h(input, x.p, x.count, nullptr);
                 else tqllm_cuda::gsq_q8_round_h(input, x.p, x.count, nullptr);
@@ -1222,10 +1578,36 @@ public:
                     return;
                 }
             }
+            // SM121 resident MXFP8 prefill GEMM: quantise and cache each weight once; skip FP16 dequant on reuse
+            const bool fp8_batch = batch_fp8_active(tokens);
+            const bool mxfp8_prefill = resident && ((rt.block_seqs <= 1 && run.tune.dense_min > 0 && tokens >= run.tune.dense_min) || fp8_batch) &&
+                                         prefill_mxfp8_on() && tqllm_cuda::Fp8Gemm::mxfp8_supported() && !f32_q6_projection &&
+                                         (cols % 32 == 0) && (rows % 16 == 0) && ensure_fp8();
+            if (mxfp8_prefill) {
+                const void * key = (name != "output.weight" && name != "draft_head") ? matrix.p : nullptr;
+                const __half * whp = nullptr;
+                if (!key || !fp8_->cached(key)) {
+                    const size_t need = size_t(rows) * cols;
+                    if (!fp8_tmp_ || fp8_tmp_->count < need) {
+                        PersistentAlloc keep;
+                        fp8_tmp_ = std::make_unique<Device<__half>>(need);
+                    }
+                    matrix.fmt->dequant_h(matrix, fp8_tmp_->p, nullptr);
+                    whp = fp8_tmp_->p;
+                }
+                if (!prequant_x && !(shared && fp8_x_ptr_ == xp && fp8_x_tok_ == tokens && fp8_x_k_ == cols)) {
+                    fp8_->quant_x(xp, cols, tokens, cols, nullptr);
+                    if (shared) { fp8_x_ptr_ = xp; fp8_x_tok_ = tokens; fp8_x_k_ = cols; }
+                }
+                if (prequant_x) fp8_x_ptr_ = nullptr;
+                if (output_h) fp8_->gemm(key, whp, rows, cols, tokens, output_h, rows, nullptr, nullptr);
+                else          fp8_->gemm_f32(key, whp, rows, cols, tokens, output, rows, nullptr);
+                return;
+            }
             // dense FP16 cache (Strata's dense path, --dense-cache-mb): chunks of >= 256 tokens dequantise the weight to fp16 once and run one
             // cuBLAS fp16 tensor-core GEMM (fp32 accumulate); the weight decode is amortised over the whole chunk
             const int dense_deq = !tqllm::has_mma_m16n8() ? 65 : (run.tune.dense_cache_mb > 0 ? run.tune.dense_min : 0);
-            if (dense_deq > 0 && tokens >= dense_deq) {
+            if (rt.block_seqs <= 1 && dense_deq > 0 && tokens >= dense_deq) {
                 std::unique_ptr<Device<__half>> wh;
                 const __half * whp = dense_half(name, matrix.p, size_t(rows) * cols, tokens, [&](__half * w) { matrix.fmt->dequant_h(matrix, w, nullptr); }, wh);
                 gemm_hh(whp, xp, output_h ? static_cast<void *>(output_h) : static_cast<void *>(output), output_h ? CUDA_R_16F : CUDA_R_32F,
@@ -1233,13 +1615,22 @@ public:
                 if (!resident) ck(cudaDeviceSynchronize());
                 return;
             }
-            if (tokens > 64 && matrix.fmt->gemm_f32(matrix, xp, output, tokens, nullptr)) {
+            if (tokens > 128 && matrix.fmt->gemm_f32(matrix, xp, output, tokens, nullptr)) {
                 if (!resident) ck(cudaDeviceSynchronize());
                 return;
             }
             // a several-sequence verify block in launches of max_exact_cols() columns: the weights read once per 32 tokens, not
             // once per 8 (each column's result is the same, tests/matvec_wide.cu); np 16 x 4 rows took 8-column launches: dense
             // projections 32 ms of a 210 ms step on GB10 vs 9 ms for 32 rows (11-07)
+            if (tokens == 1 && cols <= 8192 && cols % 16 == 0 && !exact_f32() &&
+                tqllm::device_caps().cc < 120 && matrix.fmt->u4h_id() == 15 &&
+                matrix.fmt->name() == std::string_view("I8H")) {
+                tqllm_cuda::i8h_fast_matvec_1col_f32(static_cast<const int8_t *>(matrix.p),
+                                                     static_cast<const __half *>(matrix.aux),
+                                                     xp, output, rows, cols, stream_);
+                if (!resident) ck(cudaDeviceSynchronize());
+                return;
+            }
             const int step = std::min(tokens, matrix.fmt->max_exact_cols()); require(step > 0, "invalid native matvec width");
             for (int base = 0; base < tokens; base += step)
                 matrix.fmt->matvec_f32(matrix, xp + size_t(base) * cols, output + size_t(base) * rows, std::min(step, tokens - base), tokens <= 64 ? stream_ : nullptr);
@@ -1252,7 +1643,7 @@ public:
             if (resident && t.type == GGML_BF16 && !exact_f32() && !bf16_act()) {
                 // BF16 weights stay BF16; activations round to BF16 (llama.cpp's BF16 matmul does the same), F32 accumulate.
                 const auto * w = bf16_device(name);
-                if (cols % 8 == 0 && tokens <= 64) {  // decode, verify blocks and short prefill chunks: one weight read per 4 tokens
+                if (cols % 8 == 0 && (tokens <= 64 || rt.block_seqs > 1)) {  // decode, verify blocks and short prefill chunks: one weight read per 4 tokens
                     if (bf16_img_ && bf16_src_ == input && bf16_count_ == size_t(cols) * tokens &&
                         tqllm_cuda::fn_gemv_bf16x_tokens(w, bf16_img_, output, rows, cols, tokens, stream_))
                         return;  // the input's BF16 image (same bits)
@@ -1298,14 +1689,15 @@ public:
                 ck(cudaMemcpy(rounded_input->p, input, size_t(cols) * tokens * sizeof(float), cudaMemcpyDeviceToDevice));
                 round_bf16_device(rounded_input->p, rounded_input->count); input = rounded_input->p;
             }
-            if (resident && tokens <= 64 && !rounded_input && t.type != GGML_BF16) {  // F32 / F16 file weights, decode and verify blocks: no cuBLAS on the legacy stream (breaks graph capture)
+            if (resident && (rt.block_seqs <= 1 || !batch_fp8_active(tokens) || !half_copy_ok(name) || stream_) &&
+                (tokens <= 64 || rt.block_seqs > 1) && !rounded_input && t.type != GGML_BF16) {  // F32 / F16 file weights, decode and verify blocks: no cuBLAS on the legacy stream (breaks graph capture)
                 tqllm_cuda::fn_gemv_f32_tokens(matrix, input, output, rows, cols, tokens, nullptr);
                 return;
             }
-            // prefill blocks: F32 file weights (UD's GDN alpha / beta) as an FP16 tensor-core GEMM on their FP16 copy and the
-            // input's FP16 image (fp32 accumulate) instead of a SIMT fp32 GEMM (numeric)
-            if (resident && t.type == GGML_F32 && !rounded_input && half_copy_ok(name) && !dense_int8_mode() &&
-                tqllm::flashnext::dense_pool_for(1, run.tune.dense_min, tokens)) {
+            // prefill blocks (and large concurrent decode batches): F32 file weights as an FP16 tensor-core GEMM on their
+            // FP16 copy and the input's FP16 image (fp32 accumulate) instead of a SIMT fp32 GEMM
+            if (resident && t.type == GGML_F32 && !rounded_input && half_copy_ok(name) && !dense_int8_mode() && !stream_ &&
+                (rt.block_seqs <= 1 ? tqllm::flashnext::dense_pool_for(1, run.tune.dense_min, tokens) : batch_fp8_active(tokens))) {
                 const bool shared = half_src_ == input && half_count_ == size_t(cols) * tokens;
                 Device<__half> xh(shared ? 1 : size_t(cols) * tokens);
                 if (!shared) tqllm_cuda::vis_f32_to_h(input, xh.p, int64_t(xh.count), nullptr);

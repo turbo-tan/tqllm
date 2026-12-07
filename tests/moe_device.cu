@@ -130,6 +130,7 @@ static const FmtSpec kSpecs[] = {
     {21u, "IQ3_S->Iq3",  110, 0,   0,  true },
     {22u, "IQ2_S->Udq",   82, 0,   0,  false},
     {23u, "IQ4_XS->Iq4n",136, 0,   0,  false},
+    {29u, "IQ1_M->Udq",   56, 0,   0,  false},
 };
 // blocks per 256-column row: Q4_0, Q8_0 and IQ4_NL blocks hold 32 weights, the others 256
 static int row_blocks(unsigned type) { return type == 2u || type == 8u || type == 20u ? 8 : 1; }
@@ -735,7 +736,7 @@ int main() {
         // support -- not just the three that were wired first.
         for (const auto & sp : kSpecs) {
             // Volta: the loaders whose runtime formats have a volta_expert.cu kernel (not Q2_K, IQ2_XXS, IQ2_XS, IQ1_S)
-            if (!tqllm::has_mma_m16n8() && (sp.type == 10 || sp.type == 16 || sp.type == 17 || sp.type == 19)) {
+            if (!tqllm::has_mma_m16n8() && (sp.type == 10 || sp.type == 16 || sp.type == 17 || sp.type == 19 || sp.type == 29)) {
                 std::printf("GGUF %2u (%s): skipped below sm_80 (no Volta expert kernel for this format)\n", sp.type, sp.name);
                 continue;
             }

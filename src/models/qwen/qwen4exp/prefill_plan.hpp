@@ -87,19 +87,22 @@ inline size_t prefill_arena_bytes(int chunk) { return (size_t(std::max(0, chunk)
 // the bf16 K and V rows, the indexer's raw keys (fp32) and pooled scores; plus one QSA batch scratch shared by the layers
 // (sort keys and sorted keys for sub-chunk queries x context/ratio blocks, CUB temp of the same order, selected positions).
 inline size_t prefill_context_bytes(int context, int sub, int attention_layers, int kv_heads, int head_dim, int index_dim, int ratio = 4, int top_k = 2048,
-                                    size_t kv_pos_bytes = 0) {
+                                    size_t kv_pos_bytes = 0, bool include_qsa_scratch = true) {
     const size_t ctx = size_t(std::max(0, context)), blocks = ctx / size_t(std::max(1, ratio));
     const size_t kv = kv_pos_bytes ? kv_pos_bytes : 2 * size_t(kv_heads) * size_t(head_dim) * 2;
     const size_t idx_bytes = kv_pos_bytes
         ? size_t(std::min<int64_t>(int64_t(ctx), 4168)) * size_t(index_dim) * 4 + blocks * size_t(index_dim) * 4
         : ctx * size_t(index_dim) * 4 + blocks * 4;
     const size_t per_layer = ctx * kv + idx_bytes;
-    const size_t items = size_t(std::max(16, sub)) * blocks, width = size_t(std::min<int64_t>(int64_t(ctx), int64_t(top_k) + ratio - 1));
-    // lean scratch (QsaBatchScratch::lean: top-k only): 32-bit score bits + 1024 sorted keys per query; else sort keys,
-    // sorted keys and CUB temp of the same order
-    const bool lean = (width - 1) / size_t(std::max(1, ratio)) + 1 <= 1024 && blocks >= 1024;
-    const size_t sel = lean ? items * 4 + size_t(std::max(16, sub)) * 1024 * 8 : items * 8 * 2 + items * 16;
-    const size_t scratch = sel + size_t(std::max(16, sub)) * (width * 5 + 4 * 128 * 4);
+    size_t scratch = 0;
+    if (include_qsa_scratch) {
+        const size_t items = size_t(std::max(16, sub)) * blocks, width = size_t(std::min<int64_t>(int64_t(ctx), int64_t(top_k) + ratio - 1));
+        // lean scratch (QsaBatchScratch::lean: top-k only): 32-bit score bits + 1024 sorted keys per query; else sort keys,
+        // sorted keys and CUB temp of the same order
+        const bool lean = (width - 1) / size_t(std::max(1, ratio)) + 1 <= 1024 && blocks >= 1024;
+        const size_t sel = lean ? items * 4 + size_t(std::max(16, sub)) * 1024 * 8 : items * 8 * 2 + items * 16;
+        scratch = sel + size_t(std::max(16, sub)) * (width * 5 + 4 * 128 * 4);
+    }
     return size_t(std::max(0, attention_layers)) * per_layer + scratch;
 }
 

@@ -43,7 +43,8 @@ struct FnServe {
     bool expert_banks_tiled_in_place = false;
     ScratchArena arena; size_t arena_prefill = 0, arena_decode = 0; int kv_capacity_full = 0;
     tqllm::flashnext::MemShape mem_shape;  // the attention shape, for a request's K/V bytes at its start (several sequences)
-    size_t seq_fixed = 0;  // several sequences: one sequence's state beside its K/V (measured at load, sequence_fixed_bytes)
+    tqllm::flashnext::MemRun mem_run;      // start-up run parameters kept for unified shrink checks (memory_plan.hpp)
+    size_t seq_fixed = 0;  // several sequences: fixed non-KV state measured beside probe K/V at load (extra_sequence_fixed_bytes)
     size_t state_full = 0; int state_tokens = 0;  // one sequence's full-context state (context_keep) and its token count
     size_t plan_budget = 0;  // free + bank bytes after the warm-up (pool trimmed, 256 MB steps): a prompt length always plans the same chunk / block
     size_t mtp_bank_bytes = 0;  // the MTP expert bank's device bytes at start (the plan's catch-up term and a multi-chunk prompt's room)
@@ -71,8 +72,9 @@ class FlashNextEngine final : public tqllm::Engine {
         bool refilled_ = false;                     // this request's prefill borrowed banks and the refill brought them back
         tqllm::flashnext::DrafterPick pick_{};                      // one sequence with a DFlash2 drafter: which drafter drafts (decode_rules)
         tqllm::flashnext::DflashCutState dcut_{};                   // cost-aware adaptive verify cutoff for DFlash2
+        tqllm::flashnext::LiveDraftWindow live_drafts_{};           // trims verify block width when cache misses spike
         // per request: offered_ drafts, taken_[m] the steps that kept m tokens (LEDGER decode steps)
-        std::vector<int> ctx_; size_t plen_ = 0; uint64_t copied_ = 0;  // prompt + output so far (copy drafts), steps that verified a copy
+        std::vector<int> ctx_; size_t plen_ = 0; uint64_t copied_ = 0; float copy_rate_ = 1.f;  // prompt + output so far (copy drafts), steps that verified a copy
         std::vector<int> out_; mutable std::vector<uint32_t> out_view_; int generate_ = 0, d1_ = 0; bool done_ = true; uint64_t steps_ = 0, toks_ = 0, offered_ = 0; std::array<uint64_t, 17> taken_{}; uint64_t prefill_us_ = 0, decode_us_ = 0;
         std::chrono::steady_clock::time_point t_begin_, t_decode_;
         float temp_ = 0.f, top_p_ = 1.f; int top_k_ = 0; std::mt19937_64 rng_{1};
@@ -207,6 +209,7 @@ public:
     void refill_borrowed();
     void arena_resize(size_t bytes);
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int drafts) override;
+    void warm_decode_graphs();  // fn_engine_load.cpp: a short chat's decode graphs, captured at load on the kept model
     void spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count, tqllm::TpComm * two_rank_single_slot, bool & agreed_failure);
     // a prefill that threw: its buffers go and the banks it borrowed come back (else every later long prompt plans with
     // the banks missing and fails the same way)

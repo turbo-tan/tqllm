@@ -2,6 +2,7 @@
 #include "dequant.hpp"
 #include "gguf.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -9,6 +10,21 @@
 #include <string>
 
 namespace tqllm {
+void quantize_q4_0_host(const float * src, void * dst, int64_t n) {
+    uint8_t * o = static_cast<uint8_t *>(dst);
+    for (int64_t b = 0; b < n / 32; ++b) {
+        const float * x = src + b * 32;
+        float amax = 0.f, mx = 0.f;
+        for (int j = 0; j < 32; ++j) if (std::fabs(x[j]) > amax) { amax = std::fabs(x[j]); mx = x[j]; }
+        const float d = mx / -8.f, id = d != 0.f ? 1.f / d : 0.f;
+        const uint16_t hd = float_to_half(d);
+        std::memcpy(o + b * 18, &hd, 2);
+        for (int j = 0; j < 16; ++j) {
+            const int q0 = std::min(15, int(x[j] * id + 8.5f)), q1 = std::min(15, int(x[j + 16] * id + 8.5f));
+            o[b * 18 + 2 + j] = uint8_t(q0 | (q1 << 4));
+        }
+    }
+}
 uint16_t float_to_half(float f) {
     uint32_t x;
     std::memcpy(&x, &f, 4);

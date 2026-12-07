@@ -187,6 +187,11 @@ static void large_row_hint_test() {
     raw.advise_random(0, 0);
     require(std::memcmp(raw.data() + header.size(), first.data(), sizeof(first)) == 0, "mapping hints changed file bytes");
     std::puts("large sparse gathers, mapping reopen, duplicates and hint bounds: PASS");
+    require(gather_row_hints(true, false, 1, 16), "a large table read on demand hints its rows");
+    require(!gather_row_hints(true, true, 1, 16), "a table warmed at start takes no per-row hints");
+    require(!gather_row_hints(false, false, 1, 16) && !gather_row_hints(true, false, 4, 256) && !gather_row_hints(true, false, 1, 1),
+            "small tables, threaded gathers and single rows take no per-row hints");
+    std::puts("per-row gather hints only for tables not warmed at start: PASS");
 }
 static void checkpoint_probe(int argc, char ** argv) {
     std::vector<std::unique_ptr<MappedGguf>> files;
