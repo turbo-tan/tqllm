@@ -28,6 +28,10 @@ This product includes third-party code under its own licence:
 
 * third_party/stb/stb_image.h - stb_image by Sean Barrett, public domain or MIT (licence text at the end of the file).
 
+* libwebp - WebP picture decoding, linked when the build finds it (src/vision/vision.cpp reads WebP
+  prompt images through it). BSD 3-Clause License, Copyright (c) 2010 Google Inc.
+  Licence: licenses/libwebp-BSD-3-Clause.txt.
+
 Credits - work this project builds on or learned from (ideas and formats, no code unless listed above):
 
 * ggml / llama.cpp (Georgi Gerganov and contributors): the GGUF file format and the K-quant and IQ block layouts that

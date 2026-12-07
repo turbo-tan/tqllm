@@ -1,5 +1,7 @@
 #include "vision.hpp"
 
+#include "image_format.hpp"
+
 #include "dequant.hpp"
 #include "gguf.hpp"
 #include "vision_plan.hpp"
@@ -7,6 +9,10 @@
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
+
+#ifdef TQLLM_WEBP
+#include <webp/decode.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -29,6 +35,21 @@
 namespace tqllm {
 
 bool decode_image(const void * data, size_t bytes, std::vector<uint8_t> & rgb, int & w, int & h) {
+#ifdef TQLLM_WEBP
+    // stb_image has no WebP, and a browser saves WebP by default; libwebp decodes it straight
+    // to the same 8-bit RGB the encoder wants.
+    if (sniff_image_format(data, bytes) == ImageFormat::webp) {
+        int dw = 0, dh = 0;
+        if (WebPGetInfo(static_cast<const uint8_t *>(data), bytes, &dw, &dh) == 0 || dw <= 0 || dh <= 0)
+            return false;
+        uint8_t * decoded = WebPDecodeRGB(static_cast<const uint8_t *>(data), bytes, &dw, &dh);
+        if (decoded == nullptr) return false;
+        w = dw, h = dh;
+        rgb.assign(decoded, decoded + size_t(dw) * size_t(dh) * 3);
+        WebPFree(decoded);
+        return true;
+    }
+#endif
     int c = 0;
     unsigned char * p = stbi_load_from_memory(static_cast<const unsigned char *>(data), int(bytes), &w, &h, &c, 3);
     if (!p) return false;

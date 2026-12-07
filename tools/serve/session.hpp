@@ -6,6 +6,7 @@
 #include <third_party/nlohmann/json.hpp>
 #if TQLLM_WITH_CUDA
 #include <src/vision/vision.hpp>
+#include <src/vision/image_format.hpp>
 #endif
 #include <src/core/debug.hpp>
 #include "json_out.hpp"
@@ -1047,8 +1048,17 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
                 return "image_url must be a base64 data: URI";
             std::vector<uint8_t> bytes, rgb;
             int w = 0, h = 0, nx = 0, ny = 0;
-            if (!base64_decode(url, comma + 1, bytes) || !tqllm::decode_image(bytes.data(), bytes.size(), rgb, w, h))
-                return "cannot decode image";
+            if (!base64_decode(url, comma + 1, bytes))
+                return "cannot decode image: the data: URI is not valid base64";
+            if (!tqllm::decode_image(bytes.data(), bytes.size(), rgb, w, h)) {
+                // Name what the bytes are, so a WebP or HEIC says so instead of failing silently.
+                const auto format = tqllm::sniff_image_format(bytes.data(), bytes.size());
+                std::string why = std::string("cannot decode image (") + tqllm::image_format_name(format) + ")";
+                if (format == tqllm::ImageFormat::webp || format == tqllm::ImageFormat::heic ||
+                    format == tqllm::ImageFormat::avif)
+                    why += ": this build reads PNG, JPEG, GIF, BMP and TGA; convert the picture first";
+                return why;
+            }
             tqllm::VisionEncoder::MakeRoom make_room;
             if (room) make_room = [&lent](size_t need, size_t extra) { lent.n += lent.m->lend_device_memory(need + extra); };
             const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny, make_room);
