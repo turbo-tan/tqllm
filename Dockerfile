@@ -5,6 +5,7 @@ ARG TARGETARCH
 ARG BUILD_JOBS=4
 # libnccl-dev at the image's own libnccl2 version (the image holds it): multi-GPU (--split layer)
 RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ \
+      libwebp-dev \
       "libnccl-dev=$(dpkg-query -W -f='${Version}' libnccl2)" && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY CMakeLists.txt ./
@@ -20,7 +21,9 @@ RUN arch="${CUDA_ARCHITECTURES}"; \
     cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="$arch" -DBUILD_TESTING=OFF && cmake --build build --target tqserve tqtokenize tqfn-pack -j "${BUILD_JOBS}"
 
 FROM nvidia/cuda:13.0.1-runtime-ubuntu24.04
-RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+# libwebp7: the runtime half of WebP input; the build stage links against libwebp-dev
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates libwebp7 \
+      && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/build/tqserve /usr/local/bin/tqserve
 COPY --from=build /src/build/tqtokenize /usr/local/bin/tqtokenize
 COPY --from=build /src/build/tqfn-pack /usr/local/bin/tqfn-pack

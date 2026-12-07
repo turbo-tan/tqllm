@@ -2,6 +2,7 @@
 // llama.cpp mtmd_get_output_embd, for parity checks).
 // usage: tqvision MMPROJ.gguf IMAGE OUT.bin [--image-min-tokens N] [--image-max-tokens N]
 #include "vision.hpp"
+#include "image_format.hpp"
 
 #include <cuda_runtime.h>
 
@@ -31,7 +32,10 @@ int main(int argc, char ** argv) {
         const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         std::vector<uint8_t> rgb;
         int w = 0, h = 0;
-        if (!tqllm::decode_image(bytes.data(), bytes.size(), rgb, w, h)) throw std::runtime_error("cannot decode image");
+        if (!tqllm::decode_image(bytes.data(), bytes.size(), rgb, w, h))
+            throw std::runtime_error(
+                std::string("cannot decode image (") +
+                tqllm::image_format_name(tqllm::sniff_image_format(bytes.data(), bytes.size())) + ")");
         const auto t0 = std::chrono::steady_clock::now();
         const auto im = enc->preprocess(rgb.data(), w, h);
         int nx = 0, ny = 0;
