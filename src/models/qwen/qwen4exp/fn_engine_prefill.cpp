@@ -564,7 +564,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     int grid = 0;  // turn: the chunk grid inside a message (a constant of the server, set with the plan)
     int gsnap = 0;  // turn: the second state to keep, at the kept message's last grid boundary (0: none)
     int bsnap = 0;  // turn: the third, at its last selection-block boundary inside a chunk (0: none)
+    const bool turn_fast = f_.cp->run.turn_fast;  // --turn-chunks fast (decode_rules.hpp turn_fast_piece_end)
     auto chunk_end = [&](int b, int ch) {
+        if (turn && turn_fast) return turn_fast_piece_end(P0, b, P, ch, snap);
         if (turn) return turn_piece_end(starts, b, P, grid > 0 ? std::min(grid, ch) : ch);
         const int e = std::min(P, b + ch); return snap > b && snap < e ? snap : e; };
     int outer = 0, outer_group = 0;  // leading chunks run layer-outer (step_outer) in groups: experts read from the GGUF on demand
@@ -650,9 +652,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         S().out_.clear(); S().out_view_.clear(); S().generate_ = int(count); S().steps_ = S().toks_ = S().offered_ = 0; S().taken_ = {}; S().refilled_ = false; S().pick_ = {};
         if (chat) starts = turn_starts(ids, f_.cp->run.im_start);
         turn = chat && (!starts.empty() || P0 > 0);
-        turn_lm = turn && turn_has_long(starts, P0, P);
         S().chat_ = chat;
         snap = chat ? turn_kept_at(starts, P0) : caching() ? snapshot_at(P, P0, kTail) : 0;
+        turn_lm = turn && (turn_fast ? turn_fast_has_long(P0, P, snap) : turn_has_long(starts, P0, P));
         snap_at_start = live && !snap;
         if (snap_at_start) take_snapshot(S());  // a short next message: the same prompt again restores here
         stamp("model ready");
@@ -781,7 +783,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // The schedule exchange rejects mixed planned/unplanned proposals before the planned-only collectives.
     if (planned) {
         prepare([&] {
-            if (!turn) return;
+            if (!turn || turn_fast) return;  // fast: plain chunks, no message grid and no grid / block states
             // the plan's chunk below the grid only matters for a message longer than that chunk
             bool cut = false;
             for (int b = P0, e; b < P && !cut; b = e) { e = turn_chunk_end(starts, b, P, grid); cut = e - b > chunk; }

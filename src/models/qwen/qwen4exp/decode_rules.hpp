@@ -610,6 +610,23 @@ inline int turn_piece_end(const std::vector<int> & starts, int t, int prompt, in
     const int seg = next == starts.begin() ? 0 : *(next - 1), cs = seg + (t - seg) / chunk * chunk;  // the chunk's start
     return e - cs < kTurnShort ? std::min(e, cs + ((t - cs) / kTurnStep + 1) * kTurnStep) : e;
 }
+// --turn-chunks fast: the piece of a turn prompt that begins at t is the plain chunk grid from where the read starts, cut at
+// the kept message start (the next turn resumes there). A read of under kTurnShort tokens in all (a follow-up message) runs as
+// kTurnStep-row decode steps, as in exact mode; a shorter piece of a longer read (the part before the kept start) in one.
+// Restarting the chunks at every message start (exact) makes a chat of many short messages many short chunks: each one
+// re-reads the layers' weights and streams the lent experts again (RTX 3090, 33K tokens in 200 messages: 61 s exact, 6.8 s
+// fast; one 35K message: 7.0 s). Fast reads a resumed turn in other chunks than a cold read of the same prompt, so the
+// two can differ in their last bits (and the reply after them); the kept states and their reuse are the same.
+inline int turn_fast_piece_end(int from, int t, int prompt, int chunk, int kept) {
+    int e = std::min(prompt, t + chunk);
+    if (kept > t && kept < e) e = kept;
+    return prompt - from < kTurnShort ? std::min(e, t + kTurnStep) : e;
+}
+// --turn-chunks fast: does [from, prompt) hold a layer-major piece (kTurnShort tokens or more before or after the kept start)
+inline bool turn_fast_has_long(int from, int prompt, int kept) {
+    const int before = kept > from ? kept - from : 0, after = prompt - std::max(kept, from);
+    return before >= kTurnShort || after >= kTurnShort;
+}
 // does [from, prompt) (from: a message start or 0) hold a layer-major chunk: a message part of kTurnShort tokens or more
 inline bool turn_has_long(const std::vector<int> & starts, int from, int prompt) {
     int b = from;

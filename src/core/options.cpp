@@ -135,6 +135,11 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
         if (v != "on" && v != "off") throw std::invalid_argument("--prompt-cache must be on or off");
         o.prompt_cache = v == "on"; o.prompt_cache_set = true;
     }
+    else if (a == "--turn-chunks") {
+        const std::string v = value();
+        if (v != "exact" && v != "fast") throw std::invalid_argument("--turn-chunks must be exact or fast");
+        o.turn_fast = v == "fast";
+    }
     else if (a == "--prompt-park") o.prompt_park = std::stoi(value());
     else if (a == "--rope-scaling") o.rope.type = value();
     else if (a == "--rope-scale") o.rope.factor = std::stof(value());
@@ -200,7 +205,7 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
 }
 
 const char * engine_options_usage() {
-    return "  engine: [--exact on|off (on: reference precision; with the prompt cache a long prompt is read in two parts at its reuse point)] [--dense-bits 8|6|4 (--exact off: dense weights; 4 = faster, larger KLD)] [-ctk K] [-ctv V] (KV codecs; llama.cpp names q8_0 / q4_0 / tq3_0 too) | [--kv FORMAT] (--list-kv) [--kv-store flat] [--kv-host N [--kv-stage on|off] [--kv-compact R [--kv-compact-at idle|turn]]] [--embed-host on|off] [--head-host on|off] [--prompt-cache on|off (Flash-Next: on where memory fits)] [--prefill-fp8 on|off] [--prefill-int8 on|off]\n [--gdn-state f32|f16]"
+    return "  engine: [--exact on|off (on: reference precision; with the prompt cache a long prompt is read in two parts at its reuse point)] [--dense-bits 8|6|4 (--exact off: dense weights; 4 = faster, larger KLD)] [-ctk K] [-ctv V] (KV codecs; llama.cpp names q8_0 / q4_0 / tq3_0 too) | [--kv FORMAT] (--list-kv) [--kv-store flat] [--kv-host N [--kv-stage on|off] [--kv-compact R [--kv-compact-at idle|turn]]] [--embed-host on|off] [--head-host on|off] [--prompt-cache on|off (Flash-Next: on where memory fits)] [--turn-chunks exact|fast (Flash-Next chat prompts: fast = plain chunks, a resumed turn may differ in its last bits)] [--prefill-fp8 on|off] [--prefill-int8 on|off]\n [--gdn-state f32|f16]"
            "          [--qsa-from N|off (QSA models: sparse attention past N keys; Metal default the file's, else 49152; CUDA off unless given)]\n"
            "          [--plugin PATH (repeatable: weight-format plugin, CUDA builds)]\n"
            "          [--rope-scaling none|linear|yarn --rope-scale F [--yarn-orig-ctx N]] (context past training, llama.cpp names)\n"
