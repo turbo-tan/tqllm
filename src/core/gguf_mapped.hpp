@@ -12,6 +12,13 @@ namespace tqllm {
 struct GgufBytes { const char * data = nullptr; size_t size = 0; };
 
 // Views remain valid until their owning mapping is destroyed. The tensor bytes are immutable.
+// A gather's per-row MADV_WILLNEED hints (a table of 1 GB or more gathered on one thread): only for a table that was not read
+// into the page cache at start. A warmed table's rows are cached, and the hints cost a syscall per row on the decode step's
+// critical path (3090, Qwen4-35B-A3B per-layer embedding: 42 per step, 127-185 us of GPU idle before each verify).
+inline bool gather_row_hints(bool large_table, bool warmed, size_t threads, size_t rows) {
+    return large_table && !warmed && threads <= 1 && rows > 1;
+}
+
 class MappedGguf {
     struct Mapping;
     struct Folder;
@@ -20,6 +27,7 @@ class MappedGguf {
     GgufFile file_;
     std::map<std::string, std::vector<char>> replaced_;  // replace_tensor: bytes built in memory
     mutable std::set<std::string> on_demand_;  // advise_random: a gather asks for all its rows' pages at once
+    mutable std::set<std::string> warmed_;  // warm_tensor read it whole: its rows are cached
     GgufBytes checked(const GgufTensor &) const;
     struct Raw {};
     MappedGguf(const std::string & path, Raw);

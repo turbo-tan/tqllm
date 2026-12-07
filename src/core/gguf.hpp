@@ -148,6 +148,8 @@ enum class GgufDialect { Native, GsqRco };
 // general.architecture of a GGUF file (its first shard's header only) or of a Hugging Face checkpoint folder; "" if none.
 std::string gguf_architecture(const std::string & path);
 GgufFile gguf_open(const std::string & path, GgufDialect dialect = GgufDialect::Native);
+// Ordered shard paths for a single or split GGUF (checks canonical -NNNNN-of-NNNNN.gguf then sibling / ngram/*.gguf).
+std::vector<std::string> gguf_split_paths(const std::string & path, GgufDialect dialect = GgufDialect::Native);
 // One file only, split or not (its own tensors and metadata): for callers that map each shard themselves.
 GgufFile gguf_open_shard(const std::string & path, GgufDialect dialect = GgufDialect::Native);
 uint64_t gguf_tensor_bytes(uint32_t type, const std::vector<uint64_t> & ne, const std::string & name);

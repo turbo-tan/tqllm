@@ -100,6 +100,11 @@ prints one `WARN --exact on with ...` line per option, runs the asked option, an
 | Qwen3.8 27B, Metal | int8 KV from 32K keys, int8-query verify attention (KL 0.003-0.010 vs `--exact on` at 32K-128K) | BF16 KV while it fits; when memory forces int8 KV (one `WARN`), the int8-query attention, whose rows equal their single-row calls bit for bit, so greedy spec output still equals plain decoding |
 | MiniMax, GLM | (their only path) | no exact path yet: they run their approximate path with a WARN |
 
+QSA sparse attention, Qwen4-35B-A3B (its own indexers, part of the model): on CUDA a step attends the indexer's picks
+past 2,048 keys unless `--qsa-from N` raises that point (for example `--qsa-from 49152`; an N above the context keeps
+every step dense, while `--qsa-from off` currently still means 2,048 there); on Metal past the file's
+`qsa.sparse_from`, else 49152.
+
 QSA sparse attention (Qwen3.8 27B, Metal and CUDA): a model file that carries QSA indexers (the 16 of
 higa2515/Qwen3.8-27B-QSA-BF16, added with `tools/qsa_indexer_gguf.py` + `tools/gguf_add.py`) can make each decode step
 past `--qsa-from N` keys attend the 2,048 keys its indexer picks plus the recent keys, instead of the whole cache.

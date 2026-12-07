@@ -8,6 +8,7 @@
 // below that it runs the dense exact kernel. Every value a row uses depends only on its own query and the committed
 // cache, in a fixed order, so a tree row equals its one-token step bit for bit.
 #include "matrix_unit.hpp"
+#include "kernel_rows.hpp"
 #include "threadgroup_fit.hpp"
 #include <mlx/mlx.h>
 #include <algorithm>
@@ -125,7 +126,8 @@ inline mlx::core::array qsa_project(const mlx::core::array& x, const mlx::core::
 inline mlx::core::array qsa_norm_rope(const mlx::core::array& x, const mlx::core::array& scale, const mlx::core::array& pos,
                                       float theta, float eps, bool rope, bool pool) {
     namespace mx = mlx::core;
-    static auto kernel = mx::fast::metal_kernel("tqllm_qsa_norm_rope", {"X", "S", "POS", "TH", "EPS"}, {"Y"}, R"METAL(
+    static auto kernel = mx::fast::metal_kernel("tqllm_qsa_norm_rope", {"TQ_ROWS", "X", "S", "POS", "TH", "EPS"}, {"Y"}, R"METAL(
+    const int ROWS = TQ_ROWS[0];
     const uint d = thread_position_in_threadgroup.x, r = threadgroup_position_in_grid.y;
     threadgroup float part[4];
     threadgroup float y[128];
@@ -156,8 +158,8 @@ inline mlx::core::array qsa_norm_rope(const mlx::core::array& x, const mlx::core
     const int split = !pool && x.ndim() == 3 ? x.shape(0) : 1;
     const int rows = pool ? int(x.size() / 512) : int(x.size() / 128) / split;
     const int per = pool ? 1 : std::max(1, rows / std::max(1, int(pos.size())));  // heads per position (query rows)
-    return kernel({mx::contiguous(x), scale, pos, mx::array(theta), mx::array(eps)}, {{rows, 128}}, {mx::float32},
-                  {128, rows, 1}, {128, 1, 1}, {{"ROPE", int(rope)}, {"POOL", int(pool)}, {"PER", per}, {"SPLIT", split}, {"ROWS", rows}},
+    return kernel({kernel_rows(rows), mx::contiguous(x), scale, pos, mx::array(theta), mx::array(eps)}, {{rows, 128}}, {mx::float32},
+                  {128, rows, 1}, {128, 1, 1}, {{"ROPE", int(rope)}, {"POOL", int(pool)}, {"PER", per}, {"SPLIT", split}, },
                   std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 

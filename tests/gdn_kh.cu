@@ -1,6 +1,7 @@
 // Key-head gated-delta prefill vs the per-token kernel at the Flash-Next shape: max relative error of the outputs and the
 // final state, and the time per call of both. Exit 1 when the error exceeds 1e-3.
 #include "qwen4exp_kernels.cuh"
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
@@ -42,6 +43,32 @@ int main() {
         const float ey = rel(y[0], y[1]), es = rel(nx[0], nx[1]);
         ok = ok && ey < 1e-3f && es < 1e-3f;
         std::printf("GDN n=%d per-token %.1f us, key-head %.1f us (%.1fx); max rel err out %.2e, state %.2e\n", n, us[0], us[1], us[0] / us[1], ey, es);
+        if (n == 64) {
+            std::vector<__half> st_h(st.size());
+            for (size_t i = 0; i < st.size(); ++i) st_h[i] = __float2half_rn(st[i]);
+            float * dsh = nullptr, * dnh = nullptr;
+            cudaMalloc(&dsh, st_h.size() * sizeof(__half));
+            cudaMalloc(&dnh, st_h.size() * sizeof(__half));
+            cudaMemcpy(dsh, st_h.data(), st_h.size() * sizeof(__half), cudaMemcpyHostToDevice);
+            std::vector<float> yh[2], nh[2];
+            for (int mode = 0; mode < 2; ++mode) {
+                tqllm_cuda::fn_gdn_set_chunk_min(0);
+                tqllm_cuda::fn_gdn_set_kh(mode);
+                tqllm_cuda::fn_gdn(dx, da, db, dn, dw, dsh, dnh, dy, kh, vh, dim, n, eps, nullptr, true);
+                if (cudaDeviceSynchronize() != cudaSuccess) return 1;
+                yh[mode].resize(size_t(n) * vh * dim);
+                std::vector<__half> raw(st.size());
+                cudaMemcpy(yh[mode].data(), dy, yh[mode].size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(raw.data(), dnh, raw.size() * sizeof(__half), cudaMemcpyDeviceToHost);
+                nh[mode].resize(st.size());
+                for (size_t i = 0; i < st.size(); ++i) nh[mode][i] = __half2float(raw[i]);
+            }
+            const float ey16 = rel(yh[0], yh[1]), es16 = rel(nh[0], nh[1]);
+            const float ey_ref = rel(y[0], yh[1]), es_ref = rel(nx[0], nh[1]);
+            ok = ok && ey16 < 1e-3f && es16 < 1e-3f && ey_ref < 5e-3f && es_ref < 5e-3f;
+            std::printf("GDN n=%d state_f16 kh vs per-token out %.2e state %.2e | vs f32 out %.2e state %.2e\n", n, ey16, es16, ey_ref, es_ref);
+            cudaFree(dsh); cudaFree(dnh);
+        }
         cudaFree(dx); cudaFree(da); cudaFree(db); cudaFree(dn); cudaFree(dw); cudaFree(ds); cudaFree(dnext); cudaFree(dy);
     }
     std::printf(ok ? "GDN_KH PASS\n" : "GDN_KH FAIL\n");

@@ -1767,5 +1767,78 @@ const float * Qwen35Engine::g_f32(const GgufFile & f, const std::string & name, 
     return static_cast<const float *>(put(host.data(), host.size()));
 }
 
+std::vector<char> Qwen35Engine::requant_fp_to_q8_host(uint32_t type, const char * data, size_t bytes) {
+    const size_t n = bytes / 2;
+    std::vector<char> q(n / 32 * 34);
+    const auto * w = reinterpret_cast<const uint16_t *>(data);
+    for (size_t b = 0; b < n / 32; ++b) {
+        float v[32], amax = 0.f;
+        for (int i = 0; i < 32; ++i) {
+            if (type == GGML_BF16) {
+                const uint32_t u = uint32_t(w[b * 32 + i]) << 16; std::memcpy(&v[i], &u, 4);
+            } else {
+                __half h; std::memcpy(&h, &w[b * 32 + i], 2); v[i] = __half2float(h);
+            }
+            amax = std::max(amax, std::fabs(v[i]));
+        }
+        const float d = amax / 127.f, id = d ? 1.f / d : 0.f;
+        const __half dh = __float2half_rn(d);
+        char * o = q.data() + b * 34; std::memcpy(o, &dh, 2);
+        for (int i = 0; i < 32; ++i) o[2 + i] = char(int8_t(std::lround(v[i] * id)));
+    }
+    return q;
+}
+
+Mat Qwen35Engine::g_exps(const GgufFile & f, const std::string & name, int experts, int rows, int cols,
+                         bool to_host, const std::string & extra) {
+    const auto & t = gt(f, name);
+    if (t.ne.size() != 3 || t.ne[0] != uint64_t(cols) || t.ne[1] != uint64_t(rows) || t.ne[2] != uint64_t(experts))
+        throw std::runtime_error("unexpected expert tensor shape for " + name);
+    const bool fp_exps = (t.type == GGML_BF16 || t.type == GGML_F16) && cols % 32 == 0;
+    const auto * wf = expert_weight_format(fp_exps ? GGML_Q8_0 : t.type);
+    if (!wf) throw std::runtime_error("no weight format for expert tensor type " + std::to_string(t.type) + " (" + name + ")");
+    auto host = f.read(t);
+    if (!extra.empty()) {
+        const auto x = f.read(gt(f, extra));
+        host.insert(host.end(), x.begin(), x.end());
+    }
+    if (fp_exps) host = requant_fp_to_q8_host(t.type, host.data(), host.size());
+    Mat m = adopt(wf->load(host, (experts + !extra.empty()) * rows, cols, to_host ? host_uploader() : uploader(), stream));
+    if (!m.fmt || !m.fmt->has_expert_matvec())
+        throw std::runtime_error(name + ": its device format has no grouped expert projection");
+    return m;
+}
+
+std::pair<Mat, Mat> Qwen35Engine::g_exps_split(const GgufFile & f, const std::string & name, int experts, int rows, int cols,
+                                               const std::vector<char> & cold, const std::string & extra) {
+    const auto & t = gt(f, name);
+    if (t.ne.size() != 3 || t.ne[0] != uint64_t(cols) || t.ne[1] != uint64_t(rows) || t.ne[2] != uint64_t(experts))
+        throw std::runtime_error("unexpected expert tensor shape for " + name);
+    const bool fp_exps = (t.type == GGML_BF16 || t.type == GGML_F16) && cols % 32 == 0;
+    const auto * wf = expert_weight_format(fp_exps ? GGML_Q8_0 : t.type);
+    if (!wf) throw std::runtime_error("no weight format for expert tensor type " + std::to_string(t.type) + " (" + name + ")");
+    const auto host = f.read(t);
+    const size_t eb = host.size() / size_t(experts);
+    std::vector<char> hb, cb;
+    for (int e = 0; e < experts; ++e) {
+        auto & dst = cold[size_t(e)] ? cb : hb;
+        dst.insert(dst.end(), host.begin() + long(size_t(e) * eb), host.begin() + long(size_t(e + 1) * eb));
+    }
+    if (!extra.empty()) {
+        const auto x = f.read(gt(f, extra));
+        hb.insert(hb.end(), x.begin(), x.end());
+    }
+    const int nc = int(cb.size() / eb), nh = experts - nc + !extra.empty();
+    if (fp_exps) {
+        hb = requant_fp_to_q8_host(t.type, hb.data(), hb.size());
+        cb = requant_fp_to_q8_host(t.type, cb.data(), cb.size());
+    }
+    Mat hot = adopt(wf->load(hb, nh * rows, cols, uploader(), stream));
+    Mat cm = adopt(wf->load(cb, nc * rows, cols, host_uploader(), stream));
+    for (const Mat * m : {&hot, &cm})
+        if (!m->fmt || !m->fmt->has_expert_matvec()) throw std::runtime_error(name + ": its device format has no grouped expert projection");
+    return {hot, cm};
+}
+
 }  // namespace qwen35_detail
 }  // namespace tqllm

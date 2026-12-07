@@ -72,14 +72,14 @@ __global__ void tq3_quantize_k(const float * x, uint4 * out, int64_t nblocks) {
 }
 
 __global__ void dflash_conv_k(const __nv_bfloat16 * h, const __nv_bfloat16 * dyn, int ds, const float * base, int side,
-                              __nv_bfloat16 * y, int C, int group) {
-    const int t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+                              __nv_bfloat16 * y, int C, int group, int block) {
+    const int t = blockIdx.y, tb = block > 0 ? t % block : t, c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const int G = C / group, gi = c / group;
     float acc = 0.f;
 #pragma unroll
     for (int tap = 0; tap < 2; ++tap) {
-        if (t - tap < 0) continue;
+        if (tb - tap < 0) continue;
         const int ci = tap + 2 * side;
         const float w = __bfloat162float(dyn[int64_t(t) * ds + gi + G * ci]) + base[c + int64_t(C) * ci];
         acc += w * __bfloat162float(h[int64_t(t - tap) * C + c]);
@@ -173,8 +173,17 @@ template <bool Q4K>
 __global__ void dflash_lattice_k(const uint32_t * cand, const float * unary, const __nv_bfloat16 * gate, int gs,
                                  const void * next, const void * prev, uint32_t anchor,
                                  const uint32_t * anchor_dev, int rank,
-                                 float * score) {
+                                 float * score, int cand_seq_stride = 0, int gate_seq_stride = 0,
+                                 int score_seq_stride = 0) {
     __shared__ float red[32];
+    const int a = blockIdx.z;
+    if (a) {
+        cand += int64_t(a) * cand_seq_stride;
+        unary += int64_t(a) * cand_seq_stride;
+        gate += int64_t(a) * gate_seq_stride;
+        score += int64_t(a) * score_seq_stride;
+        if (anchor_dev) anchor_dev += a;
+    }
     const int i = blockIdx.x + 1, j = blockIdx.y, r = threadIdx.x;
     const uint32_t p = i == 1 ? (anchor_dev ? *anchor_dev : anchor) : cand[(i - 1) * 16 + j];
     const float cond = sel_at<Q4K>(prev, p, rank, r) * __bfloat162float(gate[int64_t(i) * gs + r]);
@@ -214,8 +223,8 @@ void tq3_quantize(const float * x, void * out, int64_t nblocks, cudaStream_t s) 
 }
 
 void dflash_conv(const __nv_bfloat16 * h, const __nv_bfloat16 * dyn, int dyn_stride, const float * base, int side,
-                 __nv_bfloat16 * y, int n, int channels, int group, cudaStream_t s) {
-    dflash_conv_k<<<dim3((channels + 255) / 256, n), 256, 0, s>>>(h, dyn, dyn_stride, base, side, y, channels, group);
+                 __nv_bfloat16 * y, int n, int channels, int group, cudaStream_t s, int block) {
+    dflash_conv_k<<<dim3((channels + 255) / 256, n), 256, 0, s>>>(h, dyn, dyn_stride, base, side, y, channels, group, block);
 }
 
 void topk16(const float * x, int len, int rows, float * vals, uint32_t * idx, cudaStream_t s) {
@@ -234,6 +243,21 @@ void dflash_lattice(const uint32_t * cand, const float * unary, const __nv_bfloa
     else
         dflash_lattice_k<false><<<grid, rank, 0, s>>>(cand, unary, gate, gate_stride, next.p, prev.p, anchor, anchor_dev,
                                                       rank, score);
+}
+
+void dflash_lattice_multi(const uint32_t * cand, const float * unary, const __nv_bfloat16 * gate,
+                          int cand_seq_stride, int gate_seq_stride, int score_seq_stride, int gate_stride,
+                          SelTable next, SelTable prev, int n, int rank, float * score,
+                          const uint32_t * anchor_dev, int S, cudaStream_t s) {
+    if (n < 2 || S <= 0) return;
+    if (next.q4k != prev.q4k) throw std::runtime_error("dflash_lattice_multi: selector tables in different formats");
+    const dim3 grid(unsigned(n - 1), 16u, unsigned(S));
+    if (next.q4k)
+        dflash_lattice_k<true><<<grid, rank, 0, s>>>(cand, unary, gate, gate_stride, next.p, prev.p, 0, anchor_dev,
+                                                     rank, score, cand_seq_stride, gate_seq_stride, score_seq_stride);
+    else
+        dflash_lattice_k<false><<<grid, rank, 0, s>>>(cand, unary, gate, gate_stride, next.p, prev.p, 0, anchor_dev,
+                                                      rank, score, cand_seq_stride, gate_seq_stride, score_seq_stride);
 }
 
 namespace {
@@ -295,8 +319,15 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
 }
 // Greedy chain through the DFlash2 lattice (dflash_draft_batch's host chain, on the device): tok[i - 1], i = 1..want,
 // is the first highest-scoring candidate in the row of the previous pick.
-__global__ void dflash_chain_k(const uint32_t * idx, const float * score, int want, uint32_t * tok) {
-    if (threadIdx.x || blockIdx.x) return;
+__global__ void dflash_chain_k(const uint32_t * idx, const float * score, int want, uint32_t * tok,
+                               int idx_stride = 0, int score_stride = 0) {
+    if (threadIdx.x) return;
+    const int a = blockIdx.x;
+    if (a) {
+        idx += int64_t(a) * idx_stride;
+        score += int64_t(a) * score_stride;
+        tok += int64_t(a) * want;
+    }
     int pred = 0;
     for (int i = 1; i <= want; ++i) {
         const float * row = score + (int64_t(i) * 16 + pred) * 16;
@@ -311,6 +342,11 @@ __global__ void dflash_chain_k(const uint32_t * idx, const float * score, int wa
 
 void dflash_chain(const uint32_t * idx, const float * score, int want, uint32_t * tok, cudaStream_t s) {
     if (want > 0) dflash_chain_k<<<1, 32, 0, s>>>(idx, score, want, tok);
+}
+
+void dflash_chain_multi(const uint32_t * idx, const float * score, int idx_stride, int score_stride, int want,
+                        uint32_t * tok, int S, cudaStream_t s) {
+    if (want > 0 && S > 0) dflash_chain_k<<<unsigned(S), 32, 0, s>>>(idx, score, want, tok, idx_stride, score_stride);
 }
 
 void dflash_tree(const uint32_t * idx, const float * score, const uint32_t * anchor, int B, int budget, uint32_t * tok,
@@ -371,6 +407,23 @@ __global__ void dfl_rope_k(__nv_bfloat16 * x, int ts, int heads, int dim, int ro
     xh[d] = __float2bfloat16_rn(a * c - b * s);
     xh[d + half] = __float2bfloat16_rn(b * c + a * s);
 }
+__global__ void dfl_rope_multi_k(__nv_bfloat16 * x, int seq_stride, int ts, int heads, int dim, int rot,
+                                 const int * dpos0, const int * doff, const int * dn, float theta) {
+    const int a = blockIdx.z, tkn = blockIdx.y;
+    if (dn && tkn >= dn[a]) return;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, half = rot / 2;
+    if (i >= heads * half) return;
+    const int h = i / half, d = i % half;
+    const int p = dpos0[a] + tkn;
+    const float ang = float(p) * (1.f / powf(theta, float(2 * d) / float(rot)) * (1.f + 0.f));
+    const float c = __bfloat162float(__float2bfloat16_rn(cosf(ang) * 1.f));
+    const float s = __bfloat162float(__float2bfloat16_rn(sinf(ang) * 1.f));
+    const int64_t row_off = int64_t(a) * seq_stride + (doff ? int64_t(doff[a]) * ts : 0);
+    __nv_bfloat16 * xh = x + row_off + int64_t(tkn) * ts + int64_t(h) * dim;
+    const float u = __bfloat162float(xh[d]), b = __bfloat162float(xh[d + half]);
+    xh[d] = __float2bfloat16_rn(u * c - b * s);
+    xh[d + half] = __float2bfloat16_rn(b * c + u * s);
+}
 __global__ void dfl_cache_write_k(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, __nv_bfloat16 * kc,
                                   __nv_bfloat16 * vc, const int * dpos0, int width, int ring) {
     const int pos0 = *dpos0, tkn = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -378,6 +431,19 @@ __global__ void dfl_cache_write_k(const __nv_bfloat16 * k0, const __nv_bfloat16 
     const int64_t dst = int64_t(ring ? (pos0 + tkn) % ring : pos0 + tkn) * width + i;
     kc[dst] = k0[int64_t(tkn) * ts + i];
     vc[dst] = v0[int64_t(tkn) * ts + i];
+}
+__global__ void dfl_cache_write_multi_k(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int seq_stride, int ts,
+                                        __nv_bfloat16 * const * kc_ptrs, __nv_bfloat16 * const * vc_ptrs,
+                                        const int * dpos0, const int * doff, const int * dn, int width, int ring) {
+    const int a = blockIdx.z, tkn = blockIdx.y;
+    if (dn && tkn >= dn[a]) return;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    const int pos0 = dpos0[a];
+    const int64_t dst = int64_t(ring ? (pos0 + tkn) % ring : pos0 + tkn) * width + i;
+    const int64_t src = int64_t(a) * seq_stride + (doff ? int64_t(doff[a]) * ts : 0) + int64_t(tkn) * ts + i;
+    kc_ptrs[a][dst] = k0[src];
+    vc_ptrs[a][dst] = v0[src];
 }
 __global__ void dfl_swiglu_k(const __nv_bfloat16 * gu, int F, __nv_bfloat16 * act) {
     const int tkn = blockIdx.y, f = blockIdx.x * blockDim.x + threadIdx.x;
@@ -389,6 +455,27 @@ __global__ void dfl_residual_k(__nv_bfloat16 * x, const __nv_bfloat16 * y, int n
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = __float2bfloat16_rn(__bfloat162float(x[i]) + __bfloat162float(y[i]));
 }
+__global__ void dfl_gather_multi_v8_k(const __nv_bfloat16 * const * src_ptrs, const int * doff, const int * dn,
+                                      __nv_bfloat16 * dst, int width) {
+    const int a = int(blockIdx.z), tkn = int(blockIdx.y);
+    if (tkn >= dn[a]) return;
+    const int i8 = (int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x)) * 8;
+    if (i8 >= width) return;
+    const __nv_bfloat16 * sp = src_ptrs[a] + int64_t(tkn) * width + i8;
+    __nv_bfloat16 * dp = dst + (int64_t(doff[a]) + tkn) * width + i8;
+    if ((reinterpret_cast<uintptr_t>(sp) & 15) == 0) {
+        *reinterpret_cast<uint4 *>(dp) = *reinterpret_cast<const uint4 *>(sp);
+    } else {
+        for (int k = 0; k < 8; ++k) dp[k] = sp[k];
+    }
+}
+__global__ void dfl_gather_multi_k(const __nv_bfloat16 * const * src_ptrs, const int * doff, const int * dn,
+                                   __nv_bfloat16 * dst, int width) {
+    const int a = int(blockIdx.z), tkn = int(blockIdx.y);
+    if (tkn >= dn[a]) return;
+    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (i < width) dst[(int64_t(doff[a]) + tkn) * width + i] = src_ptrs[a][int64_t(tkn) * width + i];
+}
 }  // namespace
 
 namespace tqllm_cuda {
@@ -399,15 +486,41 @@ void dflash_rms(const __nv_bfloat16 * x, int xts, int xrs, const float * w, __nv
 void dflash_rope(__nv_bfloat16 * x, int ts, int n, int heads, int dim, int rot, const int * dpos0, float theta, cudaStream_t s) {
     dfl_rope_k<<<dim3((heads * rot / 2 + 127) / 128, n), 128, 0, s>>>(x, ts, heads, dim, rot, dpos0, theta);
 }
+void dflash_rope_multi(__nv_bfloat16 * x, int seq_stride, int ts, int max_n, int heads, int dim, int rot,
+                       const int * dpos0, const int * doff, const int * dn, int S, float theta, cudaStream_t s) {
+    if (S > 0 && max_n > 0)
+        dfl_rope_multi_k<<<dim3(unsigned((heads * rot / 2 + 127) / 128), unsigned(max_n), unsigned(S)), 128, 0, s>>>(
+            x, seq_stride, ts, heads, dim, rot, dpos0, doff, dn, theta);
+}
 void dflash_cache_write(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, __nv_bfloat16 * kc,
                         __nv_bfloat16 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t s, int ring) {
     const int width = kvheads * dim;
     dfl_cache_write_k<<<dim3((width + 255) / 256, n), 256, 0, s>>>(k0, v0, ts, kc, vc, dpos0, width, ring);
+}
+void dflash_cache_write_multi(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int seq_stride, int ts, int max_n,
+                              __nv_bfloat16 * const * kc_ptrs, __nv_bfloat16 * const * vc_ptrs,
+                              const int * dpos0, const int * doff, const int * dn, int kvheads, int dim,
+                              int S, cudaStream_t s, int ring) {
+    const int width = kvheads * dim;
+    if (S > 0 && max_n > 0)
+        dfl_cache_write_multi_k<<<dim3(unsigned((width + 255) / 256), unsigned(max_n), unsigned(S)), 256, 0, s>>>(
+            k0, v0, seq_stride, ts, kc_ptrs, vc_ptrs, dpos0, doff, dn, width, ring);
 }
 void dflash_swiglu(const __nv_bfloat16 * gu, int n, int F, __nv_bfloat16 * act, cudaStream_t s) {
     dfl_swiglu_k<<<dim3((F + 255) / 256, n), 256, 0, s>>>(gu, F, act);
 }
 void dflash_residual(__nv_bfloat16 * x, const __nv_bfloat16 * y, int n, cudaStream_t s) {
     dfl_residual_k<<<(n + 255) / 256, 256, 0, s>>>(x, y, n);
+}
+void dflash_gather_multi(const __nv_bfloat16 * const * src_ptrs, const int * doff, const int * dn,
+                         __nv_bfloat16 * dst, int width, int max_n, int S, cudaStream_t s) {
+    if (S <= 0 || max_n <= 0 || width <= 0) return;
+    if ((width & 7) == 0 && (reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+        dfl_gather_multi_v8_k<<<dim3(unsigned(((width >> 3) + 255) / 256), unsigned(max_n), unsigned(S)), 256, 0, s>>>(
+            src_ptrs, doff, dn, dst, width);
+        return;
+    }
+    dfl_gather_multi_k<<<dim3(unsigned((width + 255) / 256), unsigned(max_n), unsigned(S)), 256, 0, s>>>(
+        src_ptrs, doff, dn, dst, width);
 }
 }  // namespace tqllm_cuda

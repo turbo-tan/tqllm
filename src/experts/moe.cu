@@ -374,7 +374,7 @@ __device__ __forceinline__ void topk_slots_256_body(const float * row, const int
                                                     float * weights, float * shared_weights, int token, int e, int k,
                                                     float scale, int tail_r, int tail_renorm) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    float v = tid < e ? row[tid] : -CUDART_INF_F;
+    float v = tid < e ? __ldcg(&row[tid]) : -CUDART_INF_F;
     __shared__ float ws[8];
     __shared__ int wi[8];
     __shared__ int sel_id[32];
@@ -433,7 +433,7 @@ __device__ __forceinline__ void topk_slots_256_body(const float * row, const int
         if (tid == sel_id[i]) p = -1.f;
         selected += sel_w[i];
     }
-    if (!tid) shared_weights[token] = 1.f / (1.f + expf(-row[e]));
+    if (!tid) shared_weights[token] = 1.f / (1.f + expf(-__ldcg(&row[e])));
     if (tid < k) {
         const float factor = (scale == 0.f ? 1.f : scale) / fmaxf(selected, 6.103515625e-5f);
         float w = sel_w[tid] * factor;
@@ -479,7 +479,7 @@ __global__ void __launch_bounds__(256) route_topk_slots_256_f32_k(const float * 
     __syncthreads();
     if (!tid) {
         float tot = ws[0] + ws[1] + ws[2] + ws[3] + ws[4] + ws[5] + ws[6] + ws[7];
-        logits[row] = tot;
+        __stcg(&logits[row], tot);
         __threadfence();
         const unsigned prev = atomicAdd(&g_route_done, 1u);
         is_last = (prev == unsigned(e)) ? 1 : 0;
@@ -493,7 +493,7 @@ __global__ void __launch_bounds__(256) route_topk_slots_256_f32_k(const float * 
                 float mx = -CUDART_INF_F;
 #pragma unroll
                 for (int s = 0; s < 8; ++s) {
-                    vals[s] = logits[s * 32 + lane];
+                    vals[s] = __ldcg(&logits[s * 32 + lane]);
                     mx = fmaxf(mx, vals[s]);
                 }
                 for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
@@ -524,7 +524,7 @@ __global__ void __launch_bounds__(256) route_topk_slots_256_f32_k(const float * 
                     if (lane == i) { sel_id = bi; sel_w = bv; }
                     selected += bv;
                 }
-                if (lane == 0) shared_weights[0] = 1.f / (1.f + expf(-logits[e]));
+                if (lane == 0) shared_weights[0] = 1.f / (1.f + expf(-__ldcg(&logits[e])));
                 if (lane < k) {
                     const float factor = (scale == 0.f ? 1.f : scale) / fmaxf(selected, 6.103515625e-5f);
                     ids[lane] = sel_id;
@@ -1006,6 +1006,21 @@ __global__ void topk_dedup_k(const float * logits, int * ids, float * weights, f
     __syncthreads();
     dedup_maps_body(ids, slot_of, n * k, k, slots, gu, dn, groups, -1, stats);
 }
+__global__ void slots_only_k(const int * ids, const int * slot_of, int count, int topk, int * slots, int extra) {
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= count) return;
+    const int id = extra < 0 ? ids[a] : (a % topk == topk - 1 ? extra : ids[a / topk * (topk - 1) + a % topk]);
+    slots[a] = id >= 0 ? slot_of[id] : -1;
+}
+__global__ void moe_group_slots_k(const int * __restrict__ slots, int count, int experts, int cap,
+                                  int * __restrict__ counts, int * __restrict__ groups) {
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= count) return;
+    const int e = slots[a];
+    if (e < 0 || e >= experts) return;
+    const int pos = atomicAdd(&counts[e], 1);
+    if (pos < cap) groups[int64_t(e) * cap + pos] = a;
+}
 }
 namespace tqllm_cuda {
 bool moe_topk_dedup(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, int n, float scale,
@@ -1023,9 +1038,21 @@ void moe_dedup_stats(unsigned long long out[3]) {
 }
 void moe_dedup_maps(const int * ids, const int * slot_of, int count, int topk, int * slots, int * gu, int * dn, int groups,
                     cudaStream_t stream, int extra) {
-    if (!ids || !slot_of || count <= 0 || count > 1024 || topk <= 0 || groups < count) throw std::invalid_argument("moe_dedup_maps: invalid shape");
+    if (!ids || !slot_of || count <= 0 || topk <= 0) throw std::invalid_argument("moe_dedup_maps: invalid shape");
     if (extra >= 0 && topk < 2) throw std::invalid_argument("moe_dedup_maps: an extra expert needs topk >= 2");
+    if (!gu && !dn) {
+        if (!slots) throw std::invalid_argument("moe_dedup_maps: null slots");
+        slots_only_k<<<(count + 255) / 256, 256, 0, stream>>>(ids, slot_of, count, topk, slots, extra);
+        return;
+    }
+    if (count > 1024 || groups < count) throw std::invalid_argument("moe_dedup_maps: invalid shape");
     dedup_maps_k<<<1, (count + 31) / 32 * 32, 0, stream>>>(ids, slot_of, count, topk, slots, gu, dn, groups, extra, tqllm::debug_on("mem"));
+}
+void moe_group_slots(const int * slots, int count, int experts, int cap, int * counts, int * groups, cudaStream_t stream) {
+    if (!slots || !counts || !groups || count <= 0 || experts <= 0 || cap <= 0)
+        throw std::invalid_argument("moe_group_slots: invalid shape or pointer");
+    cudaMemsetAsync(counts, 0, size_t(experts) * sizeof(int), stream);
+    moe_group_slots_k<<<(count + 255) / 256, 256, 0, stream>>>(slots, count, experts, cap, counts, groups);
 }
 }
 

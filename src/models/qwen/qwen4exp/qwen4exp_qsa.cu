@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <vector>
 #include "debug.hpp"
+#include "core/device_caps.hpp"
 #include "qwen4exp_kernels.cuh"
 #include "moe_kernels.cuh"
 #include "decode_rules.hpp"
@@ -424,15 +425,19 @@ __global__ void __launch_bounds__(1024) topk_sorted_k(const uint64_t * keys, uin
         if (k >= prefix) buf[atomicAdd(&count_s, 1)] = k;
     }
     __syncthreads();
-    for (int size = 2; size <= kTopkCap; size <<= 1)
+    const int sort_n = need_cap <= 512 ? 512 : kTopkCap;
+    for (int size = 2; size <= sort_n; size <<= 1)
         for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            const int j = tid ^ stride;
-            if (j > tid) {
-                const bool desc = (tid & size) == 0;
-                const uint64_t a = buf[tid], b = buf[j];
-                if (desc ? a < b : a > b) { buf[tid] = b; buf[j] = a; }
+            if (tid < sort_n) {
+                const int j = tid ^ stride;
+                if (j > tid) {
+                    const bool desc = (tid & size) == 0;
+                    const uint64_t a = buf[tid], b = buf[j];
+                    if (desc ? a < b : a > b) { buf[tid] = b; buf[j] = a; }
+                }
             }
-            __syncthreads();
+            if (stride >= 32 || (stride == 1 && size >= 32 && size < sort_n)) __syncthreads();
+            else __syncwarp();
         }
     if (tid < need) out[tid] = buf[tid];
 }
@@ -494,18 +499,18 @@ __global__ void __launch_bounds__(32 * W) score_bits_k(const float * pooled_keys
         }
     }
 }
-// score_bits_k on tensor cores: q (4 heads x 128) . k (128) with both sides split into bf16 hi + lo (all four
-// products, small terms first, fp32 accumulate: within ~2^-16 of the fp32 dot's magnitude), relu per head, summed in
-// head order. A 64-query x 64-block tile per thread block: the keys are split into shared memory once and serve all four
-// heads, each head's queries are split in turn. Bits differ from score_bits_k in the last places, so a top-k can take
-// another block at a near tie.
+// score_bits_k on tensor cores: q (4 heads x 128) . k (128) with both sides split into bf16 hi + lo (three cross products:
+// al*bh + ah*bl + ah*bh, fp32 accumulate: within ~2^-16 of the fp32 dot's magnitude), relu per head, summed in
+// head order. A 64-query x 64-block tile per thread block: keys split once, each head's queries split in turn.
 constexpr int kTcQ = 64, kTcB = 64, kTcLd = 136;  // ld: 128 + 8 bf16/half (row starts 16 B apart in the banks)
 template <class T> __device__ __forceinline__ T tc_from_float(float x);
 template <> __device__ __forceinline__ __nv_bfloat16 tc_from_float<__nv_bfloat16>(float x) { return __float2bfloat16_rn(x); }
-template <> __device__ __forceinline__ __half tc_from_float<__half>(float x) { return __float2half_rn(x); }
 template <class T> __device__ __forceinline__ float tc_to_float(T x);
 template <> __device__ __forceinline__ float tc_to_float<__nv_bfloat16>(__nv_bfloat16 x) { return __bfloat162float(x); }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+template <> __device__ __forceinline__ __half tc_from_float<__half>(float x) { return __float2half_rn(x); }
 template <> __device__ __forceinline__ float tc_to_float<__half>(__half x) { return __half2float(x); }
+#endif
 template <class T>
 __device__ __forceinline__ void split_rows(const float * src, int64_t stride, int rows, int valid, T * hi, T * lo) {
     for (int i = threadIdx.x; i < rows * 32; i += blockDim.x) {
@@ -534,14 +539,14 @@ __global__ void __launch_bounds__(256) score_bits_tc_k(const float * pooled_keys
     TcT * kh = reinterpret_cast<TcT *>(tc_smem), * kl = kh + kTcB * kTcLd, * qh = kl + kTcB * kTcLd, * ql = qh + kTcQ * kTcLd;
     const int t0 = blockIdx.y * kTcQ, n0 = blockIdx.x * kTcB;
     const int last = min(tokens, t0 + kTcQ) - 1;
-    if (n0 >= min(blocks, (first_position + last + 1) / ratio)) return;  // no complete block in this tile
+    if (n0 >= min(blocks, (first_position + last + 1) / ratio)) return;
     split_rows(pooled_keys + int64_t(n0) * DIM, DIM, kTcB, min(kTcB, blocks - n0), kh, kl);
     const int warp = threadIdx.x / 32, wq = warp / 2, wb = (warp % 2) * 32;
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> total[2];
     wmma::fill_fragment(total[0], 0.f); wmma::fill_fragment(total[1], 0.f);
     #pragma unroll 1
     for (int h = 0; h < H; ++h) {
-        __syncthreads();  // the previous head's queries are read
+        __syncthreads();
         split_rows(query + int64_t(t0) * H * DIM + h * DIM, H * DIM, kTcQ, min(kTcQ, tokens - t0), qh, ql);
         __syncthreads();
         wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
@@ -554,17 +559,18 @@ __global__ void __launch_bounds__(256) score_bits_tc_k(const float * pooled_keys
             for (int j = 0; j < 2; ++j) {
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, TcT, wmma::col_major> bh, bl;
                 wmma::load_matrix_sync(bh, kh + (wb + 16 * j) * kTcLd + kk, kTcLd); wmma::load_matrix_sync(bl, kl + (wb + 16 * j) * kTcLd + kk, kTcLd);
-                wmma::mma_sync(acc[j], al, bl, acc[j]); wmma::mma_sync(acc[j], al, bh, acc[j]);
-                wmma::mma_sync(acc[j], ah, bl, acc[j]); wmma::mma_sync(acc[j], ah, bh, acc[j]);
+                wmma::mma_sync(acc[j], al, bh, acc[j]);
+                wmma::mma_sync(acc[j], ah, bl, acc[j]);
+                wmma::mma_sync(acc[j], ah, bh, acc[j]);
             }
         }
         #pragma unroll
         for (int j = 0; j < 2; ++j)
             #pragma unroll
-            for (int i = 0; i < acc[j].num_elements; ++i) total[j].x[i] += fmaxf(acc[j].x[i], 0.f);  // same element layout
+            for (int i = 0; i < acc[j].num_elements; ++i) total[j].x[i] += fmaxf(acc[j].x[i], 0.f);
     }
     __syncthreads();
-    float * out = reinterpret_cast<float *>(tc_smem);  // [kTcQ][kTcB + 4], over the key / query tiles
+    float * out = reinterpret_cast<float *>(tc_smem);
     constexpr int ol = kTcB + 4;
     #pragma unroll
     for (int j = 0; j < 2; ++j) wmma::store_matrix_sync(out + wq * 16 * ol + wb + 16 * j, total[j], ol, wmma::mem_row_major);
@@ -577,72 +583,453 @@ __global__ void __launch_bounds__(256) score_bits_tc_k(const float * pooled_keys
     }
 #endif
 }
-// topk_sorted_k on score bits: the need-th largest key is (T << 32 | ~i) for the threshold score T; three radix passes
-// (11, 11, 10 bits) find T and how many keys equal to T it takes (r); ties go by index, smallest first, as the key order does.
-__global__ void __launch_bounds__(1024) topk_bits_k(const uint32_t * scores, uint64_t * out, int blocks, QsaPosSrc pos_src,
-                                                    int ratio, int need_cap, const int * d_dep = nullptr) {
-    using Scan = cub::BlockScan<int, 1024>;
+
+constexpr int kMmaQ = 64, kMmaB = 32;
+__global__ void __launch_bounds__(256) split_swz_q_k(const float * __restrict__ query, __nv_bfloat16 * __restrict__ qh,
+                                                    __nv_bfloat16 * __restrict__ ql, int rows) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= int64_t(rows) * 32) return;
+    const int r = int(i >> 5), c = int(i & 31) << 2, t = r >> 2;
+    const float4 v = *reinterpret_cast<const float4 *>(query + int64_t(r) * 128 + c);
+    const float x[4] = {v.x, v.y, v.z, v.w};
+    const int cs = c ^ ((t & 7) << 3);
+    __nv_bfloat16 h0[4], l0[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const __nv_bfloat16 hv = __float2bfloat16_rn(x[j]);
+        h0[j] = hv; l0[j] = __float2bfloat16_rn(x[j] - __bfloat162float(hv));
+    }
+    *reinterpret_cast<uint2 *>(qh + int64_t(r) * 128 + cs) = *reinterpret_cast<const uint2 *>(h0);
+    *reinterpret_cast<uint2 *>(ql + int64_t(r) * 128 + cs) = *reinterpret_cast<const uint2 *>(l0);
+}
+__global__ void __launch_bounds__(256) score_bits_tc_mma_k(const float * __restrict__ pooled_keys, const float * __restrict__ query,
+                                                           const __nv_bfloat16 * __restrict__ qh_in, const __nv_bfloat16 * __restrict__ ql_in,
+                                                           uint32_t * __restrict__ scores, int blocks, int tokens, int first_position, int ratio) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int H = 4, DIM = 128;
+    auto swz128 = [](int r, int col) { return col ^ ((r & 7) << 3); };
+    extern __shared__ __align__(128) unsigned char tc_smem[];
+    __nv_bfloat16 * kh = reinterpret_cast<__nv_bfloat16 *>(tc_smem);
+    __nv_bfloat16 * kl = kh + kMmaB * DIM;
+    __nv_bfloat16 * qh = kl + kMmaB * DIM;
+    __nv_bfloat16 * ql = qh + kMmaQ * DIM;
+    const int t0 = int(blockIdx.y) * kMmaQ, n0 = int(blockIdx.x) * kMmaB;
+    const int last = min(tokens, t0 + kMmaQ) - 1;
+    if (n0 >= min(blocks, (first_position + last + 1) / ratio)) return;
+    auto split_swz = [&](const float * src, int64_t stride, int rows, int valid, __nv_bfloat16 * hi, __nv_bfloat16 * lo) {
+        for (int i = threadIdx.x; i < rows * 32; i += 256) {
+            const int r = i >> 5, c = (i & 31) << 2;
+            const float4 v = r < valid ? *reinterpret_cast<const float4 *>(src + int64_t(r) * stride + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float x[4] = {v.x, v.y, v.z, v.w};
+            const int cs = swz128(r, c);
+            __nv_bfloat16 h0[4], l0[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const __nv_bfloat16 hv = __float2bfloat16_rn(x[j]);
+                h0[j] = hv; l0[j] = __float2bfloat16_rn(x[j] - __bfloat162float(hv));
+            }
+            *reinterpret_cast<uint2 *>(hi + r * DIM + cs) = *reinterpret_cast<const uint2 *>(h0);
+            *reinterpret_cast<uint2 *>(lo + r * DIM + cs) = *reinterpret_cast<const uint2 *>(l0);
+        }
+    };
+    split_swz(pooled_keys + int64_t(n0) * DIM, DIM, kMmaB, min(kMmaB, blocks - n0), kh, kl);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, mw = warp >> 1, nw = warp & 1;
+    constexpr int kMmaMQ = kMmaQ / 64, kMmaNK = kMmaB / 16;
+    float total[kMmaMQ][kMmaNK][4] = {};
+    #pragma unroll 1
+    for (int h = 0; h < H; ++h) {
+        __syncthreads();
+        if (qh_in) {
+            const int valid_q = min(kMmaQ, tokens - t0);
+            for (int i = threadIdx.x; i < kMmaQ * 16; i += 256) {
+                const int r = i >> 4, c = (i & 15) << 3;
+                const int row = t0 + r;
+                if (r < valid_q) {
+                    const int64_t off = (int64_t(row) * H + h) * DIM + c;
+                    tqllm_dev::cp_async_cg16(qh + r * DIM + c, qh_in + off);
+                    tqllm_dev::cp_async_cg16(ql + r * DIM + c, ql_in + off);
+                } else {
+                    *reinterpret_cast<uint4 *>(qh + r * DIM + c) = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4 *>(ql + r * DIM + c) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            tqllm_dev::cp_async_commit();
+            tqllm_dev::cp_async_wait<0>();
+        } else {
+            split_swz(query + int64_t(t0) * H * DIM + h * DIM, H * DIM, kMmaQ, min(kMmaQ, tokens - t0), qh, ql);
+        }
+        __syncthreads();
+        float acc[kMmaMQ][kMmaNK][4] = {};
+        const int acol_base = (lane >> 4) * 8, bcol_base = ((lane >> 3) & 1) * 8;
+        #pragma unroll
+        for (int kk = 0; kk < DIM; kk += 16) {
+            uint32_t ah[kMmaMQ][4], al[kMmaMQ][4];
+            const int acol = (kk + acol_base) ^ ((lane & 7) << 3);
+            #pragma unroll
+            for (int mq = 0; mq < kMmaMQ; ++mq) {
+                const int arow = mw * (kMmaQ / 4) + mq * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                tqllm_dev::ldsm_r<4, false>(ah[mq][0], ah[mq][1], ah[mq][2], ah[mq][3], qh + arow * DIM + acol);
+                tqllm_dev::ldsm_r<4, false>(al[mq][0], al[mq][1], al[mq][2], al[mq][3], ql + arow * DIM + acol);
+            }
+            const int bcol = (kk + bcol_base) ^ ((lane & 7) << 3);
+            #pragma unroll
+            for (int nk = 0; nk < kMmaNK; ++nk) {
+                uint32_t bh0, bh1, bl0, bl1, t2, t3;
+                const int brow = nw * (kMmaB / 2) + nk * 8 + (lane & 7);
+                tqllm_dev::ldsm_r<2, false>(bh0, bh1, t2, t3, kh + brow * DIM + bcol);
+                tqllm_dev::ldsm_r<2, false>(bl0, bl1, t2, t3, kl + brow * DIM + bcol);
+                #pragma unroll
+                for (int mq = 0; mq < kMmaMQ; ++mq) {
+                    tqllm_dev::mma_bf16(acc[mq][nk], al[mq][0], al[mq][1], al[mq][2], al[mq][3], bh0, bh1);
+                    tqllm_dev::mma_bf16(acc[mq][nk], ah[mq][0], ah[mq][1], ah[mq][2], ah[mq][3], bl0, bl1);
+                    tqllm_dev::mma_bf16(acc[mq][nk], ah[mq][0], ah[mq][1], ah[mq][2], ah[mq][3], bh0, bh1);
+                }
+            }
+        }
+        #pragma unroll
+        for (int mq = 0; mq < kMmaMQ; ++mq)
+            #pragma unroll
+            for (int nk = 0; nk < kMmaNK; ++nk)
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) total[mq][nk][i] += fmaxf(acc[mq][nk][i], 0.f);
+    }
+    const int gr = lane >> 2, tq = (lane & 3) * 2;
+    auto write_pair = [&](int t, int b, float v0, float v1) {
+        if (t >= tokens) return;
+        const int lim = min(blocks, (first_position + t + 1) / ratio);
+        if (b < lim) scores[int64_t(t) * blocks + b] = __float_as_uint(v0 == 0.f ? 0.f : v0);
+        if (b + 1 < lim) scores[int64_t(t) * blocks + b + 1] = __float_as_uint(v1 == 0.f ? 0.f : v1);
+    };
+    #pragma unroll
+    for (int mq = 0; mq < kMmaMQ; ++mq)
+        #pragma unroll
+        for (int nk = 0; nk < kMmaNK; ++nk) {
+            const int tr = t0 + mw * (kMmaQ / 4) + mq * 16 + gr, b = n0 + nw * (kMmaB / 2) + nk * 8 + tq;
+            write_pair(tr, b, total[mq][nk][0], total[mq][nk][1]);
+            write_pair(tr + 8, b, total[mq][nk][2], total[mq][nk][3]);
+        }
+#else
+    (void)pooled_keys; (void)query; (void)qh_in; (void)ql_in; (void)scores; (void)blocks; (void)tokens; (void)first_position; (void)ratio;
+#endif
+}
+__device__ __forceinline__ void hist_bin_warp(bool match, uint32_t bin, int lane, unsigned * hist) {
+    const uint32_t active = __ballot_sync(0xffffffffu, match);
+    if (match) {
+        const uint32_t peers = __match_any_sync(active, bin);
+        if (lane == __ffs(int(peers)) - 1) atomicAdd(&hist[bin], unsigned(__popc(peers)));
+    }
+}
+// topk_sorted_k on score bits: 256-thread vectorized radix top-k (11, 11, 10 bits) + minimal bitonic sort.
+constexpr int kTopkSplits = 8;
+
+template<int CAP>
+__device__ __forceinline__ void topk_bits_range(const uint32_t * scores, int len, int base_offset, int need, uint64_t * out) {
+    using Scan = cub::BlockScan<int, 256>;
     __shared__ typename Scan::TempStorage scan;
-    const int t = blockIdx.x, tid = threadIdx.x;
-    const int complete = (pos_src.get() + (d_dep ? d_dep[t] : t) + 1) / ratio, need = min(complete, need_cap);
-    if (need <= 0) return;
-    scores += int64_t(t) * blocks; out += int64_t(t) * kTopkCap;
+    const int tid = threadIdx.x, lane = tid & 31;
+    if (need <= 0 || len <= 0) return;
     __shared__ unsigned hist[2048];
-    __shared__ uint32_t prefix_s; __shared__ int remain_s, count_s;
-    __shared__ uint64_t buf[kTopkCap];
+    __shared__ uint32_t prefix_s; __shared__ int remain_s, count_s, eq_count_s;
+    __shared__ uint64_t buf[CAP];
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(scores) & 15) == 0;
+    const int n4 = aligned4 ? (len >> 2) : 0;
+    const int tail_start = n4 * 4;
+    const uint4 * s4 = reinterpret_cast<const uint4 *>(scores);
     uint32_t prefix = 0, mask = 0; int remain = need;
+    unsigned eq_total = 0;
+    bool fast2 = false;
     const int shifts[3] = {21, 10, 0}, bits[3] = {11, 11, 10};
     #pragma unroll 1
     for (int p = 0; p < 3; ++p) {
         const int shift = shifts[p]; const uint32_t bm = (1u << bits[p]) - 1u; const int nb = int(bm) + 1;
-        for (int i = tid; i < 2048; i += 1024) hist[i] = 0;
+        for (int i = tid; i < nb; i += 256) hist[i] = 0;
         __syncthreads();
-        for (int i = tid; i < complete; i += 1024) {
-            const uint32_t k = scores[i];
-            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & bm], 1u);
+        if (aligned4) {
+            const int n4_pad = (n4 + 255) & ~255;
+            for (int i4 = tid; i4 < n4_pad; i4 += 256) {
+                const bool ok4 = i4 < n4;
+                const uint4 v = ok4 ? s4[i4] : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t ks[4] = {v.x, v.y, v.z, v.w};
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) hist_bin_warp(ok4 && (ks[q] & mask) == prefix, (ks[q] >> shift) & bm, lane, hist);
+            }
+        }
+        for (int i = tail_start + tid; i < ((len - tail_start + 255) & ~255) + tail_start; i += 256) {
+            const bool ok = i < len;
+            const uint32_t k = ok ? scores[i] : 0u;
+            hist_bin_warp(ok && (k & mask) == prefix, (k >> shift) & bm, lane, hist);
         }
         __syncthreads();
-        // bins from the top: thread j holds bins hi = nb-1-2j and lo = hi-1; S(d) = keys in bins >= d
-        const int hi = nb - 1 - 2 * tid, lo = hi - 1;
-        const int ch = hi >= 0 ? int(hist[hi]) : 0, cl = lo >= 0 ? int(hist[lo]) : 0;
-        int before;  // keys in the bins above hi
-        Scan(scan).ExclusiveSum(ch + cl, before);
-        const int s_hi = before + ch, s_lo = s_hi + cl;
-        // chosen bin d: S(d) >= remain and S(d + 1) < remain (bin 0 if no higher one), as the serial walk from the top picks
-        if (hi >= 0 && s_hi >= remain && before < remain) { prefix_s = prefix | (uint32_t(hi) << shift); remain_s = remain - before; }
-        else if (lo >= 0 && s_lo >= remain && s_hi < remain) { prefix_s = prefix | (uint32_t(lo) << shift); remain_s = remain - s_hi; }
+        const int bpt = nb >> 8;
+        const int top_bin = nb - 1 - tid * bpt;
+        int csum = 0;
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) if (b < bpt) csum += int(hist[top_bin - b]);
+        int before;
+        Scan(scan).ExclusiveSum(csum, before);
+        if (before < remain && before + csum >= remain) {
+            int s = before;
+            for (int b = 0; b < bpt; ++b) {
+                const int bin = top_bin - b;
+                const int cnt = int(hist[bin]);
+                if (s + cnt >= remain) { prefix_s = prefix | (uint32_t(bin) << shift); remain_s = remain - s; break; }
+                s += cnt;
+            }
+        }
         __syncthreads();
         prefix = prefix_s; remain = remain_s; mask |= bm << shift;
+        if (p == 0) {
+            eq_total = hist[prefix >> 21];
+            if (eq_total <= 1024u) { fast2 = true; break; }
+        }
         __syncthreads();
     }
-    // prefix = T; keys above T all go, the first `remain` keys equal to T (by index) go
-    if (tid == 0) count_s = 0;
-    for (int i = tid; i < kTopkCap; i += 1024) buf[i] = 0;
+    if (tid == 0) { count_s = 0; eq_count_s = 0; }
+    for (int i = tid; i < CAP; i += 256) buf[i] = 0;
+    uint64_t * eq_buf = reinterpret_cast<uint64_t *>(hist);
+    if (fast2) for (int i = tid; i < 1024; i += 256) eq_buf[i] = 0;
     __syncthreads();
+    auto bitonic_sort = [&](uint64_t * arr, int n_items, int max_cap) {
+        int sn = 32;
+        while (sn < n_items && sn < max_cap) sn <<= 1;
+        for (int size = 2; size <= sn; size <<= 1)
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                for (int i = tid; i < sn; i += 256) {
+                    const int j = i ^ stride;
+                    if (j > i) {
+                        const bool desc = (i & size) == 0;
+                        const uint64_t a = arr[i], b = arr[j];
+                        if (desc ? a < b : a > b) { arr[i] = b; arr[j] = a; }
+                    }
+                }
+                // a stride below 32 pairs lanes of one warp, but the next size's first strides pair other warps' elements
+                // (and the caller reads the whole array): every size ends with a block barrier. The warp barrier alone at
+                // size 32 let the size-64 merge read unsorted rows (qsa_topk_rank failed run to run; --exact text differed
+                // after 4K+ prompts)
+                if (stride >= 32 || size > 32 || stride == 1) __syncthreads();
+                else __syncwarp();
+            }
+    };
+    if (fast2) {
+        const uint32_t hi_bin = prefix >> 21;
+        if (aligned4) {
+            const int n4_pad = (n4 + 255) & ~255;
+            for (int i4 = tid; i4 < n4_pad; i4 += 256) {
+                const bool ok4 = i4 < n4;
+                const uint4 v = ok4 ? s4[i4] : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t ks[4] = {v.x, v.y, v.z, v.w};
+                const int base_i = base_offset + i4 * 4;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t kb = ks[q] >> 21;
+                    const bool is_gt = ok4 && kb > hi_bin, is_eq = ok4 && kb == hi_bin;
+                    const uint32_t mg = __ballot_sync(0xffffffffu, is_gt);
+                    if (mg) {
+                        int wb = 0; if (lane == 0) wb = atomicAdd(&count_s, __popc(mg));
+                        wb = __shfl_sync(0xffffffffu, wb, 0);
+                        if (is_gt) buf[wb + __popc(mg & ((1u << lane) - 1u))] = (uint64_t(ks[q]) << 32) | uint32_t(~uint32_t(base_i + q));
+                    }
+                    const uint32_t me = __ballot_sync(0xffffffffu, is_eq);
+                    if (me) {
+                        int wb = 0; if (lane == 0) wb = atomicAdd(&eq_count_s, __popc(me));
+                        wb = __shfl_sync(0xffffffffu, wb, 0);
+                        if (is_eq) eq_buf[wb + __popc(me & ((1u << lane) - 1u))] = (uint64_t(ks[q]) << 32) | uint32_t(~uint32_t(base_i + q));
+                    }
+                }
+            }
+        }
+        for (int i = tail_start + tid; i < ((len - tail_start + 255) & ~255) + tail_start; i += 256) {
+            const bool ok = i < len;
+            const uint32_t k = ok ? scores[i] : 0u;
+            const uint32_t kb = k >> 21;
+            const bool is_gt = ok && kb > hi_bin, is_eq = ok && kb == hi_bin;
+            const uint32_t mg = __ballot_sync(0xffffffffu, is_gt);
+            if (mg) {
+                int wb = 0; if (lane == 0) wb = atomicAdd(&count_s, __popc(mg));
+                wb = __shfl_sync(0xffffffffu, wb, 0);
+                if (is_gt) buf[wb + __popc(mg & ((1u << lane) - 1u))] = (uint64_t(k) << 32) | uint32_t(~uint32_t(base_offset + i));
+            }
+            const uint32_t me = __ballot_sync(0xffffffffu, is_eq);
+            if (me) {
+                int wb = 0; if (lane == 0) wb = atomicAdd(&eq_count_s, __popc(me));
+                wb = __shfl_sync(0xffffffffu, wb, 0);
+                if (is_eq) eq_buf[wb + __popc(me & ((1u << lane) - 1u))] = (uint64_t(k) << 32) | uint32_t(~uint32_t(base_offset + i));
+            }
+        }
+        __syncthreads();
+        if (eq_count_s > 0) bitonic_sort(eq_buf, eq_count_s, 1024);
+        const int base_out = count_s;
+        for (int i = tid; i < remain; i += 256) buf[base_out + i] = eq_buf[i];
+        __syncthreads();
+        bitonic_sort(buf, need, CAP);
+        for (int i = tid; i < need; i += 256) out[i] = buf[i];
+        return;
+    }
     int ties = 0;
+    if (aligned4) {
+        #pragma unroll 1
+        for (int base4 = 0; base4 < n4; base4 += 256) {
+            const int i4 = base4 + tid;
+            const bool ok4 = i4 < n4;
+            const uint4 v = ok4 ? s4[i4] : make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t ks[4] = {v.x, v.y, v.z, v.w};
+            bool gt_m[4], eq_m[4];
+            int eq_cnt = 0;
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                gt_m[q] = ok4 && ks[q] > prefix;
+                eq_m[q] = ok4 && ks[q] == prefix;
+                if (eq_m[q]) ++eq_cnt;
+            }
+            int rank = 0, total = 0;
+            if (__syncthreads_count(eq_cnt > 0) > 0) Scan(scan).ExclusiveSum(eq_cnt, rank, total);
+            const int base_i = base_offset + i4 * 4;
+            int eq_before = 0;
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const bool take = gt_m[q] || (eq_m[q] && ties + rank + eq_before < remain);
+                if (eq_m[q]) ++eq_before;
+                const uint32_t m = __ballot_sync(0xffffffffu, take);
+                const int wcnt = __popc(m);
+                int wbase = 0;
+                if (lane == 0 && wcnt > 0) wbase = atomicAdd(&count_s, wcnt);
+                wbase = __shfl_sync(0xffffffffu, wbase, 0);
+                if (take) buf[wbase + __popc(m & ((1u << lane) - 1u))] = (uint64_t(ks[q]) << 32) | uint32_t(~uint32_t(base_i + q));
+            }
+            ties += total;
+            __syncthreads();
+        }
+    }
     #pragma unroll 1
-    for (int base = 0; base < complete; base += 1024) {
+    for (int base = tail_start; base < len; base += 256) {
         const int i = base + tid;
-        const uint32_t k = i < complete ? scores[i] : 0u;
-        const bool gt = i < complete && k > prefix, eq = i < complete && k == prefix;
-        int rank, total;
-        Scan(scan).ExclusiveSum(int(eq), rank, total);
-        if (gt || (eq && ties + rank < remain)) buf[atomicAdd(&count_s, 1)] = (uint64_t(k) << 32) | uint32_t(~uint32_t(i));
+        const bool ok = i < len;
+        const uint32_t k = ok ? scores[i] : 0u;
+        const bool gt = ok && k > prefix, eq = ok && k == prefix;
+        int rank = 0, total = 0;
+        if (__syncthreads_count(eq) > 0) Scan(scan).ExclusiveSum(int(eq), rank, total);
+        const bool take = gt || (eq && ties + rank < remain);
+        const uint32_t m = __ballot_sync(0xffffffffu, take);
+        const int wcnt = __popc(m);
+        int wbase = 0;
+        if (lane == 0 && wcnt > 0) wbase = atomicAdd(&count_s, wcnt);
+        wbase = __shfl_sync(0xffffffffu, wbase, 0);
+        if (take) buf[wbase + __popc(m & ((1u << lane) - 1u))] = (uint64_t(k) << 32) | uint32_t(~uint32_t(base_offset + i));
         ties += total;
         __syncthreads();
     }
     __syncthreads();
-    for (int size = 2; size <= kTopkCap; size <<= 1)
-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            const int j = tid ^ stride;
-            if (j > tid) {
-                const bool desc = (tid & size) == 0;
-                const uint64_t a = buf[tid], b = buf[j];
-                if (desc ? a < b : a > b) { buf[tid] = b; buf[j] = a; }
+    bitonic_sort(buf, need, CAP);
+    for (int i = tid; i < need; i += 256) out[i] = buf[i];
+}
+template<int CAP>
+__global__ void __launch_bounds__(256) topk_bits_k(const uint32_t * scores, uint64_t * out, int blocks, QsaPosSrc pos_src,
+                                                   int ratio, int need_cap, const int * d_dep = nullptr) {
+    const int t = blockIdx.x;
+    const int complete = (pos_src.get() + (d_dep ? d_dep[t] : t) + 1) / ratio, need = min(complete, need_cap);
+    topk_bits_range<CAP>(scores + int64_t(t) * blocks, complete, 0, need, out + int64_t(t) * kTopkCap);
+}
+template<int CAP>
+__global__ void __launch_bounds__(256) topk_bits_part_k(const uint32_t * scores, uint64_t * part, int blocks, QsaPosSrc pos_src,
+                                                        int ratio, int need_cap, const int * d_dep = nullptr) {
+    const int sp = int(blockIdx.x), t = int(blockIdx.y);
+    const int complete = (pos_src.get() + (d_dep ? d_dep[t] : t) + 1) / ratio;
+    const int need = min(complete, need_cap);
+    if (need <= 0) return;
+    const int per = ((complete + kTopkSplits - 1) / kTopkSplits + 3) & ~3;
+    const int i0 = min(sp * per, complete), len = max(0, min(i0 + per, complete) - i0);
+    const int need_c = min(len, need);
+    topk_bits_range<CAP>(scores + int64_t(t) * blocks + i0, len, i0, need_c, part + (int64_t(t) * kTopkSplits + sp) * CAP);
+}
+template<int CAP>
+__global__ void __launch_bounds__(256) topk_bits_merge_k(const uint64_t * part, uint64_t * out, QsaPosSrc pos_src,
+                                                         int ratio, int need_cap, const int * d_dep = nullptr) {
+    const int t = int(blockIdx.x), tid = int(threadIdx.x);
+    const int complete = (pos_src.get() + (d_dep ? d_dep[t] : t) + 1) / ratio;
+    const int need = min(complete, need_cap);
+    if (need <= 0) return;
+    const int per = ((complete + kTopkSplits - 1) / kTopkSplits + 3) & ~3;
+    int sn = 32;
+    while (sn < need && sn < CAP) sn <<= 1;
+    __shared__ uint64_t buf[2 * CAP];
+    const int len0 = max(0, min(per, complete));
+    const int n0 = min(len0, need);
+    const uint64_t * pbase = part + int64_t(t) * kTopkSplits * CAP;
+    for (int i = tid; i < sn; i += 256) buf[i] = i < n0 ? pbase[i] : 0ull;
+    __syncthreads();
+    for (int sp = 1; sp < kTopkSplits; ++sp) {
+        const int i0 = min(sp * per, complete), lens = max(0, min(i0 + per, complete) - i0), ns = min(lens, need);
+        if (ns <= 0) continue;
+        const uint64_t * src = pbase + int64_t(sp) * CAP;
+        for (int i = tid; i < sn; i += 256) buf[sn + sn - 1 - i] = i < ns ? src[i] : 0ull;
+        __syncthreads();
+        for (int stride = sn; stride > 0; stride >>= 1) {
+            for (int i = tid; i < 2 * sn; i += 256) {
+                const int j = i ^ stride;
+                if (j > i && buf[i] < buf[j]) { const uint64_t tmp = buf[i]; buf[i] = buf[j]; buf[j] = tmp; }
             }
-            __syncthreads();
+            if (stride >= 32) __syncthreads();
+            else __syncwarp();
         }
-    if (tid < need) out[tid] = buf[tid];
+        __syncthreads();
+    }
+    uint64_t * dst = out + int64_t(t) * kTopkCap;
+    for (int i = tid; i < need; i += 256) dst[i] = buf[i];
+}
+// path: -1 as decode picks, 0 one block per row, 1 the per-split sorts and their merge (tests/qsa_topk_rank.cu runs both)
+inline void launch_topk_bits(const uint32_t * scores, uint64_t * out, int blocks, int tokens, QsaPosSrc pos_src,
+                             int ratio, int need_cap, cudaStream_t s, const int * d_dep = nullptr, uint64_t * part = nullptr, int path = -1) {
+    if (path < 0) path = part && tokens <= 16 && blocks >= 2048 ? 1 : 0;
+    if (path == 1) {
+        if (need_cap <= 512) {
+            topk_bits_part_k<512><<<dim3(kTopkSplits, tokens), 256, 0, s>>>(scores, part, blocks, pos_src, ratio, need_cap, d_dep);
+            topk_bits_merge_k<512><<<tokens, 256, 0, s>>>(part, out, pos_src, ratio, need_cap, d_dep);
+        } else {
+            topk_bits_part_k<kTopkCap><<<dim3(kTopkSplits, tokens), 256, 0, s>>>(scores, part, blocks, pos_src, ratio, need_cap, d_dep);
+            topk_bits_merge_k<kTopkCap><<<tokens, 256, 0, s>>>(part, out, pos_src, ratio, need_cap, d_dep);
+        }
+        return;
+    }
+    if (need_cap <= 512) topk_bits_k<512><<<tokens, 256, 0, s>>>(scores, out, blocks, pos_src, ratio, need_cap, d_dep);
+    else topk_bits_k<kTopkCap><<<tokens, 256, 0, s>>>(scores, out, blocks, pos_src, ratio, need_cap, d_dep);
+}
+void qsa_score_bits_impl(const float * pooled_keys, const float * query, uint32_t * scores, int blocks, int tokens,
+                         int first_position, int ratio, cudaStream_t stream, int tc, void * ws, size_t ws_bytes) {
+    static const int tc_major = [] { int d = 0, m = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d); return m; }();
+    const bool tc_ok = tc_major >= 7;
+    if (tc < 0) tc = tc_ok && tokens >= kTcQ;
+    if (!tc || !tc_ok) {
+        score_bits_k<4, 16, 8><<<dim3(unsigned((blocks + 31) / 32), unsigned((tokens + 15) / 16)), dim3(32, 8), 0, stream>>>(
+            pooled_keys, query, scores, blocks, tokens, QsaPosSrc{first_position, nullptr}, ratio);
+        return;
+    }
+    static constexpr size_t mma_smem = size_t(2 * kMmaB + 2 * kMmaQ) * 128 * 2;
+    static const bool mma_ok = [&] {
+        if (tc_major < 8) return false;
+        int d = 0, optin = 0; cudaGetDevice(&d);
+        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, d);
+        if (size_t(optin) < mma_smem) return false;
+        if (mma_smem > 49152) ck(cudaFuncSetAttribute(score_bits_tc_mma_k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(mma_smem)));
+        return true;
+    }();
+    if (mma_ok && tokens >= kMmaQ) {
+        const __nv_bfloat16 * qh_in = nullptr, * ql_in = nullptr;
+        const size_t q_elems = size_t(tokens) * 4 * 128;
+        if (ws && ws_bytes >= q_elems * 4 && (reinterpret_cast<uintptr_t>(ws) & 15) == 0) {
+            auto * qh = static_cast<__nv_bfloat16 *>(ws);
+            auto * ql = qh + q_elems;
+            split_swz_q_k<<<unsigned((q_elems / 4 + 255) / 256), 256, 0, stream>>>(query, qh, ql, tokens * 4);
+            qh_in = qh; ql_in = ql;
+        }
+        score_bits_tc_mma_k<<<dim3(unsigned((blocks + kMmaB - 1) / kMmaB), unsigned((tokens + kMmaQ - 1) / kMmaQ)), 256, mma_smem, stream>>>(
+            pooled_keys, query, qh_in, ql_in, scores, blocks, tokens, first_position, ratio);
+        return;
+    }
+    static constexpr size_t smem = size_t(2 * kTcB + 2 * kTcQ) * kTcLd * 2;
+    static const bool attr = [] { ck(cudaFuncSetAttribute(score_bits_tc_k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem))); return true; }();
+    (void) attr;
+    score_bits_tc_k<<<dim3(unsigned((blocks + kTcB - 1) / kTcB), unsigned((tokens + kTcQ - 1) / kTcQ)), 256, smem, stream>>>(
+        pooled_keys, query, scores, blocks, tokens, first_position, ratio);
 }
 
 } // namespace
@@ -659,6 +1046,7 @@ QsaBatchScratch::QsaBatchScratch(int max_queries_, int max_cells, int ratio, int
         if (lean) {
             ck(cudaMalloc(&keys, items * sizeof(uint32_t)));
             ck(cudaMalloc(&sorted, size_t(max_queries) * kTopkCap * sizeof(uint64_t)));
+            if (max_queries <= 32) ck(cudaMalloc(&topk_part, size_t(max_queries) * kTopkSplits * kTopkCap * sizeof(uint64_t)));
         } else {
             ck(cudaMalloc(&keys, items * sizeof(uint64_t)));
             ck(cudaMalloc(&sorted, items * sizeof(uint64_t)));
@@ -670,7 +1058,7 @@ QsaBatchScratch::QsaBatchScratch(int max_queries_, int max_cells, int ratio, int
         ck(cudaMalloc(&positions, size_t(max_queries) * width_cap * sizeof(int32_t)));
         ck(cudaMalloc(&valid, size_t(max_queries) * width_cap));
     } catch (...) {
-        cudaFree(valid); cudaFree(positions); cudaFree(temp); cudaFree(offsets); cudaFree(sorted); cudaFree(keys); cudaFree(query);
+        cudaFree(valid); cudaFree(positions); cudaFree(temp); cudaFree(offsets); cudaFree(topk_part); cudaFree(sorted); cudaFree(keys); cudaFree(query);
         throw;
     }
 }
@@ -687,7 +1075,7 @@ void QsaBatchScratch::full() {
     lean = false;
 }
 QsaBatchScratch::~QsaBatchScratch() {
-    cudaFree(valid); cudaFree(positions); cudaFree(temp); cudaFree(offsets); cudaFree(sorted); cudaFree(keys); cudaFree(query);
+    cudaFree(valid); cudaFree(positions); cudaFree(temp); cudaFree(offsets); cudaFree(topk_part); cudaFree(sorted); cudaFree(keys); cudaFree(query);
 }
 
 void qsa_score_pack(const float * pooled_keys, const float * query, uint64_t * keys, int blocks, int first_position, int ratio,
@@ -1030,21 +1418,32 @@ bool unified_memory() {
 
 QsaIndexer::QsaIndexer(int max_cells, int ratio, int top_k, int heads, int dim, int rotary,
                        float theta, float epsilon)
-    : keys_(max_cells, ratio, dim, tqllm::flashnext::qsa_key_ring_cells(unified_memory(), max_cells)), selector_(max_cells, ratio, top_k),
-      ratio_(ratio), heads_(heads), dim_(dim), rotary_(rotary),
+    : keys_(max_cells, ratio, dim, tqllm::flashnext::qsa_key_ring_cells(unified_memory(), max_cells)),
+      max_cells_(max_cells), ratio_(ratio), top_k_(top_k), heads_(heads), dim_(dim), rotary_(rotary),
       theta_(theta), epsilon_(epsilon) {
+    if (max_cells <= 0 || ratio <= 0 || ratio > 64 || top_k <= 0 ||
+        int64_t(top_k) + ratio - 1 > std::numeric_limits<int>::max())
+        throw std::invalid_argument("QSA selector: invalid dimensions");
     if (heads <= 0 || dim <= 0 || int64_t(heads) * dim > std::numeric_limits<int>::max() ||
         rotary < 2 || rotary > dim || rotary % 2 || !std::isfinite(theta) || theta <= 0.f ||
         !std::isfinite(epsilon) || epsilon <= 0.f)
         throw std::invalid_argument("QSA indexer: invalid query dimensions");
-    const size_t width = std::min<int64_t>(max_cells, int64_t(top_k) + ratio - 1);
+    if (tqllm::has_mma_m16n8()) ensure_select();
+}
+
+void QsaIndexer::ensure_select() {
+    if (selector_) return;
+    selector_ = std::make_unique<QsaSelector>(max_cells_, ratio_, top_k_);
+    const size_t width = std::min<int64_t>(max_cells_, int64_t(top_k_) + ratio_ - 1);
     try {
-        ck(cudaMalloc(&query_, size_t(heads) * dim * sizeof(float)));
-        ck(cudaMalloc(&scores_, size_t(std::max(1, max_cells / ratio)) * sizeof(float)));
+        ck(cudaMalloc(&query_, size_t(heads_) * dim_ * sizeof(float)));
+        ck(cudaMalloc(&scores_, size_t(std::max(1, max_cells_ / ratio_)) * sizeof(float)));
         ck(cudaMalloc(&positions_, width * sizeof(int32_t)));
         ck(cudaMalloc(&valid_, width * sizeof(uint8_t)));
     } catch (...) {
         cudaFree(valid_); cudaFree(positions_); cudaFree(scores_); cudaFree(query_);
+        valid_ = nullptr; positions_ = nullptr; scores_ = nullptr; query_ = nullptr;
+        selector_.reset();
         throw;
     }
 }
@@ -1060,6 +1459,11 @@ void QsaIndexer::append(const float * raw_keys, int tokens, const float * key_no
     if (!key_norm) throw std::invalid_argument("QSA indexer: missing key norm");
     keys_.append(raw_keys, tokens, stream);
     keys_.normalize_new(key_norm, rotary_, theta_, epsilon_, stream);
+    if (tokens >= 16) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs == cudaStreamCaptureStatusNone)
+            prepare_rope(keys_.size() + 512, stream);
+    }
 }
 
 const float2 * QsaIndexer::prepare_rope(int max_pos, cudaStream_t stream) {
@@ -1075,11 +1479,12 @@ QsaDeviceSelection QsaIndexer::select(const float * raw_query, const float * que
                                       int query_position, cudaStream_t stream) {
     if (!raw_query || !query_norm || query_position < 0 || query_position >= keys_.size())
         throw std::invalid_argument("QSA indexer: invalid query");
+    ensure_select();
     fn_norm_rope(raw_query, query_norm, query_, heads_, dim_, 1, query_position,
                  rotary_, theta_, epsilon_, false, stream);
     if (const int blocks = (query_position + 1) / ratio_; blocks > 0)
         qsa_score_blocks(keys_.normalized(), query_, scores_, blocks, heads_, dim_, stream);
-    const int width = selector_.select(scores_, keys_.size(), query_position, positions_, valid_, stream);
+    const int width = selector_->select(scores_, keys_.size(), query_position, positions_, valid_, stream);
     return {positions_, valid_, width};
 }
 QsaDeviceSelection QsaIndexer::select_batch(const float * raw_queries, const float * query_norm, int first_position,
@@ -1088,6 +1493,11 @@ QsaDeviceSelection QsaIndexer::select_batch(const float * raw_queries, const flo
     if (!raw_queries || !query_norm || tokens <= 0 || tokens > scratch.max_queries || first_position < 0 ||
         first_position + tokens > cells || heads_ * dim_ > 4 * 128)
         throw std::invalid_argument("QSA indexer: invalid query batch");
+    {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs == cudaStreamCaptureStatusNone)
+            prepare_rope(first_position + tokens + 512, stream);
+    }
     fn_norm_rope(raw_queries, query_norm, scratch.query, heads_, dim_, tokens, first_position,
                  rotary_, theta_, epsilon_, false, stream);
     const int blocks = (first_position + tokens) / ratio_;  // complete blocks of the last query
@@ -1102,8 +1512,9 @@ QsaDeviceSelection QsaIndexer::select_batch(const float * raw_queries, const flo
     if (blocks > 0 && topk) {
         if (heads_ == 4 && dim_ == 128) {  // score bits (4 B) and a 3-pass top-k: the same keys, 2.5x faster top-k at 122K positions
             uint32_t * bits = reinterpret_cast<uint32_t *>(scratch.keys);
-            qsa_score_bits(keys_.normalized(), scratch.query, bits, blocks, tokens, first_position, ratio_, stream);
-            topk_bits_k<<<tokens, 1024, 0, stream>>>(bits, scratch.sorted, blocks, QsaPosSrc{first_position, nullptr}, ratio_, need_cap);
+            qsa_score_bits_impl(keys_.normalized(), scratch.query, bits, blocks, tokens, first_position, ratio_, stream, -1,
+                                scratch.positions, size_t(scratch.max_queries) * scratch.width_cap * sizeof(int32_t));
+            launch_topk_bits(bits, scratch.sorted, blocks, tokens, QsaPosSrc{first_position, nullptr}, ratio_, need_cap, stream, nullptr, scratch.topk_part);
             // TQLLM_DEBUG=qsa_tc_check: the same selection with the fp32 scores, sets compared per query (counts on stderr)
             static const bool tc_check = tqllm::debug_cstr("qsa_tc_check") != nullptr;
             if (tc_check) {
@@ -1112,7 +1523,7 @@ QsaDeviceSelection QsaIndexer::select_batch(const float * raw_queries, const flo
                 ck(cudaMallocAsync(reinterpret_cast<void **>(&ref), size_t(tokens) * blocks * 4, stream));
                 ck(cudaMallocAsync(reinterpret_cast<void **>(&refk), size_t(tokens) * kTopkCap * 8, stream));
                 qsa_score_bits(keys_.normalized(), scratch.query, ref, blocks, tokens, first_position, ratio_, stream, 0);
-                topk_bits_k<<<tokens, 1024, 0, stream>>>(ref, refk, blocks, QsaPosSrc{first_position, nullptr}, ratio_, need_cap);
+                launch_topk_bits(ref, refk, blocks, tokens, QsaPosSrc{first_position, nullptr}, ratio_, need_cap, stream);
                 std::vector<uint64_t> a(size_t(tokens) * kTopkCap), b(a.size());
                 ck(cudaMemcpyAsync(a.data(), scratch.sorted, a.size() * 8, cudaMemcpyDeviceToHost, stream));
                 ck(cudaMemcpyAsync(b.data(), refk, b.size() * 8, cudaMemcpyDeviceToHost, stream));
@@ -1188,9 +1599,13 @@ QsaDeviceSelection QsaIndexer::select_batch_dpos(const float * raw_queries, cons
     qsa_query_norm_rope_dpos_k<<<(rows + 7) / 8, 256, 0, stream>>>(
         raw_queries, query_norm, scratch.query, tab, d_pos, rows, heads_, dim_, rotary_, epsilon_);
     uint32_t * bits = reinterpret_cast<uint32_t *>(scratch.keys);
-    score_bits_k<4, 16, 8><<<dim3(unsigned((blocks + 31) / 32), unsigned((tokens + 15) / 16)), dim3(32, 8), 0, stream>>>(
-        keys_.normalized(), scratch.query, bits, blocks, tokens, QsaPosSrc{0, d_pos}, ratio_);
-    topk_bits_k<<<tokens, 1024, 0, stream>>>(bits, scratch.sorted, blocks, QsaPosSrc{0, d_pos}, ratio_, need_cap);
+    if (tokens <= 8)
+        score_bits_k<4, 8, 8><<<dim3(unsigned((blocks + 31) / 32), 1), dim3(32, 8), 0, stream>>>(
+            keys_.normalized(), scratch.query, bits, blocks, tokens, QsaPosSrc{0, d_pos}, ratio_);
+    else
+        score_bits_k<4, 16, 8><<<dim3(unsigned((blocks + 31) / 32), unsigned((tokens + 15) / 16)), dim3(32, 8), 0, stream>>>(
+            keys_.normalized(), scratch.query, bits, blocks, tokens, QsaPosSrc{0, d_pos}, ratio_);
+    launch_topk_bits(bits, scratch.sorted, blocks, tokens, QsaPosSrc{0, d_pos}, ratio_, need_cap, stream, nullptr, scratch.topk_part);
     expand_selection_batch<<<dim3((width + 255) / 256, tokens), 256, 0, stream>>>(
         scratch.sorted, scratch.positions, scratch.valid, width, kTopkCap, QsaPosSrc{0, d_pos}, ratio_);
     ck(cudaPeekAtLastError());
@@ -1272,12 +1687,16 @@ QsaDeviceSelection QsaIndexer::select_batch_tree_dpos(const float * raw_queries,
     qsa_query_norm_rope_dpos_k<<<(rows + 7) / 8, 256, 0, stream>>>(
         raw_queries, query_norm, scratch.query, tab, d_pos, rows, heads_, dim_, rotary_, epsilon_, d_dep);
     uint32_t * bits = reinterpret_cast<uint32_t *>(scratch.keys);
-    score_bits_k<4, 16, 8><<<dim3(unsigned((blocks + 31) / 32), unsigned((tokens + 15) / 16)), dim3(32, 8), 0, stream>>>(
-        keys_.normalized(), scratch.query, bits, blocks, tokens, QsaPosSrc{0, d_pos}, ratio_, true);
+    if (tokens <= 8)
+        score_bits_k<4, 8, 8><<<dim3(unsigned((blocks + 31) / 32), 1), dim3(32, 8), 0, stream>>>(
+            keys_.normalized(), scratch.query, bits, blocks, tokens, QsaPosSrc{0, d_pos}, ratio_, true);
+    else
+        score_bits_k<4, 16, 8><<<dim3(unsigned((blocks + 31) / 32), unsigned((tokens + 15) / 16)), dim3(32, 8), 0, stream>>>(
+            keys_.normalized(), scratch.query, bits, blocks, tokens, QsaPosSrc{0, d_pos}, ratio_, true);
     qsa_tree_extra_blocks_k<<<tokens, 32, 0, stream>>>(
         keys_.raw(), raw_keys_saved, key_norm, scratch.query, bits, d_pos, d_par, tab, blocks, ratio_, dim_,
         keys_.ring(), rotary_, epsilon_);
-    topk_bits_k<<<tokens, 1024, 0, stream>>>(bits, scratch.sorted, blocks, QsaPosSrc{0, d_pos}, ratio_, need_cap, d_dep);
+    launch_topk_bits(bits, scratch.sorted, blocks, tokens, QsaPosSrc{0, d_pos}, ratio_, need_cap, stream, d_dep, scratch.topk_part);
     expand_selection_batch<<<dim3((width + 255) / 256, tokens), 256, 0, stream>>>(
         scratch.sorted, scratch.positions, scratch.valid, width, kTopkCap, QsaPosSrc{0, d_pos}, ratio_, d_dep, d_par);
     ck(cudaPeekAtLastError());
@@ -1467,22 +1886,11 @@ QsaGather::Stats QsaGather::stats() const {
 // the indexer's block scores (4 heads x 128, uint32 score bits, complete blocks only); tensor cores on sm_70+ for 64+
 // queries (score_bits_tc_k), else / with tc = 0 the fp32 CUDA-core kernel (score_bits_k)
 void qsa_score_bits(const float * pooled_keys, const float * query, uint32_t * scores, int blocks, int tokens, int first_position,
-                    int ratio, cudaStream_t stream, int tc) {
-    static const bool tc_ok = [] { int d = 0, major = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d); return major >= 7; }();
-    if (tc < 0) tc = tc_ok && tokens >= kTcQ;  // prefill sub-chunks; decode / verify rows (a few queries) keep the fp32 kernel
-    if (!tc || !tc_ok) {
-        score_bits_k<4, 16, 8><<<dim3(unsigned((blocks + 31) / 32), unsigned((tokens + 15) / 16)), dim3(32, 8), 0, stream>>>(
-            pooled_keys, query, scores, blocks, tokens, QsaPosSrc{first_position, nullptr}, ratio);
-        return;
-    }
-    static constexpr size_t smem = size_t(2 * kTcB + 2 * kTcQ) * kTcLd * 2;  // 69,632 B (the epilogue reuses it: 64 x 68 floats)
-    static const bool attr = [] { ck(cudaFuncSetAttribute(score_bits_tc_k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem))); return true; }();
-    (void) attr;
-    score_bits_tc_k<<<dim3(unsigned((blocks + kTcB - 1) / kTcB), unsigned((tokens + kTcQ - 1) / kTcQ)), 256, smem, stream>>>(
-        pooled_keys, query, scores, blocks, tokens, first_position, ratio);
+                    int ratio, cudaStream_t stream, int tc, void * ws, size_t ws_bytes) {
+    qsa_score_bits_impl(pooled_keys, query, scores, blocks, tokens, first_position, ratio, stream, tc, ws, ws_bytes);
 }
 void qsa_topk_bits(const uint32_t * scores, uint64_t * out, int blocks, int tokens, int first_position, int ratio, int need_cap,
-                   cudaStream_t stream) {
-    topk_bits_k<<<tokens, 1024, 0, stream>>>(scores, out, blocks, QsaPosSrc{first_position, nullptr}, ratio, need_cap);
+                   cudaStream_t stream, uint64_t * part, int path) {
+    launch_topk_bits(scores, out, blocks, tokens, QsaPosSrc{first_position, nullptr}, ratio, need_cap, stream, nullptr, part, path);
 }
 } // namespace tqllm_cuda

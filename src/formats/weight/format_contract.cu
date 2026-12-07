@@ -42,8 +42,11 @@ std::vector<char> random_blocks(uint32_t type, int pass, std::mt19937 & rng) {
 }
 }  // namespace
 
-bool contract_known_gap(uint32_t t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 22; }
-bool contract_repacked(uint32_t t) { return t == 12 || t == 13 || t == 16 || t == 17 || t == 18 || t == 19 || t == 22 || t == 46; }
+// IQ1_M (29) as IQ1_S (19): repacked into the u4h family; random bytes scatter a subnormal FP16 d over the scales' top
+// nibbles and the kernel's __half scale (0.125 dl) underflows, unlike any real file. Normal-d decode is checked exactly
+// against the CPU reference in tests/quant.cu (ud_case iq1m_IQ1M, d = 0.0004 x (1 + n), 2e-3).
+bool contract_known_gap(uint32_t t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 22 || t == 29; }
+bool contract_repacked(uint32_t t) { return t == 12 || t == 13 || t == 16 || t == 17 || t == 18 || t == 19 || t == 22 || t == 29 || t == 46; }
 
 ContractReport contract_pass(uint32_t type, const WeightFormat & loader, const WeightFormat * runtime, int pass, std::mt19937 & rng) {
     ContractReport r;

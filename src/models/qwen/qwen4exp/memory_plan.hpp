@@ -75,12 +75,25 @@ inline size_t keep_state(const MemShape & s, const MemRun & r, size_t state_esti
     return r.sequences > 1 && measured_state && !r.caching ? measured_state : std::max(state_estimate, measured_state);
 }
 
+// Several sequences: the fixed non-KV state (PLE histories, GDN state, MTP buffers, etc.) stripped of whatever
+// lazy K/V pages the start-up probe itself allocated, so per-request shrink never double-counts K/V.
+inline size_t extra_sequence_fixed_bytes(size_t measured_state, size_t probe_kv_bytes) {
+    return measured_state > probe_kv_bytes ? measured_state - probe_kv_bytes : 0;
+}
+
 // Several sequences: the bytes the banks must give back before a request of `tokens` positions (prompt + max_tokens)
 // starts, so its K/V and `state` (what a new sequence holds beside its K/V: PLE histories, GDN state, MTP; 0 when the
 // slot keeps its sequence) fit beside the reserve; 0 when free memory already holds it.
 inline size_t request_shrink_bytes(const MemShape & s, size_t tokens, size_t free, size_t reserve, size_t state = 0) {
     const size_t need = sequence_kv_bytes(s, int(tokens)) + state + reserve;
     return free >= need ? 0 : need - free;
+}
+
+// Unified single source of truth for request-time shrink: pulls reserve from context_keep(s, r) and omits extra
+// fixed state when the slot already holds a live DecodeModel.
+inline size_t request_shrink_bytes(const MemShape & s, const MemRun & r, size_t tokens, size_t free,
+                                   size_t seq_fixed, bool has_model) {
+    return request_shrink_bytes(s, tokens, free, context_keep(s, r).reserve, has_model ? 0 : seq_fixed);
 }
 // Several sequences: the K/V rows a new sequence allocates. With the prompt cache it is sized like one sequence's
 // (cached_sequence_rows: the request plus room for the next turn) and a next turn that does not fit reads its prompt

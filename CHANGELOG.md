@@ -3,9 +3,43 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
-## Unreleased
+## 2.2.0 (2026-12-07)
+
+A bug-fix release on top of 2.1.2, with new Volta (V100) kernels, Unsloth UD-Q8_K_XL support and faster Mac prefill.
+
+### New
+- NVIDIA V100 (sm_70): Volta kernels for the MoE, GEMV and QSA paths, AVX2 Q8E / I8H / Q8_0 CPU miss pool, and Volta
+  defaults (256 MTP slots, CPU expert pool opt-in).
+- Unsloth UD-Q8_K_XL (Q8E experts, I8H GEMM), including split shards and two-GPU `--split layer` with MTP.
+- GSQ-RCO GGUFs (IQ1_M, n-gram split shards); quantized QSA K/V `qsa-q8` / `qsa-q8q4` (#157, #158).
+- GB10 (sm_121): NVFP4 / MXFP8 GEMM, grouped NVFP4 experts and QSA kernels; batched DFlash2 with tree verify.
+- Mac (Metal): llama.cpp / Unsloth Qwen4 GGUFs load (1-D norms, Q8_0 / Q6_K matrices, the PLE row width) (#160, #161).
+- `--turn-chunks fast`: chat prompts with many messages prefill as fast as one long message (#169).
+- 3090 decode: MTP draft / catch-up steps as CUDA graphs, decode graphs kept across requests and captured at load,
+  the verify commit on its own stream, the MTP draft head as Q4_0, PLE rows gathered during the MTP steps.
+- Long context: quantized QSA K/V rows staged 8 elements per load in decode and prefill (RTX 3090, 105K prompt:
+  TTFT 26.2 -> 19.7 s, decode after it 213 -> 236 tok/s; same text).
+- Mac prefill: chunk row counts are kernel data instead of compile-time constants, so a new prompt length no longer
+  compiles new Metal pipelines (M5 Pro: 8K prefill 2,063-2,102 -> 2,244-2,300 tok/s; a new-length 2K prompt
+  ~1.3 -> ~0.9 s TTFT; same text).
 
 ### Fixed
+- `--exact on`: the QSA top-k sort missed a block barrier, so text after QSA-length prompts could differ run to run and
+  long-context retrieval could fail. With the critique's recipe (codename hidden at 40 % depth in real source, RTX 3090,
+  `--qsa-from 4096`), 2.0.0 found it in 6 of 8 runs at 38K-214K, 2.2.0 in 8 of 8.
+- `--exact on` on V100: the prefill expert pass chose cuBLAS kernels by the experts sharing a pass, so text depended on
+  earlier requests. One GEMM shape for every call now, with a bitwise invariance test.
+- `--exact on`: dense attention used different splits for 1 row than for a verify block (test-attention-multi).
+- UD-Q8_K_XL with MTP: drafts collapsed (Q8E tiled-bank read; BF16 prefill projections read unwritten rows).
+- A partial MTP bank is rebuilt whole after a long prompt's refill, so MTP steps run as graphs at depth.
+- Auto KV keeps BF16 + host K/V when no lossy format fits beside the expert banks.
+- Tool calls: values whose schema type is string stay strings.
+- `reasoning_effort`: a request's `medium` uses the template default, and a named level turns thinking on (Qwen4
+  templates refused `high` / `low` with thinking off).
+- Volta I8H swiglu / split kernels are fenced to pre-sm_80 (UD-IQ4_XS crashed on sm_80+).
+- Mac (Metal): router top-k at n == 1 with an 8-bit router spreads rows over threadgroups, so plain decode is back to
+  2.0.0 speed (M5 Pro: 74.8 -> 85.6 tok/s, NAX off) (#162).
+- `--max-tokens` notice when it lowers a request's `max_tokens`; default 32768 like the launcher (#164, #166).
 - Qwen4-35B-A3B with a quantized QSA K/V format (`qsa-q8` / `qsa-q8q4`, which the loader also picks by itself for long
   contexts since #157): the MTP block keeps BF16 K/V (its layer-major prefill writes them so, the state park moves them
   so), but its decode attention read them in the trunk's quantized format, so after the first long prompt every MTP
@@ -18,6 +52,10 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   resolution. A failed image preparation keeps the cached prefix of a direct request and checks the CUDA context in the
   scheduler; banks already absent stay in the prefill borrow plan without counting their bytes twice, and a temporary
   prefill bank no longer lowers the layer's decode capacity. Banks tiled in place at load are not lent.
+
+### Docs
+- Mac guide: greedy DFlash2 output under `--exact on` equals plain decoding on M5 only; on M1-M4 it can differ (#163).
+- `--qsa-from`: Qwen4 on CUDA runs QSA past 2,048 keys unless given; `off` currently still means 2,048 there.
 
 ## 2.1.2 (2026-12-06)
 

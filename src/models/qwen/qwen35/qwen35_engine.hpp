@@ -488,53 +488,11 @@ private:
     // Matmul matrices load through their weight format (src/formats); `repack` = false loads raw bytes (embeddings).
     Mat g_mat(const GgufFile & f, const std::string & name, int rows, int cols, bool repack = true);
 
-    // 3-D MoE expert tensor [cols, rows, E] loaded as ONE stacked matrix of E * rows rows (the expert index is the outermost
-    // dimension, so expert e is the contiguous row range [e * rows, (e + 1) * rows)); expert_rows() views one expert.
-    // `extra`: a 2-D tensor of the same type and expert shape appended as expert `experts` (the fused shared expert)
+    static std::vector<char> requant_fp_to_q8_host(uint32_t type, const char * data, size_t bytes);
     Mat g_exps(const GgufFile & f, const std::string & name, int experts, int rows, int cols,
-               bool to_host = false, const std::string & extra = {}) {
-        const auto & t = gt(f, name);
-        if (t.ne.size() != 3 || t.ne[0] != uint64_t(cols) || t.ne[1] != uint64_t(rows) || t.ne[2] != uint64_t(experts))
-            throw std::runtime_error("unexpected expert tensor shape for " + name);
-        const auto * wf = weight_format(t.type);
-        if (!wf) throw std::runtime_error("no weight format for expert tensor type " + std::to_string(t.type) + " (" + name + ")");
-        auto host = f.read(t);
-        if (!extra.empty()) {
-            const auto x = f.read(gt(f, extra));
-            host.insert(host.end(), x.begin(), x.end());
-        }
-        Mat m = adopt(wf->load(host, (experts + !extra.empty()) * rows, cols, to_host ? host_uploader() : uploader(), stream));
-        if (!m.fmt || !m.fmt->has_expert_matvec())
-            throw std::runtime_error(name + ": its device format has no grouped expert projection");
-        return m;
-    }
-    // g_exps with the experts flagged in `cold` loaded into pinned host memory (UVA) and the others into VRAM, each set
-    // stacked in expert order; returns {hot, cold}
+               bool to_host = false, const std::string & extra = {});
     std::pair<Mat, Mat> g_exps_split(const GgufFile & f, const std::string & name, int experts, int rows, int cols,
-                                     const std::vector<char> & cold, const std::string & extra = {}) {
-        const auto & t = gt(f, name);
-        if (t.ne.size() != 3 || t.ne[0] != uint64_t(cols) || t.ne[1] != uint64_t(rows) || t.ne[2] != uint64_t(experts))
-            throw std::runtime_error("unexpected expert tensor shape for " + name);
-        const auto * wf = weight_format(t.type);
-        if (!wf) throw std::runtime_error("no weight format for expert tensor type " + std::to_string(t.type) + " (" + name + ")");
-        const auto host = f.read(t);
-        const size_t eb = host.size() / size_t(experts);
-        std::vector<char> hb, cb;
-        for (int e = 0; e < experts; ++e) {
-            auto & dst = cold[size_t(e)] ? cb : hb;
-            dst.insert(dst.end(), host.begin() + long(size_t(e) * eb), host.begin() + long(size_t(e + 1) * eb));
-        }
-        if (!extra.empty()) {
-            const auto x = f.read(gt(f, extra));
-            hb.insert(hb.end(), x.begin(), x.end());
-        }
-        const int nc = int(cb.size() / eb), nh = experts - nc + !extra.empty();
-        Mat hot = adopt(wf->load(hb, nh * rows, cols, uploader(), stream));
-        Mat cm = adopt(wf->load(cb, nc * rows, cols, host_uploader(), stream));
-        for (const Mat * m : {&hot, &cm})
-            if (!m->fmt || !m->fmt->has_expert_matvec()) throw std::runtime_error(name + ": its device format has no grouped expert projection");
-        return {hot, cm};
-    }
+                                     const std::vector<char> & cold, const std::string & extra = {});
     // --moe-host-mb: the least-routed experts over all layers (counts from the profile) until about M MiB are placed
     std::vector<std::vector<char>> moe_placement(const GgufFile & f);
     static Mat expert_rows(const Mat & m, int e, int rows);

@@ -132,7 +132,7 @@ int bind_socket(const std::string & host, uint16_t port) {
         tqnet::set_reuse_address(fd);
         auto address = *reinterpret_cast<sockaddr_in *>(it->ai_addr);
         address.sin_port = htons(port);
-        if (::bind(tqnet::raw(fd), reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 && ::listen(tqnet::raw(fd), 16) == 0) break;
+        if (::bind(tqnet::raw(fd), reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 && ::listen(tqnet::raw(fd), SOMAXCONN) == 0) break;
         tqnet::close(fd);
         fd = -1;
     }
@@ -546,7 +546,7 @@ int main(int argc, char ** argv) {
             if (tokenizer_path.empty()) tokenizer_path = model_dir + "/tokenizer.tqtok";
         }
         tokenizer_path = tqllm::tokenizer_for(model_path, tokenizer_path);
-        if (model_path.empty() || tokenizer_path.empty() || port == 0 || port > 65535 || context == 0 || max_tokens == 0 || name.empty() || np == 0 || np > 64) {
+        if (model_path.empty() || tokenizer_path.empty() || port == 0 || port > 65535 || context == 0 || max_tokens == 0 || name.empty() || np == 0 || np > 128) {
             usage();
             return 2;
         }
@@ -1357,7 +1357,8 @@ int main(int argc, char ** argv) {
             tqnet::close(client);
             };
             if (scheduler || monitor) {
-                if (inflight >= 64) {
+                const int max_conn = std::max(64, int(np) * 2 + 16);
+                if (inflight >= max_conn) {
                     send_all(client,response(503,tqserve::json_error("too many connections"))); tqnet::close(client); continue;
                 }
                 ++inflight;

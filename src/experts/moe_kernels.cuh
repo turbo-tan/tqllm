@@ -56,6 +56,8 @@ void moe_split_ids(const int * ids, const int * hot_slot, const int * cold_slot,
 // shared expert), as if the ids had been widened by moe_extend_ids first.
 void moe_dedup_maps(const int * ids, const int * slot_of, int count, int topk, int * slots, int * gu, int * dn, int groups,
                     cudaStream_t stream, int extra = -1);
+// Build per-slot assignment lists [experts][cap] and per-slot counts [experts] on device (zero host sync).
+void moe_group_slots(const int * slots, int count, int experts, int cap, int * counts, int * groups, cudaStream_t stream);
 // moe_topk (scale, n tokens of e <= 256 logits + the shared logit) then moe_dedup_maps(ids, slot_of, n * k, k, ...) in one
 // launch, the same outputs; false (nothing launched) outside its shapes
 bool moe_topk_dedup(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, int n, float scale,

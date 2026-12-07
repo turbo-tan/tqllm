@@ -1,8 +1,13 @@
 #pragma once
 // Flash-Next layer cores: GDN recurrence, attention (dense and QSA) and the hyper-connection mixer.
 #include "debug.hpp"
+#include "core/device_caps.hpp"
 #include "fn_state.hpp"
 #include "experts/moe_kernels.cuh"
+#include "attn_volta.cuh"
+#include "attn_route.hpp"
+#include "common_kernels.cuh"
+#include <cmath>
 #include <optional>
 #include <vector>
 // conv / defer (several sequences): the conv rows go to conv (the batch buffer, row off), and the recurrence is recorded in
@@ -10,7 +15,18 @@
 // copies (several sequences): the rollback saves (history / qkv / conv / a / b) go into this list for one scatter_copy launch per
 // layer after the batch (their sources are final once the conv ran; the saves are read only by a later step's rollback)
 struct GdnPre { const float * qkv, * z, * a, * b; float * conv = nullptr; int off = 0; tqllm_cuda::GdnSeqs * defer = nullptr;
+                tqllm_cuda::GdnFusedSeqs * fused_defer = nullptr;
                 std::vector<tqllm_cuda::ScatterItem> * copies = nullptr; };
+inline bool gdn_fused_enabled() {
+    static const bool on = [] {
+        int dev = 0, ma = 0, mi = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return false;
+        return tqllm::flashnext::gdn_fused_arch_ok(ma, mi);
+    }();
+    return on;
+}
 inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p, float * result, int n,
                            int layer, const Fixtures * fixtures, RecurrentState * carry, const GdnPre * pre = nullptr, float * raw_out = nullptr,
                            const __half * input_h = nullptr, const __nv_bfloat16 * input_b = nullptr,
@@ -34,7 +50,7 @@ inline void project_alpha_beta(const Checkpoint & checkpoint, const std::string 
 }
 // a decode block's output projection reads the FP16 image its producer wrote (gated RMS, attention gate): no conversion
 inline bool decode_half_input(const Checkpoint & checkpoint, const std::string & name, int n, const Fixtures * fixtures) {
-    return n < 64 && !fixtures && !tqllm::debug_cstr("dump_gdn") && checkpoint.takes_half_input(name);
+    return (n < 64 || (checkpoint.rt.block_seqs > 1 && !checkpoint.batch_fp8_active(n))) && !fixtures && !tqllm::debug_cstr("dump_gdn") && checkpoint.takes_half_input(name);
 }
 inline std::vector<float> recurrent_forward(const Checkpoint & checkpoint, const std::vector<float> & mixed,
                                         int layer, const Fixtures * fixtures = nullptr, RecurrentState * carry = nullptr) {
@@ -70,6 +86,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
                          checkpoint.takes_half_input(prefix + "attn_qkv.weight") && checkpoint.takes_half_input(prefix + "attn_gate.weight") &&
                          checkpoint.takes_half_input(prefix + "ssm_out.weight");
     const bool merged_gdn = n == 1 && !pre && !half_io && !fixtures &&
+                            (tqllm::has_mma_m16n8() || !checkpoint.has_tensor(prefix + "attn_qkv.weight")) &&
                             checkpoint.has_tensor(prefix + "attn_qkv_gate.weight") && checkpoint.has_tensor(prefix + "ssm_beta_alpha.weight");
     std::unique_ptr<Device<float>> qkvg_buf, ba_buf;
     if (merged_gdn) { qkvg_buf = std::make_unique<Device<float>>(size_t(channels) + size_t(vh) * dim); ba_buf = std::make_unique<Device<float>>(size_t(2) * vh); }
@@ -150,59 +167,103 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
     // The conv history and recurrent state go to a second buffer and the pointers swap (no D2D copy).
     if (carry && !carry->history2) { PersistentAlloc keep; carry->history2 = std::make_unique<Device<float>>(carry->history->count); }
     float * hist_out = carry ? carry->history2->p : next_history.p;
-    if (d_par) {
-        if (half_io) tqllm_cuda::ple_conv_tree(qkvh->p, carry ? carry->history->p : history.p, conv_weights, d_par, convolved.p, channels, n, taps, 1, nullptr);
-        else tqllm_cuda::ple_conv_tree(qkv.p, carry ? carry->history->p : history.p, conv_weights, d_par, convolved.p, channels, n, taps, 1, nullptr);
-    } else {
-        if (half_io) tqllm_cuda::ple_conv(qkvh->p, carry ? carry->history->p : history.p, conv_weights, convolved.p, hist_out, channels, n, taps, 1, nullptr);
-        else tqllm_cuda::ple_conv(qkv.p, carry ? carry->history->p : history.p, conv_weights, convolved.p, hist_out, channels, n, taps, 1, nullptr);
-    }
-    if (carry) std::swap(carry->history, carry->history2);
-    if (fixtures && fixtures->has("conv_output_silu" + suffix))
-        compare("gdn_convolution" + suffix, convolved.get(), fixtures->values("conv_output_silu" + suffix), .02);
-    const size_t state_count = size_t(vh) * dim * dim, temp_count = carry && !fixtures ? 1 : state_count;  // unused with carry + swap
-    Device<float> state(temp_count), next_state(temp_count);
+    const bool state_f16 = checkpoint.run.gdn_state_f16 && !fixtures;
+    const size_t state_count = size_t(vh) * dim * dim;
+    const size_t state_words = state_f16 ? (state_count + 1) / 2 : state_count;
+    const size_t temp_words = carry && !fixtures ? 1 : state_words;  // unused with carry + swap
+    Device<float> state(temp_words), next_state(temp_words);
     auto out_d = raw_out ? std::make_unique<Device<float>>(Device<float>::View{}, raw_out, size_t(n) * vh * dim) : std::make_unique<Device<float>>(size_t(n) * vh * dim);
     auto & out = *out_d;
     const float * neg_a = checkpoint.dense_device(prefix + "ssm_a"), * bias = checkpoint.dense_device(prefix + "ssm_dt.bias");
+    if (carry) carry->state_f16 = state_f16;
     if (carry && !carry->state) {
         PersistentAlloc keep;
-        carry->state = std::make_unique<Device<float>>(state_count);
-        ck(cudaMemset(carry->state->p, 0, state_count * sizeof(float)));
+        carry->state = std::make_unique<Device<float>>(state_words);
+        ck(cudaMemset(carry->state->p, 0, state_words * sizeof(float)));
     }
     if (!carry) ck(cudaMemsetAsync(state.p, 0, state.count * sizeof(float), nullptr));
-    if (carry && !carry->state2) { PersistentAlloc keep; carry->state2 = std::make_unique<Device<float>>(state_count); }
+    if (carry && !carry->state2) { PersistentAlloc keep; carry->state2 = std::make_unique<Device<float>>(state_words); }
     float * state_out = carry ? carry->state2->p : next_state.p;
-    if (save_spec) {
-        PersistentAlloc keep;
-        auto keep_copy = [pre](std::unique_ptr<Device<float>> & dst, const Device<float> & src) {
-            if (!dst || dst->count < src.count) dst = std::make_unique<Device<float>>(src.count);
-            if (pre && pre->copies) pre->copies->push_back({reinterpret_cast<const char *>(src.p), reinterpret_cast<char *>(dst->p), src.count * sizeof(float)});
-            else ck(cudaMemcpyAsync(dst->p, src.p, src.count * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
-        };
-        if (!direct) { keep_copy(carry->conv_saved, convolved); keep_copy(carry->a_saved, a); keep_copy(carry->b_saved, b); }
-        if (!carry->replay_out || carry->replay_out->count < out.count) carry->replay_out = std::make_unique<Device<float>>(out.count);
-        carry->neg_a = neg_a; carry->bias = bias; carry->kh = kh; carry->vh = vh; carry->dim = dim; carry->eps = float(checkpoint.epsilon);
+    const bool fused_gdn = gdn_fused_enabled() && !d_par && !fixtures && (!pre || !pre->defer) && !half_io && taps == 4 && dim == 128 && n >= 1 && n <= 16 && (vh % kh == 0);
+    if (fused_gdn) {
+        if (save_spec) {
+            PersistentAlloc keep;
+            auto keep_copy = [pre](std::unique_ptr<Device<float>> & dst, const Device<float> & src) {
+                if (!dst || dst->count < src.count) dst = std::make_unique<Device<float>>(src.count);
+                if (pre && pre->copies) pre->copies->push_back({reinterpret_cast<const char *>(src.p), reinterpret_cast<char *>(dst->p), src.count * sizeof(float)});
+                else ck(cudaMemcpyAsync(dst->p, src.p, src.count * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
+            };
+            if (!carry->conv_saved || carry->conv_saved->count < qkv.count) carry->conv_saved = std::make_unique<Device<float>>(qkv.count);
+            if (!direct) { keep_copy(carry->a_saved, a); keep_copy(carry->b_saved, b); }
+            if (!carry->replay_out || carry->replay_out->count < out.count) carry->replay_out = std::make_unique<Device<float>>(out.count);
+            carry->neg_a = neg_a; carry->bias = bias; carry->kh = kh; carry->vh = vh; carry->dim = dim; carry->eps = float(checkpoint.epsilon);
+        }
+        const float * state_in = carry ? carry->state->p : state.p;
+        if (branch) branch->join();
+        if (pre && pre->fused_defer && carry) {
+            auto & fd = *pre->fused_defer;
+            require(fd.count < tqllm_cuda::GdnFusedSeqs::kMax, "GDN fused: too many sequences in one batch");
+            fd.off[fd.count] = pre->off; fd.n[fd.count] = n; fd.f16 = state_f16;
+            fd.history[fd.count] = carry->history->p; fd.next_history[fd.count] = hist_out;
+            fd.conv_out[fd.count] = save_spec ? carry->conv_saved->p : nullptr;
+            fd.state[fd.count] = state_in; fd.next_state[fd.count] = state_out;
+            ++fd.count;
+            std::swap(carry->history, carry->history2); std::swap(carry->state, carry->state2);
+            return;
+        }
+        tqllm_cuda::fn_gdn_fused(qkv.p, carry ? carry->history->p : history.p, conv_weights, hist_out,
+                                 save_spec ? carry->conv_saved->p : (direct ? convolved.p : nullptr), a.p, b.p, neg_a, bias, state_in, state_out,
+                                 out.p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16);
+        if (carry) { std::swap(carry->history, carry->history2); std::swap(carry->state, carry->state2); }
+    } else {
+        if (d_par) {
+            if (half_io) tqllm_cuda::ple_conv_tree(qkvh->p, carry ? carry->history->p : history.p, conv_weights, d_par, convolved.p, channels, n, taps, 1, nullptr);
+            else tqllm_cuda::ple_conv_tree(qkv.p, carry ? carry->history->p : history.p, conv_weights, d_par, convolved.p, channels, n, taps, 1, nullptr);
+        } else {
+            if (half_io) tqllm_cuda::ple_conv(qkvh->p, carry ? carry->history->p : history.p, conv_weights, convolved.p, hist_out, channels, n, taps, 1, nullptr);
+            else tqllm_cuda::ple_conv(qkv.p, carry ? carry->history->p : history.p, conv_weights, convolved.p, hist_out, channels, n, taps, 1, nullptr);
+        }
+        if (carry) std::swap(carry->history, carry->history2);
+        if (fixtures && fixtures->has("conv_output_silu" + suffix))
+            compare("gdn_convolution" + suffix, convolved.get(), fixtures->values("conv_output_silu" + suffix), .02);
+        if (save_spec) {
+            PersistentAlloc keep;
+            auto keep_copy = [pre](std::unique_ptr<Device<float>> & dst, const Device<float> & src) {
+                if (!dst || dst->count < src.count) dst = std::make_unique<Device<float>>(src.count);
+                if (pre && pre->copies) pre->copies->push_back({reinterpret_cast<const char *>(src.p), reinterpret_cast<char *>(dst->p), src.count * sizeof(float)});
+                else ck(cudaMemcpyAsync(dst->p, src.p, src.count * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
+            };
+            if (!direct) { keep_copy(carry->conv_saved, convolved); keep_copy(carry->a_saved, a); keep_copy(carry->b_saved, b); }
+            if (!carry->replay_out || carry->replay_out->count < out.count) carry->replay_out = std::make_unique<Device<float>>(out.count);
+            carry->neg_a = neg_a; carry->bias = bias; carry->kh = kh; carry->vh = vh; carry->dim = dim; carry->eps = float(checkpoint.epsilon);
+        }
+        const float * state_in = carry ? carry->state->p : state.p;
+        if (branch) branch->join();
+        if (pre && pre->defer && carry) {
+            auto & d = *pre->defer;
+            require(d.count < tqllm_cuda::GdnSeqs::kMax, "GDN: too many sequences in one batch");
+            d.off[d.count] = pre->off; d.n[d.count] = n; d.f16 = state_f16; d.state[d.count] = state_in; d.next[d.count] = state_out; ++d.count;
+        } else if (d_par && carry) {
+            tqllm_cuda::fn_gdn_tree(convolved.p, a.p, b.p, neg_a, bias, state_in, out.p, d_par,
+                                    carry->qk_ws->p, carry->gates_ws->p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16);
+        } else
+            tqllm_cuda::fn_gdn(convolved.p, a.p, b.p, neg_a, bias, state_in, state_out, out.p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16);
+        if (carry) std::swap(carry->state, carry->state2);
     }
-    const float * state_in = carry ? carry->state->p : state.p;
-    if (branch) branch->join();
-    if (pre && pre->defer && carry) {
-        auto & d = *pre->defer;
-        require(d.count < tqllm_cuda::GdnSeqs::kMax, "GDN: too many sequences in one batch");
-        d.off[d.count] = pre->off; d.n[d.count] = n; d.state[d.count] = state_in; d.next[d.count] = state_out; ++d.count;
-    } else if (d_par && carry) {
-        tqllm_cuda::fn_gdn_tree(convolved.p, a.p, b.p, neg_a, bias, state_in, out.p, d_par,
-                                carry->qk_ws->p, carry->gates_ws->p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr);
-    } else
-        tqllm_cuda::fn_gdn(convolved.p, a.p, b.p, neg_a, bias, state_in, state_out, out.p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr);
-    if (carry) std::swap(carry->state, carry->state2);
     if (fixtures) compare("gdn_recurrent_output" + suffix, out.get(), fixtures->values("attn_output" + suffix), .02);
     if (fixtures && fixtures->has("new_state" + suffix))
         compare("gdn_recurrent_state" + suffix, next_state.get(), fixtures->values("new_state" + suffix), .02);
     if (raw_out) return;
     struct Out { float * p; } projected{result};
     // prefill blocks: the gated rows go to ssm_out as its FP16 input directly (no fp32 rows, no conversion; same values)
-    if (n > 64 && !fixtures && !tqllm::debug_cstr("dump_gdn") && checkpoint.takes_half_input(prefix + "ssm_out.weight")) {
+    if (n > 64 && (checkpoint.rt.block_seqs <= 1 || checkpoint.batch_fp8_active(n)) && !fixtures && !tqllm::debug_cstr("dump_gdn") && checkpoint.takes_half_input(prefix + "ssm_out.weight")) {
+        uint8_t * x8 = nullptr, * mx_sx = nullptr;
+        if (dim == 128 && ((vh * dim) % 128) == 0 && checkpoint.prepare_mxfp8_pre_x(prefix + "ssm_out.weight", vh * dim, c.hidden, n, &x8, &mx_sx)) {
+            if (zh) tqllm_cuda::fn_gated_rms_h(out.p, zh->p, checkpoint.dense_device(prefix + "ssm_norm.weight"), nullptr, vh, dim, n, float(checkpoint.epsilon), nullptr, x8, mx_sx);
+            else tqllm_cuda::fn_gated_rms_h(out.p, z.p, checkpoint.dense_device(prefix + "ssm_norm.weight"), nullptr, vh, dim, n, float(checkpoint.epsilon), nullptr, x8, mx_sx);
+            checkpoint.project(prefix + "ssm_out.weight", nullptr, projected.p, vh * dim, c.hidden, n, nullptr, true);
+            return;
+        }
         Device<__half> gh(out.count);
         if (zh) tqllm_cuda::fn_gated_rms_h(out.p, zh->p, checkpoint.dense_device(prefix + "ssm_norm.weight"), gh.p, vh, dim, n, float(checkpoint.epsilon), nullptr);
         else tqllm_cuda::fn_gated_rms_h(out.p, z.p, checkpoint.dense_device(prefix + "ssm_norm.weight"), gh.p, vh, dim, n, float(checkpoint.epsilon), nullptr);
@@ -277,7 +338,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     const auto & c = checkpoint.config;
     const std::string suffix = "-" + std::to_string(layer), prefix = "blk." + std::to_string(layer) + ".";
     const int heads = checkpoint.attention_heads, kvheads = checkpoint.attention_kvheads, dim = checkpoint.attention_dim;
-    require(n > 0 && n <= 2048, "dense fixture exceeds QSA budget");
+    require(n > 0 && (n <= 2048 || (!fixtures && checkpoint.has_tensor(prefix + "indexer.k_proj.weight"))), "dense fixture exceeds QSA budget");
     struct In { const float * p; } input{input_p};
     auto mk = [](const float * p, size_t count) {
         return p ? std::make_unique<Device<float>>(Device<float>::View{}, const_cast<float *>(p), count) : std::make_unique<Device<float>>(count);
@@ -291,6 +352,8 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     SideBranch * const branch = tl_side && carry && !pre && !fixtures ? &SideBranch::get() : nullptr;
     if (!pre) {
         const Checkpoint::SharedInput shared_in(checkpoint, input.p, size_t(n) * c.hidden, const_cast<__half *>(input_h));
+        // BF16 q / k / v weights read the caller's BF16 image: a layer-major mixer may leave the F32 rows unwritten
+        const Checkpoint::SharedBf16 shared_b(checkpoint, input_b ? input.p : nullptr, size_t(n) * c.hidden, input_b);
         auto proj_kv = [&] {
             if (!checkpoint.project_i8h_pair(prefix + "attn_k.weight", prefix + "attn_v.weight", input.p, k.p, v.p, c.hidden, kvheads * dim, n) &&
                 !checkpoint.project_k6h_pair(prefix + "attn_k.weight", prefix + "attn_v.weight", input.p, k.p, v.p, c.hidden, kvheads * dim, kvheads * dim, n) &&
@@ -323,7 +386,11 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
         if (!carry->k) { PersistentAlloc keep;
                          const size_t most_k = size_t(std::max(cap, checkpoint.rt.kv_capacity_full)) * k_row_bytes;
                          const size_t most_v = size_t(std::max(cap, checkpoint.rt.kv_capacity_full)) * v_row_bytes;
-                         const bool allow_vmm = kv_host_enabled(&checkpoint);
+                         const size_t kv_keep = tqllm::flashnext::default_kv_host_keep(checkpoint.run.small_card, std::getenv("TQFN_KV_HOST_KEEP"));
+                         const int world = checkpoint.run.split && !checkpoint.run.small_card ? int(checkpoint.run.ranges.size()) : 1;
+                         const size_t max_rows = std::max(size_t(cap), size_t(checkpoint.rt.kv_capacity_full));
+                         const bool allow_vmm = kv_host_enabled(&checkpoint) &&
+                                                (tqllm::has_mma_m16n8() || tqllm::flashnext::kv_host_moves(max_rows, kv_keep, world));
                          carry->k = std::make_unique<KvBuf>(size_t(cap) * k_row_bytes, most_k, allow_vmm);
                          carry->v = std::make_unique<KvBuf>(size_t(cap) * v_row_bytes, most_v, allow_vmm); }
         if (quant_kv) {
@@ -403,7 +470,8 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                 // the indexer uses plain cudaMalloc: hand back what the async pool keeps reserved first when memory is short
                 // (a trim per attention layer cost 0.3 s of idle GPU at 128K; the indexer state is tens of MB)
                 { size_t fr = 0, tot = 0; ck(cudaMemGetInfo(&fr, &tot));
-                  if (fr < (size_t(1) << 30)) { cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); } }
+                  const size_t trim_below = tqllm::has_mma_m16n8() ? (size_t(1) << 30) : (size_t(256) << 20);
+                  if (fr < trim_below) { cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); } }
                 PersistentAlloc keep; carry->qsa = std::make_unique<tqllm_cuda::QsaIndexer>(cap, ratio, top_k, iheads, idim,
                                    std::min(checkpoint.rotary, idim), checkpoint.theta, float(checkpoint.epsilon)); }
             if (carry->qsa->size() > pos) carry->qsa->truncate(pos);  // speculative rollback
@@ -483,6 +551,18 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
             const __nv_bfloat16 * dv = quant_kv ? carry->dense_v->p : carry->v->p;
             Device<float> ws(tqllm_cuda::fn_dense_attention_workspace(heads, dim, n, d_pos_max));
             tqllm_cuda::fn_dense_attention_dpos(q.p, dk, dv, out.p, heads, kvheads, dim, n, d_pos, d_pos_max, nullptr, ws.p);
+        } else if (n >= 32 && tqllm_dev::attn_volta() && dim == 256 && heads % kvheads == 0 &&
+                   (!quant_kv || (carry->dense_k && carry->dense_v && pos + n <= carry->dense_cap))) {
+            const __nv_bfloat16 * dk = quant_kv ? carry->dense_k->p : carry->k->p;
+            const __nv_bfloat16 * dv = quant_kv ? carry->dense_v->p : carry->v->p;
+            Device<__nv_bfloat16> qb(q.count), ob(out.count);
+            Device<int> dseq0(1);
+            const int s0 = pos + 1;
+            ck(cudaMemcpyAsync(dseq0.p, &s0, sizeof(int), cudaMemcpyHostToDevice, nullptr));
+            tqllm_cuda::f32_to_bf16(q.p, qb.p, q.count, nullptr);
+            tqllm_cuda::volta_prefill(qb.p, dk, dv, ob.p, dseq0.p, n, heads, kvheads, 1.f / std::sqrt(float(dim)), true,
+                                      tqllm_cuda::VoltaKv::bf16, nullptr);
+            tqllm_cuda::common::bf16_to_f32(ob.p, out.p, out.count, nullptr);
         } else if (n < 32 || !tqllm_cuda::qsa_attention_dense_tc_fmt(q.p, carry->k->p, carry->v->p, out.p, n, pos + 1, heads, kvheads, dim, k_kind, v_kind, nullptr)) {
             // prefill blocks below the indexer budget take the tensor-core kernel the selected path uses above it; decode and
             // verify blocks keep the split-K kernel
@@ -499,7 +579,13 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     if (fixtures && fixtures->has("attn_pregate" + suffix))
         compare("attention_causal_output" + suffix, out.get(), fixtures->values("attn_pregate" + suffix), .02);
     if (raw_out) return;
-    if (n > 64 && !fixtures && checkpoint.takes_half_input(prefix + "attn_output.weight")) {  // prefill: the gated rows in FP16 only
+    if (n > 64 && (checkpoint.rt.block_seqs <= 1 || checkpoint.batch_fp8_active(n)) && !fixtures && checkpoint.takes_half_input(prefix + "attn_output.weight")) {  // prefill: the gated rows in FP16 only
+        uint8_t * x8 = nullptr, * mx_sx = nullptr;
+        if ((dim % 128) == 0 && ((heads * dim) % 128) == 0 && checkpoint.prepare_mxfp8_pre_x(prefix + "attn_output.weight", heads * dim, c.hidden, n, &x8, &mx_sx)) {
+            tqllm_cuda::fn_attention_gate_h(out.p, qg.p, nullptr, heads, dim, n, nullptr, x8, mx_sx);
+            checkpoint.project(prefix + "attn_output.weight", nullptr, projected.p, heads * dim, c.hidden, n, nullptr, true);
+            return;
+        }
         Device<__half> oh(out.count);
         tqllm_cuda::fn_attention_gate_h(out.p, qg.p, oh.p, heads, dim, n, nullptr);
         const float * key = reinterpret_cast<const float *>(oh.p);
@@ -576,7 +662,8 @@ inline bool attention_multi(const Checkpoint & checkpoint, const float * input_p
             const int pos = carry.len;
             if (!carry.qsa) {
                 { size_t fr = 0, tot = 0; ck(cudaMemGetInfo(&fr, &tot));
-                  if (fr < (size_t(1) << 30)) { cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); } }
+                  const size_t trim_below = tqllm::has_mma_m16n8() ? (size_t(1) << 30) : (size_t(256) << 20);
+                  if (fr < trim_below) { cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); } }
                 PersistentAlloc keep; carry.qsa = std::make_unique<tqllm_cuda::QsaIndexer>(kv_cap(carry, checkpoint.rt.kv_capacity), ratio, top_k, iheads, idim,
                                    std::min(checkpoint.rotary, idim), checkpoint.theta, float(checkpoint.epsilon)); }
             if (carry.qsa->size() > pos) carry.qsa->truncate(pos);
@@ -652,20 +739,28 @@ inline void mix_device_h(const Checkpoint & checkpoint, const std::string & pref
         if (rs_xb) tqllm_cuda::hc_mix_rs_h(rs_xb, rs, rs_gamma, lg, mixed, h, streams, n, nullptr, mixed_h, mixed_b);
         else tqllm_cuda::hc_mix_rs_h(rs_x, rs, rs_gamma, lg, mixed, h, streams, n, nullptr, mixed_h, mixed_b);
     };
-    Device<__half> logits(size_t(n) * width);  // the gate logits in FP16 (sigmoid input)
     const float * key = reinterpret_cast<const float *>(img);  // never read: project takes the shared FP16 rows
     // prefill blocks: down and inject in one GEMM over the image, then the up projection reads the split's FP16 rows
-    if (inject && n > 64) {
+    if (inject && n > 64 && (checkpoint.rt.block_seqs <= 1 || checkpoint.batch_fp8_active(n))) {
         const int lr = c.hc_low_rank, ld = Checkpoint::stacked_ld(lr, streams);
         Device<float> stacked(size_t(n) * ld);
-        if (checkpoint.project_stacked_h(prefix + "down.weight", prefix + "inject.weight", img, stacked.p, width, lr, streams, n)) {
+        if (checkpoint.project_stacked_h(prefix + "down.weight", prefix + "inject.weight", img, stacked.p, width, lr, streams, n, img == nullptr)) {
             Device<__half> lowh(size_t(n) * lr);
             tqllm_cuda::hc_low_split_h(stacked.p, ld, lr, streams, lowh.p, inject, n, nullptr);
+            if (!mixed && rs_xb && checkpoint.resident && (h % 64) == 0 && (lr % 16) == 0 && lr <= 256 &&
+                (mixed_h || mixed_b) && checkpoint.half_copy_ok(prefix + "up.weight")) {
+                std::unique_ptr<Device<__half>> wh;
+                const __half * up_w = checkpoint.half_weight(prefix + "up.weight", width, lr, n, wh);
+                tqllm_cuda::hc_up_mix_rs_h(up_w, lowh.p, rs_xb, rs, rs_gamma, h, streams, lr, n, mixed_h, mixed_b, nullptr);
+                return;
+            }
+            Device<__half> logits(size_t(n) * width);  // the gate logits in FP16 (sigmoid input)
             checkpoint.project_hh(prefix + "up.weight", lowh.p, logits.p, lr, width, n);
             mix(logits.p);
             return;
         }
     }
+    Device<__half> logits(size_t(n) * width);  // the gate logits in FP16 (sigmoid input)
     Device<float> low(size_t(n) * c.hc_low_rank);
     { const Checkpoint::SharedInput shared(checkpoint, key, size_t(n) * width, img);
       require(shared.set, "HC mixer (fp16 image): projections are not resident GPU projections");

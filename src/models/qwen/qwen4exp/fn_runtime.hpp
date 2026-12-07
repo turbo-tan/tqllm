@@ -130,6 +130,9 @@ inline void cpu_q8k_round(std::vector<float> & values) {
 struct ScratchArena { char * base = nullptr; size_t size = 0, used = 0, high = 0; };
 inline const bool kPrefillLog = tqllm::debug_cstr("fn_prefill_log") != nullptr;  // prefill profile (syncs)
 inline ScratchArena * g_arena = nullptr; inline int g_persistent = 0;
+// device buffers taken with cudaMalloc inside a graph capture (the arena was full): freed after the capture, so an exec that
+// keeps them must not be cached (decode_rules.hpp capture_cacheable)
+inline size_t g_capture_mallocs = 0;
 struct PersistentAlloc { PersistentAlloc() { ++g_persistent; } ~PersistentAlloc() { --g_persistent; } };
 // A second stream for decode work that reads only inputs already made on the calling thread's stream (shared expert, GDN
 // gate / alpha / beta projections): fork() makes it wait for everything queued so far, join() makes the calling stream
@@ -160,11 +163,13 @@ struct DenseHalfCache {
 // layer-major prefill tuning (tqserve parameters --prefill-*, --dense-cache-mb; set before the engine starts)
 struct FnTune { int chunk = 16384, sub = 2048, stage = 192, dense_min = 256, borrow_count = 0; long reserve_mb = 1000, arena_mb = 3800, dense_cache_mb = 600;
                 tqllm::BorrowMode borrow = tqllm::BorrowMode::Auto;
-                bool dense_cache_set = false, chunk_set = false, stage_set = false; };  // set: given on the command line
+                bool dense_cache_set = false, chunk_set = false, stage_set = false, sub_set = false, reserve_set = false; };  // set: given on the command line
 // one engine's run-time choices: tqserve options (tune, exact) and what the load decided (the rest); Checkpoint::run
 struct FnConfig {
     FnTune tune;
     bool exact = false;  // --exact on: no CPU miss pool (CPU-served experts make greedy text vary run to run)
+    bool tree = true;    // --no-tree: chain verify instead of tree verify with DFlash2
+    bool gdn_state_f16 = false;  // --gdn-state f16: opt-in FP16 GDN recurrent state storage
     // slots=auto on a card with < 16 GB free after the dense weights (12 / 16 GB cards): CPU expert pool, small MTP bank and
     // banks sized up to a 512 MB keep (fn_engine_load); TQFN_* variables still override each part
     bool small_card = false;
@@ -225,6 +230,17 @@ struct FnRuntime {
     int bank_epoch = 0;        // bumped when expert bank slots/pointers change (regrow, shrink, borrow)
     uint64_t kv_epoch = 0;     // bumped at every request start: device copies of K/V rows (the gather's row cache) start empty
     std::unique_ptr<tqllm_cuda::QsaBatchScratch> qsa_batch;  // QSA selection scratch, sized by qsa_block
+    float * accept_gathered = nullptr;
+    size_t accept_gathered_cap = 0;
+    float * accept_replay = nullptr;
+    size_t accept_replay_cap = 0;
+    FnRuntime() = default;
+    FnRuntime(const FnRuntime &) = delete;
+    FnRuntime & operator=(const FnRuntime &) = delete;
+    ~FnRuntime() {
+        if (accept_gathered) cudaFree(accept_gathered);
+        if (accept_replay) cudaFree(accept_replay);
+    }
     // release_prefill trims the memory pool only when free device memory is below this (the refill and the MTP bank need
     // it); the trim costs 60-100 ms of idle GPU, so a request whose refill fits without it skips it
     size_t trim_below = SIZE_MAX;
@@ -264,7 +280,7 @@ template<class T> struct Device {
             const cudaError_t e = cudaMalloc(reinterpret_cast<void **>(&p), bytes);
             ck(cudaThreadExchangeStreamCaptureMode(&mode));
             if (e != cudaSuccess) { cudaGetLastError(); throw std::runtime_error(std::string(cudaGetErrorString(e)) + ": device buffer of " + std::to_string(bytes >> 20) + " MiB in a graph capture"); }
-            plain = true; return;
+            ++g_capture_mallocs; plain = true; return;
         }
         if (bytes >= (size_t(1) << 20)) {  // TQLLM_DEBUG=seqmem: every pool allocation of 1 MiB or more (who holds a sequence's memory)
             static const bool log = tqllm::debug_on("seqmem");

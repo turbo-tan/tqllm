@@ -3,13 +3,13 @@
 namespace tqllm_cuda {
 void quant_i8_set_tiled(int v) { cudaMemcpyToSymbol(c_tiled_experts, &v, sizeof v); }
 
-// fmt: 0 u4h, 1 k4, 2 k3, 4 iq3, 5 iq3x, 6 k5, 7 k6, 8-12 UD types (u4h_matvec_k's FMT); gemm only: 13 iq4n, 14 iq4l, 15 i8h
+// fmt: 0 u4h, 1 k4, 2 k3, 4 iq3, 5 iq3x, 6 k5, 7 k6, 8-12 UD types (u4h_matvec_k's FMT); gemm only: 13 iq4n, 14 iq4l, 15 i8h, 18 q8e
 void k_expert_gemm_i8(int fmt, const uint8_t * w, const void * aux, const int8_t * xq, const float * xs, const int16_t * xsum,
                       __nv_bfloat16 * y, int rows, int cols, const int * counts, const int * groups,
                       int capacity, int experts, int topk, bool per_expert_input, cudaStream_t stream, int mode) {
     tqllm::require_mma("k_expert_gemm_i8");
     if (!w || !aux || !xq || !xs || !xsum || !y || !counts || !groups || rows <= 0 || cols <= 0 ||
-        cols % (fmt == 14 || fmt == 16 ? 128 : 256) || capacity <= 0 || capacity > 65535 * 64 ||
+        cols % (fmt == 14 || fmt == 15 || fmt == 16 || fmt == 18 ? 128 : 256) || capacity <= 0 || capacity > 65535 * 64 ||
         experts <= 0 || experts > 65535 || topk <= 0)
         throw std::invalid_argument("k_expert_gemm_i8: invalid shape");
     const dim3 grid(unsigned((rows + 63) / 64), unsigned((capacity + 63) / 64), unsigned(experts));
@@ -28,6 +28,8 @@ void k_expert_gemm_i8(int fmt, const uint8_t * w, const void * aux, const int8_t
         case 10: TQ_I8G(10); break;
         case 13: TQ_I8G(13); break;
         case 14: TQ_I8G(14); break;
+        case 15: TQ_I8G(15); break;
+        case 18: TQ_I8G(18); break;
         default: throw std::invalid_argument("k_expert_gemm_i8: unsupported format");
     }
 #undef TQ_I8G
@@ -62,9 +64,29 @@ bool u4h_family_gemm_i8_f32(int fmt, const uint8_t * w, const void * aux, const 
         case 10: TQ_I8D(10); break;
         case 13: TQ_I8D(13); break;
         case 14: TQ_I8D(14); break;
+        case 15: TQ_I8D(15); break;
+        case 18: TQ_I8D(18); break;
         default: return false;
     }
 #undef TQ_I8D
     return true;
+}
+
+static __global__ void q8e_dequant_h_k(const int8_t * w8, const __half * sc, __half * out, int64_t ngroups) {
+    const int64_t g = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g >= ngroups) return;
+    const int4 raw = reinterpret_cast<const int4 *>(w8)[g];
+    const int8_t * q = reinterpret_cast<const int8_t *>(&raw);
+    const __half s = sc[g >> 1];
+    __align__(16) __half v[16];
+#pragma unroll
+    for (int e = 0; e < 16; ++e) v[e] = __hmul(__int2half_rn(q[e]), s);
+    reinterpret_cast<uint4 *>(out)[g * 2] = reinterpret_cast<const uint4 *>(v)[0];
+    reinterpret_cast<uint4 *>(out)[g * 2 + 1] = reinterpret_cast<const uint4 *>(v)[1];
+}
+
+void q8e_dequant_h(const int8_t * w8, const __half * sc, __half * out, int rows, int k, cudaStream_t s) {
+    const int64_t ng = int64_t(rows) * k / 16;
+    q8e_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w8, sc, out, ng);
 }
 } // namespace tqllm_cuda

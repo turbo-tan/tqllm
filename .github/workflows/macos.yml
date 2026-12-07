@@ -93,7 +93,7 @@ jobs:
           dnf install -y -q cuda-toolkit-13-0 && dnf clean all
       - name: Build the tqllm wheel
         env:
-          CMAKE_ARGS: -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_archs }}
+          CMAKE_ARGS: -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_archs }} -DCMAKE_CUDA_FLAGS=--compress-mode=size
         run: |
           export PATH=/usr/local/cuda-13.0/bin:$PATH CUDACXX=/usr/local/cuda-13.0/bin/nvcc
           C=$(git rev-parse --short=7 HEAD 2>/dev/null) || C=${GITHUB_SHA::7}

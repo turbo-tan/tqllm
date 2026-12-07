@@ -11,9 +11,9 @@
 #include <random>
 #include <vector>
 int main() {
-    const int heads = 24, kvh = 2, dim = 256, cells = 32768;
     bool ok = true;
-    for (int width : {2048, 2560}) for (int tokens : {1, 3}) {
+    for (int heads : {24, 16}) for (int width : {2048, 2560}) for (int tokens : {1, 3, 8}) {
+        const int kvh = 2, dim = 256, cells = 32768;
         std::mt19937 rng(width + tokens);
         std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<__nv_bfloat16> k(size_t(cells) * kvh * dim), v(k.size());

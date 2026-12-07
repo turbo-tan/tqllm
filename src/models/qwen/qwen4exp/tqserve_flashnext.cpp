@@ -17,15 +17,16 @@ struct TpChannel final : tqllm::ByteChannel {  // the lockstep calls go over the
 };
 std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, const std::string & tokenizer, uint32_t context, int slots,
                                               const tqllm::EngineOptions & o) {
-    FnConfig cfg; cfg.exact = o.exact; cfg.prompt_cache = o.prompt_cache; cfg.prompt_cache_set = o.prompt_cache_set; cfg.prompt_park = o.prompt_park; cfg.turn_fast = o.turn_fast;
+    FnConfig cfg; cfg.exact = o.exact; cfg.tree = o.tree; cfg.gdn_state_f16 = o.gdn_state_f16;
+    cfg.prompt_cache = o.prompt_cache; cfg.prompt_cache_set = o.prompt_cache_set; cfg.prompt_park = o.prompt_park; cfg.turn_fast = o.turn_fast;
     cfg.ablate = o.ablate; cfg.draft_model = o.draft_model; cfg.draft_vocab = o.draft_vocab; cfg.qsa_from = o.qsa_from; cfg.kv = o.kv;
     if (!tokenizer.empty() && (o.prompt_cache || !o.prompt_cache_set)) {  // turn chunks (decode_rules.hpp): the message-start token
         tqllm::Tokenizer tok; tok.load(tokenizer); cfg.im_start = tok.special_id("<|im_start|>");
     }
     if (o.prefill_chunk > 0) { cfg.tune.chunk = o.prefill_chunk; cfg.tune.chunk_set = true; }
-    if (o.prefill_sub > 0) cfg.tune.sub = o.prefill_sub;
+    if (o.prefill_sub > 0) { cfg.tune.sub = o.prefill_sub; cfg.tune.sub_set = true; }
     if (o.prefill_stage > 0) { cfg.tune.stage = o.prefill_stage; cfg.tune.stage_set = true; }
-    if (o.prefill_reserve_mb >= 0) cfg.tune.reserve_mb = o.prefill_reserve_mb;
+    if (o.prefill_reserve_mb >= 0) { cfg.tune.reserve_mb = o.prefill_reserve_mb; cfg.tune.reserve_set = true; }
     if (o.prefill_arena_mb >= 0) cfg.tune.arena_mb = o.prefill_arena_mb;
     if (o.dense_cache_mb >= 0) { cfg.tune.dense_cache_mb = o.dense_cache_mb; cfg.tune.dense_cache_set = true; }
     if (o.prefill_borrow == "all") cfg.tune.borrow = tqllm::BorrowMode::All;

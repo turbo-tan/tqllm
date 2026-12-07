@@ -14,10 +14,9 @@ with an OpenAI-compatible HTTP server.
 
 [Quick start](docs/guides/quickstart.md) | [Documentation](docs/README.md) | [Benchmarks](docs/BENCHMARKS.md) | [Credits](docs/CREDITS.md)
 
-**New in [2.1.2](https://github.com/turbo-tan/tqllm/releases/tag/v2.1.2)** ([all changes](CHANGELOG.md)):
+**New in [2.2.0](https://github.com/turbo-tan/tqllm/releases/tag/v2.2.0)** ([all changes](CHANGELOG.md)):
 
-![tqLLM 2.1.2](https://tqllm.com/assets/tqllm-2.1.2.png)
-
+- **2.2.0:** bug fixes for `--exact on` and long-context retrieval (QSA sort race: the hidden-codename test at 38K-214K goes from 6 of 8 in 2.0.0 to 8 of 8), V100 (sm_70) kernels, Unsloth UD-Q8_K_XL with MTP, llama.cpp / Unsloth Qwen4 GGUFs on Mac, faster Mac prefill (+9 % at 8K), RTX 3090 105K prompts 26.2 -> 19.7 s TTFT, and image requests that no longer run out of VRAM on 24 GB cards (#159 / #165 / #173).
 - **2.1.2:** the first 2.1 release (2.1.0 / 2.1.1 were not published): decode fixes on top of 2.1.0, RTX 5060 Ti decode +5 % over 2.0.0, MTP and DFlash2 stable across requests.
 - **2.1.0:** Qwen4-35B-A3B DFlash2 on Mac (M5 Pro: 4K prompts decode 108 tok/s, 2.0.0 84) and tree verification on CUDA; Unsloth UD files fixed on V100 (they gave
   wrong text in 2.0.0), UD-Q8_K_XL with MTP; faster on 16 GB RTX 5060 Ti (#143); a coherence gate on every supported

@@ -148,11 +148,19 @@ void k6_rescore_argmax(const uint8_t * w6, const uint8_t * kr, bool tiled, const
 void k6_mma_hc_up_mix_rs(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * lowh,
                          const float * rs_x, const float * rs, const float * gamma,
                          float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t s) {
-    if (!w6 || !kr || !lowh || !rs_x || !rs || !gamma || !mixed || h <= 0 || h % 16 || ncols < 1 || ncols > 8)
+    if (!w6 || !kr || !lowh || !rs_x || !rs || !gamma || !mixed || h <= 0 || h % 16 || ncols < 1)
         throw std::invalid_argument("k6_mma_hc_up_mix_rs: invalid shape");
     const unsigned grid = unsigned((h + 15) / 16);
     const auto * kh = reinterpret_cast<const __half2 *>(kr);
-    if (tiled) k6_mma_hc_up_mix_rs_k<true><<<grid, 128, 0, s>>>(w6, kh, lowh, rs_x, rs, gamma, mixed, mixed_h, h, ncols);
-    else k6_mma_hc_up_mix_rs_k<false><<<grid, 128, 0, s>>>(w6, kh, lowh, rs_x, rs, gamma, mixed, mixed_h, h, ncols);
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = std::min(8, ncols - c0);
+        const __half * lc = lowh + int64_t(c0) * 256;
+        const float * rxc = rs_x + int64_t(c0) * 4 * h;
+        const float * rsc = rs + int64_t(c0) * 4;
+        float * mc = mixed + int64_t(c0) * h;
+        __half * mhc = mixed_h ? mixed_h + int64_t(c0) * h : nullptr;
+        if (tiled) k6_mma_hc_up_mix_rs_k<true><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
+        else k6_mma_hc_up_mix_rs_k<false><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
+    }
 }
 } // namespace tqllm_cuda

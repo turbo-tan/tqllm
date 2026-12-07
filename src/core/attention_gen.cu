@@ -35,6 +35,29 @@ void attention_gen128(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const _
     attn_gen_merge_k<128><<<dim3(h, nq), 128, 0, s>>>(part, y, nsplit, h);
 }
 
+void attention_gen128_multi(const __nv_bfloat16 * q, const __nv_bfloat16 * const * kc_ptrs,
+                            const __nv_bfloat16 * const * vc_ptrs, __nv_bfloat16 * y, float * part,
+                            int q_seq_stride, int part_seq_stride, const int * dpos, int nq, int max_seq,
+                            int h, int kh, float scale, bool causal, int window, int S,
+                            cudaStream_t s, int ring) {
+    if (S <= 0) return;
+    if (h % kh || h / kh > GEN_MAXG) throw std::invalid_argument("attention_gen128_multi: <= 8 query heads per KV head");
+    constexpr int CH = gen_chunk<128>();
+    if (ring && (window <= 0 || ring % CH || ring < window + nq + CH))
+        throw std::invalid_argument("attention_gen128_multi: ring needs a window, ring % 64 == 0, ring >= window + nq + 64");
+    const int nsplit = ring ? (window + nq + CH - 1) / CH + 1 : (max_seq + CH - 1) / CH;
+    const int g = h / kh, q_per = 32 / g;
+    if (!causal && q_per > 1) {
+        const int nz = (nq + q_per - 1) / q_per;
+        attn_gen_mq_multi_k<128><<<dim3(kh, nsplit, nz * S), 128, 0, s>>>(
+            q, kc_ptrs, vc_ptrs, part, q_seq_stride, part_seq_stride, dpos, nq, h, kh, scale, nsplit, 0, window, ring, nz);
+    } else {
+        attn_gen_split_multi_k<128><<<dim3(kh, nsplit, nq * S), 128, 0, s>>>(
+            q, kc_ptrs, vc_ptrs, part, q_seq_stride, part_seq_stride, dpos, nq, h, kh, scale, nsplit, causal ? 1 : 0, window, ring);
+    }
+    attn_gen_merge_multi_k<128><<<dim3(h, nq, S), 128, 0, s>>>(part, y, q_seq_stride, part_seq_stride, nsplit, h);
+}
+
 void attention_gen256(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y,
                       float * part, const int * dpos, int nq, int max_seq, int h, int kh, float scale, bool causal,
                       cudaStream_t s) {

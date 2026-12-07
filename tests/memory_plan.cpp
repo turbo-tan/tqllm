@@ -199,6 +199,26 @@ int main() {
         check(big.chunk == 25600, "25.3K with 1.9 GB more room: one chunk of 25600 (got " + std::to_string(big.chunk) + ")");
     }
 
+    // Section 4: unified request_shrink_bytes uses context_keep().reserve and probe fixed state stripped of probe K/V
+    {
+        const size_t probe_total = 286 * kMiB, probe_kv = 26 * kMiB;
+        const size_t fixed = extra_sequence_fixed_bytes(probe_total, probe_kv);
+        check(fixed == 260 * kMiB, "probe K/V stripped from seq_fixed so request K/V is not double-counted");
+        check(extra_sequence_fixed_bytes(10 * kMiB, 20 * kMiB) == 0, "seq_fixed saturates at 0 if probe_kv exceeds total");
+
+        MemRun np4_64k; np4_64k.context = 65536; np4_64k.sequences = 4;
+        MemRun np4_128k; np4_128k.context = 131072; np4_128k.sequences = 4;
+        const size_t req_kv = sequence_kv_bytes(fn, 4096);
+        // Existing model in slot: omits seq_fixed, keeps 256 MiB reserve <= 64K and 2048 MiB > 64K
+        check(request_shrink_bytes(fn, np4_64k, 4096, req_kv + 256 * kMiB, fixed, true) == 0,
+              "unified shrink: live model <=64K fits with 256 MiB reserve");
+        check(request_shrink_bytes(fn, np4_128k, 4096, req_kv + 256 * kMiB, fixed, true) == (2048 - 256) * kMiB,
+              "unified shrink: >64K uses context_keep().reserve (2048 MiB) instead of hardcoded 256 MiB");
+        // Fresh slot (has_model=false): adds fixed non-KV probe measurement once beside request K/V
+        check(request_shrink_bytes(fn, np4_64k, 4096, req_kv + 256 * kMiB, fixed, false) == fixed,
+              "unified shrink: new slot counts stripped seq_fixed once");
+    }
+
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

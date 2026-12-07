@@ -233,6 +233,14 @@ flags:
     kind: user
     default: "1"
     doc: "0 / 1: 1 (default) = DFlash2 multi-branch tree verification; 0 = linear chain verification"
+  - name: TQFN_DFL_TREE_BUDGET
+    kind: debug
+    default: "7"
+    doc: "Draft node budget (1..15) for DFlash2 tree verification (total verify tokens = budget + 1)"
+  - name: TQFN_COPY_MIN
+    kind: debug
+    default: "6"
+    doc: "Minimum copy-draft suffix match length (0 = off) to override DFlash2 tree with a linear copy chain"
   - name: TQFN_DRAFT_VOCAB
     kind: user
     default: "-"
@@ -261,6 +269,10 @@ flags:
     kind: user
     default: "0"
     doc: "1 / 2: int8 activations for the layer-major expert GEMMs (per-32 / per-token scales)"
+  - name: TQFN_PREFILL_MXFP8
+    kind: debug
+    default: "1"
+    doc: "1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens"
   - name: TQFN_TAIL_SKIP
     kind: retired
     default: "-"

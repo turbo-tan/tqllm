@@ -24,7 +24,9 @@
 #include <cstdlib>
 #include <ctime>
 #include <functional>
+#include <map>
 #include <memory>
+#include <set>
 #include <mutex>
 #include <random>
 #include <string_view>
@@ -169,6 +171,45 @@ inline bool apply_mode(const std::string & mode, std::vector<float> & scales, st
     return false;
 }
 
+// Per tool, the parameters whose JSON schema says string ("string", ["string", "null"], or an enum of strings only): their
+// values stay text. Without the schema a value that parses as JSON became JSON, so a string ".44" or "1.10" arrived as a number.
+// Thinking for one request: enable_thinking when the request names it; otherwise a named reasoning level other than
+// off / none / medium (the default) turns thinking on (Hermes sends reasoning_effort "high" without enable_thinking, and
+// Qwen4's template refused it with thinking off); else the server default.
+inline bool effort_thinks(bool current, bool thinking_named, bool effort_named, const std::string & effort) {
+    if (thinking_named || !effort_named) return current;
+    if (effort == "off" || effort == "none") return false;
+    return effort == "medium" ? current : true;
+}
+inline std::map<std::string, std::set<std::string>> tool_string_params(const tqllm::Json & tools) {
+    std::map<std::string, std::set<std::string>> out;
+    if (tools.kind != tqllm::Json::Array) return out;
+    for (const auto & t : tools.arr) {
+        const auto * fn = t.kind == tqllm::Json::Object ? t.get("function") : nullptr;
+        const auto * name = fn && fn->kind == tqllm::Json::Object ? fn->get("name") : nullptr;
+        const auto * params = fn && fn->kind == tqllm::Json::Object ? fn->get("parameters") : nullptr;
+        const auto * props = params && params->kind == tqllm::Json::Object ? params->get("properties") : nullptr;
+        if (!name || name->kind != tqllm::Json::String || !props || props->kind != tqllm::Json::Object) continue;
+        for (const auto & [key, sch] : props->obj) {
+            if (sch.kind != tqllm::Json::Object) continue;
+            bool is_string = false;
+            if (const auto * ty = sch.get("type")) {
+                if (ty->kind == tqllm::Json::String) is_string = ty->str == "string";
+                else if (ty->kind == tqllm::Json::Array) {
+                    bool any = false, other = false;
+                    for (const auto & x : ty->arr)
+                        if (x.kind == tqllm::Json::String && x.str == "string") any = true;
+                        else if (!(x.kind == tqllm::Json::String && x.str == "null")) other = true;
+                    is_string = any && !other;
+                }
+            } else if (const auto * en = sch.get("enum"); en && en->kind == tqllm::Json::Array && !en->arr.empty()) {
+                is_string = std::all_of(en->arr.begin(), en->arr.end(), [](const tqllm::Json & x) { return x.kind == tqllm::Json::String; });
+            }
+            if (is_string) out[name->str].insert(key);
+        }
+    }
+    return out;
+}
 struct ChatRequest {
     std::shared_ptr<Monitor::Request> observation;  // server-owned counters; never parsed from client JSON
     std::string prompt_text;
@@ -178,6 +219,7 @@ struct ChatRequest {
     uint32_t asked_max_tokens = 0;  // the request's own max_tokens when the server cap (--max-tokens) lowered it (#164)
     bool chat = true;
     bool tools = false;  // tool schemas were rendered: parse <tool_call> blocks in the output
+    std::map<std::string, std::set<std::string>> string_params;  // per tool: parameters the schema types as strings
     bool thinking = false;  // prompt opens a <think> block: split the output into reasoning_content / content
     bool answer_open = false;  // the prompt opened the answer message (think_off_ends_at_close): think_close ends the reply
     // reasoning budget, llama.cpp semantics: -1 unlimited, 0 end thinking immediately, N > 0 at most N thinking tokens, then the
@@ -429,13 +471,17 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 }
             }
             std::string effort = default_effort;
-            if (const auto * e = root.get("reasoning_effort"); e && e->kind == tqllm::Json::String) effort = e->str;
+            bool thinking_named = false, effort_named = false;
+            if (const auto * e = root.get("reasoning_effort"); e && e->kind == tqllm::Json::String) { effort = e->str; effort_named = true; }
             if (const auto * kw = root.get("chat_template_kwargs"); kw && kw->kind == tqllm::Json::Object) {
-                if (const auto * et = kw->get("enable_thinking"); et && et->kind == tqllm::Json::Bool) req.thinking = et->num != 0;
-                if (const auto * e = kw->get("reasoning_effort"); e && e->kind == tqllm::Json::String) effort = e->str;
+                if (const auto * et = kw->get("enable_thinking"); et && et->kind == tqllm::Json::Bool) { req.thinking = et->num != 0; thinking_named = true; }
+                if (const auto * e = kw->get("reasoning_effort"); e && e->kind == tqllm::Json::String) { effort = e->str; effort_named = true; }
             }
+            // a request that names a thinking level (low / high / xhigh ...) and does not say enable_thinking asks to think
+            req.thinking = effort_thinks(req.thinking, thinking_named, effort_named, effort);
             if (!serve_options().keep_high) {  // the native Qwen levels; keep_high: the template's own levels, verbatim
                 if (effort == "minimal") effort = "low";
+                if (effort == "none") effort = "off";
                 if (effort == "high" || effort == "max") effort = "xhigh";
             }
             std::string effort_text;
@@ -476,7 +522,11 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                                                   default_kwargs->get("reasoning_effort");
                 // thinking off and no effort in the request: none (Qwen4's template refuses enable_thinking=false with
                 // any effort but "off"; Qwen3.8 reads the effort only when thinking)
-                if (request_effort || (!server_kwargs_effort && req.thinking)) {
+                // a request's "medium" is the default level (no effort text above): leave it to the template's default,
+                // since Qwen4's template accepts only xhigh / high / low / off (Hermes sends medium); a server
+                // --reasoning-effort medium is the operator's choice and still reaches the template
+                // thinking off: no effort to the template (Qwen4's refuses enable_thinking=false with any effort but off)
+                if ((request_effort || (!server_kwargs_effort && req.thinking)) && !(effort_named && effort == "medium") && (req.thinking || effort == "off")) {
                     tqllm::Json ev;
                     ev.kind = tqllm::Json::String;
                     ev.str = effort;
@@ -511,6 +561,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     }
                 }
                 req.tools = tools && tools->kind == tqllm::Json::Array && !tools->arr.empty();
+                if (req.tools) req.string_params = tool_string_params(*tools);
                 req.prompt_text = (*renderer)(msgs, req.tools ? tools : nullptr, kw);
                 if (!req.thinking && !(req.tools && serve_options().think_off_without_tools)) {
                     req.prompt_text += serve_options().think_off.empty() ? close_open_thinking(req.prompt_text) : serve_options().think_off;
@@ -727,7 +778,7 @@ struct DecodeResult {
     std::string error;
 };
 
-inline void extract_tool_calls(DecodeResult & r);
+inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std::set<std::string>> * string_params = nullptr);
 
 // "logprobs":{...}, of the first generated token: chat {"content": [{token, logprob, bytes, top_logprobs}]}, completions
 // {"tokens", "token_logprobs", "top_logprobs", "text_offset"}; both with "tqllm_token_logprobs": [{id, token, logprob}] for
@@ -1144,7 +1195,7 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
         }
         split_reasoning(tokenizer, req, output, result);
         if (req.tools) {  // the prose before a tool call is trimmed; trim without one too, so a stream can match before it knows
-            extract_tool_calls(result);
+            extract_tool_calls(result, &req.string_params);
             result.text = trim(result.text);
         }
     }
@@ -1238,7 +1289,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     }
     if (req.return_token_ids) result.token_ids = output;
     split_reasoning(tokenizer, req, output, result);
-    if (req.tools) extract_tool_calls(result);
+    if (req.tools) extract_tool_calls(result, &req.string_params);
     return result;
 }
 
@@ -1292,7 +1343,7 @@ inline void extract_inkling_tool_calls(DecodeResult & r) {
     }
 }
 
-inline void extract_tool_calls(DecodeResult & r) {
+inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std::set<std::string>> * string_params) {
     if (serve_options().keep_high) { extract_inkling_tool_calls(r); return; }
     // <tool_call> / </tool_call> are special tokens the detokenizer drops, so blocks are found by <function=...>.
     const auto first_fn = r.text.find("<function=");
@@ -1325,7 +1376,10 @@ inline void extract_tool_calls(DecodeResult & r) {
             jstr(args, key);
             args += ": ";
             bool as_json = false;
-            try {
+            bool text_param = false;  // the schema types it as a string: keep the text ("0.44" is not ".44")
+            if (string_params)
+                if (const auto it = string_params->find(call.name); it != string_params->end()) text_param = it->second.count(key) > 0;
+            if (!text_param) try {
                 const auto j = tqllm::parse_json(value);
                 as_json = j.kind != tqllm::Json::String;
                 if (as_json) args += dump(j);

@@ -24,6 +24,16 @@ bool kq_k6_swiglu(const uint8_t * wa, const void * axa, const uint8_t * wb, cons
                   float * out, __half * out_h, int rows, int k, int ncols, cudaStream_t s);
 bool kq_k6_pair(const uint8_t * wa, const void * axa, const uint8_t * wb, const void * axb, const __half * x,
                 float * ya, float * yb, int rows_a, int rows_b, int k, int ncols, cudaStream_t s);
+bool kq_k6_hc_up_mix_rs(const uint8_t * w6, const void * kr, const __half * lowh,
+                         const float * rs_x, const float * rs, const float * gamma,
+                         float * mixed, __half * mixed_h, int h, int ncols, cudaStream_t s);
+bool kq_pair_f32(int fmt, const uint8_t * wa, const void * axa, int rows_a, float * ya,
+                 const uint8_t * wb, const void * axb, int rows_b, float * yb,
+                 const __half * x, int k, int ncols, cudaStream_t s);
+bool kq_i8h_split(const int8_t * w8, const __half * sc, const __half * xh, __half * lowh, float * inject,
+                  int lr, int streams, int k, int ncols, cudaStream_t s);
+bool kq_i8h_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu, const __half * su, const __half * xh,
+                   float * out, __half * out_h, int rows, int k, int ncols, cudaStream_t s);
 // TQ4 (bits 4) / TQ3 (bits 3) in their device layouts (tq4.cpp / tq3.cpp); x in the Tq4Rot128 basis
 void tq_gemv(int bits, const uint8_t * w, const __half * sc, const __half * x, float * y, int rows, int k, int ncols,
              cudaStream_t s, int ldy = 0);

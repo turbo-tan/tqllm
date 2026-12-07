@@ -71,6 +71,9 @@ keys:
   - name: drip
     value: ""
     doc: "expert caches: each background refill drip (experts, MB, still queued) on stderr"
+  - name: dump_attn
+    value: "FILE"
+    doc: "Flash-Next: keep fp32 attention input rows instead of skipping them"
   - name: dump_feats
     value: "DIR"
     doc: "DSpark drafter training data: the target layers' rows per request"

@@ -25,7 +25,7 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
         return volta::ex_matvec(fmt, w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, ids, n * topk, topk, per_expert_input, false, stream);
     tqllm::require_mma("k_expert_matvec");
     if (!w || !aux || !x || !y || !ids || rows <= 0 || cols <= 0 ||
-        cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
+        cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
         throw std::invalid_argument("k_expert_matvec: invalid shape");
     const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk));
     const auto * scales = static_cast<const __half2 *>(aux);
@@ -53,6 +53,8 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
     case 14: TQ_KEXP(14); break;
     case 15: TQ_KEXP(15); break;
     case 16: TQ_KEXP(16); break;
+    case 17: TQ_KEXP(17); break;
+    case 18: TQ_KEXP(18); break;
     default: throw std::invalid_argument("k_expert_matvec: unsupported format");
     }
 #undef TQ_KEXP
@@ -98,7 +100,7 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
     if (!tqllm::has_mma_m16n8() && volta::ex_supported(fmt))
         return volta::ex_matvec(fmt, w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, dmap, groups, 1, false, true, stream);
     tqllm::require_mma("k_expert_matvec_dedup");
-    if (!w || !aux || !x || !y || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
+    if (!w || !aux || !x || !y || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
         throw std::invalid_argument("k_expert_matvec_dedup: invalid shape");
     // Two 16-row tiles per block (MT 2: per row the same k split and MMA order, bit-identical; GB10 down IQ4_NL 100
     // groups 371 -> 330 us, the paired gate / up launch below stays at MT 1: IQ3_XXS 572 -> 611 us with MT 2)
@@ -127,6 +129,7 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
         case 14: TQ_DEDUP(14); break;
         case 15: TQ_DEDUP(15); break;
         case 16: TQ_DEDUP(16); break;
+        case 18: TQ_DEDUP(18); break;
         default: throw std::invalid_argument("k_expert_matvec_dedup: unsupported format");
     }
 #undef TQ_DEDUP
@@ -140,6 +143,7 @@ void set_tiled_experts(bool on) {
     cudaMemcpyToSymbol(c_tiled_experts, &v, sizeof v);
     quant_i8_set_tiled(v);
 }
+bool is_tiled_experts() { return g_tiled_experts; }
 int tiled_block_bytes(int fmt) { return tiled_bpb(fmt); }
 void tile_expert_rows(const char * src, char * dst, int rows, int k, int bpb) {
     const int nb = k / 32;
@@ -167,7 +171,7 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
         return volta::ex_matvec(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, ids, n * topk, topk, false, false, stream);
     tqllm::require_mma("k_expert_matvec2");
     if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !ids || rows <= 0 || cols <= 0 ||
-        cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
+        cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
         throw std::invalid_argument("k_expert_matvec2: invalid shape");
     const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk), 2u);
     const auto * sa = static_cast<const __half2 *>(auxa); const auto * sb = static_cast<const __half2 *>(auxb);
@@ -189,6 +193,8 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
         case 14: TQ_PAIR(14); break;
         case 15: TQ_PAIR(15); break;
         case 16: TQ_PAIR(16); break;
+        case 17: TQ_PAIR(17); break;
+        case 18: TQ_PAIR(18); break;
         default: throw std::invalid_argument("k_expert_matvec2: unsupported format");
     }
 #undef TQ_PAIR
@@ -219,6 +225,7 @@ static void dedup2_launch(int fmt, const uint8_t * wa, const void * auxa, const 
         case 14: TQ_DEDUP2(14); break;
         case 15: TQ_DEDUP2(15); break;
         case 16: TQ_DEDUP2(16); break;
+        case 18: TQ_DEDUP2(18); break;
         default: throw std::invalid_argument("k_expert_matvec_dedup2: unsupported format");
     }
 #undef TQ_DEDUP2
@@ -236,19 +243,36 @@ void k_expert_matvec_dedup2(int fmt, const uint8_t * wa, const void * auxa, cons
     if (!tqllm::has_mma_m16n8() && volta::ex_supported(fmt))
         return volta::ex_matvec(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, 1, false, true, stream);
     tqllm::require_mma("k_expert_matvec_dedup2");
-    if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
+    if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
         throw std::invalid_argument("k_expert_matvec_dedup2: invalid shape");
     dedup2_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, groups >= dedup_pf_min(fmt), stream);
 }
 
+bool k_has_expert_matvec2_swiglu(int fmt) {
+    return !tqllm::has_mma_m16n8() && volta::ex_swiglu_supported(fmt, fmt);
+}
+
+void k_expert_matvec2_swiglu(int fmt, const uint8_t * wg, const void * auxg, const uint8_t * wu, const void * auxu, const __half * x,
+                             __half * ax, int rows, int cols, const int * ids, int n, int topk, cudaStream_t stream) {
+    if (!k_has_expert_matvec2_swiglu(fmt)) throw std::invalid_argument("k_expert_matvec2_swiglu: unsupported format or arch");
+    volta::ex_matvec_swiglu(fmt, fmt, wg, auxg, wu, auxu, x, ax, rows, cols, ids, n * topk, topk, false, stream);
+}
+
 void k_expert_matvec_dedup2_swiglu(int fmt, const uint8_t * wg, const void * auxg, const uint8_t * wu, const void * auxu, const __half * x,
                                    __half * ax, int rows, int cols, const int * dmap, int groups, cudaStream_t stream) {
+    if (!tqllm::has_mma_m16n8() && volta::ex_swiglu_supported(fmt, fmt))
+        return volta::ex_matvec_swiglu(fmt, fmt, wg, auxg, wu, auxu, x, ax, rows, cols, dmap, groups, 1, true, stream);
     tqllm::require_mma("k_expert_matvec_dedup2_swiglu");
-    if (fmt != 13 || !wg || !auxg || !wu || !auxu || !x || !ax || !dmap || rows <= 0 || cols <= 0 || cols % 256 || groups <= 0 || groups > 65535)
+    if ((fmt != 13 && fmt != 16) || !wg || !auxg || !wu || !auxu || !x || !ax || !dmap || rows <= 0 || cols <= 0 ||
+        cols % (fmt == 16 ? 128 : 256) || groups <= 0 || groups > 65535)
         throw std::invalid_argument("k_expert_matvec_dedup2_swiglu: invalid shape");
     const dim3 grid(unsigned((rows + 15) / 16), unsigned(std::min(groups, kDedupGridGroups)));
-    u4h_dedup2_swiglu_k<13><<<grid, 256, 0, stream>>>(wg, static_cast<const __half2 *>(auxg), wu, static_cast<const __half2 *>(auxu),
-                                                      x, ax, rows, cols, dmap, groups);
+    if (fmt == 16)
+        u4h_dedup2_swiglu_k<16><<<grid, 256, 0, stream>>>(wg, static_cast<const __half2 *>(auxg), wu, static_cast<const __half2 *>(auxu),
+                                                          x, ax, rows, cols, dmap, groups);
+    else
+        u4h_dedup2_swiglu_k<13><<<grid, 256, 0, stream>>>(wg, static_cast<const __half2 *>(auxg), wu, static_cast<const __half2 *>(auxu),
+                                                          x, ax, rows, cols, dmap, groups);
 }
 
 int calibrate_dedup_pf(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, int rows, int cols,
@@ -335,7 +359,7 @@ void k_expert_gemm(int fmt, const uint8_t * w, const void * aux, const __half * 
         return volta::ex_gemm(fmt, w, aux, x, y, rows, cols, counts, groups, capacity, experts, topk, per_expert_input, stream);
     tqllm::require_mma("k_expert_gemm");
     if (!w || !aux || !x || !y || !counts || !groups || rows <= 0 || cols <= 0 ||
-        cols % (fmt == 14 || fmt == 16 ? 128 : 256) || capacity <= 0 || capacity > 65535 * 64 ||
+        cols % (fmt == 14 || fmt == 15 || fmt == 16 || fmt == 18 ? 128 : 256) || capacity <= 0 || capacity > 65535 * 64 ||
         experts <= 0 || experts > 65535 || topk <= 0)
         throw std::invalid_argument("k_expert_gemm: invalid shape");
     const dim3 grid(unsigned((rows + 63) / 64), unsigned((capacity + 63) / 64), unsigned(experts));
@@ -360,6 +384,8 @@ void k_expert_gemm(int fmt, const uint8_t * w, const void * aux, const __half * 
     case 14: u4h_gemm_k<14, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
     case 15: u4h_gemm_k<15, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
     case 16: u4h_gemm_k<16, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 17: u4h_gemm_k<17, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 18: u4h_gemm_k<18, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
     default: throw std::invalid_argument("k_expert_gemm: unsupported format");
     }
 }
@@ -370,7 +396,7 @@ void k_expert_gemm_gateup(int fmt, const uint8_t * wg, const void * auxg, const 
                           int capacity, int experts, int topk, cudaStream_t stream) {
     tqllm::require_mma("k_expert_gemm_gateup");
     if (!wg || !auxg || !wu || !auxu || !x || !yh || !counts || !groups || rows <= 0 || cols <= 0 ||
-        cols % (fmt == 14 || fmt == 16 ? 128 : 256) || capacity <= 0 || capacity > 65535 * 64 || experts <= 0 || experts > 65535 || topk <= 0)
+        cols % (fmt == 14 || fmt == 15 || fmt == 16 || fmt == 18 ? 128 : 256) || capacity <= 0 || capacity > 65535 * 64 || experts <= 0 || experts > 65535 || topk <= 0)
         throw std::invalid_argument("k_expert_gemm_gateup: invalid shape");
     const dim3 grid(unsigned((rows + 63) / 64), unsigned((capacity + 63) / 64), unsigned(experts));
     const auto * sg = static_cast<const __half2 *>(auxg); const auto * su = static_cast<const __half2 *>(auxu);
@@ -384,6 +410,8 @@ void k_expert_gemm_gateup(int fmt, const uint8_t * wg, const void * auxg, const 
         case 10: TQ_GU(10); break;
         case 13: TQ_GU(13); break;
         case 14: TQ_GU(14); break;
+        case 15: TQ_GU(15); break;
+        case 18: TQ_GU(18); break;
         default: throw std::invalid_argument("k_expert_gemm_gateup: unsupported format");
     }
 #undef TQ_GU

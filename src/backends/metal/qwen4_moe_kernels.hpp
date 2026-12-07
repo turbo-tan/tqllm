@@ -3,6 +3,7 @@
 //   - qwen4_moe_gu: fused gate_proj + up_proj + silu(gate) * up
 //   - qwen4_moe_down_combine: fused down_proj + weighted sum over top-k + shared_expert residual add
 #include "kquant.hpp"
+#include "kernel_rows.hpp"
 #include "qwen4_ops.hpp"
 #include "shape_constants.hpp"
 #include "mlx_floatx.hpp"
@@ -632,7 +633,8 @@ inline mlx::core::array qwen4_moe_nax_prefill(const mlx::core::array& x, const m
         throw std::invalid_argument("qwen4_moe_nax_prefill: unsupported MoE dimensions");
     ExpertGroups grp(ids);
     const int max_tiles = std::min(P, (P + 31) / 32 + E);
-    static auto tiles_kernel = mx::fast::metal_kernel("tqllm_q4_moe_nax_tiles", {"SIDS"}, {"TILES", "NTILES"}, R"METAL(
+    static auto tiles_kernel = mx::fast::metal_kernel("tqllm_q4_moe_nax_tiles", {"TQ_ROWS", "SIDS"}, {"TILES", "NTILES"}, R"METAL(
+    const int P = TQ_ROWS[0];
     const uint tid = thread_position_in_threadgroup.x;
     threadgroup uint start_pos[256];
     threadgroup uint end_pos[256];
@@ -662,9 +664,9 @@ inline mlx::core::array qwen4_moe_nax_prefill(const mlx::core::array& x, const m
     }
     if (tid == 255u) NTILES[0] = off + my_nt;
 )METAL");
-    auto tr = tiles_kernel({mx::contiguous(mx::astype(grp.ids, mx::uint32))},
+    auto tr = tiles_kernel({kernel_rows(P), mx::contiguous(mx::astype(grp.ids, mx::uint32))},
                            {{max_tiles, 3}, {1}}, {mx::uint32, mx::uint32},
-                           {256, 1, 1}, {256, 1, 1}, {{"E", E}, {"P", P}},
+                           {256, 1, 1}, {256, 1, 1}, {{"E", E}, },
                            std::nullopt, false, mx::Device(mx::Device::gpu));
     auto tiles = tr[0], ntiles = tr[1];
 
@@ -857,7 +859,8 @@ inline mlx::core::array qwen4_moe_nax_prefill(const mlx::core::array& x, const m
     auto sw_arr = shared_w ? mx::contiguous(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))
                            : shape_constant("q4_moe_sw1", {1}, [] { return mx::ones({1}, mx::float32); });
     static auto combine_kernel = mx::fast::metal_kernel(
-        "tqllm_q4_moe_scatter_combine", {"DN", "RESTORE", "WTS", "SH", "SW"}, {"Y"}, R"METAL(
+        "tqllm_q4_moe_scatter_combine", {"TQ_ROWS", "DN", "RESTORE", "WTS", "SH", "SW"}, {"Y"}, R"METAL(
+    const int N = TQ_ROWS[0];
     const uint i = thread_position_in_grid.x;
     const uint o4 = uint(O4);
     if (i >= uint(N) * o4) return;
@@ -874,11 +877,11 @@ inline mlx::core::array qwen4_moe_nax_prefill(const mlx::core::array& x, const m
     ((device float4*)Y)[i] = fma(shv, float4(sw), acc);
 )METAL");
     const int total4 = n * (O_out / 4);
-    return combine_kernel({dn, grp.restore, mx::contiguous(mx::astype(wts, mx::float32)),
+    return combine_kernel({kernel_rows(n), dn, grp.restore, mx::contiguous(mx::astype(wts, mx::float32)),
                            mx::contiguous(mx::astype(shared_out, mx::float32)), sw_arr},
                           {{n, O_out}}, {mx::float32},
                           {total4, 1, 1}, {std::min(256, total4), 1, 1},
-                          {{"N", n}, {"O4", O_out / 4}, {"TOPK", topk}, {"HAS_SW", int(shared_w.has_value())}},
+                          {{"O4", O_out / 4}, {"TOPK", topk}, {"HAS_SW", int(shared_w.has_value())}},
                           std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 
@@ -897,7 +900,8 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
 
     auto ids_u32 = ids.dtype() == mx::uint32 ? mx::contiguous(ids) : mx::contiguous(mx::astype(ids, mx::uint32));
     static auto group_kernel = mx::fast::metal_kernel(
-        "tqllm_q4_moe_nax_group16", {"IDS"}, {"UE", "UC", "UP", "NU"}, R"METAL(
+        "tqllm_q4_moe_nax_group16", {"TQ_ROWS", "IDS"}, {"UE", "UC", "UP", "NU"}, R"METAL(
+    const int P = TQ_ROWS[0];
     const uint tid = thread_position_in_threadgroup.x;
     threadgroup short exp_to_u[256];
     exp_to_u[tid] = -1;
@@ -919,9 +923,9 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
     }
     NU[0] = nu;
 )METAL");
-    auto gr = group_kernel({ids_u32}, {{P}, {P}, {P, 16}, {1}},
+    auto gr = group_kernel({kernel_rows(P), ids_u32}, {{P}, {P}, {P, 16}, {1}},
                            {mx::uint32, mx::uint32, mx::uint32, mx::uint32},
-                           {256, 1, 1}, {256, 1, 1}, {{"P", P}},
+                           {256, 1, 1}, {256, 1, 1}, {},
                            std::nullopt, false, mx::Device(mx::Device::gpu));
     auto ue = gr[0], uc = gr[1], up_idx = gr[2], nu = gr[3];
 
@@ -1177,7 +1181,8 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
     auto sw_arr = shared_w ? mx::contiguous(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))
                            : shape_constant("q4_moe_sw1", {1}, [] { return mx::ones({1}, mx::float32); });
     static auto combine_kernel = mx::fast::metal_kernel(
-        "tqllm_q4_moe_nax_grouped_combine", {"DN", "WTS", "SH", "SW"}, {"Y"}, R"METAL(
+        "tqllm_q4_moe_nax_grouped_combine", {"TQ_ROWS", "DN", "WTS", "SH", "SW"}, {"Y"}, R"METAL(
+    const int N = TQ_ROWS[0];
     const uint i = thread_position_in_grid.x;
     const uint o4 = uint(O4);
     if (i >= uint(N) * o4) return;
@@ -1195,11 +1200,11 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
 )METAL");
     const int total4 = n * (O_out / 4);
     auto wts_f32 = wts.dtype() == mx::float32 ? mx::contiguous(wts) : mx::contiguous(mx::astype(wts, mx::float32));
-    return combine_kernel({dn, std::move(wts_f32),
+    return combine_kernel({kernel_rows(n), dn, std::move(wts_f32),
                            mx::contiguous(mx::astype(shared_out, mx::float32)), sw_arr},
                           {{n, O_out}}, {mx::float32},
                           {total4, 1, 1}, {std::min(256, total4), 1, 1},
-                          {{"N", n}, {"O4", O_out / 4}, {"TOPK", topk}, {"HAS_SW", int(shared_w.has_value())}},
+                          {{"O4", O_out / 4}, {"TOPK", topk}, {"HAS_SW", int(shared_w.has_value())}},
                           std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 
@@ -1216,7 +1221,8 @@ inline mlx::core::array qwen4_moe_mlx_prefill(const mlx::core::array& x, const m
         throw std::invalid_argument("qwen4_moe_mlx_prefill: unsupported MoE dimensions");
     ExpertGroups grp(ids);
     const int max_tiles = std::min(P, (P + 31) / 32 + E);
-    static auto tiles_kernel = mx::fast::metal_kernel("tqllm_q4_moe_mlx_tiles", {"SIDS"}, {"TILES", "NTILES"}, R"METAL(
+    static auto tiles_kernel = mx::fast::metal_kernel("tqllm_q4_moe_mlx_tiles", {"TQ_ROWS", "SIDS"}, {"TILES", "NTILES"}, R"METAL(
+    const int P = TQ_ROWS[0];
     const uint tid = thread_position_in_threadgroup.x;
     threadgroup uint start_pos[256];
     threadgroup uint end_pos[256];
@@ -1246,9 +1252,9 @@ inline mlx::core::array qwen4_moe_mlx_prefill(const mlx::core::array& x, const m
     }
     if (tid == 255u) NTILES[0] = off + my_nt;
 )METAL");
-    auto tr = tiles_kernel({mx::contiguous(mx::astype(grp.ids, mx::uint32))},
+    auto tr = tiles_kernel({kernel_rows(P), mx::contiguous(mx::astype(grp.ids, mx::uint32))},
                            {{max_tiles, 3}, {1}}, {mx::uint32, mx::uint32},
-                           {256, 1, 1}, {256, 1, 1}, {{"E", E}, {"P", P}},
+                           {256, 1, 1}, {256, 1, 1}, {{"E", E}, },
                            std::nullopt, false, mx::Device(mx::Device::gpu));
     auto tiles = tr[0], ntiles = tr[1];
 
@@ -1488,7 +1494,8 @@ inline mlx::core::array qwen4_moe_mlx_prefill(const mlx::core::array& x, const m
     auto sw_arr = shared_w ? mx::contiguous(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))
                            : shape_constant("q4_moe_sw1", {1}, [] { return mx::ones({1}, mx::float32); });
     static auto combine_kernel = mx::fast::metal_kernel(
-        "tqllm_q4_moe_mlx_scatter_combine", {"DN", "RESTORE", "WTS", "SH", "SW"}, {"Y"}, R"METAL(
+        "tqllm_q4_moe_mlx_scatter_combine", {"TQ_ROWS", "DN", "RESTORE", "WTS", "SH", "SW"}, {"Y"}, R"METAL(
+    const int N = TQ_ROWS[0];
     const uint i = thread_position_in_grid.x;
     const uint o4 = uint(O4);
     if (i >= uint(N) * o4) return;
@@ -1505,11 +1512,11 @@ inline mlx::core::array qwen4_moe_mlx_prefill(const mlx::core::array& x, const m
     ((device float4*)Y)[i] = fma(shv, float4(sw), acc);
 )METAL");
     const int total4 = n * (O_out / 4);
-    return combine_kernel({dn, grp.restore, mx::contiguous(mx::astype(wts, mx::float32)),
+    return combine_kernel({kernel_rows(n), dn, grp.restore, mx::contiguous(mx::astype(wts, mx::float32)),
                            mx::contiguous(mx::astype(shared_out, mx::float32)), sw_arr},
                           {{n, O_out}}, {mx::float32},
                           {total4, 1, 1}, {std::min(256, total4), 1, 1},
-                          {{"N", n}, {"O4", O_out / 4}, {"TOPK", topk}, {"HAS_SW", int(shared_w.has_value())}},
+                          {{"O4", O_out / 4}, {"TOPK", topk}, {"HAS_SW", int(shared_w.has_value())}},
                           std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 
@@ -1534,7 +1541,8 @@ inline mlx::core::array qwen4_moe_grouped_u8(const mlx::core::array& x, const ml
     auto wts_f32 = mx::contiguous(mx::astype(wts, mx::float32));
 
     static auto group_kernel = mx::fast::metal_kernel(
-        "tqllm_q4_moe_group_u8", {"IDS"}, {"UE", "UC", "UP", "NU"}, R"METAL(
+        "tqllm_q4_moe_group_u8", {"TQ_ROWS", "IDS"}, {"UE", "UC", "UP", "NU"}, R"METAL(
+    const int P = TQ_ROWS[0], U_STRIDE = P;
     const uint tid = thread_position_in_threadgroup.x;
     threadgroup short exp_to_u[256];
     exp_to_u[tid] = -1;
@@ -1556,16 +1564,17 @@ inline mlx::core::array qwen4_moe_grouped_u8(const mlx::core::array& x, const ml
     }
     NU[0] = nu;
 )METAL");
-    auto gr = group_kernel({ids_u32}, {{P}, {P}, {P, P}, {1}},
+    auto gr = group_kernel({kernel_rows(P), ids_u32}, {{P}, {P}, {P, P}, {1}},
                            {mx::uint32, mx::uint32, mx::uint32, mx::uint32},
-                           {256, 1, 1}, {256, 1, 1}, {{"P", P}, {"U_STRIDE", P}},
+                           {256, 1, 1}, {256, 1, 1}, {},
                            std::nullopt, false, mx::Device(mx::Device::gpu));
     auto ue = gr[0], uc = gr[1], up_idx = gr[2], nu = gr[3];
 
     constexpr int kSG = 8, kTO = 2;
     const int groups_gu = (O_mid + kSG * kTO - 1) / (kSG * kTO);
     static auto gu_kernel = mx::fast::metal_kernel(
-        "tqllm_q4_moe_gu_u8", {"X", "UE", "UC", "UP", "NU", "GW", "GS", "GB", "UW", "US", "UB"}, {"ACT"}, R"METAL(
+        "tqllm_q4_moe_gu_u8", {"TQ_ROWS", "X", "UE", "UC", "UP", "NU", "GW", "GS", "GB", "UW", "US", "UB"}, {"ACT"}, R"METAL(
+    const int U_STRIDE = TQ_ROWS[0];
     const uint u = threadgroup_position_in_grid.y;
     if (u >= NU[0]) return;
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
@@ -1675,11 +1684,11 @@ inline mlx::core::array qwen4_moe_grouped_u8(const mlx::core::array& x, const ml
 
     auto gb = mxfp4 ? *gate.scales : *gate.biases;
     auto ub = mxfp4 ? *up.scales : *up.biases;
-    auto act = gu_kernel({x32, ue, uc, up_idx, nu, gate.weight, *gate.scales, gb, up.weight, *up.scales, ub},
+    auto act = gu_kernel({kernel_rows(P), x32, ue, uc, up_idx, nu, gate.weight, *gate.scales, gb, up.weight, *up.scales, ub},
                          {{P, O_mid}}, {mx::float32},
                          {groups_gu * 32 * kSG, P, 1}, {32 * kSG, 1, 1},
                          {{"S", stype}, {"MXFP4", int(mxfp4)}, {"GROUP", gate.group},
-                          {"K", K}, {"O", O_mid}, {"TOPK", topk}, {"U_STRIDE", P}, {"SG", kSG}, {"TO", kTO}},
+                          {"K", K}, {"O", O_mid}, {"TOPK", topk}, {"SG", kSG}, {"TO", kTO}},
                          std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 
     return qwen4_moe_down_combine(mx::reshape(act, {n, topk, O_mid}), ids, wts, down, shared_out, shared_w);

@@ -63,7 +63,7 @@ std::string FlashNextEngine::state_layout(int p) const {
     const int channels = (2 * cp.key_heads + cp.value_heads) * cp.state_dim, hist = (c.ple_kernel - 1) * c.ple.ngram;
     return "fmt=fnstate1|engine=flashnext|model=" + model + "|rank=" + std::to_string(rank) + "/" + std::to_string(world) +
            "|layers=" + std::to_string(lo) + ".." + std::to_string(hi) + "/" + std::to_string(c.layers) +
-           "|gdn_state=f32[" + std::to_string(cp.value_heads) + "][" + std::to_string(cp.state_dim) + "][" + std::to_string(cp.state_dim) + "]" +
+           "|gdn_state=" + std::string(cp.run.gdn_state_f16 ? "f16[" : "f32[") + std::to_string(cp.value_heads) + "][" + std::to_string(cp.state_dim) + "][" + std::to_string(cp.state_dim) + "]" +
            "|gdn_conv=f32[" + std::to_string(cp.conv_kernel - 1) + "][" + std::to_string(channels) + "]" +
            "|ple=f32[" + std::to_string(hist) + "][" + std::to_string(c.hidden * c.hc) + "]" +
            "|kv=bf16[" + std::to_string(p) + "][" + std::to_string(cp.attention_kvheads) + "][" + std::to_string(cp.attention_dim) + "]" +
@@ -165,7 +165,7 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
     const size_t row_bf16 = size_t(cp.attention_kvheads) * cp.attention_dim * sizeof(__nv_bfloat16);
     const size_t row_k_in = kvf_in.key_bytes(1, cp.attention_kvheads, cp.attention_dim);
     const size_t row_v_in = kvf_in.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
-    const size_t gdn_state = size_t(cp.value_heads) * cp.state_dim * cp.state_dim * sizeof(float);
+    const size_t gdn_state = size_t(cp.value_heads) * cp.state_dim * cp.state_dim * (cp.run.gdn_state_f16 ? 2 : sizeof(float));
     const size_t gdn_conv = size_t(cp.conv_kernel - 1) * (2 * cp.key_heads + cp.value_heads) * cp.state_dim * sizeof(float);
     const size_t ple = size_t((c.ple_kernel - 1) * c.ple.ngram) * size_t(c.hidden * c.hc) * sizeof(float);
     auto bad = [](const std::string & what, int l, size_t got, size_t want) {
@@ -197,12 +197,12 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
     // the K/V of the kept position plus room for its next turn (a larger request grows it: grow_kept), never the slot context
     rows = std::min<size_t>(size_t(slot_context()), std::max<size_t>(rows ? rows : tqllm::flashnext::cached_sequence_rows(size_t(p), 0, size_t(slot_context())), size_t(p) + 16));
     {   // room: what is short comes from the banks' slots (as grow_kept), never below the verify floor
-        const size_t need = tqllm::flashnext::sequence_kv_bytes(f_.mem_shape, int((rows + 1023) / 1024 * 1024)) + (size_t(256) << 20);
         cudaMemPool_t pool; ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0));
-        if (const size_t fr = tqllm::device_free_bytes(); fr < need) {
+        const size_t fr = tqllm::device_free_bytes();
+        if (const size_t give = tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, (rows + 1023) / 1024 * 1024, fr, f_.seq_fixed, false)) {
             const int floor = std::max(int(slots_.size()) * c.topk, tqllm::flashnext::verify_slot_min(f_.drafts, c.topk));
-            const int n = f_.cache->shrink_to_free(need - fr, floor);
-            std::fprintf(stderr, "tqllm: prompt park: the resumed state needs %zu MB more: %d expert banks gave slots back\n", (need - fr) >> 20, n);
+            const int n = f_.cache->shrink_to_free(give, floor);
+            std::fprintf(stderr, "tqllm: prompt park: the resumed state needs %zu MB more: %d expert banks gave slots back\n", give >> 20, n);
         }
     }
     try {

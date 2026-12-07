@@ -1,4 +1,5 @@
 // HC row-scale norm and combine-norm kernels split from qwen4exp.cu (v4 paths uniform for float and BF16 on sm_70+)
+#include "../../../core/mxfp8_quant.cuh"
 #include "qwen4exp_gemv.cuh"
 #include <cmath>
 #include <stdexcept>
@@ -6,19 +7,50 @@
 
 namespace tqllm_cuda {
 namespace {
-template<class T> __device__ __forceinline__ void store_norm4(const float4 & v, const float4 & g, float inv, T * ob, __nv_bfloat16 * ob2, int b) {
+template<class T, bool Mxfp8 = false>
+__device__ __forceinline__ void store_norm4(const float4 & v, const float4 & g, float inv, T * ob, __nv_bfloat16 * ob2, int b,
+                                            uint8_t * out8 = nullptr, uint8_t * scale_swiz = nullptr, int token = 0, int stream = 0,
+                                            int h = 0, int c = 0, int lane8 = 0, int j = 0) {
     const float a0 = __fmul_rn(__fmul_rn(v.x, inv), g.x), a1 = __fmul_rn(__fmul_rn(v.y, inv), g.y);
     const float a2 = __fmul_rn(__fmul_rn(v.z, inv), g.z), a3 = __fmul_rn(__fmul_rn(v.w, inv), g.w);
-    ob[b] = img16<T>(a0); ob[b + 1] = img16<T>(a1); ob[b + 2] = img16<T>(a2); ob[b + 3] = img16<T>(a3);
+    if (ob) {
+        ob[b] = img16<T>(a0); ob[b + 1] = img16<T>(a1); ob[b + 2] = img16<T>(a2); ob[b + 3] = img16<T>(a3);
+    }
     if (ob2) {
         ob2[b] = __float2bfloat16_rn(a0); ob2[b + 1] = __float2bfloat16_rn(a1);
         ob2[b + 2] = __float2bfloat16_rn(a2); ob2[b + 3] = __float2bfloat16_rn(a3);
     }
+    if constexpr (Mxfp8) {
+        if (out8) {
+            const int width = c * h;
+            const int kb = stream * (h >> 5) + (j >> 3);
+            const int k_tiles = ((width >> 5) + 3) >> 2;
+            const float h0 = __half2float(__float2half_rn(a0)), h1 = __half2float(__float2half_rn(a1));
+            const float h2 = __half2float(__float2half_rn(a2)), h3 = __half2float(__float2half_rn(a3));
+            mxfp8_quant_vec4_store(h0, h1, h2, h3, token, kb, k_tiles, width, lane8, out8, scale_swiz);
+        }
+    }
 }
-template<class T, class R = float>
-__global__ void norm_rs_k(const R * x, const float * gamma, float * rs, T * outb, int h, int c, float eps, __nv_bfloat16 * outb2 = nullptr) {
+template<bool Mxfp8 = false>
+__device__ __forceinline__ void store_mxfp8_tail(uint8_t * out8, uint8_t * scale_swiz, int token, int stream,
+                                                 int h, int c, int n_tok, int tid) {
+    if constexpr (Mxfp8) {
+        if (!out8 || token != n_tok - 1) return;
+        const int r_pad = (n_tok + 127) & ~127;
+        const int kb_s = h >> 5;
+        const int k_tiles = (((c * h) >> 5) + 3) >> 2;
+        for (int rr = n_tok; rr < r_pad; ++rr) {
+            for (int kbi = tid; kbi < kb_s; kbi += 256)
+                scale_swiz[mxfp8_swiz_idx(rr, stream * kb_s + kbi, k_tiles)] = 127;
+        }
+    }
+}
+template<class T, class R = float, bool Mxfp8 = false>
+__global__ void norm_rs_k(const R * x, const float * gamma, float * rs, T * outb, int h, int c, float eps, __nv_bfloat16 * outb2 = nullptr,
+                          uint8_t * out8 = nullptr, uint8_t * scale_swiz = nullptr, int n_tok = 0) {
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, n4 = h >> 2;
-    const R * src = x + int64_t(row) * h; const float * gm = gamma + (row % c) * h;
+    const int token = row / c, stream = row % c;
+    const R * src = x + int64_t(row) * h; const float * gm = gamma + stream * h;
     float sum = 0.f; float4 kv4[4]; const bool v4 = (h & 3) == 0 && h <= 4096;
     if (v4) {
         #pragma unroll
@@ -41,9 +73,16 @@ __global__ void norm_rs_k(const R * x, const float * gamma, float * rs, T * outb
     if (!warp) { float v = lane < 8 ? ws[lane] : 0.f; for (int d = 4; d; d >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, d)); if (!lane) { ws[0] = hc_rsqrt_mean(v, h, eps); rs[row] = ws[0]; } }
     __syncthreads(); const float inv = ws[0];
     if (v4) {
-        const float4 * g4 = reinterpret_cast<const float4 *>(gm); T * ob = outb + int64_t(row) * h; __nv_bfloat16 * ob2 = outb2 ? outb2 + int64_t(row) * h : nullptr;
+        const float4 * g4 = reinterpret_cast<const float4 *>(gm);
+        T * ob = outb ? outb + int64_t(row) * h : nullptr;
+        __nv_bfloat16 * ob2 = outb2 ? outb2 + int64_t(row) * h : nullptr;
+        const int lane8 = lane & 7;
         #pragma unroll
-        for (int k = 0; k < 4; ++k) { const int j = tid + 256 * k; if (j < n4) store_norm4(kv4[k], g4[j], inv, ob, ob2, j << 2); }
+        for (int k = 0; k < 4; ++k) {
+            const int j = tid + 256 * k;
+            if (j < n4) store_norm4<T, Mxfp8>(kv4[k], g4[j], inv, ob, ob2, j << 2, out8, scale_swiz, token, stream, h, c, lane8, j);
+        }
+        store_mxfp8_tail<Mxfp8>(out8, scale_swiz, token, stream, h, c, n_tok, tid);
         return;
     }
     for (int j = tid; j < h; j += 256) {
@@ -52,9 +91,10 @@ __global__ void norm_rs_k(const R * x, const float * gamma, float * rs, T * outb
         if (outb2) outb2[int64_t(row) * h + j] = __float2bfloat16_rn(v);
     }
 }
-template<class T, class RI = float, class RO = float>
+template<class T, class RI = float, class RO = float, bool Mxfp8 = false>
 __global__ void combine_norm_rs_k(const RI * residual, const float * block, const float * inject, RO * out, const float * gamma,
-                                  float * rs, T * outb, int h, int c, float eps, __nv_bfloat16 * outb2 = nullptr) {
+                                  float * rs, T * outb, int h, int c, float eps, __nv_bfloat16 * outb2 = nullptr,
+                                  uint8_t * out8 = nullptr, uint8_t * scale_swiz = nullptr, int n_tok = 0) {
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, token = row / c, stream = row % c, n4 = h >> 2;
     const float scatter = hc_scatter(inject[token * c + stream], c);
     const RI * res = residual + int64_t(row) * h; const float * blk = block + int64_t(token) * h; RO * dst = out + int64_t(row) * h;
@@ -93,9 +133,16 @@ __global__ void combine_norm_rs_k(const RI * residual, const float * block, cons
     if (!warp) { float v = lane < 8 ? ws[lane] : 0.f; for (int d = 4; d; d >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, d)); if (!lane) { ws[0] = hc_rsqrt_mean(v, h, eps); rs[row] = ws[0]; } }
     __syncthreads(); const float inv = ws[0];
     if (v4) {
-        const float4 * g4 = reinterpret_cast<const float4 *>(gm); T * ob = outb + int64_t(row) * h; __nv_bfloat16 * ob2 = outb2 ? outb2 + int64_t(row) * h : nullptr;
+        const float4 * g4 = reinterpret_cast<const float4 *>(gm);
+        T * ob = outb ? outb + int64_t(row) * h : nullptr;
+        __nv_bfloat16 * ob2 = outb2 ? outb2 + int64_t(row) * h : nullptr;
+        const int lane8 = lane & 7;
         #pragma unroll
-        for (int k = 0; k < 4; ++k) { const int j = tid + 256 * k; if (j < n4) store_norm4(kv4[k], g4[j], inv, ob, ob2, j << 2); }
+        for (int k = 0; k < 4; ++k) {
+            const int j = tid + 256 * k;
+            if (j < n4) store_norm4<T, Mxfp8>(kv4[k], g4[j], inv, ob, ob2, j << 2, out8, scale_swiz, token, stream, h, c, lane8, j);
+        }
+        store_mxfp8_tail<Mxfp8>(out8, scale_swiz, token, stream, h, c, n_tok, tid);
         return;
     }
     for (int j = tid; j < h; j += 256) {
@@ -104,18 +151,96 @@ __global__ void combine_norm_rs_k(const RI * residual, const float * block, cons
         if (outb2) outb2[int64_t(row) * h + j] = __float2bfloat16_rn(v);
     }
 }
+template<class T, class RI = float, class RO = float, bool Mxfp8 = false>
+__global__ void combine_norm_rs4_k(const RI * residual, const float * block, const float * inject, RO * out, const float * gamma,
+                                   float * rs, T * outb, int h, float eps, __nv_bfloat16 * outb2 = nullptr,
+                                   uint8_t * out8 = nullptr, uint8_t * scale_swiz = nullptr, int n_tok = 0) {
+    const int token = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, n4 = h >> 2, lane8 = lane & 7;
+    const float4 * b4 = reinterpret_cast<const float4 *>(block + int64_t(token) * h);
+    float4 bv[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int j = tid + 256 * k;
+        bv[k] = j < n4 ? b4[j] : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    __shared__ float ws[8];
+    #pragma unroll
+    for (int stream = 0; stream < 4; ++stream) {
+        const int row = token * 4 + stream;
+        const float scatter = hc_scatter(inject[row], 4);
+        const RI * res = residual + int64_t(row) * h; RO * dst = out + int64_t(row) * h;
+        const float * gm = gamma + stream * h; float sum = 0.f; float4 kv4[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int j = tid + 256 * k;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (j < n4) {
+                float4 rv;
+                if constexpr (std::is_same_v<RI, float>) rv = reinterpret_cast<const float4 *>(res)[j];
+                else {
+                    const uint2 p = reinterpret_cast<const uint2 *>(res)[j];
+                    const __nv_bfloat16 * b = reinterpret_cast<const __nv_bfloat16 *>(&p);
+                    rv = make_float4(rdf(b[0]), rdf(b[1]), rdf(b[2]), rdf(b[3]));
+                }
+                v = make_float4(rdf(wr<RO>(__fadd_rn(rv.x, __fmul_rn(bv[k].x, scatter)))),
+                                rdf(wr<RO>(__fadd_rn(rv.y, __fmul_rn(bv[k].y, scatter)))),
+                                rdf(wr<RO>(__fadd_rn(rv.z, __fmul_rn(bv[k].z, scatter)))),
+                                rdf(wr<RO>(__fadd_rn(rv.w, __fmul_rn(bv[k].w, scatter)))));
+                if constexpr (std::is_same_v<RO, float>) reinterpret_cast<float4 *>(dst)[j] = v;
+                else {
+                    const __nv_bfloat16 b[4] = {wr<RO>(v.x), wr<RO>(v.y), wr<RO>(v.z), wr<RO>(v.w)};
+                    reinterpret_cast<uint2 *>(dst)[j] = *reinterpret_cast<const uint2 *>(b);
+                }
+            }
+            kv4[k] = v; sum = hc_sq_acc4(sum, v);
+        }
+        for (int d = 16; d; d >>= 1) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, d));
+        if (!lane) ws[warp] = sum; __syncthreads();
+        if (!warp) { float v = lane < 8 ? ws[lane] : 0.f; for (int d = 4; d; d >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, d)); if (!lane) { ws[0] = hc_rsqrt_mean(v, h, eps); rs[row] = ws[0]; } }
+        __syncthreads(); const float inv = ws[0];
+        const float4 * g4 = reinterpret_cast<const float4 *>(gm);
+        T * ob = outb ? outb + int64_t(row) * h : nullptr;
+        __nv_bfloat16 * ob2 = outb2 ? outb2 + int64_t(row) * h : nullptr;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int j = tid + 256 * k;
+            if (j < n4) store_norm4<T, Mxfp8>(kv4[k], g4[j], inv, ob, ob2, j << 2, out8, scale_swiz, token, stream, h, 4, lane8, j);
+        }
+        store_mxfp8_tail<Mxfp8>(out8, scale_swiz, token, stream, h, 4, n_tok, tid);
+    }
+}
 template<class RI, class RO> static void combine_norm_rs_h_run(const RI * residual, const float * block, const float * inject, RO * out, const float * gamma,
-                                                               float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s, __nv_bfloat16 * outb) {
+                                                               float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s, __nv_bfloat16 * outb,
+                                                               uint8_t * out8, uint8_t * scale_swiz) {
     hc_shape(h, c, n);
-    if (!residual || !block || !inject || !out || !gamma || !rs || !outh || !std::isfinite(eps) || eps <= 0.f)
+    if (!residual || !block || !inject || !out || !gamma || !rs || (!outh && (!out8 || !scale_swiz)) || !std::isfinite(eps) || eps <= 0.f)
         throw std::invalid_argument("HC combine + norm (rs, fp16): invalid pointer or epsilon");
-    combine_norm_rs_k<<<c * n, 256, 0, s>>>(residual, block, inject, out, gamma, rs, outh, h, c, eps, outb);
+    if (out8 && ((h & 127) != 0 || h > 4096))
+        throw std::invalid_argument("HC combine + norm (rs, fp16): fused MXFP8 requires h <= 4096 and h % 128 == 0");
+    // Grouped 4-stream norm saves reading `block` when MXFP8 output is requested or many tokens saturate SMs;
+    // at small n without MXFP8, launching c * n parallel blocks keeps discrete GPUs utilized.
+    if (out8) {
+        if (c == 4 && (h & 3) == 0 && h <= 4096)
+            combine_norm_rs4_k<__half, RI, RO, true><<<n, 256, 0, s>>>(residual, block, inject, out, gamma, rs, outh, h, eps, outb, out8, scale_swiz, n);
+        else
+            combine_norm_rs_k<__half, RI, RO, true><<<c * n, 256, 0, s>>>(residual, block, inject, out, gamma, rs, outh, h, c, eps, outb, out8, scale_swiz, n);
+    } else if (c == 4 && (h & 3) == 0 && h <= 4096 && n >= 16) {
+        combine_norm_rs4_k<__half, RI, RO, false><<<n, 256, 0, s>>>(residual, block, inject, out, gamma, rs, outh, h, eps, outb);
+    } else {
+        combine_norm_rs_k<__half, RI, RO, false><<<c * n, 256, 0, s>>>(residual, block, inject, out, gamma, rs, outh, h, c, eps, outb);
+    }
 }
 template<class R> static void norm_rs_h_run(const R * x, const float * gamma, float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s,
-                                            __nv_bfloat16 * outb) {
+                                            __nv_bfloat16 * outb, uint8_t * out8, uint8_t * scale_swiz) {
     hc_shape(h, c, n);
-    if (!x || !gamma || !rs || !outh || !std::isfinite(eps) || eps <= 0.f) throw std::invalid_argument("HC norm (rs, fp16): invalid pointer or epsilon");
-    norm_rs_k<<<c * n, 256, 0, s>>>(x, gamma, rs, outh, h, c, eps, outb);
+    if (!x || !gamma || !rs || (!outh && (!out8 || !scale_swiz)) || !std::isfinite(eps) || eps <= 0.f)
+        throw std::invalid_argument("HC norm (rs, fp16): invalid pointer or epsilon");
+    if (out8 && ((h & 127) != 0 || h > 4096))
+        throw std::invalid_argument("HC norm (rs, fp16): fused MXFP8 requires h <= 4096 and h % 128 == 0");
+    if (out8)
+        norm_rs_k<__half, R, true><<<c * n, 256, 0, s>>>(x, gamma, rs, outh, h, c, eps, outb, out8, scale_swiz, n);
+    else
+        norm_rs_k<__half, R, false><<<c * n, 256, 0, s>>>(x, gamma, rs, outh, h, c, eps, outb);
 }
 }  // namespace
 
@@ -127,23 +252,28 @@ void hc_combine_norm_rs_bf16(const float * residual, const float * block, const 
     combine_norm_rs_k<<<c * n, 256, 0, s>>>(residual, block, inject, out, gamma, rs, outb, h, c, eps);
 }
 void hc_combine_norm_rs_h(const float * residual, const float * block, const float * inject, float * out, const float * gamma,
-                          float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s, __nv_bfloat16 * outb) {
-    combine_norm_rs_h_run(residual, block, inject, out, gamma, rs, outh, h, c, n, eps, s, outb); }
+                          float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s, __nv_bfloat16 * outb,
+                          uint8_t * out8, uint8_t * scale_swiz) {
+    combine_norm_rs_h_run(residual, block, inject, out, gamma, rs, outh, h, c, n, eps, s, outb, out8, scale_swiz); }
 void hc_combine_norm_rs_h(const float * residual, const float * block, const float * inject, __nv_bfloat16 * out, const float * gamma,
-                          float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s, __nv_bfloat16 * outb) {
-    combine_norm_rs_h_run(residual, block, inject, out, gamma, rs, outh, h, c, n, eps, s, outb); }
+                          float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s, __nv_bfloat16 * outb,
+                          uint8_t * out8, uint8_t * scale_swiz) {
+    combine_norm_rs_h_run(residual, block, inject, out, gamma, rs, outh, h, c, n, eps, s, outb, out8, scale_swiz); }
 void hc_combine_norm_rs_h(const __nv_bfloat16 * residual, const float * block, const float * inject, __nv_bfloat16 * out, const float * gamma,
-                          float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s, __nv_bfloat16 * outb) {
-    combine_norm_rs_h_run(residual, block, inject, out, gamma, rs, outh, h, c, n, eps, s, outb); }
+                          float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s, __nv_bfloat16 * outb,
+                          uint8_t * out8, uint8_t * scale_swiz) {
+    combine_norm_rs_h_run(residual, block, inject, out, gamma, rs, outh, h, c, n, eps, s, outb, out8, scale_swiz); }
 void hc_norm_rs_bf16(const float * x, const float * gamma, float * rs, __nv_bfloat16 * outb, int h, int c, int n, float eps, cudaStream_t s) {
     hc_shape(h, c, n);
     if (!x || !gamma || !rs || !outb || !std::isfinite(eps) || eps <= 0.f) throw std::invalid_argument("HC norm (rs): invalid pointer or epsilon");
     norm_rs_k<<<c * n, 256, 0, s>>>(x, gamma, rs, outb, h, c, eps);
 }
 void hc_norm_rs_h(const float * x, const float * gamma, float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s,
-                  __nv_bfloat16 * outb) { norm_rs_h_run(x, gamma, rs, outh, h, c, n, eps, s, outb); }
+                  __nv_bfloat16 * outb, uint8_t * out8, uint8_t * scale_swiz) {
+    norm_rs_h_run(x, gamma, rs, outh, h, c, n, eps, s, outb, out8, scale_swiz); }
 void hc_norm_rs_h(const __nv_bfloat16 * x, const float * gamma, float * rs, __half * outh, int h, int c, int n, float eps, cudaStream_t s,
-                  __nv_bfloat16 * outb) { norm_rs_h_run(x, gamma, rs, outh, h, c, n, eps, s, outb); }
+                  __nv_bfloat16 * outb, uint8_t * out8, uint8_t * scale_swiz) {
+    norm_rs_h_run(x, gamma, rs, outh, h, c, n, eps, s, outb, out8, scale_swiz); }
 template <typename OutT>
 __global__ void fn_gather_q5k_rows_k(const uint8_t * table, const int * ids, OutT * out, int hidden, int n, int vocab) {
     const int blk = int(blockIdx.x), row = int(blockIdx.y);

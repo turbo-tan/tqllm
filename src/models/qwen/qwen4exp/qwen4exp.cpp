@@ -163,6 +163,37 @@ std::vector<int32_t> PleTokenHistory::append_batch(const std::vector<int32_t> & 
     }
     return result;
 }
+std::vector<int32_t> PleTokenHistory::peek_batch(const std::vector<int32_t> & tokens) const {
+    if (tokens.size() > capacity_ - tokens_.size() || std::any_of(tokens.begin(), tokens.end(), [](auto t) { return t < 0; }))
+        throw std::runtime_error("qwen4exp: invalid PLE token batch");
+    std::vector<int32_t> result;
+    result.reserve(tokens.size() * config_.offsets.size());
+    const size_t base = tokens_.size();
+    std::vector<uint64_t> context(config_.ngram);
+    for (size_t t = 0; t < tokens.size(); ++t) {  // the history followed by the batch, as append() sees it token by token
+        const size_t pos = base + t;
+        std::fill(context.begin(), context.end(), uint64_t(config_.eos));
+        context[0] = uint64_t(tokens[t]);
+        for (int back = 1; back < config_.ngram; ++back) {
+            if (size_t(back) > pos) break;
+            const size_t at = pos - size_t(back);
+            const auto prior = at < base ? tokens_[at] : tokens[at - base];
+            if (prior == config_.eos) break;
+            context[back] = uint64_t(prior);
+        }
+        uint64_t hash = context[0] * config_.multipliers[0];
+        std::vector<int32_t> rows(config_.offsets.size());
+        for (int length = 2; length <= config_.ngram; ++length) {
+            hash ^= context[length - 1] * config_.multipliers[length - 1];
+            for (int g = 0; g < config_.heads_per_ngram; ++g) {
+                const int head = (length - 2) * config_.heads_per_ngram + g;
+                rows[head] = int32_t(hash % config_.vocab_sizes[head] + config_.offsets[head]);
+            }
+        }
+        result.insert(result.end(), rows.begin(), rows.end());
+    }
+    return result;
+}
 std::vector<int32_t> PleTokenHistory::append_tree(const std::vector<int32_t> & tokens, const std::vector<int> & parents) {
     if (tokens.size() != parents.size() || tokens.size() > capacity_ - tokens_.size() ||
         std::any_of(tokens.begin(), tokens.end(), [](auto t) { return t < 0; }))

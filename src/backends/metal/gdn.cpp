@@ -1,4 +1,5 @@
 #include "gdn.hpp"
+#include "kernel_rows.hpp"
 #include "shape_constants.hpp"
 #include "threadgroup_fit.hpp"
 #include <array>
@@ -51,9 +52,10 @@ mx::array gdn_convolve_native(const mx::array& joined,const mx::array& weights) 
        joined.dtype()!=mx::float32 || weights.dtype()!=mx::float32)
         throw std::invalid_argument("invalid native GDN convolution dimensions");
     const int m=joined.shape(0)-3,width=joined.shape(1);
-    static auto kernel=mx::fast::metal_kernel("tqllm_gdn_convolve_native",{"joined","weights"},{"out"},R"METAL(
+    static auto kernel=mx::fast::metal_kernel("tqllm_gdn_convolve_native",{"TQ_ROWS", "joined","weights"},{"out"},R"METAL(
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
+    const int M = TQ_ROWS[0];
 uint i=thread_position_in_grid.x;
 if(i>=M*WIDTH)return;
 uint token=i/WIDTH,col=i%WIDTH;
@@ -63,8 +65,8 @@ float rounded=float(bfloat16_t(sum));
 float gate=1.0f/(1.0f+exp(-rounded));
 out[i]=float(bfloat16_t(rounded*gate));
 )METAL");
-    return kernel({mx::contiguous(joined),mx::contiguous(weights)},{{m,width}},{mx::float32},
-        {m*width,1,1},{256,1,1},{{"M",m},{"WIDTH",width}},std::nullopt,false,mx::Device(mx::Device::gpu))[0];
+    return kernel({kernel_rows(m), mx::contiguous(joined),mx::contiguous(weights)},{{m,width}},{mx::float32},
+        {m*width,1,1},{256,1,1},{{"WIDTH",width}},std::nullopt,false,mx::Device(mx::Device::gpu))[0];
 }
 std::pair<mx::array,mx::array> gdn_gates_native(const mx::array& alpha,const mx::array& beta,
     const mx::array& bias,const mx::array& rate) {
@@ -200,7 +202,8 @@ mx::array gdn_post_pack(const mx::array& y,const mx::array& product,int offset,c
        weight.dtype()!=mx::float32)
         throw std::invalid_argument("invalid packed GDN output dimensions");
     const int rows=y.shape(1)*y.shape(2);
-    static auto kernel=mx::fast::metal_kernel("tqllm_gdn_post_pack",{"y","prod","w","eps"},{"out"},R"METAL(
+    static auto kernel=mx::fast::metal_kernel("tqllm_gdn_post_pack",{"TQ_ROWS", "y","prod","w","eps"},{"out"},R"METAL(
+    const int ROWS = TQ_ROWS[0];
 uint lane=thread_index_in_simdgroup;
 uint row=threadgroup_position_in_grid.x*4u+simdgroup_index_in_threadgroup;
 if(row>=uint(ROWS))return;
@@ -228,9 +231,9 @@ if(OUT_BF16) {
     for(uint e=0;e<4u;++e)((device float*)out)[row*128u+lane*4u+e]=float(bfloat16_t(res[e]));
 }
 )METAL");
-    return kernel({mx::contiguous(y),mx::contiguous(product),mx::contiguous(weight),mx::array(eps)},{y.shape()},
+    return kernel({kernel_rows(rows), mx::contiguous(y),mx::contiguous(product),mx::contiguous(weight),mx::array(eps)},{y.shape()},
         {out_bf16?mx::bfloat16:mx::float32},{((rows+3)/4)*128,1,1},{128,1,1},
-        {{"ROWS",rows},{"HEADS",y.shape(2)},{"LD",product.shape(1)},{"OFFSET",offset},
+        {{"HEADS",y.shape(2)},{"LD",product.shape(1)},{"OFFSET",offset},
          {"SIG_GATE",int(sigmoid_gate)},{"IS_BF16",int(is_bf16)},{"OUT_BF16",int(out_bf16)}},
         std::nullopt,false,mx::Device(mx::Device::gpu))[0];
 }
@@ -240,7 +243,8 @@ mx::array gdn_post_fused(const mx::array& y,const mx::array& z,const mx::array& 
        y.dtype()!=mx::float32 || z.dtype()!=mx::float32 || weight.dtype()!=mx::float32)
         throw std::invalid_argument("invalid fused GDN output dimensions");
     const int rows=y.shape(1)*y.shape(2);
-    static auto kernel=mx::fast::metal_kernel("tqllm_gdn_post_fused",{"y","z","w","eps"},{"out"},R"METAL(
+    static auto kernel=mx::fast::metal_kernel("tqllm_gdn_post_fused",{"TQ_ROWS", "y","z","w","eps"},{"out"},R"METAL(
+    const int ROWS = TQ_ROWS[0];
 uint lane=thread_index_in_simdgroup;
 uint row=threadgroup_position_in_grid.x*4u+simdgroup_index_in_threadgroup;
 if(row>=uint(ROWS))return;
@@ -255,8 +259,8 @@ for(uint e=0;e<4u;++e) {
     out[i]=float(bfloat16_t((a[e]*inv*w[lane*4u+e])*(SIG_GATE?gate:(g*gate))));
 }
 )METAL");
-    return kernel({mx::contiguous(y),mx::contiguous(z),mx::contiguous(weight),mx::array(eps)},{y.shape()},{mx::float32},
-        {((rows+3)/4)*128,1,1},{128,1,1},{{"ROWS",rows},{"SIG_GATE",int(sigmoid_gate)}},std::nullopt,false,mx::Device(mx::Device::gpu))[0];
+    return kernel({kernel_rows(rows), mx::contiguous(y),mx::contiguous(z),mx::contiguous(weight),mx::array(eps)},{y.shape()},{mx::float32},
+        {((rows+3)/4)*128,1,1},{128,1,1},{{"SIG_GATE",int(sigmoid_gate)}},std::nullopt,false,mx::Device(mx::Device::gpu))[0];
 }
 
 mx::array gdn_normalize(const mx::array& input,float scale,bool compiled) {
@@ -280,7 +284,8 @@ mx::array gdn_decay(const mx::array& alpha,const mx::array& bias,const mx::array
 GdnScan gdn_scan8(const mx::array& q,const mx::array& k,const mx::array& v,const mx::array& decay,const mx::array& beta,
     const mx::array& initial) {
     const int m=q.shape(1),kh=q.shape(2),vh=v.shape(2);
-    static auto kernel8=mx::fast::metal_kernel("tqllm_gdn_scan8",{"q","k","v","decay","beta","initial"},{"out","states"},R"METAL(
+    static auto kernel8=mx::fast::metal_kernel("tqllm_gdn_scan8",{"TQ_ROWS", "q","k","v","decay","beta","initial"},{"out","states"},R"METAL(
+    const int M = TQ_ROWS[0];
 uint tid=thread_position_in_grid.x,head=thread_position_in_grid.z;
 uint row=tid>>3,sub=tid&7u;
 uint base=(head*128u+row)*128u+sub*16u;
@@ -305,9 +310,9 @@ for(uint t=0;t<M;++t) {
 }
 for(uint j=0;j<4;++j)*((device float4*)(states+base+4u*j))=float4(s[4*j],s[4*j+1],s[4*j+2],s[4*j+3]);
 )METAL");
-    auto r=kernel8({mx::contiguous(q),mx::contiguous(k),mx::contiguous(v),mx::contiguous(decay),mx::contiguous(beta),
+    auto r=kernel8({kernel_rows(m), mx::contiguous(q),mx::contiguous(k),mx::contiguous(v),mx::contiguous(decay),mx::contiguous(beta),
             mx::contiguous(initial)},{{1,m,vh,128},{1,vh,128,128}},{mx::float32,mx::float32},{1024,1,vh},{256,1,1},
-            {{"M",m},{"KH",kh},{"VH",vh}},std::nullopt,false,mx::Device(mx::Device::gpu));
+            {{"KH",kh},{"VH",vh}},std::nullopt,false,mx::Device(mx::Device::gpu));
     return {r[0],r[1],std::nullopt,std::nullopt};
 }
 // gdn_scan8 with each 16-token block of k, q, the threadgroup's v rows and the gates staged once in threadgroup memory
@@ -317,7 +322,8 @@ GdnScan gdn_scan8_staged(const mx::array& q,const mx::array& k,const mx::array& 
     const mx::array& initial,int rows,bool state_f16) {
     const int m=q.shape(1),kh=q.shape(2),vh=v.shape(2);
     if(rows!=16 && rows!=32)throw std::invalid_argument("gdn_scan8_staged: 16 or 32 rows per threadgroup");
-    static auto kernel=mx::fast::metal_kernel("tqllm_gdn_scan8_staged",{"q","k","v","decay","beta","initial"},{"out","states"},R"METAL(
+    static auto kernel=mx::fast::metal_kernel("tqllm_gdn_scan8_staged",{"TQ_ROWS", "q","k","v","decay","beta","initial"},{"out","states"},R"METAL(
+    const int M = TQ_ROWS[0];
 constexpr uint T8=uint(ROWS)*8u,B=16u;
 threadgroup float kb[B*128u],qb[B*128u],vb[B*uint(ROWS)],db[B],bb[B];
 uint lt=thread_position_in_threadgroup.x,head=threadgroup_position_in_grid.y;
@@ -361,9 +367,9 @@ for(uint j=0;j<4;++j) {
 )METAL");
     const mx::Dtype st_dt=state_f16?mx::float16:mx::float32;
     auto init=initial.dtype()==st_dt?initial:mx::astype(initial,st_dt);
-    auto r=kernel({mx::contiguous(q),mx::contiguous(k),mx::contiguous(v),mx::contiguous(decay),mx::contiguous(beta),
+    auto r=kernel({kernel_rows(m), mx::contiguous(q),mx::contiguous(k),mx::contiguous(v),mx::contiguous(decay),mx::contiguous(beta),
             mx::contiguous(init)},{{1,m,vh,128},{1,vh,128,128}},{mx::float32,st_dt},{128*8,vh,1},{rows*8,1,1},
-            {{"M",m},{"KH",kh},{"VH",vh},{"ROWS",rows},{"STATE_F16",int(state_f16)}},std::nullopt,false,mx::Device(mx::Device::gpu));
+            {{"KH",kh},{"VH",vh},{"ROWS",rows},{"STATE_F16",int(state_f16)}},std::nullopt,false,mx::Device(mx::Device::gpu));
     return {r[0],r[1],std::nullopt,std::nullopt};
 }
 GdnScan gdn_scan(const mx::array& q,const mx::array& k,const mx::array& v,
@@ -385,7 +391,8 @@ GdnScan gdn_scan(const mx::array& q,const mx::array& k,const mx::array& v,
     // keeps gdn_scan8 and 32 rows as references)
     if(!snapshots && !compact && m>=64)return gdn_scan8_staged(q,k,v,decay,beta,initial,32,state_f16);
     if(initial.dtype()!=mx::float32)initial=mx::astype(initial,mx::float32);
-    static auto kernel=mx::fast::metal_kernel("tqllm_gdn_scan",{"q","k","v","decay","beta","initial"},{"out","states","deltas"},R"METAL(
+    static auto kernel=mx::fast::metal_kernel("tqllm_gdn_scan",{"TQ_ROWS", "q","k","v","decay","beta","initial"},{"out","states","deltas"},R"METAL(
+    const int M = TQ_ROWS[0];
 uint lane=thread_position_in_threadgroup.x;
 uint row=thread_position_in_grid.y,head=thread_position_in_grid.z;
 uint base=(head*128u+row)*128u+lane*4u;
@@ -410,9 +417,9 @@ for(uint t=0;t<M;++t) {
  }
 }
 )METAL");
-    auto result=kernel({mx::contiguous(q),mx::contiguous(k),mx::contiguous(v),mx::contiguous(decay),
+    auto result=kernel({kernel_rows(m), mx::contiguous(q),mx::contiguous(k),mx::contiguous(v),mx::contiguous(decay),
         mx::contiguous(beta),mx::contiguous(initial)},{{1,m,vh,128},{snapshots&&!compact?m:1,vh,128,128},compact?mx::Shape{m,vh,128}:mx::Shape{1}},
-        {mx::float32,mx::float32,mx::float32},{32,128,vh},{32,4,1},{{"M",m},{"KH",kh},{"VH",vh},{"SNAPSHOTS",snapshots},{"COMPACT",compact}},
+        {mx::float32,mx::float32,mx::float32},{32,128,vh},{32,4,1},{{"KH",kh},{"VH",vh},{"SNAPSHOTS",snapshots},{"COMPACT",compact}},
         std::nullopt,false,mx::Device(mx::Device::gpu));
     auto final=snapshots&&!compact?mx::slice(result[1],{m-1,0,0,0},{m,vh,128,128}):result[1];
     return {result[0],final,snapshots&&!compact?std::optional<mx::array>(result[1]):std::nullopt,

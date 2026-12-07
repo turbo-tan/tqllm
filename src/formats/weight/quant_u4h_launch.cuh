@@ -78,7 +78,12 @@ void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT *
             // come from DRAM once instead of once per 32-column launch
             else if (ncols > 32 && ncols <= 64 && rows >= 2048) u4h_matvec_k<32, OUT, 2, FMT, 0, false, 2, DT><<<(rows + 31) / 32 * 2, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
             else if (ncols > 32 && ncols <= 64) u4h_matvec_k<32, OUT, 1, FMT, 0, false, 2, DT><<<grid * 2, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
-            else throw std::invalid_argument("u4h_matvec: 1..64 columns");
+            else {
+                const int64_t ld = ldy ? ldy : rows;
+                for (int c0 = 0; c0 < ncols; c0 += 64)
+                    u4h_launch<OUT, FMT, DT>(w4, sm, xh + int64_t(c0) * k, y + int64_t(c0) * ld, rows, k,
+                                             std::min(64, ncols - c0), s, mt, rid, int(ld));
+            }
     }
 }
 

@@ -29,4 +29,22 @@ void ex_matvec(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * w
 void ex_gemm(int fmt, const uint8_t * w, const void * aux, const __half * x, __nv_bfloat16 * y, int rows, int k,
              const int * counts, const int * groups, int capacity, int experts, int topk, bool per_expert, cudaStream_t s);
 
+// Fused gate + up + BF16-rounded SwiGLU decode kernel (bit-identical to ex_matvec + fn_swiglu_bf16_h).
+bool ex_swiglu_supported(int fmt_g, int fmt_u);
+void ex_matvec_swiglu(int fmt_g, int fmt_u, const uint8_t * wg, const void * auxg, const uint8_t * wu, const void * auxu,
+                      const __half * x, __half * ax, int rows, int k, const int * ids, int ngroups, int topk,
+                      bool dedup, cudaStream_t s);
+
+// Tensor-Core FP16->FP32 grouped MoE prefill pass for plain formats. Every GEMM has one shape (an expert's tokens in
+// column tiles of kVoltaTileN, kVoltaBatch tiles per call), so a token's output does not depend on the experts beside it.
+constexpr int kVoltaTileN = 128, kVoltaBatch = 16;
+__host__ __device__ inline int volta_tile_cols(int count) { return (count + kVoltaTileN - 1) / kVoltaTileN * kVoltaTileN; }
+bool ex_volta_prefill_pass(void * cublas_handle,
+                           int fg, const uint8_t * wg, const void * auxg,
+                           int fu, const uint8_t * wu, const void * auxu,
+                           int fd, const uint8_t * wd, const void * auxd,
+                           const __half * xr, __nv_bfloat16 * ed,
+                           int ff, int h, int topk,
+                           const int * counts_host, const int * groups_dev, int cap, int W, cudaStream_t s);
+
 }  // namespace tqllm_cuda::volta

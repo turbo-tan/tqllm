@@ -2,6 +2,8 @@
 // to (code - 16) d for Q5_0 and code d + m for Q5_1, and the GGUF block sizes are 22 / 24 bytes.
 #include "dequant.hpp"
 #include "gguf.hpp"
+#include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -30,5 +32,20 @@ int main() {
     tqllm::dequantize_host(7, b1.data(), out, 32);
     for (int j = 0; j < 32; ++j) fails += out[j] != 0.25f * float(j) + 2.f;
     std::printf("DEQUANT_Q5 %s (%d mismatches)\n", fails ? "FAIL" : "PASS", fails);
+    {  // Q4_0 host quantizer: round trip within a step, the largest value exact, codes decoded by dequantize_host
+        float x[64], y[64]; unsigned char q[36];
+        for (int j = 0; j < 64; ++j) x[j] = float((j * 37) % 23 - 11) * (j < 32 ? 0.1f : 0.003f);
+        x[5] = -2.0f;
+        tqllm::quantize_q4_0_host(x, q, 64);
+        tqllm::dequantize_host(2, q, y, 64);
+        for (int b = 0; b < 2; ++b) {
+            float amax = 0.f; for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[b * 32 + j]));
+            const float step = amax / 8.f;
+            for (int j = 0; j < 32; ++j) fails += std::fabs(y[b * 32 + j] - x[b * 32 + j]) > step * 1.01f + 1e-6f;  // one step at most: the far side of the largest value is clamped to code 15
+        }
+        fails += std::fabs(y[5] - x[5]) > 1e-3f;
+        float z[32] = {}; tqllm::quantize_q4_0_host(z, q, 32); tqllm::dequantize_host(2, q, y, 32);
+        for (int j = 0; j < 32; ++j) fails += y[j] != 0.f;
+    }
     return fails ? 1 : 0;
 }

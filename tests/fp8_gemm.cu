@@ -123,6 +123,20 @@ int main() {
                     md_bf = std::max(md_bf, std::fabs(a - b) / (std::fabs(b) + 1e-3));
                 }
             check(md_bf < 0.01, "MXFP8 direct BF16 output vs run() (max rel diff)", md_bf);
+            float * yf = nullptr;
+            cudaMalloc(&yf, size_t(M) * N * sizeof(float));
+            g.gemm_f32(dw, nullptr, N, K, M, yf, N, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<float> hf(size_t(M) * N);
+            cudaMemcpy(hf.data(), yf, hf.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaFree(yf);
+            double md_f32 = 0;
+            for (int m = 0; m < M; ++m)
+                for (int n = 0; n < N; ++n) {
+                    const double a = hf[size_t(m) * N + n], b = __half2float(got[size_t(m) * LDO + OFF + n]);
+                    md_f32 = std::max(md_f32, std::fabs(a - b) / (std::fabs(b) + 1e-3));
+                }
+            check(md_f32 < 0.01, "MXFP8 direct F32 output vs run() (max rel diff)", md_f32);
         }
         // verify-sized batches (--draft-max > 7 on GB10: 9-16 tree columns reach the prefill GEMM): every token count
         // must run and match run() on the same tokens

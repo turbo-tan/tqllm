@@ -22,6 +22,9 @@ using HostDequant = std::function<void(const void * src, float * dst, int64_t n)
 void register_host_dequant(uint32_t type, HostDequant f);
 // The same for a [rows][cols] matrix; layouts whose rows carry their own scales (MXFP8) need the row length.
 void dequantize_host_rows(uint32_t type, const void * src, float * dst, int64_t rows, int64_t cols);
+// FP32 -> GGML Q4_0 blocks (n a multiple of 32; 18 bytes per 32 values): llama.cpp's rounding (d = the block's
+// largest-magnitude value / -8, code = (x / d + 8.5) clamped to 15), so dequantize_host(2, ...) gives (code - 8) d
+void quantize_q4_0_host(const float * src, void * dst, int64_t n);
 // TQ3 rotation of one 32-value block (model basis -> the rotated basis TQ3 formats store and decode in)
 void tq3_rotate_block(float * v);
 

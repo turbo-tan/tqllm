@@ -32,6 +32,9 @@ command-line options (`docs/CONFIG.md`).
 | Flag | Default | What it does | Use instead |
 |---|---|---|---|
 | `TQLLM_DEBUG` | off | comma list of diagnostics, each key or key:value; every key is in config/debug_keys.yaml and the Debug keys table below |  |
+| `TQFN_DFL_TREE_BUDGET` | 7 | Draft node budget (1..15) for DFlash2 tree verification (total verify tokens = budget + 1) |  |
+| `TQFN_COPY_MIN` | 6 | Minimum copy-draft suffix match length (0 = off) to override DFlash2 tree with a linear copy chain |  |
+| `TQFN_PREFILL_MXFP8` | 1 | 1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens |  |
 
 ## Retired (the tool stops; use the replacement)
 
@@ -104,6 +107,7 @@ Generated from `config/debug_keys.yaml`.
 | `draft_split_sync` |  | Metal DFlash2: as draft_split, evaluating at each mark (GPU time per part) |
 | `draft_stages` |  | tqmlx-dflash bench: time the draft-ahead draft per stage |
 | `drip` |  | expert caches: each background refill drip (experts, MB, still queued) on stderr |
+| `dump_attn` | FILE | Flash-Next: keep fp32 attention input rows instead of skipping them |
 | `dump_feats` | DIR | DSpark drafter training data: the target layers' rows per request |
 | `dump_gdn` | FILE | Flash-Next: Gated DeltaNet layer dumps (turns off the FP16 input images so the dump sees fp32 rows) |
 | `expert_profile` | FILE | Flash-Next: int32 routing counts [layers][experts] (tools/fn_expert_profile.py); the banks start with each layer's most-routed experts |

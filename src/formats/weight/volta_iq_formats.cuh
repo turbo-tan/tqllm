@@ -37,6 +37,7 @@ __device__ __forceinline__ void iq4_words(const uint4 q, uint32_t (&cw)[8]) {
 
 // 14 IQ4_NL: 16 B nibbles per 32, FP16 scale per 32 (aux [rows][k / 32])
 struct Iq4l {
+    static constexpr bool kHasMin = false, kOneScale = true;
     struct Blk { uint4 q; float d; };
     static __device__ __forceinline__ Blk load(const Args & a, int r, int sb) {
         const int nb = a.k / 32;
@@ -52,6 +53,7 @@ struct Iq4l {
 };
 // 13 IQ4_XS: the same codes; per row and 256 an 8-byte record (FP16 d, scales_h, scales_l[4]): scale d * (ls - 32)
 struct Iq4x {
+    static constexpr bool kHasMin = false, kOneScale = true;
     struct Blk { uint4 q; uint2 rec; };
     static __device__ __forceinline__ Blk load(const Args & a, int r, int sb) {
         return {__ldg(reinterpret_cast<const uint4 *>(a.w + (int64_t(r) * (a.k / 32) + sb) * 16)),
@@ -69,6 +71,7 @@ struct Iq4x {
 // 5 IQ3_XXS: 12 B per 32 (8 grid-index bytes, the scale / sign word a); per row and 256 a 4-byte record (FP16 d).
 // Signs of grid word w: 7-bit index at bits 7 (w / 2), 8th sign = parity; scale d (0.5 + (a >> 28)) / 2
 struct Iq3x {
+    static constexpr bool kHasMin = false, kOneScale = true;
     struct Blk { uint32_t q[3]; uint32_t d; };
     static __device__ __forceinline__ Blk load(const Args & a, int r, int sb) {
         const auto * p = reinterpret_cast<const uint32_t *>(a.w + (int64_t(r) * (a.k / 32) + sb) * 12);
@@ -89,6 +92,7 @@ struct Iq3x {
 // 4 IQ3_S: 12 B per 32 (8 index low bytes, 32 sign bits); per row and 256 a 16-byte record (FP16 d, qh[8] = index bit 8
 // per grid word, scales[4] = 4 bits per 32-block): scale d (1 + 2 sc)
 struct Iq3s {
+    static constexpr bool kHasMin = false, kOneScale = true;
     struct Blk { uint32_t q[3]; uint32_t qh; float db; };
     static __device__ __forceinline__ Blk load(const Args & a, int r, int sb) {
         const auto * p = reinterpret_cast<const uint32_t *>(a.w + (int64_t(r) * (a.k / 32) + sb) * 12);
@@ -111,6 +115,7 @@ struct Iq3s {
 // 10 IQ2_S: 8 B per 32 (4 grid-index low bytes, 4 sign bytes); per row and 256 a 20-byte record (FP16 d, qh[8], scales[8]):
 // index of grid half-word w = byte w / 2 | 2 bits of qh << 8; scale of 16-group h = d (0.5 + nibble h) / 4
 struct Iq2s {
+    static constexpr bool kHasMin = false, kOneScale = false;
     struct Blk { uint32_t q[2]; uint32_t qh, sc, d; };
     static __device__ __forceinline__ Blk load(const Args & a, int r, int sb) {
         const auto * p = reinterpret_cast<const uint32_t *>(a.w + (int64_t(r) * (a.k / 32) + sb) * 8);

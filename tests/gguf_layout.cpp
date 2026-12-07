@@ -17,6 +17,11 @@
 // Host only: no CUDA, no GPU, no model download (the numbers are recorded constants).
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
+#include <vector>
 
 #include "gguf.hpp"
 
@@ -149,9 +154,83 @@ static void check_real_file() {
     }
 }
 
+static void write_dummy_split_gguf(const std::filesystem::path & path, uint64_t split_no, uint64_t split_count,
+                                   uint64_t total_tensors, const std::string & tensor_name, uint32_t tensor_type,
+                                   uint64_t n0, uint64_t n1) {
+    std::vector<char> buf;
+    auto push_bytes = [&](const void * p, size_t n) {
+        const auto * c = static_cast<const char *>(p);
+        buf.insert(buf.end(), c, c + n);
+    };
+    auto push_u32 = [&](uint32_t v) { push_bytes(&v, 4); };
+    auto push_u64 = [&](uint64_t v) { push_bytes(&v, 8); };
+    auto push_str = [&](const std::string & s) { push_u64(s.size()); push_bytes(s.data(), s.size()); };
+    push_bytes("GGUF", 4);
+    push_u32(3);
+    push_u64(1);
+    push_u64(3);
+    for (const auto & kv : std::vector<std::pair<std::string, uint64_t>>{
+             {"split.no", split_no}, {"split.count", split_count}, {"split.tensors.count", total_tensors}}) {
+        push_str(kv.first);
+        push_u32(10);  // uint64
+        push_u64(kv.second);
+    }
+    push_str(tensor_name);
+    push_u32(2);
+    push_u64(n0);
+    push_u64(n1);
+    push_u32(tensor_type);
+    push_u64(0);
+    while (buf.size() % 32) buf.push_back(0);
+    const uint64_t payload = tqllm::gguf_tensor_bytes(tensor_type, {n0, n1}, tensor_name);
+    buf.resize(buf.size() + size_t(payload), 0);
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream out(path, std::ios::binary);
+    out.write(buf.data(), std::streamsize(buf.size()));
+}
+
+static void check_split_ngram_fallback() {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / ("tqllm_gsq_rco_split_" + std::to_string(::getpid()));
+    fs::remove_all(tmp);
+    const fs::path s0 = tmp / "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf";
+    const fs::path s1_q8 = tmp / "ngram" / "Qwen4-35B-A3B-ngram-Q8_0.gguf";
+    const fs::path s1_bf16 = tmp / "ngram" / "Qwen4-35B-A3B-ngram-BF16.gguf";
+    write_dummy_split_gguf(s0, 0, 2, 2, "token_embd.weight", GgmlType::GGML_BF16, 32, 2);
+    write_dummy_split_gguf(s1_q8, 1, 2, 2, "per_layer_token_embd.weight", GgmlType::GGML_Q8_0, 32, 2);
+    write_dummy_split_gguf(s1_bf16, 1, 2, 2, "per_layer_token_embd.weight", GgmlType::GGML_BF16, 32, 4);
+    try {
+        const auto paths = tqllm::gguf_split_paths(s0.string());
+        if (paths.size() != 2 || paths[0] != s0.string() || paths[1] != s1_q8.string()) {
+            printf("   FAIL split ngram fallback: got %zu paths\n", paths.size());
+            ++failures;
+        }
+        const auto opened = tqllm::gguf_open(s0.string());
+        if (opened.tensors.size() != 2 || !opened.tensors.count("per_layer_token_embd.weight") ||
+            opened.tensors.at("per_layer_token_embd.weight").type != GgmlType::GGML_Q8_0) {
+            printf("   FAIL gguf_open ngram fallback tensors=%zu\n", opened.tensors.size());
+            ++failures;
+        }
+        // Canonical -00002-of-00002.gguf takes precedence when present.
+        const fs::path s1_canon = tmp / "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf";
+        write_dummy_split_gguf(s1_canon, 1, 2, 2, "per_layer_token_embd.weight", GgmlType::GGML_BF16, 32, 2);
+        const auto canon_paths = tqllm::gguf_split_paths(s0.string());
+        if (canon_paths.size() != 2 || canon_paths[1] != s1_canon.string()) {
+            printf("   FAIL split canonical precedence\n");
+            ++failures;
+        }
+        printf("   ngram split shard fallback: OK\n");
+    } catch (const std::exception & e) {
+        printf("   FAIL split ngram fallback threw: %s\n", e.what());
+        ++failures;
+    }
+    fs::remove_all(tmp);
+}
+
 int main() {
     check_layout_matches_legacy();
     check_real_file();
+    check_split_ngram_fallback();
     if (failures) {
         printf("\nFAIL: %d check(s)\n", failures);
         return 1;

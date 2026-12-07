@@ -88,6 +88,7 @@ size_t MappedGguf::warm_tensor(const std::string & name, int threads) const {
         }
     });
     for (auto & t : pool) t.join();
+    if (done == v.size) warmed_.insert(name);
     return done;
 }
 void MappedGguf::advise_random(const std::string & name) const {
@@ -165,7 +166,7 @@ std::vector<float> MappedGguf::gather_rows(const std::string & name, const std::
     const auto & t = file_.tensors.at(name);
     if (t.gather) {
         if (t.ne.size() != 2) throw std::runtime_error("GGUF row gather: not a 2-D tensor");
-        for (auto row : rows) if (row >= t.ne[1]) throw std::runtime_error("GGUF row gather: row out of range");
+        for (auto row : rows) if (row >= t.ne[1]) throw std::runtime_error("GGUF row gather: row out of range (" + name + " row " + std::to_string(row) + " >= " + std::to_string(t.ne[1]) + ")");
         std::vector<float> result(rows.size() * size_t(t.ne[0]));
         t.gather(rows, result.data());
         return result;
@@ -177,7 +178,7 @@ std::vector<float> MappedGguf::gather_rows(const std::string & name, const std::
         t.ne[0] > std::numeric_limits<size_t>::max() / sizeof(float) ||
         rows.size() > std::numeric_limits<size_t>::max() / sizeof(float) / t.ne[0])
         throw std::runtime_error("GGUF row gather: output size overflow");
-    for (auto row : rows) if (row >= t.ne[1]) throw std::runtime_error("GGUF row gather: row out of range");
+    for (auto row : rows) if (row >= t.ne[1]) throw std::runtime_error("GGUF row gather: row out of range (" + name + " row " + std::to_string(row) + " >= " + std::to_string(t.ne[1]) + ")");
     const auto data = folder_ ? tensor(name) : checked(t);  // a folder's built tensor (token embedding): built once
     const size_t stride = size_t(t.ne[0] / block * bytes);
     std::vector<float> result(rows.size() * size_t(t.ne[0]));
@@ -190,7 +191,8 @@ std::vector<float> MappedGguf::gather_rows(const std::string & name, const std::
     // prefill chunks gather many scattered rows (per-layer embeddings: 16 per token) from the mapped file: split them;
     // a several-sequence decode step (np 8: ~512 per-layer rows) too, in parts of at least 64 rows (each row dequantises
     // the same way in any part, so the result does not change)
-    const size_t cores = std::max(1u, std::thread::hardware_concurrency());
+    // (hardware_concurrency reads /sys/devices/system/cpu/online: once, not at every decode step's gather)
+    static const size_t cores = std::max(1u, std::thread::hardware_concurrency());
     const size_t threads = rows.size() >= 4096 ? std::min<size_t>(16, cores) : std::min<size_t>({8, cores, rows.size() / 64});
     // Hints belong to this mapping, so reopening another model at a reused address gets its own advice.
     if (!folder_ && t.bytes >= (uint64_t(1) << 30)) {
@@ -199,7 +201,7 @@ std::vector<float> MappedGguf::gather_rows(const std::string & name, const std::
             std::lock_guard<std::mutex> hold(mapping_->advice_mutex);
             if (mapping_->random_tables.insert(base).second) mapping_->file.advise_random(base, data.size);
         }
-        if (threads <= 1 && rows.size() > 1)
+        if (gather_row_hints(true, warmed_.count(name) > 0, threads, rows.size()))
             for (auto row : rows) mapping_->file.prefetch(base + size_t(row) * stride, stride);
     }
     if (threads <= 1) { part(0, rows.size()); return result; }
