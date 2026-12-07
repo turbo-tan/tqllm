@@ -24,6 +24,7 @@ struct Pipe : tqllm::ByteChannel {
 struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     std::ostringstream o;
     size_t image_pointers = 0;
+    bool reject_images = false, images_pending = false;
     uint32_t step(uint32_t id, uint32_t pos, bool s, float *) override { o << "step " << id << ' ' << pos << ' ' << s << '\n'; return id + 1; }
     void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override {
         o << "verify " << pos;
@@ -38,6 +39,8 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     int slots() const override { return 4; }
     void select_slot(int s) override { o << "slot " << s << '\n'; }
     void set_prompt_images(const std::vector<PromptImage> & ims) override {  // geometry only: the rows stay on rank 0
+        if (reject_images && !ims.empty()) throw std::runtime_error("image attachment failed");
+        images_pending = !ims.empty();
         o << "images";
         for (const auto & im : ims) {
             o << ' ' << im.at << ':' << im.nx << 'x' << im.ny << ':' << im.key;
@@ -114,6 +117,20 @@ int main() {
     threw = false;
     try { r0.commit(1); } catch (const std::exception &) { threw = true; }
     check(threw, "no calls after stop");
+
+    auto image_pipe = std::make_shared<Pipe>();
+    auto * rejecting = new Log, * image_follower = new Log;
+    rejecting->reject_images = true;
+    tqllm::LockstepEngine source(std::unique_ptr<tqllm::Engine>(rejecting), image_pipe, 0);
+    tqllm::LockstepEngine follower(std::unique_ptr<tqllm::Engine>(image_follower), image_pipe, 1);
+    threw = false;
+    try { source.set_prompt_images({{2, 1, 1, rows, 123}}); }
+    catch (const std::exception & e) { threw = std::string(e.what()) == "image attachment failed"; }
+    source.stop_followers();
+    follower.follow();
+    check(threw && !image_follower->images_pending &&
+          image_follower->o.str() == "images 2:1x1:123\nimages\n",
+          "a failed attachment clears the follower's pending images without aborting its slot");
 
     auto bad_pipe = std::make_shared<Pipe>();
     tqllm::LockstepEngine bad_rank(std::make_unique<Log>(), bad_pipe, 1);

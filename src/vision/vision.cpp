@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -45,11 +46,23 @@ void cb(cublasStatus_t s) {
     if (s != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("vision: cuBLAS error " + std::to_string(int(s)));
 }
 
+struct DeviceOutOfMemory : std::runtime_error { using std::runtime_error::runtime_error; };
+
 struct Dev {
     void * p = nullptr;
     size_t n = 0;
     Dev() = default;
-    explicit Dev(size_t bytes) : n(bytes) { ck(cudaMalloc(&p, bytes)); }
+    explicit Dev(size_t bytes) : n(bytes) {
+        const auto error = cudaMalloc(&p, bytes);
+        if (error == cudaErrorMemoryAllocation) {
+            size_t free = 0, total = 0;
+            const auto info = cudaMemGetInfo(&free, &total);
+            throw DeviceOutOfMemory(std::string("vision: ") + cudaGetErrorString(error) + " allocating " +
+                                    std::to_string(bytes) + " bytes" +
+                                    (info == cudaSuccess ? " (" + std::to_string(free) + " bytes free)" : ""));
+        }
+        ck(error);
+    }
     Dev(Dev && o) noexcept : p(o.p), n(o.n) { o.p = nullptr, o.n = 0; }
     Dev & operator=(Dev && o) noexcept {
         std::swap(p, o.p);
@@ -227,11 +240,11 @@ public:
         return vision_encode_need(shape(), (im.w / patch) * (im.h / patch));
     }
 
-    const float * encode(const VisionImage & im, int & nx, int & ny) override {
+    const float * encode(const VisionImage & im, int & nx, int & ny, const MakeRoom & make_room) override {
         // a failed encode (cudaMalloc out of memory, a cuBLAS error) gives its buffers back too: they were held until the
         // next image, beside the prefill that the failed request's caller may still run
         try {
-            return encode_impl(im, nx, ny);
+            return encode_impl(im, nx, ny, make_room);
         } catch (...) {
             (void) cudaStreamSynchronize(st);
             (void) cudaGetLastError();
@@ -242,7 +255,7 @@ public:
     }
 
 private:
-    const float * encode_impl(const VisionImage & im, int & nx, int & ny) {
+    const float * encode_impl(const VisionImage & im, int & nx, int & ny, const MakeRoom & make_room) {
         const int pw = im.w / patch, ph = im.h / patch;
         if (pw % merge || ph % merge || pw <= 0 || ph <= 0) throw std::runtime_error("vision: image not aligned");
         const int N = pw * ph, kk = 3 * patch * patch, D = n_embd, hd = D / n_head;
@@ -286,7 +299,21 @@ private:
                         for (int i = 0; i < D; ++i)
                             pe[i] = a[i] * (1 - ddx) * (1 - ddy) + b[i] * ddx * (1 - ddy) + c[i] * (1 - ddx) * ddy + d[i] * ddx * ddy;
                     }
-        reserve(N);
+        const size_t need = encode_bytes(im);
+        if (make_room) make_room(need, 0);
+        try {
+            reserve(N);
+        } catch (const DeviceOutOfMemory & error) {
+            if (!make_room) throw;
+            // free estimates miss allocator rounding and fragmentation: drop the partial buffers, ask for more, once
+            constexpr size_t retry_headroom = size_t(512) << 20;
+            std::fprintf(stderr, "tqllm: %s; retrying with %zu MiB more headroom\n", error.what(), retry_headroom >> 20);
+            (void) cudaGetLastError();
+            release_scratch();
+            d_out = Dev();
+            make_room(need, retry_headroom);
+            reserve(N);
+        }
         ck(cudaMemcpyAsync(d_cols.p, cols.data(), cols.size() * 4, cudaMemcpyHostToDevice, st));
         ck(cudaMemcpyAsync(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice, st));
         ck(cudaMemcpyAsync(d_t.p, pos_e.data(), pos_e.size() * 4, cudaMemcpyHostToDevice, st));

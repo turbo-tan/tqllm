@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,7 +30,10 @@ public:
     virtual size_t encode_bytes(const VisionImage &) const = 0;
     // embeddings [nx * ny][embd()] FP32 on the device, row-major over the nx x ny output grid; valid until the next call.
     // The per-image buffers are freed before it returns, also when it throws (out of memory included).
-    virtual const float * encode(const VisionImage &, int & nx, int & ny) = 0;
+    // make_room(need, extra): called with encode_bytes() before the buffers are allocated (extra 0), and once more with
+    // extra headroom after a failed allocation, before the single retry.
+    using MakeRoom = std::function<void(size_t need_bytes, size_t extra_headroom)>;
+    virtual const float * encode(const VisionImage &, int & nx, int & ny, const MakeRoom & make_room = {}) = 0;
 };
 
 // JPEG / PNG / BMP / GIF (first frame) / ... -> RGB8; false if the bytes are not an image

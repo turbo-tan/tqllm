@@ -95,9 +95,10 @@ struct Engine {
     virtual void spec_abort(int s) { (void) s; }
     // Image embeddings for the next spec_begin on the active slot: prompt tokens [at, at + nx * ny) are the image's
     // placeholders; emb: device FP32 [nx * ny][hidden], row-major over the nx x ny grid, complete when called.
+    // An empty list clears pending images without touching the cached prompt.
     using PromptImage = Model::PromptImage;
-    virtual void set_prompt_images(const std::vector<PromptImage> &) {
-        throw std::runtime_error("this model does not take images");
+    virtual void set_prompt_images(const std::vector<PromptImage> & images) {
+        if (!images.empty()) throw std::runtime_error("this model does not take images");
     }
     // Device memory for work beside the engine between requests (the vision encoder's per-image buffers): an engine that
     // keeps expert banks releases its least recently used banks until `bytes` are free and returns how many it released

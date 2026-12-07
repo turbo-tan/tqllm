@@ -32,7 +32,7 @@ struct MockDevice {
         o.lru_layers = [this] { std::vector<int> v; for (int l : lru) if (banks.count(l)) v.push_back(l); return v; };
         o.bank_bytes = [this](int) { return bank; };
         o.release = [this](int l) { banks.erase(l); };
-        o.refill = [this](int l) { if (free() < bank) throw std::runtime_error("out of memory"); banks.insert(l); ++refills; };
+        o.refill = [this](int l) { if (free() < bank) throw std::runtime_error("out of memory"); banks.insert(l); ++refills; return true; };
         o.free_bytes = [this] { return free(); };
         return o;
     }

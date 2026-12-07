@@ -135,6 +135,21 @@ static void run() {
     check(cudaStreamCreateWithFlags(&copies, cudaStreamNonBlocking));
     {
         {
+            MixedExpertCache full_capacity(layers, experts, hidden, ff, experts, budget, source, nullptr);
+            full_capacity.set_prepacked([&](int l, int id) { return blocks[l * experts + id]; }, true);
+            selected = &full_capacity;
+            compare(0, {0, 1, 2, 3, 4, 4});
+            full_capacity.release_bank(0);
+            compare(0, {0, 0});
+            std::vector<int> slot_of;
+            require(full_capacity.slots(0) == experts && !full_capacity.full_bank(0, slot_of),
+                    "a one-expert refill must not qualify as fully resident");
+            compare(0, {1, 4, 0, 0});
+            require(full_capacity.resident(0, 1) && full_capacity.resident(0, 4),
+                    "a packed bank with spare slots can load routed misses without streaming");
+            selected = &cache;
+        }
+        {
             MixedExpertCache current(layers, experts, hidden, ff, slots, budget, source, nullptr);
             current.set_prepacked([&](int l, int id) { return blocks[l * experts + id]; }, true);
             current.set_miss_stream(misses); selected = &current;
@@ -377,6 +392,19 @@ static void run() {
         require(refused, "per-layer slots changed after the first bank");
         selected = &cache;
         std::puts("per-layer slots 2/5/3/4: byte-exact projections / own limit / set-once PASS");
+    }
+    {
+        MixedExpertCache fixed(layers, experts, hidden, ff, slots, budget, source, nullptr);
+        fixed.prepare(0, {0, 1});
+        fixed.release_bank(0);
+        const int cap = fixed.temporary_bank_slots(0, 1);
+        require(cap == 1, "borrowed prefill should select a temporary one-slot bank");
+        fixed.prepare(0, {0}, cap);
+        require(fixed.slots(0) == 1, "prefill did not use the capped bank");
+        fixed.release_bank(0);
+        fixed.prepare(0, {0});
+        require(fixed.slots(0) == slots, "prefill overwrote the fixed bank's decode capacity");
+        std::puts("temporary fixed-bank cap restores on refill PASS");
     }
     {   // regrow after a long prompt: every bank built at its floor grows to its target with the experts it held, and no
         // layer is left without a bank (old: regrow released the banks for "the next prepare" to rebuild, the refill took
