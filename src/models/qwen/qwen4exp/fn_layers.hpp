@@ -246,7 +246,7 @@ inline std::unique_ptr<tqllm_cuda::QsaGather> & host_gather(int layer) {
 }
 inline void make_host_gather(const Checkpoint & checkpoint, int layer) {
     auto & gather = host_gather(layer); if (gather) return;
-    const auto & kvf = kv_fmt(&checkpoint);
+    const auto & kvf = attn_kv_fmt(checkpoint, layer);
     const size_t k_row = kvf.key_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
     const size_t v_row = kvf.value_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
     PersistentAlloc keep;
@@ -314,7 +314,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     const int pos = carry ? carry->len : 0;
     const size_t row = size_t(kvheads) * dim;
     const int cap = carry ? kv_cap(*carry, checkpoint.rt.kv_capacity) : 0;
-    const auto & kvf = kv_fmt(&checkpoint);
+    const auto & kvf = attn_kv_fmt(checkpoint, layer);
     const auto k_kind = fn_kv_kind(kvf, true), v_kind = fn_kv_kind(kvf, false);
     const bool quant_kv = k_kind != tqllm_cuda::QsaKvKind::Bf16 || v_kind != tqllm_cuda::QsaKvKind::Bf16;
     const size_t k_row_bytes = kvf.key_bytes(1, kvheads, dim), v_row_bytes = kvf.value_bytes(1, kvheads, dim);
@@ -471,7 +471,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                     att.keys = gather->keys(); att.values = gather->values(); att.positions = gather->positions();
                     att.first_cells = nb * sel.width + 1;  // renumbered cells all lie below this; the causal cut is already applied
                 }
-                kv_fmt(&checkpoint).attend_selected(att);
+                kvf.attend_selected(att);
             }
         } else if (d_par) {
             const __nv_bfloat16 * dk = quant_kv ? carry->dense_k->p : carry->k->p;

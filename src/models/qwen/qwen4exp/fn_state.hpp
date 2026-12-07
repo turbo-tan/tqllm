@@ -109,6 +109,13 @@ inline const tqllm::KvFormat & kv_fmt(const Checkpoint * cp = nullptr) {
     }();
     return *f;
 }
+// The K/V format of one layer's attention rows: the trunk's (rt.kv_fmt), except the MTP block (layer == layers), which
+// keeps BF16 rows whatever the trunk uses (mtp_kv_prefill writes them so; state export / import move them so). Reading
+// those rows as qsa-q8 / qsa-q8q4 (the automatic pick for long contexts) made every MTP draft after a long prompt wrong.
+inline const tqllm::KvFormat & attn_kv_fmt(const Checkpoint & cp, int layer) {
+    static const tqllm::KvFormat * bf16 = tqllm::kv_format("bf16");
+    return layer >= cp.config.layers ? *bf16 : kv_fmt(&cp);
+}
 inline tqllm_cuda::QsaKvKind fn_kv_kind(const tqllm::KvFormat & f, bool is_key) {
     const char * n = f.name();
     if (std::string(n) == "qsa-q8") return tqllm_cuda::QsaKvKind::Q8;

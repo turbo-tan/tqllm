@@ -136,7 +136,7 @@ bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend) {
     lap("room");
     try {
         ck(cudaDeviceSynchronize());  // the QSA host mirrors' queued copies have landed
-        auto grow = [&](AttentionState & a) {
+        auto grow = [&](AttentionState & a, size_t k_row, size_t v_row) {
             if (a.k && !a.k->grow(size_t(cap) * k_row, size_t(a.len) * k_row)) return false;
             if (a.v && !a.v->grow(size_t(cap) * v_row, size_t(a.len) * v_row)) return false;
             if (a.qsa) {  // the indexer keys in a larger indexer: the same cells, blocks and ring tail (import_cells)
@@ -148,8 +148,9 @@ bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend) {
             a.cap = cap;
             return true;
         };
-        for (auto & a : m.att) if (!grow(a)) return false;
-        if (!grow(m.mtp_att)) return false;
+        for (auto & a : m.att) if (!grow(a, k_row, v_row)) return false;
+        const auto & mkf = attn_kv_fmt(cp, c.layers);  // the MTP block's rows stay BF16
+        if (!grow(m.mtp_att, mkf.key_bytes(1, cp.attention_kvheads, cp.attention_dim), mkf.value_bytes(1, cp.attention_kvheads, cp.attention_dim))) return false;
         lap("K/V + indexers");
     } catch (const std::exception & e) {
         std::fprintf(stderr, "tqllm: prompt cache: growing the kept K/V failed (%s)\n", e.what());
