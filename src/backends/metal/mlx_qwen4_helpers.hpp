@@ -68,13 +68,14 @@ inline mlx::core::array dequant_q4matrix_f16(const Qwen4Matrix& m) {
     if (m.gguf) {
         if (const auto* a = std::get_if<mx::array>(&*m.gguf)) return mx::astype(*a, mx::float16);
         if (const auto* kq = std::get_if<KQuantWeights>(&*m.gguf)) return mx::astype(kquant_dequant(*kq), mx::float16);
+        // the Q8_0 / Q6_K kernels take FP32 input: decode by multiplying with an FP32 identity
         if (const auto* q8 = std::get_if<Q8Weights>(&*m.gguf)) {
             const int cols = q8->blocks.shape(1) * 32;
-            return mx::astype(mx::transpose(q8_matmul(*q8, mx::eye(cols, mx::float16))), mx::float16);
+            return mx::astype(mx::transpose(q8_matmul(*q8, mx::eye(cols, mx::float32))), mx::float16);
         }
         if (const auto* q6 = std::get_if<Q6Weights>(&*m.gguf)) {
             const int cols = q6->blocks.shape(1) * 256;
-            return mx::astype(mx::transpose(q6_matmul(*q6, mx::eye(cols, mx::float16))), mx::float16);
+            return mx::astype(mx::transpose(q6_matmul(*q6, mx::eye(cols, mx::float32))), mx::float16);
         }
         throw std::runtime_error("qwen4 MLX: unsupported GGUF QSA indexer projection type");
     }
