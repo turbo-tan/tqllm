@@ -12,6 +12,9 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   draft was rejected, also on later short requests (RTX 3090, 200K context, 32K-token prompt: 3 of 596 drafts kept,
   108.8 tok/s; now 331 of 600, 207.1 tok/s; same text). The MTP block's attention now reads BF16, and a kept sequence
   grows its MTP rows at the BF16 stride.
+- Flash-Next / Qwen4: make room for the image encoder before prefill when a long cached conversation fills device
+  memory. Only the serving rank borrows VRAM from its expert banks. If CUDA still cannot allocate the image workspace,
+  release its partial buffers and retry once with more headroom, keeping the image resolution.
 
 ## 2.1.2 (2026-12-06)
 

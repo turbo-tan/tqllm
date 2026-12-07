@@ -933,6 +933,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               });
               if (tiled) {
                   ck(cudaDeviceSynchronize());
+                  f.expert_banks_tiled_in_place = true;
                   f.packed.tiled = true; tqllm_cuda::set_tiled_experts(true); run.tile_experts = true;
                   std::fprintf(stderr, "tqllm: resident expert banks tiled in place: %d tiled, %d in a format without tiles, %.1f s\n",
                                tiled, kept, std::chrono::duration<double>(pclk::now() - t1).count());

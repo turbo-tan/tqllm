@@ -146,17 +146,14 @@ public:
         std::function<std::vector<int>()> lru_layers;        // layers with a bank, least recently used first
         std::function<size_t(int)> bank_bytes;               // device bytes of that layer's bank
         std::function<void(int)> release;                    // free the bank
-        std::function<void(int)> refill;                     // rebuild it (may throw: out of memory)
+        std::function<bool(int)> refill;                     // true if rebuilt; may throw (out of memory)
         std::function<size_t()> free_bytes;                  // device bytes free now
     };
     enum class State { Idle, Borrowed, BuffersReleased, Refilled };
 
     explicit BankLedger(Ops ops) : ops_(std::move(ops)) {}
 
-    // Releases banks until `release_bytes` of device memory came back; returns the layers released (prefill streams all
-    // of their experts). With mode All the layers that have no bank (released by regrow at the request start) join them:
-    // the refill after the prompt rebuilds every layer from one free-memory share, instead of some banks built mid-prompt
-    // at whatever the history left free (12 GB: the same 16K prompt twice gave different text).
+    // Missing banks with known layouts stay lent until the refill: their bytes are already included in free memory.
     std::vector<int> borrow(size_t release_bytes, BorrowMode mode, int count = 0, size_t need_bytes = 0,
                             const std::vector<int> & bankless = {}) {
         if (state_ != State::Idle && state_ != State::Refilled) throw std::logic_error("BankLedger::borrow: previous request not refilled");
@@ -172,7 +169,7 @@ public:
         while (ops_.free_bytes() < need_bytes && mode != BorrowMode::Count && next < lru.size()) {
             const int l = lru[next++]; borrowed_.push_back(l); borrowed_bytes_ += ops_.bank_bytes(l); ops_.release(l);
         }
-        if (mode == BorrowMode::All) for (int l : bankless) if (!borrowed(l)) borrowed_.push_back(l);
+        for (int l : bankless) if (!borrowed(l)) borrowed_.push_back(l);
         if (ops_.free_bytes() < need_bytes)
             throw std::runtime_error("prefill plan: " + std::to_string(need_bytes >> 20) + " MB needed, " +
                                      std::to_string(ops_.free_bytes() >> 20) + " MB free after releasing " + std::to_string(next) + " banks");
@@ -203,7 +200,7 @@ public:
         for (; i < borrowed_.size(); ++i) {
             const int l = borrowed_[i];
             if (keep_free && ops_.free_bytes() < keep_free + ops_.bank_bytes(l)) break;
-            try { ops_.refill(l); ++done; } catch (const std::exception &) { i = borrowed_.size(); break; }
+            try { if (ops_.refill(l)) ++done; } catch (const std::exception &) { i = borrowed_.size(); break; }
         }
         refilled_ += done;
         if (keep_free && i < borrowed_.size()) { borrowed_.erase(borrowed_.begin(), borrowed_.begin() + long(i)); return done; }
