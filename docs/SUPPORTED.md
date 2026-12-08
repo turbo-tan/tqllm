@@ -6,7 +6,7 @@ Checked on the release build: the model loads and answers fixed questions correc
 
 | Model | Files tqLLM loads | Hardware | Last check |
 |---|---|---|---|
-| Qwen4-35B-A3B | Unsloth UD-IQ4_XS; TQ_XS; llama.cpp / Unsloth GGUFs on a Mac | RTX 3090 (UD-IQ4_XS); Tesla V100 16 GB (TQ_XS); Apple Silicon | gate rows for 3090 and V100; Mac 5/5 to 256K (2.0.0). RTX 5060 Ti and GB10: speeds in [Benchmarks](BENCHMARKS.md), no gate row listed |
+| Qwen4-35B-A3B | Unsloth UD-IQ4_XS; TQ_XS; MLX MXFP4 on a Mac | RTX 3090 (UD-IQ4_XS); Tesla V100 16 GB (TQ_XS); Apple Silicon (MXFP4) | gate rows for 3090 and V100; M5 Pro, MXFP4: 5/5 known answers (2.1.0). RTX 5060 Ti and GB10: speeds in [Benchmarks](BENCHMARKS.md), no gate row listed |
 | Qwen3.8-27B and fine-tunes (e.g. Qwopus3.8) | TQ3_4S, TQ_L / TQ4, K-quant and IQ GGUFs; EXL3 folders; DFlash2 and MTP drafters | NVIDIA, 16 GB and up; DGX Spark / GB10 | unit tests; model check from 1.6.0 |
 | Qwen3.8-27B on a Mac | mlx-community 4-bit, TQ_L, QSA files ([Mac guide](guides/mac.md)) | Apple Silicon (48 GB tested) | unit tests; model check from 1.6.0 |
 | Inkling-2-Mini (26B looped MoE, 3.4B active) | the official checkpoint folder (NVFP4 / MXFP8 experts, BF16 dense); llama.cpp `inkling2_loop` GGUFs | NVIDIA 16 GB and up; DGX Spark / GB10; Apple Silicon (48 GB tested); AMD RX 580 8 GB + 64 GB RAM (Vulkan, GGUF) | passed (exact KLD gate on 3090, GB10, M5 Pro) |

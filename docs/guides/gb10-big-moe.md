@@ -42,5 +42,5 @@ hf download vcruz305/MiniMax-M3.1-Flash-EXL3-SAGE-2.15bpw --local-dir minimax
 ## Using them
 
 Both serve the same OpenAI-compatible and Anthropic-compatible APIs as every tqLLM model
-(`http://localhost:8086/v1`), and the monitor at `http://localhost:8086/`. See [coding agents](coding-agents.md) to
+(`http://localhost:8086/v1`), and the monitor at `http://localhost:8086/monitor`. See [coding agents](coding-agents.md) to
 point an agent at them.

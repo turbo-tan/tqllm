@@ -90,7 +90,7 @@ DYLD_LIBRARY_PATH="$HOME/.local/mlx-tqllm/lib" ./build/tqserve \
   --context 262144 --port 8086
 ```
 
-Open `http://localhost:8086/` for the monitor; applications use `http://localhost:8086/v1`.
+Open `http://localhost:8086/` to chat and `/monitor` for the monitor; applications use `http://localhost:8086/v1`.
 
 - `--exact on` is the default. On an M5 (GPU Neural Accelerators) greedy output with the drafter is the same as plain
   decoding, token for token. On M1-M4 the drafter's multi-token verify uses different Metal kernels from one-token decode,

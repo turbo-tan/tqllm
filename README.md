@@ -60,7 +60,7 @@ Also: [Docker, source build and your own GGUF](docs/guides/quickstart.md) | [Win
 
 | Model | Runs on | Get it |
 |---|---|---|
-| Qwen4-35B-A3B | RTX 3090, Tesla V100 16 GB, Apple Silicon | [Unsloth GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-IQ4_XS) |
+| Qwen4-35B-A3B | RTX 3090, Tesla V100 16 GB, Apple Silicon (MLX MXFP4) | [Unsloth GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-IQ4_XS) |
 | Qwen3.8-27B | NVIDIA 16 GB and up, GB10, Apple Silicon | downloaded by `tqllm`; [files](https://huggingface.co/YTan2000/Qwen3.8-27B-TQ) |
 | Qwen3.8-Flash-Next (125B MoE) | 24 GB GPU + 64 GB RAM, GB10 | `tqllm serve --flash-next`; [files](https://huggingface.co/YTan2000/Qwen3.8-Flash-Next-tqLLM) |
 | Inkling-2-Mini | NVIDIA 16 GB and up, GB10, Apple Silicon, RX 580 (Vulkan) | [guide](docs/models/inkling2.md) |

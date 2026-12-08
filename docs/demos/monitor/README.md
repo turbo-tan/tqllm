@@ -22,7 +22,7 @@ cmake --build build --target tqserve -j4
 ./build/tqserve --model models/model.gguf --port 8086
 ```
 
-1. Open **http://localhost:8086/** or **http://localhost:8086/monitor**. No extra port is required.
+1. Open **http://localhost:8086/monitor** (`/` is the chat page). No extra port is required.
 2. Send a long prompt in the chat panel, or call `/v1/chat/completions` from your client. The dashboard observes both.
 3. During prefill, watch completed/total prompt tokens and **PREFILL RATE**. The rate appears after a chunk finishes. Prefill and output rates stay visible together in the same card after generation starts and after completion. Cached-prefix tokens count toward progress, but not throughput.
 4. Select a request in the history and use **Pin as reference** to compare it with another request.
