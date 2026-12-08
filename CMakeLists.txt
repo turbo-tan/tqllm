@@ -822,12 +822,16 @@ if(TQLLM_CUDA)
   target_include_directories(test-mmq-build-tiles PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-mmq-build-tiles PRIVATE tqllm CUDA::cudart)
   add_test(NAME mmq_build_tiles COMMAND test-mmq-build-tiles)
-  set_tests_properties(mmq_build_tiles PROPERTIES SKIP_RETURN_CODE 77)
-  find_program(TQLLM_COMPUTE_SANITIZER compute-sanitizer HINTS ${CUDAToolkit_BIN_DIR})
-  if(TQLLM_COMPUTE_SANITIZER)  # the same list under the race checker: a hazard between the warps fails the test
-    add_test(NAME mmq_build_tiles_racecheck COMMAND ${TQLLM_COMPUTE_SANITIZER} --tool racecheck --error-exitcode 1
-             $<TARGET_FILE:test-mmq-build-tiles>)
-    set_tests_properties(mmq_build_tiles_racecheck PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(mmq_build_tiles PROPERTIES SKIP_RETURN_CODE 77)  # no CUDA device
+  # Finding the tool does not mean the driver or container can run it. Enable explicitly on a validation host.
+  option(TQLLM_TEST_RACECHECK "Register the CUDA MMQ tile racecheck test (requires Compute Sanitizer)" OFF)
+  if(TQLLM_TEST_RACECHECK)
+    find_program(TQLLM_COMPUTE_SANITIZER compute-sanitizer HINTS ${CUDAToolkit_BIN_DIR} REQUIRED)
+    add_test(NAME mmq_build_tiles_racecheck COMMAND ${CMAKE_COMMAND}
+             -DTEST_BINARY=$<TARGET_FILE:test-mmq-build-tiles> -DSANITIZER=${TQLLM_COMPUTE_SANITIZER}
+             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/mmq_racecheck.cmake)
+    set_tests_properties(mmq_build_tiles_racecheck PROPERTIES RUN_SERIAL TRUE TIMEOUT 180
+                         SKIP_REGULAR_EXPRESSION "mmq_build_tiles: no CUDA device")
   endif()
   add_executable(test-norm-rope-tab tests/norm_rope_tab.cu)
   target_include_directories(test-norm-rope-tab PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
