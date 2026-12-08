@@ -887,6 +887,30 @@ void test_combine_norm_and_router() {
                 for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_mlx_prefill(x2k, ids2k, wts2k, eg[i], eu[i], ed[i], sh2k));
                 return ys;
             }, 3);
+            bench_vec("pp2k_8x_moe_nax_skew", [&]() {
+                std::vector<mx::array> ys;
+                for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_nax_prefill(x2k, ids2k, wts2k, ng[i], nu[i], nd[i], sh2k));
+                return ys;
+            }, 3);
+            {
+                std::vector<uint32_t> sk4(4096 * 8);
+                uint32_t h4 = 1357924680u;
+                for (auto& e : sk4) {
+                    h4 ^= h4 << 13; h4 ^= h4 >> 17; h4 ^= h4 << 5;
+                    const float u = float(h4 & 0xffffff) / 16777216.0f;
+                    e = std::min(255u, uint32_t(256.0f * (1.0f - std::sqrt(1.0f - u))));
+                }
+                auto ids4k = mx::array(sk4.data(), {4096, 8}, mx::uint32);
+                auto wts4k = mx::ones({4096, 8}, mx::float32);
+                auto sh4k = mx::ones({4096, 2048}, mx::float32);
+                auto x4k = mx::ones({4096, 2048}, mx::float32);
+                mx::eval(ids4k, wts4k, sh4k, x4k);
+                bench_vec("pp4k_8x_moe_nax_skew", [&]() {
+                    std::vector<mx::array> ys;
+                    for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_nax_prefill(x4k, ids4k, wts4k, ng[i], nu[i], nd[i], sh4k));
+                    return ys;
+                }, 3);
+            }
             // the same chunk stage by stage (inputs of each stage precomputed): plan (sort + tiles), gate/up, down, combine
             std::vector<Qwen4MoePrefillPlan> pls;
             std::vector<mx::array> acts, dns;
