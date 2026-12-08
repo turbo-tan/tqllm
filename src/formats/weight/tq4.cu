@@ -303,10 +303,6 @@ static void iq4l_launch(const uint8_t * w, const __half * sc, const __half * xh,
     if (ncols <= 8) by_pf(std::integral_constant<int, 8>{});
     else by_pf(std::integral_constant<int, 16>{});
 }
-void iq4l_matvec_bf16(const uint8_t * w, const __half * sc, const __half * xh, __nv_bfloat16 * y, int rows, int k, int ncols,
-                      int pf, cudaStream_t s, int ldy) {
-    iq4l_launch(w, sc, xh, y, rows, k, ncols, pf, s, ldy);
-}
 void iq4l_matvec(const uint8_t * w, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols, int pf,
                  cudaStream_t s) {
     iq4l_launch(w, sc, xh, y, rows, k, ncols, pf, s, rows);

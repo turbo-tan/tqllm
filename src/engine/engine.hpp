@@ -83,12 +83,17 @@ struct Engine {
     // then passes 0 unless --draft-max fixes the depth
     virtual bool adaptive_depth() const { return false; }
     virtual bool incremental() const { return false; }  // spec_begin / spec_advance work (chunked prefill), drafter or not
+    virtual bool has_chunked_prefill() const { return false; }
     virtual void select_slot(int s) {
         if (s != 0) throw std::runtime_error("this model has a single slot");
     }
     virtual void spec_begin(const std::vector<uint32_t> &, uint32_t, int) {
         throw std::runtime_error("incremental speculative decoding not supported for this model");
     }
+    virtual void spec_prefill_begin(const std::vector<uint32_t> & prompt, uint32_t count, int drafts) {
+        spec_begin(prompt, count, drafts);
+    }
+    virtual bool spec_prefill_step() { return false; }
     virtual bool spec_advance() { return false; }
     // a request in slot s failed (no spec_finish will follow): the slot stops counting as running; engines with
     // per-slot state drop it, since a failed step may have left it half written
@@ -127,6 +132,8 @@ struct Engine {
     virtual bool share_kept(const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) {
         return images.empty() ? share_kept(prompt) : false;
     }
+    // While idle: issue any background work queued by the last request (such as draining remaining expert-bank refills).
+    virtual void drain_idle() {}
     // While idle: `prefix` is what the slot's next prompt is expected to begin with (its last prompt plus the reply as the
     // client returns it). An engine that kept the last prompt's state may prefill the rest of the prefix now, so a next
     // prompt that does begin with it starts sooner; any other next prompt is served as if this was never called.
@@ -189,7 +196,8 @@ bool is_glm5next_gguf(const std::string & path);
 bool is_minimax_gguf(const std::string & path);
 // Inkling-2-Mini (HF folder, Inkling2LoopForConditionalGeneration), src/models/inkling2/loop; MTP from mtp.safetensors
 std::unique_ptr<Engine> make_inkling2_engine(const std::string & dir, uint32_t context, bool mtp, bool exact = true, const std::string & draft_model = {},
-                                            int expert_kernels = -1, int slots = 1);
+                                            int expert_kernels = -1, int slots = 1, bool turn_fast = false,
+                                            bool self_spec = false, const std::string & self_draft_adapter = {});
 // tensor parallelism over linked boxes: world ranks, rank 0 at peer:port (rank 0 listens there for the others)
 struct TpConfig { int rank = 0, world = 1; std::string peer; int port = 29600; };
 // draft: a DFlash2 GGUF (-md); slots: --np; tp: tensor parallel over boxes (rank 0 serves, rank 1 runs glm-gpu --tp-rank 1)

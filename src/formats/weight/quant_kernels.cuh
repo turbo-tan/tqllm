@@ -44,12 +44,18 @@ size_t mmq_act_bytes(int rows, int k);
 void mmq_quantize_act(const __half * x, int rows, int k, void * yq, cudaStream_t, bool ds4 = false);  // ds4: IQ1_S's scale + sum layout
 void mmq_quantize_act_rows(const __half * x, int rows, int k, const int * rows_of, const int * counts, int cap, int slots, void * yq, cudaStream_t, bool ds4 = false);
 int mmq_max_tiles(int cap, int slots);
+inline int mmq_device_tiles_bound(int total_assigns, int slots, int jb) {
+    return (jb > 0 && slots > 0 && total_assigns > 0) ? (total_assigns + slots * (jb - 1)) / jb : 0;
+}
+void mmq_build_resident_pass(const int * routed, int total_assigns, const int * slot_of, int experts,
+                             int cap, int * counts, int * groups, cudaStream_t);
+void mmq_build_tiles_device(const int * counts, int slots, int jb, int2 * tiles, int tiles_bound, cudaStream_t);
 size_t mmq_warm();  // load the MMQ kernels now; returns the device bytes it cost
 bool mmq_supports(int fmt, int k);
 bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tiled, int rows, int k, const int * counts,
                      const int * counts_host, const int * groups, int cap, int slots, int div, const void * yq, int ny,
                      __nv_bfloat16 * y, int2 * tiles, int tiles_cap, cudaStream_t,
-                     const __nv_bfloat16 * gate = nullptr, __half * act = nullptr);
+                     const __nv_bfloat16 * gate = nullptr, __half * act = nullptr, int total_assigns = 0);
 // TQFN_TILED: grouped expert kernels read lane-contiguous tiles (16 rows x 4 blocks); tile_expert_rows writes them.
 void set_tiled_experts(bool on);
 bool is_tiled_experts();
@@ -256,8 +262,6 @@ void iq4n_matvec_bf16(const uint8_t * w, const uint8_t * rec, const __half * xh,
 void iq4n_matvec(const uint8_t * w, const uint8_t * rec, const __half * xh, float * y, int rows, int k, int ncols, int pf,
                  cudaStream_t);
 // IQ4L: IQ4_NL in natural nibble order + FP16 scale per 32 weights, on the 16-row split-K kernel (<= 16 columns)
-void iq4l_matvec_bf16(const uint8_t * w, const __half * sc, const __half * xh, __nv_bfloat16 * y, int rows, int k, int ncols,
-                      int pf, cudaStream_t, int ldy = 0);
 void iq4l_matvec(const uint8_t * w, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols, int pf,
                  cudaStream_t);
 void iq4l_dequant_h(const uint8_t * w, const __half * sc, __half * out, int rows, int k, cudaStream_t);
@@ -400,6 +404,9 @@ void i8h_matvec_bf16(const int8_t * w8, const __half * sc, const __half * xh, __
 void topk16_big(const float * x, int len, int rows, float * vals, uint32_t * idx, void * scratch, cudaStream_t);
 void k6_rescore_argmax(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * xh,
                        const uint32_t * cand, int k, int ncols, uint32_t * out, cudaStream_t);
+// Fused merge of chunked top-16 candidates (from u4h_topk16_chunks / k3_topk16_chunks) + exact Q6_K rescore argmax.
+void k6_merge_rescore_argmax(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * xh,
+                             const void * scratch, int ncand, int k, int ncols, uint32_t * out, cudaStream_t);
 // argmax over 16 candidate rows per column, re-scored exactly on the int8 head (w8/sc as i8h_matvec)
 void i8h_rescore_argmax(const int8_t * w8, const __half * sc, const __half * xh, const uint32_t * cand, int k,
                         int ncols, uint32_t * out, cudaStream_t, float * scores = nullptr);  // scores: [ncols][16] exact logits
@@ -423,6 +430,10 @@ void u4h_topk16(const uint8_t * w4, const __half2 * sm, const __half * xh, int r
                 float * vals, uint32_t * idx, void * scratch, cudaStream_t, bool tiled = false);
 void k3_topk16(const uint8_t * w3, const uint8_t * kr, const __half * xh, int rows, int k, int ncols,
                float * vals, uint32_t * idx, void * scratch, cudaStream_t, bool tiled = false);
+int u4h_topk16_chunks(const uint8_t * w4, const __half2 * sm, const __half * xh, int rows, int k, int ncols,
+                      void * scratch, cudaStream_t, bool tiled = false);
+int k3_topk16_chunks(const uint8_t * w3, const uint8_t * kr, const __half * xh, int rows, int k, int ncols,
+                     void * scratch, cudaStream_t, bool tiled = false);
 // i8h [n] -> k3 (Q3_K grid, symmetric 3-bit per 16 with int8 scales of an FP16 d per 256; lossy): the 3-bit LM-head
 // first pass. w3 [n / 256][96], kr [n / 256][20] as the k3 format.
 void k3_from_i8h(const int8_t * w8, const __half * sc, uint8_t * w3, uint8_t * kr, int64_t n, cudaStream_t);

@@ -11,12 +11,13 @@
 #include <cstring>
 #include <random>
 #include <vector>
-int main() {
+int main(int argc, char ** argv) {
+    const bool only_128k = argc > 1 && std::strcmp(argv[1], "--128k") == 0;
     int dev = 0, major = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
     if (major < 7) { std::printf("qsa_tc: skipped (sm < 70)\n"); return 77; }
     const int heads = 24, kvh = 2, dim = 256, cells = 32768;  // 12 query heads per kv head
     bool ok = true;
-    for (int width : {2048, 2560}) for (int tokens : {64, 256}) {
+    if (!only_128k) for (int width : {2048, 2560}) for (int tokens : {64, 256}) {
         std::mt19937 rng(width + tokens);
         std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<__nv_bfloat16> k(size_t(cells) * kvh * dim), v(k.size());
@@ -62,7 +63,7 @@ int main() {
     }
     // dense mode (no selection lists): bit-identical to the same kernel on an explicit identity selection with the causal
     // cut as invalid rows, and within bf16 error of the split-K dense kernel it replaces in prefill
-    for (int pos : {0, 1000}) for (int tokens : {64, 1048}) {
+    if (!only_128k) for (int pos : {0, 1000}) for (int tokens : {64, 1048}) {
         const int width = pos + tokens, kcells = width;
         std::mt19937 rng(pos + tokens + 7);
         std::normal_distribution<float> nd(0.f, 1.f);
@@ -109,7 +110,7 @@ int main() {
         cudaFree(dws); cudaFree(dsc); cudaFree(dinv); cudaFree(dk); cudaFree(dv); cudaFree(dq); cudaFree(dout); cudaFree(dp); cudaFree(dval);
     }
     // G=8, width=2051 (Flash-Next Qwen4-35B-A3B shape): exercises 4-token grouped union QSA (qsa_prefill_tc_grp4_k<8>)
-    {
+    if (!only_128k) {
         const int g8_heads = 16, g8_kvh = 2, g8_width = 2051, g8_tokens = 128, g8_cells = 8192;
         std::mt19937 rng(4242);
         std::normal_distribution<float> nd(0.f, 1.f);
@@ -176,6 +177,76 @@ int main() {
         ok = ok && rel8 < 2e-2;
         const double us_grp8 = time_grp(20);
         std::printf("QSA G=8 grp8 width %d tokens %d: max rel err %.2e (%.1f us)\n", g8_width, g8_tokens, rel8, us_grp8);
+        cudaFree(dsc); cudaFree(dinv); cudaFree(dk); cudaFree(dv); cudaFree(dq); cudaFree(dout); cudaFree(dp); cudaFree(dval);
+    }
+    {
+        // Regression test: >= 32K cells cause qsa_group_union_k hash collisions mod H_SZ=8192;
+        // repeated calls must produce bit-identical outputs across blk collisions.
+        const int long_cells = 131072, long_tokens = 32, long_width = 2051;
+        const int g8_heads = 16, g8_kvh = 2;
+        std::mt19937 rng(long_cells);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<__nv_bfloat16> lk(size_t(long_cells) * g8_kvh * dim), lv(lk.size());
+        std::vector<float> lq(size_t(long_tokens) * g8_heads * dim);
+        for (size_t i = 0; i < lk.size(); ++i) {
+            const uint32_t hk = uint32_t((i ^ (i >> 8) ^ (i >> 16)) * 1315423911u);
+            const uint32_t hv = uint32_t(((i + 7) ^ (i >> 9) ^ (i >> 17)) * 2654435761u);
+            lk[i] = __float2bfloat16(float(int(hk & 255u) - 128) / 128.0f);
+            lv[i] = __float2bfloat16(float(int(hv & 255u) - 128) / 128.0f);
+        }
+        for (size_t i = 0; i < lq.size(); ++i) lq[i] = 0.2f * nd(rng);
+        std::vector<int32_t> lpos(size_t(long_tokens) * long_width);
+        std::vector<uint8_t> lval(lpos.size(), 0);
+        for (int t = 0; t < long_tokens; ++t) {
+            for (int r = 0; r < long_width; ++r) {
+                // Stride across 0..first_cells-1 so blk = pos >> 2 collides mod 8192 in qsa_group_union_k.
+                const int p = ((r * 61 + t * 5) % (long_cells - long_tokens));
+                lpos[size_t(t) * long_width + r] = p;
+                lval[size_t(t) * long_width + r] = (r < 2048) ? 1 : 0;
+            }
+        }
+        __nv_bfloat16 * dk, * dv; float * dq, * dout, * dsc, * dinv; int32_t * dp; uint8_t * dval;
+        cudaMalloc(&dk, lk.size() * 2); cudaMalloc(&dv, lv.size() * 2);
+        cudaMalloc(&dq, lq.size() * 4); cudaMalloc(&dout, lq.size() * 4);
+        cudaMalloc(&dp, lpos.size() * 4); cudaMalloc(&dval, lval.size());
+        cudaMalloc(&dsc, size_t(long_tokens) * g8_heads * long_width * 4);
+        cudaMalloc(&dinv, size_t(long_tokens) * g8_heads * 4);
+        cudaMemcpy(dk, lk.data(), lk.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dv, lv.data(), lv.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dq, lq.data(), lq.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dp, lpos.data(), lpos.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dval, lval.data(), lval.size(), cudaMemcpyHostToDevice);
+        tqllm_cuda::QsaDeviceSelection sel{dp, dval, long_width};
+        std::vector<float> ref(lq.size()), base(lq.size()), got(lq.size());
+        tqllm_cuda::qsa_set_tc(0);
+        tqllm_cuda::qsa_attention_grouped(dq, dk, dv, sel, dsc, dinv, dout, long_tokens, long_cells - long_tokens, g8_heads, g8_kvh, dim, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("G=8 128K ref CUDA error\n"); return 1; }
+        cudaMemcpy(ref.data(), dout, lq.size() * 4, cudaMemcpyDeviceToHost);
+        double den = 0.0;
+        for (float v : ref) den = std::max(den, double(std::fabs(v)));
+        if (!(den > 1e-6)) { std::printf("G=8 128K degenerate ref den=%.3e\n", den); return 1; }
+        for (int tc_mode : {4, 8}) {
+            tqllm_cuda::qsa_set_tc(tc_mode);
+            size_t mismatches = 0;
+            double max_rel = 0.0;
+            for (int r = 0; r < 4; ++r) {
+                cudaMemset(dout, 0, lq.size() * 4);
+                tqllm_cuda::qsa_attention_grouped(dq, dk, dv, sel, dsc, dinv, dout, long_tokens, long_cells - long_tokens, g8_heads, g8_kvh, dim, nullptr);
+                if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("G=8 128K grp%d CUDA error\n", tc_mode); return 1; }
+                cudaMemcpy(got.data(), dout, lq.size() * 4, cudaMemcpyDeviceToHost);
+                if (r == 0) {
+                    base = got;
+                    double num = 0.0;
+                    for (size_t i = 0; i < got.size(); ++i) num = std::max(num, double(std::fabs(got[i] - ref[i])));
+                    max_rel = num / std::max(den, 1e-30);
+                } else if (std::memcmp(got.data(), base.data(), got.size() * sizeof(float)) != 0) {
+                    ++mismatches;
+                }
+            }
+            const bool pass = mismatches == 0 && max_rel < 2e-2;
+            ok = ok && pass;
+            std::printf("QSA G=8 128K grp%d repeatability: mismatches=%zu/3 max_rel=%.2e (den=%.3e)\n", tc_mode, mismatches, max_rel, den);
+        }
         cudaFree(dsc); cudaFree(dinv); cudaFree(dk); cudaFree(dv); cudaFree(dq); cudaFree(dout); cudaFree(dp); cudaFree(dval);
     }
     tqllm_cuda::qsa_set_tc(4);

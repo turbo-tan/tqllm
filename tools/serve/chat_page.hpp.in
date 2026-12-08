@@ -1,0 +1,5 @@
+#pragma once
+namespace tqserve {
+inline constexpr char chat_page[] =
+@TQLLM_CHAT_PIECES@;
+}

@@ -872,11 +872,6 @@ void gdn_step(const __nv_bfloat16 * qkv, const __nv_bfloat16 * a, const __nv_bfl
                                                       static_cast<float *>(state), out, kheads, vheads, dk, dv, tiled);
 }
 
-void conv_step2(const __nv_bfloat16 * x, const __nv_bfloat16 * in, __nv_bfloat16 * out, const float * w,
-                __nv_bfloat16 * y, int channels, cudaStream_t s) {
-    conv_step_k<<<(channels + 255) / 256, 256, 0, s>>>(x, in, out, w, y, channels);
-}
-
 void gdn_step2(const __nv_bfloat16 * qkv, const __nv_bfloat16 * a, const __nv_bfloat16 * b, const float * neg_a,
                const float * dt_bias, const float * in, float * out, __nv_bfloat16 * y, int kheads, int vheads, int dk,
                int dv, bool tiled, cudaStream_t s) {

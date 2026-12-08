@@ -521,20 +521,20 @@ __device__ __forceinline__ float ldf(__half v) { return __half2float(v); }
 // channels * hist threads) in one launch
 template<class T> __device__ __forceinline__ float4 ple_load_v4(const T * x, const float * history, int position,
                                                                  int hist, int channels, int c4) {
-    if (position < hist) return *reinterpret_cast<const float4 *>(history + int64_t(position) * channels + c4);
+    if (position < hist) return __ldg(reinterpret_cast<const float4 *>(history + int64_t(position) * channels + c4));
     if constexpr (std::is_same_v<T, __half>) {
-        const uint2 raw = *reinterpret_cast<const uint2 *>(x + int64_t(position - hist) * channels + c4);
+        const uint2 raw = __ldg(reinterpret_cast<const uint2 *>(x + int64_t(position - hist) * channels + c4));
         const __half2 * h2 = reinterpret_cast<const __half2 *>(&raw);
         const float2 a = __half22float2(h2[0]), b = __half22float2(h2[1]);
         return make_float4(a.x, a.y, b.x, b.y);
     } else {
-        return *reinterpret_cast<const float4 *>(x + int64_t(position - hist) * channels + c4);
+        return __ldg(reinterpret_cast<const float4 *>(x + int64_t(position - hist) * channels + c4));
     }
 }
-template<class T, int BT> __global__ void ple_conv_hist_v4_t4_k(
+template<class T, int BT> __global__ void __launch_bounds__(64) ple_conv_hist_v4_t4_k(
     const T * __restrict__ x, const float * __restrict__ history, const float * __restrict__ kernel,
     float * __restrict__ out, float * __restrict__ next, int channels, int n, int nb) {
-    const int c4 = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    const int c4 = (blockIdx.x * 64 + threadIdx.x) * 4;
     if (c4 >= channels) return;
     if (int(blockIdx.y) == nb) {
         for (int k = 0; k < 3; ++k) {
@@ -542,11 +542,12 @@ template<class T, int BT> __global__ void ple_conv_hist_v4_t4_k(
         }
         return;
     }
-    const float * kp = kernel + int64_t(c4) * 4;
-    const float k00 = kp[0], k01 = kp[1], k02 = kp[2], k03 = kp[3];
-    const float k10 = kp[4], k11 = kp[5], k12 = kp[6], k13 = kp[7];
-    const float k20 = kp[8], k21 = kp[9], k22 = kp[10], k23 = kp[11];
-    const float k30 = kp[12], k31 = kp[13], k32 = kp[14], k33 = kp[15];
+    const float4 * k4 = reinterpret_cast<const float4 *>(kernel + int64_t(c4) * 4);
+    const float4 kr0 = __ldg(&k4[0]), kr1 = __ldg(&k4[1]), kr2 = __ldg(&k4[2]), kr3 = __ldg(&k4[3]);
+    const float k00 = kr0.x, k01 = kr0.y, k02 = kr0.z, k03 = kr0.w;
+    const float k10 = kr1.x, k11 = kr1.y, k12 = kr1.z, k13 = kr1.w;
+    const float k20 = kr2.x, k21 = kr2.y, k22 = kr2.z, k23 = kr2.w;
+    const float k30 = kr3.x, k31 = kr3.y, k32 = kr3.z, k33 = kr3.w;
     const int row0 = int(blockIdx.y) * BT;
     float4 v0 = ple_load_v4(x, history, row0 + 0, 3, channels, c4);
     float4 v1 = ple_load_v4(x, history, row0 + 1, 3, channels, c4);
@@ -617,15 +618,37 @@ __global__ void ple_apply_k(const float * hidden, const float * gated, const flo
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) out[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], conv[i]));
 }
-__global__ void fn_gated_rms_k(const float * x, const float * gate, const float * weight, float * out,
-                               int dim, float eps, __half * outh = nullptr) {
+__global__ void __launch_bounds__(32) fn_gated_rms_k(const float * __restrict__ x, const float * __restrict__ gate,
+                               const float * __restrict__ weight, float * __restrict__ out,
+                               int dim, float eps, __half * __restrict__ outh = nullptr) {
     const int row = blockIdx.x, lane = threadIdx.x;
+    const int64_t base = int64_t(row) * dim;
+    if (dim == 128) {
+        float vx[4];
+        float squared = 0.f;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float xv = __ldg(&x[base + p * 32 + lane]);
+            vx[p] = xv;
+            squared += xv * xv;
+        }
+        for (int delta = 16; delta; delta >>= 1) squared += __shfl_xor_sync(0xffffffffu, squared, delta);
+        const float inv = rsqrtf(squared / 128.f + eps);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int i = p * 32 + lane;
+            const int64_t at = base + i;
+            const float v = __fmul_rn(__fmul_rn(__fmul_rn(vx[p], inv), __ldg(&weight[i])), 1.f / (1.f + expf(-__ldg(&gate[at]))));
+            out[at] = v; if (outh) outh[at] = __float2half_rn(v);
+        }
+        return;
+    }
     float squared = 0.f;
-    for (int i = lane; i < dim; i += 32) squared += x[int64_t(row) * dim + i] * x[int64_t(row) * dim + i];
+    for (int i = lane; i < dim; i += 32) squared += x[base + i] * x[base + i];
     for (int delta = 16; delta; delta >>= 1) squared += __shfl_xor_sync(0xffffffffu, squared, delta);
     const float inv = rsqrtf(squared / dim + eps);
     for (int i = lane; i < dim; i += 32) {
-        const int64_t at = int64_t(row) * dim + i;
+        const int64_t at = base + i;
         const float v = __fmul_rn(__fmul_rn(__fmul_rn(x[at], inv), weight[i]), 1.f / (1.f + expf(-gate[at])));
         out[at] = v; if (outh) outh[at] = __float2half_rn(v);
     }
@@ -1243,7 +1266,7 @@ void ple_conv(const float * x, const float * history, const float * kernel, floa
             constexpr int kBt = 16;
             const int nb = (n + kBt - 1) / kBt;
             if (nb + 1 <= 65535) {
-                ple_conv_hist_v4_t4_k<float, kBt><<<dim3(unsigned((channels / 4 + 255) / 256), unsigned(nb + 1)), 256, 0, s>>>(
+                ple_conv_hist_v4_t4_k<float, kBt><<<dim3(unsigned((channels / 4 + 63) / 64), unsigned(nb + 1)), 64, 0, s>>>(
                     x, history, kernel, out, next, channels, n, nb);
                 return;
             }
@@ -1271,7 +1294,7 @@ void ple_conv(const __half * x, const float * history, const float * kernel, flo
             constexpr int kBt = 16;
             const int nb = (n + kBt - 1) / kBt;
             if (nb + 1 <= 65535) {
-                ple_conv_hist_v4_t4_k<__half, kBt><<<dim3(unsigned((channels / 4 + 255) / 256), unsigned(nb + 1)), 256, 0, s>>>(
+                ple_conv_hist_v4_t4_k<__half, kBt><<<dim3(unsigned((channels / 4 + 63) / 64), unsigned(nb + 1)), 64, 0, s>>>(
                     x, history, kernel, out, next, channels, n, nb);
                 return;
             }
@@ -1325,7 +1348,10 @@ void fn_dense_attention(const float * q, const __nv_bfloat16 * k, const __nv_bfl
         for (int b = 0; b < n; b += block) {
             const int nb = std::min(block, n - b), splits = (pos + b + nb + chunk - 1) / chunk;
             const float * qb = q + int64_t(b) * heads * dim; float * ob = out + int64_t(b) * heads * dim;
-            fn_attention_split_k<<<dim3(heads, nb, splits), 256, (chunk + 8 * dim) * sizeof(float), s>>>(qb, k, v, part, heads, kvheads, dim, pos + b, chunk, splits);
+            if ((heads / kvheads) <= 4 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0)
+                fn_attention_split_gqa(qb, k, v, part, heads, kvheads, dim, nb, pos + b, nullptr, chunk, splits, s);
+            else
+                fn_attention_split_k<<<dim3(heads, nb, splits), 256, (chunk + 8 * dim) * sizeof(float), s>>>(qb, k, v, part, heads, kvheads, dim, pos + b, chunk, splits);
             fn_attention_merge_k<<<dim3(heads, nb), 128, 0, s>>>(part, ob, heads, dim, splits);
         }
         if (!workspace) cudaFreeAsync(part, s);
@@ -1339,7 +1365,10 @@ void fn_dense_attention_dpos(const float * q, const __nv_bfloat16 * k, const __n
         !d_pos || max_pos < 0 || !q || !k || !v || !out || out == q || !workspace)
         throw std::invalid_argument("Flash-Next dense attention dpos: invalid shape or workspace");
     const int chunk = 128, splits = (max_pos + n + chunk - 1) / chunk;  // the same for every n (fn_dense_attention)
-    fn_attention_split_dpos_k<<<dim3(heads, n, splits), 256, (chunk + 8 * dim) * sizeof(float), s>>>(q, k, v, workspace, heads, kvheads, dim, d_pos, chunk, splits);
+    if ((heads / kvheads) <= 4 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0)
+        fn_attention_split_gqa(q, k, v, workspace, heads, kvheads, dim, n, 0, d_pos, chunk, splits, s);
+    else
+        fn_attention_split_dpos_k<<<dim3(heads, n, splits), 256, (chunk + 8 * dim) * sizeof(float), s>>>(q, k, v, workspace, heads, kvheads, dim, d_pos, chunk, splits);
     fn_attention_merge_k<<<dim3(heads, n), 128, 0, s>>>(workspace, out, heads, dim, splits);
 }
 static int attn_seqs_rows(const AttnSeqs & seqs, bool need_kv) {
@@ -1652,11 +1681,11 @@ __global__ void fn_softmax_peak_max_k(const float * x, int n, float * part) {
     for (int d = 16; d; d >>= 1) peak_take(m, bi, __shfl_xor_sync(0xffffffffu, m, d), __shfl_xor_sync(0xffffffffu, bi, d));
     if (!lane) { part[blockIdx.x] = m; reinterpret_cast<uint32_t *>(part + 2 * kPeakWarps)[blockIdx.x] = bi; }
 }
-__global__ void fn_softmax_peak_sum_k(const float * x, int n, float * part, uint32_t * out_id) {
+__global__ void fn_softmax_peak_sum_k(const float * x, int n, float * part, uint32_t * out_id, const uint32_t * id_map) {
     const int lane = threadIdx.x, t = blockIdx.x * 32 + lane;
     float v = part[lane]; uint32_t vi = reinterpret_cast<const uint32_t *>(part + 2 * kPeakWarps)[lane];
     for (int d = 16; d; d >>= 1) peak_take(v, vi, __shfl_xor_sync(0xffffffffu, v, d), __shfl_xor_sync(0xffffffffu, vi, d));
-    if (!blockIdx.x && !lane && out_id) *out_id = vi;
+    if (!blockIdx.x && !lane && out_id) *out_id = id_map ? id_map[vi] : vi;
     const float mx = v;
     float s = 0.f;
 #pragma unroll 8
@@ -1669,11 +1698,11 @@ __global__ void fn_softmax_peak_end_k(const float * part, float * out) {
     for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
     if (!threadIdx.x) *out = 1.f / v;
 }
-void fn_softmax_peak(const float * x, int n, float * out, cudaStream_t s, uint32_t * out_id) {
+void fn_softmax_peak(const float * x, int n, float * out, cudaStream_t s, uint32_t * out_id, const uint32_t * id_map) {
     if (n <= 0 || !x || !out) throw std::invalid_argument("Flash-Next softmax peak: invalid shape or pointer");
     float * part = out + 1;  // the partials in the caller's buffer (out[1 .. kFnSoftmaxPeakScratch])
     fn_softmax_peak_max_k<<<kPeakWarps, 32, 0, s>>>(x, n, part);
-    fn_softmax_peak_sum_k<<<kPeakWarps, 32, 0, s>>>(x, n, part, out_id);
+    fn_softmax_peak_sum_k<<<kPeakWarps, 32, 0, s>>>(x, n, part, out_id, id_map);
     fn_softmax_peak_end_k<<<1, 32, 0, s>>>(part, out);
 }
 void fn_round_bf16(const float * x, __nv_bfloat16 * xb, int64_t n, cudaStream_t s) {
@@ -1715,47 +1744,12 @@ template <int T> __global__ void __launch_bounds__(256) fn_gemv_f32_k(const floa
     __syncthreads();
     if (tid < T && tid < tokens) { float v = 0.f; for (int k = 0; k < 8; ++k) v += red[k][tid]; y[int64_t(tid) * ldy + r] = v; }
 }
-template <int T> __global__ void __launch_bounds__(128) fn_gemv_f32_wr_k(const float * __restrict__ w, const float * __restrict__ w_extra, const float * __restrict__ x, float * __restrict__ y, int rows, int cols, int total_rows, int64_t ldy) {
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int r = int(blockIdx.x) * 4 + warp;
-    if (r >= total_rows) return;
-    const float * wr = r < rows ? w + int64_t(r) * cols : w_extra;
-    const float4 * wr4 = reinterpret_cast<const float4 *>(wr);
-    const int c4 = cols >> 2;
-    float acc[T] = {};
-    for (int c = lane; c < c4; c += 32) {
-        const float4 wv = __ldg(wr4 + c);
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const float4 xv = __ldg(reinterpret_cast<const float4 *>(x + int64_t(t) * cols) + c);
-            acc[t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < T; ++t) {
-        float v = acc[t];
-        for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
-        if (!lane) y[int64_t(t) * ldy + r] = v;
-    }
-}
 void fn_gemv_f32_tokens_ld(const float * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t s, const float * w_extra) {
     if (rows <= 0 || cols <= 0 || tokens <= 0 || ldy < rows + (w_extra ? 1 : 0) || !w || !x || !y) throw std::invalid_argument("Flash-Next f32 gemv: invalid shape or pointer");
     const int total_rows = rows + (w_extra ? 1 : 0);
     const unsigned blocks = unsigned(total_rows);
     for (int t0 = 0; t0 < tokens; t0 += 8) {
         const int n = std::min(8, tokens - t0); const float * xt = x + int64_t(t0) * cols; float * yt = y + int64_t(t0) * ldy;
-        if (n >= 2 && rows <= 512 && (cols & 3) == 0) {
-            const unsigned wr_blocks = unsigned((total_rows + 3) / 4);
-            switch (n) {
-                case 2: fn_gemv_f32_wr_k<2><<<wr_blocks, 128, 0, s>>>(w, w_extra, xt, yt, rows, cols, total_rows, ldy); continue;
-                case 3: fn_gemv_f32_wr_k<3><<<wr_blocks, 128, 0, s>>>(w, w_extra, xt, yt, rows, cols, total_rows, ldy); continue;
-                case 4: fn_gemv_f32_wr_k<4><<<wr_blocks, 128, 0, s>>>(w, w_extra, xt, yt, rows, cols, total_rows, ldy); continue;
-                case 5: fn_gemv_f32_wr_k<5><<<wr_blocks, 128, 0, s>>>(w, w_extra, xt, yt, rows, cols, total_rows, ldy); continue;
-                case 6: fn_gemv_f32_wr_k<6><<<wr_blocks, 128, 0, s>>>(w, w_extra, xt, yt, rows, cols, total_rows, ldy); continue;
-                case 7: fn_gemv_f32_wr_k<7><<<wr_blocks, 128, 0, s>>>(w, w_extra, xt, yt, rows, cols, total_rows, ldy); continue;
-                default: fn_gemv_f32_wr_k<8><<<wr_blocks, 128, 0, s>>>(w, w_extra, xt, yt, rows, cols, total_rows, ldy); continue;
-            }
-        }
         switch (n) {
             case 1: fn_gemv_f32_k<1><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy); break;
             case 2: fn_gemv_f32_k<2><<<blocks, 256, 0, s>>>(w, w_extra, xt, yt, rows, cols, n, ldy); break;
@@ -1827,23 +1821,51 @@ bool hc_down_inject_bf16x(const __nv_bfloat16 * wd, const __nv_bfloat16 * wi, co
     return true;
 }
 // fn_moe_combine_k then combine_k out of place (residual -> out, [n][c][h]): the expert sum is formed once, never stored
-__global__ void fn_moe_hc_combine_to_k(const __nv_bfloat16 * r, const float * w, const float * sh, const float * sw, const float * inject,
-                                       const float * residual, float * out, int h, int k, int c, int n) {
-    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i >= int64_t(n) * h) return;
-    const int t = int(i / h), j = int(i % h); float v = 0.f;
-    for (int e = 0; e < k; ++e) v += w[t * k + e] * __bfloat162float(r[(int64_t(t) * k + e) * h + j]);
-    const float fo = v + sw[t] * sh[i];
-    for (int stream = 0; stream < c; ++stream) {
-        const float scatter = hc_scatter(inject[t * c + stream], c);
-        const int64_t at = (int64_t(t) * c + stream) * h + j;
-        out[at] = __fadd_rn(residual[at], __fmul_rn(fo, scatter));
+template <int K_FIX = 0, int C_FIX = 0>
+__global__ void __launch_bounds__(K_FIX && C_FIX ? 64 : 256) fn_moe_hc_combine_to_k(
+    const __nv_bfloat16 * __restrict__ r, const float * __restrict__ w,
+    const float * __restrict__ sh, const float * __restrict__ sw,
+    const float * __restrict__ inject, const float * __restrict__ residual,
+    float * __restrict__ out, int h, int k, int c, int n) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= int64_t(n) * h) return;
+    constexpr int K = K_FIX ? K_FIX : 0;
+    constexpr int C = C_FIX ? C_FIX : 0;
+    const int kk = K ? K : k, cc = C ? C : c;
+    const int t = int(i / h), j = int(i % h);
+    float v = 0.f;
+    if constexpr (K_FIX > 0) {
+#pragma unroll
+        for (int e = 0; e < K_FIX; ++e) v += __ldg(&w[t * K_FIX + e]) * __bfloat162float(__ldg(&r[(int64_t(t) * K_FIX + e) * h + j]));
+    } else {
+        for (int e = 0; e < kk; ++e) v += w[t * kk + e] * __bfloat162float(r[(int64_t(t) * kk + e) * h + j]);
+    }
+    const float fo = v + __ldg(&sw[t]) * __ldg(&sh[i]);
+    if constexpr (C_FIX > 0) {
+        float sc_arr[C_FIX];
+#pragma unroll
+        for (int stream = 0; stream < C_FIX; ++stream) sc_arr[stream] = hc_scatter(__ldg(&inject[t * C_FIX + stream]), C_FIX);
+#pragma unroll
+        for (int stream = 0; stream < C_FIX; ++stream) {
+            const int64_t at = (int64_t(t) * C_FIX + stream) * h + j;
+            out[at] = __fadd_rn(__ldg(&residual[at]), __fmul_rn(fo, sc_arr[stream]));
+        }
+    } else {
+        for (int stream = 0; stream < cc; ++stream) {
+            const float scatter = hc_scatter(inject[t * cc + stream], cc);
+            const int64_t at = (int64_t(t) * cc + stream) * h + j;
+            out[at] = __fadd_rn(residual[at], __fmul_rn(fo, scatter));
+        }
     }
 }
 void fn_moe_hc_combine_to(const __nv_bfloat16 * r, const float * w, const float * sh, const float * sw, const float * inject, const float * residual,
                           float * out, int h, int k, int c, int n, cudaStream_t s) {
     if (!r || !w || !sh || !sw || !inject || !residual || !out || out == residual || h <= 0 || k <= 0 || c <= 0 || n <= 0)
         throw std::invalid_argument("Flash-Next MoE + HC combine: invalid shape or pointer");
-    fn_moe_hc_combine_to_k<<<(int64_t(n) * h + 255) / 256, 256, 0, s>>>(r, w, sh, sw, inject, residual, out, h, k, c, n);
+    if (k == 8 && c == 4)
+        fn_moe_hc_combine_to_k<8, 4><<<(int64_t(n) * h + 63) / 64, 64, 0, s>>>(r, w, sh, sw, inject, residual, out, h, k, c, n);
+    else
+        fn_moe_hc_combine_to_k<><<<(int64_t(n) * h + 255) / 256, 256, 0, s>>>(r, w, sh, sw, inject, residual, out, h, k, c, n);
 }
 // Decode blocks: the q norm / RoPE (fn_norm_rope_tab_k on the interleaved [q|gate] rows), the k norm / RoPE written as BF16
 // straight into the KV cache rows, and v's BF16 conversion into its cache rows, in one launch (a warp per row: q rows first,

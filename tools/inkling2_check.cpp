@@ -16,6 +16,7 @@
 // --handover (golden/mt): prompt -> decode hand-over KLD; --greedy-debug NAME (golden/bin): one prompt's paths per step.
 #include "inkling2_model.hpp"
 #include "spec_depth_policy.hpp"
+#include "suffix_copy.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_profiler_api.h>
@@ -39,7 +40,9 @@ int g_kernels = -1;  // --expert-kernels auto|tensor|warp
 size_t g_budget = SIZE_MAX;  // --expert-budget-mb: device bytes for the routed experts (default: what fits)
 bool g_exact = true;           // --exact off: the device fast dense format (INT8 W8A16 on Ampere)
 bool g_spec_trace = false;    // --spec-trace: every adaptive spec / plain step (drafts, accepted, ms) on stderr
+bool g_self_spec = false;     // --self-spec: 1-loop self-speculation + copy router -> batched T=3 verify
 std::string g_drafter;          // --drafter DIR
+std::string g_self_adapter;     // --self-draft-adapter DIR
 template <class T> std::vector<T> load(const std::string & p) {
     std::ifstream in(p, std::ios::binary);
     if (!in) throw std::runtime_error("cannot read " + p);
@@ -457,27 +460,49 @@ GenStats gen_plain(Inkling2Model & m, const std::vector<int> & prompt, int chunk
 // distinct expert of the block, so drafts that will not be accepted cost expert bandwidth; else all 7. (Measured against
 // an expected-tokens-per-time policy over per-depth acceptance and per-length step times, with and without exploration:
 // the EMA rule was as good or better on these prompts.)
-GenStats gen_spec(Inkling2Model & m, const std::vector<int> & prompt, int chunk, int N, bool adaptive, bool prof = false) {
+GenStats gen_spec(Inkling2Model & m, const std::vector<int> & prompt, int chunk, int N, bool adaptive, bool prof = false, bool self_spec = false) {
     std::vector<float> lg;
     m.reset();
     for (int p = 0; p < int(prompt.size()); p += chunk) { const int n = std::min(chunk, int(prompt.size()) - p); m.forward(prompt.data() + p, n, 1, lg); }
     GenStats g;
     const int V = m.vocab();
     g.tok.push_back(argmax_row(lg, 0, V));
+    SuffixCopy copy_idx(SuffixCopyOptions{4, 4, 32, 64});
+    if (self_spec) {
+        for (int t : prompt) copy_idx.append(uint32_t(t));
+        copy_idx.append(uint32_t(g.tok.back()));
+    }
     std::vector<int> d, blk(8);
     if (prof) cudaProfilerStart();
     const auto t0 = std::chrono::steady_clock::now();
     tqllm::Inkling2SpecPolicy pol(adaptive ? 0 : 7);  // the engine's choice of spec / plain steps (adaptive), or always 7 drafts
     while (int(g.tok.size()) < N) {
         const int anchor = g.tok.back();
-        const int L = pol.next(1 << 20);
+        const int L0 = pol.next(1 << 20);
         const auto ts = std::chrono::steady_clock::now();
-        if (L == 0) {
-            g.tok.push_back(m.forward_greedy(anchor)); pol.plain_done(secs(ts)); ++g.steps;
+        if (L0 == 0) {
+            const int nx = m.forward_greedy(anchor);
+            g.tok.push_back(nx);
+            if (self_spec) copy_idx.append(uint32_t(nx));
+            pol.plain_done(secs(ts)); ++g.steps;
             if (g_spec_trace && adaptive) std::fprintf(stderr, "  step %3d plain %.2f ms\n", g.steps, secs(ts) * 1e3);
             continue;
         }
-        m.draft(anchor, d, L);
+        int L = L0;
+        bool from_copy = false;
+        if (self_spec) {
+            auto cdr = copy_idx.propose(7);
+            if (!cdr.empty()) {
+                from_copy = true;
+                d.assign(cdr.begin(), cdr.end());
+                L = int(d.size());
+            } else {
+                m.self_draft(anchor, d, L);
+                L = int(d.size());
+            }
+        } else {
+            m.draft(anchor, d, L);
+        }
         const double tdraft = secs(ts);
         blk[0] = anchor;
         for (int i = 0; i < L; ++i) blk[size_t(i + 1)] = d[size_t(i)];
@@ -486,10 +511,14 @@ GenStats gen_spec(Inkling2Model & m, const std::vector<int> & prompt, int chunk,
         int a = 0;
         while (a < L && nx[a] == d[size_t(a)]) ++a;
         m.commit(a + 1);
-        pol.spec_done(a, L, secs(ts));
-        if (g_spec_trace && adaptive) std::fprintf(stderr, "  step %3d spec L %d accepted %d %.2f ms (draft %.2f)\n", g.steps + 1, L, a, secs(ts) * 1e3, tdraft * 1e3);
-        for (int i = 0; i < a; ++i) g.tok.push_back(d[size_t(i)]);
+        pol.spec_done(a, L, from_copy ? -1.0 : secs(ts));
+        if (g_spec_trace && adaptive) std::fprintf(stderr, "  step %3d %s L %d accepted %d %.2f ms (draft %.2f)\n", g.steps + 1, from_copy ? "copy" : "spec", L, a, secs(ts) * 1e3, tdraft * 1e3);
+        for (int i = 0; i < a; ++i) {
+            g.tok.push_back(d[size_t(i)]);
+            if (self_spec) copy_idx.append(uint32_t(d[size_t(i)]));
+        }
         g.tok.push_back(nx[a]);
+        if (self_spec) copy_idx.append(uint32_t(nx[a]));
         ++g.steps;
     }
     g.secs = secs(t0);
@@ -554,14 +583,17 @@ int run_spec(const std::string & model, const std::string & mt, const std::strin
         }
     }
     for (int c : ctxs) prompts.emplace_back("ctx" + std::to_string(c), std::vector<int>(fill.begin(), fill.begin() + c));
-    Inkling2Model m(model, std::max(maxc, 64) + N + 64, chunk, false, g_budget, g_exact, Inkling2Model::drafter_bytes(g_drafter.empty() ? model : g_drafter), g_kernels);
-    m.enable_mtp(g_drafter.empty() ? model : g_drafter);
+    const size_t db = g_self_spec ? Inkling2Model::self_spec_bytes(g_self_adapter)
+                                  : Inkling2Model::drafter_bytes(g_drafter.empty() ? model : g_drafter);
+    Inkling2Model m(model, std::max(maxc, 64) + N + 64, chunk, false, g_budget, g_exact, db, g_kernels);
+    if (g_self_spec) m.enable_self_spec(g_self_adapter);
+    else m.enable_mtp(g_drafter.empty() ? model : g_drafter);
     m.grow_residency(size_t(768) << 20);  // as tqserve: the memory left free after the load holds more experts
     bool all = true;
     for (const auto & [name, pin] : prompts) {
         const auto p = gen_plain(m, pin, chunk, N);
-        const auto q = gen_spec(m, pin, chunk, N, false, prof && name == prompts.front().first);
-        const auto r = gen_spec(m, pin, chunk, N, true);
+        const auto q = gen_spec(m, pin, chunk, N, false, prof && name == prompts.front().first, g_self_spec);
+        const auto r = gen_spec(m, pin, chunk, N, true, false, g_self_spec);
         const bool same = p.tok == q.tok && p.tok == r.tok;
         all = all && same;
         int first = -1;
@@ -653,6 +685,8 @@ int main(int argc, char ** argv) {
         else if (a == "--exact" && i + 1 < argc) g_exact = std::string(argv[++i]) != "off";
         else if (a == "--expert-kernels" && i + 1 < argc) { const std::string v = argv[++i]; g_kernels = v == "tensor" ? 1 : v == "warp" ? 0 : -1; }
         else if (a == "--spec-trace") g_spec_trace = true;
+        else if (a == "--self-spec") g_self_spec = true;
+        else if (a == "--self-draft-adapter" && i + 1 < argc) { g_self_adapter = argv[++i]; g_self_spec = true; }
         else if (a == "--drafter" && i + 1 < argc) g_drafter = argv[++i];  // a DFlash2 folder for --spec (default: the checkpoint's MTP)
         else if (a == "--dflash2-ref" && i + 1 < argc) df_ref = argv[++i];  // fixture; needs --drafter
         else if (a == "--graph-debug" && i + 1 < argc) graph_debug = std::atoi(argv[++i]);  // prompt length: graph vs eager decode steps

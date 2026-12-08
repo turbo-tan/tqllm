@@ -1,5 +1,6 @@
 #include "moe_kernels.cuh"
 #include "qwen2_kernels.cuh"
+#include "models/qwen/qwen4exp/qwen4exp_kernels.cuh"
 // Declares tqllm_cuda::iq3_matvec_bf16, used below as the decode reference for GGUF 21.
 // The target's include dir is ${CMAKE_CURRENT_SOURCE_DIR}/kernels, so a bare name resolves.
 #include "quant_kernels.cuh"

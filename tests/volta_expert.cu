@@ -6,6 +6,7 @@
 // sm_80 kernels'; built with TQLLM_VOLTA_BODIES the Volta kernels also run there and are compared with them.
 #include "device_caps.hpp"
 #include "formats/weight/dequant.hpp"
+#include "formats/weight/fnt.cuh"
 #include "formats/weight/quant_kernels.cuh"
 #include "formats/weight/volta_expert.hpp"
 #include "formats/weight/volta_gemv.hpp"
@@ -371,6 +372,82 @@ void test_volta_tc_prefill_invariant() {
     }
     cublasDestroy(handle);
 }
+
+// Same pass-partition invariance for fnt_volta_prefill_pass (TQT): each expert's output must match bitwise whether run
+// alongside other experts or alone, including cold counts (< 24 tokens) and small capacities (cap < 16).
+void test_fnt_volta_prefill_invariant() {
+    if (tqllm::has_mma_m16n8()) return;
+    const Fmt kTqt{306, "TQT-experts", 66, 128, 0};
+    const tqllm_cuda::Trellis tr{8, 128, false};
+    const int E = 8, ff = 512, h = 2048, topk = 2;
+    const int want_cnt[E] = {300, 150, 75, 70, 40, 36, 20, 9};
+    std::vector<int> pid;
+    for (int e = 0; e < E; ++e) for (int i = 0; i < want_cnt[e]; ++i) pid.push_back(e);
+    if (pid.size() % topk) pid.push_back(0);
+    std::shuffle(pid.begin(), pid.end(), rng);
+    const int A = int(pid.size()), np = A / topk;
+    std::normal_distribution<float> nd(0.f, 0.125f);
+    std::vector<__half> x(size_t(np) * h);
+    for (auto & v : x) v = __float2half(nd(rng));
+    const __half * dx = dev(x);
+    auto * dx_rot = static_cast<__half *>(dmalloc(size_t(np) * h * 2));
+    tqllm_cuda::fnt_rot128_rows(dx, dx_rot, np, h, nullptr);
+    const int * dpid = dev(pid);
+    int * d_cnts = static_cast<int *>(dmalloc(E * 4)), * d_grps = static_cast<int *>(dmalloc(size_t(E) * np * 4));
+    tqllm_cuda::moe_group(dpid, d_cnts, d_grps, E, np, topk, nullptr);
+    std::vector<int> cnt(E);
+    cudaMemcpy(cnt.data(), d_cnts, E * 4, cudaMemcpyDeviceToHost);
+    auto up = [](const void * p, size_t s) { return upload(p, s); };
+    const auto rg = raw_blocks(kTqt, int64_t(E) * ff * (h / kTqt.bw)), ru = raw_blocks(kTqt, int64_t(E) * ff * (h / kTqt.bw));
+    const auto rd = raw_blocks(kTqt, int64_t(E) * h * (ff / kTqt.bw));
+    const tqllm::Mat mg = tqllm::expert_weight_format(kTqt.type)->load(rg, E * ff, h, up, nullptr);
+    const tqllm::Mat mu = tqllm::expert_weight_format(kTqt.type)->load(ru, E * ff, h, up, nullptr);
+    const tqllm::Mat md = tqllm::expert_weight_format(kTqt.type)->load(rd, E * h, ff, up, nullptr);
+    auto * ed = static_cast<__nv_bfloat16 *>(dmalloc(size_t(A) * h * 2));
+    cublasHandle_t handle = nullptr;
+    cublasCreate(&handle);
+    auto pass = [&](const std::vector<int> & counts) {
+        cudaMemset(ed, 0, size_t(A) * h * 2);
+        const bool ok = tqllm_cuda::fnt_volta_prefill_pass(handle,
+            tr, mg.p, static_cast<const __half *>(mg.aux),
+            tr, mu.p, static_cast<const __half *>(mu.aux),
+            tr, md.p, static_cast<const __half *>(md.aux),
+            dx_rot, ed, ff, h, topk, counts.data(), d_grps, np, E, nullptr);
+        std::vector<uint16_t> out(size_t(A) * h);
+        cudaMemcpy(out.data(), ed, out.size() * 2, cudaMemcpyDeviceToHost);
+        return std::make_pair(ok, out);
+    };
+    const auto all = pass(cnt);
+    check(all.first, "FNT Volta prefill pass ran (all experts)", all.first ? 0.0 : 1.0);
+    for (int e = 0; e < E; ++e) {
+        std::vector<int> one(E, 0); one[size_t(e)] = cnt[size_t(e)];
+        const auto solo = pass(one);
+        size_t diff = 0;
+        for (int a = 0; a < A; ++a)
+            if (pid[size_t(a)] == e && std::memcmp(&solo.second[size_t(a) * h], &all.second[size_t(a) * h], size_t(h) * 2)) ++diff;
+        check(solo.first && diff == 0, "FNT Volta prefill pass: expert " + std::to_string(e) + " (" + std::to_string(cnt[size_t(e)]) +
+              " tokens) alone == beside the others, bitwise", solo.first ? double(diff) : 1.0);
+    }
+    const int small_cap = 8;
+    std::vector<int> spid = {0, 1, 0, 1, 0, 0, 0, 1, 0, 0};  // 5 tokens x topk 2 = 10 assignments
+    const int sA = int(spid.size()), snp = sA / topk;
+    const int * d_spid = dev(spid);
+    int * d_scnts = static_cast<int *>(dmalloc(2 * 4)), * d_sgrps = static_cast<int *>(dmalloc(size_t(2) * small_cap * 4));
+    tqllm_cuda::moe_group(d_spid, d_scnts, d_sgrps, 2, small_cap, topk, nullptr);
+    std::vector<int> scnt(2);
+    cudaMemcpy(scnt.data(), d_scnts, 2 * 4, cudaMemcpyDeviceToHost);
+    auto * sx_rot = static_cast<__half *>(dmalloc(size_t(snp) * h * 2));
+    cudaMemcpy(sx_rot, dx_rot, size_t(snp) * h * 2, cudaMemcpyDeviceToDevice);
+    auto * sed = static_cast<__nv_bfloat16 *>(dmalloc(size_t(sA) * h * 2));
+    cudaMemset(sed, 0, size_t(sA) * h * 2);
+    const bool sok = tqllm_cuda::fnt_volta_prefill_pass(handle,
+        tr, mg.p, static_cast<const __half *>(mg.aux),
+        tr, mu.p, static_cast<const __half *>(mu.aux),
+        tr, md.p, static_cast<const __half *>(md.aux),
+        sx_rot, sed, ff, h, topk, scnt.data(), d_sgrps, small_cap, 2, nullptr);
+    check(sok, "FNT Volta prefill pass handles cap < 16 cleanly", sok ? 0.0 : 1.0);
+    cublasDestroy(handle);
+}
 }  // namespace
 
 int main() {
@@ -382,6 +459,7 @@ int main() {
     for (const auto & f : kFmts) test_format(f);
     test_volta_tc_prefill();
     test_volta_tc_prefill_invariant();
+    test_fnt_volta_prefill_invariant();
     // the expert prefill offers MMQ only where its kernels have device code (sm_80+); a V100 that took it got layers whose
     // expert output was never written (Qwen4-35B-A3B UD-IQ4_XS: garbage text from layer 0 on)
     for (int fmt : {1, 4, 5, 6, 13, 14})

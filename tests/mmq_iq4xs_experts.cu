@@ -2,6 +2,7 @@
 // CPU reference from the GGUF blocks: listed assignments match within the q8_1 activation rounding, unlisted rows stay
 // untouched. Buffers are allocated to their exact size, so compute-sanitizer memcheck reports any read past them
 // (the server hit an out-of-bounds read in mul_mat_q<IQ4_XS> during the layer-major warm-up).
+#include "core/device_caps.hpp"
 #include "formats/weight/weight_format.hpp"
 #include "quant_kernels.cuh"
 
@@ -99,6 +100,7 @@ static bool run_case(int K, int ROWS, int SLOTS, int A, int div = 1, int pad = 0
 }
 
 int main() {
+    tqllm::skip_test_without_mma("mmq_iq4xs_experts");
     bool pass = run_case(2560, 640, 3, 200);         // small
     pass = run_case(2560, 640, 48, 2000) && pass;    // Flash-Next IQ4_XS gate / up at a staging group
     pass = run_case(2560, 640, 48, 4096, 8) && pass;           // 512 tokens x top-8, input row per token (the warm-up pass)

@@ -266,6 +266,25 @@ void i8h_matvec_fast(const int8_t * w8, const __half * sc, const __half * xh, fl
     launch_i8h_fast(w8, sc, xh, y, rows, k, ncols, s, 0);
 }
 
+static __device__ __forceinline__ float i8h_dot16_raw(const int4 & wv, const uint4 & x0, const uint4 & x1) {
+    const int32_t w[4] = {wv.x, wv.y, wv.z, wv.w};
+    const __half2 * hx0 = reinterpret_cast<const __half2 *>(&x0);
+    const __half2 * hx1 = reinterpret_cast<const __half2 *>(&x1);
+    float d0 = 0.f, d1 = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int32_t v = w[i];
+        const __half2 h0 = i < 2 ? hx0[2 * i] : hx1[2 * (i - 2)];
+        const __half2 h1 = i < 2 ? hx0[2 * i + 1] : hx1[2 * (i - 2) + 1];
+        const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+        d0 = fmaf(float(int8_t(v & 0xFF)), f0.x, d0);
+        d1 = fmaf(float(int8_t((v >> 8) & 0xFF)), f0.y, d1);
+        d0 = fmaf(float(int8_t((v >> 16) & 0xFF)), f1.x, d0);
+        d1 = fmaf(float(int8_t(v >> 24)), f1.y, d1);
+    }
+    return d0 + d1;
+}
+
 template <int N, bool ONE_ROW>
 __global__ void __launch_bounds__(ONE_ROW ? 64 : 128) i8h_gate_up_swiglu_k(
     const int8_t * __restrict__ wg, const __half * __restrict__ sg,
@@ -284,17 +303,16 @@ __global__ void __launch_bounds__(ONE_ROW ? 64 : 128) i8h_gate_up_swiglu_k(
     const int g0 = ONE_ROW ? tid : lane;
     float ag[N] = {}, au[N] = {};
     for (int g = g0; g < ng; g += step) {
-        float wfg[16], wfu[16];
-        i8h_unpack16(__ldg(wrg + g), wfg);
+        const int4 wvg = __ldg(wrg + g);
         const float scg = __half2float(__ldg(srg + g));
-        i8h_unpack16(__ldg(wru + g), wfu);
+        const int4 wvu = __ldg(wru + g);
         const float scu = __half2float(__ldg(sru + g));
 #pragma unroll
         for (int t = 0; t < N; ++t) {
             const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(t) * k + (g << 4));
             const uint4 x0 = __ldg(xp), x1 = __ldg(xp + 1);
-            ag[t] = fmaf(scg, i8h_dot16_f(wfg, x0, x1), ag[t]);
-            au[t] = fmaf(scu, i8h_dot16_f(wfu, x0, x1), au[t]);
+            ag[t] = fmaf(scg, i8h_dot16_raw(wvg, x0, x1), ag[t]);
+            au[t] = fmaf(scu, i8h_dot16_raw(wvu, x0, x1), au[t]);
         }
     }
     if constexpr (ONE_ROW) {
@@ -424,10 +442,6 @@ void i8h_gate_up_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu,
     if (k % 64) throw std::invalid_argument("i8h_gate_up_swiglu: k must be a multiple of 64");
     if (ncols < 1) throw std::invalid_argument("i8h_gate_up_swiglu: ncols must be >= 1");
     const bool one_row = rows < 1024;
-    if (ncols == 1 && one_row) {
-        i8h_fast_swiglu_1col(wg, sg, wu, su, xh, y, yh, rows, k, s);
-        return;
-    }
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = std::min(8, ncols - c0);
         const __half * xc = xh + int64_t(c0) * k;
@@ -469,7 +483,7 @@ void i8h_gate_up_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu,
 }
 
 template <int N>
-__global__ void __launch_bounds__(128) i8h_matvec_fast_split_k(
+__global__ void __launch_bounds__(128, 6) i8h_matvec_fast_split_k(
     const int8_t * __restrict__ w8, const __half * __restrict__ sc, const __half * __restrict__ xh,
     __half * __restrict__ lowh, float * __restrict__ inject, int lr, int streams, int k) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -479,15 +493,22 @@ __global__ void __launch_bounds__(128) i8h_matvec_fast_split_k(
     const int4 * wr = reinterpret_cast<const int4 *>(w8 + int64_t(r) * k);
     const __half * sr = sc + int64_t(r) * ng;
     float acc[N] = {};
+    int4 wcur = tid < ng ? __ldg(wr + tid) : make_int4(0, 0, 0, 0);
+    __half scur = tid < ng ? __ldg(sr + tid) : __half(0);
     for (int g = tid; g < ng; g += 128) {
+        const int gn = g + 128;
+        const int4 wnext = gn < ng ? __ldg(wr + gn) : make_int4(0, 0, 0, 0);
+        const __half snext = gn < ng ? __ldg(sr + gn) : __half(0);
         float wf[16];
-        i8h_unpack16(__ldg(wr + g), wf);
-        const float s = __half2float(__ldg(sr + g));
+        i8h_unpack16(wcur, wf);
+        const float s = __half2float(scur);
 #pragma unroll
         for (int t = 0; t < N; ++t) {
             const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(t) * k + (g << 4));
             acc[t] = fmaf(s, i8h_dot16_f(wf, __ldg(xp), __ldg(xp + 1)), acc[t]);
         }
+        wcur = wnext;
+        scur = snext;
     }
     __shared__ float red[4][N];
 #pragma unroll
@@ -512,10 +533,6 @@ void i8h_matvec_fast_split(const int8_t * w8, const __half * sc, const __half * 
                            int lr, int streams, int k, int ncols, cudaStream_t s) {
     if (k % 64) throw std::invalid_argument("i8h_matvec_fast_split: k must be a multiple of 64");
     if (ncols < 1) throw std::invalid_argument("i8h_matvec_fast_split: ncols must be >= 1");
-    if (ncols == 1) {
-        i8h_fast_split_1col(w8, sc, xh, lowh, inject, lr, streams, k, s);
-        return;
-    }
     const int grid = lr + streams;
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = std::min(8, ncols - c0);

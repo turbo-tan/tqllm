@@ -1062,6 +1062,7 @@ static __global__ void mul_mat_q(
     if (!ggml_cuda_mmq_get_stream_k(type, J, fallback, prec_src1) || TQ_ON) {
         const uint2 tmp2 = fast_div_modulo(blockIdx.z, nchannels_y);
         const int2 tq_t = TQ_ON ? tq_grp.tiles[blockIdx.y] : make_int2(0, 0);
+        if constexpr (TQ_ON) { if (tq_t.x < 0) return; }
         const int wt = TQ_ON ? 0 : tmp2.x;
         const int zt = TQ_ON ? tq_t.x : tmp2.y;
         const int jt = TQ_ON ? tq_t.y : blockIdx.y;

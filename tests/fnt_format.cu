@@ -247,6 +247,11 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
             fmt->expert_matvec_dedup_rot(m, dxr_mv.p, ydr.p, rows, dm.p, groups, nullptr);
             const auto hdr = ydr.get(size_t(A) * rows);
             require(std::memcmp(hdr.data(), y.data(), y.size() * 2) == 0, "FNT expert_matvec_dedup_rot differs from expert_matvec");
+            Dev<__nv_bfloat16> ydra(size_t(A) * rows), ydrb(size_t(A) * rows);
+            fmt->expert_matvec_dedup2_rot(m, m2, dxr_mv.p, ydra.p, ydrb.p, rows, dm.p, groups, nullptr);
+            const auto hdra = ydra.get(size_t(A) * rows), hdrb = ydrb.get(size_t(A) * rows);
+            require(std::memcmp(hdra.data(), y.data(), y.size() * 2) == 0 && std::memcmp(hdrb.data(), y2_ref.data(), y2_ref.size() * 2) == 0,
+                    "FNT expert_matvec_dedup2_rot differs from expert_matvec");
             // swiglu_bf16_h_rot128 == ref_swiglu_bf16_h_k + rot128_rows (bit-exact)
             if (rows % 128 == 0) {
                 const size_t nel = size_t(A) * rows;
@@ -404,6 +409,9 @@ int main() {
         run(8, 2048, 512, 40, true, false, 512);
         // TQT experts (type 306, kb 8, a scale per 128): Qwen4-35B-A3B shapes, then 5 and 20 blocks (Flash-Next widths)
         run(8, 70, 2048, 3, false);
+        run(8, 70, 2048, 5, false);
+        run(8, 70, 2048, 8, false);
+        run(5, 512, 2048, 8, false, false, 512);
         run(8, 130, 512, 2, true);
         run(8, 512, 2048, 1, false);
         run(8, 2048, 512, 1, true);

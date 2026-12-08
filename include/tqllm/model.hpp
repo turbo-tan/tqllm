@@ -68,6 +68,7 @@ public:
     std::string fit_note() const;  // what the memory fit chose instead of the defaults (KV, context, buffers), or empty
     std::string kernels() const;   // the kernel families the load picked (Inkling-2-Mini CUDA: experts / dense), or empty
     bool incremental() const;  // spec_begin / spec_advance / spec_finish available (chunked prefill), with or without a drafter
+    bool has_chunked_prefill() const;
     bool available() const noexcept;  // false if the engine has lost its layer-split transport
     void select_slot(int slot);
     // Image embeddings for the next spec_begin on the active slot: prompt tokens [at, at + nx * ny) are placeholders;
@@ -84,6 +85,8 @@ public:
     int lend_device_memory(size_t bytes);
     void return_device_memory() noexcept;
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft);
+    void spec_prefill_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft);
+    bool spec_prefill_step();
     bool spec_advance();  // one draft + verify step; false once done
     // Batched step: one verify pass over all listed slots (weights read once); done[i] = slot slots[i] finished.
     void spec_step(const std::vector<int> & slots, std::vector<char> & done);
@@ -103,6 +106,8 @@ public:
     std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity);
     std::string adopt_state(StateBlob blob);
     void release_state(uint64_t conv);
+    // while idle: drain queued background bank refills (called after response flush so decode timing is unaffected)
+    void drain_idle();
     // while idle: prefill what the slot's next prompt is expected to begin with (Engine::prefill_ahead); true: prefilled
     bool prefill_ahead(int slot, const std::vector<uint32_t> & prefix);
     // Drafter target features [P][nf * hidden] (BF16 bits) of every position of `tokens` (prefilled from 0); returns nf.

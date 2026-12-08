@@ -32,9 +32,12 @@ command-line options (`docs/CONFIG.md`).
 | Flag | Default | What it does | Use instead |
 |---|---|---|---|
 | `TQLLM_DEBUG` | off | comma list of diagnostics, each key or key:value; every key is in config/debug_keys.yaml and the Debug keys table below |  |
+| `TQLLM_TOPK_MT` | 0 | multi-tile override for u4h/k3 topk16 verification head (0 = auto) |  |
 | `TQFN_DFL_TREE_BUDGET` | 7 | Draft node budget (1..15) for DFlash2 tree verification (total verify tokens = budget + 1) |  |
 | `TQFN_COPY_MIN` | 6 | Minimum copy-draft suffix match length (0 = off) to override DFlash2 tree with a linear copy chain |  |
+| `TQFN_GPU_PLE` | 1 | 1 / 0: map per-layer token embeddings into device-readable pinned host memory when enough host RAM is free |  |
 | `TQFN_PREFILL_MXFP8` | 1 | 1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens |  |
+| `TQFN_VERIFY_HEAD` | k3 | k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables) |  |
 
 ## Retired (the tool stops; use the replacement)
 
@@ -181,7 +184,7 @@ Generated from `config/debug_keys.yaml`.
 | `retr_split` |  | Metal DFlash2: host time of the retrieval parts of one draft, no sync |
 | `reuse` |  | Inkling-2-Mini serving: each request's conversation-reuse path and reused prompt tokens on stderr |
 | `rot_ba` |  | Qwen3.5: rotated-basis b/a projection inputs through BF16 (A/B) |
-| `rot_router` |  | Qwen3.5: router input from the rotated basis (A/B) |
+| `rot_router` |  | Mac Qwen4 QSA prefill: run the MLX-op reference (selection-exact masked SDPA) instead of the device kernels |
 | `route` |  | tqserve router: each routing decision (box, reuse, fetch) on stderr |
 | `route_dump` | FILE | Flash-Next: routed expert ids per trunk layer call, {int32 layer, n; ids} records |
 | `sample_chain` |  | sampled requests draft one chain instead of the token tree |

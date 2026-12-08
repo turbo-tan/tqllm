@@ -56,6 +56,22 @@ __device__ __forceinline__ void stage_kv8(const void * base, int64_t row_idx, in
     *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(out);
 }
 
+__device__ __forceinline__ void stage_kv16_q8(const void * base, int64_t row_idx, int kv_heads, int kv_head, int d0, __nv_bfloat16 * dst) {
+    const int64_t hr = row_idx * kv_heads + kv_head;
+    const auto & r = reinterpret_cast<const tqllm_cuda::Q8KV256 *>(base)[hr];
+    const uint4 w = __ldg(reinterpret_cast<const uint4 *>(r.q + d0));
+    const float sc = __half2float(__ldg(&r.d[d0 >> 5]));
+    const int8_t * q = reinterpret_cast<const int8_t *>(&w);
+    uint32_t u[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const __nv_bfloat162 p = __float22bfloat162_rn(make_float2(float(q[2 * j]) * sc, float(q[2 * j + 1]) * sc));
+        u[j] = *reinterpret_cast<const uint32_t *>(&p);
+    }
+    *reinterpret_cast<uint4 *>(dst) = make_uint4(u[0], u[1], u[2], u[3]);
+    *reinterpret_cast<uint4 *>(dst + 8) = make_uint4(u[4], u[5], u[6], u[7]);
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 template <tqllm_cuda::QsaKvKind K, typename OutT, bool ZeroInvalid>
 __device__ __forceinline__ void unpack_kv_block_to_smem(
@@ -365,9 +381,9 @@ __global__ void __launch_bounds__(256) attention_split_grouped_8h_k(const float 
     o2[lane * 4 + 3] = make_float2(acc[6], acc[7]);
 }
 template<int HG, int DIM, tqllm_cuda::QsaKvKind KKind = tqllm_cuda::QsaKvKind::Bf16, tqllm_cuda::QsaKvKind VKind = tqllm_cuda::QsaKvKind::Bf16>
-__global__ void __launch_bounds__(128 * HG) attention_split_grouped_k(const float * query, const void * keys,
-        const void * values, const int32_t * positions, const uint8_t * valid, float * part, int width, int first_cells,
-        int heads, int kv_heads, int splits) {
+__global__ void __launch_bounds__(128 * HG) attention_split_grouped_k(const float * __restrict__ query, const void * __restrict__ keys,
+        const void * __restrict__ values, const int32_t * __restrict__ positions, const uint8_t * __restrict__ valid,
+        float * __restrict__ part, int width, int first_cells, int heads, int kv_heads, int splits) {
     constexpr int ND = DIM / 32, NV = DIM / 128, V16 = DIM * 2 / 16;
     const int group = heads / kv_heads, hgs = group / HG;
     const int kv_head = blockIdx.x / hgs, t = blockIdx.y, sp = blockIdx.z, tid = threadIdx.x;
@@ -403,9 +419,16 @@ __global__ void __launch_bounds__(128 * HG) attention_split_grouped_k(const floa
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
             unpack_kv_block_to_smem<K, __nv_bfloat16, false>(src_base, rows, DIM, cn, kv_heads, kv_head, cell, c0, tid, 128 * HG, DIM);
 #else
-            for (int i = tid; i < cn * (DIM / 8); i += 128 * HG) {
-                const int r = i / (DIM / 8), d0 = (i % (DIM / 8)) * 8, cr = cell[c0 + r];
-                if (cr >= 0) stage_kv8<K>(src_base, cr, kv_heads, kv_head, d0, rows + r * DIM + d0);
+            if constexpr (K == tqllm_cuda::QsaKvKind::Q8 && (DIM % 16) == 0) {
+                for (int i = tid; i < cn * (DIM / 16); i += 128 * HG) {
+                    const int r = i / (DIM / 16), d0 = (i % (DIM / 16)) * 16, cr = cell[c0 + r];
+                    if (cr >= 0) stage_kv16_q8(src_base, cr, kv_heads, kv_head, d0, rows + r * DIM + d0);
+                }
+            } else {
+                for (int i = tid; i < cn * (DIM / 8); i += 128 * HG) {
+                    const int r = i / (DIM / 8), d0 = (i % (DIM / 8)) * 8, cr = cell[c0 + r];
+                    if (cr >= 0) stage_kv8<K>(src_base, cr, kv_heads, kv_head, d0, rows + r * DIM + d0);
+                }
             }
 #endif
         }
@@ -1035,9 +1058,10 @@ constexpr size_t smem_fast_bytes() { return smem_bytes() + 16 * TK * 4; }
 
 // Fast 8-warp TK=32 tensor-core QSA kernel (<=47KB SMEM -> 2 CTAs/SM): all 8 warps split QK^T along K,
 // ldmatrix.x4 loads Q/K/P/V^T, skips dead heads when G<=8, and orders blocks (token, kv_head) for L2 locality.
-template<int G = 12> __global__ void __launch_bounds__(256) qsa_prefill_tc_fast_k(
-    const float * __restrict__ query, const __nv_bfloat16 * __restrict__ keys,
-    const __nv_bfloat16 * __restrict__ values, const int32_t * __restrict__ positions,
+template<int G = 12, tqllm_cuda::QsaKvKind KKind = tqllm_cuda::QsaKvKind::Bf16, tqllm_cuda::QsaKvKind VKind = tqllm_cuda::QsaKvKind::Bf16>
+__global__ void __launch_bounds__(256) qsa_prefill_tc_fast_k(
+    const float * __restrict__ query, const void * __restrict__ keys,
+    const void * __restrict__ values, const int32_t * __restrict__ positions,
     const uint8_t * __restrict__ valid, float * __restrict__ output, int width, int first_cells, int kv_heads) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using namespace qsatc;
@@ -1075,16 +1099,45 @@ template<int G = 12> __global__ void __launch_bounds__(256) qsa_prefill_tc_fast_
             }
         }
         __syncthreads();
-        for (int i = tid; i < TK * (D / 8); i += NTW) {
-            const int r = i >> 5, c8 = (i & 31) << 3, pos = cell[r];
-            uint4 kk = make_uint4(0, 0, 0, 0), vv = kk;
-            if (pos >= 0) {
-                const int64_t row_off = (int64_t(pos) * kv_heads + kv_head) * D + c8;
-                kk = __ldg(reinterpret_cast<const uint4 *>(keys + row_off));
-                vv = __ldg(reinterpret_cast<const uint4 *>(values + row_off));
+        if constexpr (KKind == tqllm_cuda::QsaKvKind::Bf16 && VKind == tqllm_cuda::QsaKvKind::Bf16) {
+            const __nv_bfloat16 * kb = reinterpret_cast<const __nv_bfloat16 *>(keys);
+            const __nv_bfloat16 * vb = reinterpret_cast<const __nv_bfloat16 *>(values);
+            for (int i = tid; i < TK * (D / 8); i += NTW) {
+                const int r = i >> 5, c8 = (i & 31) << 3, pos = cell[r];
+                uint4 kk = make_uint4(0, 0, 0, 0), vv = kk;
+                if (pos >= 0) {
+                    const int64_t row_off = (int64_t(pos) * kv_heads + kv_head) * D + c8;
+                    kk = __ldg(reinterpret_cast<const uint4 *>(kb + row_off));
+                    vv = __ldg(reinterpret_cast<const uint4 *>(vb + row_off));
+                }
+                *reinterpret_cast<uint4 *>(Ks + r * KP + c8) = kk;
+                *reinterpret_cast<uint4 *>(Vs + r * KP + c8) = vv;
             }
-            *reinterpret_cast<uint4 *>(Ks + r * KP + c8) = kk;
-            *reinterpret_cast<uint4 *>(Vs + r * KP + c8) = vv;
+        } else if constexpr (KKind == tqllm_cuda::QsaKvKind::Q8 && VKind == tqllm_cuda::QsaKvKind::Q8) {
+            for (int i = tid; i < TK * (D / 16); i += NTW) {
+                const int r = i >> 4, c16 = (i & 15) << 4, pos = cell[r];
+                if (pos >= 0) {
+                    stage_kv16_q8(keys, pos, kv_heads, kv_head, c16, Ks + r * KP + c16);
+                    stage_kv16_q8(values, pos, kv_heads, kv_head, c16, Vs + r * KP + c16);
+                } else {
+                    const uint4 z = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4 *>(Ks + r * KP + c16) = z;
+                    *reinterpret_cast<uint4 *>(Ks + r * KP + c16 + 8) = z;
+                    *reinterpret_cast<uint4 *>(Vs + r * KP + c16) = z;
+                    *reinterpret_cast<uint4 *>(Vs + r * KP + c16 + 8) = z;
+                }
+            }
+        } else {
+            for (int i = tid; i < TK * (D / 8); i += NTW) {
+                const int r = i >> 5, c8 = (i & 31) << 3, pos = cell[r];
+                if (pos >= 0) {
+                    stage_kv8<KKind>(keys, pos, kv_heads, kv_head, c8, Ks + r * KP + c8);
+                    stage_kv8<VKind>(values, pos, kv_heads, kv_head, c8, Vs + r * KP + c8);
+                } else {
+                    *reinterpret_cast<uint4 *>(Ks + r * KP + c8) = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4 *>(Vs + r * KP + c8) = make_uint4(0, 0, 0, 0);
+                }
+            }
         }
         __syncthreads();
         {
@@ -1313,8 +1366,11 @@ template<int G> static void qsa_tc_attr_g() {
                  tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<8, G, QsaKvKind::Q8, QsaKvKind::Q4>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<8,q8q4>");
                  if (!tqllm_dev::attn_volta()) {
                      tqllm_dev::set_dyn_smem(qsa_prefill_tc_pipe_k<G>, int(qsatc::smem_pipe_bytes()), "qsa_prefill_tc_pipe_k");
-                     if (tqllm_dev::smem_optin() >= qsatc::smem_fast_bytes())
+                     if (tqllm_dev::smem_optin() >= qsatc::smem_fast_bytes()) {
                          tqllm_dev::set_dyn_smem(qsa_prefill_tc_fast_k<G>, int(qsatc::smem_fast_bytes()), "qsa_prefill_tc_fast_k");
+                         tqllm_dev::set_dyn_smem(qsa_prefill_tc_fast_k<G, QsaKvKind::Q8, QsaKvKind::Q8>, int(qsatc::smem_fast_bytes()), "qsa_prefill_tc_fast_k<q8>");
+                         tqllm_dev::set_dyn_smem(qsa_prefill_tc_fast_k<G, QsaKvKind::Q8, QsaKvKind::Q4>, int(qsatc::smem_fast_bytes()), "qsa_prefill_tc_fast_k<q8q4>");
+                     }
                      if constexpr (G == 8) qsa_grp_attr_g8();
                  }
                  attr = true; }
@@ -1500,8 +1556,17 @@ void qsa_attend_quant_impl(const float * query, const void * keys, const void * 
         throw std::invalid_argument("QSA quantized selected attention: invalid dimensions or pointer");
     const int g = heads / kv_heads;
     if (tokens >= 32 && (g == 12 || g == 8)) {
-        if (g == 12) { qsa_tc_attr_g<12>(); qsa_prefill_tc_k<8, 12, KKind, VKind><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, selected.positions, selected.valid, output, selected.width, first_cells, kv_heads); }
-        else { qsa_tc_attr_g<8>(); qsa_prefill_tc_k<8, 8, KKind, VKind><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, selected.positions, selected.valid, output, selected.width, first_cells, kv_heads); }
+        const int tc = tqllm_dev::attn_volta() ? 2 : qsa_tc_mode();
+        const bool fast = tc == 4 && !tqllm_dev::attn_volta() && tqllm_dev::smem_optin() >= qsatc::smem_fast_bytes();
+        if (g == 12) {
+            qsa_tc_attr_g<12>();
+            if (fast) qsa_prefill_tc_fast_k<12, KKind, VKind><<<dim3(tokens, kv_heads), 256, qsatc::smem_fast_bytes(), stream>>>(query, keys, values, selected.positions, selected.valid, output, selected.width, first_cells, kv_heads);
+            else qsa_prefill_tc_k<8, 12, KKind, VKind><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, selected.positions, selected.valid, output, selected.width, first_cells, kv_heads);
+        } else {
+            qsa_tc_attr_g<8>();
+            if (fast) qsa_prefill_tc_fast_k<8, KKind, VKind><<<dim3(tokens, kv_heads), 256, qsatc::smem_fast_bytes(), stream>>>(query, keys, values, selected.positions, selected.valid, output, selected.width, first_cells, kv_heads);
+            else qsa_prefill_tc_k<8, 8, KKind, VKind><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, selected.positions, selected.valid, output, selected.width, first_cells, kv_heads);
+        }
         ck(cudaPeekAtLastError());
         return;
     }
@@ -1584,12 +1649,28 @@ bool qsa_attention_dense_tc_fmt(const float * query, const void * keys, const vo
     const int g = kv_heads > 0 && heads % kv_heads == 0 ? heads / kv_heads : 0;
     if (dim != 256 || (g != 12 && g != 8) || tokens <= 0 || tokens > 65535 || first_cells <= 0) return false;
     const int width = first_cells + tokens - 1;
+    const int tc = tqllm_dev::attn_volta() ? 2 : qsa_tc_mode();
+    const bool fast = tc == 4 && !tqllm_dev::attn_volta() && tqllm_dev::smem_optin() >= qsatc::smem_fast_bytes();
     if (k_kind == QsaKvKind::Q8 && v_kind == QsaKvKind::Q8) {
-        if (g == 12) { qsa_tc_attr_g<12>(); qsa_prefill_tc_k<8, 12, QsaKvKind::Q8, QsaKvKind::Q8><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads); }
-        else { qsa_tc_attr_g<8>(); qsa_prefill_tc_k<8, 8, QsaKvKind::Q8, QsaKvKind::Q8><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads); }
+        if (g == 12) {
+            qsa_tc_attr_g<12>();
+            if (fast) qsa_prefill_tc_fast_k<12, QsaKvKind::Q8, QsaKvKind::Q8><<<dim3(tokens, kv_heads), 256, qsatc::smem_fast_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads);
+            else qsa_prefill_tc_k<8, 12, QsaKvKind::Q8, QsaKvKind::Q8><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads);
+        } else {
+            qsa_tc_attr_g<8>();
+            if (fast) qsa_prefill_tc_fast_k<8, QsaKvKind::Q8, QsaKvKind::Q8><<<dim3(tokens, kv_heads), 256, qsatc::smem_fast_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads);
+            else qsa_prefill_tc_k<8, 8, QsaKvKind::Q8, QsaKvKind::Q8><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads);
+        }
     } else if (k_kind == QsaKvKind::Q8 && v_kind == QsaKvKind::Q4) {
-        if (g == 12) { qsa_tc_attr_g<12>(); qsa_prefill_tc_k<8, 12, QsaKvKind::Q8, QsaKvKind::Q4><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads); }
-        else { qsa_tc_attr_g<8>(); qsa_prefill_tc_k<8, 8, QsaKvKind::Q8, QsaKvKind::Q4><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads); }
+        if (g == 12) {
+            qsa_tc_attr_g<12>();
+            if (fast) qsa_prefill_tc_fast_k<12, QsaKvKind::Q8, QsaKvKind::Q4><<<dim3(tokens, kv_heads), 256, qsatc::smem_fast_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads);
+            else qsa_prefill_tc_k<8, 12, QsaKvKind::Q8, QsaKvKind::Q4><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads);
+        } else {
+            qsa_tc_attr_g<8>();
+            if (fast) qsa_prefill_tc_fast_k<8, QsaKvKind::Q8, QsaKvKind::Q4><<<dim3(tokens, kv_heads), 256, qsatc::smem_fast_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads);
+            else qsa_prefill_tc_k<8, 8, QsaKvKind::Q8, QsaKvKind::Q4><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, nullptr, nullptr, output, width, first_cells, kv_heads);
+        }
     } else {
         return false;
     }

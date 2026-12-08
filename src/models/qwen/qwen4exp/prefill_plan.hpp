@@ -24,15 +24,30 @@ struct PrefillShape {
     bool wide_bf16 = false;         // DecodeModel::prefill_wide_bf16: BF16 wide rows beside res_keep
 };
 
+enum class PrefillExpertIo : uint8_t {
+    FullIntermediates = 0,  // pf_eg, pf_eu, pf_ax (3 * A * ff * 2) + pf_ed (A * h * 2)
+    DirectOut = 1,          // sm_70 ex_volta_prefill_pass: writes directly to pf_ed (A * h * 2)
+};
+
+struct PrefillSizingPolicy {
+    PrefillExpertIo expert_io = PrefillExpertIo::FullIntermediates;
+    int piece_tokens = 0;               // > 0: longest piece read at once (e.g. chat messages inside one chunk)
+    int one_pass_max = 0;               // > 0: dense_cache = 0 when row tokens <= one_pass_max
+    bool all_experts_resident = false;  // every layer holds all experts: staging needed only when banks must be lent
+    bool mtp_bank_resident = false;     // 1-chunk prompt whose MTP bank is already resident in VRAM
+    bool kv_inline_single_chunk = false;// 1-chunk kv_inline: MTP K/V runs per chunk inside arena, no post-trunk staging peak
+    size_t arena_now = 0;               // already-allocated arena bytes deducted from additional device bytes needed
+    size_t staging_now = 0;             // already-allocated staging bytes deducted from staging
+};
+
 struct PrefillTuning {
     int chunk = 8192, sub = 2048, stage = 192;
     size_t arena_bytes = 0, dense_cache_bytes = 0;  // --prefill-arena-mb, --dense-cache-mb
     size_t workspace_bytes = size_t(1024) << 20;    // attention / GDN / QSA scratch the kernels allocate on first use
     size_t mtp_bank_bytes = 0;                      // the MTP layer's expert bank, built in the catch-up after the trunk
     size_t context_bytes = 0;                       // prefill_context_bytes(): the attention state the request allocates at first use
-    size_t context_bytes_per_token = 0;             // extra per-token headroom on top of it (0: none)         // attention / indexer state that grows with the prompt, not the chunk (the retired
-                                                    // heuristic reserved 60 MB per 1K tokens for the same reason; 128K failed at 4 and 16 KB/token;
-                                                    // 124 MiB allocation failed with 87 MiB free on 10-17 when the plan had no such term)
+    size_t context_bytes_per_token = 0;             // extra per-token headroom on top of it (0: none)
+    PrefillSizingPolicy policy{};
 };
 
 // Device bytes of one prefill chunk of n tokens (the per-chunk buffers of DecodeModel::prefill_layer and its staging).
@@ -110,16 +125,22 @@ inline PrefillChunkBytes prefill_chunk_bytes(const PrefillShape & s, const Prefi
     if (s.hidden <= 0 || s.hc <= 0 || s.expert_ff <= 0 || s.topk <= 0 || t.chunk < 256 || t.stage < 1)
         throw std::invalid_argument("prefill_chunk_bytes: invalid shape or tuning");
     PrefillChunkBytes b;
-    const size_t n = size_t(std::min(prompt_tokens, t.chunk)), A = n * size_t(s.topk), h = size_t(s.hidden), ff = size_t(s.expert_ff);
+    const int row_toks = t.policy.piece_tokens > 0 ? std::min(prompt_tokens, t.policy.piece_tokens) : prompt_tokens;
+    const size_t n = size_t(std::min(row_toks, t.chunk)), A = n * size_t(s.topk), h = size_t(s.hidden), ff = size_t(s.expert_ff);
     b.tokens = n;
     // pf_inject f32 [n hc], pf_weights f32 [A], pf_sw f32 [n], pf_xr half [n h], pf_sd f32 [n h], pf_routed int [A],
     // pf_idx int (pass tables, bounded by 8 A), q8_1 tiles of the gate/up input (144 bytes per 128 values)
     b.activations = n * size_t(s.hc) * 4 + A * 4 + n * 4 + n * h * 2 + n * h * 4 + A * 4 + 8 * A * 4 + n * ((h + 127) / 128) * 144;
-    // pf_eg, pf_eu bf16 [A ff], pf_ax half [A ff], pf_ed bf16 [A h]
-    b.expert_io = 3 * A * ff * 2 + A * h * 2;
-    b.staging = 2 * align256(size_t(t.stage) * s.expert_block_bytes);
+    // pf_eg, pf_eu bf16 [A ff], pf_ax half [A ff] (skipped on DirectOut), pf_ed bf16 [A h]
+    b.expert_io = (t.policy.expert_io == PrefillExpertIo::DirectOut ? 0 : 3 * A * ff * 2) + A * h * 2;
+    const size_t raw_staging = 2 * align256(size_t(t.stage) * s.expert_block_bytes);
+    b.staging = raw_staging > t.policy.staging_now ? raw_staging - t.policy.staging_now : 0;
     b.residual = n * h * size_t(s.hc) * (s.wide_bf16 ? 6 : 4);  // res_keep: the chunk's wide residual rows (+ their BF16 copy)
-    b.arena = std::max(t.arena_bytes, prefill_arena_bytes(t.chunk)); b.dense_cache = t.dense_cache_bytes; b.workspace = t.workspace_bytes;
+    const int arena_toks = t.policy.piece_tokens > 0 ? std::min(t.chunk, std::max(256, t.policy.piece_tokens)) : t.chunk;
+    const size_t full_arena = std::max(t.arena_bytes, prefill_arena_bytes(arena_toks));
+    b.arena = full_arena > t.policy.arena_now ? full_arena - t.policy.arena_now : 0;
+    b.dense_cache = (t.policy.one_pass_max > 0 && int(n) <= t.policy.one_pass_max) ? 0 : t.dense_cache_bytes;
+    b.workspace = t.workspace_bytes;
     return b;
 }
 
@@ -132,17 +153,20 @@ inline PrefillChunkBytes prefill_chunk_bytes(const PrefillShape & s, const Prefi
 // When the session cannot cover the budget at all (a leftover allocation no bank release can give back) the plan uses
 // `have` and `from_budget` is false, so the engine can say so in its log.
 struct PlanRoom { size_t room = 0, have = 0; bool from_budget = false; };
-inline PlanRoom plan_room(size_t budget, size_t free_now, size_t banks, size_t staging, size_t mtp = 0, size_t heads = 0) {
+inline PlanRoom plan_room(size_t budget, size_t free_now, size_t banks, size_t staging, size_t mtp = 0, size_t heads = 0,
+                          bool exact = false) {
     PlanRoom r; r.have = free_now + banks + staging + mtp + heads;
     const size_t want = budget + mtp + heads;
-    if (budget && r.have >= want) { r.room = want; r.from_budget = true; } else r.room = r.have;
+    if (budget && (r.have >= want || exact)) { r.room = want; r.from_budget = true; } else r.room = r.have;
     return r;
 }
 
 // The scratch arena a chunk and its selection block need: the measured per-token rule (prefill_arena_bytes) plus one
-// block's QSA score scratch and headroom.
-inline size_t prefill_arena_req(size_t arena_prefill, int chunk, int block, int attention_heads, size_t headroom = size_t(64) << 20) {
-    return std::min<size_t>(arena_prefill, prefill_arena_bytes(chunk)) + size_t(std::max(0, block)) * size_t(std::max(0, attention_heads)) * 2052 * 8 + headroom;
+// block's QSA score scratch (only when QSA runs for the chunk) and headroom.
+inline size_t prefill_arena_req(size_t arena_prefill, int chunk, int block, int attention_heads, size_t headroom = size_t(64) << 20,
+                                bool qsa_active = true, size_t score_elem_bytes = 8) {
+    const size_t qsa = qsa_active ? size_t(std::max(0, block)) * size_t(std::max(0, attention_heads)) * 2052 * score_elem_bytes : 0;
+    return std::min<size_t>(arena_prefill, prefill_arena_bytes(chunk)) + qsa + headroom;
 }
 
 // The whole request: the trunk's chunk peak, the MTP catch-up that follows (trunk buffers released first), and how many
@@ -161,13 +185,32 @@ inline PrefillPlan prefill_plan(const PrefillShape & s, const PrefillTuning & t,
     PrefillPlan p;
     p.chunk = prefill_chunk_bytes(s, t, prompt_tokens);
     p.chunks = (prompt_tokens + t.chunk - 1) / t.chunk;
-    p.trunk_peak = p.chunk.total();
-    // the catch-up runs the MTP layer over the prompt in 1024-position pieces: its bank, one piece of residual rows, staging
-    p.catchup_peak = t.mtp_bank_bytes + size_t(std::min(prompt_tokens, 1024)) * size_t(s.hidden) * size_t(s.hc) * 4 +
-                     p.chunk.staging + p.chunk.arena + t.workspace_bytes;
-    p.need = std::max(p.trunk_peak, p.catchup_peak) + t.context_bytes + size_t(prompt_tokens) * t.context_bytes_per_token;
+    const auto calc_peaks = [&](size_t stg, bool keep_mtp_bank = false) {
+        const size_t mtp_bank = (t.policy.mtp_bank_resident && (p.chunks == 1 || keep_mtp_bank)) ? 0 : t.mtp_bank_bytes;
+        const size_t tp = p.chunk.total() - p.chunk.staging + stg;
+        const size_t cp = (p.chunks == 1 && t.policy.kv_inline_single_chunk)
+            ? mtp_bank + p.chunk.arena + t.workspace_bytes
+            : mtp_bank + size_t(std::min(prompt_tokens, 1024)) * size_t(s.hidden) * size_t(s.hc) * 4 +
+              stg + p.chunk.arena + t.workspace_bytes;
+        return std::pair<size_t, size_t>{tp, cp};
+    };
+    const size_t ctx_total = t.context_bytes + size_t(prompt_tokens) * t.context_bytes_per_token;
+    bool skip_staging = false;
+    std::pair<size_t, size_t> peaks{0, 0};
+    if (t.policy.all_experts_resident && free_bytes > 0) {
+        const auto p0 = calc_peaks(0, t.policy.mtp_bank_resident);
+        if (std::max(p0.first, p0.second) + ctx_total <= free_bytes) {
+            p.chunk.staging = 0;
+            skip_staging = true;
+            peaks = p0;
+        }
+    }
+    if (!skip_staging) peaks = calc_peaks(p.chunk.staging, false);
+    p.trunk_peak = peaks.first;
+    p.catchup_peak = peaks.second;
+    p.need = std::max(p.trunk_peak, p.catchup_peak) + ctx_total;
     p.release = p.need > free_bytes ? p.need - free_bytes : 0;
-    p.host_copies = size_t(p.chunks) * size_t(s.layers) * size_t(s.experts) * s.expert_block_bytes;
+    p.host_copies = skip_staging ? 0 : size_t(p.chunks) * size_t(s.layers) * size_t(s.experts) * s.expert_block_bytes;
     return p;
 }
 
@@ -205,6 +248,19 @@ inline PrefillChoice prefill_choice(const PrefillShape & s, const PrefillTuningF
         chunk = std::max(min_chunk, int(size_t(chunk) * 7 / 8 / 1024 * 1024));
     }
     return c;
+}
+
+struct ResidentNoBorrowChoice { int chunk = 0; PrefillPlan plan{}; };
+inline ResidentNoBorrowChoice pick_resident_no_borrow_chunk(
+    const PrefillShape & s, int prompt_tokens, size_t free_bytes, int current_chunk, int min_chunk,
+    const std::function<PrefillTuning(int c_try)> & make_tn) {
+    for (const int c_try : {8192, 4096, 2048, 1024}) {
+        if (c_try >= current_chunk || c_try < min_chunk) continue;
+        const auto tn_try = make_tn(c_try);
+        const auto p_try = prefill_plan(s, tn_try, prompt_tokens, free_bytes);
+        if (p_try.release == 0 && p_try.host_copies == 0) return {c_try, p_try};
+    }
+    return {};
 }
 
 // the plan's own two numbers, as the shared bank arithmetic names them

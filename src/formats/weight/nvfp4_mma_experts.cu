@@ -189,7 +189,7 @@ union Nvfp4Smem {
 };
 
 template <bool GU, int BN_T = 128, int M_TILES = 1, int BK_T = 64>
-__global__ void __launch_bounds__(256) nvfp4_grouped_k(const uint8_t * __restrict__ wg, const uint8_t * __restrict__ auxg,
+__global__ void __launch_bounds__((BN_T == 8 ? 128 : 256)) nvfp4_grouped_k(const uint8_t * __restrict__ wg, const uint8_t * __restrict__ auxg,
                                                        const uint8_t * __restrict__ wu, const uint8_t * __restrict__ auxu,
                                                        int rows, int cols, bool tiled,
                                                        const uint8_t * __restrict__ xcodes,
@@ -207,11 +207,15 @@ __global__ void __launch_bounds__(256) nvfp4_grouped_k(const uint8_t * __restric
     __trap();
 #else
     using namespace tqllm_fp4_mma;
+    static_assert(BN_T == 8 || BN_T == 16 || BN_T == 32 || BN_T == 64 || BN_T == 128,
+                  "BN_T supported in {8, 16, 32, 64, 128}");
     static_assert(M_TILES == 1 || M_TILES == 2, "M_TILES supported in {1, 2}");
     static_assert(BK_T == 64 || BK_T == 128, "BK_T supported in {64, 128}");
+    constexpr int N_WARPS = (BN_T == 8) ? 1 : 2;
+    constexpr int THREADS = 4 * N_WARPS * 32;
     constexpr int K_SUBS = BK_T / 64, BK_BYTES = BK_T / 2, BK_LOADS = BK_BYTES / 16, SMEM_INT_LD = BK_BYTES / 4;
     constexpr int BM_CTA = BM * M_TILES;
-    constexpr int NWARP_COLS = BN_T / 16;
+    constexpr int NWARP_COLS = (BN_T == 8) ? 1 : (BN_T / 16);
     const int tile_idx = blockIdx.y;
     if (tile_idx >= *tile_total) return;
     const int e = tile_slot[tile_idx], j0 = tile_j0[tile_idx], cnt = min(BN_T, counts[e] - j0);
@@ -220,7 +224,8 @@ __global__ void __launch_bounds__(256) nvfp4_grouped_k(const uint8_t * __restric
     if (r0 >= rows) return;
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int rb16 = (warp >> 1) * 16, cb = (warp & 1) * (BN_T / 2);
+    const int rb16 = (N_WARPS == 1 ? warp : (warp >> 1)) * 16;
+    const int cb = (N_WARPS == 1) ? 0 : (warp & 1) * (BN_T / 2);
     const int aux_stride = (cols >> 4) + 4;
     const int64_t w_exp_bytes = int64_t(rows) * (cols >> 1);
     const int64_t aux_exp_bytes = int64_t(rows) * aux_stride;
@@ -235,17 +240,17 @@ __global__ void __launch_bounds__(256) nvfp4_grouped_k(const uint8_t * __restric
     __shared__ int arow[BN_T], atoks[BN_T];
     __shared__ float xrscale[BN_T], wg_g[BM_CTA], wg_u[GU ? BM_CTA : 1];
 
-    for (int i = tid; i < BN_T; i += 256) {
+    for (int i = tid; i < BN_T; i += THREADS) {
         const int a = i < cnt ? groups[int64_t(e) * cap + j0 + i] : -1;
         const int row_id = a >= 0 ? (GU ? a / topk : a) : -1;
         arow[i] = a;
         atoks[i] = row_id;
         xrscale[i] = (row_id >= 0 && xrow) ? xrow[row_id] : 1.0f;
     }
-    if (tid < BM_CTA) {
-        wg_g[tid] = *reinterpret_cast<const float *>(auxg_e + int64_t(r0 + tid) * aux_stride + (cols >> 4));
+    for (int m = tid; m < BM_CTA; m += THREADS) {
+        wg_g[m] = *reinterpret_cast<const float *>(auxg_e + int64_t(r0 + m) * aux_stride + (cols >> 4));
         if constexpr (GU) {
-            wg_u[tid] = *reinterpret_cast<const float *>(auxu_e + int64_t(r0 + tid) * aux_stride + (cols >> 4));
+            wg_u[m] = *reinterpret_cast<const float *>(auxu_e + int64_t(r0 + m) * aux_stride + (cols >> 4));
         }
     }
     __syncthreads();
@@ -263,20 +268,20 @@ __global__ void __launch_bounds__(256) nvfp4_grouped_k(const uint8_t * __restric
 
     auto stage = [&](int st, int k0) {
         if constexpr (GU) {
-            for (int idx = tid; idx < BM_CTA * BK_LOADS; idx += 256) {
+            for (int idx = tid; idx < BM_CTA * BK_LOADS; idx += THREADS) {
                 const int m = idx / BK_LOADS, h16 = (idx % BK_LOADS) * 16;
                 const int64_t off = nvf4_off(r0 + m, k0, cols, tiled) + h16;
                 tqllm_dev::cp_async_cg16(&sm.ab.sAg[st * BM_CTA + m][h16], wg_e + off);
                 tqllm_dev::cp_async_cg16(&sm.ab.sAu[st * BM_CTA + m][h16], wu_e + off);
             }
         } else {
-            for (int idx = tid; idx < BM_CTA * BK_LOADS; idx += 256) {
+            for (int idx = tid; idx < BM_CTA * BK_LOADS; idx += THREADS) {
                 const int m = idx / BK_LOADS, h16 = (idx % BK_LOADS) * 16;
                 tqllm_dev::cp_async_cg16(&sm.ab.sAg[st * BM_CTA + m][h16],
                                          wg_e + nvf4_off(r0 + m, k0, cols, tiled) + h16);
             }
         }
-        for (int idx = tid; idx < BN_T * BK_LOADS; idx += 256) {
+        for (int idx = tid; idx < BN_T * BK_LOADS; idx += THREADS) {
             const int j = idx / BK_LOADS, h16 = (idx % BK_LOADS) * 16;
             const int rid = atoks[j];
             if (rid >= 0) {
@@ -286,7 +291,7 @@ __global__ void __launch_bounds__(256) nvfp4_grouped_k(const uint8_t * __restric
                 *reinterpret_cast<uint4 *>(&sm.ab.sB[st * BN_T + j][h16]) = make_uint4(0, 0, 0, 0);
             }
         }
-        for (int m = tid; m < BM_CTA; m += 256) {
+        for (int m = tid; m < BM_CTA; m += THREADS) {
 #pragma unroll
             for (int ks = 0; ks < K_SUBS; ++ks) {
                 sm.ab.sAscg[st][m][ks] = *reinterpret_cast<const uint32_t *>(auxg_e + int64_t(r0 + m) * aux_stride + ((k0 + ks * 64) >> 4));
@@ -295,7 +300,7 @@ __global__ void __launch_bounds__(256) nvfp4_grouped_k(const uint8_t * __restric
                 }
             }
         }
-        for (int j = tid; j < BN_T; j += 256) {
+        for (int j = tid; j < BN_T; j += THREADS) {
             const int rid = atoks[j];
 #pragma unroll
             for (int ks = 0; ks < K_SUBS; ++ks) {
@@ -349,7 +354,7 @@ __global__ void __launch_bounds__(256) nvfp4_grouped_k(const uint8_t * __restric
 
     const int r_lo = rb16 + (lane >> 2), r_hi = r_lo + 8, c0 = (lane & 3) * 2;
     constexpr int EP_GROUPS = (BN_T * BM) / 16;
-    constexpr int EP_PASSES = (EP_GROUPS + 255) / 256;
+    constexpr int EP_PASSES = (EP_GROUPS + THREADS - 1) / THREADS;
     if constexpr (GU) {
 #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
@@ -366,7 +371,7 @@ __global__ void __launch_bounds__(256) nvfp4_grouped_k(const uint8_t * __restric
             float g[EP_PASSES][16];
 #pragma unroll
             for (int p = 0; p < EP_PASSES; ++p) {
-                const int idx = tid + p * 256;
+                const int idx = tid + p * THREADS;
                 if (idx < EP_GROUPS) {
                     const int j = idx >> 2, grp = idx & 3, m0 = grp * 16;
                     const float xs = xrscale[j];
@@ -386,7 +391,7 @@ __global__ void __launch_bounds__(256) nvfp4_grouped_k(const uint8_t * __restric
             __syncthreads();
 #pragma unroll
             for (int p = 0; p < EP_PASSES; ++p) {
-                const int idx = tid + p * 256;
+                const int idx = tid + p * THREADS;
                 if (idx >= EP_GROUPS) continue;
                 const int j = idx >> 2, grp = idx & 3, m0 = grp * 16;
                 const int a = arow[j];
@@ -418,7 +423,7 @@ __global__ void __launch_bounds__(256) nvfp4_grouped_k(const uint8_t * __restric
             __syncthreads();
 #pragma unroll
             for (int p = 0; p < EP_PASSES; ++p) {
-                const int idx = tid + p * 256;
+                const int idx = tid + p * THREADS;
                 if (idx >= EP_GROUPS) continue;
                 const int j = idx >> 2, grp = idx & 3, m0 = grp * 16;
                 const int a = arow[j];
@@ -484,6 +489,7 @@ void launch_nvfp4_grouped(const uint8_t * wg, const uint8_t * auxg, const uint8_
                           const float * xrow, int topk, const int * counts, const int * groups, int cap,
                           const int * tile_slot, const int * tile_j0, int max_tiles, const int * tile_total,
                           uint8_t * acodes, uint8_t * ascales, __nv_bfloat16 * y, cudaStream_t s) {
+    constexpr int threads = (BN_T == 8) ? 128 : 256;
     constexpr size_t smem = sizeof(Nvfp4Smem<GU, BN_T, M_TILES, BK_T>);
     static const bool attr = [] {
         tqllm_dev::set_dyn_smem(nvfp4_grouped_k<GU, BN_T, M_TILES, BK_T>, sizeof(Nvfp4Smem<GU, BN_T, M_TILES, BK_T>),
@@ -491,7 +497,7 @@ void launch_nvfp4_grouped(const uint8_t * wg, const uint8_t * auxg, const uint8_
         return true;
     }();
     (void) attr;
-    nvfp4_grouped_k<GU, BN_T, M_TILES, BK_T><<<dim3(unsigned(rows / (BM * M_TILES)), unsigned(max_tiles)), 256, smem, s>>>(
+    nvfp4_grouped_k<GU, BN_T, M_TILES, BK_T><<<dim3(unsigned(rows / (BM * M_TILES)), unsigned(max_tiles)), threads, smem, s>>>(
         wg, auxg, wu, auxu, rows, cols, tiled, xcodes, xscales, xrow, topk, counts, groups, cap,
         tile_slot, tile_j0, tile_total, acodes, ascales, y);
 }
@@ -506,7 +512,11 @@ void nvfp4_grouped_gateup_q(const uint8_t * wg, const void * auxg, const uint8_t
         !acodes || !ascales || rows % 64 || cols % 128 || topk <= 0 || cap <= 0 || W <= 0)
         throw std::invalid_argument("nvfp4_grouped_gateup_q: invalid shape or pointer");
     const auto * ag = static_cast<const uint8_t *>(auxg), * au = static_cast<const uint8_t *>(auxu);
-    if (bn == 32) {
+    if (bn == 8) {
+        launch_nvfp4_grouped<true, 8, 1, 128>(wg, ag, wu, au, rows, cols, tiled, xcodes, xscales, xrow, topk, counts, groups, cap, tile_slot, tile_j0, max_tiles, tile_total, acodes, ascales, nullptr, s);
+    } else if (bn == 16) {
+        launch_nvfp4_grouped<true, 16, 1, 128>(wg, ag, wu, au, rows, cols, tiled, xcodes, xscales, xrow, topk, counts, groups, cap, tile_slot, tile_j0, max_tiles, tile_total, acodes, ascales, nullptr, s);
+    } else if (bn == 32) {
         if (rows % (BM * 2) == 0)
             launch_nvfp4_grouped<true, 32, 2, 128>(wg, ag, wu, au, rows, cols, tiled, xcodes, xscales, xrow, topk, counts, groups, cap, tile_slot, tile_j0, max_tiles, tile_total, acodes, ascales, nullptr, s);
         else
@@ -534,7 +544,11 @@ void nvfp4_grouped_down(const uint8_t * wd, const void * auxd, int rows, int col
         rows % 64 || cols % 128 || cap <= 0 || W <= 0)
         throw std::invalid_argument("nvfp4_grouped_down: invalid shape or pointer");
     const auto * ad = static_cast<const uint8_t *>(auxd);
-    if (bn == 32) {
+    if (bn == 8) {
+        launch_nvfp4_grouped<false, 8, 1, 128>(wd, ad, nullptr, nullptr, rows, cols, tiled, xcodes, xscales, xrow, 1, counts, groups, cap, tile_slot, tile_j0, max_tiles, tile_total, nullptr, nullptr, y, s);
+    } else if (bn == 16) {
+        launch_nvfp4_grouped<false, 16, 1, 128>(wd, ad, nullptr, nullptr, rows, cols, tiled, xcodes, xscales, xrow, 1, counts, groups, cap, tile_slot, tile_j0, max_tiles, tile_total, nullptr, nullptr, y, s);
+    } else if (bn == 32) {
         if (rows % (BM * 2) == 0)
             launch_nvfp4_grouped<false, 32, 2, 128>(wd, ad, nullptr, nullptr, rows, cols, tiled, xcodes, xscales, xrow, 1, counts, groups, cap, tile_slot, tile_j0, max_tiles, tile_total, nullptr, nullptr, y, s);
         else

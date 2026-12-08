@@ -270,6 +270,51 @@ void bench() {
         allocs.clear();
     }
 }
+#if VOLTA_API
+void test_volta_i8h_fused_parity() {
+    const int k = 512, lr = 256, st = 4, rows = 512, nc = 6;
+    const auto rg = raw_blocks(8, int64_t(rows) * k / 32);
+    const auto ru = raw_blocks(8, int64_t(rows) * k / 32);
+    const std::vector<char> cg(rg.begin(), rg.end()), cu(ru.begin(), ru.end());
+    const tqllm::WeightFormat * f = tqllm::weight_format(8);
+    const tqllm::Mat mg = f->load(cg, rows, k, [](const void * h, size_t n) { return upload(h, n); }, nullptr);
+    const tqllm::Mat mu = f->load(cu, rows, k, [](const void * h, size_t n) { return upload(h, n); }, nullptr);
+    const auto x = make_x(nc, k);
+    const __half * dx = static_cast<const __half *>(upload(x.data(), x.size() * 2));
+    float * dy = static_cast<float *>(dmalloc(size_t(nc) * rows * 4));
+    __half * dyh = static_cast<__half *>(dmalloc(size_t(nc) * rows * 2));
+    __half * dlow = static_cast<__half *>(dmalloc(size_t(nc) * lr * 2));
+    float * dinj = static_cast<float *>(dmalloc(size_t(nc) * st * 4));
+    std::vector<float> y1(size_t(nc) * rows), yn(size_t(nc) * rows), i1(size_t(nc) * st), in(size_t(nc) * st);
+    std::vector<__half> h1(size_t(nc) * rows), hn(size_t(nc) * rows), l1(size_t(nc) * lr), ln(size_t(nc) * lr);
+    for (int c = 0; c < nc; ++c) {
+        tqllm_cuda::volta::kq_i8h_swiglu(static_cast<const int8_t *>(mg.p), static_cast<const __half *>(mg.aux),
+                                         static_cast<const int8_t *>(mu.p), static_cast<const __half *>(mu.aux),
+                                         dx + size_t(c) * k, dy, dyh, rows, k, 1, nullptr);
+        cudaMemcpy(&y1[size_t(c) * rows], dy, size_t(rows) * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(&h1[size_t(c) * rows], dyh, size_t(rows) * 2, cudaMemcpyDeviceToHost);
+        tqllm_cuda::volta::kq_i8h_split(static_cast<const int8_t *>(mg.p), static_cast<const __half *>(mg.aux),
+                                        dx + size_t(c) * k, dlow, dinj, lr, st, k, 1, nullptr);
+        cudaMemcpy(&l1[size_t(c) * lr], dlow, size_t(lr) * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(&i1[size_t(c) * st], dinj, size_t(st) * 4, cudaMemcpyDeviceToHost);
+    }
+    tqllm_cuda::volta::kq_i8h_swiglu(static_cast<const int8_t *>(mg.p), static_cast<const __half *>(mg.aux),
+                                     static_cast<const int8_t *>(mu.p), static_cast<const __half *>(mu.aux),
+                                     dx, dy, dyh, rows, k, nc, nullptr);
+    cudaMemcpy(yn.data(), dy, yn.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hn.data(), dyh, hn.size() * 2, cudaMemcpyDeviceToHost);
+    tqllm_cuda::volta::kq_i8h_split(static_cast<const int8_t *>(mg.p), static_cast<const __half *>(mg.aux),
+                                    dx, dlow, dinj, lr, st, k, nc, nullptr);
+    cudaMemcpy(ln.data(), dlow, ln.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(in.data(), dinj, in.size() * 4, cudaMemcpyDeviceToHost);
+    if (std::memcmp(y1.data(), yn.data(), y1.size() * 4) || std::memcmp(h1.data(), hn.data(), h1.size() * 2) ||
+        std::memcmp(l1.data(), ln.data(), l1.size() * 2) || std::memcmp(i1.data(), in.data(), i1.size() * 4)) {
+        std::puts("FAIL: volta kq_i8h 1-row vs batch parity");
+        std::exit(1);
+    }
+    std::puts("ok   volta kq_i8h 1-row == 6-row parity");
+}
+#endif
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -302,6 +347,7 @@ int main(int argc, char ** argv) {
     test_format(14, "Q6_K", 2600, 512, true);
     test_format(8, "Q8_0", 300, 2048, true);
     test_format(8, "Q8_0", 300, 2080, true);  // k not a multiple of 16 x 32: quad pairs with fewer blocks
+    test_format(8, "Q8_0", 2048, 512, true);  // rows >= 1024: exercises Volta mma_k 1-col == nc-col
     test_format(300, "TQ4", 300, 2048, false);
     test_format(300, "TQ4", 2600, 512, false);
     test_format(301, "TQ3", 300, 2048, false);
@@ -309,6 +355,9 @@ int main(int argc, char ** argv) {
     test_format(30, "BF16", 300, 2048, true);
     test_format(1, "F16", 300, 1024, true);
     test_head_formats(600, 1024);
+#if VOLTA_API
+    test_volta_i8h_fused_parity();
+#endif
     if (cudaGetLastError() != cudaSuccess) { std::puts("FAIL: CUDA error"); return 1; }
     std::puts("volta gemv: PASS");
     return 0;

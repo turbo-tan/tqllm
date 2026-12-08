@@ -239,6 +239,15 @@ int main() {
         ok(b[0] == 120 && b[2] == 120, "shrink: stops at the floor when not enough can be freed");
         ok(tqllm::shrink_caps(caps, floor, sb, 0) == caps, "shrink: nothing needed, nothing changed");
     }
+    {   // shrink_waterfill_caps: empties partial banks first, leaving remaining full banks untouched
+        const std::vector<int> caps = {256, 200, 256, 100}; const std::vector<int> floor(4, 128); const std::vector<size_t> sb(4, 100);
+        const auto a = tqllm::shrink_waterfill_caps(caps, floor, sb, 5000);
+        ok(a[1] == 150 && a[0] == 256 && a[2] == 256 && a[3] == 100, "waterfill: drains partial bank first without touching full banks");
+        const auto b = tqllm::shrink_waterfill_caps(caps, floor, sb, 15000);
+        ok(b[1] == 128 && b[0] == 178 && b[2] == 256 && b[3] == 100, "waterfill: drains one full bank before touching the next");
+        const auto c = tqllm::shrink_waterfill_caps(caps, floor, sb, 1000000);
+        ok(c[0] == 128 && c[1] == 128 && c[2] == 128 && c[3] == 100, "waterfill: stops at floor and leaves below-floor untouched");
+    }
     std::printf(fails ? "EXPERT_BANK_PLAN FAIL\n" : "EXPERT_BANK_PLAN PASS\n");
     return fails ? 1 : 0;
 }

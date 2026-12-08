@@ -1,0 +1,362 @@
+"""Browser gate for tqChat (chat, multi-round tool loop, config, compare, html/svg preview) against test-monitor.
+
+python tests/test_chat_ui.py --binary build-cpu/test-monitor --output /tmp/tqchat-art
+"""
+import argparse
+import json
+import os
+import re
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class ChatFixture(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/three-mock.js':
+            payload = b"window.THREE = { REVISION: '160', Scene: function(){ this.ok = true; } };\n"
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/javascript')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        assert self.path == '/v1/chat/completions'
+        assert self.headers.get('Authorization') == ('Bearer ' + self.server.key if self.server.key else None)
+        self.server.requests.append(body)
+        msgs = body['messages']
+        last = msgs[-1]
+        prompt = last.get('content', '') if isinstance(last.get('content'), str) else ''
+
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+
+        def emit(val):
+            data = ('data: ' + json.dumps(val, ensure_ascii=False) + '\n\n').encode('utf-8')
+            self.wfile.write(data)
+            self.wfile.flush()
+
+        if last.get('role') == 'tool':
+            tool_contents = [m['content'] for m in msgs if m.get('role') == 'tool']
+            joined = ' '.join(tool_contents)
+            assert '60' in joined and '"ok":true' in joined.replace(' ', ''), tool_contents
+            emit({'choices': [{'delta': {'content': 'Loop verified: 60.'}}]})
+            emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
+                  'usage': {'prompt_tokens': 40, 'completion_tokens': 6},
+                  'timings': {'predicted_per_second': 98.5}})
+        elif prompt == 'loop calc todo':
+            emit({'choices': [{'delta': {'tool_calls': [
+                {'index': 0, 'id': 'call_calc_1', 'type': 'function', 'function': {'name': 'calc', 'arguments': '{"expression":'}},
+                {'index': 1, 'id': 'call_todo_1', 'type': 'function', 'function': {'name': 'todo', 'arguments': '{"action":"set","items":[{"title":"Verify math","status":"done"}]}'}}
+            ]}}]})
+            emit({'choices': [{'delta': {'tool_calls': [
+                {'index': 0, 'function': {'arguments': '"(12+8)*3"}'}}
+            ]}}]})
+            emit({'choices': [{'delta': {}, 'finish_reason': 'tool_calls'}]})
+        elif prompt == 'hello chat':
+            emit({'choices': [{'delta': {'reasoning_content': 'fixture thought'}}]})
+            emit({'choices': [{'delta': {'content': '<b>safe text</b> cafe\u00e9\n\n```python\nprint(1)\n```'}}]})
+            emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
+                  'usage': {'prompt_tokens': 131072, 'completion_tokens': 16},
+                  'timings': {'prompt_n': 131072, 'prompt_ms': 420.0, 'prompt_per_second': 312076.2,
+                              'predicted_n': 16, 'predicted_ms': 144.0, 'predicted_per_second': 111.2,
+                              'draft_n': 20, 'draft_n_accepted': 16}})
+        elif prompt == 'prefix followup':
+            emit({'choices': [{'delta': {'content': 'Prefix preserved.'}}]})
+            emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
+                  'usage': {'prompt_tokens': 131092, 'completion_tokens': 4},
+                  'timings': {'predicted_per_second': 115.0}})
+        elif prompt == 'slow stream':
+            import time
+            try:
+                emit({'choices': [{'delta': {'content': 'partial '}}]})
+                for _ in range(40):
+                    time.sleep(0.1)
+                    emit({'choices': [{'delta': {'content': 'more '}}]})
+            except (BrokenPipeError, ConnectionResetError):
+                return
+        elif prompt == 'compare prompt':
+            sys_txt = msgs[0].get('content', '') if msgs[0].get('role') == 'system' else ''
+            tag = 'Pane A reply' if 'concise' in sys_txt else 'Pane B reply'
+            emit({'choices': [{'delta': {'content': tag}}]})
+            emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
+                  'usage': {'prompt_tokens': 16, 'completion_tokens': 4},
+                  'timings': {'predicted_per_second': 85.0}})
+        elif prompt == 'compare html':
+            sys_txt = msgs[0].get('content', '') if msgs[0].get('role') == 'system' else ''
+            html_body = ('```html\n<!doctype html><html><body><p id="ca">Pane A HTML</p></body></html>\n```'
+                         if 'concise' in sys_txt
+                         else '```html\n<!doctype html><html><body><p id="cb">Pane B HTML</p></body></html>\n```')
+            emit({'choices': [{'delta': {'content': html_body}}]})
+            emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
+                  'usage': {'prompt_tokens': 18, 'completion_tokens': 8},
+                  'timings': {'predicted_per_second': 88.0}})
+        elif prompt == 'html preview':
+            js_url = f'http://127.0.0.1:{self.server.server_port}/three-mock.js'
+            html_doc = (
+                'Here is a widget:\n\n```html\n<!doctype html><html><head><title>Demo</title>'
+                f'<script src="{js_url}"></script></head>'
+                '<body><div id="pvOut">init</div><div id="pvIso">none</div><div id="pvThree">none</div>'
+                '<script>document.getElementById("pvOut").textContent="ran";'
+                'var sc = new THREE.Scene();'
+                'document.getElementById("pvThree").textContent="THREE:"+THREE.REVISION+":"+sc.ok;'
+                'try{var x=window.parent.localStorage.getItem("tqllm.tqchat.v1");document.getElementById("pvIso").textContent="leaked:"+x;}'
+                'catch(e){document.getElementById("pvIso").textContent="blocked";}</script>'
+                '</body></html>\n```'
+            )
+            emit({'choices': [{'delta': {'content': html_doc}}]})
+            emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
+                  'usage': {'prompt_tokens': 20, 'completion_tokens': 12},
+                  'timings': {'predicted_per_second': 95.0}})
+        elif prompt == 'svg preview':
+            svg_doc = '```svg\n<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg"><circle id="dot" cx="20" cy="20" r="15" fill="#38bdf8"/></svg>\n```'
+            emit({'choices': [{'delta': {'content': svg_doc}}]})
+            emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
+                  'usage': {'prompt_tokens': 20, 'completion_tokens': 10},
+                  'timings': {'predicted_per_second': 96.0}})
+        else:
+            emit({'choices': [{'delta': {'content': 'Config verified.'}}]})
+            emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
+                  'usage': {'prompt_tokens': 20, 'completion_tokens': 3},
+                  'timings': {'predicted_per_second': 100.0}})
+        self.wfile.write(b'data: [DONE]\n\n')
+        self.wfile.flush()
+        self.close_connection = True
+
+    def log_message(self, *args):
+        pass
+
+
+def write_mode(path: Path, value: str) -> None:
+    tmp = path.with_name(f'.{path.name}.tmp')
+    tmp.write_text(value)
+    os.replace(tmp, path)
+
+
+def main():
+    from playwright.sync_api import sync_playwright, expect
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--binary', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
+    results = []
+    with tempfile.TemporaryDirectory() as temporary, sync_playwright() as pw:
+        mode = Path(temporary) / 'mode'
+        for browser_name in ('chromium', 'firefox', 'webkit'):
+            write_mode(mode, 'idle')
+            upstream = ThreadingHTTPServer(('127.0.0.1', 0), ChatFixture)
+            upstream.requests = []
+            upstream.key = 'browser-test-key'
+            upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+            upstream_thread.start()
+            server = subprocess.Popen(
+                [str(args.binary.resolve()), '--fixture', str(mode), 'browser-test-key', str(upstream.server_port)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            )
+            page = None
+            try:
+                port = int(server.stdout.readline().strip())
+                browser = getattr(pw, browser_name).launch()
+                page = browser.new_page(viewport={'width': 1440, 'height': 900}, reduced_motion='reduce')
+                errors = []
+                expecting_preview_error = [False]
+                def on_page_error(e):
+                    msg = str(e)
+                    if expecting_preview_error[0] and 'boom preview' in msg:
+                        return
+                    errors.append(msg)
+                page.on('pageerror', on_page_error)
+                page.goto(f'http://127.0.0.1:{port}/chat')
+
+                expect(page.locator('#authForm')).to_be_visible()
+                expect(page.locator('#liveRateText')).to_have_text('Access required')
+                page.locator('#apiKeyInput').fill('browser-test-key')
+                page.locator('#authForm button[type="submit"]').click()
+                expect(page.locator('#liveRateText')).to_contain_text('Connected')
+                expect(page.locator('#authForm')).not_to_be_visible()
+                assert 'browser-test-key' not in page.evaluate('JSON.stringify(localStorage)'), 'API key leaked to localStorage'
+
+                assert page.locator('#addPersonBtn').count() == 0 and page.locator('#peopleDialog').count() == 0
+                for ctrl in ('sidebarToggle', 'newChatBtn', 'configBtn', 'monitorLink', 'attachBtn', 'toolsToggleBtn', 'sendBtn', 'stopBtn', 'themeBtn', 'keyBtn'):
+                    box = page.locator('#' + ctrl).bounding_box()
+                    assert box and box['width'] >= 44 and box['height'] >= 44, (browser_name, ctrl, box)
+
+                # 1:1 streaming + XSS safety + Thinking + Long-Context Run details + Code Copy
+                page.locator('#chatPrompt').fill('hello chat')
+                page.locator('#sendBtn').click()
+                expect(page.locator('#chatStatus')).to_have_text('Done')
+                first_msg = page.locator('#messageList .msg.assistant').first
+                expect(first_msg.locator('.msg-body')).to_contain_text('<b>safe text</b>')
+                assert first_msg.locator('.msg-body b').count() == 0, 'XSS: rendered <b> element'
+                expect(first_msg.locator('details.thought-box pre')).to_have_text('fixture thought')
+                expect(first_msg.locator('.code-block button.copy-code')).to_be_visible()
+                expect(first_msg.locator('.msg-telemetry')).to_contain_text('131.1K in / 16 out')
+                expect(first_msg.locator('.msg-telemetry')).to_contain_text('draft 80%')
+                first_msg.get_by_role('button', name='Run details').click()
+                expect(page.locator('#runDetails')).to_be_visible()
+                expect(page.locator('#detailSpeed')).to_contain_text('111.2 tok/s')
+                expect(page.locator('#detailTokens')).to_contain_text('131,072 (131.1K) / 16')
+                expect(page.locator('#detailDraft')).to_contain_text('80.0% (16/20)')
+                page.locator('#closeDetailsBtn').click()
+                expect(page.locator('#runDetails')).not_to_be_visible()
+
+                # Prefix-cache / Inkling2 turn-reuse check: Turn 2 messages[0..1] byte-identical to Turn 1
+                page.locator('#chatPrompt').fill('prefix followup')
+                page.locator('#sendBtn').click()
+                expect(page.locator('#messageList')).to_contain_text('Prefix preserved.')
+                req1, req2 = upstream.requests[-2], upstream.requests[-1]
+                assert json.dumps(req2['messages'][:2]) == json.dumps(req1['messages'][:2]), (req1['messages'], req2['messages'])
+                assert json.dumps(req2['messages'][2]) == json.dumps({'role': 'assistant', 'content': '<b>safe text</b> cafe\u00e9\n\n```python\nprint(1)\n```'}), req2['messages']
+
+                # Mid-stream Stop / AbortController check
+                page.locator('#chatPrompt').fill('slow stream')
+                page.locator('#sendBtn').click()
+                expect(page.locator('#messageList')).to_contain_text('partial')
+                page.locator('#stopBtn').click()
+                expect(page.locator('#chatStatus')).to_have_text('Stopped')
+                expect(page.locator('#sendBtn')).to_be_enabled()
+
+                # Multi-round tool loop (calc + todo -> final reply)
+                page.locator('#chatPrompt').fill('loop calc todo')
+                page.locator('#sendBtn').click()
+                expect(page.locator('#messageList')).to_contain_text('Loop verified: 60.')
+                expect(page.locator('#todoPanel')).to_be_visible()
+                expect(page.locator('#todoList')).to_contain_text('Verify math')
+                expect(page.locator('details.tool-step').first).to_contain_text('Round 1/6')
+
+                # Config dialog (Generation + Tools & Loop + Memory)
+                page.locator('#configBtn').click()
+                expect(page.locator('#configDialog')).to_be_visible()
+                page.locator('#cfgSystemPrompt').fill('Custom sys prompt')
+                page.locator('#cfgTemp').fill('0.45')
+                page.locator('#cfgTopP').fill('0.9')
+                page.locator('#cfgMaxTokens').fill('256')
+                page.locator('#cfgSeed').fill('42')
+                page.get_by_role('tab', name='Tools & Loop').click()
+                page.locator('.tool-chk[data-tool="calc"]').uncheck()
+                page.get_by_role('tab', name='Memory').click()
+                page.locator('#memoryAddInput').fill('Prefers concise tables')
+                page.locator('#memoryAddBtn').click()
+                expect(page.locator('#memoryList')).to_contain_text('Prefers concise tables')
+                page.locator('#doneConfigBtn').click()
+                expect(page.locator('#configDialog')).not_to_be_visible()
+
+                page.locator('#newChatBtn').click()
+                page.locator('#chatPrompt').fill('config check')
+                page.locator('#sendBtn').click()
+                expect(page.locator('#messageList')).to_contain_text('Config verified.')
+                sent = upstream.requests[-1]
+                assert sent['temperature'] == 0.45, sent
+                assert sent['top_p'] == 0.9, sent
+                assert sent['max_tokens'] == 256, sent
+                assert sent['seed'] == 42, sent
+                assert 'Custom sys prompt' in sent['messages'][0]['content'], sent
+                tool_names = [t['function']['name'] for t in sent.get('tools', [])]
+                assert 'calc' not in tool_names and 'todo' in tool_names, tool_names
+
+                # Compare two replies + HTML side-by-side preview
+                page.locator('#newChatBtn').click()
+                page.locator('#starterCompareBtn').click()
+                expect(page.locator('#compareView')).to_be_visible()
+                page.locator('#chatPrompt').fill('compare prompt')
+                page.locator('#sendBtn').click()
+                expect(page.locator('#outA')).to_contain_text('Pane A reply')
+                expect(page.locator('#outB')).to_contain_text('Pane B reply')
+                page.locator('#chatPrompt').fill('compare html')
+                page.locator('#sendBtn').click()
+                expect(page.locator('#outA')).to_contain_text('Pane A HTML')
+                expect(page.locator('#outB')).to_contain_text('Pane B HTML')
+                page.locator('#comparePreviewBtn').click()
+                expect(page.locator('#comparePreviewGrid')).to_be_visible()
+                expect(page.frame_locator('#compareFrameA').locator('#ca')).to_have_text('Pane A HTML')
+                expect(page.frame_locator('#compareFrameB').locator('#cb')).to_have_text('Pane B HTML')
+                page.locator('#exitCompareBtn').click()
+
+                # HTML & SVG sandboxed srcdoc preview + error bridge + Source edit revision + mobile 390px
+                page.locator('#newChatBtn').click()
+                page.locator('#chatPrompt').fill('html preview')
+                page.locator('#sendBtn').click()
+                expect(page.locator('.code-block button.preview-code-btn').last).to_be_visible()
+                page.locator('.code-block button.preview-code-btn').last.click()
+                expect(page.locator('#previewPanel')).to_be_visible()
+                expect(page.frame_locator('#previewFrame').locator('#pvOut')).to_have_text('ran')
+                expect(page.frame_locator('#previewFrame').locator('#pvThree')).to_have_text('THREE:160:true')
+                expect(page.frame_locator('#previewFrame').locator('#pvIso')).to_have_text('blocked')
+                expect(page.locator('#previewError')).not_to_be_visible()
+
+                # Source edit + Reload -> Revision 2 (source edit) + runtime error bridge
+                page.locator('#previewSrcBtn').click()
+                expect(page.locator('#previewCode')).to_be_visible()
+                expecting_preview_error[0] = True
+                edited_src = '<!doctype html><html><head><title>Edit</title></head><body><div id="pvOut">edited</div><script>setTimeout(function(){throw new Error("boom preview")},10);</script></body></html>'
+                page.locator('#previewCode').fill(edited_src)
+                page.locator('#previewReloadBtn').click()
+                expect(page.frame_locator('#previewFrame').locator('#pvOut')).to_have_text('edited')
+                expect(page.locator('#previewRevision option')).to_have_count(2)
+                expect(page.locator('#previewRevision option').nth(1)).to_contain_text('(source edit)')
+                expect(page.locator('#previewError')).to_be_visible()
+                expect(page.locator('#previewError')).to_contain_text(re.compile(r'Preview error:.*(boom preview|Script error)'))
+                expecting_preview_error[0] = False
+
+                # Check mobile 390px overflow with preview open
+                page.set_viewport_size({'width': 390, 'height': 844})
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'mobile preview overflow'
+                page.set_viewport_size({'width': 1440, 'height': 900})
+                page.locator('#previewCloseBtn').click()
+                expect(page.locator('#previewPanel')).not_to_be_visible()
+                assert page.locator('#previewFrame').get_attribute('srcdoc') == ''
+
+                # SVG preview
+                page.locator('#chatPrompt').fill('svg preview')
+                page.locator('#sendBtn').click()
+                expect(page.locator('.code-block button.preview-code-btn').last).to_be_visible()
+                page.locator('.code-block button.preview-code-btn').last.click()
+                expect(page.locator('#previewTitle')).to_have_text('SVG preview')
+                expect(page.frame_locator('#previewFrame').locator('svg #dot')).to_be_visible()
+                page.locator('#previewCloseBtn').click()
+
+                # Light/Dark toggle and desktop/mobile overflow checks
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'desktop overflow'
+                page.locator('#themeBtn').click()
+                assert page.evaluate('document.documentElement.dataset.theme') == 'light'
+                page.locator('#themeBtn').click()
+                page.set_viewport_size({'width': 390, 'height': 844})
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'mobile overflow'
+                page.screenshot(path=str(args.output / f'tqchat-{browser_name}-mobile.png'), full_page=True)
+                # Header /monitor <-> /chat pill switch
+                page.set_viewport_size({'width': 1440, 'height': 900})
+                page.locator('#monitorLink').click()
+                expect(page.locator('#chatInput')).to_be_visible()
+                expect(page.locator('#chartLine')).to_be_attached()
+                page.locator('#chatLink').click()
+                expect(page.locator('#chatPrompt')).to_be_visible()
+                assert 'browser-test-key' not in page.evaluate('JSON.stringify(localStorage)'), 'API key persisted'
+                assert not errors, errors
+                results.append({'browser': browser_name, 'passed': True, 'page_errors': errors})
+                browser.close()
+            except Exception:
+                if page is not None and not page.is_closed():
+                    page.screenshot(path=str(args.output / f'tqchat-{browser_name}-failure.png'), full_page=True)
+                raise
+            finally:
+                if server.poll() is None:
+                    server.terminate()
+                    server.wait(timeout=5)
+                upstream.shutdown()
+                upstream.server_close()
+                upstream_thread.join(timeout=5)
+    (args.output / 'chat-results.json').write_text(json.dumps(results, indent=2) + '\n')
+    print(json.dumps(results))
+
+
+if __name__ == '__main__':
+    main()

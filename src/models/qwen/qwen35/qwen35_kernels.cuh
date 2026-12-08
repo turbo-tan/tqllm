@@ -49,9 +49,6 @@ void sigmoid_gate(__nv_bfloat16 * o, const __nv_bfloat16 * qg, int heads, int di
 // w: [channels][4] FP32.
 void conv_step(const __nv_bfloat16 * x, __nv_bfloat16 * state, const float * w, __nv_bfloat16 * y, int channels,
                cudaStream_t);
-// Same, reading the state from `in` and writing the shifted state to `out` (verify path: per-token state slots).
-void conv_step2(const __nv_bfloat16 * x, const __nv_bfloat16 * in, __nv_bfloat16 * out, const float * w,
-                __nv_bfloat16 * y, int channels, cudaStream_t);
 // Gated delta rule decode step. qkv: conv output [q(kh*dk) | k(kh*dk) | v(vh*dv)]; a, b: [vh]; neg_a = -exp(A_log),
 // dt_bias: [vh] FP32; state: [vh][dk][dv] FP32. Value head h reads key head h / (vh/kh) (HF "grouped" order) or
 // h % kh ("tiled" order, as written by llama.cpp's GGUF converter).

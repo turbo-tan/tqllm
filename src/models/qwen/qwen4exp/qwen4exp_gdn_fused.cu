@@ -169,48 +169,8 @@ __global__ void __launch_bounds__(128) fn_gdn_fused_multi_k(
         kh, vh, seqs.n[q], eps, seqs.f16);
 }
 
-// not launched: the reference the TQFN_GDN_FAST kernels below reproduce bit for bit
-[[maybe_unused]] __global__ void fn_gdn_k(const float * qkv, const float * alpha, const float * beta,
-                         const float * neg_a, const float * bias, const float * state, float * next,
-                         float * out, int kh, int vh, int dim, int n, float eps, float * states = nullptr) {
-    const int head = blockIdx.x, value = blockIdx.y * 4 + threadIdx.y, lane = threadIdx.x;
-    const int key_head = head % kh, channels = (2 * kh + vh) * dim;
-    float column[8];
-    const int pieces = dim / 32;
-    const int64_t base = (int64_t(head) * dim + value) * dim;
-    for (int r = 0; r < pieces; ++r) column[r] = state[base + r * 32 + lane];
-    for (int t = 0; t < n; ++t) {
-        const float * row = qkv + int64_t(t) * channels;
-        float q[8], k[8], qq = 0.f, kk = 0.f;
-        for (int r = 0; r < pieces; ++r) {
-            const int key = r * 32 + lane;
-            q[r] = row[key_head * dim + key]; k[r] = row[kh * dim + key_head * dim + key];
-            qq += q[r] * q[r]; kk += k[r] * k[r];
-        }
-        for (int delta = 16; delta; delta >>= 1) {
-            qq += __shfl_xor_sync(0xffffffffu, qq, delta);
-            kk += __shfl_xor_sync(0xffffffffu, kk, delta);
-        }
-        const float qscale = rsqrtf(fmaxf(qq, eps * eps)) / sqrtf(float(dim));
-        const float kscale = rsqrtf(fmaxf(kk, eps * eps));
-        float memory = 0.f;
-        for (int r = 0; r < pieces; ++r) { q[r] *= qscale; k[r] *= kscale; memory += column[r] * k[r]; }
-        for (int delta = 16; delta; delta >>= 1) memory += __shfl_xor_sync(0xffffffffu, memory, delta);
-        const float a = alpha[t * vh + head] + bias[head];
-        const float softplus = fmaxf(a, 0.f) + log1pf(expf(-fabsf(a)));
-        const float decay = expf(neg_a[head] * softplus);
-        const float b = 1.f / (1.f + expf(-beta[t * vh + head]));
-        const float delta_v = (row[2 * kh * dim + head * dim + value] - decay * memory) * b;
-        float result = 0.f;
-        for (int r = 0; r < pieces; ++r) { column[r] = decay * column[r] + k[r] * delta_v; result += column[r] * q[r]; }
-        for (int delta = 16; delta; delta >>= 1) result += __shfl_xor_sync(0xffffffffu, result, delta);
-        if (!lane) out[(int64_t(t) * vh + head) * dim + value] = result;
-        if (states) for (int r = 0; r < pieces; ++r) states[int64_t(t) * vh * dim * dim + base + r * 32 + lane] = column[r];
-    }
-    for (int r = 0; r < pieces; ++r) next[base + r * 32 + lane] = column[r];
-}
-// TQFN_GDN_FAST: the per-(token, key head) q/k normalisation and per-(token, head) gates are computed once instead of by
-// every value warp; the recurrence then runs the same float operations in the same order (bit-identical to fn_gdn_k).
+// The per-(token, key head) q/k normalisation and per-(token, head) gates are computed once instead of by every value
+// warp; the recurrence then runs the same float operations in the same order as a per-warp kernel would.
 // per (token, key head) block: the q / k normalisation, and the gates [t][head][decay, beta] of the key head's vh / kh value heads
 __global__ void __launch_bounds__(128) fn_gdn_prep_gates4_k(const float * __restrict__ qkv, float * __restrict__ qk,
                                                              const float * __restrict__ alpha, const float * __restrict__ beta,

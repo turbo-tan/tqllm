@@ -1,6 +1,7 @@
 #pragma once
 #include "http.hpp"
 #include "monitor_host.hpp"
+#include "chat_page.hpp"
 #include "monitor_page.hpp"
 #include <atomic>
 #include <stdexcept>
@@ -13,7 +14,7 @@ class MonitorServer {
 public:
     MonitorServer(Monitor & monitor, const std::string & host, uint16_t port,
                   std::string key, std::string pci = {}, uint16_t inference_port = 0, bool listen = true)
-        : monitor_(monitor), key_(std::move(key)), pci_(std::move(pci)), inference_host_(host == "0.0.0.0" ? "127.0.0.1" : host), inference_port_(inference_port) {
+        : monitor_(monitor), key_(std::move(key)), pci_(std::move(pci)), inference_host_(host == "0.0.0.0" ? "127.0.0.1" : host), inference_port_(inference_port), standalone_(listen) {
         if (listen) {
         socket_ = tqnet::socket(AF_INET, SOCK_STREAM, 0);
         if (socket_ < 0) throw std::runtime_error("monitor socket failed");
@@ -51,11 +52,26 @@ public:
     MonitorServer(const MonitorServer &) = delete;
     MonitorServer & operator=(const MonitorServer &) = delete;
 private:
-    static void send_response(int fd, int status, const std::string & body, bool html = false) {
+    static void send_response(int fd, int status, const std::string & body, bool html = false, bool local_connect = false) {
         std::string data = "HTTP/1.1 " + std::to_string(status) + (status == 200 ? " OK" : status == 401 ? " Unauthorized" : " Error");
         data += "\r\nContent-Type: " + std::string(html ? "text/html" : "application/json") + "; charset=utf-8\r\n";
         data += "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n";
-        if (html) data += "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'\r\n";
+        if (html) {
+            data += local_connect
+                ? std::string("Content-Security-Policy: default-src 'none'; "
+                              "script-src 'unsafe-inline' 'unsafe-eval' https: http://127.0.0.1:* http://localhost:* blob: data:; "
+                              "style-src 'unsafe-inline' https: http://127.0.0.1:* http://localhost:* blob: data:; "
+                              "connect-src 'self' http://127.0.0.1:* http://localhost:* https: wss: data: blob:; "
+                              "frame-src 'self' blob: data: https:; "
+                              "child-src 'self' blob: data:; "
+                              "worker-src blob: data:; "
+                              "img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*; "
+                              "font-src 'self' data: blob: https:; "
+                              "media-src 'self' data: blob: https:; "
+                              "frame-ancestors 'none'; base-uri 'none'\r\n")
+                : std::string("Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                              "connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'\r\n");
+        }
         data += "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
         size_t offset = 0;
         while (offset < data.size()) {
@@ -80,6 +96,7 @@ private:
     }
     bool handle_request(int fd, const Request & req) {
         std::lock_guard<std::mutex> request_lock(request_mutex_);
+        if (req.method == "GET" && (req.path == "/chat" || req.path == "/chat/" || req.path == "/arena" || req.path == "/arena/" || (!standalone_ && req.path == "/"))) { send_response(fd, 200, chat_page, true, true); return false; }
         if (req.method == "GET" && (req.path == "/" || req.path == "/monitor" || req.path == "/monitor/")) { send_response(fd, 200, monitor_page, true); return false; }
         if (!key_.empty() && req.authorization != "Bearer " + key_) {
             send_response(fd, 401, "{\"error\":\"API key required\"}"); return false;
@@ -180,6 +197,7 @@ private:
     Monitor & monitor_;
     std::string key_, pci_, inference_host_;
     uint16_t inference_port_ = 0;
+    const bool standalone_ = true;
     std::mutex chat_mutex_, request_mutex_;
     int chat_client_ = -1, chat_upstream_ = -1;
     std::atomic<bool> chat_active_{false};

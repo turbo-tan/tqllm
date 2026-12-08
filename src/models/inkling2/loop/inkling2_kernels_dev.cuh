@@ -506,12 +506,6 @@ __device__ __forceinline__ void lut_init(DecodeLut * t) {
     __syncthreads();
 #endif
 }
-// e2m1 magnitude (m = sign-less 3-bit code, [e1 e0 m]) as exact F16 bits: e = m >> 1, mantissa = m & 1;
-// e > 0 -> 2^(e - 1) (1 + m/2), e == 0 -> 0 or 0.5
-__device__ __forceinline__ unsigned e2m1_mag_h(unsigned m) {
-    const unsigned e = (m >> 1) & 3, mm = m & 1;
-    return (e || mm) ? 0x3800u + (e << 10) + (e ? mm << 9 : 0) : 0u;
-}
 __device__ __forceinline__ float2 fp4x2(const DecodeLut * t, uint32_t byte) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     return __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(__nv_fp4x2_storage_t(byte & 0xff), __NV_E2M1)));

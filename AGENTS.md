@@ -55,7 +55,9 @@ about two minutes (the experts are arranged in RAM for the GPU cache); wait for 
 
 ## How tqLLM is organised
 
-Read this before adding or moving code. It applies to people and to coding agents alike.
+Read this before adding or moving code. It applies to people and to coding agents alike. The request path, the Qwen4 /
+Flash-Next engine (prefill plan, expert banks and refill, QSA, MTP / DFlash2, `--exact`, CUDA graphs), Metal, tqserve /
+tqChat and a "where to start" table are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 tqLLM is one engine with shared components and one folder per model architecture. Host and device code of a
 component live in the same folder. Dependencies point down only, and `tests/test_layering.py` checks that in CI.
@@ -75,7 +77,7 @@ component live in the same folder. Dependencies point down only, and `tests/test
         v
   src/models/<family>/<arch>/      one folder per architecture
         qwen/qwen35          Qwen3.5 / Qwen3.8 dense and qwen35moe; experimental ungated Qwen3 target variant
-        qwen/qwen4exp        Flash-Next
+        qwen/qwen4exp        Qwen4-35B-A3B and Flash-Next (one engine, GGUF or .tqfn)
         qwen/qwen2           the draft-model forward
         glm/glm5next         GLM-5.3-Flash (DSA attention, MoE)
         minimax/m3           MiniMax-M3.1-Flash (GLM kernels through src/experts)
@@ -138,6 +140,76 @@ component live in the same folder. Dependencies point down only, and `tests/test
     sm_80+ compiles to nothing on sm_70 and leaves its output unwritten, so every `supports(...)` / dispatch predicate
     checks the device capability as well as the format. 2.0.0 listed "V100: UD-IQ4_XS" untested and answered garbage
     there.
+
+15. One implementation per job. A card size, memory class or strategy is a policy parameter of the one code path (as
+    `RefillPolicy`, `PrefillSizingPolicy`, the matvec rule table), never a second full kernel, planner or refill path
+    beside it. A faster variant replaces the old one when it wins on every arch it runs on; a variant that loses is
+    deleted, not kept off by default.
+16. Fix, do not add flags. A fix or a measured win becomes the default path; A/B is two builds, not a new environment
+    switch. Every environment variable that remains is registered in `config/flags.yaml` (`kind: user`, `debug` or
+    `retired`; `tools/gen_flags.py` regenerates `docs/FLAGS.md` and `src/core/flags_gen.hpp`), diagnostics go behind
+    `TQLLM_DEBUG=<key>` (`config/debug_keys.yaml`), and a removed name moves to `config/flags_removed.yaml`.
+17. A bug gets a unit test that fails on the old code and passes on the new one, next to the closest existing test.
+    Put the decision in a pure function (as `decode_rules.hpp`, `prefill_plan.hpp`) so a CPU test can reach it. A test
+    that fails only sometimes is a bug, not a pass.
+18. The public tree holds the product only: no private paths, host names, machine or agent names, experiment notes,
+    result dumps or dated files (`tests/test_public_tree.py`, `tests/test_no_private_paths.py`). ASCII only in code
+    and docs that ship. Run `tools/lint.sh` before every commit (install the hook once:
+    `git config core.hooksPath tools/dev/hooks`).
+
+## Working on the code
+
+### Build
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native   # CUDA (MoE engines on by default)
+cmake --build build -j
+cmake -S . -B build-cpu -DTQLLM_CUDA=OFF && cmake --build build-cpu -j                       # no GPU needed
+cmake -S . -B build-mac -DTQLLM_CUDA=OFF -DTQLLM_MLX=ON -DCMAKE_PREFIX_PATH=<patched MLX>    # Metal (docs/guides/mac.md)
+```
+
+Build from a clean `git archive` of the commit you report on, never from a tree with stale objects.
+
+### Test
+
+Every ctest has a label. `cpu` tests (CI on every pull request) need no GPU: the pure-function rule tests
+(`decode-rules`, `prefill-plan`, `memory-plan`, `expert_bank_plan`, `lockstep`, `layer-split`, `prompt-park`,
+`conversation-state`), the server, Docker, flag, layering and public-tree checks. `gpu` tests (every test registered
+inside the CUDA block of `CMakeLists.txt`: kernels, expert caches, attention, QSA, `exact-invariance`, engines) run
+only on a CUDA card, so run them yourself before a GPU change and paste the result line:
+
+```sh
+ctest --test-dir build -L cpu -j 8 --output-on-failure
+ctest --test-dir build -L gpu -j 2 --output-on-failure     # tests that fill the device are RUN_SERIAL
+ctest --test-dir build -R 'decode-rules|prefill-plan'      # one area
+```
+
+Some sm_80+ tests skip on older cards (exit 77). Model tests read model files from the environment; `tools/gate.sh
+--env-file FILE` (variables in `tools/gate.env.example`) runs the full ctest with them set and records which ran.
+
+### Gates (before a merge that touches GPU code or a release)
+
+- **Exactness**: `tools/rc_gate.py --old OLD/tqserve --new NEW/tqserve ...` sends the same greedy prompts to both builds;
+  the new text must equal the old byte for byte (compare md5 of the replies), and `--np-check N` checks that each of N
+  concurrent answers equals its `--np 1` answer. A change that is not meant to be exact says so and shows KLD and a
+  task score instead.
+- **Coherence**: `tools/coherence_gate.py build/tqserve MATRIX` (rows as in `tools/coherence_matrix.example.txt`):
+  known answers, an 8.6K-token needle and four questions at once, per (model file, GPU class). Required for every
+  supported pair (rule 14).
+- **Build budget**: `tools/check_build_budget.py --build-dir build` after a build; `--archs 86 70 120 --build-root DIR`
+  when adding kernels (rule 12).
+
+### Benchmark
+
+`bench/relbench.py` (wiki prompts at fixed lengths, median of repeats, engine commit from `/health`). Compare the base
+commit and the branch on the same GPU in the same session with the same prompts. Every number states the GPU, model and
+drafter files, KV format, context, prompt and output length, `--np`, `--exact`, and whether it is prefill or decode.
+
+### Shared machines and commits
+
+On a shared GPU machine, take the team's slot for the GPU (and the CPU for big builds) before a model process, test run
+or benchmark, check it before each measuring step, stop your processes and release it after. Commits are small and say
+what and why; commit messages carry no tool attribution trailers.
 
 ## Adding a model architecture
 

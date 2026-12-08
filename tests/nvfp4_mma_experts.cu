@@ -194,6 +194,9 @@ void run_test(bool tiled) {
         Dev<uint8_t> dwg(size_t(bn_W) * bFF * bH / 2), dawg(size_t(bn_W) * bFF * ((bH >> 4) + 4));
         Dev<uint8_t> dwu(size_t(bn_W) * bFF * bH / 2), dawu(size_t(bn_W) * bFF * ((bH >> 4) + 4));
         Dev<uint8_t> dwd(size_t(bn_W) * bH * bFF / 2), dawd(size_t(bn_W) * bH * ((bFF >> 4) + 4));
+        cudaMemset(dwg.p, 0x21, dwg.n); cudaMemset(dawg.p, 0x38, dawg.n);
+        cudaMemset(dwu.p, 0x21, dwu.n); cudaMemset(dawu.p, 0x38, dawu.n);
+        cudaMemset(dwd.p, 0x21, dwd.n); cudaMemset(dawd.p, 0x38, dawd.n);
         Dev<uint8_t> dxc(size_t(bn_n) * bH / 2), dxs(size_t(bn_n) * bH / 16), dac(size_t(bn_A) * bFF / 2), das(size_t(bn_A) * bFF / 16);
         Dev<float> dxr(bn_n); Dev<__nv_bfloat16> ded(size_t(bn_A) * bH);
         const int mt = (bn_A + 127) / 128 + bn_W;
@@ -238,6 +241,95 @@ void run_test(bool tiled) {
         ck(cudaEventRecord(e1)); ck(cudaEventSynchronize(e1));
         ck(cudaEventElapsedTime(&ms, e0, e1));
         std::printf("bench down bn=64 (BK=128, MT=1): %.3f ms\n", ms / 5.f);
+
+        // Verify parity for bn=8 and bn=16 on decode-sized batches and compare vs u4h dedup.
+        for (int bnt : {8, 16}) {
+            const int mt_s = std::min(A, (A + bnt - 1) / bnt + W);
+            Dev<int> ts_s(mt_s), tj_s(mt_s);
+            test_ed.zero();
+            tqllm_cuda::nvfp4_build_slot_tiles(d_counts.p, W, bnt, ts_s.p, tj_s.p, tile_total.p, nullptr);
+            tqllm_cuda::nvfp4_grouped_gateup_q(static_cast<const uint8_t *>(mg.p), mg.aux,
+                                               static_cast<const uint8_t *>(mu.p), mu.aux,
+                                               FF, H, tiled, xcodes.p, xscales.p, xrow.p, topk,
+                                               d_counts.p, d_groups.p, cap, W,
+                                               ts_s.p, tj_s.p, mt_s, tile_total.p,
+                                               acodes.p, ascales.p, nullptr, bnt);
+            tqllm_cuda::nvfp4_grouped_down(static_cast<const uint8_t *>(md.p), md.aux,
+                                           H, FF, tiled, acodes.p, ascales.p, nullptr,
+                                           d_counts.p, d_groups.p, cap, W,
+                                           ts_s.p, tj_s.p, mt_s, tile_total.p,
+                                           test_ed.p, nullptr, bnt);
+            ck(cudaDeviceSynchronize());
+            const auto g_s = test_ed.get(size_t(A) * H);
+            double se_s = 0.0, ss_s = 0.0;
+            for (size_t i = 0; i < g_s.size(); ++i) {
+                const double r = __bfloat162float(ref_out[i]), g = __bfloat162float(g_s[i]);
+                if (!std::isfinite(g)) throw std::runtime_error("non-finite output in small-bn nvfp4_mma_experts");
+                se_s += (r - g) * (r - g); ss_s += r * r;
+            }
+            const double rms_s = std::sqrt(se_s / std::max(ss_s, 1e-12));
+            std::printf("nvfp4_mma_experts bn=%d (tiled=%d): rel_rms=%.4f\n", bnt, int(tiled), rms_s);
+            if (!std::isfinite(rms_s) || rms_s > 0.22) throw std::runtime_error("small-bn rel_rms too large");
+        }
+
+        // Microbench decode verify (n=5, n=8, topk=8, W=256, H=2048, FF=512).
+        for (int vn : {5, 8}) {
+            const int vA = vn * 8;
+            std::vector<int> vc(bn_W, 0), vg(size_t(bn_W) * vn, -1);
+            std::vector<int> dm_gu(size_t(vA) * tqllm_cuda::kDedupStride, -1), dm_dn(size_t(vA) * tqllm_cuda::kDedupStride, -1);
+            int n_act = 0;
+            for (int a = 0; a < vA; ++a) {
+                const int e = (a * 37 + 11) % bn_W;
+                if (vc[e] == 0) ++n_act;
+                vg[size_t(e) * vn + vc[e]++] = a;
+            }
+            int gg = 0;
+            for (int e = 0; e < bn_W; ++e) {
+                if (vc[e] == 0) continue;
+                int * pgu = dm_gu.data() + gg * tqllm_cuda::kDedupStride;
+                int * pdn = dm_dn.data() + gg * tqllm_cuda::kDedupStride;
+                pgu[0] = e; pgu[1] = vc[e];
+                pdn[0] = e; pdn[1] = vc[e];
+                for (int c = 0; c < vc[e]; ++c) {
+                    const int a = vg[size_t(e) * vn + c];
+                    pgu[2 + c] = a / 8; pgu[2 + tqllm_cuda::kDedupCols + c] = a;
+                    pdn[2 + c] = a;     pdn[2 + tqllm_cuda::kDedupCols + c] = a;
+                }
+                ++gg;
+            }
+            Dev<int> dvc(vc), dvg(vg), dgu(dm_gu), ddn(dm_dn);
+            Dev<__half> dx_h(size_t(vn) * bH), dax_h(size_t(vA) * bFF);
+            cudaMemset(dx_h.p, 0, size_t(vn) * bH * sizeof(__half));
+            tqllm_cuda::k_expert_matvec_dedup2_swiglu(16, dwg.p, dawg.p, dwu.p, dawu.p, dx_h.p, dax_h.p, bFF, bH, dgu.p, gg, nullptr);
+            tqllm_cuda::k_expert_matvec_dedup(16, dwd.p, dawd.p, dax_h.p, ded.p, bH, bFF, ddn.p, gg, nullptr);
+            ck(cudaEventRecord(e0));
+            for (int r = 0; r < 20; ++r) {
+                tqllm_cuda::k_expert_matvec_dedup2_swiglu(16, dwg.p, dawg.p, dwu.p, dawu.p, dx_h.p, dax_h.p, bFF, bH, dgu.p, gg, nullptr);
+                tqllm_cuda::k_expert_matvec_dedup(16, dwd.p, dawd.p, dax_h.p, ded.p, bH, bFF, ddn.p, gg, nullptr);
+            }
+            ck(cudaEventRecord(e1)); ck(cudaEventSynchronize(e1));
+            ck(cudaEventElapsedTime(&ms, e0, e1));
+            std::printf("bench n=%d (A=%d, active=%d) dedup2+down: %.1f us\n", vn, vA, n_act, ms * 1000.f / 20.f);
+
+            for (int bnt : {32, 16, 8}) {
+                const int mt_v = std::min(vA, (vA + bnt - 1) / bnt + bn_W);
+                Dev<int> dts_v(mt_v), dtj_v(mt_v);
+                auto run_v = [&]() {
+                    tqllm_cuda::nvfp4_build_slot_tiles(dvc.p, bn_W, bnt, dts_v.p, dtj_v.p, dtt.p, nullptr);
+                    tqllm_cuda::nvfp4_quantize_act_h(dx_h.p, vn, bH, dxc.p, dxs.p, dxr.p, nullptr);
+                    tqllm_cuda::nvfp4_grouped_gateup_q(dwg.p, dawg.p, dwu.p, dawu.p, bFF, bH, true, dxc.p, dxs.p, dxr.p, 8,
+                                                       dvc.p, dvg.p, vn, bn_W, dts_v.p, dtj_v.p, mt_v, dtt.p, dac.p, das.p, nullptr, bnt);
+                    tqllm_cuda::nvfp4_grouped_down(dwd.p, dawd.p, bH, bFF, true, dac.p, das.p, nullptr,
+                                                   dvc.p, dvg.p, vn, bn_W, dts_v.p, dtj_v.p, mt_v, dtt.p, ded.p, nullptr, bnt);
+                };
+                run_v();
+                ck(cudaEventRecord(e0));
+                for (int r = 0; r < 20; ++r) run_v();
+                ck(cudaEventRecord(e1)); ck(cudaEventSynchronize(e1));
+                ck(cudaEventElapsedTime(&ms, e0, e1));
+                std::printf("bench n=%d (A=%d, active=%d) nvfp4 bn=%d: %.1f us\n", vn, vA, n_act, bnt, ms * 1000.f / 20.f);
+            }
+        }
         ck(cudaEventDestroy(e0)); ck(cudaEventDestroy(e1));
     }
 }

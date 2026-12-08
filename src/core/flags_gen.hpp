@@ -48,6 +48,7 @@ inline constexpr Flag ALL[] = {
     {"TQLLM_STAGEPROF", Kind::Retired, "-", "removed", "TQLLM_DEBUG=stageprof"},
     {"TQLLM_STEP_PROF", Kind::Retired, "-", "removed", "TQLLM_DEBUG=steps"},
     {"TQLLM_TF_DUMP", Kind::Retired, "-", "removed", "TQLLM_DEBUG=tf_dump:FILE"},
+    {"TQLLM_TOPK_MT", Kind::Debug, "0", "multi-tile override for u4h/k3 topk16 verification head (0 = auto)", ""},
     {"TQLLM_TQ3_OLD", Kind::Retired, "-", "removed", "TQLLM_MATVEC_RULE=3:legacy"},
     {"TQLLM_TQ3_TUNE_LOG", Kind::Retired, "-", "removed", "TQLLM_DEBUG=tune"},
     {"TQLLM_TQ4_OLD", Kind::Retired, "-", "removed", "TQLLM_MATVEC_RULE=4:legacy"},
@@ -63,6 +64,7 @@ inline constexpr Flag ALL[] = {
     {"TQFN_DFL_TREE_BUDGET", Kind::Debug, "7", "Draft node budget (1..15) for DFlash2 tree verification (total verify tokens = budget + 1)", ""},
     {"TQFN_COPY_MIN", Kind::Debug, "6", "Minimum copy-draft suffix match length (0 = off) to override DFlash2 tree with a linear copy chain", ""},
     {"TQFN_DRAFT_VOCAB", Kind::User, "-", "FILE: the MTP draft vocabulary (overrides the manifest's draft_vocab)", ""},
+    {"TQFN_GPU_PLE", Kind::Debug, "1", "1 / 0: map per-layer token embeddings into device-readable pinned host memory when enough host RAM is free", ""},
     {"TQFN_KV", Kind::User, "-", "KV format for Flash-Next attention (name from the KV format registry; default bf16)", ""},
     {"TQFN_KV_HOST", Kind::User, "auto", "auto (default): on for discrete GPUs, off on unified memory; 1 / 0 force it. On: K/V older than TQFN_KV_HOST_KEEP positions lives in host memory after a long prompt (frees VRAM for expert banks; decode copies only the selected rows)", ""},
     {"TQFN_KV_HOST_KEEP", Kind::User, "32768 (16384 on small cards)", "positions of K/V kept on the device with TQFN_KV_HOST=1 (16384 on <=16 GB cards so 32K-64K contexts offload old K/V; 32768 otherwise)", ""},
@@ -70,7 +72,8 @@ inline constexpr Flag ALL[] = {
     {"TQFN_MTP_SLOTS", Kind::User, "256", "MTP expert slots (every expert when the trunk keeps every expert; 64 on small cards)", ""},
     {"TQFN_PREFILL_INT8", Kind::User, "0", "1 / 2: int8 activations for the layer-major expert GEMMs (per-32 / per-token scales)", ""},
     {"TQFN_PREFILL_MXFP8", Kind::Debug, "1", "1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens", ""},
-    {"TQFN_TAIL_SKIP", Kind::Retired, "-", "removed", "--exact off (tail skip at rank 8)"}
+    {"TQFN_TAIL_SKIP", Kind::Retired, "-", "removed", "--exact off (tail skip at rank 8)"},
+    {"TQFN_VERIFY_HEAD", Kind::Debug, "k3", "k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables)", ""}
 };
 inline const Flag * find(const char * name) {
     for (const auto & f : ALL)

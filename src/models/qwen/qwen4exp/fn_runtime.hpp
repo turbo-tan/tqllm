@@ -4,7 +4,6 @@
 #include <memory>
 namespace tqllm { class ExpertParallel; }
 namespace tqllm { class TpComm; }
-// Private stage replay and native short-context chain diagnostics, not a generation or speed benchmark.
 #include "debug.hpp"
 #include "cuda_recover.hpp"
 #include "dev_alloc.cuh"
@@ -50,8 +49,6 @@ namespace tqllm { class TpComm; }
 #include <mutex>
 #include <condition_variable>
 #include <cuda_profiler_api.h>
-// TQFN_* switches that won their A/Bs are on by default; set NAME=0 to turn one off
-inline bool tqfn_default_on(const char * n) { const char * v = std::getenv(n); return !v || (v[0] && v[0] != '0'); }
 // Expert slots per trunk layer: TQFN_LAYER_SLOTS=c0,c1,... or, by default, EXPERTS.slots beside the packed experts (one
 // line of comma-separated counts from docs/steering/tqllm/flashnext/tools/alloc.py, fitted on a routing trace of other
 // prompts). Counts fitted for another --slots are scaled to keep the same total; without either, every layer gets --slots.
@@ -155,9 +152,14 @@ inline thread_local bool tl_side = false;
 // 256-token sub-chunk of that layer (the pool is a prefill borrow: counted in the bank eviction, freed with the prefill buffers)
 struct DenseHalfCache {
     char * base = nullptr; size_t cap = 0, used = 0, high = 0; int layer = -2; std::unordered_map<const void *, __half *> map;
+    bool one_pass = false;  // set by prefill_layer / the MTP K/V prefill: no copy is read twice, the call's scratch holds it
+    int one_pass_max = 0;   // policy limit from prefill_one_pass_max (0: sub)
+    size_t seen = 0;        // the largest layer's fp16 copies so far (kept across releases)
+    size_t req = 0;         // this prefill's pool size when the plan sets one (a resident prompt), else the cap
     void release() {
         if (base && kPrefillLog) std::fprintf(stderr, "tqllm: dense fp16 pool high-water %.0f of %.0f MB\n", high / 1048576.0, cap / 1048576.0);
-        if (base) cudaFree(base); *this = DenseHalfCache{};
+        if (base) cudaFree(base);
+        const size_t s = std::max(seen, high); *this = DenseHalfCache{}; seen = s;
     }
 };
 // layer-major prefill tuning (tqserve parameters --prefill-*, --dense-cache-mb; set before the engine starts)
@@ -190,6 +192,11 @@ struct FnConfig {
     std::string ablate;         // --ablate FILE: directional ablation directions and weights (TQAB, fn_ablate.hpp); empty: off
     std::string draft_model, draft_vocab;  // --model-draft / --draft-vocab CLI overrides when opening a GGUF directly
     std::string kv;             // --kv FORMAT: attention KV format (empty: TQFN_KV env / auto)
+    std::string loop_adapter;   // --loop-adapter PATH: looped-model adapter (.safetensors or .json)
+    int loop_passes = 0;        // --loop-passes T: override loop pass count (0 = checkpoint/adapter default)
+    float loop_cd_omega = -1.f; // --loop-cd-omega W: override LoopCD-Hidden weight (< 0 = adapter default)
+    bool self_spec = false;     // --self-spec: 1-loop self-speculative decode verified at target T
+    int think_start = -1, think_end = -1;  // <think> / </think> token IDs resolved from tokenizer
     bool unified_memory = false;  // the GPU shares system memory (GB10): set at load
     // --split experts: the link to the other rank (rank 0 serves, rank 1 computes its experts of rank 0's decode forwards)
     std::shared_ptr<tqllm::TpComm> ep;
@@ -286,7 +293,21 @@ template<class T> struct Device {
             static const bool log = tqllm::debug_on("seqmem");
             if (log) std::fprintf(stderr, "SEQMEM %s %zu KiB (%zu x %zu B)\n", g_persistent ? "persistent" : "temporary", bytes >> 10, n, sizeof(T));
         }
-        if (const cudaError_t e = cudaMallocAsync(reinterpret_cast<void **>(&p), bytes, nullptr); e != cudaSuccess) {
+        cudaError_t e = cudaMallocAsync(reinterpret_cast<void **>(&p), bytes, nullptr);
+        if (e == cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(nullptr, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+                int dev = 0;
+                cudaMemPool_t pool = nullptr;
+                if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool) {
+                    cudaDeviceSynchronize();
+                    cudaMemPoolTrimTo(pool, 0);
+                }
+                e = cudaMallocAsync(reinterpret_cast<void **>(&p), bytes, nullptr);
+            }
+        }
+        if (e != cudaSuccess) {
             cudaGetLastError(); size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
             throw std::runtime_error(std::string(cudaGetErrorString(e)) + ": device buffer of " + std::to_string(bytes >> 20) + " MiB (" +
                                      (g_persistent ? "persistent" : "temporary") + "), " + std::to_string(fr >> 20) + " MiB free");

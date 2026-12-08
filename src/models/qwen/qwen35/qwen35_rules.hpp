@@ -266,7 +266,6 @@ inline ResEvents res_events(int before, int after) {
     constexpr int o = kResEpoch - kResMapLag;
     return {(before + o) / kResEpoch != (after + o) / kResEpoch, before / kResEpoch != after / kResEpoch};
 }
-inline bool res_at_boundary(int dclock) { return dclock > 0 && dclock % kResEpoch == 0; }
 // one boundary's score update: decay by 1 / 2^kResDecayShift, add the counts since the last boundary (a prompt's scaled down to kResPromptTokens)
 inline uint32_t res_score(uint32_t s, uint64_t count, uint64_t prompt_tokens) {
     uint64_t add = count * kResOne;

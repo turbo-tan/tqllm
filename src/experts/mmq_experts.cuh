@@ -55,26 +55,38 @@ void launch(const mmq_args & a, cudaStream_t s) {
         one, one, 0, 0, 0, ntx_fd);
 }
 
-struct Plan { const int * counts_host; int slots; int2 * tiles_dev; int tiles_cap; };
+struct Plan { const int * counts_host; int slots; int2 * tiles_dev; int tiles_cap; int total_assigns = 0; };
 
 template <ggml_type type, bool fallback>
 void switch_j(mmq_args a, const Plan & pl, cudaStream_t s) {
     const DevInfo & di = dev_info();
     int jb = 0; int64_t best = INT64_MAX;
+    const bool dev_plan = (pl.counts_host == nullptr);
+    const int avg = (dev_plan && pl.slots > 0) ? (pl.total_assigns + pl.slots - 1) / pl.slots : 0;
     for (int J = 8; J <= 128; J += 8) {
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, di.cc);
         if (config.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(config, di.cc) > di.smpbo) continue;
         int64_t cost = 0;  // padded columns, plus a tile's fixed cost (x tile loads, launch) as 32 columns
-        for (int z = 0; z < pl.slots; ++z) cost += int64_t((pl.counts_host[z] + J - 1) / J) * (J + 32);
+        if (dev_plan) cost = int64_t((avg + J - 1) / J) * (J + 32);
+        else for (int z = 0; z < pl.slots; ++z) cost += int64_t((pl.counts_host[z] + J - 1) / J) * (J + 32);
         if (cost < best) { jb = J; best = cost; }
     }
-    static thread_local std::vector<int2> tl;
-    tl.clear();
-    for (int z = 0; z < pl.slots; ++z) for (int j = 0; j * jb < pl.counts_host[z]; ++j) tl.push_back(make_int2(z, j));
-    if (tl.empty()) return;
-    if (int(tl.size()) > pl.tiles_cap) throw std::runtime_error("mmq: tile list larger than its buffer");
-    cudaMemcpyAsync(pl.tiles_dev, tl.data(), tl.size() * sizeof(int2), cudaMemcpyHostToDevice, s);
-    a.ncols_max = int64_t(tl.size());
+    if (dev_plan) {
+        if (pl.total_assigns <= 0 || pl.slots <= 0) return;
+        const int tb = mmq_device_tiles_bound(pl.total_assigns, pl.slots, jb);
+        if (tb <= 0) return;
+        if (tb > pl.tiles_cap) throw std::runtime_error("mmq: device tile bound larger than buffer");
+        mmq_build_tiles_device(a.expert_bounds, pl.slots, jb, pl.tiles_dev, tb, s);
+        a.ncols_max = int64_t(tb);
+    } else {
+        static thread_local std::vector<int2> tl;
+        tl.clear();
+        for (int z = 0; z < pl.slots; ++z) for (int j = 0; j * jb < pl.counts_host[z]; ++j) tl.push_back(make_int2(z, j));
+        if (tl.empty()) return;
+        if (int(tl.size()) > pl.tiles_cap) throw std::runtime_error("mmq: tile list larger than its buffer");
+        cudaMemcpyAsync(pl.tiles_dev, tl.data(), tl.size() * sizeof(int2), cudaMemcpyHostToDevice, s);
+        a.ncols_max = int64_t(tl.size());
+    }
     switch (jb) {
 #define TQ_J(j) case j: launch<type, j, fallback>(a, s); break;
         TQ_J(8) TQ_J(16) TQ_J(24) TQ_J(32) TQ_J(40) TQ_J(48) TQ_J(56) TQ_J(64)
@@ -104,13 +116,13 @@ template <ggml_type type, int J> void warm_one() {
 }
 }  // namespace
 namespace mmqx {
-struct RunArgs { mmq_args a; const int * counts_host; int slots; int2 * tiles_dev; int tiles_cap; tq_u4h_desc du; tq_grp_desc dg; };
+struct RunArgs { mmq_args a; const int * counts_host; int slots; int2 * tiles_dev; int tiles_cap; tq_u4h_desc du; tq_grp_desc dg; int total_assigns = 0; };
 // one weight type: this file's tq_u4h / tq_grp, then the launch. Instantiated in that type's file only (TQ_MMQ_TYPE);
 // mmq_experts.cu declares them extern (TQ_MMQ_EXTERN), so it compiles none of the mul_mat_q kernels itself.
 template <ggml_type type> void run_type(const RunArgs & r, cudaStream_t s) {
     cudaMemcpyToSymbolAsync(tq_u4h, &r.du, sizeof r.du, 0, cudaMemcpyHostToDevice, s);
     cudaMemcpyToSymbolAsync(tq_grp, &r.dg, sizeof r.dg, 0, cudaMemcpyHostToDevice, s);
-    run<type>(r.a, Plan{r.counts_host, r.slots, r.tiles_dev, r.tiles_cap}, s);
+    run<type>(r.a, Plan{r.counts_host, r.slots, r.tiles_dev, r.tiles_cap, r.total_assigns}, s);
 }
 template <ggml_type type> void warm_type() { warm_one<type, 8>(); }
 }  // namespace mmqx

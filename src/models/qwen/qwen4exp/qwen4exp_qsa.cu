@@ -4,6 +4,8 @@
 #include <vector>
 #include "debug.hpp"
 #include "core/device_caps.hpp"
+#include "device_free.hpp"
+#include "qsa_host_pool.hpp"
 #include "qwen4exp_kernels.cuh"
 #include "moe_kernels.cuh"
 #include "decode_rules.hpp"
@@ -720,7 +722,7 @@ __device__ __forceinline__ void hist_bin_warp(bool match, uint32_t bin, int lane
     }
 }
 // topk_sorted_k on score bits: 256-thread vectorized radix top-k (11, 11, 10 bits) + minimal bitonic sort.
-constexpr int kTopkSplits = 8;
+constexpr int kTopkSplits = kQsaTopkSplits;
 
 template<int CAP>
 __device__ __forceinline__ void topk_bits_range(const uint32_t * scores, int len, int base_offset, int need, uint64_t * out) {
@@ -735,6 +737,10 @@ __device__ __forceinline__ void topk_bits_range(const uint32_t * scores, int len
     const int n4 = aligned4 ? (len >> 2) : 0;
     const int tail_start = n4 * 4;
     const uint4 * s4 = reinterpret_cast<const uint4 *>(scores);
+    const bool reg_cached = aligned4 && n4 <= 512;
+    const uint4 rv0 = reg_cached && tid < n4 ? s4[tid] : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 rv1 = reg_cached && tid + 256 < n4 ? s4[tid + 256] : make_uint4(0u, 0u, 0u, 0u);
+    auto load_s4 = [&](int i4) -> uint4 { return reg_cached ? (i4 < 256 ? rv0 : rv1) : s4[i4]; };
     uint32_t prefix = 0, mask = 0; int remain = need;
     unsigned eq_total = 0;
     bool fast2 = false;
@@ -748,10 +754,13 @@ __device__ __forceinline__ void topk_bits_range(const uint32_t * scores, int len
             const int n4_pad = (n4 + 255) & ~255;
             for (int i4 = tid; i4 < n4_pad; i4 += 256) {
                 const bool ok4 = i4 < n4;
-                const uint4 v = ok4 ? s4[i4] : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 v = ok4 ? load_s4(i4) : make_uint4(0u, 0u, 0u, 0u);
                 const uint32_t ks[4] = {v.x, v.y, v.z, v.w};
-                #pragma unroll
-                for (int q = 0; q < 4; ++q) hist_bin_warp(ok4 && (ks[q] & mask) == prefix, (ks[q] >> shift) & bm, lane, hist);
+                if (p == 0 || __any_sync(0xffffffffu, ok4 && (((ks[0] & mask) == prefix) || ((ks[1] & mask) == prefix) ||
+                                                              ((ks[2] & mask) == prefix) || ((ks[3] & mask) == prefix)))) {
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) hist_bin_warp(ok4 && (ks[q] & mask) == prefix, (ks[q] >> shift) & bm, lane, hist);
+                }
             }
         }
         for (int i = tail_start + tid; i < ((len - tail_start + 255) & ~255) + tail_start; i += 256) {
@@ -780,9 +789,10 @@ __device__ __forceinline__ void topk_bits_range(const uint32_t * scores, int len
         prefix = prefix_s; remain = remain_s; mask |= bm << shift;
         if (p == 0) {
             eq_total = hist[prefix >> 21];
-            if (eq_total <= 1024u) { fast2 = true; break; }
+            fast2 = eq_total <= 1024u;
         }
         __syncthreads();
+        if (fast2) break;
     }
     if (tid == 0) { count_s = 0; eq_count_s = 0; }
     for (int i = tid; i < CAP; i += 256) buf[i] = 0;
@@ -810,13 +820,39 @@ __device__ __forceinline__ void topk_bits_range(const uint32_t * scores, int len
                 else __syncwarp();
             }
     };
+    auto sort_buf = [&](int n_items) {
+        if (n_items == 513) {
+            __shared__ uint64_t min_val[8]; __shared__ int min_pos[8];
+            uint64_t mv = ~0ull; int mp = -1;
+            for (int i = tid; i < 513; i += 256) {
+                const uint64_t v = buf[i];
+                if (v < mv) { mv = v; mp = i; }
+            }
+            for (int off = 16; off >= 1; off >>= 1) {
+                const uint64_t ov = __shfl_xor_sync(0xffffffffu, mv, off);
+                const int op = __shfl_xor_sync(0xffffffffu, mp, off);
+                if (ov < mv) { mv = ov; mp = op; }
+            }
+            if (lane == 0) { min_val[tid >> 5] = mv; min_pos[tid >> 5] = mp; }
+            __syncthreads();
+            if (tid == 0) {
+                uint64_t bval = min_val[0]; int bpos = min_pos[0];
+                for (int w = 1; w < 8; ++w) if (min_val[w] < bval) { bval = min_val[w]; bpos = min_pos[w]; }
+                if (bpos != 512) { const uint64_t tmp = buf[512]; buf[512] = bval; buf[bpos] = tmp; }
+            }
+            __syncthreads();
+            bitonic_sort(buf, 512, 512);
+        } else {
+            bitonic_sort(buf, n_items, CAP);
+        }
+    };
     if (fast2) {
         const uint32_t hi_bin = prefix >> 21;
         if (aligned4) {
             const int n4_pad = (n4 + 255) & ~255;
             for (int i4 = tid; i4 < n4_pad; i4 += 256) {
                 const bool ok4 = i4 < n4;
-                const uint4 v = ok4 ? s4[i4] : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 v = ok4 ? load_s4(i4) : make_uint4(0u, 0u, 0u, 0u);
                 const uint32_t ks[4] = {v.x, v.y, v.z, v.w};
                 const int base_i = base_offset + i4 * 4;
                 #pragma unroll
@@ -861,7 +897,7 @@ __device__ __forceinline__ void topk_bits_range(const uint32_t * scores, int len
         const int base_out = count_s;
         for (int i = tid; i < remain; i += 256) buf[base_out + i] = eq_buf[i];
         __syncthreads();
-        bitonic_sort(buf, need, CAP);
+        sort_buf(need);
         for (int i = tid; i < need; i += 256) out[i] = buf[i];
         return;
     }
@@ -871,7 +907,7 @@ __device__ __forceinline__ void topk_bits_range(const uint32_t * scores, int len
         for (int base4 = 0; base4 < n4; base4 += 256) {
             const int i4 = base4 + tid;
             const bool ok4 = i4 < n4;
-            const uint4 v = ok4 ? s4[i4] : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 v = ok4 ? load_s4(i4) : make_uint4(0u, 0u, 0u, 0u);
             const uint32_t ks[4] = {v.x, v.y, v.z, v.w};
             bool gt_m[4], eq_m[4];
             int eq_cnt = 0;
@@ -885,16 +921,28 @@ __device__ __forceinline__ void topk_bits_range(const uint32_t * scores, int len
             if (__syncthreads_count(eq_cnt > 0) > 0) Scan(scan).ExclusiveSum(eq_cnt, rank, total);
             const int base_i = base_offset + i4 * 4;
             int eq_before = 0;
+            uint32_t tmask = 0;
+            int my_cnt = 0;
             #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const bool take = gt_m[q] || (eq_m[q] && ties + rank + eq_before < remain);
                 if (eq_m[q]) ++eq_before;
-                const uint32_t m = __ballot_sync(0xffffffffu, take);
-                const int wcnt = __popc(m);
-                int wbase = 0;
-                if (lane == 0 && wcnt > 0) wbase = atomicAdd(&count_s, wcnt);
-                wbase = __shfl_sync(0xffffffffu, wbase, 0);
-                if (take) buf[wbase + __popc(m & ((1u << lane) - 1u))] = (uint64_t(ks[q]) << 32) | uint32_t(~uint32_t(base_i + q));
+                if (take) { tmask |= (1u << q); ++my_cnt; }
+            }
+            int w_incl = my_cnt;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int n = __shfl_up_sync(0xffffffffu, w_incl, off);
+                if (lane >= off) w_incl += n;
+            }
+            const int w_tot = __shfl_sync(0xffffffffu, w_incl, 31);
+            int wbase = 0;
+            if (lane == 0 && w_tot > 0) wbase = atomicAdd(&count_s, w_tot);
+            wbase = __shfl_sync(0xffffffffu, wbase, 0);
+            int pos = wbase + w_incl - my_cnt;
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if ((tmask >> q) & 1u) buf[pos++] = (uint64_t(ks[q]) << 32) | uint32_t(~uint32_t(base_i + q));
             }
             ties += total;
             __syncthreads();
@@ -919,7 +967,7 @@ __device__ __forceinline__ void topk_bits_range(const uint32_t * scores, int len
         __syncthreads();
     }
     __syncthreads();
-    bitonic_sort(buf, need, CAP);
+    sort_buf(need);
     for (int i = tid; i < need; i += 256) out[i] = buf[i];
 }
 template<int CAP>
@@ -942,39 +990,64 @@ __global__ void __launch_bounds__(256) topk_bits_part_k(const uint32_t * scores,
     topk_bits_range<CAP>(scores + int64_t(t) * blocks + i0, len, i0, need_c, part + (int64_t(t) * kTopkSplits + sp) * CAP);
 }
 template<int CAP>
-__global__ void __launch_bounds__(256) topk_bits_merge_k(const uint64_t * part, uint64_t * out, QsaPosSrc pos_src,
-                                                         int ratio, int need_cap, const int * d_dep = nullptr) {
-    const int t = int(blockIdx.x), tid = int(threadIdx.x);
+__global__ void __launch_bounds__(256) topk_bits_merge_k(const uint64_t * __restrict__ part, uint64_t * __restrict__ out,
+                                                         QsaPosSrc pos_src, int ratio, int need_cap, const int * d_dep = nullptr) {
+    static_assert(kTopkSplits <= 32, "warp reduction assumes kTopkSplits <= 32");
+    const int sp = int(blockIdx.x), t = int(blockIdx.y), tid = int(threadIdx.x);
     const int complete = (pos_src.get() + (d_dep ? d_dep[t] : t) + 1) / ratio;
     const int need = min(complete, need_cap);
     if (need <= 0) return;
     const int per = ((complete + kTopkSplits - 1) / kTopkSplits + 3) & ~3;
-    int sn = 32;
-    while (sn < need && sn < CAP) sn <<= 1;
-    __shared__ uint64_t buf[2 * CAP];
-    const int len0 = max(0, min(per, complete));
-    const int n0 = min(len0, need);
+    const int i0 = min(sp * per, complete);
+    const int ns = min(max(0, min(i0 + per, complete) - i0), need);
+    if (ns <= 0) return;
     const uint64_t * pbase = part + int64_t(t) * kTopkSplits * CAP;
-    for (int i = tid; i < sn; i += 256) buf[i] = i < n0 ? pbase[i] : 0ull;
-    __syncthreads();
-    for (int sp = 1; sp < kTopkSplits; ++sp) {
-        const int i0 = min(sp * per, complete), lens = max(0, min(i0 + per, complete) - i0), ns = min(lens, need);
-        if (ns <= 0) continue;
-        const uint64_t * src = pbase + int64_t(sp) * CAP;
-        for (int i = tid; i < sn; i += 256) buf[sn + sn - 1 - i] = i < ns ? src[i] : 0ull;
-        __syncthreads();
-        for (int stride = sn; stride > 0; stride >>= 1) {
-            for (int i = tid; i < 2 * sn; i += 256) {
-                const int j = i ^ stride;
-                if (j > i && buf[i] < buf[j]) { const uint64_t tmp = buf[i]; buf[i] = buf[j]; buf[j] = tmp; }
-            }
-            if (stride >= 32) __syncthreads();
-            else __syncwarp();
-        }
-        __syncthreads();
+    const uint64_t * self = pbase + int64_t(sp) * CAP;
+
+    __shared__ int len_s[kTopkSplits];
+    __shared__ int k_sp_s;
+    if (tid < kTopkSplits) {
+        const int qi0 = min(tid * per, complete);
+        len_s[tid] = min(max(0, min(qi0 + per, complete) - qi0), need);
     }
+    __syncthreads();
+
+    auto count_gt = [&](int q, uint64_t x) -> int {
+        const uint64_t * aq = pbase + int64_t(q) * CAP;
+        int lo = 0, hi = len_s[q];
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (__ldg(aq + mid) > x) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    };
+
+    if (tid < 32) {
+        int lo = 0, hi = ns;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            const uint64_t x = __ldg(self + mid);
+            int c = tid < kTopkSplits ? (tid == sp ? mid : count_gt(tid, x)) : 0;
+            for (int off = 16; off >= 1; off >>= 1) c += __shfl_xor_sync(0xffffffffu, c, off);
+            if (c < need) lo = mid + 1;
+            else hi = mid;
+        }
+        if (tid == 0) k_sp_s = lo;
+    }
+    __syncthreads();
+
+    const int k_sp = k_sp_s, grp = tid >> 4, l16 = tid & 15;
     uint64_t * dst = out + int64_t(t) * kTopkCap;
-    for (int i = tid; i < need; i += 256) dst[i] = buf[i];
+    for (int i = grp; i < k_sp; i += 16) {
+        const uint64_t x = __ldg(self + i);
+        int c = 0;
+        for (int q = l16; q < kTopkSplits; q += 16) {
+            if (q != sp && len_s[q] > 0) c += count_gt(q, x);
+        }
+        for (int off = 8; off >= 1; off >>= 1) c += __shfl_xor_sync(0xffffffffu, c, off);
+        if (l16 == 0) dst[i + c] = x;
+    }
 }
 // path: -1 as decode picks, 0 one block per row, 1 the per-split sorts and their merge (tests/qsa_topk_rank.cu runs both)
 inline void launch_topk_bits(const uint32_t * scores, uint64_t * out, int blocks, int tokens, QsaPosSrc pos_src,
@@ -983,14 +1056,18 @@ inline void launch_topk_bits(const uint32_t * scores, uint64_t * out, int blocks
     if (path == 1) {
         if (need_cap <= 512) {
             topk_bits_part_k<512><<<dim3(kTopkSplits, tokens), 256, 0, s>>>(scores, part, blocks, pos_src, ratio, need_cap, d_dep);
-            topk_bits_merge_k<512><<<tokens, 256, 0, s>>>(part, out, pos_src, ratio, need_cap, d_dep);
+            topk_bits_merge_k<512><<<dim3(kTopkSplits, tokens), 256, 0, s>>>(part, out, pos_src, ratio, need_cap, d_dep);
+        } else if (need_cap == 513) {
+            topk_bits_part_k<513><<<dim3(kTopkSplits, tokens), 256, 0, s>>>(scores, part, blocks, pos_src, ratio, need_cap, d_dep);
+            topk_bits_merge_k<513><<<dim3(kTopkSplits, tokens), 256, 0, s>>>(part, out, pos_src, ratio, need_cap, d_dep);
         } else {
             topk_bits_part_k<kTopkCap><<<dim3(kTopkSplits, tokens), 256, 0, s>>>(scores, part, blocks, pos_src, ratio, need_cap, d_dep);
-            topk_bits_merge_k<kTopkCap><<<tokens, 256, 0, s>>>(part, out, pos_src, ratio, need_cap, d_dep);
+            topk_bits_merge_k<kTopkCap><<<dim3(kTopkSplits, tokens), 256, 0, s>>>(part, out, pos_src, ratio, need_cap, d_dep);
         }
         return;
     }
     if (need_cap <= 512) topk_bits_k<512><<<tokens, 256, 0, s>>>(scores, out, blocks, pos_src, ratio, need_cap, d_dep);
+    else if (need_cap == 513) topk_bits_k<513><<<tokens, 256, 0, s>>>(scores, out, blocks, pos_src, ratio, need_cap, d_dep);
     else topk_bits_k<kTopkCap><<<tokens, 256, 0, s>>>(scores, out, blocks, pos_src, ratio, need_cap, d_dep);
 }
 void qsa_score_bits_impl(const float * pooled_keys, const float * query, uint32_t * scores, int blocks, int tokens,
@@ -1117,27 +1194,39 @@ QsaRawKeyCache::QsaRawKeyCache(int max_cells, int ratio, int dim, int ring)
     if (max_cells <= 0 || ratio <= 0 || ratio > 64 || dim <= 0 ||
         size_t(int64_t(max_cells) * dim) > std::numeric_limits<size_t>::max() / sizeof(float))
         throw std::invalid_argument("QSA raw-key cache: invalid dimensions");
+    auto qsa_malloc = [](void ** ptr, size_t bytes) {
+        cudaError_t e = cudaMalloc(ptr, bytes);
+        if (e == cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            int dev = 0;
+            cudaMemPool_t pool = nullptr;
+            if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool) {
+                cudaDeviceSynchronize();
+                cudaMemPoolTrimTo(pool, 0);
+            }
+            e = cudaMalloc(ptr, bytes);
+        }
+        ck(e);
+    };
     try {
         ring_ = std::min(max_cells, ring > 0 ? ring : 4096 + 2 * ratio + kRollback);
-        ck(cudaMalloc(&raw_, size_t(ring_) * dim * sizeof(float)));
-        if (ring_ < max_cells) ck(cudaHostAlloc(reinterpret_cast<void **>(&host_raw_), size_t(max_cells) * dim * sizeof(float), cudaHostAllocMapped));
+        qsa_malloc(reinterpret_cast<void **>(&raw_), size_t(ring_) * dim * sizeof(float));
+        if (ring_ < max_cells) { host_raw_ = qsa_host_pool().alloc(size_t(max_cells) * dim * sizeof(float)); }
         if (max_cells >= ratio) {
             pooled_ring_ = std::max(1, std::min(max_cells / ratio, (ring_ + ratio - 1) / ratio));
-            ck(cudaMalloc(&pooled_, size_t(pooled_ring_) * dim * sizeof(float)));
+            qsa_malloc(reinterpret_cast<void **>(&pooled_), size_t(pooled_ring_) * dim * sizeof(float));
         }
         if (max_cells >= ratio)
-            ck(cudaMalloc(&normalized_, size_t(max_cells / ratio) * dim * sizeof(float)));
+            qsa_malloc(reinterpret_cast<void **>(&normalized_), size_t(max_cells / ratio) * dim * sizeof(float));
     } catch (...) {
-        cudaFree(normalized_); cudaFree(pooled_); cudaFree(raw_); if (host_raw_) cudaFreeHost(host_raw_);
+        cudaFree(normalized_); cudaFree(pooled_); cudaFree(raw_); if (host_raw_) qsa_host_pool().put(host_raw_);
         throw;
     }
 }
 
 QsaRawKeyCache::~QsaRawKeyCache() {
-    if (host_raw_) cudaFreeHost(host_raw_);
-    cudaFree(normalized_);
-    cudaFree(pooled_);
-    cudaFree(raw_);
+    if (host_raw_) qsa_host_pool().put(host_raw_);
+    cudaFree(normalized_); cudaFree(pooled_); cudaFree(raw_);
 }
 
 void QsaRawKeyCache::normalize_new(const float * weight, int rotary, float theta,
@@ -1284,12 +1373,14 @@ void QsaIndexer::append_multi(const std::vector<QsaIndexer *> & indexers, const 
 }
 
 void QsaRawKeyCache::export_cells(int cells, float * raw, float * pooled, float * normalized, cudaStream_t stream) const {
-    if (cells < 0 || cells > size_ || !raw) throw std::invalid_argument("QSA raw-key cache: invalid export");
+    if (cells < 0 || cells > size_) throw std::invalid_argument("QSA raw-key cache: invalid export");
     const size_t row = size_t(dim_) * sizeof(float);
-    if (host_raw_) {  // every appended cell is mirrored: copy behind the mirror's own queued copies on this stream
-        ck(cudaMemcpyAsync(raw, host_raw_, size_t(cells) * row, cudaMemcpyHostToHost, stream));
-    } else {  // the ring holds every cell (ring_ == max_cells_, no wrap)
-        ck(cudaMemcpyAsync(raw, raw_, size_t(cells) * row, cudaMemcpyDeviceToHost, stream));
+    if (raw) {
+        if (host_raw_) {  // every appended cell is mirrored: copy behind the mirror's own queued copies on this stream
+            ck(cudaMemcpyAsync(raw, host_raw_, size_t(cells) * row, cudaMemcpyHostToHost, stream));
+        } else {  // the ring holds every cell (ring_ == max_cells_, no wrap)
+            ck(cudaMemcpyAsync(raw, raw_, size_t(cells) * row, cudaMemcpyDeviceToHost, stream));
+        }
     }
     const int blocks = cells / ratio_, nb = std::min(normalized_blocks_, blocks);
     // pooled: only the blocks not yet normalized are read again (import_cells), at their rows of `pooled`
@@ -1704,11 +1795,13 @@ QsaDeviceSelection QsaIndexer::select_batch_tree_dpos(const float * raw_queries,
 }
 
 namespace {
-__global__ void gather_mark_k(const int32_t * positions, const uint8_t * valid, int tokens, int width, int first_cells, int * flags) {
+__global__ void gather_mark_k(const int32_t * positions, const uint8_t * valid, int tokens, int width, int first_cells,
+                              int * flags, const int * d_pos, int d_pos_add) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tokens * width) return;
     const int t = i / width, pos = positions[i];
-    if (valid[i] && pos >= 0 && pos < first_cells + t) flags[pos] = 1;
+    const int cut = (d_pos ? (*d_pos + d_pos_add) : first_cells) + t;
+    if (valid[i] && pos >= 0 && pos < cut) flags[pos] = 1;
 }
 // one warp per cell: rows of the marked cells to their compact index (16-byte loads). A host cell (below host_cells) whose
 // cache slot holds it is read from the device cache; a host cell that misses claims its slot (lowest cell wins) for the
@@ -1745,22 +1838,24 @@ __global__ void gather_fill_k(const int * map, int cells, int cache_rows, int * 
     if (lane == 0) { tag[slot] = c; claim[slot] = INT_MAX; }
 }
 __global__ void gather_remap_k(const int32_t * positions, const uint8_t * valid, int tokens, int width, int first_cells,
-                               const int * map, int32_t * out) {
+                               const int * map, int32_t * out, const int * d_pos, int d_pos_add) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tokens * width) return;
     const int t = i / width, pos = positions[i];
-    out[i] = valid[i] && pos >= 0 && pos < first_cells + t ? map[pos] : -1;
+    const int cut = (d_pos ? (*d_pos + d_pos_add) : first_cells) + t;
+    out[i] = valid[i] && pos >= 0 && pos < cut ? map[pos] : -1;
 }
 // O(selected) marking (no pass over every cell): a cell's stamp is the call's epoch once one of its picks claimed it; that
 // pick appends the cell to the list (its compact index is its list index, in claim order: the attention reads each pick's
 // row through the remapped position, so the order of the compact rows does not change what it reads)
 __global__ void gather_begin_k(unsigned * ctl) { if (++ctl[0] == 0u) ctl[0] = 1u; ctl[1] = 0u; }
 __global__ void gather_mark_list_k(const int32_t * positions, const uint8_t * valid, int tokens, int width, int first_cells,
-                                   unsigned * stamp, int * map, int * list, unsigned * ctl) {
+                                   unsigned * stamp, int * map, int * list, unsigned * ctl, const int * d_pos, int d_pos_add) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tokens * width) return;
     const int t = i / width, pos = positions[i];
-    if (!valid[i] || pos < 0 || pos >= first_cells + t) return;
+    const int cut = (d_pos ? (*d_pos + d_pos_add) : first_cells) + t;
+    if (!valid[i] || pos < 0 || pos >= cut) return;
     const unsigned e = ctl[0];
     if (atomicExch(stamp + pos, e) != e) { const int j = int(atomicAdd(ctl + 1, 1u)); map[pos] = j; list[j] = pos; }
 }
@@ -1846,8 +1941,15 @@ QsaGather::~QsaGather() { cudaFree(tag_); cudaFree(claim_); cudaFree(ck_); cudaF
 const void * QsaGather::keys() const { return sc_->k; }
 const void * QsaGather::values() const { return sc_->v; }
 const int32_t * QsaGather::positions() const { return sc_->pos; }
+void QsaGather::reset_cache(const void * keys, cudaStream_t stream) {
+    if (!cache_rows_) return;
+    ck(cudaMemsetAsync(tag_, 0xff, size_t(cache_rows_) * sizeof(int), stream));
+    cached_keys_ = keys;
+    cached_below_ = 0;
+}
 void QsaGather::run(const int32_t * positions, const uint8_t * valid, int tokens, int width, int first_cells,
-                    const void * keys, const void * values, cudaStream_t stream, int host_cells, int written_from) {
+                    const void * keys, const void * values, cudaStream_t stream, int host_cells, int written_from,
+                    const int * d_pos, int d_pos_add) {
     const int cells = first_cells + tokens - 1;
     if (tokens <= 0 || width <= 0 || cells <= 0) throw std::invalid_argument("QSA gather: invalid call");
     Scratch & g = *sc_;
@@ -1855,13 +1957,14 @@ void QsaGather::run(const int32_t * positions, const uint8_t * valid, int tokens
     const int items = tokens * width;
     const int krv = int(row_k_bytes_ / 16), vrv = int(row_v_bytes_ / 16), cached = cache_rows_ ? std::min(host_cells, cells) : 0;
     // other K/V, or rows rewritten at or below a cell the cache may hold: start empty, never serve a stale row
-    if (cache_rows_ && (keys != cached_keys_ || written_from < cached_below_)) {
-        ck(cudaMemsetAsync(tag_, 0xff, size_t(cache_rows_) * sizeof(int), stream)); cached_keys_ = keys; cached_below_ = 0;
+    // when d_pos != nullptr (graph capture), caller resets cache outside capture before epoch/key switches
+    if (!d_pos && cache_rows_ && (keys != cached_keys_ || written_from < cached_below_)) {
+        reset_cache(keys, stream);
     }
     cached_below_ = std::max(cached_below_, cached);
     if (g.scan) {
         ck(cudaMemsetAsync(g.flags, 0, size_t(cells) * sizeof(int), stream));
-        gather_mark_k<<<(items + 255) / 256, 256, 0, stream>>>(positions, valid, tokens, width, first_cells, g.flags);
+        gather_mark_k<<<(items + 255) / 256, 256, 0, stream>>>(positions, valid, tokens, width, first_cells, g.flags, d_pos, d_pos_add);
         size_t tb = g.temp_bytes; ck(cub::DeviceScan::ExclusiveSum(g.temp, tb, g.flags, g.map, cells, stream));
         gather_rows_k<<<(int64_t(cells) * 32 + 255) / 256, 256, 0, stream>>>(g.flags, g.map, cells, static_cast<const uint4 *>(keys),
             static_cast<const uint4 *>(values), static_cast<uint4 *>(g.k), static_cast<uint4 *>(g.v), krv, vrv, std::max(0, host_cells), cached ? cache_rows_ : 0,
@@ -1869,14 +1972,14 @@ void QsaGather::run(const int32_t * positions, const uint8_t * valid, int tokens
     } else {
         gather_begin_k<<<1, 1, 0, stream>>>(g.ctl);
         gather_mark_list_k<<<(items + 255) / 256, 256, 0, stream>>>(positions, valid, tokens, width, first_cells,
-            reinterpret_cast<unsigned *>(g.flags), g.map, g.list, g.ctl);
+            reinterpret_cast<unsigned *>(g.flags), g.map, g.list, g.ctl, d_pos, d_pos_add);
         gather_rows_list_k<<<(int64_t(items) * 32 + 255) / 256, 256, 0, stream>>>(g.list, g.ctl, static_cast<const uint4 *>(keys),
             static_cast<const uint4 *>(values), static_cast<uint4 *>(g.k), static_cast<uint4 *>(g.v), krv, vrv, std::max(0, host_cells), cached ? cache_rows_ : 0,
             tag_, claim_, static_cast<const uint4 *>(ck_), static_cast<const uint4 *>(cv_), counters_);
     }
     if (cached) gather_fill_k<<<(int64_t(cache_rows_) * 32 + 255) / 256, 256, 0, stream>>>(g.map, cells, cache_rows_, tag_, claim_,
         static_cast<const uint4 *>(g.k), static_cast<const uint4 *>(g.v), static_cast<uint4 *>(ck_), static_cast<uint4 *>(cv_), krv, vrv);
-    gather_remap_k<<<(items + 255) / 256, 256, 0, stream>>>(positions, valid, tokens, width, first_cells, g.map, g.pos);
+    gather_remap_k<<<(items + 255) / 256, 256, 0, stream>>>(positions, valid, tokens, width, first_cells, g.map, g.pos, d_pos, d_pos_add);
     ck(cudaPeekAtLastError());
 }
 QsaGather::Stats QsaGather::stats() const {

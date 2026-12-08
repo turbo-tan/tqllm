@@ -175,6 +175,21 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
     else if (a == "--lora-scale") o.lora_scale = std::stof(value());
     else if (a == "--lora-init-without-apply") o.lora_init_without_apply = true;
     else if (a == "--mtp") o.native_mtp = true;
+    else if (a == "--loop-adapter") {
+        o.loop_adapter = value();
+        if (o.loop_adapter.empty()) throw std::invalid_argument("--loop-adapter needs a file or directory");
+    }
+    else if (a == "--loop-passes") o.loop_passes = count(1);
+    else if (a == "--loop-cd-omega") {
+        o.loop_cd_omega = std::stof(value());
+        if (o.loop_cd_omega < 0.f) throw std::invalid_argument("--loop-cd-omega must be >= 0");
+    }
+    else if (a == "--self-spec") o.self_spec = true;
+    else if (a == "--self-draft-adapter") {
+        o.self_draft_adapter = value();
+        if (o.self_draft_adapter.empty()) throw std::invalid_argument("--self-draft-adapter needs a file or directory");
+        o.self_spec = true;
+    }
     else if (a == "--draft-window") o.draft_window = count(0);
     else if (a == "--draft-retrieve") o.draft_retrieve = count(0);
     else if (a == "--no-tree") o.tree = false;
@@ -214,6 +229,7 @@ const char * engine_options_usage() {
            "          Flash-Next prefill: [--prefill-chunk N (16384)] [--prefill-sub N (2048)] [--prefill-stage N (192)] [--prefill-reserve-mb N (1000)]\n"
            "          [--prefill-arena-mb N (3800)] [--dense-cache-mb N (600)] [--prefill-borrow auto|all|N (auto)]\n"
            "          Flash-Next: [--ablate FILE (directional ablation from a TQAB file; docs/reference/options.md)]\n"
+           "          Looped models: [--loop-adapter FILE [--loop-passes N] [--loop-cd-omega F]] [--self-spec [--self-draft-adapter FILE]]\n"
            "          [-fit on|off (on)] [-fitt MiB free after loading (768; 256 under WSL)] [-fitc smallest context the fit may set (4096)] [--mtp (draft with the model's own MTP head; text-only, greedy or sampled, --np 1) (not with -md)] [-fitl on|off (on: pick KV / context / prefill buffers to fit and announce them; off: refuse instead)] [--gemm-rows N (prefill FP16 weight blocks of N rows; 0 whole matrices)]\n"
            "          [--slot-reserve MiB free per parallel slot (128)] [--graph-cache captured CUDA graphs kept (256)] [--graph-keep-mb MiB: a graph miss also evicts while less is free (384)]\n";
 }

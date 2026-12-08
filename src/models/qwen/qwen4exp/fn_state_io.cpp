@@ -12,36 +12,50 @@
 #include "device_free_cuda.hpp"
 #include "memory_plan.hpp"
 
-#include <fstream>
-#include <iterator>
-
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <future>
+#include <iterator>
 #include <mutex>
+#include <thread>
 
 namespace tqllm::flashnext {
 namespace {
 
-// pinned host blocks of exported states, reused (an export takes the smallest that fits); freed with the engine
-struct PinnedPool {
-    std::mutex m; std::vector<std::pair<size_t, char *>> free;
-    char * take(size_t n, size_t & cap) {
-        std::lock_guard<std::mutex> g(m);
-        size_t pick = free.size();
-        for (size_t i = 0; i < free.size(); ++i) if (free[i].first >= n && (pick == free.size() || free[i].first < free[pick].first)) pick = i;
-        if (pick < free.size()) { auto r = free[pick]; free.erase(free.begin() + long(pick)); cap = r.first; return r.second; }
-        while (!free.empty()) { cudaFreeHost(free.front().second); free.erase(free.begin()); }  // none fits: the spare goes (unified memory)
-        char * p = nullptr; ck(cudaMallocHost(&p, std::max<size_t>(n, 1))); cap = std::max<size_t>(n, 1);
-        return p;
+// Host blocks for exported conversation states: pageable aligned allocations avoid multi-second OS page-pinning
+// (cudaMallocHost) stalls; device-to-host copies stream through a reusable 16 MiB double-buffered pinned bounce ring.
+struct PinnedBounce {
+    std::mutex m;
+    char * buf[2] = {nullptr, nullptr};
+    cudaEvent_t ev[2] = {nullptr, nullptr};
+    static constexpr size_t kHalf = size_t(16) << 20;
+    void ensure() {
+        for (int i = 0; i < 2; ++i) {
+            if (!buf[i]) ck(cudaMallocHost(&buf[i], kHalf));
+            if (!ev[i]) ck(cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming));
+        }
     }
-    void give(char * p, size_t cap) {  // one spare block kept for the next export; more go back to the system
-        std::lock_guard<std::mutex> g(m);
-        if (!free.empty()) { cudaFreeHost(p); return; }
-        free.push_back({cap, p});
+    ~PinnedBounce() {
+        for (int i = 0; i < 2; ++i) {
+            if (ev[i]) cudaEventDestroy(ev[i]);
+            if (buf[i]) cudaFreeHost(buf[i]);
+        }
     }
-    size_t spare() { std::lock_guard<std::mutex> g(m); size_t n = 0; for (auto & f : free) n += f.first; return n; }
-    ~PinnedPool() { for (auto & f : free) cudaFreeHost(f.second); }
 };
-std::shared_ptr<PinnedPool> pinned_pool() { static auto p = std::make_shared<PinnedPool>(); return p; }
+PinnedBounce & d2h_bounce() { static PinnedBounce b; return b; }
+// A parked state is gigabytes of fresh pageable memory written while the next request waits: the copy out of the bounce
+// ring runs on a few threads, which also shares the page faults (51K tokens on a 3090: 1.5 GB took 0.7 s). No
+// MADV_HUGEPAGE: with THP defrag=madvise the fault compacts memory first, and parks stalled for 10 to 167 s.
+void copy_wide(char * dst, const char * src, size_t n) {
+    const size_t parts = n >= (size_t(4) << 20) ? std::min<size_t>(4, std::max(1u, std::thread::hardware_concurrency())) : 1;
+    const size_t step = n / parts;
+    std::vector<std::future<void>> w;
+    for (size_t i = 1; i < parts; ++i)
+        w.push_back(std::async(std::launch::async, [=] { std::memcpy(dst + i * step, src + i * step, i + 1 == parts ? n - i * step : step); }));
+    std::memcpy(dst, src, parts == 1 ? n : step);
+    for (auto & f : w) f.get();
+}
 cudaStream_t copy_stream() { static cudaStream_t s = [] { cudaStream_t q = nullptr; ck(cudaStreamCreateWithFlags(&q, cudaStreamNonBlocking)); return q; }(); return s; }
 
 constexpr int kQsaDim = 128, kQsaRatio = 4, kQsaTop = 2048, kQsaHeads = 4;
@@ -124,12 +138,120 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s) {
     require(ht.size() >= size_t(p), "conversation state export: the PLE history ends before the kept position");
     src.push_back({StatePart::Kind::Engine, -1, size_t(p) * sizeof(int32_t), [&ht, p](char * h, cudaStream_t) { std::memcpy(h, ht.data(), size_t(p) * sizeof(int32_t)); }});
     size_t total = 0; for (const auto & x : src) total += (x.bytes + 255) / 256 * 256;
-    auto pool = pinned_pool(); size_t cap = 0; char * block = pool->take(total, cap);
-    std::shared_ptr<char> owner(block, [pool, cap](char * q) { pool->give(q, cap); });
+    void * raw_block = nullptr;
+    const size_t alloc_bytes = std::max<size_t>(total, 256);
+    if (posix_memalign(&raw_block, 4096, alloc_bytes) != 0 || !raw_block) throw std::bad_alloc();
+    char * block = static_cast<char *>(raw_block);
+    std::shared_ptr<char> owner(block, [](char * q) { std::free(q); });
     auto blob = std::make_unique<StateBlob>();
-    const cudaStream_t st = copy_stream(); size_t off = 0;
+    const cudaStream_t st = copy_stream();
+    auto & bounce = d2h_bounce();
+    std::lock_guard<std::mutex> bounce_lk(bounce.m);
+    bounce.ensure();
+    struct CopyChunk { char * dst; size_t off, len; };
+    std::vector<CopyChunk> pend[2];
+    size_t used[2] = {0, 0};
+    bool recorded[2] = {false, false};
+    int cur = 0;
+    auto drain = [&](int b) {
+        if (!recorded[b]) return;
+        ck(cudaEventSynchronize(bounce.ev[b]));
+        for (const auto & c : pend[b]) copy_wide(c.dst, bounce.buf[b] + c.off, c.len);
+        pend[b].clear();
+        used[b] = 0;
+        recorded[b] = false;
+    };
+    auto flip = [&]() {
+        if (used[cur]) {
+            ck(cudaEventRecord(bounce.ev[cur], st));
+            recorded[cur] = true;
+            cur ^= 1;
+        }
+        drain(cur);
+    };
+    auto queue_d2h = [&](char * dst, const void * dev_src, size_t n) {
+        const char * sptr = static_cast<const char *>(dev_src);
+        while (n > 0) {
+            if (used[cur] == PinnedBounce::kHalf) flip();
+            const size_t take = std::min(n, PinnedBounce::kHalf - used[cur]);
+            ck(cudaMemcpyAsync(bounce.buf[cur] + used[cur], sptr, take, cudaMemcpyDeviceToHost, st));
+            pend[cur].push_back({dst, used[cur], take});
+            used[cur] += take;
+            sptr += take;
+            dst += take;
+            n -= take;
+        }
+    };
+    struct HostCopy { char * dst; const void * src; size_t len; };
+    std::vector<HostCopy> host_copies;
+    // Build direct D2H copies; defer large host-to-host copies to run in parallel while GPU DMA runs.
+    blob->parts.reserve(src.size());
+    size_t off = 0;
+    for (int l = 0; l < L; ++l) {
+        auto at = [l](const std::vector<std::unique_ptr<Device<float>>> & v) { return l < int(v.size()) ? v[size_t(l)].get() : nullptr; };
+        const Device<float> * ds[3] = {at(s.snap_state_), at(s.snap_conv_), at(s.snap_ple_)};
+        for (const Device<float> * d : ds) {
+            const size_t n = d ? d->count * sizeof(float) : 0;
+            if (n) queue_d2h(block + off, d->p, n);
+            off += (n + 255) / 256 * 256;
+        }
+        const AttentionState & a = m.att[size_t(l)];
+        const KvBuf * bs[2] = {a.k.get(), a.v.get()};
+        const size_t rbs[2] = {row_k, row_v};
+        for (int side = 0; side < 2; ++side) {
+            const size_t n = bs[side] ? size_t(p) * rbs[side] : 0;
+            if (n) queue_d2h(block + off, bs[side]->p, n);
+            off += (n + 255) / 256 * 256;
+        }
+        if (const tqllm_cuda::QsaIndexer * q = a.qsa.get()) {
+            const int nb = std::min(q->keys().normalized_blocks(), p / kQsaRatio);
+            const size_t n = qsa_bytes(p, nb);
+            char * h = block + off;
+            const int32_t hd[3] = {p, p / kQsaRatio, nb}; std::memcpy(h, hd, sizeof hd);
+            float * raw = reinterpret_cast<float *>(h + 12), * pooled = raw + size_t(p) * kQsaDim, * norm = pooled + size_t(p / kQsaRatio) * kQsaDim;
+            if (const float * hraw = q->keys().host_raw()) {
+                host_copies.push_back({reinterpret_cast<char *>(raw), hraw, size_t(p) * kQsaDim * sizeof(float)});
+                q->keys().export_cells(p, nullptr, pooled, norm, st);
+            } else {
+                queue_d2h(reinterpret_cast<char *>(raw), q->keys().raw(), size_t(p) * kQsaDim * sizeof(float));
+                q->keys().export_cells(p, nullptr, pooled, norm, st);
+            }
+            off += (n + 255) / 256 * 256;
+        }
+    }
+    {
+        const AttentionState & a = m.mtp_att;
+        const KvBuf * bs[2] = {a.k.get(), a.v.get()};
+        for (int side = 0; side < 2; ++side) {
+            const size_t n = bs[side] ? size_t(p) * row_bf16 : 0;
+            if (n) queue_d2h(block + off, bs[side]->p, n);
+            off += (n + 255) / 256 * 256;
+        }
+        if (const tqllm_cuda::QsaIndexer * q = a.qsa.get()) {
+            const int nb = std::min(q->keys().normalized_blocks(), p / kQsaRatio);
+            const size_t n = qsa_bytes(p, nb);
+            char * h = block + off;
+            const int32_t hd[3] = {p, p / kQsaRatio, nb}; std::memcpy(h, hd, sizeof hd);
+            float * raw = reinterpret_cast<float *>(h + 12), * pooled = raw + size_t(p) * kQsaDim, * norm = pooled + size_t(p / kQsaRatio) * kQsaDim;
+            if (const float * hraw = q->keys().host_raw()) {
+                host_copies.push_back({reinterpret_cast<char *>(raw), hraw, size_t(p) * kQsaDim * sizeof(float)});
+                q->keys().export_cells(p, nullptr, pooled, norm, st);
+            } else {
+                queue_d2h(reinterpret_cast<char *>(raw), q->keys().raw(), size_t(p) * kQsaDim * sizeof(float));
+                q->keys().export_cells(p, nullptr, pooled, norm, st);
+            }
+            off += (n + 255) / 256 * 256;
+        }
+    }
+    host_copies.push_back({block + off, ht.data(), size_t(p) * sizeof(int32_t)});
+    auto host_fut = std::async(std::launch::async, [&host_copies] {
+        for (const auto & hc : host_copies) copy_wide(hc.dst, static_cast<const char *>(hc.src), hc.len);
+    });
+    flip();
+    drain(cur ^ 1);
+    host_fut.get();
+    off = 0;
     for (auto & x : src) {
-        x.fill(block + off, st);
         StatePart part; part.kind = x.kind; part.layer = x.layer; part.bytes = x.bytes;
         part.data = std::shared_ptr<void>(owner, block + off);
         blob->parts.push_back(std::move(part));
@@ -318,9 +440,8 @@ static size_t park_free_bytes(bool unified) {
 // The park's byte budget now (decode_rules.hpp park_budget_bytes), the export pool's spare block counted in it
 size_t FlashNextEngine::park_budget() const {
     const bool unified = f_.cp->run.unified_memory;
-    const size_t spare = pinned_pool()->spare(), held = park_->stats().bytes + spare;
-    const size_t budget = tqllm::flashnext::park_budget_bytes(unified, held, park_free_bytes(unified), tqllm::host_ram_bytes());
-    return budget > spare ? budget - spare : 0;
+    const size_t held = park_->stats().bytes;
+    return tqllm::flashnext::park_budget_bytes(unified, held, park_free_bytes(unified), tqllm::host_ram_bytes());
 }
 
 // before a request on the active slot: if a parked conversation shares more of the prompt than the slot's own kept state,

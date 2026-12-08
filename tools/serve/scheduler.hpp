@@ -26,8 +26,8 @@ namespace tqserve {
 class Scheduler {
 public:
     Scheduler(const tqllm::Tokenizer & tokenizer, tqllm::Model & model, uint32_t slot_context)
-        : tokenizer_(tokenizer), model_(model), context_(slot_context), active_(size_t(model.slots())), used_(size_t(model.slots()), 0),
-          limit_(model.slots()) {
+        : tokenizer_(tokenizer), model_(model), context_(slot_context), active_(size_t(model.slots())),
+          phase_(size_t(model.slots()), SlotPhase::Idle), used_(size_t(model.slots()), 0), limit_(model.slots()) {
         slot_text_.resize(active_.size()); slot_tokens_.resize(active_.size());
         thread_ = std::thread([this] { run(); });
     }
@@ -166,6 +166,8 @@ public:
     }
 
 private:
+    enum class SlotPhase { Idle, PendingPrefill, Prefilling, Decoding };
+
     struct Job {
         ChatRequest req;
         std::vector<uint32_t> prompt;
@@ -243,12 +245,138 @@ private:
                 decode_tps_.add(r.completion_tokens * 1000.0 / r.decode_ms * (1.0 + kBatchSlowdown * (running - 1)));
             hold_s_.add(std::chrono::duration<double>(std::chrono::steady_clock::now() - job->start).count());
         }
+        phase_[size_t(s)] = SlotPhase::Idle;
         complete(job);
     }
 
     // the engine forgets a failed request's slot (Engine::spec_abort): otherwise it still counts it as running, refuses
     // the next request for memory while the scheduler sees nothing to wait for, and that refusal becomes another 500
     void abort_slot(int s) { try { model_.spec_abort(s); } catch (...) {} }
+    bool is_cancelled(int s) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return active_[size_t(s)] && active_[size_t(s)]->cancel;
+    }
+    void cancel_slot(int s) {
+        if (phase_[size_t(s)] == SlotPhase::Decoding) { finish_slot(s); return; }
+        auto & job = active_[size_t(s)];
+        if (job && job->req.observation) job->req.observation->finish("cancelled");
+        abort_slot(s);
+        phase_[size_t(s)] = SlotPhase::Idle;
+        complete(job);
+    }
+    void prepare_slot_prefill(int s) {
+        auto & job = active_[size_t(s)];
+        if (job->prompt.size() > kShareGain) {  // admission.hpp share_source
+            const int from = share_source(int(active_.size()), s, model_.prefix_reuse(s, job->prompt, job->images.spans),
+                                          [&](int o) { return model_.prefix_reuse(o, job->prompt, job->images.spans); });
+            if (from >= 0 && model_.share_kept(from, job->prompt, job->images.spans) && tqllm::debug_on("park"))
+                std::fprintf(stderr, "tqserve: slot %d lends its kept state to slot %d's request\n", from, s);
+        }
+        model_.select_slot(s);
+        model_.set_sampling(job->req.temperature, job->req.top_p, job->req.top_k, job->req.seed, job->req.presence_penalty);
+        if (!job->req.lora.empty()) model_.set_lora(job->req.lora);
+        model_.set_penalties(job->req.repeat_penalty, job->req.frequency_penalty);
+        model_.set_ignore_eos(job->req.ignore_eos);
+        model_.set_continuation(job->req.continuation);
+        if (job->req.observation) job->req.observation->prefill(job->result.prompt_tokens);
+        begin_readouts(model_, job->req);
+        if (!job->images.spans.empty()) model_.set_prompt_images(job->images.spans);
+    }
+    void complete_slot_prefill(int s, bool first_published) {
+        auto & job = active_[size_t(s)];
+        read_readouts(model_, job->req, job->result);
+        if (job->req.observation) job->req.observation->decoding();
+        if (job->req.top_logprobs >= 0) {
+            const auto & first = model_.spec_tokens(s);
+            read_first_logprobs(tokenizer_, model_, job->req, first.empty() ? 0u : first[0], job->result);
+        }
+        // the prefill picked the first token: stream it now, not after every admitted prompt is prefilled
+        // and the first batched step has run (8 prompts at once: each waited for all eight prefills)
+        if (job->stream && !first_published) publish(*job, model_.spec_tokens(s));
+        phase_[size_t(s)] = SlotPhase::Decoding;
+    }
+    void handle_prefill_exception(int s, const std::exception & e) {
+        auto & job = active_[size_t(s)];
+        int others = 0;
+        for (size_t o = 0; o < active_.size(); ++o) others += int(o) != s && active_[o] != nullptr;
+        if (on_prefill_error(e.what(), others) == OnOom::Requeue) {  // queue, not stop: retried after one finishes
+            std::fprintf(stderr, "tqserve: not enough memory for a %zu-token prompt beside %d running: queued until one finishes\n",
+                         job->prompt.size(), others);
+            abort_slot(s);  // the retry starts on a clean slot, not on this prefill's leftovers
+            phase_[size_t(s)] = SlotPhase::Idle;
+            std::lock_guard<std::mutex> lock(mutex_);
+            wait_until_ = finished_ + 1;
+            queue_.push_front(job);
+            job.reset();
+            return;
+        }
+        job->result.error = std::string("generation failed: ") + e.what();  // tqserve kFailed: HTTP 500
+        abort_slot(s);
+        phase_[size_t(s)] = SlotPhase::Idle;
+        complete(job);
+        if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
+    }
+    void run_monolithic_prefill(int s) {
+        auto & job = active_[size_t(s)];
+        try {
+            prepare_slot_prefill(s);
+            bool first_published = false;
+            struct HookReset { tqllm::Model & m; ~HookReset() { m.set_first_token_hook(nullptr); } } hook_reset{model_};  // also on a throw
+            if (job->stream) model_.set_first_token_hook([&] { first_published = true; publish(*job, model_.spec_tokens(s)); });
+            { tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
+            model_.spec_begin(job->prompt, job->count, draft_length()); }
+            complete_slot_prefill(s, first_published);
+        } catch (const std::exception & e) {
+            handle_prefill_exception(s, e);
+        }
+    }
+    void run_chunked_prefill_tick() {
+        int decoding_count = 0, prefilling_slot = -1, pending_slot = -1;
+        for (size_t s = 0; s < active_.size(); ++s) {
+            if (!active_[s]) continue;
+            if (phase_[s] == SlotPhase::Decoding) ++decoding_count;
+            else if (phase_[s] == SlotPhase::Prefilling) prefilling_slot = int(s);
+            else if (phase_[s] == SlotPhase::PendingPrefill && pending_slot < 0) pending_slot = int(s);
+        }
+        if (prefilling_slot < 0 && pending_slot >= 0) {
+            auto & job = active_[size_t(pending_slot)];
+            try {
+                prepare_slot_prefill(pending_slot);
+                tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
+                model_.spec_prefill_begin(job->prompt, job->count, draft_length());
+                phase_[size_t(pending_slot)] = SlotPhase::Prefilling;
+                prefilling_slot = pending_slot;
+            } catch (const std::exception & e) {
+                handle_prefill_exception(pending_slot, e);
+                return;
+            }
+        }
+        if (prefilling_slot < 0) return;
+        const int s = prefilling_slot;
+        auto & job = active_[size_t(s)];
+        try {
+            model_.select_slot(s);
+            bool first_published = false;
+            struct HookReset { tqllm::Model & m; ~HookReset() { m.set_first_token_hook(nullptr); } } hook_reset{model_};
+            if (job->stream) model_.set_first_token_hook([&] { first_published = true; publish(*job, model_.spec_tokens(s)); });
+            for (;;) {
+                if (is_cancelled(s)) { cancel_slot(s); return; }
+                bool more = false;
+                {
+                    tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
+                    more = model_.spec_prefill_step();
+                }
+                if (!more) {
+                    complete_slot_prefill(s, first_published);
+                    return;
+                }
+                if (job->stream) publish(*job, {});
+                if (decoding_count > 0) return;  // interleave one chunk with one decode tick
+            }
+        } catch (const std::exception & e) {
+            handle_prefill_exception(s, e);
+        }
+    }
     // The CUDA context is lost (cuda_health.hpp: tqserve exits shortly): every running and queued request gets its error
     // now, none waits for the exit
     void fail_everything(const std::string & why) {
@@ -257,7 +385,7 @@ private:
         const std::string error = "generation failed: the CUDA context is lost (" + why + "); tqserve is restarting";
         for (auto & job : queued) { job->result.error = error; complete(job); }
         for (size_t s = 0; s < active_.size(); ++s)
-            if (active_[s]) { active_[s]->result.error = error; abort_slot(int(s)); complete(active_[s]); }
+            if (active_[s]) { active_[s]->result.error = error; abort_slot(int(s)); phase_[s] = SlotPhase::Idle; complete(active_[s]); }
     }
     void complete(std::shared_ptr<Job> & job) {
         if (!job->result.error.empty()) std::fprintf(stderr, "tqserve: request failed (HTTP 500): %s\n", job->result.error.c_str());
@@ -323,6 +451,7 @@ private:
                         std::fprintf(stderr, "tqserve: admit key %zx -> slot %d, reuse %u of %zu\n", HolderMemory::key(queue_.front()->req.prompt_text) & 0xffffff,
                                      best, reuse, queue_.front()->prompt.size());
                     active_[size_t(best)] = queue_.front();
+                    phase_[size_t(best)] = SlotPhase::PendingPrefill;
                     queue_.pop_front();
                     admitted.push_back(active_[size_t(best)]);
                 }
@@ -337,68 +466,22 @@ private:
                 }
 #endif
             }
-            for (size_t s = 0; s < active_.size(); ++s) {  // prefill newly admitted requests
-                auto & job = active_[s];
-                if (!job || std::find(admitted.begin(), admitted.end(), job) == admitted.end()) continue;
-                try {
-                    if (job->prompt.size() > kShareGain) {  // admission.hpp share_source
-                        const int from = share_source(int(active_.size()), int(s), model_.prefix_reuse(int(s), job->prompt, job->images.spans),
-                                                      [&](int o) { return model_.prefix_reuse(o, job->prompt, job->images.spans); });
-                        if (from >= 0 && model_.share_kept(from, job->prompt, job->images.spans) && tqllm::debug_on("park"))
-                            std::fprintf(stderr, "tqserve: slot %d lends its kept state to slot %d's request\n", from, int(s));
-                    }
-                    model_.select_slot(int(s));
-                    model_.set_sampling(job->req.temperature, job->req.top_p, job->req.top_k, job->req.seed, job->req.presence_penalty);
-                    if (!job->req.lora.empty()) model_.set_lora(job->req.lora);
-                    model_.set_penalties(job->req.repeat_penalty, job->req.frequency_penalty);
-                    model_.set_ignore_eos(job->req.ignore_eos);
-                    model_.set_continuation(job->req.continuation);
-                    if (job->req.observation) job->req.observation->prefill(job->result.prompt_tokens);
-                    struct HookReset { tqllm::Model & m; ~HookReset() { m.set_first_token_hook(nullptr); } } hook_reset{model_};  // also on a throw
-                    if (job->stream) model_.set_first_token_hook([this, &job, s] { publish(*job, model_.spec_tokens(int(s))); });
-                    begin_readouts(model_, job->req);
-                    { tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
-                    if (!job->images.spans.empty()) model_.set_prompt_images(job->images.spans);
-                    model_.spec_begin(job->prompt, job->count, draft_length()); }
-                    read_readouts(model_, job->req, job->result);
-                    if (job->req.observation) job->req.observation->decoding();
-                    if (job->req.top_logprobs >= 0) {
-                        const auto & first = model_.spec_tokens(int(s));
-                        read_first_logprobs(tokenizer_, model_, job->req, first.empty() ? 0u : first[0], job->result);
-                    }
-                    // the prefill picked the first token: stream it now, not after every admitted prompt is prefilled
-                    // and the first batched step has run (8 prompts at once: each waited for all eight prefills)
-                    if (job->stream) publish(*job, model_.spec_tokens(int(s)));
-                } catch (const std::exception & e) {
-                    int others = 0;
-                    for (size_t o = 0; o < active_.size(); ++o) others += o != s && active_[o] != nullptr;
-                    if (on_prefill_error(e.what(), others) == OnOom::Requeue) {  // queue, not stop: retried after one finishes
-                        std::fprintf(stderr, "tqserve: not enough memory for a %zu-token prompt beside %d running: queued until one finishes\n",
-                                     job->prompt.size(), others);
-                        abort_slot(int(s));  // the retry starts on a clean slot, not on this prefill's leftovers
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        wait_until_ = finished_ + 1;
-                        queue_.push_front(job);
-                        job.reset();
-                        continue;
-                    }
-                    job->result.error = std::string("generation failed: ") + e.what();  // tqserve kFailed: HTTP 500
-                    abort_slot(int(s));
-                    complete(job);
-                    if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
+            for (size_t s = 0; s < active_.size(); ++s) {  // cancelled streams before prefill/decode
+                if (active_[s] && is_cancelled(int(s))) cancel_slot(int(s));
+            }
+            if (model_.has_chunked_prefill()) {
+                run_chunked_prefill_tick();
+            } else {
+                for (size_t s = 0; s < active_.size(); ++s) {  // prefill newly admitted requests
+                    if (active_[s] && phase_[s] == SlotPhase::PendingPrefill) run_monolithic_prefill(int(s));
                 }
             }
             for (size_t s = 0; s < active_.size(); ++s) {  // cancelled streams (client gone)
-                bool cancel = false;
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    cancel = active_[s] && active_[s]->cancel;
-                }
-                if (cancel) finish_slot(int(s));
+                if (active_[s] && is_cancelled(int(s))) cancel_slot(int(s));
             }
-            std::vector<int> ids;  // one decode step for every active slot
+            std::vector<int> ids;  // one decode step for actively-decoding slots only
             for (size_t s = 0; s < active_.size(); ++s)
-                if (active_[s]) ids.push_back(int(s));
+                if (active_[s] && phase_[s] == SlotPhase::Decoding) ids.push_back(int(s));
             if (ids.size() == 1) {  // single sequence: the unbatched step (identical to --np 1)
                 auto & job = active_[size_t(ids[0])];
                 try {
@@ -407,6 +490,7 @@ private:
                 } catch (const std::exception & e) {
                     job->result.error = std::string("generation failed: ") + e.what();  // tqserve kFailed: HTTP 500
                     abort_slot(ids[0]);
+                    phase_[size_t(ids[0])] = SlotPhase::Idle;
                     complete(job);
                     if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
                 }
@@ -424,6 +508,7 @@ private:
                         if (!job) continue;
                         job->result.error = std::string("generation failed: ") + e.what();  // tqserve kFailed: HTTP 500
                         abort_slot(id);
+                        phase_[size_t(id)] = SlotPhase::Idle;
                         complete(job);
                     }
                     if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
@@ -436,6 +521,7 @@ private:
     tqllm::Model & model_;
     uint32_t context_;
     std::vector<std::shared_ptr<Job>> active_;  // engine thread only
+    std::vector<SlotPhase> phase_;              // engine thread only
     std::vector<uint64_t> used_;  // admission clock per slot (least recently used free slot first)
     uint64_t clock_ = 0;
     unsigned long long finished_ = 0, wait_until_ = 0;  // after an out-of-memory requeue, admission waits for one finish

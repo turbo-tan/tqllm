@@ -1,0 +1,814 @@
+// Red-first TDD test for GitHub Issue #170: decode graph capture OOM failover.
+// Verifies that when graph capture or instantiation hits cudaErrorMemoryAllocation
+// (FullStepGraphs, DecodeGraphs, or MtpGraphs):
+//   1. cudaGetLastError() is cleared (cudaSuccess),
+//   2. partial cudaGraph_t / slot / spare handles are cleanly destroyed without leak,
+//   3. graph capture is disabled and step / verify / mtp complete via eager fallback
+//      without throwing "decode graphs: out of memory", and
+//   4. output logits and draft tokens match captured-graph execution bit-for-bit.
+#include "fn_graphs.hpp"
+#include "fn_model.hpp"
+#include "experts/moe_kernels.cuh"
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+static int g_failures = 0;
+
+static void check(bool ok, const std::string & what) {
+    if (!ok) {
+        std::printf("FAIL %s\n", what.c_str());
+        std::fflush(stdout);
+        ++g_failures;
+    }
+}
+
+__global__ void add_kernel(const float * in, float * out, int n, float bias) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = in[i] + bias;
+}
+
+template <class T>
+void put_pod(std::vector<char> & buf, const T & v) {
+    const auto * p = reinterpret_cast<const char *>(&v);
+    buf.insert(buf.end(), p, p + sizeof(T));
+}
+
+void put_str(std::vector<char> & buf, const std::string & s) {
+    put_pod<uint64_t>(buf, s.size());
+    buf.insert(buf.end(), s.begin(), s.end());
+}
+
+struct TensorSpec {
+    std::string name;
+    uint32_t type;
+    std::vector<uint64_t> ne;
+    std::vector<char> data;
+};
+
+static uint16_t f32_to_bf16(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, 4);
+    return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+static std::vector<char> make_f32_bytes(size_t count, float val) {
+    std::vector<char> out(count * 4);
+    for (size_t i = 0; i < count; ++i) std::memcpy(out.data() + i * 4, &val, 4);
+    return out;
+}
+
+static std::vector<char> make_f32_pattern(size_t count, std::mt19937 & rng, float scale) {
+    std::normal_distribution<float> nd(0.f, scale);
+    std::vector<char> out(count * 4);
+    for (size_t i = 0; i < count; ++i) {
+        const float v = nd(rng);
+        std::memcpy(out.data() + i * 4, &v, 4);
+    }
+    return out;
+}
+
+static std::vector<char> make_bf16_pattern(size_t count, std::mt19937 & rng, float scale) {
+    std::normal_distribution<float> nd(0.f, scale);
+    std::vector<char> out(count * 2);
+    for (size_t i = 0; i < count; ++i) {
+        const uint16_t b = f32_to_bf16(nd(rng));
+        std::memcpy(out.data() + i * 2, &b, 2);
+    }
+    return out;
+}
+
+static std::vector<char> make_quant_bytes(uint32_t type, size_t elems, std::mt19937 & rng) {
+    uint64_t blk = 0, bpb = 0;
+    if (!tqllm::gguf_block_layout(type, blk, bpb)) throw std::runtime_error("unsupported quant type in fixture");
+    const size_t nblk = elems / size_t(blk);
+    std::vector<char> raw(nblk * size_t(bpb));
+    std::uniform_int_distribution<int> dist(0, 255);
+    for (auto & c : raw) c = char(dist(rng));
+    // Use small finite FP16 super-block scales (0x2000 = 2^-7) so activations stay well within FP16 range.
+    const uint16_t small_d = 0x2000;
+    const uint16_t small_m = 0x1c00;
+    for (size_t b = 0; b < nblk; ++b) {
+        char * p = raw.data() + b * size_t(bpb);
+        if (type == tqllm::GGML_Q4_K || type == tqllm::GGML_Q5_K) {
+            std::memcpy(p, &small_d, 2);
+            std::memcpy(p + 2, &small_m, 2);
+            for (size_t j = 4; j < 16; ++j) p[j] = char(p[j] & 0x0F);
+        }
+    }
+    return raw;
+}
+
+static void write_tiny_qwen4exp_gguf(const std::string & path, bool qsa_tc_shape = false) {
+    constexpr uint32_t H = 256, HC = 2, HCLR = 16, EXP = 4, TOPK = 2, EFF = 256, SFF = 256;
+    const uint32_t AH = qsa_tc_shape ? 8 : 4, AKVH = 1, AD = qsa_tc_shape ? 256 : 128, ROPY = 64;
+    constexpr uint32_t KH = 1, VH = 2, SD = 128, CK = 4;
+    constexpr uint32_t IH = 4, ID = 128, ITOP = 2048, VOC = 64;
+    constexpr uint32_t TRUNK = 2, BLOCKS = 3;
+
+    std::mt19937 rng(2026);
+    std::vector<TensorSpec> ts;
+    auto add2 = [&](const std::string & n, uint32_t ty, uint64_t c0, uint64_t c1, std::vector<char> d) {
+        ts.push_back({n, ty, {c0, c1}, std::move(d)});
+    };
+    auto add1 = [&](const std::string & n, uint32_t ty, uint64_t c0, std::vector<char> d) {
+        ts.push_back({n, ty, {c0}, std::move(d)});
+    };
+    auto add3 = [&](const std::string & n, uint32_t ty, uint64_t c0, uint64_t c1, uint64_t c2, std::vector<char> d) {
+        ts.push_back({n, ty, {c0, c1, c2}, std::move(d)});
+    };
+
+    add2("token_embd.weight", tqllm::GGML_Q5_K, H, VOC, make_quant_bytes(tqllm::GGML_Q5_K, size_t(H) * VOC, rng));
+    add2("per_layer_token_embd.weight", tqllm::GGML_BF16, H, 16, make_bf16_pattern(size_t(H) * 16, rng, 0.05f));
+    add1("output_hc_norm.weight", tqllm::GGML_F32, H * HC, make_f32_bytes(H * HC, 1.f));
+    add2("output_hc_down.weight", tqllm::GGML_BF16, H * HC, HCLR, make_bf16_pattern(size_t(H) * HC * HCLR, rng, 0.02f));
+    add2("output_hc_up.weight", tqllm::GGML_BF16, HCLR, H * HC, make_bf16_pattern(size_t(HCLR) * H * HC, rng, 0.02f));
+    add1("output_norm.weight", tqllm::GGML_F32, H, make_f32_bytes(H, 1.f));
+    add2("output.weight", tqllm::GGML_Q4_K, H, VOC, make_quant_bytes(tqllm::GGML_Q4_K, size_t(H) * VOC, rng));
+
+    for (uint32_t l = 0; l < BLOCKS; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add1(p + "hc_attn_norm.weight", tqllm::GGML_F32, H * HC, make_f32_bytes(H * HC, 1.f));
+        add2(p + "hc_attn_down.weight", tqllm::GGML_BF16, H * HC, HCLR, make_bf16_pattern(size_t(H) * HC * HCLR, rng, 0.02f));
+        add2(p + "hc_attn_up.weight", tqllm::GGML_BF16, HCLR, H * HC, make_bf16_pattern(size_t(HCLR) * H * HC, rng, 0.02f));
+        add2(p + "hc_attn_inject.weight", tqllm::GGML_BF16, H * HC, HC, make_bf16_pattern(size_t(H) * HC * HC, rng, 0.02f));
+        add1(p + "hc_ffn_norm.weight", tqllm::GGML_F32, H * HC, make_f32_bytes(H * HC, 1.f));
+        add2(p + "hc_ffn_down.weight", tqllm::GGML_BF16, H * HC, HCLR, make_bf16_pattern(size_t(H) * HC * HCLR, rng, 0.02f));
+        add2(p + "hc_ffn_up.weight", tqllm::GGML_BF16, HCLR, H * HC, make_bf16_pattern(size_t(HCLR) * H * HC, rng, 0.02f));
+        add2(p + "hc_ffn_inject.weight", tqllm::GGML_BF16, H * HC, HC, make_bf16_pattern(size_t(H) * HC * HC, rng, 0.02f));
+
+        add1(p + "attn_norm.weight", tqllm::GGML_F32, H, make_f32_bytes(H, 1.f));
+        if (l == 0) {
+            add2(p + "ple_key.weight", tqllm::GGML_Q4_K, H, H * HC, make_quant_bytes(tqllm::GGML_Q4_K, size_t(H) * H * HC, rng));
+            add2(p + "ple_value.weight", tqllm::GGML_Q4_K, H, H, make_quant_bytes(tqllm::GGML_Q4_K, size_t(H) * H, rng));
+            add1(p + "ple_norm_key.weight", tqllm::GGML_F32, H * HC, make_f32_bytes(H * HC, 1.f));
+            add1(p + "ple_norm_query.weight", tqllm::GGML_F32, H * HC, make_f32_bytes(H * HC, 1.f));
+            add1(p + "ple_norm_conv.weight", tqllm::GGML_F32, H * HC, make_f32_bytes(H * HC, 1.f));
+            add2(p + "ple_conv1d.weight", tqllm::GGML_F32, CK, H * HC, make_f32_pattern(size_t(CK) * H * HC, rng, 0.05f));
+            const uint32_t ch = (2 * KH + VH) * SD;
+            add2(p + "attn_qkv.weight", tqllm::GGML_Q4_K, H, ch, make_quant_bytes(tqllm::GGML_Q4_K, size_t(H) * ch, rng));
+            add2(p + "attn_gate.weight", tqllm::GGML_Q4_K, H, VH * SD, make_quant_bytes(tqllm::GGML_Q4_K, size_t(H) * VH * SD, rng));
+            add2(p + "ssm_alpha.weight", tqllm::GGML_BF16, H, VH, make_bf16_pattern(size_t(H) * VH, rng, 0.02f));
+            add2(p + "ssm_beta.weight", tqllm::GGML_BF16, H, VH, make_bf16_pattern(size_t(H) * VH, rng, 0.02f));
+            add1(p + "ssm_a", tqllm::GGML_F32, VH, make_f32_bytes(VH, -0.5f));
+            add1(p + "ssm_dt.bias", tqllm::GGML_F32, VH, make_f32_bytes(VH, 0.1f));
+            add2(p + "ssm_conv1d.weight", tqllm::GGML_F32, CK, ch, make_f32_pattern(size_t(CK) * ch, rng, 0.05f));
+            add1(p + "ssm_norm.weight", tqllm::GGML_F32, SD, make_f32_bytes(SD, 1.f));
+            add2(p + "ssm_out.weight", tqllm::GGML_Q4_K, VH * SD, H, make_quant_bytes(tqllm::GGML_Q4_K, size_t(VH) * SD * H, rng));
+        } else {
+            add2(p + "attn_q.weight", tqllm::GGML_Q4_K, H, AH * AD * 2, make_quant_bytes(tqllm::GGML_Q4_K, size_t(H) * AH * AD * 2, rng));
+            add2(p + "attn_k.weight", tqllm::GGML_Q4_K, H, AKVH * AD, make_quant_bytes(tqllm::GGML_Q4_K, size_t(H) * AKVH * AD, rng));
+            add2(p + "attn_v.weight", tqllm::GGML_Q4_K, H, AKVH * AD, make_quant_bytes(tqllm::GGML_Q4_K, size_t(H) * AKVH * AD, rng));
+            add1(p + "attn_q_norm.weight", tqllm::GGML_F32, AD, make_f32_bytes(AD, 1.f));
+            add1(p + "attn_k_norm.weight", tqllm::GGML_F32, AD, make_f32_bytes(AD, 1.f));
+            add2(p + "attn_output.weight", tqllm::GGML_Q4_K, AH * AD, H, make_quant_bytes(tqllm::GGML_Q4_K, size_t(AH) * AD * H, rng));
+            add2(p + "indexer.k_proj.weight", tqllm::GGML_BF16, H, ID, make_bf16_pattern(size_t(H) * ID, rng, 0.02f));
+            add1(p + "indexer.k_norm.weight", tqllm::GGML_F32, ID, make_f32_bytes(ID, 1.f));
+            add2(p + "indexer.q_proj.weight", tqllm::GGML_BF16, H, IH * ID, make_bf16_pattern(size_t(H) * IH * ID, rng, 0.02f));
+            add1(p + "indexer.q_norm.weight", tqllm::GGML_F32, ID, make_f32_bytes(ID, 1.f));
+            add2(p + "indexer.weights_proj.weight", tqllm::GGML_BF16, H, IH, make_bf16_pattern(size_t(H) * IH, rng, 0.02f));
+        }
+
+        add2(p + "ffn_gate_inp.weight", tqllm::GGML_F32, H, EXP, make_f32_pattern(size_t(H) * EXP, rng, 0.05f));
+        add1(p + "ffn_gate_inp_shexp.weight", tqllm::GGML_F32, H, make_f32_pattern(H, rng, 0.05f));
+        add2(p + "ffn_gate_shexp.weight", tqllm::GGML_Q4_K, H, SFF, make_quant_bytes(tqllm::GGML_Q4_K, size_t(H) * SFF, rng));
+        add2(p + "ffn_up_shexp.weight", tqllm::GGML_Q4_K, H, SFF, make_quant_bytes(tqllm::GGML_Q4_K, size_t(H) * SFF, rng));
+        add2(p + "ffn_down_shexp.weight", tqllm::GGML_Q4_K, SFF, H, make_quant_bytes(tqllm::GGML_Q4_K, size_t(SFF) * H, rng));
+        add3(p + "ffn_gate_exps.weight", tqllm::GGML_Q4_K, H, EFF, EXP, make_quant_bytes(tqllm::GGML_Q4_K, size_t(H) * EFF * EXP, rng));
+        add3(p + "ffn_up_exps.weight", tqllm::GGML_Q4_K, H, EFF, EXP, make_quant_bytes(tqllm::GGML_Q4_K, size_t(H) * EFF * EXP, rng));
+        add3(p + "ffn_down_exps.weight", tqllm::GGML_Q4_K, EFF, H, EXP, make_quant_bytes(tqllm::GGML_Q4_K, size_t(EFF) * H * EXP, rng));
+
+        if (l == TRUNK) {
+            const std::string nx = p + "nextn.";
+            add1(nx + "enorm.weight", tqllm::GGML_F32, H, make_f32_bytes(H, 1.f));
+            add1(nx + "hnorm.weight", tqllm::GGML_F32, H * HC, make_f32_bytes(H * HC, 1.f));
+            add2(nx + "eh_proj.weight", tqllm::GGML_Q4_K, 2 * H, H, make_quant_bytes(tqllm::GGML_Q4_K, size_t(2) * H * H, rng));
+            add1(nx + "hc_head_norm.weight", tqllm::GGML_F32, H * HC, make_f32_bytes(H * HC, 1.f));
+            add2(nx + "hc_head_down.weight", tqllm::GGML_BF16, H * HC, HCLR, make_bf16_pattern(size_t(H) * HC * HCLR, rng, 0.02f));
+            add2(nx + "hc_head_up.weight", tqllm::GGML_BF16, HCLR, H * HC, make_bf16_pattern(size_t(HCLR) * H * HC, rng, 0.02f));
+        }
+    }
+
+    const std::pair<const char *, uint32_t> u32_kv[] = {
+        {"block_count", BLOCKS}, {"nextn_predict_layers", 1}, {"embedding_length", H},
+        {"expert_count", EXP}, {"expert_used_count", TOPK}, {"expert_feed_forward_length", EFF},
+        {"expert_shared_feed_forward_length", SFF}, {"hyper_connection.count", HC},
+        {"hyper_connection.low_rank", HCLR}, {"ssm.group_count", KH},
+        {"ssm.time_step_rank", VH}, {"ssm.state_size", SD}, {"ssm.conv_kernel", CK},
+        {"ssm.inner_size", VH * SD}, {"attention.head_count", AH},
+        {"attention.head_count_kv", AKVH}, {"attention.key_length", AD},
+        {"rope.dimension_count", ROPY}, {"rope.freq_base", 10000},
+        {"attention.indexer.head_count", IH}, {"attention.indexer.key_length", ID},
+        {"attention.indexer.top_k", ITOP}, {"ple.conv_kernel", CK},
+        {"embedding_length_per_layer_input", H}, {"ple.ngram_size", 2},
+        {"ple.heads_per_ngram", 1}, {"ple.eos_token_id", 0}, {"ple.image_token_id", 0},
+    };
+    const uint64_t kv_count = 8 + std::size(u32_kv);
+
+    std::vector<char> hdr = {'G', 'G', 'U', 'F'};
+    put_pod<uint32_t>(hdr, 3);
+    put_pod<uint64_t>(hdr, ts.size());
+    put_pod<uint64_t>(hdr, kv_count);
+
+    put_str(hdr, "general.architecture");
+    put_pod<uint32_t>(hdr, 8);
+    put_str(hdr, "qwen4exp");
+
+    for (const auto & kv : u32_kv) {
+        put_str(hdr, std::string("qwen4exp.") + kv.first);
+        put_pod<uint32_t>(hdr, 4);
+        put_pod<uint32_t>(hdr, kv.second);
+    }
+
+    put_str(hdr, "qwen4exp.attention.layer_norm_rms_epsilon");
+    put_pod<uint32_t>(hdr, 6);
+    put_pod<float>(hdr, 1e-6f);
+
+    put_str(hdr, "qwen4exp.attention.compress_ratios");
+    put_pod<uint32_t>(hdr, 9);
+    put_pod<uint32_t>(hdr, 4);
+    put_pod<uint64_t>(hdr, BLOCKS);
+    put_pod<uint32_t>(hdr, 0);
+    put_pod<uint32_t>(hdr, 4);
+    put_pod<uint32_t>(hdr, 4);
+
+    auto put_u32_arr = [&](const std::string & key, std::initializer_list<uint32_t> vals) {
+        put_str(hdr, key);
+        put_pod<uint32_t>(hdr, 9);
+        put_pod<uint32_t>(hdr, 4);
+        put_pod<uint64_t>(hdr, vals.size());
+        for (uint32_t v : vals) put_pod<uint32_t>(hdr, v);
+    };
+    put_u32_arr("qwen4exp.ple.layers", {0});
+    put_u32_arr("qwen4exp.attention.recurrent_layers", {1, 0, 0});
+    put_u32_arr("qwen4exp.ple.layer_multipliers", {3, 5});
+    put_u32_arr("qwen4exp.ple.head_offsets", {0});
+    put_u32_arr("qwen4exp.ple.head_vocab_sizes", {16});
+
+    uint64_t offset = 0;
+    for (const auto & t : ts) {
+        put_str(hdr, t.name);
+        put_pod<uint32_t>(hdr, uint32_t(t.ne.size()));
+        for (uint64_t d : t.ne) put_pod<uint64_t>(hdr, d);
+        put_pod<uint32_t>(hdr, t.type);
+        put_pod<uint64_t>(hdr, offset);
+        offset += uint64_t(t.data.size());
+    }
+    hdr.resize((hdr.size() + 31) / 32 * 32);
+
+    std::ofstream out(path, std::ios::binary);
+    if (!out.write(hdr.data(), std::streamsize(hdr.size()))) throw std::runtime_error("failed to write GGUF header");
+    for (const auto & t : ts) {
+        if (!out.write(t.data.data(), std::streamsize(t.data.size()))) throw std::runtime_error("failed to write GGUF tensor");
+    }
+}
+
+static void test_decode_graphs_unit_oom() {
+    using tqllm::flashnext::DecodeGraphs;
+    using tqllm::flashnext::next_graph_owner;
+
+    constexpr int N = 256;
+    float * d_in = nullptr;
+    float * d_out = nullptr;
+    if (cudaMalloc(&d_in, N * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_out, N * sizeof(float)) != cudaSuccess) {
+        if (d_in) cudaFree(d_in);
+        if (d_out) cudaFree(d_out);
+        throw std::runtime_error("cudaMalloc failed in unit setup");
+    }
+    std::vector<float> h_in(N);
+    for (int i = 0; i < N; ++i) h_in[size_t(i)] = float(i) * 0.25f;
+    cudaMemcpy(d_in, h_in.data(), N * sizeof(float), cudaMemcpyHostToDevice);
+
+    DecodeGraphs g;
+
+    // Warm up owner A and release it so spare_execs() is populated.
+    const uint64_t owner_a = next_graph_owner();
+    for (int s = 0; s < 4; ++s) {
+        const bool cap = g.capture(owner_a, 0, 1, false);
+        if (cap) cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal);
+        add_kernel<<<1, N, 0, cudaStreamPerThread>>>(d_in, d_out, N, 1.5f);
+        if (cap) {
+            cudaGraph_t cg = nullptr;
+            cudaStreamEndCapture(cudaStreamPerThread, &cg);
+            g.launch(owner_a, 0, 1, cg, cudaStreamPerThread);
+        }
+    }
+    cudaStreamSynchronize(cudaStreamPerThread);
+    g.release(owner_a);
+    check(g.spare_execs() > 0, "DecodeGraphs unit: owner A populated spare_execs");
+
+    // Owner B: run two plain steps, then inject OOM on step 3's instantiate.
+    const uint64_t owner_b = next_graph_owner();
+    bool oom_caught_by_fallback = false;
+    for (int s = 0; s < 5; ++s) {
+        cudaMemsetAsync(d_out, 0, N * sizeof(float), cudaStreamPerThread);
+        const bool cap = g.capture(owner_b, 0, 2, false);
+        if (s == 2) check(cap, "DecodeGraphs unit: step 2 enters capture");
+        if (s >= 3) check(!cap, "DecodeGraphs unit: capture disabled after OOM");
+        if (cap) {
+            g.fail_instantiate_for_test = 1;
+            cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal);
+            add_kernel<<<1, N, 0, cudaStreamPerThread>>>(d_in, d_out, N, 1.5f);
+            cudaGraph_t cg = nullptr;
+            cudaStreamEndCapture(cudaStreamPerThread, &cg);
+            bool launched = false;
+            try {
+                launched = g.try_launch(owner_b, 0, 2, cg, cudaStreamPerThread);
+            } catch (const std::exception &) {
+                launched = false;
+            }
+            if (!launched) {
+                oom_caught_by_fallback = true;
+                add_kernel<<<1, N, 0, cudaStreamPerThread>>>(d_in, d_out, N, 1.5f);
+            }
+        } else {
+            add_kernel<<<1, N, 0, cudaStreamPerThread>>>(d_in, d_out, N, 1.5f);
+        }
+        cudaStreamSynchronize(cudaStreamPerThread);
+        check(cudaGetLastError() == cudaSuccess, "DecodeGraphs unit: cudaGetLastError cleared after step");
+        std::vector<float> h_out(N, 0.f);
+        cudaMemcpy(h_out.data(), d_out, N * sizeof(float), cudaMemcpyDeviceToHost);
+        bool exact = true;
+        for (int i = 0; i < N; ++i) {
+            if (h_out[size_t(i)] != h_in[size_t(i)] + 1.5f) { exact = false; break; }
+        }
+        check(exact, "DecodeGraphs unit: output exact on step " + std::to_string(s));
+    }
+    check(oom_caught_by_fallback, "DecodeGraphs unit: fallback triggered on injected OOM");
+    check(g.is_disabled(owner_b), "DecodeGraphs unit: owner B marked disabled after OOM");
+    check(g.spare_execs() == 0, "DecodeGraphs unit: spare_execs reclaimed on OOM");
+    check(g.execs() == 0, "DecodeGraphs unit: no partial/broken execs left in pool");
+    g.release(owner_b);
+
+    cudaFree(d_in);
+    cudaFree(d_out);
+}
+
+static void cpu_topk_ref(const float * logits_row, const int * slot_of, int e, int k,
+                         std::vector<int> & ids, std::vector<int> & slots,
+                         std::vector<float> & weights, float & shared_w) {
+    float mx = logits_row[0];
+    for (int i = 1; i < e; ++i) mx = std::max(mx, logits_row[i]);
+    std::vector<float> p(size_t(e), 0.f);
+    float sum = 0.f;
+    for (int i = 0; i < e; ++i) {
+        p[size_t(i)] = std::exp(logits_row[i] - mx);
+        sum += p[size_t(i)];
+    }
+    for (int i = 0; i < e; ++i) p[size_t(i)] /= sum;
+    ids.assign(size_t(k), 0);
+    slots.assign(size_t(k), 0);
+    weights.assign(size_t(k), 0.f);
+    float selected = 0.f;
+    for (int j = 0; j < k; ++j) {
+        int bi = 0;
+        float bv = -1.f;
+        for (int i = 0; i < e; ++i) {
+            if (p[size_t(i)] > bv) {
+                bv = p[size_t(i)];
+                bi = i;
+            }
+        }
+        ids[size_t(j)] = bi;
+        slots[size_t(j)] = slot_of[bi];
+        weights[size_t(j)] = bv;
+        selected += bv;
+        p[size_t(bi)] = -1.f;
+    }
+    const float denom = std::max(selected, 6.103515625e-5f);
+    for (int j = 0; j < k; ++j) weights[size_t(j)] /= denom;
+    shared_w = 1.f / (1.f + std::exp(-logits_row[e]));
+}
+
+static void test_moe_topk_slots_correctness() {
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-2.5f, 2.5f);
+
+    // 1. tqllm_cuda::moe_topk_slots(n=4, e=256, k=8): exercises topk_slots_256_k / topk_slots_256_body.
+    {
+        constexpr int N = 4, E = 256, K = 8;
+        std::vector<float> h_logits(size_t(N) * (E + 1));
+        for (float & v : h_logits) v = dist(rng);
+        std::vector<int> h_slot_of(E);
+        for (int i = 0; i < E; ++i) h_slot_of[size_t(i)] = (i * 17 + 5) % E;
+
+        Device<float> d_logits(h_logits.size()), d_weights(size_t(N) * K), d_shared(N);
+        Device<int> d_slot_of(h_slot_of.size()), d_ids(size_t(N) * K), d_slots(size_t(N) * K);
+        d_logits.put(h_logits);
+        d_slot_of.put(h_slot_of);
+        tqllm_cuda::moe_topk_slots(d_logits.p, d_slot_of.p, d_ids.p, d_slots.p, d_weights.p, d_shared.p,
+                                   E, K, N, 1.f, 0, true, nullptr);
+        cudaDeviceSynchronize();
+        check(cudaGetLastError() == cudaSuccess, "moe_topk_slots(n=4,e=256,k=8): no CUDA error");
+
+        const auto got_ids = d_ids.get(), got_slots = d_slots.get();
+        const auto got_w = d_weights.get(), got_sw = d_shared.get();
+        for (int t = 0; t < N; ++t) {
+            std::vector<int> r_ids, r_slots;
+            std::vector<float> r_w;
+            float r_sw = 0.f;
+            cpu_topk_ref(h_logits.data() + size_t(t) * (E + 1), h_slot_of.data(), E, K, r_ids, r_slots, r_w, r_sw);
+            bool ids_ok = true, slots_ok = true;
+            float max_w_err = std::fabs(got_sw[size_t(t)] - r_sw);
+            for (int j = 0; j < K; ++j) {
+                const size_t idx = size_t(t) * K + size_t(j);
+                if (got_ids[idx] != r_ids[size_t(j)]) ids_ok = false;
+                if (got_slots[idx] != r_slots[size_t(j)]) slots_ok = false;
+                max_w_err = std::max(max_w_err, std::fabs(got_w[idx] - r_w[size_t(j)]));
+            }
+            check(ids_ok && slots_ok && max_w_err < 1e-4f,
+                  "moe_topk_slots(n=4,e=256,k=8) token " + std::to_string(t) + " matches CPU ref");
+        }
+        Device<float> ref_w(size_t(N) * K), ref_sw(N);
+        Device<int> ref_ids(size_t(N) * K);
+        tqllm_cuda::moe_topk(d_logits.p, ref_ids.p, ref_w.p, ref_sw.p, E, K, N, 1.f, nullptr);
+        cudaDeviceSynchronize();
+        const auto r_ids_v = ref_ids.get();
+        const auto r_w_v = ref_w.get(), r_sw_v = ref_sw.get();
+        check(got_ids == r_ids_v &&
+              std::memcmp(got_w.data(), r_w_v.data(), got_w.size() * sizeof(float)) == 0 &&
+              std::memcmp(got_sw.data(), r_sw_v.data(), got_sw.size() * sizeof(float)) == 0,
+              "moe_topk_slots(n=4,e=256,k=8) matches moe_topk bit-for-bit");
+    }
+
+    // 2. tqllm_cuda::moe_route_topk_slots_f32: (e=4, k=2..4) and (e=256, k=2..8).
+    struct Case { int e; int k; int h; };
+    const Case cases[] = {{4, 2, 256}, {4, 4, 256}, {256, 2, 256}, {256, 8, 256}, {256, 8, 2048}};
+    for (const auto & cs : cases) {
+        std::vector<float> h_wg(size_t(cs.e) * cs.h), h_ws(cs.h), h_x(cs.h);
+        for (float & v : h_wg) v = dist(rng) * 0.1f;
+        for (float & v : h_ws) v = dist(rng) * 0.1f;
+        for (float & v : h_x) v = dist(rng) * 0.25f;
+        std::vector<int> h_slot_of(size_t(cs.e));
+        for (int i = 0; i < cs.e; ++i) h_slot_of[size_t(i)] = (i * 13 + 3) % cs.e;
+
+        std::vector<float> ref_logits(size_t(cs.e) + 1, 0.f);
+        for (int r = 0; r < cs.e; ++r) {
+            double s = 0.0;
+            for (int c = 0; c < cs.h; ++c) s += double(h_wg[size_t(r) * cs.h + c]) * double(h_x[size_t(c)]);
+            ref_logits[size_t(r)] = float(s);
+        }
+        {
+            double s = 0.0;
+            for (int c = 0; c < cs.h; ++c) s += double(h_ws[size_t(c)]) * double(h_x[size_t(c)]);
+            ref_logits[size_t(cs.e)] = float(s);
+        }
+        std::vector<int> r_ids, r_slots;
+        std::vector<float> r_w;
+        float r_sw = 0.f;
+        cpu_topk_ref(ref_logits.data(), h_slot_of.data(), cs.e, cs.k, r_ids, r_slots, r_w, r_sw);
+
+        Device<float> d_wg(h_wg.size()), d_ws(h_ws.size()), d_x(h_x.size()), d_logits(size_t(cs.e) + 1), d_w(size_t(cs.k)), d_sw(1);
+        Device<int> d_slot_of(h_slot_of.size()), d_ids(size_t(cs.k)), d_slots(size_t(cs.k));
+        d_wg.put(h_wg);
+        d_ws.put(h_ws);
+        d_x.put(h_x);
+        d_slot_of.put(h_slot_of);
+        for (int rep = 0; rep < 3; ++rep) {
+            tqllm_cuda::moe_route_topk_slots_f32(d_wg.p, d_ws.p, d_x.p, d_logits.p, d_slot_of.p,
+                                                 d_ids.p, d_slots.p, d_w.p, d_sw.p,
+                                                 cs.e, cs.h, cs.k, 1.f, 0, true, nullptr);
+        }
+        cudaDeviceSynchronize();
+        check(cudaGetLastError() == cudaSuccess,
+              "moe_route_topk_slots_f32(e=" + std::to_string(cs.e) + ",k=" + std::to_string(cs.k) + "): no CUDA error");
+
+        const auto got_ids = d_ids.get(), got_slots = d_slots.get();
+        const auto got_w = d_w.get(), got_sw = d_sw.get();
+        bool ids_ok = (got_ids == r_ids);
+        bool slots_ok = (got_slots == r_slots);
+        float max_w_err = std::fabs(got_sw[0] - r_sw);
+        for (int j = 0; j < cs.k; ++j) max_w_err = std::max(max_w_err, std::fabs(got_w[size_t(j)] - r_w[size_t(j)]));
+        check(ids_ok && slots_ok && max_w_err < 1e-4f,
+              "moe_route_topk_slots_f32(e=" + std::to_string(cs.e) + ",k=" + std::to_string(cs.k) + ") matches CPU ref");
+        Device<float> ref_logits_d(size_t(cs.e) + 1), ref_w_d(size_t(cs.k)), ref_sw_d(1);
+        Device<int> ref_ids_d(size_t(cs.k));
+        tqllm_cuda::fn_gemv_f32_tokens_ld(d_wg.p, d_x.p, ref_logits_d.p, cs.e, cs.h, 1, cs.e + 1, nullptr, d_ws.p);
+        tqllm_cuda::moe_topk(ref_logits_d.p, ref_ids_d.p, ref_w_d.p, ref_sw_d.p, cs.e, cs.k, 1, 1.f, nullptr);
+        cudaDeviceSynchronize();
+        const auto got_l = d_logits.get(), ref_l = ref_logits_d.get();
+        const auto r_ids_d = ref_ids_d.get();
+        const auto r_w_d = ref_w_d.get(), r_sw_d = ref_sw_d.get();
+        check(std::memcmp(got_l.data(), ref_l.data(), got_l.size() * sizeof(float)) == 0 &&
+              got_ids == r_ids_d &&
+              std::memcmp(got_w.data(), r_w_d.data(), got_w.size() * sizeof(float)) == 0 &&
+              std::memcmp(got_sw.data(), r_sw_d.data(), sizeof(float)) == 0,
+              "moe_route_topk_slots_f32(e=" + std::to_string(cs.e) + ",k=" + std::to_string(cs.k) + ",h=" + std::to_string(cs.h) + ") matches fn_gemv_f32+moe_topk bit-for-bit");
+    }
+}
+
+struct RunOutputs {
+    std::vector<std::vector<float>> step_logits;
+    std::vector<int> mtp_tokens;
+    std::vector<float> mtp_confs;
+    bool full_fail = false;
+    bool mtp_fail = false;
+    bool decode_disabled = false;
+    size_t full_execs = 0;
+    size_t mtp_execs = 0;
+};
+
+static RunOutputs run_decode_model_sequence(const std::string & gguf_path, bool inject_oom) {
+    char prog[] = "test-qwen4exp-graph-oom";
+    char unused[] = "-";
+    std::string path_copy = gguf_path;
+    char * argv[] = {prog, unused, path_copy.data()};
+
+    ScratchArena arena;
+    arena.size = size_t(64) << 20;
+    if (cudaMalloc(&arena.base, arena.size) != cudaSuccess) throw std::runtime_error("arena cudaMalloc failed");
+    struct ArenaGuard {
+        ScratchArena & a;
+        ~ArenaGuard() {
+            g_arena = nullptr;
+            if (a.base) cudaFree(a.base);
+        }
+    } arena_guard{arena};
+    g_arena = &arena;
+
+    Checkpoint cp(3, argv);
+    cp.resident = true;
+    cp.run.draft_tau = 0.5f;
+    cp.rt.kv_capacity = 4096;
+    cp.rt.kv_capacity_full = 4096;
+    cp.prepare_gpu_embd();
+
+    const auto & c = cp.config;
+    Fixtures fx;
+    MixedExpertCache trunk_cache(c.layers, c.experts, c.hidden, c.expert_ff, c.experts, size_t(64) << 20,
+                                 [&](int l, int e) { return cp.expert_payload(l, e); }, nullptr);
+    MixedExpertCache mtp_cache(c.layers + 1, c.experts, c.hidden, c.expert_ff, c.experts, size_t(64) << 20,
+                               [&](int l, int e) { return cp.expert_payload(l, e); }, nullptr);
+    {
+        std::vector<int> all_exp(size_t(c.experts));
+        for (int e = 0; e < c.experts; ++e) all_exp[size_t(e)] = e;
+        for (int l = 0; l < c.layers; ++l) {
+            (void) trunk_cache.prepare(l, all_exp);
+            trunk_cache.wait_misses();
+        }
+        (void) mtp_cache.prepare(c.layers, all_exp);
+        mtp_cache.wait_misses();
+    }
+
+    auto & hooks = tqllm::flashnext::graph_test_hooks();
+    hooks = tqllm::flashnext::GraphTestHooks{};
+    hooks.force_layer_graphs = true;
+    if (inject_oom) {
+        hooks.fail_full_step_oom = 1;
+        hooks.fail_decode_graph_oom = 1;
+        hooks.fail_mtp_graph_oom = 1;
+    }
+
+    DecodeModel m(cp, fx, trunk_cache, 512);
+    m.mtp_experts = &mtp_cache;
+
+    RunOutputs out;
+    // Prefill 4 tokens so position > 0.
+    (void) m.step({1, 2, 3, 4});
+    cudaDeviceSynchronize();
+    m.set_spec(true);
+
+    // 4 single-token decode steps (triggers full_graphs + g_decode_graphs).
+    for (int i = 0; i < 4; ++i) {
+        auto d = m.step({5 + i});
+        cudaDeviceSynchronize();
+        check(cudaGetLastError() == cudaSuccess, "DecodeModel step(n=1): cudaGetLastError == cudaSuccess");
+        out.step_logits.push_back(d->get());
+    }
+
+    // 4 verify-width steps (n=4) (triggers n=4 full_graphs + g_decode_graphs).
+    for (int i = 0; i < 4; ++i) {
+        auto d = m.step({10 + i, 11 + i, 12 + i, 13 + i});
+        cudaDeviceSynchronize();
+        check(cudaGetLastError() == cudaSuccess, "DecodeModel step(n=4): cudaGetLastError == cudaSuccess");
+        out.step_logits.push_back(d->get());
+    }
+
+    // MTP catch-up / draft steps (n=4 then n=1 x3).
+    {
+        const int tok = m.mtp_batch({1, 2, 3, 4}, m.res_keep->p);
+        cudaDeviceSynchronize();
+        check(cudaGetLastError() == cudaSuccess, "DecodeModel mtp_batch(n=4): cudaGetLastError == cudaSuccess");
+        out.mtp_tokens.push_back(tok);
+        out.mtp_confs.push_back(m.draft_conf);
+    }
+    for (int i = 0; i < 3; ++i) {
+        const int tok = m.mtp_batch({20 + i}, m.mtp_h->p);
+        cudaDeviceSynchronize();
+        check(cudaGetLastError() == cudaSuccess, "DecodeModel mtp_batch(n=1): cudaGetLastError == cudaSuccess");
+        out.mtp_tokens.push_back(tok);
+        out.mtp_confs.push_back(m.draft_conf);
+    }
+
+    out.full_fail = m.full_graphs.fail;
+    out.mtp_fail = m.mtp_graphs.fail;
+    out.decode_disabled = is_decode_graphs_disabled(m.graph_owner);
+    out.full_execs = m.full_graphs.execs.size();
+    out.mtp_execs = m.mtp_graphs.execs.size();
+
+    hooks = tqllm::flashnext::GraphTestHooks{};
+    return out;
+}
+
+static void test_graph_buckets_and_lru(const std::string & gguf_path) {
+    char prog[] = "test-qwen4exp-graph-oom";
+    char unused[] = "-";
+    std::string path_copy = gguf_path;
+    char * argv[] = {prog, unused, path_copy.data()};
+
+    ScratchArena arena;
+    arena.size = size_t(64) << 20;
+    if (cudaMalloc(&arena.base, arena.size) != cudaSuccess) throw std::runtime_error("arena cudaMalloc failed");
+    struct ArenaGuard {
+        ScratchArena & a;
+        ~ArenaGuard() {
+            g_arena = nullptr;
+            if (a.base) cudaFree(a.base);
+        }
+    } arena_guard{arena};
+    g_arena = &arena;
+
+    Checkpoint cp(3, argv);
+    cp.resident = true;
+    cp.run.draft_tau = 0.5f;
+    constexpr int kCap = 36864;
+    cp.rt.kv_capacity = kCap;
+    cp.rt.kv_capacity_full = kCap;
+    cp.prepare_gpu_embd();
+
+    const auto & c = cp.config;
+    Fixtures fx;
+    MixedExpertCache trunk_cache(c.layers, c.experts, c.hidden, c.expert_ff, c.experts, size_t(64) << 20,
+                                 [&](int l, int e) { return cp.expert_payload(l, e); }, nullptr);
+    MixedExpertCache mtp_cache(c.layers + 1, c.experts, c.hidden, c.expert_ff, c.experts, size_t(64) << 20,
+                               [&](int l, int e) { return cp.expert_payload(l, e); }, nullptr);
+    {
+        std::vector<int> all_exp(size_t(c.experts));
+        for (int e = 0; e < c.experts; ++e) all_exp[size_t(e)] = e;
+        for (int l = 0; l < c.layers; ++l) {
+            (void) trunk_cache.prepare(l, all_exp);
+            trunk_cache.wait_misses();
+        }
+        (void) mtp_cache.prepare(c.layers, all_exp);
+        mtp_cache.wait_misses();
+    }
+
+    auto run_ladder = [&](bool eager_only, size_t max_execs_cap, int max_ti, size_t & full_execs_out, size_t & mtp_execs_out,
+                          std::vector<std::vector<float>> & logits_out, std::vector<int> & mtp_toks_out) {
+        auto & hooks = tqllm::flashnext::graph_test_hooks();
+        hooks = tqllm::flashnext::GraphTestHooks{};
+        hooks.force_layer_graphs = !eager_only;
+        hooks.max_graph_execs = max_execs_cap;
+
+        DecodeModel m(cp, fx, trunk_cache, kCap);
+        m.mtp_experts = &mtp_cache;
+        if (eager_only) {
+            m.full_graphs.fail = true;
+            m.mtp_graphs.fail = true;
+        }
+
+        const int targets[] = {128, 1500, 5000, 34000};
+        for (int ti = 0; ti < max_ti; ++ti) {
+            const int target = targets[ti];
+            m.set_spec(false);
+            while (m.position < target) {
+                const int chunk = std::min(250, target - m.position);
+                std::vector<int> ptoks(static_cast<size_t>(chunk), 0);
+                for (int i = 0; i < chunk; ++i) ptoks[size_t(i)] = (m.position + i) % 64;
+                (void) m.step(ptoks);
+            }
+            cudaDeviceSynchronize();
+            m.set_spec(true);
+            for (int i = 0; i < 4; ++i) {
+                auto d = m.step({(target + i) % 64});
+                cudaDeviceSynchronize();
+                check(cudaGetLastError() == cudaSuccess, "ladder step(n=1): cudaGetLastError == cudaSuccess");
+                logits_out.push_back(d->get());
+            }
+            for (int i = 0; i < 3; ++i) {
+                auto d = m.step({1, 2, 3, 4});
+                cudaDeviceSynchronize();
+                check(cudaGetLastError() == cudaSuccess, "ladder step(n=4): cudaGetLastError == cudaSuccess");
+                logits_out.push_back(d->get());
+            }
+            for (int n_mtp : {1, 2, 3}) {
+                std::vector<int> mtoks(static_cast<size_t>(n_mtp), 0);
+                for (int i = 0; i < 3; ++i) {
+                    for (int j = 0; j < n_mtp; ++j) mtoks[static_cast<size_t>(j)] = (target + i + j) % 64;
+                    const int tok = m.mtp_batch(mtoks, m.res_keep->p);
+                    cudaDeviceSynchronize();
+                    check(cudaGetLastError() == cudaSuccess,
+                          "ladder mtp_batch(n=" + std::to_string(n_mtp) + "): cudaGetLastError == cudaSuccess");
+                    mtp_toks_out.push_back(tok);
+                }
+            }
+        }
+        full_execs_out = m.full_graphs.execs.size();
+        mtp_execs_out = m.mtp_graphs.execs.size();
+        hooks = tqllm::flashnext::GraphTestHooks{};
+    };
+
+    size_t g_full = 0, g_mtp = 0, e_full = 0, e_mtp = 0, lru_full = 0, lru_mtp = 0;
+    std::vector<std::vector<float>> g_logits, e_logits, lru_logits;
+    std::vector<int> g_mtp_toks, e_mtp_toks, lru_mtp_toks;
+    run_ladder(false, 0, 4, g_full, g_mtp, g_logits, g_mtp_toks);
+    run_ladder(true, 0, 4, e_full, e_mtp, e_logits, e_mtp_toks);
+    run_ladder(false, 2, 3, lru_full, lru_mtp, lru_logits, lru_mtp_toks);
+
+    check(g_full > 0 && g_full <= 16,
+          "ladder full_graphs.execs bounded <= 16 (got " + std::to_string(g_full) + ")");
+    check(g_mtp >= 3 && g_mtp <= 4,
+          "ladder mtp_graphs.execs bounded in [3, 4] (got " + std::to_string(g_mtp) + ")");
+    check(lru_full == 2 && lru_mtp == 2,
+          "LRU eviction cap=2 bounds full_graphs (" + std::to_string(lru_full) +
+          ") and mtp_graphs (" + std::to_string(lru_mtp) + ")");
+    check(g_logits.size() == e_logits.size() && lru_logits.size() <= e_logits.size(), "ladder logits count match");
+    for (size_t i = 0; i < g_logits.size(); ++i) {
+        const bool same = g_logits[i].size() == e_logits[i].size() &&
+            std::memcmp(g_logits[i].data(), e_logits[i].data(), g_logits[i].size() * sizeof(float)) == 0;
+        check(same, "ladder step " + std::to_string(i) + " logits bit-identical graph vs eager");
+    }
+    for (size_t i = 0; i < lru_logits.size(); ++i) {
+        const bool lru_same = lru_logits[i].size() == e_logits[i].size() &&
+            std::memcmp(lru_logits[i].data(), e_logits[i].data(), lru_logits[i].size() * sizeof(float)) == 0;
+        check(lru_same, "LRU cap=2 step " + std::to_string(i) + " logits bit-identical vs eager");
+    }
+    check(g_mtp_toks == e_mtp_toks, "ladder MTP tokens 100% identical graph vs eager");
+    check(lru_mtp_toks.size() <= e_mtp_toks.size() &&
+          std::equal(lru_mtp_toks.begin(), lru_mtp_toks.end(), e_mtp_toks.begin()),
+          "LRU cap=2 MTP tokens 100% identical vs eager");
+}
+
+}  // namespace
+
+int main() {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
+    if (!tqllm::has_mma_m16n8()) return 77;
+
+    test_decode_graphs_unit_oom();
+    test_moe_topk_slots_correctness();
+
+    std::printf("unit_oom done (failures=%d)\n", g_failures);
+    std::fflush(stdout);
+    const std::string gguf_path =
+        (std::filesystem::temp_directory_path() / ("tqllm-graph-oom-" + std::to_string(getpid()) + ".gguf")).string();
+    struct FileCleanup {
+        std::string p;
+        ~FileCleanup() { std::filesystem::remove(p); }
+    } cleanup{gguf_path};
+    write_tiny_qwen4exp_gguf(gguf_path);
+
+    const RunOutputs baseline = run_decode_model_sequence(gguf_path, false);
+    const RunOutputs oom_run = run_decode_model_sequence(gguf_path, true);
+
+    check(!baseline.full_fail && !baseline.mtp_fail && !baseline.decode_disabled,
+          "Baseline run kept graph capture enabled");
+    check(oom_run.full_fail && oom_run.mtp_fail && oom_run.decode_disabled,
+          "OOM run marked full_graphs, mtp_graphs, and decode_graphs disabled");
+    check(oom_run.full_execs == 0 && oom_run.mtp_execs == 0,
+          "OOM run released/leaked no partial graph execs");
+
+    check(baseline.step_logits.size() == oom_run.step_logits.size(), "step_logits count matches");
+    for (size_t i = 0; i < baseline.step_logits.size(); ++i) {
+        const auto & a = baseline.step_logits[i];
+        const auto & b = oom_run.step_logits[i];
+        const bool same = a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+        check(same, "step " + std::to_string(i) + " logits bit-identical between graph and OOM-fallback");
+    }
+
+    check(baseline.mtp_tokens == oom_run.mtp_tokens, "MTP draft tokens 100% identical");
+    if (baseline.mtp_tokens != oom_run.mtp_tokens) {
+        for (size_t i = 0; i < baseline.mtp_tokens.size(); ++i) {
+            std::printf("  mtp[%zu]: base=%d (conf=%.6f) oom=%d (conf=%.6f)\n",
+                        i, baseline.mtp_tokens[i], baseline.mtp_confs[i],
+                        oom_run.mtp_tokens[i], oom_run.mtp_confs[i]);
+        }
+    }
+    check(baseline.mtp_confs.size() == oom_run.mtp_confs.size() &&
+          std::memcmp(baseline.mtp_confs.data(), oom_run.mtp_confs.data(), baseline.mtp_confs.size() * sizeof(float)) == 0,
+          "MTP draft confidences bit-identical");
+
+    const std::string qsa_gguf =
+        (std::filesystem::temp_directory_path() / ("tqllm-graph-qsa-" + std::to_string(getpid()) + ".gguf")).string();
+    FileCleanup qsa_cleanup{qsa_gguf};
+    write_tiny_qwen4exp_gguf(qsa_gguf, true);
+    test_graph_buckets_and_lru(qsa_gguf);
+
+    std::printf("qwen4exp-graph-oom: %s (%d failures)\n", g_failures ? "FAIL" : "PASS", g_failures);
+    return g_failures ? 1 : 0;
+}

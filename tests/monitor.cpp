@@ -227,7 +227,11 @@ int main(int argc, char ** argv) {
                 while((n=::recv(pair[1],bytes,sizeof(bytes),0))>0)data.append(bytes,size_t(n));
                 ::close(pair[1]); return data;
             };
-            check(route("/monitor","").find("200 OK")!=std::string::npos,"same-port page");
+            check(route("/","").find("200 OK")!=std::string::npos && route("/","").find("id=\"threadList\"")!=std::string::npos && route("/","").find("id=\"chatPrompt\"")!=std::string::npos,"same-port chat root");
+            check(route("/chat","").find("id=\"threadList\"")!=std::string::npos,"same-port /chat");
+            check(route("/chat/","").find("id=\"chatPrompt\"")!=std::string::npos,"same-port /chat/");
+            check(route("/arena","").find("id=\"threadList\"")!=std::string::npos,"same-port /arena");
+            check(route("/monitor","").find("200 OK")!=std::string::npos && route("/monitor","").find("id=\"chartLine\"")!=std::string::npos,"same-port page");
             check(route("/monitor/","").find("200 OK")!=std::string::npos,"trailing slash");
             check(route("/api/monitor/v1/snapshot","").find("401")!=std::string::npos,"same-port authentication");
             check(route("/api/monitor/v1/snapshot","Bearer test-key").find("200 OK")!=std::string::npos,"same-port metrics");
@@ -235,7 +239,19 @@ int main(int argc, char ** argv) {
         chat_proxy_gate();
         tqserve::MonitorServer server(m, "127.0.0.1", 0, "test-key");
         const auto html = get(server.port(), "/");
-        check(html.find("200 OK") != std::string::npos && html.find("id=\"chatInput\"") != std::string::npos && html.find("id=\"chartLine\"") != std::string::npos, "embedded page");
+        check(html.find("200 OK") != std::string::npos && html.find("id=\"chatInput\"") != std::string::npos && html.find("id=\"chartLine\"") != std::string::npos &&
+              html.find("script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:") != std::string::npos &&
+              html.find("https:") == std::string::npos && html.find("frame-src") == std::string::npos, "embedded page");
+        for (const char * p : {"/chat", "/chat/", "/arena", "/arena/"}) {
+            const auto chat_html = get(server.port(), p);
+            check(chat_html.find("200 OK") != std::string::npos && chat_html.find("id=\"threadList\"") != std::string::npos &&
+                  chat_html.find("id=\"chatPrompt\"") != std::string::npos && chat_html.find("Content-Security-Policy:") != std::string::npos &&
+                  chat_html.find("script-src 'unsafe-inline' 'unsafe-eval' https:") != std::string::npos &&
+                  chat_html.find("worker-src blob: data:") != std::string::npos &&
+                  chat_html.find("http://127.0.0.1:*") != std::string::npos &&
+                  chat_html.find("frame-src 'self' blob: data: https:") != std::string::npos &&
+                  chat_html.find("child-src 'self' blob: data:") != std::string::npos, "standalone chat page");
+        }
         check(get(server.port(), "/api/monitor/v1/snapshot").find("401 Unauthorized") != std::string::npos, "auth enforced");
         const auto before = std::chrono::steady_clock::now();
         auto long_prefill = m.begin(); long_prefill->prefill(32768);

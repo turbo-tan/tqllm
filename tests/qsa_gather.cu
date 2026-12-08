@@ -329,6 +329,41 @@ static void runs_inside_graph_capture() {
     cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(st);
 }
 
+static void runs_inside_graph_capture_dpos() {
+    const Rows r(4200, 512);
+    Device<__nv_bfloat16> k(r.keys.size()), v(r.values.size()); k.put(r.keys); v.put(r.values);
+    Device<int> d_pos(1);
+    tqllm_cuda::QsaGather g(4200 + 8, r.row_bytes(), 1024, 6 * 2048);
+    g.reset_cache(k.p, nullptr);
+    const Selection s1 = mixed(1, 256, 1500);
+    Device<int32_t> dp(6 * 2048); Device<uint8_t> dm(6 * 2048);
+    cudaMemcpy(dp.p, s1.positions.data(), s1.positions.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(dm.p, s1.valid.data(), s1.valid.size() * sizeof(uint8_t), cudaMemcpyHostToDevice);
+    const int p1 = s1.first - 1;
+    d_pos.put({p1});
+    cudaStream_t st; ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
+    ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    g.run(dp.p, dm.p, s1.tokens, s1.width, 4096, k.p, v.p, st, 1024, 1500, d_pos.p, 1);
+    ck(cudaStreamEndCapture(st, &graph));
+    ck(cudaGraphInstantiate(&exec, graph, 0));
+    ck(cudaGraphLaunch(exec, st)); ck(cudaStreamSynchronize(st));
+    verify_gather(g, s1, r);
+
+    // Replay the SAME captured graph at a larger runtime *d_pos without re-capturing,
+    // including a future position >= *d_pos + 1 (< 4096 bucket) to verify live causal masking.
+    Selection s2 = mixed(1, 256, 3900);
+    s2.positions[1] = 3950;
+    s2.valid[1] = 1;
+    cudaMemcpy(dp.p, s2.positions.data(), s2.positions.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(dm.p, s2.valid.data(), s2.valid.size() * sizeof(uint8_t), cudaMemcpyHostToDevice);
+    const int p2 = s2.first - 1;
+    d_pos.put({p2});
+    ck(cudaGraphLaunch(exec, st)); ck(cudaStreamSynchronize(st));
+    verify_gather(g, s2, r);
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(st);
+}
+
 static void rejects_bad_shapes() {
     auto throws = [](const std::function<void()> & f) { try { f(); } catch (const std::invalid_argument &) { return true; } return false; };
     require(throws([] { tqllm_cuda::QsaGather g(0, 512); }), "zero cells");
@@ -417,6 +452,7 @@ int main(int argc, char ** argv) {
         {"device_cells_not_cached", device_cells_not_cached},
         {"rewrite_invalidates_cache", rewrite_invalidates_cache},
         {"runs_inside_graph_capture", runs_inside_graph_capture},
+        {"runs_inside_graph_capture_dpos", runs_inside_graph_capture_dpos},
         {"failed_growth_keeps_working", failed_growth_keeps_working},
     };
     int failed = 0;

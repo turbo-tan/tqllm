@@ -60,6 +60,11 @@ struct EngineOptions {
     std::string hot_map;       // --hot-map FILE: MiniMax routing counts; the busiest experts are preloaded, the rest stay on disk
     std::string ablate;        // --ablate FILE: Flash-Next directional ablation from a TQAB file (docs/reference/options.md); empty: off
     bool native_mtp = false;   // --mtp: draft with the model's own MTP (nextn) head, no -md (text-only, greedy, --np 1; depth 4 by default)
+    std::string loop_adapter;  // --loop-adapter FILE: recurrent core loop adapter (.safetensors + .json sidecar)
+    int loop_passes = 0;       // --loop-passes N: recurrent core passes (0: adapter JSON default, >= 1: explicit override)
+    float loop_cd_omega = -1.f; // --loop-cd-omega F: think-gated LoopCD-Hidden weight (< 0: adapter JSON default, 0: off)
+    bool self_spec = false;    // --self-spec: self-speculation (1-loop draft + copy router -> batched T-loop verify)
+    std::string self_draft_adapter; // --self-draft-adapter FILE: optional 1-loop LoRA draft adapter (Inkling-2-Mini)
     // runtime LoRA adapters (llama.cpp names): --lora FILE / --lora-scaled FILE S (repeatable; ids 0, 1, ... in order),
     // --lora-scale S (the scale of --lora adapters, 1), --lora-init-without-apply (every adapter starts at scale 0). A
     // request's "lora": [{"id": 0, "scale": 1.0}] sets the scales for that request (unlisted adapters 0).

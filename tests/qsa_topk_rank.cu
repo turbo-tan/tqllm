@@ -21,7 +21,7 @@ int main() {
         // coarse 2: a few distinct scores only (thousands of ties in the threshold bin, broken by the index)
         for (auto & v : sc) { float f = u(rng); if (coarse == 1) f = float(int(f * 8)) / 8; if (coarse == 2) f = float(int(f)); if (rng() % 10 == 0) f = 0.f; std::memcpy(&v, &f, 4); }
         uint32_t * ds; uint64_t * dout, * part; constexpr int kCap = 1024;
-        cudaMalloc(&ds, sc.size() * 4); cudaMalloc(&dout, size_t(tokens) * kCap * 8); cudaMalloc(&part, size_t(tokens) * 8 * kCap * 8);
+        cudaMalloc(&ds, sc.size() * 4); cudaMalloc(&dout, size_t(tokens) * kCap * 8); cudaMalloc(&part, size_t(tokens) * tqllm_cuda::kQsaTopkSplits * kCap * 8);
         cudaMemcpy(ds, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice); cudaMemset(dout, 0, size_t(tokens) * kCap * 8);
         tqllm_cuda::qsa_topk_bits(ds, dout, blocks, tokens, first, ratio, cap, nullptr, part, path);
         if (cudaDeviceSynchronize() != cudaSuccess) { std::puts("CUDA error"); return 1; }
@@ -42,14 +42,14 @@ int main() {
         std::uniform_real_distribution<float> u(0.f, 4.f);
         for (auto & v : sc) { const float f = u(rng); std::memcpy(&v, &f, 4); }
         uint32_t * ds; uint64_t * dout, * part; cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
-        cudaMalloc(&ds, sc.size() * 4); cudaMalloc(&dout, size_t(tokens) * kCap * 8); cudaMalloc(&part, size_t(tokens) * 8 * kCap * 8);
+        cudaMalloc(&ds, sc.size() * 4); cudaMalloc(&dout, size_t(tokens) * kCap * 8); cudaMalloc(&part, size_t(tokens) * tqllm_cuda::kQsaTopkSplits * kCap * 8);
         cudaMemcpy(ds, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice);
-        for (int path : {0, 1}) {
-            for (int i = 0; i < 5; ++i) tqllm_cuda::qsa_topk_bits(ds, dout, blocks, tokens, first, ratio, 512, nullptr, part, path);
+        for (int cap_b : {512, 513}) for (int path : {0, 1}) {
+            for (int i = 0; i < 5; ++i) tqllm_cuda::qsa_topk_bits(ds, dout, blocks, tokens, first, ratio, cap_b, nullptr, part, path);
             cudaEventRecord(e0);
-            for (int i = 0; i < 100; ++i) tqllm_cuda::qsa_topk_bits(ds, dout, blocks, tokens, first, ratio, 512, nullptr, part, path);
+            for (int i = 0; i < 100; ++i) tqllm_cuda::qsa_topk_bits(ds, dout, blocks, tokens, first, ratio, cap_b, nullptr, part, path);
             cudaEventRecord(e1); cudaEventSynchronize(e1); float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
-            std::printf("BENCH qsa_topk path %d: %.1f us per call (3 rows, 105K positions, cap 512)\n", path, ms * 10.f);
+            std::printf("BENCH qsa_topk cap %d path %d: %.1f us per call (3 rows, 105K positions)\n", cap_b, path, ms * 10.f);
         }
         cudaFree(ds); cudaFree(dout); cudaFree(part);
     }

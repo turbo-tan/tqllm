@@ -45,6 +45,27 @@ inline std::vector<int> shrink_caps(std::vector<int> caps, const std::vector<int
     return caps;
 }
 
+// Single-sequence water-fill shrink: take slots from the fewest banks (partial banks first, then one bank at a time
+// down to its floor) so the remaining layers stay full_bank without a full-model rebuild.
+inline std::vector<int> shrink_waterfill_caps(std::vector<int> caps, const std::vector<int> & floor, const std::vector<size_t> & slot_bytes, size_t need) {
+    size_t freed = 0;
+    while (freed < need) {
+        int pick = -1;
+        for (size_t l = 0; l < caps.size(); ++l) {
+            if (caps[l] <= floor[l] || !slot_bytes[l]) continue;
+            if (pick < 0 || caps[l] < caps[size_t(pick)]) pick = int(l);
+        }
+        if (pick < 0) break;
+        const size_t rem = need - freed;
+        const size_t can_drop = size_t(caps[size_t(pick)] - floor[size_t(pick)]);
+        const size_t want_drop = (rem + slot_bytes[size_t(pick)] - 1) / slot_bytes[size_t(pick)];
+        const size_t drop = std::min(can_drop, want_drop);
+        caps[size_t(pick)] -= int(drop);
+        freed += drop * slot_bytes[size_t(pick)];
+    }
+    return caps;
+}
+
 // Per-layer caps written for one model (TQFN_LAYER_SLOTS, or a "<experts>.slots" file next to the packed experts: one line
 // of comma-separated counts, fitted on a routing trace of other prompts). Counts fitted for another slot count are scaled
 // to keep the same total. Empty result: no override.

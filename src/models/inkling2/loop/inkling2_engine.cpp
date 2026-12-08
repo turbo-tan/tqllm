@@ -2,7 +2,10 @@
 // with the MTP drafter (--mtp: mtp.safetensors in the folder) (spec == plain, src/models/inkling2/loop/inkling2_model.hpp),
 // sampled decode (temperature / top-k / top-p on the host from the full logits) without the drafter.
 #include "inkling2_model.hpp"
+#include "inkling2_turn_reuse.hpp"
 #include "spec_depth_policy.hpp"
+#include "suffix_copy.hpp"
+#include "prefill_observer.hpp"
 #include "debug.hpp"
 
 #include "../../../engine/engine.hpp"
@@ -29,10 +32,17 @@ public:
     // drafter: -md FOLDER (a DFlash2 drafter folder), else --mtp (the DSpark head in the checkpoint's mtp.safetensors)
     // slots > 1 (--np): batched plain decoding over the slots (Inkling2Model::step_batch); a greedy request running alone
     // keeps the model's single-sequence state (the workspace it was prefilled in) and decodes there with the drafter
-    Inkling2Engine(const std::string & dir, uint32_t context, bool mtp, bool exact, const std::string & draft_model, int expert_kernels, int slots)
+    Inkling2Engine(const std::string & dir, uint32_t context, bool mtp, bool exact, const std::string & draft_model,
+                   int expert_kernels, int slots, bool turn_fast, bool self_spec = false, const std::string & self_draft_adapter = {})
         : m_(dir, int(context), prompt_chunk(), false, SIZE_MAX, exact,
-             Inkling2Model::drafter_bytes(!draft_model.empty() ? draft_model : mtp ? dir : std::string()), expert_kernels, slots),
-          context_(context), np_(std::max(1, slots)), gen_(size_t(std::max(1, slots))) {
+             !draft_model.empty() ? Inkling2Model::drafter_bytes(draft_model)
+                 : mtp ? Inkling2Model::drafter_bytes(dir)
+                 : (self_spec || !self_draft_adapter.empty()) ? Inkling2Model::self_spec_bytes(self_draft_adapter) : 0,
+             expert_kernels, slots),
+          context_(context), np_(std::max(1, slots)), gen_(size_t(std::max(1, slots))), turn_fast_(turn_fast) {
+        const bool want_self = self_spec || !self_draft_adapter.empty();
+        if (want_self && (mtp || !draft_model.empty()))
+            throw std::runtime_error("inkling2: --self-spec cannot be combined with --mtp or -md");
         if (!draft_model.empty()) {
             m_.enable_mtp(draft_model);
             mtp_ = true;
@@ -40,6 +50,9 @@ public:
             if (!std::filesystem::exists(std::filesystem::path(dir) / "mtp.safetensors")) throw std::runtime_error("inkling2: --mtp needs mtp.safetensors in " + dir);
             m_.enable_mtp(dir);
             mtp_ = true;
+        } else if (want_self) {
+            m_.enable_self_spec(self_draft_adapter);
+            self_spec_ = true;
         }
         m_.grow_residency(kRuntimeMargin);
         m_.grow_pool(kPoolMargin);
@@ -51,10 +64,10 @@ public:
     static constexpr size_t kPoolMargin = size_t(640) << 20;
     uint32_t step(uint32_t token, uint32_t pos, bool sample, float * capture) override {
         if (capture) throw std::runtime_error("inkling2: hidden-state capture is not supported");
-        if (pos == 0) { m_.reset(); ctx_.clear(); keep_.clear(); }
+        if (pos == 0) { m_.reset(); reuse_.clear(); }
         if (int(pos) != m_.length()) throw std::runtime_error("inkling2: step position does not follow the sequence");
         const int t = int(token);
-        ctx_.push_back(token);
+        reuse_.ctx.push_back(token);
         return uint32_t(m_.forward_greedy(t));
     }
     void verify(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next) override {
@@ -66,7 +79,7 @@ public:
     }
     void commit(int k) override {
         m_.commit(k);
-        ctx_.insert(ctx_.end(), pend_.begin(), pend_.begin() + std::min<size_t>(size_t(k), pend_.size()));
+        reuse_.ctx.insert(reuse_.ctx.end(), pend_.begin(), pend_.begin() + std::min<size_t>(size_t(k), pend_.size()));
         pend_.clear();
     }
     // ---- --np N: per-slot generation state, prompts prefilled in the model's workspace, decode steps batched ----
@@ -87,48 +100,25 @@ public:
         cur_ = s;
     }
     void spec_abort(int s) override {
-        if (np_ > 1 && s >= 0 && s < np_) { if (owner_ == s) owner_ = -1; gen_[size_t(s)] = Gen{}; m_.release_seq(s); }
-    }
-    void begin_slot(const std::vector<uint32_t> & prompt, uint32_t count) {
-        if (prompt.empty()) throw std::runtime_error("inkling2: empty prompt");
-        if (prompt.size() + 8 >= context_) throw std::runtime_error("inkling2: prompt fills the context");
-        Gen & g = gen_[size_t(cur_)];
-        if (owner_ == cur_) owner_ = -1;
-        evict();  // the workspace is about to hold this prompt
-        g.out.clear(); g.steps = g.drafted = g.accepted = 0; g.count = count; g.done = true; g.cut = false; g.paused = false;
-        m_.release_seq(cur_);
-        // K / V pages for the prompt and the first kGrowAhead answer tokens; steps add pages as the answer grows
-        if (!m_.reserve_seq(cur_, int(prompt.size()) + int(std::min<uint32_t>(count, kGrowAhead)) + 2))
-            throw std::runtime_error("inkling2: out of memory: no K/V pages for " + std::to_string(prompt.size() + count) + " positions beside the running requests");
-        const auto t0 = std::chrono::steady_clock::now();
-        m_.reset();  // the workspace, in the aligned chunks of a single-slot prefill from 0
-        const size_t chunk = size_t(m_.chunk());
-        std::vector<int> p(prompt.begin(), prompt.end());
-        int first = -1, last_n = 0;
-        bool cands = false;
-        for (size_t i = 0; i < p.size(); i += chunk) {
-            const int n = int(std::min<size_t>(chunk, p.size() - i));
-            last_n = n;
-            if (i + chunk >= p.size() && g.temp <= 0.f) first = m_.forward_prompt_greedy(p.data() + i, n);  // greedy: no logits row
-            else if (i + chunk >= p.size() && m_.fast_sampling()) { m_.forward_prompt_sample(p.data() + i, n, g.temp, g.top_k > 0 ? g.top_k : 1024); cands = true; }
-            else m_.forward(p.data() + i, n, 1, lg_);
+        if (pf_.active && pf_.slot == s) {
+            pf_ = PrefillState{};
+            m_.reset();
+            reuse_.clear();
         }
-        const auto tf = std::chrono::steady_clock::now();
-        bool alone = mtp_ && g.temp <= 0.f;
-        for (int o = 0; o < np_ && alone; ++o) alone = o == cur_ || gen_[size_t(o)].done;
-        if (!alone) m_.save_seq(cur_);
-        g.t1 = std::chrono::steady_clock::now();
-        if (tqllm::debug_on("npstat"))
-            std::fprintf(stderr, "inkling2: slot %d prompt %zu: prefill %.1f ms, save %.1f ms\n", cur_, prompt.size(),
-                         std::chrono::duration<double, std::milli>(tf - t0).count(), std::chrono::duration<double, std::milli>(g.t1 - tf).count());
-        g.prefill_us = uint64_t(std::chrono::duration<double, std::micro>(g.t1 - t0).count());
-        if (first >= 0) g.tok = uint32_t(first);
-        else if (cands) g.tok = pick_sampled(0, last_n - 1, g);
-        else g.tok = pick_full(lg_.data(), g);
-        g.done = count == 0;
-        if (!g.done) emit_slot(g, g.tok);
-        if (alone && !g.done) take_owner();
-        else if (alone) m_.save_seq(cur_);
+        if (np_ > 1 && s >= 0 && s < np_) {
+            if (owner_ == s) owner_ = -1;
+            gen_[size_t(s)] = Gen{};
+            m_.release_seq(s);
+        } else if (np_ == 1 && s == 0) {
+            done_ = true;
+            out_.clear();
+            reuse_.clear();
+            m_.reset();
+        }
+    }
+    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override {
+        if (np_ > 1) return 0;
+        return s == 0 ? reuse_.prefix_reuse(prompt) : 0;
     }
     // --np: the greedy request decoding alone in the workspace with the drafter (-1: none). Its state moves to its slot's
     // pages (evict) as soon as another request needs the workspace or a batched step; it is exactly the state the
@@ -174,6 +164,7 @@ public:
         std::vector<int> run, wait;
         for (int i = 0; i < n_in; ++i) {
             if (done) done[i] = false;
+            if (gen_[size_t(ids_in[i])].done) { if (done) done[i] = true; continue; }
             (gen_[size_t(ids_in[i])].paused ? wait : run).push_back(i);
         }
         const auto run_need = [&](int room) {  // pages the running rows need for their next step (room 0) or room more positions
@@ -317,11 +308,11 @@ public:
         if ((t == kEos && !g.ignore_eos) || g.out.size() >= g.count) g.done = true;
     }
     bool spec_cut(int s) const override { return np_ > 1 && s >= 0 && s < np_ && gen_[size_t(s)].cut; }
-    bool has_drafter() const override { return mtp_; }
+    bool has_drafter() const override { return mtp_ || self_spec_; }
     bool native_mtp() const override { return mtp_; }
     std::string kernels() const override { return m_.kernels(); }
     // the engine picks each step's drafts (Inkling2SpecPolicy): tqserve then passes depth 0, not the MTP default of 4
-    bool adaptive_depth() const override { return mtp_; }
+    bool adaptive_depth() const override { return mtp_ || self_spec_; }
     void set_ignore_eos(bool on) override { if (np_ > 1) gen_[size_t(cur_)].ignore_eos = on; else ignore_eos_ = on; }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float) override {
         temp_ = temperature > 0.f ? temperature : 0.f;
@@ -331,38 +322,94 @@ public:
         if (np_ > 1) { Gen & g = gen_[size_t(cur_)]; g.temp = temp_; g.top_p = top_p_; g.top_k = top_k_; g.rng.seed(seed); }
     }
     bool incremental() const override { return true; }
-    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int d) override {
-        if (np_ > 1) { begin_slot(prompt, count); return; }
+    bool has_chunked_prefill() const override { return true; }
+    void spec_prefill_begin(const std::vector<uint32_t> & prompt, uint32_t count, int d) override {
         if (prompt.empty()) throw std::runtime_error("inkling2: empty prompt");
         if (prompt.size() + 8 >= context_) throw std::runtime_error("inkling2: prompt fills the context");
+        pf_ = PrefillState{};
+        pf_.slot = cur_;
+        pf_.prompt = prompt;
+        pf_.p.assign(prompt.begin(), prompt.end());
+        pf_.count = count;
+        pf_.t0 = std::chrono::steady_clock::now();
+        if (np_ > 1) {
+            Gen & g = gen_[size_t(cur_)];
+            if (owner_ == cur_) owner_ = -1;
+            evict();  // the workspace is about to hold this prompt
+            g.out.clear(); g.steps = g.drafted = g.accepted = 0; g.count = count; g.done = true; g.cut = false; g.paused = false;
+            m_.release_seq(cur_);
+            // K / V pages for the prompt and the first kGrowAhead answer tokens; steps add pages as the answer grows
+            if (!m_.reserve_seq(cur_, int(prompt.size()) + int(std::min<uint32_t>(count, kGrowAhead)) + 2))
+                throw std::runtime_error("inkling2: out of memory: no K/V pages for " + std::to_string(prompt.size() + count) + " positions beside the running requests");
+            m_.reset();  // the workspace, in the aligned chunks of a single-slot prefill from 0
+            reuse_.clear();
+            pf_.done = 0;
+            pf_.offset = 0;
+            pf_.active = true;
+            return;
+        }
         out_.clear(); steps_ = drafted_ = accepted_ = 0; count_ = count;
         fixed_d_ = d > 0 ? std::min(d, 7) : 0;
-        const auto t0 = std::chrono::steady_clock::now();
-        // conversation reuse, exact: every prompt is prefilled in chunks aligned at multiples of the chunk from position 0,
-        // and the state at the start of its final chunk is kept (snapshot). A prompt that extends the kept prefix goes back
-        // to it and prefills from there in the same aligned chunks: the same results bitwise as a fresh prefill from 0.
-        const size_t chunk = size_t(m_.chunk());
-        size_t done = 0;
-        if (!keep_.empty() && prompt.size() > keep_.size() && std::equal(keep_.begin(), keep_.end(), prompt.begin()) && m_.restore()) done = keep_.size();
-        if (!done) m_.reset();
-        reused_ = done;
+        pf_.fixed_d = fixed_d_;
+        pf_.done = reuse_.begin_prefill(m_, prompt);
+        pf_.offset = pf_.done;
         if (tqllm::debug_on("reuse"))
-            std::fprintf(stderr, "inkling2: prompt %zu tokens, %zu reused (%s)\n", prompt.size(), done, done ? "snapshot" : "prefill from 0");
-        std::vector<int> p(prompt.begin(), prompt.end());
-        keep_.clear();
-        for (size_t i = done; i < p.size(); i += chunk) {
-            const int n = int(std::min<size_t>(chunk, p.size() - i));
-            if (i + chunk >= p.size() && i > 0) { m_.snapshot(); keep_.assign(prompt.begin(), prompt.begin() + i); }  // the final chunk's start
-            m_.forward(p.data() + i, n, 1, lg_);
+            std::fprintf(stderr, "inkling2: prompt %zu tokens, %zu reused (%s)\n", prompt.size(), pf_.done, pf_.done ? "snapshot" : "prefill from 0");
+        pf_.active = true;
+    }
+    bool spec_prefill_step() override {
+        if (!pf_.active) return false;
+        const size_t chunk = size_t(m_.chunk());
+        const int n = int(std::min<size_t>(chunk, pf_.p.size() - pf_.offset));
+        const bool is_last = pf_.offset + chunk >= pf_.p.size();
+        if (np_ > 1) {
+            Gen & g = gen_[size_t(pf_.slot)];
+            pf_.last_n = n;
+            if (is_last && g.temp <= 0.f) pf_.first = m_.forward_prompt_greedy(pf_.p.data() + pf_.offset, n);  // greedy: no logits row
+            else if (is_last && m_.fast_sampling()) { m_.forward_prompt_sample(pf_.p.data() + pf_.offset, n, g.temp, g.top_k > 0 ? g.top_k : 1024); pf_.cands = true; }
+            else m_.forward(pf_.p.data() + pf_.offset, n, 1, lg_);
+            pf_.offset += size_t(n);
+            if (tqllm::prefill_observer) tqllm::prefill_observer(uint32_t(pf_.offset), uint32_t(pf_.prompt.size()), 0);
+            if (!is_last) return true;
+            const auto tf = std::chrono::steady_clock::now();
+            bool alone = (mtp_ || self_spec_) && g.temp <= 0.f;
+            for (int o = 0; o < np_ && alone; ++o) alone = o == pf_.slot || gen_[size_t(o)].done;
+            if (!alone) m_.save_seq(pf_.slot);
+            g.t1 = std::chrono::steady_clock::now();
+            if (tqllm::debug_on("npstat"))
+                std::fprintf(stderr, "inkling2: slot %d prompt %zu: prefill %.1f ms, save %.1f ms\n", pf_.slot, pf_.prompt.size(),
+                             std::chrono::duration<double, std::milli>(tf - pf_.t0).count(), std::chrono::duration<double, std::milli>(g.t1 - tf).count());
+            g.prefill_us = uint64_t(std::chrono::duration<double, std::micro>(g.t1 - pf_.t0).count());
+            if (pf_.first >= 0) g.tok = uint32_t(pf_.first);
+            else if (pf_.cands) g.tok = pick_sampled(0, pf_.last_n - 1, g);
+            else g.tok = pick_full(lg_.data(), g);
+            g.done = pf_.count == 0;
+            if (!g.done) emit_slot(g, g.tok);
+            if (alone && !g.done) { cur_ = pf_.slot; take_owner(); }
+            else if (alone) m_.save_seq(pf_.slot);
+            pf_ = PrefillState{};
+            return false;
         }
-        ctx_ = prompt;
+        reuse_.maybe_snapshot_before_chunk(m_, pf_.prompt, pf_.offset, pf_.done, chunk, turn_fast_);
+        m_.forward(pf_.p.data() + pf_.offset, n, 1, lg_);
+        pf_.offset += size_t(n);
+        if (tqllm::prefill_observer) tqllm::prefill_observer(uint32_t(pf_.offset), uint32_t(pf_.prompt.size()), uint32_t(pf_.done));
+        if (!is_last) return true;
+        reuse_.ctx = std::move(pf_.prompt);
         m_.replan_experts();  // partial residency (16 GB cards): the prompt's most-routed experts onto the device
         t1_ = std::chrono::steady_clock::now();
-        prefill_us_ = uint64_t(std::chrono::duration<double, std::micro>(t1_ - t0).count());
+        prefill_us_ = uint64_t(std::chrono::duration<double, std::micro>(t1_ - pf_.t0).count());
         tok_ = pick(0);
-        pol_.next_request(fixed_d_);
-        done_ = count == 0;
+        if (self_spec_) sync_copy(true);
+        pol_.next_request(pf_.fixed_d);
+        done_ = pf_.count == 0;
         if (!done_) emit(tok_);
+        pf_ = PrefillState{};
+        return false;
+    }
+    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int d) override {
+        spec_prefill_begin(prompt, count, d);
+        while (spec_prefill_step()) {}
     }
     bool spec_advance() override {
         if (np_ > 1) {
@@ -384,26 +431,40 @@ public:
         const int room = int(context_) - m_.length() - 1;
         if (room <= 1) { done_ = true; return false; }
         // greedy with the drafter: the policy picks a spec step (L drafts verified at once) or a plain step, by measured speed
-        const int L0 = !mtp_ || temp_ > 0.f ? 0 : pol_.next(room);
+        const int L0 = !(mtp_ || self_spec_) || temp_ > 0.f ? 0 : pol_.next(room);
         const auto ts = std::chrono::steady_clock::now();
         if (L0 == 0) {  // plain step (sampled requests: no drafter)
             const int t = int(tok_);
             if (temp_ > 0.f) { m_.forward(&t, 1, 1, lg_); tok_ = pick(0); }
             else tok_ = uint32_t(m_.forward_greedy(t));
             const bool own = !m_.take_replanned();
-            if (mtp_ && temp_ <= 0.f) pol_.plain_done(own ? std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count() : -1.0);
-            ctx_.push_back(uint32_t(t));
+            if ((mtp_ || self_spec_) && temp_ <= 0.f) pol_.plain_done(own ? std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count() : -1.0);
+            if (np_ == 1) reuse_.ctx.push_back(uint32_t(t));
             ++steps_;
             trace(0, 0, 0, std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count(), own);
             emit(tok_);
             return !done_;
         }
-        // DFlash2 (one pass drafts the whole block): draft the most the room allows, then verify the window the drafts'
-        // confidences pay for; the MTP drafter (one pass a draft) drafts the policy's depth
+        // DFlash2 (one pass drafts the whole block), MTP drafter (one pass a draft), or 1-loop self-speculation + copy router
         std::vector<int> d;
         std::vector<float> conf;
         int L = L0;
-        if (fixed_d_ == 0 && m_.dflash_drafter()) {
+        bool from_copy = false;
+        if (self_spec_) {
+            if (np_ == 1) {
+                sync_copy(false);
+                auto cdr = copy_idx_.propose(std::min(Inkling2SpecPolicy::kMaxL, room - 1));
+                if (!cdr.empty()) {
+                    from_copy = true;
+                    d.assign(cdr.begin(), cdr.end());
+                    L = int(d.size());
+                }
+            }
+            if (!from_copy) {
+                m_.self_draft(int(tok_), d, L);
+                L = int(d.size());
+            }
+        } else if (fixed_d_ == 0 && m_.dflash_drafter()) {
             m_.draft(int(tok_), d, std::min(Inkling2SpecPolicy::kMaxL, room - 1), conf);
             L = pol_.window(conf.data(), int(d.size()));
         } else m_.draft(int(tok_), d, L);
@@ -417,9 +478,9 @@ public:
         int a = 0;
         while (a < L && nx[a] == d[size_t(a)]) ++a;
         m_.commit(a + 1);
-        const double secs = m_.take_replanned() ? -1.0 : std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
+        const double secs = (m_.take_replanned() || from_copy) ? -1.0 : std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
         pol_.spec_done(a, L, secs, conf.empty() ? nullptr : conf.data());
-        ctx_.insert(ctx_.end(), blk.begin(), blk.begin() + a + 1);
+        if (np_ == 1) reuse_.ctx.insert(reuse_.ctx.end(), blk.begin(), blk.begin() + a + 1);
         ++steps_; drafted_ += uint64_t(L); accepted_ += uint64_t(a);
         trace(int(d.size()), L, a, std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count(), secs > 0);
         for (int i = 0; i < a && !done_; ++i) emit(uint32_t(d[size_t(i)]));
@@ -435,6 +496,7 @@ public:
     }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
         if (np_ > 1) {
+            if (pf_.active && pf_.slot == cur_) pf_ = PrefillState{};
             Gen & g = gen_[size_t(cur_)];
             if (owner_ == cur_) give_back(g);
             if (stats) {
@@ -451,6 +513,8 @@ public:
             stats[3] = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1_).count());
             stats[4] = prefill_us_;
         }
+        reuse_.finish_turn(m_, out_, kEos, ignore_eos_, context_, turn_fast_);
+        done_ = true;
         return std::move(out_);
     }
     const std::vector<uint32_t> & spec_tokens(int s) const override { return np_ > 1 && s != owner_ ? gen_.at(size_t(s)).out : out_; }
@@ -494,21 +558,49 @@ private:
         out_.push_back(t);
         if ((t == kEos && !ignore_eos_) || out_.size() >= count_) done_ = true;
     }
+    struct PrefillState {
+        bool active = false;
+        int slot = 0;
+        std::vector<int> p;
+        std::vector<uint32_t> prompt;
+        size_t offset = 0, done = 0;
+        uint32_t count = 0;
+        int fixed_d = 0, first = -1, last_n = 0;
+        bool cands = false;
+        std::chrono::steady_clock::time_point t0;
+    };
     Inkling2Model m_;
     uint32_t context_;
     int np_ = 1, cur_ = 0;
     std::vector<Gen> gen_;
     std::vector<float> blg_;  // batched step logits (sampled rows)
-    bool mtp_ = false, ignore_eos_ = false, done_ = true;
+    bool mtp_ = false, self_spec_ = false, ignore_eos_ = false, done_ = true, turn_fast_ = false;
+    void sync_copy(bool force_reset) {
+        // copy_idx_ mirrors reuse_.ctx plus the current anchor tok_, so propose() predicts tokens after tok_.
+        const size_t want_ctx = reuse_.ctx.size();
+        if (force_reset || copy_idx_.size() > want_ctx + 1) {
+            copy_idx_.reset();
+            if (want_ctx) copy_idx_.append(reuse_.ctx.data(), want_ctx);
+            copy_idx_.append(tok_);
+            return;
+        }
+        if (copy_idx_.size() <= want_ctx) {
+            if (copy_idx_.size() < want_ctx)
+                copy_idx_.append(reuse_.ctx.data() + copy_idx_.size(), want_ctx - copy_idx_.size());
+            copy_idx_.append(tok_);
+        }
+    }
+    SuffixCopy copy_idx_{SuffixCopyOptions{4, 4, 32, 64}};
     float temp_ = 0.f, top_p_ = 1.f;
     int top_k_ = 0, fixed_d_ = 0;
     std::mt19937_64 rng_{0};
     std::vector<float> lg_;
     std::vector<uint32_t> out_;
-    // conversation reuse: the tokens the model holds (prompt + forwarded tokens), the last prompt (its snapshot) and the
-    // prompt tokens the last request did not prefill
-    std::vector<uint32_t> ctx_, keep_, pend_;
-    size_t reused_ = 0;
+    // conversation reuse: the tokens the model holds (prompt + forwarded tokens), the kept snapshot prefix, and
+    // pending verify tokens before commit
+    Inkling2TurnReuse reuse_;
+    std::vector<uint32_t> pend_;
+    PrefillState pf_;
     uint32_t tok_ = 0, count_ = 0;
     uint64_t steps_ = 0, drafted_ = 0, accepted_ = 0, prefill_us_ = 0;
     double draft_s_ = 0;  // the last spec step's draft time (TQLLM_DEBUG=steptrace)
@@ -518,10 +610,11 @@ private:
 }  // namespace
 
 std::unique_ptr<Engine> make_inkling2_engine(const std::string & dir, uint32_t context, bool mtp, bool exact, const std::string & draft_model,
-                                            int expert_kernels, int slots) {
+                                            int expert_kernels, int slots, bool turn_fast,
+                                            bool self_spec, const std::string & self_draft_adapter) {
     if (mtp && draft_model.empty() && !std::filesystem::is_directory(dir))  // before the load: a GGUF has no mtp.safetensors
         throw std::runtime_error("inkling2: --mtp reads mtp.safetensors of the checkpoint folder; with a GGUF use -md DIR (a DFlash2 drafter folder)");
-    return std::make_unique<Inkling2Engine>(dir, context, mtp, exact, draft_model, expert_kernels, slots);
+    return std::make_unique<Inkling2Engine>(dir, context, mtp, exact, draft_model, expert_kernels, slots, turn_fast, self_spec, self_draft_adapter);
 }
 
 }  // namespace tqllm

@@ -129,6 +129,13 @@ void fnt_expert_dedup2(Trellis t, const void * wa, const __half * sca, const voi
     k.wb = wb; k.scb = scb; k.yb = yb; k.experts = 0; k.dmap = dmap; k.ngroups = groups; k.gy = unsigned(std::min(groups, kDedupGridGroups));
     run(k);
 }
+void fnt_expert_dedup2_rot(Trellis t, const void * wa, const __half * sca, const void * wb, const __half * scb, const __half * xr,
+                           __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t s) {
+    if (t.mix || !wb || !scb || !yb || !dmap || groups <= 0 || groups > 65535) throw std::invalid_argument("FNT: invalid pre-rotated paired dedup map");
+    auto k = call(TrellisOp::DedupPair, t, wa, sca, xr, ya, rows, cols, s);
+    k.wb = wb; k.scb = scb; k.yb = yb; k.experts = 0; k.dmap = dmap; k.ngroups = groups; k.pre_rotated = true; k.gy = unsigned(std::min(groups, kDedupGridGroups));
+    run(k);
+}
 void fnt_expert_grouped(Trellis t, const void * w, const __half * sc, const __half * x, __nv_bfloat16 * y, int rows, int cols,
                         const int * counts, const int * groups, int capacity, int experts, int topk, bool per_expert, cudaStream_t s) {
     if (!counts || !groups || experts <= 0 || experts > 65535 || capacity <= 0 || int64_t(experts) * rows > INT_MAX)
@@ -266,27 +273,24 @@ bool fnt_volta_prefill_pass(void * cublas_handle,
                             const int * counts_host, const int * groups_dev, int cap, int W, cudaStream_t s) {
     if (tqllm::has_mma_m16n8() || !cublas_handle || !wg || !scg || !wu || !scu || !wd || !scd || !xr || !ed || !counts_host || !groups_dev)
         return false;
-    if (cg.mix || cu.mix || cd.mix || ff % 128 || h % 128 || h % cg.group || h % cu.group || ff % cd.group || W <= 0 || cap < 16)
+    if (cg.mix || cu.mix || cd.mix || ff % 128 || h % 128 || h % cg.group || h % cu.group || ff % cd.group || W <= 0 || cap <= 0)
         return false;
     std::vector<int> act;
     act.reserve(size_t(W));
-    int64_t tot_assign = 0;
     for (int sl = 0; sl < W; ++sl) {
-        if (counts_host[sl] > 0) { act.push_back(sl); tot_assign += counts_host[sl]; }
+        if (counts_host[sl] > 0) act.push_back(sl);
     }
-    if (act.empty() || tot_assign < int64_t(act.size()) * 24) return false;
+    if (act.empty()) return false;
     std::sort(act.begin(), act.end(), [&](int a, int b) { return counts_host[a] < counts_host[b]; });
 
+    // Run each expert at its exact count (step = 1) and without a batch-average cut-off so hot-bank vs
+    // staging-borrowed expert partitions never change cuBLAS N-tiling or split passes onto a different kernel.
     constexpr int B = 32;
     int max_chunk_sum = 0;
     for (size_t c0 = 0; c0 < act.size(); c0 += B) {
-        const int k = int(std::min<size_t>(B, act.size() - c0));
-        const int step = std::max(1, (k + 3) / 4);
         int sum = 0;
-        for (int b0 = 0; b0 < k; b0 += step) {
-            const int b1 = std::min(k, b0 + step);
-            sum += (b1 - b0) * counts_host[act[c0 + size_t(b1 - 1)]];
-        }
+        const size_t c1 = std::min(act.size(), c0 + size_t(B));
+        for (size_t i = c0; i < c1; ++i) sum += counts_host[act[i]];
         max_chunk_sum = std::max(max_chunk_sum, sum);
     }
     const int k_max = std::min<int>(B, int(act.size()));
@@ -342,22 +346,17 @@ bool fnt_volta_prefill_pass(void * cublas_handle,
         cudaEventSynchronize(pin_done);
         const int k = int(std::min<size_t>(B, act.size() - c0));
         int off = 0, max_c = 0;
-        const int step = std::max(1, (k + 3) / 4);
         int * h_slots = pin.meta, * h_offs = pin.meta + k_max, * h_cnts = pin.meta + 2 * k_max;
         const void ** hA = const_cast<const void **>(pin.ptrs), ** hB = const_cast<const void **>(pin.ptrs + k_max);
         void ** hC = pin.ptrs + 2 * k_max;
-        for (int b0 = 0; b0 < k; b0 += step) {
-            const int b1 = std::min(k, b0 + step);
-            const int pad_c = counts_host[act[c0 + size_t(b1 - 1)]];
-            for (int i = b0; i < b1; ++i) {
-                const int sl = act[c0 + size_t(i)];
-                const int c = counts_host[sl];
-                h_slots[i] = sl; h_offs[i] = off; h_cnts[i] = c;
-                off += pad_c; max_c = std::max(max_c, c);
-                hA[i] = W_buf + int64_t(i) * 2 * ff * h;
-                hB[i] = X_g + int64_t(h_offs[i]) * h;
-                hC[i] = Y_gu + int64_t(h_offs[i]) * 2 * ff;
-            }
+        for (int i = 0; i < k; ++i) {
+            const int sl = act[c0 + size_t(i)];
+            const int c = counts_host[sl];
+            h_slots[i] = sl; h_offs[i] = off; h_cnts[i] = c;
+            off += c; max_c = std::max(max_c, c);
+            hA[i] = W_buf + int64_t(i) * 2 * ff * h;
+            hB[i] = X_g + int64_t(h_offs[i]) * h;
+            hC[i] = Y_gu + int64_t(h_offs[i]) * 2 * ff;
         }
         cudaMemcpyAsync(d_meta, pin.meta, size_t(3 * k_max) * sizeof(int), cudaMemcpyHostToDevice, s);
         cudaMemcpyAsync(d_ptrs, pin.ptrs, size_t(3 * k_max) * sizeof(void *), cudaMemcpyHostToDevice, s);
@@ -371,11 +370,10 @@ bool fnt_volta_prefill_pass(void * cublas_handle,
         dq(cg, wg, scg, ff, h, 2 * ff, 0);
         dq(cu, wu, scu, ff, h, 2 * ff, ff);
         fnt_gather_x_rot_k<<<dim3(unsigned(max_c), unsigned(k)), 128, 0, s>>>(xr, groups_dev, cap, topk, d_slots, d_offs, d_cnts, X_g, h);
-        for (int b0 = 0; b0 < k; b0 += step) {
-            const int b1 = std::min(k, b0 + step);
-            cublasStatus_t st1 = cublasGemmBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, h_cnts[b1 - 1], h, &alpha,
-                                dA + b0, CUDA_R_16F, h, dB + b0, CUDA_R_16F, h, &beta,
-                                dC + b0, CUDA_R_32F, 2 * ff, b1 - b0,
+        for (int i = 0; i < k; ++i) {
+            cublasStatus_t st1 = cublasGemmBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, h_cnts[i], h, &alpha,
+                                dA + i, CUDA_R_16F, h, dB + i, CUDA_R_16F, h, &beta,
+                                dC + i, CUDA_R_32F, 2 * ff, 1,
                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             if (st1 != CUBLAS_STATUS_SUCCESS) std::fprintf(stderr, "CUBLAS GU ERR %d\n", int(st1));
         }
@@ -392,11 +390,10 @@ bool fnt_volta_prefill_pass(void * cublas_handle,
         }
         cudaMemcpyAsync(d_ptrs, pin.ptrs, size_t(3 * k_max) * sizeof(void *), cudaMemcpyHostToDevice, s);
         cudaEventRecord(pin_done, s);
-        for (int b0 = 0; b0 < k; b0 += step) {
-            const int b1 = std::min(k, b0 + step);
-            cublasStatus_t st2 = cublasGemmBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, h, h_cnts[b1 - 1], ff, &alpha,
-                                dA + b0, CUDA_R_16F, ff, dB + b0, CUDA_R_16F, ff, &beta,
-                                dC + b0, CUDA_R_32F, h, b1 - b0,
+        for (int i = 0; i < k; ++i) {
+            cublasStatus_t st2 = cublasGemmBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, h, h_cnts[i], ff, &alpha,
+                                dA + i, CUDA_R_16F, ff, dB + i, CUDA_R_16F, ff, &beta,
+                                dC + i, CUDA_R_32F, h, 1,
                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             if (st2 != CUBLAS_STATUS_SUCCESS) std::fprintf(stderr, "CUBLAS DN ERR %d\n", int(st2));
         }

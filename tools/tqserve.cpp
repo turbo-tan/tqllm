@@ -735,6 +735,7 @@ int main(int argc, char ** argv) {
             }
             monitor->cluster(std::move(peer_labels), std::move(devices));
             monitor_server = std::make_unique<tqserve::MonitorServer>(*monitor, host, uint16_t(monitor_port), api_key, pci, uint16_t(port), monitor_port && monitor_port != port);
+            std::cerr << "tqserve: tqChat  http://" << host << ':' << port << "/\n";
             std::cerr << "tqserve: monitor http://" << host << ':' << (monitor_port ? monitor_port : port) << "/monitor (read-only)\n";
         }
         std::unique_ptr<tqserve::Scheduler> scheduler;
@@ -821,6 +822,7 @@ int main(int argc, char ** argv) {
             std::condition_variable cv;
             // the expected next prompt, rendered and tokenized on this thread (off the reply's path)
             std::function<std::vector<uint32_t>()> next;
+            bool drain = false;
             uint64_t posted = 0;  // counts posts: a post or cancel during the rendering makes that rendering stale
             bool stop = false;
             std::thread t;
@@ -831,22 +833,27 @@ int main(int argc, char ** argv) {
                 t.join();
             }
             void post(std::function<std::vector<uint32_t>()> f) {
-                { std::lock_guard<std::mutex> l(m); next = std::move(f); ++posted; }
+                { std::lock_guard<std::mutex> l(m); next = std::move(f); drain = true; ++posted; }
                 cv.notify_all();
             }
-            void cancel() { std::lock_guard<std::mutex> l(m); next = nullptr; ++posted; }
+            void post_drain() {
+                { std::lock_guard<std::mutex> l(m); next = nullptr; drain = true; ++posted; }
+                cv.notify_all();
+            }
+            void cancel() { std::lock_guard<std::mutex> l(m); next = nullptr; drain = false; ++posted; }
             void run() {
                 for (;;) {
                     {
                         std::unique_lock<std::mutex> l(m);
-                        cv.wait(l, [&] { return stop || next; });
+                        cv.wait(l, [&] { return stop || next || drain; });
                         if (stop) return;
                     }
                     std::vector<uint32_t> p;
                     uint64_t mine = 0;
+                    bool do_drain = false;
                     try {
                         std::function<std::vector<uint32_t>()> f;
-                        { std::lock_guard<std::mutex> l(m); f = next; mine = posted; }
+                        { std::lock_guard<std::mutex> l(m); f = next; do_drain = drain; mine = posted; }
                         if (f) p = f();
                     } catch (const std::exception & e) {
                         std::cerr << "tqserve: next prompt for the idle prefill: " << e.what() << "\n";
@@ -854,13 +861,14 @@ int main(int argc, char ** argv) {
                     std::lock_guard<std::mutex> g(generation);
                     {
                         std::lock_guard<std::mutex> l(m);
-                        if (!next || posted != mine) continue;  // a request came first, or a newer reply was posted
+                        if ((!next && !drain) || posted != mine) continue;  // a request came first, or a newer reply was posted
                         next = nullptr;
+                        drain = false;
                     }
-                    if (p.empty()) continue;
                     try {
                         model.select_slot(0);
-                        model.prefill_ahead(0, p);
+                        if (do_drain) model.drain_idle();
+                        if (!p.empty()) model.prefill_ahead(0, p);
                     } catch (const std::exception & e) {
                         std::cerr << "tqserve: idle prefill failed: " << e.what() << "\n";
                     }
@@ -972,7 +980,9 @@ int main(int argc, char ** argv) {
                 tqnet::close(client);
                 return;
             }
-            if (request.path == "/" || request.path == "/monitor" || request.path == "/monitor/" ||
+            if (request.path == "/" || request.path == "/chat" || request.path == "/chat/" ||
+                request.path == "/arena" || request.path == "/arena/" ||
+                request.path == "/monitor" || request.path == "/monitor/" ||
                 request.path == "/api/monitor/v1/snapshot" || request.path == "/api/monitor/v1/chat/completions") {
                 if (!monitor_server->serve(client, request)) tqnet::close(client);
                 return;
@@ -1197,14 +1207,16 @@ int main(int argc, char ** argv) {
                 // engine may prefill the reply as the client will return it while the server is idle (Engine::prefill_ahead; an
                 // engine that keeps no cache returns at once). Not for tool calls (the next request follows at once) or image prompts.
                 auto prefill_ahead = [&](const tqserve::DecodeResult & reply) {
-                    if ((!engine.prompt_cache && engine.prompt_cache_set) || scheduler || !chat || !reply.error.empty() || !reply.tool_calls.empty() || !parsed.images.empty()) return;
+                    if ((!engine.prompt_cache && engine.prompt_cache_set) || scheduler || !chat || !reply.error.empty() || !reply.tool_calls.empty() || !parsed.images.empty()) return false;
                     // rendered on the worker: a non-streamed reply is sent without waiting for it
                     ahead_worker.post([&tokenizer, &renderer, &default_kwargs, body = in, reply, max_tokens, system, reasoning, effort] {
                         const auto prefix = tqserve::next_prompt_prefix(body, reply, tqserve::returns_reasoning(body), max_tokens, system, reasoning,
                                                                         effort, renderer ? &renderer : nullptr, &default_kwargs);
                         return prefix.empty() ? std::vector<uint32_t>{} : tokenizer.encode(prefix);
                     });
+                    return true;
                 };
+                std::optional<tqserve::DecodeResult> post_reply;
                 if (!parsed.ok) {
                     status = 400;
                     body = tqserve::json_error(parsed.error);
@@ -1275,7 +1287,7 @@ int main(int argc, char ** argv) {
                         const auto generated = run_stream(parsed, out);
                         if (!generated.error.empty()) out.error(generated.error);
                         else out.close(generated);
-                        prefill_ahead(generated);
+                        if (!prefill_ahead(generated) && !scheduler && generated.error.empty()) ahead_worker.post_drain();
                     }
                     if (!scheduler && model.available()) model.set_continuation(0);  // release a thinking budget's held phase 1 state
                     if (parsed.observation) parsed.observation->finish();
@@ -1333,7 +1345,7 @@ int main(int argc, char ** argv) {
                         }
                     } else {
                         generated = run(parsed);
-                        prefill_ahead(generated);
+                        if (generated.error.empty()) post_reply = generated;
                     }
                     if (!scheduler && model.available()) model.set_continuation(0);
                     if (!generated.error.empty()) {
@@ -1347,6 +1359,14 @@ int main(int argc, char ** argv) {
                 }
                 if (parsed.observation) parsed.observation->finish(status == 200 ? "complete" : "failed");
                 if (status != 200 && api == tqserve::Api::Messages) body = tqserve::messages_error(body);
+                send_all(client, response(status, body));
+                tqnet::close(client);
+                if (status == 200 && parsed.ok && adapt_error.empty() && !scheduler && parsed.batch_prompts.empty()) {
+                    // Post idle drain / prefill-ahead strictly after sending and closing the HTTP reply
+                    if (!post_reply || !prefill_ahead(*post_reply))
+                        ahead_worker.post_drain();
+                }
+                return;
             } else {
                 const bool known_path = request.path == "/health" || request.path == "/v1/models" || request.path == "/admin/slots" || request.path == "/admin/route" || request.path == "/lora-adapters" ||
                     request.path == "/v1/models/" + name || tqserve::api_for_path(request.path) != tqserve::Api::None;
