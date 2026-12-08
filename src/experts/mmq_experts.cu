@@ -168,8 +168,8 @@ __global__ void mmq_build_tiles_k(const int * __restrict__ counts, int slots, in
         if (warp == 0) {
             int ws = lane < 8 ? warp_sums[lane] : 0;
 #pragma unroll
-            for (int off = 1; off < 8; off <<= 1) {
-                const int v = __shfl_up_sync(0xFF, ws, off);
+            for (int off = 1; off < 8; off <<= 1) {  // the whole warp calls the shuffle: its mask must name every lane
+                const int v = __shfl_up_sync(0xFFFFFFFF, ws, off);
                 if (lane >= off) ws += v;
             }
             if (lane < 8) warp_sums[lane] = ws;
