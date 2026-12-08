@@ -3,7 +3,7 @@
 
 2.0.0: Qwen4-35B-A3B UD-IQ4_XS on a V100 produced garbage although the README listed it as supported; nobody had
 run that (file, GPU) pair. This gate runs every row of a matrix file with the release tqserve and fails the release if
-any answer is wrong or any reply looks like garbage. Every README "supported" row must be a row here, on its GPU class.
+any answer is wrong or any reply looks like garbage. Every docs/SUPPORTED.md row must be a row here, on its GPU class.
 
 Matrix file (one row per line, '#' comments):  NAME | ENV (or -) | tqserve args after --model ...
     qwen4-ud-iq4xs | CUDA_VISIBLE_DEVICES=1 | --model /path/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --context 16384 --qsa-from 4096
