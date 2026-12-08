@@ -17,6 +17,11 @@
 #include <vector>
 
 namespace tqllm::mlx_backend {
+// Greedy draft-ahead drafts a token tree only where tree verify is exact: the matrix unit's exact attention kernel runs
+// AR, chain and tree rows alike (M5). Without it (M1-M4) a tree's ancestor keys sit at other cache slots than in AR, so
+// the attention sums them in another order; --exact on drafts chains there, which verify bit for bit (#163)
+inline bool draft_tree_allowed(bool exact, bool matrix_unit) {return !exact || matrix_unit;}
+
 class WidthPolicy {
 public:
     static constexpr int kNarrow = 7, kWide = 15;

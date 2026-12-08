@@ -139,6 +139,10 @@ int main() {
         p.begin(WidthPolicy::kNativeFrom - 1);
         check(p.choose(0) == WidthPolicy::kWide, "below kNativeFrom the first step is wide (measured choice)");
     }
+    check(tqllm::mlx_backend::draft_tree_allowed(false, false) && tqllm::mlx_backend::draft_tree_allowed(true, true) &&
+              tqllm::mlx_backend::draft_tree_allowed(false, true),
+          "trees where tree verify is exact or exactness is off");
+    check(!tqllm::mlx_backend::draft_tree_allowed(true, false), "--exact on without the matrix unit drafts chains (#163)");
     std::printf(failures ? "WIDTH_POLICY_FAIL\n" : "WIDTH_POLICY_PASS\n");
     return failures ? 1 : 0;
 }

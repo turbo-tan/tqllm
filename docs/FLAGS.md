@@ -184,7 +184,9 @@ Generated from `config/debug_keys.yaml`.
 | `retr_split` |  | Metal DFlash2: host time of the retrieval parts of one draft, no sync |
 | `reuse` |  | Inkling-2-Mini serving: each request's conversation-reuse path and reused prompt tokens on stderr |
 | `rot_ba` |  | Qwen3.5: rotated-basis b/a projection inputs through BF16 (A/B) |
-| `rot_router` |  | Mac Qwen4 QSA prefill: run the MLX-op reference (selection-exact masked SDPA) instead of the device kernels |
+| `rot_router` |  | Qwen3.5: router input from the rotated basis (A/B) |
+| `qsaunion` |  | Mac Qwen4 QSA prefill: blocks covered by the union of a row tile's selections (tiles of 16 / 32 / 64 rows) |
+| `qsaref` |  | Mac Qwen4 QSA prefill: run the MLX-op reference (selection-exact masked SDPA) instead of the device kernels |
 | `route` |  | tqserve router: each routing decision (box, reuse, fetch) on stderr |
 | `route_dump` | FILE | Flash-Next: routed expert ids per trunk layer call, {int32 layer, n; ids} records |
 | `sample_chain` |  | sampled requests draft one chain instead of the token tree |

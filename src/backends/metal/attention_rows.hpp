@@ -49,7 +49,8 @@ inline mlx::core::array causal_attention_rows(const mlx::core::array& q, const m
                                               const mlx::core::array& v, float scale, int kv_valid = -1,
                                               const mlx::core::array* tree = nullptr,
                                               const std::vector<int32_t>* tree_parents = nullptr,
-                                              bool exact_rows = false, const QsaRows* qsa = nullptr) {
+                                              bool exact_rows = false, const QsaRows* qsa = nullptr,
+                                              bool split_rows = false) {
     namespace mx = mlx::core;
     const int n = q.shape(2), length = kv_valid > 0 ? kv_valid : k.shape(2);
     if (length < n || v.shape(2) != k.shape(2) || length > k.shape(2) || k.dtype() != mx::bfloat16 || v.dtype() != mx::bfloat16)
@@ -57,6 +58,15 @@ inline mlx::core::array causal_attention_rows(const mlx::core::array& q, const m
     // 1-16 rows on the matrix unit (M5): one kernel for AR, chain and token-tree rows, exact by construction
     if (n <= 16 && exact_attention_fits(q, k) && matrix_unit_available())
         return decode_attention_exact(q, k, v, scale, length, tree, qsa);
+    // split_rows (exact verify without the matrix unit): MLX's attention kernels pick their tiles by query and key counts,
+    // so each chain row runs as the one-row call of its AR step, bit for bit by construction (#163)
+    if (split_rows && !tree && n > 1 && n <= 16) {
+        std::vector<mx::array> rows;
+        for (int t = 0; t < n; ++t)
+            rows.push_back(decode_attention_bf16(mx::slice(q, {0, 0, t, 0}, {q.shape(0), q.shape(1), t + 1, q.shape(3)}), k, v,
+                                                 scale, length - n + t + 1));
+        return mx::concatenate(rows, 2);
+    }
     if (n <= 16) return decode_attention_bf16(q, k, v, scale, length, tree, tree_parents);
     if (exact_rows && n <= 32) {
         const int heads = q.shape(1), dim = q.shape(3), prefix = length - n;

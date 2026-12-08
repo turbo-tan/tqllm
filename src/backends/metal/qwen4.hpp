@@ -1,5 +1,6 @@
 #pragma once
 #include "kv_tier.hpp"
+#include <functional>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -31,6 +32,8 @@ public:
     void reset();
     void release_kv();
     void reserve_kv(int rows);
+    // the tokens of the prefill chunk after the next forward(): their PLE rows are read on a host thread meanwhile
+    void prefetch_next(std::span<const uint32_t> tokens);
     void kv_format(KvTier tier);
     KvTier kv_format() const;
     KvTier choose_kv_format(int rows, int prefill_chunk, size_t other_row_bytes = 0) const;
@@ -98,6 +101,8 @@ public:
 
     void profile(bool enabled);
     void profile_stages(bool enabled);
+    // every forward() stage output (layer, stage name, array) goes to tap; layer == layer_count() after the trunk
+    void set_stage_tap(std::function<void(int, const char*, const mlx::core::array&)> tap);
     const std::map<std::string, double>& stage_timings() const;
     std::pair<double, double> timings() const;
 

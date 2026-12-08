@@ -5,6 +5,8 @@
 #include "sampling_topk.hpp"
 #include "wired_limit.hpp"
 #include "debug.hpp"
+#include "attention_exact.hpp"
+#include "width_policy.hpp"
 #include "tqllm/options.hpp"
 #include <mlx/mlx.h>
 #include <algorithm>
@@ -25,7 +27,8 @@ namespace {
 class Q4DraftAhead {
 public:
     Q4DraftAhead(mlx_backend::Qwen4& model, mlx_backend::Qwen4DFlash2& drafter, int width)
-        : model_(model), drafter_(drafter), width_(width) {
+        : model_(model), drafter_(drafter), width_(width),
+          trees_(mlx_backend::draft_tree_allowed(model.exact(), mlx_backend::matrix_unit_available())) {
         if (width < 1 || width > 7) throw std::invalid_argument("Qwen4 draft-ahead width must be 1..7");
     }
 
@@ -35,7 +38,7 @@ public:
         ema_acc_ = 1.5;
         steps_ = 0;
         const int nw = clamp_width(width);
-        if (nw >= 6) {
+        if (nw >= 6 && trees_) {
             tree_nodes_ = 6;
             is_tree_ = true;
             drafted_width_ = 0;
@@ -123,7 +126,7 @@ public:
             drafter_.inject_device(model_.verify_features(ticket, kept), rows, *position_);
             auto next_position = mx::add(*position_, rows);
 
-            const bool want_tree = clamp_width(next_width) >= 6;
+            const bool want_tree = trees_ && clamp_width(next_width) >= 6;
             if (want_tree) {
                 const int next_nodes = ema_acc_ >= 2.85 ? 8 : 6;
                 const int next_ch = next_nodes == 8 ? 2 : 3;
@@ -177,7 +180,7 @@ public:
 
         drafter_.inject_device(model_.verify_features(ticket, size_t(verify + 1)), rows, *position_);
         auto next_position = mx::add(*position_, rows);
-        const bool switch_tree = next_width >= 6;
+        const bool switch_tree = trees_ && next_width >= 6;
         std::optional<mx::array> next_chain;
         std::optional<std::array<mx::array, 4>> next_tree;
         int next_nodes = ema_acc_ >= 2.85 ? 8 : 6;
@@ -219,7 +222,9 @@ private:
     int clamp_width(int w) const { return w < 1 || w > width_ ? width_ : w; }
     mlx_backend::Qwen4& model_;
     mlx_backend::Qwen4DFlash2& drafter_;
-    int width_, drafted_width_ = 0, tree_nodes_ = 5, steps_ = 0;
+    int width_;
+    bool trees_;
+    int drafted_width_ = 0, tree_nodes_ = 5, steps_ = 0;
     double ema_acc_ = 3.5;
     bool is_tree_ = false;
     std::optional<mx::array> anchor_, position_, drafted_;
@@ -403,6 +408,8 @@ private:
             const size_t take = std::min(kChunk, prompt.size() - at);
             const bool cap_df = dflash_active_ && (at + take) > tail_start;
             model_.set_dflash_capture(cap_df);
+            if (at + take < prompt.size())
+                model_.prefetch_next(std::span<const uint32_t>(prompt).subspan(at + take, std::min(kChunk, prompt.size() - at - take)));
             logits = model_.forward(std::span<const uint32_t>(prompt).subspan(at, take));
             if (dflash_active_) {
                 if (!cap_df) {

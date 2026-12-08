@@ -296,8 +296,10 @@ keys:
   - name: rot_router
     value: ""
     doc: "Qwen3.5: router input from the rotated basis (A/B)"
+  - name: qsaunion
     value: ""
     doc: "Mac Qwen4 QSA prefill: blocks covered by the union of a row tile's selections (tiles of 16 / 32 / 64 rows)"
+  - name: qsaref
     value: ""
     doc: "Mac Qwen4 QSA prefill: run the MLX-op reference (selection-exact masked SDPA) instead of the device kernels"
   - name: route

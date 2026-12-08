@@ -1208,17 +1208,17 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
                           std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 
-// MT=32 grouped prefill directly from plain MLX [E, O, K/8] 4-bit weights (zero NAX expert repacking).
-inline mlx::core::array qwen4_moe_mlx_prefill(const mlx::core::array& x, const mlx::core::array& ids,
-                                              const mlx::core::array& wts,
-                                              const Qwen4ExpertBank& gate, const Qwen4ExpertBank& up,
-                                              const Qwen4ExpertBank& down, const mlx::core::array& shared_out,
-                                              const std::optional<mlx::core::array>& shared_w = std::nullopt) {
+// MT=32 grouped prefill directly from plain MLX [E, O, K/8] 4-bit weights (zero NAX expert repacking), in stages:
+// plan (sort routes by expert, 32-row tiles), gate/up + SwiGLU, down, combine.
+struct Qwen4MoePrefillPlan {
+    ExpertGroups grp;
+    mlx::core::array tiles, ntiles;
+    int n, topk, max_tiles;
+};
+
+inline Qwen4MoePrefillPlan qwen4_moe_mlx_prefill_plan(const mlx::core::array& ids, int E) {
     namespace mx = mlx::core;
-    const int n = x.shape(0), topk = ids.shape(1), K = x.shape(1), O_mid = gate.rows, O_out = down.rows;
-    const int E = gate.weight.shape(0), P = n * topk;
-    if (E > 256 || O_mid % 64 != 0 || O_out % 128 != 0 || K % 64 != 0)
-        throw std::invalid_argument("qwen4_moe_mlx_prefill: unsupported MoE dimensions");
+    const int n = ids.shape(0), topk = ids.shape(1), P = n * topk;
     ExpertGroups grp(ids);
     const int max_tiles = std::min(P, (P + 31) / 32 + E);
     static auto tiles_kernel = mx::fast::metal_kernel("tqllm_q4_moe_mlx_tiles", {"TQ_ROWS", "SIDS"}, {"TILES", "NTILES"}, R"METAL(
@@ -1256,14 +1256,21 @@ inline mlx::core::array qwen4_moe_mlx_prefill(const mlx::core::array& x, const m
                            {{max_tiles, 3}, {1}}, {mx::uint32, mx::uint32},
                            {256, 1, 1}, {256, 1, 1}, {{"E", E}, },
                            std::nullopt, false, mx::Device(mx::Device::gpu));
-    auto tiles = tr[0], ntiles = tr[1];
+    return {std::move(grp), tr[0], tr[1], n, topk, max_tiles};
+}
 
+inline mlx::core::array qwen4_moe_mlx_prefill_gu(const mlx::core::array& x, const Qwen4MoePrefillPlan& pl,
+                                                 const Qwen4ExpertBank& gate, const Qwen4ExpertBank& up, int probe = 0) {
+    namespace mx = mlx::core;
+    const int K = x.shape(1), O_mid = gate.rows, P = pl.n * pl.topk, topk = pl.topk, max_tiles = pl.max_tiles;
+    const auto& grp = pl.grp;
+    const auto& tiles = pl.tiles;
+    const auto& ntiles = pl.ntiles;
     const bool mxfp4 = gate.mode == "mxfp4";
     const mx::Dtype stype = mxfp4 ? mx::uint8 : mx::uint16;
     auto x16 = x.dtype() == mx::float16 ? mx::contiguous(x) : mx::contiguous(mx::astype(x, mx::float16));
     auto gb = mxfp4 ? *gate.scales : *gate.biases;
     auto ub = mxfp4 ? *up.scales : *up.biases;
-    auto db = mxfp4 ? *down.scales : *down.biases;
 
     static auto gu_kernel = mx::fast::metal_kernel(
         "tqllm_q4_moe_mlx_prefill_gu", {"X", "ORDER", "TILES", "NTILES", "WG", "SG", "BG", "WU", "SU", "BU"}, {"ACT"}, R"METAL(
@@ -1332,7 +1339,7 @@ inline mlx::core::array qwen4_moe_mlx_prefill(const mlx::core::array& x, const m
             const uint idx = tid + q * 128u, r = idx >> 4, c4 = idx & 15u;
             *(threadgroup half4*)(Xs + r * 64u + c4 * 4u) = xv_r[q];
         }
-        for (uint it = 0u; it < 4u; ++it) {
+        for (uint it = 0u; it < ((PROBE == 2 || (PROBE == 3 && st > 0u)) ? 0u : 4u); ++it) {
             const uint r = it * 16u + (tid >> 3), wg = wg_r[it], wu = wu_r[it];
             half4 vg0, vg1, vu0, vu1;
             if (MXFP4) {
@@ -1359,7 +1366,7 @@ inline mlx::core::array qwen4_moe_mlx_prefill(const mlx::core::array& x, const m
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (st + 1u < steps) { Q4M_GU_PREFETCH(st + 1u); }
-        op.run(at, bt, acc);
+        if (PROBE != 1) op.run(at, bt, acc);
     }
 #undef Q4M_GU_PREFETCH
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1386,14 +1393,25 @@ inline mlx::core::array qwen4_moe_mlx_prefill(const mlx::core::array& x, const m
     }
 )METAL",
         q4_moe_detail::nax_header());
-    auto act = gu_kernel({std::move(x16), grp.order, tiles, ntiles,
+    return gu_kernel({std::move(x16), grp.order, tiles, ntiles,
                           gate.weight, *gate.scales, gb,
                           up.weight, *up.scales, ub},
                          {{P, O_mid}}, {mx::float16},
                          {max_tiles * 128, O_mid / 64, 1}, {128, 1, 1},
                          {{"K", K}, {"N", O_mid}, {"GS", gate.group},
-                          {"TOPK", topk}, {"ST", stype}, {"MXFP4", int(mxfp4)}},
+                          {"TOPK", topk}, {"ST", stype}, {"MXFP4", int(mxfp4)}, {"PROBE", probe}},
                          std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+}
+
+inline mlx::core::array qwen4_moe_mlx_prefill_dn(const mlx::core::array& act, const Qwen4MoePrefillPlan& pl,
+                                                 const Qwen4ExpertBank& down, int probe = 0) {
+    namespace mx = mlx::core;
+    const int O_mid = act.shape(1), O_out = down.rows, P = pl.n * pl.topk, max_tiles = pl.max_tiles;
+    const auto& tiles = pl.tiles;
+    const auto& ntiles = pl.ntiles;
+    const bool mxfp4 = down.mode == "mxfp4";
+    const mx::Dtype stype = mxfp4 ? mx::uint8 : mx::uint16;
+    auto db = mxfp4 ? *down.scales : *down.biases;
 
     static auto dn_kernel = mx::fast::metal_kernel(
         "tqllm_q4_moe_mlx_prefill_dn", {"ACT", "TILES", "NTILES", "DW", "DS", "DB"}, {"DN"}, R"METAL(
@@ -1452,7 +1470,7 @@ inline mlx::core::array qwen4_moe_mlx_prefill(const mlx::core::array& x, const m
             const uint idx = tid + q * 128u, r = idx >> 4, c4 = idx & 15u;
             *(threadgroup half4*)(Xs + r * 64u + c4 * 4u) = xv_r[q];
         }
-        for (uint it = 0u; it < 8u; ++it) {
+        for (uint it = 0u; it < ((PROBE == 2 || (PROBE == 3 && st > 0u)) ? 0u : 8u); ++it) {
             const uint r = it * 16u + (tid >> 3), wd = wd_r[it];
             half4 vd0, vd1;
             if (MXFP4) {
@@ -1473,7 +1491,7 @@ inline mlx::core::array qwen4_moe_mlx_prefill(const mlx::core::array& x, const m
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (st + 1u < steps) { Q4M_DN_PREFETCH(st + 1u); }
-        op.run(at, bt, acc);
+        if (PROBE != 1) op.run(at, bt, acc);
     }
 #undef Q4M_DN_PREFETCH
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
@@ -1484,13 +1502,20 @@ inline mlx::core::array qwen4_moe_mlx_prefill(const mlx::core::array& x, const m
     }
 )METAL",
         q4_moe_detail::nax_header());
-    auto dn = dn_kernel({act, tiles, ntiles, down.weight, *down.scales, db},
+    return dn_kernel({act, tiles, ntiles, down.weight, *down.scales, db},
                         {{P, O_out}}, {mx::float16},
                         {max_tiles * 128, O_out / 128, 1}, {128, 1, 1},
                         {{"K", O_mid}, {"N", O_out}, {"GS", down.group},
-                         {"ST", stype}, {"MXFP4", int(mxfp4)}},
+                         {"ST", stype}, {"MXFP4", int(mxfp4)}, {"PROBE", probe}},
                         std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+}
 
+inline mlx::core::array qwen4_moe_mlx_prefill_combine(const mlx::core::array& dn, const Qwen4MoePrefillPlan& pl,
+                                                      const mlx::core::array& wts, const mlx::core::array& shared_out,
+                                                      const std::optional<mlx::core::array>& shared_w = std::nullopt) {
+    namespace mx = mlx::core;
+    const int n = pl.n, topk = pl.topk, O_out = dn.shape(1);
+    const auto& grp = pl.grp;
     auto sw_arr = shared_w ? mx::contiguous(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))
                            : shape_constant("q4_moe_sw1", {1}, [] { return mx::ones({1}, mx::float32); });
     static auto combine_kernel = mx::fast::metal_kernel(
@@ -1518,6 +1543,19 @@ inline mlx::core::array qwen4_moe_mlx_prefill(const mlx::core::array& x, const m
                           {total4, 1, 1}, {std::min(256, total4), 1, 1},
                           {{"O4", O_out / 4}, {"TOPK", topk}, {"HAS_SW", int(shared_w.has_value())}},
                           std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+}
+
+inline mlx::core::array qwen4_moe_mlx_prefill(const mlx::core::array& x, const mlx::core::array& ids,
+                                              const mlx::core::array& wts,
+                                              const Qwen4ExpertBank& gate, const Qwen4ExpertBank& up,
+                                              const Qwen4ExpertBank& down, const mlx::core::array& shared_out,
+                                              const std::optional<mlx::core::array>& shared_w = std::nullopt) {
+    const int K = x.shape(1), O_mid = gate.rows, O_out = down.rows, E = gate.weight.shape(0);
+    if (E > 256 || O_mid % 64 != 0 || O_out % 128 != 0 || K % 64 != 0)
+        throw std::invalid_argument("qwen4_moe_mlx_prefill: unsupported MoE dimensions");
+    const auto pl = qwen4_moe_mlx_prefill_plan(ids, E);
+    return qwen4_moe_mlx_prefill_combine(qwen4_moe_mlx_prefill_dn(qwen4_moe_mlx_prefill_gu(x, pl, gate, up), pl, down),
+                                         pl, wts, shared_out, shared_w);
 }
 
 // Deduplicated-expert mxfp4 / affine 4-bit MoE for 2 <= n <= 8 tokens: loads each unique expert once without threadgroup spills.
