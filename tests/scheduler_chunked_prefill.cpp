@@ -553,7 +553,10 @@ int main() {
         cfg.on_prefill_chunk = [&](int s, int c) {
             if (s == 1) {
                 s1_chunks = c;
-                if (c == 2) cancel_ready.wait();  // wait for stream thread to process chunk 1 publish and return false
+                if (c == 2) {
+                    cancel_ready.wait();  // wait for stream thread to process chunk 1 publish and return false
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));  // allow submit_stream to mark job->cancel = true
+                }
             }
         };
 

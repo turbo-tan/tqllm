@@ -10,6 +10,8 @@ RTX 5060 Ti 16 GB (sm_120), and GB10 (sm_121), with multi-threaded prompt parkin
 and WebP vision support.
 
 ### New
+- Built-in `tqChat` web UI served at `/` (`tools/serve/chat.html`): dark/light theme, live token/speed telemetry,
+  looped-model controls, and multi-answer Arena Room with 3-way judge synthesis.
 - Vision: WebP image decoding and format reporting on decode errors (#174).
 - Looped Qwen4 models: T=2/3 looped execution and self-speculation support (`tqllm/v3-loop`).
 - Prompt parking: multi-threaded `copy_wide` for parked states and host copies (RTX 3090 131K park copy
