@@ -263,13 +263,18 @@ inline ResidentNoBorrowChoice pick_resident_no_borrow_chunk(
     return {};
 }
 
+// A plan that borrows leaves this much spare: it does not count every allocation (RTX 3090, a chat read again after an
+// edited reply: 2022 MB planned, 2134 MB free after 3 banks, out of memory in a recurrent layer). The chunk, and so the
+// text, stay as planned. Small cards size their banks their own way.
+inline size_t borrow_spare_bytes(const PrefillPlan & p, bool small_card) { return p.release && !small_card ? size_t(384) << 20 : 0; }
+
 // the plan's own two numbers, as the shared bank arithmetic names them
 inline int banks_to_borrow(const PrefillPlan & p, const std::vector<size_t> & bank_bytes_lru, BorrowMode mode, int count = 0) {
     return banks_to_borrow(p.release, bank_bytes_lru, mode, count);
 }
 inline std::vector<int> borrow_banks(BankLedger & ledger, const PrefillPlan & p, BorrowMode mode, int count = 0,
-                                     const std::vector<int> & bankless = {}) {
-    return ledger.borrow(p.release, mode, count, p.need, bankless);
+                                     const std::vector<int> & bankless = {}, size_t spare_bytes = 0) {
+    return ledger.borrow(p.release, mode, count, p.need, bankless, spare_bytes);
 }
 
 }  // namespace tqllm

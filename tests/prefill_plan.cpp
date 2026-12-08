@@ -76,6 +76,18 @@ int main() {
     threw = false; try { banks_to_borrow(prefill_plan(s, tuning(32768), 30892, 0), std::vector<size_t>(2, 274 * MB), BorrowMode::Auto); } catch (const std::runtime_error &) { threw = true; }
     expect(threw, "auto with too few banks reports the shortfall instead of starting");
 
+    // 3b. a borrow leaves spare room above the plan (the 12-08 edited-reply OOM: 112 MB spare was not enough)
+    {
+        PrefillPlan p; p.need = 2022 * MB; p.release = 1136 * MB;
+        MockDevice dev(24576 * MB, 416 * MB, 24576 * MB - 40 * 416 * MB - 886 * MB, 40);  // 886 MB free beside 40 banks
+        BankLedger ledger(dev.ops());
+        const auto got = borrow_banks(ledger, p, BorrowMode::Auto, 0, {}, borrow_spare_bytes(p, false));
+        expect(dev.free() >= p.need + (size_t(384) << 20) && got.size() == 4, "one more bank than the plan's 3, for the spare room");
+        expect(borrow_spare_bytes(p, true) == 0 && borrow_spare_bytes(PrefillPlan{}, false) == 0, "no spare on a small card or without a borrow");
+        MockDevice tight(3 * 416 * MB + 2100 * MB, 416 * MB, 2100 * MB - 886 * MB, 3);
+        BankLedger l2(tight.ops());
+        expect(borrow_banks(l2, p, BorrowMode::Auto, 0, {}, borrow_spare_bytes(p, false)).size() == 3, "every bank lent: the spare is not a failure");
+    }
     // 4. the request order on a 24 GB mock: borrow, hold the buffers, release them, refill
     {
         MockDevice dev(24 * size_t(1024) * MB, 274 * MB, 8500 * MB, 48);  // 13.1 GB banks + 8.5 GB fixed -> 2.3 GB free

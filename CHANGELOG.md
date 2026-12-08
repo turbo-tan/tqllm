@@ -3,6 +3,11 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## 3.0.1 (2026-12-08)
+
+- Fixed: on a 24 GB GPU that also drives a display, editing or regenerating an earlier turn of a chat could return an
+  out-of-memory error. A prompt read that borrows expert banks now leaves spare memory above its plan.
+
 ## 3.0.0 (2026-12-08)
 
 Major performance, stability, and exact-parity release on top of 2.2.0 across RTX 3090 (sm_86), Tesla V100 (sm_70),
@@ -37,8 +42,8 @@ and WebP vision support.
 
 ### Known Issues
 - 24 GB GPU driving a display at `262K` context: editing or regenerating an earlier turn in a multi-turn chat
-  can return an out-of-memory error (`64 MiB` temporary device buffer). Workaround: lower `--slots` (e.g.
-  `--slots 208`); fix planned for a point release.
+  can return an out-of-memory error (`64 MiB` temporary device buffer). Workaround: add the line `slots=208` to the
+  model's `.tqfn` manifest (there is no command-line option). Fixed in 3.0.1.
 
 ## 2.2.0 (2026-12-07)
 
