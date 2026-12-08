@@ -14,18 +14,21 @@ namespace {
 int failures = 0;
 void check(bool ok, const std::string & what) { if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what.c_str()); ++failures; } }
 
-struct Card { double total, weights, per_tok; };  // bytes
+struct Card {
+    double total, weights, per_tok;  // bytes
+    bool fit_lossy = true;
+};
 // noise: added to the free reading of load number i (page cache on unified memory moving between loads)
 std::vector<double> noise;
 int n_load = 0;
 tqllm::SplitLoad load(const Card & c, uint32_t ctx) {
     const double need = c.weights + double(ctx) * c.per_tok;
-    if (need > c.total) return {false, 0, uint64_t(c.total)};
+    if (need > c.total) return {false, 0, uint64_t(c.total), c.fit_lossy};
     const double nz = size_t(n_load) < noise.size() ? noise[n_load] : 0;
-    return {true, uint64_t(std::min(c.total, c.total - need + nz)), uint64_t(c.total)};
+    return {true, uint64_t(std::min(c.total, c.total - need + nz)), uint64_t(c.total), c.fit_lossy};
 }
 struct Result { tqllm::SplitFitStep last; int loads = 0; std::string error; };
-Result run(const std::vector<Card> & cards, uint32_t asked, uint32_t min_ctx, uint64_t margin, bool lossy = true) {
+Result run(const std::vector<Card> & cards, uint32_t asked, uint32_t min_ctx, uint64_t margin) {
     tqllm::SplitFit fit(asked, min_ctx, margin);
     Result r;
     n_load = 0;
@@ -35,7 +38,7 @@ Result run(const std::vector<Card> & cards, uint32_t asked, uint32_t min_ctx, ui
         for (const auto & c : cards) seen.push_back(load(c, ctx));
         ++r.loads;
         ++n_load;
-        r.last = fit.next(ctx, seen, lossy);
+        r.last = fit.next(ctx, seen);
         if (r.last.kind == tqllm::SplitFitStep::fail) { r.error = fit.failure(ctx); return r; }
         if (r.last.kind == tqllm::SplitFitStep::keep) return r;
         ctx = r.last.ctx;
@@ -114,27 +117,39 @@ int main() {
         check(r.error.find("rank 0") != std::string::npos && r.error.find("rank 1") != std::string::npos, "the error names both ranks");
         check(r.error.find("4096") != std::string::npos, "the error names the smallest context tried");
     }
-    {   // -fitl off: the asked context is kept when it fits and refused after that one load when it does not, before any
-        // load at a shorter context; the error names the asked context, each rank's reading and -fitl off
-        const auto kept = run(q8, 65536, 4096, margin, false);
+    {   // Only the rank that fits has -fitl off. Its setting must also stop the rank that needed the retry.
+        const uint32_t asked = 150000 / 1024 * 1024;
+        std::vector<Card> tight = {{24e9, 14.6e9, 60000}, {24e9, 14.0e9, 60000}};
+        const auto on = run(tight, asked, 4096, margin);
+        check(on.last.kind == tqllm::SplitFitStep::keep && on.last.ctx < asked && on.loads > 1,
+              "both ranks at -fitl on: a shorter context is loaded and kept");
+        tight[1].fit_lossy = false;
+        const auto kept = run(tight, 65536, 4096, margin);
         check(kept.last.kind == tqllm::SplitFitStep::keep && kept.last.ctx == 65536 && kept.loads == 1,
               "-fitl off: the asked context fits, kept after one load");
-        const uint32_t asked = 150000 / 1024 * 1024;
-        const std::vector<Card> tight = {{24e9, 14.6e9, 60000}, {24e9, 14.4e9, 60000}};
-        const auto on = run(tight, asked, 4096, margin, true);
-        check(on.last.kind == tqllm::SplitFitStep::keep && on.last.ctx < asked, "-fitl on: a shorter context is loaded and kept");
-        const auto off = run(tight, asked, 4096, margin, false);
-        std::printf("-fitl off, short of the margin: %s\n", off.error.c_str());
-        check(off.last.kind == tqllm::SplitFitStep::fail && off.loads == 1, "-fitl off: refused after the asked load, no shorter load");
+        const auto off = run(tight, asked, 4096, margin);
+        std::printf("rank 1 veto: %s\n", off.error.c_str());
+        check(off.last.kind == tqllm::SplitFitStep::fail && off.loads == 1,
+              "only rank 1 at -fitl off: refuse the retry after one load");
         check(off.error.find(std::to_string(asked)) != std::string::npos && off.error.find("-fitl off") != std::string::npos &&
-              off.error.find("rank 0") != std::string::npos && off.error.find("rank 1") != std::string::npos,
-              "-fitl off: the error names the asked context, both ranks and -fitl off");
+              off.error.find("rank 0:") != std::string::npos && off.error.find("(-fitt margin)") != std::string::npos &&
+              off.error.find("rank 1: fits") != std::string::npos, "the error names the failed rank and the rank that fits");
         check(off.error.find("(-fitc)") == std::string::npos, "-fitl off: the error does not claim -fitc was reached");
-        const std::vector<Card> big = {{24e9, 23.8e9, 60000}, {24e9, 22e9, 60000}};
-        const auto oom = run(big, 131072, 4096, margin, false);
+        std::reverse(tight.begin(), tight.end());
+        const auto off_first = run(tight, asked, 4096, margin);
+        check(off_first.last.kind == tqllm::SplitFitStep::fail && off_first.loads == 1,
+              "only rank 0 at -fitl off: refuse the retry after one load");
+    }
+    {
+        const std::vector<Card> big = {{24e9, 23.8e9, 60000}, {24e9, 22e9, 60000, false}};
+        const auto oom = run(big, 131072, 4096, margin);
         check(oom.last.kind == tqllm::SplitFitStep::fail && oom.loads == 1 &&
               oom.error.find("out of memory while loading") != std::string::npos,
               "-fitl off: out of memory at the asked context is refused at once, with the rank's reading");
+        const auto floor = run(big, 4096, 4096, margin);
+        check(floor.last.kind == tqllm::SplitFitStep::fail && floor.loads == 1 &&
+              floor.error.find("(-fitc)") != std::string::npos && floor.error.find("drop -fitl off") == std::string::npos,
+              "at the minimum context: dropping -fitl off cannot allow a shorter load");
     }
     std::puts(failures ? "split fit: FAILED" : "split fit: OK");
     return failures ? 1 : 0;
