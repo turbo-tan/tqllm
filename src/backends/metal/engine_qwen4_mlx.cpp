@@ -396,7 +396,8 @@ private:
         last_kv_need_ = need_kv;
         model_.reserve_kv(int(need_kv));
         const auto t0 = Clock::now();
-        const size_t kChunk = 2048;
+        const auto max_ws = std::get<size_t>(mx::device_info(mx::Device::gpu).at("max_recommended_working_set_size"));
+        const size_t kChunk = max_ws >= (size_t(28) << 30) ? 4096 : 2048;
         mx::set_cache_limit(size_t(3072) << 20);
         mx::array logits(0.0f);
         std::optional<mx::array> prev_h;
