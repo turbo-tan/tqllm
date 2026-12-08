@@ -98,7 +98,7 @@ static void run() {
         // compute stream AND on cudaStreamPerThread, with NO host cudaDeviceSynchronize() between drip, prepare, and read.
         cudaStream_t compute = nullptr;
         check(cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking));
-        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(64) << 20, source, nullptr);
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(64) << 20, source, compute);
         cache.set_prepacked([&](int l, int id) { return blocks[size_t(l) * experts + id]; }, true);
         std::vector<char> got;
         for (int iter = 0; iter < 16; ++iter) {
@@ -106,11 +106,11 @@ static void run() {
             const int base = (iter * 2) % experts;
             const int e0 = base, e1 = (base + 1) % experts, e2 = (base + 2) % experts, e3 = (base + 3) % experts;
             cache.release_bank(l);
-            cache.prepare(l, {e0}, compute);  // async miss on internal own_miss
+            cache.prepare(l, {e0});  // async miss on internal own_miss
             cache.queue_refill(l, {e1, e2, e3});
             cache.drip_refill(SIZE_MAX / 4);  // must wait s.drip on s.miss_done without host sync
             const std::vector<int> ids{e0, e1, e2, e3};
-            const auto slot = cache.prepare(l, ids, compute);  // must wait compute and cudaStreamPerThread on drip_done/miss_done
+            const auto slot = cache.prepare(l, ids);  // must wait compute and cudaStreamPerThread on drip_done/miss_done
             const auto lay = cache.bank_layout(l);
             const cudaStream_t reader = (iter & 2) ? cudaStreamPerThread : compute;
             for (size_t i = 0; i < ids.size(); ++i) {
