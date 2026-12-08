@@ -44,22 +44,30 @@ inline mlx::core::array qsa_pf_select_ref(const mlx::core::array& qi, const mlx:
     return mx::slice(bm, {0, 0}, {n, nb});
 }
 
-// device scores [n, nbp] FP32 (nbp = nb rounded up to 128; columns past nb are scores of zero keys), n a multiple of 8
-inline mlx::core::array qsa_pf_scores(const mlx::core::array& qi, const mlx::core::array& blocks, int nb) {
+inline mlx::core::array qsa_pf_pack_blocks(const mlx::core::array& blocks, int nb) {
     namespace mx = mlx::core;
-    const int n = qi.shape(0), nbp = (nb + 127) / 128 * 128;
-    if (n % 8 || qi.ndim() != 3 || qi.shape(1) != kQsaHeads || qi.shape(2) != kQsaDim)
-        throw std::invalid_argument("qsa_pf_scores: [n % 8 == 0, 4, 128] queries");
+    const int nbp = (nb + 127) / 128 * 128;
     auto bk = mx::astype(mx::astype(mx::slice(blocks, {0, 0}, {nb, kQsaDim}), mx::bfloat16), mx::float32);
     if (nbp > nb) bk = mx::pad(bk, {{0, nbp - nb}, {0, 0}});
-    bk = mx::transpose(bk);  // [128, nbp]: fragments load rows
+    return mx::contiguous(mx::transpose(bk));  // [128, nbp]: fragments load rows
+}
+
+// device scores [n, nbp] FP32 (nbp = nb rounded up to 128; columns past nb are scores of zero keys), n a multiple of 8;
+// if causal_start >= 0, tiles whose first block lies strictly past the causal window of all 8 rows early-exit.
+inline mlx::core::array qsa_pf_scores_packed(const mlx::core::array& qi, const mlx::core::array& bk, int nbp, int causal_start = -1) {
+    namespace mx = mlx::core;
+    const int n = qi.shape(0);
+    if (n % 8 || qi.ndim() != 3 || qi.shape(1) != kQsaHeads || qi.shape(2) != kQsaDim)
+        throw std::invalid_argument("qsa_pf_scores: [n % 8 == 0, 4, 128] queries");
     static auto kernel = mx::fast::metal_kernel("tqllm_qsa_pf_scores", {"Q", "BLK", "P", "INV"}, {"S"}, R"METAL(
     // a threadgroup: 8 rows x 128 blocks, dims staged 32 at a time; a simdgroup: 8 rows x 32 blocks, the 4 heads in
     // their own accumulators
     const uint sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
     const uint r0 = threadgroup_position_in_grid.y * 8u;
     const uint NBP = uint(P[0]);
+    const int CSTART = P[1];
     const uint bt0 = threadgroup_position_in_grid.x * 128u;
+    if (CSTART >= 0 && bt0 * 4u > uint(CSTART) + r0 + 7u) return;
     threadgroup float As[32 * 32];   // [head * 8 + row][dim]
     threadgroup float Bs[32 * 128];  // [dim][block]
     simdgroup_float8x8 acc[4][4];
@@ -101,11 +109,16 @@ inline mlx::core::array qsa_pf_scores(const mlx::core::array& qi, const mlx::cor
         simdgroup_store(o, S + size_t(r0) * NBP + b0 + 8u * uint(j), NBP);
     }
 )METAL", "#include <metal_simdgroup_matrix>\n");
-    const int32_t p = nbp;
+    const int32_t p[2] = {nbp, causal_start};
     const float inv = 1.0f / std::sqrt(float(kQsaDim));
-    return kernel({mx::contiguous(mx::astype(qi, mx::float32)), mx::contiguous(bk), mx::array(&p, {1}, mx::int32), mx::array(&inv, {1}, mx::float32)},
+    return kernel({mx::contiguous(mx::astype(qi, mx::float32)), bk, mx::array(p, {2}, mx::int32), mx::array(&inv, {1}, mx::float32)},
                   {{n, nbp}}, {mx::float32}, {nbp, n / 8, 1}, {128, 1, 1}, {},
                   std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+}
+
+inline mlx::core::array qsa_pf_scores(const mlx::core::array& qi, const mlx::core::array& blocks, int nb) {
+    const int nbp = (nb + 127) / 128 * 128;
+    return qsa_pf_scores_packed(qi, qsa_pf_pack_blocks(blocks, nb), nbp, -1);
 }
 
 // per row its picked blocks as a bitmap [n, W] uint32 (bit b of word b / 32); rows of the scores sc [n, nbp] at
@@ -421,10 +434,11 @@ inline mlx::core::array qsa_pf_bitmaps(const QsaRows& qrows, int start, int m, i
     const int group = std::max(16, std::min(mp, (int((64ll << 20) / (4ll * nbp)) / 16) * 16));
     auto qi = mx::slice(qrows.q, {0, 0, 0}, {m, kQsaHeads, kQsaDim});
     if (mp > m) qi = mx::pad(qi, {{0, mp - m}, {0, 0}, {0, 0}});
+    auto bk = qsa_pf_pack_blocks(qrows.blocks, nb);
     std::vector<mx::array> parts;
     for (int r0 = 0; r0 < mp; r0 += group) {
         const int r1 = std::min(mp, r0 + group);
-        auto sc = qsa_pf_scores(mx::slice(qi, {r0, 0, 0}, {r1, kQsaHeads, kQsaDim}), qrows.blocks, nb);
+        auto sc = qsa_pf_scores_packed(mx::slice(qi, {r0, 0, 0}, {r1, kQsaHeads, kQsaDim}), bk, nbp, start + r0);
         parts.push_back(qsa_pf_select(sc, start + r0, std::max(0, std::min(m, r1) - r0), nb, W));
     }
     return parts.size() == 1 ? parts[0] : mx::concatenate(parts, 0);

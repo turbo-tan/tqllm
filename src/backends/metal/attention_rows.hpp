@@ -42,6 +42,13 @@ inline mlx::core::array prefill_attention_rows(const mlx::core::array& q16, cons
     return mx::concatenate(parts, 2);
 }
 
+inline void warm_prefill_attention_rows(int heads, int kvheads, int hd) {
+    namespace mx = mlx::core;
+    if (hd != 256) return;
+    auto qs = mx::zeros({1, heads, 16, hd}, mx::float16), kvs = mx::zeros({1, kvheads, 32, hd}, mx::float16);
+    mx::eval(mx::fast::scaled_dot_product_attention(qs, kvs, kvs, 1.0f / std::sqrt(float(hd)), "", mx::ones({16, 32}, mx::bool_)));
+}
+
 // tree: the token-tree verify's [n, n] ancestor mask (decode_attention_bf16). exact_rows (verify): 17-32 rows run as
 // decode calls of at most 16 rows (rows 0-15 over the keys up to row 15, the rest over all), so every row equals its
 // one-row step bit for bit as at 16 rows; without it (a prefill chunk) they take the prefill attention as before

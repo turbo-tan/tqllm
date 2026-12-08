@@ -1947,7 +1947,7 @@ void Qwen4::warm_up(int verify_rows) {
     impl_->no_eval = false;
     impl_->dflash_capture = false;
     reset();
-    reserve_kv(std::max(verify_rows + 8, 72));
+    reserve_kv(std::max(verify_rows + 8, 1032));
     {
         const uint32_t tok = 1;
         auto l1 = impl_->forward({&tok, 1}, false);
@@ -1964,18 +1964,16 @@ void Qwen4::warm_up(int verify_rows) {
             mx::eval(verify_tree_device(tids, pars, vb));
         }
     }
-    for (int pwn : {42, 60, 68}) {
+    for (int pwn : {68, 1024}) {  // warm short tail + >=1024 fused SDPA / HC-epilogue / qsa_rows prefill pipelines
         reset();
         impl_->dflash_capture = !impl_->dflash_layers.empty();
-        std::vector<uint32_t> pw(size_t(pwn), 1u);
-        mx::eval(impl_->forward(pw, false));
+        mx::eval(impl_->forward(std::vector<uint32_t>(size_t(pwn), 1u), false));
     }
     impl_->dflash_capture = false;
     if (impl_->draft_lm_head) mx::eval(draft_lm_head_matmul(mx::zeros({std::max(1, verify_rows - 1), impl_->hidden}, mx::bfloat16)));
+    warm_prefill_attention_rows(impl_->heads, impl_->kvheads, impl_->hd);
     if (impl_->qsa_min > 0 && impl_->hd == 256) {
-        auto q = mx::zeros({1, impl_->heads, 64, 256}, mx::bfloat16), kv = mx::zeros({1, impl_->kvheads, 3072, 256}, mx::bfloat16);
-        QsaRows qr{mx::zeros({64, kQsaHeads, kQsaDim}, mx::float32), mx::zeros({3072 / kQsaBlock, kQsaDim}, mx::float16), impl_->qsa_min};
-        mx::eval(prefill_attention_qsa(q, kv, kv, 1.0f / std::sqrt(256.0f), 3072, qr, 3008));
+        auto kv = mx::zeros({1, impl_->kvheads, 3072, 256}, mx::bfloat16);
         for (int qn : {6, 8}) {
             auto qd = mx::zeros({1, impl_->heads, qn, 256}, mx::float32);
             QsaRows qrd{mx::zeros({qn, kQsaHeads, kQsaDim}, mx::float32), mx::zeros({3072 / kQsaBlock, kQsaDim}, mx::float16), 1024};
