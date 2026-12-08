@@ -169,86 +169,33 @@ __global__ void __launch_bounds__(256) u4h_topk16_k(const uint8_t * w4, const __
 template <int ITEMS>
 __global__ void __launch_bounds__(256) u4h_topk16_merge_k(const float * cv, const uint32_t * ci, int ncand,
                                                           float * vals, uint32_t * idx) {
-    __shared__ float sv[8][16];
-    __shared__ uint32_t si[8][16];
-    const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const float * v = cv + int64_t(row) * ncand;
-    const uint32_t * ix = ci + int64_t(row) * ncand;
-    float mv[ITEMS];
-    uint32_t mi[ITEMS];
-    const int base = warp * 32 * ITEMS;
-#pragma unroll
-    for (int j = 0; j < ITEMS; ++j) {
-        const int i = base + lane + j * 32;
-        mv[j] = i < ncand ? v[i] : -CUDART_INF_F;
-        mi[j] = i < ncand ? ix[i] : 0xffffffffu;
+    const int row = blockIdx.x;
+    tqllm_cuda::u4h_topk16_merge_body<ITEMS>(cv, ci, ncand, row, vals + int64_t(row) * 16, idx + int64_t(row) * 16);
+}
+
+inline int topk16_nchunks(int rows) {
+    static const int sm_aligned_chunks = [] {
+        int dev = 0, sms = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0 && sms <= kTopkChunks)
+            return std::min(kTopkChunks, (kTopkChunks / sms) * sms);
+        return kTopkChunks;
+    }();
+    return std::min(sm_aligned_chunks, (rows + 16 * 2 - 1) / (16 * 2));
+}
+
+template <int FMT, bool DT, int MT = 2>
+int launch_u4h_topk16_batch(const uint8_t * w, const __half2 * sm, const __half * xh, int rows, int k, int nc,
+                            float * cv, uint32_t * ci, cudaStream_t s) {
+    const int nchunks = topk16_nchunks(rows);
+    if (nc <= 8) {
+        tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_topk16_k<FMT, DT, MT, 1>), 256);
+        u4h_topk16_k<FMT, DT, MT, 1><<<nchunks, 256, 0, s>>>(w, sm, xh, rows, k, nc, cv, ci, nchunks);
+    } else {
+        tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_topk16_k<FMT, DT, MT, 2>), 256);
+        u4h_topk16_k<FMT, DT, MT, 2><<<nchunks, 256, 0, s>>>(w, sm, xh, rows, k, nc, cv, ci, nchunks);
     }
-    float lv = CUDART_INF_F;
-    uint32_t li = 0xffffffffu;
-    for (int r = 0; r < 16; ++r) {
-        float bv = -CUDART_INF_F;
-        uint32_t bi = 0xffffffffu;
-#pragma unroll
-        for (int j = 0; j < ITEMS; ++j) {
-            const float a = mv[j];
-            const uint32_t id = mi[j];
-            if ((a < lv || (a == lv && id > li)) && (a > bv || (a == bv && id < bi))) {
-                bv = a;
-                bi = id;
-            }
-        }
-        for (int o = 16; o; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            if (ov > bv || (ov == bv && oi < bi)) {
-                bv = ov;
-                bi = oi;
-            }
-        }
-        if (lane == 0) { sv[warp][r] = bv; si[warp][r] = bi; }
-        lv = bv;
-        li = bi;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        float c_v[4];
-        uint32_t c_i[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int k2 = lane + j * 32;
-            c_v[j] = sv[k2 >> 4][k2 & 15];
-            c_i[j] = si[k2 >> 4][k2 & 15];
-        }
-        float glv = CUDART_INF_F;
-        uint32_t gli = 0xffffffffu;
-        for (int r = 0; r < 16; ++r) {
-            float bv = -CUDART_INF_F;
-            uint32_t bi = 0xffffffffu;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float a = c_v[j];
-                const uint32_t id = c_i[j];
-                if ((a < glv || (a == glv && id > gli)) && (a > bv || (a == bv && id < bi))) {
-                    bv = a;
-                    bi = id;
-                }
-            }
-            for (int o = 16; o; o >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
-                if (ov > bv || (ov == bv && oi < bi)) {
-                    bv = ov;
-                    bi = oi;
-                }
-            }
-            if (lane == 0) {
-                vals[int64_t(row) * 16 + r] = bv;
-                idx[int64_t(row) * 16 + r] = bi;
-            }
-            glv = bv;
-            gli = bi;
-        }
-    }
+    return nchunks;
 }
 
 template <int FMT, bool DT>
@@ -258,31 +205,36 @@ void launch_u4h_topk16_impl(const uint8_t * w, const __half2 * sm, const __half 
     if (rows <= 0 || k <= 0 || ncols < 1) throw std::invalid_argument("u4h_topk16: invalid shape");
     if ((FMT == 2 && k % 256) || (k % 64)) throw std::invalid_argument("u4h_topk16: incompatible k");
     if (DT && k % 128) throw std::invalid_argument("u4h_topk16: tiled requires k % 128 == 0");
-    static const int sm_aligned_chunks = [] {
-        int dev = 0, sms = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0 && sms <= kTopkChunks)
-            return std::min(kTopkChunks, (kTopkChunks / sms) * sms);
-        return kTopkChunks;
-    }();
-    constexpr int MT = 2;
-    const int nchunks = std::min(sm_aligned_chunks, (rows + 16 * MT - 1) / (16 * MT));
+    const int nchunks = topk16_nchunks(rows);
     auto * cv = static_cast<float *>(scratch);
     auto * ci = reinterpret_cast<uint32_t *>(cv + size_t(std::min(16, ncols)) * nchunks * 16);
     for (int b = 0; b < ncols; b += 16) {
         const int nc = std::min(16, ncols - b);
-        const __half * xb = xh + size_t(b) * k;
-        float * vb = vals + size_t(b) * 16;
-        uint32_t * ib = idx + size_t(b) * 16;
-        if (nc <= 8) {
-            tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_topk16_k<FMT, DT, MT, 1>), 256);
-            u4h_topk16_k<FMT, DT, MT, 1><<<nchunks, 256, 0, s>>>(w, sm, xb, rows, k, nc, cv, ci, nchunks);
-        } else {
-            tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_topk16_k<FMT, DT, MT, 2>), 256);
-            u4h_topk16_k<FMT, DT, MT, 2><<<nchunks, 256, 0, s>>>(w, sm, xb, rows, k, nc, cv, ci, nchunks);
-        }
-        u4h_topk16_merge_k<16><<<nc, 256, 0, s>>>(cv, ci, nchunks * 16, vb, ib);
+        launch_u4h_topk16_batch<FMT, DT>(w, sm, xh + size_t(b) * k, rows, k, nc, cv, ci, s);
+        u4h_topk16_merge_k<16><<<nc, 256, 0, s>>>(cv, ci, nchunks * 16, vals + size_t(b) * 16, idx + size_t(b) * 16);
     }
+}
+
+template <int FMT, bool DT>
+int launch_u4h_topk16_chunks_impl(const uint8_t * w, const __half2 * sm, const __half * xh, int rows, int k, int ncols,
+                                  void * scratch, cudaStream_t s) {
+    tqllm::require_mma("u4h_topk16_chunks");
+    if (rows <= 0 || k <= 0 || ncols < 1 || ncols > 16) throw std::invalid_argument("u4h_topk16_chunks: invalid shape");
+    if ((FMT == 2 && k % 256) || (k % 64)) throw std::invalid_argument("u4h_topk16_chunks: incompatible k");
+    if (DT && k % 128) throw std::invalid_argument("u4h_topk16_chunks: tiled requires k % 128 == 0");
+    const int nchunks = topk16_nchunks(rows);
+    auto * cv = static_cast<float *>(scratch);
+    auto * ci = reinterpret_cast<uint32_t *>(cv + size_t(ncols) * nchunks * 16);
+    static const int env_mt = std::getenv("TQLLM_TOPK_MT") ? std::atoi(std::getenv("TQLLM_TOPK_MT")) : 0;
+    if constexpr (FMT == 2 && DT) {
+        if (env_mt == 1)
+            launch_u4h_topk16_batch<FMT, DT, 1>(w, sm, xh, rows, k, ncols, cv, ci, s);
+        else
+            launch_u4h_topk16_batch<FMT, DT, 2>(w, sm, xh, rows, k, ncols, cv, ci, s);
+    } else {
+        launch_u4h_topk16_batch<FMT, DT, 2>(w, sm, xh, rows, k, ncols, cv, ci, s);
+    }
+    return nchunks * 16;
 }
 
 }  // namespace
@@ -304,6 +256,19 @@ void k3_topk16(const uint8_t * w3, const uint8_t * kr, const __half * xh, int ro
     const auto * sm = reinterpret_cast<const __half2 *>(kr);
     if (tiled) launch_u4h_topk16_impl<2, true>(w3, sm, xh, rows, k, ncols, vals, idx, scratch, s);
     else launch_u4h_topk16_impl<2, false>(w3, sm, xh, rows, k, ncols, vals, idx, scratch, s);
+}
+
+int u4h_topk16_chunks(const uint8_t * w4, const __half2 * sm, const __half * xh, int rows, int k, int ncols,
+                      void * scratch, cudaStream_t s, bool tiled) {
+    return tiled ? launch_u4h_topk16_chunks_impl<0, true>(w4, sm, xh, rows, k, ncols, scratch, s)
+                 : launch_u4h_topk16_chunks_impl<0, false>(w4, sm, xh, rows, k, ncols, scratch, s);
+}
+
+int k3_topk16_chunks(const uint8_t * w3, const uint8_t * kr, const __half * xh, int rows, int k, int ncols,
+                     void * scratch, cudaStream_t s, bool tiled) {
+    const auto * sm = reinterpret_cast<const __half2 *>(kr);
+    return tiled ? launch_u4h_topk16_chunks_impl<2, true>(w3, sm, xh, rows, k, ncols, scratch, s)
+                 : launch_u4h_topk16_chunks_impl<2, false>(w3, sm, xh, rows, k, ncols, scratch, s);
 }
 
 }  // namespace tqllm_cuda

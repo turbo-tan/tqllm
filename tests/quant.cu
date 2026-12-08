@@ -1569,6 +1569,16 @@ int main() {
             float max_l = 0.f, max_i = 0.f;
             for (size_t i = 0; i < a0.size(); ++i) max_l = std::max(max_l, std::fabs(__half2float(a0[i]) - __half2float(a1[i])));
             for (size_t i = 0; i < b0.size(); ++i) max_i = std::max(max_i, std::fabs(b0[i] - b1[i]));
+            for (int c = 0; c < nc; ++c) {
+                tqllm_cuda::i8h_matvec_fast_split(dw, dsc, dx + size_t(c) * cols, dl0, di0, lr, st, cols, 1, nullptr);
+                auto l1 = host(dl0, lr); auto i1 = host(di0, st);
+                if (std::memcmp(l1.data(), a0.data() + size_t(c) * lr, size_t(lr) * sizeof(__half)) != 0 ||
+                    std::memcmp(i1.data(), b0.data() + size_t(c) * st, size_t(st) * sizeof(float)) != 0) ++failures;
+                tqllm_cuda::i8h_mma_split_k4(dw, dsc, dx + size_t(c) * cols, dl1, di1, lr, st, cols, 1, nullptr);
+                auto m1 = host(dl1, lr); auto mi1 = host(di1, st);
+                if (std::memcmp(m1.data(), a1.data() + size_t(c) * lr, size_t(lr) * sizeof(__half)) != 0 ||
+                    std::memcmp(mi1.data(), b1.data() + size_t(c) * st, size_t(st) * sizeof(float)) != 0) ++failures;
+            }
             if (max_l > 5e-3f || max_i > 5e-3f) ++failures;
             std::printf("i8h_mma_split_k4 check: max_l=%.2e max_i=%.2e %s\n", max_l, max_i, (max_l <= 5e-3f && max_i <= 5e-3f) ? "OK" : "FAIL");
             cudaFree(dw); cudaFree(dsc); cudaFree(dx); cudaFree(dl0); cudaFree(dl1); cudaFree(di0); cudaFree(di1);
@@ -1592,8 +1602,19 @@ int main() {
             tqllm_cuda::i8h_gate_up_swiglu(dwg, dsg, dwu, dsu, dx, dy0, dh0, rows, cols, nc, nullptr);
             tqllm_cuda::i8h_mma_swiglu(dwg, dsg, dwu, dsu, dx, dy1, dh1, rows, cols, nc, nullptr);
             auto y0 = host(dy0, size_t(nc) * rows), y1 = host(dy1, size_t(nc) * rows);
+            auto h0 = host(dh0, size_t(nc) * rows), h1 = host(dh1, size_t(nc) * rows);
             float max_y = 0.f;
             for (size_t i = 0; i < y0.size(); ++i) max_y = std::max(max_y, std::fabs(y0[i] - y1[i]));
+            for (int c = 0; c < nc; ++c) {
+                tqllm_cuda::i8h_gate_up_swiglu(dwg, dsg, dwu, dsu, dx + size_t(c) * cols, dy0, dh0, rows, cols, 1, nullptr);
+                auto s0 = host(dy0, rows); auto sh0 = host(dh0, rows);
+                if (std::memcmp(s0.data(), y0.data() + size_t(c) * rows, size_t(rows) * sizeof(float)) != 0 ||
+                    std::memcmp(sh0.data(), h0.data() + size_t(c) * rows, size_t(rows) * sizeof(__half)) != 0) ++failures;
+                tqllm_cuda::i8h_mma_swiglu(dwg, dsg, dwu, dsu, dx + size_t(c) * cols, dy1, dh1, rows, cols, 1, nullptr);
+                auto s1 = host(dy1, rows); auto sh1 = host(dh1, rows);
+                if (std::memcmp(s1.data(), y1.data() + size_t(c) * rows, size_t(rows) * sizeof(float)) != 0 ||
+                    std::memcmp(sh1.data(), h1.data() + size_t(c) * rows, size_t(rows) * sizeof(__half)) != 0) ++failures;
+            }
             if (max_y > 5e-3f) ++failures;
             std::printf("i8h_mma_swiglu check: max_y=%.2e %s\n", max_y, max_y <= 5e-3f ? "OK" : "FAIL");
             cudaFree(dwg); cudaFree(dwu); cudaFree(dsg); cudaFree(dsu); cudaFree(dx); cudaFree(dy0); cudaFree(dy1); cudaFree(dh0); cudaFree(dh1);

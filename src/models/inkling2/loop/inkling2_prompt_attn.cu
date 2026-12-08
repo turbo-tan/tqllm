@@ -20,7 +20,6 @@ constexpr int HD = 128, DR = 16, BQ = 128, BK = 64, LD = HD + 8, NP = BQ + BK, N
 
 __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16(x)); }
 __device__ __forceinline__ float tau(float alpha, float floor_, int pos) { return 1.0f + alpha * logf(fmaxf(float(pos + 1) / floor_, 1.0f)); }
-__device__ __forceinline__ uint32_t smem_u32(const void * p) { return uint32_t(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ void ldsm_x4(uint32_t & r0, uint32_t & r1, uint32_t & r2, uint32_t & r3, const void * p) {
     tqllm_dev::ldsm_r<4, false>(r0, r1, r2, r3, p);
 }

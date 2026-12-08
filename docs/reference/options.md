@@ -58,6 +58,11 @@ Long forms of short options: `-ctk` / `--cache-type-k`, `-ctv` / `--cache-type-v
 | Flash-Next: `--prefill-reserve-mb N` `--prefill-arena-mb N` `--dense-cache-mb N` | 1000, 3800, 600 | GPU memory kept free during prefill, the prefill arena, the dense-weight cache |
 | Flash-Next: `--prefill-borrow auto\|all\|N` | auto | expert banks the prefill may borrow (all, or N of them) for its arena |
 | Flash-Next: `--ablate FILE` | off | directional ablation: per block, project the TQAB file's unit directions out of the residual computation at run time ([below](#directional-ablation-flash-next)); with `--split layer` every rank takes the same file |
+| Looped models: `--loop-adapter FILE` | off | load a recurrent-core loop adapter (`.safetensors` + `.json` sidecar) for `qwen4exp` |
+| `--loop-passes N` | adapter JSON | override recurrent core pass count `T >= 1` (`1` = stock trunk) |
+| `--loop-cd-omega F` | adapter JSON | override think-gated `LoopCD-Hidden` extrapolation weight (`0` = off) |
+| `--self-spec` | off | enable looped self-speculation (1-loop draft + context copy router verified in one batched `T`-loop pass) |
+| `--self-draft-adapter FILE` | none | optional 1-loop LoRA draft adapter for `--self-spec` (`Inkling-2-Mini`; implies `--self-spec`) |
 
 Environment variables (`TQLLM_*`, `TQFN_*`) are listed with their defaults and status in [FLAGS.md](../FLAGS.md).
 

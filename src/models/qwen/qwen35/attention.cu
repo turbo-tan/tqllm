@@ -479,15 +479,6 @@ void attention_decode_multi_dev(const __nv_bfloat16 * q, const __nv_bfloat16 * k
     attn_merge_k<256><<<dim3(h, nq), 256, 0, s>>>(part, y, nsplit, 0, h, dseq0);
 }
 
-void attention_decode_multi(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
-                            __nv_bfloat16 * y, float * part, int seq0, int nq, int h, int kh, int d, float scale,
-                            cudaStream_t s) {
-    if (h % kh || h / kh > ATT_MAXG) throw std::invalid_argument("attention_decode: <= 8 query heads per KV head");
-    if (d == 64) launch<64>(q, kc, vc, y, part, seq0, nq, h, kh, scale, s);
-    else if (d == 256) launch<256>(q, kc, vc, y, part, seq0, nq, h, kh, scale, s);
-    else throw std::invalid_argument("attention_decode: head_dim must be 64 or 256");
-}
-
 int attention_mq_partial_floats(int heads, int nq, int nsplit) { return nq * heads * nsplit * (256 + 2); }
 
 #include "attention_ctv.inc"

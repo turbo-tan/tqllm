@@ -53,8 +53,9 @@ __global__ void __launch_bounds__(256) qsa_group_union_k(
     uint32_t * __restrict__ out_blk, uint32_t * __restrict__ out_mask, int * __restrict__ out_len, int out_stride) {
     using namespace qsagrp;
     static_assert(Q_GRP == 4 || Q_GRP == 8, "qsa_group_union_k supports Q_GRP 4 or 8");
-    extern __shared__ uint32_t u_sm[];
-    uint32_t * h_blk = u_sm, * h_msk = u_sm + H_SZ;
+    extern __shared__ uint64_t u_sm64[];
+    uint32_t * h_blk = reinterpret_cast<uint32_t *>(u_sm64);
+    uint32_t * h_msk = h_blk + H_SZ;
     __shared__ int warp_tot[8], warp_off[8], total_s, ovf_s;
     const int g = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     for (int i = tid; i < H_SZ; i += 256) { h_blk[i] = 0xffffffffu; h_msk[i] = 0u; }
@@ -74,12 +75,8 @@ __global__ void __launch_bounds__(256) qsa_group_union_k(
             uint32_t slot = (blk ^ (blk >> 13)) & H_MASK;
             int tries = 0;
             while (tries < H_SZ) {
-                const uint32_t cur = h_blk[slot];
-                if (cur == blk) { atomicOr(&h_msk[slot], bit); break; }
-                if (cur == 0xffffffffu) {
-                    const uint32_t old = atomicCAS(&h_blk[slot], 0xffffffffu, blk);
-                    if (old == 0xffffffffu || old == blk) { atomicOr(&h_msk[slot], bit); break; }
-                }
+                const uint32_t old = atomicCAS(&h_blk[slot], 0xffffffffu, blk);
+                if (old == 0xffffffffu || old == blk) { atomicOr(&h_msk[slot], bit); break; }
                 slot = (slot + 1) & H_MASK;
                 ++tries;
             }
@@ -88,9 +85,13 @@ __global__ void __launch_bounds__(256) qsa_group_union_k(
     }
     __syncthreads();
     if (ovf_s) { if (tid == 0) out_len[g] = -1; return; }
+    // Snapshot into registers so sorting in u_sm64 produces a deterministic blk order across runs.
+    uint64_t my_kv[H_SZ / 256];
     int my_cnt = 0;
-    for (int base = 0; base < H_SZ; base += 256)
-        if (h_blk[base + tid] != 0xffffffffu) ++my_cnt;
+    for (int base = 0; base < H_SZ; base += 256) {
+        const uint32_t b = h_blk[base + tid];
+        if (b != 0xffffffffu) my_kv[my_cnt++] = (uint64_t(b) << 32) | uint64_t(h_msk[base + tid]);
+    }
     int inc = my_cnt;
     for (int o = 1; o < 32; o <<= 1) {
         const int y = __shfl_up_sync(0xffffffffu, inc, o);
@@ -110,12 +111,33 @@ __global__ void __launch_bounds__(256) qsa_group_union_k(
         if (lane == 7) total_s = x;
     }
     __syncthreads();
-    int dst = warp_off[warp] + ex;
+    if (total_s == 0) { if (tid == 0) out_len[g] = 0; return; }
+    const int dst = warp_off[warp] + ex;
+    int sn = 1;
+    while (sn < total_s) sn <<= 1;
+    for (int i = 0; i < my_cnt; ++i) u_sm64[dst + i] = my_kv[i];
+    for (int i = total_s + tid; i < sn; i += 256) u_sm64[i] = ~0ull;
+    __syncthreads();
+    const int pairs = sn >> 1;
+    for (int k = 2; k <= sn; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int p = tid; p < pairs; p += 256) {
+                const int low = p & (j - 1);
+                const int i = ((p - low) << 1) | low;
+                const int ixj = i + j;
+                const uint64_t a = u_sm64[i], b = u_sm64[ixj];
+                const bool swap = ((i & k) == 0) ? (a > b) : (a < b);
+                if (swap) { u_sm64[i] = b; u_sm64[ixj] = a; }
+            }
+            __syncthreads();
+        }
+    }
     uint32_t * ob = out_blk + int64_t(g) * out_stride;
     uint32_t * om = out_mask + int64_t(g) * out_stride;
-    for (int base = 0; base < H_SZ; base += 256) {
-        const uint32_t b = h_blk[base + tid];
-        if (b != 0xffffffffu) { ob[dst] = b; om[dst] = h_msk[base + tid]; ++dst; }
+    for (int i = tid; i < total_s; i += 256) {
+        const uint64_t v = u_sm64[i];
+        ob[i] = uint32_t(v >> 32);
+        om[i] = uint32_t(v);
     }
     if (tid == 0) out_len[g] = total_s;
 }

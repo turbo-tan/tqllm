@@ -8,6 +8,9 @@
 #include "volta_gemv.hpp"
 #include "dflash_kernels.cuh"
 #include <functional>
+#include <thread>
+#include <unistd.h>
+namespace tqllm::flashnext { class LoopAdapter; }
 struct Stage { std::string file, name; size_t elements; std::vector<uint64_t> shape; };
 class Fixtures {
     std::filesystem::path root_;
@@ -86,6 +89,10 @@ public:
     Qwen4ExpConfig config;
     FnConfig run;  // this engine's run-time choices (options and load decisions)
     mutable FnRuntime rt;  // this engine's mutable shared state (KV capacity, epochs, QSA / dense scratch)
+    std::shared_ptr<tqllm::flashnext::LoopAdapter> loop_adapter;
+    int think_start_id = -1, think_end_id = -1;
+    inline int trunk_state_slots() const;
+    inline int count_attention_slots() const;
     double epsilon = 0.;
     int key_heads = 0, value_heads = 0, state_dim = 0, conv_kernel = 0;
     int attention_heads = 0, attention_kvheads = 0, attention_dim = 0, rotary = 0;
@@ -190,6 +197,11 @@ public:
     }
     mutable std::unique_ptr<Device<uint8_t>> gpu_embd_q5k_;
     mutable int gpu_embd_vocab_ = 0;
+    mutable void * ple_host_reg_ = nullptr;
+    mutable void * ple_host_alloc_ = nullptr;
+    mutable const uint8_t * ple_dev_iq4nl_ = nullptr;
+    mutable std::unique_ptr<Device<uint64_t>> ple_hash_dev_;
+    mutable tqllm_cuda::PleHashDevice ple_hash_cfg_{};
     mutable cublasHandle_t blas_ = nullptr;
     cublasHandle_t blas() const { if (!blas_) require(cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS, "cannot create cuBLAS handle"); return blas_; }
     mutable std::unique_ptr<tqllm_cuda::Fp8Gemm> fp8_, head_fp8_;
@@ -259,6 +271,18 @@ public:
     bool f32_q6_projection = false;
     bool f32_expert_output = false;
     int trace_layer = 0;
+    ~Checkpoint() {
+        if (ple_host_reg_ || ple_host_alloc_) cudaDeviceSynchronize();
+        if (ple_host_reg_) {
+            cudaHostUnregister(ple_host_reg_);
+            ple_host_reg_ = nullptr;
+        }
+        if (ple_host_alloc_) {
+            cudaFreeHost(ple_host_alloc_);
+            ple_host_alloc_ = nullptr;
+        }
+        ple_dev_iq4nl_ = nullptr;
+    }
     Checkpoint(int argc, char ** argv) {
         std::set<int> parts; int expected = 0;
         std::vector<Bf16ViewGroup> bf16_groups;
@@ -341,6 +365,15 @@ public:
             if (&file(m->merged) != source || &file(m->a) != source || &file(m->b) != source) continue;
             bf16_view_parent_.emplace(m->a, m->merged);
             bf16_view_parent_.emplace(m->b, m->merged);
+        }
+        if (!files_.empty()) {
+            const auto it = files_[0]->file().kv.find("tokenizer.ggml.tokens");
+            if (it != files_[0]->file().kv.end()) {
+                for (size_t i = 0; i < it->second.strs.size(); ++i) {
+                    if (it->second.strs[i] == "<think>") think_start_id = int(i);
+                    else if (it->second.strs[i] == "</think>") think_end_id = int(i);
+                }
+            }
         }
     }
     // A BF16 or F16 tensor rewritten to Q8_0 in memory (llama.cpp's Q8_0 rounding of the same values), for a path that only
@@ -549,14 +582,20 @@ public:
         if (const size_t pool = tqllm::flashnext::dense_pool_for(dense_half_pool_bytes(run.tune), run.tune.dense_min, tokens)) {
             int layer = -1; std::sscanf(name.c_str(), "blk.%d.", &layer);
             if (layer != rt.dhc.layer) { rt.dhc.used = 0; rt.dhc.map.clear(); rt.dhc.layer = layer; }
-            if (auto it = rt.dhc.map.find(key); it != rt.dhc.map.end()) return it->second;
             const size_t b = (elems * sizeof(__half) + 255) / 256 * 256;
-            if (!rt.dhc.base && cudaMalloc(reinterpret_cast<void **>(&rt.dhc.base), pool) == cudaSuccess) rt.dhc.cap = pool;
+            if (rt.dhc.one_pass && !rt.dhc.base) {  // each copy is read once: the call's scratch holds it, only its size is kept
+                rt.dhc.used += b; rt.dhc.seen = std::max(rt.dhc.seen, rt.dhc.used);
+                fallback = std::make_unique<Device<__half>>(elems); fill(fallback->p); return fallback->p;
+            }
+            if (auto it = rt.dhc.map.find(key); it != rt.dhc.map.end()) return it->second;
+            if (!rt.dhc.base) { const size_t want = rt.dhc.req ? std::min(pool, rt.dhc.req) : pool;
+                                if (cudaMalloc(reinterpret_cast<void **>(&rt.dhc.base), want) == cudaSuccess) rt.dhc.cap = want; }
             cudaGetLastError();
             if (rt.dhc.base && rt.dhc.used + b <= rt.dhc.cap) {
                 auto * w = reinterpret_cast<__half *>(rt.dhc.base + rt.dhc.used); rt.dhc.used += b; rt.dhc.high = std::max(rt.dhc.high, rt.dhc.used);
                 fill(w); rt.dhc.map[key] = w; return w;
             }
+            rt.dhc.seen = std::max(rt.dhc.seen, rt.dhc.used + b);  // did not fit: the next sized pool holds it
         }
         fallback = std::make_unique<Device<__half>>(elems); fill(fallback->p); return fallback->p;
     }
@@ -813,20 +852,31 @@ public:
             auto ensure_u32 = [&](std::unique_ptr<Device<uint32_t>> & buf, size_t need) {
                 if (!buf || buf->count < need) { PersistentAlloc keep; buf = std::make_unique<Device<uint32_t>>(need); }
             };
-            ensure_f32(dfl_verify_topv_, size_t(count) * 16);
             ensure_f32(dfl_verify_scr_, (tqllm_cuda::u4h_topk16_scratch_bytes(count) + 3) / 4);
-            ensure_u32(dfl_verify_topi_, size_t(count) * 16);
             ensure_u32(dfl_verify_ids_, size_t(count));
             tqllm_cuda::vis_f32_to_h(rows, dfl_head_in_->p, int64_t(count) * H, nullptr);
-            if (vh->is_k3)
-                tqllm_cuda::k3_topk16(vh->w4->p, vh->kr->p, dfl_head_in_->p, int(V), int(H), count,
-                                      dfl_verify_topv_->p, dfl_verify_topi_->p, dfl_verify_scr_->p, nullptr, vh->tiled);
-            else
-                tqllm_cuda::u4h_topk16(vh->w4->p, vh->sm->p, dfl_head_in_->p, int(V), int(H), count,
-                                       dfl_verify_topv_->p, dfl_verify_topi_->p, dfl_verify_scr_->p, nullptr, vh->tiled);
             const bool tiled = std::string(r->m.fmt->name()) == "K6T";
-            tqllm_cuda::k6_rescore_argmax(static_cast<const uint8_t *>(r->m.p), static_cast<const uint8_t *>(r->m.aux),
-                                          tiled, dfl_head_in_->p, dfl_verify_topi_->p, int(H), count, dfl_verify_ids_->p, nullptr);
+            if (count <= 16) {
+                const int ncand = vh->is_k3
+                    ? tqllm_cuda::k3_topk16_chunks(vh->w4->p, vh->kr->p, dfl_head_in_->p, int(V), int(H), count,
+                                                   dfl_verify_scr_->p, nullptr, vh->tiled)
+                    : tqllm_cuda::u4h_topk16_chunks(vh->w4->p, vh->sm->p, dfl_head_in_->p, int(V), int(H), count,
+                                                    dfl_verify_scr_->p, nullptr, vh->tiled);
+                tqllm_cuda::k6_merge_rescore_argmax(static_cast<const uint8_t *>(r->m.p), static_cast<const uint8_t *>(r->m.aux),
+                                                    tiled, dfl_head_in_->p, dfl_verify_scr_->p, ncand, int(H), count,
+                                                    dfl_verify_ids_->p, nullptr);
+            } else {
+                ensure_f32(dfl_verify_topv_, size_t(count) * 16);
+                ensure_u32(dfl_verify_topi_, size_t(count) * 16);
+                if (vh->is_k3)
+                    tqllm_cuda::k3_topk16(vh->w4->p, vh->kr->p, dfl_head_in_->p, int(V), int(H), count,
+                                          dfl_verify_topv_->p, dfl_verify_topi_->p, dfl_verify_scr_->p, nullptr, vh->tiled);
+                else
+                    tqllm_cuda::u4h_topk16(vh->w4->p, vh->sm->p, dfl_head_in_->p, int(V), int(H), count,
+                                           dfl_verify_topv_->p, dfl_verify_topi_->p, dfl_verify_scr_->p, nullptr, vh->tiled);
+                tqllm_cuda::k6_rescore_argmax(static_cast<const uint8_t *>(r->m.p), static_cast<const uint8_t *>(r->m.aux),
+                                              tiled, dfl_head_in_->p, dfl_verify_topi_->p, int(H), count, dfl_verify_ids_->p, nullptr);
+            }
             std::vector<uint32_t> got(static_cast<size_t>(count));
             ck(cudaMemcpy(got.data(), dfl_verify_ids_->p, size_t(count) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
             std::vector<int> best(count);
@@ -848,7 +898,36 @@ public:
                                   count, t_res, t_alloc - t_res, t_launch - t_alloc, ms() - t_launch);
         return best;
     }
-    // columns per head launch: a several-sequence verify block (up to 32 rows) reads the head once when the format's
+    bool head_argmax_uses_topk16() const {
+        const auto * r = &head_resident();
+        const DraftHeadU4h * vh = dfl_verify_k3_ ? dfl_verify_k3_.get() : dfl_head_u4h_.get();
+        return vh && vh->rows == int(r->m.rows) && !exact_f32() && !cpu_q8_projection && !f32_q6_projection &&
+               (r->m.fmt->u4h_id() == 7 || std::string(r->m.fmt->name()) == "K6T") &&
+               (config.hidden % 256) == 0 && tqllm::has_mma_m16n8();
+    }
+    void head_argmax_into(const float * rows, int count, __half * input, float * logits, void * topk_scr,
+                          uint32_t * d_ids, uint32_t * arg_scr) const {
+        const auto * r = &head_resident();
+        const size_t V = r->m.rows, H = config.hidden;
+        tqllm_cuda::vis_f32_to_h(rows, input, int64_t(count) * H, nullptr);
+        const DraftHeadU4h * vh = dfl_verify_k3_ ? dfl_verify_k3_.get() : dfl_head_u4h_.get();
+        if (head_argmax_uses_topk16() && count >= 1 && count <= 16) {
+            const bool tiled = std::string(r->m.fmt->name()) == "K6T";
+            const int ncand = vh->is_k3
+                ? tqllm_cuda::k3_topk16_chunks(vh->w4->p, vh->kr->p, input, int(V), int(H), count,
+                                               topk_scr, nullptr, vh->tiled)
+                : tqllm_cuda::u4h_topk16_chunks(vh->w4->p, vh->sm->p, input, int(V), int(H), count,
+                                                topk_scr, nullptr, vh->tiled);
+            tqllm_cuda::k6_merge_rescore_argmax(static_cast<const uint8_t *>(r->m.p), static_cast<const uint8_t *>(r->m.aux),
+                                                tiled, input, topk_scr, ncand, int(H), count, d_ids, nullptr);
+            return;
+        }
+        const int step = head_step(r->m, count);
+        for (int b = 0; b < count; b += step)
+            r->m.fmt->matvec_f32(r->m, input + size_t(b) * H, logits + size_t(b) * V, std::min(step, count - b), nullptr);
+        tqllm_cuda::argmax_cols(logits, int(V), count, d_ids, arg_scr, nullptr);
+    }
+    //columns per head launch: a several-sequence verify block (up to 32 rows) reads the head once when the format's
     // wide matvec equals its 8-column launches (max_exact_cols, tests/matvec_wide.cu at the head's shape)
     static int head_step(const Mat & m, int count) {
         return std::max(1, std::min(count, m.fmt->max_exact_cols()));
@@ -934,6 +1013,92 @@ public:
     }
     const uint8_t * gpu_embd_q5k() const { return gpu_embd_q5k_ ? gpu_embd_q5k_->p : nullptr; }
     int gpu_embd_vocab() const { return gpu_embd_vocab_; }
+    const uint8_t * gpu_ple_iq4nl() const { return ple_dev_iq4nl_; }
+    const tqllm_cuda::PleHashDevice & gpu_ple_hash() const { return ple_hash_cfg_; }
+    void prepare_gpu_ple() const {
+        if (ple_dev_iq4nl_ || !resident || exact_f32() || !has_tensor("per_layer_token_embd.weight")) return;
+        const auto & f = file("per_layer_token_embd.weight");
+        if (f.folder() || !f.is_warmed("per_layer_token_embd.weight")) return;
+        const auto & t = f.file().tensors.at("per_layer_token_embd.weight");
+        if (t.type != GGML_IQ4_NL || t.ne.size() != 2 || int(t.ne[0]) != config.ple_dim || (config.ple_dim % 32)) return;
+        if (config.ple.ngram < 2 || config.ple.ngram > tqllm_cuda::kMaxPleNgram || config.ple.heads_per_ngram <= 0) return;
+        const int num_heads = (config.ple.ngram - 1) * config.ple.heads_per_ngram;
+        if (num_heads * config.ple_dim != config.hidden) return;
+        const auto v = f.tensor("per_layer_token_embd.weight");
+        const long ps = sysconf(_SC_PAGESIZE);
+        const size_t page = ps > 0 ? size_t(ps) : size_t(4096);
+        const uintptr_t ptr = uintptr_t(v.data);
+        const uintptr_t lo = ptr & ~(page - 1);
+        const uintptr_t hi = (ptr + v.size + page - 1) & ~(page - 1);
+        void * dev_ptr = nullptr;
+        if (cudaHostRegister(reinterpret_cast<void *>(lo), hi - lo, cudaHostRegisterMapped) == cudaSuccess) {
+            void * dev_lo = nullptr;
+            if (cudaHostGetDevicePointer(&dev_lo, reinterpret_cast<void *>(lo), 0) == cudaSuccess && dev_lo) {
+                ple_host_reg_ = reinterpret_cast<void *>(lo);
+                dev_ptr = static_cast<uint8_t *>(dev_lo) + (ptr - lo);
+            } else {
+                cudaGetLastError();
+                cudaHostUnregister(reinterpret_cast<void *>(lo));
+            }
+        } else {
+            cudaGetLastError();
+        }
+        if (!dev_ptr) {
+            const char * env = std::getenv("TQFN_GPU_PLE");
+            if (env && std::atoi(env) == 0) return;
+            std::ifstream mi("/proc/meminfo");
+            const std::string text((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
+            const size_t avail = tqllm::host_available_bytes(text);
+            if (avail < v.size + (size_t(32) << 30)) {
+                if (tqllm::debug_on("graphs") || tqllm::debug_on("mem"))
+                    std::fprintf(stderr, "tqllm: PLE gpu copy skipped (%.1f GB avail); using host gather\n", avail / 1e9);
+                return;
+            }
+            void * hp = nullptr;
+            if (cudaHostAlloc(&hp, v.size, cudaHostAllocMapped) != cudaSuccess || !hp) {
+                cudaGetLastError();
+                return;
+            }
+            const int nt = 8;
+            std::vector<std::thread> th;
+            th.reserve(nt);
+            for (int i = 0; i < nt; ++i) {
+                const size_t b = (v.size * size_t(i)) / size_t(nt);
+                const size_t e = (v.size * size_t(i + 1)) / size_t(nt);
+                th.emplace_back([&, b, e] { std::memcpy(static_cast<char *>(hp) + b, v.data + b, e - b); });
+            }
+            for (auto & t_h : th) t_h.join();
+            void * dp = nullptr;
+            if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || !dp) {
+                cudaGetLastError();
+                cudaFreeHost(hp);
+                return;
+            }
+            ple_host_alloc_ = hp;
+            dev_ptr = dp;
+        }
+        PersistentAlloc keep;
+        const size_t m_sz = config.ple.multipliers.size();
+        const size_t o_sz = config.ple.offsets.size();
+        const size_t v_sz = config.ple.vocab_sizes.size();
+        auto hbuf = std::make_unique<Device<uint64_t>>(m_sz + o_sz + v_sz);
+        std::vector<uint64_t> flat;
+        flat.reserve(m_sz + o_sz + v_sz);
+        flat.insert(flat.end(), config.ple.multipliers.begin(), config.ple.multipliers.end());
+        flat.insert(flat.end(), config.ple.offsets.begin(), config.ple.offsets.end());
+        flat.insert(flat.end(), config.ple.vocab_sizes.begin(), config.ple.vocab_sizes.end());
+        hbuf->put(flat);
+        ple_hash_dev_ = std::move(hbuf);
+        ple_hash_cfg_.ngram = config.ple.ngram;
+        ple_hash_cfg_.heads_per_ngram = config.ple.heads_per_ngram;
+        ple_hash_cfg_.eos = config.ple.eos;
+        ple_hash_cfg_.ple_dim = config.ple_dim;
+        ple_hash_cfg_.multipliers = ple_hash_dev_->p;
+        ple_hash_cfg_.offsets = ple_hash_dev_->p + m_sz;
+        ple_hash_cfg_.vocab_sizes = ple_hash_dev_->p + m_sz + o_sz;
+        ple_dev_iq4nl_ = static_cast<const uint8_t *>(dev_ptr);
+        std::fprintf(stderr, "tqllm: per-layer token embedding mapped to device (%.1f GB)\n", double(v.size) / 1e9);
+    }
     void prepare_gpu_embd() const {
         if (gpu_embd_q5k_ || !resident || exact_f32() || (config.hidden % 256) || !has_tensor("token_embd.weight")) return;
         const auto & f = file("token_embd.weight"); const auto & t = f.file().tensors.at("token_embd.weight");
@@ -946,6 +1111,91 @@ public:
         gpu_embd_q5k_ = std::move(buf);
         gpu_embd_vocab_ = int(t.ne[1]);
     }
+    std::unique_ptr<DraftHeadU4h> pack_verify_u4h(int nr_total, const std::vector<int> * ids, bool use_k3) const {
+        const auto & f = file("output.weight"); const auto & t = f.file().tensors.at("output.weight");
+        const int V = int(t.ne[1]), H = config.hidden;
+        const auto raw = f.tensor("output.weight");
+        const size_t qrow = size_t(H) / 256 * 210;
+        const int alloc_rows = (nr_total + 15) / 16 * 16;
+        const size_t wbytes = use_k3 ? size_t(alloc_rows) * (H / 256) * 96 : size_t(alloc_rows) * (H / 2);
+        const size_t abytes = use_k3 ? size_t(alloc_rows) * (H / 256) * 20 : size_t(alloc_rows) * (H / 32) * sizeof(__half2);
+        const size_t need = wbytes + abytes + (size_t(1024) << 20);
+        if (tqllm::device_free_bytes() <= need) return nullptr;
+        const int chunk = std::min(nr_total, 32768);
+        auto du = std::make_unique<DraftHeadU4h>();
+        du->rows = nr_total;
+        du->is_k3 = use_k3;
+        {
+            PersistentAlloc keep;
+            du->w4 = std::make_unique<Device<uint8_t>>(wbytes);
+            if (use_k3) du->kr = std::make_unique<Device<uint8_t>>(abytes);
+            else du->sm = std::make_unique<Device<__half2>>(size_t(alloc_rows) * (H / 32));
+        }
+        Device<char> qraw(size_t(chunk) * qrow);
+        Device<int8_t> w8(size_t(chunk) * H);
+        Device<__half> sc(size_t(chunk) * (H / 16));
+        std::vector<char> gather_buf;
+        if (ids) gather_buf.resize(size_t(chunk) * qrow);
+        for (int r0 = 0; r0 < nr_total; r0 += chunk) {
+            const int nr = std::min(chunk, nr_total - r0);
+            const char * src = raw.data + size_t(r0) * qrow;
+            if (ids) {
+                for (int i = 0; i < nr; ++i) {
+                    const int tid = (*ids)[size_t(r0 + i)];
+                    require(tid >= 0 && tid < V, "draft vocabulary id out of range");
+                    std::memcpy(gather_buf.data() + size_t(i) * qrow, raw.data + size_t(tid) * qrow, qrow);
+                }
+                src = gather_buf.data();
+            }
+            ck(cudaMemcpy(qraw.p, src, size_t(nr) * qrow, cudaMemcpyHostToDevice));
+            tqllm_cuda::q6k_to_i8(qraw.p, w8.p, sc.p, nr, H, nullptr);
+            if (use_k3)
+                tqllm_cuda::k3_from_i8h(w8.p, sc.p,
+                                        du->w4->p + size_t(r0) * (H / 256) * 96,
+                                        du->kr->p + size_t(r0) * (H / 256) * 20,
+                                        int64_t(nr) * H, nullptr);
+            else
+                tqllm_cuda::u4h_from_i8h(w8.p, sc.p,
+                                         du->w4->p + size_t(r0) * (H / 2),
+                                         du->sm->p + size_t(r0) * (H / 32),
+                                         int64_t(nr) * H, nullptr);
+        }
+        if ((H % 128) == 0) {
+            if (use_k3) {
+                tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(du->w4->p), 1, alloc_rows, H, 12, nullptr);
+            } else {
+                tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(du->w4->p), 1, alloc_rows, H, 16, nullptr);
+                tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(du->sm->p), 1, alloc_rows, H, 4, nullptr);
+            }
+            du->tiled = true;
+        }
+        ck(cudaDeviceSynchronize());
+        return du;
+    }
+    void prepare_verify_head() const {
+        if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || !tqllm::has_mma_m16n8()) return;
+        if (config.hidden % 256) return;
+        const auto & f = file("output.weight"); const auto & t = f.file().tensors.at("output.weight");
+        if (t.type != GGML_Q6_K) return;
+        const int V = int(t.ne[1]), H = config.hidden;
+        if (V <= 0 || int(t.ne[0]) != H) return;
+        const char * env = std::getenv("TQFN_VERIFY_HEAD");
+        if (env && std::string_view(env) == "0") return;
+        const bool use_k3 = !env || std::string_view(env) != "u4h";
+        if (use_k3) { if (!dfl_verify_k3_) dfl_verify_k3_ = pack_verify_u4h(V, nullptr, true); }
+        else { if (!dfl_head_u4h_) dfl_head_u4h_ = pack_verify_u4h(V, nullptr, false); }
+    }
+    size_t verify_head_bytes() const {
+        if (!dfl_verify_k3_) return 0;
+        return (dfl_verify_k3_->w4 ? dfl_verify_k3_->w4->count * sizeof(uint8_t) : 0) +
+               (dfl_verify_k3_->kr ? dfl_verify_k3_->kr->count * sizeof(uint8_t) : 0) +
+               (dfl_verify_k3_->sm ? dfl_verify_k3_->sm->count * sizeof(__half2) : 0);
+    }
+    size_t release_verify_head() const {
+        const size_t b = verify_head_bytes();
+        if (b) { ck(cudaDeviceSynchronize()); dfl_verify_k3_.reset(); }
+        return b;
+    }
     void prepare_dfl_draft_head() const {
         if (!resident || exact_f32() || cpu_q8_projection || f32_q6_projection || !tqllm::has_mma_m16n8()) return;
         if (config.hidden % 256) return;
@@ -953,69 +1203,10 @@ public:
         if (t.type != GGML_Q6_K) return;
         const int V = int(t.ne[1]), H = config.hidden;
         if (V <= 0 || int(t.ne[0]) != H) return;
-        const auto raw = f.tensor("output.weight");
-        const size_t qrow = size_t(H) / 256 * 210;
-        auto pack_u4h = [&](int nr_total, const std::vector<int> * ids, bool use_k3) -> std::unique_ptr<DraftHeadU4h> {
-            const int alloc_rows = (nr_total + 15) / 16 * 16;
-            const size_t wbytes = use_k3 ? size_t(alloc_rows) * (H / 256) * 96 : size_t(alloc_rows) * (H / 2);
-            const size_t abytes = use_k3 ? size_t(alloc_rows) * (H / 256) * 20 : size_t(alloc_rows) * (H / 32) * sizeof(__half2);
-            const size_t need = wbytes + abytes + (size_t(1024) << 20);
-            if (tqllm::device_free_bytes() <= need) return nullptr;
-            const int chunk = std::min(nr_total, 32768);
-            auto du = std::make_unique<DraftHeadU4h>();
-            du->rows = nr_total;
-            du->is_k3 = use_k3;
-            {
-                PersistentAlloc keep;
-                du->w4 = std::make_unique<Device<uint8_t>>(wbytes);
-                if (use_k3) du->kr = std::make_unique<Device<uint8_t>>(abytes);
-                else du->sm = std::make_unique<Device<__half2>>(size_t(alloc_rows) * (H / 32));
-            }
-            Device<char> qraw(size_t(chunk) * qrow);
-            Device<int8_t> w8(size_t(chunk) * H);
-            Device<__half> sc(size_t(chunk) * (H / 16));
-            std::vector<char> gather_buf;
-            if (ids) gather_buf.resize(size_t(chunk) * qrow);
-            for (int r0 = 0; r0 < nr_total; r0 += chunk) {
-                const int nr = std::min(chunk, nr_total - r0);
-                const char * src = raw.data + size_t(r0) * qrow;
-                if (ids) {
-                    for (int i = 0; i < nr; ++i) {
-                        const int tid = (*ids)[size_t(r0 + i)];
-                        require(tid >= 0 && tid < V, "draft vocabulary id out of range");
-                        std::memcpy(gather_buf.data() + size_t(i) * qrow, raw.data + size_t(tid) * qrow, qrow);
-                    }
-                    src = gather_buf.data();
-                }
-                ck(cudaMemcpy(qraw.p, src, size_t(nr) * qrow, cudaMemcpyHostToDevice));
-                tqllm_cuda::q6k_to_i8(qraw.p, w8.p, sc.p, nr, H, nullptr);
-                if (use_k3)
-                    tqllm_cuda::k3_from_i8h(w8.p, sc.p,
-                                            du->w4->p + size_t(r0) * (H / 256) * 96,
-                                            du->kr->p + size_t(r0) * (H / 256) * 20,
-                                            int64_t(nr) * H, nullptr);
-                else
-                    tqllm_cuda::u4h_from_i8h(w8.p, sc.p,
-                                             du->w4->p + size_t(r0) * (H / 2),
-                                             du->sm->p + size_t(r0) * (H / 32),
-                                             int64_t(nr) * H, nullptr);
-            }
-            if ((H % 128) == 0) {
-                if (use_k3) {
-                    tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(du->w4->p), 1, alloc_rows, H, 12, nullptr);
-                } else {
-                    tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(du->w4->p), 1, alloc_rows, H, 16, nullptr);
-                    tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(du->sm->p), 1, alloc_rows, H, 4, nullptr);
-                }
-                du->tiled = true;
-            }
-            ck(cudaDeviceSynchronize());
-            return du;
-        };
-        if (!dfl_head_u4h_) dfl_head_u4h_ = pack_u4h(V, nullptr, false);  // drafts: 4-bit u4h; verify: 3-bit k3
-        if (!dfl_verify_k3_) dfl_verify_k3_ = pack_u4h(V, nullptr, true);
+        if (!dfl_head_u4h_) dfl_head_u4h_ = pack_verify_u4h(V, nullptr, false);  // drafts: 4-bit u4h; verify: 3-bit k3
+        if (!dfl_verify_k3_) dfl_verify_k3_ = pack_verify_u4h(V, nullptr, true);
         if (const auto * ids = draft_vocab(); ids && !dfl_short_u4h_) {
-            dfl_short_u4h_ = pack_u4h(int(ids->size()), ids, false);
+            dfl_short_u4h_ = pack_verify_u4h(int(ids->size()), ids, false);
             if (!draft_vocab_dev_) {
                 PersistentAlloc keep;
                 std::vector<uint32_t> uids(ids->begin(), ids->end());
@@ -1215,9 +1406,10 @@ public:
     void draft_head_argmax_into(const float * rows, int count, __half * input, float * logits, uint32_t * pack) const {
         const auto * ids = draft_vocab();
         const auto & r = ids ? draft_head_resident() : head_resident();
+        const uint32_t * dmap = ids ? draft_vocab_device() : nullptr;
         tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, input, config.hidden, nullptr);
         r.m.fmt->matvec_f32(r.m, input, logits, 1, nullptr);
-        tqllm_cuda::fn_softmax_peak(logits, draft_head_rows(), reinterpret_cast<float *>(pack + 1), nullptr, pack);
+        tqllm_cuda::fn_softmax_peak(logits, draft_head_rows(), reinterpret_cast<float *>(pack + 1), nullptr, pack, dmap);
     }
     int draft_head_rows() const { return draft_vocab() ? int(draft_vocab()->size()) : int(head_resident().m.rows); }
     int draft_head_token(uint32_t idx) const { return draft_vocab() ? (*draft_vocab())[size_t(idx)] : int(idx); }
@@ -1623,7 +1815,7 @@ public:
             // once per 8 (each column's result is the same, tests/matvec_wide.cu); np 16 x 4 rows took 8-column launches: dense
             // projections 32 ms of a 210 ms step on GB10 vs 9 ms for 32 rows (11-07)
             if (tokens == 1 && cols <= 8192 && cols % 16 == 0 && !exact_f32() &&
-                tqllm::device_caps().cc < 120 && matrix.fmt->u4h_id() == 15 &&
+                tqllm::has_mma_m16n8() && tqllm::device_caps().cc < 120 && matrix.fmt->u4h_id() == 15 &&
                 matrix.fmt->name() == std::string_view("I8H")) {
                 tqllm_cuda::i8h_fast_matvec_1col_f32(static_cast<const int8_t *>(matrix.p),
                                                      static_cast<const __half *>(matrix.aux),

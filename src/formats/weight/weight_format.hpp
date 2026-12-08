@@ -70,6 +70,8 @@ struct WeightFormat {
                                     const int *, int /*n*/, int /*topk*/, cudaStream_t) const {}
     virtual void expert_matvec_dedup_rot(const Mat &, const __half *, __nv_bfloat16 *, int /*rows*/,
                                          const int * /*dmap*/, int /*groups*/, cudaStream_t) const {}
+    virtual void expert_matvec_dedup2_rot(const Mat &, const Mat &, const __half *, __nv_bfloat16 *, __nv_bfloat16 *, int /*rows*/,
+                                          const int * /*dmap*/, int /*groups*/, cudaStream_t) const {}
     // Same as expert_gemm with int8 activations (per-32-block scales + per-16 sums); false: no int8 kernel for this format.
     virtual bool expert_gemm_i8(const Mat &, const int8_t *, const float *, const int16_t *, __nv_bfloat16 *, int,
                                  const int *, const int *, int, int, int, bool, cudaStream_t, int mode) const;

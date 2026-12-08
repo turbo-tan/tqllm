@@ -206,7 +206,9 @@ body[data-cluster="true"] .left{border-right:0}
 .cluster-routes li{display:grid;grid-template-columns:85px minmax(130px,1fr) minmax(180px,1.7fr);gap:8px;padding:11px 15px;overflow-wrap:anywhere}
 .cluster-routes li + li{border-top:1px solid var(--line)}.cluster-routes li span:first-child,.cluster-routes li span:last-child{color:var(--muted)}
 .cluster-caption{font-size:12px;margin-top:9px}
-@media(max-width:760px){.bar .id{grid-column:1/3}#clusterButton{grid-column:3/5;grid-row:2;justify-content:center}}
+#chatLink{margin-left:0;color:var(--decode);text-decoration:none}#chatLink:hover{border-color:var(--decode)}
+@media(max-width:900px) and (min-width:761px){.bar{gap:8px;padding:12px 16px}.bar .id{flex-basis:120px}}
+@media(max-width:760px){.bar .id{grid-column:1/3}#clusterButton{grid-column:3/5;grid-row:2;justify-content:center}#chatLink{grid-column:1;grid-row:3;justify-self:start;margin:0;font-size:11px;padding:2px 8px}}
 @media(max-width:600px){#clusterView{padding:10px 0 24px}.cluster-routes li{grid-template-columns:58px 1fr}.cluster-routes li span:last-child{grid-column:2}}
 </style>
 </head>
@@ -215,6 +217,7 @@ body[data-cluster="true"] .left{border-right:0}
   <div class="brand">tq<b>LLM</b> monitor</div>
   <div class="id"><strong id="model">engine</strong> on <span id="host">--</span>, build <span id="build">--</span>, <span id="slots">-- slots</span></div>
   <span class="pill" role="status"><i></i><span id="connection">Connecting</span></span>
+  <a href="/chat" class="pill" id="chatLink">tqChat</a>
   <button type="button" id="clusterButton" aria-pressed="false" aria-controls="clusterView"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4m-6 4v-4h12v4"/></svg>Cluster</button>
   <button type="button" id="themeButton" title="Switch to light theme" aria-label="Switch to light theme"><svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg><svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 15A8.5 8.5 0 0 1 9 4a8.5 8.5 0 1 0 11 11Z"/></svg></button>
   <button type="button" id="keyButton" class="icon-button" title="Server API key" aria-label="Server API key" aria-expanded="false" aria-controls="auth"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="9" r="4"/><path d="m11 12 8 8m-4-4 3-3m-6 0 3-3"/></svg></button>

@@ -888,7 +888,7 @@ template <class C, int MODE, bool MIX> void launch_mma2(const TrellisCall & k) {
     constexpr int XCOLS = (MODE == 0) ? 1 : kCols;
     const int KG = kparts_ng(k.cols / C::G), RT = 8 / KG;
     const dim3 grid(unsigned((k.rows + RT * 16 - 1) / (RT * 16)), k.gy);
-    if constexpr (!MIX && MODE == 0) {
+    if constexpr (!MIX && (MODE == 0 || MODE == 1)) {
         if (k.pre_rotated) {
             constexpr size_t smem = 8 * 32 * 4 * 4;
             k_mma2<C, MODE, false, true><<<grid, 256, smem, k.s>>>(static_cast<const uint32_t *>(k.w), k.sc, static_cast<const uint32_t *>(k.wb), k.scb, k.x,

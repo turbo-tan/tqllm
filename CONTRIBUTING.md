@@ -122,14 +122,16 @@ KV formats own the record size, the cache writer and the attention for verify an
 ### A model architecture (engine)
 
 Each architecture is an engine behind `tqllm::Model`. The interface is [src/engine/engine.hpp](src/engine/engine.hpp): `step()` for
-one token, `verify()` and `commit()` for speculative decoding, and optional multi-slot and drafter methods. Today's
-engine is [src/models/qwen/qwen35/qwen35.cpp](src/models/qwen/qwen35/qwen35.cpp): Qwen3.5 / Qwen3.8 hybrid attention + Gated DeltaNet, dense and mixture-of-experts
-(`qwen35moe`, grouped expert kernels in [src/experts/moe.cu](src/experts/moe.cu)).
+one token, `verify()` and `commit()` for speculative decoding, and optional multi-slot and drafter methods. Examples:
+[src/models/qwen/qwen35/](src/models/qwen/qwen35/) (Qwen3.5 / Qwen3.8 hybrid attention + Gated DeltaNet, dense and
+`qwen35moe`) and [src/models/qwen/qwen4exp/](src/models/qwen/qwen4exp/) (Qwen4-35B-A3B and Flash-Next: expert banks,
+layer-major prefill, QSA, MTP); [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) walks through the second.
 
 1. Add `src/models/<family>/<arch>/` with an `Engine` subclass and a `make_<arch>_engine()` factory (see AGENTS.md). Reuse the weight and KV formats
    through their registries rather than calling kernels directly.
-2. Dispatch to it from [src/engine/model.cpp](src/engine/model.cpp) on the GGUF `general.architecture` (or the safetensors
-   `model_type`).
+2. Register it in its platform's `register_builtin_engines()` (`src/backends/<platform>/builtin_<platform>.cpp`) with
+   a matcher on the GGUF `general.architecture` (or the safetensors `model_type`); `src/engine/model.cpp` never names
+   an engine.
 3. Validate the config at load and refuse clearly what is not implemented yet.
 4. Tests: greedy tokens against a reference implementation on a few prompts (a golden file under `tests/`, produced by a
    script that states its source), and `verify()` equal to repeated `step()`.

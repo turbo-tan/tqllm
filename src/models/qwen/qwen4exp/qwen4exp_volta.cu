@@ -14,7 +14,13 @@ __device__ __forceinline__ void store_norm4(const float4 & v, const float4 & g, 
     const float a0 = __fmul_rn(__fmul_rn(v.x, inv), g.x), a1 = __fmul_rn(__fmul_rn(v.y, inv), g.y);
     const float a2 = __fmul_rn(__fmul_rn(v.z, inv), g.z), a3 = __fmul_rn(__fmul_rn(v.w, inv), g.w);
     if (ob) {
-        ob[b] = img16<T>(a0); ob[b + 1] = img16<T>(a1); ob[b + 2] = img16<T>(a2); ob[b + 3] = img16<T>(a3);
+        if constexpr (std::is_same_v<T, __half>) {
+            const __half2 h0 = __floats2half2_rn(a0, a1), h1 = __floats2half2_rn(a2, a3);
+            uint2 pk; memcpy(&pk, &h0, 4); memcpy(reinterpret_cast<char *>(&pk) + 4, &h1, 4);
+            reinterpret_cast<uint2 *>(ob)[b >> 2] = pk;
+        } else {
+            ob[b] = img16<T>(a0); ob[b + 1] = img16<T>(a1); ob[b + 2] = img16<T>(a2); ob[b + 3] = img16<T>(a3);
+        }
     }
     if (ob2) {
         ob2[b] = __float2bfloat16_rn(a0); ob2[b + 1] = __float2bfloat16_rn(a1);
@@ -45,22 +51,22 @@ __device__ __forceinline__ void store_mxfp8_tail(uint8_t * out8, uint8_t * scale
         }
     }
 }
-template<class T, class R = float, bool Mxfp8 = false>
+template<class T, class R = float, bool Mxfp8 = false, int MAX4 = 4>
 __global__ void norm_rs_k(const R * x, const float * gamma, float * rs, T * outb, int h, int c, float eps, __nv_bfloat16 * outb2 = nullptr,
                           uint8_t * out8 = nullptr, uint8_t * scale_swiz = nullptr, int n_tok = 0) {
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, n4 = h >> 2;
     const int token = row / c, stream = row % c;
     const R * src = x + int64_t(row) * h; const float * gm = gamma + stream * h;
-    float sum = 0.f; float4 kv4[4]; const bool v4 = (h & 3) == 0 && h <= 4096;
+    float sum = 0.f; float4 kv4[MAX4]; const bool v4 = (h & 3) == 0 && h <= MAX4 * 1024;
     if (v4) {
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < MAX4; ++k) {
             const int j = tid + 256 * k;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (j < n4) {
-                if constexpr (std::is_same_v<R, float>) v = reinterpret_cast<const float4 *>(src)[j];
+                if constexpr (std::is_same_v<R, float>) v = __ldg(&reinterpret_cast<const float4 *>(src)[j]);
                 else {
-                    const uint2 p = reinterpret_cast<const uint2 *>(src)[j];
+                    const uint2 p = __ldg(&reinterpret_cast<const uint2 *>(src)[j]);
                     const __nv_bfloat16 * b = reinterpret_cast<const __nv_bfloat16 *>(&p);
                     v = make_float4(rdf(b[0]), rdf(b[1]), rdf(b[2]), rdf(b[3]));
                 }
@@ -78,9 +84,9 @@ __global__ void norm_rs_k(const R * x, const float * gamma, float * rs, T * outb
         __nv_bfloat16 * ob2 = outb2 ? outb2 + int64_t(row) * h : nullptr;
         const int lane8 = lane & 7;
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < MAX4; ++k) {
             const int j = tid + 256 * k;
-            if (j < n4) store_norm4<T, Mxfp8>(kv4[k], g4[j], inv, ob, ob2, j << 2, out8, scale_swiz, token, stream, h, c, lane8, j);
+            if (j < n4) store_norm4<T, Mxfp8>(kv4[k], __ldg(&g4[j]), inv, ob, ob2, j << 2, out8, scale_swiz, token, stream, h, c, lane8, j);
         }
         store_mxfp8_tail<Mxfp8>(out8, scale_swiz, token, stream, h, c, n_tok, tid);
         return;
@@ -91,30 +97,30 @@ __global__ void norm_rs_k(const R * x, const float * gamma, float * rs, T * outb
         if (outb2) outb2[int64_t(row) * h + j] = __float2bfloat16_rn(v);
     }
 }
-template<class T, class RI = float, class RO = float, bool Mxfp8 = false>
+template<class T, class RI = float, class RO = float, bool Mxfp8 = false, int MAX4 = 4>
 __global__ void combine_norm_rs_k(const RI * residual, const float * block, const float * inject, RO * out, const float * gamma,
                                   float * rs, T * outb, int h, int c, float eps, __nv_bfloat16 * outb2 = nullptr,
                                   uint8_t * out8 = nullptr, uint8_t * scale_swiz = nullptr, int n_tok = 0) {
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, token = row / c, stream = row % c, n4 = h >> 2;
-    const float scatter = hc_scatter(inject[token * c + stream], c);
+    const float scatter = hc_scatter(__ldg(&inject[token * c + stream]), c);
     const RI * res = residual + int64_t(row) * h; const float * blk = block + int64_t(token) * h; RO * dst = out + int64_t(row) * h;
-    const float * gm = gamma + stream * h; float sum = 0.f; float4 kv4[4];
-    const bool v4 = (h & 3) == 0 && h <= 4096;
+    const float * gm = gamma + stream * h; float sum = 0.f; float4 kv4[MAX4];
+    const bool v4 = (h & 3) == 0 && h <= MAX4 * 1024;
     if (v4) {
         const float4 * b4 = reinterpret_cast<const float4 *>(blk);
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < MAX4; ++k) {
             const int j = tid + 256 * k;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (j < n4) {
                 float4 rv;
-                if constexpr (std::is_same_v<RI, float>) rv = reinterpret_cast<const float4 *>(res)[j];
+                if constexpr (std::is_same_v<RI, float>) rv = __ldg(&reinterpret_cast<const float4 *>(res)[j]);
                 else {
-                    const uint2 p = reinterpret_cast<const uint2 *>(res)[j];
+                    const uint2 p = __ldg(&reinterpret_cast<const uint2 *>(res)[j]);
                     const __nv_bfloat16 * b = reinterpret_cast<const __nv_bfloat16 *>(&p);
                     rv = make_float4(rdf(b[0]), rdf(b[1]), rdf(b[2]), rdf(b[3]));
                 }
-                const float4 bv = b4[j];
+                const float4 bv = __ldg(&b4[j]);
                 v = make_float4(rdf(wr<RO>(__fadd_rn(rv.x, __fmul_rn(bv.x, scatter)))),
                                 rdf(wr<RO>(__fadd_rn(rv.y, __fmul_rn(bv.y, scatter)))),
                                 rdf(wr<RO>(__fadd_rn(rv.z, __fmul_rn(bv.z, scatter)))),
@@ -138,9 +144,9 @@ __global__ void combine_norm_rs_k(const RI * residual, const float * block, cons
         __nv_bfloat16 * ob2 = outb2 ? outb2 + int64_t(row) * h : nullptr;
         const int lane8 = lane & 7;
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < MAX4; ++k) {
             const int j = tid + 256 * k;
-            if (j < n4) store_norm4<T, Mxfp8>(kv4[k], g4[j], inv, ob, ob2, j << 2, out8, scale_swiz, token, stream, h, c, lane8, j);
+            if (j < n4) store_norm4<T, Mxfp8>(kv4[k], __ldg(&g4[j]), inv, ob, ob2, j << 2, out8, scale_swiz, token, stream, h, c, lane8, j);
         }
         store_mxfp8_tail<Mxfp8>(out8, scale_swiz, token, stream, h, c, n_tok, tid);
         return;
@@ -226,6 +232,8 @@ template<class RI, class RO> static void combine_norm_rs_h_run(const RI * residu
             combine_norm_rs_k<__half, RI, RO, true><<<c * n, 256, 0, s>>>(residual, block, inject, out, gamma, rs, outh, h, c, eps, outb, out8, scale_swiz, n);
     } else if (c == 4 && (h & 3) == 0 && h <= 4096 && n >= 16) {
         combine_norm_rs4_k<__half, RI, RO, false><<<n, 256, 0, s>>>(residual, block, inject, out, gamma, rs, outh, h, eps, outb);
+    } else if ((h & 3) == 0 && h <= 2048) {
+        combine_norm_rs_k<__half, RI, RO, false, 2><<<c * n, 256, 0, s>>>(residual, block, inject, out, gamma, rs, outh, h, c, eps, outb);
     } else {
         combine_norm_rs_k<__half, RI, RO, false><<<c * n, 256, 0, s>>>(residual, block, inject, out, gamma, rs, outh, h, c, eps, outb);
     }
@@ -239,6 +247,8 @@ template<class R> static void norm_rs_h_run(const R * x, const float * gamma, fl
         throw std::invalid_argument("HC norm (rs, fp16): fused MXFP8 requires h <= 4096 and h % 128 == 0");
     if (out8)
         norm_rs_k<__half, R, true><<<c * n, 256, 0, s>>>(x, gamma, rs, outh, h, c, eps, outb, out8, scale_swiz, n);
+    else if ((h & 3) == 0 && h <= 2048)
+        norm_rs_k<__half, R, false, 2><<<c * n, 256, 0, s>>>(x, gamma, rs, outh, h, c, eps, outb);
     else
         norm_rs_k<__half, R, false><<<c * n, 256, 0, s>>>(x, gamma, rs, outh, h, c, eps, outb);
 }
@@ -313,5 +323,132 @@ void fn_gather_q5k_rows_bf16(const uint8_t * table, const int * ids, __nv_bfloat
     if (n <= 0 || hidden <= 0 || (hidden % 256) || !table || !ids || !out || vocab <= 0)
         throw std::invalid_argument("Flash-Next gather Q5_K bf16: invalid shape or pointer");
     fn_gather_q5k_rows_k<__nv_bfloat16><<<dim3(hidden / 256, n), 256, 0, s>>>(table, ids, out, hidden, n, vocab);
+}
+
+static __constant__ int8_t c_ple_iq4nl[16] = {
+#include "../../../formats/weight/kvalues_iq4nl.inc"
+};
+
+__global__ void __launch_bounds__(256) fn_gather_ple_iq4nl_k(
+    const uint8_t * __restrict__ table, const int * __restrict__ meta, const int * __restrict__ toks,
+    float * __restrict__ out, PleHashDevice cfg, int n) {
+    const int warp_id = (int(blockIdx.x) * blockDim.x + int(threadIdx.x)) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int num_heads = (cfg.ngram - 1) * cfg.heads_per_ngram;
+    if (warp_id >= n * num_heads) return;
+    const int t = warp_id / num_heads, hd = warp_id % num_heads;
+    const int hist_len = meta[0];
+    const int * hist_tail = meta + 1;
+    const int length = 2 + hd / cfg.heads_per_ngram;
+    uint64_t ctx[kMaxPleNgram];
+    for (int i = 0; i < length; ++i) ctx[i] = uint64_t(cfg.eos);
+    ctx[0] = uint64_t(toks[t]);
+    for (int back = 1; back < length; ++back) {
+        if (back > hist_len + t) break;
+        const int32_t prior = (t >= back) ? toks[t - back] : hist_tail[back - 1 - t];
+        if (prior == cfg.eos) break;
+        ctx[back] = uint64_t(prior);
+    }
+    uint64_t hash = ctx[0] * cfg.multipliers[0];
+    for (int l = 2; l <= length; ++l) hash ^= ctx[l - 1] * cfg.multipliers[l - 1];
+    const uint64_t row = (hash % cfg.vocab_sizes[hd]) + cfg.offsets[hd];
+    const int nb = cfg.ple_dim >> 5;
+    const size_t stride = size_t(nb) * 18;
+    const uint8_t * row_ptr = table + row * stride;
+    float * dst = out + (int64_t(t) * num_heads + hd) * cfg.ple_dim;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t * blk = row_ptr + size_t(b) * 18;
+        const uint16_t hd_bits = uint16_t(blk[0]) | (uint16_t(blk[1]) << 8);
+        const float d = __half2float(__ushort_as_half(hd_bits));
+        const uint8_t q = blk[2 + (lane & 15)];
+        const int idx = (lane < 16) ? (q & 0xf) : (q >> 4);
+        dst[b * 32 + lane] = __fmul_rn(d, float(c_ple_iq4nl[idx]));
+    }
+}
+
+void fn_gather_ple_iq4nl(const uint8_t * table, const int * meta, const int * toks, float * out,
+                         const PleHashDevice & cfg, int n, cudaStream_t s) {
+    if (n <= 0 || !table || !meta || !toks || !out || cfg.ngram < 2 || cfg.ngram > kMaxPleNgram ||
+        cfg.heads_per_ngram <= 0 || cfg.ple_dim <= 0 || (cfg.ple_dim & 31) ||
+        !cfg.multipliers || !cfg.offsets || !cfg.vocab_sizes)
+        throw std::invalid_argument("Flash-Next gather PLE IQ4_NL: invalid shape or pointer");
+    const int warps = n * (cfg.ngram - 1) * cfg.heads_per_ngram;
+    fn_gather_ple_iq4nl_k<<<(warps + 7) / 8, 256, 0, s>>>(table, meta, toks, out, cfg, n);
+}
+
+__global__ void __launch_bounds__(256) fn_mtp_embed_hnorm_cat_k(
+    const uint8_t * __restrict__ table, const int * __restrict__ ids, const float * __restrict__ h_rows,
+    const float * __restrict__ enorm_w, const float * __restrict__ hnorm_w, float * __restrict__ cat,
+    int h, int hc, int n, int vocab, float eps) {
+    const int tid = int(threadIdx.x), bidx = int(blockIdx.x);
+    __shared__ float partial[256];
+    float vals[16];
+    float sum = 0.f;
+    if (bidx < n) {
+        const int id = ids[bidx];
+        const size_t row_bytes = size_t(h >> 8) * 176;
+        for (int k = 0; k * 256 + tid < h; ++k) {
+            const int col = k * 256 + tid;
+            float val = 0.f;
+            if (id >= 0 && id < vocab) {
+                const int blk = col >> 8, j = (col & 255) >> 5, l = col & 31;
+                const uint8_t * b = table + size_t(id) * row_bytes + size_t(blk) * 176;
+                const uint32_t d_dm = *reinterpret_cast<const uint32_t *>(b);
+                const float d = __half2float(__ushort_as_half(uint16_t(d_dm & 0xFFFFu)));
+                const float mn = __half2float(__ushort_as_half(uint16_t(d_dm >> 16)));
+                const uint8_t * sc = b + 4, * qh = b + 16, * q = b + 48;
+                uint8_t s, m;
+                if (j < 4) { s = sc[j] & 63; m = sc[j + 4] & 63; }
+                else { s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4); m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }
+                const uint8_t qb = q[32 * (j >> 1) + l];
+                const int v = ((j & 1) ? (qb >> 4) : (qb & 0xF)) + (((qh[l] >> j) & 1) << 4);
+                val = __fsub_rn(__fmul_rn(__fmul_rn(d, float(s)), float(v)), __fmul_rn(mn, float(m)));
+            }
+            vals[k] = val;
+            sum += val * val;
+        }
+        partial[tid] = sum;
+        __syncthreads();
+        for (int stride = 128; stride; stride >>= 1) {
+            if (tid < stride) partial[tid] += partial[tid + stride];
+            __syncthreads();
+        }
+        const float inv = rsqrtf(partial[0] / h + eps);
+        for (int k = 0; k * 256 + tid < h; ++k) {
+            const int col = k * 256 + tid;
+            const float v = __fmul_rn(__fmul_rn(vals[k], inv), enorm_w[col]);
+            for (int s = 0; s < hc; ++s) cat[(int64_t(bidx) * hc + s) * 2 * h + col] = v;
+        }
+    } else {
+        const int r = bidx - n, t = r / hc, s = r % hc;
+        const float * src = h_rows + int64_t(r) * h;
+        for (int k = 0; k * 256 + tid < h; ++k) {
+            const float x = src[k * 256 + tid];
+            vals[k] = x;
+            sum += x * x;
+        }
+        partial[tid] = sum;
+        __syncthreads();
+        for (int stride = 128; stride; stride >>= 1) {
+            if (tid < stride) partial[tid] += partial[tid + stride];
+            __syncthreads();
+        }
+        const float inv = rsqrtf(partial[0] / h + eps);
+        const float * gw = hnorm_w + int64_t(s) * h;
+        float * dst = cat + (int64_t(t) * hc + s) * 2 * h + h;
+        for (int k = 0; k * 256 + tid < h; ++k) {
+            const int col = k * 256 + tid;
+            dst[col] = __fmul_rn(__fmul_rn(vals[k], inv), gw[col]);
+        }
+    }
+}
+
+bool fn_mtp_embed_hnorm_cat(const uint8_t * table, const int * ids, const float * h_rows,
+                             const float * enorm_w, const float * hnorm_w, float * cat,
+                             int h, int hc, int n, int vocab, float eps, cudaStream_t s) {
+    if (!table || !ids || !h_rows || !enorm_w || !hnorm_w || !cat || h <= 0 || h > 4096 || (h % 256) || hc <= 0 || n <= 0 || vocab <= 0)
+        return false;
+    fn_mtp_embed_hnorm_cat_k<<<n * (1 + hc), 256, 0, s>>>(table, ids, h_rows, enorm_w, hnorm_w, cat, h, hc, n, vocab, eps);
+    return true;
 }
 }  // namespace tqllm_cuda

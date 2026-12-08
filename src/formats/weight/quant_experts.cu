@@ -267,10 +267,15 @@ void k_expert_matvec_dedup2_swiglu(int fmt, const uint8_t * wg, const void * aux
         cols % (fmt == 16 ? 128 : 256) || groups <= 0 || groups > 65535)
         throw std::invalid_argument("k_expert_matvec_dedup2_swiglu: invalid shape");
     const dim3 grid(unsigned((rows + 15) / 16), unsigned(std::min(groups, kDedupGridGroups)));
-    if (fmt == 16)
-        u4h_dedup2_swiglu_k<16><<<grid, 256, 0, stream>>>(wg, static_cast<const __half2 *>(auxg), wu, static_cast<const __half2 *>(auxu),
-                                                          x, ax, rows, cols, dmap, groups);
-    else
+    if (fmt == 16) {
+        static const bool nw4 = (tqllm::device_caps().cc >= 121);
+        if (nw4)
+            u4h_dedup2_swiglu_k<16, 4><<<grid, 128, 0, stream>>>(wg, static_cast<const __half2 *>(auxg), wu, static_cast<const __half2 *>(auxu),
+                                                                 x, ax, rows, cols, dmap, groups);
+        else
+            u4h_dedup2_swiglu_k<16, 8><<<grid, 256, 0, stream>>>(wg, static_cast<const __half2 *>(auxg), wu, static_cast<const __half2 *>(auxu),
+                                                                 x, ax, rows, cols, dmap, groups);
+    } else
         u4h_dedup2_swiglu_k<13><<<grid, 256, 0, stream>>>(wg, static_cast<const __half2 *>(auxg), wu, static_cast<const __half2 *>(auxu),
                                                           x, ax, rows, cols, dmap, groups);
 }

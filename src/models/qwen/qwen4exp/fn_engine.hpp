@@ -27,6 +27,7 @@ struct FnServe {
     std::string dflash;  // manifest dflash=: the DFlash2 drafter GGUF (one sequence drafts with it; several use MTP)
     std::unique_ptr<tqllm::Dflash2Drafter> drafter; std::unique_ptr<Device<__nv_bfloat16>> dfl_feat; size_t dfl_feat_rows = 0;
     std::string layer_slots;  // manifest layer_slots=: per-layer expert slots when no experts file carries a .slots plan
+    std::string loop_adapter; int loop_passes = 0; float loop_cd_omega = -1.f; bool self_spec = false;
     std::unique_ptr<ColdExpertStore> cold_store;
     bool cold_fast = false, cold_reclaim_hot = false, cold_mmap = false, cold_streaming = false;
     int cold_overlap = 0;
@@ -58,7 +59,7 @@ class FlashNextEngine final : public tqllm::Engine {
     FnServe f_; uint32_t context_;
     const char * vision_mode_error() const;
     const char * vision_model_error() const;
-    std::vector<std::vector<int>> copy_history_;  // the last requests' prompt + output, latest last (copy drafts)
+    std::vector<tqllm::flashnext::CopyHistoryEntry> copy_history_;  // the last requests' prompt + output, latest last (copy drafts)
     // one sequence per slot (KV, recurrent and MTP state, sampling); weights, expert caches and scratch are shared
     struct SlotState {
         std::unique_ptr<DecodeModel> model_; std::unique_ptr<Device<float>> prompt_res_;
@@ -70,11 +71,12 @@ class FlashNextEngine final : public tqllm::Engine {
         ColdFetchQueue::Stats cold_fetch_at_decode_{};
         size_t plan_catchup_bytes_ = 0;             // the plan's catch-up peak: what an overlapped refill must leave free
         bool refilled_ = false;                     // this request's prefill borrowed banks and the refill brought them back
+        uint64_t last_step_misses_ = 0;             // expert misses on the previous decode step (gates single-card overlap drip)
         tqllm::flashnext::DrafterPick pick_{};                      // one sequence with a DFlash2 drafter: which drafter drafts (decode_rules)
         tqllm::flashnext::DflashCutState dcut_{};                   // cost-aware adaptive verify cutoff for DFlash2
         tqllm::flashnext::LiveDraftWindow live_drafts_{};           // trims verify block width when cache misses spike
         // per request: offered_ drafts, taken_[m] the steps that kept m tokens (LEDGER decode steps)
-        std::vector<int> ctx_; size_t plen_ = 0; uint64_t copied_ = 0; float copy_rate_ = 1.f;  // prompt + output so far (copy drafts), steps that verified a copy
+        std::vector<int> ctx_; tqllm::flashnext::CopyIndex ctx_index_; size_t plen_ = 0; uint64_t copied_ = 0; float copy_rate_ = 1.f; bool allow_wide_copy_ = true;  // prompt + output so far (copy drafts), steps that verified a copy
         std::vector<int> out_; mutable std::vector<uint32_t> out_view_; int generate_ = 0, d1_ = 0; bool done_ = true; uint64_t steps_ = 0, toks_ = 0, offered_ = 0; std::array<uint64_t, 17> taken_{}; uint64_t prefill_us_ = 0, decode_us_ = 0;
         std::chrono::steady_clock::time_point t_begin_, t_decode_;
         float temp_ = 0.f, top_p_ = 1.f; int top_k_ = 0; std::mt19937_64 rng_{1};
@@ -202,7 +204,7 @@ public:
     // TQLLM_DEBUG=mem: where the device memory is (MiB); "other" = KV, QSA keys, recurrent state, CUDA context
     void ledger(const char * at) const;
     void stop_followers() override { if (f_.cp && f_.cp->run.experts) f_.cp->run.experts->stop_peer(); }
-    ~FlashNextEngine() override { if (auto * e = ep_helper()) e->close(); }
+    ~FlashNextEngine() override { if (auto * e = ep_helper()) e->close(); slots_.clear(); tqllm::reclaim_host_caches(); }
     // borrowed banks back, filled with the prompt's most-routed experts (Strata does the same)
     // after release_prefill (buffers freed, pool trimmed): the ledger rebuilds the borrowed banks; a bank that no longer
     // fits refills on its first use in decode
@@ -222,7 +224,7 @@ public:
         const auto lk = ep_lock();
         auto & sl = slots_[size_t(s)];
         sl.done_ = true; sl.serving_ = false; ep_note_state();
-        try { if (sl.model_) { cudaDeviceSynchronize(); cudaGetLastError(); sl.model_.reset(); } } catch (...) {}
+        try { if (sl.model_) { if (sl.model_->mtp_pending) (void) sl.model_->mtp_batch_end(); cudaDeviceSynchronize(); cudaGetLastError(); sl.model_.reset(); } } catch (...) {}
         sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
         sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear();
     }
@@ -232,6 +234,7 @@ public:
         struct Done { FlashNextEngine & e; SlotState & sl; ~Done() { sl.serving_ = false; e.ep_note_state(); } } done{*this, S()};
         bind();
         while (spec_advance()) {}
+        if (S().model_ && S().model_->mtp_pending) S().d1_ = S().model_->mtp_batch_end();
         // steps, drafted, accepted drafts, decode us, prefill us (tqserve timings)
         if (stats) reply_timings(stats, S());
         std::vector<uint32_t> r(S().out_.begin(), S().out_.end());
@@ -300,6 +303,7 @@ public:
     // `prefix`, the next prompt up to the next message start) from the state kept at the generation prompt; the next
     // request then resumes at that message start and reads only its new message. Exact: the answer's message is a chunk
     // of its own in a cold read too.
+    void drain_idle() override;
     bool prefill_ahead(int s, const std::vector<uint32_t> & prefix) override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override {
         return prefix_reuse(s, prompt, {});

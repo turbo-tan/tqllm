@@ -58,6 +58,7 @@ void Model::follow() { impl_->e->follow(); }
 bool Model::prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos) { return impl_->e->prefill_state(tokens, pos); }
 int Model::slots() const { return impl_->e->slots(); }
 bool Model::incremental() const { return impl_->e->incremental(); }
+bool Model::has_chunked_prefill() const { return impl_->e->has_chunked_prefill(); }
 uint32_t Model::context() const { return impl_->e->context(); }
 bool Model::kv_idle_pending() const { return impl_->e->kv_idle_pending(); }
 bool Model::kv_idle_step() { return impl_->e->kv_idle_step(); }
@@ -74,6 +75,10 @@ void Model::return_device_memory() noexcept { impl_->e->return_device_memory(); 
 void Model::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft) {
     impl_->e->spec_begin(prompt, count, draft);
 }
+void Model::spec_prefill_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft) {
+    impl_->e->spec_prefill_begin(prompt, count, draft);
+}
+bool Model::spec_prefill_step() { return impl_->e->spec_prefill_step(); }
 bool Model::spec_advance() { return impl_->e->spec_advance(); }
 void Model::spec_step(const std::vector<int> & slots, std::vector<char> & done) {
     std::unique_ptr<bool[]> d(new bool[slots.size()]());
@@ -97,6 +102,7 @@ std::string Model::import_state(int slot, const StateBlob & blob) { return impl_
 std::unique_ptr<StateBlob> Model::export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) { return impl_->e->export_state_for(prompt, entity); }
 std::string Model::adopt_state(StateBlob blob) { return impl_->e->adopt_state(std::move(blob)); }
 void Model::release_state(uint64_t conv) { impl_->e->release_state(conv); }
+void Model::drain_idle() { impl_->e->drain_idle(); }
 bool Model::prefill_ahead(int slot, const std::vector<uint32_t> & prefix) { return impl_->e->prefill_ahead(slot, prefix); }
 int Model::drafter_features(const std::vector<uint32_t> & tokens, std::vector<uint16_t> & feats) {
     return impl_->e->drafter_features(tokens, feats);

@@ -19,7 +19,65 @@
 struct PinnedInts { int * p = nullptr; size_t n = 0; void need(size_t k) { if (k > n) { if (p) cudaFreeHost(p); ck(cudaMallocHost(reinterpret_cast<void **>(&p), k * sizeof(int))); n = k; } } };
 inline double g_host_ms[3];  // decode host time blocked in: routed ids D2H, cache prepare, prefetch issue
 void release_decode_graphs(uint64_t owner);  // fn_layer_forward.cpp: a finished model's decode graphs
+bool is_decode_graphs_disabled(uint64_t owner);  // fn_layer_forward.cpp: OOM-disabled state
 size_t decode_graph_instantiations();         // fn_layer_forward.cpp: graph execs built so far (TQLLM_DEBUG=steptrace)
+namespace tqllm::flashnext {
+struct GraphTestHooks {
+    bool force_layer_graphs = false;
+    int fail_full_step_oom = 0;
+    int fail_decode_graph_oom = 0;
+    int fail_mtp_graph_oom = 0;
+    size_t max_graph_execs = 0;
+};
+inline GraphTestHooks & graph_test_hooks() {
+    static GraphTestHooks h;
+    return h;
+}
+inline size_t resolve_graph_cache_cap(bool is_mtp) {
+    const size_t hook_cap = graph_test_hooks().max_graph_execs;
+    if (hook_cap > 0) return hook_cap;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    const size_t base = decode_graph_cache_cap(total_b, free_b);
+    return (is_mtp && base > 0) ? std::max<size_t>(6, base / 2) : base;
+}
+template <class Key>
+inline void touch_graph_lru(std::vector<Key> & lru, const Key & key) {
+    for (auto it = lru.begin(); it != lru.end(); ++it) {
+        if (*it == key) { lru.erase(it); break; }
+    }
+    lru.push_back(key);
+}
+template <class Key>
+inline void insert_graph_lru(std::map<Key, cudaGraphExec_t> & execs, std::vector<Key> & lru,
+                             const Key & key, cudaGraphExec_t exec, size_t max_execs) {
+    if (auto it = execs.find(key); it != execs.end()) {
+        if (it->second && it->second != exec) {
+            (void) cudaStreamSynchronize(cudaStreamPerThread);
+            (void) cudaGraphExecDestroy(it->second);
+        }
+        it->second = exec;
+        touch_graph_lru(lru, key);
+        return;
+    }
+    if (max_execs > 0 && execs.size() >= max_execs) {
+        (void) cudaStreamSynchronize(cudaStreamPerThread);
+        while (execs.size() >= max_execs && !lru.empty()) {
+            const Key victim = lru.front();
+            lru.erase(lru.begin());
+            if (auto vit = execs.find(victim); vit != execs.end()) {
+                if (vit->second) (void) cudaGraphExecDestroy(vit->second);
+                execs.erase(vit);
+            }
+        }
+    }
+    execs.emplace(key, exec);
+    touch_graph_lru(lru, key);
+}
+}  // namespace tqllm::flashnext
 struct DecodeModel {
     const Checkpoint & cp; const Fixtures & fx; const Qwen4ExpConfig & c; int h, width;
     MixedExpertCache & experts; MixedExpertCache * mtp_experts = nullptr;
@@ -38,7 +96,7 @@ struct DecodeModel {
     // After a long prompt: the trunk's K/V pages wholly below len - keep move to pinned host memory (same addresses);
     // returns the device bytes freed. TQFN_KV_HOST_KEEP: positions kept on the device (32768); TQFN_KV_HOST=0: off.
     size_t kv_to_host() {
-        const size_t keep = tqllm::flashnext::default_kv_host_keep(cp.run.small_card, std::getenv("TQFN_KV_HOST_KEEP"));
+        const size_t keep = size_t(fn_kv_host_keep(cp));
         size_t freed = 0;
         for (size_t l = 0; l <= att.size(); ++l) {  // the trunk's attention layers, then the MTP layer (index L, its own gather)
             auto & a = l < att.size() ? att[l] : mtp_att;
@@ -53,7 +111,10 @@ struct DecodeModel {
                 if (!a.k->on_host[i] && a.k->move(i, true)) freed += a.k->page;
             for (size_t i = 0; i < cut_v; ++i)
                 if (!a.v->on_host[i] && a.v->move(i, true)) freed += a.v->page;
-            if (a.k->any_host() || a.v->any_host()) make_host_gather(cp, int(l));  // decode reads these rows through it: made before the bank refill
+            if (a.k->any_host() || a.v->any_host()) {
+                make_host_gather(cp, int(l));  // decode reads these rows through it: made before the bank refill
+                host_gather(int(l))->reset_cache(a.k->p, nullptr);
+            }
         }
         return freed;
     }
@@ -77,8 +138,12 @@ struct DecodeModel {
         return total;
     }
     DecodeModel(const Checkpoint & k, const Fixtures & f, MixedExpertCache & e, size_t capacity)
-        : cp(k), fx(f), c(k.config), h(c.hidden), width(c.hidden * c.hc), experts(e), rec(c.layers), att(c.layers),
-          ple_past(c.layers), history(c.ple, std::max<size_t>(1024, (capacity + 1023) / 1024 * 1024)), ple_saved(c.layers), ple_old(c.layers) {
+        : cp(k), fx(f), c(k.config), h(c.hidden), width(c.hidden * c.hc), experts(e),
+          rec(size_t(k.trunk_state_slots())), att(size_t(k.trunk_state_slots())),
+          ple_past(size_t(k.trunk_state_slots())), history(c.ple, std::max<size_t>(1024, (capacity + 1023) / 1024 * 1024)),
+          ple_saved(size_t(k.trunk_state_slots())), ple_old(size_t(k.trunk_state_slots())) {
+        think_tracker.configure(cp.run.think_start >= 0 ? cp.run.think_start : cp.think_start_id,
+                                cp.run.think_end >= 0 ? cp.run.think_end : cp.think_end_id);
         ck(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
         ck(cudaStreamCreateWithFlags(&miss_stream, cudaStreamNonBlocking)); experts.set_miss_stream(miss_stream);
         ck(cudaStreamCreateWithFlags(&accept_stream, cudaStreamNonBlocking));
@@ -100,6 +165,22 @@ struct DecodeModel {
         tqllm_cuda::fn_rope_positions(int64_t(kv_capacity) + 64, 64, k.theta, nullptr);
     }
     int kv_capacity = 0;
+    tqllm::flashnext::LoopScratch loop_scratch;
+    tqllm::flashnext::ThinkTracker think_tracker;
+    struct SelfDraftBackup {
+        std::vector<std::unique_ptr<Device<float>>> rec_state, rec_hist, ple_bufs;
+        std::vector<const void *> rec_state_ptr, rec_hist_ptr;
+        std::vector<int> att_len, rec_last_n;
+        std::vector<size_t> qsa_len;
+        size_t hist_size = 0;
+        int pos = 0;
+        tqllm::flashnext::ThinkTracker think;
+    } draft_backup;
+    bool loop_on() const { return cp.loop_adapter && cp.loop_adapter->active(); }
+    int loop_passes() const { return loop_on() ? cp.loop_adapter->num_passes() : 1; }
+    int state_slots() const { return cp.trunk_state_slots(); }
+    int state_slot(int layer, int pass) const { return loop_on() ? cp.loop_adapter->state_slot(layer, pass, c.layers) : layer; }
+    int phys_layer(int slot) const { return loop_on() ? cp.loop_adapter->phys_layer(slot, c.layers) : slot; }
     // DFlash2 feature capture (null: off): after each layer in cap_layers, every row's stream mean goes to
     // cap_out + row * cap_stride + (index in cap_layers) * hidden (BF16), for the drafter's inject
     const std::vector<int> * cap_layers = nullptr; __nv_bfloat16 * cap_out = nullptr; int64_t cap_stride = 0;
@@ -109,67 +190,103 @@ struct DecodeModel {
     // Static full-step CUDA graphs (1 graph for all trunk layers + output_hc_norm + output_hc_mix, keyed by (n, pos_bucket, state_ptr, hist_ptr))
     struct FullStepGraphs {
         static constexpr int kMaxN = 16;
+        static constexpr int kStepInInts = 1 + tqllm_cuda::kPleMetaInts + kMaxN;
         int epoch = -1;
+        uint64_t kv_epoch = 0;
         uint64_t state_sig = 0;
         const void * arena_base = nullptr;
         const __nv_bfloat16 * cap_ptr = nullptr;
         bool cap_next_attn = false;
+        bool fail = false;
         std::unique_ptr<Device<float>> de, dp, out, res0;
         std::unique_ptr<Device<float>> pp[2];  // the layers' residual rows (the eager step's pingpong grows with its rows)
-        std::unique_ptr<Device<int>> dpos, d_toks, d_par, d_dep, d_tcols;
+        std::unique_ptr<Device<int>> d_step_in, d_par, d_dep, d_tcols;
         std::unique_ptr<Device<tqllm_cuda::PathGather>> d_gdesc;
-        int * h_pos = nullptr;
-        int * h_toks = nullptr;
+        std::unique_ptr<Device<__half>> head_in;
+        std::unique_ptr<Device<float>> head_out, head_scr;
+        std::unique_ptr<Device<uint32_t>> d_verify_ids, head_arg_scr;
+        std::unique_ptr<Device<uint8_t>> d_think_mask;
+        int * h_step_in = nullptr;
         int * h_par = nullptr;
         int * h_dep = nullptr;
+        uint32_t * h_verify_ids = nullptr;
+        uint8_t * h_think_mask = nullptr;
         std::unique_ptr<tqllm_cuda::QsaBatchScratch> qsa_batch;
         std::map<std::tuple<int, int, uintptr_t, uintptr_t>, cudaGraphExec_t> execs;
+        std::vector<std::tuple<int, int, uintptr_t, uintptr_t>> lru;
+        void ensure_step_in() {
+            if (!d_step_in) d_step_in = std::make_unique<Device<int>>(kStepInInts);
+            if (!h_step_in) ck(cudaHostAlloc(&h_step_in, size_t(kStepInInts) * sizeof(int), cudaHostAllocDefault));
+        }
+        int * dpos_ptr() const { return d_step_in ? d_step_in->p : nullptr; }
+        int * d_ple_meta_ptr() const { return d_step_in ? d_step_in->p + 1 : nullptr; }
+        int * d_toks_ptr() const { return d_step_in ? d_step_in->p + 1 + tqllm_cuda::kPleMetaInts : nullptr; }
+        int * h_pos_ptr() const { return h_step_in; }
+        int * h_ple_meta_ptr() const { return h_step_in + 1; }
+        int * h_toks_ptr() const { return h_step_in + 1 + tqllm_cuda::kPleMetaInts; }
         void clear() {
             if (!execs.empty()) cudaDeviceSynchronize();
             for (auto & [k, exec] : execs) {
                 if (exec) cudaGraphExecDestroy(exec);
             }
             execs.clear();
+            lru.clear();
+        }
+        void release_buffers() {
+            clear();
+            qsa_batch.reset();
+            de.reset(); dp.reset(); out.reset(); res0.reset(); d_think_mask.reset();
+            pp[0].reset(); pp[1].reset();
         }
         ~FullStepGraphs() {
             clear();
-            if (h_pos) cudaFreeHost(h_pos);
-            if (h_toks) cudaFreeHost(h_toks);
+            if (h_step_in) cudaFreeHost(h_step_in);
             if (h_par) cudaFreeHost(h_par);
             if (h_dep) cudaFreeHost(h_dep);
+            if (h_verify_ids) cudaFreeHost(h_verify_ids);
+            if (h_think_mask) cudaFreeHost(h_think_mask);
         }
     } full_graphs;
     // Static MTP step graphs (fn_mtp.cpp mtp_batch): the embedding gather, the MTP layer and the draft head of one catch-up or
     // draft step in one launch, keyed by (rows, position bucket, sparse); the inputs and outputs live in the buffers below
     struct MtpGraphs {
         static constexpr int kMaxN = 8;
+        static constexpr int kMaxChain = 4;
         int epoch = -1, cap = 0;
+        uint64_t kv_epoch = 0;
         const void * arena_base = nullptr, * att_k = nullptr, * att_v = nullptr, * dense_k = nullptr, * dense_v = nullptr, * qsa_raw = nullptr;
         bool fail = false;
-        std::unique_ptr<Device<int>> d_toks, d_pos;
+        std::unique_ptr<Device<int>> d_toks, d_pos, d_pos_chain;
         std::unique_ptr<Device<float>> d_hin, d_de, d_en, d_hn, d_cat, d_res, d_norm, d_out, d_logits, pp;
         std::unique_ptr<Device<__half>> d_head_in;
-        std::unique_ptr<Device<uint32_t>> d_pack;
+        std::unique_ptr<Device<uint32_t>> d_pack, d_chain_packs;
         std::unique_ptr<tqllm_cuda::QsaBatchScratch> qsa_batch;
-        int * h_toks = nullptr, * h_pos = nullptr;
-        uint32_t * h_pack = nullptr;
-        std::set<std::tuple<int, int, int>> seen;  // a key's first call runs eager (lazy device tables are built outside a capture)
-        std::map<std::tuple<int, int, int>, cudaGraphExec_t> execs;
+        int * h_toks = nullptr, * h_pos = nullptr, * h_pos_chain = nullptr;
+        uint32_t * h_pack = nullptr, * h_chain_packs = nullptr;
+        std::set<std::tuple<int, int, int>> seen, chain_seen;  // a key's first call runs eager (lazy device tables are built outside a capture)
+        std::map<std::tuple<int, int, int>, cudaGraphExec_t> execs, chain_execs;
+        std::vector<std::tuple<int, int, int>> lru;
         void clear() {
-            if (!execs.empty()) cudaDeviceSynchronize();
+            if (!execs.empty() || !chain_execs.empty()) cudaDeviceSynchronize();
             for (auto & [k, exec] : execs) if (exec) cudaGraphExecDestroy(exec);
-            execs.clear(); seen.clear();
+            for (auto & [k, exec] : chain_execs) if (exec) cudaGraphExecDestroy(exec);
+            execs.clear(); seen.clear(); lru.clear();
+            chain_execs.clear(); chain_seen.clear();
         }
         ~MtpGraphs() {
             clear();
             if (h_toks) cudaFreeHost(h_toks);
             if (h_pos) cudaFreeHost(h_pos);
             if (h_pack) cudaFreeHost(h_pack);
+            if (h_pos_chain) cudaFreeHost(h_pos_chain);
+            if (h_chain_packs) cudaFreeHost(h_chain_packs);
         }
     } mtp_graphs;
     std::map<std::pair<int, std::vector<const void *>>, cudaGraphExec_t> accept_graphs;
     // accept_overlapped: the verify's state commit on its own stream (accept_done), joined into the compute stream by join_accept
     cudaStream_t accept_stream = nullptr; cudaEvent_t accept_fork = nullptr, accept_done = nullptr; bool accept_pending = false;
+    bool mtp_pending = false;
+    bool last_step_head_done = false;
     void clear_accept_graphs() {
         if (!accept_graphs.empty()) cudaDeviceSynchronize();
         for (auto & [k, exec] : accept_graphs) if (exec) cudaGraphExecDestroy(exec);
@@ -191,10 +308,12 @@ struct DecodeModel {
         return false;
     }
     void reset_for_request() {
+        if (mtp_pending) (void) mtp_batch_end();
         if (prep_next_.valid()) prep_next_.get();
         ple_clear();
+        think_tracker.reset();
         position = 0; spec = false; spec_pos0 = 0; spec_n = 0; spec_hist0 = 0; draft_conf = 1.f;
-        prompt_chunks = false; keep_embeddings = false; prompt_emb.clear(); pf_borrowed.clear(); pf_refill.clear();
+        prompt_chunks = false; keep_embeddings = false; prompt_emb.clear(); pf_borrowed.clear(); pf_refill.clear(); pf_refill_tail.clear();
         cap_layers = nullptr; cap_out = nullptr; cap_stride = 0; cap_next_attn_mix = false;
         state_cuts.clear(); cut_calls = 0; cut_fired[0] = cut_fired[1] = 0; on_state_cut = nullptr; pf_hold_next = false;
         for (auto & r : rec) {
@@ -237,8 +356,18 @@ struct DecodeModel {
                              full_graphs.arena_base != arena ? "new" : "same", had_rope ? "set" : "none");
             full_graphs.clear();
             mtp_graphs.clear();
+            full_graphs.fail = false;
+            mtp_graphs.fail = false;
+        }
+        for (size_t l = 0; l <= att.size(); ++l) {
+            auto & a = l < att.size() ? att[l] : mtp_att;
+            if (a.k && a.v && (a.k->any_host() || a.v->any_host())) {
+                make_host_gather(cp, int(l));
+                host_gather(int(l))->reset_cache(a.k->p, nullptr);
+            }
         }
         full_graphs.epoch = cp.rt.bank_epoch;
+        full_graphs.kv_epoch = cp.rt.kv_epoch;
         full_graphs.arena_base = arena;
     }
     // every buffer address a captured full-step or MTP graph may hold (the graphs are keyed by row count and position
@@ -268,8 +397,19 @@ struct DecodeModel {
         for (const auto & p : ple_old) add("ple_old", dp(p));
         for (const auto & p : ple_saved) add("ple_saved", dp(p));
         add("full.de", dp(full_graphs.de)); add("full.dp", dp(full_graphs.dp)); add("full.out", dp(full_graphs.out)); add("full.res0", dp(full_graphs.res0));
-        add("full.dpos", dp(full_graphs.dpos)); add("full.d_toks", dp(full_graphs.d_toks)); add("full.d_par", dp(full_graphs.d_par));
+        add("full.d_step_in", dp(full_graphs.d_step_in)); add("full.d_par", dp(full_graphs.d_par));
         add("full.d_dep", dp(full_graphs.d_dep)); add("full.qsa_batch", full_graphs.qsa_batch.get()); add("mtp.qsa_batch", mtp_graphs.qsa_batch.get());
+        add("full.head_in", dp(full_graphs.head_in)); add("full.head_out", dp(full_graphs.head_out));
+        add("full.head_scr", dp(full_graphs.head_scr)); add("full.d_verify_ids", dp(full_graphs.d_verify_ids));
+        add("full.head_arg_scr", dp(full_graphs.head_arg_scr)); add("res_keep", dp(res_keep));
+        if (loop_on()) {
+            add("full.d_think", dp(full_graphs.d_think_mask));
+            add("loop.ns", dp(loop_scratch.ns)); add("loop.na", dp(loop_scratch.na));
+            add("loop.rmsa", dp(loop_scratch.rms_a)); add("loop.hlow", dp(loop_scratch.h_low));
+            add("loop.delta", dp(loop_scratch.delta)); add("loop.anchor", dp(loop_scratch.anchor));
+            add("loop.mfirst", dp(loop_scratch.mfirst)); add("loop.mprev", dp(loop_scratch.mprev));
+            add("loop.think", dp(loop_scratch.think_mask));
+        }
         return v;
     }
     uint64_t graph_state_sig() const {
@@ -386,8 +526,13 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
         if (pipelined) {  // the split stream's ops follow what the compute stream did so far (the rows buffer's last writes)
             ck(cudaEventRecord(sc.ready, nullptr)); ck(cudaStreamWaitEvent(sc.stream, sc.ready, 0));
         }
-        static const std::vector<int> no_features;
-        const auto ops = tqllm::trunk_ops(r.ranges, tp.rank(), to_all, cap_layers && cap_out ? *cap_layers : no_features);
+        std::vector<int> cap_owners;
+        if (cap_layers && cap_out) {
+            cap_owners.reserve(cap_layers->size());
+            // next_attn_mix captures layer l inside layer l + 1 (fn_layer_forward.cpp); trunk_ops needs the capturing rank.
+            for (int l : *cap_layers) cap_owners.push_back(cap_next_attn_mix ? l + 1 : l);
+        }
+        const auto ops = tqllm::trunk_ops(r.ranges, tp.rank(), to_all, cap_owners);
         // TQLLM_DEBUG=splittime: per forward of 256+ rows (prefill chunks), this rank's wait for the rows from the rank
         // before it, its own layers, and the wait for the last rank's output (syncs the device: a profile, not a run)
         static const bool timed = tqllm::debug_on("splittime");
@@ -459,12 +604,12 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     void layer_forward(int layer, std::unique_ptr<Device<float>> & residual, int n, const float * ple_rows,
                        AttentionState * attn, MixedExpertCache & cache, const std::vector<Seg> * segs = nullptr,
                        const PrefillSink * sink = nullptr, const int * d_pos = nullptr, int d_pos_max = 0,
-                       const int * d_par = nullptr, const int * d_dep = nullptr);
+                       const int * d_par = nullptr, const int * d_dep = nullptr, int state_slot = -1, int loop_pass = 0);
     void layer_forward_step(int layer, std::unique_ptr<Device<float>> & residual, int n, const float * ple_rows,
                             AttentionState * attn, MixedExpertCache & cache, const std::vector<Seg> * segs,
                             const PrefillSink * sink, bool plain, const int * d_pos = nullptr, int d_pos_max = 0,
                             float * out_res = nullptr, tqllm_cuda::QsaBatchScratch * qsa_batch_in = nullptr,
-                            const int * d_par = nullptr, const int * d_dep = nullptr);
+                            const int * d_par = nullptr, const int * d_dep = nullptr, int state_slot = -1, int loop_pass = 0);
 
     // Layer-major prefill: staging banks for the experts a layer's cache bank does not hold, filled by the copy engine.
     // The next layer's first two groups are queued before its routing is known (its non-resident experts by id), so
@@ -496,7 +641,8 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     // TQFN_PREFILL_INT8: int8 activations for the layer-major expert GEMMs (per-32-block scales, per-16 sums)
     std::unique_ptr<Device<int8_t>> pf_xq, pf_axq; std::unique_ptr<Device<float>> pf_xs, pf_axs; std::unique_ptr<Device<int16_t>> pf_xsum, pf_axsum;
     std::vector<char> pf_borrowed;  // layers whose bank was evicted for this prefill: experts from staging, no bank created
-    std::map<int, std::vector<int>> pf_refill;  // borrowed layer -> its most-routed experts, refilled in one go after the prompt
+    std::map<int, std::vector<int>> pf_refill;  // borrowed layer -> tail-weighted routed experts for selective refill
+    std::map<int, size_t> pf_refill_tail;       // borrowed layer -> distinct experts routed in the prompt tail
     template<class T> static void grow(std::unique_ptr<Device<T>> & d, size_t count) {
         if (!d || d->count < count) { PersistentAlloc keep; d.reset(); d = std::make_unique<Device<T>>(count); }
     }
@@ -526,7 +672,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     // the ones in the layer's cache bank run from it (nothing is evicted), the others from the staging banks.
     // wide_b: BF16 wide rows instead of `wide` (null then)
     void prefill_layer(int layer, float * wide, int n, const float * ple_rows, MixedExpertCache & cache, AttentionState * att_override = nullptr,
-                       __nv_bfloat16 * wide_b = nullptr);
+                       __nv_bfloat16 * wide_b = nullptr, int state_slot = -1, int loop_pass = 0, int next_layer = -2);
 
     // The host side of a chunk: token embeddings and per-layer embeddings gathered from the mapped files (the PLE history is
     // appended here, so chunks must be prepared in prompt order). A multi-chunk prefill prepares the next chunk on a thread
@@ -566,7 +712,10 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
 
     // Runs n new tokens through the trunk; returns the head-input rows [n][hidden]; keeps the wide rows in res_keep.
     // next: the tokens of the chunk that follows (its host prep starts now, on a thread).
-    std::unique_ptr<Device<float>> step(const std::vector<int> & tokens, const std::vector<int> * next = nullptr, HostPrep * prepared = nullptr);
+    bool gpu_ple_active() const { return cp.run.owns_ple(c) && cp.gpu_ple_iq4nl() != nullptr; }
+    std::unique_ptr<Device<float>> step(const std::vector<int> & tokens, const std::vector<int> * next = nullptr,
+                                        HostPrep * prepared = nullptr, bool greedy_head = false, int run_passes = -1);
+    std::vector<int> self_draft(int first_token, int count, int draft_passes = 1);
     std::unique_ptr<Device<float>> step_tree(const std::vector<int> & tokens, const std::vector<int> & parents,
                                              const std::vector<int> & depths);
     // Layer-outer prefill of consecutive chunks (each of 256+ tokens, in prompt order; experts read from the GGUF on
@@ -604,11 +753,15 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     // keeps its wide output in mtp_h (input of the next chained draft).
     int mtp_batch(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token = -1);
     int mtp_batch_graph(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token);
+    bool mtp_batch_async(const std::vector<int> & tokens, const float * h_rows);
+    int mtp_batch_end();
     // The prompt's MTP keys and values without the rest of the MTP layer. The catch-up uses only the last position's MTP
     // output (the first draft), and the attention keys / values of a row depend on that row's input alone, so the other
     // rows need no attention, experts or head. Rows go in 2048-row pieces; the caller runs mtp_batch on the last position.
     // Changes drafts at most (the GEMMs may round differently), never the output.
     void mtp_kv_prefill(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token, const float * emb);
+    struct MtpEmbPinned { float * pin[2] = {}; cudaEvent_t done[2] = {}; };
+    static MtpEmbPinned & mtp_emb_pinned(int h);
     // mtp_batch for a long run of prompt positions: the MTP layer runs layer-major (routed experts staged from the pinned
     // MTP copy once per call, grouped GEMMs) instead of in batches small enough for the MTP cache. Same positions, same
     // order; the GEMM path may round differently, which can change drafts but never the output.
@@ -624,6 +777,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     std::vector<std::vector<int>> mtp_drafts_multi(const std::vector<DecodeModel *> & ms, const std::vector<int> & d1, int count);
 
     // Drafts d2..dD from d1: each chain step sees the previous drafts' MTP KV; all chain entries are dropped at the end.
+    bool mtp_draft_chain_graph(int d1, int steps, std::vector<int> & out, float tau);
     std::vector<int> mtp_drafts(int d1, int count);
 
     // Router logits [n][experts + 1] (last = shared-expert gate). BF16 router weights: per-token GEMVs on the raw weights.

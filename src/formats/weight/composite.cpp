@@ -32,6 +32,11 @@ struct Composite final : WeightFormat {
         for (const auto & m : ps) c = std::min(c, m.fmt->max_matvec_cols());
         return c;
     }
+    int max_exact_cols() const override {
+        int c = ps[0].fmt->max_exact_cols();
+        for (const auto & m : ps) c = std::min(c, m.fmt->max_exact_cols());
+        return c;
+    }
     int max_batch_cols() const override {
         int c = ps[0].fmt->max_batch_cols();
         for (const auto & m : ps) c = std::min(c, m.fmt->max_batch_cols());

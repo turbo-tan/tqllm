@@ -92,6 +92,10 @@ struct PluginPatch final : WeightFormat {
     }
     void expert_matvec_dedup_rot(const Mat & m, const __half * xr, __nv_bfloat16 * y, int rows, const int * dmap, int groups,
                                  cudaStream_t s) const override { base->expert_matvec_dedup_rot(m, xr, y, rows, dmap, groups, s); }
+    void expert_matvec_dedup2_rot(const Mat & a, const Mat & b, const __half * xr, __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows,
+                                  const int * dmap, int groups, cudaStream_t s) const override {
+        base->expert_matvec_dedup2_rot(a, b, xr, ya, yb, rows, dmap, groups, s);
+    }
     bool has_expert_matvec() const override { return base->has_expert_matvec(); }
     // a base with its own expert view keeps it (the plugin patches the dense paths); otherwise the wrapper itself
     const WeightFormat * expert_format() const override { return base->expert_format() == base.get() ? this : base->expert_format(); }

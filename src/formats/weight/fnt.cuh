@@ -33,6 +33,8 @@ void fnt_expert_dedup_rot(Trellis, const void * w, const __half * sc, const __ha
                           const int * dmap, int groups, cudaStream_t);
 void fnt_expert_dedup2(Trellis, const void * wa, const __half * sca, const void * wb, const __half * scb, const __half * x,
                        __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t);
+void fnt_expert_dedup2_rot(Trellis, const void * wa, const __half * sca, const void * wb, const __half * scb, const __half * xr,
+                           __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t);
 // moe_group lists (counts [experts], groups [experts][capacity]); per column the numbers of fnt_expert_matvec
 void fnt_expert_grouped(Trellis, const void * w, const __half * sc, const __half * x, __nv_bfloat16 * y, int rows, int cols,
                         const int * counts, const int * groups, int capacity, int experts, int topk, bool per_expert, cudaStream_t);

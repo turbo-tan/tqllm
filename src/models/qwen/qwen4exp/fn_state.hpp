@@ -2,6 +2,7 @@
 // Flash-Next per-sequence state: GDN recurrent state, attention K/V buffers and QSA indexer keys.
 #include "fn_checkpoint.hpp"
 #include "decode_rules.hpp"
+#include "fn_loop_cuda.cuh"
 struct RecurrentState {
     std::unique_ptr<Device<float>> history, state;
     // speculative mode: state after every token, the block's conv inputs and the history before it (rollback)
@@ -25,6 +26,12 @@ struct KvBuf {
         return s;
     }
     char * at(size_t i) const { return reinterpret_cast<char *>(p) + i * page; }
+    // the pages are mapped outside the async pool: blocks the pool keeps after their free (a prefill's temporaries) go
+    // back first (3090, 1.8K prompt with every expert resident: "out of memory: attention KV page" at 1.65 GB free)
+    static bool trim_pool() {
+        cudaMemPool_t pool; if (cudaDeviceSynchronize() != cudaSuccess || cudaDeviceGetDefaultMemPool(&pool, 0) != cudaSuccess) return false;
+        return cudaMemPoolTrimTo(pool, 0) == cudaSuccess;
+    }
     // most: the bytes a kept sequence may grow to (the slot context's rows; grow): VMM buffers reserve that address range
     // and map only n bytes of it
     size_t reserved = 0;
@@ -39,11 +46,17 @@ struct KvBuf {
             if (void * va = m.reserve(reserved)) {
                 p = static_cast<__nv_bfloat16 *>(va); vmm = true; on_host.assign(span / page, 0);
                 for (size_t i = 0; i < on_host.size(); ++i)
-                    if (!m.map(at(i), page, tqllm::KvTier::device)) { m.unreserve(p, reserved); throw std::runtime_error("out of memory: attention KV page"); }
+                    if (!m.map(at(i), page, tqllm::KvTier::device) && !(trim_pool() && m.map(at(i), page, tqllm::KvTier::device))) {
+                        m.unreserve(p, reserved); throw std::runtime_error("out of memory: attention KV page"); }
                 return;
             }
         }
-        ck(cudaMalloc(reinterpret_cast<void **>(&p), n));
+        cudaError_t e = cudaMalloc(reinterpret_cast<void **>(&p), n);
+        if (e == cudaErrorMemoryAllocation && trim_pool()) {
+            cudaGetLastError();
+            e = cudaMalloc(reinterpret_cast<void **>(&p), n);
+        }
+        ck(e);
     }
     ~KvBuf() { if (vmm) mem().unreserve(p, reserved); else if (p) cudaFree(p); }
     KvBuf(const KvBuf &) = delete; KvBuf & operator=(const KvBuf &) = delete;
@@ -82,6 +95,15 @@ struct KvBuf {
     }
     size_t page_rows(size_t row) const { return page / row; }
     bool any_host() const { for (auto h : on_host) if (h) return true; return false; }
+    bool range_on_device(size_t row_bytes, int pos_begin, int pos_end) const {
+        if (!vmm || !any_host()) return true;
+        if (pos_end <= pos_begin || !row_bytes || !page) return true;
+        const size_t p0 = size_t(pos_begin) * row_bytes / page;
+        const size_t p1 = (size_t(pos_end) * row_bytes - 1) / page;
+        if (p1 >= on_host.size()) return false;
+        for (size_t i = p0; i <= p1; ++i) if (on_host[i]) return false;
+        return true;
+    }
     size_t device_bytes() const {
         if (!vmm) return bytes;
         size_t n = 0;
@@ -118,15 +140,33 @@ inline const tqllm::KvFormat & kv_fmt(const Checkpoint * cp = nullptr) {
 // The K/V format of one layer's attention rows: the trunk's (rt.kv_fmt), except the MTP block (layer == layers), which
 // keeps BF16 rows whatever the trunk uses (mtp_kv_prefill writes them so; state export / import move them so). Reading
 // those rows as qsa-q8 / qsa-q8q4 (the automatic pick for long contexts) made every MTP draft after a long prompt wrong.
+inline int Checkpoint::trunk_state_slots() const {
+    return loop_adapter && loop_adapter->active() ? loop_adapter->state_slots(config.layers) : config.layers;
+}
+inline int Checkpoint::count_attention_slots() const {
+    int n = 0;
+    const int slots = trunk_state_slots();
+    for (int sl = 0; sl < slots; ++sl) {
+        const int phys = (loop_adapter && loop_adapter->active()) ? loop_adapter->phys_layer(sl, config.layers) : sl;
+        if (has_tensor("blk." + std::to_string(phys) + ".indexer.k_proj.weight")) ++n;
+    }
+    return n;
+}
 inline const tqllm::KvFormat & attn_kv_fmt(const Checkpoint & cp, int layer) {
     static const tqllm::KvFormat * bf16 = tqllm::kv_format("bf16");
-    return layer >= cp.config.layers ? *bf16 : kv_fmt(&cp);
+    return layer >= cp.trunk_state_slots() ? *bf16 : kv_fmt(&cp);
 }
 inline tqllm_cuda::QsaKvKind fn_kv_kind(const tqllm::KvFormat & f, bool is_key) {
     const char * n = f.name();
     if (std::string(n) == "qsa-q8") return tqllm_cuda::QsaKvKind::Q8;
     if (std::string(n) == "qsa-q8q4") return is_key ? tqllm_cuda::QsaKvKind::Q8 : tqllm_cuda::QsaKvKind::Q4;
     return tqllm_cuda::QsaKvKind::Bf16;
+}
+inline int fn_kv_host_keep(const Checkpoint & cp) {
+    const auto & kf = kv_fmt(&cp);
+    const size_t kv_pos = kf.key_bytes(1, cp.attention_kvheads, cp.attention_dim) +
+                          kf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
+    return tqllm::flashnext::default_kv_host_keep(cp.run.small_card, std::getenv("TQFN_KV_HOST_KEEP"), kv_pos);
 }
 struct AttentionState { std::unique_ptr<KvBuf> k, v;
                         std::unique_ptr<Device<__nv_bfloat16>> dense_k, dense_v; int dense_cap = 0;

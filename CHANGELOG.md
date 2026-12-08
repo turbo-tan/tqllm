@@ -3,6 +3,41 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## 3.0.0 (2026-12-08)
+
+Major performance, stability, and exact-parity release on top of 2.2.0 across RTX 3090 (sm_86), Tesla V100 (sm_70),
+RTX 5060 Ti 16 GB (sm_120), and GB10 (sm_121), with multi-threaded prompt parking, looped self-speculation,
+and WebP vision support.
+
+### New
+- Vision: WebP image decoding and format reporting on decode errors (#174).
+- Looped Qwen4 models: T=2/3 looped execution and self-speculation support (`tqllm/v3-loop`).
+- Prompt parking: multi-threaded `copy_wide` for parked states and host copies (RTX 3090 131K park copy
+  1773 -> 951 ms; 8K-after-261K wall 4.95 -> 3.10 s) plus pooled pinned QSA raw-key host buffers (`qsa_host_pool`)
+  to eliminate synchronous `cudaFreeHost` stalls on eviction.
+- GPU embedding / PLE prefill, fast Q8 QSA Tensor Core path, water-fill bank shrink, and resident no-borrow
+  chunk fallback extended to 16K prompts with chat template overhead (`T <= 16896`).
+- GB10 (sm_121): NVFP4 + MTP1207 tuning and draft-depth improvements (`+8.7 tok/s` JRB code).
+
+### Fixed
+- Tesla V100 (sm_70): unified I8H 1-row vs verify-batch dispatch and exact per-expert Volta FNT prefill passes
+  (`100%` `--exact on` `drafts=0 == 5` SHA parity on UD-IQ4_XS, TQ_XS, UD-Q8_K_XL, and TQT-v2 including 8K
+  generation; `258/258` non-skipped ctests pass), pool-trim OOM retries, Volta `[1537..2048]` split,
+  `hot_resident_experts`, full held refill, and `warmup = 1`.
+- 16 GB GPUs (RTX 5060 Ti) + 32 GB hosts: fixed `DFlash2` multi-turn `agent` OOM (`kInjSlice=512`, `Fp8Gemm`
+  VRAM guard, `512 MiB` headroom) and post-80K `NVRM Xid 31` (`invalidate_graphs()` on `unpark_heads()`);
+  fixed `build_pack_in_memory` available-RAM check and added `>= 2 GiB` `MemAvailable` guard on
+  `QsaRawKeyCache::host_raw_` (`0` host OOMs even on 42.3 GB `Q8_0` PLE models on 31 GiB RAM).
+- Two-GPU `--split layer` with `DFlash2`: pass `cap_next_attn_mix` capture layers (`+1`) to `trunk_ops`,
+  fixing Rank 1 `dflash_lattice_k` out-of-bounds crash on `2x 3090 UD-Q8_K_XL + DFlash2` (`12/12` pass).
+- Router GEMV exact parity: dropped 32-thread `fn_gemv_f32_wr_k` so `fn_gemv_f32_tokens_ld` matches `moe.cu`'s
+  256-thread `route_topk_slots_256_f32_k` reduction bit-for-bit.
+
+### Known Issues
+- 24 GB GPU driving a display at `262K` context: editing or regenerating an earlier turn in a multi-turn chat
+  can return an out-of-memory error (`64 MiB` temporary device buffer). Workaround: lower `--slots` (e.g.
+  `--slots 208`); fix planned for a point release.
+
 ## 2.2.0 (2026-12-07)
 
 A bug-fix release on top of 2.1.2, with new Volta (V100) kernels, Unsloth UD-Q8_K_XL support and faster Mac prefill.

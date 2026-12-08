@@ -28,10 +28,10 @@ inline uint64_t next_graph_owner() { static std::atomic<uint64_t> n{0}; return +
 class GraphWarmup {
     std::map<std::tuple<uint64_t, int, int>, int> calls_;
 public:
-    bool capture(uint64_t owner, int layer, int n, bool plain) {
+    bool capture(uint64_t owner, int layer, int n, bool plain, int warmup = 2) {
         int & c = calls_[{owner, layer, n}];
         if (plain) c = 0;
-        return ++c > 2;
+        return ++c > warmup;
     }
     void forget(uint64_t owner) {
         for (auto it = calls_.lower_bound({owner, -(1 << 30), -(1 << 30)}); it != calls_.end() && std::get<0>(it->first) == owner;) it = calls_.erase(it);
@@ -84,9 +84,11 @@ inline size_t kv_page_bytes(size_t n, size_t granule) {
 // (so 32K-64K contexts offload old K/V to host memory and free 600-1800 MiB for expert slots), 32768 otherwise.
 constexpr int kKvHostKeepDefault = 32768;
 constexpr int kKvHostKeepSmallCard = 16384;
-inline int default_kv_host_keep(bool small_card, const char * env = nullptr) {
+inline int default_kv_host_keep(bool small_card, const char * env = nullptr, size_t kv_pos_bytes = 0) {
     if (env && *env) return std::atoi(env);
-    return small_card ? kKvHostKeepSmallCard : kKvHostKeepDefault;
+    if (small_card) return kKvHostKeepSmallCard;
+    if (kv_pos_bytes > 0 && kv_pos_bytes <= 1088) return 2 * kKvHostKeepDefault;
+    return kKvHostKeepDefault;
 }
 // Small-VRAM discrete card (< 16 GiB free or <= 17000 MiB total): applies to both slots=auto and explicit partial
 // slots=N manifests so 16 GB cards keep the compact dense cache, staging slices, 64 MTP slots and host-KV defaults.
@@ -313,32 +315,100 @@ inline bool keep_prefill_buffers(bool unified_memory, size_t free_bytes) { retur
 // the dense FP16 weight pool's size for a block of `tokens` rows: the configured pool from --dense-min tokens, 0 below it
 // (the copy then lives in the call's scratch)
 inline size_t dense_pool_for(size_t pool_bytes, int dense_min, int tokens) { return dense_min > 0 && tokens >= dense_min ? pool_bytes : 0; }
-
-// A layer whose bank holds every expert (a GB10: 512 slots for 512 experts) loads them all at start-up: filled on first use
-// instead, every expert a prompt touched for the first time was a miss inside that prompt's prefill (11-02, .55: the first
-// requests paid ~1 s of loads per layer, later ones still up to 85 loads in a layer). A bank smaller than the layer keeps
-// its first-use fill (which experts to hold is the routing's call).
-inline bool preload_all_experts(int bank_slots, int experts) { return experts > 0 && bank_slots >= experts; }
-// Experts a bank lent to a prompt loads again at the refill before the first decode step: the bank is rebuilt at its
-// slot count (the same memory as before, so the next prompt's plan does not change), but a discrete card loads one of
-// its held experts and decode's misses fill the rest. Loading every held expert first cost the 32K answer 0.72 s
-// before its second token (3090, 25 banks, 7.9 GB) and a --split layer rank's refill held the other rank's first step.
-// A bank that holds every expert (GB10) loads them all: its decode maps need every one resident.
-inline size_t refill_load_count(size_t held, int bank_slots, int experts) {
-    return preload_all_experts(bank_slots, experts) ? held : std::min<size_t>(held, 1);
+// a bounded prompt's dense fp16 pool: the largest layer's copies seen so far plus a quarter and 32 MB, at most the cap
+// (the cap until a layer was seen). Qwen4-35B-A3B uses 88 MB a layer of the 600 MB cap; long prompts keep the cap
+// (sized pools there read the 105K row 0.26 s slower).
+inline size_t dense_pool_size(size_t cap, size_t seen) {
+    if (!seen) return cap;
+    return std::min(cap, (seen + seen / 4 + (size_t(32) << 20) + 255) / 256 * 256);
 }
-// ... and under --split layer (`drip`) the rest of the held experts queue for the bank's empty slots
-// (MixedExpertCache::drip_refill, in each decode step after this rank's layers, while the other rank runs its own):
-// left to decode's misses they came back on the step's path (2x 3090, 64K answer: rank 1 streamed 13 GB of misses in
-// its first 3.6 s against 3 GB after short prompts; all reloaded at the refill, decode 140 -> 170 tok/s but TTFT +1 s).
-// That includes a bank with a slot for every expert: reloaded whole at the refill, rank 0's layer-0 bank held the 32K
-// prompt's first token 0.84 s (8K chunks borrow it); its device maps (full_bank) wait until every expert is back.
+// Partial-resident or low-free-VRAM cards run up to 2560 rows in per-call scratch (one_pass) so a ~2.3K prompt does not
+// allocate a 160-600 MB dense fp16 pool for a few hundred tail rows past sub=2048.
+inline int prefill_one_pass_max(int sub, bool all_experts_resident, size_t free_bytes) {
+    return (!all_experts_resident || free_bytes < (size_t(1536) << 20)) ? std::max(sub, 2560) : sub;
+}
+inline size_t select_prefill_reserve_bytes(bool reserve_set, long reserve_mb, bool qsa_active, bool mma_m16n8 = true) {
+    if (reserve_set) return size_t(std::max(0L, reserve_mb)) << 20;
+    if (!mma_m16n8) return size_t(qsa_active ? 512 : 320) << 20;
+    return size_t(qsa_active ? 384 : 256) << 20;
+}
+
+// Startup expert bank preload: full banks (GB10 512/512, 3090 256/256) always preload every expert; partial-resident
+// discrete cards with a host RAM pack (16 GB V100 / 5060 Ti: 183/256 slots) preload min(bank_slots, experts) slots at
+// start-up too so the first prompt hits 71 % of experts in VRAM instead of streaming into 11.9 GB of empty slots (1.53 s
+// cold ctx2k -> ~0.8 s). Host-tier GGUF-on-demand runs (preload_partial = false) keep first-use fill to avoid SSD reads.
+inline int startup_preload_count(int bank_slots, int experts, bool preload_partial = false) {
+    if (experts <= 0 || bank_slots <= 0) return 0;
+    if (bank_slots >= experts) return experts;
+    return preload_partial ? bank_slots : 0;
+}
+inline bool preload_all_experts(int bank_slots, int experts) {
+    return experts > 0 && startup_preload_count(bank_slots, experts, false) == experts;
+}
+
+// Unified bank refill policy (selected by hardware/topology dispatcher, executed by one refill path):
+// - unified memory or full-resident single card: reload all held experts so full-bank device maps / CUDA graphs stay active;
+// - --split layer: 1 expert now, remaining held experts queued for inter-rank step drip (kDripBytes);
+// - partial-resident single discrete card (16 GB V100 / 5060 Ti, or 24 GB on >24 GB MoE): load the prompt-tail hot
+//   experts now (16..24 per bank on sm_80+, 10..14 on sm_70) and drip the remaining held experts per slot beside decode
+//   steps (32 / 48 MB per step, only after a step with at most 2 / 4 demand misses), the rest when the request ends.
 struct RefillLoad { size_t now = 0, later = 0; };
-inline RefillLoad refill_load(size_t held, int bank_slots, int experts, bool drip, bool reload_held = false) {
-    if (!drip && !reload_held) return {refill_load_count(held, bank_slots, experts), 0};
-    if (reload_held && !drip) return {held, 0};
-    const size_t now = std::min<size_t>(held, 1);
-    return {now, held - now};
+struct RefillPolicy {
+    size_t eager_min = 1;
+    size_t eager_max = 1;
+    size_t queue_max = 0;
+    size_t step_drip_bytes = 0;
+    uint64_t max_prev_misses = UINT64_MAX;
+    bool slot_waits = false;
+    bool drain_on_done = false;
+};
+// a decode / verify forward of at most this many rows drips refill experts, at most kDripBytes per forward under --split
+constexpr int kDripRows = 64;
+constexpr size_t kDripBytes = size_t(192) << 20;
+
+inline RefillPolicy select_refill_policy(bool split, bool unified, bool full_model_resident, bool mma_m16n8 = true,
+                                         int bank_slots = 0, bool small_card = false) {
+    if (unified) return {SIZE_MAX, SIZE_MAX, 0, 0, UINT64_MAX, false, false};
+    if (split) return {1, 1, SIZE_MAX, kDripBytes, UINT64_MAX, false, false};
+    if (full_model_resident || !mma_m16n8) return {SIZE_MAX, SIZE_MAX, 0, 0, UINT64_MAX, true, false};
+    const size_t eager_hi = (!small_card && bank_slots >= 200)
+        ? std::max<size_t>(24, size_t(bank_slots) / 4)
+        : 24;
+    return {16, eager_hi, SIZE_MAX, size_t(32) << 20, 2, true, true};
+}
+inline RefillLoad plan_refill(size_t held, size_t tail_count, const RefillPolicy & p) {
+    if (held == 0) return {0, 0};
+    if (p.eager_min == SIZE_MAX || p.eager_max == SIZE_MAX) return {held, 0};
+    const size_t lo = std::min(held, p.eager_min);
+    const size_t hi = std::min(held, std::max(p.eager_min, p.eager_max));
+    const size_t now = std::clamp(tail_count, lo, hi);
+    const size_t rem = held - now;
+    const size_t later = p.queue_max == SIZE_MAX ? rem : std::min(rem, p.queue_max);
+    return {now, later};
+}
+inline bool allow_idle_prefill(size_t free_bytes, size_t min_headroom_bytes = size_t(256) << 20) {
+    return free_bytes >= min_headroom_bytes;
+}
+inline size_t bank_tier_keep_bytes(bool small_card, bool single_slot_full) {
+    if (!small_card) return size_t(256) << 20;
+    return single_slot_full ? (size_t(256) << 20) : (size_t(512) << 20);
+}
+// regrow() / grow_into() already verify post-swap fr >= keep_free + grow (and shrink_to_free() increases free VRAM),
+// so rebuild_in_place() only needs transient headroom while old and new banks briefly coexist during the D2D copy.
+inline size_t in_place_rebuild_headroom(size_t caller_keep, size_t max_transient = size_t(64) << 20) {
+    return std::min(caller_keep, max_transient);
+}
+// Greedy water-fill slot choice for one pending bank during refill:
+// Keep as many full_bank layers at target_slots as possible when the remaining pending layers still fit
+// at max(floor, target / 2); otherwise share free memory evenly across the remaining pending layers.
+inline int choose_tier_cap_slots(size_t free_bytes, size_t margin_bytes, size_t per_slot_bytes,
+                                 size_t share_bytes, size_t rem_half_floor_bytes,
+                                 int floor_slots, int target_slots) {
+    if (!per_slot_bytes) return target_slots;
+    const size_t avail = free_bytes > margin_bytes ? free_bytes - margin_bytes : 0;
+    if (avail >= size_t(target_slots) * per_slot_bytes + rem_half_floor_bytes) return target_slots;
+    const size_t fit = share_bytes ? avail / share_bytes : 0;
+    return int(std::clamp<size_t>(fit, size_t(floor_slots), size_t(target_slots)));
 }
 // --split layer (head_only), a multi-chunk prompt: the last rank sends the first token once every rank's post-prompt
 // work is done (MTP layer, K/V move, refill), so none of it lands in the first decode steps (sent at the pick, rank 0
@@ -347,10 +417,6 @@ inline RefillLoad refill_load(size_t held, int bank_slots, int experts, bool dri
 // waited 1.6 s at 64K) instead of dripping it into decode.
 inline bool split_first_token_late(bool head_only, bool multi_chunk) { return head_only && multi_chunk; }
 inline bool split_drain_refill(bool head_only, bool multi_chunk, bool head) { return split_first_token_late(head_only, multi_chunk) && !head; }
-// a decode / verify forward of at most this many rows drips refill experts, at most kDripBytes per forward: about a
-// third of the 3090 link's ~20 GB/s over the other rank's half of a 20-30 ms step
-constexpr int kDripRows = 64;
-constexpr size_t kDripBytes = size_t(192) << 20;
 
 // --split layer, one sequence: the prompt's chunk (no --prefill-chunk given). The ranks pipeline the chunks, so the first
 // token waits for about b * T * (1 + 1 / C) + a * (C + 1): one chunk of the other rank on top of a rank's whole share, and
@@ -713,9 +779,10 @@ inline bool keep_drafting(float tau, float last_draft_probability) { return !(ta
 // 0.75 32K 140 -> 153 tok/s, short code +1-5 %, chats +1-3 %; 0.6 lost 3-4 % on json, 0.3 / fixed 5 drafts lost 6-9 % on chats.
 constexpr float kDraftTau = 0.75f;
 // Adaptive MTP tau: 35B MoEs (<= 256 experts) on discrete cards above Volta keep 0.88; Volta small cards (sm_70)
-// measured best at 0.80 (~0.75-0.82) balancing accepted drafts against PCIe expert miss latency.
-inline float mtp_draft_tau(int cc, int experts) {
-    if (experts > 256) return kDraftTau;
+// measured best at 0.80 (~0.75-0.82) balancing accepted drafts against PCIe expert miss latency; SM121 unified
+// memory (GB10) measured best at kDraftTau (0.75) where all experts are resident and extra drafts pay off.
+inline float mtp_draft_tau(int cc, int experts, bool unified = false) {
+    if (experts > 256 || (cc >= 120 && unified)) return kDraftTau;
     return (cc / 10 == 7) ? 0.80f : 0.88f;
 }
 // DFlash2 chain cut (Dflash2Drafter::set_tau: a chain stops at its first draft below this probability among its position's 16
@@ -828,6 +895,137 @@ inline std::vector<int> copy_draft(const std::vector<int> & ctx, const std::vect
     return {};
 }
 
+// Incremental 3-gram index matching copy_draft(..., n=3, ...) in O(1) per decode step for long contexts.
+class CopyIndex {
+public:
+    static constexpr size_t kBuckets = 1u << 17;  // 131072 buckets (512 KB when active)
+    static constexpr size_t kMinIndexLen = 256;
+
+    void reset() {
+        head_.clear();
+        prev_.clear();
+        indexed_ = 0;
+        anchor0_ = 0;
+        anchor_last_ = 0;
+        anchored_ = false;
+    }
+
+    static uint32_t hash3(int a, int b, int c) {
+        uint64_t h = uint32_t(a) * 0x9e3779b185ebca87ull;
+        h ^= uint32_t(b) * 0xc2b2ae3d27d4eb4full;
+        h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ull;
+        h ^= uint32_t(c) * 0x165667b19e3779f9ull;
+        return uint32_t(((h ^ (h >> 27)) * 0x94d049bb133111ebull) >> 32);
+    }
+
+    void sync(const std::vector<int> & toks) {
+        if (toks.size() < kMinIndexLen) {
+            if (indexed_ > 0) reset();
+            return;
+        }
+        const size_t want = toks.size() - 3;
+        if (indexed_ > want || (anchored_ && (toks[0] != anchor0_ || (indexed_ > 0 && toks[indexed_ - 1] != anchor_last_)))) {
+            head_.assign(kBuckets, -1);
+            prev_.clear();
+            indexed_ = 0;
+            anchored_ = false;
+        } else if (head_.empty()) {
+            head_.assign(kBuckets, -1);
+        }
+        if (want == indexed_) return;
+        if (!anchored_) {
+            anchor0_ = toks[0];
+            anchored_ = true;
+        }
+        prev_.resize(want);
+        for (size_t i = indexed_; i < want; ++i) {
+            const uint32_t b = hash3(toks[i], toks[i + 1], toks[i + 2]) & uint32_t(kBuckets - 1);
+            prev_[i] = head_[b];
+            head_[b] = int32_t(i);
+        }
+        indexed_ = want;
+        anchor_last_ = indexed_ > 0 ? toks[indexed_ - 1] : 0;
+    }
+
+    int find_last(const std::vector<int> & toks, int last_start, int t0, int t1, int t2) const {
+        if (last_start < 0) return -1;
+        if (toks.size() < kMinIndexLen || head_.empty() || indexed_ == 0 || size_t(last_start) >= indexed_) {
+            for (int i = last_start; i >= 0; --i) {
+                if (toks[size_t(i) + 2] == t2 && toks[size_t(i) + 1] == t1 && toks[size_t(i)] == t0) return i;
+            }
+            return -1;
+        }
+        const uint32_t b = hash3(t0, t1, t2) & uint32_t(kBuckets - 1);
+        int i = head_[b];
+        int steps = 0;
+        while (i >= 0) {
+            if (i <= last_start && toks[size_t(i) + 2] == t2 && toks[size_t(i) + 1] == t1 && toks[size_t(i)] == t0)
+                return i;
+            if (++steps >= 64) {
+                for (int j = std::min(last_start, i - 1); j >= 0; --j) {
+                    if (toks[size_t(j) + 2] == t2 && toks[size_t(j) + 1] == t1 && toks[size_t(j)] == t0) return j;
+                }
+                return -1;
+            }
+            i = prev_[size_t(i)];
+        }
+        return -1;
+    }
+
+private:
+    std::vector<int32_t> head_;
+    std::vector<int32_t> prev_;
+    size_t indexed_ = 0;
+    int anchor0_ = 0;
+    int anchor_last_ = 0;
+    bool anchored_ = false;
+};
+
+struct CopyHistoryEntry {
+    std::vector<int> toks;
+    mutable CopyIndex idx;
+};
+
+inline std::vector<int> copy_draft_extended_indexed(const std::vector<int> & ctx, CopyIndex & ctx_idx,
+                                                    const std::vector<int> & ext,
+                                                    const std::vector<CopyHistoryEntry> & history, int max_len) {
+    const size_t n = ctx.size(), d = ext.size(), m = n + d;
+    if (max_len <= 0 || m < 4) return {};
+    auto tok_at = [&](size_t idx) -> int { return idx < n ? ctx[idx] : ext[idx - n]; };
+    const int t0 = tok_at(m - 3), t1 = tok_at(m - 2), t2 = tok_at(m - 1);
+    auto extract = [&](int start) -> std::vector<int> {
+        const size_t b = size_t(start) + 3;
+        const size_t e = std::min(m, b + size_t(max_len));
+        std::vector<int> out(e - b);
+        for (size_t j = 0; j < e - b; ++j) out[j] = tok_at(b + j);
+        return out;
+    };
+    const int boundary_lo = std::max(0, int(n) - 3);
+    for (int i = int(m) - 4; i >= boundary_lo; --i) {
+        if (tok_at(size_t(i) + 2) == t2 && tok_at(size_t(i) + 1) == t1 && tok_at(size_t(i)) == t0) return extract(i);
+    }
+    if (n >= 4) {
+        ctx_idx.sync(ctx);
+        if (const int i = ctx_idx.find_last(ctx, int(n) - 4, t0, t1, t2); i >= 0) return extract(i);
+    }
+    for (auto it = history.rbegin(); it != history.rend(); ++it) {
+        if (it->toks.size() < 4) continue;
+        it->idx.sync(it->toks);
+        if (const int i = it->idx.find_last(it->toks, int(it->toks.size()) - 4, t0, t1, t2); i >= 0) {
+            const size_t b = size_t(i) + 3;
+            const size_t e = std::min(it->toks.size(), b + size_t(max_len));
+            return std::vector<int>(it->toks.begin() + long(b), it->toks.begin() + long(e));
+        }
+    }
+    return {};
+}
+
+inline std::vector<int> copy_draft_indexed(const std::vector<int> & ctx, CopyIndex & ctx_idx,
+                                           const std::vector<CopyHistoryEntry> & history, int max_len) {
+    static const std::vector<int> kEmpty;
+    return copy_draft_extended_indexed(ctx, ctx_idx, kEmpty, history, max_len);
+}
+
 // The draft head (the draft-vocabulary rows of the LM head, read by every MTP catch-up and draft) as Q4_0 when the file's
 // head is wider (F32 / F16 / BF16 / Q8_0 / Q5_x / Q6_K): drafts only change how many tokens a step keeps, never the verified
 // text (the verify reads the full head as stored). 3090, UD-IQ4_XS (Q6_K head, 65K rows): 130 us per MTP call at Q6_K.
@@ -842,10 +1040,11 @@ inline bool draft_head_as_q4_0(uint32_t gguf_type) {
 // tokens a step; a missed wide window costs ~2x a step, so one miss halves the rate and three whole takes restore it.
 constexpr int kCopyWideMid = 7, kCopyWideMax = 15;
 constexpr float kCopyWideRate = 0.9f;
-// --exact on keeps the MTP's window: 8- and 15-row verifies take other kernels, so the greedy text would change.
+// --exact on allows up to 8 verify rows (kCopyWideMid = 7 drafts): 8-row verifies are exact-text-identical to 2..5 rows.
 inline int copy_window(int copy_len, int drafts, float copy_rate, bool exact) {
-    if (exact || copy_len <= drafts || copy_rate < kCopyWideRate) return std::min(copy_len, drafts);
-    return std::max(drafts, copy_len >= kCopyWideMax ? kCopyWideMax : copy_len >= kCopyWideMid ? kCopyWideMid : drafts);
+    if (copy_len <= drafts || copy_rate < kCopyWideRate) return std::min(copy_len, drafts);
+    if (!exact && copy_len >= kCopyWideMax) return std::max(drafts, kCopyWideMax);
+    return std::max(drafts, copy_len >= kCopyWideMid ? kCopyWideMid : drafts);
 }
 // the copy rate: per copy step, half the old rate plus half the share of its drafts kept (1 at a request's start)
 inline float copy_rate_after(float rate, int offered, int kept) {
@@ -949,12 +1148,12 @@ inline int small_card_mtp_slots(bool mma, int experts, int trunk_type) {
     if (mma || experts > 256) return 64;
     return (trunk_type == 30 || trunk_type == 1 || trunk_type == 8) ? 144 : experts;
 }
-// Resident Q8_0 (I8H) gate+up/split projection kernel: the mma kernel where the caller picked it, the Volta kernel only
-// below sm_80 (on sm_80+ small matrices it misroutes UD-IQ4_XS), else the fast split-K matvec.
+// Resident Q8_0 (I8H) gate+up/split projection kernel: the mma kernel where the caller picked it, the Volta kernel
+// below sm_80 across all batch widths (on sm_80+ small matrices it misroutes UD-IQ4_XS), else the fast split-K matvec.
 enum class I8hKernel { Mma, Volta, Fast };
 inline I8hKernel i8h_kernel(bool use_mma, bool has_mma, int tokens, int cols) {
     if (use_mma) return I8hKernel::Mma;
-    if (!has_mma && tokens >= 2 && cols % 32 == 0) return I8hKernel::Volta;
+    if (!has_mma && tokens >= 1 && cols % 32 == 0) return I8hKernel::Volta;
     return I8hKernel::Fast;
 }
 // Whether CpuMissPool auto-enables on small cards when TQFN_CPU_MISS is unset (env < 0) and --exact off.
@@ -1040,6 +1239,36 @@ inline std::vector<int> bank_experts(const std::vector<int> & routed_count, int 
     if (top.size() > cap) top.resize(cap);
     return top;
 }
+inline std::vector<int> bank_experts_tail(const std::vector<int> & tail_count, const std::vector<int> & total_count,
+                                          int layer, size_t cap, bool cpu_pool) {
+    std::vector<int> top;
+    for (int e = 0; e < int(total_count.size()); ++e) {
+        const int tc = e < int(tail_count.size()) ? tail_count[size_t(e)] : 0;
+        if ((tc > 0 || total_count[size_t(e)] > 0) && !(cpu_pool && cpu_owned(layer, e))) top.push_back(e);
+    }
+    std::stable_sort(top.begin(), top.end(), [&](int a, int b) {
+        const int ta = a < int(tail_count.size()) ? tail_count[size_t(a)] : 0;
+        const int tb = b < int(tail_count.size()) ? tail_count[size_t(b)] : 0;
+        if (ta != tb) return ta > tb;
+        return total_count[size_t(a)] > total_count[size_t(b)];
+    });
+    if (top.size() > cap) top.resize(cap);
+    return top;
+}
+inline std::vector<int> merge_tail_refill_experts(const std::vector<int> & tail_experts,
+                                                  const std::vector<int> & prev_held, size_t cap) {
+    std::vector<int> out;
+    out.reserve(std::min(cap, tail_experts.size() + prev_held.size()));
+    auto append_unique = [&](const std::vector<int> & src) {
+        for (int e : src) {
+            if (out.size() >= cap) break;
+            if (std::find(out.begin(), out.end(), e) == out.end()) out.push_back(e);
+        }
+    };
+    append_unique(tail_experts);
+    append_unique(prev_held);
+    return out;
+}
 
 // Layer-major prefill: the routed experts a layer computes from its bank, in passes the bank holds. One pass when it holds
 // them all (with a pack file only resident experts go through the bank); experts read from the GGUF on demand (no pack: a
@@ -1067,7 +1296,12 @@ template <class Resident> inline std::vector<std::vector<int>> bank_passes(const
 inline bool build_pack_in_memory(bool has_pack_file, bool integrated_gpu, bool hot_cold, double pack_bytes, double host_ram_bytes,
                                  double available_bytes = 0, double beside_bytes = 0) {
     if (has_pack_file || integrated_gpu || hot_cold) return false;
-    return pack_bytes <= 0.6 * host_ram_bytes || (available_bytes > 0 && pack_bytes + beside_bytes <= available_bytes);
+    if (available_bytes > 0) return pack_bytes + beside_bytes <= available_bytes;
+    return pack_bytes <= 0.6 * host_ram_bytes;
+}
+inline bool qsa_host_raw_fits(size_t need_bytes, size_t available_bytes, size_t min_keep_bytes = size_t(2) << 30) {
+    if (!available_bytes || !need_bytes) return true;
+    return need_bytes <= available_bytes && available_bytes - need_bytes >= min_keep_bytes;
 }
 // Experts read from the GGUF on demand (a box whose RAM cannot pin the pack, .77: 31 GB): a pinned host tier of expert
 // blocks under the GPU banks (host_expert_tier.hpp). Its blocks: what the box has available now, less a full-context
@@ -1310,7 +1544,7 @@ enum class ExpertFormatKind {
     Fnt, FntMix, Tqt, GsqQ2, Tq3_4s, X3, Mxfp8,
 };
 enum class ExpertDispatchMode { FullSlots, CacheSplit, Fallback, Waves };
-enum class GateUpKernel { Dedup2Swiglu, Matvec2Swiglu, Dedup2, Dedup, Matvec2Rot, Matvec2, Matvec, Gemm, Sliced };
+enum class GateUpKernel { Dedup2Swiglu, Matvec2Swiglu, Dedup2Rot, Dedup2, Dedup, Matvec2Rot, Matvec2, Matvec, Gemm, Sliced };
 enum class SwigluKernel { Fused, Plain, Rot128 };
 enum class DownKernel { DedupRot, MatvecRot, Dedup, Matvec, Gemm, Sliced };
 
@@ -1437,7 +1671,7 @@ inline ExpertPathPlan select_expert_path(const ExpertPathQuery & q) {
         p.dedup_gu = (kg == 1) || (ku == 1);
         p.dedup_dn = (kd == 1);
         if (kg == 1 && ku == 1 && q.same_gate_up) {
-            p.gate = p.up = GateUpKernel::Dedup2;
+            p.gate = p.up = (q.gate.has_matvec_rot && (q.hidden % 128 == 0)) ? GateUpKernel::Dedup2Rot : GateUpKernel::Dedup2;
         } else {
             p.gate = gu_of(kg);
             p.up = gu_of(ku);
@@ -1467,7 +1701,8 @@ inline ExpertPathPlan select_expert_path(const ExpertPathQuery & q) {
         p.gate = p.up = GateUpKernel::Matvec2Swiglu;
         p.swiglu = SwigluKernel::Fused;
     } else {
-        if (dedup_gu && q.same_gate_up) p.gate = p.up = GateUpKernel::Dedup2;
+        if (dedup_gu && q.same_gate_up && q.gate.has_matvec_rot && (q.hidden % 128 == 0)) p.gate = p.up = GateUpKernel::Dedup2Rot;
+        else if (dedup_gu && q.same_gate_up) p.gate = p.up = GateUpKernel::Dedup2;
         else if (dedup_gu) p.gate = p.up = GateUpKernel::Dedup;
         else if (q.same_gate_up && q.gate.has_matvec_rot && (q.hidden % 128 == 0)) p.gate = p.up = GateUpKernel::Matvec2Rot;
         else if (q.same_gate_up && q.gate.has_matvec2) p.gate = p.up = GateUpKernel::Matvec2;
@@ -1498,7 +1733,7 @@ struct ArchSpec {
 inline constexpr ArchSpec kArchSpecs[] = {
     // cc   unif   tile   g_disc g_unif  vpw_d  vpwm_d vpw_us vpw_ul vpw_tree
     { 70,  false, false, true,  true,   2,     2,     2,     4,     2 },  // Volta V100
-    { 86,  false, true,  true,  true,   4,     8,     2,     4,     4 },  // Ampere RTX 3090
+    { 86,  false, true,  true,  true,   2,     8,     2,     4,     4 },  // Ampere RTX 3090
     { 89,  false, true,  true,  true,   4,     8,     2,     4,     4 },  // Ada RTX 4090 / 4080
     { 120, false, true,  false, true,   4,     8,     2,     4,     4 },  // Blackwell discrete (RTX 5060 Ti / 5090)
     { 121, true,  true,  false, true,   4,     8,     2,     4,     4 },  // Blackwell GB10 (unified)
@@ -1625,14 +1860,24 @@ inline bool mtp_graph_ok(int n, int max_n, bool prompt_rows, bool arena, bool ho
 }
 // a captured exec is kept only when nothing in the capture fell back to cudaMalloc (those buffers are freed after it)
 inline bool capture_cacheable(size_t mallocs_before, size_t mallocs_after) { return mallocs_before == mallocs_after; }
-// the attention position bucket of a static decode graph: powers of two from 512 up to the capacity (sparse rows on a
-// small capacity use at least 16384)
+// the attention position bucket of a static decode graph: 4 coarse buckets up to 262144, clamped to capacity
 inline int decode_pos_bucket(int rows_end, int capacity, bool sparse) {
-    int b = 512;
-    while (b < rows_end && b < capacity) b <<= 1;
-    b = std::min(b, capacity);
-    if (sparse && capacity <= 32768) b = std::min(capacity, std::max(b, 16384));
+    if (capacity <= 0) return 0;
+    static constexpr int kBuckets[] = {1024, 4096, 32768, 262144};
+    int b = capacity;
+    for (int cand : kBuckets) {
+        if (rows_end <= cand) { b = std::min(cand, capacity); break; }
+    }
+    if (sparse) b = std::min(capacity, std::max(b, 32768));
     return b;
+}
+// bound static full-step/MTP graph handles on <= 24 GB cards or when free VRAM dips below 1.5 GiB (0 = unbounded)
+inline size_t decode_graph_cache_cap(size_t total_vram_bytes, size_t free_vram_bytes) {
+    constexpr size_t kTightTotal = size_t(25) << 30;
+    constexpr size_t kLowFree = size_t(1536) << 20;
+    if (free_vram_bytes > 0 && free_vram_bytes < kLowFree) return 12;
+    if (total_vram_bytes > 0 && total_vram_bytes <= kTightTotal) return 16;
+    return 0;
 }
 // a kept model's captured full-step / MTP graphs survive a new request only when every buffer they hold is where it was
 // (same state signature), the expert banks and the decode arena are the same, and no M-RoPE table (an image prompt) was set

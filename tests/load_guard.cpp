@@ -1,6 +1,7 @@
 // tqserve's unified-memory start-up guard (src/core/load_guard.hpp): model sizes from files, manifests and split GGUFs,
 // and the refusal rule. .44 (GB10, 11-08) hung when a second model loaded beside one holding most of the memory.
 #include "load_guard.hpp"
+#include "device_free.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +38,8 @@ int main() {
     check(!tqllm::unified_memory_refusal(60 * G, 85 * G).empty(), "another 53 GB model running: refused");
     check(tqllm::unified_memory_refusal(0, 0).empty(), "unknown size: no guard");
     check(tqllm::unified_memory_refusal(60 * G, 85 * G).find("85 GB") != std::string::npos, "message names the sizes");
+    check(tqllm::host_ram_fits(64ULL << 20, 4 * G) && !tqllm::host_ram_fits(1280ULL << 20, 3 * G) && tqllm::host_ram_fits(64ULL << 20, 0),
+          "host_ram_fits enforces 2 GiB headroom when MemAvailable is known");
 
     fs::remove_all(d);
     if (failures) return 1;

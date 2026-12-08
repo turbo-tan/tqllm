@@ -27,6 +27,7 @@
 
 namespace {
 tqllm::flashnext::DecodeGraphs g_decode_graphs;  // fn_graphs.hpp
+struct GraphCaptureFallback : std::runtime_error { using std::runtime_error::runtime_error; };
 tqllm::flashnext::ExpertFmtCaps expert_caps(const tqllm::Mat & mm) {
     tqllm::flashnext::ExpertFmtCaps caps{};
     caps.u4h_id = mm.fmt->u4h_id();
@@ -42,6 +43,7 @@ tqllm::flashnext::ExpertFmtCaps expert_caps(const tqllm::Mat & mm) {
 }
 }
 void release_decode_graphs(uint64_t owner) { g_decode_graphs.release(owner); }
+bool is_decode_graphs_disabled(uint64_t owner) { return g_decode_graphs.is_disabled(owner); }
 size_t decode_graph_instantiations() { return g_decode_graphs.instantiated(); }
 
 // A step whose captured part fails (an operation not allowed in a capture: a weight uploaded on its first use, a handle
@@ -51,29 +53,37 @@ size_t decode_graph_instantiations() { return g_decode_graphs.instantiated(); }
 void DecodeModel::layer_forward(int layer, std::unique_ptr<Device<float>> & residual, int n, const float * ple_rows,
                    AttentionState * attn, MixedExpertCache & cache, const std::vector<Seg> * segs,
                    const PrefillSink * sink, const int * d_pos, int d_pos_max,
-                   const int * d_par, const int * d_dep) {
+                   const int * d_par, const int * d_dep, int state_slot, int loop_pass) {
+    const int sl = state_slot >= 0 ? state_slot : layer;
     tqllm::flashnext::StepUndo<std::unique_ptr<Device<float>>> undo;
+    const size_t arena_used = g_arena ? g_arena->used : 0;
     auto save = [&](DecodeModel & m) {
-        if (layer < int(m.rec.size())) {
-            RecurrentState & r = m.rec[size_t(layer)];
+        if (sl < int(m.rec.size())) {
+            RecurrentState & r = m.rec[size_t(sl)];
             undo.swapped(r.history, r.history2); undo.swapped(r.state, r.state2); undo.value(r.last_n); undo.value(r.channels);
         }
-        if (layer < int(m.att.size())) undo.value(m.att[size_t(layer)].len); else undo.value(m.mtp_att.len);
-        if (layer < int(m.ple_past.size())) { undo.first_use(m.ple_past[size_t(layer)]); undo.first_use(m.ple_old[size_t(layer)]); undo.first_use(m.ple_saved[size_t(layer)]); }
+        if (sl < int(m.att.size())) undo.value(m.att[size_t(sl)].len); else undo.value(m.mtp_att.len);
+        if (sl < int(m.ple_past.size())) { undo.first_use(m.ple_past[size_t(sl)]); undo.first_use(m.ple_old[size_t(sl)]); undo.first_use(m.ple_saved[size_t(sl)]); }
     };
     if (segs) for (const auto & sg : *segs) save(*sg.m); else save(*this);
     if (attn) undo.value(attn->len);
-    try { layer_forward_step(layer, residual, n, ple_rows, attn, cache, segs, sink, false, d_pos, d_pos_max, nullptr, nullptr, d_par, d_dep); }
+    try { layer_forward_step(layer, residual, n, ple_rows, attn, cache, segs, sink, false, d_pos, d_pos_max, nullptr, nullptr, d_par, d_dep, state_slot, loop_pass); }
     catch (const std::exception & e) {
+        const bool is_fallback = dynamic_cast<const GraphCaptureFallback *>(&e) != nullptr;
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) != cudaSuccess || cs == cudaStreamCaptureStatusNone) throw;
-        cudaGraph_t cg = nullptr; (void) cudaStreamEndCapture(cudaStreamPerThread, &cg);
-        if (cg) (void) cudaGraphDestroy(cg);
+        const bool is_capturing = cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone;
+        if (!is_fallback && !is_capturing) throw;
+        if (is_capturing) {
+            cudaGraph_t cg = nullptr; (void) cudaStreamEndCapture(cudaStreamPerThread, &cg);
+            if (cg) (void) cudaGraphDestroy(cg);
+        }
         (void) cudaGetLastError();
+        if (g_arena) g_arena->used = arena_used;
+        if (is_fallback || std::strstr(e.what(), "out of memory")) g_decode_graphs.disable(graph_owner);
         static int logged = 0;
         if (logged++ < 4) std::fprintf(stderr, "tqllm: layer %d graph capture failed (%s); the step runs without a graph\n", layer, e.what());
         undo.restore();
-        layer_forward_step(layer, residual, n, ple_rows, attn, cache, segs, sink, true, d_pos, d_pos_max, nullptr, nullptr, d_par, d_dep);
+        layer_forward_step(layer, residual, n, ple_rows, attn, cache, segs, sink, true, d_pos, d_pos_max, nullptr, nullptr, d_par, d_dep, state_slot, loop_pass);
     }
 }
 
@@ -131,7 +141,10 @@ bool DecodeModel::prefill_wide_bf16(int sub) const {
 void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> & residual, int n, const float * ple_rows,
                    AttentionState * attn, MixedExpertCache & cache, const std::vector<Seg> * segs,
                    const PrefillSink * sink, bool plain, const int * d_pos, int d_pos_max, float * out_res,
-                   tqllm_cuda::QsaBatchScratch * qsa_batch_in, const int * d_par, const int * d_dep) {
+                   tqllm_cuda::QsaBatchScratch * qsa_batch_in, const int * d_par, const int * d_dep,
+                   int state_slot, int loop_pass) {
+    const int sl = state_slot >= 0 ? state_slot : layer;
+    (void) loop_pass;
     const std::string prefix = "blk." + std::to_string(layer) + ".";
     // The part of a decode / verify step before the routing readback (PLE, norms, mixer, attention or GDN core, routers,
     // top-k) is captured into a CUDA graph each step, updated in place and launched (layer_graphs: unified memory and PCIe
@@ -139,6 +152,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     static const bool graph_on = [] { int dev = 0, on = 0; cudaGetDevice(&dev);
         const bool unified = cudaDeviceGetAttribute(&on, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) == cudaSuccess && on;
         return tqllm::flashnext::arch_defaults(tqllm::device_caps(dev).cc, false, unified).layer_graphs; }();  // decode_rules.hpp
+    const bool use_layer_graphs = graph_on || tqllm::flashnext::graph_test_hooks().force_layer_graphs;
     // Every step updates all kernel parameters (weights included), so layers of one kind share an exec, keyed by its
     // topology: the node count changes with the position in attention layers and with the draft in the MTP layer.
     // One exec per layer and variant (~11 x 49) held ~1.3 GB the expert banks had taken (out of memory on a 3090).
@@ -190,7 +204,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // several sequences (segs) only when the maps are built on the device: their split path waits on the routed ids per layer
     // up to 8 rows; with the maps on the device (no host wait in the layer) every verify batch the device maps take
     // (graph_rows_max); each row count keeps its own graphs
-    const bool graph_path = !d_pos && graph_on && spec && layer > 0 && (!segs || full_slots) && !sink && n <= tqllm::flashnext::layer_graph_rows(full_slots, c.topk) && g_arena && !g_persistent;
+    const bool graph_path = !d_pos && use_layer_graphs && spec && layer > 0 && (!segs || full_slots) && !sink && n <= tqllm::flashnext::layer_graph_rows(full_slots, c.topk) && g_arena && !g_persistent;
     static const bool dbg_paths = tqllm::debug_on("graphs");
     if (dbg_paths && layer == 0 && !sink) {  // TQLLM_DEBUG=graphs: the path of each decode / verify row count, once
         static std::set<std::tuple<int, bool, bool>> seen;
@@ -208,9 +222,15 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         }
     }
     if (graph_path) {
-        static int epoch = -1; if (epoch != cp.rt.prefill_epoch) { epoch = cp.rt.prefill_epoch; g_decode_graphs.reset_warmup(); }  // lazy scratch is rebuilt by plain calls
-        if (g_decode_graphs.capture(graph_owner, layer, n, plain)) { ck(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal)); capturing = true; }  // calls 1-2 run plain: lazy allocations happen outside capture
-        else ++cp.rt.trace_plain;
+        if (g_decode_graphs.capture(graph_owner, layer, n, plain, tqllm::has_mma_m16n8() ? 2 : 1)) {
+            const cudaError_t be = cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal);
+            if (be == cudaSuccess) capturing = true;
+            else {
+                cudaGetLastError();
+                if (be == cudaErrorMemoryAllocation) g_decode_graphs.disable(graph_owner);
+                ++cp.rt.trace_plain;
+            }
+        } else ++cp.rt.trace_plain;
     }
     const bool trunk = layer < c.layers, attention = !trunk || c.compress_ratios[layer];
     Device<float> norm(size_t(width) * n), mixed(size_t(h) * n), inject(size_t(c.hc) * n), block(size_t(h) * n), combined(size_t(width) * n);
@@ -237,23 +257,23 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         auto out = std::make_unique<Device<float>>(key.count);
         tqllm_cuda::hc_norm(gated.p, cp.dense_device(prefix + "ple_norm_conv.weight"), pn.p, h, c.hc, n, float(cp.epsilon), nullptr);
         auto ple_state = [&](DecodeModel & m, int off, int nn) {  // the conv history is per sequence
-            if (!m.ple_past[layer]) { PersistentAlloc keep; m.ple_past[layer] = std::make_unique<Device<float>>(size_t(hist) * width); ck_zero(*m.ple_past[layer]); }
-            Device<float> next(m.ple_past[layer]->count);
+            if (!m.ple_past[sl]) { PersistentAlloc keep; m.ple_past[sl] = std::make_unique<Device<float>>(size_t(hist) * width); ck_zero(*m.ple_past[sl]); }
+            Device<float> next(m.ple_past[sl]->count);
             const size_t rows = size_t(nn) * width; const float * pseg = pn.p + size_t(off) * width;
             if (m.spec) {
                 PersistentAlloc keep;
-                if (!m.ple_old[layer]) m.ple_old[layer] = std::make_unique<Device<float>>(m.ple_past[layer]->count);
-                if (!m.ple_saved[layer] || m.ple_saved[layer]->count < rows) m.ple_saved[layer] = std::make_unique<Device<float>>(rows);
-                ck_copy_n(*m.ple_old[layer], m.ple_past[layer]->p, m.ple_past[layer]->count);
-                ck_copy_n(*m.ple_saved[layer], pseg, rows);
+                if (!m.ple_old[sl]) m.ple_old[sl] = std::make_unique<Device<float>>(m.ple_past[sl]->count);
+                if (!m.ple_saved[sl] || m.ple_saved[sl]->count < rows) m.ple_saved[sl] = std::make_unique<Device<float>>(rows);
+                ck_copy_n(*m.ple_old[sl], m.ple_past[sl]->p, m.ple_past[sl]->count);
+                ck_copy_n(*m.ple_saved[sl], pseg, rows);
             }
             if (d_par && !segs) {
-                tqllm_cuda::ple_conv_tree(pseg, m.ple_past[layer]->p, cp.dense_device(prefix + "ple_conv1d.weight"), d_par,
+                tqllm_cuda::ple_conv_tree(pseg, m.ple_past[sl]->p, cp.dense_device(prefix + "ple_conv1d.weight"), d_par,
                                           conv.p + size_t(off) * width, width, nn, c.ple_kernel, c.ple.ngram, nullptr);
             } else {
-                tqllm_cuda::ple_conv(pseg, m.ple_past[layer]->p, cp.dense_device(prefix + "ple_conv1d.weight"), conv.p + size_t(off) * width, next.p,
+                tqllm_cuda::ple_conv(pseg, m.ple_past[sl]->p, cp.dense_device(prefix + "ple_conv1d.weight"), conv.p + size_t(off) * width, next.p,
                                      width, nn, c.ple_kernel, c.ple.ngram, nullptr);
-                ck_copy(*m.ple_past[layer], next);
+                ck_copy(*m.ple_past[sl], next);
             }
         };
         if (segs) for (const auto & sg : *segs) ple_state(*sg.m, sg.off, sg.n);
@@ -328,12 +348,12 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                 }
             }
             std::vector<AttnSeg> as;
-            for (const auto & sg : *segs) as.push_back({trunk ? &sg.m->att[layer] : &sg.m->mtp_att, sg.off, sg.n});
+            for (const auto & sg : *segs) as.push_back({trunk ? &sg.m->att[sl] : &sg.m->mtp_att, sg.off, sg.n});
             if (!attention_multi(cp, mixed.p, as, n, layer, AttnPre{qgB.p, kB.p, vB.p}, aoB.p))
                 for (const auto & sg : *segs) {
                     const AttnPre pre{qgB.p + size_t(sg.off) * heads * ad * 2, kB.p + size_t(sg.off) * kvh * ad, vB.p + size_t(sg.off) * kvh * ad};
-                    attention_core(cp, mixed.p + size_t(sg.off) * h, nullptr, sg.n, layer, nullptr, trunk ? &sg.m->att[layer] : &sg.m->mtp_att,
-                                   &pre, aoB.p + size_t(sg.off) * heads * ad);
+                    attention_core(cp, mixed.p + size_t(sg.off) * h, nullptr, sg.n, layer, nullptr, trunk ? &sg.m->att[sl] : &sg.m->mtp_att,
+                                   &pre, aoB.p + size_t(sg.off) * heads * ad, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, sl);
                 }
             uint8_t * ax8 = nullptr, * asx = nullptr;
             if (cp.batch_fp8_active(n) && (ad % 128) == 0 && ((heads * ad) % 128) == 0 &&
@@ -374,7 +394,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                 GdnPre pre{qkvB.p + size_t(sg.off) * channels, zB.p + size_t(sg.off) * vh * sd, aB.p + size_t(sg.off) * vh, bB.p + size_t(sg.off) * vh};
                 if (fused_multi) { pre.off = sg.off; pre.fused_defer = &fseqs; pre.copies = &saves; }
                 else if (one) { pre.conv = convB->p + size_t(sg.off) * channels; pre.off = sg.off; pre.defer = &seqs; pre.copies = &saves; }
-                recurrent_core(cp, nullptr, nullptr, sg.n, layer, nullptr, &sg.m->rec[layer], &pre, roB.p + size_t(sg.off) * vh * sd);
+                recurrent_core(cp, nullptr, nullptr, sg.n, layer, nullptr, &sg.m->rec[sl], &pre, roB.p + size_t(sg.off) * vh * sd);
             }
             if (!saves.empty()) tqllm_cuda::scatter_copy(saves.data(), int(saves.size()), nullptr);  // the batch's rollback saves, one launch
             if (fused_multi) tqllm_cuda::fn_gdn_fused_multi(qkvB.p, cp.dense_device(pf + "ssm_conv1d.weight"), aB.p, bB.p,
@@ -398,13 +418,14 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     } else if (segs) {
         for (const auto & sg : *segs) {
             const size_t o = size_t(sg.off) * h;
-            if (attention) attention_core(cp, mixed.p + o, block.p + o, sg.n, layer, nullptr, trunk ? &sg.m->att[layer] : &sg.m->mtp_att);
-            else recurrent_core(cp, mixed.p + o, block.p + o, sg.n, layer, nullptr, &sg.m->rec[layer]);
+            if (attention) attention_core(cp, mixed.p + o, block.p + o, sg.n, layer, nullptr, trunk ? &sg.m->att[sl] : &sg.m->mtp_att,
+                                          nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, sl);
+            else recurrent_core(cp, mixed.p + o, block.p + o, sg.n, layer, nullptr, &sg.m->rec[sl]);
         }
     } else {
         struct Side { explicit Side(bool v) { tl_side = v; } ~Side() { tl_side = false; } } on(side);  // the cores' branches
-        if (attention) attention_core(cp, mixed.p, block.p, n, layer, nullptr, attn ? attn : &att[layer], nullptr, nullptr, attn_h, mixb ? mixb->p : nullptr, d_pos, d_pos_max, qsa_batch_in, d_par, d_dep);
-        else recurrent_core(cp, mixed.p, block.p, n, layer, nullptr, &rec[layer], nullptr, nullptr, attn_h, mixb ? mixb->p : nullptr, d_par, d_dep);
+        if (attention) attention_core(cp, mixed.p, block.p, n, layer, nullptr, attn ? attn : &att[sl], nullptr, nullptr, attn_h, mixb ? mixb->p : nullptr, d_pos, d_pos_max, qsa_batch_in, d_par, d_dep, sl);
+        else recurrent_core(cp, mixed.p, block.p, n, layer, nullptr, &rec[sl], nullptr, nullptr, attn_h, mixb ? mixb->p : nullptr, d_par, d_dep);
     if (!capturing) { layer_dump(layer, "attn_mixed", mixed.p, size_t(h) * n); layer_dump(layer, "attn_inject", inject.p, size_t(c.hc) * n);
                       layer_dump(layer, "block", block.p, size_t(h) * n); layer_dump(layer, "residual_in", residual->p, size_t(width) * n); }
     }
@@ -497,6 +518,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                cp.file(pre + "ffn_gate_inp_shexp.weight").file().tensors.at(pre + "ffn_gate_inp_shexp.weight").type == GGML_F32;
     };
     const bool dump_route = trunk && !capturing && tqllm::flashnext::moe_dump_wants(layer);
+    const int tail_r = trunk ? tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)) : 0;
     const bool fused_f32_rt = !predict && full_slots && !sink && !ep_on && n == 1 && c.experts <= 256 && c.topk <= 32 &&
                               !dump_route && !cp.rt.keep_mask && (h % 4 == 0) && is_f32_rt(prefix);
     std::unique_ptr<Device<int>> next_ids, fused_slots;
@@ -507,8 +529,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                                              cp.dense_device(prefix + "ffn_gate_inp_shexp.weight"),
                                              mixed.p, logits.p, full_slots, routed.p, fused_slots->p,
                                              weights.p, shared_weights.p, c.experts, h, c.topk, 1.f,
-                                             trunk ? tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)) : 0,
-                                             tqllm::flashnext::kTailSkipRenorm, nullptr);
+                                             tail_r, tqllm::flashnext::kTailSkipRenorm, nullptr);
     } else {
         constexpr bool f32_router = false;
         const bool fused = !f32_router && n <= 8 && c.experts <= 1024 && h >= 1024 && is_bf16(prefix) && (!predict || is_bf16(np));
@@ -553,10 +574,20 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         capturing = false;
         cudaGraph_t cg = nullptr;
         const cudaError_t e = cudaStreamEndCapture(cudaStreamPerThread, &cg);
-        if (e != cudaSuccess || !cg) throw std::runtime_error(std::string("CUDA graph: capture of layer ") + std::to_string(layer) + " failed: " + cudaGetErrorString(e));
+        if (e != cudaSuccess || !cg) {
+            if (cg) cudaGraphDestroy(cg);
+            cudaGetLastError();
+            throw GraphCaptureFallback(std::string("CUDA graph: capture of layer ") + std::to_string(layer) + " failed: " + cudaGetErrorString(e));
+        }
         const bool ple = trunk && ple_rows && std::find(c.ple_layers.begin(), c.ple_layers.end(), layer) != c.ple_layers.end();
         const int kind = !trunk ? -1 : (attention ? 2 * c.compress_ratios[layer] : 0) + ple;
-        g_decode_graphs.launch(graph_owner, kind, n, cg, cudaStreamPerThread);
+        if (tqllm::flashnext::graph_test_hooks().fail_decode_graph_oom > 0) {
+            --tqllm::flashnext::graph_test_hooks().fail_decode_graph_oom;
+            ++g_decode_graphs.fail_instantiate_for_test;
+        }
+        if (!g_decode_graphs.try_launch(graph_owner, kind, n, cg, cudaStreamPerThread)) {
+            throw GraphCaptureFallback("decode graphs: out of memory");
+        }
         };
     if (!full_slots) end_capture();
     using clk = std::chrono::steady_clock; auto h0 = clk::now();
@@ -795,7 +826,11 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                 mg.fmt->expert_matvec2_swiglu(mg, mu, xr.p, ax.p, c.expert_ff, slots_p, n, c.topk, nullptr);
             } else {
                 Device<__nv_bfloat16> eg(ax.count), eu(ax.count);
-                if (ep.gate == GU::Dedup2) mg.fmt->expert_matvec_dedup2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, gu, A, nullptr);
+                if (ep.gate == GU::Dedup2Rot) {
+                    Device<__half> xr_r(xr.count);
+                    mg.fmt->rot128_rows(xr.p, xr_r.p, n, h, nullptr);
+                    mg.fmt->expert_matvec_dedup2_rot(mg, mu, xr_r.p, eg.p, eu.p, c.expert_ff, gu, A, nullptr);
+                } else if (ep.gate == GU::Dedup2) mg.fmt->expert_matvec_dedup2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, gu, A, nullptr);
                 else if (ep.gate == GU::Dedup) { mg.fmt->expert_matvec_dedup(mg, xr.p, eg.p, c.expert_ff, gu, A, nullptr); mu.fmt->expert_matvec_dedup(mu, xr.p, eu.p, c.expert_ff, gu, A, nullptr); }
                 else if (ep.gate == GU::Matvec2Rot) {
                     Device<__half> xr_r(xr.count);
@@ -1020,7 +1055,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             slots_p = maps.p; hit_p = maps.p + A4; miss_p = maps.p + 2 * A4;
             for (int q = 0; q < 5; ++q) dmap[q] = maps.p + dpos[q];
         }
-        const bool gu_rot = ep.gate == GU::Matvec2Rot;
+        const bool gu_rot = ep.gate == GU::Matvec2Rot || ep.gate == GU::Dedup2Rot;
         std::unique_ptr<Device<__half>> xr_r;
         if (gu_rot && (hit_n || miss_n)) {
             xr_r = std::make_unique<Device<__half>>(xr.count);
@@ -1031,6 +1066,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             if (dedup_gu && !groups[part]) return;
             if (ep.gate == GU::Dedup2Swiglu) m.fmt->expert_matvec_dedup2_swiglu(m, u, xr.p, ax.p, c.expert_ff, dmap[part], groups[part], nullptr);
             else if (ep.gate == GU::Matvec2Swiglu) m.fmt->expert_matvec2_swiglu(m, u, xr.p, ax.p, c.expert_ff, which, n, c.topk, nullptr);
+            else if (ep.gate == GU::Dedup2Rot) m.fmt->expert_matvec_dedup2_rot(m, u, xr_r->p, eg.p, eu.p, c.expert_ff, dmap[part], groups[part], nullptr);
             else if (ep.gate == GU::Dedup2) m.fmt->expert_matvec_dedup2(m, u, xr.p, eg.p, eu.p, c.expert_ff, dmap[part], groups[part], nullptr);
             else if (ep.gate == GU::Dedup) { m.fmt->expert_matvec_dedup(m, xr.p, eg.p, c.expert_ff, dmap[part], groups[part], nullptr); u.fmt->expert_matvec_dedup(u, xr.p, eu.p, c.expert_ff, dmap[part], groups[part], nullptr); }
             else if (ep.gate == GU::Matvec2Rot) m.fmt->expert_matvec2_rot(m, u, xr_r->p, eg.p, eu.p, c.expert_ff, which, n, c.topk, nullptr);
@@ -1161,7 +1197,11 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             else if (k == GU::Matvec) mm.fmt->expert_matvec(mm, x, y, rows, routed.p, n, c.topk, false, nullptr);
             else sliced(mm, x, y, rows, cols, false);
         };
-        if (ep.gate == GU::Dedup2) mg.fmt->expert_matvec_dedup2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, dmap.p, groups[0], nullptr);
+        if (ep.gate == GU::Dedup2Rot) {
+            Device<__half> xr_r(xr.count);
+            mg.fmt->rot128_rows(xr.p, xr_r.p, n, h, nullptr);
+            mg.fmt->expert_matvec_dedup2_rot(mg, mu, xr_r.p, eg.p, eu.p, c.expert_ff, dmap.p, groups[0], nullptr);
+        } else if (ep.gate == GU::Dedup2) mg.fmt->expert_matvec_dedup2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, dmap.p, groups[0], nullptr);
         else { run_gu(mg, ep.gate, xr.p, eg.p, c.expert_ff, h); run_gu(mu, ep.up, xr.p, eu.p, c.expert_ff, h); }
         if (ep.swiglu == SW::Rot128) {
             md.fmt->swiglu_bf16_h_rot128(eg.p, eu.p, ax.p, A, c.expert_ff, nullptr);
@@ -1186,8 +1226,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     }
     // every hyper-connection stream of the updated rows
     if (ab.stream(layer)) tqllm_cuda::fn_ablate_rows(updated->p, ab.sdir(layer), ab.ws[size_t(layer)], h, n * c.hc, nullptr, ab.sdir_count());
-    residual = std::move(updated);
     end_capture();
+    residual = std::move(updated);
     if (ep) ep->after_layer(layer);
 }
 

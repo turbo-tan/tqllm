@@ -21,7 +21,7 @@
 | Make a TQT model (trellis code, TQ4's size, most accurate at 4.125 bpw) | [TQT](guides/tqt.md) |
 | Configure serving, sampling and memory | [Options](reference/options.md) |
 | Reproduce performance measurements | [Benchmarks](BENCHMARKS.md) |
-| Understand source layout | [Architecture](ARCHITECTURE.md) |
+| Understand the engine: request path, Qwen4 engine, where to start for a task | [Architecture](ARCHITECTURE.md) |
 | Add a model architecture | [Adding a model](guides/adding-a-model.md) |
 | Add a weight format or kernel patch out of tree | [Plugins](guides/plugins.md) |
 | Extend the monitor | [Monitor contributor guide](MONITOR_CONTRIBUTING.md) |

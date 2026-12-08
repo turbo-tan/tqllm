@@ -1,7 +1,6 @@
 // Grouped selected attention (the prefill path) vs qsa_attention_direct (decode / verify): bitwise equal outputs on the
 // Flash-Next shape (24 query heads, 2 kv heads, head size 256, selection width 2051) with invalid rows, rows past the
-// query's context (valid but pos >= cells: score 0, no value) and negative positions. TQFN_QSA_FIXED=0 runs the
-// generic kernels instead of the fixed-shape ones.
+// query's context (valid but pos >= cells: score 0, no value) and negative positions.
 #include "qwen4exp_kernels.cuh"
 #include <cuda_bf16.h>
 #include <cstdio>

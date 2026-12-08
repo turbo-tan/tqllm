@@ -52,6 +52,7 @@ public:
     // inject / draft run on the selected one.
     void set_sequences(int n);
     void select_sequence(int s);
+    void invalidate_graphs();
 
     // features [n][features()] BF16 of positions pos0 .. pos0 + n - 1 into every layer's K/V ring
     void inject(const __nv_bfloat16 * feats, int n, uint32_t pos0);
@@ -83,6 +84,9 @@ private:
     void mm(const Rows & m, const __nv_bfloat16 * x, __nv_bfloat16 * y, int n);
     void run_lattice(uint32_t anchor, uint32_t pos, const EmbedFn & embed, const HeadFn & head);
     void * dev(size_t bytes);  // owned device allocation
+    void free_dev(void * p, size_t bytes);
+    template <class T> void realloc_dev(T *& ptr, size_t & cap_elems, size_t need_elems);
+    void inject_slice(const __nv_bfloat16 * feats, int n, uint32_t pos0);
 
     cudaStream_t s_;
     int hidden_ = 0, vocab_ = 0, ffn_ = 0, heads_ = 0, kvheads_ = 0, hd_ = 0, block_ = 0, group_ = 0, window_ = 0;

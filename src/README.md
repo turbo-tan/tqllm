@@ -1,5 +1,5 @@
-# CUDA kernels
+# Source tree
 
-C++/CUDA runtime kernels will be added after pinned Qwen reference fixtures exist.
-No inherited Rust build.rs or mandatory TQ3_4S kernel port is part of this design.
-Use cuBLAS/cuBLASLt initially where appropriate; custom code must pass numerical gates.
+The engine's C++ / CUDA / Metal sources, one folder per component and per model architecture. The layering rules are
+in [AGENTS.md](../AGENTS.md); the request path and a map of the folders are in
+[docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md).

@@ -145,13 +145,13 @@ __global__ void __launch_bounds__(256, MT == 1 ? 4 : 3) u4h_dedup_k(const uint8_
     }
 }
 
-template <int FMT>
-__global__ void __launch_bounds__(256) u4h_dedup2_swiglu_k(const uint8_t * wg, const __half2 * smg,
+template <int FMT, int NW = 8>
+__global__ void __launch_bounds__(NW * 32, NW == 4 ? 6 : 3) u4h_dedup2_swiglu_k(const uint8_t * wg, const __half2 * smg,
                                                             const uint8_t * wu, const __half2 * smu,
                                                             const __half * xh, __half * ax, int rows, int k,
                                                             const int * dmaps, int ngroups) {
     if (dmaps[int64_t(blockIdx.y) * tqllm_cuda::kDedupStride] < 0) return;
-    __shared__ float red_g[8][32][4], red_u[8][32][4];
+    __shared__ float red_g[NW][32][4], red_u[NW][32][4];
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
     const int row0 = int(blockIdx.x) * 16;
     const uint32_t NEG1024 = 0xE400E400u;
@@ -167,7 +167,7 @@ __global__ void __launch_bounds__(256) u4h_dedup2_swiglu_k(const uint8_t * wg, c
         const int ra = ra0 + source_row, rb = rb0 + source_row;
         float cg[4] = {}, cu[4] = {};
         const __half * xg = xh + (g < nc ? int64_t(dmap[2 + g]) * k : 0);
-        for (int s0 = warp * 4; s0 < nb; s0 += 32) {
+        for (int s0 = warp * 4; s0 < nb; s0 += NW * 4) {
             const int s = s0 + t;
             const bool ok = s < nb;
             uint4 x[4] = {};
@@ -204,7 +204,7 @@ __global__ void __launch_bounds__(256) u4h_dedup2_swiglu_k(const uint8_t * wg, c
         __syncthreads();
         if (warp == 0) {
             float vg[4] = {}, vu[4] = {};
-            for (int w2 = 0; w2 < 8; ++w2)
+            for (int w2 = 0; w2 < NW; ++w2)
 #pragma unroll
                 for (int i = 0; i < 4; ++i) { vg[i] += red_g[w2][lane][i]; vu[i] += red_u[w2][lane][i]; }
             const int n0 = 2 * t, n1 = n0 + 1, r = row0 + g;

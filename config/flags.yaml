@@ -175,6 +175,10 @@ flags:
     default: "-"
     doc: "removed"
     replaced_by: "TQLLM_DEBUG=tf_dump:FILE"
+  - name: TQLLM_TOPK_MT
+    kind: debug
+    default: "0"
+    doc: "multi-tile override for u4h/k3 topk16 verification head (0 = auto)"
   - name: TQLLM_TQ3_OLD
     kind: retired
     default: "-"
@@ -245,6 +249,10 @@ flags:
     kind: user
     default: "-"
     doc: "FILE: the MTP draft vocabulary (overrides the manifest's draft_vocab)"
+  - name: TQFN_GPU_PLE
+    kind: debug
+    default: "1"
+    doc: "1 / 0: map per-layer token embeddings into device-readable pinned host memory when enough host RAM is free"
   - name: TQFN_KV
     kind: user
     default: "-"
@@ -278,3 +286,7 @@ flags:
     default: "-"
     doc: "removed"
     replaced_by: "--exact off (tail skip at rank 8)"
+  - name: TQFN_VERIFY_HEAD
+    kind: debug
+    default: "k3"
+    doc: "k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables)"

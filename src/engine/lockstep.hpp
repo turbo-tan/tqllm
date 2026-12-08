@@ -241,6 +241,7 @@ public:
     bool native_mtp() const override { return e_->native_mtp(); }
     bool adaptive_depth() const override { return e_->adaptive_depth(); }
     bool incremental() const override { return e_->incremental(); }
+    bool has_chunked_prefill() const override { return false; }
     void select_slot(int s) override { call(lockstep::Writer(lockstep::Op::select_slot).put(int32_t(s))); e_->select_slot(s); }
     void spec_begin(const std::vector<uint32_t> & p, uint32_t count, int d) override {
         call(lockstep::Writer(lockstep::Op::spec_begin).vec(p.data(), p.size()).put(count).put(int32_t(d)));

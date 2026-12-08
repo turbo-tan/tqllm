@@ -5,6 +5,7 @@
 #include "qwen2_kernels.cuh"
 #include "qwen35_kernels.cuh"
 #include "quant_kernels.cuh"
+#include "weight_format.hpp"
 #include "dequant.hpp"
 
 #include <algorithm>
@@ -116,7 +117,9 @@ int main() {
     std::mt19937 g(5);
     // the turbo / TQ3 KV attention kernels need sm_80 (no Volta kernels): their checks are skipped below sm_80
     const bool volta = tqllm_dev::attn_volta();
-    auto skip = [](const char * name) { std::printf("%-18s skipped: no Volta kernel for this KV format\n", name); };
+    auto skip = [](const char * name, const char * why = "no Volta kernel for this KV format") {
+        std::printf("%-18s skipped: %s\n", name, why);
+    };
     std::normal_distribution<float> nd;
     { // quantizer: fraction of blocks bit-identical to the reference (float op order may flip rare ties)
         const int nb = 4096;
@@ -186,7 +189,10 @@ int main() {
         }
         verdict("topk16", ok, "exact order incl. ties");
     }
-    { // u4h_topk16 & k3_topk16 vs matvec + topk16_big (1 col and 7 cols, tail rows)
+    if (!tqllm::has_mma_m16n8()) {
+        skip("u4h_topk16", "sm_80+ mma_f16 only");
+        skip("k3_topk16", "sm_80+ mma_f16 only");
+    } else { // u4h_topk16 & k3_topk16 vs matvec + topk16_big (1 col and 7 cols, tail rows)
         const int rows = 40963, k = 2048;
         std::vector<int8_t> w8h(size_t(rows) * k);
         std::vector<__half> sch(size_t(rows) * (k / 16)), xhh(size_t(11) * k);
@@ -248,6 +254,72 @@ int main() {
         cudaFree(dlog); cudaFree(dv_ref); cudaFree(dv_fus); cudaFree(di_ref); cudaFree(di_fus); cudaFree(scr_big); cudaFree(scr_fus);
         verdict("u4h_topk16", ok_u4, "bit-exact vs u4h_matvec+topk16");
         verdict("k3_topk16", ok_k3, "bit-exact vs k3_matvec+topk16");
+    }
+    if (!tqllm::has_mma_m16n8()) {
+        skip("k6_merge_rescore_argmax", "sm_80+ mma_f16 only");
+    } else { // k6_merge_rescore_argmax vs u4h_topk16 + k6_rescore_argmax
+        const int rows = 2048, k = 512, nc = 7;
+        std::vector<uint8_t> w6(size_t(rows) * (k / 256) * 210);
+        for (size_t i = 0; i < w6.size(); ++i) w6[i] = uint8_t(g() & 0xff);
+        for (size_t b = 0; b < size_t(rows) * (k / 256); ++b) {
+            const __half hd = __float2half(0.01f);
+            std::memcpy(w6.data() + b * 210 + 208, &hd, 2);
+            for (int s = 192; s < 208; ++s) w6[b * 210 + s] = uint8_t(1 + (g() % 32));
+        }
+        std::vector<__half> xh(size_t(nc) * k);
+        for (auto & v : xh) v = __float2half(nd(g));
+        const size_t nel = size_t(rows) * k;
+        auto * dw6 = dev(w6);
+        auto * ddx = dev(xh);
+        int8_t * dw8 = nullptr; __half * dsc = nullptr; uint8_t * dw4 = nullptr; __half2 * dsm = nullptr;
+        float * dv = nullptr; uint32_t * di = nullptr, * dout_ref = nullptr, * dout_fus = nullptr;
+        void * scr = nullptr;
+        cudaMalloc(&dw8, nel); cudaMalloc(&dsc, nel / 16 * sizeof(__half));
+        cudaMalloc(&dw4, nel / 2); cudaMalloc(&dsm, nel / 32 * sizeof(__half2));
+        cudaMalloc(&dv, size_t(nc) * 16 * sizeof(float)); cudaMalloc(&di, size_t(nc) * 16 * sizeof(uint32_t));
+        cudaMalloc(&dout_ref, size_t(nc) * sizeof(uint32_t)); cudaMalloc(&dout_fus, size_t(nc) * sizeof(uint32_t));
+        cudaMalloc(&scr, tqllm_cuda::u4h_topk16_scratch_bytes(nc));
+        // Build packed K6T-like dummy via q6k_to_i8 for u4h + test k6_rescore_argmax vs k6_merge_rescore_argmax on Q6_K bytes
+        tqllm_cuda::q6k_to_i8(reinterpret_cast<const char *>(dw6), dw8, dsc, rows, k, nullptr);
+        tqllm_cuda::u4h_from_i8h(dw8, dsc, dw4, dsm, int64_t(nel), nullptr);
+        auto k6m = tqllm::weight_format(14)->load(std::vector<char>(w6.begin(), w6.end()), rows, k,
+            [](const void * h, size_t bytes) { void * p = nullptr; cudaMalloc(&p, bytes); cudaMemcpy(p, h, bytes, cudaMemcpyHostToDevice); return (const void *)p; }, nullptr);
+        const bool k6_tiled = std::string(k6m.fmt->name()) == "K6T";
+        tqllm_cuda::u4h_topk16(dw4, dsm, ddx, rows, k, nc, dv, di, scr, nullptr, false);
+        tqllm_cuda::k6_rescore_argmax(static_cast<const uint8_t *>(k6m.p), static_cast<const uint8_t *>(k6m.aux),
+                                      k6_tiled, ddx, di, k, nc, dout_ref, nullptr);
+        const int ncand = tqllm_cuda::u4h_topk16_chunks(dw4, dsm, ddx, rows, k, nc, scr, nullptr, false);
+        tqllm_cuda::k6_merge_rescore_argmax(static_cast<const uint8_t *>(k6m.p), static_cast<const uint8_t *>(k6m.aux),
+                                            k6_tiled, ddx, scr, ncand, k, nc, dout_fus, nullptr);
+        const bool ok_merge = host(dout_ref, nc) == host(dout_fus, nc);
+        cudaFree(dw6); cudaFree(ddx); cudaFree(dw8); cudaFree(dsc); cudaFree(dw4); cudaFree(dsm);
+        cudaFree(dv); cudaFree(di); cudaFree(dout_ref); cudaFree(dout_fus); cudaFree(scr);
+        cudaFree(const_cast<void *>(k6m.p)); cudaFree(const_cast<void *>(k6m.aux));
+        verdict("k6_merge_rescore_argmax", ok_merge, "identical to u4h_topk16 + k6_rescore_argmax");
+    }
+    if (std::getenv("TQLLM_DFLASH_BENCH")) {
+        const int rows = 248320, k = 2048;
+        uint8_t * dw3 = nullptr, * dkr3 = nullptr;
+        __half * ddx = nullptr;
+        void * scr = nullptr;
+        cudaMalloc(&dw3, size_t(rows) * (k / 256) * 96);
+        cudaMalloc(&dkr3, size_t(rows) * (k / 256) * 20);
+        cudaMalloc(&ddx, size_t(8) * k * sizeof(__half));
+        cudaMalloc(&scr, tqllm_cuda::u4h_topk16_scratch_bytes(8));
+        cudaMemset(dw3, 0, size_t(rows) * (k / 256) * 96);
+        cudaMemset(dkr3, 0, size_t(rows) * (k / 256) * 20);
+        cudaMemset(ddx, 0, size_t(8) * k * sizeof(__half));
+        for (int nc : {2, 3, 4, 8}) {
+            for (int i = 0; i < 5; ++i) tqllm_cuda::k3_topk16_chunks(dw3, dkr3, ddx, rows, k, nc, scr, nullptr, true);
+            cudaEvent_t t0, t1; cudaEventCreate(&t0); cudaEventCreate(&t1);
+            cudaEventRecord(t0, nullptr);
+            for (int i = 0; i < 50; ++i) tqllm_cuda::k3_topk16_chunks(dw3, dkr3, ddx, rows, k, nc, scr, nullptr, true);
+            cudaEventRecord(t1, nullptr); cudaEventSynchronize(t1);
+            float ms = 0; cudaEventElapsedTime(&ms, t0, t1);
+            std::printf("DFLASH_BENCH k3_topk16_chunks nc=%d: %.1f us\n", nc, ms * 1000.f / 50.f);
+            cudaEventDestroy(t0); cudaEventDestroy(t1);
+        }
+        cudaFree(dw3); cudaFree(dkr3); cudaFree(ddx); cudaFree(scr);
     }
     { // attention_gen128: causal, non-causal block, sliding window
         const int heads = 32, kvh = 8, D = 128, ctx = 3000, nq = 8;

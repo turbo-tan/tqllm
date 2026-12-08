@@ -5,8 +5,12 @@
 #include <cstdint>
 #include <cstddef>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <mutex>
 #include <string>
+#include <stdexcept>
+#include <vector>
 #include "platform/os_file.hpp"
 
 namespace tqllm {
@@ -75,5 +79,41 @@ inline size_t host_available_bytes(const std::string & meminfo_text) {
 }
 inline size_t usable_free_bytes(size_t cuda_free, size_t total, bool integrated, const std::string & meminfo) {
     return integrated ? std::min(total, std::max(cuda_free, meminfo_available(meminfo))) : cuda_free;
+}
+inline bool host_ram_fits(size_t need_bytes, size_t available_bytes, size_t min_keep_bytes = size_t(2) << 30) {
+    return !available_bytes || !need_bytes || (need_bytes <= available_bytes && available_bytes - need_bytes >= min_keep_bytes);
+}
+inline std::pair<std::mutex, std::vector<std::function<void()>>> & host_reclaim_hooks() {
+    static std::pair<std::mutex, std::vector<std::function<void()>>> h;
+    return h;
+}
+inline void register_host_reclaim(std::function<void()> fn) {
+    auto & [mu, fns] = host_reclaim_hooks();
+    std::lock_guard<std::mutex> lk(mu);
+    fns.push_back(std::move(fn));
+}
+inline void reclaim_host_caches() {
+    std::vector<std::function<void()>> fns;
+    {
+        auto & [mu, reg] = host_reclaim_hooks();
+        std::lock_guard<std::mutex> lk(mu);
+        fns = reg;
+    }
+    for (auto & fn : fns) fn();
+}
+inline void require_host_ram_for(const char * what, size_t need_bytes, size_t min_keep_bytes = size_t(2) << 30) {
+    auto read_avail = [] {
+        std::ifstream mi("/proc/meminfo");
+        const std::string text = mi ? std::string(std::istreambuf_iterator<char>(mi), {}) : std::string();
+        return text.empty() ? size_t(0) : host_available_bytes(text);
+    };
+    size_t avail = read_avail();
+    if (!host_ram_fits(need_bytes, avail, min_keep_bytes)) {
+        reclaim_host_caches();
+        avail = read_avail();
+    }
+    if (!host_ram_fits(need_bytes, avail, min_keep_bytes))
+        throw std::runtime_error(std::string("out of memory: ") + what + " needs " + std::to_string(need_bytes >> 20) +
+                                 " MB, only " + std::to_string(avail >> 20) + " MB host RAM available");
 }
 }  // namespace tqllm

@@ -102,6 +102,11 @@ struct Fnt final : WeightFormat {
                                  cudaStream_t st) const override {
         tqllm_cuda::fnt_expert_dedup_rot(code(), m.p, s(m), xr, y, rows, m.cols, dmap, groups, st);
     }
+    void expert_matvec_dedup2_rot(const Mat & a, const Mat & b, const __half * xr, __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows,
+                                  const int * dmap, int groups, cudaStream_t st) const override {
+        if (a.cols != b.cols) throw std::invalid_argument(name_ + ": paired pre-rotated dedup column mismatch");
+        tqllm_cuda::fnt_expert_dedup2_rot(code(), a.p, s(a), b.p, s(b), xr, ya, yb, rows, a.cols, dmap, groups, st);
+    }
     bool has_expert_dedup() const override { return true; }
     void expert_matvec_dedup(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * dmap, int groups,
                              cudaStream_t st) const override {

@@ -59,6 +59,7 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
         if (p.empty()) throw std::runtime_error("empty prompt");
     }
     bool spec_advance() override { o << "advance\n"; return true; }
+    bool has_chunked_prefill() const override { return true; }
     void spec_abort(int s) override { o << "abort " << s << '\n'; }
     void spec_step(const int * s, int n, bool * done) override {
         o << "spec_step";
@@ -123,6 +124,7 @@ int main() {
     r0.spec_abort(1);
     check(r0.spec_finish(nullptr) == std::vector<uint32_t>{7}, "spec_finish result");
     check(r0.slots() == 4 && r0.layers() == 64, "queries are local");
+    check(!r0.has_chunked_prefill() && !r1.has_chunked_prefill(), "lockstep keeps chunked prefill disabled");
     r0.stop_followers();
     r1.follow();  // replays everything, then returns at stop
     check(pipe->q.empty(), "rank 1 read every call");

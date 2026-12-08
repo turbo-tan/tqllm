@@ -181,7 +181,7 @@ __device__ __forceinline__ uint32_t nvf4_codes(uint32_t c) {
 // TQFN_TILED expert banks: the code bytes of 16-row x 4-block tiles are stored lane-contiguous (row-in-tile major, then
 // block-in-quad), so the 32 lanes of a warp load one contiguous run instead of 8 strided row pieces. Same bytes, same math.
 __constant__ int c_tiled_experts = 0;
-__host__ __device__ constexpr int tiled_bpb(int f) { return f == 4 || f == 5 ? 12 : f == 1 || f == 13 || f == 14 || f == 16 ? 16 : f == 15 || f == 18 ? 32 : (f >= 8 && f <= 12) || f == 17 ? ud_bpb(f) : 0; }
+__host__ __device__ constexpr int tiled_bpb(int f) { return f == 4 || f == 5 ? 12 : f == 1 || f == 13 || f == 14 || f == 16 ? 16 : f == 7 ? 24 : f == 15 || f == 18 ? 32 : (f >= 8 && f <= 12) || f == 17 ? ud_bpb(f) : 0; }
 // dense matrices stored as the same 16-row x 4-block tiles (Q6_K / Q5_K: 24- / 20-byte blocks read 8 rows x 96 / 80 bytes per
 // warp load untiled: ~185 GB/s on a GB10, ~215 tiled); a tiled dense Mat has its own format (DenseTiled, q4.cpp)
 __host__ __device__ constexpr int dense_tiled_bpb(int f) { return f == 7 ? 24 : f == 6 ? 20 : f == 15 ? 32 : 0; }
@@ -212,9 +212,12 @@ struct U4hTile {
                 const int64_t rs = k / 16 + 4;
                 const uint8_t * pa = ab + int64_t(ra) * rs, * pb = ab + int64_t(rb) * rs;
                 const float ga = 0.5f * __ldg(reinterpret_cast<const float *>(pa + k / 16)), gb = 0.5f * __ldg(reinterpret_cast<const float *>(pb + k / 16));
+                const uint16_t e4a = __ldg(reinterpret_cast<const uint16_t *>(pa + 2 * s));
+                const uint16_t e4b = __ldg(reinterpret_cast<const uint16_t *>(pb + 2 * s));
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
-                    const float fa = nvf4_e4m3(__ldg(pa + 2 * s + h)) * ga, fb = nvf4_e4m3(__ldg(pb + 2 * s + h)) * gb;
+                    const float fa = nvf4_e4m3(uint8_t(e4a >> (8 * h))) * ga;
+                    const float fb = nvf4_e4m3(uint8_t(e4b >> (8 * h))) * gb;
                     pk(__floats2half2_rn(fa, -128.f * fa), sa[h], ma[h]);
                     pk(__floats2half2_rn(fb, -128.f * fb), sb[h], mb[h]);
                 }

@@ -39,10 +39,16 @@ weight formats in the table above:
 | Area | Contribution (pull requests) |
 |---|---|
 | Weight formats and quantisers | TQV-12 and TQT at TQ4's size with their GPTQ / Viterbi quantisers and guides (#56, #59, #61); FNT, the trellis-coded routed-expert format for Flash-Next with its tensor-core kernels and quantiser (#89), FNT-kX and the per-layer-rate quantiser; the proposal of k = 8 with 512-weight groups for Qwen4-35B-A3B (#135) |
-| Flash-Next engine | on-demand expert streaming, pinned expert packs, long-context attention fixes and memory savings, expert dedup kernels, exact resumed turns in the prompt cache (#116), draft reporting (#96), run-time directional ablation (`--ablate`), image input (#136) |
+| Flash-Next engine | on-demand expert streaming, pinned expert packs, long-context attention fixes and memory savings, expert dedup kernels, exact resumed turns in the prompt cache (#116), draft reporting (#96), run-time directional ablation (`--ablate`), image input (#136), decode launch cuts (#138), prompt park (#144), MTP bank rebuild (#154), vision bank borrow (#165), MTP BF16 KV fix (#168), `--turn-chunks fast` (#169) |
 | Qwen3.5 / 3.8 engine | IQ4_XS GGUF loading, int8 prefill, faster MTP drafting (#33), run-time LoRA adapters (`--lora`, #54), `--embed-host` / `--head-host` (#53), verify-attention and matvec kernels (#69), Gated DeltaNet state storage, prompt park with one slot (#132) |
 | Multi-GPU and vision | `--split layer` image input across the ranks (#130) |
 | Sampling, tools and build | exact draws from the int8 LM head's whole-vocabulary distribution, `tqkld` per-token output, the monitor's phone layout and thinking selector, a warning-free `-Wpedantic` build |
+
+Community contributors (v2.0.0 -> v3.0.0):
+- [@fdematos](https://github.com/fdematos): Qwen4 `UD-Q8_K_XL` BF16 MTP (#148), 2-GPU `--split layer` vision (#152), duplicate BF16 prefill upload fix (#156), vision VRAM lending (#159 / #173 / #176).
+- [@Robinlovelace](https://github.com/Robinlovelace): RTX 5060 Ti (`sm_120`) MoE/Qwen4 optimizations and CUDA 13.1 fixes (#143).
+- [@Mu2ma254](https://github.com/Mu2ma254): WebP image decoding and format error reporting (#174).
+- [@alexg0](https://github.com/alexg0), [@mpisat](https://github.com/mpisat), [@sebastianrcnt](https://github.com/sebastianrcnt): bug reports and testing across Mac Metal (#160-#164), quantized QSA KV (#157), and draft-vocab safety (#147).
 
 [@Robinlovelace](https://github.com/Robinlovelace) (Robin Lovelace) brought Qwen4-35B-A3B to 16 GB Blackwell cards (RTX 5060 Ti,
 `sm_120`, CUDA 13.1) in #143: faster TQT and FNT-512 expert kernels (pre-rotated MMA decode, fused gate + up + SwiGLU

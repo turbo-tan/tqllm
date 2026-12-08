@@ -65,9 +65,15 @@ public:
     // draft(anchor, steps): the first `steps` (<= 7) greedy draft tokens of the block after `anchor` at position length(). verify(tokens, n <= 8): the target over
     // the block (all n logits), then commit(keep): keep its first keep tokens (conv states rolled back, the rest dropped).
     void enable_mtp(const std::string & dir);  // or a DFlash2 drafter folder (incoai/Inkling-2-Mini-DFlash2)
+    // Self-speculation (T = 1 draft pass -> batched T = 3 verify): optional 1-loop LoRA draft adapter dir/safetensors
+    // (e.g. tarat122/inkling-selfspec-p1-draft). Zero extra base weights; verify/commit reuse the unified path.
+    void enable_self_spec(const std::string & adapter_dir = {});
+    bool self_spec_enabled() const;
+    void self_draft(int anchor, std::vector<int> & tokens, int steps = 7);
     // device bytes enable_mtp(dir) will take (weights, conversion peak, caches, scratch): pass it as drafter_bytes to the
     // constructor so the expert plan leaves it free
     static size_t drafter_bytes(const std::string & dir);
+    static size_t self_spec_bytes(const std::string & adapter_dir = {});
     // the decode / verify kernel families the load picked, e.g. "experts tensor cores (auto), dense tensor cores"
     std::string kernels() const;
     // DFlash2 reference check (tools/inkling2/dflash2_reference.py): the drafter alone over `tokens`' input rows as taps

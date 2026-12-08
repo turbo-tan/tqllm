@@ -117,6 +117,9 @@ public:
     void queue_refill(int layer, const std::vector<int> & expert_ids);
     int drip_refill(size_t budget);
     bool refill_queued() const;
+    // sm_70 one card: a prepare waits for the drip batch in flight only when it reads an expert the batch writes (and
+    // never evicts one), instead of every prepare of a bank the batch touches waiting on the bank's ready event
+    void set_drip_slot_waits(bool on);
     // Split mode: misses upload on their own stream; the compute stream waits only in wait_misses(), so routed
     // experts that hit (last_missed() == 0 per assignment of the last prepare) can run while misses land.
     void set_miss_stream(cudaStream_t);
@@ -162,8 +165,9 @@ public:
     int temporary_bank_slots(int layer, int max_slots) const;
     // rebuilds banks below their target at the target, same experts (copied on the device), while free memory holds it
     // (+ keep_free); the targets first go back to set_layer_tiers' plan (shrink_to_free lowers them for one request)
+    bool needs_regrow() const;
     int regrow(size_t keep_free);
-    int shrink_to_free(size_t need, int floor_slots);  // gives back slots (largest banks first, never below floor_slots) until need bytes are free; banks rebuilt with their most-used experts
+    int shrink_to_free(size_t need, int floor_slots, bool preserve_full = false);  // gives back slots until need bytes are free; banks rebuilt with their most-used experts
     int experts() const; int layers() const;
     bool bank_ready(int layer) const;
     bool has_layout(int layer) const;  // a bank existed once: bank_layout / bank_mat answer without one (no device pointers)
@@ -177,6 +181,7 @@ public:
     void reserve_staging(int min_cap = 0);  // staging for a whole bank (at least min_cap experts), so no prepare grows it mid-request
     bool resident(int layer, int expert) const;  // in the layer's bank now (no side effects)
     std::vector<int> resident_experts(int layer) const;
+    std::vector<int> hot_resident_experts(int layer) const;  // resident experts ordered hottest first
     // every expert of the layer sits in its bank with no copy pending: slot_of[expert] = its slot (no side effects)
     bool full_bank(int layer, std::vector<int> & slot_of) const;
     BankLayout bank_layout(int layer) const;                // piece sizes; src0 set when a prepacked source exists

@@ -271,6 +271,129 @@ __global__ void fn_attention_merge_tree_k(const float * part, float * out, int h
     }
 }
 
+template <bool DPOS, int GQA_MAX = 4, int BN = 2>
+__global__ void fn_attention_split_gqa_k(const float * __restrict__ q, const __nv_bfloat16 * __restrict__ k,
+                                         const __nv_bfloat16 * __restrict__ v, float * __restrict__ part,
+                                         int heads, int kvheads, int dim, int n, int pos, const int * d_pos, int chunk, int splits) {
+    const int kh = int(blockIdx.x), t0 = int(blockIdx.y) * BN, split = int(blockIdx.z);
+    const int gqa = heads / kvheads, nt = min(BN, n - t0);
+    const int tid = int(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+    const int count_base = DPOS ? (*d_pos) : pos;
+    const int begin = split * chunk;
+    const int end_max = min(count_base + t0 + nt, begin + chunk);
+    if (begin >= end_max) {
+        for (int p = tid; p < gqa * nt; p += 256) {
+            const int gh = p / nt, tt = p % nt;
+            const int head = kh * gqa + gh, tok = t0 + tt;
+            float * out = part + ((int64_t(tok) * heads + head) * splits + split) * (dim + 2);
+            out[dim] = -INFINITY;
+            out[dim + 1] = 0.f;
+        }
+        return;
+    }
+    __shared__ __align__(16) __nv_bfloat16 sk[8][256];
+    __shared__ float scores[GQA_MAX * BN][128];
+    __shared__ float red[GQA_MAX * BN][8];
+    __shared__ float red_l[GQA_MAX * BN][8];
+    __shared__ float acc[8][256];
+    const float scale = 1.f / sqrtf(float(dim));
+    const int per = dim >> 5, vecs = dim >> 3;
+    for (int key = begin + warp; key < end_max; key += 8) {
+        const uint4 * kp = reinterpret_cast<const uint4 *>(k + (int64_t(key) * kvheads + kh) * dim);
+        uint4 * sk4 = reinterpret_cast<uint4 *>(sk[warp]);
+        for (int c = lane; c < vecs; c += 32) sk4[c] = __ldg(kp + c);
+        __syncwarp();
+        float kv[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) if (j < per) kv[j] = __bfloat162float(sk[warp][lane + 32 * j]);
+        for (int gh = 0; gh < gqa; ++gh) {
+            const int head = kh * gqa + gh;
+            for (int tt = 0; tt < nt; ++tt) {
+                if (key < count_base + t0 + tt + 1) {
+                    const float * qp = q + (int64_t(t0 + tt) * heads + head) * dim;
+                    float dot = 0.f;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) if (j < per) dot += qp[lane + 32 * j] * kv[j];
+                    for (int st = 16; st; st >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, st);
+                    if (!lane) scores[gh * BN + tt][key - begin] = dot * scale;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    float m_arr[GQA_MAX * BN];
+    for (int p = 0; p < gqa * nt; ++p) {
+        const int gh = p / nt, tt = p % nt, sp = gh * BN + tt;
+        const int end_t = min(count_base + t0 + tt + 1, begin + chunk);
+        float m = -INFINITY;
+        for (int i = tid; i < end_t - begin; i += 256) m = fmaxf(m, scores[sp][i]);
+        for (int st = 16; st; st >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, st));
+        if (!lane) red[sp][warp] = m;
+    }
+    __syncthreads();
+    for (int p = 0; p < gqa * nt; ++p) {
+        const int gh = p / nt, tt = p % nt, sp = gh * BN + tt;
+        const int end_t = min(count_base + t0 + tt + 1, begin + chunk);
+        float m = red[sp][0];
+        for (int w = 1; w < 8; ++w) m = fmaxf(m, red[sp][w]);
+        m_arr[sp] = m;
+        float l = 0.f;
+        for (int i = tid; i < end_t - begin; i += 256) {
+            const float e = expf(scores[sp][i] - m);
+            scores[sp][i] = e;
+            l += e;
+        }
+        for (int st = 16; st; st >>= 1) l += __shfl_xor_sync(0xffffffffu, l, st);
+        if (!lane) red_l[sp][warp] = l;
+    }
+    __syncthreads();
+    float a[GQA_MAX * BN][8];
+#pragma unroll
+    for (int p = 0; p < GQA_MAX * BN; ++p)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) a[p][j] = 0.f;
+    for (int key = begin + warp; key < end_max; key += 8) {
+        const uint4 * vp = reinterpret_cast<const uint4 *>(v + (int64_t(key) * kvheads + kh) * dim);
+        uint4 * sv4 = reinterpret_cast<uint4 *>(sk[warp]);
+        for (int c = lane; c < vecs; c += 32) sv4[c] = __ldg(vp + c);
+        __syncwarp();
+        float vv[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) if (j < per) vv[j] = __bfloat162float(sk[warp][lane + 32 * j]);
+        for (int p = 0; p < gqa * nt; ++p) {
+            const int gh = p / nt, tt = p % nt, sp = gh * BN + tt;
+            if (key < count_base + t0 + tt + 1) {
+                const float w = scores[sp][key - begin];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) if (j < per) a[sp][j] += w * vv[j];
+            }
+        }
+    }
+    for (int p = 0; p < gqa * nt; ++p) {
+        const int gh = p / nt, tt = p % nt, sp = gh * BN + tt, head = kh * gqa + gh, tok = t0 + tt;
+        const int end_t = min(count_base + tok + 1, begin + chunk);
+        float * out = part + ((int64_t(tok) * heads + head) * splits + split) * (dim + 2);
+        if (begin >= end_t) {
+            if (!tid) { out[dim] = -INFINITY; out[dim + 1] = 0.f; }
+            continue;
+        }
+        __syncthreads();
+        for (int j = 0; j < per; ++j) acc[warp][lane + 32 * j] = a[sp][j];
+        __syncthreads();
+        for (int d = tid; d < dim; d += 256) {
+            float t = 0.f;
+            for (int w = 0; w < 8; ++w) t += acc[w][d];
+            out[d] = t;
+        }
+        if (!tid) {
+            float t = 0.f;
+            for (int w = 0; w < 8; ++w) t += red_l[sp][w];
+            out[dim] = m_arr[sp];
+            out[dim + 1] = t;
+        }
+    }
+}
+
 }  // namespace
 
 void ple_conv_tree(const float * x, const float * history, const float * kernel, const int * d_par, float * out,
@@ -348,6 +471,17 @@ void fn_dense_attention_tree(const float * q, const __nv_bfloat16 * k, const __n
             q, k, v, workspace, heads, kvheads, dim, n, d_pos, d_par, chunk, splits);
     }
     fn_attention_merge_tree_k<<<dim3(heads, n), 128, 0, s>>>(workspace, out, heads, dim, splits, d_pos, n, chunk);
+}
+
+void fn_attention_split_gqa(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
+                            int heads, int kvheads, int dim, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s) {
+    if (d_pos) {
+        if (n == 1) fn_attention_split_gqa_k<true, 4, 1><<<dim3(kvheads, 1, splits), 256, 0, s>>>(q, k, v, part, heads, kvheads, dim, 1, 0, d_pos, chunk, splits);
+        else fn_attention_split_gqa_k<true, 4, 2><<<dim3(kvheads, (n + 1) / 2, splits), 256, 0, s>>>(q, k, v, part, heads, kvheads, dim, n, 0, d_pos, chunk, splits);
+    } else {
+        if (n == 1) fn_attention_split_gqa_k<false, 4, 1><<<dim3(kvheads, 1, splits), 256, 0, s>>>(q, k, v, part, heads, kvheads, dim, 1, pos, nullptr, chunk, splits);
+        else fn_attention_split_gqa_k<false, 4, 2><<<dim3(kvheads, (n + 1) / 2, splits), 256, 0, s>>>(q, k, v, part, heads, kvheads, dim, n, pos, nullptr, chunk, splits);
+    }
 }
 
 }  // namespace tqllm_cuda

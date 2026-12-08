@@ -127,7 +127,8 @@ void register_builtin_engines() {
                      },
                      [](const std::string & m, const std::string &, uint32_t c, int slots, const EngineOptions & o) {
                          tqllm::require_mma("Inkling-2-Mini (CUDA engine)");
-                         return make_inkling2_engine(m, c, o.native_mtp, o.exact, o.draft_model, o.expert_kernels, slots);  // --mtp: the DSpark head in mtp.safetensors; -md: a DFlash2 folder
+                         return make_inkling2_engine(m, c, o.native_mtp, o.exact, o.draft_model, o.expert_kernels, slots, o.turn_fast,
+                                                     o.self_spec, o.self_draft_adapter);  // --mtp: the DSpark head in mtp.safetensors; -md: a DFlash2 folder
                      },
                      true});  // exact: spec == plain, verify blocks == single steps
     register_engine({"minimax", [](const std::filesystem::path & p) { return gguf_like(p) && is_minimax_gguf(p.string()); },

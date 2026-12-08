@@ -20,8 +20,13 @@ std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, cons
     FnConfig cfg; cfg.exact = o.exact; cfg.tree = o.tree; cfg.gdn_state_f16 = o.gdn_state_f16;
     cfg.prompt_cache = o.prompt_cache; cfg.prompt_cache_set = o.prompt_cache_set; cfg.prompt_park = o.prompt_park; cfg.turn_fast = o.turn_fast;
     cfg.ablate = o.ablate; cfg.draft_model = o.draft_model; cfg.draft_vocab = o.draft_vocab; cfg.qsa_from = o.qsa_from; cfg.kv = o.kv;
-    if (!tokenizer.empty() && (o.prompt_cache || !o.prompt_cache_set)) {  // turn chunks (decode_rules.hpp): the message-start token
-        tqllm::Tokenizer tok; tok.load(tokenizer); cfg.im_start = tok.special_id("<|im_start|>");
+    cfg.loop_adapter = o.loop_adapter; cfg.loop_passes = o.loop_passes; cfg.loop_cd_omega = o.loop_cd_omega; cfg.self_spec = o.self_spec;
+    if (!tokenizer.empty() && ((o.prompt_cache || !o.prompt_cache_set) || !o.loop_adapter.empty() || o.loop_passes > 1)) {
+        tqllm::Tokenizer tok; tok.load(tokenizer);
+        cfg.im_start = tok.special_id("<|im_start|>");
+        const uint32_t ts = tok.special_id("<think>"), te = tok.special_id("</think>");
+        if (ts != ~0u) cfg.think_start = int(ts);
+        if (te != ~0u) cfg.think_end = int(te);
     }
     if (o.prefill_chunk > 0) { cfg.tune.chunk = o.prefill_chunk; cfg.tune.chunk_set = true; }
     if (o.prefill_sub > 0) { cfg.tune.sub = o.prefill_sub; cfg.tune.sub_set = true; }

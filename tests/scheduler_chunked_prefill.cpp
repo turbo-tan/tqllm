@@ -1,0 +1,679 @@
+// Fast CPU CTest for non-blocking chunked prefill interleaving in tqserve::Scheduler.
+#include "engine/registry.hpp"
+#include "tools/serve/scheduler.hpp"
+#include "src/core/prefill_observer.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <unistd.h>
+
+#ifdef TQLLM_NEED_BUILTIN_ENGINES_STUB
+namespace tqllm {
+void register_builtin_engines() {}
+}
+#endif
+
+namespace {
+
+constexpr uint32_t kMockVocab = 27;
+constexpr uint32_t kMockEos = 26;
+
+struct GgufWriter {
+    std::string body;
+    uint64_t n = 0;
+    template <class T> static void put(std::string & s, T v) { s.append(reinterpret_cast<const char *>(&v), sizeof(v)); }
+    static void str(std::string & s, const std::string & x) { put<uint64_t>(s, x.size()); s += x; }
+    void kv_str(const std::string & k, const std::string & v) { str(body, k); put<uint32_t>(body, 8); str(body, v); ++n; }
+    void kv_u32(const std::string & k, uint32_t v) { str(body, k); put<uint32_t>(body, 4); put<uint32_t>(body, v); ++n; }
+    void kv_strs(const std::string & k, const std::vector<std::string> & v) {
+        str(body, k); put<uint32_t>(body, 9); put<uint32_t>(body, 8); put<uint64_t>(body, v.size());
+        for (const auto & x : v) str(body, x);
+        ++n;
+    }
+    void kv_i32s(const std::string & k, const std::vector<int32_t> & v) {
+        str(body, k); put<uint32_t>(body, 9); put<uint32_t>(body, 5); put<uint64_t>(body, v.size());
+        for (auto x : v) put<int32_t>(body, x);
+        ++n;
+    }
+    void write(const std::string & path) const {
+        std::string h = "GGUF"; put<uint32_t>(h, 3); put<uint64_t>(h, 0); put<uint64_t>(h, n);
+        std::ofstream(path, std::ios::binary) << h << body;
+    }
+};
+
+std::string create_mock_tokenizer_gguf(const std::string & dir) {
+    std::vector<std::string> tokens;
+    std::vector<int32_t> types;
+    for (int i = 0; i < 26; ++i) {
+        tokens.push_back(std::string(1, char('a' + i)));
+        types.push_back(1);
+    }
+    tokens.push_back("<|im_end|>");
+    types.push_back(3);
+    GgufWriter w;
+    w.kv_str("general.architecture", "qwen35");
+    w.kv_str("tokenizer.ggml.model", "gpt2");
+    w.kv_str("tokenizer.ggml.pre", "qwen35");
+    w.kv_strs("tokenizer.ggml.tokens", tokens);
+    w.kv_i32s("tokenizer.ggml.token_type", types);
+    w.kv_strs("tokenizer.ggml.merges", {});
+    w.kv_u32("tokenizer.ggml.eos_token_id", kMockEos);
+    const std::string path = dir + "/mock_sched.gguf";
+    w.write(path);
+    return path;
+}
+
+struct MockConfig {
+    bool chunked_enabled = true;
+    int chunk_sz = 4;
+    int slots = 2;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    int oom_slot = -1;
+    int oom_chunk = -1;
+    int oom_fired = 0;
+
+    std::function<void(int slot, int chunk_idx)> on_prefill_chunk;
+    std::function<void(int slot)> on_decode_step;
+
+    int abort_count[4] = {};
+    int first_hook_calls = 0;
+    std::vector<std::string> events;
+};
+
+static MockConfig * g_cfg = nullptr;
+
+class MockChunkEngine final : public tqllm::Engine {
+public:
+    explicit MockChunkEngine(MockConfig & cfg) : cfg_(cfg), slot_(size_t(cfg.slots)) {}
+
+    bool incremental() const override { return true; }
+    bool has_chunked_prefill() const override { return cfg_.chunked_enabled; }
+    int slots() const override { return cfg_.slots; }
+    void select_slot(int s) override { cur_ = s; }
+    void set_first_token_hook(std::function<void()> h) override { hook_ = std::move(h); }
+
+    bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) override {
+        auto & st = slot_[size_t(cur_)];
+        st.r_pos = pos;
+        st.r_ids = ids;
+        st.r_lp.clear();
+        return true;
+    }
+
+    bool readout_logprobs(std::vector<std::vector<double>> & out) override {
+        out = slot_[size_t(cur_)].r_lp;
+        return true;
+    }
+
+    bool first_logits(std::vector<float> & out) const override {
+        out = slot_[size_t(cur_)].first_lg;
+        return !out.empty();
+    }
+
+    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int drafts) override {
+        spec_prefill_begin(prompt, count, drafts);
+        while (spec_prefill_step()) {}
+    }
+
+    void spec_prefill_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override {
+        auto & st = slot_[size_t(cur_)];
+        st.prompt = prompt;
+        st.out.clear();
+        st.count = count;
+        st.done = true;
+        st.pf_offset = 0;
+        st.pf_chunks = 0;
+        st.pf_active = true;
+        st.first_lg.clear();
+        st.r_lp.clear();
+    }
+
+    bool spec_prefill_step() override {
+        auto & st = slot_[size_t(cur_)];
+        if (!st.pf_active) return false;
+        const size_t n = std::min(size_t(cfg_.chunk_sz), st.prompt.size() - st.pf_offset);
+        ++st.pf_chunks;
+        {
+            std::lock_guard<std::mutex> lk(cfg_.mu);
+            cfg_.events.push_back("P" + std::to_string(cur_));
+            if (cfg_.oom_slot == cur_ && cfg_.oom_chunk == st.pf_chunks) {
+                cfg_.oom_slot = -1;
+                cfg_.oom_chunk = -1;
+                ++cfg_.oom_fired;
+                throw std::runtime_error("out of memory: injected prefill chunk failure");
+            }
+        }
+        if (cfg_.on_prefill_chunk) cfg_.on_prefill_chunk(cur_, st.pf_chunks);
+        st.pf_offset += n;
+        if (tqllm::prefill_observer) {
+            tqllm::prefill_observer(uint32_t(st.pf_offset), uint32_t(st.prompt.size()), 0);
+        }
+        if (st.pf_offset < st.prompt.size()) return true;
+
+        // Prefill completed: compute deterministic logits, readouts, and first token.
+        uint32_t seed = 17;
+        for (uint32_t x : st.prompt) seed = seed * 31u + x + 1u;
+        st.first_lg.resize(kMockVocab);
+        for (uint32_t v = 0; v < kMockVocab; ++v) {
+            st.first_lg[v] = float((int((seed + v * 7u) % 29u)) - 14) * 0.25f;
+        }
+        st.r_lp.clear();
+        for (size_t i = 0; i < st.r_pos.size(); ++i) {
+            std::vector<double> row;
+            for (uint32_t id : st.r_ids[i]) {
+                row.push_back(-0.5 - 0.1 * double((st.r_pos[i] + id) % 7));
+            }
+            st.r_lp.push_back(std::move(row));
+        }
+        st.tok = uint32_t(seed % 26u);
+        st.done = (st.count == 0);
+        if (!st.done) st.out.push_back(st.tok);
+        if (hook_) {
+            std::lock_guard<std::mutex> lk(cfg_.mu);
+            ++cfg_.first_hook_calls;
+        }
+        if (hook_) hook_();
+        st.pf_active = false;
+        return false;
+    }
+
+    bool spec_advance() override {
+        auto & st = slot_[size_t(cur_)];
+        if (st.pf_active) throw std::runtime_error("spec_advance called on prefilling slot");
+        if (st.done || st.out.size() >= st.count) {
+            st.done = true;
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(cfg_.mu);
+            cfg_.events.push_back("D" + std::to_string(cur_));
+        }
+        if (cfg_.on_decode_step) cfg_.on_decode_step(cur_);
+        st.tok = (st.tok + 1u) % 26u;
+        st.out.push_back(st.tok);
+        if (st.out.size() >= st.count) {
+            st.done = true;
+            return false;
+        }
+        return true;
+    }
+
+    void spec_step(const int * ids, int n, bool * done) override {
+        std::string ev = "B";
+        for (int i = 0; i < n; ++i) {
+            auto & st = slot_[size_t(ids[i])];
+            if (st.pf_active) throw std::runtime_error("spec_step called on prefilling slot");
+            ev += std::to_string(ids[i]);
+            if (st.done || st.out.size() >= st.count) {
+                st.done = true;
+                done[i] = true;
+                continue;
+            }
+            st.tok = (st.tok + 1u) % 26u;
+            st.out.push_back(st.tok);
+            st.done = (st.out.size() >= st.count);
+            done[i] = st.done;
+        }
+        {
+            std::lock_guard<std::mutex> lk(cfg_.mu);
+            cfg_.events.push_back(ev);
+        }
+        for (int i = 0; i < n; ++i) {
+            if (cfg_.on_decode_step) cfg_.on_decode_step(ids[i]);
+        }
+    }
+
+    void spec_abort(int s) override {
+        if (s >= 0 && s < int(slot_.size())) slot_[size_t(s)] = SlotState{};
+        std::lock_guard<std::mutex> lk(cfg_.mu);
+        if (s >= 0 && s < 4) ++cfg_.abort_count[s];
+    }
+
+    std::vector<uint32_t> spec_finish(uint64_t * stats) override {
+        auto & st = slot_[size_t(cur_)];
+        if (st.pf_active) throw std::runtime_error("spec_finish called while prefilling");
+        if (stats) {
+            stats[0] = st.out.size();
+            stats[1] = 0;
+            stats[2] = 0;
+            stats[3] = 100;
+            stats[4] = 100;
+        }
+        st.done = true;
+        return std::move(st.out);
+    }
+
+    const std::vector<uint32_t> & spec_tokens(int s) const override { return slot_[size_t(s)].out; }
+    void synchronize() override {}
+    uint32_t layers() const override { return 1; }
+    uint32_t hidden() const override { return 64; }
+    uint32_t vocab() const override { return kMockVocab; }
+    uint32_t eos() const override { return kMockEos; }
+    uint32_t context() const override { return 1024; }
+
+private:
+    struct SlotState {
+        std::vector<uint32_t> prompt, out;
+        uint32_t count = 0, tok = 0;
+        bool done = true, pf_active = false;
+        size_t pf_offset = 0;
+        int pf_chunks = 0;
+        std::vector<float> first_lg;
+        std::vector<uint32_t> r_pos;
+        std::vector<std::vector<uint32_t>> r_ids;
+        std::vector<std::vector<double>> r_lp;
+    };
+
+    MockConfig & cfg_;
+    int cur_ = 0;
+    std::vector<SlotState> slot_;
+    std::function<void()> hook_;
+};
+
+std::vector<uint32_t> make_prompt(size_t n, uint32_t seed) {
+    std::vector<uint32_t> p(n);
+    for (size_t i = 0; i < n; ++i) p[i] = uint32_t((seed + i * 3u) % 26u);
+    return p;
+}
+
+}  // namespace
+
+int main() {
+    const auto dir = std::filesystem::temp_directory_path() / ("tqllm_sched_chunk_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    tqllm::Tokenizer tok;
+    tok.load(create_mock_tokenizer_gguf(dir.string()));
+    tqserve::serve_options().think_open.clear();
+
+    tqllm::register_engine({"test-scheduler-chunked-prefill",
+        [](const std::filesystem::path & p) { return p == "scheduler-chunked.fixture"; },
+        [](const std::string &, const std::string &, uint32_t, int, const tqllm::EngineOptions &) -> std::unique_ptr<tqllm::Engine> {
+            return std::make_unique<MockChunkEngine>(*g_cfg);
+        }});
+
+    int fail = 0;
+    auto check = [&](bool ok, const char * msg) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL: %s\n", msg);
+            ++fail;
+        }
+    };
+
+    // Test 1: Slot 0 decoding while Slot 1 submits an 8-chunk prefill.
+    {
+        MockConfig cfg;
+        cfg.chunked_enabled = true;
+        cfg.chunk_sz = 4;
+        cfg.slots = 2;
+        g_cfg = &cfg;
+
+        std::promise<void> slot0_decoding, slot1_admitted;
+        std::shared_future<void> slot1_ready = slot1_admitted.get_future();
+        std::atomic<int> s0_steps{0};
+        cfg.on_decode_step = [&](int s) {
+            if (s == 0 && s0_steps.fetch_add(1) == 0) {
+                slot0_decoding.set_value();
+                slot1_ready.wait();  // hold Slot 0 decode loop briefly until Slot 1 is queued
+            }
+        };
+
+        tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+        tqserve::Scheduler sched(tok, model, 1024);
+
+        tqserve::ChatRequest req0, req1;
+        req0.chat = false;
+        req0.prompt_ids = make_prompt(4, 1);  // 1 chunk
+        req0.max_tokens = 20;
+        req0.return_token_ids = true;
+
+        tqserve::Monitor mon(tqserve::Monitor::Info{});
+        req1.chat = false;
+        req1.prompt_ids = make_prompt(32, 5);  // 8 chunks (32 / 4)
+        req1.max_tokens = 4;
+        req1.return_token_ids = true;
+        req1.observation = mon.begin();
+
+        auto f0 = std::async(std::launch::async, [&] { return sched.submit(req0); });
+        slot0_decoding.get_future().wait();
+        auto f1 = std::async(std::launch::async, [&] { return sched.submit(req1); });
+        // Give submit() a tiny moment to enqueue before releasing Slot 0's gate.
+        while (sched.status_json().find("\"queued\":0") != std::string::npos &&
+               sched.status_json().find("\"busy\":2") == std::string::npos) {
+            std::this_thread::yield();
+        }
+        slot1_admitted.set_value();
+
+        const auto r0 = f0.get();
+        const auto r1 = f1.get();
+        check(r0.error.empty() && r0.token_ids.size() == 20, "test 1: slot 0 finished with 20 tokens");
+        check(r1.error.empty() && r1.token_ids.size() == 4, "test 1: slot 1 finished with 4 tokens");
+
+        // Analyze event sequence between first P1 and last P1.
+        int first_p1 = -1, last_p1 = -1;
+        for (int i = 0; i < int(cfg.events.size()); ++i) {
+            if (cfg.events[size_t(i)] == "P1") {
+                if (first_p1 < 0) first_p1 = i;
+                last_p1 = i;
+            }
+        }
+        int p1_count = 0, decode_between = 0, run_p1 = 0, max_run_p1 = 0;
+        for (int i = first_p1; i <= last_p1 && first_p1 >= 0; ++i) {
+            const auto & ev = cfg.events[size_t(i)];
+            if (ev == "P1") {
+                ++p1_count;
+                ++run_p1;
+                max_run_p1 = std::max(max_run_p1, run_p1);
+            } else if (ev.find('0') != std::string::npos) {
+                ++decode_between;
+                run_p1 = 0;
+            }
+        }
+        check(p1_count == 8, "test 1: slot 1 ran 8 prefill chunks");
+        check(max_run_p1 == 1, "test 1: max decode stall == 1 prefill chunk");
+        check(decode_between >= 7, "test 1: slot 0 executed >= 7 decode steps during slot 1 prefill");
+        const std::string snap = mon.snapshot();
+        check(snap.find("\"prefill_processed_tokens\":32") != std::string::npos, "test 1: PrefillObservation recorded full progress");
+    }
+
+    // Test 2: Monolithic spec_begin vs chunked spec_prefill_begin/spec_prefill_step parity.
+    {
+        auto run_case = [&](bool chunked, std::vector<std::vector<uint32_t>> & stream_seqs, int & hooks) {
+            MockConfig cfg;
+            cfg.chunked_enabled = chunked;
+            cfg.chunk_sz = 4;
+            cfg.slots = 2;
+            g_cfg = &cfg;
+
+            tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+            tqserve::Scheduler sched(tok, model, 1024);
+
+            tqserve::ChatRequest req;
+            req.chat = false;
+            req.prompt_ids = make_prompt(24, 9);  // 6 chunks
+            req.max_tokens = 6;
+            req.top_logprobs = 4;
+            req.readouts = {{2, {0, 1, 2}}, {7, {3, 4}}};
+            req.return_token_ids = true;
+            req.stream = true;
+            auto res = sched.submit_stream(req, [&](const std::vector<uint32_t> & ids) {
+                if (!ids.empty()) stream_seqs.push_back(ids);
+                return true;
+            });
+            hooks = cfg.first_hook_calls;
+            return res;
+        };
+
+        std::vector<std::vector<uint32_t>> s_mono, s_chunk, s_interleaved;
+        int h_mono = 0, h_chunk = 0, h_interleaved = 0;
+        const auto r_mono = run_case(false, s_mono, h_mono);
+        const auto r_chunk = run_case(true, s_chunk, h_chunk);
+        // Also run parity with Slot 0 actively decoding alongside Slot 1's 6-chunk prefill.
+        tqserve::DecodeResult r_interleaved;
+        {
+            MockConfig cfg;
+            cfg.chunked_enabled = true;
+            cfg.chunk_sz = 4;
+            cfg.slots = 2;
+            g_cfg = &cfg;
+
+            std::promise<void> slot0_decoding, slot1_queued;
+            std::shared_future<void> slot1_ready = slot1_queued.get_future();
+            std::atomic<int> s0_steps{0};
+            cfg.on_decode_step = [&](int s) {
+                if (s == 0 && s0_steps.fetch_add(1) == 0) {
+                    slot0_decoding.set_value();
+                    slot1_ready.wait();
+                }
+            };
+
+            tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+            tqserve::Scheduler sched(tok, model, 1024);
+
+            tqserve::ChatRequest req0, req1;
+            req0.chat = false;
+            req0.prompt_ids = make_prompt(4, 1);
+            req0.max_tokens = 14;
+            req0.return_token_ids = true;
+
+            req1.chat = false;
+            req1.prompt_ids = make_prompt(24, 9);
+            req1.max_tokens = 6;
+            req1.top_logprobs = 4;
+            req1.readouts = {{2, {0, 1, 2}}, {7, {3, 4}}};
+            req1.return_token_ids = true;
+            req1.stream = true;
+
+            auto f0 = std::async(std::launch::async, [&] { return sched.submit(req0); });
+            slot0_decoding.get_future().wait();
+            auto f1 = std::async(std::launch::async, [&] {
+                return sched.submit_stream(req1, [&](const std::vector<uint32_t> & ids) {
+                    if (!ids.empty()) s_interleaved.push_back(ids);
+                    return true;
+                });
+            });
+            while (sched.status_json().find("\"queued\":0") != std::string::npos &&
+                   sched.status_json().find("\"busy\":2") == std::string::npos) {
+                std::this_thread::yield();
+            }
+            slot1_queued.set_value();
+            const auto r0 = f0.get();
+            r_interleaved = f1.get();
+            h_interleaved = cfg.first_hook_calls;
+            check(r0.error.empty(), "test 2: background slot 0 succeeded");
+        }
+        auto is_monotonic_prefix_stream = [](const std::vector<std::vector<uint32_t>> & seqs, const std::vector<uint32_t> & full) {
+            size_t prev = 0;
+            for (const auto & v : seqs) {
+                if (v.size() <= prev || v.size() > full.size()) return false;
+                if (!std::equal(v.begin(), v.end(), full.begin())) return false;
+                prev = v.size();
+            }
+            return true;
+        };
+        check(r_mono.error.empty() && r_chunk.error.empty() && r_interleaved.error.empty(), "test 2: all modes succeeded");
+        check(h_mono == 1 && h_chunk == 1 && h_interleaved == 1, "test 2: first_token_hook fired once in all modes");
+        check(r_mono.token_ids == r_chunk.token_ids && r_mono.token_ids == r_interleaved.token_ids, "test 2: generated token_ids identical");
+        check(is_monotonic_prefix_stream(s_mono, r_mono.token_ids) &&
+              is_monotonic_prefix_stream(s_chunk, r_chunk.token_ids) &&
+              is_monotonic_prefix_stream(s_interleaved, r_interleaved.token_ids),
+              "test 2: streamed token sequences monotonically reach identical final tokens");
+        check(r_mono.first.ok && r_chunk.first.ok && r_interleaved.first.ok &&
+              r_mono.first.chosen.id == r_chunk.first.chosen.id &&
+              r_mono.first.chosen.id == r_interleaved.first.chosen.id &&
+              r_mono.first.top.size() == r_chunk.first.top.size() &&
+              r_mono.first.top.size() == r_interleaved.first.top.size(), "test 2: top_logprobs identical");
+        check(r_mono.readout_lp == r_chunk.readout_lp && r_mono.readout_lp == r_interleaved.readout_lp &&
+              r_mono.readout_lp.size() == 2, "test 2: readouts identical");
+        // Direct Model::spec_begin vs Model::spec_prefill_begin/spec_prefill_step parity (exact first_token_hook + spec_tokens).
+        {
+            const auto prompt = make_prompt(24, 9);
+            auto run_direct = [&](bool use_chunked, std::vector<uint32_t> & hook_tokens, std::vector<uint32_t> & first_tokens) {
+                MockConfig cfg;
+                cfg.chunked_enabled = use_chunked;
+                cfg.chunk_sz = 4;
+                cfg.slots = 1;
+                g_cfg = &cfg;
+                tqllm::Model m("scheduler-chunked.fixture", "", 1024, 1);
+                m.select_slot(0);
+                m.set_first_token_hook([&] { hook_tokens = m.spec_tokens(0); });
+                m.set_readouts({2, 7}, {{0, 1, 2}, {3, 4}});
+                if (!use_chunked) {
+                    m.spec_begin(prompt, 6, 0);
+                } else {
+                    m.spec_prefill_begin(prompt, 6, 0);
+                    while (m.spec_prefill_step()) {}
+                }
+                first_tokens = m.spec_tokens(0);
+                std::vector<float> lg;
+                m.first_logits(lg);
+                std::vector<std::vector<double>> ro;
+                m.readout_logprobs(ro);
+                while (m.spec_advance()) {}
+                return std::tuple{m.spec_finish(nullptr), lg, ro};
+            };
+            std::vector<uint32_t> hk_a, hk_b, ft_a, ft_b;
+            const auto [out_a, lg_a, ro_a] = run_direct(false, hk_a, ft_a);
+            const auto [out_b, lg_b, ro_b] = run_direct(true, hk_b, ft_b);
+            check(!hk_a.empty() && hk_a == hk_b && ft_a == ft_b, "test 2: direct first_token_hook and spec_tokens identical");
+            check(out_a == out_b && lg_a == lg_b && ro_a == ro_b, "test 2: direct spec_finish, logits, and readouts identical");
+        }
+    }
+
+    // Test 3a: Mid-prefill client cancel cleanly aborts Slot 1 without affecting Slot 0.
+    {
+        MockConfig cfg;
+        cfg.chunked_enabled = true;
+        cfg.chunk_sz = 4;
+        cfg.slots = 2;
+        g_cfg = &cfg;
+
+        std::promise<void> slot0_decoding, slot1_queued, cancel_requested;
+        std::shared_future<void> slot1_ready = slot1_queued.get_future();
+        std::shared_future<void> cancel_ready = cancel_requested.get_future();
+        std::atomic<int> s0_steps{0};
+        cfg.on_decode_step = [&](int s) {
+            if (s == 0 && s0_steps.fetch_add(1) == 0) {
+                slot0_decoding.set_value();
+                slot1_ready.wait();
+            }
+        };
+        std::atomic<int> s1_chunks{0};
+        cfg.on_prefill_chunk = [&](int s, int c) {
+            if (s == 1) {
+                s1_chunks = c;
+                if (c == 2) cancel_ready.wait();  // wait for stream thread to process chunk 1 publish and return false
+            }
+        };
+
+        tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+        tqserve::Scheduler sched(tok, model, 1024);
+
+        tqserve::ChatRequest req0, req1;
+        req0.chat = false;
+        req0.prompt_ids = make_prompt(4, 3);
+        req0.max_tokens = 15;
+        req0.return_token_ids = true;
+
+        req1.chat = false;
+        req1.prompt_ids = make_prompt(32, 7);  // 8 chunks
+        req1.max_tokens = 5;
+        req1.stream = true;
+
+        auto f0 = std::async(std::launch::async, [&] { return sched.submit(req0); });
+        slot0_decoding.get_future().wait();
+
+        std::atomic<bool> cancel_sent{false};
+        auto f1 = std::async(std::launch::async, [&] {
+            return sched.submit_stream(req1, [&](const std::vector<uint32_t> &) {
+                if (!cancel_sent.exchange(true)) cancel_requested.set_value();
+                return false;
+            });
+        });
+        while (sched.status_json().find("\"queued\":0") != std::string::npos &&
+               sched.status_json().find("\"busy\":2") == std::string::npos) {
+            std::this_thread::yield();
+        }
+        slot1_queued.set_value();
+
+        const auto r0 = f0.get();
+        const auto r1 = f1.get();
+        (void) r1;
+        check(r0.error.empty() && r0.token_ids.size() == 15, "test 3a: slot 0 unaffected by slot 1 cancel");
+        check(cfg.abort_count[0] == 0 && cfg.abort_count[1] == 1, "test 3a: spec_abort called cleanly on slot 1 only");
+        check(s1_chunks < 8, "test 3a: slot 1 cancelled mid-prefill before chunk 8");
+    }
+
+    // Test 3b: Mid-prefill OOM requeues Slot 1 cleanly without aborting Slot 0.
+    {
+        MockConfig cfg;
+        cfg.chunked_enabled = true;
+        cfg.chunk_sz = 4;
+        cfg.slots = 2;
+        cfg.oom_slot = 1;
+        cfg.oom_chunk = 3;
+        g_cfg = &cfg;
+
+        std::promise<void> slot0_decoding, slot1_queued;
+        std::shared_future<void> slot1_ready = slot1_queued.get_future();
+        std::atomic<int> s0_steps{0};
+        cfg.on_decode_step = [&](int s) {
+            if (s == 0 && s0_steps.fetch_add(1) == 0) {
+                slot0_decoding.set_value();
+                slot1_ready.wait();
+            }
+        };
+
+        tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+        tqserve::Scheduler sched(tok, model, 1024);
+
+        tqserve::ChatRequest req0, req1;
+        req0.chat = false;
+        req0.prompt_ids = make_prompt(4, 1);
+        req0.max_tokens = 12;
+        req0.return_token_ids = true;
+
+        req1.chat = false;
+        req1.prompt_ids = make_prompt(32, 11);
+        req1.max_tokens = 4;
+        req1.return_token_ids = true;
+
+        auto f0 = std::async(std::launch::async, [&] { return sched.submit(req0); });
+        slot0_decoding.get_future().wait();
+        auto f1 = std::async(std::launch::async, [&] { return sched.submit(req1); });
+        while (sched.status_json().find("\"queued\":0") != std::string::npos &&
+               sched.status_json().find("\"busy\":2") == std::string::npos) {
+            std::this_thread::yield();
+        }
+        slot1_queued.set_value();
+
+        const auto r0 = f0.get();
+        const auto r1 = f1.get();
+        check(r0.error.empty() && r0.token_ids.size() == 12, "test 3b: slot 0 unaffected by slot 1 OOM");
+        check(r1.error.empty() && r1.token_ids.size() == 4, "test 3b: slot 1 requeued and completed cleanly");
+        check(cfg.oom_fired == 1, "test 3b: OOM fired once and recovered on retry");
+        check(cfg.abort_count[0] == 0 && cfg.abort_count[1] == 1, "test 3b: abort_slot called on slot 1 OOM only");
+    }
+
+    // Test 4: Solo prompt (no active decode slots) completes prefill with zero extra loop wait.
+    {
+        MockConfig cfg;
+        cfg.chunked_enabled = true;
+        cfg.chunk_sz = 4;
+        cfg.slots = 2;
+        g_cfg = &cfg;
+
+        tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+        tqserve::Scheduler sched(tok, model, 1024);
+
+        tqserve::ChatRequest req;
+        req.chat = false;
+        req.prompt_ids = make_prompt(32, 13);  // 8 chunks
+        req.max_tokens = 5;
+        req.return_token_ids = true;
+
+        const auto r = sched.submit(req);
+        check(r.error.empty() && r.token_ids.size() == 5, "test 4: solo prompt finished with 5 tokens");
+        int p0 = 0;
+        for (const auto & ev : cfg.events) {
+            if (ev == "P0") ++p0;
+            else break;
+        }
+        check(p0 == 8, "test 4: solo prompt finished all 8 prefill chunks immediately");
+    }
+
+    std::filesystem::remove_all(dir);
+    std::printf(fail ? "scheduler-chunked-prefill: FAIL (%d)\n" : "scheduler-chunked-prefill: PASS\n", fail);
+    return fail ? 1 : 0;
+}

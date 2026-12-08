@@ -24,6 +24,21 @@ __device__ __forceinline__ void gdn_st(float * p, int64_t i, float v, bool f16) 
 void hc_init(const float * embedding, float * residual, int hidden, int streams, int tokens, cudaStream_t);
 void fn_gather_q5k_rows_f32(const uint8_t * table, const int * ids, float * out, int hidden, int n, int vocab, cudaStream_t);
 void fn_gather_q5k_rows_bf16(const uint8_t * table, const int * ids, __nv_bfloat16 * out, int hidden, int n, int vocab, cudaStream_t);
+// Device PLE gather (IQ4_NL): hashes tokens + history tail on device and dequantizes into [n][hidden] fp32.
+constexpr int kMaxPleNgram = 8;
+constexpr int kPleMetaInts = 8;  // [0] = hist_tail_len, [1..7] = hist_tail[0..6] (most recent first)
+struct PleHashDevice {
+    int ngram = 0, heads_per_ngram = 0, eos = 0, ple_dim = 0;
+    const uint64_t * multipliers = nullptr;
+    const uint64_t * offsets = nullptr;
+    const uint64_t * vocab_sizes = nullptr;
+};
+void fn_gather_ple_iq4nl(const uint8_t * table, const int * meta, const int * toks, float * out,
+                         const PleHashDevice & cfg, int n, cudaStream_t);
+// Fused MTP pre-projection: Q5_K token_embd gather + enorm + hnorm + [en | hn] concat across streams into [n][hc][2*h].
+bool fn_mtp_embed_hnorm_cat(const uint8_t * table, const int * ids, const float * h_rows,
+                             const float * enorm_w, const float * hnorm_w, float * cat,
+                             int h, int hc, int n, int vocab, float eps, cudaStream_t);
 // DFlash2 features: each token's residual [streams][hidden] averaged over the streams, BF16 rows y_stride apart
 void hc_mean_bf16(const float * x, int n, int streams, int hidden, __nv_bfloat16 * y, int64_t y_stride, cudaStream_t);
 void hc_mean_bf16(const __nv_bfloat16 * x, int n, int streams, int hidden, __nv_bfloat16 * y, int64_t y_stride, cudaStream_t);
@@ -198,6 +213,8 @@ void fn_dense_attention(const float * query, const __nv_bfloat16 * keys, const _
 void fn_dense_attention_dpos(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                              float * out, int heads, int kvheads, int dim, int tokens, const int * d_pos, int max_pos,
                              cudaStream_t, float * workspace = nullptr);
+void fn_attention_split_gqa(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
+                            int heads, int kvheads, int dim, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s);
 // Tree-verify equivalents (d_par[0]=-1, d_par[i]<i, d_dep[i]=depth of node i); qwen4exp_tree.cu
 void ple_conv_tree(const float * x, const float * history, const float * kernel, const int * d_par, float * out,
                    int channels, int tokens, int taps, int dilation, cudaStream_t);
@@ -254,7 +271,7 @@ void fn_round_bf16(const float * x, __nv_bfloat16 * xb, int64_t n, cudaStream_t)
 // out[0] = top softmax probability of x[0..n), *out_id (optional) = its index (ties -> lower); out holds
 // 1 + kFnSoftmaxPeakScratch floats (out[1..] scratch)
 constexpr int kFnSoftmaxPeakScratch = 96;
-void fn_softmax_peak(const float * x, int n, float * out, cudaStream_t, uint32_t * out_id = nullptr);
+void fn_softmax_peak(const float * x, int n, float * out, cudaStream_t, uint32_t * out_id = nullptr, const uint32_t * id_map = nullptr);
 void fn_gemv_bf16_chunk_bx(const __nv_bfloat16 * w, const __nv_bfloat16 * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t);
 // fn_gemv_bf16_tokens on its block-per-row path with output row t at y + t * ldy (same sums, bit-identical).
 void fn_gemv_bf16_tokens_ld(const __nv_bfloat16 * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t, int rows_per_block = 0);
@@ -293,7 +310,8 @@ void fn_moe_hc_combine_to(const __nv_bfloat16 * routed, const float * weights, c
 // Rectify each head's dot product before summing its contribution to a block.
 void qsa_score_bits(const float * pooled_keys, const float * query, uint32_t * scores, int blocks, int tokens, int first_position,
                     int ratio, cudaStream_t stream, int tc = -1, void * ws = nullptr, size_t ws_bytes = 0);
-// part: the split path's workspace (tokens x 8 x 1024 x 8 B); path -1 picks as decode does, 0 one block per row, 1 split
+// part: the split path's workspace (tokens x kQsaTopkSplits x 1024 x 8 B); path -1 picks as decode does, 0 one block per row, 1 split
+constexpr int kQsaTopkSplits = 16;
 void qsa_topk_bits(const uint32_t * scores, uint64_t * out, int blocks, int tokens, int first_position, int ratio, int need_cap,
                    cudaStream_t stream, uint64_t * part = nullptr, int path = -1);
 void qsa_score_blocks(const float * pooled_keys, const float * query, float * scores,
@@ -337,6 +355,7 @@ public:
     int size() const { return size_; }
     int complete_blocks() const { return size_ / ratio_; }
     const float * raw() const { return raw_; }
+    const float * host_raw() const { return host_raw_; }
     const float * pooled() const { return pooled_; }  // block b at (b % pooled_ring()) x dim
     int pooled_ring() const { return pooled_ring_; }
     const float * normalized() const { return normalized_; }
@@ -428,7 +447,7 @@ public:
 // Selected attention reading K/V cells in place (no gather): query/output [tokens][heads][dim], selection rows
 // [tokens][width]; token t sees cells below first_cells + t. Same arithmetic as gather + qsa_attention_selected.
 // Indexer block scores packed as sort keys (score bits | inverted block) for each of `tokens` queries; fixed = 1 the
-// 4-head x 128 kernel, 0 the generic one (bit-identical keys), -1 by TQFN_QSA_FIXED.
+// 4-head x 128 kernel, 0 the generic one (bit-identical keys), -1 the default (fixed).
 void qsa_score_pack(const float * pooled_keys, const float * query, uint64_t * keys, int blocks, int first_position, int ratio,
                     int heads, int dim, int tokens, cudaStream_t stream, int fixed = -1);
 
@@ -500,8 +519,10 @@ public:
     // positions / valid [tokens][width]; query t sees cells below first_cells + t; keys / values: row_k_bytes / row_v_bytes per cell.
     // Every valid pick below its cut gets a compact row index in positions() (-1 otherwise); distinct cells get distinct rows
     // holding the cell's K / V row (their order is not the cell order)
+    void reset_cache(const void * keys, cudaStream_t stream);
     void run(const int32_t * positions, const uint8_t * valid, int tokens, int width, int first_cells,
-             const void * keys, const void * values, cudaStream_t stream, int host_cells = 0, int written_from = INT_MAX);
+             const void * keys, const void * values, cudaStream_t stream, int host_cells = 0, int written_from = INT_MAX,
+             const int * d_pos = nullptr, int d_pos_add = 1);
     struct Stats { uint64_t host_rows = 0, cache_hits = 0; };  // rows of host cells copied, of those served by the cache
     Stats stats() const;
     const void * keys() const;

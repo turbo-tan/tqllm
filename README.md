@@ -14,8 +14,9 @@ with an OpenAI-compatible HTTP server.
 
 [Quick start](docs/guides/quickstart.md) | [Documentation](docs/README.md) | [Benchmarks](docs/BENCHMARKS.md) | [Credits](docs/CREDITS.md)
 
-**New in [2.2.0](https://github.com/turbo-tan/tqllm/releases/tag/v2.2.0)** ([all changes](CHANGELOG.md)):
+**New in [3.0.0](https://github.com/turbo-tan/tqllm/releases/tag/v3.0.0)** ([all changes](CHANGELOG.md), [3.0.0 benchmarks](docs/BENCHMARKS.md)):
 
+- **3.0.0:** up to **2.97x faster** than 2.0.0 on Tesla V100 (`sm_70`), **2.36x** on RTX 3090 (`sm_86`), and **1.40x** on RTX 5060 Ti 16 GB (`sm_120`), with **514 tok/s** peak decode and **5,589 tok/s** long-context prefill (`261K` in `48.1 s`) on a single RTX 3090; **looped T=2/3 models & self-speculation** (`+10.7-13.3%` decode with exact MD5 parity) + 3-way judge synthesis (`tqArena-Room`); **100% `--exact on` `drafts=0 == 5` parity** on V100 (`UD-IQ4_XS`, `TQ_XS`, `UD-Q8_K_XL`, `TQT-v2`), 3090, and 5060 Ti; multi-threaded prompt park (`1.86x` faster `131K` park copy; `8Kpost` after `261K` `4.95 -> 3.02 s`) and pooled pinned QSA host memory; 16 GB `DFlash2` multi-turn OOM & post-80K `Xid 31` fixes + 32 GB host-RAM OOM guard; `2x 3090 --split layer` `UD-Q8_K_XL + DFlash2` (`12/12` pass); and WebP vision support (#174) + layer-split vision VRAM lending (#176).
 - **2.2.0:** bug fixes for `--exact on` and long-context retrieval (QSA sort race: the hidden-codename test at 38K-214K goes from 6 of 8 in 2.0.0 to 8 of 8), V100 (sm_70) kernels, Unsloth UD-Q8_K_XL with MTP, llama.cpp / Unsloth Qwen4 GGUFs on Mac, faster Mac prefill (+9 % at 8K), RTX 3090 105K prompts 26.2 -> 19.7 s TTFT, and image requests that no longer run out of VRAM on 24 GB cards (#159 / #165 / #173).
 - **2.1.2:** the first 2.1 release (2.1.0 / 2.1.1 were not published): decode fixes on top of 2.1.0, RTX 5060 Ti decode +5 % over 2.0.0, MTP and DFlash2 stable across requests.
 - **2.1.0:** Qwen4-35B-A3B DFlash2 on Mac (M5 Pro: 4K prompts decode 108 tok/s, 2.0.0 84) and tree verification on CUDA; Unsloth UD files fixed on V100 (they gave

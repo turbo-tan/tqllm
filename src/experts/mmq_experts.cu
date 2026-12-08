@@ -92,6 +92,7 @@ extern TQ_MMQ_RUN(GGML_TYPE_IQ4_XS);
 extern TQ_MMQ_RUN(GGML_TYPE_IQ4_NL);
 extern TQ_MMQ_RUN(GGML_TYPE_Q4_K);
 extern TQ_MMQ_RUN(GGML_TYPE_Q5_K);
+extern TQ_MMQ_RUN(GGML_TYPE_Q6_K);
 extern TQ_MMQ_RUN(GGML_TYPE_Q8_0);
 extern TQ_MMQ_WARM(GGML_TYPE_IQ3_S);
 extern TQ_MMQ_WARM(GGML_TYPE_IQ3_XXS);
@@ -102,6 +103,8 @@ extern TQ_MMQ_WARM(GGML_TYPE_IQ4_XS);
 extern TQ_MMQ_WARM(GGML_TYPE_IQ4_NL);
 extern TQ_MMQ_WARM(GGML_TYPE_Q4_K);
 extern TQ_MMQ_WARM(GGML_TYPE_Q5_K);
+extern TQ_MMQ_WARM(GGML_TYPE_Q6_K);
+extern TQ_MMQ_WARM(GGML_TYPE_Q8_0);
 
 // Loads every MMQ kernel this file can launch (code + registers) now: lazy loading would otherwise do it at the first
 // prefill, after the expert cache took the free memory. Returns the device bytes it cost.
@@ -110,7 +113,8 @@ size_t mmq_warm() {
     using namespace mmqx;
     warm_type<GGML_TYPE_IQ3_S>(); warm_type<GGML_TYPE_IQ3_XXS>(); warm_type<GGML_TYPE_IQ2_S>();
     warm_type<GGML_TYPE_IQ4_XS>(); warm_type<GGML_TYPE_IQ4_NL>();
-    warm_type<GGML_TYPE_Q4_K>(); warm_type<GGML_TYPE_Q5_K>();
+    warm_type<GGML_TYPE_Q4_K>(); warm_type<GGML_TYPE_Q5_K>(); warm_type<GGML_TYPE_Q6_K>();
+    warm_type<GGML_TYPE_Q8_0>();
     warm_type<GGML_TYPE_IQ1_S>(); warm_type<GGML_TYPE_IQ2_XXS>();
     mmq_quant_d4_k<false><<<1, 128>>>(nullptr, nullptr, 0, 0, 0); mmq_quant_d4_k<true><<<1, 128>>>(nullptr, nullptr, 0, 0, 0);  // k = 0: returns at once, loads the quantizer
     cudaDeviceSynchronize(); cudaGetLastError(); cudaMemGetInfo(&f1, &tot);
@@ -126,12 +130,78 @@ bool mmq_supports(int fmt, int k) {
     // the MMQ kernels are built on the sm_80 int8 tensor-core shapes: below sm_80 they have no device code and leave y
     // unwritten (V100 + UD-IQ4_XS: garbage from layer 0), so the callers take their Volta / SIMT paths there
     if (!tqllm::has_mma_m16n8()) return false;
-    const int qk = fmt == 14 ? 32 : 256;
-    return (fmt == 1 || fmt == 4 || fmt == 5 || fmt == 6 || fmt == 8 || fmt == 10 || fmt == 11 || fmt == 13 || fmt == 14) && k % qk == 0 && k % QK8_1_MMQ == 0;
+    const int qk = (fmt == 14 || fmt == 18) ? 32 : 256;
+    return (fmt == 1 || fmt == 4 || fmt == 5 || fmt == 6 || fmt == 7 || fmt == 8 || fmt == 10 || fmt == 11 || fmt == 13 || fmt == 14 || fmt == 18) && k % qk == 0 && k % QK8_1_MMQ == 0;
 }
+__global__ void mmq_scatter_resident_k(const int * __restrict__ routed, int total_assigns,
+                                         const int * __restrict__ slot_of, int experts, int cap,
+                                         int * __restrict__ counts, int * __restrict__ groups) {
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= total_assigns) return;
+    const int e = routed[a];
+    if (e < 0 || e >= experts) return;
+    const int sl = slot_of[e];
+    if (sl < 0 || sl >= experts) return;
+    const int pos = atomicAdd(&counts[sl], 1);
+    if (pos < cap) groups[int64_t(sl) * cap + pos] = a;
+}
+
+__global__ void mmq_build_tiles_k(const int * __restrict__ counts, int slots, int jb,
+                                    int2 * __restrict__ tiles, int tiles_bound) {
+    __shared__ int warp_sums[8];
+    __shared__ int chunk_base;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    if (tid == 0) chunk_base = 0;
+    __syncthreads();
+    for (int z0 = 0; z0 < slots; z0 += 256) {
+        const int z = z0 + tid;
+        const int nt = z < slots ? (counts[z] + jb - 1) / jb : 0;
+        int inc = nt;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int v = __shfl_up_sync(0xFFFFFFFF, inc, off);
+            if (lane >= off) inc += v;
+        }
+        if (lane == 31) warp_sums[warp] = inc;
+        __syncthreads();
+        if (warp == 0) {
+            int ws = lane < 8 ? warp_sums[lane] : 0;
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const int v = __shfl_up_sync(0xFF, ws, off);
+                if (lane >= off) ws += v;
+            }
+            if (lane < 8) warp_sums[lane] = ws;
+        }
+        __syncthreads();
+        const int prefix = chunk_base + (warp > 0 ? warp_sums[warp - 1] : 0) + inc;
+        const int start = prefix - nt;
+        for (int j = 0; j < nt; ++j) tiles[start + j] = make_int2(z, j);
+        if (tid == 255) chunk_base += warp_sums[7];
+        __syncthreads();
+    }
+    const int total = chunk_base;
+    for (int i = total + tid; i < tiles_bound; i += 256) tiles[i] = make_int2(-1, 0);
+}
+
+void mmq_build_resident_pass(const int * routed, int total_assigns, const int * slot_of, int experts,
+                             int cap, int * counts, int * groups, cudaStream_t s) {
+    if (experts <= 0) return;
+    cudaMemsetAsync(counts, 0, size_t(experts) * sizeof(int), s);
+    if (total_assigns <= 0) return;
+    mmq_scatter_resident_k<<<(total_assigns + 255) / 256, 256, 0, s>>>(routed, total_assigns, slot_of, experts, cap, counts, groups);
+}
+
+void mmq_build_tiles_device(const int * counts, int slots, int jb, int2 * tiles, int tiles_bound, cudaStream_t s) {
+    if (tiles_bound <= 0 || slots <= 0 || jb <= 0) return;
+    mmq_build_tiles_k<<<1, 256, 0, s>>>(counts, slots, jb, tiles, tiles_bound);
+}
+
 bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tiled, int rows, int k, const int * counts,
                      const int * counts_host, const int * groups, int cap, int slots, int div, const void * yq, int ny,
-                     __nv_bfloat16 * y, int2 * tiles, int tiles_cap, cudaStream_t s, const __nv_bfloat16 * gate, __half * act) {
+                     __nv_bfloat16 * y, int2 * tiles, int tiles_cap, cudaStream_t s, const __nv_bfloat16 * gate, __half * act,
+                     int total_assigns) {
     if (!tqllm::has_mma_m16n8()) return false;  // no device code below sm_80 (see mmq_supports)
     ggml_type type; int qk;
     switch (fmt) {
@@ -139,11 +209,13 @@ bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tile
         case 4: type = GGML_TYPE_IQ3_S; qk = ggml_cuda_type_traits<GGML_TYPE_IQ3_S>::qk; break;
         case 5: type = GGML_TYPE_IQ3_XXS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ3_XXS>::qk; break;
         case 6: type = GGML_TYPE_Q5_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q5_K>::qk; break;
+        case 7: type = GGML_TYPE_Q6_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q6_K>::qk; break;
         case 8: type = GGML_TYPE_IQ2_XXS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ2_XXS>::qk; break;
         case 10: type = GGML_TYPE_IQ2_S; qk = ggml_cuda_type_traits<GGML_TYPE_IQ2_S>::qk; break;
         case 11: type = GGML_TYPE_IQ1_S; qk = ggml_cuda_type_traits<GGML_TYPE_IQ1_S>::qk; break;
         case 13: type = GGML_TYPE_IQ4_XS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ4_XS>::qk; break;
         case 14: type = GGML_TYPE_IQ4_NL; qk = ggml_cuda_type_traits<GGML_TYPE_IQ4_NL>::qk; break;
+        case 18: type = GGML_TYPE_Q8_0; qk = ggml_cuda_type_traits<GGML_TYPE_Q8_0>::qk; break;
         default: return false;
     }
     if (k % qk || k % QK8_1_MMQ || cap <= 0 || slots <= 0) return false;
@@ -155,7 +227,7 @@ bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tile
                         slots, slots, int64_t(rows) * (k / qk), 0, 0,
                         1, 1, 0, 0, 0,
                         cap, cap};
-    const mmqx::RunArgs r = {a, counts_host, slots, tiles, tiles_cap, du, dg};
+    const mmqx::RunArgs r = {a, counts_host, slots, tiles, tiles_cap, du, dg, total_assigns};
     switch (type) {
         case GGML_TYPE_IQ3_S: mmqx::run_type<GGML_TYPE_IQ3_S>(r, s); break;
         case GGML_TYPE_IQ3_XXS: mmqx::run_type<GGML_TYPE_IQ3_XXS>(r, s); break;
@@ -166,6 +238,7 @@ bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tile
         case GGML_TYPE_IQ4_NL: mmqx::run_type<GGML_TYPE_IQ4_NL>(r, s); break;
         case GGML_TYPE_Q4_K: mmqx::run_type<GGML_TYPE_Q4_K>(r, s); break;
         case GGML_TYPE_Q5_K: mmqx::run_type<GGML_TYPE_Q5_K>(r, s); break;
+        case GGML_TYPE_Q6_K: mmqx::run_type<GGML_TYPE_Q6_K>(r, s); break;
         case GGML_TYPE_Q8_0: mmqx::run_type<GGML_TYPE_Q8_0>(r, s); break;
         default: return false;
     }

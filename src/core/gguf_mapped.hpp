@@ -63,6 +63,7 @@ public:
     void advise_random(const std::string & name) const;
     // Read one tensor once so its pages are cached; returns the bytes read.
     size_t warm_tensor(const std::string & name, int threads) const;
+    bool is_warmed(const std::string & name) const { return warmed_.count(name) > 0; }
     // Reclaim clean file-backed pages after upload; existing views remain readable.
     bool discard_pages(GgufBytes bytes) const noexcept;
     bool discard_pages() const noexcept;

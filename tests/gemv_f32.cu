@@ -11,7 +11,7 @@ static void check(cudaError_t x) { if (x != cudaSuccess) throw std::runtime_erro
 int main() {
     bool ok = true;
     std::mt19937 rng(11); std::normal_distribution<float> nd(0.f, 1.f);
-    const int shapes[][2] = {{48, 2560}, {4, 10240}, {512, 2560}, {7, 1000}};
+    const int shapes[][2] = {{48, 2560}, {4, 10240}, {512, 2560}, {256, 2048}, {7, 1000}};
     for (const auto & sh : shapes) {
         const int rows = sh[0], cols = sh[1], tokens = 8;
         std::vector<float> w(size_t(rows) * cols), x(size_t(cols) * tokens);
@@ -21,6 +21,12 @@ int main() {
         check(cudaMalloc(&dw, w.size() * 4)); check(cudaMalloc(&dx, x.size() * 4));
         check(cudaMalloc(&dy, size_t(rows) * tokens * 4)); check(cudaMalloc(&dg, size_t(rows) * tokens * 4));
         check(cudaMemcpy(dw, w.data(), w.size() * 4, cudaMemcpyHostToDevice)); check(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+        std::vector<float> ref_n1(size_t(rows) * tokens);
+        for (int t = 0; t < tokens; ++t) {
+            tqllm_cuda::fn_gemv_f32_tokens(dw, dx + size_t(t) * cols, dy, rows, cols, 1, nullptr);
+            check(cudaDeviceSynchronize());
+            check(cudaMemcpy(&ref_n1[size_t(t) * rows], dy, size_t(rows) * 4, cudaMemcpyDeviceToHost));
+        }
         for (int n = 1; n <= tokens; n += 3) {
             tqllm_cuda::fn_gemv_f32_tokens(dw, dx, dy, rows, cols, n, nullptr);
             cudaGraph_t graph; cudaGraphExec_t exec;
@@ -30,6 +36,9 @@ int main() {
             check(cudaGraphInstantiate(&exec, graph, 0)); check(cudaGraphLaunch(exec, cudaStreamPerThread)); check(cudaStreamSynchronize(cudaStreamPerThread));
             std::vector<float> y(size_t(rows) * n), g(y.size());
             check(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost)); check(cudaMemcpy(g.data(), dg, g.size() * 4, cudaMemcpyDeviceToHost));
+            const bool eq_n1 = std::memcmp(y.data(), ref_n1.data(), y.size() * 4) == 0;
+            if (!eq_n1) std::printf("%d x %d, tokens %d: width invariance vs n=1 DIFFERS\n", rows, cols, n);
+            ok = ok && eq_n1;
             double worst = 0;
             for (int t = 0; t < n; ++t)
                 for (int r = 0; r < rows; ++r) {

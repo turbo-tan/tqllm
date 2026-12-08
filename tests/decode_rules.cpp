@@ -7,6 +7,7 @@
 #include <memory>
 #include <new>
 #include <cstdlib>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -223,7 +224,10 @@ int main() {
         check(copy_window(20, 4, 1.f, false) == 15 && copy_window(10, 4, 0.95f, false) == 7 && copy_window(6, 4, 1.f, false) == 4,
               "copy window: a long copy verifies 16 or 8 rows, nothing between");
         check(copy_window(30, 15, 1.f, false) == 15, "copy window: never below the MTP's own window");
-        check(copy_window(20, 4, 1.f, true) == 4, "copy window: --exact on keeps the MTP's window");
+        check(copy_window(20, 4, 1.f, true) == 7 && copy_window(10, 4, 0.95f, true) == 7 && copy_window(6, 4, 1.f, true) == 4,
+              "copy window: --exact on allows 8-row copy window (7 drafts) and caps at 7");
+        check(copy_window(20, 4, 0.5f, true) == 4 && copy_window(30, 15, 1.f, true) == 15,
+              "copy window: --exact on respects low copy rate and never drops below drafts");
         float r = 1.f; r = copy_rate_after(r, 14, 2);
         check(r < kCopyWideRate && copy_window(20, 4, r, false) == 4, "copy rate: one missed wide window stops the wide ones");
         r = copy_rate_after(r, 4, 4); r = copy_rate_after(r, 4, 4); r = copy_rate_after(r, 4, 4);
@@ -318,6 +322,14 @@ int main() {
     check(build_pack_in_memory(false, false, false, 51 * GB * 1.02, 68.7 * GB, 67.8 * GB, 10.2 * GB), "64 GB scope: the pack fits beside a full prompt");
     check(!build_pack_in_memory(false, false, false, 51 * GB * 1.02, 31 * GB, 29 * GB, 10.2 * GB), "31 GB: no pack (host tier)");
     check(!build_pack_in_memory(false, false, false, 51 * GB * 1.02, 64 * GB, 58 * GB, 10.2 * GB), "a box with 58 GB available: no pack");
+    // 31 GiB discrete desktop with ~5 GiB background daemons (27.9 GB available): <= 0.6 * RAM alone must not bypass beside_bytes
+    check(!build_pack_in_memory(false, false, false, 16.6 * GB * 1.02, 33.3 * GB, 27.9 * GB, 12.5 * GB),
+          "31 GiB host at 262K: pack + beside exceeds available RAM despite <= 0.6 * physical RAM");
+    check(build_pack_in_memory(false, false, false, 16.6 * GB * 1.02, 33.3 * GB, 27.9 * GB, 8.6 * GB),
+          "31 GiB host at 131K: pack + beside fits within available RAM");
+    check(qsa_host_raw_fits(64ULL << 20, 4ULL << 30) && !qsa_host_raw_fits(1280ULL << 20, 3ULL << 30) &&
+          qsa_host_raw_fits(64ULL << 20, 0),
+          "qsa_host_raw_fits requires min 2 GiB headroom when MemAvailable is known");
     check(warm_prefill_chunk({1}) && warm_prefill_chunk({1, 1, 1}), "warm-up chunk where every rank reads packed experts");
     {   // split RAM cap: .77 (31 GB, ~28 GB available), 20 GB reserve; at 128K the head (last rank) holds 5.0 GB of residual rows
         // and 2.0 GB of embeddings; the K/V tail adds 0.05 byte per pack byte
@@ -472,17 +484,66 @@ int main() {
           dense_pool_for(size_t(600) << 20, 0, 4096) == 0, "the dense FP16 pool only from --dense-min tokens (a short prompt keeps decode's memory)");
     check(layer_graphs(true, 12) && layer_graphs(true, 11), "unified memory (GB10) keeps the decode graphs");
     check(preload_all_experts(512, 512) && preload_all_experts(600, 512) && !preload_all_experts(168, 512) && !preload_all_experts(512, 0),
-          "banks that hold every expert are filled at start-up; smaller banks keep the first-use fill");
-    check(refill_load_count(153, 153, 512) == 1 && refill_load_count(0, 153, 512) == 0,
-          "a discrete card's lent bank is rebuilt at its slot count with one held expert; decode's misses fill the rest");
+          "preload_all_experts identifies full banks");
+    check(startup_preload_count(183, 256, true) == 183 && startup_preload_count(183, 256, false) == 0 &&
+          startup_preload_count(300, 256, true) == 256 && startup_preload_count(512, 512, false) == 512 &&
+          startup_preload_count(0, 256, true) == 0,
+          "16 GB V100 / 5060 Ti (183/256 slots) preloads 183 experts at start-up when RAM-packed; host-tier/unified partial keeps 0");
     check(fast_accumulate(false, 256) && fast_accumulate(false, 8192) && !fast_accumulate(false, 255) && !fast_accumulate(true, 8192),
           "--exact off: prefill blocks (256+ rows) accumulate the dense FP16 GEMMs in fp16; decode blocks and --exact on keep fp32");
-    check(refill_load_count(512, 512, 512) == 512, "a bank that holds every expert (GB10) reloads them all (device maps)");
-    { const auto a = refill_load(153, 153, 512, true), b = refill_load(153, 153, 512, false), g = refill_load(512, 512, 512, false),
-                 v = refill_load(153, 153, 512, false, true);
-      check(a.now == 1 && a.later == 152 && b.now == 1 && b.later == 0 && g.now == 512 && g.later == 0 &&
-            v.now == 153 && v.later == 0,
-            "--split layer: a lent bank loads one held expert at the refill and queues the rest for its empty slots; one GPU leaves them to misses; GB10/Volta single-GPU reload all held"); }
+    {   // Unified RefillPolicy dispatcher across unified memory, --split, full-resident single card, and partial-resident single card
+        const auto p_uni = select_refill_policy(false, true, true, true);
+        const auto p_spl = select_refill_policy(true, false, false, true);
+        const auto p_full = select_refill_policy(false, false, true, true);
+        const auto p_v100 = select_refill_policy(false, false, false, false, 183, true);
+        const auto p_sm86 = select_refill_policy(false, false, false, true, 183, true);
+        const auto p_3090 = select_refill_policy(false, false, false, true, 220, false);
+        check(!p_uni.slot_waits && !p_spl.slot_waits && p_full.slot_waits && p_v100.slot_waits && p_sm86.slot_waits && p_3090.slot_waits,
+              "slot-level drip waits enabled on all single-card discrete GPUs (sm_70 and sm_80+)");
+        check(p_sm86.eager_max == 24 && p_3090.eager_max == 55 && p_v100.eager_max == SIZE_MAX,
+              "16 GB sm_86 caps eager_max at 24, 24 GB partial banks use quarter preload, and Volta loads full held set eagerly");
+        check(!allow_idle_prefill(size_t(61) << 20) && allow_idle_prefill(size_t(512) << 20),
+              "allow_idle_prefill skips idle answer prefill when free VRAM is below 256 MB headroom (e.g. 61 MB post-261K)");
+        check(bank_tier_keep_bytes(false, true) == (size_t(256) << 20) && bank_tier_keep_bytes(false, false) == (size_t(256) << 20) &&
+              bank_tier_keep_bytes(true, true) == (size_t(256) << 20) && bank_tier_keep_bytes(true, false) == (size_t(512) << 20),
+              "bank_tier_keep_bytes keeps 256 MB on standard cards (avoiding 81 MB Turn-3 OOM) and 512 MB on partial small cards");
+        check(in_place_rebuild_headroom(size_t(900) << 20) == (size_t(64) << 20) &&
+              in_place_rebuild_headroom(size_t(32) << 20) == (size_t(32) << 20),
+              "in_place_rebuild_headroom caps transient D2D copy headroom at 64 MB");
+        {   const size_t per = size_t(1664) << 10;  // ~1.625 MB/slot on Qwen4-35B-A3B
+            const size_t margin = size_t(256) << 20;
+            // Turn-3: 3 banks lent with ~670 total slots -> layers 0 & 1 stay 256/256 full_bank, layer 2 takes remainder
+            size_t avail = margin + 670 * per;
+            int caps3[3] = {};
+            for (int i = 0; i < 3; ++i) {
+                const size_t rem = size_t(2 - i);
+                caps3[i] = choose_tier_cap_slots(avail, margin, per, (1 + rem) * per, rem * 128 * per, 40, 256);
+                avail -= size_t(caps3[i]) * per;
+            }
+            check(caps3[0] == 256 && caps3[1] == 256 && caps3[2] == 158,
+                  "greedy water-fill keeps 2/3 Turn-3 banks at 256/256 full_bank instead of shaving all 3 evenly");
+            // 34 borrowed layers with 31.5 * 256 slots: keeps early layers full_bank until remaining budget hits half/floor
+            const int l0 = choose_tier_cap_slots(margin + size_t(31.5 * 256) * per, margin, per, 34 * per, 33 * 128 * per, 40, 256);
+            const int tail5 = choose_tier_cap_slots(margin + 640 * per, margin, per, 5 * per, 4 * 128 * per, 40, 256);
+            check(l0 == 256 && tail5 == 128,
+                  "greedy water-fill preserves full banks on 34-layer long refills and shares evenly only in the final tail");
+        }
+        check(choose_tier_cap_slots(size_t(10) << 30, size_t(256) << 20, size_t(2) << 20, size_t(20) << 20, size_t(1000) << 20, 64, 256) == 256 &&
+              choose_tier_cap_slots(size_t(1000) << 20, size_t(256) << 20, size_t(2) << 20, size_t(20) << 20, size_t(1000) << 20, 64, 256) == 64,
+              "choose_tier_cap_slots fills layers to target while remaining pending layers fit half/floor, else shares evenly");
+        const auto u = plan_refill(512, 10, p_uni);
+        const auto f = plan_refill(512, 10, p_spl);
+        const auto r = plan_refill(256, 10, p_full);
+        const auto v = plan_refill(183, 12, p_v100);
+        const auto s = plan_refill(177, 20, p_sm86);
+        check(u.now == 512 && u.later == 0 && r.now == 256 && r.later == 0,
+              "GB10 unified memory and full-resident 3090 banks reload all held experts for device maps / CUDA graphs");
+        check(f.now == 1 && f.later == 511,
+              "--split layer on a discrete card: a bank with a slot for every expert loads 1 now and queues 511 for inter-rank drip");
+        check(v.now == 183 && v.later == 0 && s.now == 20 && s.later == 157 &&
+              p_v100.max_prev_misses == UINT64_MAX && p_sm86.max_prev_misses == 2 && !p_v100.drain_on_done && p_sm86.drain_on_done,
+              "16 GB V100 reloads full held experts eagerly without cold drip; 5060 Ti keeps 20/157 miss-gated drip");
+    }
     check(reused_read_rows(false, 8192, 35924, 9216) == 8192 && reused_read_rows(false, 0, 35924, 9216) == 9216,
           "a restore reads at the snapshot's step, not this prompt's chunk (the first chunk's host prep must use the same rows)");
     check(split_prefill_chunk(31741, 16384) == 8192 && split_prefill_chunk(35924, 16384) == 9216 && split_prefill_chunk(67601, 16384) == 12288 &&
@@ -490,8 +551,6 @@ int main() {
           split_prefill_chunk(31741, 2048) == 2048, "--split layer prompt chunk: ~sqrt(T / 2000) pipelined chunks, 4K .. the engine chunk");
     check(keep_drafting(kDraftTau, 0.8f) && !keep_drafting(kDraftTau, 0.7f) && keep_drafting(0.f, 0.1f),
           "MTP chain: another draft while the last one's probability reaches 0.75 (0.9 stopped the 32K answer at one draft in 46 % of steps)");
-    { const auto f = refill_load(512, 512, 512, true);
-      check(f.now == 1 && f.later == 511, "--split layer on a discrete card: a bank with a slot for every expert drips too (reloaded whole it held the first token 0.84 s)"); }
     check(layer_graphs(false, 8) && layer_graphs(false, 9), "RTX 3090 / 4090 (sm_86 / sm_89) keep the decode graphs");
     check(!layer_graphs(false, 12), "RTX 5090 (sm_120, PCIe) launches the kernels directly");
     // the pinned residual buffer of a multi-chunk prefill: pinned at start-up when the host easily holds it (pinning it per
@@ -1004,17 +1063,19 @@ int main() {
                         check(f_full.gate == GateUpKernel::Dedup2 && f_full.swiglu == SwigluKernel::Plain && f_full.down == DownKernel::Dedup,
                               "Fnt Volta dedup rows>1 keeps plain SwiGLU and Dedup");
                     } else if (mma) {
-                        check(f_full.gate == (want_d ? GateUpKernel::Dedup2 : GateUpKernel::Matvec2Rot) &&
+                        check(f_full.gate == (want_d ? GateUpKernel::Dedup2Rot : GateUpKernel::Matvec2Rot) &&
                               f_full.swiglu == SwigluKernel::Rot128 &&
                               f_full.down == (want_d ? DownKernel::DedupRot : DownKernel::MatvecRot),
-                              "Fnt sm_80+ uses Rot128 + DedupRot/MatvecRot");
+                              "Fnt sm_80+ uses Rot128 + Dedup2Rot/DedupRot/MatvecRot");
                     }
                     const auto f_split = select_expert_path({ExpertDispatchMode::CacheSplit, fnt, fnt, fnt, true, rows, 2048, 768, dedup, false});
                     if (!mma && rows == 1) {
                         check(f_split.gate == GateUpKernel::Matvec2Swiglu && f_split.swiglu == SwigluKernel::Fused,
                               "Fnt Volta CacheSplit rows=1 uses Matvec2Swiglu");
                     } else if (mma) {
-                        check(f_split.swiglu == SwigluKernel::Rot128, "Fnt sm_80+ CacheSplit uses Rot128");
+                        check(f_split.gate == (want_d ? GateUpKernel::Dedup2Rot : GateUpKernel::Matvec2Rot) &&
+                              f_split.swiglu == SwigluKernel::Rot128,
+                              "Fnt sm_80+ CacheSplit uses Dedup2Rot/Matvec2Rot + Rot128");
                     }
                 }
             }
@@ -1060,8 +1121,8 @@ int main() {
         const ArchDefaults rtx3090 = arch_defaults(86, false, false);
         check(rtx3090.mma_m16n8 && rtx3090.tile_experts && rtx3090.layer_graphs && rtx3090.drafts == 5 &&
               rtx3090.kv_host_keep == kKvHostKeepDefault && !rtx3090.cpu_pool_auto &&
-              rtx3090.gdn_vpw == 4 && rtx3090.gdn_vpw_multi == 8 && rtx3090.gdn_vpw_tree == 4,
-              "sm_86 RTX 3090: tiled banks, layer graphs on, vpw 4/8");
+              rtx3090.gdn_vpw == 2 && rtx3090.gdn_vpw_multi == 8 && rtx3090.gdn_vpw_tree == 4,
+              "sm_86 RTX 3090: tiled banks, layer graphs on, vpw 2/8");
 
         const ArchDefaults ada4090 = arch_defaults(89, false, false);
         check(ada4090.mma_m16n8 && ada4090.tile_experts && ada4090.layer_graphs && ada4090.drafts == 5 &&
@@ -1156,30 +1217,132 @@ int main() {
               "a full or missing MTP bank is left (a missing one is built by its first use)");
         check(!rebuild_mtp_bank(true, false, 128, 256, 900, 800), "a cache planned for fewer experts keeps its bank");
         check(!rebuild_mtp_bank(true, false, 256, 256, 700, 800), "no room after the refill: the partial bank stays");
-        check(decode_pos_bucket(45, 262144, false) == 512 && decode_pos_bucket(513, 262144, false) == 1024 &&
-              decode_pos_bucket(5000, 262144, true) == 8192, "position buckets: powers of two from 512");
+        check(decode_pos_bucket(45, 262144, false) == 1024 && decode_pos_bucket(513, 262144, false) == 1024 &&
+              decode_pos_bucket(1500, 262144, false) == 4096 &&
+              decode_pos_bucket(5000, 262144, true) == 32768 &&
+              decode_pos_bucket(70000, 262144, true) == 262144,
+              "position buckets: 4 coarse buckets across 0..262144");
         check(decode_pos_bucket(5000, 8192, true) == 8192 && decode_pos_bucket(300, 256, false) == 256,
-              "position buckets: capped by the capacity, sparse on a small capacity at least 16384 or the capacity");
+              "position buckets: capped by the capacity");
+        {
+            std::set<int> dense_b, all_b;
+            int prev_dense = 0, prev_sparse = 0;
+            for (int r : {1, 45, 512, 513, 1024, 1025, 2048, 2049, 4096, 4097, 8192, 16384, 32768, 32769, 65536, 131072, 262144}) {
+                const bool sp = r > 2048;
+                const int b = decode_pos_bucket(r, 262144, sp);
+                check(b >= r && b <= 262144, "position bucket monotonic bound at rows_end=" + std::to_string(r));
+                if (!sp) { check(b >= prev_dense, "dense bucket monotonic"); prev_dense = b; dense_b.insert(b); }
+                else { check(b >= prev_sparse, "sparse bucket monotonic"); prev_sparse = b; }
+                all_b.insert(b);
+            }
+            check(all_b.size() <= 4, "at most 4 distinct position buckets across 1..262144 (got " + std::to_string(all_b.size()) + ")");
+        }
+        check(decode_graph_cache_cap(size_t(24) << 30, size_t(4) << 30) == 16,
+              "24 GB card caps static graph exec cache to 16");
+        check(decode_graph_cache_cap(size_t(24) << 30, size_t(1) << 30) == 12,
+              "tight free VRAM (< 1.5 GiB) drops static graph exec cache cap to 12 (enough for 2 parities x 6 widths)");
+        check(decode_graph_cache_cap(size_t(96) << 30, size_t(32) << 30) == 0,
+              "high-VRAM card keeps graph cache unbounded");
+        check(default_kv_host_keep(false, nullptr, 1088) == 65536 && default_kv_host_keep(false, nullptr, 0) == 32768 &&
+              default_kv_host_keep(true, nullptr, 1088) == 16384,
+              "qsa-q8 on >=16 GiB keeps 65536 (128K wholly on device before host-KV spill)");
+    }
+    {   // S3-decode: prompt-tail predicted-expert selective refill + miss-gated single-card drip
+        const std::vector<int> total{100, 10, 50, 2, 0, 80};
+        const std::vector<int> tail{0, 5, 0, 12, 0, 1};
+        const auto ranked = bank_experts_tail(tail, total, 0, 4, false);
+        check(ranked == std::vector<int>({3, 1, 5, 0}),
+              "bank_experts_tail prioritizes prompt-tail active experts (3,1,5) over stale total-count peaks (0)");
+
+        const std::vector<int> prev_held{0, 2, 4, 3};
+        const auto merged = merge_tail_refill_experts(ranked, prev_held, 5);
+        check(merged == std::vector<int>({3, 1, 5, 0, 2}),
+              "merge_tail_refill_experts puts tail experts first, deduplicates, and preserves warm fallback up to cap");
+
+        const auto p_sc = select_refill_policy(false, false, false, true);
+        const auto hi_tail = plan_refill(96, 30, p_sc);
+        check(hi_tail.now == 24 && hi_tail.later == 72,
+              "partial-resident sm_80+ GPU caps synchronous tail preload at 24 and queues all remaining 72 for per-slot drip");
+        const auto mid_tail = plan_refill(96, 20, p_sc);
+        check(mid_tail.now == 20 && mid_tail.later == 76,
+              "partial-resident sm_80+ GPU loads exact tail_count when in [16, 24] and queues all remaining held experts");
+        const auto low_tail = plan_refill(96, 8, p_sc);
+        check(low_tail.now == 16 && low_tail.later == 80,
+              "partial-resident sm_80+ GPU floors synchronous tail preload at 16 when held >= 16");
+        const auto p_v70 = select_refill_policy(false, false, false, false, 183, true);
+        check(plan_refill(183, 30, p_v70).now == 183 && plan_refill(183, 6, p_v70).now == 183,
+              "partial-resident sm_70 Volta GPU reloads full held set eagerly so short probes do not decode on half-empty banks");
+        const auto tiny_held = plan_refill(5, 10, p_sc);
+        check(tiny_held.now == 5 && tiny_held.later == 0,
+              "plan_refill clamps to held when held < eager_min");
+        const auto split_mode = plan_refill(96, 20, select_refill_policy(true, false, false, true));
+        check(split_mode.now == 1 && split_mode.later == 95,
+              "split layer keeps 1 + full drip behavior");
+        const auto full_res = plan_refill(96, 20, select_refill_policy(false, false, true, true));
+        check(full_res.now == 96 && full_res.later == 0,
+              "full-resident single GPU reloads full held set immediately");
     }
     {   // Volta sm_70 small-card defaults: next-layer guess prefetch off, tau 0.80 for <=256 experts
         check(!next_layer_prefetch(70, true) && next_layer_prefetch(70, false) && next_layer_prefetch(86, true) && next_layer_prefetch(120, true),
               "next_layer_prefetch disabled only on Volta sm_70 small cards");
         check(!arch_defaults(70, true, false).next_layer_prefetch && arch_defaults(86, true, false).next_layer_prefetch,
               "arch_defaults propagates next_layer_prefetch");
-        check(mtp_draft_tau(70, 256) == 0.80f && mtp_draft_tau(86, 256) == 0.88f && mtp_draft_tau(70, 512) == kDraftTau,
-              "mtp_draft_tau uses 0.80 for 35B MoE on Volta sm_70 and preserves 0.88/kDraftTau elsewhere");
+        check(mtp_draft_tau(70, 256) == 0.80f && mtp_draft_tau(86, 256) == 0.88f && mtp_draft_tau(70, 512) == kDraftTau &&
+              mtp_draft_tau(121, 256, true) == kDraftTau && mtp_draft_tau(120, 256, false) == 0.88f,
+              "mtp_draft_tau uses 0.80 for 35B MoE on Volta sm_70, kDraftTau on sm_121 unified, and 0.88 elsewhere");
     }
     {   // Volta-only kernel and slot choices stay off sm_80+
         using tqllm::flashnext::I8hKernel;
         check(i8h_kernel(true, true, 4, 2048) == I8hKernel::Mma && i8h_kernel(false, true, 4, 2048) == I8hKernel::Fast &&
               i8h_kernel(false, true, 2, 512) == I8hKernel::Fast, "sm_80+: I8H never takes the Volta kernel");
-        check(i8h_kernel(false, false, 2, 512) == I8hKernel::Volta && i8h_kernel(false, false, 1, 512) == I8hKernel::Fast &&
-              i8h_kernel(false, false, 4, 48) == I8hKernel::Fast, "sm_70: Volta I8H kernel for 2+ tokens and cols % 32");
+        check(i8h_kernel(false, false, 2, 512) == I8hKernel::Volta && i8h_kernel(false, false, 1, 512) == I8hKernel::Volta &&
+              i8h_kernel(false, false, 4, 48) == I8hKernel::Fast, "sm_70: Volta I8H kernel for 1+ tokens and cols % 32");
         check(small_card_mtp_slots(true, 256, 23) == 64 && small_card_mtp_slots(true, 256, 8) == 64,
               "sm_80+ small card keeps 64 MTP slots");
         check(small_card_mtp_slots(false, 256, 23) == 256 && small_card_mtp_slots(false, 256, 8) == 144 &&
               small_card_mtp_slots(false, 256, 30) == 144 && small_card_mtp_slots(false, 512, 23) == 64,
               "sm_70 small card: all experts for quantised trunks, 144 for 8/16-bit, 64 above 256 experts");
+    }
+    {   // CopyIndex must match linear copy_draft across short/long sequences, extensions, history, and resets
+        std::vector<int> hist0(400), hist1(600);
+        for (size_t i = 0; i < hist0.size(); ++i) hist0[i] = int((i * 17 + 3) % 50);
+        for (size_t i = 0; i < hist1.size(); ++i) hist1[i] = int((i * 31 + 7) % 70);
+        std::vector<CopyHistoryEntry> h_idx(2);
+        h_idx[0].toks = hist0;
+        h_idx[1].toks = hist1;
+        std::vector<const std::vector<int> *> h_lin = {&h_idx[1].toks, &h_idx[0].toks};
+
+        std::vector<int> ctx;
+        CopyIndex ctx_idx;
+        for (int step = 0; step < 520; ++step) {
+            ctx.push_back((step % 97) * 3 + (step / 200));
+            if (step >= 300) {
+                const int max_len = (step % 7) + 1;
+                check(copy_draft_indexed(ctx, ctx_idx, h_idx, max_len) == copy_draft(ctx, h_lin, 3, max_len),
+                      "CopyIndex incremental match");
+                std::vector<int> ext = {ctx[size_t(step - 120)], ctx[size_t(step - 119)], 999999};
+                std::vector<int> tmp = ctx;
+                tmp.insert(tmp.end(), ext.begin(), ext.end());
+                check(copy_draft_extended_indexed(ctx, ctx_idx, ext, h_idx, max_len) == copy_draft(tmp, h_lin, 3, max_len),
+                      "CopyIndex extended match");
+            }
+        }
+        ctx.assign(500, 42);
+        ctx[498] = 43; ctx[499] = 44;  // forces 64-step collision chain fallback on repeated 42s when searching miss
+        check(copy_draft_indexed(ctx, ctx_idx, h_idx, 7) == copy_draft(ctx, h_lin, 3, 7),
+              "CopyIndex reset and collision fallback match");
+    }
+    {   // Dense pool sizing and one-pass threshold dispatchers for the unified prefill plan
+        const size_t M = size_t(1) << 20;
+        check(dense_pool_size(600 * M, 0) == 600 * M && dense_pool_size(600 * M, 88 * M) < 160 * M && dense_pool_size(100 * M, 88 * M) == 100 * M,
+              "sized dense pool: the cap until a layer was seen, then the largest layer + margin, never above the cap");
+        check(prefill_one_pass_max(2048, false, 614 * M) == 2560 && prefill_one_pass_max(2048, true, 1200 * M) == 2560 &&
+              prefill_one_pass_max(2048, true, 2000 * M) == 2048,
+              "prefill_one_pass_max extends one-pass scratch to 2560 rows on partial-resident or <1.5 GB free cards");
+        check(select_prefill_reserve_bytes(false, 1000, false) == 256 * M && select_prefill_reserve_bytes(false, 1000, true) == 384 * M &&
+              select_prefill_reserve_bytes(false, 1000, false, false) == 320 * M && select_prefill_reserve_bytes(false, 1000, true, false) == 512 * M &&
+              select_prefill_reserve_bytes(true, 512, false, false) == 512 * M,
+              "select_prefill_reserve_bytes reserves 256/384 MB on sm_80+, 320/512 MB on sm_70 Volta, and respects explicit --prefill-reserve-mb");
     }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

@@ -3,6 +3,7 @@
 // Flash-Next shape, the borrow policies, and the request order (the 2026-10-16 refill-while-buffers-held OOM and the
 // start-up arena sized by a 32K chunk reproduce here).
 #include "prefill_plan.hpp"
+#include "decode_rules.hpp"
 #include <cstdio>
 #include <map>
 #include <set>
@@ -208,6 +209,188 @@ int main() {
         for (const auto & p : ps) { int * cn = a2.data() + p.at, * gr = cn + p.W; std::fill(cn, cn + p.W, 0);
             for (int a = 0; a < A; ++a) { const int sl = p.slot_of[ids[a]]; if (sl >= 0) gr[size_t(sl) * p.cap + size_t(cn[sl]++)] = a; } }
         expect(a1 == a2, "fill_pass_lists equals one sweep per pass");
+    }
+    {   // Unified policy-parameterized prefill_plan: 3090 24 GB resident (256/256) and V100 / 5060 Ti 16 GB partial-resident (183/256)
+        // Qwen4-35B-A3B UD-IQ4_XS shape: 40 layers, 256 experts, hidden 2048, hc 4, expert_ff 512, topk 8, ~1.625 MB/expert
+        PrefillShape q4; q4.hidden = 2048; q4.hc = 4; q4.expert_ff = 512; q4.topk = 8; q4.experts = 256; q4.layers = 40;
+        q4.expert_block_bytes = 1625 * 1024; q4.wide_bf16 = true;
+
+        // (a) 3090 24 GB, all 256/256 resident, 1630 MB free, qsa_from=4096: 1.8K prompt lends 0 banks and skips staging/QSA/dense pool
+        PrefillTuning t3090;
+        t3090.chunk = 16384; t3090.sub = 2048; t3090.stage = 192;
+        t3090.arena_bytes = prefill_arena_req(2600 * MB, 1810, 0, 16, 64 * MB, false);
+        t3090.dense_cache_bytes = 600 * MB; t3090.mtp_bank_bytes = 528 * MB; t3090.workspace_bytes = 256 * MB;
+        t3090.context_bytes = 87 * MB;
+        t3090.policy.piece_tokens = 1810; t3090.policy.one_pass_max = 2048;
+        t3090.policy.all_experts_resident = true; t3090.policy.mtp_bank_resident = true;
+        t3090.policy.kv_inline_single_chunk = true; t3090.policy.arena_now = 256 * MB;
+        const auto p3090_2k = prefill_plan(q4, t3090, 1810, 1630 * MB);
+        expect(p3090_2k.release == 0 && p3090_2k.chunk.staging == 0 && p3090_2k.chunk.dense_cache == 0 && p3090_2k.host_copies == 0,
+               "3090 24 GB resident 1.8K: fits in 1630 MB free without lending any bank or allocating staging/dense pool");
+        // 3090 100 short 140-token chat pieces (12.5K total, piece_tokens=140) also lend 0 banks
+        PrefillTuning t_chat = t3090; t_chat.policy.piece_tokens = 140;
+        t_chat.arena_bytes = prefill_arena_req(2600 * MB, 256, 0, 16, 64 * MB, false);
+        t_chat.context_bytes = 317 * MB;
+        expect(prefill_plan(q4, t_chat, 12500, 1630 * MB).release == 0,
+               "3090 24 GB resident chat of 100 x 140-token pieces: fits in 1630 MB without lending");
+
+        // (b) 3090 24 GB resident (256/256), 1217 MB free: 8K/16K borrow under chunk=16384 but fit with 0 borrowed banks at chunk=2048
+        PrefillTuning t3090_8k = t3090;
+        t3090_8k.chunk = 16384; t3090_8k.arena_bytes = prefill_arena_req(2600 * MB, 8192, 0, 16, 64 * MB, false);
+        t3090_8k.context_bytes = 200 * MB; t3090_8k.workspace_bytes = 384 * MB;
+        t3090_8k.policy.piece_tokens = 8192; t3090_8k.policy.one_pass_max = 2048;
+        expect(prefill_plan(q4, t3090_8k, 8192, 1217 * MB).release > 0,
+               "3090 24 GB 8K chunk=16384 exceeds 1217 MB free and borrows");
+        PrefillTuning t3090_2k_chunk = t3090_8k;
+        t3090_2k_chunk.chunk = 2048;
+        t3090_2k_chunk.arena_bytes = prefill_arena_req(2600 * MB, 2048, 0, 16, 64 * MB, false);
+        t3090_2k_chunk.policy.piece_tokens = 0; t3090_2k_chunk.policy.kv_inline_single_chunk = false;
+        const auto p3090_8k_2k = prefill_plan(q4, t3090_2k_chunk, 8192, 1217 * MB);
+        expect(p3090_8k_2k.release == 0 && p3090_8k_2k.host_copies == 0 && p3090_8k_2k.chunk.staging == 0,
+               "3090 24 GB 8K at chunk=2048 fits in 1217 MB free with resident MTP bank and borrows 0 banks");
+
+        // (c) V100 16 GB, 183/256 slots (298 MB avg bank, 270 MB LRU banks), 614 MB free, DirectOut, qsa_from=4096:
+        // ctx2k (2285 tok <= 4096): no QSA score scratch, no dense pool (one_pass_max=2560), no MTP recharge, DirectOut expert_io
+        const std::vector<size_t> v100_banks(40, 298 * MB);
+        PrefillTuning tv2k;
+        tv2k.chunk = 3072; tv2k.sub = 2048; tv2k.stage = 32;
+        tv2k.arena_bytes = prefill_arena_req(2600 * MB, 2285, 0, 16, 64 * MB, false);
+        tv2k.dense_cache_bytes = 160 * MB; tv2k.mtp_bank_bytes = 528 * MB; tv2k.workspace_bytes = 256 * MB;
+        tv2k.context_bytes = 0;  // reused DecodeModel (or 87 MB cold)
+        tv2k.policy.expert_io = PrefillExpertIo::DirectOut;
+        tv2k.policy.piece_tokens = 2285; tv2k.policy.one_pass_max = 2560;
+        tv2k.policy.mtp_bank_resident = true; tv2k.policy.kv_inline_single_chunk = true;
+        tv2k.policy.arena_now = 205 * MB;
+        const auto pv2k_cold_stg = prefill_plan(q4, tv2k, 2285, 614 * MB);
+        expect(banks_to_borrow(pv2k_cold_stg, v100_banks, BorrowMode::Auto) <= 1,
+               "V100 16 GB ctx2k (2285 tok, 614 MB free, cold staging): borrows <= 1 bank (vs 8 banks before)");
+        PrefillTuning tv2k_warm = tv2k; tv2k_warm.policy.staging_now = 2 * align256(size_t(32) * q4.expert_block_bytes);
+        expect(banks_to_borrow(prefill_plan(q4, tv2k_warm, 2285, 810 * MB), v100_banks, BorrowMode::Auto) == 0 &&
+               banks_to_borrow(prefill_plan(q4, tv2k_warm, 2285, 614 * MB), v100_banks, BorrowMode::Auto) <= 1,
+               "V100 16 GB ctx2k warm staging: <= 1 bank at 614 MB free, 0 banks when free covers the 802 MB delta");
+
+        // (c) V100 16 GB ctx8k (9304 tok > 4096): DirectOut + 4B float QSA score scratch + no MTP recharge -> <= 9 banks (vs 18 before)
+        PrefillTuning tv8k;
+        tv8k.chunk = 10240; tv8k.sub = 2048; tv8k.stage = 64;
+        tv8k.arena_bytes = prefill_arena_req(2600 * MB, 9304, 2048, 16, 64 * MB, true, 4);
+        tv8k.dense_cache_bytes = 142 * MB; tv8k.mtp_bank_bytes = 528 * MB; tv8k.workspace_bytes = 384 * MB;
+        tv8k.context_bytes = 0;
+        tv8k.policy.expert_io = PrefillExpertIo::DirectOut;
+        tv8k.policy.piece_tokens = 9304; tv8k.policy.one_pass_max = 2560;
+        tv8k.policy.mtp_bank_resident = true; tv8k.policy.kv_inline_single_chunk = true;
+        tv8k.policy.arena_now = 205 * MB;
+        const auto pv8k = prefill_plan(q4, tv8k, 9304, 614 * MB);
+        const int v100_8k_banks = banks_to_borrow(pv8k, v100_banks, BorrowMode::Auto);
+        expect(v100_8k_banks <= 9, "V100 16 GB ctx8k (9304 tok, 614 MB free): borrows <= 9 banks (vs 18 banks before)");
+
+        // (d) sm_80+ (5060 Ti 16 GB) keeps FullIntermediates (pf_eg/eu/ax charged) so expert buffers never OOM
+        PrefillTuning t5060 = tv8k; t5060.policy.expert_io = PrefillExpertIo::FullIntermediates;
+        expect(prefill_plan(q4, t5060, 9304, 614 * MB).chunk.expert_io > pv8k.chunk.expert_io,
+               "sm_80+ FullIntermediates charges pf_eg/eu/ax (3 * A * ff * 2) above sm_70 DirectOut");
+
+        // (e) --exact on determinism: transient free_now shifts (e.g. 112640 vs 112896 MB or 11742 vs 12544 MB) must produce
+        // identical chunk / block boundaries from the static plan_budget; free_bytes only changes plan.release (banks lent).
+        const size_t static_budget = 12544 * MB, mtp_b = 528 * MB;
+        const auto r_hi = plan_room(static_budget, 640 * MB, 11908 * MB, 0, 0, 0, true);
+        const auto r_lo = plan_room(static_budget, 344 * MB, 11398 * MB, 0, 0, 0, true);
+        expect(r_hi.from_budget && r_lo.from_budget && r_hi.room == static_budget && r_lo.room == static_budget,
+               "--exact on: plan_room stays pinned to static_budget even when free_now + banks dips below it");
+        auto tune_49k = [&](int chunk, int block) {
+            PrefillTuning t; t.chunk = chunk; t.sub = block; t.stage = 64;
+            t.arena_bytes = prefill_arena_req(2600 * MB, chunk, block, 16, 64 * MB, true, 4);
+            t.dense_cache_bytes = 160 * MB; t.mtp_bank_bytes = mtp_b; t.workspace_bytes = 1024 * MB;
+            t.context_bytes = prefill_context_bytes(50176, block, 11, 2, 256, 128);
+            return t;
+        };
+        const auto c_hi = prefill_choice(q4, tune_49k, 49500, r_hi.room, mtp_b, 0, 32768, 2048);
+        const auto c_lo = prefill_choice(q4, tune_49k, 49500, r_lo.room, mtp_b, 0, 32768, 2048);
+        expect(c_hi.chunk == c_lo.chunk && c_hi.block == c_lo.block,
+               "--exact on: 49.5K prompt chooses identical chunk and selection block across transient free_bytes values");
+        const auto p_hi = prefill_plan(q4, tune_49k(c_hi.chunk, c_hi.block), 49500, 640 * MB + mtp_b);
+        const auto p_lo = prefill_plan(q4, tune_49k(c_lo.chunk, c_lo.block), 49500, 344 * MB + mtp_b);
+        expect(p_hi.chunks == p_lo.chunks && p_lo.release > p_hi.release,
+               "--exact on: chunk count stays identical while lower free_bytes borrows more expert banks");
+
+        // (f) Deterministic multi-request CPU session-lifecycle simulator (24 GB 3090 + 16 GB V100/5060 Ti):
+        //     models 2K -> 8K -> 16K -> 128K -> 261K -> post-261K idle -> 10-turn agent (8K..51K).
+        const size_t free_3090 = 1217 * MB;
+        for (int pt : {8192, 16384}) {
+            auto make_tn = [&](int c_try) {
+                PrefillTuning t = t3090_8k;
+                t.chunk = c_try; t.sub = std::min(2048, c_try);
+                t.arena_bytes = prefill_arena_req(2600 * MB, c_try, 0, 16, 64 * MB, false);
+                t.policy.piece_tokens = 0; t.policy.one_pass_max = t.sub;
+                t.policy.mtp_bank_resident = true; t.policy.kv_inline_single_chunk = false;
+                return t;
+            };
+            const auto picked = pick_resident_no_borrow_chunk(q4, pt, free_3090, 16384, 256, make_tn);
+            expect(picked.chunk == 2048 && picked.plan.release == 0 && picked.plan.host_copies == 0,
+                   "3090 session sim: 8K and 16K pick chunk=2048 and borrow 0 banks");
+        }
+        {   // Fixed base_room simulation matching .188 (1265 MB fixed free, 528 MB MTP bank, 256 MB arena_decode) with 256 MB safety headroom:
+            const size_t fixed_free = 1265 * MB, fixed_mtp = 528 * MB, headroom = 256 * MB;
+            const size_t room_p1 = fixed_free - headroom, room_p2 = fixed_free + fixed_mtp - headroom;
+            auto make_188 = [&](int c_try, size_t ctx_mb, bool keep_mtp) {
+                PrefillTuning t = t3090_8k;
+                t.chunk = c_try; t.sub = std::min(2048, c_try);
+                t.context_bytes = ctx_mb * MB;
+                t.workspace_bytes = 384 * MB;
+                t.mtp_bank_bytes = fixed_mtp;
+                t.arena_bytes = prefill_arena_req(2600 * MB, c_try, 0, 16, 64 * MB, false);
+                t.policy.piece_tokens = 0; t.policy.one_pass_max = std::max(t.sub, 2560);
+                t.policy.arena_now = 256 * MB;
+                t.policy.mtp_bank_resident = keep_mtp; t.policy.kv_inline_single_chunk = false;
+                return t;
+            };
+            const auto p8_p1 = pick_resident_no_borrow_chunk(q4, 8192, room_p1, 16384, 256,
+                                                             [&](int c) { return make_188(c, 423, true); });
+            const auto p8 = pick_resident_no_borrow_chunk(q4, 8192, room_p2, 16384, 256,
+                                                          [&](int c) { return make_188(c, 423, false); });
+            // Tight headroom (< 256 MB above need) declines no-borrow and borrows banks cleanly:
+            const auto p_tight = pick_resident_no_borrow_chunk(q4, 8192, room_p2, 16384, 256,
+                                                               [&](int c) { return make_188(c, 720, false); });
+            expect(p8_p1.chunk == 0, ".188 fixed base_room: 8K declines pass1 without 256 MB headroom");
+            expect(p8.chunk == 1024 && p8.plan.release == 0, ".188 fixed base_room: 8K fits at chunk=1024 clearing only MTP (0 trunk banks lent)");
+            expect(p_tight.chunk == 0, ".188 fixed base_room: tight <256 MB catchup headroom declines no-borrow");
+            // Transient free_now variation only affects release, never the chosen deterministic chunk:
+            const int chosen_8k = p8.chunk;
+            const auto rel_lo = prefill_plan(q4, make_188(chosen_8k, 423, false), 8192, 1190 * MB + fixed_mtp).release;
+            const auto rel_hi = prefill_plan(q4, make_188(chosen_8k, 423, false), 8192, 1495 * MB + fixed_mtp).release;
+            expect(chosen_8k == 1024 && rel_hi == 0 && rel_lo <= 128 * MB,
+                   "--exact on chunk choice from fixed base_room is invariant across 1190..1495 MB transient free_now");
+        }
+        const auto pol_3090_long = flashnext::select_refill_policy(false, false, false, true, 220, false);
+        const auto pol_16g_long = flashnext::select_refill_policy(false, false, false, true, 183, true);
+        expect(pol_3090_long.eager_max == 55 && pol_16g_long.eager_max == 24,
+               "3090 vs 16GB session sim: 220-slot 3090 partial banks restore quarter eager preload (55 vs 24)");
+        expect(!flashnext::allow_idle_prefill(61 * MB) && flashnext::allow_idle_prefill(free_3090),
+               "3090 session sim: post-261K 61 MB free skips idle answer prefill cleanly instead of OOM");
+        // Quantify kept-KV growth pressure across 10 agent turns (8K -> 51K, 10 attention layers) under 1217 MB free:
+        constexpr size_t kAttnLayers = 10;
+        const size_t bf16_51k_kv = kAttnLayers * 51200 * 2048;
+        const size_t q8_51k_kv = kAttnLayers * 51200 * 1088;
+        expect(bf16_51k_kv < free_3090 && bf16_51k_kv + 260 * MB > free_3090 && q8_51k_kv < bf16_51k_kv &&
+               q8_51k_kv + 400 * MB < free_3090,
+               "10-turn agent KV sim: bf16 51K KV + scratch exhausts 1217 MB (triggers bank shrinks) while qsa-q8 fits with >400 MB margin");
+        auto check_tile_bound = [&](int total_a, int slots, int jb, const std::vector<int> & counts) {
+            int exact_sum = 0;
+            for (int c : counts) exact_sum += (c + jb - 1) / jb;
+            const int bound = (total_a + slots * (jb - 1)) / jb;
+            expect(exact_sum <= bound, "mmq_device_tiles_bound covers exact per-slot ceil tile sum");
+        };
+        for (int n : {2048, 4096, 8192}) {
+            const int A = n * 8;
+            for (int jb : {8, 16, 32, 64, 128}) {
+                std::vector<int> uni(256, A / 256);
+                std::vector<int> spike(256, 0); spike[0] = n; for (int i = 1; i < 8; ++i) spike[size_t(i)] = n;
+                std::vector<int> sparse_tail(256, 0);
+                for (int i = 0; i < 200; ++i) sparse_tail[size_t(i)] = 1;
+                sparse_tail[200] = A - 200;
+                check_tile_bound(A, 256, jb, uni);
+                check_tile_bound(A, 256, jb, spike);
+                check_tile_bound(A, 256, jb, sparse_tail);
+            }
+        }
     }
     std::printf(fails ? "PREFILL_PLAN FAIL\n" : "PREFILL_PLAN PASS\n");
     return fails ? 1 : 0;

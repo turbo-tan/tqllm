@@ -29,4 +29,89 @@ void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT *
 
 // the c_tiled_experts copy of the file that defines it (each file has its own __constant__); set_tiled_experts calls all
 void quant_i8_set_tiled(int v);
+
+template <int ITEMS>
+__device__ __forceinline__ void u4h_topk16_merge_body(const float * cv, const uint32_t * ci, int ncand, int row,
+                                                      float * out_vals, uint32_t * out_idx) {
+    __shared__ float sv[8][16];
+    __shared__ uint32_t si[8][16];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float * v = cv + int64_t(row) * ncand;
+    const uint32_t * ix = ci + int64_t(row) * ncand;
+    float mv[ITEMS];
+    uint32_t mi[ITEMS];
+    const int base = warp * 32 * ITEMS;
+#pragma unroll
+    for (int j = 0; j < ITEMS; ++j) {
+        const int i = base + lane + j * 32;
+        mv[j] = i < ncand ? v[i] : -CUDART_INF_F;
+        mi[j] = i < ncand ? ix[i] : 0xffffffffu;
+    }
+    float lv = CUDART_INF_F;
+    uint32_t li = 0xffffffffu;
+    for (int r = 0; r < 16; ++r) {
+        float bv = -CUDART_INF_F;
+        uint32_t bi = 0xffffffffu;
+#pragma unroll
+        for (int j = 0; j < ITEMS; ++j) {
+            const float a = mv[j];
+            const uint32_t id = mi[j];
+            if ((a < lv || (a == lv && id > li)) && (a > bv || (a == bv && id < bi))) {
+                bv = a;
+                bi = id;
+            }
+        }
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) { sv[warp][r] = bv; si[warp][r] = bi; }
+        lv = bv;
+        li = bi;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float c_v[4];
+        uint32_t c_i[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int k2 = lane + j * 32;
+            c_v[j] = sv[k2 >> 4][k2 & 15];
+            c_i[j] = si[k2 >> 4][k2 & 15];
+        }
+        float glv = CUDART_INF_F;
+        uint32_t gli = 0xffffffffu;
+        for (int r = 0; r < 16; ++r) {
+            float bv = -CUDART_INF_F;
+            uint32_t bi = 0xffffffffu;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float a = c_v[j];
+                const uint32_t id = c_i[j];
+                if ((a < glv || (a == glv && id > gli)) && (a > bv || (a == bv && id < bi))) {
+                    bv = a;
+                    bi = id;
+                }
+            }
+            for (int o = 16; o; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                out_vals[r] = bv;
+                out_idx[r] = bi;
+            }
+            glv = bv;
+            gli = bi;
+        }
+    }
+}
 } // namespace tqllm_cuda

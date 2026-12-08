@@ -1,5 +1,5 @@
 // fn_gdn at the Flash-Next decode shape: writes out + next state to argv[1] and prints the time per call.
-// Run once without and once with TQFN_GDN_FAST=1, then compare the two files byte for byte.
+// Compare the file of two builds byte for byte to check a change to the GDN kernels keeps the bits.
 #include "qwen4exp_kernels.cuh"
 #include <cuda_runtime.h>
 #include <cmath>

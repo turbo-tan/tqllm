@@ -15,6 +15,7 @@
 #include "nlohmann/json.hpp"  // tqllm::Json
 #include "graph_capture.hpp"
 #include "inkling2_residency.hpp"
+#include "inkling2_self_spec.hpp"
 #include "inkling2_experts.hpp"
 #include "inkling2_gguf.hpp"
 #include "device_free_cuda.hpp"
@@ -53,18 +54,8 @@ using tqllm::inkling2_experts::Dev;
 using tqllm::inkling2_experts::Pinned;
 using tqllm::inkling2_experts::Experts;
 namespace EX = tqllm::inkling2_experts;
-float bf16_f(uint16_t v) { uint32_t u = uint32_t(v) << 16; float f; std::memcpy(&f, &u, 4); return f; }
-float half_f(uint16_t h) {  // IEEE binary16 -> float (Q8_0 block scales)
-    const uint32_t s = uint32_t(h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 1023u;
-    float v;
-    if (e == 0) v = std::ldexp(float(m), -24);
-    else if (e == 31) v = m ? NAN : INFINITY;
-    else v = std::ldexp(float(m | 1024u), int(e) - 25);
-    uint32_t u; std::memcpy(&u, &v, 4);
-    u |= s;
-    std::memcpy(&v, &u, 4);
-    return v;
-}
+inline float bf16_f(uint16_t v) { return tqllm::inkling2_selfspec::bf16_to_f32(v); }
+inline float half_f(uint16_t h) { return tqllm::inkling2_selfspec::half_to_f32(h); }
 
 
 // a dense projection: BF16 [rows][cols], or (int8 dense mode) INT8 rows + per-row scales in q8 / sc (d then empty)
@@ -230,6 +221,7 @@ struct Inkling2Model::Impl {
     int * h_len = nullptr, * h_tok = nullptr;
     float * h_logits = nullptr;
     cudaGraphExec_t graphs[K::kSmallN + 2] = {};  // [0]: the decode step; [n]: a verify block of n tokens; [kSmallN + 1]: greedy decode
+    tqllm::inkling2_selfspec::SelfSpecState self_spec;
     // greedy decode without logits: exact mode reads an INT8 copy of the LM head + per-row bounds and rescores only the rows
     // that can still win (K::head_greedy); --exact off argmaxes its own (INT8) head's logits on the device
     Dev hq8, hsc, hbound, happrox, hcells, dtok;
@@ -952,6 +944,7 @@ struct Inkling2Model::Impl {
         want_rows = want;
         for (auto & g : graphs) if (g) { cudaGraphExecDestroy(g); g = nullptr; }  // they hold the old buffers
         for (auto & g : vgraphs) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        self_spec.clear_graph();
         for (auto & g : bgraphs) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
         for (auto & g : bgraphs_s) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
     }
@@ -1117,6 +1110,8 @@ struct Inkling2Model::Impl {
         sg[ns++] = seg(Y.wk, pxk, kraw.p); sg[ns++] = seg(Y.wv, pxv, vraw.p);
         if (Y.full) { sg[ns++] = seg(Y.kproj, pxk, kdyn.p); sg[ns++] = seg(Y.vproj, pxv, vdyn.p); }
         project(sg, ns, n);
+        if (self_spec.draft_active)
+            tqllm::inkling2_selfspec::apply_layer_qkv_lora(blas, self_spec.loras, l, pxq, pxk, pxv, q.as<bf16>(), rs.as<bf16>(), kraw.as<bf16>(), vraw.as<bf16>(), n, self_spec.tmp.p);
         const int C = G * HD;
         if (small) {  // both convolutions and kv_finish in one launch
             K::ConvKvA cv{};
@@ -1159,6 +1154,8 @@ struct Inkling2Model::Impl {
         }
         sg[0] = seg(Y.wo, att.as<bf16>(), o.p);
         project(sg, 1, n);
+        if (self_spec.draft_active && size_t(l) < self_spec.loras.size())
+            tqllm::inkling2_selfspec::apply_self_lora(blas, self_spec.loras[size_t(l)].o, att.as<bf16>(), o.as<bf16>(), n, self_spec.tmp.p);
         // r = h + bf16(conv(o)) (F32), or bf16(conv(o)) alone at a block boundary
         const float * res = boundary ? oconv.as<float>() : r.as<float>();
         if (bat) K::conv_static_rows(o.as<bf16>(), Y.aconv.as<float>(), R, 2, const_cast<float *>(res), nullptr, n, D, boundary ? nullptr : h, false, s);
@@ -1385,15 +1382,17 @@ struct Inkling2Model::Impl {
     }
     // both drafters: verify-block histories, the decode graphs recaptured with the taps
     void mtp_common() {
-        if (len) throw std::runtime_error("inkling2 mtp: enable before the first forward");
-        for (auto & S : slots) {
-            const int C[4] = {G * HD, G * HD, D, D};
-            for (int c = 0; c < 4; ++c) { S.hist[c] = Dev(size_t(K::kSmallN) * C[c] * 2); S.snap[c] = Dev(size_t(C[c]) * 12); }
-        }
+        tqllm::inkling2_selfspec::ensure_verify_buffers(slots, len, G, HD, D);
         for (auto & g : graphs) if (g) { cudaGraphExecDestroy(g); g = nullptr; }  // the steps now capture the taps
         for (auto & g : vgraphs) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
         mtp_on = true;
         prepare_greedy_graphs();
+    }
+    void enable_self_spec(const std::string & adapter_dir) {
+        tqllm::inkling2_selfspec::ensure_verify_buffers(slots, len, G, HD, D);
+        prepare_greedy_graphs();
+        tqllm::inkling2_selfspec::load_self_lora_from_layers(adapter_dir, Ls, self_spec.loras, self_spec.tmp);
+        self_spec.on = true;
     }
     // capture (not run) the greedy decode graph and the greedy verify graphs of every block size now: their first use
     // would otherwise pay the capture inside a timed step (the spec policy compares step times)
@@ -1428,20 +1427,8 @@ struct Inkling2Model::Impl {
     float df_theta = 1e4f, df_eps = 1e-6f;
     Dev df_x, df_nf, df_n16, df_kern, df_cin, df_cin16, df_qkv, df_att, df_o16, df_of, df_gu, df_act, df_hid, df_logits, df_ids, df_vals, df_gate,
         df_tok, df_top, df_part, df_ctxf, df_ctx16, df_kv;
-    static tqllm::Json read_json(const std::filesystem::path & f) {
-        std::ifstream in(f, std::ios::binary);
-        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        return tqllm::Parser(text).parse();
-    }
-    static bool is_dflash2_folder(const std::string & dir) {
-        const auto cfg = std::filesystem::path(dir) / "config.json";
-        if (!std::filesystem::exists(cfg) || !std::filesystem::exists(std::filesystem::path(dir) / "model.safetensors")) return false;
-        try {
-            const auto j = read_json(cfg);
-            const auto * a = j.get("architectures");
-            return a && !a->arr.empty() && a->arr[0].str == "DFlash2DraftModel";
-        } catch (const std::exception &) { return false; }
-    }
+    static tqllm::Json read_json(const std::filesystem::path & f) { return tqllm::inkling2_selfspec::read_json_file(f); }
+    static bool is_dflash2_folder(const std::string & dir) { return tqllm::inkling2_selfspec::is_dflash2_dir(dir); }
     void enable_dflash2(const std::string & dir) {
         const auto cfg = read_json(std::filesystem::path(dir) / "config.json");
         auto num = [&](const tqllm::Json & j, const char * k) {
@@ -1786,7 +1773,7 @@ struct Inkling2Model::Impl {
     // verify block of n tokens (as verify()), greedy tokens of its n rows into next[n], no logits
     cudaGraphExec_t vgraphs[K::kSmallN + 1] = {};
     void verify_greedy(const int * tokens, int n, int * next) {
-        if (!mtp_on) throw std::runtime_error("inkling2: verify needs enable_mtp()");
+        if (!mtp_on && !self_spec.on) throw std::runtime_error("inkling2: verify needs enable_mtp() or enable_self_spec()");
         if (n < 1 || n > K::kSmallN) throw std::runtime_error("inkling2: a verify block is n <= 8 tokens");
         if (len + n > context) throw std::runtime_error("inkling2: context full");
         if (replan_clock.step(n, true, resident_share < Ls[0].eg.E)) { replan_clock.planned(replan_experts(), 3 * L); replanned = true; }  // settled: <= one expert a layer
@@ -1837,8 +1824,17 @@ struct Inkling2Model::Impl {
     bool verifying = false;
     int verify_n = 0;
     __nv_bfloat16 * hist(Slot & S, int c) { return verifying ? S.hist[c].as<bf16>() : nullptr; }
+    void self_draft(int anchor, std::vector<int> & out_tokens, int steps) {
+        if (!self_spec.on) throw std::runtime_error("inkling2: self_draft needs enable_self_spec()");
+        if (verifying) throw std::runtime_error("inkling2: self_draft inside a verify block");
+        tqllm::inkling2_selfspec::run_self_draft(
+            slots, L, G, HD, D, context, len, h_len, h_tok, h_next, greedy_step, self_spec,
+            !route_log && !dump && !hf_attention, s, anchor, out_tokens, steps,
+            [&] { step(h_tok, 1, 1, nullptr, 1); },
+            [&] { return instantiate_graph(capture_graph(s, [&] { step(h_tok, 1, 1, nullptr, 1); })); });
+    }
     void verify(const int * tokens, int n, std::vector<float> & lg) {
-        if (!mtp_on) throw std::runtime_error("inkling2: verify needs enable_mtp()");
+        if (!mtp_on && !self_spec.on) throw std::runtime_error("inkling2: verify needs enable_mtp() or enable_self_spec()");
         verifying = true; verify_n = n;
         try { forward(tokens, n, n, lg); } catch (...) { verifying = false; throw; }
         verifying = false;
@@ -1852,12 +1848,12 @@ struct Inkling2Model::Impl {
                 for (int c = 0; c < 4; ++c) K::conv_rollback(S.snap[c].as<float>(), S.hist[c].as<bf16>(), S.conv[c].as<float>(), keep, C[c], s);
             }
         len = base + keep;
-        mtp_context(base, keep);
+        if (mtp_on) mtp_context(base, keep);
         ck(cudaStreamSynchronize(s), "commit");
         verify_n = 0;
     }
     // embed .. logits for n tokens at position *h_len: tokens / logits_dst are host memory (pinned on the few-token path)
-    void step(const int * tokens, int n, int want, float * logits_dst) {
+    void step(const int * tokens, int n, int want, float * logits_dst, int run_passes = -1) {
         const size_t nD = size_t(n) * D, bytes = nD * 4;
         ck(cudaMemcpyAsync(dlen.p, h_len, 4, cudaMemcpyHostToDevice, s), "len");
         if (verifying)  // the conv states before the block, for commit()'s rollback
@@ -1880,8 +1876,9 @@ struct Inkling2Model::Impl {
             std::swap(cur, nxt);
         }
         ck(cudaMemcpyAsync(P.p, cur, bytes, cudaMemcpyDeviceToDevice, s), "copy");
+        const int npasses = run_passes > 0 ? run_passes : passes;
         const int mid = 12;  // the core's inner block boundary (core0 + 6)
-        for (int p = 0; p < passes; ++p) {
+        for (int p = 0; p < npasses; ++p) {
             float * b1 = B1[p % 2].as<float>(), * o17 = O17[p % 2].as<float>();
             ck(cudaMemcpyAsync(cur, Pp, bytes, cudaMemcpyDeviceToDevice, s), "copy");
             B = {X0};
@@ -1903,7 +1900,7 @@ struct Inkling2Model::Impl {
             }
             ck(cudaMemcpyAsync(o17, cur, bytes, cudaMemcpyDeviceToDevice, s), "copy");
         }
-        const float * last17 = O17[(passes - 1) % 2].as<float>();
+        const float * last17 = O17[(npasses - 1) % 2].as<float>();
         for (int l = core1; l < L; ++l) {
             visit(l, 0, cur, B, nullptr, nxt, n);
             dump_rows(nxt, n);
@@ -2045,14 +2042,14 @@ struct Inkling2Model::Impl {
     }
     void snapshot() {
         if (verify_n) throw std::runtime_error("inkling2: snapshot inside a verify block");
-        const int C[4] = {G * HD, G * HD, D, D};
-        if (keep_conv.empty())
-            for (size_t i = 0; i < slots.size(); ++i) for (int c = 0; c < 4; ++c) keep_conv.emplace_back(size_t(C[c]) * 12);
-        size_t k = 0;
-        for (auto & S : slots) for (int c = 0; c < 4; ++c, ++k) ck(cudaMemcpyAsync(keep_conv[k].p, S.conv[c].p, size_t(C[c]) * 12, cudaMemcpyDeviceToDevice, s), "keep");
-        keep_len = len;
-        copy_window(true);
-        ck(cudaStreamSynchronize(s), "keep");
+        const int C[4] = {G * HD, G * HD, D, D}, target = len; keep_len = -1;
+        try {
+            if (keep_conv.empty())
+                for (size_t i = 0; i < slots.size(); ++i) for (int c = 0; c < 4; ++c) keep_conv.emplace_back(size_t(C[c]) * 12);
+            size_t k = 0;
+            for (auto & S : slots) for (int c = 0; c < 4; ++c, ++k) ck(cudaMemcpyAsync(keep_conv[k].p, S.conv[c].p, size_t(C[c]) * 12, cudaMemcpyDeviceToDevice, s), "keep");
+            keep_len = target; copy_window(true); ck(cudaStreamSynchronize(s), "keep");
+        } catch (...) { keep_len = -1; keep_conv.clear(); keep_kv.clear(); throw; }
     }
     bool restore() {
         if (keep_len < 0 || len < keep_len || verify_n) return false;
@@ -2183,6 +2180,9 @@ struct Inkling2Model::Impl {
             for (int c = 0; c < 4; ++c) ck(cudaMemsetAsync(sl.conv[c].p, 0, size_t(C[c]) * 3 * 4, s), "reset");
         ck(cudaStreamSynchronize(s), "reset");
         len = 0;
+        verify_n = 0;
+        verifying = false;
+        self_spec.draft_active = false;
     }
 };
 
@@ -2261,6 +2261,10 @@ int Inkling2Model::length() const { return p_->len; }
 int Inkling2Model::replan_experts() { return p_->replan_experts(); }
 bool Inkling2Model::take_replanned() { const bool r = p_->replanned; p_->replanned = false; return r; }
 void Inkling2Model::enable_mtp(const std::string & dir) { p_->enable_mtp(dir); mem_note("drafter enabled"); }
+void Inkling2Model::enable_self_spec(const std::string & adapter_dir) { p_->enable_self_spec(adapter_dir); mem_note("self-spec enabled"); }
+bool Inkling2Model::self_spec_enabled() const { return p_->self_spec.on; }
+void Inkling2Model::self_draft(int anchor, std::vector<int> & tokens, int steps) { p_->self_draft(anchor, tokens, steps); }
+size_t Inkling2Model::self_spec_bytes(const std::string & adapter_dir) { return tqllm::inkling2_selfspec::self_spec_adapter_bytes(adapter_dir); }
 void Inkling2Model::draft(int anchor, std::vector<int> & tokens, int steps) { p_->draft(anchor, tokens, steps); }
 bool Inkling2Model::dflash_drafter() const { return p_->dflash; }
 void Inkling2Model::draft(int anchor, std::vector<int> & tokens, int steps, std::vector<float> & conf) {
@@ -2268,15 +2272,7 @@ void Inkling2Model::draft(int anchor, std::vector<int> & tokens, int steps, std:
     if (p_->dflash) p_->dflash_draft(anchor, tokens, std::max(1, std::min(steps, p_->mtp_block - 1)), &conf);
     else p_->draft(anchor, tokens, steps);
 }
-size_t Inkling2Model::drafter_bytes(const std::string & dir) {
-    namespace fs = std::filesystem;
-    if (dir.empty()) return 0;
-    const fs::path df = fs::path(dir) / "model.safetensors", mtp = fs::path(dir) / "mtp.safetensors";
-    std::error_code ec;
-    const size_t w = fs::exists(df, ec) ? size_t(fs::file_size(df, ec)) : fs::exists(mtp, ec) ? size_t(fs::file_size(mtp, ec)) : 0;
-    // BF16 weights (+ their INT8 copy while converting), KV caches, block scratch
-    return w * 3 / 2 + (size_t(384) << 20);
-}
+size_t Inkling2Model::drafter_bytes(const std::string & dir) { return tqllm::inkling2_selfspec::dflash_or_mtp_bytes(dir); }
 void Inkling2Model::draft_trace(const std::vector<int> & tokens, int anchor, std::vector<float> & hidden, std::vector<int> & ids, std::vector<int> & path) {
     p_->dflash_trace(tokens, anchor, hidden, ids, path);
 }

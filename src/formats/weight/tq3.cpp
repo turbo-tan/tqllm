@@ -12,6 +12,7 @@ namespace {
 struct Tq3 final : WeightFormat {
     const char * name() const override { return "TQ3"; }
     Basis basis() const override { return Basis::Tq4Rot128; }
+    int max_exact_cols() const override { return 16; }
     int max_batch_cols() const override { return 32; }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
         // device layout per row: planes [A0 x nb][A1 x nb][C x nb], nb = cols / 32 (coalesced loads in the matvec)

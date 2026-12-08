@@ -48,9 +48,4 @@ void iq4nl_expert_matvec_fp64(const uint8_t * W, int rows, int cols, int row_byt
 void iq4nl_expert_matvec_i16(const uint8_t * W, int rows, int cols, int row_bytes,
                              const float * x, int ntok, float * y);
 
-// Bytes of packed weights this call will read -- for bandwidth accounting.
-inline int64_t iq4nl_matrix_bytes(int rows, int cols) {
-    return (int64_t)rows * (cols / 32) * 18;
-}
-
 }} // namespace tqllm::cpu

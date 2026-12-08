@@ -24,6 +24,37 @@ void * Dflash2Drafter::dev(size_t bytes) {
     return p;
 }
 
+void Dflash2Drafter::free_dev(void * p, size_t bytes) {
+    if (!p) return;
+    const auto it = std::find(owned_.begin(), owned_.end(), p);
+    if (it != owned_.end()) owned_.erase(it);
+    cudaFree(p);
+    bytes_ = bytes_ >= bytes ? bytes_ - bytes : 0;
+}
+
+template <class T>
+void Dflash2Drafter::realloc_dev(T *& ptr, size_t & cap_elems, size_t need_elems) {
+    if (cap_elems >= need_elems) return;
+    if (ptr) {
+        ck(cudaStreamSynchronize(s_));
+        invalidate_graphs();
+        free_dev(ptr, cap_elems * sizeof(T));
+        ptr = nullptr;
+        cap_elems = 0;
+    }
+    ptr = static_cast<T *>(dev(need_elems * sizeof(T)));
+    cap_elems = need_elems;
+}
+
+void Dflash2Drafter::invalidate_graphs() {
+    if (graphs_.empty() && inj_graphs_.empty()) return;
+    ck(cudaStreamSynchronize(s_));
+    for (auto & kv : graphs_) cudaGraphExecDestroy(kv.second);
+    for (auto & kv : inj_graphs_) cudaGraphExecDestroy(kv.second);
+    graphs_.clear();
+    inj_graphs_.clear();
+}
+
 Dflash2Drafter::~Dflash2Drafter() {
     for (auto & kv : graphs_) cudaGraphExecDestroy(kv.second);
     for (auto & kv : inj_graphs_) cudaGraphExecDestroy(kv.second);
@@ -184,29 +215,30 @@ Dflash2Drafter::Dflash2Drafter(const std::string & path, int target_hidden, int 
 
 void Dflash2Drafter::mm(const Mat & m, const __nv_bfloat16 * x, __nv_bfloat16 * y, int n) {
     const size_t need = size_t(n) * m.cols;
-    if (xh_cap_ < need) { xh_ = static_cast<__half *>(dev(need * 2)); xh_cap_ = need; }
+    realloc_dev(xh_, xh_cap_, need);
     tqllm_cuda::bf16_to_h(x, xh_, int(need), s_);
     if (n > 64 && n <= 2048 && tqllm_cuda::Fp8Gemm::mxfp8_supported() && (m.cols % 32) == 0 && (m.rows % 16) == 0) {
-        if (!fp8_) {
-            fp8_ = std::make_unique<tqllm_cuda::Fp8Gemm>();
-            const size_t max_rows = std::max({size_t(hidden_), size_t(w_kv_all_.rows), size_t(L_[0].w_qkv.rows), size_t(L_[0].w_gu.rows)});
-            const size_t max_cols = std::max({size_t(fc_.cols), size_t(ffn_), size_t(heads_ * hd_)});
-            size_t fr = 0, tot = 0;
-            const size_t res_cap = (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr >= (size_t(4) << 30))
-                                       ? (size_t(512) << 20)
-                                       : (size_t(384) << 20);
-            fp8_->init(max_rows * max_cols, size_t(max_cols) * 2048, int(max_rows), 2048, res_cap);
+        size_t fr = 0, tot = 0;
+        const bool have_room = fp8_ || (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr >= (size_t(1536) << 20));
+        if (have_room) {
+            if (!fp8_) {
+                fp8_ = std::make_unique<tqllm_cuda::Fp8Gemm>();
+                const size_t max_rows = std::max({size_t(hidden_), size_t(w_kv_all_.rows), size_t(L_[0].w_qkv.rows), size_t(L_[0].w_gu.rows)});
+                const size_t max_cols = std::max({size_t(fc_.cols), size_t(ffn_), size_t(heads_ * hd_)});
+                const size_t res_cap = fr >= (size_t(4) << 30) ? (size_t(512) << 20) : (size_t(384) << 20);
+                fp8_->init(max_rows * max_cols, size_t(max_cols) * 2048, int(max_rows), 2048, res_cap);
+            }
+            const __half * whp = nullptr;
+            if (!fp8_->cached(m.p)) {
+                const size_t wneed = size_t(m.rows) * m.cols;
+                realloc_dev(fp8_tmp_, fp8_tmp_cap_, wneed);
+                m.fmt->dequant_h(m, fp8_tmp_, s_);
+                whp = fp8_tmp_;
+            }
+            fp8_->quant_x(xh_, m.cols, n, m.cols, s_);
+            fp8_->gemm_bf16(m.p, whp, m.rows, m.cols, n, y, m.rows, s_);
+            return;
         }
-        const __half * whp = nullptr;
-        if (!fp8_->cached(m.p)) {
-            const size_t wneed = size_t(m.rows) * m.cols;
-            if (fp8_tmp_cap_ < wneed) { fp8_tmp_ = static_cast<__half *>(dev(wneed * 2)); fp8_tmp_cap_ = wneed; }
-            m.fmt->dequant_h(m, fp8_tmp_, s_);
-            whp = fp8_tmp_;
-        }
-        fp8_->quant_x(xh_, m.cols, n, m.cols, s_);
-        fp8_->gemm_bf16(m.p, whp, m.rows, m.cols, n, y, m.rows, s_);
-        return;
     }
     if (n > 64 && m.fmt->gemm(m, xh_, y, n, s_)) return;
     const int step = std::max(8, m.fmt->max_exact_cols());
@@ -217,7 +249,7 @@ void Dflash2Drafter::mm(const Mat & m, const __nv_bfloat16 * x, __nv_bfloat16 * 
 void Dflash2Drafter::mm(const Rows & m, const __nv_bfloat16 * x, __nv_bfloat16 * y, int n) {
     if (m.parts.size() == 1) { mm(m.parts[0], x, y, n); return; }
     size_t most = 0; for (const auto & p : m.parts) most = std::max(most, size_t(p.rows));
-    if (part_y_cap_ < most * n) { part_y_ = static_cast<__nv_bfloat16 *>(dev(most * n * 2)); part_y_cap_ = most * n; }
+    realloc_dev(part_y_, part_y_cap_, most * size_t(n));
     int off = 0;
     for (const auto & p : m.parts) {  // each part's [n][p.rows] into its column range of y [n][m.rows]
         mm(p, x, part_y_, n);
@@ -251,11 +283,17 @@ void Dflash2Drafter::select_sequence(int s) {
     for (size_t l = 0; l < L_.size(); ++l) { L_[l].kc = rings_[size_t(s)][2 * l]; L_[l].vc = rings_[size_t(s)][2 * l + 1]; }
 }
 
-void Dflash2Drafter::inject(const __nv_bfloat16 * feats, int n, uint32_t pos0) {
+void Dflash2Drafter::inject_slice(const __nv_bfloat16 * feats, int n, uint32_t pos0) {
     if (n <= 0) return;
     const int H = hidden_, kd = kvheads_ * hd_, ts = w_kv_all_.rows;
     if (inj_cap_ < n) {
-        inj_g_ = static_cast<__nv_bfloat16 *>(dev(size_t(n) * H * 2)); inj_kv_ = static_cast<__nv_bfloat16 *>(dev(size_t(n) * ts * 2)); inj_cap_ = n;
+        ck(cudaStreamSynchronize(s_));
+        invalidate_graphs();
+        free_dev(inj_g_, size_t(inj_cap_) * H * sizeof(__nv_bfloat16));
+        free_dev(inj_kv_, size_t(inj_cap_) * ts * sizeof(__nv_bfloat16));
+        inj_g_ = static_cast<__nv_bfloat16 *>(dev(size_t(n) * H * 2));
+        inj_kv_ = static_cast<__nv_bfloat16 *>(dev(size_t(n) * ts * 2));
+        inj_cap_ = n;
     }
     const int p = int(pos0);
     ck(cudaMemcpyAsync(pos_ + 1, &p, sizeof(int), cudaMemcpyHostToDevice, s_));
@@ -285,6 +323,22 @@ void Dflash2Drafter::inject(const __nv_bfloat16 * feats, int n, uint32_t pos0) {
         it = inj_graphs_.emplace(ikey, exec).first;
     }
     ck(cudaGraphLaunch(it->second, s_));
+}
+
+void Dflash2Drafter::inject(const __nv_bfloat16 * feats, int n, uint32_t pos0) {
+    if (n <= 0) return;
+    // Positions older than the circular K/V ring overwrite cleanly, so skip overwritten prefix rows on long chunks
+    // and slice the surviving window to bound temporary inject buffers on memory-constrained cards.
+    if (ring_ > 0 && n > ring_) {
+        const int skip = n - ring_;
+        feats += size_t(skip) * size_t(features());
+        n -= skip;
+        pos0 += uint32_t(skip);
+    }
+    constexpr int kInjSlice = 512;
+    if (n <= kInjSlice) { inject_slice(feats, n, pos0); return; }
+    for (int off = 0; off < n; off += kInjSlice)
+        inject_slice(feats + size_t(off) * size_t(features()), std::min(kInjSlice, n - off), pos0 + uint32_t(off));
 }
 
 void Dflash2Drafter::ensure_multi(int seqs, bool need_logits) {
