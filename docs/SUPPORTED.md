@@ -6,6 +6,7 @@ Checked on the release build: the model loads and answers fixed questions correc
 
 | Model | Files tqLLM loads | Hardware | 1.7.0 check |
 |---|---|---|---|
+| Qwen4-35B-A3B | Unsloth UD and llama.cpp GGUFs, TQ_XS, TQT | RTX 3090; RTX 5060 Ti 16 GB; Tesla V100 16 GB; DGX Spark / GB10; Apple Silicon | added in 2.0.0; 3.0.0: exact-mode check on V100 |
 | Qwen3.8-27B and fine-tunes (e.g. Qwopus3.8) | TQ3_4S, TQ_L / TQ4, K-quant and IQ GGUFs; EXL3 folders; DFlash2 and MTP drafters | NVIDIA, 16 GB and up; DGX Spark / GB10 | unit tests; model check from 1.6.0 |
 | Qwen3.8-27B on a Mac | mlx-community 4-bit, TQ_L, QSA files ([Mac guide](guides/mac.md)) | Apple Silicon (48 GB tested) | unit tests; model check from 1.6.0 |
 | Inkling-2-Mini (26B looped MoE, 3.4B active) | the official checkpoint folder (NVFP4 / MXFP8 experts, BF16 dense); llama.cpp `inkling2_loop` GGUFs | NVIDIA 16 GB and up; DGX Spark / GB10; Apple Silicon (48 GB tested); AMD RX 580 8 GB + 64 GB RAM (Vulkan, GGUF) | passed (exact KLD gate on 3090, GB10, M5 Pro) |
@@ -17,6 +18,9 @@ Not verified yet: Qwen3.5 / 3.6 mixture-of-experts GGUFs (`qwen35moe`, such as Q
 (Flash-Next, GLM-5.3-Flash, MiniMax) do not run on native Windows yet; use WSL 2 there. The dense Qwen3.5 / 3.6 / 3.8
 27B models also run across two GPUs on native Windows (`--split layer`, no NCCL needed:
 [Windows guide](guides/windows.md#two-gpus)).
+
+Flash-Next setup (RTX 30 or newer with 24 GB and 64 GB RAM, or a GB10):
+[YTan2000/Qwen3.8-Flash-Next-tqLLM](https://huggingface.co/YTan2000/Qwen3.8-Flash-Next-tqLLM).
 
 ## How much GPU memory it uses
 

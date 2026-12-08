@@ -20,7 +20,7 @@ OpenAI-compatible server, a chat page and a live monitor in one program.
 
 ```sh
 curl -fsSL https://tqllm.com/install.sh | bash   # or: brew install turbo-tan/tap/tqllm
-tqllm                                            # starts the server; the first run downloads a model
+tqllm                                            # starts the server; the first run downloads Qwen3.8-27B
 ```
 
 **Linux** (RTX 30 / 40 / 50 or GB10, driver 580+, Ubuntu 22.04 or newer):
@@ -28,7 +28,7 @@ tqllm                                            # starts the server; the first 
 ```sh
 python3 -m venv ~/tqllm && . ~/tqllm/bin/activate
 pip install tqllm
-tqllm serve                                      # downloads a model on the first run
+tqllm serve                                      # downloads Qwen3.8-27B on the first run
 ```
 
 Then open [localhost:8086](http://localhost:8086/) to chat, or point your app at `http://localhost:8086/v1`.
@@ -40,9 +40,9 @@ Also: [Docker, source build and your own GGUF](docs/guides/quickstart.md) | [Win
 - **Fast on consumer cards:** custom kernels for RTX 30 / 40 / 50, GB10, Tesla V100 and Apple Silicon ([benchmarks](docs/BENCHMARKS.md)).
 - **Big models on small cards:** [TurboQuant and other weight formats](docs/reference/formats.md), MoE experts spill to system RAM, and [long contexts](docs/guides/long-context.md) move older memory off the card.
 - **Speculative decoding:** [DFlash2 and MTP drafters](docs/guides/speculative-decoding.md), with an exact mode (`--exact on`).
-- **Serving:** OpenAI-compatible API, many users at once (`--np`), [two GPUs](docs/guides/multi-gpu.md), and one address in front of several machines (`--peer`).
+- **Serving:** OpenAI-compatible API, many users at once (`--np`), [two GPUs](docs/guides/multi-gpu.md), and one address in front of several machines ([`--peer`](docs/reference/options.md)).
 - **Built in:** chat page at `/`, [monitor](docs/MONITOR.md) at `/monitor`, image input, [embeddings](docs/guides/embeddings.md).
-- **Coding agents:** `tqllm claude` or `tqllm codex` on a Mac, [setup for others](docs/guides/coding-agents.md).
+- **Coding agents:** `tqllm claude`, `tqllm codex` or `tqllm opencode` ([setup](docs/guides/coding-agents.md)).
 
 ![Prefill and output rates together in the tqLLM monitor](docs/demos/monitor/completed.png)
 
