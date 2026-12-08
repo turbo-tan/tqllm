@@ -42,9 +42,9 @@ struct TpChannel final : ByteChannel {
     std::shared_ptr<TpComm> tp;
 };
 // --split layer: each rank loads its layers; the ranks first agree on the layer ranges (by each card's free memory, or
-// --split-at). With the memory fit (-fit, default on) all ranks load at the same context, gather {loaded, free} over the
-// control sockets and step together (src/engine/split_fit.hpp): keep, load at another context, or stop with what each
-// rank needs. -fit off: one load at the asked context, as before.
+// --split-at). With the memory fit (-fit, default on) all ranks load at the same context, gather their memory readings
+// and -fitl settings over the control sockets, then take the same step (src/engine/split_fit.hpp).
+// -fit off: one load at the requested context, as before.
 std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions & o_in) {
     if (o_in.tp_world < 2) throw std::invalid_argument("--split layer: two or more GPUs (--tp-rank R, --tp-world N)");
     if (o_in.tp_rank > 0 && o_in.tp_peer.empty())
@@ -86,15 +86,13 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
         std::vector<Wire> all(static_cast<size_t>(o.tp_world));
         comm->ctl_all_gather(&mine, all.data(), sizeof mine);
         std::vector<SplitLoad> ranks;
-        bool lossy = true;  // -fitl off on any rank refuses on every rank: they all take the same step
         for (size_t r = 0; r < all.size(); ++r) {
-            lossy = lossy && all[r].lossy != 0;
             if (all[r].ctx != ctx)
                 throw std::runtime_error("--split layer: the ranks lost step in the memory fit (context " + std::to_string(ctx) + " here, " +
                                          std::to_string(all[r].ctx) + " on rank " + std::to_string(r) + ")");
-            ranks.push_back({all[r].loaded != 0, all[r].free_b, all[r].total_b});
+            ranks.push_back({all[r].loaded != 0, all[r].free_b, all[r].total_b, all[r].lossy != 0});
         }
-        const SplitFitStep step = fit.next(ctx, ranks, lossy);
+        const SplitFitStep step = fit.next(ctx, ranks);
         if (step.kind != SplitFitStep::keep || ctx != c)
             for (size_t r = 0; r < ranks.size(); ++r) {
                 char line[160];
