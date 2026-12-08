@@ -144,7 +144,8 @@ use `--split layer`.
 - The memory fit runs on both GPUs together: when the asked `--context` does not fit one of them, both load again at the
   largest context that leaves the `-fitt` margin free on each, and the startup log says so (`tqserve: fit: ...`). When
   nothing fits even at `-fitc` (default 4096), tqserve stops and names what each GPU had free. `-fit off` loads once at
-  the asked context. Two RTX 4090s (24 GB each): unsloth Qwen3.8-27B Q8_0 (29 GB) fits 131K at one user (`--np 1`) and
+  the asked context. `-fitl off` (on any rank) keeps the asked context or stops after that load, naming what each GPU
+  had free. Two RTX 4090s (24 GB each): unsloth Qwen3.8-27B Q8_0 (29 GB) fits 131K at one user (`--np 1`) and
   64K at four (`--np 4`); TQ_L at 262K stays all on the GPUs.
 - `--split-at N` moves the boundary (layers N and up on rank 1) when the cards differ in size.
 - Not yet with `--split layer`: `--kv-host`, `--kv-compact`, image input.
