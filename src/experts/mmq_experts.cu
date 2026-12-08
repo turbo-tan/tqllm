@@ -178,6 +178,7 @@ __global__ void mmq_build_tiles_k(const int * __restrict__ counts, int slots, in
         const int prefix = chunk_base + (warp > 0 ? warp_sums[warp - 1] : 0) + inc;
         const int start = prefix - nt;
         for (int j = 0; j < nt; ++j) tiles[start + j] = make_int2(z, j);
+        __syncthreads();  // every warp has read chunk_base before it moves
         if (tid == 255) chunk_base += warp_sums[7];
         __syncthreads();
     }
