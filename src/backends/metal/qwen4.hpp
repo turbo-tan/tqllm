@@ -92,7 +92,8 @@ public:
     mlx::core::array lm_head_matmul(const mlx::core::array& x) const;
     mlx::core::array draft_lm_head_matmul(const mlx::core::array& x) const;
     const mlx::core::array* draft_vocab_ids() const;
-    void warm_up(int verify_rows = 8);
+    // prefill_rows: the engine's chunk size, so its first long request does not pay that shape's compile and buffers
+    void warm_up(int verify_rows = 8, int prefill_rows = 1024);
     void mtp_prefill(std::span<const uint32_t> tokens, const mlx::core::array& h_rows);
     uint32_t mtp_advance(std::span<const uint32_t> tokens, const mlx::core::array& h_rows);
     std::vector<uint32_t> mtp_drafts(uint32_t d1, int count);

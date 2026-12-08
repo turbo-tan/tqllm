@@ -24,6 +24,12 @@ namespace tqllm {
 namespace mx = mlx::core;
 namespace {
 
+// 4096-row prefill chunks need a large working set; smaller Macs keep 2048
+size_t prefill_chunk_rows() {
+    const auto max_ws = std::get<size_t>(mx::device_info(mx::Device::gpu).at("max_recommended_working_set_size"));
+    return max_ws >= (size_t(28) << 30) ? 4096 : 2048;
+}
+
 class Q4DraftAhead {
 public:
     Q4DraftAhead(mlx_backend::Qwen4& model, mlx_backend::Qwen4DFlash2& drafter, int width)
@@ -258,7 +264,7 @@ public:
             }
         }
         if (!dv.empty() && (model_.has_mtp() || dflash_)) model_.load_draft_vocab(dv);
-        model_.warm_up(dflash_ ? dflash_->block_size() : 1);
+        model_.warm_up(dflash_ ? dflash_->block_size() : 1, int(prefill_chunk_rows()));
         if (dflash_) dflash_->warm_up();
         mx::clear_cache();
         mx::set_cache_limit(size_t(3072) << 20);
@@ -396,8 +402,7 @@ private:
         last_kv_need_ = need_kv;
         model_.reserve_kv(int(need_kv));
         const auto t0 = Clock::now();
-        const auto max_ws = std::get<size_t>(mx::device_info(mx::Device::gpu).at("max_recommended_working_set_size"));
-        const size_t kChunk = max_ws >= (size_t(28) << 30) ? 4096 : 2048;
+        const size_t kChunk = prefill_chunk_rows();
         mx::set_cache_limit(size_t(3072) << 20);
         mx::array logits(0.0f);
         std::optional<mx::array> prev_h;

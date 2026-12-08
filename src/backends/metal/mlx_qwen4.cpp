@@ -1932,7 +1932,7 @@ void Qwen4::defer_eval(bool on) { impl_->no_eval = on; }
 mx::array Qwen4::lm_head_matmul(const mx::array& x) const { return qwen4_linear_bf16(impl_->lm_head, x); }
 mx::array Qwen4::draft_lm_head_matmul(const mx::array& x) const { return qwen4_linear_bf16(impl_->draft_lm_head ? *impl_->draft_lm_head : impl_->lm_head, x); }
 const mx::array* Qwen4::draft_vocab_ids() const { return impl_->draft_vocab_ids ? &*impl_->draft_vocab_ids : nullptr; }
-void Qwen4::warm_up(int verify_rows) {
+void Qwen4::warm_up(int verify_rows, int prefill_rows) {
     if (impl_->lm_head.nax && !impl_->lm_head.nax->q6 && impl_->lm_head.weight.size() > 1) {
         impl_->lm_head.weight = mx::array(0.0f);
         impl_->lm_head.scales.reset();
@@ -1944,7 +1944,7 @@ void Qwen4::warm_up(int verify_rows) {
     impl_->no_eval = false;
     impl_->dflash_capture = false;
     reset();
-    reserve_kv(std::max(verify_rows + 8, 1032));
+    reserve_kv(std::max(verify_rows + 8, std::max(prefill_rows, 1024) + 8));
     {
         const uint32_t tok = 1;
         auto l1 = impl_->forward({&tok, 1}, false);
@@ -1961,7 +1961,9 @@ void Qwen4::warm_up(int verify_rows) {
             mx::eval(verify_tree_device(tids, pars, vb));
         }
     }
-    for (int pwn : {68, 1024}) {  // warm short tail + >=1024 fused SDPA / HC-epilogue / qsa_rows prefill pipelines
+    std::vector<int> warm_rows{68, 1024};  // short tail + >=1024 fused SDPA / HC-epilogue / qsa_rows prefill pipelines
+    if (prefill_rows > 1024) warm_rows.push_back(prefill_rows);
+    for (int pwn : warm_rows) {
         reset();
         impl_->dflash_capture = !impl_->dflash_layers.empty();
         mx::eval(impl_->forward(std::vector<uint32_t>(size_t(pwn), 1u), false));
