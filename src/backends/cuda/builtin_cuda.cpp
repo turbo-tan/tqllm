@@ -65,7 +65,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     const long reserve_mb = fit_slot_reserve_mb(o.slot_reserve_mb, !o.draft_model.empty() || o.native_mtp);
     const uint64_t margin = fit_margin(true, o.fit_target_mb, false) + (slots > 1 ? uint64_t(slots) * (uint64_t(reserve_mb) << 20) : 0);
     SplitFit fit(c, o.fit_min_ctx, margin);
-    struct Wire { uint32_t ctx; uint32_t loaded; uint64_t free_b, total_b; };
+    struct Wire { uint32_t ctx; uint32_t loaded; uint64_t free_b, total_b; uint32_t lossy, pad; };
     for (uint32_t ctx = c;;) {
         auto e = fit_try_load([&] { return make_qwen35_split_engine(m, t, ctx, slots, o, comm); }, [] { cudaGetLastError(); });
         size_t fr = 0, tot = 0;
@@ -82,17 +82,19 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             }
             fr = unified_free(fr, tot, avail, mfree);
         }
-        const Wire mine{ctx, e ? 1u : 0u, e ? uint64_t(fr) : 0, uint64_t(tot)};
+        const Wire mine{ctx, e ? 1u : 0u, e ? uint64_t(fr) : 0, uint64_t(tot), o.fit_lossy ? 1u : 0u, 0};
         std::vector<Wire> all(static_cast<size_t>(o.tp_world));
         comm->ctl_all_gather(&mine, all.data(), sizeof mine);
         std::vector<SplitLoad> ranks;
+        bool lossy = true;  // -fitl off on any rank refuses on every rank: they all take the same step
         for (size_t r = 0; r < all.size(); ++r) {
+            lossy = lossy && all[r].lossy != 0;
             if (all[r].ctx != ctx)
                 throw std::runtime_error("--split layer: the ranks lost step in the memory fit (context " + std::to_string(ctx) + " here, " +
                                          std::to_string(all[r].ctx) + " on rank " + std::to_string(r) + ")");
             ranks.push_back({all[r].loaded != 0, all[r].free_b, all[r].total_b});
         }
-        const SplitFitStep step = fit.next(ctx, ranks);
+        const SplitFitStep step = fit.next(ctx, ranks, lossy);
         if (step.kind != SplitFitStep::keep || ctx != c)
             for (size_t r = 0; r < ranks.size(); ++r) {
                 char line[160];

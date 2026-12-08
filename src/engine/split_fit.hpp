@@ -44,9 +44,15 @@ public:
         return std::all_of(ranks.begin(), ranks.end(), [&](const SplitLoad & r) { return r.loaded && r.free_b >= margin_; });
     }
 
-    // after the load at `ctx` on every rank: what both ranks do next
-    SplitFitStep next(uint32_t ctx, const std::vector<SplitLoad> & ranks) {
+    // after the load at `ctx` on every rank: what both ranks do next. lossy false (-fitl off on any rank): the asked
+    // context is kept if it fits, and refused if not, before any load at a shorter context (failure() says why)
+    SplitFitStep next(uint32_t ctx, const std::vector<SplitLoad> & ranks, bool lossy = true) {
         ++loads_;
+        if (!lossy && ctx == asked_ && !fits(ranks)) {
+            last_fail_ = ranks;
+            refused_ = true;
+            return {SplitFitStep::fail, ctx};
+        }
         if (fits(ranks)) {
             oks_.push_back({ctx, ranks});
             if (ctx >= ok_) { ok_ = ctx; ok_free_ = ranks; }
@@ -67,9 +73,11 @@ public:
         return {SplitFitStep::load, half >= ctx ? min_ctx_ : half};
     }
 
-    // the error when nothing fits even at -fitc: what each rank saw at the smallest context
+    // the error when nothing fits even at -fitc, or (-fitl off) the asked context does not fit: what each rank saw
     std::string failure(uint32_t ctx) const {
-        std::string s = "--split layer: the model does not fit on these GPUs even at context " + std::to_string(ctx) + " (-fitc)";
+        std::string s = refused_ ? "--split layer: the model does not fit at the asked context " + std::to_string(ctx) +
+                                       " per slot, and -fitl off refuses a shorter one"
+                                 : "--split layer: the model does not fit on these GPUs even at context " + std::to_string(ctx) + " (-fitc)";
         for (size_t r = 0; r < last_fail_.size(); ++r) {
             const auto & x = last_fail_[r];
             char buf[200];
@@ -82,6 +90,7 @@ public:
                 std::snprintf(buf, sizeof buf, "; rank %zu: fits (%.2f GB free)", r, double(x.free_b) / 1e9);
             s += buf;
         }
+        if (refused_) return s + ". Ask for a smaller --context, use --split-at to move layers to the card with room, fewer slots (--np), or drop -fitl off";
         return s + ". Use --split-at to move layers to the card with room, fewer slots (--np), or a smaller model file";
     }
     uint32_t ok() const { return ok_; }
@@ -137,6 +146,7 @@ private:
     struct Ok { uint32_t ctx; std::vector<SplitLoad> ranks; };
     std::vector<Ok> oks_, fails_;  // fails_: the failing loads every rank finished (measured)
     mutable bool probed_ = false;
+    bool refused_ = false;  // -fitl off refused the asked context
     uint32_t asked_, min_ctx_;
     uint64_t margin_;
     uint32_t ok_ = 0, bad_ = 0;

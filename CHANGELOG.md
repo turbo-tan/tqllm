@@ -8,6 +8,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - Fixed: the prompt read of the Qwen4 engine (Qwen4 models, Flash-Next, the MTP layer) on fully resident expert banks
   could build the grouped-GEMM tile list with holes, duplicates or entries past its buffer: a race between the warps
   that place the tiles. Its warp scan also named too few lanes in a shuffle mask.
+- Fixed: dense Qwen3.5 / Qwen3.8 models with `--split layer` and `-fitl off` now refuse to start when the asked context
+  does not fit on every GPU, as documented, naming what each GPU had free, instead of starting at a shorter context.
 
 ## 3.0.1 (2026-12-08)
 
