@@ -1,8 +1,8 @@
 #pragma once
 // The memory fit of --split layer (one process per GPU, each holding a range of layers). Both ranks load at the same
-// context, swap what they saw ({loaded, free bytes}) over the control socket and run SplitFit::next on the same pair of
-// records, so they agree on every step without further messages: keep this load, load again at another context, or give
-// up. A rank's load either fits (loaded with at least `margin` free) or not; the context to try next:
+// context, exchange the memory readings and -fitl settings, and run SplitFit::next on the same records: keep the load,
+// load at another context, or give up. A load fits if it leaves at least `margin` free on every rank. If any rank sets
+// -fitl off, a failed load at the requested context stops the fit. Otherwise, the context to try next is:
 //   - nothing fitted yet: half the context (aligned, not below -fitc);
 //   - a fitting context below a failing one: free memory falls linearly with the context, so two readings per rank give
 //     its bytes per position and the context that leaves the margin; the smaller over the ranks is loaded next. The two
@@ -27,6 +27,7 @@ struct SplitLoad {         // one rank's result of one load attempt
     bool loaded = false;   // false: out of memory while loading
     uint64_t free_b = 0;   // free device bytes after the load (0 when not loaded)
     uint64_t total_b = 0;  // device memory
+    bool fit_lossy = true; // this rank permits a shorter context
 };
 
 struct SplitFitStep {
@@ -44,15 +45,9 @@ public:
         return std::all_of(ranks.begin(), ranks.end(), [&](const SplitLoad & r) { return r.loaded && r.free_b >= margin_; });
     }
 
-    // after the load at `ctx` on every rank: what both ranks do next. lossy false (-fitl off on any rank): the asked
-    // context is kept if it fits, and refused if not, before any load at a shorter context (failure() says why)
-    SplitFitStep next(uint32_t ctx, const std::vector<SplitLoad> & ranks, bool lossy = true) {
+    // after the load at `ctx` on every rank: what both ranks do next
+    SplitFitStep next(uint32_t ctx, const std::vector<SplitLoad> & ranks) {
         ++loads_;
-        if (!lossy && ctx == asked_ && !fits(ranks)) {
-            last_fail_ = ranks;
-            refused_ = true;
-            return {SplitFitStep::fail, ctx};
-        }
         if (fits(ranks)) {
             oks_.push_back({ctx, ranks});
             if (ctx >= ok_) { ok_ = ctx; ok_free_ = ranks; }
@@ -61,9 +56,14 @@ public:
             if (up && up != ok_) return {SplitFitStep::load, up};  // an estimate above ok_, or the measuring probe below it
             return ctx == ok_ ? SplitFitStep{SplitFitStep::keep, ctx} : SplitFitStep{SplitFitStep::load, ok_};
         }
+        last_fail_ = ranks;
+        if (ctx == asked_ && ctx > min_ctx_ &&
+            std::any_of(ranks.begin(), ranks.end(), [](const SplitLoad & r) { return !r.fit_lossy; })) {
+            refused_ = true;
+            return {SplitFitStep::fail, ctx};
+        }
         if (!bad_ || ctx < bad_) { bad_ = ctx; bad_free_ = ranks; }
         if (std::all_of(ranks.begin(), ranks.end(), [](const SplitLoad & r) { return r.loaded; })) fails_.push_back({ctx, ranks});
-        last_fail_ = ranks;
         if (ok_) {  // a fitting context is known: try between (or measure below it), or go back to it
             const uint32_t up = loads_ < kMaxLoads ? between() : ok_;
             return {SplitFitStep::load, up ? up : ok_};
