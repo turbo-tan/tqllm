@@ -68,6 +68,10 @@ mlx::core::array nax_affine_qmm(const MlxQuantized& weights, const mlx::core::ar
 mlx::core::array nax_affine_prefill(const NaxAffine& weights, const mlx::core::array& input, int ep = 0,
                                     const std::optional<mlx::core::array>& aux = std::nullopt, int rs = 32, int tn = 64, int sgs = 4,
                                     int tb = 1, int pf = 1, int rf = 1);
+// Prefill fused hyper-connection up + sigmoid mix: low [m, columns] FP16, normed [m, hc, rows/hc] -> [m, rows/hc].
+// out_mode: 0 = float32, 1 = float16, 2 = bfloat16.
+mlx::core::array nax_affine_hc_up_mix_prefill(const NaxAffine& up, const mlx::core::array& normed,
+                                              const mlx::core::array& low, int hc, int out_mode = 0);
 // the same GEMM on weights nax_affine_dequant already returned (one dequant shared by several inputs)
 mlx::core::array nax_affine_gemm_dequantized(const mlx::core::array& weights, const mlx::core::array& input, bool round_bf16 = false);
 // TQ4 (GGUF type 300, integer levels, rotated basis) repacked into the matrix-unit lane order; the input must be

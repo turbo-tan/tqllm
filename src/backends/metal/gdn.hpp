@@ -23,7 +23,7 @@ mlx::core::array gdn_post_fused(const mlx::core::array& y,const mlx::core::array
 std::array<mlx::core::array,3> gdn_pre_pack(const mlx::core::array& history,const mlx::core::array& product,int width,
                                             const mlx::core::array& weights,int key_heads,float query_scale);
 mlx::core::array gdn_post_pack(const mlx::core::array& y,const mlx::core::array& product,int offset,
-                               const mlx::core::array& weight,float eps,bool sigmoid_gate=false,bool out_bf16=false);
+                               const mlx::core::array& weight,float eps,bool sigmoid_gate=false,int out_mode=0);
 // One launch for a 1-8 token GDN step: conv + silu, q / k normalization, gates, the scan, the compact tape
 // (normalized keys, decay, deltas), the conv history and the gated norm (bf16 -> rms_norm * silu(z) -> bf16).
 // joined [m + 3, width] (conv history + projection), z [m, vh * 128]; out [m, vh * 128] holds bf16 values as FP16.

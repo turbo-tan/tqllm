@@ -627,7 +627,8 @@ inline mlx::core::array qwen4_moe_nax_prefill(const mlx::core::array& x, const m
                                               const mlx::core::array& wts,
                                               const Qwen4ExpertBank& gate, const Qwen4ExpertBank& up,
                                               const Qwen4ExpertBank& down, const mlx::core::array& shared_out,
-                                              const std::optional<mlx::core::array>& shared_w = std::nullopt) {
+                                              const std::optional<mlx::core::array>& shared_w = std::nullopt,
+                                              bool out_f16 = false) {
     namespace mx = mlx::core;
     const int n = x.shape(0), topk = ids.shape(1), K = x.shape(1), O_mid = gate.rows, O_out = down.rows;
     const int E = gate.nax_words->shape(0), P = n * topk;
@@ -913,15 +914,21 @@ inline void q4n_stage_k32(uint2 w0, uint2 w1, const device uchar* S, const devic
         acc = fma(dv, float4(wt), acc);
     }
     const float sw = HAS_SW ? SW[t] : 1.0f;
-    const float4 shv = ((const device float4*)SH)[i];
-    ((device float4*)Y)[i] = fma(shv, float4(sw), acc);
+    const float4 shv = SH_F16 ? float4(((const device half4*)SH)[i]) : ((const device float4*)SH)[i];
+    const float4 yv = fma(shv, float4(sw), acc);
+    if (OUT_F16) ((device half4*)Y)[i] = half4(yv);
+    else ((device float4*)Y)[i] = yv;
 )METAL");
+    const bool sh_f16 = shared_out.dtype() == mx::float16;
+    auto sh_in = sh_f16 ? mx::contiguous(shared_out)
+                        : (shared_out.dtype() == mx::float32 ? mx::contiguous(shared_out) : mx::contiguous(mx::astype(shared_out, mx::float32)));
     const int total4 = n * (O_out / 4);
     return combine_kernel({kernel_rows(n), dn, grp.restore, mx::contiguous(mx::astype(wts, mx::float32)),
-                           mx::contiguous(mx::astype(shared_out, mx::float32)), sw_arr},
-                          {{n, O_out}}, {mx::float32},
+                           std::move(sh_in), sw_arr},
+                          {{n, O_out}}, {out_f16 ? mx::float16 : mx::float32},
                           {total4, 1, 1}, {std::min(256, total4), 1, 1},
-                          {{"O4", O_out / 4}, {"TOPK", topk}, {"HAS_SW", int(shared_w.has_value())}},
+                          {{"O4", O_out / 4}, {"TOPK", topk}, {"HAS_SW", int(shared_w.has_value())},
+                           {"SH_F16", int(sh_f16)}, {"OUT_F16", int(out_f16)}},
                           std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 

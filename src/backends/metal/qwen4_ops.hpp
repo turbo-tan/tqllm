@@ -212,8 +212,8 @@ inline mlx::core::array qwen4_linear_f16(const Qwen4Matrix& w, const mlx::core::
 inline mlx::core::array qwen4_swiglu_bf16(const mlx::core::array& gu, bool out_f16 = false) {
     namespace mx = mlx::core;
     const int n = gu.shape(0), ff = gu.shape(1) / 2;
-    const bool is_bf16 = gu.dtype() == mx::bfloat16;
-    if (ff % 4 == 0 && (is_bf16 || gu.dtype() == mx::float32)) {
+    const int in_mode = gu.dtype() == mx::float16 ? 1 : (gu.dtype() == mx::bfloat16 ? 2 : 0);
+    if (ff % 4 == 0 && (in_mode != 0 || gu.dtype() == mx::float32)) {
         static auto kernel4 = mx::fast::metal_kernel("tqllm_qwen4_swiglu4_bf16", {"TQ_ROWS", "GU"}, {"Y"}, R"METAL(
     const int N = TQ_ROWS[0];
         const uint i = thread_position_in_grid.x;
@@ -222,7 +222,10 @@ inline mlx::core::array qwen4_swiglu_bf16(const mlx::core::array& gu, bool out_f
         const uint t = i / ff4, j4 = i % ff4;
         const size_t base = size_t(t) * (2u * ff4) + j4;
         float4 g, u;
-        if (IS_BF16) {
+        if (IN_MODE == 1) {
+            g = float4(((const device half4*)GU)[base]);
+            u = float4(((const device half4*)GU)[base + ff4]);
+        } else if (IN_MODE == 2) {
             const ushort4 gu_g = ((const device ushort4*)GU)[base];
             const ushort4 gu_u = ((const device ushort4*)GU)[base + ff4];
             g = float4(as_type<float>(uint(gu_g.x) << 16), as_type<float>(uint(gu_g.y) << 16),
@@ -244,7 +247,7 @@ inline mlx::core::array qwen4_swiglu_bf16(const mlx::core::array& gu, bool out_f
         const int total = n * (ff / 4);
         return kernel4({kernel_rows(n), mx::contiguous(gu)}, {{n, ff}}, {out_f16 ? mx::float16 : mx::bfloat16},
                        {total, 1, 1}, {std::min(256, total), 1, 1},
-                       {{"FF4", ff / 4}, {"IS_BF16", int(is_bf16)}, {"OUT_F16", int(out_f16)}},
+                       {{"FF4", ff / 4}, {"IN_MODE", in_mode}, {"OUT_F16", int(out_f16)}},
                        std::nullopt, false, mx::Device(mx::Device::gpu))[0];
     }
     auto g = mx::slice(gu, {0, 0}, {n, ff});
@@ -329,19 +332,30 @@ inline mlx::core::array q4_eps_scalar(float eps) {
     return shape_constant("q4_hc_eps", {int(bits)}, [&] { return mlx::core::array(&eps, {1}, mlx::core::float32); });
 }
 
-// Per-stream RMSNorm: x [n, c, H] -> [n, c, H] F32 using gamma [c, H] F32.
-inline mlx::core::array qwen4_hc_norm(const mlx::core::array& x, const mlx::core::array& gamma, float eps) {
+// Per-stream RMSNorm: x [n, c, H] (F32 or BF16) -> [n, c, H] (F32 or F16) using gamma [c, H] F32.
+inline mlx::core::array qwen4_hc_norm(const mlx::core::array& x, const mlx::core::array& gamma, float eps, bool out_fp16 = false) {
     namespace mx = mlx::core;
     const int n = x.shape(0), c = x.shape(1), h = x.shape(2);
+    const int rmode = x.dtype() == mx::bfloat16 ? 2 : 0;
+    auto x_in = (rmode != 0 || x.dtype() == mx::float32) ? mx::contiguous(x) : mx::contiguous(mx::astype(x, mx::float32));
     if (h % 4 == 0) {
         static auto kernel4 = mx::fast::metal_kernel("tqllm_qwen4_hc_norm4", {"X", "G", "EPS"}, {"Y"}, R"METAL(
         const uint row = threadgroup_position_in_grid.x, tid = thread_position_in_threadgroup.x;
         const uint stream = row % uint(C), h4 = uint(H4);
-        const device float4* xr = (const device float4*)(X + size_t(row) * uint(H));
         const device float4* gr = (const device float4*)(G + size_t(stream) * uint(H));
-        device float4* yr = (device float4*)(Y + size_t(row) * uint(H));
         float ss = 0.0f;
-        for (uint j = tid; j < h4; j += 256u) { const float4 v = xr[j]; ss += dot(v, v); }
+        if (RMODE == 2) {
+            const device ushort4* xr = (const device ushort4*)(X + size_t(row) * uint(H));
+            for (uint j = tid; j < h4; j += 256u) {
+                const ushort4 u = xr[j];
+                const float4 v(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
+                               as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
+                ss += dot(v, v);
+            }
+        } else {
+            const device float4* xr = (const device float4*)(X + size_t(row) * uint(H));
+            for (uint j = tid; j < h4; j += 256u) { const float4 v = xr[j]; ss += dot(v, v); }
+        }
         const float ssum = simd_sum(ss);
         threadgroup float part[8];
         if (thread_index_in_simdgroup == 0u) part[simdgroup_index_in_threadgroup] = ssum;
@@ -349,21 +363,34 @@ inline mlx::core::array qwen4_hc_norm(const mlx::core::array& x, const mlx::core
         float total = 0.0f;
         for (uint i = 0u; i < 8u; ++i) total += part[i];
         const float inv = rsqrt(total / float(H) + EPS[0]);
-        for (uint j = tid; j < h4; j += 256u) yr[j] = (xr[j] * inv) * gr[j];
+        for (uint j = tid; j < h4; j += 256u) {
+            float4 v;
+            if (RMODE == 2) {
+                const ushort4 u = ((const device ushort4*)(X + size_t(row) * uint(H)))[j];
+                v = float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
+                           as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
+            } else {
+                v = ((const device float4*)(X + size_t(row) * uint(H)))[j];
+            }
+            const float4 y4 = (v * inv) * gr[j];
+            if (OFP16) ((device half4*)(Y + size_t(row) * uint(H)))[j] = half4(y4);
+            else ((device float4*)(Y + size_t(row) * uint(H)))[j] = y4;
+        }
 )METAL");
-        return kernel4({mx::contiguous(mx::astype(x, mx::float32)), mx::contiguous(mx::astype(gamma, mx::float32)),
-                        q4_eps_scalar(eps)},
-                       {{n, c, h}}, {mx::float32}, {256 * n * c, 1, 1}, {256, 1, 1},
-                       {{"C", c}, {"H", h}, {"H4", h / 4}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+        return kernel4({std::move(x_in), mx::contiguous(mx::astype(gamma, mx::float32)), q4_eps_scalar(eps)},
+                       {{n, c, h}}, {out_fp16 ? mx::float16 : mx::float32}, {256 * n * c, 1, 1}, {256, 1, 1},
+                       {{"C", c}, {"H", h}, {"H4", h / 4}, {"RMODE", rmode}, {"OFP16", int(out_fp16)}},
+                       std::nullopt, false, mx::Device(mx::Device::gpu))[0];
     }
     static auto kernel = mx::fast::metal_kernel("tqllm_qwen4_hc_norm", {"X", "G", "EPS"}, {"Y"}, R"METAL(
     const uint row = threadgroup_position_in_grid.x, tid = thread_position_in_threadgroup.x;
     const uint stream = row % uint(C);
-    const device float* xr = X + size_t(row) * uint(H);
     const device float* gr = G + size_t(stream) * uint(H);
-    device float* yr = Y + size_t(row) * uint(H);
     float ss = 0.0f;
-    for (uint j = tid; j < uint(H); j += 256u) { const float v = xr[j]; ss += v * v; }
+    for (uint j = tid; j < uint(H); j += 256u) {
+        const float v = RMODE == 2 ? float(((const device bfloat16_t*)X)[size_t(row) * uint(H) + j]) : ((const device float*)X)[size_t(row) * uint(H) + j];
+        ss += v * v;
+    }
     const float ssum = simd_sum(ss);
     threadgroup float part[8];
     if (thread_index_in_simdgroup == 0u) part[simdgroup_index_in_threadgroup] = ssum;
@@ -371,20 +398,25 @@ inline mlx::core::array qwen4_hc_norm(const mlx::core::array& x, const mlx::core
     float total = 0.0f;
     for (uint i = 0u; i < 8u; ++i) total += part[i];
     const float inv = rsqrt(total / float(H) + EPS[0]);
-    for (uint j = tid; j < uint(H); j += 256u) yr[j] = (xr[j] * inv) * gr[j];
+    for (uint j = tid; j < uint(H); j += 256u) {
+        const float v = RMODE == 2 ? float(((const device bfloat16_t*)X)[size_t(row) * uint(H) + j]) : ((const device float*)X)[size_t(row) * uint(H) + j];
+        const float y = (v * inv) * gr[j];
+        if (OFP16) ((device half*)Y)[size_t(row) * uint(H) + j] = half(y);
+        else ((device float*)Y)[size_t(row) * uint(H) + j] = y;
+    }
 )METAL");
-    return kernel({mx::contiguous(mx::astype(x, mx::float32)), mx::contiguous(mx::astype(gamma, mx::float32)),
-                   q4_eps_scalar(eps)},
-                  {{n, c, h}}, {mx::float32}, {256 * n * c, 1, 1}, {256, 1, 1},
-                  {{"C", c}, {"H", h}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+    return kernel({std::move(x_in), mx::contiguous(mx::astype(gamma, mx::float32)), q4_eps_scalar(eps)},
+                  {{n, c, h}}, {out_fp16 ? mx::float16 : mx::float32}, {256 * n * c, 1, 1}, {256, 1, 1},
+                  {{"C", c}, {"H", h}, {"RMODE", rmode}, {"OFP16", int(out_fp16)}},
+                  std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 
-// Hyper-connection mix: mean_{s=0..c-1}(normed[:, s, :] * sigmoid(logits[:, s, :])) -> [n, H] (F32 or BF16).
+// Hyper-connection mix: mean_{s=0..c-1}(normed[:, s, :] * sigmoid(logits[:, s, :])) -> [n, H] (F32, F16, or BF16).
 inline mlx::core::array qwen4_hc_mix(const mlx::core::array& normed, const mlx::core::array& logits,
                                      bool out_bf16 = false, bool out_fp16 = false) {
     namespace mx = mlx::core;
     const int n = normed.shape(0), c = normed.shape(1), h = normed.shape(2);
-    const int x_mode = normed.dtype() == mx::bfloat16 ? 2 : 0;
+    const int x_mode = normed.dtype() == mx::float16 ? 1 : (normed.dtype() == mx::bfloat16 ? 2 : 0);
     const int l_mode = logits.dtype() == mx::float16 ? 1 : (logits.dtype() == mx::bfloat16 ? 2 : 0);
     const int o_mode = out_fp16 ? 1 : (out_bf16 ? 2 : 0);
     const mx::Dtype o_dt = out_fp16 ? mx::float16 : (out_bf16 ? mx::bfloat16 : mx::float32);
@@ -403,7 +435,9 @@ inline mlx::core::array qwen4_hc_mix(const mlx::core::array& normed, const mlx::
         for (uint s = 0u; s < uint(C); ++s) {
             const size_t at = (size_t(t) * uint(C) + s) * h4 + j;
             float4 xv;
-            if (XMODE == 2) {
+            if (XMODE == 1) {
+                xv = float4(((const device half4*)X)[at]);
+            } else if (XMODE == 2) {
                 const ushort4 ux = ((const device ushort4*)X)[at];
                 xv = float4(as_type<float>(uint(ux.x) << 16), as_type<float>(uint(ux.y) << 16),
                             as_type<float>(uint(ux.z) << 16), as_type<float>(uint(ux.w) << 16));
@@ -446,7 +480,8 @@ inline mlx::core::array qwen4_hc_mix(const mlx::core::array& normed, const mlx::
     float sum = 0.0f;
     for (uint s = 0u; s < uint(C); ++s) {
         const size_t at = (size_t(t) * uint(C) + s) * uint(H) + j;
-        const float xv = XMODE == 2 ? float(((const device bfloat16_t*)X)[at]) : ((const device float*)X)[at];
+        const float xv = XMODE == 1 ? float(((const device half*)X)[at])
+                       : (XMODE == 2 ? float(((const device bfloat16_t*)X)[at]) : ((const device float*)X)[at]);
         const float lv = LMODE == 1 ? float(((const device half*)L)[at])
                        : (LMODE == 2 ? float(((const device bfloat16_t*)L)[at]) : ((const device float*)L)[at]);
         sum += xv * (1.0f / (1.0f + exp(-lv)));
@@ -463,11 +498,15 @@ inline mlx::core::array qwen4_hc_mix(const mlx::core::array& normed, const mlx::
                   std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 
-// Hyper-connection combine: residual + block_out[:, None, :] * (2 * sigmoid(inject / c))[:, :, None] -> [n, c, H] F32.
+// Hyper-connection combine: residual + block_out[:, None, :] * (2 * sigmoid(inject / c))[:, :, None] -> [n, c, H] (F32 or BF16).
 inline mlx::core::array qwen4_hc_combine(const mlx::core::array& residual, const mlx::core::array& block_out,
-                                         const mlx::core::array& inject) {
+                                         const mlx::core::array& inject, bool out_bf16 = false) {
     namespace mx = mlx::core;
     const int n = residual.shape(0), c = residual.shape(1), h = residual.shape(2);
+    const int rmode = residual.dtype() == mx::bfloat16 ? 2 : 0;
+    const int bmode = block_out.dtype() == mx::float16 ? 1 : (block_out.dtype() == mx::bfloat16 ? 2 : 0);
+    auto r_in = (rmode != 0 || residual.dtype() == mx::float32) ? mx::contiguous(residual) : mx::contiguous(mx::astype(residual, mx::float32));
+    auto b_in = (bmode != 0 || block_out.dtype() == mx::float32) ? mx::contiguous(block_out) : mx::contiguous(mx::astype(block_out, mx::float32));
     if (h % 4 == 0) {
         static auto kernel4 = mx::fast::metal_kernel("tqllm_qwen4_hc_combine4", {"TQ_ROWS", "R", "B", "INJ"}, {"Y"}, R"METAL(
     const int N = TQ_ROWS[0];
@@ -476,16 +515,31 @@ inline mlx::core::array qwen4_hc_combine(const mlx::core::array& residual, const
         if (i >= uint(N) * uint(C) * h4) return;
         const uint t = i / (uint(C) * h4), s = (i / h4) % uint(C), j = i % h4;
         const float scatter = 2.0f / (1.0f + exp(-INJ[t * uint(C) + s] / float(C)));
-        const float4 r4 = ((const device float4*)R)[i];
-        const float4 b4 = ((const device float4*)B)[size_t(t) * h4 + j];
-        ((device float4*)Y)[i] = fma(b4, float4(scatter), r4);
+        float4 r4;
+        if (RMODE == 2) {
+            const ushort4 ur = ((const device ushort4*)R)[i];
+            r4 = float4(as_type<float>(uint(ur.x) << 16), as_type<float>(uint(ur.y) << 16),
+                        as_type<float>(uint(ur.z) << 16), as_type<float>(uint(ur.w) << 16));
+        } else r4 = ((const device float4*)R)[i];
+        float4 b4;
+        const size_t bi = size_t(t) * h4 + j;
+        if (BMODE == 1) b4 = float4(((const device half4*)B)[bi]);
+        else if (BMODE == 2) {
+            const ushort4 ub = ((const device ushort4*)B)[bi];
+            b4 = float4(as_type<float>(uint(ub.x) << 16), as_type<float>(uint(ub.y) << 16),
+                        as_type<float>(uint(ub.z) << 16), as_type<float>(uint(ub.w) << 16));
+        } else b4 = ((const device float4*)B)[bi];
+        const float4 y4 = fma(b4, float4(scatter), r4);
+        if (OBF16) {
+            ((device ushort4*)Y)[i] = ushort4(as_type<ushort>(bfloat16_t(y4.x)), as_type<ushort>(bfloat16_t(y4.y)),
+                                              as_type<ushort>(bfloat16_t(y4.z)), as_type<ushort>(bfloat16_t(y4.w)));
+        } else ((device float4*)Y)[i] = y4;
 )METAL");
         const int total = n * c * (h / 4);
-        return kernel4({kernel_rows(n), mx::contiguous(mx::astype(residual, mx::float32)),
-                        mx::contiguous(mx::astype(block_out, mx::float32)),
-                        mx::contiguous(mx::astype(inject, mx::float32))},
-                       {{n, c, h}}, {mx::float32}, {total, 1, 1}, {std::min(256, total), 1, 1},
-                       {{"C", c}, {"H4", h / 4}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+        return kernel4({kernel_rows(n), std::move(r_in), std::move(b_in), mx::contiguous(mx::astype(inject, mx::float32))},
+                       {{n, c, h}}, {out_bf16 ? mx::bfloat16 : mx::float32}, {total, 1, 1}, {std::min(256, total), 1, 1},
+                       {{"C", c}, {"H4", h / 4}, {"RMODE", rmode}, {"BMODE", bmode}, {"OBF16", int(out_bf16)}},
+                       std::nullopt, false, mx::Device(mx::Device::gpu))[0];
     }
     static auto kernel = mx::fast::metal_kernel("tqllm_qwen4_hc_combine", {"TQ_ROWS", "R", "B", "INJ"}, {"Y"}, R"METAL(
     const int N = TQ_ROWS[0];
@@ -493,44 +547,58 @@ inline mlx::core::array qwen4_hc_combine(const mlx::core::array& residual, const
     if (i >= uint(N) * uint(C) * uint(H)) return;
     const uint t = i / (uint(C) * uint(H)), s = (i / uint(H)) % uint(C), j = i % uint(H);
     const float scatter = 2.0f / (1.0f + exp(-INJ[t * uint(C) + s] / float(C)));
-    Y[i] = R[i] + B[size_t(t) * uint(H) + j] * scatter;
+    const float rv = RMODE == 2 ? float(((const device bfloat16_t*)R)[i]) : ((const device float*)R)[i];
+    const float bv = BMODE == 1 ? float(((const device half*)B)[size_t(t) * uint(H) + j])
+                   : (BMODE == 2 ? float(((const device bfloat16_t*)B)[size_t(t) * uint(H) + j])
+                                 : ((const device float*)B)[size_t(t) * uint(H) + j]);
+    const float yv = rv + bv * scatter;
+    if (OBF16) ((device bfloat16_t*)Y)[i] = bfloat16_t(yv);
+    else ((device float*)Y)[i] = yv;
 )METAL");
     const int total = n * c * h;
-    return kernel({kernel_rows(n), mx::contiguous(mx::astype(residual, mx::float32)),
-                   mx::contiguous(mx::astype(block_out, mx::float32)),
-                   mx::contiguous(mx::astype(inject, mx::float32))},
-                  {{n, c, h}}, {mx::float32}, {total, 1, 1}, {std::min(256, total), 1, 1},
-                  {{"C", c}, {"H", h}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+    return kernel({kernel_rows(n), std::move(r_in), std::move(b_in), mx::contiguous(mx::astype(inject, mx::float32))},
+                  {{n, c, h}}, {out_bf16 ? mx::bfloat16 : mx::float32}, {total, 1, 1}, {std::min(256, total), 1, 1},
+                  {{"C", c}, {"H", h}, {"RMODE", rmode}, {"BMODE", bmode}, {"OBF16", int(out_bf16)}},
+                  std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 
-// Fused hyper-connection combine + next block per-stream RMSNorm -> {residual_next, normed_next}.
+// Fused hyper-connection combine + next block per-stream RMSNorm -> {residual_next (F32/BF16), normed_next (F32/F16/BF16)}.
 inline std::pair<mlx::core::array, mlx::core::array> qwen4_hc_combine_norm(
     const mlx::core::array& residual, const mlx::core::array& block_out, const mlx::core::array& inject,
-    const mlx::core::array& gamma, float eps, bool yn_bf16 = false) {
+    const mlx::core::array& gamma, float eps, int yn_mode = 0, bool yr_bf16 = false) {
     namespace mx = mlx::core;
     const int n = residual.shape(0), c = residual.shape(1), h = residual.shape(2);
+    const mx::Dtype yn_dt = yn_mode == 1 ? mx::float16 : (yn_mode == 2 ? mx::bfloat16 : mx::float32);
     if (h % 4 != 0) {
-        auto r = qwen4_hc_combine(residual, block_out, inject);
-        auto yn = qwen4_hc_norm(r, gamma, eps);
-        return {r, yn_bf16 ? mx::astype(yn, mx::bfloat16) : yn};
+        auto r = qwen4_hc_combine(residual, block_out, inject, yr_bf16);
+        auto yn = qwen4_hc_norm(r, gamma, eps, yn_mode == 1);
+        if (yn_mode == 2 && yn.dtype() != mx::bfloat16) yn = mx::astype(yn, mx::bfloat16);
+        return {r, yn};
     }
+    const int rmode = residual.dtype() == mx::bfloat16 ? 2 : 0;
     const int bmode = block_out.dtype() == mx::float16 ? 1 : (block_out.dtype() == mx::bfloat16 ? 2 : 0);
+    auto r_in = (rmode != 0 || residual.dtype() == mx::float32) ? mx::contiguous(residual) : mx::contiguous(mx::astype(residual, mx::float32));
     auto b_in = (bmode != 0 || block_out.dtype() == mx::float32) ? mx::contiguous(block_out)
                                                                  : mx::contiguous(mx::astype(block_out, mx::float32));
     static auto kernel = mx::fast::metal_kernel("tqllm_qwen4_hc_combine_norm", {"R", "B", "INJ", "G", "EPS"}, {"YR", "YN"}, R"METAL(
     const uint row = threadgroup_position_in_grid.x, tid = thread_position_in_threadgroup.x;
     const uint t = row / uint(C), stream = row % uint(C), h4 = uint(H4);
     const float scatter = 2.0f / (1.0f + exp(-INJ[row] / float(C)));
-    const device float4* rr = (const device float4*)(R + size_t(row) * uint(H));
+    const size_t rbase = size_t(row) * h4;
     const size_t bbase = size_t(t) * h4;
     const device float4* gr = (const device float4*)(G + size_t(stream) * uint(H));
-    device float4* yr = (device float4*)(YR + size_t(row) * uint(H));
     float ss = 0.0f;
     if (h4 <= 512u) {
         float4 reg[2];
         for (uint it = 0u; it < 2u; ++it) {
             const uint j = tid + it * 256u;
             if (j < h4) {
+                float4 rv;
+                if (RMODE == 2) {
+                    const ushort4 ur = ((const device ushort4*)R)[rbase + j];
+                    rv = float4(as_type<float>(uint(ur.x) << 16), as_type<float>(uint(ur.y) << 16),
+                                as_type<float>(uint(ur.z) << 16), as_type<float>(uint(ur.w) << 16));
+                } else rv = ((const device float4*)R)[rbase + j];
                 float4 bv;
                 if (BMODE == 1) bv = float4(((const device half4*)B)[bbase + j]);
                 else if (BMODE == 2) {
@@ -538,7 +606,7 @@ inline std::pair<mlx::core::array, mlx::core::array> qwen4_hc_combine_norm(
                     bv = float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
                                 as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
                 } else bv = ((const device float4*)B)[bbase + j];
-                const float4 rn = fma(bv, float4(scatter), rr[j]);
+                const float4 rn = fma(bv, float4(scatter), rv);
                 reg[it] = rn;
                 ss += dot(rn, rn);
             }
@@ -554,19 +622,30 @@ inline std::pair<mlx::core::array, mlx::core::array> qwen4_hc_combine_norm(
             const uint j = tid + it * 256u;
             if (j < h4) {
                 const float4 rn = reg[it];
-                yr[j] = rn;
+                if (YRBF16) {
+                    ((device ushort4*)YR)[rbase + j] = ushort4(as_type<ushort>(bfloat16_t(rn.x)), as_type<ushort>(bfloat16_t(rn.y)),
+                                                                as_type<ushort>(bfloat16_t(rn.z)), as_type<ushort>(bfloat16_t(rn.w)));
+                } else ((device float4*)YR)[rbase + j] = rn;
                 const float4 n4 = (rn * inv) * gr[j];
-                if (YNBF16) {
+                if (YNMODE == 1) {
+                    ((device half4*)YN)[rbase + j] = half4(n4);
+                } else if (YNMODE == 2) {
                     const ushort4 bf(as_type<ushort>(bfloat16_t(n4.x)), as_type<ushort>(bfloat16_t(n4.y)),
                                      as_type<ushort>(bfloat16_t(n4.z)), as_type<ushort>(bfloat16_t(n4.w)));
-                    ((device ushort4*)YN)[size_t(row) * h4 + j] = bf;
+                    ((device ushort4*)YN)[rbase + j] = bf;
                 } else {
-                    ((device float4*)(YN + size_t(row) * uint(H)))[j] = n4;
+                    ((device float4*)YN)[rbase + j] = n4;
                 }
             }
         }
     } else {
         for (uint j = tid; j < h4; j += 256u) {
+            float4 rv;
+            if (RMODE == 2) {
+                const ushort4 ur = ((const device ushort4*)R)[rbase + j];
+                rv = float4(as_type<float>(uint(ur.x) << 16), as_type<float>(uint(ur.y) << 16),
+                            as_type<float>(uint(ur.z) << 16), as_type<float>(uint(ur.w) << 16));
+            } else rv = ((const device float4*)R)[rbase + j];
             float4 bv;
             if (BMODE == 1) bv = float4(((const device half4*)B)[bbase + j]);
             else if (BMODE == 2) {
@@ -574,8 +653,11 @@ inline std::pair<mlx::core::array, mlx::core::array> qwen4_hc_combine_norm(
                 bv = float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
                             as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
             } else bv = ((const device float4*)B)[bbase + j];
-            const float4 rn = fma(bv, float4(scatter), rr[j]);
-            yr[j] = rn;
+            const float4 rn = fma(bv, float4(scatter), rv);
+            if (YRBF16) {
+                ((device ushort4*)YR)[rbase + j] = ushort4(as_type<ushort>(bfloat16_t(rn.x)), as_type<ushort>(bfloat16_t(rn.y)),
+                                                            as_type<ushort>(bfloat16_t(rn.z)), as_type<ushort>(bfloat16_t(rn.w)));
+            } else ((device float4*)YR)[rbase + j] = rn;
             ss += dot(rn, rn);
         }
         const float ssum = simd_sum(ss);
@@ -586,24 +668,32 @@ inline std::pair<mlx::core::array, mlx::core::array> qwen4_hc_combine_norm(
         for (uint i = 0u; i < 8u; ++i) total += part[i];
         const float inv = rsqrt(total / float(H) + EPS[0]);
         for (uint j = tid; j < h4; j += 256u) {
-            const float4 n4 = (yr[j] * inv) * gr[j];
-            if (YNBF16) {
+            float4 rn;
+            if (YRBF16) {
+                const ushort4 u = ((const device ushort4*)YR)[rbase + j];
+                rn = float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
+                            as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
+            } else rn = ((const device float4*)YR)[rbase + j];
+            const float4 n4 = (rn * inv) * gr[j];
+            if (YNMODE == 1) {
+                ((device half4*)YN)[rbase + j] = half4(n4);
+            } else if (YNMODE == 2) {
                 const ushort4 bf(as_type<ushort>(bfloat16_t(n4.x)), as_type<ushort>(bfloat16_t(n4.y)),
                                  as_type<ushort>(bfloat16_t(n4.z)), as_type<ushort>(bfloat16_t(n4.w)));
-                ((device ushort4*)YN)[size_t(row) * h4 + j] = bf;
+                ((device ushort4*)YN)[rbase + j] = bf;
             } else {
-                ((device float4*)(YN + size_t(row) * uint(H)))[j] = n4;
+                ((device float4*)YN)[rbase + j] = n4;
             }
         }
     }
 )METAL");
-    auto r32 = residual.dtype() == mx::float32 ? mx::contiguous(residual) : mx::contiguous(mx::astype(residual, mx::float32));
     auto i32 = inject.dtype() == mx::float32 ? mx::contiguous(inject) : mx::contiguous(mx::astype(inject, mx::float32));
     auto g32 = gamma.dtype() == mx::float32 ? mx::contiguous(gamma) : mx::contiguous(mx::astype(gamma, mx::float32));
-    auto res = kernel({std::move(r32), std::move(b_in), std::move(i32), std::move(g32), q4_eps_scalar(eps)},
-                      {{n, c, h}, {n, c, h}}, {mx::float32, yn_bf16 ? mx::bfloat16 : mx::float32},
+    auto res = kernel({std::move(r_in), std::move(b_in), std::move(i32), std::move(g32), q4_eps_scalar(eps)},
+                      {{n, c, h}, {n, c, h}}, {yr_bf16 ? mx::bfloat16 : mx::float32, yn_dt},
                       {256 * n * c, 1, 1}, {256, 1, 1},
-                      {{"C", c}, {"H", h}, {"H4", h / 4}, {"YNBF16", int(yn_bf16)}, {"BMODE", bmode}},
+                      {{"C", c}, {"H", h}, {"H4", h / 4}, {"RMODE", rmode}, {"BMODE", bmode},
+                       {"YRBF16", int(yr_bf16)}, {"YNMODE", yn_mode}},
                       std::nullopt, false, mx::Device(mx::Device::gpu));
     return {res[0], res[1]};
 }

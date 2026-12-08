@@ -688,6 +688,13 @@ struct Qwen4::Impl {
             }
             return qwen4_hc_up_mix(normed, low, up);
         }
+        auto finish_up = [&](const mx::array& low) {
+            if (up.nax && !up.nax->q6 && up.nax->rows == hc * hidden && hidden % 64 == 0 &&
+                up.nax->group % 32 == 0 && up.nax->columns % 64 == 0)
+                return nax_affine_hc_up_mix_prefill(*up.nax, normed, low, hc, out_fp16 ? 1 : (out_bf16 ? 2 : 0));
+            auto logits = mx::reshape(nax_affine_prefill(*up.nax, low, 0, std::nullopt, 32, 64, 4, 1, 1, 1), {n, hc, hidden});
+            return qwen4_hc_mix(normed, logits, out_bf16, out_fp16);
+        };
         if (n >= 256 && packed_di && packed_di->nax && up.nax && inject_out && !packed_di->nax->q6 &&
             !up.nax->q6 && packed_di->nax->group % 32 == 0 && up.nax->group % 32 == 0 &&
             packed_di->nax->columns % 64 == 0 && up.nax->columns % 64 == 0 &&
@@ -695,8 +702,7 @@ struct Qwen4::Impl {
             auto both = nax_affine_prefill(*packed_di->nax, flat, 0, std::nullopt, 32, packed_di->nax->rows % 64 ? 32 : 64, 4, 1, 1, 1);
             auto [low, inj] = qwen4_hc_down_silu_inject(both, hc, hc_low, true);
             *inject_out = std::move(inj);
-            auto logits = mx::reshape(nax_affine_prefill(*up.nax, low, 0, std::nullopt, 32, 64, 4, 1, 1, 1), {n, hc, hidden});
-            return qwen4_hc_mix(normed, logits, out_bf16, out_fp16);
+            return finish_up(low);
         }
         if (n >= 256 && down.nax && up.nax && inject && inject_out && !down.nax->q6 && !up.nax->q6 &&
             down.nax->group % 32 == 0 && up.nax->group % 32 == 0 &&
@@ -704,8 +710,7 @@ struct Qwen4::Impl {
             auto low_raw = nax_affine_prefill(*down.nax, flat, 0, std::nullopt, 32, 64, 4, 1, 1, 1);
             *inject_out = qwen4_linear(*inject, flat);
             auto low = mx::astype(silu(mx::divide(mx::astype(low_raw, mx::float32), mx::array(float(hc)))), mx::float16);
-            auto logits = mx::reshape(nax_affine_prefill(*up.nax, low, 0, std::nullopt, 32, 64, 4, 1, 1, 1), {n, hc, hidden});
-            return qwen4_hc_mix(normed, logits, out_bf16, out_fp16);
+            return finish_up(low);
         }
         if (n >= 1 && packed_di && inject_out && packed_di->bits == 4 && !packed_di->gguf &&
             up.bits == 4 && !up.gguf && up.scales) {
@@ -966,7 +971,7 @@ struct Qwen4::Impl {
                                             tree ? &tree->host_parents : nullptr,
                                             capture_prefix, qrows ? &*qrows : nullptr, exact));
         if (use_fused) {
-            const bool o_fp16 = l.attn_o && l.attn_o->nax && m <= 32;
+            const bool o_fp16 = l.attn_o && l.attn_o->nax;
             return qwen4_linear_f16(*l.attn_o, qwen4_attn_gate(out, all, heads, hd, o_fp16));
         }
         out = mx::reshape(mx::transpose(out, {0, 2, 1, 3}), {m, heads, hd});
@@ -1005,8 +1010,10 @@ struct Qwen4::Impl {
             auto beta = mx::reshape(gates.second, {1, m, vh});
             auto scanned = gdn_scan(q, k, v, decay, beta, c.state, false, false, false);
             c.state = scanned.state;
-            const bool bf_out = l.gdn_out && !l.gdn_out->gguf && l.gdn_out->bits == 4;
-            auto out = gdn_post_pack(scanned.output, full16, width, *l.gdn_norm, eps, true, bf_out);
+            const int gdn_omode = (m > 32 && l.gdn_out && l.gdn_out->nax && !l.gdn_out->nax->q6 &&
+                                   l.gdn_out->nax->group % 32 == 0 && l.gdn_out->nax->columns % 64 == 0)
+                                      ? 2 : ((l.gdn_out && !l.gdn_out->gguf && l.gdn_out->bits == 4) ? 1 : 0);
+            auto out = gdn_post_pack(scanned.output, full16, width, *l.gdn_norm, eps, true, gdn_omode);
             return qwen4_linear_f16(*l.gdn_out, mx::reshape(out, {m, vh * dv}));
         }
 
@@ -1098,27 +1105,20 @@ struct Qwen4::Impl {
               l.router_sh_packed->mode == "affine") ||
              l.router_sh_packed->bits == 0) &&
             hidden % 512 == 0 && hidden <= 4096 && experts <= 512) {
-            auto [r_ids, r_wts, r_sw] = qwen4_router_topk_sh(x, *l.router_sh_packed, experts, topk);
-            ids = std::move(r_ids);
-            wts = std::move(r_wts);
-            sh_w = std::move(r_sw);
+            std::tie(ids, wts, sh_w) = qwen4_router_topk_sh(x, *l.router_sh_packed, experts, topk);
         } else if (l.router_sh_packed) {
             auto rsh = qwen4_linear(*l.router_sh_packed, x);
-            auto [r_ids, r_wts, r_sw] = qwen4_moe_topk_sh(rsh, experts, topk);
-            ids = std::move(r_ids);
-            wts = std::move(r_wts);
-            sh_w = std::move(r_sw);
+            std::tie(ids, wts, sh_w) = qwen4_moe_topk_sh(rsh, experts, topk);
         } else {
             router_logits = qwen4_linear(l.router, x);
             sh_w = mx::sigmoid(qwen4_linear(l.shared_gate_inp, x));
-            auto [r_ids, r_wts] = qwen4_moe_topk(router_logits, topk);
-            ids = std::move(r_ids);
-            wts = std::move(r_wts);
+            std::tie(ids, wts) = qwen4_moe_topk(router_logits, topk);
         }
 
         mx::array sh_act(0.0f);
-        if (n <= 32 && l.shared_gu_packed && l.shared_gu_packed->nax && !l.shared_gu_packed->nax->q6) {
-            sh_act = qwen4_swiglu_bf16(qwen4_linear(*l.shared_gu_packed, xm), l.shared_down.nax.has_value());
+        if (l.shared_gu_packed && l.shared_gu_packed->nax && !l.shared_gu_packed->nax->q6 &&
+            (n <= 32 || (l.shared_gu_packed->nax->group % 32 == 0 && l.shared_gu_packed->nax->columns % 64 == 0))) {
+            sh_act = qwen4_swiglu_bf16(qwen4_linear_f16(*l.shared_gu_packed, xm), l.shared_down.nax.has_value());
         } else if (n <= 16 && l.shared_gate.nax && l.shared_up.nax && !l.shared_gate.nax->q6 && !l.shared_up.nax->q6) {
             sh_act = nax_affine_swiglu(*l.shared_gate.nax, *l.shared_up.nax, xm);
         } else if (l.shared_gu_packed && !l.shared_gu_packed->gguf && l.shared_gu_packed->bits == 4) {
@@ -1130,7 +1130,8 @@ struct Qwen4::Impl {
         } else {
             sh_act = silu(qwen4_linear(l.shared_gate, xm)) * qwen4_linear(l.shared_up, xm);
         }
-        auto sh_down = qwen4_linear(l.shared_down, sh_act);
+        auto sh_down = (n > 32 && l.shared_down.nax && !l.shared_down.nax->q6)
+                     ? qwen4_linear_f16(l.shared_down, sh_act) : qwen4_linear(l.shared_down, sh_act);
 
         // GGUF K-quant / IQ / Q8_0 routed experts: fused gate+up+silu and down+combine Metal kernels.
         if (l.exps_gate.gguf_type) {
@@ -1140,12 +1141,8 @@ struct Qwen4::Impl {
 
         // MLX mxfp4 / affine 4-bit repacked to M5 NAX: zero-overhead coalesced MoE for both decode and prefill.
         if (l.exps_gate.nax_words && l.exps_up.nax_words && l.exps_down.nax_words) {
-            if (n > 16) {
-                return qwen4_moe_nax_prefill(x, ids, wts, l.exps_gate, l.exps_up, l.exps_down, sh_down, sh_w);
-            }
-            if (n >= 2) {
-                return qwen4_moe_nax_grouped(xm, ids, wts, l.exps_gate, l.exps_up, l.exps_down, sh_down, sh_w);
-            }
+            if (n > 16) return qwen4_moe_nax_prefill(x, ids, wts, l.exps_gate, l.exps_up, l.exps_down, sh_down, sh_w, n > 32);
+            if (n >= 2) return qwen4_moe_nax_grouped(xm, ids, wts, l.exps_gate, l.exps_up, l.exps_down, sh_down, sh_w);
             auto act = qwen4_moe_nax_gu(xm, ids, l.exps_gate, l.exps_up);
             return qwen4_moe_nax_down_combine(act, ids, wts, l.exps_down, sh_down, sh_w);
         }
@@ -1214,8 +1211,9 @@ struct Qwen4::Impl {
         };
         if (st_prof) stages.clear();
         auto ts = t0;
+        const bool pf32 = n > 32;
         auto emb = embed_ids(tok_arr, host_tokens);
-        auto residual = mx::contiguous(mx::broadcast_to(mx::reshape(emb, {n, 1, hidden}), {n, hc, hidden}));
+        auto residual = mx::contiguous(mx::broadcast_to(mx::reshape(pf32 ? mx::astype(emb, mx::bfloat16) : emb, {n, 1, hidden}), {n, hc, hidden}));
         add_stage("embed", residual, ts);
 
         std::optional<mx::array> an;
@@ -1231,40 +1229,39 @@ struct Qwen4::Impl {
                     for (int i = 0; i < n; ++i) host_tokens[size_t(i)] = tok_arr.data<uint32_t>()[i];
                 }
                 residual = run_ple(l, residual, host_tokens, caches[size_t(l)]);
+                if (pf32 && residual.dtype() != mx::bfloat16) residual = mx::astype(residual, mx::bfloat16);
                 add_stage("ple", residual, ts);
                 an.reset();
             }
             auto& c = caches[size_t(l)];
             const auto& w = lw[size_t(l)];
 
-            if (!an) an = qwen4_hc_norm(residual, w.hc_attn_norm, eps);
+            if (!an) an = qwen4_hc_norm(residual, w.hc_attn_norm, eps, pf32);
             mx::array attn_inj(0.0f), a16(0.0f);
+            const bool a_fp16 = pf32 && (w.full_attn ? (w.attn_qkv_packed && w.attn_qkv_packed->nax) : (w.gdn_qkvz_packed && w.gdn_qkvz_packed->nax));
             auto attn_in = hc_mix_step(*an, w.hc_attn_down, w.hc_attn_up, &w.hc_attn_inject, w.hc_attn_di, &attn_inj,
-                                       n > 16 && !w.full_attn, false, (n <= 16 && w.hc_attn_up.nax) ? &a16 : nullptr);
-            if (cap_df) {
-                for (size_t di = 0; di < dflash_layers.size(); ++di)
-                    if (dflash_layers[di] == l) df_taps[di] = mx::astype(attn_in, mx::bfloat16);
-            }
+                                       !a_fp16 && n > 16 && !w.full_attn, a_fp16, (n <= 16 && w.hc_attn_up.nax) ? &a16 : nullptr);
+            if (cap_df) for (size_t di = 0; di < dflash_layers.size(); ++di) if (dflash_layers[di] == l) df_taps[di] = mx::astype(attn_in, mx::bfloat16);
             add_stage("hc_attn", attn_in, ts);
             auto attn_out = w.full_attn ? run_attention(l, attn_in, c, pos, a16.ndim() == 2 ? &a16 : nullptr)
                                         : run_gdn(l, attn_in, c, tapes[size_t(l)], a16.ndim() == 2 ? &a16 : nullptr);
             add_stage(w.full_attn ? "attn" : "gdn", attn_out, ts);
-            auto [res_mid, fn] = qwen4_hc_combine_norm(residual, attn_out, attn_inj, w.hc_ffn_norm, eps, n > 32);
+            auto [res_mid, fn] = qwen4_hc_combine_norm(residual, attn_out, attn_inj, w.hc_ffn_norm, eps, pf32 ? 1 : 0, pf32);
             residual = std::move(res_mid);
             add_stage("hc_attn_comb", residual, ts);
             mx::array ffn_inj(0.0f), f16(0.0f);
-            auto ffn_in = hc_mix_step(fn, w.hc_ffn_down, w.hc_ffn_up, &w.hc_ffn_inject, w.hc_ffn_di, &ffn_inj, false, false,
-                                      (n <= 16 && w.hc_ffn_up.nax) ? &f16 : nullptr);
+            const bool f_fp16 = pf32 && w.exps_gate.nax_words.has_value();
+            auto ffn_in = hc_mix_step(fn, w.hc_ffn_down, w.hc_ffn_up, &w.hc_ffn_inject, w.hc_ffn_di, &ffn_inj,
+                                      false, f_fp16, (n <= 16 && w.hc_ffn_up.nax) ? &f16 : nullptr);
             add_stage("hc_ffn", ffn_in, ts);
             auto ffn_out = run_moe(l, ffn_in, f16.ndim() == 2 ? &f16 : nullptr);
             add_stage("moe", ffn_out, ts);
             if (l + 1 < layers && (!ple || ple->layer != l + 1)) {
-                auto [res_next, next_an] = qwen4_hc_combine_norm(
-                    residual, ffn_out, ffn_inj, lw[size_t(l + 1)].hc_attn_norm, eps, n > 32);
+                auto [res_next, next_an] = qwen4_hc_combine_norm(residual, ffn_out, ffn_inj, lw[size_t(l + 1)].hc_attn_norm, eps, pf32 ? 1 : 0, pf32);
                 residual = std::move(res_next);
                 an = std::move(next_an);
             } else {
-                residual = qwen4_hc_combine(residual, ffn_out, ffn_inj);
+                residual = qwen4_hc_combine(residual, ffn_out, ffn_inj, pf32);
                 an.reset();
             }
             add_stage("hc_ffn_comb", residual, ts);

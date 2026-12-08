@@ -591,12 +591,57 @@ bool run_ffn_fallback(int rows, int k, bool tq4, std::mt19937& rng) {
     return mismatches == 0;
 }
 
+bool run_hc_up_mix_prefill(int m, int hc, int hidden, int k, bool mxfp4, std::mt19937& rng) {
+    const int rows = hc * hidden;
+    NaxAffine w = [&]() -> NaxAffine {
+        std::vector<uint8_t> codes(size_t(rows) * k);
+        for (auto& c : codes) c = uint8_t(rng() & 15u);
+        std::uniform_real_distribution<float> sd(0.002f, 0.02f), bd(-0.15f, 0.15f);
+        if (mxfp4) {
+            auto ws = mx::zeros({rows, k / 8}, mx::uint32);
+            auto sc = mx::zeros({rows, k / 32}, mx::uint8);
+            std::vector<uint32_t> wv(size_t(rows) * (k / 8), 0u);
+            for (size_t r = 0; r < size_t(rows); ++r)
+                for (int c = 0; c < k; ++c)
+                    wv[r * (k / 8) + c / 8] |= uint32_t(codes[r * k + c] & 15u) << (4 * (c % 8));
+            std::vector<uint8_t> sv(size_t(rows) * (k / 32));
+            for (auto& s : sv) s = uint8_t(120 + (rng() % 8));
+            return nax_mxfp4_from_quantized(mx::array(wv.data(), {rows, k / 8}, mx::uint32),
+                                            mx::array(sv.data(), {rows, k / 32}, mx::uint8));
+        }
+        std::vector<uint16_t> s(size_t(rows) * (k / 64)), b(s.size());
+        for (size_t i = 0; i < s.size(); ++i) { s[i] = bf16_bits(sd(rng)); b[i] = bf16_bits(bd(rng)); }
+        return nax_affine_load(nax_affine_pack(codes, s, b, rows, k, 4, 64), rows, k, 4, 64);
+    }();
+    std::uniform_real_distribution<float> xd(-1.5f, 1.5f);
+    std::vector<float> xv(size_t(m) * k), nv(size_t(m) * hc * hidden);
+    for (auto& v : xv) v = float(mx::float16_t(xd(rng)));
+    for (auto& v : nv) v = float(mx::float16_t(xd(rng)));
+    auto L = mx::astype(mx::array(xv.data(), {m, k}, mx::float32), mx::float16);
+    auto N = mx::astype(mx::array(nv.data(), {m, hc, hidden}, mx::float32), mx::float16);
+    auto logits = mx::reshape(nax_affine_prefill(w, L, 0, std::nullopt, 32, 64, 4, 1, 1, 1), {m, hc, hidden});
+    auto ref = mx::mean(mx::multiply(mx::astype(N, mx::float32), mx::sigmoid(mx::astype(logits, mx::float32))), 1);
+    auto got = nax_affine_hc_up_mix_prefill(w, N, L, hc, 1);
+    auto rv = rows_of(ref), gv = rows_of(got);
+    double worst = 0.0, peak = 0.0;
+    for (size_t i = 0; i < rv.size(); ++i) {
+        peak = std::max(peak, double(std::abs(rv[i])));
+        worst = std::max(worst, double(std::abs(rv[i] - gv[i])));
+    }
+    const double rel = worst / std::max(peak, 1e-6);
+    const bool ok = rel < 2e-3;
+    std::printf("%s NAX_HC_UP_MIX_PF m=%d hc=%d hidden=%d k=%d mxfp4=%d rel_err=%.3e\n",
+                ok ? "PASS" : "FAIL", m, hc, hidden, k, int(mxfp4), rel);
+    return ok;
+}
+
 int main() {
     std::mt19937 rng(7);
     bool ok = run(256, 512, 4, 128, rng) && run(128, 256, 4, 64, rng) && run(256, 512, 6, 64, rng) && run_invariance(5120, 17408, rng) && run_invariance(1024, 5120, rng) && run_select(6, 64, rng) && run_select(4, 128, rng) && run_tq4(256, 512, rng) && run_tq4(5120, 2048, rng) && run_rotate(rng) && run_q6(256, 512, rng) && run_q6(2048, 5120, rng) && run_gemm(256, 512, 4, 128, rng) && run_gemm(256, 512, 6, 64, rng) && run_gemm(1024, 5120, 4, 128, rng) && run_embedding(rng) && run_from_quantized(256, 512, rng) && run_from_quantized(16384 + 512, 1024, rng) && run_to_mlx(256, 512, 64, rng) && run_to_mlx(256, 512, 128, rng) && run_to_mlx(5120, 2048, 64, rng) && run_prefill(256, 512, 64, false, 1910, rng) && run_prefill(5120, 2048, 64, false, 300, rng) && run_prefill(256, 512, 128, true, 77, rng) && run_prefill(256, 512, 64, false, 2048, rng) && run_prefill(256, 512, 128, true, 256, rng) && run_swiglu(256, 512, false, rng) && run_swiglu(256, 512, true, rng) && run_swiglu(17408, 5120, false, rng) && run_swiglu(17408, 5120, true, rng) &&
         run_row_invariance(5120, 17408, false, rng) && run_row_invariance(5120, 17408, true, rng) &&
         run_ffn_fallback(5120, 17408, false, rng) && run_ffn_fallback(5120, 17408, true, rng) &&
-        run_rows32(17408, 5120, false, rng) && run_rows32(5120, 17408, false, rng) && run_rows32(17408, 5120, true, rng) && run_rows32(5120, 17408, true, rng);
+        run_rows32(17408, 5120, false, rng) && run_rows32(5120, 17408, false, rng) && run_rows32(17408, 5120, true, rng) && run_rows32(5120, 17408, true, rng) &&
+        run_hc_up_mix_prefill(256, 4, 2048, 256, false, rng) && run_hc_up_mix_prefill(2048, 4, 2048, 256, true, rng);
     bench_gemm(17408, 5120, rng);
     bench_gemm(5120, 17408, rng);
     bench_rows(17408, 5120, rng);
