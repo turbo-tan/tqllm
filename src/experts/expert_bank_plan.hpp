@@ -176,7 +176,7 @@ public:
 
     // Missing banks with known layouts stay lent until the refill: their bytes are already included in free memory.
     std::vector<int> borrow(size_t release_bytes, BorrowMode mode, int count = 0, size_t need_bytes = 0,
-                            const std::vector<int> & bankless = {}) {
+                            const std::vector<int> & bankless = {}, size_t spare_bytes = 0) {
         if (state_ != State::Idle && state_ != State::Refilled) throw std::logic_error("BankLedger::borrow: previous request not refilled");
         const auto lru = ops_.lru_layers();
         std::vector<size_t> bytes; for (int l : lru) bytes.push_back(ops_.bank_bytes(l));
@@ -187,7 +187,8 @@ public:
         // not fit, release the next least recently used bank instead of failing a few MB short (GB10: 12789 MB needed,
         // 12785 MB free after 2 banks)
         size_t next = size_t(k);
-        while (ops_.free_bytes() < need_bytes && mode != BorrowMode::Count && next < lru.size()) {
+        // spare_bytes: room above the plan a borrow also leaves (what the plan does not count); never a reason to fail
+        while (ops_.free_bytes() < need_bytes + spare_bytes && mode != BorrowMode::Count && next < lru.size()) {
             const int l = lru[next++]; borrowed_.push_back(l); borrowed_bytes_ += ops_.bank_bytes(l); ops_.release(l);
         }
         for (int l : bankless) if (!borrowed(l)) borrowed_.push_back(l);
