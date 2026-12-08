@@ -34,7 +34,7 @@ models). Steps, in order:
      ytan2000/tqllm:latest
    ```
    The server fits the KV cache and context to the free memory by itself and prints what it chose. On a 16 GB GPU
-   use `-e CONTEXT=16384 -e KV_FORMAT=tq3`. Without Docker: build `tqserve` from source (README, "Build").
+   use `-e CONTEXT=16384 -e KV_FORMAT=tq3`. Without Docker: build `tqserve` from source (docs/guides/quickstart.md).
 4. **Check it.** `curl -s http://localhost:8086/health` must answer `{"status":"ok",...}`; then
    ```bash
    curl http://localhost:8086/v1/chat/completions -H 'Content-Type: application/json' \

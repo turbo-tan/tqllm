@@ -7,12 +7,16 @@
 
 # tqLLM
 
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-davidytan2000-BD5FFF?logo=buymeacoffee&logoColor=white)](https://www.buymeacoffee.com/davidytan2000) [![GoFundMe](https://img.shields.io/badge/GoFundMe-support%20TQLLM-00B964?logo=gofundme&logoColor=white)](https://gofund.me/0f79d4274)
+**Run big open models fast on your own GPU.** One C++ program for NVIDIA (CUDA) and Apple Silicon (Metal): an
+OpenAI-compatible server, a chat page and a live monitor.
 
-A C++ inference engine for Qwen and other open models on your own GPU: NVIDIA (CUDA) and Apple Silicon (Metal), with an
-OpenAI-compatible server, a chat page and a live monitor in one program.
+[![Release](https://img.shields.io/github/v/release/turbo-tan/tqllm)](https://github.com/turbo-tan/tqllm/releases/latest) [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-davidytan2000-BD5FFF?logo=buymeacoffee&logoColor=white)](https://www.buymeacoffee.com/davidytan2000) [![GoFundMe](https://img.shields.io/badge/GoFundMe-support%20TQLLM-00B964?logo=gofundme&logoColor=white)](https://gofund.me/0f79d4274)
 
-[Quick start](docs/guides/quickstart.md) | [Supported models](docs/SUPPORTED.md) | [Documentation](docs/README.md) | [Benchmarks](docs/BENCHMARKS.md) | [What's new](CHANGELOG.md)
+[Install](#install-and-run) | [Models](#models) | [Supported hardware](docs/SUPPORTED.md) | [Documentation](docs/README.md) | [Benchmarks](docs/BENCHMARKS.md) | [What's new](CHANGELOG.md)
+
+Qwen4-35B-A3B (Unsloth UD-IQ4_XS) on one RTX 3090, exact mode, MTP drafting: short prompts decode at **420 tok/s** on
+code and **300 tok/s** on prose, and a **261K-token** prompt gets its first token in **48 s**
+([method, every length, and Strata beside it](docs/BENCHMARKS.md)).
 
 ## Install and run
 
@@ -26,12 +30,18 @@ tqllm                                            # starts the server; the first 
 **Linux** (RTX 30 / 40 / 50 or GB10, driver 580+, Ubuntu 22.04 or newer):
 
 ```sh
+sudo apt install python3-venv                    # once, on a fresh Ubuntu
 python3 -m venv ~/tqllm && . ~/tqllm/bin/activate
 pip install tqllm
 tqllm serve                                      # downloads Qwen3.8-27B on the first run
 ```
 
-Then open [localhost:8086](http://localhost:8086/) to chat, or point your app at `http://localhost:8086/v1`.
+Then open [localhost:8086](http://localhost:8086/) to chat, or point your app at `http://localhost:8086/v1`:
+
+```sh
+curl http://localhost:8086/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Explain a hash map."}],"max_tokens":128}'
+```
 
 Also: [Docker, source build and your own GGUF](docs/guides/quickstart.md) | [Windows](docs/guides/windows.md) | [Mac guide](docs/guides/mac.md)
 
@@ -48,8 +58,15 @@ Also: [Docker, source build and your own GGUF](docs/guides/quickstart.md) | [Win
 
 ## Models
 
-Qwen4-35B-A3B, Qwen3.8 / 3.6 / 3.5 27B, Qwen3.8-Flash-Next, Inkling-2-Mini, GLM-5.3-Flash and MiniMax-M3.1-Flash.
-Which files, which hardware, memory use and what was checked: **[Supported models](docs/SUPPORTED.md)**.
+| Model | Runs on | Get it |
+|---|---|---|
+| Qwen4-35B-A3B | RTX 3090, Tesla V100 16 GB, Apple Silicon | [Unsloth GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-IQ4_XS) |
+| Qwen3.8-27B | NVIDIA 16 GB and up, GB10, Apple Silicon | downloaded by `tqllm`; [files](https://huggingface.co/YTan2000/Qwen3.8-27B-TQ) |
+| Qwen3.8-Flash-Next (125B MoE) | 24 GB GPU + 64 GB RAM, GB10 | `tqllm serve --flash-next`; [files](https://huggingface.co/YTan2000/Qwen3.8-Flash-Next-tqLLM) |
+| Inkling-2-Mini | NVIDIA 16 GB and up, GB10, Apple Silicon, RX 580 (Vulkan) | [guide](docs/models/inkling2.md) |
+| GLM-5.3-Flash, MiniMax-M3.1-Flash | one GB10 | [guide](docs/guides/gb10-big-moe.md) |
+
+File formats, GPU memory use and what each check covered: **[Supported models](docs/SUPPORTED.md)**.
 Not sure what fits your card? [Choose a setup](docs/guides/choose-your-setup.md).
 
 ## Contribute and credits

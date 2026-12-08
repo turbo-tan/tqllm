@@ -561,7 +561,7 @@ def main(argv=None):
         extra = without(args, "--port")
         if not ensure_server(port, lambda p: start_background(p, mac, native, extra)):
             print(f"tqllm: a server already answers on port {port} (tqllm stop ends one tqllm started)")
-        print(f"tqllm: serving http://127.0.0.1:{port}/v1 (monitor: http://127.0.0.1:{port}/); stop: tqllm stop; log: {state_dir() / 'server.log'}")
+        print(f"tqllm: serving http://127.0.0.1:{port}/v1 (chat: http://127.0.0.1:{port}/, monitor: /monitor); stop: tqllm stop; log: {state_dir() / 'server.log'}")
         return 0
     if cmd in AGENTS:
         port = int(option(rest, "--port", PORT))
