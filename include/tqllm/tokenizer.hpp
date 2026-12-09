@@ -49,6 +49,7 @@ private:
     bool marks_in_letters_ = false;  // Qwen3.5 pre-tokenizer: \p{M} joins letter runs
     bool o200k_ = false;             // MiniMax-M3 pre-tokenizer: o200k-style case-aware letter runs
     bool digits3_ = false;           // GLM-4 / GLM-5 pre-tokenizer: digit runs of up to 3
+    bool spm_ = false;               // Nanbeige (pre "nanbeige"): Llama-style BPE, Metaspace pre-tokenizer, <0xXX> byte fallback
     bool ignore_merges_ = false;     // Qwen4 (pre "qwen4", tiktoken-style): a pre-token that is a vocabulary piece is one token
     std::vector<std::tuple<uint32_t, uint32_t, uint8_t>> case_ranges_;  // 16 = Lu / Lt, 32 = Ll
     uint8_t letter_case(uint32_t cp) const;
@@ -57,6 +58,7 @@ private:
     void load_gguf(const std::string & path);
     std::vector<std::string> pretokenize(const std::string & text) const;
     std::vector<uint32_t> encode_piece(const std::string & piece, std::vector<uint32_t> * lens = nullptr) const;
+    std::vector<uint32_t> encode_spm(const std::string & text, bool at_start) const;
     std::vector<uint32_t> merge_piece(const std::string & piece, std::vector<uint32_t> * lens) const;
     // BPE result per pre-token piece (ids and the bytes each covers): words repeat, the merge loop is the tokenizer's
     // cost. Shared by copies; readers in parallel (tqserve request threads).

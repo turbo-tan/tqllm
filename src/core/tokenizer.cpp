@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "tqllm/tokenizer.hpp"
 
 #include <thread>
@@ -82,8 +83,8 @@ void Tokenizer::load_gguf(const std::string & path) {
         return it->second;
     };
     const auto & pre = key("tokenizer.ggml.pre").str;
-    if (key("tokenizer.ggml.model").str != "gpt2" || (pre != "qwen2" && pre != "qwen35" && pre != "qwen4" && pre != "minimax-m3" && pre != "inkling2" && pre != "glm4"))
-        throw std::runtime_error("GGUF tokenizer differs from the implemented Qwen byte-level BPE (pre " + pre + "); pass --tokenizer");
+    if (key("tokenizer.ggml.model").str != "gpt2" || (pre != "qwen2" && pre != "qwen35" && pre != "qwen4" && pre != "minimax-m3" && pre != "inkling2" && pre != "glm4" && pre != "nanbeige"))
+        throw std::runtime_error("GGUF tokenizer differs from the implemented byte-level / Nanbeige BPE (pre " + pre + "); pass --tokenizer");
     const auto & tokens = key("tokenizer.ggml.tokens").strs;
     const auto & types = key("tokenizer.ggml.token_type").arr;
     const auto & merges = key("tokenizer.ggml.merges").strs;
@@ -110,6 +111,7 @@ void Tokenizer::load_gguf(const std::string & path) {
     unicode_ranges_.assign(std::begin(ranges), std::end(ranges));
     marks_in_letters_ = pre == "qwen35" || pre == "qwen4";  // Qwen4: Qwen3.5's split + ignore_merges (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35)
     ignore_merges_ = pre == "qwen4";
+    spm_ = pre == "nanbeige";
     o200k_ = pre == "minimax-m3" || pre == "inkling2";  // Inkling-2's tokenizer.json Split regex is the same (Isolated, ByteLevel without its own)
     digits3_ = pre == "glm4";
     static const std::tuple<uint32_t, uint32_t, uint8_t> cases[] = {
@@ -271,8 +273,19 @@ std::vector<uint32_t> Tokenizer::merge_piece(const std::string & piece, std::vec
             return {it->second};
         }
     }
-    std::vector<Sym> sy(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) { append_utf8(sy[i].s, byte_to_code(static_cast<unsigned char>(piece[i]))); sy[i].prev = i - 1; sy[i].next = i + 1 < n ? i + 1 : -1; sy[i].ver = 0; }
+    std::vector<Sym> sy;
+    if (spm_) {  // symbols are the UTF-8 characters of the text itself (no byte-to-unicode map)
+        for (size_t i = 0; i < piece.size();) {
+            size_t j = i + 1;
+            while (j < piece.size() && (static_cast<unsigned char>(piece[j]) & 0xC0) == 0x80) ++j;
+            sy.push_back({piece.substr(i, j - i), 0, 0, 0}); i = j;
+        }
+        const int m = int(sy.size());
+        for (int i = 0; i < m; ++i) { sy[i].prev = i - 1; sy[i].next = i + 1 < m ? i + 1 : -1; }
+    } else {
+        sy.resize(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) { append_utf8(sy[i].s, byte_to_code(static_cast<unsigned char>(piece[i]))); sy[i].prev = i - 1; sy[i].next = i + 1 < n ? i + 1 : -1; sy[i].ver = 0; }
+    }
     struct Cand { uint32_t rank; int at; uint32_t vl, vr; };
     auto later = [](const Cand & a, const Cand & b) { return a.rank != b.rank ? a.rank > b.rank : a.at > b.at; };
     std::priority_queue<Cand, std::vector<Cand>, decltype(later)> q(later);
@@ -283,7 +296,7 @@ std::vector<uint32_t> Tokenizer::merge_piece(const std::string & piece, std::vec
         key = sy[i].s; key += char(0); key += sy[j].s;
         if (const auto it = merge_rank_.find(key); it != merge_rank_.end()) q.push({it->second, i, sy[i].ver, sy[j].ver});
     };
-    for (int i = 0; i + 1 < n; ++i) push(i);
+    for (int i = 0; i + 1 < int(sy.size()); ++i) push(i);
     while (!q.empty()) {
         const Cand c = q.top(); q.pop();
         const int i = c.at, j = sy[i].next;
@@ -295,9 +308,20 @@ std::vector<uint32_t> Tokenizer::merge_piece(const std::string & piece, std::vec
         push(i);
     }
     std::vector<uint32_t> ids;
-    for (int i = n ? 0 : -1; i >= 0; i = sy[i].next) {
+    for (int i = sy.empty() ? -1 : 0; i >= 0; i = sy[i].next) {
         const auto & s = sy[i].s;
         const auto it = piece_to_id_.find(s);
+        if (it == piece_to_id_.end() && spm_) {  // byte fallback: one <0xXX> piece per byte
+            for (unsigned char ch : s) {
+                char name[8]; std::snprintf(name, sizeof name, "<0x%02X>", ch);
+                const auto b = piece_to_id_.find(name);
+                if (b == piece_to_id_.end()) throw std::runtime_error(std::string("tokenizer has no byte-fallback piece ") + name);
+                ids.push_back(b->second);
+                if (lens) lens->push_back(0);
+            }
+            if (lens) { uint32_t m = 0; for (unsigned char ch : s) m += (ch & 0xC0) != 0x80; lens->back() = m; }
+            continue;
+        }
         if (it == piece_to_id_.end()) throw std::runtime_error("tokenizer has no byte-fallback piece for \"" + s + "\"");
         ids.push_back(it->second);
         if (lens) { uint32_t m = 0; for (unsigned char ch : s) m += (ch & 0xC0) != 0x80; lens->push_back(m); }
@@ -305,13 +329,26 @@ std::vector<uint32_t> Tokenizer::merge_piece(const std::string & piece, std::vec
     return ids;
 }
 
+// Metaspace (prepend_scheme "first", split false): spaces become U+2581 and the text start gets one; the whole
+// segment is one BPE word. A segment after a special token gets no prefix.
+std::vector<uint32_t> Tokenizer::encode_spm(const std::string & text, bool at_start) const {
+    static const std::string kSp = "\xE2\x96\x81";
+    std::string m = at_start && (text.empty() || text[0] != ' ') ? kSp : std::string();  // HF: no prefix when the text already starts with one
+    for (char c : text) { if (c == ' ') m += kSp; else m.push_back(c); }
+    return encode_piece(m);
+}
+
 std::vector<uint32_t> Tokenizer::encode(const std::string & text) const {
     std::vector<uint32_t> ids; size_t cursor=0;
     while(cursor<text.size()) {
         size_t pos=std::string::npos, end=0; std::string found;
         for(const auto & [sp,id]:special_to_id_){(void)id;auto p=text.find(sp,cursor);if(p<pos){pos=p;end=p+sp.size();found=sp;}}
-        if(pos==std::string::npos){for(const auto & part:pretokenize(text.substr(cursor))){auto x=encode_piece(part);ids.insert(ids.end(),x.begin(),x.end());}break;}
-        if(pos>cursor) for(const auto & part:pretokenize(text.substr(cursor,pos-cursor))){auto x=encode_piece(part);ids.insert(ids.end(),x.begin(),x.end());}
+        if(pos==std::string::npos){
+            if(spm_){auto x=encode_spm(text.substr(cursor),cursor==0);ids.insert(ids.end(),x.begin(),x.end());break;}
+            for(const auto & part:pretokenize(text.substr(cursor))){auto x=encode_piece(part);ids.insert(ids.end(),x.begin(),x.end());}break;}
+        if(pos>cursor){
+            if(spm_){auto x=encode_spm(text.substr(cursor,pos-cursor),cursor==0);ids.insert(ids.end(),x.begin(),x.end());}
+            else for(const auto & part:pretokenize(text.substr(cursor,pos-cursor))){auto x=encode_piece(part);ids.insert(ids.end(),x.begin(),x.end());}}
         ids.push_back(special_to_id_.at(found)); cursor=end;
     }
     return ids;
@@ -321,7 +358,9 @@ std::vector<uint32_t> Tokenizer::encode(const std::string & text, Specials speci
     if (specials == Specials::all && !offsets) return encode(text);
     std::vector<uint32_t> ids, lens; size_t cursor=0;
     if (offsets) offsets->clear();
+    if (spm_ && offsets) throw std::runtime_error("tokenizer: byte offsets are not supported for the Nanbeige tokenizer");
     auto plain=[&](size_t from, size_t to){
+        if (spm_) { auto x=encode_spm(text.substr(from,to-from),from==0); ids.insert(ids.end(),x.begin(),x.end()); return; }
         size_t at=from;
         for(const auto & part:pretokenize(text.substr(from,to-from))){
             lens.clear(); auto x=encode_piece(part,&lens); ids.insert(ids.end(),x.begin(),x.end());
@@ -363,6 +402,11 @@ size_t Tokenizer::warm_cache(unsigned threads) const {
 std::string Tokenizer::decode(const std::vector<uint32_t> & ids) const {
     std::string out;
     for(uint32_t id:ids){if(id>=id_to_piece_.size()||id_to_piece_[id].empty())continue; const auto & s=id_to_piece_[id]; bool special=false;for(const auto & p:special_to_id_)if(p.first==s){special=true;break;} if(special)continue;
+        if(spm_){
+            if(s.size()==6&&s.compare(0,3,"<0x")==0&&s[5]=='>'){out.push_back(char(std::stoi(s.substr(3,2),nullptr,16)));continue;}
+            for(size_t k=0;k<s.size();){if(s.compare(k,3,"\xE2\x96\x81")==0){out.push_back(' ');k+=3;}else out.push_back(s[k++]);}
+            continue;
+        }
         for(const auto & r:runes(s)){int b=code_to_byte(r.cp);if(b>=0)out.push_back(char(b));}
     }
     return out;

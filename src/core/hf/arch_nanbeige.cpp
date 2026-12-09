@@ -1,8 +1,9 @@
 // Nanbeige4.x (NanbeigeForCausalLM, Nanbeige/Nanbeige4.3-3B): the folder as published, BF16 as stored, in the engine's
-// tensor names (src/models/nanbeige/nanbeige4/nanbeige_config.hpp holds the schema). The tokenizer is SentencePiece
-// (tokenizer.model): it is added with the SentencePiece component, not here.
+// tensor names (src/models/nanbeige/nanbeige4/nanbeige_config.hpp holds the schema). The tokenizer is the folder's
+// tokenizer.json (Llama-style BPE, Metaspace, byte fallback; pre "nanbeige" in src/core/tokenizer.cpp).
 #include "hf_arch.hpp"
 
+#include <filesystem>
 #include <string>
 
 namespace tqllm {
@@ -28,6 +29,8 @@ void hf_map_nanbeige(const HfFolder & h, GgufFile & f) {
     key("vocab_size", h.num("vocab_size"));
     key("loop.num_passes", loops);
     key("loop.norm_each_pass", skip ? 0 : 1);
+
+    if (std::filesystem::exists(h.dir() / "tokenizer.json")) h.tokenizer(f, "nanbeige", uint64_t(h.num("vocab_size")));  // the schema test folders carry none
 
     auto & T = f.tensors;
     T["token_embd.weight"] = h.plain("model.embed_tokens.weight");

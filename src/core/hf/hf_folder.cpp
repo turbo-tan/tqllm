@@ -295,6 +295,7 @@ void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab) 
     special("bos_token", "tokenizer.ggml.bos_token_id");
     special("pad_token", "tokenizer.ggml.padding_token_id");
     if (fs::exists(dir_ / "chat_template.jinja")) f.kv["tokenizer.chat_template"].str = slurp(dir_ / "chat_template.jinja");
+    else if (const Json * ct = c.get("chat_template"); ct && ct->kind == Json::String) f.kv["tokenizer.chat_template"].str = ct->str;
 }
 
 // ---- MLX affine 4-bit (group 32) ----
