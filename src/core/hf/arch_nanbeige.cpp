@@ -3,7 +3,11 @@
 // tokenizer.json (Llama-style BPE, Metaspace, byte fallback; pre "nanbeige" in src/core/tokenizer.cpp).
 #include "hf_arch.hpp"
 
+#include "gguf.hpp"
+
 #include <filesystem>
+#include <regex>
+#include <stdexcept>
 #include <string>
 
 namespace tqllm {
@@ -47,6 +51,21 @@ void hf_map_nanbeige(const HfFolder & h, GgufFile & f) {
         T[d + "ffn_gate.weight"] = h.matrix(s + "mlp.gate_proj");
         T[d + "ffn_up.weight"] = h.matrix(s + "mlp.up_proj");
         T[d + "ffn_down.weight"] = h.matrix(s + "mlp.down_proj");
+    }
+    // tqt_dense.gguf in the folder (optional, tools/convert/nanbeige/tqt_quant.py): the dense matrices as TQT (type 306, TQ4's rotated basis)
+    const std::filesystem::path overlay = h.dir() / "tqt_dense.gguf";
+    if (std::filesystem::exists(overlay)) {
+        const GgufFile o = gguf_open(overlay.string());
+        for (const auto & [name, t] : o.tensors) {
+            auto it = T.find(name);
+            if (it == T.end()) throw std::runtime_error("nanbeige: tqt_dense.gguf tensor " + name + " is not a tensor of the model");
+            if (t.type != GGML_TQT) throw std::runtime_error("nanbeige: tqt_dense.gguf tensor " + name + " is not TQT");
+            if (t.ne != it->second.ne) throw std::runtime_error("nanbeige: tqt_dense.gguf tensor " + name + " has another shape");
+            GgufTensor g = t;
+            g.file = overlay.string();
+            it->second = g;
+        }
+        if (o.kv.count("tqllm.tqt.code")) f.kv["tqllm.tqt.code"] = o.kv.at("tqllm.tqt.code");
     }
 }
 

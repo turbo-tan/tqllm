@@ -6,6 +6,8 @@
 #include "engine.hpp"
 #include "nanbeige_config.hpp"
 #include "nanbeige_kernels.cuh"
+#include "quant_kernels.cuh"
+#include "weight_format.hpp"
 #include "token_sampling.hpp"
 #include "tqllm/tokenizer.hpp"
 
@@ -45,7 +47,13 @@ struct Buf {
 
 uint16_t f32_to_bf16(float f) { uint32_t u; std::memcpy(&u, &f, 4); return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }
 
-struct Layer { Buf q, k, v, o, gate, up, down, attn_norm, ffn_norm; };
+// A projection: dense (BF16, or FP16 on compute capability < 8) in `dense`, or a TQT matrix (`m`, codes and scales in the engine's pool)
+struct Wm {
+    Buf dense;
+    Mat m;
+    bool tq = false;
+};
+struct Layer { Wm q, k, v, o, gate, up, down; Buf attn_norm, ffn_norm; };
 
 struct NanbeigeEngine final : Engine {
     NanbeigeConfig cfg;
@@ -54,7 +62,10 @@ struct NanbeigeEngine final : Engine {
     cudaStream_t stream{};
     cublasHandle_t blas{};
     Tokenizer tok_;
-    Buf embd_, head_, out_norm_;
+    Buf embd_, out_norm_;
+    Wm head_;
+    std::vector<Buf> pool_;  // device memory of the TQT matrices
+    Buf xr_, dq_;  // rotated FP16 input of a TQT matrix; FP16 copy of one when the format has no GEMM
     std::vector<Layer> layer_;
     std::vector<Buf> kc_, vc_;  // [pass * layers + layer]: context x kv_heads * head_dim
     Buf x_, norm_, q_, k_, v_, attn_, proj_, gate_, up_, mlp_, logits_, part_, dpos_, tokens_;
@@ -110,17 +121,35 @@ struct NanbeigeEngine final : Engine {
         std::vector<uint16_t> h(n); for (uint64_t i = 0; i < n; ++i) h[i] = f32_to_bf16(fl[i]);
         Buf b(n * 2); ck(cudaMemcpy(b.p, h.data(), n * 2, cudaMemcpyHostToDevice)); return b;
     }
+    Wm matrix(const GgufFile & f, const std::string & name) {
+        const auto & t = f.tensors.at(name);
+        Wm w;
+        if (t.type == GGML_TQT) {
+            const WeightFormat * fmt = weight_format(GGML_TQT);
+            if (!fmt || fmt->basis() != Basis::Tq4Rot128) throw std::runtime_error("nanbeige: no TQT weight format");
+            const std::vector<char> raw = f.read(t);
+            const Upload up = [this](const void * host, size_t bytes) -> const void * {
+                Buf b(bytes); ck(cudaMemcpy(b.p, host, bytes, cudaMemcpyHostToDevice));
+                const void * p = b.p; pool_.push_back(std::move(b)); return p;
+            };
+            w.m = fmt->load(raw, int(t.ne[1]), int(t.ne[0]), up, stream);
+            w.tq = true;
+            return w;
+        }
+        w.dense = upload(f, name, true);
+        return w;
+    }
     void load(const GgufFile & f) {
         embd_ = upload(f, "token_embd.weight", false);  // gathered, never a GEMM operand
-        head_ = upload(f, "output.weight", true);
+        head_ = matrix(f, "output.weight");
         out_norm_ = upload(f, "output_norm.weight", false);
         layer_.resize(size_t(cfg.layers));
         for (int l = 0; l < cfg.layers; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
             auto & L = layer_[size_t(l)];
-            L.q = upload(f, p + "attn_q.weight", true); L.k = upload(f, p + "attn_k.weight", true); L.v = upload(f, p + "attn_v.weight", true);
-            L.o = upload(f, p + "attn_output.weight", true); L.gate = upload(f, p + "ffn_gate.weight", true);
-            L.up = upload(f, p + "ffn_up.weight", true); L.down = upload(f, p + "ffn_down.weight", true);
+            L.q = matrix(f, p + "attn_q.weight"); L.k = matrix(f, p + "attn_k.weight"); L.v = matrix(f, p + "attn_v.weight");
+            L.o = matrix(f, p + "attn_output.weight"); L.gate = matrix(f, p + "ffn_gate.weight");
+            L.up = matrix(f, p + "ffn_up.weight"); L.down = matrix(f, p + "ffn_down.weight");
             L.attn_norm = upload(f, p + "attn_norm.weight", false); L.ffn_norm = upload(f, p + "ffn_norm.weight", false);
         }
     }
@@ -130,13 +159,29 @@ struct NanbeigeEngine final : Engine {
         attn_ = Buf(R * QD * 2); proj_ = Buf(R * H * 2); gate_ = Buf(R * FF * 2); up_ = Buf(R * FF * 2); mlp_ = Buf(R * FF * 2);
         logits_ = Buf(size_t(cfg.vocab) * 4); dpos_ = Buf(sizeof(int)); tokens_ = Buf(R * sizeof(uint32_t));
         part_ = Buf(size_t(tqllm_cuda::attention_gen_partial_floats(cfg.heads, int(context_), rows_)) * 4);
-        if (fp16_) { in16_ = Buf(R * std::max({H, QD, FF}) * 2); out16_ = Buf(R * std::max({QD, FF, H}) * 2); }
+        in16_ = Buf(R * std::max({H, QD, FF}) * 2); out16_ = Buf(R * std::max({QD, FF, H}) * 2);
+        xr_ = Buf(R * std::max({H, QD, FF}) * 2); dq_ = Buf(std::max({QD * H, FF * H}) * 2);
         const size_t per = size_t(context_) * KD * 2;
         for (int i = 0; i < cfg.loops * cfg.layers; ++i) { kc_.emplace_back(per); vc_.emplace_back(per); }
     }
 
     // y[n][out] = x[n][in] * W[out][in]^T
-    void linear(const Buf & w, int out, int in, const bf16 * input, bf16 * output, int n) {
+    // TQT matrices read the input in TQ4's rotated basis: rotate() fills xr_ once for the matrices that share an input
+    void rotate(const bf16 * input, int in, int n) { tqllm_cuda::tq4_rotate_h(input, xr_.as<__half>(), in, n, stream); }
+    void linear(const Wm & wm, int out, int in, const bf16 * input, bf16 * output, int n) {
+        if (wm.tq) {
+            const WeightFormat * fmt = wm.m.fmt;
+            const __half * xr = xr_.as<__half>();
+            if (n <= fmt->max_matvec_cols()) { fmt->matvec(wm.m, xr, output, n, stream); return; }
+            if (fmt->has_gemm()) { fmt->gemm(wm.m, xr, output, n, stream); return; }
+            const float a = 1.f, b = 0.f;
+            fmt->dequant_h(wm.m, dq_.as<__half>(), stream);
+            cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &a, dq_.p, CUDA_R_16F, in, xr_.p, CUDA_R_16F, in, &b, out16_.p, CUDA_R_16F, out,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            nk::f16_to_bf16(out16_.as<__half>(), output, size_t(n) * out, stream);
+            return;
+        }
+        const Buf & w = wm.dense;
         const float a = 1.f, b = 0.f;
         if (fp16_) {
             nk::bf16_to_f16(input, in16_.as<__half>(), size_t(n) * in, stream);
@@ -167,15 +212,19 @@ struct NanbeigeEngine final : Engine {
                 const auto & L = layer_[size_t(l)];
                 bf16 * kc = kc_[size_t(pass * cfg.layers + l)].as<bf16>(), * vc = vc_[size_t(pass * cfg.layers + l)].as<bf16>();
                 nk::rms(x, L.attn_norm.as<bf16>(), nr, n, H, cfg.eps, stream);
+                if (L.q.tq) rotate(nr, H, n);
                 linear(L.q, QD, H, nr, q, n); linear(L.k, KD, H, nr, k, n); linear(L.v, KD, H, nr, v, n);
                 nk::rope(q, n, NH, HD, dp, cfg.rope_base, stream); nk::rope(k, n, NKV, HD, dp, cfg.rope_base, stream);
                 nk::cache_write(k, v, kc, vc, n, KD, dp, stream);
                 tqllm_cuda::attention_gen128(q, kc, vc, at, part_.as<float>(), dp, n, seq_max, NH, NKV, scale, true, 0, stream);
+                if (L.o.tq) rotate(at, QD, n);
                 linear(L.o, H, QD, at, pr, n);
                 nk::residual(x, pr, size_t(n) * H, stream);
                 nk::rms(x, L.ffn_norm.as<bf16>(), nr, n, H, cfg.eps, stream);
+                if (L.gate.tq) rotate(nr, H, n);
                 linear(L.gate, FF, H, nr, gate_.as<bf16>(), n); linear(L.up, FF, H, nr, up_.as<bf16>(), n);
                 nk::swiglu(gate_.as<bf16>(), up_.as<bf16>(), mlp_.as<bf16>(), size_t(n) * FF, stream);
+                if (L.down.tq) rotate(mlp_.as<bf16>(), FF, n);
                 linear(L.down, H, FF, mlp_.as<bf16>(), pr, n);
                 nk::residual(x, pr, size_t(n) * H, stream);
             }
@@ -184,13 +233,18 @@ struct NanbeigeEngine final : Engine {
         if (!head) return;
         const bf16 * last = x + size_t(n - 1) * H;
         const float a = 1.f, b = 0.f;
+        if (head_.tq) {
+            rotate(last, H, 1);
+            head_.m.fmt->matvec_f32(head_.m, xr_.as<__half>(), logits_.as<float>(), 1, stream);
+            return;
+        }
         if (fp16_) {
             nk::bf16_to_f16(last, in16_.as<__half>(), size_t(H), stream);
-            cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cfg.vocab, 1, H, &a, head_.p, CUDA_R_16F, H, in16_.p, CUDA_R_16F, H, &b, logits_.p, CUDA_R_32F, cfg.vocab,
+            cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cfg.vocab, 1, H, &a, head_.dense.p, CUDA_R_16F, H, in16_.p, CUDA_R_16F, H, &b, logits_.p, CUDA_R_32F, cfg.vocab,
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
             return;
         }
-        cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cfg.vocab, 1, H, &a, head_.p, CUDA_R_16BF, H, last, CUDA_R_16BF, H, &b, logits_.p, CUDA_R_32F, cfg.vocab,
+        cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cfg.vocab, 1, H, &a, head_.dense.p, CUDA_R_16BF, H, last, CUDA_R_16BF, H, &b, logits_.p, CUDA_R_32F, cfg.vocab,
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 
