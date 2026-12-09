@@ -2,6 +2,7 @@
 // Kernels of the Nanbeige4 engine: BF16 activations, FP32 accumulation, one token or nq consecutive tokens (rows).
 #include <cstdint>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace tqllm_nanbeige {
@@ -16,5 +17,7 @@ void rope(bf16 * x, int rows, int heads, int dim, const int * dpos, float theta,
 void cache_write(const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, int rows, int kvd, const int * dpos, cudaStream_t);
 void residual(bf16 * x, const bf16 * y, size_t n, cudaStream_t);
 void swiglu(const bf16 * gate, const bf16 * up, bf16 * y, size_t n, cudaStream_t);
+void bf16_to_f16(const bf16 * x, __half * y, size_t n, cudaStream_t);
+void f16_to_bf16(const __half * x, bf16 * y, size_t n, cudaStream_t);
 void bf16_to_f32(const bf16 * x, float * y, size_t n, cudaStream_t);
 }  // namespace tqllm_nanbeige

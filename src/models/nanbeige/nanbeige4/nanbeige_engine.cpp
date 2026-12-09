@@ -11,6 +11,7 @@
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -61,13 +62,16 @@ struct NanbeigeEngine final : Engine {
     struct Gen { uint32_t tok = 0, pos = 0, count = 0; std::vector<uint32_t> out; bool done = true; std::chrono::steady_clock::time_point t1; uint64_t prefill_us = 0, steps = 0; } gen_;
     SamplingParams sp_;
     bool ignore_eos_ = false;
+    bool fp16_ = false;  // compute capability < 8 (V100): FP16 weights and GEMMs, BF16 activations elsewhere
+    Buf in16_, out16_;
     std::mt19937_64 rng_{0};
 
     NanbeigeEngine(const std::string & path, const std::string & tokpath, uint32_t ctx) : context_(ctx) {
         if (!context_) throw std::invalid_argument("context must be positive");
         int dev = 0; cudaDeviceProp prop{};
         ck(cudaGetDevice(&dev)); ck(cudaGetDeviceProperties(&prop, dev));
-        if (prop.major < 8) throw std::runtime_error("Nanbeige BF16 needs compute capability 8.0 or newer");
+        if (prop.major < 7) throw std::runtime_error("Nanbeige needs compute capability 7.0 (FP16) or newer");
+        fp16_ = prop.major < 8;
         ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         try {
             cb(cublasCreate(&blas)); cb(cublasSetStream(blas, stream)); cb(cublasSetMathMode(blas, CUBLAS_TENSOR_OP_MATH));
@@ -90,6 +94,16 @@ struct NanbeigeEngine final : Engine {
         const auto & t = f.tensors.at(name);
         std::vector<char> raw = f.read(t);
         uint64_t n = 1; for (auto d : t.ne) n *= d;
+        if (t.type == GGML_BF16 && fp16_ && matrix) {
+            const uint16_t * w = reinterpret_cast<const uint16_t *>(raw.data());
+            std::vector<__half> h(n);
+            for (uint64_t i = 0; i < n; ++i) {
+                uint32_t u = uint32_t(w[i]) << 16; float f; std::memcpy(&f, &u, 4);
+                if (!(std::fabs(f) < 65504.f)) throw std::runtime_error("nanbeige: " + name + " has a weight outside the FP16 range");
+                h[i] = __float2half_rn(f);
+            }
+            Buf b(n * 2); ck(cudaMemcpy(b.p, h.data(), n * 2, cudaMemcpyHostToDevice)); return b;
+        }
         if (t.type == GGML_BF16) { Buf b(raw.size()); ck(cudaMemcpy(b.p, raw.data(), raw.size(), cudaMemcpyHostToDevice)); return b; }
         if (matrix) throw std::runtime_error("nanbeige: " + name + " is not BF16 (quantised weights are not wired yet)");
         std::vector<float> fl(n); dequantize_host(t.type, raw.data(), fl.data(), int64_t(n));
@@ -97,7 +111,7 @@ struct NanbeigeEngine final : Engine {
         Buf b(n * 2); ck(cudaMemcpy(b.p, h.data(), n * 2, cudaMemcpyHostToDevice)); return b;
     }
     void load(const GgufFile & f) {
-        embd_ = upload(f, "token_embd.weight", true);
+        embd_ = upload(f, "token_embd.weight", false);  // gathered, never a GEMM operand
         head_ = upload(f, "output.weight", true);
         out_norm_ = upload(f, "output_norm.weight", false);
         layer_.resize(size_t(cfg.layers));
@@ -116,6 +130,7 @@ struct NanbeigeEngine final : Engine {
         attn_ = Buf(R * QD * 2); proj_ = Buf(R * H * 2); gate_ = Buf(R * FF * 2); up_ = Buf(R * FF * 2); mlp_ = Buf(R * FF * 2);
         logits_ = Buf(size_t(cfg.vocab) * 4); dpos_ = Buf(sizeof(int)); tokens_ = Buf(R * sizeof(uint32_t));
         part_ = Buf(size_t(tqllm_cuda::attention_gen_partial_floats(cfg.heads, int(context_), rows_)) * 4);
+        if (fp16_) { in16_ = Buf(R * std::max({H, QD, FF}) * 2); out16_ = Buf(R * std::max({QD, FF, H}) * 2); }
         const size_t per = size_t(context_) * KD * 2;
         for (int i = 0; i < cfg.loops * cfg.layers; ++i) { kc_.emplace_back(per); vc_.emplace_back(per); }
     }
@@ -123,6 +138,13 @@ struct NanbeigeEngine final : Engine {
     // y[n][out] = x[n][in] * W[out][in]^T
     void linear(const Buf & w, int out, int in, const bf16 * input, bf16 * output, int n) {
         const float a = 1.f, b = 0.f;
+        if (fp16_) {
+            nk::bf16_to_f16(input, in16_.as<__half>(), size_t(n) * in, stream);
+            cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &a, w.p, CUDA_R_16F, in, in16_.p, CUDA_R_16F, in, &b, out16_.p, CUDA_R_16F, out,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            nk::f16_to_bf16(out16_.as<__half>(), output, size_t(n) * out, stream);
+            return;
+        }
         cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &a, w.p, CUDA_R_16BF, in, input, CUDA_R_16BF, in, &b, output, CUDA_R_16BF, out,
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
@@ -162,6 +184,12 @@ struct NanbeigeEngine final : Engine {
         if (!head) return;
         const bf16 * last = x + size_t(n - 1) * H;
         const float a = 1.f, b = 0.f;
+        if (fp16_) {
+            nk::bf16_to_f16(last, in16_.as<__half>(), size_t(H), stream);
+            cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cfg.vocab, 1, H, &a, head_.p, CUDA_R_16F, H, in16_.p, CUDA_R_16F, H, &b, logits_.p, CUDA_R_32F, cfg.vocab,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            return;
+        }
         cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cfg.vocab, 1, H, &a, head_.p, CUDA_R_16BF, H, last, CUDA_R_16BF, H, &b, logits_.p, CUDA_R_32F, cfg.vocab,
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
