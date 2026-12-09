@@ -599,7 +599,11 @@ void test_combine_norm_and_router() {
         auto [q1, k1, v1] = qwen4_attn_prep(mx::slice(all, {0,0}, {1, qdim + 2 * kdim}), qnw, knw, mx::array(&off, {1}, mx::int32), false, ah, akvh, ahd, arot, 10000000.0f, 1e-6f);
         auto ep1 = mx::max(mx::abs(mx::subtract(q1, mx::slice(q_f, {0,0,0,0}, {1,ah,1,ahd}))));
         mx::eval({eq, ek, ev, eg, ep1});
-        check(eq.item<float>() < 1e-2f, "attn_prep_q");
+        // q is BF16: one step at |v| in [2, 4) is 0.0156, so count the difference in steps of the reference value
+        auto step = mx::power(mx::array(2.0f), mx::subtract(mx::floor(mx::log2(mx::maximum(mx::abs(mx::astype(qr_ref, mx::float32)), mx::array(1.0f)))), mx::array(7.0f)));
+        const float qsteps = mx::max(mx::divide(mx::abs(mx::subtract(mx::astype(q_f, mx::float32), mx::astype(qr_ref, mx::float32))), step)).item<float>();
+        std::fprintf(stderr, "ATTN_PREP_Q max diff %g = %.2f BF16 steps\n", eq.item<float>(), qsteps);
+        check(qsteps <= 1.0f, "attn_prep_q");
         check(ek.item<float>() < 1e-2f, "attn_prep_k");
         check(ev.item<float>() == 0.0f, "attn_prep_v");
         check(eg.item<float>() < 2e-2f, "attn_gate");
