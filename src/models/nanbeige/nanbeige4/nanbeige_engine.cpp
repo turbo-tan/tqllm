@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -57,7 +58,7 @@ struct NanbeigeEngine final : Engine {
     std::vector<Buf> kc_, vc_;  // [pass * layers + layer]: context x kv_heads * head_dim
     Buf x_, norm_, q_, k_, v_, attn_, proj_, gate_, up_, mlp_, logits_, part_, dpos_, tokens_;
     std::vector<uint32_t> cached_;  // tokens whose K/V is in the cache (positions 0..)
-    struct Gen { uint32_t tok = 0, pos = 0, count = 0; std::vector<uint32_t> out; bool done = true; } gen_;
+    struct Gen { uint32_t tok = 0, pos = 0, count = 0; std::vector<uint32_t> out; bool done = true; std::chrono::steady_clock::time_point t1; uint64_t prefill_us = 0, steps = 0; } gen_;
     SamplingParams sp_;
     bool ignore_eos_ = false;
     std::mt19937_64 rng_{0};
@@ -214,6 +215,7 @@ struct NanbeigeEngine final : Engine {
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override {
         if (prompt.empty()) throw std::runtime_error("nanbeige: empty prompt");
         if (prompt.size() + 1 >= context_) throw std::runtime_error("nanbeige: the prompt fills the context");
+        const auto t0 = std::chrono::steady_clock::now();
         const uint32_t keep = prefix_reuse(0, prompt);
         cached_.resize(keep);
         run(prompt.data() + keep, int(prompt.size() - keep), keep, true);
@@ -221,6 +223,8 @@ struct NanbeigeEngine final : Engine {
         gen_ = Gen{};
         gen_.count = count; gen_.pos = uint32_t(prompt.size()); gen_.done = count == 0;
         gen_.tok = pick({});
+        gen_.t1 = std::chrono::steady_clock::now();
+        gen_.prefill_us = uint64_t(std::chrono::duration<double, std::micro>(gen_.t1 - t0).count());
     }
     bool spec_advance() override {
         if (gen_.done) return false;
@@ -231,10 +235,15 @@ struct NanbeigeEngine final : Engine {
         cached_.push_back(gen_.tok);
         ++gen_.pos;
         gen_.tok = pick(gen_.out);
+        ++gen_.steps;
         return true;
     }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
-        if (stats) for (int i = 0; i < 5; ++i) stats[i] = 0;
+        if (stats) {  // steps, drafted, accepted, decode microseconds, prefill microseconds
+            stats[0] = gen_.steps; stats[1] = 0; stats[2] = 0;
+            stats[3] = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - gen_.t1).count());
+            stats[4] = gen_.prefill_us;
+        }
         auto out = std::move(gen_.out);
         gen_ = Gen{};
         return out;
