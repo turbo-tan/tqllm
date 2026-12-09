@@ -131,6 +131,12 @@ void register_builtin_engines() {
                                                      o.self_spec, o.self_draft_adapter);  // --mtp: the DSpark head in mtp.safetensors; -md: a DFlash2 folder
                      },
                      true});  // exact: spec == plain, verify blocks == single steps
+    register_engine({"nanbeige", [](const std::filesystem::path & p) { return hf_folder_arch(p.string()) == "nanbeige"; },
+                     [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions &) {
+                         one_slot(slots, "Nanbeige4");
+                         return make_nanbeige_engine(m, t, c);
+                     },
+                     false});  // exact: the gate against the CPU reference is pending
     register_engine({"minimax", [](const std::filesystem::path & p) { return gguf_like(p) && is_minimax_gguf(p.string()); },
                      [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions & o) {
                          tqllm::require_mma("MiniMax-M3.1-Flash (CUDA engine)");
