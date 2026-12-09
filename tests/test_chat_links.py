@@ -45,6 +45,9 @@ globalThis.fetch = async (url, opts) => { calls.push([url, JSON.parse(opts.body)
   out.downStatus = status.textContent;
   state.config.tools.webHelper = 'https://evil.example';
   out.badHelper = webHelperUrl();
+  state.config.tools.webHelper = 'http://127.0.0.1:8088'; calls.length = 0; reply = () => ({ok: true, json: async () => ({url: 'u', text: 't'})});
+  await readPastedLinks('wiki https://en.wikipedia.org/wiki/Foo_(bar) and (see https://x.com/a) and https://y.com/b).');
+  out.parens = urls();
   out.block = pageContextBlock({url: 'https://a.com', title: 'T', text: 'x ```inject``` y'});
   out.appStr = appendToApiContent('hi', 'EXTRA');
   out.appParts = appendToApiContent([{type: 'text', text: 'hi'}, {type: 'image_url', image_url: {url: 'u'}}], 'EXTRA');
@@ -77,6 +80,9 @@ class ChatLinksTest(unittest.TestCase):
         self.assertIn("Private network", self.out["failStatus"])
         self.assertEqual(self.out["down"], [])
         self.assertIn("not reachable", self.out["downStatus"])
+
+    def test_parentheses_in_a_link_are_kept_only_when_balanced(self):
+        self.assertEqual(self.out["parens"], ["https://en.wikipedia.org/wiki/Foo_(bar)", "https://x.com/a", "https://y.com/b"])
 
     def test_helper_url_must_be_loopback(self):
         self.assertEqual(self.out["badHelper"], "")

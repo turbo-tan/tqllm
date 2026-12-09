@@ -526,9 +526,9 @@ body[data-preview-mode="modal"] #previewPanel{position:fixed;inset:16px;width:au
         <label class="check-row"><input type="checkbox" class="tool-chk" data-tool="engine_status"><span>engine_status - live snapshot &amp; VRAM readout</span></label>
         <label class="check-row"><input type="checkbox" class="tool-chk" data-tool="read_link"><span>read_link - read a public web page; links you paste are read automatically (needs the local web helper)</span></label>
         <label class="check-row"><input type="checkbox" class="tool-chk" data-tool="web_search"><span>web_search - search the web through the helper's SearXNG engine (the query leaves this machine)</span></label>
-        <label class="field"><span>Web helper URL (127.0.0.1 or localhost; run python3 tools/serve/webtools.py)</span><input id="cfgWebHelper" type="text" placeholder="http://127.0.0.1:8088"></label>
+        <label class="field"><span>Web helper URL (127.0.0.1 or localhost only; run python3 tools/serve/webtools.py on the same computer as this browser, and open this page from 127.0.0.1 or localhost)</span><input id="cfgWebHelper" type="text" placeholder="http://127.0.0.1:8088"></label>
       </div>
-      <label class="check-row"><input type="checkbox" id="cfgRequireApproval"><span>Require approval for custom local HTTP tools</span></label>
+      <label class="check-row"><input type="checkbox" id="cfgRequireApproval"><span>Require approval for custom local HTTP tools and for web calls the model makes (pasted links are always read)</span></label>
       <div class="cfg-box">
         <strong>Custom local HTTP tools (127.0.0.1 / localhost only)</strong>
         <div id="customToolsList" class="cfg-list"></div>
@@ -974,7 +974,12 @@ async function callWebHelper(name, args, signal) {
 
 async function readPastedLinks(text) {
   if (!state.config.tools.builtins.read_link || text.startsWith('/')) return [];
-  const urls = [...new Set((text.match(/https?:\/\/[^\s<>"')\]]+/gi) || []).map(u => u.replace(/[.,;:!?]+$/, '')))].slice(0, 3);
+  const trim = u => {
+    u = u.replace(/[.,;:!?]+$/, '');
+    while (u.endsWith(')') && u.split('(').length < u.split(')').length) u = u.slice(0, -1).replace(/[.,;:!?]+$/, '');
+    return u;
+  };
+  const urls = [...new Set((text.match(/https?:\/\/[^\s<>"'\]]+/gi) || []).map(trim))].slice(0, 3);
   const pages = [];
   for (const url of urls) {
     let host = url;
@@ -1110,6 +1115,10 @@ async function runToolCall(thread, tc, stepUi, signal) {
     }
   }
   if ((name === 'web_search' || name === 'read_link') && state.config.tools.builtins[name]) {
+    if (state.config.tools.requireApproval && stepUi) {
+      const approved = await stepUi.askApproval(signal);
+      if (!approved) return {ok: false, content: JSON.stringify({denied: true, reason: 'User denied the web request'})};
+    }
     return callWebHelper(name, args, signal);
   }
   const custom = state.config.tools.custom.find(c => c.enabled && c.name === name && isLocalHttpUrl(c.url));

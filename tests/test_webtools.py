@@ -66,7 +66,7 @@ class WebToolsTest(unittest.TestCase):
             self.assertNotIn(dropped, text)
 
     def test_private_and_non_web_targets_are_refused(self):
-        for url in ("http://127.0.0.1/", "http://localhost:8080/", "http://10.0.0.5/", "http://%s/" % ".".join(("192", "168", "1", "1")),
+        for url in ("http://127.0.0.1/", "http://localhost:8080/", "http://10.0.0.5/", "http://172.16.0.1/",
                     "http://169.254.169.254/latest/meta-data", "http://[::1]/", "http://100.64.0.1/",
                     "file:///etc/passwd", "ftp://example.com/x", "http://user:pw@example.com/", "http://printer.lan/"):
             with self.assertRaises(ValueError, msg=url):
