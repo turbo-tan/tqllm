@@ -1,0 +1,259 @@
+// Nanbeige4 GPU engine (BF16): the `layers` blocks run `loops` times on one hidden state, each pass with its own K/V.
+// One code path for n consecutive tokens (prefill chunks use cuBLAS GEMMs, decode is n = 1). One slot.
+#include "dequant.hpp"
+#include "dev_alloc.cuh"
+#include "attention_gen.cuh"
+#include "engine.hpp"
+#include "nanbeige_config.hpp"
+#include "nanbeige_kernels.cuh"
+#include "token_sampling.hpp"
+#include "tqllm/tokenizer.hpp"
+
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+#include <utility>
+
+namespace tqllm {
+namespace {
+using bf16 = __nv_bfloat16;
+namespace nk = tqllm_nanbeige;
+
+void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(std::string("nanbeige: ") + cudaGetErrorString(e)); }
+void cb(cublasStatus_t e) { if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("nanbeige: cuBLAS call failed: " + std::to_string(int(e))); }
+
+struct Buf {
+    void * p = nullptr;
+    size_t n = 0;
+    Buf() = default;
+    explicit Buf(size_t bytes) : n(bytes) { if (bytes) ck(tqllm_cuda::dev_malloc(&p, bytes)); }
+    ~Buf() { if (p) tqllm_cuda::dev_free(p); }
+    Buf(Buf && o) noexcept : p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)) {}
+    Buf & operator=(Buf && o) noexcept { if (this != &o) { if (p) tqllm_cuda::dev_free(p); p = std::exchange(o.p, nullptr); n = std::exchange(o.n, 0); } return *this; }
+    Buf(const Buf &) = delete;
+    Buf & operator=(const Buf &) = delete;
+    template <class T> T * as() const { return static_cast<T *>(p); }
+};
+
+uint16_t f32_to_bf16(float f) { uint32_t u; std::memcpy(&u, &f, 4); return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }
+
+struct Layer { Buf q, k, v, o, gate, up, down, attn_norm, ffn_norm; };
+
+struct NanbeigeEngine final : Engine {
+    NanbeigeConfig cfg;
+    uint32_t context_;
+    int rows_ = 64;  // tokens per forward chunk
+    cudaStream_t stream{};
+    cublasHandle_t blas{};
+    Tokenizer tok_;
+    Buf embd_, head_, out_norm_;
+    std::vector<Layer> layer_;
+    std::vector<Buf> kc_, vc_;  // [pass * layers + layer]: context x kv_heads * head_dim
+    Buf x_, norm_, q_, k_, v_, attn_, proj_, gate_, up_, mlp_, logits_, part_, dpos_, tokens_;
+    std::vector<uint32_t> cached_;  // tokens whose K/V is in the cache (positions 0..)
+    struct Gen { uint32_t tok = 0, pos = 0, count = 0; std::vector<uint32_t> out; bool done = true; } gen_;
+    SamplingParams sp_;
+    bool ignore_eos_ = false;
+    std::mt19937_64 rng_{0};
+
+    NanbeigeEngine(const std::string & path, const std::string & tokpath, uint32_t ctx) : context_(ctx) {
+        if (!context_) throw std::invalid_argument("context must be positive");
+        int dev = 0; cudaDeviceProp prop{};
+        ck(cudaGetDevice(&dev)); ck(cudaGetDeviceProperties(&prop, dev));
+        if (prop.major < 8) throw std::runtime_error("Nanbeige BF16 needs compute capability 8.0 or newer");
+        ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        try {
+            cb(cublasCreate(&blas)); cb(cublasSetStream(blas, stream)); cb(cublasSetMathMode(blas, CUBLAS_TENSOR_OP_MATH));
+            tok_.load(tokpath.empty() ? path : tokpath);
+            const GgufFile f = gguf_open(path);
+            cfg = nanbeige_config(f);
+            check_nanbeige_schema(f, cfg);
+            if (cfg.head_dim != 128) throw std::runtime_error("nanbeige: the attention kernel is head_dim 128");
+            load(f);
+            allocate();
+        } catch (...) {
+            if (blas) cublasDestroy(blas);
+            if (stream) cudaStreamDestroy(stream);
+            throw;
+        }
+    }
+    ~NanbeigeEngine() override { if (blas) cublasDestroy(blas); if (stream) cudaStreamDestroy(stream); }
+
+    Buf upload(const GgufFile & f, const std::string & name, bool matrix) {
+        const auto & t = f.tensors.at(name);
+        std::vector<char> raw = f.read(t);
+        uint64_t n = 1; for (auto d : t.ne) n *= d;
+        if (t.type == GGML_BF16) { Buf b(raw.size()); ck(cudaMemcpy(b.p, raw.data(), raw.size(), cudaMemcpyHostToDevice)); return b; }
+        if (matrix) throw std::runtime_error("nanbeige: " + name + " is not BF16 (quantised weights are not wired yet)");
+        std::vector<float> fl(n); dequantize_host(t.type, raw.data(), fl.data(), int64_t(n));
+        std::vector<uint16_t> h(n); for (uint64_t i = 0; i < n; ++i) h[i] = f32_to_bf16(fl[i]);
+        Buf b(n * 2); ck(cudaMemcpy(b.p, h.data(), n * 2, cudaMemcpyHostToDevice)); return b;
+    }
+    void load(const GgufFile & f) {
+        embd_ = upload(f, "token_embd.weight", true);
+        head_ = upload(f, "output.weight", true);
+        out_norm_ = upload(f, "output_norm.weight", false);
+        layer_.resize(size_t(cfg.layers));
+        for (int l = 0; l < cfg.layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            auto & L = layer_[size_t(l)];
+            L.q = upload(f, p + "attn_q.weight", true); L.k = upload(f, p + "attn_k.weight", true); L.v = upload(f, p + "attn_v.weight", true);
+            L.o = upload(f, p + "attn_output.weight", true); L.gate = upload(f, p + "ffn_gate.weight", true);
+            L.up = upload(f, p + "ffn_up.weight", true); L.down = upload(f, p + "ffn_down.weight", true);
+            L.attn_norm = upload(f, p + "attn_norm.weight", false); L.ffn_norm = upload(f, p + "ffn_norm.weight", false);
+        }
+    }
+    void allocate() {
+        const size_t H = size_t(cfg.hidden), QD = size_t(cfg.heads * cfg.head_dim), KD = size_t(cfg.kv_heads * cfg.head_dim), FF = size_t(cfg.ff), R = size_t(rows_);
+        x_ = Buf(R * H * 2); norm_ = Buf(R * H * 2); q_ = Buf(R * QD * 2); k_ = Buf(R * KD * 2); v_ = Buf(R * KD * 2);
+        attn_ = Buf(R * QD * 2); proj_ = Buf(R * H * 2); gate_ = Buf(R * FF * 2); up_ = Buf(R * FF * 2); mlp_ = Buf(R * FF * 2);
+        logits_ = Buf(size_t(cfg.vocab) * 4); dpos_ = Buf(sizeof(int)); tokens_ = Buf(R * sizeof(uint32_t));
+        part_ = Buf(size_t(tqllm_cuda::attention_gen_partial_floats(cfg.heads, int(context_), rows_)) * 4);
+        const size_t per = size_t(context_) * KD * 2;
+        for (int i = 0; i < cfg.loops * cfg.layers; ++i) { kc_.emplace_back(per); vc_.emplace_back(per); }
+    }
+
+    // y[n][out] = x[n][in] * W[out][in]^T
+    void linear(const Buf & w, int out, int in, const bf16 * input, bf16 * output, int n) {
+        const float a = 1.f, b = 0.f;
+        cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &a, w.p, CUDA_R_16BF, in, input, CUDA_R_16BF, in, &b, output, CUDA_R_16BF, out,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+
+    // n <= rows_ tokens at positions pos .. pos + n - 1; head: logits of the last one into logits_
+    void forward(const uint32_t * ids, int n, uint32_t pos, bool head) {
+        if (n < 1 || n > rows_ || uint64_t(pos) + uint64_t(n) > context_) throw std::runtime_error("nanbeige: token block outside the context");
+        for (int i = 0; i < n; ++i) if (ids[i] >= uint32_t(cfg.vocab)) throw std::runtime_error("nanbeige: token id outside the vocabulary");
+        const int H = cfg.hidden, HD = cfg.head_dim, NH = cfg.heads, NKV = cfg.kv_heads, FF = cfg.ff, QD = NH * HD, KD = NKV * HD;
+        const int ipos = int(pos);
+        ck(cudaMemcpyAsync(dpos_.p, &ipos, sizeof(int), cudaMemcpyHostToDevice, stream));
+        ck(cudaMemcpyAsync(tokens_.p, ids, size_t(n) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+        bf16 * x = x_.as<bf16>(), * nr = norm_.as<bf16>(), * q = q_.as<bf16>(), * k = k_.as<bf16>(), * v = v_.as<bf16>(), * at = attn_.as<bf16>(), * pr = proj_.as<bf16>();
+        const int * dp = dpos_.as<int>();
+        const int seq_max = int(pos) + n;
+        const float scale = 1.f / std::sqrt(float(HD));
+        nk::gather(embd_.as<bf16>(), tokens_.as<uint32_t>(), x, n, H, stream);
+        for (int pass = 0; pass < cfg.loops; ++pass) {
+            for (int l = 0; l < cfg.layers; ++l) {
+                const auto & L = layer_[size_t(l)];
+                bf16 * kc = kc_[size_t(pass * cfg.layers + l)].as<bf16>(), * vc = vc_[size_t(pass * cfg.layers + l)].as<bf16>();
+                nk::rms(x, L.attn_norm.as<bf16>(), nr, n, H, cfg.eps, stream);
+                linear(L.q, QD, H, nr, q, n); linear(L.k, KD, H, nr, k, n); linear(L.v, KD, H, nr, v, n);
+                nk::rope(q, n, NH, HD, dp, cfg.rope_base, stream); nk::rope(k, n, NKV, HD, dp, cfg.rope_base, stream);
+                nk::cache_write(k, v, kc, vc, n, KD, dp, stream);
+                tqllm_cuda::attention_gen128(q, kc, vc, at, part_.as<float>(), dp, n, seq_max, NH, NKV, scale, true, 0, stream);
+                linear(L.o, H, QD, at, pr, n);
+                nk::residual(x, pr, size_t(n) * H, stream);
+                nk::rms(x, L.ffn_norm.as<bf16>(), nr, n, H, cfg.eps, stream);
+                linear(L.gate, FF, H, nr, gate_.as<bf16>(), n); linear(L.up, FF, H, nr, up_.as<bf16>(), n);
+                nk::swiglu(gate_.as<bf16>(), up_.as<bf16>(), mlp_.as<bf16>(), size_t(n) * FF, stream);
+                linear(L.down, H, FF, mlp_.as<bf16>(), pr, n);
+                nk::residual(x, pr, size_t(n) * H, stream);
+            }
+            if (cfg.norm_each_loop || pass + 1 == cfg.loops) nk::rms(x, out_norm_.as<bf16>(), x, n, H, cfg.eps, stream);
+        }
+        if (!head) return;
+        const bf16 * last = x + size_t(n - 1) * H;
+        const float a = 1.f, b = 0.f;
+        cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cfg.vocab, 1, H, &a, head_.p, CUDA_R_16BF, H, last, CUDA_R_16BF, H, &b, logits_.p, CUDA_R_32F, cfg.vocab,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+
+    // chunks of rows_ tokens; the last chunk's last token gets the head when asked
+    void run(const uint32_t * ids, int n, uint32_t pos, bool head) {
+        for (int i = 0; i < n; i += rows_) {
+            const int m = std::min(rows_, n - i);
+            forward(ids + i, m, pos + uint32_t(i), head && i + m == n);
+        }
+    }
+
+    uint32_t pick(const std::vector<uint32_t> & recent) {
+        std::vector<float> h(size_t(cfg.vocab));
+        ck(cudaMemcpyAsync(h.data(), logits_.p, h.size() * 4, cudaMemcpyDeviceToHost, stream));
+        ck(cudaStreamSynchronize(stream));
+        if (sp_.temperature <= 0.f) return uint32_t(std::max_element(h.begin(), h.end()) - h.begin());
+        std::vector<uint32_t> idx(h.size());
+        for (size_t i = 0; i < idx.size(); ++i) idx[i] = uint32_t(i);
+        std::partial_sort(idx.begin(), idx.begin() + 16, idx.end(), [&](uint32_t a, uint32_t b) { return h[a] > h[b] || (h[a] == h[b] && a < b); });
+        float l16[16]; uint32_t i16[16];
+        for (int i = 0; i < 16; ++i) { i16[i] = idx[size_t(i)]; l16[i] = h[idx[size_t(i)]]; }
+        return draw(top_dist(l16, i16, sp_, recent), rng_);
+    }
+
+    uint32_t step(uint32_t id, uint32_t pos, bool sample, float *) override {
+        forward(&id, 1, pos, sample);
+        if (cached_.size() > pos) cached_.resize(pos);
+        if (cached_.size() == pos) cached_.push_back(id);
+        if (!sample) return 0;
+        std::vector<float> h(size_t(cfg.vocab));
+        ck(cudaMemcpyAsync(h.data(), logits_.p, h.size() * 4, cudaMemcpyDeviceToHost, stream));
+        ck(cudaStreamSynchronize(stream));
+        return uint32_t(std::max_element(h.begin(), h.end()) - h.begin());
+    }
+    const float * logits() const override { return logits_.as<float>(); }
+
+    bool incremental() const override { return true; }
+    void set_ignore_eos(bool on) override { ignore_eos_ = on; }
+    void set_sampling(float t, float top_p, int top_k, uint64_t seed, float presence) override {
+        sp_.temperature = t; sp_.top_p = top_p; sp_.top_k = top_k; sp_.presence = presence; sp_.seed = seed;
+        rng_.seed(seed ? seed : std::random_device{}());
+    }
+    void set_penalties(float repeat, float frequency) override { sp_.repeat = repeat; sp_.frequency = frequency; }
+
+    uint32_t prefix_reuse(int, const std::vector<uint32_t> & p) const override {
+        size_t i = 0;
+        while (i < cached_.size() && i + 1 < p.size() && cached_[i] == p[i]) ++i;
+        return uint32_t(i);
+    }
+    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override {
+        if (prompt.empty()) throw std::runtime_error("nanbeige: empty prompt");
+        if (prompt.size() + 1 >= context_) throw std::runtime_error("nanbeige: the prompt fills the context");
+        const uint32_t keep = prefix_reuse(0, prompt);
+        cached_.resize(keep);
+        run(prompt.data() + keep, int(prompt.size() - keep), keep, true);
+        cached_.insert(cached_.end(), prompt.begin() + keep, prompt.end());
+        gen_ = Gen{};
+        gen_.count = count; gen_.pos = uint32_t(prompt.size()); gen_.done = count == 0;
+        gen_.tok = pick({});
+    }
+    bool spec_advance() override {
+        if (gen_.done) return false;
+        if (tok_.is_eog(gen_.tok) && !ignore_eos_) { gen_.done = true; return false; }
+        gen_.out.push_back(gen_.tok);
+        if (gen_.out.size() >= gen_.count || gen_.pos + 1 >= context_) { gen_.done = true; return false; }
+        forward(&gen_.tok, 1, gen_.pos, true);
+        cached_.push_back(gen_.tok);
+        ++gen_.pos;
+        gen_.tok = pick(gen_.out);
+        return true;
+    }
+    std::vector<uint32_t> spec_finish(uint64_t * stats) override {
+        if (stats) for (int i = 0; i < 5; ++i) stats[i] = 0;
+        auto out = std::move(gen_.out);
+        gen_ = Gen{};
+        return out;
+    }
+    const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
+
+    void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override { for (int i = 0; i < n; ++i) next[i] = step(t[i], pos + uint32_t(i), true, nullptr); }
+    void commit(int) override {}
+    void synchronize() override { ck(cudaStreamSynchronize(stream)); }
+    uint32_t layers() const override { return uint32_t(cfg.layers * cfg.loops); }
+    uint32_t hidden() const override { return uint32_t(cfg.hidden); }
+    uint32_t vocab() const override { return uint32_t(cfg.vocab); }
+    uint32_t eos() const override { return tok_.eos_id(); }
+    uint32_t context() const override { return context_; }
+    size_t kv_token_bytes() const override { return size_t(cfg.loops) * size_t(cfg.layers) * size_t(cfg.kv_heads * cfg.head_dim) * 4; }
+};
+}  // namespace
+
+std::unique_ptr<Engine> make_nanbeige_engine(const std::string & path, const std::string & tokenizer, uint32_t context) {
+    return std::make_unique<NanbeigeEngine>(path, tokenizer, context);
+}
+}  // namespace tqllm
