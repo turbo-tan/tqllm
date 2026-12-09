@@ -818,6 +818,21 @@ if(TQLLM_CUDA)
   target_link_libraries(test-mmq-iq4xs-experts PRIVATE tqllm CUDA::cudart)
   add_test(NAME mmq_iq4xs_experts COMMAND test-mmq-iq4xs-experts)
   set_tests_properties(mmq_iq4xs_experts PROPERTIES SKIP_RETURN_CODE 77)  # sm_80+ only (tqllm::skip_test_without_mma)
+  add_executable(test-mmq-build-tiles tests/mmq_build_tiles.cu)  # device tile list of mmq_expert_gemm (no host counts)
+  target_include_directories(test-mmq-build-tiles PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test-mmq-build-tiles PRIVATE tqllm CUDA::cudart)
+  add_test(NAME mmq_build_tiles COMMAND test-mmq-build-tiles)
+  set_tests_properties(mmq_build_tiles PROPERTIES SKIP_RETURN_CODE 77)  # no CUDA device
+  # Finding the tool does not mean the driver or container can run it. Enable explicitly on a validation host.
+  option(TQLLM_TEST_RACECHECK "Register the CUDA MMQ tile racecheck test (requires Compute Sanitizer)" OFF)
+  if(TQLLM_TEST_RACECHECK)
+    find_program(TQLLM_COMPUTE_SANITIZER compute-sanitizer HINTS ${CUDAToolkit_BIN_DIR} REQUIRED)
+    add_test(NAME mmq_build_tiles_racecheck COMMAND ${CMAKE_COMMAND}
+             -DTEST_BINARY=$<TARGET_FILE:test-mmq-build-tiles> -DSANITIZER=${TQLLM_COMPUTE_SANITIZER}
+             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/mmq_racecheck.cmake)
+    set_tests_properties(mmq_build_tiles_racecheck PROPERTIES RUN_SERIAL TRUE TIMEOUT 180
+                         SKIP_REGULAR_EXPRESSION "mmq_build_tiles: no CUDA device")
+  endif()
   add_executable(test-norm-rope-tab tests/norm_rope_tab.cu)
   target_include_directories(test-norm-rope-tab PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-norm-rope-tab PRIVATE tqllm CUDA::cudart)

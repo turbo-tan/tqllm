@@ -69,6 +69,9 @@ ctest --test-dir build -L cpu --output-on-failure   # what CI runs
 ```
 
 Some GPU tests fill the device on purpose (`RUN_SERIAL`); others share it, so keep `-j` low (2) on a 24 GB card.
+For MMQ tile synchronization changes, configure the CUDA build with `-DTQLLM_TEST_RACECHECK=ON` and run
+`ctest --test-dir build -R '^mmq_build_tiles_racecheck$' -V`. Run this on a host where Compute Sanitizer can attach;
+check that the test passed rather than skipped.
 
 ### How a test is laid out
 
