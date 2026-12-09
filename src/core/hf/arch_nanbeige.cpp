@@ -1,0 +1,50 @@
+// Nanbeige4.x (NanbeigeForCausalLM, Nanbeige/Nanbeige4.3-3B): the folder as published, BF16 as stored, in the engine's
+// tensor names (src/models/nanbeige/nanbeige4/nanbeige_config.hpp holds the schema). The tokenizer is SentencePiece
+// (tokenizer.model): it is added with the SentencePiece component, not here.
+#include "hf_arch.hpp"
+
+#include <string>
+
+namespace tqllm {
+
+void hf_map_nanbeige(const HfFolder & h, GgufFile & f) {
+    const std::string A = "nanbeige.";
+    auto key = [&](const std::string & k, double v) { f.kv[A + k].num = v; };
+    const int L = int(h.num("num_hidden_layers"));
+    int loops = 1;
+    try { loops = int(h.num("num_loops")); } catch (const std::exception &) {}
+    bool skip = false;
+    try { skip = h.num("skip_loop_final_norm") != 0; } catch (const std::exception &) {}
+    f.kv["general.name"].str = "Nanbeige4";
+    key("block_count", L);
+    key("context_length", h.num("max_position_embeddings"));
+    key("embedding_length", h.num("hidden_size"));
+    key("feed_forward_length", h.num("intermediate_size"));
+    key("attention.head_count", h.num("num_attention_heads"));
+    key("attention.head_count_kv", h.num("num_key_value_heads"));
+    key("attention.key_length", h.num("head_dim"));
+    key("attention.layer_norm_rms_epsilon", h.num("rms_norm_eps"));
+    key("rope.freq_base", h.num("rope_theta"));
+    key("vocab_size", h.num("vocab_size"));
+    key("loop.num_passes", loops);
+    key("loop.norm_each_pass", skip ? 0 : 1);
+
+    auto & T = f.tensors;
+    T["token_embd.weight"] = h.plain("model.embed_tokens.weight");
+    T["output_norm.weight"] = h.norm("model.norm.weight", false);
+    T["output.weight"] = h.plain("lm_head.weight");
+    for (int l = 0; l < L; ++l) {
+        const std::string s = "model.layers." + std::to_string(l) + ".", d = "blk." + std::to_string(l) + ".";
+        T[d + "attn_norm.weight"] = h.norm(s + "input_layernorm.weight", false);
+        T[d + "attn_q.weight"] = h.matrix(s + "self_attn.q_proj");
+        T[d + "attn_k.weight"] = h.matrix(s + "self_attn.k_proj");
+        T[d + "attn_v.weight"] = h.matrix(s + "self_attn.v_proj");
+        T[d + "attn_output.weight"] = h.matrix(s + "self_attn.o_proj");
+        T[d + "ffn_norm.weight"] = h.norm(s + "post_attention_layernorm.weight", false);
+        T[d + "ffn_gate.weight"] = h.matrix(s + "mlp.gate_proj");
+        T[d + "ffn_up.weight"] = h.matrix(s + "mlp.up_proj");
+        T[d + "ffn_down.weight"] = h.matrix(s + "mlp.down_proj");
+    }
+}
+
+}  // namespace tqllm
