@@ -274,6 +274,7 @@ add_test(NAME rc-gate-verdict COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/
 add_test(NAME relbench COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_relbench.py)
 add_test(NAME webtools COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_webtools.py)
 add_test(NAME chat-links COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_chat_links.py)
+add_test(NAME model-switch COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_model_switch.py)
 add_executable(test-serve-admission tests/serve_admission.cpp)
 add_test(NAME serve_admission COMMAND test-serve-admission)
 add_executable(test-serve-router tests/serve_router.cpp)

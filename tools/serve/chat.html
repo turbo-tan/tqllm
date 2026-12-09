@@ -85,6 +85,7 @@ body[data-sidebar="closed"] #sidebar{width:0;overflow:hidden;border-right:0}
 #threadTitle:hover{border-color:var(--line);background:var(--panel2)}
 #threadTitleInput{background:var(--bg);border:1px solid var(--acc);border-radius:8px;padding:6px 10px;font-size:15px;font-weight:650;min-height:44px;max-width:260px;width:100%}
 .top-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+#modelSwitch{max-width:230px;min-height:36px;background:var(--bg);color:inherit;border:1px solid var(--line);border-radius:8px;padding:0 8px}
 .pill-link{min-height:44px;padding:0 12px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);color:var(--acc2);display:inline-flex;align-items:center;justify-content:center;font-weight:500;text-decoration:none;white-space:nowrap}
 .pill-link:hover{border-color:var(--acc);text-decoration:none}
 #liveRate{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:4px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);color:var(--mute);font:12px var(--mono);white-space:nowrap}
@@ -311,6 +312,7 @@ body[data-preview-mode="modal"] #previewPanel{position:fixed;inset:16px;width:au
         <input id="threadTitleInput" type="text" hidden aria-label="Rename thread">
       </div>
       <div class="top-actions">
+        <select id="modelSwitch" aria-label="Model" title="Models this server offers" hidden></select>
         <button type="button" id="configBtn">Config</button>
         <a href="/monitor" class="pill-link" id="monitorLink">Monitor</a>
         <span id="liveRate" role="status"><i></i><span id="liveRateText">Connecting</span></span>
@@ -579,6 +581,7 @@ let pollTimer = null;
 
 function defaultConfig() {
   return {
+    model: '',
     generation: {
       systemPrompt: '',
       thinkingBudget: '',
@@ -618,6 +621,7 @@ function mergeConfig(saved) {
       builtins: Object.assign(def.tools.builtins, saved.tools?.builtins || {}),
       custom: Array.isArray(saved.tools?.custom) ? saved.tools.custom : []
     },
+    model: typeof saved.model === 'string' ? saved.model : '',
     memory: Array.isArray(saved.memory) ? saved.memory : []
   };
 }
@@ -1763,6 +1767,7 @@ function buildGenerationParams() {
     ['max_tokens', g.max_tokens, true],
     ['seed', g.seed, true]
   ];
+  if (state.config.model) out.model = state.config.model;
   for (const [k, raw, isInt] of map) {
     if (raw !== '' && raw !== null && raw !== undefined && Number.isFinite(Number(raw))) {
       out[k] = isInt ? Math.trunc(Number(raw)) : Number(raw);
@@ -2641,8 +2646,29 @@ document.addEventListener('keydown', e => {
   else if (!$('previewPanel').hidden) closePreview(true);
 });
 
+function switchOptions(ids, picked) {
+  const cur = ids.includes(picked) ? picked : (ids[0] || '');
+  return {options: ids.map(id => ({value: id, label: id})), selected: cur};
+}
+
+async function refreshModelSwitch() {
+  const sel = $('modelSwitch');
+  const hdrs = apiKey ? {Authorization: 'Bearer ' + apiKey} : {};
+  let ids = [];
+  try {
+    const r = await fetch('/v1/models', {headers: hdrs, cache: 'no-store'});
+    if (r.ok) ids = ((await r.json()).data || []).map(m => m.id).filter(Boolean);
+  } catch (_) {}
+  const view = switchOptions(ids, state.config.model);
+  sel.replaceChildren(...view.options.map(o => { const el = document.createElement('option'); el.value = o.value; el.textContent = o.label; return el; }));
+  sel.value = view.selected;
+  sel.hidden = ids.length < 2;
+}
+$('modelSwitch').addEventListener('change', e => { state.config.model = e.target.value; saveState(); });
+
 renderAll();
 pollSnapshot();
+refreshModelSwitch();
 })();
 </script>
 <style id="tq-glass">
