@@ -101,6 +101,6 @@ The 27B tiers need about 12 GB for the weights alone, so a 12 GB card runs short
 
 ## Check your own card
 
-Every request's prefill and decode rate is in the monitor at `http://localhost:8086/`, and the server logs what the
+Every request's prefill and decode rate is in the monitor at `http://localhost:8086/monitor`, and the server logs what the
 memory fit chose at start (`tqllm: fit: ...` and `tqllm: KV: ... positions in host memory`). If the log shows many K/V
 positions in host memory, switch to `--kv tq3` or a smaller context.

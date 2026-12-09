@@ -46,7 +46,7 @@ start. The image does not cover Apple Silicon: on a Mac, install with `brew inst
 through WSL 2, or build `tqserve.exe` natively ([Windows guide](windows.md)).
 
 Place a supported model at `models/model.gguf` (the tokenizer is read from the GGUF). Which models and files load, and
-which were checked on the current release, is listed in [Supported models](../../README.md#supported-models).
+which were checked on the current release, is listed in [Supported models](../SUPPORTED.md).
 
 Then run:
 

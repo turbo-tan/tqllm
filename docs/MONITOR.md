@@ -52,7 +52,7 @@ Build from source as described in CONTRIBUTING.md, then:
 ./build/tqserve --model models/model.gguf --port 8086
 ```
 
-Open `http://127.0.0.1:8086/` or `http://127.0.0.1:8086/monitor`.
+Open `http://127.0.0.1:8086/monitor` (`/` is the chat page).
 Inference and monitoring share one port; a container needs only `-p 8086:8086`.
 For a separate dashboard listener, add `--monitor-port 8087`; the dashboard
 still works on the API port. `--monitor-port 8086` explicitly selects the shared
