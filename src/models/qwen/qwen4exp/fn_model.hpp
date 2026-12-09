@@ -95,8 +95,8 @@ struct DecodeModel {
     float draft_conf = 1.f;  // top probability of the last MTP draft (FnConfig::draft_tau)
     // After a long prompt: the trunk's K/V pages wholly below len - keep move to pinned host memory (same addresses);
     // returns the device bytes freed. TQFN_KV_HOST_KEEP: positions kept on the device (32768); TQFN_KV_HOST=0: off.
-    size_t kv_to_host() {
-        const size_t keep = size_t(fn_kv_host_keep(cp));
+    size_t kv_to_host(size_t keep_rows = SIZE_MAX) {
+        const size_t keep = keep_rows == SIZE_MAX ? size_t(fn_kv_host_keep(cp)) : keep_rows;
         size_t freed = 0;
         for (size_t l = 0; l <= att.size(); ++l) {  // the trunk's attention layers, then the MTP layer (index L, its own gather)
             auto & a = l < att.size() ? att[l] : mtp_att;

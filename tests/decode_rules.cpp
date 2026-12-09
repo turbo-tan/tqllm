@@ -128,6 +128,9 @@ int main() {
               && kv_host_moves(67601, 32768, 1) && !kv_host_moves(67601, 32768, 2) && !kv_host_moves(122683, 32768, 2) && kv_host_moves(140000, 32768, 2),
               "--split layer over 2 cards keeps twice the rows: nothing moves up to 128K");
     }
+    // issue 186: a kept 57K conversation stays whole on the device under the default window, but moves under the kept-slot window
+    check(!kv_host_moves(57000, 32768, 1) && kv_host_moves(57000, kKeptKvKeepRows, 1) && kv_host_front(57000, kKeptKvKeepRows, 256) > 0,
+          "a kept conversation under 2 x 32768 rows moves its old pages when a request is short of memory");
     // batched steps at high np (3090, 11-03): fewer drafts per slot instead of one slot at a time
     check(batch_drafts(2, 3, 10, 145, 512) == 3, "np 2, 145 slots: 8 rows x 10 fit, full drafts");
     check(batch_drafts(4, 3, 10, 114, 512) == 1, "np 4, 114 slots: 2 rows per slot (80 routed) fit, 4 would not (160)");
