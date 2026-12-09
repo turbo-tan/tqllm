@@ -370,6 +370,33 @@ int main() {
             const auto rel_hi = prefill_plan(q4, make_188(chosen_8k, 423, false), 8192, 1495 * MB + fixed_mtp).release;
             expect(chosen_8k == 1024 && rel_hi == 0 && rel_lo <= 128 * MB,
                    "--exact on chunk choice from fixed base_room is invariant across 1190..1495 MB transient free_now");
+            const auto p_live_tight = prefill_plan(q4, make_188(chosen_8k, 423, false), 8192, 1190 * MB + fixed_mtp - 480 * MB);
+            expect(p_live_tight.release > 0 && should_commit_resident_no_borrow(true, p_live_tight) &&
+                       !should_commit_resident_no_borrow(false, p_live_tight),
+                   "should_commit_resident_no_borrow locks deterministic chunk under --exact on even when transient free dips");
+            // 3.1 Item A: overlapped pre-catchup refill leaves plan_catchup_bytes_ free and finishes post-catchup:
+            expect(refill_keep_free_bytes(false, 512 * MB, 900 * MB) == 900 * MB &&
+                       refill_keep_free_bytes(false, 512 * MB, 0) == 0 &&
+                       refill_keep_free_bytes(true, 512 * MB, 900 * MB) == 900 * MB &&
+                       refill_keep_free_bytes(true, 512 * MB, 256 * MB) == 512 * MB,
+                   "refill_keep_free_bytes respects both small-card reserve and pending MTP catch-up peak");
+            size_t fake_free = 1400 * MB;
+            std::vector<int> released_layers, refilled_layers;
+            BankLedger::Ops bops;
+            bops.lru_layers = [] { return std::vector<int>{0, 1, 2, 3}; };
+            bops.bank_bytes = [](int) { return 300 * MB; };
+            bops.release = [&](int l) { released_layers.push_back(l); fake_free += 300 * MB; };
+            bops.refill = [&](int l) { refilled_layers.push_back(l); fake_free -= 300 * MB; return true; };
+            bops.free_bytes = [&] { return fake_free; };
+            BankLedger staged(bops);
+            staged.borrow(900 * MB, BorrowMode::Auto, 0, 1800 * MB);
+            staged.buffers_released();
+            const int pre_done = staged.refill(refill_keep_free_bytes(false, 0, 1700 * MB));
+            expect(pre_done == 2 && staged.borrowed_layers().size() == 1 && fake_free >= 1700 * MB,
+                   "pre-catchup refill stops before plan_catchup_bytes_ and keeps unrefilled layers in ledger");
+            const int post_done = staged.refill(refill_keep_free_bytes(false, 0, 0));
+            expect(post_done == 1 && staged.borrowed_layers().empty(),
+                   "post-catchup refill restores all remaining borrowed layers cleanly");
         }
         const auto pol_3090_long = flashnext::select_refill_policy(false, false, false, true, 220, false);
         const auto pol_16g_long = flashnext::select_refill_policy(false, false, false, true, 183, true);

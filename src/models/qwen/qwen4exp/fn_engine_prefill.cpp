@@ -24,7 +24,7 @@ void FlashNextEngine::ledger(const char * at) const {
                  "GDN ws %.0f + other %.0f | free %.0f\n", at, inuse, res / M, used / M, trunk, mtp, stage, arena, gdn, other, fr / M);
 }
 
-void FlashNextEngine::refill_borrowed() {
+void FlashNextEngine::refill_borrowed(bool before_catchup) {
     for (auto & [l, k] : kv_lent_) if (!k.empty()) f_.cache->prepare(l, k);  // lent by grow_kept with no plan after it
     if (!kv_lent_.empty()) { kv_lent_.clear(); ck(cudaDeviceSynchronize()); ++f_.cp->rt.bank_epoch; }
     auto & led = S().ledger_; if (!led) return;
@@ -67,7 +67,8 @@ void FlashNextEngine::refill_borrowed() {
         }
     }
     const size_t sc_keep = tqllm::flashnext::bank_tier_keep_bytes(true, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter);
-    const int done = led->refill(f_.cp->run.small_card ? sc_keep : 0); cudaGetLastError();
+    const size_t keep_free = tqllm::refill_keep_free_bytes(f_.cp->run.small_card, sc_keep, before_catchup ? S().plan_catchup_bytes_ : 0);
+    const int done = led->refill(keep_free); cudaGetLastError();
     lap("banks");
     ck(cudaDeviceSynchronize());
     lap("sync");
@@ -89,9 +90,11 @@ void FlashNextEngine::refill_borrowed() {
             std::fprintf(stderr, "tqllm: MTP bank rebuilt with all %d experts after the prompt\n", mc->experts());
         }
     }
-    if (all) { S().refilled_ = true; ++f_.cp->rt.bank_epoch; }
+    if (all && done > 0) { S().refilled_ = true; ++f_.cp->rt.bank_epoch; }
+    if (before_catchup && !led->borrowed_layers().empty()) return;
     if (S().model_) { S().model_->pf_refill.clear(); S().model_->pf_refill_tail.clear(); }
     S().borrowed_experts_.clear();
+    S().plan_catchup_bytes_ = 0;
     led.reset();
 }
 
@@ -1014,7 +1017,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 constexpr size_t kNoBorrowHeadroom = size_t(480) << 20;
                 bool picked_no_borrow = false;
                 if (all_res && !f_.cp->run.tune.chunk_set && (!turn || T <= 16896 || (!gsnap && !bsnap)) &&
-                    T > 2048 && T <= 16896 && p_sized.release > 0) {
+                    T > 1024 && T <= 16896 && p_sized.release > 0) {
                     const size_t fixed_free = std::max(base_room.room, banks_total) - banks_total;
                     const size_t fixed_mtp = mtp_bank;
                     auto make_tn = [&](int c_try, bool keep_mtp) {
@@ -1054,7 +1057,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                         const size_t mtp_live = f_.mtp_cache ? f_.mtp_cache->stats().device_bytes : mtp_bank;
                         const size_t live_avail = fr + (drop_mtp ? mtp_live : 0);
                         const auto p_live = tqllm::prefill_plan(sh, tn_try, T, live_avail > kNoBorrowHeadroom ? live_avail - kNoBorrowHeadroom : 0);
-                        if (p_live.release == 0 && p_live.host_copies == 0) {
+                        if (tqllm::should_commit_resident_no_borrow(f_.cp->run.exact, p_live)) {
                             picked_no_borrow = true;
                             clear_mtp_for_resident = drop_mtp;
                             chunk = picked.chunk;
@@ -1375,8 +1378,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                         if (slots_.size() == 1) f_.cache->regrow(rk);
                     }
                 }
-                refill_borrowed();
-                tail_refilled = true;
+                const bool pending_catchup = host_res && !kv_inline && need_mtp && head && f_.mtp_cache;
+                refill_borrowed(pending_catchup);
+                tail_refilled = !pending_catchup;
             }
         }
         stepped = turn && e - b < kTurnShort ? true : e - b >= kTurnShort ? false : stepped;
