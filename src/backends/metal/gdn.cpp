@@ -195,13 +195,14 @@ else *(device float4*)(v+token*VW+base_col-2u*QW)=x;
 }
 // gdn_post_fused with z read in place from a prefill pack's FP16 product (columns offset .. offset + heads x 128, row
 // stride LD) and rounded as round_product: bitwise equal to gdn_post_fused(y, reshape(round(product slice)))
-mx::array gdn_post_pack(const mx::array& y,const mx::array& product,int offset,const mx::array& weight,float eps,bool sigmoid_gate,bool out_bf16) {
+mx::array gdn_post_pack(const mx::array& y,const mx::array& product,int offset,const mx::array& weight,float eps,bool sigmoid_gate,int out_mode) {
     const bool is_bf16=product.dtype()==mx::bfloat16;
     if(y.ndim()!=4 || y.shape(3)!=128 || y.dtype()!=mx::float32 || product.ndim()!=2 || (product.dtype()!=mx::float16 && !is_bf16) ||
        product.shape(0)!=y.shape(1) || offset+y.shape(2)*128>product.shape(1) || weight.shape()!=mx::Shape{128} ||
-       weight.dtype()!=mx::float32)
+       weight.dtype()!=mx::float32 || out_mode<0 || out_mode>2)
         throw std::invalid_argument("invalid packed GDN output dimensions");
     const int rows=y.shape(1)*y.shape(2);
+    const mx::Dtype out_dt=out_mode==1?mx::bfloat16:(out_mode==2?mx::float16:mx::float32);
     static auto kernel=mx::fast::metal_kernel("tqllm_gdn_post_pack",{"TQ_ROWS", "y","prod","w","eps"},{"out"},R"METAL(
     const int ROWS = TQ_ROWS[0];
 uint lane=thread_index_in_simdgroup;
@@ -225,16 +226,19 @@ if(IS_BF16) {
 }
 const float4 gate=1.0f/(1.0f+exp(-g));
 const float4 res=(a*inv*wv)*(SIG_GATE?gate:(g*gate));
-if(OUT_BF16) {
+if(OUT_MODE==1) {
     for(uint e=0;e<4u;++e)((device bfloat16_t*)out)[row*128u+lane*4u+e]=bfloat16_t(res[e]);
+} else if(OUT_MODE==2) {
+    ((device half4*)out)[row*32u+lane]=half4(float4(float(bfloat16_t(res.x)),float(bfloat16_t(res.y)),
+                                                    float(bfloat16_t(res.z)),float(bfloat16_t(res.w))));
 } else {
     for(uint e=0;e<4u;++e)((device float*)out)[row*128u+lane*4u+e]=float(bfloat16_t(res[e]));
 }
 )METAL");
     return kernel({kernel_rows(rows), mx::contiguous(y),mx::contiguous(product),mx::contiguous(weight),mx::array(eps)},{y.shape()},
-        {out_bf16?mx::bfloat16:mx::float32},{((rows+3)/4)*128,1,1},{128,1,1},
+        {out_dt},{((rows+3)/4)*128,1,1},{128,1,1},
         {{"HEADS",y.shape(2)},{"LD",product.shape(1)},{"OFFSET",offset},
-         {"SIG_GATE",int(sigmoid_gate)},{"IS_BF16",int(is_bf16)},{"OUT_BF16",int(out_bf16)}},
+         {"SIG_GATE",int(sigmoid_gate)},{"IS_BF16",int(is_bf16)},{"OUT_MODE",out_mode}},
         std::nullopt,false,mx::Device(mx::Device::gpu))[0];
 }
 // bf16(y) -> rms_norm(weight, eps) -> * (SIG_GATE ? sigmoid(z) : silu(z)) -> bf16, one simdgroup per (token, value head)

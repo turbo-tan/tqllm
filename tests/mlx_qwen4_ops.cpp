@@ -3,12 +3,14 @@
 #include "dflash_mlx.hpp"
 #include "qwen4_ops.hpp"
 #include "qwen4_moe_kernels.hpp"
+#include "qwen4_moe_prefill2.hpp"
 #include "attention_exact.hpp"
 #include "gdn.hpp"
 #include "dequant.hpp"
 #include "gguf.hpp"
 #include "mlx_floatx.hpp"
 #include <mlx/mlx.h>
+#include <fcntl.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -597,7 +599,11 @@ void test_combine_norm_and_router() {
         auto [q1, k1, v1] = qwen4_attn_prep(mx::slice(all, {0,0}, {1, qdim + 2 * kdim}), qnw, knw, mx::array(&off, {1}, mx::int32), false, ah, akvh, ahd, arot, 10000000.0f, 1e-6f);
         auto ep1 = mx::max(mx::abs(mx::subtract(q1, mx::slice(q_f, {0,0,0,0}, {1,ah,1,ahd}))));
         mx::eval({eq, ek, ev, eg, ep1});
-        check(eq.item<float>() < 1e-2f, "attn_prep_q");
+        // q is BF16: one step at |v| in [2, 4) is 0.0156, so count the difference in steps of the reference value
+        auto step = mx::power(mx::array(2.0f), mx::subtract(mx::floor(mx::log2(mx::maximum(mx::abs(mx::astype(qr_ref, mx::float32)), mx::array(1.0f)))), mx::array(7.0f)));
+        const float qsteps = mx::max(mx::divide(mx::abs(mx::subtract(mx::astype(q_f, mx::float32), mx::astype(qr_ref, mx::float32))), step)).item<float>();
+        std::fprintf(stderr, "ATTN_PREP_Q max diff %g = %.2f BF16 steps\n", eq.item<float>(), qsteps);
+        check(qsteps <= 1.0f, "attn_prep_q");
         check(ek.item<float>() < 1e-2f, "attn_prep_k");
         check(ev.item<float>() == 0.0f, "attn_prep_v");
         check(eg.item<float>() < 2e-2f, "attn_gate");
@@ -653,8 +659,9 @@ void test_combine_norm_and_router() {
             check(derr.item<float>() < 0.1f, mode == "mxfp4" ? "moe_nax_dec_mxfp4" : "moe_nax_dec_affine");
             check(gerr.item<float>() < 0.1f, mode == "mxfp4" ? "moe_nax_grouped_mxfp4" : "moe_nax_grouped_affine");
 
-            // Grouped prefill n=48 (hits 0, 1, >16, >32 tokens per expert)
-            const int pn = 48;
+            // Grouped prefill n=48 (hits 0, 1, >16, >32 tokens per expert) and n=100 (expert 0 gets 100 rows: 3 full tiles
+            // and a partial one; the others ~50)
+            for (const int pn : {48, 100}) {
             std::vector<float> pxv(size_t(pn) * Kn), pshv(size_t(pn) * Kn), pwtv(size_t(pn) * topk_n, 1.0f / float(topk_n));
             std::vector<uint32_t> pidv(size_t(pn) * topk_n);
             for (size_t i = 0; i < pxv.size(); ++i) pxv[i] = std::sin(0.02f * float(i % 4096)) * 0.4f;
@@ -680,6 +687,12 @@ void test_combine_norm_and_router() {
             mx::eval(perr, pmerr);
             check(perr.item<float>() < 0.15f, mode == "mxfp4" ? "moe_nax_prefill_mxfp4" : "moe_nax_prefill_affine");
             check(pmerr.item<float>() < 0.15f, mode == "mxfp4" ? "moe_mlx_prefill_mxfp4" : "moe_mlx_prefill_affine");
+            // the two prefill kernels dequantize the same weights and differ only in accumulation order, including the
+            // 16-row products of tail tiles (expert 0: 16 rows at n=48, 4 rows at n=100)
+            const float pxd = mx::max(mx::abs(mx::subtract(pout, pmout))).item<float>();
+            std::printf("moe prefill n=%d %s: max |nax - mlx| %.2e\n", pn, mode.c_str(), pxd);
+            check(pxd < 5e-3f, mode == "mxfp4" ? "moe_prefill_kernels_agree_mxfp4" : "moe_prefill_kernels_agree_affine");
+            }
         }
     }
     if (std::getenv("QWEN4_OPS_BENCH") && m5_matrix_unit()) {
@@ -860,6 +873,126 @@ void test_combine_norm_and_router() {
             for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_mlx_prefill(x1k_32, ids1k2, wts1k2, eg[i], eu[i], ed[i], sh1k2));
             return ys;
         }, 3);
+        {   // a 2048-row chunk with skewed routing (expert e drawn with density ~ 1 - e / 256): 64 rows per expert on average
+            std::vector<uint32_t> sk(2048 * 8);
+            uint32_t h = 2463534242u;
+            for (auto& e : sk) {
+                h ^= h << 13; h ^= h >> 17; h ^= h << 5;
+                const float u = float(h & 0xffffff) / 16777216.0f;
+                e = std::min(255u, uint32_t(256.0f * (1.0f - std::sqrt(1.0f - u))));
+            }
+            auto ids2k = mx::array(sk.data(), {2048, 8}, mx::uint32);
+            auto wts2k = mx::ones({2048, 8}, mx::float32);
+            auto sh2k = mx::ones({2048, 2048}, mx::float32);
+            auto x2k = mx::ones({2048, 2048}, mx::float32);
+            mx::eval(ids2k, wts2k, sh2k, x2k);
+            bench_vec("pp2k_8x_moe_mlx_prefill_skew", [&]() {
+                std::vector<mx::array> ys;
+                for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_mlx_prefill(x2k, ids2k, wts2k, eg[i], eu[i], ed[i], sh2k));
+                return ys;
+            }, 3);
+            bench_vec("pp2k_8x_moe_nax_skew", [&]() {
+                std::vector<mx::array> ys;
+                for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_nax_prefill(x2k, ids2k, wts2k, ng[i], nu[i], nd[i], sh2k));
+                return ys;
+            }, 3);
+            {
+                std::vector<uint32_t> sk4(4096 * 8);
+                uint32_t h4 = 1357924680u;
+                for (auto& e : sk4) {
+                    h4 ^= h4 << 13; h4 ^= h4 >> 17; h4 ^= h4 << 5;
+                    const float u = float(h4 & 0xffffff) / 16777216.0f;
+                    e = std::min(255u, uint32_t(256.0f * (1.0f - std::sqrt(1.0f - u))));
+                }
+                auto ids4k = mx::array(sk4.data(), {4096, 8}, mx::uint32);
+                auto wts4k = mx::ones({4096, 8}, mx::float32);
+                auto sh4k = mx::ones({4096, 2048}, mx::float32);
+                auto x4k = mx::ones({4096, 2048}, mx::float32);
+                mx::eval(ids4k, wts4k, sh4k, x4k);
+                bench_vec("pp4k_8x_moe_nax_skew", [&]() {
+                    std::vector<mx::array> ys;
+                    for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_nax_prefill(x4k, ids4k, wts4k, ng[i], nu[i], nd[i], sh4k));
+                    return ys;
+                }, 3);
+            }
+            // the same chunk stage by stage (inputs of each stage precomputed): plan (sort + tiles), gate/up, down, combine
+            std::vector<Qwen4MoePrefillPlan> pls;
+            std::vector<mx::array> acts, dns;
+            for (int i = 0; i < 8; ++i) {
+                pls.push_back(qwen4_moe_mlx_prefill_plan(ids2k, 256));
+                acts.push_back(qwen4_moe_mlx_prefill_gu(x2k, pls[i], eg[i], eu[i]));
+                dns.push_back(qwen4_moe_mlx_prefill_dn(acts[i], pls[i], ed[i]));
+                mx::eval(pls[i].tiles, pls[i].ntiles, pls[i].grp.order, pls[i].grp.restore, acts[i], dns[i]);
+            }
+            auto x2k16 = mx::astype(x2k, mx::float16);
+            mx::eval(x2k16);
+            bench_vec("pp2k_8x_moe_stage_plan", [&]() {
+                std::vector<mx::array> ys;
+                for (int i = 0; i < 8; ++i) {
+                    auto pl = qwen4_moe_mlx_prefill_plan(ids2k, 256);
+                    ys.push_back(pl.tiles); ys.push_back(pl.ntiles); ys.push_back(pl.grp.order); ys.push_back(pl.grp.restore);
+                }
+                return ys;
+            }, 3);
+            bench_vec("pp2k_8x_moe_stage_gu", [&]() {
+                std::vector<mx::array> ys;
+                for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_mlx_prefill_gu(x2k16, pls[i], eg[i], eu[i]));
+                return ys;
+            }, 3);
+            bench_vec("pp2k_8x_moe_stage_dn", [&]() {
+                std::vector<mx::array> ys;
+                for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_mlx_prefill_dn(acts[i], pls[i], ed[i]));
+                return ys;
+            }, 3);
+            {
+                const auto nt = mx::astype(pls[0].ntiles, mx::int32).item<int32_t>();
+                std::printf("MOE_TILES tiles %d rows %d padded/real %.3f\n", nt, 2048 * 8, nt * 32.0 / (2048 * 8));
+            }
+            for (int pr = 1; pr <= 3; ++pr) {   // probe 1: no matmul, 2: no dequant, 3: dequant at the first K step only
+                bench_vec(pr == 1 ? "pp2k_8x_moe_stage_gu_nomma" : pr == 2 ? "pp2k_8x_moe_stage_gu_nodeq" : "pp2k_8x_moe_stage_gu_deq0", [&]() {
+                    std::vector<mx::array> ys;
+                    for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_mlx_prefill_gu(x2k16, pls[i], eg[i], eu[i], pr));
+                    return ys;
+                }, 3);
+                bench_vec(pr == 1 ? "pp2k_8x_moe_stage_dn_nomma" : pr == 2 ? "pp2k_8x_moe_stage_dn_nodeq" : "pp2k_8x_moe_stage_dn_deq0", [&]() {
+                    std::vector<mx::array> ys;
+                    for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_mlx_prefill_dn(acts[i], pls[i], ed[i], pr));
+                    return ys;
+                }, 3);
+            }
+            {   // candidates with 32x64 simdgroup tiles: bitwise check against v1, then v1 / candidate interleaved (ABAB)
+                std::vector<mx::array> xgs;
+                for (int i = 0; i < 8; ++i) xgs.push_back(qwen4_moe_mlx_prefill_gather(x2k16, pls[i]));
+                mx::eval(xgs);
+                auto biteq = [&](const char* name, auto&& fn, const std::vector<mx::array>& want) {
+                    bool ok = true;
+                    for (int i = 0; i < 8; ++i) ok = ok && mx::array_equal(fn(i), want[i]).template item<bool>();
+                    std::printf("BITEQ %s %d\n", name, int(ok));
+                };
+                auto gu_v1 = [&](int i) { return qwen4_moe_mlx_prefill_gu(x2k16, pls[i], eg[i], eu[i]); };
+                auto gu_c = [&](int i) { return qwen4_moe_mlx_prefill_gu2(xgs[i], pls[i], eg[i], eu[i], 64, true, 64); };
+                auto dn_v1 = [&](int i) { return qwen4_moe_mlx_prefill_dn(acts[i], pls[i], ed[i]); };
+                auto dn_c128 = [&](int i) { return qwen4_moe_mlx_prefill_dn2(acts[i], pls[i], ed[i], 128, 64); };
+                auto dn_c64 = [&](int i) { return qwen4_moe_mlx_prefill_dn2(acts[i], pls[i], ed[i], 64, 64); };
+                biteq("gu_g64_sg64", gu_c, acts);
+                biteq("dn_128_sg64", dn_c128, dns);
+                biteq("dn_64_sg64", dn_c64, dns);
+                auto run8 = [&](auto&& f) { return [&, f]() { std::vector<mx::array> ys; for (int i = 0; i < 8; ++i) ys.push_back(f(i)); return ys; }; };
+                for (int rep = 0; rep < 2; ++rep) {
+                    bench_vec("ab_gu_v1", run8(gu_v1), 3);
+                    bench_vec("ab_gu_g64_sg64", run8(gu_c), 3);
+                    bench_vec("ab_dn_v1", run8(dn_v1), 3);
+                    bench_vec("ab_dn_128_sg64", run8(dn_c128), 3);
+                    bench_vec("ab_dn_64_sg64", run8(dn_c64), 3);
+                }
+                bench_vec("pp2k_8x_moe_stage_gather", run8([&](int i) { return qwen4_moe_mlx_prefill_gather(x2k16, pls[i]); }), 3);
+            }
+            bench_vec("pp2k_8x_moe_stage_combine", [&]() {
+                std::vector<mx::array> ys;
+                for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_mlx_prefill_combine(dns[i], pls[i], wts2k, sh2k));
+                return ys;
+            }, 3);
+        }
         bench_vec("pp1k_8x_moe_gather_qmm", [&]() {
             std::vector<mx::array> ys;
             for (int i = 0; i < 8; ++i) {
@@ -1065,6 +1198,50 @@ void test_mtp_helpers() {
 
 }  // namespace
 
+// PLE host table: rows read ahead by prefetch() are served from the row cache, bit for bit equal to a cold gather.
+// After the prefetch the files are closed, so a gather of the prefetched ids that still read the disk would throw.
+void test_ple_prefetch() {
+    namespace fs = std::filesystem;
+    const int cols = 128, rows = 4096;
+    const size_t wb = cols / 2, sb = cols / 32;
+    const auto path = fs::temp_directory_path() / "tqllm_ple_prefetch_test.bin";
+    {
+        std::ofstream f(path, std::ios::binary);
+        uint32_t h = 2463534242u;
+        std::vector<uint8_t> buf(size_t(rows) * (wb + sb));
+        for (size_t i = 0; i < size_t(rows) * wb; ++i) { h ^= h << 13; h ^= h >> 17; h ^= h << 5; buf[i] = uint8_t(h); }
+        for (size_t i = 0; i < size_t(rows) * sb; ++i) buf[size_t(rows) * wb + i] = uint8_t(120 + i % 12);
+        f.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(buf.size()));
+    }
+    auto make = [&](HostMlxRowTable& t) {
+        auto fd = std::make_shared<HostMlxRowTable::SharedFd>();
+        fd->fd = ::open(path.c_str(), O_RDONLY);
+        t.fds = {fd};
+        HostMlxRowTable::Shard sh;
+        sh.row_end = rows; sh.w_fd = fd->fd; sh.s_fd = fd->fd; sh.w_off = 0; sh.s_off = uint64_t(rows) * wb;
+        t.shards = {sh};
+        t.total_rows = rows; t.cols = cols; t.group = 32; t.mxfp4 = true; t.w_row_bytes = wb; t.s_row_bytes = sb;
+    };
+    std::vector<uint32_t> ids;
+    std::vector<int32_t> ids_i;
+    for (int i = 0; i < 256; ++i) { ids.push_back(uint32_t((i * 7919) % rows)); ids_i.push_back(int32_t(ids.back())); }
+    HostMlxRowTable cold, warm;
+    make(cold); make(warm);
+    auto a = cold.gather(ids);
+    warm.ensure_cache();
+    std::thread th([&] { warm.prefetch(ids_i); });
+    th.join();
+    for (auto& sh : warm.shards) sh.w_fd = sh.s_fd = -1;   // no disk reads past this point
+    bool ok = true;
+    try {
+        auto b = warm.gather(ids);
+        ok = mx::array_equal(a, b).item<bool>();
+    } catch (const std::exception&) { ok = false; }
+    std::printf("ple prefetch: 256 rows served from the row cache, equal to a cold gather %d\n", int(ok));
+    check(ok, "ple_prefetch_cache_equal");
+    fs::remove(path);
+}
+
 int main() {
     mx::set_default_device(mx::Device::gpu);
     test_hc();
@@ -1079,6 +1256,7 @@ int main() {
     test_combine_norm_and_router();
     test_wave4_bf16_kernels();
     test_mtp_helpers();
+    test_ple_prefetch();
     if (failures) {
         std::fprintf(stderr, "mlx_qwen4_ops: %d failure(s)\n", failures);
         return 1;
