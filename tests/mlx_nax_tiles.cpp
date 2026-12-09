@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <random>
+#include <tuple>
 #include <vector>
 namespace mx = mlx::core;
 using namespace tqllm::mlx_backend;
@@ -22,15 +23,25 @@ static NaxAffine rn(int r, int c, std::mt19937& g) {
     for (size_t i = 0; i < s.size(); ++i) {s[i] = bf(sd(g)); b[i] = bf(bd(g));}
     return nax_affine_load(nax_affine_pack(co, s, b, r, c, 4, 64), r, c, 4, 64);
 }
+// MXFP4 as the released Qwen4 weights: 4-bit codes, one E8M0 scale per 32 inputs
+static NaxAffine rnmx(int r, int c, std::mt19937& g) {
+    std::vector<uint32_t> co(size_t(r) * (c / 8));
+    for (auto& x : co) x = g();
+    std::vector<uint8_t> s(size_t(r) * (c / 32));
+    for (auto& x : s) x = uint8_t(120 + g() % 6);
+    return nax_mxfp4_from_quantized(mx::array(co.data(), {r, c / 8}, mx::uint32), mx::array(s.data(), {r, c / 32}, mx::uint8));
+}
 static double med(std::vector<double>& v) {std::sort(v.begin(), v.end()); return v[v.size() / 2];}
 int main() {
     @autoreleasepool {
-        const int F = 17408, H = 5120;
         mx::random::seed(3);
         std::mt19937 g(1);
-        auto w = rn(F, H, g);
+        // {rows out, columns in}: FFN gate (affine, as before), then Qwen4's GDN qkvz and out matrices (MXFP4)
+        for (auto [F, H, mxfp4] : {std::tuple{17408, 5120, false}, std::tuple{8192, 2048, true}, std::tuple{2048, 4096, true}}) {
+        auto w = mxfp4 ? rnmx(F, H, g) : rn(F, H, g);
         auto deq = nax_affine_dequant(w); mx::eval(deq);
-        for (int m : {512, 1024, 2048}) {
+        std::printf("TILES shape N=%d K=%d %s\n", F, H, mxfp4 ? "mxfp4" : "affine");
+        for (int m : {2048, 4096}) {
             auto x = mx::astype(mx::random::normal({m, H}), mx::float16); mx::eval(x);
             const auto bench = [&](auto f) {
                 auto r = f(); mx::eval(r);
@@ -51,6 +62,7 @@ int main() {
             const double cur = bench([&] {return nax_affine_prefill(w, x, 0, std::nullopt, 32, 64, 4, 1, 1, 1);});
             std::printf("TILES m=%d: current tile 32x64 sg4 tb1 pf1 rf1 %.2f ms; best %.2f ms at RS %d TN %d SGS %d TB %d PF %d RF %d\n",
                         m, cur, best, bt[0], bt[1], bt[2], bt[3], bt[4], bt[5]);
+        }
         }
         std::printf("TILES_DONE\n");
     }
