@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include "nanbeige_kernels.cuh"
 
 namespace {
@@ -88,6 +89,116 @@ __global__ void to_f16_k(const bf16 * x, __half * y, size_t n) {
 __global__ void from_f16_k(const __half * x, bf16 * y, size_t n) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __float2bfloat16_rn(__half2float(x[i]));
+}
+
+// TQ4 input rotation of the 128 values a warp holds (lane l: elements 4l .. 4l+3 of the chunk): sign flip, 128-point Hadamard, / sqrt(128).
+// The same transform as tq4_rotate_h_k (src/formats/weight/tq4.cu), written FP16.
+__constant__ uint32_t kRotS1[4] = {0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u};
+__device__ __forceinline__ void rot128(float (&v)[4], int lane, __half * out) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = ((kRotS1[lane / 8] >> ((lane * 4 + j) % 32)) & 1u) ? -v[j] : v[j];
+    float a = v[0], b = v[1];
+    v[0] = a + b, v[1] = a - b;
+    a = v[2], b = v[3];
+    v[2] = a + b, v[3] = a - b;
+    a = v[0], b = v[2];
+    v[0] = a + b, v[2] = a - b;
+    a = v[1], b = v[3];
+    v[1] = a + b, v[3] = a - b;
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float other = __shfl_xor_sync(0xffffffffu, v[j], m);
+            v[j] = (lane & m) ? other - v[j] : v[j] + other;
+        }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) out[lane * 4 + j] = __float2half_rn(v[j] * 0.08838834764831845f);
+}
+
+// x += res (BF16 rounded, stored; res may be null), then xh = rotate(w * rmsnorm(x)) as FP16. One block of 8 warps per row, a warp takes
+// 128-value chunks warp, warp + 8, ... (n % 128 == 0, n <= 128 * 8 * CH).
+template <int CH>
+__global__ void __launch_bounds__(256) res_rms_rot_k(bf16 * x, const bf16 * res, const bf16 * w, __half * xh, int n, float eps) {
+    __shared__ float s[8];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    bf16 * xr = x + size_t(blockIdx.x) * n;
+    const bf16 * rr = res ? res + size_t(blockIdx.x) * n : nullptr;
+    float v[CH][4], r[CH][4], wv[CH][4];
+#pragma unroll
+    for (int c = 0; c < CH; ++c) {
+        const int e = (warp + 8 * c) * 128 + lane * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const bool ok = e < n;
+            v[c][j] = ok ? __bfloat162float(xr[e + j]) : 0.f;
+            r[c][j] = rr && ok ? __bfloat162float(rr[e + j]) : 0.f;
+            wv[c][j] = ok ? __bfloat162float(w[e + j]) : 0.f;
+        }
+    }
+    float sum = 0.f;
+#pragma unroll
+    for (int c = 0; c < CH; ++c) {
+        const int e = (warp + 8 * c) * 128 + lane * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (rr && e < n) { v[c][j] = __bfloat162float(__float2bfloat16_rn(v[c][j] + r[c][j])); xr[e + j] = __float2bfloat16_rn(v[c][j]); }
+            sum += v[c][j] * v[c][j];
+        }
+    }
+#pragma unroll
+    for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+    if (lane == 0) s[warp] = sum;
+    __syncthreads();
+    float t = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) t += s[i];
+    const float inv = rsqrtf(t / n + eps);
+#pragma unroll
+    for (int c = 0; c < CH; ++c) {
+        const int e = (warp + 8 * c) * 128;
+        if (e >= n) break;
+        float y[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) y[j] = __bfloat162float(__float2bfloat16_rn(wv[c][j] * (v[c][j] * inv)));
+        rot128(y, lane, xh + size_t(blockIdx.x) * n + e);
+    }
+}
+
+// xh = rotate(bf16(silu(g) * u)) per 128-chunk (a warp per chunk), FP16
+__global__ void swiglu_rot_k(const bf16 * g, const bf16 * u, __half * xh, int n) {
+    const int lane = threadIdx.x % 32, chunk = blockIdx.x * 8 + threadIdx.x / 32, row = blockIdx.y;
+    if (chunk * 128 >= n) return;
+    const size_t base = size_t(row) * n + size_t(chunk) * 128 + lane * 4;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a = __bfloat162float(g[base + j]);
+        v[j] = __bfloat162float(__float2bfloat16_rn(a / (1.f + expf(-a)) * __bfloat162float(u[base + j])));
+    }
+    rot128(v, lane, xh + base - lane * 4);
+}
+
+// RoPE on q (heads) and k (kvheads), k and v to the cache at *dpos + row: one launch. i: q pairs, then k pairs, then v values.
+__global__ void rope_cache_k(bf16 * q, const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, int heads, int kvheads, int dim, const int * dpos, float theta) {
+    const int row = blockIdx.y, half = dim / 2, nq = heads * half, nk = kvheads * half;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t dst = size_t(*dpos + row) * kvheads * dim;
+    if (i >= nq + nk) {
+        i -= nq + nk;
+        if (i < kvheads * dim) vc[dst + i] = v[size_t(row) * kvheads * dim + i];
+        return;
+    }
+    const bool isk = i >= nq;
+    if (isk) i -= nq;
+    const int h = i / half, d = i % half;
+    const bf16 * src = isk ? k + (size_t(row) * kvheads + h) * dim : q + (size_t(row) * heads + h) * dim;
+    bf16 * out = isk ? kc + dst + size_t(h) * dim : q + (size_t(row) * heads + h) * dim;
+    const float a = __bfloat162float(src[d]), b = __bfloat162float(src[d + half]);
+    const float ang = float(*dpos + row) * powf(theta, -float(2 * d) / float(dim));
+    const float c = cosf(ang), sn = sinf(ang);
+    out[d] = __float2bfloat16_rn(a * c - b * sn);
+    out[d + half] = __float2bfloat16_rn(b * c + a * sn);
 }
 
 // One-token attention (head_dim 128, <= 8 query heads per KV head), partials in the layout of tqllm_attn_gen (per head and split:
@@ -197,5 +308,17 @@ void attention_decode(const bf16 * q, const bf16 * kc, const bf16 * vc, bf16 * y
     const int nsplit = (max_seq + AKEYS - 1) / AKEYS;
     attn_dec_k<<<dim3(kvheads, nsplit), 128, 0, s>>>(q, kc, vc, part, dpos, heads, kvheads, scale, nsplit);
     attn_dec_merge_k<<<heads, 128, 0, s>>>(part, y, nsplit);
+}
+void res_rms_rot(bf16 * x, const bf16 * res, const bf16 * w, __half * xh, int rows, int n, float eps, cudaStream_t s) {
+    if (n % 128 || n > 128 * 8 * 4) throw std::invalid_argument("res_rms_rot: n % 128 == 0, n <= 4096");
+    res_rms_rot_k<4><<<rows, 256, 0, s>>>(x, res, w, xh, n, eps);
+}
+void swiglu_rot(const bf16 * g, const bf16 * u, __half * xh, int rows, int n, cudaStream_t s) {
+    if (n % 128) throw std::invalid_argument("swiglu_rot: n % 128 == 0");
+    swiglu_rot_k<<<dim3((n / 128 + 7) / 8, rows), 256, 0, s>>>(g, u, xh, n);
+}
+void rope_cache(bf16 * q, const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, int rows, int heads, int kvheads, int dim, const int * dpos, float theta, cudaStream_t s) {
+    const int total = heads * (dim / 2) + kvheads * (dim / 2) + kvheads * dim;
+    rope_cache_k<<<dim3((total + 255) / 256, rows), 256, 0, s>>>(q, k, v, kc, vc, heads, kvheads, dim, dpos, theta);
 }
 }  // namespace tqllm_nanbeige

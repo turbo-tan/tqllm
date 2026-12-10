@@ -240,8 +240,8 @@ struct NanbeigeEngine final : Engine {
             for (int l = 0; l < cfg.layers; ++l) {
                 const auto & L = layer_[size_t(l)];
                 bf16 * kc = kc_[size_t(pass * cfg.layers + l)].as<bf16>(), * vc = vc_[size_t(pass * cfg.layers + l)].as<bf16>();
-                nk::res_rms(x, pend ? pr : nullptr, L.attn_norm.as<bf16>(), nr, n, H, cfg.eps, stream);
-                if (L.q.tq) rotate(nr, H, n);
+                if (L.q.tq) nk::res_rms_rot(x, pend ? pr : nullptr, L.attn_norm.as<bf16>(), xr_.as<__half>(), n, H, cfg.eps, stream);
+                else nk::res_rms(x, pend ? pr : nullptr, L.attn_norm.as<bf16>(), nr, n, H, cfg.eps, stream);
                 if (forked_) {
                     ck(cudaEventRecord(ev_[0], stream));
                     ck(cudaStreamWaitEvent(side_[0], ev_[0], 0)); ck(cudaStreamWaitEvent(side_[1], ev_[0], 0));
@@ -252,14 +252,13 @@ struct NanbeigeEngine final : Engine {
                 } else {
                     linear(L.q, QD, H, nr, q, n); linear(L.k, KD, H, nr, k, n); linear(L.v, KD, H, nr, v, n);
                 }
-                nk::rope(q, n, NH, HD, dp, cfg.rope_base, stream); nk::rope(k, n, NKV, HD, dp, cfg.rope_base, stream);
-                nk::cache_write(k, v, kc, vc, n, KD, dp, stream);
+                nk::rope_cache(q, k, v, kc, vc, n, NH, NKV, HD, dp, cfg.rope_base, stream);
                 if (n == 1 && HD == 128 && NH / NKV <= 8) nk::attention_decode(q, kc, vc, at, part_.as<float>(), dp, seq_max, NH, NKV, scale, stream);
                 else tqllm_cuda::attention_gen128(q, kc, vc, at, part_.as<float>(), dp, n, seq_max, NH, NKV, scale, true, 0, stream);
                 if (L.o.tq) rotate(at, QD, n);
                 linear(L.o, H, QD, at, pr, n);
-                nk::res_rms(x, pr, L.ffn_norm.as<bf16>(), nr, n, H, cfg.eps, stream);
-                if (L.gate.tq) rotate(nr, H, n);
+                if (L.gate.tq) nk::res_rms_rot(x, pr, L.ffn_norm.as<bf16>(), xr_.as<__half>(), n, H, cfg.eps, stream);
+                else nk::res_rms(x, pr, L.ffn_norm.as<bf16>(), nr, n, H, cfg.eps, stream);
                 if (forked_) {
                     ck(cudaEventRecord(ev_[0], stream));
                     ck(cudaStreamWaitEvent(side_[0], ev_[0], 0));
@@ -270,8 +269,8 @@ struct NanbeigeEngine final : Engine {
                 } else {
                     linear(L.gate, FF, H, nr, gate_.as<bf16>(), n); linear(L.up, FF, H, nr, up_.as<bf16>(), n);
                 }
-                nk::swiglu(gate_.as<bf16>(), up_.as<bf16>(), mlp_.as<bf16>(), size_t(n) * FF, stream);
-                if (L.down.tq) rotate(mlp_.as<bf16>(), FF, n);
+                if (L.down.tq) nk::swiglu_rot(gate_.as<bf16>(), up_.as<bf16>(), xr_.as<__half>(), n, FF, stream);
+                else nk::swiglu(gate_.as<bf16>(), up_.as<bf16>(), mlp_.as<bf16>(), size_t(n) * FF, stream);
                 linear(L.down, H, FF, mlp_.as<bf16>(), pr, n);
                 pend = true;
             }

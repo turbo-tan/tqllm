@@ -13,6 +13,12 @@ void gather(const bf16 * table, const uint32_t * tokens, bf16 * y, int rows, int
 void rms(const bf16 * x, const bf16 * w, bf16 * y, int rows, int n, float eps, cudaStream_t);
 // x += res (BF16 rounded, stored), then y = w * rmsnorm(x); res may be null; y may alias x; n <= 12288
 void res_rms(bf16 * x, const bf16 * res, const bf16 * w, bf16 * y, int rows, int n, float eps, cudaStream_t);
+// as res_rms, but the result is the FP16 TQ4 input rotation of the normed row (the TQT matrices' input); n % 128 == 0, n <= 4096
+void res_rms_rot(bf16 * x, const bf16 * res, const bf16 * w, __half * xh, int rows, int n, float eps, cudaStream_t);
+// xh = TQ4 input rotation of bf16(silu(gate) * up); n % 128 == 0
+void swiglu_rot(const bf16 * gate, const bf16 * up, __half * xh, int rows, int n, cudaStream_t);
+// rope on q, rope on k written to the cache at *dpos + row, v to the cache (replaces rope x2 + cache_write)
+void rope_cache(bf16 * q, const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, int rows, int heads, int kvheads, int dim, const int * dpos, float theta, cudaStream_t);
 // NeoX rotary on rows [rows][heads][dim] at positions *dpos + row
 void rope(bf16 * x, int rows, int heads, int dim, const int * dpos, float theta, cudaStream_t);
 // k, v rows [rows][kvh * dim] to the cache at positions *dpos + row
