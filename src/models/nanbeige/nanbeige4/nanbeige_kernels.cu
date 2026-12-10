@@ -301,38 +301,52 @@ __global__ void __launch_bounds__(128) attn_dec_k(const bf16 * q, const bf16 * k
     (void)mx_h; (void)sm_h;
 }
 
-__global__ void attn_dec_merge_k(const float * part, bf16 * y, int nsplit) {
-    const int h = blockIdx.x, d = threadIdx.x;
-    const float * base = part + int64_t(h) * nsplit * (AD + 2);
+// the softmax merge of one head's per-split partials, 128 threads: split maxima and weights in parallel, then each thread sums its
+// dimension over the splits in order. wsm: nsplit floats of shared memory.
+__device__ float merge_head(const float * base, int nsplit, float * wsm) {
+    __shared__ float red[4];
+    const int d = threadIdx.x, warp = d / 32, lane = d % 32;
     float m = -INFINITY;
-    for (int s = 0; s < nsplit; ++s) m = fmaxf(m, base[s * (AD + 2) + AD]);
-    float zz = 0.f, acc = 0.f;
-    for (int s = 0; s < nsplit; ++s) {
-        const float * pp = base + s * (AD + 2);
-        if (!(pp[AD + 1] > 0.f)) continue;
-        const float w = expf(pp[AD] - m);
-        zz += pp[AD + 1] * w;
-        acc += pp[d] * w;
+    for (int s = d; s < nsplit; s += 128) m = fmaxf(m, base[s * (AD + 2) + AD]);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    m = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    __syncthreads();
+    float z = 0.f;
+    for (int s = d; s < nsplit; s += 128) {
+        const float sum = base[s * (AD + 2) + AD + 1];
+        const float w = sum > 0.f ? expf(base[s * (AD + 2) + AD] - m) : 0.f;
+        wsm[s] = w;
+        z += sum > 0.f ? sum * w : 0.f;
     }
-    y[h * AD + d] = __float2bfloat16_rn(acc / zz);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
+    if (lane == 0) red[warp] = z;
+    __syncthreads();
+    z = (red[0] + red[1]) + (red[2] + red[3]);
+    float acc = 0.f;
+#pragma unroll 4
+    for (int s = 0; s < nsplit; ++s) {
+        const float w = wsm[s];
+        if (w > 0.f) acc += base[s * (AD + 2) + d] * w;
+    }
+    return acc / z;
 }
 
-// merge of the attention partials of one head, written as FP16 TQ4 input rotation of the head's 128 values (the TQT o projection's input)
+__global__ void attn_dec_merge_k(const float * part, bf16 * y, int nsplit) {
+    extern __shared__ float wsm[];
+    const float r = merge_head(part + int64_t(blockIdx.x) * nsplit * (AD + 2), nsplit, wsm);
+    y[blockIdx.x * AD + threadIdx.x] = __float2bfloat16_rn(r);
+}
+
+// merge of one head's partials, written as the FP16 TQ4 input rotation of the head's 128 values (the TQT o projection's input)
 __global__ void attn_dec_merge_rot_k(const float * part, __half * xh, int nsplit) {
+    extern __shared__ float wsm[];
     __shared__ float sv[AD];
     const int h = blockIdx.x, d = threadIdx.x;
-    const float * base = part + int64_t(h) * nsplit * (AD + 2);
-    float m = -INFINITY;
-    for (int s = 0; s < nsplit; ++s) m = fmaxf(m, base[s * (AD + 2) + AD]);
-    float zz = 0.f, acc = 0.f;
-    for (int s = 0; s < nsplit; ++s) {
-        const float * pp = base + s * (AD + 2);
-        if (!(pp[AD + 1] > 0.f)) continue;
-        const float w = expf(pp[AD] - m);
-        zz += pp[AD + 1] * w;
-        acc += pp[d] * w;
-    }
-    sv[d] = __bfloat162float(__float2bfloat16_rn(acc / zz));
+    sv[d] = __bfloat162float(__float2bfloat16_rn(merge_head(part + int64_t(h) * nsplit * (AD + 2), nsplit, wsm)));
     __syncthreads();
     if (d < 32) {
         float v[4] = {sv[d * 4], sv[d * 4 + 1], sv[d * 4 + 2], sv[d * 4 + 3]};
@@ -358,7 +372,7 @@ void bf16_to_f32(const bf16 * x, float * y, size_t n, cudaStream_t s) { to_f32_k
 void attention_decode(const bf16 * q, const bf16 * kc, const bf16 * vc, bf16 * y, float * part, const int * dpos, int max_seq, int heads, int kvheads, float scale, cudaStream_t s) {
     const int nsplit = (max_seq + AKEYS - 1) / AKEYS;
     attn_dec_k<<<dim3(kvheads, nsplit), 128, 0, s>>>(q, kc, vc, part, dpos, heads, kvheads, scale, nsplit);
-    attn_dec_merge_k<<<heads, 128, 0, s>>>(part, y, nsplit);
+    attn_dec_merge_k<<<heads, 128, size_t(nsplit) * 4, s>>>(part, y, nsplit);
 }
 void res_rms_rot(bf16 * x, const bf16 * res, const bf16 * w, __half * xh, int rows, int n, float eps, cudaStream_t s) {
     if (n % 128 || n > 128 * 8 * 4) throw std::invalid_argument("res_rms_rot: n % 128 == 0, n <= 4096");
@@ -376,6 +390,6 @@ void argmax(const float * x, int n, uint32_t * out, cudaStream_t s) { argmax_k<<
 void attention_decode_rot(const bf16 * q, const bf16 * kc, const bf16 * vc, __half * xh, float * part, const int * dpos, int max_seq, int heads, int kvheads, float scale, cudaStream_t s) {
     const int nsplit = (max_seq + AKEYS - 1) / AKEYS;
     attn_dec_k<<<dim3(kvheads, nsplit), 128, 0, s>>>(q, kc, vc, part, dpos, heads, kvheads, scale, nsplit);
-    attn_dec_merge_rot_k<<<heads, 128, 0, s>>>(part, xh, nsplit);
+    attn_dec_merge_rot_k<<<heads, 128, size_t(nsplit) * 4, s>>>(part, xh, nsplit);
 }
 }  // namespace tqllm_nanbeige

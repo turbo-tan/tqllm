@@ -59,7 +59,7 @@ struct Layer { Wm q, k, v, o, gate, up, down; Buf attn_norm, ffn_norm; };
 struct NanbeigeEngine final : Engine {
     NanbeigeConfig cfg;
     uint32_t context_;
-    int rows_ = 64;  // tokens per forward chunk
+    int rows_ = 128;  // tokens per forward chunk
     cudaStream_t stream{};
     cudaStream_t side_[2]{};
     cudaEvent_t ev_[4]{};
@@ -165,7 +165,9 @@ struct NanbeigeEngine final : Engine {
         x_ = Buf(R * H * 2); norm_ = Buf(R * H * 2); q_ = Buf(R * QD * 2); k_ = Buf(R * KD * 2); v_ = Buf(R * KD * 2);
         attn_ = Buf(R * QD * 2); proj_ = Buf(R * H * 2); gate_ = Buf(R * FF * 2); up_ = Buf(R * FF * 2); mlp_ = Buf(R * FF * 2);
         logits_ = Buf(size_t(cfg.vocab) * 4); amax_ = Buf(sizeof(uint32_t)); dpos_ = Buf(sizeof(int)); tokens_ = Buf(R * sizeof(uint32_t));
-        part_ = Buf(size_t(tqllm_cuda::attention_gen_partial_floats(cfg.heads, int(context_), rows_)) * 8);
+        // prefill chunk: rows_ queries x ceil(context / 64) splits; decode: one query x ceil(context / 32) splits
+        part_ = Buf(std::max(size_t(tqllm_cuda::attention_gen_partial_floats(cfg.heads, int(context_), rows_)),
+                             size_t(tqllm_cuda::attention_gen_partial_floats(cfg.heads, int(context_), 1)) * 2) * 4);
         in16_ = Buf(R * std::max({H, QD, FF}) * 2); out16_ = Buf(R * std::max({QD, FF, H}) * 2);
         xr_ = Buf(R * std::max({H, QD, FF}) * 2); dq_ = Buf(std::max({QD * H, FF * H}) * 2);
         const size_t per = size_t(context_) * KD * 2;
@@ -257,7 +259,8 @@ struct NanbeigeEngine final : Engine {
                     if (L.o.tq) nk::attention_decode_rot(q, kc, vc, xr_.as<__half>(), part_.as<float>(), dp, seq_max, NH, NKV, scale, stream);
                     else nk::attention_decode(q, kc, vc, at, part_.as<float>(), dp, seq_max, NH, NKV, scale, stream);
                 } else {
-                    tqllm_cuda::attention_gen128(q, kc, vc, at, part_.as<float>(), dp, n, seq_max, NH, NKV, scale, true, 0, stream);
+                    if (n > 1 && NH / NKV <= 8) tqllm_cuda::attention_gen128_mq(q, kc, vc, at, part_.as<float>(), dp, n, seq_max, NH, NKV, scale, stream);
+                    else tqllm_cuda::attention_gen128(q, kc, vc, at, part_.as<float>(), dp, n, seq_max, NH, NKV, scale, true, 0, stream);
                     if (L.o.tq) rotate(at, QD, n);
                 }
                 linear(L.o, H, QD, at, pr, n);
