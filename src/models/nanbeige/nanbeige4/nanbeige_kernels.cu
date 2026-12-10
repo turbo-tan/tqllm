@@ -235,7 +235,7 @@ __global__ void __launch_bounds__(1024) argmax_k(const float * x, int n, uint32_
 constexpr int AD = 128, AKEYS = 32;
 __global__ void __launch_bounds__(128) attn_dec_k(const bf16 * q, const bf16 * kc, const bf16 * vc, float * part, const int * dpos, int heads, int kvheads, float scale,
                                                   int nsplit) {
-    __shared__ float qs[8][AD];
+    __shared__ __align__(16) float buf[4 * 8 * AD];  // q (8 x 128) while scoring, then the cross-warp sums of the value products
     __shared__ float sc[8][AKEYS];
     const int kh = blockIdx.x, split = blockIdx.y, t = threadIdx.x, g = heads / kvheads;
     const int hi = *dpos + 1, start = split * AKEYS, n = min(AKEYS, hi - start);
@@ -244,24 +244,38 @@ __global__ void __launch_bounds__(128) attn_dec_k(const bf16 * q, const bf16 * k
         if (t < g) { float * o = out0 + (int64_t(t) * nsplit + split) * (AD + 2); o[AD] = -INFINITY; o[AD + 1] = 0.f; }
         return;
     }
+    // every K and V load of the CTA is issued up front: QK lane group (key = t / 4, a quarter of the dims) and PV (key group t / 16, 8 dims)
+    const int key = t / 4, qt = t % 4, kg = t / 16, dc = t % 16;
+    uint4 kraw[4], vraw[4];
+    if (key < n) {
+        const uint4 * kr = reinterpret_cast<const uint4 *>(kc + (int64_t(start + key) * kvheads + kh) * AD);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) kraw[c] = kr[c * 4 + qt];  // the four lanes of a key read 64 contiguous bytes per step
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int kk = kg + 8 * i;
+        vraw[i] = kk < n ? *reinterpret_cast<const uint4 *>(vc + (int64_t(start + kk) * kvheads + kh) * AD + dc * 8) : make_uint4(0u, 0u, 0u, 0u);
+    }
+    float (*qs)[AD] = reinterpret_cast<float (*)[AD]>(buf);
     for (int i = t; i < g * AD; i += 128) qs[i / AD][i % AD] = __bfloat162float(q[int64_t(kh * g) * AD + i]);
     __syncthreads();
-    {   // QK: key = t / 4 (0..31), quarter = t % 4 owns dims quarter * 32 .. + 31
-        const int key = t / 4, qt = t % 4;
+    {
         float a[8] = {};
         if (key < n) {
-            const uint4 * kr = reinterpret_cast<const uint4 *>(kc + (int64_t(start + key) * kvheads + kh) * AD + qt * 32);
-            uint4 raw[4];
-#pragma unroll
-            for (int c = 0; c < 4; ++c) raw[c] = kr[c];
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                const bf16 * kv = reinterpret_cast<const bf16 *>(&raw[c]);
+                const bf16 * kv = reinterpret_cast<const bf16 *>(&kraw[c]);
+                float kf[8];
 #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const float kf = __bfloat162float(kv[e]);
+                for (int e = 0; e < 8; ++e) kf[e] = __bfloat162float(kv[e]);
 #pragma unroll
-                    for (int h = 0; h < 8; ++h) if (h < g) a[h] += qs[h][qt * 32 + c * 8 + e] * kf;
+                for (int h = 0; h < 8; ++h) {
+                    if (h < g) {
+                        const float4 q0 = *reinterpret_cast<const float4 *>(&qs[h][(c * 4 + qt) * 8]);
+                        const float4 q1 = *reinterpret_cast<const float4 *>(&qs[h][(c * 4 + qt) * 8 + 4]);
+                        a[h] += q0.x * kf[0] + q0.y * kf[1] + q0.z * kf[2] + q0.w * kf[3] + q1.x * kf[4] + q1.y * kf[5] + q1.z * kf[6] + q1.w * kf[7];
+                    }
                 }
             }
         }
@@ -274,7 +288,6 @@ __global__ void __launch_bounds__(128) attn_dec_k(const bf16 * q, const bf16 * k
     }
     __syncthreads();
     const int warp = t / 32, lane = t % 32;
-    float mx_h = 0.f, sm_h = 0.f;
     for (int h = warp; h < g; h += 4) {
         const float v = sc[h][lane];
         float m = v;
@@ -287,18 +300,40 @@ __global__ void __launch_bounds__(128) attn_dec_k(const bf16 * q, const bf16 * k
         sc[h][lane] = e;
         if (lane == 0) { float * o = out0 + (int64_t(h) * nsplit + split) * (AD + 2); o[AD] = m; o[AD + 1] = z; }
     }
-    __syncthreads();
-    float acc[8] = {};
-    const bf16 * vp = vc + (int64_t(start) * kvheads + kh) * AD + t;
-#pragma unroll 8
-    for (int k = 0; k < n; ++k) {
-        const float v = __bfloat162float(vp[int64_t(k) * kvheads * AD]);
+    __syncthreads();  // sc is final; qs is dead, buf takes the sums
+    float acc[8][8] = {};
 #pragma unroll
-        for (int h = 0; h < 8; ++h) if (h < g) acc[h] += sc[h][k] * v;
+    for (int i = 0; i < 4; ++i) {
+        const bf16 * vv = reinterpret_cast<const bf16 *>(&vraw[i]);
+        float vf[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) vf[e] = __bfloat162float(vv[e]);
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            if (h < g) {
+                const float p = sc[h][kg + 8 * i];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc[h][e] += p * vf[e];
+            }
+        }
     }
+    // key groups kg and kg ^ 1 share a warp (lane bit 4): add them, then the four warps through shared memory
 #pragma unroll
-    for (int h = 0; h < 8; ++h) if (h < g) out0[(int64_t(h) * nsplit + split) * (AD + 2) + t] = acc[h];
-    (void)mx_h; (void)sm_h;
+    for (int h = 0; h < 8; ++h)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[h][e] += __shfl_xor_sync(0xffffffffu, acc[h][e], 16);
+    if (lane < 16) {
+#pragma unroll
+        for (int h = 0; h < 8; ++h)
+            if (h < g)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) buf[(warp * 8 + h) * AD + dc * 8 + e] = acc[h][e];
+    }
+    __syncthreads();
+    for (int h = 0; h < g; ++h) {
+        const float r = (buf[(0 * 8 + h) * AD + t] + buf[(1 * 8 + h) * AD + t]) + (buf[(2 * 8 + h) * AD + t] + buf[(3 * 8 + h) * AD + t]);
+        out0[(int64_t(h) * nsplit + split) * (AD + 2) + t] = r;
+    }
 }
 
 // the softmax merge of one head's per-split partials, 128 threads: split maxima and weights in parallel, then each thread sums its
