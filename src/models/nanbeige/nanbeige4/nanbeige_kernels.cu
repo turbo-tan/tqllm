@@ -316,6 +316,29 @@ __global__ void attn_dec_merge_k(const float * part, bf16 * y, int nsplit) {
     }
     y[h * AD + d] = __float2bfloat16_rn(acc / zz);
 }
+
+// merge of the attention partials of one head, written as FP16 TQ4 input rotation of the head's 128 values (the TQT o projection's input)
+__global__ void attn_dec_merge_rot_k(const float * part, __half * xh, int nsplit) {
+    __shared__ float sv[AD];
+    const int h = blockIdx.x, d = threadIdx.x;
+    const float * base = part + int64_t(h) * nsplit * (AD + 2);
+    float m = -INFINITY;
+    for (int s = 0; s < nsplit; ++s) m = fmaxf(m, base[s * (AD + 2) + AD]);
+    float zz = 0.f, acc = 0.f;
+    for (int s = 0; s < nsplit; ++s) {
+        const float * pp = base + s * (AD + 2);
+        if (!(pp[AD + 1] > 0.f)) continue;
+        const float w = expf(pp[AD] - m);
+        zz += pp[AD + 1] * w;
+        acc += pp[d] * w;
+    }
+    sv[d] = __bfloat162float(__float2bfloat16_rn(acc / zz));
+    __syncthreads();
+    if (d < 32) {
+        float v[4] = {sv[d * 4], sv[d * 4 + 1], sv[d * 4 + 2], sv[d * 4 + 3]};
+        rot128(v, d, xh + h * AD);
+    }
+}
 }  // namespace
 
 namespace tqllm_nanbeige {
@@ -350,4 +373,9 @@ void rope_cache(bf16 * q, const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, 
     rope_cache_k<<<dim3((total + 255) / 256, rows), 256, 0, s>>>(q, k, v, kc, vc, heads, kvheads, dim, dpos, theta);
 }
 void argmax(const float * x, int n, uint32_t * out, cudaStream_t s) { argmax_k<<<1, 1024, 0, s>>>(x, n, out); }
+void attention_decode_rot(const bf16 * q, const bf16 * kc, const bf16 * vc, __half * xh, float * part, const int * dpos, int max_seq, int heads, int kvheads, float scale, cudaStream_t s) {
+    const int nsplit = (max_seq + AKEYS - 1) / AKEYS;
+    attn_dec_k<<<dim3(kvheads, nsplit), 128, 0, s>>>(q, kc, vc, part, dpos, heads, kvheads, scale, nsplit);
+    attn_dec_merge_rot_k<<<heads, 128, 0, s>>>(part, xh, nsplit);
+}
 }  // namespace tqllm_nanbeige

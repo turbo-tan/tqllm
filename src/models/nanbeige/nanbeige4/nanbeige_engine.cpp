@@ -253,9 +253,13 @@ struct NanbeigeEngine final : Engine {
                     linear(L.q, QD, H, nr, q, n); linear(L.k, KD, H, nr, k, n); linear(L.v, KD, H, nr, v, n);
                 }
                 nk::rope_cache(q, k, v, kc, vc, n, NH, NKV, HD, dp, cfg.rope_base, stream);
-                if (n == 1 && HD == 128 && NH / NKV <= 8) nk::attention_decode(q, kc, vc, at, part_.as<float>(), dp, seq_max, NH, NKV, scale, stream);
-                else tqllm_cuda::attention_gen128(q, kc, vc, at, part_.as<float>(), dp, n, seq_max, NH, NKV, scale, true, 0, stream);
-                if (L.o.tq) rotate(at, QD, n);
+                if (n == 1 && HD == 128 && NH / NKV <= 8) {
+                    if (L.o.tq) nk::attention_decode_rot(q, kc, vc, xr_.as<__half>(), part_.as<float>(), dp, seq_max, NH, NKV, scale, stream);
+                    else nk::attention_decode(q, kc, vc, at, part_.as<float>(), dp, seq_max, NH, NKV, scale, stream);
+                } else {
+                    tqllm_cuda::attention_gen128(q, kc, vc, at, part_.as<float>(), dp, n, seq_max, NH, NKV, scale, true, 0, stream);
+                    if (L.o.tq) rotate(at, QD, n);
+                }
                 linear(L.o, H, QD, at, pr, n);
                 if (L.gate.tq) nk::res_rms_rot(x, pr, L.ffn_norm.as<bf16>(), xr_.as<__half>(), n, H, cfg.eps, stream);
                 else nk::res_rms(x, pr, L.ffn_norm.as<bf16>(), nr, n, H, cfg.eps, stream);

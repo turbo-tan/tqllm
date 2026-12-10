@@ -32,4 +32,6 @@ void f16_to_bf16(const __half * x, bf16 * y, size_t n, cudaStream_t);
 void bf16_to_f32(const bf16 * x, float * y, size_t n, cudaStream_t);
 // one token (head_dim 128, heads / kvheads <= 8) at *dpos, keys 0 .. *dpos; part holds heads * ceil(max_seq / 32) * 130 floats
 void attention_decode(const bf16 * q, const bf16 * kc, const bf16 * vc, bf16 * y, float * part, const int * dpos, int max_seq, int heads, int kvheads, float scale, cudaStream_t);
+// as attention_decode, but the output is the FP16 TQ4 input rotation of each head's 128 values
+void attention_decode_rot(const bf16 * q, const bf16 * kc, const bf16 * vc, __half * xh, float * part, const int * dpos, int max_seq, int heads, int kvheads, float scale, cudaStream_t);
 }  // namespace tqllm_nanbeige
