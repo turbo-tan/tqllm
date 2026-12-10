@@ -89,6 +89,94 @@ __global__ void from_f16_k(const __half * x, bf16 * y, size_t n) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __float2bfloat16_rn(__half2float(x[i]));
 }
+
+// One-token attention (head_dim 128, <= 8 query heads per KV head), partials in the layout of tqllm_attn_gen (per head and split:
+// 128 weighted sums, max, sum). A CTA takes 32 keys of one KV head: 4 lanes per key for QK, one key per lane for the softmax,
+// one thread per dimension for the value sum, so the chain is short (the shared kernel serialises 64 keys x 6 heads per thread).
+constexpr int AD = 128, AKEYS = 32;
+__global__ void __launch_bounds__(128) attn_dec_k(const bf16 * q, const bf16 * kc, const bf16 * vc, float * part, const int * dpos, int heads, int kvheads, float scale,
+                                                  int nsplit) {
+    __shared__ float qs[8][AD];
+    __shared__ float sc[8][AKEYS];
+    const int kh = blockIdx.x, split = blockIdx.y, t = threadIdx.x, g = heads / kvheads;
+    const int hi = *dpos + 1, start = split * AKEYS, n = min(AKEYS, hi - start);
+    float * out0 = part + int64_t(kh * g) * nsplit * (AD + 2);
+    if (n <= 0) {
+        if (t < g) { float * o = out0 + (int64_t(t) * nsplit + split) * (AD + 2); o[AD] = -INFINITY; o[AD + 1] = 0.f; }
+        return;
+    }
+    for (int i = t; i < g * AD; i += 128) qs[i / AD][i % AD] = __bfloat162float(q[int64_t(kh * g) * AD + i]);
+    __syncthreads();
+    {   // QK: key = t / 4 (0..31), quarter = t % 4 owns dims quarter * 32 .. + 31
+        const int key = t / 4, qt = t % 4;
+        float a[8] = {};
+        if (key < n) {
+            const uint4 * kr = reinterpret_cast<const uint4 *>(kc + (int64_t(start + key) * kvheads + kh) * AD + qt * 32);
+            uint4 raw[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) raw[c] = kr[c];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const bf16 * kv = reinterpret_cast<const bf16 *>(&raw[c]);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float kf = __bfloat162float(kv[e]);
+#pragma unroll
+                    for (int h = 0; h < 8; ++h) if (h < g) a[h] += qs[h][qt * 32 + c * 8 + e] * kf;
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            a[h] += __shfl_xor_sync(0xffffffffu, a[h], 1);
+            a[h] += __shfl_xor_sync(0xffffffffu, a[h], 2);
+            if (qt == 0 && h < g) sc[h][key] = key < n ? a[h] * scale : -INFINITY;
+        }
+    }
+    __syncthreads();
+    const int warp = t / 32, lane = t % 32;
+    float mx_h = 0.f, sm_h = 0.f;
+    for (int h = warp; h < g; h += 4) {
+        const float v = sc[h][lane];
+        float m = v;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const float e = v > -INFINITY ? expf(v - m) : 0.f;
+        float z = e;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
+        sc[h][lane] = e;
+        if (lane == 0) { float * o = out0 + (int64_t(h) * nsplit + split) * (AD + 2); o[AD] = m; o[AD + 1] = z; }
+    }
+    __syncthreads();
+    float acc[8] = {};
+    const bf16 * vp = vc + (int64_t(start) * kvheads + kh) * AD + t;
+#pragma unroll 8
+    for (int k = 0; k < n; ++k) {
+        const float v = __bfloat162float(vp[int64_t(k) * kvheads * AD]);
+#pragma unroll
+        for (int h = 0; h < 8; ++h) if (h < g) acc[h] += sc[h][k] * v;
+    }
+#pragma unroll
+    for (int h = 0; h < 8; ++h) if (h < g) out0[(int64_t(h) * nsplit + split) * (AD + 2) + t] = acc[h];
+    (void)mx_h; (void)sm_h;
+}
+
+__global__ void attn_dec_merge_k(const float * part, bf16 * y, int nsplit) {
+    const int h = blockIdx.x, d = threadIdx.x;
+    const float * base = part + int64_t(h) * nsplit * (AD + 2);
+    float m = -INFINITY;
+    for (int s = 0; s < nsplit; ++s) m = fmaxf(m, base[s * (AD + 2) + AD]);
+    float zz = 0.f, acc = 0.f;
+    for (int s = 0; s < nsplit; ++s) {
+        const float * pp = base + s * (AD + 2);
+        if (!(pp[AD + 1] > 0.f)) continue;
+        const float w = expf(pp[AD] - m);
+        zz += pp[AD + 1] * w;
+        acc += pp[d] * w;
+    }
+    y[h * AD + d] = __float2bfloat16_rn(acc / zz);
+}
 }  // namespace
 
 namespace tqllm_nanbeige {
@@ -105,4 +193,9 @@ void cache_write(const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, int rows,
 void residual(bf16 * x, const bf16 * y, size_t n, cudaStream_t s) { residual_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(x, y, n); }
 void swiglu(const bf16 * g, const bf16 * u, bf16 * y, size_t n, cudaStream_t s) { swiglu_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(g, u, y, n); }
 void bf16_to_f32(const bf16 * x, float * y, size_t n, cudaStream_t s) { to_f32_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(x, y, n); }
+void attention_decode(const bf16 * q, const bf16 * kc, const bf16 * vc, bf16 * y, float * part, const int * dpos, int max_seq, int heads, int kvheads, float scale, cudaStream_t s) {
+    const int nsplit = (max_seq + AKEYS - 1) / AKEYS;
+    attn_dec_k<<<dim3(kvheads, nsplit), 128, 0, s>>>(q, kc, vc, part, dpos, heads, kvheads, scale, nsplit);
+    attn_dec_merge_k<<<heads, 128, 0, s>>>(part, y, nsplit);
+}
 }  // namespace tqllm_nanbeige

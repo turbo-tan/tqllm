@@ -165,7 +165,7 @@ struct NanbeigeEngine final : Engine {
         x_ = Buf(R * H * 2); norm_ = Buf(R * H * 2); q_ = Buf(R * QD * 2); k_ = Buf(R * KD * 2); v_ = Buf(R * KD * 2);
         attn_ = Buf(R * QD * 2); proj_ = Buf(R * H * 2); gate_ = Buf(R * FF * 2); up_ = Buf(R * FF * 2); mlp_ = Buf(R * FF * 2);
         logits_ = Buf(size_t(cfg.vocab) * 4); dpos_ = Buf(sizeof(int)); tokens_ = Buf(R * sizeof(uint32_t));
-        part_ = Buf(size_t(tqllm_cuda::attention_gen_partial_floats(cfg.heads, int(context_), rows_)) * 4);
+        part_ = Buf(size_t(tqllm_cuda::attention_gen_partial_floats(cfg.heads, int(context_), rows_)) * 8);
         in16_ = Buf(R * std::max({H, QD, FF}) * 2); out16_ = Buf(R * std::max({QD, FF, H}) * 2);
         xr_ = Buf(R * std::max({H, QD, FF}) * 2); dq_ = Buf(std::max({QD * H, FF * H}) * 2);
         const size_t per = size_t(context_) * KD * 2;
@@ -211,7 +211,7 @@ struct NanbeigeEngine final : Engine {
         ck(cudaMemcpyAsync(tokens_.p, ids, size_t(n) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
         // decode (one token + head): the whole step is one CUDA graph per 1024-position bucket; token and position are read from device memory
         if (n == 1 && head) {
-            const int bucket = std::min(int(context_), (int(pos) / 1024 + 1) * 1024);
+            const int bucket = std::min(int(context_), (int(pos) / 512 + 1) * 512);
             auto & ge = graph_[bucket];
             if (!ge) {
                 cudaGraph_t g{};
@@ -254,7 +254,8 @@ struct NanbeigeEngine final : Engine {
                 }
                 nk::rope(q, n, NH, HD, dp, cfg.rope_base, stream); nk::rope(k, n, NKV, HD, dp, cfg.rope_base, stream);
                 nk::cache_write(k, v, kc, vc, n, KD, dp, stream);
-                tqllm_cuda::attention_gen128(q, kc, vc, at, part_.as<float>(), dp, n, seq_max, NH, NKV, scale, true, 0, stream);
+                if (n == 1 && HD == 128 && NH / NKV <= 8) nk::attention_decode(q, kc, vc, at, part_.as<float>(), dp, seq_max, NH, NKV, scale, stream);
+                else tqllm_cuda::attention_gen128(q, kc, vc, at, part_.as<float>(), dp, n, seq_max, NH, NKV, scale, true, 0, stream);
                 if (L.o.tq) rotate(at, QD, n);
                 linear(L.o, H, QD, at, pr, n);
                 nk::res_rms(x, pr, L.ffn_norm.as<bf16>(), nr, n, H, cfg.eps, stream);
