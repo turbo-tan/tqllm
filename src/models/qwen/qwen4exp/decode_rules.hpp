@@ -107,6 +107,9 @@ inline bool is_small_card(size_t free_bytes, size_t total_bytes, bool eligible, 
 inline size_t kv_host_keep(size_t keep, int world) { return keep * size_t(std::max(1, world)); }
 // a buffer moves its old rows only past twice that
 inline bool kv_host_moves(size_t len, size_t keep, int world) { return len > 2 * kv_host_keep(keep, world); }
+// Device rows a finished (kept) conversation may hold while a new request is short of memory: its older pages go to host
+// memory first, before any expert bank gives slots back or the request fails (np 4, 4 x 57K kept, then a 229K prompt: HTTP 500)
+inline constexpr size_t kKeptKvKeepRows = 8192;
 // After a long prompt the pages wholly older than the newest `keep` rows go to host memory: [0, kv_host_front) of a buffer
 // with rows_per_page rows per page (decode reads them through the gather); the device keeps keep .. keep + one page of rows.
 inline size_t kv_host_front(size_t len, size_t keep, size_t rows_per_page) {

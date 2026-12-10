@@ -617,7 +617,20 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         // a slot that starts a new sequence allocates its PLE histories / GDN state on the first forward (11-09)
         const bool has_model = bool(S().model_);
         { cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
-        const size_t fr = tqllm::device_free_bytes();
+        size_t fr = tqllm::device_free_bytes();
+        // finished conversations kept by the prompt cache still hold their K/V on the device: short of memory, those pages go
+        // to host memory before the banks give slots back (a kept conversation is read from the host gather when it resumes)
+        if (tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, own, fr > grow ? fr - grow : 0, f_.seq_fixed, has_model)) {
+            size_t moved = 0;
+            for (auto & sl : slots_)
+                if (&sl != &S() && sl.done_ && sl.model_) moved += sl.model_->kv_to_host(tqllm::flashnext::kKeptKvKeepRows);
+            if (moved) {
+                ++f_.cp->rt.kv_epoch;
+                { cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
+                fr = tqllm::device_free_bytes();
+                std::fprintf(stderr, "tqllm: a request needs more K/V: %.0f MB of kept conversations' old positions moved to host memory\n", moved / 1048576.0);
+            }
+        }
         if (const size_t give = tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, own, fr > grow ? fr - grow : 0, f_.seq_fixed, has_model)) {
             const int n = f_.cache->shrink_to_free(give, int(slots_.size()) * c.topk);
             if (n) ++f_.cp->rt.bank_epoch;
