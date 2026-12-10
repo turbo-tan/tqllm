@@ -73,7 +73,7 @@ struct NanbeigeEngine final : Engine {
     Buf xr_, dq_;  // rotated FP16 input of a TQT matrix; FP16 copy of one when the format has no GEMM
     std::vector<Layer> layer_;
     std::vector<Buf> kc_, vc_;  // [pass * layers + layer]: context x kv_heads * head_dim
-    Buf amax_, x_, norm_, q_, k_, v_, attn_, proj_, gate_, up_, mlp_, logits_, part_, dpos_, tokens_;
+    Buf vlog_, amax_, x_, norm_, q_, k_, v_, attn_, proj_, gate_, up_, mlp_, logits_, part_, dpos_, tokens_;
     std::vector<uint32_t> cached_;  // tokens whose K/V is in the cache (positions 0..)
     struct Gen { uint32_t tok = 0, pos = 0, count = 0; std::vector<uint32_t> out; bool done = true; std::chrono::steady_clock::time_point t1; uint64_t prefill_us = 0, steps = 0; } gen_;
     SamplingParams sp_;
@@ -384,7 +384,17 @@ struct NanbeigeEngine final : Engine {
     }
     const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
 
-    void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override { for (int i = 0; i < n; ++i) next[i] = step(t[i], pos + uint32_t(i), true, nullptr); }
+    // full logits of each verified token (tqkld, 8 tokens at most), FP32 [n][vocab]
+    void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override {
+        if (n > 8) throw std::invalid_argument("nanbeige verify: at most 8 tokens");
+        if (!vlog_.p) vlog_ = Buf(size_t(8) * cfg.vocab * 4);
+        for (int i = 0; i < n; ++i) {
+            next[i] = step(t[i], pos + uint32_t(i), true, nullptr);
+            ck(cudaMemcpyAsync(vlog_.as<float>() + size_t(i) * cfg.vocab, logits_.p, size_t(cfg.vocab) * 4, cudaMemcpyDeviceToDevice, stream));
+        }
+        ck(cudaStreamSynchronize(stream));
+    }
+    const float * verify_logits() const override { return vlog_.p ? vlog_.as<float>() : nullptr; }
     void commit(int) override {}
     void synchronize() override { ck(cudaStreamSynchronize(stream)); }
     uint32_t layers() const override { return uint32_t(cfg.layers * cfg.loops); }
