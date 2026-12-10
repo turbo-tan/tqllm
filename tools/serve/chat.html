@@ -1999,6 +1999,7 @@ function buildApiMessages(thread, hasTools) {
 
 function isConnectionError(err) {
   if (!err || err.name === 'AbortError') return false;
+  if (/^HTTP \d/.test(String(err.message || ''))) return false;  // the server answered: not a lost connection
   return err.name === 'TypeError' || /failed to fetch|networkerror|load failed|network error|connection|terminated|stream ended/i.test(String(err.message || ''));
 }
 
