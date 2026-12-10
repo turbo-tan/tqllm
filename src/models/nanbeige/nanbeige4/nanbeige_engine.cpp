@@ -73,7 +73,7 @@ struct NanbeigeEngine final : Engine {
     Buf xr_, dq_;  // rotated FP16 input of a TQT matrix; FP16 copy of one when the format has no GEMM
     std::vector<Layer> layer_;
     std::vector<Buf> kc_, vc_;  // [pass * layers + layer]: context x kv_heads * head_dim
-    Buf x_, norm_, q_, k_, v_, attn_, proj_, gate_, up_, mlp_, logits_, part_, dpos_, tokens_;
+    Buf amax_, x_, norm_, q_, k_, v_, attn_, proj_, gate_, up_, mlp_, logits_, part_, dpos_, tokens_;
     std::vector<uint32_t> cached_;  // tokens whose K/V is in the cache (positions 0..)
     struct Gen { uint32_t tok = 0, pos = 0, count = 0; std::vector<uint32_t> out; bool done = true; std::chrono::steady_clock::time_point t1; uint64_t prefill_us = 0, steps = 0; } gen_;
     SamplingParams sp_;
@@ -164,7 +164,7 @@ struct NanbeigeEngine final : Engine {
         const size_t H = size_t(cfg.hidden), QD = size_t(cfg.heads * cfg.head_dim), KD = size_t(cfg.kv_heads * cfg.head_dim), FF = size_t(cfg.ff), R = size_t(rows_);
         x_ = Buf(R * H * 2); norm_ = Buf(R * H * 2); q_ = Buf(R * QD * 2); k_ = Buf(R * KD * 2); v_ = Buf(R * KD * 2);
         attn_ = Buf(R * QD * 2); proj_ = Buf(R * H * 2); gate_ = Buf(R * FF * 2); up_ = Buf(R * FF * 2); mlp_ = Buf(R * FF * 2);
-        logits_ = Buf(size_t(cfg.vocab) * 4); dpos_ = Buf(sizeof(int)); tokens_ = Buf(R * sizeof(uint32_t));
+        logits_ = Buf(size_t(cfg.vocab) * 4); amax_ = Buf(sizeof(uint32_t)); dpos_ = Buf(sizeof(int)); tokens_ = Buf(R * sizeof(uint32_t));
         part_ = Buf(size_t(tqllm_cuda::attention_gen_partial_floats(cfg.heads, int(context_), rows_)) * 8);
         in16_ = Buf(R * std::max({H, QD, FF}) * 2); out16_ = Buf(R * std::max({QD, FF, H}) * 2);
         xr_ = Buf(R * std::max({H, QD, FF}) * 2); dq_ = Buf(std::max({QD * H, FF * H}) * 2);
@@ -283,16 +283,15 @@ struct NanbeigeEngine final : Engine {
         if (head_.tq) {
             rotate(last, H, 1);
             head_.m.fmt->matvec_f32(head_.m, xr_.as<__half>(), logits_.as<float>(), 1, stream);
-            return;
-        }
-        if (fp16_) {
+        } else if (fp16_) {
             nk::bf16_to_f16(last, in16_.as<__half>(), size_t(H), stream);
             cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cfg.vocab, 1, H, &a, head_.dense.p, CUDA_R_16F, H, in16_.p, CUDA_R_16F, H, &b, logits_.p, CUDA_R_32F, cfg.vocab,
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            return;
+        } else {
+            cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cfg.vocab, 1, H, &a, head_.dense.p, CUDA_R_16BF, H, last, CUDA_R_16BF, H, &b, logits_.p, CUDA_R_32F, cfg.vocab,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         }
-        cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cfg.vocab, 1, H, &a, head_.dense.p, CUDA_R_16BF, H, last, CUDA_R_16BF, H, &b, logits_.p, CUDA_R_32F, cfg.vocab,
-                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        nk::argmax(logits_.as<float>(), cfg.vocab, amax_.as<uint32_t>(), stream);
     }
 
     // chunks of rows_ tokens; the last chunk's last token gets the head when asked
@@ -304,6 +303,12 @@ struct NanbeigeEngine final : Engine {
     }
 
     uint32_t pick(const std::vector<uint32_t> & recent) {
+        if (sp_.temperature <= 0.f) {
+            uint32_t best = 0;
+            ck(cudaMemcpyAsync(&best, amax_.p, sizeof(best), cudaMemcpyDeviceToHost, stream));
+            ck(cudaStreamSynchronize(stream));
+            return best;
+        }
         std::vector<float> h(size_t(cfg.vocab));
         ck(cudaMemcpyAsync(h.data(), logits_.p, h.size() * 4, cudaMemcpyDeviceToHost, stream));
         ck(cudaStreamSynchronize(stream));
@@ -321,10 +326,10 @@ struct NanbeigeEngine final : Engine {
         if (cached_.size() > pos) cached_.resize(pos);
         if (cached_.size() == pos) cached_.push_back(id);
         if (!sample) return 0;
-        std::vector<float> h(size_t(cfg.vocab));
-        ck(cudaMemcpyAsync(h.data(), logits_.p, h.size() * 4, cudaMemcpyDeviceToHost, stream));
+        uint32_t best = 0;
+        ck(cudaMemcpyAsync(&best, amax_.p, sizeof(best), cudaMemcpyDeviceToHost, stream));
         ck(cudaStreamSynchronize(stream));
-        return uint32_t(std::max_element(h.begin(), h.end()) - h.begin());
+        return best;
     }
     const float * logits() const override { return logits_.as<float>(); }
 

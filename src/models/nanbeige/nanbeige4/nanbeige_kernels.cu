@@ -1,3 +1,4 @@
+#include <climits>
 #include <stdexcept>
 #include "nanbeige_kernels.cuh"
 
@@ -201,6 +202,33 @@ __global__ void rope_cache_k(bf16 * q, const bf16 * k, const bf16 * v, bf16 * kc
     out[d + half] = __float2bfloat16_rn(b * c + a * sn);
 }
 
+// index of the largest value, the lowest index among equals (std::max_element); one block of 1024
+__global__ void __launch_bounds__(1024) argmax_k(const float * x, int n, uint32_t * out) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    float bv = -INFINITY;
+    int bi = INT_MAX;
+    for (int i = threadIdx.x; i < n; i += 1024) if (x[i] > bv) { bv = x[i]; bi = i; }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+    }
+    if (threadIdx.x % 32 == 0) sv[threadIdx.x / 32] = bv, si[threadIdx.x / 32] = bi;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        bv = sv[threadIdx.x], bi = si[threadIdx.x];
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+        }
+        if (threadIdx.x == 0) *out = uint32_t(bi);
+    }
+}
+
 // One-token attention (head_dim 128, <= 8 query heads per KV head), partials in the layout of tqllm_attn_gen (per head and split:
 // 128 weighted sums, max, sum). A CTA takes 32 keys of one KV head: 4 lanes per key for QK, one key per lane for the softmax,
 // one thread per dimension for the value sum, so the chain is short (the shared kernel serialises 64 keys x 6 heads per thread).
@@ -321,4 +349,5 @@ void rope_cache(bf16 * q, const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, 
     const int total = heads * (dim / 2) + kvheads * (dim / 2) + kvheads * dim;
     rope_cache_k<<<dim3((total + 255) / 256, rows), 256, 0, s>>>(q, k, v, kc, vc, heads, kvheads, dim, dpos, theta);
 }
+void argmax(const float * x, int n, uint32_t * out, cudaStream_t s) { argmax_k<<<1, 1024, 0, s>>>(x, n, out); }
 }  // namespace tqllm_nanbeige

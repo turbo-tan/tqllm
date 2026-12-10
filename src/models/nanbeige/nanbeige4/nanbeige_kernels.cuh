@@ -19,6 +19,8 @@ void res_rms_rot(bf16 * x, const bf16 * res, const bf16 * w, __half * xh, int ro
 void swiglu_rot(const bf16 * gate, const bf16 * up, __half * xh, int rows, int n, cudaStream_t);
 // rope on q, rope on k written to the cache at *dpos + row, v to the cache (replaces rope x2 + cache_write)
 void rope_cache(bf16 * q, const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, int rows, int heads, int kvheads, int dim, const int * dpos, float theta, cudaStream_t);
+// *out = index of the largest of x[0..n) (the lowest among equals)
+void argmax(const float * x, int n, uint32_t * out, cudaStream_t);
 // NeoX rotary on rows [rows][heads][dim] at positions *dpos + row
 void rope(bf16 * x, int rows, int heads, int dim, const int * dpos, float theta, cudaStream_t);
 // k, v rows [rows][kvh * dim] to the cache at positions *dpos + row
