@@ -201,6 +201,10 @@ add_test(NAME tokenizer-path COMMAND test-tokenizer-path)
 add_executable(test-inkling2-gguf tests/inkling2_gguf.cpp src/models/inkling2/loop/inkling2_gguf.cpp $<TARGET_OBJECTS:tqllm-dequant-host> $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-qwen4exp-host>)  # llama.cpp inkling2_loop GGUF -> the engine's names / layouts
 target_include_directories(test-inkling2-gguf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/inkling2/loop ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight)
 add_test(NAME inkling2-gguf COMMAND test-inkling2-gguf)
+add_executable(test-gemma4-arch tests/gemma4_arch.cpp src/models/gemma/gemma4/gemma4_arch.cpp $<TARGET_OBJECTS:tqllm-dequant-host> $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-qwen4exp-host>)
+target_include_directories(test-gemma4-arch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4 ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight)
+add_test(NAME gemma4-arch COMMAND test-gemma4-arch)
+set_tests_properties(gemma4-arch PROPERTIES LABELS cpu)
 add_executable(test-mlx-ane-plan tests/mlx_ane_plan.cpp)  # Neural Engine split plan from measured costs, every prompt length
 target_include_directories(test-mlx-ane-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/metal)
 add_test(NAME mlx-ane-plan COMMAND test-mlx-ane-plan)
