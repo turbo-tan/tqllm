@@ -1871,6 +1871,7 @@ async function streamCompletion(payload, signal, onUpdate) {
     let usage = null;
     let timings = null;
     let finishReason = null;
+    let sawDone = false;
     const tcMap = new Map();
     const res = await fetchChatEndpoint(payload, signal);
     if (res.status === 401 || res.status === 403) { showAuth(true); throw new Error('API key required'); }
@@ -1894,7 +1895,11 @@ async function streamCompletion(payload, signal, onUpdate) {
     };
     for (;;) {
       const {value, done: eof} = await reader.read();
-      if (eof) break;
+      if (eof) {
+        // A stream that ends with neither [DONE] nor a finish reason was cut off (server stopped, network dropped).
+        if (!sawDone && !finishReason) throw new Error('stream ended early');
+        break;
+      }
       buf += decoder.decode(value, {stream: true});
       let nl;
       while ((nl = buf.indexOf('\n')) >= 0) {
@@ -1902,7 +1907,7 @@ async function streamCompletion(payload, signal, onUpdate) {
         buf = buf.slice(nl + 1);
         if (!line.startsWith('data:')) continue;
         const raw = line.slice(5).trim();
-        if (raw === '[DONE]') continue;
+        if (raw === '[DONE]') { sawDone = true; continue; }
         let chunk;
         try { chunk = JSON.parse(raw); } catch (_) { continue; }
         if (chunk.error) throw new Error(typeof chunk.error === 'string' ? chunk.error : (chunk.error.message || 'inference error'));
@@ -1992,6 +1997,11 @@ function buildApiMessages(thread, hasTools) {
   return msgs;
 }
 
+function isConnectionError(err) {
+  if (!err || err.name === 'AbortError') return false;
+  return err.name === 'TypeError' || /failed to fetch|networkerror|load failed|network error|connection|terminated|stream ended/i.test(String(err.message || ''));
+}
+
 async function runAssistantTurn(thread) {
   const tools = buildEnabledToolSchemas();
   const maxRounds = tools.length ? Math.min(12, Math.max(1, Number(state.config.tools.maxRounds) || 6)) : 1;
@@ -2026,7 +2036,7 @@ async function runAssistantTurn(thread) {
     let res;
     try {
       $('chatStatus').textContent = (tools.length ? 'Round ' + round + '/' + maxRounds + ' . ' : '') + 'waiting for first token...';
-      res = await streamCompletion(payload, activeController.signal, upd => {
+      const onUpdate = upd => {
         msg.content = upd.content;
         msg.reasoning = upd.reasoning;
         if (upd.reasoning) {
@@ -2037,7 +2047,17 @@ async function runAssistantTurn(thread) {
         if (upd.done) msg.metrics = upd.metrics;
         $('chatStatus').textContent = upd.done ? 'Done' : ((tools.length ? 'Round ' + round + '/' + maxRounds + ' . ' : '') + 'streaming...');
         scrollToBottom();
-      });
+      };
+      try {
+        res = await streamCompletion(payload, activeController.signal, onUpdate);
+      } catch (firstErr) {
+        // One quiet retry when the connection failed before the server sent anything (nothing to lose, nothing half-shown).
+        if (activeController.signal.aborted || msg.content || msg.reasoning || !isConnectionError(firstErr)) throw firstErr;
+        $('chatStatus').textContent = 'Connection lost, retrying...';
+        await new Promise(r => setTimeout(r, 1200));
+        if (activeController.signal.aborted) throw firstErr;
+        res = await streamCompletion(payload, activeController.signal, onUpdate);
+      }
       msg.content = res.content;
       msg.reasoning = res.reasoning;
       msg.metrics = res.metrics;
@@ -2048,8 +2068,10 @@ async function runAssistantTurn(thread) {
         if (!msg.content) { msg.aborted = true; msg.content = '[Stopped]'; }
       } else {
         msg.error = true;
-        msg.content = 'Error: ' + (err?.message || 'request failed');
-        $('chatStatus').textContent = msg.content;
+        const why = isConnectionError(err) ? 'Connection to the model server was lost' : (err?.message || 'request failed');
+        // Keep what already arrived; only add the reason. Regenerate (below the reply) asks again.
+        msg.content = msg.content ? msg.content + '\n\n[Stopped early: ' + why + '. Press Regenerate to try again.]' : 'Error: ' + why;
+        $('chatStatus').textContent = 'Error: ' + why;
       }
       msg.streaming = false;
       saveState();
