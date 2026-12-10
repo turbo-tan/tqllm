@@ -1845,6 +1845,18 @@ function runSerialized(fn) {
   return prev.then(fn).finally(release);
 }
 
+// A failed request's own reason: the server's {"error":{"message":...}} text, so the chat says why it failed instead of
+// a bare "HTTP 400" (an invalid seed or a reasoning level the model's template refuses)
+async function httpError(res) {
+  let detail = '';
+  try {
+    const text = await res.text();
+    try { detail = JSON.parse(text)?.error?.message || text; } catch (_) { detail = text; }
+  } catch (_) {}
+  detail = String(detail || '').trim().replace(/\s+/g, ' ').slice(0, 400);
+  return new Error('HTTP ' + res.status + (detail ? ': ' + detail : ''));
+}
+
 async function fetchChatEndpoint(body, signal) {
   const headers = {'Content-Type': 'application/json'};
   if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
@@ -1874,7 +1886,7 @@ async function streamCompletion(payload, signal, onUpdate) {
     const tcMap = new Map();
     const res = await fetchChatEndpoint(payload, signal);
     if (res.status === 401 || res.status === 403) { showAuth(true); throw new Error('API key required'); }
-    if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+    if (!res.ok || !res.body) throw await httpError(res);
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
