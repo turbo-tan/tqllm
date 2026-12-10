@@ -11,6 +11,8 @@ using bf16 = __nv_bfloat16;
 void gather(const bf16 * table, const uint32_t * tokens, bf16 * y, int rows, int hidden, cudaStream_t);
 // y = w * rmsnorm(x) per row
 void rms(const bf16 * x, const bf16 * w, bf16 * y, int rows, int n, float eps, cudaStream_t);
+// x += res (BF16 rounded, stored), then y = w * rmsnorm(x); res may be null; y may alias x; n <= 12288
+void res_rms(bf16 * x, const bf16 * res, const bf16 * w, bf16 * y, int rows, int n, float eps, cudaStream_t);
 // NeoX rotary on rows [rows][heads][dim] at positions *dpos + row
 void rope(bf16 * x, int rows, int heads, int dim, const int * dpos, float theta, cudaStream_t);
 // k, v rows [rows][kvh * dim] to the cache at positions *dpos + row

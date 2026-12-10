@@ -11,6 +11,7 @@
 #include "token_sampling.hpp"
 #include "tqllm/tokenizer.hpp"
 
+#include <map>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -60,6 +61,10 @@ struct NanbeigeEngine final : Engine {
     uint32_t context_;
     int rows_ = 64;  // tokens per forward chunk
     cudaStream_t stream{};
+    cudaStream_t side_[2]{};
+    cudaEvent_t ev_[4]{};
+    bool forked_ = false;  // inside a graph capture: k / v and up run on side streams
+    std::map<int, cudaGraphExec_t> graph_;
     cublasHandle_t blas{};
     Tokenizer tok_;
     Buf embd_, out_norm_;
@@ -84,6 +89,8 @@ struct NanbeigeEngine final : Engine {
         if (prop.major < 7) throw std::runtime_error("Nanbeige needs compute capability 7.0 (FP16) or newer");
         fp16_ = prop.major < 8;
         ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        for (auto & x : side_) ck(cudaStreamCreateWithFlags(&x, cudaStreamNonBlocking));
+        for (auto & e : ev_) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
         try {
             cb(cublasCreate(&blas)); cb(cublasSetStream(blas, stream)); cb(cublasSetMathMode(blas, CUBLAS_TENSOR_OP_MATH));
             tok_.load(tokpath.empty() ? path : tokpath);
@@ -99,7 +106,7 @@ struct NanbeigeEngine final : Engine {
             throw;
         }
     }
-    ~NanbeigeEngine() override { if (blas) cublasDestroy(blas); if (stream) cudaStreamDestroy(stream); }
+    ~NanbeigeEngine() override { for (auto & x : side_) cudaStreamDestroy(x); for (auto & e : ev_) cudaEventDestroy(e); for (auto & g : graph_) cudaGraphExecDestroy(g.second); if (blas) cublasDestroy(blas); if (stream) cudaStreamDestroy(stream); }
 
     Buf upload(const GgufFile & f, const std::string & name, bool matrix) {
         const auto & t = f.tensors.at(name);
@@ -168,26 +175,27 @@ struct NanbeigeEngine final : Engine {
     // y[n][out] = x[n][in] * W[out][in]^T
     // TQT matrices read the input in TQ4's rotated basis: rotate() fills xr_ once for the matrices that share an input
     void rotate(const bf16 * input, int in, int n) { tqllm_cuda::tq4_rotate_h(input, xr_.as<__half>(), in, n, stream); }
-    void linear(const Wm & wm, int out, int in, const bf16 * input, bf16 * output, int n) {
+    void linear(const Wm & wm, int out, int in, const bf16 * input, bf16 * output, int n, cudaStream_t st = nullptr) {
+        if (!st) st = stream;
         if (wm.tq) {
             const WeightFormat * fmt = wm.m.fmt;
             const __half * xr = xr_.as<__half>();
-            if (n <= fmt->max_matvec_cols()) { fmt->matvec(wm.m, xr, output, n, stream); return; }
-            if (fmt->has_gemm()) { fmt->gemm(wm.m, xr, output, n, stream); return; }
+            if (n <= fmt->max_matvec_cols()) { fmt->matvec(wm.m, xr, output, n, st); return; }
+            if (fmt->has_gemm()) { fmt->gemm(wm.m, xr, output, n, st); return; }
             const float a = 1.f, b = 0.f;
-            fmt->dequant_h(wm.m, dq_.as<__half>(), stream);
+            fmt->dequant_h(wm.m, dq_.as<__half>(), st);
             cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &a, dq_.p, CUDA_R_16F, in, xr_.p, CUDA_R_16F, in, &b, out16_.p, CUDA_R_16F, out,
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            nk::f16_to_bf16(out16_.as<__half>(), output, size_t(n) * out, stream);
+            nk::f16_to_bf16(out16_.as<__half>(), output, size_t(n) * out, st);
             return;
         }
         const Buf & w = wm.dense;
         const float a = 1.f, b = 0.f;
         if (fp16_) {
-            nk::bf16_to_f16(input, in16_.as<__half>(), size_t(n) * in, stream);
+            nk::bf16_to_f16(input, in16_.as<__half>(), size_t(n) * in, st);
             cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &a, w.p, CUDA_R_16F, in, in16_.p, CUDA_R_16F, in, &b, out16_.p, CUDA_R_16F, out,
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            nk::f16_to_bf16(out16_.as<__half>(), output, size_t(n) * out, stream);
+            nk::f16_to_bf16(out16_.as<__half>(), output, size_t(n) * out, st);
             return;
         }
         cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out, n, in, &a, w.p, CUDA_R_16BF, in, input, CUDA_R_16BF, in, &b, output, CUDA_R_16BF, out,
@@ -198,37 +206,76 @@ struct NanbeigeEngine final : Engine {
     void forward(const uint32_t * ids, int n, uint32_t pos, bool head) {
         if (n < 1 || n > rows_ || uint64_t(pos) + uint64_t(n) > context_) throw std::runtime_error("nanbeige: token block outside the context");
         for (int i = 0; i < n; ++i) if (ids[i] >= uint32_t(cfg.vocab)) throw std::runtime_error("nanbeige: token id outside the vocabulary");
-        const int H = cfg.hidden, HD = cfg.head_dim, NH = cfg.heads, NKV = cfg.kv_heads, FF = cfg.ff, QD = NH * HD, KD = NKV * HD;
         const int ipos = int(pos);
         ck(cudaMemcpyAsync(dpos_.p, &ipos, sizeof(int), cudaMemcpyHostToDevice, stream));
         ck(cudaMemcpyAsync(tokens_.p, ids, size_t(n) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+        // decode (one token + head): the whole step is one CUDA graph per 1024-position bucket; token and position are read from device memory
+        if (n == 1 && head) {
+            const int bucket = std::min(int(context_), (int(pos) / 1024 + 1) * 1024);
+            auto & ge = graph_[bucket];
+            if (!ge) {
+                cudaGraph_t g{};
+                ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                forked_ = true;
+                body(1, bucket, true);
+                forked_ = false;
+                ck(cudaStreamEndCapture(stream, &g));
+                ck(cudaGraphInstantiate(&ge, g, 0));
+                cudaGraphDestroy(g);
+            }
+            ck(cudaGraphLaunch(ge, stream));
+            return;
+        }
+        body(n, int(pos) + n, head);
+    }
+
+    void body(int n, int seq_max, bool head) {
+        const int H = cfg.hidden, HD = cfg.head_dim, NH = cfg.heads, NKV = cfg.kv_heads, FF = cfg.ff, QD = NH * HD, KD = NKV * HD;
         bf16 * x = x_.as<bf16>(), * nr = norm_.as<bf16>(), * q = q_.as<bf16>(), * k = k_.as<bf16>(), * v = v_.as<bf16>(), * at = attn_.as<bf16>(), * pr = proj_.as<bf16>();
         const int * dp = dpos_.as<int>();
-        const int seq_max = int(pos) + n;
         const float scale = 1.f / std::sqrt(float(HD));
         nk::gather(embd_.as<bf16>(), tokens_.as<uint32_t>(), x, n, H, stream);
         for (int pass = 0; pass < cfg.loops; ++pass) {
+            bool pend = false;  // the previous layer's down projection (in pr) is not yet added to x
             for (int l = 0; l < cfg.layers; ++l) {
                 const auto & L = layer_[size_t(l)];
                 bf16 * kc = kc_[size_t(pass * cfg.layers + l)].as<bf16>(), * vc = vc_[size_t(pass * cfg.layers + l)].as<bf16>();
-                nk::rms(x, L.attn_norm.as<bf16>(), nr, n, H, cfg.eps, stream);
+                nk::res_rms(x, pend ? pr : nullptr, L.attn_norm.as<bf16>(), nr, n, H, cfg.eps, stream);
                 if (L.q.tq) rotate(nr, H, n);
-                linear(L.q, QD, H, nr, q, n); linear(L.k, KD, H, nr, k, n); linear(L.v, KD, H, nr, v, n);
+                if (forked_) {
+                    ck(cudaEventRecord(ev_[0], stream));
+                    ck(cudaStreamWaitEvent(side_[0], ev_[0], 0)); ck(cudaStreamWaitEvent(side_[1], ev_[0], 0));
+                    linear(L.k, KD, H, nr, k, n, side_[0]); linear(L.v, KD, H, nr, v, n, side_[1]);
+                    ck(cudaEventRecord(ev_[1], side_[0])); ck(cudaEventRecord(ev_[2], side_[1]));
+                    linear(L.q, QD, H, nr, q, n);
+                    ck(cudaStreamWaitEvent(stream, ev_[1], 0)); ck(cudaStreamWaitEvent(stream, ev_[2], 0));
+                } else {
+                    linear(L.q, QD, H, nr, q, n); linear(L.k, KD, H, nr, k, n); linear(L.v, KD, H, nr, v, n);
+                }
                 nk::rope(q, n, NH, HD, dp, cfg.rope_base, stream); nk::rope(k, n, NKV, HD, dp, cfg.rope_base, stream);
                 nk::cache_write(k, v, kc, vc, n, KD, dp, stream);
                 tqllm_cuda::attention_gen128(q, kc, vc, at, part_.as<float>(), dp, n, seq_max, NH, NKV, scale, true, 0, stream);
                 if (L.o.tq) rotate(at, QD, n);
                 linear(L.o, H, QD, at, pr, n);
-                nk::residual(x, pr, size_t(n) * H, stream);
-                nk::rms(x, L.ffn_norm.as<bf16>(), nr, n, H, cfg.eps, stream);
+                nk::res_rms(x, pr, L.ffn_norm.as<bf16>(), nr, n, H, cfg.eps, stream);
                 if (L.gate.tq) rotate(nr, H, n);
-                linear(L.gate, FF, H, nr, gate_.as<bf16>(), n); linear(L.up, FF, H, nr, up_.as<bf16>(), n);
+                if (forked_) {
+                    ck(cudaEventRecord(ev_[0], stream));
+                    ck(cudaStreamWaitEvent(side_[0], ev_[0], 0));
+                    linear(L.up, FF, H, nr, up_.as<bf16>(), n, side_[0]);
+                    ck(cudaEventRecord(ev_[1], side_[0]));
+                    linear(L.gate, FF, H, nr, gate_.as<bf16>(), n);
+                    ck(cudaStreamWaitEvent(stream, ev_[1], 0));
+                } else {
+                    linear(L.gate, FF, H, nr, gate_.as<bf16>(), n); linear(L.up, FF, H, nr, up_.as<bf16>(), n);
+                }
                 nk::swiglu(gate_.as<bf16>(), up_.as<bf16>(), mlp_.as<bf16>(), size_t(n) * FF, stream);
                 if (L.down.tq) rotate(mlp_.as<bf16>(), FF, n);
                 linear(L.down, H, FF, mlp_.as<bf16>(), pr, n);
-                nk::residual(x, pr, size_t(n) * H, stream);
+                pend = true;
             }
-            if (cfg.norm_each_loop || pass + 1 == cfg.loops) nk::rms(x, out_norm_.as<bf16>(), x, n, H, cfg.eps, stream);
+            if (cfg.norm_each_loop || pass + 1 == cfg.loops) nk::res_rms(x, pr, out_norm_.as<bf16>(), x, n, H, cfg.eps, stream);
+            else nk::residual(x, pr, size_t(n) * H, stream);
         }
         if (!head) return;
         const bf16 * last = x + size_t(n - 1) * H;
