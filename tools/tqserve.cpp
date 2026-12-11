@@ -900,13 +900,16 @@ int main(int argc, char ** argv) {
             auto metadata = [](const std::filesystem::path & p) {
                 return std::filesystem::is_directory(p) || p.extension() == ".gguf" || p.extension() == ".fitq";
             };
+            auto open_meta = [](const std::filesystem::path & p) {
+                return p.extension() == ".gguf" ? tqllm::gguf_open_shard(p.string()) : tqllm::gguf_open(p.string());
+            };
             const bool own = metadata(model_path);
             if (own || metadata(tokenizer_path)) {
-                const auto g = tqllm::gguf_open(own ? model_path : tokenizer_path);
+                const auto g = open_meta(own ? model_path : tokenizer_path);
                 if (const auto it = g.kv.find("tokenizer.chat_template"); it != g.kv.end()) src = it->second.str;
             }
             if (src.empty() && own && tokenizer_path != model_path && metadata(tokenizer_path)) {
-                const auto tg = tqllm::gguf_open(tokenizer_path);
+                const auto tg = open_meta(tokenizer_path);
                 if (const auto it = tg.kv.find("tokenizer.chat_template"); it != tg.kv.end()) src = it->second.str;
             }
         } else if (!model_dir.empty()) {

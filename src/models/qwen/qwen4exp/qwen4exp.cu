@@ -1463,7 +1463,9 @@ void fn_swiglu_bf16_h_groups(const __nv_bfloat16 * g, const __nv_bfloat16 * u, _
 }
 void fn_swiglu_bf16_h_slots(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * o, const int * slots,
                             int assignments, int ff, cudaStream_t s) {
-    if (assignments <= 0 || ff <= 0) return;
+    if (assignments == 0) return;
+    if (assignments < 0 || ff <= 0 || !g || !u || !o || !slots)
+        throw std::invalid_argument("Flash-Next slotted swiglu: invalid shape or pointer");
     fn_swiglu_bf16_h_groups_k<false><<<assignments, 256, 0, s>>>(g, u, o, nullptr, slots, assignments, ff);
 }
 void fn_swiglu_f32(const float * g, const float * u, float * o, int64_t n, cudaStream_t s, __half * o_h) {

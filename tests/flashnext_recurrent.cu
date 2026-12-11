@@ -422,6 +422,46 @@ int main(int argc, char ** argv) {
         if (tqllm::has_mma_m16n8()) {
             recurrence_test(2, 4, 128, 5, .4f, true);
             recurrence_test(2, 4, 128, 65, .4f, true);
+            recurrence_test(2, 8, 128, 65, .4f, true);
+            tqllm_cuda::fn_gdn_set_kh(0);
+            recurrence_test(2, 4, 128, 65, .4f, true);
+            tqllm_cuda::fn_gdn_set_kh(1);
+        }
+        // Grouped fn_gdn_multi must match per-sequence grouped fn_gdn.
+        {
+            constexpr int kh = 2, vh = 4, dim = 64, n1 = 3, n2 = 2, tot = n1 + n2;
+            const int ch = (2 * kh + vh) * dim, sc = vh * dim * dim;
+            auto make_v = [](size_t n, int seed, float s) {
+                std::vector<float> v(n);
+                for (size_t i = 0; i < n; ++i) v[i] = float(int((i * 17 + seed) % 29) - 14) * s * 0.1f;
+                return v;
+            };
+            const auto hqkv = make_v(size_t(tot) * ch, 71, .3f), ha = make_v(size_t(tot) * vh, 72, .3f),
+                       hb = make_v(size_t(tot) * vh, 73, .3f), hneg = make_v(vh, 74, .2f),
+                       hbias = make_v(vh, 75, .2f), hs1 = make_v(sc, 76, .2f), hs2 = make_v(sc, 77, .2f);
+            Device<float> dqkv(hqkv.size()), da(ha.size()), db(hb.size()), dn(vh), dw(vh),
+                          ds1(sc), ds2(sc), dn1(sc), dn2(sc), dym(size_t(tot) * vh * dim),
+                          dy1(size_t(n1) * vh * dim), dy2(size_t(n2) * vh * dim), rn1(sc), rn2(sc);
+            dqkv.put(hqkv); da.put(ha); db.put(hb); dn.put(hneg); dw.put(hbias); ds1.put(hs1); ds2.put(hs2);
+            tqllm_cuda::GdnSeqs seqs{}; seqs.count = 2;
+            seqs.off[0] = 0; seqs.n[0] = n1; seqs.state[0] = ds1.p; seqs.next[0] = dn1.p;
+            seqs.off[1] = n1; seqs.n[1] = n2; seqs.state[1] = ds2.p; seqs.next[1] = dn2.p;
+            tqllm_cuda::fn_gdn_multi(dqkv.p, da.p, db.p, dn.p, dw.p, seqs, dym.p, kh, vh, dim, 1e-6f, nullptr, true);
+            tqllm_cuda::fn_gdn(dqkv.p, da.p, db.p, dn.p, dw.p, ds1.p, rn1.p, dy1.p, kh, vh, dim, n1, 1e-6f, nullptr, false, true);
+            tqllm_cuda::fn_gdn(dqkv.p + size_t(n1) * ch, da.p + size_t(n1) * vh, db.p + size_t(n1) * vh, dn.p, dw.p,
+                               ds2.p, rn2.p, dy2.p, kh, vh, dim, n2, 1e-6f, nullptr, false, true);
+            ck(cudaDeviceSynchronize());
+            const auto gm = dym.get(), g1 = dy1.get(), g2 = dy2.get();
+            std::vector<double> ref_y, r1_d, r2_d;
+            ref_y.reserve(gm.size());
+            for (float v : g1) ref_y.push_back(v);
+            for (float v : g2) ref_y.push_back(v);
+            const auto r1 = rn1.get(), r2 = rn2.get();
+            for (float v : r1) r1_d.push_back(v);
+            for (float v : r2) r2_d.push_back(v);
+            compare(gm, ref_y, 1e-5, 1e-5);
+            compare(dn1.get(), r1_d, 1e-5, 1e-5);
+            compare(dn2.get(), r2_d, 1e-5, 1e-5);
         }
         for (bool grouped : {false, true}) {
             for (int n : {1, 5}) {

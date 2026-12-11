@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B FITQ
+# Qwen4-35B-A3B FITQ (Experimental)
 
 Give `tqserve` the folder containing `model.fitq`, `config.json`, and the
 tokenizer and chat template sidecars, or the path to `model.fitq` itself.
@@ -7,10 +7,13 @@ tokenizer and chat template sidecars, or the path to `model.fitq` itself.
 tqserve --model /path/to/Qwen4-35B-A3B-FITQ-4.0bpw --context 4096 --np 1
 ```
 
-The FITQ path requires CUDA sm_80 or newer. It is for text on one GPU with one
-slot. MTP, DFlash2, vision, and multi-GPU inference are outside this scope.
-The server reports the fitted context and expert bank size at startup and in
-`/health`.
+The FITQ path is experimental and requires CUDA sm_80 or newer. It is for text
+on one GPU with one slot. MTP, DFlash2, hot/cold expert manifests, loop
+adapters, vision, and multi-GPU inference are outside this scope. The server
+reports the fitted context and expert bank size at startup and in `/health`.
+
+Verified on NVIDIA RTX 3090 (sm_86, Linux, CUDA 13.1). Not run on RTX 40
+(sm_89), H100 (sm_90), RTX 50 / GB10 (sm_120), or V100 (sm_70, refused at load).
 
 ## Arithmetic
 

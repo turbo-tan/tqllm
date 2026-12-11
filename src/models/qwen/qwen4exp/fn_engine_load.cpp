@@ -148,6 +148,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                 "FITQ cannot be mixed with GGUF shards");
         require(f.mtp.empty() && f.dflash.empty() && f.draft_vocab.empty() && (!dv_env || !*dv_env) && !f.self_spec,
                 "FITQ does not support external drafters or --self-spec yet");
+        require(f.hot_map_path.empty() && f.cold_store_path.empty() && f.loop_adapter.empty(),
+                "FITQ does not support hot/cold expert manifests or loop adapters; serve the FITQ folder directly");
         require(nslots == 1 && !options.split && !options.ep, "FITQ requires one slot on one GPU");
     }
     require(f.cold_store_path.empty() || !f.hot_map_path.empty(), "cold_store requires hot_map");

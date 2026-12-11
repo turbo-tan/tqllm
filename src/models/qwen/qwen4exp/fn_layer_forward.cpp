@@ -314,7 +314,10 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     const __half * attn_h = nullptr;
     const bool need_cap_attn = cap_next_attn_mix && cap_layers && cap_out && layer > 0 &&
                                std::find(cap_layers->begin(), cap_layers->end(), layer - 1) != cap_layers->end();
-    const bool skip_attn_f32 = !cp.gdn_grouped_heads && hc_rsh && sink && !segs && n > 64 && !capturing && !need_cap_attn &&
+    const bool attn_a8 =
+        (cp.has_tensor(prefix + "attn_qkv.weight") && Checkpoint::has_a8_projection(uint32_t(cp.file(prefix + "attn_qkv.weight").file().tensors.at(prefix + "attn_qkv.weight").type))) ||
+        (cp.has_tensor(prefix + "attn_q.weight") && Checkpoint::has_a8_projection(uint32_t(cp.file(prefix + "attn_q.weight").file().tensors.at(prefix + "attn_q.weight").type)));
+    const bool skip_attn_f32 = !attn_a8 && hc_rsh && sink && !segs && n > 64 && !capturing && !need_cap_attn &&
                                layer_dump_layer() < 0 && !tqllm::debug_cstr("dump_gdn") &&
                                !tqllm::debug_cstr("dump_attn") && mixh && mixb &&
                                tqllm::flashnext::dense_pool_for(1, cp.run.tune.dense_min, n);
