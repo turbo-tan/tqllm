@@ -94,5 +94,7 @@ inline bool hf_folder(const std::string & path) { return !hf_folder_arch(path).e
 
 // The folder as a GgufFile; throws for an architecture with no map.
 GgufFile hf_open(const std::string & path);
+// Vision tower of a FITQ checkpoint (folder or .fitq file) as a clip/qwen3vl_merger GgufFile.
+GgufFile fitq_open_vision(const std::string & path);
 
 }  // namespace tqllm

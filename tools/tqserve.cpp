@@ -545,8 +545,6 @@ int main(int argc, char ** argv) {
             if (model_path.empty()) model_path = model_dir + "/weights.tqbin";
             if (tokenizer_path.empty()) tokenizer_path = model_dir + "/tokenizer.tqtok";
         }
-        if (!mmproj.empty() && tqllm::model_uses_fitq(model_path))
-            throw std::invalid_argument("FITQ serves text only; --mmproj is not supported");
         tokenizer_path = tqllm::tokenizer_for(model_path, tokenizer_path);
         if (model_path.empty() || tokenizer_path.empty() || port == 0 || port > 65535 || context == 0 || max_tokens == 0 || name.empty() || np == 0 || np > 128) {
             usage();

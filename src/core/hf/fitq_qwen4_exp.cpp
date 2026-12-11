@@ -126,6 +126,7 @@ public:
     FitqView(const File & file, GgufFile & out) : file_(file), source_(std::make_shared<Source>(file)), out_(out) {}
 
     void map(const HfFolder & h);
+    void map_vision(const HfFolder & h);
 
 private:
     const File & file_;
@@ -145,6 +146,7 @@ private:
     GgufTensor weight(const std::string & name, size_t row0 = 0, size_t rows = 0) const;
     GgufTensor values(const std::string & name, uint32_t type, float (*transform)(float) = nullptr,
                       bool conv = false, bool flatten = false) const;
+    GgufTensor vision_f32(const std::string & name, std::initializer_list<size_t> expected) const;
     GgufTensor bank(std::vector<Matrix> slices, const std::string & name) const;
     GgufTensor gather(const std::vector<const Record *> & records, uint32_t type) const;
     void block(const HfFolder & h, const std::string & src, const std::string & dest, bool attention, bool mtp);
@@ -579,10 +581,216 @@ void FitqView::map(const HfFolder & h) {
     }
 }
 
+size_t vision_dim(const Json & vc, const char * key, std::optional<size_t> fallback = std::nullopt) {
+    const Json * v = vc.get(key);
+    if (!v) {
+        if (fallback) return *fallback;
+        bad(key, "missing vision_config dimension");
+    }
+    if (v->kind != Json::Number || !(v->num >= 1 && v->num <= std::numeric_limits<int>::max()) || v->num != std::trunc(v->num))
+        bad(key, "expected a positive integral vision_config dimension");
+    return size_t(v->num);
+}
+
+GgufTensor FitqView::vision_f32(const std::string & name, std::initializer_list<size_t> expected) const {
+    expect_shape(name, expected);
+    const Record & r = at(name);
+    if (r.kind == "exact") {
+        if (r.dtype != "BF16" && r.dtype != "F16" && r.dtype != "F32") bad(name, "expected exact BF16, F16, or F32");
+        const auto & p = r.parts.at("data");
+        std::vector<uint64_t> shape(r.shape.begin(), r.shape.end());
+        const SafeTensor range{u8_path(p.path()), r.dtype, shape, p.offset(), p.size()};
+        return hf_tensor_values(range, name, GGML_F32, std::move(shape));
+    }
+    if (r.shape.size() != 2) bad(name, "expected a 2-D quantised vision weight");
+    const size_t rows = r.shape[0], cols = r.shape[1];
+    const size_t elems = dim_mul(rows, cols, name.c_str());
+    const size_t bytes = dim_mul(elems, sizeof(float), name.c_str());
+    GgufTensor t;
+    t.type = GGML_F32;
+    t.ne = {cols, rows};
+    t.bytes = bytes;
+    if (r.kind == "int8row" || r.kind == "packedrow") {
+        Record table = source_->row_table(r, false);
+        t.make = [table = std::move(table), source = source_, rows, cols, elems, bytes] {
+            (void)source;
+            std::vector<float> tmp(elems);
+            for (size_t row = 0; row < rows; ++row)
+                fitq::decode_row(table, row, {tmp.data() + row * cols, cols});
+            std::vector<char> out(bytes);
+            std::memcpy(out.data(), tmp.data(), bytes);
+            return out;
+        };
+        return t;
+    }
+    if (r.kind == "plain8" || r.kind == "packed") {
+        const Matrix m = matrix(r, 0, rows);
+        t.make = [m, source = source_, rows, cols, elems, bytes] {
+            (void)source;
+            const auto raw = m.build();
+            std::vector<float> tmp(elems);
+            fitq::decode_mat_original(m.hdr.code, raw, int64_t(rows), int64_t(cols), tmp.data());
+            std::vector<char> out(bytes);
+            std::memcpy(out.data(), tmp.data(), bytes);
+            return out;
+        };
+        return t;
+    }
+    bad(name, "unsupported vision tensor kind");
+}
+
+void FitqView::map_vision(const HfFolder & h) {
+    const Json * vc = h.root().get("vision_config");
+    if (!vc || vc->kind != Json::Object) bad("vision_config", "missing vision_config in config.json");
+    const size_t depth = vision_dim(*vc, "depth");
+    const size_t n_embd = vision_dim(*vc, "hidden_size");
+    const size_t n_ff = vision_dim(*vc, "intermediate_size");
+    const size_t n_head = vision_dim(*vc, "num_heads");
+    const size_t patch = vision_dim(*vc, "patch_size");
+    const size_t proj = vision_dim(*vc, "out_hidden_size");
+    const size_t merge = vision_dim(*vc, "spatial_merge_size", 2);
+    const size_t t_patch = vision_dim(*vc, "temporal_patch_size", 2);
+    const size_t in_ch = vision_dim(*vc, "in_channels", 3);
+    if (merge != 2 || t_patch != 2 || in_ch != 3 || n_embd % n_head || (n_embd / n_head) % 4)
+        bad("vision_config", "unsupported Qwen3-VL vision shape");
+    if (const Json * act = vc->get("hidden_act");
+        act && (act->kind != Json::String || (act->str != "gelu_pytorch_tanh" && act->str != "gelu")))
+        bad("hidden_act", "only gelu_pytorch_tanh vision activation is supported");
+    if (const Json * ds = vc->get("deepstack_visual_indexes"); ds) {
+        if (ds->kind != Json::Array || !ds->arr.empty()) bad("deepstack_visual_indexes", "deepstack layers are not supported");
+    }
+    double eps = 1e-6;
+    const Json * eps_j = vc->get("layer_norm_eps");
+    if (!eps_j) eps_j = vc->get("layer_norm_epsilon");
+    if (eps_j) {
+        if (eps_j->kind != Json::Number || !std::isfinite(eps_j->num) || eps_j->num <= 0)
+            bad("layer_norm_eps", "expected a positive finite number");
+        eps = eps_j->num;
+    }
+    if (depth > file_.records().size()) bad("depth", "vision block count exceeds available records");
+
+    const std::string vp = has("model.visual.patch_embed.proj.weight") ? "model.visual."
+                         : has("visual.patch_embed.proj.weight")       ? "visual."
+                                                                       : "";
+    if (vp.empty()) bad(u8_path(file_.path()), "no vision tower tensors in FITQ file");
+
+    out_.kv["general.architecture"].str = "clip";
+    out_.kv["clip.has_vision_encoder"].num = 1;
+    out_.kv["clip.projector_type"].str = "qwen3vl_merger";
+    out_.kv["clip.vision.embedding_length"].num = double(n_embd);
+    out_.kv["clip.vision.feed_forward_length"].num = double(n_ff);
+    out_.kv["clip.vision.block_count"].num = double(depth);
+    out_.kv["clip.vision.attention.head_count"].num = double(n_head);
+    out_.kv["clip.vision.patch_size"].num = double(patch);
+    out_.kv["clip.vision.projection_dim"].num = double(proj);
+    out_.kv["clip.vision.spatial_merge_size"].num = double(merge);
+    out_.kv["clip.vision.attention.layer_norm_epsilon"].num = eps;
+
+    if (file_.source_files().contains("preprocessor_config.json")) {
+        const std::string text = file_.read_source_file("preprocessor_config.json");
+        const Json pp = Parser(text).parse();
+        auto load_rgb3 = [&](const char * key, const char * dst, bool positive) {
+            const Json * arr = pp.get(key);
+            if (!arr) return;
+            if (arr->kind != Json::Array || arr->arr.size() != 3) bad(key, "expected a 3-element array");
+            std::vector<double> vals;
+            vals.reserve(3);
+            for (const auto & e : arr->arr) {
+                if (e.kind != Json::Number || !std::isfinite(e.num) || (positive && e.num <= 0))
+                    bad(key, "invalid normalisation value");
+                vals.push_back(e.num);
+            }
+            out_.kv[dst].arr = std::move(vals);
+        };
+        load_rgb3("image_mean", "clip.vision.image_mean", false);
+        load_rgb3("image_std", "clip.vision.image_std", true);
+    }
+
+    auto & t = out_.tensors;
+    const size_t pp = dim_mul(patch, patch, "patch_size");
+    const size_t patch_elems = dim_mul(n_embd, dim_mul(3, pp, "patch_size"), "patch_size");
+    const size_t patch_bytes = dim_mul(patch_elems, sizeof(float), "patch_size");
+    const std::string pw_name = vp + "patch_embed.proj.weight";
+    expect_shape(pw_name, {n_embd, 3, 2, patch, patch});
+    const Record & pw = at(pw_name);
+    if (pw.kind != "exact" || (pw.dtype != "BF16" && pw.dtype != "F16" && pw.dtype != "F32"))
+        bad(pw_name, "expected exact BF16, F16, or F32 patch convolution");
+    const auto & pw_part = pw.parts.at("data");
+    const SafeTensor pw_range{u8_path(pw_part.path()), pw.dtype, {n_embd, 3, 2, patch, patch}, pw_part.offset(), pw_part.size()};
+    const GgufTensor pw_full = hf_tensor_values(pw_range, pw_name, GGML_F32, {n_embd, 3, 2, patch, patch});
+    auto patch_slice = [&](size_t t_idx) {
+        GgufTensor s;
+        s.type = GGML_F32;
+        s.ne = {patch, patch, 3, n_embd};
+        s.bytes = patch_bytes;
+        s.make = [make = pw_full.make, n_embd, pp, patch_bytes, t_idx] {
+            const auto all = make();
+            std::vector<char> out(patch_bytes);
+            const size_t chunk = pp * sizeof(float);
+            for (size_t o = 0; o < n_embd; ++o) {
+                for (size_t c = 0; c < 3; ++c) {
+                    const size_t src = ((o * 3 + c) * 2 + t_idx) * chunk;
+                    const size_t dst = (o * 3 + c) * chunk;
+                    std::memcpy(out.data() + dst, all.data() + src, chunk);
+                }
+            }
+            return out;
+        };
+        return s;
+    };
+    t["v.patch_embd.weight"] = patch_slice(0);
+    t["v.patch_embd.weight.1"] = patch_slice(1);
+    t["v.patch_embd.bias"] = vision_f32(vp + "patch_embed.proj.bias", {n_embd});
+
+    const std::string pos_name = vp + "pos_embed.weight";
+    const Record & pos_rec = at(pos_name);
+    if (pos_rec.shape.size() != 2 || pos_rec.shape[1] != n_embd) bad(pos_name, "position embedding shape differs from config");
+    const size_t num_pos = pos_rec.shape[0];
+    if (vc->get("num_position_embeddings") && vision_dim(*vc, "num_position_embeddings") != num_pos)
+        bad(pos_name, "position embedding count differs from config");
+    const size_t pos_side = size_t(std::llround(std::sqrt(double(num_pos))));
+    if (!pos_side || pos_side * pos_side != num_pos) bad(pos_name, "position embedding count must be a non-zero square");
+    t["v.position_embd.weight"] = vision_f32(pos_name, {num_pos, n_embd});
+
+    const size_t qkv_out = dim_mul(3, n_embd, "hidden_size");
+    const size_t merge_in = dim_mul(4, n_embd, "hidden_size");
+    for (size_t l = 0; l < depth; ++l) {
+        const std::string s = vp + "blocks." + std::to_string(l) + ".";
+        const std::string d = "v.blk." + std::to_string(l) + ".";
+        t[d + "ln1.weight"] = vision_f32(s + "norm1.weight", {n_embd});
+        t[d + "ln1.bias"] = vision_f32(s + "norm1.bias", {n_embd});
+        t[d + "ln2.weight"] = vision_f32(s + "norm2.weight", {n_embd});
+        t[d + "ln2.bias"] = vision_f32(s + "norm2.bias", {n_embd});
+        t[d + "attn_qkv.weight"] = vision_f32(s + "attn.qkv.weight", {qkv_out, n_embd});
+        t[d + "attn_qkv.bias"] = vision_f32(s + "attn.qkv.bias", {qkv_out});
+        t[d + "attn_out.weight"] = vision_f32(s + "attn.proj.weight", {n_embd, n_embd});
+        t[d + "attn_out.bias"] = vision_f32(s + "attn.proj.bias", {n_embd});
+        t[d + "ffn_up.weight"] = vision_f32(s + "mlp.linear_fc1.weight", {n_ff, n_embd});
+        t[d + "ffn_up.bias"] = vision_f32(s + "mlp.linear_fc1.bias", {n_ff});
+        t[d + "ffn_down.weight"] = vision_f32(s + "mlp.linear_fc2.weight", {n_embd, n_ff});
+        t[d + "ffn_down.bias"] = vision_f32(s + "mlp.linear_fc2.bias", {n_embd});
+    }
+    t["v.post_ln.weight"] = vision_f32(vp + "merger.norm.weight", {n_embd});
+    t["v.post_ln.bias"] = vision_f32(vp + "merger.norm.bias", {n_embd});
+    t["mm.0.weight"] = vision_f32(vp + "merger.linear_fc1.weight", {merge_in, merge_in});
+    t["mm.0.bias"] = vision_f32(vp + "merger.linear_fc1.bias", {merge_in});
+    t["mm.2.weight"] = vision_f32(vp + "merger.linear_fc2.weight", {proj, merge_in});
+    t["mm.2.bias"] = vision_f32(vp + "merger.linear_fc2.bias", {proj});
+}
+
 } // namespace
 
 void fitq_map_qwen4_exp(const fitq::File & source, const HfFolder & h, GgufFile & f) {
     FitqView(source, f).map(h);
+}
+
+GgufFile fitq_open_vision(const std::string & path) {
+    const fitq::File source(path);
+    const HfFolder h(u8_path(source.path().parent_path()), &source);
+    GgufFile f;
+    f.path = u8_path(h.dir());
+    FitqView(source, f).map_vision(h);
+    return f;
 }
 
 } // namespace tqllm

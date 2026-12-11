@@ -365,8 +365,174 @@ void real_check(const char * dir) {
     check(table.ne == Shape{128, 160003584} && table.gather, "real n-gram table shape");
     check_real_payloads(model, reader);
     check_real_ple_rows(model, reader);
+    const GgufFile vis = fitq_open_vision(dir);
+    check(vis.kv.at("clip.projector_type").str == "qwen3vl_merger" &&
+          vis.kv.at("clip.vision.block_count").num == 27 &&
+          vis.kv.at("clip.vision.embedding_length").num == 1152 &&
+          vis.kv.at("clip.vision.projection_dim").num == 2048, "real FITQ vision metadata");
+    check(vis.tensors.size() == 334, "real FITQ vision tensor count: " + std::to_string(vis.tensors.size()));
+    check(vis.tensors.at("v.patch_embd.weight").ne == Shape{16, 16, 3, 1152} &&
+          vis.tensors.at("v.patch_embd.weight.1").ne == Shape{16, 16, 3, 1152} &&
+          vis.tensors.at("mm.2.weight").ne == Shape{4608, 2048}, "real FITQ vision tensor shapes");
     std::cout << "real FITQ: " << f.tensors.size()
-              << " tensors; 123 gate/up/down banks; dense, PLE layer 1, embeddings, LM head and MTP names checked\n";
+              << " tensors; 123 gate/up/down banks; dense, PLE layer 1, embeddings, LM head, MTP and vision ("
+              << vis.tensors.size() << " tensors) checked\n";
+}
+
+void check_vision(const fs::path & root, const fs::path & text_only_dir) {
+    // Text-only FITQ folder must be refused cleanly.
+    refuses("vision_config", [&] { (void)fitq_open_vision(text_only_dir.string()); });
+
+    static constexpr size_t D = 16, FF = 32, H = 2, P = 4, PROJ = 24, POS = 4;
+    auto build_vision_dir = [&](const fs::path & dir, std::string_view vision_cfg,
+                                std::string_view preproc = R"({"image_mean":[0.25,0.5,0.75],"image_std":[0.125,0.25,0.5]})",
+                                size_t pos_rows = 4, bool include_tensors = true) {
+        fs::create_directory(dir);
+        const std::string cfg = "{\"architectures\":[\"Qwen4MoeForConditionalGeneration\"],\"vision_config\":" +
+                                std::string(vision_cfg) + "}";
+        write(dir / "config.json", cfg);
+        Fields source_files{{"config.json", object({{"bytes", std::to_string(cfg.size())}, {"sha256", quote(sha256(cfg))}})}};
+        if (!preproc.empty()) {
+            write(dir / "preprocessor_config.json", preproc);
+            source_files["preprocessor_config.json"] =
+                object({{"bytes", std::to_string(preproc.size())}, {"sha256", quote(sha256(preproc))}});
+        }
+        struct Pending { Fields fields, parts; };
+        std::map<std::string, Pending> pending;
+        auto add = [&](const std::string & name, std::string_view kind, const Shape & shape, Fields parts, Fields fields = {}) {
+            fields["kind"] = quote(kind);
+            fields["layer"] = "-1";
+            fields["role"] = quote("vision");
+            fields["shape"] = dimensions(shape);
+            pending[name] = {std::move(fields), std::move(parts)};
+        };
+        auto add_bf16 = [&](const std::string & name, const Shape & shape, const std::vector<uint16_t> & vals) {
+            add(name, "exact", shape, {{"data", raw(vals)}}, {{"dtype", quote("BF16")}});
+        };
+        auto add_int8 = [&](const std::string & name, size_t rows, size_t cols, uint8_t seed) {
+            std::vector<uint16_t> scales(rows, 0x3c00);  // 1.0 in fp16
+            std::vector<uint8_t> u8(rows * cols);
+            for (size_t i = 0; i < u8.size(); ++i) u8[i] = uint8_t((i + seed) % 256);
+            add(name, "int8row", {rows, cols}, {{"scale", raw(scales)}, {"u8", raw(u8)}});
+        };
+        if (include_tensors) {
+            const std::string vp = "model.visual.";
+            // Encode distinct values in t=0 (1.0 = 0x3f80) and t=1 (2.0 = 0x4000) to verify temporal slicing.
+            std::vector<uint16_t> pw(D * 3 * 2 * P * P, 0);
+            for (size_t o = 0; o < D; ++o)
+                for (size_t c = 0; c < 3; ++c)
+                    for (size_t k = 0; k < P * P; ++k) {
+                        pw[((o * 3 + c) * 2 + 0) * P * P + k] = 0x3f80;  // 1.0f
+                        pw[((o * 3 + c) * 2 + 1) * P * P + k] = 0x4000;  // 2.0f
+                    }
+            add_bf16(vp + "patch_embed.proj.weight", {D, 3, 2, P, P}, pw);
+            add_bf16(vp + "patch_embed.proj.bias", {D}, std::vector<uint16_t>(D, 0x3f00));  // 0.5f
+            add_int8(vp + "pos_embed.weight", pos_rows, D, 7);
+            const std::string b = vp + "blocks.0.";
+            add_bf16(b + "norm1.weight", {D}, std::vector<uint16_t>(D, 0x3f80));
+            add_bf16(b + "norm1.bias", {D}, std::vector<uint16_t>(D, 0));
+            add_bf16(b + "norm2.weight", {D}, std::vector<uint16_t>(D, 0x3f80));
+            add_bf16(b + "norm2.bias", {D}, std::vector<uint16_t>(D, 0));
+            add_int8(b + "attn.qkv.weight", 3 * D, D, 11);
+            add_bf16(b + "attn.qkv.bias", {3 * D}, std::vector<uint16_t>(3 * D, 0));
+            add_int8(b + "attn.proj.weight", D, D, 13);
+            add_bf16(b + "attn.proj.bias", {D}, std::vector<uint16_t>(D, 0));
+            add_int8(b + "mlp.linear_fc1.weight", FF, D, 17);
+            add_bf16(b + "mlp.linear_fc1.bias", {FF}, std::vector<uint16_t>(FF, 0));
+            add_int8(b + "mlp.linear_fc2.weight", D, FF, 19);
+            add_bf16(b + "mlp.linear_fc2.bias", {D}, std::vector<uint16_t>(D, 0));
+            add_bf16(vp + "merger.norm.weight", {D}, std::vector<uint16_t>(D, 0x3f80));
+            add_bf16(vp + "merger.norm.bias", {D}, std::vector<uint16_t>(D, 0));
+            add_int8(vp + "merger.linear_fc1.weight", 4 * D, 4 * D, 23);
+            add_bf16(vp + "merger.linear_fc1.bias", {4 * D}, std::vector<uint16_t>(4 * D, 0));
+            add_int8(vp + "merger.linear_fc2.weight", PROJ, 4 * D, 29);
+            add_bf16(vp + "merger.linear_fc2.bias", {PROJ}, std::vector<uint16_t>(PROJ, 0));
+        } else {
+            add_bf16("dummy.weight", {D}, std::vector<uint16_t>(D, 0x3f80));
+        }
+        std::string payload;
+        Fields records, hashes;
+        for (auto & [name, rec] : pending) {
+            Sha256 hash;
+            Fields stored;
+            for (const auto & [k, v] : rec.parts) {
+                const size_t off = (payload.size() + 63) & ~size_t(63);
+                payload.resize(off, '\0');
+                payload += v;
+                hash.update(v);
+                stored[k] = dimensions({off, v.size()});
+            }
+            rec.fields["parts"] = object(stored);
+            records[name] = object(rec.fields);
+            hashes[name] = quote(hash.hex());
+        }
+        const std::string zeros = quote(std::string(64, '0'));
+        const Fields meta{
+            {"model", object({{"architecture", quote("Qwen4MoeForConditionalGeneration")}})},
+            {"names", object({{"embedding", quote("embed")}, {"experts", quote("experts")},
+                              {"head", quote("head")}, {"layers", quote("layers.")}})},
+            {"signature", zeros}, {"snapshot", quote("1.0")}, {"source_files", object(source_files)},
+            {"tensor_sha256", object(hashes)}, {"weights_sha256", zeros},
+        };
+        Fixture f(object({{"format", quote("FITQ")}, {"meta", object(meta)}, {"tensors", object(records)}, {"version", "1"}}),
+                  std::move(payload));
+        f.resign();
+        f.save(dir / "model.fitq");
+    };
+
+    const std::string ok_cfg =
+        R"({"depth":1,"hidden_size":16,"intermediate_size":32,"num_heads":2,"patch_size":4,"out_hidden_size":24,"spatial_merge_size":2,"temporal_patch_size":2,"in_channels":3,"num_position_embeddings":4,"hidden_act":"gelu_pytorch_tanh","deepstack_visual_indexes":[]})";
+    const auto vis_dir = root / "fitq-vision-ok";
+    build_vision_dir(vis_dir, ok_cfg);
+
+    for (const auto & src : {vis_dir.string(), (vis_dir / "model.fitq").string()}) {
+        const GgufFile f = fitq_open_vision(src);
+        check(f.kv.at("clip.projector_type").str == "qwen3vl_merger" &&
+              f.kv.at("clip.vision.block_count").num == 1 &&
+              f.kv.at("clip.vision.embedding_length").num == D &&
+              f.kv.at("clip.vision.feed_forward_length").num == FF &&
+              f.kv.at("clip.vision.attention.head_count").num == H &&
+              f.kv.at("clip.vision.patch_size").num == P &&
+              f.kv.at("clip.vision.projection_dim").num == PROJ, "vision metadata");
+        check(f.kv.at("clip.vision.image_mean").arr == std::vector<double>({0.25, 0.5, 0.75}) &&
+              f.kv.at("clip.vision.image_std").arr == std::vector<double>({0.125, 0.25, 0.5}), "vision preprocessor mean/std");
+        check(f.tensors.size() == 22, "synthetic 1-block vision tensor count");
+
+        auto as_f32 = [&](const std::string & name) {
+            const auto raw_bytes = f.read(f.tensors.at(name));
+            check(raw_bytes.size() % 4 == 0, name + ": aligned f32");
+            std::vector<float> out(raw_bytes.size() / 4);
+            std::memcpy(out.data(), raw_bytes.data(), raw_bytes.size());
+            return out;
+        };
+        const auto p0 = as_f32("v.patch_embd.weight"), p1 = as_f32("v.patch_embd.weight.1");
+        check(p0.size() == D * 3 * P * P && std::ranges::all_of(p0, [](float v) { return v == 1.0f; }), "patch t=0 slice");
+        check(p1.size() == D * 3 * P * P && std::ranges::all_of(p1, [](float v) { return v == 2.0f; }), "patch t=1 slice");
+        const auto pb = as_f32("v.patch_embd.bias");
+        check(pb.size() == D && std::ranges::all_of(pb, [](float v) { return v == 0.5f; }), "patch bias");
+        const auto qkv = as_f32("v.blk.0.attn_qkv.weight");
+        check(qkv.size() == 3 * D * D, "qkv size");
+        for (size_t i = 0; i < qkv.size(); ++i) {
+            const float expect = float(int((i + 11) % 256) - 128);
+            check(qkv[i] == expect, "int8row vision decode mismatch");
+        }
+    }
+
+    // Hostile / unsupported vision_config cases must be refused cleanly.
+    const auto deep_dir = root / "fitq-vision-deepstack";
+    build_vision_dir(deep_dir,
+        R"({"depth":1,"hidden_size":16,"intermediate_size":32,"num_heads":2,"patch_size":4,"out_hidden_size":24,"deepstack_visual_indexes":[0]})");
+    refuses("deepstack", [&] { (void)fitq_open_vision(deep_dir.string()); });
+
+    const auto nonsq_dir = root / "fitq-vision-nonsq";
+    build_vision_dir(nonsq_dir,
+        R"({"depth":1,"hidden_size":16,"intermediate_size":32,"num_heads":2,"patch_size":4,"out_hidden_size":24,"num_position_embeddings":3})",
+        "", 3);
+    refuses("square", [&] { (void)fitq_open_vision(nonsq_dir.string()); });
+
+    const auto notensors_dir = root / "fitq-vision-empty";
+    build_vision_dir(notensors_dir, ok_cfg, "", POS, false);
+    refuses("no vision tower", [&] { (void)fitq_open_vision(notensors_dir.string()); });
 }
 
 } // namespace
@@ -383,6 +549,7 @@ int main() try {
     check_paths(fitq_dir);
     check_sidecars(fitq_dir);
     check_config_shapes(temp.path);
+    check_vision(temp.path, fitq_dir);
     if (const char * dir = std::getenv("FITQ_MODEL_DIR"); dir && *dir) real_check(dir);
     else std::cout << "FITQ_MODEL_DIR unset: real folder check skipped\n";
     std::cout << "fitq-view: " << model.file().tensors.size() << " synthetic tensors OK\n";
