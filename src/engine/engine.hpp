@@ -194,6 +194,10 @@ struct Engine {
 // GLM-5.3-Flash (GGUF arch glm5-next / glm5next), src/models/glm/glm5next/glm5next.cpp; split GGUFs open from any shard
 bool is_glm5next_gguf(const std::string & path);
 bool is_minimax_gguf(const std::string & path);
+bool is_nemotron_h_gguf(const std::string & path);
+// Nemotron-H / Nemotron-H MoE (Mamba-2 + MoE + NoPE GQA + Dense MLP), src/models/nemotron/nemotron_h
+std::unique_ptr<Engine> make_nemotron_h_engine(const std::string & path, const std::string & tokenizer, uint32_t context,
+                                               int slots = 1, const EngineOptions & options = {});
 // Inkling-2-Mini (HF folder, Inkling2LoopForConditionalGeneration), src/models/inkling2/loop; MTP from mtp.safetensors
 std::unique_ptr<Engine> make_inkling2_engine(const std::string & dir, uint32_t context, bool mtp, bool exact = true, const std::string & draft_model = {},
                                             int expert_kernels = -1, int slots = 1, bool turn_fast = false,
