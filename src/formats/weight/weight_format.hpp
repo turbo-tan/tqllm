@@ -27,6 +27,16 @@ struct Mat {
     int rows = 0, cols = 0;
     const void * aux = nullptr;           // per-format side data (scales)
     const WeightFormat * fmt = nullptr;   // null: dense BF16, handled by the engine (cuBLAS)
+    const void * meta = nullptr;          // optional device header, shared by row slices
+    uint32_t layout = 0;                  // optional format-specific host launch information
+};
+
+enum class A8OutMode : uint8_t { F32, BF16, BF16AsF32, F16FromBf16 };
+
+struct A8Act {
+    int8_t * q = nullptr;    // [tokens][cols padded to 32]
+    float * amax = nullptr;  // [tokens], over the whole vector
+    int * sum = nullptr;     // [tokens][ceil(cols / 128)]
 };
 
 // Uploads host bytes to device memory owned by the engine; returns the device pointer.
@@ -47,6 +57,21 @@ struct WeightFormat {
     // y[n][rows] = W x[n] for n <= max_matvec_cols(); x in basis().
     virtual void matvec(const Mat &, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t) const = 0;
     virtual void matvec_f32(const Mat &, const __half * x, float * y, int n, cudaStream_t) const;
+    // Dynamic per-token INT8 activation path (FITQ A8): engines share one activation across matrices with equal
+    // a8_input_key() and dispatch every dense projection through project_a8() without naming the format.
+    virtual bool has_a8() const { return false; }
+    virtual size_t a8_act_bytes(int /*cols*/, int /*tokens*/) const { return 0; }
+    virtual A8Act a8_act_view(void * /*buf*/, int /*cols*/, int /*tokens*/) const;
+    virtual std::vector<char> a8_input_key(const char * /*raw*/, size_t /*bytes*/) const { return {}; }
+    virtual void act_a8(const Mat &, const float *, int tokens, int cols, A8Act, cudaStream_t) const;
+    // Workspace bytes for project_a8(). Monotonic upper bound over 1..tokens so a caller reserving once for max_tokens
+    // may reuse it for any narrower call; passing workspace != nullptr of at least this size performs zero allocations
+    // (required inside CUDA graph capture). Calling project_a8(..., nullptr) uses stream scratch outside capture.
+    virtual size_t a8_workspace_bytes(const Mat &, int /*tokens*/, bool /*has_shared_act*/ = false) const { return 0; }
+    virtual void project_a8(const Mat &, const float * /*x*/, void * /*y*/, A8OutMode, int /*tokens*/, cudaStream_t,
+                            void * /*workspace*/ = nullptr, const A8Act * /*shared_act*/ = nullptr) const;
+    // Extract a subset of rows (in caller order) from a host payload before load() (e.g. a draft-vocabulary sub-head).
+    virtual std::vector<char> slice_host_rows(const char * /*raw*/, size_t /*bytes*/, const uint32_t * /*ids*/, size_t /*count*/) const;
     // Output rows ldy apart (y [n][ldy], first m.rows written); false: not supported (callers copy instead).
     virtual bool matvec_ld(const Mat &, const __half *, __nv_bfloat16 *, int, int, cudaStream_t) const { return false; }
     virtual bool has_matvec_ld() const { return false; }

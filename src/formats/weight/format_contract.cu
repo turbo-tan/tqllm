@@ -1,5 +1,6 @@
 #include "format_contract.hpp"
 #include "dequant.hpp"
+#include "fitq_mat.hpp"
 #include "gguf.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -35,6 +36,48 @@ struct Loaded {
     ~Loaded() { for (void * p : keep) cudaFree(p); }
 };
 std::vector<char> random_blocks(uint32_t type, int pass, std::mt19937 & rng) {
+    if (type >= GGML_FITQ_T2 && type <= GGML_FITQ_PLAIN8) {
+        const uint8_t code = uint8_t(type - GGML_FITQ_T2);
+        const bool plain8 = code == kFitqCodePlain8;
+        FitqMat hdr{};
+        hdr.code = code;
+        hdr.rot_in_log2 = pass ? 9 : 7;   // 128 in pass A (warp FWHT), 512 in pass B (smem FWHT)
+        hdr.rot_out_log2 = 6;             // 64 (divides kRows = 64)
+        hdr.flags = 3;
+        hdr.rows = kRows;
+        hdr.cols = kCols;
+        hdr.sign_bytes = (kCols + 31) / 32 * 4;
+        hdr.row_scale_bytes = kRows * 2;
+        hdr.out_sign_bytes = (kRows + 31) / 32 * 4;
+        hdr.stream_bytes = uint32_t(gguf_tensor_bytes(type, {uint64_t(kCols), uint64_t(kRows)}, "w"));
+        hdr.slot_bytes = 0;
+        hdr.unit = plain8 ? 1.f : 0.125f;
+        hdr.centre = fitq_code_centre(code);
+        const size_t total = size_t(fitq_stream_offset(hdr, false) + hdr.stream_bytes);
+        std::vector<char> raw(total);
+        std::memcpy(raw.data(), &hdr, sizeof hdr);
+        std::uniform_int_distribution<int> b(0, pass ? 255 : 0x3B);
+        for (size_t i = sizeof hdr; i < total; ++i) raw[i] = char(b(rng));
+        const size_t scale_off = sizeof hdr + hdr.sign_bytes;
+        if (!pass) {
+            std::uniform_real_distribution<float> sc(0.004f, 0.02f);
+            std::uniform_int_distribution<int> sg(0, 1);
+            for (int r = 0; r < kRows; ++r) {
+                const uint16_t h = float_to_half((sg(rng) ? -1.f : 1.f) * sc(rng));
+                std::memcpy(raw.data() + scale_off + size_t(r) * 2, &h, 2);
+            }
+        } else {
+            // Full-range finite FP16 row scales (avoid NaN/Inf polluting an entire rotated output block,
+            // and keep plain8 unit=1.0 within the contract's amax <= 1024 comparison window).
+            std::uniform_int_distribution<int> exp_dist(0, plain8 ? 17 : 21), mant_dist(0, 1023), sg(0, 1);
+            for (int r = 0; r < kRows; ++r) {
+                uint16_t h = uint16_t((sg(rng) << 15) | (exp_dist(rng) << 10) | mant_dist(rng));
+                if ((h & 0x7fffu) == 0) h |= 1u;  // FITQ section 11.1 forbids zero row scales
+                std::memcpy(raw.data() + scale_off + size_t(r) * 2, &h, 2);
+            }
+        }
+        return raw;
+    }
     std::vector<char> raw(gguf_tensor_bytes(type, {uint64_t(kCols), uint64_t(kRows)}, "w"));
     std::uniform_int_distribution<int> b(0, pass ? 255 : 0x3B);
     for (auto & c : raw) c = char(b(rng));
@@ -53,7 +96,7 @@ ContractReport contract_pass(uint32_t type, const WeightFormat & loader, const W
     const std::vector<char> raw = random_blocks(type, pass, rng);
     std::vector<float> ref(size_t(kRows) * kCols);
     try {
-        dequantize_host_rows(type, raw.data(), ref.data(), kRows, kCols);
+        dequantize_host_rows(type, raw.data(), raw.size(), ref.data(), kRows, kCols);
     } catch (const std::exception & e) {
         r.error = std::string("no CPU reference (") + e.what() + ")";
         return r;

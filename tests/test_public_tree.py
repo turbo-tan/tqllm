@@ -49,7 +49,7 @@ SECRETS = [
     re.compile(r"\bdckr_pat_[A-Za-z0-9_-]{20,}"),
     re.compile("-----BEGIN [A-Z ]*PRIV" + "ATE KEY-----"),
 ]
-BINARY = {".npz", ".gguf", ".bin", ".safetensors", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".ttf",
+BINARY = {".npz", ".gguf", ".fitq", ".bin", ".safetensors", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".ttf",
           ".pdf", ".zip", ".gz", ".so", ".a", ".o", ".pyc", ".webm", ".mp4"}
 
 
@@ -88,6 +88,9 @@ class PublicTreeTests(unittest.TestCase):
                 text = p.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
+            if f == "tests/fitq_vectors/EXPECTED.json":
+                # The upstream golden embeds binary fp32 in base64. Scan its metadata as text.
+                text = re.sub(r'("orig_f32_b64": ")[A-Za-z0-9+/]+={0,2}(")', r"\1\2", text)
             low = text.lower()
             for m in MARKERS:
                 if m in low:

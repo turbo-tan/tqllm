@@ -156,7 +156,7 @@ Dflash2Drafter::Dflash2Drafter(const std::string & path, int target_hidden, int 
         const auto & t = f.tensors.at(n); const auto b = f.read(t);
         const int64_t rk = int64_t(t.ne[0]), vc = int64_t(t.ne[1]);
         if (rk != rank_) throw std::runtime_error("DFlash2 drafter: selector rank differs in " + n);
-        std::vector<float> v(size_t(rk * vc)); dequantize_host_rows(t.type, b.data(), v.data(), vc, rk);
+        std::vector<float> v(size_t(rk * vc)); dequantize_host_rows(t.type, b.data(), b.size(), v.data(), vc, rk);
         std::vector<__nv_bfloat16> o(v.size()); for (size_t i = 0; i < v.size(); ++i) o[i] = __float2bfloat16_rn(v[i]);
         return static_cast<const __nv_bfloat16 *>(up(o.data(), o.size() * 2));
     };

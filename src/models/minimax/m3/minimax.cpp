@@ -599,7 +599,8 @@ private:
         uint64_t e = 1;
         for (auto d : t.ne) e *= d;
         std::vector<float> v(static_cast<size_t>(e));
-        dequantize_host_rows(t.type, bytes(n).data, v.data(), int64_t(e / t.ne[0]), int64_t(t.ne[0]));
+        const auto b = bytes(n);
+        dequantize_host_rows(t.type, b.data, b.size, v.data(), int64_t(e / t.ne[0]), int64_t(t.ne[0]));
         return v;
     }
     const float * vec(const std::string & n) {

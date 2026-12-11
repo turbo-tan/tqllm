@@ -1,5 +1,6 @@
 #pragma once
 // Host dequantisation of GGUF block formats used by drafter checkpoints (load time only).
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -20,8 +21,13 @@ void dequantize_host(uint32_t type, const void * src, float * dst, int64_t n);
 // a plugin format's CPU reference (include/tqllm/plugin.h ABI 2), used for types no built-in reference covers
 using HostDequant = std::function<void(const void * src, float * dst, int64_t n)>;
 void register_host_dequant(uint32_t type, HostDequant f);
+// Matrix-aware CPU reference for formats whose payload carries its own header/scales (FITQ).
+using HostDequantRows = std::function<void(const void * src, size_t src_bytes, float * dst, int64_t rows, int64_t cols)>;
+void register_host_dequant_rows(uint32_t type, HostDequantRows f);
 // The same for a [rows][cols] matrix; layouts whose rows carry their own scales (MXFP8) need the row length.
+// Types registered via register_host_dequant_rows require the bounded overload below.
 void dequantize_host_rows(uint32_t type, const void * src, float * dst, int64_t rows, int64_t cols);
+void dequantize_host_rows(uint32_t type, const void * src, size_t src_bytes, float * dst, int64_t rows, int64_t cols);
 // FP32 -> GGML Q4_0 blocks (n a multiple of 32; 18 bytes per 32 values): llama.cpp's rounding (d = the block's
 // largest-magnitude value / -8, code = (x / d + 8.5) clamped to 15), so dequantize_host(2, ...) gives (code - 8) d
 void quantize_q4_0_host(const float * src, void * dst, int64_t n);

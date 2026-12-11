@@ -1,4 +1,5 @@
 #include "gguf.hpp"
+#include "fitq_mat.hpp"
 #include "paw_gguf.hpp"
 #include "hf_folder.hpp"
 
@@ -166,6 +167,10 @@ bool gguf_block_layout(uint32_t type, uint64_t & elems, uint64_t & bytes) {
             elems = 640; bytes = 2 + 40 * uint64_t(gguf_fnt_kb(type)); return true;
         case GGML_FNT4G512: case GGML_FNT5G512: case GGML_FNT6G512: case GGML_FNT7G512: case GGML_FNT8G512:  // FP16 scale + 4 x k * 8 B
             elems = 512; bytes = 2 + 32 * uint64_t(gguf_fnt_kb(type)); return true;
+        // Stream bytes only. FitqMat payloads carry headers, signs and scales separately.
+        case GGML_FITQ_T2: case GGML_FITQ_T2P5: case GGML_FITQ_T3: case GGML_FITQ_T3P5:
+        case GGML_FITQ_T4: case GGML_FITQ_T5: case GGML_FITQ_T6: case GGML_FITQ_PLAIN8:
+            elems = 256; bytes = fitq_tile_bytes(uint8_t(type - GGML_FITQ_T2)); return true;
         default: return false;
     }
 }
@@ -350,6 +355,9 @@ GgufFile gguf_open_shard(const std::string & path, GgufDialect dialect) {
         if (t.type == GGML_TQT2 && !tqt2_c1) throw std::runtime_error("GGUF TQT2 tensor " + name + " without tqllm.tqt2.code");
         if (t.type == GGML_TQT3 && !tqt3_c1) throw std::runtime_error("GGUF TQT3 tensor " + name + " without tqllm.tqt3.code");
         if (gguf_is_fnt(t.type) && !fnt_c2) throw std::runtime_error("GGUF FNT tensor " + name + " without tqllm.fnt.code");
+        if (t.type >= GGML_FITQ_T2 && t.type <= GGML_FITQ_PLAIN8)
+            throw std::runtime_error("GGUF tensor " + name + ": internal FITQ type " + std::to_string(t.type) +
+                                     " is not valid in physical GGUF files");
         t.offset = r.get<uint64_t>();
         if (t.type == GGML_X3) {  // self-describing X3Record groups (the K can differ per expert): size from x3.bytes.<name>
             t.bytes = uint64_t(f.num("x3.bytes." + name, 0));
