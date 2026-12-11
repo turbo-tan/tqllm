@@ -60,6 +60,6 @@ void epilogue(const Mat &, A8Act, const int *, void *, bool bf16, int tokens, in
 void epilogue_mode(const Mat &, A8Act, const int *, void *, A8OutMode mode, int tokens, int splits, cudaStream_t);
 void dequantize(const Mat &, __half *, cudaStream_t);
 void matmul_original(const Mat &, const void * input, void * output, bool half_input, A8OutMode mode,
-                     int tokens, cudaStream_t);
+                     int tokens, cudaStream_t, void * workspace = nullptr);
 
 } // namespace tqllm::fitq

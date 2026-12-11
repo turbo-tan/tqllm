@@ -2,6 +2,7 @@
 #include "gguf.hpp"
 
 #include <algorithm>
+#include <memory>
 
 namespace tqllm::fitq {
 namespace {
@@ -117,18 +118,36 @@ void dequantize(const Mat & m, __half * out, cudaStream_t s) {
     }
 }
 
-void matmul_original(const Mat & m, const void * in, void * out, bool half_input, A8OutMode mode, int tokens, cudaStream_t s) {
-    const dim3 grid((m.rows + 3) / 4, tokens);
-    Scratch weight(size_t(m.rows) * m.cols * (half_input ? sizeof(__half) : sizeof(float)), s);
-    if (half_input) {
-        dequantize(m, weight.as<__half>(), s);
-        fitq_original_dot_k<true><<<grid, 128, 0, s>>>(m, weight.as<__half>(), in, out, mode);
-    } else {
-        original(m, weight.as<float>(), nullptr, s);
-        fitq_original_dot_k<false><<<grid, 128, 0, s>>>(m, weight.as<float>(), in, out, mode);
+void matmul_original(const Mat & m, const void * in, void * out, bool half_input, A8OutMode mode,
+                     int tokens, cudaStream_t s, void * workspace) {
+    if (tokens <= 0) return;
+    const size_t weight_bytes = size_t(m.rows) * m.cols * (half_input ? sizeof(__half) : sizeof(float));
+    std::unique_ptr<Scratch> owned;
+    void * wptr = workspace;
+    if (!wptr) {
+        owned = std::make_unique<Scratch>(weight_bytes, s);
+        wptr = owned->as<void>();
     }
-    check_cuda(cudaGetLastError());
-    weight.release();
+    if (half_input) {
+        dequantize(m, static_cast<__half *>(wptr), s);
+    } else {
+        original(m, static_cast<float *>(wptr), nullptr, s);
+    }
+    const size_t in_elem = half_input ? sizeof(__half) : sizeof(float);
+    const size_t out_elem = (mode == A8OutMode::F32 || mode == A8OutMode::BF16AsF32) ? sizeof(float) : sizeof(__nv_bfloat16);
+    for (int b = 0; b < tokens; b += kMaxGridY) {
+        const int count = std::min(kMaxGridY, tokens - b);
+        const dim3 grid((m.rows + 3) / 4, count);
+        const void * in_p = static_cast<const char *>(in) + size_t(b) * m.cols * in_elem;
+        void * out_p = static_cast<char *>(out) + size_t(b) * m.rows * out_elem;
+        if (half_input) {
+            fitq_original_dot_k<true><<<grid, 128, 0, s>>>(m, wptr, in_p, out_p, mode);
+        } else {
+            fitq_original_dot_k<false><<<grid, 128, 0, s>>>(m, wptr, in_p, out_p, mode);
+        }
+        check_cuda(cudaGetLastError());
+    }
+    if (owned) owned->release();
 }
 
 } // namespace tqllm::fitq

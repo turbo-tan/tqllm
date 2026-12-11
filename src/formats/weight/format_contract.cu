@@ -71,7 +71,8 @@ std::vector<char> random_blocks(uint32_t type, int pass, std::mt19937 & rng) {
             // and keep plain8 unit=1.0 within the contract's amax <= 1024 comparison window).
             std::uniform_int_distribution<int> exp_dist(0, plain8 ? 17 : 21), mant_dist(0, 1023), sg(0, 1);
             for (int r = 0; r < kRows; ++r) {
-                const uint16_t h = uint16_t((sg(rng) << 15) | (exp_dist(rng) << 10) | mant_dist(rng));
+                uint16_t h = uint16_t((sg(rng) << 15) | (exp_dist(rng) << 10) | mant_dist(rng));
+                if ((h & 0x7fffu) == 0) h |= 1u;  // FITQ section 11.1 forbids zero row scales
                 std::memcpy(raw.data() + scale_off + size_t(r) * 2, &h, 2);
             }
         }
@@ -95,7 +96,7 @@ ContractReport contract_pass(uint32_t type, const WeightFormat & loader, const W
     const std::vector<char> raw = random_blocks(type, pass, rng);
     std::vector<float> ref(size_t(kRows) * kCols);
     try {
-        dequantize_host_rows(type, raw.data(), ref.data(), kRows, kCols);
+        dequantize_host_rows(type, raw.data(), raw.size(), ref.data(), kRows, kCols);
     } catch (const std::exception & e) {
         r.error = std::string("no CPU reference (") + e.what() + ")";
         return r;

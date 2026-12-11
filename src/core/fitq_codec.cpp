@@ -334,9 +334,24 @@ std::vector<char> pack_matrix_payload(const File & file, const Record & record) 
         if (it == kCodeNames.end()) detail::refuse(field + ".code", "unknown FITQ code");
         code = uint8_t(it - kCodeNames.begin());
     }
-    const Bytes in_signs = record.sign_in ? file.record(*record.sign_in).part("bits") : Bytes{};
+    Bytes in_signs{};
+    if (record.sign_in) {
+        const auto & sign = file.record(*record.sign_in);
+        in_signs = sign.part("bits");
+        if (!detail::zero_sign_padding(in_signs, record.shape[1])) {
+            detail::refuse("tensors." + sign.name + ".parts.bits", "non-zero unused sign bits");
+        }
+    }
     const Bytes scales = record.part("s_row");
+    for (size_t i = 0; i < scales.size(); i += 2) {
+        if (!detail::valid_row_scale(detail::load_le<uint16_t>(scales.data() + i))) {
+            detail::refuse(field + ".parts.s_row", "non-finite or zero row scale");
+        }
+    }
     const Bytes out_signs = record.rot_out > 1 ? record.part("out_signs") : Bytes{};
+    if (record.rot_out > 1 && !detail::zero_sign_padding(out_signs, record.shape[0])) {
+        detail::refuse(field + ".parts.out_signs", "non-zero unused sign bits");
+    }
     const Bytes streams = record.part(plain8 ? "u8" : "streams");
     auto u32 = [&](size_t n, std::string_view part) -> uint32_t {
         if (n > std::numeric_limits<uint32_t>::max()) detail::refuse(field + "." + std::string(part), "exceeds 32-bit header");
@@ -370,11 +385,12 @@ std::vector<char> pack_matrix_payload(const File & file, const Record & record) 
     return out;
 }
 
-void decode_mat_original(uint8_t expected_code, const void * raw, int64_t rows, int64_t cols, float * dst) {
+void decode_mat_original(uint8_t expected_code, std::span<const char> raw, int64_t rows, int64_t cols, float * dst) {
     const auto invalid = [](const char * what) { throw std::runtime_error(std::string("FITQ host dequant: invalid ") + what); };
-    if (!raw || !dst || rows <= 0 || cols <= 0) invalid("arguments");
+    if (!dst || rows <= 0 || cols <= 0) invalid("arguments");
     FitqMat hdr{};
-    std::memcpy(&hdr, raw, sizeof hdr);
+    if (raw.size() < sizeof hdr) invalid("header size");
+    std::memcpy(&hdr, raw.data(), sizeof hdr);
     if (hdr.magic != FitqMat{}.magic) invalid("magic");
     if (hdr.code > kFitqCodePlain8 || hdr.code != expected_code) invalid("code");
     const bool plain8 = hdr.code == kFitqCodePlain8;
@@ -395,12 +411,14 @@ void decode_mat_original(uint8_t expected_code, const void * raw, int64_t rows, 
     const uint64_t expected_streams = plain8 ? uint64_t(rows) * uint64_t(cols)
                                              : (uint64_t(rows) / 16) * (uint64_t(cols) / 16) * tile_bytes;
     if (hdr.stream_bytes != expected_streams) invalid("stream_bytes");
+    const uint64_t stream_off = fitq_stream_offset(hdr, false);
+    if (stream_off > raw.size() || hdr.stream_bytes != raw.size() - stream_off) invalid("payload size");
 
-    const auto * base = static_cast<const uint8_t *>(raw);
+    const auto * base = reinterpret_cast<const uint8_t *>(raw.data());
     const Bytes in_bits(base + sizeof hdr, hdr.sign_bytes);
     const Bytes scales(base + sizeof hdr + hdr.sign_bytes, hdr.row_scale_bytes);
     const Bytes out_bits(base + sizeof hdr + hdr.sign_bytes + hdr.row_scale_bytes, hdr.out_sign_bytes);
-    const Bytes streams(base + fitq_stream_offset(hdr, false), hdr.stream_bytes);
+    const Bytes streams(base + stream_off, hdr.stream_bytes);
 
     std::vector<uint8_t> in_signs, out_signs;
     if (rot_in > 1) {

@@ -2,6 +2,7 @@
 #include "fitq_codec.hpp"
 #include "fitq_mat.hpp"
 #include "fitq_fixture.hpp"
+#include "gguf.hpp"
 
 #include <algorithm>
 #include <array>
@@ -337,6 +338,7 @@ void value_refusals(const fs::path & vectors) {
     const ValueRefusal cases[] = {
         {rows, "golden.rows_t2_d416.weight", "scale", std::string_view("\0\0", 2)},
         {ends, "lm_head.weight", "s_row", std::string_view("\0\x7c", 2)},
+        {ends, "lm_head.weight", "s_row", std::string_view("\0\0", 2)},
         {signs, "test", "bits", "\x08"},
         {boolean, "test", "data", "\x02"},
     };
@@ -348,6 +350,52 @@ void value_refusals(const fs::path & vectors) {
         f.rehash_tensor(test.name); // The malformed value, not its digest, must trigger the refusal.
         f.save(path);
         refuses("tensors." + test.name + ".parts." + test.part + ":", [&] { File bad(path, {.verify_payload = true}); });
+        if (test.part == "s_row") {
+            const File cheap(path);
+            refuses("tensors." + test.name + ".parts.s_row:",
+                    [&] { (void) tqllm::fitq::pack_matrix_payload(cheap, cheap.record(test.name)); });
+        }
+    }
+
+    // Cheap-open pack_matrix_payload must also reject non-zero unused sign bits in sign_in and out_signs.
+    const std::string zero(64, '0');
+    const auto make_mat_signs_fixture = [&](std::string in_bits, std::string out_bits) {
+        // Canonical order (m before s, 64B aligned): m.out_signs [0,4], m.s_row [64,32], m.u8 [128,256], s.bits [384,4].
+        std::string payload(388, '\0');
+        payload.replace(0, 4, out_bits);
+        for (size_t r = 0; r < 16; ++r) {
+            payload[64 + 2 * r] = '\0';
+            payload[64 + 2 * r + 1] = '\x3c'; // FP16 1.0
+        }
+        payload.replace(384, 4, in_bits);
+        Fixture f(R"({"format":"FITQ","meta":{"names":{"embedding":"emb","experts":"exp","head":"out","layers":"l."},)"
+                  R"("signature":")" + zero + R"(","snapshot":"1.0","tensor_sha256":{"m":")" + zero +
+                  R"(","s":")" + zero + R"("},"weights_sha256":")" + zero + R"("},"tensors":{"m":{)"
+                  R"("kind":"plain8","layer":0,"parts":{"out_signs":[0,4],"s_row":[64,32],"u8":[128,256]},)"
+                  R"("role":"linear","rot_in":16,"rot_out":16,"shape":[16,16],"sign_in":"s"},"s":{)"
+                  R"("block":16,"kind":"signs","layer":0,"n":16,"parts":{"bits":[384,4]},"role":"signs","shape":[16]}})"
+                  R"(,"version":1})", std::move(payload));
+        f.rehash_tensor("s");
+        f.rehash_tensor("m");
+        return f;
+    };
+    const auto good_mat = make_mat_signs_fixture(std::string(4, '\0'), std::string(4, '\0'));
+    good_mat.save(path);
+    {
+        const File ok(path);
+        check(!tqllm::fitq::pack_matrix_payload(ok, ok.record("m")).empty(), "valid 16x16 sign matrix control");
+    }
+    const auto bad_in = make_mat_signs_fixture(std::string("\0\0\x01\0", 4), std::string(4, '\0'));
+    bad_in.save(path);
+    {
+        const File cheap(path);
+        refuses("tensors.s.parts.bits:", [&] { (void) tqllm::fitq::pack_matrix_payload(cheap, cheap.record("m")); });
+    }
+    const auto bad_out = make_mat_signs_fixture(std::string(4, '\0'), std::string("\0\0\x01\0", 4));
+    bad_out.save(path);
+    {
+        const File cheap(path);
+        refuses("tensors.m.parts.out_signs:", [&] { (void) tqllm::fitq::pack_matrix_payload(cheap, cheap.record("m")); });
     }
 }
 
@@ -703,13 +751,28 @@ void packed_payload_roundtrip(const fs::path & vectors) {
             for (size_t r = 0; r < rows; r += rec.rot_out)
                 reconstruct_original(file, name, r, std::span(expected).subspan(r * cols, rec.rot_out * cols));
             const uint8_t code = uint8_t(payload[4]);
-            decode_mat_original(code, payload.data(), int64_t(rows), int64_t(cols), got.data());
+            decode_mat_original(code, payload, int64_t(rows), int64_t(cols), got.data());
             check(got == expected, name + ": decode_mat_original differs from reconstruct_original");
+            refuses("header size", [&] {
+                decode_mat_original(code, std::span<const char>(payload).first(sizeof(tqllm::FitqMat) - 1),
+                                    int64_t(rows), int64_t(cols), got.data());
+            });
+            refuses("payload size", [&] {
+                decode_mat_original(code, std::span<const char>(payload).first(payload.size() - 1),
+                                    int64_t(rows), int64_t(cols), got.data());
+            });
+            {
+                auto oversized = payload;
+                oversized.push_back('\0');
+                refuses("payload size", [&] {
+                    decode_mat_original(code, oversized, int64_t(rows), int64_t(cols), got.data());
+                });
+            }
             if (rec.kind == "plain8" && rec.rot_out == 1 && rows >= 4) {
                 const std::array<uint32_t, 3> ids{uint32_t(rows - 1), 0u, 2u};
                 const auto sub = slice_plain8_rows(payload, ids);
                 std::vector<float> sub_got(ids.size() * cols);
-                decode_mat_original(tqllm::kFitqCodePlain8, sub.data(), int64_t(ids.size()), int64_t(cols), sub_got.data());
+                decode_mat_original(tqllm::kFitqCodePlain8, sub, int64_t(ids.size()), int64_t(cols), sub_got.data());
                 for (size_t i = 0; i < ids.size(); ++i) {
                     const auto exp_row = std::span(expected).subspan(size_t(ids[i]) * cols, cols);
                     const auto got_row = std::span(sub_got).subspan(i * cols, cols);
@@ -718,6 +781,29 @@ void packed_payload_roundtrip(const fs::path & vectors) {
             }
         }
     }
+
+    // Physical GGUF files must refuse internal FITQ type IDs before any host dequant read.
+    const TempFolder tmp;
+    const auto gguf_path = tmp.path / "fitq_internal.gguf";
+    std::vector<char> gguf = {'G', 'G', 'U', 'F'};
+    auto put = [&](auto v) {
+        const auto * p = reinterpret_cast<const char *>(&v);
+        gguf.insert(gguf.end(), p, p + sizeof(v));
+    };
+    put(uint32_t(3));
+    put(uint64_t(1));
+    put(uint64_t(0));
+    const std::string tname = "w";
+    put(uint64_t(tname.size()));
+    gguf.insert(gguf.end(), tname.begin(), tname.end());
+    put(uint32_t(2));
+    put(uint64_t(16));
+    put(uint64_t(16));
+    put(uint32_t(tqllm::GGML_FITQ_T4));
+    put(uint64_t(0));
+    gguf.resize((gguf.size() + 31) / 32 * 32 + 256, '\0');
+    write(gguf_path, std::string_view(gguf.data(), gguf.size()));
+    refuses("internal FITQ type", [&] { (void) tqllm::gguf_open_shard(gguf_path.string()); });
 }
 
 } // namespace

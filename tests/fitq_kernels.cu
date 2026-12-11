@@ -1,4 +1,6 @@
+#include "dequant.hpp"
 #include "device_caps.hpp"
+#include "fitq.hpp"
 #include "fitq_codec.hpp"
 #include "fitq_codes.cuh"
 #include "fitq_reference.hpp"
@@ -35,6 +37,7 @@ public:
 };
 
 constexpr const char * names[] = {"t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8"};
+constexpr Mma kTestMmas[] = {mma_t2, mma_t2p5, mma_t3, mma_t3p5, mma_t4, mma_t5, mma_t6, mma_p8};
 
 template<int C>
 __device__ uint32_t ring4(const uint32_t * input, int i, int count) {
@@ -190,10 +193,71 @@ void check_project_modes(const Dense & d, const Device<float> & in, std::span<co
     }
 }
 
+void check_integer_dots(const Dense & d, const Payload & p, std::span<const uint8_t> q,
+                        const Activation & a, std::span<const float> x0, const std::string & name,
+                        std::span<const int> external_acc = {}) {
+    const auto & m = d.mat;
+    const int total = std::accumulate(a.sums.begin(), a.sums.end(), 0);
+    const int bias = 128 * total;
+    std::vector<int> acc_ref(m.rows);
+    for (int r = 0; r < m.rows; ++r) {
+        int acc = 0;
+        for (int c = 0; c < m.cols; ++c) acc += int(a.q[c]) * int(q[size_t(r) * m.cols + c]);
+        acc_ref[r] = acc;
+    }
+    if (!external_acc.empty()) {
+        check(external_acc.size() == acc_ref.size(), name + ": external acc.i32 shape");
+        check(std::equal(acc_ref.begin(), acc_ref.end(), external_acc.begin()),
+              name + ": CPU reference integer dot differs from external acc.i32");
+    }
+
+    Device<float> in(m.cols);
+    in.put(x0);
+    Device<char> act_buf(d.format.a8_act_bytes(m.cols, 1));
+    const A8Act act = d.format.a8_act_view(act_buf.get(), m.cols, 1);
+    d.format.act_a8(m, in.get(), 1, m.cols, act, nullptr);
+
+    const int splits = split_k(m.cols, m.rows, 1);
+    Device<int> accum(size_t(splits) * m.rows);
+    check_cuda(cudaMemset(accum.get(), 0, size_t(splits) * m.rows * sizeof(int)));
+    kTestMmas[p.hdr.code](m, act, 1, 8, splits, accum.get(), nullptr);
+    const auto got = accum.read(size_t(splits) * m.rows);
+    for (int r = 0; r < m.rows; ++r) {
+        int sum = 0;
+        for (int z = 0; z < splits; ++z) sum += got[size_t(z) * m.rows + r];
+        check(sum + bias == acc_ref[r], name + ": MMA integer dot differs at row " + std::to_string(r));
+    }
+
+    if (p.hdr.code == 7 && (m.cols & 15) == 0 && (reinterpret_cast<uintptr_t>(m.p) & 15u) == 0) {
+        check_cuda(cudaMemset(accum.get(), 0, size_t(m.rows) * sizeof(int)));
+        p8_gemv(m, act, 1, accum.get(), nullptr, A8OutMode::F32, false, nullptr);
+        const auto got_p8 = accum.read(m.rows);
+        for (int r = 0; r < m.rows; ++r) {
+            check(got_p8[r] + bias == acc_ref[r], name + ": p8_gemv integer dot differs at row " + std::to_string(r));
+        }
+    }
+
+    if ((m.rows & 3) == 0 && (m.cols & 3) == 0 && size_t(m.rows) * size_t(m.cols) <= (64ULL << 20)) {
+        Device<int8_t> w8(size_t(m.rows) * m.cols);
+        Device<char> lt_ws(kLtWsBytes);
+        dequant_s8(m, w8.get(), nullptr);
+        check_cuda(cudaMemset(accum.get(), 0, size_t(m.rows) * sizeof(int)));
+        if (gemm_i8_cublas(w8.get(), act.q, m.rows, m.cols, act_stride(m.cols), 1,
+                           accum.get(), lt_ws.get(), kLtWsBytes, nullptr)) {
+            const auto got_lt = accum.read(m.rows);
+            for (int r = 0; r < m.rows; ++r) {
+                check(got_lt[r] + bias == acc_ref[r], name + ": cuBLASLt int8 dot differs at row " + std::to_string(r));
+            }
+        }
+    }
+}
+
 void check_dense(const Dense & d, const Payload & p, std::span<const uint8_t> q, const std::string & name,
-                 std::span<const float> x, int widths, std::span<const float> golden = {}) {
+                 std::span<const float> x, int widths, std::span<const float> golden = {},
+                 std::span<const int> golden_acc = {}) {
     const auto & m = d.mat;
     const auto a = check_activation(d, p, x.first(m.cols));
+    check_integer_dots(d, p, q, a, x.first(m.cols), name, golden_acc);
     std::vector<uint8_t> neg(p.outputs.empty() ? 0 : m.rows);
     if (!neg.empty()) unpack_signs(p.outputs, neg);
     Device<float> in(x.size()), out(size_t(widths) * m.rows);
@@ -206,8 +270,8 @@ void check_dense(const Dense & d, const Payload & p, std::span<const uint8_t> q,
     require_relative(y, expected, 7e-7, name + " matvec", &rel);
     if (!golden.empty()) {
         double oracle_error;
-        require_relative(y, golden, 0x1p-20, name + " oracle", &oracle_error);
-        std::printf("%s: external section 9.3 oracle %.3g max/peak (limit 2^-20)\n", name.c_str(), oracle_error);
+        require_relative(y, golden, 7e-7, name + " oracle", &oracle_error);
+        std::printf("%s: external section 9.3 oracle %.3g max/peak (limit 7e-7)\n", name.c_str(), oracle_error);
     }
     d.format.matvec_a8(m, in.get(), narrow.get(), 1, nullptr);
     const auto b = narrow.read(m.rows);
@@ -343,8 +407,6 @@ void synthetic_check() {
         r.code = names[code];
         r.shape = {rows, cols};
         const Dense d(GGML_FITQ_T2 + code, raw, rows, cols);
-        const auto key = d.format.a8_input_key(raw.data(), raw.size());
-        check(key.size() == 1 + p.hdr.sign_bytes && uint8_t(key[0]) == p.hdr.rot_in_log2, "FITQ a8_input_key");
         auto q = stored_rows(r, p.streams, 0, rows);
         check_dense(d, p, q, names[code], fixed_inputs(cols, 32), 32);
     }
@@ -476,6 +538,7 @@ void real_check(const char * dir, const fs::path & oracle) {
         constexpr int n = 9;
         auto x = fixed_inputs(cols, n);
         std::vector<float> expected;
+        std::vector<int> expected_acc;
         if (!oracle.empty() && std::string_view(v.mapped) == "ssm_out") {
             const auto base = oracle / "golden" / "a8__dense_l0_out_proj";
             const auto bits = read<uint16_t>(base.string() + ".x.bf16.bin");
@@ -485,8 +548,9 @@ void real_check(const char * dir, const fs::path & oracle) {
             check(act.q == read<int8_t>(base.string() + ".a.i8.bin") &&
                   act.sums == read<int>(base.string() + ".sum_a_seg128.i32.bin"), "official A8 activation/sums");
             expected = read<float>(base.string() + ".y.f32.bin");
+            expected_acc = read<int>(base.string() + ".acc.i32.bin");
         }
-        check_dense(d, p, q, name, x, n, expected);
+        check_dense(d, p, q, name, x, n, expected, expected_acc);
         if (v.layer == 0 && std::string_view(v.mapped) != "attn_gate") {
             constexpr size_t count = 128;
             std::vector<float> orig;
@@ -506,6 +570,204 @@ void real_check(const char * dir, const fs::path & oracle) {
     }
 }
 
+void check_regressions() {
+    // 1. Bounded host dequant callback refuses truncation and unbounded calls.
+    {
+        const auto raw = synthetic(4, 32, 64, 16, 16);
+        std::vector<float> dst(32 * 64);
+        dequantize_host_rows(GGML_FITQ_T4, raw.data(), raw.size(), dst.data(), 32, 64);
+        bool threw = false;
+        try { dequantize_host_rows(GGML_FITQ_T4, raw.data(), raw.size() - 1, dst.data(), 32, 64); }
+        catch (const std::runtime_error &) { threw = true; }
+        check(threw, "truncated FITQ host dequant must throw");
+        threw = false;
+        try { dequantize_host_rows(GGML_FITQ_T4, raw.data(), dst.data(), 32, 64); }
+        catch (const std::runtime_error &) { threw = true; }
+        check(threw, "unbounded dequantize_host_rows for FITQ must throw");
+    }
+
+    // 2. a8_input_key sharing behavior: unequal cols with equal sign_bytes must not collide.
+    {
+        auto raw16 = synthetic(4, 16, 16, 16, 1);
+        auto raw32 = synthetic(4, 16, 32, 16, 1);
+        std::fill_n(raw16.data() + sizeof(FitqMat), 4, char(0));
+        std::fill_n(raw32.data() + sizeof(FitqMat), 4, char(0));
+        const auto * wf4 = weight_format(GGML_FITQ_T4);
+        const auto * wf2 = weight_format(GGML_FITQ_T2);
+        const auto k16 = wf4->a8_input_key(raw16.data(), raw16.size());
+        const auto k32 = wf4->a8_input_key(raw32.data(), raw32.size());
+        check(!k16.empty() && !k32.empty() && k16 != k32, "cols=16 and cols=32 with same sign_bytes must have distinct keys");
+        // Same cols, rot_in, and input signs across different codes/rows must share a key.
+        auto raw32_t2 = synthetic(0, 32, 32, 16, 16);
+        std::fill_n(raw32_t2.data() + sizeof(FitqMat), 4, char(0));
+        check(wf2->a8_input_key(raw32_t2.data(), raw32_t2.size()) == k32,
+              "matching cols/rot_in/signs across codes must share a8_input_key");
+        // Truncated buffer or wrong format code returns empty key.
+        check(wf4->a8_input_key(raw16.data(), sizeof(FitqMat) + 3).empty(), "truncated sign table must return empty key");
+        check(wf4->a8_input_key(raw32_t2.data(), raw32_t2.size()).empty(), "mismatched code must return empty key");
+    }
+
+    // 3. Packed epilogue finite-result regression (no intermediate FP32 overflow before /256).
+    {
+        auto raw = synthetic(0, 16, 16, 16, 1); // T2, rot_in=16, rot_out=1
+        FitqMat hdr{};
+        std::memcpy(&hdr, raw.data(), sizeof hdr);
+        hdr.unit = std::ldexp(1.0f, 110);
+        std::memcpy(raw.data(), &hdr, sizeof hdr);
+        std::fill_n(raw.data() + sizeof(FitqMat), hdr.sign_bytes, char(0));
+        const uint16_t one_h = 0x3c00u; // FP16 1.0
+        for (int r = 0; r < 16; ++r) std::memcpy(raw.data() + sizeof(FitqMat) + hdr.sign_bytes + 2 * r, &one_h, 2);
+        std::fill_n(raw.data() + fitq_stream_offset(hdr, false), hdr.stream_bytes, char(0));
+
+        const Payload p(raw);
+        Record rec;
+        rec.kind = "packed";
+        rec.code = "t2";
+        rec.shape = {16, 16};
+        const auto q = stored_rows(rec, p.streams, 0, 16);
+        // H_16 / 4 applied to [4, 0, ..., 0] yields rotated vector [1, 1, ..., 1].
+        std::vector<float> x(16, 0.0f);
+        x[0] = 4.0f;
+        const Dense d(GGML_FITQ_T2, raw, 16, 16);
+        const auto a = check_activation(d, p, x);
+        const auto expected = reference(p, q, a, 16, 16, {});
+        Device<float> dx(16), dy(16);
+        dx.put(x);
+        d.format.matvec_a8_f32(d.mat, dx.get(), dy.get(), 1, nullptr);
+        const auto got = dy.read(16);
+        require_relative(got, expected, 7e-7, "T2 finite large-unit epilogue");
+        std::printf("scaled_dot finite large-unit regression: y[0]=%.5e (PASS)\n", got[0]);
+    }
+
+    // 4. Alignment regressions: 4x16 sliced plain8 at n=64 (cuBLASLt 256B ws) and +4 offset activation buffer.
+    {
+        const auto raw = synthetic(7, 16, 16, 16, 1);
+        const Dense d(GGML_FITQ_PLAIN8, raw, 16, 16);
+        Mat slice = d.mat;
+        slice.rows = 4;
+        const int n = 64;
+        const auto x = fixed_inputs(16, n);
+        Device<float> dx(x.size()), y_ref(size_t(n) * 4), y_got(size_t(n) * 4);
+        dx.put(x);
+        for (int t = 0; t < n; ++t) {
+            d.format.matvec_a8_f32(slice, dx.get() + size_t(t) * 16, y_ref.get() + size_t(t) * 4, 1, nullptr);
+        }
+        const auto ref = y_ref.read(size_t(n) * 4);
+        const size_t ws_bytes = d.format.a8_workspace_bytes(slice, n, false);
+        Device<char> ws_buf(ws_bytes + 16);
+        // Test with both default-aligned and +16-offset workspace.
+        for (size_t off : {size_t(0), size_t(16)}) {
+            d.format.project_a8(slice, dx.get(), y_got.get(), A8OutMode::F32, n, nullptr, ws_buf.get() + off, nullptr);
+            const auto got = y_got.read(size_t(n) * 4);
+            check(std::equal(got.begin(), got.end(), ref.begin(),
+                             [](float a, float b) { return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b); }),
+                  "4x16 sliced plain8 n=64 cuBLASLt workspace alignment mismatch");
+        }
+        // Offset activation buffer (+4 bytes, valid 4B alignment, non-16B aligned for p8_gemv).
+        const int n_small = 4;
+        const size_t act_bytes = d.format.a8_act_bytes(16, n_small);
+        Device<char> act_raw(act_bytes + 16);
+        const A8Act act4 = d.format.a8_act_view(act_raw.get() + 4, 16, n_small);
+        d.format.act_a8(slice, dx.get(), n_small, 16, act4, nullptr);
+        const size_t small_ws = d.format.a8_workspace_bytes(slice, n_small, true);
+        Device<char> sws(std::max<size_t>(1, small_ws));
+        d.format.project_a8(slice, dx.get(), y_got.get(), A8OutMode::F32, n_small, nullptr,
+                            small_ws ? sws.get() : nullptr, &act4);
+        const auto got_off = y_got.read(size_t(n_small) * 4);
+        check(std::equal(got_off.begin(), got_off.end(), ref.begin(),
+                         [](float a, float b) { return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b); }),
+              "offset (+4B) activation buffer on p8_gemv differs");
+        bool threw = false;
+        try { (void) d.format.a8_act_view(act_raw.get() + 1, 16, 1); }
+        catch (const std::runtime_error &) { threw = true; }
+        check(threw, "misaligned (+1B) a8_act_view must throw");
+        std::printf("alignment regressions (4x16 cuBLASLt 256B ws + offset act buffer): PASS\n");
+    }
+
+    // 5. Wide prefill grid.y > 65535 regression: rows=16, n=65536 matches two 32768-token calls.
+    {
+        constexpr int rows = 16, cols = 16, half_n = 32768, full_n = 65536;
+        const auto raw = synthetic(4, rows, cols, 16, 16);
+        const Dense d(GGML_FITQ_T4, raw, rows, cols);
+        const auto x = fixed_inputs(cols, full_n);
+        Device<float> dx(x.size()), y_full(size_t(full_n) * rows), y_split(size_t(full_n) * rows);
+        dx.put(x);
+        d.format.project_a8(d.mat, dx.get(), y_full.get(), A8OutMode::F32, full_n, nullptr, nullptr, nullptr);
+        d.format.project_a8(d.mat, dx.get(), y_split.get(), A8OutMode::F32, half_n, nullptr, nullptr, nullptr);
+        d.format.project_a8(d.mat, dx.get() + size_t(half_n) * cols, y_split.get() + size_t(half_n) * rows,
+                            A8OutMode::F32, half_n, nullptr, nullptr, nullptr);
+        const auto got = y_full.read(size_t(full_n) * rows);
+        const auto exp = y_split.read(size_t(full_n) * rows);
+        check(std::equal(got.begin(), got.end(), exp.begin(),
+                         [](float a, float b) { return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b); }),
+              "wide prefill n=65536 differs from two 32768-token calls");
+        std::printf("wide prefill grid.y regression (16x16, n=65536): PASS\n");
+    }
+
+    // 6. Exact workspace budget & zero-allocation CUDA graph capture/replay across all dense paths.
+    auto check_graph_capture = [](const Dense & d, const Mat & m, int n, const std::string & label) {
+        const auto x = fixed_inputs(m.cols, n);
+        Device<float> dx(x.size()), y_eager(size_t(n) * m.rows), y_graph(size_t(n) * m.rows);
+        dx.put(x);
+        const size_t ws_bytes = d.format.a8_workspace_bytes(m, n, false);
+        check(ws_bytes > 0, label + ": expected non-zero workspace budget");
+        Device<char> ws(ws_bytes);
+        // Warm up handles/heuristics before capture.
+        d.format.project_a8(m, dx.get(), y_eager.get(), A8OutMode::F32, n, cudaStreamPerThread, ws.get(), nullptr);
+        check_cuda(cudaStreamSynchronize(cudaStreamPerThread));
+        const auto eager = y_eager.read(size_t(n) * m.rows);
+
+        cudaGraph_t graph = nullptr;
+        check_cuda(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+        d.format.project_a8(m, dx.get(), y_graph.get(), A8OutMode::F32, n, cudaStreamPerThread, ws.get(), nullptr);
+        check_cuda(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+        size_t count = 0;
+        check_cuda(cudaGraphGetNodes(graph, nullptr, &count));
+        std::vector<cudaGraphNode_t> nodes(count);
+        check_cuda(cudaGraphGetNodes(graph, nodes.data(), &count));
+        for (auto node : nodes) {
+            cudaGraphNodeType ntype{};
+            check_cuda(cudaGraphNodeGetType(node, &ntype));
+            check(ntype != cudaGraphNodeTypeMemAlloc && ntype != cudaGraphNodeTypeMemFree,
+                  label + ": captured graph contains allocation/free node despite exact workspace");
+        }
+        cudaGraphExec_t exec = nullptr;
+        check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        check_cuda(cudaMemset(y_graph.get(), 0, size_t(n) * m.rows * sizeof(float)));
+        check_cuda(cudaGraphLaunch(exec, cudaStreamPerThread));
+        check_cuda(cudaStreamSynchronize(cudaStreamPerThread));
+        check_cuda(cudaGraphExecDestroy(exec));
+        check_cuda(cudaGraphDestroy(graph));
+        const auto replayed = y_graph.read(size_t(n) * m.rows);
+        check(std::equal(replayed.begin(), replayed.end(), eager.begin(),
+                         [](float a, float b) { return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b); }),
+              label + ": graph replay differs from eager");
+    };
+    {
+        const auto raw_id1 = synthetic(7, 16, 16, 1, 1);
+        const Dense d_id1(GGML_FITQ_PLAIN8, raw_id1, 16, 16);
+        check_graph_capture(d_id1, d_id1.mat, 4, "capture identity rot_out=1");
+
+        const auto raw_id16 = synthetic(7, 32, 32, 1, 16);
+        const Dense d_id16(GGML_FITQ_PLAIN8, raw_id16, 32, 32);
+        check_graph_capture(d_id16, d_id16.mat, 4, "capture identity rot_out=16");
+
+        const auto raw_part = synthetic(7, 256, 144, 16, 128);
+        const Dense d_part(GGML_FITQ_PLAIN8, raw_part, 256, 144);
+        Mat slice = d_part.mat;
+        slice.rows = 128;
+        slice.p = static_cast<const char *>(d_part.mat.p) + d_part.format.row_bytes(144);
+        slice.aux = static_cast<const char *>(d_part.mat.aux) + d_part.format.aux_row_bytes(144);
+        check_graph_capture(d_part, slice, 9, "capture partial output-rotation block");
+
+        const auto raw_t4 = synthetic(4, 64, 128, 64, 64);
+        const Dense d_t4(GGML_FITQ_T4, raw_t4, 64, 128);
+        check_graph_capture(d_t4, d_t4.mat, 1, "capture dense t4 n=1");
+        check_graph_capture(d_t4, d_t4.mat, 64, "capture dense t4 n=64");
+        std::printf("zero-alloc graph capture/replay with exact workspace (identity, partial, dense): PASS\n");
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv) try {
@@ -514,6 +776,7 @@ int main(int argc, char ** argv) try {
     check_small_input_rotations();
     check_rings();
     synthetic_check();
+    check_regressions();
     if (const char * model = std::getenv("FITQ_MODEL_DIR"); model && *model) {
         fs::path oracle = argc == 2 ? fs::path(argv[1]) : fs::path{};
         if (oracle.empty()) {

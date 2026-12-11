@@ -119,7 +119,8 @@ __device__ inline float scaled_dot(const FitqSlot & h, int acc, int total, float
     if (h.code == 7) return __fmul_rn(__fmul_rn(float(acc), step), row_scale);
     const int centre = __float2int_rn(__fmul_rn(__fsub_rn(h.centre, 128.f), 256.f));
     const int64_t numerator = int64_t(acc) * 256 - int64_t(centre) * total;
-    return __fmul_rn(__fmul_rn(__fmul_rn(__fmul_rn(float(numerator), step), h.unit), row_scale), 1.f / 256.f);
+    const float scaled_num = __fmul_rn(float(numerator), 1.f / 256.f);
+    return __fmul_rn(__fmul_rn(__fmul_rn(scaled_num, step), h.unit), row_scale);
 }
 
 } // namespace tqllm::fitq

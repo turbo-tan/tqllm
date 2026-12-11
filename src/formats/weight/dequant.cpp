@@ -712,10 +712,17 @@ void register_host_dequant_rows(uint32_t type, HostDequantRows f) { host_dequant
 } // namespace tqllm
 
 namespace tqllm {
-void dequantize_host_rows(uint32_t type, const void * src, float * dst, int64_t rows, int64_t cols) {
+void dequantize_host_rows(uint32_t type, const void * src, size_t src_bytes, float * dst, int64_t rows, int64_t cols) {
     if (const auto it = host_dequant_rows().find(type); it != host_dequant_rows().end()) {
-        it->second(src, dst, rows, cols);
+        it->second(src, src_bytes, dst, rows, cols);
         return;
+    }
+    dequantize_host_rows(type, src, dst, rows, cols);
+}
+
+void dequantize_host_rows(uint32_t type, const void * src, float * dst, int64_t rows, int64_t cols) {
+    if (host_dequant_rows().find(type) != host_dequant_rows().end()) {
+        throw std::runtime_error("dequantize_host_rows: type " + std::to_string(type) + " requires source byte length");
     }
     if (type != GGML_MXFP8) { dequantize_host(type, src, dst, rows * cols); return; }
     if (cols % 32) throw std::runtime_error("dequantize_host_rows: MXFP8 cols must be a multiple of 32");

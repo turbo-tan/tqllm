@@ -53,7 +53,7 @@ std::vector<char> pack_matrix_payload(const File & file, const Record & record);
 
 // Decode a dense FitqMat host payload (code 0..7) to original-basis FP32 rows
 // [rows][cols] on the CPU (FORMAT.md section 7.4).
-void decode_mat_original(uint8_t expected_code, const void * raw, int64_t rows, int64_t cols, float * dst);
+void decode_mat_original(uint8_t expected_code, std::span<const char> raw, int64_t rows, int64_t cols, float * dst);
 
 namespace detail {
 // Shared by the container's full scan and the codec's on-demand checks.

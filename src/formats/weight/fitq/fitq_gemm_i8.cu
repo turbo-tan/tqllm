@@ -102,6 +102,10 @@ void dequant_s8(const Mat & m, int8_t * dst, cudaStream_t s) {
 bool gemm_i8_cublas(const int8_t * w8, const int8_t * xq, int rows, int cols, int ldx, int tokens,
                     int * accum, void * ws, size_t ws_bytes, cudaStream_t s) {
     if ((rows & 3) || (cols & 3) || (ldx & 3)) return false;
+    if ((reinterpret_cast<uintptr_t>(w8) & 15u) || (reinterpret_cast<uintptr_t>(xq) & 15u) ||
+        (reinterpret_cast<uintptr_t>(accum) & 15u) || (ws && (reinterpret_cast<uintptr_t>(ws) & 255u))) {
+        return false;
+    }
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
 

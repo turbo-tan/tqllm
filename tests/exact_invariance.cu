@@ -351,15 +351,6 @@ static AuditRow audit_matrix_a8(const std::string & label, uint32_t type, Loaded
     row.type = type;
     row.max_exact = lm.mat.fmt->max_exact_cols();
 
-    try {
-        (void) run_matvec_a8_bits(lm.mat, dx_det, dy, 1);
-    } catch (const std::exception & e) {
-        cudaGetLastError();
-        row.skipped = true;
-        row.note = e.what();
-        return row;
-    }
-
     const auto base_n1 = run_matvec_a8_bits(lm.mat, dx_det, dy, 1);
     const auto base_n4 = run_matvec_a8_bits(lm.mat, dx_det, dy, 4);
     const int ni_cap = std::max(1, std::min(kMaxN, lm.mat.fmt->max_batch_cols()));
