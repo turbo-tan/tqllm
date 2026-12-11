@@ -1,7 +1,8 @@
 // Muse Glimmer GPU engine: dense decoder with WeightFormat linear dispatch (TQ3_4S, TQ4, Q4_K, Q6_K,
-// Q8_0/I8H, IQ*, BF16, FP16, F32), native quantized token-embedding gather, scaleless embed_norm,
-// hybrid SWA (RoPE + ring-buffer KV) / global (NoPE + full KV) attention, QK-norm, sigmoid attention
-// output gate, pre/post RMSNorms (post_norm_eps = 1e-8), dense SwiGLU FFN, logit_scale, and tanh softcap.
+// Q8_0/Q8E/I8H, IQ*, BF16, FP16, F32), native quantized token-embedding gather, fused scaleless embed_norm,
+// packed QKVG & GateUp projections, hybrid SWA (RoPE + ring-buffer KV) / global (NoPE + full KV) attention,
+// fused QK-norm + RoPE + KV write, shared-memory tiled GQA prefill & warp-GQA split-K decode attention with
+// fused sigmoid gate, fused post-norm + residual + pre-norm + basis rotation, GPU argmax, and CUDA Graphs.
 #include "attention_gen.cuh"
 #include "dequant.hpp"
 #include "dev_alloc.cuh"
@@ -22,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -33,6 +35,8 @@ namespace {
 
 using bf16 = __nv_bfloat16;
 namespace mk = tqllm_muse;
+
+static constexpr int kGraphBucketStep = 256;
 
 void ck(cudaError_t e) {
     if (e != cudaSuccess) {
@@ -114,9 +118,24 @@ bool has_native_embed_gather(uint32_t t) {
     }
 }
 
+mk::PrepOut prep_mode_for(const Mat & m) {
+    const Basis b = m.fmt->basis();
+    if (b == Basis::Plain) {
+        return mk::PrepOut::F16Plain;
+    }
+    if (b == Basis::Tq3Rot32 && (m.cols % 32) == 0) {
+        return mk::PrepOut::F16Tq3Rot32;
+    }
+    return mk::PrepOut::Bf16;
+}
+
 struct LayerWeights {
+    Mat qkvg;
     Mat q, k, v, o, attn_gate;
+    Mat gate_up;
     Mat ffn_gate, ffn_up, ffn_down;
+    bool has_qkvg = false;
+    bool has_gate_up = false;
     Buf attn_norm, attn_post_norm;
     Buf q_norm, k_norm;
     Buf ffn_norm, ffn_post_norm;
@@ -125,7 +144,7 @@ struct LayerWeights {
 struct MuseEngine final : Engine {
     MuseHparams hp;
     uint32_t context_ = 0;
-    int rows_ = 64;
+    int rows_ = 512;
     int swa_ring_ = 0;
     cudaStream_t stream{};
     cublasHandle_t blas{};
@@ -135,8 +154,15 @@ struct MuseEngine final : Engine {
     Buf out_norm_;
     std::vector<LayerWeights> layer_;
     std::vector<Buf> kc_, vc_;
-    Buf x_, norm_, q_, k_, v_, attn_gate_, attn_, proj_, post_, gate_, up_, mlp_;
+    Buf x_, norm_, qkvg_, q_, attn_, proj_, gate_up_, mlp_;
     Buf xh_, xf_, gemm_w_, gemm_c_, logits_, part_, dpos_, tokens_;
+    Buf amax_, amax_v_, amax_i_;
+    int * h_pos_ = nullptr;
+    uint32_t * h_tokens_ = nullptr;
+    uint32_t * h_amax_ = nullptr;
+    bool host_stage_busy_ = false;
+    bool decode_warmed_ = false;
+    std::map<int, cudaGraphExec_t> graphs_;
     size_t gemm_w_elems_ = 0;
     std::string kernels_tag_;
     std::vector<uint32_t> cached_;
@@ -184,29 +210,49 @@ struct MuseEngine final : Engine {
             load(f);
             allocate();
         } catch (...) {
-            if (blas) {
-                cublasDestroy(blas);
-            }
-            if (stream) {
-                cudaStreamDestroy(stream);
-            }
+            cleanup_cuda();
             throw;
         }
     }
 
     ~MuseEngine() override {
+        cleanup_cuda();
+    }
+
+    void cleanup_cuda() {
+        for (auto & kv : graphs_) {
+            if (kv.second) {
+                cudaGraphExecDestroy(kv.second);
+            }
+        }
+        graphs_.clear();
+        if (h_pos_) {
+            cudaFreeHost(h_pos_);
+            h_pos_ = nullptr;
+        }
+        if (h_tokens_) {
+            cudaFreeHost(h_tokens_);
+            h_tokens_ = nullptr;
+        }
+        if (h_amax_) {
+            cudaFreeHost(h_amax_);
+            h_amax_ = nullptr;
+        }
         if (blas) {
             cublasDestroy(blas);
+            blas = nullptr;
         }
         if (stream) {
             cudaStreamDestroy(stream);
+            stream = nullptr;
         }
     }
 
     const void * put_raw(const void * h, size_t bytes) {
         Buf b(bytes);
         if (bytes) {
-            ck(cudaMemcpy(b.p, h, bytes, cudaMemcpyHostToDevice));
+            ck(cudaMemcpyAsync(b.p, h, bytes, cudaMemcpyHostToDevice, stream));
+            ck(cudaStreamSynchronize(stream));
         }
         const void * ptr = b.p;
         pool_.push_back(std::move(b));
@@ -228,18 +274,25 @@ struct MuseEngine final : Engine {
         }
         if (t.type == GGML_F32) {
             Buf b(n * sizeof(float));
-            ck(cudaMemcpy(b.p, raw.data(), b.n, cudaMemcpyHostToDevice));
+            ck(cudaMemcpyAsync(b.p, raw.data(), b.n, cudaMemcpyHostToDevice, stream));
+            ck(cudaStreamSynchronize(stream));
             return b;
         }
         std::vector<float> fl(n);
         dequantize_host(t.type, raw.data(), fl.data(), int64_t(n));
         Buf b(n * sizeof(float));
-        ck(cudaMemcpy(b.p, fl.data(), b.n, cudaMemcpyHostToDevice));
+        ck(cudaMemcpyAsync(b.p, fl.data(), b.n, cudaMemcpyHostToDevice, stream));
+        ck(cudaStreamSynchronize(stream));
         return b;
     }
 
     Mat load_matrix_raw(uint32_t type, const std::vector<char> & raw, int rows, int cols, const std::string & name) {
-        const WeightFormat * wf = weight_format(type);
+        const WeightFormat * wf = (type == GGML_Q8_0 && (cols % 64) == 0 && tqllm::has_mma_m16n8())
+            ? expert_weight_format(type)
+            : weight_format(type);
+        if (!wf) {
+            wf = weight_format(type);
+        }
         if (!wf) {
             throw std::runtime_error("muse: unsupported weight format ggml type " + std::to_string(type) +
                                      " for " + name);
@@ -279,18 +332,23 @@ struct MuseEngine final : Engine {
     void load(const GgufFile & f) {
         const bool fused_qkv = muse_uses_fused_qkv(f, hp);
         const int H = int(hp.n_embd);
+        const int HD = int(hp.n_embd_head_k);
         const int QD = int(hp.q_dim());
         const int KD = int(hp.kv_dim());
         const int FF = int(hp.n_ff);
 
         embd_ = load_embed(f);
         head_ = load_matrix(f, "output.weight", int(hp.vocab_size), H);
+        tile_dense(head_, stream);
+        ck(cudaStreamSynchronize(stream));
         out_norm_ = upload_norm(f, "output_norm.weight");
         layer_.resize(hp.n_layer);
 
         for (uint32_t l = 0; l < hp.n_layer; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
             auto & L = layer_[l];
+
+            const auto & tg = f.tensors.at(p + "attn_gate.weight");
             if (fused_qkv) {
                 const std::string qkv_name = p + "attn_qkv.weight";
                 const auto & t = f.tensors.at(qkv_name);
@@ -306,21 +364,85 @@ struct MuseEngine final : Engine {
                 if (raw.size() != q_bytes + 2u * k_bytes) {
                     throw std::runtime_error("muse: fused QKV byte count mismatch in " + qkv_name);
                 }
-                std::vector<char> rq(raw.begin(), raw.begin() + ptrdiff_t(q_bytes));
-                std::vector<char> rk(raw.begin() + ptrdiff_t(q_bytes), raw.begin() + ptrdiff_t(q_bytes + k_bytes));
-                std::vector<char> rv(raw.begin() + ptrdiff_t(q_bytes + k_bytes), raw.end());
-                L.q = load_matrix_raw(t.type, rq, QD, H, qkv_name + "[q]");
-                L.k = load_matrix_raw(t.type, rk, KD, H, qkv_name + "[k]");
-                L.v = load_matrix_raw(t.type, rv, KD, H, qkv_name + "[v]");
+                if (HD == 128 && tg.type == t.type) {
+                    const std::vector<char> rg = f.read(tg);
+                    if (rg.size() == q_bytes) {
+                        std::vector<char> rqkvg;
+                        rqkvg.reserve(raw.size() + rg.size());
+                        rqkvg.insert(rqkvg.end(), raw.begin(), raw.end());
+                        rqkvg.insert(rqkvg.end(), rg.begin(), rg.end());
+                        L.qkvg = load_matrix_raw(t.type, rqkvg, 2 * QD + 2 * KD, H, p + "attn_qkvg");
+                        L.has_qkvg = true;
+                    }
+                }
+                if (!L.has_qkvg) {
+                    std::vector<char> rq(raw.begin(), raw.begin() + ptrdiff_t(q_bytes));
+                    std::vector<char> rk(raw.begin(), raw.begin() + ptrdiff_t(q_bytes + k_bytes));
+                    rk.erase(rk.begin(), rk.begin() + ptrdiff_t(q_bytes));
+                    std::vector<char> rv(raw.begin() + ptrdiff_t(q_bytes + k_bytes), raw.end());
+                    L.q = load_matrix_raw(t.type, rq, QD, H, qkv_name + "[q]");
+                    L.k = load_matrix_raw(t.type, rk, KD, H, qkv_name + "[k]");
+                    L.v = load_matrix_raw(t.type, rv, KD, H, qkv_name + "[v]");
+                    L.attn_gate = load_matrix(f, p + "attn_gate.weight", QD, H);
+                }
             } else {
-                L.q = load_matrix(f, p + "attn_q.weight", QD, H);
-                L.k = load_matrix(f, p + "attn_k.weight", KD, H);
-                L.v = load_matrix(f, p + "attn_v.weight", KD, H);
+                const auto & tq = f.tensors.at(p + "attn_q.weight");
+                const auto & tk = f.tensors.at(p + "attn_k.weight");
+                const auto & tv = f.tensors.at(p + "attn_v.weight");
+                uint64_t blk_elems = 0;
+                uint64_t blk_bytes = 0;
+                if (HD == 128 && tq.type == tk.type && tq.type == tv.type && tq.type == tg.type &&
+                    gguf_block_layout(tq.type, blk_elems, blk_bytes) && (uint64_t(H) % blk_elems) == 0) {
+                    const size_t row_bytes = size_t((uint64_t(H) / blk_elems) * blk_bytes);
+                    const std::vector<char> rq = f.read(tq);
+                    const std::vector<char> rk = f.read(tk);
+                    const std::vector<char> rv = f.read(tv);
+                    const std::vector<char> rg = f.read(tg);
+                    if (rq.size() == size_t(QD) * row_bytes && rk.size() == size_t(KD) * row_bytes &&
+                        rv.size() == size_t(KD) * row_bytes && rg.size() == size_t(QD) * row_bytes) {
+                        std::vector<char> rqkvg;
+                        rqkvg.reserve(rq.size() + rk.size() + rv.size() + rg.size());
+                        rqkvg.insert(rqkvg.end(), rq.begin(), rq.end());
+                        rqkvg.insert(rqkvg.end(), rk.begin(), rk.end());
+                        rqkvg.insert(rqkvg.end(), rv.begin(), rv.end());
+                        rqkvg.insert(rqkvg.end(), rg.begin(), rg.end());
+                        L.qkvg = load_matrix_raw(tq.type, rqkvg, 2 * QD + 2 * KD, H, p + "attn_qkvg");
+                        L.has_qkvg = true;
+                    }
+                }
+                if (!L.has_qkvg) {
+                    L.q = load_matrix(f, p + "attn_q.weight", QD, H);
+                    L.k = load_matrix(f, p + "attn_k.weight", KD, H);
+                    L.v = load_matrix(f, p + "attn_v.weight", KD, H);
+                    L.attn_gate = load_matrix(f, p + "attn_gate.weight", QD, H);
+                }
             }
+
             L.o = load_matrix(f, p + "attn_output.weight", H, QD);
-            L.attn_gate = load_matrix(f, p + "attn_gate.weight", QD, H);
-            L.ffn_gate = load_matrix(f, p + "ffn_gate.weight", FF, H);
-            L.ffn_up = load_matrix(f, p + "ffn_up.weight", FF, H);
+
+            const auto & tfg = f.tensors.at(p + "ffn_gate.weight");
+            const auto & tfu = f.tensors.at(p + "ffn_up.weight");
+            uint64_t ffn_blk_elems = 0;
+            uint64_t ffn_blk_bytes = 0;
+            if (tfg.type == tfu.type && gguf_block_layout(tfg.type, ffn_blk_elems, ffn_blk_bytes) &&
+                (uint64_t(H) % ffn_blk_elems) == 0) {
+                const size_t row_bytes = size_t((uint64_t(H) / ffn_blk_elems) * ffn_blk_bytes);
+                const std::vector<char> rg = f.read(tfg);
+                const std::vector<char> ru = f.read(tfu);
+                if (rg.size() == size_t(FF) * row_bytes && ru.size() == size_t(FF) * row_bytes) {
+                    std::vector<char> rgu;
+                    rgu.reserve(rg.size() + ru.size());
+                    rgu.insert(rgu.end(), rg.begin(), rg.end());
+                    rgu.insert(rgu.end(), ru.begin(), ru.end());
+                    L.gate_up = load_matrix_raw(tfg.type, rgu, 2 * FF, H, p + "ffn_gate_up");
+                    L.has_gate_up = true;
+                }
+            }
+            if (!L.has_gate_up) {
+                L.ffn_gate = load_matrix(f, p + "ffn_gate.weight", FF, H);
+                L.ffn_up = load_matrix(f, p + "ffn_up.weight", FF, H);
+            }
+
             L.ffn_down = load_matrix(f, p + "ffn_down.weight", H, FF);
             L.attn_norm = upload_norm(f, p + "attn_norm.weight");
             L.attn_post_norm = upload_norm(f, f.tensors.count(p + "post_attention_norm.weight") ? (p + "post_attention_norm.weight") : (p + "attn_post_norm.weight"));
@@ -330,7 +452,11 @@ struct MuseEngine final : Engine {
             L.ffn_post_norm = upload_norm(f, f.tensors.count(p + "post_ffw_norm.weight") ? (p + "post_ffw_norm.weight") : (p + "ffn_post_norm.weight"));
         }
 
-        const char * body_fmt = layer_.empty() ? "none" : layer_[0].ffn_gate.fmt->name();
+        const char * body_fmt = "none";
+        if (!layer_.empty()) {
+            const Mat & m0 = layer_[0].has_gate_up ? layer_[0].gate_up : layer_[0].ffn_gate;
+            body_fmt = m0.fmt ? m0.fmt->name() : "none";
+        }
         const char * head_fmt = head_.fmt ? head_.fmt->name() : "none";
         kernels_tag_ = std::string("muse-glimmer/") + body_fmt + "/head:" + head_fmt +
                        "/embd:" + ggml_embed_type_name(embd_.type);
@@ -341,21 +467,35 @@ struct MuseEngine final : Engine {
         const size_t QD = hp.q_dim();
         const size_t KD = hp.kv_dim();
         const size_t FF = hp.n_ff;
+        const size_t qkvg_rows = 2u * QD + 2u * KD;
+        const size_t gu_rows = 2u * FF;
+
+        size_t free_b = 0;
+        size_t total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b));
+        const size_t kv_est_bytes = size_t(hp.n_layer) * size_t(context_) * KD * 4u;
+
+        int target_rows = 128;
+        if (free_b > kv_est_bytes + (3ULL << 30)) {
+            target_rows = 1024;
+        } else if (free_b > kv_est_bytes + (1536ULL << 20)) {
+            target_rows = 512;
+        } else if (free_b > kv_est_bytes + (768ULL << 20)) {
+            target_rows = 256;
+        }
+        rows_ = std::max(1, std::min<int>(target_rows, int(context_)));
+
         const size_t R = size_t(rows_);
         const size_t max_in = std::max({H, QD, FF});
-        const size_t max_out = std::max({H, QD, FF});
+        const size_t max_out = std::max({H, qkvg_rows, gu_rows});
 
         x_ = Buf(R * H * 2u);
         norm_ = Buf(R * H * 2u);
+        qkvg_ = Buf(R * qkvg_rows * 2u);
         q_ = Buf(R * QD * 2u);
-        k_ = Buf(R * KD * 2u);
-        v_ = Buf(R * KD * 2u);
-        attn_gate_ = Buf(R * QD * 2u);
         attn_ = Buf(R * QD * 2u);
         proj_ = Buf(R * H * 2u);
-        post_ = Buf(R * H * 2u);
-        gate_ = Buf(R * FF * 2u);
-        up_ = Buf(R * FF * 2u);
+        gate_up_ = Buf(R * gu_rows * 2u);
         mlp_ = Buf(R * FF * 2u);
         xh_ = Buf(R * max_in * sizeof(__half));
         if (head_.type == GGML_TQ3_4S) {
@@ -364,19 +504,51 @@ struct MuseEngine final : Engine {
         logits_ = Buf(size_t(hp.vocab_size) * sizeof(float));
         dpos_ = Buf(sizeof(int));
         tokens_ = Buf(R * sizeof(uint32_t));
+        amax_ = Buf(sizeof(uint32_t));
+        amax_v_ = Buf(size_t(mk::kArgmaxBlocks) * sizeof(float));
+        amax_i_ = Buf(size_t(mk::kArgmaxBlocks) * sizeof(uint32_t));
 
-        // Capped FP16 dequant scratch for cuBLAS prefill fallback (<= 40M halves = 80 MB on 16 GB cards).
+        ck(cudaMallocHost(reinterpret_cast<void **>(&h_pos_), sizeof(int)));
+        ck(cudaMallocHost(reinterpret_cast<void **>(&h_tokens_), R * sizeof(uint32_t)));
+        ck(cudaMallocHost(reinterpret_cast<void **>(&h_amax_), sizeof(uint32_t)));
+
+        const bool allow_full_dequant = (free_b > kv_est_bytes + (3ULL << 30));
         size_t need_gemm_elems = 0;
-        for (const auto & L : layer_) {
-            const Mat * mats[] = {&L.q, &L.k, &L.v, &L.o, &L.attn_gate, &L.ffn_gate, &L.ffn_up, &L.ffn_down};
-            for (const Mat * m : mats) {
-                if (!m->fmt->has_gemm()) {
-                    const size_t full = size_t(m->rows) * size_t(m->cols);
-                    const bool sliceable = m->fmt->row_bytes(m->cols) > 0;
-                    const size_t capped = sliceable ? std::min<size_t>(full, size_t(8192) * size_t(m->cols)) : full;
-                    need_gemm_elems = std::max(need_gemm_elems, capped);
-                }
+        auto consider_mat = [&](const Mat & m) {
+            if (!m.fmt || !m.p) {
+                return;
             }
+            const int fused_cap = std::max(128, m.fmt->fused_gemm_cols());
+            if (m.fmt->has_gemm() && rows_ <= fused_cap) {
+                return;
+            }
+            if (rows_ <= m.fmt->max_matvec_cols()) {
+                return;
+            }
+            const size_t full = size_t(m.rows) * size_t(m.cols);
+            const bool sliceable = m.fmt->row_bytes(m.cols) > 0;
+            const size_t cap = (allow_full_dequant || !sliceable)
+                ? full
+                : std::min<size_t>(full, size_t(8192) * size_t(m.cols));
+            need_gemm_elems = std::max(need_gemm_elems, cap);
+        };
+        for (const auto & L : layer_) {
+            if (L.has_qkvg) {
+                consider_mat(L.qkvg);
+            } else {
+                consider_mat(L.q);
+                consider_mat(L.k);
+                consider_mat(L.v);
+                consider_mat(L.attn_gate);
+            }
+            consider_mat(L.o);
+            if (L.has_gate_up) {
+                consider_mat(L.gate_up);
+            } else {
+                consider_mat(L.ffn_gate);
+                consider_mat(L.ffn_up);
+            }
+            consider_mat(L.ffn_down);
         }
         if (need_gemm_elems > 0) {
             gemm_w_elems_ = need_gemm_elems;
@@ -384,10 +556,13 @@ struct MuseEngine final : Engine {
             gemm_c_ = Buf(R * max_out * sizeof(__half));
         }
 
-        const int p_floats = (hp.n_embd_head_k == 128)
-            ? tqllm_cuda::attention_gen_partial_floats(int(hp.n_head), int(context_), rows_)
-            : tqllm_cuda::attention_gen256_partial_floats(int(hp.n_head), int(context_), rows_);
-        part_ = Buf(size_t(p_floats) * sizeof(float));
+        if (hp.n_embd_head_k == 128) {
+            const size_t p_floats = size_t(hp.n_head) * size_t(mk::kAttnDecodeMaxSplits) * size_t(mk::kAttnDecodeSplitStride);
+            part_ = Buf(p_floats * sizeof(float));
+        } else {
+            const int p_floats = tqllm_cuda::attention_gen256_partial_floats(int(hp.n_head), int(context_), rows_);
+            part_ = Buf(size_t(p_floats) * sizeof(float));
+        }
 
         const uint32_t ring_pos = muse_swa_ring_size(hp.n_swa, context_, uint32_t(rows_));
         swa_ring_ = (hp.n_embd_head_k == 128 && hp.n_swa > 0 && ring_pos < context_) ? int(ring_pos) : 0;
@@ -400,6 +575,45 @@ struct MuseEngine final : Engine {
             kc_.emplace_back(per);
             vc_.emplace_back(per);
         }
+
+        if (gemm_w_.p && gemm_c_.p && gemm_w_elems_ >= 256u) {
+            const float one = 1.0f;
+            const float zero = 0.0f;
+            cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, 16, 16, 16, &one,
+                            gemm_w_.p, CUDA_R_16F, 16, xh_.p, CUDA_R_16F, 16, &zero,
+                            gemm_c_.p, CUDA_R_16F, 16, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            ck(cudaStreamSynchronize(stream));
+        }
+    }
+
+    mk::PrepOut layer_attn_prep_mode(uint32_t l) const {
+        const auto & L = layer_[l];
+        if (L.has_qkvg) {
+            return prep_mode_for(L.qkvg);
+        }
+        const Basis b = L.q.fmt->basis();
+        if (L.k.fmt->basis() == b && L.v.fmt->basis() == b && L.attn_gate.fmt->basis() == b) {
+            return prep_mode_for(L.q);
+        }
+        return mk::PrepOut::Bf16;
+    }
+
+    mk::PrepOut layer_ffn_prep_mode(uint32_t l) const {
+        const auto & L = layer_[l];
+        if (L.has_gate_up) {
+            return prep_mode_for(L.gate_up);
+        }
+        if (L.ffn_gate.fmt->basis() == L.ffn_up.fmt->basis()) {
+            return prep_mode_for(L.ffn_gate);
+        }
+        return mk::PrepOut::Bf16;
+    }
+
+    mk::PrepOut head_prep_mode() const {
+        if (head_.type == GGML_TQ3_4S) {
+            return mk::PrepOut::Bf16;
+        }
+        return prep_mode_for(head_);
     }
 
     void embed_gather(const uint32_t * dtok, int n, bf16 * out) {
@@ -423,7 +637,7 @@ struct MuseEngine final : Engine {
         __half * xh = xh_.as<__half>();
         switch (b) {
             case Basis::Plain:
-                tqllm_cuda::bf16_to_h(x, xh, int64_t(n) * int64_t(cols), stream);
+                mk::bf16_to_f16(x, xh, size_t(n) * size_t(cols), stream);
                 break;
             case Basis::Tq3Rot32:
                 tqllm_cuda::tq3_rotate_h(x, xh, cols, n, stream);
@@ -445,7 +659,7 @@ struct MuseEngine final : Engine {
             cb(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, m.rows, n, m.cols, &alpha, w_buf, CUDA_R_16F, m.cols,
                             xh, CUDA_R_16F, m.cols, &beta, c_buf, CUDA_R_16F, m.rows,
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            tqllm_cuda::h_to_bf16(c_buf, output, int64_t(n) * int64_t(m.rows), stream);
+            mk::f16_to_bf16(c_buf, output, size_t(n) * size_t(m.rows), stream);
             return;
         }
         const size_t rb = m.fmt->row_bytes(m.cols);
@@ -472,23 +686,20 @@ struct MuseEngine final : Engine {
                             xh, CUDA_R_16F, m.cols, &beta, c_buf + r0, CUDA_R_16F, m.rows,
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         }
-        tqllm_cuda::h_to_bf16(c_buf, output, int64_t(n) * int64_t(m.rows), stream);
+        mk::f16_to_bf16(c_buf, output, size_t(n) * size_t(m.rows), stream);
     }
 
-    void linear(const Mat & m, const bf16 * input, bf16 * output, int n,
-                const bf16 * & xh_src, Basis & xh_basis) {
-        const Basis b = m.fmt->basis();
-        if (xh_src != input || xh_basis != b) {
-            prep_input(b, input, m.cols, n);
-            xh_src = input;
-            xh_basis = b;
+    void linear_prepared(const Mat & m, const bf16 * fallback_in, bf16 * output, int n, mk::PrepOut prepared_mode) {
+        if (prepared_mode == mk::PrepOut::Bf16) {
+            prep_input(m.fmt->basis(), fallback_in, m.cols, n);
         }
         const __half * xh = xh_.as<__half>();
         if (n <= m.fmt->max_matvec_cols()) {
             m.fmt->matvec(m, xh, output, n, stream);
             return;
         }
-        if (m.fmt->has_gemm() && m.fmt->gemm(m, xh, output, n, stream)) {
+        const int fused_cap = std::max(128, m.fmt->fused_gemm_cols());
+        if ((n <= fused_cap || !gemm_w_.p) && m.fmt->has_gemm() && m.fmt->gemm(m, xh, output, n, stream)) {
             return;
         }
         if (n <= m.fmt->max_batch_cols() || !gemm_w_.p) {
@@ -502,16 +713,201 @@ struct MuseEngine final : Engine {
         gemm_dequant_cublas(m, xh, output, n);
     }
 
-    void linear_head(const bf16 * last) {
+    void linear(const Mat & m, const bf16 * input, bf16 * output, int n,
+                const bf16 * & xh_src, Basis & xh_basis) {
+        const Basis b = m.fmt->basis();
+        mk::PrepOut mode = mk::PrepOut::F16Plain;
+        if (xh_src != input || xh_basis != b) {
+            prep_input(b, input, m.cols, n);
+            xh_src = input;
+            xh_basis = b;
+        }
+        linear_prepared(m, input, output, n, mode);
+    }
+
+    void linear_head_prepared(const bf16 * last_bf16, mk::PrepOut mode) {
         const int H = int(hp.n_embd);
         if (head_.type == GGML_TQ3_4S) {
-            tqllm_cuda::tq3_rotate(last, xf_.as<float>(), H, 1, stream);
+            tqllm_cuda::tq3_rotate(last_bf16, xf_.as<float>(), H, 1, stream);
             tqllm_cuda::tq3_matvec_f32_repacked(head_.p, xf_.as<float>(), logits_.as<float>(),
                                                 head_.rows, head_.cols, 1, stream);
             return;
         }
-        prep_input(head_.fmt->basis(), last, H, 1);
+        if (mode == mk::PrepOut::Bf16) {
+            prep_input(head_.fmt->basis(), last_bf16, H, 1);
+        }
         head_.fmt->matvec_f32(head_, xh_.as<__half>(), logits_.as<float>(), 1, stream);
+    }
+
+    void forward_body(int n, int seq_hint, bool head) {
+        const int H = int(hp.n_embd);
+        const int HD = int(hp.n_embd_head_k);
+        const int NH = int(hp.n_head);
+        const int NKV = int(hp.n_head_kv);
+        const int FF = int(hp.n_ff);
+        const int QD = NH * HD;
+        const int KD = NKV * HD;
+        const size_t qkvg_stride = size_t(2 * QD + 2 * KD);
+        const int rot_dim = int(hp.n_rot);
+        const float scale = hp.attn_scale();
+        const float norm_offset = hp.centered_norms_folded ? 0.0f : 1.0f;
+
+        bf16 * x = x_.as<bf16>();
+        bf16 * nr = norm_.as<bf16>();
+        bf16 * qkvg = qkvg_.as<bf16>();
+        bf16 * q = q_.as<bf16>();
+        bf16 * at = attn_.as<bf16>();
+        bf16 * pr = proj_.as<bf16>();
+        bf16 * gu = gate_up_.as<bf16>();
+        bf16 * mlp = mlp_.as<bf16>();
+        const int * dp = dpos_.as<int>();
+
+        embed_gather(tokens_.as<uint32_t>(), n, x);
+
+        if (hp.n_layer == 0) {
+            mk::rms_scaleless(x, x, n, H, hp.f_norm_rms_eps, stream);
+            if (!head) {
+                return;
+            }
+            const mk::PrepOut h_mode = head_prep_mode();
+            void * h_out = (h_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : xh_.p;
+            mk::rms_centered_prep(x + size_t(n - 1) * size_t(H), out_norm_.as<float>(), h_out,
+                                  1, H, hp.f_norm_rms_eps, 0.0f, h_mode, stream);
+            linear_head_prepared(nr, h_mode);
+            mk::logit_scale_softcap_argmax(logits_.as<float>(), hp.vocab_size, hp.f_logit_scale,
+                                           hp.f_final_logit_softcapping, amax_v_.as<float>(),
+                                           amax_i_.as<uint32_t>(), amax_.as<uint32_t>(), stream);
+            return;
+        }
+
+        mk::PrepOut attn_mode = layer_attn_prep_mode(0);
+        void * pre0_out = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : xh_.p;
+        mk::rms_scaleless_and_prenorm(x, layer_[0].attn_norm.as<float>(), pre0_out,
+                                      n, H, hp.f_norm_rms_eps, norm_offset, attn_mode, stream);
+
+        const mk::PrepOut final_head_mode = head_prep_mode();
+
+        for (uint32_t l = 0; l < hp.n_layer; ++l) {
+            const auto & L = layer_[l];
+            const bool is_swa = hp.is_swa(l);
+            const int ring = is_swa ? swa_ring_ : 0;
+            const int window = is_swa ? int(hp.n_swa) : 0;
+            const float theta = is_swa ? hp.layer_rope_base(l) : 0.0f;
+            bf16 * kc = kc_[l].as<bf16>();
+            bf16 * vc = vc_[l].as<bf16>();
+
+            const bf16 * gate_ptr = nullptr;
+            size_t gate_stride = size_t(QD);
+
+            if (L.has_qkvg) {
+                linear_prepared(L.qkvg, nr, qkvg, n, attn_mode);
+                mk::prep_qkv(qkvg, qkvg_stride,
+                             qkvg + QD, qkvg_stride,
+                             qkvg + QD + KD, qkvg_stride,
+                             L.q_norm.as<float>(), L.k_norm.as<float>(),
+                             q, kc, vc, n, NH, NKV, HD, rot_dim, hp.f_norm_rms_eps,
+                             dp, is_swa, theta, hp.interleaved_rope, ring, stream);
+                gate_ptr = qkvg + QD + 2 * KD;
+                gate_stride = qkvg_stride;
+            } else {
+                bf16 * q_raw = qkvg;
+                bf16 * k_raw = qkvg + size_t(n) * size_t(QD);
+                bf16 * v_raw = k_raw + size_t(n) * size_t(KD);
+                bf16 * ag_raw = v_raw + size_t(n) * size_t(KD);
+                if (attn_mode != mk::PrepOut::Bf16) {
+                    linear_prepared(L.q, nr, q_raw, n, attn_mode);
+                    linear_prepared(L.k, nr, k_raw, n, attn_mode);
+                    linear_prepared(L.v, nr, v_raw, n, attn_mode);
+                    linear_prepared(L.attn_gate, nr, ag_raw, n, attn_mode);
+                } else {
+                    const bf16 * xh_src = nullptr;
+                    Basis xh_basis = Basis::Plain;
+                    linear(L.q, nr, q_raw, n, xh_src, xh_basis);
+                    linear(L.k, nr, k_raw, n, xh_src, xh_basis);
+                    linear(L.v, nr, v_raw, n, xh_src, xh_basis);
+                    linear(L.attn_gate, nr, ag_raw, n, xh_src, xh_basis);
+                }
+                mk::prep_qkv(q_raw, size_t(QD),
+                             k_raw, size_t(KD),
+                             v_raw, size_t(KD),
+                             L.q_norm.as<float>(), L.k_norm.as<float>(),
+                             q, kc, vc, n, NH, NKV, HD, rot_dim, hp.f_norm_rms_eps,
+                             dp, is_swa, theta, hp.interleaved_rope, ring, stream);
+                gate_ptr = ag_raw;
+                gate_stride = size_t(QD);
+            }
+
+            if (HD == 128) {
+                const mk::PrepOut o_mode = prep_mode_for(L.o);
+                void * o_in = (o_mode == mk::PrepOut::Bf16) ? static_cast<void *>(at) : xh_.p;
+                mk::attention_hd128_gated(q, kc, vc, gate_ptr, gate_stride, o_in, part_.as<float>(),
+                                          dp, n, seq_hint, NH, NKV, scale, window, ring, o_mode, stream);
+                linear_prepared(L.o, at, pr, n, o_mode);
+            } else {
+                tqllm_cuda::attention_gen256(q, kc, vc, at, part_.as<float>(), dp, n, seq_hint,
+                                             NH, NKV, scale, true, stream);
+                mk::attn_sigmoid_gate(at, gate_ptr, at, size_t(n) * size_t(QD), stream);
+                linear_prepared(L.o, at, pr, n, mk::PrepOut::Bf16);
+            }
+
+            const mk::PrepOut ffn_mode = layer_ffn_prep_mode(l);
+            void * ffn_in = (ffn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : xh_.p;
+            mk::post_resid_prenorm_prep(pr, L.attn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
+                                        x, L.ffn_norm.as<float>(), hp.f_norm_rms_eps, norm_offset,
+                                        ffn_in, n, H, ffn_mode, stream);
+
+            const mk::PrepOut down_mode = prep_mode_for(L.ffn_down);
+            void * down_in = (down_mode == mk::PrepOut::Bf16) ? static_cast<void *>(mlp) : xh_.p;
+
+            if (L.has_gate_up) {
+                linear_prepared(L.gate_up, nr, gu, n, ffn_mode);
+                mk::swiglu_prep(gu, gu + FF, size_t(2 * FF), down_in, n, FF, down_mode, stream);
+            } else {
+                bf16 * g_raw = gu;
+                bf16 * u_raw = gu + size_t(n) * size_t(FF);
+                if (ffn_mode != mk::PrepOut::Bf16) {
+                    linear_prepared(L.ffn_gate, nr, g_raw, n, ffn_mode);
+                    linear_prepared(L.ffn_up, nr, u_raw, n, ffn_mode);
+                } else {
+                    const bf16 * xh_src = nullptr;
+                    Basis xh_basis = Basis::Plain;
+                    linear(L.ffn_gate, nr, g_raw, n, xh_src, xh_basis);
+                    linear(L.ffn_up, nr, u_raw, n, xh_src, xh_basis);
+                }
+                mk::swiglu_prep(g_raw, u_raw, size_t(FF), down_in, n, FF, down_mode, stream);
+            }
+
+            linear_prepared(L.ffn_down, mlp, pr, n, down_mode);
+
+            if (l + 1u < hp.n_layer) {
+                attn_mode = layer_attn_prep_mode(l + 1u);
+                void * next_in = (attn_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : xh_.p;
+                mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
+                                            x, layer_[l + 1u].attn_norm.as<float>(), hp.f_norm_rms_eps, norm_offset,
+                                            next_in, n, H, attn_mode, stream);
+            } else if (n == 1 && head) {
+                void * head_in = (final_head_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : xh_.p;
+                mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
+                                            x, out_norm_.as<float>(), hp.f_norm_rms_eps, 0.0f,
+                                            head_in, 1, H, final_head_mode, stream);
+            } else {
+                mk::post_resid_prenorm_prep(pr, L.ffn_post_norm.as<float>(), hp.f_post_norm_eps, norm_offset,
+                                            x, nullptr, 0.0f, 0.0f, nullptr, n, H, mk::PrepOut::Bf16, stream);
+            }
+        }
+
+        if (!head) {
+            return;
+        }
+        if (n > 1) {
+            void * head_in = (final_head_mode == mk::PrepOut::Bf16) ? static_cast<void *>(nr) : xh_.p;
+            mk::rms_centered_prep(x + size_t(n - 1) * size_t(H), out_norm_.as<float>(), head_in,
+                                  1, H, hp.f_norm_rms_eps, 0.0f, final_head_mode, stream);
+        }
+        linear_head_prepared(nr, final_head_mode);
+        mk::logit_scale_softcap_argmax(logits_.as<float>(), hp.vocab_size, hp.f_logit_scale,
+                                       hp.f_final_logit_softcapping, amax_v_.as<float>(),
+                                       amax_i_.as<uint32_t>(), amax_.as<uint32_t>(), stream);
     }
 
     void forward(const uint32_t * ids, int n, uint32_t pos, bool head) {
@@ -523,97 +919,57 @@ struct MuseEngine final : Engine {
                 throw std::runtime_error("muse: token id outside the vocabulary");
             }
         }
-        const int H = int(hp.n_embd);
-        const int HD = int(hp.n_embd_head_k);
-        const int NH = int(hp.n_head);
-        const int NKV = int(hp.n_head_kv);
-        const int FF = int(hp.n_ff);
-        const int QD = NH * HD;
-        const int KD = NKV * HD;
-        const int rot_dim = int(hp.n_rot);
-        const int ipos = int(pos);
+
+        if (host_stage_busy_) {
+            ck(cudaStreamSynchronize(stream));
+            host_stage_busy_ = false;
+        }
+
+        *h_pos_ = int(pos);
+        std::memcpy(h_tokens_, ids, size_t(n) * sizeof(uint32_t));
+        ck(cudaMemcpyAsync(dpos_.p, h_pos_, sizeof(int), cudaMemcpyHostToDevice, stream));
+        ck(cudaMemcpyAsync(tokens_.p, h_tokens_, size_t(n) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+        host_stage_busy_ = true;
+
         const int seq_max = int(pos) + n;
-        const float scale = hp.attn_scale();
-        const float norm_offset = hp.centered_norms_folded ? 0.0f : 1.0f;
-
-        ck(cudaMemcpyAsync(dpos_.p, &ipos, sizeof(int), cudaMemcpyHostToDevice, stream));
-        ck(cudaMemcpyAsync(tokens_.p, ids, size_t(n) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
-
-        bf16 * x = x_.as<bf16>();
-        bf16 * nr = norm_.as<bf16>();
-        bf16 * q = q_.as<bf16>();
-        bf16 * k = k_.as<bf16>();
-        bf16 * v = v_.as<bf16>();
-        bf16 * ag = attn_gate_.as<bf16>();
-        bf16 * at = attn_.as<bf16>();
-        bf16 * pr = proj_.as<bf16>();
-        bf16 * po = post_.as<bf16>();
-        const int * dp = dpos_.as<int>();
-
-        embed_gather(tokens_.as<uint32_t>(), n, x);
-        mk::rms_scaleless(x, x, n, H, hp.f_norm_rms_eps, stream);
-
-        for (uint32_t l = 0; l < hp.n_layer; ++l) {
-            const auto & L = layer_[l];
-            const bool is_swa = hp.is_swa(l);
-            const int ring = is_swa ? swa_ring_ : 0;
-            const int window = is_swa ? int(hp.n_swa) : 0;
-            bf16 * kc = kc_[l].as<bf16>();
-            bf16 * vc = vc_[l].as<bf16>();
-
-            mk::rms_centered(x, L.attn_norm.as<float>(), nr, n, H, hp.f_norm_rms_eps, norm_offset, stream);
-
-            const bf16 * xh_src = nullptr;
-            Basis xh_basis = Basis::Plain;
-            linear(L.q, nr, q, n, xh_src, xh_basis);
-            linear(L.k, nr, k, n, xh_src, xh_basis);
-            linear(L.v, nr, v, n, xh_src, xh_basis);
-            linear(L.attn_gate, nr, ag, n, xh_src, xh_basis);
-
-            mk::qk_norm(q, L.q_norm.as<float>(), q, n, NH, HD, hp.f_norm_rms_eps, stream);
-            mk::qk_norm(k, L.k_norm.as<float>(), k, n, NKV, HD, hp.f_norm_rms_eps, stream);
-
-            if (is_swa) {
-                const float theta = hp.layer_rope_base(l);
-                mk::rope(q, n, NH, HD, rot_dim, dp, theta, hp.interleaved_rope, stream);
-                mk::rope(k, n, NKV, HD, rot_dim, dp, theta, hp.interleaved_rope, stream);
+        if (n == 1 && head) {
+            if (!decode_warmed_) {
+                forward_body(1, seq_max, true);
+                decode_warmed_ = true;
+                return;
             }
-
-            mk::cache_write(k, v, kc, vc, n, KD, dp, ring, stream);
-            if (HD == 128) {
-                tqllm_cuda::attention_gen128(q, kc, vc, at, part_.as<float>(), dp, n, seq_max,
-                                             NH, NKV, scale, true, window, stream, ring);
-            } else {
-                tqllm_cuda::attention_gen256(q, kc, vc, at, part_.as<float>(), dp, n, seq_max,
-                                             NH, NKV, scale, true, stream);
+            const int bucket = std::min<int>(
+                int(context_),
+                ((seq_max + kGraphBucketStep - 1) / kGraphBucketStep) * kGraphBucketStep);
+            auto it = graphs_.find(bucket);
+            if (it == graphs_.end()) {
+                size_t free_b = 0;
+                size_t total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (256ULL << 20)) {
+                    cudaGraph_t g = nullptr;
+                    cudaGraphExec_t ge = nullptr;
+                    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                        forward_body(1, bucket, true);
+                        if (cudaStreamEndCapture(stream, &g) == cudaSuccess && g) {
+                            if (cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0) == cudaSuccess && ge) {
+                                it = graphs_.emplace(bucket, ge).first;
+                            }
+                            cudaGraphDestroy(g);
+                        } else {
+                            cudaGetLastError();
+                        }
+                    } else {
+                        cudaGetLastError();
+                    }
+                }
             }
-
-            mk::attn_sigmoid_gate(at, ag, at, size_t(n) * size_t(QD), stream);
-            xh_src = nullptr;
-            linear(L.o, at, pr, n, xh_src, xh_basis);
-            mk::rms_centered(pr, L.attn_post_norm.as<float>(), po, n, H, hp.f_post_norm_eps, norm_offset, stream);
-            mk::residual_add(x, po, size_t(n) * size_t(H), stream);
-
-            mk::rms_centered(x, L.ffn_norm.as<float>(), nr, n, H, hp.f_norm_rms_eps, norm_offset, stream);
-            xh_src = nullptr;
-            linear(L.ffn_gate, nr, gate_.as<bf16>(), n, xh_src, xh_basis);
-            linear(L.ffn_up, nr, up_.as<bf16>(), n, xh_src, xh_basis);
-            mk::swiglu(gate_.as<bf16>(), up_.as<bf16>(), mlp_.as<bf16>(), size_t(n) * size_t(FF), stream);
-            xh_src = nullptr;
-            linear(L.ffn_down, mlp_.as<bf16>(), pr, n, xh_src, xh_basis);
-            mk::rms_centered(pr, L.ffn_post_norm.as<float>(), po, n, H, hp.f_post_norm_eps, norm_offset, stream);
-            mk::residual_add(x, po, size_t(n) * size_t(H), stream);
+            if (it != graphs_.end()) {
+                ck(cudaGraphLaunch(it->second, stream));
+                return;
+            }
         }
 
-        // Final output norm is not centered (offset = 0.0).
-        mk::rms_centered(x, out_norm_.as<float>(), x, n, H, hp.f_norm_rms_eps, 0.0f, stream);
-        if (!head) {
-            return;
-        }
-        const bf16 * last = x + size_t(n - 1) * size_t(H);
-        linear_head(last);
-        mk::logit_scale_softcap(logits_.as<float>(), hp.vocab_size, hp.f_logit_scale, hp.f_final_logit_softcapping,
-                                stream);
+        forward_body(n, seq_max, head);
     }
 
     void run(const uint32_t * ids, int n, uint32_t pos, bool head) {
@@ -623,11 +979,27 @@ struct MuseEngine final : Engine {
         }
     }
 
+    uint32_t read_greedy_amax() {
+        ck(cudaMemcpyAsync(h_amax_, amax_.p, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+        ck(cudaStreamSynchronize(stream));
+        host_stage_busy_ = false;
+        return *h_amax_;
+    }
+
     uint32_t pick(const std::vector<uint32_t> & recent) {
+        if (sp_.temperature <= 0.0f && !sp_.penalized()) {
+            return read_greedy_amax();
+        }
         std::vector<float> h(hp.vocab_size);
         ck(cudaMemcpyAsync(h.data(), logits_.p, h.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
         ck(cudaStreamSynchronize(stream));
+        host_stage_busy_ = false;
         if (sp_.temperature <= 0.0f) {
+            for (const auto & [id, cnt] : penalty_counts(sp_, recent)) {
+                if (id < h.size()) {
+                    h[id] = penalized_logit(h[id], cnt, sp_);
+                }
+            }
             return uint32_t(std::max_element(h.begin(), h.end()) - h.begin());
         }
         std::vector<uint32_t> idx(h.size());
@@ -657,10 +1029,7 @@ struct MuseEngine final : Engine {
         if (!sample) {
             return 0;
         }
-        std::vector<float> h(hp.vocab_size);
-        ck(cudaMemcpyAsync(h.data(), logits_.p, h.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        ck(cudaStreamSynchronize(stream));
-        return uint32_t(std::max_element(h.begin(), h.end()) - h.begin());
+        return read_greedy_amax();
     }
 
     const float * logits() const override { return logits_.as<float>(); }
@@ -755,7 +1124,10 @@ struct MuseEngine final : Engine {
         }
     }
     void commit(int) override {}
-    void synchronize() override { ck(cudaStreamSynchronize(stream)); }
+    void synchronize() override {
+        ck(cudaStreamSynchronize(stream));
+        host_stage_busy_ = false;
+    }
     uint32_t layers() const override { return hp.n_layer; }
     uint32_t hidden() const override { return hp.n_embd; }
     uint32_t vocab() const override { return hp.vocab_size; }

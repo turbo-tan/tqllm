@@ -3,6 +3,7 @@
 // against the pure CPU FP32 reference MuseCpu across 5 steps (crossing SWA window n_swa=2 on 3 SWA + 1 global
 // layers, exercising embed_norm, post_norm_eps=1e-8, QK-norm, interleaved RoPE vs NoPE, sigmoid attn gate,
 // SwiGLU, logit_scale, and tanh logit softcap).
+#include "device_caps.hpp"
 #include "engine.hpp"
 #include "muse_arch.hpp"
 #include "muse_cpu.hpp"
@@ -87,6 +88,30 @@ std::vector<char> encode_q8_0(const std::vector<float> & vals) {
         for (int j = 0; j < 32; ++j) {
             const int q = int(std::lround(src[j] * id));
             qs[j] = int8_t(std::max(-127, std::min(127, q)));
+        }
+    }
+    return out;
+}
+
+// TQ3_4S block: 4 E3M5 scale bytes + 12 bytes of packed 3-bit codes = 16 bytes per 32 elements.
+std::vector<char> encode_tq3_4s_det(size_t n_elems, uint32_t seed, uint8_t scale_base = 112u) {
+    assert(n_elems % 32u == 0u);
+    const size_t nblk = n_elems / 32u;
+    std::vector<char> out(nblk * 16u);
+    uint32_t x = seed * 2654435761u + 31u;
+    auto next_u32 = [&]() {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        return x;
+    };
+    for (size_t b = 0; b < nblk; ++b) {
+        auto * dst = reinterpret_cast<uint8_t *>(out.data() + b * 16u);
+        for (int g = 0; g < 4; ++g) {
+            dst[g] = uint8_t(scale_base + (next_u32() % 24u));
+        }
+        for (int j = 4; j < 16; ++j) {
+            dst[j] = uint8_t(next_u32() & 0xffu);
         }
     }
     return out;
@@ -214,7 +239,8 @@ struct GgufBuilder {
 };
 
 void write_mini_muse_gguf(const std::string & path, uint32_t weight_type, bool fused_qkv,
-                          bool llama_norm_names = false, uint32_t nh_override = 2u) {
+                          bool llama_norm_names = false, uint32_t nh_override = 2u,
+                          uint32_t head_embd_type_override = 0xffffffffu) {
     const uint32_t L = 4;
     const uint32_t H = 256;
     const uint32_t NH = nh_override;
@@ -265,13 +291,20 @@ void write_mini_muse_gguf(const std::string & path, uint32_t weight_type, bool f
     g.kv_strs("tokenizer.ggml.merges", {});
     g.kv_u32("tokenizer.ggml.eos_token_id", V - 1u);
 
-    auto enc_mat = [&](const std::vector<float> & vals) -> std::vector<char> {
-        return (weight_type == GGML_Q8_0) ? encode_q8_0(vals) : encode_bf16(vals);
+    const uint32_t he_type = (head_embd_type_override == 0xffffffffu) ? weight_type : head_embd_type_override;
+    auto enc_type = [&](uint32_t t, const std::vector<float> & vals, uint32_t seed, uint8_t tq3_scale) -> std::vector<char> {
+        if (t == GGML_TQ3_4S) {
+            return encode_tq3_4s_det(vals.size(), seed, tq3_scale);
+        }
+        return (t == GGML_Q8_0) ? encode_q8_0(vals) : encode_bf16(vals);
+    };
+    auto enc_mat = [&](const std::vector<float> & vals, uint32_t seed) -> std::vector<char> {
+        return enc_type(weight_type, vals, seed, 112u);
     };
 
-    g.add_tensor("token_embd.weight", {H, V}, weight_type, enc_mat(det_values(H * V, 1, 0.35f)));
+    g.add_tensor("token_embd.weight", {H, V}, he_type, enc_type(he_type, det_values(H * V, 1, 0.35f), 1, 136u));
     g.add_tensor("output_norm.weight", {H}, GGML_F32, encode_f32(std::vector<float>(H, 1.0f)));
-    g.add_tensor("output.weight", {H, V}, weight_type, enc_mat(det_values(H * V, 2, 0.25f)));
+    g.add_tensor("output.weight", {H, V}, he_type, enc_type(he_type, det_values(H * V, 2, 0.25f), 2, 128u));
 
     for (uint32_t l = 0; l < L; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
@@ -287,28 +320,29 @@ void write_mini_muse_gguf(const std::string & path, uint32_t weight_type, bool f
             qkv.insert(qkv.end(), qv.begin(), qv.end());
             qkv.insert(qkv.end(), kv.begin(), kv.end());
             qkv.insert(qkv.end(), vv.begin(), vv.end());
-            g.add_tensor(p + "attn_qkv.weight", {H, QD + 2u * KD}, weight_type, enc_mat(qkv));
+            g.add_tensor(p + "attn_qkv.weight", {H, QD + 2u * KD}, weight_type, enc_mat(qkv, base + 1));
         } else {
-            g.add_tensor(p + "attn_q.weight", {H, QD}, weight_type, enc_mat(qv));
-            g.add_tensor(p + "attn_k.weight", {H, KD}, weight_type, enc_mat(kv));
-            g.add_tensor(p + "attn_v.weight", {H, KD}, weight_type, enc_mat(vv));
+            g.add_tensor(p + "attn_q.weight", {H, QD}, weight_type, enc_mat(qv, base + 1));
+            g.add_tensor(p + "attn_k.weight", {H, KD}, weight_type, enc_mat(kv, base + 2));
+            g.add_tensor(p + "attn_v.weight", {H, KD}, weight_type, enc_mat(vv, base + 3));
         }
-        g.add_tensor(p + "attn_output.weight", {QD, H}, weight_type, enc_mat(det_values(QD * H, base + 4, 0.08f)));
+        g.add_tensor(p + "attn_output.weight", {QD, H}, weight_type, enc_mat(det_values(QD * H, base + 4, 0.08f), base + 4));
         g.add_tensor(p + "attn_q_norm.weight", {HD}, GGML_F32, encode_f32(std::vector<float>(HD, 1.4f)));
         g.add_tensor(p + "attn_k_norm.weight", {HD}, GGML_F32, encode_f32(std::vector<float>(HD, 1.0f)));
-        g.add_tensor(p + "attn_gate.weight", {H, QD}, weight_type, enc_mat(det_values(H * QD, base + 5, 0.12f)));
+        g.add_tensor(p + "attn_gate.weight", {H, QD}, weight_type, enc_mat(det_values(H * QD, base + 5, 0.12f), base + 5));
         g.add_tensor(p + "ffn_norm.weight", {H}, GGML_F32, encode_f32(std::vector<float>(H, 1.0f)));
         g.add_tensor(p + (llama_norm_names ? "post_ffw_norm.weight" : "ffn_post_norm.weight"), {H}, GGML_F32, encode_f32(std::vector<float>(H, 0.9f)));
-        g.add_tensor(p + "ffn_gate.weight", {H, FF}, weight_type, enc_mat(det_values(H * FF, base + 6, 0.08f)));
-        g.add_tensor(p + "ffn_up.weight", {H, FF}, weight_type, enc_mat(det_values(H * FF, base + 7, 0.08f)));
-        g.add_tensor(p + "ffn_down.weight", {FF, H}, weight_type, enc_mat(det_values(FF * H, base + 8, 0.08f)));
+        g.add_tensor(p + "ffn_gate.weight", {H, FF}, weight_type, enc_mat(det_values(H * FF, base + 6, 0.08f), base + 6));
+        g.add_tensor(p + "ffn_up.weight", {H, FF}, weight_type, enc_mat(det_values(H * FF, base + 7, 0.08f), base + 7));
+        g.add_tensor(p + "ffn_down.weight", {FF, H}, weight_type, enc_mat(det_values(FF * H, base + 8, 0.08f), base + 8));
     }
     g.write(path);
 }
 
 int run_parity_case(const std::string & label, const std::string & path, uint32_t weight_type,
-                    bool fused_qkv, float tol, bool llama_norm_names = false, uint32_t nh = 2u) {
-    write_mini_muse_gguf(path, weight_type, fused_qkv, llama_norm_names, nh);
+                    bool fused_qkv, float tol, bool llama_norm_names = false, uint32_t nh = 2u,
+                    uint32_t head_embd_type = 0xffffffffu, size_t seq_len = 5u) {
+    write_mini_muse_gguf(path, weight_type, fused_qkv, llama_norm_names, nh, head_embd_type);
     if (!is_muse_gguf(path)) {
         std::printf("FAIL [%s]: is_muse_gguf returned false\n", label.c_str());
         return 1;
@@ -317,9 +351,12 @@ int run_parity_case(const std::string & label, const std::string & path, uint32_
     const GgufFile f = gguf_open(path);
     MuseCpu cpu(f);
     auto gpu = make_muse_engine(path, "", 64u);
-    std::printf("case %-16s kernels=%s\n", label.c_str(), gpu->kernels().c_str());
+    std::printf("case %-18s kernels=%s\n", label.c_str(), gpu->kernels().c_str());
 
-    const std::vector<uint32_t> seq = {1u, 7u, 13u, 29u, 4u};
+    std::vector<uint32_t> seq = {1u, 7u, 13u, 29u, 4u};
+    while (seq.size() < seq_len) {
+        seq.push_back(uint32_t((seq.back() * 17u + 5u) % 60u));
+    }
     std::vector<float> gpu_lg(gpu->vocab());
     std::vector<uint32_t> cpu_greedy;
     float worst_diff = 0.0f;
@@ -367,8 +404,9 @@ int run_parity_case(const std::string & label, const std::string & path, uint32_
         ++fails;
     }
 
-    std::printf("case %-16s worst_abs_diff=%.6f greedy=5/5 prefill=%s -> %s\n",
-                label.c_str(), worst_diff, (!spec_out.empty() && spec_out[0] == cpu_greedy.back()) ? "ok" : "FAIL",
+    std::printf("case %-18s worst_abs_diff=%.6f greedy=%zu/%zu prefill=%s -> %s\n",
+                label.c_str(), worst_diff, seq.size(), seq.size(),
+                (!spec_out.empty() && spec_out[0] == cpu_greedy.back()) ? "ok" : "FAIL",
                 fails ? "FAIL" : "PASS");
     return fails;
 }
@@ -399,6 +437,12 @@ int main() {
     fails += run_parity_case("bf16_fused_qkv", (dir / "muse_bf16_fused.gguf").string(), GGML_BF16, true, 5e-2f);
     fails += run_parity_case("bf16_gqa16_gguf", (dir / "muse_bf16_gqa16.gguf").string(), GGML_BF16, false, 6e-2f, true, 16u);
     fails += run_parity_case("q8_0_quant", (dir / "muse_q8_0.gguf").string(), GGML_Q8_0, false, 6e-2f);
+    if (tqllm::has_mma_m16n8()) {
+        fails += run_parity_case("tq3_4s_gqa16", (dir / "muse_tq3_4s.gguf").string(),
+                                 GGML_TQ3_4S, false, 8e-2f, true, 16u, GGML_TQ3_4S, 20u);
+        fails += run_parity_case("tq3_4s_q8head", (dir / "muse_tq3_4s_q8h.gguf").string(),
+                                 GGML_TQ3_4S, false, 8e-2f, true, 16u, GGML_Q8_0, 20u);
+    }
 
     std::printf("test-muse-gpu: %s\n", fails ? "FAIL" : "ALL PASS");
     return fails ? 1 : 0;

@@ -1,6 +1,7 @@
 #pragma once
 // CUDA kernel helpers for the Muse family (Muse Glimmer dense + Muse Spark residual primitives).
 // BF16 activations with FP32 accumulation (Gemma-style casting), sm_70+ compatible.
+#include <cstddef>
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -9,6 +10,16 @@
 namespace tqllm_muse {
 
 using bf16 = __nv_bfloat16;
+
+enum class PrepOut : int {
+    Bf16 = 0,
+    F16Plain = 1,
+    F16Tq3Rot32 = 2,
+};
+
+static constexpr int kAttnDecodeMaxSplits = 64;
+static constexpr int kAttnDecodeSplitStride = 132;
+static constexpr int kArgmaxBlocks = 256;
 
 // y[r] = row(tokens[r]) of embedding table; tokens on device.
 void gather(const bf16 * table, const uint32_t * tokens, bf16 * y, int rows, int hidden, cudaStream_t s);
@@ -21,6 +32,14 @@ void rms_scaleless(const bf16 * x, bf16 * y, int rows, int n, float eps, cudaStr
 // Pass offset = 0.0f for GGUF weights (where +1 was folded at conversion) and final output_norm;
 // pass offset = 1.0f for raw HF MuseGlimmerTextCenteredRMSNorm weights.
 void rms_centered(const bf16 * x, const float * w, bf16 * y, int rows, int n, float eps, float offset, cudaStream_t s);
+
+// Fused in-place scale-free embed_norm on x [rows, n] + layer-0 attn_norm into prenorm_out.
+void rms_scaleless_and_prenorm(bf16 * x, const float * attn_norm_w, void * prenorm_out,
+                               int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s);
+
+// Centered RMSNorm with direct basis conversion (Bf16 / F16Plain / F16Tq3Rot32).
+void rms_centered_prep(const bf16 * x, const float * w, void * out,
+                       int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s);
 
 // Per-head QK-norm on [rows][heads][head_dim] with per-dimension scale w[head_dim] (in-place or out-of-place).
 // In Muse GGUFs, attn_q_norm carries qk_scale_factor and attn_k_norm is ones.
@@ -36,11 +55,37 @@ void rope(bf16 * x, int rows, int heads, int head_dim, int rot_dim, const int * 
 void cache_write(const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, int rows, int kv_dim,
                  const int * dpos, int ring, cudaStream_t s);
 
+// Fused per-head QK-norm + optional RoPE + KV cache write (supports packed qkvg or unpacked q/k/v).
+void prep_qkv(const bf16 * q_in, size_t q_in_stride,
+              const bf16 * k_in, size_t k_in_stride,
+              const bf16 * v_in, size_t v_in_stride,
+              const float * q_norm_w, const float * k_norm_w,
+              bf16 * q_out, bf16 * kc, bf16 * vc,
+              int rows, int n_head, int n_head_kv, int head_dim, int rot_dim,
+              float eps, const int * dpos, bool do_rope, float theta, bool interleaved,
+              int ring, cudaStream_t s);
+
+// Fused causal / SWA GQA attention (HD = 128) + sigmoid output gate + basis preparation for o_proj.
+void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
+                           const bf16 * gate, size_t gate_stride,
+                           void * out, float * part, const int * dpos,
+                           int rows, int seq_hint, int n_head, int n_head_kv,
+                           float scale, int window, int ring, PrepOut mode, cudaStream_t s);
+
 // Muse attention output gate before o_proj: y[i] = attn_out[i] * sigmoid(gate[i]).
 void attn_sigmoid_gate(const bf16 * attn_out, const bf16 * gate, bf16 * y, size_t n, cudaStream_t s);
 
+// Fused post-norm on pr + residual add into x + optional next pre-norm with basis preparation.
+void post_resid_prenorm_prep(const bf16 * pr, const float * post_w, float post_eps, float post_offset,
+                             bf16 * x, const float * next_w, float next_eps, float next_offset,
+                             void * next_out, int rows, int n, PrepOut next_mode, cudaStream_t s);
+
 // Muse SwiGLU MLP activation: y[i] = silu(gate[i]) * up[i].
 void swiglu(const bf16 * gate, const bf16 * up, bf16 * y, size_t n, cudaStream_t s);
+
+// Fused SwiGLU + basis preparation (supports packed gate_up [rows, 2*ff] or unpacked gate/up [rows, ff]).
+void swiglu_prep(const bf16 * gate_in, const bf16 * up_in, size_t in_stride,
+                 void * out, int rows, int ff, PrepOut mode, cudaStream_t s);
 
 // Standard residual add (Muse Glimmer): x[i] += y[i].
 void residual_add(bf16 * x, const bf16 * y, size_t n, cudaStream_t s);
@@ -52,6 +97,10 @@ void norm_preserving_residual(const bf16 * stream, const bf16 * branch, const bf
 // Final logit output_multiplier and optional tanh softcap:
 // logits[i] = (softcap > 0) ? softcap * tanh((logits[i] * logit_scale) / softcap) : (logits[i] * logit_scale).
 void logit_scale_softcap(float * logits, size_t n, float logit_scale, float softcap, cudaStream_t s);
+
+// Fused logit scale + tanh softcap (in-place on logits) + deterministic greedy argmax into *out_amax.
+void logit_scale_softcap_argmax(float * logits, size_t n, float logit_scale, float softcap,
+                                float * part_v, uint32_t * part_i, uint32_t * out_amax, cudaStream_t s);
 
 // Volta (sm_70) FP16 GEMM interop helpers.
 void bf16_to_f16(const bf16 * x, __half * y, size_t n, cudaStream_t s);
