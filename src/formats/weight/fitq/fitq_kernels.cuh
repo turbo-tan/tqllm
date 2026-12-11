@@ -107,6 +107,15 @@ __device__ __forceinline__ uint32_t weight4(const Mat & m, int row, int col) {
     }
 }
 
+__device__ __forceinline__ void store_out(void * out, size_t idx, float value, A8OutMode mode) {
+    switch (mode) {
+        case A8OutMode::F32:         static_cast<float *>(out)[idx] = value; break;
+        case A8OutMode::BF16:        static_cast<__nv_bfloat16 *>(out)[idx] = __float2bfloat16_rn(value); break;
+        case A8OutMode::BF16AsF32:   static_cast<float *>(out)[idx] = __bfloat162float(__float2bfloat16_rn(value)); break;
+        case A8OutMode::F16FromBf16: static_cast<__half *>(out)[idx] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(value))); break;
+    }
+}
+
 __device__ inline float scaled_dot(const FitqSlot & h, int acc, int total, float step, float row_scale) {
     if (h.code == 7) return __fmul_rn(__fmul_rn(float(acc), step), row_scale);
     const int centre = __float2int_rn(__fmul_rn(__fsub_rn(h.centre, 128.f), 256.f));

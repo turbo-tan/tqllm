@@ -97,12 +97,7 @@ __global__ void fitq_original_dot_k(Mat m, const void * weight, const void * in,
         if constexpr (!Half) lo_sum = __fadd_rn(lo_sum, __shfl_xor_sync(0xffffffffu, lo_sum, step));
     }
     if (lane == 0) {
-        const size_t index = size_t(token) * m.rows + row;
-        const float value = __fadd_rn(hi_sum, lo_sum);
-        if (mode == A8OutMode::BF16) static_cast<__nv_bfloat16 *>(out)[index] = __float2bfloat16_rn(value);
-        else if (mode == A8OutMode::BF16AsF32) static_cast<float *>(out)[index] = __bfloat162float(__float2bfloat16_rn(value));
-        else if (mode == A8OutMode::F16FromBf16) static_cast<__half *>(out)[index] = __float2half(__bfloat162float(__float2bfloat16_rn(value)));
-        else static_cast<float *>(out)[index] = value;
+        store_out(out, size_t(token) * m.rows + row, __fadd_rn(hi_sum, lo_sum), mode);
     }
 }
 
@@ -122,19 +117,15 @@ void matmul_original(const Mat & m, const void * in, void * out, bool half_input
                      int tokens, cudaStream_t s, void * workspace) {
     if (tokens <= 0) return;
     const size_t weight_bytes = size_t(m.rows) * m.cols * (half_input ? sizeof(__half) : sizeof(float));
-    std::unique_ptr<Scratch> owned;
-    void * wptr = workspace;
-    if (!wptr) {
-        owned = std::make_unique<Scratch>(weight_bytes, s);
-        wptr = owned->as<void>();
-    }
+    Scratch ws(workspace, weight_bytes, s);
+    void * wptr = ws.as<void>();
     if (half_input) {
         dequantize(m, static_cast<__half *>(wptr), s);
     } else {
         original(m, static_cast<float *>(wptr), nullptr, s);
     }
     const size_t in_elem = half_input ? sizeof(__half) : sizeof(float);
-    const size_t out_elem = (mode == A8OutMode::F32 || mode == A8OutMode::BF16AsF32) ? sizeof(float) : sizeof(__nv_bfloat16);
+    const size_t out_elem = a8_out_elem_bytes(mode);
     for (int b = 0; b < tokens; b += kMaxGridY) {
         const int count = std::min(kMaxGridY, tokens - b);
         const dim3 grid((m.rows + 3) / 4, count);
@@ -147,7 +138,7 @@ void matmul_original(const Mat & m, const void * in, void * out, bool half_input
         }
         check_cuda(cudaGetLastError());
     }
-    if (owned) owned->release();
+    ws.release();
 }
 
 } // namespace tqllm::fitq

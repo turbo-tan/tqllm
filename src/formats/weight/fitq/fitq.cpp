@@ -66,23 +66,21 @@ A8Act slice_act(const A8Act & a, int cols, int off) {
     return {a.q + size_t(off) * act_stride(cols), a.amax + off, a.sum + size_t(off) * sum_stride(cols)};
 }
 
+size_t dense_workspace_bytes(const Mat & m, int n, bool has_shared_act = false);
+
 void multiply_dense(const Mat & m, const float * x, void * y, A8OutMode mode, int n, cudaStream_t s,
                     void * workspace, const A8Act * shared_act) {
     if (shared_act) check_act_ptrs(*shared_act);
     if ((!shared_act || block_in(m.layout) == 1) && !x) throw std::runtime_error("FITQ: null input pointer");
     if (!y) throw std::runtime_error("FITQ: null output pointer");
-    const size_t out_elem = (mode == A8OutMode::F32 || mode == A8OutMode::BF16AsF32) ? sizeof(float) : sizeof(__nv_bfloat16);
+    const size_t out_elem = a8_out_elem_bytes(mode);
     auto * y_bytes = static_cast<char *>(y);
     const size_t need = dense_workspace_bytes(m, n, shared_act != nullptr);
-    std::unique_ptr<Scratch> owned;
-    char * ws = static_cast<char *>(workspace);
-    if (!ws && need) {
-        owned = std::make_unique<Scratch>(need, s);
-        ws = owned->as<char>();
-    }
+    Scratch scratch(workspace, need, s);
+    char * ws = scratch.as<char>();
     if (block_in(m.layout) == 1) {
         matmul_original(m, x, y, false, mode, n, s, align_ptr(ws, 16u));
-        if (owned) owned->release();
+        scratch.release();
         return;
     }
 
@@ -112,40 +110,91 @@ void multiply_dense(const Mat & m, const float * x, void * y, A8OutMode mode, in
             }
             epilogue_mode(m, act, accum, y_bytes + size_t(b) * m.rows * out_elem, mode, count, 1, s);
         }
-        if (owned) owned->release();
+        scratch.release();
         return;
     }
 
-    const bool plain8 = m.type == GGML_FITQ_PLAIN8;
-    const bool use_p8_gemv = plain8 && n <= 8 && (reinterpret_cast<uintptr_t>(m.p) & 15u) == 0 && (m.cols & 15) == 0;
-    const bool fused_p8 = use_p8_gemv && block_out(m.layout) == 1;
-    const int tile = prefill_tile(n);
-    const int cap = std::min(tile, n);
-    const int splits = use_p8_gemv ? 1 : split_k(m.cols, m.rows, n);
+    const auto plan = plan_dense_mma(m.rows, m.cols, n, m.type == GGML_FITQ_PLAIN8,
+                                     (reinterpret_cast<uintptr_t>(m.p) & 15u) == 0, block_out(m.layout) == 1);
     char * p = ws ? align_ptr(ws, 16u) : nullptr;
     A8Act local_act{};
     if (!shared_act) {
-        local_act = make_act_view(p, m.cols, cap);
-        p += fitq_act_buf_bytes(m.cols, cap);
+        local_act = make_act_view(p, m.cols, plan.cap);
+        p += fitq_act_buf_bytes(m.cols, plan.cap);
     }
-    auto * accum = fused_p8 ? nullptr : reinterpret_cast<int *>(p);
+    auto * accum = plan.fused_p8 ? nullptr : reinterpret_cast<int *>(p);
     const size_t code = m.type - GGML_FITQ_T2;
 
-    if (use_p8_gemv) {
+    if (plan.use_p8_gemv) {
         A8Act act = shared_act ? *shared_act : local_act;
         if (!shared_act) activate(m, x, n, act, s);
-        p8_gemv(m, act, n, accum, y, mode, fused_p8, s);
-        if (!fused_p8) epilogue_mode(m, act, accum, y, mode, n, 1, s);
+        p8_gemv(m, act, n, accum, y, mode, plan.fused_p8, s);
+        if (!plan.fused_p8) epilogue_mode(m, act, accum, y, mode, n, 1, s);
     } else {
-        for (int b = 0; b < n; b += cap) {
-            const int count = std::min(cap, n - b);
+        for (int b = 0; b < n; b += plan.cap) {
+            const int count = std::min(plan.cap, n - b);
             A8Act act = shared_act ? slice_act(*shared_act, m.cols, b) : local_act;
             if (!shared_act) activate(m, x + size_t(b) * m.cols, count, act, s);
-            kMmas[code](m, act, count, tile, splits, accum, s);
-            epilogue_mode(m, act, accum, y_bytes + size_t(b) * m.rows * out_elem, mode, count, splits, s);
+            kMmas[code](m, act, count, plan.tile, plan.splits, accum, s);
+            epilogue_mode(m, act, accum, y_bytes + size_t(b) * m.rows * out_elem, mode, count, plan.splits, s);
         }
     }
-    if (owned) owned->release();
+    scratch.release();
+}
+
+size_t dense_workspace_bytes(const Mat & m, int n, bool has_shared_act) {
+    if (n <= 0) return 0;
+    const auto [blocks, first] = output_blocks_of(m);
+    if (first || blocks.rows != m.rows) {
+        const int chunk = std::min(prefill_tile(n), n);
+        const size_t tmp_bytes = fitq_align16(size_t(chunk) * size_t(blocks.rows) * sizeof(float));
+        return 16u + tmp_bytes + dense_workspace_bytes(blocks, chunk, has_shared_act);
+    }
+    if (block_in(m.layout) == 1) {
+        return 16u + fitq_align16(size_t(m.rows) * size_t(m.cols) * sizeof(float));
+    }
+    if (use_i8_cublas(m, n)) {
+        const int cap = i8_chunk_size(m.rows, n);
+        return 16u + fitq_align16(size_t(m.rows) * size_t(m.cols)) + 256u + kLtWsBytes +
+               (has_shared_act ? 0 : fitq_act_buf_bytes(m.cols, cap)) +
+               fitq_align16(size_t(cap) * size_t(m.rows) * sizeof(int));
+    }
+    const bool plain8 = m.type == GGML_FITQ_PLAIN8;
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(m.p) & 15u) == 0;
+    return dense_mma_workspace_bytes(m.rows, m.cols, n, plain8, aligned16, block_out(m.layout) == 1, has_shared_act);
+}
+
+void project_a8_dense(const Mat & m, const float * x, void * y, A8OutMode mode, int n, cudaStream_t s,
+                      void * workspace = nullptr, const A8Act * shared_act = nullptr) {
+    if (n <= 0) return;
+    if (shared_act) check_act_ptrs(*shared_act);
+    if (!y) throw std::runtime_error("FITQ: null output pointer");
+    const auto [blocks, first] = output_blocks_of(m);
+    if (!first && blocks.rows == m.rows) {
+        multiply_dense(m, x, y, mode, n, s, workspace, shared_act);
+        return;
+    }
+    if ((!shared_act || block_in(blocks.layout) == 1) && !x) throw std::runtime_error("FITQ: null input pointer");
+    const size_t out_elem = a8_out_elem_bytes(mode);
+    const int chunk = std::min(prefill_tile(n), n);
+    const size_t dst_bytes = size_t(m.rows) * out_elem, src_bytes = size_t(blocks.rows) * out_elem;
+    const size_t tmp_bytes = fitq_align16(size_t(chunk) * size_t(blocks.rows) * sizeof(float));
+    const size_t need = dense_workspace_bytes(m, n, shared_act != nullptr);
+    Scratch scratch(workspace, need, s);
+    char * aligned = align_ptr(scratch.as<char>(), 16u);
+    char * tmp = aligned;
+    void * inner_ws = aligned + tmp_bytes;
+    auto * y_bytes = static_cast<char *>(y);
+    for (int b = 0; b < n; b += chunk) {
+        const int count = std::min(chunk, n - b);
+        A8Act sub{};
+        if (shared_act) sub = slice_act(*shared_act, m.cols, b);
+        const float * x_chunk = (shared_act && block_in(blocks.layout) > 1) ? nullptr : x + size_t(b) * m.cols;
+        multiply_dense(blocks, x_chunk, tmp, mode, count, s, inner_ws, shared_act ? &sub : nullptr);
+        check_cuda(cudaMemcpy2DAsync(y_bytes + size_t(b) * dst_bytes, dst_bytes, tmp + size_t(first) * out_elem, src_bytes,
+                                     dst_bytes, count, cudaMemcpyDeviceToDevice, s));
+    }
+    scratch.release();
 }
 
 FitqMat checked_header(std::span<const char> raw, uint32_t type, int rows, int cols) {
@@ -190,21 +239,26 @@ Mat load_dense_matrix(const WeightFormat & format, uint32_t type, const std::vec
     const size_t scales = sizeof hdr + hdr.sign_bytes;
     const size_t end = fitq_stream_offset(hdr, false);
     const size_t stream = fitq_stream_offset(hdr, true);
-    const char * src = raw.data() + end;
-    std::vector<char> repacked(stream + hdr.stream_bytes);
-    std::memcpy(repacked.data(), raw.data(), end);
-    char * dst = repacked.data() + stream;
-    if (hdr.code == GGML_FITQ_PLAIN8 - GGML_FITQ_T2) {
-        std::memcpy(dst, src, hdr.stream_bytes);
+    const char * device = nullptr;
+    if (hdr.code == kFitqCodePlain8 && stream == end) {
+        device = static_cast<const char *>(up(raw.data(), raw.size()));
     } else {
-        // File [output tile][K tile] -> [K tile][output tile].
-        const int nt = rows / 16, kt = cols / 16;
-        const size_t tile_bytes = hdr.stream_bytes / (size_t(nt) * kt);
-        for (int k = 0; k < kt; ++k)
-            for (int r = 0; r < nt; ++r)
-                std::memcpy(dst + (size_t(k) * nt + r) * tile_bytes, src + (size_t(r) * kt + k) * tile_bytes, tile_bytes);
+        const char * src = raw.data() + end;
+        std::vector<char> repacked(stream + hdr.stream_bytes);
+        std::memcpy(repacked.data(), raw.data(), end);
+        char * dst = repacked.data() + stream;
+        if (hdr.code == kFitqCodePlain8) {
+            std::memcpy(dst, src, hdr.stream_bytes);
+        } else {
+            // File [output tile][K tile] -> [K tile][output tile].
+            const int nt = rows / 16, kt = cols / 16;
+            const size_t tile_bytes = hdr.stream_bytes / (size_t(nt) * kt);
+            for (int k = 0; k < kt; ++k)
+                for (int r = 0; r < nt; ++r)
+                    std::memcpy(dst + (size_t(k) * nt + r) * tile_bytes, src + (size_t(r) * kt + k) * tile_bytes, tile_bytes);
+        }
+        device = static_cast<const char *>(up(repacked.data(), repacked.size()));
     }
-    const auto * device = static_cast<const char *>(up(repacked.data(), repacked.size()));
     if (!device) throw std::runtime_error(std::string(format.name()) + ": upload returned no device storage");
     if (reinterpret_cast<uintptr_t>(device) & 15u)
         throw std::runtime_error(std::string(format.name()) + ": upload returned unaligned device storage");
@@ -296,16 +350,6 @@ public:
                     void * workspace, const A8Act * shared_act) const override {
         project_a8_dense(m, x, y, mode, tokens, s, workspace, shared_act);
     }
-    void matvec_a8(const Mat & m, const float * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
-        project_a8_dense(m, x, y, A8OutMode::BF16, n, s);
-    }
-    void matvec_a8_f32(const Mat & m, const float * x, float * y, int n, cudaStream_t s) const override {
-        project_a8_dense(m, x, y, A8OutMode::F32, n, s);
-    }
-    bool gemm_a8_f32(const Mat & m, const float * x, float * y, int n, cudaStream_t s) const override {
-        project_a8_dense(m, x, y, A8OutMode::F32, n, s);
-        return true;
-    }
     std::vector<char> slice_host_rows(const char * raw, size_t bytes, const uint32_t * ids, size_t count) const override {
         if (!plain8()) return WeightFormat::slice_host_rows(raw, bytes, ids, count);
         if ((!raw && bytes) || (!ids && count)) throw std::runtime_error("FITQ draft head: null source or row list");
@@ -332,70 +376,6 @@ public:
 };
 
 } // namespace
-
-namespace fitq {
-
-size_t dense_workspace_bytes(const Mat & m, int n, bool has_shared_act) {
-    if (n <= 0) return 0;
-    const auto [blocks, first] = output_blocks_of(m);
-    if (first || blocks.rows != m.rows) {
-        const int chunk = std::min(prefill_tile(n), n);
-        const size_t tmp_bytes = fitq_align16(size_t(chunk) * size_t(blocks.rows) * sizeof(float));
-        return 16u + tmp_bytes + dense_workspace_bytes(blocks, chunk, has_shared_act);
-    }
-    if (block_in(m.layout) == 1) {
-        return 16u + fitq_align16(size_t(m.rows) * size_t(m.cols) * sizeof(float));
-    }
-    if (use_i8_cublas(m, n)) {
-        const int cap = i8_chunk_size(m.rows, n);
-        return 16u + fitq_align16(size_t(m.rows) * size_t(m.cols)) + 256u + kLtWsBytes +
-               (has_shared_act ? 0 : fitq_act_buf_bytes(m.cols, cap)) +
-               fitq_align16(size_t(cap) * size_t(m.rows) * sizeof(int));
-    }
-    const bool plain8 = m.type == GGML_FITQ_PLAIN8;
-    const bool aligned16 = (reinterpret_cast<uintptr_t>(m.p) & 15u) == 0;
-    return dense_mma_workspace_bytes(m.rows, m.cols, n, plain8, aligned16, block_out(m.layout) == 1, has_shared_act);
-}
-
-void project_a8_dense(const Mat & m, const float * x, void * y, A8OutMode mode, int n, cudaStream_t s,
-                      void * workspace, const A8Act * shared_act) {
-    if (n <= 0) return;
-    if (shared_act) check_act_ptrs(*shared_act);
-    if (!y) throw std::runtime_error("FITQ: null output pointer");
-    const auto [blocks, first] = output_blocks_of(m);
-    if (!first && blocks.rows == m.rows) {
-        multiply_dense(m, x, y, mode, n, s, workspace, shared_act);
-        return;
-    }
-    if ((!shared_act || block_in(blocks.layout) == 1) && !x) throw std::runtime_error("FITQ: null input pointer");
-    const size_t out_elem = (mode == A8OutMode::F32 || mode == A8OutMode::BF16AsF32) ? sizeof(float) : sizeof(__nv_bfloat16);
-    const int chunk = std::min(prefill_tile(n), n);
-    const size_t dst_bytes = size_t(m.rows) * out_elem, src_bytes = size_t(blocks.rows) * out_elem;
-    const size_t tmp_bytes = fitq_align16(size_t(chunk) * size_t(blocks.rows) * sizeof(float));
-    const size_t need = dense_workspace_bytes(m, n, shared_act != nullptr);
-    std::unique_ptr<Scratch> owned;
-    char * ws = static_cast<char *>(workspace);
-    if (!ws && need) {
-        owned = std::make_unique<Scratch>(need, s);
-        ws = owned->as<char>();
-    }
-    char * aligned = align_ptr(ws, 16u);
-    char * tmp = aligned;
-    void * inner_ws = aligned + tmp_bytes;
-    auto * y_bytes = static_cast<char *>(y);
-    for (int b = 0; b < n; b += chunk) {
-        const int count = std::min(chunk, n - b);
-        A8Act sub{};
-        if (shared_act) sub = slice_act(*shared_act, m.cols, b);
-        const float * x_chunk = (shared_act && block_in(blocks.layout) > 1) ? nullptr : x + size_t(b) * m.cols;
-        multiply_dense(blocks, x_chunk, tmp, mode, count, s, inner_ws, shared_act ? &sub : nullptr);
-        check_cuda(cudaMemcpy2DAsync(y_bytes + size_t(b) * dst_bytes, dst_bytes, tmp + size_t(first) * out_elem, src_bytes,
-                                     dst_bytes, count, cudaMemcpyDeviceToDevice, s));
-    }
-    if (owned) owned->release();
-}
-
-} // namespace fitq
 
 namespace formats {
 

@@ -58,7 +58,7 @@ struct WeightFormat {
     virtual void matvec(const Mat &, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t) const = 0;
     virtual void matvec_f32(const Mat &, const __half * x, float * y, int n, cudaStream_t) const;
     // Dynamic per-token INT8 activation path (FITQ A8): engines share one activation across matrices with equal
-    // a8_input_key() and dispatch every dense projection through project_a8() / matvec_a8*() without naming the format.
+    // a8_input_key() and dispatch every dense projection through project_a8() without naming the format.
     virtual bool has_a8() const { return false; }
     virtual size_t a8_act_bytes(int /*cols*/, int /*tokens*/) const { return 0; }
     virtual A8Act a8_act_view(void * /*buf*/, int /*cols*/, int /*tokens*/) const;
@@ -66,13 +66,10 @@ struct WeightFormat {
     virtual void act_a8(const Mat &, const float *, int tokens, int cols, A8Act, cudaStream_t) const;
     // Workspace bytes for project_a8(). Monotonic upper bound over 1..tokens so a caller reserving once for max_tokens
     // may reuse it for any narrower call; passing workspace != nullptr of at least this size performs zero allocations
-    // (required inside CUDA graph capture). Calling project_a8(..., nullptr) or matvec_a8*() uses stream scratch outside capture.
+    // (required inside CUDA graph capture). Calling project_a8(..., nullptr) uses stream scratch outside capture.
     virtual size_t a8_workspace_bytes(const Mat &, int /*tokens*/, bool /*has_shared_act*/ = false) const { return 0; }
     virtual void project_a8(const Mat &, const float * /*x*/, void * /*y*/, A8OutMode, int /*tokens*/, cudaStream_t,
                             void * /*workspace*/ = nullptr, const A8Act * /*shared_act*/ = nullptr) const;
-    virtual void matvec_a8(const Mat &, const float *, __nv_bfloat16 *, int, cudaStream_t) const;
-    virtual void matvec_a8_f32(const Mat &, const float *, float *, int, cudaStream_t) const;
-    virtual bool gemm_a8_f32(const Mat &, const float *, float *, int, cudaStream_t) const { return false; }
     // Extract a subset of rows (in caller order) from a host payload before load() (e.g. a draft-vocabulary sub-head).
     virtual std::vector<char> slice_host_rows(const char * /*raw*/, size_t /*bytes*/, const uint32_t * /*ids*/, size_t /*count*/) const;
     // Output rows ldy apart (y [n][ldy], first m.rows written); false: not supported (callers copy instead).

@@ -77,7 +77,7 @@ int main() {
         } catch (const std::exception & e) { for (void * p : keep) cudaFree(p); continue; }
         const bool a8 = m.fmt->has_a8();
         try {  // a format without a kernel on this GPU (sm < 80: the MMA-only formats) says so on its first launch
-            if (a8) m.fmt->matvec_a8_f32(m, dxf, y2, 1, nullptr);
+            if (a8) m.fmt->project_a8(m, dxf, y2, A8OutMode::F32, 1, nullptr);
             else m.fmt->matvec_f32(m, dx, y2, 1, nullptr);
             check(cudaDeviceSynchronize());
         } catch (const std::exception & e) {
@@ -88,13 +88,13 @@ int main() {
         }
         const int step = m.fmt->max_matvec_cols(), claim = m.fmt->max_exact_cols();
         auto run_one = [&](int n, float * y) {
-            if (a8) m.fmt->matvec_a8_f32(m, dxf, y, n, nullptr);
+            if (a8) m.fmt->project_a8(m, dxf, y, A8OutMode::F32, n, nullptr);
             else m.fmt->matvec_f32(m, dx, y, n, nullptr);
         };
         auto per_step = [&](int n) {
             for (int b0 = 0; b0 < n; b0 += step) {
                 const int cnt = std::min(step, n - b0);
-                if (a8) m.fmt->matvec_a8_f32(m, dxf + size_t(b0) * cols, y2 + size_t(b0) * rows, cnt, nullptr);
+                if (a8) m.fmt->project_a8(m, dxf + size_t(b0) * cols, y2 + size_t(b0) * rows, A8OutMode::F32, cnt, nullptr);
                 else m.fmt->matvec_f32(m, dx + size_t(b0) * cols, y2 + size_t(b0) * rows, cnt, nullptr);
             }
         };

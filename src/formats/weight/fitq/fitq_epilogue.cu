@@ -5,15 +5,6 @@
 namespace tqllm::fitq {
 namespace {
 
-__device__ __forceinline__ void store_out(void * out, size_t idx, float value, A8OutMode mode) {
-    switch (mode) {
-        case A8OutMode::F32:         static_cast<float *>(out)[idx] = value; break;
-        case A8OutMode::BF16:        static_cast<__nv_bfloat16 *>(out)[idx] = __float2bfloat16_rn(value); break;
-        case A8OutMode::BF16AsF32:   static_cast<float *>(out)[idx] = __bfloat162float(__float2bfloat16_rn(value)); break;
-        case A8OutMode::F16FromBf16: static_cast<__half *>(out)[idx] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(value))); break;
-    }
-}
-
 // Fast register-shuffle epilogue for block_out <= 128 (all real FITQ matrices: 1 or 128).
 // One warp handles 128 rows (4 consecutive rows per lane), zero shared memory, zero CTA barriers.
 __global__ void fitq_epilogue_reg_k(Mat m, A8Act act, const int * __restrict__ sums, void * out, A8OutMode mode,

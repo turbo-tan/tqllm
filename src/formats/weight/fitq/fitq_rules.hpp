@@ -44,16 +44,28 @@ constexpr size_t fitq_act_buf_bytes(int cols, int cap) {
                         size_t(cap) * sum_stride(cols) * sizeof(int));
 }
 
+struct MmaPlan {
+    bool use_p8_gemv = false, fused_p8 = false;
+    int tile = 8, cap = 0, splits = 1;
+};
+
+constexpr MmaPlan plan_dense_mma(int rows, int cols, int n, bool plain8, bool aligned16, bool rot_out_one) {
+    MmaPlan p{};
+    if (n <= 0) return p;
+    p.use_p8_gemv = plain8 && n <= 8 && aligned16 && (cols & 15) == 0;
+    p.fused_p8 = p.use_p8_gemv && rot_out_one;
+    p.tile = prefill_tile(n);
+    p.cap = n < p.tile ? n : p.tile;
+    p.splits = p.use_p8_gemv ? 1 : split_k(cols, rows, n);
+    return p;
+}
+
 constexpr size_t exact_mma_workspace_bytes(int rows, int cols, int n, bool plain8, bool aligned16,
                                            bool rot_out_one, bool has_shared_act) {
     if (n <= 0) return 0;
-    const bool use_p8_gemv = plain8 && n <= 8 && aligned16 && (cols & 15) == 0;
-    const bool fused_p8 = use_p8_gemv && rot_out_one;
-    const int tile = prefill_tile(n);
-    const int cap = n < tile ? n : tile;
-    const int splits = use_p8_gemv ? 1 : split_k(cols, rows, n);
-    const size_t body = (has_shared_act ? 0 : fitq_act_buf_bytes(cols, cap)) +
-                        (fused_p8 ? 0 : fitq_align16(size_t(cap) * size_t(rows) * size_t(splits) * sizeof(int)));
+    const auto p = plan_dense_mma(rows, cols, n, plain8, aligned16, rot_out_one);
+    const size_t body = (has_shared_act ? 0 : fitq_act_buf_bytes(cols, p.cap)) +
+                        (p.fused_p8 ? 0 : fitq_align16(size_t(p.cap) * size_t(rows) * size_t(p.splits) * sizeof(int)));
     return body ? 16u + body : 0;
 }
 

@@ -3,19 +3,10 @@
 namespace tqllm::fitq {
 namespace {
 
-__device__ __forceinline__ uint4 load_x16(const int8_t * base, size_t off, bool vec16, bool vec4) {
+__device__ __forceinline__ uint4 load_x16(const int8_t * base, size_t off, bool vec16) {
     if (vec16) return __ldg(reinterpret_cast<const uint4 *>(base + off));
-    if (vec4) {
-        const auto * p = reinterpret_cast<const uint32_t *>(base + off);
-        return make_uint4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
-    }
-    uint32_t w[4];
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const auto * b = reinterpret_cast<const uint8_t *>(base + off + size_t(4 * k));
-        w[k] = uint32_t(b[0]) | (uint32_t(b[1]) << 8) | (uint32_t(b[2]) << 16) | (uint32_t(b[3]) << 24);
-    }
-    return make_uint4(w[0], w[1], w[2], w[3]);
+    const auto * p = reinterpret_cast<const uint32_t *>(base + off);
+    return make_uint4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
 }
 
 // Coalesced plain8 dp4a GEMV for small batches (1..8 tokens):
@@ -34,7 +25,6 @@ __global__ void __launch_bounds__(128) fitq_p8_gemv_k(Mat m, A8Act act, int toke
     const size_t x_stride = size_t(act_stride(m.cols));
     const auto * w_row = reinterpret_cast<const uint4 *>(static_cast<const char *>(m.p) + size_t(row) * m.cols);
     const bool x_vec16 = (reinterpret_cast<uintptr_t>(act.q) & 15u) == 0;
-    const bool x_vec4 = (reinterpret_cast<uintptr_t>(act.q) & 3u) == 0;
 
     int acc[MaxTok] = {};
     for (int i = lane; i < n16; i += 32) {
@@ -46,7 +36,7 @@ __global__ void __launch_bounds__(128) fitq_p8_gemv_k(Mat m, A8Act act, int toke
         #pragma unroll
         for (int t = 0; t < MaxTok; ++t) {
             if (MaxTok == 1 || t < tokens) {
-                const uint4 xv = load_x16(act.q, size_t(t) * x_stride + size_t(i) * 16u, x_vec16, x_vec4);
+                const uint4 xv = load_x16(act.q, size_t(t) * x_stride + size_t(i) * 16u, x_vec16);
                 acc[t] = __dp4a(int(w0), int(xv.x), acc[t]);
                 acc[t] = __dp4a(int(w1), int(xv.y), acc[t]);
                 acc[t] = __dp4a(int(w2), int(xv.z), acc[t]);
@@ -72,13 +62,7 @@ __global__ void __launch_bounds__(128) fitq_p8_gemv_k(Mat m, A8Act act, int toke
                 if (MaxTok == 1 || t < tokens) {
                     const float step = __fdiv_rn(__ldg(act.amax + t), 127.f);
                     const float val = __fmul_rn(__fmul_rn(float(acc[t]), step), scale);
-                    const size_t idx = size_t(t) * m.rows + row;
-                    switch (mode) {
-                        case A8OutMode::F32:         static_cast<float *>(out)[idx] = val; break;
-                        case A8OutMode::BF16:        static_cast<__nv_bfloat16 *>(out)[idx] = __float2bfloat16_rn(val); break;
-                        case A8OutMode::BF16AsF32:   static_cast<float *>(out)[idx] = __bfloat162float(__float2bfloat16_rn(val)); break;
-                        case A8OutMode::F16FromBf16: static_cast<__half *>(out)[idx] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(val))); break;
-                    }
+                    store_out(out, size_t(t) * m.rows + row, val, mode);
                 }
             }
         } else {

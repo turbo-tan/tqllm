@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fitq_mat.hpp"
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -8,11 +9,8 @@ namespace tqllm::fitq {
 struct DeviceCode { int state, coarse, fine, mul_coarse, mul_fine; };
 
 __host__ __device__ constexpr DeviceCode device_code(int code) {
-    constexpr DeviceCode codes[] = {
-        {32, 8, 0, 0, 0}, {32, 10, 0, 0, 0}, {32, 12, 0, 0, 0},
-        {24, 6, 2, 1, 4}, {32, 8, 2, 1, 4}, {32, 8, 3, 4, 7}, {32, 8, 4, 4, 3},
-    };
-    return codes[code];
+    const auto & s = kFitqCodes[code];
+    return {s.state_bits, s.step_bits - 4 * s.fine_bits, s.fine_bits, s.coarse_scale, s.fine_scale};
 }
 
 template<int Code> inline constexpr int tile_words = 2 * (device_code(Code).coarse + 4 * device_code(Code).fine);
@@ -71,16 +69,13 @@ __device__ __forceinline__ uint32_t decode4(const uint32_t * words, int step, in
     const uint32_t state = window<c.state, Ring>(words, bits, (step + 1) * c.coarse);
     const uint32_t phase = uint32_t(step) & 3u;
     if constexpr (!c.fine) {
-        constexpr uint32_t mix[] = {0x229c08b7u, 0x1721c301u, 0x1cbe79b1u, 0xef93fdedu};
-        const uint32_t x = state * mix[phase];
+        const uint32_t x = state * fitq_mix(phase);
         return x + (x & 0x87878787u) * 17u;
     } else {
-        constexpr uint32_t lo[] = {0xa4b0a0d3u, 0x56a38bfbu, 0x67bc822du, 0xed744423u};
-        constexpr uint32_t hi[] = {0xca260199u, 0xe0a3bae7u, 0x30541ca5u, 0x6764aa37u};
         constexpr uint32_t mask = 0x0f0f0f0fu;
-        const uint32_t x = state * lo[phase];
+        const uint32_t x = state * fitq_split_lo(phase);
         uint32_t coarse = (x & mask) + ((x >> 4) & mask);
-        if constexpr (c.state == 32) coarse += (state * hi[phase]) & mask;
+        if constexpr (c.state == 32) coarse += (state * fitq_split_hi(phase)) & mask;
         return uint32_t(c.mul_coarse) * coarse + uint32_t(c.mul_fine) * fine_lanes<c.fine>(words + (bits + 31) / 32, step);
     }
 }
@@ -117,14 +112,11 @@ struct WarpTileDecoder {
 
         const uint32_t phase = lane & 3u;
         if constexpr (!c.fine) {
-            constexpr uint32_t mix[4] = {0x229c08b7u, 0x1721c301u, 0x1cbe79b1u, 0xef93fdedu};
-            k0 = mix[phase];
+            k0 = fitq_mix(phase);
             k1 = 0u;
         } else {
-            constexpr uint32_t lo[4] = {0xa4b0a0d3u, 0x56a38bfbu, 0x67bc822du, 0xed744423u};
-            constexpr uint32_t hi[4] = {0xca260199u, 0xe0a3bae7u, 0x30541ca5u, 0x6764aa37u};
-            k0 = lo[phase];
-            k1 = hi[phase];
+            k0 = fitq_split_lo(phase);
+            k1 = fitq_split_hi(phase);
             if constexpr (c.fine == 2) {
                 constexpr uint32_t fbase = single_load ? wc : 0u;
                 f_idx0_a = fbase + (lane >> 2);

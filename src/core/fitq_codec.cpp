@@ -34,8 +34,7 @@ uint32_t state_window(Bytes stream, unsigned bits, unsigned end, unsigned state_
 }
 
 uint32_t syav(uint32_t state, unsigned phase) {
-    constexpr uint32_t multiplier[] = {0x229c08b7, 0x1721c301, 0x1cbe79b1, 0xef93fded};
-    const uint32_t mixed = state * multiplier[phase];
+    const uint32_t mixed = state * fitq_mix(phase);
     return (mixed & 0x87878787u) * 0x11u + mixed;
 }
 
@@ -56,13 +55,11 @@ uint32_t fine_word(Bytes fine, unsigned step, unsigned bits) {
 }
 
 uint32_t split_word(const CodeType & code, uint32_t state, unsigned step, Bytes fine) {
-    constexpr uint32_t k0[] = {0xa4b0a0d3, 0x56a38bfb, 0x67bc822d, 0xed744423};
-    constexpr uint32_t k1[] = {0xca260199, 0xe0a3bae7, 0x30541ca5, 0x6764aa37};
     constexpr uint32_t nibbles = 0x0f0f0f0fu;
     const unsigned phase = step % 4;
-    const uint32_t a = state * k0[phase];
+    const uint32_t a = state * fitq_split_lo(phase);
     uint32_t coarse = (a & nibbles) + ((a >> 4) & nibbles);
-    if (code.state_bits == 32) coarse += (state * k1[phase]) & nibbles; // Q3, vs Q2's two nibbles
+    if (code.state_bits == 32) coarse += (state * fitq_split_hi(phase)) & nibbles; // Q3, vs Q2's two nibbles
     return code.coarse_scale * coarse + code.fine_scale * fine_word(fine, step, code.fine_bits);
 }
 
@@ -159,21 +156,20 @@ void reconstruct_blocks(std::span<float> rows, size_t width, size_t rot_in, size
     }
 }
 
-constexpr std::array<std::string_view, 7> kCodeNames = {"t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6"};
+constexpr std::array<CodeType, 7> make_code_table() {
+    std::array<CodeType, 7> out{};
+    for (size_t i = 0; i < 7; ++i) {
+        const auto & s = kFitqCodes[i];
+        out[i] = {s.name, s.state_bits, s.step_bits, s.fine_bits, s.coarse_scale, s.fine_scale, s.centre};
+    }
+    return out;
+}
+constexpr auto kCodeTable = make_code_table();
 
 } // namespace
 
 const CodeType * find_code(std::string_view name) {
-    static constexpr CodeType types[] = {
-        {"t2",   32,  8, 0, 0, 0, 126.35546875f},
-        {"t2p5", 32, 10, 0, 0, 0, 126.35546875f},
-        {"t3",   32, 12, 0, 0, 0, 126.35546875f},
-        {"t3p5", 24, 14, 2, 1, 4, 21.0f},
-        {"t4",   32, 16, 2, 1, 4, 28.5f},
-        {"t5",   32, 20, 3, 4, 7, 114.5f},
-        {"t6",   32, 24, 4, 4, 3, 112.5f},
-    };
-    for (const auto & type : types) {
+    for (const auto & type : kCodeTable) {
         if (type.name == name) return &type;
     }
     return nullptr;
@@ -308,9 +304,9 @@ std::vector<char> pack_matrix_payload(const File & file, const Record & record) 
     }
     uint8_t code = kFitqCodePlain8;
     if (!plain8) {
-        const auto it = std::ranges::find(kCodeNames, record.code);
-        if (it == kCodeNames.end()) detail::refuse(field + ".code", "unknown FITQ code");
-        code = uint8_t(it - kCodeNames.begin());
+        const auto it = std::ranges::find(kFitqCodes, record.code, &FitqCodeSpec::name);
+        if (it == std::end(kFitqCodes)) detail::refuse(field + ".code", "unknown FITQ code");
+        code = uint8_t(it - std::begin(kFitqCodes));
     }
     Bytes in_signs{};
     if (record.sign_in) {
@@ -385,7 +381,7 @@ void decode_mat_original(uint8_t expected_code, std::span<const char> raw, int64
     if (hdr.row_scale_bytes != uint64_t(rows) * 2) invalid("row_scale_bytes");
     if (!std::isfinite(hdr.unit) || hdr.unit <= 0 || (plain8 && hdr.unit != 1.f)) invalid("unit");
     if (!std::isfinite(hdr.centre) || hdr.centre != fitq_code_centre(hdr.code)) invalid("centre");
-    const CodeType * code = plain8 ? nullptr : find_code(kCodeNames[hdr.code]);
+    const CodeType * code = plain8 ? nullptr : &kCodeTable[hdr.code];
     const size_t tile_bytes = plain8 ? 0 : ring_bytes(*code, 256);
     const uint64_t expected_streams = plain8 ? uint64_t(rows) * uint64_t(cols)
                                              : (uint64_t(rows) / 16) * (uint64_t(cols) / 16) * tile_bytes;

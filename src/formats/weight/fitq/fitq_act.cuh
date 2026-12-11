@@ -12,6 +12,49 @@ __device__ __forceinline__ float prep_in_elem(float raw, const uint8_t * signs, 
     return block == 1 ? v : signed_value(__fmul_rn(v, gain), signs, c);
 }
 
+template<class T>
+__device__ __forceinline__ float4 load_prep_fwht4(const T * in, int c0, bool in_vec, const uint8_t * signs,
+                                                  int block, float gain, int lane, int reg_block) {
+    float r0, r1, r2, r3;
+    if (in_vec) {
+        if constexpr (sizeof(T) == 4) {
+            const float4 f = *reinterpret_cast<const float4 *>(in + c0);
+            r0 = f.x; r1 = f.y; r2 = f.z; r3 = f.w;
+        } else {
+            const uint2 u = *reinterpret_cast<const uint2 *>(in + c0);
+            const __half2 h0 = *reinterpret_cast<const __half2 *>(&u.x);
+            const __half2 h1 = *reinterpret_cast<const __half2 *>(&u.y);
+            r0 = __low2float(h0); r1 = __high2float(h0);
+            r2 = __low2float(h1); r3 = __high2float(h1);
+        }
+    } else {
+        r0 = activation_float(in[c0 + 0]); r1 = activation_float(in[c0 + 1]);
+        r2 = activation_float(in[c0 + 2]); r3 = activation_float(in[c0 + 3]);
+    }
+    float v0 = prep_in_elem(r0, signs, block, gain, c0 + 0);
+    float v1 = prep_in_elem(r1, signs, block, gain, c0 + 1);
+    float v2 = prep_in_elem(r2, signs, block, gain, c0 + 2);
+    float v3 = prep_in_elem(r3, signs, block, gain, c0 + 3);
+    if (reg_block > 1) fwht_warp_le128(v0, v1, v2, v3, lane, reg_block);
+    return make_float4(v0, v1, v2, v3);
+}
+
+__device__ __forceinline__ void quant_store_sum4(float4 f, float inv, uint32_t * q32, int c0, int * sums,
+                                                 int group, bool ok, int lane) {
+    const int q0 = __float2int_rn(fminf(127.f, fmaxf(-127.f, __fmul_rn(f.x, inv))));
+    const int q1 = __float2int_rn(fminf(127.f, fmaxf(-127.f, __fmul_rn(f.y, inv))));
+    const int q2 = __float2int_rn(fminf(127.f, fmaxf(-127.f, __fmul_rn(f.z, inv))));
+    const int q3 = __float2int_rn(fminf(127.f, fmaxf(-127.f, __fmul_rn(f.w, inv))));
+    if (ok) {
+        q32[c0 >> 2] = (uint32_t(q0 & 255)) | (uint32_t(q1 & 255) << 8) |
+                       (uint32_t(q2 & 255) << 16) | (uint32_t(q3 & 255) << 24);
+    }
+    int sum = q0 + q1 + q2 + q3;
+    #pragma unroll
+    for (int step = 16; step > 0; step >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, step);
+    if (ok && lane == 0) sums[group] = sum;
+}
+
 // One 256-thread block owns a complete vector, so the amax covers all rotation blocks.
 // When cols is a multiple of 128, stages 1..min(block,128) run purely in warp registers
 // with zero shared-memory traffic and zero barriers; remaining stages (for block > 128)
@@ -35,32 +78,9 @@ __device__ void activate_row(const T * in, int cols, const uint8_t * signs, int 
                 const int g = (it << 3) + warp;
                 const bool ok = g < ng;
                 const int sg = ok ? g : 0;
-                const int c0 = (sg << 7) + (lane << 2);
-                float r0, r1, r2, r3;
-                if (in_vec) {
-                    if constexpr (sizeof(T) == 4) {
-                        const float4 f = *reinterpret_cast<const float4 *>(in + c0);
-                        r0 = f.x; r1 = f.y; r2 = f.z; r3 = f.w;
-                    } else {
-                        const uint2 u = *reinterpret_cast<const uint2 *>(in + c0);
-                        const __half2 h0 = *reinterpret_cast<const __half2 *>(&u.x);
-                        const __half2 h1 = *reinterpret_cast<const __half2 *>(&u.y);
-                        r0 = __low2float(h0); r1 = __high2float(h0);
-                        r2 = __low2float(h1); r3 = __high2float(h1);
-                    }
-                } else {
-                    r0 = activation_float(in[c0 + 0]); r1 = activation_float(in[c0 + 1]);
-                    r2 = activation_float(in[c0 + 2]); r3 = activation_float(in[c0 + 3]);
-                }
-                float v0 = prep_in_elem(r0, signs, block, gain, c0 + 0);
-                float v1 = prep_in_elem(r1, signs, block, gain, c0 + 1);
-                float v2 = prep_in_elem(r2, signs, block, gain, c0 + 2);
-                float v3 = prep_in_elem(r3, signs, block, gain, c0 + 3);
-                if (block > 1) fwht_warp_le128(v0, v1, v2, v3, lane, block);
-                rbuf[it] = make_float4(v0, v1, v2, v3);
-                if (ok) {
-                    peak = fmaxf(peak, fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
-                }
+                const float4 v = load_prep_fwht4(in, (sg << 7) + (lane << 2), in_vec, signs, block, gain, lane, block);
+                rbuf[it] = v;
+                if (ok) peak = fmaxf(peak, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
             }
         }
     } else if (smem_vec) {
@@ -69,34 +89,11 @@ __device__ void activate_row(const T * in, int cols, const uint8_t * signs, int 
         const int reg_block = block < 128 ? block : 128;
         const bool in_vec = (reinterpret_cast<uintptr_t>(in) & (sizeof(T) == 4 ? 15u : 7u)) == 0;
         auto do_group = [&](int g, bool ok) {
-            const int sg = ok ? g : 0;
-            const int c0 = (sg << 7) + (lane << 2);
-            float r0, r1, r2, r3;
-            if (in_vec) {
-                if constexpr (sizeof(T) == 4) {
-                    const float4 f = *reinterpret_cast<const float4 *>(in + c0);
-                    r0 = f.x; r1 = f.y; r2 = f.z; r3 = f.w;
-                } else {
-                    const uint2 u = *reinterpret_cast<const uint2 *>(in + c0);
-                    const __half2 h0 = *reinterpret_cast<const __half2 *>(&u.x);
-                    const __half2 h1 = *reinterpret_cast<const __half2 *>(&u.y);
-                    r0 = __low2float(h0); r1 = __high2float(h0);
-                    r2 = __low2float(h1); r3 = __high2float(h1);
-                }
-            } else {
-                r0 = activation_float(in[c0 + 0]); r1 = activation_float(in[c0 + 1]);
-                r2 = activation_float(in[c0 + 2]); r3 = activation_float(in[c0 + 3]);
-            }
-            float v0 = prep_in_elem(r0, signs, block, gain, c0 + 0);
-            float v1 = prep_in_elem(r1, signs, block, gain, c0 + 1);
-            float v2 = prep_in_elem(r2, signs, block, gain, c0 + 2);
-            float v3 = prep_in_elem(r3, signs, block, gain, c0 + 3);
-            if (reg_block > 1) fwht_warp_le128(v0, v1, v2, v3, lane, reg_block);
+            const int c0 = ((ok ? g : 0) << 7) + (lane << 2);
+            const float4 v = load_prep_fwht4(in, c0, in_vec, signs, block, gain, lane, reg_block);
             if (ok) {
-                *reinterpret_cast<float4 *>(x + c0) = make_float4(v0, v1, v2, v3);
-                if (block <= 128) {
-                    peak = fmaxf(peak, fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
-                }
+                *reinterpret_cast<float4 *>(x + c0) = v;
+                if (block <= 128) peak = fmaxf(peak, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
             }
         };
         for (int it = 0; it < full_g; ++it) do_group((it << 3) + warp, true);
@@ -139,21 +136,7 @@ __device__ void activate_row(const T * in, int cols, const uint8_t * signs, int 
         for (int it = 0; it < 5; ++it) {
             if (it < n_iters) {
                 const int group = (it << 3) + warp;
-                const bool ok = group < ng;
-                const int c0 = (group << 7) + (lane << 2);
-                const float4 f = rbuf[it];
-                const int q0 = __float2int_rn(fminf(127.f, fmaxf(-127.f, __fmul_rn(f.x, inv))));
-                const int q1 = __float2int_rn(fminf(127.f, fmaxf(-127.f, __fmul_rn(f.y, inv))));
-                const int q2 = __float2int_rn(fminf(127.f, fmaxf(-127.f, __fmul_rn(f.z, inv))));
-                const int q3 = __float2int_rn(fminf(127.f, fmaxf(-127.f, __fmul_rn(f.w, inv))));
-                if (ok) {
-                    q32[c0 >> 2] = (uint32_t(q0 & 255)) | (uint32_t(q1 & 255) << 8) |
-                                   (uint32_t(q2 & 255) << 16) | (uint32_t(q3 & 255) << 24);
-                }
-                int sum = q0 + q1 + q2 + q3;
-                #pragma unroll
-                for (int step = 16; step > 0; step >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, step);
-                if (ok && lane == 0) sums[group] = sum;
+                quant_store_sum4(rbuf[it], inv, q32, (group << 7) + (lane << 2), sums, group, group < ng, lane);
             }
         }
     } else if (smem_vec) {
@@ -161,21 +144,8 @@ __device__ void activate_row(const T * in, int cols, const uint8_t * signs, int 
         const int full_g = ng >> 3;
         auto * q32 = reinterpret_cast<uint32_t *>(q);
         auto quant_group = [&](int group, bool ok) {
-            const int sg = ok ? group : 0;
-            const int c0 = (sg << 7) + (lane << 2);
-            const float4 f = *reinterpret_cast<const float4 *>(x + c0);
-            const int q0 = __float2int_rn(fminf(127.f, fmaxf(-127.f, __fmul_rn(f.x, inv))));
-            const int q1 = __float2int_rn(fminf(127.f, fmaxf(-127.f, __fmul_rn(f.y, inv))));
-            const int q2 = __float2int_rn(fminf(127.f, fmaxf(-127.f, __fmul_rn(f.z, inv))));
-            const int q3 = __float2int_rn(fminf(127.f, fmaxf(-127.f, __fmul_rn(f.w, inv))));
-            if (ok) {
-                q32[c0 >> 2] = (uint32_t(q0 & 255)) | (uint32_t(q1 & 255) << 8) |
-                               (uint32_t(q2 & 255) << 16) | (uint32_t(q3 & 255) << 24);
-            }
-            int sum = q0 + q1 + q2 + q3;
-            #pragma unroll
-            for (int step = 16; step > 0; step >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, step);
-            if (ok && lane == 0) sums[group] = sum;
+            const int c0 = ((ok ? group : 0) << 7) + (lane << 2);
+            quant_store_sum4(*reinterpret_cast<const float4 *>(x + c0), inv, q32, c0, sums, group, ok, lane);
         };
         for (int it = 0; it < full_g; ++it) quant_group((it << 3) + warp, true);
         if (ng & 7) {

@@ -18,25 +18,36 @@ inline void check_cuda(cudaError_t result) {
     if (result != cudaSuccess) throw std::runtime_error(std::string("FITQ: ") + cudaGetErrorString(result));
 }
 
+constexpr size_t a8_out_elem_bytes(A8OutMode mode) {
+    return (mode == A8OutMode::F32 || mode == A8OutMode::BF16AsF32) ? sizeof(float) : sizeof(__nv_bfloat16);
+}
+
 // Stream-ordered scratch outside CUDA graph capture (capture must pass a pre-sized workspace).
+// When an external workspace (or zero bytes) is passed, Scratch borrows it with zero CUDA calls.
 class Scratch {
     void * ptr_ = nullptr;
     cudaStream_t stream_;
+    bool owned_ = false;
 public:
-    Scratch(size_t bytes, cudaStream_t stream) : stream_(stream) {
+    Scratch(size_t bytes, cudaStream_t stream) : Scratch(nullptr, bytes, stream) {}
+    Scratch(void * external, size_t bytes, cudaStream_t stream) : ptr_(external), stream_(stream) {
+        if (external || !bytes) return;
         cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
         check_cuda(cudaStreamIsCapturing(stream, &status));
         if (status != cudaStreamCaptureStatusNone)
             throw std::runtime_error("FITQ: pass a workspace (a8_workspace_bytes) inside CUDA graph capture");
         check_cuda(cudaMallocAsync(&ptr_, bytes, stream));
+        owned_ = true;
     }
-    ~Scratch() { if (ptr_) cudaFreeAsync(ptr_, stream_); }
+    ~Scratch() { if (owned_ && ptr_) cudaFreeAsync(ptr_, stream_); }
     Scratch(const Scratch &) = delete;
     Scratch & operator=(const Scratch &) = delete;
     template<class T> T * as() const { return static_cast<T *>(ptr_); }
     void release() {
+        if (!owned_) return;
         void * p = ptr_;
         ptr_ = nullptr;
+        owned_ = false;
         if (p) check_cuda(cudaFreeAsync(p, stream_));
     }
 };
@@ -59,9 +70,6 @@ void p8_gemv(const Mat &, A8Act, int tokens, int * accum, void * out, A8OutMode 
 void dequant_s8(const Mat &, int8_t * dst, cudaStream_t);
 bool gemm_i8_cublas(const int8_t * w8, const int8_t * xq, int rows, int cols, int ldx, int tokens,
                     int * accum, void * ws, size_t ws_bytes, cudaStream_t);
-size_t dense_workspace_bytes(const Mat &, int tokens, bool has_shared_act = false);
-void project_a8_dense(const Mat &, const float * x, void * y, A8OutMode mode, int tokens, cudaStream_t,
-                      void * workspace = nullptr, const A8Act * shared_act = nullptr);
 void activate(const Mat &, const float *, int tokens, A8Act, cudaStream_t);
 void epilogue_mode(const Mat &, A8Act, const int *, void *, A8OutMode mode, int tokens, int splits, cudaStream_t);
 void dequantize(const Mat &, __half *, cudaStream_t);

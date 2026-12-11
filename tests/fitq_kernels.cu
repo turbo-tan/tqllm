@@ -263,7 +263,7 @@ void check_dense(const Dense & d, const Payload & p, std::span<const uint8_t> q,
     Device<float> in(x.size()), out(size_t(widths) * m.rows);
     Device<__nv_bfloat16> narrow(m.rows);
     in.put(x);
-    d.format.matvec_a8_f32(m, in.get(), out.get(), 1, nullptr);
+    d.format.project_a8(m, in.get(), out.get(), A8OutMode::F32, 1, nullptr);
     const auto y = out.read(m.rows);
     const auto expected = reference(p, q, a, m.rows, m.cols, neg);
     double rel = 0, gemm_rel = 0;
@@ -273,7 +273,7 @@ void check_dense(const Dense & d, const Payload & p, std::span<const uint8_t> q,
         require_relative(y, golden, 7e-7, name + " oracle", &oracle_error);
         std::printf("%s: external section 9.3 oracle %.3g max/peak (limit 7e-7)\n", name.c_str(), oracle_error);
     }
-    d.format.matvec_a8(m, in.get(), narrow.get(), 1, nullptr);
+    d.format.project_a8(m, in.get(), narrow.get(), A8OutMode::BF16, 1, nullptr);
     const auto b = narrow.read(m.rows);
     for (int r = 0; r < m.rows; ++r)
         if (std::bit_cast<uint16_t>(b[r]) != bf16_bits(y[r])) throw std::runtime_error(name + ": BF16 store");
@@ -281,11 +281,11 @@ void check_dense(const Dense & d, const Payload & p, std::span<const uint8_t> q,
     if (widths > 1) {
         std::vector<float> one;
         for (int n = 0; n < widths; ++n) {
-            d.format.matvec_a8_f32(m, in.get() + size_t(n) * m.cols, out.get() + size_t(n) * m.rows, 1, nullptr);
+            d.format.project_a8(m, in.get() + size_t(n) * m.cols, out.get() + size_t(n) * m.rows, A8OutMode::F32, 1, nullptr);
         }
         one = out.read(size_t(widths) * m.rows);
         for (int n = 1; n <= widths; ++n) {
-            check(d.format.gemm_a8_f32(m, in.get(), out.get(), n, nullptr), name + " GEMM dispatch");
+            d.format.project_a8(m, in.get(), out.get(), A8OutMode::F32, n, nullptr);
             const auto wide = out.read(size_t(n) * m.rows);
             check(std::equal(wide.begin(), wide.end(), one.begin()), name + ": width-dependent result");
         }
@@ -297,7 +297,7 @@ void check_dense(const Dense & d, const Payload & p, std::span<const uint8_t> q,
                 std::copy_n(x.data() + size_t(i % widths) * m.cols, m.cols, x65.data() + size_t(i) * m.cols);
             Device<float> in65(x65.size()), out65(size_t(big) * m.rows);
             in65.put(x65);
-            check(d.format.gemm_a8_f32(m, in65.get(), out65.get(), big, nullptr), name + " GEMM-65 dispatch");
+            d.format.project_a8(m, in65.get(), out65.get(), A8OutMode::F32, big, nullptr);
             const auto wide65 = out65.read(size_t(big) * m.rows);
             for (int i = 0; i < big; ++i) {
                 const auto got = std::span(wide65).subspan(size_t(i) * m.rows, m.rows);
@@ -474,8 +474,8 @@ void synthetic_check() {
         const auto x = fixed_inputs(cols, 1);
         Device<float> in(x.size()), y_full(rows), y_sub(ids.size());
         in.put(x);
-        full_d.format.matvec_a8_f32(full_d.mat, in.get(), y_full.get(), 1, nullptr);
-        sub_d.format.matvec_a8_f32(sub_d.mat, in.get(), y_sub.get(), 1, nullptr);
+        full_d.format.project_a8(full_d.mat, in.get(), y_full.get(), A8OutMode::F32, 1, nullptr);
+        sub_d.format.project_a8(sub_d.mat, in.get(), y_sub.get(), A8OutMode::F32, 1, nullptr);
         const auto got_full = y_full.read(rows), got_sub = y_sub.read(ids.size());
         for (size_t i = 0; i < ids.size(); ++i) {
             check(got_sub[i] == got_full[ids[i]], "sliced plain8 draft head logit differs from full head");
@@ -511,7 +511,7 @@ void synthetic_check() {
             }
         return ref;
     };
-    d.format.matvec_a8_f32(d.mat, in.get(), y.get(), 1, nullptr);
+    d.format.project_a8(d.mat, in.get(), y.get(), A8OutMode::F32, 1, nullptr);
     require_relative(y.read(16), expected(false), 7e-7, "identity rotation uses A16");
     d.format.matvec_f32(d.mat, half_in.get(), y.get(), 1, nullptr);
     require_relative(y.read(16), expected(true), 7e-7, "FP16 WeightFormat matvec");
@@ -529,19 +529,19 @@ void check_plain8_slice(int block, int start, int count) {
     slice.aux = static_cast<const char *>(d.mat.aux) + start * d.format.aux_row_bytes(cols);
     Device<float> in(cols * tokens), full(rows * tokens), out(count * tokens);
     in.put(fixed_inputs(cols, tokens));
-    d.format.matvec_a8_f32(d.mat, in.get(), full.get(), 1, nullptr);
-    d.format.matvec_a8_f32(slice, in.get(), out.get(), 1, nullptr);
+    d.format.project_a8(d.mat, in.get(), full.get(), A8OutMode::F32, 1, nullptr);
+    d.format.project_a8(slice, in.get(), out.get(), A8OutMode::F32, 1, nullptr);
     const auto all = full.read(rows);
     const auto part = out.read(count);
     const auto same_float = [](float a, float b) { return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b); };
     check(std::equal(part.begin(), part.end(), all.begin() + start, same_float), "plain8 sliced A8 output");
     Device<__nv_bfloat16> narrow(count);
-    d.format.matvec_a8(slice, in.get(), narrow.get(), 1, nullptr);
+    d.format.project_a8(slice, in.get(), narrow.get(), A8OutMode::BF16, 1, nullptr);
     const auto narrow_part = narrow.read(count);
     for (int r = 0; r < count; ++r)
         check(std::bit_cast<uint16_t>(narrow_part[r]) == bf16_bits(all[start + r]), "plain8 sliced BF16 output");
-    check(d.format.gemm_a8_f32(d.mat, in.get(), full.get(), tokens, nullptr) &&
-          d.format.gemm_a8_f32(slice, in.get(), out.get(), tokens, nullptr), "plain8 sliced GEMM dispatch");
+    d.format.project_a8(d.mat, in.get(), full.get(), A8OutMode::F32, tokens, nullptr);
+    d.format.project_a8(slice, in.get(), out.get(), A8OutMode::F32, tokens, nullptr);
     const auto all_wide = full.read(rows * tokens);
     const auto part_wide = out.read(count * tokens);
     for (int t = 0; t < tokens; ++t)
@@ -673,7 +673,7 @@ void check_regressions() {
         const auto expected = reference(p, q, a, 16, 16, {});
         Device<float> dx(16), dy(16);
         dx.put(x);
-        d.format.matvec_a8_f32(d.mat, dx.get(), dy.get(), 1, nullptr);
+        d.format.project_a8(d.mat, dx.get(), dy.get(), A8OutMode::F32, 1, nullptr);
         const auto got = dy.read(16);
         require_relative(got, expected, 7e-7, "T2 finite large-unit epilogue");
         std::printf("scaled_dot finite large-unit regression: y[0]=%.5e (PASS)\n", got[0]);
@@ -690,7 +690,7 @@ void check_regressions() {
         Device<float> dx(x.size()), y_ref(size_t(n) * 4), y_got(size_t(n) * 4);
         dx.put(x);
         for (int t = 0; t < n; ++t) {
-            d.format.matvec_a8_f32(slice, dx.get() + size_t(t) * 16, y_ref.get() + size_t(t) * 4, 1, nullptr);
+            d.format.project_a8(slice, dx.get() + size_t(t) * 16, y_ref.get() + size_t(t) * 4, A8OutMode::F32, 1, nullptr);
         }
         const auto ref = y_ref.read(size_t(n) * 4);
         const size_t ws_bytes = d.format.a8_workspace_bytes(slice, n, false);
@@ -816,7 +816,7 @@ void check_regressions() {
             Device<float> dx(x8.size()), y_ref(size_t(8) * 128), y_ws(size_t(8) * 128);
             dx.put(x8);
             Device<char> ws(ws16);
-            d_mono.format.matvec_a8_f32(d_mono.mat, dx.get(), y_ref.get(), 8, nullptr);
+            d_mono.format.project_a8(d_mono.mat, dx.get(), y_ref.get(), A8OutMode::F32, 8, nullptr);
             d_mono.format.project_a8(d_mono.mat, dx.get(), y_ws.get(), A8OutMode::F32, 8, nullptr, ws.get(), nullptr);
             check_cuda(cudaDeviceSynchronize());
             check(y_ref.read(size_t(8) * 128) == y_ws.read(size_t(8) * 128), "monotonic workspace reuse n=8 under n=16 failed");
@@ -830,7 +830,7 @@ void check_regressions() {
             bool threw = false;
             check_cuda(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
             try {
-                d_t4.format.matvec_a8_f32(d_t4.mat, dx.get(), dy.get(), 1, cudaStreamPerThread);
+                d_t4.format.project_a8(d_t4.mat, dx.get(), dy.get(), A8OutMode::F32, 1, cudaStreamPerThread);
             } catch (const std::runtime_error &) {
                 threw = true;
             }

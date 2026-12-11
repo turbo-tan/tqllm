@@ -336,7 +336,7 @@ static AuditRow audit_matrix(const std::string & label, uint32_t type, LoadedMat
 
 static std::vector<uint16_t> run_matvec_a8_bits(const tqllm::Mat & m, const float * dx, __nv_bfloat16 * dy, int n) {
     check_cuda(cudaMemset(dy, 0, size_t(n) * m.rows * sizeof(uint16_t)), "memset dy");
-    m.fmt->matvec_a8(m, dx, dy, n, nullptr);
+    m.fmt->project_a8(m, dx, dy, tqllm::A8OutMode::BF16, n, nullptr);
     check_cuda(cudaDeviceSynchronize(), "matvec_a8 sync");
     std::vector<uint16_t> out(size_t(n) * m.rows);
     check_cuda(cudaMemcpy(out.data(), dy, out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "memcpy dy");
@@ -359,7 +359,7 @@ static AuditRow audit_matrix_a8(const std::string & label, uint32_t type, Loaded
     for (int step = 0; step < 32; ++step) {
         const int ni = n_dist(rng);
         const float * xi = dx_rand[x_dist(rng)];
-        lm.mat.fmt->matvec_a8(lm.mat, xi, dy, ni, nullptr);
+        lm.mat.fmt->project_a8(lm.mat, xi, dy, tqllm::A8OutMode::BF16, ni, nullptr);
     }
     check_cuda(cudaDeviceSynchronize(), "interference sync a8");
     const auto post_n1 = run_matvec_a8_bits(lm.mat, dx_det, dy, 1);

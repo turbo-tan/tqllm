@@ -73,14 +73,6 @@ void WeightFormat::project_a8(const Mat &, const float *, void *, A8OutMode, int
     throw std::runtime_error(std::string(name()) + ": A8 projections are unsupported");
 }
 
-void WeightFormat::matvec_a8(const Mat &, const float *, __nv_bfloat16 *, int, cudaStream_t) const {
-    throw std::runtime_error(std::string(name()) + ": A8 matvec is unsupported");
-}
-
-void WeightFormat::matvec_a8_f32(const Mat &, const float *, float *, int, cudaStream_t) const {
-    throw std::runtime_error(std::string(name()) + ": FP32-output A8 matvec is unsupported");
-}
-
 std::vector<char> WeightFormat::slice_host_rows(const char *, size_t, const uint32_t *, size_t) const {
     throw std::runtime_error(std::string(name()) + ": host row slicing is unsupported");
 }
