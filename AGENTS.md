@@ -85,7 +85,8 @@ component live in the same folder. Dependencies point down only, and `tests/test
         nanbeige/nanbeige4   Nanbeige4.3-3B (22 layers run twice: looped dense decoder, SentencePiece vocabulary)
         nemotron/nemotron_h  Nemotron-H / Nemotron-H MoE (Mamba-2 + squared-ReLU MoE/MLP + NoPE GQA hybrid)
         muse/glimmer         Muse Glimmer 30B (dense hybrid SWA/NoPE, QK-norm, attn sigmoid gate, post-norm 1e-8) and Muse Spark arch schema
-        deepseek/ gemma/ ...   next architectures, same shape
+        gemma/gemma4         Gemma 4 (E2B / E4B / 26B-A4B MoE / 31B Dense: SWA + global, KV-sharing, PLE, MoE)
+        deepseek/ ...        next architectures, same shape
         |   a model may use any component below; it never includes another model
         v
   src/formats/weight/        weight formats: host codec + kernels + registry (WeightFormat)

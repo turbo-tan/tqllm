@@ -205,6 +205,10 @@ add_executable(test-gemma4-arch tests/gemma4_arch.cpp src/models/gemma/gemma4/ge
 target_include_directories(test-gemma4-arch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4 ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight)
 add_test(NAME gemma4-arch COMMAND test-gemma4-arch)
 set_tests_properties(gemma4-arch PROPERTIES LABELS cpu)
+add_executable(test-gemma4-layout tests/gemma4_layout.cpp src/models/gemma/gemma4/gemma4_arch.cpp src/models/gemma/gemma4/gemma4_layout.cpp $<TARGET_OBJECTS:tqllm-dequant-host> $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-qwen4exp-host>)
+target_include_directories(test-gemma4-layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4 ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight)
+add_test(NAME gemma4-layout COMMAND test-gemma4-layout)
+set_tests_properties(gemma4-layout PROPERTIES LABELS cpu)
 add_executable(test-mlx-ane-plan tests/mlx_ane_plan.cpp)  # Neural Engine split plan from measured costs, every prompt length
 target_include_directories(test-mlx-ane-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/metal)
 add_test(NAME mlx-ane-plan COMMAND test-mlx-ane-plan)
