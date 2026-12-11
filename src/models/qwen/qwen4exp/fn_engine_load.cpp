@@ -67,6 +67,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     bool slots_given = false;
     if (is_fitq || is_gguf) {
         f.ggufs = is_fitq ? std::vector<std::string>{manifest} : tqllm::gguf_split_paths(manifest);
+        if (is_fitq) f.drafts = options.native_mtp ? 4 : 0;
         slots_given = true; f.slots_auto = true; f.slots = kAutoStartSlots;
     } else {
         std::ifstream in(manifest); require(bool(in), "cannot open Flash-Next manifest " + manifest);
@@ -140,16 +141,17 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         std::any_of(f.ggufs.begin(), f.ggufs.end(), [](const std::string & p) { return fitq::is_fitq_source(p); }) ||
         (!f.mtp.empty() && fitq::is_fitq_source(f.mtp)) ||
         (!f.dflash.empty() && fitq::is_fitq_source(f.dflash));
+    const bool fitq_mtp = any_fitq && options.native_mtp;
     if (any_fitq) {
-        const char * dv_env = std::getenv("TQFN_DRAFT_VOCAB");
         FitqAdmission a;
         a.has_mma = tqllm::has_mma_m16n8();
         a.mixed_shards = !(f.ggufs.size() == 1 && fitq::is_fitq_source(f.ggufs[0]));
         a.multi_gpu = bool(options.split) || bool(options.ep);
         a.multi_slot = nslots != 1;
-        a.external_draft = !f.mtp.empty() || !f.dflash.empty() || !f.draft_vocab.empty() || (dv_env && *dv_env) || f.self_spec;
+        a.external_draft = !f.mtp.empty() || !f.dflash.empty() || f.self_spec;
         a.unsupported_manifest = !f.hot_map_path.empty() || !f.cold_store_path.empty() || !f.loop_adapter.empty();
         if (const char * err = fitq_admission_error(a)) throw std::runtime_error(err);
+        if (fitq_mtp && f.drafts <= 0) f.drafts = 4;
     }
     require(f.cold_store_path.empty() || !f.hot_map_path.empty(), "cold_store requires hot_map");
     require(!f.hot_slots || !f.hot_map_path.empty(), "hot_slots requires hot_map");
@@ -158,7 +160,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     require(!f.cold_mmap || !f.cold_store_path.empty(),"cold_mmap requires a persistent cold store");
     require(!f.cold_reclaim_hot || !f.cold_store_path.empty(),"cold_reclaim_hot requires a persistent cold store");
     require(!f.cold_readers || !f.cold_store_path.empty(),"cold_readers requires a persistent cold store");
-    require(!f.ggufs.empty() && (is_gguf || is_fitq || !f.mtp.empty() || !f.dflash.empty() || f.self_spec || f.drafts == 0), "manifest needs gguf and mtp or dflash lines");
+    require(!f.ggufs.empty() && (is_gguf || is_fitq || fitq_mtp || !f.mtp.empty() || !f.dflash.empty() || f.self_spec || f.drafts == 0), "manifest needs gguf and mtp or dflash lines");
     if (f.self_spec && f.drafts == 0) f.drafts = 4;
     if (!slots_given) { f.slots_auto = true; f.slots = kAutoStartSlots; }  // sized from the device at start-up
     f.chunk = prefill_chunk(options.tune.chunk, f.chunk);  // --prefill-chunk (16384) over the manifest, also when it has none
@@ -193,7 +195,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     if (f.gsq_rco) f.arg_store.push_back("--gsq-rco");
     for (auto & a : f.arg_store) f.argv.push_back(a.data());
     f.fixtures = std::make_unique<Fixtures>();
-    f.cp = std::make_unique<Checkpoint>(int(f.argv.size()), f.argv.data()); f.cp->resident = true; f.cp->reclaim_expert_pages=f.cold_reclaim_hot; f.cp->run = options;
+    f.cp = std::make_unique<Checkpoint>(int(f.argv.size()), f.argv.data(), fitq_mtp); f.cp->resident = true; f.cp->reclaim_expert_pages=f.cold_reclaim_hot; f.cp->run = options;
+    if (fitq_mtp) require(f.cp->has_mtp, "FITQ --mtp: checkpoint has no MTP block");
     if (!f.loop_adapter.empty()) {
         f.cp->loop_adapter = tqllm::flashnext::LoopAdapter::load(
             f.loop_adapter, f.cp->config.layers, f.cp->config.hidden, f.cp->config.hc,
@@ -1092,7 +1095,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count(), f.cache->stats().device_bytes / 1048576.0, fr / 1048576.0); }
     if (any_fitq) {
         note = "FITQ, context " + std::to_string(context) + ", " + std::to_string(f.slots) +
-               " expert slots/layer, " + std::to_string(f.cache->stats().device_bytes >> 20) + " MiB expert banks";
+               " expert slots/layer, " + std::to_string(f.cache->stats().device_bytes >> 20) + " MiB expert banks" +
+               (f.mtp_cache ? ", MTP" : "");
         std::fprintf(stderr, "tqllm: memory fit: %s\n", note.c_str());
     }
     {   // building the banks read every expert through the page cache and pushed the per-layer token embedding out (a

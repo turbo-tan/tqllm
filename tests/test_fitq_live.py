@@ -51,21 +51,15 @@ def server_args(server, model, *, np=1, mtp=False, prompt_cache=False, extra=())
 def reject_unsupported(server, model):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        dummy_vocab = tmp / "draft_vocab.txt"
-        dummy_vocab.write_text("llama-mtp-vocab-v1 248320 1\n0\n")
         wrapped = tmp / "wrapped.tqfn"
         wrapped.write_text(f"gguf={model}\ndrafts=0\n")
-        wrapped_dv = tmp / "wrapped_dv.tqfn"
-        wrapped_dv.write_text(f"gguf={model}\ndrafts=0\ndraft_vocab={dummy_vocab}\n")
         wrapped_mtp = tmp / "wrapped_mtp.tqfn"
         wrapped_mtp.write_text(f"gguf={model}\nmtp={tmp / 'missing-mtp.gguf'}\n")
         wrapped_hot = tmp / "wrapped_hot.tqfn"
         wrapped_hot.write_text(f"gguf={model}\ndrafts=0\nhot_map={tmp / 'missing-hot.bin'}\n")
         common_cli = (
-            ({"mtp": True}, "FITQ --mtp is not supported yet"),
-            ({"extra": ("--draft-vocab", str(dummy_vocab))}, "FITQ does not support external drafters or --self-spec yet"),
             ({"extra": ("--self-spec", "--exact", "off")}, "FITQ does not support external drafters or --self-spec yet"),
-            ({"np": 2, "extra": ("--exact", "off")}, "FITQ requires one slot on one GPU"),
+            ({"np": 2, "mtp": True, "extra": ("--exact", "off")}, "FITQ requires one slot on one GPU"),
             ({"extra": ("--split", "layer", "--tp-rank", "0", "--tp-world", "2", "--exact", "off")}, "FITQ requires one GPU"),
             ({"extra": ("--mmproj", str(tmp / "mmproj.gguf"))}, "FITQ serves text only; --mmproj is not supported"),
         )
@@ -73,8 +67,10 @@ def reject_unsupported(server, model):
             (server_args(server, src, **kw)[0], msg)
             for src in (model, wrapped) for kw, msg in common_cli
         ] + [
-            (server_args(server, wrapped_dv)[0],
+            (server_args(server, model, extra=("--model-draft", str(tmp / "missing-draft.gguf"), "--exact", "off"))[0],
              "FITQ does not support external drafters or --self-spec yet"),
+            (server_args(server, model, np=2, extra=("--exact", "off"))[0],
+             "FITQ requires one slot on one GPU"),
             (server_args(server, wrapped_mtp)[0],
              "FITQ does not support external drafters or --self-spec yet"),
             (server_args(server, wrapped_hot)[0],
@@ -100,8 +96,9 @@ def full_banks_from_trace(trace, fit):
     return int(slots.group(1)) >= int(ready.group(1))
 
 
-def run(server, model, log, *, graphs, long_prompt=False, arena_mb=None, prompt_cache=False):
-    args, port = server_args(server, model, prompt_cache=prompt_cache)
+def run(server, model, log, *, graphs, long_prompt=False, arena_mb=None, mtp=False, draft_vocab=None, repeat_hello=False, prompt_cache=False):
+    extra = ("--draft-vocab", str(draft_vocab)) if draft_vocab else ()
+    args, port = server_args(server, model, mtp=mtp, prompt_cache=prompt_cache, extra=extra)
     env = dict(os.environ, TQLLM_DEBUG="graphs" if graphs else "graphs:eager")
     if arena_mb is not None:
         env["TQFN_ARENA_MB"] = str(arena_mb)
@@ -119,8 +116,15 @@ def run(server, model, log, *, graphs, long_prompt=False, arena_mb=None, prompt_
                         raise RuntimeError("FITQ server did not reach /health")
                     time.sleep(0.25)
             assert health["status"] == "ok" and health["context"] == 4096 and "FITQ" in health["fit"], health
-            text, _, _ = chat(port, "Say hello.", 64)
+            if mtp:
+                assert "MTP" in health["fit"], health
+            text, _, timings = chat(port, "Say hello.", 64)
             assert text and "hello" in text.lower(), f"FITQ hello was incoherent: {text!r}"
+            if mtp:
+                draft_n = timings.get("draft_n", 0)
+                draft_acc = timings.get("draft_n_accepted", 0)
+                assert draft_n > 0 and draft_acc > 0, f"FITQ MTP did not accept drafts: {timings!r}"
+                print(f"FITQ MTP hello drafts: {draft_acc}/{draft_n} accepted")
             turn2 = None
             if prompt_cache:
                 text_repeat, _, _ = chat(port, "Say hello.", 64)
@@ -131,15 +135,20 @@ def run(server, model, log, *, graphs, long_prompt=False, arena_mb=None, prompt_
                     {"role": "user", "content": "What is 6 * 7? Answer with the number only."},
                 ], 16)
                 assert turn2 and "42" in turn2, f"FITQ prompt-cache turn 2 wrong: {turn2!r}"
+            if repeat_hello:
+                text2, _, timings2 = chat(port, "Say hello.", 64)
+                assert text2 == text, f"FITQ repeat hello differs: {text2!r} vs {text!r}"
+                if mtp:
+                    assert timings2.get("draft_n", 0) > 0 and timings2.get("draft_n_accepted", 0) > 0, timings2
             long_answer = None
             if long_prompt:
                 prompt = " Paris is the capital of France." * 565
                 prompt += "\nWhat is the capital of France? Answer with the city name only."
-                answer, tokens, _ = chat(port, prompt, 16)
+                answer, tokens, long_timings = chat(port, prompt, 16)
                 assert 3900 <= tokens < 4096, f"expected a near-4K prompt, got {tokens} tokens"
                 assert answer and "paris" in answer.lower(), (tokens, answer)
                 long_answer = answer
-                print(f"FITQ {tokens}-token prompt: {answer!r}")
+                print(f"FITQ {tokens}-token prompt: {answer!r} (drafts {long_timings.get('draft_n_accepted', 0)}/{long_timings.get('draft_n', 0)})")
         finally:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGINT)
@@ -152,8 +161,12 @@ def run(server, model, log, *, graphs, long_prompt=False, arena_mb=None, prompt_
     full_banks = full_banks_from_trace(trace, health["fit"])
     if not graphs:
         assert "captured static full-step graph" not in trace, trace
+        if mtp:
+            assert "captured MTP step graph" not in trace, trace
     elif full_banks:
         assert "captured static full-step graph" in trace, trace
+        if mtp:
+            assert "captured MTP step graph" in trace, trace
         if arena_mb is not None:
             assert "not kept: buffers outside the arena" in trace, trace
         else:
@@ -172,23 +185,40 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         try:
-            file, = Path(model).glob("*.fitq")
-            sources = ((model, True, None), (model, False, None), (file, True, None))
-            results = [run(sys.argv[1], source, tmp / f"server-{i}.log", graphs=graphs,
-                           long_prompt=i == 0, arena_mb=arena_mb)
-                       for i, (source, graphs, arena_mb) in enumerate(sources)]
-            answers = [r[0] for r in results]
-            assert answers[0] == answers[1] == answers[2], f"FITQ greedy graph/eager text differs: {answers!r}"
-            pc_graph = run(sys.argv[1], model, tmp / "server-pc.log", graphs=True, prompt_cache=True)
-            pc_eager = run(sys.argv[1], model, tmp / "server-pc-eager.log", graphs=False, prompt_cache=True)
-            assert pc_graph[0] == answers[0] and pc_eager[0] == answers[0], "FITQ prompt-cache hello differs"
-            assert pc_graph[3] == pc_eager[3], f"FITQ prompt-cache turn 2 differs: {pc_graph[3]!r} vs {pc_eager[3]!r}"
-            print(f"FITQ default prompt-cache ON 2-turn matches eager: {pc_graph[3]!r}")
-            if results[0][2]:
-                spilled, _, _, _ = run(sys.argv[1], model, tmp / "server-arena.log", graphs=True, arena_mb=1)
-                assert spilled == answers[1], f"FITQ constrained-arena text differs from eager: {spilled!r} vs {answers[1]!r}"
-                print("FITQ constrained-arena capture spill rejected and greedy tokens match eager")
-            print(f"FITQ hello is byte-identical across fresh servers: {answers[0]!r}")
+            if sys.argv[2:] == ["--mtp"]:
+                plain = run(sys.argv[1], model, tmp / "server-plain.log", graphs=True, long_prompt=True)
+                mtp = run(sys.argv[1], model, tmp / "server-mtp.log", graphs=True, long_prompt=True, mtp=True, repeat_hello=True)
+                mtp_eager = run(sys.argv[1], model, tmp / "server-mtp-eager.log", graphs=False, mtp=True)
+                assert plain[:2] == mtp[:2], f"FITQ --mtp greedy text differs from plain: plain={plain[:2]!r} mtp={mtp[:2]!r}"
+                assert mtp_eager[0] == plain[0], f"FITQ --mtp eager differs from plain: {mtp_eager[0]!r} vs {plain[0]!r}"
+                vocab = os.environ.get("FITQ_DRAFT_VOCAB")
+                if not vocab:
+                    vocab_file = tmp / "draft_vocab_16k.txt"
+                    vocab_file.write_text("llama-mtp-vocab-v1 248320 16384\n" + "\n".join(str(i) for i in range(16384)) + "\n")
+                    vocab = str(vocab_file)
+                wrapped = tmp / "fitq_mtp.tqfn"
+                wrapped.write_text(f"gguf={model}\ndraft_vocab={vocab}\n")
+                mtp_dv = run(sys.argv[1], wrapped, tmp / "server-mtp-dv.log", graphs=True, mtp=True)
+                assert mtp_dv[0] == plain[0], f"FITQ --mtp + draft_vocab differs from plain: {mtp_dv[0]!r} vs {plain[0]!r}"
+                print(f"FITQ --mtp (graphed, eager, .tqfn + draft_vocab) matches plain byte-for-byte: {mtp[0]!r}")
+            else:
+                file, = Path(model).glob("*.fitq")
+                sources = ((model, True, None), (model, False, None), (file, True, None))
+                results = [run(sys.argv[1], source, tmp / f"server-{i}.log", graphs=graphs,
+                               long_prompt=i == 0, arena_mb=arena_mb)
+                           for i, (source, graphs, arena_mb) in enumerate(sources)]
+                answers = [r[0] for r in results]
+                assert answers[0] == answers[1] == answers[2], f"FITQ greedy graph/eager text differs: {answers!r}"
+                pc_graph = run(sys.argv[1], model, tmp / "server-pc.log", graphs=True, prompt_cache=True)
+                pc_eager = run(sys.argv[1], model, tmp / "server-pc-eager.log", graphs=False, prompt_cache=True)
+                assert pc_graph[0] == answers[0] and pc_eager[0] == answers[0], "FITQ prompt-cache hello differs"
+                assert pc_graph[3] == pc_eager[3], f"FITQ prompt-cache turn 2 differs: {pc_graph[3]!r} vs {pc_eager[3]!r}"
+                print(f"FITQ default prompt-cache ON 2-turn matches eager: {pc_graph[3]!r}")
+                if results[0][2]:
+                    spilled, _, _, _ = run(sys.argv[1], model, tmp / "server-arena.log", graphs=True, arena_mb=1)
+                    assert spilled == answers[1], f"FITQ constrained-arena text differs from eager: {spilled!r} vs {answers[1]!r}"
+                    print("FITQ constrained-arena capture spill rejected and greedy tokens match eager")
+                print(f"FITQ hello is byte-identical across fresh servers: {answers[0]!r}")
         except Exception:
             for log in sorted(tmp.glob("server-*.log")):
                 print(log.read_text(), file=sys.stderr)

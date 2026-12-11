@@ -5,12 +5,18 @@ tokenizer and chat template sidecars, or the path to `model.fitq` itself.
 
 ```sh
 tqserve --model /path/to/Qwen4-35B-A3B-FITQ-4.0bpw --context 4096 --np 1
+tqserve --model /path/to/Qwen4-35B-A3B-FITQ-4.0bpw --context 4096 --np 1 --mtp
+tqserve --model /path/to/Qwen4-35B-A3B-FITQ-4.0bpw --context 4096 --np 1 --mtp --draft-vocab /path/to/qwen4_40960.txt
 ```
 
 The FITQ path is experimental and requires CUDA sm_80 or newer. It is for text
-on one GPU with one slot. MTP, DFlash2, hot/cold expert manifests, loop
-adapters, vision, and multi-GPU inference are outside this scope. The server
-reports the fitted context and expert bank size at startup and in `/health`.
+on one GPU with one slot, with optional native `--mtp` drafting and
+`--draft-vocab` sub-head slicing (`--draft-vocab` without `--mtp` is ignored;
+non-`plain8` or output-rotated LM heads are refused when slicing). External
+drafters, DFlash2, `--self-spec`, hot/cold expert manifests, loop adapters,
+vision, and multi-GPU inference are outside this scope. The server reports the
+fitted context, expert bank size, and active MTP drafter at startup and in
+`/health`.
 
 Verified on NVIDIA RTX 3090 (sm_86, Linux, CUDA 13.1). Not run on RTX 40
 (sm_89), H100 (sm_90), RTX 50 / GB10 (sm_120), or V100 (sm_70, refused at load).
@@ -35,3 +41,8 @@ Verified on NVIDIA RTX 3090 (sm_86, Linux, CUDA 13.1). Not run on RTX 40
 - Token embeddings and the PLE n-gram table are gathered by row on the host.
   The n-gram table is read by file offset across its shards and stays out of
   device memory. Only the gathered rows go to the GPU.
+- With `--mtp`, the built-in MTP block loads its split `eh_proj_embd` and
+  `eh_proj_hidden` projections independently to preserve their separate A8
+  input rotations, and caches static MTP CUDA graphs across requests. With
+  `--draft-vocab`, the unrotated-output `plain8` LM head is row-sliced on the
+  host before upload while full-vocabulary verification stays unchanged.

@@ -847,6 +847,7 @@ void check_regressions() {
 } // namespace
 
 #ifdef TQLLM_TEST_FITQ_LAYER
+void check_fitq_mtp_kernels();
 void check_fitq_layer(const char *);
 #endif
 
@@ -857,6 +858,9 @@ int main(int argc, char ** argv) try {
     check_rings();
     synthetic_check();
     check_regressions();
+#ifdef TQLLM_TEST_FITQ_LAYER
+    check_fitq_mtp_kernels();
+#endif
     if (const char * model = std::getenv("FITQ_MODEL_DIR"); model && *model) {
         fs::path oracle = argc == 2 ? fs::path(argv[1]) : fs::path{};
         if (oracle.empty()) {

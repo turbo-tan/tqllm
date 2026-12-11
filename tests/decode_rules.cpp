@@ -1216,6 +1216,10 @@ int main() {
         check(!keep_request_graphs(7, 7, 2, 3, &a0, &a0, false), "new expert banks re-capture");
         check(!keep_request_graphs(7, 7, 2, 2, &a0, &a1, false), "a new decode arena re-captures");
         check(!keep_request_graphs(7, 7, 2, 2, &a0, &a0, true), "an image prompt's M-RoPE table re-captures");
+        check(keep_mtp_graphs(true, 2, 2, &a0, &a0), "kept MTP graphs reuse their kv_epoch on the same banks and arena");
+        check(!keep_mtp_graphs(false, 2, 2, &a0, &a0), "empty MTP graph cache has nothing to keep");
+        check(!keep_mtp_graphs(true, 1, 2, &a0, &a0), "MTP graphs from older expert banks do not advance kv_epoch");
+        check(!keep_mtp_graphs(true, 2, 2, &a0, &a1), "MTP graphs from another decode arena do not advance kv_epoch");
         check(rebuild_mtp_bank(true, false, 256, 256, 900, 800), "a partial MTP bank of a full-plan cache is rebuilt after a prompt");
         check(!rebuild_mtp_bank(true, true, 256, 256, 900, 800) && !rebuild_mtp_bank(false, false, 256, 256, 900, 800),
               "a full or missing MTP bank is left (a missing one is built by its first use)");

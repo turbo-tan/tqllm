@@ -1889,6 +1889,10 @@ inline bool keep_request_graphs(uint64_t old_sig, uint64_t new_sig, int old_epoc
                                 const void * new_arena, bool had_rope) {
     return !had_rope && old_sig == new_sig && old_epoch == new_epoch && old_arena == new_arena;
 }
+// kept MTP graphs share the new request's kv_epoch only if they were captured against the same banks and decode arena
+inline bool keep_mtp_graphs(bool has_graphs, int mtp_epoch, int cur_epoch, const void * mtp_arena, const void * cur_arena) {
+    return has_graphs && mtp_epoch == cur_epoch && mtp_arena == cur_arena;
+}
 // after a prompt's bank refill, the MTP bank is rebuilt whole when it exists but misses experts it was planned to hold
 // (the catch-up built it in the prefill's tight memory) and the free memory holds it (need: its bytes plus a margin); a
 // cache planned for fewer than every expert keeps its bank

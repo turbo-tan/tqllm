@@ -24,12 +24,11 @@ std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, cons
         tqllm::flashnext::FitqAdmission a;
         a.multi_gpu = o.split_layers || o.split_experts;
         a.multi_slot = slots != 1;
-        a.native_mtp = o.native_mtp;
-        a.external_draft = !o.draft_model.empty() || !o.draft_vocab.empty() || o.self_spec;
+        a.external_draft = !o.draft_model.empty() || o.self_spec;
         a.unsupported_manifest = !o.loop_adapter.empty();
         if (const char * err = tqllm::flashnext::fitq_admission_error(a)) throw std::invalid_argument(err);
     }
-    FnConfig cfg; cfg.exact = o.exact; cfg.tree = o.tree; cfg.gdn_state_f16 = o.gdn_state_f16;
+    FnConfig cfg; cfg.exact = o.exact; cfg.tree = o.tree; cfg.gdn_state_f16 = o.gdn_state_f16; cfg.native_mtp = o.native_mtp;
     cfg.prompt_cache = o.prompt_cache; cfg.prompt_cache_set = o.prompt_cache_set; cfg.prompt_park = o.prompt_park; cfg.turn_fast = o.turn_fast;
     cfg.ablate = o.ablate; cfg.draft_model = o.draft_model; cfg.draft_vocab = o.draft_vocab; cfg.qsa_from = o.qsa_from; cfg.kv = o.kv;
     cfg.loop_adapter = o.loop_adapter; cfg.loop_passes = o.loop_passes; cfg.loop_cd_omega = o.loop_cd_omega; cfg.self_spec = o.self_spec;

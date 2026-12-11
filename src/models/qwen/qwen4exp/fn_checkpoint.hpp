@@ -159,6 +159,7 @@ public:
         r.m.p = repoint(r.m.p); r.m.aux = repoint(r.m.aux); r.m.meta = repoint(r.m.meta);
         for (char * h : pk.host) ck(cudaFreeHost(h));
         parked_.erase(it);
+        ++rt.bank_epoch;  // cached graphs hold head device pointers (p, aux, meta)
     }
     size_t park_heads() const {
         head_in_.reset(); head_out_.reset();
@@ -179,6 +180,8 @@ public:
     void unpark_heads() const { unpark("output.weight"); unpark("draft_head"); }
     mutable std::map<std::string, std::unique_ptr<Device<float>>> dense_dev_;
     mutable std::unique_ptr<Device<uint32_t>> draft_vocab_dev_;
+    mutable std::vector<int> draft_vocab_ids_;
+    mutable bool draft_vocab_tried_ = false;
     mutable std::unique_ptr<Device<__half>> dfl_head_in_;
     struct DraftHeadU4h {
         std::unique_ptr<Device<uint8_t>> w4;
@@ -296,7 +299,7 @@ public:
         }
         ple_dev_iq4nl_ = nullptr;
     }
-    Checkpoint(int argc, char ** argv) {
+    Checkpoint(int argc, char ** argv, bool load_folder_mtp = false) {
         std::set<int> parts; int expected = 0;
         std::vector<Bf16ViewGroup> bf16_groups;
         GgufDialect dialect = GgufDialect::Native;
@@ -347,7 +350,7 @@ public:
             // a Hugging Face folder holds the MTP block too: as the trunk it leaves blk.<layers>.* to --mtp
             const std::string mtp_prefix = "blk." + std::to_string(config.layers) + ".";
             for (const auto & [name, tensor] : metadata.tensors) {
-                if (file->folder() && name.rfind(mtp_prefix, 0) == 0) continue;
+                if (file->folder() && !load_folder_mtp && name.rfind(mtp_prefix, 0) == 0) continue;
                 require(owners_.emplace(name, files_.size()).second, "duplicate tensor " + name);
             }
             files_.push_back(std::move(file));
@@ -1350,17 +1353,16 @@ public:
     // Draft-only head over a token subset (TQFN_DRAFT_VOCAB = "llama-mtp-vocab-v1 V K" header + K ids): the MTP draft
     // argmax reads K rows instead of the full vocabulary. Verification keeps the full head, so output is unchanged.
     const std::vector<int> * draft_vocab() const {
-        static std::vector<int> ids; static bool tried = false;
-        if (!tried) {
-            tried = true;
-            if (const char * path = std::getenv("TQFN_DRAFT_VOCAB")) {
+        if (!draft_vocab_tried_) {
+            draft_vocab_tried_ = true;
+            if (const char * path = std::getenv("TQFN_DRAFT_VOCAB"); path && *path) {
                 std::ifstream in(path); std::string magic; size_t V = 0, K = 0; in >> magic >> V >> K;
                 require(magic == "llama-mtp-vocab-v1" && K > 0, std::string("bad draft vocabulary file ") + path);
-                ids.resize(K); for (auto & v : ids) in >> v;
+                draft_vocab_ids_.resize(K); for (auto & v : draft_vocab_ids_) in >> v;
                 require(bool(in), "draft vocabulary file truncated");
             }
         }
-        return ids.empty() ? nullptr : &ids;
+        return draft_vocab_ids_.empty() ? nullptr : &draft_vocab_ids_;
     }
     const Resident & draft_head_resident() const {
         const auto * ids = draft_vocab();
@@ -1369,29 +1371,39 @@ public:
         if (!r->m.fmt) {
             PersistentAlloc keep;
             const auto & f = file("output.weight"); const auto & t = f.file().tensors.at("output.weight");
-            const auto raw = f.tensor("output.weight"); const size_t row_bytes = raw.size / size_t(t.ne[1]);
-            std::vector<char> sub(ids->size() * row_bytes);
+            require(t.ne.size() == 2 && int(t.ne[0]) == config.hidden, "draft head shape differs");
+            const auto * format = weight_format(t.type);
+            require(format && format->basis() == Basis::Plain, "draft head needs a native plain-basis head format");
+            const auto raw = f.tensor("output.weight");
             std::vector<uint32_t> uids(ids->size());
             for (size_t i = 0; i < ids->size(); ++i) {
                 require((*ids)[i] >= 0 && uint64_t((*ids)[i]) < t.ne[1], "draft vocabulary id out of range");
-                std::memcpy(sub.data() + i * row_bytes, raw.data + size_t((*ids)[i]) * row_bytes, row_bytes);
                 uids[i] = uint32_t((*ids)[i]);
+            }
+            uint32_t type = t.type;
+            std::vector<char> sub;
+            if (format->has_a8()) {
+                sub = format->slice_host_rows(raw.data, raw.size, uids.data(), uids.size());
+            } else {
+                const size_t row_bytes = raw.size / size_t(t.ne[1]);
+                sub.resize(ids->size() * row_bytes);
+                for (size_t i = 0; i < ids->size(); ++i)
+                    std::memcpy(sub.data() + i * row_bytes, raw.data + size_t((*ids)[i]) * row_bytes, row_bytes);
+                if (tqllm::flashnext::draft_head_as_q4_0(t.type) && config.hidden % 32 == 0) {
+                    const size_t H = size_t(config.hidden), q_row = H / 32 * 18;
+                    std::vector<char> q4(ids->size() * q_row); std::vector<float> row(H);
+                    for (size_t i = 0; i < ids->size(); ++i) {
+                        tqllm::dequantize_host(t.type, sub.data() + i * row_bytes, row.data(), int64_t(H));
+                        tqllm::quantize_q4_0_host(row.data(), q4.data() + i * q_row, int64_t(H));
+                    }
+                    sub = std::move(q4); type = 2;
+                }
             }
             Upload upload = [&](const void * data, size_t bytes) {
                 auto buffer = std::make_unique<Device<char>>(bytes);
                 ck(cudaMemcpy(buffer->p, data, bytes, cudaMemcpyHostToDevice));
                 const void * ptr = buffer->p; r->mem.push_back(std::move(buffer)); return ptr;
             };
-            uint32_t type = t.type;
-            if (tqllm::flashnext::draft_head_as_q4_0(t.type) && config.hidden % 32 == 0) {
-                const size_t H = size_t(config.hidden), q_row = H / 32 * 18;
-                std::vector<char> q4(ids->size() * q_row); std::vector<float> row(H);
-                for (size_t i = 0; i < ids->size(); ++i) {
-                    tqllm::dequantize_host(t.type, sub.data() + i * row_bytes, row.data(), int64_t(H));
-                    tqllm::quantize_q4_0_host(row.data(), q4.data() + i * q_row, int64_t(H));
-                }
-                sub = std::move(q4); type = 2;
-            }
             r->m = weight_format(type)->load(sub, int(ids->size()), config.hidden, upload, nullptr);
             tqllm::tile_dense(r->m);
             if (!draft_vocab_dev_) {
@@ -1408,10 +1420,9 @@ public:
         const auto & r = draft_head_resident();
         const bool cache = !tqllm::has_mma_m16n8();
         std::unique_ptr<Device<__half>> tmp_in; std::unique_ptr<Device<float>> tmp_out;
-        __half * const hin = head_buf(head_in_, tmp_in, size_t(config.hidden), cache);
+        __half * const hin = r.m.fmt->has_a8() ? nullptr : head_buf(head_in_, tmp_in, size_t(config.hidden), cache);
         float * const hout = head_buf(head_out_, tmp_out, ids->size(), cache);
-        tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, hin, config.hidden, nullptr);
-        r.m.fmt->matvec_f32(r.m, hin, hout, 1, nullptr);
+        head_matvec(r.m, rows + size_t(count - 1) * config.hidden, hin, hout, 1, 1, nullptr);
         if (conf) {
             std::unique_ptr<Device<uint32_t>> tmp_pk;
             const size_t pksz = 2 + tqllm_cuda::kFnSoftmaxPeakScratch;
@@ -1430,8 +1441,7 @@ public:
         const auto * ids = draft_vocab();
         const auto & r = ids ? draft_head_resident() : head_resident();
         const uint32_t * dmap = ids ? draft_vocab_device() : nullptr;
-        tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, input, config.hidden, nullptr);
-        r.m.fmt->matvec_f32(r.m, input, logits, 1, nullptr);
+        head_matvec(r.m, rows + size_t(count - 1) * config.hidden, input, logits, 1, 1, nullptr);
         tqllm_cuda::fn_softmax_peak(logits, draft_head_rows(), reinterpret_cast<float *>(pack + 1), nullptr, pack, dmap);
     }
     int draft_head_rows() const { return draft_vocab() ? int(draft_vocab()->size()) : int(head_resident().m.rows); }
@@ -1445,12 +1455,9 @@ public:
         const size_t K = ids->size(), H = config.hidden;
         const bool cache = !tqllm::has_mma_m16n8() && count <= 16;
         std::unique_ptr<Device<__half>> tmp_in; std::unique_ptr<Device<float>> tmp_out;
-        __half * const hin = head_buf(head_in_, tmp_in, size_t(count) * H, cache);
+        __half * const hin = r.m.fmt->has_a8() ? nullptr : head_buf(head_in_, tmp_in, size_t(count) * H, cache);
         float * const hout = head_buf(head_out_, tmp_out, size_t(count) * K, cache);
-        tqllm_cuda::vis_f32_to_h(rows, hin, int64_t(count) * H, nullptr);
-        const int step = head_step(r.m, count);
-        for (int b = 0; b < count; b += step)
-            r.m.fmt->matvec_f32(r.m, hin + size_t(b) * H, hout + size_t(b) * K, std::min(step, count - b), nullptr);
+        head_matvec(r.m, rows, hin, hout, count, head_step(r.m, count), nullptr);
         auto best = argmax_rows_cached(hout, int(K), count);
         for (auto & v : best) v = (*ids)[size_t(v)];
         return best;
