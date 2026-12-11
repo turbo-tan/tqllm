@@ -92,6 +92,20 @@ static void check_layout_matches_legacy() {
     printf("   %zu legacy types checked\n", sizeof(LEGACY) / sizeof(LEGACY[0]));
 }
 
+static void check_fitq_layout() {
+    using namespace tqllm;
+    constexpr uint32_t ids[] = {GGML_FITQ_T2, GGML_FITQ_T2P5, GGML_FITQ_T3, GGML_FITQ_T3P5,
+                                GGML_FITQ_T4, GGML_FITQ_T5, GGML_FITQ_T6, GGML_FITQ_PLAIN8};
+    constexpr uint64_t sizes[] = {64, 80, 96, 112, 128, 160, 192, 256};
+    for (size_t i = 0; i < std::size(ids); ++i) {
+        uint64_t elems = 0, bytes = 0;
+        if (ids[i] == 351 + i && gguf_block_layout(ids[i], elems, bytes) && elems == 256 && bytes == sizes[i] &&
+            gguf_tensor_bytes(ids[i], {64, 16}, "FITQ streams") == 4 * bytes) continue;
+        std::printf("   FAIL FITQ stream layout %u\n", ids[i]);
+        ++failures;
+    }
+}
+
 // Observed in GLM-5.3-Flash-TQ3_4S.gguf-00001-of-00004.gguf (read-only header parse,
 // 2026-09-29).
 struct Observed {
@@ -229,6 +243,7 @@ static void check_split_ngram_fallback() {
 
 int main() {
     check_layout_matches_legacy();
+    check_fitq_layout();
     check_real_file();
     check_split_ngram_fallback();
     if (failures) {
