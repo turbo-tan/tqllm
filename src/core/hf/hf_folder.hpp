@@ -21,12 +21,14 @@
 
 namespace tqllm {
 
+namespace fitq { class File; }
+
 // blocks of `block` rows (or columns) after `offset` in a new order: block j of the result is the stored block order[j]
 struct HfBlockOrder { std::vector<uint32_t> order; uint64_t block = 0, offset = 0; };
 
 class HfFolder {
 public:
-    explicit HfFolder(const std::string & path);
+    explicit HfFolder(const std::string & path, const fitq::File * fitq = nullptr);
     HfFolder(const HfFolder &) = delete;  // cfg_ points into root_
     HfFolder & operator=(const HfFolder &) = delete;
     const std::filesystem::path & dir() const { return dir_; }
@@ -71,7 +73,7 @@ public:
     GgufTensor values(const std::string & tensor, uint32_t type, std::vector<uint64_t> ne, float (*f)(float) = nullptr,
                       const BlockOrder & rows = {}) const;
     // tokenizer.json + tokenizer_config.json (+ chat_template.jinja): byte-level BPE keys of the GGUF tokenizer.
-    void tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab) const;
+    void tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, const fitq::File * fitq = nullptr) const;
 
 private:
     std::filesystem::path dir_;
@@ -80,6 +82,10 @@ private:
     const Json * cfg_ = nullptr;
     std::map<std::string, SafeTensor> index_;
 };
+
+// The HF value conversion also applies to exact FITQ tensors stored as byte ranges.
+GgufTensor hf_tensor_values(const SafeTensor & tensor, const std::string & name, uint32_t type, std::vector<uint64_t> shape,
+                            float (*transform)(float) = nullptr, const HfBlockOrder & order = {});
 
 // The engine architecture of a checkpoint folder hf_arch.cpp maps ("" for any other path).
 std::string hf_folder_arch(const std::string & path);

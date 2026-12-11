@@ -2,6 +2,7 @@
 #include "tqllm/tokenizer.hpp"
 
 #include <thread>
+#include "fitq_file.hpp"
 #include "gguf.hpp"
 #include "hf_folder.hpp"
 #include <algorithm>
@@ -53,7 +54,7 @@ int code_to_byte(uint32_t cp) {
 
 void Tokenizer::load(const std::string & path) {
     cache_ = std::make_shared<PieceCache>();
-    if (hf_folder(path)) { load_gguf(path); return; }  // gguf_open() presents the folder's tokenizer.json as GGUF keys
+    if (fitq::is_fitq_source(path) || hf_folder(path)) { load_gguf(path); return; }  // gguf_open() presents tokenizer.json as GGUF keys
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot open tokenizer: " + path);
     char magic[8]; in.read(magic, 8);

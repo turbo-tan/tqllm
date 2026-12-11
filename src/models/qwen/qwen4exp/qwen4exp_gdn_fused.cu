@@ -21,10 +21,10 @@ __device__ __forceinline__ void gdn_fused_body(
     const float * __restrict__ alpha, const float * __restrict__ beta,
     const float * __restrict__ neg_a, const float * __restrict__ bias,
     const float * __restrict__ state, float * __restrict__ next_state, float * __restrict__ out,
-    int kh, int vh, int n, float eps, bool state_f16) {
+    int kh, int vh, int n, float eps, bool state_f16, bool grouped) {
     constexpr int D = 128, VCHUNK = 4 * VPW;
     const int head = int(blockIdx.x), v0 = int(blockIdx.y) * VCHUNK;
-    const int key_head = head % kh;
+    const int key_head = gdn_key_head(head, kh, vh, grouped);
     const int channels = (2 * kh + vh) * D;
     const int lane = int(threadIdx.x), warp = int(threadIdx.y), tid = warp * 32 + lane;
 
@@ -54,7 +54,7 @@ __device__ __forceinline__ void gdn_fused_body(
         }
     };
 
-    const bool write_qk = (head < kh) && (blockIdx.y == 0);
+    const bool write_qk = (grouped ? head % (vh / kh) == 0 : head < kh) && blockIdx.y == 0;
     conv_ch(key_head * D + tid, &sm_q[0][tid], D, write_qk);
     conv_ch((kh + key_head) * D + tid, &sm_k[0][tid], D, write_qk);
     if (tid < VCHUNK) conv_ch((2 * kh + head) * D + v0 + tid, &sm_v[0][tid], VCHUNK, true);
@@ -151,8 +151,8 @@ __global__ void __launch_bounds__(128) fn_gdn_fused_decode_k(
     const float * __restrict__ alpha, const float * __restrict__ beta,
     const float * __restrict__ neg_a, const float * __restrict__ bias,
     const float * __restrict__ state, float * __restrict__ next_state, float * __restrict__ out,
-    int kh, int vh, int n, float eps, bool state_f16) {
-    gdn_fused_body<MAXN, 4>(qkv, history, conv_w, next_history, conv_out, alpha, beta, neg_a, bias, state, next_state, out, kh, vh, n, eps, state_f16);
+    int kh, int vh, int n, float eps, bool state_f16, bool grouped) {
+    gdn_fused_body<MAXN, 4>(qkv, history, conv_w, next_history, conv_out, alpha, beta, neg_a, bias, state, next_state, out, kh, vh, n, eps, state_f16, grouped);
 }
 
 template <int MAXN, int VPW>
@@ -160,13 +160,13 @@ __global__ void __launch_bounds__(128) fn_gdn_fused_multi_k(
     const float * __restrict__ qkv, const float * __restrict__ conv_w,
     const float * __restrict__ alpha, const float * __restrict__ beta,
     const float * __restrict__ neg_a, const float * __restrict__ bias,
-    const GdnFusedSeqs seqs, float * __restrict__ out, int kh, int vh, float eps) {
+    const GdnFusedSeqs seqs, float * __restrict__ out, int kh, int vh, float eps, bool grouped) {
     const int q = int(blockIdx.z), off = seqs.off[q], channels = (2 * kh + vh) * 128;
     gdn_fused_body<MAXN, VPW>(
         qkv + int64_t(off) * channels, seqs.history[q], conv_w, seqs.next_history[q], seqs.conv_out[q],
         alpha + int64_t(off) * vh, beta + int64_t(off) * vh, neg_a, bias,
         seqs.state[q], seqs.next_state[q], out + int64_t(off) * vh * 128,
-        kh, vh, seqs.n[q], eps, seqs.f16);
+        kh, vh, seqs.n[q], eps, seqs.f16, grouped);
 }
 
 // The per-(token, key head) q/k normalisation and per-(token, head) gates are computed once instead of by every value
@@ -233,9 +233,9 @@ __global__ void fn_gdn_prep_gates_k(const float * qkv, float * qk, const float *
 }
 template <int VPW, int P = 0>  // value columns per warp: independent chains for latency hiding, same per-column op order; P > 0: dim = 32 P
 __device__ __forceinline__ void gdn_main_body(const float * qkv, const float * qk, const float * gates, const float * state, float * next,
-                                              float * out, int kh, int vh, int dim, int n, bool state_f16) {
+                                              float * out, int kh, int vh, int dim, int n, bool state_f16, bool grouped) {
     const int head = blockIdx.x, value0 = (blockIdx.y * 4 + threadIdx.y) * VPW, lane = threadIdx.x;
-    const int key_head = head % kh, channels = (2 * kh + vh) * dim;
+    const int key_head = gdn_key_head(head, kh, vh, grouped), channels = (2 * kh + vh) * dim;
     float column[VPW][8];
     const int pieces = P > 0 ? P : dim / 32;
     for (int v = 0; v < VPW; ++v) {
@@ -265,16 +265,16 @@ __device__ __forceinline__ void gdn_main_body(const float * qkv, const float * q
 }
 template <int VPW, int P = 0>
 __global__ void fn_gdn_main_k(const float * qkv, const float * qk, const float * gates, const float * state, float * next,
-                              float * out, int kh, int vh, int dim, int n, bool state_f16) {
-    gdn_main_body<VPW, P>(qkv, qk, gates, state, next, out, kh, vh, dim, n, state_f16);
+                              float * out, int kh, int vh, int dim, int n, bool state_f16, bool grouped) {
+    gdn_main_body<VPW, P>(qkv, qk, gates, state, next, out, kh, vh, dim, n, state_f16, grouped);
 }
 // several sequences in one launch (blockIdx.z = sequence): each runs fn_gdn_main_k's math on its own rows and state
 template <int VPW, int P = 0>
 __global__ void fn_gdn_main_multi_k(const float * qkv, const float * qk, const float * gates, const tqllm_cuda::GdnSeqs seqs,
-                                    float * out, int kh, int vh, int dim) {
+                                    float * out, int kh, int vh, int dim, bool grouped) {
     const int q = blockIdx.z, off = seqs.off[q], channels = (2 * kh + vh) * dim;
     gdn_main_body<VPW, P>(qkv + int64_t(off) * channels, qk + int64_t(off) * 2 * kh * dim, gates + int64_t(off) * 2 * vh,
-                       seqs.state[q], seqs.next[q], out + int64_t(off) * vh * dim, kh, vh, dim, seqs.n[q], seqs.f16);
+                       seqs.state[q], seqs.next[q], out + int64_t(off) * vh * dim, kh, vh, dim, seqs.n[q], seqs.f16, grouped);
 }
 // Key-head GDN prefill: the gated delta rule token by token over the whole sub-chunk, one block per (key head, 32 value columns) and
 // its VPK value heads (they share q and k); the state slice in registers (thread (c, rg): rows rg*32..+31 of column c),
@@ -292,17 +292,17 @@ __device__ __forceinline__ void wait_prev() { tqllm_dev::cp_async_wait<1>(); }
 template <int VPK>
 __global__ void __launch_bounds__(gdnkh::CB * gdnkh::RG) fn_gdn_kh_k(const float * __restrict__ qkv, const float * __restrict__ qk,
                                                                    const float * __restrict__ gates, const float * __restrict__ state,
-                                                                   float * __restrict__ next, float * __restrict__ out, int kh, int vh, int n, bool state_f16) {
+                                                                   float * __restrict__ next, float * __restrict__ out, int kh, int vh, int n, bool state_f16, bool grouped) {
     using namespace gdnkh;
     constexpr int NT = CB * RG, QP = S / 4, VP = CB / 4;
     __shared__ __align__(16) float sq[2][TB][S];
     __shared__ __align__(16) float sk[2][TB][S];
     __shared__ __align__(16) float sv[2][TB][VPK][CB];
     __shared__ float sg[2][TB][VPK], sb[2][TB][VPK], rkv[VPK][RG][CB], ro[VPK][RG][CB];
-    const int ncb = S / CB, blk = blockIdx.x / ncb, qh = VPK == 1 ? (blk % kh) : blk, cb = blockIdx.x % ncb;
+    const int ncb = S / CB, blk = blockIdx.x / ncb, qh = VPK == 1 ? gdn_key_head(blk, kh, vh, grouped) : blk, cb = blockIdx.x % ncb;
     const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
     const int64_t channels = int64_t(2 * kh + vh) * S;
-    auto hd_idx = [&](int j) -> int { return VPK == 1 ? blk : (qh + j * kh); };
+    auto hd_idx = [&](int j) -> int { return VPK == 1 ? blk : (grouped ? qh * (vh / kh) + j : qh + j * kh); };
     float st[VPK][RPG];
 #pragma unroll
     for (int j = 0; j < VPK; ++j) {
@@ -433,7 +433,7 @@ __global__ void __launch_bounds__(256) fn_gdn_chunk_gram_k(const float * qk, flo
 }
 template <int C, int VS>
 __global__ void __launch_bounds__(256) fn_gdn_chunk_k(const float * qkv, const float * qk, const float * gates, const float * gram,
-                                                      const float * state, float * next, float * out, int kh, int vh, int dim, int n, bool state_f16) {
+                                                      const float * state, float * next, float * out, int kh, int vh, int dim, int n, bool state_f16, bool grouped) {
     extern __shared__ float sm[];
     const int P = dim + 1;               // padded row stride: rows of a warp's accesses land in different banks
     float * S = sm;                      // [VS][P]
@@ -446,7 +446,8 @@ __global__ void __launch_bounds__(256) fn_gdn_chunk_k(const float * qkv, const f
     float * bt = lg + C;                 // [C]
     float * eg = bt + C;                 // [C] g_t
     float * rg = eg + C;                 // [C] g_C / g_t
-    const int head = blockIdx.x, v0 = blockIdx.y * VS, tid = threadIdx.x, key_head = head % kh;
+    const int head = blockIdx.x, v0 = blockIdx.y * VS, tid = threadIdx.x;
+    const int key_head = gdn_key_head(head, kh, vh, grouped);
     const int channels = (2 * kh + vh) * dim;
     for (int i = tid; i < VS * dim; i += blockDim.x) S[(i / dim) * P + i % dim] = gdn_ld(state, (int64_t(head) * dim + v0 + i / dim) * dim + i % dim, state_f16);
     for (int t0 = 0; t0 < n; t0 += C) {
@@ -523,10 +524,10 @@ __global__ void __launch_bounds__(256) fn_gdn_chunk_k(const float * qkv, const f
 // value head and chunk: U, W [C][dim], M [C][C], lg [C] (running log decay inside the chunk).
 template <int C>
 __global__ void __launch_bounds__(256) fn_gdn_wy_k(const float * qkv, const float * qk, const float * gates, float * U, float * W,
-                                                   float * Mg, float * lgo, int kh, int vh, int dim, int n) {
+                                                   float * Mg, float * lgo, int kh, int vh, int dim, int n, bool grouped) {
     extern __shared__ float sm[];
     const int P = dim + 1, head = blockIdx.x, chunk = blockIdx.y, t0 = chunk * C, cn = min(C, n - t0), tid = threadIdx.x;
-    const int key_head = head % kh, channels = (2 * kh + vh) * dim;
+    const int key_head = gdn_key_head(head, kh, vh, grouped), channels = (2 * kh + vh) * dim;
     float * K = sm; float * Q = K + C * P; float * V = Q + C * P;
     float * A = V + C * P; float * T = A + C * (C + 1);
     float * lg = T + C * (C + 1); float * bt = lg + C; float * eg = bt + C;
@@ -581,9 +582,10 @@ __global__ void __launch_bounds__(256) fn_gdn_wy_k(const float * qkv, const floa
 template <int C, int VS>
 __global__ void __launch_bounds__(256) fn_gdn_seq_k(const float * qk, const float * U, const float * W, const float * Mg,
                                                     const float * lgi, const float * state, float * next, float * out,
-                                                    int kh, int vh, int dim, int n, int chunks, bool state_f16) {
+                                                    int kh, int vh, int dim, int n, int chunks, bool state_f16, bool grouped) {
     extern __shared__ float sm[];
-    const int P = dim + 1, head = blockIdx.x, v0 = blockIdx.y * VS, tid = threadIdx.x, key_head = head % kh;
+    const int P = dim + 1, head = blockIdx.x, v0 = blockIdx.y * VS, tid = threadIdx.x;
+    const int key_head = gdn_key_head(head, kh, vh, grouped);
     float * S = sm; float * Wc = S + VS * P; float * Qc = Wc + C * P; float * Kc = Qc + C * P;
     float * E = Kc + C * P; float * M = E + C * (VS + 1); float * eg = M + C * C; float * rg = eg + C;
     for (int i = tid; i < VS * dim; i += blockDim.x) S[(i / dim) * P + i % dim] = gdn_ld(state, (int64_t(head) * dim + v0 + i / dim) * dim + i % dim, state_f16);
@@ -638,7 +640,7 @@ __global__ void __launch_bounds__(256) fn_gdn_seq_k(const float * qk, const floa
 void fn_gdn_fused(const float * qkv, const float * history, const float * conv_w, float * next_history, float * conv_out,
                   const float * alpha, const float * beta, const float * neg_a, const float * bias,
                   const float * state, float * next_state, float * out,
-                  int kh, int vh, int dim, int n, float eps, cudaStream_t s, bool state_f16) {
+                  int kh, int vh, int dim, int n, float eps, cudaStream_t s, bool state_f16, bool grouped) {
     if (kh <= 0 || vh <= 0 || vh % kh || dim != 128 || n <= 0 || n > 16 || vh > 65535 ||
         !std::isfinite(eps) || eps <= 0.f || !qkv || !history || !conv_w || !next_history ||
         !alpha || !beta || !neg_a || !bias || !state || !next_state || !out ||
@@ -648,17 +650,17 @@ void fn_gdn_fused(const float * qkv, const float * history, const float * conv_w
     const dim3 block(32, 4);
     if (n <= 8)
         fn_gdn_fused_decode_k<8><<<grid, block, 0, s>>>(
-            qkv, history, conv_w, next_history, conv_out, alpha, beta, neg_a, bias, state, next_state, out, kh, vh, n, eps, state_f16);
+            qkv, history, conv_w, next_history, conv_out, alpha, beta, neg_a, bias, state, next_state, out, kh, vh, n, eps, state_f16, grouped);
     else
         fn_gdn_fused_decode_k<16><<<grid, block, 0, s>>>(
-            qkv, history, conv_w, next_history, conv_out, alpha, beta, neg_a, bias, state, next_state, out, kh, vh, n, eps, state_f16);
+            qkv, history, conv_w, next_history, conv_out, alpha, beta, neg_a, bias, state, next_state, out, kh, vh, n, eps, state_f16, grouped);
     const cudaError_t err = cudaPeekAtLastError();
     if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
 }
 
 void fn_gdn_fused_multi(const float * qkv, const float * conv_w, const float * alpha, const float * beta, const float * neg_a,
                         const float * bias, const GdnFusedSeqs & seqs, float * out,
-                        int kh, int vh, int dim, float eps, cudaStream_t s) {
+                        int kh, int vh, int dim, float eps, cudaStream_t s, bool grouped) {
     int nmax = 0;
     for (int q = 0; q < seqs.count; ++q) {
         if (seqs.n[q] <= 0 || seqs.n[q] > 16 || !seqs.history[q] || !seqs.next_history[q] ||
@@ -676,15 +678,15 @@ void fn_gdn_fused_multi(const float * qkv, const float * conv_w, const float * a
     if (vpw == 8) {
         const dim3 grid(unsigned(vh), unsigned(dim / 32), z);
         if (nmax <= 8)
-            fn_gdn_fused_multi_k<8, 8><<<grid, block, 0, s>>>(qkv, conv_w, alpha, beta, neg_a, bias, seqs, out, kh, vh, eps);
+            fn_gdn_fused_multi_k<8, 8><<<grid, block, 0, s>>>(qkv, conv_w, alpha, beta, neg_a, bias, seqs, out, kh, vh, eps, grouped);
         else
-            fn_gdn_fused_multi_k<16, 8><<<grid, block, 0, s>>>(qkv, conv_w, alpha, beta, neg_a, bias, seqs, out, kh, vh, eps);
+            fn_gdn_fused_multi_k<16, 8><<<grid, block, 0, s>>>(qkv, conv_w, alpha, beta, neg_a, bias, seqs, out, kh, vh, eps, grouped);
     } else {
         const dim3 grid(unsigned(vh), unsigned(dim / 16), z);
         if (nmax <= 8)
-            fn_gdn_fused_multi_k<8, 4><<<grid, block, 0, s>>>(qkv, conv_w, alpha, beta, neg_a, bias, seqs, out, kh, vh, eps);
+            fn_gdn_fused_multi_k<8, 4><<<grid, block, 0, s>>>(qkv, conv_w, alpha, beta, neg_a, bias, seqs, out, kh, vh, eps, grouped);
         else
-            fn_gdn_fused_multi_k<16, 4><<<grid, block, 0, s>>>(qkv, conv_w, alpha, beta, neg_a, bias, seqs, out, kh, vh, eps);
+            fn_gdn_fused_multi_k<16, 4><<<grid, block, 0, s>>>(qkv, conv_w, alpha, beta, neg_a, bias, seqs, out, kh, vh, eps, grouped);
     }
     const cudaError_t err = cudaPeekAtLastError();
     if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
@@ -763,7 +765,7 @@ void fn_gdn_release_workspaces() {
 }
 void fn_gdn(const float * qkv, const float * alpha, const float * beta, const float * neg_a,
             const float * bias, const float * state, float * next, float * out,
-            int kh, int vh, int dim, int n, float eps, cudaStream_t s, bool state_f16) {
+            int kh, int vh, int dim, int n, float eps, cudaStream_t s, bool state_f16, bool grouped) {
     if (kh <= 0 || vh <= 0 || vh % kh || dim < 32 || dim > 256 || dim % 32 || n <= 0 ||
         vh > 65535 || (int64_t(2) * kh + vh) * dim * n > std::numeric_limits<int>::max() ||
         int64_t(vh) * dim * dim > std::numeric_limits<int>::max() || !std::isfinite(eps) || eps <= 0.f ||
@@ -784,7 +786,7 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
         // the key-head kernel (fn_gdn_kh_k) for prefills of 64+ tokens at the Flash-Next shape (dim 128,
         // 2 or 3 value heads per key head: one launch walks the sub-chunk with the state in registers
         if (g_gdn_kh > 0 && n >= 64 && dim == 128 && (vh == 2 * kh || vh == 3 * kh)) {
-            fn_gdn_kh_k<1><<<unsigned(vh * (128 / gdnkh::CB)), dim3(gdnkh::CB, gdnkh::RG), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, n, state_f16);
+            fn_gdn_kh_k<1><<<unsigned(vh * (128 / gdnkh::CB)), dim3(gdnkh::CB, gdnkh::RG), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, n, state_f16, grouped);
             return;
         }
         // from 64 tokens (tests may set another value; 0 = off) prefills use the chunked kernel (C 32, 32 value columns)
@@ -814,16 +816,16 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
                     tqllm_dev::set_dyn_smem(fn_gdn_seq_k<C, VS>, int(ssm), "fn_gdn_seq_k<C, VS>");
                     wattr = true;
                 }
-                fn_gdn_wy_k<C><<<dim3(vh, chunks), 256, wsm, s>>>(qkv, qk, gates, U, W, Mg, lg, kh, vh, dim, n);
+                fn_gdn_wy_k<C><<<dim3(vh, chunks), 256, wsm, s>>>(qkv, qk, gates, U, W, Mg, lg, kh, vh, dim, n, grouped);
                 // Omega's sequential pass (gdn_seq_fast.cuh) at dim 128; else fn_gdn_seq_k
                 constexpr bool seq_fast = true;  // the fast sequential pass at dim 128
-                if (seq_fast && dim == 128) fn_gdn_seq_fast(qk, U, W, Mg, lg, state, next, out, kh, vh, dim, n, chunks, s, state_f16);
-                else fn_gdn_seq_k<C, VS><<<dim3(vh, dim / VS), 256, ssm, s>>>(qk, U, W, Mg, lg, state, next, out, kh, vh, dim, n, chunks, state_f16);
+                if (seq_fast && dim == 128) fn_gdn_seq_fast(qk, U, W, Mg, lg, state, next, out, kh, vh, dim, n, chunks, s, state_f16, grouped);
+                else fn_gdn_seq_k<C, VS><<<dim3(vh, dim / VS), 256, ssm, s>>>(qk, U, W, Mg, lg, state, next, out, kh, vh, dim, n, chunks, state_f16, grouped);
                 return;
             }
             const size_t gsmem = 2 * size_t(C) * (dim + 1) * sizeof(float);
             fn_gdn_chunk_gram_k<C><<<dim3(kh, chunks), 256, gsmem, s>>>(qk, gram, kh, dim, n);
-            fn_gdn_chunk_k<C, VS><<<dim3(vh, dim / VS), 256, smem, s>>>(qkv, qk, gates, gram, state, next, out, kh, vh, dim, n, state_f16);
+            fn_gdn_chunk_k<C, VS><<<dim3(vh, dim / VS), 256, smem, s>>>(qkv, qk, gates, gram, state, next, out, kh, vh, dim, n, state_f16, grouped);
             return;
         }
         // value columns per warp (same per-column order: bit-identical): 8 on discrete cards; unified-memory GPUs (GB10)
@@ -832,10 +834,10 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
         const int vpw = g_gdn_vpw ? g_gdn_vpw : tqllm::flashnext::gdn_vpw(tqllm::device_caps().cc, unified, n);
         auto go = [&](auto pc) {  // P = dim / 32 at compile time for dim 128 (as fn_gdn_multi)
             constexpr int P = decltype(pc)::value;
-            if (vpw == 2) fn_gdn_main_k<2, P><<<dim3(vh, dim / 8), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n, state_f16);
-            else if (vpw == 4) fn_gdn_main_k<4, P><<<dim3(vh, dim / 16), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n, state_f16);
-            else if (vpw == 8) fn_gdn_main_k<8, P><<<dim3(vh, dim / 32), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n, state_f16);
-            else fn_gdn_main_k<1, P><<<dim3(vh, dim / 4), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n, state_f16);
+            if (vpw == 2) fn_gdn_main_k<2, P><<<dim3(vh, dim / 8), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n, state_f16, grouped);
+            else if (vpw == 4) fn_gdn_main_k<4, P><<<dim3(vh, dim / 16), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n, state_f16, grouped);
+            else if (vpw == 8) fn_gdn_main_k<8, P><<<dim3(vh, dim / 32), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n, state_f16, grouped);
+            else fn_gdn_main_k<1, P><<<dim3(vh, dim / 4), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n, state_f16, grouped);
         };
         if (dim == 128) go(std::integral_constant<int, 4>{}); else go(std::integral_constant<int, 0>{});
     }
@@ -848,7 +850,7 @@ void fn_gdn_prep_gates(const float * qkv, const float * alpha, const float * bet
 }
 void fn_gdn_set_kh(int on) { g_gdn_kh = on; }
 void fn_gdn_multi(const float * qkv, const float * alpha, const float * beta, const float * neg_a, const float * bias,
-                  const GdnSeqs & seqs, float * out, int kh, int vh, int dim, float eps, cudaStream_t s) {
+                  const GdnSeqs & seqs, float * out, int kh, int vh, int dim, float eps, cudaStream_t s, bool grouped) {
     int rows = 0, nmax = 0;
     for (int q = 0; q < seqs.count; ++q) {
         if (seqs.n[q] <= 0 || seqs.off[q] != rows || !seqs.state[q] || !seqs.next[q] || seqs.state[q] == seqs.next[q])
@@ -870,10 +872,10 @@ void fn_gdn_multi(const float * qkv, const float * alpha, const float * beta, co
     const unsigned z = unsigned(seqs.count);
     auto go = [&](auto pc) {  // P = dim / 32 at compile time for Flash-Next's dim 128 (same ops, fewer guarded steps)
         constexpr int P = decltype(pc)::value;
-        if (vpw == 1) fn_gdn_main_multi_k<1, P><<<dim3(vh, dim / 4, z), dim3(32, 4), 0, s>>>(qkv, qk, gates, seqs, out, kh, vh, dim);
-        else if (vpw == 2) fn_gdn_main_multi_k<2, P><<<dim3(vh, dim / 8, z), dim3(32, 4), 0, s>>>(qkv, qk, gates, seqs, out, kh, vh, dim);
-        else if (vpw == 4) fn_gdn_main_multi_k<4, P><<<dim3(vh, dim / 16, z), dim3(32, 4), 0, s>>>(qkv, qk, gates, seqs, out, kh, vh, dim);
-        else fn_gdn_main_multi_k<8, P><<<dim3(vh, dim / 32, z), dim3(32, 4), 0, s>>>(qkv, qk, gates, seqs, out, kh, vh, dim);
+        if (vpw == 1) fn_gdn_main_multi_k<1, P><<<dim3(vh, dim / 4, z), dim3(32, 4), 0, s>>>(qkv, qk, gates, seqs, out, kh, vh, dim, grouped);
+        else if (vpw == 2) fn_gdn_main_multi_k<2, P><<<dim3(vh, dim / 8, z), dim3(32, 4), 0, s>>>(qkv, qk, gates, seqs, out, kh, vh, dim, grouped);
+        else if (vpw == 4) fn_gdn_main_multi_k<4, P><<<dim3(vh, dim / 16, z), dim3(32, 4), 0, s>>>(qkv, qk, gates, seqs, out, kh, vh, dim, grouped);
+        else fn_gdn_main_multi_k<8, P><<<dim3(vh, dim / 32, z), dim3(32, 4), 0, s>>>(qkv, qk, gates, seqs, out, kh, vh, dim, grouped);
     };
     if (dim == 128) go(std::integral_constant<int, 4>{}); else go(std::integral_constant<int, 0>{});
 }

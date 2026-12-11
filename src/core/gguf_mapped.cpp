@@ -1,6 +1,7 @@
 #include "gguf_mapped.hpp"
 #include "dequant.hpp"
 #include "hf_folder.hpp"
+#include "fitq_file.hpp"
 #include <map>
 #include <set>
 #include <mutex>
@@ -51,7 +52,7 @@ struct MappedGguf::Folder {
 };
 
 MappedGguf::MappedGguf(const std::string & path, GgufDialect dialect) {
-    if (hf_folder(path)) { folder_ = std::make_unique<Folder>(); file_ = hf_open(path); return; }
+    if (fitq::is_fitq_source(path) || hf_folder(path)) { folder_ = std::make_unique<Folder>(); file_ = hf_open(path); return; }
     mapping_ = std::make_unique<Mapping>(path); file_ = gguf_open_shard(path, dialect);
 }
 MappedGguf::MappedGguf(const std::string & path, Raw) : mapping_(std::make_unique<Mapping>(path)) { file_.path = path; }
@@ -60,7 +61,13 @@ std::unique_ptr<MappedGguf> MappedGguf::raw(const std::string & path) {
 }
 MappedGguf::~MappedGguf() = default;
 void MappedGguf::release_tensor(const std::string & name) const {
-    if (folder_ || replaced_.count(name)) return;  // a folder's shards stay mapped; built tensors stay built
+    if (replaced_.count(name)) return;
+    if (folder_) {
+        const auto & t = file_.tensors.at(name);
+        if (t.release) t.release();
+        else if (!t.built()) folder_->shard(t.file).file.drop(t.offset, t.bytes);
+        return;
+    }
     const auto v = tensor(name);
     mapping_->file.drop(size_t(v.data - mapping_->data), v.size);
 }
@@ -92,7 +99,12 @@ size_t MappedGguf::warm_tensor(const std::string & name, int threads) const {
     return done;
 }
 void MappedGguf::advise_random(const std::string & name) const {
-    if (folder_ || replaced_.count(name)) return;
+    if (replaced_.count(name)) return;
+    if (folder_) {
+        const auto & t = file_.tensors.at(name);
+        if (!t.built()) folder_->shard(t.file).file.advise_random(t.offset, t.bytes);
+        return;
+    }
     const auto v = tensor(name);
     mapping_->file.advise_random(size_t(v.data - mapping_->data), v.size);
     on_demand_.insert(name);

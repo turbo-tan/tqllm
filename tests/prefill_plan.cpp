@@ -67,6 +67,25 @@ int main() {
     { auto t = tuning(16384); t.context_bytes = ctx128; expect(prefill_plan(s, t, 122555, free0).need == prefill_plan(s, tuning(16384), 122555, free0).need + ctx128, "the context state adds to the need"); }
     expect(prefill_plan(s, tuning(8192), 30892, 64 * size_t(1024) * MB).release == 0, "nothing released on a 64 GB device");
 
+    {
+        constexpr int tokens = 16384;
+        const PrefillShape plain{2048, 4, 512, 8, 256, 40, 0};
+        auto fitq = plain;
+        fitq.fitq_input_f32 = true;
+        const auto tune = tuning(tokens);
+        const auto base = prefill_chunk_bytes(plain, tune, tokens);
+        const auto fitq_bytes = prefill_chunk_bytes(fitq, tune, tokens);
+        expect(base.activations == 233 * MB + 5 * MB / 16, "existing FP16 expert-input estimate");
+        expect(fitq_bytes.activations == base.activations + 128 * MB && fitq_bytes.total() == base.total() + 128 * MB,
+               "16K FITQ prefill charges 128 MiB of FP32 expert inputs");
+        const auto ordinary = prefill_plan(plain, tune, tokens, base.total());
+        const auto extra = prefill_plan(fitq, tune, tokens, base.total());
+        expect(ordinary.release == 0 && extra.release == 128 * MB, "FITQ activates bank release at the previous exact fit");
+        const std::vector<size_t> available{64 * MB, 64 * MB, 64 * MB};
+        expect(banks_to_borrow(ordinary, available, BorrowMode::Auto) == 0 &&
+               banks_to_borrow(extra, available, BorrowMode::Auto) == 2, "FITQ borrows just enough banks for the input buffer");
+    }
+
     // 3. borrow policies over 48 LRU banks of 274 MB (13.1 GB)
     const std::vector<size_t> banks(48, 274 * MB);
     const int k_auto = banks_to_borrow(p8, banks, BorrowMode::Auto);

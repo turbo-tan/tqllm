@@ -2,6 +2,7 @@
 
 #include "fitq_codec.hpp"
 #include "fitq_mat.hpp"
+#include "gguf_mapped.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -40,6 +41,10 @@ inline fitq::Bytes as_bytes(std::span<const char> b) {
     return {reinterpret_cast<const uint8_t *>(b.data()), b.size()};
 }
 
+inline fitq::Bytes as_bytes(GgufBytes b) {
+    return {reinterpret_cast<const uint8_t *>(b.data), b.size};
+}
+
 inline float bf16(uint16_t bits) { return std::bit_cast<float>(uint32_t(bits) << 16); }
 
 inline uint16_t bf16_bits(float x) {
@@ -59,6 +64,10 @@ inline float f16(fitq::Bytes scale, size_t r) {
 struct Payload {
     FitqMat hdr;
     fitq::Bytes signs, scales, outputs, streams;
+
+    template<class T>
+    requires std::is_same_v<std::remove_cvref_t<T>, GgufBytes>
+    explicit Payload(const T & data) : Payload(std::span<const char>{data.data, data.size}) {}
 
     explicit Payload(std::span<const char> data) {
         check(data.size() >= sizeof hdr, "short FITQ header");

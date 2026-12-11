@@ -17,6 +17,8 @@ const HfArch * hf_arch(const std::string & hf_name);
 void hf_map_minimax_m3(const HfFolder & h, GgufFile & f);
 void hf_map_minimax_m3_dspark(const HfFolder & h, GgufFile & f);
 void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f);  // arch_qwen4_exp.cpp
+std::vector<bool> qwen4_exp_metadata(const HfFolder & h, GgufFile & f, const std::vector<double> & ple_layers);
+void fitq_map_qwen4_exp(const fitq::File & source, const HfFolder & h, GgufFile & f);
 void hf_map_qwen35(const HfFolder & h, GgufFile & f);     // arch_qwen35.cpp
 void hf_map_inkling2_loop(const HfFolder & h, GgufFile & f);  // arch_inkling2_loop.cpp
 void hf_map_nanbeige(const HfFolder & h, GgufFile & f);       // arch_nanbeige.cpp

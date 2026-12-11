@@ -545,6 +545,8 @@ int main(int argc, char ** argv) {
             if (model_path.empty()) model_path = model_dir + "/weights.tqbin";
             if (tokenizer_path.empty()) tokenizer_path = model_dir + "/tokenizer.tqtok";
         }
+        if (!mmproj.empty() && tqllm::model_uses_fitq(model_path))
+            throw std::invalid_argument("FITQ serves text only; --mmproj is not supported");
         tokenizer_path = tqllm::tokenizer_for(model_path, tokenizer_path);
         if (model_path.empty() || tokenizer_path.empty() || port == 0 || port > 65535 || context == 0 || max_tokens == 0 || name.empty() || np == 0 || np > 128) {
             usage();
@@ -895,17 +897,19 @@ int main(int argc, char ** argv) {
             // the template is GGUF / Hugging Face metadata; a model file without any (a .tqfn manifest, weights.tqbin, a
             // plugin engine's file) or without tokenizer metadata (MiniMax-M3 from tools/minimax_convert.cpp) takes the
             // --tokenizer GGUF's
-            auto metadata = [](const std::string & p) {
-                return std::filesystem::is_directory(p) || (p.size() > 5 && p.compare(p.size() - 5, 5, ".gguf") == 0);
+            auto metadata = [](const std::filesystem::path & p) {
+                return std::filesystem::is_directory(p) || p.extension() == ".gguf" || p.extension() == ".fitq";
+            };
+            auto open_fallback = [](const std::filesystem::path & p) {
+                return p.extension() == ".gguf" ? tqllm::gguf_open_shard(p.string()) : tqllm::gguf_open(p.string());
             };
             const bool own = metadata(model_path);
             if (own || metadata(tokenizer_path)) {
-                const auto g = tqllm::gguf_open(own ? model_path : tokenizer_path);
+                const auto g = own ? tqllm::gguf_open(model_path) : open_fallback(tokenizer_path);
                 if (const auto it = g.kv.find("tokenizer.chat_template"); it != g.kv.end()) src = it->second.str;
             }
-            if (src.empty() && own && tokenizer_path != model_path && tokenizer_path.size() > 5 &&
-                tokenizer_path.compare(tokenizer_path.size() - 5, 5, ".gguf") == 0) {
-                const auto tg = tqllm::gguf_open_shard(tokenizer_path);
+            if (src.empty() && own && tokenizer_path != model_path && metadata(tokenizer_path)) {
+                const auto tg = open_fallback(tokenizer_path);
                 if (const auto it = tg.kv.find("tokenizer.chat_template"); it != tg.kv.end()) src = it->second.str;
             }
         } else if (!model_dir.empty()) {

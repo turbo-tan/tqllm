@@ -846,6 +846,10 @@ void check_regressions() {
 
 } // namespace
 
+#ifdef TQLLM_TEST_FITQ_LAYER
+void check_fitq_layer(const char *);
+#endif
+
 int main(int argc, char ** argv) try {
     tqllm::skip_test_without_mma("FITQ dense kernels");
     check(argc <= 2, "usage: test-fitq-kernels [oracle-directory]");
@@ -859,6 +863,9 @@ int main(int argc, char ** argv) try {
             if (const char * env_oracle = std::getenv("FITQ_GOLDEN_DIR"); env_oracle && *env_oracle) oracle = env_oracle;
         }
         real_check(model, oracle);
+#ifdef TQLLM_TEST_FITQ_LAYER
+        check_fitq_layer(model);
+#endif
     } else std::puts("FITQ_MODEL_DIR unset: real dense projections skipped");
     check_plain8_slice(128, 128, 128);
     check_plain8_slice(1, 13, 69);

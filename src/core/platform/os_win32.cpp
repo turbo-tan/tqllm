@@ -98,6 +98,7 @@ struct ReadFile::Impl { HANDLE file = INVALID_HANDLE_VALUE; };
 ReadFile::ReadFile(const std::string & path) : impl_(std::make_unique<Impl>()) { impl_->file = open_read(path); }
 ReadFile::~ReadFile() { if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file); }
 bool ReadFile::ok() const { return impl_->file != INVALID_HANDLE_VALUE; }
+void ReadFile::advise_random() const noexcept {}  // open_read already requests random access
 int64_t ReadFile::read_at(void * dst, size_t bytes, uint64_t offset) const {
     char * out = static_cast<char *>(dst);
     int64_t total = 0;

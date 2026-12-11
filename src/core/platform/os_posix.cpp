@@ -76,7 +76,23 @@ ReadFile::ReadFile(const std::string & path) : impl_(std::make_unique<Impl>()) {
 ReadFile::~ReadFile() { if (impl_->fd >= 0) close(impl_->fd); }
 bool ReadFile::ok() const { return impl_->fd >= 0; }
 int64_t ReadFile::read_at(void * dst, size_t bytes, uint64_t offset) const {
-    return int64_t(pread(impl_->fd, dst, bytes, off_t(offset)));
+    auto * out = static_cast<char *>(dst);
+    size_t done = 0;
+    while (done < bytes) {
+        const ssize_t r = pread(impl_->fd, out + done, bytes - done, off_t(offset + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) break;
+        done += size_t(r);
+    }
+    return int64_t(done);
+}
+void ReadFile::advise_random() const noexcept {
+#if defined(__linux__)
+    if (ok()) posix_fadvise(impl_->fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
 }
 bool ReadFile::drop_cache(uint64_t offset, uint64_t bytes) const noexcept {
 #ifdef POSIX_FADV_DONTNEED

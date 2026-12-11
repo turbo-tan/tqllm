@@ -59,6 +59,11 @@ public:
 class Checkpoint {
     std::vector<std::unique_ptr<MappedGguf>> files_;
     std::map<std::string, size_t> owners_;
+    struct A8GateInput {
+        std::unique_ptr<Device<char>> storage;
+        Mat mat;
+    };
+    mutable std::vector<A8GateInput> a8_gate_inputs_;
     static constexpr std::array<const char *, 3> expert_suffixes{
         "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
     void validate_expert_shape(const std::string & name, const GgufTensor & tensor, int projection) const {
@@ -95,6 +100,7 @@ public:
     inline int count_attention_slots() const;
     double epsilon = 0.;
     int key_heads = 0, value_heads = 0, state_dim = 0, conv_kernel = 0;
+    bool gdn_grouped_heads = false;
     int attention_heads = 0, attention_kvheads = 0, attention_dim = 0, rotary = 0;
     float theta = 0.f;
     int msec[3] = {0, 0, 0};  // interleaved M-RoPE sections (rope.dimension_sections: t, h, w rotary pairs) for image prompts
@@ -109,7 +115,11 @@ public:
         for(const auto & f:files_)if(!f->discard_pages())ok=false;
         return ok;
     }
-    struct Resident { Mat m; std::vector<std::unique_ptr<Device<char>>> mem; std::unique_ptr<Device<float>> dense; };
+    friend struct FnSharedA8;
+    struct Resident {
+        Mat m; std::vector<std::unique_ptr<Device<char>>> mem; std::unique_ptr<Device<float>> dense;
+        std::vector<char> a8_key;
+    };
     mutable std::map<std::string, std::unique_ptr<Resident>> resident_;
     // Parking: a resident matrix's device buffers copied to pinned host memory and freed, put back (byte for byte, kernels
     // tuned by shape) before its next use. Small cards park the LM heads through a layer-outer prefill.
@@ -140,12 +150,13 @@ public:
               fresh.push_back(buf->p); r.mem.push_back(std::move(buf));
           } }
         auto repoint = [&](const void * q) -> const void * {
-            const char * c = static_cast<const char *>(q);
-            for (size_t i = 0; i < pk.old.size(); ++i) if (c >= pk.old[i] && c < pk.old[i] + pk.bytes[i]) return fresh[i] + (c - pk.old[i]);
+            const auto addr = reinterpret_cast<uintptr_t>(q);
+            for (size_t i = 0; q && i < pk.old.size(); ++i)
+                if (const auto b = reinterpret_cast<uintptr_t>(pk.old[i]); addr >= b && addr - b < pk.bytes[i]) return fresh[i] + (addr - b);
             return q;
         };
         require(!r.m.fmt->parts(), "park: composite heads are not supported");
-        r.m.p = repoint(r.m.p); r.m.aux = repoint(r.m.aux);
+        r.m.p = repoint(r.m.p); r.m.aux = repoint(r.m.aux); r.m.meta = repoint(r.m.meta);
         for (char * h : pk.host) ck(cudaFreeHost(h));
         parked_.erase(it);
     }
@@ -256,6 +267,8 @@ public:
         OnStream(const Checkpoint & c, cudaStream_t s) : cp(c), prev(c.stream_) { c.stream_ = s; }
         ~OnStream() { cp.stream_ = prev; }
     };
+    mutable const float * a8_src_ = nullptr; mutable int a8_tokens_ = 0, a8_cols_ = 0;
+    mutable const std::vector<char> * a8_key_ = nullptr; mutable A8Act a8_act_{};
     struct SharedInput {
         const Checkpoint & cp; std::unique_ptr<Device<__half>> buf; bool set = false;
         // have: x already converted to FP16 by the caller (same conversion), reused instead of converting again
@@ -310,6 +323,7 @@ public:
             auto file = std::make_unique<MappedGguf>(argv[i], dialect); const auto & metadata = file->file();
             if (files_.empty()) {
                 config = qwen4exp_config(metadata); expected = int(metadata.num("split.count", 1));
+                gdn_grouped_heads = metadata.num("qwen4exp.gdn_grouped_heads", 0) != 0;
                 epsilon = metadata.num("qwen4exp.attention.layer_norm_rms_epsilon");
                 key_heads = int(metadata.num("qwen4exp.ssm.group_count"));
                 value_heads = int(metadata.num("qwen4exp.ssm.time_step_rank"));
@@ -536,6 +550,10 @@ public:
         const auto name = "blk." + std::to_string(layer) + "." + expert_suffixes[proj];
         return uint32_t(file(name).file().tensors.at(name).type);
     }
+    void preload_a8_gate_inputs() const;
+    Mat a8_gate_input(int layer) const {
+        return size_t(layer) < a8_gate_inputs_.size() ? a8_gate_inputs_[layer].mat : Mat{};
+    }
     std::array<ExpertPayload, 3> expert_payload(int layer, int id) const {
         std::array<ExpertPayload, 3> result;
         for (int i = 0; i < 3; ++i) {
@@ -565,10 +583,10 @@ public:
             const void * result = buffer->p; allocations.push_back(std::move(buffer)); return result;
         };
         const auto matrix = format->load(std::vector<char>(raw.data, raw.data + raw.size), int(t.ne[1]), config.hidden, upload, nullptr);
-        Device<__half> input(hidden.size()); std::vector<__half> half(hidden.size());
-        for (size_t j = 0; j < hidden.size(); ++j) half[j] = __float2half_rn(hidden[j]);
-        input.put(half); Device<float> output(t.ne[1]);
-        matrix.fmt->matvec_f32(matrix, input.p, output.p, 1, nullptr);
+        Device<float> input(hidden.size()), output(t.ne[1]);
+        Device<__half> half(matrix.fmt->has_a8() ? 0 : hidden.size());
+        input.put(hidden);
+        head_matvec(matrix, input.p, half.p, output.p, 1, 1, nullptr);
         return output.get();
     }
     // head logits for several hidden rows (row-major, `hidden` floats each) with one load of the output matrix
@@ -612,6 +630,7 @@ public:
         };
         const auto raw = f.tensor(name);
         slot.m = format->load(std::vector<char>(raw.data, raw.data + raw.size), rows, cols, upload, nullptr);
+        if (format->has_a8()) slot.a8_key = format->a8_input_key(raw.data, raw.size);
         auto ends_with = [&](const char * suf) {
             const size_t n = std::strlen(suf);
             return name.size() >= n && name.compare(name.size() - n, n, suf) == 0;
@@ -626,6 +645,7 @@ public:
                                   name.find("shexp") != std::string::npos || name.find("hc_") != std::string::npos);
         if (resident && tile_ok && !i8h_untiled) tqllm::tile_dense(slot.m);  // K6 / K5 / I8H: tiled loads, same bits
     }
+    void preload_a8_mats() const;
     // a resident weight the FP16 prefill GEMMs read through an FP16 copy: quantised (dequantised), BF16 or F32 (rounded
     // to nearest; mixer weights sit far inside FP16's range)
     bool half_copy_ok(const std::string & name) const {
@@ -796,7 +816,7 @@ public:
         const double t_res = ms();
         const size_t V = r->m.rows, H = config.hidden;
         const DraftHeadU4h * vh = dfl_verify_k3_ ? dfl_verify_k3_.get() : dfl_head_u4h_.get();
-        if (count >= 64 && !exact_f32() && !cpu_q8_projection && !f32_q6_projection &&
+        if (!r->m.fmt->has_a8() && count >= 64 && !exact_f32() && !cpu_q8_projection && !f32_q6_projection &&
             (H % 32) == 0 && (V % 16) == 0 && tqllm_cuda::Fp8Gemm::mxfp8_supported() && ensure_head_fp8(int(V), int(H))) {
             const void * key = r->m.p;
             const __half * whp = nullptr;
@@ -826,7 +846,7 @@ public:
             for (int t = 0; t < count; ++t) best[size_t(t)] = int(got[size_t(t)]);
             return best;
         }
-        if (!vh && count >= 64 && !exact_f32() && !cpu_q8_projection && !f32_q6_projection && (H % 64) == 0 && tqllm::has_mma_m16n8()) {
+        if (!r->m.fmt->has_a8() && !vh && count >= 64 && !exact_f32() && !cpu_q8_projection && !f32_q6_projection && (H % 64) == 0 && tqllm::has_mma_m16n8()) {
             const int chunk = 64;
             Device<__half> input(size_t(count) * H);
             Device<float> output(size_t(chunk) * V);
@@ -888,10 +908,7 @@ public:
         __half * const hin = head_buf(head_in_, tmp_in, size_t(count) * H, cache);
         float * const hout = head_buf(head_out_, tmp_out, size_t(count) * V, cache);
         const double t_alloc = ms();
-        tqllm_cuda::vis_f32_to_h(rows, hin, int64_t(count) * H, nullptr);
-        const int step = head_step(r->m, count);
-        for (int b = 0; b < count; b += step)
-            r->m.fmt->matvec_f32(r->m, hin + size_t(b) * H, hout + size_t(b) * V, std::min(step, count - b), nullptr);
+        head_matvec(r->m, rows, hin, hout, count, head_step(r->m, count), nullptr);
         const double t_launch = ms();
         auto best = argmax_rows_cached(hout, int(V), count);
         if (req_log) std::fprintf(stderr, "tqllm: head argmax %d rows: resident %.0f ms, alloc %.0f ms, launches %.0f ms, argmax+sync %.0f ms\n",
@@ -909,9 +926,9 @@ public:
                           uint32_t * d_ids, uint32_t * arg_scr) const {
         const auto * r = &head_resident();
         const size_t V = r->m.rows, H = config.hidden;
-        tqllm_cuda::vis_f32_to_h(rows, input, int64_t(count) * H, nullptr);
         const DraftHeadU4h * vh = dfl_verify_k3_ ? dfl_verify_k3_.get() : dfl_head_u4h_.get();
         if (head_argmax_uses_topk16() && count >= 1 && count <= 16) {
+            tqllm_cuda::vis_f32_to_h(rows, input, int64_t(count) * H, nullptr);
             const bool tiled = std::string(r->m.fmt->name()) == "K6T";
             const int ncand = vh->is_k3
                 ? tqllm_cuda::k3_topk16_chunks(vh->w4->p, vh->kr->p, input, int(V), int(H), count,
@@ -922,10 +939,20 @@ public:
                                                 tiled, input, topk_scr, ncand, int(H), count, d_ids, nullptr);
             return;
         }
-        const int step = head_step(r->m, count);
-        for (int b = 0; b < count; b += step)
-            r->m.fmt->matvec_f32(r->m, input + size_t(b) * H, logits + size_t(b) * V, std::min(step, count - b), nullptr);
+        head_matvec(r->m, rows, input, logits, count, head_step(r->m, count), nullptr);
         tqllm_cuda::argmax_cols(logits, int(V), count, d_ids, arg_scr, nullptr);
+    }
+    static void head_matvec_a8(const Mat & m, const float * rows, float * logits, int count, cudaStream_t s);
+    static void head_matvec(const Mat & m, const float * rows, __half * half, float * logits, int count, int step, cudaStream_t s) {
+        if (count <= 0) return;
+        const size_t h = m.cols, v = m.rows;
+        if (m.fmt->has_a8()) { head_matvec_a8(m, rows, logits, count, s); return; }
+        tqllm_cuda::vis_f32_to_h(rows, half, int64_t(count) * h, s);
+        for (int b = 0; b < count; b += step)
+            m.fmt->matvec_f32(m, half + size_t(b) * h, logits + size_t(b) * v, std::min(step, count - b), s);
+    }
+    bool has_a8(const std::string & name) const {
+        return has_tensor(name) && has_a8_projection(uint32_t(file(name).file().tensors.at(name).type));
     }
     //columns per head launch: a several-sequence verify block (up to 32 rows) reads the head once when the format's
     // wide matvec equals its 8-column launches (max_exact_cols, tests/matvec_wide.cu at the head's shape)
@@ -955,11 +982,8 @@ public:
     std::vector<float> head_logits_device(const float * rows, int count) const {
         const auto * r = &head_resident();
         const size_t V = r->m.rows, H = config.hidden;
-        Device<__half> input(size_t(count) * H); Device<float> output(size_t(count) * V);
-        tqllm_cuda::vis_f32_to_h(rows, input.p, int64_t(count) * H, nullptr);
-        const int step = head_step(r->m, count);
-        for (int b = 0; b < count; b += step)
-            r->m.fmt->matvec_f32(r->m, input.p + size_t(b) * H, output.p + size_t(b) * V, std::min(step, count - b), nullptr);
+        Device<__half> input(r->m.fmt->has_a8() ? 0 : size_t(count) * H); Device<float> output(size_t(count) * V);
+        head_matvec(r->m, rows, input.p, output.p, count, head_step(r->m, count), nullptr);
         return output.get();
     }
     // GPU-filtered candidate list for temperature > 0 sampling: avoids copying count*V*4 bytes to CPU and running V CPU exp()s.
@@ -967,11 +991,8 @@ public:
                                 std::vector<std::vector<std::pair<float, int>>> & out) const {
         const auto * r = &head_resident();
         const size_t V = r->m.rows, H = config.hidden;
-        Device<__half> input(size_t(count) * H); Device<float> output(size_t(count) * V);
-        tqllm_cuda::vis_f32_to_h(rows, input.p, int64_t(count) * H, nullptr);
-        const int step = head_step(r->m, count);
-        for (int b = 0; b < count; b += step)
-            r->m.fmt->matvec_f32(r->m, input.p + size_t(b) * H, output.p + size_t(b) * V, std::min(step, count - b), nullptr);
+        Device<__half> input(r->m.fmt->has_a8() ? 0 : size_t(count) * H); Device<float> output(size_t(count) * V);
+        head_matvec(r->m, rows, input.p, output.p, count, head_step(r->m, count), nullptr);
         Device<int> rmax(count), cnt(count), did(size_t(count) * max_cand);
         Device<float> dp(size_t(count) * max_cand);
         tqllm_cuda::logits_filter_exp(output.p, int(V), count, temp, min_p, rmax.p, dp.p, did.p, cnt.p, max_cand, nullptr);
@@ -1270,6 +1291,7 @@ public:
             return;
         }
         const auto & r = ids ? draft_head_resident() : head_resident();
+        require(!r.m.fmt->has_a8(), "A8 BF16 head logits are not supported");
         const size_t V = r.m.rows, H = config.hidden;
         reserve_dfl_head_in(count);
         tqllm_cuda::bf16_to_h(rows, dfl_head_in_->p, int(size_t(count) * H), s);
@@ -1296,7 +1318,9 @@ public:
             r.m.fmt->matvec_f32(r.m, dfl_head_in_->p + size_t(b) * H, logits + size_t(b) * V, std::min(step, count - b), s);
     }
     void head_logits_bf16(const __nv_bfloat16 * rows, int count, float * logits, cudaStream_t s) const {
-        const auto & r = head_resident(); const size_t V = r.m.rows, H = config.hidden;
+        const auto & r = head_resident();
+        require(!r.m.fmt->has_a8(), "A8 BF16 head logits are not supported");
+        const size_t V = r.m.rows, H = config.hidden;
         reserve_dfl_head_in(count);
         tqllm_cuda::bf16_to_h(rows, dfl_head_in_->p, int(size_t(count) * H), s);
         const int step = std::max(1, r.m.fmt->max_matvec_cols());
@@ -1310,8 +1334,7 @@ public:
         std::unique_ptr<Device<__half>> tmp_in; std::unique_ptr<Device<float>> tmp_out;
         __half * const hin = head_buf(head_in_, tmp_in, size_t(config.hidden), cache);
         float * const hout = head_buf(head_out_, tmp_out, V, cache);
-        tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, hin, config.hidden, nullptr);
-        r.m.fmt->matvec_f32(r.m, hin, hout, 1, nullptr);
+        head_matvec(r.m, rows + size_t(count - 1) * config.hidden, hin, hout, 1, 1, nullptr);
         if (conf) {
             std::unique_ptr<Device<uint32_t>> tmp_pk;
             const size_t pksz = 2 + tqllm_cuda::kFnSoftmaxPeakScratch;
@@ -1470,11 +1493,11 @@ public:
         const auto matrix = format->load(std::vector<char>(raw.data, raw.data + raw.size), int(t.ne[1]), config.hidden, upload, nullptr);
         const size_t h = t.ne[0], V = t.ne[1];
         std::vector<float> out(size_t(count) * V);
-        Device<__half> input(h); Device<float> output(V); std::vector<__half> half(h);
+        Device<float> input(h), output(V); Device<__half> half(matrix.fmt->has_a8() ? 0 : h); std::vector<float> row(h);
         for (int r = 0; r < count; ++r) {
-            for (size_t j = 0; j < h; ++j) half[j] = __float2half_rn(rows[size_t(r) * h + j]);
-            input.put(half);
-            matrix.fmt->matvec_f32(matrix, input.p, output.p, 1, nullptr);
+            std::copy_n(rows.data() + size_t(r) * h, h, row.data());
+            input.put(row);
+            head_matvec(matrix, input.p, half.p, output.p, 1, 1, nullptr);
             const auto o = output.get();
             std::copy(o.begin(), o.end(), out.begin() + size_t(r) * V);
         }
@@ -1482,8 +1505,14 @@ public:
     }
     // a projection of `name` takes a caller's FP16 image of its input (SharedInput): resident quantised weights
     bool takes_half_input(const std::string & name) const {
-        const int ty = int(file(name).file().tensors.at(name).type);
-        return resident && !cpu_q8_projection && !exact_f32() && ty != GGML_TQ3_4S && ty != GGML_F32 && ty != GGML_BF16 && ty != GGML_F16;
+        const uint32_t ty = file(name).file().tensors.at(name).type;
+        if (!resident || cpu_q8_projection || exact_f32() || ty == GGML_TQ3_4S || ty == GGML_F32 || ty == GGML_BF16 || ty == GGML_F16)
+            return false;
+        return !has_a8_projection(ty);
+    }
+    static bool has_a8_projection(uint32_t type) {
+        const auto * f = weight_format(type);
+        return f && f->has_a8();
     }
     // Fused gate + up + SwiGLU for two resident Q8_0 (I8H) projections (1..8 tokens).
     static int batch_fp8_min() { return 65; }
@@ -1690,11 +1719,14 @@ public:
     bool prepare_mxfp8_pre_x(const std::string & name, int cols, int rows, int tokens, uint8_t ** out_x8, uint8_t ** out_sx) const {
         if (!resident || ((rt.block_seqs > 1 || run.tune.dense_min <= 0 || tokens < run.tune.dense_min) && !batch_fp8_active(tokens)) ||
             !prefill_mxfp8_on() || dense_int8_mode() || f32_q6_projection || exact_f32() || cpu_q8_projection ||
-            (cols % 32) || (rows % 16) || !tqllm_cuda::Fp8Gemm::mxfp8_supported() || !ensure_fp8())
+            (cols % 32) || (rows % 16) || !tqllm_cuda::Fp8Gemm::mxfp8_supported() ||
+            has_a8_projection(file(name).file().tensors.at(name).type) || !ensure_fp8())
             return false;
         return fp8_->prepare_prequant_x(tokens, cols, out_x8, out_sx);
     }
     static int dense_int8_mode() { static const int v = std::getenv("TQFN_DENSE_INT8") ? std::atoi(std::getenv("TQFN_DENSE_INT8")) : 0; return v; }
+    void project_a8_dense(const std::string & name, const float * input, float * output, __half * output_h,
+                          int cols, int rows, int tokens, bool prequant_x) const;
     // output_h: FP16 output instead of `output` (null then). The dense FP16 GEMM rounds its fp32 sums to FP16 once; every
     // other path computes fp32 and converts.
     void project(const std::string & name, const float * input, float * output, int cols, int rows, int tokens, __half * output_h = nullptr,
@@ -1702,8 +1734,10 @@ public:
         const auto & f = file(name); const auto & t = f.file().tensors.at(name);
         require(t.ne == std::vector<uint64_t>{uint64_t(cols), uint64_t(rows)},
                 "stage projection shape/type differs: " + name);
+        const bool quantised = t.type != GGML_TQ3_4S && t.type != GGML_F32 && t.type != GGML_BF16 && t.type != GGML_F16;
+        const auto * format = quantised ? weight_format(t.type) : nullptr;
+        if (format && format->has_a8()) { project_a8_dense(name, input, output, output_h, cols, rows, tokens, prequant_x); return; }
         if (output_h) {
-            const bool quantised = t.type != GGML_TQ3_4S && t.type != GGML_F32 && t.type != GGML_BF16 && t.type != GGML_F16;
             const bool mxfp8_h = resident && (rt.block_seqs <= 1 || batch_fp8_active(tokens)) && prefill_mxfp8_on() && tqllm_cuda::Fp8Gemm::mxfp8_supported() &&
                                  (cols % 32 == 0) && (rows % 16 == 0) &&
                                  ((run.tune.dense_min > 0 && tokens >= run.tune.dense_min) || batch_fp8_active(tokens)) && ensure_fp8();
@@ -1735,8 +1769,7 @@ public:
             require(rc == CUBLAS_STATUS_SUCCESS, "Q6_K diagnostic projection failed"); ck(finished);
             return;
         }
-        if (t.type != GGML_TQ3_4S && t.type != GGML_F32 && t.type != GGML_BF16 && t.type != GGML_F16 && !exact_f32()) {
-            const auto * format = weight_format(t.type);
+        if (quantised && !exact_f32()) {
             require(format && format->basis() == Basis::Plain, "native stage projection format unsupported: " + name);
             Resident local; Resident * slot = &local;
             if (resident) { auto & r = resident_[name]; if (!r) r = std::make_unique<Resident>(); slot = r.get(); }
@@ -1935,3 +1968,4 @@ inline std::vector<float> bf16_values(const Device<__nv_bfloat16> & device) {
     const auto raw = device.get(); std::vector<float> result(raw.size());
     for (size_t i = 0; i < raw.size(); ++i) result[i] = __bfloat162float(raw[i]); return result;
 }
+#include "fn_moe_a8.hpp"

@@ -8,6 +8,7 @@
 #include "../../core/split_bounds.hpp"
 #include "cuda_engines.hpp"
 #include "hf_folder.hpp"
+#include "fitq_file.hpp"
 #include "device_caps.hpp"
 #include "nlohmann/json.hpp"
 
@@ -171,7 +172,9 @@ void register_builtin_engines() {
                          if (slots != 1) throw std::invalid_argument("multiple slots need a qwen35 GGUF model");
                          return make_qwen35_engine(model_dir(m).string(), t, c, 1, o);
                      }});
-    register_engine({"qwen2", [](const std::filesystem::path & p) { return p.extension() != ".tqfn" && p.extension() != ".gguf"; },
+    register_engine({"qwen2", [](const std::filesystem::path & p) {
+                         return p.extension() != ".tqfn" && p.extension() != ".gguf" && !fitq::is_fitq_source(p);
+                     },
                      [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions &) {
                          if (slots != 1) throw std::invalid_argument("multiple slots need a qwen35 GGUF model");
                          return make_qwen2_engine(m, t, c);  // DIR/weights.tqbin

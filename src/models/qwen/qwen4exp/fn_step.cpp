@@ -182,7 +182,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
     const int emb_tag = (prep.embedding.empty() ? 1 : 0) | (use_gpu_ple ? 2 : 0);
     const int loop_tag = do_loop ? target_passes : 1;
     const int warm_tag = (n > 1 ? 2 : 1) | ((position + n > sparse_from ? 1 : 0) << 2) | (emb_tag << 3) | ((tree_mode ? 1 : 0) << 5) | ((greedy_head ? 1 : 0) << 6) | ((loop_tag & 7) << 7) | ((spec ? 1 : 0) << 10);
-    if (!full_graphs.fail && n >= 1 && n <= DecodeModel::FullStepGraphs::kMaxN && g_arena && !g_persistent && !cp.rt.hot_map &&
+    if (!tqllm::flashnext::eager_graph_debug() && !full_graphs.fail && n >= 1 && n <= DecodeModel::FullStepGraphs::kMaxN && g_arena && !g_persistent && !cp.rt.hot_map &&
         !cp.run.split && !keep_embeddings && !dumping &&
         position > 0 && position + n <= kv_capacity &&
         !full_warmed.insert({&cp, warm_tag, cp.rt.bank_epoch}).second) {
@@ -320,6 +320,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
             }
             cudaGraph_t cg = nullptr;
             cudaGraphExec_t exec = nullptr;
+            const size_t arena_used = g_arena->used;
             try {
             {
                 PersistentAlloc keep;
@@ -399,8 +400,10 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                 }
             }
             if (ok) {
+            const size_t mallocs0 = g_capture_mallocs;
             stage_step_inputs();
                 ck(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+                {
                 auto residual = std::make_unique<Device<float>>(Device<float>::View{}, full_graphs.res0->p, size_t(width) * n);
                 if (prep.embedding.empty())
                     tqllm_cuda::fn_gather_q5k_rows_f32(cp.gpu_embd_q5k(), full_graphs.d_toks_ptr(), full_graphs.de->p, h, n, cp.gpu_embd_vocab(), nullptr);
@@ -472,6 +475,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                                         full_graphs.head_arg_scr ? full_graphs.head_arg_scr->p : nullptr);
                     ck(cudaMemcpyAsync(full_graphs.h_verify_ids, full_graphs.d_verify_ids->p, size_t(n) * sizeof(uint32_t), cudaMemcpyDeviceToHost, nullptr));
                 }
+                }
                 ck(cudaStreamEndCapture(cudaStreamPerThread, &cg));
                 if (tqllm::flashnext::graph_test_hooks().fail_full_step_oom > 0) {
                     --tqllm::flashnext::graph_test_hooks().fail_full_step_oom;
@@ -480,14 +484,25 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                 }
                 ck(cudaGraphInstantiate(&exec, cg, 0));
                 cudaGraphDestroy(cg); cg = nullptr;
+                g_arena->used = arena_used;
+                const bool keep = tqllm::flashnext::capture_cacheable(mallocs0, g_capture_mallocs);
                 if (tqllm::debug_on("graphs"))
-                    std::fprintf(stderr, "tqllm: captured static full-step graph n=%d bucket=%d tree=%d (total %zu)\n",
-                                 n, pos_bucket, tree_mode ? 1 : 0, full_graphs.execs.size() + 1);
+                    std::fprintf(stderr, "tqllm: captured static full-step graph n=%d bucket=%d tree=%d (%s, total %zu)\n",
+                                 n, pos_bucket, tree_mode ? 1 : 0,
+                                 keep ? "kept" : "not kept: buffers outside the arena",
+                                 full_graphs.execs.size() + (keep ? 1 : 0));
                 ck(cudaGraphLaunch(exec, cudaStreamPerThread));
-                const size_t cap = tqllm::flashnext::resolve_graph_cache_cap(false);
-                tqllm::flashnext::insert_graph_lru(full_graphs.execs, full_graphs.lru, gkey, exec, cap);
-                exec = nullptr;
-                full_graphs.state_sig = self.graph_state_sig();  // the buffers this graph holds (reset_for_request)
+                if (keep) {
+                    const size_t cap = tqllm::flashnext::resolve_graph_cache_cap(false);
+                    tqllm::flashnext::insert_graph_lru(full_graphs.execs, full_graphs.lru, gkey, exec, cap);
+                    exec = nullptr;
+                    full_graphs.state_sig = self.graph_state_sig();  // the buffers this graph holds (reset_for_request)
+                } else {
+                    ck(cudaStreamSynchronize(cudaStreamPerThread));
+                    ck(cudaGraphExecDestroy(exec));
+                    exec = nullptr;
+                    full_graphs.fail = true;
+                }
                 self.last_step_head_done = greedy_head;
                 if (do_loop && !tree_mode) {
                     uint8_t dummy[DecodeModel::FullStepGraphs::kMaxN];
@@ -515,7 +530,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                     att[size_t(sl)].len = saved_len[size_t(sl)];
                     if (att[size_t(sl)].qsa && att[size_t(sl)].qsa->size() != saved_qsa[size_t(sl)]) att[size_t(sl)].qsa->truncate(saved_qsa[size_t(sl)]);
                 }
-                if (g_arena) g_arena->used = 0;
+                if (g_arena) g_arena->used = arena_used;
                 if (std::strstr(e.what(), "out of memory")) {
                     full_graphs.fail = true;
                     full_graphs.release_buffers();
@@ -1072,7 +1087,7 @@ void accept_impl(DecodeModel & self, int m, bool force_replay, bool append_qsa, 
                 const size_t ch = size_t(r.channels), taps1 = r.history->count / ch;  // (the saved buffers may be sized for a wider step)
                 // rerun the same recurrence for m tokens from the pre-block state (bit-identical to a per-token state)
                 tqllm_cuda::fn_gdn(r.conv_saved->p, r.a_saved->p, r.b_saved->p, r.neg_a, r.bias, r.state2->p, r.state->p,
-                                   r.replay_out->p, r.kh, r.vh, r.dim, m, r.eps, st, r.state_f16);
+                                   r.replay_out->p, r.kh, r.vh, r.dim, m, r.eps, st, r.state_f16, cp.gdn_grouped_heads);
                 for (size_t j = 0; j < taps1; ++j) {  // history = last taps-1 rows of (old history ++ block inputs[0..m))
                     const size_t row = size_t(m) + j;
                     const float * src = row < taps1 ? r.old_history->p + row * ch : r.qkv_saved->p + (row - taps1) * ch;
@@ -1205,7 +1220,7 @@ void DecodeModel::accept_multi(const std::vector<std::pair<DecodeModel *, int>> 
                 seqs.off[seqs.count] = off; seqs.n[seqs.count] = m; seqs.state[seqs.count] = rq.state2->p; seqs.next[seqs.count] = rq.state->p; ++seqs.count; off += m;
             }
             // rerun the same recurrence for m tokens from the pre-block state (bit-identical to fn_gdn per sequence)
-            tqllm_cuda::fn_gdn_multi(cx, ca, cb, r.neg_a, r.bias, seqs, replay_p, r.kh, r.vh, r.dim, r.eps, nullptr);
+            tqllm_cuda::fn_gdn_multi(cx, ca, cb, r.neg_a, r.bias, seqs, replay_p, r.kh, r.vh, r.dim, r.eps, nullptr, d0.cp.gdn_grouped_heads);
         }
         for (const auto & [d, m] : back) if (l < int(d->att.size()) && d->att[size_t(l)].k) d->att[size_t(l)].len = d->spec_pos0 + m;
     }

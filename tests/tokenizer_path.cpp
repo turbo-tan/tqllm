@@ -15,8 +15,21 @@ int main() {
     check(tqllm::tokenizer_for("", "").empty(), "nothing given: none");
     const auto dir = std::filesystem::temp_directory_path() / "tqfn_tokenizer_test";
     std::filesystem::create_directories(dir);
+    std::ofstream(dir / "model.fitq").put('\0');
+    check(tqllm::tokenizer_for((dir / "model.fitq").string(), "") == (dir / "model.fitq").string(),
+          ".fitq without --tokenizer: preserves explicit file path");
     std::ofstream(dir / "m.tqfn") << "# manifest\nmtp=mtp.gguf\ngguf=part-00001.gguf\ngguf=/abs/part-00002.gguf\n";
     check(tqllm::tokenizer_for((dir / "m.tqfn").string(), "") == (dir / "part-00001.gguf").string(), ".tqfn without --tokenizer: its first gguf= shard");
+    check(!tqllm::model_uses_fitq((dir / "m.tqfn").string()), ".tqfn with GGUF shards only is not FITQ");
+    std::ofstream(dir / "fitq_rel.tqfn") << "gguf=model.fitq\ndrafts=0\n";
+    std::ofstream(dir / "fitq_dir.tqfn") << "gguf=" << dir.string() << "\ndrafts=0\n";
+    std::ofstream(dir / "fitq_mtp.tqfn") << "gguf=part-00001.gguf\nmtp=model.fitq\n";
+    check(tqllm::model_uses_fitq((dir / "model.fitq").string()), "direct .fitq file uses FITQ");
+    check(tqllm::model_uses_fitq(dir.string()), "FITQ folder uses FITQ");
+    check(tqllm::model_uses_fitq((dir / "fitq_rel.tqfn").string()), ".tqfn wrapping relative .fitq uses FITQ");
+    check(tqllm::model_uses_fitq((dir / "fitq_dir.tqfn").string()), ".tqfn wrapping absolute FITQ folder uses FITQ");
+    check(tqllm::model_uses_fitq((dir / "fitq_mtp.tqfn").string()), ".tqfn wrapping FITQ mtp= uses FITQ");
+    check(!tqllm::model_uses_fitq("") && !tqllm::model_uses_fitq("missing.gguf"), "empty/missing paths do not use FITQ");
     std::ofstream(dir / "abs.tqfn") << "gguf=/models/x-00001.gguf\n";
     check(tqllm::tokenizer_for((dir / "abs.tqfn").string(), "") == "/models/x-00001.gguf", ".tqfn absolute gguf= path kept");
     check(tqllm::tokenizer_for((dir / "m.tqfn").string(), "t.gguf") == "t.gguf", ".tqfn with --tokenizer: --tokenizer wins");

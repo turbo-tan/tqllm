@@ -2,6 +2,7 @@
 #include "fitq_mat.hpp"
 #include "paw_gguf.hpp"
 #include "hf_folder.hpp"
+#include "fitq_file.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -355,7 +356,7 @@ GgufFile gguf_open_shard(const std::string & path, GgufDialect dialect) {
         if (t.type == GGML_TQT2 && !tqt2_c1) throw std::runtime_error("GGUF TQT2 tensor " + name + " without tqllm.tqt2.code");
         if (t.type == GGML_TQT3 && !tqt3_c1) throw std::runtime_error("GGUF TQT3 tensor " + name + " without tqllm.tqt3.code");
         if (gguf_is_fnt(t.type) && !fnt_c2) throw std::runtime_error("GGUF FNT tensor " + name + " without tqllm.fnt.code");
-        if (t.type >= GGML_FITQ_EXPS && t.type <= GGML_FITQ_PLAIN8)
+        if (t.type >= GGML_FITQ_EXPS && t.type <= GGML_FITQ_PACKEDROW)
             throw std::runtime_error("GGUF tensor " + name + ": internal FITQ type " + std::to_string(t.type) +
                                      " is not valid in physical GGUF files");
         t.offset = r.get<uint64_t>();
@@ -461,7 +462,7 @@ std::vector<std::string> gguf_split_paths(const std::string & path, GgufDialect 
 }
 
 GgufFile gguf_open(const std::string & path, GgufDialect dialect) {
-    if (hf_folder(path)) return hf_open(path);  // a Hugging Face checkpoint folder, opened in place
+    if (fitq::is_fitq_source(path) || hf_folder(path)) return hf_open(path);  // a FITQ or HF checkpoint folder, opened in place
     const auto paths = gguf_split_paths(path, dialect);
     if (paths.size() <= 1) {
         GgufFile f = gguf_open_shard(path, dialect);

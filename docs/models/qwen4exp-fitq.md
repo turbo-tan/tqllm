@@ -1,0 +1,37 @@
+# Qwen4-35B-A3B FITQ (Experimental)
+
+Give `tqserve` the folder containing `model.fitq`, `config.json`, and the
+tokenizer and chat template sidecars, or the path to `model.fitq` itself.
+
+```sh
+tqserve --model /path/to/Qwen4-35B-A3B-FITQ-4.0bpw --context 4096 --np 1
+```
+
+The FITQ path is experimental and requires CUDA sm_80 or newer. It is for text
+on one GPU with one slot. MTP, DFlash2, hot/cold expert manifests, loop
+adapters, vision, and multi-GPU inference are outside this scope. The server
+reports the fitted context and expert bank size at startup and in `/health`.
+
+Verified on NVIDIA RTX 3090 (sm_86, Linux, CUDA 13.1). Not run on RTX 40
+(sm_89), H100 (sm_90), RTX 50 / GB10 (sm_120), or V100 (sm_70, refused at load).
+
+## Arithmetic
+
+- Rotated weights use A8. The engine rounds the input to BF16, applies the
+  signs and the FP32 Hadamard transform (pre-scaled by `1/sqrt(block)`), and
+  takes one absolute maximum over the **whole rotated vector**. The resulting
+  signed int8 activations use round-to-nearest-even, with int32 dot products.
+- The FP32 epilogue applies the scales and inverse output rotation. Trunk
+  projection outputs round to BF16; the plain8 head returns FP32 logits.
+  Exactly stored BF16 and F32 tensors use the engine's floating-point paths.
+  The tensor view converts the checkpoint's zero-centred RMSNorm weights to
+  `1 + weight`; the gated GDN norm already stores its multiplier.
+- The loader repacks tiles into kernel order. Resident expert banks contain the
+  down-projection signs for each slot; gate and up share one activation
+  preparation per layer. The trunk router uses BF16 weights with FP32
+  accumulation and lowest-index top-k tie breaking. GDN recurrent state is
+  FP32 by default, and the attention cache uses the engine's selected KV format
+  (BF16 by default at 4K).
+- Token embeddings and the PLE n-gram table are gathered by row on the host.
+  The n-gram table is read by file offset across its shards and stays out of
+  device memory. Only the gathered rows go to the GPU.
