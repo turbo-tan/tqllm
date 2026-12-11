@@ -314,9 +314,14 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     const __half * attn_h = nullptr;
     const bool need_cap_attn = cap_next_attn_mix && cap_layers && cap_out && layer > 0 &&
                                std::find(cap_layers->begin(), cap_layers->end(), layer - 1) != cap_layers->end();
+    auto has_a8 = [&](const char * suf) {
+        const std::string k = prefix + suf;
+        return cp.has_tensor(k) && Checkpoint::has_a8_projection(uint32_t(cp.file(k).file().tensors.at(k).type));
+    };
     const bool attn_a8 =
-        (cp.has_tensor(prefix + "attn_qkv.weight") && Checkpoint::has_a8_projection(uint32_t(cp.file(prefix + "attn_qkv.weight").file().tensors.at(prefix + "attn_qkv.weight").type))) ||
-        (cp.has_tensor(prefix + "attn_q.weight") && Checkpoint::has_a8_projection(uint32_t(cp.file(prefix + "attn_q.weight").file().tensors.at(prefix + "attn_q.weight").type)));
+        has_a8("attn_qkv.weight") || has_a8("attn_gate.weight") || has_a8("ssm_alpha.weight") || has_a8("ssm_beta.weight") ||
+        has_a8("attn_q.weight") || has_a8("attn_k.weight") || has_a8("attn_v.weight") ||
+        has_a8("indexer.k_proj.weight") || has_a8("indexer.q_proj.weight");
     const bool skip_attn_f32 = !attn_a8 && hc_rsh && sink && !segs && n > 64 && !capturing && !need_cap_attn &&
                                layer_dump_layer() < 0 && !tqllm::debug_cstr("dump_gdn") &&
                                !tqllm::debug_cstr("dump_attn") && mixh && mixb &&
@@ -460,11 +465,12 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // BF16 shared-expert gate / up (UD-Q8_K_XL) convert the F32 rows: they must be written
     const bool bf16_shexp = (cp.has_tensor(prefix + "ffn_gate_shexp.weight") && cp.is_bf16(prefix + "ffn_gate_shexp.weight")) ||
                             (cp.has_tensor(prefix + "ffn_up_shexp.weight") && cp.is_bf16(prefix + "ffn_up_shexp.weight"));
+    const bool ffn_a8 = has_a8("ffn_gate_shexp.weight") || has_a8("ffn_up_shexp.weight") || has_a8("ffn_gate_inp.weight");
     const bool skip_ffn_f32 = ffn_h && (!sink || !sink->xr_f32) && !segs && n > 64 && !capturing && !(trunk && !capturing && tqllm::flashnext::moe_dump_wants(layer)) &&
                               layer_dump_layer() < 0 &&
                               cp.file(prefix + "ffn_gate_inp.weight").file().tensors.at(prefix + "ffn_gate_inp.weight").type != GGML_BF16 &&
                               cp.half_copy_ok(prefix + "ffn_gate_inp.weight") && cp.half_copy_ok(prefix + "ffn_gate_inp_shexp.weight") &&
-                              !bf16_shexp &&
+                              !bf16_shexp && !ffn_a8 &&
                               tqllm::flashnext::dense_pool_for(1, cp.run.tune.dense_min, n);
     if (hc_rsh) mix_device_h(cp, prefix + "hc_ffn_", ffn_normh, inj_img, n, skip_ffn_f32 ? nullptr : mixed.p, inject.p, comb_b ? nullptr : comb, rs->p,
                              cp.dense_device(prefix + "hc_ffn_norm.weight"), ffn_h, nullptr, comb_b);
@@ -781,7 +787,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         std::unique_ptr<Device<int>> maps;
         int * slots_p = fused_slots ? fused_slots->p : nullptr, * gu = nullptr, * dn = nullptr;
         if (!fused_slots) {
-            const size_t map_cols = (dedup_gu || dedup_dn) ? (1 + (dedup_gu ? size_t(DS) : 0) + (dedup_dn ? size_t(DS) : 0)) : 1;
+            const size_t map_cols = 1 + (dedup_gu ? size_t(DS) : 0) + (dedup_dn ? size_t(DS) : 0);
             maps = std::make_unique<Device<int>>(size_t(A) * map_cols);
             slots_p = maps->p;
             if (dedup_gu) gu = maps->p + A;

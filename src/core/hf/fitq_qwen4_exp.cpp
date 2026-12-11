@@ -2,6 +2,7 @@
 
 #include "fitq_bits.hpp"
 #include "fitq_codec.hpp"
+#include "fitq_mat.hpp"
 #include "platform/os_file.hpp"
 
 #include <algorithm>
@@ -45,10 +46,15 @@ size_t dim_mul(size_t a, size_t b, const char * key) {
     return a * b;
 }
 
+std::string u8_path(const std::filesystem::path & p) {
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char *>(u8.data()), u8.size());
+}
+
 struct Source {
     std::filesystem::path path;
     os::MappedFile map;
-    explicit Source(const File & file) : path(file.path()), map(path.string()) {}
+    explicit Source(const File & file) : path(file.path()), map(u8_path(path)) {}
 
     Bytes range(uint64_t offset, size_t size) const {
         if (offset > map.size() || size > map.size() - offset) bad(map.path(), "stored range exceeds the file");
@@ -188,7 +194,7 @@ GgufTensor FitqView::weight(const std::string & name, size_t row0, size_t rows) 
         const auto & p = r.parts.at("data");
         const size_t stride = p.size() / full_rows;
         t.type = r.dtype == "BF16" ? GGML_BF16 : GGML_F32;
-        t.file = p.path().string();
+        t.file = u8_path(p.path());
         t.offset = p.offset() + row0 * stride;
         t.bytes = rows * stride;
     } else {
@@ -218,12 +224,12 @@ GgufTensor FitqView::values(const std::string & name, uint32_t type, float (*tra
         GgufTensor t;
         t.type = type;
         t.ne.assign(shape.rbegin(), shape.rend());
-        t.file = p.path().string();
+        t.file = u8_path(p.path());
         t.offset = p.offset();
         t.bytes = p.size();
         return t;
     }
-    const SafeTensor range{p.path().string(), r.dtype, {r.shape.begin(), r.shape.end()}, p.offset(), p.size()};
+    const SafeTensor range{u8_path(p.path()), r.dtype, {r.shape.begin(), r.shape.end()}, p.offset(), p.size()};
     return hf_tensor_values(range, name, type, std::move(shape), transform);
 }
 
@@ -274,9 +280,9 @@ GgufTensor FitqView::gather(const std::vector<const Record *> & records, uint32_
         for (const auto & [_, p] : r->parts) t.bytes += p.size();
     }
     t.ne = {cols, rows};
-    const auto reader = type == GGML_FITQ_PACKEDROW ? std::make_shared<os::ReadFile>(source_->path.string()) : nullptr;
+    const auto reader = type == GGML_FITQ_PACKEDROW ? std::make_shared<os::ReadFile>(u8_path(source_->path)) : nullptr;
     if (reader) {
-        if (!reader->ok()) bad(source_->path.string(), "cannot open packed rows for positioned reads");
+        if (!reader->ok()) bad(u8_path(source_->path), "cannot open packed rows for positioned reads");
         reader->advise_random();
     }
     t.gather = [table, reader, cols, rows](const std::vector<uint64_t> & want, float * out) {
@@ -433,7 +439,7 @@ void FitqView::block(const HfFolder & h, const std::string & s, const std::strin
     // The source gate_up record gives both halves the same input rotation.
     // Publish it once per layer only when every routed expert shares it.
     const auto & first = gate.front();
-    if (std::all_of(gate.begin(), gate.end(), [&](const Matrix & m) {
+    if (first.hdr.rot_in_log2 > 0 && std::all_of(gate.begin(), gate.end(), [&](const Matrix & m) {
             return m.hdr.rot_in_log2 == first.hdr.rot_in_log2 && std::ranges::equal(m.signs, first.signs);
         })) {
         GgufValue & sign = out_.kv["tqllm.a8." + d + "gate_input"];

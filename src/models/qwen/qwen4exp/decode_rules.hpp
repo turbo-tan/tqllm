@@ -1143,6 +1143,7 @@ inline bool cpu_miss_supports_type(int type) {
     if (type < 0) return false;
     if (type == 307 || type == 308) return false;        // GGML_TQT2, GGML_TQT3
     if (type >= 330 && type <= 341) return false;        // GGML_FNT4..7, FNT4G512..7G512, FNT4X..7X
+    if (type >= 350 && type <= 360) return false;        // GGML_FITQ_*
     return true;
 }
 // MTP expert slots on a small card: 64 on sm_80+; below sm_80 every expert of a <= 256-expert quantised trunk

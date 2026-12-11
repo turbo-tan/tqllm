@@ -1,4 +1,5 @@
 #include "fitq_fixture.hpp"
+#include "fitq_mat.hpp"
 #include "gguf_mapped.hpp"
 #include "hf_arch.hpp"
 #include "qwen4exp.hpp"

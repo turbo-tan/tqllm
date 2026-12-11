@@ -2,7 +2,6 @@
 // The architectures a Hugging Face folder can be opened as (hf_folder.hpp). A new architecture: one row in hf_arch.cpp
 // plus its map function in arch_<name>.cpp, written with HfFolder's builders.
 #include "hf_folder.hpp"
-#include "fitq_mat.hpp"
 
 namespace tqllm {
 

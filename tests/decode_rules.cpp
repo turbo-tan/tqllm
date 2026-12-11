@@ -775,8 +775,9 @@ int main() {
               cpu_miss_auto_type(23, true) && !cpu_miss_auto_type(23, false) &&
               !cpu_miss_auto_type(306) && !cpu_miss_auto_type(335),
               "GGML_TQT (306) and Volta (!mma) Q8_0/IQ4_NL/IQ4_XS keep adaptive 5 drafts by default");
-        check(!cpu_miss_supports_type(307) && !cpu_miss_supports_type(308) && !cpu_miss_supports_type(330) && !cpu_miss_supports_type(334) && !cpu_miss_supports_type(341) && !cpu_miss_supports_type(-1),
-              "CpuMissPool excludes TQT2/TQT3/FNT trellis types");
+        check(!cpu_miss_supports_type(307) && !cpu_miss_supports_type(308) && !cpu_miss_supports_type(330) && !cpu_miss_supports_type(334) && !cpu_miss_supports_type(341) &&
+              !cpu_miss_supports_type(350) && !cpu_miss_supports_type(358) && !cpu_miss_auto_type(350, true) && !cpu_miss_supports_type(-1),
+              "CpuMissPool excludes TQT2/TQT3/FNT/FITQ types");
         check(cpu_miss_threads(8, false, 32, false, true, false, false, false) == 0,
               "unsupported trunk format: CPU miss pool stays off even with TQFN_CPU_MISS=8");
         check(cpu_miss_threads(-1, false, 32, false, true, false, false, true, false) == 0,
