@@ -415,6 +415,8 @@ void FlashNextEngine::attach_images(DecodeModel & m, SlotState::PendingImages & 
     m.rope_mm_positions = int64_t(m.kv_capacity) + 64;
     PersistentAlloc keep;
     m.rope_mm = std::make_unique<Device<float2>>(size_t(m.rope_mm_positions) * size_t(cp.rotary / 2));
+    m.full_graphs.clear();
+    m.mtp_graphs.clear();
     {
         Device<int> dm(mpos.size()); dm.put(mpos);
         tqllm_cuda::fn_rope_table_mrope(m.rope_mm->p, m.rope_mm_positions, dm.p, P, P - end, cp.rotary, cp.theta, cp.msec[1], cp.msec[2], nullptr);

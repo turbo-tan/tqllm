@@ -147,6 +147,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         a.has_mma = tqllm::has_mma_m16n8();
         a.mixed_shards = !(f.ggufs.size() == 1 && fitq::is_fitq_source(f.ggufs[0]));
         a.split_experts = bool(options.ep);
+        a.unsupported_split_world = options.split && options.split->world() != 2;
         a.multi_slot = nslots != 1;
         a.external_draft = !f.mtp.empty() || !f.dflash.empty() || f.self_spec;
         a.unsupported_manifest = !f.hot_map_path.empty() || !f.cold_store_path.empty() || !f.loop_adapter.empty();
