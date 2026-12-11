@@ -152,9 +152,4 @@ void epilogue_mode(const Mat & m, A8Act act, const int * acc, void * out, A8OutM
     check_cuda(cudaGetLastError());
 }
 
-void epilogue(const Mat & m, A8Act act, const int * acc, void * out, bool bf16,
-              int tokens, int splits, cudaStream_t s) {
-    epilogue_mode(m, act, acc, out, bf16 ? A8OutMode::BF16 : A8OutMode::F32, tokens, splits, s);
-}
-
 } // namespace tqllm::fitq

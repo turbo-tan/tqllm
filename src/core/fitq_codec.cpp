@@ -395,8 +395,9 @@ void decode_mat_original(uint8_t expected_code, std::span<const char> raw, int64
     if (hdr.code > kFitqCodePlain8 || hdr.code != expected_code) invalid("code");
     const bool plain8 = hdr.code == kFitqCodePlain8;
     if (hdr.rows != uint64_t(rows) || (!plain8 && rows % 16)) invalid("rows");
-    if (hdr.cols != uint64_t(cols) || cols > 8192 || cols % 16) invalid("cols");
+    if (hdr.cols != uint64_t(cols) || cols % 16) invalid("cols");
     if (hdr.rot_in_log2 > 12 || hdr.rot_out_log2 > 12 || hdr.slot_bytes != 0) invalid("header");
+    for (uint32_t r : hdr.reserved) if (r != 0) invalid("reserved");
     const size_t rot_in = size_t(1) << hdr.rot_in_log2;
     const size_t rot_out = size_t(1) << hdr.rot_out_log2;
     if (size_t(cols) % rot_in || size_t(rows) % rot_out) invalid("rotation block");
@@ -405,7 +406,7 @@ void decode_mat_original(uint8_t expected_code, std::span<const char> raw, int64
     if (hdr.out_sign_bytes != (rot_out > 1 ? detail::sign_bytes(size_t(rows)) : 0)) invalid("out_sign_bytes");
     if (hdr.row_scale_bytes != uint64_t(rows) * 2) invalid("row_scale_bytes");
     if (!std::isfinite(hdr.unit) || hdr.unit <= 0 || (plain8 && hdr.unit != 1.f)) invalid("unit");
-    if (!std::isfinite(hdr.centre) || hdr.centre < 0 || hdr.centre > 255 || (plain8 && hdr.centre != 128.f)) invalid("centre");
+    if (!std::isfinite(hdr.centre) || hdr.centre != fitq_code_centre(hdr.code)) invalid("centre");
     const CodeType * code = plain8 ? nullptr : find_code(kCodeNames[hdr.code]);
     const size_t tile_bytes = plain8 ? 0 : ring_bytes(*code, 256);
     const uint64_t expected_streams = plain8 ? uint64_t(rows) * uint64_t(cols)

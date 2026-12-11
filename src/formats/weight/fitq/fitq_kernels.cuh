@@ -107,14 +107,6 @@ __device__ __forceinline__ uint32_t weight4(const Mat & m, int row, int col) {
     }
 }
 
-template<int Code>
-__device__ __forceinline__ uint32_t signed_weight4(const Mat & m, int row, int col) {
-    if constexpr (Code == 7) {
-        if (row >= m.rows) return 0;
-    }
-    return col < m.cols ? weight4<Code>(m, row, col) ^ 0x80808080u : 0;
-}
-
 __device__ inline float scaled_dot(const FitqSlot & h, int acc, int total, float step, float row_scale) {
     if (h.code == 7) return __fmul_rn(__fmul_rn(float(acc), step), row_scale);
     const int centre = __float2int_rn(__fmul_rn(__fsub_rn(h.centre, 128.f), 256.f));

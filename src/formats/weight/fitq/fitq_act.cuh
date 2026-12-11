@@ -21,7 +21,7 @@ __device__ void activate_row(const T * in, int cols, const uint8_t * signs, int 
                              A8Act act, int token, float * x, float * maxima) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     float peak = 1e-8f;
-    const bool reg_fast = block <= 128 && (cols & 127) == 0 && cols <= 5120;
+    const bool reg_fast = act_in_registers(cols, block);
     float4 rbuf[5];
 
     if (reg_fast) {

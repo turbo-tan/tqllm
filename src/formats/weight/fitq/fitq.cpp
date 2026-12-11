@@ -163,10 +163,12 @@ FitqMat checked_header(std::span<const char> raw, uint32_t type, int rows, int c
     if (GGML_FITQ_T2 + hdr.code != type) invalid("type/code");
     const bool plain8 = hdr.code == GGML_FITQ_PLAIN8 - GGML_FITQ_T2;
     if (rows <= 0 || hdr.rows != uint32_t(rows) || (!plain8 && rows % 16)) invalid("rows");
-    if (cols <= 0 || hdr.cols != uint32_t(cols) || cols > 8192 || cols % 16) invalid("cols");
+    if (cols <= 0 || hdr.cols != uint32_t(cols) || cols % 16) invalid("cols");
+    if (cols > 8192) throw std::runtime_error("FITQ: cols > 8192 not supported by dense A8 kernels");
     if (hdr.rot_in_log2 > 12 || cols % (1 << hdr.rot_in_log2)) invalid("rot_in_log2");
     if (hdr.rot_out_log2 > 12 || rows % (1 << hdr.rot_out_log2)) invalid("rot_out_log2");
     if (hdr.slot_bytes != 0) invalid("slot_bytes");
+    for (uint32_t r : hdr.reserved) if (r != 0) invalid("reserved");
     const bool sign_in = hdr.rot_in_log2 != 0, sign_out = hdr.rot_out_log2 != 0;
     const uint32_t layout = hdr.rot_in_log2 | (uint32_t(hdr.rot_out_log2) << 8);
     uint64_t elems = 0, tile_bytes = 0;
@@ -179,7 +181,7 @@ FitqMat checked_header(std::span<const char> raw, uint32_t type, int rows, int c
     if (hdr.row_scale_bytes != uint64_t(rows) * 2) invalid("row_scale_bytes");
     if (hdr.stream_bytes != streams) invalid("stream_bytes");
     if (!std::isfinite(hdr.unit) || hdr.unit <= 0 || (plain8 && hdr.unit != 1)) invalid("unit");
-    if (!std::isfinite(hdr.centre) || hdr.centre < 0 || hdr.centre > 255 || (plain8 && hdr.centre != 128)) invalid("centre");
+    if (!std::isfinite(hdr.centre) || hdr.centre != fitq_code_centre(hdr.code)) invalid("centre");
     const uint64_t end = fitq_stream_offset(hdr, false) + hdr.stream_bytes;
     if (end != raw.size()) invalid("stream offset/length");
     return hdr;
@@ -209,6 +211,8 @@ Mat load_dense_matrix(const WeightFormat & format, uint32_t type, const std::vec
     }
     const auto * device = static_cast<const char *>(up(repacked.data(), repacked.size()));
     if (!device) throw std::runtime_error(std::string(format.name()) + ": upload returned no device storage");
+    if (reinterpret_cast<uintptr_t>(device) & 15u)
+        throw std::runtime_error(std::string(format.name()) + ": upload returned unaligned device storage");
     const uint32_t layout = hdr.rot_in_log2 | (uint32_t(hdr.rot_out_log2) << 8);
     return {device + stream, type, rows, cols, device + scales, &format, device, layout};
 }
@@ -353,14 +357,8 @@ size_t dense_workspace_bytes(const Mat & m, int n, bool has_shared_act) {
                align16(size_t(cap) * size_t(m.rows) * sizeof(int));
     }
     const bool plain8 = m.type == GGML_FITQ_PLAIN8;
-    const bool use_p8_gemv = plain8 && n <= 8 && (reinterpret_cast<uintptr_t>(m.p) & 15u) == 0 && (m.cols & 15) == 0;
-    const bool fused_p8 = use_p8_gemv && block_out(m.layout) == 1;
-    const int tile = prefill_tile(n);
-    const int cap = std::min(tile, n);
-    const int splits = use_p8_gemv ? 1 : split_k(m.cols, m.rows, n);
-    const size_t body = (has_shared_act ? 0 : act_buf_bytes(m.cols, cap)) +
-                        (fused_p8 ? 0 : align16(size_t(cap) * size_t(m.rows) * size_t(splits) * sizeof(int)));
-    return body ? 16u + body : 0;
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(m.p) & 15u) == 0;
+    return dense_mma_workspace_bytes(m.rows, m.cols, n, plain8, aligned16, block_out(m.layout) == 1, has_shared_act);
 }
 
 void project_a8_dense(const Mat & m, const float * x, void * y, A8OutMode mode, int n, cudaStream_t s,

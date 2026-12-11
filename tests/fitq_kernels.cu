@@ -410,6 +410,35 @@ void synthetic_check() {
         auto q = stored_rows(r, p.streams, 0, rows);
         check_dense(d, p, q, names[code], fixed_inputs(cols, 32), 32);
     }
+    for (int rot_in : {64, 128}) {
+        for (int rot_out : {64, 128, 256}) {
+            constexpr int rows = 256, cols = 512;
+            const uint8_t code = rot_out == 256 ? 7 : 4;  // cover packed and plain8, reg and shared epilogues
+            const auto raw = synthetic(code, rows, cols, rot_in, rot_out);
+            const Payload p({raw.data(), raw.size()});
+            Record r;
+            r.kind = code == 7 ? "plain8" : "packed";
+            r.code = names[code];
+            r.shape = {rows, cols};
+            const Dense d(GGML_FITQ_T2 + code, raw, rows, cols);
+            auto q = stored_rows(r, p.streams, 0, rows);
+            check_dense(d, p, q, std::string(names[code]) + " rot_in=" + std::to_string(rot_in) + " rot_out=" + std::to_string(rot_out),
+                        fixed_inputs(cols, 9), 9);
+        }
+    }
+    {
+        // Intermediate activate_row path: cols in (5120, 8192] with block_in <= 128.
+        constexpr int rows = 128, cols = 6144;
+        const auto raw = synthetic(4, rows, cols, 128, 128);
+        const Payload p({raw.data(), raw.size()});
+        Record r;
+        r.kind = "packed";
+        r.code = "t4";
+        r.shape = {rows, cols};
+        const Dense d(GGML_FITQ_T4, raw, rows, cols);
+        auto q = stored_rows(r, p.streams, 0, rows);
+        check_dense(d, p, q, "t4 cols=6144 rot_in=128", fixed_inputs(cols, 5), 5);
+    }
     for (int rot : {2048, 4096}) {
         constexpr int rows = 128;
         constexpr uint8_t code = 4;  // t4 with MTP-width input rotation
@@ -764,6 +793,42 @@ void check_regressions() {
         const Dense d_t4(GGML_FITQ_T4, raw_t4, 64, 128);
         check_graph_capture(d_t4, d_t4.mat, 1, "capture dense t4 n=1");
         check_graph_capture(d_t4, d_t4.mat, 64, "capture dense t4 n=64");
+
+        // Monotonic workspace: sizing once for n=16 must cover split-K=4 at n=8 without OOB.
+        const auto raw_mono = synthetic(4, 128, 4096, 128, 128);
+        const Dense d_mono(GGML_FITQ_T4, raw_mono, 128, 4096);
+        const size_t ws16 = d_mono.format.a8_workspace_bytes(d_mono.mat, 16, false);
+        const size_t ws8 = d_mono.format.a8_workspace_bytes(d_mono.mat, 8, false);
+        check(ws16 >= ws8 && ws8 > 0, "a8_workspace_bytes must be monotonic between n=8 and n=16");
+        {
+            const auto x8 = fixed_inputs(4096, 8);
+            Device<float> dx(x8.size()), y_ref(size_t(8) * 128), y_ws(size_t(8) * 128);
+            dx.put(x8);
+            Device<char> ws(ws16);
+            d_mono.format.matvec_a8_f32(d_mono.mat, dx.get(), y_ref.get(), 8, nullptr);
+            d_mono.format.project_a8(d_mono.mat, dx.get(), y_ws.get(), A8OutMode::F32, 8, nullptr, ws.get(), nullptr);
+            check_cuda(cudaDeviceSynchronize());
+            check(y_ref.read(size_t(8) * 128) == y_ws.read(size_t(8) * 128), "monotonic workspace reuse n=8 under n=16 failed");
+        }
+
+        // Passing no workspace inside graph capture must refuse instead of inserting cudaMallocAsync nodes.
+        {
+            const auto x1 = fixed_inputs(128, 1);
+            Device<float> dx(x1.size()), dy(64);
+            dx.put(x1);
+            bool threw = false;
+            check_cuda(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+            try {
+                d_t4.format.matvec_a8_f32(d_t4.mat, dx.get(), dy.get(), 1, cudaStreamPerThread);
+            } catch (const std::runtime_error &) {
+                threw = true;
+            }
+            cudaGraph_t bad_graph = nullptr;
+            (void)cudaStreamEndCapture(cudaStreamPerThread, &bad_graph);
+            if (bad_graph) cudaGraphDestroy(bad_graph);
+            cudaGetLastError();
+            check(threw, "workspace-less FITQ A8 call must refuse inside CUDA graph capture");
+        }
         std::printf("zero-alloc graph capture/replay with exact workspace (identity, partial, dense): PASS\n");
     }
 }

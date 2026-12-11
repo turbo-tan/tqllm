@@ -30,5 +30,41 @@ constexpr int act_stride(int cols) { return (cols + 31) / 32 * 32; }
 __host__ __device__
 #endif
 constexpr int sum_stride(int cols) { return (cols + 127) / 128; }
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr bool act_in_registers(int cols, int block) {
+    return block <= 128 && (cols & 127) == 0 && cols <= 5120;
+}
+
+constexpr size_t fitq_align16(size_t n) { return (n + 15u) & ~size_t(15); }
+
+constexpr size_t fitq_act_buf_bytes(int cols, int cap) {
+    return fitq_align16(size_t(cap) * act_stride(cols) + size_t(cap) * sizeof(float) +
+                        size_t(cap) * sum_stride(cols) * sizeof(int));
+}
+
+constexpr size_t exact_mma_workspace_bytes(int rows, int cols, int n, bool plain8, bool aligned16,
+                                           bool rot_out_one, bool has_shared_act) {
+    if (n <= 0) return 0;
+    const bool use_p8_gemv = plain8 && n <= 8 && aligned16 && (cols & 15) == 0;
+    const bool fused_p8 = use_p8_gemv && rot_out_one;
+    const int tile = prefill_tile(n);
+    const int cap = n < tile ? n : tile;
+    const int splits = use_p8_gemv ? 1 : split_k(cols, rows, n);
+    const size_t body = (has_shared_act ? 0 : fitq_act_buf_bytes(cols, cap)) +
+                        (fused_p8 ? 0 : fitq_align16(size_t(cap) * size_t(rows) * size_t(splits) * sizeof(int)));
+    return body ? 16u + body : 0;
+}
+
+// Monotonic upper bound over 1..n tokens so a caller reserving once for max_tokens
+// never under-allocates when split_k() jumps at tokens <= 8.
+constexpr size_t dense_mma_workspace_bytes(int rows, int cols, int n, bool plain8, bool aligned16,
+                                           bool rot_out_one, bool has_shared_act) {
+    const size_t own = exact_mma_workspace_bytes(rows, cols, n, plain8, aligned16, rot_out_one, has_shared_act);
+    if (n <= 8) return own;
+    const size_t at8 = exact_mma_workspace_bytes(rows, cols, 8, plain8, aligned16, rot_out_one, has_shared_act);
+    return own > at8 ? own : at8;
+}
 
 } // namespace tqllm::fitq

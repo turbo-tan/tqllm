@@ -18,19 +18,26 @@ inline void check_cuda(cudaError_t result) {
     if (result != cudaSuccess) throw std::runtime_error(std::string("FITQ: ") + cudaGetErrorString(result));
 }
 
-// Stream-ordered scratch, including when a caller is recording a graph.
+// Stream-ordered scratch outside CUDA graph capture (capture must pass a pre-sized workspace).
 class Scratch {
     void * ptr_ = nullptr;
     cudaStream_t stream_;
 public:
-    Scratch(size_t bytes, cudaStream_t stream) : stream_(stream) { check_cuda(cudaMallocAsync(&ptr_, bytes, stream)); }
+    Scratch(size_t bytes, cudaStream_t stream) : stream_(stream) {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        check_cuda(cudaStreamIsCapturing(stream, &status));
+        if (status != cudaStreamCaptureStatusNone)
+            throw std::runtime_error("FITQ: pass a workspace (a8_workspace_bytes) inside CUDA graph capture");
+        check_cuda(cudaMallocAsync(&ptr_, bytes, stream));
+    }
     ~Scratch() { if (ptr_) cudaFreeAsync(ptr_, stream_); }
     Scratch(const Scratch &) = delete;
     Scratch & operator=(const Scratch &) = delete;
     template<class T> T * as() const { return static_cast<T *>(ptr_); }
     void release() {
-        check_cuda(cudaFreeAsync(ptr_, stream_));
+        void * p = ptr_;
         ptr_ = nullptr;
+        if (p) check_cuda(cudaFreeAsync(p, stream_));
     }
 };
 
@@ -56,7 +63,6 @@ size_t dense_workspace_bytes(const Mat &, int tokens, bool has_shared_act = fals
 void project_a8_dense(const Mat &, const float * x, void * y, A8OutMode mode, int tokens, cudaStream_t,
                       void * workspace = nullptr, const A8Act * shared_act = nullptr);
 void activate(const Mat &, const float *, int tokens, A8Act, cudaStream_t);
-void epilogue(const Mat &, A8Act, const int *, void *, bool bf16, int tokens, int splits, cudaStream_t);
 void epilogue_mode(const Mat &, A8Act, const int *, void *, A8OutMode mode, int tokens, int splits, cudaStream_t);
 void dequantize(const Mat &, __half *, cudaStream_t);
 void matmul_original(const Mat &, const void * input, void * output, bool half_input, A8OutMode mode,

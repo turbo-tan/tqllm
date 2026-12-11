@@ -1,11 +1,16 @@
 #include "fitq_json.hpp"
 #include "fitq_bits.hpp"
 
+#include <cerrno>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <locale>
 #include <sstream>
 #include <utility>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 
 namespace tqllm::fitq::detail {
 namespace {
@@ -179,14 +184,29 @@ private:
             return;
         }
         const auto token = text_.substr(start, pos_ - start);
-        // Use the classic locale independently of the caller's decimal separator.
-        // Floating-point from_chars is unavailable on older macOS toolchains.
+#if defined(__GLIBCXX__) || defined(_MSC_VER) || (defined(_LIBCPP_VERSION) && _LIBCPP_VERSION >= 200000)
+        const auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), out.number);
+        if (ec != std::errc{} || ptr != token.data() + token.size() ||
+            !std::isfinite(out.number) || token != canonical_real(out.number)) {
+            fail("non-canonical fp64 number");
+        }
+#elif defined(__APPLE__)
+        const std::string copy(token);
+        char * end = nullptr;
+        errno = 0;
+        out.number = strtod_l(copy.c_str(), &end, nullptr);
+        if (end != copy.c_str() + copy.size() || !std::isfinite(out.number) ||
+            (errno == ERANGE && out.number == 0.0) || token != canonical_real(out.number)) {
+            fail("non-canonical fp64 number");
+        }
+#else
         std::istringstream input{std::string(token)};
         input.imbue(std::locale::classic());
         if (!(input >> out.number) || !input.eof() ||
             !std::isfinite(out.number) || token != canonical_real(out.number)) {
             fail("non-canonical fp64 number");
         }
+#endif
         out.type = Json::real;
     }
 

@@ -64,6 +64,9 @@ struct WeightFormat {
     virtual A8Act a8_act_view(void * /*buf*/, int /*cols*/, int /*tokens*/) const;
     virtual std::vector<char> a8_input_key(const char * /*raw*/, size_t /*bytes*/) const { return {}; }
     virtual void act_a8(const Mat &, const float *, int tokens, int cols, A8Act, cudaStream_t) const;
+    // Workspace bytes for project_a8(). Monotonic upper bound over 1..tokens so a caller reserving once for max_tokens
+    // may reuse it for any narrower call; passing workspace != nullptr of at least this size performs zero allocations
+    // (required inside CUDA graph capture). Calling project_a8(..., nullptr) or matvec_a8*() uses stream scratch outside capture.
     virtual size_t a8_workspace_bytes(const Mat &, int /*tokens*/, bool /*has_shared_act*/ = false) const { return 0; }
     virtual void project_a8(const Mat &, const float * /*x*/, void * /*y*/, A8OutMode, int /*tokens*/, cudaStream_t,
                             void * /*workspace*/ = nullptr, const A8Act * /*shared_act*/ = nullptr) const;
