@@ -200,6 +200,7 @@ struct DecodeModel {
         uint64_t kv_epoch = 0;
         uint64_t state_sig = 0;
         const void * arena_base = nullptr;
+        const void * res_keep_ptr = nullptr;
         const __nv_bfloat16 * cap_ptr = nullptr;
         bool cap_next_attn = false;
         bool fail = false;
@@ -555,7 +556,8 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
         const bool to_all = !r.head_only || cp.rt.rows_to_all;
         // every rank takes the same branch: the same rows, flags and capture on all of them
         const bool pipelined = tqllm::pipelined_forward(to_all, nrows, kPipeRows, prompt_chunks, cap_layers && cap_out);
-        if (!pipelined) split_check(tp, uint64_t(bytes));
+        const bool skip_check = spec && !pipelined && !to_all && r.head_only && tp.world() == 2 && !(cap_layers && cap_out);
+        if (!pipelined && !skip_check) split_check(tp, uint64_t(bytes));
         auto & sc = split_comm();
         if (pipelined) {  // the split stream's ops follow what the compute stream did so far (the rows buffer's last writes)
             ck(cudaEventRecord(sc.ready, nullptr)); ck(cudaStreamWaitEvent(sc.stream, sc.ready, 0));

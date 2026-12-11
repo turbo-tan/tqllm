@@ -40,8 +40,23 @@ __device__ __forceinline__ void store_vec4(void * values, size_t dst, const floa
     }
 }
 
+struct BankRef {
+    const char * p;
+    uint32_t layout;
+    int cols;
+};
+
+__device__ __forceinline__ BankRef pick_bank(const Mat & gate, const Mat & up, int proj) {
+    return proj ? BankRef{static_cast<const char *>(up.p), up.layout, up.cols}
+                : BankRef{static_cast<const char *>(gate.p), gate.layout, gate.cols};
+}
+
 __device__ __forceinline__ const FitqSlot & slot_header(const Mat & bank, int slot) {
     return *reinterpret_cast<const FitqSlot *>(static_cast<const char *>(bank.p) + size_t(slot) * bank.layout);
+}
+
+__device__ __forceinline__ const FitqSlot & slot_header(BankRef bank, int slot) {
+    return *reinterpret_cast<const FitqSlot *>(bank.p + size_t(slot) * bank.layout);
 }
 
 __device__ __forceinline__ void check_slot(const FitqSlot & h, int rows, int cols, uint32_t slot_bytes) {
@@ -121,7 +136,7 @@ __global__ void fitq_expert_act_k(Mat gate, Mat up, int rows, const T * input, A
         slot = routes.slots[idx];
         if (slot < 0) return;
     }
-    const Mat & bank = blockIdx.z ? up : gate;
+    const BankRef bank = pick_bank(gate, up, int(blockIdx.z));
     const auto & h = slot_header(bank, slot);
     check_slot(h, rows, bank.cols, bank.layout);
     const int row = per_assignment ? assignment : assignment / routes.topk;
@@ -183,6 +198,7 @@ __device__ __forceinline__ void decode_dot_warp(const Mat & m, const uint32_t * 
                                                 int & acc_lo, int & acc_hi) {
     const uint32_t t = lane & 3u;
     const KTileLoader<Code> loader(m, row0, lane);
+    #pragma unroll 1
     for (int k = k0 + int(kp); k < k1; k += 4) {
         uint32_t a0, a1, a2, a3;
         loader.load(k, lane, a0, a1, a2, a3);
@@ -199,31 +215,31 @@ __device__ __forceinline__ void decode_dot_warp(const Mat & m, const uint32_t * 
 __global__ void __launch_bounds__(256) fitq_expert_dot_decode_k(
     Mat gate, Mat up, int rows, A8ExpertRoutes routes, A8Act gate_act, A8Act up_act,
     int * __restrict__ dots_buf, int splits, bool shared) {
-    const int assign = int(blockIdx.x);
+    const int assign = int(blockIdx.y);
     const int slot = routes.slots[assign];
     if (slot < 0) return;
 
     const int proj = int(blockIdx.z) / splits;
     const int split = int(blockIdx.z) % splits;
-    const Mat & bank = proj ? up : gate;
+    const BankRef bank = pick_bank(gate, up, proj);
     const auto & h = slot_header(bank, slot);
     check_slot(h, rows, bank.cols, bank.layout);
     const auto m = slot_matrix(h, rows, bank.cols);
-    const auto act = proj ? up_act : gate_act;
+    const int8_t * act_q = proj ? up_act.q : gate_act.q;
 
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
     const uint32_t warp = uint32_t(threadIdx.x) >> 5;
     const uint32_t rt = warp >> 2, kp = warp & 3u;
     const uint32_t g = lane >> 2, t = lane & 3u;
 
-    const int row0 = int(blockIdx.y) * 32 + int(rt) * 16;
+    const int row0 = int(blockIdx.x) * 32 + int(rt) * 16;
     const int safe_row0 = min(row0, m.rows - 16);
     const int words = act_stride(m.cols) >> 2;
     const int steps = words >> 3;
     const int k0 = steps * split / splits;
     const int k1 = steps * (split + 1) / splits;
     const int x_idx = shared ? (assign / routes.topk) : assign;
-    const uint32_t * x_row = reinterpret_cast<const uint32_t *>(act.q) + size_t(x_idx) * words;
+    const uint32_t * x_row = reinterpret_cast<const uint32_t *>(act_q) + size_t(x_idx) * words;
 
     int acc_lo = 0, acc_hi = 0;
     switch (h.code) {
@@ -264,7 +280,7 @@ __global__ void __launch_bounds__(256) fitq_expert_dot_decode_k(
 // ---- Deduplicated decode path (routes.dedup != nullptr, up to 8 assignments/group) ----
 // 256 threads = 2 row-tiles (32 rows) x 4 K-warps. Decodes each unique expert tile once and
 // multiplies up to 8 tokens simultaneously via mma.s8 (m16n8k32), 100% bit-exact int32 dots.
-template<int Code>
+template<int Code, int KStep>
 __device__ __forceinline__ void dedup_mma_warp(
     const Mat & m, const uint32_t * __restrict__ x_base, int words,
     const int * __restrict__ e, int cols, bool shared,
@@ -274,7 +290,8 @@ __device__ __forceinline__ void dedup_mma_warp(
     const int in_row = col_ok ? e[(shared ? 2 : 2 + kDedupCols) + int(g)] : 0;
     const uint32_t * x_row = col_ok ? (x_base + size_t(in_row) * words + t) : nullptr;
     const KTileLoader<Code> loader(m, row0, lane);
-    for (int k = k0 + int(kp); k < k1; k += 4) {
+    #pragma unroll 1
+    for (int k = k0 + int(kp); k < k1; k += KStep) {
         uint32_t a0, a1, a2, a3;
         loader.load(k, lane, a0, a1, a2, a3);
         const uint32_t b0 = col_ok ? __ldg(x_row + (k << 3)) : 0u;
@@ -286,42 +303,42 @@ __device__ __forceinline__ void dedup_mma_warp(
 __global__ void __launch_bounds__(256) fitq_expert_dot_dedup_k(
     Mat gate, Mat up, int rows, A8ExpertRoutes routes, A8Act gate_act, A8Act up_act,
     int * __restrict__ dots_buf, int splits, bool shared) {
-    const int * e = routes.dedup + size_t(blockIdx.x) * kDedupStride;
+    const int * e = routes.dedup + size_t(blockIdx.y) * kDedupStride;
     const int slot = e[0];
     if (slot < 0) return;
     const int cols = e[1];
 
     const int proj = int(blockIdx.z) / splits;
     const int split = int(blockIdx.z) % splits;
-    const Mat & bank = proj ? up : gate;
+    const BankRef bank = pick_bank(gate, up, proj);
     const auto & h = slot_header(bank, slot);
     check_slot(h, rows, bank.cols, bank.layout);
     const auto m = slot_matrix(h, rows, bank.cols);
-    const auto act = proj ? up_act : gate_act;
+    const int8_t * act_q = proj ? up_act.q : gate_act.q;
 
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
     const uint32_t warp = uint32_t(threadIdx.x) >> 5;
     const uint32_t rt = warp >> 2, kp = warp & 3u;
     const uint32_t g = lane >> 2, t = lane & 3u;
 
-    const int row0 = int(blockIdx.y) * 32 + int(rt) * 16;
+    const int row0 = int(blockIdx.x) * 32 + int(rt) * 16;
     const int safe_row0 = min(row0, m.rows - 16);
     const int words = act_stride(m.cols) >> 2;
     const int steps = words >> 3;
     const int k0 = steps * split / splits;
     const int k1 = steps * (split + 1) / splits;
-    const auto * x_base = reinterpret_cast<const uint32_t *>(act.q);
+    const auto * x_base = reinterpret_cast<const uint32_t *>(act_q);
 
     int sums[4] = {};
     switch (h.code) {
-        case 0: dedup_mma_warp<0>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        case 1: dedup_mma_warp<1>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        case 2: dedup_mma_warp<2>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        case 3: dedup_mma_warp<3>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        case 4: dedup_mma_warp<4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        case 5: dedup_mma_warp<5>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        case 6: dedup_mma_warp<6>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        case 7: dedup_mma_warp<7>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
+        case 0: dedup_mma_warp<0, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
+        case 1: dedup_mma_warp<1, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
+        case 2: dedup_mma_warp<2, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
+        case 3: dedup_mma_warp<3, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
+        case 4: dedup_mma_warp<4, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
+        case 5: dedup_mma_warp<5, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
+        case 6: dedup_mma_warp<6, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
+        case 7: dedup_mma_warp<7, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
         default: asm("trap;"); return;
     }
 
@@ -353,6 +370,86 @@ __global__ void __launch_bounds__(256) fitq_expert_dot_dedup_k(
             dst[size_t(out_a) * m.rows + row + 8] = sums[3];
         }
     }
+}
+
+// Fused dedup down-projection MMA + bit-exact epilogue (128 output rows = 1 FWHT-128 block per CTA).
+// 8 warps x 16 rows cover all 128 rows without K-splitting, transpose through 4 KB smem, and write BF16 directly
+// to ed without intermediate dots_buf VRAM traffic or a separate epilogue launch.
+__global__ void __launch_bounds__(256) fitq_expert_down_dedup_fused_k(
+    Mat down, int rows, A8ExpertRoutes routes, A8Act down_act, __nv_bfloat16 * __restrict__ ed) {
+    const int * e = routes.dedup + size_t(blockIdx.y) * kDedupStride;
+    const int slot = e[0];
+    if (slot < 0) return;
+    const int cols = e[1];
+
+    const auto & h = slot_header(down, slot);
+    check_slot(h, rows, down.cols, down.layout);
+    const auto m = slot_matrix(h, rows, down.cols);
+
+    const uint32_t lane = uint32_t(threadIdx.x) & 31u;
+    const uint32_t warp = uint32_t(threadIdx.x) >> 5;
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    const int block_row0 = int(blockIdx.x) * row_tile;
+    const int row0 = block_row0 + int(warp) * 16;
+    const int words = act_stride(m.cols) >> 2;
+    const int steps = words >> 3;
+    const auto * x_base = reinterpret_cast<const uint32_t *>(down_act.q);
+
+    int sums[4] = {};
+    switch (h.code) {
+        case 0: dedup_mma_warp<0, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
+        case 1: dedup_mma_warp<1, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
+        case 2: dedup_mma_warp<2, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
+        case 3: dedup_mma_warp<3, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
+        case 4: dedup_mma_warp<4, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
+        case 5: dedup_mma_warp<5, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
+        case 6: dedup_mma_warp<6, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
+        case 7: dedup_mma_warp<7, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
+        default: asm("trap;"); return;
+    }
+
+    __shared__ __align__(16) int smem[kDedupCols][row_tile];
+    const int col = int(2u * t);
+    const int r_lo = int(warp) * 16 + int(g);
+    if (col < cols) {
+        smem[col][r_lo] = sums[0];
+        smem[col][r_lo + 8] = sums[2];
+    }
+    if (col + 1 < cols) {
+        smem[col + 1][r_lo] = sums[1];
+        smem[col + 1][r_lo + 8] = sums[3];
+    }
+    __syncthreads();
+
+    if (int(warp) >= cols) return;
+    const int out_a = e[2 + kDedupCols + int(warp)];
+    int total = 0;
+    if (h.code != 7) {
+        const int ns = sum_stride(m.cols);
+        const int * sptr = down_act.sum + size_t(out_a) * ns;
+        for (int i = int(lane); i < ns; i += 32) total += __ldg(sptr + i);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) total += __shfl_xor_sync(0xffffffffu, total, off);
+    }
+    const float step = __fdiv_rn(__ldg(down_act.amax + out_a), 127.f);
+    const int block = 1 << h.rot_out_log2;
+    const float gain = rotation_gain(h.rot_out_log2);
+    const int r0 = block_row0 + (int(lane) << 2);
+    const int4 a4 = *reinterpret_cast<const int4 *>(&smem[warp][lane << 2]);
+    float sc[4];
+    load_scales4(static_cast<const __half *>(m.aux), r0, sc);
+    float v[4];
+    v[0] = __fmul_rn(scaled_dot(h, a4.x, total, step, sc[0]), gain);
+    v[1] = __fmul_rn(scaled_dot(h, a4.y, total, step, sc[1]), gain);
+    v[2] = __fmul_rn(scaled_dot(h, a4.z, total, step, sc[2]), gain);
+    v[3] = __fmul_rn(scaled_dot(h, a4.w, total, step, sc[3]), gain);
+    if (block > 1) fwht_warp_le128(v[0], v[1], v[2], v[3], int(lane), block);
+    if (block > 1) {
+        const uint8_t * signs = out_signs(h);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = signed_value(v[i], signs, r0 + i);
+    }
+    store_vec4(ed, size_t(out_a) * m.rows + r0, v, true);
 }
 
 // Fused bit-exact gate/up epilogue -> BF16 -> SwiGLU -> FP16 -> down A8 activation.
@@ -512,12 +609,14 @@ __global__ void __launch_bounds__(32) fitq_expert_epilogue_decode_k(
     if (slot < 0) return;
 
     const int proj = int(blockIdx.z);
-    const Mat & bank = proj ? up : gate;
+    const BankRef bank = pick_bank(gate, up, proj);
     const auto & h = slot_header(bank, slot);
     check_slot(h, rows, bank.cols, bank.layout);
     const auto m = slot_matrix(h, rows, bank.cols);
-    const auto act = proj ? up_act : gate_act;
-    const auto out = proj ? up_out : gate_out;
+    const float * act_amax = proj ? up_act.amax : gate_act.amax;
+    const int * act_sum = proj ? up_act.sum : gate_act.sum;
+    void * out_values = proj ? up_out.values : gate_out.values;
+    int * out_dots = proj ? up_out.dots : gate_out.dots;
     const int row0 = int(blockIdx.y) * row_tile;
     if (row0 >= m.rows) return;
 
@@ -526,13 +625,13 @@ __global__ void __launch_bounds__(32) fitq_expert_epilogue_decode_k(
     int total = 0;
     if (h.code != 7) {
         const int ns = sum_stride(m.cols);
-        const int * sptr = act.sum + size_t(x_idx) * ns;
+        const int * sptr = act_sum + size_t(x_idx) * ns;
         for (int i = lane; i < ns; i += 32) total += __ldg(sptr + i);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) total += __shfl_xor_sync(0xffffffffu, total, off);
     }
 
-    const float step = __fdiv_rn(__ldg(act.amax + x_idx), 127.f);
+    const float step = __fdiv_rn(__ldg(act_amax + x_idx), 127.f);
     const int block = 1 << h.rot_out_log2;
     const float gain = rotation_gain(h.rot_out_log2);
     const auto * scale = static_cast<const __half *>(m.aux);
@@ -549,8 +648,8 @@ __global__ void __launch_bounds__(32) fitq_expert_epilogue_decode_k(
             const int4 a4 = *reinterpret_cast<const int4 *>(dots_buf + base_dots + size_t(z) * stride_split + r0);
             acc[0] += a4.x; acc[1] += a4.y; acc[2] += a4.z; acc[3] += a4.w;
         }
-        if (out.dots) {
-            *reinterpret_cast<int4 *>(out.dots + size_t(assign) * m.rows + r0) =
+        if (out_dots) {
+            *reinterpret_cast<int4 *>(out_dots + size_t(assign) * m.rows + r0) =
                 make_int4(acc[0], acc[1], acc[2], acc[3]);
         }
         float sc[4];
@@ -567,7 +666,7 @@ __global__ void __launch_bounds__(32) fitq_expert_epilogue_decode_k(
             #pragma unroll
             for (int i = 0; i < 4; ++i) v[i] = signed_value(v[i], signs, r0 + i);
         }
-        store_vec4(out.values, size_t(assign) * m.rows + r0, v, bf16);
+        store_vec4(out_values, size_t(assign) * m.rows + r0, v, bf16);
     }
 }
 
@@ -613,12 +712,12 @@ __global__ void __launch_bounds__(256) fitq_expert_prefill_k(
     const int count = min(expert_tile, min(routes.counts[slot], routes.list_stride) - first);
     if (count <= 0) return;
 
-    const Mat & bank = blockIdx.z ? up : gate;
+    const BankRef bank = pick_bank(gate, up, int(blockIdx.z));
     const auto & h = slot_header(bank, slot);
     check_slot(h, rows, bank.cols, bank.layout);
     const auto m = slot_matrix(h, rows, bank.cols);
-    const auto act = blockIdx.z ? up_act : gate_act;
-    const auto out = blockIdx.z ? up_out : gate_out;
+    const A8Act act = blockIdx.z ? up_act : gate_act;
+    const A8ExpertOutput out = blockIdx.z ? up_out : gate_out;
     const int row0 = int(blockIdx.y) * row_tile;
     if (row0 >= m.rows) return;
 
@@ -746,10 +845,10 @@ constexpr size_t grouped_assign_offset(int mt) { return 16u + size_t(mt) * sizeo
 void launch_decode_dots(const Mat & g, const Mat & u, int rows, const A8ExpertRoutes & routes,
                         A8Act ga, A8Act ua, int * dots_buf, int projections, int splits, bool shared, cudaStream_t s) {
     if (routes.dedup && routes.dedup_groups > 0) {
-        const dim3 grid(routes.dedup_groups, (rows + 31) / 32, projections * splits);
+        const dim3 grid((rows + 31) / 32, routes.dedup_groups, projections * splits);
         fitq_expert_dot_dedup_k<<<grid, 256, 0, s>>>(g, u, rows, routes, ga, ua, dots_buf, splits, shared);
     } else {
-        const dim3 grid(routes.size(), (rows + 31) / 32, projections * splits);
+        const dim3 grid((rows + 31) / 32, routes.size(), projections * splits);
         fitq_expert_dot_decode_k<<<grid, 256, 0, s>>>(g, u, rows, routes, ga, ua, dots_buf, splits, shared);
     }
     check_cuda(cudaGetLastError());
@@ -908,10 +1007,16 @@ void expert_moe_a8_fused(const Mat & g, const Mat & u, const Mat & d, int ff, in
         g, u, d, ff, hidden, routes, ga, ua, dots_buf, da, splits_gu, shared.q != nullptr);
     check_cuda(cudaGetLastError());
 
-    launch_decode_dots(d, {}, hidden, routes, da, da, dots_buf, 1, splits_dn, false, s);
-    const dim3 ep_grid(a, (hidden + row_tile - 1) / row_tile, 1);
-    fitq_expert_epilogue_decode_k<<<ep_grid, 32, 0, s>>>(d, {}, hidden, routes, da, da, dots_buf, {ed}, {}, splits_dn, true, false);
-    check_cuda(cudaGetLastError());
+    if (routes.dedup && routes.dedup_groups > 0 && splits_dn == 1 && (hidden & 127) == 0 && ff <= 1024) {
+        const dim3 dn_grid(hidden / row_tile, routes.dedup_groups);
+        fitq_expert_down_dedup_fused_k<<<dn_grid, 256, 0, s>>>(d, hidden, routes, da, ed);
+        check_cuda(cudaGetLastError());
+    } else {
+        launch_decode_dots(d, {}, hidden, routes, da, da, dots_buf, 1, splits_dn, false, s);
+        const dim3 ep_grid(a, (hidden + row_tile - 1) / row_tile, 1);
+        fitq_expert_epilogue_decode_k<<<ep_grid, 32, 0, s>>>(d, {}, hidden, routes, da, da, dots_buf, {ed}, {}, splits_dn, true, false);
+        check_cuda(cudaGetLastError());
+    }
 
     extra_scratch.release();
     down_scratch.release();

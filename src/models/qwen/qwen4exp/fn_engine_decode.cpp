@@ -164,7 +164,13 @@ void from_head(FnConfig & run, std::vector<int> & v) {
     buf[0] = int(v.size());
     require(v.size() < 64, "--split layer: a block of more than 63 tokens");
     std::copy(v.begin(), v.end(), buf + 1);
-    DecodeModel::split_from_last(*run.split, buf, 64);
+    if (run.split->world() == 2) {
+        if (run.last_rank) run.split->ctl_send(buf, sizeof(buf));
+        else run.split->ctl_recv(buf, sizeof(buf));
+        DecodeModel::check_split_readback(*run.split);
+    } else {
+        DecodeModel::split_from_last(*run.split, buf, 64);
+    }
     v.assign(buf + 1, buf + 1 + buf[0]);
 }
 }  // namespace
@@ -388,7 +394,7 @@ bool FlashNextEngine::spec_advance() try {
         ph.mark("blocked");
         const auto tv0 = std::chrono::steady_clock::now();
         std::vector<int> block{y}; block.insert(block.end(), dr.begin(), dr.end());
-        const bool greedy_head = head && S().temp_ <= 0.f && !run.head_only;
+        const bool greedy_head = head && S().temp_ <= 0.f && (!run.split || (run.head_only && run.split->world() == 2));
         auto rows = S().model_->step(block, nullptr, nullptr, greedy_head);
         ph.mark("trunk");
         std::vector<int> v;
@@ -407,7 +413,7 @@ bool FlashNextEngine::spec_advance() try {
         for (int i = 0; i < m && int(S().out_.size()) < S().generate_; ++i) { S().out_.push_back(v[i]); if (is_eos(v[i])) { m = i + 1; break; } }
         m = committed_rows(m, int(S().out_.size()) - int(out0));  // a max_tokens cut keeps the state at the output's end
         // one sequence, MTP catch-up next: the state commit runs beside it (joined after the catch-up)
-        const bool side_accept = head && f_.mtp_cache && !dfl_on && !run.self_spec && !run.split;
+        const bool side_accept = head && f_.mtp_cache && !dfl_on && !run.self_spec && (!run.split || run.head_only);
         if (side_accept) S().model_->accept_overlapped(m); else S().model_->accept(m);
         count_step(S(), dr.size(), m);
         if (copy_step)
