@@ -52,6 +52,8 @@ public:
     bool ok() const;
     // bytes read (short at end of file), or -1 on error
     int64_t read_at(void * dst, size_t bytes, uint64_t offset) const;
+    // Disable sequential read-ahead for this handle where supported.
+    void advise_random() const noexcept;
     // drop the OS page cache for [offset, offset + bytes) (0 bytes: the whole file); false where unsupported
     bool drop_cache(uint64_t offset, uint64_t bytes) const noexcept;
 

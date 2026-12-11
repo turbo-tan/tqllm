@@ -1,6 +1,7 @@
 #include "hf_folder.hpp"
 #include "../platform/os_file.hpp"
 #include "hf_arch.hpp"
+#include "fitq_file.hpp"
 #include "x3_record.hpp"
 
 #include <algorithm>
@@ -107,12 +108,12 @@ GgufTensor mxfp8(const SafeTensor & w, const SafeTensor & sc) {
 
 }  // namespace
 
-HfFolder::HfFolder(const std::string & path) : dir_(path) {
-    config_text_ = slurp(dir_ / "config.json");
+HfFolder::HfFolder(const std::string & path, const fitq::File * fitq) : dir_(path) {
+    config_text_ = fitq ? fitq->read_source_file("config.json") : slurp(dir_ / "config.json");
     root_ = Parser(config_text_).parse();
     const Json * tc = root_.get("text_config");
     cfg_ = tc && tc->kind == Json::Object ? tc : &root_;
-    index_ = safetensors_index(dir_);
+    if (!fitq) index_ = safetensors_index(dir_);
 }
 
 std::string HfFolder::architecture() const {
@@ -256,8 +257,9 @@ GgufTensor HfFolder::plain(const std::string & n) const {
     return range(s, type_of(s), std::move(ne));
 }
 
-void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab) const {
-    const std::string tj = slurp(dir_ / "tokenizer.json"), cj = slurp(dir_ / "tokenizer_config.json");
+void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, const fitq::File * fitq) const {
+    auto read = [&](const char * name) { return fitq ? fitq->read_source_file(name) : slurp(dir_ / name); };
+    const std::string tj = read("tokenizer.json"), cj = read("tokenizer_config.json");
     const Json t = Parser(tj).parse(), c = Parser(cj).parse();
     std::vector<std::string> tokens(vocab);
     std::vector<double> types(vocab, 5);  // unused
@@ -294,8 +296,10 @@ void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab) 
     special("eos_token", "tokenizer.ggml.eos_token_id");
     special("bos_token", "tokenizer.ggml.bos_token_id");
     special("pad_token", "tokenizer.ggml.padding_token_id");
-    if (fs::exists(dir_ / "chat_template.jinja")) f.kv["tokenizer.chat_template"].str = slurp(dir_ / "chat_template.jinja");
-    else if (const Json * ct = c.get("chat_template"); ct && ct->kind == Json::String) f.kv["tokenizer.chat_template"].str = ct->str;
+    if (fitq ? fitq->source_files().contains("chat_template.jinja") : fs::exists(dir_ / "chat_template.jinja"))
+        f.kv["tokenizer.chat_template"].str = read("chat_template.jinja");
+    else if (const Json * ct = c.get("chat_template"); ct && ct->kind == Json::String)
+        f.kv["tokenizer.chat_template"].str = ct->str;
 }
 
 // ---- MLX affine 4-bit (group 32) ----
@@ -587,7 +591,11 @@ GgufTensor HfFolder::dequant(const std::string & m, uint32_t type, const BlockOr
 }
 
 GgufTensor HfFolder::values(const std::string & n, uint32_t type, std::vector<uint64_t> ne, float (*f)(float), const BlockOrder & rows) const {
-    const auto & s = at(n);
+    return hf_tensor_values(at(n), n, type, std::move(ne), f, rows);
+}
+
+GgufTensor hf_tensor_values(const SafeTensor & s, const std::string & n, uint32_t type, std::vector<uint64_t> ne,
+                            float (*f)(float), const HfBlockOrder & rows) {
     uint64_t count = 1; for (auto d : ne) count *= d;
     const uint64_t in_es = s.dtype == "F32" ? 4 : 2;
     if (s.dtype != "BF16" && s.dtype != "F16" && s.dtype != "F32") throw std::runtime_error("hf: " + n + " dtype " + s.dtype);
@@ -626,6 +634,14 @@ std::string hf_folder_arch(const std::string & path) {
 }
 
 GgufFile hf_open(const std::string & path) {
+    if (fitq::is_fitq_source(path)) {
+        const fitq::File source(path);
+        const HfFolder h(source.path().parent_path().string(), &source);
+        GgufFile f;
+        f.path = h.dir().string();
+        fitq_map_qwen4_exp(source, h, f);
+        return f;
+    }
     const HfFolder h(path);
     const HfArch * a = hf_arch(h.architecture());
     if (!a) throw std::runtime_error("hf: no tensor map for architecture '" + h.architecture() + "' (" + path + ")");

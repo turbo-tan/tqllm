@@ -18,22 +18,15 @@ namespace {
 float neg_exp(float v) { return -std::exp(v); }
 }  // namespace
 
-void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
+std::vector<bool> qwen4_exp_metadata(const HfFolder & h, GgufFile & f, const std::vector<double> & ple_layers) {
     const std::string A = "qwen4exp.";
     auto key = [&](const std::string & k, double v) { f.kv[A + k].num = v; };
     auto arr = [&](const std::string & k, std::vector<double> v) { f.kv[A + k].arr = std::move(v); };
     const Json & c = h.config();
     const int L = int(h.num("num_hidden_layers"));
     const uint64_t kh = uint64_t(h.num("linear_num_key_heads")), vh = uint64_t(h.num("linear_num_value_heads"));
-    const uint64_t hd = uint64_t(h.num("linear_value_head_dim")), kd = uint64_t(h.num("linear_key_head_dim"));
+    const uint64_t hd = uint64_t(h.num("linear_value_head_dim"));
     const bool qwen4_moe = h.architecture() == "Qwen4MoeForConditionalGeneration";
-    const std::string P = h.has("language_model.model.embed_tokens.weight") ? "language_model.model."
-                        : h.has("model.language_model.embed_tokens.weight") ? "model.language_model."
-                                                                            : "model.";
-    const std::string LM = h.has("language_model.lm_head.weight") ? "language_model.lm_head"
-                         : h.has("lm_head.weight")                ? "lm_head"
-                                                                  : "model.lm_head";
-    const std::string M = h.has("language_model.mtp.fc_hidden.weight") ? "language_model.mtp." : "mtp.";
     f.kv["general.name"].str = qwen4_moe ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next";
     key("block_count", L);
     key("context_length", h.num("max_position_embeddings"));
@@ -74,6 +67,8 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
     while (sections.size() < 4) sections.push_back(0);
     arr("rope.dimension_sections", sections);
     const Json * types = c.get("layer_types");
+    if (L < 0 || (types && types->arr.size() < size_t(L)))
+        throw std::runtime_error("hf: qwen4_exp layer_types does not cover the trunk");
     std::vector<double> ratios;
     std::vector<bool> full = std::vector<bool>(static_cast<size_t>(L));
     for (int l = 0; l < L; ++l) {
@@ -81,9 +76,29 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
         ratios.push_back(full[size_t(l)] ? h.num("indexer_compress_ratio") : 0);
     }
     arr("attention.compress_ratios", ratios);
+    arr("ple.layers", ple_layers);
+    if (const Json * img = h.root().get("image_token_id")) key("ple.image_token_id", img->num);
+    return full;
+}
+
+void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
+    const Json & c = h.config();
+    const int L = int(h.num("num_hidden_layers"));
+    const uint64_t kh = uint64_t(h.num("linear_num_key_heads")), vh = uint64_t(h.num("linear_num_value_heads"));
+    const uint64_t hd = uint64_t(h.num("linear_value_head_dim")), kd = uint64_t(h.num("linear_key_head_dim"));
+    const bool qwen4_moe = h.architecture() == "Qwen4MoeForConditionalGeneration";
+    const std::string P = h.has("language_model.model.embed_tokens.weight") ? "language_model.model."
+                        : h.has("model.language_model.embed_tokens.weight") ? "model.language_model."
+                                                                            : "model.";
+    const std::string LM = h.has("language_model.lm_head.weight") ? "language_model.lm_head"
+                         : h.has("lm_head.weight")                ? "lm_head"
+                                                                  : "model.lm_head";
+    const std::string M = h.has("language_model.mtp.fc_hidden.weight") ? "language_model.mtp." : "mtp.";
     std::vector<double> ple_layers;
     for (int l = 0; l < L; ++l) if (h.has(P + "layers." + std::to_string(l) + ".ple.key_proj.weight")) ple_layers.push_back(l);
-    arr("ple.layers", ple_layers);
+    const auto full = qwen4_exp_metadata(h, f, ple_layers);
+    auto key = [&](const std::string & k, double v) { f.kv["qwen4exp." + k].num = v; };
+    auto arr = [&](const std::string & k, std::vector<double> v) { f.kv["qwen4exp." + k].arr = std::move(v); };
     if (!ple_layers.empty()) {
         const std::string e = P + "layers." + std::to_string(int(ple_layers[0])) + ".ple.ple_embedding.";
         auto ints = [&](const std::string & n) {
@@ -102,7 +117,6 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
         if (h.has(e + "ngram_heads_offsets")) arr("ple.head_offsets", ints("ngram_heads_offsets"));
         if (h.has(e + "ngram_heads_vocab_sizes")) arr("ple.head_vocab_sizes", ints("ngram_heads_vocab_sizes"));
     }
-    if (const Json * img = h.root().get("image_token_id")) key("ple.image_token_id", img->num);
 
     const uint64_t vocab = uint64_t(c.get("vocab_size") ? h.num("vocab_size") : h.at(P + "embed_tokens.weight").shape[0]);
     h.tokenizer(f, qwen4_moe ? "qwen4" : "qwen35", vocab);

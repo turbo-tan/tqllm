@@ -61,10 +61,11 @@ enum GgmlType : uint32_t {
     // the same code, basis and tag; no group-mixed variant. k = 8 (4 bits per weight, 64-byte streams) exists only with
     // 512-weight groups: type 342 (334-337 were taken by k = 4..7 in 2.0.0, 338-341 by FNT-kX)
     GGML_FNT4G512 = 334, GGML_FNT5G512 = 335, GGML_FNT6G512 = 336, GGML_FNT7G512 = 337, GGML_FNT8G512 = 342,
-    // FITQ 1.0 weight formats (350 for expert banks, 351-358 for dense matrices, 359-360 reserved for row tables).
+    // FITQ 1.0 weight formats (350 for expert banks, 351-358 for dense matrices, 359-360 for row tables).
     GGML_FITQ_EXPS = 350,
     GGML_FITQ_T2 = 351, GGML_FITQ_T2P5 = 352, GGML_FITQ_T3 = 353, GGML_FITQ_T3P5 = 354,
     GGML_FITQ_T4 = 355, GGML_FITQ_T5 = 356, GGML_FITQ_T6 = 357, GGML_FITQ_PLAIN8 = 358,
+    GGML_FITQ_INT8ROW = 359, GGML_FITQ_PACKEDROW = 360,
 };
 inline bool gguf_fnt_mix(uint32_t t) { return t >= GGML_FNT4X && t <= GGML_FNT7X; }
 inline bool gguf_fnt_g512(uint32_t t) { return (t >= GGML_FNT4G512 && t <= GGML_FNT7G512) || t == GGML_FNT8G512; }
@@ -93,6 +94,7 @@ struct GgufTensor {
     std::function<std::vector<char>(uint64_t)> make_slice;
     std::function<void(const std::vector<uint64_t> &, float *)> gather;
     std::function<size_t(int)> warm;
+    std::function<void()> release;  // drop the stored ranges behind a built tensor
     bool built() const { return make || make_slice || gather || !parts.empty() || !header.empty(); }
 };
 

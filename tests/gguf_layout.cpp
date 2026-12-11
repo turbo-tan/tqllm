@@ -97,11 +97,18 @@ static void check_fitq_layout() {
     constexpr uint32_t ids[] = {GGML_FITQ_T2, GGML_FITQ_T2P5, GGML_FITQ_T3, GGML_FITQ_T3P5,
                                 GGML_FITQ_T4, GGML_FITQ_T5, GGML_FITQ_T6, GGML_FITQ_PLAIN8};
     constexpr uint64_t sizes[] = {64, 80, 96, 112, 128, 160, 192, 256};
+    static_assert(GGML_FITQ_EXPS == 350 && GGML_FITQ_INT8ROW == 359 && GGML_FITQ_PACKEDROW == 360);
     for (size_t i = 0; i < std::size(ids); ++i) {
         uint64_t elems = 0, bytes = 0;
         if (ids[i] == 351 + i && gguf_block_layout(ids[i], elems, bytes) && elems == 256 && bytes == sizes[i] &&
             gguf_tensor_bytes(ids[i], {64, 16}, "FITQ streams") == 4 * bytes) continue;
         std::printf("   FAIL FITQ stream layout %u\n", ids[i]);
+        ++failures;
+    }
+    for (auto type : {GGML_FITQ_EXPS, GGML_FITQ_INT8ROW, GGML_FITQ_PACKEDROW}) {
+        uint64_t elems, bytes;
+        if (!gguf_block_layout(type, elems, bytes)) continue;
+        std::printf("   FAIL FITQ builder-owned layout %u\n", type);
         ++failures;
     }
 }

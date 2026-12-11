@@ -78,6 +78,11 @@ bool ReadFile::ok() const { return impl_->fd >= 0; }
 int64_t ReadFile::read_at(void * dst, size_t bytes, uint64_t offset) const {
     return int64_t(pread(impl_->fd, dst, bytes, off_t(offset)));
 }
+void ReadFile::advise_random() const noexcept {
+#if defined(__linux__)
+    if (ok()) posix_fadvise(impl_->fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
+}
 bool ReadFile::drop_cache(uint64_t offset, uint64_t bytes) const noexcept {
 #ifdef POSIX_FADV_DONTNEED
     return impl_->fd >= 0 && posix_fadvise(impl_->fd, off_t(offset), off_t(bytes), POSIX_FADV_DONTNEED) == 0;
