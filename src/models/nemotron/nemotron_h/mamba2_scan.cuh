@@ -1,6 +1,6 @@
 #pragma once
 // CUDA kernels for Nemotron-H Mamba-2 selective-scan decode, causal depthwise conv1d,
-// grouped RMSNorm, and squared-ReLU MLP / MoE activations.
+// grouped RMSNorm, squared-ReLU MLP / MoE activations, and Nemotron-H engine primitives.
 // Portable across sm_70 (Volta FP16/FP32) and sm_86/sm_120/sm_121 (Ampere/Blackwell BF16/FP16/FP32).
 #include <cstddef>
 #include <cstdint>
@@ -76,5 +76,15 @@ void mamba2_group_rmsnorm_f32(
 void relu2_mul_bf16(const bf16 * x, const bf16 * mul, bf16 * y, size_t n, float scale, cudaStream_t stream);
 void relu2_mul_f16(const f16 * x, const f16 * mul, f16 * y, size_t n, float scale, cudaStream_t stream);
 void relu2_mul_f32(const float * x, const float * mul, float * y, size_t n, float scale, cudaStream_t stream);
+
+// Engine helper kernels for NemotronHEngine (BF16 activations, FP32 weights/norms/accumulators).
+void gather_bf16(const bf16 * table, const uint32_t * tokens, bf16 * y, int rows, int hidden, cudaStream_t stream);
+void rmsnorm_bf16(const bf16 * x, const float * w, bf16 * y, int rows, int n, float eps, cudaStream_t stream);
+void cache_write_bf16(const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, int rows, int kv_dim, const int * dpos, cudaStream_t stream);
+void residual_add_bf16(bf16 * x, const bf16 * y, size_t n, cudaStream_t stream);
+void add_bias_bf16(bf16 * y, const float * bias, int rows, int cols, cudaStream_t stream);
+void bf16_to_f16(const bf16 * x, f16 * y, size_t n, cudaStream_t stream);
+void f16_to_bf16(const f16 * x, bf16 * y, size_t n, cudaStream_t stream);
+void moe_weighted_sum_bf16(const bf16 * exp_out, const float * weights, bf16 * out, int rows, int topk, int dim, cudaStream_t stream);
 
 }  // namespace tqllm_nemotron

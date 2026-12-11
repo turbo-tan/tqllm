@@ -194,6 +194,103 @@ __global__ void relu2_mul_k(
     y[i] = from_f32<T>(out_v * scale);
 }
 
+__global__ void gather_bf16_k(const bf16 * __restrict__ w, const uint32_t * __restrict__ tok, bf16 * __restrict__ y, int hidden) {
+    const int r = blockIdx.y;
+    const size_t src = size_t(tok[r]) * hidden;
+    const size_t dst = size_t(r) * hidden;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < hidden; i += gridDim.x * blockDim.x) {
+        y[dst + i] = w[src + i];
+    }
+}
+
+__global__ void rmsnorm_bf16_k(const bf16 * __restrict__ x, const float * __restrict__ w, bf16 * __restrict__ y, int n, float eps) {
+    __shared__ float smem[256];
+    const bf16 * xr = x + size_t(blockIdx.x) * n;
+    bf16 * yr = y + size_t(blockIdx.x) * n;
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = __bfloat162float(xr[i]);
+        sum_sq += v * v;
+    }
+    smem[threadIdx.x] = sum_sq;
+    __syncthreads();
+    for (int d = blockDim.x / 2; d > 0; d >>= 1) {
+        if (threadIdx.x < d) {
+            smem[threadIdx.x] += smem[threadIdx.x + d];
+        }
+        __syncthreads();
+    }
+    const float inv = rsqrtf(smem[0] / float(n) + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        yr[i] = __float2bfloat16_rn((__bfloat162float(xr[i]) * inv) * w[i]);
+    }
+}
+
+__global__ void cache_write_bf16_k(
+    const bf16 * __restrict__ k, const bf16 * __restrict__ v,
+    bf16 * __restrict__ kc, bf16 * __restrict__ vc,
+    int kv_dim, const int * __restrict__ dpos
+) {
+    const int r = blockIdx.y;
+    const size_t dst = size_t(*dpos + r) * kv_dim;
+    const size_t src = size_t(r) * kv_dim;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < kv_dim; i += gridDim.x * blockDim.x) {
+        kc[dst + i] = k[src + i];
+        vc[dst + i] = v[src + i];
+    }
+}
+
+__global__ void residual_add_bf16_k(bf16 * __restrict__ x, const bf16 * __restrict__ y, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        x[i] = __float2bfloat16_rn(__bfloat162float(x[i]) + __bfloat162float(y[i]));
+    }
+}
+
+__global__ void add_bias_bf16_k(bf16 * __restrict__ y, const float * __restrict__ bias, int cols) {
+    const int r = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < cols) {
+        const size_t idx = size_t(r) * cols + c;
+        y[idx] = __float2bfloat16_rn(__bfloat162float(y[idx]) + bias[c]);
+    }
+}
+
+__global__ void bf16_to_f16_k(const bf16 * __restrict__ x, f16 * __restrict__ y, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        y[i] = __float2half_rn(__bfloat162float(x[i]));
+    }
+}
+
+__global__ void f16_to_bf16_k(const f16 * __restrict__ x, bf16 * __restrict__ y, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        y[i] = __float2bfloat16_rn(__half2float(x[i]));
+    }
+}
+
+__global__ void moe_weighted_sum_bf16_k(
+    const bf16 * __restrict__ exp_out,
+    const float * __restrict__ weights,
+    bf16 * __restrict__ out,
+    int topk,
+    int dim
+) {
+    const int r = blockIdx.y;
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= dim) {
+        return;
+    }
+    const bf16 * row_exp = exp_out + size_t(r) * topk * dim;
+    const float * row_w = weights + size_t(r) * topk;
+    float acc = 0.0f;
+    for (int k = 0; k < topk; ++k) {
+        acc += row_w[k] * __bfloat162float(row_exp[size_t(k) * dim + j]);
+    }
+    out[size_t(r) * dim + j] = __float2bfloat16_rn(acc);
+}
+
 template <typename T>
 void launch_conv1d(
     const T * xbc_in, float * conv_state, const float * conv_w, const float * conv_b,
@@ -240,7 +337,7 @@ void launch_relu2_mul(const T * x, const T * mul, T * y, size_t n, float scale, 
     if (n == 0) {
         return;
     }
-    const unsigned blocks = unsigned((n + 255) / 256);
+    const unsigned blocks = static_cast<unsigned>((n + 255) / 256);
     relu2_mul_k<T><<<blocks, 256, 0, stream>>>(x, mul, y, n, scale);
 }
 
@@ -330,6 +427,50 @@ void relu2_mul_f16(const f16 * x, const f16 * mul, f16 * y, size_t n, float scal
 
 void relu2_mul_f32(const float * x, const float * mul, float * y, size_t n, float scale, cudaStream_t stream) {
     launch_relu2_mul(x, mul, y, n, scale, stream);
+}
+
+void gather_bf16(const bf16 * table, const uint32_t * tokens, bf16 * y, int rows, int hidden, cudaStream_t stream) {
+    if (rows <= 0 || hidden <= 0) return;
+    const dim3 grid{static_cast<unsigned>((hidden + 255) / 256), static_cast<unsigned>(rows)};
+    gather_bf16_k<<<grid, 256, 0, stream>>>(table, tokens, y, hidden);
+}
+
+void rmsnorm_bf16(const bf16 * x, const float * w, bf16 * y, int rows, int n, float eps, cudaStream_t stream) {
+    if (rows <= 0 || n <= 0) return;
+    rmsnorm_bf16_k<<<static_cast<unsigned>(rows), 256, 0, stream>>>(x, w, y, n, eps);
+}
+
+void cache_write_bf16(const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, int rows, int kv_dim, const int * dpos, cudaStream_t stream) {
+    if (rows <= 0 || kv_dim <= 0) return;
+    const dim3 grid{static_cast<unsigned>((kv_dim + 255) / 256), static_cast<unsigned>(rows)};
+    cache_write_bf16_k<<<grid, 256, 0, stream>>>(k, v, kc, vc, kv_dim, dpos);
+}
+
+void residual_add_bf16(bf16 * x, const bf16 * y, size_t n, cudaStream_t stream) {
+    if (n == 0) return;
+    residual_add_bf16_k<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(x, y, n);
+}
+
+void add_bias_bf16(bf16 * y, const float * bias, int rows, int cols, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0 || bias == nullptr) return;
+    const dim3 grid{static_cast<unsigned>((cols + 255) / 256), static_cast<unsigned>(rows)};
+    add_bias_bf16_k<<<grid, 256, 0, stream>>>(y, bias, cols);
+}
+
+void bf16_to_f16(const bf16 * x, f16 * y, size_t n, cudaStream_t stream) {
+    if (n == 0) return;
+    bf16_to_f16_k<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(x, y, n);
+}
+
+void f16_to_bf16(const f16 * x, bf16 * y, size_t n, cudaStream_t stream) {
+    if (n == 0) return;
+    f16_to_bf16_k<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(x, y, n);
+}
+
+void moe_weighted_sum_bf16(const bf16 * exp_out, const float * weights, bf16 * out, int rows, int topk, int dim, cudaStream_t stream) {
+    if (rows <= 0 || topk <= 0 || dim <= 0) return;
+    const dim3 grid{static_cast<unsigned>((dim + 255) / 256), static_cast<unsigned>(rows)};
+    moe_weighted_sum_bf16_k<<<grid, 256, 0, stream>>>(exp_out, weights, out, topk, dim);
 }
 
 }  // namespace tqllm_nemotron
