@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -54,6 +55,7 @@ private:
     bool tekken_ = false;            // Pixtral / Tekken (Nemotron-3): o200k without contractions, single-digit \p{N}, ignore_merges             // MiniMax-M3 pre-tokenizer: o200k-style case-aware letter runs
     bool digits3_ = false;           // GLM-4 / GLM-5 pre-tokenizer: digit runs of up to 3
     bool spm_ = false;               // Nanbeige (pre "nanbeige"): Llama-style BPE, Metaspace pre-tokenizer, <0xXX> byte fallback
+    bool spm_bpe_ = false;           // Gemma 4 (model "gemma4"): SPM-style BPE (space -> U+2581, split on newlines, <0xXX> byte fallback)
     bool ignore_merges_ = false;     // Qwen4 (pre "qwen4", tiktoken-style): a pre-token that is a vocabulary piece is one token
     std::vector<std::tuple<uint32_t, uint32_t, uint8_t>> case_ranges_;  // 16 = Lu / Lt, 32 = Ll
     uint8_t letter_case(uint32_t cp) const;

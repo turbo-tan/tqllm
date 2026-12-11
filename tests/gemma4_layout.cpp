@@ -437,15 +437,13 @@ void test_negative_cases() {
         expect_throws([&]() { (void) gemma4_validate_layout(bad); }, "wrong PLE table shape");
     }
 
-    // 4. Unexpected attn_k / attn_v on a shared-KV layer
+    // 4. Optional unused attn_k / attn_v retained on a shared-KV layer (real ggml-org GGUF layout)
     {
-        GgufFile bad_k = make_valid_gemma4(e2b_cfg);
-        add_tensor(bad_k, "blk.15.attn_k.weight", {1536, 256}, GGML_BF16);
-        expect_throws([&]() { (void) gemma4_validate_layout(bad_k); }, "unexpected attn_k on shared-KV layer");
-
-        GgufFile bad_v = make_valid_gemma4(e2b_cfg);
-        add_tensor(bad_v, "blk.15.attn_v.weight", {1536, 256}, GGML_BF16);
-        expect_throws([&]() { (void) gemma4_validate_layout(bad_v); }, "unexpected attn_v on shared-KV layer");
+        GgufFile with_kv = make_valid_gemma4(e2b_cfg);
+        add_tensor(with_kv, "blk.15.attn_k.weight", {1536, 256}, GGML_BF16);
+        add_tensor(with_kv, "blk.15.attn_v.weight", {1536, 256}, GGML_BF16);
+        const auto inv_kv = gemma4_validate_layout(with_kv);
+        assert(!inv_kv.layers[15].has_own_kv);
     }
 
     // 5. Missing attn_k on a KV-producing layer

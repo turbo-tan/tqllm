@@ -7,6 +7,7 @@
 #include "hf_folder.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <queue>
@@ -83,9 +84,11 @@ void Tokenizer::load_gguf(const std::string & path) {
         if (it == g.kv.end()) throw std::runtime_error(std::string("GGUF has no ") + k + ": " + path);
         return it->second;
     };
-    const auto & pre = key("tokenizer.ggml.pre").str;
-    if (key("tokenizer.ggml.model").str != "gpt2" || (pre != "qwen2" && pre != "qwen35" && pre != "qwen4" && pre != "minimax-m3" && pre != "inkling2" && pre != "glm4" && pre != "nanbeige" && pre != "pixtral" && pre != "tekken" && pre != "llama4"))
-        throw std::runtime_error("GGUF tokenizer differs from the implemented byte-level / Nanbeige BPE (pre " + pre + "); pass --tokenizer");
+    const auto & model_name = key("tokenizer.ggml.model").str;
+    const bool is_gemma4 = (model_name == "gemma4");
+    const std::string pre = is_gemma4 ? std::string("gemma4") : key("tokenizer.ggml.pre").str;
+    if (!is_gemma4 && (model_name != "gpt2" || (pre != "qwen2" && pre != "qwen35" && pre != "qwen4" && pre != "minimax-m3" && pre != "inkling2" && pre != "glm4" && pre != "nanbeige" && pre != "pixtral" && pre != "tekken" && pre != "llama4")))
+        throw std::runtime_error("GGUF tokenizer differs from the implemented byte-level / Nanbeige / Gemma4 BPE (model " + model_name + ", pre " + pre + "); pass --tokenizer");
     const auto & tokens = key("tokenizer.ggml.tokens").strs;
     const auto & types = key("tokenizer.ggml.token_type").arr;
     const auto & merges = key("tokenizer.ggml.merges").strs;
@@ -95,7 +98,7 @@ void Tokenizer::load_gguf(const std::string & path) {
     // token_type: 1 normal, 3 control, 4 user-defined (both matched atomically, as HF added tokens), 5 unused padding
     for (size_t i = 0; i < tokens.size(); ++i) {
         const int t = int(types[i]);
-        if (t == 1) { id_to_piece_[i] = tokens[i]; piece_to_id_.emplace(tokens[i], uint32_t(i)); }
+        if (t == 1 || (is_gemma4 && t == 6)) { id_to_piece_[i] = tokens[i]; piece_to_id_.emplace(tokens[i], uint32_t(i)); }
         else if ((t == 3 || t == 4) && !tokens[i].empty()) special_to_id_.emplace(tokens[i], uint32_t(i));  // an empty one would match everywhere
         if (t == 4 && !tokens[i].empty()) user_specials_.push_back(tokens[i]);
     }
@@ -108,6 +111,7 @@ void Tokenizer::load_gguf(const std::string & path) {
     }
     eos_id_ = uint32_t(g.num("tokenizer.ggml.eos_token_id"));
     if (g.has("tokenizer.ggml.eot_token_id")) eot_id_ = uint32_t(g.num("tokenizer.ggml.eot_token_id"));
+    else if (is_gemma4) { const auto it = special_to_id_.find("<turn|>"); if (it != special_to_id_.end()) eot_id_ = it->second; }
     if (g.has("tokenizer.ggml.eom_token_id")) eom_id_ = uint32_t(g.num("tokenizer.ggml.eom_token_id"));
     if (g.has("tokenizer.ggml.bos_token_id")) bos_id_ = uint32_t(g.num("tokenizer.ggml.bos_token_id"));
     if (g.has("tokenizer.ggml.add_bos_token")) add_bos_ = g.num("tokenizer.ggml.add_bos_token") != 0;
@@ -116,6 +120,7 @@ void Tokenizer::load_gguf(const std::string & path) {
     marks_in_letters_ = pre == "qwen35" || pre == "qwen4";  // Qwen4: Qwen3.5's split + ignore_merges (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35)
     ignore_merges_ = pre == "qwen4" || pre == "pixtral" || pre == "tekken";
     spm_ = pre == "nanbeige";
+    spm_bpe_ = is_gemma4;
     tekken_ = pre == "pixtral" || pre == "tekken";
     o200k_ = pre == "minimax-m3" || pre == "inkling2" || pre == "llama4" || tekken_;  // Inkling-2's tokenizer.json Split regex is the same (Isolated, ByteLevel without its own)
     digits3_ = pre == "glm4";
@@ -203,6 +208,19 @@ uint8_t Tokenizer::category(uint32_t cp) const {
 bool Tokenizer::is_letter(uint32_t cp) const { const auto c=category(cp); return (c&3)!=0; }
 
 std::vector<std::string> Tokenizer::pretokenize(const std::string & text) const {
+    if (spm_bpe_) {
+        // Gemma 4 (LLAMA_VOCAB_PRE_TYPE_GEMMA4): split only on newline runs ([^\n]+|[\n]+).
+        std::vector<std::string> out;
+        size_t i = 0;
+        while (i < text.size()) {
+            const bool is_nl = (text[i] == '\n');
+            size_t j = i + 1;
+            while (j < text.size() && (text[j] == '\n') == is_nl) ++j;
+            out.push_back(text.substr(i, j - i));
+            i = j;
+        }
+        return out;
+    }
     if (o200k_) return pretokenize_o200k(text);
     std::vector<std::string> out; const auto rs=runes(text); size_t i=0;
     auto has=[&](size_t p,uint8_t mask){return p<rs.size()&&(category(rs[p].cp)&mask)!=0;};
@@ -268,9 +286,15 @@ std::vector<uint32_t> Tokenizer::encode_piece(const std::string & piece, std::ve
 // candidate pairs over a linked list of symbols, O(n log n): the rescan of every pair after each merge was quadratic,
 // and a request can hold a piece of hundreds of kilobytes with no pre-token break.
 std::vector<uint32_t> Tokenizer::merge_piece(const std::string & piece, std::vector<uint32_t> * lens) const {
-    struct Sym { std::string s; int prev, next; uint32_t ver; };
+    struct Sym { std::string s; int prev, next; uint32_t ver; uint32_t orig_bytes; };
     const int n = int(piece.size());
-    if (ignore_merges_ && n) {  // the whole pre-token is a piece: no merges (tiktoken / HF ignore_merges)
+    if (spm_bpe_ && n && piece.find_first_not_of('\n') == std::string::npos) {
+        if (const auto it = piece_to_id_.find(piece); it != piece_to_id_.end()) {
+            if (lens) lens->push_back(uint32_t(n));
+            return {it->second};
+        }
+    }
+    if (!spm_bpe_ && ignore_merges_ && n) {  // the whole pre-token is a piece: no merges (tiktoken / HF ignore_merges)
         std::string whole;
         for (unsigned char ch : piece) append_utf8(whole, byte_to_code(ch));
         if (const auto it = piece_to_id_.find(whole); it != piece_to_id_.end()) {
@@ -283,14 +307,37 @@ std::vector<uint32_t> Tokenizer::merge_piece(const std::string & piece, std::vec
         for (size_t i = 0; i < piece.size();) {
             size_t j = i + 1;
             while (j < piece.size() && (static_cast<unsigned char>(piece[j]) & 0xC0) == 0x80) ++j;
-            sy.push_back({piece.substr(i, j - i), 0, 0, 0}); i = j;
+            sy.push_back({piece.substr(i, j - i), 0, 0, 0, uint32_t(j - i)}); i = j;
         }
         const int m = int(sy.size());
         for (int i = 0; i < m; ++i) { sy[i].prev = i - 1; sy[i].next = i + 1 < m ? i + 1 : -1; }
+    } else if (spm_bpe_) {
+        for (size_t i = 0; i < piece.size();) {
+            if (piece[i] == ' ') {
+                sy.push_back({"\xE2\x96\x81", 0, 0, 0, 1u});
+                ++i;
+            } else {
+                size_t j = i + 1;
+                while (j < piece.size() && (static_cast<unsigned char>(piece[j]) & 0xC0) == 0x80) ++j;
+                sy.push_back({piece.substr(i, j - i), 0, 0, 0, uint32_t(j - i)});
+                i = j;
+            }
+        }
+        for (int i = 0; i < int(sy.size()); ++i) {
+            sy[size_t(i)].prev = i - 1;
+            sy[size_t(i)].next = (i + 1 < int(sy.size())) ? (i + 1) : -1;
+        }
     } else {
         sy.resize(static_cast<size_t>(n));
-        for (int i = 0; i < n; ++i) { append_utf8(sy[i].s, byte_to_code(static_cast<unsigned char>(piece[i]))); sy[i].prev = i - 1; sy[i].next = i + 1 < n ? i + 1 : -1; sy[i].ver = 0; }
+        for (int i = 0; i < n; ++i) {
+            append_utf8(sy[i].s, byte_to_code(static_cast<unsigned char>(piece[i])));
+            sy[i].prev = i - 1;
+            sy[i].next = i + 1 < n ? i + 1 : -1;
+            sy[i].ver = 0;
+            sy[i].orig_bytes = 1u;
+        }
     }
+    const int ns = int(sy.size());
     struct Cand { uint32_t rank; int at; uint32_t vl, vr; };
     auto later = [](const Cand & a, const Cand & b) { return a.rank != b.rank ? a.rank > b.rank : a.at > b.at; };
     std::priority_queue<Cand, std::vector<Cand>, decltype(later)> q(later);
@@ -301,35 +348,35 @@ std::vector<uint32_t> Tokenizer::merge_piece(const std::string & piece, std::vec
         key = sy[i].s; key += char(0); key += sy[j].s;
         if (const auto it = merge_rank_.find(key); it != merge_rank_.end()) q.push({it->second, i, sy[i].ver, sy[j].ver});
     };
-    for (int i = 0; i + 1 < int(sy.size()); ++i) push(i);
+    for (int i = 0; i + 1 < ns; ++i) push(i);
     while (!q.empty()) {
         const Cand c = q.top(); q.pop();
         const int i = c.at, j = sy[i].next;
         if (j < 0 || sy[i].ver != c.vl || sy[j].ver != c.vr) continue;  // a symbol of this pair changed since it was queued
-        sy[i].s += sy[j].s; ++sy[i].ver;
+        sy[i].s += sy[j].s; sy[i].orig_bytes += sy[j].orig_bytes; ++sy[i].ver;
         sy[i].next = sy[j].next; if (sy[j].next >= 0) sy[sy[j].next].prev = i;
         sy[j].s.clear(); ++sy[j].ver; sy[j].next = -1;
         if (sy[i].prev >= 0) push(sy[i].prev);
         push(i);
     }
     std::vector<uint32_t> ids;
-    for (int i = sy.empty() ? -1 : 0; i >= 0; i = sy[i].next) {
+    for (int i = ns ? 0 : -1; i >= 0; i = sy[i].next) {
         const auto & s = sy[i].s;
         const auto it = piece_to_id_.find(s);
-        if (it == piece_to_id_.end() && spm_) {  // byte fallback: one <0xXX> piece per byte
+        if (it == piece_to_id_.end() && (spm_ || spm_bpe_)) {  // byte fallback: one <0xXX> piece per byte
             for (unsigned char ch : s) {
                 char name[8]; std::snprintf(name, sizeof name, "<0x%02X>", ch);
                 const auto b = piece_to_id_.find(name);
                 if (b == piece_to_id_.end()) throw std::runtime_error(std::string("tokenizer has no byte-fallback piece ") + name);
                 ids.push_back(b->second);
-                if (lens) lens->push_back(0);
+                if (lens) lens->push_back(spm_bpe_ ? 1u : 0u);
             }
-            if (lens) { uint32_t m = 0; for (unsigned char ch : s) m += (ch & 0xC0) != 0x80; lens->back() = m; }
+            if (lens && spm_) { uint32_t m = 0; for (unsigned char ch : s) m += (ch & 0xC0) != 0x80; lens->back() = m; }
             continue;
         }
         if (it == piece_to_id_.end()) throw std::runtime_error("tokenizer has no byte-fallback piece for \"" + s + "\"");
         ids.push_back(it->second);
-        if (lens) { uint32_t m = 0; for (unsigned char ch : s) m += (ch & 0xC0) != 0x80; lens->push_back(m); }
+        if (lens) lens->push_back(sy[i].orig_bytes);
     }
     return ids;
 }
@@ -388,6 +435,7 @@ std::vector<uint32_t> Tokenizer::encode(const std::string & text, Specials speci
     return ids;
 }
 size_t Tokenizer::warm_cache(unsigned threads) const {
+    if (spm_bpe_) return 0;
     if (!threads) threads = std::max(1u, std::thread::hardware_concurrency());
     std::vector<std::string> pieces;
     for (const auto & s : id_to_piece_) {
@@ -407,7 +455,7 @@ size_t Tokenizer::warm_cache(unsigned threads) const {
 std::string Tokenizer::decode(const std::vector<uint32_t> & ids) const {
     std::string out;
     for(uint32_t id:ids){if(id>=id_to_piece_.size()||id_to_piece_[id].empty())continue; const auto & s=id_to_piece_[id]; bool special=false;for(const auto & p:special_to_id_)if(p.first==s){special=true;break;} if(special)continue;
-        if(spm_){
+        if(spm_ || spm_bpe_){
             if(s.size()==6&&s.compare(0,3,"<0x")==0&&s[5]=='>'){out.push_back(char(std::stoi(s.substr(3,2),nullptr,16)));continue;}
             for(size_t k=0;k<s.size();){if(s.compare(k,3,"\xE2\x96\x81")==0){out.push_back(' ');k+=3;}else out.push_back(s[k++]);}
             continue;

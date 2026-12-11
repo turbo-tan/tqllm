@@ -363,9 +363,8 @@ Gemma4TensorInventory gemma4_validate_layout(const GgufFile & gguf) {
             const bool has_v = optional_tensor({blk_name(i, "attn_v.weight"), {hp.n_embd, n_kv}, lid, Gemma4TensorRole::Attention, false});
             lay.uses_k_as_v = !has_v;
         } else {
-            forbid_present(gguf, blk_name(i, "attn_k.weight"), "shared-KV layer omits attn_k");
-            forbid_present(gguf, blk_name(i, "attn_v.weight"), "shared-KV layer omits attn_v");
-            forbid_present(gguf, blk_name(i, "attn_k_norm.weight"), "shared-KV layer omits attn_k_norm");
+            // Real llama.cpp / ggml-org Gemma 4 GGUFs may retain unused attn_k/attn_v/attn_k_norm
+            // tensors on shared-KV layers; match llama.cpp (TENSOR_NOT_REQUIRED) and ignore them.
             lay.uses_k_as_v = false;
         }
 
