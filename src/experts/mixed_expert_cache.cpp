@@ -344,14 +344,23 @@ struct MixedExpertCache::State {
         if (host) { checked(cudaMemcpyAsync(p, host, bytes, cudaMemcpyHostToDevice, stream)); counters.transfer_bytes += bytes; }
         return p;
     }
-    void validate(const ExpertPayload & p, int projection, const Bank * bank = nullptr) const {
+    void validate(const ExpertPayload & p, int layer, int projection, const Bank * bank = nullptr) const {
         uint64_t block = 0, bytes = 0;
         const int cols = projection == 2 ? ff : hidden, rows = projection == 2 ? hidden : ff;
         const auto * format = expert_weight_format(p.type);
-        if (!format || format->basis() != Basis::Plain || !gguf_block_layout(p.type, block, bytes) ||
-            cols % block || !p.bytes.data || p.bytes.size != uint64_t(cols) * rows / block * bytes ||
-            (bank && p.type != bank->types[projection]))
-            throw std::invalid_argument("mixed cache: source shape, type or byte count differs");
+        const auto invalid = [] { throw std::invalid_argument("mixed cache: source shape, type or byte count differs"); };
+        if (!format || format->basis() != Basis::Plain || !p.bytes.data || (bank && p.type != bank->types[projection]))
+            invalid();
+        size_t slot = 0;
+        if (format->expert_slot_layout(p.type, rows, cols, p.bytes.size, slot)) {
+            const auto saved = saved_piece.find(layer);
+            if ((bank && slot != bank->stride[projection]) ||
+                (!bank && saved != saved_piece.end() &&
+                 (slot != saved->second[2 * projection] || p.type != saved_type.at(layer)[projection])))
+                invalid();
+        } else if (!gguf_block_layout(p.type, block, bytes) || cols % block ||
+                   p.bytes.size != uint64_t(cols) * rows / block * bytes)
+            invalid();
     }
     // The layer's bank rebuilt at cap_of(layer) slots, the experts `keep` (resident in it; ascending id into slots 0.., the
     // order a prepare on an empty bank gives) copied on the device: no host read or PCIe upload. False, bank unchanged,
@@ -430,9 +439,25 @@ struct MixedExpertCache::State {
             const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
             if (sample[p].bytes.size > budget / capacity) throw std::invalid_argument("mixed cache: raw bank exceeds budget");
             bank->types[p] = sample[p].type; bank->raw_stride[p] = sample[p].bytes.size;
+            const auto * format = expert_weight_format(sample[p].type);
+            size_t slot = 0;
+            if (format->expert_slot_layout(sample[p].type, rows, cols, sample[p].bytes.size, slot)) {
+                format->check_expert_support();
+                if (!format->has_expert_matvec() && !format->has_expert_a8())
+                    throw std::runtime_error(std::string(format->name()) + ": unsupported on this GPU");
+                if (!slot || slot > budget / capacity || slot > UINT32_MAX)
+                    throw std::invalid_argument("mixed cache: expert bank stride exceeds budget or layout limit");
+                bank->stride[p] = slot;
+                bank->matrices[p] = {upload(nullptr, slot * capacity, bank->memory, layer),
+                                     sample[p].type, capacity * rows, cols, nullptr, format, nullptr, uint32_t(slot)};
+                if (tqllm::debug_on("mem"))
+                    std::fprintf(stderr, "CACHE layer %d projection %d: %s (%u), %d slots x %zu bytes\n",
+                                 layer, p, format->name(), sample[p].type, capacity, slot);
+                continue;
+            }
             std::vector<char> zeros(sample[p].bytes.size * capacity, 0);
             Upload put = [&](const void * data, size_t bytes) { return upload(data, bytes, bank->memory, layer); };
-            auto m = expert_weight_format(sample[p].type)->load(zeros, capacity * rows, cols, put, stream);
+            auto m = format->load(zeros, capacity * rows, cols, put, stream);
             if (!m.fmt || m.fmt->basis() != Basis::Plain || !m.fmt->row_bytes(cols))  // no grouped kernel: callers slice rows
                 throw std::invalid_argument("mixed cache: native grouped row layout unavailable");
             bank->stride[p] = m.fmt->row_bytes(cols) * rows;
@@ -514,7 +539,12 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         s.where[bank->ids[j]] = j;
         if (bank->speculative[j]) { ++s.prefetch_used; bank->speculative[j] = 0; }
     }
-    std::vector<std::pair<int, std::array<ExpertPayload, 3>>> incoming;
+    struct Incoming {
+        int id = -1;
+        std::array<ExpertPayload, 3> payload{};
+        const char * prepacked = nullptr;
+    };
+    std::vector<Incoming> incoming;
     std::vector<int> missing;
     for(int id:needed)if(s.where[id]<0)missing.push_back(id);
     struct UnpinTier { HostExpertTier * t; ~UnpinTier() { if (t) t->unpin_all(); } } unpin_tier{s.tier};
@@ -529,23 +559,40 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         pending = s.async_batch_source(layer, missing);
         if (pending.size() != missing.size()) throw std::invalid_argument("mixed cache: async source count mismatch");
         for (auto & future : pending) if (!future.valid()) throw std::invalid_argument("mixed cache: invalid async source future");
-        for (int id : missing) incoming.emplace_back(id, std::array<ExpertPayload,3>{});
+        for (int id : missing) incoming.push_back({id, {}, nullptr});
     } else if(s.batch_source && !missing.empty()) {
         auto payloads=s.batch_source(layer,missing);
         if(payloads.size()!=missing.size())throw std::invalid_argument("mixed cache: batch source count mismatch");
         for(size_t i=0;i<missing.size();++i) {
-            for(int p=0;p<3;++p)s.validate(payloads[i][p],p,bank);
-            incoming.emplace_back(missing[i],std::move(payloads[i]));
+            for(int p=0;p<3;++p)s.validate(payloads[i][p],layer,p,bank);
+            const char * pp = s.prepacked ? s.prepacked(layer, missing[i]) : nullptr;
+            incoming.push_back({missing[i], std::move(payloads[i]), pp});
         }
-    } else for(int id:missing) {
+    } else for(size_t i=0;i<missing.size();++i) {
+        const int id=missing[i];
+        const char * pp = s.prepacked ? s.prepacked(layer, id) : nullptr;
+        if ((bank || i > 0) && pp != nullptr && !s.staged_misses) {
+            incoming.push_back({id, {}, pp});
+            continue;
+        }
         auto payload=s.source(layer,id);
-        for(int p=0;p<3;++p)s.validate(payload[p],p,bank);
-        incoming.emplace_back(id,std::move(payload));
+        for(int p=0;p<3;++p)s.validate(payload[p],layer,p,bank);
+        incoming.push_back({id, std::move(payload), pp});
     }
     if (!bank) {
-        const auto & first = incoming.front().second;
-        for (const auto & [id, payload] : incoming) for (int p = 0; p < 3; ++p)
-            if (payload[p].type != first[p].type) throw std::invalid_argument("mixed cache: types vary within a layer projection");
+        const auto & first = incoming.front().payload;
+        for (const auto & item : incoming) {
+            const auto & payload = item.payload;
+            if (!payload[0].bytes.data) continue;
+            for (int p = 0; p < 3; ++p) {
+                if (payload[p].type != first[p].type) throw std::invalid_argument("mixed cache: types vary within a layer projection");
+                size_t slot = 0;
+                if (first[p].bytes.size != payload[p].bytes.size &&
+                    expert_weight_format(first[p].type)->expert_slot_layout(first[p].type, p == 2 ? s.hidden : s.ff,
+                        p == 2 ? s.ff : s.hidden, first[p].bytes.size, slot))
+                    throw std::invalid_argument("mixed cache: slot size varies within a layer projection");
+            }
+        }
         s.active = -1;
         auto created = s.create(layer, first, capacity); bank = created.get(); s.banks.emplace(layer, std::move(created)); ++s.counters.bank_builds;
         if (s.prepacked && s.registered) s.grow_pf(kPfBatch * State::expert_bytes(*bank));
@@ -553,7 +600,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     s.active = -1;
     if (s.staged_misses && !incoming.empty()) {
         if (!stream_payloads) for (const auto & item : incoming) for (int p=0;p<3;++p)
-            if (!item.second[p].row_layout || bank->aux_stride[p] || item.second[p].bytes.size != bank->stride[p])
+            if (!item.payload[p].row_layout || bank->aux_stride[p] || item.payload[p].bytes.size != bank->stride[p])
                 throw std::invalid_argument("mixed cache: staged misses require bank-layout data without aux");
         std::swap(s.staging, s.staging_alt); std::swap(s.staging_bytes, s.staging_alt_bytes);
         std::swap(s.staging_ready, s.staging_alt_ready);
@@ -563,7 +610,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     size_t need = 0;
     for (size_t k = 0; k < incoming.size(); ++k) {
         const bool direct_reg = !stream_payloads && s.prepacked && s.registered && split && !host_coherent() &&
-                                s.prepacked(layer, incoming[k].first) != nullptr;
+                                incoming[k].prepacked != nullptr;
         if (!direct_reg) for (int p = 0; p < 3; ++p) need += bank->stride[p] + bank->aux_stride[p];
     }
     if (need > s.staging_bytes) {
@@ -620,7 +667,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     size_t per_expert = 0;
     if (!incoming.empty()) for (int p = 0; p < 3; ++p) per_expert += bank->stride[p] + bank->aux_stride[p];
     bool all_loader = !stream_payloads && !s.staged_misses && incoming.size() > 1;
-    if (all_loader && s.prepacked) for (const auto & item : incoming) if (s.prepacked(layer, item.first)) { all_loader = false; break; }
+    if (all_loader && s.prepacked) for (const auto & item : incoming) if (item.prepacked) { all_loader = false; break; }
     if (all_loader) {
         idle_host();
         repacked.resize(incoming.size());
@@ -636,7 +683,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
                             if (at + bytes > end) throw std::invalid_argument("mixed cache: repacked expert larger than its slot");
                             std::memcpy(s.staging + at, data, bytes); const void * where = s.staging + at; at += bytes; return where;
                         };
-                        const auto & payload = incoming[k].second[p];
+                        const auto & payload = incoming[k].payload[p];
                         const auto m = expert_weight_format(payload.type)->load(
                             std::vector<char>(payload.bytes.data, payload.bytes.data + payload.bytes.size), rows, cols, stage, nullptr);
                         if (m.fmt != bank->matrices[p].fmt || m.type != bank->matrices[p].type)
@@ -655,11 +702,14 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         if (error) std::rethrow_exception(error);
     }
     try {
-    for (auto & [id, payload] : incoming) {
+    for (size_t inc_idx = 0; inc_idx < incoming.size(); ++inc_idx) {
+        auto & item = incoming[inc_idx];
+        const int id = item.id;
+        auto & payload = item.payload;
         if (stream_payloads) {
             payload = pending[read_at].get(); pending[read_at++] = {};
             for (int p=0; p<3; ++p) {
-                s.validate(payload[p],p,bank);
+                s.validate(payload[p],layer,p,bank);
                 if (!payload[p].row_layout || bank->aux_stride[p] || payload[p].bytes.size != bank->stride[p])
                     throw std::invalid_argument("mixed cache: async source differs from bank row layout");
             }
@@ -711,7 +761,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         s.note_evict(layer, *bank, target);
         if (pick_space < 0) s.note_fetch(layer, id, State::expert_bytes(*bank));
         bank->ids[target] = -1; bank->speculative[target] = 0;
-        const char * packed_src = s.prepacked ? s.prepacked(layer, id) : nullptr;  // null: not in the packed file
+        const char * packed_src = item.prepacked;  // resolved once before sizing and upload
         // a host tier lends its blocks to the copy path only (the loader would upload an untiled layout into tiled banks)
         if (s.tier && !packed_src && pick_space < 0) throw std::runtime_error("mixed cache: no host tier block for a miss (tier too small)");
         if ((packed_src || pick_space >= 0) && s.registered && split && !host_coherent()) {
@@ -798,7 +848,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
                 offset += bytes; pieces.push_back({at, bytes}); return at;
             };
             if (!repacked.empty()) {
-                const auto & r = repacked[size_t(reinterpret_cast<const char *>(&id) - reinterpret_cast<const char *>(&incoming.front().first)) / sizeof(incoming.front())];
+                const auto & r = repacked[inc_idx];
                 const auto & destination = bank->matrices[p];
                 checked(cudaMemcpyAsync(static_cast<char *>(const_cast<void *>(destination.p)) + size_t(target) * bank->stride[p],
                                         r.p[size_t(p)], bank->stride[p], cudaMemcpyHostToDevice, s.stream));
@@ -874,9 +924,9 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         if (split) s.pump();
     }
     s.missed.assign(ids.size(), 0);
-    for (const auto & in : incoming) s.mark[in.first] = s.gen + 0x80000000u;  // tag misses for the per-assignment mask
+    for (const auto & in : incoming) s.mark[in.id] = s.gen + 0x80000000u;  // tag misses for the per-assignment mask
     for (size_t a = 0; a < ids.size(); ++a) s.missed[a] = s.mark[ids[a]] == s.gen + 0x80000000u ? 1 : 0;
-    for (const auto & in : incoming) s.mark[in.first] = s.gen;
+    for (const auto & in : incoming) s.mark[in.id] = s.gen;
     s.counters.hits += needed.size() - incoming.size();
     std::vector<int> physical; physical.reserve(ids.size());
     for (int id : ids) { physical.push_back(s.where[id]); ++s.frequency[size_t(layer) * s.experts + id]; bank->ages[s.where[id]] = ++s.clock; }

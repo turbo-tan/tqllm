@@ -77,6 +77,30 @@ std::vector<char> WeightFormat::slice_host_rows(const char *, size_t, const uint
     throw std::runtime_error(std::string(name()) + ": host row slicing is unsupported");
 }
 
+void WeightFormat::expert_gateup_a8(const Mat &, const Mat &, int, const float *, const A8ExpertRoutes &,
+                                    A8ExpertOutput, A8ExpertOutput, bool, cudaStream_t, void *, A8Act, void *) const {
+    throw std::runtime_error(std::string(name()) + ": A8 routed expert gate/up is unsupported");
+}
+
+void WeightFormat::expert_down_a8(const Mat &, int, const __half *, const A8ExpertRoutes &,
+                                  A8ExpertOutput, bool, cudaStream_t, void *, void *) const {
+    throw std::runtime_error(std::string(name()) + ": A8 routed expert down is unsupported");
+}
+
+void WeightFormat::expert_moe_a8_fused(const Mat &, const Mat &, const Mat &, int, int, const float *,
+                                       const A8ExpertRoutes &, __nv_bfloat16 *, cudaStream_t,
+                                       void *, void *, A8Act, void *) const {
+    throw std::runtime_error(std::string(name()) + ": fused A8 MoE decode is unsupported");
+}
+
+void WeightFormat::validate_expert_slot(const char *, size_t, int, int) const {
+    throw std::runtime_error(std::string(name()) + ": slot-based expert validation is unsupported");
+}
+
+void WeightFormat::check_expert_support() const {
+    if (!has_expert_matvec() && !has_expert_a8())
+        throw std::runtime_error(std::string(name()) + ": unsupported on this GPU");
+}
 namespace formats {  // built-in formats; a new format adds one declaration and one call below
 void register_tq3_4s();
 void register_q4();

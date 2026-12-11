@@ -39,6 +39,24 @@ struct A8Act {
     int * sum = nullptr;     // [tokens][ceil(cols / 128)]
 };
 
+// Decode / verify supply slots[a] (-1 skips) and optionally moe_dedup_maps groups (stride 18, up to 8 cols/group).
+// Grouped prefill supplies per-slot counts and assignment lists.
+struct A8ExpertRoutes {
+    const int * slots = nullptr;
+    const int * counts = nullptr;
+    const int * assignments = nullptr;
+    int tokens = 0, topk = 0;
+    int slot_count = 0, list_stride = 0;
+    const int * dedup = nullptr;
+    int dedup_groups = 0;
+    int size() const { return tokens * topk; }
+};
+
+struct A8ExpertOutput {
+    void * values = nullptr;
+    int * dots = nullptr;  // optional raw signed integer products, for parity checks
+};
+
 // Uploads host bytes to device memory owned by the engine; returns the device pointer.
 using Upload = std::function<const void *(const void * host, size_t bytes)>;
 
@@ -63,6 +81,8 @@ struct WeightFormat {
     virtual size_t a8_act_bytes(int /*cols*/, int /*tokens*/) const { return 0; }
     virtual A8Act a8_act_view(void * /*buf*/, int /*cols*/, int /*tokens*/) const;
     virtual std::vector<char> a8_input_key(const char * /*raw*/, size_t /*bytes*/) const { return {}; }
+    // Load a shared input-activation descriptor (e.g. shared expert input signs) suitable for act_a8().
+    virtual Mat load_a8_input(const std::vector<char> & /*raw*/, int /*cols*/, const Upload & /*up*/, cudaStream_t) const { return {}; }
     virtual void act_a8(const Mat &, const float *, int tokens, int cols, A8Act, cudaStream_t) const;
     // Workspace bytes for project_a8(). Monotonic upper bound over 1..tokens so a caller reserving once for max_tokens
     // may reuse it for any narrower call; passing workspace != nullptr of at least this size performs zero allocations
@@ -107,6 +127,19 @@ struct WeightFormat {
     // Stacked weights [experts * rows][cols], device IDs [n][topk], output [n * topk][rows].
     virtual void expert_matvec(const Mat &, const __half *, __nv_bfloat16 *, int rows,
                                const int *, int n, int topk, bool per_expert_input, cudaStream_t) const;
+    // Dynamic INT8 routed-expert path (FITQ A8): engines dispatch gate/up/down and fused MoE through these hooks.
+    virtual bool has_expert_a8() const { return false; }
+    virtual size_t expert_a8_extra_bytes(int /*rows*/, int /*cols*/, const A8ExpertRoutes &, bool /*paired*/) const { return 0; }
+    virtual void expert_gateup_a8(const Mat & /*g*/, const Mat & /*u*/, int /*rows*/, const float * /*x*/,
+                                  const A8ExpertRoutes &, A8ExpertOutput /*eg*/, A8ExpertOutput /*eu*/, bool /*bf16*/,
+                                  cudaStream_t, void * /*workspace*/ = nullptr, A8Act /*shared*/ = {},
+                                  void * /*extra_workspace*/ = nullptr) const;
+    virtual void expert_down_a8(const Mat & /*d*/, int /*rows*/, const __half * /*x*/, const A8ExpertRoutes &,
+                                A8ExpertOutput /*ed*/, bool /*bf16*/, cudaStream_t, void * /*workspace*/ = nullptr,
+                                void * /*extra_workspace*/ = nullptr) const;
+    virtual void expert_moe_a8_fused(const Mat & /*g*/, const Mat & /*u*/, const Mat & /*d*/, int /*ff*/, int /*hidden*/,
+                                     const float * /*x*/, const A8ExpertRoutes &, __nv_bfloat16 * /*ed*/, cudaStream_t,
+                                     void * /*gate_ws*/, void * /*down_ws*/, A8Act /*shared*/, void * /*extra_ws*/) const;
     // u4h-family kernel id (-1: none). Dedup: one block per unique expert, map layout in quant_kernels.cuh.
     virtual int u4h_id() const { return -1; }
     virtual int pair_matvec_id(bool & tiled) const { tiled = false; return u4h_id(); }
@@ -168,6 +201,13 @@ struct WeightFormat {
     // of the same device layout in another basis (TQT: dense matrices in TQ4's rotated basis, experts in the plain basis
     // with kernels that rotate their inputs, tqt_experts.cu).
     virtual const WeightFormat * expert_format() const { return this; }
+    // Non-row-sliceable expert formats may store one self-contained, fixed-size slot per payload.
+    // On success load() uploads exactly slot_bytes at Mat::p and uses Mat::layout for the slot stride.
+    virtual bool expert_slot_layout(uint32_t, int, int, size_t, size_t &) const { return false; }
+    // Validates one already repacked slot payload before admitting an external prepacked file into the cache.
+    virtual void validate_expert_slot(const char * /*slot*/, size_t /*bytes*/, int /*rows*/, int /*cols*/) const;
+    // Throws a format-owned diagnostic when routed experts are unsupported on this GPU (AGENTS.md rule 14).
+    virtual void check_expert_support() const;
     // Row blocks of a composite matrix (non-null only for composite_format); each is a matrix of its own format.
     virtual const std::vector<Mat> * parts() const { return nullptr; }
 };

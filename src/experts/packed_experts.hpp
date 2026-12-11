@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -38,8 +39,14 @@ struct PackedExperts {
 // Maps the whole file read-only; the caller unmaps `map` (as the engines do: they may replace it with a pinned copy).
 inline PackedExperts open_packed(const std::string & path) {
     PackedExperts pe;
-    FILE * f = std::fopen(path.c_str(), "rb");
+    const auto close_file = [](FILE * f) { std::fclose(f); };
+    const std::unique_ptr<FILE, decltype(close_file)> file(std::fopen(path.c_str(), "rb"), close_file);
+    FILE * f = file.get();
     packed_detail::need(f != nullptr, "cannot open " + path);
+    packed_detail::need(std::fseek(f, 0, SEEK_END) == 0, "cannot seek " + path);
+    const auto size = std::ftell(f);
+    packed_detail::need(size >= 16 && std::fseek(f, 0, SEEK_SET) == 0, "invalid packed file size");
+    pe.bytes = size_t(size);
     char magic[8];
     int32_t dims[2];
     packed_detail::need(std::fread(magic, 1, 8, f) == 8 &&
@@ -48,19 +55,21 @@ inline PackedExperts open_packed(const std::string & path) {
     pe.tiled = std::memcmp(magic, "TQFNEXPT", 8) == 0;
     pe.layers = dims[0];
     pe.experts = dims[1];
+    packed_detail::need(pe.layers > 0 && pe.experts > 0 && size_t(pe.layers) <= (pe.bytes - 16) / 48, "invalid packed dimensions");
     pe.sizes.resize(size_t(pe.layers));
     for (auto & z : pe.sizes) packed_detail::need(std::fread(z.data(), 8, 6, f) == 6, "packed header truncated");
     uint64_t off = 16 + uint64_t(pe.layers) * 48;
     for (int l = 0; l < pe.layers; ++l) {
         uint64_t b = 0;
-        for (auto v : pe.sizes[size_t(l)]) b += v;
+        for (auto v : pe.sizes[size_t(l)]) {
+            packed_detail::need(v <= pe.bytes - off - b, "piece stride outside packed file");
+            b += v;
+        }
+        packed_detail::need(b <= (pe.bytes - off) / uint64_t(pe.experts), "layer stride outside packed file");
         pe.base.push_back(off);
         pe.block.push_back(b);
         off += b * uint64_t(pe.experts);
     }
-    std::fseek(f, 0, SEEK_END);
-    pe.bytes = size_t(std::ftell(f));
-    std::fclose(f);
     packed_detail::need(pe.bytes == off, "packed file size differs from its header");
     const int fd = ::open(path.c_str(), O_RDONLY);
     packed_detail::need(fd >= 0, "cannot open " + path);
@@ -183,6 +192,82 @@ inline void write_packed_experts(const std::string & path, int layers, int exper
         std::fflush(stdout);
     }
     packed_detail::need(std::fclose(f) == 0, "write failed: " + path);
+}
+
+// Validate slot-based expert projections in an external prepacked snapshot through WeightFormat hooks before cache admission.
+inline void validate_slot_pack(const PackedExperts & pack, GgufBytes snapshot, uint64_t start,
+                               int hidden, int ff, const MixedExpertCache::Source & source) {
+    constexpr const char * names[] = {"gate", "up", "down"};
+    packed_detail::need(snapshot.data != nullptr || snapshot.size == 0, "slot pack: null snapshot");
+    for (int l = pack.lo; l < std::min(pack.hi, pack.layers); ++l) {
+        const auto expected = source(l, 0);
+        const auto & sizes = pack.sizes[size_t(l)];
+        const auto where = "slot pack layer " + std::to_string(l);
+        std::array<const WeightFormat *, 3> formats{};
+        std::array<size_t, 3> slot_sizes{};
+        bool any_slot = false;
+        for (int p = 0; p < 3; ++p) {
+            const int rows = p == 2 ? hidden : ff, cols = p == 2 ? ff : hidden;
+            formats[size_t(p)] = expert_weight_format(expected[size_t(p)].type);
+            if (formats[size_t(p)] &&
+                formats[size_t(p)]->expert_slot_layout(expected[size_t(p)].type, rows, cols, expected[size_t(p)].bytes.size, slot_sizes[size_t(p)])) {
+                any_slot = true;
+            }
+        }
+        if (!any_slot) continue;
+
+        // Verify all six piece sizes against the trusted bank layout before trusting any slot offset.
+        uint64_t expected_block = 0;
+        std::array<size_t, 3> projection_offsets{};
+        for (int p = 0; p < 3; ++p) {
+            const int rows = p == 2 ? hidden : ff, cols = p == 2 ? ff : hidden;
+            projection_offsets[size_t(p)] = size_t(expected_block);
+            size_t exp_stride = 0, exp_aux = 0;
+            if (slot_sizes[size_t(p)] > 0) {
+                exp_stride = slot_sizes[size_t(p)];
+                exp_aux = 0;
+            } else {
+                packed_detail::need(formats[size_t(p)] != nullptr, where + " " + names[p] + ": missing expert format");
+                std::vector<std::vector<char>> keep_bytes;
+                Upload keep = [&](const void * data, size_t bytes) {
+                    keep_bytes.emplace_back(static_cast<const char *>(data), static_cast<const char *>(data) + bytes);
+                    return keep_bytes.back().data();
+                };
+                const auto & ep = expected[size_t(p)];
+                const auto m = formats[size_t(p)]->load(
+                    std::vector<char>(ep.bytes.data, ep.bytes.data + ep.bytes.size), rows, cols, keep, nullptr);
+                packed_detail::need(m.fmt && m.fmt->basis() == Basis::Plain && m.fmt->row_bytes(cols),
+                                    where + " " + names[p] + ": native grouped row layout unavailable");
+                exp_stride = m.fmt->row_bytes(cols) * size_t(rows);
+                exp_aux = m.fmt->aux_row_bytes(cols) * size_t(rows);
+            }
+            packed_detail::need(sizes[size_t(2 * p)] == exp_stride && sizes[size_t(2 * p + 1)] == exp_aux,
+                                where + " " + names[p] + ": projection stride differs from bank layout");
+            expected_block += uint64_t(exp_stride) + uint64_t(exp_aux);
+        }
+        packed_detail::need(pack.block[size_t(l)] == expected_block, where + ": layer block size differs from sum of pieces");
+        packed_detail::need(pack.base[size_t(l)] >= start, where + ": layer precedes copied pack");
+        const uint64_t base = pack.base[size_t(l)] - start;
+        packed_detail::need(base <= snapshot.size && pack.block[size_t(l)] <= (snapshot.size - base) / uint64_t(pack.experts),
+                            where + ": layer outside copied pack");
+
+        for (int p = 0; p < 3; ++p) {
+            const size_t slot = slot_sizes[size_t(p)];
+            if (!slot) continue;
+            const int rows = p == 2 ? hidden : ff, cols = p == 2 ? ff : hidden;
+            const size_t projection_offset = projection_offsets[size_t(p)];
+            packed_detail::need(projection_offset % 64 == 0 && pack.block[size_t(l)] % 64 == 0,
+                                where + " " + names[p] + ": invalid projection stride/alignment");
+            for (int e = 0; e < pack.experts; ++e) {
+                const size_t offset = size_t(base + uint64_t(e) * pack.block[size_t(l)] + projection_offset);
+                try {
+                    formats[size_t(p)]->validate_expert_slot(snapshot.data + offset, slot, rows, cols);
+                } catch (const std::runtime_error & err) {
+                    throw std::runtime_error(where + " expert " + std::to_string(e) + " " + names[p] + ": " + err.what());
+                }
+            }
+        }
+    }
 }
 
 }  // namespace tqllm
