@@ -33,7 +33,7 @@ include(GNUInstallDirs)
 include(CTest)
 # Source layout (AGENTS.md): one folder per component and per model architecture, host and device code together.
 # Includes name the file only; these folders are the search path.
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/spec ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/glm5next ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4 ${CMAKE_CURRENT_SOURCE_DIR}/src/vision ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/spec ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/glm5next ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer ${CMAKE_CURRENT_SOURCE_DIR}/src/vision ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 find_package(Threads REQUIRED)
 # CPU experts round every float operation once, in the order written: a GPU recomputes some experts' rows with the same
 # arithmetic (src/backends/vulkan/shaders/kq_rows.comp), so the result must not depend on the compiler fusing a multiply-add
@@ -97,7 +97,7 @@ add_library(tqllm-gguf-host OBJECT src/core/gguf.cpp src/core/paw_gguf.cpp src/c
 add_library(tqllm-dequant-host OBJECT src/formats/weight/dequant.cpp)
 add_library(tqllm-qwen4exp-host OBJECT src/models/qwen/qwen4exp/qwen4exp.cpp)
 add_library(tqllm src/core/runtime.cpp ${TQLLM_OS_SOURCE})
-target_sources(tqllm PRIVATE src/core/tokenizer.cpp src/core/embed_inputs.cpp src/core/options.cpp src/kv/kv_store.cpp src/kv/conversation_state.cpp src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/safetensors.cpp src/experts/moe.cpp src/models/qwen/qwen4exp/qwen4exp.cpp)
+target_sources(tqllm PRIVATE src/core/tokenizer.cpp src/core/embed_inputs.cpp src/core/options.cpp src/kv/kv_store.cpp src/kv/conversation_state.cpp src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/safetensors.cpp src/experts/moe.cpp src/models/qwen/qwen4exp/qwen4exp.cpp src/models/muse/glimmer/muse_arch.cpp)
 target_sources(tqllm PRIVATE src/core/ctl_star.cpp)  # the multi-GPU control star (POSIX sockets or Winsock)
 if(WIN32)
   target_link_libraries(tqllm PUBLIC ws2_32)
@@ -219,6 +219,10 @@ add_executable(test-nanbeige-cpu-ref tests/nanbeige_cpu_ref.cpp src/models/nanbe
 target_include_directories(test-nanbeige-cpu-ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4)
 add_test(NAME nanbeige-cpu-ref COMMAND test-nanbeige-cpu-ref ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/nanbeige_ref_golden.txt)
 set_tests_properties(nanbeige-cpu-ref PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(test-muse-arch tests/muse_arch.cpp src/models/muse/glimmer/muse_arch.cpp src/models/muse/glimmer/muse_cpu.cpp $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-dequant-host>)
+target_include_directories(test-muse-arch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
+add_test(NAME muse-arch COMMAND test-muse-arch)
+set_tests_properties(muse-arch PROPERTIES LABELS cpu)
 add_executable(test-dspine-schema tests/dspine_schema.cpp)
 target_link_libraries(test-dspine-schema PRIVATE tqllm)
 add_test(NAME dspine-schema COMMAND test-dspine-schema)
@@ -373,7 +377,7 @@ if(TQLLM_CUDA)
   target_sources(tqllm PRIVATE ${TQLLM_FORMAT_SOURCES})
   target_include_directories(tqllm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/x3)
   target_sources(tqllm PRIVATE src/kv/kv_store_cuda.cpp src/engine/model.cpp src/engine/registry.cpp src/backends/cuda/builtin_cuda.cpp
-    src/backends/cuda/qwen2_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_kernels.cu src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
+    src/backends/cuda/qwen2_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_kernels.cu src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_kernels.cu src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
     src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/cpu_kquant.cpp src/experts/moe_cpu_pool.cpp
     src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu src/models/qwen/qwen4exp/qwen4exp_volta.cu src/models/qwen/qwen4exp/qwen4exp_tree.cu src/models/qwen/qwen4exp/qwen4exp_gemv_chunk.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r16a.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r16b.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu

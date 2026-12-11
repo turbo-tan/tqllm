@@ -83,6 +83,7 @@ component live in the same folder. Dependencies point down only, and `tests/test
         minimax/m3           MiniMax-M3.1-Flash (GLM kernels through src/experts)
         inkling2/loop        Inkling-2-Mini (24 layers, core 6..17 looped three times, depth attention, NVFP4 / MXFP8 experts)
         nanbeige/nanbeige4   Nanbeige4.3-3B (22 layers run twice: looped dense decoder, SentencePiece vocabulary)
+        muse/glimmer         Muse Glimmer 30B (dense hybrid SWA/NoPE, QK-norm, attn sigmoid gate, post-norm 1e-8) and Muse Spark arch schema
         deepseek/ gemma/ ...   next architectures, same shape
         |   a model may use any component below; it never includes another model
         v
