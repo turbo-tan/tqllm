@@ -349,8 +349,8 @@ void real_check(const char * dir) {
             }
         }
     }
-    // Independent container accounting (bank_plan_check.py) counts gate_up
-    // as one record; the view has two aligned slots, each with its own header.
+    // Container accounting counts gate_up as one record; the view has two
+    // aligned slots, each with its own header.
     const double gib = double(bank_bytes) / (uint64_t(1) << 30);
     check(std::abs(gib - 16.5665) < 0.165665 && largest_layer == 2 &&
           std::abs(double(largest) / (1 << 20) - 577.7) < 5.777, "FITQ padded bank header accounting");

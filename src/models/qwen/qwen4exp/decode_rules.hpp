@@ -1895,4 +1895,24 @@ inline bool keep_request_graphs(uint64_t old_sig, uint64_t new_sig, int old_epoc
 inline bool rebuild_mtp_bank(bool bank_ready, bool full_bank, int cache_slots, int experts, size_t free_bytes, size_t need_bytes) {
     return bank_ready && !full_bank && cache_slots >= experts && free_bytes >= need_bytes;
 }
+// FITQ serving admission rules shared between the tqserve entry point and FlashNextEngine load.
+struct FitqAdmission {
+    bool has_mma = true;
+    bool mixed_shards = false;
+    bool multi_gpu = false;
+    bool multi_slot = false;
+    bool native_mtp = false;
+    bool external_draft = false;
+    bool unsupported_manifest = false;
+};
+inline const char * fitq_admission_error(const FitqAdmission & a) {
+    if (!a.has_mma) return "FITQ inference requires sm_80 or newer; use the TQ_XS GGUF";
+    if (a.mixed_shards) return "FITQ cannot be mixed with GGUF shards";
+    if (a.multi_gpu) return "FITQ requires one GPU";
+    if (a.multi_slot) return "FITQ requires one slot on one GPU";
+    if (a.native_mtp) return "FITQ --mtp is not supported yet";
+    if (a.external_draft) return "FITQ does not support external drafters or --self-spec yet";
+    if (a.unsupported_manifest) return "FITQ does not support hot/cold expert manifests or loop adapters; serve the FITQ folder directly";
+    return nullptr;
+}
 }  // namespace tqllm::flashnext

@@ -1,6 +1,7 @@
 // Flash-Next behind the tqllm Engine interface (tqserve), registered as the .tqfn model type.
 #include "registry.hpp"
 #include "fn_engine.hpp"
+#include "decode_rules.hpp"
 #include "core/tp_comm.hpp"
 #include "gguf.hpp"
 #include "fitq_file.hpp"
@@ -20,11 +21,13 @@ struct TpChannel final : tqllm::ByteChannel {  // the lockstep calls go over the
 std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, const std::string & tokenizer, uint32_t context, int slots,
                                               const tqllm::EngineOptions & o) {
     if (tqllm::model_uses_fitq(manifest) || (!o.draft_model.empty() && tqllm::model_uses_fitq(o.draft_model))) {
-        if (o.split_layers || o.split_experts) throw std::invalid_argument("FITQ requires one GPU");
-        if (slots != 1) throw std::invalid_argument("FITQ requires one slot on one GPU");
-        if (o.native_mtp) throw std::invalid_argument("FITQ --mtp is not supported yet");
-        if (!o.draft_model.empty() || !o.draft_vocab.empty() || o.self_spec)
-            throw std::invalid_argument("FITQ does not support external drafters or --self-spec yet");
+        tqllm::flashnext::FitqAdmission a;
+        a.multi_gpu = o.split_layers || o.split_experts;
+        a.multi_slot = slots != 1;
+        a.native_mtp = o.native_mtp;
+        a.external_draft = !o.draft_model.empty() || !o.draft_vocab.empty() || o.self_spec;
+        a.unsupported_manifest = !o.loop_adapter.empty();
+        if (const char * err = tqllm::flashnext::fitq_admission_error(a)) throw std::invalid_argument(err);
     }
     FnConfig cfg; cfg.exact = o.exact; cfg.tree = o.tree; cfg.gdn_state_f16 = o.gdn_state_f16;
     cfg.prompt_cache = o.prompt_cache; cfg.prompt_cache_set = o.prompt_cache_set; cfg.prompt_park = o.prompt_park; cfg.turn_fast = o.turn_fast;

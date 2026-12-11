@@ -2,7 +2,6 @@
 #include <chrono>
 // Flash-Next model: DecodeModel (decode, layer-major prefill, MTP drafting) and the packed expert file.
 #include "fn_layers.hpp"
-#include "fn_moe_a8.hpp"
 #include "fn_phases.hpp"
 #include "expert_parallel.hpp"
 #include "decode_rules.hpp"

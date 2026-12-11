@@ -61,31 +61,18 @@ def reject_unsupported(server, model):
         wrapped_mtp.write_text(f"gguf={model}\nmtp={tmp / 'missing-mtp.gguf'}\n")
         wrapped_hot = tmp / "wrapped_hot.tqfn"
         wrapped_hot.write_text(f"gguf={model}\ndrafts=0\nhot_map={tmp / 'missing-hot.bin'}\n")
-        cases = (
-            (server_args(server, model, mtp=True)[0],
-             "FITQ --mtp is not supported yet"),
-            (server_args(server, model, extra=("--draft-vocab", str(dummy_vocab)))[0],
-             "FITQ does not support external drafters or --self-spec yet"),
-            (server_args(server, model, extra=("--self-spec", "--exact", "off"))[0],
-             "FITQ does not support external drafters or --self-spec yet"),
-            (server_args(server, model, np=2, extra=("--exact", "off"))[0],
-             "FITQ requires one slot on one GPU"),
-            (server_args(server, model, extra=("--split", "layer", "--tp-rank", "0", "--tp-world", "2", "--exact", "off"))[0],
-             "FITQ requires one GPU"),
-            (server_args(server, model, extra=("--mmproj", str(tmp / "mmproj.gguf")))[0],
-             "FITQ serves text only; --mmproj is not supported"),
-            (server_args(server, wrapped, mtp=True)[0],
-             "FITQ --mtp is not supported yet"),
-            (server_args(server, wrapped, extra=("--draft-vocab", str(dummy_vocab)))[0],
-             "FITQ does not support external drafters or --self-spec yet"),
-            (server_args(server, wrapped, extra=("--self-spec", "--exact", "off"))[0],
-             "FITQ does not support external drafters or --self-spec yet"),
-            (server_args(server, wrapped, np=2, extra=("--exact", "off"))[0],
-             "FITQ requires one slot on one GPU"),
-            (server_args(server, wrapped, extra=("--split", "layer", "--tp-rank", "0", "--tp-world", "2", "--exact", "off"))[0],
-             "FITQ requires one GPU"),
-            (server_args(server, wrapped, extra=("--mmproj", str(tmp / "mmproj.gguf")))[0],
-             "FITQ serves text only; --mmproj is not supported"),
+        common_cli = (
+            ({"mtp": True}, "FITQ --mtp is not supported yet"),
+            ({"extra": ("--draft-vocab", str(dummy_vocab))}, "FITQ does not support external drafters or --self-spec yet"),
+            ({"extra": ("--self-spec", "--exact", "off")}, "FITQ does not support external drafters or --self-spec yet"),
+            ({"np": 2, "extra": ("--exact", "off")}, "FITQ requires one slot on one GPU"),
+            ({"extra": ("--split", "layer", "--tp-rank", "0", "--tp-world", "2", "--exact", "off")}, "FITQ requires one GPU"),
+            ({"extra": ("--mmproj", str(tmp / "mmproj.gguf"))}, "FITQ serves text only; --mmproj is not supported"),
+        )
+        cases = [
+            (server_args(server, src, **kw)[0], msg)
+            for src in (model, wrapped) for kw, msg in common_cli
+        ] + [
             (server_args(server, wrapped_dv)[0],
              "FITQ does not support external drafters or --self-spec yet"),
             (server_args(server, wrapped_mtp)[0],
@@ -94,7 +81,7 @@ def reject_unsupported(server, model):
              "FITQ does not support hot/cold expert manifests or loop adapters"),
             (server_args(server, model, extra=("--loop-adapter", str(tmp / "missing-loop.json")))[0],
              "FITQ does not support hot/cold expert manifests or loop adapters"),
-        )
+        ]
         for args, message in cases:
             try:
                 result = subprocess.run(args, timeout=120,

@@ -314,10 +314,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     const __half * attn_h = nullptr;
     const bool need_cap_attn = cap_next_attn_mix && cap_layers && cap_out && layer > 0 &&
                                std::find(cap_layers->begin(), cap_layers->end(), layer - 1) != cap_layers->end();
-    auto has_a8 = [&](const char * suf) {
-        const std::string k = prefix + suf;
-        return cp.has_tensor(k) && Checkpoint::has_a8_projection(uint32_t(cp.file(k).file().tensors.at(k).type));
-    };
+    auto has_a8 = [&](const char * suf) { return cp.has_a8(prefix + suf); };
     const bool attn_a8 =
         has_a8("attn_qkv.weight") || has_a8("attn_gate.weight") || has_a8("ssm_alpha.weight") || has_a8("ssm_beta.weight") ||
         has_a8("attn_q.weight") || has_a8("attn_k.weight") || has_a8("attn_v.weight") ||

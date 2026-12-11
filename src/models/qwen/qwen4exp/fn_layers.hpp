@@ -3,7 +3,6 @@
 #include "debug.hpp"
 #include "core/device_caps.hpp"
 #include "fn_state.hpp"
-#include "fn_moe_a8.hpp"
 #include "experts/moe_kernels.cuh"
 #include "attn_volta.cuh"
 #include "attn_route.hpp"

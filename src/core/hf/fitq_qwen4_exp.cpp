@@ -61,11 +61,11 @@ struct Source {
         return {reinterpret_cast<const uint8_t *>(map.data()) + offset, size};
     }
 
-    Record row_table(const Record & r) const {
+    Record row_table(const Record & r, bool advise) const {
         Record table = r;
         for (auto & [_, p] : table.parts) {
             p = fitq::Part(path, p.offset(), range(p.offset(), p.size()));
-            map.advise_random(p.offset(), p.size());
+            if (advise) map.advise_random(p.offset(), p.size());
         }
         return table;
     }
@@ -276,7 +276,7 @@ GgufTensor FitqView::gather(const std::vector<const Record *> & records, uint32_
         cols = r->shape[1];
         table->starts.push_back(rows);
         rows += r->shape[0];
-        table->shards.push_back(source_->row_table(*r));
+        table->shards.push_back(source_->row_table(*r, type == GGML_FITQ_INT8ROW));
         for (const auto & [_, p] : r->parts) t.bytes += p.size();
     }
     t.ne = {cols, rows};
@@ -534,13 +534,16 @@ void FitqView::map(const HfFolder & h) {
     t["output.weight"] = weight(names.at("head"));
     const std::string & prefix = names.at("layers");
     if (!prefix.ends_with("layers.")) bad(prefix, "expected a layers prefix");
+    auto hc_mixer = [&](const std::string & s, const std::string & dst) {
+        expect_shape(s + "input_mix_weight_down.weight", {hc_lr, width});
+        expect_shape(s + "input_mix_weight_up.weight", {width, hc_lr});
+        expect_shape(s + "hc_norm.weight", {width});
+        t[dst + "_down.weight"] = weight(s + "input_mix_weight_down.weight");
+        t[dst + "_up.weight"] = weight(s + "input_mix_weight_up.weight");
+        t[dst + "_norm.weight"] = values(s + "hc_norm.weight", GGML_F32, norm_gamma);
+    };
     const std::string head = prefix.substr(0, prefix.size() - 7) + "hyper_connection_mixer.";
-    expect_shape(head + "input_mix_weight_down.weight", {hc_lr, width});
-    expect_shape(head + "input_mix_weight_up.weight", {width, hc_lr});
-    expect_shape(head + "hc_norm.weight", {width});
-    t["output_hc_down.weight"] = weight(head + "input_mix_weight_down.weight");
-    t["output_hc_up.weight"] = weight(head + "input_mix_weight_up.weight");
-    t["output_hc_norm.weight"] = values(head + "hc_norm.weight", GGML_F32, norm_gamma);
+    hc_mixer(head, "output_hc");
 
     const int layers = int(dimension(h, "num_hidden_layers"));
     if (size_t(layers) > file_.records().size()) bad(prefix, "trunk layer count exceeds available records");
@@ -572,13 +575,7 @@ void FitqView::map(const HfFolder & h) {
         t[d + "nextn.eh_proj_hidden.weight"] = weight(mtp + "fc_hidden.weight");
         t[d + "nextn.enorm.weight"] = values(mtp + "pre_fc_norm_embedding.weight", GGML_F32, norm_gamma);
         t[d + "nextn.hnorm.weight"] = values(mtp + "pre_fc_norm_hidden.weight", GGML_F32, norm_gamma);
-        const auto mix = mtp + "hyper_connection_mixer.";
-        expect_shape(mix + "input_mix_weight_down.weight", {hc_lr, width});
-        expect_shape(mix + "input_mix_weight_up.weight", {width, hc_lr});
-        expect_shape(mix + "hc_norm.weight", {width});
-        t[d + "nextn.hc_head_down.weight"] = weight(mix + "input_mix_weight_down.weight");
-        t[d + "nextn.hc_head_up.weight"] = weight(mix + "input_mix_weight_up.weight");
-        t[d + "nextn.hc_head_norm.weight"] = values(mix + "hc_norm.weight", GGML_F32, norm_gamma);
+        hc_mixer(mtp + "hyper_connection_mixer.", d + "nextn.hc_head");
     }
 }
 

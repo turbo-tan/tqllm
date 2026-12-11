@@ -942,17 +942,17 @@ public:
         head_matvec(r->m, rows, input, logits, count, head_step(r->m, count), nullptr);
         tqllm_cuda::argmax_cols(logits, int(V), count, d_ids, arg_scr, nullptr);
     }
-    template<class T>
-    static void head_matvec_a8(const Mat & m, const T * rows, float * logits, int count, int step, cudaStream_t s);
-    template<class T>
-    static void head_matvec(const Mat & m, const T * rows, __half * half, float * logits, int count, int step, cudaStream_t s) {
+    static void head_matvec_a8(const Mat & m, const float * rows, float * logits, int count, cudaStream_t s);
+    static void head_matvec(const Mat & m, const float * rows, __half * half, float * logits, int count, int step, cudaStream_t s) {
         if (count <= 0) return;
         const size_t h = m.cols, v = m.rows;
-        if (m.fmt->has_a8()) { head_matvec_a8(m, rows, logits, count, step, s); return; }
-        if constexpr (std::is_same_v<T, float>) tqllm_cuda::vis_f32_to_h(rows, half, int64_t(count) * h, s);
-        else tqllm_cuda::bf16_to_h(rows, half, int(size_t(count) * h), s);
+        if (m.fmt->has_a8()) { head_matvec_a8(m, rows, logits, count, s); return; }
+        tqllm_cuda::vis_f32_to_h(rows, half, int64_t(count) * h, s);
         for (int b = 0; b < count; b += step)
             m.fmt->matvec_f32(m, half + size_t(b) * h, logits + size_t(b) * v, std::min(step, count - b), s);
+    }
+    bool has_a8(const std::string & name) const {
+        return has_tensor(name) && has_a8_projection(uint32_t(file(name).file().tensors.at(name).type));
     }
     //columns per head launch: a several-sequence verify block (up to 32 rows) reads the head once when the format's
     // wide matvec equals its 8-column launches (max_exact_cols, tests/matvec_wide.cu at the head's shape)
@@ -1291,11 +1291,12 @@ public:
             return;
         }
         const auto & r = ids ? draft_head_resident() : head_resident();
+        require(!r.m.fmt->has_a8(), "A8 BF16 head logits are not supported");
         const size_t V = r.m.rows, H = config.hidden;
         reserve_dfl_head_in(count);
-        if (!r.m.fmt->has_a8() && count >= 64 && !exact_f32() && !cpu_q8_projection && !f32_q6_projection &&
+        tqllm_cuda::bf16_to_h(rows, dfl_head_in_->p, int(size_t(count) * H), s);
+        if (count >= 64 && !exact_f32() && !cpu_q8_projection && !f32_q6_projection &&
             (H % 32) == 0 && (V % 16) == 0 && tqllm_cuda::Fp8Gemm::mxfp8_supported() && ensure_head_fp8(int(V), int(H))) {
-            tqllm_cuda::bf16_to_h(rows, dfl_head_in_->p, int(size_t(count) * H), s);
             const void * key = r.m.p;
             const __half * whp = nullptr;
             if (!head_fp8_->cached(key)) {
@@ -1312,12 +1313,19 @@ public:
             }
             return;
         }
-        head_matvec(r.m, rows, dfl_head_in_->p, logits, count, std::max(1, r.m.fmt->max_matvec_cols()), s);
+        const int step = std::max(1, r.m.fmt->max_matvec_cols());
+        for (int b = 0; b < count; b += step)
+            r.m.fmt->matvec_f32(r.m, dfl_head_in_->p + size_t(b) * H, logits + size_t(b) * V, std::min(step, count - b), s);
     }
     void head_logits_bf16(const __nv_bfloat16 * rows, int count, float * logits, cudaStream_t s) const {
         const auto & r = head_resident();
+        require(!r.m.fmt->has_a8(), "A8 BF16 head logits are not supported");
+        const size_t V = r.m.rows, H = config.hidden;
         reserve_dfl_head_in(count);
-        head_matvec(r.m, rows, dfl_head_in_->p, logits, count, std::max(1, r.m.fmt->max_matvec_cols()), s);
+        tqllm_cuda::bf16_to_h(rows, dfl_head_in_->p, int(size_t(count) * H), s);
+        const int step = std::max(1, r.m.fmt->max_matvec_cols());
+        for (int b = 0; b < count; b += step)
+            r.m.fmt->matvec_f32(r.m, dfl_head_in_->p + size_t(b) * H, logits + size_t(b) * V, std::min(step, count - b), s);
     }
     int head_argmax_device(const float * rows, int count, float * conf = nullptr) const {
         const auto & r = head_resident();

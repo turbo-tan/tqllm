@@ -1348,6 +1348,23 @@ int main() {
               select_prefill_reserve_bytes(true, 512, false, false) == 512 * M,
               "select_prefill_reserve_bytes reserves 256/384 MB on sm_80+, 320/512 MB on sm_70 Volta, and respects explicit --prefill-reserve-mb");
     }
+    {   // FITQ admission rules
+        check(fitq_admission_error(FitqAdmission{}) == nullptr, "single-GPU single-slot sm_80+ FITQ admitted");
+        FitqAdmission a; a.has_mma = false;
+        check(fitq_admission_error(a) != nullptr, "FITQ refuses pre-sm_80");
+        a = FitqAdmission{}; a.mixed_shards = true;
+        check(fitq_admission_error(a) != nullptr, "FITQ refuses mixed GGUF shards");
+        a = FitqAdmission{}; a.multi_gpu = true;
+        check(fitq_admission_error(a) != nullptr, "FITQ refuses multi-GPU");
+        a = FitqAdmission{}; a.multi_slot = true;
+        check(fitq_admission_error(a) != nullptr, "FITQ refuses multi-slot");
+        a = FitqAdmission{}; a.native_mtp = true;
+        check(fitq_admission_error(a) != nullptr, "FITQ refuses --mtp before PR 4");
+        a = FitqAdmission{}; a.external_draft = true;
+        check(fitq_admission_error(a) != nullptr, "FITQ refuses external drafters / --self-spec");
+        a = FitqAdmission{}; a.unsupported_manifest = true;
+        check(fitq_admission_error(a) != nullptr, "FITQ refuses hot/cold manifests and loop adapters");
+    }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

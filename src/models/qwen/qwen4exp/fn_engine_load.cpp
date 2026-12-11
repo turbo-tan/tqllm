@@ -10,7 +10,6 @@
 #include "debug.hpp"
 #include "device_free.hpp"
 #include "fn_engine.hpp"
-#include "fn_moe_a8.hpp"
 #include "gguf.hpp"
 #include "fitq_file.hpp"
 #include "fn_ablate.hpp"
@@ -143,14 +142,14 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         (!f.dflash.empty() && fitq::is_fitq_source(f.dflash));
     if (any_fitq) {
         const char * dv_env = std::getenv("TQFN_DRAFT_VOCAB");
-        require(tqllm::has_mma_m16n8(), "FITQ inference requires sm_80 or newer; use the TQ_XS GGUF");
-        require(f.ggufs.size() == 1 && fitq::is_fitq_source(f.ggufs[0]),
-                "FITQ cannot be mixed with GGUF shards");
-        require(f.mtp.empty() && f.dflash.empty() && f.draft_vocab.empty() && (!dv_env || !*dv_env) && !f.self_spec,
-                "FITQ does not support external drafters or --self-spec yet");
-        require(f.hot_map_path.empty() && f.cold_store_path.empty() && f.loop_adapter.empty(),
-                "FITQ does not support hot/cold expert manifests or loop adapters; serve the FITQ folder directly");
-        require(nslots == 1 && !options.split && !options.ep, "FITQ requires one slot on one GPU");
+        FitqAdmission a;
+        a.has_mma = tqllm::has_mma_m16n8();
+        a.mixed_shards = !(f.ggufs.size() == 1 && fitq::is_fitq_source(f.ggufs[0]));
+        a.multi_gpu = bool(options.split) || bool(options.ep);
+        a.multi_slot = nslots != 1;
+        a.external_draft = !f.mtp.empty() || !f.dflash.empty() || !f.draft_vocab.empty() || (dv_env && *dv_env) || f.self_spec;
+        a.unsupported_manifest = !f.hot_map_path.empty() || !f.cold_store_path.empty() || !f.loop_adapter.empty();
+        if (const char * err = fitq_admission_error(a)) throw std::runtime_error(err);
     }
     require(f.cold_store_path.empty() || !f.hot_map_path.empty(), "cold_store requires hot_map");
     require(!f.hot_slots || !f.hot_map_path.empty(), "hot_slots requires hot_map");

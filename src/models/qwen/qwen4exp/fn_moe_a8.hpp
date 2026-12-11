@@ -1,7 +1,10 @@
 #pragma once
+// Included at the end of fn_checkpoint.hpp (defines Checkpoint A8 helpers + FnSharedA8/FnGateA8/fn_moe_a8).
 
-#include "fn_checkpoint.hpp"
-#include "qwen4exp_kernels.cuh"
+inline bool a8_fits_arena(size_t bytes) {
+    const size_t aligned = (bytes + 255u) & ~size_t(255);
+    return g_arena && !g_persistent && g_arena->used + aligned <= g_arena->size;
+}
 
 // On a SideBranch stream (s != nullptr) outside capture, Device<char> would cudaMallocAsync / cudaFreeAsync on
 // cudaStreamPerThread if g_arena spills (racing with s before branch->join()). Use Device<char> only when on the
@@ -9,46 +12,20 @@
 // otherwise pass nullptr so project_a8 uses stream-ordered Scratch on s.
 inline bool a8_use_device_ws(size_t bytes, cudaStream_t s) {
     if (!bytes) return false;
-    if (!s) return true;
-    const size_t aligned = (bytes + 255u) & ~size_t(255);
-    if (g_arena && !g_persistent && g_arena->used + aligned <= g_arena->size) return true;
+    if (!s || a8_fits_arena(bytes)) return true;
     cudaStreamCaptureStatus cs{};
     return cudaStreamIsCapturing(s, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone;
 }
 
-template<class T>
-inline void Checkpoint::head_matvec_a8(const Mat & m, const T * rows, float * logits, int count, int step, cudaStream_t s) {
-    const size_t h = m.cols, v = m.rows;
-    if constexpr (std::is_same_v<T, float>) {
-        const size_t wsb = m.fmt->a8_workspace_bytes(m, count, false);
-        std::unique_ptr<Device<char>> ws = a8_use_device_ws(wsb, s) ? std::make_unique<Device<char>>(wsb) : nullptr;
-        m.fmt->project_a8(m, rows, logits, A8OutMode::F32, count, s, ws ? ws->p : nullptr, nullptr);
-    } else {
-        const int chunk = std::min(count, step);
-        const size_t conv_bytes = size_t(chunk) * h * sizeof(float);
-        std::unique_ptr<Device<float>> conv_dev;
-        struct StreamBuf {
-            float * p = nullptr;
-            cudaStream_t s = nullptr;
-            ~StreamBuf() { if (p) cudaFreeAsync(p, s); }
-        } conv_stream;
-        float * conv_p = nullptr;
-        if (a8_use_device_ws(conv_bytes, s)) {
-            conv_dev = std::make_unique<Device<float>>(size_t(chunk) * h);
-            conv_p = conv_dev->p;
-        } else {
-            ck(cudaMallocAsync(reinterpret_cast<void **>(&conv_stream.p), conv_bytes, s));
-            conv_stream.s = s;
-            conv_p = conv_stream.p;
-        }
-        const size_t wsb = m.fmt->a8_workspace_bytes(m, chunk, false);
-        std::unique_ptr<Device<char>> ws = a8_use_device_ws(wsb, s) ? std::make_unique<Device<char>>(wsb) : nullptr;
-        for (int b = 0; b < count; b += chunk) {
-            const int n = std::min(chunk, count - b);
-            tqllm_cuda::wide_unpack(rows + size_t(b) * h, conv_p, int64_t(n) * h, s);
-            m.fmt->project_a8(m, conv_p, logits + size_t(b) * v, A8OutMode::F32, n, s, ws ? ws->p : nullptr, nullptr);
-        }
-    }
+inline void a8_project(const tqllm::Mat & m, const float * x, void * y, tqllm::A8OutMode mode,
+                       int tokens, cudaStream_t s, const tqllm::A8Act * sa = nullptr) {
+    const size_t wsb = m.fmt->a8_workspace_bytes(m, tokens, sa != nullptr);
+    std::unique_ptr<Device<char>> ws = a8_use_device_ws(wsb, s) ? std::make_unique<Device<char>>(wsb) : nullptr;
+    m.fmt->project_a8(m, x, y, mode, tokens, s, ws ? ws->p : nullptr, sa);
+}
+
+inline void Checkpoint::head_matvec_a8(const Mat & m, const float * rows, float * logits, int count, cudaStream_t s) {
+    a8_project(m, rows, logits, A8OutMode::F32, count, s);
 }
 
 inline void Checkpoint::project_a8_dense(const std::string & name, const float * input, float * output, __half * output_h,
@@ -63,10 +40,7 @@ inline void Checkpoint::project_a8_dense(const std::string & name, const float *
     const A8OutMode mode = output_h ? A8OutMode::F16FromBf16 : A8OutMode::BF16AsF32;
     const A8Act * sa = (a8_src_ == input && a8_tokens_ == tokens && a8_cols_ == cols && a8_key_ &&
                         !slot->a8_key.empty() && slot->a8_key == *a8_key_) ? &a8_act_ : nullptr;
-    const size_t wsb = m.fmt->a8_workspace_bytes(m, tokens, sa != nullptr);
-    std::unique_ptr<Device<char>> ws = a8_use_device_ws(wsb, s) ? std::make_unique<Device<char>>(wsb) : nullptr;
-    m.fmt->project_a8(m, input, output_h ? static_cast<void *>(output_h) : static_cast<void *>(output),
-                      mode, tokens, s, ws ? ws->p : nullptr, sa);
+    a8_project(m, input, output_h ? static_cast<void *>(output_h) : static_cast<void *>(output), mode, tokens, s, sa);
     if (!resident) ck(cudaStreamSynchronize(s));
 }
 
@@ -132,9 +106,7 @@ struct FnSharedA8 {
         if (!fa || !fb || !fa->has_a8() || !fb->has_a8()) return;
         const int cols = int(ta.ne[0]), rows_a = int(ta.ne[1]), rows_b = int(tb.ne[1]);
         const size_t bytes = fa->a8_act_bytes(cols, tokens);
-        if (!bytes) return;
-        const size_t aligned = (bytes + 255) & ~size_t(255);
-        if (!g_arena || g_persistent || g_arena->used + aligned > g_arena->size) return;
+        if (!bytes || !a8_fits_arena(bytes)) return;
         auto & ra = c.resident_[na]; if (!ra) ra = std::make_unique<Checkpoint::Resident>();
         auto & rb = c.resident_[nb]; if (!rb) rb = std::make_unique<Checkpoint::Resident>();
         c.load_native(*ra, na, rows_a, cols);
