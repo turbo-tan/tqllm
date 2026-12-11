@@ -377,6 +377,10 @@ public:
             files_.push_back(std::move(m)); has_mtp = true;
         }
         mtp_files_.clear();
+        const std::string mtp_nx = "blk." + std::to_string(config.layers) + ".nextn.";
+        mtp_split_eh = !has_tensor(mtp_nx + "eh_proj.weight") &&
+                       has_tensor(mtp_nx + "eh_proj_embd.weight") &&
+                       has_tensor(mtp_nx + "eh_proj_hidden.weight");
         // A sidecar can override a single name. Share a parent only if all three selected tensors are from its file.
         for (const auto & [source, m] : bf16_groups) {
             if (&file(m->merged) != source || &file(m->a) != source || &file(m->b) != source) continue;
@@ -489,6 +493,7 @@ public:
         return total;
     }
     bool has_mtp = false;
+    bool mtp_split_eh = false;
     std::vector<std::unique_ptr<MappedGguf>> mtp_files_;
     std::vector<MergedSplit> merged_;  // llama.cpp's merged shared-input tensors -> the split names (row views)
     using Bf16ViewGroup = std::pair<const MappedGguf *, const MergedSplit *>;
@@ -1330,14 +1335,13 @@ public:
         for (int b = 0; b < count; b += step)
             r.m.fmt->matvec_f32(r.m, dfl_head_in_->p + size_t(b) * H, logits + size_t(b) * V, std::min(step, count - b), s);
     }
-    int head_argmax_device(const float * rows, int count, float * conf = nullptr) const {
-        const auto & r = head_resident();
-        const size_t V = r.m.rows;
+    int head_argmax_mat(const Mat & m, const float * row, float * conf) const {
+        const size_t V = m.rows;
         const bool cache = !tqllm::has_mma_m16n8();
         std::unique_ptr<Device<__half>> tmp_in; std::unique_ptr<Device<float>> tmp_out;
-        __half * const hin = head_buf(head_in_, tmp_in, size_t(config.hidden), cache);
+        __half * const hin = m.fmt->has_a8() ? nullptr : head_buf(head_in_, tmp_in, size_t(config.hidden), cache);
         float * const hout = head_buf(head_out_, tmp_out, V, cache);
-        head_matvec(r.m, rows + size_t(count - 1) * config.hidden, hin, hout, 1, 1, nullptr);
+        head_matvec(m, row, hin, hout, 1, 1, nullptr);
         if (conf) {
             std::unique_ptr<Device<uint32_t>> tmp_pk;
             const size_t pksz = 2 + tqllm_cuda::kFnSoftmaxPeakScratch;
@@ -1349,6 +1353,9 @@ public:
             return int(got[0]);
         }
         return argmax_rows_cached(hout, int(V), 1)[0];
+    }
+    int head_argmax_device(const float * rows, int count, float * conf = nullptr) const {
+        return head_argmax_mat(head_resident().m, rows + size_t(count - 1) * config.hidden, conf);
     }
     // Draft-only head over a token subset (TQFN_DRAFT_VOCAB = "llama-mtp-vocab-v1 V K" header + K ids): the MTP draft
     // argmax reads K rows instead of the full vocabulary. Verification keeps the full head, so output is unchanged.
@@ -1422,23 +1429,7 @@ public:
     int draft_head_argmax_device(const float * rows, int count, float * conf = nullptr) const {
         const auto * ids = draft_vocab();
         if (!ids) return head_argmax_device(rows, count, conf);
-        const auto & r = draft_head_resident();
-        const bool cache = !tqllm::has_mma_m16n8();
-        std::unique_ptr<Device<__half>> tmp_in; std::unique_ptr<Device<float>> tmp_out;
-        __half * const hin = r.m.fmt->has_a8() ? nullptr : head_buf(head_in_, tmp_in, size_t(config.hidden), cache);
-        float * const hout = head_buf(head_out_, tmp_out, ids->size(), cache);
-        head_matvec(r.m, rows + size_t(count - 1) * config.hidden, hin, hout, 1, 1, nullptr);
-        if (conf) {
-            std::unique_ptr<Device<uint32_t>> tmp_pk;
-            const size_t pksz = 2 + tqllm_cuda::kFnSoftmaxPeakScratch;
-            uint32_t * const pk = head_buf(head_pack_, tmp_pk, pksz, cache);
-            tqllm_cuda::fn_softmax_peak(hout, int(ids->size()), reinterpret_cast<float *>(pk + 1), nullptr, pk);
-            std::vector<uint32_t> got(pksz);
-            ck(cudaMemcpy(got.data(), pk, pksz * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-            std::memcpy(conf, &got[1], sizeof(float));
-            return (*ids)[size_t(got[0])];
-        }
-        return (*ids)[size_t(argmax_rows_cached(hout, int(ids->size()), 1)[0])];
+        return (*ids)[size_t(head_argmax_mat(draft_head_resident().m, rows + size_t(count - 1) * config.hidden, conf))];
     }
     // draft_head_argmax_device into fixed buffers, capturable: the draft-vocabulary (or vocabulary) index of the last row's
     // argmax to pack[0], its softmax peak to pack[1] (pack holds 2 + kFnSoftmaxPeakScratch); logits holds draft_head_rows()
@@ -1447,7 +1438,7 @@ public:
         const auto & r = ids ? draft_head_resident() : head_resident();
         const uint32_t * dmap = ids ? draft_vocab_device() : nullptr;
         head_matvec(r.m, rows + size_t(count - 1) * config.hidden, input, logits, 1, 1, nullptr);
-        tqllm_cuda::fn_softmax_peak(logits, draft_head_rows(), reinterpret_cast<float *>(pack + 1), nullptr, pack, dmap);
+        tqllm_cuda::fn_softmax_peak(logits, int(r.m.rows), reinterpret_cast<float *>(pack + 1), nullptr, pack, dmap);
     }
     int draft_head_rows() const { return draft_vocab() ? int(draft_vocab()->size()) : int(head_resident().m.rows); }
     int draft_head_token(uint32_t idx) const { return draft_vocab() ? (*draft_vocab())[size_t(idx)] : int(idx); }

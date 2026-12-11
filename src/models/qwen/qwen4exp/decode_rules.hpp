@@ -1905,7 +1905,6 @@ struct FitqAdmission {
     bool mixed_shards = false;
     bool multi_gpu = false;
     bool multi_slot = false;
-    bool native_mtp = false;
     bool external_draft = false;
     bool unsupported_manifest = false;
 };
@@ -1914,7 +1913,6 @@ inline const char * fitq_admission_error(const FitqAdmission & a) {
     if (a.mixed_shards) return "FITQ cannot be mixed with GGUF shards";
     if (a.multi_gpu) return "FITQ requires one GPU";
     if (a.multi_slot) return "FITQ requires one slot on one GPU";
-    if (a.native_mtp) return "FITQ --mtp is not supported yet";
     if (a.external_draft) return "FITQ does not support external drafters or --self-spec yet";
     if (a.unsupported_manifest) return "FITQ does not support hot/cold expert manifests or loop adapters; serve the FITQ folder directly";
     return nullptr;

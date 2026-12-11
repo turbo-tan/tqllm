@@ -151,7 +151,6 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         a.external_draft = !f.mtp.empty() || !f.dflash.empty() || f.self_spec;
         a.unsupported_manifest = !f.hot_map_path.empty() || !f.cold_store_path.empty() || !f.loop_adapter.empty();
         if (const char * err = fitq_admission_error(a)) throw std::runtime_error(err);
-        if (fitq_mtp && f.drafts <= 0) f.drafts = 4;
     }
     require(f.cold_store_path.empty() || !f.hot_map_path.empty(), "cold_store requires hot_map");
     require(!f.hot_slots || !f.hot_map_path.empty(), "hot_slots requires hot_map");
@@ -161,7 +160,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     require(!f.cold_reclaim_hot || !f.cold_store_path.empty(),"cold_reclaim_hot requires a persistent cold store");
     require(!f.cold_readers || !f.cold_store_path.empty(),"cold_readers requires a persistent cold store");
     require(!f.ggufs.empty() && (is_gguf || is_fitq || fitq_mtp || !f.mtp.empty() || !f.dflash.empty() || f.self_spec || f.drafts == 0), "manifest needs gguf and mtp or dflash lines");
-    if (f.self_spec && f.drafts == 0) f.drafts = 4;
+    if ((fitq_mtp || f.self_spec) && f.drafts <= 0) f.drafts = 4;
     if (!slots_given) { f.slots_auto = true; f.slots = kAutoStartSlots; }  // sized from the device at start-up
     f.chunk = prefill_chunk(options.tune.chunk, f.chunk);  // --prefill-chunk (16384) over the manifest, also when it has none
     if (!f.draft_vocab.empty()) setenv("TQFN_DRAFT_VOCAB", f.draft_vocab.c_str(), 1);

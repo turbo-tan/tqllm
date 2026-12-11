@@ -1362,8 +1362,6 @@ int main() {
         check(fitq_admission_error(a) != nullptr, "FITQ refuses multi-GPU");
         a = FitqAdmission{}; a.multi_slot = true;
         check(fitq_admission_error(a) != nullptr, "FITQ refuses multi-slot");
-        a = FitqAdmission{}; a.native_mtp = true;
-        check(fitq_admission_error(a) != nullptr, "FITQ refuses --mtp before PR 4");
         a = FitqAdmission{}; a.external_draft = true;
         check(fitq_admission_error(a) != nullptr, "FITQ refuses external drafters / --self-spec");
         a = FitqAdmission{}; a.unsupported_manifest = true;

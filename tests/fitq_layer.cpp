@@ -186,7 +186,10 @@ void check_routed_layer(Checkpoint & cp, Fixtures & fixtures, const std::vector<
     std::puts("FITQ layer 0: resident and host-slot decode bit-exact; staged prefill matches resident verify");
 }
 
-void check_fitq_mtp(const char * dir, const std::vector<float> & input) {
+} // namespace
+
+void check_fitq_mtp_layer(const char * dir) {
+    // Run in a fresh scope after check_fitq_layer releases its Checkpoint/Cache to avoid doubling peak VRAM.
     const auto vocab_path = std::filesystem::temp_directory_path() /
                             ("tqllm-fitq-draft-vocab-" + std::to_string(getpid()) + ".txt");
     struct Cleanup {
@@ -206,6 +209,8 @@ void check_fitq_mtp(const char * dir, const std::vector<float> & input) {
     check(cp.has_mtp, "FITQ load_folder_mtp did not expose MTP block");
     cp.preload_a8_gate_inputs();
     const int L = cp.config.layers, h = cp.config.hidden, hc = cp.config.hc;
+    std::vector<float> input(size_t(hc) * h);
+    for (size_t i = 0; i < input.size(); ++i) input[i] = float((int(i) * 43 % 193) - 96) / 128.f;
     const int V = cp.vocab_rows();
     check(V >= 64, "FITQ MTP test vocabulary too small");
     const std::vector<int> draft_ids{V - 1, 0, 17, 5, std::min(1024, V - 2), 3, std::min(40960, V - 3), 42, 9};
@@ -215,7 +220,6 @@ void check_fitq_mtp(const char * dir, const std::vector<float> & input) {
         for (int id : draft_ids) out << id << "\n";
     }
     setenv("TQFN_DRAFT_VOCAB", vocab_path.c_str(), 1);
-    check(int(input.size()) >= h * hc, "FITQ MTP test input too short");
     check(cp.a8_gate_input(L).meta && cp.a8_gate_input(L).cols == h,
           "MTP layer shared gate signs were not preloaded");
 
@@ -292,8 +296,6 @@ void check_fitq_mtp(const char * dir, const std::vector<float> & input) {
     require_relative(got_eh, ref_eh, 1e-5, "FITQ MTP split eh_proj", &eh_err);
     std::printf("FITQ MTP: preload, draft_head (device/into/many), park/unpark, split eh_proj (%.3g) passed\n", eh_err);
 }
-
-} // namespace
 
 void check_fitq_mtp_kernels() {
     for (int h_dim : {256, 259}) {
@@ -386,11 +388,4 @@ void check_fitq_layer(const char * dir) {
     check(cp.head_logits_device(x.p, 1) == logits, "FITQ head logits differ after park/unpark");
     std::printf("Checkpoint: 1/65-token packed projection bit-exact; real LM head %.3g max/peak (32 logits); park/unpark exact\n", error);
     check_routed_layer(cp, fixtures, input);
-}
-
-void check_fitq_mtp_layer(const char * dir) {
-    // Run in a fresh scope after check_fitq_layer releases its Checkpoint/Cache to avoid doubling peak VRAM.
-    std::vector<float> input(8192);
-    for (size_t i = 0; i < input.size(); ++i) input[i] = float((int(i) * 43 % 193) - 96) / 128.f;
-    check_fitq_mtp(dir, input);
 }
