@@ -212,9 +212,9 @@ void check_fitq_mtp(const char * dir, const std::vector<float> & input) {
     Checkpoint cp(3, argv, /*load_folder_mtp=*/true);
     cp.resident = true;
     check(cp.has_mtp, "FITQ load_folder_mtp did not expose MTP block");
-    cp.preload_a8_mats();
     cp.preload_a8_gate_inputs();
     const int L = cp.config.layers, h = cp.config.hidden, hc = cp.config.hc;
+    check(int(input.size()) >= h * hc, "FITQ MTP test input too short");
     check(cp.a8_gate_input(L).meta && cp.a8_gate_input(L).cols == h,
           "MTP layer shared gate signs were not preloaded");
 
@@ -386,5 +386,11 @@ void check_fitq_layer(const char * dir) {
     check(cp.head_logits_device(x.p, 1) == logits, "FITQ head logits differ after park/unpark");
     std::printf("Checkpoint: 1/65-token packed projection bit-exact; real LM head %.3g max/peak (32 logits); park/unpark exact\n", error);
     check_routed_layer(cp, fixtures, input);
+}
+
+void check_fitq_mtp_layer(const char * dir) {
+    // Run in a fresh scope after check_fitq_layer releases its Checkpoint/Cache to avoid doubling peak VRAM.
+    std::vector<float> input(8192);
+    for (size_t i = 0; i < input.size(); ++i) input[i] = float((int(i) * 43 % 193) - 96) / 128.f;
     check_fitq_mtp(dir, input);
 }

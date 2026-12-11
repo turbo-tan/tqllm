@@ -196,7 +196,7 @@ struct FnConfig {
     int loop_passes = 0;        // --loop-passes T: override loop pass count (0 = checkpoint/adapter default)
     float loop_cd_omega = -1.f; // --loop-cd-omega W: override LoopCD-Hidden weight (< 0 = adapter default)
     bool self_spec = false;     // --self-spec: 1-loop self-speculative decode verified at target T
-    bool native_mtp = false;    // --mtp: enable checkpoint's built-in MTP head (FITQ / HF folder)
+    bool native_mtp = false;    // --mtp: enable checkpoint's built-in MTP head (FITQ only)
     int think_start = -1, think_end = -1;  // <think> / </think> token IDs resolved from tokenizer
     bool unified_memory = false;  // the GPU shares system memory (GB10): set at load
     // --split experts: the link to the other rank (rank 0 serves, rank 1 computes its experts of rank 0's decode forwards)

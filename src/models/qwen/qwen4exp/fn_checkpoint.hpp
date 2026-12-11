@@ -1383,7 +1383,11 @@ public:
             uint32_t type = t.type;
             std::vector<char> sub;
             if (format->has_a8()) {
-                sub = format->slice_host_rows(raw.data, raw.size, uids.data(), uids.size());
+                try {
+                    sub = format->slice_host_rows(raw.data, raw.size, uids.data(), uids.size());
+                } catch (const std::exception & e) {
+                    throw std::runtime_error(std::string("draft vocabulary (--draft-vocab / TQFN_DRAFT_VOCAB): ") + e.what());
+                }
             } else {
                 const size_t row_bytes = raw.size / size_t(t.ne[1]);
                 sub.resize(ids->size() * row_bytes);

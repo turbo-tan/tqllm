@@ -67,7 +67,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     bool slots_given = false;
     if (is_fitq || is_gguf) {
         f.ggufs = is_fitq ? std::vector<std::string>{manifest} : tqllm::gguf_split_paths(manifest);
-        if (is_fitq) f.drafts = options.native_mtp ? 4 : 0;
+        if (is_fitq) f.drafts = 0;
         slots_given = true; f.slots_auto = true; f.slots = kAutoStartSlots;
     } else {
         std::ifstream in(manifest); require(bool(in), "cannot open Flash-Next manifest " + manifest);
@@ -196,7 +196,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     for (auto & a : f.arg_store) f.argv.push_back(a.data());
     f.fixtures = std::make_unique<Fixtures>();
     f.cp = std::make_unique<Checkpoint>(int(f.argv.size()), f.argv.data(), fitq_mtp); f.cp->resident = true; f.cp->reclaim_expert_pages=f.cold_reclaim_hot; f.cp->run = options;
-    if (fitq_mtp) require(f.cp->has_mtp, "FITQ --mtp: checkpoint has no MTP block");
+    if (fitq_mtp) require(f.cp->has_mtp, "FITQ --mtp: checkpoint has no MTP block; run without --mtp");
     if (!f.loop_adapter.empty()) {
         f.cp->loop_adapter = tqllm::flashnext::LoopAdapter::load(
             f.loop_adapter, f.cp->config.layers, f.cp->config.hidden, f.cp->config.hc,

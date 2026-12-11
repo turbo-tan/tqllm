@@ -849,6 +849,7 @@ void check_regressions() {
 #ifdef TQLLM_TEST_FITQ_LAYER
 void check_fitq_mtp_kernels();
 void check_fitq_layer(const char *);
+void check_fitq_mtp_layer(const char *);
 #endif
 
 int main(int argc, char ** argv) try {
@@ -869,6 +870,7 @@ int main(int argc, char ** argv) try {
         real_check(model, oracle);
 #ifdef TQLLM_TEST_FITQ_LAYER
         check_fitq_layer(model);
+        check_fitq_mtp_layer(model);
 #endif
     } else std::puts("FITQ_MODEL_DIR unset: real dense projections skipped");
     check_plain8_slice(128, 128, 128);
