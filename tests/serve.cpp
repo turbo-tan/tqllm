@@ -254,6 +254,10 @@ void test_jinja_reasoning_effort() {
         check(req_off.ok && seen == "off", "jinja: a request's own effort with thinking off still reaches the template: " + seen);
     }
     check(effort_kw(plain) == "low", "jinja: server chat_template_kwargs effort beats --reasoning-effort");
+    check(effort_kw(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"medium"})") == "low",
+          "jinja: a top-level request medium keeps the server chat_template_kwargs effort");
+    check(effort_kw(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"reasoning_effort":"medium"}})") == "low",
+          "jinja: a chat_template_kwargs medium keeps the server chat_template_kwargs effort");
     check(effort_kw(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"xhigh"})") == "xhigh",
           "jinja: request effort beats the server chat_template_kwargs");
 }
