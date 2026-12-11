@@ -570,7 +570,8 @@ void test_combine_norm_and_router() {
     }
 
     // Test fused qwen4_attn_prep + qwen4_attn_gate vs MLX reference & m=1 == m=9 parity
-    {
+    for (unsigned seed : {0u, 58u, 668u}) {
+        mx::random::seed(seed);
         const int m = 9, ah = 16, akvh = 4, ahd = 256, arot = 64, qdim = ah * 2 * ahd, kdim = akvh * ahd;
         auto bf = [](const mx::array& a) { return mx::astype(mx::astype(a, mx::bfloat16), mx::float32); };
         auto all = mx::random::normal({m, qdim + 2 * kdim}, mx::float32);
@@ -586,6 +587,12 @@ void test_combine_norm_and_router() {
         auto qr_ref = mx::transpose(mx::reshape(bf(mx::fast::rms_norm(mx::slice(qg, {0,0,0}, {m,ah,ahd}), qnw, 1e-6f)), {1, m, ah, ahd}), {0, 2, 1, 3});
         auto kr_ref = mx::transpose(mx::reshape(bf(mx::fast::rms_norm(mx::reshape(mx::slice(all, {0, qdim}, {m, qdim + kdim}), {1, m, akvh, ahd}), knw, 1e-6f)), {1, m, akvh, ahd}), {0, 2, 1, 3});
         qr_ref = bf(mx::transpose(mx::fast::rope(mx::transpose(qr_ref, {2,1,0,3}), arot, false, 10000000.0f, 1.0f, pos_arr), {2,1,0,3}));
+        // RMS reduction order can round a key differently before RoPE mixes the pair.
+        // Check both stages with identical inputs, including the cancellation case at seed 668.
+        auto zero = mx::zeros({m}, mx::int32);
+        auto k_norm = qwen4_attn_prep(all, qnw, knw, zero, true, ah, akvh, ahd, arot, 10000000.0f, 1e-6f)[1];
+        auto norm_ref = kr_ref;
+        kr_ref = mx::astype(k_norm, mx::float32);
         kr_ref = mx::astype(bf(mx::transpose(mx::fast::rope(mx::transpose(kr_ref, {2,1,0,3}), arot, false, 10000000.0f, 1.0f, pos_arr), {2,1,0,3})), mx::bfloat16);
         auto vr_ref = mx::astype(bf(mx::transpose(mx::reshape(mx::slice(all, {0, qdim + kdim}, {m, qdim + 2 * kdim}), {1, m, akvh, ahd}), {0, 2, 1, 3})), mx::bfloat16);
         auto eq = mx::max(mx::abs(mx::subtract(q_f, qr_ref)));
@@ -599,12 +606,24 @@ void test_combine_norm_and_router() {
         auto [q1, k1, v1] = qwen4_attn_prep(mx::slice(all, {0,0}, {1, qdim + 2 * kdim}), qnw, knw, mx::array(&off, {1}, mx::int32), false, ah, akvh, ahd, arot, 10000000.0f, 1e-6f);
         auto ep1 = mx::max(mx::abs(mx::subtract(q1, mx::slice(q_f, {0,0,0,0}, {1,ah,1,ahd}))));
         mx::eval({eq, ek, ev, eg, ep1});
-        // q is BF16: one step at |v| in [2, 4) is 0.0156, so count the difference in steps of the reference value
-        auto step = mx::power(mx::array(2.0f), mx::subtract(mx::floor(mx::log2(mx::maximum(mx::abs(mx::astype(qr_ref, mx::float32)), mx::array(1.0f)))), mx::array(7.0f)));
-        const float qsteps = mx::max(mx::divide(mx::abs(mx::subtract(mx::astype(q_f, mx::float32), mx::astype(qr_ref, mx::float32))), step)).item<float>();
-        std::fprintf(stderr, "ATTN_PREP_Q max diff %g = %.2f BF16 steps\n", eq.item<float>(), qsteps);
+        auto bf_steps = [](const mx::array& got, const mx::array& reference) {
+            auto ref = mx::astype(reference, mx::float32);
+            auto exp = mx::floor(mx::log2(mx::maximum(mx::abs(ref), mx::array(1.0f))));
+            auto step = mx::power(mx::array(2.0f), mx::subtract(exp, mx::array(7.0f)));
+            return mx::max(mx::divide(mx::abs(mx::subtract(mx::astype(got, mx::float32), ref)), step)).item<float>();
+        };
+        const float qsteps = bf_steps(q_f, qr_ref), ksteps = bf_steps(k_norm, norm_ref);
+        std::fprintf(stderr, "ATTN seed=%u Q=%g (%g steps) K rope=%g K norm=%g steps gate=%g\n",
+                     seed, eq.item<float>(), qsteps, ek.item<float>(), ksteps, eg.item<float>());
         check(qsteps <= 1.0f, "attn_prep_q");
+        check(ksteps <= 1.0f, "attn_prep_k_norm");
         check(ek.item<float>() < 1e-2f, "attn_prep_k");
+        for (int t = 0; t < m; ++t) {
+            auto single = t == 0 ? k1 : qwen4_attn_prep(mx::slice(all, {t, 0}, {t + 1, qdim + 2 * kdim}),
+                qnw, knw, mx::slice(pos_arr, {t}, {t + 1}), false, ah, akvh, ahd, arot, 10000000.0f, 1e-6f)[1];
+            check(mx::array_equal(single, mx::slice(k_f, {0, 0, t, 0}, {1, akvh, t + 1, ahd})).item<bool>(),
+                  "attn_prep_k_m1_m9_exact");
+        }
         check(ev.item<float>() == 0.0f, "attn_prep_v");
         check(eg.item<float>() < 2e-2f, "attn_gate");
         check(ep1.item<float>() == 0.0f, "attn_prep_m1_m9_exact");
