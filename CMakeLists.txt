@@ -33,7 +33,7 @@ include(GNUInstallDirs)
 include(CTest)
 # Source layout (AGENTS.md): one folder per component and per model architecture, host and device code together.
 # Includes name the file only; these folders are the search path.
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/spec ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/glm5next ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nemotron/nemotron_h ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer ${CMAKE_CURRENT_SOURCE_DIR}/src/vision ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/spec ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/glm5next ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nemotron/nemotron_h ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4 ${CMAKE_CURRENT_SOURCE_DIR}/src/vision ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 find_package(Threads REQUIRED)
 # CPU experts round every float operation once, in the order written: a GPU recomputes some experts' rows with the same
 # arithmetic (src/backends/vulkan/shaders/kq_rows.comp), so the result must not depend on the compiler fusing a multiply-add
@@ -408,7 +408,9 @@ if(TQLLM_CUDA)
     src/models/inkling2/loop/inkling2_model.cpp src/models/inkling2/loop/inkling2_kernels.cu src/models/inkling2/loop/inkling2_expert_dedup.cu
     src/models/inkling2/loop/inkling2_expert_rows.cu src/models/inkling2/loop/inkling2_grouped.cu
     src/models/inkling2/loop/inkling2_mtp.cu src/models/inkling2/loop/inkling2_dflash2.cu src/models/inkling2/loop/inkling2_engine.cpp
-    src/models/inkling2/loop/inkling2_gguf.cpp src/spec/head_sampler.cu)
+    src/models/inkling2/loop/inkling2_gguf.cpp src/spec/head_sampler.cu
+    src/models/gemma/gemma4/gemma4_arch.cpp src/models/gemma/gemma4/gemma4_layout.cpp
+    src/models/gemma/gemma4/gemma4_engine.cpp src/models/gemma/gemma4/gemma4_kernels.cu)
   # GLM-5.3-Flash (src/models/glm/glm5next): Model dispatch opens it by its GGUF arch, so the engine is in the library; it reads
   # weights through MappedGguf, which moves here from the per-tool source lists (tqserve, tqfn-stage).
   target_sources(tqllm PRIVATE src/core/common_kernels.cu src/experts/moe_common.cu src/core/gguf_mapped.cpp)
@@ -567,6 +569,10 @@ if(TQLLM_CUDA)
   target_include_directories(glm-pack-experts PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(glm-pack-experts PRIVATE tqllm CUDA::cudart)
   if(BUILD_TESTING)
+  add_executable(test-gemma4-kernels tests/gemma4_kernels.cu src/models/gemma/gemma4/gemma4_kernels.cu)
+  target_include_directories(test-gemma4-kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4)
+  target_link_libraries(test-gemma4-kernels PRIVATE CUDA::cudart)
+  add_test(NAME gemma4-kernels COMMAND test-gemma4-kernels)
   add_executable(test-minimax tests/minimax.cu src/models/minimax/m3/minimax.cu src/core/common_kernels.cu src/experts/moe_common.cu)
   target_include_directories(test-minimax PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3)
   target_link_libraries(test-minimax PRIVATE CUDA::cudart)

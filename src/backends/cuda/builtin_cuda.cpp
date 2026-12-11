@@ -7,6 +7,7 @@
 #include "../../core/tp_comm.hpp"
 #include "../../core/split_bounds.hpp"
 #include "cuda_engines.hpp"
+#include "gemma4_engine.hpp"
 #include "hf_folder.hpp"
 #include "fitq_file.hpp"
 #include "device_caps.hpp"
@@ -169,6 +170,13 @@ void register_builtin_engines() {
                          return make_nemotron_h_engine(m, t, c, slots, o);
                      },
                      false});
+    register_engine({"gemma4", [](const std::filesystem::path & p) {
+                         return p.extension() == ".gguf" && is_gemma4_gguf(p.string());
+                     },
+                     [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions & o) {
+                         return make_gemma4_engine(m, t, c, slots, o);
+                     },
+                     true});
     register_engine({"qwen3-gguf", [](const std::filesystem::path& p) {
                          return p.extension() == ".gguf" && gguf_architecture(p.string()) == "qwen3";
                      }, [](const std::string& m, const std::string& t, uint32_t c, int slots, const EngineOptions& o) {
