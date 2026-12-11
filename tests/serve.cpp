@@ -221,6 +221,17 @@ void test_jinja_reasoning_effort() {
           "jinja: chat_template_kwargs effort overrides the server default");
     check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"high"})", "medium") == "xhigh",
           "jinja: high maps to xhigh for the template");
+    // a request's "medium" is the default level and is left to the template's default: Qwen4's template accepts only
+    // xhigh / high / low / off and raised "Unexpected reasoning effort medium" when tqChat sent it in chat_template_kwargs
+    // (the kwargs were copied to the template as they came, so the skip below never applied to them)
+    check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"medium"})", "xhigh") == "<unset>",
+          "jinja: a top-level request medium does not reach the template");
+    check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"enable_thinking":true,"reasoning_effort":"medium"}})",
+                     "xhigh") == "<unset>",
+          "jinja: a chat_template_kwargs medium does not reach the template");
+    check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"enable_thinking":true,"reasoning_effort":"max"}})",
+                     "medium") == "xhigh",
+          "jinja: a chat_template_kwargs max maps to xhigh for the template");
     // server --chat-template-kwargs '{"reasoning_effort":...}' still beats --reasoning-effort, and the request beats both
     const tqllm::Json server_kw = tqllm::parse_json(R"({"reasoning_effort":"low"})");
     auto effort_kw = [&](const std::string & body) {
@@ -243,6 +254,10 @@ void test_jinja_reasoning_effort() {
         check(req_off.ok && seen == "off", "jinja: a request's own effort with thinking off still reaches the template: " + seen);
     }
     check(effort_kw(plain) == "low", "jinja: server chat_template_kwargs effort beats --reasoning-effort");
+    check(effort_kw(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"medium"})") == "low",
+          "jinja: a top-level request medium keeps the server chat_template_kwargs effort");
+    check(effort_kw(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"reasoning_effort":"medium"}})") == "low",
+          "jinja: a chat_template_kwargs medium keeps the server chat_template_kwargs effort");
     check(effort_kw(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"xhigh"})") == "xhigh",
           "jinja: request effort beats the server chat_template_kwargs");
 }

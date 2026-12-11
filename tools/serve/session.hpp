@@ -533,6 +533,15 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     ev.str = effort;
                     put("reasoning_effort", ev);
                 }
+                // the request's chat_template_kwargs were copied above as they came, so its "medium" is still there: drop
+                // it too, or Qwen4's template raises "Unexpected reasoning effort medium" (tqChat sends the level there)
+                if (effort_named && effort == "medium") {
+                    kw.obj.erase(std::remove_if(kw.obj.begin(), kw.obj.end(), [](const auto & p) { return p.first == "reasoning_effort"; }),
+                                 kw.obj.end());
+                    // only the request's medium is dropped: the operator's --chat-template-kwargs effort stays the default
+                    if (default_kwargs && default_kwargs->kind == tqllm::Json::Object)
+                        if (const auto * d = default_kwargs->get("reasoning_effort")) put("reasoning_effort", *d);
+                }
                 tqllm::Json th;
                 th.kind = tqllm::Json::Bool;
                 th.num = req.thinking ? 1 : 0;
