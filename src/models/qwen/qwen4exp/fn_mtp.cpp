@@ -171,7 +171,7 @@ int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * 
         if (!g.d_norm) g.d_norm = std::make_unique<Device<float>>(size_t(width));
         if (!g.d_out) g.d_out = std::make_unique<Device<float>>(size_t(h));
         if (!g.d_head_in) g.d_head_in = std::make_unique<Device<__half>>(size_t(h));
-        if (cp.draft_vocab()) (void) cp.draft_vocab_device();
+        if (cp.draft_vocab()) { (void) cp.draft_head_resident(); (void) cp.draft_vocab_device(); }
         else (void) cp.head_resident();
         if (!g.d_logits || g.d_logits->count < size_t(cp.draft_head_rows())) g.d_logits = std::make_unique<Device<float>>(size_t(cp.draft_head_rows()));
         if (!g.d_pack) g.d_pack = std::make_unique<Device<uint32_t>>(2 + tqllm_cuda::kFnSoftmaxPeakScratch);
@@ -626,6 +626,7 @@ bool DecodeModel::mtp_draft_chain_graph(int d1, int steps, std::vector<int> & ou
             return false;
         }
         g.chain_execs.emplace(key, exec);
+        full_graphs.state_sig = graph_state_sig();
         launch_and_unpack(exec);
         return true;
     } catch (const std::exception & e) {

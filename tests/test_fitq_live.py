@@ -170,7 +170,11 @@ def run(server, model, log, *, graphs, long_prompt=False, arena_mb=None, mtp=Fal
         if arena_mb is not None:
             assert "not kept: buffers outside the arena" in trace, trace
         else:
-            assert "(kept," in trace, trace
+            assert re.search(r"captured static full-step graph [^\n]*\(kept,", trace), trace
+            if mtp:
+                assert re.search(r"captured MTP step graph [^\n]*\(kept,", trace), trace
+                if repeat_hello:
+                    assert len(re.findall(r"captured MTP step graph [^\n]*bucket=1024 [^\n]*\(kept, total 1\)", trace)) == 1, trace
     return text, long_answer, full_banks, turn2
 
 
@@ -188,7 +192,7 @@ def main():
             if sys.argv[2:] == ["--mtp"]:
                 plain = run(sys.argv[1], model, tmp / "server-plain.log", graphs=True, long_prompt=True)
                 mtp = run(sys.argv[1], model, tmp / "server-mtp.log", graphs=True, long_prompt=True, mtp=True, repeat_hello=True)
-                mtp_eager = run(sys.argv[1], model, tmp / "server-mtp-eager.log", graphs=False, mtp=True)
+                mtp_eager = run(sys.argv[1], model, tmp / "server-mtp-eager.log", graphs=False, mtp=True, prompt_cache=True)
                 assert plain[:2] == mtp[:2], f"FITQ --mtp greedy text differs from plain: plain={plain[:2]!r} mtp={mtp[:2]!r}"
                 assert mtp_eager[0] == plain[0], f"FITQ --mtp eager differs from plain: {mtp_eager[0]!r} vs {plain[0]!r}"
                 vocab = os.environ.get("FITQ_DRAFT_VOCAB")
@@ -196,11 +200,17 @@ def main():
                     vocab_file = tmp / "draft_vocab_16k.txt"
                     vocab_file.write_text("llama-mtp-vocab-v1 248320 16384\n" + "\n".join(str(i) for i in range(16384)) + "\n")
                     vocab = str(vocab_file)
+                mtp_cli_dv = run(sys.argv[1], model, tmp / "server-mtp-cli-dv.log", graphs=True, mtp=True,
+                                 draft_vocab=vocab, prompt_cache=True)
+                assert mtp_cli_dv[0] == plain[0], f"FITQ --mtp --draft-vocab differs from plain: {mtp_cli_dv[0]!r} vs {plain[0]!r}"
+                assert mtp_cli_dv[3] == mtp_eager[3], (
+                    f"FITQ --mtp prompt-cache turn 2 differs from eager: {mtp_cli_dv[3]!r} vs {mtp_eager[3]!r}"
+                )
                 wrapped = tmp / "fitq_mtp.tqfn"
-                wrapped.write_text(f"gguf={model}\ndraft_vocab={vocab}\n")
+                wrapped.write_text(f"gguf={Path(model).resolve()}\ndraft_vocab={Path(vocab).resolve()}\n")
                 mtp_dv = run(sys.argv[1], wrapped, tmp / "server-mtp-dv.log", graphs=True, mtp=True)
-                assert mtp_dv[0] == plain[0], f"FITQ --mtp + draft_vocab differs from plain: {mtp_dv[0]!r} vs {plain[0]!r}"
-                print(f"FITQ --mtp (graphed, eager, .tqfn + draft_vocab) matches plain byte-for-byte: {mtp[0]!r}")
+                assert mtp_dv[0] == plain[0], f"FITQ --mtp + .tqfn draft_vocab differs from plain: {mtp_dv[0]!r} vs {plain[0]!r}"
+                print(f"FITQ --mtp (graphed, eager, CLI --draft-vocab + prompt-cache ON, .tqfn) matches plain byte-for-byte: {mtp[0]!r}")
             else:
                 file, = Path(model).glob("*.fitq")
                 sources = ((model, True, None), (model, False, None), (file, True, None))

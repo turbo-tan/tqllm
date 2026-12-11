@@ -199,14 +199,6 @@ void check_fitq_mtp(const char * dir, const std::vector<float> & input) {
     } cleanup{vocab_path};
 
     // Exercise load_folder_mtp, MTP A8 gate-input preload, split eh_proj, sliced FITQ draft_head, and park/unpark.
-    const std::vector<int> draft_ids{248319, 0, 17, 5, 1024, 3, 40960, 42, 9};
-    {
-        std::ofstream out(vocab_path);
-        out << "llama-mtp-vocab-v1 248320 " << draft_ids.size() << "\n";
-        for (int id : draft_ids) out << id << "\n";
-    }
-    setenv("TQFN_DRAFT_VOCAB", vocab_path.c_str(), 1);
-
     std::string source(dir);
     char * argv[] = {nullptr, nullptr, source.data()};
     Checkpoint cp(3, argv, /*load_folder_mtp=*/true);
@@ -214,6 +206,15 @@ void check_fitq_mtp(const char * dir, const std::vector<float> & input) {
     check(cp.has_mtp, "FITQ load_folder_mtp did not expose MTP block");
     cp.preload_a8_gate_inputs();
     const int L = cp.config.layers, h = cp.config.hidden, hc = cp.config.hc;
+    const int V = cp.vocab_rows();
+    check(V >= 64, "FITQ MTP test vocabulary too small");
+    const std::vector<int> draft_ids{V - 1, 0, 17, 5, std::min(1024, V - 2), 3, std::min(40960, V - 3), 42, 9};
+    {
+        std::ofstream out(vocab_path);
+        out << "llama-mtp-vocab-v1 " << V << " " << draft_ids.size() << "\n";
+        for (int id : draft_ids) out << id << "\n";
+    }
+    setenv("TQFN_DRAFT_VOCAB", vocab_path.c_str(), 1);
     check(int(input.size()) >= h * hc, "FITQ MTP test input too short");
     check(cp.a8_gate_input(L).meta && cp.a8_gate_input(L).cols == h,
           "MTP layer shared gate signs were not preloaded");
@@ -227,7 +228,6 @@ void check_fitq_mtp(const char * dir, const std::vector<float> & input) {
     ::Device<float> d_in(h_rows.size());
     d_in.put(h_rows);
     const auto full_logits = cp.head_logits_device(d_in.p, many);
-    const int V = cp.vocab_rows();
     std::vector<int> expected_many(many);
     for (int t = 0; t < many; ++t) {
         int best_id = draft_ids[0];

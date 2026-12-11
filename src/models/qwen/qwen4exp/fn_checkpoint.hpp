@@ -1354,13 +1354,14 @@ public:
     // argmax reads K rows instead of the full vocabulary. Verification keeps the full head, so output is unchanged.
     const std::vector<int> * draft_vocab() const {
         if (!draft_vocab_tried_) {
-            draft_vocab_tried_ = true;
             if (const char * path = std::getenv("TQFN_DRAFT_VOCAB"); path && *path) {
                 std::ifstream in(path); std::string magic; size_t V = 0, K = 0; in >> magic >> V >> K;
                 require(magic == "llama-mtp-vocab-v1" && K > 0, std::string("bad draft vocabulary file ") + path);
-                draft_vocab_ids_.resize(K); for (auto & v : draft_vocab_ids_) in >> v;
+                std::vector<int> ids(K); for (auto & v : ids) in >> v;
                 require(bool(in), "draft vocabulary file truncated");
+                draft_vocab_ids_ = std::move(ids);
             }
+            draft_vocab_tried_ = true;
         }
         return draft_vocab_ids_.empty() ? nullptr : &draft_vocab_ids_;
     }

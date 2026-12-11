@@ -82,11 +82,10 @@ void FlashNextEngine::refill_borrowed(bool before_catchup) {
         const size_t need = (mc->bank_ready(L) && mc->slots() >= mc->experts()) ? (size_t(256) << 20) : (f_.mtp_bank_bytes + (size_t(256) << 20));
         if (tqllm::flashnext::rebuild_mtp_bank(mc->bank_ready(L), mc->full_bank(L, slot_of), mc->slots(), mc->experts(),
                                                tqllm::device_free_bytes(), need)) {
-            mc->clear();
+            mc->clear(); ++f_.cp->rt.bank_epoch;  // graphs holding the old bank's pointers are re-captured
             std::vector<int> ids(size_t(mc->experts()));
             for (size_t e = 0; e < ids.size(); ++e) ids[e] = int(e);
             (void) mc->prepare(L, ids); mc->wait_misses(); ck(cudaDeviceSynchronize());
-            ++f_.cp->rt.bank_epoch;  // graphs holding the old bank's pointers are re-captured
             std::fprintf(stderr, "tqllm: MTP bank rebuilt with all %d experts after the prompt\n", mc->experts());
         }
     }
@@ -450,6 +449,7 @@ bool FlashNextEngine::abort_prefill(tqllm::TpComm * agreed_split) {
                 std::vector<int> ids(size_t(std::min(mc->plan_slots(L), mc->experts())));
                 for (size_t e = 0; e < ids.size(); ++e) ids[e] = int(e);
                 (void) mc->prepare(L, ids); mc->wait_misses(); ck(cudaDeviceSynchronize());
+                ++f_.cp->rt.bank_epoch;
             }
         }
         refill_borrowed();
