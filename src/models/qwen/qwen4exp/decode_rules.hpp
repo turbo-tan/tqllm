@@ -1859,6 +1859,15 @@ inline bool should_load_dflash(int nslots, bool dflash_available, bool mtp_avail
 inline bool split_blocks_mtp_graph(bool split, bool head_only, bool last_rank) {
     return split && !(head_only && last_rank);
 }
+// Shared eligibility for 2-GPU --split layer --np 1 static per-rank full-step CUDA graphs and the matching eager
+// trunk_layers() fast path (which skips split_check so graph-hit and eager-fallback ranks stay in exact NCCL lockstep).
+inline bool split_full_step_graph_ok(bool spec, bool split, bool head_only, int world,
+                                     bool rows_to_all, bool looped, bool has_cap) {
+    return spec && split && head_only && world == 2 && !rows_to_all && !looped && !has_cap;
+}
+inline bool split_greedy_head_ok(bool split, bool head_only, int world) {
+    return !split || (head_only && world == 2);
+}
 // Parse trunk layer index L from "blk.<L>..." for 0 <= L < layers, or -1 for non-trunk tensors (MTP, output.weight, etc.).
 inline int trunk_layer_of(const std::string & name, int layers) {
     if (name.rfind("blk.", 0) != 0) return -1;

@@ -284,6 +284,33 @@ void check_bank() {
             check_cuda(cudaGraphExecDestroy(fexec));
             check_cuda(cudaGraphDestroy(fgraph));
         }
+        // Verify gridDim.y > 65535 chunking (y0 offset) on both dot_dedup and fused down kernels.
+        {
+            const int big_groups = 65537;
+            std::vector<int> big_dedup(size_t(big_groups) * DS, -1);
+            big_dedup[0] = slots[0];
+            big_dedup[1] = 1;
+            big_dedup[2] = 0;
+            big_dedup[2 + DC] = 0;
+            int * tail = big_dedup.data() + size_t(big_groups - 1) * DS;
+            tail[0] = slots[1];
+            tail[1] = 1;
+            tail[2] = 0;
+            tail[2 + DC] = 1;
+            Device<int> dev_big_dedup(big_dedup.size());
+            dev_big_dedup.put(big_dedup);
+            const std::vector<int> two_slots{slots[0], slots[1]};
+            Device<int> dev_two_slots(two_slots.size());
+            dev_two_slots.put(two_slots);
+            const A8ExpertRoutes big_r{dev_two_slots.p, nullptr, nullptr, 1, 2, 0, 0, dev_big_dedup.p, big_groups};
+            Device<__nv_bfloat16> big_ed(size_t(2) * hidden);
+            check_cuda(cudaMemset(big_ed.p, 0xff, size_t(2) * hidden * sizeof(__nv_bfloat16)));
+            wf->expert_moe_a8_fused(cache.gate(), cache.up(), cache.down(), ff, hidden, dx.p, big_r, big_ed.p,
+                                    nullptr, nullptr, nullptr, {}, nullptr);
+            const auto got_big = big_ed.get(size_t(2) * hidden);
+            check(std::memcmp(got_big.data(), expected_bf16.data(), size_t(2) * hidden * sizeof(__nv_bfloat16)) == 0,
+                  "FITQ fused MoE gridDim.y > 65535 chunking differs from reference");
+        }
     }
     {
         Device<char> scratch(wf->expert_a8_act_bytes(hidden, A, true));

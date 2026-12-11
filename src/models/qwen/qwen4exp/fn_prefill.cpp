@@ -246,7 +246,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         auto ds4_id = [](int fmt) { return fmt == 1 || fmt == 6 || fmt == 11; };
         const bool all_a8 = a8_experts && bm0.fmt && bm1.fmt && bm2.fmt &&
             bm0.fmt->has_expert_a8() && bm1.fmt->has_expert_a8() && bm2.fmt->has_expert_a8();
-        const bool all_mmq = bm0.fmt && bm1.fmt && bm2.fmt &&
+        const bool all_mmq = !all_a8 && bm0.fmt && bm1.fmt && bm2.fmt &&
             bm0.fmt->u4h_id() != 16 && bm1.fmt->u4h_id() != 16 && bm2.fmt->u4h_id() != 16 &&
             tqllm_cuda::mmq_supports(bm0.fmt->u4h_id(), bm0.cols) &&
             tqllm_cuda::mmq_supports(bm1.fmt->u4h_id(), bm1.cols) &&

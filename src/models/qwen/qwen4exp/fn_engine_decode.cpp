@@ -164,13 +164,8 @@ void from_head(FnConfig & run, std::vector<int> & v) {
     buf[0] = int(v.size());
     require(v.size() < 64, "--split layer: a block of more than 63 tokens");
     std::copy(v.begin(), v.end(), buf + 1);
-    if (run.split->world() == 2) {
-        if (run.last_rank) run.split->ctl_send(buf, sizeof(buf));
-        else run.split->ctl_recv(buf, sizeof(buf));
-        DecodeModel::check_split_readback(*run.split);
-    } else {
-        DecodeModel::split_from_last(*run.split, buf, 64);
-    }
+    DecodeModel::split_from_last(*run.split, buf, 64);
+    require(buf[0] >= 0 && buf[0] < 64, "--split layer: invalid token count from head rank");
     v.assign(buf + 1, buf + 1 + buf[0]);
 }
 }  // namespace
@@ -394,7 +389,8 @@ bool FlashNextEngine::spec_advance() try {
         ph.mark("blocked");
         const auto tv0 = std::chrono::steady_clock::now();
         std::vector<int> block{y}; block.insert(block.end(), dr.begin(), dr.end());
-        const bool greedy_head = head && S().temp_ <= 0.f && (!run.split || (run.head_only && run.split->world() == 2));
+        const bool greedy_head = head && S().temp_ <= 0.f &&
+            tqllm::flashnext::split_greedy_head_ok(bool(run.split), run.head_only, run.split ? run.split->world() : 1);
         auto rows = S().model_->step(block, nullptr, nullptr, greedy_head);
         ph.mark("trunk");
         std::vector<int> v;
@@ -469,7 +465,7 @@ bool FlashNextEngine::spec_advance() try {
     if (f_.cache) S().live_drafts_.observe(f_.cache->stats().misses - step_misses0);
     return !S().done_;
 } catch (...) {
-    if (f_.cp->run.split && S().model_ && S().model_->rope_mm) f_.cp->run.split->shutdown();
+    if (f_.cp->run.split) f_.cp->run.split->shutdown();
     throw;
 }
 

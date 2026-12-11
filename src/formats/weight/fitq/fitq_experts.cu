@@ -51,12 +51,22 @@ __device__ __forceinline__ BankRef pick_bank(const Mat & gate, const Mat & up, i
                 : BankRef{static_cast<const char *>(gate.p), gate.layout, gate.cols};
 }
 
-__device__ __forceinline__ const FitqSlot & slot_header(const Mat & bank, int slot) {
-    return *reinterpret_cast<const FitqSlot *>(static_cast<const char *>(bank.p) + size_t(slot) * bank.layout);
-}
-
 __device__ __forceinline__ const FitqSlot & slot_header(BankRef bank, int slot) {
     return *reinterpret_cast<const FitqSlot *>(bank.p + size_t(slot) * bank.layout);
+}
+
+__device__ __forceinline__ const FitqSlot & slot_header(const Mat & bank, int slot) {
+    return slot_header(BankRef{static_cast<const char *>(bank.p), bank.layout, bank.cols}, slot);
+}
+
+__device__ __forceinline__ int warp_act_sum(const int * sum_base, int x_idx, int cols, uint32_t lane) {
+    int total = 0;
+    const int ns = sum_stride(cols);
+    const int * sptr = sum_base + size_t(x_idx) * ns;
+    for (int i = int(lane); i < ns; i += 32) total += __ldg(sptr + i);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) total += __shfl_xor_sync(0xffffffffu, total, off);
+    return total;
 }
 
 __device__ __forceinline__ void check_slot(const FitqSlot & h, int rows, int cols, uint32_t slot_bytes) {
@@ -189,7 +199,7 @@ struct KTileLoader {
     }
 };
 
-// ---- Flat decode path (routes.counts == nullptr, 1 assignment per x-block) ----
+// ---- Flat decode path (routes.counts == nullptr, 1 assignment per y-block) ----
 // 256 threads = 2 row-tiles (32 rows) x 4 K-warps; grid splits K when SM occupancy needs it.
 // Uses KTileLoader<Code> + __dp4a (2 int accumulators per lane, 0 spills, 100% coalesced).
 template<int Code>
@@ -214,8 +224,8 @@ __device__ __forceinline__ void decode_dot_warp(const Mat & m, const uint32_t * 
 
 __global__ void __launch_bounds__(256) fitq_expert_dot_decode_k(
     Mat gate, Mat up, int rows, A8ExpertRoutes routes, A8Act gate_act, A8Act up_act,
-    int * __restrict__ dots_buf, int splits, bool shared) {
-    const int assign = int(blockIdx.y);
+    int * __restrict__ dots_buf, int splits, bool shared, int y0) {
+    const int assign = y0 + int(blockIdx.y);
     const int slot = routes.slots[assign];
     if (slot < 0) return;
 
@@ -300,10 +310,28 @@ __device__ __forceinline__ void dedup_mma_warp(
     }
 }
 
+template<int KStep>
+__device__ __forceinline__ bool dispatch_dedup_mma(
+    uint32_t code, const Mat & m, const uint32_t * __restrict__ x_base, int words,
+    const int * __restrict__ e, int cols, bool shared,
+    int row0, int k0, int k1, uint32_t kp, uint32_t lane, int (&sums)[4]) {
+    switch (code) {
+        case 0: dedup_mma_warp<0, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 1: dedup_mma_warp<1, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 2: dedup_mma_warp<2, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 3: dedup_mma_warp<3, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 4: dedup_mma_warp<4, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 5: dedup_mma_warp<5, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 6: dedup_mma_warp<6, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 7: dedup_mma_warp<7, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        default: asm("trap;"); return false;
+    }
+}
+
 __global__ void __launch_bounds__(256) fitq_expert_dot_dedup_k(
     Mat gate, Mat up, int rows, A8ExpertRoutes routes, A8Act gate_act, A8Act up_act,
-    int * __restrict__ dots_buf, int splits, bool shared) {
-    const int * e = routes.dedup + size_t(blockIdx.y) * kDedupStride;
+    int * __restrict__ dots_buf, int splits, bool shared, int y0) {
+    const int * e = routes.dedup + size_t(y0 + int(blockIdx.y)) * kDedupStride;
     const int slot = e[0];
     if (slot < 0) return;
     const int cols = e[1];
@@ -330,17 +358,7 @@ __global__ void __launch_bounds__(256) fitq_expert_dot_dedup_k(
     const auto * x_base = reinterpret_cast<const uint32_t *>(act_q);
 
     int sums[4] = {};
-    switch (h.code) {
-        case 0: dedup_mma_warp<0, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        case 1: dedup_mma_warp<1, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        case 2: dedup_mma_warp<2, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        case 3: dedup_mma_warp<3, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        case 4: dedup_mma_warp<4, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        case 5: dedup_mma_warp<5, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        case 6: dedup_mma_warp<6, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        case 7: dedup_mma_warp<7, 4>(m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums); break;
-        default: asm("trap;"); return;
-    }
+    if (!dispatch_dedup_mma<4>(h.code, m, x_base, words, e, cols, shared, safe_row0, k0, k1, kp, lane, sums)) return;
 
     __shared__ int red[2][4][32][4];
     #pragma unroll
@@ -376,8 +394,8 @@ __global__ void __launch_bounds__(256) fitq_expert_dot_dedup_k(
 // 8 warps x 16 rows cover all 128 rows without K-splitting, transpose through 4 KB smem, and write BF16 directly
 // to ed without intermediate dots_buf VRAM traffic or a separate epilogue launch.
 __global__ void __launch_bounds__(256) fitq_expert_down_dedup_fused_k(
-    Mat down, int rows, A8ExpertRoutes routes, A8Act down_act, __nv_bfloat16 * __restrict__ ed) {
-    const int * e = routes.dedup + size_t(blockIdx.y) * kDedupStride;
+    Mat down, int rows, A8ExpertRoutes routes, A8Act down_act, __nv_bfloat16 * __restrict__ ed, int y0) {
+    const int * e = routes.dedup + size_t(y0 + int(blockIdx.y)) * kDedupStride;
     const int slot = e[0];
     if (slot < 0) return;
     const int cols = e[1];
@@ -396,17 +414,7 @@ __global__ void __launch_bounds__(256) fitq_expert_down_dedup_fused_k(
     const auto * x_base = reinterpret_cast<const uint32_t *>(down_act.q);
 
     int sums[4] = {};
-    switch (h.code) {
-        case 0: dedup_mma_warp<0, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
-        case 1: dedup_mma_warp<1, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
-        case 2: dedup_mma_warp<2, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
-        case 3: dedup_mma_warp<3, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
-        case 4: dedup_mma_warp<4, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
-        case 5: dedup_mma_warp<5, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
-        case 6: dedup_mma_warp<6, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
-        case 7: dedup_mma_warp<7, 1>(m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums); break;
-        default: asm("trap;"); return;
-    }
+    if (!dispatch_dedup_mma<1>(h.code, m, x_base, words, e, cols, false, row0, 0, steps, 0u, lane, sums)) return;
 
     __shared__ __align__(16) int smem[kDedupCols][row_tile];
     const int col = int(2u * t);
@@ -423,14 +431,7 @@ __global__ void __launch_bounds__(256) fitq_expert_down_dedup_fused_k(
 
     if (int(warp) >= cols) return;
     const int out_a = e[2 + kDedupCols + int(warp)];
-    int total = 0;
-    if (h.code != 7) {
-        const int ns = sum_stride(m.cols);
-        const int * sptr = down_act.sum + size_t(out_a) * ns;
-        for (int i = int(lane); i < ns; i += 32) total += __ldg(sptr + i);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) total += __shfl_xor_sync(0xffffffffu, total, off);
-    }
+    const int total = h.code != 7 ? warp_act_sum(down_act.sum, out_a, m.cols, lane) : 0;
     const float step = __fdiv_rn(__ldg(down_act.amax + out_a), 127.f);
     const int block = 1 << h.rot_out_log2;
     const float gain = rotation_gain(h.rot_out_log2);
@@ -443,8 +444,8 @@ __global__ void __launch_bounds__(256) fitq_expert_down_dedup_fused_k(
     v[1] = __fmul_rn(scaled_dot(h, a4.y, total, step, sc[1]), gain);
     v[2] = __fmul_rn(scaled_dot(h, a4.z, total, step, sc[2]), gain);
     v[3] = __fmul_rn(scaled_dot(h, a4.w, total, step, sc[3]), gain);
-    if (block > 1) fwht_warp_le128(v[0], v[1], v[2], v[3], int(lane), block);
     if (block > 1) {
+        fwht_warp_le128(v[0], v[1], v[2], v[3], int(lane), block);
         const uint8_t * signs = out_signs(h);
         #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = signed_value(v[i], signs, r0 + i);
@@ -477,24 +478,8 @@ __global__ void __launch_bounds__(1024) fitq_expert_epilogue_swiglu_act_k(
     const int num_warps = int(blockDim.x) >> 5;
     const int x_idx = shared ? (assign / routes.topk) : assign;
 
-    int total_g = 0, total_u = 0;
-    const int ns = sum_stride(mg.cols);
-    if (hg.code != 7) {
-        const int * sptr = gate_act.sum + size_t(x_idx) * ns;
-        for (int i = lane; i < ns; i += 32) total_g += __ldg(sptr + i);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) total_g += __shfl_xor_sync(0xffffffffu, total_g, off);
-    }
-    if (hu.code != 7) {
-        if (shared && hg.code != 7) {
-            total_u = total_g;
-        } else {
-            const int * sptr = up_act.sum + size_t(x_idx) * ns;
-            for (int i = lane; i < ns; i += 32) total_u += __ldg(sptr + i);
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) total_u += __shfl_xor_sync(0xffffffffu, total_u, off);
-        }
-    }
+    const int total_g = hg.code != 7 ? warp_act_sum(gate_act.sum, x_idx, mg.cols, uint32_t(lane)) : 0;
+    const int total_u = hu.code != 7 ? ((shared && hg.code != 7) ? total_g : warp_act_sum(up_act.sum, x_idx, mg.cols, uint32_t(lane))) : 0;
 
     const float step_g = __fdiv_rn(__ldg(gate_act.amax + x_idx), 127.f);
     const float step_u = shared ? step_g : __fdiv_rn(__ldg(up_act.amax + x_idx), 127.f);
@@ -622,14 +607,7 @@ __global__ void __launch_bounds__(32) fitq_expert_epilogue_decode_k(
 
     const int lane = threadIdx.x & 31;
     const int x_idx = shared ? (assign / routes.topk) : assign;
-    int total = 0;
-    if (h.code != 7) {
-        const int ns = sum_stride(m.cols);
-        const int * sptr = act_sum + size_t(x_idx) * ns;
-        for (int i = lane; i < ns; i += 32) total += __ldg(sptr + i);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) total += __shfl_xor_sync(0xffffffffu, total, off);
-    }
+    const int total = h.code != 7 ? warp_act_sum(act_sum, x_idx, m.cols, uint32_t(lane)) : 0;
 
     const float step = __fdiv_rn(__ldg(act_amax + x_idx), 127.f);
     const int block = 1 << h.rot_out_log2;
@@ -844,12 +822,20 @@ constexpr size_t grouped_assign_offset(int mt) { return 16u + size_t(mt) * sizeo
 
 void launch_decode_dots(const Mat & g, const Mat & u, int rows, const A8ExpertRoutes & routes,
                         A8Act ga, A8Act ua, int * dots_buf, int projections, int splits, bool shared, cudaStream_t s) {
+    const int row_blocks = (rows + 31) / 32;
     if (routes.dedup && routes.dedup_groups > 0) {
-        const dim3 grid((rows + 31) / 32, routes.dedup_groups, projections * splits);
-        fitq_expert_dot_dedup_k<<<grid, 256, 0, s>>>(g, u, rows, routes, ga, ua, dots_buf, splits, shared);
+        for (int y0 = 0; y0 < routes.dedup_groups; y0 += kMaxGridY) {
+            const int ny = std::min(kMaxGridY, routes.dedup_groups - y0);
+            const dim3 grid(row_blocks, ny, projections * splits);
+            fitq_expert_dot_dedup_k<<<grid, 256, 0, s>>>(g, u, rows, routes, ga, ua, dots_buf, splits, shared, y0);
+        }
     } else {
-        const dim3 grid((rows + 31) / 32, routes.size(), projections * splits);
-        fitq_expert_dot_decode_k<<<grid, 256, 0, s>>>(g, u, rows, routes, ga, ua, dots_buf, splits, shared);
+        const int total_a = routes.size();
+        for (int y0 = 0; y0 < total_a; y0 += kMaxGridY) {
+            const int ny = std::min(kMaxGridY, total_a - y0);
+            const dim3 grid(row_blocks, ny, projections * splits);
+            fitq_expert_dot_decode_k<<<grid, 256, 0, s>>>(g, u, rows, routes, ga, ua, dots_buf, splits, shared, y0);
+        }
     }
     check_cuda(cudaGetLastError());
 }
@@ -1008,8 +994,11 @@ void expert_moe_a8_fused(const Mat & g, const Mat & u, const Mat & d, int ff, in
     check_cuda(cudaGetLastError());
 
     if (routes.dedup && routes.dedup_groups > 0 && splits_dn == 1 && (hidden & 127) == 0 && ff <= 1024) {
-        const dim3 dn_grid(hidden / row_tile, routes.dedup_groups);
-        fitq_expert_down_dedup_fused_k<<<dn_grid, 256, 0, s>>>(d, hidden, routes, da, ed);
+        for (int y0 = 0; y0 < routes.dedup_groups; y0 += kMaxGridY) {
+            const int ny = std::min(kMaxGridY, routes.dedup_groups - y0);
+            const dim3 dn_grid(hidden / row_tile, ny);
+            fitq_expert_down_dedup_fused_k<<<dn_grid, 256, 0, s>>>(d, hidden, routes, da, ed, y0);
+        }
         check_cuda(cudaGetLastError());
     } else {
         launch_decode_dots(d, {}, hidden, routes, da, da, dots_buf, 1, splits_dn, false, s);

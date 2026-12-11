@@ -1374,6 +1374,20 @@ int main() {
               split_blocks_mtp_graph(true, true, false) &&
               split_blocks_mtp_graph(true, false, true),
               "split_blocks_mtp_graph allows MTP graphs on last rank in head_only --split layer");
+        check(split_full_step_graph_ok(true, true, true, 2, false, false, false) &&
+              !split_full_step_graph_ok(false, true, true, 2, false, false, false) &&
+              !split_full_step_graph_ok(true, false, true, 2, false, false, false) &&
+              !split_full_step_graph_ok(true, true, false, 2, false, false, false) &&
+              !split_full_step_graph_ok(true, true, true, 3, false, false, false) &&
+              !split_full_step_graph_ok(true, true, true, 2, true, false, false) &&
+              !split_full_step_graph_ok(true, true, true, 2, false, true, false) &&
+              !split_full_step_graph_ok(true, true, true, 2, false, false, true),
+              "split_full_step_graph_ok admits only 2-GPU head_only spec decode without rows_to_all/loop/capture");
+        check(split_greedy_head_ok(false, false, 1) &&
+              split_greedy_head_ok(true, true, 2) &&
+              !split_greedy_head_ok(true, false, 2) &&
+              !split_greedy_head_ok(true, true, 3),
+              "split_greedy_head_ok enables greedy head in 1-GPU and 2-GPU head_only split");
         check(trunk_layer_of("blk.0.attn_qkv.weight", 40) == 0 &&
               trunk_layer_of("blk.39.ffn_down_shexp.weight", 40) == 39 &&
               trunk_layer_of("blk.40.nextn.eh_proj_embd.weight", 40) == -1 &&

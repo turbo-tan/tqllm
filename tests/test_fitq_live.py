@@ -244,6 +244,8 @@ def run_split(server, model, log0, log1, gpus, *, mtp=False, draft_vocab=None, l
     trace0, trace1 = log0.read_text(), log1.read_text()
     assert "--split layer rank 0 of 2" in trace0 and "--split layer rank 1 of 2" in trace1, (trace0, trace1)
     if mtp:
+        assert re.search(r"captured static full-step graph [^\n]*\(kept,", trace0), trace0
+        assert re.search(r"captured static full-step graph [^\n]*\(kept,", trace1), trace1
         assert re.search(r"captured MTP step graph [^\n]*\(kept,", trace1), trace1
         if distinct_second:
             assert len(re.findall(r"captured MTP step graph [^\n]*bucket=1024 [^\n]*\(kept, total 1\)", trace1)) == 1, trace1

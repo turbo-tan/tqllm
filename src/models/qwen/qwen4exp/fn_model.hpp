@@ -362,9 +362,9 @@ struct DecodeModel {
                                                                      full_graphs.arena_base, arena, had_rope);
         const bool has_mtp_graphs = !mtp_graphs.execs.empty() || !mtp_graphs.chain_execs.empty();
         const uint64_t mtp_sig = mtp_graph_state_sig();
-        const bool keep_mtp = tqllm::flashnext::keep_request_graphs(mtp_graphs.state_sig, mtp_sig, mtp_graphs.epoch, cp.rt.bank_epoch,
-                                                                    mtp_graphs.arena_base, arena, had_rope) &&
-                              tqllm::flashnext::keep_mtp_graphs(has_mtp_graphs, mtp_graphs.epoch, cp.rt.bank_epoch, mtp_graphs.arena_base, arena);
+        const bool keep_mtp = has_mtp_graphs &&
+                              tqllm::flashnext::keep_request_graphs(mtp_graphs.state_sig, mtp_sig, mtp_graphs.epoch, cp.rt.bank_epoch,
+                                                                    mtp_graphs.arena_base, arena, had_rope);
         if (!keep_full) {
             if (tqllm::debug_on("graphs") && !full_graphs.execs.empty())
                 std::fprintf(stderr, "tqllm: request graphs re-captured (signature %s, banks %s, arena %s, M-RoPE %s)\n",
@@ -530,6 +530,12 @@ static void check_split_readback(tqllm::TpComm & tp) {
 static void split_from_last(tqllm::TpComm & tp, int * v, int n) {
     split_join();
     split_trace("from_last", uint64_t(v[0]));
+    if (tp.world() == 2) {
+        if (tp.rank() == 1) tp.ctl_send(v, sizeof(int) * size_t(n));
+        else tp.ctl_recv(v, sizeof(int) * size_t(n));
+        check_split_readback(tp);
+        return;
+    }
     static int * d = nullptr; if (!d) ck(cudaMalloc(&d, sizeof(int) * 64));
     ck(cudaMemcpy(d, v, sizeof(int) * size_t(n), cudaMemcpyHostToDevice));
     tp.broadcast(d, sizeof(int) * size_t(n), tp.world() - 1, nullptr);
@@ -556,7 +562,8 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
         const bool to_all = !r.head_only || cp.rt.rows_to_all;
         // every rank takes the same branch: the same rows, flags and capture on all of them
         const bool pipelined = tqllm::pipelined_forward(to_all, nrows, kPipeRows, prompt_chunks, cap_layers && cap_out);
-        const bool skip_check = spec && !pipelined && !to_all && r.head_only && tp.world() == 2 && !(cap_layers && cap_out);
+        const bool skip_check = tqllm::flashnext::split_full_step_graph_ok(
+            spec, true, r.head_only, tp.world(), cp.rt.rows_to_all, loop_on(), cap_layers && cap_out);
         if (!pipelined && !skip_check) split_check(tp, uint64_t(bytes));
         auto & sc = split_comm();
         if (pipelined) {  // the split stream's ops follow what the compute stream did so far (the rows buffer's last writes)
