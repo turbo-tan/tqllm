@@ -358,6 +358,8 @@ struct MixedExpertCache::State {
                 (!bank && saved != saved_piece.end() &&
                  (slot != saved->second[2 * projection] || p.type != saved_type.at(layer)[projection])))
                 invalid();
+            format->check_expert_support();
+            format->validate_expert_slot(p.bytes.data, p.bytes.size, rows, cols);
         } else if (!gguf_block_layout(p.type, block, bytes) || cols % block ||
                    p.bytes.size != uint64_t(cols) * rows / block * bytes)
             invalid();
@@ -443,8 +445,6 @@ struct MixedExpertCache::State {
             size_t slot = 0;
             if (format->expert_slot_layout(sample[p].type, rows, cols, sample[p].bytes.size, slot)) {
                 format->check_expert_support();
-                if (!format->has_expert_matvec() && !format->has_expert_a8())
-                    throw std::runtime_error(std::string(format->name()) + ": unsupported on this GPU");
                 if (!slot || slot > budget / capacity || slot > UINT32_MAX)
                     throw std::invalid_argument("mixed cache: expert bank stride exceeds budget or layout limit");
                 bank->stride[p] = slot;
@@ -762,6 +762,17 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         if (pick_space < 0) s.note_fetch(layer, id, State::expert_bytes(*bank));
         bank->ids[target] = -1; bank->speculative[target] = 0;
         const char * packed_src = item.prepacked;  // resolved once before sizing and upload
+        if (packed_src) {
+            size_t poff = 0;
+            for (int p = 0; p < 3; ++p) {
+                const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
+                size_t slot = 0;
+                if (bank->matrices[p].fmt &&
+                    bank->matrices[p].fmt->expert_slot_layout(bank->types[p], rows, cols, bank->stride[p], slot))
+                    bank->matrices[p].fmt->validate_expert_slot(packed_src + poff, bank->stride[p], rows, cols);
+                poff += bank->stride[p] + bank->aux_stride[p];
+            }
+        }
         // a host tier lends its blocks to the copy path only (the loader would upload an untiled layout into tiled banks)
         if (s.tier && !packed_src && pick_space < 0) throw std::runtime_error("mixed cache: no host tier block for a miss (tier too small)");
         if ((packed_src || pick_space >= 0) && s.registered && split && !host_coherent()) {

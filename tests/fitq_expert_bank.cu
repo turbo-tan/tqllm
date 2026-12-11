@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <span>
@@ -90,8 +91,8 @@ std::vector<char> expert_payload(int code, int max_code, int rows, int cols, int
     hdr.row_scale_bytes = uint32_t(2 * rows);
     hdr.out_sign_bytes = hdr.rot_out_log2 ? uint32_t(((rows + 31) / 32) * 4) : 0;
     hdr.unit = 0.125f + seed / 128.f;
-    hdr.centre = 127.75f + seed / 16.f;
-    if (code == 7) { hdr.unit = 1.f; hdr.centre = 128.f; }
+    hdr.centre = fitq_code_centre(uint8_t(code));
+    if (code == 7) hdr.unit = 1.f;
     uint64_t block, bytes, max_bytes;
     check(gguf_block_layout(GGML_FITQ_T2 + code, block, bytes) &&
           gguf_block_layout(GGML_FITQ_T2 + max_code, block, max_bytes), "test expert block layout");
@@ -259,13 +260,24 @@ void check_bank() {
         }
     }
     {
-        Device<char> scratch(2 * wf->a8_act_bytes(hidden, A));
+        Device<char> scratch(wf->expert_a8_act_bytes(hidden, A, true));
+        Device<char> extra(wf->expert_moe_a8_fused_extra_bytes(ff, hidden, flat));
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         check_cuda(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
-        wf->expert_gateup_a8(cache.gate(), cache.up(), ff, dx.p, flat, {eg.p}, {eu.p}, false, cudaStreamPerThread, scratch.p);
-        wf->expert_down_a8(cache.down(), hidden, ax.p, flat, {ed.p}, false, cudaStreamPerThread, scratch.p);
+        wf->expert_gateup_a8(cache.gate(), cache.up(), ff, dx.p, flat, {eg.p}, {eu.p}, false, cudaStreamPerThread, scratch.p, {}, extra.p);
+        wf->expert_down_a8(cache.down(), hidden, ax.p, flat, {ed.p}, false, cudaStreamPerThread, scratch.p, extra.p);
         check_cuda(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+        size_t node_count = 0;
+        check_cuda(cudaGraphGetNodes(graph, nullptr, &node_count));
+        std::vector<cudaGraphNode_t> nodes(node_count);
+        check_cuda(cudaGraphGetNodes(graph, nodes.data(), &node_count));
+        for (auto node : nodes) {
+            cudaGraphNodeType ntype{};
+            check_cuda(cudaGraphNodeGetType(node, &ntype));
+            check(ntype != cudaGraphNodeTypeMemAlloc && ntype != cudaGraphNodeTypeMemFree,
+                  "FITQ expert graph capture inserted allocation/free node");
+        }
         check_cuda(cudaGraphInstantiate(&exec, graph, 0));
         for (int i = 0; i < 2; ++i) {
             poison();
@@ -972,7 +984,87 @@ void check_review_regressions() {
               "MixedExpertCache::State::create lost format-owned GPU diagnostic: " + err);
     }
 
-    std::puts("fitq-expert-bank: review regressions (partial wave, identity refusal, load_a8_input, single prepacked lookup, mixed pack stride, rule-14 guidance) passed");
+    // 7. Fused MoE at maximum ff=4096 (1024 threads/block, __launch_bounds__(1024)) and fused workspace queries.
+    {
+        constexpr int big_h = 128, big_ff = 4096;
+        std::array<std::vector<char>, 3> big_e = {
+            expert_payload(4, 7, big_ff, big_h, 701),
+            expert_payload(4, 7, big_ff, big_h, 702),
+            expert_payload(4, 7, big_h, big_ff, 703),
+        };
+        auto big_src = [&](int, int) {
+            return std::array<ExpertPayload, 3>{
+                ExpertPayload{GGML_FITQ_EXPS, {big_e[0].data(), big_e[0].size()}},
+                ExpertPayload{GGML_FITQ_EXPS, {big_e[1].data(), big_e[1].size()}},
+                ExpertPayload{GGML_FITQ_EXPS, {big_e[2].data(), big_e[2].size()}},
+            };
+        };
+        MixedExpertCache big_cache(1, 1, big_h, big_ff, 1, 32u << 20, big_src, nullptr);
+        const auto big_slots = big_cache.prepare(0, {0});
+        const auto bx = inputs(big_h);
+        Device<float> dbx(big_h);
+        dbx.put(bx);
+        Device<int> dbslots(1);
+        dbslots.put(std::array{big_slots[0]});
+        const A8ExpertRoutes br{dbslots.p, nullptr, nullptr, 1, 1};
+        const size_t g_ws_b = wf->expert_a8_act_bytes(big_h, 1, true);
+        const size_t d_ws_b = wf->expert_a8_act_bytes(big_ff, 1, false);
+        const size_t e_ws_b = wf->expert_moe_a8_fused_extra_bytes(big_ff, big_h, br);
+        check(g_ws_b == 2 * wf->a8_act_bytes(big_h, 1) && d_ws_b == wf->a8_act_bytes(big_ff, 1) && e_ws_b > 0,
+              "fused expert workspace size helpers disagree");
+        Device<char> gws(g_ws_b), dws(d_ws_b), ews(e_ws_b);
+        Device<__nv_bfloat16> out_fused(big_h), eg(big_ff), eu(big_ff), out_ref(big_h);
+        Device<__half> ax(big_ff);
+        wf->expert_moe_a8_fused(big_cache.gate(), big_cache.up(), big_cache.down(), big_ff, big_h, dbx.p, br,
+                                out_fused.p, nullptr, gws.p, dws.p, {}, ews.p);
+        wf->expert_gateup_a8(big_cache.gate(), big_cache.up(), big_ff, dbx.p, br, {eg.p}, {eu.p}, true, nullptr, gws.p, {}, ews.p);
+        check_cuda(cudaDeviceSynchronize());
+        const auto h_eg = eg.get(big_ff), h_eu = eu.get(big_ff);
+        std::vector<__half> h_ax(big_ff);
+        for (int i = 0; i < big_ff; ++i) {
+            const float g = __bfloat162float(h_eg[i]), u = __bfloat162float(h_eu[i]);
+            h_ax[i] = __float2half_rn((g / (1.f + std::exp(-g))) * u);
+        }
+        ax.put(h_ax);
+        wf->expert_down_a8(big_cache.down(), big_h, ax.p, br, {out_ref.p}, true, nullptr, dws.p, ews.p);
+        check_cuda(cudaDeviceSynchronize());
+        const auto got_f = out_fused.get(big_h), got_r = out_ref.get(big_h);
+        for (int i = 0; i < big_h; ++i)
+            check(bf16_bits(got_f[i]) == bf16_bits(got_r[i]), "ff=4096 fused MoE differs from 3-step reference");
+    }
+
+    // 8. Grouped prefill must clamp counts[slot] > list_stride (as moe_group_slots_k emits on overflow) without OOB.
+    {
+        constexpr int tokens = 2, topk = 2, total_a = tokens * topk, stride = 1;
+        const auto gx = inputs(size_t(tokens) * hidden);
+        Device<float> dgx(gx.size());
+        dgx.put(gx);
+        Device<int> d_counts(reg_e), d_groups(size_t(reg_e) * stride);
+        std::vector<int> h_counts(reg_e, 0), h_groups(size_t(reg_e) * stride, 0);
+        h_counts[slots[0]] = 5;  // intentionally > list_stride (1)
+        h_groups[size_t(slots[0]) * stride] = 0;
+        d_counts.put(h_counts);
+        d_groups.put(h_groups);
+        const A8ExpertRoutes overflow_r{nullptr, d_counts.p, d_groups.p, tokens, topk, reg_e, stride};
+        Device<__nv_bfloat16> y_g(size_t(total_a) * ff), y_u(size_t(total_a) * ff);
+        wf->expert_gateup_a8(cache.gate(), cache.up(), ff, dgx.p, overflow_r, {y_g.p}, {y_u.p}, true, nullptr);
+        check_cuda(cudaDeviceSynchronize());
+    }
+
+    // 9. Malformed open_packed header must be refused cleanly.
+    {
+        const fitq_test::TempFolder bad_dir;
+        const auto p = (bad_dir.path / "truncated.pack").string();
+        { std::ofstream out(p, std::ios::binary); out << "BAD!"; }
+        bool threw = false;
+        try {
+            const auto pk = open_packed(p);
+            munmap(const_cast<char *>(pk.map), pk.bytes);
+        } catch (const std::exception &) { threw = true; }
+        check(threw, "open_packed did not refuse malformed header");
+    }
+
+    std::puts("fitq-expert-bank: review regressions (partial wave, identity refusal, load_a8_input, single prepacked lookup, mixed pack stride, rule-14 guidance, ff=4096, count clamp, malformed pack) passed");
 }
 } // namespace
 

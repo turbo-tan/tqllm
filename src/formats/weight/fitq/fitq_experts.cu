@@ -43,13 +43,22 @@ __device__ __forceinline__ const FitqSlot & slot_header(const Mat & bank, int sl
     return *reinterpret_cast<const FitqSlot *>(static_cast<const char *>(bank.p) + size_t(slot) * bank.layout);
 }
 
-__device__ __forceinline__ Mat slot_matrix(const FitqSlot & h) {
+__device__ __forceinline__ void check_slot(const FitqSlot & h, int rows, int cols, uint32_t slot_bytes) {
+    if (threadIdx.x == 0 &&
+        (h.magic != 0x51544946u || h.code > 7u || h.rot_in_log2 == 0u || h.rot_in_log2 > 12u ||
+         h.rot_out_log2 > 7u || h.rows != uint32_t(rows) || h.cols != uint32_t(cols) ||
+         h.slot_bytes != slot_bytes)) {
+        __trap();
+    }
+}
+
+__device__ __forceinline__ Mat slot_matrix(const FitqSlot & h, int rows, int cols) {
     const auto * scales = in_signs(h) + h.sign_bytes;
     const size_t stream = fitq_stream_offset(h, true);
     Mat m;
     m.p = reinterpret_cast<const char *>(&h) + stream;
-    m.rows = h.rows;
-    m.cols = h.cols;
+    m.rows = rows;
+    m.cols = cols;
     m.aux = scales;
     return m;
 }
@@ -80,7 +89,7 @@ __global__ void fitq_build_tiles_k(A8ExpertRoutes routes, int4 * tiles, int * ti
                                    int2 * active_assigns, int * active_count) {
     const int slot = int(blockIdx.x * blockDim.x + threadIdx.x);
     if (slot >= routes.slot_count) return;
-    const int n = routes.counts[slot];
+    const int n = min(routes.counts[slot], routes.list_stride);
     if (n <= 0) return;
     const int nt = (n + expert_tile - 1) / expert_tile;
     const int base_tile = atomicAdd(tile_count, nt);
@@ -94,21 +103,23 @@ __global__ void fitq_build_tiles_k(A8ExpertRoutes routes, int4 * tiles, int * ti
 }
 
 template<class T>
-__global__ void fitq_expert_act_flat_k(Mat gate, Mat up, const T * input, A8ExpertRoutes routes, bool per_assignment,
+__global__ void fitq_expert_act_flat_k(Mat gate, Mat up, int rows, const T * input, A8ExpertRoutes routes, bool per_assignment,
                                        A8Act gate_act, A8Act up_act) {
     extern __shared__ __align__(16) float x[];
     __shared__ float maxima[8];
     const int assignment = int(blockIdx.x);
     const int slot = routes.slots[assignment];
     if (slot < 0) return;
-    const auto & h = slot_header(blockIdx.z ? up : gate, slot);
+    const Mat & bank = blockIdx.z ? up : gate;
+    const auto & h = slot_header(bank, slot);
+    check_slot(h, rows, bank.cols, bank.layout);
     const int row = per_assignment ? assignment : assignment / routes.topk;
     activate_row(input + size_t(row) * gate.cols, gate.cols, in_signs(h), 1 << h.rot_in_log2,
                  rotation_gain(h.rot_in_log2), blockIdx.z ? up_act : gate_act, assignment, x, maxima);
 }
 
 template<class T>
-__global__ void fitq_expert_act_compact_k(Mat gate, Mat up, const T * input, const int2 * active_assigns,
+__global__ void fitq_expert_act_compact_k(Mat gate, Mat up, int rows, const T * input, const int2 * active_assigns,
                                           const int * active_count, int topk, bool per_assignment,
                                           A8Act gate_act, A8Act up_act) {
     extern __shared__ __align__(16) float x[];
@@ -117,7 +128,9 @@ __global__ void fitq_expert_act_compact_k(Mat gate, Mat up, const T * input, con
     if (idx >= *active_count) return;
     const int2 pair = active_assigns[idx];
     const int assignment = pair.x, slot = pair.y;
-    const auto & h = slot_header(blockIdx.z ? up : gate, slot);
+    const Mat & bank = blockIdx.z ? up : gate;
+    const auto & h = slot_header(bank, slot);
+    check_slot(h, rows, bank.cols, bank.layout);
     const int row = per_assignment ? assignment : assignment / topk;
     activate_row(input + size_t(row) * gate.cols, gate.cols, in_signs(h), 1 << h.rot_in_log2,
                  rotation_gain(h.rot_in_log2), blockIdx.z ? up_act : gate_act, idx, x, maxima);
@@ -203,7 +216,7 @@ __device__ __forceinline__ void decode_dot_warp(const Mat & m, const uint32_t * 
 }
 
 __global__ void __launch_bounds__(256) fitq_expert_dot_decode_k(
-    Mat gate, Mat up, A8ExpertRoutes routes, A8Act gate_act, A8Act up_act,
+    Mat gate, Mat up, int rows, A8ExpertRoutes routes, A8Act gate_act, A8Act up_act,
     int * __restrict__ dots_buf, int splits, bool shared) {
     const int assign = int(blockIdx.x);
     const int slot = routes.slots[assign];
@@ -211,8 +224,10 @@ __global__ void __launch_bounds__(256) fitq_expert_dot_decode_k(
 
     const int proj = int(blockIdx.z) / splits;
     const int split = int(blockIdx.z) % splits;
-    const auto & h = slot_header(proj ? up : gate, slot);
-    const auto m = slot_matrix(h);
+    const Mat & bank = proj ? up : gate;
+    const auto & h = slot_header(bank, slot);
+    check_slot(h, rows, bank.cols, bank.layout);
+    const auto m = slot_matrix(h, rows, bank.cols);
     const auto act = proj ? up_act : gate_act;
 
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
@@ -336,7 +351,7 @@ __device__ __forceinline__ void dedup_mma_warp(
 }
 
 __global__ void __launch_bounds__(256) fitq_expert_dot_dedup_k(
-    Mat gate, Mat up, A8ExpertRoutes routes, A8Act gate_act, A8Act up_act,
+    Mat gate, Mat up, int rows, A8ExpertRoutes routes, A8Act gate_act, A8Act up_act,
     int * __restrict__ dots_buf, int splits, bool shared) {
     const int * e = routes.dedup + size_t(blockIdx.x) * kDedupStride;
     const int slot = e[0];
@@ -345,8 +360,10 @@ __global__ void __launch_bounds__(256) fitq_expert_dot_dedup_k(
 
     const int proj = int(blockIdx.z) / splits;
     const int split = int(blockIdx.z) % splits;
-    const auto & h = slot_header(proj ? up : gate, slot);
-    const auto m = slot_matrix(h);
+    const Mat & bank = proj ? up : gate;
+    const auto & h = slot_header(bank, slot);
+    check_slot(h, rows, bank.cols, bank.layout);
+    const auto m = slot_matrix(h, rows, bank.cols);
     const auto act = proj ? up_act : gate_act;
 
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
@@ -408,8 +425,8 @@ __global__ void __launch_bounds__(256) fitq_expert_dot_dedup_k(
 // Fused bit-exact gate/up epilogue -> BF16 -> SwiGLU -> FP16 -> down A8 activation.
 // 1 CTA per assignment with (ff / 128) warps (4 warps = 128 threads for ff = 512).
 // Eliminates intermediate VRAM traffic for eg, eu, ax and replaces 3 kernels with 1.
-__global__ void fitq_expert_epilogue_swiglu_act_k(
-    Mat gate, Mat up, Mat down, A8ExpertRoutes routes, A8Act gate_act, A8Act up_act,
+__global__ void __launch_bounds__(1024) fitq_expert_epilogue_swiglu_act_k(
+    Mat gate, Mat up, Mat down, int ff, int hidden, A8ExpertRoutes routes, A8Act gate_act, A8Act up_act,
     const int * __restrict__ dots_buf, A8Act down_act, int splits, bool shared) {
     extern __shared__ __align__(16) float x[];
     __shared__ float maxima[32];
@@ -420,8 +437,10 @@ __global__ void fitq_expert_epilogue_swiglu_act_k(
     const auto & hg = slot_header(gate, slot);
     const auto & hu = slot_header(up, slot);
     const auto & hd = slot_header(down, slot);
-    const auto mg = slot_matrix(hg), mu = slot_matrix(hu);
-    const int ff = mg.rows;
+    check_slot(hg, ff, gate.cols, gate.layout);
+    check_slot(hu, ff, up.cols, up.layout);
+    check_slot(hd, hidden, ff, down.layout);
+    const auto mg = slot_matrix(hg, ff, gate.cols), mu = slot_matrix(hu, ff, up.cols);
 
     const int warp = int(threadIdx.x) >> 5;
     const int lane = int(threadIdx.x) & 31;
@@ -552,7 +571,7 @@ __global__ void fitq_expert_epilogue_swiglu_act_k(
 // Register-shuffle epilogue for flat decode: 1 warp = 128 rows (1 complete output rotation block).
 // Zero shared memory, zero CTA barriers.
 __global__ void __launch_bounds__(32) fitq_expert_epilogue_decode_k(
-    Mat gate, Mat up, A8ExpertRoutes routes, A8Act gate_act, A8Act up_act,
+    Mat gate, Mat up, int rows, A8ExpertRoutes routes, A8Act gate_act, A8Act up_act,
     const int * __restrict__ dots_buf, A8ExpertOutput gate_out, A8ExpertOutput up_out,
     int splits, bool bf16, bool shared) {
     const int assign = int(blockIdx.x);
@@ -560,8 +579,10 @@ __global__ void __launch_bounds__(32) fitq_expert_epilogue_decode_k(
     if (slot < 0) return;
 
     const int proj = int(blockIdx.z);
-    const auto & h = slot_header(proj ? up : gate, slot);
-    const auto m = slot_matrix(h);
+    const Mat & bank = proj ? up : gate;
+    const auto & h = slot_header(bank, slot);
+    check_slot(h, rows, bank.cols, bank.layout);
+    const auto m = slot_matrix(h, rows, bank.cols);
     const auto act = proj ? up_act : gate_act;
     const auto out = proj ? up_out : gate_out;
     const int row0 = int(blockIdx.y) * row_tile;
@@ -683,17 +704,19 @@ __device__ __forceinline__ void grouped_mma_warp(const Mat & m, A8Act act, const
 }
 
 __global__ void __launch_bounds__(256) fitq_expert_prefill_k(
-    Mat gate, Mat up, A8ExpertRoutes routes, const int4 * __restrict__ tiles, const int * __restrict__ tile_count,
+    Mat gate, Mat up, int rows, A8ExpertRoutes routes, const int4 * __restrict__ tiles, const int * __restrict__ tile_count,
     A8Act gate_act, A8Act up_act, A8ExpertOutput gate_out, A8ExpertOutput up_out, bool bf16, bool shared) {
     const int tile_idx = int(blockIdx.x);
     if (tile_idx >= *tile_count) return;
     const int4 tile = tiles[tile_idx];
     const int slot = tile.x, first = tile.y, act_base = tile.z;
-    const int count = min(expert_tile, routes.counts[slot] - first);
+    const int count = min(expert_tile, min(routes.counts[slot], routes.list_stride) - first);
     if (count <= 0) return;
 
-    const auto & h = slot_header(blockIdx.z ? up : gate, slot);
-    const auto m = slot_matrix(h);
+    const Mat & bank = blockIdx.z ? up : gate;
+    const auto & h = slot_header(bank, slot);
+    check_slot(h, rows, bank.cols, bank.layout);
+    const auto m = slot_matrix(h, rows, bank.cols);
     const auto act = blockIdx.z ? up_act : gate_act;
     const auto out = blockIdx.z ? up_out : gate_out;
     const int row0 = int(blockIdx.y) * row_tile;
@@ -701,7 +724,7 @@ __global__ void __launch_bounds__(256) fitq_expert_prefill_k(
 
     __shared__ int assignments[expert_tile], inputs[expert_tile], totals[expert_tile];
     __shared__ float steps[expert_tile];
-    __shared__ int dots_sm[ep_chunk * row_tile];  // 16 KB (reused across the 2 halves of 32 columns)
+    __shared__ __align__(16) int dots_sm[ep_chunk * row_tile];  // 16 KB (reused across the 2 halves of 32 columns)
 
     if (threadIdx.x < expert_tile) {
         const int c = int(threadIdx.x);
@@ -803,8 +826,16 @@ template<class T>
 void project(const Mat & gate, const Mat & up, int rows, const T * input, const A8ExpertRoutes & routes,
              A8ExpertOutput eg, A8ExpertOutput eu, bool bf16, bool per_assignment, cudaStream_t s,
              void * workspace, A8Act shared, void * extra_workspace) {
-    if (rows <= 0 || gate.cols <= 0 || routes.tokens <= 0 || routes.topk <= 0 ||
-        (routes.counts ? (routes.list_stride <= 0 || routes.slot_count <= 0) : !routes.slots)) return;
+    if (routes.tokens == 0 || (routes.counts && routes.slot_count == 0)) return;
+    if (rows <= 0 || gate.cols <= 0 || routes.tokens < 0 || routes.topk <= 0 || !gate.p ||
+        (routes.counts ? (!routes.assignments || routes.list_stride <= 0 || routes.slot_count < 0) : !routes.slots))
+        throw std::invalid_argument("FITQ experts: invalid shape, routing, or bank pointer");
+    if ((workspace && (reinterpret_cast<uintptr_t>(workspace) & 3u)) ||
+        (extra_workspace && (reinterpret_cast<uintptr_t>(extra_workspace) & (routes.counts ? 15u : 3u))))
+        throw std::invalid_argument("FITQ experts: misaligned workspace pointer");
+    if (shared.q && (!shared.amax || !shared.sum || (reinterpret_cast<uintptr_t>(shared.q) & 3u) ||
+                     (reinterpret_cast<uintptr_t>(shared.amax) & 3u) || (reinterpret_cast<uintptr_t>(shared.sum) & 3u)))
+        throw std::invalid_argument("FITQ experts: invalid or misaligned shared A8 activation");
     require_fitq_mma();
     const int projections = up.p ? 2 : 1;
     const int a = routes.size(), cols = gate.cols;
@@ -832,12 +863,12 @@ void project(const Mat & gate, const Mat & up, int rows, const T * input, const 
             g = expert_a8_view(workspace, cols, max_active);
             if (up.p) u = expert_a8_view(static_cast<char *>(workspace) + act_bytes, cols, max_active);
             fitq_expert_act_compact_k<<<dim3(max_active, 1, projections), 256, size_t(cols) * sizeof(float), s>>>(
-                gate, up, input, active_dev, counts_dev + 1, routes.topk, per_assignment, g, u);
+                gate, up, rows, input, active_dev, counts_dev + 1, routes.topk, per_assignment, g, u);
             check_cuda(cudaGetLastError());
         }
         const dim3 grid(mt, (rows + row_tile - 1) / row_tile, projections);
         fitq_expert_prefill_k<<<grid, 256, 0, s>>>(
-            gate, up, routes, tiles_dev, counts_dev, g, u, eg, eu, bf16, shared.q != nullptr);
+            gate, up, rows, routes, tiles_dev, counts_dev, g, u, eg, eu, bf16, shared.q != nullptr);
         check_cuda(cudaGetLastError());
     } else {
         if (!shared.q) {
@@ -846,7 +877,7 @@ void project(const Mat & gate, const Mat & up, int rows, const T * input, const 
             g = expert_a8_view(workspace, cols, a);
             if (up.p) u = expert_a8_view(static_cast<char *>(workspace) + act_bytes, cols, a);
             fitq_expert_act_flat_k<<<dim3(a, 1, projections), 256, size_t(cols) * sizeof(float), s>>>(
-                gate, up, input, routes, per_assignment, g, u);
+                gate, up, rows, input, routes, per_assignment, g, u);
             check_cuda(cudaGetLastError());
         }
         const int splits = decode_splits(rows, cols, a, projections);
@@ -856,16 +887,16 @@ void project(const Mat & gate, const Mat & up, int rows, const T * input, const 
         if (routes.dedup && routes.dedup_groups > 0) {
             const dim3 dot_grid(routes.dedup_groups, (rows + 31) / 32, projections * splits);
             fitq_expert_dot_dedup_k<<<dot_grid, 256, 0, s>>>(
-                gate, up, routes, g, u, dots_buf, splits, shared.q != nullptr);
+                gate, up, rows, routes, g, u, dots_buf, splits, shared.q != nullptr);
         } else {
             const dim3 dot_grid(a, (rows + 31) / 32, projections * splits);
             fitq_expert_dot_decode_k<<<dot_grid, 256, 0, s>>>(
-                gate, up, routes, g, u, dots_buf, splits, shared.q != nullptr);
+                gate, up, rows, routes, g, u, dots_buf, splits, shared.q != nullptr);
         }
         check_cuda(cudaGetLastError());
         const dim3 ep_grid(a, (rows + row_tile - 1) / row_tile, projections);
         fitq_expert_epilogue_decode_k<<<ep_grid, 32, 0, s>>>(
-            gate, up, routes, g, u, dots_buf, eg, eu, splits, bf16, shared.q != nullptr);
+            gate, up, rows, routes, g, u, dots_buf, eg, eu, splits, bf16, shared.q != nullptr);
         check_cuda(cudaGetLastError());
     }
 
@@ -913,7 +944,13 @@ void expert_down_a8(const Mat & d, int rows, const __half * x, const A8ExpertRou
 void expert_moe_a8_fused(const Mat & g, const Mat & u, const Mat & d, int ff, int hidden, const float * x,
                          const A8ExpertRoutes & routes, __nv_bfloat16 * ed, cudaStream_t s, void * gate_ws,
                          void * down_ws, A8Act shared, void * extra_ws) {
-    if (routes.tokens <= 0 || routes.topk <= 0 || !routes.slots) return;
+    if (routes.tokens == 0) return;
+    if (routes.tokens < 0 || routes.topk <= 0 || !routes.slots || !g.p || !u.p || !d.p || !ed)
+        throw std::invalid_argument("FITQ fused MoE: invalid routing or buffer pointer");
+    if ((gate_ws && (reinterpret_cast<uintptr_t>(gate_ws) & 3u)) ||
+        (down_ws && (reinterpret_cast<uintptr_t>(down_ws) & 3u)) ||
+        (extra_ws && (reinterpret_cast<uintptr_t>(extra_ws) & 3u)))
+        throw std::invalid_argument("FITQ fused MoE: misaligned workspace pointer");
     require_fitq_mma();
     if (ff < 128 || ff % 128 != 0 || ff > 4096 || hidden <= 0 || hidden % 16 != 0)
         throw std::invalid_argument("FITQ fused MoE requires 128 <= ff <= 4096 (multiple of 128) and hidden % 16 == 0");
@@ -926,7 +963,7 @@ void expert_moe_a8_fused(const Mat & g, const Mat & u, const Mat & d, int ff, in
         ga = expert_a8_view(gate_ws, hidden, a);
         ua = expert_a8_view(static_cast<char *>(gate_ws) + act_bytes, hidden, a);
         fitq_expert_act_flat_k<<<dim3(a, 1, 2), 256, size_t(hidden) * sizeof(float), s>>>(
-            g, u, x, routes, false, ga, ua);
+            g, u, ff, x, routes, false, ga, ua);
         check_cuda(cudaGetLastError());
     }
     const int splits_gu = decode_splits(ff, hidden, a, 2);
@@ -935,10 +972,10 @@ void expert_moe_a8_fused(const Mat & g, const Mat & u, const Mat & d, int ff, in
     int * dots_buf = extra_ws ? static_cast<int *>(extra_ws) : extra_storage.emplace(dots_bytes, s).as<int>();
     if (routes.dedup && routes.dedup_groups > 0) {
         const dim3 dot_grid(routes.dedup_groups, (ff + 31) / 32, 2 * splits_gu);
-        fitq_expert_dot_dedup_k<<<dot_grid, 256, 0, s>>>(g, u, routes, ga, ua, dots_buf, splits_gu, shared.q != nullptr);
+        fitq_expert_dot_dedup_k<<<dot_grid, 256, 0, s>>>(g, u, ff, routes, ga, ua, dots_buf, splits_gu, shared.q != nullptr);
     } else {
         const dim3 dot_grid(a, (ff + 31) / 32, 2 * splits_gu);
-        fitq_expert_dot_decode_k<<<dot_grid, 256, 0, s>>>(g, u, routes, ga, ua, dots_buf, splits_gu, shared.q != nullptr);
+        fitq_expert_dot_decode_k<<<dot_grid, 256, 0, s>>>(g, u, ff, routes, ga, ua, dots_buf, splits_gu, shared.q != nullptr);
     }
     check_cuda(cudaGetLastError());
 
@@ -946,20 +983,20 @@ void expert_moe_a8_fused(const Mat & g, const Mat & u, const Mat & d, int ff, in
     const A8Act da = expert_a8_view(down_ws, ff, a);
     const int threads = (ff / 128) * 32;
     fitq_expert_epilogue_swiglu_act_k<<<a, threads, size_t(ff) * sizeof(float), s>>>(
-        g, u, d, routes, ga, ua, dots_buf, da, splits_gu, shared.q != nullptr);
+        g, u, d, ff, hidden, routes, ga, ua, dots_buf, da, splits_gu, shared.q != nullptr);
     check_cuda(cudaGetLastError());
 
     if (routes.dedup && routes.dedup_groups > 0) {
         const dim3 dot_grid(routes.dedup_groups, (hidden + 31) / 32, splits_dn);
-        fitq_expert_dot_dedup_k<<<dot_grid, 256, 0, s>>>(d, {}, routes, da, da, dots_buf, splits_dn, false);
+        fitq_expert_dot_dedup_k<<<dot_grid, 256, 0, s>>>(d, {}, hidden, routes, da, da, dots_buf, splits_dn, false);
     } else {
         const dim3 dot_grid(a, (hidden + 31) / 32, splits_dn);
-        fitq_expert_dot_decode_k<<<dot_grid, 256, 0, s>>>(d, {}, routes, da, da, dots_buf, splits_dn, false);
+        fitq_expert_dot_decode_k<<<dot_grid, 256, 0, s>>>(d, {}, hidden, routes, da, da, dots_buf, splits_dn, false);
     }
     check_cuda(cudaGetLastError());
 
     const dim3 ep_grid(a, (hidden + row_tile - 1) / row_tile, 1);
-    fitq_expert_epilogue_decode_k<<<ep_grid, 32, 0, s>>>(d, {}, routes, da, da, dots_buf, {ed}, {}, splits_dn, true, false);
+    fitq_expert_epilogue_decode_k<<<ep_grid, 32, 0, s>>>(d, {}, hidden, routes, da, da, dots_buf, {ed}, {}, splits_dn, true, false);
     check_cuda(cudaGetLastError());
 
     if (extra_storage) extra_storage->release();
