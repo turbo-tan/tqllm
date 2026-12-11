@@ -83,7 +83,7 @@ void Tokenizer::load_gguf(const std::string & path) {
         return it->second;
     };
     const auto & pre = key("tokenizer.ggml.pre").str;
-    if (key("tokenizer.ggml.model").str != "gpt2" || (pre != "qwen2" && pre != "qwen35" && pre != "qwen4" && pre != "minimax-m3" && pre != "inkling2" && pre != "glm4" && pre != "nanbeige"))
+    if (key("tokenizer.ggml.model").str != "gpt2" || (pre != "qwen2" && pre != "qwen35" && pre != "qwen4" && pre != "minimax-m3" && pre != "inkling2" && pre != "glm4" && pre != "nanbeige" && pre != "llama4"))
         throw std::runtime_error("GGUF tokenizer differs from the implemented byte-level / Nanbeige BPE (pre " + pre + "); pass --tokenizer");
     const auto & tokens = key("tokenizer.ggml.tokens").strs;
     const auto & types = key("tokenizer.ggml.token_type").arr;
@@ -108,11 +108,13 @@ void Tokenizer::load_gguf(const std::string & path) {
     eos_id_ = uint32_t(g.num("tokenizer.ggml.eos_token_id"));
     if (g.has("tokenizer.ggml.eot_token_id")) eot_id_ = uint32_t(g.num("tokenizer.ggml.eot_token_id"));
     if (g.has("tokenizer.ggml.eom_token_id")) eom_id_ = uint32_t(g.num("tokenizer.ggml.eom_token_id"));
+    if (g.has("tokenizer.ggml.bos_token_id")) bos_id_ = uint32_t(g.num("tokenizer.ggml.bos_token_id"));
+    if (g.has("tokenizer.ggml.add_bos_token")) add_bos_ = g.num("tokenizer.ggml.add_bos_token") != 0;
     unicode_ranges_.assign(std::begin(ranges), std::end(ranges));
     marks_in_letters_ = pre == "qwen35" || pre == "qwen4";  // Qwen4: Qwen3.5's split + ignore_merges (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35)
     ignore_merges_ = pre == "qwen4";
     spm_ = pre == "nanbeige";
-    o200k_ = pre == "minimax-m3" || pre == "inkling2";  // Inkling-2's tokenizer.json Split regex is the same (Isolated, ByteLevel without its own)
+    o200k_ = pre == "minimax-m3" || pre == "inkling2" || pre == "llama4";  // Inkling-2's tokenizer.json Split regex is the same (Isolated, ByteLevel without its own)
     digits3_ = pre == "glm4";
     static const std::tuple<uint32_t, uint32_t, uint8_t> cases[] = {
 #include "unicode_case_ranges.inc"

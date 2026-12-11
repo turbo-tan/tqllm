@@ -35,7 +35,7 @@ __global__ void muse_rms_scaleless_k(const bf16 * x, bf16 * y, int n, float eps)
     }
 }
 
-__global__ void muse_rms_centered_k(const bf16 * x, const bf16 * w, bf16 * y, int n, float eps, float offset) {
+__global__ void muse_rms_centered_k(const bf16 * x, const float * w, bf16 * y, int n, float eps, float offset) {
     __shared__ float s[256];
     const bf16 * xr = x + size_t(blockIdx.x) * size_t(n);
     bf16 * yr = y + size_t(blockIdx.x) * size_t(n);
@@ -54,12 +54,12 @@ __global__ void muse_rms_centered_k(const bf16 * x, const bf16 * w, bf16 * y, in
     }
     const float inv = rsqrtf(s[0] / float(n) + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float scale = __bfloat162float(w[i]) + offset;
+        const float scale = w[i] + offset;
         yr[i] = __float2bfloat16_rn(scale * (__bfloat162float(xr[i]) * inv));
     }
 }
 
-__global__ void muse_qk_norm_k(const bf16 * x, const bf16 * w, bf16 * y, int head_dim, float eps) {
+__global__ void muse_qk_norm_k(const bf16 * x, const float * w, bf16 * y, int head_dim, float eps) {
     __shared__ float s[128];
     const size_t off = size_t(blockIdx.x) * size_t(head_dim);
     const bf16 * xr = x + off;
@@ -79,7 +79,7 @@ __global__ void muse_qk_norm_k(const bf16 * x, const bf16 * w, bf16 * y, int hea
     }
     const float inv = rsqrtf(s[0] / float(head_dim) + eps);
     for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
-        yr[i] = __float2bfloat16_rn(__bfloat162float(w[i]) * (__bfloat162float(xr[i]) * inv));
+        yr[i] = __float2bfloat16_rn(w[i] * (__bfloat162float(xr[i]) * inv));
     }
 }
 
@@ -203,11 +203,11 @@ void rms_scaleless(const bf16 * x, bf16 * y, int rows, int n, float eps, cudaStr
     muse_rms_scaleless_k<<<rows, 256, 0, s>>>(x, y, n, eps);
 }
 
-void rms_centered(const bf16 * x, const bf16 * w, bf16 * y, int rows, int n, float eps, float offset, cudaStream_t s) {
+void rms_centered(const bf16 * x, const float * w, bf16 * y, int rows, int n, float eps, float offset, cudaStream_t s) {
     muse_rms_centered_k<<<rows, 256, 0, s>>>(x, w, y, n, eps, offset);
 }
 
-void qk_norm(const bf16 * x, const bf16 * w, bf16 * y, int rows, int heads, int head_dim, float eps, cudaStream_t s) {
+void qk_norm(const bf16 * x, const float * w, bf16 * y, int rows, int heads, int head_dim, float eps, cudaStream_t s) {
     muse_qk_norm_k<<<rows * heads, 128, 0, s>>>(x, w, y, head_dim, eps);
 }
 

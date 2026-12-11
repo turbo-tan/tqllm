@@ -20,11 +20,11 @@ void rms_scaleless(const bf16 * x, bf16 * y, int rows, int n, float eps, cudaStr
 // Centered / standard RMSNorm: y = (w + offset) * (x * rsqrt(mean(x^2) + eps)) in FP32, cast to BF16.
 // Pass offset = 0.0f for GGUF weights (where +1 was folded at conversion) and final output_norm;
 // pass offset = 1.0f for raw HF MuseGlimmerTextCenteredRMSNorm weights.
-void rms_centered(const bf16 * x, const bf16 * w, bf16 * y, int rows, int n, float eps, float offset, cudaStream_t s);
+void rms_centered(const bf16 * x, const float * w, bf16 * y, int rows, int n, float eps, float offset, cudaStream_t s);
 
 // Per-head QK-norm on [rows][heads][head_dim] with per-dimension scale w[head_dim] (in-place or out-of-place).
 // In Muse GGUFs, attn_q_norm carries qk_scale_factor and attn_k_norm is ones.
-void qk_norm(const bf16 * x, const bf16 * w, bf16 * y, int rows, int heads, int head_dim, float eps, cudaStream_t s);
+void qk_norm(const bf16 * x, const float * w, bf16 * y, int rows, int heads, int head_dim, float eps, cudaStream_t s);
 
 // Rotary embedding on [rows][heads][head_dim] at positions (*dpos + row), rotating first rot_dim dims.
 // interleaved = true: NORM layout (pairs (2d, 2d+1), used by llama.cpp Muse GGUFs).

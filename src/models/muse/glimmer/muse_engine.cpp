@@ -226,19 +226,15 @@ struct MuseEngine final : Engine {
         for (uint64_t d : t.ne) {
             n *= d;
         }
-        if (t.type == GGML_BF16) {
-            Buf b(n * 2u);
+        if (t.type == GGML_F32) {
+            Buf b(n * sizeof(float));
             ck(cudaMemcpy(b.p, raw.data(), b.n, cudaMemcpyHostToDevice));
             return b;
         }
         std::vector<float> fl(n);
         dequantize_host(t.type, raw.data(), fl.data(), int64_t(n));
-        std::vector<uint16_t> h(n);
-        for (uint64_t i = 0; i < n; ++i) {
-            h[i] = f32_to_bf16_host(fl[i]);
-        }
-        Buf b(n * 2u);
-        ck(cudaMemcpy(b.p, h.data(), b.n, cudaMemcpyHostToDevice));
+        Buf b(n * sizeof(float));
+        ck(cudaMemcpy(b.p, fl.data(), b.n, cudaMemcpyHostToDevice));
         return b;
     }
 
@@ -327,11 +323,11 @@ struct MuseEngine final : Engine {
             L.ffn_up = load_matrix(f, p + "ffn_up.weight", FF, H);
             L.ffn_down = load_matrix(f, p + "ffn_down.weight", H, FF);
             L.attn_norm = upload_norm(f, p + "attn_norm.weight");
-            L.attn_post_norm = upload_norm(f, p + "attn_post_norm.weight");
+            L.attn_post_norm = upload_norm(f, f.tensors.count(p + "post_attention_norm.weight") ? (p + "post_attention_norm.weight") : (p + "attn_post_norm.weight"));
             L.q_norm = upload_norm(f, p + "attn_q_norm.weight");
             L.k_norm = upload_norm(f, p + "attn_k_norm.weight");
             L.ffn_norm = upload_norm(f, p + "ffn_norm.weight");
-            L.ffn_post_norm = upload_norm(f, p + "ffn_post_norm.weight");
+            L.ffn_post_norm = upload_norm(f, f.tensors.count(p + "post_ffw_norm.weight") ? (p + "post_ffw_norm.weight") : (p + "ffn_post_norm.weight"));
         }
 
         const char * body_fmt = layer_.empty() ? "none" : layer_[0].ffn_gate.fmt->name();
@@ -565,7 +561,7 @@ struct MuseEngine final : Engine {
             bf16 * kc = kc_[l].as<bf16>();
             bf16 * vc = vc_[l].as<bf16>();
 
-            mk::rms_centered(x, L.attn_norm.as<bf16>(), nr, n, H, hp.f_norm_rms_eps, norm_offset, stream);
+            mk::rms_centered(x, L.attn_norm.as<float>(), nr, n, H, hp.f_norm_rms_eps, norm_offset, stream);
 
             const bf16 * xh_src = nullptr;
             Basis xh_basis = Basis::Plain;
@@ -574,8 +570,8 @@ struct MuseEngine final : Engine {
             linear(L.v, nr, v, n, xh_src, xh_basis);
             linear(L.attn_gate, nr, ag, n, xh_src, xh_basis);
 
-            mk::qk_norm(q, L.q_norm.as<bf16>(), q, n, NH, HD, hp.f_norm_rms_eps, stream);
-            mk::qk_norm(k, L.k_norm.as<bf16>(), k, n, NKV, HD, hp.f_norm_rms_eps, stream);
+            mk::qk_norm(q, L.q_norm.as<float>(), q, n, NH, HD, hp.f_norm_rms_eps, stream);
+            mk::qk_norm(k, L.k_norm.as<float>(), k, n, NKV, HD, hp.f_norm_rms_eps, stream);
 
             if (is_swa) {
                 const float theta = hp.layer_rope_base(l);
@@ -595,22 +591,22 @@ struct MuseEngine final : Engine {
             mk::attn_sigmoid_gate(at, ag, at, size_t(n) * size_t(QD), stream);
             xh_src = nullptr;
             linear(L.o, at, pr, n, xh_src, xh_basis);
-            mk::rms_centered(pr, L.attn_post_norm.as<bf16>(), po, n, H, hp.f_post_norm_eps, norm_offset, stream);
+            mk::rms_centered(pr, L.attn_post_norm.as<float>(), po, n, H, hp.f_post_norm_eps, norm_offset, stream);
             mk::residual_add(x, po, size_t(n) * size_t(H), stream);
 
-            mk::rms_centered(x, L.ffn_norm.as<bf16>(), nr, n, H, hp.f_norm_rms_eps, norm_offset, stream);
+            mk::rms_centered(x, L.ffn_norm.as<float>(), nr, n, H, hp.f_norm_rms_eps, norm_offset, stream);
             xh_src = nullptr;
             linear(L.ffn_gate, nr, gate_.as<bf16>(), n, xh_src, xh_basis);
             linear(L.ffn_up, nr, up_.as<bf16>(), n, xh_src, xh_basis);
             mk::swiglu(gate_.as<bf16>(), up_.as<bf16>(), mlp_.as<bf16>(), size_t(n) * size_t(FF), stream);
             xh_src = nullptr;
             linear(L.ffn_down, mlp_.as<bf16>(), pr, n, xh_src, xh_basis);
-            mk::rms_centered(pr, L.ffn_post_norm.as<bf16>(), po, n, H, hp.f_post_norm_eps, norm_offset, stream);
+            mk::rms_centered(pr, L.ffn_post_norm.as<float>(), po, n, H, hp.f_post_norm_eps, norm_offset, stream);
             mk::residual_add(x, po, size_t(n) * size_t(H), stream);
         }
 
         // Final output norm is not centered (offset = 0.0).
-        mk::rms_centered(x, out_norm_.as<bf16>(), x, n, H, hp.f_norm_rms_eps, 0.0f, stream);
+        mk::rms_centered(x, out_norm_.as<float>(), x, n, H, hp.f_norm_rms_eps, 0.0f, stream);
         if (!head) {
             return;
         }

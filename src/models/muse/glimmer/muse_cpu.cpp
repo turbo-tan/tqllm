@@ -126,11 +126,11 @@ MuseCpu::MuseCpu(const GgufFile & f) : f_(f), hp_(muse_parse_hparams(f)) {
         L.ffn_up = load(p + "ffn_up.weight");
         L.ffn_down = load(p + "ffn_down.weight");
         L.attn_norm = vec(p + "attn_norm.weight");
-        L.attn_post_norm = vec(p + "attn_post_norm.weight");
+        L.attn_post_norm = vec(f_.tensors.count(p + "post_attention_norm.weight") ? (p + "post_attention_norm.weight") : (p + "attn_post_norm.weight"));
         L.q_norm = vec(p + "attn_q_norm.weight");
         L.k_norm = vec(p + "attn_k_norm.weight");
         L.ffn_norm = vec(p + "ffn_norm.weight");
-        L.ffn_post_norm = vec(p + "ffn_post_norm.weight");
+        L.ffn_post_norm = vec(f_.tensors.count(p + "post_ffw_norm.weight") ? (p + "post_ffw_norm.weight") : (p + "ffn_post_norm.weight"));
     }
 
     inv_freq_swa_.resize(hp_.n_rot / 2u);

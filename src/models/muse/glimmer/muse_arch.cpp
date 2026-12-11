@@ -360,8 +360,27 @@ void muse_validate_gguf(const GgufFile & gguf) {
     const MuseHparams hp = muse_parse_hparams(gguf);
     const bool fused_qkv = muse_uses_fused_qkv(gguf, hp);
     const auto specs = muse_expected_tensors(hp, fused_qkv);
+    auto find_tensor = [&](const std::string & name) {
+        auto it = gguf.tensors.find(name);
+        if (it != gguf.tensors.end()) return it;
+        const auto p1 = name.find("attn_post_norm.weight");
+        if (p1 != std::string::npos) {
+            std::string alt = name;
+            alt.replace(p1, 21, "post_attention_norm.weight");
+            it = gguf.tensors.find(alt);
+            if (it != gguf.tensors.end()) return it;
+        }
+        const auto p2 = name.find("ffn_post_norm.weight");
+        if (p2 != std::string::npos) {
+            std::string alt = name;
+            alt.replace(p2, 20, "post_ffw_norm.weight");
+            it = gguf.tensors.find(alt);
+            if (it != gguf.tensors.end()) return it;
+        }
+        return gguf.tensors.end();
+    };
     for (const auto & spec : specs) {
-        auto it = gguf.tensors.find(spec.name);
+        auto it = find_tensor(spec.name);
         if (it == gguf.tensors.end()) {
             throw std::runtime_error("muse: missing required tensor " + spec.name);
         }

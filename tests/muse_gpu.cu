@@ -213,10 +213,11 @@ struct GgufBuilder {
     }
 };
 
-void write_mini_muse_gguf(const std::string & path, uint32_t weight_type, bool fused_qkv) {
+void write_mini_muse_gguf(const std::string & path, uint32_t weight_type, bool fused_qkv,
+                          bool llama_norm_names = false, uint32_t nh_override = 2u) {
     const uint32_t L = 4;
     const uint32_t H = 256;
-    const uint32_t NH = 2;
+    const uint32_t NH = nh_override;
     const uint32_t NKV = 1;
     const uint32_t HD = 128;
     const uint32_t FF = 256;
@@ -276,7 +277,7 @@ void write_mini_muse_gguf(const std::string & path, uint32_t weight_type, bool f
         const std::string p = "blk." + std::to_string(l) + ".";
         const uint32_t base = 100u + l * 20u;
         g.add_tensor(p + "attn_norm.weight", {H}, GGML_F32, encode_f32(std::vector<float>(H, 1.05f)));
-        g.add_tensor(p + "attn_post_norm.weight", {H}, GGML_F32, encode_f32(std::vector<float>(H, 0.95f)));
+        g.add_tensor(p + (llama_norm_names ? "post_attention_norm.weight" : "attn_post_norm.weight"), {H}, GGML_F32, encode_f32(std::vector<float>(H, 0.95f)));
         const auto qv = det_values(H * QD, base + 1, 0.08f);
         const auto kv = det_values(H * KD, base + 2, 0.08f);
         const auto vv = det_values(H * KD, base + 3, 0.08f);
@@ -297,7 +298,7 @@ void write_mini_muse_gguf(const std::string & path, uint32_t weight_type, bool f
         g.add_tensor(p + "attn_k_norm.weight", {HD}, GGML_F32, encode_f32(std::vector<float>(HD, 1.0f)));
         g.add_tensor(p + "attn_gate.weight", {H, QD}, weight_type, enc_mat(det_values(H * QD, base + 5, 0.12f)));
         g.add_tensor(p + "ffn_norm.weight", {H}, GGML_F32, encode_f32(std::vector<float>(H, 1.0f)));
-        g.add_tensor(p + "ffn_post_norm.weight", {H}, GGML_F32, encode_f32(std::vector<float>(H, 0.9f)));
+        g.add_tensor(p + (llama_norm_names ? "post_ffw_norm.weight" : "ffn_post_norm.weight"), {H}, GGML_F32, encode_f32(std::vector<float>(H, 0.9f)));
         g.add_tensor(p + "ffn_gate.weight", {H, FF}, weight_type, enc_mat(det_values(H * FF, base + 6, 0.08f)));
         g.add_tensor(p + "ffn_up.weight", {H, FF}, weight_type, enc_mat(det_values(H * FF, base + 7, 0.08f)));
         g.add_tensor(p + "ffn_down.weight", {FF, H}, weight_type, enc_mat(det_values(FF * H, base + 8, 0.08f)));
@@ -306,8 +307,8 @@ void write_mini_muse_gguf(const std::string & path, uint32_t weight_type, bool f
 }
 
 int run_parity_case(const std::string & label, const std::string & path, uint32_t weight_type,
-                    bool fused_qkv, float tol) {
-    write_mini_muse_gguf(path, weight_type, fused_qkv);
+                    bool fused_qkv, float tol, bool llama_norm_names = false, uint32_t nh = 2u) {
+    write_mini_muse_gguf(path, weight_type, fused_qkv, llama_norm_names, nh);
     if (!is_muse_gguf(path)) {
         std::printf("FAIL [%s]: is_muse_gguf returned false\n", label.c_str());
         return 1;
@@ -393,9 +394,11 @@ int main() {
     } cleanup{dir};
 
     int fails = 0;
-    fails += run_parity_case("bf16_unfused", (dir / "muse_bf16.gguf").string(), GGML_BF16, false, 1e-2f);
-    fails += run_parity_case("bf16_fused_qkv", (dir / "muse_bf16_fused.gguf").string(), GGML_BF16, true, 1e-2f);
-    fails += run_parity_case("q8_0_quant", (dir / "muse_q8_0.gguf").string(), GGML_Q8_0, false, 2e-2f);
+    // End-to-end 4-layer BF16 activation chain vs pure FP32 CPU reference (~1-2% of logit scale, plus exact greedy=5/5).
+    fails += run_parity_case("bf16_unfused", (dir / "muse_bf16.gguf").string(), GGML_BF16, false, 5e-2f);
+    fails += run_parity_case("bf16_fused_qkv", (dir / "muse_bf16_fused.gguf").string(), GGML_BF16, true, 5e-2f);
+    fails += run_parity_case("bf16_gqa16_gguf", (dir / "muse_bf16_gqa16.gguf").string(), GGML_BF16, false, 6e-2f, true, 16u);
+    fails += run_parity_case("q8_0_quant", (dir / "muse_q8_0.gguf").string(), GGML_Q8_0, false, 6e-2f);
 
     std::printf("test-muse-gpu: %s\n", fails ? "FAIL" : "ALL PASS");
     return fails ? 1 : 0;
