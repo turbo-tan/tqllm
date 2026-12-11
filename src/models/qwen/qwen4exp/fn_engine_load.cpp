@@ -146,7 +146,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         FitqAdmission a;
         a.has_mma = tqllm::has_mma_m16n8();
         a.mixed_shards = !(f.ggufs.size() == 1 && fitq::is_fitq_source(f.ggufs[0]));
-        a.multi_gpu = bool(options.split) || bool(options.ep);
+        a.split_experts = bool(options.ep);
         a.multi_slot = nslots != 1;
         a.external_draft = !f.mtp.empty() || !f.dflash.empty() || f.self_spec;
         a.unsupported_manifest = !f.hot_map_path.empty() || !f.cold_store_path.empty() || !f.loop_adapter.empty();
@@ -830,7 +830,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
       // (needs the prepacked expert file: a GB10 build keeps every expert resident and has none)
       // (--split layer: this rank's first layer; layer 0 has no bank on rank 1, and both ranks must run the same steps)
       const int l0 = run.split ? int(run.lr.lo) : 0;
-      int packed = (f.cache->has_layout(l0) && f.cache->bank_layout(l0).streamable()) ||
+      const bool l0_a8 = f.cache->has_layout(l0) && f.cache->bank_mat(l0, 0).fmt && f.cache->bank_mat(l0, 0).fmt->has_expert_a8();
+      int packed = (f.cache->has_layout(l0) && (f.cache->bank_layout(l0).streamable() || l0_a8)) ||
                    (!run.split && f.cache->bank_ready(l0) && f.cache->slots(l0) >= c.experts) ? 1 : 0;
       if (run.split) DecodeModel::split_min(*run.split, &packed);
       if (tqllm::flashnext::warm_prefill_chunk({packed})) {

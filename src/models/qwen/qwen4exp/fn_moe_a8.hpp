@@ -47,7 +47,23 @@ inline void Checkpoint::project_a8_dense(const std::string & name, const float *
 // A later graph bucket may use an A8 projection that startup's short warm-up did
 // not need. Upload its Mat and signs before any capture.
 inline void Checkpoint::preload_a8_mats() const {
+    auto trunk_layer_of = [](const std::string & name, int layers) -> int {
+        if (name.rfind("blk.", 0) != 0) return -1;
+        const size_t dot = name.find('.', 4);
+        if (dot == std::string::npos || dot == 4) return -1;
+        int l = 0;
+        for (size_t k = 4; k < dot; ++k) {
+            if (name[k] < '0' || name[k] > '9') return -1;
+            l = l * 10 + (name[k] - '0');
+            if (l >= layers) return -1;
+        }
+        return l;
+    };
     for (const auto & [name, i] : owners_) {
+        if (run.split) {
+            const int l = trunk_layer_of(name, config.layers);
+            if (l >= 0 && !run.lr.owns(uint32_t(l))) continue;
+        }
         const auto & t = files_[i]->file().tensors.at(name);
         const auto * format = weight_format(t.type);
         if (!format || !format->has_a8()) continue;
@@ -68,6 +84,7 @@ inline void Checkpoint::preload_a8_gate_inputs() const {
     std::vector<A8GateInput> inputs(nlayers);
     bool any = false;
     for (size_t l = 0; l < nlayers; ++l) {
+        if (run.split && int(l) < config.layers && !run.lr.owns(uint32_t(l))) continue;
         const uint32_t etype = expert_type(int(l), 0);
         const auto * ef = expert_weight_format(etype);
         if (!ef || !ef->has_expert_a8()) continue;

@@ -120,8 +120,9 @@ int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * 
         return -1;
     };
     if (spec && first_prompt_token < 0 && !kv_dev) return eager("MTP K/V tail on the host");
+    const bool split_blocks_mtp = bool(cp.run.split) && !(cp.run.head_only && cp.run.last_rank);
     if (!spec || !tqllm::flashnext::mtp_graph_ok(n, G::kMaxN, first_prompt_token >= 0, g_arena && !g_persistent, cp.rt.hot_map != nullptr,
-                                                 bool(cp.run.split), embd_ready, kv_dev, mtp_att.len,
+                                                 split_blocks_mtp, embd_ready, kv_dev, mtp_att.len,
                                                  mtp_cap, g.fail))
         return spec && first_prompt_token < 0 && n <= G::kMaxN ? eager(g.fail ? "an earlier capture failed" : "no arena, hot/cold, --split, no device embedding table or no K/V room") : -1;
     const int sparse_from = std::max(2048, cp.run.qsa_from);
@@ -389,8 +390,9 @@ bool DecodeModel::mtp_batch_async(const std::vector<int> & tokens, const float *
     const size_t v_rb = mtp_att.v ? mtp_att.v->bytes / size_t(mtp_cap) : 0;
     const bool kv_dev = mtp_att.k && mtp_att.v && mtp_att.k->range_on_device(k_rb, mtp_att.len, tail_end) &&
                         mtp_att.v->range_on_device(v_rb, mtp_att.len, tail_end);
+    const bool split_blocks_mtp = bool(cp.run.split) && !(cp.run.head_only && cp.run.last_rank);
     if (!kv_dev || !tqllm::flashnext::mtp_graph_ok(n, G::kMaxN, false, g_arena && !g_persistent, cp.rt.hot_map != nullptr,
-                                                  bool(cp.run.split), embd_ready, kv_dev, mtp_att.len,
+                                                  split_blocks_mtp, embd_ready, kv_dev, mtp_att.len,
                                                   mtp_cap, g.fail))
         return false;
     std::vector<int> slot_tmp;

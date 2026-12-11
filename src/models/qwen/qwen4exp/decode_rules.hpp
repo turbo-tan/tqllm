@@ -1903,7 +1903,7 @@ inline bool rebuild_mtp_bank(bool bank_ready, bool full_bank, int cache_slots, i
 struct FitqAdmission {
     bool has_mma = true;
     bool mixed_shards = false;
-    bool multi_gpu = false;
+    bool split_experts = false;
     bool multi_slot = false;
     bool external_draft = false;
     bool unsupported_manifest = false;
@@ -1911,8 +1911,8 @@ struct FitqAdmission {
 inline const char * fitq_admission_error(const FitqAdmission & a) {
     if (!a.has_mma) return "FITQ inference requires sm_80 or newer; use the TQ_XS GGUF";
     if (a.mixed_shards) return "FITQ cannot be mixed with GGUF shards";
-    if (a.multi_gpu) return "FITQ requires one GPU";
-    if (a.multi_slot) return "FITQ requires one slot on one GPU";
+    if (a.split_experts) return "FITQ does not support --split experts yet";
+    if (a.multi_slot) return "FITQ requires one slot (--np 1)";
     if (a.external_draft) return "FITQ does not support external drafters or --self-spec yet";
     if (a.unsupported_manifest) return "FITQ does not support hot/cold expert manifests or loop adapters; serve the FITQ folder directly";
     return nullptr;

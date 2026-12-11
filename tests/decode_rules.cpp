@@ -1358,8 +1358,8 @@ int main() {
         check(fitq_admission_error(a) != nullptr, "FITQ refuses pre-sm_80");
         a = FitqAdmission{}; a.mixed_shards = true;
         check(fitq_admission_error(a) != nullptr, "FITQ refuses mixed GGUF shards");
-        a = FitqAdmission{}; a.multi_gpu = true;
-        check(fitq_admission_error(a) != nullptr, "FITQ refuses multi-GPU");
+        a = FitqAdmission{}; a.split_experts = true;
+        check(fitq_admission_error(a) != nullptr, "FITQ refuses --split experts");
         a = FitqAdmission{}; a.multi_slot = true;
         check(fitq_admission_error(a) != nullptr, "FITQ refuses multi-slot");
         a = FitqAdmission{}; a.external_draft = true;
