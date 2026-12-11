@@ -82,11 +82,10 @@ void FlashNextEngine::refill_borrowed(bool before_catchup) {
         const size_t need = (mc->bank_ready(L) && mc->slots() >= mc->experts()) ? (size_t(256) << 20) : (f_.mtp_bank_bytes + (size_t(256) << 20));
         if (tqllm::flashnext::rebuild_mtp_bank(mc->bank_ready(L), mc->full_bank(L, slot_of), mc->slots(), mc->experts(),
                                                tqllm::device_free_bytes(), need)) {
-            mc->clear();
+            mc->clear(); ++f_.cp->rt.bank_epoch;  // graphs holding the old bank's pointers are re-captured
             std::vector<int> ids(size_t(mc->experts()));
             for (size_t e = 0; e < ids.size(); ++e) ids[e] = int(e);
             (void) mc->prepare(L, ids); mc->wait_misses(); ck(cudaDeviceSynchronize());
-            ++f_.cp->rt.bank_epoch;  // graphs holding the old bank's pointers are re-captured
             std::fprintf(stderr, "tqllm: MTP bank rebuilt with all %d experts after the prompt\n", mc->experts());
         }
     }
@@ -450,6 +449,7 @@ bool FlashNextEngine::abort_prefill(tqllm::TpComm * agreed_split) {
                 std::vector<int> ids(size_t(std::min(mc->plan_slots(L), mc->experts())));
                 for (size_t e = 0; e < ids.size(); ++e) ids[e] = int(e);
                 (void) mc->prepare(L, ids); mc->wait_misses(); ck(cudaDeviceSynchronize());
+                ++f_.cp->rt.bank_epoch;
             }
         }
         refill_borrowed();
@@ -1140,7 +1140,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             ? std::min(chunk, 4096) : block;
         if (!(checkpoint.gpu_embd_q5k() && m->gpu_ple_active() && cur_imgs.empty()))
             m->prepare_next(std::vector<int>(ids.begin() + P0, ids.begin() + chunk_end(P0, rows)));
-        if (T > chunk && (borrow_all || clear_mtp_for_resident || plan.release > 0) && f_.mtp_cache) f_.mtp_cache->clear();  // multi-chunk borrow clears MTP bank
+        if (T > chunk && (borrow_all || clear_mtp_for_resident || plan.release > 0) && f_.mtp_cache) {
+            f_.mtp_cache->clear(); ++f_.cp->rt.bank_epoch;  // kept MTP graphs hold the old bank's pointers
+        }
         tqllm::BankLedger::Ops ops;
         ops.lru_layers = [this] { return f_.cache->banks_lru(); };
         ops.bank_bytes = [this](int l) { return f_.cache->bank_bytes(l); };
@@ -1235,7 +1237,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (const size_t back = (turn ? turn_lm : kv_back_for_prompt(T, chunk)) ? S().model_->kv_to_device() : 0)
             std::fprintf(stderr, "tqllm: attention KV: %.0f MB back on the device for this prompt\n", back / 1048576.0);
         if (host_res) {
-            if (S().ledger_ && !S().ledger_->borrowed_layers().empty() && f_.mtp_cache) f_.mtp_cache->clear();
+            if (S().ledger_ && !S().ledger_->borrowed_layers().empty() && f_.mtp_cache) {
+                f_.mtp_cache->clear(); ++f_.cp->rt.bank_epoch;
+            }
             if (need_mtp && tqllm::flashnext::prefill_residuals_on_host(head, chunk) && f_.res_host_cap < size_t(P) * W) {
                 if (f_.res_host) ck(cudaFreeHost(f_.res_host));
                 f_.res_host = nullptr; f_.res_host_cap = 0;

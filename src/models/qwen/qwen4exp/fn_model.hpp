@@ -267,6 +267,7 @@ struct DecodeModel {
         std::unique_ptr<Device<uint32_t>> d_pack, d_chain_packs;
         std::unique_ptr<tqllm_cuda::QsaBatchScratch> qsa_batch;
         int * h_toks = nullptr, * h_pos = nullptr, * h_pos_chain = nullptr;
+        float * h_de = nullptr;
         uint32_t * h_pack = nullptr, * h_chain_packs = nullptr;
         std::set<std::tuple<int, int, int>> seen, chain_seen;  // a key's first call runs eager (lazy device tables are built outside a capture)
         std::map<std::tuple<int, int, int>, cudaGraphExec_t> execs, chain_execs;
@@ -280,7 +281,9 @@ struct DecodeModel {
         }
         ~MtpGraphs() {
             clear();
+            if (h_toks || h_de || h_pos || h_pack || h_pos_chain || h_chain_packs) cudaStreamSynchronize(cudaStreamPerThread);
             if (h_toks) cudaFreeHost(h_toks);
+            if (h_de) cudaFreeHost(h_de);
             if (h_pos) cudaFreeHost(h_pos);
             if (h_pack) cudaFreeHost(h_pack);
             if (h_pos_chain) cudaFreeHost(h_pos_chain);
@@ -374,6 +377,9 @@ struct DecodeModel {
         full_graphs.epoch = cp.rt.bank_epoch;
         full_graphs.kv_epoch = cp.rt.kv_epoch;
         full_graphs.arena_base = arena;
+        if (tqllm::flashnext::keep_mtp_graphs(!mtp_graphs.execs.empty() || !mtp_graphs.chain_execs.empty(),
+                                              mtp_graphs.epoch, cp.rt.bank_epoch, mtp_graphs.arena_base, arena))
+            mtp_graphs.kv_epoch = cp.rt.kv_epoch;
     }
     // every buffer address a captured full-step or MTP graph may hold (the graphs are keyed by row count and position
     // bucket only): a kept model whose buffers moved re-captures

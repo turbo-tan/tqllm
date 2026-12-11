@@ -4,36 +4,90 @@
 #include "core/device_caps.hpp"
 #include "decode_rules.hpp"
 
+namespace {
+std::vector<float> gather_token_embd(const Checkpoint & cp, const int * tokens, int n) {
+    std::vector<uint64_t> rows(tokens, tokens + n);
+    return cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
+}
+
+void project_mtp_eh(const Checkpoint & cp, const std::string & nx,
+                    const float * en, const float * hn, float * residual,
+                    int n, float * cat_buf = nullptr) {
+    const int h = cp.config.hidden, hc = cp.config.hc;
+    if (cp.mtp_split_eh) {
+        Device<float> e_out(size_t(n) * h);
+        cp.project(nx + "eh_proj_embd.weight", en, e_out.p, h, h, n);
+        cp.project(nx + "eh_proj_hidden.weight", hn, residual, h, h, n * hc);
+        tqllm_cuda::fn_add_broadcast_f32(e_out.p, residual, h, hc, n, nullptr);
+        return;
+    }
+    std::unique_ptr<Device<float>> owned_cat;
+    float * cat = cat_buf;
+    if (!cat) {
+        owned_cat = std::make_unique<Device<float>>(size_t(n) * hc * 2 * h);
+        cat = owned_cat->p;
+    }
+    for (int sidx = 0; sidx < hc; ++sidx)
+        ck(cudaMemcpy2DAsync(cat + size_t(sidx) * 2 * h, size_t(hc) * 2 * h * sizeof(float), en, size_t(h) * sizeof(float),
+                             size_t(h) * sizeof(float), size_t(n), cudaMemcpyDeviceToDevice, nullptr));
+    ck(cudaMemcpy2DAsync(cat + h, size_t(2) * h * sizeof(float), hn, size_t(h) * sizeof(float), size_t(h) * sizeof(float),
+                         size_t(n) * hc, cudaMemcpyDeviceToDevice, nullptr));
+    cp.project(nx + "eh_proj.weight", cat, residual, 2 * h, h, n * hc);
+}
+
+template <class Upload>
+void mtp_project_eh_input(const Checkpoint & cp, const std::string & nx, const int * tokens, int n,
+                          const float * h_rows, float * residual, bool allow_fuse, Upload && upload_de) {
+    const int h = cp.config.hidden, hc = cp.config.hc;
+    if (!cp.mtp_split_eh && allow_fuse && cp.gpu_embd_q5k() && h <= 4096 && (h % 256) == 0) {
+        Device<float> cat(size_t(n) * hc * 2 * h);
+        Device<int> dtok(n);
+        ck(cudaMemcpy(dtok.p, tokens, size_t(n) * sizeof(int), cudaMemcpyHostToDevice));
+        if (tqllm_cuda::fn_mtp_embed_hnorm_cat(cp.gpu_embd_q5k(), dtok.p, h_rows,
+                                               cp.dense_device(nx + "enorm.weight"), cp.dense_device(nx + "hnorm.weight"),
+                                               cat.p, h, hc, n, cp.gpu_embd_vocab(), float(cp.epsilon), nullptr)) {
+            cp.project(nx + "eh_proj.weight", cat.p, residual, 2 * h, h, n * hc);
+            return;
+        }
+    }
+    Device<float> de(size_t(n) * h), en(size_t(n) * h), hn(size_t(n) * hc * h);
+    upload_de(de);
+    tqllm_cuda::hc_norm(de.p, cp.dense_device(nx + "enorm.weight"), en.p, h, 1, n, float(cp.epsilon), nullptr);
+    tqllm_cuda::hc_norm(h_rows, cp.dense_device(nx + "hnorm.weight"), hn.p, h, hc, n, float(cp.epsilon), nullptr);
+    project_mtp_eh(cp, nx, en.p, hn.p, residual, n);
+}
+
+void upload_mtp_graph_inputs(const Checkpoint & cp, DecodeModel::MtpGraphs & g,
+                             const std::vector<int> & tokens, const float * h_rows, int pos) {
+    const int n = int(tokens.size()), h = cp.config.hidden, width = h * cp.config.hc;
+    require(n > 0 && n <= DecodeModel::MtpGraphs::kMaxN, "MTP graph input count out of range");
+    *g.h_pos = pos;
+    if (cp.gpu_embd_q5k()) {
+        std::copy(tokens.begin(), tokens.end(), g.h_toks);
+        ck(cudaMemcpyAsync(g.d_toks->p, g.h_toks, size_t(n) * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
+    } else {
+        const auto embedding = gather_token_embd(cp, tokens.data(), n);
+        require(embedding.size() == size_t(n) * size_t(h), "MTP graph embedding size differs");
+        std::memcpy(g.h_de, embedding.data(), embedding.size() * sizeof(float));
+        ck(cudaMemcpyAsync(g.d_de->p, g.h_de, embedding.size() * sizeof(float), cudaMemcpyHostToDevice, cudaStreamPerThread));
+    }
+    ck(cudaMemcpyAsync(g.d_pos->p, g.h_pos, sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
+    ck(cudaMemcpyAsync(g.d_hin->p, h_rows, size_t(n) * width * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+}
+}  // namespace
+
 int DecodeModel::mtp_batch(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token) {
     require(mtp_experts, "MTP not loaded (--mtp)");
     const int n = int(tokens.size()), L = c.layers;
     const std::string nx = "blk." + std::to_string(L) + ".nextn.";
     if (const int r = mtp_batch_graph(tokens, h_rows, first_prompt_token); r >= 0) return r;
-    Device<float> cat(size_t(n) * c.hc * 2 * h);
-    bool fused_cat = false;
-    if (first_prompt_token < 0 && cp.gpu_embd_q5k() && h <= 4096 && (h % 256) == 0) {
-        Device<int> dtok(n);
-        dtok.put(tokens);
-        fused_cat = tqllm_cuda::fn_mtp_embed_hnorm_cat(cp.gpu_embd_q5k(), dtok.p, h_rows,
-                                                       cp.dense_device(nx + "enorm.weight"), cp.dense_device(nx + "hnorm.weight"),
-                                                       cat.p, h, c.hc, n, cp.gpu_embd_vocab(), float(cp.epsilon), nullptr);
-    }
-    if (!fused_cat) {
-        std::vector<uint64_t> rows(tokens.begin(), tokens.end());
-        auto embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
+    auto residual = std::make_unique<Device<float>>(size_t(n) * width);
+    mtp_project_eh_input(cp, nx, tokens.data(), n, h_rows, residual->p, first_prompt_token < 0, [&](Device<float> & de) {
+        auto embedding = gather_token_embd(cp, tokens.data(), n);
         if (first_prompt_token >= 0)
             tqllm::flashnext::replace_image_embedding_rows(embedding, img_rows, img_emb, size_t(h), first_prompt_token);
-        Device<float> de(embedding.size()), en(embedding.size()), hn(size_t(n) * width); de.put(embedding);
-        tqllm_cuda::hc_norm(de.p, cp.dense_device(nx + "enorm.weight"), en.p, h, 1, n, float(cp.epsilon), nullptr);
-        tqllm_cuda::hc_norm(h_rows, cp.dense_device(nx + "hnorm.weight"), hn.p, h, c.hc, n, float(cp.epsilon), nullptr);
-        for (int sidx = 0; sidx < c.hc; ++sidx)
-            ck(cudaMemcpy2DAsync(cat.p + size_t(sidx) * 2 * h, size_t(c.hc) * 2 * h * sizeof(float), en.p, size_t(h) * sizeof(float),
-                                 size_t(h) * sizeof(float), size_t(n), cudaMemcpyDeviceToDevice, nullptr));
-        ck(cudaMemcpy2DAsync(cat.p + h, size_t(2) * h * sizeof(float), hn.p, size_t(h) * sizeof(float), size_t(h) * sizeof(float),
-                             size_t(n) * c.hc, cudaMemcpyDeviceToDevice, nullptr));
-    }
-    auto residual = std::make_unique<Device<float>>(size_t(n) * width);
-    cp.project(nx + "eh_proj.weight", cat.p, residual->p, 2 * h, h, n * c.hc);
+        de.put(embedding);
+    });
     layer_forward(L, residual, n, nullptr, &mtp_att, *mtp_experts);
     ck(cudaMemcpyAsync(mtp_h->p, residual->p + size_t(n - 1) * width, size_t(width) * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
     Device<float> norm{size_t(width)}, out{size_t(h)};
@@ -47,8 +101,10 @@ int DecodeModel::mtp_batch(const std::vector<int> & tokens, const float * h_rows
 // buffers, the embedding rows are gathered on the device, and one readback brings the draft and its peak. -1: not taken
 // (the eager path runs). Each key's first call runs eager so lazy device tables are built outside a capture.
 int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token) {
+    if (tqllm::flashnext::eager_graph_debug()) return -1;
     using G = MtpGraphs;
     const int n = int(tokens.size()), L = c.layers;
+    const bool embd_ready = cp.gpu_embd_q5k() != nullptr || cp.mtp_split_eh;
     auto & g = mtp_graphs;
     const bool sparse = mtp_att.len + n > std::max(2048, cp.run.qsa_from);
     const int mtp_cap = kv_cap(mtp_att, kv_capacity);
@@ -65,7 +121,7 @@ int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * 
     };
     if (spec && first_prompt_token < 0 && !kv_dev) return eager("MTP K/V tail on the host");
     if (!spec || !tqllm::flashnext::mtp_graph_ok(n, G::kMaxN, first_prompt_token >= 0, g_arena && !g_persistent, cp.rt.hot_map != nullptr,
-                                                 bool(cp.run.split), cp.gpu_embd_q5k() != nullptr, kv_dev, mtp_att.len,
+                                                 bool(cp.run.split), embd_ready, kv_dev, mtp_att.len,
                                                  mtp_cap, g.fail))
         return spec && first_prompt_token < 0 && n <= G::kMaxN ? eager(g.fail ? "an earlier capture failed" : "no arena, hot/cold, --split, no device embedding table or no K/V room") : -1;
     const int sparse_from = std::max(2048, cp.run.qsa_from);
@@ -99,22 +155,25 @@ int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * 
         if (!g.d_toks) g.d_toks = std::make_unique<Device<int>>(MN);
         if (!g.d_pos) g.d_pos = std::make_unique<Device<int>>(1);
         if (!g.d_hin) g.d_hin = std::make_unique<Device<float>>(size_t(MN) * width);
-        if (h > 4096 || (h % 256)) {
+        if (h > 4096 || (h % 256) || cp.mtp_split_eh) {
             if (!g.d_de) g.d_de = std::make_unique<Device<float>>(size_t(MN) * h);
             if (!g.d_en) g.d_en = std::make_unique<Device<float>>(size_t(MN) * h);
             if (!g.d_hn) g.d_hn = std::make_unique<Device<float>>(size_t(MN) * width);
         }
-        if (!g.d_cat) g.d_cat = std::make_unique<Device<float>>(size_t(MN) * c.hc * 2 * h);
+        if (!cp.mtp_split_eh && !g.d_cat) g.d_cat = std::make_unique<Device<float>>(size_t(MN) * c.hc * 2 * h);
         if (!g.d_res) g.d_res = std::make_unique<Device<float>>(size_t(MN) * width);
         if (!g.pp) g.pp = std::make_unique<Device<float>>(size_t(MN) * width);
         if (!g.d_norm) g.d_norm = std::make_unique<Device<float>>(size_t(width));
         if (!g.d_out) g.d_out = std::make_unique<Device<float>>(size_t(h));
         if (!g.d_head_in) g.d_head_in = std::make_unique<Device<__half>>(size_t(h));
+        if (cp.draft_vocab()) { (void) cp.draft_head_resident(); (void) cp.draft_vocab_device(); }
+        else (void) cp.head_resident();
         if (!g.d_logits || g.d_logits->count < size_t(cp.draft_head_rows())) g.d_logits = std::make_unique<Device<float>>(size_t(cp.draft_head_rows()));
         if (!g.d_pack) g.d_pack = std::make_unique<Device<uint32_t>>(2 + tqllm_cuda::kFnSoftmaxPeakScratch);
         if (!g.h_toks) ck(cudaHostAlloc(&g.h_toks, size_t(MN) * sizeof(int), cudaHostAllocDefault));
         if (!g.h_pos) ck(cudaHostAlloc(&g.h_pos, sizeof(int), cudaHostAllocDefault));
         if (!g.h_pack) ck(cudaHostAlloc(&g.h_pack, 2 * sizeof(uint32_t), cudaHostAllocDefault));
+        if (!cp.gpu_embd_q5k() && !g.h_de) ck(cudaHostAlloc(&g.h_de, size_t(MN) * size_t(h) * sizeof(float), cudaHostAllocDefault));
         if (mtp_att.qsa) {
             mtp_att.qsa->reserve_dpos(MN, cudaStreamPerThread);
             mtp_att.qsa->prepare_rope(std::max(mtp_att.len + n + 64, kv_capacity + 64), cudaStreamPerThread);
@@ -125,11 +184,7 @@ int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * 
             if (!g.qsa_batch->lean) { g.fail = true; return eager("QSA batch scratch not lean"); }
         }
     }
-    std::copy(tokens.begin(), tokens.end(), g.h_toks);
-    *g.h_pos = mtp_att.len;
-    ck(cudaMemcpyAsync(g.d_toks->p, g.h_toks, size_t(n) * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
-    ck(cudaMemcpyAsync(g.d_pos->p, g.h_pos, sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
-    ck(cudaMemcpyAsync(g.d_hin->p, h_rows, size_t(n) * width * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    upload_mtp_graph_inputs(cp, g, tokens, h_rows, mtp_att.len);
     auto finish = [&]() {
         ck(cudaMemcpyAsync(g.h_pack, g.d_pack->p, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
         ple_gather_queued();  // the next block's PLE rows while this step runs on the GPU
@@ -144,22 +199,20 @@ int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * 
         if (mtp_att.qsa) mtp_att.qsa->advance_dpos(n);
         return finish();
     }
-    const std::string nx = "blk." + std::to_string(L) + ".nextn.";
+        const std::string nx = "blk." + std::to_string(L) + ".nextn.";
         ck(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
-        if (!tqllm_cuda::fn_mtp_embed_hnorm_cat(cp.gpu_embd_q5k(), g.d_toks->p, g.d_hin->p,
-                                                cp.dense_device(nx + "enorm.weight"), cp.dense_device(nx + "hnorm.weight"),
-                                                g.d_cat->p, h, c.hc, n, cp.gpu_embd_vocab(), float(cp.epsilon), nullptr)) {
-            tqllm_cuda::fn_gather_q5k_rows_f32(cp.gpu_embd_q5k(), g.d_toks->p, g.d_de->p, h, n, cp.gpu_embd_vocab(), nullptr);
+        auto residual = std::make_unique<Device<float>>(Device<float>::View{}, g.d_res->p, size_t(n) * width);
+        if (!cp.mtp_split_eh && tqllm_cuda::fn_mtp_embed_hnorm_cat(cp.gpu_embd_q5k(), g.d_toks->p, g.d_hin->p,
+                                                                   cp.dense_device(nx + "enorm.weight"), cp.dense_device(nx + "hnorm.weight"),
+                                                                   g.d_cat->p, h, c.hc, n, cp.gpu_embd_vocab(), float(cp.epsilon), nullptr)) {
+            cp.project(nx + "eh_proj.weight", g.d_cat->p, residual->p, 2 * h, h, n * c.hc);
+        } else {
+            if (cp.gpu_embd_q5k())
+                tqllm_cuda::fn_gather_q5k_rows_f32(cp.gpu_embd_q5k(), g.d_toks->p, g.d_de->p, h, n, cp.gpu_embd_vocab(), nullptr);
             tqllm_cuda::hc_norm(g.d_de->p, cp.dense_device(nx + "enorm.weight"), g.d_en->p, h, 1, n, float(cp.epsilon), nullptr);
             tqllm_cuda::hc_norm(g.d_hin->p, cp.dense_device(nx + "hnorm.weight"), g.d_hn->p, h, c.hc, n, float(cp.epsilon), nullptr);
-            for (int sidx = 0; sidx < c.hc; ++sidx)
-                ck(cudaMemcpy2DAsync(g.d_cat->p + size_t(sidx) * 2 * h, size_t(c.hc) * 2 * h * sizeof(float), g.d_en->p, size_t(h) * sizeof(float),
-                                     size_t(h) * sizeof(float), size_t(n), cudaMemcpyDeviceToDevice, nullptr));
-            ck(cudaMemcpy2DAsync(g.d_cat->p + h, size_t(2) * h * sizeof(float), g.d_hn->p, size_t(h) * sizeof(float), size_t(h) * sizeof(float),
-                                 size_t(n) * c.hc, cudaMemcpyDeviceToDevice, nullptr));
+            project_mtp_eh(cp, nx, g.d_en->p, g.d_hn->p, residual->p, n, g.d_cat ? g.d_cat->p : nullptr);
         }
-        auto residual = std::make_unique<Device<float>>(Device<float>::View{}, g.d_res->p, size_t(n) * width);
-        cp.project(nx + "eh_proj.weight", g.d_cat->p, residual->p, 2 * h, h, n * c.hc);
         layer_forward_step(L, residual, n, nullptr, &mtp_att, *mtp_experts, nullptr, nullptr, true, g.d_pos->p, pos_bucket, g.pp->p,
                            sparse ? g.qsa_batch.get() : nullptr);
         ck(cudaMemcpyAsync(mtp_h->p, residual->p + size_t(n - 1) * width, size_t(width) * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
@@ -199,6 +252,7 @@ int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * 
         if (cg) { cudaGraphDestroy(cg); cg = nullptr; }
         if (exec) { cudaGraphExecDestroy(exec); exec = nullptr; }
         cudaGetLastError();
+        (void) cudaStreamSynchronize(cudaStreamPerThread);
         g_arena->used = arena_used;
         mtp_att.len = saved_len;
         if (mtp_att.qsa && mtp_att.qsa->size() != saved_qsa) mtp_att.qsa->truncate(saved_qsa);
@@ -240,18 +294,9 @@ void DecodeModel::mtp_kv_prefill(const std::vector<int> & tokens, const float * 
     struct OnePass { bool & f; OnePass(bool & g, bool v) : f(g) { f = v; } ~OnePass() { f = false; } } one_pass{cp.rt.dhc.one_pass, n <= 2048};
     for (int d = 0; d < n; d += 2048) {
         const int m = std::min(2048, n - d); ArenaMark scratch;
-        Device<float> cat(size_t(m) * c.hc * 2 * h), res(size_t(m) * width);
-        bool fused_cat = false;
-        if (!emb && img_rows.empty() && cp.gpu_embd_q5k() && h <= 4096 && (h % 256) == 0) {
-            Device<int> dtok(m);
-            std::vector<int> htok(tokens.begin() + d, tokens.begin() + d + m);
-            dtok.put(htok);
-            fused_cat = tqllm_cuda::fn_mtp_embed_hnorm_cat(cp.gpu_embd_q5k(), dtok.p, h_rows + size_t(d) * width,
-                                                           cp.dense_device(nx + "enorm.weight"), cp.dense_device(nx + "hnorm.weight"),
-                                                           cat.p, h, c.hc, m, cp.gpu_embd_vocab(), float(cp.epsilon), nullptr);
-        }
-        if (!fused_cat) {
-            Device<float> de(size_t(m) * h), en(size_t(m) * h), hn(size_t(m) * width);
+        Device<float> res(size_t(m) * width);
+        mtp_project_eh_input(cp, nx, tokens.data() + d, m, h_rows + size_t(d) * width, res.p,
+                             !emb && img_rows.empty(), [&](Device<float> & de) {
             if (emb) {
                 // through a pinned double buffer, queued on the stream: a pageable cudaMemcpy of each 2048-row block held the host
                 // until the GPU drained (32K prompt: 16 x 7 ms of the 0.5 s between the first token and decode)
@@ -262,20 +307,11 @@ void DecodeModel::mtp_kv_prefill(const std::vector<int> & tokens, const float * 
                 ck(cudaMemcpyAsync(de.p, pin[b], size_t(m) * h * sizeof(float), cudaMemcpyHostToDevice, nullptr));
                 ck(cudaEventRecord(done[b], nullptr));
             } else {
-                std::vector<uint64_t> ids(tokens.begin() + d, tokens.begin() + d + m);
-                auto embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", ids);
+                auto embedding = gather_token_embd(cp, tokens.data() + d, m);
                 tqllm::flashnext::replace_image_embedding_rows(embedding, img_rows, img_emb, size_t(h), first_prompt_token + d);
                 de.put(embedding);
             }
-            tqllm_cuda::hc_norm(de.p, cp.dense_device(nx + "enorm.weight"), en.p, h, 1, m, float(cp.epsilon), nullptr);
-            tqllm_cuda::hc_norm(h_rows + size_t(d) * width, cp.dense_device(nx + "hnorm.weight"), hn.p, h, c.hc, m, float(cp.epsilon), nullptr);
-            for (int sidx = 0; sidx < c.hc; ++sidx)
-                ck(cudaMemcpy2DAsync(cat.p + size_t(sidx) * 2 * h, size_t(c.hc) * 2 * h * sizeof(float), en.p, size_t(h) * sizeof(float),
-                                     size_t(h) * sizeof(float), size_t(m), cudaMemcpyDeviceToDevice, nullptr));
-            ck(cudaMemcpy2DAsync(cat.p + h, size_t(2) * h * sizeof(float), hn.p, size_t(h) * sizeof(float), size_t(h) * sizeof(float),
-                                 size_t(m) * c.hc, cudaMemcpyDeviceToDevice, nullptr));
-        }
-        cp.project(nx + "eh_proj.weight", cat.p, res.p, 2 * h, h, m * c.hc);
+        });
         // the attention input as layer_forward makes it (hc_attn norm + mix)
         const bool hc_rs = tqllm::hc_row_scales_only(m, cp.is_bf16(prefix + "hc_attn_down.weight"), cp.is_bf16(prefix + "hc_attn_inject.weight"));
         Device<float> norm(hc_rs ? 1 : size_t(width) * m), mixed(size_t(h) * m), inject(size_t(c.hc) * m);
@@ -285,6 +321,7 @@ void DecodeModel::mtp_kv_prefill(const std::vector<int> & tokens, const float * 
         else tqllm_cuda::hc_norm_bf16(res.p, attn_gamma, norm.p, normb.p, h, c.hc, m, float(cp.epsilon), nullptr);
         mix_device(cp, prefix + "hc_attn_", norm.p, m, mixed.p, inject.p, normb.p, hc_rs ? res.p : nullptr, hc_rs ? rs->p : nullptr, hc_rs ? attn_gamma : nullptr);
         Device<float> k(size_t(m) * row), v(size_t(m) * row), kn(size_t(m) * row);
+        const FnSharedA8 shared_a8_kv(cp, prefix, "attn_k.weight", "attn_v.weight", mixed.p, m);
         {
             const Checkpoint::SharedInput shared_in(cp, mixed.p, size_t(m) * h);
             cp.project(prefix + "attn_k.weight", mixed.p, k.p, h, kvh * ad, m);
@@ -317,30 +354,10 @@ int DecodeModel::mtp_prefill(const std::vector<int> & tokens, const float * h_ro
     { PersistentAlloc keep; residual = std::make_unique<Device<float>>(size_t(n) * width); }
     {
         ArenaMark scratch;
-        Device<float> cat(size_t(n) * c.hc * 2 * h);
-        bool fused_cat = false;
-        if (!emb && cp.gpu_embd_q5k() && h <= 4096 && (h % 256) == 0) {
-            Device<int> dtok(n);
-            dtok.put(tokens);
-            fused_cat = tqllm_cuda::fn_mtp_embed_hnorm_cat(cp.gpu_embd_q5k(), dtok.p, h_rows,
-                                                           cp.dense_device(nx + "enorm.weight"), cp.dense_device(nx + "hnorm.weight"),
-                                                           cat.p, h, c.hc, n, cp.gpu_embd_vocab(), float(cp.epsilon), nullptr);
-        }
-        if (!fused_cat) {
-            std::vector<float> embedding;
-            if (!emb) { std::vector<uint64_t> rows(tokens.begin(), tokens.end()); embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows); }
-            const size_t emb_count = size_t(n) * size_t(h);
-            Device<float> de(emb_count), en(emb_count), hn(size_t(n) * width);
-            if (emb) ck(cudaMemcpy(de.p, emb, emb_count * sizeof(float), cudaMemcpyHostToDevice)); else de.put(embedding);
-            tqllm_cuda::hc_norm(de.p, cp.dense_device(nx + "enorm.weight"), en.p, h, 1, n, float(cp.epsilon), nullptr);
-            tqllm_cuda::hc_norm(h_rows, cp.dense_device(nx + "hnorm.weight"), hn.p, h, c.hc, n, float(cp.epsilon), nullptr);
-            for (int sidx = 0; sidx < c.hc; ++sidx)
-                ck(cudaMemcpy2DAsync(cat.p + size_t(sidx) * 2 * h, size_t(c.hc) * 2 * h * sizeof(float), en.p, size_t(h) * sizeof(float),
-                                     size_t(h) * sizeof(float), size_t(n), cudaMemcpyDeviceToDevice, nullptr));
-            ck(cudaMemcpy2DAsync(cat.p + h, size_t(2) * h * sizeof(float), hn.p, size_t(h) * sizeof(float), size_t(h) * sizeof(float),
-                                 size_t(n) * c.hc, cudaMemcpyDeviceToDevice, nullptr));
-        }
-        cp.project(nx + "eh_proj.weight", cat.p, residual->p, 2 * h, h, n * c.hc);
+        mtp_project_eh_input(cp, nx, tokens.data(), n, h_rows, residual->p, !emb, [&](Device<float> & de) {
+            if (emb) ck(cudaMemcpy(de.p, emb, size_t(n) * size_t(h) * sizeof(float), cudaMemcpyHostToDevice));
+            else de.put(gather_token_embd(cp, tokens.data(), n));
+        });
     }
     prefill_layer(L, residual->p, n, nullptr, *mtp_experts, &mtp_att);
     ck(cudaMemcpyAsync(mtp_h->p, residual->p + size_t(n - 1) * width, size_t(width) * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
@@ -358,9 +375,10 @@ int DecodeModel::mtp_chain(int token) {
 }
 
 bool DecodeModel::mtp_batch_async(const std::vector<int> & tokens, const float * h_rows) {
-    if (mtp_pending || !mtp_experts || !spec) return false;
+    if (tqllm::flashnext::eager_graph_debug() || mtp_pending || !mtp_experts || !spec) return false;
     using G = MtpGraphs;
     const int n = int(tokens.size()), L = c.layers;
+    const bool embd_ready = cp.gpu_embd_q5k() != nullptr || cp.mtp_split_eh;
     auto & g = mtp_graphs;
     const int sparse_from = std::max(2048, cp.run.qsa_from);
     const bool sparse = mtp_att.len + n > sparse_from;
@@ -372,7 +390,7 @@ bool DecodeModel::mtp_batch_async(const std::vector<int> & tokens, const float *
     const bool kv_dev = mtp_att.k && mtp_att.v && mtp_att.k->range_on_device(k_rb, mtp_att.len, tail_end) &&
                         mtp_att.v->range_on_device(v_rb, mtp_att.len, tail_end);
     if (!kv_dev || !tqllm::flashnext::mtp_graph_ok(n, G::kMaxN, false, g_arena && !g_persistent, cp.rt.hot_map != nullptr,
-                                                  bool(cp.run.split), cp.gpu_embd_q5k() != nullptr, kv_dev, mtp_att.len,
+                                                  bool(cp.run.split), embd_ready, kv_dev, mtp_att.len,
                                                   mtp_cap, g.fail))
         return false;
     std::vector<int> slot_tmp;
@@ -389,12 +407,9 @@ bool DecodeModel::mtp_batch_async(const std::vector<int> & tokens, const float *
     const std::tuple<int, int, int> key{n, pos_bucket, sparse ? 1 : 0};
     auto it = g.execs.find(key);
     if (it == g.execs.end()) return false;
+    if (!cp.gpu_embd_q5k() && (!g.h_de || !g.d_de)) return false;
     if (mtp_att.qsa && mtp_att.qsa->size() > mtp_att.len) mtp_att.qsa->truncate(mtp_att.len);
-    std::copy(tokens.begin(), tokens.end(), g.h_toks);
-    *g.h_pos = mtp_att.len;
-    ck(cudaMemcpyAsync(g.d_toks->p, g.h_toks, size_t(n) * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
-    ck(cudaMemcpyAsync(g.d_pos->p, g.h_pos, sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
-    ck(cudaMemcpyAsync(g.d_hin->p, h_rows, size_t(n) * width * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    upload_mtp_graph_inputs(cp, g, tokens, h_rows, mtp_att.len);
     ck(cudaGraphLaunch(it->second, cudaStreamPerThread));
     ck(cudaMemcpyAsync(g.h_pack, g.d_pack->p, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
     mtp_att.len += n;
@@ -424,19 +439,14 @@ std::vector<int> DecodeModel::mtp_batch_multi(const std::vector<DecodeModel *> &
         std::vector<Seg> segs; std::vector<uint64_t> rows;
         for (size_t i = g0, off = 0; i < g1; ++i) { segs.push_back({ms[i], int(off), int(toks[i].size())}); off += toks[i].size(); rows.insert(rows.end(), toks[i].begin(), toks[i].end()); }
         const auto embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
-        Device<float> de(embedding.size()), en(embedding.size()), hn(size_t(N) * width), cat(size_t(N) * c.hc * 2 * h); de.put(embedding);
+        Device<float> de(embedding.size()), en(embedding.size()), hn(size_t(N) * width); de.put(embedding);
         tqllm_cuda::hc_norm(de.p, cp.dense_device(nx + "enorm.weight"), en.p, h, 1, N, float(cp.epsilon), nullptr);
         for (size_t i = g0; i < g1; ++i) {
             const auto & sg = segs[i - g0];
             tqllm_cuda::hc_norm(hs[i], cp.dense_device(nx + "hnorm.weight"), hn.p + size_t(sg.off) * width, h, c.hc, sg.n, float(cp.epsilon), nullptr);
         }
-        for (int sidx = 0; sidx < c.hc; ++sidx)
-            ck(cudaMemcpy2DAsync(cat.p + size_t(sidx) * 2 * h, size_t(c.hc) * 2 * h * sizeof(float), en.p, size_t(h) * sizeof(float),
-                                 size_t(h) * sizeof(float), size_t(N), cudaMemcpyDeviceToDevice, nullptr));
-        ck(cudaMemcpy2DAsync(cat.p + h, size_t(2) * h * sizeof(float), hn.p, size_t(h) * sizeof(float), size_t(h) * sizeof(float),
-                             size_t(N) * c.hc, cudaMemcpyDeviceToDevice, nullptr));
         auto residual = std::make_unique<Device<float>>(size_t(N) * width);
-        cp.project(nx + "eh_proj.weight", cat.p, residual->p, 2 * h, h, N * c.hc);
+        project_mtp_eh(cp, nx, en.p, hn.p, residual->p, N);
         layer_forward(L, residual, N, nullptr, nullptr, *mtp_experts, &segs);
         // every sequence's draft head in one launch and one readback (a readback per sequence drained the stream each
         // time: ~15 synchronous copies per np 2 step, 3090 nsys 11-03)
@@ -477,8 +487,8 @@ std::vector<std::vector<int>> DecodeModel::mtp_drafts_multi(const std::vector<De
 
 bool DecodeModel::mtp_draft_chain_graph(int d1, int steps, std::vector<int> & out, float tau) {
     using G = MtpGraphs;
-    if (steps < 2 || steps > G::kMaxChain || !spec || !g_arena || g_persistent || cp.rt.hot_map || cp.run.split ||
-        !cp.gpu_embd_q5k() || !mtp_experts || h > 4096 || (h % 256) != 0)
+    if (tqllm::flashnext::eager_graph_debug() || steps < 2 || steps > G::kMaxChain || !spec || !g_arena || g_persistent || cp.rt.hot_map || cp.run.split ||
+        !cp.gpu_embd_q5k() || !mtp_experts || h > 4096 || (h % 256) != 0 || cp.mtp_split_eh)
         return false;
     auto & g = mtp_graphs;
     if (g.fail) return false;
@@ -604,6 +614,7 @@ bool DecodeModel::mtp_draft_chain_graph(int d1, int steps, std::vector<int> & ou
             return false;
         }
         g.chain_execs.emplace(key, exec);
+        full_graphs.state_sig = graph_state_sig();
         launch_and_unpack(exec);
         return true;
     } catch (const std::exception & e) {
@@ -615,6 +626,7 @@ bool DecodeModel::mtp_draft_chain_graph(int d1, int steps, std::vector<int> & ou
         if (cg) { cudaGraphDestroy(cg); cg = nullptr; }
         if (exec) { cudaGraphExecDestroy(exec); exec = nullptr; }
         cudaGetLastError();
+        (void) cudaStreamSynchronize(cudaStreamPerThread);
         g_arena->used = arena_used;
         mtp_att.len = saved_len;
         if (mtp_att.qsa && mtp_att.qsa->size() != saved_qsa) mtp_att.qsa->truncate(saved_qsa);

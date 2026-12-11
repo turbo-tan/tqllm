@@ -1,6 +1,11 @@
 #include "fitq_reference.hpp"
 #include "fn_model.hpp"
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
+
 namespace {
 using namespace fitq_reference;
 
@@ -31,10 +36,12 @@ std::vector<float> dense_cpu(const Checkpoint & cp, const std::string & name, st
         }
     } else {
         Payload p(raw);
-        check(p.hdr.code == 6 || p.hdr.code == 7, name + ": expected t6 or plain8");
+        static constexpr std::array<std::string_view, 8> kCodes = {
+            "t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8"};
+        check(p.hdr.code < kCodes.size(), name + ": unknown FITQ code");
         fitq::Record r;
-        r.kind = p.hdr.code == 7 ? "plain8" : "packed";
-        r.code = p.hdr.code == 7 ? "plain8" : "t6";
+        r.kind = p.hdr.code == kFitqCodePlain8 ? "plain8" : "packed";
+        r.code = std::string(kCodes[p.hdr.code]);
         r.shape = {p.hdr.rows, p.hdr.cols};
         const auto q = stored_rows(r, p.streams, 0, rows);
         const auto a = activate_cpu(x, 1 << p.hdr.rot_in_log2, p.signs);
@@ -180,6 +187,140 @@ void check_routed_layer(Checkpoint & cp, Fixtures & fixtures, const std::vector<
 }
 
 } // namespace
+
+void check_fitq_mtp_layer(const char * dir) {
+    // Run in a fresh scope after check_fitq_layer releases its Checkpoint/Cache to avoid doubling peak VRAM.
+    const auto vocab_path = std::filesystem::temp_directory_path() /
+                            ("tqllm-fitq-draft-vocab-" + std::to_string(getpid()) + ".txt");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            unsetenv("TQFN_DRAFT_VOCAB");
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } cleanup{vocab_path};
+
+    // Exercise load_folder_mtp, MTP A8 gate-input preload, split eh_proj, sliced FITQ draft_head, and park/unpark.
+    std::string source(dir);
+    char * argv[] = {nullptr, nullptr, source.data()};
+    Checkpoint cp(3, argv, /*load_folder_mtp=*/true);
+    cp.resident = true;
+    check(cp.has_mtp, "FITQ load_folder_mtp did not expose MTP block");
+    cp.preload_a8_gate_inputs();
+    const int L = cp.config.layers, h = cp.config.hidden, hc = cp.config.hc;
+    std::vector<float> input(size_t(hc) * h);
+    for (size_t i = 0; i < input.size(); ++i) input[i] = float((int(i) * 43 % 193) - 96) / 128.f;
+    const int V = cp.vocab_rows();
+    check(V >= 64, "FITQ MTP test vocabulary too small");
+    const std::vector<int> draft_ids{V - 1, 0, 17, 5, std::min(1024, V - 2), 3, std::min(40960, V - 3), 42, 9};
+    {
+        std::ofstream out(vocab_path);
+        out << "llama-mtp-vocab-v1 " << V << " " << draft_ids.size() << "\n";
+        for (int id : draft_ids) out << id << "\n";
+    }
+    setenv("TQFN_DRAFT_VOCAB", vocab_path.c_str(), 1);
+    check(cp.a8_gate_input(L).meta && cp.a8_gate_input(L).cols == h,
+          "MTP layer shared gate signs were not preloaded");
+
+    // Verify sliced FITQ plain8 draft_head (argmax_device, argmax_into, argmax_many) against full A8 head.
+    constexpr int many = 3;
+    std::vector<float> h_rows(size_t(many) * h);
+    for (int t = 0; t < many; ++t)
+        for (int i = 0; i < h; ++i)
+            h_rows[size_t(t) * h + i] = input[size_t((i + t * 37) % int(input.size()))];
+    ::Device<float> d_in(h_rows.size());
+    d_in.put(h_rows);
+    const auto full_logits = cp.head_logits_device(d_in.p, many);
+    std::vector<int> expected_many(many);
+    for (int t = 0; t < many; ++t) {
+        int best_id = draft_ids[0];
+        float best_val = full_logits[size_t(t) * V + draft_ids[0]];
+        for (int id : draft_ids) {
+            const float v = full_logits[size_t(t) * V + id];
+            if (v > best_val) { best_val = v; best_id = id; }
+        }
+        expected_many[t] = best_id;
+    }
+    float conf_before = 0.f;
+    const int got_draft = cp.draft_head_argmax_device(d_in.p, 1, &conf_before);
+    check(got_draft == expected_many[0] && conf_before > 0.f && conf_before <= 1.f,
+          "FITQ draft_head_argmax_device disagrees with full head");
+    ::Device<__half> d_hin(h);
+    ::Device<float> d_logits(draft_ids.size());
+    ::Device<uint32_t> d_pack(2 + tqllm_cuda::kFnSoftmaxPeakScratch);
+    cp.draft_head_argmax_into(d_in.p, 1, d_hin.p, d_logits.p, d_pack.p);
+    const auto pack_host = d_pack.get();
+    check(int(pack_host[0]) == expected_many[0], "FITQ draft_head_argmax_into dmap mismatch");
+    const auto got_many = cp.draft_head_argmax_many(d_in.p, many);
+    check(got_many == expected_many, "FITQ draft_head_argmax_many disagrees with full head");
+
+    // Parking and unparking FITQ heads must repoint Mat::meta for both full and draft heads and bump bank_epoch.
+    const int epoch_before = cp.rt.bank_epoch;
+    check(cp.park_heads() > 0, "FITQ park_heads freed zero bytes");
+    {
+        ::Device<uint8_t> poison(size_t(64) << 20);
+        ck(cudaMemset(poison.p, 0xa5, poison.count));
+        cp.unpark_heads();
+    }
+    check(cp.rt.bank_epoch > epoch_before, "unpark_heads must bump bank_epoch");
+    check(cp.head_logits_device(d_in.p, 1) == std::vector<float>(full_logits.begin(), full_logits.begin() + V),
+          "FITQ full head logits changed after park/unpark");
+    float conf_after = 0.f;
+    const int draft_after = cp.draft_head_argmax_device(d_in.p, 1, &conf_after);
+    check(draft_after == expected_many[0] && conf_after == conf_before,
+          "FITQ draft_head_argmax_device changed after park/unpark");
+
+    // Verify split MTP eh_proj_embd + eh_proj_hidden + fn_add_broadcast_f32 against CPU reference.
+    const std::string nx = "blk." + std::to_string(L) + ".nextn.";
+    check(!cp.has_tensor(nx + "eh_proj.weight") &&
+          cp.has_tensor(nx + "eh_proj_embd.weight") &&
+          cp.has_tensor(nx + "eh_proj_hidden.weight"),
+          "FITQ MTP checkpoint expected split eh_proj tensors");
+    const std::vector<float> en_h(input.begin(), input.begin() + h);
+    const std::vector<float> hn_h(input.begin(), input.begin() + size_t(hc) * h);
+    ::Device<float> d_en(h), d_hn(size_t(hc) * h), d_eout(h), d_res(size_t(hc) * h);
+    d_en.put(en_h);
+    d_hn.put(hn_h);
+    cp.project(nx + "eh_proj_embd.weight", d_en.p, d_eout.p, h, h, 1);
+    cp.project(nx + "eh_proj_hidden.weight", d_hn.p, d_res.p, h, h, hc);
+    tqllm_cuda::fn_add_broadcast_f32(d_eout.p, d_res.p, h, hc, 1, nullptr);
+    const auto got_eh = d_res.get();
+    const auto ref_e = dense_cpu(cp, nx + "eh_proj_embd.weight", en_h);
+    std::vector<float> ref_eh(size_t(hc) * h);
+    for (int s = 0; s < hc; ++s) {
+        const auto ref_h = dense_cpu(cp, nx + "eh_proj_hidden.weight", std::span(hn_h).subspan(size_t(s) * h, h));
+        for (int c = 0; c < h; ++c) ref_eh[size_t(s) * h + c] = ref_h[c] + ref_e[c];
+    }
+    double eh_err = 0;
+    require_relative(got_eh, ref_eh, 1e-5, "FITQ MTP split eh_proj", &eh_err);
+    std::printf("FITQ MTP: preload, draft_head (device/into/many), park/unpark, split eh_proj (%.3g) passed\n", eh_err);
+}
+
+void check_fitq_mtp_kernels() {
+    for (int h_dim : {256, 259}) {
+        constexpr int hc = 4, n = 3;
+        std::vector<float> src_h(size_t(n) * h_dim), dst_h(size_t(n) * hc * h_dim);
+        for (size_t i = 0; i < src_h.size(); ++i) src_h[i] = float(int(i % 23) - 11) * 0.125f;
+        for (size_t i = 0; i < dst_h.size(); ++i) dst_h[i] = float(int(i % 29) - 14) * 0.25f;
+        std::vector<float> expected = dst_h;
+        for (int tok = 0; tok < n; ++tok)
+            for (int s = 0; s < hc; ++s)
+                for (int c = 0; c < h_dim; ++c)
+                    expected[(size_t(tok) * hc + s) * h_dim + c] += src_h[size_t(tok) * h_dim + c];
+        ::Device<float> d_src(src_h.size()), d_dst(dst_h.size());
+        d_src.put(src_h);
+        d_dst.put(dst_h);
+        tqllm_cuda::fn_add_broadcast_f32(d_src.p, d_dst.p, h_dim, hc, n, nullptr);
+        const auto got = d_dst.get();
+        check(got == expected, "fn_add_broadcast_f32 mismatch at h=" + std::to_string(h_dim));
+        bool threw = false;
+        try { tqllm_cuda::fn_add_broadcast_f32(nullptr, d_dst.p, h_dim, hc, n, nullptr); }
+        catch (const std::invalid_argument &) { threw = true; }
+        check(threw, "fn_add_broadcast_f32 must reject null pointer");
+    }
+    std::puts("fn_add_broadcast_f32 (h=256, h=259, null guard): PASS");
+}
 
 void check_fitq_layer(const char * dir) {
     std::string source(dir);

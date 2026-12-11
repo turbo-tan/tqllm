@@ -547,4 +547,5 @@ private:
     unsigned long long * counters_ = nullptr;  // host rows, cache hits
     const void * cached_keys_ = nullptr; int cached_below_ = 0;  // the K/V the cache holds rows of, cells it may hold
 };
+void fn_add_broadcast_f32(const float * src, float * dst, int h, int hc, int n, cudaStream_t stream);
 } // namespace tqllm_cuda

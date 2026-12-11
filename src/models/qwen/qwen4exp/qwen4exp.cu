@@ -1939,4 +1939,19 @@ bool fn_attention_prep_dpos(const float * qg, const float * k, const float * v, 
                                                       kvheads, dim, n, rot, eps, d_pos, cache_linear);
     return true;
 }
+__global__ void fn_add_broadcast_f32_k(const float * __restrict__ src, float * __restrict__ dst, int h, int hc, int n) {
+    const int col = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= h) return;
+    for (int tok = int(blockIdx.y); tok < n; tok += int(gridDim.y)) {
+        const float a = src[size_t(tok) * h + col];
+        float * d = dst + size_t(tok) * hc * h + col;
+        for (int s = 0; s < hc; ++s) d[size_t(s) * h] += a;
+    }
+}
+void fn_add_broadcast_f32(const float * src, float * dst, int h, int hc, int n, cudaStream_t s) {
+    if (h <= 0 || hc <= 0 || n <= 0) return;
+    if (!src || !dst) throw std::invalid_argument("Flash-Next add broadcast: null pointer");
+    const dim3 grid(unsigned((h + 255) / 256), unsigned(std::min(n, 65535)));
+    fn_add_broadcast_f32_k<<<grid, 256, 0, s>>>(src, dst, h, hc, n);
+}
 } // namespace tqllm_cuda
