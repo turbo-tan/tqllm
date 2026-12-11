@@ -16,6 +16,7 @@ int main() {
     for (uint32_t type = 0; type < 64; ++type) types.push_back(type);
     types.push_back(tqllm::GGML_TQV12);  // TQLLM-only ids with a CPU reference
     types.push_back(tqllm::GGML_TQT);
+    for (uint32_t type = tqllm::GGML_FITQ_T2; type <= tqllm::GGML_FITQ_PLAIN8; ++type) types.push_back(type);
     for (const uint32_t type : types) {
         const auto * f = tqllm::weight_format(type);
         if (!f) continue;

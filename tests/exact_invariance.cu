@@ -8,6 +8,7 @@
 #include "formats/weight/quant_kernels.cuh"
 #include "experts/moe_kernels.cuh"
 #include "core/device_caps.hpp"
+#include "core/fitq_mat.hpp"
 #include "core/gguf.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -99,6 +100,36 @@ static std::vector<char> make_raw_matrix(uint32_t type, int rows, int cols, std:
     }
     if (type == 1020) {
         return make_raw_matrix(tqllm::GGML_Q8_0, rows, cols, rng);
+    }
+    if (type >= tqllm::GGML_FITQ_T2 && type <= tqllm::GGML_FITQ_PLAIN8) {
+        const uint8_t code = uint8_t(type - tqllm::GGML_FITQ_T2);
+        const bool plain8 = code == tqllm::kFitqCodePlain8;
+        tqllm::FitqMat hdr{};
+        hdr.code = code;
+        hdr.rot_in_log2 = (cols % 512 == 0) ? 9 : 7;
+        hdr.rot_out_log2 = (rows % 128 == 0) ? 7 : 0;
+        hdr.flags = uint8_t(2 * (hdr.rot_in_log2 != 0) + (hdr.rot_out_log2 != 0));
+        hdr.rows = uint32_t(rows);
+        hdr.cols = uint32_t(cols);
+        hdr.sign_bytes = hdr.rot_in_log2 ? uint32_t((cols + 31) / 32 * 4) : 0;
+        hdr.row_scale_bytes = uint32_t(rows * 2);
+        hdr.out_sign_bytes = hdr.rot_out_log2 ? uint32_t((rows + 31) / 32 * 4) : 0;
+        hdr.stream_bytes = uint32_t(tqllm::gguf_tensor_bytes(type, {uint64_t(cols), uint64_t(rows)}, "w"));
+        hdr.slot_bytes = 0;
+        hdr.unit = plain8 ? 1.f : 0.125f;
+        hdr.centre = tqllm::fitq_code_centre(code);
+        const size_t total = size_t(tqllm::fitq_stream_offset(hdr, false) + hdr.stream_bytes);
+        std::vector<char> raw(total);
+        std::memcpy(raw.data(), &hdr, sizeof hdr);
+        std::uniform_int_distribution<int> byte_dist(0, 255);
+        for (size_t i = sizeof hdr; i < total; ++i) raw[i] = char(byte_dist(rng));
+        std::uniform_real_distribution<float> sc(0.002f, 0.015f);
+        const size_t scale_off = sizeof hdr + hdr.sign_bytes;
+        for (int r = 0; r < rows; ++r) {
+            const __half h = __float2half_rn(sc(rng));
+            std::memcpy(raw.data() + scale_off + size_t(r) * 2, &h, 2);
+        }
+        return raw;
     }
     const uint64_t bytes = tqllm::gguf_tensor_bytes(type, {uint64_t(cols), uint64_t(rows)}, "w");
     std::vector<char> raw(static_cast<size_t>(bytes));
@@ -299,6 +330,69 @@ static AuditRow audit_matrix(const std::string & label, uint32_t type, LoadedMat
                 row.width_ulp[wi] = -1;
             }
         }
+    }
+    return row;
+}
+
+static std::vector<uint16_t> run_matvec_a8_bits(const tqllm::Mat & m, const float * dx, __nv_bfloat16 * dy, int n) {
+    check_cuda(cudaMemset(dy, 0, size_t(n) * m.rows * sizeof(uint16_t)), "memset dy");
+    m.fmt->matvec_a8(m, dx, dy, n, nullptr);
+    check_cuda(cudaDeviceSynchronize(), "matvec_a8 sync");
+    std::vector<uint16_t> out(size_t(n) * m.rows);
+    check_cuda(cudaMemcpy(out.data(), dy, out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "memcpy dy");
+    return out;
+}
+
+static AuditRow audit_matrix_a8(const std::string & label, uint32_t type, LoadedMatrix & lm,
+                                const float * dx_det, const std::vector<float *> & dx_rand,
+                                __nv_bfloat16 * dy, std::mt19937 & rng) {
+    AuditRow row;
+    row.label = label;
+    row.type = type;
+    row.max_exact = lm.mat.fmt->max_exact_cols();
+
+    try {
+        (void) run_matvec_a8_bits(lm.mat, dx_det, dy, 1);
+    } catch (const std::exception & e) {
+        cudaGetLastError();
+        row.skipped = true;
+        row.note = e.what();
+        return row;
+    }
+
+    const auto base_n1 = run_matvec_a8_bits(lm.mat, dx_det, dy, 1);
+    const auto base_n4 = run_matvec_a8_bits(lm.mat, dx_det, dy, 4);
+    const int ni_cap = std::max(1, std::min(kMaxN, lm.mat.fmt->max_batch_cols()));
+    std::uniform_int_distribution<int> n_dist(1, ni_cap);
+    std::uniform_int_distribution<size_t> x_dist(0, dx_rand.size() - 1);
+    for (int step = 0; step < 32; ++step) {
+        const int ni = n_dist(rng);
+        const float * xi = dx_rand[x_dist(rng)];
+        lm.mat.fmt->matvec_a8(lm.mat, xi, dy, ni, nullptr);
+    }
+    check_cuda(cudaDeviceSynchronize(), "interference sync a8");
+    const auto post_n1 = run_matvec_a8_bits(lm.mat, dx_det, dy, 1);
+    const auto post_n4 = run_matvec_a8_bits(lm.mat, dx_det, dy, 4);
+    row.hist_n1_diff = count_diff_bits(base_n1, post_n1);
+    row.hist_n4_diff = count_diff_bits(base_n4, post_n4);
+
+    for (int it = 0; it < 100; ++it) {
+        const auto cur = run_matvec_a8_bits(lm.mat, dx_det, dy, 1);
+        row.repeat100_diff += count_diff_bits(base_n1, cur);
+    }
+
+    std::vector<uint16_t> single_cols(size_t(kMaxN) * kRows);
+    for (int k = 0; k < kMaxN; ++k) {
+        const auto col_k = run_matvec_a8_bits(lm.mat, dx_det + size_t(k) * kCols, dy, 1);
+        std::memcpy(single_cols.data() + size_t(k) * kRows, col_k.data(), size_t(kRows) * sizeof(uint16_t));
+    }
+    const int widths[4] = {2, 4, 8, 16};
+    for (int wi = 0; wi < 4; ++wi) {
+        const int nw = widths[wi];
+        const auto batched = run_matvec_a8_bits(lm.mat, dx_det, dy, nw);
+        std::vector<uint16_t> expected(batched.size());
+        std::memcpy(expected.data(), single_cols.data(), expected.size() * sizeof(uint16_t));
+        row.width_diff[wi] = count_diff_bits(expected, batched, &row.width_ulp[wi]);
     }
     return row;
 }
@@ -867,16 +961,31 @@ int main(int argc, char ** argv) {
 
     // Deterministic input buffer [kMaxN x kCols] and 4 randomized interference input buffers.
     std::vector<__half> h_x(size_t(kMaxN) * kCols);
-    for (auto & v : h_x) v = __float2half_rn(nd(rng));
+    std::vector<float> h_xf(size_t(kMaxN) * kCols);
+    for (size_t i = 0; i < h_x.size(); ++i) {
+        const float v = nd(rng);
+        h_xf[i] = v;
+        h_x[i] = __float2half_rn(v);
+    }
     __half * dx_det = nullptr;
+    float * dx_det_f = nullptr;
     check_cuda(cudaMalloc(&dx_det, h_x.size() * sizeof(__half)), "cudaMalloc dx_det");
     check_cuda(cudaMemcpy(dx_det, h_x.data(), h_x.size() * sizeof(__half), cudaMemcpyHostToDevice), "memcpy dx_det");
+    check_cuda(cudaMalloc(&dx_det_f, h_xf.size() * sizeof(float)), "cudaMalloc dx_det_f");
+    check_cuda(cudaMemcpy(dx_det_f, h_xf.data(), h_xf.size() * sizeof(float), cudaMemcpyHostToDevice), "memcpy dx_det_f");
 
     std::vector<__half *> dx_rand(4, nullptr);
+    std::vector<float *> dx_rand_f(4, nullptr);
     for (size_t b = 0; b < dx_rand.size(); ++b) {
-        for (auto & v : h_x) v = __float2half_rn(nd(rng));
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            const float v = nd(rng);
+            h_xf[i] = v;
+            h_x[i] = __float2half_rn(v);
+        }
         check_cuda(cudaMalloc(&dx_rand[b], h_x.size() * sizeof(__half)), "cudaMalloc dx_rand");
         check_cuda(cudaMemcpy(dx_rand[b], h_x.data(), h_x.size() * sizeof(__half), cudaMemcpyHostToDevice), "memcpy dx_rand");
+        check_cuda(cudaMalloc(&dx_rand_f[b], h_xf.size() * sizeof(float)), "cudaMalloc dx_rand_f");
+        check_cuda(cudaMemcpy(dx_rand_f[b], h_xf.data(), h_xf.size() * sizeof(float), cudaMemcpyHostToDevice), "memcpy dx_rand_f");
     }
 
     __nv_bfloat16 * dy = nullptr;
@@ -905,25 +1014,21 @@ int main(int argc, char ** argv) {
         {"MXFP8", tqllm::GGML_MXFP8},
         {"BF16", tqllm::GGML_BF16},
         {"F16", tqllm::GGML_F16},
+        {"FITQ_T2", tqllm::GGML_FITQ_T2},
+        {"FITQ_T2P5", tqllm::GGML_FITQ_T2P5},
+        {"FITQ_T3", tqllm::GGML_FITQ_T3},
+        {"FITQ_T3P5", tqllm::GGML_FITQ_T3P5},
+        {"FITQ_T4", tqllm::GGML_FITQ_T4},
+        {"FITQ_T5", tqllm::GGML_FITQ_T5},
+        {"FITQ_T6", tqllm::GGML_FITQ_T6},
+        {"FITQ_PLAIN8", tqllm::GGML_FITQ_PLAIN8},
     };
 
     std::vector<AuditRow> rows;
     int hard_fails = 0;
     int audit_diffs = 0;
 
-    for (const auto & fc : cases) {
-        LoadedMatrix lm;
-        std::string err;
-        if (!load_single_format(fc.type, kRows, kCols, rng, lm, err)) {
-            AuditRow skip;
-            skip.label = fc.name;
-            skip.type = fc.type;
-            skip.skipped = true;
-            skip.note = err;
-            rows.push_back(std::move(skip));
-            continue;
-        }
-        AuditRow r = audit_matrix(fc.name, fc.type, lm, dx_det, dx_rand, dy, rng);
+    auto record_row = [&](AuditRow r) {
         if (!r.skipped) {
             if (r.hist_n1_diff || r.hist_n4_diff || r.repeat100_diff) ++hard_fails;
             const bool any_w = (r.width_diff[0] || r.width_diff[1] || r.width_diff[2] || r.width_diff[3]);
@@ -934,6 +1039,27 @@ int main(int argc, char ** argv) {
             }
         }
         rows.push_back(std::move(r));
+    };
+
+    std::mt19937 fitq_rng(4201);
+    for (const auto & fc : cases) {
+        const bool is_fitq = fc.type >= tqllm::GGML_FITQ_T2 && fc.type <= tqllm::GGML_FITQ_PLAIN8;
+        std::mt19937 & case_rng = is_fitq ? fitq_rng : rng;
+        LoadedMatrix lm;
+        std::string err;
+        if (!load_single_format(fc.type, kRows, kCols, case_rng, lm, err)) {
+            AuditRow skip;
+            skip.label = fc.name;
+            skip.type = fc.type;
+            skip.skipped = true;
+            skip.note = err;
+            rows.push_back(std::move(skip));
+            continue;
+        }
+        record_row(audit_matrix(fc.name, fc.type, lm, dx_det, dx_rand, dy, case_rng));
+        if (lm.mat.fmt->has_a8()) {
+            record_row(audit_matrix_a8(fc.name + "(A8)", fc.type, lm, dx_det_f, dx_rand_f, dy, case_rng));
+        }
     }
 
     // Mixed UD-* composite pair: Q5_K + IQ4_XS.
@@ -964,7 +1090,9 @@ int main(int argc, char ** argv) {
 
     cudaFree(dy);
     cudaFree(dx_det);
+    cudaFree(dx_det_f);
     for (auto * p : dx_rand) cudaFree(p);
+    for (auto * p : dx_rand_f) cudaFree(p);
 
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
