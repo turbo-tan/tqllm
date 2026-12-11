@@ -29,8 +29,8 @@ __device__ __forceinline__ void load_scales4(const __half * scale, int r0, float
 
 __device__ __forceinline__ void store_vec4(void * values, size_t dst, const float (&v)[4], bool bf16) {
     if (bf16) {
-        __nv_bfloat162 b0(__float2bfloat16_rn(v[0]), __float2bfloat16_rn(v[1]));
-        __nv_bfloat162 b1(__float2bfloat16_rn(v[2]), __float2bfloat16_rn(v[3]));
+        const __nv_bfloat162 b0 = __halves2bfloat162(__float2bfloat16_rn(v[0]), __float2bfloat16_rn(v[1]));
+        const __nv_bfloat162 b1 = __halves2bfloat162(__float2bfloat16_rn(v[2]), __float2bfloat16_rn(v[3]));
         uint2 u;
         u.x = *reinterpret_cast<const uint32_t *>(&b0);
         u.y = *reinterpret_cast<const uint32_t *>(&b1);
@@ -150,7 +150,7 @@ struct KTileLoader {
           nt(uint32_t(m.rows) >> 4),
           kt_total(uint32_t(m.cols) >> 4),
           row_tile_idx(uint32_t(row0) >> 4),
-          k_tile_stride(size_t(nt) * uint32_t(tile_words<Code < 7 ? Code : 0>)),
+          k_tile_stride(size_t(nt) * uint32_t(fitq_tile_words(Code < 7 ? Code : 0))),
           aligned_k((m.cols & 31) == 0),
           dec(lane) {}
 
@@ -164,7 +164,7 @@ struct KTileLoader {
             a2 = hi ? (__ldg(w_base + size_t(r0) * w_stride + c4 + 4) ^ 0x80808080u) : 0u;
             a3 = hi ? (__ldg(w_base + size_t(r1) * w_stride + c4 + 4) ^ 0x80808080u) : 0u;
         } else {
-            constexpr uint32_t tw = uint32_t(tile_words<Code>);
+            constexpr uint32_t tw = uint32_t(fitq_tile_words(Code < 7 ? Code : 0));
             const uint32_t kt0 = uint32_t(k) << 1;
             const uint32_t * tile0 = w_base + (size_t(kt0) * nt + row_tile_idx) * tw;
             dec.decode_tile(tile0, lane, a0, a1);
