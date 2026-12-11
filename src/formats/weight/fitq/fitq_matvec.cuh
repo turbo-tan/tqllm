@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "device_caps.hpp"
 #include "fitq_kernels.cuh"
 
 namespace tqllm::fitq {
@@ -186,6 +187,7 @@ __global__ void fitq_mma_k(Mat m, A8Act act, int tokens, int * accum) {
 
 template<int Code>
 void launch_mma(const Mat & m, A8Act act, int tokens, int tile, int splits, int * accum, cudaStream_t s) {
+    tqllm::require_mma("FITQ mma");
     const bool aligned_k = (m.cols & 31) == 0;
     if constexpr (Code < 7) {
         if (tile == 8) {

@@ -501,7 +501,9 @@ std::string File::read_source_file(std::string_view name) const {
     const auto it = source_files_.find(name);
     if (it == source_files_.end()) refuse(field, "not listed");
     const auto path = path_.parent_path() / it->first;
-    if (!fs::is_regular_file(path)) refuse(field, "missing or not a regular file");
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec))
+        refuse(field, (ec && ec != std::errc::no_such_file_or_directory) ? ec.message() : "missing or not a regular file");
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) refuse(field, "cannot open");
     const auto bytes = in.tellg();

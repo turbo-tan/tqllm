@@ -109,15 +109,19 @@ void apply_signs(std::span<double> values, Bytes negative) {
     }
 }
 
+float decode_valid_half(uint16_t half) {
+    const int exponent = (half >> 10) & 31;
+    const unsigned fraction = half & 1023;
+    const float value = exponent ? std::ldexp(float(1024 + fraction), exponent - 25) : std::ldexp(float(fraction), -24);
+    return (half & 0x8000) ? -value : value;
+}
+
 float row_scale(const Record & record, std::string_view part, Bytes bytes) {
     const uint16_t half = detail::load_le<uint16_t>(bytes.data());
     if (!detail::valid_row_scale(half)) {
         detail::refuse("tensors." + record.name + ".parts." + std::string(part), "non-finite or zero row scale");
     }
-    const int exponent = (half >> 10) & 31;
-    const unsigned fraction = half & 1023;
-    const float value = exponent ? std::ldexp(float(1024 + fraction), exponent - 25) : std::ldexp(float(fraction), -24);
-    return (half & 0x8000) ? -value : value;
+    return decode_valid_half(half);
 }
 
 void scale_values(const Record & record, Bytes values, float scale, std::span<float> output) {
@@ -153,32 +157,6 @@ void reconstruct_blocks(std::span<float> rows, size_t width, size_t rot_in, size
         }
         std::ranges::copy(scratch, tile.begin()); // sole narrowing, after both fp64 transforms
     }
-}
-
-float half_to_f32_raw(const uint8_t * bytes) {
-    const uint16_t h = detail::load_le<uint16_t>(bytes);
-    const uint32_t sign = uint32_t(h & 0x8000u) << 16;
-    const uint32_t exp = (h >> 10) & 31u;
-    const uint32_t mant = h & 1023u;
-    uint32_t bits = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            int e = -1;
-            uint32_t m = mant;
-            do {
-                ++e;
-                m <<= 1;
-            } while (!(m & 0x400u));
-            bits = sign | uint32_t(127 - 15 - e) << 23 | ((m & 0x3ffu) << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7f800000u | (mant << 13);
-    } else {
-        bits = sign | (exp + 127 - 15) << 23 | (mant << 13);
-    }
-    return std::bit_cast<float>(bits);
 }
 
 constexpr std::array<std::string_view, 7> kCodeNames = {"t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6"};
@@ -431,9 +409,16 @@ void decode_mat_original(uint8_t expected_code, std::span<const char> raw, int64
         unpack_sign_bits(out_bits, out_signs, "out_signs");
     }
 
+    std::vector<float> row_scales(static_cast<size_t>(rows));
+    for (int64_t r = 0; r < rows; ++r) {
+        const uint16_t half = detail::load_le<uint16_t>(scales.data() + 2 * size_t(r));
+        if (!detail::valid_row_scale(half)) throw std::runtime_error("FITQ host dequant: non-finite or zero row scale");
+        row_scales[size_t(r)] = decode_valid_half(half);
+    }
+
     if (plain8) {
         for (int64_t r = 0; r < rows; ++r) {
-            const float scale = half_to_f32_raw(scales.data() + 2 * size_t(r));
+            const float scale = row_scales[size_t(r)];
             const size_t row_off = size_t(r) * size_t(cols);
             for (int64_t c = 0; c < cols; ++c) {
                 dst[row_off + size_t(c)] = ((float(streams[row_off + size_t(c)]) - hdr.centre) * hdr.unit) * scale;
@@ -447,7 +432,7 @@ void decode_mat_original(uint8_t expected_code, std::span<const char> raw, int64
                 const size_t idx = ((rb / 16) * kt + cb / 16) * tile_bytes;
                 decode_steps(*code, streams.subspan(idx, tile_bytes), 256, 0, tile);
                 for (size_t i = 0; i < 16; ++i) {
-                    const float scale = half_to_f32_raw(scales.data() + 2 * (rb + i));
+                    const float scale = row_scales[rb + i];
                     float * out_row = dst + (rb + i) * size_t(cols) + cb;
                     for (size_t j = 0; j < 16; ++j) {
                         out_row[j] = ((float(tile[16 * i + j]) - hdr.centre) * hdr.unit) * scale;

@@ -22,6 +22,7 @@ __device__ void activate_row(const T * in, int cols, const uint8_t * signs, int 
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     float peak = 1e-8f;
     const bool reg_fast = act_in_registers(cols, block);
+    const bool smem_vec = (cols & 127) == 0 && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0);
     float4 rbuf[5];
 
     if (reg_fast) {
@@ -62,7 +63,7 @@ __device__ void activate_row(const T * in, int cols, const uint8_t * signs, int 
                 }
             }
         }
-    } else if ((cols & 127) == 0 && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0)) {
+    } else if (smem_vec) {
         const int ng = cols >> 7;
         const int full_g = ng >> 3;
         const int reg_block = block < 128 ? block : 128;
@@ -155,7 +156,7 @@ __device__ void activate_row(const T * in, int cols, const uint8_t * signs, int 
                 if (ok && lane == 0) sums[group] = sum;
             }
         }
-    } else if ((cols & 127) == 0) {
+    } else if (smem_vec) {
         const int ng = cols >> 7;
         const int full_g = ng >> 3;
         auto * q32 = reinterpret_cast<uint32_t *>(q);

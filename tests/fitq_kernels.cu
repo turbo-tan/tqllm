@@ -354,6 +354,17 @@ std::vector<char> synthetic(uint8_t code, int rows, int cols, int rot_in, int ro
     std::memcpy(raw.data(), &hdr, sizeof hdr);
     uint32_t seed = 0x87654321;
     for (size_t i = sizeof hdr; i < total; ++i) raw[i] = char(xorshift(seed) & 255);
+    auto mask_signs = [&](size_t off, size_t bytes, int count) {
+        if (!bytes) return;
+        const int rem = count & 31;
+        if (!rem) return;
+        uint32_t last = 0;
+        std::memcpy(&last, raw.data() + off + bytes - 4, 4);
+        last &= (uint32_t(1) << rem) - 1u;
+        std::memcpy(raw.data() + off + bytes - 4, &last, 4);
+    };
+    mask_signs(sizeof hdr, hdr.sign_bytes, cols);
+    mask_signs(sizeof hdr + hdr.sign_bytes + hdr.row_scale_bytes, hdr.out_sign_bytes, rows);
     for (int r = 0; r < rows; ++r) {
         const uint16_t scale = uint16_t(0x3400 + r);
         std::memcpy(raw.data() + sizeof hdr + hdr.sign_bytes + 2 * r, &scale, sizeof scale);

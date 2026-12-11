@@ -30,7 +30,7 @@ FORBIDDEN = [
 
 # Binary/irrelevant extensions to skip (byte-noise false positives, per the .npz lesson).
 SKIP_EXT = {
-    ".npz", ".gguf", ".bin", ".safetensors", ".png", ".jpg", ".jpeg", ".gif", ".ico",
+    ".npz", ".gguf", ".fitq", ".bin", ".safetensors", ".png", ".jpg", ".jpeg", ".gif", ".ico",
     ".woff", ".woff2", ".ttf", ".eot", ".pdf", ".zip", ".gz", ".bz2", ".xz", ".so",
     ".a", ".o", ".pyc", ".pack", ".webm", ".mp4",
 }

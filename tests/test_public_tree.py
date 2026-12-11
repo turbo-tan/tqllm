@@ -49,7 +49,7 @@ SECRETS = [
     re.compile(r"\bdckr_pat_[A-Za-z0-9_-]{20,}"),
     re.compile("-----BEGIN [A-Z ]*PRIV" + "ATE KEY-----"),
 ]
-BINARY = {".npz", ".gguf", ".bin", ".safetensors", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".ttf",
+BINARY = {".npz", ".gguf", ".fitq", ".bin", ".safetensors", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".ttf",
           ".pdf", ".zip", ".gz", ".so", ".a", ".o", ".pyc", ".webm", ".mp4"}
 
 
