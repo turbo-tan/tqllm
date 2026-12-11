@@ -235,7 +235,10 @@ struct MixedExpertCache::State {
             const auto it = banks.find(st->key.layer);
             const size_t total = it == banks.end() ? 0 : expert_bytes(*it->second);
             const char * src = total && total <= space_bytes ? prepacked(st->key.layer, st->key.expert) : nullptr;
-            if (src) validate_prepacked(*it->second, src);
+            if (src) {
+                try { validate_prepacked(*it->second, src); }
+                catch (...) { queue.abandon(st->key); throw; }
+            }
             const int space = src ? park->park(st->key, st->priority) : -1;
             if (space < 0) { queue.abandon(st->key); ++counters.pf_refused; trace.note(TQTrace::Refused, st->key, -1, nullptr, src, total); continue; }
             char * dst = pf_staging + size_t(space) * space_bytes;
@@ -989,6 +992,11 @@ void MixedExpertCache::prefetch_impl(int layer, const std::vector<int> & ids, cu
         }
     }
     if (wanted.empty()) return;
+    for (int wid : wanted) {
+        const int id = wid < -1 ? -2 - wid : wid;
+        if (id < 0 || id >= s.experts) continue;
+        if (const char * src = s.prepacked(layer, id)) s.validate_prepacked(*bank, src);
+    }
     std::set<int> keep(ids.begin(), ids.end());
     if (after_release) checked(cudaStreamWaitEvent(copy, bank->released, 0));  // last reader: the bank's previous use
     else {
@@ -1026,7 +1034,6 @@ void MixedExpertCache::prefetch_impl(int layer, const std::vector<int> & ids, cu
         }
         const char * src = s.prepacked(layer, id);
         if (!src) continue;
-        s.validate_prepacked(*bank, src);
         if (bank->ids[target] >= 0) ++s.counters.evictions;
         s.note_evict(layer, *bank, target); s.note_fetch(layer, id, total);
         size_t off = 0;
@@ -1091,24 +1098,52 @@ int MixedExpertCache::drip_refill(size_t budget) {
         if (b != s.banks.end()) per_layer = std::max(per_layer, State::expert_bytes(*b->second));
     }
     const size_t quota = drip_quota(budget, per_layer, s.refill_queue.size());
-    size_t used = 0; int issued = 0;
+    size_t used = 0; int issued = 0; bool recorded = false;
+    struct DripFinish {
+        State & s; int & issued; bool & recorded;
+        ~DripFinish() { if (issued && !recorded) { (void) cudaEventRecord(s.drip_done, s.drip); s.drip_flying = true; } }
+    } drip_finish{s, issued, recorded};
     std::vector<void *> batch_dst;
     std::vector<const void *> batch_src;
     std::vector<size_t> batch_bytes;
+    struct Planned { int slot, id; const char * src; };
+    std::vector<Planned> planned;
     for (auto it = s.refill_queue.begin(); it != s.refill_queue.end() && used < budget;) {
         const int layer = it->first; auto & q = it->second;
         const auto b = s.banks.find(layer);
         State::Bank * bank = b == s.banks.end() ? nullptr : b->second.get();
+        planned.clear();
+        size_t qi = 0;
+        bool exhausted = false;
+        if (bank) {
+            size_t plan_used = used;
+            const size_t exp_bytes = State::expert_bytes(*bank);
+            int next_slot = 0;
+            while (planned.size() < quota && plan_used < budget) {
+                int slot = -1;
+                while (next_slot < bank->cap) {
+                    if (bank->ids[size_t(next_slot)] < 0) { slot = next_slot++; break; }
+                    ++next_slot;
+                }
+                while (qi < q.size() &&
+                       (std::find(bank->ids.begin(), bank->ids.end(), q[qi]) != bank->ids.end() ||
+                        std::any_of(planned.begin(), planned.end(), [&](const Planned & p) { return p.id == q[qi]; })))
+                    ++qi;
+                const char * src = slot >= 0 && qi < q.size() ? s.prepacked(layer, q[qi]) : nullptr;
+                if (!src) { exhausted = true; break; }  // no empty slot or nothing left
+                s.validate_prepacked(*bank, src);
+                planned.push_back({slot, q[qi], src});
+                plan_used += exp_bytes;
+                ++qi;
+            }
+        }
+        if (exhausted) q.clear();
+        else if (qi > 0) q.erase(q.begin(), q.begin() + ptrdiff_t(qi));
         int here = 0;
         batch_dst.clear(); batch_src.clear(); batch_bytes.clear();
-        while (bank && size_t(here) < quota && used < budget) {
-            int slot = -1;
-            for (int j = 0; j < bank->cap; ++j) if (bank->ids[size_t(j)] < 0) { slot = j; break; }
-            while (!q.empty() && std::find(bank->ids.begin(), bank->ids.end(), q.front()) != bank->ids.end()) q.pop_front();
-            const char * src = slot >= 0 && !q.empty() ? s.prepacked(layer, q.front()) : nullptr;
-            if (!src) { q.clear(); break; }  // no empty slot or nothing left
-            s.validate_prepacked(*bank, src);
-            const int id = q.front(); q.pop_front();
+        for (const auto & item : planned) {
+            const int slot = item.slot, id = item.id;
+            const char * src = item.src;
             if (!here && bank->used && bank->released) checked(cudaStreamWaitEvent(s.drip, bank->released, 0));
             if (!here && bank->pending && bank->ready) checked(cudaStreamWaitEvent(s.drip, bank->ready, 0));
             size_t off = 0;
@@ -1144,7 +1179,7 @@ int MixedExpertCache::drip_refill(size_t budget) {
         size_t left = 0; for (const auto & [l, q] : s.refill_queue) left += q.size();
         std::fprintf(stderr, "DRIP %d experts %.1f MB, %zu layers / %zu experts still queued\n", issued, used / 1048576.0, s.refill_queue.size(), left);
     }
-    if (issued) { checked(cudaEventRecord(s.drip_done, s.drip)); s.drip_flying = true; }
+    if (issued) { checked(cudaEventRecord(s.drip_done, s.drip)); s.drip_flying = true; recorded = true; }
     return issued;
 }
 void MixedExpertCache::set_miss_stream(cudaStream_t m) {
