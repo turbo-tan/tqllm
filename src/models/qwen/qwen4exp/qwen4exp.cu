@@ -782,11 +782,15 @@ __global__ void fn_swiglu_bf16_h_k(const __nv_bfloat16 * g, const __nv_bfloat16 
 }
 // same element arithmetic as fn_swiglu_bf16_h_k, only on the assignments of a grouped-expert pass (slot lists); blockIdx.x
 // strides over the slot's rows (a cap x slots grid would launch mostly empty blocks)
+template<bool Grouped>
 __global__ void fn_swiglu_bf16_h_groups_k(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * o, const int * counts,
                                                const int * groups, int capacity, int ff) {
-    const int slot = blockIdx.y, n = counts[slot];
+    if constexpr (!Grouped) {
+        if (groups[blockIdx.x] < 0) return;
+    }
+    const int slot = blockIdx.y, n = Grouped ? counts[slot] : capacity;
     for (int col = blockIdx.x; col < n; col += gridDim.x) {
-        const int64_t base = int64_t(groups[int64_t(slot) * capacity + col]) * ff;
+        const int64_t base = int64_t(Grouped ? groups[int64_t(slot) * capacity + col] : col) * ff;
         for (int j = threadIdx.x; j < ff; j += blockDim.x) {
             const int64_t i = base + j;
             const float a = __bfloat162float(g[i]); o[i] = __float2half_rn(__fmul_rn(__fdiv_rn(a, __fadd_rn(1.f, expf(-a))), __bfloat162float(u[i])));
@@ -1455,7 +1459,12 @@ void fn_swiglu_bf16_h_groups(const __nv_bfloat16 * g, const __nv_bfloat16 * u, _
                              int slots, int capacity, int ff, cudaStream_t s) {
     if (slots <= 0 || slots > 65535 || capacity <= 0 || ff <= 0 || !g || !u || !o || !counts || !groups)
         throw std::invalid_argument("Flash-Next grouped swiglu: invalid shape or pointer");
-    fn_swiglu_bf16_h_groups_k<<<dim3(unsigned(std::min(capacity, 64)), unsigned(slots)), 256, 0, s>>>(g, u, o, counts, groups, capacity, ff);
+    fn_swiglu_bf16_h_groups_k<true><<<dim3(unsigned(std::min(capacity, 64)), unsigned(slots)), 256, 0, s>>>(g, u, o, counts, groups, capacity, ff);
+}
+void fn_swiglu_bf16_h_slots(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * o, const int * slots,
+                            int assignments, int ff, cudaStream_t s) {
+    if (assignments <= 0 || ff <= 0) return;
+    fn_swiglu_bf16_h_groups_k<false><<<assignments, 256, 0, s>>>(g, u, o, nullptr, slots, assignments, ff);
 }
 void fn_swiglu_f32(const float * g, const float * u, float * o, int64_t n, cudaStream_t s, __half * o_h) {
     if (n <= 0 || !g || !u || !o) throw std::invalid_argument("Flash-Next swiglu: invalid shape or pointer");

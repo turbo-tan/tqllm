@@ -120,7 +120,7 @@ Generated from `config/debug_keys.yaml`.
 | `full_head` |  | the full int8 head, every row; with sampling the exact draw from every logit: the reference for the screened head |
 | `glm_dump` |  | GLM-5.3-Flash: per-layer dumps (runs without CUDA graphs) |
 | `glm_no_graph` |  | GLM-5.3-Flash: no captured layer graphs (A/B) |
-| `graphs` |  | each CUDA graph cache miss with the cache size, evictions and free device memory |
+| `graphs` | eager (optional) | log CUDA graph cache misses; eager disables Flash-Next trunk graph capture for comparison |
 | `head3` |  | the LM head's first pass in 3 bits, k3: 0.22 GB less VRAM for Qwen3.8; sampling stays exact, greedy keeps the top-16 shortlist |
 | `head_check` |  | exact sampling: every sampled column also drawn from all int8 logits, and the first-pass error in estimated sigmas; slow |
 | `i8_alpha` | X | int8 prefill SmoothQuant strength, default 0.75 |

@@ -22,6 +22,7 @@ struct PrefillShape {
     int hidden = 0, hc = 0, expert_ff = 0, topk = 0, experts = 0, layers = 0;
     size_t expert_block_bytes = 0;  // one staged expert (gate + up + down, data + aux) in the bank layout
     bool wide_bf16 = false;         // DecodeModel::prefill_wide_bf16: BF16 wide rows beside res_keep
+    bool fitq_input_f32 = false;    // A8 experts preserve FP32 FFN rows for A8 rounding
 };
 
 enum class PrefillExpertIo : uint8_t {
@@ -131,6 +132,7 @@ inline PrefillChunkBytes prefill_chunk_bytes(const PrefillShape & s, const Prefi
     // pf_inject f32 [n hc], pf_weights f32 [A], pf_sw f32 [n], pf_xr half [n h], pf_sd f32 [n h], pf_routed int [A],
     // pf_idx int (pass tables, bounded by 8 A), q8_1 tiles of the gate/up input (144 bytes per 128 values)
     b.activations = n * size_t(s.hc) * 4 + A * 4 + n * 4 + n * h * 2 + n * h * 4 + A * 4 + 8 * A * 4 + n * ((h + 127) / 128) * 144;
+    if (s.fitq_input_f32) b.activations += n * h * sizeof(float);  // pf_xr_f32
     // pf_eg, pf_eu bf16 [A ff], pf_ax half [A ff] (skipped on DirectOut), pf_ed bf16 [A h]
     b.expert_io = (t.policy.expert_io == PrefillExpertIo::DirectOut ? 0 : 3 * A * ff * 2) + A * h * 2;
     const size_t raw_staging = 2 * align256(size_t(t.stage) * s.expert_block_bytes);

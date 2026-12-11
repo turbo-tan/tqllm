@@ -22,7 +22,7 @@ __global__ void __launch_bounds__(512) cand_gdn_seq_fast(
     int vh,
     int n,
     int chunks,
-    bool state_f16)
+    bool state_f16, bool grouped)
 {
     extern __shared__ float sm[];
 
@@ -34,7 +34,7 @@ __global__ void __launch_bounds__(512) cand_gdn_seq_fast(
     const int head = blockIdx.x;
     const int v0 = blockIdx.y * VS;
     const int tid = threadIdx.x;
-    const int key_head = head % kh;
+    const int key_head = tqllm_cuda::gdn_key_head(head, kh, vh, grouped);
 
     float* S_T = sm;
     float* Wc  = S_T + DIM * ST;
@@ -281,14 +281,14 @@ __global__ void __launch_bounds__(256) cand_gdn_seq_generic(
     int dim,
     int n,
     int chunks,
-    bool state_f16)
+    bool state_f16, bool grouped)
 {
     extern __shared__ float sm[];
     const int P = dim + 1;
     const int head = blockIdx.x;
     const int v0 = blockIdx.y * VS;
     const int tid = threadIdx.x;
-    const int key_head = head % kh;
+    const int key_head = tqllm_cuda::gdn_key_head(head, kh, vh, grouped);
 
     float* S  = sm;
     float* Wc = S + VS * P;
@@ -425,7 +425,7 @@ static void fn_gdn_seq_fast(const float* qk,
                   int n,
                   int chunks,
                   cudaStream_t s,
-                  bool state_f16 = false)
+                   bool state_f16, bool grouped)
 {
     constexpr int C = 32;
     constexpr int VS_FAST = 64;
@@ -450,7 +450,7 @@ static void fn_gdn_seq_fast(const float* qk,
         }();
         if (fast_ok) {
             gdn_seq_fast_ns::cand_gdn_seq_fast<C, VS_FAST, DIM_FAST><<<dim3(vh, DIM_FAST / VS_FAST), 512, smem, s>>>(
-                qk, U, W, Mg, lg, state, next, out, kh, vh, n, chunks, state_f16);
+                 qk, U, W, Mg, lg, state, next, out, kh, vh, n, chunks, state_f16, grouped);
             return;
         }
     }
@@ -472,5 +472,5 @@ static void fn_gdn_seq_fast(const float* qk,
     }
 
     gdn_seq_fast_ns::cand_gdn_seq_generic<C, VS_GENERIC, 128><<<dim3(vh, dim / VS_GENERIC), 256, smem, s>>>(
-        qk, U, W, Mg, lg, state, next, out, kh, vh, dim, n, chunks, state_f16);
+         qk, U, W, Mg, lg, state, next, out, kh, vh, dim, n, chunks, state_f16, grouped);
 }

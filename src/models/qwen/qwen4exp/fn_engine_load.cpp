@@ -10,7 +10,9 @@
 #include "debug.hpp"
 #include "device_free.hpp"
 #include "fn_engine.hpp"
+#include "fn_moe_a8.hpp"
 #include "gguf.hpp"
+#include "fitq_file.hpp"
 #include "fn_ablate.hpp"
 #include "core/tp_comm.hpp"
 #include "core/split_bounds.hpp"
@@ -61,10 +63,11 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // (GdnSeqs / AttnSeqs / QsaBlockJobs kMax); checked once the manifest is read
     require(nslots <= 128, "Flash-Next serves up to --np 128");
     auto & f = f_;
+    const bool is_fitq = fitq::is_fitq_source(manifest);
     const bool is_gguf = std::filesystem::path(manifest).extension() == ".gguf";
     bool slots_given = false;
-    if (is_gguf) {
-        f.ggufs = tqllm::gguf_split_paths(manifest);
+    if (is_fitq || is_gguf) {
+        f.ggufs = is_fitq ? std::vector<std::string>{manifest} : tqllm::gguf_split_paths(manifest);
         slots_given = true; f.slots_auto = true; f.slots = kAutoStartSlots;
     } else {
         std::ifstream in(manifest); require(bool(in), "cannot open Flash-Next manifest " + manifest);
@@ -134,6 +137,19 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     if (options.loop_passes > 0) f.loop_passes = options.loop_passes;
     if (options.loop_cd_omega >= 0.f) f.loop_cd_omega = options.loop_cd_omega;
     if (options.self_spec) f.self_spec = true;
+    const bool any_fitq = is_fitq ||
+        std::any_of(f.ggufs.begin(), f.ggufs.end(), [](const std::string & p) { return fitq::is_fitq_source(p); }) ||
+        (!f.mtp.empty() && fitq::is_fitq_source(f.mtp)) ||
+        (!f.dflash.empty() && fitq::is_fitq_source(f.dflash));
+    if (any_fitq) {
+        const char * dv_env = std::getenv("TQFN_DRAFT_VOCAB");
+        require(tqllm::has_mma_m16n8(), "FITQ inference requires sm_80 or newer; use the TQ_XS GGUF");
+        require(f.ggufs.size() == 1 && fitq::is_fitq_source(f.ggufs[0]),
+                "FITQ cannot be mixed with GGUF shards");
+        require(f.mtp.empty() && f.dflash.empty() && f.draft_vocab.empty() && (!dv_env || !*dv_env) && !f.self_spec,
+                "FITQ does not support external drafters or --self-spec yet");
+        require(nslots == 1 && !options.split && !options.ep, "FITQ requires one slot on one GPU");
+    }
     require(f.cold_store_path.empty() || !f.hot_map_path.empty(), "cold_store requires hot_map");
     require(!f.hot_slots || !f.hot_map_path.empty(), "hot_slots requires hot_map");
     require(!f.cold_streaming || (f.cold_mmap && f.cold_readers>=2),"cold_streaming requires cold_mmap and at least2 cold_readers");
@@ -141,7 +157,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     require(!f.cold_mmap || !f.cold_store_path.empty(),"cold_mmap requires a persistent cold store");
     require(!f.cold_reclaim_hot || !f.cold_store_path.empty(),"cold_reclaim_hot requires a persistent cold store");
     require(!f.cold_readers || !f.cold_store_path.empty(),"cold_readers requires a persistent cold store");
-    require(!f.ggufs.empty() && (is_gguf || !f.mtp.empty() || !f.dflash.empty() || f.self_spec || f.drafts == 0), "manifest needs gguf and mtp or dflash lines");
+    require(!f.ggufs.empty() && (is_gguf || is_fitq || !f.mtp.empty() || !f.dflash.empty() || f.self_spec || f.drafts == 0), "manifest needs gguf and mtp or dflash lines");
     if (f.self_spec && f.drafts == 0) f.drafts = 4;
     if (!slots_given) { f.slots_auto = true; f.slots = kAutoStartSlots; }  // sized from the device at start-up
     f.chunk = prefill_chunk(options.tune.chunk, f.chunk);  // --prefill-chunk (16384) over the manifest, also when it has none
@@ -192,7 +208,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         f.cp->run.self_spec = true;
         require(f.cp->loop_adapter && f.cp->loop_adapter->active(), "--self-spec requires an active --loop-adapter with T >= 2");
     }
-    if (!options.exact)  // approximate mode: the BF16 mixers as Q8_0 (0.63 of 1.26 GB per decode step)
+    if (!options.exact && !f.cp->file("output.weight").folder())  // the in-place replacement is only for GGUF weights
         if (const int q = f.cp->requant_hc_mixers_q8()) std::fprintf(stderr, "tqllm: --exact off: %d hyper-connection mixer matrices BF16 -> Q8_0\n", q);
     { int dev = 0, um = 0; cudaGetDevice(&dev);
       f.cp->run.unified_memory = cudaDeviceGetAttribute(&um, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) == cudaSuccess && um; }
@@ -512,7 +528,11 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         std::fprintf(stderr, "tqllm: packed experts built from the GGUF in memory: %.1f GB in %.0f s\n", f.packed.bytes / 1e9,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     } else {
-    f.packed = open_packed(f.experts);
+    auto external = open_packed(f.experts);
+    const auto unmap = [bytes = external.bytes](const char * p) {
+        ::munmap(const_cast<char *>(p), bytes);
+    };
+    const std::unique_ptr<const char, decltype(unmap)> mapping(external.map, unmap);
     // TQLLM_DEBUG=keep_map:FILE (expert pruning): int32 [layers][experts], each expert's index in a compact pack or -1 (pruned); the router
     // masks pruned experts out (rt.keep_mask) and the pack holds only the kept ones (K per layer)
     if (const char * km = tqllm::debug_cstr("keep_map")) {
@@ -526,12 +546,13 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         size_t kept = 0; for (int32_t v : keep_map) kept += v >= 0;
         std::fprintf(stderr, "tqllm: expert pruning: %zu of %d experts kept (%d per layer in the pack, %.1f %%)\n", kept, c.layers * c.experts, keep_k, 100.0 * kept / (c.layers * c.experts));
     }
-    require(f.packed.layers == c.layers && f.packed.experts == (keep_map.empty() ? c.experts : keep_k), "packed experts do not match the model");
+    require(external.layers == c.layers && external.experts == (keep_map.empty() ? c.experts : keep_k), "packed experts do not match the model");
     // --split layer: only this rank's layers are copied into pinned memory (map + base[l] stays valid for them)
-    if (run.split) { f.packed.lo = int(run.lr.lo); f.packed.hi = int(run.lr.hi); }
-    const auto span = packed_span(f.packed.base, f.packed.block, f.packed.experts, std::max(0, f.packed.lo), std::min(f.packed.layers, f.packed.hi));
-    const size_t file_bytes = f.packed.bytes, held = size_t(span.second - span.first);
+    if (run.split) { external.lo = int(run.lr.lo); external.hi = int(run.lr.hi); }
+    const auto span = packed_span(external.base, external.block, external.experts, std::max(0, external.lo), std::min(external.layers, external.hi));
+    const size_t held = size_t(span.second - span.first);
     char * host = nullptr; ck(cudaMallocHost(reinterpret_cast<void **>(&host), held));
+    std::unique_ptr<char, decltype(&cudaFreeHost)> pinned(host, cudaFreeHost);
     {
         const auto t_load0 = std::chrono::steady_clock::now();
         constexpr size_t kChunk = size_t(32) << 20;
@@ -598,7 +619,11 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         std::fprintf(stderr, "tqllm: packed experts loaded into pinned memory: %.1f GB in %.1f s (%zu threads)\n",
                      double(held) / 1e9, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count(), n_threads);
     }
-    ::munmap(const_cast<char *>(f.packed.map), file_bytes); f.packed.map = host - span.first; f.packed.bytes = held;
+    validate_slot_pack(external, {host, held}, span.first, c.hidden, c.expert_ff, [&](int l, int e) {
+        return checkpoint.expert_payload(l, e);
+    });
+    external.map = pinned.release() - span.first; external.bytes = held;
+    f.packed = std::move(external);
     }
     require(!f.packed.tiled || tile_banks, "this expert pack is stored tiled (sm_80+ layout); below sm_80 use the GGUF, not the pack");
     if (!f.packed.tiled && tile_banks) {
@@ -789,6 +814,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // that while the banks are built, so the slot count is not capped by buffers the warm-up does not use
     if (const size_t warm_arena = std::max(f.arena_decode, tqllm::prefill_arena_bytes(512)); f.arena.size > warm_arena) {
         ck(cudaFree(f.arena.base)); ck(cudaMalloc(&f.arena.base, warm_arena)); f.arena.size = warm_arena; f.arena.used = 0; }
+    checkpoint.preload_a8_mats();
     const int stage_full = run.tune.stage; run.tune.stage = std::min(run.tune.stage, 32);
     { const auto w0 = std::chrono::steady_clock::now();
       DecodeModel warm(checkpoint, *f.fixtures, *f.cache, 640 + 3 * 64);  // 64 + 512 tokens, then up to three slots=auto rebuilds of 64
@@ -1063,6 +1089,11 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
       size_t fr = 0, tot = 0; ck(cudaMemGetInfo(&fr, &tot));
       std::fprintf(stderr, "tqllm: Flash-Next warm-up %.1f s: expert banks %.0f MB, %.0f MB free\n",
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count(), f.cache->stats().device_bytes / 1048576.0, fr / 1048576.0); }
+    if (any_fitq) {
+        note = "FITQ, context " + std::to_string(context) + ", " + std::to_string(f.slots) +
+               " expert slots/layer, " + std::to_string(f.cache->stats().device_bytes >> 20) + " MiB expert banks";
+        std::fprintf(stderr, "tqllm: memory fit: %s\n", note.c_str());
+    }
     {   // building the banks read every expert through the page cache and pushed the per-layer token embedding out (a
         // GB10 then read 16 random rows per token from the disk: ~22 ms per np 4 step with the GPU idle); once every expert
         // is in a bank its file pages are dropped, and the embedding is read in again

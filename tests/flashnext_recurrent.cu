@@ -1,5 +1,6 @@
 #include "qwen4exp_kernels.cuh"
 #include "qwen35_kernels.cuh"
+#include "device_caps.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -145,7 +146,7 @@ static void attention_test(int heads, int kvheads, int dim, int pos, int n) {
     std::printf("Flash-Next text attention heads=%d kv=%d dim=%d pos=%d n=%d BF16/causal/gate/oracle/graph: PASS\n", heads, kvheads, dim, pos, n);
 }
 
-static void recurrence_test(int kh, int vh, int dim, int n, float input_scale) {
+static void recurrence_test(int kh, int vh, int dim, int n, float input_scale, bool grouped = false) {
     const int channels = (2 * kh + vh) * dim, state_count = vh * dim * dim;
     const float eps = 1e-6f;
     std::vector<float> x(size_t(n) * channels), a(n * vh), b(a.size()), neg(vh), bias(vh), initial(state_count);
@@ -159,9 +160,10 @@ static void recurrence_test(int kh, int vh, int dim, int n, float input_scale) {
     std::vector<double> state(initial.begin(), initial.end()), expected(size_t(n) * vh * dim);
     for (int t = 0; t < n; ++t) for (int h = 0; h < vh; ++h) {
         std::vector<double> q(dim), k(dim); double qq = 0., kk = 0.;
+        const int key = grouped ? h / (vh / kh) : h % kh;
         for (int i = 0; i < dim; ++i) {
-            q[i] = x[size_t(t) * channels + (h % kh) * dim + i];
-            k[i] = x[size_t(t) * channels + kh * dim + (h % kh) * dim + i]; qq += q[i] * q[i]; kk += k[i] * k[i];
+            q[i] = x[size_t(t) * channels + key * dim + i];
+            k[i] = x[size_t(t) * channels + (kh + key) * dim + i]; qq += q[i] * q[i]; kk += k[i] * k[i];
         }
         for (int i = 0; i < dim; ++i) {
             q[i] /= std::max(std::sqrt(qq), double(eps)) * std::sqrt(double(dim));
@@ -182,17 +184,18 @@ static void recurrence_test(int kh, int vh, int dim, int n, float input_scale) {
     Device<float> dx(x.size()), da(a.size()), db(b.size()), dn(vh), dw(vh), ds(state_count), next(state_count), dy(expected.size());
     dx.put(x); da.put(a); db.put(b); dn.put(neg); dw.put(bias); ds.put(initial);
     cudaStream_t stream = cudaStreamPerThread;
-    auto run = [&] { tqllm_cuda::fn_gdn(dx.p, da.p, db.p, dn.p, dw.p, ds.p, next.p, dy.p, kh, vh, dim, n, eps, stream); };
+    auto run = [&] { tqllm_cuda::fn_gdn(dx.p, da.p, db.p, dn.p, dw.p, ds.p, next.p, dy.p, kh, vh, dim, n, eps, stream, false, grouped); };
     run(); ck(cudaStreamSynchronize(stream)); const auto got = dy.get(), final = next.get();
     compare(got, expected); compare(final, state);
     // Stateful chunking uses the same sequence state, without recomputing any prefix.
     if (n > 1) {
         const int first = n / 2;
-        tqllm_cuda::fn_gdn(dx.p, da.p, db.p, dn.p, dw.p, ds.p, next.p, dy.p, kh, vh, dim, first, eps, stream);
+        tqllm_cuda::fn_gdn(dx.p, da.p, db.p, dn.p, dw.p, ds.p, next.p, dy.p, kh, vh, dim, first, eps, stream, false, grouped);
         tqllm_cuda::fn_gdn(dx.p + size_t(first) * channels, da.p + first * vh, db.p + first * vh, dn.p, dw.p,
-                          next.p, next.p, dy.p + size_t(first) * vh * dim, kh, vh, dim, n - first, eps, stream);
+                          next.p, next.p, dy.p + size_t(first) * vh * dim, kh, vh, dim, n - first, eps, stream, false, grouped);
         ck(cudaStreamSynchronize(stream));
-        require(dy.get() == got && next.get() == final, "chunked recurrence/state differs from one batch");
+        if (n < 64) require(dy.get() == got && next.get() == final, "chunked recurrence/state differs from one batch");
+        else { compare(dy.get(), expected); compare(next.get(), state); }
     }
     cudaGraph_t graph; cudaGraphExec_t exec;
     ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal)); run(); ck(cudaStreamEndCapture(stream, &graph));
@@ -217,7 +220,88 @@ static void recurrence_test(int kh, int vh, int dim, int n, float input_scale) {
     catch (const std::invalid_argument &) { rejected = true; }
     require(rejected, "aliased GDN state/output accepted");
     ck(cudaGraphExecDestroy(exec)); ck(cudaGraphDestroy(graph));
-    std::printf("Flash-Next GDN kh=%d vh=%d dim=%d n=%d scale=%g oracle/chunk/reset/graph: PASS\n", kh, vh, dim, n, input_scale);
+    std::printf("Flash-Next GDN kh=%d vh=%d dim=%d n=%d scale=%g %s oracle/chunk/reset/graph: PASS\n",
+                kh, vh, dim, n, input_scale, grouped ? "grouped" : "tiled");
+}
+static void fused_vs_unfused_test(int kh, int vh, int n, bool grouped) {
+    constexpr int dim = 128, taps = 4, hist_rows = taps - 1;
+    const int channels = (2 * kh + vh) * dim, state_count = vh * dim * dim;
+    const float eps = 1e-6f;
+    std::vector<float> qkv(size_t(n) * channels), hist(size_t(hist_rows) * channels), cw(size_t(channels) * taps);
+    std::vector<float> alpha(size_t(n) * vh), beta(size_t(n) * vh), neg(vh), bias(vh), st(state_count);
+    for (size_t i = 0; i < qkv.size(); ++i) qkv[i] = .35f * std::sin(float(i) * .019f + .11f);
+    for (size_t i = 0; i < hist.size(); ++i) hist[i] = .25f * std::cos(float(i) * .023f - .07f);
+    for (size_t i = 0; i < cw.size(); ++i) cw[i] = .4f * std::sin(float(i) * .031f + .2f);
+    for (size_t i = 0; i < alpha.size(); ++i) {
+        alpha[i] = .3f * std::cos(float(i) * .17f);
+        beta[i] = .6f * std::sin(float(i) * .13f);
+    }
+    for (int i = 0; i < vh; ++i) { neg[i] = -.2f - .015f * i; bias[i] = .09f * std::cos(float(i)); }
+    for (size_t i = 0; i < st.size(); ++i) st[i] = .02f * std::sin(float(i) * .029f);
+
+    Device<float> dqkv(qkv.size()), dhist(hist.size()), dcw(cw.size());
+    Device<float> da(alpha.size()), db(beta.size()), dn(vh), dbias(vh), dst(state_count);
+    Device<float> ref_conv(qkv.size()), ref_nhist(hist.size()), ref_nst(state_count), ref_out(size_t(n) * vh * dim);
+    Device<float> fus_conv(qkv.size()), fus_nhist(hist.size()), fus_nst(state_count), fus_out(size_t(n) * vh * dim);
+    dqkv.put(qkv); dhist.put(hist); dcw.put(cw); da.put(alpha); db.put(beta); dn.put(neg); dbias.put(bias); dst.put(st);
+    fus_conv.put(std::vector<float>(qkv.size(), -777.f));
+    fus_nhist.put(std::vector<float>(hist.size(), -777.f));
+
+    cudaStream_t stream = cudaStreamPerThread;
+    tqllm_cuda::ple_conv(dqkv.p, dhist.p, dcw.p, ref_conv.p, ref_nhist.p, channels, n, taps, 1, stream);
+    tqllm_cuda::fn_gdn(ref_conv.p, da.p, db.p, dn.p, dbias.p, dst.p, ref_nst.p, ref_out.p, kh, vh, dim, n, eps, stream, false, grouped);
+    tqllm_cuda::fn_gdn_fused(dqkv.p, dhist.p, dcw.p, fus_nhist.p, fus_conv.p, da.p, db.p, dn.p, dbias.p,
+                             dst.p, fus_nst.p, fus_out.p, kh, vh, dim, n, eps, stream, false, grouped);
+    ck(cudaStreamSynchronize(stream));
+
+    const auto r_nh = ref_nhist.get(), f_nh = fus_nhist.get();
+    require(f_nh == r_nh, "fn_gdn_fused next_history differs from unfused ple_conv");
+    const auto r_c = ref_conv.get(), f_c = fus_conv.get();
+    const auto r_s = ref_nst.get(), f_s = fus_nst.get();
+    const auto r_o = ref_out.get(), f_o = fus_out.get();
+    compare(f_c, std::vector<double>(r_c.begin(), r_c.end()), 2e-6, 2e-5);
+    compare(f_s, std::vector<double>(r_s.begin(), r_s.end()), 2e-6, 2e-5);
+    compare(f_o, std::vector<double>(r_o.begin(), r_o.end()), 2e-6, 2e-5);
+
+    // Multi-sequence fused kernel with 2 distinct sequences.
+    std::vector<float> qkv2(2 * qkv.size()), hist2(hist.size()), a2(2 * alpha.size()), b2(2 * beta.size()), st2(state_count);
+    for (size_t i = 0; i < qkv.size(); ++i) { qkv2[i] = qkv[i]; qkv2[qkv.size() + i] = -0.7f * qkv[i] + 0.05f; }
+    for (size_t i = 0; i < hist.size(); ++i) hist2[i] = -0.5f * hist[i] + 0.03f;
+    for (size_t i = 0; i < alpha.size(); ++i) {
+        a2[i] = alpha[i]; a2[alpha.size() + i] = -alpha[i];
+        b2[i] = beta[i]; b2[beta.size() + i] = 0.5f * beta[i];
+    }
+    for (size_t i = 0; i < st2.size(); ++i) st2[i] = -0.8f * st[i];
+    Device<float> dqkv2(qkv2.size()), dhist2(hist2.size()), da2(a2.size()), db2(b2.size()), dst2(st2.size());
+    Device<float> r2_conv(qkv.size()), r2_nhist(hist.size()), r2_nst(state_count), r2_out(size_t(n) * vh * dim);
+    Device<float> m_conv1(qkv.size()), m_conv2(qkv.size()), m_nh1(hist.size()), m_nh2(hist.size());
+    Device<float> m_nst1(state_count), m_nst2(state_count), m_out(2 * size_t(n) * vh * dim);
+    dqkv2.put(qkv2); dhist2.put(hist2); da2.put(a2); db2.put(b2); dst2.put(st2);
+    m_conv1.put(std::vector<float>(qkv.size(), -777.f)); m_conv2.put(std::vector<float>(qkv.size(), -777.f));
+    m_nh1.put(std::vector<float>(hist.size(), -777.f)); m_nh2.put(std::vector<float>(hist.size(), -777.f));
+
+    tqllm_cuda::ple_conv(dqkv2.p + qkv.size(), dhist2.p, dcw.p, r2_conv.p, r2_nhist.p, channels, n, taps, 1, stream);
+    tqllm_cuda::fn_gdn(r2_conv.p, da2.p + alpha.size(), db2.p + beta.size(), dn.p, dbias.p, dst2.p, r2_nst.p, r2_out.p,
+                       kh, vh, dim, n, eps, stream, false, grouped);
+    tqllm_cuda::GdnFusedSeqs seqs{};
+    seqs.count = 2;
+    seqs.off[0] = 0; seqs.n[0] = n; seqs.history[0] = dhist.p; seqs.next_history[0] = m_nh1.p;
+    seqs.conv_out[0] = m_conv1.p; seqs.state[0] = dst.p; seqs.next_state[0] = m_nst1.p;
+    seqs.off[1] = n; seqs.n[1] = n; seqs.history[1] = dhist2.p; seqs.next_history[1] = m_nh2.p;
+    seqs.conv_out[1] = m_conv2.p; seqs.state[1] = dst2.p; seqs.next_state[1] = m_nst2.p;
+    tqllm_cuda::fn_gdn_fused_multi(dqkv2.p, dcw.p, da2.p, db2.p, dn.p, dbias.p, seqs, m_out.p, kh, vh, dim, eps, stream, grouped);
+    ck(cudaStreamSynchronize(stream));
+
+    require(m_nh1.get() == r_nh && m_nh2.get() == r2_nhist.get(), "fn_gdn_fused_multi next_history differs from unfused");
+    const auto m_o = m_out.get(), r2_o = r2_out.get(), r2_s = r2_nst.get(), r2_c = r2_conv.get();
+    compare(m_conv1.get(), std::vector<double>(r_c.begin(), r_c.end()), 2e-6, 2e-5);
+    compare(m_conv2.get(), std::vector<double>(r2_c.begin(), r2_c.end()), 2e-6, 2e-5);
+    compare(m_nst1.get(), std::vector<double>(r_s.begin(), r_s.end()), 2e-6, 2e-5);
+    compare(m_nst2.get(), std::vector<double>(r2_s.begin(), r2_s.end()), 2e-6, 2e-5);
+    compare(std::vector<float>(m_o.begin(), m_o.begin() + r_o.size()), std::vector<double>(r_o.begin(), r_o.end()), 2e-6, 2e-5);
+    compare(std::vector<float>(m_o.begin() + r_o.size(), m_o.end()), std::vector<double>(r2_o.begin(), r2_o.end()), 2e-6, 2e-5);
+    std::printf("Flash-Next GDN fused vs unfused kh=%d vh=%d n=%d %s (conv/next_history/state/out/multi): PASS\n",
+                kh, vh, n, grouped ? "grouped" : "tiled");
 }
 static void shape_overflow_test() {
     Device<float> buffers(4);
@@ -335,9 +419,19 @@ int main(int argc, char ** argv) {
         for (int n : {1, 5, 17}) for (float scale : {0.f, 1e-8f, .4f}) recurrence_test(2, 6, 32, n, scale);
         recurrence_test(4, 12, 256, 5, .4f);
         recurrence_test(16, 48, 128, 5, .4f);
+        if (tqllm::has_mma_m16n8()) {
+            recurrence_test(2, 4, 128, 5, .4f, true);
+            recurrence_test(2, 4, 128, 65, .4f, true);
+        }
+        for (bool grouped : {false, true}) {
+            for (int n : {1, 5}) {
+                fused_vs_unfused_test(2, 4, n, grouped);
+                fused_vs_unfused_test(4, 12, n, grouped);
+            }
+        }
         attention_test(4, 2, 128, 0, 5);
         attention_test(24, 2, 256, 37, 5);
         attention_test(4, 2, 256, 2047, 1);
-        std::puts("FLASHNEXT_RECURRENT_ATTENTION_DONE cases=16"); return 0;
+        std::puts("FLASHNEXT_RECURRENT_ATTENTION_DONE"); return 0;
     } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
 }

@@ -155,7 +155,7 @@ void DecodeModel::release_prefill() {
     ck(cudaDeviceSynchronize());
     {   // this sequence's layer-major buffers always go (np 8 x ~1 GB at a 16K chunk if every slot kept its own)
         pf_inject.reset(); pf_weights.reset(); pf_sw.reset(); pf_sd.reset(); pf_xr.reset(); pf_ax.reset();
-        pf_routed.reset(); pf_idx.reset(); pf_eg.reset(); pf_eu.reset(); pf_ed.reset();
+        pf_routed.reset(); pf_idx.reset(); pf_eg.reset(); pf_eu.reset(); pf_ed.reset(); pf_xr_f32.reset();
         pf_xq.reset(); pf_axq.reset(); pf_xs.reset(); pf_axs.reset(); pf_xsum.reset(); pf_axsum.reset();
     }
     auto & st = stage();
@@ -214,7 +214,11 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     auto lmark = [&](int i) { if (!kPrefillLog) return; ck(cudaDeviceSynchronize()); lt[i] = std::chrono::duration<double, std::milli>(lclk::now() - lt0).count(); };
     if (st.ids_cap < size_t(A)) { if (st.ids_host) ck(cudaFreeHost(st.ids_host)); st.ids_cap = std::max({size_t(A), 2 * st.ids_cap, size_t(1) << 20});
                                  ck(cudaMallocHost(reinterpret_cast<void **>(&st.ids_host), st.ids_cap * 4)); }
-    const PrefillSink base{wide, pf_inject->p, pf_xr->p, pf_routed->p, pf_weights->p, pf_sw->p, pf_sd->p, 0, wide_b};
+    const auto * ef = tqllm::expert_weight_format(cp.expert_type(layer, 0));
+    const bool a8_experts = ef && ef->has_expert_a8();
+    if (a8_experts) grow(pf_xr_f32, size_t(n) * h);
+    const PrefillSink base{wide, pf_inject->p, pf_xr->p, pf_routed->p, pf_weights->p, pf_sw->p, pf_sd->p, 0,
+                           wide_b, a8_experts ? pf_xr_f32->p : nullptr};
     const bool cut = !state_cuts.empty() && on_state_cut && !att_override; cut_calls += cut;
     const bool split_volta_tail = !tqllm::has_mma_m16n8() && (n > sub || (!cut && n > 1536));
     const int n_subs = split_volta_tail ? std::max(2, (n + sub - 1) / sub) : 1;
@@ -228,8 +232,9 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         if (cut) for (const auto & [off, w] : state_cuts) if (d + nd == off) { on_state_cut(layer, w); ++cut_fired[w & 1]; }
     }
     lmark(0);
+    const FnGateA8 gate_a8(cp.a8_gate_input(layer), base.xr_f32, n);
     const bool borrowed = size_t(layer) < pf_borrowed.size() && pf_borrowed[size_t(layer)] && cache.has_layout(layer);
-    const auto lay = cache.bank_ready(layer) || cache.has_layout(layer) ? cache.bank_layout(layer) : MixedExpertCache::BankLayout{};
+    auto lay = cache.bank_ready(layer) || cache.has_layout(layer) ? cache.bank_layout(layer) : MixedExpertCache::BankLayout{};
     struct Pass { int W, cap; size_t at; std::vector<int> slot_of; };
     std::vector<Pass> passes; size_t total = 0;
     std::vector<int> hot; int groups = 0; std::vector<std::vector<int>> hot_passes;
@@ -300,6 +305,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         }
     }
     const auto b_lay = cache.bank_layout(layer);
+    if (a8_experts && !lay.block) lay = b_lay;  // the first prepare above established the padded slot strides
     size_t need = 0;
     if (needs_stage && st.K > 0) { size_t off[6]; stage_offsets(b_lay, st.K, off); need = off[5] + align256(size_t(st.K) * b_lay.piece[5]); }
     require(need <= st.half_bytes, "layer-major prefill: staging bank too small for this layer");
@@ -433,6 +439,10 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         gemm(mm, x, y, rows, ps, per_expert);
     };
     auto run_pass = [&](const Mat (&m)[3], const Pass & ps) {
+        const tqllm::A8ExpertRoutes routes{nullptr, pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W,
+                                           n, K, ps.W, ps.cap};
+        if (fn_moe_a8(m[0], m[1], m[2], base.xr_f32, routes, ff, gate_a8.act, pf_ed->p,
+                      pf_eg ? pf_eg->p : nullptr, pf_eu ? pf_eu->p : nullptr, pf_ax ? pf_ax->p : nullptr)) return;
         if (nvfp4_mma_on && m[0].fmt->u4h_id() == 16 && m[1].fmt->u4h_id() == 16 && m[2].fmt->u4h_id() == 16) {
             const bool tiled = cp.run.tile_experts && tqllm_cuda::tiled_block_bytes(16) != 0;
             const int bn = (n * K <= ps.W * 24) ? 32 : ((n * K <= ps.W * 72) ? 64 : 128);

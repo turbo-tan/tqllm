@@ -838,7 +838,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         sh.wide_bf16 = S().model_->prefill_wide_bf16(std::min(checkpoint.run.tune.sub, chunk));
         // the staging halves are sized for the largest expert block of any layer (prefill_layer): mixed-format files have
         // bigger blocks in some layers (the first layer's block undercounted staging by 170 MB at 245K)
-        for (int l = 0; l < c.layers; ++l) if (f_.cache->has_layout(l)) {
+        for (int l = 0; l < c.layers; ++l) {
+            const auto * ef = tqllm::expert_weight_format(checkpoint.expert_type(l, 0));
+            sh.fitq_input_f32 = sh.fitq_input_f32 || (ef && ef->has_expert_a8());
+            if (!f_.cache->has_layout(l)) continue;
             const auto lay = f_.cache->bank_layout(l); size_t blk = 0;
             for (int i = 0; i < 6; ++i) blk += lay.piece[i];
             sh.expert_block_bytes = std::max(sh.expert_block_bytes, std::max(blk, size_t(lay.block)) + 6 * 256 / std::max(1, f_.cp->run.tune.stage));

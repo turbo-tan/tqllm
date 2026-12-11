@@ -3,6 +3,7 @@
 #include "debug.hpp"
 #include "core/device_caps.hpp"
 #include "fn_state.hpp"
+#include "fn_moe_a8.hpp"
 #include "experts/moe_kernels.cuh"
 #include "attn_volta.cuh"
 #include "attn_route.hpp"
@@ -117,6 +118,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
             checkpoint.project(prefix + "attn_qkv_gate.weight", input.p, qkvg_buf->p, c.hidden, channels + vh * dim, 1);
             if (!branch) checkpoint.project(prefix + "ssm_beta_alpha.weight", input.p, ba_buf->p, c.hidden, 2 * vh, 1);
         } else {
+            const FnSharedA8 shared_a8(checkpoint, prefix, "attn_qkv.weight", "attn_gate.weight", input.p, n, branch != nullptr);
             if (branch) {
                 const Checkpoint::OnStream on(checkpoint, branch->fork());
                 checkpoint.project(prefix + "attn_gate.weight", input.p, z.p, c.hidden, vh * dim, n);
@@ -213,7 +215,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
         }
         tqllm_cuda::fn_gdn_fused(qkv.p, carry ? carry->history->p : history.p, conv_weights, hist_out,
                                  save_spec ? carry->conv_saved->p : (direct ? convolved.p : nullptr), a.p, b.p, neg_a, bias, state_in, state_out,
-                                 out.p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16);
+                                 out.p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16, checkpoint.gdn_grouped_heads);
         if (carry) { std::swap(carry->history, carry->history2); std::swap(carry->state, carry->state2); }
     } else {
         if (d_par) {
@@ -247,7 +249,8 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
             tqllm_cuda::fn_gdn_tree(convolved.p, a.p, b.p, neg_a, bias, state_in, out.p, d_par,
                                     carry->qk_ws->p, carry->gates_ws->p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16);
         } else
-            tqllm_cuda::fn_gdn(convolved.p, a.p, b.p, neg_a, bias, state_in, state_out, out.p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16);
+            tqllm_cuda::fn_gdn(convolved.p, a.p, b.p, neg_a, bias, state_in, state_out, out.p, kh, vh, dim, n,
+                               float(checkpoint.epsilon), nullptr, state_f16, checkpoint.gdn_grouped_heads);
         if (carry) std::swap(carry->state, carry->state2);
     }
     if (fixtures) compare("gdn_recurrent_output" + suffix, out.get(), fixtures->values("attn_output" + suffix), .02);
@@ -351,6 +354,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     // a one-sequence decode step on device maps (tl_side): the k and v projections on the side branch beside the q projection
     // and its norm / rope, joined before the k norm (same projections of the same input)
     SideBranch * const branch = tl_side && carry && !pre && !fixtures ? &SideBranch::get() : nullptr;
+    const FnSharedA8 shared_a8_attn(checkpoint, prefix, "attn_q.weight", "attn_k.weight", !pre ? input.p : nullptr, n, branch != nullptr);
     if (!pre) {
         const Checkpoint::SharedInput shared_in(checkpoint, input.p, size_t(n) * c.hidden, const_cast<__half *>(input_h));
         // BF16 q / k / v weights read the caller's BF16 image: a layer-major mixer may leave the F32 rows unwritten

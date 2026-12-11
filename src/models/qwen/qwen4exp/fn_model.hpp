@@ -2,6 +2,7 @@
 #include <chrono>
 // Flash-Next model: DecodeModel (decode, layer-major prefill, MTP drafting) and the packed expert file.
 #include "fn_layers.hpp"
+#include "fn_moe_a8.hpp"
 #include "fn_phases.hpp"
 #include "expert_parallel.hpp"
 #include "decode_rules.hpp"
@@ -32,6 +33,10 @@ struct GraphTestHooks {
 inline GraphTestHooks & graph_test_hooks() {
     static GraphTestHooks h;
     return h;
+}
+inline bool eager_graph_debug() {
+    const auto * mode = tqllm::debug_value("graphs");
+    return mode && *mode == "eager";
 }
 inline size_t resolve_graph_cache_cap(bool is_mtp) {
     const size_t hook_cap = graph_test_hooks().max_graph_execs;
@@ -142,6 +147,7 @@ struct DecodeModel {
           rec(size_t(k.trunk_state_slots())), att(size_t(k.trunk_state_slots())),
           ple_past(size_t(k.trunk_state_slots())), history(c.ple, std::max<size_t>(1024, (capacity + 1023) / 1024 * 1024)),
           ple_saved(size_t(k.trunk_state_slots())), ple_old(size_t(k.trunk_state_slots())) {
+        cp.preload_a8_gate_inputs();
         think_tracker.configure(cp.run.think_start >= 0 ? cp.run.think_start : cp.think_start_id,
                                 cp.run.think_end >= 0 ? cp.run.think_end : cp.think_end_id);
         ck(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
@@ -426,7 +432,7 @@ struct DecodeModel {
     // input, routing, shared expert output); the experts then run once for the whole chunk (prefill_layer)
     // wide_b: the wide rows in BF16 storage (wide null then; layer_forward_step)
     struct PrefillSink { float * wide; float * inject; __half * xr; int * routed; float * weights, * shared_weights, * sd; int off;
-                         __nv_bfloat16 * wide_b = nullptr; };
+                         __nv_bfloat16 * wide_b = nullptr; float * xr_f32 = nullptr; };
     int hc_path(const std::string & prefix, int n) const;
     bool prefill_wide_bf16(int sub) const;
     // --split layer: every rank must run the same forwards (same rows); a rank whose host decisions differed (draft count,
@@ -637,6 +643,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     };
     static PrefillStage & stage() { static PrefillStage st; return st; }
     std::unique_ptr<Device<float>> pf_inject, pf_weights, pf_sw, pf_sd; std::unique_ptr<Device<__half>> pf_xr, pf_ax;
+    std::unique_ptr<Device<float>> pf_xr_f32;
     std::unique_ptr<Device<int>> pf_routed, pf_idx; std::unique_ptr<Device<__nv_bfloat16>> pf_eg, pf_eu, pf_ed;
     // TQFN_PREFILL_INT8: int8 activations for the layer-major expert GEMMs (per-32-block scales, per-16 sums)
     std::unique_ptr<Device<int8_t>> pf_xq, pf_axq; std::unique_ptr<Device<float>> pf_xs, pf_axs; std::unique_ptr<Device<int16_t>> pf_xsum, pf_axsum;
