@@ -417,6 +417,60 @@ static bool load_expert_bank(uint32_t type, int experts, int rows, int cols, std
         return false;
     }
     try {
+        if (type == tqllm::GGML_FITQ_EXPS) {
+            constexpr uint8_t kCodes[] = {0, 1, 2, 3, 4, 5, 6, 7};
+            const uint32_t rot_in_log2 = (cols % 512 == 0) ? 9 : 7;
+            const uint32_t rot_out_log2 = (rows % 128 == 0) ? 7 : 0;
+            const uint32_t sign_bytes = uint32_t((cols + 31) / 32 * 4);
+            const uint32_t scale_bytes = uint32_t(rows * 2);
+            const uint32_t out_sign_bytes = rot_out_log2 ? uint32_t((rows + 31) / 32 * 4) : 0;
+            const uint32_t max_stream = uint32_t(size_t(rows) * size_t(cols));  // plain8 is widest
+            const size_t prefix = sizeof(tqllm::FitqMat) + sign_bytes + scale_bytes + out_sign_bytes;
+            const size_t aligned_prefix = (prefix + 15u) & ~size_t(15);
+            const uint32_t slot_bytes = uint32_t((aligned_prefix + max_stream + 63u) & ~size_t(63));
+            char * bank = nullptr;
+            check_cuda(cudaMalloc(&bank, size_t(experts) * slot_bytes), "cudaMalloc FITQ expert bank");
+            out.keep.push_back(bank);
+            raw_out.resize(size_t(experts) * slot_bytes);
+            std::uniform_int_distribution<int> byte_dist(0, 255);
+            std::uniform_real_distribution<float> sc(0.002f, 0.015f);
+            for (int e = 0; e < experts; ++e) {
+                const uint8_t code = kCodes[e % 8];
+                const bool plain8 = code == tqllm::kFitqCodePlain8;
+                tqllm::FitqMat hdr{};
+                hdr.code = code;
+                hdr.rot_in_log2 = uint8_t(rot_in_log2);
+                hdr.rot_out_log2 = uint8_t(rot_out_log2);
+                hdr.flags = uint8_t(2 + (rot_out_log2 != 0));
+                hdr.rows = uint32_t(rows);
+                hdr.cols = uint32_t(cols);
+                hdr.sign_bytes = sign_bytes;
+                hdr.row_scale_bytes = scale_bytes;
+                hdr.out_sign_bytes = out_sign_bytes;
+                hdr.stream_bytes = uint32_t(tqllm::gguf_tensor_bytes(tqllm::GGML_FITQ_T2 + code, {uint64_t(cols), uint64_t(rows)}, "w"));
+                hdr.slot_bytes = slot_bytes;
+                hdr.unit = plain8 ? 1.f : 0.125f;
+                hdr.centre = tqllm::fitq_code_centre(code);
+                std::vector<char> slot(slot_bytes, 0);
+                std::memcpy(slot.data(), &hdr, sizeof hdr);
+                const size_t fill_end = size_t(tqllm::fitq_stream_offset(hdr, false) + hdr.stream_bytes);
+                for (size_t i = sizeof hdr; i < fill_end; ++i) slot[i] = char(byte_dist(rng));
+                for (int r = 0; r < rows; ++r) {
+                    const __half h = __float2half_rn(sc(rng));
+                    std::memcpy(slot.data() + sizeof hdr + sign_bytes + size_t(r) * 2, &h, 2);
+                }
+                std::memcpy(raw_out.data() + size_t(e) * slot_bytes, slot.data(), slot_bytes);
+                tqllm::Upload up = [&](const void * h, size_t n) -> const void * {
+                    if (n != slot_bytes) throw std::runtime_error("FITQ expert slot size mismatch");
+                    char * dst = bank + size_t(e) * slot_bytes;
+                    check_cuda(cudaMemcpy(dst, h, n, cudaMemcpyHostToDevice), "memcpy FITQ expert slot");
+                    return dst;
+                };
+                (void) wf->load(slot, rows, cols, up, nullptr);
+            }
+            out.mat = {bank, type, experts * rows, cols, nullptr, wf, nullptr, slot_bytes};
+            return true;
+        }
         raw_out = make_raw_matrix(type, experts * rows, cols, rng);
         tqllm::Upload up = [&](const void * h, size_t n) -> const void * {
             void * p = nullptr;
@@ -1139,6 +1193,7 @@ int main(int argc, char ** argv) {
         {"FNT5/640", tqllm::GGML_FNT5, 640},
         {"FNT5X/640", tqllm::GGML_FNT5X, 640},
         {"TQT-experts", tqllm::GGML_TQT, 512},
+        {"FITQ-experts", tqllm::GGML_FITQ_EXPS, 512},
     };
     std::vector<ExpertAuditRow> exp_rows;
     int exp_fails = 0;

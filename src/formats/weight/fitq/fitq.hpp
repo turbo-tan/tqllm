@@ -76,4 +76,22 @@ void dequantize(const Mat &, __half *, cudaStream_t);
 void matmul_original(const Mat &, const void * input, void * output, bool half_input, A8OutMode mode,
                      int tokens, cudaStream_t, void * workspace = nullptr);
 
+// Validates one already repacked slot, with the checkpoint's projection shape.
+void validate_expert_slot(const char * slot, size_t bytes, int rows, int cols);
+
+size_t expert_a8_bytes(int cols, int assignments, bool paired);
+size_t expert_extra_bytes(int rows, int cols, const A8ExpertRoutes & routes, bool paired);
+A8Act expert_a8_view(void * workspace, int cols, int rows);
+void expert_gateup_a8(const Mat & g, const Mat & u, int rows, const float * x, const A8ExpertRoutes & routes,
+                      A8ExpertOutput eg, A8ExpertOutput eu, bool bf16, cudaStream_t s, void * workspace = nullptr,
+                      A8Act shared = {}, void * extra_workspace = nullptr);
+void expert_down_a8(const Mat & d, int rows, const __half * x, const A8ExpertRoutes & routes,
+                    A8ExpertOutput ed, bool bf16, cudaStream_t s, void * workspace = nullptr,
+                    void * extra_workspace = nullptr);
+void expert_moe_a8_fused(const Mat & g, const Mat & u, const Mat & d, int ff, int hidden, const float * x,
+                         const A8ExpertRoutes & routes, __nv_bfloat16 * ed, cudaStream_t s, void * gate_ws,
+                         void * down_ws, A8Act shared, void * extra_ws);
+void expert_project_h(const Mat & m, int rows, const __half * x, const A8ExpertRoutes & routes,
+                      __nv_bfloat16 * y, bool per_assignment, cudaStream_t s);
+
 } // namespace tqllm::fitq
