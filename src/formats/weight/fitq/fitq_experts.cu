@@ -45,7 +45,8 @@ __device__ __forceinline__ const FitqSlot & slot_header(const Mat & bank, int sl
 
 __device__ __forceinline__ void check_slot(const FitqSlot & h, int rows, int cols, uint32_t slot_bytes) {
     if (threadIdx.x == 0 &&
-        (h.magic != 0x51544946u || h.code > 7u || h.rot_in_log2 == 0u || h.rot_in_log2 > 12u ||
+        (slot_bytes == 0u || (slot_bytes & 63u) != 0u ||
+         h.magic != 0x51544946u || h.code > 7u || h.rot_in_log2 == 0u || h.rot_in_log2 > 12u ||
          h.rot_out_log2 > 7u || h.rows != uint32_t(rows) || h.cols != uint32_t(cols) ||
          h.slot_bytes != slot_bytes)) {
         __trap();
@@ -69,7 +70,7 @@ __device__ __forceinline__ float rotation_gain(int log2) {
 }
 
 int decode_splits(int rows, int cols, int assignments, int projections) {
-    return (cols >= 1024 && assignments * ((rows + 31) / 32) * projections <= 512) ? 2 : 1;
+    return (cols >= 1024 && int64_t(assignments) * ((rows + 31) / 32) * projections <= 512) ? 2 : 1;
 }
 
 int max_grouped_active(const A8ExpertRoutes & routes) {
@@ -822,20 +823,42 @@ __global__ void __launch_bounds__(256) fitq_expert_prefill_k(
     }
 }
 
+void check_shared_a8(const A8Act & shared) {
+    if (shared.q && (!shared.amax || !shared.sum || (reinterpret_cast<uintptr_t>(shared.q) & 3u) ||
+                     (reinterpret_cast<uintptr_t>(shared.amax) & 3u) || (reinterpret_cast<uintptr_t>(shared.sum) & 3u)))
+        throw std::invalid_argument("FITQ experts: invalid or misaligned shared A8 activation");
+}
+
+void check_bank_mat(const Mat & bank, int expected_cols) {
+    if (!bank.p || bank.cols != expected_cols || bank.cols <= 0 || (bank.cols & 15) != 0 || bank.cols > 8192 ||
+        bank.layout == 0u || (bank.layout & 63u) != 0u || (reinterpret_cast<uintptr_t>(bank.p) & 15u) != 0u)
+        throw std::invalid_argument("FITQ experts: invalid or misaligned bank descriptor");
+}
+
+void check_output_ptrs(const A8ExpertOutput & out, bool bf16) {
+    const uintptr_t val_mask = bf16 ? 7u : 15u;
+    if (!out.values || (reinterpret_cast<uintptr_t>(out.values) & val_mask) != 0u ||
+        (out.dots && (reinterpret_cast<uintptr_t>(out.dots) & 15u) != 0u))
+        throw std::invalid_argument("FITQ experts: null or misaligned output pointer");
+}
+
 template<class T>
 void project(const Mat & gate, const Mat & up, int rows, const T * input, const A8ExpertRoutes & routes,
              A8ExpertOutput eg, A8ExpertOutput eu, bool bf16, bool per_assignment, cudaStream_t s,
              void * workspace, A8Act shared, void * extra_workspace) {
     if (routes.tokens == 0 || (routes.counts && routes.slot_count == 0)) return;
-    if (rows <= 0 || gate.cols <= 0 || routes.tokens < 0 || routes.topk <= 0 || !gate.p ||
+    if (rows <= 0 || (rows & 15) != 0 || routes.tokens < 0 || routes.topk <= 0 ||
+        (!shared.q && !input) ||
         (routes.counts ? (!routes.assignments || routes.list_stride <= 0 || routes.slot_count < 0) : !routes.slots))
-        throw std::invalid_argument("FITQ experts: invalid shape, routing, or bank pointer");
+        throw std::invalid_argument("FITQ experts: invalid shape, routing, or input pointer");
+    check_bank_mat(gate, gate.cols);
+    if (up.p) check_bank_mat(up, gate.cols);
+    check_output_ptrs(eg, bf16);
+    if (up.p) check_output_ptrs(eu, bf16);
     if ((workspace && (reinterpret_cast<uintptr_t>(workspace) & 3u)) ||
-        (extra_workspace && (reinterpret_cast<uintptr_t>(extra_workspace) & (routes.counts ? 15u : 3u))))
+        (extra_workspace && (reinterpret_cast<uintptr_t>(extra_workspace) & 15u)))
         throw std::invalid_argument("FITQ experts: misaligned workspace pointer");
-    if (shared.q && (!shared.amax || !shared.sum || (reinterpret_cast<uintptr_t>(shared.q) & 3u) ||
-                     (reinterpret_cast<uintptr_t>(shared.amax) & 3u) || (reinterpret_cast<uintptr_t>(shared.sum) & 3u)))
-        throw std::invalid_argument("FITQ experts: invalid or misaligned shared A8 activation");
+    check_shared_a8(shared);
     require_fitq_mma();
     const int projections = up.p ? 2 : 1;
     const int a = routes.size(), cols = gate.cols;
@@ -911,17 +934,24 @@ size_t expert_a8_bytes(int cols, int assignments, bool paired) {
 }
 
 size_t expert_extra_bytes(int rows, int cols, const A8ExpertRoutes & routes, bool paired) {
-    if (routes.size() <= 0) return 0;
+    if (rows <= 0 || cols <= 0 || routes.tokens <= 0 || routes.topk <= 0) return 0;
     const int projections = paired ? 2 : 1;
     if (routes.counts) {
+        if (routes.slot_count <= 0 || routes.list_stride <= 0) return 0;
         const int max_active = max_grouped_active(routes);
         if (max_active <= 0) return 0;
         const int mt = max_grouped_tiles(routes);
         const size_t assign_off = (16 + size_t(mt) * sizeof(int4) + 15u) & ~size_t(15);
         return assign_off + size_t(max_active) * sizeof(int2);
     }
-    const int splits = decode_splits(rows, cols, routes.size(), projections);
-    return size_t(projections) * splits * routes.size() * rows * sizeof(int);
+    const int64_t a = int64_t(routes.tokens) * routes.topk;
+    const int64_t per = int64_t((rows + 31) / 32) * projections;
+    int64_t worst = a;
+    if (cols >= 1024 && per > 0) {
+        const int64_t max_split2 = std::min<int64_t>(a, 512 / per);
+        worst = std::max(worst, 2 * max_split2);
+    }
+    return size_t(projections) * size_t(worst) * size_t(rows) * sizeof(int);
 }
 
 A8Act expert_a8_view(void * workspace, int cols, int rows) {
@@ -945,15 +975,22 @@ void expert_moe_a8_fused(const Mat & g, const Mat & u, const Mat & d, int ff, in
                          const A8ExpertRoutes & routes, __nv_bfloat16 * ed, cudaStream_t s, void * gate_ws,
                          void * down_ws, A8Act shared, void * extra_ws) {
     if (routes.tokens == 0) return;
-    if (routes.tokens < 0 || routes.topk <= 0 || !routes.slots || !g.p || !u.p || !d.p || !ed)
+    if (routes.counts) throw std::invalid_argument("FITQ fused MoE does not accept grouped routes (counts must be null)");
+    if (routes.tokens < 0 || routes.topk <= 0 || !routes.slots || (!shared.q && !x) || !ed)
         throw std::invalid_argument("FITQ fused MoE: invalid routing or buffer pointer");
+    if ((reinterpret_cast<uintptr_t>(ed) & 7u) != 0u)
+        throw std::invalid_argument("FITQ fused MoE: misaligned output pointer");
     if ((gate_ws && (reinterpret_cast<uintptr_t>(gate_ws) & 3u)) ||
         (down_ws && (reinterpret_cast<uintptr_t>(down_ws) & 3u)) ||
-        (extra_ws && (reinterpret_cast<uintptr_t>(extra_ws) & 3u)))
+        (extra_ws && (reinterpret_cast<uintptr_t>(extra_ws) & 15u)))
         throw std::invalid_argument("FITQ fused MoE: misaligned workspace pointer");
+    check_shared_a8(shared);
+    if (ff < 128 || ff % 128 != 0 || ff > 4096 || hidden <= 0 || hidden % 16 != 0 || hidden > 8192)
+        throw std::invalid_argument("FITQ fused MoE requires 128 <= ff <= 4096 (multiple of 128) and 16 <= hidden <= 8192 (multiple of 16)");
+    check_bank_mat(g, hidden);
+    check_bank_mat(u, hidden);
+    check_bank_mat(d, ff);
     require_fitq_mma();
-    if (ff < 128 || ff % 128 != 0 || ff > 4096 || hidden <= 0 || hidden % 16 != 0)
-        throw std::invalid_argument("FITQ fused MoE requires 128 <= ff <= 4096 (multiple of 128) and hidden % 16 == 0");
     const int a = routes.size();
     std::optional<Scratch> gate_storage, down_storage, extra_storage;
     auto ga = shared, ua = shared;

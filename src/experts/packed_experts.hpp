@@ -199,7 +199,12 @@ inline void validate_slot_pack(const PackedExperts & pack, GgufBytes snapshot, u
                                int hidden, int ff, const MixedExpertCache::Source & source) {
     constexpr const char * names[] = {"gate", "up", "down"};
     packed_detail::need(snapshot.data != nullptr || snapshot.size == 0, "slot pack: null snapshot");
-    for (int l = pack.lo; l < std::min(pack.hi, pack.layers); ++l) {
+    packed_detail::need(pack.layers >= 0 && pack.experts > 0 &&
+                        pack.sizes.size() >= size_t(pack.layers) &&
+                        pack.base.size() >= size_t(pack.layers) &&
+                        pack.block.size() >= size_t(pack.layers),
+                        "slot pack: invalid pack metadata");
+    for (int l = std::max(0, pack.lo); l < std::min(pack.hi, pack.layers); ++l) {
         const auto expected = source(l, 0);
         const auto & sizes = pack.sizes[size_t(l)];
         const auto where = "slot pack layer " + std::to_string(l);
@@ -234,6 +239,7 @@ inline void validate_slot_pack(const PackedExperts & pack, GgufBytes snapshot, u
                     return keep_bytes.back().data();
                 };
                 const auto & ep = expected[size_t(p)];
+                packed_detail::need(ep.bytes.data != nullptr || ep.bytes.size == 0, where + " " + names[p] + ": null expert payload");
                 const auto m = formats[size_t(p)]->load(
                     std::vector<char>(ep.bytes.data, ep.bytes.data + ep.bytes.size), rows, cols, keep, nullptr);
                 packed_detail::need(m.fmt && m.fmt->basis() == Basis::Plain && m.fmt->row_bytes(cols),
@@ -262,7 +268,7 @@ inline void validate_slot_pack(const PackedExperts & pack, GgufBytes snapshot, u
                 const size_t offset = size_t(base + uint64_t(e) * pack.block[size_t(l)] + projection_offset);
                 try {
                     formats[size_t(p)]->validate_expert_slot(snapshot.data + offset, slot, rows, cols);
-                } catch (const std::runtime_error & err) {
+                } catch (const std::exception & err) {
                     throw std::runtime_error(where + " expert " + std::to_string(e) + " " + names[p] + ": " + err.what());
                 }
             }

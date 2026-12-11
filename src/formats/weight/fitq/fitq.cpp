@@ -332,15 +332,8 @@ public:
             activate(m, x, n, out, s);
         }
     }
-    size_t expert_a8_act_bytes(int cols, int assignments, bool paired) const override {
-        return cols > 0 && assignments > 0 ? expert_a8_bytes(cols, assignments, paired) : 0;
-    }
     size_t expert_a8_extra_bytes(int rows, int cols, const A8ExpertRoutes & routes, bool paired) const override {
         return expert_extra_bytes(rows, cols, routes, paired);
-    }
-    size_t expert_moe_a8_fused_extra_bytes(int ff, int hidden, const A8ExpertRoutes & routes) const override {
-        return std::max(expert_extra_bytes(ff, hidden, routes, true),
-                        expert_extra_bytes(hidden, ff, routes, false));
     }
     void expert_gateup_a8(const Mat & g, const Mat & u, int rows, const float * x, const A8ExpertRoutes & routes,
                           A8ExpertOutput eg, A8ExpertOutput eu, bool bf16, cudaStream_t s,
@@ -365,8 +358,9 @@ public:
                      const int * counts, const int * groups, int capacity, int experts,
                      int topk, bool per_assignment, cudaStream_t s) const override {
         if (!has_mma_m16n8()) return false;
+        if (capacity < 0 || experts < 0) throw std::invalid_argument("FITQ experts: negative capacity or experts");
+        if (capacity == 0 || experts == 0) return true;
         const int64_t cap_total = int64_t(capacity) * experts;
-        if (cap_total <= 0) return true;
         const int tk = std::max(1, topk);
         const int n = int((cap_total + tk - 1) / tk);
         expert_project_h(m, rows, x, {nullptr, counts, groups, n, tk, experts, capacity}, y, per_assignment, s);

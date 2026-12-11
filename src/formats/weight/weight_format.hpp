@@ -8,6 +8,7 @@
 
 #include "device_caps.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -128,19 +129,22 @@ struct WeightFormat {
     virtual void expert_matvec(const Mat &, const __half *, __nv_bfloat16 *, int rows,
                                const int *, int n, int topk, bool per_expert_input, cudaStream_t) const;
     // Dynamic INT8 routed-expert path (FITQ A8): engines dispatch gate/up/down and fused MoE through these hooks.
-    // Workspace contract (required non-null inside CUDA graph capture; null uses stream scratch outside capture):
+    // Workspace contract (required non-null inside CUDA graph capture; null uses stream scratch outside capture;
+    // extra_workspace / extra_ws must be 16-byte aligned; flat extra_bytes is monotonic over 1..tokens):
     //   expert_gateup_a8: workspace >= expert_a8_act_bytes(g.cols, a, true) when !shared.q; extra_workspace >= expert_a8_extra_bytes(rows, g.cols, routes, true)
     //   expert_down_a8:   workspace >= expert_a8_act_bytes(d.cols, a, false); extra_workspace >= expert_a8_extra_bytes(rows, d.cols, routes, false)
     //   expert_moe_a8_fused: gate_ws >= expert_a8_act_bytes(g.cols, a, true) when !shared.q;
     //                        down_ws >= expert_a8_act_bytes(d.cols, a, false);
-    //                        extra_ws >= expert_moe_a8_fused_extra_bytes(ff, hidden, routes)
+    //                        extra_ws >= expert_moe_a8_fused_extra_bytes(ff, hidden, routes) (flat routes only; counts must be null)
     virtual bool has_expert_a8() const { return false; }
     virtual size_t expert_a8_act_bytes(int cols, int assignments, bool paired) const {
         return paired ? 2 * a8_act_bytes(cols, assignments) : a8_act_bytes(cols, assignments);
     }
     virtual size_t expert_a8_extra_bytes(int /*rows*/, int /*cols*/, const A8ExpertRoutes &, bool /*paired*/) const { return 0; }
     virtual size_t expert_moe_a8_fused_extra_bytes(int ff, int hidden, const A8ExpertRoutes & r) const {
-        return std::max(expert_a8_extra_bytes(ff, hidden, r, true), expert_a8_extra_bytes(hidden, ff, r, false));
+        A8ExpertRoutes flat = r;
+        flat.counts = nullptr;
+        return std::max(expert_a8_extra_bytes(ff, hidden, flat, true), expert_a8_extra_bytes(hidden, ff, flat, false));
     }
     virtual void expert_gateup_a8(const Mat & /*g*/, const Mat & /*u*/, int /*rows*/, const float * /*x*/,
                                   const A8ExpertRoutes &, A8ExpertOutput /*eg*/, A8ExpertOutput /*eu*/, bool /*bf16*/,

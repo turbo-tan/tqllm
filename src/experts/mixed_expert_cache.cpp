@@ -215,6 +215,18 @@ struct MixedExpertCache::State {
             queue.complete(); spare_events.push_back(flights.front().done); flights.pop_front();
         }
     }
+    void validate_prepacked(const Bank & bank, const char * packed_src) const {
+        if (!packed_src) return;
+        size_t poff = 0;
+        for (int p = 0; p < 3; ++p) {
+            const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+            size_t slot = 0;
+            if (bank.matrices[p].fmt &&
+                bank.matrices[p].fmt->expert_slot_layout(bank.types[p], rows, cols, bank.stride[p], slot))
+                bank.matrices[p].fmt->validate_expert_slot(packed_src + poff, bank.stride[p], rows, cols);
+            poff += bank.stride[p] + bank.aux_stride[p];
+        }
+    }
     // starts queued guesses while the link has room
     void pump() {
         if (!park || !own_miss) return;
@@ -223,6 +235,7 @@ struct MixedExpertCache::State {
             const auto it = banks.find(st->key.layer);
             const size_t total = it == banks.end() ? 0 : expert_bytes(*it->second);
             const char * src = total && total <= space_bytes ? prepacked(st->key.layer, st->key.expert) : nullptr;
+            if (src) validate_prepacked(*it->second, src);
             const int space = src ? park->park(st->key, st->priority) : -1;
             if (space < 0) { queue.abandon(st->key); ++counters.pf_refused; trace.note(TQTrace::Refused, st->key, -1, nullptr, src, total); continue; }
             char * dst = pf_staging + size_t(space) * space_bytes;
@@ -597,6 +610,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         auto created = s.create(layer, first, capacity); bank = created.get(); s.banks.emplace(layer, std::move(created)); ++s.counters.bank_builds;
         if (s.prepacked && s.registered) s.grow_pf(kPfBatch * State::expert_bytes(*bank));
     }
+    for (const auto & item : incoming) s.validate_prepacked(*bank, item.prepacked);
     s.active = -1;
     if (s.staged_misses && !incoming.empty()) {
         if (!stream_payloads) for (const auto & item : incoming) for (int p=0;p<3;++p)
@@ -761,18 +775,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         s.note_evict(layer, *bank, target);
         if (pick_space < 0) s.note_fetch(layer, id, State::expert_bytes(*bank));
         bank->ids[target] = -1; bank->speculative[target] = 0;
-        const char * packed_src = item.prepacked;  // resolved once before sizing and upload
-        if (packed_src) {
-            size_t poff = 0;
-            for (int p = 0; p < 3; ++p) {
-                const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
-                size_t slot = 0;
-                if (bank->matrices[p].fmt &&
-                    bank->matrices[p].fmt->expert_slot_layout(bank->types[p], rows, cols, bank->stride[p], slot))
-                    bank->matrices[p].fmt->validate_expert_slot(packed_src + poff, bank->stride[p], rows, cols);
-                poff += bank->stride[p] + bank->aux_stride[p];
-            }
-        }
+        const char * packed_src = item.prepacked;  // resolved and validated once before sizing and upload
         // a host tier lends its blocks to the copy path only (the loader would upload an untiled layout into tiled banks)
         if (s.tier && !packed_src && pick_space < 0) throw std::runtime_error("mixed cache: no host tier block for a miss (tier too small)");
         if ((packed_src || pick_space >= 0) && s.registered && split && !host_coherent()) {
@@ -1021,9 +1024,12 @@ void MixedExpertCache::prefetch_impl(int layer, const std::vector<int> & ids, cu
             const double val = double(f) / (1.0 + decay * double(age));
             if ((double(age) < mage && val >= mval) || (f >= mf && double(age) < 2 * mage)) continue;  // fresh or hot victim: skip
         }
+        const char * src = s.prepacked(layer, id);
+        if (!src) continue;
+        s.validate_prepacked(*bank, src);
         if (bank->ids[target] >= 0) ++s.counters.evictions;
         s.note_evict(layer, *bank, target); s.note_fetch(layer, id, total);
-        const char * src = s.prepacked(layer, id); size_t off = 0;
+        size_t off = 0;
         {
             if (staged == kCap) flush();
             char * stage = s.pf_staging + size_t(staged) * total;
@@ -1101,6 +1107,7 @@ int MixedExpertCache::drip_refill(size_t budget) {
             while (!q.empty() && std::find(bank->ids.begin(), bank->ids.end(), q.front()) != bank->ids.end()) q.pop_front();
             const char * src = slot >= 0 && !q.empty() ? s.prepacked(layer, q.front()) : nullptr;
             if (!src) { q.clear(); break; }  // no empty slot or nothing left
+            s.validate_prepacked(*bank, src);
             const int id = q.front(); q.pop_front();
             if (!here && bank->used && bank->released) checked(cudaStreamWaitEvent(s.drip, bank->released, 0));
             if (!here && bank->pending && bank->ready) checked(cudaStreamWaitEvent(s.drip, bank->ready, 0));

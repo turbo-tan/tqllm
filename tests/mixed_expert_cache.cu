@@ -1,3 +1,4 @@
+#include "host_expert_tier.hpp"
 #include "tq3_expert_cache.hpp"
 #include "device_cap.h"
 #include <algorithm>
@@ -359,19 +360,32 @@ static void run() {
                     "mapped scatter");
     }
     {   // 10-29 review: a failing copy inside a batched call must not leave the slot reading as a permanent hit on stale
-        // bytes. Expert 0 goes through the registered+split batched path first (needed is sorted, so 0 is queued before 1);
-        // prepacked() itself throws for expert 1 (deterministic, no real CUDA failure needed) - the exception must roll
-        // back expert 0's optimistic residency mark, not leave it reading as resident with nothing ever copied.
+        // bytes. Pre-create layer 2's bank, then inject a missing host-tier block for expert 1 inside the upload loop after
+        // expert 0 has already been queued into batch_commit - the exception must roll back expert 0's residency mark.
         MixedExpertCache rb(layers, experts, hidden, ff, slots, budget, source, nullptr);
         rb.set_prepacked([&](int l, int id) -> const char * {
-            if (id == 1) throw std::runtime_error("injected test failure");
             return blocks[size_t(l) * size_t(experts) + size_t(id)];
         }, true);
         rb.set_miss_stream(misses);
+        rb.prepare(2, {2}); rb.wait_misses();
+        require(rb.resident(2, 2), "rollback test: bank setup failed");
+        const size_t l2_bytes = packed[size_t(2) * size_t(experts)].size();
+        char * tier_mem = nullptr; check(cudaMallocHost(reinterpret_cast<void **>(&tier_mem), l2_bytes));
+        std::vector<size_t> tier_sizes(size_t(layers), 0);
+        tier_sizes[2] = l2_bytes;
+        HostExpertTier tiny_tier(layers, experts, tier_sizes, tier_mem, l2_bytes,
+            [&](int l, int id, char * dst) { std::memcpy(dst, blocks[size_t(l) * size_t(experts) + size_t(id)], packed[size_t(l) * size_t(experts) + size_t(id)].size()); }, 1);
+        rb.set_host_tier(&tiny_tier);
+        rb.set_prepacked([&](int l, int id) -> const char * {
+            return id == 1 ? nullptr : blocks[size_t(l) * size_t(experts) + size_t(id)];
+        }, true);
         bool threw = false;
         try { rb.prepare(2, {0, 1}); rb.wait_misses(); } catch (const std::exception &) { threw = true; }
         require(threw, "rollback test: the injected failure did not propagate");
+        require(rb.resident(2, 2), "rollback test: pre-existing resident expert should remain resident");
         require(!rb.resident(2, 0), "rollback test: a miss queued into a batch stayed resident after a later miss in the same call failed");
+        rb.set_host_tier(nullptr);
+        check(cudaFreeHost(tier_mem));
         rb.set_prepacked([&](int l, int id) { return blocks[size_t(l) * size_t(experts) + size_t(id)]; }, true);
         selected = &rb; compare(2, {0, 0}, true); selected = &cache;
         std::puts("mixed cache: a failed batch rolls back the residency it queued, byte-exact on retry PASS");

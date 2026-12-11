@@ -258,6 +258,39 @@ void check_bank() {
             check(std::memcmp(got.data(), expected_bf16.data(), got.size() * sizeof(__nv_bfloat16)) == 0,
                   "FITQ fused MoE decode differs from 3-step reference");
         }
+        // Zero-alloc CUDA graph capture & replay for fused MoE (flat + dedup).
+        Device<char> gate_ws(wf->expert_a8_act_bytes(hidden, A, true));
+        Device<char> down_ws(wf->expert_a8_act_bytes(ff, A, false));
+        Device<char> extra_ws(wf->expert_moe_a8_fused_extra_bytes(ff, hidden, flat));
+        for (const auto & r : {flat, dedup_routes}) {
+            cudaGraph_t fgraph = nullptr;
+            cudaGraphExec_t fexec = nullptr;
+            check_cuda(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+            wf->expert_moe_a8_fused(cache.gate(), cache.up(), cache.down(), ff, hidden, dx.p, r, fused_ed.p,
+                                    cudaStreamPerThread, gate_ws.p, down_ws.p, {}, extra_ws.p);
+            check_cuda(cudaStreamEndCapture(cudaStreamPerThread, &fgraph));
+            size_t fnodes_n = 0;
+            check_cuda(cudaGraphGetNodes(fgraph, nullptr, &fnodes_n));
+            std::vector<cudaGraphNode_t> fnodes(fnodes_n);
+            check_cuda(cudaGraphGetNodes(fgraph, fnodes.data(), &fnodes_n));
+            for (auto node : fnodes) {
+                cudaGraphNodeType ntype{};
+                check_cuda(cudaGraphNodeGetType(node, &ntype));
+                check(ntype != cudaGraphNodeTypeMemAlloc && ntype != cudaGraphNodeTypeMemFree,
+                      "FITQ fused MoE graph capture inserted allocation/free node");
+            }
+            check_cuda(cudaGraphInstantiate(&fexec, fgraph, 0));
+            for (int i = 0; i < 2; ++i) {
+                check_cuda(cudaMemset(fused_ed.p, 0xff, A * hidden * sizeof(__nv_bfloat16)));
+                check_cuda(cudaGraphLaunch(fexec, cudaStreamPerThread));
+                check_cuda(cudaStreamSynchronize(cudaStreamPerThread));
+                const auto got = fused_ed.get(A * hidden);
+                check(std::memcmp(got.data(), expected_bf16.data(), got.size() * sizeof(__nv_bfloat16)) == 0,
+                      "FITQ fused MoE graph replay differs from reference");
+            }
+            check_cuda(cudaGraphExecDestroy(fexec));
+            check_cuda(cudaGraphDestroy(fgraph));
+        }
     }
     {
         Device<char> scratch(wf->expert_a8_act_bytes(hidden, A, true));
@@ -1018,14 +1051,7 @@ void check_review_regressions() {
         wf->expert_moe_a8_fused(big_cache.gate(), big_cache.up(), big_cache.down(), big_ff, big_h, dbx.p, br,
                                 out_fused.p, nullptr, gws.p, dws.p, {}, ews.p);
         wf->expert_gateup_a8(big_cache.gate(), big_cache.up(), big_ff, dbx.p, br, {eg.p}, {eu.p}, true, nullptr, gws.p, {}, ews.p);
-        check_cuda(cudaDeviceSynchronize());
-        const auto h_eg = eg.get(big_ff), h_eu = eu.get(big_ff);
-        std::vector<__half> h_ax(big_ff);
-        for (int i = 0; i < big_ff; ++i) {
-            const float g = __bfloat162float(h_eg[i]), u = __bfloat162float(h_eu[i]);
-            h_ax[i] = __float2half_rn((g / (1.f + std::exp(-g))) * u);
-        }
-        ax.put(h_ax);
+        run_swiglu_bf16_h(eg.p, eu.p, ax.p, size_t(big_ff));
         wf->expert_down_a8(big_cache.down(), big_h, ax.p, br, {out_ref.p}, true, nullptr, dws.p, ews.p);
         check_cuda(cudaDeviceSynchronize());
         const auto got_f = out_fused.get(big_h), got_r = out_ref.get(big_h);
@@ -1046,12 +1072,68 @@ void check_review_regressions() {
         d_counts.put(h_counts);
         d_groups.put(h_groups);
         const A8ExpertRoutes overflow_r{nullptr, d_counts.p, d_groups.p, tokens, topk, reg_e, stride};
-        Device<__nv_bfloat16> y_g(size_t(total_a) * ff), y_u(size_t(total_a) * ff);
+        Device<__nv_bfloat16> y_g(size_t(total_a) * ff), y_u(size_t(total_a) * ff), ref_g(ff), ref_u(ff);
+        check_cuda(cudaMemset(y_g.p, 0x5a, size_t(total_a) * ff * sizeof(__nv_bfloat16)));
+        check_cuda(cudaMemset(y_u.p, 0x5a, size_t(total_a) * ff * sizeof(__nv_bfloat16)));
         wf->expert_gateup_a8(cache.gate(), cache.up(), ff, dgx.p, overflow_r, {y_g.p}, {y_u.p}, true, nullptr);
+        Device<int> one_slot(1);
+        const std::vector<int> one_slot_v{slots[0]};
+        one_slot.put(one_slot_v);
+        const A8ExpertRoutes ref_r{one_slot.p, nullptr, nullptr, 1, 1};
+        wf->expert_gateup_a8(cache.gate(), cache.up(), ff, dgx.p, ref_r, {ref_g.p}, {ref_u.p}, true, nullptr);
         check_cuda(cudaDeviceSynchronize());
+        const auto got_g = y_g.get(size_t(total_a) * ff), got_u = y_u.get(size_t(total_a) * ff);
+        const auto exp_g = ref_g.get(ff), exp_u = ref_u.get(ff);
+        for (int i = 0; i < ff; ++i) {
+            check(bf16_bits(got_g[i]) == bf16_bits(exp_g[i]) && bf16_bits(got_u[i]) == bf16_bits(exp_u[i]),
+                  "clamped grouped assignment 0 differs from flat reference");
+        }
+        for (int i = ff; i < total_a * ff; ++i) {
+            check(bf16_bits(got_g[i]) == 0x5a5au && bf16_bits(got_u[i]) == 0x5a5au,
+                  "clamped grouped prefill wrote past list_stride");
+        }
     }
 
-    // 9. Malformed open_packed header must be refused cleanly.
+    // 9. Monotonic extra_bytes across decode_splits transition, fused extra_bytes ignoring counts, and 16B alignment guards.
+    {
+        Device<int> dummy_s(1), dummy_c(1);
+        size_t prev_gu = 0, prev_dn = 0, prev_fused = 0;
+        for (int tok = 1; tok <= 12; ++tok) {
+            const A8ExpertRoutes r_flat{dummy_s.p, nullptr, nullptr, tok, 8};
+            const A8ExpertRoutes r_both{dummy_s.p, dummy_c.p, dummy_c.p, tok, 8, 8, 1};
+            const size_t cur_gu = wf->expert_a8_extra_bytes(512, 2048, r_flat, true);
+            const size_t cur_dn = wf->expert_a8_extra_bytes(2048, 512, r_flat, false);
+            const size_t cur_fused = wf->expert_moe_a8_fused_extra_bytes(512, 2048, r_flat);
+            check(cur_gu >= prev_gu && cur_dn >= prev_dn && cur_fused >= prev_fused,
+                  "expert_a8_extra_bytes must be monotonic in tokens");
+            check(wf->expert_moe_a8_fused_extra_bytes(512, 2048, r_both) == cur_fused,
+                  "expert_moe_a8_fused_extra_bytes must ignore routes.counts");
+            prev_gu = cur_gu; prev_dn = cur_dn; prev_fused = cur_fused;
+        }
+        Device<float> dx1(hidden);
+        Device<__nv_bfloat16> out1(hidden), eg1(ff), eu1(ff);
+        Device<int> s1(1);
+        const std::vector<int> s1_v{slots[0]};
+        s1.put(s1_v);
+        Device<char> ws_big(wf->expert_a8_act_bytes(hidden, 1, true) + 64);
+        Device<char> ex_big(wf->expert_moe_a8_fused_extra_bytes(ff, hidden, {s1.p, nullptr, nullptr, 1, 1}) + 64);
+        const A8ExpertRoutes r1{s1.p, nullptr, nullptr, 1, 1};
+        bool refused_proj_align = false, refused_fused_align = false, refused_fused_counts = false;
+        try {
+            wf->expert_gateup_a8(cache.gate(), cache.up(), ff, dx1.p, r1, {eg1.p}, {eu1.p}, true, nullptr, ws_big.p, {}, ex_big.p + 4);
+        } catch (const std::invalid_argument &) { refused_proj_align = true; }
+        try {
+            wf->expert_moe_a8_fused(cache.gate(), cache.up(), cache.down(), ff, hidden, dx1.p, r1, out1.p, nullptr, ws_big.p, ws_big.p, {}, ex_big.p + 8);
+        } catch (const std::invalid_argument &) { refused_fused_align = true; }
+        try {
+            const A8ExpertRoutes r_grp{s1.p, dummy_c.p, dummy_c.p, 1, 1, 1, 1};
+            wf->expert_moe_a8_fused(cache.gate(), cache.up(), cache.down(), ff, hidden, dx1.p, r_grp, out1.p, nullptr, ws_big.p, ws_big.p, {}, ex_big.p);
+        } catch (const std::invalid_argument &) { refused_fused_counts = true; }
+        check(refused_proj_align && refused_fused_align && refused_fused_counts,
+              "FITQ experts must refuse misaligned extra_workspace/extra_ws and grouped fused routes");
+    }
+
+    // 10. Malformed open_packed header must be refused cleanly.
     {
         const fitq_test::TempFolder bad_dir;
         const auto p = (bad_dir.path / "truncated.pack").string();
