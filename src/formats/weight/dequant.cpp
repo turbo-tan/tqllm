@@ -398,6 +398,7 @@ void tq3_rotate_block(float * v) {
 
 namespace {
 std::map<uint32_t, HostDequant> & host_dequants() { static std::map<uint32_t, HostDequant> m; return m; }
+std::map<uint32_t, HostDequantRows> & host_dequant_rows() { static std::map<uint32_t, HostDequantRows> m; return m; }
 }  // namespace
 
 float e4m3_to_float(uint8_t b) {
@@ -706,11 +707,16 @@ void dequantize_host(uint32_t type, const void * src, float * dst, int64_t n) {
 }
 
 void register_host_dequant(uint32_t type, HostDequant f) { host_dequants()[type] = std::move(f); }
+void register_host_dequant_rows(uint32_t type, HostDequantRows f) { host_dequant_rows()[type] = std::move(f); }
 
 } // namespace tqllm
 
 namespace tqllm {
 void dequantize_host_rows(uint32_t type, const void * src, float * dst, int64_t rows, int64_t cols) {
+    if (const auto it = host_dequant_rows().find(type); it != host_dequant_rows().end()) {
+        it->second(src, dst, rows, cols);
+        return;
+    }
     if (type != GGML_MXFP8) { dequantize_host(type, src, dst, rows * cols); return; }
     if (cols % 32) throw std::runtime_error("dequantize_host_rows: MXFP8 cols must be a multiple of 32");
     const auto * s = static_cast<const uint8_t *>(src);

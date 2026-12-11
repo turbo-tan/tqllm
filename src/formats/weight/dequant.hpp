@@ -20,6 +20,9 @@ void dequantize_host(uint32_t type, const void * src, float * dst, int64_t n);
 // a plugin format's CPU reference (include/tqllm/plugin.h ABI 2), used for types no built-in reference covers
 using HostDequant = std::function<void(const void * src, float * dst, int64_t n)>;
 void register_host_dequant(uint32_t type, HostDequant f);
+// Matrix-aware CPU reference for formats whose payload carries its own header/scales (FITQ).
+using HostDequantRows = std::function<void(const void * src, float * dst, int64_t rows, int64_t cols)>;
+void register_host_dequant_rows(uint32_t type, HostDequantRows f);
 // The same for a [rows][cols] matrix; layouts whose rows carry their own scales (MXFP8) need the row length.
 void dequantize_host_rows(uint32_t type, const void * src, float * dst, int64_t rows, int64_t cols);
 // FP32 -> GGML Q4_0 blocks (n a multiple of 32; 18 bytes per 32 values): llama.cpp's rounding (d = the block's

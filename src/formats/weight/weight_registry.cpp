@@ -60,6 +60,31 @@ void WeightFormat::matvec_f32(const Mat &, const __half *, float *, int, cudaStr
     throw std::runtime_error(std::string("weight format ") + name() + " has no FP32-output matvec");
 }
 
+A8Act WeightFormat::a8_act_view(void *, int, int) const {
+    throw std::runtime_error(std::string(name()) + ": A8 activations are unsupported");
+}
+
+void WeightFormat::act_a8(const Mat &, const float *, int, int, A8Act, cudaStream_t) const {
+    throw std::runtime_error(std::string(name()) + ": A8 activations are unsupported");
+}
+
+void WeightFormat::project_a8(const Mat &, const float *, void *, A8OutMode, int, cudaStream_t,
+                              void *, const A8Act *) const {
+    throw std::runtime_error(std::string(name()) + ": A8 projections are unsupported");
+}
+
+void WeightFormat::matvec_a8(const Mat &, const float *, __nv_bfloat16 *, int, cudaStream_t) const {
+    throw std::runtime_error(std::string(name()) + ": A8 matvec is unsupported");
+}
+
+void WeightFormat::matvec_a8_f32(const Mat &, const float *, float *, int, cudaStream_t) const {
+    throw std::runtime_error(std::string(name()) + ": FP32-output A8 matvec is unsupported");
+}
+
+std::vector<char> WeightFormat::slice_host_rows(const char *, size_t, const uint32_t *, size_t) const {
+    throw std::runtime_error(std::string(name()) + ": host row slicing is unsupported");
+}
+
 namespace formats {  // built-in formats; a new format adds one declaration and one call below
 void register_tq3_4s();
 void register_q4();
@@ -74,6 +99,7 @@ void register_x3();
 void register_fp();
 void register_mxfp8();
 void register_fp8t();
+void register_fitq();
 }
 
 namespace {
@@ -97,6 +123,7 @@ void builtins() {
         formats::register_fp();
         formats::register_mxfp8();
         formats::register_fp8t();
+        formats::register_fitq();
     });
 }
 }  // namespace
