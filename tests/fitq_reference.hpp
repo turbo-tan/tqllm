@@ -74,7 +74,8 @@ struct Payload {
         scales = take(hdr.row_scale_bytes);
         outputs = take(hdr.out_sign_bytes);
         streams = take(hdr.stream_bytes);
-        check(hdr.magic == FitqMat{}.magic && hdr.slot_bytes == 0 && tail.empty(), "invalid FITQ payload");
+        check(hdr.magic == FitqMat{}.magic && (hdr.slot_bytes ? hdr.slot_bytes == data.size() : tail.empty()),
+              "invalid FITQ payload");
     }
 };
 

@@ -55,13 +55,6 @@ bool use_i8_cublas(const Mat & m, int n) {
            size_t(m.rows) * size_t(m.cols) <= (64ULL << 20);
 }
 
-A8Act make_act_view(char * base, int cols, int cap) {
-    const size_t q_bytes = size_t(cap) * act_stride(cols);
-    return {reinterpret_cast<int8_t *>(base),
-            reinterpret_cast<float *>(base + q_bytes),
-            reinterpret_cast<int *>(base + q_bytes + size_t(cap) * sizeof(float))};
-}
-
 A8Act slice_act(const A8Act & a, int cols, int off) {
     return {a.q + size_t(off) * act_stride(cols), a.amax + off, a.sum + size_t(off) * sum_stride(cols)};
 }
@@ -198,20 +191,22 @@ void project_a8_dense(const Mat & m, const float * x, void * y, A8OutMode mode, 
 }
 
 FitqMat checked_header(std::span<const char> raw, uint32_t type, int rows, int cols) {
+    const bool expert = type == GGML_FITQ_EXPS;
     const auto invalid = [](const char * field) { throw std::runtime_error(std::string("FITQ: invalid ") + field); };
     FitqMat hdr;
-    if (raw.size() < sizeof hdr) invalid("header size");
+    if (!raw.data() || raw.size() < sizeof hdr) invalid("header size");
     std::memcpy(&hdr, raw.data(), sizeof hdr);
     if (hdr.magic != FitqMat{}.magic) invalid("magic");
     if (hdr.code > GGML_FITQ_PLAIN8 - GGML_FITQ_T2) invalid("code");
-    if (GGML_FITQ_T2 + hdr.code != type) invalid("type/code");
+    if (!expert && GGML_FITQ_T2 + hdr.code != type) invalid("type/code");
     const bool plain8 = hdr.code == GGML_FITQ_PLAIN8 - GGML_FITQ_T2;
-    if (rows <= 0 || hdr.rows != uint32_t(rows) || (!plain8 && rows % 16)) invalid("rows");
+    if (rows <= 0 || hdr.rows != uint32_t(rows) || ((!plain8 || expert) && rows % 16)) invalid("rows");
     if (cols <= 0 || hdr.cols != uint32_t(cols) || cols % 16) invalid("cols");
-    if (cols > 8192) throw std::runtime_error("FITQ: cols > 8192 not supported by dense A8 kernels");
+    if (cols > 8192) throw std::runtime_error("FITQ: cols > 8192 not supported by A8 kernels");
     if (hdr.rot_in_log2 > 12 || cols % (1 << hdr.rot_in_log2)) invalid("rot_in_log2");
-    if (hdr.rot_out_log2 > 12 || rows % (1 << hdr.rot_out_log2)) invalid("rot_out_log2");
-    if (hdr.slot_bytes != 0) invalid("slot_bytes");
+    if (expert && hdr.rot_in_log2 == 0) invalid("rot_in_log2 (identity-rotation experts require A16)");
+    if (hdr.rot_out_log2 > (expert ? 7 : 12) || rows % (1 << hdr.rot_out_log2)) invalid("rot_out_log2");
+    if (expert ? hdr.slot_bytes != raw.size() || hdr.slot_bytes % 64 : hdr.slot_bytes != 0) invalid("slot_bytes");
     for (uint32_t r : hdr.reserved) if (r != 0) invalid("reserved");
     const bool sign_in = hdr.rot_in_log2 != 0, sign_out = hdr.rot_out_log2 != 0;
     const uint32_t layout = hdr.rot_in_log2 | (uint32_t(hdr.rot_out_log2) << 8);
@@ -226,16 +221,17 @@ FitqMat checked_header(std::span<const char> raw, uint32_t type, int rows, int c
     if (hdr.stream_bytes != streams) invalid("stream_bytes");
     if (!std::isfinite(hdr.unit) || hdr.unit <= 0 || (plain8 && hdr.unit != 1)) invalid("unit");
     if (!std::isfinite(hdr.centre) || hdr.centre != fitq_code_centre(hdr.code)) invalid("centre");
-    const uint64_t end = fitq_stream_offset(hdr, false) + hdr.stream_bytes;
-    if (end != raw.size()) invalid("stream offset/length");
+    const uint64_t end = fitq_stream_offset(hdr, expert) + hdr.stream_bytes;
+    if (expert ? end > raw.size() : end != raw.size()) invalid("stream offset/length");
     return hdr;
 }
 
-Mat load_dense_matrix(const WeightFormat & format, uint32_t type, const std::vector<char> & raw,
-                      int rows, int cols, const Upload & up) {
+Mat load_matrix(const WeightFormat & format, uint32_t type, const std::vector<char> & raw,
+                int rows, int cols, const Upload & up) {
     if (!has_mma_m16n8())
         throw std::runtime_error(std::string(format.name()) + " requires sm_80 or newer; use the TQ_XS GGUF");
     const auto hdr = checked_header(raw, type, rows, cols);
+    const bool expert = type == GGML_FITQ_EXPS;
     const size_t scales = sizeof hdr + hdr.sign_bytes;
     const size_t end = fitq_stream_offset(hdr, false);
     const size_t stream = fitq_stream_offset(hdr, true);
@@ -244,7 +240,7 @@ Mat load_dense_matrix(const WeightFormat & format, uint32_t type, const std::vec
         device = static_cast<const char *>(up(raw.data(), raw.size()));
     } else {
         const char * src = raw.data() + end;
-        std::vector<char> repacked(stream + hdr.stream_bytes);
+        std::vector<char> repacked(expert ? raw.size() : stream + hdr.stream_bytes);
         std::memcpy(repacked.data(), raw.data(), end);
         char * dst = repacked.data() + stream;
         if (hdr.code == kFitqCodePlain8) {
@@ -262,9 +258,112 @@ Mat load_dense_matrix(const WeightFormat & format, uint32_t type, const std::vec
     if (!device) throw std::runtime_error(std::string(format.name()) + ": upload returned no device storage");
     if (reinterpret_cast<uintptr_t>(device) & 15u)
         throw std::runtime_error(std::string(format.name()) + ": upload returned unaligned device storage");
+    if (expert) return {device, type, rows, cols, nullptr, &format, nullptr, hdr.slot_bytes};
     const uint32_t layout = hdr.rot_in_log2 | (uint32_t(hdr.rot_out_log2) << 8);
     return {device + stream, type, rows, cols, device + scales, &format, device, layout};
 }
+
+class FitqExperts final : public WeightFormat {
+public:
+    const char * name() const override { return "FITQ experts"; }
+    Basis basis() const override { return Basis::Plain; }
+    bool has_expert_matvec() const override { return has_mma_m16n8(); }
+    bool has_expert_a8() const override { return has_mma_m16n8(); }
+
+    bool expert_slot_layout(uint32_t type, int rows, int cols, size_t bytes, size_t & slot) const override {
+        if (type != GGML_FITQ_EXPS || rows <= 0 || rows % 16 || cols <= 0 || cols % 16 || cols > 8192 ||
+            bytes <= sizeof(FitqMat) || bytes % 64 || bytes > UINT32_MAX) return false;
+        slot = bytes;
+        return true;
+    }
+    void validate_expert_slot(const char * slot, size_t bytes, int rows, int cols) const override {
+        (void) checked_header({slot, bytes}, GGML_FITQ_EXPS, rows, cols);
+    }
+    void check_expert_support() const override {
+        if (!has_mma_m16n8())
+            throw std::runtime_error(std::string(name()) + " require sm_80 or newer; use the TQ_XS GGUF");
+    }
+    Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
+        return load_matrix(*this, GGML_FITQ_EXPS, raw, rows, cols, up);
+    }
+    size_t a8_act_bytes(int cols, int tokens) const override {
+        return cols > 0 && tokens > 0 ? fitq_act_buf_bytes(cols, tokens) : 0;
+    }
+    A8Act a8_act_view(void * buf, int cols, int tokens) const override {
+        if (!buf || cols <= 0 || tokens <= 0 || (reinterpret_cast<uintptr_t>(buf) & 3u))
+            throw std::runtime_error("FITQ experts: invalid or misaligned A8 activation buffer");
+        return make_act_view(buf, cols, tokens);
+    }
+    Mat load_a8_input(const std::vector<char> & raw, int cols, const Upload & up, cudaStream_t) const override {
+        check_expert_support();
+        const auto invalid = [](const char * field) { throw std::runtime_error(std::string("FITQ experts: invalid ") + field); };
+        if (raw.size() < sizeof(FitqSlot)) invalid("input descriptor size");
+        FitqSlot hdr{};
+        std::memcpy(&hdr, raw.data(), sizeof hdr);
+        if (hdr.magic != FitqSlot{}.magic) invalid("magic");
+        if (cols <= 0 || hdr.cols != uint32_t(cols) || cols > 8192 || cols % 16) invalid("cols");
+        if (hdr.rot_in_log2 == 0 || hdr.rot_in_log2 > 12 || cols % (1 << hdr.rot_in_log2)) invalid("rot_in_log2");
+        const size_t expected_signs = input_sign_bytes(cols, hdr.rot_in_log2);
+        if (hdr.sign_bytes != expected_signs) invalid("sign_bytes");
+        const size_t desc_bytes = sizeof hdr + expected_signs;
+        const bool standalone = hdr.slot_bytes == 0 && raw.size() == desc_bytes;
+        const bool from_slot = hdr.slot_bytes == raw.size() && hdr.slot_bytes % 64 == 0 && raw.size() >= desc_bytes;
+        if (!standalone && !from_slot) invalid("input descriptor length");
+        const auto * device = static_cast<const char *>(up(raw.data(), desc_bytes));
+        if (!device) throw std::runtime_error("FITQ experts: upload returned no device storage");
+        return {nullptr, GGML_FITQ_EXPS, 0, cols, nullptr, this, device, hdr.rot_in_log2};
+    }
+    void act_a8(const Mat & m, const float * x, int n, int cols, A8Act out, cudaStream_t s) const override {
+        check_expert_support();
+        if (m.p || !m.meta || m.layout == 0 || m.layout > 12 || m.cols <= 0 || m.cols % (1u << m.layout))
+            throw std::runtime_error("FITQ experts: act_a8 requires a shared-input descriptor from load_a8_input");
+        if (cols != m.cols || n < 0) throw std::runtime_error("FITQ experts: activation shape differs");
+        if (n) {
+            check_act_ptrs(out);
+            activate(m, x, n, out, s);
+        }
+    }
+    size_t expert_a8_extra_bytes(int rows, int cols, const A8ExpertRoutes & routes, bool paired) const override {
+        return expert_extra_bytes(rows, cols, routes, paired);
+    }
+    void expert_gateup_a8(const Mat & g, const Mat & u, int rows, const float * x, const A8ExpertRoutes & routes,
+                          A8ExpertOutput eg, A8ExpertOutput eu, bool bf16, cudaStream_t s,
+                          void * workspace, A8Act shared, void * extra_workspace) const override {
+        fitq::expert_gateup_a8(g, u, rows, x, routes, eg, eu, bf16, s, workspace, shared, extra_workspace);
+    }
+    void expert_down_a8(const Mat & d, int rows, const __half * x, const A8ExpertRoutes & routes,
+                        A8ExpertOutput ed, bool bf16, cudaStream_t s,
+                        void * workspace, void * extra_workspace) const override {
+        fitq::expert_down_a8(d, rows, x, routes, ed, bf16, s, workspace, extra_workspace);
+    }
+    void expert_moe_a8_fused(const Mat & g, const Mat & u, const Mat & d, int ff, int hidden, const float * x,
+                             const A8ExpertRoutes & routes, __nv_bfloat16 * ed, cudaStream_t s,
+                             void * gate_ws, void * down_ws, A8Act shared, void * extra_ws) const override {
+        fitq::expert_moe_a8_fused(g, u, d, ff, hidden, x, routes, ed, s, gate_ws, down_ws, shared, extra_ws);
+    }
+    void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                       const int * slots, int n, int topk, bool per_assignment, cudaStream_t s) const override {
+        expert_project_h(m, rows, x, {slots, nullptr, nullptr, n, topk}, y, per_assignment, s);
+    }
+    bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                     const int * counts, const int * groups, int capacity, int experts,
+                     int topk, bool per_assignment, cudaStream_t s) const override {
+        if (!has_mma_m16n8()) return false;
+        if (capacity < 0 || experts < 0) throw std::invalid_argument("FITQ experts: negative capacity or experts");
+        if (capacity == 0 || experts == 0) return true;
+        const int64_t cap_total = int64_t(capacity) * experts;
+        const int tk = std::max(1, topk);
+        const int n = int((cap_total + tk - 1) / tk);
+        expert_project_h(m, rows, x, {nullptr, counts, groups, n, tk, experts, capacity}, y, per_assignment, s);
+        return true;
+    }
+    void matvec(const Mat &, const __half *, __nv_bfloat16 *, int, cudaStream_t) const override {
+        throw std::logic_error("FITQ expert banks require routed products");
+    }
+    void dequant_h(const Mat &, __half *, cudaStream_t) const override {
+        throw std::logic_error("FITQ expert banks have no dense rows");
+    }
+};
 
 class FitqFormat final : public WeightFormat {
     uint32_t type_;
@@ -310,7 +409,7 @@ public:
     size_t aux_row_bytes(int cols) const override { return row_bytes(cols) ? sizeof(__half) : 0; }
 
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
-        return load_dense_matrix(*this, type_, raw, rows, cols, up);
+        return load_matrix(*this, type_, raw, rows, cols, up);
     }
 
     size_t a8_act_bytes(int cols, int tokens) const override {
@@ -380,6 +479,7 @@ public:
 namespace formats {
 
 void register_fitq() {
+    register_weight_format(GGML_FITQ_EXPS, std::make_unique<FitqExperts>());
     for (uint32_t type = GGML_FITQ_T2; type <= GGML_FITQ_PLAIN8; ++type) {
         const uint8_t code = uint8_t(type - GGML_FITQ_T2);
         register_weight_format(type, std::make_unique<FitqFormat>(type));
