@@ -88,6 +88,9 @@ class PublicTreeTests(unittest.TestCase):
                 text = p.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
+            if f == "tests/fitq_vectors/EXPECTED.json":
+                # The upstream golden embeds binary fp32 in base64. Scan its metadata as text.
+                text = re.sub(r'("orig_f32_b64": ")[A-Za-z0-9+/]+={0,2}(")', r"\1\2", text)
             low = text.lower()
             for m in MARKERS:
                 if m in low:

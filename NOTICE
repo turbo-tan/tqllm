@@ -32,6 +32,10 @@ This product includes third-party code under its own licence:
   prompt images through it). BSD 3-Clause License, Copyright (c) 2010 Google Inc.
   Licence: licenses/libwebp-BSD-3-Clause.txt.
 
+* tests/fitq_vectors/ - FITQ conformance vectors, Copyright 2026 Morrowmake, CC BY 4.0
+  (licenses/fitq-CC-BY-4.0.txt). Source: https://github.com/Morrowmake/fitq/tree/b2f7e38d469f0c1752982ed5d3cee2c77318778f/vectors.
+  The README's typography was converted to ASCII; the vectors are unmodified.
+
 Credits - work this project builds on or learned from (ideas and formats, no code unless listed above):
 
 * ggml / llama.cpp (Georgi Gerganov and contributors): the GGUF file format and the K-quant and IQ block layouts that
