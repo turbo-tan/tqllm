@@ -443,7 +443,7 @@ void test_negative_cases() {
         add_tensor(with_kv, "blk.15.attn_k.weight", {1536, 256}, GGML_BF16);
         add_tensor(with_kv, "blk.15.attn_v.weight", {1536, 256}, GGML_BF16);
         const auto inv_kv = gemma4_validate_layout(with_kv);
-        assert(!inv_kv.layers[15].has_own_kv);
+        assert(!inv_kv.layers[15].has_kv);
     }
 
     // 5. Missing attn_k on a KV-producing layer

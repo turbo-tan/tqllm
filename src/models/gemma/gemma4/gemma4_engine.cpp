@@ -36,7 +36,7 @@ namespace {
 using bf16 = __nv_bfloat16;
 namespace gk = tqllm_gemma4;
 
-constexpr int kDefaultChunkRows = 128;
+constexpr int kDefaultChunkRows = 1024;
 constexpr int kMaxAttnSplits = 64;
 constexpr int kGraphBucketStep = 512;
 
@@ -132,6 +132,8 @@ struct LayerWeights {
     WeightMat wo;
     WeightMat gate;
     WeightMat up;
+    WeightMat gate_up;
+    bool fused_gate_up = false;
     WeightMat down;
     WeightMat ple_gate;
     WeightMat ple_proj;
@@ -146,6 +148,8 @@ struct Gemma4Engine final : Engine {
     bool fp16_ = false;  // compute capability < 8 (Volta sm_70): FP16 cuBLAS weights/GEMM
     bool any_quant_ = false;
     bool embd_on_device_ = false;
+    bool embd_from_lm_head_i8_ = false;
+    bool ple_embd_on_device_ = false;
 
     cudaStream_t stream_{};
     cublasHandle_t blas_{};
@@ -154,6 +158,7 @@ struct Gemma4Engine final : Engine {
 
     std::vector<DevBuf> pool_;
     DevBuf embd_;
+    DevBuf ple_embd_q8_;
     DevBuf out_norm_;
     DevBuf rope_freqs_;
     DevBuf ple_proj_norm_;
@@ -174,9 +179,11 @@ struct Gemma4Engine final : Engine {
     uint32_t max_ff_ = 0;
     size_t max_dq_elems_ = 0;
 
-    DevBuf x_, norm_, q_, k_, v_, attn_, proj_, gate_, up_, mlp_;
+    DevBuf x_, norm_, q_, k_, v_, attn_, proj_, gate_, up_, gate_up_, mlp_;
     DevBuf ple_tok_, ple_mproj_, ple_layers_, ple_gate_, ple_gated_;
     DevBuf xh_, out16_, dq_, logits_, vlog_, amax_, part_, dpos_, tokens_;
+    int * h_pos_ = nullptr;
+    uint32_t * h_tokens_ = nullptr;
     std::vector<uint16_t> host_emb_stage_;
     std::vector<uint16_t> host_ple_stage_;
 
@@ -197,7 +204,7 @@ struct Gemma4Engine final : Engine {
     std::mt19937_64 rng_{0};
 
     Gemma4Engine(const std::string & path, const std::string & tokpath, uint32_t ctx, int slots)
-        : context_(ctx) {
+        : context_(ctx), rows_(std::min<int>(kDefaultChunkRows, static_cast<int>(ctx))) {
         if (!context_) {
             throw std::invalid_argument("gemma4: context must be positive");
         }
@@ -255,6 +262,14 @@ struct Gemma4Engine final : Engine {
             }
         }
         graphs_.clear();
+        if (h_pos_) {
+            cudaFreeHost(h_pos_);
+            h_pos_ = nullptr;
+        }
+        if (h_tokens_) {
+            cudaFreeHost(h_tokens_);
+            h_tokens_ = nullptr;
+        }
         if (blas_) {
             cublasDestroy(blas_);
             blas_ = nullptr;
@@ -321,7 +336,14 @@ struct Gemma4Engine final : Engine {
             return w;
         }
 
-        const WeightFormat * fmt = weight_format(t.type);
+        const WeightFormat * fmt = nullptr;
+        if (t.type == GGML_Q8_0 && (cols % 64) == 0 && tqllm::has_mma_m16n8()) {
+            // Compact Q8E (1 FP16 scale per 32 weights, 34 B/block vs 36 B/block I8H): 6% less decode bandwidth.
+            fmt = expert_weight_format(t.type);
+        }
+        if (!fmt) {
+            fmt = weight_format(t.type);
+        }
         if (!fmt) {
             throw std::runtime_error(
                 "gemma4: unsupported GGUF weight type " + std::to_string(t.type) + " for " + name);
@@ -343,6 +365,58 @@ struct Gemma4Engine final : Engine {
             max_dq_elems_ = std::max(max_dq_elems_, static_cast<size_t>(rows) * static_cast<size_t>(cols));
         }
         return w;
+    }
+
+    bool try_load_matrix_pair(const std::string & name_a, const std::string & name_b, WeightMat & out) {
+        const auto & f = mapped_->file();
+        const auto & ta = f.tensors.at(name_a);
+        const auto & tb = f.tensors.at(name_b);
+        if (ta.type != tb.type || ta.ne[0] != tb.ne[0] || ta.ne[1] != tb.ne[1]) {
+            return false;
+        }
+        const int cols = static_cast<int>(ta.ne[0]);
+        const int rows_each = static_cast<int>(ta.ne[1]);
+        const int rows_tot = rows_each * 2;
+        const GgufBytes ba = mapped_->tensor(name_a);
+        const GgufBytes bb = mapped_->tensor(name_b);
+
+        if (ta.type == GGML_BF16 && !fp16_) {
+            out.dense = DevBuf(ba.size + bb.size);
+            ck(cudaMemcpy(out.dense.p, ba.data, ba.size, cudaMemcpyHostToDevice));
+            ck(cudaMemcpy(static_cast<char *>(out.dense.p) + ba.size, bb.data, bb.size, cudaMemcpyHostToDevice));
+            out.dense_view = out.dense.p;
+            return true;
+        }
+        if (ta.type == GGML_BF16 && fp16_) {
+            return false;
+        }
+        const WeightFormat * fmt = nullptr;
+        if (ta.type == GGML_Q8_0 && (cols % 64) == 0 && tqllm::has_mma_m16n8()) {
+            fmt = expert_weight_format(ta.type);
+        }
+        if (!fmt) {
+            fmt = weight_format(ta.type);
+        }
+        if (!fmt) {
+            return false;
+        }
+        std::vector<char> raw(ba.size + bb.size);
+        std::memcpy(raw.data(), ba.data, ba.size);
+        std::memcpy(raw.data() + ba.size, bb.data, bb.size);
+        const Upload up = [this](const void * host, size_t nbytes) -> const void * {
+            DevBuf b(nbytes);
+            if (nbytes) {
+                ck(cudaMemcpy(b.p, host, nbytes, cudaMemcpyHostToDevice));
+            }
+            const void * ptr = b.p;
+            pool_.push_back(std::move(b));
+            return ptr;
+        };
+        out.m = fmt->load(raw, rows_tot, cols, up, stream_);
+        out.use_fmt = true;
+        any_quant_ = any_quant_ || (ta.type != GGML_BF16 && ta.type != GGML_F16 && ta.type != GGML_F32);
+        max_dq_elems_ = std::max(max_dq_elems_, static_cast<size_t>(rows_tot) * static_cast<size_t>(cols));
+        return true;
     }
 
     void load_weights() {
@@ -368,6 +442,10 @@ struct Gemma4Engine final : Engine {
             lm_head_.use_fmt = false;
         } else {
             lm_head_ = load_matrix("token_embd.weight", false);
+            if (lm_head_.use_fmt && (lm_head_.m.type == 1000 || lm_head_.m.type == 1020)) {
+                embd_from_lm_head_i8_ = true;
+                embd_on_device_ = true;
+            }
         }
 
         out_norm_ = upload_f32("output_norm.weight");
@@ -377,7 +455,6 @@ struct Gemma4Engine final : Engine {
         }
 
         if (hp_.has_ple()) {
-            // Keep large per_layer_token_embd table on host (mmap) and gather active token rows per step.
             mapped_->advise_random("per_layer_token_embd.weight");
             ple_model_proj_ = load_matrix("per_layer_model_proj.weight", true);
             ple_proj_norm_ = upload_f32("per_layer_proj_norm.weight");
@@ -422,15 +499,34 @@ struct Gemma4Engine final : Engine {
             }
 
             L.ffn_norm = upload_f32(blk_name(i, "ffn_norm.weight"));
-            L.gate = load_matrix(blk_name(i, "ffn_gate.weight"));
-            L.up = load_matrix(blk_name(i, "ffn_up.weight"));
             L.down = load_matrix(blk_name(i, "ffn_down.weight"));
+            const bool can_fuse_gu = !(L.down.use_fmt && L.down.m.fmt->basis() == Basis::Tq4Rot128);
+            if (can_fuse_gu && try_load_matrix_pair(blk_name(i, "ffn_gate.weight"), blk_name(i, "ffn_up.weight"), L.gate_up)) {
+                L.fused_gate_up = true;
+            } else {
+                L.gate = load_matrix(blk_name(i, "ffn_gate.weight"));
+                L.up = load_matrix(blk_name(i, "ffn_up.weight"));
+            }
             L.ffn_post_norm = upload_f32(blk_name(i, "post_ffw_norm.weight"));
 
             if (hp_.has_ple()) {
                 L.ple_gate = load_matrix(blk_name(i, "inp_gate.weight"));
                 L.ple_proj = load_matrix(blk_name(i, "proj.weight"));
                 L.ple_post_norm = upload_f32(blk_name(i, "post_norm.weight"));
+            }
+        }
+        // Upload per_layer_token_embd.weight to GPU when Q8_0 and plenty of VRAM headroom remains,
+        // eliminating host gather + pageable H2D sync on every decode/prefill step.
+        if (hp_.has_ple()) {
+            const auto & pt = f.tensors.at("per_layer_token_embd.weight");
+            const GgufBytes pbytes = mapped_->tensor("per_layer_token_embd.weight");
+            if (pt.type == GGML_Q8_0) {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > pbytes.size + (2ULL << 30)) {
+                    ple_embd_q8_ = DevBuf(pbytes.size);
+                    ck(cudaMemcpy(ple_embd_q8_.p, pbytes.data, pbytes.size, cudaMemcpyHostToDevice));
+                    ple_embd_on_device_ = true;
+                }
             }
         }
         ck(cudaStreamSynchronize(stream_));
@@ -454,10 +550,11 @@ struct Gemma4Engine final : Engine {
         proj_ = DevBuf(R * H * sizeof(bf16));
         gate_ = DevBuf(R * FF * sizeof(bf16));
         up_ = DevBuf(R * FF * sizeof(bf16));
+        gate_up_ = DevBuf(R * FF * 2u * sizeof(bf16));
         mlp_ = DevBuf(R * FF * sizeof(bf16));
 
         const size_t max_in = std::max({H, QD, FF, PLE});
-        const size_t max_out = std::max({H, QD, KD, FF, PLE_TOT});
+        const size_t max_out = std::max({H, QD, KD, FF * 2u, PLE_TOT});
         xh_ = DevBuf(R * max_in * sizeof(__half));
         out16_ = DevBuf(R * max_out * sizeof(__half));
         if (max_dq_elems_ > 0) {
@@ -470,7 +567,9 @@ struct Gemma4Engine final : Engine {
             ple_layers_ = DevBuf(R * PLE_TOT * sizeof(bf16));
             ple_gate_ = DevBuf(R * PLE * sizeof(bf16));
             ple_gated_ = DevBuf(R * PLE * sizeof(bf16));
-            host_ple_stage_.resize(R * PLE_TOT);
+            if (!ple_embd_on_device_) {
+                host_ple_stage_.resize(R * PLE_TOT);
+            }
         }
         if (!embd_on_device_) {
             host_emb_stage_.resize(R * H);
@@ -480,6 +579,8 @@ struct Gemma4Engine final : Engine {
         amax_ = DevBuf(sizeof(uint32_t));
         dpos_ = DevBuf(sizeof(int));
         tokens_ = DevBuf(R * sizeof(uint32_t));
+        ck(cudaMallocHost(&h_pos_, sizeof(int)));
+        ck(cudaMallocHost(&h_tokens_, R * sizeof(uint32_t)));
         part_ = DevBuf(gk::attention_swa_split_floats(static_cast<int>(hp_.n_head), static_cast<int>(max_hd_),
                                                       kMaxAttnSplits) *
                        sizeof(float));
@@ -523,7 +624,7 @@ struct Gemma4Engine final : Engine {
             fmt->matvec(wm.m, xh, output, n, stream_);
             return;
         }
-        if (fmt->has_gemm()) {
+        if (n <= 128 && fmt->has_gemm()) {
             fmt->gemm(wm.m, xh, output, n, stream_);
             return;
         }
@@ -594,7 +695,7 @@ struct Gemma4Engine final : Engine {
                                stream_));
         }
 
-        if (hp_.has_ple()) {
+        if (hp_.has_ple() && !ple_embd_on_device_) {
             const std::vector<float> ple_f32 = mapped_->gather_rows("per_layer_token_embd.weight", row_ids);
             const size_t total = ple_f32.size();
             for (size_t i = 0; i < total; ++i) {
@@ -620,9 +721,15 @@ struct Gemma4Engine final : Engine {
         bf16 * pr = proj_.as<bf16>();
         bf16 * ga = gate_.as<bf16>();
         bf16 * up = up_.as<bf16>();
+        bf16 * gu = gate_up_.as<bf16>();
         bf16 * ml = mlp_.as<bf16>();
 
-        if (embd_on_device_) {
+        if (embd_from_lm_head_i8_) {
+            const int sc_grp = (lm_head_.m.type == 1020) ? 32 : 16;
+            gk::embed_gather_i8_scale(static_cast<const int8_t *>(lm_head_.m.p),
+                                      static_cast<const __half *>(lm_head_.m.aux), sc_grp,
+                                      tokens_.as<uint32_t>(), x, n, H, std::sqrt(static_cast<float>(H)), stream_);
+        } else if (embd_on_device_) {
             gk::embed_gather_scale(embd_.as<bf16>(), tokens_.as<uint32_t>(), x, n, H,
                                    std::sqrt(static_cast<float>(H)), stream_);
         }
@@ -630,6 +737,10 @@ struct Gemma4Engine final : Engine {
         const int ple_dim = static_cast<int>(hp_.n_embd_per_layer);
         if (hp_.has_ple()) {
             const int ple_total = ple_dim * static_cast<int>(hp_.n_layer);
+            if (ple_embd_on_device_) {
+                gk::ple_gather_q8_0(ple_embd_q8_.as<uint8_t>(), tokens_.as<uint32_t>(),
+                                    ple_tok_.as<bf16>(), n, ple_total, stream_);
+            }
             linear(ple_model_proj_, ple_total, H, x, ple_mproj_.as<bf16>(), n);
             gk::ple_prepare_inputs(ple_mproj_.as<bf16>(), ple_tok_.as<bf16>(), ple_proj_norm_.as<float>(),
                                    ple_layers_.as<bf16>(), n, static_cast<int>(hp_.n_layer), ple_dim, H, eps, stream_);
@@ -646,19 +757,37 @@ struct Gemma4Engine final : Engine {
             const float * freq_factors = L.is_swa ? nullptr : rope_freqs_.as<float>();
 
             // 1. Attention block
-            gk::rmsnorm_f32w(x, L.attn_norm.as<float>(), nr, n, H, eps, stream_);
-            linear(L.wq, QD, H, nr, q, n);
-            gk::prep_q_norm_rope(q, L.q_norm.as<float>(), n, NH, HD, dp, eps, rope_base, freq_factors, HD, stream_);
-
-            if (L.has_kv) {
-                linear(L.wk, KD, H, nr, k, n);
-                const bf16 * v_src = k;
-                if (!L.uses_k_as_v) {
-                    linear(L.wv, KD, H, nr, v, n);
-                    v_src = v;
+            const bool attn_plain_fmt = L.wq.use_fmt && L.wq.m.fmt->basis() == Basis::Plain &&
+                                        (!L.has_kv || (L.wk.use_fmt && L.wk.m.fmt->basis() == Basis::Plain &&
+                                                       (L.uses_k_as_v || (L.wv.use_fmt && L.wv.m.fmt->basis() == Basis::Plain))));
+            if (attn_plain_fmt) {
+                gk::rmsnorm_f32w_to_f16(x, L.attn_norm.as<float>(), xh_.as<__half>(), n, H, eps, stream_);
+                linear_from_prepared_xh(L.wq, QD, H, q, n);
+                gk::prep_q_norm_rope(q, L.q_norm.as<float>(), n, NH, HD, dp, eps, rope_base, freq_factors, HD, stream_);
+                if (L.has_kv) {
+                    linear_from_prepared_xh(L.wk, KD, H, k, n);
+                    const bf16 * v_src = k;
+                    if (!L.uses_k_as_v) {
+                        linear_from_prepared_xh(L.wv, KD, H, v, n);
+                        v_src = v;
+                    }
+                    gk::prep_kv_write(k, v_src, L.k_norm.as<float>(), kc_[il].as<bf16>(), vc_[il].as<bf16>(), n, NKV, HD,
+                                      dp, static_cast<int>(kv_cap_[il]), eps, rope_base, freq_factors, HD, stream_);
                 }
-                gk::prep_kv_write(k, v_src, L.k_norm.as<float>(), kc_[il].as<bf16>(), vc_[il].as<bf16>(), n, NKV, HD,
-                                  dp, static_cast<int>(kv_cap_[il]), eps, rope_base, freq_factors, HD, stream_);
+            } else {
+                gk::rmsnorm_f32w(x, L.attn_norm.as<float>(), nr, n, H, eps, stream_);
+                linear(L.wq, QD, H, nr, q, n);
+                gk::prep_q_norm_rope(q, L.q_norm.as<float>(), n, NH, HD, dp, eps, rope_base, freq_factors, HD, stream_);
+                if (L.has_kv) {
+                    linear(L.wk, KD, H, nr, k, n);
+                    const bf16 * v_src = k;
+                    if (!L.uses_k_as_v) {
+                        linear(L.wv, KD, H, nr, v, n);
+                        v_src = v;
+                    }
+                    gk::prep_kv_write(k, v_src, L.k_norm.as<float>(), kc_[il].as<bf16>(), vc_[il].as<bf16>(), n, NKV, HD,
+                                      dp, static_cast<int>(kv_cap_[il]), eps, rope_base, freq_factors, HD, stream_);
+                }
             }
 
             const uint32_t donor = L.kv_source;
@@ -671,15 +800,35 @@ struct Gemma4Engine final : Engine {
             gk::post_norm_residual_add(x, pr, L.attn_post_norm.as<float>(), n, H, eps, 1.0f, stream_);
 
             // 2. Dense GeGLU FFN block
-            gk::rmsnorm_f32w(x, L.ffn_norm.as<float>(), nr, n, H, eps, stream_);
-            linear(L.gate, FF, H, nr, ga, n);
-            linear(L.up, FF, H, nr, up, n);
-            if (L.down.use_fmt && L.down.m.fmt->basis() == Basis::Tq4Rot128 && (FF % 128) == 0) {
-                gk::geglu_rot128(ga, up, xh_.as<__half>(), n, FF, stream_);
-                linear_from_prepared_xh(L.down, H, FF, pr, n);
+            if (L.fused_gate_up) {
+                if (L.gate_up.use_fmt && L.gate_up.m.fmt->basis() == Basis::Plain) {
+                    gk::rmsnorm_f32w_to_f16(x, L.ffn_norm.as<float>(), xh_.as<__half>(), n, H, eps, stream_);
+                    linear_from_prepared_xh(L.gate_up, FF * 2, H, gu, n);
+                } else {
+                    gk::rmsnorm_f32w(x, L.ffn_norm.as<float>(), nr, n, H, eps, stream_);
+                    linear(L.gate_up, FF * 2, H, nr, gu, n);
+                }
+                if (L.down.use_fmt && L.down.m.fmt->basis() == Basis::Plain) {
+                    gk::geglu_packed_to_f16(gu, xh_.as<__half>(), n, FF, stream_);
+                    linear_from_prepared_xh(L.down, H, FF, pr, n);
+                } else {
+                    gk::geglu_packed(gu, ml, n, FF, stream_);
+                    linear(L.down, H, FF, ml, pr, n);
+                }
             } else {
-                gk::geglu(ga, up, ml, static_cast<size_t>(n) * static_cast<size_t>(FF), stream_);
-                linear(L.down, H, FF, ml, pr, n);
+                gk::rmsnorm_f32w(x, L.ffn_norm.as<float>(), nr, n, H, eps, stream_);
+                linear(L.gate, FF, H, nr, ga, n);
+                linear(L.up, FF, H, nr, up, n);
+                if (L.down.use_fmt && L.down.m.fmt->basis() == Basis::Tq4Rot128 && (FF % 128) == 0) {
+                    gk::geglu_rot128(ga, up, xh_.as<__half>(), n, FF, stream_);
+                    linear_from_prepared_xh(L.down, H, FF, pr, n);
+                } else if (L.down.use_fmt && L.down.m.fmt->basis() == Basis::Plain) {
+                    gk::geglu_to_f16(ga, up, xh_.as<__half>(), static_cast<size_t>(n) * static_cast<size_t>(FF), stream_);
+                    linear_from_prepared_xh(L.down, H, FF, pr, n);
+                } else {
+                    gk::geglu(ga, up, ml, static_cast<size_t>(n) * static_cast<size_t>(FF), stream_);
+                    linear(L.down, H, FF, ml, pr, n);
+                }
             }
             const float ffn_scale = hp_.has_ple() ? 1.0f : L.out_scale;
             gk::post_norm_residual_add(x, pr, L.ffn_post_norm.as<float>(), n, H, eps, ffn_scale, stream_);
@@ -689,17 +838,28 @@ struct Gemma4Engine final : Engine {
                 const bf16 * ple_in = ple_layers_.as<bf16>() +
                                       static_cast<size_t>(il) * static_cast<size_t>(n) * static_cast<size_t>(ple_dim);
                 linear(L.ple_gate, ple_dim, H, x, ple_gate_.as<bf16>(), n);
-                gk::ple_gate_mul(ple_gate_.as<bf16>(), ple_in, ple_gated_.as<bf16>(),
-                                 static_cast<size_t>(n) * static_cast<size_t>(ple_dim), stream_);
-                linear(L.ple_proj, H, ple_dim, ple_gated_.as<bf16>(), pr, n);
+                if (L.ple_proj.use_fmt && L.ple_proj.m.fmt->basis() == Basis::Plain) {
+                    gk::geglu_to_f16(ple_gate_.as<bf16>(), ple_in, xh_.as<__half>(),
+                                     static_cast<size_t>(n) * static_cast<size_t>(ple_dim), stream_);
+                    linear_from_prepared_xh(L.ple_proj, H, ple_dim, pr, n);
+                } else {
+                    gk::ple_gate_mul(ple_gate_.as<bf16>(), ple_in, ple_gated_.as<bf16>(),
+                                     static_cast<size_t>(n) * static_cast<size_t>(ple_dim), stream_);
+                    linear(L.ple_proj, H, ple_dim, ple_gated_.as<bf16>(), pr, n);
+                }
                 gk::ple_combine_residual(x, pr, L.ple_post_norm.as<float>(), n, H, eps, L.out_scale, stream_);
             }
         }
 
         if (head) {
             const bf16 * last_h = x + static_cast<size_t>(n - 1) * static_cast<size_t>(H);
-            gk::rmsnorm_f32w(last_h, out_norm_.as<float>(), nr, 1, H, eps, stream_);
-            linear_f32(lm_head_, static_cast<int>(hp_.vocab_size), H, nr, logits_.as<float>(), 1);
+            if (lm_head_.use_fmt && lm_head_.m.fmt->basis() == Basis::Plain) {
+                gk::rmsnorm_f32w_to_f16(last_h, out_norm_.as<float>(), xh_.as<__half>(), 1, H, eps, stream_);
+                lm_head_.m.fmt->matvec_f32(lm_head_.m, xh_.as<__half>(), logits_.as<float>(), 1, stream_);
+            } else {
+                gk::rmsnorm_f32w(last_h, out_norm_.as<float>(), nr, 1, H, eps, stream_);
+                linear_f32(lm_head_, static_cast<int>(hp_.vocab_size), H, nr, logits_.as<float>(), 1);
+            }
             if (hp_.f_final_logit_softcapping > 0.0f) {
                 gk::logit_softcap(logits_.as<float>(), static_cast<int>(hp_.vocab_size),
                                   hp_.f_final_logit_softcapping, stream_);
@@ -717,11 +877,12 @@ struct Gemma4Engine final : Engine {
                 throw std::runtime_error("gemma4: token id outside vocabulary");
             }
         }
-        const int ipos = static_cast<int>(pos);
-        ck(cudaMemcpyAsync(dpos_.p, &ipos, sizeof(int), cudaMemcpyHostToDevice, stream_));
-        ck(cudaMemcpyAsync(tokens_.p, ids, static_cast<size_t>(n) * sizeof(uint32_t), cudaMemcpyHostToDevice,
+        *h_pos_ = static_cast<int>(pos);
+        std::memcpy(h_tokens_, ids, static_cast<size_t>(n) * sizeof(uint32_t));
+        ck(cudaMemcpyAsync(dpos_.p, h_pos_, sizeof(int), cudaMemcpyHostToDevice, stream_));
+        ck(cudaMemcpyAsync(tokens_.p, h_tokens_, static_cast<size_t>(n) * sizeof(uint32_t), cudaMemcpyHostToDevice,
                            stream_));
-        if (!embd_on_device_ || hp_.has_ple()) {
+        if (!embd_on_device_ || (hp_.has_ple() && !ple_embd_on_device_)) {
             stage_host_inputs(ids, n);
         }
 

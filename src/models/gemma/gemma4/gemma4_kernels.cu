@@ -86,6 +86,50 @@ __global__ void embed_gather_scale_k(
     }
 }
 
+__global__ void embed_gather_i8_scale_k(
+    const int8_t * q,
+    const __half * sc,
+    int scale_group,
+    const uint32_t * tokens,
+    bf16 * y,
+    int hidden,
+    float scale
+) {
+    const int row = blockIdx.y;
+    const size_t tok = static_cast<size_t>(tokens[row]);
+    const int8_t * qsrc = q + tok * static_cast<size_t>(hidden);
+    const __half * ssrc = sc + tok * static_cast<size_t>(hidden / scale_group);
+    bf16 * dst = y + static_cast<size_t>(row) * static_cast<size_t>(hidden);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < hidden; i += gridDim.x * blockDim.x) {
+        const float d = __half2float(ssrc[i / scale_group]);
+        dst[i] = __float2bfloat16_rn(static_cast<float>(qsrc[i]) * d * scale);
+    }
+}
+
+// Raw GGUF Q8_0 row gather: each 32-element block is 34 bytes (FP16 d + 32 x int8).
+__global__ void ple_gather_q8_0_k(
+    const uint8_t * q8_blocks,
+    const uint32_t * tokens,
+    bf16 * out,
+    int cols
+) {
+    const int row = blockIdx.y;
+    const int nblocks = cols >> 5;
+    const int b = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (b >= nblocks) {
+        return;
+    }
+    const int lane = threadIdx.x & 31;
+    const size_t tok = static_cast<size_t>(tokens[row]);
+    const size_t row_bytes = static_cast<size_t>(nblocks) * 34u;
+    const uint8_t * blk = q8_blocks + tok * row_bytes + static_cast<size_t>(b) * 34u;
+    const uint16_t d_bits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+    const float d = __half2float(__ushort_as_half(d_bits));
+    const int8_t qv = static_cast<int8_t>(blk[2 + lane]);
+    out[static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(b) * 32u + lane] =
+        __float2bfloat16_rn(d * static_cast<float>(qv));
+}
+
 __global__ void __launch_bounds__(kBlockThreads) rmsnorm_bf16w_k(
     const bf16 * x,
     const bf16 * w,
@@ -113,6 +157,108 @@ __global__ void __launch_bounds__(kBlockThreads) rmsnorm_bf16w_k(
     }
 }
 
+template <bool TO_F16>
+__global__ void __launch_bounds__(kBlockThreads) rmsnorm_f32w_vec8_k(
+    const bf16 * __restrict__ x,
+    const float * __restrict__ w,
+    void * __restrict__ y_void,
+    int dim,
+    float eps
+) {
+    __shared__ float smem[8];
+    const size_t base = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(dim);
+    const uint4 * xr8 = reinterpret_cast<const uint4 *>(x + base);
+    const int nvec = dim >> 3;
+
+    // Cache up to 2 uint4s (16 floats) per thread for dim <= 4096 to avoid reading x twice.
+    float cache[16];
+    float sum = 0.0f;
+    if (nvec <= kBlockThreads * 2) {
+        int c = 0;
+        for (int vi = threadIdx.x; vi < nvec; vi += kBlockThreads) {
+            const uint4 xv = xr8[vi];
+            const __nv_bfloat162 * x2 = reinterpret_cast<const __nv_bfloat162 *>(&xv);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __bfloat1622float2(x2[j]);
+                cache[c++] = f.x;
+                cache[c++] = f.y;
+                sum += f.x * f.x + f.y * f.y;
+            }
+        }
+        const float total = block_sum_256(sum, smem);
+        const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+        c = 0;
+        for (int vi = threadIdx.x; vi < nvec; vi += kBlockThreads) {
+            const int i0 = vi << 3;
+            uint4 outv;
+            if constexpr (TO_F16) {
+                __half2 * o2 = reinterpret_cast<__half2 *>(&outv);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float w0 = w ? w[i0 + j * 2] : 1.0f;
+                    const float w1 = w ? w[i0 + j * 2 + 1] : 1.0f;
+                    const float s0 = __bfloat162float(__float2bfloat16_rn(cache[c++] * inv * w0));
+                    const float s1 = __bfloat162float(__float2bfloat16_rn(cache[c++] * inv * w1));
+                    o2[j] = __floats2half2_rn(s0, s1);
+                }
+                reinterpret_cast<uint4 *>(static_cast<__half *>(y_void) + base)[vi] = outv;
+            } else {
+                __nv_bfloat162 * o2 = reinterpret_cast<__nv_bfloat162 *>(&outv);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float w0 = w ? w[i0 + j * 2] : 1.0f;
+                    const float w1 = w ? w[i0 + j * 2 + 1] : 1.0f;
+                    o2[j] = __floats2bfloat162_rn(cache[c++] * inv * w0, cache[c++] * inv * w1);
+                }
+                reinterpret_cast<uint4 *>(static_cast<bf16 *>(y_void) + base)[vi] = outv;
+            }
+        }
+        return;
+    }
+
+    for (int vi = threadIdx.x; vi < nvec; vi += kBlockThreads) {
+        const uint4 xv = xr8[vi];
+        const __nv_bfloat162 * x2 = reinterpret_cast<const __nv_bfloat162 *>(&xv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __bfloat1622float2(x2[j]);
+            sum += f.x * f.x + f.y * f.y;
+        }
+    }
+    const float total = block_sum_256(sum, smem);
+    const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+    for (int vi = threadIdx.x; vi < nvec; vi += kBlockThreads) {
+        const uint4 xv = xr8[vi];
+        const __nv_bfloat162 * x2 = reinterpret_cast<const __nv_bfloat162 *>(&xv);
+        const int i0 = vi << 3;
+        uint4 outv;
+        if constexpr (TO_F16) {
+            __half2 * o2 = reinterpret_cast<__half2 *>(&outv);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __bfloat1622float2(x2[j]);
+                const float w0 = w ? w[i0 + j * 2] : 1.0f;
+                const float w1 = w ? w[i0 + j * 2 + 1] : 1.0f;
+                const float s0 = __bfloat162float(__float2bfloat16_rn(f.x * inv * w0));
+                const float s1 = __bfloat162float(__float2bfloat16_rn(f.y * inv * w1));
+                o2[j] = __floats2half2_rn(s0, s1);
+            }
+            reinterpret_cast<uint4 *>(static_cast<__half *>(y_void) + base)[vi] = outv;
+        } else {
+            __nv_bfloat162 * o2 = reinterpret_cast<__nv_bfloat162 *>(&outv);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __bfloat1622float2(x2[j]);
+                const float w0 = w ? w[i0 + j * 2] : 1.0f;
+                const float w1 = w ? w[i0 + j * 2 + 1] : 1.0f;
+                o2[j] = __floats2bfloat162_rn(f.x * inv * w0, f.y * inv * w1);
+            }
+            reinterpret_cast<uint4 *>(static_cast<bf16 *>(y_void) + base)[vi] = outv;
+        }
+    }
+}
+
 __global__ void __launch_bounds__(kBlockThreads) rmsnorm_f32w_k(
     const bf16 * x,
     const float * w,
@@ -137,6 +283,116 @@ __global__ void __launch_bounds__(kBlockThreads) rmsnorm_f32w_k(
         const float v = __bfloat162float(xr[i]) * inv;
         const float scaled = w ? (v * w[i]) : v;
         yr[i] = __float2bfloat16_rn(scaled);
+    }
+}
+
+__global__ void __launch_bounds__(kBlockThreads) rmsnorm_f32w_to_f16_k(
+    const bf16 * x,
+    const float * w,
+    __half * y,
+    int dim,
+    float eps
+) {
+    __shared__ float smem[8];
+    const size_t base = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(dim);
+    const bf16 * xr = x + base;
+    __half * yr = y + base;
+
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += kBlockThreads) {
+        const float v = __bfloat162float(xr[i]);
+        sum += v * v;
+    }
+    const float total = block_sum_256(sum, smem);
+    const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+
+    for (int i = threadIdx.x; i < dim; i += kBlockThreads) {
+        const float v = __bfloat162float(xr[i]) * inv;
+        const float scaled = w ? (v * w[i]) : v;
+        yr[i] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(scaled)));
+    }
+}
+
+__global__ void __launch_bounds__(kBlockThreads) post_norm_residual_add_vec8_k(
+    bf16 * __restrict__ residual,
+    const bf16 * __restrict__ x,
+    const float * __restrict__ w,
+    int dim,
+    float eps,
+    float out_scale
+) {
+    __shared__ float smem[8];
+    const size_t base = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(dim);
+    const uint4 * xr8 = reinterpret_cast<const uint4 *>(x + base);
+    uint4 * rr8 = reinterpret_cast<uint4 *>(residual + base);
+    const int nvec = dim >> 3;
+
+    float cache[16];
+    float sum = 0.0f;
+    if (nvec <= kBlockThreads * 2) {
+        int c = 0;
+        for (int vi = threadIdx.x; vi < nvec; vi += kBlockThreads) {
+            const uint4 xv = xr8[vi];
+            const __nv_bfloat162 * x2 = reinterpret_cast<const __nv_bfloat162 *>(&xv);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __bfloat1622float2(x2[j]);
+                cache[c++] = f.x;
+                cache[c++] = f.y;
+                sum += f.x * f.x + f.y * f.y;
+            }
+        }
+        const float total = block_sum_256(sum, smem);
+        const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+        c = 0;
+        for (int vi = threadIdx.x; vi < nvec; vi += kBlockThreads) {
+            const uint4 rv = rr8[vi];
+            const __nv_bfloat162 * r2 = reinterpret_cast<const __nv_bfloat162 *>(&rv);
+            const int i0 = vi << 3;
+            uint4 outv;
+            __nv_bfloat162 * o2 = reinterpret_cast<__nv_bfloat162 *>(&outv);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 rf = __bfloat1622float2(r2[j]);
+                const float w0 = w ? w[i0 + j * 2] : 1.0f;
+                const float w1 = w ? w[i0 + j * 2 + 1] : 1.0f;
+                const float c0 = (rf.x + cache[c++] * inv * w0) * out_scale;
+                const float c1 = (rf.y + cache[c++] * inv * w1) * out_scale;
+                o2[j] = __floats2bfloat162_rn(c0, c1);
+            }
+            rr8[vi] = outv;
+        }
+        return;
+    }
+
+    for (int vi = threadIdx.x; vi < nvec; vi += kBlockThreads) {
+        const uint4 xv = xr8[vi];
+        const __nv_bfloat162 * x2 = reinterpret_cast<const __nv_bfloat162 *>(&xv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __bfloat1622float2(x2[j]);
+            sum += f.x * f.x + f.y * f.y;
+        }
+    }
+    const float total = block_sum_256(sum, smem);
+    const float inv = rsqrtf(total / static_cast<float>(dim) + eps);
+    for (int vi = threadIdx.x; vi < nvec; vi += kBlockThreads) {
+        const uint4 xv = xr8[vi];
+        const uint4 rv = rr8[vi];
+        const __nv_bfloat162 * x2 = reinterpret_cast<const __nv_bfloat162 *>(&xv);
+        const __nv_bfloat162 * r2 = reinterpret_cast<const __nv_bfloat162 *>(&rv);
+        const int i0 = vi << 3;
+        uint4 outv;
+        __nv_bfloat162 * o2 = reinterpret_cast<__nv_bfloat162 *>(&outv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 xf = __bfloat1622float2(x2[j]);
+            const float2 rf = __bfloat1622float2(r2[j]);
+            const float w0 = w ? w[i0 + j * 2] : 1.0f;
+            const float w1 = w ? w[i0 + j * 2 + 1] : 1.0f;
+            o2[j] = __floats2bfloat162_rn((rf.x + xf.x * inv * w0) * out_scale, (rf.y + xf.y * inv * w1) * out_scale);
+        }
+        rr8[vi] = outv;
     }
 }
 
@@ -181,6 +437,34 @@ __global__ void geglu_k(const bf16 * gate, const bf16 * up, bf16 * y, size_t n) 
         const float g = __bfloat162float(gate[i]);
         const float u = __bfloat162float(up[i]);
         y[i] = __float2bfloat16_rn(gelu_pytorch_tanh(g) * u);
+    }
+}
+
+__global__ void geglu_to_f16_k(const bf16 * gate, const bf16 * up, __half * y, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float g = __bfloat162float(gate[i]);
+        const float u = __bfloat162float(up[i]);
+        y[i] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(gelu_pytorch_tanh(g) * u)));
+    }
+}
+
+template <bool TO_F16>
+__global__ void geglu_packed_k(const bf16 * __restrict__ gate_up, void * __restrict__ y_void, int rows, int ff) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (j >= ff || r >= rows) {
+        return;
+    }
+    const size_t src = static_cast<size_t>(r) * static_cast<size_t>(ff * 2) + static_cast<size_t>(j);
+    const size_t dst = static_cast<size_t>(r) * static_cast<size_t>(ff) + static_cast<size_t>(j);
+    const float g = __bfloat162float(gate_up[src]);
+    const float u = __bfloat162float(gate_up[src + static_cast<size_t>(ff)]);
+    const bf16 val = __float2bfloat16_rn(gelu_pytorch_tanh(g) * u);
+    if constexpr (TO_F16) {
+        static_cast<__half *>(y_void)[dst] = __float2half_rn(__bfloat162float(val));
+    } else {
+        static_cast<bf16 *>(y_void)[dst] = val;
     }
 }
 
@@ -658,6 +942,336 @@ __global__ void __launch_bounds__(kAttnThreads) attention_swa_split_p2_k(
     }
 }
 
+// Fast GQA-grouped warp decode (rows == 1) for HD = 256 or 512.
+// One block per (split, kv_head); gqa warps per block share L1-cached K/V with zero __syncthreads.
+template <int HD, bool DIRECT_OUT>
+__global__ void attention_swa_decode_gqa_k(
+    const bf16 * __restrict__ q,
+    const bf16 * __restrict__ kc,
+    const bf16 * __restrict__ vc,
+    float * __restrict__ part,
+    bf16 * __restrict__ out,
+    int n_head,
+    int n_head_kv,
+    const int * __restrict__ dpos,
+    int kv_cap,
+    int sliding_window,
+    float scale,
+    int n_splits
+) {
+    constexpr int VECS = HD / 256;   // 1 for HD=256, 2 for HD=512 (each uint4 = 8 bf16, 32 lanes = 256 bf16)
+    constexpr int ELEMS = HD / 32;   // 8 for HD=256, 16 for HD=512
+
+    const int sp = blockIdx.x;
+    const int kv_h = blockIdx.y;
+    const int gqa = n_head / n_head_kv;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp >= gqa) {
+        return;
+    }
+    const int h = kv_h * gqa + warp;
+    const int q_pos = *dpos;
+    const int k_start = (sliding_window > 0 && q_pos + 1 > sliding_window) ? (q_pos + 1 - sliding_window) : 0;
+    const int n_keys = q_pos - k_start + 1;
+    const int chunk = (n_keys + n_splits - 1) / n_splits;
+    const int s_beg = k_start + sp * chunk;
+    const int s_end = min(q_pos + 1, s_beg + chunk);
+
+    const size_t rec_stride = static_cast<size_t>(HD) + 2u;
+    float * rec = DIRECT_OUT ? nullptr : (part + (static_cast<size_t>(h) * static_cast<size_t>(n_splits) + static_cast<size_t>(sp)) * rec_stride);
+
+    if (s_beg >= s_end) {
+        if (!DIRECT_OUT && lane == 0) {
+            rec[0] = -FLT_MAX;
+            rec[1] = 0.0f;
+        }
+        return;
+    }
+
+    const uint4 * qr = reinterpret_cast<const uint4 *>(q + static_cast<size_t>(h) * static_cast<size_t>(HD));
+    float qv[ELEMS];
+    float acc[ELEMS];
+#pragma unroll
+    for (int v = 0; v < VECS; ++v) {
+        const uint4 qraw = qr[v * 32 + lane];
+        const __nv_bfloat162 * q2 = reinterpret_cast<const __nv_bfloat162 *>(&qraw);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 qf = __bfloat1622float2(q2[j]);
+            qv[v * 8 + j * 2] = qf.x;
+            qv[v * 8 + j * 2 + 1] = qf.y;
+            acc[v * 8 + j * 2] = 0.0f;
+            acc[v * 8 + j * 2 + 1] = 0.0f;
+        }
+    }
+
+    float m = -FLT_MAX;
+    float l = 0.0f;
+    const size_t kv_stride_vec = (static_cast<size_t>(n_head_kv) * static_cast<size_t>(HD)) >> 3;
+    const size_t h_off_vec = (static_cast<size_t>(kv_h) * static_cast<size_t>(HD)) >> 3;
+    const uint4 * kc_vec = reinterpret_cast<const uint4 *>(kc);
+    const uint4 * vc_vec = reinterpret_cast<const uint4 *>(vc);
+
+    int slot = (kv_cap > 0) ? (s_beg % kv_cap) : s_beg;
+    for (int k_pos = s_beg; k_pos < s_end; ++k_pos) {
+        const size_t base = static_cast<size_t>(slot) * kv_stride_vec + h_off_vec;
+        if (kv_cap > 0) {
+            if (++slot == kv_cap) {
+                slot = 0;
+            }
+        } else {
+            ++slot;
+        }
+        const uint4 * kp = kc_vec + base;
+        const uint4 * vp = vc_vec + base;
+
+        float dot = 0.0f;
+#pragma unroll
+        for (int v = 0; v < VECS; ++v) {
+            const uint4 kraw = __ldg(kp + v * 32 + lane);
+            const __nv_bfloat162 * k2 = reinterpret_cast<const __nv_bfloat162 *>(&kraw);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 kf = __bfloat1622float2(k2[j]);
+                dot += qv[v * 8 + j * 2] * kf.x + qv[v * 8 + j * 2 + 1] * kf.y;
+            }
+        }
+        const float score = warp_sum(dot) * scale;
+        const float m_new = fmaxf(m, score);
+        const float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+        const float beta = expf(score - m_new);
+        l = l * alpha + beta;
+        m = m_new;
+
+#pragma unroll
+        for (int v = 0; v < VECS; ++v) {
+            const uint4 vraw = __ldg(vp + v * 32 + lane);
+            const __nv_bfloat162 * v2 = reinterpret_cast<const __nv_bfloat162 *>(&vraw);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 vf = __bfloat1622float2(v2[j]);
+                acc[v * 8 + j * 2] = acc[v * 8 + j * 2] * alpha + beta * vf.x;
+                acc[v * 8 + j * 2 + 1] = acc[v * 8 + j * 2 + 1] * alpha + beta * vf.y;
+            }
+        }
+    }
+
+    if constexpr (DIRECT_OUT) {
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        uint4 * yr = reinterpret_cast<uint4 *>(out + static_cast<size_t>(h) * static_cast<size_t>(HD));
+#pragma unroll
+        for (int v = 0; v < VECS; ++v) {
+            uint4 outv;
+            __nv_bfloat162 * o2 = reinterpret_cast<__nv_bfloat162 *>(&outv);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                o2[j] = __floats2bfloat162_rn(acc[v * 8 + j * 2] * inv_l, acc[v * 8 + j * 2 + 1] * inv_l);
+            }
+            yr[v * 32 + lane] = outv;
+        }
+    } else {
+        if (lane == 0) {
+            rec[0] = m;
+            rec[1] = l;
+        }
+#pragma unroll
+        for (int v = 0; v < VECS; ++v) {
+            const int d0 = v * 256 + lane * 8;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                rec[2 + d0 + j] = acc[v * 8 + j];
+            }
+        }
+    }
+}
+
+// Fast shared-memory tiled GQA prefill (rows > 1) for HD = 256 or 512.
+// 8 warps per block share each BK=8 tile of K/V in smem -> 8x global K/V reuse, zero per-key syncthreads.
+template <int HD, int BK = 8>
+__global__ void __launch_bounds__(256) attention_swa_prefill_gqa_k(
+    const bf16 * __restrict__ q,
+    const bf16 * __restrict__ kc,
+    const bf16 * __restrict__ vc,
+    bf16 * __restrict__ out,
+    int rows,
+    int n_head,
+    int n_head_kv,
+    const int * __restrict__ dpos,
+    int kv_cap,
+    int sliding_window,
+    float scale
+) {
+    constexpr int VECS = HD / 256;
+    constexpr int ELEMS = HD / 32;
+    constexpr int HD_VEC = HD / 8;
+
+    __shared__ uint4 sk[BK * HD_VEC];
+    __shared__ uint4 sv[BK * HD_VEC];
+
+    const int kv_h = blockIdx.x;
+    const int gqa = n_head / n_head_kv;
+    const int q_per_blk = 8 / gqa;
+    const int q_row_base = static_cast<int>(blockIdx.y) * q_per_blk;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r_local = warp / gqa;
+    const int h_local = warp % gqa;
+    const int row = q_row_base + r_local;
+    const int h = kv_h * gqa + h_local;
+    const bool active = (row < rows);
+
+    const int base_pos = *dpos;
+    const int blk_qpos_min = base_pos + q_row_base;
+    const int blk_qpos_max = base_pos + min(rows - 1, q_row_base + q_per_blk - 1);
+    const int blk_k_start = (sliding_window > 0 && blk_qpos_min + 1 > sliding_window)
+                                ? (blk_qpos_min + 1 - sliding_window)
+                                : 0;
+    const int blk_k_end = blk_qpos_max + 1;
+
+    const int my_q_pos = base_pos + row;
+    const int my_k_start = (sliding_window > 0 && my_q_pos + 1 > sliding_window)
+                               ? (my_q_pos + 1 - sliding_window)
+                               : 0;
+
+    float qv[ELEMS];
+    float acc[ELEMS];
+    if (active) {
+        const size_t q_off = (static_cast<size_t>(row) * static_cast<size_t>(n_head) + static_cast<size_t>(h)) *
+                             static_cast<size_t>(HD);
+        const uint4 * qr = reinterpret_cast<const uint4 *>(q + q_off);
+#pragma unroll
+        for (int v = 0; v < VECS; ++v) {
+            const uint4 qraw = qr[v * 32 + lane];
+            const __nv_bfloat162 * q2 = reinterpret_cast<const __nv_bfloat162 *>(&qraw);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 qf = __bfloat1622float2(q2[j]);
+                qv[v * 8 + j * 2] = qf.x;
+                qv[v * 8 + j * 2 + 1] = qf.y;
+                acc[v * 8 + j * 2] = 0.0f;
+                acc[v * 8 + j * 2 + 1] = 0.0f;
+            }
+        }
+    }
+
+    float m = -FLT_MAX;
+    float l = 0.0f;
+    const size_t kv_stride_vec = (static_cast<size_t>(n_head_kv) * static_cast<size_t>(HD)) >> 3;
+    const size_t h_off_vec = (static_cast<size_t>(kv_h) * static_cast<size_t>(HD)) >> 3;
+    const uint4 * kc_vec = reinterpret_cast<const uint4 *>(kc);
+    const uint4 * vc_vec = reinterpret_cast<const uint4 *>(vc);
+
+    for (int k0 = blk_k_start; k0 < blk_k_end; k0 += BK) {
+        const int k_tile = min(BK, blk_k_end - k0);
+        const int total_vecs = k_tile * HD_VEC;
+        const int base_slot = (kv_cap > 0) ? (k0 % kv_cap) : k0;
+        for (int idx = threadIdx.x; idx < total_vecs; idx += 256) {
+            const int j = idx / HD_VEC;
+            const int vec = idx % HD_VEC;
+            int slot = base_slot + j;
+            if (kv_cap > 0 && slot >= kv_cap) {
+                slot -= kv_cap;
+            }
+            const size_t base = static_cast<size_t>(slot) * kv_stride_vec + h_off_vec + static_cast<size_t>(vec);
+            sk[idx] = __ldg(kc_vec + base);
+            sv[idx] = __ldg(vc_vec + base);
+        }
+        __syncthreads();
+
+        if (active) {
+            const bool full_valid = (k0 >= my_k_start) && (k0 + k_tile - 1 <= my_q_pos);
+            const int j_beg = full_valid ? 0 : max(0, my_k_start - k0);
+            const int j_end = full_valid ? k_tile : min(k_tile, my_q_pos - k0 + 1);
+            for (int j = j_beg; j < j_end; ++j) {
+                const uint4 * sk_row = sk + j * HD_VEC;
+                const uint4 * sv_row = sv + j * HD_VEC;
+
+                float dot = 0.0f;
+#pragma unroll
+                for (int v = 0; v < VECS; ++v) {
+                    const uint4 kraw = sk_row[v * 32 + lane];
+                    const __nv_bfloat162 * k2 = reinterpret_cast<const __nv_bfloat162 *>(&kraw);
+#pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        const float2 kf = __bfloat1622float2(k2[t]);
+                        dot += qv[v * 8 + t * 2] * kf.x + qv[v * 8 + t * 2 + 1] * kf.y;
+                    }
+                }
+                const float score = warp_sum(dot) * scale;
+                const float m_new = fmaxf(m, score);
+                const float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+                const float beta = expf(score - m_new);
+                l = l * alpha + beta;
+                m = m_new;
+
+#pragma unroll
+                for (int v = 0; v < VECS; ++v) {
+                    const uint4 vraw = sv_row[v * 32 + lane];
+                    const __nv_bfloat162 * v2 = reinterpret_cast<const __nv_bfloat162 *>(&vraw);
+#pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        const float2 vf = __bfloat1622float2(v2[t]);
+                        acc[v * 8 + t * 2] = acc[v * 8 + t * 2] * alpha + beta * vf.x;
+                        acc[v * 8 + t * 2 + 1] = acc[v * 8 + t * 2 + 1] * alpha + beta * vf.y;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active) {
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        const size_t q_off = (static_cast<size_t>(row) * static_cast<size_t>(n_head) + static_cast<size_t>(h)) *
+                             static_cast<size_t>(HD);
+        uint4 * yr = reinterpret_cast<uint4 *>(out + q_off);
+#pragma unroll
+        for (int v = 0; v < VECS; ++v) {
+            uint4 outv;
+            __nv_bfloat162 * o2 = reinterpret_cast<__nv_bfloat162 *>(&outv);
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                o2[t] = __floats2bfloat162_rn(acc[v * 8 + t * 2] * inv_l, acc[v * 8 + t * 2 + 1] * inv_l);
+            }
+            yr[v * 32 + lane] = outv;
+        }
+    }
+}
+
+__global__ void bf16_to_f16_vec8_k(const uint4 * __restrict__ x, uint4 * __restrict__ y, size_t nvec) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < nvec) {
+        const uint4 xv = x[i];
+        const __nv_bfloat162 * x2 = reinterpret_cast<const __nv_bfloat162 *>(&xv);
+        uint4 yv;
+        __half2 * y2 = reinterpret_cast<__half2 *>(&yv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __bfloat1622float2(x2[j]);
+            y2[j] = __floats2half2_rn(f.x, f.y);
+        }
+        y[i] = yv;
+    }
+}
+
+__global__ void f16_to_bf16_vec8_k(const uint4 * __restrict__ x, uint4 * __restrict__ y, size_t nvec) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < nvec) {
+        const uint4 xv = x[i];
+        const __half2 * x2 = reinterpret_cast<const __half2 *>(&xv);
+        uint4 yv;
+        __nv_bfloat162 * y2 = reinterpret_cast<__nv_bfloat162 *>(&yv);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(x2[j]);
+            y2[j] = __floats2bfloat162_rn(f.x, f.y);
+        }
+        y[i] = yv;
+    }
+}
+
 __global__ void bf16_to_f16_k(const bf16 * x, __half * y, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -745,6 +1359,40 @@ void embed_gather_scale(
     embed_gather_scale_k<<<grid, kBlockThreads, 0, stream>>>(table, tokens, y, hidden, scale);
 }
 
+void embed_gather_i8_scale(
+    const int8_t * q,
+    const __half * sc,
+    int scale_group,
+    const uint32_t * tokens,
+    bf16 * y,
+    int rows,
+    int hidden,
+    float scale,
+    cudaStream_t stream
+) {
+    if (rows <= 0 || hidden <= 0) {
+        return;
+    }
+    const dim3 grid(static_cast<unsigned>((hidden + kBlockThreads - 1) / kBlockThreads), static_cast<unsigned>(rows));
+    embed_gather_i8_scale_k<<<grid, kBlockThreads, 0, stream>>>(q, sc, scale_group, tokens, y, hidden, scale);
+}
+
+void ple_gather_q8_0(
+    const uint8_t * q8_blocks,
+    const uint32_t * tokens,
+    bf16 * out,
+    int rows,
+    int cols,
+    cudaStream_t stream
+) {
+    if (rows <= 0 || cols <= 0) {
+        return;
+    }
+    const int nblocks = cols / 32;
+    const dim3 grid(static_cast<unsigned>((nblocks + 7) / 8), static_cast<unsigned>(rows));
+    ple_gather_q8_0_k<<<grid, 256, 0, stream>>>(q8_blocks, tokens, out, cols);
+}
+
 void rmsnorm(
     const bf16 * x,
     const bf16 * w,
@@ -772,7 +1420,30 @@ void rmsnorm_f32w(
     if (rows <= 0 || dim <= 0) {
         return;
     }
+    if ((dim & 7) == 0 && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 15u) == 0) {
+        rmsnorm_f32w_vec8_k<false><<<static_cast<unsigned>(rows), kBlockThreads, 0, stream>>>(x, w, y, dim, eps);
+        return;
+    }
     rmsnorm_f32w_k<<<static_cast<unsigned>(rows), kBlockThreads, 0, stream>>>(x, w, y, dim, eps);
+}
+
+void rmsnorm_f32w_to_f16(
+    const bf16 * x,
+    const float * w,
+    __half * y,
+    int rows,
+    int dim,
+    float eps,
+    cudaStream_t stream
+) {
+    if (rows <= 0 || dim <= 0) {
+        return;
+    }
+    if ((dim & 7) == 0 && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 15u) == 0) {
+        rmsnorm_f32w_vec8_k<true><<<static_cast<unsigned>(rows), kBlockThreads, 0, stream>>>(x, w, y, dim, eps);
+        return;
+    }
+    rmsnorm_f32w_to_f16_k<<<static_cast<unsigned>(rows), kBlockThreads, 0, stream>>>(x, w, y, dim, eps);
 }
 
 void post_norm_residual_add(
@@ -786,6 +1457,11 @@ void post_norm_residual_add(
     cudaStream_t stream
 ) {
     if (rows <= 0 || dim <= 0) {
+        return;
+    }
+    if ((dim & 7) == 0 && ((reinterpret_cast<uintptr_t>(residual) | reinterpret_cast<uintptr_t>(x)) & 15u) == 0) {
+        post_norm_residual_add_vec8_k<<<static_cast<unsigned>(rows), kBlockThreads, 0, stream>>>(
+            residual, x, w, dim, eps, out_scale);
         return;
     }
     post_norm_residual_add_k<<<static_cast<unsigned>(rows), kBlockThreads, 0, stream>>>(
@@ -806,6 +1482,30 @@ void geglu(const bf16 * gate, const bf16 * up, bf16 * y, size_t n, cudaStream_t 
     }
     const unsigned blocks = static_cast<unsigned>((n + kBlockThreads - 1) / kBlockThreads);
     geglu_k<<<blocks, kBlockThreads, 0, stream>>>(gate, up, y, n);
+}
+
+void geglu_to_f16(const bf16 * gate, const bf16 * up, __half * y, size_t n, cudaStream_t stream) {
+    if (n == 0) {
+        return;
+    }
+    const unsigned blocks = static_cast<unsigned>((n + kBlockThreads - 1) / kBlockThreads);
+    geglu_to_f16_k<<<blocks, kBlockThreads, 0, stream>>>(gate, up, y, n);
+}
+
+void geglu_packed_to_f16(const bf16 * gate_up, __half * y, int rows, int ff, cudaStream_t stream) {
+    if (rows <= 0 || ff <= 0) {
+        return;
+    }
+    const dim3 grid(static_cast<unsigned>((ff + kBlockThreads - 1) / kBlockThreads), static_cast<unsigned>(rows));
+    geglu_packed_k<true><<<grid, kBlockThreads, 0, stream>>>(gate_up, y, rows, ff);
+}
+
+void geglu_packed(const bf16 * gate_up, bf16 * y, int rows, int ff, cudaStream_t stream) {
+    if (rows <= 0 || ff <= 0) {
+        return;
+    }
+    const dim3 grid(static_cast<unsigned>((ff + kBlockThreads - 1) / kBlockThreads), static_cast<unsigned>(rows));
+    geglu_packed_k<false><<<grid, kBlockThreads, 0, stream>>>(gate_up, y, rows, ff);
 }
 
 void geglu_rot128(const bf16 * gate, const bf16 * up, __half * xh, int rows, int n, cudaStream_t stream) {
@@ -980,6 +1680,58 @@ void attention_swa(
     if (sliding_window > 0 && (effective_seq <= 0 || effective_seq > sliding_window)) {
         effective_seq = sliding_window;
     }
+    const int gqa = n_head / n_head_kv;
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(kc) |
+                             reinterpret_cast<uintptr_t>(vc) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
+    const bool fast_hd = (head_dim == 256 || head_dim == 512) && aligned16;
+
+    if (rows == 1 && fast_hd && gqa <= 8) {
+        const unsigned threads = static_cast<unsigned>(gqa * 32);
+        if (split_part != nullptr && max_splits > 1 && effective_seq > 64) {
+            const int max_sp = std::min(max_splits, std::max(1, 64 / n_head_kv));
+            int n_splits = (effective_seq + 15) / 16;
+            if (n_splits > max_sp) {
+                n_splits = max_sp;
+            }
+            if (n_splits > 1) {
+                const dim3 grid_p1(static_cast<unsigned>(n_splits), static_cast<unsigned>(n_head_kv));
+                if (head_dim == 256) {
+                    attention_swa_decode_gqa_k<256, false><<<grid_p1, threads, 0, stream>>>(
+                        q, kc, vc, split_part, nullptr, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale, n_splits);
+                } else {
+                    attention_swa_decode_gqa_k<512, false><<<grid_p1, threads, 0, stream>>>(
+                        q, kc, vc, split_part, nullptr, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale, n_splits);
+                }
+                attention_swa_split_p2_k<<<static_cast<unsigned>(n_head), kAttnThreads, 0, stream>>>(
+                    split_part, out, head_dim, n_splits);
+                return;
+            }
+        }
+        const dim3 grid_d(1u, static_cast<unsigned>(n_head_kv));
+        if (head_dim == 256) {
+            attention_swa_decode_gqa_k<256, true><<<grid_d, threads, 0, stream>>>(
+                q, kc, vc, nullptr, out, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale, 1);
+        } else {
+            attention_swa_decode_gqa_k<512, true><<<grid_d, threads, 0, stream>>>(
+                q, kc, vc, nullptr, out, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale, 1);
+        }
+        return;
+    }
+
+    if (rows > 1 && fast_hd && gqa <= 8 && (8 % gqa) == 0) {
+        const int q_per_blk = 8 / gqa;
+        const dim3 grid_p(static_cast<unsigned>(n_head_kv),
+                          static_cast<unsigned>((rows + q_per_blk - 1) / q_per_blk));
+        if (head_dim == 256) {
+            attention_swa_prefill_gqa_k<256, 16><<<grid_p, 256, 0, stream>>>(
+                q, kc, vc, out, rows, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale);
+        } else {
+            attention_swa_prefill_gqa_k<512, 8><<<grid_p, 256, 0, stream>>>(
+                q, kc, vc, out, rows, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale);
+        }
+        return;
+    }
+
     if (rows == 1 && split_part != nullptr && max_splits > 1 && effective_seq > 128) {
         int n_splits = (effective_seq + 63) / 64;
         if (n_splits > max_splits) {
@@ -1004,12 +1756,26 @@ void bf16_to_f16(const bf16 * x, __half * y, size_t n, cudaStream_t stream) {
     if (n == 0) {
         return;
     }
+    if ((n & 7u) == 0 && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 15u) == 0) {
+        const size_t nvec = n >> 3;
+        const unsigned blocks = static_cast<unsigned>((nvec + kBlockThreads - 1) / kBlockThreads);
+        bf16_to_f16_vec8_k<<<blocks, kBlockThreads, 0, stream>>>(
+            reinterpret_cast<const uint4 *>(x), reinterpret_cast<uint4 *>(y), nvec);
+        return;
+    }
     const unsigned blocks = static_cast<unsigned>((n + kBlockThreads - 1) / kBlockThreads);
     bf16_to_f16_k<<<blocks, kBlockThreads, 0, stream>>>(x, y, n);
 }
 
 void f16_to_bf16(const __half * x, bf16 * y, size_t n, cudaStream_t stream) {
     if (n == 0) {
+        return;
+    }
+    if ((n & 7u) == 0 && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 15u) == 0) {
+        const size_t nvec = n >> 3;
+        const unsigned blocks = static_cast<unsigned>((nvec + kBlockThreads - 1) / kBlockThreads);
+        f16_to_bf16_vec8_k<<<blocks, kBlockThreads, 0, stream>>>(
+            reinterpret_cast<const uint4 *>(x), reinterpret_cast<uint4 *>(y), nvec);
         return;
     }
     const unsigned blocks = static_cast<unsigned>((n + kBlockThreads - 1) / kBlockThreads);

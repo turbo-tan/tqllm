@@ -21,6 +21,29 @@ void embed_gather_scale(
     cudaStream_t stream
 );
 
+// Gather+dequant+scale from quantized int8 + FP16-scale embedding table (I8H: scale_group=16, Q8E: scale_group=32).
+void embed_gather_i8_scale(
+    const int8_t * q,
+    const __half * sc,
+    int scale_group,
+    const uint32_t * tokens,
+    bf16 * y,
+    int rows,
+    int hidden,
+    float scale,
+    cudaStream_t stream
+);
+
+// Gather+dequant raw GGUF Q8_0 rows on device: q8_blocks has row stride (cols / 32) * 34 bytes.
+void ple_gather_q8_0(
+    const uint8_t * q8_blocks,
+    const uint32_t * tokens,
+    bf16 * out,
+    int rows,
+    int cols,
+    cudaStream_t stream
+);
+
 // Gemma 4 RMSNorm (direct weight multiply, NO +1.0 offset).
 // When w == nullptr (with_scale = false, used for v_norm), applies unscaled RMSNorm.
 // y may alias x.
@@ -46,6 +69,17 @@ void rmsnorm_f32w(
     cudaStream_t stream
 );
 
+// Fused Gemma 4 RMSNorm (FP32 weight) writing FP16 directly (BF16-rounded for exact parity with rmsnorm_f32w + bf16_to_f16).
+void rmsnorm_f32w_to_f16(
+    const bf16 * x,
+    const float * w,
+    __half * y,
+    int rows,
+    int dim,
+    float eps,
+    cudaStream_t stream
+);
+
 // Fused post-norm + residual add + optional layer_output_scale:
 // residual[r, j] = bf16((float(residual[r, j]) + rmsnorm(x[r], w, eps)[j]) * out_scale).
 // w may be nullptr (unscaled RMSNorm).
@@ -65,6 +99,15 @@ void scale_inplace(bf16 * x, float scale, size_t n, cudaStream_t stream);
 
 // Fused GeGLU: y[i] = bf16(gelu_pytorch_tanh(float(gate[i])) * float(up[i])).
 void geglu(const bf16 * gate, const bf16 * up, bf16 * y, size_t n, cudaStream_t stream);
+
+// Fused GeGLU writing FP16 directly (BF16-rounded for exact parity with geglu + bf16_to_f16).
+void geglu_to_f16(const bf16 * gate, const bf16 * up, __half * y, size_t n, cudaStream_t stream);
+
+// Fused GeGLU from row-concatenated gate_up [rows][2 * ff] writing FP16 [rows][ff] directly.
+void geglu_packed_to_f16(const bf16 * gate_up, __half * y, int rows, int ff, cudaStream_t stream);
+
+// Fused GeGLU from row-concatenated gate_up [rows][2 * ff] writing BF16 [rows][ff].
+void geglu_packed(const bf16 * gate_up, bf16 * y, int rows, int ff, cudaStream_t stream);
 
 // Fused GeGLU + TQ4 128-element Hadamard rotation into FP16 xh (for Basis::Tq4Rot128 down_proj).
 // Requires n % 128 == 0.
