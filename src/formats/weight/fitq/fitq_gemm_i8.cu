@@ -26,7 +26,7 @@ __global__ void __launch_bounds__(256) fitq_dequant_s8_k(Mat m, int8_t * __restr
     const uint32_t skt = kti < kt ? kti : 0u;
 
     const WarpTileDecoder<Code> dec(lane);
-    const uint32_t * tile = static_cast<const uint32_t *>(m.p) + (size_t(skt) * nt + srt) * tile_words<Code>;
+    const uint32_t * tile = static_cast<const uint32_t *>(m.p) + (size_t(skt) * nt + srt) * fitq_tile_words(Code);
     uint32_t q_lo, q_hi;
     dec.template decode_tile<true>(tile, lane, q_lo, q_hi);
 

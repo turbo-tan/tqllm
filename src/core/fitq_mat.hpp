@@ -27,20 +27,42 @@ constexpr uint64_t fitq_stream_offset(const FitqMat & h, bool aligned) {
     return aligned ? (end + 15) & ~uint64_t(15) : end;
 }
 
+struct FitqCodeParams {
+    uint8_t state_bits, step_bits, fine_bits, coarse_scale, fine_scale;
+    float centre;
+};
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr FitqCodeParams fitq_code_params(int code) {
+    switch (code) {
+        case 0: return {32,  8, 0, 0, 0, 126.35546875f};
+        case 1: return {32, 10, 0, 0, 0, 126.35546875f};
+        case 2: return {32, 12, 0, 0, 0, 126.35546875f};
+        case 3: return {24, 14, 2, 1, 4, 21.0f};
+        case 4: return {32, 16, 2, 1, 4, 28.5f};
+        case 5: return {32, 20, 3, 4, 7, 114.5f};
+        case 6: return {32, 24, 4, 4, 3, 112.5f};
+        default: return {32, 8, 0, 0, 0, 128.0f};
+    }
+}
+
 struct FitqCodeSpec {
     const char * name;
     uint8_t state_bits, step_bits, fine_bits, coarse_scale, fine_scale;
     float centre;
 };
 
+constexpr FitqCodeSpec fitq_code_spec(const char * name, int code) {
+    const auto p = fitq_code_params(code);
+    return {name, p.state_bits, p.step_bits, p.fine_bits, p.coarse_scale, p.fine_scale, p.centre};
+}
+
 constexpr FitqCodeSpec kFitqCodes[7] = {
-    {"t2",   32,  8, 0, 0, 0, 126.35546875f},
-    {"t2p5", 32, 10, 0, 0, 0, 126.35546875f},
-    {"t3",   32, 12, 0, 0, 0, 126.35546875f},
-    {"t3p5", 24, 14, 2, 1, 4, 21.0f},
-    {"t4",   32, 16, 2, 1, 4, 28.5f},
-    {"t5",   32, 20, 3, 4, 7, 114.5f},
-    {"t6",   32, 24, 4, 4, 3, 112.5f},
+    fitq_code_spec("t2", 0),   fitq_code_spec("t2p5", 1), fitq_code_spec("t3", 2),
+    fitq_code_spec("t3p5", 3), fitq_code_spec("t4", 4),   fitq_code_spec("t5", 5),
+    fitq_code_spec("t6", 6),
 };
 #ifdef __CUDACC__
 __host__ __device__
@@ -62,11 +84,11 @@ constexpr uint32_t fitq_split_hi(uint32_t phase) {
 }
 
 constexpr uint32_t fitq_tile_bytes(uint8_t code) {
-    return code < 7 ? uint32_t(kFitqCodes[code].step_bits) * 8u : (code == kFitqCodePlain8 ? 256u : 0u);
+    return code < 7 ? uint32_t(fitq_code_params(code).step_bits) * 8u : (code == kFitqCodePlain8 ? 256u : 0u);
 }
 
 constexpr float fitq_code_centre(uint8_t code) {
-    return code < 7 ? kFitqCodes[code].centre : 128.0f;
+    return code < 7 ? fitq_code_params(code).centre : 128.0f;
 }
 
 } // namespace tqllm

@@ -27,7 +27,7 @@ __global__ void __launch_bounds__(256) fitq_mma8_k(Mat m, A8Act act, int tokens,
     const WarpTileDecoder<Code> dec(lane);
     const uint32_t nt = uint32_t(m.rows) >> 4;
     const uint32_t kt_total = uint32_t(m.cols) >> 4;
-    constexpr uint32_t tw = uint32_t(tile_words<Code>);
+    constexpr uint32_t tw = uint32_t(fitq_tile_words(Code));
     const uint32_t * w_base = static_cast<const uint32_t *>(m.p);
     const int k0 = steps * split / splits;
     const int k1 = steps * (split + 1) / splits;
@@ -140,10 +140,11 @@ __global__ void fitq_mma_k(Mat m, A8Act act, int tokens, int * accum) {
             }
         }
     } else {
-        const WarpTileDecoder<Code> dec(lane);
+        constexpr int kCode = Code < 7 ? Code : 0;
+        const WarpTileDecoder<kCode> dec(lane);
         const uint32_t nt = uint32_t(m.rows) >> 4;
         const uint32_t kt_total = uint32_t(m.cols) >> 4;
-        constexpr uint32_t tw = uint32_t(tile_words<Code>);
+        constexpr uint32_t tw = uint32_t(fitq_tile_words(kCode));
         const uint32_t * w_base = static_cast<const uint32_t *>(m.p);
         const size_t k_tile_stride = size_t(nt) * tw;
         const uint32_t row_tile = uint32_t(row0) >> 4;
@@ -189,25 +190,14 @@ template<int Code>
 void launch_mma(const Mat & m, A8Act act, int tokens, int tile, int splits, int * accum, cudaStream_t s) {
     tqllm::require_mma("FITQ mma");
     const bool aligned_k = (m.cols & 31) == 0;
-    if constexpr (Code < 7) {
-        if (tile == 8) {
-            const dim3 grid((m.rows + 31) / 32, (tokens + 7) / 8, splits);
-            if (aligned_k) fitq_mma8_k<Code, true><<<grid, 256, 0, s>>>(m, act, tokens, accum);
-            else fitq_mma8_k<Code, false><<<grid, 256, 0, s>>>(m, act, tokens, accum);
-        } else {
-            const dim3 grid((m.rows + 63) / 64, (tokens + 31) / 32, splits);
-            if (aligned_k) fitq_mma_k<Code, 32, true><<<grid, 128, 0, s>>>(m, act, tokens, accum);
-            else fitq_mma_k<Code, 32, false><<<grid, 128, 0, s>>>(m, act, tokens, accum);
-        }
+    if (tile == 8) {
+        const dim3 grid((m.rows + 31) / 32, (tokens + 7) / 8, splits);
+        if (aligned_k) fitq_mma8_k<Code, true><<<grid, 256, 0, s>>>(m, act, tokens, accum);
+        else fitq_mma8_k<Code, false><<<grid, 256, 0, s>>>(m, act, tokens, accum);
     } else {
-        const dim3 grid((m.rows + 63) / 64, (tokens + tile - 1) / tile, splits);
-        if (tile == 8) {
-            if (aligned_k) fitq_mma_k<7, 8, true><<<grid, 128, 0, s>>>(m, act, tokens, accum);
-            else fitq_mma_k<7, 8, false><<<grid, 128, 0, s>>>(m, act, tokens, accum);
-        } else {
-            if (aligned_k) fitq_mma_k<7, 32, true><<<grid, 128, 0, s>>>(m, act, tokens, accum);
-            else fitq_mma_k<7, 32, false><<<grid, 128, 0, s>>>(m, act, tokens, accum);
-        }
+        const dim3 grid((m.rows + 63) / 64, (tokens + 31) / 32, splits);
+        if (aligned_k) fitq_mma_k<Code, 32, true><<<grid, 128, 0, s>>>(m, act, tokens, accum);
+        else fitq_mma_k<Code, 32, false><<<grid, 128, 0, s>>>(m, act, tokens, accum);
     }
     check_cuda(cudaGetLastError());
 }

@@ -9,11 +9,13 @@ namespace tqllm::fitq {
 struct DeviceCode { int state, coarse, fine, mul_coarse, mul_fine; };
 
 __host__ __device__ constexpr DeviceCode device_code(int code) {
-    const auto & s = kFitqCodes[code];
-    return {s.state_bits, s.step_bits - 4 * s.fine_bits, s.fine_bits, s.coarse_scale, s.fine_scale};
+    const auto p = fitq_code_params(code);
+    return {p.state_bits, p.step_bits - 4 * p.fine_bits, p.fine_bits, p.coarse_scale, p.fine_scale};
 }
 
-template<int Code> inline constexpr int tile_words = 2 * (device_code(Code).coarse + 4 * device_code(Code).fine);
+__host__ __device__ constexpr int fitq_tile_words(int code) {
+    return 2 * (device_code(code).coarse + 4 * device_code(code).fine);
+}
 
 template<int State, int Ring = 0>
 __device__ __forceinline__ uint32_t window(const uint32_t * words, int bits, int end) {
@@ -64,19 +66,23 @@ __device__ __forceinline__ uint32_t fine_lanes(const uint32_t * words, int step)
 // Four decoded weights in byte lanes, as specified by FORMAT.md 6.2/6.3.
 template<int Code, int Ring = 0>
 __device__ __forceinline__ uint32_t decode4(const uint32_t * words, int step, int count = Ring) {
-    constexpr auto c = device_code(Code);
-    const int bits = count / 4 * c.coarse;
-    const uint32_t state = window<c.state, Ring>(words, bits, (step + 1) * c.coarse);
+    constexpr int state_bits = device_code(Code).state;
+    constexpr int coarse_bits = device_code(Code).coarse;
+    constexpr int fine_bits = device_code(Code).fine;
+    constexpr int mul_coarse = device_code(Code).mul_coarse;
+    constexpr int mul_fine = device_code(Code).mul_fine;
+    const int bits = count / 4 * coarse_bits;
+    const uint32_t state = window<state_bits, Ring>(words, bits, (step + 1) * coarse_bits);
     const uint32_t phase = uint32_t(step) & 3u;
-    if constexpr (!c.fine) {
+    if constexpr (!fine_bits) {
         const uint32_t x = state * fitq_mix(phase);
         return x + (x & 0x87878787u) * 17u;
     } else {
         constexpr uint32_t mask = 0x0f0f0f0fu;
         const uint32_t x = state * fitq_split_lo(phase);
         uint32_t coarse = (x & mask) + ((x >> 4) & mask);
-        if constexpr (c.state == 32) coarse += (state * fitq_split_hi(phase)) & mask;
-        return uint32_t(c.mul_coarse) * coarse + uint32_t(c.mul_fine) * fine_lanes<c.fine>(words + (bits + 31) / 32, step);
+        if constexpr (state_bits == 32) coarse += (state * fitq_split_hi(phase)) & mask;
+        return uint32_t(mul_coarse) * coarse + uint32_t(mul_fine) * fine_lanes<fine_bits>(words + (bits + 31) / 32, step);
     }
 }
 
@@ -86,11 +92,15 @@ __device__ __forceinline__ uint32_t decode4(const uint32_t * words, int step, in
 // All window indices, shifts, phase multipliers and fine offsets are loop-invariant per lane.
 template<int Code>
 struct WarpTileDecoder {
-    static constexpr DeviceCode c = device_code(Code);
-    static constexpr uint32_t bits = 64u * uint32_t(c.coarse);
+    static constexpr int state = device_code(Code).state;
+    static constexpr int coarse = device_code(Code).coarse;
+    static constexpr int fine = device_code(Code).fine;
+    static constexpr int mul_coarse = device_code(Code).mul_coarse;
+    static constexpr int mul_fine = device_code(Code).mul_fine;
+    static constexpr uint32_t bits = 64u * uint32_t(coarse);
     static constexpr uint32_t wc = bits / 32u;
-    static constexpr uint32_t wf = uint32_t(tile_words<Code>) - wc;
-    static constexpr bool single_load = (c.fine == 0) || (wc + wf <= 32u);
+    static constexpr uint32_t wf = uint32_t(fitq_tile_words(Code)) - wc;
+    static constexpr bool single_load = (fine == 0) || (wc + wf <= 32u);
 
     uint32_t w0_lo, w1_lo, sh_lo;
     uint32_t w0_hi, w1_hi, sh_hi;
@@ -98,35 +108,36 @@ struct WarpTileDecoder {
     uint32_t f_idx0_a, f_idx0_b, f_idx1_a, f_idx1_b;
     uint32_t f_sh_a, f_sh_b, f_msk_a, f_msk_b;
 
+    static __device__ __forceinline__ void init_win(uint32_t step, uint32_t & w0, uint32_t & w1, uint32_t & sh) {
+        uint32_t first = (step + 1u) * uint32_t(coarse) + (bits - uint32_t(state));
+        if (first >= bits) first -= bits;
+        w0 = first >> 5;
+        w1 = w0 + 1u;
+        if (w1 == wc) w1 = 0u;
+        sh = first & 31u;
+    }
+
     __device__ __forceinline__ explicit WarpTileDecoder(uint32_t lane) {
-        auto init_win = [](uint32_t step, uint32_t & w0, uint32_t & w1, uint32_t & sh) {
-            uint32_t first = (step + 1u) * uint32_t(c.coarse) + (bits - uint32_t(c.state));
-            if (first >= bits) first -= bits;
-            w0 = first >> 5;
-            w1 = w0 + 1u;
-            if (w1 == wc) w1 = 0u;
-            sh = first & 31u;
-        };
         init_win(lane, w0_lo, w1_lo, sh_lo);
         init_win(lane + 32u, w0_hi, w1_hi, sh_hi);
 
         const uint32_t phase = lane & 3u;
-        if constexpr (!c.fine) {
+        if constexpr (!fine) {
             k0 = fitq_mix(phase);
             k1 = 0u;
         } else {
             k0 = fitq_split_lo(phase);
             k1 = fitq_split_hi(phase);
-            if constexpr (c.fine == 2) {
+            if constexpr (fine == 2) {
                 constexpr uint32_t fbase = single_load ? wc : 0u;
                 f_idx0_a = fbase + (lane >> 2);
                 f_idx1_a = fbase + ((lane + 32u) >> 2);
                 f_sh_a = 2u * phase;
-            } else if constexpr (c.fine == 4) {
+            } else if constexpr (fine == 4) {
                 f_idx0_a = lane >> 1;
                 f_idx1_a = (lane >> 1) + 16u;
                 f_sh_a = 4u * (lane & 1u);
-            } else if constexpr (c.fine == 3) {
+            } else if constexpr (fine == 3) {
                 const uint32_t g0 = 3u * (lane >> 3);
                 const uint32_t g1 = g0 + 12u;
                 const uint32_t i = lane & 7u;
@@ -148,7 +159,7 @@ struct WarpTileDecoder {
     __device__ __forceinline__ void decode_tile(const uint32_t * __restrict__ tile, uint32_t lane,
                                                 uint32_t & q_lo, uint32_t & q_hi) const {
         uint32_t cw, fw;
-        if constexpr (c.fine == 0) {
+        if constexpr (fine == 0) {
             cw = lane < wc ? __ldg(tile + lane) : 0u;
             fw = 0u;
         } else if constexpr (single_load) {
@@ -162,11 +173,11 @@ struct WarpTileDecoder {
         }
 
         const uint32_t s_lo = __funnelshift_l(__shfl_sync(0xffffffffu, cw, w1_lo),
-                                              __shfl_sync(0xffffffffu, cw, w0_lo), sh_lo) >> (32 - c.state);
+                                              __shfl_sync(0xffffffffu, cw, w0_lo), sh_lo) >> (32 - state);
         const uint32_t s_hi = __funnelshift_l(__shfl_sync(0xffffffffu, cw, w1_hi),
-                                              __shfl_sync(0xffffffffu, cw, w0_hi), sh_hi) >> (32 - c.state);
+                                              __shfl_sync(0xffffffffu, cw, w0_hi), sh_hi) >> (32 - state);
 
-        if constexpr (!c.fine) {
+        if constexpr (!fine) {
             const uint32_t x0 = s_lo * k0, x1 = s_hi * k0;
             q_lo = x0 + (x0 & 0x87878787u) * 17u;
             q_hi = x1 + (x1 & 0x87878787u) * 17u;
@@ -175,15 +186,15 @@ struct WarpTileDecoder {
             const uint32_t x0 = s_lo * k0, x1 = s_hi * k0;
             uint32_t c0 = (x0 & mask) + ((x0 >> 4) & mask);
             uint32_t c1 = (x1 & mask) + ((x1 >> 4) & mask);
-            if constexpr (c.state == 32) {
+            if constexpr (state == 32) {
                 c0 += (s_lo * k1) & mask;
                 c1 += (s_hi * k1) & mask;
             }
             uint32_t fl0, fl1;
-            if constexpr (c.fine == 2) {
+            if constexpr (fine == 2) {
                 fl0 = (__shfl_sync(0xffffffffu, fw, f_idx0_a) >> f_sh_a) & 0x03030303u;
                 fl1 = (__shfl_sync(0xffffffffu, fw, f_idx1_a) >> f_sh_a) & 0x03030303u;
-            } else if constexpr (c.fine == 4) {
+            } else if constexpr (fine == 4) {
                 fl0 = (__shfl_sync(0xffffffffu, fw, f_idx0_a) >> f_sh_a) & 0x0f0f0f0fu;
                 fl1 = (__shfl_sync(0xffffffffu, fw, f_idx1_a) >> f_sh_a) & 0x0f0f0f0fu;
             } else {
@@ -192,8 +203,8 @@ struct WarpTileDecoder {
                 fl1 = ((__shfl_sync(0xffffffffu, fw, f_idx1_a) >> f_sh_a) & f_msk_a) |
                       ((__shfl_sync(0xffffffffu, fw, f_idx1_b) >> f_sh_b) & f_msk_b);
             }
-            q_lo = uint32_t(c.mul_coarse) * c0 + uint32_t(c.mul_fine) * fl0;
-            q_hi = uint32_t(c.mul_coarse) * c1 + uint32_t(c.mul_fine) * fl1;
+            q_lo = uint32_t(mul_coarse) * c0 + uint32_t(mul_fine) * fl0;
+            q_hi = uint32_t(mul_coarse) * c1 + uint32_t(mul_fine) * fl1;
         }
         if constexpr (XorSign) {
             q_lo ^= 0x80808080u;

@@ -2,7 +2,6 @@
 #include "gguf.hpp"
 
 #include <algorithm>
-#include <memory>
 
 namespace tqllm::fitq {
 namespace {

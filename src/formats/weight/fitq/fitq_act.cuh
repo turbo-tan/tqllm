@@ -85,21 +85,13 @@ __device__ void activate_row(const T * in, int cols, const uint8_t * signs, int 
         }
     } else if (smem_vec) {
         const int ng = cols >> 7;
-        const int full_g = ng >> 3;
         const int reg_block = block < 128 ? block : 128;
         const bool in_vec = (reinterpret_cast<uintptr_t>(in) & (sizeof(T) == 4 ? 15u : 7u)) == 0;
-        auto do_group = [&](int g, bool ok) {
-            const int c0 = ((ok ? g : 0) << 7) + (lane << 2);
+        for (int g = warp; g < ng; g += 8) {
+            const int c0 = (g << 7) + (lane << 2);
             const float4 v = load_prep_fwht4(in, c0, in_vec, signs, block, gain, lane, reg_block);
-            if (ok) {
-                *reinterpret_cast<float4 *>(x + c0) = v;
-                if (block <= 128) peak = fmaxf(peak, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
-            }
-        };
-        for (int it = 0; it < full_g; ++it) do_group((it << 3) + warp, true);
-        if (ng & 7) {
-            const int g = (full_g << 3) + warp;
-            do_group(g, g < ng);
+            *reinterpret_cast<float4 *>(x + c0) = v;
+            if (block <= 128) peak = fmaxf(peak, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
         }
         if (block > 128) {
             __syncthreads();
@@ -141,16 +133,10 @@ __device__ void activate_row(const T * in, int cols, const uint8_t * signs, int 
         }
     } else if (smem_vec) {
         const int ng = cols >> 7;
-        const int full_g = ng >> 3;
         auto * q32 = reinterpret_cast<uint32_t *>(q);
-        auto quant_group = [&](int group, bool ok) {
-            const int c0 = ((ok ? group : 0) << 7) + (lane << 2);
-            quant_store_sum4(*reinterpret_cast<const float4 *>(x + c0), inv, q32, c0, sums, group, ok, lane);
-        };
-        for (int it = 0; it < full_g; ++it) quant_group((it << 3) + warp, true);
-        if (ng & 7) {
-            const int group = (full_g << 3) + warp;
-            quant_group(group, group < ng);
+        for (int group = warp; group < ng; group += 8) {
+            const int c0 = (group << 7) + (lane << 2);
+            quant_store_sum4(*reinterpret_cast<const float4 *>(x + c0), inv, q32, c0, sums, group, true, lane);
         }
     } else {
         for (int group = warp; group < sum_stride(cols); group += 8) {

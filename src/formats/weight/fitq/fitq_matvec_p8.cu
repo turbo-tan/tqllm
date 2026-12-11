@@ -91,7 +91,17 @@ void p8_gemv(const Mat & m, A8Act act, int tokens, int * accum, void * out, A8Ou
 }
 
 void mma_p8(const Mat & m, A8Act a, int n, int tile, int splits, int * out, cudaStream_t s) {
-    launch_mma<7>(m, a, n, tile, splits, out, s);
+    tqllm::require_mma("FITQ mma");
+    const bool aligned_k = (m.cols & 31) == 0;
+    const dim3 grid((m.rows + 63) / 64, (n + tile - 1) / tile, splits);
+    if (tile == 8) {
+        if (aligned_k) fitq_mma_k<7, 8, true><<<grid, 128, 0, s>>>(m, a, n, out);
+        else fitq_mma_k<7, 8, false><<<grid, 128, 0, s>>>(m, a, n, out);
+    } else {
+        if (aligned_k) fitq_mma_k<7, 32, true><<<grid, 128, 0, s>>>(m, a, n, out);
+        else fitq_mma_k<7, 32, false><<<grid, 128, 0, s>>>(m, a, n, out);
+    }
+    check_cuda(cudaGetLastError());
 }
 
 } // namespace tqllm::fitq

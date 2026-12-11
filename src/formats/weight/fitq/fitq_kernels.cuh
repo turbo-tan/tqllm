@@ -103,7 +103,7 @@ __device__ __forceinline__ uint32_t weight4(const Mat & m, int row, int col) {
         return w[(size_t(row) * m.cols + col) / 4];
     } else {
         const auto tile = size_t(col / 16) * (m.rows / 16) + row / 16;
-        return decode4<Code, 256>(w + tile * tile_words<Code>, 4 * (row % 16) + (col % 16) / 4);
+        return decode4<Code, 256>(w + tile * fitq_tile_words(Code), 4 * (row % 16) + (col % 16) / 4);
     }
 }
 

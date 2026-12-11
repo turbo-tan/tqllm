@@ -77,8 +77,8 @@ __global__ void fitq_epilogue_reg_k(Mat m, A8Act act, const int * __restrict__ s
             __bfloat162float(__float2bfloat16_rn(v[0])), __bfloat162float(__float2bfloat16_rn(v[1])),
             __bfloat162float(__float2bfloat16_rn(v[2])), __bfloat162float(__float2bfloat16_rn(v[3])));
     } else if (vec_out && mode == A8OutMode::BF16) {
-        __nv_bfloat162 b0(__float2bfloat16_rn(v[0]), __float2bfloat16_rn(v[1]));
-        __nv_bfloat162 b1(__float2bfloat16_rn(v[2]), __float2bfloat16_rn(v[3]));
+        const __nv_bfloat162 b0 = __halves2bfloat162(__float2bfloat16_rn(v[0]), __float2bfloat16_rn(v[1]));
+        const __nv_bfloat162 b1 = __halves2bfloat162(__float2bfloat16_rn(v[2]), __float2bfloat16_rn(v[3]));
         uint2 u;
         u.x = *reinterpret_cast<const uint32_t *>(&b0);
         u.y = *reinterpret_cast<const uint32_t *>(&b1);
