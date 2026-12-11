@@ -585,6 +585,12 @@ if(TQLLM_CUDA)
   target_link_libraries(test-nanbeige-gpu PRIVATE tqllm CUDA::cudart)
   add_test(NAME nanbeige-gpu COMMAND test-nanbeige-gpu ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/nanbeige_ref_golden.txt)
   set_tests_properties(nanbeige-gpu PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(test-muse-gpu tests/muse_gpu.cu src/models/muse/glimmer/muse_cpu.cpp)  # Muse Glimmer GPU engine vs CPU reference
+  target_include_directories(test-muse-gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
+  target_link_libraries(test-muse-gpu PRIVATE tqllm CUDA::cudart)
+  add_test(NAME muse-gpu COMMAND test-muse-gpu)
+  set_tests_properties(muse-gpu PROPERTIES SKIP_RETURN_CODE 77)
+  list(APPEND tqllm_gpu_tests muse-gpu)
   add_executable(test-attn-volta tests/attn_volta.cu)  # Volta (WMMA) attention vs the CPU and the sm_80 kernels
   target_include_directories(test-attn-volta PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2)
   target_link_libraries(test-attn-volta PRIVATE tqllm CUDA::cudart)
