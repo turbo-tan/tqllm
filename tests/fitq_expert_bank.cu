@@ -5,8 +5,8 @@
 #include "fitq_mat.hpp"
 #include "fitq_reference.hpp"
 #include "gguf.hpp"
-#include "moe_kernels.cuh"
 #include "packed_experts.hpp"
+#include "qwen4exp_kernels.cuh"
 #include "weight_format.hpp"
 
 #include <algorithm>
@@ -34,15 +34,8 @@ void check_cuda(cudaError_t err) {
     if (err != cudaSuccess) throw std::runtime_error(std::string("FITQ test CUDA error: ") + cudaGetErrorString(err));
 }
 
-__global__ void test_swiglu_bf16_h_k(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * o, size_t n) {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float a = __bfloat162float(g[i]);
-    o[i] = __float2half_rn(__fmul_rn(__fdiv_rn(a, __fadd_rn(1.f, expf(-a))), __bfloat162float(u[i])));
-}
-
 void run_swiglu_bf16_h(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * o, size_t n) {
-    test_swiglu_bf16_h_k<<<unsigned((n + 255) / 256), 256>>>(g, u, o, n);
+    tqllm_cuda::fn_swiglu_bf16_h(g, u, o, int64_t(n), nullptr);
     check_cuda(cudaGetLastError());
 }
 
@@ -348,7 +341,7 @@ void check_bank() {
                     token[t * cols + c] = p == 2 ? __half2float(half[a * cols + c]) : x[t * cols + c];
             }
             in.put(token);
-            dense->matvec_a8_f32(m, in.p, out.p, n, nullptr);
+            dense->project_a8(m, in.p, out.p, tqllm::A8OutMode::F32, n, nullptr);
             const auto result = out.get(n * rows);
             for (int a : matching)
                 check(same(std::span(expected[p]).subspan(a * rows, rows),

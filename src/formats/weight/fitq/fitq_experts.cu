@@ -1,15 +1,16 @@
 #include "common.cuh"
 #include "device_caps.hpp"
 #include "fitq_act.cuh"
+#include "quant_kernels.cuh"
 
-#include <optional>
 #include <stdexcept>
 
 namespace tqllm::fitq {
 namespace {
 
 constexpr int expert_tile = 64, ep_chunk = 32, row_tile = 128;
-constexpr int kDedupCols = 8, kDedupStride = 2 + 2 * kDedupCols;
+using tqllm_cuda::kDedupCols;
+using tqllm_cuda::kDedupStride;
 
 void require_fitq_mma() {
     if (!has_mma_m16n8())
@@ -104,115 +105,94 @@ __global__ void fitq_build_tiles_k(A8ExpertRoutes routes, int4 * tiles, int * ti
 }
 
 template<class T>
-__global__ void fitq_expert_act_flat_k(Mat gate, Mat up, int rows, const T * input, A8ExpertRoutes routes, bool per_assignment,
-                                       A8Act gate_act, A8Act up_act) {
+__global__ void fitq_expert_act_k(Mat gate, Mat up, int rows, const T * input, A8ExpertRoutes routes,
+                                  const int2 * active_assigns, const int * active_count, bool per_assignment,
+                                  A8Act gate_act, A8Act up_act) {
     extern __shared__ __align__(16) float x[];
     __shared__ float maxima[8];
-    const int assignment = int(blockIdx.x);
-    const int slot = routes.slots[assignment];
-    if (slot < 0) return;
+    const int idx = int(blockIdx.x);
+    int assignment = idx, slot = -1;
+    if (active_assigns) {
+        if (idx >= *active_count) return;
+        const int2 pair = active_assigns[idx];
+        assignment = pair.x;
+        slot = pair.y;
+    } else {
+        slot = routes.slots[idx];
+        if (slot < 0) return;
+    }
     const Mat & bank = blockIdx.z ? up : gate;
     const auto & h = slot_header(bank, slot);
     check_slot(h, rows, bank.cols, bank.layout);
     const int row = per_assignment ? assignment : assignment / routes.topk;
     activate_row(input + size_t(row) * gate.cols, gate.cols, in_signs(h), 1 << h.rot_in_log2,
-                 rotation_gain(h.rot_in_log2), blockIdx.z ? up_act : gate_act, assignment, x, maxima);
-}
-
-template<class T>
-__global__ void fitq_expert_act_compact_k(Mat gate, Mat up, int rows, const T * input, const int2 * active_assigns,
-                                          const int * active_count, int topk, bool per_assignment,
-                                          A8Act gate_act, A8Act up_act) {
-    extern __shared__ __align__(16) float x[];
-    __shared__ float maxima[8];
-    const int idx = int(blockIdx.x);
-    if (idx >= *active_count) return;
-    const int2 pair = active_assigns[idx];
-    const int assignment = pair.x, slot = pair.y;
-    const Mat & bank = blockIdx.z ? up : gate;
-    const auto & h = slot_header(bank, slot);
-    check_slot(h, rows, bank.cols, bank.layout);
-    const int row = per_assignment ? assignment : assignment / topk;
-    activate_row(input + size_t(row) * gate.cols, gate.cols, in_signs(h), 1 << h.rot_in_log2,
                  rotation_gain(h.rot_in_log2), blockIdx.z ? up_act : gate_act, idx, x, maxima);
 }
 
+// Unified 16x32 K-tile weight loader for all 8 FITQ codes (plain8 + trellis t2..t6).
+template<int Code>
+struct KTileLoader {
+    const uint32_t * w_base;
+    int cols;
+    size_t w_stride;
+    int r0, r1;
+    uint32_t nt, kt_total, row_tile_idx;
+    size_t k_tile_stride;
+    bool aligned_k;
+    WarpTileDecoder<Code < 7 ? Code : 0> dec;
+
+    __device__ __forceinline__ KTileLoader(const Mat & m, int row0, uint32_t lane)
+        : w_base(static_cast<const uint32_t *>(m.p)),
+          cols(m.cols),
+          w_stride(size_t(m.cols) >> 2),
+          r0(row0 + int(lane >> 2)),
+          r1(r0 + 8),
+          nt(uint32_t(m.rows) >> 4),
+          kt_total(uint32_t(m.cols) >> 4),
+          row_tile_idx(uint32_t(row0) >> 4),
+          k_tile_stride(size_t(nt) * uint32_t(tile_words<Code < 7 ? Code : 0>)),
+          aligned_k((m.cols & 31) == 0),
+          dec(lane) {}
+
+    __device__ __forceinline__ void load(int k, uint32_t lane, uint32_t & a0, uint32_t & a1, uint32_t & a2, uint32_t & a3) const {
+        if constexpr (Code == 7) {
+            const int col = (k << 5) + int(4u * (lane & 3u));
+            const size_t c4 = size_t(col) >> 2;
+            const bool lo = col < cols, hi = col + 16 < cols;
+            a0 = lo ? (__ldg(w_base + size_t(r0) * w_stride + c4) ^ 0x80808080u) : 0u;
+            a1 = lo ? (__ldg(w_base + size_t(r1) * w_stride + c4) ^ 0x80808080u) : 0u;
+            a2 = hi ? (__ldg(w_base + size_t(r0) * w_stride + c4 + 4) ^ 0x80808080u) : 0u;
+            a3 = hi ? (__ldg(w_base + size_t(r1) * w_stride + c4 + 4) ^ 0x80808080u) : 0u;
+        } else {
+            constexpr uint32_t tw = uint32_t(tile_words<Code>);
+            const uint32_t kt0 = uint32_t(k) << 1;
+            const uint32_t * tile0 = w_base + (size_t(kt0) * nt + row_tile_idx) * tw;
+            dec.decode_tile(tile0, lane, a0, a1);
+            if (aligned_k || (kt0 + 1u < kt_total)) dec.decode_tile(tile0 + k_tile_stride, lane, a2, a3);
+            else { a2 = 0u; a3 = 0u; }
+        }
+    }
+};
+
 // ---- Flat decode path (routes.counts == nullptr, 1 assignment per x-block) ----
 // 256 threads = 2 row-tiles (32 rows) x 4 K-warps; grid splits K when SM occupancy needs it.
-// Uses WarpTileDecoder<Code> + __dp4a (2 int accumulators per lane, 0 spills, 100% coalesced).
+// Uses KTileLoader<Code> + __dp4a (2 int accumulators per lane, 0 spills, 100% coalesced).
 template<int Code>
 __device__ __forceinline__ void decode_dot_warp(const Mat & m, const uint32_t * __restrict__ x_row,
                                                 int row0, int k0, int k1, uint32_t kp, uint32_t lane,
                                                 int & acc_lo, int & acc_hi) {
-    const uint32_t g = lane >> 2, t = lane & 3u;
-    if constexpr (Code == 7) {
-        const auto * w = static_cast<const uint32_t *>(m.p);
-        const size_t w_stride = size_t(m.cols) >> 2;
-        const int r0 = row0 + int(g), r1 = r0 + 8;
-        for (int k = k0 + int(kp); k < k1; k += 4) {
-            const int col = (k << 5) + int(4u * t);
-            const size_t c4 = size_t(col) >> 2;
-            const uint32_t x0 = __ldg(x_row + c4);
-            const uint32_t x1 = __ldg(x_row + c4 + 4);
-            if (col < m.cols) {
-                acc_lo = __dp4a(int(__ldg(w + size_t(r0) * w_stride + c4) ^ 0x80808080u), int(x0), acc_lo);
-                acc_hi = __dp4a(int(__ldg(w + size_t(r1) * w_stride + c4) ^ 0x80808080u), int(x0), acc_hi);
-            }
-            if (col + 16 < m.cols) {
-                acc_lo = __dp4a(int(__ldg(w + size_t(r0) * w_stride + c4 + 4) ^ 0x80808080u), int(x1), acc_lo);
-                acc_hi = __dp4a(int(__ldg(w + size_t(r1) * w_stride + c4 + 4) ^ 0x80808080u), int(x1), acc_hi);
-            }
-        }
-    } else {
-        const WarpTileDecoder<Code> dec(lane);
-        const uint32_t nt = uint32_t(m.rows) >> 4;
-        const uint32_t kt_total = uint32_t(m.cols) >> 4;
-        constexpr uint32_t tw = uint32_t(tile_words<Code>);
-        const uint32_t * w_base = static_cast<const uint32_t *>(m.p);
-        const size_t k_tile_stride = size_t(nt) * tw;
-        const uint32_t row_tile = uint32_t(row0) >> 4;
-        const bool aligned_k = (m.cols & 31) == 0;
-
-        const int total_k = k1 - k0;
-        const int full_k = total_k >> 2;
-        for (int it = 0; it < full_k; ++it) {
-            const int k = k0 + (it << 2) + int(kp);
-            const uint32_t kt0 = uint32_t(k) << 1;
-            const uint32_t * tile0 = w_base + (size_t(kt0) * nt + row_tile) * tw;
-            uint32_t a0, a1, a2, a3;
-            dec.decode_tile(tile0, lane, a0, a1);
-            const bool has_hi = aligned_k || (kt0 + 1u < kt_total);
-            dec.decode_tile(has_hi ? (tile0 + k_tile_stride) : tile0, lane, a2, a3);
-            if (!has_hi) { a2 = 0u; a3 = 0u; }
-            const size_t c4 = size_t(k << 3) + t;
-            const uint32_t x0 = __ldg(x_row + c4);
-            const uint32_t x1 = __ldg(x_row + c4 + 4);
-            acc_lo = __dp4a(int(a0), int(x0), acc_lo);
-            acc_lo = __dp4a(int(a2), int(x1), acc_lo);
-            acc_hi = __dp4a(int(a1), int(x0), acc_hi);
-            acc_hi = __dp4a(int(a3), int(x1), acc_hi);
-        }
-        if (total_k & 3) {
-            const int k = k0 + (full_k << 2) + int(kp);
-            const bool ok = k < k1;
-            const int sk = ok ? k : k0;
-            const uint32_t kt0 = uint32_t(sk) << 1;
-            const uint32_t * tile0 = w_base + (size_t(kt0) * nt + row_tile) * tw;
-            uint32_t a0, a1, a2, a3;
-            dec.decode_tile(tile0, lane, a0, a1);
-            const bool has_hi = aligned_k || (kt0 + 1u < kt_total);
-            dec.decode_tile(has_hi ? (tile0 + k_tile_stride) : tile0, lane, a2, a3);
-            if (!has_hi) { a2 = 0u; a3 = 0u; }
-            if (ok) {
-                const size_t c4 = size_t(sk << 3) + t;
-                const uint32_t x0 = __ldg(x_row + c4);
-                const uint32_t x1 = __ldg(x_row + c4 + 4);
-                acc_lo = __dp4a(int(a0), int(x0), acc_lo);
-                acc_lo = __dp4a(int(a2), int(x1), acc_lo);
-                acc_hi = __dp4a(int(a1), int(x0), acc_hi);
-                acc_hi = __dp4a(int(a3), int(x1), acc_hi);
-            }
-        }
+    const uint32_t t = lane & 3u;
+    const KTileLoader<Code> loader(m, row0, lane);
+    for (int k = k0 + int(kp); k < k1; k += 4) {
+        uint32_t a0, a1, a2, a3;
+        loader.load(k, lane, a0, a1, a2, a3);
+        const size_t c4 = size_t(k << 3) + t;
+        const uint32_t x0 = __ldg(x_row + c4);
+        const uint32_t x1 = __ldg(x_row + c4 + 4);
+        acc_lo = __dp4a(int(a0), int(x0), acc_lo);
+        acc_lo = __dp4a(int(a2), int(x1), acc_lo);
+        acc_hi = __dp4a(int(a1), int(x0), acc_hi);
+        acc_hi = __dp4a(int(a3), int(x1), acc_hi);
     }
 }
 
@@ -293,61 +273,13 @@ __device__ __forceinline__ void dedup_mma_warp(
     const bool col_ok = int(g) < cols;
     const int in_row = col_ok ? e[(shared ? 2 : 2 + kDedupCols) + int(g)] : 0;
     const uint32_t * x_row = col_ok ? (x_base + size_t(in_row) * words + t) : nullptr;
-    if constexpr (Code == 7) {
-        const auto * w = static_cast<const uint32_t *>(m.p);
-        const size_t w_stride = size_t(m.cols) >> 2;
-        const int r0 = row0 + int(g), r1 = r0 + 8;
-        for (int k = k0 + int(kp); k < k1; k += 4) {
-            const int col = (k << 5) + int(4u * t);
-            const size_t c4 = size_t(col) >> 2;
-            const uint32_t a0 = col < m.cols ? (__ldg(w + size_t(r0) * w_stride + c4) ^ 0x80808080u) : 0u;
-            const uint32_t a1 = col < m.cols ? (__ldg(w + size_t(r1) * w_stride + c4) ^ 0x80808080u) : 0u;
-            const uint32_t a2 = col + 16 < m.cols ? (__ldg(w + size_t(r0) * w_stride + c4 + 4) ^ 0x80808080u) : 0u;
-            const uint32_t a3 = col + 16 < m.cols ? (__ldg(w + size_t(r1) * w_stride + c4 + 4) ^ 0x80808080u) : 0u;
-            const uint32_t b0 = col_ok ? __ldg(x_row + (k << 3)) : 0u;
-            const uint32_t b1 = col_ok ? __ldg(x_row + (k << 3) + 4) : 0u;
-            tqllm_dev::mma_s8(sums, a0, a1, a2, a3, b0, b1);
-        }
-    } else {
-        const WarpTileDecoder<Code> dec(lane);
-        const uint32_t nt = uint32_t(m.rows) >> 4;
-        const uint32_t kt_total = uint32_t(m.cols) >> 4;
-        constexpr uint32_t tw = uint32_t(tile_words<Code>);
-        const uint32_t * w_base = static_cast<const uint32_t *>(m.p);
-        const size_t k_tile_stride = size_t(nt) * tw;
-        const uint32_t row_tile = uint32_t(row0) >> 4;
-        const bool aligned_k = (m.cols & 31) == 0;
-
-        const int total_k = k1 - k0;
-        const int full_k = total_k >> 2;
-        for (int it = 0; it < full_k; ++it) {
-            const int k = k0 + (it << 2) + int(kp);
-            const uint32_t kt0 = uint32_t(k) << 1;
-            const uint32_t * tile0 = w_base + (size_t(kt0) * nt + row_tile) * tw;
-            uint32_t a0, a1, a2, a3;
-            dec.decode_tile(tile0, lane, a0, a1);
-            const bool has_hi = aligned_k || (kt0 + 1u < kt_total);
-            dec.decode_tile(has_hi ? (tile0 + k_tile_stride) : tile0, lane, a2, a3);
-            if (!has_hi) { a2 = 0u; a3 = 0u; }
-            const uint32_t b0 = col_ok ? __ldg(x_row + (k << 3)) : 0u;
-            const uint32_t b1 = col_ok ? __ldg(x_row + (k << 3) + 4) : 0u;
-            tqllm_dev::mma_s8(sums, a0, a1, a2, a3, b0, b1);
-        }
-        if (total_k & 3) {
-            const int k = k0 + (full_k << 2) + int(kp);
-            const bool ok = k < k1;
-            const int sk = ok ? k : k0;
-            const uint32_t kt0 = uint32_t(sk) << 1;
-            const uint32_t * tile0 = w_base + (size_t(kt0) * nt + row_tile) * tw;
-            uint32_t a0, a1, a2, a3;
-            dec.decode_tile(tile0, lane, a0, a1);
-            const bool has_hi = aligned_k || (kt0 + 1u < kt_total);
-            dec.decode_tile(has_hi ? (tile0 + k_tile_stride) : tile0, lane, a2, a3);
-            if (!has_hi) { a2 = 0u; a3 = 0u; }
-            const uint32_t b0 = (ok && col_ok) ? __ldg(x_row + (sk << 3)) : 0u;
-            const uint32_t b1 = (ok && col_ok) ? __ldg(x_row + (sk << 3) + 4) : 0u;
-            tqllm_dev::mma_s8(sums, a0, a1, a2, a3, b0, b1);
-        }
+    const KTileLoader<Code> loader(m, row0, lane);
+    for (int k = k0 + int(kp); k < k1; k += 4) {
+        uint32_t a0, a1, a2, a3;
+        loader.load(k, lane, a0, a1, a2, a3);
+        const uint32_t b0 = col_ok ? __ldg(x_row + (k << 3)) : 0u;
+        const uint32_t b1 = col_ok ? __ldg(x_row + (k << 3) + 4) : 0u;
+        tqllm_dev::mma_s8(sums, a0, a1, a2, a3, b0, b1);
     }
 }
 
@@ -658,48 +590,15 @@ __device__ __forceinline__ void grouped_mma_warp(const Mat & m, A8Act act, const
         x_col[j] = c < count ? (x + size_t(inputs[c]) * words + t) : nullptr;
     }
 
-    if constexpr (Code == 7) {
-        const auto * w = static_cast<const uint32_t *>(m.p);
-        const size_t w_stride = size_t(m.cols) >> 2;
-        const int row = rb + int(g);
-        for (int k = 0; k < steps; ++k) {
-            const int col = (k << 5) + int(4u * t);
-            const size_t c4 = size_t(col) >> 2;
-            const uint32_t a0 = col < m.cols ? (__ldg(w + size_t(row) * w_stride + c4) ^ 0x80808080u) : 0u;
-            const uint32_t a1 = col < m.cols ? (__ldg(w + size_t(row + 8) * w_stride + c4) ^ 0x80808080u) : 0u;
-            const uint32_t a2 = col + 16 < m.cols ? (__ldg(w + size_t(row) * w_stride + c4 + 4) ^ 0x80808080u) : 0u;
-            const uint32_t a3 = col + 16 < m.cols ? (__ldg(w + size_t(row + 8) * w_stride + c4 + 4) ^ 0x80808080u) : 0u;
-            #pragma unroll
-            for (int j = 0; j < expert_tile / 8; ++j) {
-                const uint32_t b0 = x_col[j] ? __ldg(x_col[j] + (k << 3)) : 0u;
-                const uint32_t b1 = x_col[j] ? __ldg(x_col[j] + (k << 3) + 4) : 0u;
-                tqllm_dev::mma_s8(sums[j], a0, a1, a2, a3, b0, b1);
-            }
-        }
-    } else {
-        const WarpTileDecoder<Code> dec(lane);
-        const uint32_t nt = uint32_t(m.rows) >> 4;
-        const uint32_t kt_total = uint32_t(m.cols) >> 4;
-        constexpr uint32_t tw = uint32_t(tile_words<Code>);
-        const uint32_t * w_base = static_cast<const uint32_t *>(m.p);
-        const size_t k_tile_stride = size_t(nt) * tw;
-        const uint32_t row_tile = uint32_t(rb) >> 4;
-        const bool aligned_k = (m.cols & 31) == 0;
-
-        for (int k = 0; k < steps; ++k) {
-            const uint32_t kt0 = uint32_t(k) << 1;
-            const uint32_t * tile0 = w_base + (size_t(kt0) * nt + row_tile) * tw;
-            uint32_t a0, a1, a2, a3;
-            dec.decode_tile(tile0, lane, a0, a1);
-            const bool has_hi = aligned_k || (kt0 + 1u < kt_total);
-            dec.decode_tile(has_hi ? (tile0 + k_tile_stride) : tile0, lane, a2, a3);
-            if (!has_hi) { a2 = 0u; a3 = 0u; }
-            #pragma unroll
-            for (int j = 0; j < expert_tile / 8; ++j) {
-                const uint32_t b0 = x_col[j] ? __ldg(x_col[j] + (k << 3)) : 0u;
-                const uint32_t b1 = x_col[j] ? __ldg(x_col[j] + (k << 3) + 4) : 0u;
-                tqllm_dev::mma_s8(sums[j], a0, a1, a2, a3, b0, b1);
-            }
+    const KTileLoader<Code> loader(m, rb, lane);
+    for (int k = 0; k < steps; ++k) {
+        uint32_t a0, a1, a2, a3;
+        loader.load(k, lane, a0, a1, a2, a3);
+        #pragma unroll
+        for (int j = 0; j < expert_tile / 8; ++j) {
+            const uint32_t b0 = x_col[j] ? __ldg(x_col[j] + (k << 3)) : 0u;
+            const uint32_t b1 = x_col[j] ? __ldg(x_col[j] + (k << 3) + 4) : 0u;
+            tqllm_dev::mma_s8(sums[j], a0, a1, a2, a3, b0, b1);
         }
     }
 }
@@ -842,6 +741,20 @@ void check_output_ptrs(const A8ExpertOutput & out, bool bf16) {
         throw std::invalid_argument("FITQ experts: null or misaligned output pointer");
 }
 
+constexpr size_t grouped_assign_offset(int mt) { return 16u + size_t(mt) * sizeof(int4); }
+
+void launch_decode_dots(const Mat & g, const Mat & u, int rows, const A8ExpertRoutes & routes,
+                        A8Act ga, A8Act ua, int * dots_buf, int projections, int splits, bool shared, cudaStream_t s) {
+    if (routes.dedup && routes.dedup_groups > 0) {
+        const dim3 grid(routes.dedup_groups, (rows + 31) / 32, projections * splits);
+        fitq_expert_dot_dedup_k<<<grid, 256, 0, s>>>(g, u, rows, routes, ga, ua, dots_buf, splits, shared);
+    } else {
+        const dim3 grid(routes.size(), (rows + 31) / 32, projections * splits);
+        fitq_expert_dot_decode_k<<<grid, 256, 0, s>>>(g, u, rows, routes, ga, ua, dots_buf, splits, shared);
+    }
+    check_cuda(cudaGetLastError());
+}
+
 template<class T>
 void project(const Mat & gate, const Mat & up, int rows, const T * input, const A8ExpertRoutes & routes,
              A8ExpertOutput eg, A8ExpertOutput eu, bool bf16, bool per_assignment, cudaStream_t s,
@@ -862,76 +775,63 @@ void project(const Mat & gate, const Mat & up, int rows, const T * input, const 
     require_fitq_mma();
     const int projections = up.p ? 2 : 1;
     const int a = routes.size(), cols = gate.cols;
-    std::optional<Scratch> act_storage, extra_storage;
     auto g = shared, u = shared;
 
     if (routes.counts) {
         const int max_active = max_grouped_active(routes);
         if (max_active <= 0) return;
         const size_t need_extra = expert_extra_bytes(rows, cols, routes, up.p != nullptr);
-        void * ex = extra_workspace ? extra_workspace : extra_storage.emplace(need_extra, s).as<char>();
+        Scratch extra_ws(extra_workspace, need_extra, s);
+        auto * ex = extra_ws.as<char>();
         const int mt = max_grouped_tiles(routes);
-        auto * counts_dev = static_cast<int *>(ex);
-        auto * tiles_dev = reinterpret_cast<int4 *>(static_cast<char *>(ex) + 16);
-        const size_t assign_off = (16 + size_t(mt) * sizeof(int4) + 15u) & ~size_t(15);
-        auto * active_dev = !shared.q ? reinterpret_cast<int2 *>(static_cast<char *>(ex) + assign_off) : nullptr;
+        auto * counts_dev = reinterpret_cast<int *>(ex);
+        auto * tiles_dev = reinterpret_cast<int4 *>(ex + 16);
+        auto * active_dev = !shared.q ? reinterpret_cast<int2 *>(ex + grouped_assign_offset(mt)) : nullptr;
         check_cuda(cudaMemsetAsync(counts_dev, 0, 2 * sizeof(int), s));
         fitq_build_tiles_k<<<(routes.slot_count + 255) / 256, 256, 0, s>>>(
             routes, tiles_dev, counts_dev, active_dev, counts_dev + 1);
         check_cuda(cudaGetLastError());
 
+        const size_t act_bytes = shared.q ? 0 : fitq_act_buf_bytes(cols, max_active);
+        Scratch act_ws(workspace, projections * act_bytes, s);
         if (!shared.q) {
-            const size_t act_bytes = expert_a8_bytes(cols, max_active, false);
-            if (!workspace) workspace = act_storage.emplace(projections * act_bytes, s).as<int8_t>();
-            g = expert_a8_view(workspace, cols, max_active);
-            if (up.p) u = expert_a8_view(static_cast<char *>(workspace) + act_bytes, cols, max_active);
-            fitq_expert_act_compact_k<<<dim3(max_active, 1, projections), 256, size_t(cols) * sizeof(float), s>>>(
-                gate, up, rows, input, active_dev, counts_dev + 1, routes.topk, per_assignment, g, u);
+            g = make_act_view(act_ws.as<char>(), cols, max_active);
+            if (up.p) u = make_act_view(act_ws.as<char>() + act_bytes, cols, max_active);
+            fitq_expert_act_k<<<dim3(max_active, 1, projections), 256, size_t(cols) * sizeof(float), s>>>(
+                gate, up, rows, input, routes, active_dev, counts_dev + 1, per_assignment, g, u);
             check_cuda(cudaGetLastError());
         }
         const dim3 grid(mt, (rows + row_tile - 1) / row_tile, projections);
         fitq_expert_prefill_k<<<grid, 256, 0, s>>>(
             gate, up, rows, routes, tiles_dev, counts_dev, g, u, eg, eu, bf16, shared.q != nullptr);
         check_cuda(cudaGetLastError());
+        extra_ws.release();
+        act_ws.release();
     } else {
+        const size_t act_bytes = shared.q ? 0 : fitq_act_buf_bytes(cols, a);
+        Scratch act_ws(workspace, projections * act_bytes, s);
         if (!shared.q) {
-            const size_t act_bytes = expert_a8_bytes(cols, a, false);
-            if (!workspace) workspace = act_storage.emplace(projections * act_bytes, s).as<int8_t>();
-            g = expert_a8_view(workspace, cols, a);
-            if (up.p) u = expert_a8_view(static_cast<char *>(workspace) + act_bytes, cols, a);
-            fitq_expert_act_flat_k<<<dim3(a, 1, projections), 256, size_t(cols) * sizeof(float), s>>>(
-                gate, up, rows, input, routes, per_assignment, g, u);
+            g = make_act_view(act_ws.as<char>(), cols, a);
+            if (up.p) u = make_act_view(act_ws.as<char>() + act_bytes, cols, a);
+            fitq_expert_act_k<<<dim3(a, 1, projections), 256, size_t(cols) * sizeof(float), s>>>(
+                gate, up, rows, input, routes, nullptr, nullptr, per_assignment, g, u);
             check_cuda(cudaGetLastError());
         }
         const int splits = decode_splits(rows, cols, a, projections);
         const size_t dots_bytes = size_t(projections) * splits * a * rows * sizeof(int);
-        int * dots_buf = extra_workspace ? static_cast<int *>(extra_workspace)
-                                         : extra_storage.emplace(dots_bytes, s).as<int>();
-        if (routes.dedup && routes.dedup_groups > 0) {
-            const dim3 dot_grid(routes.dedup_groups, (rows + 31) / 32, projections * splits);
-            fitq_expert_dot_dedup_k<<<dot_grid, 256, 0, s>>>(
-                gate, up, rows, routes, g, u, dots_buf, splits, shared.q != nullptr);
-        } else {
-            const dim3 dot_grid(a, (rows + 31) / 32, projections * splits);
-            fitq_expert_dot_decode_k<<<dot_grid, 256, 0, s>>>(
-                gate, up, rows, routes, g, u, dots_buf, splits, shared.q != nullptr);
-        }
-        check_cuda(cudaGetLastError());
+        Scratch extra_ws(extra_workspace, dots_bytes, s);
+        int * dots_buf = extra_ws.as<int>();
+        launch_decode_dots(gate, up, rows, routes, g, u, dots_buf, projections, splits, shared.q != nullptr, s);
         const dim3 ep_grid(a, (rows + row_tile - 1) / row_tile, projections);
         fitq_expert_epilogue_decode_k<<<ep_grid, 32, 0, s>>>(
             gate, up, rows, routes, g, u, dots_buf, eg, eu, splits, bf16, shared.q != nullptr);
         check_cuda(cudaGetLastError());
+        extra_ws.release();
+        act_ws.release();
     }
-
-    if (extra_storage) extra_storage->release();
-    if (act_storage) act_storage->release();
 }
 
 } // namespace
-
-size_t expert_a8_bytes(int cols, int assignments, bool paired) {
-    return size_t(assignments) * (act_stride(cols) + sizeof(float) + sum_stride(cols) * sizeof(int)) * (paired ? 2 : 1);
-}
 
 size_t expert_extra_bytes(int rows, int cols, const A8ExpertRoutes & routes, bool paired) {
     if (rows <= 0 || cols <= 0 || routes.tokens <= 0 || routes.topk <= 0) return 0;
@@ -940,9 +840,7 @@ size_t expert_extra_bytes(int rows, int cols, const A8ExpertRoutes & routes, boo
         if (routes.slot_count <= 0 || routes.list_stride <= 0) return 0;
         const int max_active = max_grouped_active(routes);
         if (max_active <= 0) return 0;
-        const int mt = max_grouped_tiles(routes);
-        const size_t assign_off = (16 + size_t(mt) * sizeof(int4) + 15u) & ~size_t(15);
-        return assign_off + size_t(max_active) * sizeof(int2);
+        return grouped_assign_offset(max_grouped_tiles(routes)) + size_t(max_active) * sizeof(int2);
     }
     const int64_t a = int64_t(routes.tokens) * routes.topk;
     const int64_t per = int64_t((rows + 31) / 32) * projections;
@@ -952,12 +850,6 @@ size_t expert_extra_bytes(int rows, int cols, const A8ExpertRoutes & routes, boo
         worst = std::max(worst, 2 * max_split2);
     }
     return size_t(projections) * size_t(worst) * size_t(rows) * sizeof(int);
-}
-
-A8Act expert_a8_view(void * workspace, int cols, int rows) {
-    auto * q = static_cast<int8_t *>(workspace);
-    auto * peak = q + size_t(rows) * act_stride(cols);
-    return {q, reinterpret_cast<float *>(peak), reinterpret_cast<int *>(peak + rows * sizeof(float))};
 }
 
 void expert_gateup_a8(const Mat & g, const Mat & u, int rows, const float * x, const A8ExpertRoutes & routes,
@@ -992,53 +884,38 @@ void expert_moe_a8_fused(const Mat & g, const Mat & u, const Mat & d, int ff, in
     check_bank_mat(d, ff);
     require_fitq_mma();
     const int a = routes.size();
-    std::optional<Scratch> gate_storage, down_storage, extra_storage;
+    const size_t act_bytes = shared.q ? 0 : fitq_act_buf_bytes(hidden, a);
+    Scratch gate_scratch(gate_ws, 2 * act_bytes, s);
     auto ga = shared, ua = shared;
     if (!shared.q) {
-        const size_t act_bytes = expert_a8_bytes(hidden, a, false);
-        if (!gate_ws) gate_ws = gate_storage.emplace(2 * act_bytes, s).as<char>();
-        ga = expert_a8_view(gate_ws, hidden, a);
-        ua = expert_a8_view(static_cast<char *>(gate_ws) + act_bytes, hidden, a);
-        fitq_expert_act_flat_k<<<dim3(a, 1, 2), 256, size_t(hidden) * sizeof(float), s>>>(
-            g, u, ff, x, routes, false, ga, ua);
+        ga = make_act_view(gate_scratch.as<char>(), hidden, a);
+        ua = make_act_view(gate_scratch.as<char>() + act_bytes, hidden, a);
+        fitq_expert_act_k<<<dim3(a, 1, 2), 256, size_t(hidden) * sizeof(float), s>>>(
+            g, u, ff, x, routes, nullptr, nullptr, false, ga, ua);
         check_cuda(cudaGetLastError());
     }
     const int splits_gu = decode_splits(ff, hidden, a, 2);
     const int splits_dn = decode_splits(hidden, ff, a, 1);
     const size_t dots_bytes = std::max(size_t(2) * splits_gu * a * ff, size_t(splits_dn) * a * hidden) * sizeof(int);
-    int * dots_buf = extra_ws ? static_cast<int *>(extra_ws) : extra_storage.emplace(dots_bytes, s).as<int>();
-    if (routes.dedup && routes.dedup_groups > 0) {
-        const dim3 dot_grid(routes.dedup_groups, (ff + 31) / 32, 2 * splits_gu);
-        fitq_expert_dot_dedup_k<<<dot_grid, 256, 0, s>>>(g, u, ff, routes, ga, ua, dots_buf, splits_gu, shared.q != nullptr);
-    } else {
-        const dim3 dot_grid(a, (ff + 31) / 32, 2 * splits_gu);
-        fitq_expert_dot_decode_k<<<dot_grid, 256, 0, s>>>(g, u, ff, routes, ga, ua, dots_buf, splits_gu, shared.q != nullptr);
-    }
-    check_cuda(cudaGetLastError());
+    Scratch extra_scratch(extra_ws, dots_bytes, s);
+    int * dots_buf = extra_scratch.as<int>();
+    launch_decode_dots(g, u, ff, routes, ga, ua, dots_buf, 2, splits_gu, shared.q != nullptr, s);
 
-    if (!down_ws) down_ws = down_storage.emplace(expert_a8_bytes(ff, a, false), s).as<char>();
-    const A8Act da = expert_a8_view(down_ws, ff, a);
+    Scratch down_scratch(down_ws, fitq_act_buf_bytes(ff, a), s);
+    const A8Act da = make_act_view(down_scratch.as<char>(), ff, a);
     const int threads = (ff / 128) * 32;
     fitq_expert_epilogue_swiglu_act_k<<<a, threads, size_t(ff) * sizeof(float), s>>>(
         g, u, d, ff, hidden, routes, ga, ua, dots_buf, da, splits_gu, shared.q != nullptr);
     check_cuda(cudaGetLastError());
 
-    if (routes.dedup && routes.dedup_groups > 0) {
-        const dim3 dot_grid(routes.dedup_groups, (hidden + 31) / 32, splits_dn);
-        fitq_expert_dot_dedup_k<<<dot_grid, 256, 0, s>>>(d, {}, hidden, routes, da, da, dots_buf, splits_dn, false);
-    } else {
-        const dim3 dot_grid(a, (hidden + 31) / 32, splits_dn);
-        fitq_expert_dot_decode_k<<<dot_grid, 256, 0, s>>>(d, {}, hidden, routes, da, da, dots_buf, splits_dn, false);
-    }
-    check_cuda(cudaGetLastError());
-
+    launch_decode_dots(d, {}, hidden, routes, da, da, dots_buf, 1, splits_dn, false, s);
     const dim3 ep_grid(a, (hidden + row_tile - 1) / row_tile, 1);
     fitq_expert_epilogue_decode_k<<<ep_grid, 32, 0, s>>>(d, {}, hidden, routes, da, da, dots_buf, {ed}, {}, splits_dn, true, false);
     check_cuda(cudaGetLastError());
 
-    if (extra_storage) extra_storage->release();
-    if (down_storage) down_storage->release();
-    if (gate_storage) gate_storage->release();
+    extra_scratch.release();
+    down_scratch.release();
+    gate_scratch.release();
 }
 
 void expert_project_h(const Mat & m, int rows, const __half * x, const A8ExpertRoutes & routes,

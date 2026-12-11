@@ -137,11 +137,11 @@ struct WeightFormat {
     //                        down_ws >= expert_a8_act_bytes(d.cols, a, false);
     //                        extra_ws >= expert_moe_a8_fused_extra_bytes(ff, hidden, routes) (flat routes only; counts must be null)
     virtual bool has_expert_a8() const { return false; }
-    virtual size_t expert_a8_act_bytes(int cols, int assignments, bool paired) const {
+    size_t expert_a8_act_bytes(int cols, int assignments, bool paired) const {
         return paired ? 2 * a8_act_bytes(cols, assignments) : a8_act_bytes(cols, assignments);
     }
     virtual size_t expert_a8_extra_bytes(int /*rows*/, int /*cols*/, const A8ExpertRoutes &, bool /*paired*/) const { return 0; }
-    virtual size_t expert_moe_a8_fused_extra_bytes(int ff, int hidden, const A8ExpertRoutes & r) const {
+    size_t expert_moe_a8_fused_extra_bytes(int ff, int hidden, const A8ExpertRoutes & r) const {
         A8ExpertRoutes flat = r;
         flat.counts = nullptr;
         return std::max(expert_a8_extra_bytes(ff, hidden, flat, true), expert_a8_extra_bytes(hidden, ff, flat, false));

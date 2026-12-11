@@ -76,12 +76,13 @@ void dequantize(const Mat &, __half *, cudaStream_t);
 void matmul_original(const Mat &, const void * input, void * output, bool half_input, A8OutMode mode,
                      int tokens, cudaStream_t, void * workspace = nullptr);
 
-// Validates one already repacked slot, with the checkpoint's projection shape.
-void validate_expert_slot(const char * slot, size_t bytes, int rows, int cols);
+inline A8Act make_act_view(void * base, int cols, int cap) {
+    auto * q = static_cast<int8_t *>(base);
+    auto * peak = q + size_t(cap) * act_stride(cols);
+    return {q, reinterpret_cast<float *>(peak), reinterpret_cast<int *>(peak + size_t(cap) * sizeof(float))};
+}
 
-size_t expert_a8_bytes(int cols, int assignments, bool paired);
 size_t expert_extra_bytes(int rows, int cols, const A8ExpertRoutes & routes, bool paired);
-A8Act expert_a8_view(void * workspace, int cols, int rows);
 void expert_gateup_a8(const Mat & g, const Mat & u, int rows, const float * x, const A8ExpertRoutes & routes,
                       A8ExpertOutput eg, A8ExpertOutput eu, bool bf16, cudaStream_t s, void * workspace = nullptr,
                       A8Act shared = {}, void * extra_workspace = nullptr);

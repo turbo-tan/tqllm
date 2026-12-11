@@ -55,13 +55,6 @@ bool use_i8_cublas(const Mat & m, int n) {
            size_t(m.rows) * size_t(m.cols) <= (64ULL << 20);
 }
 
-A8Act make_act_view(char * base, int cols, int cap) {
-    const size_t q_bytes = size_t(cap) * act_stride(cols);
-    return {reinterpret_cast<int8_t *>(base),
-            reinterpret_cast<float *>(base + q_bytes),
-            reinterpret_cast<int *>(base + q_bytes + size_t(cap) * sizeof(float))};
-}
-
 A8Act slice_act(const A8Act & a, int cols, int off) {
     return {a.q + size_t(off) * act_stride(cols), a.amax + off, a.sum + size_t(off) * sum_stride(cols)};
 }
@@ -276,8 +269,6 @@ public:
     Basis basis() const override { return Basis::Plain; }
     bool has_expert_matvec() const override { return has_mma_m16n8(); }
     bool has_expert_a8() const override { return has_mma_m16n8(); }
-    int max_exact_cols() const override { return 32; }
-    int max_batch_cols() const override { return 32; }
 
     bool expert_slot_layout(uint32_t type, int rows, int cols, size_t bytes, size_t & slot) const override {
         if (type != GGML_FITQ_EXPS || rows <= 0 || rows % 16 || cols <= 0 || cols % 16 || cols > 8192 ||
@@ -286,7 +277,7 @@ public:
         return true;
     }
     void validate_expert_slot(const char * slot, size_t bytes, int rows, int cols) const override {
-        fitq::validate_expert_slot(slot, bytes, rows, cols);
+        (void) checked_header({slot, bytes}, GGML_FITQ_EXPS, rows, cols);
     }
     void check_expert_support() const override {
         if (!has_mma_m16n8())
@@ -296,12 +287,12 @@ public:
         return load_matrix(*this, GGML_FITQ_EXPS, raw, rows, cols, up);
     }
     size_t a8_act_bytes(int cols, int tokens) const override {
-        return cols > 0 && tokens > 0 ? expert_a8_bytes(cols, tokens, false) : 0;
+        return cols > 0 && tokens > 0 ? fitq_act_buf_bytes(cols, tokens) : 0;
     }
     A8Act a8_act_view(void * buf, int cols, int tokens) const override {
         if (!buf || cols <= 0 || tokens <= 0 || (reinterpret_cast<uintptr_t>(buf) & 3u))
             throw std::runtime_error("FITQ experts: invalid or misaligned A8 activation buffer");
-        return expert_a8_view(buf, cols, tokens);
+        return make_act_view(buf, cols, tokens);
     }
     Mat load_a8_input(const std::vector<char> & raw, int cols, const Upload & up, cudaStream_t) const override {
         check_expert_support();
@@ -484,14 +475,6 @@ public:
 };
 
 } // namespace
-
-namespace fitq {
-
-void validate_expert_slot(const char * slot, size_t bytes, int rows, int cols) {
-    (void) checked_header({slot, bytes}, GGML_FITQ_EXPS, rows, cols);
-}
-
-} // namespace fitq
 
 namespace formats {
 
