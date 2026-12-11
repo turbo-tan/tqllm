@@ -32,6 +32,7 @@ void u4h_family_gemm(int fmt, const uint8_t * w, const void * aux, const __half 
         case 16: u4h_gemm_launch<16>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 17: u4h_gemm_launch<17>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 18: u4h_gemm_launch<18>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        case 19: u4h_gemm_launch<19>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         default: throw std::invalid_argument("u4h_family_gemm: unknown format");
     }
 }
@@ -58,6 +59,7 @@ bool u4h_family_gemm_f32(int fmt, const uint8_t * w, const void * aux, const __h
         case 16: u4h_gemm_launch<16, float>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 17: u4h_gemm_launch<17, float>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 18: u4h_gemm_launch<18, float>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        case 19: u4h_gemm_launch<19, float>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         default: return false;
     }
     return true;
@@ -442,6 +444,28 @@ void k5_dequant_h(const uint8_t * w5, const uint8_t * kh, __half * out, int rows
     const int64_t ng = int64_t(rows) * k / 16;
     k5_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w5, kh, out, ng, k);
 }
+__global__ void u5h_dequant_h_k(const uint8_t * w5, const __half2 * sm, __half * out, int64_t ngroups) {
+    const int64_t g = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g >= ngroups) return;
+    const int64_t blk = g / 2;
+    const int h = int(g % 2);
+    const uint8_t * b = w5 + blk * 20 + h * 8;
+    const uint32_t hi = *reinterpret_cast<const uint32_t *>(w5 + blk * 20 + 16) >> (16 * h);
+    const __half2 s = sm[blk];
+    __align__(16) __half v[16];
+#pragma unroll
+    for (int e = 0; e < 16; ++e) {
+        const int u = e / 4, j = e % 4;
+        const int q = ((b[(u / 2) * 4 + j] >> ((u % 2) * 4)) & 0xF) | int(((hi >> e) & 1) << 4);
+        v[e] = __hfma(__int2half_rn(q), __low2half(s), __high2half(s));
+    }
+    reinterpret_cast<uint4 *>(out)[g * 2] = reinterpret_cast<const uint4 *>(v)[0];
+    reinterpret_cast<uint4 *>(out)[g * 2 + 1] = reinterpret_cast<const uint4 *>(v)[1];
+}
+void u5h_dequant_h(const uint8_t * w5, const __half2 * sm, __half * out, int rows, int k, cudaStream_t s) {
+    const int64_t ng = int64_t(rows) * k / 16;
+    u5h_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w5, sm, out, ng);
+}
 
 void k4_dequant_h(const uint8_t * w4, const uint8_t * kh, __half * out, int rows, int k, cudaStream_t s) {
     const int64_t ng = int64_t(rows) * k / 16;
@@ -642,6 +666,7 @@ void u4h_family_matvec_f32(int fmt, const uint8_t * w, const void * aux, const _
         case 15: u4h_launch<float, 15>(w, a, xh, y, rows, k, ncols, s); break;
         case 16: u4h_launch<float, 16>(w, a, xh, y, rows, k, ncols, s); break;
         case 18: u4h_launch<float, 18>(w, a, xh, y, rows, k, ncols, s); break;
+        case 19: u4h_launch<float, 19>(w, a, xh, y, rows, k, ncols, s); break;
         default: throw std::invalid_argument("u4h_family_matvec_f32: fmt not wired");
     }
 }
@@ -653,6 +678,7 @@ void u4h_family_tune(int fmt, const uint8_t * w, const void * aux, int rows, int
         case 15: tune_impl<15>(w, a, rows, k, s); break;
         case 16: tune_impl<16>(w, a, rows, k, s); break;
         case 18: tune_impl<18>(w, a, rows, k, s); break;
+        case 19: tune_impl<19>(w, a, rows, k, s); break;
         default: throw std::invalid_argument("u4h_family_tune: fmt not wired");
     }
 }
@@ -665,6 +691,7 @@ void u4h_family_matvec_bf16(int fmt, const uint8_t * w, const void * aux, const 
         case 15: u4h_launch<__nv_bfloat16, 15>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
         case 16: u4h_launch<__nv_bfloat16, 16>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
         case 18: u4h_launch<__nv_bfloat16, 18>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
+        case 19: u4h_launch<__nv_bfloat16, 19>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
         case 6: u4h_launch<__nv_bfloat16, 6>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
         default: throw std::invalid_argument("u4h_family_matvec: fmt not wired");
     }

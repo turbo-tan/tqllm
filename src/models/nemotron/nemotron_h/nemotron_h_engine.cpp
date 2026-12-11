@@ -11,6 +11,7 @@
 #include "dev_alloc.cuh"
 #include "engine.hpp"
 #include "moe_common.cuh"
+#include "moe_kernels.cuh"
 #include "quant_kernels.cuh"
 #include "token_sampling.hpp"
 #include "tqllm/tokenizer.hpp"
@@ -129,7 +130,7 @@ struct NemotronHEngine final : Engine {
     NemotronHHparams hp;
     NemotronHLayerTable tbl;
     uint32_t context_ = 0;
-    int rows_ = 32;  // prefill chunk size (decode is n = 1)
+    int rows_ = 256;  // prefill chunk size (decode is n = 1)
     cudaStream_t stream{};
     cublasHandle_t blas{};
     Tokenizer tok_;
@@ -146,12 +147,15 @@ struct NemotronHEngine final : Engine {
     std::vector<Buf> kc_, vc_;     // BF16 [context_, kv_dim]
 
     // Activation & matmul scratch buffers
-    Buf x_, norm_, proj_, logits_, head_bf16_, dpos_, tokens_;
+    Buf x_, norm_, proj_, logits_, head_bf16_, amax_, dpos_, tokens_;
+    int * h_pos_ = nullptr;
+    uint32_t * h_tokens_ = nullptr;
     Buf x_half_, y_half_, w_scratch_h_;
     Buf mamba_in_, mamba_xbc_, mamba_yg_, mamba_y_;
     Buf q_, k_, v_, attn_, part_;
     Buf ffn_up_;
     Buf router_logits_, router_bf16_, topk_ids_, topk_w_;
+    Buf moe_counts_, moe_groups_;
     Buf moe_in_, moe_exp_up_, moe_exp_up_h_, moe_exp_down_, moe_sum_;
     Buf sh_up_, sh_down_;
 
@@ -177,7 +181,7 @@ struct NemotronHEngine final : Engine {
     std::mt19937_64 rng_{0};
 
     NemotronHEngine(const std::string & path, const std::string & tokpath, uint32_t ctx, int slots)
-        : context_(ctx) {
+        : context_(ctx), rows_(std::min<int>(256, static_cast<int>(ctx))) {
         if (!context_) {
             throw std::invalid_argument("nemotron_h: context must be positive");
         }
@@ -213,6 +217,14 @@ struct NemotronHEngine final : Engine {
             reset_mamba_states();
             ck(cudaStreamSynchronize(stream));
         } catch (...) {
+            if (h_pos_) {
+                cudaFreeHost(h_pos_);
+                h_pos_ = nullptr;
+            }
+            if (h_tokens_) {
+                cudaFreeHost(h_tokens_);
+                h_tokens_ = nullptr;
+            }
             if (blas) {
                 cublasDestroy(blas);
             }
@@ -224,6 +236,12 @@ struct NemotronHEngine final : Engine {
     }
 
     ~NemotronHEngine() override {
+        if (h_pos_) {
+            cudaFreeHost(h_pos_);
+        }
+        if (h_tokens_) {
+            cudaFreeHost(h_tokens_);
+        }
         if (blas) {
             cublasDestroy(blas);
         }
@@ -297,7 +315,14 @@ struct NemotronHEngine final : Engine {
         std::vector<char> raw = f.read(t);
         const Upload up = make_uploader();
         Mat m;
-        if (const WeightFormat * wf = weight_format(t.type)) {
+        const WeightFormat * wf = nullptr;
+        if (t.type == GGML_Q8_0 && (cols % 64) == 0 && tqllm::has_mma_m16n8()) {
+            wf = expert_weight_format(t.type);
+        }
+        if (!wf) {
+            wf = weight_format(t.type);
+        }
+        if (wf) {
             m = wf->load(raw, rows, cols, up, stream);
         } else {
             // Host-dequant fallback to BF16 for GGUF formats without a direct WeightFormat entry.
@@ -334,11 +359,16 @@ struct NemotronHEngine final : Engine {
         const int rows = static_cast<int>(t.ne[1]);
         const int n_exp = static_cast<int>(t.ne[2]);
         const WeightFormat * ewf = expert_weight_format(t.type);
-        if (ewf && ewf->has_expert_matvec()) {
+        if (ewf && (cols % 64) == 0) {
+            const size_t mark = arena_.size();
             std::vector<char> raw = f.read(t);
-            stacked = ewf->load(raw, n_exp * rows, cols, make_uploader(), stream);
-            is_stacked = true;
-            return;
+            Mat cand = ewf->load(raw, n_exp * rows, cols, make_uploader(), stream);
+            if (cand.fmt && cand.fmt->has_expert_matvec()) {
+                stacked = cand;
+                is_stacked = true;
+                return;
+            }
+            arena_.resize(mark);
         }
         is_stacked = false;
         vec.resize(static_cast<size_t>(n_exp));
@@ -457,8 +487,11 @@ struct NemotronHEngine final : Engine {
         proj_ = Buf(R * H * 2);
         logits_ = Buf(size_t(hp.vocab_size) * sizeof(float));
         head_bf16_ = Buf(size_t(hp.vocab_size) * 2);
+        amax_ = Buf(sizeof(uint32_t));
         dpos_ = Buf(sizeof(int));
         tokens_ = Buf(R * sizeof(uint32_t));
+        ck(cudaMallocHost(&h_pos_, sizeof(int)));
+        ck(cudaMallocHost(&h_tokens_, R * sizeof(uint32_t)));
 
         size_t max_in_cols = H;
         size_t max_out_cols = H;
@@ -470,8 +503,8 @@ struct NemotronHEngine final : Engine {
             const size_t hist = hp.ssm_d_conv > 1 ? size_t(hp.ssm_d_conv - 1) : 1;
 
             mamba_in_ = Buf(R * d_in_proj * 2);
-            mamba_xbc_ = Buf(d_conv_ch * 2);
-            mamba_yg_ = Buf(d_inner * sizeof(float));
+            mamba_xbc_ = Buf(R * d_conv_ch * 2);
+            mamba_yg_ = Buf(R * d_inner * sizeof(float));
             mamba_y_ = Buf(R * d_inner * 2);
             max_in_cols = std::max(max_in_cols, d_inner);
             max_out_cols = std::max(max_out_cols, d_in_proj);
@@ -524,6 +557,8 @@ struct NemotronHEngine final : Engine {
             router_bf16_ = Buf(R * n_exp * 2);
             topk_ids_ = Buf(R * topk * sizeof(int));
             topk_w_ = Buf(R * topk * sizeof(float));
+            moe_counts_ = Buf(n_exp * sizeof(int));
+            moe_groups_ = Buf(n_exp * R * sizeof(int));
             moe_in_ = Buf(R * moe_in * 2);
             moe_exp_up_ = Buf(R * topk * ff_exp * 2);
             moe_exp_up_h_ = Buf(R * topk * ff_exp * 2);
@@ -580,7 +615,7 @@ struct NemotronHEngine final : Engine {
             m.fmt->matvec(m, xh, output, n, stream);
             return;
         }
-        if (m.fmt->has_gemm() && m.fmt->gemm(m, xh, output, n, stream)) {
+        if (n <= 128 && m.fmt->has_gemm() && m.fmt->gemm(m, xh, output, n, stream)) {
             return;
         }
         // Fallback: dequantize to FP16 scratch + cuBLAS GEMM (FP32 accumulate, portable sm_70..sm_121).
@@ -648,12 +683,10 @@ struct NemotronHEngine final : Engine {
         float * s_st = ssm_state_[static_cast<size_t>(slot)].as<float>();
 
         linear(L.ssm_in, nr, zxBCdt, n);
-        for (int t = 0; t < n; ++t) {
-            const bf16 * row = zxBCdt + size_t(t) * size_t(d_in_proj);
-            const bf16 * z_ptr = row;
-            const bf16 * xbc_in_ptr = row + d_inner;
-            const bf16 * dt_ptr = row + d_inner + d_conv_ch;
-
+        const bf16 * z_ptr = zxBCdt;
+        const bf16 * xbc_in_ptr = zxBCdt + d_inner;
+        const bf16 * dt_ptr = zxBCdt + d_inner + d_conv_ch;
+        if (n == 1) {
             nk::mamba2_conv1d_step_bf16(
                 xbc_in_ptr, c_st, L.ssm_conv1d.as<float>(),
                 L.ssm_conv1d_b.p ? L.ssm_conv1d_b.as<float>() : nullptr,
@@ -664,8 +697,21 @@ struct NemotronHEngine final : Engine {
                 yg, 1, n_head, head_dim, d_state, n_group,
                 d_in_proj, d_in_proj, 0.0f, stream);
             nk::mamba2_group_rmsnorm_bf16(
-                yg, L.ssm_norm.as<float>(), my + size_t(t) * size_t(d_inner),
+                yg, L.ssm_norm.as<float>(), my,
                 1, d_inner, n_group, hp.f_norm_rms_eps, stream);
+        } else {
+            nk::mamba2_conv1d_prefill_bf16(
+                xbc_in_ptr, c_st, L.ssm_conv1d.as<float>(),
+                L.ssm_conv1d_b.p ? L.ssm_conv1d_b.as<float>() : nullptr,
+                xbc, n, d_conv_ch, d_conv, d_in_proj, stream);
+            nk::mamba2_scan_prefill_bf16(
+                s_st, xbc, z_ptr, dt_ptr,
+                L.ssm_dt_b.as<float>(), L.ssm_a.as<float>(), L.ssm_d.as<float>(),
+                yg, n, n_head, head_dim, d_state, n_group,
+                d_in_proj, d_in_proj, 0.0f, stream);
+            nk::mamba2_group_rmsnorm_bf16(
+                yg, L.ssm_norm.as<float>(), my,
+                n, d_inner, n_group, hp.f_norm_rms_eps, stream);
         }
         linear(L.ssm_out, my, proj, n);
     }
@@ -745,12 +791,22 @@ struct NemotronHEngine final : Engine {
         if (L.use_stacked_exps) {
             __half * xh = x_half_.as<__half>();
             prepare_input_half(L.up_exps.fmt->basis(), exp_in, xh, moe_in, n);
-            L.up_exps.fmt->expert_matvec(L.up_exps, xh, exp_up, ff_exp, ids, n, topk, /*per_expert_input=*/false, stream);
+            const bool use_gemm = (n > 1) && tqllm::has_mma_m16n8();
+            int * counts = moe_counts_.as<int>();
+            int * groups = moe_groups_.as<int>();
+            if (use_gemm) {
+                tqllm_cuda::moe_group(ids, counts, groups, n_exp, n, topk, stream);
+            }
+            if (!use_gemm || !L.up_exps.fmt->expert_gemm(L.up_exps, xh, exp_up, ff_exp, counts, groups, n, n_exp, topk, /*per_expert_input=*/false, stream)) {
+                L.up_exps.fmt->expert_matvec(L.up_exps, xh, exp_up, ff_exp, ids, n, topk, /*per_expert_input=*/false, stream);
+            }
             nk::relu2_mul_bf16(exp_up, nullptr, exp_up, size_t(n) * size_t(topk) * size_t(ff_exp), 1.0f, stream);
 
             __half * up_h = moe_exp_up_h_.as<__half>();
             prepare_input_half(L.down_exps.fmt->basis(), exp_up, up_h, ff_exp, n * topk);
-            L.down_exps.fmt->expert_matvec(L.down_exps, up_h, exp_down, moe_in, ids, n, topk, /*per_expert_input=*/true, stream);
+            if (!use_gemm || !L.down_exps.fmt->expert_gemm(L.down_exps, up_h, exp_down, moe_in, counts, groups, n, n_exp, topk, /*per_expert_input=*/true, stream)) {
+                L.down_exps.fmt->expert_matvec(L.down_exps, up_h, exp_down, moe_in, ids, n, topk, /*per_expert_input=*/true, stream);
+            }
         } else {
             std::vector<int> h_ids(size_t(n) * size_t(topk));
             ck(cudaMemcpyAsync(h_ids.data(), ids, h_ids.size() * sizeof(int), cudaMemcpyDeviceToHost, stream));
@@ -801,8 +857,10 @@ struct NemotronHEngine final : Engine {
         const int H = static_cast<int>(hp.n_embd);
         const int ipos = static_cast<int>(pos);
         const int seq_max = ipos + n;
-        ck(cudaMemcpyAsync(dpos_.p, &ipos, sizeof(int), cudaMemcpyHostToDevice, stream));
-        ck(cudaMemcpyAsync(tokens_.p, ids, size_t(n) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+        *h_pos_ = ipos;
+        std::memcpy(h_tokens_, ids, size_t(n) * sizeof(uint32_t));
+        ck(cudaMemcpyAsync(dpos_.p, h_pos_, sizeof(int), cudaMemcpyHostToDevice, stream));
+        ck(cudaMemcpyAsync(tokens_.p, h_tokens_, size_t(n) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
 
         bf16 * x = x_.as<bf16>();
         bf16 * nr = norm_.as<bf16>();
@@ -838,6 +896,7 @@ struct NemotronHEngine final : Engine {
         }
         const bf16 * last = x + size_t(n - 1) * size_t(H);
         linear_f32(head_, last, head_bf16_.as<bf16>(), logits_.as<float>(), 1);
+        nk::argmax_f32(logits_.as<float>(), static_cast<int>(hp.vocab_size), amax_.as<uint32_t>(), stream);
     }
 
     void run(const uint32_t * ids, int n, uint32_t pos, bool head) {
@@ -848,12 +907,15 @@ struct NemotronHEngine final : Engine {
     }
 
     uint32_t pick(const std::vector<uint32_t> & recent) {
+        if (sp_.temperature <= 0.0f) {
+            uint32_t best = 0;
+            ck(cudaMemcpyAsync(&best, amax_.p, sizeof(best), cudaMemcpyDeviceToHost, stream));
+            ck(cudaStreamSynchronize(stream));
+            return best;
+        }
         std::vector<float> h(hp.vocab_size);
         ck(cudaMemcpyAsync(h.data(), logits_.p, h.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
         ck(cudaStreamSynchronize(stream));
-        if (sp_.temperature <= 0.0f) {
-            return static_cast<uint32_t>(std::max_element(h.begin(), h.end()) - h.begin());
-        }
         std::vector<uint32_t> idx(h.size());
         for (size_t i = 0; i < idx.size(); ++i) {
             idx[i] = static_cast<uint32_t>(i);
@@ -876,10 +938,10 @@ struct NemotronHEngine final : Engine {
         if (!sample) {
             return 0;
         }
-        std::vector<float> h(hp.vocab_size);
-        ck(cudaMemcpyAsync(h.data(), logits_.p, h.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        uint32_t best = 0;
+        ck(cudaMemcpyAsync(&best, amax_.p, sizeof(best), cudaMemcpyDeviceToHost, stream));
         ck(cudaStreamSynchronize(stream));
-        return static_cast<uint32_t>(std::max_element(h.begin(), h.end()) - h.begin());
+        return best;
     }
 
     const float * logits() const override { return logits_.as<float>(); }

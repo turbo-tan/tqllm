@@ -499,6 +499,71 @@ void run_all_for_dtype(std::mt19937 & rng) {
     test_relu2_mul<T>(rng, true, 2.5f);
 }
 
+void test_mamba2_prefill_parity(std::mt19937 & rng) {
+    const int n_tok = 64;
+    const int n_head = 16;
+    const int head_dim = 32;
+    const int d_state = 128;
+    const int n_group = 4;
+    const int d_conv = 4;
+    const int d_inner = n_head * head_dim;
+    const int d_conv_ch = d_inner + 2 * n_group * d_state;
+    const int d_in_proj = d_inner + d_conv_ch + n_head;
+    const float eps = 1e-5f;
+
+    std::uniform_real_distribution<double> dist(-0.5, 0.5);
+    std::uniform_real_distribution<double> a_dist(-2.0, -0.1);
+    std::vector<bf16> h_in(size_t(n_tok) * d_in_proj);
+    for (auto & v : h_in) v = pack_val<bf16>(dist(rng));
+    std::vector<float> h_cw(size_t(d_conv_ch) * d_conv), h_cb(d_conv_ch), h_dtb(n_head), h_a(n_head), h_d(n_head), h_nw(d_inner);
+    for (auto & v : h_cw) v = static_cast<float>(dist(rng));
+    for (auto & v : h_cb) v = static_cast<float>(dist(rng));
+    for (auto & v : h_dtb) v = static_cast<float>(dist(rng));
+    for (auto & v : h_a) v = static_cast<float>(a_dist(rng));
+    for (auto & v : h_d) v = static_cast<float>(dist(rng));
+    for (auto & v : h_nw) v = static_cast<float>(0.5 + std::fabs(dist(rng)));
+
+    std::vector<float> h_cst0(size_t(d_conv_ch) * (d_conv - 1));
+    std::vector<float> h_sst0(size_t(n_head) * head_dim * d_state);
+    for (auto & v : h_cst0) v = static_cast<float>(dist(rng));
+    for (auto & v : h_sst0) v = static_cast<float>(dist(rng));
+
+    DevBuf<bf16> d_in(h_in.size()), d_xbc_seq(d_conv_ch), d_xbc_bat(size_t(n_tok) * d_conv_ch);
+    DevBuf<bf16> d_out_seq(size_t(n_tok) * d_inner), d_out_bat(size_t(n_tok) * d_inner);
+    DevBuf<float> d_cw(h_cw.size()), d_cb(h_cb.size()), d_dtb(h_dtb.size()), d_a(h_a.size()), d_d(h_d.size()), d_nw(h_nw.size());
+    DevBuf<float> d_cst_seq(h_cst0.size()), d_cst_bat(h_cst0.size());
+    DevBuf<float> d_sst_seq(h_sst0.size()), d_sst_bat(h_sst0.size());
+    DevBuf<float> d_yg_seq(d_inner), d_yg_bat(size_t(n_tok) * d_inner);
+    d_in.upload(h_in); d_cw.upload(h_cw); d_cb.upload(h_cb); d_dtb.upload(h_dtb); d_a.upload(h_a); d_d.upload(h_d); d_nw.upload(h_nw);
+    d_cst_seq.upload(h_cst0); d_cst_bat.upload(h_cst0);
+    d_sst_seq.upload(h_sst0); d_sst_bat.upload(h_sst0);
+
+    // Sequential reference on GPU
+    for (int t = 0; t < n_tok; ++t) {
+        const bf16 * row = d_in.ptr + size_t(t) * d_in_proj;
+        tqllm_nemotron::mamba2_conv1d_step_bf16(row + d_inner, d_cst_seq.ptr, d_cw.ptr, d_cb.ptr, d_xbc_seq.ptr, 1, d_conv_ch, d_conv, d_in_proj, nullptr);
+        tqllm_nemotron::mamba2_step_bf16(d_sst_seq.ptr, d_xbc_seq.ptr, row, row + d_inner + d_conv_ch, d_dtb.ptr, d_a.ptr, d_d.ptr, d_yg_seq.ptr,
+                                         1, n_head, head_dim, d_state, n_group, d_in_proj, d_in_proj, 0.0f, nullptr);
+        tqllm_nemotron::mamba2_group_rmsnorm_bf16(d_yg_seq.ptr, d_nw.ptr, d_out_seq.ptr + size_t(t) * d_inner, 1, d_inner, n_group, eps, nullptr);
+    }
+
+    // Batched prefill
+    tqllm_nemotron::mamba2_conv1d_prefill_bf16(d_in.ptr + d_inner, d_cst_bat.ptr, d_cw.ptr, d_cb.ptr, d_xbc_bat.ptr, n_tok, d_conv_ch, d_conv, d_in_proj, nullptr);
+    tqllm_nemotron::mamba2_scan_prefill_bf16(d_sst_bat.ptr, d_xbc_bat.ptr, d_in.ptr, d_in.ptr + d_inner + d_conv_ch, d_dtb.ptr, d_a.ptr, d_d.ptr, d_yg_bat.ptr,
+                                             n_tok, n_head, head_dim, d_state, n_group, d_in_proj, d_in_proj, 0.0f, nullptr);
+    tqllm_nemotron::mamba2_group_rmsnorm_bf16(d_yg_bat.ptr, d_nw.ptr, d_out_bat.ptr, n_tok, d_inner, n_group, eps, nullptr);
+    ck(cudaDeviceSynchronize(), "mamba2_prefill_parity sync");
+
+    auto to_d = [](const auto & v) {
+        std::vector<double> r(v.size());
+        for (size_t i = 0; i < v.size(); ++i) r[i] = unpack_val(v[i]);
+        return r;
+    };
+    check_close(d_out_bat.download(), to_d(d_out_seq.download()), 1e-5, 1e-5, "mamba2_prefill_out_bf16");
+    check_close(d_cst_bat.download(), to_d(d_cst_seq.download()), 1e-6, 1e-6, "mamba2_prefill_conv_state");
+    check_close(d_sst_bat.download(), to_d(d_sst_seq.download()), 1e-5, 1e-5, "mamba2_prefill_ssm_state");
+}
+
 }  // namespace
 
 int main() {
@@ -511,6 +576,7 @@ int main() {
     run_all_for_dtype<float>(rng);
     run_all_for_dtype<f16>(rng);
     run_all_for_dtype<bf16>(rng);
+    test_mamba2_prefill_parity(rng);
     std::printf("test-nemotron-h-kernels: ALL PASS\n");
     return 0;
 }

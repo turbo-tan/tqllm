@@ -296,7 +296,7 @@ struct U4hTile {
                     pk(__floats2half2_rn(fa, -4.f * fa), sa[h], ma[h]);
                     pk(__floats2half2_rn(fb, -4.f * fb), sb[h], mb[h]);
                 }
-            } else if constexpr (FMT >= 8) {
+            } else if constexpr ((FMT >= 8 && FMT <= 12) || FMT == 17) {
                 const auto * wpa = reinterpret_cast<const uint32_t *>(w4 + u4h_block_off(ra, s, nb, ud_bpb(FMT), tl));
                 const auto * wpb = reinterpret_cast<const uint32_t *>(w4 + u4h_block_off(rb, s, nb, ud_bpb(FMT), tl));
                 wa.x = __ldg(wpa), wb.x = __ldg(wpb);
@@ -323,8 +323,8 @@ struct U4hTile {
                     pk(__floats2half2_rn(fa, -32.f * fa), sa[h], ma[h]);
                     pk(__floats2half2_rn(fb, -32.f * fb), sb[h], mb[h]);
                 }
-            } else if constexpr (FMT == 6) {
-                if constexpr (DT) {
+            } else if constexpr (FMT == 6 || FMT == 19) {
+                if constexpr (DT && FMT == 6) {
                     const int64_t qa = (int64_t(ra >> 4) * (nb >> 2) + (s >> 2)) * 1280;
                     const int64_t qb = (int64_t(rb >> 4) * (nb >> 2) + (s >> 2)) * 1280;
                     const int oa = ((ra & 15) << 2) | (s & 3), ob = ((rb & 15) << 2) | (s & 3);
@@ -339,9 +339,14 @@ struct U4hTile {
                     wb = make_uint4(__ldg(wpb), __ldg(wpb + 1), __ldg(wpb + 2), __ldg(wpb + 3));
                     ha = __ldg(wpa + 4), hb = __ldg(wpb + 4);
                 }
-                const auto * kh = reinterpret_cast<const uint8_t *>(sm);
-                pk(k4_sm(kh + (int64_t(ra) * (k / 256) + s / 8) * 16, s % 8), sa[0], ma[0]);
-                pk(k4_sm(kh + (int64_t(rb) * (k / 256) + s / 8) * 16, s % 8), sb[0], mb[0]);
+                if constexpr (FMT == 19) {
+                    pk(sm[u4h_block_off(ra, s, nb, 1, tl)], sa[0], ma[0]);
+                    pk(sm[u4h_block_off(rb, s, nb, 1, tl)], sb[0], mb[0]);
+                } else {
+                    const auto * kh = reinterpret_cast<const uint8_t *>(sm);
+                    pk(k4_sm(kh + (int64_t(ra) * (k / 256) + s / 8) * 16, s % 8), sa[0], ma[0]);
+                    pk(k4_sm(kh + (int64_t(rb) * (k / 256) + s / 8) * 16, s % 8), sb[0], mb[0]);
+                }
                 sa[1] = sa[0], ma[1] = ma[0], sb[1] = sb[0], mb[1] = mb[0];
             } else {
                 wa = __ldg(reinterpret_cast<const uint4 *>(w4 + u4h_block_off(ra, s, nb, 16, tl)));
@@ -376,7 +381,7 @@ struct U4hTile {
             const uint32_t b0 = h ? (u < 2 ? wb.z : wb.w) : (u < 2 ? wb.x : wb.y);
             ca = (a0 >> (4 * (u & 1))) & 0x0F0F0F0Fu;
             cb = (b0 >> (4 * (u & 1))) & 0x0F0F0F0Fu;
-        } else if constexpr (FMT == 6) {
+        } else if constexpr (FMT == 6 || FMT == 19) {
             const uint32_t a0 = h ? (u < 2 ? wa.z : wa.w) : (u < 2 ? wa.x : wa.y);
             const uint32_t b0 = h ? (u < 2 ? wb.z : wb.w) : (u < 2 ? wb.x : wb.y);
             ca = ((a0 >> (4 * (u & 1))) & 0x0F0F0F0Fu) | (((((ha >> (16 * h + 4 * u)) & 0xF) * 0x00204081u) & 0x01010101u) << 4);
@@ -417,7 +422,7 @@ struct U4hTile {
             wb4[0] = qb.x ^ 0x80808080u, wb4[1] = qb.y ^ 0x80808080u, wb4[2] = qb.z ^ 0x80808080u, wb4[3] = qb.w ^ 0x80808080u;
             return;
         }
-        if constexpr (FMT >= 8) {
+        if constexpr ((FMT >= 8 && FMT <= 12) || FMT == 17) {
             __half2 pa = __floats2half2_rn(0.f, 0.f), pb = pa;
             if (ok) {
                 ud_group<FMT>(wa.x, wa.y, ua, s, h, grid, wa4, pa);
@@ -468,7 +473,7 @@ struct U4hTile {
                     wb4[u] |= spread2((xb >> (8 * u)) & 0xFF);
                 }
             }
-            if constexpr (FMT == 6) {  // high bit of code 4u + j (group h) is bit 16 h + 4 u + j
+            if constexpr (FMT == 6 || FMT == 19) {  // high bit of code 4u + j (group h) is bit 16 h + 4 u + j
 #pragma unroll
                 for (int u = 0; u < 4; ++u) {
                     wa4[u] |= ((((ha >> (16 * h + 4 * u)) & 0xF) * 0x00204081u) & 0x01010101u) << 4;
@@ -906,7 +911,7 @@ template <int FMT> __host__ __device__ constexpr int i8_offset() {  // min == -o
     // whatever the format's code offset is (the per-format offset table was wrong for IQ2_S and unverified for IQ3_S).
     return (FMT == 13 || FMT == 14 || FMT == 15 || FMT == 18) ? 128 : 0;
 }
-template <int FMT> __host__ __device__ constexpr bool i8_one_scale() { return FMT == 1 || FMT == 5 || FMT == 6 || FMT == 13 || FMT == 14 || FMT == 18; }
+template <int FMT> __host__ __device__ constexpr bool i8_one_scale() { return FMT == 1 || FMT == 5 || FMT == 6 || FMT == 13 || FMT == 14 || FMT == 18 || FMT == 19; }
 // TOKEN: one activation scale per token (xs[row][0]), applied once at the store; the per-block epilogue is then weight
 // scale only (8 scalar instructions per k32 MMA instead of 14). Per-32 scales (TOKEN = false) isolate outliers per block.
 template <int FMT, bool GROUPED, bool TOKEN = false, typename OUT = __nv_bfloat16>

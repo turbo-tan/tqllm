@@ -31,6 +31,12 @@ void mamba2_conv1d_step_f32(
     const float * xbc_in, float * conv_state, const float * conv_w, const float * conv_b,
     float * xbc_out, int n_seqs, int d_conv_ch, int d_conv, int in_stride, cudaStream_t stream);
 
+// Multi-token prefill causal depthwise 1D convolution for one sequence (n_tok consecutive tokens):
+// keeps conv_state[d_conv_ch, d_conv - 1] in registers across all t = 0..n_tok-1 and writes back once.
+void mamba2_conv1d_prefill_bf16(
+    const bf16 * xbc_in, float * conv_state, const float * conv_w, const float * conv_b,
+    bf16 * xbc_out, int n_tok, int d_conv_ch, int d_conv, int in_stride, cudaStream_t stream);
+
 // Single-token Mamba-2 selective-scan step + D skip + SiLU(z) gate -> FP32 y_gated [n_seqs, d_inner].
 //   state:   [n_seqs, n_head, head_dim, d_state] FP32 (in/out, d_state contiguous)
 //   xbc:     [n_seqs, d_inner + 2 * n_group * d_state] (post-conv1d+SiLU)
@@ -56,6 +62,14 @@ void mamba2_step_f32(
     float * state, const float * xbc, const float * z, const float * dt_in,
     const float * dt_bias, const float * A, const float * D, float * y_gated,
     int n_seqs, int n_head, int head_dim, int d_state, int n_group,
+    int z_stride, int dt_stride, float dt_min, cudaStream_t stream);
+
+// Multi-token prefill Mamba-2 selective scan for one sequence (n_tok consecutive tokens):
+// keeps ssm_state in registers across all t = 0..n_tok-1 (for d_state <= 128) and writes back once.
+void mamba2_scan_prefill_bf16(
+    float * state, const bf16 * xbc, const bf16 * z, const bf16 * dt_in,
+    const float * dt_bias, const float * A, const float * D, float * y_gated,
+    int n_tok, int n_head, int head_dim, int d_state, int n_group,
     int z_stride, int dt_stride, float dt_min, cudaStream_t stream);
 
 // Per-group RMSNorm on y_gated [n_seqs, d_inner] FP32 using norm_w [d_inner] FP32.
@@ -86,5 +100,6 @@ void add_bias_bf16(bf16 * y, const float * bias, int rows, int cols, cudaStream_
 void bf16_to_f16(const bf16 * x, f16 * y, size_t n, cudaStream_t stream);
 void f16_to_bf16(const f16 * x, bf16 * y, size_t n, cudaStream_t stream);
 void moe_weighted_sum_bf16(const bf16 * exp_out, const float * weights, bf16 * out, int rows, int topk, int dim, cudaStream_t stream);
+void argmax_f32(const float * x, int n, uint32_t * out, cudaStream_t stream);
 
 }  // namespace tqllm_nemotron
