@@ -3,6 +3,7 @@
 //   - qwen4_moe_gu: fused gate_proj + up_proj + silu(gate) * up
 //   - qwen4_moe_down_combine: fused down_proj + weighted sum over top-k + shared_expert residual add
 #include "kquant.hpp"
+#include "contig_rc.hpp"
 #include "kernel_rows.hpp"
 #include "qwen4_ops.hpp"
 #include "shape_constants.hpp"
@@ -142,7 +143,7 @@ inline mlx::core::array qwen4_moe_gu(const mlx::core::array& x, const mlx::core:
     const mx::Dtype stype = mxfp4 ? mx::uint8 : gate.scales->dtype();
     auto gb = mxfp4 ? *gate.scales : *gate.biases;
     auto ub = mxfp4 ? *up.scales : *up.biases;
-    return kernel({mx::contiguous(mx::astype(x, mx::float32)), mx::contiguous(mx::astype(ids, mx::uint32)),
+    return kernel({tqllm::mlx_backend::contig_rc(mx::astype(x, mx::float32)), tqllm::mlx_backend::contig_rc(mx::astype(ids, mx::uint32)),
                    gate.weight, *gate.scales, gb, up.weight, *up.scales, ub},
                   {{n, topk, O}}, {mx::float32}, {groups * 32 * kSG, n * topk, 1}, {32 * kSG, 1, 1},
                   {{"S", stype}, {"MXFP4", int(mxfp4)}, {"GROUP", gate.group},
@@ -207,11 +208,11 @@ inline mlx::core::array qwen4_moe_down_combine(const mlx::core::array& act, cons
 
     const mx::Dtype stype = mxfp4 ? mx::uint8 : down.scales->dtype();
     auto db = mxfp4 ? *down.scales : *down.biases;
-    auto sw_arr = shared_w ? mx::contiguous(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))
+    auto sw_arr = shared_w ? tqllm::mlx_backend::contig_rc(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))
                            : shape_constant("q4_moe_sw1", {1}, [] { return mx::ones({1}, mx::float32); });
-    return kernel({mx::contiguous(mx::astype(act, mx::float32)), mx::contiguous(mx::astype(ids, mx::uint32)),
-                   mx::contiguous(mx::astype(wts, mx::float32)), down.weight, *down.scales, db,
-                   mx::contiguous(mx::astype(shared_out, mx::float32)), sw_arr},
+    return kernel({tqllm::mlx_backend::contig_rc(mx::astype(act, mx::float32)), tqllm::mlx_backend::contig_rc(mx::astype(ids, mx::uint32)),
+                   tqllm::mlx_backend::contig_rc(mx::astype(wts, mx::float32)), down.weight, *down.scales, db,
+                   tqllm::mlx_backend::contig_rc(mx::astype(shared_out, mx::float32)), sw_arr},
                   {{n, O}}, {mx::float32}, {groups * 32 * kSG, n, 1}, {32 * kSG, 1, 1},
                   {{"S", stype}, {"MXFP4", int(mxfp4)}, {"GROUP", down.group},
                    {"O", O}, {"TOPK", topk}, {"SG", kSG}, {"TO", kTO}, {"HAS_SW", int(shared_w.has_value())}},
@@ -264,7 +265,7 @@ inline mlx::core::array qwen4_moe_gu_kq(const mlx::core::array& x, const mlx::co
 )METAL",
         q4_moe_detail::kq_header());
 
-    return kernel({mx::contiguous(mx::astype(x, mx::float32)), mx::contiguous(mx::astype(ids, mx::uint32)),
+    return kernel({tqllm::mlx_backend::contig_rc(mx::astype(x, mx::float32)), tqllm::mlx_backend::contig_rc(mx::astype(ids, mx::uint32)),
                    gate.weight, up.weight, kquant_grid_array(), kquant_levels_array()},
                   {{n, topk, O}}, {mx::float32}, {groups * 32 * kSG, n * topk, 1}, {32 * kSG, 1, 1},
                   {{"O", O}, {"K", K}, {"TOPK", topk}, {"SG", kSG}, {"TO", kTO},
@@ -329,9 +330,9 @@ inline mlx::core::array qwen4_moe_down_combine_kq(const mlx::core::array& act, c
 )METAL",
         q4_moe_detail::kq_header());
 
-    return kernel({mx::contiguous(mx::astype(act, mx::float32)), mx::contiguous(mx::astype(ids, mx::uint32)),
-                   mx::contiguous(mx::astype(wts, mx::float32)), down.weight,
-                   mx::contiguous(mx::astype(shared_out, mx::float32)),
+    return kernel({tqllm::mlx_backend::contig_rc(mx::astype(act, mx::float32)), tqllm::mlx_backend::contig_rc(mx::astype(ids, mx::uint32)),
+                   tqllm::mlx_backend::contig_rc(mx::astype(wts, mx::float32)), down.weight,
+                   tqllm::mlx_backend::contig_rc(mx::astype(shared_out, mx::float32)),
                    kquant_grid_array(), kquant_levels_array()},
                   {{n, O}}, {mx::float32}, {groups * 32 * kSG, n, 1}, {32 * kSG, 1, 1},
                   {{"O", O}, {"K", K}, {"TOPK", topk}, {"SG", kSG}, {"TO", kTO},
@@ -373,13 +374,13 @@ inline bool qwen4_pack_nax_experts(Qwen4ExpertBank& bank, bool drop_source = tru
     }
     ((device uint2*)OUT)[((size_t(e) * uint(BLOCKS) + blk) * uint(STEPS) + ks) * 32u + lane] = out_w;
 )METAL");
-    auto words = kernel({mx::contiguous(bank.weight)}, {{E, blocks, steps, 32, 2}}, {mx::uint32},
+    auto words = kernel({tqllm::mlx_backend::contig_rc(bank.weight)}, {{E, blocks, steps, 32, 2}}, {mx::uint32},
                         {steps * 32, blocks, E}, {std::min(256, steps * 32), 1, 1},
                         {{"O", O}, {"K", K}, {"BLOCKS", blocks}, {"STEPS", steps}},
                         std::nullopt, false, mx::Device(mx::Device::gpu))[0];
     auto lay = [&](const mx::array& a) {
         auto v = a.dtype() == mx::uint8 ? a : mx::view(a, mx::uint16);
-        return mx::contiguous(mx::transpose(mx::reshape(v, {E, blocks, 32, gpr}), {0, 1, 3, 2}));
+        return tqllm::mlx_backend::contig_rc(mx::transpose(mx::reshape(v, {E, blocks, 32, gpr}), {0, 1, 3, 2}));
     };
     bank.nax_words = std::move(words);
     bank.nax_scales = lay(*bank.scales);
@@ -410,7 +411,7 @@ inline mlx::core::array qwen4_moe_nax_gu(const mlx::core::array& x, const mlx::c
     const int split = (gpr % 2 == 0 && O / 32 < 256) ? 2 : 1;
     const int blocks = O / 32;
     const mx::Dtype stype = mxfp4 ? mx::uint8 : mx::uint16;
-    auto x16 = x.dtype() == mx::float16 ? mx::contiguous(x) : mx::contiguous(mx::astype(x, mx::float16));
+    auto x16 = x.dtype() == mx::float16 ? tqllm::mlx_backend::contig_rc(x) : tqllm::mlx_backend::contig_rc(mx::astype(x, mx::float16));
     auto gb = mxfp4 ? *gate.nax_scales : *gate.nax_biases;
     auto ub = mxfp4 ? *up.nax_scales : *up.nax_biases;
     static auto kernel = mx::fast::metal_kernel(
@@ -499,7 +500,7 @@ inline mlx::core::array qwen4_moe_nax_gu(const mlx::core::array& x, const mlx::c
     }
 )METAL",
         q4_moe_detail::nax_header());
-    return kernel({std::move(x16), mx::contiguous(mx::astype(ids, mx::uint32)),
+    return kernel({std::move(x16), tqllm::mlx_backend::contig_rc(mx::astype(ids, mx::uint32)),
                    *gate.nax_words, *gate.nax_scales, gb,
                    *up.nax_words, *up.nax_scales, ub},
                   {{n, topk, O}}, {mx::float16},
@@ -520,9 +521,9 @@ inline mlx::core::array qwen4_moe_nax_down_combine(const mlx::core::array& act, 
         throw std::invalid_argument("qwen4_moe_nax_down_combine: missing NAX bank or shape mismatch");
     const bool mxfp4 = down.mode == "mxfp4";
     const int blocks = O / 32;
-    auto act16 = act.dtype() == mx::float16 ? mx::contiguous(act) : mx::contiguous(mx::astype(act, mx::float16));
+    auto act16 = act.dtype() == mx::float16 ? tqllm::mlx_backend::contig_rc(act) : tqllm::mlx_backend::contig_rc(mx::astype(act, mx::float16));
     auto db = mxfp4 ? *down.nax_scales : *down.nax_biases;
-    auto sw_arr = shared_w ? mx::contiguous(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))
+    auto sw_arr = shared_w ? tqllm::mlx_backend::contig_rc(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))
                            : shape_constant("q4_moe_sw1", {1}, [] { return mx::ones({1}, mx::float32); });
     static auto kernel = mx::fast::metal_kernel(
         "tqllm_q4_moe_nax_down_combine", {"ACT", "IDS", "WTS", "DW", "DS", "DB", "SH", "SW"}, {"Y"}, R"METAL(
@@ -609,10 +610,10 @@ inline mlx::core::array qwen4_moe_nax_down_combine(const mlx::core::array& act, 
     }
 )METAL",
         q4_moe_detail::nax_header());
-    return kernel({std::move(act16), mx::contiguous(mx::astype(ids, mx::uint32)),
-                   mx::contiguous(mx::astype(wts, mx::float32)),
+    return kernel({std::move(act16), tqllm::mlx_backend::contig_rc(mx::astype(ids, mx::uint32)),
+                   tqllm::mlx_backend::contig_rc(mx::astype(wts, mx::float32)),
                    *down.nax_words, *down.nax_scales, db,
-                   mx::contiguous(mx::astype(shared_out, mx::float32)), sw_arr},
+                   tqllm::mlx_backend::contig_rc(mx::astype(shared_out, mx::float32)), sw_arr},
                   {{n, O}}, {mx::float32},
                   {blocks * 256, n, 1}, {256, 1, 1},
                   {{"K", K}, {"O", O}, {"BLOCKS", blocks}, {"GS", down.group},
@@ -628,7 +629,7 @@ inline mlx::core::array qwen4_moe_nax_prefill(const mlx::core::array& x, const m
                                               const Qwen4ExpertBank& gate, const Qwen4ExpertBank& up,
                                               const Qwen4ExpertBank& down, const mlx::core::array& shared_out,
                                               const std::optional<mlx::core::array>& shared_w = std::nullopt,
-                                              bool out_f16 = false) {
+                                              bool out_f16 = false, int impl_mode = -1) {
     namespace mx = mlx::core;
     const int n = x.shape(0), topk = ids.shape(1), K = x.shape(1), O_mid = gate.rows, O_out = down.rows;
     const int E = gate.nax_words->shape(0), P = n * topk;
@@ -668,7 +669,7 @@ inline mlx::core::array qwen4_moe_nax_prefill(const mlx::core::array& x, const m
     }
     if (tid == 255u) NTILES[0] = off + my_nt;
 )METAL");
-    auto tr = tiles_kernel({kernel_rows(P), mx::contiguous(mx::astype(grp.ids, mx::uint32))},
+    auto tr = tiles_kernel({kernel_rows(P), tqllm::mlx_backend::contig_rc(mx::astype(grp.ids, mx::uint32))},
                            {{max_tiles, 3}, {1}}, {mx::uint32, mx::uint32},
                            {256, 1, 1}, {256, 1, 1}, {{"E", E}, {"TM", TM}},
                            std::nullopt, false, mx::Device(mx::Device::gpu));
@@ -676,24 +677,11 @@ inline mlx::core::array qwen4_moe_nax_prefill(const mlx::core::array& x, const m
 
     const bool mxfp4 = gate.mode == "mxfp4";
     const mx::Dtype stype = mxfp4 ? mx::uint8 : mx::uint16;
-    auto x16 = x.dtype() == mx::float16 ? mx::contiguous(x) : mx::contiguous(mx::astype(x, mx::float16));
+    const int x_mode = x.dtype() == mx::float16 ? 1 : (x.dtype() == mx::bfloat16 ? 2 : 0);
+    auto x_in = (x_mode != 0 || x.dtype() == mx::float32) ? tqllm::mlx_backend::contig_rc(x) : tqllm::mlx_backend::contig_rc(mx::astype(x, mx::float32));
     auto gb = mxfp4 ? *gate.nax_scales : *gate.nax_biases;
     auto ub = mxfp4 ? *up.nax_scales : *up.nax_biases;
     auto db = mxfp4 ? *down.nax_scales : *down.nax_biases;
-
-    static auto gather_kernel = mx::fast::metal_kernel(
-        "tqllm_q4_moe_nax_gather", {"TQ_ROWS", "X", "ORDER"}, {"XG"}, R"METAL(
-    const uint P = uint(TQ_ROWS[0]), K4 = uint(K) / 4u;
-    const uint i = thread_position_in_grid.x;
-    if (i >= (P + 64u) * K4) return;
-    const uint p = i / K4, c = i % K4;
-    ((device half4*)XG)[i] = p < P ? ((const device half4*)X)[size_t(ORDER[p] / uint(TOPK)) * K4 + c] : half4(0.0h);
-)METAL");
-    auto xg = gather_kernel({kernel_rows(P), std::move(x16), grp.order},
-                            {{P + 64, K}}, {mx::float16},
-                            {(P + 64) * (K / 4), 1, 1}, {256, 1, 1},
-                            {{"K", K}, {"TOPK", topk}},
-                            std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 
     static const std::string kPrefillHelper = q4_moe_detail::nax_header() + R"METAL(
 template <bool MXFP4, uint GS>
@@ -748,30 +736,36 @@ inline void q4n_stage_k32(uint2 w0, uint2 w1, const device uchar* S, const devic
 }
 )METAL";
 
-    static auto gu_kernel = mx::fast::metal_kernel(
-        "tqllm_q4_moe_nax_prefill_gu_sg", {"TQ_ROWS", "XG", "TILES", "NTILES", "WG", "SG", "BG", "WU", "SU", "BU"}, {"ACT"}, R"METAL(
+    static const std::string kFp16Gemm = R"METAL(
     const uint ti = threadgroup_position_in_grid.x;
     if (ti >= NTILES[0]) return;
     const uint P = uint(TQ_ROWS[0]);
-    const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = sg * 32u + lane;
+    const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint e = TILES[ti * 3u + 0u], s0 = TILES[ti * 3u + 1u], tm = TILES[ti * 3u + 2u];
-    const uint blk = threadgroup_position_in_grid.y;
+    const uint blk = IS_DN ? (threadgroup_position_in_grid.y * 2u + sg) : threadgroup_position_in_grid.y;
     const uint fm = ((lane >> 2) & 4u) | ((lane >> 1) & 3u), fn = (((lane >> 2) & 2u) | (lane & 1u)) * 4u;
-
-    threadgroup half stage[2 * 2 * 1024];  // 4 KB private double buffer per simdgroup; reused as 64x32 gate_sh floats
-    threadgroup half lvl[MXFP4 ? 16 : 1];
-    if (MXFP4 && tid < 16u) lvl[tid] = Q4N_MXFP4[tid];
-    if (MXFP4) threadgroup_barrier(mem_flags::mem_threadgroup);
-
     typedef typename metal::conditional<MXFP4, uchar, ushort>::type ST;
     const size_t woff = (size_t(e) * uint(BLOCKS) + blk) * (uint(K) / 16u) * 32u + lane;
     const size_t soff = (size_t(e) * uint(BLOCKS) + blk) * (uint(K) / uint(GS)) * 32u;
+#if IS_DN
+    const device uint2* Wp = (const device uint2*)WG + woff;
+    const device uchar* Sp = (const device uchar*)((const device ST*)SG + soff);
+    const device uchar* Bp = (const device uchar*)((const device ST*)BG + soff);
+#else
     const device uint2* Wp = (const device uint2*)(sg ? WU : WG) + woff;
     const device uchar* Sp = (const device uchar*)((const device ST*)(sg ? SU : SG) + soff);
     const device uchar* Bp = (const device uchar*)((const device ST*)(sg ? BU : BG) + soff);
+#endif
+    threadgroup half lvl[MXFP4 ? 16 : 1];
+    if (MXFP4) {
+        const uint ut = sg * 32u + lane;
+        if (ut < 16u) lvl[ut] = Q4N_MXFP4[ut];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup half stage[2 * 2 * 1024];
+    threadgroup float* gate_sh = reinterpret_cast<threadgroup float*>(stage);
     threadgroup half* my_stage = stage + sg * 2048u;
     const uint STEPS = uint(K) / 32u;
-
     auto run_r = [&](auto rc) {
         constexpr ushort R = decltype(rc)::value;
         constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(R, 32, 32, false, false, false,
@@ -784,7 +778,6 @@ inline void q4n_stage_k32(uint2 w0, uint2 w1, const device uchar* S, const devic
         auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a.template slice<32, R>(0, 0))>,
                                                                  metal::remove_addrspace_t<decltype(b0)>, float>();
         for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
-
         uint2 w0 = Wp[0], w1 = Wp[32];
         for (uint st = 0u; st < STEPS; ++st) {
             const uint buf = st & 1u;
@@ -794,7 +787,14 @@ inline void q4n_stage_k32(uint2 w0, uint2 w1, const device uchar* S, const devic
             auto as = a.template slice<32, R>(int(st) * 32, 0);
             if (buf) op.run(as, b1, acc); else op.run(as, b0, acc);
         }
-        threadgroup float* gate_sh = reinterpret_cast<threadgroup float*>(stage);
+#if IS_DN
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto idx = acc.get_multidimensional_index(i);
+            const uint r = uint(idx[1]), c = uint(idx[0]);
+            if (r < tm) OUT[size_t(s0 + r) * uint(N) + blk * 32u + c] = half(acc[i]);
+        }
+#else
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             for (ushort i = 0; i < acc.get_capacity(); ++i) {
@@ -811,93 +811,233 @@ inline void q4n_stage_k32(uint2 w0, uint2 w1, const device uchar* S, const devic
                 const uint r = uint(idx[1]), c = uint(idx[0]);
                 if (r < tm) {
                     const float gv = gate_sh[r * 32u + c];
-                    const float sil = gv / (1.0f + metal::exp(-gv));
-                    ACT[size_t(s0 + r) * uint(N) + blk * 32u + c] = half(sil * acc[i]);
+                    OUT[size_t(s0 + r) * uint(N) + blk * 32u + c] = half((gv / (1.0f + metal::exp(-gv))) * acc[i]);
                 } else if (s0 + r >= P) {
-                    ACT[size_t(s0 + r) * uint(N) + blk * 32u + c] = half(0.0h);
+                    OUT[size_t(s0 + r) * uint(N) + blk * 32u + c] = half(0.0h);
                 }
             }
         }
+#endif
     };
     if (tm <= 8u) run_r(metal::integral_constant<ushort, 8>{});
     else if (tm <= 16u) run_r(metal::integral_constant<ushort, 16>{});
     else if (tm <= 32u) run_r(metal::integral_constant<ushort, 32>{});
     else run_r(metal::integral_constant<ushort, 64>{});
-)METAL",
-        kPrefillHelper);
-    auto act = gu_kernel({kernel_rows(P), std::move(xg), tiles, ntiles,
-                          *gate.nax_words, *gate.nax_scales, gb,
-                          *up.nax_words, *up.nax_scales, ub},
-                         {{P + 64, O_mid}}, {mx::float16},
-                         {max_tiles * 64, O_mid / 32, 1}, {64, 1, 1},
-                         {{"K", K}, {"N", O_mid}, {"BLOCKS", O_mid / 32}, {"GS", gate.group}, {"MXFP4", int(mxfp4)}},
-                         std::nullopt, false, mx::Device(mx::Device::gpu))[0];
-
-    static auto dn_kernel = mx::fast::metal_kernel(
-        "tqllm_q4_moe_nax_prefill_dn_sg", {"ACT", "TILES", "NTILES", "DW", "DS", "DB"}, {"DN"}, R"METAL(
+)METAL";
+    static auto gather_kernel = mx::fast::metal_kernel(
+        "tqllm_q4_moe_nax_gather", {"TQ_ROWS", "X", "ORDER"}, {"XG"}, R"METAL(
+    const uint P = uint(TQ_ROWS[0]), K4 = uint(K) / 4u;
+    const uint i = thread_position_in_grid.x;
+    if (i >= (P + 64u) * K4) return;
+    const uint p = i / K4, c = i % K4;
+    half4 v = half4(0.0h);
+    if (p < P) {
+        const size_t idx = size_t(ORDER[p] / uint(TOPK)) * K4 + c;
+        if (XMODE == 1) {
+            v = ((const device half4*)X)[idx];
+        } else if (XMODE == 2) {
+            const ushort4 u = ((const device ushort4*)X)[idx];
+            v = half4(float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
+                             as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16)));
+        } else {
+            v = half4(((const device float4*)X)[idx]);
+        }
+    }
+    ((device half4*)XG)[i] = v;
+)METAL");
+    auto xg = gather_kernel({kernel_rows(P), std::move(x_in), grp.order},
+                            {{P + 64, K}}, {mx::float16},
+                            {(P + 64) * (K / 4), 1, 1}, {256, 1, 1},
+                            {{"K", K}, {"TOPK", topk}, {"XMODE", x_mode}},
+                            std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+    const bool can_v2 = (impl_mode > 0) && (O_mid % 64 == 0) && (O_out % 64 == 0) && (K % 64 == 0);
+    mx::array dn(0.0f);
+    if (can_v2) {
+        static const std::string kCommonHdr = q4_moe_detail::nax_header() + R"METAL(
+#define V2_LD(PTR_W, PTR_S, PTR_B, WBASE, SBASE, STEP, WQ, SQ0, SQ1, BQ0, BQ1) \
+    for (short it = 0; it < 2; ++it) {                                           \
+        const uint u = tid + uint(it) * 128u;                                    \
+        const uint kstep = uint(STEP) * 4u + ((u >> 5) & 3u);                    \
+        const uint fn4 = ((u >> 2) & 2u) | (u & 1u);                             \
+        const uint g = (kstep * 16u) / uint(GS);                                 \
+        WQ[it] = (PTR_W)[WBASE[it] + size_t(kstep) * 32u];                       \
+        SQ0[it] = *(const device ST4*)((PTR_S) + SBASE[it] + g * 32u + fn4 * 4u); \
+        SQ1[it] = *(const device ST4*)((PTR_S) + SBASE[it] + g * 32u + 16u + fn4 * 4u); \
+        if (!MXFP4) {                                                            \
+            BQ0[it] = *(const device ushort4*)((const device ushort*)(PTR_B) + SBASE[it] + g * 32u + fn4 * 4u); \
+            BQ1[it] = *(const device ushort4*)((const device ushort*)(PTR_B) + SBASE[it] + g * 32u + 16u + fn4 * 4u); \
+        }                                                                        \
+    }
+#define V2_DEQ(STG, WQ, SQ0, SQ1, BQ0, BQ1)                                      \
+    for (short it = 0; it < 2; ++it) {                                           \
+        const uint u = tid + uint(it) * 128u;                                    \
+        const uint l = u & 31u, kq = (u >> 5) & 3u, bl = u >> 7;                 \
+        const uint fm = ((l >> 2) & 4u) | ((l >> 1) & 3u), fn4 = ((l >> 2) & 2u) | (l & 1u); \
+        const uint2 w = WQ[it];                                                  \
+        half4 xl, xh, yl, yh;                                                    \
+        if (MXFP4) {                                                             \
+            const float4 s0 = q4n_e8m0x4(uchar4(SQ0[it])), s1 = q4n_e8m0x4(uchar4(SQ1[it])); \
+            for (short p = 0; p < 4; ++p) {                                      \
+                xl[p] = half(float(lvl[(w.x >> (4 * p)) & 15u]) * s0[p]);        \
+                xh[p] = half(float(lvl[(w.x >> (4 * p + 16)) & 15u]) * s0[p]);   \
+                yl[p] = half(float(lvl[(w.y >> (4 * p)) & 15u]) * s1[p]);        \
+                yh[p] = half(float(lvl[(w.y >> (4 * p + 16)) & 15u]) * s1[p]);   \
+            }                                                                    \
+        } else {                                                                 \
+            const float4 s0 = q4n_bf16x4(ushort4(SQ0[it])), s1 = q4n_bf16x4(ushort4(SQ1[it])); \
+            const float4 c0 = q4n_bf16x4(BQ0[it]), c1 = q4n_bf16x4(BQ1[it]);     \
+            for (short p = 0; p < 4; ++p) {                                      \
+                xl[p] = half(fma(float((w.x >> (4 * p)) & 15u), s0[p], c0[p]));  \
+                xh[p] = half(fma(float((w.x >> (4 * p + 16)) & 15u), s0[p], c0[p])); \
+                yl[p] = half(fma(float((w.y >> (4 * p)) & 15u), s1[p], c1[p]));  \
+                yh[p] = half(fma(float((w.y >> (4 * p + 16)) & 15u), s1[p], c1[p])); \
+            }                                                                    \
+        }                                                                        \
+        threadgroup half* dst = (STG) + (kq * 16u + fm) * 64u + bl * 32u + fn4 * 4u; \
+        *(threadgroup half4*)dst = xl; *(threadgroup half4*)(dst + 16u) = yl;    \
+        *(threadgroup half4*)(dst + 512u) = xh; *(threadgroup half4*)(dst + 528u) = yh; \
+    }
+)METAL";
+        static auto gu_v2 = mx::fast::metal_kernel(
+            "tqllm_q4_moe_nax_prefill_gu_v2", {"TQ_ROWS", "XG", "TILES", "NTILES", "WG", "SG", "BG", "WU", "SU", "BU"}, {"OUT"}, R"METAL(
     const uint ti = threadgroup_position_in_grid.x;
     if (ti >= NTILES[0]) return;
+    const uint P = uint(TQ_ROWS[0]), tile_c = threadgroup_position_in_grid.y;
     const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = sg * 32u + lane;
     const uint e = TILES[ti * 3u + 0u], s0 = TILES[ti * 3u + 1u], tm = TILES[ti * 3u + 2u];
-    const uint blk = threadgroup_position_in_grid.y * 2u + sg;
-    const uint fm = ((lane >> 2) & 4u) | ((lane >> 1) & 3u), fn = (((lane >> 2) & 2u) | (lane & 1u)) * 4u;
-
-    threadgroup half stage[2 * 2 * 1024];  // 4 KB private double buffer per simdgroup (zero K-loop TG barriers)
+    const uint r0 = (sg >> 1) * 32u, col0 = (sg & 1u) * 32u;
+    const bool has_rows = r0 < tm;
+    typedef typename metal::conditional<MXFP4, uchar, ushort>::type ST;
+    typedef typename metal::conditional<MXFP4, uchar4, ushort4>::type ST4;
     threadgroup half lvl[MXFP4 ? 16 : 1];
     if (MXFP4 && tid < 16u) lvl[tid] = Q4N_MXFP4[tid];
     if (MXFP4) threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    threadgroup half stage[2 * 64 * 64];
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(32, 32, 64, false, false, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<1>> op;
+    auto a = metal::tensor((device half*)XG + (size_t(s0) + r0) * uint(K), metal::dextents<int, 2>{K, 32}, metal::array<int, 2>{1, K});
+    metal::tensor<threadgroup half, metal::dextents<int, 2>, metal::tensor_inline> btg(stage + col0, metal::dextents<int, 2>{64, 64}, metal::array<int, 2>{1, 64});
+    metal::tensor<threadgroup half, metal::dextents<int, 2>, metal::tensor_inline> btu(stage + 4096u + col0, metal::dextents<int, 2>{64, 64}, metal::array<int, 2>{1, 64});
+    auto bg = btg.template slice<32, 64>(0, 0), bu = btu.template slice<32, 64>(0, 0);
+    auto ag = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a.template slice<64, 32>(0, 0))>, metal::remove_addrspace_t<decltype(bg)>, float>();
+    auto au = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a.template slice<64, 32>(0, 0))>, metal::remove_addrspace_t<decltype(bu)>, float>();
+    for (ushort i = 0; i < ag.get_capacity(); ++i) { ag[i] = 0.0f; au[i] = 0.0f; }
+    size_t wb[2], sb[2];
+    for (short it = 0; it < 2; ++it) {
+        const uint u = tid + uint(it) * 128u, cur_blk = tile_c * 2u + (u >> 7);
+        wb[it] = (size_t(e) * uint(BLOCKS) + cur_blk) * (uint(K) / 16u) * 32u + (u & 31u);
+        sb[it] = (size_t(e) * uint(BLOCKS) + cur_blk) * (uint(K) / uint(GS)) * 32u;
+    }
+    const device uint2 *Wg = (const device uint2*)WG, *Wu = (const device uint2*)WU;
+    const device ST *Sg = (const device ST*)SG, *Su = (const device ST*)SU;
+    uint2 wq[2]; ST4 sq0[2], sq1[2]; ushort4 bq0[2], bq1[2];
+    const uint STEPS = uint(K) / 64u;
+    V2_LD(Wg, Sg, BG, wb, sb, 0, wq, sq0, sq1, bq0, bq1)
+    V2_DEQ(stage, wq, sq0, sq1, bq0, bq1)
+    V2_LD(Wu, Su, BU, wb, sb, 0, wq, sq0, sq1, bq0, bq1)
+    for (uint st = 0u; st < STEPS; ++st) {
+        V2_DEQ(stage + 4096u, wq, sq0, sq1, bq0, bq1)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (st + 1u < STEPS) { V2_LD(Wg, Sg, BG, wb, sb, st + 1u, wq, sq0, sq1, bq0, bq1) }
+        if (has_rows) { auto as = a.template slice<64, 32>(int(st) * 64, 0); op.run(as, bg, ag); op.run(as, bu, au); }
+        if (st + 1u < STEPS) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            V2_DEQ(stage, wq, sq0, sq1, bq0, bq1)
+            V2_LD(Wu, Su, BU, wb, sb, st + 1u, wq, sq0, sq1, bq0, bq1)
+        }
+    }
+    for (ushort i = 0; i < ag.get_capacity(); ++i) {
+        if (!ag.is_valid_element(i)) continue;
+        const auto idx = ag.get_multidimensional_index(i);
+        const uint r = r0 + uint(idx[1]), c = tile_c * 64u + col0 + uint(idx[0]);
+        if (r < tm) {
+            const float gv = ag[i];
+            OUT[size_t(s0 + r) * uint(N) + c] = half((gv / (1.0f + metal::exp(-gv))) * au[i]);
+        } else if (s0 + r >= P) OUT[size_t(s0 + r) * uint(N) + c] = half(0.0h);
+    }
+)METAL", kCommonHdr);
+        static auto dn_v2 = mx::fast::metal_kernel(
+            "tqllm_q4_moe_nax_prefill_dn_v2", {"TQ_ROWS", "XG", "TILES", "NTILES", "WG", "SG", "BG"}, {"OUT"}, R"METAL(
+    const uint ti = threadgroup_position_in_grid.x;
+    if (ti >= NTILES[0]) return;
+    const uint tile_c = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = sg * 32u + lane;
+    const uint e = TILES[ti * 3u + 0u], s0 = TILES[ti * 3u + 1u], tm = TILES[ti * 3u + 2u];
+    const uint r0 = (sg >> 1) * 32u, col0 = (sg & 1u) * 32u;
+    const bool has_rows = r0 < tm;
     typedef typename metal::conditional<MXFP4, uchar, ushort>::type ST;
-    const size_t woff = (size_t(e) * uint(BLOCKS) + blk) * (uint(K) / 16u) * 32u + lane;
-    const size_t soff = (size_t(e) * uint(BLOCKS) + blk) * (uint(K) / uint(GS)) * 32u;
-    const device uint2* Wp = (const device uint2*)DW + woff;
-    const device uchar* Sp = (const device uchar*)((const device ST*)DS + soff);
-    const device uchar* Bp = (const device uchar*)((const device ST*)DB + soff);
-    threadgroup half* my_stage = stage + sg * 2048u;
-    const uint STEPS = uint(K) / 32u;
+    typedef typename metal::conditional<MXFP4, uchar4, ushort4>::type ST4;
+    threadgroup half lvl[MXFP4 ? 16 : 1];
+    if (MXFP4 && tid < 16u) lvl[tid] = Q4N_MXFP4[tid];
+    if (MXFP4) threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup half stage[2 * 64 * 64];
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(32, 32, 64, false, false, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<1>> op;
+    auto a = metal::tensor((device half*)XG + (size_t(s0) + r0) * uint(K), metal::dextents<int, 2>{K, 32}, metal::array<int, 2>{1, K});
+    metal::tensor<threadgroup half, metal::dextents<int, 2>, metal::tensor_inline> bt0(stage + col0, metal::dextents<int, 2>{64, 64}, metal::array<int, 2>{1, 64});
+    metal::tensor<threadgroup half, metal::dextents<int, 2>, metal::tensor_inline> bt1(stage + 4096u + col0, metal::dextents<int, 2>{64, 64}, metal::array<int, 2>{1, 64});
+    auto b0 = bt0.template slice<32, 64>(0, 0), b1 = bt1.template slice<32, 64>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a.template slice<64, 32>(0, 0))>, metal::remove_addrspace_t<decltype(b0)>, float>();
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    size_t wb[2], sb[2];
+    for (short it = 0; it < 2; ++it) {
+        const uint u = tid + uint(it) * 128u, cur_blk = tile_c * 2u + (u >> 7);
+        wb[it] = (size_t(e) * uint(BLOCKS) + cur_blk) * (uint(K) / 16u) * 32u + (u & 31u);
+        sb[it] = (size_t(e) * uint(BLOCKS) + cur_blk) * (uint(K) / uint(GS)) * 32u;
+    }
+    const device uint2* Wp = (const device uint2*)WG;
+    const device ST* Sp = (const device ST*)SG;
+    uint2 wq[2]; ST4 sq0[2], sq1[2]; ushort4 bq0[2], bq1[2];
+    const uint STEPS = uint(K) / 64u;
+    V2_LD(Wp, Sp, BG, wb, sb, 0, wq, sq0, sq1, bq0, bq1)
+    for (uint st = 0u; st < STEPS; ++st) {
+        const uint buf = st & 1u;
+        V2_DEQ(stage + buf * 4096u, wq, sq0, sq1, bq0, bq1)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (st + 1u < STEPS) { V2_LD(Wp, Sp, BG, wb, sb, st + 1u, wq, sq0, sq1, bq0, bq1) }
+        if (has_rows) { auto as = a.template slice<64, 32>(int(st) * 64, 0); if (buf) op.run(as, b1, acc); else op.run(as, b0, acc); }
+    }
+    if (!has_rows) return;
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto idx = acc.get_multidimensional_index(i);
+        const uint r = r0 + uint(idx[1]), c = tile_c * 64u + col0 + uint(idx[0]);
+        if (r < tm) OUT[size_t(s0 + r) * uint(N) + c] = half(acc[i]);
+    }
+)METAL", kCommonHdr);
+        auto act = gu_v2({kernel_rows(P), std::move(xg), tiles, ntiles, *gate.nax_words, *gate.nax_scales, gb,
+                          *up.nax_words, *up.nax_scales, ub},
+                         {{P + 64, O_mid}}, {mx::float16}, {max_tiles * 128, O_mid / 64, 1}, {128, 1, 1},
+                         {{"K", K}, {"N", O_mid}, {"BLOCKS", O_mid / 32}, {"GS", gate.group}, {"MXFP4", int(mxfp4)}},
+                         std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+        dn = dn_v2({kernel_rows(P), std::move(act), tiles, ntiles, *down.nax_words, *down.nax_scales, db},
+                   {{P, O_out}}, {mx::float16}, {max_tiles * 128, O_out / 64, 1}, {128, 1, 1},
+                   {{"K", O_mid}, {"N", O_out}, {"BLOCKS", O_out / 32}, {"GS", down.group}, {"MXFP4", int(mxfp4)}},
+                   std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+    } else {
+        static auto gu_kernel = mx::fast::metal_kernel(
+            "tqllm_q4_moe_nax_prefill_gu_sg", {"TQ_ROWS", "XG", "TILES", "NTILES", "WG", "SG", "BG", "WU", "SU", "BU"}, {"OUT"},
+            std::string("#define IS_DN 0\n") + kFp16Gemm, kPrefillHelper);
+        auto act = gu_kernel({kernel_rows(P), std::move(xg), tiles, ntiles,
+                              *gate.nax_words, *gate.nax_scales, gb,
+                              *up.nax_words, *up.nax_scales, ub},
+                             {{P + 64, O_mid}}, {mx::float16},
+                             {max_tiles * 64, O_mid / 32, 1}, {64, 1, 1},
+                             {{"K", K}, {"N", O_mid}, {"BLOCKS", O_mid / 32}, {"GS", gate.group}, {"MXFP4", int(mxfp4)}},
+                             std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+        static auto dn_kernel = mx::fast::metal_kernel(
+            "tqllm_q4_moe_nax_prefill_dn_sg", {"TQ_ROWS", "XG", "TILES", "NTILES", "WG", "SG", "BG"}, {"OUT"},
+            std::string("#define IS_DN 1\n") + kFp16Gemm, kPrefillHelper);
+        dn = dn_kernel({kernel_rows(P), std::move(act), tiles, ntiles, *down.nax_words, *down.nax_scales, db},
+                       {{P, O_out}}, {mx::float16},
+                       {max_tiles * 64, O_out / 64, 1}, {64, 1, 1},
+                       {{"K", O_mid}, {"N", O_out}, {"BLOCKS", O_out / 32}, {"GS", down.group}, {"MXFP4", int(mxfp4)}},
+                       std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+    }
 
-    auto run_r = [&](auto rc) {
-        constexpr ushort R = decltype(rc)::value;
-        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(R, 32, 32, false, false, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-        mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<1>> op;
-        auto a = metal::tensor((device half*)ACT + size_t(s0) * uint(K), metal::dextents<int, 2>{K, R}, metal::array<int, 2>{1, K});
-        metal::tensor<threadgroup half, metal::dextents<int, 2>, metal::tensor_inline> bt0(my_stage, metal::dextents<int, 2>{32, 32}, metal::array<int, 2>{1, 32});
-        metal::tensor<threadgroup half, metal::dextents<int, 2>, metal::tensor_inline> bt1(my_stage + 1024u, metal::dextents<int, 2>{32, 32}, metal::array<int, 2>{1, 32});
-        auto b0 = bt0.template slice<32, 32>(0, 0), b1 = bt1.template slice<32, 32>(0, 0);
-        auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a.template slice<32, R>(0, 0))>,
-                                                                 metal::remove_addrspace_t<decltype(b0)>, float>();
-        for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
-
-        uint2 w0 = Wp[0], w1 = Wp[32];
-        for (uint st = 0u; st < STEPS; ++st) {
-            const uint buf = st & 1u;
-            q4n_stage_k32<MXFP4, GS>(w0, w1, Sp, Bp, st, fm, fn, lvl, my_stage + buf * 1024u);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (st + 1u < STEPS) { w0 = Wp[(st + 1u) * 64u]; w1 = Wp[(st + 1u) * 64u + 32u]; }
-            auto as = a.template slice<32, R>(int(st) * 32, 0);
-            if (buf) op.run(as, b1, acc); else op.run(as, b0, acc);
-        }
-        for (ushort i = 0; i < acc.get_capacity(); ++i) {
-            if (!acc.is_valid_element(i)) continue;
-            const auto idx = acc.get_multidimensional_index(i);
-            const uint r = uint(idx[1]), c = uint(idx[0]);
-            if (r < tm) DN[size_t(s0 + r) * uint(N) + blk * 32u + c] = half(acc[i]);
-        }
-    };
-    if (tm <= 8u) run_r(metal::integral_constant<ushort, 8>{});
-    else if (tm <= 16u) run_r(metal::integral_constant<ushort, 16>{});
-    else if (tm <= 32u) run_r(metal::integral_constant<ushort, 32>{});
-    else run_r(metal::integral_constant<ushort, 64>{});
-)METAL",
-        kPrefillHelper);
-    auto dn = dn_kernel({std::move(act), tiles, ntiles, *down.nax_words, *down.nax_scales, db},
-                        {{P, O_out}}, {mx::float16},
-                        {max_tiles * 64, O_out / 64, 1}, {64, 1, 1},
-                        {{"K", O_mid}, {"N", O_out}, {"BLOCKS", O_out / 32}, {"GS", down.group}, {"MXFP4", int(mxfp4)}},
-                        std::nullopt, false, mx::Device(mx::Device::gpu))[0];
-
-    auto sw_arr = shared_w ? mx::contiguous(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))
+    auto sw_arr = shared_w ? tqllm::mlx_backend::contig_rc(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))
                            : shape_constant("q4_moe_sw1", {1}, [] { return mx::ones({1}, mx::float32); });
     static auto combine_kernel = mx::fast::metal_kernel(
         "tqllm_q4_moe_scatter_combine", {"TQ_ROWS", "DN", "RESTORE", "WTS", "SH", "SW"}, {"Y"}, R"METAL(
@@ -914,21 +1054,28 @@ inline void q4n_stage_k32(uint2 w0, uint2 w1, const device uchar* S, const devic
         acc = fma(dv, float4(wt), acc);
     }
     const float sw = HAS_SW ? SW[t] : 1.0f;
-    const float4 shv = SH_F16 ? float4(((const device half4*)SH)[i]) : ((const device float4*)SH)[i];
+    float4 shv;
+    if (SHMODE == 1) shv = float4(((const device half4*)SH)[i]);
+    else if (SHMODE == 2) {
+        const ushort4 u = ((const device ushort4*)SH)[i];
+        shv = float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
+                     as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
+    } else shv = ((const device float4*)SH)[i];
     const float4 yv = fma(shv, float4(sw), acc);
     if (OUT_F16) ((device half4*)Y)[i] = half4(yv);
     else ((device float4*)Y)[i] = yv;
 )METAL");
-    const bool sh_f16 = shared_out.dtype() == mx::float16;
-    auto sh_in = sh_f16 ? mx::contiguous(shared_out)
-                        : (shared_out.dtype() == mx::float32 ? mx::contiguous(shared_out) : mx::contiguous(mx::astype(shared_out, mx::float32)));
+    const int sh_mode = shared_out.dtype() == mx::float16 ? 1 : (shared_out.dtype() == mx::bfloat16 ? 2 : 0);
+    auto sh_in = (sh_mode != 0 || shared_out.dtype() == mx::float32)
+                     ? tqllm::mlx_backend::contig_rc(shared_out)
+                     : tqllm::mlx_backend::contig_rc(mx::astype(shared_out, mx::float32));
     const int total4 = n * (O_out / 4);
-    return combine_kernel({kernel_rows(n), dn, grp.restore, mx::contiguous(mx::astype(wts, mx::float32)),
+    return combine_kernel({kernel_rows(n), std::move(dn), grp.restore, tqllm::mlx_backend::contig_rc(mx::astype(wts, mx::float32)),
                            std::move(sh_in), sw_arr},
                           {{n, O_out}}, {out_f16 ? mx::float16 : mx::float32},
                           {total4, 1, 1}, {std::min(256, total4), 1, 1},
                           {{"O4", O_out / 4}, {"TOPK", topk}, {"HAS_SW", int(shared_w.has_value())},
-                           {"SH_F16", int(sh_f16)}, {"OUT_F16", int(out_f16)}},
+                           {"SHMODE", sh_mode}, {"OUT_F16", int(out_f16)}},
                           std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 
@@ -945,7 +1092,7 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
         O_mid % 64 != 0 || O_out % 128 != 0 || K % 128 != 0 || (K / 2) % gate.group != 0)
         throw std::invalid_argument("qwen4_moe_nax_grouped: unsupported shape or missing NAX bank");
 
-    auto ids_u32 = ids.dtype() == mx::uint32 ? mx::contiguous(ids) : mx::contiguous(mx::astype(ids, mx::uint32));
+    auto ids_u32 = ids.dtype() == mx::uint32 ? tqllm::mlx_backend::contig_rc(ids) : tqllm::mlx_backend::contig_rc(mx::astype(ids, mx::uint32));
     static auto group_kernel = mx::fast::metal_kernel(
         "tqllm_q4_moe_nax_group16", {"TQ_ROWS", "IDS"}, {"UE", "UC", "UP", "NU"}, R"METAL(
     const int P = TQ_ROWS[0];
@@ -978,7 +1125,7 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
 
     const bool mxfp4 = gate.mode == "mxfp4";
     const mx::Dtype stype = mxfp4 ? mx::uint8 : mx::uint16;
-    auto x16 = x.dtype() == mx::float16 ? mx::contiguous(x) : mx::contiguous(mx::astype(x, mx::float16));
+    auto x16 = x.dtype() == mx::float16 ? tqllm::mlx_backend::contig_rc(x) : tqllm::mlx_backend::contig_rc(mx::astype(x, mx::float16));
     auto gb = mxfp4 ? *gate.nax_scales : *gate.nax_biases;
     auto ub = mxfp4 ? *up.nax_scales : *up.nax_biases;
     auto db = mxfp4 ? *down.nax_scales : *down.nax_biases;
@@ -1225,7 +1372,7 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
                          {"ST", stype}, {"MXFP4", int(mxfp4)}},
                         std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 
-    auto sw_arr = shared_w ? mx::contiguous(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))
+    auto sw_arr = shared_w ? tqllm::mlx_backend::contig_rc(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))
                            : shape_constant("q4_moe_sw1", {1}, [] { return mx::ones({1}, mx::float32); });
     static auto combine_kernel = mx::fast::metal_kernel(
         "tqllm_q4_moe_nax_grouped_combine", {"TQ_ROWS", "DN", "WTS", "SH", "SW"}, {"Y"}, R"METAL(
@@ -1246,9 +1393,9 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
     ((device float4*)Y)[i] = fma(shv, float4(sw), acc);
 )METAL");
     const int total4 = n * (O_out / 4);
-    auto wts_f32 = wts.dtype() == mx::float32 ? mx::contiguous(wts) : mx::contiguous(mx::astype(wts, mx::float32));
+    auto wts_f32 = wts.dtype() == mx::float32 ? tqllm::mlx_backend::contig_rc(wts) : tqllm::mlx_backend::contig_rc(mx::astype(wts, mx::float32));
     return combine_kernel({kernel_rows(n), dn, std::move(wts_f32),
-                           mx::contiguous(mx::astype(shared_out, mx::float32)), sw_arr},
+                           tqllm::mlx_backend::contig_rc(mx::astype(shared_out, mx::float32)), sw_arr},
                           {{n, O_out}}, {mx::float32},
                           {total4, 1, 1}, {std::min(256, total4), 1, 1},
                           {{"O4", O_out / 4}, {"TOPK", topk}, {"HAS_SW", int(shared_w.has_value())}},
@@ -1299,7 +1446,7 @@ inline Qwen4MoePrefillPlan qwen4_moe_mlx_prefill_plan(const mlx::core::array& id
     }
     if (tid == 255u) NTILES[0] = off + my_nt;
 )METAL");
-    auto tr = tiles_kernel({kernel_rows(P), mx::contiguous(mx::astype(grp.ids, mx::uint32))},
+    auto tr = tiles_kernel({kernel_rows(P), tqllm::mlx_backend::contig_rc(mx::astype(grp.ids, mx::uint32))},
                            {{max_tiles, 3}, {1}}, {mx::uint32, mx::uint32},
                            {256, 1, 1}, {256, 1, 1}, {{"E", E}, },
                            std::nullopt, false, mx::Device(mx::Device::gpu));
@@ -1315,7 +1462,7 @@ inline mlx::core::array qwen4_moe_mlx_prefill_gu(const mlx::core::array& x, cons
     const auto& ntiles = pl.ntiles;
     const bool mxfp4 = gate.mode == "mxfp4";
     const mx::Dtype stype = mxfp4 ? mx::uint8 : mx::uint16;
-    auto x16 = x.dtype() == mx::float16 ? mx::contiguous(x) : mx::contiguous(mx::astype(x, mx::float16));
+    auto x16 = x.dtype() == mx::float16 ? tqllm::mlx_backend::contig_rc(x) : tqllm::mlx_backend::contig_rc(mx::astype(x, mx::float16));
     auto gb = mxfp4 ? *gate.scales : *gate.biases;
     auto ub = mxfp4 ? *up.scales : *up.biases;
 
@@ -1563,7 +1710,7 @@ inline mlx::core::array qwen4_moe_mlx_prefill_combine(const mlx::core::array& dn
     namespace mx = mlx::core;
     const int n = pl.n, topk = pl.topk, O_out = dn.shape(1);
     const auto& grp = pl.grp;
-    auto sw_arr = shared_w ? mx::contiguous(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))
+    auto sw_arr = shared_w ? tqllm::mlx_backend::contig_rc(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))
                            : shape_constant("q4_moe_sw1", {1}, [] { return mx::ones({1}, mx::float32); });
     static auto combine_kernel = mx::fast::metal_kernel(
         "tqllm_q4_moe_mlx_scatter_combine", {"TQ_ROWS", "DN", "RESTORE", "WTS", "SH", "SW"}, {"Y"}, R"METAL(
@@ -1584,8 +1731,8 @@ inline mlx::core::array qwen4_moe_mlx_prefill_combine(const mlx::core::array& dn
     ((device float4*)Y)[i] = fma(shv, float4(sw), acc);
 )METAL");
     const int total4 = n * (O_out / 4);
-    return combine_kernel({kernel_rows(n), dn, grp.restore, mx::contiguous(mx::astype(wts, mx::float32)),
-                           mx::contiguous(mx::astype(shared_out, mx::float32)), sw_arr},
+    return combine_kernel({kernel_rows(n), dn, grp.restore, tqllm::mlx_backend::contig_rc(mx::astype(wts, mx::float32)),
+                           tqllm::mlx_backend::contig_rc(mx::astype(shared_out, mx::float32)), sw_arr},
                           {{n, O_out}}, {mx::float32},
                           {total4, 1, 1}, {std::min(256, total4), 1, 1},
                           {{"O4", O_out / 4}, {"TOPK", topk}, {"HAS_SW", int(shared_w.has_value())}},
@@ -1621,9 +1768,9 @@ inline mlx::core::array qwen4_moe_grouped_u8(const mlx::core::array& x, const ml
 
     const bool mxfp4 = gate.mode == "mxfp4";
     const mx::Dtype stype = mxfp4 ? mx::uint8 : gate.scales->dtype();
-    auto x32 = mx::contiguous(mx::astype(x, mx::float32));
-    auto ids_u32 = ids.dtype() == mx::uint32 ? mx::contiguous(ids) : mx::contiguous(mx::astype(ids, mx::uint32));
-    auto wts_f32 = mx::contiguous(mx::astype(wts, mx::float32));
+    auto x32 = tqllm::mlx_backend::contig_rc(mx::astype(x, mx::float32));
+    auto ids_u32 = ids.dtype() == mx::uint32 ? tqllm::mlx_backend::contig_rc(ids) : tqllm::mlx_backend::contig_rc(mx::astype(ids, mx::uint32));
+    auto wts_f32 = tqllm::mlx_backend::contig_rc(mx::astype(wts, mx::float32));
 
     static auto group_kernel = mx::fast::metal_kernel(
         "tqllm_q4_moe_group_u8", {"TQ_ROWS", "IDS"}, {"UE", "UC", "UP", "NU"}, R"METAL(

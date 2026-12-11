@@ -1,4 +1,5 @@
 #include "kquant.hpp"
+#include "contig_rc.hpp"
 #include "gguf.hpp"
 #include <stdexcept>
 #include <string>
@@ -152,7 +153,7 @@ for (uint c = 0; c < uint(MCOLS); ++c) {
 }
 )METAL", kHeader);
     const int cols = m <= 1 ? 1 : m <= 2 ? 2 : 4;
-    return kernel({w.blocks, mx::contiguous(x), grid(), levels()}, {{m, rows}}, {mx::float32},
+    return kernel({w.blocks, tqllm::mlx_backend::contig_rc(x), grid(), levels()}, {{m, rows}}, {mx::float32},
                   {32, (rows + 1) / 2 * 2, (m + cols - 1) / cols}, {32, 2, 1},
                   {{"R", rows}, {"K", k}, {"M", m}, {"MCOLS", cols}, {"BE", elements}, {"BB", bytes}, {"TYPE", int(w.type)}},
                   std::nullopt, false, mx::Device(mx::Device::gpu))[0];

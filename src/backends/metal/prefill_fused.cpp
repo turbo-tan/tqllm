@@ -1,4 +1,5 @@
 #include "prefill_fused.hpp"
+#include "contig_rc.hpp"
 #include "shape_constants.hpp"
 #include "threadgroup_fit.hpp"
 #include <mlx/compile.h>
@@ -85,7 +86,7 @@ std::pair<mx::array, mx::array> rms_norm_bf16_pair(const mx::array& x, const mx:
     }
 )METAL");
     const int rows = x.shape(0), d = x.shape(1);
-    auto o = kernel({mx::contiguous(x), mx::contiguous(w), mx::array(eps)}, {x.shape(), x.shape()}, {mx::float32, mx::float16},
+    auto o = kernel({tqllm::mlx_backend::contig_rc(x), tqllm::mlx_backend::contig_rc(w), mx::array(eps)}, {x.shape(), x.shape()}, {mx::float32, mx::float16},
                     {rows * 1024, 1, 1}, {1024, 1, 1}, {{"D", d}, {"ROT", rotate}}, std::nullopt, false, mx::Device(mx::Device::gpu));
     return {o[0], o[1]};
 }
@@ -164,7 +165,7 @@ std::tuple<mx::array, mx::array, mx::array> rms_norm_bf16_pair_residual(const mx
     }
 )METAL");
     const int rows = x.shape(0), d = x.shape(1);
-    auto o = kernel({mx::contiguous(x), mx::contiguous(r), mx::contiguous(w), mx::array(eps)}, {x.shape(), x.shape(), x.shape()},
+    auto o = kernel({tqllm::mlx_backend::contig_rc(x), tqllm::mlx_backend::contig_rc(r), tqllm::mlx_backend::contig_rc(w), mx::array(eps)}, {x.shape(), x.shape(), x.shape()},
                     {mx::float32, mx::float32, mx::float16}, {rows * 1024, 1, 1}, {1024, 1, 1}, {{"D", d}, {"ROT", rotate}}, std::nullopt, false,
                     mx::Device(mx::Device::gpu));
     return {o[0], o[1], o[2]};
@@ -214,7 +215,7 @@ mx::array swiglu_pack16(const mx::array& gate_up) {
     *(device half4*)(out + (size_t)row * F + c) = h;
 )METAL");
     const int threads = rows * (f / 4);
-    return kernel({mx::contiguous(gate_up)}, {{rows, f}}, {mx::float16}, {(threads + 255) / 256 * 256, 1, 1}, {256, 1, 1},
+    return kernel({tqllm::mlx_backend::contig_rc(gate_up)}, {{rows, f}}, {mx::float16}, {(threads + 255) / 256 * 256, 1, 1}, {256, 1, 1},
                   {{"F", f}, {"ROWS", rows}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 
@@ -249,7 +250,7 @@ AttnQkNormRope attn_qk_norm_rope_reference(const mx::array& q_prod, const mx::ar
     auto v = mx::transpose(mx::reshape(round_product16(v_prod), {1, m, kvheads, hd}), {0, 2, 1, 3});
     q = bf(mx::fast::rope(q, rot, false, theta, 1.0f, mx::array(offset)));
     k = bf(mx::fast::rope(k, rot, false, theta, 1.0f, mx::array(offset)));
-    return {mx::contiguous(q), mx::contiguous(k), mx::contiguous(v), mx::contiguous(gate)};
+    return {tqllm::mlx_backend::contig_rc(q), tqllm::mlx_backend::contig_rc(k), tqllm::mlx_backend::contig_rc(v), tqllm::mlx_backend::contig_rc(gate)};
 }
 
 AttnQkNormRope attn_qk_norm_rope(const mx::array& q_prod, const mx::array& k_prod, const mx::array& v_prod,
@@ -361,9 +362,9 @@ AttnQkNormRope attn_qk_norm_rope(const mx::array& q_prod, const mx::array& k_pro
 )METAL");
     const int nqrows = m * heads, nkrows = m * kvheads;
     const int tg = ((hd + 4 - 1) / 4 + 31) / 32 * 32;  // ceil(hd/N_READS) rounded up to a simd multiple (hd=256 -> 64)
-    auto out = qk_kernel({mx::contiguous(q_prod), mx::contiguous(k_prod), mx::contiguous(q_norm_w),
-                          mx::contiguous(k_norm_w), mx::array(offset), mx::array(eps), mx::array(base),
-                          depth ? mx::contiguous(*depth) : shape_constant("ramp", {m}, [&] {return mx::arange(m, mx::int32);})},
+    auto out = qk_kernel({tqllm::mlx_backend::contig_rc(q_prod), tqllm::mlx_backend::contig_rc(k_prod), tqllm::mlx_backend::contig_rc(q_norm_w),
+                          tqllm::mlx_backend::contig_rc(k_norm_w), mx::array(offset), mx::array(eps), mx::array(base),
+                          depth ? tqllm::mlx_backend::contig_rc(*depth) : shape_constant("ramp", {m}, [&] {return mx::arange(m, mx::int32);})},
                          {{1, heads, m, hd}, {1, kvheads, m, hd}, {m, heads, hd}},
                          {mx::float32, mx::float32, mx::float32},
                          {(nqrows + nkrows) * tg, 1, 1}, {tg, 1, 1},
@@ -371,6 +372,6 @@ AttnQkNormRope attn_qk_norm_rope(const mx::array& q_prod, const mx::array& k_pro
                          std::nullopt, false, mx::Device(mx::Device::gpu));
     // v: round_product + the same reshape / transpose as the chain (a view-only op, bit identical)
     auto v = mx::transpose(mx::reshape(round_product16(v_prod), {1, m, kvheads, hd}), {0, 2, 1, 3});
-    return {out[0], out[1], mx::contiguous(v), out[2]};
+    return {out[0], out[1], tqllm::mlx_backend::contig_rc(v), out[2]};
 }
 }  // namespace tqllm::mlx_backend

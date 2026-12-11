@@ -1,4 +1,5 @@
 #include "nax_affine.hpp"
+#include "matrix_unit.hpp"
 #include <mlx/random.h>
 #include "tq4.hpp"
 #include "q6.hpp"
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 namespace mx = mlx::core;
@@ -635,13 +637,387 @@ bool run_hc_up_mix_prefill(int m, int hc, int hidden, int k, bool mxfp4, std::mt
     return ok;
 }
 
+bool run_non128_rows(int rows, int k, int group, std::mt19937& rng) {
+    const int gpr = k / group;
+    auto make = [&]() -> std::tuple<NaxAffine, std::vector<uint8_t>, std::vector<uint16_t>, std::vector<uint16_t>> {
+        std::vector<uint8_t> codes(size_t(rows) * k);
+        for (auto& c : codes) c = uint8_t(rng() & 15u);
+        std::uniform_real_distribution<float> sd(0.002f, 0.02f), bd(-0.2f, 0.2f);
+        std::vector<uint16_t> s(size_t(rows) * gpr), b(s.size());
+        for (size_t i = 0; i < s.size(); ++i) { s[i] = bf16_bits(sd(rng)); b[i] = bf16_bits(bd(rng)); }
+        auto w = nax_affine_load(nax_affine_pack(codes, s, b, rows, k, 4, group), rows, k, 4, group);
+        return {std::move(w), std::move(codes), std::move(s), std::move(b)};
+    };
+    auto [w, codes, s, b] = make();
+    auto [u, ucodes, us, ub] = make();
+    (void)ucodes; (void)us; (void)ub;
+
+    // 1. nax_affine_dequant bitwise
+    auto deq = mx::contiguous(nax_affine_dequant(w));
+    mx::eval(deq);
+    size_t bad_deq = 0;
+    const auto* dq = deq.data<mx::float16_t>();
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < k; ++c) {
+            const size_t g = size_t(r) * gpr + c / group;
+            const auto expect = mx::float16_t(std::fma(float(codes[size_t(r) * k + c]), bf16_value(s[g]), bf16_value(b[g])));
+            bad_deq += std::memcmp(&expect, &dq[size_t(r) * k + c], 2) != 0;
+        }
+    }
+
+    // 2. nax_affine_to_mlx
+    auto q = nax_affine_to_mlx(w);
+    auto cq = mx::contiguous(q.codes), sq = mx::contiguous(q.scales), bq = mx::contiguous(q.biases);
+    mx::eval(cq, sq, bq);
+    size_t bad_words = 0, bad_scales = 0;
+    for (size_t i = 0; i < size_t(rows) * k / 8; ++i) {
+        uint32_t want = 0;
+        for (int e = 0; e < 8; ++e) want |= uint32_t(codes[i * 8 + e]) << (4 * e);
+        bad_words += cq.data<uint32_t>()[i] != want;
+    }
+    for (size_t i = 0; i < s.size(); ++i) {
+        bad_scales += std::abs(float(sq.data<mx::float16_t>()[i]) - bf16_value(s[i])) > 3e-8f ||
+                      std::abs(float(bq.data<mx::float16_t>()[i]) - bf16_value(b[i])) > 3e-8f;
+    }
+
+    bool ok = (bad_deq == 0 && bad_words == 0 && bad_scales == 0);
+    std::uniform_real_distribution<float> xd(-2.0f, 2.0f);
+    for (int m : {1, 16, 24, 65}) {
+        std::vector<float> x(size_t(m) * k);
+        for (auto& v : x) v = float(mx::float16_t(xd(rng)));
+        auto X = mx::array(x.data(), {m, k}, mx::float32);
+        auto ref = rows_of(nax_affine_gemm(w, X, false));
+        auto qmm = rows_of(mx::astype(nax_affine_qmm(q, X), mx::float32));
+        double w_qmm = 0.0, peak = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            peak = std::max(peak, double(std::abs(ref[i])));
+            w_qmm = std::max(w_qmm, double(std::abs(ref[i] - qmm[i])));
+        }
+        const double rel_qmm = w_qmm / std::max(peak, 1e-6);
+        ok = ok && (rel_qmm < 2e-3);
+
+        if (m5_matrix_unit()) {
+            auto mm = rows_of(nax_affine_matmul(w, X, false, m == 24));
+            double w_mm = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) w_mm = std::max(w_mm, double(std::abs(ref[i] - mm[i])));
+            const double rel_mm = w_mm / std::max(peak, 1e-6);
+            ok = ok && (rel_mm < 2e-3);
+
+            if (m == 16) {
+                auto mm_inv = rows_of(nax_affine_matmul(w, X, false, false));
+                for (int r = 0; r < m; ++r) {
+                    auto one = rows_of(nax_affine_matmul(w, mx::array(x.data() + size_t(r) * k, {1, k}, mx::float32), false, false));
+                    if (std::memcmp(one.data(), &mm_inv[size_t(r) * rows], size_t(rows) * sizeof(float)) != 0) ok = false;
+                }
+                auto sw = rows_of(nax_affine_swiglu(w, u, X));
+                auto gv = rows_of(nax_affine_matmul(w, X, true)), uv = rows_of(nax_affine_matmul(u, X, true));
+                double w_sw = 0.0, p_sw = 0.0;
+                for (size_t i = 0; i < sw.size(); ++i) {
+                    const float act = bf16_value(bf16_bits(gv[i] / (1.0f + std::exp(-gv[i]))));
+                    const float rsw = float(mx::float16_t(bf16_value(bf16_bits(act * uv[i]))));
+                    if (std::isinf(rsw) && std::isinf(sw[i]) && (rsw > 0) == (sw[i] > 0)) continue;
+                    p_sw = std::max(p_sw, double(std::abs(rsw)));
+                    w_sw = std::max(w_sw, double(std::abs(rsw - sw[i])));
+                }
+                for (int r = 0; r < m; ++r) {
+                    auto one = rows_of(nax_affine_swiglu(w, u, mx::array(x.data() + size_t(r) * k, {1, k}, mx::float32)));
+                    if (std::memcmp(one.data(), &sw[size_t(r) * rows], size_t(rows) * sizeof(float)) != 0) ok = false;
+                }
+                ok = ok && (w_sw / std::max(p_sw, 1e-6) < 1e-2);
+            }
+
+            std::vector<float> gv_in(size_t(m) * rows);
+            for (auto& v : gv_in) v = float(mx::float16_t(xd(rng)));
+            auto G = mx::array(gv_in.data(), {m, rows}, mx::float32);
+            for (int ep : {0, 1, 2}) {
+                auto pf = rows_of(mx::astype(
+                    nax_affine_prefill(w, X, ep, ep ? std::optional<mx::array>(G) : std::nullopt, 32, 32, 4, 1, 1, 1),
+                    mx::float32));
+                double w_pf = 0.0, p_pf = 0.0;
+                for (size_t i = 0; i < pf.size(); ++i) {
+                    const float want = ep == 1 ? ref[i] * gv_in[i] / (1.0f + std::exp(-gv_in[i]))
+                                     : (ep == 2 ? ref[i] + gv_in[i] : ref[i]);
+                    p_pf = std::max(p_pf, double(std::abs(want)));
+                    w_pf = std::max(w_pf, double(std::abs(want - pf[i])));
+                }
+                ok = ok && (w_pf / std::max(p_pf, 1e-6) < 2e-3);
+            }
+        }
+    }
+    std::printf("%s NAX_NON128 rows=%d k=%d group=%d bad_deq=%zu bad_words=%zu bad_scales=%zu\n",
+                ok ? "PASS" : "FAIL", rows, k, group, bad_deq, bad_words, bad_scales);
+    return ok;
+}
+
+bool run_from_quantized_padded(int rows, int align, int k, bool mxfp4, std::mt19937& rng) {
+    const int expected_rows = ((rows + align - 1) / align) * align;
+    const int group = mxfp4 ? 32 : 64;
+    std::uniform_real_distribution<float> wd(-0.15f, 0.15f), xd(-1.5f, 1.5f);
+    std::vector<float> w_raw(size_t(rows) * k);
+    for (auto& v : w_raw) v = wd(rng);
+    auto w_bf = mx::astype(mx::array(w_raw.data(), {rows, k}, mx::float32), mx::bfloat16);
+    auto q = mx::quantize(w_bf, group, 4, mxfp4 ? "mxfp4" : "affine");
+    mx::eval(q);
+    NaxAffine nw = mxfp4 ? nax_mxfp4_from_quantized_padded(q[0], q[1], align)
+                         : nax_affine_from_quantized_padded(q[0], q[1], q[2], group, align);
+    bool ok = (nw.rows == expected_rows && nw.columns == k);
+    auto deq_ref = mx::astype(mx::dequantize(q[0], q[1], mxfp4 ? std::nullopt : std::optional<mx::array>(q[2]),
+                                             group, 4, mxfp4 ? "mxfp4" : "affine"), mx::float16);
+    auto deq_got = nax_affine_dequant(nw);
+    auto deq_active = mx::slice(deq_got, {0, 0}, {rows, k});
+    auto deq_err = mx::max(mx::abs(mx::subtract(mx::astype(deq_active, mx::float32), mx::astype(deq_ref, mx::float32))));
+    float pad_max = 0.0f;
+    if (expected_rows > rows) {
+        auto pad_slice = mx::slice(deq_got, {rows, 0}, {expected_rows, k});
+        auto pm = mx::max(mx::abs(mx::astype(pad_slice, mx::float32)));
+        mx::eval(pm);
+        pad_max = pm.item<float>();
+    }
+    mx::eval(deq_err);
+    ok = ok && deq_err.item<float>() < 1e-3f && pad_max == 0.0f;
+
+    if (m5_matrix_unit()) {
+        const int tn = (align % 64 == 0) ? 64 : 32;
+        for (int m : {24, 65}) {
+            std::vector<float> x_raw(size_t(m) * k);
+            for (auto& v : x_raw) v = float(mx::float16_t(xd(rng)));
+            auto X = mx::array(x_raw.data(), {m, k}, mx::float16);
+            auto ref = rows_of(mx::astype(
+                mx::quantized_matmul(X, q[0], q[1], mxfp4 ? std::nullopt : std::optional<mx::array>(q[2]),
+                                     true, group, 4, mxfp4 ? "mxfp4" : "affine"),
+                mx::float32));
+            auto got_arr = m <= 32 ? nax_affine_matmul(nw, X, false, m > 16)
+                                   : mx::astype(nax_affine_prefill(nw, X, 0, std::nullopt, 32, tn, 4, 1, 1, 1), mx::float32);
+            auto got = rows_of(got_arr);
+            double worst = 0.0, peak = 0.0, pad_out = 0.0;
+            for (int r = 0; r < m; ++r) {
+                for (int c = 0; c < rows; ++c) {
+                    const double rv = ref[size_t(r) * rows + c], gv = got[size_t(r) * expected_rows + c];
+                    peak = std::max(peak, std::abs(rv));
+                    worst = std::max(worst, std::abs(rv - gv));
+                }
+                for (int c = rows; c < expected_rows; ++c)
+                    pad_out = std::max(pad_out, std::abs(double(got[size_t(r) * expected_rows + c])));
+            }
+            ok = ok && (worst / std::max(peak, 1e-6) < 2e-3) && pad_out == 0.0;
+        }
+    }
+    std::printf("%s NAX_PADDED rows=%d->%d align=%d k=%d mxfp4=%d deq_err=%.2e pad_max=%.2e\n",
+                ok ? "PASS" : "FAIL", rows, expected_rows, align, k, int(mxfp4), deq_err.item<float>(), pad_max);
+    return ok;
+}
+
+bool run_col_gemv(std::mt19937& rng) {
+    // kind: 0 = affine (g=64), 1 = mxfp4 (g=32), 2 = tq4 (g=128)
+    struct ShapeCase { int rows, k, kind; };
+    bool ok = true;
+    for (const ShapeCase& sc : {
+             ShapeCase{256, 2048, 0},
+             ShapeCase{256, 2048, 1},
+             ShapeCase{256, 2048, 2},
+             ShapeCase{248320, 128, 1},
+             ShapeCase{256, 512, 0},
+         }) {
+        NaxAffine w = [&]() -> NaxAffine {
+            if (sc.kind == 2) {
+                std::vector<uint8_t> codes(size_t(sc.rows) * (sc.k / 2));
+                for (auto& c : codes) c = uint8_t(rng());
+                std::vector<mx::float16_t> scales(size_t(sc.rows) * (sc.k / 128));
+                for (auto& v : scales) v = mx::float16_t(0.01f + float(rng() % 100) * 4e-4f);
+                return nax_from_tq4(Tq4Weights{mx::array(codes.data(), {sc.rows, sc.k / 2}, mx::uint8),
+                                               mx::array(scales.data(), {sc.rows, sc.k / 128}, mx::float16), true});
+            }
+            if (sc.kind == 1) {
+                std::vector<uint32_t> wv(size_t(sc.rows) * (sc.k / 8), 0u);
+                for (auto& u : wv) u = uint32_t(rng());
+                std::vector<uint8_t> sv(size_t(sc.rows) * (sc.k / 32));
+                for (auto& s : sv) s = uint8_t(120 + (rng() % 8));
+                return nax_mxfp4_from_quantized(mx::array(wv.data(), {sc.rows, sc.k / 8}, mx::uint32),
+                                                mx::array(sv.data(), {sc.rows, sc.k / 32}, mx::uint8));
+            }
+            std::vector<uint8_t> codes(size_t(sc.rows) * sc.k);
+            for (auto& c : codes) c = uint8_t(rng() & 15u);
+            std::uniform_real_distribution<float> sd(0.002f, 0.02f), bd(-0.15f, 0.15f);
+            std::vector<uint16_t> s(size_t(sc.rows) * (sc.k / 64)), b(s.size());
+            for (size_t i = 0; i < s.size(); ++i) { s[i] = bf16_bits(sd(rng)); b[i] = bf16_bits(bd(rng)); }
+            return nax_affine_load(nax_affine_pack(codes, s, b, sc.rows, sc.k, 4, 64), sc.rows, sc.k, 4, 64);
+        }();
+        auto deq_f32 = mx::astype(nax_affine_dequant(w), mx::float32);
+        mx::eval(deq_f32);
+
+        std::uniform_real_distribution<float> xd(-1.5f, 1.5f);
+        std::vector<float> x16_raw(size_t(16) * sc.k);
+        for (auto& v : x16_raw) v = xd(rng);
+        auto X_base = mx::array(x16_raw.data(), {16, sc.k}, mx::float32);
+
+        for (mx::Dtype in_dt : {mx::float16, mx::bfloat16, mx::float32}) {
+            auto X16 = mx::astype(X_base, in_dt);
+            mx::eval(X16);
+            auto ref16 = rows_of(mx::matmul(mx::astype(X16, mx::float32), mx::transpose(deq_f32)));
+
+            for (int out_mode : {0, 1, 2}) {
+                const mx::Dtype want_dt = out_mode == 1 ? mx::float16 : (out_mode == 2 ? mx::bfloat16 : mx::float32);
+                const bool round_bf16 = (out_mode == 2);
+                std::vector<mx::array> y_m1;
+                y_m1.reserve(16);
+                for (int r = 0; r < 16; ++r) {
+                    y_m1.push_back(nax_affine_col(w, mx::slice(X16, {r, 0}, {r + 1, sc.k}), round_bf16, out_mode));
+                }
+                mx::eval(y_m1);
+
+                for (int m : {1, 4, 8, 16}) {
+                    if (sc.rows == 248320 && in_dt != mx::float16 && m > 1 && m < 16) continue;
+                    auto ym = nax_affine_col(w, mx::slice(X16, {0, 0}, {m, sc.k}), round_bf16, out_mode);
+                    mx::eval(ym);
+                    bool dt_ok = (ym.dtype() == want_dt && ym.shape() == mx::Shape{m, sc.rows});
+                    size_t row_mis = 0;
+                    for (int r = 0; r < m; ++r) {
+                        if (!mx::array_equal(mx::slice(ym, {r, 0}, {r + 1, sc.rows}), y_m1[size_t(r)]).item<bool>()) {
+                            ++row_mis;
+                        }
+                    }
+                    double worst = 0.0, peak = 0.0;
+                    if (m == 16) {
+                        auto got = rows_of(ym);
+                        for (size_t i = 0; i < got.size(); ++i) {
+                            peak = std::max(peak, double(std::abs(ref16[i])));
+                            worst = std::max(worst, double(std::abs(ref16[i] - got[i])));
+                        }
+                    }
+                    const double tol = (out_mode == 2 || round_bf16) ? 2e-2 : (out_mode == 1 ? 5e-3 : 2e-3);
+                    const double rel = m == 16 ? worst / std::max(peak, 1e-6) : 0.0;
+                    const bool pass = dt_ok && row_mis == 0 && (m != 16 || rel < tol);
+                    if (!pass || (m == 16 && out_mode == 0 && in_dt == mx::float16)) {
+                        std::printf("%s NAX_COL rows=%d k=%d kind=%d in=%s m=%d om=%d rel=%.3e row_mis=%zu\n",
+                                    pass ? "PASS" : "FAIL", sc.rows, sc.k, sc.kind,
+                                    in_dt == mx::float16 ? "f16" : (in_dt == mx::bfloat16 ? "bf16" : "f32"),
+                                    m, out_mode, rel, row_mis);
+                    }
+                    ok = ok && pass;
+                }
+            }
+        }
+    }
+    return ok;
+}
+
+bool run_prefill_int8(std::mt19937& rng) {
+    if (!m5_matrix_unit()) return true;
+    struct I8Case { int rows, k, tn; bool tq4; };
+    bool ok = true;
+    for (const I8Case& sc : {
+             I8Case{256, 512, 64, false},
+             I8Case{256, 512, 64, true},
+             I8Case{288, 256, 32, false},
+         }) {
+        NaxAffine w = [&]() -> NaxAffine {
+            if (sc.tq4) {
+                std::vector<uint8_t> codes(size_t(sc.rows) * (sc.k / 2));
+                for (auto& c : codes) c = uint8_t(rng());
+                std::vector<mx::float16_t> scales(size_t(sc.rows) * (sc.k / 128));
+                for (auto& v : scales) v = mx::float16_t(0.01f + float(rng() % 100) * 4e-4f);
+                return nax_from_tq4(Tq4Weights{mx::array(codes.data(), {sc.rows, sc.k / 2}, mx::uint8),
+                                               mx::array(scales.data(), {sc.rows, sc.k / 128}, mx::float16), true});
+            }
+            std::vector<uint32_t> wv(size_t(sc.rows) * (sc.k / 8), 0u);
+            for (auto& u : wv) u = uint32_t(rng());
+            std::vector<uint8_t> sv(size_t(sc.rows) * (sc.k / 32));
+            for (auto& s : sv) s = uint8_t(120 + (rng() % 8));
+            return nax_mxfp4_from_quantized(mx::array(wv.data(), {sc.rows, sc.k / 8}, mx::uint32),
+                                            mx::array(sv.data(), {sc.rows, sc.k / 32}, mx::uint8));
+        }();
+        std::uniform_real_distribution<float> xd(-1.5f, 1.5f);
+        for (int m : {128, 257}) {
+            std::vector<float> xv(size_t(m) * sc.k), gv(size_t(m) * sc.rows);
+            for (auto& v : xv) v = xd(rng);
+            for (auto& v : gv) v = xd(rng);
+            auto X_f32 = mx::array(xv.data(), {m, sc.k}, mx::float32);
+            auto G_f16 = mx::astype(mx::array(gv.data(), {m, sc.rows}, mx::float32), mx::float16);
+            for (mx::Dtype in_dt : {mx::float16, mx::bfloat16}) {
+                auto X = mx::astype(X_f32, in_dt);
+                auto qx = nax_affine_quantize_int8(X, 128, w.mxfp4 ? 0.5f : 1.0f);
+                const bool qx_ok = qx.codes.dtype() == mx::int8 && qx.scales.dtype() == mx::float32 &&
+                                   qx.rows == m && qx.columns == sc.k && qx.mp == ((m + 127) / 128) * 128;
+                ok = ok && qx_ok;
+
+                for (int ep : {0, 1, 2}) {
+                    std::optional<mx::array> aux = ep ? std::optional<mx::array>(G_f16) : std::nullopt;
+                    auto ref = rows_of(mx::astype(nax_affine_prefill(w, X, ep, aux, 32, sc.tn, 4, 1, 1, 1), mx::float32));
+                    for (int out_mode : {0, 1, 2}) {
+                        const mx::Dtype want_dt = out_mode == 1 ? mx::float16 : (out_mode == 2 ? mx::bfloat16 : mx::float32);
+                        auto r1 = nax_affine_prefill_int8_q(w, qx, ep, aux, out_mode, 32, sc.tn, 4, 1);
+                        auto r2 = nax_affine_prefill_int8(w, X, ep, aux, out_mode, 32, sc.tn, 4, 1);
+                        const bool eq = mx::array_equal(r1, r2).item<bool>();
+                        const bool fin = mx::all(mx::isfinite(r1)).item<bool>();
+                        const bool dt_ok = r1.dtype() == want_dt && r1.shape() == mx::Shape{m, sc.rows};
+                        auto got = rows_of(r1);
+                        double worst = 0.0, peak = 0.0;
+                        for (size_t i = 0; i < ref.size(); ++i) {
+                            peak = std::max(peak, double(std::abs(ref[i])));
+                            worst = std::max(worst, double(std::abs(ref[i] - got[i])));
+                        }
+                        const double rel = worst / std::max(peak, 1e-6);
+                        const bool pass = dt_ok && eq && fin && rel < 3e-2;
+                        if (!pass || (ep == 0 && out_mode == 1 && in_dt == mx::float16)) {
+                            std::printf("%s NAX_PREFILL_INT8 rows=%d k=%d tn=%d tq4=%d m=%d in=%s ep=%d om=%d rel=%.3e eq=%d fin=%d\n",
+                                        pass ? "PASS" : "FAIL", sc.rows, sc.k, sc.tn, int(sc.tq4), m,
+                                        in_dt == mx::float16 ? "f16" : "bf16", ep, out_mode, rel, int(eq), int(fin));
+                        }
+                        ok = ok && pass;
+                    }
+                }
+            }
+        }
+    }
+    return ok;
+}
+
+// nax_nopad switch: for each m, the overlap path (force_nopad=true) must produce bit-identical output to the padded path.
+// Tests both nax_affine_prefill (MXFP4, row-tile sgs=4 rs=16 tile=64) and nax_affine_hc_up_mix_prefill.
+bool run_nopad_check(std::mt19937& rng) {
+    // FFN-gate shape [17408, 2048] MXFP4 (like Qwen4-35B GDN qkvz)
+    const int rows = 17408, k = 2048, hc = 4, hidden = rows / hc;
+    std::vector<uint32_t> wv(size_t(rows) * (k / 8), 0u);
+    for (auto& w : wv) w = rng();
+    std::vector<uint8_t> sv(size_t(rows) * (k / 32));
+    for (auto& s : sv) s = uint8_t(120 + (rng() % 8));
+    auto w = nax_mxfp4_from_quantized(mx::array(wv.data(), {rows, k / 8}, mx::uint32),
+                                      mx::array(sv.data(), {rows, k / 32}, mx::uint8));
+    std::uniform_real_distribution<float> xd(-1.5f, 1.5f);
+    bool all_ok = true;
+    for (int m : {3943, 3956, 3331, 2549, 257, 4096}) {
+        std::vector<float> xv(size_t(m) * k), nv(size_t(m) * hc * hidden);
+        for (auto& v : xv) v = float(mx::float16_t(xd(rng)));
+        for (auto& v : nv) v = float(mx::float16_t(xd(rng)));
+        auto X = mx::astype(mx::array(xv.data(), {m, k}, mx::float32), mx::float16);
+        auto N = mx::astype(mx::array(nv.data(), {m, hc, hidden}, mx::float32), mx::float16);
+        // nax_affine_prefill: padded vs nopad (force_nopad=true)
+        auto ypad = nax_affine_prefill(w, X, 0, std::nullopt, 32, 64, 4, 1, 1, 1, false);
+        auto ynop = nax_affine_prefill(w, X, 0, std::nullopt, 32, 64, 4, 1, 1, 1, true);
+        bool eq_pf = mx::array_equal(ypad, ynop).item<bool>();
+        // nax_affine_hc_up_mix_prefill: padded vs nopad
+        auto hpad = nax_affine_hc_up_mix_prefill(w, N, X, hc, 1, false);
+        auto hnop = nax_affine_hc_up_mix_prefill(w, N, X, hc, 1, true);
+        bool eq_hc = mx::array_equal(hpad, hnop).item<bool>();
+        bool ok = eq_pf && eq_hc;
+        all_ok = all_ok && ok;
+        std::printf("%s NAX_NOPAD_CHECK m=%d pf_bit_identical=%s hc_bit_identical=%s\n",
+                    ok ? "PASS" : "FAIL", m, eq_pf ? "yes" : "NO", eq_hc ? "yes" : "NO");
+    }
+    return all_ok;
+}
+
 int main() {
     std::mt19937 rng(7);
     bool ok = run(256, 512, 4, 128, rng) && run(128, 256, 4, 64, rng) && run(256, 512, 6, 64, rng) && run_invariance(5120, 17408, rng) && run_invariance(1024, 5120, rng) && run_select(6, 64, rng) && run_select(4, 128, rng) && run_tq4(256, 512, rng) && run_tq4(5120, 2048, rng) && run_rotate(rng) && run_q6(256, 512, rng) && run_q6(2048, 5120, rng) && run_gemm(256, 512, 4, 128, rng) && run_gemm(256, 512, 6, 64, rng) && run_gemm(1024, 5120, 4, 128, rng) && run_embedding(rng) && run_from_quantized(256, 512, rng) && run_from_quantized(16384 + 512, 1024, rng) && run_to_mlx(256, 512, 64, rng) && run_to_mlx(256, 512, 128, rng) && run_to_mlx(5120, 2048, 64, rng) && run_prefill(256, 512, 64, false, 1910, rng) && run_prefill(5120, 2048, 64, false, 300, rng) && run_prefill(256, 512, 128, true, 77, rng) && run_prefill(256, 512, 64, false, 2048, rng) && run_prefill(256, 512, 128, true, 256, rng) && run_swiglu(256, 512, false, rng) && run_swiglu(256, 512, true, rng) && run_swiglu(17408, 5120, false, rng) && run_swiglu(17408, 5120, true, rng) &&
         run_row_invariance(5120, 17408, false, rng) && run_row_invariance(5120, 17408, true, rng) &&
         run_ffn_fallback(5120, 17408, false, rng) && run_ffn_fallback(5120, 17408, true, rng) &&
         run_rows32(17408, 5120, false, rng) && run_rows32(5120, 17408, false, rng) && run_rows32(17408, 5120, true, rng) && run_rows32(5120, 17408, true, rng) &&
-        run_hc_up_mix_prefill(256, 4, 2048, 256, false, rng) && run_hc_up_mix_prefill(2048, 4, 2048, 256, true, rng);
+        run_hc_up_mix_prefill(256, 4, 2048, 256, false, rng) && run_hc_up_mix_prefill(2048, 4, 2048, 256, true, rng) &&
+        run_non128_rows(32, 256, 64, rng) && run_non128_rows(96, 256, 64, rng) && run_non128_rows(288, 256, 64, rng) &&
+        run_from_quantized_padded(257, 32, 256, false, rng) && run_from_quantized_padded(257, 32, 256, true, rng) &&
+        run_from_quantized_padded(96, 128, 256, false, rng) && run_from_quantized_padded(96, 128, 256, true, rng) &&
+        run_col_gemv(rng) && run_prefill_int8(rng) && run_nopad_check(rng);
     bench_gemm(17408, 5120, rng);
     bench_gemm(5120, 17408, rng);
     bench_rows(17408, 5120, rng);

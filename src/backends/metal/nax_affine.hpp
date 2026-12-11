@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <mlx/mlx.h>
 #include <cstdint>
 #include <map>
@@ -28,6 +29,10 @@ uint64_t nax_affine_bytes(uint64_t rows, uint64_t columns, int bits, int group);
 NaxAffine nax_affine_from_quantized(const mlx::core::array& codes, const mlx::core::array& scales,
                                     const mlx::core::array& biases, int group);
 NaxAffine nax_mxfp4_from_quantized(const mlx::core::array& codes, const mlx::core::array& scales);
+NaxAffine nax_affine_from_quantized_padded(const mlx::core::array& codes, const mlx::core::array& scales,
+                                           const mlx::core::array& biases, int group, int align = 128);
+NaxAffine nax_mxfp4_from_quantized_padded(const mlx::core::array& codes, const mlx::core::array& scales,
+                                          int align = 128);
 NaxAffine nax_affine_load(std::span<const uint8_t> payload, int rows, int columns, int bits, int group);
 // codes [rows, columns] in 0..2^bits-1, scales/biases [rows, columns/group]: the stored payload.
 std::vector<uint8_t> nax_affine_pack(std::span<const uint8_t> codes, std::span<const uint16_t> scales_bf16,
@@ -38,6 +43,11 @@ std::vector<uint8_t> nax_affine_pack(std::span<const uint8_t> codes, std::span<c
 // prompt: rows of a prompt pass (not a verify): 17-32 rows may take the 32-row matrix op (not row-invariant with the
 // 16-row kernel; verify rows must stay on it)
 mlx::core::array nax_affine_matmul(const NaxAffine& weights, const mlx::core::array& input, bool round_bf16 = false, bool prompt = false);
+// Row-invariant column-dot GEMV for decode / verify (1 <= m <= 16 rows) on 4-bit weights (affine, TQ4, MXFP4).
+// Reads float16 / bfloat16 / float32 input directly; out_mode: 0 = float32, 1 = float16, 2 = bfloat16.
+// Falls back to nax_affine_matmul for unsupported shapes (q6, bits != 4, m > 16).
+mlx::core::array nax_affine_col(const NaxAffine& weights, const mlx::core::array& input,
+                                bool round_bf16 = false, int out_mode = 0);
 int nax_affine_splits(const NaxAffine& weights);
 // Verify / decode FFN: h = bf16(bf16(silu(bf16(x Wg^T))) x bf16(x Wu^T)), FP32 [m, rows] for m <= 16 rows, gate and up
 // in one launch (4-bit affine or TQ4, matching shapes). Row-invariant like nax_affine_matmul.
@@ -67,11 +77,33 @@ mlx::core::array nax_affine_qmm(const MlxQuantized& weights, const mlx::core::ar
 // step's codes during the matmul. Not row-invariant with nax_affine_matmul. 4-bit affine and TQ4, group a multiple of 64.
 mlx::core::array nax_affine_prefill(const NaxAffine& weights, const mlx::core::array& input, int ep = 0,
                                     const std::optional<mlx::core::array>& aux = std::nullopt, int rs = 32, int tn = 64, int sgs = 4,
-                                    int tb = 1, int pf = 1, int rf = 1);
+                                    int tb = 1, int pf = 1, int rf = 1, bool force_nopad = false,
+                                    const mlx::core::array* lazy_inv = nullptr, const mlx::core::array* lazy_g = nullptr,
+                                    std::array<int, 2> hc_split = {0, 1});
+// ep 3 (HC down | inject, hc_split = {hc_low, hc}): columns < hc_low hold FP16 silu(half(x) / hc), the rest half(x);
+// nax_affine_hc_up_mix_prefill takes such an output as `low` in place (row stride low.shape(1) >= up.columns).
 // Prefill fused hyper-connection up + sigmoid mix: low [m, columns] FP16, normed [m, hc, rows/hc] -> [m, rows/hc].
 // out_mode: 0 = float32, 1 = float16, 2 = bfloat16.
 mlx::core::array nax_affine_hc_up_mix_prefill(const NaxAffine& up, const mlx::core::array& normed,
-                                              const mlx::core::array& low, int hc, int out_mode = 0);
+                                              const mlx::core::array& low, int hc, int out_mode = 0, bool force_nopad = false,
+                                              const mlx::core::array* lazy_inv = nullptr, const mlx::core::array* lazy_g = nullptr);
+// lazy norm (both above): input / normed hold the raw BF16 residual rows, lazy_inv the per-row per-stream inverse RMS
+// [m, hc] F32 and lazy_g the stream gammas [hc, H] F32; the kernels apply (x * inv) * gamma on the fly (no normed copy)
+// Int8-activation prefill GEMM for MXFP4 (exact 2 * E2M1 in [-12..12], zero bias) and TQ4: quantizes input per
+// 32-group to int8_t (row-major [mp, K]) + group scales ([K/32, mp] float32), and accumulates int8 * int8 -> int32 on NAX.
+struct Int8Quantized {
+    mlx::core::array codes;   // [mp, columns] int8
+    mlx::core::array scales;  // [columns / 32, mp] float32 (scaled by level_scale: 0.5f MXFP4, 1.0f TQ4)
+    int rows = 0, columns = 0, mp = 0;
+    float level_scale = 0.5f;
+};
+Int8Quantized nax_affine_quantize_int8(const mlx::core::array& input, int align_rows = 128, float level_scale = 0.5f);
+mlx::core::array nax_affine_prefill_int8_q(const NaxAffine& weights, const Int8Quantized& qx,
+                                           int ep = 0, const std::optional<mlx::core::array>& aux = std::nullopt,
+                                           int out_mode = 1, int rs = 32, int tn = 64, int sgs = 4, int rf = 1);
+mlx::core::array nax_affine_prefill_int8(const NaxAffine& weights, const mlx::core::array& input,
+                                         int ep = 0, const std::optional<mlx::core::array>& aux = std::nullopt,
+                                         int out_mode = 1, int rs = 32, int tn = 64, int sgs = 4, int rf = 1);
 // the same GEMM on weights nax_affine_dequant already returned (one dequant shared by several inputs)
 mlx::core::array nax_affine_gemm_dequantized(const mlx::core::array& weights, const mlx::core::array& input, bool round_bf16 = false);
 // TQ4 (GGUF type 300, integer levels, rotated basis) repacked into the matrix-unit lane order; the input must be

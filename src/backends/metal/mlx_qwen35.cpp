@@ -1,4 +1,5 @@
 #include "matrix_unit.hpp"
+#include "contig_rc.hpp"
 #include "debug.hpp"
 #include "release_defaults.hpp"
 #include "qwen35.hpp"
@@ -539,7 +540,7 @@ struct Qwen35::Impl {
             const std::string p="blk."+std::to_string(l)+".";
             auto a=matrices.find(p+"ssm_alpha.weight"),b=matrices.find(p+"ssm_beta.weight");
             if(a==matrices.end() || b==matrices.end() || !std::holds_alternative<mx::array>(a->second) || !std::holds_alternative<mx::array>(b->second))continue;
-            auto w=mx::contiguous(mx::astype(mx::concatenate({std::get<mx::array>(a->second),std::get<mx::array>(b->second)},0),mx::float32));
+            auto w=tqllm::mlx_backend::contig_rc(mx::astype(mx::concatenate({std::get<mx::array>(a->second),std::get<mx::array>(b->second)},0),mx::float32));
             mx::eval(w);ab_proj.emplace(p,std::move(w));
         }
         // QSA indexers when the file carries them (tools/qsa_indexer_gguf.py + gguf_add.py). A TQ4 file rotates the input
@@ -553,7 +554,7 @@ struct Qwen35::Impl {
                 auto w=mx::astype(load_plain_tensor(t,{reinterpret_cast<const uint8_t*>(raw.data()),raw.size()}),type);
                 mx::eval(w);return w;
             };
-            auto w=mx::contiguous(mx::concatenate({load(p+"qsa_q.weight",mx::float16),load(p+"qsa_k.weight",mx::float16)},0));
+            auto w=tqllm::mlx_backend::contig_rc(mx::concatenate({load(p+"qsa_q.weight",mx::float16),load(p+"qsa_k.weight",mx::float16)},0));
             mx::eval(w);
             qsa[l]=QsaLayer{w,load(p+"qsa_q_norm.weight",mx::float32),
                             load(p+"qsa_k_norm.weight",mx::float32),load(p+"qsa_k_block_norm.weight",mx::float32)};
@@ -596,7 +597,7 @@ struct Qwen35::Impl {
             return nax_affine_matmul(found->second,nax_rotated_input->second,true,prompt_pass);
         }
         if(auto found=nax.find(name);found!=nax.end()) {
-            if(!nax_input || nax_input->first.id()!=x.id())nax_input=std::pair{x,mx::contiguous(mx::astype(x,mx::float16))};
+            if(!nax_input || nax_input->first.id()!=x.id())nax_input=std::pair{x,tqllm::mlx_backend::contig_rc(mx::astype(x,mx::float16))};
             return nax_affine_matmul(found->second,nax_input->second,true,prompt_pass);
         }
         auto it=matrices.find(name);
@@ -631,7 +632,7 @@ struct Qwen35::Impl {
                 if(!nax_rotated_input || nax_rotated_input->first.id()!=x.id())nax_rotated_input=std::pair{x,tq4_rotate_half(x)};
                 return nax_affine_swiglu(G,U,nax_rotated_input->second);
             }
-            if(!nax_input || nax_input->first.id()!=x.id())nax_input=std::pair{x,mx::contiguous(mx::astype(x,mx::float16))};
+            if(!nax_input || nax_input->first.id()!=x.id())nax_input=std::pair{x,tqllm::mlx_backend::contig_rc(mx::astype(x,mx::float16))};
             return nax_affine_swiglu(G,U,nax_input->second);
         }
         return std::nullopt;
@@ -652,7 +653,7 @@ struct Qwen35::Impl {
         if(rows%32 || columns%std::max(16,w.group) || rows>w.rows || columns>w.columns)throw std::invalid_argument("nax_leading: bad shape");
         auto cut=[&](const mx::array& a,int last) {
             mx::Shape stop=a.shape();stop[0]=rows/32;stop[1]=last;
-            return mx::contiguous(mx::slice(a,mx::Shape(a.ndim(),0),stop));
+            return tqllm::mlx_backend::contig_rc(mx::slice(a,mx::Shape(a.ndim(),0),stop));
         };
         NaxAffine v=w;
         v.words=cut(w.words,columns/16);
@@ -1167,7 +1168,7 @@ struct Qwen35::Impl {
             stage("gdn_in_gemm",{*full});
             auto history=c.conv?*c.conv:mx::zeros({conv-1,width});
             auto [q2,k2,v2]=gdn_pre_pack(history,*full,width,weights,kh,1.0f/std::sqrt(float(dk)));
-            c.conv=mx::contiguous(round_product(mx::slice(*full,{m-(conv-1),0},{m,width})));
+            c.conv=tqllm::mlx_backend::contig_rc(round_product(mx::slice(*full,{m-(conv-1),0},{m,width})));
             stage("gdn_pre",{q2,k2,v2,*c.conv});
             auto q=mx::reshape(q2,{1,m,kh,dk}),k=mx::reshape(k2,{1,m,kh,dk}),v=mx::reshape(v2,{1,m,vh,dv});
             auto a=mat(p+"ssm_alpha.weight",x),b=mat(p+"ssm_beta.weight",x);
@@ -1215,7 +1216,7 @@ struct Qwen35::Impl {
         // (1 row) or spec != AR (j743: doc8k x 512 diverged at token 367 when verify's rows took the fused kernels)
         const bool fused=m>16 && !capture_prefix && dk==128 && dv==128;
         auto result=fused?gdn_pre_fused(joined,weights,kh,1.0f/std::sqrt(float(dk))):gdn_convolve_native(joined,weights);
-        c.conv=mx::contiguous(tail_slice(joined,0,m,m+conv-1));
+        c.conv=tqllm::mlx_backend::contig_rc(tail_slice(joined,0,m,m+conv-1));
         auto q=mx::reshape(tail_slice(result,1,0,kh*dk),{1,m,kh,dk});
         auto k=mx::reshape(tail_slice(result,1,kh*dk,2*kh*dk),{1,m,kh,dk});
         auto v=mx::reshape(tail_slice(result,1,2*kh*dk,width),{1,m,vh,dv});
@@ -1518,7 +1519,7 @@ mx::array Qwen35::verify_tree_device(const mx::array& ids,const mx::array& paren
         throw std::invalid_argument("device tree verification: 1-32 rows, int32 parents / depth, bool [n, n] ancestors");
     if(impl_->kv_tier!=KvTier::Bf16)throw std::invalid_argument("tree verification reads a BF16 KV cache only");
     // contiguous once here: every GDN layer's step kernel reads them (else one copy per layer when the tree's parents are a view)
-    impl_->tree=Impl::TreeRows{mx::contiguous(parents),depth,visible,{}};
+    impl_->tree=Impl::TreeRows{tqllm::mlx_backend::contig_rc(parents),depth,visible,{}};
     try {auto out=verify_device(ids,batch);impl_->tree.reset();return out;}
     catch(...) {impl_->tree.reset();throw;}
 }
@@ -1558,7 +1559,7 @@ void Qwen35::accept_path(const Verification& batch,const std::vector<int32_t>& r
         } else {
             if(!tape.conv_rows || !tape.deltas)throw std::invalid_argument("tree path accept needs the fused GDN step tape");
             auto joined=mx::concatenate({*tape.conv_prev,mx::take(*tape.conv_rows,index,0)},0);
-            c.conv=mx::contiguous(tail_slice(joined,0,count,count+i.conv-1));
+            c.conv=tqllm::mlx_backend::contig_rc(tail_slice(joined,0,count,count+i.conv-1));
             c.state=gdn_replay_prefix(mx::take(*tape.keys,index,1),mx::take(*tape.decay,index,1),mx::take(*tape.deltas,index,0),
                                       s->before[l].state,count);
         }
@@ -1584,11 +1585,11 @@ void Qwen35::accept_prefix(const Verification& batch,size_t count) {
         } else {
             // rows count .. count + 2 of [history; rows]
             const int k=int(count),h=impl_->conv-1;
-            c.conv=tape.conv_rows?(k>=h?mx::contiguous(tail_slice(*tape.conv_rows,0,k-h,k)):
+            c.conv=tape.conv_rows?(k>=h?tqllm::mlx_backend::contig_rc(tail_slice(*tape.conv_rows,0,k-h,k)):
                                    mx::concatenate({tail_slice(*tape.conv_prev,0,k,h),tail_slice(*tape.conv_rows,0,0,k)},0)):
-                mx::contiguous(tail_slice(*tape.conv_inputs,0,k,k+h));
+                tqllm::mlx_backend::contig_rc(tail_slice(*tape.conv_inputs,0,k,k+h));
             c.state=tape.deltas?gdn_replay_prefix(*tape.keys,*tape.decay,*tape.deltas,s->before[l].state,int(count)):
-                mx::contiguous(tail_slice(*tape.states,0,int(count)-1,int(count)));
+                tqllm::mlx_backend::contig_rc(tail_slice(*tape.states,0,int(count)-1,int(count)));
         }
     }
     // the replay runs inside the next forward's graph (lazy, j563: exact)
@@ -1667,7 +1668,7 @@ void Qwen35::draft_shortlist(const mx::array& logits,int count) {
         constexpr bool shortlist=false;  // the draft-vocabulary shortlist experiment (off)
         if(!shortlist || count%128)return;
         auto ordered=mx::reshape(mx::argsort(logits,-1),{impl_->vocab});
-        impl_->mtp_ids=mx::contiguous(mx::astype(tail_slice(ordered,0,impl_->vocab-count,impl_->vocab),mx::uint32));mx::eval(*impl_->mtp_ids);
+        impl_->mtp_ids=tqllm::mlx_backend::contig_rc(mx::astype(tail_slice(ordered,0,impl_->vocab-count,impl_->vocab),mx::uint32));mx::eval(*impl_->mtp_ids);
         const auto& h=head->second;
         impl_->draft_nax_head=nax_affine_select_rows(impl_->nax_head_payload,h.rows,h.columns,h.bits,h.group,
             {impl_->mtp_ids->data<uint32_t>(),size_t(count)});
@@ -1676,8 +1677,8 @@ void Qwen35::draft_shortlist(const mx::array& logits,int count) {
     const auto* head=std::get_if<Q6Weights>(&impl_->matrices.at("output.weight"));
     if(!head)return;  // another head format (M1-M4: MLX affine): the drafter scores the whole vocabulary
     auto ordered=mx::reshape(mx::argsort(logits,-1),{impl_->vocab});
-    impl_->mtp_ids=mx::contiguous(tail_slice(ordered,0,impl_->vocab-count,impl_->vocab));
-    impl_->mtp_head=Q6Weights{mx::contiguous(mx::take(head->blocks,*impl_->mtp_ids,0))};
+    impl_->mtp_ids=tqllm::mlx_backend::contig_rc(tail_slice(ordered,0,impl_->vocab-count,impl_->vocab));
+    impl_->mtp_head=Q6Weights{tqllm::mlx_backend::contig_rc(mx::take(head->blocks,*impl_->mtp_ids,0))};
     mx::eval(*impl_->mtp_ids,impl_->mtp_head->blocks);
 }
 mx::array Qwen35::draft_ids() const {

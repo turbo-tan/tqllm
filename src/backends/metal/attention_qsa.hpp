@@ -8,6 +8,7 @@
 // below that it runs the dense exact kernel. Every value a row uses depends only on its own query and the committed
 // cache, in a fixed order, so a tree row equals its one-token step bit for bit.
 #include "matrix_unit.hpp"
+#include "contig_rc.hpp"
 #include "debug.hpp"
 #include <cstdio>
 #include <chrono>
@@ -84,7 +85,7 @@ inline mlx::core::array qsa_project(const mlx::core::array& x, const mlx::core::
         auto x16 = x.dtype() == mx::float16 ? x : mx::astype(x, mx::float16);
         if (m < mpad) x16 = mx::concatenate({x16, mx::zeros({mpad - m, hidden}, mx::float16)}, 0);
         const std::vector<int32_t> p = {m, o0, count};
-        return nax({mx::contiguous(x16), w, mx::array(p.data(), {3}, mx::int32)}, {{kQsaSplit, m, count}},
+        return nax({tqllm::mlx_backend::contig_rc(x16), w, mx::array(p.data(), {3}, mx::int32)}, {{kQsaSplit, m, count}},
                    {mx::float32}, {128, (count + 127) / 128, (mpad / 16) * kQsaSplit}, {128, 1, 1},
                    {{"H", hidden}, {"SPLIT", kQsaSplit}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
     }
@@ -120,7 +121,7 @@ inline mlx::core::array qsa_project(const mlx::core::array& x, const mlx::core::
         }
 )METAL");
     const std::vector<int32_t> p = {m, o0, count};
-    return kernel({mx::contiguous(mx::astype(x, mx::float32)), w, mx::array(p.data(), {3}, mx::int32)}, {{kQsaSplit, m, count}},
+    return kernel({tqllm::mlx_backend::contig_rc(mx::astype(x, mx::float32)), w, mx::array(p.data(), {3}, mx::int32)}, {{kQsaSplit, m, count}},
                   {mx::float32}, {256, (count + 31) / 32, (m + 15) / 16 * kQsaSplit}, {256, 1, 1},
                   {{"H", hidden}, {"SPLIT", kQsaSplit}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
@@ -163,7 +164,7 @@ inline mlx::core::array qsa_norm_rope(const mlx::core::array& x, const mlx::core
     const int split = !pool && x.ndim() == 3 ? x.shape(0) : 1;
     const int rows = pool ? int(x.size() / 512) : int(x.size() / 128) / split;
     const int per = pool ? 1 : std::max(1, rows / std::max(1, int(pos.size())));  // heads per position (query rows)
-    return kernel({kernel_rows(rows), mx::contiguous(x), scale, pos, mx::array(theta), mx::array(eps)}, {{rows, 128}}, {mx::float32},
+    return kernel({kernel_rows(rows), tqllm::mlx_backend::contig_rc(x), scale, pos, mx::array(theta), mx::array(eps)}, {{rows, 128}}, {mx::float32},
                   {128, rows, 1}, {128, 1, 1}, {{"ROPE", int(rope)}, {"POOL", int(pool)}, {"PER", per}, {"SPLIT", split}, },
                   std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
@@ -274,7 +275,7 @@ inline mlx::core::array qsa_select(const mlx::core::array& q, const mlx::core::a
     const auto P = mx::array(p.data(), {3}, mx::int32);
     const int halves = (n > 0 && n <= 8) ? 1 : 2;
     const int is_f16 = blocks.dtype() == mx::float16 ? 1 : 0;
-    auto sc = scores({mx::contiguous(q), blocks, P}, {{halves * 8, nbmax}}, {mx::float32}, {128 * ((nbmax + 15) / 16), halves, 1}, {128, 1, 1},
+    auto sc = scores({tqllm::mlx_backend::contig_rc(q), blocks, P}, {{halves * 8, nbmax}}, {mx::float32}, {128 * ((nbmax + 15) / 16), halves, 1}, {128, 1, 1},
                      {{"IS_F16", is_f16}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
     if (threads != 0 && (threads < 32 || threads > 1024 || (threads & (threads - 1))))
         throw std::invalid_argument("qsa_select threads: a power of two in 32 .. 1024");
@@ -444,7 +445,7 @@ inline mlx::core::array prefill_attention_qsa(
     auto far_a = mx::array(far_ends.data(), {T}, mx::int32);
     auto end_a = mx::array(end_pos.data(), {T}, mx::int32);
     auto qs_a = mx::array(q_starts.data(), {T}, mx::int32);
-    auto kv_g = gather_k({mx::contiguous(k), mx::contiguous(v), mx::contiguous(top_idx), far_a, end_a},
+    auto kv_g = gather_k({tqllm::mlx_backend::contig_rc(k), tqllm::mlx_backend::contig_rc(v), tqllm::mlx_backend::contig_rc(top_idx), far_a, end_a},
                          {{T, kvh, kMaxK, dim}, {T, kvh, kMaxK, dim}}, {mx::bfloat16, mx::bfloat16},
                          {((kMaxK + 3) / 4) * (32 * kvh), T, 1}, {32 * kvh, 1, 1},
                          {{"KFAR", kFar}, {"KPICK", kQsaPick}, {"KVH", kvh}, {"KMAX", kMaxK},

@@ -10,6 +10,7 @@
 // A block row t at depth d has x = P + d with d <= 15, so every block key falls in the loop, and T(x) is the same for the
 // row and its AR step: the two runs do the same operations on the same values.
 #include "matrix_unit.hpp"
+#include "contig_rc.hpp"
 #include "attention_decode.hpp"
 #include "attention_qsa.hpp"
 #include "shape_constants.hpp"
@@ -305,7 +306,7 @@ inline mlx::core::array decode_attention_qsa_int8(const mlx::core::array& q, con
     const auto sel = qsa_select(qq, qsa.blocks, plan, n, std::max(1, bound / kQsaBlock), pw, qsa.from);
     auto qf = mx::astype(q, mx::float32);
     if (n < 16) qf = mx::concatenate({qf, mx::zeros({1, heads, 16 - n, dim}, mx::float32)}, 2);
-    qf = mx::contiguous(mx::reshape(qf, {kvh, rkh, dim}));
+    qf = tqllm::mlx_backend::contig_rc(mx::reshape(qf, {kvh, rkh, dim}));
     static auto partials = mx::fast::metal_kernel("tqllm_qsa_partials_int8", {"QF", "KT", "V", "KS", "VS", "SEL", "PLAN", "P", "SC"},
                                                   {"PO", "PM", "PL"}, R"METAL(
     const uint lane = thread_index_in_simdgroup, h = simdgroup_index_in_threadgroup;
