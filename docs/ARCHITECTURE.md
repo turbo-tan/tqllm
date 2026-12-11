@@ -15,7 +15,7 @@ tqLLM is one engine with shared components and one folder per model architecture
 | | `tools/*.cpp`, `tools/convert/<arch>/` | developer tools (`tqrun`, `tqbench`, `tqkld`, `tqverify`, `tqspec`, ...) and converters |
 | model | `include/tqllm/`, `src/engine/` | `tqllm::Model` (opens the file, memory fit, picks the engine), the `Engine` interface, the registry, `--split layer` lockstep and its fit |
 | backends | `src/backends/<platform>/` | `cuda/`, `metal/` (MLX), `vulkan/`, `android/`: each lists the engines it serves in `builtin_<platform>.cpp` |
-| models | `src/models/<family>/<arch>/` | one folder per architecture: `qwen/qwen35`, `qwen/qwen4exp`, `qwen/qwen2`, `glm/glm5next`, `minimax/m3`, `inkling2/loop` |
+| models | `src/models/<family>/<arch>/` | one folder per architecture: `qwen/qwen35`, `qwen/qwen4exp`, `qwen/qwen2`, `glm/glm5next`, `minimax/m3`, `inkling2/loop`, `nanbeige/nanbeige4` |
 | components | `src/formats/weight/`, `src/formats/kv/`, `src/kv/`, `src/experts/`, `src/spec/`, `src/vision/` | weight and KV formats (registries), KV store and conversation state, MoE routing / expert caches, drafting, vision |
 | core | `src/core/` | CUDA helpers, GEMMs, graph capture, GGUF / safetensors readers, tokenizer, options, generated flags |
 

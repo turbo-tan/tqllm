@@ -9,6 +9,8 @@
 #include <mlx/mlx.h>
 #include <memory>
 #include <optional>
+#include <thread>
+#include <vector>
 #include <stdexcept>
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -36,6 +38,23 @@ struct LayerWeights {
     Qwen4ExpertBank exps_gate, exps_up, exps_down;
 };
 
+// the next prefill chunk's PLE rows, read into the host table's row cache on a host thread while the GPU runs this
+// chunk (the gather at layer 1 then finds them cached: same rows, same bits)
+struct PlePrefetch {
+    std::vector<int32_t> next;  // the next chunk's tokens, set by the caller before forward()
+    std::thread thread;
+    PlePrefetch() = default;
+    PlePrefetch(const PlePrefetch&) = delete;
+    PlePrefetch& operator=(const PlePrefetch&) = delete;
+    ~PlePrefetch() { join(); }
+    void join() { if (thread.joinable()) thread.join(); }
+    void launch(const HostMlxRowTable& table, std::vector<int32_t> ids) {
+        join();
+        table.ensure_cache();
+        thread = std::thread([&table, ids = std::move(ids)]() mutable { table.prefetch(std::move(ids)); });
+    }
+};
+
 struct PleWeights {
     int layer = -1;
     int kernel = 4;
@@ -46,6 +65,7 @@ struct PleWeights {
     std::optional<HostMlxRowTable> table_host;
     Qwen4Matrix key_proj, value_proj;
     mlx::core::array norm_key, norm_query, norm_conv, conv1d;
+    PlePrefetch prefetch;  // after table_host: joined before the table goes
     PleWeights(Qwen4Matrix kp, Qwen4Matrix vp, mlx::core::array nk, mlx::core::array nq,
                mlx::core::array nc, mlx::core::array cv)
         : key_proj(std::move(kp)), value_proj(std::move(vp)),

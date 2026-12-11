@@ -470,7 +470,8 @@ const char* kPrefill = R"METAL(
     // FULL: m is a multiple of SGS * RS, so every tile holds RS rows; the A tensor takes RS as a static extent and the
     // matmul and the store drop the per-row bounds check (the right operand's TN always divides N).
     const int rows = FULL ? RS : clamp(int(R[0]) - row0, 0, RS);
-    const uint blk0 = tile_c * (TN / 32);
+    const int H_OUT = HC > 0 ? N / HC : N;
+    const uint col0 = tile_c * uint(TN);
     threadgroup half stage[2 * KS * TN];
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(RS, TN, KS, false, TB != 0, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -492,6 +493,8 @@ const char* kPrefill = R"METAL(
     const device uint* W32 = (const device uint*)W;
     uint wq[IPT][TB ? 8 : 2];
     ushort4 sq0[IPT], sq1[IPT], bq0[IPT], bq1[IPT];
+    float mix[HC > 0 ? 32 : 1];
+    if (HC > 0) for (ushort i = 0; i < acc.get_capacity(); ++i) mix[i] = 0.0f;
 #define TQ_STAGE_LOAD(STEP)                                                                                       \
     for (short it = 0; it < IPT; it++) {                                                                          \
         const uint u = tid + it * THREADS;                                                                        \
@@ -499,22 +502,25 @@ const char* kPrefill = R"METAL(
         if (TB) {                                                                                                 \
             const uint wsel = (u >> 1) & 1u, fn4 = (u >> 2) & 3u, bl = (u >> 4) / KQ;                             \
             const uint kstep = uint(STEP) * KQ + (u >> 4) % KQ;                                                   \
-            const device uint* wp = W32 + ((size_t)(blk0 + bl) * (K / 16) + kstep) * 64 + wsel;                   \
+            const device uint* wp = W32 + ((size_t)(blk0_s + bl) * (K / 16) + kstep) * 64 + wsel;                 \
             for (uint fm = 0; fm < 8u; fm++)                                                                      \
                 wq[it][fm] = wp[(((fm & 4u) << 2) | ((fn4 & 2u) << 2) | ((fm & 3u) << 1) | (fn4 & 1u)) * 2];      \
-            const size_t sb = ((size_t)(blk0 + bl) * (K / GS) + kstep * 16 / GS) * 32 + wsel * 16 + fn4 * 4;     \
+            const size_t sb = ((size_t)(blk0_s + bl) * (K / GS) + kstep * 16 / GS) * 32 + wsel * 16 + fn4 * 4;   \
             sq0[it] = *(const device ushort4*)(S + sb);                                                           \
             if (!TQ4 && !MXFP4) bq0[it] = *(const device ushort4*)(Bz + sb);                                      \
         } else {                                                                                                  \
             const uint l = u & 31u, bl = (u >> 5) / KQ, kstep = uint(STEP) * KQ + (u >> 5) % KQ;                  \
             const uint fn4 = ((l >> 2) & 2u) | (l & 1u);                                                          \
-            const device uint* wp = W32 + (((size_t)(blk0 + bl) * (K / 16) + kstep) * 32 + l) * 2;                \
+            const device uint* wp = W32 + (((size_t)(blk0_s + bl) * (K / 16) + kstep) * 32 + l) * 2;              \
             wq[it][0] = wp[0]; wq[it][1] = wp[1];                                                                 \
-            const size_t sb = ((size_t)(blk0 + bl) * (K / GS) + kstep * 16 / GS) * 32 + fn4 * 4;                 \
+            const size_t sb = ((size_t)(blk0_s + bl) * (K / GS) + kstep * 16 / GS) * 32 + fn4 * 4;               \
             sq0[it] = *(const device ushort4*)(S + sb); sq1[it] = *(const device ushort4*)(S + sb + 16);          \
             if (!TQ4 && !MXFP4) {bq0[it] = *(const device ushort4*)(Bz + sb); bq1[it] = *(const device ushort4*)(Bz + sb + 16);} \
         }                                                                                                         \
     }
+    for (int s = 0; s < (HC > 0 ? HC : 1); ++s) {
+    const uint blk0_s = (uint(s) * uint(H_OUT) + col0) / 32u;
+    if (s > 0) for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
     if (PF) {TQ_STAGE_LOAD(0)}
     for (int st = 0; st < STEPS; st++) {
         const int buf = st & 1;
@@ -576,17 +582,46 @@ const char* kPrefill = R"METAL(
             if (buf) op.run(as, b1, acc); else op.run(as, b0, acc);
         }
     }
+    if (HC > 0) {
+        if (FULL || rows > 0) {
+            for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                const auto idx = acc.get_multidimensional_index(i);
+                if (!FULL && int(idx[1]) >= rows) continue;
+                const size_t ax = (size_t(row0 + int(idx[1])) * uint(HC) + uint(s)) * uint(H_OUT) + col0 + uint(idx[0]);
+                const float xv = AUX_BF16 ? as_type<float>(uint(((const device ushort*)Aux)[ax]) << 16)
+                                          : float(((const device half*)Aux)[ax]);
+                mix[i] += xv / (1.0f + metal::exp(-acc[i]));
+            }
+        }
+        if (s + 1 < HC) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    }
 #undef TQ_STAGE_LOAD
     if (!FULL && rows <= 0) return;
+    if (HC > 0) {
+        const float inv_hc = 1.0f / float(HC);
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto idx = acc.get_multidimensional_index(i);
+            if (!FULL && int(idx[1]) >= rows) continue;
+            const size_t o = size_t(row0 + int(idx[1])) * uint(H_OUT) + col0 + uint(idx[0]);
+            const float outv = mix[i] * inv_hc;
+            if (OMODE == 1) ((device half*)Y)[o] = half(outv);
+            else if (OMODE == 2) ((device bfloat16_t*)Y)[o] = bfloat16_t(outv);
+            else ((device float*)Y)[o] = outv;
+        }
+        return;
+    }
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
         if (!acc.is_valid_element(i)) continue;
         const auto idx = acc.get_multidimensional_index(i);
         if (!FULL && int(idx[1]) >= rows) continue;
-        const size_t o = (size_t)(row0 + int(idx[1])) * N + blk0 * 32 + uint(idx[0]);
+        const size_t o = (size_t)(row0 + int(idx[1])) * N + col0 + uint(idx[0]);
         float v = acc[i];
-        if (EP == 1) {const float g = float(Aux[o]); v *= g / (1.0f + metal::exp(-g));}
-        else if (EP == 2) v += float(Aux[o]);
-        Y[o] = half(v);
+        if (EP == 1) {const float g = float(((const device half*)Aux)[o]); v *= g / (1.0f + metal::exp(-g));}
+        else if (EP == 2) v += float(((const device half*)Aux)[o]);
+        ((device half*)Y)[o] = half(v);
     }
 )METAL";
 mx::array pack_nax_4bit_words(const mx::array& codes, int rows, int columns) {
@@ -960,9 +995,38 @@ mx::array nax_affine_prefill(const NaxAffine& w, const mx::array& input, int ep,
     auto count = mx::array(&m32, {1}, mx::uint32);
     const int threads = 32 * sgs, tx = w.rows / tn, ty = mp / tile;
     auto y = kernel({w.words, w.scales, w.biases, x, a, count}, {{mp, w.rows}}, {mx::float16}, rf ? std::tuple<int, int, int>{ty * threads, tx, 1} : std::tuple<int, int, int>{tx * threads, ty, 1}, {threads, 1, 1},
-                    {{"K", w.columns}, {"N", w.rows}, {"GS", w.group}, {"TQ4", w.tq4}, {"MXFP4", w.mxfp4}, {"RS", rs}, {"TN", tn}, {"SGS", sgs}, {"EP", ep}, {"TB", tb}, {"PF", pf}, {"FULL", 1}, {"RF", rf}},
+                    {{"K", w.columns}, {"N", w.rows}, {"GS", w.group}, {"TQ4", w.tq4}, {"MXFP4", w.mxfp4}, {"RS", rs}, {"TN", tn}, {"SGS", sgs}, {"EP", ep}, {"TB", tb}, {"PF", pf}, {"FULL", 1}, {"RF", rf}, {"HC", 0}, {"OMODE", 1}, {"AUX_BF16", 0}},
                     std::nullopt, false, mx::Device(mx::Device::gpu))[0];
     return mp == m ? y : mx::slice(y, {0, 0}, {m, w.rows});
+}
+
+mx::array nax_affine_hc_up_mix_prefill(const NaxAffine& up, const mx::array& normed,
+                                       const mx::array& low, int hc, int out_mode) {
+    if (normed.ndim() != 3 || low.ndim() != 2 || normed.shape(0) != low.shape(0) || normed.shape(0) < 1 ||
+        hc < 1 || normed.shape(1) != hc || low.shape(1) != up.columns || up.rows != hc * normed.shape(2) ||
+        normed.shape(2) % 64 != 0 || up.bits != 4 || up.q6 || up.group % 32 != 0 || up.columns % 64 != 0)
+        throw std::invalid_argument("nax affine hc_up_mix_prefill: invalid shape or quant");
+    constexpr int rs = 16, tn = 64, sgs = 4, tile = sgs * rs;
+    const int m = low.shape(0), H = normed.shape(2), mp = (m + tile - 1) / tile * tile;
+    auto pad16 = [&](const mx::array& v) {
+        auto h = v.dtype() == mx::float16 ? v : mx::astype(v, mx::float16);
+        return mx::contiguous(mp == m ? h : mx::pad(h, {{0, mp - m}, {0, 0}}));
+    };
+    auto x = pad16(low);
+    const bool aux_bf16 = normed.dtype() == mx::bfloat16;
+    auto aux = aux_bf16 ? normed : (normed.dtype() == mx::float16 ? normed : mx::astype(normed, mx::float16));
+    aux = mx::contiguous(mp == m ? aux : mx::pad(aux, {{0, mp - m}, {0, 0}, {0, 0}}));
+    static auto kernel = mx::fast::metal_kernel("tqllm_nax_affine_prefill", {"W", "S", "Bz", "X", "Aux", "R"}, {"Y"}, kPrefill, kHeader);
+    const uint32_t m32 = uint32_t(mp);
+    const mx::Dtype out_dt = out_mode == 1 ? mx::float16 : (out_mode == 2 ? mx::bfloat16 : mx::float32);
+    const int threads = 32 * sgs, tx = H / tn, ty = mp / tile;
+    auto y = kernel({up.words, up.scales, up.biases, std::move(x), std::move(aux), mx::array(&m32, {1}, mx::uint32)},
+                    {{mp, H}}, {out_dt}, {ty * threads, tx, 1}, {threads, 1, 1},
+                    {{"K", up.columns}, {"N", up.rows}, {"GS", up.group}, {"TQ4", up.tq4}, {"MXFP4", up.mxfp4},
+                     {"RS", rs}, {"TN", tn}, {"SGS", sgs}, {"EP", 0}, {"TB", 1}, {"PF", 1}, {"FULL", 1}, {"RF", 1},
+                     {"HC", hc}, {"OMODE", out_mode}, {"AUX_BF16", int(aux_bf16)}},
+                    std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+    return mp == m ? y : mx::slice(y, {0, 0}, {m, H});
 }
 
 MlxQuantized nax_affine_to_mlx(const NaxAffine& w) {

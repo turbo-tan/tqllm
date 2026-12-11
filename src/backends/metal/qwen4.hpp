@@ -1,5 +1,6 @@
 #pragma once
 #include "kv_tier.hpp"
+#include <functional>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -31,6 +32,8 @@ public:
     void reset();
     void release_kv();
     void reserve_kv(int rows);
+    // the tokens of the prefill chunk after the next forward(): their PLE rows are read on a host thread meanwhile
+    void prefetch_next(std::span<const uint32_t> tokens);
     void kv_format(KvTier tier);
     KvTier kv_format() const;
     KvTier choose_kv_format(int rows, int prefill_chunk, size_t other_row_bytes = 0) const;
@@ -89,7 +92,8 @@ public:
     mlx::core::array lm_head_matmul(const mlx::core::array& x) const;
     mlx::core::array draft_lm_head_matmul(const mlx::core::array& x) const;
     const mlx::core::array* draft_vocab_ids() const;
-    void warm_up(int verify_rows = 8);
+    // prefill_rows: the engine's chunk size, so its first long request does not pay that shape's compile and buffers
+    void warm_up(int verify_rows = 8, int prefill_rows = 1024);
     void mtp_prefill(std::span<const uint32_t> tokens, const mlx::core::array& h_rows);
     uint32_t mtp_advance(std::span<const uint32_t> tokens, const mlx::core::array& h_rows);
     std::vector<uint32_t> mtp_drafts(uint32_t d1, int count);
@@ -98,6 +102,8 @@ public:
 
     void profile(bool enabled);
     void profile_stages(bool enabled);
+    // every forward() stage output (layer, stage name, array) goes to tap; layer == layer_count() after the trunk
+    void set_stage_tap(std::function<void(int, const char*, const mlx::core::array&)> tap);
     const std::map<std::string, double>& stage_timings() const;
     std::pair<double, double> timings() const;
 

@@ -12,6 +12,9 @@ int attention_gen_partial_floats(int heads, int context, int nq);
 void attention_gen128(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y,
                       float * part, const int * dpos, int nq, int max_seq, int heads, int kvheads, float scale,
                       bool causal, int window, cudaStream_t, int ring = 0);
+// causal multi-query prefill form (see attention_gen.cu); part as for attention_gen128
+void attention_gen128_mq(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y, float * part,
+                         const int * dpos, int nq, int max_seq, int h, int kh, float scale, cudaStream_t s);
 void attention_gen128_multi(const __nv_bfloat16 * q, const __nv_bfloat16 * const * kc_ptrs,
                             const __nv_bfloat16 * const * vc_ptrs, __nv_bfloat16 * y, float * part,
                             int q_seq_stride, int part_seq_stride, const int * dpos, int nq, int max_seq,

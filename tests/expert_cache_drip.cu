@@ -94,6 +94,41 @@ static void run() {
         for (int id : {5, 1, 2}) require(cache.resident(0, id), "drained expert missing (layer 0)");
         for (int id : {6, 7, 3}) require(cache.resident(1, id), "drained expert missing (layer 1)");
     }
+    {   // async stream-ordering: miss_stream==nullptr (internal own_miss) + drip_refill + prepare on a non-default
+        // compute stream AND on cudaStreamPerThread, with NO host cudaDeviceSynchronize() between drip, prepare, and read.
+        cudaStream_t compute = nullptr;
+        check(cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking));
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(64) << 20, source, compute);
+        cache.set_prepacked([&](int l, int id) { return blocks[size_t(l) * experts + id]; }, true);
+        std::vector<char> got;
+        for (int iter = 0; iter < 16; ++iter) {
+            const int l = iter & 1;
+            const int base = (iter * 2) % experts;
+            const int e0 = base, e1 = (base + 1) % experts, e2 = (base + 2) % experts, e3 = (base + 3) % experts;
+            cache.release_bank(l);
+            cache.prepare(l, {e0});  // async miss on internal own_miss
+            cache.queue_refill(l, {e1, e2, e3});
+            cache.drip_refill(SIZE_MAX / 4);  // must wait s.drip on s.miss_done without host sync
+            const std::vector<int> ids{e0, e1, e2, e3};
+            const auto slot = cache.prepare(l, ids);  // must wait compute and cudaStreamPerThread on drip_done/miss_done
+            const auto lay = cache.bank_layout(l);
+            const cudaStream_t reader = (iter & 2) ? cudaStreamPerThread : compute;
+            for (size_t i = 0; i < ids.size(); ++i) {
+                size_t off = 0;
+                for (int k = 0; k < 6; ++k) {
+                    if (!lay.piece[k]) continue;
+                    got.resize(lay.piece[k]);
+                    check(cudaMemcpyAsync(got.data(), lay.dst[k] + size_t(slot[i]) * lay.piece[k], got.size(), cudaMemcpyDeviceToHost, reader));
+                    check(cudaStreamSynchronize(reader));
+                    require(std::memcmp(got.data(), blocks[size_t(l) * experts + ids[i]] + off, got.size()) == 0,
+                            "async drip/miss/prepare stream ordering mismatch");
+                    off += lay.piece[k];
+                }
+            }
+        }
+        check(cudaDeviceSynchronize());
+        check(cudaStreamDestroy(compute));
+    }
     // the quota stays size_t: an int cast of the drain's per-layer quota was 0 or negative for some sizes
     require(drip_quota(SIZE_MAX / 4, 1989870, 8) > (size_t(1) << 32) && drip_quota(1, 1989870, 8) == 1 && drip_quota(1, 0, 8) == 0,
             "drip_quota");

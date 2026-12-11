@@ -178,6 +178,7 @@ struct MixedExpertCache::State {
         checked(cudaStreamWaitEvent(stream, drip_done, 0));
         if (stream != cudaStreamPerThread) checked(cudaStreamWaitEvent(cudaStreamPerThread, drip_done, 0));
         if (miss_stream) checked(cudaStreamWaitEvent(miss_stream, drip_done, 0));
+        if (own_miss && own_miss != miss_stream) checked(cudaStreamWaitEvent(own_miss, drip_done, 0));
         ++counters.pf_pending; drip_unmark();
     }
     // paths that rebuild or rewrite banks without prepare()'s wait on a bank's ready event wait for the drip first
@@ -288,7 +289,13 @@ struct MixedExpertCache::State {
         return true;
     }
     static size_t expert_bytes(const Bank & b) { size_t t = 0; for (int p = 0; p < 3; ++p) t += b.stride[p] + b.aux_stride[p]; return t; }
-    void wait_misses_impl() { if (miss_pending) { checked(cudaStreamWaitEvent(stream, miss_done, 0)); miss_pending = false; } }
+    void wait_misses_impl() {
+        if (miss_pending) {
+            checked(cudaStreamWaitEvent(stream, miss_done, 0));
+            if (stream != cudaStreamPerThread) checked(cudaStreamWaitEvent(cudaStreamPerThread, miss_done, 0));
+            miss_pending = false;
+        }
+    }
     void free(std::vector<Allocation> & memory) {
         cudaDeviceSynchronize();  // a miss or prefetch copy may still write the bank, not only the compute stream
         for (const auto & a : memory) { cudaFree(a.p); live -= a.bytes; }
@@ -498,7 +505,11 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
             for (int j = 0; j < bank->cap; ++j) if (bank->inflight[j] && !is_needed(bank->ids[j])) { ++s.counters.pf_waited_unread; break; }
         }
     }
-    if (bank && bank->pending) { checked(cudaStreamWaitEvent(s.stream, bank->ready, 0)); bank->pending = false; std::fill(bank->inflight.begin(), bank->inflight.end(), 0); }
+    if (bank && bank->pending) {
+        checked(cudaStreamWaitEvent(s.stream, bank->ready, 0));
+        if (s.stream != cudaStreamPerThread) checked(cudaStreamWaitEvent(cudaStreamPerThread, bank->ready, 0));
+        bank->pending = false; std::fill(bank->inflight.begin(), bank->inflight.end(), 0);
+    }
     if (bank) for (int j = 0; j < bank->cap; ++j) if (is_needed(bank->ids[j])) {
         s.where[bank->ids[j]] = j;
         if (bank->speculative[j]) { ++s.prefetch_used; bank->speculative[j] = 0; }
@@ -1004,6 +1015,7 @@ int MixedExpertCache::drip_refill(size_t budget) {
         checked(cudaStreamCreateWithPriority(&s.drip, cudaStreamNonBlocking, least));
         checked(cudaEventCreateWithFlags(&s.drip_done, cudaEventDisableTiming));
     }
+    if (s.miss_pending && s.miss_done) checked(cudaStreamWaitEvent(s.drip, s.miss_done, 0));
     // the layers in the order they run: each bank's copies go together and its ready event follows them, so a layer's
     // next prepare waits for its own copies only (an event after the whole batch held the first layer for all of it)
     size_t per_layer = 0;

@@ -10,6 +10,7 @@ constexpr HfArch kArches[] = {
     {"Qwen4MoeForConditionalGeneration", "qwen4exp", hf_map_qwen4_exp},
     {"Qwen3_5ForConditionalGeneration", "qwen35", hf_map_qwen35},
     {"Inkling2LoopForConditionalGeneration", "inkling2-loop", hf_map_inkling2_loop},
+    {"NanbeigeForCausalLM", "nanbeige", hf_map_nanbeige},
 };
 }  // namespace
 

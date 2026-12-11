@@ -208,7 +208,7 @@ public:
     // borrowed banks back, filled with the prompt's most-routed experts (Strata does the same)
     // after release_prefill (buffers freed, pool trimmed): the ledger rebuilds the borrowed banks; a bank that no longer
     // fits refills on its first use in decode
-    void refill_borrowed();
+    void refill_borrowed(bool before_catchup = false);
     void arena_resize(size_t bytes);
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int drafts) override;
     void warm_decode_graphs();  // fn_engine_load.cpp: a short chat's decode graphs, captured at load on the kept model

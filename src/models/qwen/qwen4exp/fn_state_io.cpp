@@ -19,6 +19,9 @@
 #include <iterator>
 #include <mutex>
 #include <thread>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace tqllm::flashnext {
 namespace {
@@ -55,6 +58,23 @@ void copy_wide(char * dst, const char * src, size_t n) {
         w.push_back(std::async(std::launch::async, [=] { std::memcpy(dst + i * step, src + i * step, i + 1 == parts ? n - i * step : step); }));
     std::memcpy(dst, src, parts == 1 ? n : step);
     for (auto & f : w) f.get();
+}
+// Maps the state block's pages on a few threads while the card copies into the ring, so copy_wide meets mapped pages.
+// Advice only (4 KB pages, Linux 5.14+): where it fails the copy faults them as before. The futures join on destruction.
+std::vector<std::future<void>> map_ahead(char * block, size_t bytes) {
+    std::vector<std::future<void>> w;
+#ifdef MADV_POPULATE_WRITE
+    constexpr size_t kStep = size_t(16) << 20, kThreads = 4;  // short calls: each holds the process's mapping lock
+    if (bytes < 4 * kStep) return w;
+    for (size_t t = 0; t < kThreads; ++t)
+        w.push_back(std::async(std::launch::async, [=] {
+            for (size_t at = t * kStep; at < bytes; at += kThreads * kStep)
+                if (madvise(block + at, std::min(kStep, bytes - at), MADV_POPULATE_WRITE) != 0) return;
+        }));
+#else
+    (void) block; (void) bytes;
+#endif
+    return w;
 }
 cudaStream_t copy_stream() { static cudaStream_t s = [] { cudaStream_t q = nullptr; ck(cudaStreamCreateWithFlags(&q, cudaStreamNonBlocking)); return q; }(); return s; }
 
@@ -143,6 +163,7 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s) {
     if (posix_memalign(&raw_block, 4096, alloc_bytes) != 0 || !raw_block) throw std::bad_alloc();
     char * block = static_cast<char *>(raw_block);
     std::shared_ptr<char> owner(block, [](char * q) { std::free(q); });
+    const auto mapping = map_ahead(block, alloc_bytes);  // after owner: joined before the block can be freed
     auto blob = std::make_unique<StateBlob>();
     const cudaStream_t st = copy_stream();
     auto & bounce = d2h_bounce();

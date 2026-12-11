@@ -3,12 +3,29 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
-## Unreleased
+## 3.1.0 (2026-12-11)
 
-- Fixed: the prompt read of the Qwen4 engine (Qwen4 models, Flash-Next, the MTP layer) on fully resident expert banks
+### New
+- Nanbeige4.3-3B (`NanbeigeForCausalLM`): BF16 engine and a TQT-quantised dense overlay, with its own tokenizer, a
+  CUDA-graph decode path and a prefill path for long prompts. On an RTX 3090, same engine and greedy decoding: TQT
+  decodes at about 160 tok/s against 52 tok/s for BF16, and both score 93 and 92 of 100 on a GSM8K-100 sample.
+  V100 (compute capability 7.x) runs the FP16 GEMM path.
+- tqChat: glass themes, links you paste are read and `web_search` / `read_link` tools through a local helper, a model
+  picker for the server it is open on (#187). A reply cut off by a dropped connection keeps the text received, and a
+  stream that ends without a finish marker is reported as stopped early instead of looking complete; a connection that
+  fails before the first token is retried once (#191).
+- Qwen4 / Flash-Next: a kept conversation's old K/V moves to host memory when a new request is short of memory, so
+  long chats on a 24 GB card no longer fail with "prefill plan: N MB short" (#186, #189).
+- Expert cache: ordered streams for own-miss and drip copies, a host slab pool with retry, and an async regression test.
+- Metal (Mac): faster NAX MoE prefill, 4096-row prefill chunks on Macs with 28 GiB or more, and the pending v3 fixes.
+
+### Fixed
+- A request's `medium` reasoning effort no longer reaches a template that refuses it (Qwen4 returned HTTP 400); an
+  operator's `--chat-template-kwargs` effort stays the default. tqChat shows the server's error text (#192, #193).
+- The prompt read of the Qwen4 engine (Qwen4 models, Flash-Next, the MTP layer) on fully resident expert banks
   could build the grouped-GEMM tile list with holes, duplicates or entries past its buffer: a race between the warps
   that place the tiles. Its warp scan also named too few lanes in a shuffle mask.
-- Fixed: dense Qwen3.5 / Qwen3.8 models with `--split layer` and `-fitl off` now refuse to start when the asked context
+- Dense Qwen3.5 / Qwen3.8 models with `--split layer` and `-fitl off` now refuse to start when the asked context
   does not fit on every GPU, as documented, reporting the load result of each rank without trying a shorter context.
 
 ## 3.0.1 (2026-12-08)

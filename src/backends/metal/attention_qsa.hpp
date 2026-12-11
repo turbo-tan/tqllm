@@ -8,11 +8,16 @@
 // below that it runs the dense exact kernel. Every value a row uses depends only on its own query and the committed
 // cache, in a fixed order, so a tree row equals its one-token step bit for bit.
 #include "matrix_unit.hpp"
+#include "debug.hpp"
+#include <cstdio>
+#include <chrono>
 #include "kernel_rows.hpp"
 #include "threadgroup_fit.hpp"
 #include <mlx/mlx.h>
 #include <algorithm>
 #include <optional>
+#include <limits>
+#include <cmath>
 #include <string>
 #include <stdexcept>
 #include <vector>
@@ -473,5 +478,66 @@ inline mlx::core::array prefill_attention_qsa(
     }
     auto merged = mx::reshape(mx::transpose(out, {1, 0, 2, 3}), {1, heads, mp, dim});
     return mp == m ? merged : mx::slice(merged, {0, 0, 0, 0}, {1, heads, m, dim});
+}
+// Prefill rows over QSA-selected keys as the reference defines them (mlx-lm qwen4_exp QSAIndexer): with more than
+// kQsaPick * kQsaBlock keys, the row at position p attends to the kQsaPick complete 4-key blocks visible to it with the
+// highest sum over the 4 indexer heads of relu(q . block) / sqrt(128) (FP32, BF16 block keys), plus its own partial
+// block up to p. Rows run in groups of kRows with a key mask over all `need` keys (selection-exact, dense cost).
+inline mlx::core::array prefill_attention_qsa_ref(const mlx::core::array& q, const mlx::core::array& k,
+                                                  const mlx::core::array& v, float scale, int need, const QsaRows& qrows,
+                                                  int start) {
+    namespace mx = mlx::core;
+    constexpr int kRows = 256;
+    const int heads = q.shape(1), m = q.shape(2), dim = q.shape(3), kvh = k.shape(1);
+    const int nb = need / kQsaBlock, pick = std::min(kQsaPick, nb);
+    auto bt = mx::transpose(mx::astype(mx::astype(mx::slice(qrows.blocks, {0, 0}, {nb, kQsaDim}), mx::bfloat16), mx::float32));
+    auto keys = mx::astype(mx::slice(k, {0, 0, 0, 0}, {1, kvh, need, dim}), mx::float16);
+    auto values = mx::astype(mx::slice(v, {0, 0, 0, 0}, {1, kvh, need, dim}), mx::float16);
+    auto q16 = mx::astype(q, mx::float16);
+    auto col = mx::reshape(mx::arange(nb, mx::int32), {1, nb});
+    auto kpos = mx::reshape(mx::arange(need, mx::int32), {1, need});
+    const float inv = 1.0f / std::sqrt(float(kQsaDim));
+    std::vector<mx::array> parts;
+    static const bool union_stats = tqllm::debug_on("qsaunion");
+    long u_sum[3] = {0, 0, 0}, u_cnt[3] = {0, 0, 0};
+    int u_max[3] = {0, 0, 0};
+    for (int r0 = 0; r0 < m; r0 += kRows) {
+        const int r1 = std::min(m, r0 + kRows), n = r1 - r0;
+        auto pos = mx::reshape(mx::arange(start + r0, start + r1, mx::int32), {n, 1});
+        auto ncomp = mx::floor_divide(mx::add(pos, mx::array(1, mx::int32)), mx::array(kQsaBlock, mx::int32));
+        auto qi = mx::reshape(mx::astype(mx::slice(qrows.q, {r0, 0, 0}, {r1, kQsaHeads, kQsaDim}), mx::float32),
+                              {n * kQsaHeads, kQsaDim});
+        auto sc = mx::reshape(mx::maximum(mx::matmul(qi, bt), mx::array(0.0f)), {n, kQsaHeads, nb});
+        sc = mx::multiply(mx::sum(sc, 1), mx::array(inv));
+        sc = mx::where(mx::less(col, ncomp), sc, mx::array(-std::numeric_limits<float>::infinity()));
+        auto top = mx::astype(mx::slice(mx::argpartition(mx::negative(sc), pick - 1, -1), {0, 0}, {n, pick}), mx::int32);
+        auto ok = mx::greater(mx::take_along_axis(sc, top, -1), mx::array(-std::numeric_limits<float>::infinity()));
+        auto bm = mx::put_along_axis(mx::zeros({n, nb + 1}, mx::bool_), mx::where(ok, top, mx::array(nb, mx::int32)),
+                                     mx::array(true), -1);
+        auto km = mx::reshape(mx::broadcast_to(mx::reshape(mx::slice(bm, {0, 0}, {n, nb}), {n, nb, 1}), {n, nb, kQsaBlock}),
+                              {n, nb * kQsaBlock});
+        if (need > nb * kQsaBlock) km = mx::pad(km, {{0, 0}, {0, need - nb * kQsaBlock}});
+        auto own = mx::logical_and(mx::greater_equal(kpos, mx::multiply(ncomp, mx::array(kQsaBlock, mx::int32))),
+                                   mx::less_equal(kpos, pos));
+        if (union_stats && n % 64 == 0) {
+            for (int ti = 0; ti < 3; ++ti) {
+                const int t = 16 << ti;
+                auto u = mx::astype(mx::sum(mx::any(mx::reshape(mx::slice(bm, {0, 0}, {n, nb}), {n / t, t, nb}), 1), 1), mx::int32);
+                u_sum[ti] += mx::sum(u).item<int32_t>();
+                u_cnt[ti] += n / t;
+                u_max[ti] = std::max(u_max[ti], mx::max(u).item<int32_t>());
+            }
+        }
+        auto mask = mx::reshape(mx::logical_or(km, own), {1, 1, n, need});
+        auto qc = mx::slice(q16, {0, 0, r0, 0}, {1, heads, r1, dim});
+        auto out = mx::fast::scaled_dot_product_attention(qc, keys, values, scale, "", mask);
+        mx::eval(out);
+        parts.push_back(out);
+    }
+    if (union_stats && u_cnt[0] > 0)
+        std::fprintf(stderr, "QSA_UNION need %d blocks %d tile16 %.0f %d tile32 %.0f %d tile64 %.0f %d\n", need, nb,
+                     double(u_sum[0]) / u_cnt[0], u_max[0], double(u_sum[1]) / u_cnt[1], u_max[1],
+                     double(u_sum[2]) / u_cnt[2], u_max[2]);
+    return mx::astype(parts.size() == 1 ? parts[0] : mx::concatenate(parts, 2), q.dtype());
 }
 }  // namespace tqllm::mlx_backend

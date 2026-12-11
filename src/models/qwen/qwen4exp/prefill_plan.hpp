@@ -263,6 +263,19 @@ inline ResidentNoBorrowChoice pick_resident_no_borrow_chunk(
     return {};
 }
 
+// Minimum device memory a bank refill must leave free: small cards keep their tier reserve,
+// and an overlapped refill before MTP catch-up also leaves the planned catch-up peak free.
+inline size_t refill_keep_free_bytes(bool small_card, size_t small_card_keep, size_t pending_catchup_bytes) {
+    return std::max(small_card ? small_card_keep : size_t(0), pending_catchup_bytes);
+}
+
+// Under --exact on, a resident no-borrow chunk chosen from the fixed base budget stays fixed
+// regardless of transient free_now() jitter (any live shortfall is covered by borrowing banks,
+// never by changing chunk boundaries). Under --exact off, commit only if live room avoids borrow.
+inline bool should_commit_resident_no_borrow(bool exact, const PrefillPlan & p_live) {
+    return exact || (p_live.release == 0 && p_live.host_copies == 0);
+}
+
 // A plan that borrows leaves this much spare: it does not count every allocation (RTX 3090, a chat read again after an
 // edited reply: 2022 MB planned, 2134 MB free after 3 banks, out of memory in a recurrent layer). The chunk, and so the
 // text, stay as planned. Small cards size their banks their own way.

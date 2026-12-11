@@ -35,6 +35,18 @@ void attention_gen128(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const _
     attn_gen_merge_k<128><<<dim3(h, nq), 128, 0, s>>>(part, y, nsplit, h);
 }
 
+// Multi-query form of attention_gen128 for causal prefill chunks: one CTA serves q_per query rows of a KV head, so each K/V chunk is
+// read once per q_per queries instead of once per query. Same partials and merge as attention_gen128; the reduction order differs
+// from the per-query kernel, so callers that must match single-token decode bit for bit keep attention_gen128.
+void attention_gen128_mq(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y,
+                         float * part, const int * dpos, int nq, int max_seq, int h, int kh, float scale, cudaStream_t s) {
+    if (h % kh || h / kh > GEN_MAXG) throw std::invalid_argument("attention_gen128_mq: <= 8 query heads per KV head");
+    constexpr int CH = gen_chunk<128>();
+    const int nsplit = (max_seq + CH - 1) / CH, g = h / kh, q_per = 32 / g, nz = (nq + q_per - 1) / q_per;
+    attn_gen_mq_k<128><<<dim3(kh, nsplit, nz), 128, 0, s>>>(q, kc, vc, part, dpos, nq, h, kh, scale, nsplit, 1, 0, 0);
+    attn_gen_merge_k<128><<<dim3(h, nq), 128, 0, s>>>(part, y, nsplit, h);
+}
+
 void attention_gen128_multi(const __nv_bfloat16 * q, const __nv_bfloat16 * const * kc_ptrs,
                             const __nv_bfloat16 * const * vc_ptrs, __nv_bfloat16 * y, float * part,
                             int q_seq_stride, int part_seq_stride, const int * dpos, int nq, int max_seq,
