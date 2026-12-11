@@ -504,6 +504,14 @@ void nemotron_h_validate_gguf(const GgufFile & gguf, bool validate_shapes, bool 
     for (const auto & spec : specs) {
         auto it = gguf.tensors.find(spec.name);
         if (it == gguf.tensors.end()) {
+            const auto pos = spec.name.find("ffn_exp_probs_b.bias");
+            if (pos != std::string::npos) {
+                std::string alt = spec.name;
+                alt.replace(pos, 20, "exp_probs_b.bias");
+                it = gguf.tensors.find(alt);
+            }
+        }
+        if (it == gguf.tensors.end()) {
             if (spec.required) {
                 throw std::runtime_error("nemotron_h: missing required tensor " + spec.name);
             }

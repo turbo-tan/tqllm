@@ -7,6 +7,7 @@
 
 namespace tqllm_attn_gen {
 constexpr int GEN_MAXG = 8;
+template <int DIM> __host__ __device__ constexpr int gen_maxg() { return DIM <= 128 ? 16 : 8; }
 template <int DIM> __host__ __device__ constexpr int gen_chunk() { return DIM <= 64 ? 128 : 64; }
 
 // ---- general multi-query attention (drafter): per-query key range [lo, hi) with an optional sliding window ----
@@ -18,10 +19,11 @@ __global__ void attn_gen_split_k(const __nv_bfloat16 * q, const __nv_bfloat16 * 
                                  float * part, const int * dpos, int nq, int heads, int kvheads, float scale,
                                  int nsplit, int causal, int window, int ring) {
     constexpr int CHUNK = gen_chunk<DIM>();
-    __shared__ float qs[GEN_MAXG][DIM];
-    __shared__ float sc[GEN_MAXG][CHUNK];
+    constexpr int MAXG = gen_maxg<DIM>();
+    __shared__ float qs[MAXG][DIM];
+    __shared__ float sc[MAXG][CHUNK];
     __shared__ __align__(16) __nv_bfloat16 vs[CHUNK][DIM];
-    __shared__ float mx[GEN_MAXG], sm[GEN_MAXG];
+    __shared__ float mx[MAXG], sm[MAXG];
     const int kh = blockIdx.x, split = blockIdx.y, z = blockIdx.z, t = threadIdx.x;
     const int g = heads / kvheads;
     const int p = *dpos + z, hi = causal ? p + 1 : *dpos + nq, lo = window > 0 ? max(0, p - window + 1) : 0;
@@ -47,8 +49,8 @@ __global__ void attn_gen_split_k(const __nv_bfloat16 * q, const __nv_bfloat16 * 
     }
     __syncthreads();
     if (t < CHUNK) {
-        float sacc[GEN_MAXG];
-        for (int h = 0; h < GEN_MAXG; ++h) sacc[h] = 0.f;
+        float sacc[MAXG];
+        for (int h = 0; h < MAXG; ++h) sacc[h] = 0.f;
         const bool live = t < n && start + t >= a;
         if (live) {
             const uint4 * kr = reinterpret_cast<const uint4 *>(kc + (int64_t(slot0 + t) * kvheads + kh) * DIM);
@@ -231,10 +233,11 @@ __global__ void attn_gen_split_multi_k(const __nv_bfloat16 * q, const __nv_bfloa
     const __nv_bfloat16 * qa = q + int64_t(a) * q_seq_stride, * kc = kc_ptrs[a], * vc = vc_ptrs[a];
     float * pa = part + int64_t(a) * part_seq_stride;
     constexpr int CHUNK = gen_chunk<DIM>();
-    __shared__ float qs[GEN_MAXG][DIM];
-    __shared__ float sc[GEN_MAXG][CHUNK];
+    constexpr int MAXG = gen_maxg<DIM>();
+    __shared__ float qs[MAXG][DIM];
+    __shared__ float sc[MAXG][CHUNK];
     __shared__ __align__(16) __nv_bfloat16 vs[CHUNK][DIM];
-    __shared__ float mx[GEN_MAXG], sm[GEN_MAXG];
+    __shared__ float mx[MAXG], sm[MAXG];
     const int kh = blockIdx.x, split = blockIdx.y, t = threadIdx.x, g = heads / kvheads;
     const int da = dpos[a], p = da + z, hi = causal ? p + 1 : da + nq, lo = window > 0 ? max(0, p - window + 1) : 0;
     const int base = ring ? max(0, da - window + 1) / CHUNK * CHUNK : 0;
@@ -255,7 +258,7 @@ __global__ void attn_gen_split_multi_k(const __nv_bfloat16 * q, const __nv_bfloa
     }
     __syncthreads();
     if (t < CHUNK) {
-        float sacc[GEN_MAXG] = {};
+        float sacc[MAXG] = {};
         const bool live = t < n && start + t >= a0;
         if (live) {
             const uint4 * kr = reinterpret_cast<const uint4 *>(kc + (int64_t(slot0 + t) * kvheads + kh) * DIM);

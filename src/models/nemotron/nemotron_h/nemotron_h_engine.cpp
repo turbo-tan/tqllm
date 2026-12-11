@@ -393,7 +393,7 @@ struct NemotronHEngine final : Engine {
 
                 case NemotronHLayerType::MoE: {
                     L.router = load_mat(f, blk_name(i, "ffn_gate_inp.weight"));
-                    L.exp_bias = load_f32(f, blk_name(i, "ffn_exp_probs_b.bias"));
+                    L.exp_bias = load_f32(f, f.tensors.count(blk_name(i, "exp_probs_b.bias")) ? blk_name(i, "exp_probs_b.bias") : blk_name(i, "ffn_exp_probs_b.bias"));
                     if (hp.has_latent_moe()) {
                         L.latent_down = load_mat(f, blk_name(i, "ffn_latent_down.weight"));
                         L.latent_up = load_mat(f, blk_name(i, "ffn_latent_up.weight"));
