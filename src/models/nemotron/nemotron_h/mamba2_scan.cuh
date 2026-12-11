@@ -73,9 +73,11 @@ void mamba2_scan_prefill_bf16(
     int z_stride, int dt_stride, float dt_min, cudaStream_t stream);
 
 // Per-group RMSNorm on y_gated [n_seqs, d_inner] FP32 using norm_w [d_inner] FP32.
+// Optional out_h writes FP16 copy of the BF16 output in the same pass to avoid a separate bf16_to_f16 launch.
 void mamba2_group_rmsnorm_bf16(
     const float * y_gated, const float * norm_w, bf16 * out,
-    int n_seqs, int d_inner, int n_group, float eps, cudaStream_t stream);
+    int n_seqs, int d_inner, int n_group, float eps, cudaStream_t stream,
+    f16 * out_h = nullptr);
 
 void mamba2_group_rmsnorm_f16(
     const float * y_gated, const float * norm_w, f16 * out,
@@ -87,19 +89,42 @@ void mamba2_group_rmsnorm_f32(
 
 // Squared-ReLU activation with optional elementwise multiplier and scalar scale:
 //   y[i] = max(0, x[i])^2 * (mul ? mul[i] : 1) * scale
-void relu2_mul_bf16(const bf16 * x, const bf16 * mul, bf16 * y, size_t n, float scale, cudaStream_t stream);
+// Optional y_h writes FP16 copy of the BF16 output in the same pass.
+void relu2_mul_bf16(const bf16 * x, const bf16 * mul, bf16 * y, size_t n, float scale, cudaStream_t stream, f16 * y_h = nullptr);
 void relu2_mul_f16(const f16 * x, const f16 * mul, f16 * y, size_t n, float scale, cudaStream_t stream);
 void relu2_mul_f32(const float * x, const float * mul, float * y, size_t n, float scale, cudaStream_t stream);
 
 // Engine helper kernels for NemotronHEngine (BF16 activations, FP32 weights/norms/accumulators).
 void gather_bf16(const bf16 * table, const uint32_t * tokens, bf16 * y, int rows, int hidden, cudaStream_t stream);
-void rmsnorm_bf16(const bf16 * x, const float * w, bf16 * y, int rows, int n, float eps, cudaStream_t stream);
+void rmsnorm_bf16(
+    const bf16 * x, const float * w, bf16 * y, int rows, int n, float eps, cudaStream_t stream,
+    f16 * y_h = nullptr, int8_t * q8_out = nullptr, float2 * ds_out = nullptr);
+void quantize_q8_1_bf16(const bf16 * x, int8_t * q8_out, float2 * ds_out, int n_elems, cudaStream_t stream);
+void dp4a_matvec_bf16(
+    int fmt, const void * w, const void * aux, const int8_t * xq, const float2 * xds,
+    bf16 * y, int rows, int cols, cudaStream_t stream);
+void dp4a_matvec_f32(
+    int fmt, const void * w, const void * aux, const int8_t * xq, const float2 * xds,
+    float * y, int rows, int cols, cudaStream_t stream);
+void dp4a_expert_matvec_bf16(
+    int fmt, const void * w, const void * aux, const int8_t * xq, const float2 * xds,
+    bf16 * y, int rows, int cols, const int * expert_ids, int topk, bool per_expert_input,
+    cudaStream_t stream);
 void cache_write_bf16(const bf16 * k, const bf16 * v, bf16 * kc, bf16 * vc, int rows, int kv_dim, const int * dpos, cudaStream_t stream);
+void nope_gqa_prefill_bf16(
+    const bf16 * q, const bf16 * kc, const bf16 * vc, bf16 * out,
+    const int * dpos, int n_tok, int n_head, int n_head_kv, int head_dim,
+    float scale, cudaStream_t stream);
+int nope_gqa_decode_partial_floats(int n_head, int head_dim);
+void nope_gqa_decode_bf16(
+    const bf16 * q, const bf16 * kc, const bf16 * vc, bf16 * out, float * part,
+    const int * dpos, int n_head, int n_head_kv, int head_dim,
+    float scale, cudaStream_t stream);
 void residual_add_bf16(bf16 * x, const bf16 * y, size_t n, cudaStream_t stream);
 void add_bias_bf16(bf16 * y, const float * bias, int rows, int cols, cudaStream_t stream);
 void bf16_to_f16(const bf16 * x, f16 * y, size_t n, cudaStream_t stream);
 void f16_to_bf16(const f16 * x, bf16 * y, size_t n, cudaStream_t stream);
-void moe_weighted_sum_bf16(const bf16 * exp_out, const float * weights, bf16 * out, int rows, int topk, int dim, cudaStream_t stream);
+void moe_weighted_sum_bf16(const bf16 * exp_out, const float * weights, bf16 * out, int rows, int topk, int dim, cudaStream_t stream, f16 * out_h = nullptr);
 void argmax_f32(const float * x, int n, uint32_t * out, cudaStream_t stream);
 
 }  // namespace tqllm_nemotron

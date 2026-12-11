@@ -181,10 +181,10 @@ __device__ __forceinline__ uint32_t nvf4_codes(uint32_t c) {
 // TQFN_TILED expert banks: the code bytes of 16-row x 4-block tiles are stored lane-contiguous (row-in-tile major, then
 // block-in-quad), so the 32 lanes of a warp load one contiguous run instead of 8 strided row pieces. Same bytes, same math.
 __constant__ int c_tiled_experts = 0;
-__host__ __device__ constexpr int tiled_bpb(int f) { return f == 4 || f == 5 ? 12 : f == 1 || f == 13 || f == 14 || f == 16 ? 16 : f == 7 ? 24 : f == 15 || f == 18 ? 32 : (f >= 8 && f <= 12) || f == 17 ? ud_bpb(f) : 0; }
+__host__ __device__ constexpr int tiled_bpb(int f) { return f == 4 || f == 5 ? 12 : f == 1 || f == 13 || f == 14 || f == 16 || f == 19 || f == 20 ? 16 : f == 7 ? 24 : f == 15 || f == 18 ? 32 : (f >= 8 && f <= 12) || f == 17 ? ud_bpb(f) : 0; }
 // dense matrices stored as the same 16-row x 4-block tiles (Q6_K / Q5_K: 24- / 20-byte blocks read 8 rows x 96 / 80 bytes per
 // warp load untiled: ~185 GB/s on a GB10, ~215 tiled); a tiled dense Mat has its own format (DenseTiled, q4.cpp)
-__host__ __device__ constexpr int dense_tiled_bpb(int f) { return f == 7 ? 24 : f == 6 ? 20 : f == 15 ? 32 : 0; }
+__host__ __device__ constexpr int dense_tiled_bpb(int f) { return f == 7 ? 24 : f == 6 ? 20 : f == 15 || f == 18 ? 32 : f == 19 || f == 20 ? 16 : 0; }
 __device__ __forceinline__ int64_t u4h_block_off(int r, int s, int nb, int bpb, bool tiled) {
     if (!tiled) return (int64_t(r) * nb + s) * bpb;
     return (((int64_t(r >> 4) * (nb >> 2) + (s >> 2)) * 16 + (r & 15)) * 4 + (s & 3)) * bpb;
@@ -204,7 +204,7 @@ struct U4hTile {
     }
     __device__ __forceinline__ void load(const uint8_t * w4, const __half2 * sm, int k, int ra, int rb, int s, int nb, bool ok) {
         if (ok) {
-            const bool tl = DT || (GROUPED && tiled_bpb(FMT) && c_tiled_experts);
+            const bool tl = DT || (GROUPED && tiled_bpb(FMT) && c_tiled_experts && (nb & 3) == 0);
             if constexpr (FMT == 16) {  // NVF4: 16 B natural nibbles per 32 weights; aux row = k / 16 E4M3 scales, then the F32 global
                 wa = __ldg(reinterpret_cast<const uint4 *>(w4 + u4h_block_off(ra, s, nb, 16, tl)));
                 wb = __ldg(reinterpret_cast<const uint4 *>(w4 + u4h_block_off(rb, s, nb, 16, tl)));
@@ -323,8 +323,31 @@ struct U4hTile {
                     pk(__floats2half2_rn(fa, -32.f * fa), sa[h], ma[h]);
                     pk(__floats2half2_rn(fb, -32.f * fb), sb[h], mb[h]);
                 }
-            } else if constexpr (FMT == 6 || FMT == 19) {
-                if constexpr (DT && FMT == 6) {
+            } else if constexpr (FMT == 20) {  // U5S (symmetric Q5_0, nb even): 16 B codes + per-row (uint32_t qh[nb], __half d[nb]) = 22 B/blk
+                wa = __ldg(reinterpret_cast<const uint4 *>(w4 + u4h_block_off(ra, s, nb, 16, tl)));
+                wb = __ldg(reinterpret_cast<const uint4 *>(w4 + u4h_block_off(rb, s, nb, 16, tl)));
+                const auto * ab = reinterpret_cast<const uint8_t *>(sm);
+                const uint8_t * ra_aux = ab + int64_t(ra) * nb * 6;
+                const uint8_t * rb_aux = ab + int64_t(rb) * nb * 6;
+                ha = __ldg(reinterpret_cast<const uint32_t *>(ra_aux) + s);
+                hb = __ldg(reinterpret_cast<const uint32_t *>(rb_aux) + s);
+                const float fa = __half2float(__ldg(reinterpret_cast<const __half *>(ra_aux + nb * 4) + s));
+                const float fb = __half2float(__ldg(reinterpret_cast<const __half *>(rb_aux + nb * 4) + s));
+                pk(__floats2half2_rn(fa, -16.f * fa), sa[0], ma[0]);
+                pk(__floats2half2_rn(fb, -16.f * fb), sb[0], mb[0]);
+                sa[1] = sa[0], ma[1] = ma[0], sb[1] = sb[0], mb[1] = mb[0];
+            } else if constexpr (FMT == 19) {
+                wa = __ldg(reinterpret_cast<const uint4 *>(w4 + u4h_block_off(ra, s, nb, 16, tl)));
+                wb = __ldg(reinterpret_cast<const uint4 *>(w4 + u4h_block_off(rb, s, nb, 16, tl)));
+                const uint2 qa = __ldg(reinterpret_cast<const uint2 *>(sm) + int64_t(ra) * nb + s);
+                const uint2 qb = __ldg(reinterpret_cast<const uint2 *>(sm) + int64_t(rb) * nb + s);
+                ha = qa.x;
+                hb = qb.x;
+                pk(*reinterpret_cast<const __half2 *>(&qa.y), sa[0], ma[0]);
+                pk(*reinterpret_cast<const __half2 *>(&qb.y), sb[0], mb[0]);
+                sa[1] = sa[0], ma[1] = ma[0], sb[1] = sb[0], mb[1] = mb[0];
+            } else if constexpr (FMT == 6) {
+                if constexpr (DT) {
                     const int64_t qa = (int64_t(ra >> 4) * (nb >> 2) + (s >> 2)) * 1280;
                     const int64_t qb = (int64_t(rb >> 4) * (nb >> 2) + (s >> 2)) * 1280;
                     const int oa = ((ra & 15) << 2) | (s & 3), ob = ((rb & 15) << 2) | (s & 3);
@@ -339,14 +362,9 @@ struct U4hTile {
                     wb = make_uint4(__ldg(wpb), __ldg(wpb + 1), __ldg(wpb + 2), __ldg(wpb + 3));
                     ha = __ldg(wpa + 4), hb = __ldg(wpb + 4);
                 }
-                if constexpr (FMT == 19) {
-                    pk(sm[u4h_block_off(ra, s, nb, 1, tl)], sa[0], ma[0]);
-                    pk(sm[u4h_block_off(rb, s, nb, 1, tl)], sb[0], mb[0]);
-                } else {
-                    const auto * kh = reinterpret_cast<const uint8_t *>(sm);
-                    pk(k4_sm(kh + (int64_t(ra) * (k / 256) + s / 8) * 16, s % 8), sa[0], ma[0]);
-                    pk(k4_sm(kh + (int64_t(rb) * (k / 256) + s / 8) * 16, s % 8), sb[0], mb[0]);
-                }
+                const auto * kh = reinterpret_cast<const uint8_t *>(sm);
+                pk(k4_sm(kh + (int64_t(ra) * (k / 256) + s / 8) * 16, s % 8), sa[0], ma[0]);
+                pk(k4_sm(kh + (int64_t(rb) * (k / 256) + s / 8) * 16, s % 8), sb[0], mb[0]);
                 sa[1] = sa[0], ma[1] = ma[0], sb[1] = sb[0], mb[1] = mb[0];
             } else {
                 wa = __ldg(reinterpret_cast<const uint4 *>(w4 + u4h_block_off(ra, s, nb, 16, tl)));
@@ -381,7 +399,7 @@ struct U4hTile {
             const uint32_t b0 = h ? (u < 2 ? wb.z : wb.w) : (u < 2 ? wb.x : wb.y);
             ca = (a0 >> (4 * (u & 1))) & 0x0F0F0F0Fu;
             cb = (b0 >> (4 * (u & 1))) & 0x0F0F0F0Fu;
-        } else if constexpr (FMT == 6 || FMT == 19) {
+        } else if constexpr (FMT == 6 || FMT == 19 || FMT == 20) {
             const uint32_t a0 = h ? (u < 2 ? wa.z : wa.w) : (u < 2 ? wa.x : wa.y);
             const uint32_t b0 = h ? (u < 2 ? wb.z : wb.w) : (u < 2 ? wb.x : wb.y);
             ca = ((a0 >> (4 * (u & 1))) & 0x0F0F0F0Fu) | (((((ha >> (16 * h + 4 * u)) & 0xF) * 0x00204081u) & 0x01010101u) << 4);
@@ -473,7 +491,7 @@ struct U4hTile {
                     wb4[u] |= spread2((xb >> (8 * u)) & 0xFF);
                 }
             }
-            if constexpr (FMT == 6 || FMT == 19) {  // high bit of code 4u + j (group h) is bit 16 h + 4 u + j
+            if constexpr (FMT == 6 || FMT == 19 || FMT == 20) {  // high bit of code 4u + j (group h) is bit 16 h + 4 u + j
 #pragma unroll
                 for (int u = 0; u < 4; ++u) {
                     wa4[u] |= ((((ha >> (16 * h + 4 * u)) & 0xF) * 0x00204081u) & 0x01010101u) << 4;
@@ -911,7 +929,7 @@ template <int FMT> __host__ __device__ constexpr int i8_offset() {  // min == -o
     // whatever the format's code offset is (the per-format offset table was wrong for IQ2_S and unverified for IQ3_S).
     return (FMT == 13 || FMT == 14 || FMT == 15 || FMT == 18) ? 128 : 0;
 }
-template <int FMT> __host__ __device__ constexpr bool i8_one_scale() { return FMT == 1 || FMT == 5 || FMT == 6 || FMT == 13 || FMT == 14 || FMT == 18 || FMT == 19; }
+template <int FMT> __host__ __device__ constexpr bool i8_one_scale() { return FMT == 1 || FMT == 5 || FMT == 6 || FMT == 13 || FMT == 14 || FMT == 18 || FMT == 19 || FMT == 20; }
 // TOKEN: one activation scale per token (xs[row][0]), applied once at the store; the per-block epilogue is then weight
 // scale only (8 scalar instructions per k32 MMA instead of 14). Per-32 scales (TOKEN = false) isolate outliers per block.
 template <int FMT, bool GROUPED, bool TOKEN = false, typename OUT = __nv_bfloat16>

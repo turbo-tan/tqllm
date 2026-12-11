@@ -2,6 +2,7 @@
 // verifies bit-exact FP16 dequant, dense matvec_f32 & gemm, and stacked expert_matvec & grouped expert_gemm.
 #include "experts/moe_kernels.cuh"
 #include "formats/weight/dequant.hpp"
+#include "formats/weight/quant_kernels.cuh"
 #include "formats/weight/weight_format.hpp"
 
 #include <cuda_bf16.h>
@@ -131,7 +132,52 @@ static bool test_type(uint32_t gguf_type, const char * label, int rows, int cols
                 }
             }
         }
+        // Also test tiled expert bank path when cols % 128 == 0
+        if ((cols % 128) == 0 && (rows % 16) == 0) {
+            tqllm_cuda::tile_expert_rows_device(static_cast<char *>(const_cast<void *>(m.p)), n_exp, rows, cols, 16, nullptr);
+            tqllm_cuda::set_tiled_experts(true);
+            __nv_bfloat16 * d_y_emv_t = nullptr, * d_y_eg_t = nullptr;
+            check(cudaMalloc(&d_y_emv_t, size_t(n_tok) * topk * rows * sizeof(__nv_bfloat16)));
+            check(cudaMalloc(&d_y_eg_t, size_t(n_tok) * topk * rows * sizeof(__nv_bfloat16)));
+            m.fmt->expert_matvec(m, dx, d_y_emv_t, rows, d_ids, n_tok, topk, false, nullptr);
+            m.fmt->expert_gemm(m, dx, d_y_eg_t, rows, d_counts, d_groups, n_tok, n_exp, topk, false, nullptr);
+            check(cudaDeviceSynchronize());
+            std::vector<__nv_bfloat16> y_emv_t(y_emv.size()), y_eg_t(y_eg.size());
+            check(cudaMemcpy(y_emv_t.data(), d_y_emv_t, y_emv_t.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(y_eg_t.data(), d_y_eg_t, y_eg_t.size() * 2, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < y_emv.size(); ++i) {
+                if (std::memcmp(&y_emv[i], &y_emv_t[i], 2)) worst_emv_abs = 1.0;
+                if (std::memcmp(&y_eg[i], &y_eg_t[i], 2)) worst_egemm_abs = 1.0;
+            }
+            tqllm_cuda::set_tiled_experts(false);
+            cudaFree(d_y_emv_t);
+            cudaFree(d_y_eg_t);
+        }
         cudaFree(d_ids); cudaFree(d_counts); cudaFree(d_groups); cudaFree(d_y_emv); cudaFree(d_y_eg);
+    }
+
+    // 4. DenseTiled (U5HT) bit-exact equivalence check when cols % 128 == 0
+    if ((cols % 128) == 0 && (tot_rows % 16) == 0) {
+        tqllm::Mat mt = fmt->load(raw, tot_rows, cols, up, nullptr);
+        if (!tqllm::tile_dense(mt)) {
+            std::printf("FAIL %s: tile_dense returned false for %dx%d\n", label, tot_rows, cols);
+            return false;
+        }
+        check(cudaMemset(dw, 0, w.size() * 2));
+        mt.fmt->dequant_h(mt, dw, nullptr);
+        std::vector<__half> got_tdq(w.size());
+        check(cudaMemcpy(got_tdq.data(), dw, got_tdq.size() * 2, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < w.size(); ++i) {
+            if (std::memcmp(&got_dq[i], &got_tdq[i], 2)) ++bad;
+        }
+        check(cudaMemset(dy, 0, size_t(n_mv) * tot_rows * 4));
+        mt.fmt->matvec_f32(mt, dx, dy, n_mv, nullptr);
+        check(cudaDeviceSynchronize());
+        std::vector<float> y_tmv(y_mv.size());
+        check(cudaMemcpy(y_tmv.data(), dy, y_tmv.size() * 4, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < y_mv.size(); ++i) {
+            worst_mv_abs = std::max(worst_mv_abs, double(std::fabs(y_mv[i] - y_tmv[i])));
+        }
     }
 
     const bool ok = (bad == 0) && (worst_mv_abs < 1e-3) && (worst_emv_abs < 2e-2) && (worst_egemm_abs < 2e-2);

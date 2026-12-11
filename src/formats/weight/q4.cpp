@@ -35,7 +35,7 @@ inline void expert_matvec_u4h(int fmt, const Mat & m, const __half * x, __nv_bfl
 }
 constexpr uint32_t ID_U4H = 1001, ID_W4S = 1002, ID_K4 = 1003, ID_K3 = 1004, /* 1005: retired IQ4 */ ID_IQ3 = 1006, ID_IQ3X = 1007,
                    ID_IQ4N = 1008, ID_IQ4L = 1009, ID_K5 = 1010, ID_K6 = 1011, ID_UDQ = 1012 /* 1012..1016: UD types, see Udq */,
- ID_U4HR = 1017, ID_NVF4 = 1018, ID_IQ1M = 1019, ID_U5H = 1021;
+ ID_U4HR = 1017, ID_NVF4 = 1018, ID_IQ1M = 1019, ID_U5H = 1021, ID_U5S = 1022;
 
 // u4h (engine id 1001): 4-bit codes in 16-groups (element 4u + j -> byte (u / 2) * 4 + j, nibble u % 2),
 // FP16 (scale, min) per 32. Produced from Q4_K (drafter) or non-uniform Q4_0.
@@ -1038,8 +1038,8 @@ struct DenseTiled final : WeightFormat {
         return tqllm_cuda::u4h_dense_tiled_gemm_f32(id, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, m.rows);
     }
 };
-// U5H (engine id 1021, u4h FMT 19): native 5-bit per-32 affine format (20 B K5-order codes + FP16 (scale, min) per 32).
-// Shared runtime format for both Q5_0 (d, -16*d) and Q5_1 (d, m) across dense and stacked routed-expert paths.
+// U5H (engine id 1021, u4h FMT 19): native 5-bit per-32 affine format (16 B low-4-bit codes + 8 B (qh, FP16 (scale, min)) aux per 32).
+// Split 16 B + 8 B layout enables 128-bit uint4 + 64-bit uint2 vectorized loads and 16-row x 4-block tiling on dense and MoE banks.
 struct U5h final : WeightFormat {
     int max_exact_cols() const override { return 64; }
     int max_batch_cols() const override { return 32; }
@@ -1047,8 +1047,8 @@ struct U5h final : WeightFormat {
     Basis basis() const override { return Basis::Plain; }
     int u4h_id() const override { return 19; }
     int fused_gemm_cols() const override { return 352; }
-    size_t row_bytes(int cols) const override { return size_t(cols) / 32 * 20; }
-    size_t aux_row_bytes(int cols) const override { return size_t(cols) / 32 * sizeof(__half2); }
+    size_t row_bytes(int cols) const override { return size_t(cols) / 32 * 16; }
+    size_t aux_row_bytes(int cols) const override { return size_t(cols) / 32 * sizeof(uint2); }
     bool has_expert_matvec() const override { return true; }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                        const int * ids, int n, int topk, bool per_expert_input, cudaStream_t stream) const override {
@@ -1086,37 +1086,115 @@ struct U5h final : WeightFormat {
         return true;
     }
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
-        tqllm_cuda::u5h_dequant_h(static_cast<const uint8_t *>(m.p), static_cast<const __half2 *>(m.aux), out, m.rows, m.cols, s);
+        tqllm_cuda::u5h_dequant_h(static_cast<const uint8_t *>(m.p), m.aux, out, m.rows, m.cols, s);
     }
 };
 
-// Q5_0 (GGUF 6) loader -> U5H: FP16 d, qh[4], qs[16]; value = (q - 16) * d = q * d + (-16 * d).
+// U5S (engine id 1022, u4h FMT 20): compact 22 B/block symmetric Q5_0 format (16 B low-4-bit codes + per-row (uint32_t qh[nb], FP16 d[nb])).
+// Saves 2 B/block (-8.33% weight DRAM traffic) vs U5H on Q5_0 matrices with cols % 64 == 0 while producing bit-identical FP16/MMA values.
+struct U5s final : WeightFormat {
+    int max_exact_cols() const override { return 64; }
+    int max_batch_cols() const override { return 32; }
+    const char * name() const override { return "U5S"; }
+    Basis basis() const override { return Basis::Plain; }
+    int u4h_id() const override { return 20; }
+    int fused_gemm_cols() const override { return 352; }
+    size_t row_bytes(int cols) const override { return size_t(cols) / 32 * 16; }
+    size_t aux_row_bytes(int cols) const override { return size_t(cols) / 32 * 6; }
+    bool has_expert_matvec() const override { return true; }
+    void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                       const int * ids, int n, int topk, bool per_expert_input, cudaStream_t stream) const override {
+        tqllm_cuda::k_expert_matvec(20, static_cast<const uint8_t *>(m.p), m.aux, x, y,
+                                    rows, m.cols, ids, n, topk, per_expert_input, stream);
+    }
+    bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                     const int * counts, const int * groups, int capacity, int experts,
+                     int topk, bool per_expert_input, cudaStream_t stream) const override {
+        if (m.cols % 64) return false;
+        tqllm_cuda::k_expert_gemm(20, static_cast<const uint8_t *>(m.p), m.aux, x, y, rows, m.cols,
+                                  counts, groups, capacity, experts, topk, per_expert_input, stream);
+        return true;
+    }
+    Mat load(const std::vector<char> &, int, int, const Upload &, cudaStream_t) const override {
+        throw std::runtime_error("U5S is produced by the Q5_0 loader");
+    }
+    void matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
+        tqllm_cuda::u4h_family_matvec_bf16(20, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s);
+    }
+    bool has_matvec_ld() const override { return true; }
+    bool matvec_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
+        tqllm_cuda::u4h_family_matvec_bf16(20, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, ldy);
+        return true;
+    }
+    void matvec_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const override {
+        tqllm_cuda::u4h_family_matvec_f32(20, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s);
+    }
+    bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
+        return gemm_ld(m, x, y, n, m.rows, s);
+    }
+    bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
+        if (m.cols % 64) return false;
+        tqllm_cuda::u4h_family_gemm(20, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, ldy);
+        return true;
+    }
+    void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
+        tqllm_cuda::u5s_dequant_h(static_cast<const uint8_t *>(m.p), m.aux, out, m.rows, m.cols, s);
+    }
+};
+
+// Q5_0 (GGUF 6) loader -> U5S (22 B/blk when cols % 64 == 0) or U5H: FP16 d, qh[4], qs[16]; value = (q - 16) * d.
 struct Q5_0 final : WeightFormat {
     const WeightFormat * u5h;
-    explicit Q5_0(const WeightFormat * u) : u5h(u) {}
+    const WeightFormat * u5s;
+    Q5_0(const WeightFormat * u, const WeightFormat * us) : u5h(u), u5s(us) {}
     const char * name() const override { return "Q5_0"; }
     Basis basis() const override { return Basis::Plain; }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         const int64_t nb = int64_t(rows) * cols / 32;
         if (cols % 32 || raw.size() != size_t(nb) * 22) throw std::invalid_argument("Q5_0: invalid matrix shape or byte count");
-        std::vector<uint8_t> w5(size_t(nb) * 20, 0);
-        std::vector<__half2> sm(static_cast<size_t>(nb));
+        std::vector<uint8_t> w5(size_t(nb) * 16, 0);
+        if ((cols % 64) == 0) {
+            const int rnb = cols / 32;
+            std::vector<uint8_t> aux(size_t(nb) * 6, 0);
+            tqllm::parallel_blocks(nb, [&](int64_t b) {
+                const auto * blk = reinterpret_cast<const uint8_t *>(raw.data()) + b * 22;
+                const int64_t r = b / rnb;
+                const int sb = int(b % rnb);
+                uint8_t * r_aux = aux.data() + size_t(r) * rnb * 6;
+                std::memcpy(r_aux + sb * 4, blk + 2, 4);
+                std::memcpy(r_aux + rnb * 4 + sb * 2, blk, 2);
+                uint8_t * out = w5.data() + size_t(b) * 16;
+                for (int e = 0; e < 32; ++e) {
+                    const uint8_t q = e < 16 ? (blk[6 + e] & 0xF) : (blk[6 + e - 16] >> 4);
+                    const int grp = e / 16, ei = e % 16, u = ei / 4, j = ei % 4;
+                    out[grp * 8 + (u / 2) * 4 + j] |= uint8_t(q << ((u % 2) * 4));
+                }
+            }, int64_t(1) << 18);
+            const void * p = up(w5.data(), w5.size());
+            const void * a = up(aux.data(), aux.size());
+            tqllm_cuda::u4h_family_tune(20, static_cast<const uint8_t *>(p), a, rows, cols, s);
+            return {p, ID_U5S, rows, cols, a, u5s};
+        }
+        std::vector<uint2> aux(static_cast<size_t>(nb));
         tqllm::parallel_blocks(nb, [&](int64_t b) {
             const auto * blk = reinterpret_cast<const uint8_t *>(raw.data()) + b * 22;
             __half hd;
             std::memcpy(&hd, blk, 2);
             const float d = __half2float(hd);
-            sm[b] = __floats2half2_rn(d, -16.f * d);
-            uint8_t * out = w5.data() + size_t(b) * 20;
+            const __half2 hsm = __floats2half2_rn(d, -16.f * d);
+            uint2 qa{};
+            std::memcpy(&qa.x, blk + 2, 4);
+            std::memcpy(&qa.y, &hsm, 4);
+            aux[static_cast<size_t>(b)] = qa;
+            uint8_t * out = w5.data() + size_t(b) * 16;
             for (int e = 0; e < 32; ++e) {
                 const uint8_t q = e < 16 ? (blk[6 + e] & 0xF) : (blk[6 + e - 16] >> 4);
                 const int grp = e / 16, ei = e % 16, u = ei / 4, j = ei % 4;
                 out[grp * 8 + (u / 2) * 4 + j] |= uint8_t(q << ((u % 2) * 4));
             }
-            std::memcpy(out + 16, blk + 2, 4);
         }, int64_t(1) << 18);
         const void * p = up(w5.data(), w5.size());
-        const void * a = up(sm.data(), sm.size() * sizeof(__half2));
+        const void * a = up(aux.data(), aux.size() * sizeof(uint2));
         if (cols % 64 == 0) tqllm_cuda::u4h_family_tune(19, static_cast<const uint8_t *>(p), a, rows, cols, s);
         return {p, ID_U5H, rows, cols, a, u5h};
     }
@@ -1137,24 +1215,27 @@ struct Q5_1 final : WeightFormat {
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         const int64_t nb = int64_t(rows) * cols / 32;
         if (cols % 32 || raw.size() != size_t(nb) * 24) throw std::invalid_argument("Q5_1: invalid matrix shape or byte count");
-        std::vector<uint8_t> w5(size_t(nb) * 20, 0);
-        std::vector<__half2> sm(static_cast<size_t>(nb));
+        std::vector<uint8_t> w5(size_t(nb) * 16, 0);
+        std::vector<uint2> aux(static_cast<size_t>(nb));
         tqllm::parallel_blocks(nb, [&](int64_t b) {
             const auto * blk = reinterpret_cast<const uint8_t *>(raw.data()) + b * 24;
             __half hd, hm;
             std::memcpy(&hd, blk, 2);
             std::memcpy(&hm, blk + 2, 2);
-            sm[b] = __halves2half2(hd, hm);
-            uint8_t * out = w5.data() + size_t(b) * 20;
+            const __half2 hsm = __halves2half2(hd, hm);
+            uint2 qa{};
+            std::memcpy(&qa.x, blk + 4, 4);
+            std::memcpy(&qa.y, &hsm, 4);
+            aux[static_cast<size_t>(b)] = qa;
+            uint8_t * out = w5.data() + size_t(b) * 16;
             for (int e = 0; e < 32; ++e) {
                 const uint8_t q = e < 16 ? (blk[8 + e] & 0xF) : (blk[8 + e - 16] >> 4);
                 const int grp = e / 16, ei = e % 16, u = ei / 4, j = ei % 4;
                 out[grp * 8 + (u / 2) * 4 + j] |= uint8_t(q << ((u % 2) * 4));
             }
-            std::memcpy(out + 16, blk + 4, 4);
         }, int64_t(1) << 18);
         const void * p = up(w5.data(), w5.size());
-        const void * a = up(sm.data(), sm.size() * sizeof(__half2));
+        const void * a = up(aux.data(), aux.size() * sizeof(uint2));
         if (cols % 64 == 0) tqllm_cuda::u4h_family_tune(19, static_cast<const uint8_t *>(p), a, rows, cols, s);
         return {p, ID_U5H, rows, cols, a, u5h};
     }
@@ -1358,7 +1439,8 @@ void register_q4() {  // no weight_format() lookups here: registration runs insi
     auto q6k = std::make_unique<Q6_K>(k6.get());
     auto q5k = std::make_unique<Q5_K>(k5.get());
     auto u5h = std::make_unique<U5h>();
-    auto q50 = std::make_unique<Q5_0>(u5h.get());
+    auto u5s = std::make_unique<U5s>();
+    auto q50 = std::make_unique<Q5_0>(u5h.get(), u5s.get());
     auto q51 = std::make_unique<Q5_1>(u5h.get());
     register_weight_format(ID_U4H, std::move(u4h));
     register_weight_format(ID_U4HR, std::move(u4hr));
@@ -1384,6 +1466,7 @@ void register_q4() {  // no weight_format() lookups here: registration runs insi
     register_weight_format(ID_K6, std::move(k6));
     register_weight_format(14, std::move(q6k));
     register_weight_format(ID_U5H, std::move(u5h));
+    register_weight_format(ID_U5S, std::move(u5s));
     register_weight_format(6, std::move(q50));
     register_weight_format(7, std::move(q51));
     struct UdType { const char * fmt_name, * gguf_name; uint32_t engine_id; int gguf_type, block_bytes, bpb, rb, fmt; };
@@ -1419,8 +1502,10 @@ namespace tqllm {
 bool tile_dense(Mat & m, cudaStream_t s) {
     using formats::DenseTiled;
     static const DenseTiled k6t(7, "K6T", weight_format(formats::ID_K6)), k5t(6, "K5T", weight_format(formats::ID_K5)),
-                            i8ht(15, "I8HT", weight_format(1000));
-    const DenseTiled * t = m.fmt == k6t.base ? &k6t : m.fmt == k5t.base ? &k5t : m.fmt == i8ht.base ? &i8ht : nullptr;
+                            i8ht(15, "I8HT", weight_format(1000)), q8et(18, "Q8ET", weight_format(1020)),
+                            u5ht(19, "U5HT", weight_format(formats::ID_U5H)), u5st(20, "U5ST", weight_format(formats::ID_U5S));
+    const DenseTiled * t = m.fmt == k6t.base ? &k6t : m.fmt == k5t.base ? &k5t : m.fmt == i8ht.base ? &i8ht
+                         : m.fmt == q8et.base ? &q8et : m.fmt == u5ht.base ? &u5ht : m.fmt == u5st.base ? &u5st : nullptr;
     if (!t || !m.p || m.rows % 16 || m.cols % 128 || !tqllm::has_mma_m16n8()) return false;  // the SIMT kernels read untiled rows
     tqllm_cuda::u4h_dense_tile(const_cast<void *>(m.p), t->id, m.rows, m.cols, s);
     tqllm_cuda::u4h_dense_tiled_tune(t->id, static_cast<const uint8_t *>(m.p), m.aux, m.rows, m.cols, s);

@@ -173,6 +173,8 @@ TQ_U4H_LAUNCH(float, 15, true);
 TQ_U4H_LAUNCH(__nv_bfloat16, 15, true);
 TQ_U4H_BOTH(16);
 TQ_U4H_BOTH(18);
+TQ_U4H_LAUNCH(float, 18, true);
+TQ_U4H_LAUNCH(__nv_bfloat16, 18, true);
 
 void i8h_mma_pair(const int8_t * wa, const __half * sa, const int8_t * wb, const __half * sb,
                   const __half * xh, float * ya, float * yb, int rows, int k, int ncols, cudaStream_t s) {

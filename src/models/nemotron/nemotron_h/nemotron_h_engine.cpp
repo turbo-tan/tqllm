@@ -127,10 +127,12 @@ struct LayerWeights {
 };
 
 struct NemotronHEngine final : Engine {
+    static constexpr int kDecodeGraphBuckets = 5;
+
     NemotronHHparams hp;
     NemotronHLayerTable tbl;
     uint32_t context_ = 0;
-    int rows_ = 256;  // prefill chunk size (decode is n = 1)
+    int rows_ = 2048;  // prefill chunk size (decode is n = 1)
     cudaStream_t stream{};
     cublasHandle_t blas{};
     Tokenizer tok_;
@@ -140,6 +142,11 @@ struct NemotronHEngine final : Engine {
     Buf out_norm_;            // FP32 [n_embd]
     Mat head_;                // [vocab_size, n_embd]
     std::vector<LayerWeights> layers_;
+    bool all_stacked_exps_ = true;
+    bool tiled_experts_enabled_ = false;
+    bool decode_warmed_ = false;
+    cudaGraph_t decode_graphs_[kDecodeGraphBuckets]{};
+    cudaGraphExec_t decode_execs_[kDecodeGraphBuckets]{};
 
     // Sparse per-layer states: Mamba-2 conv + SSM (n_mamba_layers) and NoPE GQA KV (n_attn_layers).
     std::vector<Buf> conv_state_;  // FP32 [d_conv_ch, d_conv - 1]
@@ -147,7 +154,7 @@ struct NemotronHEngine final : Engine {
     std::vector<Buf> kc_, vc_;     // BF16 [context_, kv_dim]
 
     // Activation & matmul scratch buffers
-    Buf x_, norm_, proj_, logits_, head_bf16_, amax_, dpos_, tokens_;
+    Buf x_, norm_, norm_h_, norm_q8_, norm_ds_, act_q8_, act_ds_, proj_, logits_, head_bf16_, amax_, dpos_, tokens_;
     int * h_pos_ = nullptr;
     uint32_t * h_tokens_ = nullptr;
     Buf x_half_, y_half_, w_scratch_h_;
@@ -181,7 +188,7 @@ struct NemotronHEngine final : Engine {
     std::mt19937_64 rng_{0};
 
     NemotronHEngine(const std::string & path, const std::string & tokpath, uint32_t ctx, int slots)
-        : context_(ctx), rows_(std::min<int>(256, static_cast<int>(ctx))) {
+        : context_(ctx), rows_(std::min<int>(2048, static_cast<int>(ctx))) {
         if (!context_) {
             throw std::invalid_argument("nemotron_h: context must be positive");
         }
@@ -235,7 +242,24 @@ struct NemotronHEngine final : Engine {
         }
     }
 
+    void destroy_decode_graphs() {
+        for (int b = 0; b < kDecodeGraphBuckets; ++b) {
+            if (decode_execs_[b]) {
+                cudaGraphExecDestroy(decode_execs_[b]);
+                decode_execs_[b] = nullptr;
+            }
+            if (decode_graphs_[b]) {
+                cudaGraphDestroy(decode_graphs_[b]);
+                decode_graphs_[b] = nullptr;
+            }
+        }
+    }
+
     ~NemotronHEngine() override {
+        destroy_decode_graphs();
+        if (tiled_experts_enabled_) {
+            tqllm_cuda::set_tiled_experts(false);
+        }
         if (h_pos_) {
             cudaFreeHost(h_pos_);
         }
@@ -342,6 +366,10 @@ struct NemotronHEngine final : Engine {
         }
         if (track_scratch) {
             max_w_scratch_elems_ = std::max(max_w_scratch_elems_, size_t(rows) * size_t(cols));
+        }
+        const int uid = m.fmt ? m.fmt->u4h_id() : -1;
+        if (uid != 18 && uid != 19 && uid != 20) {
+            tqllm::tile_dense(m, stream);
         }
         return m;
     }
@@ -453,6 +481,9 @@ struct NemotronHEngine final : Engine {
                     } else {
                         L.use_stacked_exps = up_st;
                     }
+                    if (!L.use_stacked_exps) {
+                        all_stacked_exps_ = false;
+                    }
                     if (hp.n_ff_shexp > 0) {
                         L.sh_up = load_mat(f, blk_name(i, "ffn_up_shexp.weight"));
                         L.sh_down = load_mat(f, blk_name(i, "ffn_down_shexp.weight"));
@@ -476,6 +507,51 @@ struct NemotronHEngine final : Engine {
                     break;
             }
         }
+
+        // Tile 128-column-aligned stacked MoE expert banks only for non-dp4a formats (Q8E/U5H/U5S decode via untiled dp4a).
+        if (hp.n_moe_layers > 0 && hp.n_expert > 0 && tqllm::has_mma_m16n8()) {
+            bool can_tile_all = true;
+            for (const auto & L : layers_) {
+                if (L.type != NemotronHLayerType::MoE || !L.use_stacked_exps) continue;
+                for (const Mat * mp : {&L.up_exps, &L.down_exps}) {
+                    const int fid = mp->fmt ? mp->fmt->expert_kernel_id() : -1;
+                    if (fid == 18 || fid == 19 || fid == 20) {
+                        if ((mp->cols % 128) == 0) {
+                            can_tile_all = false;
+                        }
+                        continue;
+                    }
+                    const int bpb = mp->fmt ? tqllm_cuda::tiled_block_bytes(fid) : 0;
+                    const int rpe = mp->rows / static_cast<int>(hp.n_expert);
+                    if (bpb > 0 && (mp->cols % 128) == 0 && (rpe % 16) != 0) {
+                        can_tile_all = false;
+                    }
+                }
+            }
+            if (can_tile_all) {
+                int tiled_banks = 0;
+                for (auto & L : layers_) {
+                    if (L.type != NemotronHLayerType::MoE || !L.use_stacked_exps) continue;
+                    for (Mat * mp : {&L.up_exps, &L.down_exps}) {
+                        const int fid = mp->fmt ? mp->fmt->expert_kernel_id() : -1;
+                        if (fid == 18 || fid == 19 || fid == 20) continue;
+                        const int bpb = mp->fmt ? tqllm_cuda::tiled_block_bytes(fid) : 0;
+                        const int rpe = mp->rows / static_cast<int>(hp.n_expert);
+                        if (bpb > 0 && (mp->cols % 128) == 0 && (rpe % 16) == 0) {
+                            tqllm_cuda::tile_expert_rows_device(
+                                static_cast<char *>(const_cast<void *>(mp->p)),
+                                static_cast<int>(hp.n_expert), rpe, mp->cols, bpb, stream);
+                            ++tiled_banks;
+                        }
+                    }
+                }
+                if (tiled_banks > 0) {
+                    ck(cudaStreamSynchronize(stream));
+                    tqllm_cuda::set_tiled_experts(true);
+                    tiled_experts_enabled_ = true;
+                }
+            }
+        }
     }
 
     void allocate() {
@@ -484,6 +560,7 @@ struct NemotronHEngine final : Engine {
 
         x_ = Buf(R * H * 2);
         norm_ = Buf(R * H * 2);
+        norm_h_ = Buf(R * H * 2);
         proj_ = Buf(R * H * 2);
         logits_ = Buf(size_t(hp.vocab_size) * sizeof(float));
         head_bf16_ = Buf(size_t(hp.vocab_size) * 2);
@@ -524,9 +601,10 @@ struct NemotronHEngine final : Engine {
             k_ = Buf(R * KD * 2);
             v_ = Buf(R * KD * 2);
             attn_ = Buf(R * QD * 2);
-            const int pf = (hp.n_embd_head_k == 256)
+            const int pf_gen = (hp.n_embd_head_k == 256)
                 ? tqllm_cuda::attention_gen256_partial_floats(max_q_heads_, int(context_), rows_)
                 : tqllm_cuda::attention_gen_partial_floats(max_q_heads_, int(context_), rows_);
+            const int pf = std::max(pf_gen, nk::nope_gqa_decode_partial_floats(max_q_heads_, int(hp.n_embd_head_k)));
             part_ = Buf(static_cast<size_t>(pf) * sizeof(float));
             max_in_cols = std::max(max_in_cols, QD);
             max_out_cols = std::max(max_out_cols, QD);
@@ -577,6 +655,13 @@ struct NemotronHEngine final : Engine {
         x_half_ = Buf(R * max_in_cols * 2);
         y_half_ = Buf(R * max_out_cols * 2);
         w_scratch_h_ = Buf(max_w_scratch_elems_ * 2);
+        const size_t max_q8_elems = std::max(
+            max_in_cols,
+            size_t(std::max<uint32_t>(1u, hp.n_expert_used)) * size_t(hp.n_ff_exp));
+        norm_q8_ = Buf(((H + 31) / 32) * 32);
+        norm_ds_ = Buf(((H + 31) / 32) * sizeof(float2));
+        act_q8_ = Buf(((max_q8_elems + 31) / 32) * 32);
+        act_ds_ = Buf(((max_q8_elems + 31) / 32) * sizeof(float2));
     }
 
     void reset_mamba_states() {
@@ -606,16 +691,53 @@ struct NemotronHEngine final : Engine {
         }
     }
 
-    // y[n][m.rows] = x[n][m.cols] * W[m.rows][m.cols]^T
-    void linear(const Mat & m, const bf16 * input, bf16 * output, int n) {
+    static int dp4a_fmt(const Mat & m) {
+        if (!m.fmt || (m.cols & 31) != 0) return -1;
+        const int id = m.fmt->u4h_id();
+        if (id == 18 || id == 19 || id == 20) {
+            bool tiled = false;
+            m.fmt->pair_matvec_id(tiled);
+            if (!tiled) return id;
+        }
+        return -1;
+    }
+
+    const __half * resolve_input_half(const Mat & m, const bf16 * input, int n, const __half * prepped_plain_h) {
+        if (prepped_plain_h != nullptr && m.fmt->basis() == Basis::Plain) {
+            return prepped_plain_h;
+        }
         __half * xh = x_half_.as<__half>();
         prepare_input_half(m.fmt->basis(), input, xh, m.cols, n);
+        return xh;
+    }
+
+    // y[n][m.rows] = x[n][m.cols] * W[m.rows][m.cols]^T
+    void linear(const Mat & m, const bf16 * input, bf16 * output, int n,
+                const __half * prepped_plain_h = nullptr,
+                const int8_t * prepped_q8 = nullptr,
+                const float2 * prepped_ds = nullptr) {
+        const int df = (n == 1) ? dp4a_fmt(m) : -1;
+        if (df >= 0) {
+            const int8_t * xq = prepped_q8;
+            const float2 * xds = prepped_ds;
+            if (!xq || !xds) {
+                int8_t * qb = act_q8_.as<int8_t>();
+                float2 * dsb = act_ds_.as<float2>();
+                nk::quantize_q8_1_bf16(input, qb, dsb, m.cols, stream);
+                xq = qb;
+                xds = dsb;
+            }
+            nk::dp4a_matvec_bf16(df, m.p, m.aux, xq, xds, output, m.rows, m.cols, stream);
+            return;
+        }
+
+        const __half * xh = resolve_input_half(m, input, n, prepped_plain_h);
 
         if (n <= m.fmt->max_matvec_cols()) {
             m.fmt->matvec(m, xh, output, n, stream);
             return;
         }
-        if (n <= 128 && m.fmt->has_gemm() && m.fmt->gemm(m, xh, output, n, stream)) {
+        if (n <= m.fmt->fused_gemm_cols() && m.fmt->has_gemm() && m.fmt->gemm(m, xh, output, n, stream)) {
             return;
         }
         // Fallback: dequantize to FP16 scratch + cuBLAS GEMM (FP32 accumulate, portable sm_70..sm_121).
@@ -636,9 +758,26 @@ struct NemotronHEngine final : Engine {
     }
 
     // FP32-output linear projection for router and LM head.
-    void linear_f32(const Mat & m, const bf16 * input, bf16 * bf_scratch, float * output_f32, int n) {
-        __half * xh = x_half_.as<__half>();
-        prepare_input_half(m.fmt->basis(), input, xh, m.cols, n);
+    void linear_f32(const Mat & m, const bf16 * input, bf16 * bf_scratch, float * output_f32, int n,
+                    const __half * prepped_plain_h = nullptr,
+                    const int8_t * prepped_q8 = nullptr,
+                    const float2 * prepped_ds = nullptr) {
+        const int df = (n == 1) ? dp4a_fmt(m) : -1;
+        if (df >= 0) {
+            const int8_t * xq = prepped_q8;
+            const float2 * xds = prepped_ds;
+            if (!xq || !xds) {
+                int8_t * qb = act_q8_.as<int8_t>();
+                float2 * dsb = act_ds_.as<float2>();
+                nk::quantize_q8_1_bf16(input, qb, dsb, m.cols, stream);
+                xq = qb;
+                xds = dsb;
+            }
+            nk::dp4a_matvec_f32(df, m.p, m.aux, xq, xds, output_f32, m.rows, m.cols, stream);
+            return;
+        }
+
+        const __half * xh = resolve_input_half(m, input, n, prepped_plain_h);
 
         if (n <= m.fmt->max_matvec_cols()) {
             try {
@@ -664,7 +803,8 @@ struct NemotronHEngine final : Engine {
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 
-    void run_mamba_layer(uint32_t l, const LayerWeights & L, const bf16 * nr, bf16 * proj, int n) {
+    void run_mamba_layer(uint32_t l, const LayerWeights & L, const bf16 * nr, const __half * nr_h,
+                         const int8_t * nr_q8, const float2 * nr_ds, bf16 * proj, int n) {
         const int slot = tbl.mamba_slot[l];
         const int d_inner = static_cast<int>(hp.ssm_d_inner);
         const int d_conv_ch = static_cast<int>(hp.ssm_conv_channels());
@@ -679,10 +819,12 @@ struct NemotronHEngine final : Engine {
         bf16 * xbc = mamba_xbc_.as<bf16>();
         float * yg = mamba_yg_.as<float>();
         bf16 * my = mamba_y_.as<bf16>();
+        __half * my_h = (L.ssm_out.fmt->basis() == Basis::Plain && !(n == 1 && dp4a_fmt(L.ssm_out) >= 0))
+            ? x_half_.as<__half>() : nullptr;
         float * c_st = conv_state_[static_cast<size_t>(slot)].as<float>();
         float * s_st = ssm_state_[static_cast<size_t>(slot)].as<float>();
 
-        linear(L.ssm_in, nr, zxBCdt, n);
+        linear(L.ssm_in, nr, zxBCdt, n, nr_h, nr_q8, nr_ds);
         const bf16 * z_ptr = zxBCdt;
         const bf16 * xbc_in_ptr = zxBCdt + d_inner;
         const bf16 * dt_ptr = zxBCdt + d_inner + d_conv_ch;
@@ -698,7 +840,7 @@ struct NemotronHEngine final : Engine {
                 d_in_proj, d_in_proj, 0.0f, stream);
             nk::mamba2_group_rmsnorm_bf16(
                 yg, L.ssm_norm.as<float>(), my,
-                1, d_inner, n_group, hp.f_norm_rms_eps, stream);
+                1, d_inner, n_group, hp.f_norm_rms_eps, stream, my_h);
         } else {
             nk::mamba2_conv1d_prefill_bf16(
                 xbc_in_ptr, c_st, L.ssm_conv1d.as<float>(),
@@ -711,12 +853,13 @@ struct NemotronHEngine final : Engine {
                 d_in_proj, d_in_proj, 0.0f, stream);
             nk::mamba2_group_rmsnorm_bf16(
                 yg, L.ssm_norm.as<float>(), my,
-                n, d_inner, n_group, hp.f_norm_rms_eps, stream);
+                n, d_inner, n_group, hp.f_norm_rms_eps, stream, my_h);
         }
-        linear(L.ssm_out, my, proj, n);
+        linear(L.ssm_out, my, proj, n, my_h);
     }
 
-    void run_attn_layer(uint32_t l, const LayerWeights & L, const bf16 * nr, bf16 * proj, int n, int seq_max) {
+    void run_attn_layer(uint32_t l, const LayerWeights & L, const bf16 * nr, const __half * nr_h,
+                        const int8_t * nr_q8, const float2 * nr_ds, bf16 * proj, int n, int seq_max) {
         const int slot = tbl.attn_slot[l];
         const int nh = static_cast<int>(hp.n_head[l]);
         const int nkv = static_cast<int>(hp.n_head_kv[l]);
@@ -734,12 +877,18 @@ struct NemotronHEngine final : Engine {
         bf16 * vc = vc_[static_cast<size_t>(slot)].as<bf16>();
         const int * dp = dpos_.as<int>();
 
-        linear(L.q, nr, q, n);
-        linear(L.k, nr, k, n);
-        linear(L.v, nr, v, n);
+        linear(L.q, nr, q, n, nr_h, nr_q8, nr_ds);
+        linear(L.k, nr, k, n, nr_h, nr_q8, nr_ds);
+        linear(L.v, nr, v, n, nr_h, nr_q8, nr_ds);
         // Nemotron-H uses NoPE GQA (no rotary embeddings).
         nk::cache_write_bf16(k, v, kc, vc, n, kvd, dp, stream);
-        if (hd == 256) {
+        if (hd == 128 || hd == 256) {
+            if (n == 1) {
+                nk::nope_gqa_decode_bf16(q, kc, vc, at, part_.as<float>(), dp, nh, nkv, hd, scale, stream);
+            } else {
+                nk::nope_gqa_prefill_bf16(q, kc, vc, at, dp, n, nh, nkv, hd, scale, stream);
+            }
+        } else if (hd == 256) {
             tqllm_cuda::attention_gen256(q, kc, vc, at, part_.as<float>(), dp, n, seq_max, nh, nkv, scale, true, stream);
         } else {
             tqllm_cuda::attention_gen128(q, kc, vc, at, part_.as<float>(), dp, n, seq_max, nh, nkv, scale, true, 0, stream);
@@ -750,21 +899,25 @@ struct NemotronHEngine final : Engine {
         }
     }
 
-    void run_mlp_layer(uint32_t l, const LayerWeights & L, const bf16 * nr, bf16 * proj, int n) {
+    void run_mlp_layer(uint32_t l, const LayerWeights & L, const bf16 * nr, const __half * nr_h,
+                       const int8_t * nr_q8, const float2 * nr_ds, bf16 * proj, int n) {
         const int ff = static_cast<int>(hp.n_ff[l]);
         bf16 * up = ffn_up_.as<bf16>();
-        linear(L.ffn_up, nr, up, n);
+        __half * up_h = (L.ffn_down.fmt->basis() == Basis::Plain && !(n == 1 && dp4a_fmt(L.ffn_down) >= 0))
+            ? x_half_.as<__half>() : nullptr;
+        linear(L.ffn_up, nr, up, n, nr_h, nr_q8, nr_ds);
         if (L.ffn_up_b.p) {
             nk::add_bias_bf16(up, L.ffn_up_b.as<float>(), n, ff, stream);
         }
-        nk::relu2_mul_bf16(up, nullptr, up, size_t(n) * size_t(ff), 1.0f, stream);
-        linear(L.ffn_down, up, proj, n);
+        nk::relu2_mul_bf16(up, nullptr, up, size_t(n) * size_t(ff), 1.0f, stream, up_h);
+        linear(L.ffn_down, up, proj, n, up_h);
         if (L.ffn_down_b.p) {
             nk::add_bias_bf16(proj, L.ffn_down_b.as<float>(), n, static_cast<int>(hp.n_embd), stream);
         }
     }
 
-    void run_moe_layer(const LayerWeights & L, const bf16 * nr, bf16 * proj, int n) {
+    void run_moe_layer(const LayerWeights & L, const bf16 * nr, const __half * nr_h,
+                       const int8_t * nr_q8, const float2 * nr_ds, bf16 * proj, int n) {
         const int H = static_cast<int>(hp.n_embd);
         const int moe_in = static_cast<int>(hp.moe_input_dim());
         const int n_exp = static_cast<int>(hp.n_expert);
@@ -775,37 +928,76 @@ struct NemotronHEngine final : Engine {
         int * ids = topk_ids_.as<int>();
         float * weights = topk_w_.as<float>();
 
-        linear_f32(L.router, nr, router_bf16_.as<bf16>(), r_logits, n);
+        linear_f32(L.router, nr, router_bf16_.as<bf16>(), r_logits, n, nr_h, nr_q8, nr_ds);
         tqllm_cuda::moe_common::route(
             r_logits, L.exp_bias.as<float>(), ids, weights,
             n_exp, topk, hp.expert_weights_norm, hp.expert_weights_scale, stream, n);
 
         const bf16 * exp_in = nr;
+        const __half * exp_in_plain_h = nr_h;
+        const int8_t * exp_in_q8 = nr_q8;
+        const float2 * exp_in_ds = nr_ds;
         if (hp.has_latent_moe()) {
-            linear(L.latent_down, nr, moe_in_.as<bf16>(), n);
+            linear(L.latent_down, nr, moe_in_.as<bf16>(), n, nr_h, nr_q8, nr_ds);
             exp_in = moe_in_.as<bf16>();
+            exp_in_plain_h = nullptr;
+            exp_in_q8 = nullptr;
+            exp_in_ds = nullptr;
         }
 
         bf16 * exp_up = moe_exp_up_.as<bf16>();
         bf16 * exp_down = moe_exp_down_.as<bf16>();
         if (L.use_stacked_exps) {
-            __half * xh = x_half_.as<__half>();
-            prepare_input_half(L.up_exps.fmt->basis(), exp_in, xh, moe_in, n);
             const bool use_gemm = (n > 1) && tqllm::has_mma_m16n8();
+            const int up_df = (n == 1) ? dp4a_fmt(L.up_exps) : -1;
+            const int dn_df = (n == 1) ? dp4a_fmt(L.down_exps) : -1;
             int * counts = moe_counts_.as<int>();
             int * groups = moe_groups_.as<int>();
             if (use_gemm) {
                 tqllm_cuda::moe_group(ids, counts, groups, n_exp, n, topk, stream);
             }
-            if (!use_gemm || !L.up_exps.fmt->expert_gemm(L.up_exps, xh, exp_up, ff_exp, counts, groups, n, n_exp, topk, /*per_expert_input=*/false, stream)) {
-                L.up_exps.fmt->expert_matvec(L.up_exps, xh, exp_up, ff_exp, ids, n, topk, /*per_expert_input=*/false, stream);
-            }
-            nk::relu2_mul_bf16(exp_up, nullptr, exp_up, size_t(n) * size_t(topk) * size_t(ff_exp), 1.0f, stream);
 
-            __half * up_h = moe_exp_up_h_.as<__half>();
-            prepare_input_half(L.down_exps.fmt->basis(), exp_up, up_h, ff_exp, n * topk);
-            if (!use_gemm || !L.down_exps.fmt->expert_gemm(L.down_exps, up_h, exp_down, moe_in, counts, groups, n, n_exp, topk, /*per_expert_input=*/true, stream)) {
-                L.down_exps.fmt->expert_matvec(L.down_exps, up_h, exp_down, moe_in, ids, n, topk, /*per_expert_input=*/true, stream);
+            if (up_df >= 0) {
+                const int8_t * uq = exp_in_q8;
+                const float2 * uds = exp_in_ds;
+                if (!uq || !uds) {
+                    int8_t * qb = act_q8_.as<int8_t>();
+                    float2 * dsb = act_ds_.as<float2>();
+                    nk::quantize_q8_1_bf16(exp_in, qb, dsb, moe_in, stream);
+                    uq = qb;
+                    uds = dsb;
+                }
+                nk::dp4a_expert_matvec_bf16(up_df, L.up_exps.p, L.up_exps.aux, uq, uds, exp_up, ff_exp, moe_in, ids, topk, false, stream);
+            } else {
+                const __half * xh = nullptr;
+                if (exp_in_plain_h != nullptr && L.up_exps.fmt->basis() == Basis::Plain) {
+                    xh = exp_in_plain_h;
+                } else {
+                    __half * xh_buf = x_half_.as<__half>();
+                    prepare_input_half(L.up_exps.fmt->basis(), exp_in, xh_buf, moe_in, n);
+                    xh = xh_buf;
+                }
+                if (!use_gemm || !L.up_exps.fmt->expert_gemm(L.up_exps, xh, exp_up, ff_exp, counts, groups, n, n_exp, topk, /*per_expert_input=*/false, stream)) {
+                    L.up_exps.fmt->expert_matvec(L.up_exps, xh, exp_up, ff_exp, ids, n, topk, /*per_expert_input=*/false, stream);
+                }
+            }
+
+            if (dn_df >= 0) {
+                nk::relu2_mul_bf16(exp_up, nullptr, exp_up, size_t(topk) * size_t(ff_exp), 1.0f, stream, nullptr);
+                int8_t * dq = act_q8_.as<int8_t>();
+                float2 * dds = act_ds_.as<float2>();
+                nk::quantize_q8_1_bf16(exp_up, dq, dds, topk * ff_exp, stream);
+                nk::dp4a_expert_matvec_bf16(dn_df, L.down_exps.p, L.down_exps.aux, dq, dds, exp_down, moe_in, ff_exp, ids, topk, true, stream);
+            } else {
+                __half * up_h = moe_exp_up_h_.as<__half>();
+                const bool down_plain = (L.down_exps.fmt->basis() == Basis::Plain);
+                nk::relu2_mul_bf16(exp_up, nullptr, exp_up, size_t(n) * size_t(topk) * size_t(ff_exp), 1.0f, stream, down_plain ? up_h : nullptr);
+                if (!down_plain) {
+                    prepare_input_half(L.down_exps.fmt->basis(), exp_up, up_h, ff_exp, n * topk);
+                }
+                if (!use_gemm || !L.down_exps.fmt->expert_gemm(L.down_exps, up_h, exp_down, moe_in, counts, groups, n, n_exp, topk, /*per_expert_input=*/true, stream)) {
+                    L.down_exps.fmt->expert_matvec(L.down_exps, up_h, exp_down, moe_in, ids, n, topk, /*per_expert_input=*/true, stream);
+                }
             }
         } else {
             std::vector<int> h_ids(size_t(n) * size_t(topk));
@@ -825,19 +1017,85 @@ struct NemotronHEngine final : Engine {
         }
 
         bf16 * routed_out = hp.has_latent_moe() ? moe_sum_.as<bf16>() : proj;
-        nk::moe_weighted_sum_bf16(exp_down, weights, routed_out, n, topk, moe_in, stream);
+        __half * lat_up_h = (hp.has_latent_moe() && L.latent_up.fmt->basis() == Basis::Plain && !(n == 1 && dp4a_fmt(L.latent_up) >= 0))
+            ? x_half_.as<__half>() : nullptr;
+        nk::moe_weighted_sum_bf16(exp_down, weights, routed_out, n, topk, moe_in, stream, lat_up_h);
         if (hp.has_latent_moe()) {
-            linear(L.latent_up, routed_out, proj, n);
+            linear(L.latent_up, routed_out, proj, n, lat_up_h);
         }
 
         if (hp.n_ff_shexp > 0) {
             bf16 * su = sh_up_.as<bf16>();
             bf16 * sd = sh_down_.as<bf16>();
-            linear(L.sh_up, nr, su, n);
-            nk::relu2_mul_bf16(su, nullptr, su, size_t(n) * size_t(hp.n_ff_shexp), 1.0f, stream);
-            linear(L.sh_down, su, sd, n);
+            __half * su_h = (L.sh_down.fmt->basis() == Basis::Plain && !(n == 1 && dp4a_fmt(L.sh_down) >= 0))
+                ? x_half_.as<__half>() : nullptr;
+            linear(L.sh_up, nr, su, n, nr_h, nr_q8, nr_ds);
+            nk::relu2_mul_bf16(su, nullptr, su, size_t(n) * size_t(hp.n_ff_shexp), 1.0f, stream, su_h);
+            linear(L.sh_down, su, sd, n, su_h);
             nk::residual_add_bf16(proj, sd, size_t(n) * size_t(H), stream);
         }
+    }
+
+    int decode_bucket(int seq_max) const {
+        if (seq_max <= 512) return 0;
+        if (seq_max <= 1024) return 1;
+        if (seq_max <= 2048) return 2;
+        if (seq_max <= 4096) return 3;
+        return 4;
+    }
+
+    int decode_bucket_max(int b) const {
+        const int caps[kDecodeGraphBuckets] = {512, 1024, 2048, 4096, static_cast<int>(context_)};
+        return std::min(caps[b], static_cast<int>(context_));
+    }
+
+    void emit_forward_device(int n, int seq_max, bool head) {
+        const int H = static_cast<int>(hp.n_embd);
+        ck(cudaMemcpyAsync(dpos_.p, h_pos_, sizeof(int), cudaMemcpyHostToDevice, stream));
+        ck(cudaMemcpyAsync(tokens_.p, h_tokens_, size_t(n) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+
+        bf16 * x = x_.as<bf16>();
+        bf16 * nr = norm_.as<bf16>();
+        __half * nr_h = norm_h_.as<__half>();
+        int8_t * nr_q8 = (n == 1 && (H & 31) == 0) ? norm_q8_.as<int8_t>() : nullptr;
+        float2 * nr_ds = (n == 1 && (H & 31) == 0) ? norm_ds_.as<float2>() : nullptr;
+        bf16 * pr = proj_.as<bf16>();
+
+        nk::gather_bf16(embd_.as<bf16>(), tokens_.as<uint32_t>(), x, n, H, stream);
+
+        for (uint32_t l = 0; l < hp.n_layer_trunk; ++l) {
+            const auto & L = layers_[l];
+            nk::rmsnorm_bf16(x, L.attn_norm.as<float>(), nr, n, H, hp.f_norm_rms_eps, stream, nr_h, nr_q8, nr_ds);
+            switch (L.type) {
+                case NemotronHLayerType::Mamba2:
+                    run_mamba_layer(l, L, nr, nr_h, nr_q8, nr_ds, pr, n);
+                    break;
+                case NemotronHLayerType::Attention:
+                    run_attn_layer(l, L, nr, nr_h, nr_q8, nr_ds, pr, n, seq_max);
+                    break;
+                case NemotronHLayerType::DenseMlp:
+                    run_mlp_layer(l, L, nr, nr_h, nr_q8, nr_ds, pr, n);
+                    break;
+                case NemotronHLayerType::MoE:
+                    run_moe_layer(L, nr, nr_h, nr_q8, nr_ds, pr, n);
+                    break;
+                case NemotronHLayerType::MtpFolded:
+                    break;
+            }
+            nk::residual_add_bf16(x, pr, size_t(n) * size_t(H), stream);
+        }
+
+        const bool head_dp4a = (head && n == 1 && dp4a_fmt(head_) >= 0);
+        __half * head_h = (head && n == 1 && !head_dp4a && head_.fmt->basis() == Basis::Plain) ? x_half_.as<__half>() : nullptr;
+        int8_t * head_q8 = (head_dp4a && (H & 31) == 0) ? norm_q8_.as<int8_t>() : nullptr;
+        float2 * head_ds = (head_dp4a && (H & 31) == 0) ? norm_ds_.as<float2>() : nullptr;
+        nk::rmsnorm_bf16(x, out_norm_.as<float>(), x, n, H, hp.f_norm_rms_eps, stream, head_h, head_q8, head_ds);
+        if (!head) {
+            return;
+        }
+        const bf16 * last = x + size_t(n - 1) * size_t(H);
+        linear_f32(head_, last, head_bf16_.as<bf16>(), logits_.as<float>(), 1, head_h, head_q8, head_ds);
+        nk::argmax_f32(logits_.as<float>(), static_cast<int>(hp.vocab_size), amax_.as<uint32_t>(), stream);
     }
 
     // Runs n consecutive tokens at positions [pos, pos + n). If head == true, computes logits of the last token.
@@ -854,49 +1112,32 @@ struct NemotronHEngine final : Engine {
             reset_mamba_states();
         }
 
-        const int H = static_cast<int>(hp.n_embd);
         const int ipos = static_cast<int>(pos);
         const int seq_max = ipos + n;
         *h_pos_ = ipos;
         std::memcpy(h_tokens_, ids, size_t(n) * sizeof(uint32_t));
-        ck(cudaMemcpyAsync(dpos_.p, h_pos_, sizeof(int), cudaMemcpyHostToDevice, stream));
-        ck(cudaMemcpyAsync(tokens_.p, h_tokens_, size_t(n) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
 
-        bf16 * x = x_.as<bf16>();
-        bf16 * nr = norm_.as<bf16>();
-        bf16 * pr = proj_.as<bf16>();
-
-        nk::gather_bf16(embd_.as<bf16>(), tokens_.as<uint32_t>(), x, n, H, stream);
-
-        for (uint32_t l = 0; l < hp.n_layer_trunk; ++l) {
-            const auto & L = layers_[l];
-            nk::rmsnorm_bf16(x, L.attn_norm.as<float>(), nr, n, H, hp.f_norm_rms_eps, stream);
-            switch (L.type) {
-                case NemotronHLayerType::Mamba2:
-                    run_mamba_layer(l, L, nr, pr, n);
-                    break;
-                case NemotronHLayerType::Attention:
-                    run_attn_layer(l, L, nr, pr, n, seq_max);
-                    break;
-                case NemotronHLayerType::DenseMlp:
-                    run_mlp_layer(l, L, nr, pr, n);
-                    break;
-                case NemotronHLayerType::MoE:
-                    run_moe_layer(L, nr, pr, n);
-                    break;
-                case NemotronHLayerType::MtpFolded:
-                    break;
+        if (n == 1 && pos > 0 && head && all_stacked_exps_) {
+            if (!decode_warmed_) {
+                emit_forward_device(1, seq_max, true);
+                decode_warmed_ = true;
+                return;
             }
-            nk::residual_add_bf16(x, pr, size_t(n) * size_t(H), stream);
-        }
-
-        nk::rmsnorm_bf16(x, out_norm_.as<float>(), x, n, H, hp.f_norm_rms_eps, stream);
-        if (!head) {
+            const bool fixed_attn = (hp.n_attn_layers == 0 || hp.n_embd_head_k == 128 || hp.n_embd_head_k == 256);
+            const int b = fixed_attn ? 0 : decode_bucket(seq_max);
+            const int b_max = fixed_attn ? static_cast<int>(context_) : decode_bucket_max(b);
+            if (!decode_execs_[b]) {
+                ck(cudaStreamSynchronize(stream));
+                ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+                emit_forward_device(1, b_max, true);
+                ck(cudaStreamEndCapture(stream, &decode_graphs_[b]));
+                ck(cudaGraphInstantiate(&decode_execs_[b], decode_graphs_[b], nullptr, nullptr, 0));
+            }
+            ck(cudaGraphLaunch(decode_execs_[b], stream));
             return;
         }
-        const bf16 * last = x + size_t(n - 1) * size_t(H);
-        linear_f32(head_, last, head_bf16_.as<bf16>(), logits_.as<float>(), 1);
-        nk::argmax_f32(logits_.as<float>(), static_cast<int>(hp.vocab_size), amax_.as<uint32_t>(), stream);
+
+        emit_forward_device(n, seq_max, head);
     }
 
     void run(const uint32_t * ids, int n, uint32_t pos, bool head) {

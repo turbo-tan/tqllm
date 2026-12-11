@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -564,6 +565,269 @@ void test_mamba2_prefill_parity(std::mt19937 & rng) {
     check_close(d_sst_bat.download(), to_d(d_sst_seq.download()), 1e-5, 1e-5, "mamba2_prefill_ssm_state");
 }
 
+void test_nope_gqa_prefill_and_fused_f16(std::mt19937 & rng) {
+    std::uniform_real_distribution<double> dist(-0.6, 0.6);
+    for (int hd : {128, 256}) {
+        const int n_head = (hd == 128) ? 32 : 16;
+        const int n_kv = 2;
+        const int gqa = n_head / n_kv;
+        const int pos0 = (hd == 128) ? 7 : 0;
+        const int n_tok = (hd == 128) ? 35 : 19;
+        const int total_kv = pos0 + n_tok;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+        std::vector<bf16> h_q(size_t(n_tok) * n_head * hd);
+        std::vector<bf16> h_kc(size_t(total_kv) * n_kv * hd);
+        std::vector<bf16> h_vc(size_t(total_kv) * n_kv * hd);
+        for (auto & v : h_q) v = pack_val<bf16>(dist(rng));
+        for (auto & v : h_kc) v = pack_val<bf16>(dist(rng));
+        for (auto & v : h_vc) v = pack_val<bf16>(dist(rng));
+
+        std::vector<double> ref(size_t(n_tok) * n_head * hd, 0.0);
+        for (int t = 0; t < n_tok; ++t) {
+            const int n_keys = pos0 + t + 1;
+            for (int h = 0; h < n_head; ++h) {
+                const int kvh = h / gqa;
+                std::vector<double> scores(n_keys, 0.0);
+                double mx = -1e300;
+                for (int k = 0; k < n_keys; ++k) {
+                    double dot = 0.0;
+                    for (int d = 0; d < hd; ++d) {
+                        dot += unpack_val(h_q[(size_t(t) * n_head + h) * hd + d]) *
+                               unpack_val(h_kc[(size_t(k) * n_kv + kvh) * hd + d]);
+                    }
+                    scores[k] = dot * double(scale);
+                    mx = std::max(mx, scores[k]);
+                }
+                double denom = 0.0;
+                for (int k = 0; k < n_keys; ++k) {
+                    scores[k] = std::exp(scores[k] - mx);
+                    denom += scores[k];
+                }
+                for (int d = 0; d < hd; ++d) {
+                    double acc = 0.0;
+                    for (int k = 0; k < n_keys; ++k) {
+                        acc += (scores[k] / denom) * unpack_val(h_vc[(size_t(k) * n_kv + kvh) * hd + d]);
+                    }
+                    ref[(size_t(t) * n_head + h) * hd + d] = acc;
+                }
+            }
+        }
+
+        DevBuf<bf16> d_q(h_q.size()), d_kc(h_kc.size()), d_vc(h_vc.size()), d_out(h_q.size());
+        DevBuf<int> d_pos(1);
+        d_q.upload(h_q);
+        d_kc.upload(h_kc);
+        d_vc.upload(h_vc);
+        d_pos.upload({pos0});
+        tqllm_nemotron::nope_gqa_prefill_bf16(
+            d_q.ptr, d_kc.ptr, d_vc.ptr, d_out.ptr,
+            d_pos.ptr, n_tok, n_head, n_kv, hd, scale, nullptr);
+        ck(cudaDeviceSynchronize(), "nope_gqa_prefill_bf16 sync");
+        check_close(d_out.download(), ref, 1.5e-2, 1.5e-2,
+                    hd == 128 ? "nope_gqa_prefill_hd128_gqa16" : "nope_gqa_prefill_hd256_gqa8");
+
+        // Also verify fixed-split single-token decode attention at the last position (pos0 + n_tok - 1) and pos = 2 (< 8 splits).
+        for (int test_t : {0, n_tok - 1}) {
+            DevBuf<bf16> d_dec_out(size_t(n_head) * hd);
+            DevBuf<float> d_part(static_cast<size_t>(tqllm_nemotron::nope_gqa_decode_partial_floats(n_head, hd)));
+            d_pos.upload({pos0 + test_t});
+            tqllm_nemotron::nope_gqa_decode_bf16(
+                d_q.ptr + size_t(test_t) * n_head * hd, d_kc.ptr, d_vc.ptr,
+                d_dec_out.ptr, d_part.ptr, d_pos.ptr, n_head, n_kv, hd, scale, nullptr);
+            ck(cudaDeviceSynchronize(), "nope_gqa_decode_bf16 sync");
+            std::vector<double> ref_slice(
+                ref.begin() + ptrdiff_t(size_t(test_t) * n_head * hd),
+                ref.begin() + ptrdiff_t(size_t(test_t + 1) * n_head * hd));
+            check_close(d_dec_out.download(), ref_slice, 1.5e-2, 1.5e-2,
+                        hd == 128 ? "nope_gqa_decode_hd128_gqa16" : "nope_gqa_decode_hd256_gqa8");
+        }
+    }
+
+    // Verify fused FP16 epilogue on rmsnorm_bf16 matches bf16_to_f16 bit-for-bit.
+    const int rows = 4, cols = 2688;
+    std::vector<bf16> h_x(size_t(rows) * cols);
+    std::vector<float> h_w(cols);
+    for (auto & v : h_x) v = pack_val<bf16>(dist(rng));
+    for (auto & v : h_w) v = static_cast<float>(0.5 + std::fabs(dist(rng)));
+    DevBuf<bf16> d_x(h_x.size()), d_y(h_x.size());
+    DevBuf<float> d_w(h_w.size());
+    DevBuf<f16> d_yh_fused(h_x.size()), d_yh_sep(h_x.size());
+    d_x.upload(h_x);
+    d_w.upload(h_w);
+    tqllm_nemotron::rmsnorm_bf16(d_x.ptr, d_w.ptr, d_y.ptr, rows, cols, 1e-5f, nullptr, d_yh_fused.ptr);
+    tqllm_nemotron::bf16_to_f16(d_y.ptr, d_yh_sep.ptr, h_x.size(), nullptr);
+    ck(cudaDeviceSynchronize(), "rmsnorm_fused_f16 sync");
+    auto hf = d_yh_fused.download();
+    auto hs = d_yh_sep.download();
+    std::vector<double> hs_d(hs.size());
+    for (size_t i = 0; i < hs.size(); ++i) hs_d[i] = unpack_val(hs[i]);
+    check_close(hf, hs_d, 0.0, 0.0, "rmsnorm_bf16_fused_f16_exact");
+
+    // Verify fused Q8_1 output of rmsnorm_bf16 matches standalone quantize_q8_1_bf16 bit-for-bit.
+    DevBuf<int8_t> d_q8_fused(h_x.size()), d_q8_sep(h_x.size());
+    DevBuf<float2> d_ds_fused(size_t(rows) * (cols / 32)), d_ds_sep(size_t(rows) * (cols / 32));
+    tqllm_nemotron::rmsnorm_bf16(
+        d_x.ptr, d_w.ptr, d_y.ptr, rows, cols, 1e-5f, nullptr,
+        d_yh_fused.ptr, d_q8_fused.ptr, d_ds_fused.ptr);
+    tqllm_nemotron::quantize_q8_1_bf16(d_y.ptr, d_q8_sep.ptr, d_ds_sep.ptr, rows * cols, nullptr);
+    ck(cudaDeviceSynchronize(), "rmsnorm_fused_q8_1 sync");
+    auto qf = d_q8_fused.download();
+    auto qs = d_q8_sep.download();
+    auto df = d_ds_fused.download();
+    auto ds = d_ds_sep.download();
+    if (qf != qs || std::memcmp(df.data(), ds.data(), df.size() * sizeof(float2)) != 0) {
+        std::fprintf(stderr, "FAIL rmsnorm_bf16_fused_q8_1_exact\n");
+        std::exit(1);
+    }
+    std::printf("PASS %-42s exact match (%zu bytes)\n", "rmsnorm_bf16_fused_q8_1_exact", qf.size());
+}
+
+void test_dp4a_matvec_kernels(std::mt19937 & rng) {
+    std::uniform_real_distribution<double> x_dist(-0.75, 0.75);
+    std::uniform_real_distribution<double> sc_dist(0.002, 0.025);
+    std::uniform_int_distribution<int> q8_dist(-127, 127);
+    std::uniform_int_distribution<int> u5_dist(0, 31);
+
+    for (int fmt : {18, 19, 20}) {
+        for (int rows : {72, 544}) {  // exercises RPW=1 (<512) and RPW=2 (>=512)
+            const int cols = (rows == 72) ? 1856 : 2688;
+            const int nb = cols / 32;
+            const int n_exp = 3;
+            const int topk = 2;
+            const int tot_rows = rows * n_exp;
+
+            std::vector<double> w_ref(size_t(tot_rows) * cols, 0.0);
+            std::vector<uint8_t> h_w;
+            std::vector<uint8_t> h_aux;
+            if (fmt == 18) {
+                h_w.resize(size_t(tot_rows) * cols);
+                h_aux.resize(size_t(tot_rows) * nb * sizeof(f16));
+                for (int r = 0; r < tot_rows; ++r) {
+                    for (int b = 0; b < nb; ++b) {
+                        const f16 dh = __float2half_rn(static_cast<float>(sc_dist(rng)));
+                        const double d = static_cast<double>(__half2float(dh));
+                        std::memcpy(h_aux.data() + (size_t(r) * nb + b) * 2, &dh, 2);
+                        for (int i = 0; i < 32; ++i) {
+                            const int8_t q = static_cast<int8_t>(q8_dist(rng));
+                            h_w[size_t(r) * cols + b * 32 + i] = static_cast<uint8_t>(q);
+                            w_ref[size_t(r) * cols + b * 32 + i] = d * static_cast<double>(q);
+                        }
+                    }
+                }
+            } else if (fmt == 19) {
+                h_w.resize(size_t(tot_rows) * nb * 16, 0);
+                h_aux.resize(size_t(tot_rows) * nb * sizeof(uint2), 0);
+                for (int r = 0; r < tot_rows; ++r) {
+                    for (int b = 0; b < nb; ++b) {
+                        const f16 dh = __float2half_rn(static_cast<float>(sc_dist(rng)));
+                        const f16 mh = __float2half_rn(static_cast<float>(-0.15 + 0.30 * sc_dist(rng)));
+                        const double d = static_cast<double>(__half2float(dh));
+                        const double m = static_cast<double>(__half2float(mh));
+                        uint8_t * qs = h_w.data() + (size_t(r) * nb + b) * 16;
+                        uint32_t qh = 0;
+                        for (int g = 0; g < 4; ++g) {
+                            for (int k = 0; k < 4; ++k) {
+                                const int v0 = u5_dist(rng);
+                                const int v1 = u5_dist(rng);
+                                qs[g * 4 + k] = static_cast<uint8_t>((v0 & 0xF) | ((v1 & 0xF) << 4));
+                                if (v0 & 16) qh |= (1u << (8 * g + k));
+                                if (v1 & 16) qh |= (1u << (8 * g + 4 + k));
+                                w_ref[size_t(r) * cols + b * 32 + g * 8 + k] = d * double(v0) + m;
+                                w_ref[size_t(r) * cols + b * 32 + g * 8 + 4 + k] = d * double(v1) + m;
+                            }
+                        }
+                        uint32_t sm_u = 0;
+                        const __half2 h2 = __halves2half2(dh, mh);
+                        std::memcpy(&sm_u, &h2, 4);
+                        const uint2 qa = make_uint2(qh, sm_u);
+                        std::memcpy(h_aux.data() + (size_t(r) * nb + b) * sizeof(uint2), &qa, sizeof(uint2));
+                    }
+                }
+            } else {
+                h_w.resize(size_t(tot_rows) * nb * 16, 0);
+                h_aux.resize(size_t(tot_rows) * nb * 6, 0);
+                for (int r = 0; r < tot_rows; ++r) {
+                    uint8_t * raux = h_aux.data() + size_t(r) * nb * 6;
+                    for (int b = 0; b < nb; ++b) {
+                        const f16 dh = __float2half_rn(static_cast<float>(sc_dist(rng)));
+                        const double d = static_cast<double>(__half2float(dh));
+                        uint8_t * qs = h_w.data() + (size_t(r) * nb + b) * 16;
+                        uint32_t qh = 0;
+                        for (int g = 0; g < 4; ++g) {
+                            for (int k = 0; k < 4; ++k) {
+                                const int v0 = u5_dist(rng);
+                                const int v1 = u5_dist(rng);
+                                qs[g * 4 + k] = static_cast<uint8_t>((v0 & 0xF) | ((v1 & 0xF) << 4));
+                                if (v0 & 16) qh |= (1u << (8 * g + k));
+                                if (v1 & 16) qh |= (1u << (8 * g + 4 + k));
+                                w_ref[size_t(r) * cols + b * 32 + g * 8 + k] = d * double(v0 - 16);
+                                w_ref[size_t(r) * cols + b * 32 + g * 8 + 4 + k] = d * double(v1 - 16);
+                            }
+                        }
+                        std::memcpy(raux + b * 4, &qh, 4);
+                        std::memcpy(raux + nb * 4 + b * 2, &dh, 2);
+                    }
+                }
+            }
+
+            std::vector<bf16> h_x(size_t(topk) * cols);
+            for (auto & v : h_x) v = pack_val<bf16>(x_dist(rng));
+
+            DevBuf<uint8_t> d_w(h_w.size()), d_aux(h_aux.size());
+            DevBuf<bf16> d_x(h_x.size()), d_y_bf16(tot_rows), d_y_exp(size_t(topk) * rows);
+            DevBuf<float> d_y_f32(tot_rows);
+            DevBuf<int8_t> d_xq(h_x.size());
+            DevBuf<float2> d_xds(size_t(topk) * nb);
+            DevBuf<int> d_ids(topk);
+            d_w.upload(h_w);
+            d_aux.upload(h_aux);
+            d_x.upload(h_x);
+            const std::vector<int> h_ids = {2, 0};
+            d_ids.upload(h_ids);
+
+            tqllm_nemotron::quantize_q8_1_bf16(d_x.ptr, d_xq.ptr, d_xds.ptr, topk * cols, nullptr);
+            tqllm_nemotron::dp4a_matvec_bf16(fmt, d_w.ptr, d_aux.ptr, d_xq.ptr, d_xds.ptr, d_y_bf16.ptr, tot_rows, cols, nullptr);
+            tqllm_nemotron::dp4a_matvec_f32(fmt, d_w.ptr, d_aux.ptr, d_xq.ptr, d_xds.ptr, d_y_f32.ptr, tot_rows, cols, nullptr);
+            tqllm_nemotron::dp4a_expert_matvec_bf16(fmt, d_w.ptr, d_aux.ptr, d_xq.ptr, d_xds.ptr, d_y_exp.ptr, rows, cols, d_ids.ptr, topk, true, nullptr);
+            ck(cudaDeviceSynchronize(), "dp4a_matvec sync");
+
+            auto h_xq = d_xq.download();
+            auto h_xds = d_xds.download();
+            auto x_q8_val = [&](int k_idx, int c) -> double {
+                const int b = c / 32;
+                const double d = static_cast<double>(h_xds[size_t(k_idx) * nb + b].x);
+                return d * static_cast<double>(h_xq[size_t(k_idx) * cols + c]);
+            };
+
+            std::vector<double> ref_dense(tot_rows, 0.0);
+            for (int r = 0; r < tot_rows; ++r) {
+                double s = 0.0;
+                for (int c = 0; c < cols; ++c) {
+                    s += w_ref[size_t(r) * cols + c] * x_q8_val(0, c);
+                }
+                ref_dense[r] = s;
+            }
+            std::vector<double> ref_exp(size_t(topk) * rows, 0.0);
+            for (int k = 0; k < topk; ++k) {
+                const int e = h_ids[k];
+                for (int r = 0; r < rows; ++r) {
+                    double s = 0.0;
+                    for (int c = 0; c < cols; ++c) {
+                        s += w_ref[size_t(e * rows + r) * cols + c] * x_q8_val(k, c);
+                    }
+                    ref_exp[size_t(k) * rows + r] = s;
+                }
+            }
+
+            const std::string pfx = "dp4a_fmt" + std::to_string(fmt) + "_r" + std::to_string(rows);
+            check_close(d_y_f32.download(), ref_dense, 2e-3, 1e-3, pfx + "_f32");
+            check_close(d_y_bf16.download(), ref_dense, 4e-2, 2e-2, pfx + "_bf16");
+            check_close(d_y_exp.download(), ref_exp, 4e-2, 2e-2, pfx + "_expert_bf16");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -577,6 +841,8 @@ int main() {
     run_all_for_dtype<f16>(rng);
     run_all_for_dtype<bf16>(rng);
     test_mamba2_prefill_parity(rng);
+    test_nope_gqa_prefill_and_fused_f16(rng);
+    test_dp4a_matvec_kernels(rng);
     std::printf("test-nemotron-h-kernels: ALL PASS\n");
     return 0;
 }

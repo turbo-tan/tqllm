@@ -33,6 +33,7 @@ void u4h_family_gemm(int fmt, const uint8_t * w, const void * aux, const __half 
         case 17: u4h_gemm_launch<17>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 18: u4h_gemm_launch<18>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 19: u4h_gemm_launch<19>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        case 20: u4h_gemm_launch<20>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         default: throw std::invalid_argument("u4h_family_gemm: unknown format");
     }
 }
@@ -60,6 +61,7 @@ bool u4h_family_gemm_f32(int fmt, const uint8_t * w, const void * aux, const __h
         case 17: u4h_gemm_launch<17, float>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 18: u4h_gemm_launch<18, float>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 19: u4h_gemm_launch<19, float>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        case 20: u4h_gemm_launch<20, float>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         default: return false;
     }
     return true;
@@ -180,13 +182,14 @@ __global__ void i8h_dequant_h_k(const int8_t * w8, const __half * sc, __half * o
     reinterpret_cast<uint4 *>(out)[g * 2 + 1] = reinterpret_cast<const uint4 *>(v)[1];
 }
 
+template <bool Q8E = false>
 __global__ void i8h_tiled_dequant_h_k(const uint8_t * w8, const __half * sc, __half * out, int64_t ngroups, int k) {
     const int64_t g = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (g >= ngroups) return;
     const int nh = k / 16, r = int(g / nh), gh = int(g % nh), s = gh >> 1;
     const int4 raw = *reinterpret_cast<const int4 *>(w8 + u4h_block_off(r, s, k / 32, 32, true) + (gh & 1) * 16);
     const int8_t * q = reinterpret_cast<const int8_t *>(&raw);
-    const __half scv = sc[g];
+    const __half scv = sc[Q8E ? (g >> 1) : g];
     __align__(16) __half v[16];
 #pragma unroll
     for (int e = 0; e < 16; ++e) v[e] = __hmul(__int2half_rn(q[e]), scv);
@@ -444,14 +447,14 @@ void k5_dequant_h(const uint8_t * w5, const uint8_t * kh, __half * out, int rows
     const int64_t ng = int64_t(rows) * k / 16;
     k5_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w5, kh, out, ng, k);
 }
-__global__ void u5h_dequant_h_k(const uint8_t * w5, const __half2 * sm, __half * out, int64_t ngroups) {
+__global__ void u5h_dequant_h_k(const uint8_t * w5, const uint2 * aux, __half * out, int64_t ngroups, int k, bool tiled = false) {
     const int64_t g = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (g >= ngroups) return;
-    const int64_t blk = g / 2;
-    const int h = int(g % 2);
-    const uint8_t * b = w5 + blk * 20 + h * 8;
-    const uint32_t hi = *reinterpret_cast<const uint32_t *>(w5 + blk * 20 + 16) >> (16 * h);
-    const __half2 s = sm[blk];
+    const int nh = k / 16, row = int(g / nh), gh = int(g % nh), sblk = gh >> 1, h = gh & 1;
+    const uint8_t * b = w5 + u4h_block_off(row, sblk, k / 32, 16, tiled) + h * 8;
+    const uint2 qa = aux[int64_t(row) * (k / 32) + sblk];
+    const uint32_t hi = qa.x >> (16 * h);
+    const __half2 s = *reinterpret_cast<const __half2 *>(&qa.y);
     __align__(16) __half v[16];
 #pragma unroll
     for (int e = 0; e < 16; ++e) {
@@ -462,9 +465,32 @@ __global__ void u5h_dequant_h_k(const uint8_t * w5, const __half2 * sm, __half *
     reinterpret_cast<uint4 *>(out)[g * 2] = reinterpret_cast<const uint4 *>(v)[0];
     reinterpret_cast<uint4 *>(out)[g * 2 + 1] = reinterpret_cast<const uint4 *>(v)[1];
 }
-void u5h_dequant_h(const uint8_t * w5, const __half2 * sm, __half * out, int rows, int k, cudaStream_t s) {
+void u5h_dequant_h(const uint8_t * w5, const void * aux, __half * out, int rows, int k, cudaStream_t s) {
     const int64_t ng = int64_t(rows) * k / 16;
-    u5h_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w5, sm, out, ng);
+    u5h_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w5, static_cast<const uint2 *>(aux), out, ng, k, false);
+}
+__global__ void u5s_dequant_h_k(const uint8_t * w5, const uint8_t * aux, __half * out, int64_t ngroups, int k, bool tiled = false) {
+    const int64_t g = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g >= ngroups) return;
+    const int nh = k / 16, nb = k / 32, row = int(g / nh), gh = int(g % nh), sblk = gh >> 1, h = gh & 1;
+    const uint8_t * b = w5 + u4h_block_off(row, sblk, nb, 16, tiled) + h * 8;
+    const uint8_t * r_aux = aux + int64_t(row) * nb * 6;
+    const uint32_t hi = reinterpret_cast<const uint32_t *>(r_aux)[sblk] >> (16 * h);
+    const float fd = __half2float(reinterpret_cast<const __half *>(r_aux + nb * 4)[sblk]);
+    const __half2 s = __floats2half2_rn(fd, -16.f * fd);
+    __align__(16) __half v[16];
+#pragma unroll
+    for (int e = 0; e < 16; ++e) {
+        const int u = e / 4, j = e % 4;
+        const int q = ((b[(u / 2) * 4 + j] >> ((u % 2) * 4)) & 0xF) | int(((hi >> e) & 1) << 4);
+        v[e] = __hfma(__int2half_rn(q), __low2half(s), __high2half(s));
+    }
+    reinterpret_cast<uint4 *>(out)[g * 2] = reinterpret_cast<const uint4 *>(v)[0];
+    reinterpret_cast<uint4 *>(out)[g * 2 + 1] = reinterpret_cast<const uint4 *>(v)[1];
+}
+void u5s_dequant_h(const uint8_t * w5, const void * aux, __half * out, int rows, int k, cudaStream_t s) {
+    const int64_t ng = int64_t(rows) * k / 16;
+    u5s_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w5, static_cast<const uint8_t *>(aux), out, ng, k, false);
 }
 
 void k4_dequant_h(const uint8_t * w4, const uint8_t * kh, __half * out, int rows, int k, cudaStream_t s) {
@@ -667,6 +693,7 @@ void u4h_family_matvec_f32(int fmt, const uint8_t * w, const void * aux, const _
         case 16: u4h_launch<float, 16>(w, a, xh, y, rows, k, ncols, s); break;
         case 18: u4h_launch<float, 18>(w, a, xh, y, rows, k, ncols, s); break;
         case 19: u4h_launch<float, 19>(w, a, xh, y, rows, k, ncols, s); break;
+        case 20: u4h_launch<float, 20>(w, a, xh, y, rows, k, ncols, s); break;
         default: throw std::invalid_argument("u4h_family_matvec_f32: fmt not wired");
     }
 }
@@ -679,6 +706,7 @@ void u4h_family_tune(int fmt, const uint8_t * w, const void * aux, int rows, int
         case 16: tune_impl<16>(w, a, rows, k, s); break;
         case 18: tune_impl<18>(w, a, rows, k, s); break;
         case 19: tune_impl<19>(w, a, rows, k, s); break;
+        case 20: tune_impl<20>(w, a, rows, k, s); break;
         default: throw std::invalid_argument("u4h_family_tune: fmt not wired");
     }
 }
@@ -692,6 +720,7 @@ void u4h_family_matvec_bf16(int fmt, const uint8_t * w, const void * aux, const 
         case 16: u4h_launch<__nv_bfloat16, 16>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
         case 18: u4h_launch<__nv_bfloat16, 18>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
         case 19: u4h_launch<__nv_bfloat16, 19>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
+        case 20: u4h_launch<__nv_bfloat16, 20>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
         case 6: u4h_launch<__nv_bfloat16, 6>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
         default: throw std::invalid_argument("u4h_family_matvec: fmt not wired");
     }
@@ -712,6 +741,9 @@ void u4h_dense_tiled_matvec_f32(int fmt, const uint8_t * w, const void * aux, co
         case 6: u4h_launch<float, 6, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 7: u4h_launch<float, 7, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 15: u4h_launch<float, 15, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        case 18: u4h_launch<float, 18, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        case 19: u4h_launch<float, 19, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        case 20: u4h_launch<float, 20, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         default: throw std::invalid_argument("u4h_dense_tiled_matvec: format without tiles");
     }
 }
@@ -722,6 +754,9 @@ void u4h_dense_tiled_matvec_bf16(int fmt, const uint8_t * w, const void * aux, c
         case 6: u4h_launch<__nv_bfloat16, 6, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 7: u4h_launch<__nv_bfloat16, 7, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 15: u4h_launch<__nv_bfloat16, 15, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        case 18: u4h_launch<__nv_bfloat16, 18, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        case 19: u4h_launch<__nv_bfloat16, 19, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        case 20: u4h_launch<__nv_bfloat16, 20, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         default: throw std::invalid_argument("u4h_dense_tiled_matvec: format without tiles");
     }
 }
@@ -730,6 +765,9 @@ void u4h_dense_tiled_tune(int fmt, const uint8_t * w, const void * aux, int rows
     if (fmt == 6) tune_impl<6, true>(w, a, rows, k, s);
     else if (fmt == 7) tune_impl<7, true>(w, a, rows, k, s);
     else if (fmt == 15) tune_impl<15, true>(w, a, rows, k, s);
+    else if (fmt == 18) tune_impl<18, true>(w, a, rows, k, s);
+    else if (fmt == 19) tune_impl<19, true>(w, a, rows, k, s);
+    else if (fmt == 20) tune_impl<20, true>(w, a, rows, k, s);
 }
 bool u4h_dense_tiled_gemm_f32(int fmt, const uint8_t * w, const void * aux, const __half * xh, float * y, int rows, int k, int ncols,
                               cudaStream_t s, int ldy) {
@@ -738,6 +776,9 @@ bool u4h_dense_tiled_gemm_f32(int fmt, const uint8_t * w, const void * aux, cons
         case 6: u4h_gemm_launch<6, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
         case 7: u4h_gemm_launch<7, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
         case 15: u4h_gemm_launch<15, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
+        case 18: u4h_gemm_launch<18, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
+        case 19: u4h_gemm_launch<19, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
+        case 20: u4h_gemm_launch<20, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
         default: return false;
     }
 }
@@ -747,6 +788,9 @@ void u4h_dense_tiled_gemm(int fmt, const uint8_t * w, const void * aux, const __
         case 6: u4h_gemm_launch<6, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 7: u4h_gemm_launch<7, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 15: u4h_gemm_launch<15, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        case 18: u4h_gemm_launch<18, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        case 19: u4h_gemm_launch<19, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        case 20: u4h_gemm_launch<20, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         default: throw std::invalid_argument("u4h_dense_tiled_gemm: format without tiles");
     }
 }
@@ -755,7 +799,10 @@ void u4h_dense_tiled_dequant_h(int fmt, const uint8_t * w, const void * aux, __h
     const auto * r = static_cast<const uint8_t *>(aux);
     if (fmt == 6) k5_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, r, out, ng, k, true);
     else if (fmt == 7) k6_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, r, out, ng, k, true);
-    else if (fmt == 15) i8h_tiled_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, static_cast<const __half *>(aux), out, ng, k);
+    else if (fmt == 15) i8h_tiled_dequant_h_k<false><<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, static_cast<const __half *>(aux), out, ng, k);
+    else if (fmt == 18) i8h_tiled_dequant_h_k<true><<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, static_cast<const __half *>(aux), out, ng, k);
+    else if (fmt == 19) u5h_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, static_cast<const uint2 *>(aux), out, ng, k, true);
+    else if (fmt == 20) u5s_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, r, out, ng, k, true);
     else throw std::invalid_argument("u4h_dense_tiled_dequant_h: format without tiles");
 }
 
