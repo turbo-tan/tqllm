@@ -13,6 +13,11 @@ Checked on the release build: the model loads and answers fixed questions correc
 | Qwen3.8-Flash-Next (125B MoE, 6B active) | `.tqfn` manifest over the public IQ3_S or Q2_0 GGUF, tqLLM's own file, Unsloth Dynamic v3.1 GGUFs, NVIDIA NVFP4 experts | 24 GB GPU + 64 GB RAM; DGX Spark / GB10 | passed |
 | Qwen3.5 / Qwen3.6 27B | same formats as Qwen3.8-27B (same architecture) | NVIDIA | not re-run for 1.7.0 |
 | GLM-5.3-Flash, MiniMax-M3.1-Flash | GSQ GGUF; EXL3 folder ([guide](guides/gb10-big-moe.md)) | one GB10, one request | not re-run for 1.7.0 |
+| Qwen4-35B-A3B FITQ (3.2.0) | FITQ 1.0: a `.fitq` file or a FITQ folder, native `--mtp`, vision tower from the FITQ file ([guide](models/qwen4exp-fitq.md)) | NVIDIA 24 GB and up; two GPUs with `--split layer` | unit tests and the contributor's gates (#195-#200); split-layer tests on 2x RTX 3090 |
+| Gemma 4 E4B / E2B (3.2.0) | GGUF (`gemma-4-E4B-it-Q8_0` tested) | NVIDIA (RTX 3090 tested) | unit tests; speed check on an RTX 3090 |
+| Nemotron-H and Nemotron-H MoE (3.2.0) | GGUF (`Nemotron-3-Nano-30B-A3B` Q4_K_M tested) | DGX Spark / GB10; NVIDIA 24 GB | unit tests; speed check on GB10 against llama.cpp (decode level, prefill behind) |
+| Muse Glimmer 30B (3.2.0) | GGUF: Unsloth UD-Q4_K_XL, TQ3_4S | RTX 3090 | unit tests; speed check on an RTX 3090 against llama.cpp (behind on the K-quant file) |
+| Nanbeige4.3-3B (3.1.0) | the model folder (BF16) and a TQT overlay ([guide](models/nanbeige.md)) | RTX 3090; Tesla V100 (FP16 path) | unit tests; GSM8K-100 sample 93 / 92 of 100 (BF16 / TQT) |
 
 Not verified yet: Qwen3.5 / 3.6 mixture-of-experts GGUFs (`qwen35moe`, such as Qwen3.6-35B-A3B). The MoE models
 (Flash-Next, GLM-5.3-Flash, MiniMax) do not run on native Windows yet; use WSL 2 there. The dense Qwen3.5 / 3.6 / 3.8
