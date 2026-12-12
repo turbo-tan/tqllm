@@ -1868,6 +1868,15 @@ inline bool split_full_step_graph_ok(bool spec, bool split, bool head_only, int 
 inline bool split_greedy_head_ok(bool split, bool head_only, int world) {
     return !split || (head_only && world == 2);
 }
+// Valid indices in an M-RoPE override table are [0, mrope_table_positions(kv_capacity) - 1].
+// Graph capture prewarms RoPE up to graph_prepare_rope_last(pos, n, kv_capacity), which stays
+// strictly below mrope_table_positions(kv_capacity) for every valid decode/verify step (pos + n <= kv_capacity).
+inline int64_t mrope_table_positions(int kv_capacity) {
+    return int64_t(kv_capacity) + 64;
+}
+inline int graph_prepare_rope_last(int pos, int n, int kv_capacity) {
+    return std::max(pos + n + 63, kv_capacity + 63);
+}
 // Parse trunk layer index L from "blk.<L>..." for 0 <= L < layers, or -1 for non-trunk tensors (MTP, output.weight, etc.).
 inline int trunk_layer_of(const std::string & name, int layers) {
     if (name.rfind("blk.", 0) != 0) return -1;

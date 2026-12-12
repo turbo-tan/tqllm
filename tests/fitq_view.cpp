@@ -383,7 +383,7 @@ void check_vision(const fs::path & root, const fs::path & text_only_dir) {
     // Text-only FITQ folder must be refused cleanly.
     refuses("vision_config", [&] { (void)fitq_open_vision(text_only_dir.string()); });
 
-    static constexpr size_t D = 16, FF = 32, H = 2, P = 4, PROJ = 24, POS = 4;
+    static constexpr size_t D = 16, FF = 32, H = 2, P = 4, PROJ = 24;
     auto build_vision_dir = [&](const fs::path & dir, std::string_view vision_cfg,
                                 std::string_view preproc = R"({"image_mean":[0.25,0.5,0.75],"image_std":[0.125,0.25,0.5]})",
                                 size_t pos_rows = 4, bool include_tensors = true) {
@@ -409,46 +409,44 @@ void check_vision(const fs::path & root, const fs::path & text_only_dir) {
         auto add_bf16 = [&](const std::string & name, const Shape & shape, const std::vector<uint16_t> & vals) {
             add(name, "exact", shape, {{"data", raw(vals)}}, {{"dtype", quote("BF16")}});
         };
+        auto add_vec = [&](const std::string & name, size_t n, uint16_t fill = 0) {
+            add_bf16(name, {n}, std::vector<uint16_t>(n, fill));
+        };
         auto add_int8 = [&](const std::string & name, size_t rows, size_t cols, uint8_t seed) {
             std::vector<uint16_t> scales(rows, 0x3c00);  // 1.0 in fp16
             std::vector<uint8_t> u8(rows * cols);
             for (size_t i = 0; i < u8.size(); ++i) u8[i] = uint8_t((i + seed) % 256);
             add(name, "int8row", {rows, cols}, {{"scale", raw(scales)}, {"u8", raw(u8)}});
         };
+        auto add_norm = [&](const std::string & p) { add_vec(p + ".weight", D, 0x3f80); add_vec(p + ".bias", D); };
+        auto add_lin = [&](const std::string & p, size_t out, size_t in, uint8_t seed) {
+            add_int8(p + ".weight", out, in, seed);
+            add_vec(p + ".bias", out);
+        };
         if (include_tensors) {
             const std::string vp = "model.visual.";
             // Encode distinct values in t=0 (1.0 = 0x3f80) and t=1 (2.0 = 0x4000) to verify temporal slicing.
             std::vector<uint16_t> pw(D * 3 * 2 * P * P, 0);
-            for (size_t o = 0; o < D; ++o)
-                for (size_t c = 0; c < 3; ++c)
-                    for (size_t k = 0; k < P * P; ++k) {
-                        pw[((o * 3 + c) * 2 + 0) * P * P + k] = 0x3f80;  // 1.0f
-                        pw[((o * 3 + c) * 2 + 1) * P * P + k] = 0x4000;  // 2.0f
-                    }
+            for (size_t oc = 0; oc < D * 3; ++oc)
+                for (size_t k = 0; k < P * P; ++k) {
+                    pw[(oc * 2 + 0) * P * P + k] = 0x3f80;  // 1.0f
+                    pw[(oc * 2 + 1) * P * P + k] = 0x4000;  // 2.0f
+                }
             add_bf16(vp + "patch_embed.proj.weight", {D, 3, 2, P, P}, pw);
-            add_bf16(vp + "patch_embed.proj.bias", {D}, std::vector<uint16_t>(D, 0x3f00));  // 0.5f
+            add_vec(vp + "patch_embed.proj.bias", D, 0x3f00);  // 0.5f
             add_int8(vp + "pos_embed.weight", pos_rows, D, 7);
             const std::string b = vp + "blocks.0.";
-            add_bf16(b + "norm1.weight", {D}, std::vector<uint16_t>(D, 0x3f80));
-            add_bf16(b + "norm1.bias", {D}, std::vector<uint16_t>(D, 0));
-            add_bf16(b + "norm2.weight", {D}, std::vector<uint16_t>(D, 0x3f80));
-            add_bf16(b + "norm2.bias", {D}, std::vector<uint16_t>(D, 0));
-            add_int8(b + "attn.qkv.weight", 3 * D, D, 11);
-            add_bf16(b + "attn.qkv.bias", {3 * D}, std::vector<uint16_t>(3 * D, 0));
-            add_int8(b + "attn.proj.weight", D, D, 13);
-            add_bf16(b + "attn.proj.bias", {D}, std::vector<uint16_t>(D, 0));
-            add_int8(b + "mlp.linear_fc1.weight", FF, D, 17);
-            add_bf16(b + "mlp.linear_fc1.bias", {FF}, std::vector<uint16_t>(FF, 0));
-            add_int8(b + "mlp.linear_fc2.weight", D, FF, 19);
-            add_bf16(b + "mlp.linear_fc2.bias", {D}, std::vector<uint16_t>(D, 0));
-            add_bf16(vp + "merger.norm.weight", {D}, std::vector<uint16_t>(D, 0x3f80));
-            add_bf16(vp + "merger.norm.bias", {D}, std::vector<uint16_t>(D, 0));
-            add_int8(vp + "merger.linear_fc1.weight", 4 * D, 4 * D, 23);
-            add_bf16(vp + "merger.linear_fc1.bias", {4 * D}, std::vector<uint16_t>(4 * D, 0));
-            add_int8(vp + "merger.linear_fc2.weight", PROJ, 4 * D, 29);
-            add_bf16(vp + "merger.linear_fc2.bias", {PROJ}, std::vector<uint16_t>(PROJ, 0));
+            add_norm(b + "norm1");
+            add_norm(b + "norm2");
+            add_lin(b + "attn.qkv", 3 * D, D, 11);
+            add_lin(b + "attn.proj", D, D, 13);
+            add_lin(b + "mlp.linear_fc1", FF, D, 17);
+            add_lin(b + "mlp.linear_fc2", D, FF, 19);
+            add_norm(vp + "merger.norm");
+            add_lin(vp + "merger.linear_fc1", 4 * D, 4 * D, 23);
+            add_lin(vp + "merger.linear_fc2", PROJ, 4 * D, 29);
         } else {
-            add_bf16("dummy.weight", {D}, std::vector<uint16_t>(D, 0x3f80));
+            add_vec("dummy.weight", D, 0x3f80);
         }
         std::string payload;
         Fields records, hashes;
@@ -518,21 +516,27 @@ void check_vision(const fs::path & root, const fs::path & text_only_dir) {
         }
     }
 
-    // Hostile / unsupported vision_config cases must be refused cleanly.
-    const auto deep_dir = root / "fitq-vision-deepstack";
-    build_vision_dir(deep_dir,
-        R"({"depth":1,"hidden_size":16,"intermediate_size":32,"num_heads":2,"patch_size":4,"out_hidden_size":24,"deepstack_visual_indexes":[0]})");
-    refuses("deepstack", [&] { (void)fitq_open_vision(deep_dir.string()); });
-
-    const auto nonsq_dir = root / "fitq-vision-nonsq";
-    build_vision_dir(nonsq_dir,
-        R"({"depth":1,"hidden_size":16,"intermediate_size":32,"num_heads":2,"patch_size":4,"out_hidden_size":24,"num_position_embeddings":3})",
-        "", 3);
-    refuses("square", [&] { (void)fitq_open_vision(nonsq_dir.string()); });
-
-    const auto notensors_dir = root / "fitq-vision-empty";
-    build_vision_dir(notensors_dir, ok_cfg, "", POS, false);
-    refuses("no vision tower", [&] { (void)fitq_open_vision(notensors_dir.string()); });
+    // Hostile / unsupported vision_config and preprocessor_config cases must be refused cleanly.
+    auto bad_case = [&](const char * subdir, std::string_view vcfg, std::string_view preproc,
+                        size_t pos_rows, bool tensors, std::string_view err) {
+        const auto d = root / subdir;
+        build_vision_dir(d, vcfg, preproc, pos_rows, tensors);
+        refuses(err, [&] { (void)fitq_open_vision(d.string()); });
+    };
+    bad_case("fitq-vis-deep", R"({"depth":1,"hidden_size":16,"intermediate_size":32,"num_heads":2,"patch_size":4,"out_hidden_size":24,"deepstack_visual_indexes":[0]})",
+             "", 4, false, "deepstack");
+    bad_case("fitq-vis-nonsq", R"({"depth":1,"hidden_size":16,"intermediate_size":32,"num_heads":2,"patch_size":4,"out_hidden_size":24,"num_position_embeddings":3})",
+             "", 3, true, "square");
+    bad_case("fitq-vis-empty", ok_cfg, "", 4, false, "no vision tower");
+    bad_case("fitq-vis-patch-ovf", R"({"depth":1,"hidden_size":16,"intermediate_size":32,"num_heads":2,"patch_size":512,"out_hidden_size":24})",
+             "", 4, false, "vision_config");
+    bad_case("fitq-vis-act", R"({"depth":1,"hidden_size":16,"intermediate_size":32,"num_heads":2,"patch_size":4,"out_hidden_size":24,"hidden_act":"gelu"})",
+             "", 4, false, "hidden_act");
+    bad_case("fitq-vis-eps-uf", R"({"depth":1,"hidden_size":16,"intermediate_size":32,"num_heads":2,"patch_size":4,"out_hidden_size":24,"layer_norm_eps":1e-50})",
+             "", 4, false, "layer_norm_eps");
+    bad_case("fitq-vis-pp-arr", ok_cfg, "[]", 4, true, "preprocessor_config.json");
+    bad_case("fitq-vis-std-uf", ok_cfg, R"({"image_mean":[0.5,0.5,0.5],"image_std":[1e-50,0.5,0.5]})", 4, true, "image_std");
+    bad_case("fitq-vis-mean-ovf", ok_cfg, R"({"image_mean":[1e300,0.5,0.5],"image_std":[0.5,0.5,0.5]})", 4, true, "image_mean");
 }
 
 } // namespace

@@ -1550,7 +1550,7 @@ void QsaIndexer::append(const float * raw_keys, int tokens, const float * key_no
     if (!key_norm) throw std::invalid_argument("QSA indexer: missing key norm");
     keys_.append(raw_keys, tokens, stream);
     keys_.normalize_new(key_norm, rotary_, theta_, epsilon_, stream);
-    if (tokens >= 16) {
+    if (tokens >= 16 && !fn_rope_override_on()) {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs == cudaStreamCaptureStatusNone)
             prepare_rope(keys_.size() + 512, stream);
@@ -1584,7 +1584,7 @@ QsaDeviceSelection QsaIndexer::select_batch(const float * raw_queries, const flo
     if (!raw_queries || !query_norm || tokens <= 0 || tokens > scratch.max_queries || first_position < 0 ||
         first_position + tokens > cells || heads_ * dim_ > 4 * 128)
         throw std::invalid_argument("QSA indexer: invalid query batch");
-    {
+    if (!fn_rope_override_on()) {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs == cudaStreamCaptureStatusNone)
             prepare_rope(first_position + tokens + 512, stream);
