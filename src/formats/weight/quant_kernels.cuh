@@ -29,7 +29,7 @@ constexpr int kDedupCols = 8, kDedupStride = 2 + 2 * kDedupCols;
 constexpr int kDedupGridGroups = 128;
 // u4h family members with a dedup kernel (k_expert_matvec_dedup / _dedup2)
 inline bool k_expert_dedup_fmt(int fmt) {
-    return fmt == 0 || fmt == 1 || fmt == 2 || (fmt >= 4 && fmt <= 7) || fmt == 10 || fmt == 12 || (fmt >= 13 && fmt <= 18);
+    return fmt == 0 || fmt == 1 || fmt == 2 || (fmt >= 4 && fmt <= 7) || fmt == 10 || fmt == 12 || (fmt >= 13 && fmt <= 19);
 }
 void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const __half * x, __nv_bfloat16 * y,
                            int rows, int cols, const int * dmap, int groups, cudaStream_t stream);
@@ -100,6 +100,7 @@ void k_expert_matvec2_swiglu(int fmt, const uint8_t * wg, const void * auxg, con
                              __half * ax, int rows, int cols, const int * ids, int n, int topk, cudaStream_t stream);
 void k_expert_matvec(int fmt, const uint8_t *, const void *, const __half *, __nv_bfloat16 *,
                      int rows, int cols, const int * ids, int n, int topk, bool per_expert_input, cudaStream_t);
+void calibrate_expert_matvec(int fmt, const uint8_t * w, const void * aux, int rows, int cols, int slots, int topk, cudaStream_t);
 // gate + up of the same format in one launch (grid.z selects the matrix); per row the k_expert_matvec kernel
 void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
                       __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * ids, int n, int topk, cudaStream_t);
@@ -212,6 +213,8 @@ void k5_matvec(const uint8_t * w5, const uint8_t * kh, const __half * xh, float 
                cudaStream_t);
 void k5_tune(const uint8_t * w5, const uint8_t * kh, int rows, int k, cudaStream_t);
 void k5_dequant_h(const uint8_t * w5, const uint8_t * kh, __half * out, int rows, int k, cudaStream_t);
+void u5h_dequant_h(const uint8_t * w5, const void * aux, __half * out, int rows, int k, cudaStream_t);
+void u5s_dequant_h(const uint8_t * w5, const void * aux, __half * out, int rows, int k, cudaStream_t);
 // k6 (native Q6_K): per 32 weights 16 nibble bytes in k4 order + 2 words of 2-bit highs (code 4u + j of 16-group h at bits
 // 2 (4u + j) of word h); per row and 256 weights the k3 record (16 int8 scales, FP16 d); value d * scale * (code - 32)
 void k6_matvec_bf16(const uint8_t * w6, const uint8_t * kr, const __half * xh, __nv_bfloat16 * y, int rows, int k,

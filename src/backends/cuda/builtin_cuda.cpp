@@ -156,6 +156,13 @@ void register_builtin_engines() {
                          return make_glm5next_engine(m, c, o.draft_model, slots, tp);  // -md: a DFlash2 GGUF; --np: batched slots
                      },
                      false});
+    register_engine({"nemotron-h", [](const std::filesystem::path & p) {
+                         return p.extension() == ".gguf" && is_nemotron_h_gguf(p.string());
+                     },
+                     [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions & o) {
+                         return make_nemotron_h_engine(m, t, c, slots, o);
+                     },
+                     false});
     register_engine({"qwen3-gguf", [](const std::filesystem::path& p) {
                          return p.extension() == ".gguf" && gguf_architecture(p.string()) == "qwen3";
                      }, [](const std::string& m, const std::string& t, uint32_t c, int slots, const EngineOptions& o) {

@@ -84,7 +84,7 @@ void Tokenizer::load_gguf(const std::string & path) {
         return it->second;
     };
     const auto & pre = key("tokenizer.ggml.pre").str;
-    if (key("tokenizer.ggml.model").str != "gpt2" || (pre != "qwen2" && pre != "qwen35" && pre != "qwen4" && pre != "minimax-m3" && pre != "inkling2" && pre != "glm4" && pre != "nanbeige"))
+    if (key("tokenizer.ggml.model").str != "gpt2" || (pre != "qwen2" && pre != "qwen35" && pre != "qwen4" && pre != "minimax-m3" && pre != "inkling2" && pre != "glm4" && pre != "nanbeige" && pre != "pixtral" && pre != "tekken"))
         throw std::runtime_error("GGUF tokenizer differs from the implemented byte-level / Nanbeige BPE (pre " + pre + "); pass --tokenizer");
     const auto & tokens = key("tokenizer.ggml.tokens").strs;
     const auto & types = key("tokenizer.ggml.token_type").arr;
@@ -109,11 +109,15 @@ void Tokenizer::load_gguf(const std::string & path) {
     eos_id_ = uint32_t(g.num("tokenizer.ggml.eos_token_id"));
     if (g.has("tokenizer.ggml.eot_token_id")) eot_id_ = uint32_t(g.num("tokenizer.ggml.eot_token_id"));
     if (g.has("tokenizer.ggml.eom_token_id")) eom_id_ = uint32_t(g.num("tokenizer.ggml.eom_token_id"));
+    if (g.has("tokenizer.ggml.bos_token_id")) bos_id_ = uint32_t(g.num("tokenizer.ggml.bos_token_id"));
+    if (g.has("tokenizer.ggml.add_bos_token")) add_bos_ = g.num("tokenizer.ggml.add_bos_token") != 0;
+    else if (pre == "pixtral" || pre == "tekken") add_bos_ = true;
     unicode_ranges_.assign(std::begin(ranges), std::end(ranges));
     marks_in_letters_ = pre == "qwen35" || pre == "qwen4";  // Qwen4: Qwen3.5's split + ignore_merges (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35)
-    ignore_merges_ = pre == "qwen4";
+    ignore_merges_ = pre == "qwen4" || pre == "pixtral" || pre == "tekken";
     spm_ = pre == "nanbeige";
-    o200k_ = pre == "minimax-m3" || pre == "inkling2";  // Inkling-2's tokenizer.json Split regex is the same (Isolated, ByteLevel without its own)
+    tekken_ = pre == "pixtral" || pre == "tekken";
+    o200k_ = pre == "minimax-m3" || pre == "inkling2" || tekken_;  // Inkling-2's tokenizer.json Split regex is the same (Isolated, ByteLevel without its own)
     digits3_ = pre == "glm4";
     static const std::tuple<uint32_t, uint32_t, uint8_t> cases[] = {
 #include "unicode_case_ranges.inc"
@@ -144,7 +148,7 @@ std::vector<std::string> Tokenizer::pretokenize_o200k(const std::string & text) 
     auto lo=[&](size_t p){ if(p>=n) return false; if(mark(p)) return true; if(!letter(p)) return false; return (letter_case(rs[p].cp)&16)==0; };  // Ll Lm Lo M
     auto prefix_ok=[&](size_t p){return p<n&&!nl(p)&&!letter(p)&&!num(p);};
     auto contraction=[&](size_t p)->size_t{
-        if(p>=n||rs[p].cp!='\'') return 0;
+        if(tekken_||p>=n||rs[p].cp!='\'') return 0;
         static const char * suffix[]={"s","t","re","ve","m","ll","d"};
         for(const char * x:suffix){size_t m=0;while(x[m])++m; if(p+1+m>n) continue; bool ok=true;
             for(size_t k=0;k<m;++k){uint32_t c=rs[p+1+k].cp; if(c>127||char(std::tolower(int(c)))!=x[k]){ok=false;break;}} if(ok) return 1+m;}
@@ -170,7 +174,7 @@ std::vector<std::string> Tokenizer::pretokenize_o200k(const std::string & text) 
             if(prefix_ok(i)) j=f(i+1);
             if(!j) j=f(i);
         }
-        if(!j && num(i)) { j=i; while(j<n&&j<i+3&&num(j))++j; }
+        if(!j && num(i)) { j=i+1; if(!tekken_) while(j<n&&j<i+3&&num(j))++j; }
         if(!j) {
             for(size_t s : {i+1, i}) {
                 if(s==i+1 && !(rs[i].cp==' ')) continue;
