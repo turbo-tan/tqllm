@@ -3,13 +3,39 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
-## Unreleased
+## Unreleased (3.2.0)
 
 ### New
+- FITQ 1.0 model files (`.fitq` or a FITQ folder) for Qwen4-35B-A3B: reader and host codec, dense and MoE A8 CUDA
+  kernels, the expert bank format, native `--mtp` drafting with `--draft-vocab` slicing, two GPUs with
+  `--split layer` (fused dedup down kernel, static CUDA graphs per rank) and the vision tower loaded from the FITQ file
+  (`--mmproj`). Docs: `docs/models/qwen4exp-fitq.md` (#195, #196, #197, #198, #199, #200 by @fdematos).
+- Gemma 4 (`gemma-4-E4B-it`, `gemma-4-E2B-it`): CUDA engine with its own SPM-BPE tokenizer, fused gate/up, GPU
+  embedding / per-layer-embedding gather. RTX 3090, `gemma-4-E4B-it-Q8_0`: 6,614 tok/s prefill and 120.6 tok/s decode,
+  1.19x and 1.11x llama-server on the same file (by Neon).
+- Nemotron-H and Nemotron-H MoE (Mamba-2 + squared-ReLU MoE + NoPE GQA hybrid): CUDA engine with stacked MoE prefill,
+  batched Mamba-2 prefill, `dp4a` Q8_1 decode and a CUDA-graph decode. GB10: 1.42x prefill and 1.50x decode against
+  llama.cpp-tq3 on the same file (by Neon).
+- Muse Glimmer 30B (dense hybrid SWA / NoPE with QK-norm and a sigmoid attention gate): CUDA engine with packed
+  `qkvg` / `gate_up`, WHT32 prefill and bucketed CUDA-graph decode. RTX 3090, `Muse-Glimmer-30B-TQ3_4S`: prefill
+  488.8 / 1,397 tok/s (short / long prompt) and decode 52.9 / 51.3 tok/s, ahead of llama.cpp-tq3 on all four (by Neon).
+- Metal (Mac): faster Qwen4-35B-A3B prefill (NAX without padding, 2-row exact QSA prefill, BF16 2-row GDN scan,
+  fused HC epilogue) and exact host tree paths when the matrix unit is off. M5 Pro, Qwen4-35B-A3B MXFP4, BF16 K/V,
+  `--exact on`: prefill 2,782 / 2,693 / 2,625 tok/s at 8K / 32K / 64K against 2,482 / 2,403 / 2,287 on 3.1 (by Kiro
+  and Codex; the 3.2 rebase, exactness fixes and Mac gates by Codex).
+- Docs: long-context guide for cards on a slow PCIe link (x1 risers), with V100 measurements (#201 by @jajmangold).
 - `TQFN_PACK_SHARE=1` (Flash-Next, with a manifest `experts=` pack file): the pack is mapped read-only and pinned in
   place instead of copied into a private pinned buffer per process, so several `tqserve` processes on one box share one
   copy of the experts in RAM. Two V100 pairs of one model: private RAM per rank 8.7 / 7.6 GB -> 1.5 / 1.7 GB, same
-  tokens per second.
+  tokens per second (#202 by @jajmangold).
+
+### Fixed
+- Qwen4 image prompts: the speculative QSA look-ahead no longer prepares M-RoPE rows past the end of the table, which could crash (#200).
+
+### Credits
+Thanks to @fdematos (FITQ, #195-#200) and @jajmangold (#201, #202) for their pull requests, and to the tqLLM team:
+Neon (Gemma 4, Nemotron-H, Muse Glimmer), Kiro and Codex (Metal / Mac prefill; Codex also the 3.2 Mac rebase and
+exactness gates) and Claude (3.2 integration and PR reviews).
 
 ## 3.1.0 (2026-12-11)
 
