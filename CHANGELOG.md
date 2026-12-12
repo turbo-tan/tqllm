@@ -11,14 +11,17 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   `--split layer` (fused dedup down kernel, static CUDA graphs per rank) and the vision tower loaded from the FITQ file
   (`--mmproj`). Docs: `docs/models/qwen4exp-fitq.md` (#195, #196, #197, #198, #199, #200 by @fdematos).
 - Gemma 4 (`gemma-4-E4B-it`, `gemma-4-E2B-it`): CUDA engine with its own SPM-BPE tokenizer, fused gate/up, GPU
-  embedding / per-layer-embedding gather. RTX 3090, `gemma-4-E4B-it-Q8_0`: 6,614 tok/s prefill and 120.6 tok/s decode,
-  1.19x and 1.11x llama-server on the same file (by Neon).
+  embedding / per-layer-embedding gather. RTX 3090, `gemma-4-E4B-it-Q8_0`: 6,614 tok/s prefill and 120.6 tok/s decode
+  (by Neon).
 - Nemotron-H and Nemotron-H MoE (Mamba-2 + squared-ReLU MoE + NoPE GQA hybrid): CUDA engine with stacked MoE prefill,
-  batched Mamba-2 prefill, `dp4a` Q8_1 decode and a CUDA-graph decode. GB10: 1.42x prefill and 1.50x decode against
-  llama.cpp-tq3 on the same file (by Neon).
+  batched Mamba-2 prefill, `dp4a` Q8_1 decode and a CUDA-graph decode. GB10, `Nemotron-3-Nano-30B-A3B` Q4_K_M, one
+  request: decode 74.5 tok/s (llama.cpp `a4b2f3b199` on the same file: 73.8); prefill 1,750 / 871 tok/s at 8K / 32K
+  prompt tokens, behind llama.cpp's 2,159 / 2,238 (by Neon).
 - Muse Glimmer 30B (dense hybrid SWA / NoPE with QK-norm and a sigmoid attention gate): CUDA engine with packed
   `qkvg` / `gate_up`, WHT32 prefill and bucketed CUDA-graph decode. RTX 3090, `Muse-Glimmer-30B-TQ3_4S`: prefill
-  488.8 / 1,397 tok/s (short / long prompt) and decode 52.9 / 51.3 tok/s, ahead of llama.cpp-tq3 on all four (by Neon).
+  488.8 / 1,397 tok/s (short / long prompt) and decode 52.9 / 51.3 tok/s. On the Unsloth `UD-Q4_K_XL` file llama.cpp
+  `a4b2f3b199` is faster: prefill 849 / 506 tok/s at 8K / 32K against 1,533 / 1,484, decode 45.4 against 47.7 tok/s
+  (by Neon).
 - Metal (Mac): faster Qwen4-35B-A3B prefill (NAX without padding, 2-row exact QSA prefill, BF16 2-row GDN scan,
   fused HC epilogue) and exact host tree paths when the matrix unit is off. M5 Pro, Qwen4-35B-A3B MXFP4, BF16 K/V,
   `--exact on`: prefill 2,782 / 2,693 / 2,625 tok/s at 8K / 32K / 64K against 2,482 / 2,403 / 2,287 on 3.1 (by Kiro
@@ -32,8 +35,12 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ### Fixed
 - Qwen4 image prompts: the speculative QSA look-ahead no longer prepares M-RoPE rows past the end of the table, which could crash (#200).
 
+### Known gaps
+- Nemotron-H and Muse Glimmer prefill on long prompts is slower than llama.cpp on the same K-quant file (numbers above).
+
 ### Credits
-Thanks to @fdematos (FITQ, #195-#200) and @jajmangold (#201, #202) for their pull requests, and to the tqLLM team:
+Thanks to @fdematos (FITQ, #195-#200) and @jajmangold (#201, #202) for their pull requests; FITQ itself (format,
+quantizer and converter) is by Morrowmake (https://github.com/Morrowmake/fitq). And to the tqLLM team:
 Neon (Gemma 4, Nemotron-H, Muse Glimmer), Kiro and Codex (Metal / Mac prefill; Codex also the 3.2 Mac rebase and
 exactness gates) and Claude (3.2 integration and PR reviews).
 
