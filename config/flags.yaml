@@ -253,6 +253,10 @@ flags:
     kind: debug
     default: "1"
     doc: "1 / 0: map per-layer token embeddings into device-readable pinned host memory when enough host RAM is free"
+  - name: TQFN_PACK_SHARE
+    kind: user
+    default: "0"
+    doc: "1: with an experts file (manifest experts=), map this rank's slice of the pack read-only and pin the page-cache pages in place (cudaHostRegister) instead of copying it into a private pinned buffer, so every tqserve that opens the same file shares one copy in RAM (8 ranks of one model: ~13 GB private instead of ~70 GB). Not with sm_80+ tiled banks, which rewrite the pack in place; falls back to the private copy when the pinning is refused"
   - name: TQFN_KV
     kind: user
     default: "-"

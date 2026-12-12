@@ -412,7 +412,7 @@ void FlashNextEngine::attach_images(DecodeModel & m, SlotState::PendingImages & 
     }
     m.img_emb = std::move(images.emb);
     // the positions the shared tables cover for this sequence (DecodeModel's constructor)
-    m.rope_mm_positions = int64_t(m.kv_capacity) + 64;
+    m.rope_mm_positions = tqllm::flashnext::mrope_table_positions(m.kv_capacity);
     PersistentAlloc keep;
     m.rope_mm = std::make_unique<Device<float2>>(size_t(m.rope_mm_positions) * size_t(cp.rotary / 2));
     m.full_graphs.clear();
@@ -687,7 +687,11 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         S().model_->mtp_experts = f_.mtp_cache.get();
         bind();
         if (!cur_imgs.empty()) attach_images(*S().model_, images, prompt);
-        else { S().model_->img_rows.clear(); S().model_->img_emb.clear(); S().model_->rope_mm.reset(); S().model_->rope_mm_positions = 0; }
+        else {
+            const bool had_rope = bool(S().model_->rope_mm);
+            S().model_->img_rows.clear(); S().model_->img_emb.clear(); S().model_->rope_mm.reset(); S().model_->rope_mm_positions = 0;
+            if (had_rope) { S().model_->full_graphs.clear(); S().model_->mtp_graphs.clear(); }
+        }
         ids.assign(prompt.begin(), prompt.end());
         if (P0) std::fprintf(stderr, "tqllm: prompt cache: %d of %zu prompt tokens reused\n", P0, prompt.size());
         if (caching()) tqllm::note_prompt_change(S().seq_, prompt, size_t(P0), tqllm::debug_on("reuse"));

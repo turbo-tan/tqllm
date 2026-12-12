@@ -419,7 +419,7 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                     const int phys = self.phys_layer(sl);
                     if (c.compress_ratios[size_t(phys)] && att[size_t(sl)].qsa) {
                         att[size_t(sl)].qsa->reserve_dpos(DecodeModel::FullStepGraphs::kMaxN, cudaStreamPerThread);
-                        att[size_t(sl)].qsa->prepare_rope(std::max(position + n + 64, kv_capacity + 64), cudaStreamPerThread);
+                        att[size_t(sl)].qsa->prepare_rope(tqllm::flashnext::graph_prepare_rope_last(position, n, kv_capacity), cudaStreamPerThread);
                         if (tree_mode && (!att[size_t(sl)].ik_saved || att[size_t(sl)].ik_saved->count < size_t(DecodeModel::FullStepGraphs::kMaxN) * 128))
                             att[size_t(sl)].ik_saved = std::make_unique<Device<float>>(size_t(DecodeModel::FullStepGraphs::kMaxN) * 128);
                     }

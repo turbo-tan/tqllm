@@ -177,7 +177,7 @@ int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * 
         if (!cp.gpu_embd_q5k() && !g.h_de) ck(cudaHostAlloc(&g.h_de, size_t(MN) * size_t(h) * sizeof(float), cudaHostAllocDefault));
         if (mtp_att.qsa) {
             mtp_att.qsa->reserve_dpos(MN, cudaStreamPerThread);
-            mtp_att.qsa->prepare_rope(std::max(mtp_att.len + n + 64, kv_capacity + 64), cudaStreamPerThread);
+            mtp_att.qsa->prepare_rope(tqllm::flashnext::graph_prepare_rope_last(mtp_att.len, n, kv_capacity), cudaStreamPerThread);
         }
         if (sparse && (!g.qsa_batch || g.qsa_batch->max_blocks < (kv_capacity + 3) / 4 || !g.qsa_batch->lean)) {
             g.qsa_batch.reset();
@@ -573,7 +573,7 @@ bool DecodeModel::mtp_draft_chain_graph(int d1, int steps, std::vector<int> & ou
             if (!g.h_chain_packs) ck(cudaHostAlloc(&g.h_chain_packs, 2 * MC * sizeof(uint32_t), cudaHostAllocDefault));
             if (mtp_att.qsa) {
                 mtp_att.qsa->reserve_dpos(MN, cudaStreamPerThread);
-                mtp_att.qsa->prepare_rope(std::max(saved_len + steps + 64, kv_capacity + 64), cudaStreamPerThread);
+                mtp_att.qsa->prepare_rope(tqllm::flashnext::graph_prepare_rope_last(saved_len, steps, kv_capacity), cudaStreamPerThread);
             }
             if (sparse && (!g.qsa_batch || g.qsa_batch->max_blocks < (kv_capacity + 3) / 4 || !g.qsa_batch->lean)) {
                 g.qsa_batch.reset();

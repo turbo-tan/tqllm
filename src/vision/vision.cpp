@@ -3,7 +3,9 @@
 #include "image_format.hpp"
 
 #include "dequant.hpp"
+#include "fitq_file.hpp"
 #include "gguf.hpp"
+#include "hf_folder.hpp"
 #include "vision_plan.hpp"
 #include "vision_kernels.cuh"
 
@@ -466,7 +468,7 @@ private:
 }  // namespace
 
 std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string & mmproj, cudaStream_t stream) {
-    const GgufFile f = gguf_open(mmproj);
+    const GgufFile f = fitq::is_fitq_source(mmproj) ? fitq_open_vision(mmproj) : gguf_open(mmproj);
     return std::make_unique<Qwen3VL>(f, stream);
 }
 
