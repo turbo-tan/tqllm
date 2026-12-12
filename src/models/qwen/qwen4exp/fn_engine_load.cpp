@@ -554,9 +554,30 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     if (run.split) { external.lo = int(run.lr.lo); external.hi = int(run.lr.hi); }
     const auto span = packed_span(external.base, external.block, external.experts, std::max(0, external.lo), std::min(external.layers, external.hi));
     const size_t held = size_t(span.second - span.first);
-    char * host = nullptr; ck(cudaMallocHost(reinterpret_cast<void **>(&host), held));
-    std::unique_ptr<char, decltype(&cudaFreeHost)> pinned(host, cudaFreeHost);
-    {
+    // TQFN_PACK_SHARE=1: instead of one pinned copy per process, map this rank's slice of the pack file read-only and pin the
+    // page-cache pages in place (cudaHostRegister), so every tqserve on the box that opens the same file shares one copy in RAM.
+    // Not with tiled banks (they rewrite the pack in place); falls back to the pinned copy when the registration is refused.
+    char * host = nullptr; bool shared_map = false; char * shared_base = nullptr; size_t shared_len = 0;
+    if (!tile_banks && held && [] { const char * e = std::getenv("TQFN_PACK_SHARE"); return e && *e == '1'; }()) {
+#ifndef _WIN32
+        const uint64_t pg = uint64_t(::sysconf(_SC_PAGESIZE));
+        const uint64_t a0 = span.first / pg * pg;
+        shared_len = size_t((span.first - a0 + held + pg - 1) / pg * pg);
+        const int sfd = ::open(f.experts.c_str(), O_RDONLY);
+        void * m = sfd >= 0 ? ::mmap(nullptr, shared_len, PROT_READ, MAP_SHARED | MAP_POPULATE, sfd, off_t(a0)) : MAP_FAILED;
+        if (sfd >= 0) ::close(sfd);
+        if (m != MAP_FAILED) {
+            if (cudaHostRegister(m, shared_len, cudaHostRegisterReadOnly | cudaHostRegisterPortable) == cudaSuccess) {
+                shared_map = true; shared_base = static_cast<char *>(m); host = shared_base + (span.first - a0);
+            } else { (void) cudaGetLastError(); ::munmap(m, shared_len); }
+        }
+        if (!shared_map) std::fprintf(stderr, "tqllm: TQFN_PACK_SHARE: could not map and pin %s; using a private pinned copy\n", f.experts.c_str());
+#endif
+    }
+    if (!shared_map) ck(cudaMallocHost(reinterpret_cast<void **>(&host), held));
+    std::unique_ptr<char, decltype(&cudaFreeHost)> pinned(shared_map ? nullptr : host, cudaFreeHost);
+    if (shared_map) std::fprintf(stderr, "tqllm: packed experts mapped from %s and pinned in place (shared page cache): %.1f GB\n", f.experts.c_str(), double(held) / 1e9);
+    else {
         const auto t_load0 = std::chrono::steady_clock::now();
         constexpr size_t kChunk = size_t(32) << 20;
         const size_t n_chunks = held ? (held + kChunk - 1) / kChunk : 0;
@@ -625,7 +646,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     validate_slot_pack(external, {host, held}, span.first, c.hidden, c.expert_ff, [&](int l, int e) {
         return checkpoint.expert_payload(l, e);
     });
-    external.map = pinned.release() - span.first; external.bytes = held;
+    external.map = (shared_map ? host : pinned.release()) - span.first; external.bytes = held;
     f.packed = std::move(external);
     }
     require(!f.packed.tiled || tile_banks, "this expert pack is stored tiled (sm_80+ layout); below sm_80 use the GGUF, not the pack");

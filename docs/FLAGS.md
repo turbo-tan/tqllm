@@ -20,6 +20,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQFN_DENSE_INT8` | 0 | 1 / 2: int8 activations for the dense prefill projections (per-32 / per-token scales); 0 = fp16 (exact path) |  |
 | `TQFN_DFL_TREE` | 1 | 0 / 1: 1 (default) = DFlash2 multi-branch tree verification; 0 = linear chain verification |  |
 | `TQFN_DRAFT_VOCAB` | - | FILE: the MTP draft vocabulary (overrides the manifest's draft_vocab) |  |
+| `TQFN_PACK_SHARE` | 0 | 1: with an experts file (manifest experts=), map this rank's slice of the pack read-only and pin the page-cache pages in place (cudaHostRegister) instead of copying it into a private pinned buffer, so every tqserve that opens the same file shares one copy in RAM (8 ranks of one model: ~13 GB private instead of ~70 GB). Not with sm_80+ tiled banks, which rewrite the pack in place; falls back to the private copy when the pinning is refused |  |
 | `TQFN_KV` | - | KV format for Flash-Next attention (name from the KV format registry; default bf16) |  |
 | `TQFN_KV_HOST` | auto | auto (default): on for discrete GPUs, off on unified memory; 1 / 0 force it. On: K/V older than TQFN_KV_HOST_KEEP positions lives in host memory after a long prompt (frees VRAM for expert banks; decode copies only the selected rows) |  |
 | `TQFN_KV_HOST_KEEP` | 32768 (16384 on small cards) | positions of K/V kept on the device with TQFN_KV_HOST=1 (16384 on <=16 GB cards so 32K-64K contexts offload old K/V; 32768 otherwise) |  |
