@@ -1,17 +1,21 @@
 """Opt-in end-to-end FITQ regression using the released checkpoint."""
 
+import base64
+import contextlib
 import json
 import os
 from pathlib import Path
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 
 def request(port, path, body=None, timeout=300):
@@ -67,7 +71,6 @@ def reject_unsupported(server, model):
             ({"extra": ("--split", "experts", "--tp-rank", "0", "--tp-world", "2", "--exact", "off")}, "FITQ does not support --split experts yet"),
             ({"extra": ("--split", "layer", "--tp-rank", "0", "--tp-world", "3", "--exact", "off")}, "FITQ --split layer requires two GPUs (--tp-world 2)"),
             ({"np": 2, "extra": ("--split", "layer", "--tp-rank", "0", "--tp-world", "2", "--exact", "off")}, "FITQ requires one slot (--np 1)"),
-            ({"extra": ("--mmproj", str(tmp / "mmproj.gguf"))}, "FITQ serves text only; --mmproj is not supported"),
         )
         cases = [
             (server_args(server, src, **kw)[0], msg)
@@ -121,17 +124,32 @@ def visible_gpus():
     return [str(i) for i, line in enumerate(res.stdout.splitlines()) if line.startswith("GPU ")]
 
 
+def stop_procs(procs):
+    for proc in procs:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+    for proc in procs:
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def wait_health(port, procs, label="FITQ"):
+    deadline = time.monotonic() + 300
+    while True:
+        try:
+            return request(port, "/health", timeout=2)
+        except (OSError, urllib.error.URLError):
+            if any(p.poll() is not None for p in procs) or time.monotonic() >= deadline:
+                raise RuntimeError(f"{label} server did not reach /health")
+            time.sleep(0.25)
+
+
 def probe_server(port, procs, *, label, mtp=False, long_prompt=False, repeat_hello=False, distinct_second=False, prompt_cache=False):
     try:
-        deadline = time.monotonic() + 300
-        while True:
-            try:
-                health = request(port, "/health", timeout=2)
-                break
-            except (OSError, urllib.error.URLError):
-                if any(p.poll() is not None for p in procs) or time.monotonic() >= deadline:
-                    raise RuntimeError(f"{label} server did not reach /health")
-                time.sleep(0.25)
+        health = wait_health(port, procs, label)
         assert health["status"] == "ok" and health["context"] == 4096 and "FITQ" in health["fit"], health
         if mtp:
             assert "MTP" in health["fit"], health
@@ -174,15 +192,7 @@ def probe_server(port, procs, *, label, mtp=False, long_prompt=False, repeat_hel
             print(f"{label} {tokens}-token prompt: {answer!r} (drafts {long_timings.get('draft_n_accepted', 0)}/{long_timings.get('draft_n', 0)})")
         return health, text, long_answer, turn2
     finally:
-        for proc in procs:
-            if proc.poll() is None:
-                proc.send_signal(signal.SIGINT)
-        for proc in procs:
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        stop_procs(procs)
 
 
 def run(server, model, log, *, graphs, long_prompt=False, arena_mb=None, mtp=False, draft_vocab=None, repeat_hello=False, prompt_cache=False):
@@ -252,6 +262,76 @@ def run_split(server, model, log0, log1, gpus, *, mtp=False, draft_vocab=None, l
     return text, long_answer, turn2
 
 
+def make_test_png(top=(220, 30, 30), bottom=(30, 60, 220)):
+    w, h = 128, 128
+    raw = (b"\x00" + bytes(top) * w) * (h // 2) + (b"\x00" + bytes(bottom) * w) * (h // 2)
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw))
+            + chunk(b"IEND", b""))
+
+
+def chat_vision(port, png_bytes, prompt, max_tokens=24):
+    url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+    messages = [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": url}},
+        {"type": "text", "text": prompt},
+    ]}]
+    return chat_messages(port, messages, max_tokens)
+
+
+def run_vision(server, model, log0, log1=None, gpus=None, *, prompt_cache=False):
+    png1 = make_test_png((220, 30, 30), (30, 60, 220))
+    png2 = make_test_png((30, 200, 50), (240, 210, 30))
+    vis_prompt = "Name the two main colors in this image in one short sentence."
+    if log1 is not None:
+        tp_port = free_port()
+        common = ("--split", "layer", "--tp-world", "2", "--tp-port", str(tp_port))
+        args0, port = server_args(server, model, mtp=True, prompt_cache=prompt_cache,
+                                  extra=common + ("--tp-rank", "0", "--mmproj", str(model)))
+        args1, _ = server_args(server, model, mtp=True, prompt_cache=prompt_cache,
+                               extra=common + ("--tp-rank", "1", "--tp-peer", "127.0.0.1"))
+        specs = [(args1, log1, gpus[1]), (args0, log0, gpus[0])]
+    else:
+        args, port = server_args(server, model, mtp=True, prompt_cache=prompt_cache, extra=("--mmproj", str(model)))
+        specs = [(args, log0, None)]
+    with contextlib.ExitStack() as stack:
+        procs = []
+        for args, log, gpu in specs:
+            env = dict(os.environ, TQLLM_DEBUG="graphs")
+            env.pop("TQFN_ARENA_MB", None)
+            if gpu is not None:
+                env["CUDA_VISIBLE_DEVICES"] = gpu
+            out = stack.enter_context(log.open("w"))
+            procs.append(stack.enter_context(subprocess.Popen(args, env=env, stdout=out, stderr=out)))
+        try:
+            health = wait_health(port, procs)
+            vis_text, vis_toks, vis_timings = chat_vision(port, png1, vis_prompt)
+            vis_text2 = None
+            if prompt_cache:
+                # Second distinct image of the same grid verifies prompt-cache key separation and M-RoPE re-attach.
+                vis_text2, _, _ = chat_vision(port, png2, vis_prompt)
+            txt_text, _, _ = chat(port, "Say hello.", 16)
+        finally:
+            stop_procs(procs)
+    trace0 = log0.read_text()
+    trace1 = log1.read_text() if log1 is not None else trace0
+    assert "vision encoder" in trace0 and "image prompt:" in trace0, trace0
+    for tr in (trace0, trace1):
+        assert "position past its M-RoPE table" not in tr, tr
+        assert "graph capture failed" not in tr, tr
+    if full_banks_from_trace(trace0, health["fit"]):
+        assert re.search(r"captured static full-step graph [^\n]*\(kept,", trace0), trace0
+        assert re.search(r"captured static full-step graph [^\n]*\(kept,", trace1), trace1
+        assert re.search(r"captured MTP step graph [^\n]*\(kept,", trace1), trace1
+    assert vis_timings.get("draft_n", 0) > 0, vis_timings
+    return vis_text, txt_text, vis_toks, vis_text2
+
+
 def main():
     model = os.environ.get("FITQ_MODEL_DIR")
     if not model:
@@ -263,7 +343,22 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         try:
-            if sys.argv[2:] == ["--split-layer"]:
+            if sys.argv[2:] == ["--vision"]:
+                vis1, txt1, toks1, vis1_b = run_vision(sys.argv[1], model, tmp / "server-vis-1gpu.log", prompt_cache=True)
+                assert vis1 and "red" in vis1.lower() and "blue" in vis1.lower(), f"unexpected 1-GPU FITQ vision answer: {vis1!r}"
+                assert vis1_b and "green" in vis1_b.lower() and "yellow" in vis1_b.lower(), f"unexpected 1-GPU 2nd image answer: {vis1_b!r}"
+                assert txt1, "empty text follow-up after 1-GPU vision request"
+                print(f"FITQ 1-GPU native vision ({toks1} prompt tok): {vis1!r} | img2: {vis1_b!r} | follow-up: {txt1!r}")
+                gpus = visible_gpus()
+                if len(gpus) >= 2:
+                    vis2, txt2, toks2, vis2_b = run_vision(sys.argv[1], model, tmp / "server-vis-split-r0.log",
+                                                           tmp / "server-vis-split-r1.log", gpus, prompt_cache=True)
+                    assert toks2 == toks1 and vis2 == vis1 and vis2_b == vis1_b, (
+                        f"FITQ 2-GPU vision differs from 1-GPU: {(vis2, vis2_b)!r} vs {(vis1, vis1_b)!r}"
+                    )
+                    assert txt2 == txt1, f"FITQ 2-GPU post-vision text differs from 1-GPU: {txt2!r} vs {txt1!r}"
+                    print(f"FITQ 2-GPU --split layer native vision (2 images + prompt-cache + kept graphs) matches 1-GPU byte-for-byte: {vis2!r}")
+            elif sys.argv[2:] == ["--split-layer"]:
                 gpus = visible_gpus()
                 if len(gpus) < 2:
                     print("Fewer than 2 visible GPUs; skipping 2-GPU FITQ --split layer test")

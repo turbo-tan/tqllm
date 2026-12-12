@@ -1400,6 +1400,14 @@ int main() {
               keep_request_graphs(42, 42, 3, 3, &dummy_arena, &dummy_arena, false) &&
               keep_mtp_graphs(true, 3, 3, &dummy_arena, &dummy_arena),
               "decoupled mtp_graphs stays valid when full_graphs was never captured under --split layer");
+        for (const int cap : {1024, 4096, 16384, 262144}) {
+            const int64_t positions = mrope_table_positions(cap);
+            check(graph_prepare_rope_last(0, 1, cap) < positions &&
+                  graph_prepare_rope_last(cap - 1, 1, cap) < positions &&
+                  graph_prepare_rope_last(cap - 8, 8, cap) < positions &&
+                  graph_prepare_rope_last(cap, 0, cap) == positions - 1,
+                  "graph_prepare_rope_last stays strictly inside mrope_table_positions for all valid decode/verify steps");
+        }
     }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
