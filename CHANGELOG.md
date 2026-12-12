@@ -3,6 +3,14 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### New
+- `TQFN_PACK_SHARE=1` (Flash-Next, with a manifest `experts=` pack file): the pack is mapped read-only and pinned in
+  place instead of copied into a private pinned buffer per process, so several `tqserve` processes on one box share one
+  copy of the experts in RAM. Two V100 pairs of one model: private RAM per rank 8.7 / 7.6 GB -> 1.5 / 1.7 GB, same
+  tokens per second.
+
 ## 3.1.0 (2026-12-11)
 
 ### New
