@@ -200,6 +200,7 @@ struct DecodeModel {
         uint64_t kv_epoch = 0;
         uint64_t state_sig = 0;
         const void * arena_base = nullptr;
+        const void * res_keep_ptr = nullptr;
         const __nv_bfloat16 * cap_ptr = nullptr;
         bool cap_next_attn = false;
         bool fail = false;
@@ -258,6 +259,7 @@ struct DecodeModel {
         static constexpr int kMaxN = 8;
         static constexpr int kMaxChain = 4;
         int epoch = -1, cap = 0;
+        uint64_t state_sig = 0;
         uint64_t kv_epoch = 0;
         const void * arena_base = nullptr, * att_k = nullptr, * att_v = nullptr, * dense_k = nullptr, * dense_v = nullptr, * qsa_raw = nullptr;
         bool fail = false;
@@ -356,15 +358,23 @@ struct DecodeModel {
                 if (now[i].second != last[i].second) { std::fprintf(stderr, "tqllm: graph buffer moved: %s #%zu\n", now[i].first, i); break; }
             last = now;
         }
-        if (!tqllm::flashnext::keep_request_graphs(full_graphs.state_sig, sig, full_graphs.epoch, cp.rt.bank_epoch,
-                                                   full_graphs.arena_base, arena, had_rope)) {
+        const bool keep_full = tqllm::flashnext::keep_request_graphs(full_graphs.state_sig, sig, full_graphs.epoch, cp.rt.bank_epoch,
+                                                                     full_graphs.arena_base, arena, had_rope);
+        const bool has_mtp_graphs = !mtp_graphs.execs.empty() || !mtp_graphs.chain_execs.empty();
+        const uint64_t mtp_sig = mtp_graph_state_sig();
+        const bool keep_mtp = has_mtp_graphs &&
+                              tqllm::flashnext::keep_request_graphs(mtp_graphs.state_sig, mtp_sig, mtp_graphs.epoch, cp.rt.bank_epoch,
+                                                                    mtp_graphs.arena_base, arena, had_rope);
+        if (!keep_full) {
             if (tqllm::debug_on("graphs") && !full_graphs.execs.empty())
                 std::fprintf(stderr, "tqllm: request graphs re-captured (signature %s, banks %s, arena %s, M-RoPE %s)\n",
                              full_graphs.state_sig != sig ? "moved" : "same", full_graphs.epoch != cp.rt.bank_epoch ? "new" : "same",
                              full_graphs.arena_base != arena ? "new" : "same", had_rope ? "set" : "none");
             full_graphs.clear();
-            mtp_graphs.clear();
             full_graphs.fail = false;
+        }
+        if (!keep_mtp) {
+            mtp_graphs.clear();
             mtp_graphs.fail = false;
         }
         for (size_t l = 0; l <= att.size(); ++l) {
@@ -377,8 +387,7 @@ struct DecodeModel {
         full_graphs.epoch = cp.rt.bank_epoch;
         full_graphs.kv_epoch = cp.rt.kv_epoch;
         full_graphs.arena_base = arena;
-        if (tqllm::flashnext::keep_mtp_graphs(!mtp_graphs.execs.empty() || !mtp_graphs.chain_execs.empty(),
-                                              mtp_graphs.epoch, cp.rt.bank_epoch, mtp_graphs.arena_base, arena))
+        if (keep_mtp)
             mtp_graphs.kv_epoch = cp.rt.kv_epoch;
     }
     // every buffer address a captured full-step or MTP graph may hold (the graphs are keyed by row count and position
@@ -423,10 +432,25 @@ struct DecodeModel {
         }
         return v;
     }
-    uint64_t graph_state_sig() const {
+    static uint64_t hash_state_ptrs(const std::vector<std::pair<const char *, const void *>> & ptrs) {
         uint64_t hs = 0x9e3779b97f4a7c15ULL;
-        for (const auto & [what, p] : graph_state_ptrs()) hs ^= uint64_t(reinterpret_cast<uintptr_t>(p)) + 0x9e3779b97f4a7c15ULL + (hs << 6) + (hs >> 2);
+        for (const auto & [what, p] : ptrs) hs ^= uint64_t(reinterpret_cast<uintptr_t>(p)) + 0x9e3779b97f4a7c15ULL + (hs << 6) + (hs >> 2);
         return hs;
+    }
+    uint64_t graph_state_sig() const { return hash_state_ptrs(graph_state_ptrs()); }
+    uint64_t mtp_graph_state_sig() const {
+        auto dp = [](const auto & u) -> const void * { return u ? static_cast<const void *>(u->p) : nullptr; };
+        return hash_state_ptrs({
+            {"capacity", reinterpret_cast<const void *>(uintptr_t(kv_capacity))},
+            {"mtp_h", dp(mtp_h)},
+            {"mtp.k", dp(mtp_att.k)}, {"mtp.v", dp(mtp_att.v)},
+            {"mtp.dense_k", dp(mtp_att.dense_k)}, {"mtp.dense_v", dp(mtp_att.dense_v)},
+            {"mtp.ik_saved", dp(mtp_att.ik_saved)},
+            {"mtp.qsa.raw", mtp_att.qsa ? mtp_att.qsa->keys().raw() : nullptr},
+            {"mtp.qsa.pooled", mtp_att.qsa ? mtp_att.qsa->keys().pooled() : nullptr},
+            {"mtp.qsa.normalized", mtp_att.qsa ? mtp_att.qsa->keys().normalized() : nullptr},
+            {"mtp.qsa_batch", mtp_graphs.qsa_batch.get()},
+        });
     }
 
     // One block (trunk layer 0..L-1, or the MTP block L) on n tokens; residual [n][width] is replaced.
@@ -506,6 +530,12 @@ static void check_split_readback(tqllm::TpComm & tp) {
 static void split_from_last(tqllm::TpComm & tp, int * v, int n) {
     split_join();
     split_trace("from_last", uint64_t(v[0]));
+    if (tp.world() == 2) {
+        if (tp.rank() == 1) tp.ctl_send(v, sizeof(int) * size_t(n));
+        else tp.ctl_recv(v, sizeof(int) * size_t(n));
+        check_split_readback(tp);
+        return;
+    }
     static int * d = nullptr; if (!d) ck(cudaMalloc(&d, sizeof(int) * 64));
     ck(cudaMemcpy(d, v, sizeof(int) * size_t(n), cudaMemcpyHostToDevice));
     tp.broadcast(d, sizeof(int) * size_t(n), tp.world() - 1, nullptr);
@@ -532,7 +562,9 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
         const bool to_all = !r.head_only || cp.rt.rows_to_all;
         // every rank takes the same branch: the same rows, flags and capture on all of them
         const bool pipelined = tqllm::pipelined_forward(to_all, nrows, kPipeRows, prompt_chunks, cap_layers && cap_out);
-        if (!pipelined) split_check(tp, uint64_t(bytes));
+        const bool skip_check = tqllm::flashnext::split_full_step_graph_ok(
+            spec, true, r.head_only, tp.world(), cp.rt.rows_to_all, loop_on(), cap_layers && cap_out);
+        if (!pipelined && !skip_check) split_check(tp, uint64_t(bytes));
         auto & sc = split_comm();
         if (pipelined) {  // the split stream's ops follow what the compute stream did so far (the rows buffer's last writes)
             ck(cudaEventRecord(sc.ready, nullptr)); ck(cudaStreamWaitEvent(sc.stream, sc.ready, 0));

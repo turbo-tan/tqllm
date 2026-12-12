@@ -1855,6 +1855,32 @@ inline bool should_load_dflash(int nslots, bool dflash_available, bool mtp_avail
     return (every_expert_resident || unified_memory) &&
            select_drafter_by_residency(true, mtp_available, every_expert_resident) == DrafterChoice::Dflash2;
 }
+// MTP step graphs are local to the last rank under --split layer --np 1 (head_only), so only other split modes block them.
+inline bool split_blocks_mtp_graph(bool split, bool head_only, bool last_rank) {
+    return split && !(head_only && last_rank);
+}
+// Shared eligibility for 2-GPU --split layer --np 1 static per-rank full-step CUDA graphs and the matching eager
+// trunk_layers() fast path (which skips split_check so graph-hit and eager-fallback ranks stay in exact NCCL lockstep).
+inline bool split_full_step_graph_ok(bool spec, bool split, bool head_only, int world,
+                                     bool rows_to_all, bool looped, bool has_cap) {
+    return spec && split && head_only && world == 2 && !rows_to_all && !looped && !has_cap;
+}
+inline bool split_greedy_head_ok(bool split, bool head_only, int world) {
+    return !split || (head_only && world == 2);
+}
+// Parse trunk layer index L from "blk.<L>..." for 0 <= L < layers, or -1 for non-trunk tensors (MTP, output.weight, etc.).
+inline int trunk_layer_of(const std::string & name, int layers) {
+    if (name.rfind("blk.", 0) != 0) return -1;
+    const size_t dot = name.find('.', 4);
+    if (dot == std::string::npos || dot == 4) return -1;
+    int l = 0;
+    for (size_t k = 4; k < dot; ++k) {
+        if (name[k] < '0' || name[k] > '9') return -1;
+        l = l * 10 + (name[k] - '0');
+        if (l >= layers) return -1;
+    }
+    return l;
+}
 // MTP draft / catch-up step as one static graph (fn_mtp.cpp mtp_batch): rows after the prompt (catch-up rows and chained
 // drafts), at most max_n rows, decode arena on, K/V on the device and room for the rows; a failed capture stays eager.
 inline bool mtp_graph_ok(int n, int max_n, bool prompt_rows, bool arena, bool hot_map, bool split, bool device_embd,
@@ -1903,7 +1929,8 @@ inline bool rebuild_mtp_bank(bool bank_ready, bool full_bank, int cache_slots, i
 struct FitqAdmission {
     bool has_mma = true;
     bool mixed_shards = false;
-    bool multi_gpu = false;
+    bool split_experts = false;
+    bool unsupported_split_world = false;
     bool multi_slot = false;
     bool external_draft = false;
     bool unsupported_manifest = false;
@@ -1911,8 +1938,9 @@ struct FitqAdmission {
 inline const char * fitq_admission_error(const FitqAdmission & a) {
     if (!a.has_mma) return "FITQ inference requires sm_80 or newer; use the TQ_XS GGUF";
     if (a.mixed_shards) return "FITQ cannot be mixed with GGUF shards";
-    if (a.multi_gpu) return "FITQ requires one GPU";
-    if (a.multi_slot) return "FITQ requires one slot on one GPU";
+    if (a.split_experts) return "FITQ does not support --split experts yet";
+    if (a.unsupported_split_world) return "FITQ --split layer requires two GPUs (--tp-world 2)";
+    if (a.multi_slot) return "FITQ requires one slot (--np 1)";
     if (a.external_draft) return "FITQ does not support external drafters or --self-spec yet";
     if (a.unsupported_manifest) return "FITQ does not support hot/cold expert manifests or loop adapters; serve the FITQ folder directly";
     return nullptr;

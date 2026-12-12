@@ -48,6 +48,10 @@ inline void Checkpoint::project_a8_dense(const std::string & name, const float *
 // not need. Upload its Mat and signs before any capture.
 inline void Checkpoint::preload_a8_mats() const {
     for (const auto & [name, i] : owners_) {
+        if (run.split) {
+            const int l = tqllm::flashnext::trunk_layer_of(name, config.layers);
+            if (l >= 0 && !run.lr.owns(uint32_t(l))) continue;
+        }
         const auto & t = files_[i]->file().tensors.at(name);
         const auto * format = weight_format(t.type);
         if (!format || !format->has_a8()) continue;
@@ -68,6 +72,7 @@ inline void Checkpoint::preload_a8_gate_inputs() const {
     std::vector<A8GateInput> inputs(nlayers);
     bool any = false;
     for (size_t l = 0; l < nlayers; ++l) {
+        if (run.split && int(l) < config.layers && !run.lr.owns(uint32_t(l))) continue;
         const uint32_t etype = expert_type(int(l), 0);
         const auto * ef = expert_weight_format(etype);
         if (!ef || !ef->has_expert_a8()) continue;

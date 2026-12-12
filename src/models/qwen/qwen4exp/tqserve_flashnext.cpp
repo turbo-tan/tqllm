@@ -22,7 +22,8 @@ std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, cons
                                               const tqllm::EngineOptions & o) {
     if (tqllm::model_uses_fitq(manifest) || (!o.draft_model.empty() && tqllm::model_uses_fitq(o.draft_model))) {
         tqllm::flashnext::FitqAdmission a;
-        a.multi_gpu = o.split_layers || o.split_experts;
+        a.split_experts = o.split_experts;
+        a.unsupported_split_world = o.split_layers && o.tp_world != 2;
         a.multi_slot = slots != 1;
         a.external_draft = !o.draft_model.empty() || o.self_spec;
         a.unsupported_manifest = !o.loop_adapter.empty();

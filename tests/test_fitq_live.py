@@ -34,10 +34,14 @@ def chat(port, prompt, max_tokens):
     return chat_messages(port, [{"role": "user", "content": prompt}], max_tokens)
 
 
-def server_args(server, model, *, np=1, mtp=False, prompt_cache=False, extra=()):
+def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+        return sock.getsockname()[1]
+
+
+def server_args(server, model, *, np=1, mtp=False, prompt_cache=False, extra=()):
+    port = free_port()
     args = [server, "--model", str(model), "--host", "127.0.0.1", "--port", str(port),
             "--context", "4096", "--np", str(np)]
     if not prompt_cache:
@@ -59,8 +63,10 @@ def reject_unsupported(server, model):
         wrapped_hot.write_text(f"gguf={model}\ndrafts=0\nhot_map={tmp / 'missing-hot.bin'}\n")
         common_cli = (
             ({"extra": ("--self-spec", "--exact", "off")}, "FITQ does not support external drafters or --self-spec yet"),
-            ({"np": 2, "mtp": True, "extra": ("--exact", "off")}, "FITQ requires one slot on one GPU"),
-            ({"extra": ("--split", "layer", "--tp-rank", "0", "--tp-world", "2", "--exact", "off")}, "FITQ requires one GPU"),
+            ({"np": 2, "mtp": True, "extra": ("--exact", "off")}, "FITQ requires one slot (--np 1)"),
+            ({"extra": ("--split", "experts", "--tp-rank", "0", "--tp-world", "2", "--exact", "off")}, "FITQ does not support --split experts yet"),
+            ({"extra": ("--split", "layer", "--tp-rank", "0", "--tp-world", "3", "--exact", "off")}, "FITQ --split layer requires two GPUs (--tp-world 2)"),
+            ({"np": 2, "extra": ("--split", "layer", "--tp-rank", "0", "--tp-world", "2", "--exact", "off")}, "FITQ requires one slot (--np 1)"),
             ({"extra": ("--mmproj", str(tmp / "mmproj.gguf"))}, "FITQ serves text only; --mmproj is not supported"),
         )
         cases = [
@@ -70,7 +76,7 @@ def reject_unsupported(server, model):
             (server_args(server, model, extra=("--model-draft", str(tmp / "missing-draft.gguf"), "--exact", "off"))[0],
              "FITQ does not support external drafters or --self-spec yet"),
             (server_args(server, model, np=2, extra=("--exact", "off"))[0],
-             "FITQ requires one slot on one GPU"),
+             "FITQ requires one slot (--np 1)"),
             (server_args(server, wrapped_mtp)[0],
              "FITQ does not support external drafters or --self-spec yet"),
             (server_args(server, wrapped_hot)[0],
@@ -96,6 +102,89 @@ def full_banks_from_trace(trace, fit):
     return int(slots.group(1)) >= int(ready.group(1))
 
 
+def resolve_draft_vocab(tmp):
+    vocab = os.environ.get("FITQ_DRAFT_VOCAB")
+    if vocab:
+        return vocab
+    vocab_file = tmp / "draft_vocab_16k.txt"
+    vocab_file.write_text("llama-mtp-vocab-v1 248320 16384\n" + "\n".join(str(i) for i in range(16384)) + "\n")
+    return str(vocab_file)
+
+
+def visible_gpus():
+    vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if vis is not None:
+        return [g.strip() for g in vis.split(",") if g.strip() and g.strip() != "-1"]
+    res = subprocess.run(["nvidia-smi", "-L"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if res.returncode != 0:
+        return []
+    return [str(i) for i, line in enumerate(res.stdout.splitlines()) if line.startswith("GPU ")]
+
+
+def probe_server(port, procs, *, label, mtp=False, long_prompt=False, repeat_hello=False, distinct_second=False, prompt_cache=False):
+    try:
+        deadline = time.monotonic() + 300
+        while True:
+            try:
+                health = request(port, "/health", timeout=2)
+                break
+            except (OSError, urllib.error.URLError):
+                if any(p.poll() is not None for p in procs) or time.monotonic() >= deadline:
+                    raise RuntimeError(f"{label} server did not reach /health")
+                time.sleep(0.25)
+        assert health["status"] == "ok" and health["context"] == 4096 and "FITQ" in health["fit"], health
+        if mtp:
+            assert "MTP" in health["fit"], health
+        text, _, timings = chat(port, "Say hello.", 64)
+        assert text and "hello" in text.lower(), f"{label} hello was incoherent: {text!r}"
+        if mtp:
+            draft_n = timings.get("draft_n", 0)
+            draft_acc = timings.get("draft_n_accepted", 0)
+            assert draft_n > 0 and draft_acc > 0, f"{label} MTP did not accept drafts: {timings!r}"
+            print(f"{label} MTP hello drafts: {draft_acc}/{draft_n} accepted")
+        turn2 = None
+        if prompt_cache:
+            text_repeat, _, _ = chat(port, "Say hello.", 64)
+            assert text_repeat == text, f"{label} prompt-cache repeat hello differs: {text_repeat!r} vs {text!r}"
+            turn2, _, _ = chat_messages(port, [
+                {"role": "user", "content": "Say hello."},
+                {"role": "assistant", "content": text},
+                {"role": "user", "content": "What is 6 * 7? Answer with the number only."},
+            ], 16)
+            assert turn2 and "42" in turn2, f"{label} prompt-cache turn 2 wrong: {turn2!r}"
+        if repeat_hello:
+            text2, _, timings2 = chat(port, "Say hello.", 64)
+            assert text2 == text, f"{label} repeat hello differs: {text2!r} vs {text!r}"
+            if mtp:
+                assert timings2.get("draft_n", 0) > 0 and timings2.get("draft_n_accepted", 0) > 0, timings2
+        if distinct_second:
+            # Distinct short prompt cannot hit copy_history_, proving kept MTP graphs are reused across requests.
+            seq_text, _, seq_timings = chat(port, "Count from 1 to 5 separated by spaces.", 32)
+            assert seq_text and "1" in seq_text and "5" in seq_text, f"{label} distinct second prompt wrong: {seq_text!r}"
+            if mtp:
+                assert seq_timings.get("draft_n", 0) > 0 and seq_timings.get("draft_n_accepted", 0) > 0, seq_timings
+        long_answer = None
+        if long_prompt:
+            prompt = " Paris is the capital of France." * 565
+            prompt += "\nWhat is the capital of France? Answer with the city name only."
+            answer, tokens, long_timings = chat(port, prompt, 16)
+            assert 3900 <= tokens < 4096, f"expected a near-4K prompt, got {tokens} tokens"
+            assert answer and "paris" in answer.lower(), (tokens, answer)
+            long_answer = answer
+            print(f"{label} {tokens}-token prompt: {answer!r} (drafts {long_timings.get('draft_n_accepted', 0)}/{long_timings.get('draft_n', 0)})")
+        return health, text, long_answer, turn2
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+        for proc in procs:
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
 def run(server, model, log, *, graphs, long_prompt=False, arena_mb=None, mtp=False, draft_vocab=None, repeat_hello=False, prompt_cache=False):
     extra = ("--draft-vocab", str(draft_vocab)) if draft_vocab else ()
     args, port = server_args(server, model, mtp=mtp, prompt_cache=prompt_cache, extra=extra)
@@ -105,58 +194,10 @@ def run(server, model, log, *, graphs, long_prompt=False, arena_mb=None, mtp=Fal
     else:
         env.pop("TQFN_ARENA_MB", None)
     with log.open("w") as out, subprocess.Popen(args, env=env, stdout=out, stderr=out) as proc:
-        try:
-            deadline = time.monotonic() + 300
-            while True:
-                try:
-                    health = request(port, "/health", timeout=2)
-                    break
-                except (OSError, urllib.error.URLError):
-                    if proc.poll() is not None or time.monotonic() >= deadline:
-                        raise RuntimeError("FITQ server did not reach /health")
-                    time.sleep(0.25)
-            assert health["status"] == "ok" and health["context"] == 4096 and "FITQ" in health["fit"], health
-            if mtp:
-                assert "MTP" in health["fit"], health
-            text, _, timings = chat(port, "Say hello.", 64)
-            assert text and "hello" in text.lower(), f"FITQ hello was incoherent: {text!r}"
-            if mtp:
-                draft_n = timings.get("draft_n", 0)
-                draft_acc = timings.get("draft_n_accepted", 0)
-                assert draft_n > 0 and draft_acc > 0, f"FITQ MTP did not accept drafts: {timings!r}"
-                print(f"FITQ MTP hello drafts: {draft_acc}/{draft_n} accepted")
-            turn2 = None
-            if prompt_cache:
-                text_repeat, _, _ = chat(port, "Say hello.", 64)
-                assert text_repeat == text, f"FITQ prompt-cache repeat hello differs: {text_repeat!r} vs {text!r}"
-                turn2, _, _ = chat_messages(port, [
-                    {"role": "user", "content": "Say hello."},
-                    {"role": "assistant", "content": text},
-                    {"role": "user", "content": "What is 6 * 7? Answer with the number only."},
-                ], 16)
-                assert turn2 and "42" in turn2, f"FITQ prompt-cache turn 2 wrong: {turn2!r}"
-            if repeat_hello:
-                text2, _, timings2 = chat(port, "Say hello.", 64)
-                assert text2 == text, f"FITQ repeat hello differs: {text2!r} vs {text!r}"
-                if mtp:
-                    assert timings2.get("draft_n", 0) > 0 and timings2.get("draft_n_accepted", 0) > 0, timings2
-            long_answer = None
-            if long_prompt:
-                prompt = " Paris is the capital of France." * 565
-                prompt += "\nWhat is the capital of France? Answer with the city name only."
-                answer, tokens, long_timings = chat(port, prompt, 16)
-                assert 3900 <= tokens < 4096, f"expected a near-4K prompt, got {tokens} tokens"
-                assert answer and "paris" in answer.lower(), (tokens, answer)
-                long_answer = answer
-                print(f"FITQ {tokens}-token prompt: {answer!r} (drafts {long_timings.get('draft_n_accepted', 0)}/{long_timings.get('draft_n', 0)})")
-        finally:
-            if proc.poll() is None:
-                proc.send_signal(signal.SIGINT)
-                try:
-                    proc.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+        health, text, long_answer, turn2 = probe_server(
+            port, [proc], label="FITQ", mtp=mtp, long_prompt=long_prompt,
+            repeat_hello=repeat_hello, prompt_cache=prompt_cache,
+        )
     trace = log.read_text()
     full_banks = full_banks_from_trace(trace, health["fit"])
     if not graphs:
@@ -178,6 +219,39 @@ def run(server, model, log, *, graphs, long_prompt=False, arena_mb=None, mtp=Fal
     return text, long_answer, full_banks, turn2
 
 
+def run_split(server, model, log0, log1, gpus, *, mtp=False, draft_vocab=None, long_prompt=False,
+              distinct_second=False, prompt_cache=False, prefill_chunk=None):
+    tp_port = free_port()
+    common_extra = ("--split", "layer", "--tp-world", "2", "--tp-port", str(tp_port))
+    if draft_vocab:
+        common_extra += ("--draft-vocab", str(draft_vocab))
+    if prefill_chunk is not None:
+        common_extra += ("--prefill-chunk", str(prefill_chunk))
+    args0, port = server_args(server, model, mtp=mtp, prompt_cache=prompt_cache, extra=common_extra + ("--tp-rank", "0"))
+    args1, _ = server_args(server, model, mtp=mtp, prompt_cache=prompt_cache,
+                           extra=common_extra + ("--tp-rank", "1", "--tp-peer", "127.0.0.1"))
+    env0 = dict(os.environ, CUDA_VISIBLE_DEVICES=gpus[0], TQLLM_DEBUG="graphs")
+    env1 = dict(os.environ, CUDA_VISIBLE_DEVICES=gpus[1], TQLLM_DEBUG="graphs")
+    env0.pop("TQFN_ARENA_MB", None)
+    env1.pop("TQFN_ARENA_MB", None)
+    with log0.open("w") as out0, log1.open("w") as out1, \
+         subprocess.Popen(args1, env=env1, stdout=out1, stderr=out1) as proc1, \
+         subprocess.Popen(args0, env=env0, stdout=out0, stderr=out0) as proc0:
+        _, text, long_answer, turn2 = probe_server(
+            port, [proc0, proc1], label="FITQ --split layer", mtp=mtp, long_prompt=long_prompt,
+            distinct_second=distinct_second, prompt_cache=prompt_cache,
+        )
+    trace0, trace1 = log0.read_text(), log1.read_text()
+    assert "--split layer rank 0 of 2" in trace0 and "--split layer rank 1 of 2" in trace1, (trace0, trace1)
+    if mtp:
+        assert re.search(r"captured static full-step graph [^\n]*\(kept,", trace0), trace0
+        assert re.search(r"captured static full-step graph [^\n]*\(kept,", trace1), trace1
+        assert re.search(r"captured MTP step graph [^\n]*\(kept,", trace1), trace1
+        if distinct_second:
+            assert len(re.findall(r"captured MTP step graph [^\n]*bucket=1024 [^\n]*\(kept, total 1\)", trace1)) == 1, trace1
+    return text, long_answer, turn2
+
+
 def main():
     model = os.environ.get("FITQ_MODEL_DIR")
     if not model:
@@ -189,17 +263,29 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         try:
-            if sys.argv[2:] == ["--mtp"]:
+            if sys.argv[2:] == ["--split-layer"]:
+                gpus = visible_gpus()
+                if len(gpus) < 2:
+                    print("Fewer than 2 visible GPUs; skipping 2-GPU FITQ --split layer test")
+                    return 77
+                plain = run(sys.argv[1], model, tmp / "server-1gpu.log", graphs=True, long_prompt=True, prompt_cache=True)
+                sp_plain = run_split(sys.argv[1], model, tmp / "server-split-r0.log", tmp / "server-split-r1.log",
+                                     gpus, long_prompt=True, prefill_chunk=2048)
+                assert sp_plain[:2] == plain[:2], f"FITQ --split layer plain differs from 1-GPU: {sp_plain[:2]!r} vs {plain[:2]!r}"
+                vocab = resolve_draft_vocab(tmp)
+                sp_mtp = run_split(sys.argv[1], model, tmp / "server-split-mtp-r0.log", tmp / "server-split-mtp-r1.log",
+                                   gpus, mtp=True, draft_vocab=vocab, long_prompt=True, distinct_second=True,
+                                   prompt_cache=True, prefill_chunk=2048)
+                assert sp_mtp[:2] == plain[:2], f"FITQ --split layer --mtp differs from 1-GPU: {sp_mtp[:2]!r} vs {plain[:2]!r}"
+                assert sp_mtp[2] == plain[3], f"FITQ --split layer prompt-cache turn 2 differs: {sp_mtp[2]!r} vs {plain[3]!r}"
+                print(f"FITQ --split layer (plain + --mtp --draft-vocab, multi-chunk, prompt-cache, kept MTP graphs) matches 1-GPU byte-for-byte: {sp_mtp[0]!r}")
+            elif sys.argv[2:] == ["--mtp"]:
                 plain = run(sys.argv[1], model, tmp / "server-plain.log", graphs=True, long_prompt=True)
                 mtp = run(sys.argv[1], model, tmp / "server-mtp.log", graphs=True, long_prompt=True, mtp=True, repeat_hello=True)
                 mtp_eager = run(sys.argv[1], model, tmp / "server-mtp-eager.log", graphs=False, mtp=True, prompt_cache=True)
                 assert plain[:2] == mtp[:2], f"FITQ --mtp greedy text differs from plain: plain={plain[:2]!r} mtp={mtp[:2]!r}"
                 assert mtp_eager[0] == plain[0], f"FITQ --mtp eager differs from plain: {mtp_eager[0]!r} vs {plain[0]!r}"
-                vocab = os.environ.get("FITQ_DRAFT_VOCAB")
-                if not vocab:
-                    vocab_file = tmp / "draft_vocab_16k.txt"
-                    vocab_file.write_text("llama-mtp-vocab-v1 248320 16384\n" + "\n".join(str(i) for i in range(16384)) + "\n")
-                    vocab = str(vocab_file)
+                vocab = resolve_draft_vocab(tmp)
                 mtp_cli_dv = run(sys.argv[1], model, tmp / "server-mtp-cli-dv.log", graphs=True, mtp=True,
                                  draft_vocab=vocab, prompt_cache=True)
                 assert mtp_cli_dv[0] == plain[0], f"FITQ --mtp --draft-vocab differs from plain: {mtp_cli_dv[0]!r} vs {plain[0]!r}"

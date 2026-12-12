@@ -788,7 +788,7 @@ __global__ void fn_swiglu_bf16_h_groups_k(const __nv_bfloat16 * g, const __nv_bf
     if constexpr (!Grouped) {
         if (groups[blockIdx.x] < 0) return;
     }
-    const int slot = blockIdx.y, n = Grouped ? counts[slot] : capacity;
+    const int slot = blockIdx.y, n = Grouped ? min(counts[slot], capacity) : capacity;
     for (int col = blockIdx.x; col < n; col += gridDim.x) {
         const int64_t base = int64_t(Grouped ? groups[int64_t(slot) * capacity + col] : col) * ff;
         for (int j = threadIdx.x; j < ff; j += blockDim.x) {

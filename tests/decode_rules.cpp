@@ -1358,14 +1358,48 @@ int main() {
         check(fitq_admission_error(a) != nullptr, "FITQ refuses pre-sm_80");
         a = FitqAdmission{}; a.mixed_shards = true;
         check(fitq_admission_error(a) != nullptr, "FITQ refuses mixed GGUF shards");
-        a = FitqAdmission{}; a.multi_gpu = true;
-        check(fitq_admission_error(a) != nullptr, "FITQ refuses multi-GPU");
+        a = FitqAdmission{}; a.split_experts = true;
+        check(fitq_admission_error(a) != nullptr, "FITQ refuses --split experts");
+        a = FitqAdmission{}; a.unsupported_split_world = true;
+        check(fitq_admission_error(a) != nullptr, "FITQ refuses --split layer with tp_world != 2");
         a = FitqAdmission{}; a.multi_slot = true;
         check(fitq_admission_error(a) != nullptr, "FITQ refuses multi-slot");
         a = FitqAdmission{}; a.external_draft = true;
         check(fitq_admission_error(a) != nullptr, "FITQ refuses external drafters / --self-spec");
         a = FitqAdmission{}; a.unsupported_manifest = true;
         check(fitq_admission_error(a) != nullptr, "FITQ refuses hot/cold manifests and loop adapters");
+
+        check(!split_blocks_mtp_graph(false, false, true) &&
+              !split_blocks_mtp_graph(true, true, true) &&
+              split_blocks_mtp_graph(true, true, false) &&
+              split_blocks_mtp_graph(true, false, true),
+              "split_blocks_mtp_graph allows MTP graphs on last rank in head_only --split layer");
+        check(split_full_step_graph_ok(true, true, true, 2, false, false, false) &&
+              !split_full_step_graph_ok(false, true, true, 2, false, false, false) &&
+              !split_full_step_graph_ok(true, false, true, 2, false, false, false) &&
+              !split_full_step_graph_ok(true, true, false, 2, false, false, false) &&
+              !split_full_step_graph_ok(true, true, true, 3, false, false, false) &&
+              !split_full_step_graph_ok(true, true, true, 2, true, false, false) &&
+              !split_full_step_graph_ok(true, true, true, 2, false, true, false) &&
+              !split_full_step_graph_ok(true, true, true, 2, false, false, true),
+              "split_full_step_graph_ok admits only 2-GPU head_only spec decode without rows_to_all/loop/capture");
+        check(split_greedy_head_ok(false, false, 1) &&
+              split_greedy_head_ok(true, true, 2) &&
+              !split_greedy_head_ok(true, false, 2) &&
+              !split_greedy_head_ok(true, true, 3),
+              "split_greedy_head_ok enables greedy head in 1-GPU and 2-GPU head_only split");
+        check(trunk_layer_of("blk.0.attn_qkv.weight", 40) == 0 &&
+              trunk_layer_of("blk.39.ffn_down_shexp.weight", 40) == 39 &&
+              trunk_layer_of("blk.40.nextn.eh_proj_embd.weight", 40) == -1 &&
+              trunk_layer_of("output.weight", 40) == -1 &&
+              trunk_layer_of("blk..weight", 40) == -1 &&
+              trunk_layer_of("blk.1a.weight", 40) == -1,
+              "trunk_layer_of parses only valid trunk layer indices");
+        const int dummy_arena = 0;
+        check(!keep_request_graphs(42, 42, -1, 3, nullptr, &dummy_arena, false) &&
+              keep_request_graphs(42, 42, 3, 3, &dummy_arena, &dummy_arena, false) &&
+              keep_mtp_graphs(true, 3, 3, &dummy_arena, &dummy_arena),
+              "decoupled mtp_graphs stays valid when full_graphs was never captured under --split layer");
     }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

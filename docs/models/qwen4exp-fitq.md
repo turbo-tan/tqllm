@@ -7,19 +7,23 @@ tokenizer and chat template sidecars, or the path to `model.fitq` itself.
 tqserve --model /path/to/Qwen4-35B-A3B-FITQ-4.0bpw --context 4096 --np 1
 tqserve --model /path/to/Qwen4-35B-A3B-FITQ-4.0bpw --context 4096 --np 1 --mtp
 tqserve --model /path/to/Qwen4-35B-A3B-FITQ-4.0bpw --context 4096 --np 1 --mtp --draft-vocab /path/to/qwen4_40960.txt
+# Two GPUs (--split layer): rank 1 on GPU 1, rank 0 serving on GPU 0
+CUDA_VISIBLE_DEVICES=1 tqserve --model /path/to/Qwen4-35B-A3B-FITQ-4.0bpw --context 262144 --np 1 --mtp --split layer --tp-rank 1 --tp-world 2 --tp-peer 127.0.0.1 &
+CUDA_VISIBLE_DEVICES=0 tqserve --model /path/to/Qwen4-35B-A3B-FITQ-4.0bpw --context 262144 --np 1 --mtp --split layer --tp-rank 0 --tp-world 2 --port 8084
 ```
 
 The FITQ path is experimental and requires CUDA sm_80 or newer. It is for text
-on one GPU with one slot, with optional native `--mtp` drafting and
-`--draft-vocab` sub-head slicing (`--draft-vocab` without `--mtp` is ignored;
-non-`plain8` or output-rotated LM heads are refused when slicing). External
-drafters, DFlash2, `--self-spec`, hot/cold expert manifests, loop adapters,
-vision, and multi-GPU inference are outside this scope. The server reports the
-fitted context, expert bank size, and active MTP drafter at startup and in
-`/health`.
+with one slot (`--np 1`) on one GPU or across two GPUs via `--split layer`,
+with optional native `--mtp` drafting and `--draft-vocab` sub-head slicing
+(`--draft-vocab` without `--mtp` is ignored; non-`plain8` or output-rotated LM
+heads are refused when slicing). External drafters, DFlash2, `--self-spec`,
+hot/cold expert manifests, loop adapters, vision, `--np > 1`, and
+`--split experts` are outside this scope. The server reports the fitted context,
+expert bank size, and active MTP drafter at startup and in `/health`.
 
-Verified on NVIDIA RTX 3090 (sm_86, Linux, CUDA 13.1). Not run on RTX 40
-(sm_89), H100 (sm_90), RTX 50 / GB10 (sm_120), or V100 (sm_70, refused at load).
+Verified on 1x and 2x NVIDIA RTX 3090 (sm_86, Linux, CUDA 13.1). Not run on RTX
+40 (sm_89), H100 (sm_90), RTX 50 / GB10 (sm_120), or V100 (sm_70, refused at
+load).
 
 ## Arithmetic
 
