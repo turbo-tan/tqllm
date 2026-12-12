@@ -1,4 +1,5 @@
 #include <string>
+#include "contig_rc.hpp"
 #include "tq4.hpp"
 #include <stdexcept>
 #include <cmath>
@@ -120,7 +121,7 @@ const float scale = 0.08838834764831845f;
 for (uint e = 0; e < 4u; ++e) y[base + e] = half(v[e] * scale);
 )METAL");
     const int blocks = x.shape(1) / 128;
-    return kernel({mx::contiguous(x)}, {x.shape()}, {mx::float16}, {((blocks + 3) / 4) * 128, x.shape(0), 1}, {128, 1, 1},
+    return kernel({tqllm::mlx_backend::contig_rc(x)}, {x.shape()}, {mx::float16}, {((blocks + 3) / 4) * 128, x.shape(0), 1}, {128, 1, 1},
                   {{"K", x.shape(1)}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 

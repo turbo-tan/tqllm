@@ -65,6 +65,32 @@ inline mlx::core::array causal_attention_rows(const mlx::core::array& q, const m
     // 1-16 rows on the matrix unit (M5): one kernel for AR, chain and token-tree rows, exact by construction
     if (n <= 16 && exact_attention_fits(q, k) && matrix_unit_available())
         return decode_attention_exact(q, k, v, scale, length, tree, qsa);
+    // A masked sibling still shifts the visible keys within the folded SDPA reduction.
+    // On the exact host-tree fallback, compact the path so each call has its AR key order and length.
+    if (exact_rows && tree && tree_parents && !tree_parents->empty() && n <= 32 && !matrix_unit_available()) {
+        if (int(tree_parents->size()) != n) throw std::invalid_argument("tree parent count differs from query rows");
+        const int prefix = length - n;
+        std::vector<mx::array> rows;
+        for (int t = 0; t < n; ++t) {
+            std::vector<int32_t> path;
+            for (int a = t; a >= 0; a = (*tree_parents)[a]) {
+                if ((*tree_parents)[a] >= a) throw std::invalid_argument("tree parent must precede its child");
+                path.push_back(prefix + a);
+            }
+            std::reverse(path.begin(), path.end());
+            const int depth = int(path.size());
+            auto ids = mx::array(path.data(), {depth}, mx::int32);
+            auto compact = [&](const mx::array& x) {
+                if (depth == t + 1) return x;
+                auto tail = mx::take(x, ids, 2);
+                if (!prefix) return tail;
+                return mx::concatenate({mx::slice(x, {0, 0, 0, 0}, {1, x.shape(1), prefix, x.shape(3)}), tail}, 2);
+            };
+            auto query = mx::slice(q, {0, 0, t, 0}, {1, q.shape(1), t + 1, q.shape(3)});
+            rows.push_back(decode_attention_bf16(query, compact(k), compact(v), scale, prefix + depth));
+        }
+        return mx::concatenate(rows, 2);
+    }
     // split_rows (exact verify without the matrix unit): MLX's attention kernels pick their tiles by query and key counts,
     // so each chain row runs as the one-row call of its AR step, bit for bit by construction (#163)
     if (split_rows && !tree && n > 1 && n <= 16) {

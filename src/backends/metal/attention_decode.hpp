@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include "contig_rc.hpp"
 #include <functional>
 #include <optional>
 #include <vector>
@@ -162,7 +163,7 @@ inline mlx::core::array decode_attention_bf16_segmented(const mlx::core::array& 
         keys = mx::concatenate({keys, mx::zeros({1, kvh, extra, dim}, keys.dtype())}, 2);
         values = mx::concatenate({values, mx::zeros({1, kvh, extra, dim}, values.dtype())}, 2);
     }
-    keys = mx::contiguous(keys); values = mx::contiguous(values);
+    keys = tqllm::mlx_backend::contig_rc(keys); values = tqllm::mlx_backend::contig_rc(values);
     const int64_t cap = keys.shape(2);
     keys = mx::as_strided(keys, {segments, kvh, seg, dim}, {int64_t(seg) * dim, cap * dim, dim, 1}, 0);
     values = mx::as_strided(values, {segments, kvh, seg, dim}, {int64_t(seg) * dim, cap * dim, dim, 1}, 0);
@@ -298,7 +299,7 @@ inline mlx::core::array decode_attention_int8_reference(const mlx::core::array& 
     // [1, H, n, d] is [kv head][g][t][d]: each kv head's rows are contiguous; FP16 operands (BF16 values are exact in FP16)
     auto query = mx::reshape(mx::astype(mx::astype(q, mx::bfloat16), mx::float16), {kvh, rows, dim});
     if (qrows > rows) query = mx::concatenate({query, mx::zeros({kvh, qrows - rows, dim}, mx::float16)}, 1);
-    query = mx::contiguous(query);
+    query = tqllm::mlx_backend::contig_rc(query);
     static const char* header = R"METAL(
 #include <metal_simdgroup>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -762,8 +763,8 @@ inline Int8KV quantize_kv_int8(const mlx::core::array& k, const mlx::core::array
     auto [v8, vs] = quant(v);
     // K^T blocks: [kvh, blocks, dim, 1024] (zero padded past cap)
     auto kpad = blocks * kBlock > cap ? mx::concatenate({k8, mx::zeros({kvh, blocks * kBlock - cap, dim}, mx::int8)}, 1) : k8;
-    auto k8t = mx::contiguous(mx::transpose(mx::reshape(kpad, {kvh, blocks, kBlock, dim}), {0, 1, 3, 2}));
-    return {k8t, mx::contiguous(v8), mx::contiguous(ks), mx::contiguous(vs)};
+    auto k8t = tqllm::mlx_backend::contig_rc(mx::transpose(mx::reshape(kpad, {kvh, blocks, kBlock, dim}), {0, 1, 3, 2}));
+    return {k8t, tqllm::mlx_backend::contig_rc(v8), tqllm::mlx_backend::contig_rc(ks), tqllm::mlx_backend::contig_rc(vs)};
 }
 // the cache append's int8 rows in one dispatch (the MLX-op chain is ~12 ops each for K and V): K / V [1, kvh, m, 256]
 // (any float type) -> K^T codes [kvh, 256, m], V codes [kvh, m, 256], FP16 scales [kvh, m]; the same values as

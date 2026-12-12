@@ -1,4 +1,5 @@
 #include "mlx_floatx.hpp"
+#include "contig_rc.hpp"
 #include <stdexcept>
 #include <string>
 
@@ -108,7 +109,7 @@ void FloatxExperts::pack_nax() {
     }
     auto pc = mx::concatenate(packed, 0);  // [E, NB, KS, 32, 2]
     auto ps = mx::transpose(mx::reshape(scales, {E, NB, 32, KS}), {0, 1, 3, 2});
-    ps = mx::contiguous(ps);
+    ps = tqllm::mlx_backend::contig_rc(ps);
     mx::eval({pc, ps});
     nax_codes = pc; nax_scales = ps;
 }

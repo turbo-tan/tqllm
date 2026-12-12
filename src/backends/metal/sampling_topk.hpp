@@ -3,6 +3,7 @@
 // (An astype to the same dtype returns its input: the sliced argpartition stayed a strided view with the vocab's row
 // stride, and reading it flat gave row 0 right and every later row wrong.)
 #include <mlx/ops.h>
+#include "contig_rc.hpp"
 #include <mlx/random.h>
 #include <cmath>
 #include <cstdint>
@@ -14,7 +15,7 @@ inline std::pair<mlx::core::array, mlx::core::array> row_topk(const mlx::core::a
     const int rows = scaled.shape(0);
     auto idx = mx::slice(mx::argpartition(mx::negative(scaled), k - 1, -1), {0, 0}, {rows, k});
     auto val = mx::take_along_axis(scaled, idx, -1);
-    return {mx::contiguous(mx::astype(idx, mx::uint32)), mx::contiguous(val)};
+    return {tqllm::mlx_backend::contig_rc(mx::astype(idx, mx::uint32)), tqllm::mlx_backend::contig_rc(val)};
 }
 // row_topk over a wide vocab without sorting whole rows: one max per 128-wide block, the k best blocks hold the row's top
 // k (each top-k entry's block max is at least the k-th value, and at most k blocks reach it), then row_topk over those
@@ -31,7 +32,7 @@ inline std::pair<mlx::core::array, mlx::core::array> row_topk_blocked(const mlx:
     auto ids = mx::reshape(mx::add(mx::multiply(mx::reshape(mx::astype(best, mx::uint32), {rows, k, 1}), mx::array(uint32_t(B))),
                                    mx::reshape(mx::arange(B, mx::uint32), {1, 1, B})), {rows, k * B});
     auto [local, val] = row_topk(cand, k);
-    return {mx::contiguous(mx::take_along_axis(ids, mx::astype(local, mx::int32), -1)), val};
+    return {tqllm::mlx_backend::contig_rc(mx::take_along_axis(ids, mx::astype(local, mx::int32), -1)), val};
 }
 // One token per row of [rows, vocab] logits drawn on the device from the host sampler's distribution
 // (filtered_distribution: logits / temperature, the top k (64 when k <= 0), then the smallest best-first prefix holding

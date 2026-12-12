@@ -8,6 +8,7 @@
 // key i % 16 rotated from its position to to - R + i (to = F unless given); values copied. The caller guarantees
 // F >= chunks x 16.
 #include <mlx/mlx.h>
+#include "contig_rc.hpp"
 #include <mlx/fast.h>
 #include <algorithm>
 #include <cmath>
@@ -86,7 +87,7 @@ inline FarInt8 dflash_far_quantize(const mlx::core::array& x) {   // x [1, kvh, 
     C[off] = int8_t(clamp(metal::rint(metal::precise::divide(x, float(s16))), -127.0f, 127.0f));
     if (t == 0) S[g] = s16;
 )METAL");
-    auto out = kernel({mx::contiguous(mx::astype(x, mx::bfloat16))}, {{1, kvh, n, hd}, {1, kvh, n}}, {mx::int8, mx::float16},
+    auto out = kernel({tqllm::mlx_backend::contig_rc(mx::astype(x, mx::bfloat16))}, {{1, kvh, n, hd}, {1, kvh, n}}, {mx::int8, mx::float16},
                       {hd, kvh * n, 1}, {hd, 1, 1}, {{"HD", hd}}, std::nullopt, false, mx::Device(mx::Device::gpu));
     return {out[0], out[1]};
 }

@@ -1,4 +1,5 @@
 #include "qwen4_dflash2.hpp"
+#include "contig_rc.hpp"
 #include "qwen4.hpp"
 #include "debug.hpp"
 #include "dflash_mlx.hpp"
@@ -142,7 +143,7 @@ struct Qwen4DFlash2::Impl {
         auto vec = [&](const std::string& name, mx::Shape shape = {}) {
             auto v = f32(get(name));
             if (!shape.empty()) v = mx::reshape(v, shape);
-            v = mx::contiguous(v);
+            v = tqllm::mlx_backend::contig_rc(v);
             mx::eval(v);
             return v;
         };
@@ -152,7 +153,7 @@ struct Qwen4DFlash2::Impl {
             parts.reserve(names.size());
             for (const auto& n : names) parts.push_back(get(n));
             auto w = parts.size() == 1 ? parts[0] : mx::concatenate(parts, 0);
-            w = mx::contiguous(w);
+            w = tqllm::mlx_backend::contig_rc(w);
             if (quantize_proj && w.shape(1) % 64 == 0) {
                 if (use_q4 && m5_matrix_unit() && w.shape(0) % 128 == 0) {
                     auto q = mx::quantize(w, 64, 4, "affine");
@@ -479,8 +480,8 @@ void Qwen4DFlash2::warm_up() {
     inject_device(fake, cnt, pos);
     auto dd = draft_device_at(anchor, mx::array(3, mx::int32), i.block - 1);
     mx::eval(dd);
-    auto dt6 = draft_tree_device_at(anchor, mx::array(3, mx::int32), 6, 3, 1.12f);
-    mx::eval({dt6[0], dt6[1], dt6[2], dt6[3]});
+    auto dt4 = draft_tree_device_at(anchor, mx::array(3, mx::int32), 4, 3, 1.12f);  // default tree shape
+    mx::eval({dt4[0], dt4[1], dt4[2], dt4[3]});
     auto dt8 = draft_tree_device_at(anchor, mx::array(3, mx::int32), 8, 2, 1.12f);
     mx::eval({dt8[0], dt8[1], dt8[2], dt8[3]});
     settle_device_inject(i.block);

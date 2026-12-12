@@ -1,9 +1,13 @@
 #pragma once
 #include "qwen4_ops.hpp"
+#include "contig_rc.hpp"
+#include "qwen4_probes.hpp"
 #include "qwen4_moe_kernels.hpp"
 #include "qwen4exp.hpp"
 #include "attention_qsa.hpp"
 #include "kquant.hpp"
+#include "kv_capacity.hpp"
+#include "kv_tier.hpp"
 #include "q6.hpp"
 #include "q8.hpp"
 #include <mlx/mlx.h>
@@ -36,6 +40,7 @@ struct LayerWeights {
     Qwen4Matrix shared_gate_inp, shared_gate, shared_up, shared_down;
     std::optional<Qwen4Matrix> router_sh_packed, shared_gu_packed;
     Qwen4ExpertBank exps_gate, exps_up, exps_down;
+    std::optional<NaxAffine> router_sh_nax, gdn_ab_nax;
 };
 
 // the next prefill chunk's PLE rows, read into the host table's row cache on a host thread while the GPU runs this
@@ -103,20 +108,40 @@ inline mlx::core::array dequant_q4matrix_f16(const Qwen4Matrix& m) {
     return mx::astype(mx::dequantize(m.weight, *m.scales, m.biases, m.group, m.bits, m.mode), mx::float16);
 }
 
-inline void pack_layer_matrices(LayerWeights& l) {
+inline std::optional<NaxAffine> qwen4_pack_nax_padded(const Qwen4Matrix& m, int align = 128) {
+    namespace mx = mlx::core;
+    if (!m5_matrix_unit() || m.gguf || m.bits != 4 || !m.scales || align <= 0 || align % 32 != 0)
+        return std::nullopt;
+    const int rows = m.weight.shape(0), cols = m.weight.shape(1) * 8;
+    if (rows <= 0 || cols % 64 != 0) return std::nullopt;
+    if (m.mode == "mxfp4" && m.group == 32 && m.scales->dtype() == mx::uint8)
+        return nax_mxfp4_from_quantized_padded(m.weight, *m.scales, align);
+    if (m.mode == "affine" && (m.group == 64 || m.group == 128) && m.biases &&
+        m.scales->dtype() == mx::bfloat16 && m.biases->dtype() == mx::bfloat16)
+        return nax_affine_from_quantized_padded(m.weight, *m.scales, *m.biases, m.group, align);
+    return std::nullopt;
+}
+
+inline void pack_layer_matrices(LayerWeights& l, int hc_di_align = 128) {
     namespace mx = mlx::core;
     auto gguf_nax = [](Qwen4Matrix& m) {
         if (m.gguf) qwen4_maybe_nax(m);
     };
+    auto pack_di = [&](std::optional<Qwen4Matrix>& di) {
+        if (!di) return;
+        if (!di->gguf && di->bits == 4 && di->scales) di->nax = qwen4_pack_nax_padded(*di, hc_di_align);
+        else qwen4_maybe_nax(*di, false);
+    };
     l.hc_attn_di = qwen4_pack_matrices({&l.hc_attn_down, &l.hc_attn_inject});
     l.hc_ffn_di = qwen4_pack_matrices({&l.hc_ffn_down, &l.hc_ffn_inject});
-    if (l.hc_attn_di) qwen4_maybe_nax_padded(*l.hc_attn_di, false);
-    if (l.hc_ffn_di) qwen4_maybe_nax_padded(*l.hc_ffn_di, false);
+    pack_di(l.hc_attn_di);
+    pack_di(l.hc_ffn_di);
     qwen4_maybe_nax(l.hc_attn_down, false);
     qwen4_maybe_nax(l.hc_ffn_down, false);
     qwen4_maybe_nax(l.hc_attn_up, false);
     qwen4_maybe_nax(l.hc_ffn_up, false);
     l.router_sh_packed = qwen4_pack_matrices({&l.router, &l.shared_gate_inp});
+    if (l.router_sh_packed) l.router_sh_nax = qwen4_pack_nax_padded(*l.router_sh_packed, 32);
     if (!l.router_sh_packed) gguf_nax(l.router);
     l.shared_gu_packed = qwen4_pack_matrices({&l.shared_gate, &l.shared_up});
     if (l.shared_gu_packed && (l.shared_gu_packed->gguf ? qwen4_maybe_nax(*l.shared_gu_packed, true) : qwen4_maybe_nax(*l.shared_gu_packed, false))) {
@@ -152,10 +177,11 @@ inline void pack_layer_matrices(LayerWeights& l) {
             if (l.gdn_z) qwen4_maybe_nax(*l.gdn_z);
         }
         l.gdn_ab_packed = qwen4_pack_matrices({&*l.gdn_a, &*l.gdn_b});
+        if (l.gdn_ab_packed) l.gdn_ab_nax = qwen4_pack_nax_padded(*l.gdn_ab_packed, 128);
         if (l.gdn_a && l.gdn_b) {
             auto fa = mx::astype(dequant_q4matrix_f16(*l.gdn_a), mx::float32);
             auto fb = mx::astype(dequant_q4matrix_f16(*l.gdn_b), mx::float32);
-            if (fa.shape(1) % 128 == 0) l.gdn_ab_fp32 = mx::contiguous(mx::concatenate({fa, fb}, 0));
+            if (fa.shape(1) % 128 == 0) l.gdn_ab_fp32 = tqllm::mlx_backend::contig_rc(mx::concatenate({fa, fb}, 0));
         }
         if (l.gdn_out) qwen4_maybe_nax(*l.gdn_out);
     }
@@ -264,6 +290,21 @@ inline LayerWeights load_st_layer(const std::map<std::string, SafeTensor>& index
                *layer.gdn_conv1d, *layer.gdn_a_neg, *layer.gdn_dt_bias, *layer.gdn_norm);
     }
     return layer;
+}
+
+inline mlx::core::array bf(const mlx::core::array& x) {
+    return mlx::core::astype(mlx::core::astype(x, mlx::core::bfloat16), mlx::core::float32);
+}
+
+inline mlx::core::array silu(const mlx::core::array& x) {
+    return mlx::core::multiply(x, mlx::core::sigmoid(x));
+}
+
+inline mlx::core::array tail_slice(const mlx::core::array& x, int axis, int begin, int end) {
+    mlx::core::Shape start(x.ndim(), 0), stop = x.shape();
+    start[axis] = begin;
+    stop[axis] = end;
+    return mlx::core::slice(x, start, stop);
 }
 
 }  // namespace tqllm::mlx_backend

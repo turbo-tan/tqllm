@@ -1,4 +1,5 @@
 #include <sstream>
+#include "contig_rc.hpp"
 #include "matrix_unit.hpp"
 #include "debug.hpp"
 #include "dflash.hpp"
@@ -474,8 +475,8 @@ void DFlash2::inject(const mx::array& features,int position) {
         c.k=c.k?mx::concatenate({*c.k,k},2):k;c.v=c.v?mx::concatenate({*c.v,v},2):v;
         if(i.window>0 && c.k->shape(2)>i.window) {
             const int begin=c.k->shape(2)-i.window;trimmed=true;
-            c.k=mx::contiguous(mx::slice(*c.k,{0,0,begin,0},{1,i.kvheads,c.k->shape(2),i.hd}));
-            c.v=mx::contiguous(mx::slice(*c.v,{0,0,begin,0},{1,i.kvheads,c.v->shape(2),i.hd}));
+            c.k=tqllm::mlx_backend::contig_rc(mx::slice(*c.k,{0,0,begin,0},{1,i.kvheads,c.k->shape(2),i.hd}));
+            c.v=tqllm::mlx_backend::contig_rc(mx::slice(*c.v,{0,0,begin,0},{1,i.kvheads,c.v->shape(2),i.hd}));
         }
         live.push_back(*c.k);live.push_back(*c.v);
     }
@@ -576,10 +577,10 @@ DFlash2::HostLattice DFlash2::draft_lattice(uint32_t anchor,int position,int cou
     if(position!=i.end || count<1 || count>=i.block || anchor>=uint32_t(i.vocab))throw std::invalid_argument("invalid DFlash lattice request");
     auto [mapped,unary,gate,successors]=lattice_arrays(anchor,position,count);
     // rows 1 .. count are the drafted positions (row 0 is the anchor's)
-    auto ids=mx::contiguous(mx::astype(mx::slice(mapped,{1,0},{count+1,mapped.shape(1)}),mx::uint32));
-    auto un=mx::contiguous(mx::slice(unary,{1,0},{count+1,unary.shape(1)}));
+    auto ids=tqllm::mlx_backend::contig_rc(mx::astype(mx::slice(mapped,{1,0},{count+1,mapped.shape(1)}),mx::uint32));
+    auto un=tqllm::mlx_backend::contig_rc(mx::slice(unary,{1,0},{count+1,unary.shape(1)}));
     if(i.spine) {
-        auto table=mx::contiguous(mx::slice(gate,{1,0,0},{count+1,16,16}));
+        auto table=tqllm::mlx_backend::contig_rc(mx::slice(gate,{1,0,0},{count+1,16,16}));
         mx::eval(ids,un,table);
         HostLattice out;out.positions=count;out.topk=16;out.rank=0;
         out.tokens.assign(ids.data<uint32_t>(),ids.data<uint32_t>()+ids.size());
@@ -587,13 +588,13 @@ DFlash2::HostLattice DFlash2::draft_lattice(uint32_t anchor,int position,int cou
         out.dense_scores.assign(table.data<float>(),table.data<float>()+table.size());
         return out;
     }
-    auto ga=mx::contiguous(mx::astype(mx::slice(gate,{1,0},{count+1,gate.shape(1)}),mx::float32));
-    auto su=mx::contiguous(mx::slice(successors,{1,0,0},{count+1,successors.shape(1),successors.shape(2)}));
+    auto ga=tqllm::mlx_backend::contig_rc(mx::astype(mx::slice(gate,{1,0},{count+1,gate.shape(1)}),mx::float32));
+    auto su=tqllm::mlx_backend::contig_rc(mx::slice(successors,{1,0,0},{count+1,successors.shape(1),successors.shape(2)}));
     // the predecessor rows of every candidate and of the anchor (the selector reads only these), gathered on the GPU so
     // the whole lattice comes back in one readback
     const uint32_t anchor_id[1]={anchor};
     auto parents=mx::concatenate({mx::reshape(ids,{-1}),mx::array(anchor_id,{1},mx::uint32)},0);
-    auto pred=mx::contiguous(mx::astype(mx::take(i.plain.at("selector_predecessor.weight"),parents,0),mx::float32));
+    auto pred=tqllm::mlx_backend::contig_rc(mx::astype(mx::take(i.plain.at("selector_predecessor.weight"),parents,0),mx::float32));
     mx::eval(ids,un,ga,su,pred);
     HostLattice out;
     out.positions=count;out.topk=ids.shape(1);out.rank=ga.shape(1);
@@ -662,7 +663,7 @@ DFlash2::Kept DFlash2::keep() const {
     const int c0=i.end/Impl::kChunk;
     for(const auto& c:i.caches) {
         Kept::State::Layer l{c.k,c.v,std::nullopt,c.filled,c.head};
-        if(c.ksum)l.ksum=mx::contiguous(mx::slice(*c.ksum,{0,0,c0,0},{1,i.kvheads,c0+1,i.hd}));
+        if(c.ksum)l.ksum=tqllm::mlx_backend::contig_rc(mx::slice(*c.ksum,{0,0,c0,0},{1,i.kvheads,c0+1,i.hd}));
         for(const auto* a:{&l.k,&l.v,&l.ksum})if(*a)live.push_back(**a);
         st.layers.push_back(std::move(l));
     }
@@ -794,7 +795,7 @@ DFlash2::LatticeArrays DFlash2::lattice_arrays(uint32_t anchor,int position,int 
     auto top=dflash_top16(logits);auto selected=top.first,unary=top.second;
     auto mapped=mx::take(i.target.draft_ids(),selected,0);
     if(tqllm::debug_cstr("dflash_rankstats")) {
-        auto ids=mx::contiguous(mx::astype(mapped,mx::uint32));auto score=mx::contiguous(mx::astype(unary,mx::float32));mx::eval(ids,score);
+        auto ids=tqllm::mlx_backend::contig_rc(mx::astype(mapped,mx::uint32));auto score=tqllm::mlx_backend::contig_rc(mx::astype(unary,mx::float32));mx::eval(ids,score);
         i.candidates.assign(count,{});
         for(int n=1;n<=count;++n) {
             std::vector<int> order(16);for(int j=0;j<16;++j)order[j]=j;

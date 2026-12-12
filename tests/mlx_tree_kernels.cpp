@@ -179,6 +179,11 @@ int main() {
                         equal == n ? "PASS" : "FAIL", n, equal, n);
         }
     }
+    if (!matrix_unit_available()) {
+        // Siblings straddle the folded attention split. Each path still uses its own AR length.
+        const std::vector<int32_t> siblings{-1, 0, 0, 2};
+        failures += attention_rows_matching_paths(rng, siblings, 4094) != 4;
+    }
     std::printf(failures ? "TREE_KERNELS_FAIL\n" : "TREE_KERNELS_PASS\n");
     return failures ? 1 : 0;
 }

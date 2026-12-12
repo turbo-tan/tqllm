@@ -152,6 +152,87 @@ int main() {
         std::printf("GDN_PACK m=%d pre_exact=%d post_exact=%d\n", m, int(pre), int(post));
         ok = ok && pre && post;
     }
+    // gdn_pre_pack_with_history (m=1, 2, 3, 70; float16 & bfloat16 product; qk_bf16 / v_bf16) and gdn_post_pack(bfloat16 y)
+    {
+        const int zw = vh * 128, ld = width + zw + 32;
+        const float qscale = 1.0f / std::sqrt(128.0f);
+        auto history = bf(rnd(g, {3, width}, 1.0f)), weights = rnd(g, {width, 4}, 0.5f), w = rnd(g, {128}, 0.3f);
+        for (int m : {1, 2, 3, 70}) {
+            auto raw_prod = rnd(g, {m, ld}, 1.0f);
+            for (mx::Dtype pdt : {mx::float16, mx::bfloat16}) {
+                auto product = mx::astype(raw_prod, pdt);
+                auto ref_pack = gdn_pre_pack(history, product, width, weights, kh, qscale);
+                auto hist_ref = mx::slice(
+                    mx::concatenate({history, mx::astype(mx::slice(product, {0, 0}, {m, width}), mx::float32)}, 0),
+                    {m, 0}, {m + 3, width});
+                for (bool qk_bf16 : {false, true}) {
+                    for (bool v_bf16 : {false, true}) {
+                        auto got = gdn_pre_pack_with_history(history, product, width, weights, kh, qscale, qk_bf16, v_bf16);
+                        auto q_want = qk_bf16 ? mx::astype(ref_pack[0], mx::bfloat16) : ref_pack[0];
+                        auto k_want = qk_bf16 ? mx::astype(ref_pack[1], mx::bfloat16) : ref_pack[1];
+                        auto v_want = v_bf16 ? mx::astype(ref_pack[2], mx::bfloat16) : ref_pack[2];
+                        const bool dt_ok = got.q.dtype() == q_want.dtype() && got.k.dtype() == k_want.dtype() &&
+                                           got.v.dtype() == v_want.dtype() && got.history.dtype() == mx::float32;
+                        const bool qkv_ok = mx::array_equal(got.q, q_want).item<bool>() &&
+                                            mx::array_equal(got.k, k_want).item<bool>() &&
+                                            mx::array_equal(got.v, v_want).item<bool>();
+                        const bool hist_ok = same(got.history, hist_ref);
+                        const bool pass = dt_ok && qkv_ok && hist_ok;
+                        if (!pass || (qk_bf16 && v_bf16)) {
+                            std::printf("GDN_PACK_HIST m=%d pdt=%s qk_bf16=%d v_bf16=%d qkv_ok=%d hist_ok=%d %s\n",
+                                        m, pdt == mx::float16 ? "f16" : "bf16", int(qk_bf16), int(v_bf16),
+                                        int(qkv_ok), int(hist_ok), pass ? "PASS" : "FAIL");
+                        }
+                        ok = ok && pass;
+                    }
+                }
+                auto y_bf = mx::astype(rnd(g, {1, m, vh, 128}, 1.0f), mx::bfloat16);
+                auto y_f32 = mx::astype(y_bf, mx::float32);
+                auto z = mx::reshape(
+                    pdt == mx::bfloat16 ? mx::astype(mx::slice(product, {0, width}, {m, width + zw}), mx::float32)
+                                        : bf(mx::astype(mx::slice(product, {0, width}, {m, width + zw}), mx::float32)),
+                    {1, m, vh, 128});
+                for (bool sig : {false, true}) {
+                    for (int out_mode : {0, 1, 2}) {
+                        const mx::Dtype want_dt = out_mode == 1 ? mx::bfloat16 : (out_mode == 2 ? mx::float16 : mx::float32);
+                        auto got_bf = gdn_post_pack(y_bf, product, width, w, 1e-6f, sig, out_mode);
+                        auto ref_f32 = gdn_post_pack(y_f32, product, width, w, 1e-6f, sig, out_mode);
+                        bool eq_fused = true;
+                        if (out_mode == 0) {
+                            eq_fused = same(got_bf, gdn_post_fused(y_f32, z, w, 1e-6f, sig));
+                        }
+                        const bool pass = got_bf.dtype() == want_dt && mx::array_equal(got_bf, ref_f32).item<bool>() && eq_fused;
+                        if (!pass || (m == 70 && out_mode == 1 && sig)) {
+                            std::printf("GDN_POST_PACK_BF16 m=%d pdt=%s sig=%d om=%d pass=%d\n",
+                                        m, pdt == mx::float16 ? "f16" : "bf16", int(sig), out_mode, int(pass));
+                        }
+                        ok = ok && pass;
+                    }
+                }
+            }
+        }
+    }
+    // gdn_gates_native with float16 / bfloat16 alpha, beta inputs vs float32
+    {
+        const int vh2 = 48;
+        auto bias = rnd(g, {vh2}, 1.0f), rate = mx::negative(mx::abs(rnd(g, {vh2}, 1.0f)));
+        for (int m : {1, 70}) {
+            auto a_raw = rnd(g, {m, vh2}, 1.0f), b_raw = rnd(g, {m, vh2}, 1.0f);
+            for (mx::Dtype adt : {mx::float16, mx::bfloat16}) {
+                for (mx::Dtype bdt : {mx::float16, mx::bfloat16}) {
+                    auto a_lp = mx::astype(a_raw, adt), b_lp = mx::astype(b_raw, bdt);
+                    auto [d_got, g_got] = gdn_gates_native(a_lp, b_lp, bias, rate);
+                    auto [d_ref, g_ref] = gdn_gates_native(mx::astype(a_lp, mx::float32), mx::astype(b_lp, mx::float32), bias, rate);
+                    const bool pass = same(d_got, d_ref) && same(g_got, g_ref);
+                    if (!pass || (m == 70 && adt == mx::float16 && bdt == mx::float16)) {
+                        std::printf("GDN_GATES_LP m=%d a=%s b=%s exact=%d\n",
+                                    m, adt == mx::float16 ? "f16" : "bf16", bdt == mx::float16 ? "f16" : "bf16", int(pass));
+                    }
+                    ok = ok && pass;
+                }
+            }
+        }
+    }
     std::puts(ok ? "MLX_GDN_FUSE_PASS" : "MLX_GDN_FUSE_FAIL");
     return ok ? 0 : 1;
 }
