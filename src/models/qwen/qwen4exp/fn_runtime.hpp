@@ -136,16 +136,26 @@ struct PersistentAlloc { PersistentAlloc() { ++g_persistent; } ~PersistentAlloc(
 // wait for what it queued. Inside a captured layer this becomes a parallel graph branch. The kernels and their inputs
 // are the ones the serial order runs, so the results are the same; only scratch from the bump arena may be written there
 // (nothing is freed or reused before the join). tl_side: the current layer takes these branches (decode_rules side_branches).
+// While a branch is open, pool frees (Device past a full arena) wait for the join: a buffer freed on the calling stream is
+// handed straight to the next allocation there, while the branch may still read or write it (#190: a dedup map built in
+// memory the shared expert's scratch had held was overwritten by its float output -> slot ~1e9 -> illegal address).
+inline thread_local std::vector<void *> * tl_branch_frees = nullptr;
 struct SideBranch {
     cudaStream_t s = nullptr; cudaEvent_t fork_e = nullptr, join_e = nullptr; bool open = false;
+    std::vector<void *> frees;  // pool buffers freed while open: released after the join
     static SideBranch & get() {
         thread_local SideBranch b;
         if (!b.s) { ck(cudaStreamCreateWithFlags(&b.s, cudaStreamNonBlocking));
                     ck(cudaEventCreateWithFlags(&b.fork_e, cudaEventDisableTiming)); ck(cudaEventCreateWithFlags(&b.join_e, cudaEventDisableTiming)); }
         return b;
     }
-    cudaStream_t fork() { ck(cudaEventRecord(fork_e, cudaStreamPerThread)); ck(cudaStreamWaitEvent(s, fork_e, 0)); open = true; return s; }
-    void join() { if (!open) return; ck(cudaEventRecord(join_e, s)); ck(cudaStreamWaitEvent(cudaStreamPerThread, join_e, 0)); open = false; }
+    cudaStream_t fork() { ck(cudaEventRecord(fork_e, cudaStreamPerThread)); ck(cudaStreamWaitEvent(s, fork_e, 0)); open = true; tl_branch_frees = &frees; return s; }
+    void join() {
+        if (!open) return;
+        ck(cudaEventRecord(join_e, s)); ck(cudaStreamWaitEvent(cudaStreamPerThread, join_e, 0)); open = false; tl_branch_frees = nullptr;
+        for (void * q : frees) cudaFreeAsync(q, cudaStreamPerThread);  // ordered after the branch's work
+        frees.clear();
+    }
 };
 inline thread_local bool tl_side = false;
 // --dense-cache-mb: one layer's fp16 dense weight images, dequantised once and reused by every
@@ -326,6 +336,7 @@ template<class T> struct Device {
         if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) { later.emplace_back(p, plain); return; }
         for (auto [q, sync] : later) { if (sync) cudaFree(q); else cudaFreeAsync(q, nullptr); }
         later.clear();
+        if (!plain && tl_branch_frees) { tl_branch_frees->push_back(p); return; }
         if (plain) cudaFree(p); else cudaFreeAsync(p, nullptr);
     }
     void put(const std::vector<T> & v) {
