@@ -68,6 +68,7 @@ int main() {
         for (int c = 0; c < nc; ++c)
             for (int i = 0; i < k; ++i) x[size_t(c) * k + size_t(i)] = __float2half(nd(rng) * (0.6f + 0.5f * float(c + trial % 3)));
         CK(cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaDeviceSynchronize());  // the copy may still be in flight; the kernels below run on another stream
         tqllm_cuda::u4h_matvec(dw4, dsm, dx, da, rows, k, nc, st);
         tqllm_cuda::topk16_big(da, rows, nc, dvals, did, scr, st);
         tqllm_cuda::i8h_rescore_argmax(dw8, dsc, dx, did, k, nc, dtok, st, dex);
@@ -103,6 +104,7 @@ int main() {
         CK(cudaMalloc(&deid, eid.size() * 4)); CK(cudaMalloc(&deex, eex.size() * 4));
         CK(cudaMemcpy(deid, eid.data(), eid.size() * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(deex, eex.data(), eex.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaDeviceSynchronize());
         for (float t : temps) for (float tp : top_ps) for (int tk : top_ks) for (int pen = 0; pen < 2; ++pen) {
             tqllm::SamplingParams sp{t, tp, pen ? 0.8f : 0.f, tk};
             sp.repeat = pen ? 1.2f : 1.f;
