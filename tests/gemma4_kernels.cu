@@ -131,6 +131,7 @@ void test_rmsnorm(std::mt19937 & rng, cudaStream_t stream) {
 
     // 2. Verify zero weight gives exact zero (proves NO +1.0 offset)
     CK(cudaMemset(dw, 0, hw.size() * sizeof(float)));
+    CK(cudaDeviceSynchronize());  // cudaMemset may return before it has run; the kernel below is on another stream
     tqllm_gemma4::rmsnorm_f32w(dx, dw, dy, rows, dim, eps, stream);
     CK(cudaStreamSynchronize(stream));
     CK(cudaMemcpy(hy.data(), dy, hy.size() * sizeof(bf16), cudaMemcpyDeviceToHost));
