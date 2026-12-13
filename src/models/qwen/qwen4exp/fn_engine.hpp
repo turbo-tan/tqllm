@@ -203,7 +203,8 @@ private:
     // sample, so the output follows the target exactly (greedy drafts just lower the acceptance)
     // pos0 >= 0: row i is the draw of output index pos0 + i (its noise is the coupled draft pick's, gumbel.hpp); pos0 < 0: draws
     // with keys of their own (tree nodes, batched slots: exact samples, not coupled to a drafter)
-    std::vector<int> pick(const float * rows, int n, int64_t pos0 = -1);
+    // drafts (one chain: row i follows drafts[0, i)): rows after the first draft that is not the draw are not drawn (-1)
+    std::vector<int> pick(const float * rows, int n, int64_t pos0 = -1, const std::vector<int> * drafts = nullptr);
     // sampled request: the next draft launch for output index `pos` picks by the target's noise (DecodeModel::set_draft_noise)
     void draft_noise(uint32_t pos) {
         S().model_->set_draft_noise(S().temp_ > 0.f, S().seed_, pos, S().temp_, tqllm::flashnext::coupled_draft_log_cut(S().top_k_, S().top_p_));

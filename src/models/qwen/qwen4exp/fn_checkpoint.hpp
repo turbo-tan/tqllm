@@ -995,6 +995,7 @@ public:
         return output.get();
     }
     // GPU-filtered candidate list for temperature > 0 sampling: avoids copying count*V*4 bytes to CPU and running V CPU exp()s.
+    // Always true; out[i] is empty for a row whose candidates did not fit max_cand.
     bool head_filter_exp_device(const float * rows, int count, float temp, float min_p, int max_cand,
                                 std::vector<std::vector<std::pair<float, int>>> & out) const {
         const auto * r = &head_resident();
@@ -1006,15 +1007,15 @@ public:
         tqllm_cuda::logits_filter_exp(output.p, int(V), count, temp, min_p, rmax.p, dp.p, did.p, cnt.p, max_cand, nullptr);
         const auto h_cnt = cnt.get();
         int max_got = 0;
-        for (int i = 0; i < count; ++i) {
-            if (h_cnt[i] <= 0 || h_cnt[i] > max_cand) return false;
-            max_got = std::max(max_got, h_cnt[i]);
-        }
+        // a row with more candidates than max_cand (a flat row: typically the rows after a wrong draft, which the caller
+        // never reads) comes back empty and the caller reads that row's logits itself if it needs it
+        for (int i = 0; i < count; ++i) if (h_cnt[i] > 0 && h_cnt[i] <= max_cand) max_got = std::max(max_got, h_cnt[i]);
         out.assign(size_t(count), {});
         std::vector<float> hp(static_cast<size_t>(max_got));
         std::vector<int> hi(static_cast<size_t>(max_got));
         for (int i = 0; i < count; ++i) {
             const int c = h_cnt[i];
+            if (c <= 0 || c > max_cand) continue;
             ck(cudaMemcpy(hp.data(), dp.p + size_t(i) * max_cand, size_t(c) * sizeof(float), cudaMemcpyDeviceToHost));
             ck(cudaMemcpy(hi.data(), did.p + size_t(i) * max_cand, size_t(c) * sizeof(int), cudaMemcpyDeviceToHost));
             auto & v = out[size_t(i)]; v.resize(size_t(c));

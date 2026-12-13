@@ -26,22 +26,20 @@ void FlashNextEngine::verify(const uint32_t * tokens, int n, uint32_t pos, uint3
     if (next) for (int i = 0; i < n; ++i) next[i] = uint32_t(std::max_element(lg.begin() + long(size_t(i) * V), lg.begin() + long(size_t(i + 1) * V)) - lg.begin() - long(size_t(i) * V));
 }
 
-std::vector<int> FlashNextEngine::pick(const float * rows, int n, int64_t pos0) {
+std::vector<int> FlashNextEngine::pick(const float * rows, int n, int64_t pos0, const std::vector<int> * drafts) {
     auto & checkpoint = *f_.cp;
     if (S().temp_ <= 0.f) return checkpoint.head_argmax_rows(rows, n);
     std::vector<std::vector<std::pair<float, int>>> fast_cands;
-    const bool gpu_ok = checkpoint.head_filter_exp_device(rows, n, S().temp_, 1e-7f, 4096, fast_cands);
-    std::vector<float> lg;
-    size_t V = 0;
-    if (!gpu_ok) { lg = checkpoint.head_logits_device(rows, n); V = lg.size() / size_t(n); }
-    std::vector<int> r(n); std::vector<std::pair<float, int>> cand;
+    checkpoint.head_filter_exp_device(rows, n, S().temp_, 1e-7f, 4096, fast_cands);
+    std::vector<int> r(size_t(n), -1); std::vector<std::pair<float, int>> cand;
     for (int i = 0; i < n; ++i) {
-        if (gpu_ok) {
-            cand = std::move(fast_cands[size_t(i)]);
-        } else {
-            const float * l = lg.data() + size_t(i) * V; float mx = l[0]; for (size_t v = 1; v < V; ++v) mx = std::max(mx, l[v]);
-            cand.clear();
-            for (size_t v = 0; v < V; ++v) { const float p = std::exp((l[v] - mx) / S().temp_); if (p > 1e-9f) cand.push_back({p, int(v)}); }
+        // row i is the draw after drafts[0, i): once a draft was not the draw, the later rows saw the wrong context
+        if (drafts && i > 0 && (i - 1 >= int(drafts->size()) || r[size_t(i - 1)] != (*drafts)[size_t(i - 1)])) break;
+        cand = std::move(fast_cands[size_t(i)]);
+        if (cand.empty()) {  // more candidates than the filter returns (a flat row): this row's logits on the host
+            const auto lg = checkpoint.head_logits_device(rows + size_t(i) * size_t(checkpoint.config.hidden), 1);
+            const size_t V = lg.size(); float mx = lg[0]; for (size_t v = 1; v < V; ++v) mx = std::max(mx, lg[v]);
+            for (size_t v = 0; v < V; ++v) { const float p = std::exp((lg[v] - mx) / S().temp_); if (p > 1e-9f) cand.push_back({p, int(v)}); }
         }
         std::sort(cand.begin(), cand.end(), [](auto a, auto b) { return a.first > b.first; });
         if (S().top_k_ > 0 && int(cand.size()) > S().top_k_) cand.resize(size_t(S().top_k_));
@@ -52,10 +50,10 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, int64_t pos0) 
         // (seed, output index) only, so the draw does not depend on what was drafted (token_sampling.hpp)
         const uint32_t idx = pos0 >= 0 ? uint32_t(pos0 + i) : 0x80000000u + S().loose_draws_++;
         const uint64_t key = tqllm::gumbel_key(S().seed_, idx);
-        double best = -std::numeric_limits<double>::infinity(); r[i] = cand.front().second;
+        double best = -std::numeric_limits<double>::infinity(); r[size_t(i)] = cand.front().second;
         for (auto & c : cand) {
             const double sc = std::log(double(c.first)) + tqllm::gumbel(key, uint32_t(c.second));
-            if (sc > best || (sc == best && c.second < r[i])) { best = sc; r[i] = c.second; }
+            if (sc > best || (sc == best && c.second < r[size_t(i)])) { best = sc; r[size_t(i)] = c.second; }
         }
     }
     return r;
@@ -254,7 +252,8 @@ bool FlashNextEngine::spec_advance() try {
         if (is_chain) {
             auto rows = S().model_->step(tree_toks);
             ph.mark("trunk");
-            std::vector<int> v = pick(rows->p, int(tree_toks.size()));
+            const std::vector<int> chain_drafts(tree_toks.begin() + 1, tree_toks.end());
+            std::vector<int> v = pick(rows->p, int(tree_toks.size()), int64_t(S().out_.size()), &chain_drafts);
             ph.mark("picked");
             int m = 1;
             while (m < int(tree_toks.size()) && v[size_t(m - 1)] == tree_toks[size_t(m)]) ++m;
@@ -408,7 +407,7 @@ bool FlashNextEngine::spec_advance() try {
             v.resize(block.size());
             for (size_t i = 0; i < block.size(); ++i) v[i] = int(S().model_->full_graphs.h_verify_ids[i]);
         } else {
-            v = head ? pick(rows->p, int(block.size()), int64_t(S().out_.size())) : std::vector<int>(block.size());
+            v = head ? pick(rows->p, int(block.size()), int64_t(S().out_.size()), &dr) : std::vector<int>(block.size());
         }
         if (run.head_only) from_head(run, v);
         ph.mark("picked");
