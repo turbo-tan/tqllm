@@ -38,7 +38,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   (a missing wait since 3.1.0; it showed as stale expert rows when another process shared the GPU).
 - Side branches: device buffers freed inside a branch are released at the join, not while the branch may still read
   them (hardening for #190; see Known gaps).
-- Tests: `moe_cpu_pool`, `gemma4-kernels`, `head_sampler` and `expert_cache_drip` no longer race their own setup
+- Tests: `moe_cpu_pool`, `gemma4-kernels` and `head_sampler` no longer race their own setup
   copies when the GPU is shared with another process.
 
 ### Known gaps
