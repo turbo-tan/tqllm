@@ -169,6 +169,8 @@ struct Qwen4FixtureOptions {
     std::string_view ple_shard1_dtype = "";
     size_t ple_shards = 1;
     bool list_tokenizer_sidecars = true;
+    bool use_tiktoken = false;
+    std::string tiktoken_override;
 };
 
 // Emit both storage encodings from the same shapes. Dense weights are synthetic
@@ -192,12 +194,26 @@ public:
             "rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25,"mrope_section":[3,3,2]}
           }
         })";
-        const std::map<std::string, std::string_view> sidecars{
-            {"config.json", config},
-            {"tokenizer.json", R"({"model":{"vocab":{"a":0,"b":1},"merges":[]},"added_tokens":[]})"},
-            {"tokenizer_config.json", R"({"eos_token":"b"})"},
-            {"chat_template.jinja", "{{ messages }}"},
+        std::map<std::string, std::string> sidecars{
+            {"config.json", std::string(config)},
         };
+        if (opt_.use_tiktoken) {
+            // Single bytes ('a'=0,'b'=1,'c'=2,'d'=3,' '=4,0xc3=5,0xa9=6) + multi-byte merges with CRLF endings:
+            // "aa"=8, "ab"=10, "bc"=12, "abc"=15, " c"=18, " cd"=20, "\xc3\xa9"=25.
+            const std::string default_tt =
+                "YQ== 0\r\nYg== 1\r\nYw== 2\r\nZA== 3\r\nIA== 4\r\nww== 5\r\nqQ== 6\r\n"
+                "YWE= 8\r\nYWI= 10\r\nYmM= 12\r\nYWJj 15\r\nIGM= 18\r\nIGNk 20\r\nw6k= 25\r\n";
+            sidecars["tiktoken.model"] = opt_.tiktoken_override.empty() ? default_tt : opt_.tiktoken_override;
+            sidecars["tokenizer_config.json"] =
+                R"({"eos_token":"<|im_end|>","pad_token":"<|endoftext|>","added_tokens_decoder":{)"
+                R"("500":{"content":"<|endoftext|>","special":true},)"
+                R"("501":{"content":"<|im_end|>","special":true},)"
+                R"("502":{"content":"<tool>","special":false}}})";
+        } else {
+            sidecars["tokenizer.json"] = R"({"model":{"vocab":{"a":0,"b":1},"merges":[]},"added_tokens":[]})";
+            sidecars["tokenizer_config.json"] = R"({"eos_token":"b"})";
+            sidecars["chat_template.jinja"] = "{{ messages }}";
+        }
         Fields source_files;
         for (const auto & [name, text] : sidecars) {
             write(fitq / name, text);
