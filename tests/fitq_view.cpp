@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -386,7 +387,7 @@ void check_vision(const fs::path & root, const fs::path & text_only_dir) {
     static constexpr size_t D = 16, FF = 32, H = 2, P = 4, PROJ = 24;
     auto build_vision_dir = [&](const fs::path & dir, std::string_view vision_cfg,
                                 std::string_view preproc = R"({"image_mean":[0.25,0.5,0.75],"image_std":[0.125,0.25,0.5]})",
-                                size_t pos_rows = 4, bool include_tensors = true) {
+                                size_t pos_rows = 4, bool include_tensors = true, bool list_preproc = true) {
         fs::create_directory(dir);
         const std::string cfg = "{\"architectures\":[\"Qwen4MoeForConditionalGeneration\"],\"vision_config\":" +
                                 std::string(vision_cfg) + "}";
@@ -394,8 +395,10 @@ void check_vision(const fs::path & root, const fs::path & text_only_dir) {
         Fields source_files{{"config.json", object({{"bytes", std::to_string(cfg.size())}, {"sha256", quote(sha256(cfg))}})}};
         if (!preproc.empty()) {
             write(dir / "preprocessor_config.json", preproc);
-            source_files["preprocessor_config.json"] =
-                object({{"bytes", std::to_string(preproc.size())}, {"sha256", quote(sha256(preproc))}});
+            if (list_preproc) {
+                source_files["preprocessor_config.json"] =
+                    object({{"bytes", std::to_string(preproc.size())}, {"sha256", quote(sha256(preproc))}});
+            }
         }
         struct Pending { Fields fields, parts; };
         std::map<std::string, Pending> pending;
@@ -537,6 +540,148 @@ void check_vision(const fs::path & root, const fs::path & text_only_dir) {
     bad_case("fitq-vis-pp-arr", ok_cfg, "[]", 4, true, "preprocessor_config.json");
     bad_case("fitq-vis-std-uf", ok_cfg, R"({"image_mean":[0.5,0.5,0.5],"image_std":[1e-50,0.5,0.5]})", 4, true, "image_std");
     bad_case("fitq-vis-mean-ovf", ok_cfg, R"({"image_mean":[1e300,0.5,0.5],"image_std":[0.5,0.5,0.5]})", 4, true, "image_mean");
+
+    // Unlisted preprocessor_config.json falls back to folder file; listed & tampered one is refused by SHA-256.
+    const auto vis_unlisted = root / "fitq-vision-unlisted-pp";
+    build_vision_dir(vis_unlisted, ok_cfg, R"({"image_mean":[0.125,0.25,0.375],"image_std":[0.25,0.5,0.75]})", 4, true, false);
+    const GgufFile fu = fitq_open_vision(vis_unlisted.string());
+    check(fu.kv.at("clip.vision.image_mean").arr == std::vector<double>({0.125, 0.25, 0.375}) &&
+          fu.kv.at("clip.vision.image_std").arr == std::vector<double>({0.25, 0.5, 0.75}), "unlisted vision preprocessor");
+    auto bad_pp = read(vis_dir / "preprocessor_config.json");
+    bad_pp[bad_pp.find('7')] = '6';
+    write(vis_dir / "preprocessor_config.json", bad_pp);
+    refuses("meta.source_files.preprocessor_config.json.sha256", [&] { (void)fitq_open_vision(vis_dir.string()); });
+}
+
+void check_table_encodings(const fs::path & root) {
+    // 1. int8row sharded PLE + unlisted tokenizer.json / chat_template.jinja (aktor-lab v1.0.3 layout).
+    {
+        const auto fdir = root / "fitq-int8ple", hdir = root / "hf-int8ple";
+        const Qwen4Fixture fx(fdir, hdir, {.ple_kind = "int8row", .ple_shards = 2, .list_tokenizer_sidecars = false});
+        const MappedGguf model(fdir.string());
+        const auto & f = model.file();
+        check(f.kv.at("tokenizer.chat_template").str == "{{ messages }}", "unlisted chat_template.jinja loaded");
+        check(f.kv.at("tokenizer.ggml.tokens").strs.size() == 512, "unlisted tokenizer.json loaded");
+        const auto & ple = f.tensors.at("per_layer_token_embd.weight");
+        check(ple.type == GGML_FITQ_INT8ROW && ple.ne == Shape{64, 16}, "int8row sharded PLE metadata");
+        check(model.gather_rows("per_layer_token_embd.weight", {}).empty(), "empty PLE gather");
+        const auto got = model.gather_rows("per_layer_token_embd.weight", {0, 3, 7, 8, 11, 15});
+        check(got.size() == 6 * 64, "int8row PLE gather size");
+        const size_t expect[] = {0, 3, 7, 3, 6, 10};
+        for (size_t i = 0; i < 6; ++i) {
+            const float scale = (expect[i] % 2) ? 2.0f : 1.0f;
+            for (size_t c = 0; c < 64; ++c)
+                check(got[i * 64 + c] == scale * float((expect[i] + c) % 16), "int8row PLE gather value");
+        }
+        // Multi-threaded gather path (>= 256 rows) across both positioned shards.
+        std::vector<uint64_t> many(300);
+        for (size_t i = 0; i < many.size(); ++i) many[i] = i % 16;
+        const auto mt = model.gather_rows("per_layer_token_embd.weight", many);
+        check(mt.size() == many.size() * 64, "multithreaded PLE gather size");
+        for (size_t i = 0; i < many.size(); ++i) {
+            const size_t row = size_t(many[i]);
+            const size_t idx = row < 8 ? row : (row - 8) + 3;
+            const float scale = (idx % 2) ? 2.0f : 1.0f;
+            for (size_t c = 0; c < 64; ++c)
+                check(mt[i * 64 + c] == scale * float((idx + c) % 16), "multithreaded PLE gather value");
+        }
+        refuses("out of range", [&] { (void)model.gather_rows("per_layer_token_embd.weight", {16}); });
+        // Listed sidecars remain SHA-256 verified.
+        auto broken = read(fdir / "tokenizer_config.json");
+        broken[broken.find('b')] = 'a';
+        write(fdir / "tokenizer_config.json", broken);
+        refuses("meta.source_files.tokenizer_config.json.sha256", [&] { MappedGguf bad(fdir.string()); });
+    }
+
+    // 2. packedrow token_embd.weight (fitq --table t4).
+    {
+        const auto fdir = root / "fitq-packedemb", hdir = root / "hf-packedemb";
+        const Qwen4Fixture fx(fdir, hdir, {.embed_kind = "packedrow"});
+        const fitq::File reader(fdir);
+        const MappedGguf model(fdir.string());
+        check(model.file().tensors.at("token_embd.weight").type == GGML_FITQ_PACKEDROW, "packedrow embed type");
+        const auto got = model.gather_rows("token_embd.weight", {0, 1, 7});
+        const auto & rec = reader.record(reader.names().at("embedding"));
+        std::vector<float> ref(256);
+        const uint64_t rows[] = {0, 1, 7};
+        for (size_t i = 0; i < 3; ++i) {
+            fitq::decode_row(rec, rows[i], ref);
+            check(std::ranges::equal(std::span<const float>(got).subspan(i * 256, 256), ref), "packedrow embed gather");
+        }
+    }
+
+    // 3. exact BF16, F16 (incl. negative and subnormal), and F32 for both embed_tokens and sharded PLE.
+    struct ExactCase {
+        const char * tag;
+        const char * dtype;
+        uint32_t ggml;
+        float (*expected)(size_t idx);
+    };
+    const ExactCase exact_cases[] = {
+        {"bf16", "BF16", GGML_BF16, [](size_t idx) { return float(int(idx % 16) - 4) * 0.5f; }},
+        {"f16", "F16", GGML_F16, [](size_t idx) {
+            static constexpr float kVals[] = {0.f, 0.5f, -0.5f, 1.f, -1.f, 1.f / 16777216.f, 1.5f, 2.f};
+            return kVals[idx % std::size(kVals)];
+        }},
+        {"f32", "F32", GGML_F32, [](size_t idx) { return float(int(idx % 16) - 4) * 0.25f; }},
+    };
+    for (const auto & c : exact_cases) {
+        const auto fdir = root / (std::string("fitq-exact-") + c.tag);
+        const auto hdir = root / (std::string("hf-exact-") + c.tag);
+        const Qwen4Fixture fx(fdir, hdir, {.embed_kind = "exact", .ple_kind = "exact", .table_dtype = c.dtype, .ple_shards = 2});
+        const MappedGguf model(fdir.string());
+        check(model.file().tensors.at("token_embd.weight").type == c.ggml, std::string("exact embed type ") + c.tag);
+        check(model.file().tensors.at("per_layer_token_embd.weight").type == c.ggml, std::string("exact PLE type ") + c.tag);
+        const auto eg = model.gather_rows("token_embd.weight", {0, 5, 7});
+        const size_t erows[] = {0, 5, 7};
+        for (size_t i = 0; i < 3; ++i)
+            for (size_t col = 0; col < 256; ++col)
+                check(eg[i * 256 + col] == c.expected(erows[i] + col), std::string("exact embed gather ") + c.tag);
+        const auto pg = model.gather_rows("per_layer_token_embd.weight", {0, 5, 8, 13});
+        const size_t pidx[] = {0, 5, 3, 8};
+        for (size_t i = 0; i < 4; ++i)
+            for (size_t col = 0; col < 64; ++col)
+                check(pg[i * 64 + col] == c.expected(pidx[i] + col), std::string("exact PLE gather ") + c.tag);
+    }
+
+    // 4. Direct decode_exact_row F16 edge bits (-0.0, -2^-24, +Inf, -Inf, NaN) and decoder refusals.
+    {
+        fitq::Record f16_rec;
+        f16_rec.name = "edge_f16";
+        f16_rec.kind = "exact";
+        f16_rec.dtype = "F16";
+        f16_rec.shape = {1, 5};
+        const uint16_t bits[5] = {0x8000, 0x8001, 0x7c00, 0xfc00, 0x7e00};
+        uint8_t bytes[10];
+        std::memcpy(bytes, bits, sizeof bytes);
+        float out[5] = {};
+        fitq::decode_exact_row(f16_rec, bytes, out);
+        check(out[0] == 0.f && std::signbit(out[0]), "F16 -0.0");
+        check(out[1] == -1.f / 16777216.f, "F16 -2^-24 subnormal");
+        check(std::isinf(out[2]) && !std::signbit(out[2]), "F16 +Inf");
+        check(std::isinf(out[3]) && std::signbit(out[3]), "F16 -Inf");
+        check(std::isnan(out[4]), "F16 NaN");
+        refuses("wrong F16 row byte count", [&] { fitq::decode_exact_row(f16_rec, std::span<const uint8_t>(bytes, 9), out); });
+        f16_rec.dtype = "I64";
+        refuses("expected exact BF16, F16, or F32", [&] { fitq::decode_exact_row(f16_rec, bytes, out); });
+        f16_rec.kind = "int8row";
+        refuses("expected a 2-D exact table", [&] { fitq::decode_exact_row(f16_rec, bytes, out); });
+        refuses("wrong int8row byte count", [&] {
+            fitq::decode_int8_row(f16_rec, std::span<const uint8_t>(bytes, 1), std::span<const uint8_t>(bytes, 5), out);
+        });
+    }
+
+    // 5. Mixed-kind and mixed-dtype PLE shards must be refused cleanly.
+    {
+        const auto fdir = root / "fitq-mixed-kind", hdir = root / "hf-mixed-kind";
+        const Qwen4Fixture fx(fdir, hdir, {.ple_kind = "int8row", .ple_shard1_kind = "packedrow", .ple_shards = 2});
+        refuses("inconsistent row table kind or width", [&] { MappedGguf bad(fdir.string()); });
+    }
+    {
+        const auto fdir = root / "fitq-mixed-dtype", hdir = root / "hf-mixed-dtype";
+        const Qwen4Fixture fx(fdir, hdir, {.ple_kind = "exact", .table_dtype = "BF16", .ple_shard1_dtype = "F32", .ple_shards = 2});
+        refuses("inconsistent row table kind or width", [&] { MappedGguf bad(fdir.string()); });
+    }
 }
 
 } // namespace
@@ -554,6 +699,7 @@ int main() try {
     check_sidecars(fitq_dir);
     check_config_shapes(temp.path);
     check_vision(temp.path, fitq_dir);
+    check_table_encodings(temp.path);
     if (const char * dir = std::getenv("FITQ_MODEL_DIR"); dir && *dir) real_check(dir);
     else std::cout << "FITQ_MODEL_DIR unset: real folder check skipped\n";
     std::cout << "fitq-view: " << model.file().tensors.size() << " synthetic tensors OK\n";

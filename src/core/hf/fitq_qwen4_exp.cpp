@@ -123,8 +123,13 @@ uint8_t matrix_code(const Record & r) {
 }
 
 struct GatherTable {
+    struct Shard {
+        Record rec;
+        uint64_t scale_off = 0, payload_off = 0;
+        size_t stride = 0;
+    };
     std::shared_ptr<const Source> source;
-    std::vector<Record> shards;
+    std::vector<Shard> shards;
     std::vector<uint64_t> starts;
 };
 
@@ -155,7 +160,7 @@ private:
                       bool conv = false, bool flatten = false) const;
     GgufTensor vision_f32(const std::string & name, std::initializer_list<size_t> expected) const;
     GgufTensor bank(std::vector<Matrix> slices, const std::string & name) const;
-    GgufTensor gather(const std::vector<const Record *> & records, uint32_t type) const;
+    GgufTensor gather(const std::vector<const Record *> & records, bool positioned) const;
     void block(const HfFolder & h, const std::string & src, const std::string & dest, bool attention, bool mtp);
     void ple(const HfFolder & h, const std::string & src, const std::string & dest);
 };
@@ -275,31 +280,47 @@ GgufTensor FitqView::bank(std::vector<Matrix> slices, const std::string & name) 
     return t;
 }
 
-GgufTensor FitqView::gather(const std::vector<const Record *> & records, uint32_t type) const {
+GgufTensor FitqView::gather(const std::vector<const Record *> & records, bool positioned) const {
     if (records.empty()) bad("row table", "missing shards");
-    const std::string_view kind = type == GGML_FITQ_INT8ROW ? "int8row" : "packedrow";
+    const std::string & kind = records.front()->kind;
+    const std::string & dtype = records.front()->dtype;
+    uint32_t type = 0;
+    if (kind == "int8row") type = GGML_FITQ_INT8ROW;
+    else if (kind == "packedrow") type = GGML_FITQ_PACKEDROW;
+    else if (kind == "exact" && dtype == "BF16") type = GGML_BF16;
+    else if (kind == "exact" && dtype == "F16") type = GGML_F16;
+    else if (kind == "exact" && dtype == "F32") type = GGML_F32;
+    else bad(records.front()->name, "unsupported row table kind or dtype");
+
     auto table = std::make_shared<GatherTable>();
     table->source = source_;
     uint64_t rows = 0, cols = 0;
     GgufTensor t;
     t.type = type;
     for (const auto * r : records) {
-        if (r->kind != kind || (cols && cols != r->shape[1])) bad(r->name, "inconsistent row table kind or width");
+        if (r->shape.size() != 2 || !r->shape[0] || !r->shape[1] || r->kind != kind ||
+            (kind == "exact" && r->dtype != dtype) || (cols && cols != r->shape[1]))
+            bad(r->name, "inconsistent row table kind or width");
         cols = r->shape[1];
         table->starts.push_back(rows);
         rows += r->shape[0];
-        table->shards.push_back(source_->row_table(*r, type == GGML_FITQ_INT8ROW));
+        GatherTable::Shard shard{source_->row_table(*r, !positioned)};
+        const auto & payload = shard.rec.parts.at(kind == "exact" ? "data" : kind == "packedrow" ? "streams" : "u8");
+        shard.payload_off = payload.offset();
+        shard.stride = payload.size() / shard.rec.shape[0];
+        if (kind != "exact") shard.scale_off = shard.rec.parts.at("scale").offset();
+        table->shards.push_back(std::move(shard));
         for (const auto & [_, p] : r->parts) t.bytes += p.size();
     }
     t.ne = {cols, rows};
-    const auto reader = type == GGML_FITQ_PACKEDROW ? std::make_shared<os::ReadFile>(u8_path(source_->path)) : nullptr;
+    const auto reader = positioned ? std::make_shared<os::ReadFile>(u8_path(source_->path)) : nullptr;
     if (reader) {
-        if (!reader->ok()) bad(u8_path(source_->path), "cannot open packed rows for positioned reads");
+        if (!reader->ok()) bad(u8_path(source_->path), "cannot open row table for positioned reads");
         reader->advise_random();
     }
-    t.gather = [table, reader, cols, rows](const std::vector<uint64_t> & want, float * out) {
+    t.gather = [table, reader, kind, cols, rows](const std::vector<uint64_t> & want, float * out) {
         auto run_range = [&](size_t begin, size_t end) {
-            std::vector<uint8_t> packed;
+            std::vector<uint8_t> buf;
             for (size_t i = begin; i < end; ++i) {
                 const auto row = want[i];
                 if (row >= rows) bad("row table", "row out of range");
@@ -308,19 +329,27 @@ GgufTensor FitqView::gather(const std::vector<const Record *> & records, uint32_
                 const auto local = row - table->starts[k];
                 const std::span<float> output(out + i * cols, size_t(cols));
                 if (!reader) {
-                    fitq::decode_row(shard, local, output);
+                    if (kind == "exact") {
+                        fitq::decode_exact_row(shard.rec, shard.rec.part("data").subspan(local * shard.stride, shard.stride), output);
+                    } else {
+                        fitq::decode_row(shard.rec, local, output);
+                    }
                     continue;
                 }
-                const auto & stream = shard.parts.at("streams");
-                const auto & scales = shard.parts.at("scale");
-                const size_t stride = stream.size() / shard.shape[0];
-                packed.resize(stride);
+                buf.resize(shard.stride);
+                if (kind == "exact") {
+                    if (reader->read_at(buf.data(), shard.stride, shard.payload_off + local * shard.stride) != int64_t(shard.stride))
+                        bad(shard.rec.name, "short read of exact row");
+                    fitq::decode_exact_row(shard.rec, buf, output);
+                    continue;
+                }
                 uint8_t scale[2];
-                if (reader->read_at(scale, sizeof scale, scales.offset() + local * sizeof scale) != sizeof scale)
-                    bad(shard.name, "short read of packedrow scale");
-                if (reader->read_at(packed.data(), stride, stream.offset() + local * stride) != int64_t(stride))
-                    bad(shard.name, "short read of packedrow stream");
-                fitq::decode_packed_row(shard, scale, packed, output);
+                if (reader->read_at(scale, sizeof scale, shard.scale_off + local * sizeof scale) != sizeof scale)
+                    bad(shard.rec.name, "short read of row table scale");
+                if (reader->read_at(buf.data(), shard.stride, shard.payload_off + local * shard.stride) != int64_t(shard.stride))
+                    bad(shard.rec.name, "short read of row table payload");
+                if (kind == "packedrow") fitq::decode_packed_row(shard.rec, scale, buf, output);
+                else fitq::decode_int8_row(shard.rec, scale, buf, output);
             }
         };
         const size_t n = want.size();
@@ -510,7 +539,7 @@ void FitqView::ple(const HfFolder & h, const std::string & s, const std::string 
     }
     if (const auto * count = h.config().get("split_ngram_parts"); count && count->num != double(shards.size()))
         bad(p, "n-gram shard count differs from config");
-    auto table = gather(shards, GGML_FITQ_PACKEDROW);
+    auto table = gather(shards, true);
     out_.kv["qwen4exp.embedding_length_per_layer_input"].num = double(table.ne[0]);
     t["per_layer_token_embd.weight"] = std::move(table);
     for (const auto & [from, to] : {std::pair{"layer_multipliers", "layer_multipliers"},
@@ -542,7 +571,7 @@ void FitqView::map(const HfFolder & h) {
     if (head_rec.shape.size() != 2 || head_rec.shape[1] != hidden || head_rec.shape[0] < vocab)
         bad(head_rec.name, "head shape differs from config");
     auto & t = out_.tensors;
-    t["token_embd.weight"] = gather({&embedding}, GGML_FITQ_INT8ROW);
+    t["token_embd.weight"] = gather({&embedding}, false);
     t["output.weight"] = weight(names.at("head"));
     const std::string & prefix = names.at("layers");
     if (!prefix.ends_with("layers.")) bad(prefix, "expected a layers prefix");
@@ -673,8 +702,8 @@ void FitqView::map_vision(const HfFolder & h) {
     out_.kv["clip.vision.spatial_merge_size"].num = double(merge);
     out_.kv["clip.vision.attention.layer_norm_epsilon"].num = eps;
 
-    if (file_.source_files().contains("preprocessor_config.json")) {
-        const std::string text = file_.read_source_file("preprocessor_config.json");
+    if (hf_has_sidecar(h.dir(), &file_, "preprocessor_config.json")) {
+        const std::string text = hf_read_sidecar(h.dir(), &file_, "preprocessor_config.json");
         const Json pp_json = Parser(text).parse();
         if (pp_json.kind != Json::Object) bad("preprocessor_config.json", "expected a JSON object");
         auto load_rgb3 = [&](const char * key, const char * dst, bool positive) {
