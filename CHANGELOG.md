@@ -3,6 +3,14 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Fixed
+- Flash-Next (Qwen4 and the other Flash-Next models) ignored `presence_penalty` (request field and
+  `--presence-penalty`): the sampler now subtracts it from every candidate seen in the last 64 output tokens, as the other
+  engines do, drafts of the verify block included, so speculative decoding stays exact. `TQFN_PRESENCE_LASTN=0` uses the
+  whole output instead.
+
 ## 3.2.0 (2026-12-13)
 
 ### New
