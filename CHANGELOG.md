@@ -34,9 +34,18 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 
 ### Fixed
 - Qwen4 image prompts: the speculative QSA look-ahead no longer prepares M-RoPE rows past the end of the table, which could crash (#200).
+- Expert cache: a miss copy issued on the cache's own stream is now ordered before readers on the per-thread stream
+  (a missing wait since 3.1.0; it showed as stale expert rows when another process shared the GPU).
+- Side branches: device buffers freed inside a branch are released at the join, not while the branch may still read
+  them (hardening for #190; see Known gaps).
+- Tests: `moe_cpu_pool`, `gemma4-kernels`, `head_sampler` and `expert_cache_drip` no longer race their own setup
+  copies when the GPU is shared with another process.
 
 ### Known gaps
 - Nemotron-H and Muse Glimmer prefill on long prompts is slower than llama.cpp on the same K-quant file (numbers above).
+- FITQ: tested with `needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw` (RTX 3090; plain, `--mtp`, vision). Packs with a
+  per-layer n-gram embedding row table (for example `aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw` v1.0.3) are refused at load.
+- #190 (rare crash with `--mtp` on Qwen4) is not reproduced in our soak on either build, so it stays open.
 
 ### Credits
 Thanks to @fdematos (FITQ, #195-#200) and @jajmangold (#201, #202) for their pull requests; FITQ itself (format,
