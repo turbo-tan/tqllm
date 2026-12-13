@@ -450,7 +450,7 @@ void synthetic_check() {
         auto q = stored_rows(r, p.streams, 0, rows);
         check_dense(d, p, q, "t4 cols=6144 rot_in=128", fixed_inputs(cols, 5), 5);
     }
-    for (int rot : {2048, 4096}) {
+    for (int rot : {2048, 4096, 8192}) {
         constexpr int rows = 128;
         constexpr uint8_t code = 4;  // t4 with MTP-width input rotation
         const auto raw = synthetic(code, rows, rot, rot, 128);
@@ -460,8 +460,22 @@ void synthetic_check() {
         r.code = names[code];
         r.shape = {rows, size_t(rot)};
         const Dense d(GGML_FITQ_T4, raw, rows, rot);
+        check(!d.format.a8_input_key(raw.data(), raw.size()).empty(),
+              "dense a8_input_key must accept rot_in=" + std::to_string(rot));
         auto q = stored_rows(r, p.streams, 0, rows);
         check_dense(d, p, q, "t4 rot_in=" + std::to_string(rot), fixed_inputs(rot, 5), 5);
+        std::vector<float> original(size_t(rows) * rot);
+        decode_mat_original(code, raw, rows, rot, original.data());
+        check_dequant(d.mat, original, "t4 rot_in=" + std::to_string(rot));
+    }
+    {
+        auto bad = synthetic(4, 128, 8192, 16384, 128);
+        check(weight_format(GGML_FITQ_T4)->a8_input_key(bad.data(), bad.size()).empty(),
+              "dense a8_input_key must refuse rot_in_log2 > 13");
+        bool refused = false;
+        try { (void) Dense(GGML_FITQ_T4, bad, 128, 8192); }
+        catch (const std::runtime_error & e) { refused = std::string(e.what()).find("rot_in_log2") != std::string::npos; }
+        check(refused, "dense load must refuse rot_in_log2 > 13");
     }
     {
         // Plain8 draft-vocab sub-head via WeightFormat::slice_host_rows: must match full head bit-for-bit.

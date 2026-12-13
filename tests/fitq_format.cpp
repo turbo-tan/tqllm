@@ -8,6 +8,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -780,6 +781,52 @@ void packed_payload_roundtrip(const fs::path & vectors) {
                 }
             }
         }
+    }
+
+    // rot_in = 8192 (rot_in_log2 = 13) matches the A8 kernel width cap cols <= 8192; rot_in_log2 = 14 is refused.
+    {
+        constexpr size_t rows = 16, cols = 8192;
+        tqllm::FitqMat hdr{};
+        hdr.code = tqllm::kFitqCodePlain8;
+        hdr.rot_in_log2 = 13;
+        hdr.flags = 2;
+        hdr.rows = uint32_t(rows);
+        hdr.cols = uint32_t(cols);
+        hdr.sign_bytes = uint32_t(cols / 8);
+        hdr.row_scale_bytes = uint32_t(rows * 2);
+        hdr.stream_bytes = uint32_t(rows * cols);
+        std::vector<char> raw(sizeof hdr + hdr.sign_bytes + hdr.row_scale_bytes + hdr.stream_bytes, 0);
+        std::memcpy(raw.data(), &hdr, sizeof hdr);
+        uint32_t seed = 0x13579bdfu;
+        for (size_t i = 0; i < hdr.sign_bytes; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            raw[sizeof hdr + i] = char(seed >> 24);
+        }
+        std::vector<uint8_t> in_signs(cols);
+        unpack_signs({reinterpret_cast<const uint8_t *>(raw.data() + sizeof hdr), hdr.sign_bytes}, in_signs);
+        const uint16_t one_f16 = 0x3c00u;
+        for (size_t r = 0; r < rows; ++r)
+            std::memcpy(raw.data() + sizeof hdr + hdr.sign_bytes + 2 * r, &one_f16, sizeof one_f16);
+        const size_t stream_off = sizeof hdr + hdr.sign_bytes + hdr.row_scale_bytes;
+        std::vector<float> expected(rows * cols), got(rows * cols);
+        std::vector<double> row_d(cols);
+        for (size_t r = 0; r < rows; ++r) {
+            for (size_t c = 0; c < cols; ++c) {
+                seed = seed * 1664525u + 1013904223u;
+                const uint8_t q = uint8_t(seed >> 24);
+                raw[stream_off + r * cols + c] = char(q);
+                row_d[c] = double(float(q) - 128.0f);
+            }
+            rotate(row_d, cols, in_signs, Rotation::inverse);
+            for (size_t c = 0; c < cols; ++c) expected[r * cols + c] = float(row_d[c]);
+        }
+        decode_mat_original(tqllm::kFitqCodePlain8, raw, int64_t(rows), int64_t(cols), got.data());
+        check(got == expected, "decode_mat_original rot_in=8192 differs from reference");
+        hdr.rot_in_log2 = 14;
+        std::memcpy(raw.data(), &hdr, sizeof hdr);
+        refuses("header", [&] {
+            decode_mat_original(tqllm::kFitqCodePlain8, raw, int64_t(rows), int64_t(cols), got.data());
+        });
     }
 
     // Physical GGUF files must refuse internal FITQ type IDs before any host dequant read.

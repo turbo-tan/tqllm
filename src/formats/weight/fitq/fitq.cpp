@@ -203,9 +203,9 @@ FitqMat checked_header(std::span<const char> raw, uint32_t type, int rows, int c
     if (rows <= 0 || hdr.rows != uint32_t(rows) || ((!plain8 || expert) && rows % 16)) invalid("rows");
     if (cols <= 0 || hdr.cols != uint32_t(cols) || cols % 16) invalid("cols");
     if (cols > 8192) throw std::runtime_error("FITQ: cols > 8192 not supported by A8 kernels");
-    if (hdr.rot_in_log2 > 12 || cols % (1 << hdr.rot_in_log2)) invalid("rot_in_log2");
+    if (hdr.rot_in_log2 > kFitqMaxRotInLog2 || cols % (1 << hdr.rot_in_log2)) invalid("rot_in_log2");
     if (expert && hdr.rot_in_log2 == 0) invalid("rot_in_log2 (identity-rotation experts require A16)");
-    if (hdr.rot_out_log2 > (expert ? 7 : 12) || rows % (1 << hdr.rot_out_log2)) invalid("rot_out_log2");
+    if (hdr.rot_out_log2 > (expert ? 7 : kFitqMaxRotOutLog2) || rows % (1 << hdr.rot_out_log2)) invalid("rot_out_log2");
     if (expert ? hdr.slot_bytes != raw.size() || hdr.slot_bytes % 64 : hdr.slot_bytes != 0) invalid("slot_bytes");
     for (uint32_t r : hdr.reserved) if (r != 0) invalid("reserved");
     const bool sign_in = hdr.rot_in_log2 != 0, sign_out = hdr.rot_out_log2 != 0;
@@ -302,7 +302,7 @@ public:
         std::memcpy(&hdr, raw.data(), sizeof hdr);
         if (hdr.magic != FitqSlot{}.magic) invalid("magic");
         if (cols <= 0 || hdr.cols != uint32_t(cols) || cols > 8192 || cols % 16) invalid("cols");
-        if (hdr.rot_in_log2 == 0 || hdr.rot_in_log2 > 12 || cols % (1 << hdr.rot_in_log2)) invalid("rot_in_log2");
+        if (hdr.rot_in_log2 == 0 || hdr.rot_in_log2 > kFitqMaxRotInLog2 || cols % (1 << hdr.rot_in_log2)) invalid("rot_in_log2");
         const size_t expected_signs = input_sign_bytes(cols, hdr.rot_in_log2);
         if (hdr.sign_bytes != expected_signs) invalid("sign_bytes");
         const size_t desc_bytes = sizeof hdr + expected_signs;
@@ -315,7 +315,7 @@ public:
     }
     void act_a8(const Mat & m, const float * x, int n, int cols, A8Act out, cudaStream_t s) const override {
         check_expert_support();
-        if (m.p || !m.meta || m.layout == 0 || m.layout > 12 || m.cols <= 0 || m.cols % (1u << m.layout))
+        if (m.p || !m.meta || m.layout == 0 || m.layout > kFitqMaxRotInLog2 || m.cols <= 0 || m.cols % (1u << m.layout))
             throw std::runtime_error("FITQ experts: act_a8 requires a shared-input descriptor from load_a8_input");
         if (cols != m.cols || n < 0) throw std::runtime_error("FITQ experts: activation shape differs");
         if (n) {
@@ -425,7 +425,7 @@ public:
         FitqMat hdr{};
         std::memcpy(&hdr, raw, sizeof hdr);
         if (hdr.magic != FitqMat{}.magic || hdr.code != code() || hdr.slot_bytes != 0 ||
-            hdr.rot_in_log2 == 0 || hdr.rot_in_log2 > 12) return {};
+            hdr.rot_in_log2 == 0 || hdr.rot_in_log2 > kFitqMaxRotInLog2) return {};
         if (hdr.cols == 0 || hdr.cols > 8192 || (hdr.cols & 15u) || (hdr.cols % (1u << hdr.rot_in_log2))) return {};
         const size_t expected_signs = input_sign_bytes(int(hdr.cols), hdr.rot_in_log2);
         if (hdr.sign_bytes != expected_signs || bytes < sizeof(FitqMat) + expected_signs) return {};
