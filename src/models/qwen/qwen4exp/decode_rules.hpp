@@ -1954,4 +1954,15 @@ inline const char * fitq_admission_error(const FitqAdmission & a) {
     if (a.unsupported_manifest) return "FITQ does not support hot/cold expert manifests or loop adapters; serve the FITQ folder directly";
     return nullptr;
 }
+// presence_penalty window (FlashNextEngine::pick): is tok among the last lastn tokens in front of verify row `row`?
+// Those tokens are the output tail `win` (the last min(lastn, output) tokens before row 0) followed by the drafts
+// block[1..row] (block[0] is the last output token, already in win). A window shorter than the block keeps only the
+// last lastn drafts. lastn == 0 is the whole-output window: every draft counts and the caller checks the output.
+// block may be null when row == 0.
+inline bool presence_window_has(const std::vector<int> & win, const int * block, int row, int lastn, int tok) {
+    for (int j = lastn > 0 ? std::max(1, row - lastn + 1) : 1; j <= row; ++j) if (block[j] == tok) return true;
+    if (lastn <= 0) return false;
+    const int drop = std::min(int(win.size()), std::max(0, int(win.size()) + row - lastn));
+    return std::find(win.begin() + drop, win.end(), tok) != win.end();
+}
 }  // namespace tqllm::flashnext

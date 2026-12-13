@@ -1409,6 +1409,28 @@ int main() {
                   "graph_prepare_rope_last stays strictly inside mrope_table_positions for all valid decode/verify steps");
         }
     }
+    {   // presence_penalty window: the last lastn tokens in front of a verify row (output tail, then the drafts)
+        const std::vector<int> win{11, 12, 13, 14};           // output tail, lastn = 4
+        const int block[] = {14, 21, 22, 23, 24, 25, 26};     // block[0] = last output token, then six drafts
+        check(presence_window_has(win, nullptr, 0, 4, 11) && !presence_window_has(win, nullptr, 0, 4, 21),
+              "presence window: row 0 sees the output tail only");
+        check(presence_window_has(win, block, 2, 4, 13) && !presence_window_has(win, block, 2, 4, 12) &&
+              presence_window_has(win, block, 2, 4, 21) && !presence_window_has(win, block, 2, 4, 23),
+              "presence window: row 2 = two output tokens and drafts 1..2, never a later draft");
+        check(!presence_window_has(win, block, 4, 4, 14) && presence_window_has(win, block, 4, 4, 21),
+              "presence window: row == lastn holds drafts only");
+        // a block longer than the window: the oldest drafts leave it too (and nothing is read in front of win)
+        check(!presence_window_has(win, block, 6, 4, 21) && !presence_window_has(win, block, 6, 4, 22) &&
+              presence_window_has(win, block, 6, 4, 23) && presence_window_has(win, block, 6, 4, 26) &&
+              !presence_window_has(win, block, 6, 4, 14),
+              "presence window: row > lastn keeps the last lastn drafts only");
+        check(presence_window_has({}, block, 6, 1, 26) && !presence_window_has({}, block, 6, 1, 25),
+              "presence window: lastn 1 with no output yet");
+        // whole-output window (lastn 0): every draft in front of the row counts, the output is the caller's lookup
+        check(presence_window_has({}, block, 6, 0, 21) && !presence_window_has({}, block, 2, 0, 23) &&
+              !presence_window_has({}, block, 6, 0, 14) && !presence_window_has({}, nullptr, 0, 0, 14),
+              "presence window: lastn 0 counts all drafts in front of the row");
+    }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

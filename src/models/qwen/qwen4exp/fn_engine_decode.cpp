@@ -41,11 +41,9 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
         const auto & o = S().out_;
         win.assign(o.end() - long(std::min(o.size(), size_t(lastn))), o.end());
     }
-    auto penalized = [&](int row, int tok) {
-        for (int j = 1; j <= row; ++j) if (block[j] == tok) return true;  // drafts before this row
-        if (lastn == 0) return size_t(tok) < S().pen_seen_.size() && S().pen_seen_[size_t(tok)] != 0;
-        const int drop = std::max(0, int(win.size()) + row - lastn);  // the window slides over the drafts too
-        return std::find(win.begin() + drop, win.end(), tok) != win.end();
+    auto penalized = [&](int row, int tok) {  // the window slides over the drafts in front of the row too
+        if (presence_window_has(win, block, row, lastn, tok)) return true;
+        return lastn == 0 && size_t(tok) < S().pen_seen_.size() && S().pen_seen_[size_t(tok)] != 0;
     };
     std::vector<std::vector<std::pair<float, int>>> fast_cands;
     const bool gpu_ok = checkpoint.head_filter_exp_device(rows, n, S().temp_, 1e-7f, 4096, fast_cands);
