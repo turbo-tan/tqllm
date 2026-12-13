@@ -1037,6 +1037,14 @@ inline bool draft_head_as_q4_0(uint32_t gguf_type) {
            gguf_type == 13 || gguf_type == 14;
 }
 
+// Coupled draft pick (sampled requests, fn_coupled_pick): the draft head keeps the tokens whose probability is at least this
+// share of its top token's before the Gumbel argmax, standing in for the target's top-k / top-p cut (a draft outside the
+// target's kept set can never be its draw). ln of the share; no cut (every token competes) for a whole-vocabulary request.
+// The cut only changes how often a draft is kept, never the output's distribution.
+constexpr float kCoupledDraftShare = 0.02f;
+inline float coupled_draft_log_cut(int top_k, float top_p) {
+    return (top_k > 0 || top_p < 1.f) ? std::log(kCoupledDraftShare) : -std::numeric_limits<float>::infinity();
+}
 // Copy windows (one sequence, MTP): a copy continuation longer than the MTP's window verifies 8 or 16 rows (two more graph
 // sizes, not one per length; Strata's lookup windows are the same sizes) while this request's copies keep being taken whole; otherwise
 // the MTP's window. A copy-heavy answer (code repeating its names, a summary quoting its document) then takes up to 16

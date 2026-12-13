@@ -1,5 +1,6 @@
 #include "common.cuh"  // tensor-core / async-copy helpers (Volta: sm70_compat.cuh)
 #include "decode_rules.hpp"
+#include "gumbel.hpp"
 #include "device_caps.hpp"
 #include "mxfp8_quant.cuh"
 #include <algorithm>
@@ -1715,6 +1716,39 @@ void fn_softmax_peak(const float * x, int n, float * out, cudaStream_t s, uint32
     fn_softmax_peak_max_k<<<kPeakWarps, 32, 0, s>>>(x, n, part);
     fn_softmax_peak_sum_k<<<kPeakWarps, 32, 0, s>>>(x, n, part, out_id, id_map);
     fn_softmax_peak_end_k<<<1, 32, 0, s>>>(part, out);
+}
+// fn_coupled_pick: 32 blocks of one warp over the row (the split of fn_softmax_peak), then one warp over the 32 results
+__global__ void fn_coupled_pick_k(const float * x, int n, const float * peak_part, const uint32_t * id_map,
+                                  const FnDraftNoise * noise, float * scratch, int pos_step) {
+    const FnDraftNoise p = *noise;
+    if (!p.on) return;
+    const int lane = threadIdx.x, t = blockIdx.x * 32 + lane;
+    float mx = peak_part[lane];
+    for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
+    const uint64_t key = tqllm::gumbel_key(p.seed, p.pos + uint32_t(pos_step));
+    float best = -INFINITY; uint32_t bi = 0xffffffffu;
+    for (int i = t; i < n; i += kPeakWarps * 32) {
+        const float d = (x[i] - mx) * p.inv_temp;
+        if (d < p.log_cut) continue;
+        const uint32_t tok = id_map ? id_map[i] : uint32_t(i);
+        const float u = (float(tqllm::gumbel_bits(key, tok)) + 0.5f) * tqllm::kGumbelUnit;
+        peak_take(best, bi, d - logf(-logf(u)), tok);
+    }
+    for (int d = 16; d; d >>= 1) peak_take(best, bi, __shfl_xor_sync(0xffffffffu, best, d), __shfl_xor_sync(0xffffffffu, bi, d));
+    if (!lane) { scratch[blockIdx.x] = best; reinterpret_cast<uint32_t *>(scratch + kPeakWarps)[blockIdx.x] = bi; }
+}
+__global__ void fn_coupled_pick_end_k(const FnDraftNoise * noise, const float * scratch, uint32_t * out_id) {
+    if (!noise->on) return;
+    float v = scratch[threadIdx.x]; uint32_t vi = reinterpret_cast<const uint32_t *>(scratch + kPeakWarps)[threadIdx.x];
+    for (int d = 16; d; d >>= 1) peak_take(v, vi, __shfl_xor_sync(0xffffffffu, v, d), __shfl_xor_sync(0xffffffffu, vi, d));
+    if (!threadIdx.x && vi != 0xffffffffu) *out_id = vi;  // the row maximum is always within the cut, so a token is found
+}
+static_assert(2 * kPeakWarps == kFnCoupledPickScratch, "fn_coupled_pick scratch: 32 scores, 32 tokens");
+void fn_coupled_pick(const float * x, int n, const float * peak_part, uint32_t * out_id, const uint32_t * id_map,
+                     const FnDraftNoise * noise, float * scratch, int pos_step, cudaStream_t s) {
+    if (n <= 0 || !x || !peak_part || !out_id || !noise || !scratch) throw std::invalid_argument("Flash-Next coupled pick: invalid shape or pointer");
+    fn_coupled_pick_k<<<kPeakWarps, 32, 0, s>>>(x, n, peak_part, id_map, noise, scratch, pos_step);
+    fn_coupled_pick_end_k<<<1, 32, 0, s>>>(noise, scratch, out_id);
 }
 void fn_round_bf16(const float * x, __nv_bfloat16 * xb, int64_t n, cudaStream_t s) {
     if (n <= 0) return;

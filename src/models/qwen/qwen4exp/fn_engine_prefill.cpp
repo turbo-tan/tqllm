@@ -1304,7 +1304,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             const auto lg = checkpoint.head_logits_device(row, 1);
             if (FILE * f = std::fopen((std::string(dp) + ".logits").c_str(), "wb")) { std::fwrite(lg.data(), 4, lg.size(), f); std::fclose(f); }
         }
-        std::vector<int> t = head ? pick(row, 1) : std::vector<int>(1);
+        std::vector<int> t = head ? pick(row, 1, 0) : std::vector<int>(1);  // output index 0
         if (late_first) { if (head) S().out_.push_back(t[0]); return; }  // sent after every rank's refill, below
         if (run.head_only) {
             int buf[64] = {t[0]};
@@ -1441,7 +1441,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         auto tl = pclk::now();
         if (kv_inline) {
             if (g_arena) g_arena->used = 0;
-            S().d1_ = S().model_->mtp_batch({S().out_[0]}, last_res->p); last_res.reset();
+            draft_noise(1); S().d1_ = S().model_->mtp_batch({S().out_[0]}, last_res->p); last_res.reset();
             S().model_->release_prefill();
             S().model_->prompt_emb.clear(); S().model_->keep_embeddings = false;
         } else if (need_mtp && head && f_.mtp_cache) {
@@ -1464,7 +1464,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         std::chrono::duration<double>(pclk::now() - p0).count(), trunk_ms / 1000, f_.cp->rt.qsa_ms / 1000, mtp_ms / 1000);
     if (!host_res && kv_inline) {  // a turn prompt in one chunk: the whole MTP layer for its last position
         if (g_arena) g_arena->used = 0;
-        S().d1_ = S().model_->mtp_batch({S().out_[0]}, last_res->p); last_res.reset();
+        draft_noise(1); S().d1_ = S().model_->mtp_batch({S().out_[0]}, last_res->p); last_res.reset();
     }
     if (!tail_refilled && !host_res && (turn ? turn_lm : T >= 256) && chunk >= 256) S().model_->release_prefill();  // single-chunk layer-major prompt
     S().model_->prompt_emb.clear(); S().model_->keep_embeddings = false;

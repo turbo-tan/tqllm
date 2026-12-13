@@ -1433,12 +1433,16 @@ public:
     }
     // draft_head_argmax_device into fixed buffers, capturable: the draft-vocabulary (or vocabulary) index of the last row's
     // argmax to pack[0], its softmax peak to pack[1] (pack holds 2 + kFnSoftmaxPeakScratch); logits holds draft_head_rows()
-    void draft_head_argmax_into(const float * rows, int count, __half * input, float * logits, uint32_t * pack) const {
+    // noise (optional, with its kFnCoupledPickScratch floats): a sampled request's coupled pick replaces the argmax in pack[0]
+    // (fn_coupled_pick; pos_step: this draft's offset from noise->pos); pack[1] stays the argmax's softmax peak
+    void draft_head_argmax_into(const float * rows, int count, __half * input, float * logits, uint32_t * pack,
+                                const tqllm_cuda::FnDraftNoise * noise = nullptr, float * noise_scratch = nullptr, int pos_step = 0) const {
         const auto * ids = draft_vocab();
         const auto & r = ids ? draft_head_resident() : head_resident();
         const uint32_t * dmap = ids ? draft_vocab_device() : nullptr;
         head_matvec(r.m, rows + size_t(count - 1) * config.hidden, input, logits, 1, 1, nullptr);
         tqllm_cuda::fn_softmax_peak(logits, int(r.m.rows), reinterpret_cast<float *>(pack + 1), nullptr, pack, dmap);
+        if (noise) tqllm_cuda::fn_coupled_pick(logits, int(r.m.rows), reinterpret_cast<const float *>(pack + 1) + 1, pack, dmap, noise, noise_scratch, pos_step, nullptr);
     }
     int draft_head_rows() const { return draft_vocab() ? int(draft_vocab()->size()) : int(head_resident().m.rows); }
     int draft_head_token(uint32_t idx) const { return draft_vocab() ? (*draft_vocab())[size_t(idx)] : int(idx); }

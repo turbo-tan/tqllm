@@ -1,6 +1,7 @@
 // Flash-Next decode: speculative MTP steps per slot and token selection.
 #include "fn_engine.hpp"
 #include "fn_phases.hpp"
+#include "token_sampling.hpp"
 #include <cstring>
 #include <map>
 
@@ -25,7 +26,7 @@ void FlashNextEngine::verify(const uint32_t * tokens, int n, uint32_t pos, uint3
     if (next) for (int i = 0; i < n; ++i) next[i] = uint32_t(std::max_element(lg.begin() + long(size_t(i) * V), lg.begin() + long(size_t(i + 1) * V)) - lg.begin() - long(size_t(i) * V));
 }
 
-std::vector<int> FlashNextEngine::pick(const float * rows, int n) {
+std::vector<int> FlashNextEngine::pick(const float * rows, int n, int64_t pos0) {
     auto & checkpoint = *f_.cp;
     if (S().temp_ <= 0.f) return checkpoint.head_argmax_rows(rows, n);
     std::vector<std::vector<std::pair<float, int>>> fast_cands;
@@ -47,8 +48,15 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n) {
         double total = 0; for (auto & c : cand) total += c.first;
         if (S().top_p_ < 1.f) { double acc = 0; size_t keep = 0; for (; keep < cand.size(); ++keep) { acc += cand[keep].first / total; if (acc >= S().top_p_) { ++keep; break; } }
                             cand.resize(std::max<size_t>(1, std::min(keep, cand.size()))); total = 0; for (auto & c : cand) total += c.first; }
-        double u = std::uniform_real_distribution<double>(0, total)(S().rng_), acc = 0; r[i] = cand.back().second;
-        for (auto & c : cand) { acc += c.first; if (acc >= u) { r[i] = c.second; break; } }
+        // Gumbel-max over the kept candidates: an exact sample of their renormalised probabilities, and a function of
+        // (seed, output index) only, so the draw does not depend on what was drafted (token_sampling.hpp)
+        const uint32_t idx = pos0 >= 0 ? uint32_t(pos0 + i) : 0x80000000u + S().loose_draws_++;
+        const uint64_t key = tqllm::gumbel_key(S().seed_, idx);
+        double best = -std::numeric_limits<double>::infinity(); r[i] = cand.front().second;
+        for (auto & c : cand) {
+            const double sc = std::log(double(c.first)) + tqllm::gumbel(key, uint32_t(c.second));
+            if (sc > best || (sc == best && c.second < r[i])) { best = sc; r[i] = c.second; }
+        }
     }
     return r;
 }
@@ -365,6 +373,7 @@ bool FlashNextEngine::spec_advance() try {
                         if (!cdr.empty() && cdr[0] == dr[0] && cdr.size() > dr.size()) dr.assign(cdr.begin(), cdr.end());
                     }
                 } else if (f_.mtp_cache && drafts > 0) {
+                    draft_noise(uint32_t(S().out_.size()) + 1);  // the chain drafts output indexes size + 1, ... (d1_ is size + 0)
                     dr = S().model_->mtp_drafts(S().d1_, drafts);
                     const int win_cap = run.exact ? std::max(drafts, tqllm::flashnext::kCopyWideMid) : copy_cap;
                     if (S().allow_wide_copy_ && !dr.empty() && int(dr.size()) < win_cap && S().copy_rate_ >= tqllm::flashnext::kCopyWideRate) {
@@ -399,7 +408,7 @@ bool FlashNextEngine::spec_advance() try {
             v.resize(block.size());
             for (size_t i = 0; i < block.size(); ++i) v[i] = int(S().model_->full_graphs.h_verify_ids[i]);
         } else {
-            v = head ? pick(rows->p, int(block.size())) : std::vector<int>(block.size());
+            v = head ? pick(rows->p, int(block.size()), int64_t(S().out_.size())) : std::vector<int>(block.size());
         }
         if (run.head_only) from_head(run, v);
         ph.mark("picked");
@@ -428,6 +437,7 @@ bool FlashNextEngine::spec_advance() try {
         if (head && f_.mtp_cache && !dfl_only && !run.self_spec && mtp_after_step(drafts, bool(f_.drafter))) {
             if (!run.split && !S().model_->gpu_ple_active()) S().model_->ple_queue(S().out_.back());
             const std::vector<int> acc_toks(v.begin(), v.begin() + m);
+            draft_noise(uint32_t(S().out_.size()));  // d1_ of the next step: the draft of the next output index
             if (done_now || !S().model_->mtp_batch_async(acc_toks, S().model_->res_keep->p))
                 S().d1_ = S().model_->mtp_batch(acc_toks, S().model_->res_keep->p);
         }

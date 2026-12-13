@@ -271,6 +271,14 @@ struct DecodeModel {
         int * h_toks = nullptr, * h_pos = nullptr, * h_pos_chain = nullptr;
         float * h_de = nullptr;
         uint32_t * h_pack = nullptr, * h_chain_packs = nullptr;
+        // coupled draft pick (fn_coupled_pick): the noise parameters every captured draft head reads, and their pinned source
+        // (a ring: an earlier launch's upload may still be queued when the next parameters are written)
+        std::unique_ptr<Device<uint32_t>> d_noise;
+        std::unique_ptr<Device<float>> d_noise_scratch;
+        tqllm_cuda::FnDraftNoise * h_noise = nullptr, noise_now{};
+        int noise_at = 0;
+        static constexpr int kNoiseRing = 8;
+        const tqllm_cuda::FnDraftNoise * noise_dev() const { return reinterpret_cast<const tqllm_cuda::FnDraftNoise *>(d_noise->p); }
         std::set<std::tuple<int, int, int>> seen, chain_seen;  // a key's first call runs eager (lazy device tables are built outside a capture)
         std::map<std::tuple<int, int, int>, cudaGraphExec_t> execs, chain_execs;
         std::vector<std::tuple<int, int, int>> lru;
@@ -283,11 +291,12 @@ struct DecodeModel {
         }
         ~MtpGraphs() {
             clear();
-            if (h_toks || h_de || h_pos || h_pack || h_pos_chain || h_chain_packs) cudaStreamSynchronize(cudaStreamPerThread);
+            if (h_toks || h_de || h_pos || h_pack || h_pos_chain || h_chain_packs || h_noise) cudaStreamSynchronize(cudaStreamPerThread);
             if (h_toks) cudaFreeHost(h_toks);
             if (h_de) cudaFreeHost(h_de);
             if (h_pos) cudaFreeHost(h_pos);
             if (h_pack) cudaFreeHost(h_pack);
+            if (h_noise) cudaFreeHost(h_noise);
             if (h_pos_chain) cudaFreeHost(h_pos_chain);
             if (h_chain_packs) cudaFreeHost(h_chain_packs);
         }
@@ -823,6 +832,10 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     // Drafts d2..dD from d1: each chain step sees the previous drafts' MTP KV; all chain entries are dropped at the end.
     bool mtp_draft_chain_graph(int d1, int steps, std::vector<int> & out, float tau);
     std::vector<int> mtp_drafts(int d1, int count);
+    // Sampled requests: the next MTP draft launches pick by the target's own Gumbel noise (fn_coupled_pick) for output
+    // index `pos` (the first draft of the launch; a chain's later drafts pos + 1, ...). on = false: argmax drafts. Only the
+    // captured draft graphs read it; eager draft steps stay argmax (still exact, fewer drafts kept).
+    void set_draft_noise(bool on, uint64_t seed, uint32_t pos, float temp, float log_cut);
 
     // Router logits [n][experts + 1] (last = shared-expert gate). BF16 router weights: per-token GEMVs on the raw weights.
     void router(const std::string & prefix, const float * x, float * logits, int n);

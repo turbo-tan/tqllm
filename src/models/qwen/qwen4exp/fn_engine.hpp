@@ -80,6 +80,9 @@ class FlashNextEngine final : public tqllm::Engine {
         std::vector<int> out_; mutable std::vector<uint32_t> out_view_; int generate_ = 0, d1_ = 0; bool done_ = true; uint64_t steps_ = 0, toks_ = 0, offered_ = 0; std::array<uint64_t, 17> taken_{}; uint64_t prefill_us_ = 0, decode_us_ = 0;
         std::chrono::steady_clock::time_point t_begin_, t_decode_;
         float temp_ = 0.f, top_p_ = 1.f; int top_k_ = 0; std::mt19937_64 rng_{1};
+        // sampled requests: Gumbel noise keyed by (seed_, output index) for the target's draw and the coupled draft pick;
+        // loose_draws_ numbers the draws made without an output index (their own keys, above every output index)
+        uint64_t seed_ = 0x9e3779b97f4a7c15ull; uint32_t loose_draws_ = 0;
         // --prompt-cache on: the model stays after its request; snap_ = a prompt position (kTail before the end of the
         // prompt in seq_) whose recurrent conv / state and PLE history rows were copied during the prefill, so a prompt
         // that starts with seq_[0, snap_] prefills only from snap_ (an agent's next turn: earlier turns + new message)
@@ -198,7 +201,13 @@ private:
     static bool is_eos(int t) { return t == 248046 || t == 248044; }
     // T > 0: sample each verify position from the target's own distribution; a draft is accepted only if it equals that
     // sample, so the output follows the target exactly (greedy drafts just lower the acceptance)
-    std::vector<int> pick(const float * rows, int n);
+    // pos0 >= 0: row i is the draw of output index pos0 + i (its noise is the coupled draft pick's, gumbel.hpp); pos0 < 0: draws
+    // with keys of their own (tree nodes, batched slots: exact samples, not coupled to a drafter)
+    std::vector<int> pick(const float * rows, int n, int64_t pos0 = -1);
+    // sampled request: the next draft launch for output index `pos` picks by the target's noise (DecodeModel::set_draft_noise)
+    void draft_noise(uint32_t pos) {
+        S().model_->set_draft_noise(S().temp_ > 0.f, S().seed_, pos, S().temp_, tqllm::flashnext::coupled_draft_log_cut(S().top_k_, S().top_p_));
+    }
 public:
     FlashNextEngine(const std::string & manifest, uint32_t context, int nslots, const FnConfig & options);
     // TQLLM_DEBUG=mem: where the device memory is (MiB); "other" = KV, QSA keys, recurrent state, CUDA context
@@ -322,7 +331,7 @@ public:
     bool native_mtp() const override { return f_.cp->has_mtp && !f_.drafter; }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) override {
         (void) presence;
-        S().temp_ = temperature; S().top_p_ = top_p > 0.f && top_p <= 1.f ? top_p : 1.f; S().top_k_ = top_k; S().rng_.seed(seed ? seed : 0x9e3779b97f4a7c15ull);
+        S().temp_ = temperature; S().top_p_ = top_p > 0.f && top_p <= 1.f ? top_p : 1.f; S().top_k_ = top_k; S().seed_ = seed ? seed : 0x9e3779b97f4a7c15ull; S().loose_draws_ = 0; S().rng_.seed(seed ? seed : 0x9e3779b97f4a7c15ull);
     }
     uint32_t step(uint32_t, uint32_t, bool, float *) override { throw std::runtime_error("Flash-Next serves through spec_begin / spec_advance"); }
     // teacher-forced scoring (tqkld): n tokens at positions pos.. through the trunk, every position's logits kept on the
