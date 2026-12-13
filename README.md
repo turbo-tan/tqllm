@@ -18,6 +18,15 @@ Qwen4-35B-A3B (Unsloth UD-IQ4_XS) on one RTX 3090, exact mode, MTP drafting: sho
 code and **300 tok/s** on prose, and a **261K-token** prompt gets its first token in **48 s**
 ([method, every length, and Strata beside it](docs/BENCHMARKS.md)).
 
+**New in [3.2.0](https://github.com/turbo-tan/tqllm/releases/tag/v3.2.0)** ([all changes](CHANGELOG.md)): FITQ model
+files for Qwen4-35B-A3B (a `.fitq` file or FITQ folder, with MTP drafting, vision and two GPUs; by @fdematos,
+[guide](docs/models/qwen4exp-fitq.md)), new engines for Gemma 4 E4B / E2B, Nemotron-H and Muse Glimmer 30B, and
+faster Qwen4-35B prefill on Apple Silicon (M5 Pro, 32K prompt: 2,693 tok/s, 3.1.0: 2,403).
+
+<p align="center">
+  <img src="https://tqllm.com/assets/tqllm-3.2.0.png" alt="tqLLM 3.2.0" width="860">
+</p>
+
 ## Install and run
 
 **Mac** (Apple Silicon, macOS 15 or newer):

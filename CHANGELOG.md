@@ -3,7 +3,7 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
-## Unreleased (3.2.0)
+## 3.2.0 (2026-12-13)
 
 ### New
 - FITQ 1.0 model files (`.fitq` or a FITQ folder) for Qwen4-35B-A3B: reader and host codec, dense and MoE A8 CUDA
