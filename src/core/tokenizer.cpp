@@ -72,6 +72,7 @@ void Tokenizer::load(const std::string & path) {
     const auto nr=read<uint32_t>(in); unicode_ranges_.clear(); unicode_ranges_.reserve(nr);
     for (uint32_t i=0;i<nr;++i) { const auto a=read<uint32_t>(in); const auto b=read<uint32_t>(in); const auto m=read<uint8_t>(in); unicode_ranges_.emplace_back(a,b,m); }
     const auto regex_len=read<uint32_t>(in); marks_in_letters_=read_string(in,regex_len).find("\\p{M}")!=std::string::npos;
+    o200k_ = false; digits3_ = false; spm_ = false; ignore_merges_ = false; tiktoken_ranks_ = false;
 }
 
 void Tokenizer::load_gguf(const std::string & path) {
@@ -118,7 +119,8 @@ void Tokenizer::load_gguf(const std::string & path) {
     else if (pre == "pixtral" || pre == "tekken") add_bos_ = true;
     unicode_ranges_.assign(std::begin(ranges), std::end(ranges));
     marks_in_letters_ = pre == "qwen35" || pre == "qwen4";  // Qwen4: Qwen3.5's split + ignore_merges (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35)
-    ignore_merges_ = pre == "qwen4" || pre == "pixtral" || pre == "tekken";
+    tiktoken_ranks_ = g.num("tqllm.tokenizer.tiktoken_ranks", 0) != 0;
+    ignore_merges_ = pre == "qwen4" || pre == "pixtral" || pre == "tekken" || tiktoken_ranks_;
     spm_ = pre == "nanbeige";
     spm_bpe_ = is_gemma4;
     tekken_ = pre == "pixtral" || pre == "tekken";
@@ -345,6 +347,11 @@ std::vector<uint32_t> Tokenizer::merge_piece(const std::string & piece, std::vec
     auto push = [&](int i) {
         const int j = sy[i].next;
         if (j < 0) return;
+        if (tiktoken_ranks_) {
+            key = sy[i].s; key += sy[j].s;
+            if (const auto it = piece_to_id_.find(key); it != piece_to_id_.end()) q.push({it->second, i, sy[i].ver, sy[j].ver});
+            return;
+        }
         key = sy[i].s; key += char(0); key += sy[j].s;
         if (const auto it = merge_rank_.find(key); it != merge_rank_.end()) q.push({it->second, i, sy[i].ver, sy[j].ver});
     };

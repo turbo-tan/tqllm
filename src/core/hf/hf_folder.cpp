@@ -5,7 +5,9 @@
 #include "x3_record.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -107,6 +109,96 @@ GgufTensor mxfp8(const SafeTensor & w, const SafeTensor & sc) {
         return out;
     };
     return t;
+}
+
+std::string decode_base64(std::string_view in) {
+    if (in.empty() || in.size() % 4 != 0) throw std::runtime_error("hf: invalid base64 in tiktoken.model");
+    static constexpr auto kDec = [] {
+        std::array<int8_t, 256> t{};
+        t.fill(-1);
+        for (int c = 'A'; c <= 'Z'; ++c) t[size_t(c)] = int8_t(c - 'A');
+        for (int c = 'a'; c <= 'z'; ++c) t[size_t(c)] = int8_t(c - 'a' + 26);
+        for (int c = '0'; c <= '9'; ++c) t[size_t(c)] = int8_t(c - '0' + 52);
+        t[size_t('+')] = 62;
+        t[size_t('/')] = 63;
+        return t;
+    }();
+    std::string out;
+    out.reserve((in.size() / 4) * 3);
+    for (size_t i = 0; i < in.size(); i += 4) {
+        const bool last = i + 4 == in.size();
+        const char c0 = in[i], c1 = in[i + 1], c2 = in[i + 2], c3 = in[i + 3];
+        const int8_t v0 = kDec[uint8_t(c0)], v1 = kDec[uint8_t(c1)];
+        if (v0 < 0 || v1 < 0) throw std::runtime_error("hf: invalid base64 in tiktoken.model");
+        if (c2 == '=' && c3 == '=') {
+            if (!last || (v1 & 0x0f)) throw std::runtime_error("hf: invalid base64 in tiktoken.model");
+            out.push_back(char((v0 << 2) | (v1 >> 4)));
+            break;
+        }
+        const int8_t v2 = kDec[uint8_t(c2)];
+        if (v2 < 0) throw std::runtime_error("hf: invalid base64 in tiktoken.model");
+        if (c3 == '=') {
+            if (!last || (v2 & 0x03)) throw std::runtime_error("hf: invalid base64 in tiktoken.model");
+            out.push_back(char((v0 << 2) | (v1 >> 4)));
+            out.push_back(char(((v1 & 0x0f) << 4) | (v2 >> 2)));
+            break;
+        }
+        const int8_t v3 = kDec[uint8_t(c3)];
+        if (v3 < 0) throw std::runtime_error("hf: invalid base64 in tiktoken.model");
+        out.push_back(char((v0 << 2) | (v1 >> 4)));
+        out.push_back(char(((v1 & 0x0f) << 4) | (v2 >> 2)));
+        out.push_back(char(((v2 & 0x03) << 6) | v3));
+    }
+    return out;
+}
+
+std::string bytes_to_gpt2_piece(std::string_view raw) {
+    static constexpr auto kCode = [] {
+        std::array<uint32_t, 256> m{};
+        uint32_t extra = 256;
+        for (int b = 0; b < 256; ++b) {
+            if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174) m[size_t(b)] = uint32_t(b);
+            else m[size_t(b)] = extra++;
+        }
+        return m;
+    }();
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (unsigned char b : raw) {
+        const uint32_t cp = kCode[b];
+        if (cp <= 0x7f) out.push_back(char(cp));
+        else {
+            out.push_back(char(0xc0 | (cp >> 6)));
+            out.push_back(char(0x80 | (cp & 63)));
+        }
+    }
+    return out;
+}
+
+void parse_tiktoken(const std::string & text, uint64_t vocab, std::vector<std::string> & tokens,
+                    std::vector<double> & types) {
+    size_t count = 0;
+    for (size_t pos = 0; pos < text.size();) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string::npos) end = text.size();
+        std::string_view line(text.data() + pos, end - pos);
+        pos = end < text.size() ? end + 1 : end;
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.empty()) continue;
+        const size_t sp = line.find(' ');
+        if (sp == std::string_view::npos || sp == 0 || sp + 1 == line.size() || line.find(' ', sp + 1) != std::string_view::npos)
+            throw std::runtime_error("hf: malformed line in tiktoken.model");
+        uint64_t rank = 0;
+        const auto rstr = line.substr(sp + 1);
+        const auto [ptr, ec] = std::from_chars(rstr.data(), rstr.data() + rstr.size(), rank);
+        if (ec != std::errc{} || ptr != rstr.data() + rstr.size() || rank >= vocab)
+            throw std::runtime_error("hf: invalid token rank in tiktoken.model");
+        if (types[rank] == 1) throw std::runtime_error("hf: duplicate token rank in tiktoken.model");
+        tokens[rank] = bytes_to_gpt2_piece(decode_base64(line.substr(0, sp)));
+        types[rank] = 1;
+        ++count;
+    }
+    if (!count) throw std::runtime_error("hf: empty tiktoken.model");
 }
 
 }  // namespace
@@ -272,34 +364,62 @@ GgufTensor HfFolder::plain(const std::string & n) const {
 
 void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, const fitq::File * fitq) const {
     auto read = [&](const char * name) { return hf_read_sidecar(dir_, fitq, name); };
-    const std::string tj = read("tokenizer.json"), cj = read("tokenizer_config.json");
-    const Json t = Parser(tj).parse(), c = Parser(cj).parse();
     std::vector<std::string> tokens(vocab);
     std::vector<double> types(vocab, 5);  // unused
-    for (const auto & [piece, id] : need(need(t, "model"), "vocab").obj)
-        if (size_t(id.num) < vocab) { tokens[size_t(id.num)] = piece; types[size_t(id.num)] = 1; }
-    for (const auto & a : need(t, "added_tokens").arr) {
-        const size_t i = size_t(need(a, "id").num);
-        if (i >= vocab) continue;
-        tokens[i] = need(a, "content").str;
-        const Json * sp = a.get("special");
-        types[i] = sp && sp->kind == Json::Bool && sp->num != 0 ? 3 : 4;  // control : user-defined
+    std::vector<std::string> merges;
+    bool tiktoken_ranks = false;
+    Json c;
+    const bool listed_tt = fitq && fitq->source_files().contains("tiktoken.model") &&
+                           !fitq->source_files().contains("tokenizer.json");
+    if (!listed_tt && (hf_has_sidecar(dir_, fitq, "tokenizer.json") || !hf_has_sidecar(dir_, fitq, "tiktoken.model"))) {
+        const std::string tj = read("tokenizer.json"), cj = read("tokenizer_config.json");
+        const Json t = Parser(tj).parse();
+        c = Parser(cj).parse();
+        for (const auto & [piece, id] : need(need(t, "model"), "vocab").obj)
+            if (size_t(id.num) < vocab) { tokens[size_t(id.num)] = piece; types[size_t(id.num)] = 1; }
+        for (const auto & a : need(t, "added_tokens").arr) {
+            const size_t i = size_t(need(a, "id").num);
+            if (i >= vocab) continue;
+            tokens[i] = need(a, "content").str;
+            const Json * sp = a.get("special");
+            types[i] = sp && sp->kind == Json::Bool && sp->num != 0 ? 3 : 4;  // control : user-defined
+        }
+        for (const auto & m : need(need(t, "model"), "merges").arr) {
+            if (m.kind == Json::String) merges.push_back(m.str);
+            else if (m.kind == Json::Array && m.arr.size() == 2) merges.push_back(m.arr[0].str + " " + m.arr[1].str);
+        }
+    } else {
+        const std::string tt = read("tiktoken.model"), cj = read("tokenizer_config.json");
+        c = Parser(cj).parse();
+        parse_tiktoken(tt, vocab, tokens, types);
+        if (const Json * atd = c.get("added_tokens_decoder"); atd && atd->kind == Json::Object) {
+            for (const auto & [k, a] : atd->obj) {
+                uint64_t id = 0;
+                const auto [ptr, ec] = std::from_chars(k.data(), k.data() + k.size(), id);
+                if (ec != std::errc{} || ptr != k.data() + k.size())
+                    throw std::runtime_error("hf: invalid added_tokens_decoder id '" + k + "'");
+                if (id >= vocab) continue;
+                const Json * content = a.get("content");
+                if (!content || content->kind != Json::String)
+                    throw std::runtime_error("hf: non-string added_tokens_decoder content for id '" + k + "'");
+                tokens[id] = content->str;
+                const Json * sp = a.get("special");
+                types[id] = sp && sp->kind == Json::Bool && sp->num != 0 ? 3 : 4;
+            }
+        }
+        tiktoken_ranks = true;
     }
     std::map<std::string, size_t> ids;
     for (size_t i = 0; i < vocab; ++i) {
         if (tokens[i].empty() && types[i] == 5) tokens[i] = "[PAD" + std::to_string(i) + "]";
         ids.emplace(tokens[i], i);
     }
-    std::vector<std::string> merges;
-    for (const auto & m : need(need(t, "model"), "merges").arr) {
-        if (m.kind == Json::String) merges.push_back(m.str);
-        else if (m.kind == Json::Array && m.arr.size() == 2) merges.push_back(m.arr[0].str + " " + m.arr[1].str);
-    }
     f.kv["tokenizer.ggml.model"].str = "gpt2";
     f.kv["tokenizer.ggml.pre"].str = pre;
     f.kv["tokenizer.ggml.tokens"].strs = std::move(tokens);
     f.kv["tokenizer.ggml.token_type"].arr = std::move(types);
     f.kv["tokenizer.ggml.merges"].strs = std::move(merges);
+    if (tiktoken_ranks) f.kv["tqllm.tokenizer.tiktoken_ranks"].num = 1;
     auto special = [&](const char * key, const char * gguf) {
         const Json * v = c.get(key);
         if (!v || (v->kind != Json::String && v->kind != Json::Object)) return;
