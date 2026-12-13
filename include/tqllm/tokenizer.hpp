@@ -51,6 +51,7 @@ private:
     bool digits3_ = false;           // GLM-4 / GLM-5 pre-tokenizer: digit runs of up to 3
     bool spm_ = false;               // Nanbeige (pre "nanbeige"): Llama-style BPE, Metaspace pre-tokenizer, <0xXX> byte fallback
     bool ignore_merges_ = false;     // Qwen4 (pre "qwen4", tiktoken-style): a pre-token that is a vocabulary piece is one token
+    bool tiktoken_ranks_ = false;    // tiktoken.model rank-based BPE: merge adjacent pairs by ascending rank of concatenation
     std::vector<std::tuple<uint32_t, uint32_t, uint8_t>> case_ranges_;  // 16 = Lu / Lt, 32 = Ll
     uint8_t letter_case(uint32_t cp) const;
     std::vector<std::string> pretokenize_o200k(const std::string & text) const;

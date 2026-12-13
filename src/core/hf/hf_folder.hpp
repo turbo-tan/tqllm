@@ -72,7 +72,7 @@ public:
     // A stored tensor as `type` with `ne` (row-major, last dimension contiguous), each value through `f`, rows reordered.
     GgufTensor values(const std::string & tensor, uint32_t type, std::vector<uint64_t> ne, float (*f)(float) = nullptr,
                       const BlockOrder & rows = {}) const;
-    // tokenizer.json + tokenizer_config.json (+ chat_template.jinja): byte-level BPE keys of the GGUF tokenizer.
+    // tokenizer.json (or tiktoken.model fallback) + tokenizer_config.json (+ chat_template.jinja): GGUF tokenizer keys.
     void tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, const fitq::File * fitq = nullptr) const;
 
 private:

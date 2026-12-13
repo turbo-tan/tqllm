@@ -684,6 +684,71 @@ void check_table_encodings(const fs::path & root) {
     }
 }
 
+void check_tiktoken_tokenizer(const fs::path & root) {
+    // 1. Synthetic tiktoken.model-only FITQ folder (no tokenizer.json, no chat_template.jinja).
+    const auto fdir = root / "fitq-tiktoken", hdir = root / "hf-tiktoken";
+    const Qwen4Fixture fx(fdir, hdir, {.use_tiktoken = true});
+    const MappedGguf model(fdir.string());
+    const auto & f = model.file();
+    check(f.kv.at("tqllm.tokenizer.tiktoken_ranks").num == 1, "tiktoken_ranks metadata flag");
+    check(f.kv.at("tokenizer.ggml.merges").strs.empty(), "tiktoken merges empty");
+    check(!f.kv.contains("tokenizer.chat_template"), "no chat_template when absent");
+
+    Tokenizer tok;
+    tok.load(tokenizer_for(fdir.string(), ""));
+    check(tok.eos_id() == 501, "tiktoken eos_id");
+    check(tok.special_id("<|endoftext|>") == 500 && tok.special_id("<|im_end|>") == 501 &&
+          tok.special_id("<tool>") == 502, "tiktoken added_tokens_decoder specials");
+
+    // Multi-step rank-ordered BPE: "abcd" merges "ab"(10) before "bc"(12), then "abc"(15) + "d"(3);
+    // "aaa" breaks ties leftmost: "aa"(8) + "a"(0).
+    check(tok.encode("abcd") == std::vector<uint32_t>({15, 3}), "tiktoken rank-ordered BPE");
+    check(tok.encode("aaa") == std::vector<uint32_t>({8, 0}), "tiktoken leftmost tie-break");
+    // Space prefix (0x20 -> GPT-2 byte-to-unicode) + multi-byte UTF-8 ("\xc3\xa9").
+    check(tok.encode(" cd") == std::vector<uint32_t>({20}), "tiktoken space piece");
+    check(tok.encode("\xc3\xa9") == std::vector<uint32_t>({25}), "tiktoken utf-8 piece");
+    check(tok.encode("<|im_end|>abcd<tool>") == std::vector<uint32_t>({501, 15, 3, 502}), "tiktoken specials + BPE");
+    check(tok.warm_cache(1) >= 13, "tiktoken warm_cache");
+
+    std::vector<std::pair<uint32_t, uint32_t>> offsets;
+    const auto with_off = tok.encode("abcd cd\xc3\xa9<|im_end|>", Tokenizer::Specials::all, &offsets);
+    check(with_off == std::vector<uint32_t>({15, 3, 20, 25, 501}), "tiktoken encode with offsets");
+    const std::vector<std::pair<uint32_t, uint32_t>> expect_off = {{0, 3}, {3, 4}, {4, 7}, {7, 9}, {9, 19}};
+    check(offsets == expect_off, "tiktoken byte offsets");
+    check(tok.decode({15, 3, 20, 25, 501}) == "abcd cd\xc3\xa9", "tiktoken decode");
+
+    // Reusing the same Tokenizer instance on a tokenizer.json folder resets tiktoken_ranks_.
+    tok.load(tokenizer_for((root / "fitq").string(), ""));
+    check(tok.encode("ab") == std::vector<uint32_t>({0, 1}), "reload resets tiktoken_ranks_");
+
+    // 2. Listed tiktoken.model remains SHA-256 verified.
+    auto broken = read(fdir / "tiktoken.model");
+    broken[0] = broken[0] == 'Y' ? 'Z' : 'Y';
+    write(fdir / "tiktoken.model", broken);
+    refuses("meta.source_files.tiktoken.model.sha256", [&] { MappedGguf bad(fdir.string()); });
+
+    // 3. Malformed tiktoken.model refusals.
+    const std::pair<const char *, std::pair<const char *, const char *>> bad_tt[] = {
+        {"bad-b64", {"!!!! 0\n", "invalid base64"}},
+        {"bad-pad", {"YQ=A 0\n", "invalid base64"}},
+        {"pad-bits1", {"YR== 0\n", "invalid base64"}},
+        {"pad-bits2", {"YWB= 0\n", "invalid base64"}},
+        {"mid-pad", {"YQ==YQ== 0\n", "invalid base64"}},
+        {"bad-line", {"YQ==\n", "malformed line"}},
+        {"extra-sp", {"YQ==  0\n", "malformed line"}},
+        {"neg-rank", {"YQ== -1\n", "invalid token rank"}},
+        {"ovf-rank", {"YQ== 99999999999999999999999999\n", "invalid token rank"}},
+        {"dup-rank", {"YQ== 0\nYg== 0\n", "duplicate token rank"}},
+        {"oob-rank", {"YQ== 512\n", "invalid token rank"}},
+        {"empty-tt", {"\n\r\n", "empty tiktoken.model"}},
+    };
+    for (const auto & [tag, spec] : bad_tt) {
+        const auto bf = root / (std::string("fitq-tt-") + tag), bh = root / (std::string("hf-tt-") + tag);
+        const Qwen4Fixture bfx(bf, bh, {.use_tiktoken = true, .tiktoken_override = spec.first});
+        refuses(spec.second, [&] { MappedGguf bad(bf.string()); });
+    }
+}
+
 } // namespace
 
 int main() try {
@@ -700,6 +765,7 @@ int main() try {
     check_config_shapes(temp.path);
     check_vision(temp.path, fitq_dir);
     check_table_encodings(temp.path);
+    check_tiktoken_tokenizer(temp.path);
     if (const char * dir = std::getenv("FITQ_MODEL_DIR"); dir && *dir) real_check(dir);
     else std::cout << "FITQ_MODEL_DIR unset: real folder check skipped\n";
     std::cout << "fitq-view: " << model.file().tensors.size() << " synthetic tensors OK\n";
