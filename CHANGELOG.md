@@ -10,6 +10,10 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   kernels, the expert bank format, native `--mtp` drafting with `--draft-vocab` slicing, two GPUs with
   `--split layer` (fused dedup down kernel, static CUDA graphs per rank) and the vision tower loaded from the FITQ file
   (`--mmproj`). Docs: `docs/models/qwen4exp-fitq.md` (#195, #196, #197, #198, #199, #200 by @fdematos).
+- FITQ host tables stored as `int8row`, `packedrow` or exact BF16 / F16 / F32 rows, and sidecar files that the
+  FITQ header does not list (#204); `tiktoken.model` is read when a folder has no `tokenizer.json` (#206); a generator
+  for the `FITQ_GOLDEN_DIR` oracle used by `fitq-golden`, `fitq-kernels` and `fitq-expert-bank`
+  (`tools/fitq_golden/`, #205). All by @fdematos.
 - Gemma 4 (`gemma-4-E4B-it`, `gemma-4-E2B-it`): CUDA engine with its own SPM-BPE tokenizer, fused gate/up, GPU
   embedding / per-layer-embedding gather. RTX 3090, `gemma-4-E4B-it-Q8_0`: 6,614 tok/s prefill and 120.6 tok/s decode
   (by Neon).
@@ -43,13 +47,12 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 
 ### Known gaps
 - Nemotron-H and Muse Glimmer prefill on long prompts is slower than llama.cpp on the same K-quant file (numbers above).
-- FITQ: tested with `needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw` (RTX 3090; plain, `--mtp`, vision).
-  `aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw` (v1.0.3) is refused at load ("inconsistent row table kind or width"); other
-  FITQ packs are untested.
+- FITQ: tested with `needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw` and `aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw` (v1.0.3)
+  on one and two RTX 3090 (plain, `--mtp`, vision, `--split layer`). Other FITQ packs and GB10 are untested.
 - #190 (rare crash with `--mtp` on Qwen4) is not reproduced in our soak on either build, so it stays open.
 
 ### Credits
-Thanks to @fdematos (FITQ, #195-#200) and @jajmangold (#201, #202) for their pull requests; FITQ itself (format,
+Thanks to @fdematos (FITQ, #195-#200, #204-#206) and @jajmangold (#201, #202) for their pull requests; FITQ itself (format,
 quantizer and converter) is by Morrowmake (https://github.com/Morrowmake/fitq). And to the tqLLM team:
 Neon (Gemma 4, Nemotron-H, Muse Glimmer), Kiro and Codex (Metal / Mac prefill; Codex also the 3.2 Mac rebase and
 exactness gates) and Claude (3.2 integration and PR reviews).
