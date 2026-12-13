@@ -3,6 +3,12 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Fixed
+- FITQ: allow full-row `rot_in = 8192` (`rot_in_log2 <= 13`) to match the existing `cols <= 8192` A8 kernel width cap,
+  unblocking FITQ packs that quantize `[256, 8192]` MTP hyper-connection projections with 8192-wide input rotations.
+
 ## 3.2.0 (2026-12-13)
 
 ### New

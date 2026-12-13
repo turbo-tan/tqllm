@@ -72,7 +72,7 @@ __device__ __forceinline__ int warp_act_sum(const int * sum_base, int x_idx, int
 __device__ __forceinline__ void check_slot(const FitqSlot & h, int rows, int cols, uint32_t slot_bytes) {
     if (threadIdx.x == 0 &&
         (slot_bytes == 0u || (slot_bytes & 63u) != 0u ||
-         h.magic != 0x51544946u || h.code > 7u || h.rot_in_log2 == 0u || h.rot_in_log2 > 12u ||
+         h.magic != 0x51544946u || h.code > 7u || h.rot_in_log2 == 0u || h.rot_in_log2 > kFitqMaxRotInLog2 ||
          h.rot_out_log2 > 7u || h.rows != uint32_t(rows) || h.cols != uint32_t(cols) ||
          h.slot_bytes != slot_bytes)) {
         __trap();
