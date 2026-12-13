@@ -22,10 +22,13 @@ namespace {
 namespace fs = std::filesystem;
 
 std::string slurp(const fs::path & p) {
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec)) throw std::runtime_error("hf: cannot read " + p.string());
     std::ifstream in(p, std::ios::binary);
     if (!in) throw std::runtime_error("hf: cannot read " + p.string());
     std::stringstream ss;
     ss << in.rdbuf();
+    if (in.bad()) throw std::runtime_error("hf: cannot read " + p.string());
     return ss.str();
 }
 
@@ -108,8 +111,18 @@ GgufTensor mxfp8(const SafeTensor & w, const SafeTensor & sc) {
 
 }  // namespace
 
+bool hf_has_sidecar(const fs::path & dir, const fitq::File * fitq, const char * name) {
+    if (fitq && fitq->source_files().contains(name)) return true;
+    std::error_code ec;
+    return fs::is_regular_file(dir / name, ec);
+}
+
+std::string hf_read_sidecar(const fs::path & dir, const fitq::File * fitq, const char * name) {
+    return fitq && fitq->source_files().contains(name) ? fitq->read_source_file(name) : slurp(dir / name);
+}
+
 HfFolder::HfFolder(const std::string & path, const fitq::File * fitq) : dir_(path) {
-    config_text_ = fitq ? fitq->read_source_file("config.json") : slurp(dir_ / "config.json");
+    config_text_ = hf_read_sidecar(dir_, fitq, "config.json");
     root_ = Parser(config_text_).parse();
     const Json * tc = root_.get("text_config");
     cfg_ = tc && tc->kind == Json::Object ? tc : &root_;
@@ -258,7 +271,7 @@ GgufTensor HfFolder::plain(const std::string & n) const {
 }
 
 void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, const fitq::File * fitq) const {
-    auto read = [&](const char * name) { return fitq ? fitq->read_source_file(name) : slurp(dir_ / name); };
+    auto read = [&](const char * name) { return hf_read_sidecar(dir_, fitq, name); };
     const std::string tj = read("tokenizer.json"), cj = read("tokenizer_config.json");
     const Json t = Parser(tj).parse(), c = Parser(cj).parse();
     std::vector<std::string> tokens(vocab);
@@ -296,7 +309,7 @@ void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, 
     special("eos_token", "tokenizer.ggml.eos_token_id");
     special("bos_token", "tokenizer.ggml.bos_token_id");
     special("pad_token", "tokenizer.ggml.padding_token_id");
-    if (fitq ? fitq->source_files().contains("chat_template.jinja") : fs::exists(dir_ / "chat_template.jinja"))
+    if (hf_has_sidecar(dir_, fitq, "chat_template.jinja"))
         f.kv["tokenizer.chat_template"].str = read("chat_template.jinja");
     else if (const Json * ct = c.get("chat_template"); ct && ct->kind == Json::String)
         f.kv["tokenizer.chat_template"].str = ct->str;

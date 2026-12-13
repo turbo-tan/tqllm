@@ -162,6 +162,13 @@ struct Qwen4FixtureOptions {
     size_t a_log_len = 4;
     size_t dt_bias_len = 4;
     size_t ssm_norm_len = 32;
+    std::string_view embed_kind = "int8row";
+    std::string_view ple_kind = "packedrow";
+    std::string_view ple_shard1_kind = "";
+    std::string_view table_dtype = "BF16";
+    std::string_view ple_shard1_dtype = "";
+    size_t ple_shards = 1;
+    bool list_tokenizer_sidecars = true;
 };
 
 // Emit both storage encodings from the same shapes. Dense weights are synthetic
@@ -195,11 +202,12 @@ public:
         for (const auto & [name, text] : sidecars) {
             write(fitq / name, text);
             write(hf / name, text);
+            if (!opt_.list_tokenizer_sidecars && (name == "tokenizer.json" || name == "chat_template.jinja")) continue;
             source_files[name] = object({{"bytes", std::to_string(text.size())}, {"sha256", quote(sha256(text))}});
         }
 
         const std::string p = "model.language_model.";
-        table(p + "embed_tokens.weight", 512, opt_.embed_width, false);
+        table(p + "embed_tokens.weight", 512, opt_.embed_width, opt_.embed_kind, opt_.table_dtype, -1);
         matrix("lm_head.weight", 512, opt_.head_width, "", -1, 1);
         const std::string trunk = p + "hyper_connection_mixer.";
         exact(trunk + "input_mix_weight_down.weight", {32, 512}, -1);
@@ -352,7 +360,40 @@ private:
         if (hf_dense && cols % 32 == 0) affine(name.substr(0, name.size() - 7), {rows, cols});
     }
 
-    void table(const std::string & name, size_t rows, size_t cols, bool packed) {
+    void table(const std::string & name, size_t rows, size_t cols, std::string_view kind, std::string_view dtype,
+               int layer, size_t row_bias = 0) {
+        const bool default_hf = opt_.ple_shards == 1 && opt_.embed_kind == "int8row" && opt_.ple_kind == "packedrow";
+        if (kind == "exact") {
+            std::string data;
+            if (dtype == "BF16") {
+                std::vector<uint16_t> vals(rows * cols);
+                for (size_t r = 0; r < rows; ++r) {
+                    for (size_t c = 0; c < cols; ++c) {
+                        const float f = float(int((r + row_bias + c) % 16) - 4) * 0.5f;
+                        uint32_t u; std::memcpy(&u, &f, 4);
+                        vals[r * cols + c] = uint16_t(u >> 16);
+                    }
+                }
+                data = raw(vals);
+            } else if (dtype == "F16") {
+                // Exact IEEE binary16 values: 0, 0.5, -0.5, 1.0, -1.0, smallest subnormal (2^-24), 1.5, 2.0.
+                static constexpr uint16_t kF16[] = {0x0000, 0x3800, 0xb800, 0x3c00, 0xbc00, 0x0001, 0x3e00, 0x4000};
+                std::vector<uint16_t> vals(rows * cols);
+                for (size_t r = 0; r < rows; ++r)
+                    for (size_t c = 0; c < cols; ++c)
+                        vals[r * cols + c] = kF16[(r + row_bias + c) % std::size(kF16)];
+                data = raw(vals);
+            } else {
+                std::vector<float> vals(rows * cols);
+                for (size_t r = 0; r < rows; ++r)
+                    for (size_t c = 0; c < cols; ++c)
+                        vals[r * cols + c] = float(int((r + row_bias + c) % 16) - 4) * 0.25f;
+                data = raw(vals);
+            }
+            record(name, "exact", {rows, cols}, layer, {{"data", std::move(data)}}, {{"dtype", quote(dtype)}});
+            return;
+        }
+        const bool packed = kind == "packedrow";
         std::vector<uint16_t> scales(rows, 0x3c00), bias(rows * cols / 32);
         std::vector<uint32_t> codes(rows * cols / 8);
         std::string stream;
@@ -361,18 +402,24 @@ private:
             fields = code_fields("t4");
             stream.resize(rows * tqllm::fitq::row_stream_bytes(*tqllm::fitq::find_code("t4"), cols));
             for (size_t r = 0; r < rows; ++r) {
-                if (r % 2) scales[r] = 0x4000;
-                for (size_t g = 0; g < cols / 32; ++g) bias[r * cols / 32 + g] = r % 2 ? 0xc1e4 : 0xc164;
+                if ((r + row_bias) % 2) scales[r] = 0x4000;
+                for (size_t g = 0; g < cols / 32; ++g) bias[r * cols / 32 + g] = (r + row_bias) % 2 ? 0xc1e4 : 0xc164;
+            }
+        } else if (default_hf) {
+            for (size_t r = 0; r < rows; ++r) {
+                stream.append(cols, char(128 + (r + row_bias) % 16));
+                for (size_t g = 0; g < cols / 8; ++g) codes[r * cols / 8 + g] = uint32_t((r + row_bias) % 16) * 0x11111111u;
             }
         } else {
+            stream.resize(rows * cols);
             for (size_t r = 0; r < rows; ++r) {
-                stream.append(cols, char(128 + r % 16));
-                for (size_t g = 0; g < cols / 8; ++g) codes[r * cols / 8 + g] = uint32_t(r % 16) * 0x11111111u;
+                if ((r + row_bias) % 2) scales[r] = 0x4000;  // 2.0 in fp16
+                for (size_t c = 0; c < cols; ++c) stream[r * cols + c] = char(128 + (r + row_bias + c) % 16);
             }
         }
-        record(name, packed ? "packedrow" : "int8row", {rows, cols}, packed ? 0 : -1,
+        record(name, packed ? "packedrow" : "int8row", {rows, cols}, layer,
                {{"scale", raw(scales)}, {packed ? "streams" : "u8", std::move(stream)}}, std::move(fields));
-        affine(name.substr(0, name.size() - 7), {rows, cols}, codes, bias);
+        if (default_hf) affine(name.substr(0, name.size() - 7), {rows, cols}, codes, bias);
     }
 
     void ple(const std::string & s) {
@@ -381,7 +428,11 @@ private:
         exact(s + "value_proj.weight", {256, 256}, 0);
         for (const char * n : {"conv", "key", "query"}) exact(s + "norm_" + n + ".weight", {512}, 0);
         const auto p = s + "ple_embedding.";
-        table(p + "ngram_embedding.shard_0.weight", 8, 64, true);
+        for (size_t i = 0; i < opt_.ple_shards; ++i) {
+            const auto kind = (i == 1 && !opt_.ple_shard1_kind.empty()) ? opt_.ple_shard1_kind : opt_.ple_kind;
+            const auto dtype = (i == 1 && !opt_.ple_shard1_dtype.empty()) ? opt_.ple_shard1_dtype : opt_.table_dtype;
+            table(p + "ngram_embedding.shard_" + std::to_string(i) + ".weight", 8, 64, kind, dtype, 0, i * 3);
+        }
         const auto ints = [&](const char * name, const std::vector<int64_t> & v) {
             record(p + name, "exact", {v.size()}, 0, {{"data", raw(v)}}, {{"dtype", quote("I64")}});
             hf(p + name, "I64", {v.size()}, raw(v));

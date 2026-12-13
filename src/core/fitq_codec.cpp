@@ -250,6 +250,54 @@ void decode_packed_row(const Record & record, Bytes scale_bits, Bytes packed, st
     }
 }
 
+void decode_int8_row(const Record & record, Bytes scale_bits, Bytes u8, std::span<float> output) {
+    if (record.kind != "int8row" || record.shape.size() != 2)
+        detail::refuse("tensors." + record.name + ".kind", "expected a 2-D int8row table");
+    const size_t width = record.shape[1];
+    if (scale_bits.size() != 2 || u8.size() != width || output.size() != width)
+        detail::refuse("tensors." + record.name, "wrong int8row byte count or output width");
+    scale_values(record, u8, row_scale(record, "scale", scale_bits), output);
+}
+
+void decode_exact_row(const Record & record, Bytes raw, std::span<float> output) {
+    if (record.kind != "exact" || record.shape.size() != 2)
+        detail::refuse("tensors." + record.name + ".kind", "expected a 2-D exact table");
+    const size_t width = record.shape[1];
+    if (output.size() != width)
+        detail::refuse("tensors." + record.name, "wrong exact row output width");
+    if (record.dtype == "BF16") {
+        if (raw.size() % 2 != 0 || raw.size() / 2 != width)
+            detail::refuse("tensors." + record.name, "wrong BF16 row byte count");
+        for (size_t i = 0; i < width; ++i)
+            output[i] = std::bit_cast<float>(uint32_t(detail::load_le<uint16_t>(raw.data() + 2 * i)) << 16);
+        return;
+    }
+    if (record.dtype == "F16") {
+        if (raw.size() % 2 != 0 || raw.size() / 2 != width)
+            detail::refuse("tensors." + record.name, "wrong F16 row byte count");
+        for (size_t i = 0; i < width; ++i) {
+            const uint16_t h = detail::load_le<uint16_t>(raw.data() + 2 * i);
+            const int exp = (h >> 10) & 31;
+            const unsigned frac = h & 1023;
+            if (exp == 31) {
+                const uint32_t bits = (uint32_t(h >> 15) << 31) | 0x7f800000u | (frac << 13);
+                output[i] = std::bit_cast<float>(bits);
+            } else {
+                output[i] = decode_valid_half(h);
+            }
+        }
+        return;
+    }
+    if (record.dtype == "F32") {
+        if (raw.size() % 4 != 0 || raw.size() / 4 != width)
+            detail::refuse("tensors." + record.name, "wrong F32 row byte count");
+        for (size_t i = 0; i < width; ++i)
+            output[i] = std::bit_cast<float>(detail::load_le<uint32_t>(raw.data() + 4 * i));
+        return;
+    }
+    detail::refuse("tensors." + record.name + ".dtype", "expected exact BF16, F16, or F32");
+}
+
 void unpack_signs(Bytes bits, std::span<uint8_t> negative) {
     unpack_sign_bits(bits, negative, "signs");
 }

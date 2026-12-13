@@ -12,6 +12,9 @@ struct HfArch {
 };
 
 const HfArch * hf_arch(const std::string & hf_name);
+// Sidecars listed in FITQ meta.source_files are always SHA-256 verified; unlisted ones fall back to regular files in dir.
+bool hf_has_sidecar(const std::filesystem::path & dir, const fitq::File * fitq, const char * name);
+std::string hf_read_sidecar(const std::filesystem::path & dir, const fitq::File * fitq, const char * name);
 
 // arch_minimax_m3.cpp, arch_minimax_m3_dspark.cpp
 void hf_map_minimax_m3(const HfFolder & h, GgufFile & f);
