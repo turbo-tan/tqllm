@@ -418,7 +418,8 @@ void decode_mat_original(uint8_t expected_code, std::span<const char> raw, int64
     const bool plain8 = hdr.code == kFitqCodePlain8;
     if (hdr.rows != uint64_t(rows) || (!plain8 && rows % 16)) invalid("rows");
     if (hdr.cols != uint64_t(cols) || cols % 16) invalid("cols");
-    if (hdr.rot_in_log2 > 12 || hdr.rot_out_log2 > 12 || hdr.slot_bytes != 0) invalid("header");
+    if (hdr.rot_in_log2 > kFitqMaxRotInLog2 || hdr.rot_out_log2 > kFitqMaxRotOutLog2 || hdr.slot_bytes != 0)
+        invalid("header");
     for (uint32_t r : hdr.reserved) if (r != 0) invalid("reserved");
     const size_t rot_in = size_t(1) << hdr.rot_in_log2;
     const size_t rot_out = size_t(1) << hdr.rot_out_log2;

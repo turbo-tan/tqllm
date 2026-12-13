@@ -7,6 +7,8 @@ namespace tqllm {
 // Host payload header. Parts follow in order: input sign bits, FP16 row
 // scales, output sign bits, streams. All fields are little-endian.
 constexpr uint8_t kFitqCodePlain8 = 7;
+constexpr uint8_t kFitqMaxRotInLog2 = 13;   // matches cols <= 8192 (1 << 13)
+constexpr uint8_t kFitqMaxRotOutLog2 = 12;
 
 struct FitqMat {
     uint32_t magic = 0x51544946;  // "FITQ"
