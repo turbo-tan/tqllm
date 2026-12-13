@@ -229,6 +229,38 @@ int main() {
         ok(next.borrow(0, BorrowMode::Auto, 0, dev.free_bytes(), {0}) == std::vector<int>{0} && next.borrowed_bytes() == 0,
            "the next prefill keeps an unresolved loan without counting the bytes again");
     }
+    {   // make_room: a plan still short after the banks the mode allows asks the engine for room (kept conversations' K/V
+        // to host) before refusing. Small card, --prefill-borrow 0, --prompt-cache on, a finished 66K conversation in the
+        // other slot: a 117K prompt was refused 70 MB short ("3918 MB needed, 3848 MB free after releasing 0 banks").
+        MockDevice dev(16000 * MB, std::vector<size_t>(20, 416 * MB));
+        dev.other = 16000 * MB - 20 * 416 * MB - 3848 * MB;  // 3848 MB free with every bank present
+        const size_t kept_kv = 900 * MB;                     // what the kept conversation's old positions free
+        size_t asked = 0; int calls = 0;
+        BankLedger::Ops o = dev.ops();
+        o.make_room = [&](size_t short_bytes) { ++calls; asked = short_bytes; dev.other -= kept_kv; return kept_kv; };
+        BankLedger ledger(o);
+        const auto got = ledger.borrow(0, BorrowMode::Count, 0, 3918 * MB);
+        ok(got.empty() && calls == 1 && asked == 70 * MB, "make_room: asked once for the 70 MB shortfall, no bank borrowed");
+        ok(ledger.state() == BankLedger::State::Borrowed, "make_room: the prompt is taken instead of refused");
+
+        MockDevice roomy(16000 * MB, std::vector<size_t>(20, 416 * MB));
+        roomy.other = 16000 * MB - 20 * 416 * MB - 4746 * MB;
+        int roomy_calls = 0;
+        BankLedger::Ops r = roomy.ops();
+        r.make_room = [&](size_t) { ++roomy_calls; return size_t(0); };
+        BankLedger fits(r);
+        fits.borrow(0, BorrowMode::Count, 0, 3918 * MB);
+        ok(roomy_calls == 0, "make_room: not called when the plan fits");
+
+        MockDevice tight(16000 * MB, std::vector<size_t>(20, 416 * MB));
+        tight.other = 16000 * MB - 20 * 416 * MB - 3848 * MB;
+        BankLedger::Ops t = tight.ops();
+        t.make_room = [&](size_t) { return size_t(0); };  // nothing kept: the refusal is unchanged
+        BankLedger refuse(t);
+        bool threw = false;
+        try { refuse.borrow(0, BorrowMode::Count, 0, 3918 * MB); } catch (const std::runtime_error &) { threw = true; }
+        ok(threw, "make_room: nothing to move, the prompt is still refused with the plan's message");
+    }
     {   // shrink_caps (11-05): slots come back from the largest layers, never below the floor, until enough is free
         const std::vector<int> caps = {150, 120, 160, 100}; const std::vector<int> floor(4, 120); const std::vector<size_t> sb(4, 100);
         const auto a = tqllm::shrink_caps(caps, floor, sb, 2500);
