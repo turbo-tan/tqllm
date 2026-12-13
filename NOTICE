@@ -37,6 +37,11 @@ This product includes third-party code under its own licence:
   (licenses/fitq-CC-BY-4.0.txt). Source: https://github.com/Morrowmake/fitq/tree/b2f7e38d469f0c1752982ed5d3cee2c77318778f/vectors.
   The README's typography was converted to ASCII; the vectors are unmodified.
 
+* tools/fitq_golden/fitq_c99.py - Python transcription of the normative C99 reference decoder from FITQ FORMAT.md
+  section 6.6 (Morrowmake/fitq, commit b2f7e38d469f0c1752982ed5d3cee2c77318778f).
+  Apache License 2.0, Copyright 2026 Morrowmake (LICENSE); FORMAT.md specification under CC BY 4.0
+  (licenses/fitq-CC-BY-4.0.txt).
+
 Credits - work this project builds on or learned from (ideas and formats, no code unless listed above):
 
 * ggml / llama.cpp (Georgi Gerganov and contributors): the GGUF file format and the K-quant and IQ block layouts that
