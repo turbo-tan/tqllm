@@ -27,8 +27,10 @@ void decode_ring(std::string_view code, Bytes stream, std::span<uint8_t> values)
 // packedrow) to fp32. Matrix rows are in the stored, possibly rotated basis.
 // The output must match the row width; exact tensors remain raw byte views.
 void decode_row(const Record & record, size_t row, std::span<float> output);
-// The same packedrow decoder for a positioned read of one scale and stream.
+// Positioned row decoders for host tables read by file offset.
 void decode_packed_row(const Record & record, Bytes scale, Bytes stream, std::span<float> output);
+void decode_int8_row(const Record & record, Bytes scale, Bytes u8, std::span<float> output);
+void decode_exact_row(const Record & record, Bytes raw, std::span<float> output);
 
 // Decode stored sign words to one byte per coordinate (1 = negative).
 void unpack_signs(Bytes bits, std::span<uint8_t> negative);
