@@ -1166,7 +1166,74 @@ void check_review_regressions() {
         check(threw, "open_packed did not refuse malformed header");
     }
 
-    std::puts("fitq-expert-bank: review regressions (partial wave, identity refusal, load_a8_input, single prepacked lookup, mixed pack stride, rule-14 guidance, ff=4096, count clamp, malformed pack) passed");
+    // 11. Expert rot_in = 8192 (rot_in_log2 = 13): validate, shared act_a8, and GPU expert_gateup_a8 (check_slot +
+    // fitq_expert_act_k + rotation_gain(13)) match bit-for-bit; rot_in_log2 = 14 is refused.
+    {
+        constexpr int wide_rows = 128, wide_cols = 8192;
+        auto slot_g = expert_payload(4, 4, wide_rows, wide_cols, 19);
+        auto slot_u = expert_payload(4, 4, wide_rows, wide_cols, 21);
+        auto slot_d = expert_payload(4, 4, wide_cols, wide_rows, 23);
+        FitqMat hdr{};
+        for (auto * s : {&slot_g, &slot_u}) {
+            std::memcpy(&hdr, s->data(), sizeof hdr);
+            hdr.rot_in_log2 = 13;  // 1 << 13 == wide_cols
+            std::memcpy(s->data(), &hdr, sizeof hdr);
+        }
+        // Share gate input signs with up so shared and per-slot activations must match bit-for-bit.
+        std::memcpy(slot_u.data() + sizeof hdr, slot_g.data() + sizeof hdr, hdr.sign_bytes);
+        wf->validate_expert_slot(slot_g.data(), slot_g.size(), wide_rows, wide_cols);
+
+        auto src8k = [&](int, int) {
+            return std::array<ExpertPayload, 3>{
+                ExpertPayload{GGML_FITQ_EXPS, {slot_g.data(), slot_g.size()}},
+                ExpertPayload{GGML_FITQ_EXPS, {slot_u.data(), slot_u.size()}},
+                ExpertPayload{GGML_FITQ_EXPS, {slot_d.data(), slot_d.size()}},
+            };
+        };
+        MixedExpertCache cache8k(1, 1, wide_cols, wide_rows, 1, 16u << 20, src8k, nullptr);
+        const auto s8k = cache8k.prepare(0, {0});
+        Device<int> dslot8k(1);
+        dslot8k.put(s8k);
+        const A8ExpertRoutes r8k{dslot8k.p, nullptr, nullptr, 1, 1};
+        const auto x8k = inputs(wide_cols);
+        Device<float> dx8k(wide_cols), eg_slot(wide_rows), eu_slot(wide_rows), eg_sh(wide_rows), eu_sh(wide_rows);
+        dx8k.put(x8k);
+
+        // Unshared path exercises fitq_expert_act_k, check_slot (rot_in_log2 = 13), and rotation_gain(13).
+        wf->expert_gateup_a8(cache8k.gate(), cache8k.up(), wide_rows, dx8k.p, r8k,
+                             {eg_slot.p}, {eu_slot.p}, false, nullptr);
+
+        // Shared path exercises load_a8_input, act_a8 (hadamard_scale(8192)), and check_slot inside dot/epilogue.
+        Device<char> dev_desc(slot_g.size());
+        Upload up_desc = [&](const void * src, size_t n) -> const void * {
+            dev_desc.put({static_cast<const char *>(src), n});
+            return dev_desc.p;
+        };
+        const Mat in_mat = wf->load_a8_input(slot_g, wide_cols, up_desc, nullptr);
+        Device<char> act_buf(wf->a8_act_bytes(wide_cols, 1));
+        const A8Act act = wf->a8_act_view(act_buf.p, wide_cols, 1);
+        wf->act_a8(in_mat, dx8k.p, 1, wide_cols, act, nullptr);
+        wf->expert_gateup_a8(cache8k.gate(), cache8k.up(), wide_rows, dx8k.p, r8k,
+                             {eg_sh.p}, {eu_sh.p}, false, nullptr, nullptr, act);
+        check_cuda(cudaDeviceSynchronize());
+
+        const auto g0 = eg_slot.get(wide_rows), g1 = eg_sh.get(wide_rows);
+        const auto u0 = eu_slot.get(wide_rows), u1 = eu_sh.get(wide_rows);
+        check(std::memcmp(g0.data(), g1.data(), g0.size() * sizeof(float)) == 0 &&
+              std::memcmp(u0.data(), u1.data(), u0.size() * sizeof(float)) == 0,
+              "expert_gateup_a8 at rot_in=8192: per-slot and shared activations differ");
+
+        hdr.rot_in_log2 = 14;
+        std::memcpy(slot_g.data(), &hdr, sizeof hdr);
+        fitq_test::refuses("rot_in_log2", [&] {
+            wf->validate_expert_slot(slot_g.data(), slot_g.size(), wide_rows, wide_cols);
+        });
+        fitq_test::refuses("rot_in_log2", [&] {
+            (void) wf->load_a8_input(slot_g, wide_cols, up_desc, nullptr);
+        });
+    }
+
+    std::puts("fitq-expert-bank: review regressions (partial wave, identity refusal, load_a8_input, single prepacked lookup, mixed pack stride, rule-14 guidance, ff=4096, count clamp, malformed pack, rot_in=8192) passed");
 }
 } // namespace
 

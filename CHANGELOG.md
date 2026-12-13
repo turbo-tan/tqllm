@@ -10,6 +10,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   `--presence-penalty`): the sampler now subtracts it from every candidate seen in the last 64 output tokens, as the other
   engines do, drafts of the verify block included, so speculative decoding stays exact. `TQFN_PRESENCE_LASTN=0` uses the
   whole output instead.
+- FITQ: allow full-row `rot_in = 8192` (`rot_in_log2 <= 13`) to match the existing `cols <= 8192` A8 kernel width cap,
+  unblocking FITQ packs that quantize `[256, 8192]` MTP hyper-connection projections with 8192-wide input rotations.
 
 ## 3.2.0 (2026-12-13)
 
