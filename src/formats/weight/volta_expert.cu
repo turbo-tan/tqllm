@@ -388,7 +388,7 @@ void gemm_go(const Args & a, const __half * x, __nv_bfloat16 * y, const int * co
 }  // namespace
 
 bool ex_supported(int fmt) {
-    return fmt == 0 || fmt == 1 || fmt == 2 || fmt == 4 || fmt == 5 || fmt == 6 || fmt == 7 || fmt == 10 || fmt == 13 || fmt == 14 || fmt == 15 || fmt == 18;
+    return fmt == 0 || fmt == 1 || fmt == 2 || fmt == 4 || fmt == 5 || fmt == 6 || fmt == 7 || fmt == 10 || fmt == 13 || fmt == 14 || fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20;
 }
 
 void ex_matvec(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
@@ -405,6 +405,8 @@ void ex_matvec(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * w
         case 7: mv_go<K6>(a, b, x, ya, yb, ids, ngroups, topk, per_expert, dedup, s); break;
         case 15: mv_go<I8h>(a, b, x, ya, yb, ids, ngroups, topk, per_expert, dedup, s); break;
         case 18: mv_go<Q8e>(a, b, x, ya, yb, ids, ngroups, topk, per_expert, dedup, s); break;
+        case 19: mv_go<U5h>(a, b, x, ya, yb, ids, ngroups, topk, per_expert, dedup, s); break;
+        case 20: mv_go<U5s>(a, b, x, ya, yb, ids, ngroups, topk, per_expert, dedup, s); break;
         case 4: mv_go<Iq3s>(a, b, x, ya, yb, ids, ngroups, topk, per_expert, dedup, s); break;
         case 5: mv_go<Iq3x>(a, b, x, ya, yb, ids, ngroups, topk, per_expert, dedup, s); break;
         case 10: mv_go<Iq2s>(a, b, x, ya, yb, ids, ngroups, topk, per_expert, dedup, s); break;
@@ -428,6 +430,8 @@ void ex_gemm(int fmt, const uint8_t * w, const void * aux, const __half * x, __n
         case 7: gemm_go<K6>(a, x, y, counts, groups, capacity, experts, topk, per_expert, s); break;
         case 15: gemm_go<I8h>(a, x, y, counts, groups, capacity, experts, topk, per_expert, s); break;
         case 18: gemm_go<Q8e>(a, x, y, counts, groups, capacity, experts, topk, per_expert, s); break;
+        case 19: gemm_go<U5h>(a, x, y, counts, groups, capacity, experts, topk, per_expert, s); break;
+        case 20: gemm_go<U5s>(a, x, y, counts, groups, capacity, experts, topk, per_expert, s); break;
         case 4: gemm_go<Iq3s>(a, x, y, counts, groups, capacity, experts, topk, per_expert, s); break;
         case 5: gemm_go<Iq3x>(a, x, y, counts, groups, capacity, experts, topk, per_expert, s); break;
         case 10: gemm_go<Iq2s>(a, x, y, counts, groups, capacity, experts, topk, per_expert, s); break;

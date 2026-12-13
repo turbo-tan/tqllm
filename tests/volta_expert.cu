@@ -46,6 +46,7 @@ std::vector<float> down_bf(const __nv_bfloat16 * d, size_t n) {
 struct Fmt { uint32_t type; const char * name; int bytes, bw, d_off; };
 // block bytes, weights per block, offset of the FP16 d that must be finite
 const Fmt kFmts[] = {{12, "Q4_K", 144, 256, 0}, {13, "Q5_K", 176, 256, 0}, {14, "Q6_K", 210, 256, 208}, {8, "Q8_0", 34, 32, 0},
+                     {6, "Q5_0", 22, 32, 0}, {7, "Q5_1", 24, 32, 0},
                      {23, "IQ4_XS", 136, 256, 0}, {20, "IQ4_NL", 18, 32, 0}, {18, "IQ3_XXS", 98, 256, 0},
                      {21, "IQ3_S", 110, 256, 0}, {22, "IQ2_S", 82, 256, 0},
                      {334, "FNT4/512", 130, 512, 0}, {335, "FNT5/512", 162, 512, 0},
@@ -61,8 +62,8 @@ std::vector<char> raw_blocks(const Fmt & f, int64_t nblk) {
     for (int64_t b = 0; b < nblk; ++b) {
         char * p = r.data() + b * f.bytes;
         auto set = [&](int off, float v) { const uint16_t h = hbits(v); std::memcpy(p + off, &h, 2); };
-        set(f.d_off, f.type == 14 ? sc(rng) / 8 : f.type == 8 || f.type == 20 ? sc(rng) / 8 : sc(rng) / 4);
-        if (f.type == 12 || f.type == 13) set(2, sc(rng));
+        set(f.d_off, f.type == 14 ? sc(rng) / 8 : f.type == 8 || f.type == 20 || f.type == 6 || f.type == 7 ? sc(rng) / 8 : sc(rng) / 4);
+        if (f.type == 12 || f.type == 13 || f.type == 7) set(2, sc(rng));
         if (f.type == 14)
             for (int j = 192; j < 208; ++j) p[j] = char(1 + byte(rng) % 32);
     }
