@@ -1421,6 +1421,15 @@ inline int small_card_chunk(int prompt_tokens, int max_chunk) {
     const int up = (prompt_tokens + 1023) / 1024 * 1024;
     return std::min(max_chunk, std::max(up, 1024));
 }
+// When every expert already fits in VRAM on a 16 GB card (e.g. REAP-128E: 128/128 slots), no non-resident experts
+// stream per chunk, so multi-chunk prompts keep the engine's 16K chunk cap instead of inflating to 32K (which evicted
+// banks) and borrow only the shortfall instead of releasing all 40 banks.
+inline int small_card_max_chunk(bool all_experts_resident, int engine_chunk, int max_chunk = 32768) {
+    return all_experts_resident && engine_chunk > 0 ? std::min(engine_chunk, max_chunk) : max_chunk;
+}
+inline bool small_card_borrows_all_banks(bool small_card, bool all_experts_resident, int tokens, int chunk, bool auto_borrow) {
+    return small_card && !all_experts_resident && tokens > chunk && auto_borrow;
+}
 // A 24 GB card's prefill chunk for a prompt shorter than the engine chunk: the prompt's length rounded up to 1 KiB (at
 // least min_chunk, prefill_choice's floor), so its plan sizes the scratch arena for the prompt and not for a 16K chunk.
 // The prompt is one chunk either way (same chunk boundaries, same selection block), so the text does not change; the plan

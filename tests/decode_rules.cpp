@@ -1424,6 +1424,11 @@ int main() {
                   pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 131072, true) == AutoKv::Bf16Host &&
                   pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, false) == AutoKv::Bf16Host,
                   "pick_auto_kv_long preserves Bf16Host on non-small cards, <256K context, or spilling experts");
+            check(small_card_max_chunk(true, 16384, 32768) == 16384 &&
+                  small_card_max_chunk(false, 16384, 32768) == 32768 &&
+                  !small_card_borrows_all_banks(true, true, 20465, 16384, true) &&
+                  small_card_borrows_all_banks(true, false, 20465, 16384, true),
+                  "full-resident 16 GB small card caps chunk at engine_chunk and avoids evicting all 40 banks on multi-chunk prompts");
         }
     }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
