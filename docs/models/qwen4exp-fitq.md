@@ -1,5 +1,8 @@
 # Qwen4-35B-A3B FITQ (Experimental)
 
+Tested checkpoints: [needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw](https://huggingface.co/needmorevramog/Qwen4-35B-A3B-FITQ-4.0bpw)
+and [aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw](https://huggingface.co/aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw) (v1.0.3). Other FITQ packs are untested.
+
 Give `tqserve` the folder containing `model.fitq`, `config.json`, and the
 tokenizer and chat template sidecars, or the path to `model.fitq` itself.
 

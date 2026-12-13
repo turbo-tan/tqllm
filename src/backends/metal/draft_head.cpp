@@ -1,4 +1,5 @@
 #include <string>
+#include "contig_rc.hpp"
 #include "matrix_unit.hpp"
 #include "draft_head.hpp"
 #include "prefill.hpp"
@@ -95,7 +96,7 @@ for(uint r=0;r<RT;++r)for(uint t=0;t<2;++t)simdgroup_store(C[r][t],out+r*8*N+(g*
     auto xp=mx::astype(x,mx::float16);
     if(m<rows)xp=mx::concatenate({xp,mx::zeros({rows-m,K},mx::float16)},0);
     auto xs=mx::sum(mx::reshape(mx::astype(xp,mx::float32),{rows,KB,64}),-1);
-    auto y=kernel({*head.frag_codes,*head.frag_scales,*head.frag_biases,xs,mx::contiguous(xp)},{{rows,N}},{mx::float32},
+    auto y=kernel({*head.frag_codes,*head.frag_scales,*head.frag_biases,xs,tqllm::mlx_backend::contig_rc(xp)},{{rows,N}},{mx::float32},
                   {N/(8*NT)*32,1,1},{128,1,1},{{"K",K},{"N",N},{"RT",rt}},std::nullopt,false,mx::Device(mx::Device::gpu))[0];
     return m<rows?mx::slice(y,{0,0},{m,N}):y;
 }

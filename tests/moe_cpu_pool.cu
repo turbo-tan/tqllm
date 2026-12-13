@@ -218,6 +218,7 @@ int main() {
             CK(cudaMemcpy(d_x, x.data(), x.size() * 2, cudaMemcpyHostToDevice));
         }
     }
+    CK(cudaDeviceSynchronize());  // the host-to-device copies above may still be in flight; the graph runs on another stream
     tqllm::MoeCpuPool & pool = inplace;
     // a captured graph of 40 layer jobs (alternating layers), replayed 50 times: every replay's rows equal the first's
     cudaGraph_t g;

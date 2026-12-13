@@ -18,7 +18,7 @@ int attention_gen_partial_floats(int heads, int context, int nq) {
 void attention_gen128(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y,
                       float * part, const int * dpos, int nq, int max_seq, int h, int kh, float scale, bool causal,
                       int window, cudaStream_t s, int ring) {
-    if (h % kh || h / kh > GEN_MAXG) throw std::invalid_argument("attention_gen128: <= 8 query heads per KV head");
+    if (h % kh || h / kh > gen_maxg<128>()) throw std::invalid_argument("attention_gen128: <= 16 query heads per KV head");
     constexpr int CH = gen_chunk<128>();
     if (ring && (window <= 0 || ring % CH || ring < window + nq + CH))
         throw std::invalid_argument("attention_gen128: ring needs a window, ring % 64 == 0, ring >= window + nq + 64");
@@ -53,7 +53,7 @@ void attention_gen128_multi(const __nv_bfloat16 * q, const __nv_bfloat16 * const
                             int h, int kh, float scale, bool causal, int window, int S,
                             cudaStream_t s, int ring) {
     if (S <= 0) return;
-    if (h % kh || h / kh > GEN_MAXG) throw std::invalid_argument("attention_gen128_multi: <= 8 query heads per KV head");
+    if (h % kh || h / kh > gen_maxg<128>()) throw std::invalid_argument("attention_gen128_multi: <= 16 query heads per KV head");
     constexpr int CH = gen_chunk<128>();
     if (ring && (window <= 0 || ring % CH || ring < window + nq + CH))
         throw std::invalid_argument("attention_gen128_multi: ring needs a window, ring % 64 == 0, ring >= window + nq + 64");
@@ -73,7 +73,7 @@ void attention_gen128_multi(const __nv_bfloat16 * q, const __nv_bfloat16 * const
 void attention_gen256(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y,
                       float * part, const int * dpos, int nq, int max_seq, int h, int kh, float scale, bool causal,
                       cudaStream_t s) {
-    if (h % kh || h / kh > GEN_MAXG) throw std::invalid_argument("attention_gen256: <= 8 query heads per KV head");
+    if (h % kh || h / kh > gen_maxg<256>()) throw std::invalid_argument("attention_gen256: <= 8 query heads per KV head");
     const int nsplit = (max_seq + gen_chunk<256>() - 1) / gen_chunk<256>();
     attn_gen_split_k<256><<<dim3(kh, nsplit, nq), 128, 0, s>>>(q, kc, vc, part, dpos, nq, h, kh, scale, nsplit,
                                                                causal ? 1 : 0, 0, 0);

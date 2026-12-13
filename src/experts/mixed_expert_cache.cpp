@@ -936,6 +936,12 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         if (!s.miss_done) checked(cudaEventCreateWithFlags(&s.miss_done, cudaEventDisableTiming));
         checked(cudaEventRecord(s.miss_done, up)); s.miss_pending = true;
     }
+    // Not split: the copies above ran on the cache's own stream. A caller reading on cudaStreamPerThread (the other stream
+    // every wait in this file covers) is not ordered behind them unless it waits here.
+    if (!split && s.stream != cudaStreamPerThread && (!scatter.empty() || !direct.empty() || dma_issued || !picked.empty())) {
+        if (!s.miss_done) checked(cudaEventCreateWithFlags(&s.miss_done, cudaEventDisableTiming));
+        checked(cudaEventRecord(s.miss_done, s.stream)); checked(cudaStreamWaitEvent(cudaStreamPerThread, s.miss_done, 0));
+    }
     if (s.park) {  // this layer runs now: its queued guesses are useless, its parked ones become dead letters
         s.queue.layer_ran(layer); s.park->set_running(layer); s.park->layer_passed(layer);
         if (split) s.pump();

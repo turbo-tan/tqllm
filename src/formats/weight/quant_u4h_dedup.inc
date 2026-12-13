@@ -81,7 +81,7 @@ __global__ void __launch_bounds__(256, MT == 1 ? 4 : 3) u4h_dedup_k(const uint8_
     __syncthreads();
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
     const int row0 = int(blockIdx.x) * 16 * MT, nb = k / 32, rr = k / 256 * B::RB;
-    const bool tl = c_tiled_experts != 0;
+    const bool tl = c_tiled_experts != 0 && (nb & 3) == 0;
     const int64_t cstride = tl ? 512 * B::BPB : 32 * B::BPB;  // a lane's blocks s and s + 32: 8 tiles of 16 rows x 4 blocks apart
     const auto * rec = reinterpret_cast<const uint8_t *>(sm);
     // A row tile has u4h_matvec_k's 8 k chains (chain c: blocks 4c + t + 32 i in i order, then the sum over c). The MT x 8

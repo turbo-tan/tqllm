@@ -206,7 +206,8 @@ void check_paths(const fs::path & dir) {
     const auto empty = dir / "empty";
     fs::create_directory(empty);
     write(empty / "ignored.FITQ", "");
-    fs::create_directory(empty / "ignored.fitq");
+    // A case-insensitive volume (macOS default) already has this name from the file above.
+    if (!fs::exists(empty / "ignored.fitq")) fs::create_directory(empty / "ignored.fitq");
     check(!fitq::is_fitq_source(empty) && !fitq::is_fitq_source(empty / "ignored.FITQ") &&
           !fitq::is_fitq_source(empty / "missing.fitq"), "zero regular lowercase FITQ files");
     refuses("no .fitq file", [&] { fitq::fitq_folder(empty); });

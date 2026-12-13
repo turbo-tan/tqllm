@@ -1,5 +1,6 @@
 #include "quant_u4h.cuh"  // split from quant.cu: grouped expert matvec / GEMM and the decode dedup kernels
 #include <cstdlib>
+#include <map>
 
 namespace {
 #include "quant_u4h_dedup.inc"
@@ -18,6 +19,40 @@ __global__ void tile_rows_k(const char * src, char * dst, int rows, int nb, int 
 } // namespace
 
 namespace tqllm_cuda {
+struct ExpMvKey {
+    int fmt, rows, cols;
+    bool operator<(const ExpMvKey & o) const {
+        return fmt != o.fmt ? fmt < o.fmt : rows != o.rows ? rows < o.rows : cols < o.cols;
+    }
+};
+static std::map<ExpMvKey, int> g_exp_mv_mode;
+
+template <int F>
+static void launch_expert_mv_mode(int mode, const uint8_t * w, const __half2 * scales, const __half * x,
+                                  __nv_bfloat16 * y, int rows, int cols, const int * ids, int n, int topk,
+                                  bool per_expert_input, cudaStream_t stream) {
+    const unsigned gy = unsigned(n * topk);
+    if (cols <= 256) {
+        u4h_matvec_k<1, __nv_bfloat16, 1, F, 0, true, 1, false, 2><<<dim3(unsigned((rows + 15) / 16), gy), 64, 0, stream>>>(
+            w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input);
+    } else if (cols <= 512) {
+        u4h_matvec_k<1, __nv_bfloat16, 1, F, 0, true, 1, false, 4><<<dim3(unsigned((rows + 15) / 16), gy), 128, 0, stream>>>(
+            w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input);
+    } else if (mode == 5) {
+        u4h_matvec_k<1, __nv_bfloat16, 1, F, 1, true, 1, false, 8><<<dim3(unsigned((rows + 15) / 16), gy), 256, 0, stream>>>(
+            w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input);
+    } else if (mode == 2) {
+        u4h_matvec_k<1, __nv_bfloat16, 2, F, 0, true, 1, false, 8><<<dim3(unsigned((rows + 31) / 32), gy), 256, 0, stream>>>(
+            w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input);
+    } else if (mode == 4) {
+        u4h_matvec_k<1, __nv_bfloat16, 4, F, 0, true, 1, false, 8><<<dim3(unsigned((rows + 63) / 64), gy), 256, 0, stream>>>(
+            w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input);
+    } else {
+        u4h_matvec_k<1, __nv_bfloat16, 1, F, 0, true, 1, false, 8><<<dim3(unsigned((rows + 15) / 16), gy), 256, 0, stream>>>(
+            w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input);
+    }
+}
+
 void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half * x,
                      __nv_bfloat16 * y, int rows, int cols, const int * ids, int n, int topk,
                      bool per_expert_input, cudaStream_t stream) {
@@ -25,14 +60,18 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
         return volta::ex_matvec(fmt, w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, ids, n * topk, topk, per_expert_input, false, stream);
     tqllm::require_mma("k_expert_matvec");
     if (!w || !aux || !x || !y || !ids || rows <= 0 || cols <= 0 ||
-        cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
+        cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
         throw std::invalid_argument("k_expert_matvec: invalid shape");
     const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk));
     const auto * scales = static_cast<const __half2 *>(aux);
-    // Whole u4h family, not just K4/K5/K6: GROUPED is an indexing change in the same
-    // template the dense kernels use (NCOL 1, MT 1, PF 0), so grouped decode stays
-    // bit-identical to a row-sliced dense matvec (tests/moe_device.cu).
-    // Short k (<= 256 -> 2 warps, <= 512 -> 4 warps) avoids idle warps in the 8-warp loop.
+    if (fmt == 18 || fmt == 19 || fmt == 20) {
+        const auto it = g_exp_mv_mode.find({fmt, rows, cols});
+        const int mode = (it != g_exp_mv_mode.end()) ? it->second : 1;
+        if (fmt == 18) launch_expert_mv_mode<18>(mode, w, scales, x, y, rows, cols, ids, n, topk, per_expert_input, stream);
+        else if (fmt == 19) launch_expert_mv_mode<19>(mode, w, scales, x, y, rows, cols, ids, n, topk, per_expert_input, stream);
+        else launch_expert_mv_mode<20>(mode, w, scales, x, y, rows, cols, ids, n, topk, per_expert_input, stream);
+        return;
+    }
 #define TQ_KEXP_NW(F, NW) u4h_matvec_k<1, __nv_bfloat16, 1, F, 0, true, 1, false, NW><<<grid, (NW) * 32, 0, stream>>>( \
         w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input)
 #define TQ_KEXP(F) (cols <= 256 ? TQ_KEXP_NW(F, 2) : cols <= 512 ? TQ_KEXP_NW(F, 4) : TQ_KEXP_NW(F, 8))
@@ -54,11 +93,64 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
     case 15: TQ_KEXP(15); break;
     case 16: TQ_KEXP(16); break;
     case 17: TQ_KEXP(17); break;
-    case 18: TQ_KEXP(18); break;
     default: throw std::invalid_argument("k_expert_matvec: unsupported format");
     }
 #undef TQ_KEXP
 #undef TQ_KEXP_NW
+}
+
+void calibrate_expert_matvec(int fmt, const uint8_t * w, const void * aux, int rows, int cols, int slots, int topk, cudaStream_t stream) {
+    if (!tqllm::has_mma_m16n8() || (fmt != 18 && fmt != 19 && fmt != 20) || cols <= 512 || slots < topk || topk <= 0) return;
+    const ExpMvKey key{fmt, rows, cols};
+    if (g_exp_mv_mode.count(key)) return;
+    constexpr int R = 8;
+    __half * x = nullptr;
+    __nv_bfloat16 * y = nullptr;
+    int * d_ids = nullptr;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    bool ok = cudaMalloc(&x, size_t(cols) * 2) == cudaSuccess &&
+              cudaMalloc(&y, size_t(topk) * rows * 2) == cudaSuccess &&
+              cudaMalloc(&d_ids, size_t(R) * topk * sizeof(int)) == cudaSuccess &&
+              cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess;
+    int best_mode = 1;
+    if (ok) {
+        std::vector<int> h_ids(size_t(R) * topk);
+        for (int r = 0; r < R; ++r) {
+            for (int k = 0; k < topk; ++k) h_ids[size_t(r) * topk + k] = int((int64_t(r) * topk + k) * 19 % slots);
+        }
+        cudaMemsetAsync(x, 0, size_t(cols) * 2, stream);
+        cudaMemcpyAsync(d_ids, h_ids.data(), h_ids.size() * sizeof(int), cudaMemcpyHostToDevice, stream);
+        const auto * sc = static_cast<const __half2 *>(aux);
+        float best_ms = 1e30f;
+        for (int mode : {1, 5, 2, 4}) {
+            auto run = [&](int i) {
+                const int * ids_i = d_ids + size_t(i % R) * topk;
+                if (fmt == 18) launch_expert_mv_mode<18>(mode, w, sc, x, y, rows, cols, ids_i, 1, topk, false, stream);
+                else if (fmt == 19) launch_expert_mv_mode<19>(mode, w, sc, x, y, rows, cols, ids_i, 1, topk, false, stream);
+                else launch_expert_mv_mode<20>(mode, w, sc, x, y, rows, cols, ids_i, 1, topk, false, stream);
+            };
+            for (int i = 0; i < 4; ++i) run(i);
+            cudaEventRecord(e0, stream);
+            for (int i = 0; i < 16; ++i) run(i);
+            cudaEventRecord(e1, stream);
+            cudaEventSynchronize(e1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, e0, e1);
+            if (ms < best_ms * 0.99f) {
+                best_ms = ms;
+                best_mode = mode;
+            }
+        }
+        if (cudaGetLastError() != cudaSuccess) best_mode = 1;
+    } else {
+        cudaGetLastError();
+    }
+    if (x) cudaFree(x);
+    if (y) cudaFree(y);
+    if (d_ids) cudaFree(d_ids);
+    if (e0) cudaEventDestroy(e0);
+    if (e1) cudaEventDestroy(e1);
+    g_exp_mv_mode[key] = best_mode;
 }
 
 
@@ -100,7 +192,7 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
     if (!tqllm::has_mma_m16n8() && volta::ex_supported(fmt))
         return volta::ex_matvec(fmt, w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, dmap, groups, 1, false, true, stream);
     tqllm::require_mma("k_expert_matvec_dedup");
-    if (!w || !aux || !x || !y || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
+    if (!w || !aux || !x || !y || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
         throw std::invalid_argument("k_expert_matvec_dedup: invalid shape");
     // Two 16-row tiles per block (MT 2: per row the same k split and MMA order, bit-identical; GB10 down IQ4_NL 100
     // groups 371 -> 330 us, the paired gate / up launch below stays at MT 1: IQ3_XXS 572 -> 611 us with MT 2)
@@ -130,6 +222,8 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
         case 15: TQ_DEDUP(15); break;
         case 16: TQ_DEDUP(16); break;
         case 18: TQ_DEDUP(18); break;
+        case 19: TQ_DEDUP(19); break;
+        case 20: TQ_DEDUP(20); break;
         default: throw std::invalid_argument("k_expert_matvec_dedup: unsupported format");
     }
 #undef TQ_DEDUP
@@ -171,7 +265,7 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
         return volta::ex_matvec(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, ids, n * topk, topk, false, false, stream);
     tqllm::require_mma("k_expert_matvec2");
     if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !ids || rows <= 0 || cols <= 0 ||
-        cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
+        cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
         throw std::invalid_argument("k_expert_matvec2: invalid shape");
     const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk), 2u);
     const auto * sa = static_cast<const __half2 *>(auxa); const auto * sb = static_cast<const __half2 *>(auxb);
@@ -195,6 +289,8 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
         case 16: TQ_PAIR(16); break;
         case 17: TQ_PAIR(17); break;
         case 18: TQ_PAIR(18); break;
+        case 19: TQ_PAIR(19); break;
+        case 20: TQ_PAIR(20); break;
         default: throw std::invalid_argument("k_expert_matvec2: unsupported format");
     }
 #undef TQ_PAIR
@@ -226,6 +322,8 @@ static void dedup2_launch(int fmt, const uint8_t * wa, const void * auxa, const 
         case 15: TQ_DEDUP2(15); break;
         case 16: TQ_DEDUP2(16); break;
         case 18: TQ_DEDUP2(18); break;
+        case 19: TQ_DEDUP2(19); break;
+        case 20: TQ_DEDUP2(20); break;
         default: throw std::invalid_argument("k_expert_matvec_dedup2: unsupported format");
     }
 #undef TQ_DEDUP2
@@ -243,7 +341,7 @@ void k_expert_matvec_dedup2(int fmt, const uint8_t * wa, const void * auxa, cons
     if (!tqllm::has_mma_m16n8() && volta::ex_supported(fmt))
         return volta::ex_matvec(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, 1, false, true, stream);
     tqllm::require_mma("k_expert_matvec_dedup2");
-    if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
+    if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
         throw std::invalid_argument("k_expert_matvec_dedup2: invalid shape");
     dedup2_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, groups >= dedup_pf_min(fmt), stream);
 }
@@ -363,8 +461,11 @@ void k_expert_gemm(int fmt, const uint8_t * w, const void * aux, const __half * 
     if (!tqllm::has_mma_m16n8() && volta::ex_supported(fmt))
         return volta::ex_gemm(fmt, w, aux, x, y, rows, cols, counts, groups, capacity, experts, topk, per_expert_input, stream);
     tqllm::require_mma("k_expert_gemm");
+    const int k_align = (fmt == 14 || fmt == 16) ? 128
+                      : (fmt == 0 || fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20) ? 64
+                      : 256;
     if (!w || !aux || !x || !y || !counts || !groups || rows <= 0 || cols <= 0 ||
-        cols % (fmt == 14 || fmt == 15 || fmt == 16 || fmt == 18 ? 128 : 256) || capacity <= 0 || capacity > 65535 * 64 ||
+        cols % k_align || capacity <= 0 || capacity > 65535 * 64 ||
         experts <= 0 || experts > 65535 || topk <= 0)
         throw std::invalid_argument("k_expert_gemm: invalid shape");
     const dim3 grid(unsigned((rows + 63) / 64), unsigned((capacity + 63) / 64), unsigned(experts));
@@ -391,6 +492,8 @@ void k_expert_gemm(int fmt, const uint8_t * w, const void * aux, const __half * 
     case 16: u4h_gemm_k<16, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
     case 17: u4h_gemm_k<17, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
     case 18: u4h_gemm_k<18, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 19: u4h_gemm_k<19, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
+    case 20: u4h_gemm_k<20, true><<<grid, 256, 0, stream>>>(w, scales, x, y, rows, cols, capacity, rows, counts, groups, capacity, topk, per_expert_input); break;
     default: throw std::invalid_argument("k_expert_gemm: unsupported format");
     }
 }

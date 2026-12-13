@@ -18,6 +18,15 @@ Qwen4-35B-A3B (Unsloth UD-IQ4_XS) on one RTX 3090, exact mode, MTP drafting: sho
 code and **300 tok/s** on prose, and a **261K-token** prompt gets its first token in **48 s**
 ([method, every length, and Strata beside it](docs/BENCHMARKS.md)).
 
+**New in [3.2.0](https://github.com/turbo-tan/tqllm/releases/tag/v3.2.0)** ([all changes](CHANGELOG.md)): FITQ model
+files for Qwen4-35B-A3B (a `.fitq` file or FITQ folder, with MTP drafting, vision and two GPUs; by @fdematos,
+[guide](docs/models/qwen4exp-fitq.md)), new engines for Gemma 4 E4B / E2B, Nemotron-H and Muse Glimmer 30B, and
+faster Qwen4-35B prefill on Apple Silicon (M5 Pro, 32K prompt: 2,693 tok/s, 3.1.0: 2,403).
+
+<p align="center">
+  <img src="https://tqllm.com/assets/tqllm-3.2.0.png" alt="tqLLM 3.2.0" width="860">
+</p>
+
 ## Install and run
 
 **Mac** (Apple Silicon, macOS 15 or newer):
@@ -65,6 +74,11 @@ Also: [Docker, source build and your own GGUF](docs/guides/quickstart.md) | [Win
 | Qwen3.8-Flash-Next (125B MoE) | 24 GB GPU + 64 GB RAM, GB10 | `tqllm serve --flash-next`; [files](https://huggingface.co/YTan2000/Qwen3.8-Flash-Next-tqLLM) |
 | Inkling-2-Mini | NVIDIA 16 GB and up, GB10, Apple Silicon, RX 580 (Vulkan) | [guide](docs/models/inkling2.md) |
 | GLM-5.3-Flash, MiniMax-M3.1-Flash | one GB10 | [guide](docs/guides/gb10-big-moe.md) |
+| Qwen4-35B-A3B FITQ | NVIDIA 24 GB and up, two GPUs with `--split layer` | a `.fitq` file or FITQ folder; [guide](docs/models/qwen4exp-fitq.md) |
+| Gemma 4 E4B / E2B | NVIDIA (RTX 3090 tested) | a GGUF of `gemma-4-E4B-it` or `gemma-4-E2B-it` (Q8_0 tested) |
+| Nemotron-H (Nemotron-3-Nano-30B-A3B) | GB10, NVIDIA 24 GB | a GGUF of the model (Q4_K_M tested) |
+| Muse Glimmer 30B | RTX 3090 | [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF) (UD-Q4_K_XL), TQ3_4S |
+| Nanbeige4.3-3B | RTX 3090, Tesla V100 | [guide](docs/models/nanbeige.md) |
 
 File formats, GPU memory use and what each check covered: **[Supported models](docs/SUPPORTED.md)**.
 Not sure what fits your card? [Choose a setup](docs/guides/choose-your-setup.md).

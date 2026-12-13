@@ -1,6 +1,7 @@
 // Load check of the M5 matrix-unit kernels against CPU references (issue #24: on macOS 27 an M5 / M5 Max ran them and
 // answered one repeated token, while the M1-M4 paths answered correctly on the same files).
 #include "matrix_unit.hpp"
+#include "contig_rc.hpp"
 #include "attention_exact.hpp"
 #include "nax_affine.hpp"
 #include <algorithm>
@@ -19,7 +20,7 @@ uint16_t bf16_bits(float v) {uint32_t u; std::memcpy(&u, &v, 4); return uint16_t
 float bf16_value(uint16_t b) {const uint32_t u = uint32_t(b) << 16; float f; std::memcpy(&f, &u, 4); return f;}
 float bf16_round(float v) {return bf16_value(bf16_bits(v));}
 std::vector<float> host(const mx::array& y) {
-    auto c = mx::contiguous(mx::astype(y, mx::float32)); mx::eval(c);
+    auto c = tqllm::mlx_backend::contig_rc(mx::astype(y, mx::float32)); mx::eval(c);
     return std::vector<float>(c.data<float>(), c.data<float>() + c.size());
 }
 // largest |got - want| over the largest |want|
@@ -117,7 +118,7 @@ NaxAffine first_rows(const NaxAffine& w, int rows) {
         if (a.ndim() < 1 || a.shape(0) != w.rows / 32) return a;
         mx::Shape start(a.ndim(), 0), stop = a.shape();
         stop[0] = rows / 32;
-        return mx::contiguous(mx::slice(a, start, stop));
+        return tqllm::mlx_backend::contig_rc(mx::slice(a, start, stop));
     };
     s.words = cut(w.words); s.high = cut(w.high); s.scales = cut(w.scales); s.biases = cut(w.biases);
     s.rows = rows; s.split = nax_affine_splits(w);

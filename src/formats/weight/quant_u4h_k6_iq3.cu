@@ -203,4 +203,8 @@ void k6_mma_hc_up_mix_rs(const uint8_t * w6, const uint8_t * kr, bool tiled, con
         }
     }
 }
+
+TQ_U4H_BOTH(20);
+TQ_U4H_LAUNCH(float, 20, true);
+TQ_U4H_LAUNCH(__nv_bfloat16, 20, true);
 } // namespace tqllm_cuda

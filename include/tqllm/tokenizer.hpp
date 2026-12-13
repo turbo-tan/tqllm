@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -28,6 +29,8 @@ public:
     size_t piece_cache_size() const;
     size_t piece_cache_capacity() const;
     uint32_t eos_id() const { return eos_id_; }
+    uint32_t bos_id() const { return bos_id_; }
+    bool add_bos() const { return add_bos_; }
     // end of generation: EOS, or the GGUF's end-of-turn / end-of-message ids when it names them (GLM ends a turn with
     // <|user|> / <|observation|>, not its EOS)
     bool is_eog(uint32_t id) const { return id == eos_id_ || id == eot_id_ || id == eom_id_; }
@@ -44,12 +47,15 @@ private:
     std::vector<std::pair<std::string, std::string>> merges_;
     std::unordered_map<std::string, uint32_t> merge_rank_;
     std::vector<std::tuple<uint32_t, uint32_t, uint8_t>> unicode_ranges_;
-    uint32_t eos_id_ = 151645, eot_id_ = UINT32_MAX, eom_id_ = UINT32_MAX;
+    uint32_t eos_id_ = 151645, eot_id_ = UINT32_MAX, eom_id_ = UINT32_MAX, bos_id_ = UINT32_MAX;
+    bool add_bos_ = false;
     bool is_letter(uint32_t cp) const;
     bool marks_in_letters_ = false;  // Qwen3.5 pre-tokenizer: \p{M} joins letter runs
-    bool o200k_ = false;             // MiniMax-M3 pre-tokenizer: o200k-style case-aware letter runs
+    bool o200k_ = false;
+    bool tekken_ = false;            // Pixtral / Tekken (Nemotron-3): o200k without contractions, single-digit \p{N}, ignore_merges             // MiniMax-M3 pre-tokenizer: o200k-style case-aware letter runs
     bool digits3_ = false;           // GLM-4 / GLM-5 pre-tokenizer: digit runs of up to 3
     bool spm_ = false;               // Nanbeige (pre "nanbeige"): Llama-style BPE, Metaspace pre-tokenizer, <0xXX> byte fallback
+    bool spm_bpe_ = false;           // Gemma 4 (model "gemma4"): SPM-style BPE (space -> U+2581, split on newlines, <0xXX> byte fallback)
     bool ignore_merges_ = false;     // Qwen4 (pre "qwen4", tiktoken-style): a pre-token that is a vocabulary piece is one token
     bool tiktoken_ranks_ = false;    // tiktoken.model rank-based BPE: merge adjacent pairs by ascending rank of concatenation
     std::vector<std::tuple<uint32_t, uint32_t, uint8_t>> case_ranges_;  // 16 = Lu / Lt, 32 = Ll

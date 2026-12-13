@@ -194,12 +194,19 @@ struct Engine {
 // GLM-5.3-Flash (GGUF arch glm5-next / glm5next), src/models/glm/glm5next/glm5next.cpp; split GGUFs open from any shard
 bool is_glm5next_gguf(const std::string & path);
 bool is_minimax_gguf(const std::string & path);
+bool is_nemotron_h_gguf(const std::string & path);
+// Nemotron-H / Nemotron-H MoE (Mamba-2 + MoE + NoPE GQA + Dense MLP), src/models/nemotron/nemotron_h
+std::unique_ptr<Engine> make_nemotron_h_engine(const std::string & path, const std::string & tokenizer, uint32_t context,
+                                               int slots = 1, const EngineOptions & options = {});
 // Inkling-2-Mini (HF folder, Inkling2LoopForConditionalGeneration), src/models/inkling2/loop; MTP from mtp.safetensors
 std::unique_ptr<Engine> make_inkling2_engine(const std::string & dir, uint32_t context, bool mtp, bool exact = true, const std::string & draft_model = {},
                                             int expert_kernels = -1, int slots = 1, bool turn_fast = false,
                                             bool self_spec = false, const std::string & self_draft_adapter = {});
 // Nanbeige4.x (HF folder, NanbeigeForCausalLM), src/models/nanbeige/nanbeige4; BF16, one slot
 std::unique_ptr<Engine> make_nanbeige_engine(const std::string & path, const std::string & tokenizer, uint32_t context);
+// Muse family (GGUF arch muse-glimmer / muse-spark), src/models/muse/glimmer; BF16/FP16 dense path, one slot
+bool is_muse_gguf(const std::string & path);
+std::unique_ptr<Engine> make_muse_engine(const std::string & path, const std::string & tokenizer, uint32_t context);
 // tensor parallelism over linked boxes: world ranks, rank 0 at peer:port (rank 0 listens there for the others)
 struct TpConfig { int rank = 0, world = 1; std::string peer; int port = 29600; };
 // draft: a DFlash2 GGUF (-md); slots: --np; tp: tensor parallel over boxes (rank 0 serves, rank 1 runs glm-gpu --tp-rank 1)

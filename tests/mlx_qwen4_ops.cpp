@@ -570,7 +570,8 @@ void test_combine_norm_and_router() {
     }
 
     // Test fused qwen4_attn_prep + qwen4_attn_gate vs MLX reference & m=1 == m=9 parity
-    {
+    for (unsigned seed : {0u, 58u, 668u}) {
+        mx::random::seed(seed);
         const int m = 9, ah = 16, akvh = 4, ahd = 256, arot = 64, qdim = ah * 2 * ahd, kdim = akvh * ahd;
         auto bf = [](const mx::array& a) { return mx::astype(mx::astype(a, mx::bfloat16), mx::float32); };
         auto all = mx::random::normal({m, qdim + 2 * kdim}, mx::float32);
@@ -586,6 +587,12 @@ void test_combine_norm_and_router() {
         auto qr_ref = mx::transpose(mx::reshape(bf(mx::fast::rms_norm(mx::slice(qg, {0,0,0}, {m,ah,ahd}), qnw, 1e-6f)), {1, m, ah, ahd}), {0, 2, 1, 3});
         auto kr_ref = mx::transpose(mx::reshape(bf(mx::fast::rms_norm(mx::reshape(mx::slice(all, {0, qdim}, {m, qdim + kdim}), {1, m, akvh, ahd}), knw, 1e-6f)), {1, m, akvh, ahd}), {0, 2, 1, 3});
         qr_ref = bf(mx::transpose(mx::fast::rope(mx::transpose(qr_ref, {2,1,0,3}), arot, false, 10000000.0f, 1.0f, pos_arr), {2,1,0,3}));
+        // RMS reduction order can round a key differently before RoPE mixes the pair.
+        // Check both stages with identical inputs, including the cancellation case at seed 668.
+        auto zero = mx::zeros({m}, mx::int32);
+        auto k_norm = qwen4_attn_prep(all, qnw, knw, zero, true, ah, akvh, ahd, arot, 10000000.0f, 1e-6f)[1];
+        auto norm_ref = kr_ref;
+        kr_ref = mx::astype(k_norm, mx::float32);
         kr_ref = mx::astype(bf(mx::transpose(mx::fast::rope(mx::transpose(kr_ref, {2,1,0,3}), arot, false, 10000000.0f, 1.0f, pos_arr), {2,1,0,3})), mx::bfloat16);
         auto vr_ref = mx::astype(bf(mx::transpose(mx::reshape(mx::slice(all, {0, qdim + kdim}, {m, qdim + 2 * kdim}), {1, m, akvh, ahd}), {0, 2, 1, 3})), mx::bfloat16);
         auto eq = mx::max(mx::abs(mx::subtract(q_f, qr_ref)));
@@ -599,12 +606,24 @@ void test_combine_norm_and_router() {
         auto [q1, k1, v1] = qwen4_attn_prep(mx::slice(all, {0,0}, {1, qdim + 2 * kdim}), qnw, knw, mx::array(&off, {1}, mx::int32), false, ah, akvh, ahd, arot, 10000000.0f, 1e-6f);
         auto ep1 = mx::max(mx::abs(mx::subtract(q1, mx::slice(q_f, {0,0,0,0}, {1,ah,1,ahd}))));
         mx::eval({eq, ek, ev, eg, ep1});
-        // q is BF16: one step at |v| in [2, 4) is 0.0156, so count the difference in steps of the reference value
-        auto step = mx::power(mx::array(2.0f), mx::subtract(mx::floor(mx::log2(mx::maximum(mx::abs(mx::astype(qr_ref, mx::float32)), mx::array(1.0f)))), mx::array(7.0f)));
-        const float qsteps = mx::max(mx::divide(mx::abs(mx::subtract(mx::astype(q_f, mx::float32), mx::astype(qr_ref, mx::float32))), step)).item<float>();
-        std::fprintf(stderr, "ATTN_PREP_Q max diff %g = %.2f BF16 steps\n", eq.item<float>(), qsteps);
+        auto bf_steps = [](const mx::array& got, const mx::array& reference) {
+            auto ref = mx::astype(reference, mx::float32);
+            auto exp = mx::floor(mx::log2(mx::maximum(mx::abs(ref), mx::array(1.0f))));
+            auto step = mx::power(mx::array(2.0f), mx::subtract(exp, mx::array(7.0f)));
+            return mx::max(mx::divide(mx::abs(mx::subtract(mx::astype(got, mx::float32), ref)), step)).item<float>();
+        };
+        const float qsteps = bf_steps(q_f, qr_ref), ksteps = bf_steps(k_norm, norm_ref);
+        std::fprintf(stderr, "ATTN seed=%u Q=%g (%g steps) K rope=%g K norm=%g steps gate=%g\n",
+                     seed, eq.item<float>(), qsteps, ek.item<float>(), ksteps, eg.item<float>());
         check(qsteps <= 1.0f, "attn_prep_q");
+        check(ksteps <= 1.0f, "attn_prep_k_norm");
         check(ek.item<float>() < 1e-2f, "attn_prep_k");
+        for (int t = 0; t < m; ++t) {
+            auto single = t == 0 ? k1 : qwen4_attn_prep(mx::slice(all, {t, 0}, {t + 1, qdim + 2 * kdim}),
+                qnw, knw, mx::slice(pos_arr, {t}, {t + 1}), false, ah, akvh, ahd, arot, 10000000.0f, 1e-6f)[1];
+            check(mx::array_equal(single, mx::slice(k_f, {0, 0, t, 0}, {1, akvh, t + 1, ahd})).item<bool>(),
+                  "attn_prep_k_m1_m9_exact");
+        }
         check(ev.item<float>() == 0.0f, "attn_prep_v");
         check(eg.item<float>() < 2e-2f, "attn_gate");
         check(ep1.item<float>() == 0.0f, "attn_prep_m1_m9_exact");
@@ -692,6 +711,10 @@ void test_combine_norm_and_router() {
             const float pxd = mx::max(mx::abs(mx::subtract(pout, pmout))).item<float>();
             std::printf("moe prefill n=%d %s: max |nax - mlx| %.2e\n", pn, mode.c_str(), pxd);
             check(pxd < 5e-3f, mode == "mxfp4" ? "moe_prefill_kernels_agree_mxfp4" : "moe_prefill_kernels_agree_affine");
+            auto pv1 = qwen4_moe_nax_prefill(px, pids, pwts, gb, ub, db, psh, psw, false, 0);
+            auto pv2 = qwen4_moe_nax_prefill(px, pids, pwts, gb, ub, db, psh, psw, false, 1);
+            const float vd = mx::max(mx::abs(mx::subtract(pv1, pv2))).item<float>();
+            check(vd < 5e-3f, mode == "mxfp4" ? "moe_prefill_v2_agree_mxfp4" : "moe_prefill_v2_agree_affine");
             }
         }
     }
@@ -754,7 +777,11 @@ void test_combine_norm_and_router() {
         auto q_g = mx::zeros({1, 1024, 16, 128}, mx::float32), v_g = mx::zeros({1, 1024, 32, 128}, mx::float32);
         auto d_g = mx::ones({1, 1024, 32}, mx::float32), b_g = mx::zeros({1, 1024, 32}, mx::float32), st_g = mx::zeros({1, 32, 128, 128}, mx::float32);
         auto r1k = mx::zeros({1024, 4, 2048}, mx::float32), n1k = mx::zeros({1024, 4, 2048}, mx::float32), f1k = mx::zeros({1024, 2048}, mx::float32);
-        mx::eval(q_g, v_g, d_g, b_g, st_g, r1k, n1k, f1k);
+        auto n1k_f16 = mx::zeros({1024, 4, 2048}, mx::float16), f1k_8k = mx::zeros({1024, 8192}, mx::float16);
+        auto lw_s1k = mx::zeros({1024, 256}, mx::float16), inj1k = mx::zeros({1024, 4}, mx::float32);
+        auto hcdi0_p = nax_mxfp4_from_quantized_padded(hcdi[0].weight, *hcdi[0].scales, 128);
+        mx::eval(q_g, v_g, d_g, b_g, st_g, r1k, n1k, f1k, n1k_f16, f1k_8k, lw_s1k, inj1k,
+                 hcdi0_p.words, hcdi0_p.scales, hcdi0_p.biases);
         bench("pp1k_1x_gdn_scan8_staged", [&]() { return gdn_scan(q_g, q_g, v_g, d_g, b_g, st_g, false, false).output; }, 5);
         bench("pp1k_1x_hc_cur", [&]() {
             auto f = mx::reshape(n1k, {1024, 8192});
@@ -765,6 +792,15 @@ void test_combine_norm_and_router() {
             auto lg = mx::reshape(nax_affine_prefill(*hcu[0].nax, lws, 0, std::nullopt, 32, 64, 4, 0, 1, 1), {1024, 4, 2048});
             auto h = qwen4_hc_mix(n1k, lg);
             return qwen4_hc_combine_norm(r1k, h, ij, g1, 1e-6f).second;
+        }, 5);
+        bench("pp1k_1x_hc_di", [&]() {
+            return nax_affine_prefill(hcdi0_p, f1k_8k, 0, std::nullopt, 32, 64, 4, 1, 1, 1);
+        }, 5);
+        bench("pp1k_1x_hc_up_mix", [&]() {
+            return nax_affine_hc_up_mix_prefill(*hcu[0].nax, n1k_f16, lw_s1k, 4, 1);
+        }, 5);
+        bench("pp1k_1x_hc_comb_norm", [&]() {
+            return qwen4_hc_combine_norm(r1k, f1k, inj1k, g1, 1e-6f, 1, true).second;
         }, 5);
 
         // Cold 30x dense projection decode [12288, 2048] (378 MB, real random weights, chained via eval vector):
@@ -815,6 +851,46 @@ void test_combine_norm_and_router() {
         auto lm_nax = nax_mxfp4_from_quantized(q_lm[0], q_lm[1]);
         bench("dec_lm_head_nax", [&]() { return nax_affine_matmul(lm_nax, x1_f16, false, false); }, 5);
         bench("dec_lm_head_qmv", [&]() { return mx::quantized_matmul(x1_bf, q_lm[0], q_lm[1], std::nullopt, true, 32, 4, "mxfp4"); }, 5);
+
+        auto prev_g = mx::zeros({3, 10240}, mx::float32), qkvz_g = mx::zeros({1, 16384}, mx::float32);
+        auto conv_w_g = mx::zeros({10240, 4}, mx::float32), ab_w_g = mx::zeros({96, 2048}, mx::float32);
+        auto dt_bias_g = mx::zeros({48}, mx::float32), a_neg_g = mx::ones({48}, mx::float32), norm_w_g = mx::ones({128}, mx::float32);
+        std::vector<mx::array> st_gdn;
+        for (int i = 0; i < 30; ++i) st_gdn.push_back(mx::zeros({1, 48, 128, 128}, mx::float32));
+        mx::eval(prev_g, qkvz_g, conv_w_g, ab_w_g, dt_bias_g, a_neg_g, norm_w_g);
+        mx::eval(st_gdn);
+        bench_vec("dec_30x_gdn_step", [&]() {
+            std::vector<mx::array> ys;
+            ys.reserve(30);
+            for (int i = 0; i < 30; ++i) {
+                auto st = gdn_step_fused(prev_g, qkvz_g, conv_w_g, x1_f16, ab_w_g, dt_bias_g, a_neg_g, qkvz_g,
+                                         norm_w_g, 1e-6f, 1.0f / std::sqrt(128.0f), st_gdn[size_t(i)], 16, 48,
+                                         16384, 16384, 10240, nullptr, 0, true, false);
+                ys.push_back(std::move(st.out));
+            }
+            return ys;
+        }, 5);
+
+        std::vector<mx::array> k_qsa, v_qsa;
+        for (int i = 0; i < 10; ++i) {
+            k_qsa.push_back(mx::zeros({1, 2, 8192, 256}, mx::bfloat16));
+            v_qsa.push_back(mx::zeros({1, 2, 8192, 256}, mx::bfloat16));
+        }
+        auto q_qsa = mx::zeros({1, 16, 1, 256}, mx::float32);
+        QsaRows qrd_qsa{mx::zeros({1, kQsaHeads, kQsaDim}, mx::float32),
+                        mx::zeros({8192 / kQsaBlock, kQsaDim}, mx::float16), 2048};
+        mx::eval(k_qsa);
+        mx::eval(v_qsa);
+        mx::eval(q_qsa, qrd_qsa.q, qrd_qsa.blocks);
+        bench_vec("dec_10x_qsa_8k", [&]() {
+            std::vector<mx::array> ys;
+            ys.reserve(10);
+            for (int i = 0; i < 10; ++i) {
+                ys.push_back(decode_attention_exact(q_qsa, k_qsa[size_t(i)], v_qsa[size_t(i)],
+                                                    1.0f / std::sqrt(256.0f), 8192, nullptr, &qrd_qsa));
+            }
+            return ys;
+        }, 5);
 
         std::vector<Qwen4ExpertBank> eg, eu, ed, ng, nu, nd;
         for (int i = 0; i < 8; ++i) {
@@ -893,9 +969,21 @@ void test_combine_norm_and_router() {
             }, 3);
             bench_vec("pp2k_8x_moe_nax_skew", [&]() {
                 std::vector<mx::array> ys;
-                for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_nax_prefill(x2k, ids2k, wts2k, ng[i], nu[i], nd[i], sh2k));
+                for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_nax_prefill(x2k, ids2k, wts2k, ng[i], nu[i], nd[i], sh2k, std::nullopt, false, 0));
                 return ys;
             }, 3);
+            bench_vec("pp2k_8x_moe_nax_skew_v2", [&]() {
+                std::vector<mx::array> ys;
+                for (int i = 0; i < 8; ++i) ys.push_back(qwen4_moe_nax_prefill(x2k, ids2k, wts2k, ng[i], nu[i], nd[i], sh2k, std::nullopt, false, 1));
+                return ys;
+            }, 3);
+            {
+                auto y1 = qwen4_moe_nax_prefill(x2k, ids2k, wts2k, ng[0], nu[0], nd[0], sh2k, std::nullopt, false, 0);
+                auto y2 = qwen4_moe_nax_prefill(x2k, ids2k, wts2k, ng[0], nu[0], nd[0], sh2k, std::nullopt, false, 1);
+                const float md = mx::max(mx::abs(mx::subtract(y1, y2))).item<float>();
+                std::printf("MOE_NAX_V2_MAXDIFF %.6g\n", double(md));
+                check(md < 5e-2f, "moe_nax_v2_skew_agree");
+            }
             {
                 std::vector<uint32_t> sk4(4096 * 8);
                 uint32_t h4 = 1357924680u;
@@ -1242,6 +1330,309 @@ void test_ple_prefetch() {
     fs::remove(path);
 }
 
+void test_m3_attn_and_hc_ops() {
+    auto bf = [](const mx::array& a) { return mx::astype(mx::astype(a, mx::bfloat16), mx::float32); };
+    // 1. qwen4_attn_prep (q_mode = 0 and 1, FP16/BF16 all) + qwen4_attn_gate (5D out, FP16/BF16 all, out_fp16)
+    {
+        const int m = 19, heads = 16, kvh = 2, gqa = 8, hd = 256, rot = 64;
+        const int mp = ((m + 7) / 8) * 8;
+        const int qdim = heads * 2 * hd, kdim = kvh * hd, all_cols = qdim + 2 * kdim;
+        std::vector<float> all_v(size_t(m) * all_cols), qn_v(hd), kn_v(hd), out_v(size_t(heads) * m * hd);
+        for (size_t i = 0; i < all_v.size(); ++i) all_v[i] = std::sin(0.017f * float(i % 997)) * 0.8f;
+        for (int i = 0; i < hd; ++i) {
+            qn_v[i] = 1.0f + 0.1f * std::cos(0.05f * float(i));
+            kn_v[i] = 1.0f + 0.1f * std::sin(0.07f * float(i));
+        }
+        for (size_t i = 0; i < out_v.size(); ++i) out_v[i] = std::cos(0.013f * float(i % 883)) * 0.7f;
+        auto all_f32 = mx::array(all_v.data(), {m, all_cols}, mx::float32);
+        auto qnw = mx::array(qn_v.data(), {hd}, mx::float32);
+        auto knw = mx::array(kn_v.data(), {hd}, mx::float32);
+        auto out4_f32 = mx::array(out_v.data(), {1, heads, m, hd}, mx::float32);
+        auto out5_f32 = mx::contiguous(mx::transpose(mx::reshape(out4_f32, {1, kvh, gqa, m, hd}), {0, 1, 3, 2, 4}));
+        const int off = 128;
+        auto pos_scalar = mx::array(&off, {1}, mx::int32);
+        std::vector<int32_t> pos_vec(m);
+        for (int i = 0; i < m; ++i) pos_vec[i] = off + (i / 2);
+        auto pos_per_row_arr = mx::array(pos_vec.data(), {m}, mx::int32);
+
+        for (mx::Dtype all_dt : {mx::float16, mx::bfloat16}) {
+            auto all_in = mx::astype(all_f32, all_dt);
+            auto all_in_f32 = mx::astype(all_in, mx::float32);
+            for (bool per_row : {false, true}) {
+                const auto& pos = per_row ? pos_per_row_arr : pos_scalar;
+                auto [q0, k0, v0] = qwen4_attn_prep(all_in, qnw, knw, pos, per_row, heads, kvh, hd, rot, 10000000.0f, 1e-6f, 0);
+                auto [q1, k1, v1] = qwen4_attn_prep(all_in, qnw, knw, pos, per_row, heads, kvh, hd, rot, 10000000.0f, 1e-6f, 1);
+                check(q0.dtype() == mx::float32 && q0.shape() == mx::Shape{1, heads, m, hd}, "m3_prep_q0_shape");
+                check(q1.dtype() == mx::bfloat16 && q1.shape() == mx::Shape{1, kvh, mp, gqa, hd}, "m3_prep_q1_shape");
+                auto q0_as_q1 = mx::astype(mx::transpose(mx::reshape(q0, {1, kvh, gqa, m, hd}), {0, 1, 3, 2, 4}), mx::bfloat16);
+                auto q1_active = mx::slice(q1, {0, 0, 0, 0, 0}, {1, kvh, m, gqa, hd});
+                auto q1_pad = mx::slice(q1, {0, 0, m, 0, 0}, {1, kvh, mp, gqa, hd});
+                auto pad_max = mx::max(mx::abs(mx::astype(q1_pad, mx::float32)));
+                mx::eval(q0_as_q1, q1_active, pad_max);
+                check(mx::array_equal(q1_active, q0_as_q1).item<bool>(), "m3_prep_q1_active_eq");
+                check(pad_max.item<float>() == 0.0f, "m3_prep_q1_pad_zero");
+                check(mx::array_equal(k1, k0).item<bool>() && mx::array_equal(v1, v0).item<bool>(), "m3_prep_kv_eq");
+
+                // Also verify q0 against MLX reference on the same FP16/BF16-cast input
+                auto pos_ref = per_row ? pos_per_row_arr : mx::add(mx::arange(m, mx::int32), mx::array(off, mx::int32));
+                auto qg = mx::reshape(mx::slice(all_in_f32, {0, 0}, {m, qdim}), {m, heads, 2 * hd});
+                auto qr_ref = mx::transpose(mx::reshape(bf(mx::fast::rms_norm(mx::slice(qg, {0, 0, 0}, {m, heads, hd}), qnw, 1e-6f)), {1, m, heads, hd}), {0, 2, 1, 3});
+                qr_ref = bf(mx::transpose(mx::fast::rope(mx::transpose(qr_ref, {2, 1, 0, 3}), rot, false, 10000000.0f, 1.0f, pos_ref), {2, 1, 0, 3}));
+                auto step = mx::power(mx::array(2.0f), mx::subtract(mx::floor(mx::log2(mx::maximum(mx::abs(qr_ref), mx::array(1.0f)))), mx::array(7.0f)));
+                const float qsteps = mx::max(mx::divide(mx::abs(mx::subtract(q0, qr_ref)), step)).item<float>();
+                check(qsteps <= 1.0f, "m3_prep_q0_vs_ref");
+            }
+            auto qg_all = mx::reshape(mx::slice(all_in_f32, {0, 0}, {m, qdim}), {m, heads, 2 * hd});
+            auto gate_sig = mx::sigmoid(mx::slice(qg_all, {0, 0, hd}, {m, heads, 2 * hd}));
+            for (mx::Dtype out_dt : {mx::float32, mx::float16, mx::bfloat16}) {
+                auto out4 = mx::astype(out4_f32, out_dt);
+                auto out5 = mx::astype(out5_f32, out_dt);
+                auto g_ref = mx::reshape(bf(mx::multiply(mx::reshape(mx::transpose(mx::astype(out4, mx::float32), {0, 2, 1, 3}), {m, heads, hd}), gate_sig)),
+                                         {m, heads * hd});
+                for (bool out_fp16 : {false, true}) {
+                    auto got5 = qwen4_attn_gate(out5, all_in, heads, hd, out_fp16);
+                    auto got4 = qwen4_attn_gate(out4, all_in, heads, hd, out_fp16);
+                    check(got5.dtype() == (out_fp16 ? mx::float16 : mx::float32) && got5.shape() == mx::Shape{m, heads * hd},
+                          "m3_attn_gate_5d_shape");
+                    check(mx::array_equal(got5, got4).item<bool>(), "m3_attn_gate_5d_eq_4d");
+                    auto eg = mx::max(mx::abs(mx::subtract(mx::astype(got5, mx::float32), g_ref)));
+                    mx::eval(eg);
+                    check(eg.item<float>() < 2e-2f, "m3_attn_gate_5d_ref");
+                }
+            }
+        }
+    }
+
+    // 2. qwen4_hc_combine_norm at n < 16 and n >= 16, H = 64 and H = 2048 vs scalar FP32 reference
+    for (int h : {64, 2048}) {
+        for (int n : {3, 19, 32}) {
+            const int c = 4;
+            const float eps = 1e-6f;
+            std::vector<float> rv(size_t(n) * c * h), bv(size_t(n) * h), iv(size_t(n) * c), gv(size_t(c) * h);
+            for (size_t i = 0; i < rv.size(); ++i) rv[i] = std::sin(0.019f * float(i % 1021)) * 0.6f;
+            for (size_t i = 0; i < bv.size(); ++i) bv[i] = std::cos(0.023f * float(i % 991)) * 0.4f;
+            for (size_t i = 0; i < iv.size(); ++i) iv[i] = 0.3f * std::sin(0.11f * float(i)) - 0.5f;
+            for (size_t i = 0; i < gv.size(); ++i) gv[i] = 0.9f + 0.15f * std::cos(0.07f * float(i));
+
+            std::vector<float> ref_r(rv.size()), ref_n(rv.size());
+            for (int t = 0; t < n; ++t) {
+                for (int s = 0; s < c; ++s) {
+                    const float sc = 2.0f / (1.0f + std::exp(-iv[size_t(t) * c + s] / float(c)));
+                    double ss = 0.0;
+                    for (int j = 0; j < h; ++j) {
+                        const float rn = rv[(size_t(t) * c + s) * h + j] + bv[size_t(t) * h + j] * sc;
+                        ref_r[(size_t(t) * c + s) * h + j] = rn;
+                        ss += double(rn) * rn;
+                    }
+                    const float inv = 1.0f / std::sqrt(float(ss / double(h)) + eps);
+                    for (int j = 0; j < h; ++j) {
+                        ref_n[(size_t(t) * c + s) * h + j] =
+                            ref_r[(size_t(t) * c + s) * h + j] * inv * gv[size_t(s) * h + j];
+                    }
+                }
+            }
+
+            auto r = mx::array(rv.data(), {n, c, h}, mx::float32);
+            auto b = mx::array(bv.data(), {n, h}, mx::float32);
+            auto inj = mx::array(iv.data(), {n, c}, mx::float32);
+            auto g = mx::array(gv.data(), {c, h}, mx::float32);
+            auto [yr32, yn32] = qwen4_hc_combine_norm(r, b, inj, g, eps, 0, false);
+            check(yr32.dtype() == mx::float32 && yn32.dtype() == mx::float32, "m3_hc_comb_norm_f32_dt");
+            check(max_diff(yr32, ref_r) < 1e-5f, "m3_hc_comb_norm_r_f32");
+            check(max_diff(yn32, ref_n) < 1e-5f, "m3_hc_comb_norm_n_f32");
+
+            auto ulp_err = [](const mx::array& got, const mx::array& ref_f32, mx::Dtype dt) -> std::pair<float, float> {
+                const float mant_bits = dt == mx::bfloat16 ? 7.0f : 10.0f;
+                auto gf = mx::astype(got, mx::float32);
+                auto diff = mx::abs(mx::subtract(gf, ref_f32));
+                auto step = mx::power(mx::array(2.0f),
+                    mx::subtract(mx::floor(mx::log2(mx::maximum(mx::abs(ref_f32), mx::array(1e-4f)))),
+                                 mx::array(mant_bits)));
+                auto md = mx::max(diff);
+                auto mu = mx::max(mx::divide(diff, step));
+                mx::eval(md, mu);
+                return {md.item<float>(), mu.item<float>()};
+            };
+
+            for (mx::Dtype in_dt : {mx::float16, mx::bfloat16}) {
+                auto r_in = mx::astype(r, in_dt);
+                auto b_in = mx::astype(b, in_dt);
+                auto r_in_f32 = mx::astype(r_in, mx::float32);
+                auto b_in_f32 = mx::astype(b_in, mx::float32);
+                auto [ref_r_in, ref_n_in] = qwen4_hc_combine_norm(r_in_f32, b_in_f32, inj, g, eps, 0, false);
+                mx::eval(ref_r_in, ref_n_in);
+                for (int yn_mode : {1, 2}) {
+                    const mx::Dtype yn_dt = yn_mode == 1 ? mx::float16 : mx::bfloat16;
+                    for (bool yr_bf16 : {false, true}) {
+                        auto [yr, yn] = qwen4_hc_combine_norm(r_in, b_in, inj, g, eps, yn_mode, yr_bf16);
+                        check(yr.dtype() == (yr_bf16 ? mx::bfloat16 : mx::float32), "m3_hc_comb_norm_yr_dt");
+                        check(yn.dtype() == yn_dt, "m3_hc_comb_norm_yn_dt");
+                        if (yr_bf16) {
+                            auto [md, mu] = ulp_err(yr, ref_r_in, mx::bfloat16);
+                            if (mu > 1.01f) {
+                                std::fprintf(stderr, "m3_hc_comb_norm_r_lp h=%d n=%d in=%s yr_bf16=1 max_diff=%g max_ulps=%.3f\n",
+                                             h, n, in_dt == mx::float16 ? "f16" : "bf16", md, mu);
+                            }
+                            check(mu <= 1.01f, "m3_hc_comb_norm_r_lp");
+                        } else {
+                            auto md = mx::max(mx::abs(mx::subtract(yr, ref_r_in)));
+                            mx::eval(md);
+                            const float d = md.item<float>();
+                            if (d >= 1e-5f) {
+                                std::fprintf(stderr, "m3_hc_comb_norm_r_lp h=%d n=%d in=%s yr_bf16=0 max_diff=%g\n",
+                                             h, n, in_dt == mx::float16 ? "f16" : "bf16", d);
+                            }
+                            check(d < 1e-5f, "m3_hc_comb_norm_r_lp");
+                        }
+                        auto [md_n, mu_n] = ulp_err(yn, ref_n_in, yn_dt);
+                        if (mu_n > 1.01f) {
+                            std::fprintf(stderr, "m3_hc_comb_norm_n_lp h=%d n=%d in=%s yn=%s max_diff=%g max_ulps=%.3f\n",
+                                         h, n, in_dt == mx::float16 ? "f16" : "bf16",
+                                         yn_mode == 1 ? "f16" : "bf16", md_n, mu_n);
+                        }
+                        check(mu_n <= 1.01f, "m3_hc_comb_norm_n_lp");
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_m2_moe_nax_int8_and_invariance() {
+    if (!m5_matrix_unit()) return;
+    const int En = 16, On = 512, Kn = 2048, topk = 8;
+    auto make_bank = [&](int e, int rows, int cols, int group, const std::string& mode, float seed) -> Qwen4ExpertBank {
+        std::vector<float> raw(size_t(e) * rows * cols);
+        for (size_t i = 0; i < raw.size(); ++i) raw[i] = std::sin(seed * float((i % 997) + 1)) * 0.35f;
+        auto bf = mx::astype(mx::array(raw.data(), {e, rows, cols}, mx::float32), mx::bfloat16);
+        auto q = mx::quantize(bf, group, 4, mode);
+        mx::eval(q);
+        std::optional<mx::array> bi = mode == "affine" ? std::optional<mx::array>(q[2]) : std::nullopt;
+        Qwen4ExpertBank bank{q[0], q[1], bi, group, 4, mode, 0, 0, 0, rows, cols};
+        qwen4_pack_nax_experts(bank, true);
+        return bank;
+    };
+
+    for (const auto& [mode, gs] : std::vector<std::pair<std::string, int>>{{"mxfp4", 32}, {"affine", 64}}) {
+        auto gb = make_bank(En, On, Kn, gs, mode, 0.13f);
+        auto ub = make_bank(En, On, Kn, gs, mode, 0.29f);
+        auto db = make_bank(En, Kn, On, gs, mode, 0.41f);
+
+        // 1. #163 row-invariance: qwen4_moe_nax_gu, qwen4_moe_nax_down_combine (n=1 == row t of n=8, 16)
+        //    and qwen4_moe_nax_grouped accuracy vs n=1 + repeatability
+        for (int n : {8, 16}) {
+            std::vector<float> xv(size_t(n) * Kn), shv(size_t(n) * Kn), wtv(size_t(n) * topk, 1.0f / float(topk)), swv(n);
+            std::vector<uint32_t> idv(size_t(n) * topk);
+            for (size_t i = 0; i < xv.size(); ++i) xv[i] = std::sin(0.03f * float(i % 2048)) * 0.5f;
+            for (size_t i = 0; i < shv.size(); ++i) shv[i] = std::cos(0.02f * float(i % 2048)) * 0.2f;
+            for (int t = 0; t < n; ++t) {
+                swv[t] = 0.25f + 0.05f * float(t % 5);
+                for (int k = 0; k < topk; ++k) idv[size_t(t) * topk + k] = uint32_t((t * 3 + k * 2) % En);
+            }
+            auto x = mx::array(xv.data(), {n, Kn}, mx::float32);
+            auto sh = mx::array(shv.data(), {n, Kn}, mx::float32);
+            auto ids = mx::array(idv.data(), {n, topk}, mx::uint32);
+            auto wts = mx::array(wtv.data(), {n, topk}, mx::float32);
+            auto sw = mx::array(swv.data(), {n, 1}, mx::float32);
+
+            auto gu_n = qwen4_moe_nax_gu(x, ids, gb, ub);
+            auto dn_n = qwen4_moe_nax_down_combine(gu_n, ids, wts, db, sh, sw);
+            auto gr_a = qwen4_moe_nax_grouped(x, ids, wts, gb, ub, db, sh, sw);
+            auto gr_b = qwen4_moe_nax_grouped(x, ids, wts, gb, ub, db, sh, sw);
+            mx::eval(gu_n, dn_n, gr_a, gr_b);
+            check(mx::array_equal(gr_a, gr_b).item<bool>(), "moe_nax_grouped_repeat");
+
+            bool gu_inv = true, dn_inv = true;
+            for (int t = 0; t < n; ++t) {
+                auto gu_1 = qwen4_moe_nax_gu(mx::slice(x, {t, 0}, {t + 1, Kn}),
+                                             mx::slice(ids, {t, 0}, {t + 1, topk}), gb, ub);
+                auto dn_1 = qwen4_moe_nax_down_combine(gu_1, mx::slice(ids, {t, 0}, {t + 1, topk}),
+                                                       mx::slice(wts, {t, 0}, {t + 1, topk}), db,
+                                                       mx::slice(sh, {t, 0}, {t + 1, Kn}),
+                                                       mx::slice(sw, {t, 0}, {t + 1, 1}));
+                gu_inv = gu_inv && mx::array_equal(gu_1, mx::slice(gu_n, {t, 0, 0}, {t + 1, topk, On})).item<bool>();
+                dn_inv = dn_inv && mx::array_equal(dn_1, mx::slice(dn_n, {t, 0}, {t + 1, Kn})).item<bool>();
+            }
+            check(gu_inv, "moe_nax_gu_row_invariance");
+            check(dn_inv, "moe_nax_down_combine_row_invariance");
+
+            auto g_diff = mx::max(mx::abs(mx::subtract(gr_a, dn_n)));
+            auto g_peak = mx::max(mx::abs(dn_n));
+            mx::eval(g_diff, g_peak);
+            const float g_rel = g_diff.item<float>() / std::max(g_peak.item<float>(), 1e-6f);
+            check(g_rel < 5e-3f, "moe_nax_grouped_vs_n1");
+        }
+
+        // Disjoint-expert #163 bit-exact row-invariance for qwen4_moe_nax_grouped (cnt==1, n=2 vs n=8, 16)
+        {
+            const int Ed = 128, kd = 4;
+            auto dgb = make_bank(Ed, On, Kn, gs, mode, 0.17f);
+            auto dub = make_bank(Ed, On, Kn, gs, mode, 0.23f);
+            auto ddb = make_bank(Ed, Kn, On, gs, mode, 0.37f);
+            std::vector<float> xv(16 * Kn), shv(16 * Kn), wtv(16 * kd, 0.25f), swv(16, 0.5f);
+            std::vector<uint32_t> idv(16 * kd);
+            for (size_t i = 0; i < xv.size(); ++i) xv[i] = std::sin(0.05f * float(i % 1024)) * 0.4f;
+            for (size_t i = 0; i < shv.size(); ++i) shv[i] = std::cos(0.03f * float(i % 1024)) * 0.2f;
+            for (int i = 0; i < 16 * kd; ++i) idv[size_t(i)] = uint32_t(i);
+            auto x = mx::array(xv.data(), {16, Kn}, mx::float32);
+            auto sh = mx::array(shv.data(), {16, Kn}, mx::float32);
+            auto ids = mx::array(idv.data(), {16, kd}, mx::uint32);
+            auto wts = mx::array(wtv.data(), {16, kd}, mx::float32);
+            auto sw = mx::array(swv.data(), {16, 1}, mx::float32);
+            auto g2 = qwen4_moe_nax_grouped(mx::slice(x, {0, 0}, {2, Kn}), mx::slice(ids, {0, 0}, {2, kd}),
+                                            mx::slice(wts, {0, 0}, {2, kd}), dgb, dub, ddb,
+                                            mx::slice(sh, {0, 0}, {2, Kn}), mx::slice(sw, {0, 0}, {2, 1}));
+            auto g8 = qwen4_moe_nax_grouped(mx::slice(x, {0, 0}, {8, Kn}), mx::slice(ids, {0, 0}, {8, kd}),
+                                            mx::slice(wts, {0, 0}, {8, kd}), dgb, dub, ddb,
+                                            mx::slice(sh, {0, 0}, {8, Kn}), mx::slice(sw, {0, 0}, {8, 1}));
+            auto g16 = qwen4_moe_nax_grouped(x, ids, wts, dgb, dub, ddb, sh, sw);
+            mx::eval(g2, g8, g16);
+            check(mx::array_equal(g2, mx::slice(g8, {0, 0}, {2, Kn})).item<bool>() &&
+                  mx::array_equal(g2, mx::slice(g16, {0, 0}, {2, Kn})).item<bool>(),
+                  "moe_nax_grouped_cnt1_row_invariance");
+        }
+    }
+
+    // 2. #163 n=1 vs n=8 row-invariance for nax_affine_col and nax_affine_hc_up_mix (mxfp4 & affine)
+    {
+        const int hc = 4, H = 2048, K_up = 256, n = 8;
+        std::vector<float> xv(size_t(n) * hc * H), lv(size_t(n) * K_up), uv(size_t(hc) * H * K_up);
+        for (size_t i = 0; i < xv.size(); ++i) xv[i] = std::sin(0.03f * float(i % 2048)) * 0.4f;
+        for (size_t i = 0; i < lv.size(); ++i) lv[i] = std::cos(0.07f * float(i % 512)) * 0.5f;
+        for (size_t i = 0; i < uv.size(); ++i) uv[i] = std::sin(0.05f * float(i % 1024)) * 0.3f;
+        auto x3 = mx::array(xv.data(), {n, hc, H}, mx::float32);
+        auto low_f32 = mx::array(lv.data(), {n, K_up}, mx::float32);
+        for (const auto& [mode, gs] : std::vector<std::pair<std::string, int>>{{"mxfp4", 32}, {"affine", 64}}) {
+            auto qu = mx::quantize(mx::array(uv.data(), {hc * H, K_up}, mx::bfloat16), gs, 4, mode);
+            mx::eval(qu);
+            Qwen4Matrix up{qu[0], qu[1], qu.size() > 2 ? std::optional<mx::array>(qu[2]) : std::nullopt, gs, 4, mode, std::nullopt};
+            if (!qwen4_maybe_nax(up, false)) continue;
+            for (mx::Dtype ldt : {mx::float32, mx::float16, mx::bfloat16}) {
+                auto low = mx::astype(low_f32, ldt);
+                auto col8 = nax_affine_col(*up.nax, low, false, 0);
+                auto mix8 = nax_affine_hc_up_mix(*up.nax, x3, low);
+                auto [d32_8, d16_8] = nax_affine_hc_up_mix_dual(*up.nax, x3, low);
+                mx::eval(col8, mix8, d32_8, d16_8);
+                bool col_inv = true, mix_inv = true, dual_inv = true;
+                for (int t = 0; t < n; ++t) {
+                    auto lt = mx::slice(low, {t, 0}, {t + 1, K_up});
+                    auto xt = mx::slice(x3, {t, 0, 0}, {t + 1, hc, H});
+                    auto col1 = nax_affine_col(*up.nax, lt, false, 0);
+                    auto mix1 = nax_affine_hc_up_mix(*up.nax, xt, lt);
+                    auto [d32_1, d16_1] = nax_affine_hc_up_mix_dual(*up.nax, xt, lt);
+                    col_inv = col_inv && mx::array_equal(col1, mx::slice(col8, {t, 0}, {t + 1, hc * H})).item<bool>();
+                    mix_inv = mix_inv && mx::array_equal(mix1, mx::slice(mix8, {t, 0}, {t + 1, H})).item<bool>();
+                    dual_inv = dual_inv && mx::array_equal(d32_1, mx::slice(d32_8, {t, 0}, {t + 1, H})).item<bool>() &&
+                               mx::array_equal(d16_1, mx::slice(d16_8, {t, 0}, {t + 1, H})).item<bool>();
+                }
+                check(col_inv, "m2_nax_col_n1_n8_inv");
+                check(mix_inv, "m2_nax_hc_up_mix_n1_n8_inv");
+                check(dual_inv, "m2_nax_hc_up_mix_dual_n1_n8_inv");
+            }
+        }
+    }
+}
+
 int main() {
     mx::set_default_device(mx::Device::gpu);
     test_hc();
@@ -1257,6 +1648,8 @@ int main() {
     test_wave4_bf16_kernels();
     test_mtp_helpers();
     test_ple_prefetch();
+    test_m3_attn_and_hc_ops();
+    test_m2_moe_nax_int8_and_invariance();
     if (failures) {
         std::fprintf(stderr, "mlx_qwen4_ops: %d failure(s)\n", failures);
         return 1;

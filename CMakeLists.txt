@@ -33,7 +33,7 @@ include(GNUInstallDirs)
 include(CTest)
 # Source layout (AGENTS.md): one folder per component and per model architecture, host and device code together.
 # Includes name the file only; these folders are the search path.
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/spec ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/glm5next ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4 ${CMAKE_CURRENT_SOURCE_DIR}/src/vision ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/spec ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/glm5next ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nemotron/nemotron_h ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4 ${CMAKE_CURRENT_SOURCE_DIR}/src/vision ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 find_package(Threads REQUIRED)
 # CPU experts round every float operation once, in the order written: a GPU recomputes some experts' rows with the same
 # arithmetic (src/backends/vulkan/shaders/kq_rows.comp), so the result must not depend on the compiler fusing a multiply-add
@@ -99,7 +99,7 @@ add_library(tqllm-gguf-host OBJECT src/core/gguf.cpp src/core/paw_gguf.cpp src/c
 add_library(tqllm-dequant-host OBJECT src/formats/weight/dequant.cpp)
 add_library(tqllm-qwen4exp-host OBJECT src/models/qwen/qwen4exp/qwen4exp.cpp)
 add_library(tqllm src/core/runtime.cpp ${TQLLM_OS_SOURCE})
-target_sources(tqllm PRIVATE src/core/tokenizer.cpp src/core/embed_inputs.cpp src/core/options.cpp src/kv/kv_store.cpp src/kv/conversation_state.cpp src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/safetensors.cpp src/experts/moe.cpp src/models/qwen/qwen4exp/qwen4exp.cpp)
+target_sources(tqllm PRIVATE src/core/tokenizer.cpp src/core/embed_inputs.cpp src/core/options.cpp src/kv/kv_store.cpp src/kv/conversation_state.cpp src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/safetensors.cpp src/experts/moe.cpp src/models/qwen/qwen4exp/qwen4exp.cpp src/models/nemotron/nemotron_h/nemotron_h_arch.cpp src/models/muse/glimmer/muse_arch.cpp)
 target_sources(tqllm PRIVATE src/core/ctl_star.cpp)  # the multi-GPU control star (POSIX sockets or Winsock)
 target_sources(tqllm PRIVATE ${TQLLM_FITQ_SOURCES})
 if(WIN32)
@@ -201,6 +201,14 @@ add_test(NAME tokenizer-path COMMAND test-tokenizer-path)
 add_executable(test-inkling2-gguf tests/inkling2_gguf.cpp src/models/inkling2/loop/inkling2_gguf.cpp $<TARGET_OBJECTS:tqllm-dequant-host> $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-qwen4exp-host>)  # llama.cpp inkling2_loop GGUF -> the engine's names / layouts
 target_include_directories(test-inkling2-gguf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/inkling2/loop ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight)
 add_test(NAME inkling2-gguf COMMAND test-inkling2-gguf)
+add_executable(test-gemma4-arch tests/gemma4_arch.cpp src/models/gemma/gemma4/gemma4_arch.cpp $<TARGET_OBJECTS:tqllm-dequant-host> $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-qwen4exp-host>)
+target_include_directories(test-gemma4-arch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4 ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight)
+add_test(NAME gemma4-arch COMMAND test-gemma4-arch)
+set_tests_properties(gemma4-arch PROPERTIES LABELS cpu)
+add_executable(test-gemma4-layout tests/gemma4_layout.cpp src/models/gemma/gemma4/gemma4_arch.cpp src/models/gemma/gemma4/gemma4_layout.cpp $<TARGET_OBJECTS:tqllm-dequant-host> $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-qwen4exp-host>)
+target_include_directories(test-gemma4-layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4 ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight)
+add_test(NAME gemma4-layout COMMAND test-gemma4-layout)
+set_tests_properties(gemma4-layout PROPERTIES LABELS cpu)
 add_executable(test-mlx-ane-plan tests/mlx_ane_plan.cpp)  # Neural Engine split plan from measured costs, every prompt length
 target_include_directories(test-mlx-ane-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/metal)
 add_test(NAME mlx-ane-plan COMMAND test-mlx-ane-plan)
@@ -218,10 +226,17 @@ add_executable(test-dspine tests/dspine.cpp)
 add_test(NAME dspine COMMAND test-dspine)
 add_executable(test-nanbeige-schema tests/nanbeige_schema.cpp $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-dequant-host>)
 add_test(NAME nanbeige-schema COMMAND test-nanbeige-schema)
+add_executable(test-nemotron-h-arch tests/nemotron_h_arch.cpp src/models/nemotron/nemotron_h/nemotron_h_arch.cpp $<TARGET_OBJECTS:tqllm-gguf-host>)
+add_test(NAME nemotron-h-arch COMMAND test-nemotron-h-arch)
+set_tests_properties(nemotron-h-arch PROPERTIES LABELS cpu)
 add_executable(test-nanbeige-cpu-ref tests/nanbeige_cpu_ref.cpp src/models/nanbeige/nanbeige4/nanbeige_cpu.cpp $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-dequant-host>)
 target_include_directories(test-nanbeige-cpu-ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4)
 add_test(NAME nanbeige-cpu-ref COMMAND test-nanbeige-cpu-ref ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/nanbeige_ref_golden.txt)
 set_tests_properties(nanbeige-cpu-ref PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(test-muse-arch tests/muse_arch.cpp src/models/muse/glimmer/muse_arch.cpp src/models/muse/glimmer/muse_cpu.cpp $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-dequant-host>)
+target_include_directories(test-muse-arch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
+add_test(NAME muse-arch COMMAND test-muse-arch)
+set_tests_properties(muse-arch PROPERTIES LABELS cpu)
 add_executable(test-dspine-schema tests/dspine_schema.cpp)
 target_link_libraries(test-dspine-schema PRIVATE tqllm)
 add_test(NAME dspine-schema COMMAND test-dspine-schema)
@@ -382,7 +397,7 @@ if(TQLLM_CUDA)
   target_sources(tqllm PRIVATE ${TQLLM_FORMAT_SOURCES})
   target_include_directories(tqllm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/x3)
   target_sources(tqllm PRIVATE src/kv/kv_store_cuda.cpp src/engine/model.cpp src/engine/registry.cpp src/backends/cuda/builtin_cuda.cpp
-    src/backends/cuda/qwen2_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_kernels.cu src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
+    src/backends/cuda/qwen2_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_kernels.cu src/models/nemotron/nemotron_h/nemotron_h_engine.cpp src/models/nemotron/nemotron_h/mamba2_scan.cu src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_kernels.cu src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
     src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/cpu_kquant.cpp src/experts/moe_cpu_pool.cpp
     src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu src/models/qwen/qwen4exp/qwen4exp_volta.cu src/models/qwen/qwen4exp/qwen4exp_tree.cu src/models/qwen/qwen4exp/qwen4exp_gemv_chunk.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r16a.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r16b.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu
@@ -393,7 +408,9 @@ if(TQLLM_CUDA)
     src/models/inkling2/loop/inkling2_model.cpp src/models/inkling2/loop/inkling2_kernels.cu src/models/inkling2/loop/inkling2_expert_dedup.cu
     src/models/inkling2/loop/inkling2_expert_rows.cu src/models/inkling2/loop/inkling2_grouped.cu
     src/models/inkling2/loop/inkling2_mtp.cu src/models/inkling2/loop/inkling2_dflash2.cu src/models/inkling2/loop/inkling2_engine.cpp
-    src/models/inkling2/loop/inkling2_gguf.cpp src/spec/head_sampler.cu)
+    src/models/inkling2/loop/inkling2_gguf.cpp src/spec/head_sampler.cu
+    src/models/gemma/gemma4/gemma4_arch.cpp src/models/gemma/gemma4/gemma4_layout.cpp
+    src/models/gemma/gemma4/gemma4_engine.cpp src/models/gemma/gemma4/gemma4_kernels.cu)
   # GLM-5.3-Flash (src/models/glm/glm5next): Model dispatch opens it by its GGUF arch, so the engine is in the library; it reads
   # weights through MappedGguf, which moves here from the per-tool source lists (tqserve, tqfn-stage).
   target_sources(tqllm PRIVATE src/core/common_kernels.cu src/experts/moe_common.cu src/core/gguf_mapped.cpp)
@@ -552,6 +569,10 @@ if(TQLLM_CUDA)
   target_include_directories(glm-pack-experts PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(glm-pack-experts PRIVATE tqllm CUDA::cudart)
   if(BUILD_TESTING)
+  add_executable(test-gemma4-kernels tests/gemma4_kernels.cu src/models/gemma/gemma4/gemma4_kernels.cu)
+  target_include_directories(test-gemma4-kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4)
+  target_link_libraries(test-gemma4-kernels PRIVATE CUDA::cudart)
+  add_test(NAME gemma4-kernels COMMAND test-gemma4-kernels)
   add_executable(test-minimax tests/minimax.cu src/models/minimax/m3/minimax.cu src/core/common_kernels.cu src/experts/moe_common.cu)
   target_include_directories(test-minimax PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3)
   target_link_libraries(test-minimax PRIVATE CUDA::cudart)
@@ -589,7 +610,18 @@ if(TQLLM_CUDA)
   target_include_directories(test-nanbeige-gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/engine)
   target_link_libraries(test-nanbeige-gpu PRIVATE tqllm CUDA::cudart)
   add_test(NAME nanbeige-gpu COMMAND test-nanbeige-gpu ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/nanbeige_ref_golden.txt)
+  add_executable(test-nemotron-h-kernels tests/nemotron_h_kernels.cu src/models/nemotron/nemotron_h/mamba2_scan.cu)
+  target_include_directories(test-nemotron-h-kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nemotron/nemotron_h)
+  target_link_libraries(test-nemotron-h-kernels PRIVATE CUDA::cudart)
+  add_test(NAME nemotron-h-kernels COMMAND test-nemotron-h-kernels)
+  set_tests_properties(nemotron-h-kernels PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
   set_tests_properties(nanbeige-gpu PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(test-muse-gpu tests/muse_gpu.cu src/models/muse/glimmer/muse_cpu.cpp)  # Muse Glimmer GPU engine vs CPU reference
+  target_include_directories(test-muse-gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
+  target_link_libraries(test-muse-gpu PRIVATE tqllm CUDA::cudart)
+  add_test(NAME muse-gpu COMMAND test-muse-gpu)
+  set_tests_properties(muse-gpu PROPERTIES SKIP_RETURN_CODE 77)
+  list(APPEND tqllm_gpu_tests muse-gpu)
   add_executable(test-attn-volta tests/attn_volta.cu)  # Volta (WMMA) attention vs the CPU and the sm_80 kernels
   target_include_directories(test-attn-volta PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2)
   target_link_libraries(test-attn-volta PRIVATE tqllm CUDA::cudart)
@@ -816,6 +848,10 @@ if(TQLLM_CUDA)
   target_include_directories(test-graph-capture-alloc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-graph-capture-alloc PRIVATE tqllm CUDA::cudart)
   add_test(NAME graph_capture_alloc COMMAND test-graph-capture-alloc)
+  add_executable(test-side-branch-free tests/side_branch_free.cpp)
+  target_include_directories(test-side-branch-free PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test-side-branch-free PRIVATE tqllm CUDA::cudart)
+  add_test(NAME side_branch_free COMMAND test-side-branch-free)
   add_executable(test-dedup-maps tests/dedup_maps.cu)
   target_include_directories(test-dedup-maps PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-dedup-maps PRIVATE tqllm CUDA::cudart)

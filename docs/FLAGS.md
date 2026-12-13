@@ -106,6 +106,10 @@ Generated from `config/debug_keys.yaml`.
 | `dflash_tap_offset` | N | Qwen4 MLX DFlash2: override layer offset added to target_layer_ids for next_attn_mix capture (default 1) |
 | `dflash_warm_tokens` | N | tqmlx-dflash bench: warm-up runs stop after N tokens |
 | `draft` |  | first draft / accept decisions |
+| `nax_col_rm` | R | nax_affine_col 2-16 rows: use the old R-row tile kernel (2, 4 or 8; each tile rereads the weights) instead of nax_col_rows |
+| `dfhostwalk` |  | Qwen4 DFlash2 greedy tree: walk acceptance on the host before queuing the next draft (old order, A/B aid) |
+| `dftree` | NxK | Qwen4 DFlash2 greedy: pin every draft tree to N nodes, K children (0 = chain); timing experiments |
+| `dfcyc` | [sync] | Qwen4 DFlash2 greedy draft-ahead per-cycle host timing (QWEN4_DFCYC); :sync evals the draft first (timing aid) |
 | `draft_bench` | N | tqmlx-dflash bench: N synchronous draft calls after the prefill; prints the median ms and exits |
 | `draft_split` |  | Metal DFlash2: host time of the first layer's draft parts, no sync |
 | `draft_split_sync` |  | Metal DFlash2: as draft_split, evaluating at each mark (GPU time per part) |
@@ -119,9 +123,12 @@ Generated from `config/debug_keys.yaml`.
 | `fakeq_v` | N | quantise-dequantise K / V to N bits |
 | `fn_prefill_log` |  | Flash-Next: the prefill plan and turn-chunk grid of every prompt |
 | `full_head` |  | the full int8 head, every row; with sampling the exact draw from every logit: the reference for the screened head |
+| `gdn_scan_r2` | N | BF16 GDN prefill scan: N state rows per thread (default 2, 16 rows/TG; 1 = the old one-row kernel); bitwise equal |
 | `glm_dump` |  | GLM-5.3-Flash: per-layer dumps (runs without CUDA graphs) |
 | `glm_no_graph` |  | GLM-5.3-Flash: no captured layer graphs (A/B) |
 | `graphs` | eager (optional) | log CUDA graph cache misses; eager disables Flash-Next trunk and MTP graph capture for comparison |
+| `hc_down_split` |  | Qwen4 prefill HC down \| inject: separate silu / inject split kernel (default: in the GEMM epilogue, bitwise equal) |
+| `hc_lazy` |  | Qwen4 prefill (n >= 256): HC combine writes residual + inverse RMS only; GEMMs normalise on the fly. REJECTED: 8K +0.3%, 8K-doc KL 0.021 vs default |
 | `head3` |  | the LM head's first pass in 3 bits, k3: 0.22 GB less VRAM for Qwen3.8; sampling stays exact, greedy keeps the top-16 shortlist |
 | `head_check` |  | exact sampling: every sampled column also drawn from all int8 logits, and the first-pass error in estimated sigmas; slow |
 | `i8_alpha` | X | int8 prefill SmoothQuant strength, default 0.75 |
@@ -158,6 +165,7 @@ Generated from `config/debug_keys.yaml`.
 | `mtp_depth` | N | Qwen4 Metal: override native MTP speculative draft depth (0 disables MTP) |
 | `mtp_eager` |  | one-token MTP draft passes eagerly instead of as captured graphs: A/B, same results |
 | `mtp_tau` | X | Qwen4 Metal: confidence floor on trailing MTP drafts d2+ (drop uncertain trailing drafts before verify) |
+| `nax_pad` |  | nax_affine_prefill / hc_up_mix_prefill: restore zero-row padding of a partial last tile (default is the overlap-shifted last simdgroup, no pad/slice copy) |
 | `no_far` |  | drafter ring window only |
 | `no_guess` |  | Flash-Next: no next-layer expert guess copies in decode: A/B of the guess prefetch |
 | `no_matrix_unit` |  | the M1-M4 paths on an M5: MLX affine weights, no tensor-op attention |
@@ -170,11 +178,33 @@ Generated from `config/debug_keys.yaml`.
 | `pf_mmq_check` | N | Flash-Next int8 prefill: the first N MMQ GEMMs checked against the reference GEMM |
 | `phases` |  | Flash-Next: per decode step, stream and host time of each phase (drafts, trunk, head, accept, MTP catch-up) at each request end |
 | `pred_dump` | FILE | Flash-Next: routed and predicted next-layer expert ids per trunk layer call (offline cache simulation) |
+| `pf_cache_mb` | N | qwen4 MLX: buffer cache limit in MB while serving, default 3072 (A/B) |
 | `prefill` |  | progress |
 | `prefill_path` | old | Qwen3.5: the previous prefill weight path (A/B) |
 | `profile` |  | spec round phases |
 | `profile_decode` | 1 | with profile_req: the capture covers that request's decode instead of its prefill |
 | `profile_req` | N | cudaProfilerStart at the N-th request's prefill, stop after it (nsys --capture-range=cudaProfilerApi); also times the first LM-head use |
+| `gputime` |  | Qwen4 MLX: print GPU timeline covered per decode step (QWEN4_GPU); set MLX_MAX_OPS_PER_BUFFER large; not for scored runs |
+| `opcount` |  | Qwen4 MLX: print graph primitives per decode step (QWEN4_OPS); disables intermediate async_eval, not for scored runs |
+| `q4d_time` |  | Q4MetalDecode: synchronise between bridge phases and print their wall times (Q4D_TIME); not for scored runs |
+| `q4d_nax_old` |  | Q4MetalDecode: use the generic runtime-argument k_q4d_nax_col instead of the specialised k_q4d_nax_colf (A/B) |
+| `q4d_spec_m` |  | Q4MetalDecode: also specialise kernels on the row count M (default: M stays a runtime argument; no measured gain) |
+| `q4d_dup` | MASK | Q4MetalDecode: encode dispatch classes twice with a barrier to time their marginal cost (garbage output, timing only) |
+| `q4d_moe_gu1` |  | Q4MetalDecode: MoE gate+up with gate and up in one simdgroup (k_q4d_moe_nax_gu) instead of separate ones (A/B) |
+| `q4d_gdn_tg` | N | Q4MetalDecode: GDN step threads per threadgroup (default 512; rows run in 1024 / N passes, same per-row order) |
+| `q4_eager_logits` |  | Qwen4 engine plain decode: evaluate the logits inside forward() and then pick in a second submission (old order, A/B) |
+| `q4d_moe_fma` | MASK | Q4MetalDecode: routed MoE on the FMA path, MASK 1 gate+up, 2 down, no value both (opt-in, not bitwise: fails the 64-step KL gate; top-k <= 8) |
+| `q4d_nobar` |  | Q4MetalDecode probe: no barriers between a primitive's dispatches, to time the barrier stages (garbage output, timing only) |
+| `q4d_nople` |  | Q4MetalDecode probe: skip the mid-stack PLE (wrong output, timing only) |
+| `q4d_nax_split` | N | Q4MetalDecode: NAX GEMV split-K N (1..16) for the q4d_nax_split_cls classes instead of nax_affine_splits' (opt-in, not bitwise: fails the 64-step KL gate) |
+| `q4d_nax_split_cls` | MASK | Q4MetalDecode: q4d_skip class mask the q4d_nax_split override applies to (default 3072: GDN qkvz + attention qkv) |
+| `q4d_moe_unfused` |  | Q4MetalDecode: separate top-k and SwiGLU dispatches instead of fusing them into the MoE gate+up / shared down (A/B) |
+| `q4d_hc_unfused` |  | Q4MetalDecode: separate HC combine+norm dispatches instead of fusing them into the next 4-bit HC down (A/B) |
+| `q4d_chunk` | N | Q4MetalDecode: layers per primitive after the PLE split, each async_eval'd while the next is encoded (default 4, 0 = one primitive) |
+| `q4d_skip` | MASK | Q4MetalDecode: drop dispatch classes by bitmask to time them by difference (garbage output, timing only) |
+| `q4d_dump` | PREFIX | Q4MetalDecode: first call runs one layer per slice and writes per-layer residuals / FFN input / MoE output to PREFIX.raw.f32 (parity probe) |
+| `q4d_steps` | MASK | Q4MetalDecode: raw path serves only decode calls whose bit is set (bit 0 = first call), others use MLX; parity probe |
+| `q4_metal_decode` |  | Qwen4 MLX: enable experimental Q4MetalDecode kernel path (default off until #163 exact and >140 tok/s) |
 | `qsa_check` |  | QSA indexer: the top-k selection compared with a full sort |
 | `qsa_mass` | N | 27B QSA: for N sparse verify blocks, eagerly, the share of row 0's dense attention on its selected keys per layer |
 | `qsa_tc_check` |  | QSA indexer: tensor-core top-k sets vs the fp32 scores, counts on stderr |
@@ -187,6 +217,13 @@ Generated from `config/debug_keys.yaml`.
 | `rot_ba` |  | Qwen3.5: rotated-basis b/a projection inputs through BF16 (A/B) |
 | `rot_router` |  | Qwen3.5: router input from the rotated basis (A/B) |
 | `qsaunion` |  | Mac Qwen4 QSA prefill: blocks covered by the union of a row tile's selections (tiles of 16 / 32 / 64 rows) |
+| `qsa_pf_f16sc` |  | Mac Qwen4 QSA prefill: F16 scores (halves scores buffer, eliminates group concatenates at 32K/64K) |
+| `qsa_pf_time` |  | Mac Qwen4 QSA prefill: per-stage timing (scores, select, union8, attend_coop8) printed on stderr per chunk |
+| `qsa_pf_dump` | PREFIX | Mac Qwen4 QSA prefill (with qsa_pf_time): first 48 selection bitmaps at need >= 8192 to PREFIX_i.bin ({start, m, nb, W, need} int32, then [m, W] uint32) |
+| `qsa_pf_sc_rg` | N | Mac Qwen4 QSA prefill: 8-row groups per threadgroup in the NAX indexer scores kernel (default 8, halved for 16-row products; 1 with qsa_pf_sc_g8 = the old tiling) |
+| `qsa_pf_sc_g8` |  | Mac Qwen4 QSA prefill: NAX indexer scores in 8-row products (32 x 64 x 128, old) instead of 16-row (64 x 64 x 128) |
+| `qsa_pf_exact_from` | N | Mac Qwen4 QSA prefill under --exact on: sparse from need > N keys (default 16384, dense causal SDPA at or below); changes outputs, A/B only |
+| `qsa_pf_coop8` |  | Mac Qwen4 QSA prefill: old 8-row coop8 (need > 16384) and 16-row tile attention instead of the default 2-row tiles (union of 2 rows' picks) |
 | `qsaref` |  | Mac Qwen4 QSA prefill: run the MLX-op reference (selection-exact masked SDPA) instead of the device kernels |
 | `route` |  | tqserve router: each routing decision (box, reuse, fetch) on stderr |
 | `route_dump` | FILE | Flash-Next: routed expert ids per trunk layer call, {int32 layer, n; ids} records |

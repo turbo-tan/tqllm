@@ -7,6 +7,7 @@
 #include "../../core/tp_comm.hpp"
 #include "../../core/split_bounds.hpp"
 #include "cuda_engines.hpp"
+#include "gemma4_engine.hpp"
 #include "hf_folder.hpp"
 #include "fitq_file.hpp"
 #include "device_caps.hpp"
@@ -138,6 +139,12 @@ void register_builtin_engines() {
                          return make_nanbeige_engine(m, t, c);
                      },
                      false});  // exact: the gate against the CPU reference is pending
+    register_engine({"muse", [](const std::filesystem::path & p) { return p.extension() == ".gguf" && is_muse_gguf(p.string()); },
+                     [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions &) {
+                         one_slot(slots, "Muse");
+                         return make_muse_engine(m, t, c);
+                     },
+                     false});  // exact: GPU golden parity against CPU reference / llama.cpp pending
     register_engine({"minimax", [](const std::filesystem::path & p) { return gguf_like(p) && is_minimax_gguf(p.string()); },
                      [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions & o) {
                          tqllm::require_mma("MiniMax-M3.1-Flash (CUDA engine)");
@@ -156,6 +163,20 @@ void register_builtin_engines() {
                          return make_glm5next_engine(m, c, o.draft_model, slots, tp);  // -md: a DFlash2 GGUF; --np: batched slots
                      },
                      false});
+    register_engine({"nemotron-h", [](const std::filesystem::path & p) {
+                         return p.extension() == ".gguf" && is_nemotron_h_gguf(p.string());
+                     },
+                     [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions & o) {
+                         return make_nemotron_h_engine(m, t, c, slots, o);
+                     },
+                     false});
+    register_engine({"gemma4", [](const std::filesystem::path & p) {
+                         return p.extension() == ".gguf" && is_gemma4_gguf(p.string());
+                     },
+                     [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions & o) {
+                         return make_gemma4_engine(m, t, c, slots, o);
+                     },
+                     true});
     register_engine({"qwen3-gguf", [](const std::filesystem::path& p) {
                          return p.extension() == ".gguf" && gguf_architecture(p.string()) == "qwen3";
                      }, [](const std::string& m, const std::string& t, uint32_t c, int slots, const EngineOptions& o) {

@@ -1,0 +1,150 @@
+#pragma once
+// Muse family (Muse Glimmer 30B dense, Muse Spark latent-space MoE) GGUF metadata parser,
+// tensor-inventory / shape validator, and tier memory-budget planner.
+#include "gguf.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace tqllm {
+
+enum class MuseArchKind {
+    Glimmer,
+    Spark,
+};
+
+enum class MuseVariant {
+    Unknown,
+    Glimmer30B,
+    Spark816B_A42B,
+};
+
+// Optional multimodal / vision projector metadata carried alongside Muse checkpoints or mmproj files.
+struct MuseVisionMeta {
+    bool has_vision = false;
+    std::string projector_type;
+    float layer_norm_eps = 1e-6f;
+    uint32_t spatial_merge_size = 0;
+    uint32_t patch_size = 0;
+    uint32_t patch_temporal = 2;
+    uint32_t sparse_factor = 4;
+};
+
+struct MuseHparams {
+    MuseArchKind arch_kind = MuseArchKind::Glimmer;
+    MuseVariant variant = MuseVariant::Unknown;
+    std::string arch_name = "muse-glimmer";
+
+    uint32_t vocab_size = 0;
+    uint32_t n_ctx = 131072;
+    uint32_t n_layer = 0;
+    uint32_t n_embd = 0;
+    uint32_t n_head = 0;
+    uint32_t n_head_kv = 0;
+    uint32_t n_embd_head_k = 0;
+    uint32_t n_embd_head_v = 0;
+    uint32_t n_rot = 0;
+    uint32_t n_ff = 0;
+
+    // Muse Spark latent-space MoE hyperparameters (0 for dense Muse Glimmer).
+    uint32_t moe_latent_size = 0;
+    uint32_t n_ff_exp = 0;
+    uint32_t n_expert = 0;
+    uint32_t n_expert_used = 0;
+    float expert_weights_scale = 1.0f;
+    uint32_t expert_gating_func = 2;  // sigmoid in llama.cpp ExpertGatingFuncType
+    bool expert_weights_norm = true;
+
+    // Hybrid sliding-window (RoPE) vs global full-attention (NoPE) schedule.
+    uint32_t n_swa = 0;
+    std::vector<bool> is_swa_layer;
+    float rope_freq_base = 10000.0f;
+    float rope_freq_base_swa = 10000.0f;
+    // GGUF checkpoints unpermute Q/K at conversion time for interleaved (NORM) RoPE; raw HF uses NeoX rotate_half.
+    bool interleaved_rope = true;
+
+    // Norm epsilons and output scaling.
+    // Muse Glimmer uses a dedicated post_norm_eps (1e-8) for post-attention and post-FFN norms.
+    // GGUF conversion folds the +1.0 offset of centered layer norms into the stored weights.
+    float f_norm_rms_eps = 1e-6f;
+    float f_post_norm_eps = 1e-8f;
+    float f_logit_scale = 1.0f;
+    float f_final_logit_softcapping = 0.0f;
+    bool centered_norms_folded = true;
+
+    MuseVisionMeta vision;
+
+    bool is_swa(uint32_t layer) const;
+    // Muse applies RoPE on sliding-window layers and NoPE on global full-attention layers.
+    bool uses_rope(uint32_t layer) const { return is_swa(layer); }
+    float layer_rope_base(uint32_t layer) const { return is_swa(layer) ? rope_freq_base_swa : rope_freq_base; }
+    bool has_moe() const { return arch_kind == MuseArchKind::Spark; }
+    uint32_t swa_layer_count() const;
+    uint32_t global_layer_count() const;
+    uint32_t q_dim() const { return n_head * n_embd_head_k; }
+    uint32_t kv_dim() const { return n_head_kv * n_embd_head_k; }
+    float attn_scale() const;
+};
+
+struct MuseTensorSpec {
+    std::string name;
+    std::vector<uint64_t> ne;
+};
+
+struct MuseTierFit {
+    const char * name = "";
+    uint64_t total_bytes = 0;
+    uint64_t usable_bytes = 0;
+    bool fits = false;
+    int64_t headroom_bytes = 0;
+};
+
+struct MuseMemoryPlan {
+    uint64_t weight_bytes = 0;
+    uint64_t kv_bytes_swa = 0;
+    uint64_t kv_bytes_global = 0;
+    uint64_t kv_bytes_total = 0;
+    uint64_t activation_scratch_bytes = 0;
+    uint64_t mmproj_bytes = 0;
+    uint64_t total_bytes = 0;
+    uint32_t swa_ring_positions = 0;
+    std::vector<MuseTierFit> tiers;
+};
+
+bool is_muse_gguf_arch(const std::string & arch);
+bool is_muse_gguf(const std::string & path);
+
+MuseVariant muse_detect_variant(MuseArchKind kind, uint32_t n_layer);
+const char * muse_variant_name(MuseVariant v);
+
+// Parses muse-glimmer.* or muse-spark.* GGUF metadata keys into validated MuseHparams.
+MuseHparams muse_parse_hparams(const GgufFile & gguf);
+
+// Detects whether layer 0 carries fused attn_qkv.weight (--fuse-qkv) instead of separate attn_q/k/v.
+bool muse_uses_fused_qkv(const GgufFile & gguf, const MuseHparams & hp);
+
+// Exact required tensor names and shapes (ne[0] = contiguous column dim) for a Muse GGUF checkpoint.
+std::vector<MuseTensorSpec> muse_expected_tensors(const MuseHparams & hp, bool fused_qkv = false);
+std::vector<std::string> muse_required_tensors(const MuseHparams & hp, bool fused_qkv = false);
+
+// Validates metadata hparams, presence, and exact tensor shapes in gguf (supports fused and unfused QKV).
+void muse_validate_gguf(const GgufFile & gguf);
+
+// Parameter count and weight-size estimators (supports out6k recipes where embd/head stay at Q6_K).
+uint64_t muse_text_param_count(const MuseHparams & hp);
+uint64_t muse_estimate_weights_bytes(const MuseHparams & hp, double main_bpw, double embd_head_bpw = 6.5625);
+uint64_t muse_gguf_weights_bytes(const GgufFile & gguf);
+
+// KV-cache and end-to-end hardware tier planner (16 GB, 24 GB, GB10 128 GB, Mac 48 GB / 128 GB).
+uint32_t muse_swa_ring_size(uint32_t n_swa, uint32_t context, uint32_t max_batch = 64);
+MuseMemoryPlan muse_plan_memory(
+    const MuseHparams & hp,
+    uint64_t weight_bytes,
+    uint32_t context,
+    uint32_t slots = 1,
+    uint32_t kv_bytes_per_elem = 2,
+    bool swa_ring_buffer = true,
+    uint64_t mmproj_bytes = 0);
+
+}  // namespace tqllm

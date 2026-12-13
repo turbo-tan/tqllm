@@ -7,6 +7,7 @@
 // rotated). A row's arithmetic depends only on its own query and visible keys: the n-row verify equals n single-row
 // calls bit for bit.
 #include "attention_decode.hpp"
+#include "contig_rc.hpp"
 #include "tcq_codec.hpp"
 #include <mlx/mlx.h>
 #include <cstdio>
@@ -125,7 +126,7 @@ inline mlx::core::array tcq_encode(const mlx::core::array& x, int kb) {
 )METAL");
     static const auto s1 = mx::array(tcq::kSigns1, {128}, mx::float32), s2 = mx::array(tcq::kSigns2, {128}, mx::float32);
     const int states = 64 << kb;
-    return kernel({mx::contiguous(x), tcq_table(kb), s1, s2}, {{n, kvh, 2 * wpg}}, {mx::uint32}, {n * kvh * 2 * states, 1, 1}, {states, 1, 1},
+    return kernel({tqllm::mlx_backend::contig_rc(x), tcq_table(kb), s1, s2}, {{n, kvh, 2 * wpg}}, {mx::uint32}, {n * kvh * 2 * states, 1, 1}, {states, 1, 1},
                   {{"KB", kb}, {"KVH", kvh}}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 // codes [kvh, cap, 2 * words_per_group(kb)] -> rows [0, rows) decoded to [1, kvh, rows, 256] FP16 in the original basis
@@ -173,7 +174,7 @@ inline mlx::core::array decode_attention_trellis(const mlx::core::array& q, cons
     auto qr = (diag & 4) ? mx::reshape(mx::astype(q, mx::float32), {heads * n * 2, 128}) : tcq_rotate_rows(mx::reshape(mx::astype(q, mx::float32), {heads * n * 2, 128}), false);
     auto query = mx::reshape(mx::astype(qr, mx::float16), {kvh, rows, dim});
     if (qrows > rows) query = mx::concatenate({query, mx::zeros({kvh, qrows - rows, dim}, mx::float16)}, 1);
-    query = mx::contiguous(query);
+    query = tqllm::mlx_backend::contig_rc(query);
     // codebooks as constant-memory literals (cached broadcast reads; device-memory gathers were the decode's cost)
     static const std::string header = [] {
         std::string h = "#include <metal_simdgroup>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n";
@@ -389,7 +390,7 @@ inline void warm_compressed_kv_kernels(int heads, int kvheads) {
     namespace mx = mlx::core;
     constexpr int rows = 1024;
     auto x = mx::random::normal({rows, kvheads, 256}, mx::float32);
-    auto kc = mx::contiguous(mx::transpose(tcq_encode(x, 3), {1, 0, 2})), vc = mx::contiguous(mx::transpose(tcq_encode(x, 2), {1, 0, 2}));
+    auto kc = tqllm::mlx_backend::contig_rc(mx::transpose(tcq_encode(x, 3), {1, 0, 2})), vc = tqllm::mlx_backend::contig_rc(mx::transpose(tcq_encode(x, 2), {1, 0, 2}));
     auto kv = quantize_kv_int8(mx::reshape(mx::transpose(x, {1, 0, 2}), {1, kvheads, rows, 256}), mx::reshape(mx::transpose(x, {1, 0, 2}), {1, kvheads, rows, 256}));
     std::vector<mx::array> out{tcq_decode(kc, 3, rows), tcq_decode(vc, 2, rows)};
     const int group = heads / kvheads;

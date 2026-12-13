@@ -1108,6 +1108,8 @@ inline std::vector<uint32_t> prepare(const tqllm::Tokenizer & tokenizer, const C
     // MiniMax M3 conditions every sequence on its beginning-of-document token (the chat template's first token); a raw
     // completion without it degenerates from the first token ("def f():" -> garbage such as a CJK numeral, then "2:", ...), so it is added
     if (!req.chat && req.prompt_ids.empty()) {
+        if (tokenizer.add_bos() && tokenizer.bos_id() != ~0u && (prompt.empty() || prompt.front() != tokenizer.bos_id()))
+            prompt.insert(prompt.begin(), tokenizer.bos_id());
         const uint32_t bod = tokenizer.special_id("]~!b[");
         if (bod != ~0u && (prompt.empty() || prompt.front() != bod)) prompt.insert(prompt.begin(), bod);
     }
