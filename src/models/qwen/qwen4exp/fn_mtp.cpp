@@ -287,8 +287,14 @@ void DecodeModel::mtp_kv_prefill(const std::vector<int> & tokens, const float * 
                 const size_t max_rows = std::max(size_t(cap), size_t(cp.rt.kv_capacity_full));
                 const bool allow_vmm = kv_host_enabled(&cp) &&
                                        (tqllm::has_mma_m16n8() || tqllm::flashnext::kv_host_moves(max_rows, kv_keep, world));
-                a.k = std::make_unique<KvBuf>(size_t(cap) * row * sizeof(__nv_bfloat16), most, allow_vmm); a.v = std::make_unique<KvBuf>(size_t(cap) * row * sizeof(__nv_bfloat16), most, allow_vmm); }
+                const size_t init_dev_rows = allow_vmm ? std::min<size_t>(size_t(cap), 2 * kv_keep + 32768) : size_t(cap);
+                a.k = std::make_unique<KvBuf>(size_t(cap) * row * sizeof(__nv_bfloat16), most, allow_vmm, init_dev_rows * row * sizeof(__nv_bfloat16));
+                a.v = std::make_unique<KvBuf>(size_t(cap) * row * sizeof(__nv_bfloat16), most, allow_vmm, init_dev_rows * row * sizeof(__nv_bfloat16)); }
     require(a.len + n <= kv_cap(a, cp.rt.kv_capacity), "MTP KV exceeds the attention KV capacity");
+    if (a.k->vmm) {
+        a.k->ensure_range_on_device(row * sizeof(__nv_bfloat16), a.len, a.len + n, a.len);
+        a.v->ensure_range_on_device(row * sizeof(__nv_bfloat16), a.len, a.len + n, a.len);
+    }
     const float * attn_gamma = cp.dense_device(prefix + "hc_attn_norm.weight");
     const bool qsa_keys = cp.has_tensor(prefix + "indexer.k_proj.weight");
     // one piece: every MTP weight's fp16 copy is read once, so the call's scratch holds it (no dense pool)
@@ -333,8 +339,8 @@ void DecodeModel::mtp_kv_prefill(const std::vector<int> & tokens, const float * 
         Device<__nv_bfloat16> kb(k.count), vb(v.count);
         tqllm_cuda::f32_to_bf16(kn.p, kb.p, kn.count, nullptr);
         tqllm_cuda::f32_to_bf16(v.p, vb.p, v.count, nullptr);
-        ck(cudaMemcpyAsync(a.k->p + size_t(a.len) * row, kb.p, kb.count * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, nullptr));
-        ck(cudaMemcpyAsync(a.v->p + size_t(a.len) * row, vb.p, vb.count * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, nullptr));
+        ck(cudaMemcpyAsync(a.k->p + size_t(a.len) * row, kb.p, kb.count * sizeof(__nv_bfloat16), cudaMemcpyDefault, nullptr));
+        ck(cudaMemcpyAsync(a.v->p + size_t(a.len) * row, vb.p, vb.count * sizeof(__nv_bfloat16), cudaMemcpyDefault, nullptr));
         if (qsa_keys) {  // the indexer keys as attention_core appends them
             if (!a.qsa) { PersistentAlloc keep; a.qsa = std::make_unique<tqllm_cuda::QsaIndexer>(kv_cap(a, cp.rt.kv_capacity), 4, 2048, 4, 128,
                               std::min(cp.rotary, 128), cp.theta, float(cp.epsilon)); }

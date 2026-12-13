@@ -501,19 +501,24 @@ __global__ void __launch_bounds__(256) route_topk_slots_256_f32_k(const float * 
     }
     __syncthreads();
     if (is_last) {
-        if (e == 256 && k <= 32 && tail_r == 0) {
+        if ((e == 256 || e == 128) && k <= 32 && tail_r == 0) {
             if (warp == 0) {
                 float vals[8], st[8];
                 float mx = -CUDART_INF_F;
 #pragma unroll
                 for (int s = 0; s < 8; ++s) {
-                    vals[s] = __ldcg(&logits[s * 32 + lane]);
+                    const int idx = s * 32 + lane;
+                    vals[s] = idx < e ? __ldcg(&logits[idx]) : -CUDART_INF_F;
                     mx = fmaxf(mx, vals[s]);
                 }
                 for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
                 // Match topk_warp_body<1> tree reduction and division order bit-for-bit.
 #pragma unroll
-                for (int s = 0; s < 8; ++s) { vals[s] = expf(vals[s] - mx); st[s] = vals[s]; }
+                for (int s = 0; s < 8; ++s) {
+                    const int idx = s * 32 + lane;
+                    vals[s] = idx < e ? expf(vals[s] - mx) : 0.f;
+                    st[s] = vals[s];
+                }
 #pragma unroll
                 for (int q = 0; q < 4; ++q) st[q] += st[q + 4];
 #pragma unroll
@@ -522,7 +527,10 @@ __global__ void __launch_bounds__(256) route_topk_slots_256_f32_k(const float * 
                 for (int d = 16; d; d >>= 1) psum += __shfl_down_sync(0xffffffffu, psum, d);
                 psum = __shfl_sync(0xffffffffu, psum, 0);
 #pragma unroll
-                for (int s = 0; s < 8; ++s) vals[s] /= psum;
+                for (int s = 0; s < 8; ++s) {
+                    const int idx = s * 32 + lane;
+                    vals[s] = idx < e ? (vals[s] / psum) : -2.f;
+                }
                 float selected = 0.f;
                 int sel_id = 0;
                 float sel_w = 0.f;
@@ -531,7 +539,8 @@ __global__ void __launch_bounds__(256) route_topk_slots_256_f32_k(const float * 
                     int bi = lane;
 #pragma unroll
                     for (int s = 1; s < 8; ++s) {
-                        if (vals[s] > bv) { bv = vals[s]; bi = s * 32 + lane; }
+                        const int idx = s * 32 + lane;
+                        if (idx < e && vals[s] > bv) { bv = vals[s]; bi = idx; }
                     }
                     for (int d = 16; d; d >>= 1) {
                         const float ov = __shfl_xor_sync(0xffffffffu, bv, d);
@@ -539,7 +548,7 @@ __global__ void __launch_bounds__(256) route_topk_slots_256_f32_k(const float * 
                         if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
                     }
 #pragma unroll
-                    for (int s = 0; s < 8; ++s) if (bi == s * 32 + lane) vals[s] = -1.f;
+                    for (int s = 0; s < 8; ++s) if (bi == s * 32 + lane) vals[s] = -2.f;
                     if (lane == i) { sel_id = bi; sel_w = bv; }
                     selected += bv;
                 }

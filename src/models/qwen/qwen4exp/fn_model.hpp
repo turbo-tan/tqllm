@@ -127,10 +127,28 @@ struct DecodeModel {
     size_t kv_to_device() {
         size_t moved = 0;
         for (size_t l = 0; l <= att.size(); ++l)
-            if (auto & a = l < att.size() ? att[l] : mtp_att; a.k && a.k->vmm)
-            for (KvBuf * b : {a.k.get(), a.v.get()}) for (size_t i = 0; i < b->on_host.size(); ++i)
-                if (b->on_host[i] && b->move(i, false)) moved += b->page;
+            if (auto & a = l < att.size() ? att[l] : mtp_att; a.k && a.k->vmm) {
+                const size_t cap = size_t(kv_cap(a, cp.rt.kv_capacity));
+                const size_t k_row = cap ? a.k->bytes / cap : 0, v_row = cap ? a.v->bytes / cap : 0;
+                const size_t written_k = size_t(std::max(0, a.len)) * k_row, written_v = size_t(std::max(0, a.len)) * v_row;
+                for (size_t i = 0; i < a.k->on_host.size() && i * a.k->page < written_k; ++i)
+                    if (a.k->on_host[i] && tqllm::device_free_bytes() > (size_t(3072) << 20) && a.k->move(i, false)) moved += a.k->page;
+                for (size_t i = 0; i < a.v->on_host.size() && i * a.v->page < written_v; ++i)
+                    if (a.v->on_host[i] && tqllm::device_free_bytes() > (size_t(3072) << 20) && a.v->move(i, false)) moved += a.v->page;
+            }
         return moved;
+    }
+    void ensure_kv_tail_on_device(int pos_end) {
+        for (size_t l = 0; l <= att.size(); ++l) {
+            auto & a = l < att.size() ? att[l] : mtp_att;
+            if (!a.k || !a.k->vmm) continue;
+            const int cap = kv_cap(a, cp.rt.kv_capacity);
+            if (cap <= 0) continue;
+            const size_t k_row = a.k->bytes / size_t(cap), v_row = a.v->bytes / size_t(cap);
+            const int end = std::min(cap, pos_end);
+            a.k->ensure_range_on_device(k_row, a.len, end, a.len);
+            a.v->ensure_range_on_device(v_row, a.len, end, a.len);
+        }
     }
     size_t kv_device_bytes() const {
         size_t total = 0;

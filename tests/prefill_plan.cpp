@@ -449,6 +449,28 @@ int main() {
                 check_tile_bound(A, 256, jb, sparse_tail);
             }
         }
+        // (g) 1M context (1,048,576 tokens) on 16 GB V100 / 5060 Ti with REAP-128E (5,926 MB banks, ~5,850 MB free):
+        //     without kv_host_device_rows, 11 attention layers x 1M x 832 B + indexer + scratch > 10.7 GB (forces bank spill);
+        //     with kv_host_device_rows = 49152 (2 * 16384 + 16384) and sub = 512, device context_bytes stays < 2.5 GiB so
+        //     all 128/128 expert banks remain 100% device-resident during 1M prefill!
+        {
+            PrefillShape q4_128 = q4; q4_128.experts = 128;
+            const size_t ctx_1m_all_dev = prefill_context_bytes(1048576, 512, 11, 2, 256, 128, 4, 2048, 832, true, 0);
+            const size_t ctx_1m_host_kv = prefill_context_bytes(1048576, 512, 11, 2, 256, 128, 4, 2048, 832, true, 49152);
+            expect(ctx_1m_all_dev > 10000 * MB && ctx_1m_host_kv < 2500 * MB,
+                   "1M qsa-q8q4 with host_kv device window (49152 rows) charges <2.5 GiB device state vs >10 GiB unpaged");
+            PrefillTuning t1m;
+            t1m.chunk = 8192; t1m.sub = 512; t1m.stage = 64;
+            t1m.arena_bytes = prefill_arena_req(2600 * MB, 8192, 512, 16, 64 * MB, true, 4);
+            t1m.dense_cache_bytes = 142 * MB; t1m.mtp_bank_bytes = 208 * MB; t1m.workspace_bytes = 512 * MB;
+            t1m.context_bytes = ctx_1m_host_kv;
+            t1m.policy.expert_io = PrefillExpertIo::DirectOut;
+            t1m.policy.all_experts_resident = true; t1m.policy.mtp_bank_resident = false;
+            t1m.policy.arena_now = 205 * MB;
+            const auto p1m = prefill_plan(q4_128, t1m, 1048448, 5850 * MB);
+            expect(p1m.release == 0 && p1m.host_copies == 0,
+                   "16 GB V100 REAP-128E 1M-token prefill (chunk=8192, sub=512) lends 0 expert banks");
+        }
     }
     std::printf(fails ? "PREFILL_PLAN FAIL\n" : "PREFILL_PLAN PASS\n");
     return fails ? 1 : 0;

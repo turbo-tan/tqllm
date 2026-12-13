@@ -445,9 +445,9 @@ static void test_moe_topk_slots_correctness() {
               "moe_topk_slots(n=4,e=256,k=8) matches moe_topk bit-for-bit");
     }
 
-    // 2. tqllm_cuda::moe_route_topk_slots_f32: (e=4, k=2..4) and (e=256, k=2..8).
+    // 2. tqllm_cuda::moe_route_topk_slots_f32: (e=4, k=2..4), (e=128, k=2..8), and (e=256, k=2..8).
     struct Case { int e; int k; int h; };
-    const Case cases[] = {{4, 2, 256}, {4, 4, 256}, {256, 2, 256}, {256, 8, 256}, {256, 8, 2048}};
+    const Case cases[] = {{4, 2, 256}, {4, 4, 256}, {128, 2, 256}, {128, 8, 256}, {128, 8, 2048}, {256, 2, 256}, {256, 8, 256}, {256, 8, 2048}};
     for (const auto & cs : cases) {
         std::vector<float> h_wg(size_t(cs.e) * cs.h), h_ws(cs.h), h_x(cs.h);
         for (float & v : h_wg) v = dist(rng) * 0.1f;
