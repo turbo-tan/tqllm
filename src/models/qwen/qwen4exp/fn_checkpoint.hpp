@@ -228,14 +228,16 @@ public:
     }
     bool ensure_fp8() const {
         if (fp8_) return true;
-        if (run.small_card) return false;
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return false;
         const size_t fr = tqllm::device_free_bytes();
-        if (fr < (size_t(24) << 30)) return false;
+        // ~100 MB workspace enables MXFP8 matmul on 16-32 GB Blackwell GPUs; only cache persistent weights with ample headroom
+        if (fr < (size_t(512) << 20)) return false;
         PersistentAlloc keep;
         auto g = std::make_unique<tqllm_cuda::Fp8Gemm>();
-        const size_t res_budget = std::min<size_t>(size_t(4) << 30, fr / 4);
+        const size_t res_budget = (!run.small_card && fr >= (size_t(12) << 30))
+            ? std::min<size_t>(size_t(4) << 30, (fr - (size_t(8) << 30)) / 2)
+            : 0;
         g->init(size_t(32) << 20, size_t(32) << 20, 16384, 8192, res_budget);
         fp8_ = std::move(g);
         return true;

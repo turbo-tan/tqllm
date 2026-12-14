@@ -536,6 +536,24 @@ int main(int argc, char ** argv) {
     (void) argc; (void) argv;
     test_jinja_images();
     test_jinja_reasoning_effort();
+    {   // resolve_thinking_budget: tight max_tokens reserves answer room when budget is unlimited (-1)
+        auto bfcl = tqserve::parse_request(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1024})", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(bfcl, -1, "\nTime is up.\n", 8192);
+        check(bfcl.max_tokens == 1024 && bfcl.thinking_budget == 768, "answer_reserve clamps unbounded budget to 768/1024");
+        auto unlim = tqserve::parse_request(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1024,"thinking_budget":-1})", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(unlim, -1, "\nTime is up.\n", 8192);
+        check(unlim.max_tokens == 1024 && unlim.thinking_budget == -1, "explicit thinking_budget -1 stays unlimited");
+        auto explicit_b = tqserve::parse_request(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1024,"thinking_budget":500})", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(explicit_b, -1, "\nTime is up.\n", 8192);
+        check(explicit_b.thinking_budget == 500 && explicit_b.max_tokens == 8692, "explicit budget raises max_tokens by reserve");
+    }
+    {   // OpenAI usage.prompt_tokens_details.cached_tokens
+        tqserve::DecodeResult dr;
+        dr.prompt_tokens = 129120; dr.cached_tokens = 129116; dr.completion_tokens = 40; dr.finish_reason = "stop"; dr.text = "ok";
+        const auto cj = tqllm::parse_json(tqserve::completion_json("m", dr, true));
+        const auto * det = cj.get("usage") ? cj.get("usage")->get("prompt_tokens_details") : nullptr;
+        check(det && det->get("cached_tokens") && det->get("cached_tokens")->num == 129116, "completion_json emits prompt_tokens_details.cached_tokens");
+    }
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
     test_jinja_images();
     std::cout << "PASS\n";

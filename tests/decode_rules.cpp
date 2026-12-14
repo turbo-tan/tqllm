@@ -760,6 +760,17 @@ int main() {
         check(device_maps(kBatchRowsMax, 8, 512, 512, true, false) && !device_maps(kBatchRowsMax + 1, 8, 512, 512, true, false),
               "without dedup: device maps reach kBatchRowsMax");
         check(!device_maps(2, 10, 150, 512, true) && reads_routes_for_waves(false, false, 16, 10, 150, true), "a partial bank keeps the host maps");
+        // MTP wide-copy catch-up (e.g. 16 accepted tokens on a 64-slot MTP bank, topk 8) must trigger waves when >64 distinct experts route
+        check(!device_maps(16, 8, 64, 256, true) && reads_routes_for_waves(false, false, 16, 8, 64, true),
+              "wide MTP verify block on a 64-slot bank reads routes for waves");
+        {
+            std::vector<int> wide80(128);
+            for (int i = 0; i < 128; ++i) wide80[size_t(i)] = i % 80;
+            check(layer_takes_waves(wide80, 16, 8, 64, true), "wide MTP verify block (>64 distinct on 64-slot bank) takes waves");
+            std::vector<int> fit48(128);
+            for (int i = 0; i < 128; ++i) fit48[size_t(i)] = i % 48;
+            check(!layer_takes_waves(fit48, 16, 8, 64, true), "wide MTP verify block (<=64 distinct on 64-slot bank) keeps split path");
+        }
         check(!device_maps(4, 10, 512, 512, false) && device_maps(1, 10, 512, 512, false), "prompt chunks keep the host maps");
         check(!device_maps(graph_rows_max(10) + 1, 10, 512, 512, true), "past 1024 assignments with dedup: host maps");
         check(device_maps(kBatchRowsMax, 8, 512, 512, true, false) && !device_maps(kBatchRowsMax + 1, 8, 512, 512, true, false),
