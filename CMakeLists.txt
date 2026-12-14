@@ -33,7 +33,7 @@ include(GNUInstallDirs)
 include(CTest)
 # Source layout (AGENTS.md): one folder per component and per model architecture, host and device code together.
 # Includes name the file only; these folders are the search path.
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/spec ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/glm5next ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nemotron/nemotron_h ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4 ${CMAKE_CURRENT_SOURCE_DIR}/src/vision ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/spec ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/glm5next ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nemotron/nemotron_h ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/deepseek/deepseek41 ${CMAKE_CURRENT_SOURCE_DIR}/src/vision ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 find_package(Threads REQUIRED)
 # CPU experts round every float operation once, in the order written: a GPU recomputes some experts' rows with the same
 # arithmetic (src/backends/vulkan/shaders/kq_rows.comp), so the result must not depend on the compiler fusing a multiply-add
@@ -209,6 +209,14 @@ add_executable(test-gemma4-layout tests/gemma4_layout.cpp src/models/gemma/gemma
 target_include_directories(test-gemma4-layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4 ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight)
 add_test(NAME gemma4-layout COMMAND test-gemma4-layout)
 set_tests_properties(gemma4-layout PROPERTIES LABELS cpu)
+add_executable(test-deepseek41-arch tests/deepseek41_arch.cpp src/models/deepseek/deepseek41/deepseek41_arch.cpp $<TARGET_OBJECTS:tqllm-dequant-host> $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-qwen4exp-host>)
+target_include_directories(test-deepseek41-arch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/deepseek/deepseek41 ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight)
+add_test(NAME deepseek41-arch COMMAND test-deepseek41-arch)
+set_tests_properties(deepseek41-arch PROPERTIES LABELS cpu)
+add_executable(test-deepseek41-cpu tests/deepseek41_cpu.cpp src/models/deepseek/deepseek41/deepseek41_arch.cpp src/models/deepseek/deepseek41/deepseek41_engram.cpp src/models/deepseek/deepseek41/deepseek41_cpu.cpp src/core/gguf_mapped.cpp $<TARGET_OBJECTS:tqllm-dequant-host> $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-qwen4exp-host>)
+target_include_directories(test-deepseek41-cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/deepseek/deepseek41 ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight)
+add_test(NAME deepseek41-cpu COMMAND test-deepseek41-cpu)
+set_tests_properties(deepseek41-cpu PROPERTIES LABELS cpu)
 add_executable(test-mlx-ane-plan tests/mlx_ane_plan.cpp)  # Neural Engine split plan from measured costs, every prompt length
 target_include_directories(test-mlx-ane-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/metal)
 add_test(NAME mlx-ane-plan COMMAND test-mlx-ane-plan)
