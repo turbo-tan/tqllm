@@ -203,3 +203,5 @@ understood them, will be closed.
 ## Licence
 
 tqLLM is Apache-2.0. By contributing you agree that your contribution is licensed under the same terms.
+If you build on tqLLM outside this repository, keep the NOTICE credit and post the credit on X; see
+[AGENTS.md, Credit when you build on tqLLM](AGENTS.md#credit-when-you-build-on-tqllm).

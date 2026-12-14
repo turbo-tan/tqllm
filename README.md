@@ -95,4 +95,5 @@ quantisers, and a large part of the Flash-Next and Qwen3.8 engine work: 32 merge
 Third-party notices remain in [NOTICE](NOTICE). Thank you to our community testers.
 
 tqLLM is created by David Y. Tan and licensed under Apache-2.0: if you copy or redistribute it, keep the
-[NOTICE](NOTICE) file's credit with your copy. Model weights and third-party components retain their own licences.
+[NOTICE](NOTICE) file's credit with your copy. Built something better on tqLLM? Post the credit on X; work that drops the credit is not
+merged, listed or supported ([policy](AGENTS.md#credit-when-you-build-on-tqllm)). Model weights and third-party components retain their own licences.
