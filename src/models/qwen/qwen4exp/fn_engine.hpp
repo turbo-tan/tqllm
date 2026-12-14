@@ -151,6 +151,7 @@ class FlashNextEngine final : public tqllm::Engine {
     // (kv_lent_: refilled with the others after it) instead of banks rebuilt smaller first (RTX 3090 split, 64K after
     // 32K: 8 banks rebuilt in 1.3 s, then 12 lent to the prompt anyway)
     bool grow_kept(DecodeModel & m, size_t rows, bool lend = false);
+    bool grow_reply(SlotState & sl);  // TQFN_KV_GROW_REPLY: map the reply's next rows before a step needs them
     std::map<int, std::vector<int>> kv_lent_;  // layer -> its resident experts before grow_kept (or the vision encode) lent its bank
     // the vision encoder's buffers before a request: least recently used banks lent (kv_lent_) until `bytes` are free;
     // return_device_memory refills them at once. One that is not returned is refilled by the next prefill (adopted by its

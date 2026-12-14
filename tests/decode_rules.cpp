@@ -476,6 +476,21 @@ int main() {
         check(kept_sequence_rows(122480, 1500, 123904, 131072) == 131072, "a turn that outgrew the kept K/V grows it, up to the slot context");
         check(kept_sequence_rows(40000, 512, 36864, 131072) == 36864 + 36864 / 4, "the kept K/V grows by a quarter at least (a long chat does not regrow every turn)");
         check(kept_sequence_rows(60000, 512, 36864, 131072) == cached_sequence_rows(60000, 512, 131072), "a large step grows to the request plus room for the next turn");
+        // TQFN_KV_GROW_REPLY: the reply's rows beyond the first 2048 are mapped while it is written
+        check(reply_reserve_rows(16384, false) == 16384 && reply_reserve_rows(16384, true) == 2048 && reply_reserve_rows(200, true) == 200,
+              "growing replies reserve their first 2048 rows (or max_tokens when smaller)");
+        check(cached_sequence_rows(77744, reply_reserve_rows(16384, true), 131072) == 77744 + 2048 + 16 + 4096 &&
+              cached_sequence_rows(77744, 16384, 131072) == 77744 + 16384 + 16 + 18432, "pi's 16384: 6160 rows past the prompt instead of 34832");
+        check(reply_grow_rows(9000, 6, 8000, 10240, 131072) == 0, "room left: no growth");
+        check(reply_grow_rows(10180, 6, 9000, 10240, 131072) == 10240 + 8192, "a step near the capacity grows it by 8192 rows");
+        check(reply_grow_rows(10180, 6, 20, 10240, 131072) == 0, "the rest of the reply fits: no growth");
+        check(reply_grow_rows(10180, 6, 100, 10240, 131072) == 10180 + 100 + 6 + 64, "never past what the request can still write");
+        check(reply_grow_rows(131000, 6, 60, 131040, 131072) == 131072, "never past the slot context");
+        check(reply_tokens_left(10180, 6, 10240) == 46 && reply_tokens_left(10230, 6, 10240) == 0, "a K/V that cannot grow: the reply stops before the capacity");
+        for (size_t pos = 1000; pos < 20000; pos += 7) {  // a capped reply never writes past the capacity
+            const size_t left = reply_tokens_left(pos, 6, 10240);
+            check(left == 0 || pos + left + 6 < 10240, "capped steps stay inside the capacity");
+        }
         // the same prompt again (kTail new tokens) runs as decode steps: its host K/V stays on the host
         check(!kv_back_for_prompt(64, 16384) && !kv_back_for_prompt(255, 16384) && kv_back_for_prompt(256, 16384) && kv_back_for_prompt(32000, 8192) &&
               !kv_back_for_prompt(4096, 128), "host K/V returns to the device only for a layer-major chunk");

@@ -572,6 +572,26 @@ inline size_t cached_sequence_rows(size_t prompt, size_t max_tokens, size_t slot
 }
 // does the kept sequence (K/V capacity `kept_rows`) hold the next request?
 inline bool kept_sequence_fits(size_t prompt, size_t max_tokens, size_t kept_rows) { return prompt + max_tokens + 16 <= kept_rows; }
+// TQFN_KV_GROW_REPLY=1: a sequence's K/V is sized for its prompt and the first kReplyRows of its reply (plus the next-turn
+// room cached_sequence_rows adds for that), and grows in place while the reply is written (reply_grow_rows, grow_kept)
+// instead of mapping max_tokens rows up front: pi's max_tokens 16384 mapped prompt + 34.8K rows, ~500 MB a card per
+// conversation (2 x V100, --split layer, qsa-q8), most of it never written.
+constexpr size_t kReplyRows = 2048;
+inline size_t reply_reserve_rows(size_t max_tokens, bool grow_reply) { return grow_reply ? std::min(max_tokens, kReplyRows) : max_tokens; }
+// the rows to grow to before a decode step that writes up to `ahead` rows from `position` (0: the capacity holds it):
+// by at least 8192 rows (or the step), never past what the request can still write nor the slot context
+inline size_t reply_grow_rows(size_t position, size_t ahead, size_t remaining, size_t capacity, size_t slot_context) {
+    constexpr size_t kMargin = 64, kStep = 8192;
+    if (position + ahead + kMargin <= capacity || position + remaining + ahead + 8 <= capacity) return 0;
+    const size_t most = std::min(slot_context, position + remaining + ahead + kMargin);
+    const size_t want = std::min(most, std::max(capacity + kStep, position + ahead + kMargin));
+    return want > capacity ? want : 0;
+}
+// when the K/V cannot grow: the tokens the reply may still take so that no step writes past the capacity
+inline size_t reply_tokens_left(size_t position, size_t ahead, size_t capacity) {
+    return position + ahead + 8 < capacity ? capacity - position - ahead - 8 : 0;
+}
+inline bool kv_grow_reply_on() { static const bool on = [] { const char * e = std::getenv("TQFN_KV_GROW_REPLY"); return e && *e && *e != '0'; }(); return on; }
 // the K/V rows the kept sequence has for the next request: kept_rows when it holds it, else it grows (its rows copied, or
 // more pages mapped) to the request plus room for the next turn, by a quarter at least so a long chat does not grow every
 // turn, never past the slot context; 0: the slot does not hold the request. Reading the whole prompt again instead cost a

@@ -187,10 +187,35 @@ void from_head(FnConfig & run, std::vector<int> & v) {
     v.assign(buf + 1, buf + 1 + buf[0]);
 }
 }  // namespace
+// TQFN_KV_GROW_REPLY: before a step that could write past the sequence's K/V capacity, grow it in place (grow_kept: VMM
+// pages mapped after the written ones, the indexers copied, the step graphs captured again). Every rank decides on the
+// same position, capacity and draft bound, and keeps the grown capacity only when all of them grew. When the memory does
+// not hold it the reply ends where the capacity does (finish reason length) instead of failing the step.
+bool FlashNextEngine::grow_reply(SlotState & sl) {
+    if (!tqllm::flashnext::kv_grow_reply_on() || !sl.model_ || sl.model_->rope_mm || sl.done_) return true;
+    auto & m = *sl.model_;
+    const size_t ahead = size_t(std::max(0, f_.drafts)) + 1, pos = size_t(m.position), cap = size_t(m.kv_capacity);
+    const size_t remaining = sl.generate_ > int(sl.out_.size()) ? size_t(sl.generate_ - int(sl.out_.size())) : 0;
+    const size_t rows = tqllm::flashnext::reply_grow_rows(pos, ahead, remaining, cap, size_t(slot_context()));
+    if (!rows) return true;
+    int ok = grow_kept(m, rows, false) ? 1 : 0;
+    if (f_.cp->run.split) DecodeModel::split_min(*f_.cp->run.split, &ok);
+    if (ok) {
+        std::fprintf(stderr, "tqllm: reply K/V grown from %zu to %d rows at position %zu\n", cap, m.kv_capacity, pos);
+        return true;
+    }
+    // a rank that grew keeps the larger buffers; the reply stops at the capacity every rank holds
+    const size_t left = tqllm::flashnext::reply_tokens_left(pos, ahead, cap);
+    sl.generate_ = std::min(sl.generate_, int(sl.out_.size() + left));
+    std::fprintf(stderr, "tqllm: reply K/V could not grow past %zu rows: the reply ends after %zu more tokens\n", cap, left);
+    return false;
+}
+
 bool FlashNextEngine::spec_advance() try {
     const auto lk = ep_lock();
     if (S().model_ && S().model_->mtp_pending) S().d1_ = S().model_->mtp_batch_end();
     if (S().done_) return false;
+    grow_reply(S());
     if (S().steps_ == 8 && tqllm::debug_on("mem")) ledger("decode step 8");
     bind();
     const DecodeModel::RopeScope rope_scope(S().model_.get());  // an image prompt's M-RoPE positions
@@ -491,7 +516,16 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     const auto lk = ep_lock();
     const int topk = f_.cp->config.topk;
     std::vector<int> act;
-    for (int i = 0; i < n; ++i) { done[i] = slots_[size_t(ids[i])].done_; if (!done[i]) act.push_back(i); }
+    for (int i = 0; i < n; ++i) {
+        auto & sl = slots_[size_t(ids[i])];
+        if (!sl.done_ && sl.model_ && sl.model_->mtp_pending && tqllm::flashnext::kv_grow_reply_on() &&
+            tqllm::flashnext::reply_grow_rows(size_t(sl.model_->position), size_t(std::max(0, f_.drafts)) + 1,
+                                              size_t(std::max(0, sl.generate_ - int(sl.out_.size()))), size_t(sl.model_->kv_capacity), size_t(slot_context()))) {
+            select_slot(ids[i]); sl.d1_ = sl.model_->mtp_batch_end();  // the pending MTP rows land before the K/V moves
+        }
+        grow_reply(sl);
+        done[i] = sl.done_; if (!done[i]) act.push_back(i);
+    }
     // fewer drafts per slot when more slots run, so their rows still share one verify pass (each draft row is exact: the
     // text does not depend on the draft count)
     // the fewest slots of any layer (per-layer slot tiers): a step whose routed experts exceed one layer's bank takes the
