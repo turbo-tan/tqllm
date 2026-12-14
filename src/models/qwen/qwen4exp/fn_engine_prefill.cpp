@@ -510,6 +510,20 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().block_seq_, S().block_imgs_, S().block_snap_, prompt, cur_imgs))) { S().swap_block(); S().drop_block(); }
         if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().grid_seq_, S().grid_imgs_, S().grid_snap_, prompt, cur_imgs))) { S().swap_grid(); S().drop_grid(); }
         if (!S().stash_) S().drop_alt();
+        if (P0 && S().model_) {  // quantized K/V: a prefix below the indexer budget needs its BF16 rows (kept_prefix_lacks_dense)
+            const int dense_until = std::max(2048, f_.cp->run.qsa_from) + 64;
+            const auto & kvf = attn_kv_fmt(*f_.cp, 0);
+            const bool quant = fn_kv_kind(kvf, true) != tqllm_cuda::QsaKvKind::Bf16 || fn_kv_kind(kvf, false) != tqllm_cuda::QsaKvKind::Bf16;
+            bool has_dense = true;
+            for (int sl = 0; sl < S().model_->state_slots(); ++sl) {
+                const auto & a = S().model_->att[size_t(sl)];
+                if (a.k && (!a.dense_k || !a.dense_v || a.dense_cap < P0)) has_dense = false;
+            }
+            if (tqllm::flashnext::kept_prefix_lacks_dense(P0, dense_until, quant, has_dense)) {
+                std::fprintf(stderr, "tqllm: prompt cache: the kept %d tokens have no BF16 attention rows (quantized K/V): the prompt is read again\n", P0);
+                P0 = 0;
+            }
+        }
         verify_prefix = P0 && tqllm::debug_on("pc_verify");
     });
     if (two_rank_single_slot) {
