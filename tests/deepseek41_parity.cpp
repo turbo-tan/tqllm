@@ -442,6 +442,31 @@ int main() {
 
     setenv("TQLLM_DS41_EXPERT_SLOTS", "6", 1);
     run_parity_check(q_path, {0, 3, 7, 11}, 5e-2f, "quant_bank_slots6");
+
+    // Verify batched prefill_state + step parity against step-by-step CPU reference on F32 + Quant + Bank
+    for (const auto & [path_p, tol_p, label_p] :
+         std::vector<std::tuple<std::string, float, std::string>>{{f32_path, 1e-2f, "batch_f32_5l"},
+                                                                 {q_path, 5e-2f, "batch_quant_bank6"}}) {
+        if (label_p == "batch_f32_5l") unsetenv("TQLLM_DS41_EXPERT_SLOTS");
+        else setenv("TQLLM_DS41_EXPERT_SLOTS", "6", 1);
+        const std::vector<uint32_t> prm = {1, 5, 12, 3, 27};
+        const uint32_t last = 9;
+        tqllm::DeepSeek41Cpu cpu(path_p);
+        for (uint32_t tk : prm) cpu.step(tk, false);
+        const auto c_log = cpu.step(last, true);
+        const uint32_t c_tok = static_cast<uint32_t>(std::max_element(c_log.begin(), c_log.end()) - c_log.begin());
+
+        auto gpu = tqllm::make_deepseek41_engine(path_p, "", 64);
+        check(gpu->prefill_state(prm, 0), label_p + " prefill_state");
+        const uint32_t g_tok = gpu->step(last, uint32_t(prm.size()), true, nullptr);
+        std::vector<float> g_log(cpu.config().vocab_size);
+        cudaMemcpy(g_log.data(), gpu->logits(), g_log.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        float worst = 0.f;
+        for (size_t i = 0; i < c_log.size(); ++i) worst = std::max(worst, std::fabs(c_log[i] - g_log[i]));
+        check(g_tok == c_tok, label_p + " greedy match");
+        check(worst < tol_p, label_p + " max_abs_diff=" + std::to_string(worst) + " < " + std::to_string(tol_p));
+        std::cout << label_p << ": worst_logit_diff=" << worst << " (greedy match)\n";
+    }
     unsetenv("TQLLM_DS41_EXPERT_SLOTS");
 
     std::filesystem::remove_all(dir);

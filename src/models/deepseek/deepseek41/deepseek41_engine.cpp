@@ -13,13 +13,16 @@
 #include "gguf.hpp"
 #include "gguf_mapped.hpp"
 #include "moe_common.cuh"
+#include "moe_kernels.cuh"
 #include "packed_experts.hpp"
+#include "quant_kernels.cuh"
 #include "stacked_experts.hpp"
 #include "token_sampling.hpp"
 #include "tq3_expert_cache.hpp"
 #include "tqllm/tokenizer.hpp"
 #include "weight_format.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -46,6 +49,7 @@ namespace {
 using bf16 = __nv_bfloat16;
 
 constexpr int kSmallRows = 32;
+constexpr uint32_t kPrefillChunk = 128;
 
 void ck(cudaError_t e) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("deepseek41: ") + cudaGetErrorString(e));
@@ -81,6 +85,7 @@ struct Buf {
 struct M {
     Mat m;
     const float * f32 = nullptr;
+    const __half * f16 = nullptr;
     int rows = 0, cols = 0;
     mutable int f32_out = -1;
     explicit operator bool() const { return rows != 0; }
@@ -153,6 +158,8 @@ public:
             report_bank();
             bank_.reset();
         }
+        if (cublas_) cublasDestroy(cublas_);
+        if (copy_) cudaStreamDestroy(copy_);
         if (stream_) cudaStreamDestroy(stream_);
     }
 
@@ -181,8 +188,12 @@ public:
     bool prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos0) override {
         if (tokens.empty()) return true;
         if (pos0 + tokens.size() + 1 > context_) throw std::runtime_error("deepseek41: prefill beyond context");
-        for (size_t i = 0; i < tokens.size(); ++i) {
-            forward_one(tokens[i], pos0 + uint32_t(i), false);
+        size_t off = 0;
+        while (off < tokens.size()) {
+            const uint32_t n = static_cast<uint32_t>(std::min<size_t>(batch_cap_, tokens.size() - off));
+            if (n == 1) forward_one(tokens[off], pos0 + uint32_t(off), false);
+            else forward_batch(tokens.data() + off, n, pos0 + uint32_t(off));
+            off += n;
         }
         return true;
     }
@@ -227,8 +238,13 @@ public:
         const auto t0 = std::chrono::steady_clock::now();
         const uint32_t keep = prefix_reuse(0, prompt);
         history_.resize(keep);
-        for (size_t i = keep; i + 1 < prompt.size(); ++i) {
-            forward_one(prompt[i], uint32_t(i), false);
+        size_t off = keep;
+        const size_t batch_end = prompt.size() - 1;
+        while (off < batch_end) {
+            const uint32_t n = static_cast<uint32_t>(std::min<size_t>(batch_cap_, batch_end - off));
+            if (n == 1) forward_one(prompt[off], uint32_t(off), false);
+            else forward_batch(prompt.data() + off, n, uint32_t(off));
+            off += n;
         }
         forward_one(prompt.back(), uint32_t(prompt.size() - 1), true);
         gen_ = GenState{};
@@ -289,6 +305,9 @@ private:
     uint32_t context_ = 4096;
     Tokenizer tok_;
     cudaStream_t stream_ = nullptr;
+    cudaStream_t copy_ = nullptr;
+    cublasHandle_t cublas_ = nullptr;
+    uint32_t batch_cap_ = 1;
     std::vector<std::unique_ptr<MappedGguf>> maps_;
     std::map<std::string, const MappedGguf *> map_of_;
     const MappedGguf * ple_map_ = nullptr;
@@ -302,25 +321,30 @@ private:
 
     bool bank_mode_ = false;
     bool f32_experts_ = false;
+    bool pf_ = false;
     int slots_ = 0;
     size_t budget_ = 0;
     std::vector<size_t> slot_bytes_;
     std::vector<double> spread_;
+    std::vector<std::vector<int>> pf_hist_;
     std::unique_ptr<MixedExpertCache> bank_;
 
-    // Device workspaces (single token decode)
+    // Device workspaces (sized up to batch_cap_ tokens)
     Buf d_h_[2];
     Buf d_pre_mix_, d_hc_pre_, d_hc_post_, d_hc_comb_, d_attn_pre_;
     Buf d_mix_raw_, d_x_norm_, d_x_norm_h_, d_qr_, d_qr_h_;
     Buf d_q_, d_kv_cur_, d_latent_, d_ik_;
+    Buf d_comp_ckv_, d_comp_cgate_, d_topk_batch_;
     Buf d_iq_, d_iq_h_, d_iw_, d_idx_scores_, d_idx_scratch_;
     Buf d_o_, d_o_h_, d_o_lora_, d_o_lora_h_, d_sub_out_;
     Buf d_ekv_, d_ple_, d_ple_h_;
     Buf d_router_logits_, d_exp_ids_, d_exp_w_, d_slots_;
+    Buf moe_counts_, moe_groups_, mq_x_, mq_a_, mq_tiles_;
     Buf ye_g_, ye_u_, yd_, exp_act_, sh_g_, sh_u_, sh_act_, sh_out_;
-    Buf logits_, amax_, bf_scratch_, f32_scratch_, mv_partial_;
+    Buf logits_, amax_, bf_scratch_, f32_scratch_, mv_partial_, wdq_;
     Buf d_cos_base_, d_sin_base_, d_cos_yarn_, d_sin_yarn_;
     size_t max_mv_elems_ = 0;
+    size_t max_wdq_elems_ = 0;
     size_t max_split_elems_ = 0;
 
     bool dump_ = false;
@@ -388,6 +412,7 @@ private:
                 Mat lm = wf->load(raw, rows, cols, [this](const void * h, size_t s) { return put(h, s); }, stream_);
                 if (lm.fmt && lm.fmt->basis() == Basis::Plain) {
                     r.m = lm;
+                    tqllm::tile_dense(r.m, stream_);
                 }
             } catch (const std::exception &) {
                 r.m = Mat{};
@@ -396,10 +421,17 @@ private:
         if (!r.m.fmt) {
             std::vector<float> v(size_t(rows) * size_t(cols), 0.0f);
             dequantize_host(ggml_type, raw_ptr, v.data(), int64_t(rows) * int64_t(cols));
-            r.f32 = static_cast<const float *>(put(v.data(), v.size() * sizeof(float)));
-            if (rows <= kSmallRows) max_split_elems_ = std::max(max_split_elems_, size_t(rows) * split_count(cols));
+            if (ggml_type == GGML_F32 && !f32_experts_ && size_t(rows) * size_t(cols) >= 65536) {
+                std::vector<__half> vh(v.size());
+                for (size_t i = 0; i < v.size(); ++i) vh[i] = __float2half(v[i]);
+                r.f16 = static_cast<const __half *>(put(vh.data(), vh.size() * sizeof(__half)));
+            } else {
+                r.f32 = static_cast<const float *>(put(v.data(), v.size() * sizeof(float)));
+                if (rows <= kSmallRows) max_split_elems_ = std::max(max_split_elems_, size_t(rows) * split_count(cols));
+            }
         }
         max_mv_elems_ = std::max(max_mv_elems_, size_t(std::max(rows, cols)));
+        if (n != "output.weight" && r.m.fmt) max_wdq_elems_ = std::max(max_wdq_elems_, size_t(rows) * size_t(cols));
         return r;
     }
 
@@ -434,8 +466,33 @@ private:
             expert);
     }
 
-    void mv(const M & m, const float * x_f32, const __half * x_f16, float * y_f32, bool allow_splitk = true) {
+    void mv_ex(const M & m, const float * x_f32, const __half * x_f16, float * y_f32, int n = 1, int ldx = 0,
+               int ldy = 0, bool allow_splitk = true) {
+        if (ldx == 0) ldx = m.cols;
+        if (ldy == 0) ldy = m.rows;
+        if (m.f16) {
+            const __half * xh = x_f16;
+            if (!xh) {
+                tqllm_cuda::common::f32_to_half(x_f32, f32_scratch_.as<__half>(), size_t(n) * ldx, stream_);
+                xh = f32_scratch_.as<__half>();
+            }
+            const float one = 1.f, zero = 0.f;
+            if (cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, m.rows, n, m.cols, &one, m.f16, CUDA_R_16F, m.cols,
+                             xh, CUDA_R_16F, ldx, &zero, y_f32, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F,
+                             CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("deepseek41: cublasGemmEx f16 failed");
+            }
+            return;
+        }
         if (m.f32) {
+            if (n > 1 || ldx != m.cols || ldy != m.rows) {
+                const float one = 1.f, zero = 0.f;
+                if (cublasSgemm(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, m.rows, n, m.cols, &one, m.f32, m.cols, x_f32,
+                                ldx, &zero, y_f32, ldy) != CUBLAS_STATUS_SUCCESS) {
+                    throw std::runtime_error("deepseek41: cublasSgemm failed");
+                }
+                return;
+            }
             if (allow_splitk && m.rows <= kSmallRows) {
                 tqllm_cuda::common::mv_f32_splitk(m.f32, x_f32, y_f32, mv_partial_.as<float>(), m.rows, m.cols, 1,
                                                   split_count(m.cols), stream_);
@@ -446,12 +503,23 @@ private:
         }
         const __half * xh = x_f16;
         if (!xh) {
-            tqllm_cuda::common::f32_to_half(x_f32, f32_scratch_.as<__half>(), m.cols, stream_);
+            tqllm_cuda::common::f32_to_half(x_f32, f32_scratch_.as<__half>(), size_t(n) * ldx, stream_);
             xh = f32_scratch_.as<__half>();
         }
-        if (m.f32_out != 0) {
+        if ((n > m.m.fmt->max_matvec_cols() || ldx != m.cols || ldy != m.rows) && cublas_ &&
+            size_t(m.rows) * size_t(m.cols) * sizeof(__half) <= wdq_.bytes) {
+            m.m.fmt->dequant_h(m.m, wdq_.as<__half>(), stream_);
+            const float one = 1.f, zero = 0.f;
+            if (cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, m.rows, n, m.cols, &one, wdq_.p, CUDA_R_16F, m.cols,
+                             xh, CUDA_R_16F, ldx, &zero, y_f32, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F,
+                             CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("deepseek41: cublasGemmEx failed");
+            }
+            return;
+        }
+        if (m.f32_out != 0 && ldy == m.rows && ldx == m.cols) {
             try {
-                m.m.fmt->matvec_f32(m.m, xh, y_f32, 1, stream_);
+                m.m.fmt->matvec_f32(m.m, xh, y_f32, n, stream_);
                 m.f32_out = 1;
                 return;
             } catch (const std::runtime_error &) {
@@ -459,8 +527,12 @@ private:
                 m.f32_out = 0;
             }
         }
-        m.m.fmt->matvec(m.m, xh, bf_scratch_.as<bf16>(), 1, stream_);
-        tqllm_cuda::common::bf16_to_f32(bf_scratch_.as<bf16>(), y_f32, m.rows, stream_);
+        m.m.fmt->matvec(m.m, xh, bf_scratch_.as<bf16>(), n, stream_);
+        tqllm_cuda::common::bf16_to_f32(bf_scratch_.as<bf16>(), y_f32, size_t(n) * m.rows, stream_);
+    }
+
+    void mv(const M & m, const float * x_f32, const __half * x_f16, float * y_f32, bool allow_splitk = true) {
+        mv_ex(m, x_f32, x_f16, y_f32, 1, 0, 0, allow_splitk);
     }
 
     void load() {
@@ -608,6 +680,10 @@ private:
                 int(nl), int(cfg_.expert_count), int(cfg_.embedding_length), int(cfg_.expert_ff), cap, budget_,
                 [this](int l, int e) { return expert_payload(l, e); }, stream_);
             bank_->set_layer_slots(caps);
+            ck(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
+            bank_->set_miss_stream(copy_);
+            pf_hist_.assign(nl, {});
+            pf_ = !dump_;
         }
 
         out_norm_ = vec("output_norm.weight");
@@ -620,66 +696,81 @@ private:
         const uint32_t mix_hc = (2 + hc) * hc;
         const uint32_t q_dim = cfg_.head_count * cfg_.key_length;
         const uint32_t o_mid = cfg_.o_group_count * cfg_.o_lora_rank;
+        batch_cap_ = std::min<uint32_t>(context_ > 1 ? context_ - 1 : 1, kPrefillChunk);
+        const uint32_t B = batch_cap_;
 
-        d_h_[0] = Buf(size_t(hc) * H * sizeof(float));
-        d_h_[1] = Buf(size_t(hc) * H * sizeof(float));
-        d_pre_mix_ = Buf(hc * sizeof(float));
-        d_hc_pre_ = Buf(hc * sizeof(float));
-        d_hc_post_ = Buf(hc * sizeof(float));
-        d_hc_comb_ = Buf(size_t(hc) * hc * sizeof(float));
-        d_attn_pre_ = Buf(hc * sizeof(float));
+        if (cublasCreate(&cublas_) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("deepseek41: cublasCreate failed");
+        cublasSetStream(cublas_, stream_);
 
-        d_mix_raw_ = Buf(mix_hc * sizeof(float));
-        d_x_norm_ = Buf(H * sizeof(float));
-        d_x_norm_h_ = Buf(H * sizeof(__half));
-        d_qr_ = Buf(cfg_.q_lora_rank * sizeof(float));
-        d_qr_h_ = Buf(cfg_.q_lora_rank * sizeof(__half));
-        d_q_ = Buf(q_dim * sizeof(float));
-        d_kv_cur_ = Buf(cfg_.key_length * sizeof(float));
-        d_latent_ = Buf(cfg_.key_length * sizeof(float));
-        d_ik_ = Buf(cfg_.indexer_key_length * sizeof(float));
+        d_h_[0] = Buf(size_t(B) * hc * H * sizeof(float));
+        d_h_[1] = Buf(size_t(B) * hc * H * sizeof(float));
+        d_pre_mix_ = Buf(size_t(B) * hc * sizeof(float));
+        d_hc_pre_ = Buf(size_t(B) * hc * sizeof(float));
+        d_hc_post_ = Buf(size_t(B) * hc * sizeof(float));
+        d_hc_comb_ = Buf(size_t(B) * hc * hc * sizeof(float));
+        d_attn_pre_ = Buf(size_t(B) * hc * sizeof(float));
+
+        d_mix_raw_ = Buf(size_t(B) * mix_hc * sizeof(float));
+        d_x_norm_ = Buf(size_t(B) * H * sizeof(float));
+        d_x_norm_h_ = Buf(size_t(B) * H * sizeof(__half));
+        d_qr_ = Buf(size_t(B) * cfg_.q_lora_rank * sizeof(float));
+        d_qr_h_ = Buf(size_t(B) * cfg_.q_lora_rank * sizeof(__half));
+        d_q_ = Buf(size_t(B) * q_dim * sizeof(float));
+        d_kv_cur_ = Buf(size_t(B) * cfg_.key_length * sizeof(float));
+        d_latent_ = Buf(size_t(B) * cfg_.key_length * sizeof(float));
+        d_ik_ = Buf(size_t(B) * cfg_.indexer_key_length * sizeof(float));
+        d_comp_ckv_ = Buf(size_t(B) * cfg_.key_length * sizeof(float));
+        d_comp_cgate_ = Buf(size_t(B) * cfg_.key_length * sizeof(float));
 
         const uint32_t iq_dim = cfg_.indexer_head_count * cfg_.indexer_key_length;
-        d_iq_ = Buf(iq_dim * sizeof(float));
-        d_iq_h_ = Buf(iq_dim * sizeof(__half));
-        d_iw_ = Buf(cfg_.indexer_head_count * sizeof(float));
+        d_iq_ = Buf(size_t(B) * iq_dim * sizeof(float));
+        d_iq_h_ = Buf(size_t(B) * iq_dim * sizeof(__half));
+        d_iw_ = Buf(size_t(B) * cfg_.indexer_head_count * sizeof(float));
 
         const uint32_t max_clen = context_ + 1;
         d_idx_scores_ = Buf(max_clen * sizeof(float));
         d_idx_scratch_ = Buf(tqllm_cuda::ds41_select_scratch_bytes(max_clen));
+        d_topk_batch_ = Buf(size_t(B) * cfg_.indexer_top_k * sizeof(int32_t));
 
-        d_o_ = Buf(q_dim * sizeof(float));
-        d_o_h_ = Buf(q_dim * sizeof(__half));
-        d_o_lora_ = Buf(o_mid * sizeof(float));
-        d_o_lora_h_ = Buf(o_mid * sizeof(__half));
-        d_sub_out_ = Buf(H * sizeof(float));
+        d_o_ = Buf(size_t(B) * q_dim * sizeof(float));
+        d_o_h_ = Buf(size_t(B) * q_dim * sizeof(__half));
+        d_o_lora_ = Buf(size_t(B) * o_mid * sizeof(float));
+        d_o_lora_h_ = Buf(size_t(B) * o_mid * sizeof(__half));
+        d_sub_out_ = Buf(size_t(B) * H * sizeof(float));
 
         if (cfg_.has_engram()) {
             const uint32_t ple_cols = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
             const uint32_t ple_len = ple_cols * cfg_.ple_dim;
-            d_ekv_ = Buf(size_t(hc + 1) * H * sizeof(float));
-            d_ple_ = Buf(ple_len * sizeof(float));
-            d_ple_h_ = Buf(ple_len * sizeof(__half));
+            d_ekv_ = Buf(size_t(B) * (hc + 1) * H * sizeof(float));
+            d_ple_ = Buf(size_t(B) * ple_len * sizeof(float));
+            d_ple_h_ = Buf(size_t(B) * ple_len * sizeof(__half));
         }
 
-        d_router_logits_ = Buf(cfg_.expert_count * sizeof(float));
-        d_exp_ids_ = Buf(cfg_.expert_used_count * sizeof(int32_t));
-        d_exp_w_ = Buf(cfg_.expert_used_count * sizeof(float));
-        d_slots_ = Buf(cfg_.expert_used_count * sizeof(int32_t));
-        ye_g_ = Buf(size_t(cfg_.expert_used_count) * cfg_.expert_ff * sizeof(bf16));
-        ye_u_ = Buf(size_t(cfg_.expert_used_count) * cfg_.expert_ff * sizeof(bf16));
-        yd_ = Buf(size_t(cfg_.expert_used_count) * H * sizeof(bf16));
-        exp_act_ = Buf(size_t(cfg_.expert_used_count) * cfg_.expert_ff * sizeof(__half));
-        sh_g_ = Buf(cfg_.shared_ff * sizeof(float));
-        sh_u_ = Buf(cfg_.shared_ff * sizeof(float));
-        sh_act_ = Buf(cfg_.shared_ff * sizeof(__half));
-        sh_out_ = Buf(H * sizeof(float));
+        d_router_logits_ = Buf(size_t(B) * cfg_.expert_count * sizeof(float));
+        d_exp_ids_ = Buf(size_t(B) * cfg_.expert_used_count * sizeof(int32_t));
+        d_exp_w_ = Buf(size_t(B) * cfg_.expert_used_count * sizeof(float));
+        d_slots_ = Buf(size_t(B) * cfg_.expert_used_count * sizeof(int32_t));
+        moe_counts_ = Buf(size_t(cfg_.expert_count) * sizeof(int));
+        moe_groups_ = Buf(size_t(cfg_.expert_count) * B * sizeof(int));
+        mq_x_ = Buf(tqllm_cuda::mmq_act_bytes(int(B), int(H)));
+        mq_a_ = Buf(tqllm_cuda::mmq_act_bytes(int(B * cfg_.expert_used_count), int(cfg_.expert_ff)));
+        mq_tiles_ = Buf(size_t(tqllm_cuda::mmq_max_tiles(int(B), int(cfg_.expert_count))) * sizeof(int2));
+        if (!f32_experts_) tqllm_cuda::mmq_warm();
+        ye_g_ = Buf(size_t(B) * cfg_.expert_used_count * cfg_.expert_ff * sizeof(bf16));
+        ye_u_ = Buf(size_t(B) * cfg_.expert_used_count * cfg_.expert_ff * sizeof(bf16));
+        yd_ = Buf(size_t(B) * cfg_.expert_used_count * H * sizeof(bf16));
+        exp_act_ = Buf(size_t(B) * cfg_.expert_used_count * cfg_.expert_ff * sizeof(__half));
+        sh_g_ = Buf(size_t(B) * cfg_.shared_ff * sizeof(float));
+        sh_u_ = Buf(size_t(B) * cfg_.shared_ff * sizeof(float));
+        sh_act_ = Buf(size_t(B) * cfg_.shared_ff * sizeof(__half));
+        sh_out_ = Buf(size_t(B) * H * sizeof(float));
 
         logits_ = Buf(cfg_.vocab_size * sizeof(float));
         amax_ = Buf(sizeof(uint32_t));
-        bf_scratch_ = Buf(std::max<size_t>(1, max_mv_elems_) * sizeof(bf16));
-        f32_scratch_ = Buf(std::max<size_t>(1, max_mv_elems_) * sizeof(float));
-        if (max_split_elems_ > 0) mv_partial_ = Buf(max_split_elems_ * sizeof(float));
+        bf_scratch_ = Buf(std::max<size_t>(1, size_t(B) * max_mv_elems_) * sizeof(bf16));
+        f32_scratch_ = Buf(std::max<size_t>(1, size_t(B) * std::max<size_t>(max_mv_elems_, q_dim)) * sizeof(float));
+        if (max_wdq_elems_ > 0) wdq_ = Buf(max_wdq_elems_ * sizeof(__half));
+        if (max_split_elems_ > 0) mv_partial_ = Buf(size_t(B) * max_split_elems_ * sizeof(float));
 
         // Precompute RoPE tables once on CPU and upload to GPU.
         std::vector<float> cb, sb, cy, sy;
@@ -761,6 +852,7 @@ private:
 
         for (uint32_t l = 0; l < cfg_.block_count; ++l) {
             auto & Y = L_[l];
+            if (pf_ && bank_mode_ && !pf_hist_[l].empty()) bank_->prefetch_released(int(l), pf_hist_[l], copy_);
 
             // 1. Optional Engram
             if (cfg_.layer_engram_index[l] >= 0) {
@@ -944,6 +1036,12 @@ private:
                 ck(cudaMemcpyAsync(routed.data(), d_exp_ids_.p, routed.size() * sizeof(int), cudaMemcpyDeviceToHost,
                                    stream_));
                 ck(cudaStreamSynchronize(stream_));
+                if (pf_) {
+                    auto & ph = pf_hist_[l];
+                    ph.insert(ph.end(), routed.begin(), routed.end());
+                    const size_t keep_pf = size_t(2) * cfg_.expert_used_count;
+                    if (ph.size() > keep_pf) ph.erase(ph.begin(), ph.begin() + long(ph.size() - keep_pf));
+                }
                 for (const auto & wv : stacked_expert_waves(routed, int(cfg_.expert_used_count), bank_->slots(int(l)))) {
                     const auto slot = bank_->prepare(int(l), wv.ids);
                     bank_->wait_misses();
@@ -998,6 +1096,337 @@ private:
         dump_sum("final_norm", int(cfg_.block_count), d_x_norm_.as<float>(), H);
         mv(out_, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), logits_.as<float>());
         tqllm_cuda::common::argmax(logits_.as<float>(), int(cfg_.vocab_size), amax_.as<int>(), stream_);
+    }
+
+    void run_moe_grouped(const Mat & g, const Mat & u, const Mat & dn, int slots_cnt, const __half * xh_w, bf16 * y_g,
+                         bf16 * y_u, __half * act_w, bf16 * y_d, int wv_toks, const int * d_ids_w, float clamp_exp) {
+        const int K = int(cfg_.expert_used_count), fe = int(cfg_.expert_ff), H = int(cfg_.embedding_length);
+        const int A = wv_toks * K;
+        const int * counts = moe_counts_.as<int>(), * groups = moe_groups_.as<int>();
+        tqllm_cuda::moe_group(d_ids_w, moe_counts_.as<int>(), moe_groups_.as<int>(), slots_cnt, wv_toks, K, stream_);
+        std::vector<int> ch;
+        auto get_ch = [&]() -> const int * {
+            if (ch.empty()) {
+                ch.resize(size_t(slots_cnt));
+                ck(cudaMemcpyAsync(ch.data(), moe_counts_.p, ch.size() * sizeof(int), cudaMemcpyDeviceToHost, stream_));
+                ck(cudaStreamSynchronize(stream_));
+            }
+            return ch.data();
+        };
+        const int tcap = tqllm_cuda::mmq_max_tiles(wv_toks, slots_cnt);
+        auto run_proj = [&](const Mat & m, int rows, const __half * x, int nx, bool per_slot, bf16 * y, void * yq,
+                            int & q_fid, const bf16 * sw_gate = nullptr, __half * sw_act = nullptr) {
+            const int fid = m.fmt->gemm_f32_id();
+            if (tqllm_cuda::mmq_supports(fid, m.cols)) {
+                const int need_ds4 = (fid == 11) ? 1 : 0;
+                if (q_fid != need_ds4) {
+                    tqllm_cuda::mmq_quantize_act(x, nx, m.cols, yq, stream_, need_ds4 != 0);
+                    q_fid = need_ds4;
+                }
+                if (!tqllm_cuda::mmq_expert_gemm(fid, static_cast<const uint8_t *>(m.p), m.aux, false, rows, m.cols,
+                                                 counts, get_ch(), groups, wv_toks, slots_cnt, per_slot ? 1 : K, yq,
+                                                 nx, y, mq_tiles_.as<int2>(), tcap, stream_, sw_gate, sw_act)) {
+                    throw std::runtime_error(std::string("deepseek41: MMQ expert GEMM refused ") + m.fmt->name());
+                }
+                return;
+            }
+            if (!m.fmt->expert_gemm(m, x, y, rows, counts, groups, wv_toks, slots_cnt, K, per_slot, stream_)) {
+                throw std::runtime_error(std::string("deepseek41: no grouped expert GEMM for ") + m.fmt->name());
+            }
+        };
+        int q_gu = -1;
+        run_proj(g, fe, xh_w, wv_toks, false, y_g, mq_x_.p, q_gu);
+        run_proj(u, fe, xh_w, wv_toks, false, y_u, mq_x_.p, q_gu);
+        tqllm_cuda::ds41_swiglu_clamp_bf16(y_g, y_u, act_w, uint32_t(A * fe), clamp_exp, stream_);
+        int q_dn = -1;
+        run_proj(dn, H, act_w, A, true, y_d, mq_a_.p, q_dn);
+    }
+
+    void forward_batch(const uint32_t * tokens, uint32_t n, uint32_t pos0) {
+        if (n == 0) return;
+        if (n == 1) {
+            forward_one(tokens[0], pos0, false);
+            return;
+        }
+        if (n > batch_cap_) throw std::out_of_range("deepseek41: batch exceeds batch_cap");
+        if (pos0 + n > context_) throw std::out_of_range("deepseek41: batch exceeds context");
+        for (uint32_t t = 0; t < n; ++t) {
+            if (tokens[t] >= cfg_.vocab_size) throw std::out_of_range("deepseek41: token_id out of range");
+        }
+        if (history_.size() > pos0) history_.resize(pos0);
+        if (history_.size() == pos0) history_.insert(history_.end(), tokens, tokens + n);
+        else {
+            history_.resize(pos0 + n);
+            for (uint32_t t = 0; t < n; ++t) history_[pos0 + t] = tokens[t];
+        }
+
+        const uint32_t H = cfg_.embedding_length;
+        const uint32_t hc = cfg_.hc_streams;
+        const uint32_t kd = cfg_.key_length;
+        const uint32_t q_dim = cfg_.head_count * kd;
+        const uint32_t o_mid = cfg_.o_group_count * cfg_.o_lora_rank;
+        const uint32_t iq_dim = cfg_.indexer_head_count * cfg_.indexer_key_length;
+        const uint32_t K = cfg_.expert_used_count;
+
+        // Batched embedding lookup on host -> one H2D [n, hc, H]
+        {
+            const auto & et = tensor("token_embd.weight");
+            uint64_t blk_el = 0, blk_b = 0;
+            gguf_block_layout(et.type, blk_el, blk_b);
+            const size_t row_bytes = (size_t(H) / size_t(blk_el)) * size_t(blk_b);
+            const char * emb_raw = bytes("token_embd.weight").data;
+            std::vector<float> hb(size_t(n) * hc * H);
+            for (uint32_t t = 0; t < n; ++t) {
+                float * r = hb.data() + size_t(t) * hc * H;
+                dequantize_host(et.type, emb_raw + size_t(tokens[t]) * row_bytes, r, H);
+                for (uint32_t c = 1; c < hc; ++c) std::memcpy(r + size_t(c) * H, r, size_t(H) * sizeof(float));
+            }
+            ck(cudaMemcpyAsync(d_h_[0].p, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream_));
+        }
+        int cur_buf = 0;
+        {
+            std::vector<float> pm0(size_t(n) * hc, 0.0f);
+            for (uint32_t t = 0; t < n; ++t) pm0[size_t(t) * hc] = 1.0f;
+            ck(cudaMemcpyAsync(d_pre_mix_.p, pm0.data(), pm0.size() * sizeof(float), cudaMemcpyHostToDevice, stream_));
+        }
+
+        for (uint32_t l = 0; l < cfg_.block_count; ++l) {
+            auto & Y = L_[l];
+
+            // 1. Optional Engram
+            if (cfg_.layer_engram_index[l] >= 0) {
+                const uint32_t ple_cols = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
+                const uint32_t ple_len = ple_cols * cfg_.ple_dim;
+                std::vector<float> ple_all(size_t(n) * ple_len);
+                const uint32_t elay = static_cast<uint32_t>(cfg_.layer_engram_index[l]);
+                for (uint32_t t = 0; t < n; ++t) {
+                    const auto rows = deepseek41_engram_rows(cfg_, elay, history_.data(), pos0 + t);
+                    const auto ple = deepseek41_gather_ple(*ple_map_, rows, cfg_.ple_dim);
+                    std::memcpy(ple_all.data() + size_t(t) * ple_len, ple.data(), size_t(ple_len) * sizeof(float));
+                }
+                ck(cudaMemcpyAsync(d_ple_.p, ple_all.data(), ple_all.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                   stream_));
+                mv_ex(Y.engram_kv, d_ple_.as<float>(), nullptr, d_ekv_.as<float>(), int(n));
+                tqllm_cuda::ds41_engram_gate_add(d_h_[cur_buf].as<float>(), d_ekv_.as<float>(), Y.engram_gate, hc, H,
+                                                 cfg_.norm_eps, stream_, n);
+            }
+
+            // 2. Attention mHC pre
+            mv_ex(Y.hc_fn[0], d_h_[cur_buf].as<float>(), nullptr, d_mix_raw_.as<float>(), int(n));
+            tqllm_cuda::ds41_hc_mixes(d_h_[cur_buf].as<float>(), d_mix_raw_.as<float>(), Y.hc_scale[0], Y.hc_base[0],
+                                      hc, H, cfg_.hc_sinkhorn_iters, cfg_.hc_eps, cfg_.norm_eps,
+                                      d_attn_pre_.as<float>(), d_hc_post_.as<float>(), d_hc_comb_.as<float>(), stream_,
+                                      n);
+            tqllm_cuda::ds41_hc_pre_rmsnorm(d_h_[cur_buf].as<float>(), d_pre_mix_.as<float>(), Y.attn_norm, hc, H,
+                                            cfg_.norm_eps, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), stream_, n);
+
+            const uint32_t ratio = cfg_.compress_ratios[l];
+            const float * cos_tbl = (ratio > 0 ? d_cos_yarn_ : d_cos_base_).as<float>();
+            const float * sin_tbl = (ratio > 0 ? d_sin_yarn_ : d_sin_base_).as<float>();
+
+            // Q [n, heads, kd]
+            mv_ex(Y.q_a, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), d_qr_.as<float>(), int(n));
+            tqllm_cuda::common::rmsnorm(d_qr_.as<float>(), Y.q_a_norm, d_qr_.as<float>(), d_qr_h_.as<__half>(),
+                                        int(cfg_.q_lora_rank), cfg_.norm_eps, stream_, int(n));
+            mv_ex(Y.q_b, d_qr_.as<float>(), d_qr_h_.as<__half>(), d_q_.as<float>(), int(n));
+            tqllm_cuda::ds41_rope_interleaved_last_batch(d_q_.as<float>(), n, cfg_.head_count, kd, cfg_.rope_dim,
+                                                         cos_tbl, sin_tbl, pos0, 1, false, stream_);
+
+            // Window KV kept in d_kv_cur_ [n, kd] until sparse attention finishes
+            mv_ex(Y.kv, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), d_kv_cur_.as<float>(), int(n));
+            tqllm_cuda::common::rmsnorm(d_kv_cur_.as<float>(), Y.kv_a_norm, d_kv_cur_.as<float>(), nullptr, int(kd),
+                                        cfg_.norm_eps, stream_, int(n));
+            tqllm_cuda::ds41_rope_interleaved_last_batch(d_kv_cur_.as<float>(), n, 1, kd, cfg_.rope_dim, cos_tbl,
+                                                         sin_tbl, pos0, 1, false, stream_);
+
+            const float * comp_kv_ptr = nullptr;
+            const int32_t * comp_idx_ptr = nullptr;
+            uint32_t topk_cap = 0;
+            if (ratio > 0) {
+                auto & kv_src = L_[static_cast<size_t>(cfg_.layer_kv_source[l])];
+                auto & idx_src = L_[static_cast<size_t>(cfg_.layer_index_source[l])];
+                if (cfg_.is_kv_source[l]) {
+                    mv_ex(Y.comp_kv, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), d_comp_ckv_.as<float>(), int(n));
+                    if (ratio > 1) {
+                        mv_ex(Y.comp_gate, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), d_comp_cgate_.as<float>(),
+                              int(n));
+                    }
+                    tqllm_cuda::ds41_compress_store_and_pool_batch(
+                        d_comp_ckv_.as<float>(), d_comp_cgate_.as<float>(), Y.comp_norm, Y.comp_kv_state.as<float>(),
+                        Y.comp_sc_state.as<float>(), pos0, n, ratio, kd, cfg_.norm_eps, Y.compress_kv.as<float>(),
+                        d_latent_.as<float>(), stream_);
+                    const uint32_t g0_emit = pos0 / ratio;
+                    const uint32_t n_emit = (pos0 + n) / ratio - g0_emit;
+                    if (n_emit > 0) {
+                        mv_ex(Y.idx_k, d_latent_.as<float>(), nullptr, d_ik_.as<float>(), int(n_emit));
+                        tqllm_cuda::common::rmsnorm(d_ik_.as<float>(), Y.idx_k_norm, d_ik_.as<float>(), nullptr,
+                                                    int(cfg_.indexer_key_length), cfg_.norm_eps, stream_, int(n_emit));
+                        tqllm_cuda::ds41_rope_interleaved_last_batch(
+                            d_ik_.as<float>(), n_emit, 1, cfg_.indexer_key_length, cfg_.rope_dim,
+                            d_cos_yarn_.as<float>(), d_sin_yarn_.as<float>(), g0_emit * ratio, ratio, false, stream_);
+                        ck(cudaMemcpyAsync(Y.idx_k_cache.as<float>() + size_t(g0_emit) * cfg_.indexer_key_length,
+                                           d_ik_.p, size_t(n_emit) * cfg_.indexer_key_length * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream_));
+                        tqllm_cuda::ds41_rope_interleaved_last_batch(
+                            Y.compress_kv.as<float>() + size_t(g0_emit) * kd, n_emit, 1, kd, cfg_.rope_dim,
+                            d_cos_yarn_.as<float>(), d_sin_yarn_.as<float>(), g0_emit * ratio, ratio, false, stream_);
+                    }
+                }
+                if (cfg_.is_index_source[l]) {
+                    const uint32_t max_clen = (pos0 + n) / ratio;
+                    const bool is_cand = (int32_t(l) == cfg_.candidate_source_layer);
+                    const bool use_cand =
+                        (cfg_.candidate_source_layer >= 0 && int32_t(l) > cfg_.candidate_source_layer);
+                    const uint32_t max_blks = (max_clen + cfg_.candidate_block_size - 1) / cfg_.candidate_block_size;
+                    const bool need_select =
+                        (max_clen > cfg_.indexer_top_k) || (is_cand && max_blks > cfg_.candidate_top_k_blocks);
+                    if (need_select) {
+                        mv_ex(Y.idx_q, d_qr_.as<float>(), d_qr_h_.as<__half>(), d_iq_.as<float>(), int(n));
+                        tqllm_cuda::ds41_rope_interleaved_last_batch(
+                            d_iq_.as<float>(), n, cfg_.indexer_head_count, cfg_.indexer_key_length, cfg_.rope_dim,
+                            d_cos_yarn_.as<float>(), d_sin_yarn_.as<float>(), pos0, 1, false, stream_);
+                        mv_ex(Y.idx_w, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), d_iw_.as<float>(), int(n));
+                        const float w_scale =
+                            1.0f / (std::sqrt(float(cfg_.indexer_key_length)) * std::sqrt(float(cfg_.indexer_head_count)));
+                        uint8_t * cm =
+                            is_cand ? Y.cand_mask.as<uint8_t>()
+                                    : (use_cand ? L_[static_cast<size_t>(cfg_.candidate_source_layer)].cand_mask.as<uint8_t>()
+                                                : nullptr);
+                        for (uint32_t t = 0; t < n; ++t) {
+                            const uint32_t clen_t = (pos0 + t + 1) / ratio;
+                            if (clen_t == 0) continue;
+                            const bool sel_t = (clen_t > cfg_.indexer_top_k) ||
+                                               (is_cand && (clen_t + cfg_.candidate_block_size - 1) /
+                                                               cfg_.candidate_block_size >
+                                                               cfg_.candidate_top_k_blocks);
+                            if (!sel_t) continue;
+                            tqllm_cuda::ds41_indexer_score(
+                                d_iq_.as<float>() + size_t(t) * iq_dim,
+                                d_iw_.as<float>() + size_t(t) * cfg_.indexer_head_count,
+                                kv_src.idx_k_cache.as<float>(), clen_t, cfg_.indexer_head_count,
+                                cfg_.indexer_key_length, w_scale, d_idx_scores_.as<float>(), stream_);
+                            tqllm_cuda::ds41_select_topk(
+                                d_idx_scores_.as<float>(), clen_t, cfg_.indexer_top_k, is_cand, use_cand,
+                                cfg_.candidate_block_size, cfg_.candidate_top_k_blocks, cm, d_idx_scratch_.p,
+                                d_idx_scratch_.bytes, d_topk_batch_.as<int32_t>() + size_t(t) * cfg_.indexer_top_k,
+                                stream_);
+                        }
+                    }
+                    Y.n_comp_sel = std::min(cfg_.indexer_top_k, max_clen);
+                }
+                comp_kv_ptr = kv_src.compress_kv.as<float>();
+                comp_idx_ptr = (idx_src.n_comp_sel > cfg_.indexer_top_k ||
+                                ((pos0 + n) / ratio > cfg_.indexer_top_k))
+                                   ? d_topk_batch_.as<int32_t>()
+                                   : nullptr;
+                topk_cap = cfg_.indexer_top_k;
+            }
+
+            // Sparse attention over pre-chunk win_kv + d_kv_cur_ + compress_kv, then commit win_kv tail
+            tqllm_cuda::ds41_sparse_attn_sink_batch(d_q_.as<float>(), Y.win_kv.as<float>(), d_kv_cur_.as<float>(),
+                                                    comp_kv_ptr, comp_idx_ptr, topk_cap, Y.attn_sinks, pos0, n,
+                                                    cfg_.sliding_window, kd, cfg_.head_count, ratio, d_o_.as<float>(),
+                                                    stream_);
+            tqllm_cuda::ds41_commit_win_kv(d_kv_cur_.as<float>(), Y.win_kv.as<float>(), pos0, n, cfg_.sliding_window,
+                                           kd, stream_);
+            tqllm_cuda::ds41_rope_interleaved_last_batch(d_o_.as<float>(), n, cfg_.head_count, kd, cfg_.rope_dim,
+                                                         cos_tbl, sin_tbl, pos0, 1, true, stream_);
+
+            const uint32_t o_in = (cfg_.head_count / cfg_.o_group_count) * kd;
+            tqllm_cuda::common::f32_to_half(d_o_.as<float>(), d_o_h_.as<__half>(), int(n * q_dim), stream_);
+            for (uint32_t g = 0; g < cfg_.o_group_count; ++g) {
+                mv_ex(Y.wo_a[g], d_o_.as<float>() + size_t(g) * o_in, d_o_h_.as<__half>() + size_t(g) * o_in,
+                      d_o_lora_.as<float>() + size_t(g) * cfg_.o_lora_rank, int(n), int(q_dim), int(o_mid));
+            }
+            tqllm_cuda::common::f32_to_half(d_o_lora_.as<float>(), d_o_lora_h_.as<__half>(), int(n * o_mid), stream_);
+            mv_ex(Y.wo_b, d_o_lora_.as<float>(), d_o_lora_h_.as<__half>(), d_sub_out_.as<float>(), int(n));
+
+            tqllm_cuda::ds41_hc_post(d_sub_out_.as<float>(), d_h_[cur_buf].as<float>(), d_hc_post_.as<float>(),
+                                     d_hc_comb_.as<float>(), hc, H, d_h_[1 - cur_buf].as<float>(), stream_, n);
+            cur_buf = 1 - cur_buf;
+
+            // 3. FFN / MoE mHC pre
+            mv_ex(Y.hc_fn[1], d_h_[cur_buf].as<float>(), nullptr, d_mix_raw_.as<float>(), int(n));
+            tqllm_cuda::ds41_hc_mixes(d_h_[cur_buf].as<float>(), d_mix_raw_.as<float>(), Y.hc_scale[1], Y.hc_base[1],
+                                      hc, H, cfg_.hc_sinkhorn_iters, cfg_.hc_eps, cfg_.norm_eps,
+                                      d_pre_mix_.as<float>(), d_hc_post_.as<float>(), d_hc_comb_.as<float>(), stream_,
+                                      n);
+            tqllm_cuda::ds41_hc_pre_rmsnorm(d_h_[cur_buf].as<float>(), d_attn_pre_.as<float>(), Y.ffn_norm, hc, H,
+                                            cfg_.norm_eps, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), stream_, n);
+
+            mv_ex(Y.router, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), d_router_logits_.as<float>(), int(n));
+            tqllm_cuda::ds41_route_sqrtsoftplus(d_router_logits_.as<float>(), Y.probs_bias, cfg_.expert_count, K,
+                                                cfg_.expert_weights_norm, cfg_.expert_weights_scale,
+                                                d_exp_ids_.as<int32_t>(), d_exp_w_.as<float>(), stream_, n);
+
+            const float c_exp = cfg_.swiglu_clamp_exp[l];
+            if (f32_experts_) {
+                for (uint32_t t = 0; t < n; ++t) {
+                    const __half * xh_t = d_x_norm_h_.as<__half>() + size_t(t) * H;
+                    const int * ids_t = d_exp_ids_.as<int>() + size_t(t) * K;
+                    bf16 * yg_t = ye_g_.as<bf16>() + size_t(t) * K * cfg_.expert_ff;
+                    bf16 * yu_t = ye_u_.as<bf16>() + size_t(t) * K * cfg_.expert_ff;
+                    __half * act_t = exp_act_.as<__half>() + size_t(t) * K * cfg_.expert_ff;
+                    bf16 * yd_t = yd_.as<bf16>() + size_t(t) * K * H;
+                    tqllm_cuda::ds41_expert_mv_f32(Y.e_gate_f32, xh_t, yg_t, int(cfg_.expert_ff), int(H), ids_t,
+                                                   int(K), false, stream_);
+                    tqllm_cuda::ds41_expert_mv_f32(Y.e_up_f32, xh_t, yu_t, int(cfg_.expert_ff), int(H), ids_t, int(K),
+                                                   false, stream_);
+                    tqllm_cuda::ds41_swiglu_clamp_bf16(yg_t, yu_t, act_t, K * cfg_.expert_ff, c_exp, stream_);
+                    tqllm_cuda::ds41_expert_mv_f32(Y.e_down_f32, act_t, yd_t, int(H), int(cfg_.expert_ff), ids_t,
+                                                   int(K), true, stream_);
+                }
+            } else if (bank_mode_) {
+                std::vector<int> routed(size_t(n) * K);
+                ck(cudaMemcpyAsync(routed.data(), d_exp_ids_.p, routed.size() * sizeof(int), cudaMemcpyDeviceToHost,
+                                   stream_));
+                ck(cudaStreamSynchronize(stream_));
+                for (const auto & wv : stacked_expert_waves(routed, int(K), bank_->slots(int(l)))) {
+                    const auto slot = bank_->prepare(int(l), wv.ids);
+                    bank_->wait_misses();
+                    std::vector<int> where(cfg_.expert_count, -1), phys;
+                    for (size_t i = 0; i < wv.ids.size(); ++i) where[size_t(wv.ids[i])] = slot[i];
+                    phys.reserve(size_t(wv.tokens) * K);
+                    for (int a = wv.first * int(K); a < (wv.first + wv.tokens) * int(K); ++a) {
+                        phys.push_back(where[size_t(routed[size_t(a)])]);
+                    }
+                    ck(cudaMemcpyAsync(d_slots_.p, phys.data(), phys.size() * sizeof(int), cudaMemcpyHostToDevice,
+                                       stream_));
+                    const Mat g = bank_->gate(), u = bank_->up(), dn = bank_->down();
+                    const size_t off = size_t(wv.first) * K;
+                    const __half * xh_w = d_x_norm_h_.as<__half>() + size_t(wv.first) * H;
+                    bf16 * yg_w = ye_g_.as<bf16>() + off * cfg_.expert_ff;
+                    bf16 * yu_w = ye_u_.as<bf16>() + off * cfg_.expert_ff;
+                    __half * act_w = exp_act_.as<__half>() + off * cfg_.expert_ff;
+                    bf16 * yd_w = yd_.as<bf16>() + off * H;
+                    if (wv.tokens == 1) {
+                        run_paired_experts(g, u, Y.paired, xh_w, yg_w, yu_w, int(cfg_.expert_ff), d_slots_.as<int>(),
+                                           int(K));
+                        tqllm_cuda::ds41_swiglu_clamp_bf16(yg_w, yu_w, act_w, K * cfg_.expert_ff, c_exp, stream_);
+                        dn.fmt->expert_matvec(dn, act_w, yd_w, int(H), d_slots_.as<int>(), 1, int(K), true, stream_);
+                    } else {
+                        run_moe_grouped(g, u, dn, bank_->slots(int(l)), xh_w, yg_w, yu_w, act_w, yd_w, wv.tokens,
+                                        d_slots_.as<int>(), c_exp);
+                    }
+                }
+            } else {
+                run_moe_grouped(Y.e_gate, Y.e_up, Y.e_down, int(cfg_.expert_count), d_x_norm_h_.as<__half>(),
+                                ye_g_.as<bf16>(), ye_u_.as<bf16>(), exp_act_.as<__half>(), yd_.as<bf16>(), int(n),
+                                d_exp_ids_.as<int>(), c_exp);
+            }
+
+            // Shared expert + sum into d_sub_out_
+            mv_ex(Y.sh_gate, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), sh_g_.as<float>(), int(n));
+            mv_ex(Y.sh_up, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), sh_u_.as<float>(), int(n));
+            tqllm_cuda::ds41_swiglu_clamp_f32(sh_g_.as<float>(), sh_u_.as<float>(), sh_act_.as<__half>(),
+                                              sh_g_.as<float>(), n * cfg_.shared_ff, cfg_.swiglu_clamp_shexp[l], stream_);
+            mv_ex(Y.sh_down, sh_g_.as<float>(), sh_act_.as<__half>(), sh_out_.as<float>(), int(n));
+            tqllm_cuda::moe_common::moe_sum(yd_.as<bf16>(), d_exp_w_.as<float>(), sh_out_.as<float>(),
+                                            d_sub_out_.as<float>(), int(K), int(H), stream_, int(n));
+            tqllm_cuda::ds41_hc_post(d_sub_out_.as<float>(), d_h_[cur_buf].as<float>(), d_hc_post_.as<float>(),
+                                     d_hc_comb_.as<float>(), hc, H, d_h_[1 - cur_buf].as<float>(), stream_, n);
+            cur_buf = 1 - cur_buf;
+        }
     }
 
     void run_paired_experts(const Mat & g, const Mat & u, int & paired, const __half * xh, bf16 * yg, bf16 * yu,

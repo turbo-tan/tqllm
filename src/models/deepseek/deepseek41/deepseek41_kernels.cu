@@ -38,10 +38,18 @@ __global__ void hc_mixes_k(const float * __restrict__ h, const float * __restric
                            float * __restrict__ pre_out, float * __restrict__ post_out,
                            float * __restrict__ comb_out) {
     __shared__ float red[32];
+    const uint32_t t = blockIdx.x;
     const uint32_t total = hc * H;
+    const uint32_t mix_hc = (2 + hc) * hc;
+    const float * h_t = h + size_t(t) * total;
+    const float * mix_t = mixes_raw + size_t(t) * mix_hc;
+    float * pre_t = pre_out + size_t(t) * hc;
+    float * post_t = post_out + size_t(t) * hc;
+    float * comb_t = comb_out + size_t(t) * hc * hc;
+
     double ss = 0.0;
     for (uint32_t i = threadIdx.x; i < total; i += blockDim.x) {
-        const double v = double(h[i]);
+        const double v = double(h_t[i]);
         ss += v * v;
     }
     const float total_ss = common::block_sum(static_cast<float>(ss), red);
@@ -50,14 +58,14 @@ __global__ void hc_mixes_k(const float * __restrict__ h, const float * __restric
     const float rs = rsqrtf(total_ss / float(total) + norm_eps);
     const float sc0 = scale[0], sc1 = scale[1], sc2 = scale[2];
     for (uint32_t j = 0; j < hc; ++j) {
-        pre_out[j] = sigm_d((mixes_raw[j] * rs) * sc0 + base[j]) + hc_eps;
-        post_out[j] = 2.f * sigm_d((mixes_raw[hc + j] * rs) * sc1 + base[hc + j]);
+        pre_t[j] = sigm_d((mix_t[j] * rs) * sc0 + base[j]) + hc_eps;
+        post_t[j] = 2.f * sigm_d((mix_t[hc + j] * rs) * sc1 + base[hc + j]);
     }
     float comb[kMaxHc * kMaxHc];
     for (uint32_t r = 0; r < hc; ++r) {
         float mx = -FLT_MAX;
         for (uint32_t c = 0; c < hc; ++c) {
-            const float v = (mixes_raw[2 * hc + r * hc + c] * rs) * sc2 + base[2 * hc + r * hc + c];
+            const float v = (mix_t[2 * hc + r * hc + c] * rs) * sc2 + base[2 * hc + r * hc + c];
             comb[r * hc + c] = v;
             mx = fmaxf(mx, v);
         }
@@ -91,7 +99,7 @@ __global__ void hc_mixes_k(const float * __restrict__ h, const float * __restric
             for (uint32_t r = 0; r < hc; ++r) comb[r * hc + c] *= inv;
         }
     }
-    for (uint32_t i = 0; i < hc * hc; ++i) comb_out[i] = comb[i];
+    for (uint32_t i = 0; i < hc * hc; ++i) comb_t[i] = comb[i];
 }
 
 __global__ void hc_pre_rmsnorm_k(const float * __restrict__ h, const float * __restrict__ pre,
@@ -99,22 +107,27 @@ __global__ void hc_pre_rmsnorm_k(const float * __restrict__ h, const float * __r
                                  float * __restrict__ out_f32, __half * __restrict__ out_f16) {
     __shared__ float red[32];
     __shared__ float pw[kMaxHc];
-    if (threadIdx.x < hc) pw[threadIdx.x] = pre[threadIdx.x];
+    const uint32_t t = blockIdx.x;
+    const float * h_t = h + size_t(t) * hc * H;
+    const float * pre_t = pre + size_t(t) * hc;
+    float * of32 = out_f32 + size_t(t) * H;
+    __half * of16 = out_f16 ? (out_f16 + size_t(t) * H) : nullptr;
+    if (threadIdx.x < hc) pw[threadIdx.x] = pre_t[threadIdx.x];
     __syncthreads();
 
     double ss = 0.0;
     for (uint32_t j = threadIdx.x; j < H; j += blockDim.x) {
         float acc = 0.f;
-        for (uint32_t s = 0; s < hc; ++s) acc += pw[s] * h[size_t(s) * H + j];
-        out_f32[j] = acc;
+        for (uint32_t s = 0; s < hc; ++s) acc += pw[s] * h_t[size_t(s) * H + j];
+        of32[j] = acc;
         ss += double(acc) * double(acc);
     }
     const float inv = rsqrtf(common::block_sum(static_cast<float>(ss), red) / float(H) + norm_eps);
     for (uint32_t j = threadIdx.x; j < H; j += blockDim.x) {
-        float v = out_f32[j] * inv;
+        float v = of32[j] * inv;
         if (norm_w) v *= norm_w[j];
-        out_f32[j] = v;
-        if (out_f16) out_f16[j] = __float2half(v);
+        of32[j] = v;
+        if (of16) of16[j] = __float2half(v);
     }
 }
 
@@ -123,11 +136,16 @@ __global__ void hc_post_k(const float * __restrict__ f, const float * __restrict
                           float * __restrict__ h_out) {
     const uint32_t j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= H) return;
-    const float fj = f[j];
+    const uint32_t t = blockIdx.y;
+    const float fj = f[size_t(t) * H + j];
+    const float * h_t = h_in + size_t(t) * hc * H;
+    const float * post_t = post + size_t(t) * hc;
+    const float * comb_t = comb + size_t(t) * hc * hc;
+    float * out_t = h_out + size_t(t) * hc * H;
     for (uint32_t d = 0; d < hc; ++d) {
-        float acc = post[d] * fj;
-        for (uint32_t s = 0; s < hc; ++s) acc += comb[s * hc + d] * h_in[size_t(s) * H + j];
-        h_out[size_t(d) * H + j] = acc;
+        float acc = post_t[d] * fj;
+        for (uint32_t s = 0; s < hc; ++s) acc += comb_t[s * hc + d] * h_t[size_t(s) * H + j];
+        out_t[size_t(d) * H + j] = acc;
     }
 }
 
@@ -135,10 +153,11 @@ __global__ void engram_gate_add_k(float * __restrict__ h, const float * __restri
                                   const float * __restrict__ egate, uint32_t hc, uint32_t H, float norm_eps) {
     __shared__ float red[32];
     const uint32_t c = blockIdx.x;
-    float * hc_ptr = h + size_t(c) * H;
-    const float * k_ptr = ekv + size_t(c) * H;
+    const uint32_t t = blockIdx.y;
+    float * hc_ptr = h + (size_t(t) * hc + c) * H;
+    const float * k_ptr = ekv + (size_t(t) * (hc + 1) + c) * H;
     const float * w_ptr = egate + size_t(c) * H;
-    const float * val = ekv + size_t(hc) * H;
+    const float * val = ekv + (size_t(t) * (hc + 1) + hc) * H;
 
     float sh = 0.f, sk = 0.f, dot = 0.f;
     for (uint32_t j = threadIdx.x; j < H; j += blockDim.x) {
@@ -173,6 +192,80 @@ __global__ void rope_interleaved_last_k(float * __restrict__ vec, uint32_t n_vec
     const float c = cos_row[i], s = sgn * sin_row[i];
     vec[off] = re * c - im * s;
     vec[off + 1] = re * s + im * c;
+}
+
+__global__ void rope_interleaved_last_batch_k(float * __restrict__ vec, uint32_t n, uint32_t vecs_per_tok,
+                                              uint32_t full_dim, uint32_t rope_dim,
+                                              const float * __restrict__ cos_table,
+                                              const float * __restrict__ sin_table, uint32_t pos0, uint32_t pos_step,
+                                              float sgn) {
+    const uint32_t half = rope_dim >> 1;
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t total = n * vecs_per_tok * half;
+    if (idx >= total) return;
+    const uint32_t t = idx / (vecs_per_tok * half);
+    const uint32_t rem = idx % (vecs_per_tok * half);
+    const uint32_t v = rem / half;
+    const uint32_t i = rem % half;
+    const uint32_t off = (t * vecs_per_tok + v) * full_dim + (full_dim - rope_dim) + 2 * i;
+    const float re = vec[off], im = vec[off + 1];
+    const size_t ro = size_t(pos0 + t * pos_step) * half + i;
+    const float c = cos_table[ro], s = sgn * sin_table[ro];
+    vec[off] = re * c - im * s;
+    vec[off + 1] = re * s + im * c;
+}
+
+__global__ void compress_pool_r1_batch_k(const float * __restrict__ ckv, const float * __restrict__ norm_w,
+                                         uint32_t pos0, uint32_t kd, float norm_eps,
+                                         float * __restrict__ compress_kv, float * __restrict__ idx_latent_out) {
+    __shared__ float red[32];
+    const uint32_t t = blockIdx.x;
+    const float * x = ckv + size_t(t) * kd;
+    float ss = 0.f;
+    for (uint32_t d = threadIdx.x; d < kd; d += blockDim.x) {
+        const float v = x[d];
+        ss += v * v;
+    }
+    const float inv = rsqrtf(common::block_sum(ss, red) / float(kd) + norm_eps);
+    float * ck = compress_kv + size_t(pos0 + t) * kd;
+    float * il = idx_latent_out ? (idx_latent_out + size_t(t) * kd) : nullptr;
+    for (uint32_t d = threadIdx.x; d < kd; d += blockDim.x) {
+        const float y = x[d] * inv * norm_w[d];
+        ck[d] = y;
+        if (il) il[d] = y;
+    }
+}
+
+__global__ void compress_pool_aligned_batch_k(const float * __restrict__ ckv, const float * __restrict__ cgate,
+                                              const float * __restrict__ norm_w, uint32_t g0, uint32_t t_base,
+                                              uint32_t out_off, uint32_t ratio, uint32_t kd, float norm_eps,
+                                              float * __restrict__ compress_kv, float * __restrict__ idx_latent_out) {
+    __shared__ float red[32];
+    const uint32_t b = blockIdx.x;
+    const uint32_t t0 = t_base + b * ratio;
+    float * ck = compress_kv + size_t(g0 + b) * kd;
+    float * il = idx_latent_out ? (idx_latent_out + size_t(out_off + b) * kd) : nullptr;
+
+    float ss = 0.f;
+    for (uint32_t d = threadIdx.x; d < kd; d += blockDim.x) {
+        float mx = -FLT_MAX;
+        for (uint32_t s = 0; s < ratio; ++s) mx = fmaxf(mx, cgate[size_t(t0 + s) * kd + d]);
+        float se = 0.f, acc = 0.f;
+        for (uint32_t s = 0; s < ratio; ++s) {
+            const float e = expf(cgate[size_t(t0 + s) * kd + d] - mx);
+            se += e;
+            acc += e * ckv[size_t(t0 + s) * kd + d];
+        }
+        const float p = acc / se;
+        ck[d] = p;
+        ss += p * p;
+    }
+    const float inv = rsqrtf(common::block_sum(ss, red) / float(kd) + norm_eps);
+    for (uint32_t d = threadIdx.x; d < kd; d += blockDim.x) {
+        const float y = ck[d] * inv * norm_w[d];
+        ck[d] = y;
+        if (il) il[d] = y;
+    }
 }
 
 __global__ void compress_store_pool_k(const float * __restrict__ ckv, const float * __restrict__ cgate,
@@ -323,39 +416,132 @@ __global__ void sparse_attn_sink_k(const float * __restrict__ q, const float * _
     }
 }
 
+__global__ void sparse_attn_sink_batch_k(const float * __restrict__ q, const float * __restrict__ win_kv,
+                                         const float * __restrict__ chunk_kv, const float * __restrict__ compress_kv,
+                                         const int32_t * __restrict__ topk_idxs, uint32_t topk_cap,
+                                         const float * __restrict__ attn_sinks, uint32_t pos0, uint32_t win_size,
+                                         uint32_t kd, uint32_t heads, uint32_t ratio, float * __restrict__ o_out) {
+    extern __shared__ float sh_logits[];
+    __shared__ float red[32];
+    const uint32_t h = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    const uint32_t pos = pos0 + t;
+    const uint32_t n_win = min(pos + 1, win_size);
+    const uint32_t win_start = pos + 1 - n_win;
+    const uint32_t compress_len = ratio ? (pos + 1) / ratio : 0;
+    const uint32_t n_comp = topk_cap ? min(topk_cap, compress_len) : 0;
+    const uint32_t M = n_win + n_comp;
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    const float * qh = q + (size_t(t) * heads + h) * kd;
+    const int32_t * tk_t = topk_idxs ? (topk_idxs + size_t(t) * topk_cap) : nullptr;
+    const float scale = rsqrtf(float(kd));
+
+    auto kv_row = [&](uint32_t m) -> const float * {
+        if (m < n_win) {
+            const uint32_t w = win_start + m;
+            if (w >= pos0) return chunk_kv + size_t(w - pos0) * kd;
+            return win_kv + size_t(w % win_size) * kd;
+        }
+        const uint32_t j = m - n_win;
+        const int32_t ci = (compress_len <= topk_cap || !tk_t) ? int32_t(j) : tk_t[j];
+        return compress_kv + size_t(ci) * kd;
+    };
+
+    for (uint32_t m = warp; m < M; m += nw) {
+        const float * kptr = kv_row(m);
+        float dp = 0.f;
+        for (uint32_t d = lane; d < kd; d += 32) dp += qh[d] * kptr[d];
+        dp = common::warp_sum(dp);
+        if (lane == 0) sh_logits[m] = dp * scale;
+    }
+    __syncthreads();
+
+    const float sink = attn_sinks[h];
+    float local_mx = sink;
+    for (uint32_t m = threadIdx.x; m < M; m += blockDim.x) local_mx = fmaxf(local_mx, sh_logits[m]);
+    const float mx = common::block_max(local_mx, red);
+
+    float local_sum = 0.f;
+    for (uint32_t m = threadIdx.x; m < M; m += blockDim.x) {
+        const float e = expf(sh_logits[m] - mx);
+        sh_logits[m] = e;
+        local_sum += e;
+    }
+    const float denom = common::block_sum(local_sum, red) + expf(sink - mx);
+    const float inv_denom = 1.f / denom;
+    __syncthreads();
+
+    float * oh = o_out + (size_t(t) * heads + h) * kd;
+    for (uint32_t d = threadIdx.x; d < kd; d += blockDim.x) {
+        float acc = 0.f;
+        for (uint32_t m = 0; m < M; ++m) acc += sh_logits[m] * kv_row(m)[d];
+        oh[d] = acc * inv_denom;
+    }
+}
+
+__global__ void commit_win_kv_k(const float * __restrict__ chunk_kv, float * __restrict__ win_kv, uint32_t pos0,
+                                uint32_t t0, uint32_t cnt, uint32_t win_size, uint32_t kd) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= cnt * kd) return;
+    const uint32_t local_t = t0 + idx / kd;
+    const uint32_t d = idx % kd;
+    const uint32_t slot = (pos0 + local_t) % win_size;
+    win_kv[size_t(slot) * kd + d] = chunk_kv[size_t(local_t) * kd + d];
+}
+
 __global__ void route_sqrtsoftplus_k(const float * __restrict__ logits, const float * __restrict__ bias,
                                      uint32_t n_exp, uint32_t k, bool norm, float scale,
                                      int32_t * __restrict__ ids_out, float * __restrict__ weights_out) {
     extern __shared__ float sh[];  // [2 * n_exp]: scores then sel_scores
+    const uint32_t t = blockIdx.x;
+    const float * log_t = logits + size_t(t) * n_exp;
+    int32_t * ids_t = ids_out + size_t(t) * k;
+    float * w_t = weights_out + size_t(t) * k;
     float * scores = sh;
     float * sel = sh + n_exp;
     for (uint32_t e = threadIdx.x; e < n_exp; e += blockDim.x) {
-        const float s = sqrtf(softplus_d(logits[e]));
+        const float s = sqrtf(softplus_d(log_t[e]));
         scores[e] = s;
         sel[e] = s + (bias ? bias[e] : 0.f);
     }
     __syncthreads();
-    if (threadIdx.x != 0) return;
+    if (threadIdx.x >= 32) return;
 
+    const int lane = int(threadIdx.x);
     float wsum = 0.f;
     for (uint32_t i = 0; i < k; ++i) {
-        int best_id = 0;
         float best_v = -FLT_MAX;
-        for (uint32_t e = 0; e < n_exp; ++e) {
-            if (sel[e] > best_v) {
-                best_v = sel[e];
-                best_id = static_cast<int>(e);
+        int best_id = 0x7fffffff;
+        for (int e = lane; e < int(n_exp); e += 32) {
+            const float v = sel[e];
+            if (v > best_v || (v == best_v && e < best_id)) {
+                best_v = v;
+                best_id = e;
             }
         }
-        ids_out[i] = best_id;
-        weights_out[i] = scores[best_id];
-        wsum += scores[best_id];
-        sel[best_id] = -FLT_MAX;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, best_id, o);
+            if (ov > best_v || (ov == best_v && oi < best_id)) {
+                best_v = ov;
+                best_id = oi;
+            }
+        }
+        if (lane == 0) {
+            ids_t[i] = best_id;
+            const float sc = scores[best_id];
+            w_t[i] = sc;
+            wsum += sc;
+            sel[best_id] = -FLT_MAX;
+        }
+        __syncwarp();
     }
-    for (uint32_t i = 0; i < k; ++i) {
-        float w = weights_out[i];
-        if (norm && k > 1) w /= (wsum + 1e-20f);
-        weights_out[i] = w * scale;
+    if (lane == 0) {
+        for (uint32_t i = 0; i < k; ++i) {
+            float w = w_t[i];
+            if (norm && k > 1) w /= (wsum + 1e-20f);
+            w_t[i] = w * scale;
+        }
     }
 }
 
@@ -405,29 +591,33 @@ __global__ void expert_mv_f32_k(const float * __restrict__ exps, const __half * 
 
 void ds41_hc_mixes(const float * h, const float * mixes_raw, const float * scale, const float * base, uint32_t hc,
                    uint32_t H, uint32_t iters, float hc_eps, float norm_eps, float * pre_out, float * post_out,
-                   float * comb_out, cudaStream_t s) {
+                   float * comb_out, cudaStream_t s, uint32_t n) {
     if (hc == 0 || hc > kMaxHc) throw std::invalid_argument("ds41_hc_mixes: unsupported hc stream count");
-    hc_mixes_k<<<1, 256, 0, s>>>(h, mixes_raw, scale, base, hc, H, iters, hc_eps, norm_eps, pre_out, post_out,
+    if (n == 0) return;
+    hc_mixes_k<<<n, 256, 0, s>>>(h, mixes_raw, scale, base, hc, H, iters, hc_eps, norm_eps, pre_out, post_out,
                                  comb_out);
     ck_launch("ds41_hc_mixes");
 }
 
 void ds41_hc_pre_rmsnorm(const float * h, const float * pre, const float * norm_w, uint32_t hc, uint32_t H,
-                         float norm_eps, float * out_f32, __half * out_f16, cudaStream_t s) {
+                         float norm_eps, float * out_f32, __half * out_f16, cudaStream_t s, uint32_t n) {
     if (hc == 0 || hc > kMaxHc) throw std::invalid_argument("ds41_hc_pre_rmsnorm: unsupported hc stream count");
-    hc_pre_rmsnorm_k<<<1, 256, 0, s>>>(h, pre, norm_w, hc, H, norm_eps, out_f32, out_f16);
+    if (n == 0) return;
+    hc_pre_rmsnorm_k<<<n, 256, 0, s>>>(h, pre, norm_w, hc, H, norm_eps, out_f32, out_f16);
     ck_launch("ds41_hc_pre_rmsnorm");
 }
 
 void ds41_hc_post(const float * f, const float * h_in, const float * post, const float * comb, uint32_t hc, uint32_t H,
-                  float * h_out, cudaStream_t s) {
-    hc_post_k<<<(H + 255) / 256, 256, 0, s>>>(f, h_in, post, comb, hc, H, h_out);
+                  float * h_out, cudaStream_t s, uint32_t n) {
+    if (n == 0) return;
+    hc_post_k<<<dim3((H + 255) / 256, n), 256, 0, s>>>(f, h_in, post, comb, hc, H, h_out);
     ck_launch("ds41_hc_post");
 }
 
 void ds41_engram_gate_add(float * h, const float * ekv, const float * egate, uint32_t hc, uint32_t H, float norm_eps,
-                          cudaStream_t s) {
-    engram_gate_add_k<<<hc, 256, 0, s>>>(h, ekv, egate, hc, H, norm_eps);
+                          cudaStream_t s, uint32_t n) {
+    if (n == 0) return;
+    engram_gate_add_k<<<dim3(hc, n), 256, 0, s>>>(h, ekv, egate, hc, H, norm_eps);
     ck_launch("ds41_engram_gate_add");
 }
 
@@ -439,6 +629,17 @@ void ds41_rope_interleaved_last(float * vec, uint32_t n_vecs, uint32_t full_dim,
     ck_launch("ds41_rope_interleaved_last");
 }
 
+void ds41_rope_interleaved_last_batch(float * vec, uint32_t n, uint32_t vecs_per_tok, uint32_t full_dim,
+                                      uint32_t rope_dim, const float * cos_table, const float * sin_table,
+                                      uint32_t pos0, uint32_t pos_step, bool inverse, cudaStream_t s) {
+    const uint32_t total = n * vecs_per_tok * (rope_dim >> 1);
+    if (total == 0) return;
+    rope_interleaved_last_batch_k<<<(total + 255) / 256, 256, 0, s>>>(vec, n, vecs_per_tok, full_dim, rope_dim,
+                                                                      cos_table, sin_table, pos0, pos_step,
+                                                                      inverse ? -1.f : 1.f);
+    ck_launch("ds41_rope_interleaved_last_batch");
+}
+
 void ds41_compress_store_and_pool(const float * ckv, const float * cgate, const float * norm_w, float * comp_kv_state,
                                   float * comp_sc_state, uint32_t pos, uint32_t ratio, uint32_t kd, float norm_eps,
                                   float * latent_out, cudaStream_t s) {
@@ -447,6 +648,58 @@ void ds41_compress_store_and_pool(const float * ckv, const float * cgate, const 
     compress_store_pool_k<<<1, 256, 0, s>>>(ckv, cgate, norm_w, comp_kv_state, comp_sc_state, slot, ratio, kd,
                                             norm_eps, pool_now, latent_out);
     ck_launch("ds41_compress_store_and_pool");
+}
+
+void ds41_compress_store_and_pool_batch(const float * ckv, const float * cgate, const float * norm_w,
+                                        float * comp_kv_state, float * comp_sc_state, uint32_t pos0, uint32_t n,
+                                        uint32_t ratio, uint32_t kd, float norm_eps, float * compress_kv,
+                                        float * idx_latent_out, cudaStream_t s) {
+    if (n == 0 || ratio == 0) return;
+    if (ratio == 1) {
+        compress_pool_r1_batch_k<<<n, 256, 0, s>>>(ckv, norm_w, pos0, kd, norm_eps, compress_kv, idx_latent_out);
+        ck_launch("ds41_compress_store_and_pool_batch_r1");
+        return;
+    }
+    uint32_t t = 0;
+    uint32_t out_off = 0;
+    while (t < n && ((pos0 + t) % ratio) != 0) {
+        const uint32_t p = pos0 + t;
+        const uint32_t slot = p % ratio;
+        const bool pool_now = ((p + 1) % ratio == 0);
+        float * out_ptr = pool_now && idx_latent_out ? (idx_latent_out + size_t(out_off) * kd) : nullptr;
+        compress_store_pool_k<<<1, 256, 0, s>>>(ckv + size_t(t) * kd, cgate + size_t(t) * kd, norm_w,
+                                                comp_kv_state, comp_sc_state, slot, ratio, kd, norm_eps, pool_now,
+                                                out_ptr);
+        if (pool_now && out_ptr) {
+            cudaMemcpyAsync(compress_kv + size_t(p / ratio) * kd, out_ptr, size_t(kd) * sizeof(float),
+                            cudaMemcpyDeviceToDevice, s);
+            ++out_off;
+        } else if (pool_now) {
+            // idx_latent_out may be null if caller only updates compress_kv (shouldn't happen in ds41)
+            float * ck = compress_kv + size_t(p / ratio) * kd;
+            compress_store_pool_k<<<1, 256, 0, s>>>(ckv + size_t(t) * kd, cgate + size_t(t) * kd, norm_w,
+                                                    comp_kv_state, comp_sc_state, slot, ratio, kd, norm_eps, true, ck);
+        }
+        ++t;
+    }
+    const uint32_t rem = n - t;
+    const uint32_t full_groups = rem / ratio;
+    if (full_groups > 0) {
+        const uint32_t g0 = (pos0 + t) / ratio;
+        compress_pool_aligned_batch_k<<<full_groups, 256, 0, s>>>(ckv, cgate, norm_w, g0, t, out_off, ratio, kd,
+                                                                  norm_eps, compress_kv, idx_latent_out);
+        t += full_groups * ratio;
+        out_off += full_groups;
+    }
+    while (t < n) {
+        const uint32_t p = pos0 + t;
+        const uint32_t slot = p % ratio;
+        compress_store_pool_k<<<1, 256, 0, s>>>(ckv + size_t(t) * kd, cgate + size_t(t) * kd, norm_w,
+                                                comp_kv_state, comp_sc_state, slot, ratio, kd, norm_eps, false,
+                                                nullptr);
+        ++t;
+    }
+    ck_launch("ds41_compress_store_and_pool_batch");
 }
 
 void ds41_indexer_score(const float * iq, const float * iw, const float * idx_k_cache, uint32_t compress_len,
@@ -546,10 +799,35 @@ void ds41_sparse_attn_sink(const float * q, const float * win_kv, const float * 
     ck_launch("ds41_sparse_attn_sink");
 }
 
+void ds41_sparse_attn_sink_batch(const float * q, const float * win_kv, const float * chunk_kv,
+                                 const float * compress_kv, const int32_t * topk_idxs, uint32_t topk_cap,
+                                 const float * attn_sinks, uint32_t pos0, uint32_t n, uint32_t win_size, uint32_t kd,
+                                 uint32_t heads, uint32_t ratio, float * o_out, cudaStream_t s) {
+    if (n == 0) return;
+    const uint32_t max_win = std::min(pos0 + n, win_size);
+    const uint32_t max_comp = ratio ? std::min(topk_cap, (pos0 + n) / ratio) : 0;
+    const uint32_t M = max_win + max_comp;
+    const size_t smem = size_t(std::max<uint32_t>(1, M)) * sizeof(float);
+    sparse_attn_sink_batch_k<<<dim3(heads, n), 256, smem, s>>>(q, win_kv, chunk_kv, compress_kv, topk_idxs, topk_cap,
+                                                               attn_sinks, pos0, win_size, kd, heads, ratio, o_out);
+    ck_launch("ds41_sparse_attn_sink_batch");
+}
+
+void ds41_commit_win_kv(const float * chunk_kv, float * win_kv, uint32_t pos0, uint32_t n, uint32_t win_size,
+                        uint32_t kd, cudaStream_t s) {
+    if (n == 0 || win_size == 0) return;
+    const uint32_t t0 = n > win_size ? (n - win_size) : 0;
+    const uint32_t cnt = n - t0;
+    const uint32_t total = cnt * kd;
+    commit_win_kv_k<<<(total + 255) / 256, 256, 0, s>>>(chunk_kv, win_kv, pos0, t0, cnt, win_size, kd);
+    ck_launch("ds41_commit_win_kv");
+}
+
 void ds41_route_sqrtsoftplus(const float * logits, const float * bias, uint32_t n_exp, uint32_t k, bool norm,
-                             float scale, int32_t * ids_out, float * weights_out, cudaStream_t s) {
+                             float scale, int32_t * ids_out, float * weights_out, cudaStream_t s, uint32_t n) {
+    if (n == 0) return;
     const size_t smem = size_t(n_exp) * 2 * sizeof(float);
-    route_sqrtsoftplus_k<<<1, 256, smem, s>>>(logits, bias, n_exp, k, norm, scale, ids_out, weights_out);
+    route_sqrtsoftplus_k<<<n, 256, smem, s>>>(logits, bias, n_exp, k, norm, scale, ids_out, weights_out);
     ck_launch("ds41_route_sqrtsoftplus");
 }
 
