@@ -152,6 +152,13 @@ int main() {
                   !plan_lends_no_bank(true, false, 0, true, true) && !plan_lends_no_bank(false, false, 0, false, false),
               "auto lends nothing unless a small card's multi-chunk prompt lends every bank; all always lends");
     }
+    {   // #215: the general plan's admit check on small sm_70 cards counts the sized plan's workspace, not the chunk choice's
+        // 1024 MB; the >128K margin already in the planned figure stays
+        const size_t MB = size_t(1) << 20;
+        check(admit_workspace(1024 * MB, 1024 * MB, 512 * MB) == 512 * MB && admit_workspace(1472 * MB, 1024 * MB, 512 * MB) == 960 * MB &&
+                  admit_workspace(512 * MB, 512 * MB, 320 * MB) == 320 * MB && admit_workspace(2024 * MB, 2024 * MB, 2024 * MB) == 2024 * MB,
+              "general prefill plan admit workspace: sm_70 small card 512 MB with QSA, the >128K margin kept, other cards unchanged");
+    }
     // batched steps at high np (3090, 11-03): fewer drafts per slot instead of one slot at a time
     check(batch_drafts(2, 3, 10, 145, 512) == 3, "np 2, 145 slots: 8 rows x 10 fit, full drafts");
     check(batch_drafts(4, 3, 10, 114, 512) == 1, "np 4, 114 slots: 2 rows per slot (80 routed) fit, 4 would not (160)");

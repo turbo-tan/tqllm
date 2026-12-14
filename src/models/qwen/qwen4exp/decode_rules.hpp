@@ -365,6 +365,15 @@ inline size_t select_prefill_reserve_bytes(bool reserve_set, long reserve_mb, bo
     if (!mma_m16n8) return size_t(qsa_active ? 512 : 320) << 20;
     return size_t(qsa_active ? 384 : 256) << 20;
 }
+// The kernel workspace the general prefill plan (--split, or a fixed --prefill-borrow) counts when it admits a prompt on
+// a small card without mma m16n8: the planned figure with the chunk choice's workspace (chunk_ws, 1024 MB with QSA)
+// swapped for the sized plan's (sized_ws, 512 MB); any margin on top (>128K prompts) stays. 2 x Tesla V100 16 GB,
+// --split layer, every expert resident: a 77.8K / 128.1K chat prompt planned 3669 / 4321 MB and used 2027 / 2437 MB of
+// the free memory at its lowest. Only the admit need changes: the chunk and grid choice, the banks lent and the
+// catch-up peak keep the planned figure. Callers pass chunk_ws == sized_ws where the rule does not apply.
+inline size_t admit_workspace(size_t planned, size_t chunk_ws, size_t sized_ws) {
+    return chunk_ws > sized_ws && planned >= chunk_ws ? planned - (chunk_ws - sized_ws) : planned;
+}
 
 // Startup expert bank preload: full banks (GB10 512/512, 3090 256/256) always preload every expert; partial-resident
 // discrete cards with a host RAM pack (16 GB V100 / 5060 Ti: 183/256 slots) preload min(bank_slots, experts) slots at

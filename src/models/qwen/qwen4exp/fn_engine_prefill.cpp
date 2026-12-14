@@ -816,7 +816,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     };
     const bool volta_sc = f_.cp->run.small_card && !tqllm::has_mma_m16n8();
     const int sparse_from_plan = std::max(2048, f_.cp->run.qsa_from);
-    const size_t sc_ws_bytes = (volta_sc && !f_.cp->run.tune.reserve_set)
+    const bool volta_default_ws = volta_sc && !f_.cp->run.tune.reserve_set;  // the kernels' scratch sized by rule, not --prefill-reserve-mb
+    const size_t sc_ws_bytes = volta_default_ws
         ? (size_t(P0 + T > sparse_from_plan ? 1024 : 512) << 20)
         : (size_t(1024 + std::max(0L, f_.cp->run.tune.reserve_mb)) << 20);
     auto tune_for = [&](int chunk, int block) {
@@ -999,6 +1000,12 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             const size_t live_free = free_now() + mtp_room + heads_parked;
             const size_t plan_free = r_now.have < r_now.room ? live_free : (std::max(r_now.room, banks_total) - banks_total);
             plan = tqllm::prefill_plan(sh, tu, T, plan_free);
+            if (volta_default_ws) {  // the ledger admits on the sized plan's workspace; release and catch-up peak stay tu's
+                tqllm::PrefillTuning tg = tu;
+                tg.workspace_bytes = tqllm::flashnext::admit_workspace(
+                    tu.workspace_bytes, sc_ws_bytes, tqllm::flashnext::select_prefill_reserve_bytes(false, 0, P0 + T > sparse_from_plan, false));
+                plan.need = std::min(plan.need, tqllm::prefill_plan(sh, tg, T, plan_free).need);
+            }
             if (!f_.cp->run.split && f_.cp->run.tune.borrow == tqllm::BorrowMode::Auto && (T <= chunk || all_res)) {
                 int piece = 0; bool seen_short = false, has_interior_short_turn = false;
                 for (int b = P0, e; b < P; b = e) {
