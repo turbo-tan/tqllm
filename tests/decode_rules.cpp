@@ -139,6 +139,19 @@ int main() {
     // np 1 or the prompt cache off: nothing else can be kept, so sm_70 keeps its plain buffers (the Volta default)
     check(!kv_vmm_pages(false, 131072, 262144, 1, false) && kv_vmm_pages(false, 131072, 16384, 1, false) && kv_vmm_pages(true, 131072, 262144, 1, false),
           "sm_70 without another keepable slot: plain buffers unless its own window moves");
+    {   // --split layer rank 1 owns layers 20..39: only those must be full; a rank with no layers is not "resident"
+        auto owns = [](int l) { return l >= 20; };
+        check(own_layers_resident(40, owns, [](int l) { return l >= 20; }) && !own_layers_resident(40, owns, [](int l) { return l != 30; }) &&
+                  own_layers_resident(40, owns, [](int l) { return l >= 10; }) && !own_layers_resident(40, [](int) { return false; }, [](int) { return true; }) &&
+                  own_layers_resident(40, [](int) { return true; }, [](int) { return true; }),
+              "experts resident on the layers a rank runs");
+        // #214 review: staging is dropped only when no bank is lent whatever the fit
+        check(plan_lends_no_bank(false, true, 0, true, true) && !plan_lends_no_bank(false, true, 1, false, false),
+              "--prefill-borrow 0 lends nothing; --prefill-borrow 1 lends a bank even when the plan fits");
+        check(plan_lends_no_bank(true, false, 0, false, true) && plan_lends_no_bank(true, false, 0, true, false) &&
+                  !plan_lends_no_bank(true, false, 0, true, true) && !plan_lends_no_bank(false, false, 0, false, false),
+              "auto lends nothing unless a small card's multi-chunk prompt lends every bank; all always lends");
+    }
     // batched steps at high np (3090, 11-03): fewer drafts per slot instead of one slot at a time
     check(batch_drafts(2, 3, 10, 145, 512) == 3, "np 2, 145 slots: 8 rows x 10 fit, full drafts");
     check(batch_drafts(4, 3, 10, 114, 512) == 1, "np 4, 114 slots: 2 rows per slot (80 routed) fit, 4 would not (160)");

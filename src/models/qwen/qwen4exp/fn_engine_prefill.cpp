@@ -980,6 +980,17 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             }
         }
         tu.policy.expert_io = volta_direct ? tqllm::PrefillExpertIo::DirectOut : tqllm::PrefillExpertIo::FullIntermediates;
+        // staging is dropped only when no bank will be lent whatever the fit (a fixed --prefill-borrow N > 0, or a small
+        // card's multi-chunk prompt under auto (borrow_all below), lends banks whose layers then stage) and the MTP bank,
+        // which the catch-up reads, is whole too
+        const auto & tb = f_.cp->run.tune;
+        tu.policy.all_experts_resident =
+            tqllm::flashnext::plan_lends_no_bank(tb.borrow == tqllm::BorrowMode::Auto, tb.borrow == tqllm::BorrowMode::Count, tb.borrow_count,
+                                                 f_.cp->run.small_card, T > chunk) &&
+            mtp_all_res &&
+            tqllm::flashnext::own_layers_resident(
+                c.layers, [&](int l) { return !f_.cp->run.split || f_.cp->run.lr.owns(uint32_t(l)); },
+                [&](int l) { return f_.cache->bank_ready(l) && f_.cache->slots(l) >= c.experts; });
         tqllm::PrefillPlan plan;
         bool clear_mtp_for_resident = false;
         {   // a multi-chunk prompt clears the MTP bank before its trunk, so its room comes back to the plan
