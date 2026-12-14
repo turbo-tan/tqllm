@@ -92,6 +92,7 @@ public:
     void spec_step(const std::vector<int> & slots, std::vector<char> & done);
     void spec_abort(int slot);  // a failed request: free the slot (Engine::spec_abort)
     std::vector<uint32_t> spec_finish(uint64_t * stats = nullptr);
+    void spec_stop();  // the selected slot's answer ends at the tokens it has (a cancelled request; Engine::spec_stop)
     bool spec_cut(int slot) const;  // the engine ended this slot's answer early (out of K / V pages): finish_reason "length"
     // ids generated so far by a begun slot (streaming); a reference into the engine, valid until its next step / begin
     const std::vector<uint32_t> & spec_tokens(int slot = 0) const;

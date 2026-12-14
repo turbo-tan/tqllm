@@ -151,6 +151,7 @@ class FlashNextEngine final : public tqllm::Engine {
     // (kv_lent_: refilled with the others after it) instead of banks rebuilt smaller first (RTX 3090 split, 64K after
     // 32K: 8 banks rebuilt in 1.3 s, then 12 lent to the prompt anyway)
     bool grow_kept(DecodeModel & m, size_t rows, bool lend = false);
+    bool grow_reply(SlotState & sl);  // TQFN_KV_GROW_REPLY: map the reply's next rows before a step needs them
     std::map<int, std::vector<int>> kv_lent_;  // layer -> its resident experts before grow_kept (or the vision encode) lent its bank
     // the vision encoder's buffers before a request: least recently used banks lent (kv_lent_) until `bytes` are free;
     // return_device_memory refills them at once. One that is not returned is refilled by the next prefill (adopted by its
@@ -235,6 +236,12 @@ public:
         sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear();
     }
     void set_prompt_images(const std::vector<PromptImage> & images) override;
+    // a cancelled request: the answer ends at the tokens it has; the next spec_advance (spec_finish's loop) takes the
+    // usual end-of-answer path (done_, the kept state, the MTP rows) without decoding on to max_tokens
+    void spec_stop() override {
+        const auto lk = ep_lock();
+        if (S().model_ && !S().done_) S().generate_ = std::min(S().generate_, int(S().out_.size()));
+    }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
         const auto lk = ep_lock();
         struct Done { FlashNextEngine & e; SlotState & sl; ~Done() { sl.serving_ = false; e.ep_note_state(); } } done{*this, S()};
