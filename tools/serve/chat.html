@@ -163,7 +163,19 @@ details.tool-step summary::-webkit-details-marker{display:none}
 .msg-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:2px;opacity:.9}
 .msg-actions button{min-height:44px;padding:0 12px;font-size:12px;border-radius:8px}
 .msg-actions button svg{width:15px;height:15px}
-.msg-telemetry{margin-left:auto;font:11px var(--mono);color:var(--mute);padding:4px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);white-space:nowrap}
+.msg-telemetry{margin-left:auto;font:11px var(--mono);color:var(--mute);padding:4px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);white-space:nowrap;max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.msg-telemetry .chip-model{color:var(--fg);font-weight:600}
+.file-card{display:flex;flex-wrap:wrap;align-items:center;gap:10px 12px;margin:8px 0;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--panel2);max-width:100%;min-width:0}
+.file-card-icon{flex:0 0 auto;width:40px;height:40px;display:grid;place-items:center;border-radius:10px;background:var(--bg);border:1px solid var(--line);color:var(--acc)}
+.file-card-icon svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.file-card-meta{flex:1 1 160px;min-width:0;display:flex;flex-direction:column;gap:2px}
+.file-card-title{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file-card-sub{font:11px var(--mono);color:var(--mute)}
+.file-card.writing .file-card-sub{color:var(--acc2)}
+.file-card-btns{display:flex;flex-wrap:wrap;gap:6px}
+.file-card-btns button{min-height:36px;padding:2px 10px;font-size:12px;border-radius:8px;display:inline-flex;align-items:center;gap:5px}
+.file-card-btns button svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.file-card-btns .file-play{color:var(--acc2);border-color:var(--acc)}
 .streaming-cursor::after{content:"_";color:var(--acc2);animation:blink 1s steps(2) infinite}
 @keyframes blink{to{opacity:0}}
 
@@ -481,6 +493,10 @@ body[data-preview-mode="modal"] #previewPanel{position:fixed;inset:16px;width:au
         <label class="field"><span>max_tokens</span><input id="cfgMaxTokens" type="number" step="64" min="1" placeholder="Server default"></label>
         <label class="field"><span>seed</span><input id="cfgSeed" type="number" step="1" placeholder="Random"></label>
       </div>
+      <div class="cfg-box">
+        <strong>Display</strong>
+        <label class="check-row"><input type="checkbox" id="cfgHtmlFileCard"><span>Show html as file card (Play, Show code, Download) instead of raw code</span></label>
+      </div>
       <div class="modal-foot">
         <button type="button" id="cfgResetBtn">Reset to defaults</button>
       </div>
@@ -601,6 +617,7 @@ function defaultConfig() {
       webHelper: 'http://127.0.0.1:8088',
       custom: []
     },
+    display: {htmlFileCard: true},
     memory: []
   };
 }
@@ -622,6 +639,7 @@ function mergeConfig(saved) {
       custom: Array.isArray(saved.tools?.custom) ? saved.tools.custom : []
     },
     model: typeof saved.model === 'string' ? saved.model : '',
+    display: {htmlFileCard: saved.display?.htmlFileCard !== false},
     memory: Array.isArray(saved.memory) ? saved.memory : []
   };
 }
@@ -1321,12 +1339,113 @@ function renderComparePreviews() {
   $('compareFrameB').srcdoc = aB ? previewDocument(aB.src, aB.title) : '';
 }
 
+// html file card: title from <title>, else the first <h1>, else page.html
+function htmlDocTitle(src) {
+  const plain = t => t.replace(/<[^>]*>/g, '').replace(/&nbsp;/gi, ' ').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"').replace(/&#39;/g, "'").replace(/&amp;/gi, '&').replace(/\s+/g, ' ').trim();
+  const s = String(src || '');
+  for (const re of [/<title[^>]*>([\s\S]*?)<\/title>/i, /<h1[^>]*>([\s\S]*?)<\/h1>/i]) {
+    const m = s.match(re);
+    const t = m ? plain(m[1]) : '';
+    if (t) return t.slice(0, 120);
+  }
+  return 'page.html';
+}
+
+function htmlFileName(title) {
+  const slug = String(title || '').toLowerCase().replace(/\.html?$/, '').replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+/, '').slice(0, 60).replace(/-+$/, '');
+  return (slug || 'page') + '.html';
+}
+
+function htmlFileSub(src, writing) {
+  const str = String(src || '');
+  const lines = str ? str.split('\n').length : 0;
+  const kb = Math.max(0.1, new TextEncoder().encode(str).length / 1024).toFixed(1) + ' KB';
+  const ln = lines + (lines === 1 ? ' line' : ' lines');
+  return writing ? 'writing... ' + ln : kb + ' . ' + ln;
+}
+
+function downloadHtmlFile(src, name) {
+  const url = URL.createObjectURL(new Blob([src], {type: 'text/html'}));
+  const a = document.createElement('a');
+  a.href = url; a.download = name; a.hidden = true;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+const FILE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5"/><path d="m10 13-2 2 2 2M14 13l2 2-2 2"/></svg>';
+const CARD_ICONS = {
+  play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l12-7.5z" fill="currentColor" stroke="none"/></svg>',
+  code: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 8-5 4 5 4M16 8l5 4-5 4M14 5l-4 14"/></svg>',
+  download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 11l5 5 5-5M4 20h16"/></svg>'
+};
+// expanded "Show code" per (message, block) so a re-render (streaming delta, new message) keeps it open
+const openFileCards = new Set();
+
+function cardButton(cls, icon, label, aria) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = cls;
+  b.innerHTML = CARD_ICONS[icon];
+  const sp = document.createElement('span'); sp.textContent = label;
+  b.append(sp);
+  b.setAttribute('aria-label', aria);
+  b.title = aria;
+  return b;
+}
+
+// view only: the card replaces how an html block looks; message text, copy and the API history are unchanged
+function buildFileCard(codeStr, codeBlock, key, writing, msgId) {
+  const title = htmlDocTitle(codeStr);
+  const fileName = htmlFileName(title);
+  const card = document.createElement('div');
+  card.className = 'file-card' + (writing ? ' writing' : '');
+  card.setAttribute('role', 'group');
+  card.setAttribute('aria-label', 'HTML file ' + title);
+  const icon = document.createElement('span'); icon.className = 'file-card-icon'; icon.innerHTML = FILE_ICON;
+  const meta = document.createElement('div'); meta.className = 'file-card-meta';
+  const tEl = document.createElement('strong'); tEl.className = 'file-card-title'; tEl.textContent = title; tEl.title = title;
+  const sub = document.createElement('span'); sub.className = 'file-card-sub'; sub.textContent = htmlFileSub(codeStr, writing);
+  if (writing) sub.setAttribute('aria-live', 'polite');
+  meta.append(tEl, sub);
+  const btns = document.createElement('div'); btns.className = 'file-card-btns';
+  if (!writing) {
+    const play = cardButton('file-play', 'play', 'Play', 'Play ' + fileName + ' in preview');
+    play.addEventListener('click', () => openArtifact(codeStr, 'HTML preview', msgId));
+    btns.append(play);
+  }
+  const open = key !== null && openFileCards.has(key);
+  const show = cardButton('file-code', 'code', open ? 'Hide code' : 'Show code', 'Show code of ' + fileName);
+  show.setAttribute('aria-expanded', String(open));
+  codeBlock.hidden = !open;
+  show.addEventListener('click', () => {
+    const now = codeBlock.hidden;
+    codeBlock.hidden = !now;
+    show.setAttribute('aria-expanded', String(now));
+    show.querySelector('span').textContent = now ? 'Hide code' : 'Show code';
+    if (key !== null) { if (now) openFileCards.add(key); else openFileCards.delete(key); }
+  });
+  btns.append(show);
+  if (!writing) {
+    const dl = cardButton('file-download', 'download', 'Download', 'Download ' + fileName);
+    dl.addEventListener('click', () => downloadHtmlFile(codeStr, fileName));
+    btns.append(dl);
+  }
+  card.append(icon, meta, btns);
+  return card;
+}
+
 function renderMarkdown(container, text, msgId = null, streaming = false) {
   container.replaceChildren();
   const src = String(text || '').replace(/\r\n/g, '\n');
   const rawArt = extractRawArtifact(src);
   const normSrc = rawArt ? ('```' + (rawArt.title === 'SVG preview' ? 'svg' : 'html') + '\n' + rawArt.src + '\n```') : src;
   const lines = normSrc.split('\n');
+  const asCard = state.config.display?.htmlFileCard !== false;
+  let blockNo = 0;
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
@@ -1338,7 +1457,10 @@ function renderMarkdown(container, text, msgId = null, streaming = false) {
         buf.push(lines[i]);
         i++;
       }
+      // a raw (unfenced) document has no closing fence of its own: it is open until the reply ends
+      const closed = i < lines.length && !(rawArt && streaming);
       if (i < lines.length && lines[i].startsWith('```')) i++;
+      blockNo++;
       const wrap = document.createElement('div'); wrap.className = 'code-block';
       const head = document.createElement('div'); head.className = 'code-head';
       const span = document.createElement('span'); span.textContent = lang;
@@ -1366,6 +1488,10 @@ function renderMarkdown(container, text, msgId = null, streaming = false) {
       code.textContent = codeStr;
       pre.append(code);
       wrap.append(head, pre);
+      if (asCard && isHtml && !isSvg) {
+        const key = msgId ? msgId + ':' + blockNo : null;
+        container.append(buildFileCard(codeStr, wrap, key, streaming && !closed, msgId));
+      }
       container.append(wrap);
       continue;
     }
@@ -1620,7 +1746,15 @@ function createMessageNode(m, index, thread) {
     if (pillParts) {
       const pill = document.createElement('span');
       pill.className = 'msg-telemetry';
-      pill.textContent = pillParts;
+      const modelName = chipModelName(m.metrics);
+      if (modelName) {
+        const mEl = document.createElement('span'); mEl.className = 'chip-model'; mEl.textContent = modelName;
+        pill.append(mEl, ' . ');
+      }
+      pill.append(pillParts);
+      pill.title = (modelName ? modelName + ' . ' : '') + pillParts;
+      pill.setAttribute('role', 'note');
+      pill.setAttribute('aria-label', 'Reply stats: ' + pill.title);
       actions.append(pill);
     }
     wrap.append(actions);
@@ -1666,6 +1800,12 @@ function formatCtxTokens(n) {
   return n >= 10000 ? num(n) + ' (' + (n / 1000).toFixed(1) + 'K)' : num(n);
 }
 
+// model name as the server reported it in the stream; a path keeps only its file name
+function chipModelName(m) {
+  if (!m || typeof m.model !== 'string') return '';
+  return m.model.trim().split(/[\\/]/).pop();
+}
+
 function formatTelemetryPill(m) {
   if (!m) return '';
   const parts = [];
@@ -1678,6 +1818,7 @@ function formatTelemetryPill(m) {
   if (Number.isFinite(m.drafted) && m.drafted > 0 && Number.isFinite(m.draftAccepted)) {
     parts.push('draft ' + num(m.draftAccepted / m.drafted * 100, 0) + '%');
   }
+  if (parts.length && Number.isFinite(m.elapsedMs)) parts.push('total ' + formatTtft(m.elapsedMs));
   return parts.join(' . ');
 }
 
@@ -1882,6 +2023,7 @@ async function streamCompletion(payload, signal, onUpdate) {
     let reasoning = '';
     let usage = null;
     let timings = null;
+    let modelName = '';
     let finishReason = null;
     let sawDone = false;
     const tcMap = new Map();
@@ -1925,6 +2067,7 @@ async function streamCompletion(payload, signal, onUpdate) {
         if (chunk.error) throw new Error(typeof chunk.error === 'string' ? chunk.error : (chunk.error.message || 'inference error'));
         if (chunk.usage) usage = chunk.usage;
         if (chunk.timings) timings = chunk.timings;
+        if (typeof chunk.model === 'string' && chunk.model) modelName = chunk.model;
         const choice = chunk.choices?.[0] || {};
         const delta = choice.delta || {};
         if (Array.isArray(delta.tool_calls)) collectToolDelta(delta.tool_calls);
@@ -1959,6 +2102,7 @@ async function streamCompletion(payload, signal, onUpdate) {
       cachedTokens: Number.isFinite(timings?.cache_n) ? timings.cache_n : null,
       drafted: Number.isFinite(timings?.draft_n) ? timings.draft_n : null,
       draftAccepted: Number.isFinite(timings?.draft_n_accepted) ? timings.draft_n_accepted : null,
+      model: modelName || null,
       elapsedMs
     };
     onUpdate({content, reasoning, firstTokenMs, metrics, done: true});
@@ -2403,6 +2547,7 @@ function syncConfigFormFromState() {
   for (const el of document.querySelectorAll('.tool-chk')) {
     el.checked = !!t.builtins[el.dataset.tool];
   }
+  $('cfgHtmlFileCard').checked = state.config.display.htmlFileCard !== false;
   renderCustomToolsList();
   renderMemoryList();
 }
@@ -2427,6 +2572,7 @@ function readConfigFormToState() {
   for (const el of document.querySelectorAll('.tool-chk')) {
     t.builtins[el.dataset.tool] = el.checked;
   }
+  state.config.display.htmlFileCard = $('cfgHtmlFileCard').checked;
   saveState();
   syncToolsToggleBtn();
 }
@@ -2451,6 +2597,11 @@ for (const id of ['cfgSystemPrompt', 'cfgThinkBudget', 'cfgTemp', 'cfgTopP', 'cf
 for (const el of document.querySelectorAll('.tool-chk')) {
   el.addEventListener('change', readConfigFormToState);
 }
+$('cfgHtmlFileCard').addEventListener('change', () => {
+  readConfigFormToState();
+  // a running reply re-renders itself when it ends; re-rendering now would detach its live nodes
+  if (!activeController) renderMessages();
+});
 
 $('configBtn').addEventListener('click', () => {
   syncConfigFormFromState();

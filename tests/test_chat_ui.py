@@ -13,6 +13,25 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+def html_preview_doc(port):
+    js_url = f'http://127.0.0.1:{port}/three-mock.js'
+    return (
+        'Here is a widget:\n\n```html\n<!doctype html><html><head><title>Demo</title>'
+        f'<script src="{js_url}"></script></head>'
+        '<body><div id="pvOut">init</div><div id="pvIso">none</div><div id="pvThree">none</div>'
+        '<script>document.getElementById("pvOut").textContent="ran";'
+        'var sc = new THREE.Scene();'
+        'document.getElementById("pvThree").textContent="THREE:"+THREE.REVISION+":"+sc.ok;'
+        'try{var x=window.parent.localStorage.getItem("tqllm.tqchat.v1");document.getElementById("pvIso").textContent="leaked:"+x;}'
+        'catch(e){document.getElementById("pvIso").textContent="blocked";}</script>'
+        '</body></html>\n```'
+    )
+
+
+def fenced_block(doc):
+    return doc.split('```html\n', 1)[1].rsplit('\n```', 1)[0]
+
+
 class ChatFixture(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/three-mock.js':
@@ -64,7 +83,7 @@ class ChatFixture(BaseHTTPRequestHandler):
         elif prompt == 'hello chat':
             emit({'choices': [{'delta': {'reasoning_content': 'fixture thought'}}]})
             emit({'choices': [{'delta': {'content': '<b>safe text</b> cafe\u00e9\n\n```python\nprint(1)\n```'}}]})
-            emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
+            emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}], 'model': 'models/fixture-27B.gguf',
                   'usage': {'prompt_tokens': 131072, 'completion_tokens': 16},
                   'timings': {'prompt_n': 131072, 'prompt_ms': 420.0, 'prompt_per_second': 312076.2,
                               'predicted_n': 16, 'predicted_ms': 144.0, 'predicted_per_second': 111.2,
@@ -99,23 +118,19 @@ class ChatFixture(BaseHTTPRequestHandler):
             emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
                   'usage': {'prompt_tokens': 18, 'completion_tokens': 8},
                   'timings': {'predicted_per_second': 88.0}})
-        elif prompt == 'html preview':
-            js_url = f'http://127.0.0.1:{self.server.server_port}/three-mock.js'
-            html_doc = (
-                'Here is a widget:\n\n```html\n<!doctype html><html><head><title>Demo</title>'
-                f'<script src="{js_url}"></script></head>'
-                '<body><div id="pvOut">init</div><div id="pvIso">none</div><div id="pvThree">none</div>'
-                '<script>document.getElementById("pvOut").textContent="ran";'
-                'var sc = new THREE.Scene();'
-                'document.getElementById("pvThree").textContent="THREE:"+THREE.REVISION+":"+sc.ok;'
-                'try{var x=window.parent.localStorage.getItem("tqllm.tqchat.v1");document.getElementById("pvIso").textContent="leaked:"+x;}'
-                'catch(e){document.getElementById("pvIso").textContent="blocked";}</script>'
-                '</body></html>\n```'
-            )
-            emit({'choices': [{'delta': {'content': html_doc}}]})
+        elif prompt in ('html preview', 'html preview raw'):
+            emit({'choices': [{'delta': {'content': html_preview_doc(self.server.server_port)}}]})
             emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
                   'usage': {'prompt_tokens': 20, 'completion_tokens': 12},
                   'timings': {'predicted_per_second': 95.0}})
+        elif prompt == 'html stream':
+            # the closing fence waits for the test, so the card is seen in its writing state in every browser
+            emit({'choices': [{'delta': {'content': 'Writing it:\n\n```html\n<!doctype html><html><head><title>Slow Page</title></head>\n<body>\n'}}]})
+            self.server.release.wait(20)
+            emit({'choices': [{'delta': {'content': '<p>done</p>\n</body></html>\n```\n\nAfter the file.'}}]})
+            emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
+                  'usage': {'prompt_tokens': 20, 'completion_tokens': 30},
+                  'timings': {'predicted_per_second': 90.0}})
         elif prompt == 'svg preview':
             svg_doc = '```svg\n<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg"><circle id="dot" cx="20" cy="20" r="15" fill="#38bdf8"/></svg>\n```'
             emit({'choices': [{'delta': {'content': svg_doc}}]})
@@ -155,6 +170,7 @@ def main():
             write_mode(mode, 'idle')
             upstream = ThreadingHTTPServer(('127.0.0.1', 0), ChatFixture)
             upstream.requests = []
+            upstream.release = threading.Event()
             upstream.key = 'browser-test-key'
             upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
             upstream_thread.start()
@@ -201,6 +217,11 @@ def main():
                 expect(first_msg.locator('.code-block button.copy-code')).to_be_visible()
                 expect(first_msg.locator('.msg-telemetry')).to_contain_text('131.1K in / 16 out')
                 expect(first_msg.locator('.msg-telemetry')).to_contain_text('draft 80%')
+                # status chip: model name as the server reported it (file name only) + total time
+                expect(first_msg.locator('.msg-telemetry .chip-model')).to_have_text('fixture-27B.gguf')
+                expect(first_msg.locator('.msg-telemetry')).to_contain_text('111.2 tok/s')
+                expect(first_msg.locator('.msg-telemetry')).to_contain_text(re.compile(r'total [0-9.]+ m?s'))
+                assert first_msg.locator('.msg-telemetry').get_attribute('aria-label').startswith('Reply stats: fixture-27B.gguf')
                 first_msg.get_by_role('button', name='Run details').click()
                 expect(page.locator('#runDetails')).to_be_visible()
                 expect(page.locator('#detailSpeed')).to_contain_text('111.2 tok/s')
@@ -285,8 +306,15 @@ def main():
                 page.locator('#newChatBtn').click()
                 page.locator('#chatPrompt').fill('html preview')
                 page.locator('#sendBtn').click()
-                expect(page.locator('.code-block button.preview-code-btn').last).to_be_visible()
-                page.locator('.code-block button.preview-code-btn').last.click()
+                # html file card (default ON): title, size / lines, code hidden, Play opens the preview
+                card = page.locator('#messageList .msg.assistant').last.locator('.file-card')
+                expect(card).to_be_visible()
+                expect(card.locator('.file-card-title')).to_have_text('Demo')
+                expect(card.locator('.file-card-sub')).to_contain_text(re.compile(r'^[0-9.]+ KB \. 1 line$'))
+                card_code = page.locator('#messageList .msg.assistant').last.locator('.code-block')
+                expect(card_code).to_be_hidden()
+                expect(page.locator('#messageList .msg.assistant').last.locator('.msg-body')).to_contain_text('Here is a widget:')
+                card.get_by_role('button', name='Play demo.html in preview').click()
                 expect(page.locator('#previewPanel')).to_be_visible()
                 expect(page.frame_locator('#previewFrame').locator('#pvOut')).to_have_text('ran')
                 expect(page.frame_locator('#previewFrame').locator('#pvThree')).to_have_text('THREE:160:true')
@@ -314,6 +342,63 @@ def main():
                 page.locator('#previewCloseBtn').click()
                 expect(page.locator('#previewPanel')).not_to_be_visible()
                 assert page.locator('#previewFrame').get_attribute('srcdoc') == ''
+
+                # Show code toggles the original code block; Download saves exactly the block as <title>.html
+                show = card.locator('button.file-code')
+                expect(show).to_have_attribute('aria-expanded', 'false')
+                show.click()
+                expect(card_code).to_be_visible()
+                expect(show).to_have_attribute('aria-expanded', 'true')
+                expect(card_code.locator('pre code')).to_have_text(fenced_block(html_preview_doc(upstream.server_port)))
+                show.click()
+                expect(card_code).to_be_hidden()
+                with page.expect_download() as dl_info:
+                    card.locator('button.file-download').click()
+                dl = dl_info.value
+                assert dl.suggested_filename == 'demo.html', dl.suggested_filename
+                saved = Path(dl.path()).read_text(encoding='utf-8')
+                assert saved == fenced_block(html_preview_doc(upstream.server_port)), saved[:200]
+
+                # the card is view only: the next request carries the original reply text
+                page.locator('#chatPrompt').fill('card followup')
+                page.locator('#sendBtn').click()
+                expect(page.locator('#messageList')).to_contain_text('Config verified.')
+                hist = [m for m in upstream.requests[-1]['messages'] if m['role'] == 'assistant']
+                assert hist[-1]['content'] == html_preview_doc(upstream.server_port), hist[-1]
+
+                # streaming: the card shows "writing..." with a line count and no Play until the fence closes
+                page.locator('#chatPrompt').fill('html stream')
+                page.locator('#sendBtn').click()
+                s_msg = page.locator('#messageList .msg.assistant').last
+                expect(s_msg.locator('.file-card.writing')).to_be_visible()
+                expect(s_msg.locator('.file-card-sub')).to_have_text('writing... 3 lines')
+                expect(s_msg.locator('.file-card-title')).to_have_text('Slow Page')
+                assert s_msg.locator('.file-card button.file-play').count() == 0
+                assert s_msg.locator('.file-card button.file-download').count() == 0
+                upstream.release.set()
+                expect(page.locator('#chatStatus')).to_have_text('Done')
+                expect(s_msg.locator('.file-card')).not_to_have_class(re.compile(r'writing'))
+                expect(s_msg.locator('.file-card button.file-play')).to_be_visible()
+                expect(s_msg.locator('.msg-body p').last).to_have_text('After the file.')
+
+                # setting OFF restores the raw code block with its Preview button; ON again for the rest
+                page.locator('#configBtn').click()
+                page.locator('#cfgHtmlFileCard').uncheck()
+                page.locator('#doneConfigBtn').click()
+                assert page.locator('#messageList .file-card').count() == 0
+                expect(s_msg.locator('.code-block')).to_be_visible()
+                expect(s_msg.locator('.code-block button.preview-code-btn')).to_be_visible()
+                assert json.loads(page.evaluate('localStorage.getItem("tqllm.tqchat.v1")'))['config']['display'] == {'htmlFileCard': False}
+                page.locator('#chatPrompt').fill('html preview raw')
+                page.locator('#sendBtn').click()
+                expect(page.locator('#chatStatus')).to_have_text('Done')
+                raw_msg = page.locator('#messageList .msg.assistant').last
+                assert raw_msg.locator('.file-card').count() == 0
+                expect(raw_msg.locator('.code-block button.preview-code-btn')).to_be_visible()
+                page.locator('#configBtn').click()
+                page.locator('#cfgHtmlFileCard').check()
+                page.locator('#doneConfigBtn').click()
+                expect(raw_msg.locator('.file-card')).to_be_visible()
 
                 # SVG preview
                 page.locator('#chatPrompt').fill('svg preview')
