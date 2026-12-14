@@ -520,6 +520,10 @@ int main() {
         check(qsa_score_elem_bytes(true, false, false) == 4 && qsa_score_elem_bytes(true, true, true) == 4,
               "the scalar kernel (heads it does not fit, or K/V pages left on the host) keeps fp32 scores");
         check(qsa_score_elem_bytes(false, false, true) == 0, "no QSA in the prompt: no score buffer");
+        // #216: sm_70, tensor-core QSA, no host pages: main planned 8 bytes (chunk choice) and 4 (sized plan) for a buffer
+        // never allocated; now 0. sm_80+ keeps its chunk choice's 8 bytes.
+        check(tune_score_elem_bytes(false, qsa_score_elem_bytes(true, true, false)) == 0 && tune_score_elem_bytes(true, qsa_score_elem_bytes(true, true, false)) == 8,
+              "the chunk choice drops the score buffer on sm_70 only");
         check(tqllm::prefill_arena_req(size_t(2600) << 20, 2048, 2048, 16, size_t(64) << 20, true, qsa_score_elem_bytes(true, true, false)) ==
               tqllm::prefill_arena_req(size_t(2600) << 20, 2048, 0, 16, size_t(64) << 20, false), "the arena of a tensor-core QSA prompt holds no scores");
     }

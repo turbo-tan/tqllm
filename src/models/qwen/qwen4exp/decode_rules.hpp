@@ -661,7 +661,12 @@ inline bool kv_back_for_prompt(int new_tokens, int chunk) { return new_tokens >=
 // host memory through this prompt (fn_layers.hpp). The plans counted 8-byte (general plan) or 4-byte (sized plan, any card
 // without mma.m16n8) scores on sm_70 for a buffer the prompt never allocates: 2 x V100 16 GB, Qwen4 16/2 heads, a
 // 2048-query block, 513 MB a card in the arena the plan sizes.
+// kv_to_device() may leave pages on the host when they do not fit: the scalar kernel then runs and allocates scores this
+// counted as 0 (they come from the pool, so the prompt still runs; the plan is short by them).
 inline size_t qsa_score_elem_bytes(bool qsa_active, bool tc_ok, bool kv_host_stays) { return qsa_active && (!tc_ok || kv_host_stays) ? 4 : 0; }
+// The score bytes the chunk choice (tune_for) plans with: the rule above on cards without mma.m16n8, where it was measured
+// (2 x V100); sm_80+ keeps the 8 bytes it planned with before, so its chunk, block and arena stay as they were.
+inline size_t tune_score_elem_bytes(bool mma_m16n8, size_t rule) { return mma_m16n8 ? 8 : rule; }
 // where the next prompt's state is kept: kTail before this prompt's end, when the new part is at least 2 x kTail
 inline int snapshot_at(int prompt, int reused, int tail) { return prompt >= reused + 2 * tail ? prompt - tail : 0; }
 // --prompt-cache, chat prompts (turn chunks, the rule of the qwen35 CUDA and Metal engines). The prefill kernels are not
