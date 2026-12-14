@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <vector>
 #include <string>
+#include "expert_path_rules.hpp"
 
 namespace tqllm::flashnext {
 
@@ -110,6 +111,35 @@ inline bool kv_host_moves(size_t len, size_t keep, int world) { return len > 2 *
 // Device rows a finished (kept) conversation may hold while a new request is short of memory: its older pages go to host
 // memory first, before any expert bank gives slots back or the request fails (np 4, 4 x 57K kept, then a 229K prompt: HTTP 500)
 inline constexpr size_t kKeptKvKeepRows = 8192;
+// Whether a sequence's K/V buffers get VMM pages (the only ones kv_to_host can move). Without mma m16n8 (sm_70) only a
+// buffer expected to move gets them (plain buffers stay the Volta default). A kept conversation moves past
+// kKeptKvKeepRows too, whatever TQFN_KV_HOST_KEEP says, but only where one can be kept beside another request (np > 1
+// with the prompt cache on): with the keep raised to 262144 (slow-PCIe setups) no buffer got VMM pages, so a request or a
+// prefill plan short of memory moved 0 bytes of kept conversations and failed (sm_70 x2, np 2, a 66K prompt beside a
+// kept 66K one). np 1, or the cache off, keeps plain buffers.
+inline bool kv_vmm_pages(bool mma_m16n8, size_t max_rows, size_t keep, int world, bool keeps_others) {
+    return mma_m16n8 || kv_host_moves(max_rows, keep, world) || (keeps_others && kv_host_moves(max_rows, kKeptKvKeepRows, world));
+}
+// Whether every layer this rank runs holds all its experts in the bank (--split layer: the rank's own layers only).
+// Then a prefill plan that fits needs no expert staging: staging is allocated only when banks are lent. The general
+// plan counted it under --split or a fixed --prefill-borrow (2 x V100-PCIE, every expert resident, a 77.7K chat prompt:
+// planned 4085 MB a rank against 3669 MB without staging, which the memory ledger showed was never allocated).
+template <class Owns, class Full>
+inline bool own_layers_resident(int layers, Owns owns, Full full) {
+    int own = 0;
+    for (int l = 0; l < layers; ++l) {
+        if (!owns(l)) continue;
+        ++own;
+        if (!full(l)) return false;
+    }
+    return own > 0;
+}
+// Whether a prefill lends no expert bank whatever its plan's fit: --prefill-borrow 0, or auto where a small card's
+// multi-chunk prompt does not lend every bank (borrow_all). A fixed N > 0 lends N banks even when the plan fits, and
+// those layers then allocate staging, so only a plan that lends nothing may drop staging for resident experts.
+inline bool plan_lends_no_bank(bool borrow_auto, bool borrow_count, int count, bool small_card, bool multi_chunk) {
+    return (borrow_count && count == 0) || (borrow_auto && !(small_card && multi_chunk));
+}
 // After a long prompt the pages wholly older than the newest `keep` rows go to host memory: [0, kv_host_front) of a buffer
 // with rows_per_page rows per page (decode reads them through the gather); the device keeps keep .. keep + one page of rows.
 inline size_t kv_host_front(size_t len, size_t keep, size_t rows_per_page) {
@@ -334,6 +364,15 @@ inline size_t select_prefill_reserve_bytes(bool reserve_set, long reserve_mb, bo
     if (reserve_set) return size_t(std::max(0L, reserve_mb)) << 20;
     if (!mma_m16n8) return size_t(qsa_active ? 512 : 320) << 20;
     return size_t(qsa_active ? 384 : 256) << 20;
+}
+// The kernel workspace the general prefill plan (--split, or a fixed --prefill-borrow) counts when it admits a prompt on
+// a small card without mma m16n8: the planned figure with the chunk choice's workspace (chunk_ws, 1024 MB with QSA)
+// swapped for the sized plan's (sized_ws, 512 MB); any margin on top (>128K prompts) stays. 2 x Tesla V100 16 GB,
+// --split layer, every expert resident: a 77.8K / 128.1K chat prompt planned 3669 / 4321 MB and used 2027 / 2437 MB of
+// the free memory at its lowest. Only the admit need changes: the chunk and grid choice, the banks lent and the
+// catch-up peak keep the planned figure. Callers pass chunk_ws == sized_ws where the rule does not apply.
+inline size_t admit_workspace(size_t planned, size_t chunk_ws, size_t sized_ws) {
+    return chunk_ws > sized_ws && planned >= chunk_ws ? planned - (chunk_ws - sized_ws) : planned;
 }
 
 // Startup expert bank preload: full banks (GB10 512/512, 3090 256/256) always preload every expert; partial-resident
@@ -572,6 +611,16 @@ inline size_t cached_sequence_rows(size_t prompt, size_t max_tokens, size_t slot
 }
 // does the kept sequence (K/V capacity `kept_rows`) hold the next request?
 inline bool kept_sequence_fits(size_t prompt, size_t max_tokens, size_t kept_rows) { return prompt + max_tokens + 16 <= kept_rows; }
+// Quantized K/V (qsa-q8, qsa-q8q4): attention below the indexer budget reads a BF16 copy of the first rows (dense_k /
+// dense_v, fn_layers.hpp), written as the rows are and only then. A sequence without it (a conversation taken back from
+// the prompt park: the blob holds the quantized rows only; or one whose eager prefill passed the budget and freed it)
+// allocated a new copy at its kept position, leaving every earlier row unwritten: attention read them and the next
+// layer's router picked expert 256 of 256 ("mixed cache: expert out of range", 2 x V100 --split layer, np 2; the
+// ranks then diverged and the server hung). Such a prefix is not reused: the prompt is read again from the start.
+// dense_until: the first position whose attention no longer reads the copy (fn_layers' sparse_from_approx + 64).
+inline bool kept_prefix_lacks_dense(int kept, int dense_until, bool quant_kv, bool has_dense) {
+    return quant_kv && kept > 0 && kept < dense_until && !has_dense;
+}
 // The K/V bytes of a prefill plan's need that are already allocated: the sequence's resident K/V, but never more than the
 // plan's context term (its need above the larger of the trunk and catch-up peaks)
 inline size_t resident_kv_in_plan(size_t kv_device_bytes, size_t need, size_t peak) {
@@ -614,6 +663,18 @@ inline int park_spaces(int asked, size_t slots) { return asked > 0 ? asked : std
 // it: the pages stay on the host (RTX 3090, a 123K prompt again with one slot: 224 MB came back into the last free
 // memory and the first step failed for memory).
 inline bool kv_back_for_prompt(int new_tokens, int chunk) { return new_tokens >= 256 && chunk >= 256; }
+// Bytes per score of the QSA prefill's per-block score buffer (0: none). Only the grouped scalar kernel allocates it (fp32
+// scores + row sums of the block's queries): the tensor-core kernel fuses the softmax and runs on sm_70 too (its mode-2
+// path), so it is the kernel whenever the head grouping and dim fit it (qsa_tc_ok), unless the layer's K/V keeps pages in
+// host memory through this prompt (fn_layers.hpp). The plans counted 8-byte (general plan) or 4-byte (sized plan, any card
+// without mma.m16n8) scores on sm_70 for a buffer the prompt never allocates: 2 x V100 16 GB, Qwen4 16/2 heads, a
+// 2048-query block, 513 MB a card in the arena the plan sizes.
+// kv_to_device() may leave pages on the host when they do not fit: the scalar kernel then runs and allocates scores this
+// counted as 0 (they come from the pool, so the prompt still runs; the plan is short by them).
+inline size_t qsa_score_elem_bytes(bool qsa_active, bool tc_ok, bool kv_host_stays) { return qsa_active && (!tc_ok || kv_host_stays) ? 4 : 0; }
+// The score bytes the chunk choice (tune_for) plans with: the rule above on cards without mma.m16n8, where it was measured
+// (2 x V100); sm_80+ keeps the 8 bytes it planned with before, so its chunk, block and arena stay as they were.
+inline size_t tune_score_elem_bytes(bool mma_m16n8, size_t rule) { return mma_m16n8 ? 8 : rule; }
 // where the next prompt's state is kept: kTail before this prompt's end, when the new part is at least 2 x kTail
 inline int snapshot_at(int prompt, int reused, int tail) { return prompt >= reused + 2 * tail ? prompt - tail : 0; }
 // --prompt-cache, chat prompts (turn chunks, the rule of the qwen35 CUDA and Metal engines). The prefill kernels are not
@@ -713,6 +774,12 @@ inline bool turn_has_long(const std::vector<int> & starts, int from, int prompt)
 // the chunk a turn prompt's new part plans with: under 2048 tokens its own length (256-token steps), so a follow-up
 // message borrows no bank for a 2K chunk's buffers; the chunks themselves still follow turn_chunk_end
 inline int turn_min_chunk(int new_tokens) { return new_tokens < 2048 ? std::max(256, (new_tokens + 255) / 256 * 256) : 2048; }
+// the smallest chunk prefill_choice may step down to: never above the chunk it starts from (it refuses a start below its
+// floor: with --prefill-chunk 1024 a chat prompt of 2048+ new tokens started at 1024 with a 2048 floor and failed every
+// time, "no tokens or no chunk"). A smaller configured chunk is kept, as for plain prompts and the turn grid.
+inline int prefill_min_chunk(int chunk, int new_tokens, bool turn) {
+    return turn ? std::min(turn_min_chunk(new_tokens), chunk) : std::min(2048, chunk);
+}
 
 // The pinned residual buffer of a multi-chunk prefill (prompt x width floats) is pinned once at start-up when the host
 // easily holds it: four times its size available and at most a tenth of RAM. Pinning it per request cost a 32K prompt
@@ -1548,184 +1615,7 @@ inline std::string resolve_fn_kv_name(const char * raw) {
     return s;
 }
 
-// Pure per-layer expert kernel selection rule shared across full_slots, cache.split, fallback, and prefill waves.
-// Weight formats expose their capabilities once via ExpertFmtCaps; fn_layer_forward.cpp asks select_expert_path()
-// instead of duplicating branching across paths.
-enum class ExpertFormatKind {
-    U4h, K4, K3, Iq3, Iq3x, K5, K6, Udq10, UdqLow, Udq11, Iq4n, Iq4l, I8h, Nvf4, Q8e,
-    Fnt, FntMix, Tqt, GsqQ2, Tq3_4s, X3, Mxfp8,
-};
-enum class ExpertDispatchMode { FullSlots, CacheSplit, Fallback, Waves };
-enum class GateUpKernel { Dedup2Swiglu, Matvec2Swiglu, Dedup2Rot, Dedup2, Dedup, Matvec2Rot, Matvec2, Matvec, Gemm, Sliced };
-enum class SwigluKernel { Fused, Plain, Rot128 };
-enum class DownKernel { DedupRot, MatvecRot, Dedup, Matvec, Gemm, Sliced };
-
-struct ExpertFmtCaps {
-    int u4h_id = -1;
-    bool is_gsq_q2 = false;
-    bool has_matvec = false;
-    bool has_dedup = false;
-    bool has_matvec2 = false;
-    bool has_matvec2_swiglu = false;
-    bool has_dedup2_swiglu = false;
-    bool has_split_swiglu = false;
-    bool has_matvec_rot = false;
-
-    bool has_u4h_gemm(int cols) const {
-        const int id = u4h_id;
-        return (id == 1 || id == 4 || id == 5 || id == 6 || id == 7 || id == 10 || id == 13 || id == 14 || id == 15 || id == 16 || id == 18) &&
-               cols % (id == 14 || id == 15 || id == 16 || id == 18 ? 128 : 256) == 0;
-    }
-    bool has_gemm(int cols) const {
-        if (is_gsq_q2) return cols % 64 == 0;
-        return has_u4h_gemm(cols);
-    }
-};
-
-inline ExpertFmtCaps expert_fmt_caps(ExpertFormatKind fmt, int cc) {
-    const bool mma = cc >= 80;
-    ExpertFmtCaps c{};
-    switch (fmt) {
-        case ExpertFormatKind::U4h:   c.u4h_id = 0;  c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
-        case ExpertFormatKind::K4:    c.u4h_id = 1;  c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
-        case ExpertFormatKind::K3:    c.u4h_id = -1; c.has_matvec = c.has_dedup = true; break;
-        case ExpertFormatKind::Iq3:   c.u4h_id = 4;  c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
-        case ExpertFormatKind::Iq3x:  c.u4h_id = 5;  c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
-        case ExpertFormatKind::K5:    c.u4h_id = 6;  c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
-        case ExpertFormatKind::K6:    c.u4h_id = 7;  c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
-        case ExpertFormatKind::Udq10: c.u4h_id = 10; c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
-        case ExpertFormatKind::UdqLow:c.u4h_id = -1; c.has_matvec = c.has_dedup = true; break;
-        case ExpertFormatKind::Udq11: c.u4h_id = -1; c.has_matvec = true; break;
-        case ExpertFormatKind::Iq4n:  c.u4h_id = 13; c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_split_swiglu = !mma; c.has_dedup2_swiglu = true; break;
-        case ExpertFormatKind::Iq4l:  c.u4h_id = 14; c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
-        case ExpertFormatKind::I8h:   c.u4h_id = 15; c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
-        case ExpertFormatKind::Nvf4:  c.u4h_id = 16; c.has_matvec = c.has_dedup = c.has_matvec2 = true; break;
-        case ExpertFormatKind::Q8e:   c.u4h_id = 18; c.has_matvec = c.has_dedup = c.has_matvec2 = true; c.has_matvec2_swiglu = c.has_dedup2_swiglu = c.has_split_swiglu = !mma; break;
-        case ExpertFormatKind::Fnt:
-            c.has_matvec = c.has_dedup = c.has_matvec2 = true;
-            c.has_matvec2_swiglu = c.has_split_swiglu = !mma;
-            c.has_matvec_rot = mma;
-            break;
-        case ExpertFormatKind::FntMix:
-            c.has_matvec = c.has_dedup = c.has_matvec2 = true;
-            break;
-        case ExpertFormatKind::Tqt:
-            c.has_matvec = c.has_dedup = c.has_matvec2 = true;
-            c.has_matvec_rot = mma;
-            break;
-        case ExpertFormatKind::GsqQ2:
-            c.is_gsq_q2 = true;
-            c.has_matvec = c.has_dedup = true;
-            break;
-        case ExpertFormatKind::Tq3_4s:
-        case ExpertFormatKind::X3:
-        case ExpertFormatKind::Mxfp8:
-            c.has_matvec = true;
-            break;
-    }
-    return c;
-}
-
-struct ExpertPathQuery {
-    ExpertDispatchMode mode = ExpertDispatchMode::FullSlots;
-    ExpertFmtCaps gate;
-    ExpertFmtCaps up;
-    ExpertFmtCaps down;
-    bool same_gate_up = true;
-    int rows = 1;
-    int hidden = 0;
-    int expert_ff = 0;
-    bool dedup_allowed = true;
-    bool wave_gemm = false;
-};
-
-struct ExpertPathPlan {
-    bool dedup_gu = false;
-    bool dedup_dn = false;
-    GateUpKernel gate = GateUpKernel::Matvec;
-    GateUpKernel up = GateUpKernel::Matvec;
-    SwigluKernel swiglu = SwigluKernel::Plain;
-    DownKernel down = DownKernel::Matvec;
-};
-
-inline ExpertPathPlan select_expert_path(const ExpertPathQuery & q) {
-    ExpertPathPlan p{};
-    const int n = q.rows;
-    if (q.mode == ExpertDispatchMode::Waves) {
-        auto wave_dedup = [&](const ExpertFmtCaps & c, int cols) {
-            return c.u4h_id >= 0 && !(q.wave_gemm && c.has_u4h_gemm(cols));
-        };
-        const bool dg = wave_dedup(q.gate, q.hidden), du = wave_dedup(q.up, q.hidden), dd = wave_dedup(q.down, q.expert_ff);
-        if (q.same_gate_up && dg) {
-            p.gate = p.up = GateUpKernel::Dedup2;
-        } else {
-            p.gate = dg ? GateUpKernel::Dedup : GateUpKernel::Gemm;
-            p.up = du ? GateUpKernel::Dedup : GateUpKernel::Gemm;
-        }
-        p.swiglu = SwigluKernel::Plain;
-        p.down = dd ? DownKernel::Dedup : DownKernel::Gemm;
-        p.dedup_gu = dg || du;
-        p.dedup_dn = dd;
-        return p;
-    }
-    if (q.mode == ExpertDispatchMode::Fallback) {
-        constexpr int kGroupedMinRows = 65;
-        const bool gav = n >= kGroupedMinRows;
-        auto mode_of = [&](const ExpertFmtCaps & c, int cols) {
-            if (gav && c.has_gemm(cols)) return 0;
-            if (q.dedup_allowed && n > 1 && c.has_dedup) return 1;
-            return c.has_matvec ? 2 : 3;
-        };
-        auto gu_of = [](int m) {
-            return m == 0 ? GateUpKernel::Gemm : m == 1 ? GateUpKernel::Dedup : m == 2 ? GateUpKernel::Matvec : GateUpKernel::Sliced;
-        };
-        const int kg = mode_of(q.gate, q.hidden), ku = mode_of(q.up, q.hidden), kd = mode_of(q.down, q.expert_ff);
-        p.dedup_gu = (kg == 1) || (ku == 1);
-        p.dedup_dn = (kd == 1);
-        if (kg == 1 && ku == 1 && q.same_gate_up) {
-            p.gate = p.up = (q.gate.has_matvec_rot && (q.hidden % 128 == 0)) ? GateUpKernel::Dedup2Rot : GateUpKernel::Dedup2;
-        } else {
-            p.gate = gu_of(kg);
-            p.up = gu_of(ku);
-        }
-        const bool dn_rot = (kd == 1 || kd == 2) && q.down.has_matvec_rot && (q.expert_ff % 128 == 0);
-        p.swiglu = dn_rot ? SwigluKernel::Rot128 : SwigluKernel::Plain;
-        if (dn_rot) {
-            p.down = (kd == 1) ? DownKernel::DedupRot : DownKernel::MatvecRot;
-        } else {
-            p.down = kd == 0 ? DownKernel::Gemm : kd == 1 ? DownKernel::Dedup : kd == 2 ? DownKernel::Matvec : DownKernel::Sliced;
-        }
-        return p;
-    }
-
-    // FullSlots runs fused SwiGLU on every arch; CacheSplit runs it when the format enables has_split_swiglu (Volta).
-    const bool dedup_gu = q.dedup_allowed && n > 1 && q.gate.has_dedup && q.up.has_dedup;
-    const bool dedup_dn = q.dedup_allowed && n > 1 && q.down.has_dedup;
-    p.dedup_gu = dedup_gu;
-    p.dedup_dn = dedup_dn;
-    const bool allow_swiglu = q.mode == ExpertDispatchMode::FullSlots ||
-                              (q.mode == ExpertDispatchMode::CacheSplit && q.gate.has_split_swiglu);
-    bool ax_rot = false;
-    if (allow_swiglu && dedup_gu && q.same_gate_up && q.gate.has_dedup2_swiglu) {
-        p.gate = p.up = GateUpKernel::Dedup2Swiglu;
-        p.swiglu = SwigluKernel::Fused;
-    } else if (allow_swiglu && !dedup_gu && n == 1 && q.same_gate_up && q.gate.has_matvec2_swiglu) {
-        p.gate = p.up = GateUpKernel::Matvec2Swiglu;
-        p.swiglu = SwigluKernel::Fused;
-    } else {
-        if (dedup_gu && q.same_gate_up && q.gate.has_matvec_rot && (q.hidden % 128 == 0)) p.gate = p.up = GateUpKernel::Dedup2Rot;
-        else if (dedup_gu && q.same_gate_up) p.gate = p.up = GateUpKernel::Dedup2;
-        else if (dedup_gu) p.gate = p.up = GateUpKernel::Dedup;
-        else if (q.same_gate_up && q.gate.has_matvec_rot && (q.hidden % 128 == 0)) p.gate = p.up = GateUpKernel::Matvec2Rot;
-        else if (q.same_gate_up && q.gate.has_matvec2) p.gate = p.up = GateUpKernel::Matvec2;
-        else p.gate = p.up = GateUpKernel::Matvec;
-        ax_rot = q.down.has_matvec_rot && (q.expert_ff % 128 == 0);
-        p.swiglu = ax_rot ? SwigluKernel::Rot128 : SwigluKernel::Plain;
-    }
-    p.down = ax_rot ? (dedup_dn ? DownKernel::DedupRot : DownKernel::MatvecRot)
-                    : (dedup_dn ? DownKernel::Dedup : DownKernel::Matvec);
-    return p;
-}
+// Expert kernel selection (ExpertFmtCaps, select_expert_path): expert_path_rules.hpp, included at the top.
 
 // Per-arch defaults table across the tested targets (sm_70 / 86 / 89 / 120 / 121): centralizes the hardware knobs
 // that previously lived in scattered cc / unified / small_card checks.
