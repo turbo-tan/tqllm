@@ -1476,7 +1476,12 @@ function renderMarkdown(container, text, msgId = null, streaming = false) {
   if (asCard && !streaming) {
     const nm = src.match(STOP_NOTE_RE);
     const head = nm ? src.slice(0, nm.index) : '';
-    noteInFence = !!nm && head.split('\n').filter(l => l.startsWith('```')).length % 2 === 1;
+    const hl = nm ? head.split('\n') : [];
+    const fenceIdx = hl.reduce((a, l, k) => (l.startsWith('```') ? a.concat(k) : a), []);
+    const openAt = fenceIdx.length % 2 === 1 ? fenceIdx[fenceIdx.length - 1] : -1;
+    // only an open html block becomes a card: other open blocks keep the note as they always did
+    noteInFence = openAt >= 0 && (/^(html?)$/i.test(hl[openAt].slice(3).trim())
+      || /^\s*<!doctype\s+html\b|^\s*<html(?:\s|>)/i.test(hl.slice(openAt + 1).join('\n')));
     if (nm && (noteInFence || extractRawArtifact(head)?.title === 'HTML preview')) { src = head; stopNote = nm[1]; }
   }
   const rawArt = extractRawArtifact(src);
