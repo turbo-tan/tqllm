@@ -68,7 +68,7 @@ conversations' K/V on the device, which takes room from the next prompt's plan:
 
 - **Use `--prefill-chunk 2048`.** The prefill plan of a 66K prompt needs about 3.9 GB free at a 2048 chunk against
   4.3-4.7 GB at 4096; it grows with the prompt (about 4.45 GB for 75K at 2048), and a replica with every expert
-  resident has about 4.5-4.8 GB. 2048 is the floor for chat prompts (a smaller value reads chat prompts at 2048).
+  resident has about 4.5-4.8 GB. A smaller value is kept for chat prompts too (before #211 it failed every chat prompt of 2048 or more new tokens).
 - **Two long conversations at once do not fit.** A 75K prompt beside a slot still generating a 23K conversation was
   short (4459 MB needed, 4320 MB free); a running conversation's K/V does not move, so such a prompt waits for the
   other to finish (#213).
