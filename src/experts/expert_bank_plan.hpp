@@ -170,8 +170,8 @@ public:
         std::function<bool(int)> refill;                     // true if rebuilt; may throw (out of memory)
         std::function<size_t()> free_bytes;                  // device bytes free now
         // optional, called once when the plan is still short after the banks the mode allows: frees device memory held
-        // outside the banks (the engine moves kept conversations' old K/V to host) and returns the bytes it freed
-        std::function<size_t(size_t short_bytes)> make_room;
+        // outside the banks (the engine moves kept conversations' old K/V to host); the plan then reads free_bytes again
+        std::function<void(size_t short_bytes)> make_room;
     };
     enum class State { Idle, Borrowed, BuffersReleased, Refilled };
 

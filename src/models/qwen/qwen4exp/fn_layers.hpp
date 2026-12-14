@@ -395,7 +395,8 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                          const int world = checkpoint.run.split && !checkpoint.run.small_card ? int(checkpoint.run.ranges.size()) : 1;
                          const size_t max_rows = std::max(size_t(cap), size_t(checkpoint.rt.kv_capacity_full));
                          const bool allow_vmm = kv_host_enabled(&checkpoint) &&
-                                                tqllm::flashnext::kv_vmm_pages(tqllm::has_mma_m16n8(), max_rows, kv_keep, world);
+                                                tqllm::flashnext::kv_vmm_pages(tqllm::has_mma_m16n8(), max_rows, kv_keep, world,
+                                                                               checkpoint.run.parallel && checkpoint.run.prompt_cache);
                          carry->k = std::make_unique<KvBuf>(size_t(cap) * k_row_bytes, most_k, allow_vmm);
                          carry->v = std::make_unique<KvBuf>(size_t(cap) * v_row_bytes, most_v, allow_vmm); }
         if (quant_kv) {

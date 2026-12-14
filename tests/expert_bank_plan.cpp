@@ -237,7 +237,7 @@ int main() {
         const size_t kept_kv = 900 * MB;                     // what the kept conversation's old positions free
         size_t asked = 0; int calls = 0;
         BankLedger::Ops o = dev.ops();
-        o.make_room = [&](size_t short_bytes) { ++calls; asked = short_bytes; dev.other -= kept_kv; return kept_kv; };
+        o.make_room = [&](size_t short_bytes) { ++calls; asked = short_bytes; dev.other -= kept_kv; };
         BankLedger ledger(o);
         const auto got = ledger.borrow(0, BorrowMode::Count, 0, 3918 * MB);
         ok(got.empty() && calls == 1 && asked == 70 * MB, "make_room: asked once for the 70 MB shortfall, no bank borrowed");
@@ -247,7 +247,7 @@ int main() {
         roomy.other = 16000 * MB - 20 * 416 * MB - 4746 * MB;
         int roomy_calls = 0;
         BankLedger::Ops r = roomy.ops();
-        r.make_room = [&](size_t) { ++roomy_calls; return size_t(0); };
+        r.make_room = [&](size_t) { ++roomy_calls; };
         BankLedger fits(r);
         fits.borrow(0, BorrowMode::Count, 0, 3918 * MB);
         ok(roomy_calls == 0, "make_room: not called when the plan fits");
@@ -255,7 +255,7 @@ int main() {
         MockDevice tight(16000 * MB, std::vector<size_t>(20, 416 * MB));
         tight.other = 16000 * MB - 20 * 416 * MB - 3848 * MB;
         BankLedger::Ops t = tight.ops();
-        t.make_room = [&](size_t) { return size_t(0); };  // nothing kept: the refusal is unchanged
+        t.make_room = [&](size_t) {};  // nothing kept: the refusal is unchanged
         BankLedger refuse(t);
         bool threw = false;
         try { refuse.borrow(0, BorrowMode::Count, 0, 3918 * MB); } catch (const std::runtime_error &) { threw = true; }
