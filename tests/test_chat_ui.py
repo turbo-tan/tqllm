@@ -28,6 +28,12 @@ def html_preview_doc(port):
     )
 
 
+RAW_DOC_HEAD = '<!doctype html><html><head><title>Raw Page</title></head>\n<body>\n'
+RAW_DOC_TAIL = '<p id="raw">raw</p>\n</body></html>'
+CUT_HTML = '<!doctype html><html><head><title>Cut Page</title></head>\n<body>\n<p>half'
+CUT_REPLY = 'Partial:\n\n```html\n' + CUT_HTML
+
+
 def fenced_block(doc):
     return doc.split('```html\n', 1)[1].rsplit('\n```', 1)[0]
 
@@ -118,7 +124,7 @@ class ChatFixture(BaseHTTPRequestHandler):
             emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
                   'usage': {'prompt_tokens': 18, 'completion_tokens': 8},
                   'timings': {'predicted_per_second': 88.0}})
-        elif prompt in ('html preview', 'html preview raw'):
+        elif prompt == 'html preview':
             emit({'choices': [{'delta': {'content': html_preview_doc(self.server.server_port)}}]})
             emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
                   'usage': {'prompt_tokens': 20, 'completion_tokens': 12},
@@ -131,6 +137,26 @@ class ChatFixture(BaseHTTPRequestHandler):
             emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
                   'usage': {'prompt_tokens': 20, 'completion_tokens': 30},
                   'timings': {'predicted_per_second': 90.0}})
+        elif prompt in ('html preview raw', 'html raw stream'):
+            # a bare document with no fence, in two deltas; 'html raw stream' holds the second one for the test
+            emit({'choices': [{'delta': {'content': RAW_DOC_HEAD}}]})
+            if prompt == 'html raw stream':
+                self.server.release_raw.wait(20)
+            emit({'choices': [{'delta': {'content': RAW_DOC_TAIL}}]})
+            emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
+                  'usage': {'prompt_tokens': 20, 'completion_tokens': 14},
+                  'timings': {'predicted_per_second': 93.0}})
+        elif prompt == 'html cut':
+            # max_tokens hit inside the block: the fence never closes
+            emit({'choices': [{'delta': {'content': CUT_REPLY}}]})
+            emit({'choices': [{'delta': {}, 'finish_reason': 'length'}],
+                  'usage': {'prompt_tokens': 20, 'completion_tokens': 16},
+                  'timings': {'predicted_per_second': 91.0}})
+        elif prompt == 'html drop':
+            # the connection drops inside the block: no finish_reason, no [DONE]
+            emit({'choices': [{'delta': {'content': CUT_REPLY}}]})
+            self.close_connection = True
+            return
         elif prompt == 'svg preview':
             svg_doc = '```svg\n<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg"><circle id="dot" cx="20" cy="20" r="15" fill="#38bdf8"/></svg>\n```'
             emit({'choices': [{'delta': {'content': svg_doc}}]})
@@ -171,6 +197,7 @@ def main():
             upstream = ThreadingHTTPServer(('127.0.0.1', 0), ChatFixture)
             upstream.requests = []
             upstream.release = threading.Event()
+            upstream.release_raw = threading.Event()
             upstream.key = 'browser-test-key'
             upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
             upstream_thread.start()
@@ -339,8 +366,9 @@ def main():
                 page.set_viewport_size({'width': 390, 'height': 844})
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'mobile preview overflow'
                 chip0 = page.locator('#messageList .msg-telemetry').first
-                if chip0.count():
-                    assert chip0.evaluate('e => e.scrollWidth <= e.clientWidth + 1'), 'stats chip clipped at 390px'
+                expect(chip0).to_be_visible()
+                assert chip0.evaluate('e => e.scrollWidth <= e.clientWidth + 1'), 'stats chip clipped at 390px'
+                assert card.locator('button.file-play').bounding_box()['height'] >= 44, 'card button under 44px on mobile'
                 page.set_viewport_size({'width': 1440, 'height': 900})
                 page.locator('#previewCloseBtn').click()
                 expect(page.locator('#previewPanel')).not_to_be_visible()
@@ -349,9 +377,12 @@ def main():
                 # Show code toggles the original code block; Download saves exactly the block as <title>.html
                 show = card.locator('button.file-code')
                 expect(show).to_have_attribute('aria-expanded', 'false')
+                expect(show).to_have_attribute('aria-label', 'Show code of demo.html')
                 show.click()
                 expect(card_code).to_be_visible()
                 expect(show).to_have_attribute('aria-expanded', 'true')
+                expect(show).to_have_attribute('aria-label', 'Hide code of demo.html')
+                expect(show).to_have_text('Hide code')
                 expect(card_code.locator('pre code')).to_have_text(fenced_block(html_preview_doc(upstream.server_port)))
                 show.click()
                 expect(card_code).to_be_hidden()
@@ -374,7 +405,7 @@ def main():
                 page.locator('#sendBtn').click()
                 s_msg = page.locator('#messageList .msg.assistant').last
                 expect(s_msg.locator('.file-card.writing')).to_be_visible()
-                expect(s_msg.locator('.file-card-sub')).to_have_text('writing... 3 lines')
+                expect(s_msg.locator('.file-card-sub')).to_have_text('writing... 2 lines')
                 expect(s_msg.locator('.file-card-title')).to_have_text('Slow Page')
                 assert s_msg.locator('.file-card button.file-play').count() == 0
                 assert s_msg.locator('.file-card button.file-download').count() == 0
@@ -383,6 +414,50 @@ def main():
                 expect(s_msg.locator('.file-card')).not_to_have_class(re.compile(r'writing'))
                 expect(s_msg.locator('.file-card button.file-play')).to_be_visible()
                 expect(s_msg.locator('.msg-body p').last).to_have_text('After the file.')
+                # pin it by id: '.last' would move on to the replies sent below
+                s_msg = page.locator('#messageList [data-msg-id="%s"]' % s_msg.get_attribute('data-msg-id'))
+
+                # a bare document (no fence) streams as a card too: writing..., then Play once the reply ends
+                page.locator('#chatPrompt').fill('html raw stream')
+                page.locator('#sendBtn').click()
+                r_msg = page.locator('#messageList .msg.assistant').last
+                expect(r_msg.locator('.file-card.writing')).to_be_visible()
+                expect(r_msg.locator('.file-card-title')).to_have_text('Raw Page')
+                expect(r_msg.locator('.file-card-sub')).to_have_text('writing... 2 lines')
+                assert r_msg.locator('.file-card button.file-play').count() == 0
+                upstream.release_raw.set()
+                expect(page.locator('#chatStatus')).to_have_text('Done')
+                expect(r_msg.locator('.file-card')).not_to_have_class(re.compile(r'writing|incomplete'))
+                expect(r_msg.locator('.file-card-sub')).to_contain_text(re.compile(r'^[0-9.]+ KB \. 4 lines$'))
+                r_msg.locator('.file-card button.file-play').click()
+                expect(page.frame_locator('#previewFrame').locator('#raw')).to_have_text('raw')
+                page.locator('#previewCloseBtn').click()
+
+                # max_tokens inside the block: the card says incomplete and the download is named partial
+                page.locator('#chatPrompt').fill('html cut')
+                page.locator('#sendBtn').click()
+                expect(page.locator('#chatStatus')).to_have_text('Done')
+                c_msg = page.locator('#messageList .msg.assistant').last
+                expect(c_msg.locator('.file-card.incomplete')).to_be_visible()
+                expect(c_msg.locator('.file-card-sub')).to_contain_text(re.compile(r'^incomplete \. [0-9.]+ KB \. 3 lines$'))
+                expect(c_msg.locator('.file-card button.file-download')).to_have_text('Download partial')
+                with page.expect_download() as dl_info:
+                    c_msg.locator('.file-card button.file-download').click()
+                assert Path(dl_info.value.path()).read_text(encoding='utf-8') == CUT_HTML
+
+                # lost connection inside the block: the stop note stays out of the file and shows below the card
+                page.locator('#chatPrompt').fill('html drop')
+                page.locator('#sendBtn').click()
+                expect(page.locator('#chatStatus')).to_contain_text('Error')
+                d_msg = page.locator('#messageList .msg.assistant').last
+                expect(d_msg.locator('.file-card.incomplete')).to_be_visible()
+                d_msg = page.locator('#messageList [data-msg-id="%s"]' % d_msg.get_attribute('data-msg-id'))
+                expect(d_msg.locator('.msg-body p').last).to_contain_text('[Stopped early:')
+                d_msg.locator('.file-card button.file-code').click()
+                expect(d_msg.locator('.code-block pre code')).to_have_text(CUT_HTML)
+                with page.expect_download() as dl_info:
+                    d_msg.locator('.file-card button.file-download').click()
+                assert Path(dl_info.value.path()).read_text(encoding='utf-8') == CUT_HTML
 
                 # setting OFF restores the raw code block with its Preview button; ON again for the rest
                 page.locator('#configBtn').click()
@@ -398,10 +473,13 @@ def main():
                 raw_msg = page.locator('#messageList .msg.assistant').last
                 assert raw_msg.locator('.file-card').count() == 0
                 expect(raw_msg.locator('.code-block button.preview-code-btn')).to_be_visible()
+                # OFF: the dropped-connection note stays where the text put it, exactly as before the card
+                expect(d_msg.locator('.code-block pre code')).to_contain_text('[Stopped early:')
                 page.locator('#configBtn').click()
                 page.locator('#cfgHtmlFileCard').check()
                 page.locator('#doneConfigBtn').click()
                 expect(raw_msg.locator('.file-card')).to_be_visible()
+                expect(raw_msg.locator('.file-card-title')).to_have_text('Raw Page')
 
                 # SVG preview
                 page.locator('#chatPrompt').fill('svg preview')
