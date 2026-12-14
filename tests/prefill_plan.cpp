@@ -340,11 +340,11 @@ int main() {
         {   // #211: --prefill-chunk 1024 and a 66,284-token chat prompt. main passed (1024, turn_min_chunk = 2048), which
             // prefill_choice refuses ("no tokens or no chunk"); the engine's pair is now (1024, prefill_min_chunk)
             bool threw_main = false;
-            try { (void)prefill_choice(q4, tune_49k, 66284, r_hi.room, mtp_b, 0, 1024, 2048, turn_min_chunk(66284)); }
+            try { (void)prefill_choice(q4, tune_49k, 66284, r_hi.room, mtp_b, 0, 1024, 2048, tqllm::flashnext::turn_min_chunk(66284)); }
             catch (const std::invalid_argument &) { threw_main = true; }
             expect(threw_main, "#211: main's chat-prompt pair (chunk 1024, floor 2048) is refused by prefill_choice");
             bool threw = false; PrefillChoice pc;
-            try { pc = prefill_choice(q4, tune_49k, 66284, r_hi.room, mtp_b, 0, 1024, 2048, prefill_min_chunk(1024, 66284, true)); }
+            try { pc = prefill_choice(q4, tune_49k, 66284, r_hi.room, mtp_b, 0, 1024, 2048, tqllm::flashnext::prefill_min_chunk(1024, 66284, true)); }
             catch (const std::invalid_argument &) { threw = true; }
             expect(!threw && pc.chunk == 1024 && pc.need > 0, "#211: a chat prompt with --prefill-chunk 1024 plans at 1024 (no throw, a real plan)");
         }
