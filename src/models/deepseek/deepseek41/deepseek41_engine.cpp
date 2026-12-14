@@ -476,11 +476,13 @@ private:
                 maps_.push_back(std::make_unique<MappedGguf>(f));
                 map_of_[f] = maps_.back().get();
             }
+            if (name.find("_exps.weight") != std::string::npos || name == "per_layer_token_embd.weight") {
+                map_of_.at(f)->advise_random(name);
+            }
         }
         if (cfg_.has_engram()) {
             const auto & pt = tensor("per_layer_token_embd.weight");
             ple_map_ = map_of_.at(pt.file.empty() ? meta_.path : pt.file);
-            ple_map_->advise_random("per_layer_token_embd.weight");
         }
     }
 
@@ -766,7 +768,14 @@ private:
                 Y.e_up = experts(p + "ffn_up_exps.weight");
                 Y.e_down = experts(p + "ffn_down_exps.weight");
             }
+            if ((l & 3u) == 3u) {
+                for (auto & mp : maps_) mp->release_pages();
+            }
         }
+
+        out_norm_ = vec("output_norm.weight");
+        out_ = mat("output.weight");
+        for (auto & mp : maps_) mp->release_pages();
 
         if (bank_mode_) {
             const char * b_env = std::getenv("TQLLM_DS41_EXPERT_BUDGET_MB");
@@ -805,9 +814,6 @@ private:
             pf_hist_.assign(nl, {});
             pf_ = !dump_;
         }
-
-        out_norm_ = vec("output_norm.weight");
-        out_ = mat("output.weight");
     }
 
     void alloc() {
