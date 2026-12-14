@@ -131,6 +131,13 @@ int main() {
     // issue 186: a kept 57K conversation stays whole on the device under the default window, but moves under the kept-slot window
     check(!kv_host_moves(57000, 32768, 1) && kv_host_moves(57000, kKeptKvKeepRows, 1) && kv_host_front(57000, kKeptKvKeepRows, 256) > 0,
           "a kept conversation under 2 x 32768 rows moves its old pages when a request is short of memory");
+    {   // --split layer rank 1 owns layers 20..39: only those must be full; a rank with no layers is not "resident"
+        auto owns = [](int l) { return l >= 20; };
+        check(own_layers_resident(40, owns, [](int l) { return l >= 20; }) && !own_layers_resident(40, owns, [](int l) { return l != 30; }) &&
+                  own_layers_resident(40, owns, [](int l) { return l >= 10; }) && !own_layers_resident(40, [](int) { return false; }, [](int) { return true; }) &&
+                  own_layers_resident(40, [](int) { return true; }, [](int) { return true; }),
+              "experts resident on the layers a rank runs");
+    }
     // batched steps at high np (3090, 11-03): fewer drafts per slot instead of one slot at a time
     check(batch_drafts(2, 3, 10, 145, 512) == 3, "np 2, 145 slots: 8 rows x 10 fit, full drafts");
     check(batch_drafts(4, 3, 10, 114, 512) == 1, "np 4, 114 slots: 2 rows per slot (80 routed) fit, 4 would not (160)");

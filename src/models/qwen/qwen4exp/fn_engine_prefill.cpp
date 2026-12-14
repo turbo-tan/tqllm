@@ -966,6 +966,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             }
         }
         tu.policy.expert_io = volta_direct ? tqllm::PrefillExpertIo::DirectOut : tqllm::PrefillExpertIo::FullIntermediates;
+        tu.policy.all_experts_resident = tqllm::flashnext::own_layers_resident(
+            c.layers, [&](int l) { return !f_.cp->run.split || f_.cp->run.lr.owns(uint32_t(l)); },
+            [&](int l) { return f_.cache->bank_ready(l) && f_.cache->slots(l) >= c.experts; });
         tqllm::PrefillPlan plan;
         bool clear_mtp_for_resident = false;
         {   // a multi-chunk prompt clears the MTP bank before its trunk, so its room comes back to the plan

@@ -110,6 +110,20 @@ inline bool kv_host_moves(size_t len, size_t keep, int world) { return len > 2 *
 // Device rows a finished (kept) conversation may hold while a new request is short of memory: its older pages go to host
 // memory first, before any expert bank gives slots back or the request fails (np 4, 4 x 57K kept, then a 229K prompt: HTTP 500)
 inline constexpr size_t kKeptKvKeepRows = 8192;
+// Whether every layer this rank runs holds all its experts in the bank (--split layer: the rank's own layers only).
+// Then a prefill plan that fits needs no expert staging: staging is allocated only when banks are lent. The general
+// plan counted it under --split or a fixed --prefill-borrow (2 x CMP 100-210, every expert resident, a 77.7K chat
+// prompt: planned 4.49 GB, staging never allocated, the request's peak about 1.7 GB).
+template <class Owns, class Full>
+inline bool own_layers_resident(int layers, Owns owns, Full full) {
+    int own = 0;
+    for (int l = 0; l < layers; ++l) {
+        if (!owns(l)) continue;
+        ++own;
+        if (!full(l)) return false;
+    }
+    return own > 0;
+}
 // After a long prompt the pages wholly older than the newest `keep` rows go to host memory: [0, kv_host_front) of a buffer
 // with rows_per_page rows per page (decode reads them through the gather); the device keeps keep .. keep + one page of rows.
 inline size_t kv_host_front(size_t len, size_t keep, size_t rows_per_page) {
