@@ -432,6 +432,29 @@ def main():
                 saved = Path(dl.path()).read_text(encoding='utf-8')
                 assert saved == fenced_block(html_preview_doc(upstream.server_port)), saved[:200]
 
+                # Copy puts exactly the html block on the clipboard: the async clipboard API where it works, and on a
+                # plain-http LAN page (no secure context, writeText missing or rejecting) the textarea fallback
+                page.evaluate("""() => {
+                  window.__copied = [];
+                  Object.defineProperty(navigator, 'clipboard', {configurable: true,
+                    value: {writeText: s => { window.__copied.push(['api', s]); return Promise.resolve(); }}});
+                  const orig = document.execCommand.bind(document);
+                  document.execCommand = c => { if (c === 'copy') { window.__copied.push(['fallback', document.activeElement.value]); return true; } return orig(c); };
+                }""")
+                copy_btn = card.locator('button.file-copy')
+                expect(copy_btn).to_have_attribute('aria-label', 'Copy the html of demo.html')
+                copy_btn.click()
+                expect(copy_btn).to_have_text('Copied')
+                page.evaluate("""() => { navigator.clipboard.writeText = () => Promise.reject(new Error('NotAllowedError')); }""")
+                expect(copy_btn).to_have_text('Copy', timeout=3000)
+                copy_btn.click()
+                expect(copy_btn).to_have_text('Copied')
+                copied = page.evaluate('window.__copied')
+                want = fenced_block(html_preview_doc(upstream.server_port))
+                if page.evaluate('window.isSecureContext'):
+                    assert copied[0] == ['api', want], copied[0][1][:200]
+                assert copied[-1] == ['fallback', want], copied[-1][1][:200]
+
                 # the card is view only: the next request carries the original reply text
                 page.locator('#chatPrompt').fill('card followup')
                 page.locator('#sendBtn').click()

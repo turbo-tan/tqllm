@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 PAGE = (Path(__file__).resolve().parents[1] / "tools" / "serve" / "chat.html").read_text()
-NAMES = ["htmlDocTitle", "htmlFileName", "htmlFileSub", "chipModelName", "formatTtft", "formatTelemetryPill"]
+NAMES = ["upgradeLegacyThree", "htmlDocTitle", "htmlFileName", "htmlFileSub", "chipModelName", "formatTtft", "formatTelemetryPill"]
 
 
 def extract(name):
@@ -20,6 +20,10 @@ HARNESS = """
 const num = (v, d = 0) => Number.isFinite(v) ? v.toLocaleString('en-US', {maximumFractionDigits: d, minimumFractionDigits: d}) : '--';
 %s
 const out = {};
+out.threeCdnjs = upgradeLegacyThree('<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>');
+out.threeAddon = upgradeLegacyThree('<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>');
+out.threeNew = upgradeLegacyThree('<script src="https://unpkg.com/three@0.160.0/build/three.module.js"></script>');
+out.threeModuleOld = upgradeLegacyThree('import * as THREE from "https://unpkg.com/three@0.128.0/build/three.module.js";');
 out.titleTag = htmlDocTitle('<!doctype html><html><head><title> Snow &amp; Lights </title></head><body><h1>H</h1></body></html>');
 out.titleH1 = htmlDocTitle('<html><body><h1 class="x">Advent <b>Calendar</b></h1></body></html>');
 out.titleEmptyTag = htmlDocTitle('<title>  </title><h1>Fallback</h1>');
@@ -50,10 +54,24 @@ console.log(JSON.stringify(out));
 class ChatFileCardTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        src = HARNESS % "\n".join(extract(n) for n in NAMES)
+        ver = re.search(r"^const THREE_PREVIEW_VERSION = .*$", PAGE, re.M).group(0)
+        src = HARNESS % (ver + "\n" + "\n".join(extract(n) for n in NAMES))
         proc = subprocess.run(["node", "-e", src], capture_output=True, text=True, timeout=30)
         assert proc.returncode == 0, proc.stderr
         cls.out = json.loads(proc.stdout)
+
+    def test_preview_swaps_old_classic_three_for_r147(self):
+        # a model loads cdnjs r128 and calls CapsuleGeometry (r139+): the preview loads r147, the last classic build
+        cd = self.out["threeCdnjs"]
+        self.assertEqual(cd["upgraded"], 1)
+        self.assertIn("https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js", cd["doc"])
+        self.assertNotIn("r128", cd["doc"])
+        ad = self.out["threeAddon"]
+        self.assertEqual(ad["upgraded"], 1)
+        self.assertIn("three@0.147.0/examples/js/controls/OrbitControls.js", ad["doc"])
+        # r139+ and ES module builds are left as written
+        self.assertEqual(self.out["threeNew"]["upgraded"], 0)
+        self.assertEqual(self.out["threeModuleOld"]["upgraded"], 0)
 
     def test_title_prefers_title_tag_then_h1_then_page_html(self):
         self.assertEqual(self.out["titleTag"], "Snow & Lights")

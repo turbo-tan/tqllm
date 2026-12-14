@@ -1228,15 +1228,37 @@ function extractArtifact(text) {
   return null;
 }
 
+// Models often load three.js r128 (the newest classic build on cdnjs) and then call APIs added later (CapsuleGeometry is
+// r139+), which fails with "not a constructor". The preview swaps an old classic build (global THREE, < r139) and its
+// examples/js add-ons for r147: the last release with both build/three.min.js and examples/js, so the page code runs as
+// written. Module builds and r139+ are left alone. The reply text itself is never changed.
+const THREE_PREVIEW_VERSION = '0.147.0';
+function upgradeLegacyThree(doc) {
+  let n = 0;
+  const out = String(doc || '').replace(
+    /https?:\/\/(?:cdnjs\.cloudflare\.com\/ajax\/libs\/three\.js\/r(\d+)\/(three(?:\.min)?\.js)|(?:cdn\.jsdelivr\.net\/npm|unpkg\.com)\/three@0\.(\d+)(?:\.\d+)?\/((?:build\/three(?:\.min)?\.js)|(?:examples\/js\/[\w\/.-]+\.js)))/g,
+    (url, cdnjsRev, cdnjsFile, npmRev, npmPath) => {
+      const rev = Number(cdnjsRev || npmRev);
+      if (!(rev > 0 && rev < 139)) return url;
+      n++;
+      const path = cdnjsFile ? 'build/' + cdnjsFile : npmPath;
+      return 'https://cdn.jsdelivr.net/npm/three@' + THREE_PREVIEW_VERSION + '/' + path;
+    });
+  return {doc: out, upgraded: n};
+}
+
 function previewDocument(src, title) {
   const doc = title === 'SVG preview'
     ? '<!doctype html><html><body style="margin:0;display:grid;place-items:center;min-height:100vh;background:#f3f4f6">' + src + '\n</body></html>'
     : String(src || '');
+  const up = upgradeLegacyThree(doc);
   const bridge = '<script>window.addEventListener("error",function(e){if(e.target&&e.target.tagName==="SCRIPT"&&e.target.src){parent.postMessage({type:"tqc-preview-error",message:"Failed to load script: "+e.target.src},"*");return;}parent.postMessage({type:"tqc-preview-error",message:e.message||"Script error"},"*")},true);' +
     'window.addEventListener("unhandledrejection",function(e){parent.postMessage({type:"tqc-preview-error",message:String(e.reason)},"*")});<' + '/script>';
-  return /<head(?:\s|>)/i.test(doc)
-    ? doc.replace(/(<head[^>]*>)/i, '$1' + bridge)
-    : bridge + doc;
+  const note = up.upgraded ? '<script>console.info("tqChat preview: old three.js build replaced by r147 so newer APIs (CapsuleGeometry ...) work")<' + '/script>' : '';
+  const d = up.doc;
+  return /<head(?:\s|>)/i.test(d)
+    ? d.replace(/(<head[^>]*>)/i, '$1' + bridge + note)
+    : bridge + note + d;
 }
 
 let previewRevisions = [];
@@ -1397,7 +1419,8 @@ const FILE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l5
 const CARD_ICONS = {
   play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l12-7.5z" fill="currentColor" stroke="none"/></svg>',
   code: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 8-5 4 5 4M16 8l5 4-5 4M14 5l-4 14"/></svg>',
-  download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 11l5 5 5-5M4 20h16"/></svg>'
+  download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 11l5 5 5-5M4 20h16"/></svg>',
+  copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>'
 };
 // expanded "Show code" per (message, block) so a re-render (streaming delta, new message) keeps it open
 const openFileCards = new Set();
@@ -1458,7 +1481,14 @@ function buildFileCard(codeStr, codeBlock, key, state, msgId) {
     const dl = cardButton('file-download', 'download', partial ? 'Download partial' : 'Download',
       (partial ? 'Download partial ' : 'Download ') + fileName);
     dl.addEventListener('click', () => downloadHtmlFile(codeStr, fileName));
-    btns.append(dl);
+    const cp = cardButton('file-copy', 'copy', 'Copy', 'Copy the html of ' + fileName);
+    cp.addEventListener('click', async () => {
+      const sp = cp.querySelector('span');
+      const ok = await copyText(codeStr, null);
+      sp.textContent = ok ? 'Copied' : 'Copy failed';
+      setTimeout(() => { sp.textContent = 'Copy'; }, 1200);
+    });
+    btns.append(cp, dl);
   }
   card.append(icon, meta, btns);
   return card;
@@ -1608,11 +1638,35 @@ function renderMarkdown(container, text, msgId = null, streaming = false) {
   }
 }
 
+// navigator.clipboard exists only in a secure context (https or localhost); tqChat is often opened as
+// http://<lan-ip>:port, where it is undefined. Fall back to a hidden textarea + execCommand('copy'), and say
+// "Copy failed" instead of a false "Copied" when neither works.
+function copyFallback(str) {
+  const ta = document.createElement('textarea');
+  ta.value = str; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.top = '-1000px'; ta.style.opacity = '0';
+  document.body.append(ta);
+  const prevFocus = document.activeElement;
+  ta.select(); ta.setSelectionRange(0, str.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+  ta.remove();
+  if (prevFocus && prevFocus.focus) prevFocus.focus({preventScroll: true});
+  return ok;
+}
+
 async function copyText(str, btn) {
-  try {
-    if (navigator.clipboard) await navigator.clipboard.writeText(str);
-    if (btn) { const prev = btn.textContent; btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = prev; }, 1200); }
-  } catch (_) {}
+  let ok = false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(str); ok = true; } catch (_) { ok = false; }
+  }
+  if (!ok) ok = copyFallback(String(str ?? ''));
+  if (btn) {
+    const prev = btn.dataset.label || btn.textContent;
+    btn.dataset.label = prev;
+    btn.textContent = ok ? 'Copied' : 'Copy failed';
+    setTimeout(() => { btn.textContent = prev; }, 1200);
+  }
+  return ok;
 }
 
 function renderTodos() {
