@@ -182,9 +182,11 @@ inline std::string new_id(const char * prefix) {
 // chat answers number tool calls call_0, call_1 per answer; agent clients need ids unique across the conversation
 inline std::string unique_call(const std::string & chat_id) { return new_id("call") + "_" + chat_id; }
 inline Json resp_usage(const Json * u) {
-    const double in = u ? field(*u, "prompt_tokens") ? field(*u, "prompt_tokens")->num : 0 : 0;
-    const double outn = u ? field(*u, "completion_tokens") ? field(*u, "completion_tokens")->num : 0 : 0;
-    return O({{"input_tokens", N(in)}, {"input_tokens_details", O({{"cached_tokens", N(0)}})}, {"output_tokens", N(outn)},
+    const double in = u && field(*u, "prompt_tokens") ? field(*u, "prompt_tokens")->num : 0;
+    const double outn = u && field(*u, "completion_tokens") ? field(*u, "completion_tokens")->num : 0;
+    const Json * det = u ? field(*u, "prompt_tokens_details") : nullptr;
+    const double cached = det && field(*det, "cached_tokens") ? field(*det, "cached_tokens")->num : 0;
+    return O({{"input_tokens", N(in)}, {"input_tokens_details", O({{"cached_tokens", N(cached)}})}, {"output_tokens", N(outn)},
               {"output_tokens_details", O({{"reasoning_tokens", N(0)}})}, {"total_tokens", N(in + outn)}});
 }
 inline Json resp_object(const std::string & id, const std::string & model, const std::string & status, std::vector<Json> output,

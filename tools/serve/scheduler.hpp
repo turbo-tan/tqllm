@@ -229,6 +229,7 @@ private:
             std::fprintf(stderr, "tqserve: WARN slot %d: the answer was cut at %u tokens (out of K/V memory beside the other requests): finish_reason length\n", s, job->result.completion_tokens);
         }
         set_timings(job->result, st);
+        job->result.cached_tokens = std::min<uint32_t>(job->reused, job->result.prompt_tokens);
         {  // what the router reads: this slot now holds the conversation; measured rates for the cost model
             std::lock_guard<std::mutex> lock(mutex_);
             const auto & r = job->result;
@@ -272,6 +273,7 @@ private:
             if (from >= 0 && model_.share_kept(from, job->prompt, job->images.spans) && tqllm::debug_on("park"))
                 std::fprintf(stderr, "tqserve: slot %d lends its kept state to slot %d's request\n", from, s);
         }
+        job->reused = std::max(job->reused, model_.prefix_reuse(s, job->prompt, job->images.spans));
         model_.select_slot(s);
         model_.set_sampling(job->req.temperature, job->req.top_p, job->req.top_k, job->req.seed, job->req.presence_penalty);
         if (!job->req.lora.empty()) model_.set_lora(job->req.lora);

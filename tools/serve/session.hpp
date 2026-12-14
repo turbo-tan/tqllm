@@ -779,6 +779,7 @@ struct DecodeResult {
     std::string reasoning;  // thinking text (before </think>) when the request thinks
     std::vector<ToolCall> tool_calls;
     uint32_t prompt_tokens = 0;
+    uint32_t cached_tokens = 0;
     uint32_t completion_tokens = 0;
     std::vector<uint32_t> token_ids;  // generated ids before EOS, when the request set return_token_ids
     // engine timings (llama.cpp `timings` fields): prefill / decode wall time, speculative drafts proposed / accepted
@@ -973,6 +974,25 @@ inline void set_timings(DecodeResult & r, const uint64_t * st) {
     r.draft_accepted = st[2];
     r.decode_ms = double(st[3]) / 1000.0;
     r.prefill_ms = double(st[4]) / 1000.0;
+}
+
+inline void resolve_thinking_budget(ChatRequest & parsed, int32_t server_budget, const std::string & server_message,
+                                    uint32_t answer_reserve) {
+    if (!parsed.budget_set) parsed.thinking_budget = server_budget;
+    if (!parsed.message_set) parsed.budget_message = server_message;
+    if (parsed.thinking_budget > 0 && answer_reserve > 0) {  // keep room for the answer after the thinking budget
+        const uint64_t want = static_cast<uint64_t>(parsed.thinking_budget) + answer_reserve;
+        if (parsed.max_tokens < want) parsed.max_tokens = static_cast<uint32_t>(std::min<uint64_t>(want, 0xFFFFFFFFull));
+    } else if (parsed.thinking && !parsed.budget_set && parsed.thinking_budget < 0 && answer_reserve > 0 &&
+               parsed.max_tokens > 256) {
+        // Unbounded budget with tight max_tokens (e.g. BFCL/SWE/MATH): reserve room for the final answer / tool call.
+        const uint32_t reserve = std::min<uint32_t>(answer_reserve, std::max<uint32_t>(256u, parsed.max_tokens / 4u));
+        parsed.thinking_budget = static_cast<int32_t>(parsed.max_tokens - reserve);
+    }
+    if (parsed.thinking_budget == 0) {  // budget 0: end thinking immediately (llama.cpp): force message + end tag
+        parsed.prompt_text += parsed.budget_message + serve_options().think_close;
+        parsed.thinking = false;
+    }
 }
 
 // Server-wide vision encoder (--mmproj); requests encode under the mutex (the encoder reuses its buffers).
@@ -1242,6 +1262,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         model.set_continuation(req.continuation);
         begin_readouts(model, req);
         { tqllm::PrefillObservation progress(observe_prefill(req.observation));
+        result.cached_tokens = std::min<uint32_t>(model.prefix_reuse(0, prompt, images.spans), result.prompt_tokens);
         if (!images.spans.empty()) model.set_prompt_images(images.spans);
         slot_started = true;
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth())); }
@@ -1473,6 +1494,7 @@ inline std::string completion_json(const std::string & model, const std::vector<
         if (k) out.push_back(',');
         choice_json(out, results[k], chat, k);
         sum.prompt_tokens += results[k].prompt_tokens;
+        sum.cached_tokens += results[k].cached_tokens;
         sum.completion_tokens += results[k].completion_tokens;
         sum.prefill_ms += results[k].prefill_ms;
         sum.decode_ms += results[k].decode_ms;
@@ -1491,6 +1513,7 @@ inline std::string completion_json(const std::string & model, const DecodeResult
 // ,"usage":{...},"timings":{...} (llama.cpp-style engine timings)
 inline void usage_timings(std::string & out, const DecodeResult & result) {
     out += ",\"usage\":{\"prompt_tokens\":" + std::to_string(result.prompt_tokens);
+    out += ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(result.cached_tokens) + "}";
     out += ",\"completion_tokens\":" + std::to_string(result.completion_tokens);
     out += ",\"total_tokens\":" + std::to_string(result.prompt_tokens + result.completion_tokens) + "}";
     // llama.cpp-style engine timings; the first token comes from prefill, so decode rate = (n - 1) / decode time
@@ -1788,6 +1811,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     {   struct HookReset { tqllm::Model & m; ~HookReset() { m.set_first_token_hook(nullptr); } } hook_reset{model};
         model.set_first_token_hook(send_first);
         tqllm::PrefillObservation progress(observe_prefill(req.observation));
+        result.cached_tokens = std::min<uint32_t>(model.prefix_reuse(0, prompt, images.spans), result.prompt_tokens);
         if (!images.spans.empty()) model.set_prompt_images(images.spans);
         slot_started = true;
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth())); }

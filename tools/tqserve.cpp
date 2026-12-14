@@ -925,6 +925,11 @@ int main(int argc, char ** argv) {
             }
             std::cerr << "tqserve: chat template: Jinja (" << src.size() << " bytes), llama.cpp's engine\n";
             template_effort = src.find("reasoning_effort") != std::string::npos;
+            // Match Hugging Face / vLLM / llama.cpp defaults when --reasoning is not passed explicitly: templates
+            // with <think> or enable_thinking think by default unless a request disables it.
+            if (!reasoning_set &&
+                (src.find("enable_thinking") != std::string::npos || src.find("<think>") != std::string::npos || template_effort))
+                reasoning = true;
         }
     }
 
@@ -1190,18 +1195,8 @@ int main(int argc, char ** argv) {
                 }
                 if (monitor && parsed.ok) parsed.observation = monitor->begin();
                 if (!adapt_error.empty()) { parsed.ok = false; parsed.error = adapt_error; }
-                if (parsed.ok && parsed.thinking) {
-                    if (!parsed.budget_set) parsed.thinking_budget = thinking_budget;
-                    if (!parsed.message_set) parsed.budget_message = budget_message;
-                    if (parsed.thinking_budget > 0 && answer_reserve > 0) {  // keep room for the answer after the thinking budget
-                        const uint64_t want = static_cast<uint64_t>(parsed.thinking_budget) + answer_reserve;
-                        if (parsed.max_tokens < want) parsed.max_tokens = static_cast<uint32_t>(std::min<uint64_t>(want, 0xFFFFFFFFull));
-                    }
-                    if (parsed.thinking_budget == 0) {  // budget 0: end thinking immediately (llama.cpp): force message + end tag
-                        parsed.prompt_text += parsed.budget_message + tqserve::serve_options().think_close;
-                        parsed.thinking = false;
-                    }
-                }
+                if (parsed.ok && parsed.thinking)
+                    tqserve::resolve_thinking_budget(parsed, thinking_budget, budget_message, answer_reserve);
                 // --prompt-cache on (or not given: an engine may keep the cache by default, Flash-Next does), after a chat reply: the
                 // engine may prefill the reply as the client will return it while the server is idle (Engine::prefill_ahead; an
                 // engine that keeps no cache returns at once). Not for tool calls (the next request follows at once) or image prompts.
@@ -1278,6 +1273,7 @@ int main(int argc, char ** argv) {
                                 more.draft_n += first.draft_n;
                                 more.draft_accepted += first.draft_accepted;
                                 more.prompt_tokens = first.prompt_tokens;
+                                more.cached_tokens = first.cached_tokens;
                                 w2.close(more);
                             }
                         }
