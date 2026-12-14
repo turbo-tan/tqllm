@@ -331,7 +331,7 @@ public:
         if (can_draft) {
             gen_.copy.append(gen_.tok);
             const uint32_t max_add = std::min<uint32_t>(
-                std::min<uint32_t>(kVerifyCap, batch_cap_),
+                std::min<uint32_t>(kVerifyCap, std::min(batch_cap_, cfg_.sliding_window)),
                 std::min<uint32_t>(gen_.count - static_cast<uint32_t>(gen_.out.size()), context_ - gen_.pos - 1));
             const int room = max_add > 1 ? int(max_add - 1) : 0;
             const auto dr = room > 0 ? gen_.copy.propose(room) : std::vector<uint32_t>{};
@@ -401,7 +401,7 @@ public:
 private:
     struct GenState {
         std::vector<uint32_t> out;
-        tqllm::SuffixCopy copy{tqllm::SuffixCopyOptions{4, 6, 64, 64}};
+        tqllm::SuffixCopy copy{tqllm::SuffixCopyOptions{2, 2, 64, 64}};
         uint32_t count = 0, pos = 0, tok = 0;
         uint64_t steps = 0, drafted = 0, accepted = 0, prefill_us = 0;
         std::chrono::steady_clock::time_point t1;
@@ -536,8 +536,9 @@ private:
         r.cols = cols;
         const WeightFormat * wf = (ggml_type == GGML_F32 || rows <= kSmallRows) ? nullptr : weight_format(ggml_type);
         const WeightFormat * nvf4_wf = nvfp4_ > 0 ? weight_format(1018) : nullptr;
-        const bool want_nvf4 = nvf4_wf && ggml_type != GGML_F32 && rows > kSmallRows && cols >= 64 && (cols % 64) == 0 &&
-                               (nvfp4_ == 1 || n != "output.weight");
+        const bool is_router = (n.find("ffn_gate_inp") != std::string::npos);
+        const bool want_nvf4 = nvf4_wf && (ggml_type != GGML_F32 || is_router) && rows > kSmallRows && cols >= 64 &&
+                               (cols % 64) == 0 && (nvfp4_ == 1 || n != "output.weight");
         if (want_nvf4) {
             const size_t elems = size_t(rows) * size_t(cols);
             const size_t need_h = elems * sizeof(__half);
@@ -1193,8 +1194,23 @@ private:
             const float * cos_t = (ratio > 0 ? d_cos_yarn_ : d_cos_base_).as<float>() + size_t(pos) * rope_half;
             const float * sin_t = (ratio > 0 ? d_sin_yarn_ : d_sin_base_).as<float>() + size_t(pos) * rope_half;
 
-            // Q
-            mv(Y.q_a, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), d_qr_.as<float>());
+            // Q + Window KV (paired when both share d_x_norm_h_ in matching dense format)
+            bool qkv_paired = false;
+            if (Y.q_a.m.fmt && Y.kv.m.fmt && Y.q_a.cols == Y.kv.cols) {
+                bool dt_a = false, dt_b = false;
+                const int fa = Y.q_a.m.fmt->pair_matvec_id(dt_a), fb = Y.kv.m.fmt->pair_matvec_id(dt_b);
+                if (fa >= 0 && fa == fb && dt_a == dt_b &&
+                    tqllm_cuda::u4h_pair_matvec_f32(fa, dt_a, static_cast<const uint8_t *>(Y.q_a.m.p), Y.q_a.m.aux,
+                                                     Y.q_a.rows, d_qr_.as<float>(),
+                                                     static_cast<const uint8_t *>(Y.kv.m.p), Y.kv.m.aux,
+                                                     Y.kv.rows, d_kv_cur_.as<float>(),
+                                                     d_x_norm_h_.as<__half>(), Y.q_a.cols, 1, stream_)) {
+                    qkv_paired = true;
+                }
+            }
+            if (!qkv_paired) {
+                mv(Y.q_a, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), d_qr_.as<float>());
+            }
             tqllm_cuda::common::rmsnorm(d_qr_.as<float>(), Y.q_a_norm, d_qr_.as<float>(), d_qr_h_.as<__half>(),
                                         int(cfg_.q_lora_rank), cfg_.norm_eps, stream_);
             mv(Y.q_b, d_qr_.as<float>(), d_qr_h_.as<__half>(), d_q_.as<float>());
@@ -1202,7 +1218,9 @@ private:
                                                    cos_t, sin_t, false, stream_);
 
             // Window KV
-            mv(Y.kv, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), d_kv_cur_.as<float>());
+            if (!qkv_paired) {
+                mv(Y.kv, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), d_kv_cur_.as<float>());
+            }
             tqllm_cuda::common::rmsnorm(d_kv_cur_.as<float>(), Y.kv_a_norm, d_kv_cur_.as<float>(), nullptr,
                                         int(cfg_.key_length), cfg_.norm_eps, stream_);
             tqllm_cuda::ds41_rope_interleaved_last(d_kv_cur_.as<float>(), 1, cfg_.key_length, cfg_.rope_dim, cos_t,
@@ -1543,8 +1561,16 @@ private:
         int cur_buf = 0;
         ck(cudaMemcpyAsync(d_pre_mix_.p, h_pm0_pin_, size_t(n) * hc * sizeof(float), cudaMemcpyHostToDevice, stream_));
 
+        std::array<double, 7> bms{};
+        auto bt = [&](int a, int b) {
+            float dt = 0.f;
+            cudaEventElapsedTime(&dt, ev_p_[size_t(a)], ev_p_[size_t(b)]);
+            return double(dt);
+        };
+
         for (uint32_t l = 0; l < cfg_.block_count; ++l) {
             auto & Y = L_[l];
+            if (prof_) prof_mark(0);
 
             // 1. Optional Engram (single batched gather_rows so advise_willneed + worker threads engage)
             if (cfg_.layer_engram_index[l] >= 0) {
@@ -1577,6 +1603,27 @@ private:
             const float * cos_tbl = (ratio > 0 ? d_cos_yarn_ : d_cos_base_).as<float>();
             const float * sin_tbl = (ratio > 0 ? d_sin_yarn_ : d_sin_base_).as<float>();
 
+            if (n <= 8 && Y.q_a.m.fmt && Y.kv.m.fmt && Y.q_a.cols == Y.kv.cols) {
+                bool dt_a = false, dt_b = false;
+                const int fa = Y.q_a.m.fmt->pair_matvec_id(dt_a), fb = Y.kv.m.fmt->pair_matvec_id(dt_b);
+                if (fa >= 0 && fa == fb && dt_a == dt_b &&
+                    tqllm_cuda::u4h_pair_matvec_f32(fa, dt_a, static_cast<const uint8_t *>(Y.q_a.m.p), Y.q_a.m.aux,
+                                                     Y.q_a.rows, d_qr_.as<float>(),
+                                                     static_cast<const uint8_t *>(Y.kv.m.p), Y.kv.m.aux,
+                                                     Y.kv.rows, d_kv_cur_.as<float>(),
+                                                     d_x_norm_h_.as<__half>(), Y.q_a.cols, int(n), stream_)) {
+                    tqllm_cuda::common::rmsnorm(d_qr_.as<float>(), Y.q_a_norm, d_qr_.as<float>(), d_qr_h_.as<__half>(),
+                                                int(cfg_.q_lora_rank), cfg_.norm_eps, stream_, int(n));
+                    mv_ex(Y.q_b, d_qr_.as<float>(), d_qr_h_.as<__half>(), d_q_.as<float>(), int(n));
+                    tqllm_cuda::ds41_rope_interleaved_last_batch(d_q_.as<float>(), n, cfg_.head_count, kd, cfg_.rope_dim,
+                                                                 cos_tbl, sin_tbl, pos0, 1, false, stream_);
+                    tqllm_cuda::common::rmsnorm(d_kv_cur_.as<float>(), Y.kv_a_norm, d_kv_cur_.as<float>(), nullptr, int(kd),
+                                                cfg_.norm_eps, stream_, int(n));
+                    tqllm_cuda::ds41_rope_interleaved_last_batch(d_kv_cur_.as<float>(), n, 1, kd, cfg_.rope_dim, cos_tbl,
+                                                                 sin_tbl, pos0, 1, false, stream_);
+                    goto qkv_batch_done;
+                }
+            }
             // Q [n, heads, kd]
             mv_ex(Y.q_a, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), d_qr_.as<float>(), int(n));
             tqllm_cuda::common::rmsnorm(d_qr_.as<float>(), Y.q_a_norm, d_qr_.as<float>(), d_qr_h_.as<__half>(),
@@ -1591,6 +1638,8 @@ private:
                                         cfg_.norm_eps, stream_, int(n));
             tqllm_cuda::ds41_rope_interleaved_last_batch(d_kv_cur_.as<float>(), n, 1, kd, cfg_.rope_dim, cos_tbl,
                                                          sin_tbl, pos0, 1, false, stream_);
+        qkv_batch_done:;
+            if (prof_) prof_mark(1);
 
             const float * comp_kv_ptr = nullptr;
             const int32_t * comp_idx_ptr = nullptr;
@@ -1714,6 +1763,7 @@ private:
             cur_buf = 1 - cur_buf;
 
             // 3. FFN / MoE mHC pre
+            if (prof_) prof_mark(2);
             mv_ex(Y.hc_fn[1], d_h_[cur_buf].as<float>(), nullptr, d_mix_raw_.as<float>(), int(n));
             tqllm_cuda::ds41_hc_mixes(d_h_[cur_buf].as<float>(), d_mix_raw_.as<float>(), Y.hc_scale[1], Y.hc_base[1],
                                       hc, H, cfg_.hc_sinkhorn_iters, cfg_.hc_eps, cfg_.norm_eps,
@@ -1753,8 +1803,10 @@ private:
             tqllm_cuda::ds41_swiglu_clamp_f32(sh_g_.as<float>(), sh_u_.as<float>(), sh_act_.as<__half>(),
                                               sh_g_.as<float>(), n * cfg_.shared_ff, cfg_.swiglu_clamp_shexp[l], stream_);
             mv_ex(Y.sh_down, sh_g_.as<float>(), sh_act_.as<__half>(), sh_out_.as<float>(), int(n));
+            if (prof_) prof_mark(3);
 
             if (f32_experts_) {
+                if (prof_) prof_mark(4);
                 for (uint32_t t = 0; t < n; ++t) {
                     const __half * xh_t = d_x_norm_h_.as<__half>() + size_t(t) * H;
                     const int * ids_t = d_exp_ids_.as<int>() + size_t(t) * K;
@@ -1773,9 +1825,11 @@ private:
             } else if (bank_mode_) {
                 ck(cudaEventSynchronize(ev_route_));
                 std::vector<int> routed(h_routed_pin_, h_routed_pin_ + size_t(n) * K);
+                bool first_w = true;
                 for (const auto & wv : stacked_expert_waves(routed, int(K), bank_->slots(int(l)))) {
                     const auto slot = bank_->prepare(int(l), wv.ids);
                     bank_->wait_misses();
+                    if (prof_ && first_w) { prof_mark(4); first_w = false; }
                     std::vector<int> where(cfg_.expert_count, -1), phys;
                     for (size_t i = 0; i < wv.ids.size(); ++i) where[size_t(wv.ids[i])] = slot[i];
                     phys.reserve(size_t(wv.tokens) * K);
@@ -1802,23 +1856,48 @@ private:
                     }
                 }
             } else {
+                if (prof_) prof_mark(4);
                 run_moe_grouped(Y.e_gate, Y.e_up, Y.e_down, int(cfg_.expert_count), d_x_norm_h_.as<__half>(),
                                 ye_g_.as<bf16>(), ye_u_.as<bf16>(), exp_act_.as<__half>(), yd_.as<bf16>(), int(n),
                                 d_exp_ids_.as<int>(), c_exp);
             }
+            if (prof_) prof_mark(5);
 
             tqllm_cuda::moe_common::moe_sum(yd_.as<bf16>(), d_exp_w_.as<float>(), sh_out_.as<float>(),
                                             d_sub_out_.as<float>(), int(K), int(H), stream_, int(n));
             tqllm_cuda::ds41_hc_post(d_sub_out_.as<float>(), d_h_[cur_buf].as<float>(), d_hc_post_.as<float>(),
                                      d_hc_comb_.as<float>(), hc, H, d_h_[1 - cur_buf].as<float>(), stream_, n);
             cur_buf = 1 - cur_buf;
+            if (prof_) {
+                prof_mark(6);
+                ck(cudaStreamSynchronize(stream_));
+                bms[0] += bt(0, 1);
+                bms[1] += bt(1, 2);
+                bms[2] += bt(2, 3);
+                bms[3] += bt(3, 4);
+                bms[4] += bt(4, 5);
+                bms[5] += bt(5, 6);
+            }
         }
-        if (!sample_all) return;
-        tqllm_cuda::ds41_hc_pre_rmsnorm(d_h_[cur_buf].as<float>(), d_pre_mix_.as<float>(), out_norm_, hc, H,
-                                        cfg_.norm_eps, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), stream_, n);
-        mv_ex(out_, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), logits_.as<float>(), int(n));
-        tqllm_cuda::common::argmax_rows(logits_.as<float>(), int(cfg_.vocab_size), int(n),
-                                        d_verify_next_.as<int>(), stream_);
+        if (sample_all) {
+            if (prof_) prof_mark(7);
+            tqllm_cuda::ds41_hc_pre_rmsnorm(d_h_[cur_buf].as<float>(), d_pre_mix_.as<float>(), out_norm_, hc, H,
+                                            cfg_.norm_eps, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), stream_, n);
+            mv_ex(out_, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), logits_.as<float>(), int(n));
+            tqllm_cuda::common::argmax_rows(logits_.as<float>(), int(cfg_.vocab_size), int(n),
+                                            d_verify_next_.as<int>(), stream_);
+            if (prof_) {
+                prof_mark(8);
+                ck(cudaStreamSynchronize(stream_));
+                bms[6] = bt(7, 8);
+            }
+        }
+        if (prof_) {
+            const double tot = bms[0] + bms[1] + bms[2] + bms[3] + bms[4] + bms[5] + bms[6];
+            std::fprintf(stderr,
+                         "ds41_prof_batch (n=%u): total %.2f ms (%.1f tps) | attn_proj %.2f | attn_core %.2f | router_sh %.2f | bank_sync %.2f | moe %.2f | sum_post %.2f | head %.2f\n",
+                         n, tot, tot > 0 ? (1000.0 * n / tot) : 0.0, bms[0], bms[1], bms[2], bms[3], bms[4], bms[5], bms[6]);
+        }
     }
 
     void run_paired_experts(const Mat & g, const Mat & u, int & paired, const __half * xh, bf16 * yg, bf16 * yu,
