@@ -926,6 +926,23 @@ value call_expression::execute_impl(context & ctx) {
     // gather arguments
     func_args args(ctx);
     for (auto & arg_stmt : this->args) {
+        if (is_stmt<spread_expression>(arg_stmt)) {
+            auto * sp = cast_stmt<spread_expression>(arg_stmt);
+            value sp_val = sp->argument->execute(ctx);
+            if (sp->kwargs) {
+                if (!is_val<value_object>(sp_val)) {
+                    throw std::runtime_error("Cannot unpack non-mapping with **");
+                }
+                for (const auto & [kv_k, kv_v] : sp_val->as_ordered_object()) {
+                    args.push_back(mk_val<value_kwarg>(kv_k->as_string().str(), kv_v));
+                }
+            } else {
+                for (const auto & el : sp_val->as_array()) {
+                    args.push_back(el);
+                }
+            }
+            continue;
+        }
         auto arg_val = arg_stmt->execute(ctx);
         JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
         args.push_back(arg_val);

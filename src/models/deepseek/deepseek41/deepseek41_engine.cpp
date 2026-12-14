@@ -213,17 +213,11 @@ public:
     uint32_t prefix_reuse(int, const std::vector<uint32_t> & prompt) const override {
         size_t i = 0;
         const size_t lim = std::min(prompt.size(), history_.size());
-        // Cannot resume cleanly inside sliding window or past a ratio=2 compressor group that overwrote state;
-        // reuse strictly when prompt extends cleanly before a recomputation or equals exact prefix, keeping compressor
-        // aligned when prompt[0..i) matches history_[0..i) and leaving at least 1 token to sample logits.
         while (i < lim && prompt[i] == history_[i]) ++i;
         if (i == prompt.size() && i > 0) --i;
-        // Snap keep down to a multiple of max(compress_ratios) when any ratio > 1 so compressor ring isn't half-rewound,
-        // and require pos - rewind <= sliding_window so ring buffer isn't corrupted if shrinking history.
-        const size_t max_r = *std::max_element(cfg_.compress_ratios.begin(), cfg_.compress_ratios.end());
-        if (max_r > 1) i = (i / max_r) * max_r;
-        const size_t rewind = history_.size() - i;
-        if (rewind > 0 && rewind > cfg_.sliding_window) return 0;
+        // Rolling win_kv (sliding_window) and comp_kv_state (ratio > 1) cannot be rewound in-place without
+        // overwriting slots [keep - sliding_window .. keep - 1]; reuse only on clean prefix extension (rewind == 0).
+        if (i < history_.size()) return 0;
         return static_cast<uint32_t>(i);
     }
 
@@ -589,8 +583,11 @@ private:
             } else if (slots_ > 0) {
                 budget_ = auto_bank_bytes + auto_bank_bytes / 4;
             } else {
+                int dev = 0, integrated = 0;
+                cudaGetDevice(&dev);
+                cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
                 const size_t free_after_dense = device_free_bytes();
-                const size_t reserve = size_t(6) << 30;
+                const size_t reserve = integrated ? std::max(size_t(16) << 30, free_after_dense / 5) : (size_t(6) << 30);
                 const size_t min_floor = auto_bank_bytes + auto_bank_bytes / 4;
                 budget_ = free_after_dense > reserve ? std::max(min_floor, free_after_dense - reserve) : min_floor;
             }
