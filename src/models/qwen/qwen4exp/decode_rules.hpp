@@ -606,6 +606,13 @@ inline int park_spaces(int asked, size_t slots) { return asked > 0 ? asked : std
 // it: the pages stay on the host (RTX 3090, a 123K prompt again with one slot: 224 MB came back into the last free
 // memory and the first step failed for memory).
 inline bool kv_back_for_prompt(int new_tokens, int chunk) { return new_tokens >= 256 && chunk >= 256; }
+// Bytes per score of the QSA prefill's per-block score buffer (0: none). Only the grouped scalar kernel allocates it (fp32
+// scores + row sums of the block's queries): the tensor-core kernel fuses the softmax and runs on sm_70 too (its mode-2
+// path), so it is the kernel whenever the head grouping and dim fit it (qsa_tc_ok), unless the layer's K/V keeps pages in
+// host memory through this prompt (fn_layers.hpp). The plans counted 8-byte (general plan) or 4-byte (sized plan, any card
+// without mma.m16n8) scores on sm_70 for a buffer the prompt never allocates: 2 x V100 16 GB, Qwen4 16/2 heads, a
+// 2048-query block, 513 MB a card in the arena the plan sizes.
+inline size_t qsa_score_elem_bytes(bool qsa_active, bool tc_ok, bool kv_host_stays) { return qsa_active && (!tc_ok || kv_host_stays) ? 4 : 0; }
 // where the next prompt's state is kept: kTail before this prompt's end, when the new part is at least 2 x kTail
 inline int snapshot_at(int prompt, int reused, int tail) { return prompt >= reused + 2 * tail ? prompt - tail : 0; }
 // --prompt-cache, chat prompts (turn chunks, the rule of the qwen35 CUDA and Metal engines). The prefill kernels are not
