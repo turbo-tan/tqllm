@@ -69,6 +69,12 @@ int main() {
     check(join(all_ids) == "7 0 6 1 8 ", "Specials::all with offsets: both added tokens matched: " + join(all_ids));
     const std::vector<std::pair<uint32_t, uint32_t>> want_all = {{0, 4}, {4, 5}, {5, 12}, {12, 13}, {13, 15}};
     check(off_all == want_all, "Specials::all: byte ranges per id");
+    // piece(): the vocabulary text of control / user-defined tokens too (they live in the special map, not the piece table).
+    // tqserve renders {{ bos_token }} with piece(bos_id); "" for a control BOS dropped BOS from every Gemma 4 chat prompt.
+    check(t.piece(7) == "[D] ", "piece() of a control token: '" + t.piece(7) + "'");
+    check(t.piece(6) == "<|sep|>", "piece() of a user-defined token: '" + t.piece(6) + "'");
+    check(t.piece(0) == "a" && t.piece(99999999).empty(), "piece() of a normal token / an id outside the vocabulary");
+    check(join(t.encode(t.piece(7) + "a")) == "7 0 ", "piece(id) encodes back to id");
     std::remove(path.c_str()); rmdir(dir.c_str());
     std::cout << (failures ? "tokenizer specials: FAILED\n" : "tokenizer specials: OK\n");
     return failures ? 1 : 0;

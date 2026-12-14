@@ -33,7 +33,12 @@ public:
     bool add_bos() const { return add_bos_; }
     // the vocabulary text of a token ("<bos>" for Gemma's BOS), "" for an id outside it: the bos_token / eos_token a
     // chat template is rendered with
-    std::string piece(uint32_t id) const { return id < id_to_piece_.size() ? id_to_piece_[id] : std::string(); }
+    std::string piece(uint32_t id) const {
+        if (id < id_to_piece_.size() && !id_to_piece_[id].empty()) return id_to_piece_[id];
+        for (const auto & [text, sid] : special_to_id_)  // control / user-defined tokens are only in the special map
+            if (sid == id) return text;
+        return {};
+    }
     // end of generation: EOS, or the GGUF's end-of-turn / end-of-message ids when it names them (GLM ends a turn with
     // <|user|> / <|observation|>, not its EOS)
     bool is_eog(uint32_t id) const { return id == eos_id_ || id == eot_id_ || id == eom_id_; }
