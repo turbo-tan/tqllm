@@ -59,6 +59,12 @@ void ds41_sparse_attn_sink_batch(const float * q, const float * win_kv, const fl
 void ds41_commit_win_kv(const float * chunk_kv, float * win_kv, uint32_t pos0, uint32_t n, uint32_t win_size,
                         uint32_t kd, cudaStream_t s);
 
+void ds41_snapshot_win_kv(const float * win_kv, float * bak, uint32_t pos0, uint32_t n, uint32_t win_size, uint32_t kd,
+                          cudaStream_t s);
+
+void ds41_restore_win_kv(const float * bak, float * win_kv, uint32_t pos0, uint32_t k, uint32_t n, uint32_t win_size,
+                         uint32_t kd, cudaStream_t s);
+
 void ds41_route_sqrtsoftplus(const float * logits, const float * bias, uint32_t n_exp, uint32_t k, bool norm,
                              float scale, int32_t * ids_out, float * weights_out, cudaStream_t s, uint32_t n = 1);
 

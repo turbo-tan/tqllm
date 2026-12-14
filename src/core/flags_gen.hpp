@@ -22,6 +22,7 @@ inline constexpr Flag ALL[] = {
     {"TQLLM_GLM_EXPERTS", Kind::User, "-", "GLM-5.3-Flash: packed expert file (glm-pack-experts MODEL.gguf OUT.tqfnexp) for the expert banks: a bank miss copies the expert instead of repacking it; the engine page-locks it when it is at most half the host RAM, which also lets it prefetch (TQLLM_GLM_EXPERT_PF); a bigger file copies misses through pinned staging", ""},
     {"TQLLM_DS41_EXPERT_SLOTS", Kind::User, "0", "DeepSeek-V4.1-Flash-1214: keep this many routed experts per MoE layer in a MixedExpertCache bank (0: auto-fit full resident or bank within available memory)", ""},
     {"TQLLM_DS41_EXPERT_BUDGET_MB", Kind::User, "auto", "DeepSeek-V4.1-Flash-1214: device MiB budget for MixedExpertCache expert banks; forces banked mode when set", ""},
+    {"TQLLM_DS41_DRAFT", Kind::User, "1", "DeepSeek-V4.1-Flash-1214: enable SuffixCopy n-gram drafting with batched verify/commit in greedy decode (0 disables)", ""},
     {"TQLLM_DEBUG_DRAFT", Kind::Retired, "-", "removed", "TQLLM_DEBUG=draft"},
     {"TQLLM_DFLASH", Kind::Retired, "-", "removed", "-md / --model-draft FILE"},
     {"TQLLM_DRAFT_D", Kind::Retired, "-", "removed", "tqserve --draft-max N"},

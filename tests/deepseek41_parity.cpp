@@ -467,6 +467,67 @@ int main() {
         check(worst < tol_p, label_p + " max_abs_diff=" + std::to_string(worst) + " < " + std::to_string(tol_p));
         std::cout << label_p << ": worst_logit_diff=" << worst << " (greedy match)\n";
     }
+
+    // Verify batched verify() + commit(k) rollback bit-equivalence across win_kv and comp_kv_state
+    for (const auto & [path_v, tol_v, label_v] :
+         std::vector<std::tuple<std::string, float, std::string>>{{f32_path, 1e-2f, "verify_commit_f32_5l"},
+                                                                 {q_path, 5e-2f, "verify_commit_bank6"}}) {
+        if (label_v == "verify_commit_f32_5l") unsetenv("TQLLM_DS41_EXPERT_SLOTS");
+        else setenv("TQLLM_DS41_EXPERT_SLOTS", "6", 1);
+
+        const std::vector<uint32_t> blk = {1, 5, 12, 3};  // <= sliding_window (4 in f32_5l)
+        tqllm::DeepSeek41Cpu cpu_full(path_v);
+        std::vector<uint32_t> exp_blk(blk.size());
+        for (size_t i = 0; i < blk.size(); ++i) exp_blk[i] = cpu_full.greedy_next(blk[i]);
+
+        auto gpu = tqllm::make_deepseek41_engine(path_v, "", 64);
+        std::vector<uint32_t> got_blk(blk.size());
+        gpu->verify(blk.data(), int(blk.size()), 0, got_blk.data());
+        check(got_blk == exp_blk, label_v + " verify next array match");
+        gpu->commit(3);  // keep {1, 5, 12}, roll back {3} (splits ratio=2 boundary!)
+
+        tqllm::DeepSeek41Cpu cpu_kept(path_v);
+        cpu_kept.step(1, false);
+        cpu_kept.step(5, false);
+        cpu_kept.step(12, false);
+        const std::vector<uint32_t> tail = {9, 14, 2};
+        float worst = 0.f;
+        for (size_t i = 0; i < tail.size(); ++i) {
+            const auto c_log = cpu_kept.step(tail[i], true);
+            const uint32_t c_tok = static_cast<uint32_t>(std::max_element(c_log.begin(), c_log.end()) - c_log.begin());
+            const uint32_t g_tok = gpu->step(tail[i], uint32_t(3 + i), true, nullptr);
+            std::vector<float> g_log(cpu_kept.config().vocab_size);
+            cudaMemcpy(g_log.data(), gpu->logits(), g_log.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            for (size_t j = 0; j < c_log.size(); ++j) worst = std::max(worst, std::fabs(c_log[j] - g_log[j]));
+            check(g_tok == c_tok, label_v + " post-commit step " + std::to_string(i));
+        }
+        check(worst < tol_v, label_v + " max_abs_diff=" + std::to_string(worst) + " < " + std::to_string(tol_v));
+        std::cout << label_v << ": worst_logit_diff=" << worst << " (rollback exact)\n";
+    }
+
+    // Verify SuffixCopy drafting inside spec_begin / spec_advance / spec_finish matches CPU greedy
+    {
+        setenv("TQLLM_DS41_EXPERT_SLOTS", "6", 1);
+        const std::vector<uint32_t> prm = {0, 3, 7, 11};
+        tqllm::DeepSeek41Cpu cpu(q_path);
+        uint32_t tk = 0;
+        for (uint32_t p : prm) tk = cpu.greedy_next(p);
+        std::vector<uint32_t> exp{tk};
+        for (int i = 1; i < 40; ++i) {
+            tk = cpu.greedy_next(tk);
+            exp.push_back(tk);
+        }
+
+        auto gpu = tqllm::make_deepseek41_engine(q_path, "", 64);
+        gpu->set_ignore_eos(true);
+        gpu->spec_begin(prm, 40, 0);
+        while (gpu->spec_advance()) {}
+        uint64_t stats[5]{};
+        const auto out = gpu->spec_finish(stats);
+        check(out == exp, "spec_suffix_copy exact match");
+        std::cout << "spec_suffix_copy: steps=" << stats[0] << " drafted=" << stats[1]
+                  << " accepted=" << stats[2] << "\n";
+    }
     unsetenv("TQLLM_DS41_EXPERT_SLOTS");
 
     std::filesystem::remove_all(dir);

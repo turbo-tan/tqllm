@@ -17,6 +17,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQLLM_GLM_EXPERTS` | - | GLM-5.3-Flash: packed expert file (glm-pack-experts MODEL.gguf OUT.tqfnexp) for the expert banks: a bank miss copies the expert instead of repacking it; the engine page-locks it when it is at most half the host RAM, which also lets it prefetch (TQLLM_GLM_EXPERT_PF); a bigger file copies misses through pinned staging |  |
 | `TQLLM_DS41_EXPERT_SLOTS` | 0 | DeepSeek-V4.1-Flash-1214: keep this many routed experts per MoE layer in a MixedExpertCache bank (0: auto-fit full resident or bank within available memory) |  |
 | `TQLLM_DS41_EXPERT_BUDGET_MB` | auto | DeepSeek-V4.1-Flash-1214: device MiB budget for MixedExpertCache expert banks; forces banked mode when set |  |
+| `TQLLM_DS41_DRAFT` | 1 | DeepSeek-V4.1-Flash-1214: enable SuffixCopy n-gram drafting with batched verify/commit in greedy decode (0 disables) |  |
 | `TQFN_ARENA_MB` | - | MB: Flash-Next scratch arena size instead of the measured rule (the high-water mark is printed at exit) |  |
 | `TQFN_CPU_MISS` | 0 | N: compute up to N missed experts per layer call on the CPU instead of copying them to the GPU (default on small cards with non-trellis expert formats: min(15, cores / 2 - 1); GGML_TQT opt-in via explicit N > 0; else off) |  |
 | `TQFN_DENSE_INT8` | 0 | 1 / 2: int8 activations for the dense prefill projections (per-32 / per-token scales); 0 = fp16 (exact path) |  |
@@ -110,6 +111,7 @@ Generated from `config/debug_keys.yaml`.
 | `dflash_warm_tokens` | N | tqmlx-dflash bench: warm-up runs stop after N tokens |
 | `draft` |  | first draft / accept decisions |
 | `ds41_dump` |  | DeepSeek-V4.1: per-stage tensor sums for parity checks against CPU reference |
+| `ds41_prof` |  | DeepSeek-V4.1: per-stage CUDA event latency breakdown for single-token decode |
 | `nax_col_rm` | R | nax_affine_col 2-16 rows: use the old R-row tile kernel (2, 4 or 8; each tile rereads the weights) instead of nax_col_rows |
 | `dfhostwalk` |  | Qwen4 DFlash2 greedy tree: walk acceptance on the host before queuing the next draft (old order, A/B aid) |
 | `dftree` | NxK | Qwen4 DFlash2 greedy: pin every draft tree to N nodes, K children (0 = chain); timing experiments |

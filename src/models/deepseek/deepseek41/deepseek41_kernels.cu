@@ -489,6 +489,26 @@ __global__ void commit_win_kv_k(const float * __restrict__ chunk_kv, float * __r
     win_kv[size_t(slot) * kd + d] = chunk_kv[size_t(local_t) * kd + d];
 }
 
+__global__ void snapshot_win_kv_k(const float * __restrict__ win_kv, float * __restrict__ bak, uint32_t pos0,
+                                  uint32_t cnt, uint32_t win_size, uint32_t kd) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= cnt * kd) return;
+    const uint32_t local_t = idx / kd;
+    const uint32_t d = idx % kd;
+    const uint32_t slot = (pos0 + local_t) % win_size;
+    bak[size_t(local_t) * kd + d] = win_kv[size_t(slot) * kd + d];
+}
+
+__global__ void restore_win_kv_k(const float * __restrict__ bak, float * __restrict__ win_kv, uint32_t pos0, uint32_t k,
+                                 uint32_t cnt, uint32_t win_size, uint32_t kd) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= cnt * kd) return;
+    const uint32_t local_t = k + idx / kd;
+    const uint32_t d = idx % kd;
+    const uint32_t slot = (pos0 + local_t) % win_size;
+    win_kv[size_t(slot) * kd + d] = bak[size_t(local_t) * kd + d];
+}
+
 __global__ void route_sqrtsoftplus_k(const float * __restrict__ logits, const float * __restrict__ bias,
                                      uint32_t n_exp, uint32_t k, bool norm, float scale,
                                      int32_t * __restrict__ ids_out, float * __restrict__ weights_out) {
@@ -821,6 +841,22 @@ void ds41_commit_win_kv(const float * chunk_kv, float * win_kv, uint32_t pos0, u
     const uint32_t total = cnt * kd;
     commit_win_kv_k<<<(total + 255) / 256, 256, 0, s>>>(chunk_kv, win_kv, pos0, t0, cnt, win_size, kd);
     ck_launch("ds41_commit_win_kv");
+}
+
+void ds41_snapshot_win_kv(const float * win_kv, float * bak, uint32_t pos0, uint32_t n, uint32_t win_size, uint32_t kd,
+                          cudaStream_t s) {
+    if (n == 0 || win_size == 0) return;
+    const uint32_t total = n * kd;
+    snapshot_win_kv_k<<<(total + 255) / 256, 256, 0, s>>>(win_kv, bak, pos0, n, win_size, kd);
+    ck_launch("ds41_snapshot_win_kv");
+}
+
+void ds41_restore_win_kv(const float * bak, float * win_kv, uint32_t pos0, uint32_t k, uint32_t n, uint32_t win_size,
+                         uint32_t kd, cudaStream_t s) {
+    if (k >= n || win_size == 0) return;
+    const uint32_t total = (n - k) * kd;
+    restore_win_kv_k<<<(total + 255) / 256, 256, 0, s>>>(bak, win_kv, pos0, k, n - k, win_size, kd);
+    ck_launch("ds41_restore_win_kv");
 }
 
 void ds41_route_sqrtsoftplus(const float * logits, const float * bias, uint32_t n_exp, uint32_t k, bool norm,
