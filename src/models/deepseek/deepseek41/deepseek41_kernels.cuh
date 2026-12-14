@@ -78,4 +78,8 @@ void ds41_swiglu_clamp_bf16(const __nv_bfloat16 * gate, const __nv_bfloat16 * up
 void ds41_expert_mv_f32(const float * exps, const __half * x, __nv_bfloat16 * y, int rows, int cols,
                         const int * ids, int topk, bool per_expert_input, cudaStream_t s);
 
+void ds41_pack_strided_h(const __half * src, __half * dst, uint32_t n, uint32_t cols, uint32_t lds, cudaStream_t s);
+
+void ds41_unpack_strided_f32(const float * src, float * dst, uint32_t n, uint32_t cols, uint32_t ldd, cudaStream_t s);
+
 }  // namespace tqllm_cuda

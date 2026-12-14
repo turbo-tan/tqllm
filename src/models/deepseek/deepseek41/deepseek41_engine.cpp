@@ -445,8 +445,10 @@ private:
     Buf d_comp_ckv_, d_comp_cgate_, d_topk_batch_;
     Buf d_iq_, d_iq_h_, d_iw_, d_idx_scores_, d_idx_scratch_;
     Buf d_o_, d_o_h_, d_o_lora_, d_o_lora_h_, d_sub_out_;
+    Buf d_o_grp_h_, d_o_lora_grp_;
     Buf d_ekv_, d_ple_, d_ple_h_;
     Buf d_router_logits_, d_exp_ids_, d_exp_w_, d_slots_;
+    Buf dedup_gu_, dedup_dn_, d_dedup_slots_, slot_iota_;
     Buf moe_counts_, moe_groups_, mq_x_, mq_a_, mq_tiles_;
     Buf ye_g_, ye_u_, yd_, exp_act_, sh_g_, sh_u_, sh_act_, sh_out_;
     Buf logits_, amax_, d_verify_next_, bf_scratch_, f32_scratch_, mv_partial_, wdq_;
@@ -486,7 +488,7 @@ private:
                 maps_.push_back(std::make_unique<MappedGguf>(f));
                 map_of_[f] = maps_.back().get();
             }
-            if (name.find("_exps.weight") != std::string::npos || name == "per_layer_token_embd.weight") {
+            if ((prewarm_ <= 0 && name.find("_exps.weight") != std::string::npos) || name == "per_layer_token_embd.weight") {
                 map_of_.at(f)->advise_random(name);
             }
         }
@@ -877,6 +879,12 @@ private:
                         for (auto & mp : maps_) mp->release_pages();
                     }
                 }
+                for (const auto & [tname, tmeta] : meta_.tensors) {
+                    if (tname.find("_exps.weight") != std::string::npos) {
+                        const std::string f = tmeta.file.empty() ? meta_.path : tmeta.file;
+                        map_of_.at(f)->advise_random(tname);
+                    }
+                }
             }
             pf_hist_.assign(nl, {});
             pf_ = !dump_;
@@ -930,6 +938,9 @@ private:
         d_o_lora_ = Buf(size_t(B) * o_mid * sizeof(float));
         d_o_lora_h_ = Buf(size_t(B) * o_mid * sizeof(__half));
         d_sub_out_ = Buf(size_t(B) * H * sizeof(float));
+        const uint32_t o_in_alloc = (cfg_.head_count / cfg_.o_group_count) * cfg_.key_length;
+        d_o_grp_h_ = Buf(size_t(B) * o_in_alloc * sizeof(__half));
+        d_o_lora_grp_ = Buf(size_t(B) * cfg_.o_lora_rank * sizeof(float));
 
         if (cfg_.has_engram()) {
             const uint32_t ple_cols = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
@@ -943,6 +954,17 @@ private:
         d_exp_ids_ = Buf(size_t(B) * cfg_.expert_used_count * sizeof(int32_t));
         d_exp_w_ = Buf(size_t(B) * cfg_.expert_used_count * sizeof(float));
         d_slots_ = Buf(size_t(B) * cfg_.expert_used_count * sizeof(int32_t));
+        const size_t dedup_max = size_t(std::max<uint32_t>(1, kVerifyCap)) * cfg_.expert_used_count;
+        dedup_gu_ = Buf(dedup_max * size_t(tqllm_cuda::kDedupStride) * sizeof(int));
+        dedup_dn_ = Buf(dedup_max * size_t(tqllm_cuda::kDedupStride) * sizeof(int));
+        d_dedup_slots_ = Buf(dedup_max * sizeof(int));
+        slot_iota_ = Buf(size_t(cfg_.expert_count) * sizeof(int));
+        {
+            std::vector<int> iota_h(size_t(cfg_.expert_count));
+            std::iota(iota_h.begin(), iota_h.end(), 0);
+            ck(cudaMemcpyAsync(slot_iota_.p, iota_h.data(), iota_h.size() * sizeof(int), cudaMemcpyHostToDevice,
+                               stream_));
+        }
         moe_counts_ = Buf(size_t(cfg_.expert_count) * sizeof(int));
         moe_groups_ = Buf(size_t(cfg_.expert_count) * B * sizeof(int));
         mq_x_ = Buf(tqllm_cuda::mmq_act_bytes(int(B), int(H)));
@@ -1426,6 +1448,16 @@ private:
                          bf16 * y_u, __half * act_w, bf16 * y_d, int wv_toks, const int * d_ids_w, float clamp_exp) {
         const int K = int(cfg_.expert_used_count), fe = int(cfg_.expert_ff), H = int(cfg_.embedding_length);
         const int A = wv_toks * K;
+        if (wv_toks <= int(kVerifyCap) && A <= 1024 && g.fmt == u.fmt && g.fmt->has_expert_dedup() &&
+            dn.fmt->has_expert_dedup()) {
+            int * gu = dedup_gu_.as<int>(), * dn_map = dedup_dn_.as<int>();
+            tqllm_cuda::moe_dedup_maps(d_ids_w, slot_iota_.as<int>(), A, K, d_dedup_slots_.as<int>(), gu, dn_map, A,
+                                       stream_);
+            g.fmt->expert_matvec_dedup2(g, u, xh_w, y_g, y_u, fe, gu, A, stream_);
+            tqllm_cuda::ds41_swiglu_clamp_bf16(y_g, y_u, act_w, uint32_t(A * fe), clamp_exp, stream_);
+            dn.fmt->expert_matvec_dedup(dn, act_w, y_d, H, dn_map, A, stream_);
+            return;
+        }
         const int * counts = moe_counts_.as<int>(), * groups = moe_groups_.as<int>();
         tqllm_cuda::moe_group(d_ids_w, moe_counts_.as<int>(), moe_groups_.as<int>(), slots_cnt, wv_toks, K, stream_);
         std::vector<int> ch;
@@ -1662,8 +1694,17 @@ private:
             const uint32_t o_in = (cfg_.head_count / cfg_.o_group_count) * kd;
             tqllm_cuda::common::f32_to_half(d_o_.as<float>(), d_o_h_.as<__half>(), int(n * q_dim), stream_);
             for (uint32_t g = 0; g < cfg_.o_group_count; ++g) {
-                mv_ex(Y.wo_a[g], d_o_.as<float>() + size_t(g) * o_in, d_o_h_.as<__half>() + size_t(g) * o_in,
-                      d_o_lora_.as<float>() + size_t(g) * cfg_.o_lora_rank, int(n), int(q_dim), int(o_mid));
+                if (Y.wo_a[g].m.fmt) {
+                    tqllm_cuda::ds41_pack_strided_h(d_o_h_.as<__half>() + size_t(g) * o_in, d_o_grp_h_.as<__half>(), n,
+                                                    o_in, q_dim, stream_);
+                    mv_ex(Y.wo_a[g], nullptr, d_o_grp_h_.as<__half>(), d_o_lora_grp_.as<float>(), int(n));
+                    tqllm_cuda::ds41_unpack_strided_f32(d_o_lora_grp_.as<float>(),
+                                                        d_o_lora_.as<float>() + size_t(g) * cfg_.o_lora_rank, n,
+                                                        cfg_.o_lora_rank, o_mid, stream_);
+                } else {
+                    mv_ex(Y.wo_a[g], d_o_.as<float>() + size_t(g) * o_in, d_o_h_.as<__half>() + size_t(g) * o_in,
+                          d_o_lora_.as<float>() + size_t(g) * cfg_.o_lora_rank, int(n), int(q_dim), int(o_mid));
+                }
             }
             tqllm_cuda::common::f32_to_half(d_o_lora_.as<float>(), d_o_lora_h_.as<__half>(), int(n * o_mid), stream_);
             mv_ex(Y.wo_b, d_o_lora_.as<float>(), d_o_lora_h_.as<__half>(), d_sub_out_.as<float>(), int(n));

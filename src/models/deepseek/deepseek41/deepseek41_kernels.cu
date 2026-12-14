@@ -885,4 +885,32 @@ void ds41_expert_mv_f32(const float * exps, const __half * x, __nv_bfloat16 * y,
     ck_launch("ds41_expert_mv_f32");
 }
 
+__global__ void pack_strided_h_k(const __half * src, __half * dst, uint32_t n, uint32_t cols, uint32_t lds) {
+    const uint64_t idx = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t total = uint64_t(n) * cols;
+    if (idx >= total) return;
+    const uint32_t t = uint32_t(idx / cols), c = uint32_t(idx % cols);
+    dst[idx] = src[uint64_t(t) * lds + c];
+}
+
+__global__ void unpack_strided_f32_k(const float * src, float * dst, uint32_t n, uint32_t cols, uint32_t ldd) {
+    const uint64_t idx = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t total = uint64_t(n) * cols;
+    if (idx >= total) return;
+    const uint32_t t = uint32_t(idx / cols), c = uint32_t(idx % cols);
+    dst[uint64_t(t) * ldd + c] = src[idx];
+}
+
+void ds41_pack_strided_h(const __half * src, __half * dst, uint32_t n, uint32_t cols, uint32_t lds, cudaStream_t s) {
+    const uint64_t total = uint64_t(n) * cols;
+    pack_strided_h_k<<<unsigned((total + 255) / 256), 256, 0, s>>>(src, dst, n, cols, lds);
+    ck_launch("ds41_pack_strided_h");
+}
+
+void ds41_unpack_strided_f32(const float * src, float * dst, uint32_t n, uint32_t cols, uint32_t ldd, cudaStream_t s) {
+    const uint64_t total = uint64_t(n) * cols;
+    unpack_strided_f32_k<<<unsigned((total + 255) / 256), 256, 0, s>>>(src, dst, n, cols, ldd);
+    ck_launch("ds41_unpack_strided_f32");
+}
+
 }  // namespace tqllm_cuda

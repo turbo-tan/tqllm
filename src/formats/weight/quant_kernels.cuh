@@ -29,7 +29,7 @@ constexpr int kDedupCols = 8, kDedupStride = 2 + 2 * kDedupCols;
 constexpr int kDedupGridGroups = 128;
 // u4h family members with a dedup kernel (k_expert_matvec_dedup / _dedup2)
 inline bool k_expert_dedup_fmt(int fmt) {
-    return fmt == 0 || fmt == 1 || fmt == 2 || (fmt >= 4 && fmt <= 7) || fmt == 10 || fmt == 12 || (fmt >= 13 && fmt <= 19);
+    return fmt == 0 || fmt == 1 || fmt == 2 || (fmt >= 4 && fmt <= 19);
 }
 void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const __half * x, __nv_bfloat16 * y,
                            int rows, int cols, const int * dmap, int groups, cudaStream_t stream);
