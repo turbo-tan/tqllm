@@ -155,6 +155,8 @@ public:
         dump_ = tqllm::debug_on("ds41_dump");
         prof_ = tqllm::debug_on("ds41_prof");
         if (const char * d = std::getenv("TQLLM_DS41_DRAFT")) draft_ = (std::atoi(d) != 0);
+        if (const char * v = std::getenv("TQLLM_DS41_NVFP4")) nvfp4_ = std::atoi(v);
+        if (const char * v = std::getenv("TQLLM_DS41_PREWARM")) prewarm_ = std::max(0, std::atoi(v));
 
         open_maps();
         load();
@@ -448,6 +450,7 @@ private:
     Buf moe_counts_, moe_groups_, mq_x_, mq_a_, mq_tiles_;
     Buf ye_g_, ye_u_, yd_, exp_act_, sh_g_, sh_u_, sh_act_, sh_out_;
     Buf logits_, amax_, d_verify_next_, bf_scratch_, f32_scratch_, mv_partial_, wdq_;
+    Buf nvf4_tmp_h_, nvf4_tmp_f_;
     Buf d_cos_base_, d_sin_base_, d_cos_yarn_, d_sin_yarn_;
     size_t max_mv_elems_ = 0;
     size_t max_wdq_elems_ = 0;
@@ -467,6 +470,8 @@ private:
     uint32_t verified_pos_ = 0;
     bool can_commit_ = false;
     bool draft_ = true;
+    int nvfp4_ = 1;
+    int prewarm_ = 0;
     bool prof_ = false;
     bool dump_ = false;
     bool ignore_eos_ = false;
@@ -524,12 +529,58 @@ private:
     }
 
     M mat_slice(const std::string & n, int rows, int cols, uint32_t ggml_type, const char * raw_ptr, size_t raw_bytes) {
-        (void) n;
         M r;
         r.rows = rows;
         r.cols = cols;
         const WeightFormat * wf = (ggml_type == GGML_F32 || rows <= kSmallRows) ? nullptr : weight_format(ggml_type);
-        if (wf) {
+        const WeightFormat * nvf4_wf = nvfp4_ > 0 ? weight_format(1018) : nullptr;
+        const bool want_nvf4 = nvf4_wf && ggml_type != GGML_F32 && rows > kSmallRows && cols >= 64 && (cols % 64) == 0 &&
+                               (nvfp4_ == 1 || n != "output.weight");
+        if (want_nvf4) {
+            const size_t elems = size_t(rows) * size_t(cols);
+            const size_t need_h = elems * sizeof(__half);
+            if (need_h > nvf4_tmp_h_.bytes) nvf4_tmp_h_ = Buf(need_h);
+            bool ok_h = false;
+            if (wf) {
+                try {
+                    std::vector<Buf> tmp_owned;
+                    std::vector<char> raw(raw_ptr, raw_ptr + raw_bytes);
+                    Mat lm = wf->load(raw, rows, cols, [&](const void * h, size_t s) -> const void * {
+                        tmp_owned.emplace_back(s);
+                        ck(cudaMemcpyAsync(tmp_owned.back().p, h, s, cudaMemcpyHostToDevice, stream_));
+                        ck(cudaStreamSynchronize(stream_));
+                        return tmp_owned.back().p;
+                    }, stream_);
+                    if (lm.fmt && lm.fmt->basis() == Basis::Plain) {
+                        lm.fmt->dequant_h(lm, nvf4_tmp_h_.as<__half>(), stream_);
+                        ck(cudaStreamSynchronize(stream_));
+                        ok_h = true;
+                    }
+                } catch (const std::exception &) {
+                    ok_h = false;
+                }
+            } else {
+                std::vector<float> vf(elems, 0.0f);
+                dequantize_host(ggml_type, raw_ptr, vf.data(), int64_t(elems));
+                if (elems * sizeof(float) > nvf4_tmp_f_.bytes) nvf4_tmp_f_ = Buf(elems * sizeof(float));
+                ck(cudaMemcpyAsync(nvf4_tmp_f_.p, vf.data(), elems * sizeof(float), cudaMemcpyHostToDevice, stream_));
+                tqllm_cuda::common::f32_to_half(nvf4_tmp_f_.as<float>(), nvf4_tmp_h_.as<__half>(), elems, stream_);
+                ok_h = true;
+            }
+            if (ok_h) {
+                const size_t code_b = size_t(rows) * nvf4_wf->row_bytes(cols);
+                const size_t aux_b = size_t(rows) * nvf4_wf->aux_row_bytes(cols);
+                owned_.emplace_back(code_b);
+                void * nv_p = owned_.back().p;
+                owned_.emplace_back(aux_b);
+                void * nv_aux = owned_.back().p;
+                tqllm_cuda::nvf4_quantize_h(nvf4_tmp_h_.as<__half>(), rows, cols,
+                                            static_cast<uint8_t *>(nv_p), nv_aux, stream_);
+                r.m = Mat{nv_p, 1018, rows, cols, nv_aux, nvf4_wf};
+                tqllm::tile_dense(r.m, stream_);
+            }
+        }
+        if (!r.m.fmt && wf) {
             try {
                 std::vector<char> raw(raw_ptr, raw_ptr + raw_bytes);
                 Mat lm = wf->load(raw, rows, cols, [this](const void * h, size_t s) { return put(h, s); }, stream_);
@@ -777,6 +828,8 @@ private:
 
         out_norm_ = vec("output_norm.weight");
         out_ = mat("output.weight");
+        nvf4_tmp_h_ = Buf();
+        nvf4_tmp_f_ = Buf();
         for (auto & mp : maps_) mp->release_pages();
 
         if (bank_mode_) {
@@ -813,6 +866,18 @@ private:
             bank_->set_layer_slots(caps);
             ck(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
             bank_->set_miss_stream(copy_);
+            if (prewarm_ > 0) {
+                for (uint32_t l = 0; l < nl; ++l) {
+                    const int kw = std::min(prewarm_, caps[l]);
+                    std::vector<int> ids(static_cast<size_t>(kw), 0);
+                    std::iota(ids.begin(), ids.end(), 0);
+                    bank_->prepare(int(l), ids);
+                    ck(cudaStreamSynchronize(stream_));
+                    if ((l & 3u) == 3u) {
+                        for (auto & mp : maps_) mp->release_pages();
+                    }
+                }
+            }
             pf_hist_.assign(nl, {});
             pf_ = !dump_;
         }
@@ -1254,8 +1319,22 @@ private:
                 ck(cudaEventRecord(ev_route_, stream_));
             }
             // Run shared expert first so in bank_mode_ it overlaps ev_route_ + bank prepare/misses on stream_
-            mv(Y.sh_gate, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), sh_g_.as<float>());
-            mv(Y.sh_up, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), sh_u_.as<float>());
+            if (Y.sh_gate.m.fmt && Y.sh_up.m.fmt && Y.sh_gate.cols == Y.sh_up.cols) {
+                bool dt_a = false, dt_b = false;
+                const int fa = Y.sh_gate.m.fmt->pair_matvec_id(dt_a), fb = Y.sh_up.m.fmt->pair_matvec_id(dt_b);
+                if (fa < 0 || fa != fb || dt_a != dt_b ||
+                    !tqllm_cuda::u4h_pair_matvec_f32(fa, dt_a, static_cast<const uint8_t *>(Y.sh_gate.m.p), Y.sh_gate.m.aux,
+                                                     Y.sh_gate.rows, sh_g_.as<float>(),
+                                                     static_cast<const uint8_t *>(Y.sh_up.m.p), Y.sh_up.m.aux,
+                                                     Y.sh_up.rows, sh_u_.as<float>(),
+                                                     d_x_norm_h_.as<__half>(), Y.sh_gate.cols, 1, stream_)) {
+                    mv(Y.sh_gate, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), sh_g_.as<float>());
+                    mv(Y.sh_up, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), sh_u_.as<float>());
+                }
+            } else {
+                mv(Y.sh_gate, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), sh_g_.as<float>());
+                mv(Y.sh_up, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), sh_u_.as<float>());
+            }
             tqllm_cuda::ds41_swiglu_clamp_f32(sh_g_.as<float>(), sh_u_.as<float>(), sh_act_.as<__half>(),
                                               sh_g_.as<float>(), cfg_.shared_ff, cfg_.swiglu_clamp_shexp[l], stream_);
             mv(Y.sh_down, sh_g_.as<float>(), sh_act_.as<__half>(), sh_out_.as<float>());
@@ -1614,8 +1693,22 @@ private:
                 ck(cudaEventRecord(ev_route_, stream_));
             }
             // Queue shared expert before bank prepare/miss overlap
-            mv_ex(Y.sh_gate, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), sh_g_.as<float>(), int(n));
-            mv_ex(Y.sh_up, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), sh_u_.as<float>(), int(n));
+            if (n <= 8 && Y.sh_gate.m.fmt && Y.sh_up.m.fmt && Y.sh_gate.cols == Y.sh_up.cols) {
+                bool dt_a = false, dt_b = false;
+                const int fa = Y.sh_gate.m.fmt->pair_matvec_id(dt_a), fb = Y.sh_up.m.fmt->pair_matvec_id(dt_b);
+                if (fa < 0 || fa != fb || dt_a != dt_b ||
+                    !tqllm_cuda::u4h_pair_matvec_f32(fa, dt_a, static_cast<const uint8_t *>(Y.sh_gate.m.p), Y.sh_gate.m.aux,
+                                                     Y.sh_gate.rows, sh_g_.as<float>(),
+                                                     static_cast<const uint8_t *>(Y.sh_up.m.p), Y.sh_up.m.aux,
+                                                     Y.sh_up.rows, sh_u_.as<float>(),
+                                                     d_x_norm_h_.as<__half>(), Y.sh_gate.cols, int(n), stream_)) {
+                    mv_ex(Y.sh_gate, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), sh_g_.as<float>(), int(n));
+                    mv_ex(Y.sh_up, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), sh_u_.as<float>(), int(n));
+                }
+            } else {
+                mv_ex(Y.sh_gate, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), sh_g_.as<float>(), int(n));
+                mv_ex(Y.sh_up, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), sh_u_.as<float>(), int(n));
+            }
             tqllm_cuda::ds41_swiglu_clamp_f32(sh_g_.as<float>(), sh_u_.as<float>(), sh_act_.as<__half>(),
                                               sh_g_.as<float>(), n * cfg_.shared_ff, cfg_.swiglu_clamp_shexp[l], stream_);
             mv_ex(Y.sh_down, sh_g_.as<float>(), sh_act_.as<__half>(), sh_out_.as<float>(), int(n));

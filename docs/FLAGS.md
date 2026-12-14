@@ -18,6 +18,8 @@ command-line options (`docs/CONFIG.md`).
 | `TQLLM_DS41_EXPERT_SLOTS` | 0 | DeepSeek-V4.1-Flash-1214: keep this many routed experts per MoE layer in a MixedExpertCache bank (0: auto-fit full resident or bank within available memory) |  |
 | `TQLLM_DS41_EXPERT_BUDGET_MB` | auto | DeepSeek-V4.1-Flash-1214: device MiB budget for MixedExpertCache expert banks; forces banked mode when set |  |
 | `TQLLM_DS41_DRAFT` | 1 | DeepSeek-V4.1-Flash-1214: enable SuffixCopy n-gram drafting with batched verify/commit in greedy decode (0 disables) |  |
+| `TQLLM_DS41_NVFP4` | 1 | DeepSeek-V4.1-Flash-1214: repack eligible dense projections into NVF4/NVF4T (4.5 bpw NVFP4) at load time (0 disables, 2 keeps output.weight in native format) |  |
+| `TQLLM_DS41_PREWARM` | 0 | DeepSeek-V4.1-Flash-1214: sequential multi-thread prewarm of up to N routed experts per layer bank on load (0 disables) |  |
 | `TQFN_ARENA_MB` | - | MB: Flash-Next scratch arena size instead of the measured rule (the high-water mark is printed at exit) |  |
 | `TQFN_CPU_MISS` | 0 | N: compute up to N missed experts per layer call on the CPU instead of copying them to the GPU (default on small cards with non-trellis expert formats: min(15, cores / 2 - 1); GGML_TQT opt-in via explicit N > 0; else off) |  |
 | `TQFN_DENSE_INT8` | 0 | 1 / 2: int8 activations for the dense prefill projections (per-32 / per-token scales); 0 = fp16 (exact path) |  |

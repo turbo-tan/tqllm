@@ -488,6 +488,7 @@ struct Nvf4 final : WeightFormat {
         return true;
     }
     const char * name() const override { return "NVF4"; }
+    int fused_gemm_cols() const override { return 640; }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override { return gemm_ld(m, x, y, n, m.rows, s); }
     bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
         tqllm_cuda::u4h_family_gemm(16, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, ldy);
@@ -1503,9 +1504,11 @@ bool tile_dense(Mat & m, cudaStream_t s) {
     using formats::DenseTiled;
     static const DenseTiled k6t(7, "K6T", weight_format(formats::ID_K6)), k5t(6, "K5T", weight_format(formats::ID_K5)),
                             i8ht(15, "I8HT", weight_format(1000)), q8et(18, "Q8ET", weight_format(1020)),
-                            u5ht(19, "U5HT", weight_format(formats::ID_U5H)), u5st(20, "U5ST", weight_format(formats::ID_U5S));
+                            u5ht(19, "U5HT", weight_format(formats::ID_U5H)), u5st(20, "U5ST", weight_format(formats::ID_U5S)),
+                            nvf4t(16, "NVF4T", weight_format(formats::ID_NVF4));
     const DenseTiled * t = m.fmt == k6t.base ? &k6t : m.fmt == k5t.base ? &k5t : m.fmt == i8ht.base ? &i8ht
-                         : m.fmt == q8et.base ? &q8et : m.fmt == u5ht.base ? &u5ht : m.fmt == u5st.base ? &u5st : nullptr;
+                         : m.fmt == q8et.base ? &q8et : m.fmt == u5ht.base ? &u5ht : m.fmt == u5st.base ? &u5st
+                         : m.fmt == nvf4t.base ? &nvf4t : nullptr;
     if (!t || !m.p || m.rows % 16 || m.cols % 128 || !tqllm::has_mma_m16n8()) return false;  // the SIMT kernels read untiled rows
     tqllm_cuda::u4h_dense_tile(const_cast<void *>(m.p), t->id, m.rows, m.cols, s);
     tqllm_cuda::u4h_dense_tiled_tune(t->id, static_cast<const uint8_t *>(m.p), m.aux, m.rows, m.cols, s);

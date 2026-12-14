@@ -434,10 +434,12 @@ int main() {
     }
 
     // Verify quantized IQ1_M / IQ1_S / IQ2_XXS / IQ2_S / Q8_0 resident AND MixedExpertCache bank modes
+    // against unmodified CPU weights (`TQLLM_DS41_NVFP4=0`), then check NVFP4 dense repacking self-parity below.
     const std::string q_path = (dir / "quant_2l.gguf").string();
-    write_quant_2layer_model(q_path);
+    setenv("TQLLM_DS41_NVFP4", "0", 1);
     unsetenv("TQLLM_DS41_EXPERT_SLOTS");
     unsetenv("TQLLM_DS41_EXPERT_BUDGET_MB");
+    write_quant_2layer_model(q_path);
     run_parity_check(q_path, {0, 3, 7, 11}, 5e-2f, "quant_resident");
 
     setenv("TQLLM_DS41_EXPERT_SLOTS", "6", 1);
@@ -527,6 +529,54 @@ int main() {
         check(out == exp, "spec_suffix_copy exact match");
         std::cout << "spec_suffix_copy: steps=" << stats[0] << " drafted=" << stats[1]
                   << " accepted=" << stats[2] << "\n";
+    }
+
+    // Verify TQLLM_DS41_NVFP4=1 self-parity across step, prefill_state, verify+commit rollback, and spec_finish
+    {
+        setenv("TQLLM_DS41_NVFP4", "1", 1);
+        setenv("TQLLM_DS41_EXPERT_SLOTS", "6", 1);
+        const std::vector<uint32_t> prm = {0, 3, 7, 11};
+        const size_t vocab = 64;
+
+        auto ref_eng = tqllm::make_deepseek41_engine(q_path, "", 64);
+        std::vector<uint32_t> ref_out(40);
+        uint32_t tok = 0;
+        for (size_t i = 0; i < prm.size(); ++i) tok = ref_eng->step(prm[i], uint32_t(i), i + 1 == prm.size(), nullptr);
+        std::vector<float> ref_prompt_log(vocab);
+        cudaMemcpy(ref_prompt_log.data(), ref_eng->logits(), vocab * sizeof(float), cudaMemcpyDeviceToHost);
+        ref_out[0] = tok;
+        for (size_t i = 1; i < ref_out.size(); ++i) {
+            tok = ref_eng->step(tok, uint32_t(prm.size() + i - 1), true, nullptr);
+            ref_out[i] = tok;
+        }
+
+        auto batch_eng = tqllm::make_deepseek41_engine(q_path, "", 64);
+        check(batch_eng->prefill_state({0, 3, 7}, 0), "nvfp4 prefill_state");
+        const uint32_t g_tok = batch_eng->step(11, 3, true, nullptr);
+        std::vector<float> bat_log(vocab);
+        cudaMemcpy(bat_log.data(), batch_eng->logits(), vocab * sizeof(float), cudaMemcpyDeviceToHost);
+        float worst_bat = 0.f;
+        for (size_t j = 0; j < vocab; ++j) worst_bat = std::max(worst_bat, std::fabs(ref_prompt_log[j] - bat_log[j]));
+        check(g_tok == ref_out[0] && worst_bat < 5e-2f, "nvfp4 batch vs step parity");
+
+        setenv("TQLLM_DS41_DRAFT", "0", 1);
+        auto spec_ref = tqllm::make_deepseek41_engine(q_path, "", 64);
+        spec_ref->set_ignore_eos(true);
+        spec_ref->spec_begin(prm, 40, 0);
+        while (spec_ref->spec_advance()) {}
+        uint64_t sr_stats[5]{};
+        const auto sr_out = spec_ref->spec_finish(sr_stats);
+
+        setenv("TQLLM_DS41_DRAFT", "1", 1);
+        auto spec_eng = tqllm::make_deepseek41_engine(q_path, "", 64);
+        spec_eng->set_ignore_eos(true);
+        spec_eng->spec_begin(prm, 40, 0);
+        while (spec_eng->spec_advance()) {}
+        uint64_t stats[5]{};
+        const auto spec_out = spec_eng->spec_finish(stats);
+        check(spec_out == sr_out, "nvfp4 spec_finish exact match");
+        std::cout << "nvfp4_self_parity: worst_bat=" << worst_bat << " spec_steps=" << stats[0]
+                  << " exact_tokens=40/40\n";
     }
     unsetenv("TQLLM_DS41_EXPERT_SLOTS");
 

@@ -1541,6 +1541,91 @@ int main() {
                     same && deq_ok ? "PASS" : "FAIL", m.fmt->name(), same ? "yes" : "NO", worst);
         cudaFree(dx), cudaFree(dy), cudaFree(dh);
     }
+    {
+        const int rows = 128, cols = 256, nmax = 32;
+        std::vector<__half> hw(size_t(rows) * cols), hx(size_t(nmax) * cols);
+        for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < cols; ++c)
+                hw[size_t(r) * cols + c] = __float2half(0.35f * std::sin(0.017f * float(r * cols + c)) +
+                                                        0.15f * std::cos(0.053f * float(c)));
+        for (int n = 0; n < nmax; ++n)
+            for (int c = 0; c < cols; ++c)
+                hx[size_t(n) * cols + c] = __float2half(0.25f * std::cos(0.023f * float(n * cols + c)));
+        __half * dw, * dq_untiled, * dq_tiled, * dx;
+        uint8_t * d_codes, * d_aux;
+        float * dy, * dy2;
+        cudaMalloc(&dw, hw.size() * sizeof(__half));
+        cudaMalloc(&dq_untiled, hw.size() * sizeof(__half));
+        cudaMalloc(&dq_tiled, hw.size() * sizeof(__half));
+        cudaMalloc(&dx, hx.size() * sizeof(__half));
+        cudaMalloc(&d_codes, size_t(rows) * (cols / 2));
+        cudaMalloc(&d_aux, size_t(rows) * (cols / 16 + 4));
+        cudaMalloc(&dy, size_t(nmax) * rows * sizeof(float));
+        cudaMalloc(&dy2, size_t(nmax) * rows * sizeof(float));
+        cudaMemcpy(dw, hw.data(), hw.size() * sizeof(__half), cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, hx.data(), hx.size() * sizeof(__half), cudaMemcpyHostToDevice);
+        tqllm_cuda::nvf4_quantize_h(dw, rows, cols, d_codes, d_aux, nullptr);
+        tqllm_cuda::nvf4_dequant_h(d_codes, d_aux, dq_untiled, 0, rows, cols, nullptr, false);
+        tqllm::Mat m{d_codes, 1018, rows, cols, d_aux, tqllm::weight_format(1018)};
+        const bool tiled_ok = tqllm::tile_dense(m, nullptr);
+        m.fmt->dequant_h(m, dq_tiled, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<__half> hu(hw.size()), ht(hw.size());
+        cudaMemcpy(hu.data(), dq_untiled, hu.size() * sizeof(__half), cudaMemcpyDeviceToHost);
+        cudaMemcpy(ht.data(), dq_tiled, ht.size() * sizeof(__half), cudaMemcpyDeviceToHost);
+        double sq_w = 0.0, sq_e = 0.0;
+        float worst_tile_deq = 0.0f;
+        for (size_t i = 0; i < hw.size(); ++i) {
+            const float fw = __half2float(hw[i]), fu = __half2float(hu[i]), ft = __half2float(ht[i]);
+            sq_w += fw * fw;
+            sq_e += (fw - fu) * (fw - fu);
+            worst_tile_deq = std::max(worst_tile_deq, std::fabs(fu - ft));
+        }
+        const double deq_rel = std::sqrt(sq_e / std::max(1e-12, sq_w));
+        double worst_mv = 0.0, worst_gemm = 0.0, worst_pair = 0.0;
+        auto check_cols = [&](int nc, double & worst_out, bool use_gemm) {
+            if (use_gemm) m.fmt->gemm_f32(m, dx, dy, nc, nullptr);
+            else m.fmt->matvec_f32(m, dx, dy, nc, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<float> got(size_t(nc) * rows);
+            cudaMemcpy(got.data(), dy, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            for (int c = 0; c < nc; ++c) {
+                for (int r = 0; r < rows; ++r) {
+                    double ref = 0.0;
+                    for (int k = 0; k < cols; ++k) ref += double(__half2float(ht[size_t(r) * cols + k])) * double(__half2float(hx[size_t(c) * cols + k]));
+                    worst_out = std::max(worst_out, std::fabs(ref - double(got[size_t(c) * rows + r])));
+                }
+            }
+        };
+        check_cols(1, worst_mv, false);
+        check_cols(4, worst_mv, false);
+        check_cols(8, worst_mv, false);
+        check_cols(16, worst_gemm, true);
+        check_cols(32, worst_gemm, true);
+        bool dt_pair = false;
+        const int pid = m.fmt->pair_matvec_id(dt_pair);
+        const bool pair_ok = tqllm_cuda::u4h_pair_matvec_f32(pid, dt_pair, static_cast<const uint8_t *>(m.p), m.aux, rows, dy,
+                                                             static_cast<const uint8_t *>(m.p), m.aux, rows, dy2, dx, cols, 4, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<float> gp1(size_t(4) * rows), gp2(size_t(4) * rows);
+        cudaMemcpy(gp1.data(), dy, gp1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(gp2.data(), dy2, gp2.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        for (int c = 0; c < 4; ++c)
+            for (int r = 0; r < rows; ++r) {
+                double ref = 0.0;
+                for (int k = 0; k < cols; ++k) ref += double(__half2float(ht[size_t(r) * cols + k])) * double(__half2float(hx[size_t(c) * cols + k]));
+                worst_pair = std::max(worst_pair, std::fabs(ref - double(gp1[size_t(c) * rows + r])));
+                worst_pair = std::max(worst_pair, std::fabs(ref - double(gp2[size_t(c) * rows + r])));
+            }
+        const bool ok_nvf4 = tiled_ok && pair_ok && deq_rel < 0.10 && worst_tile_deq == 0.0f &&
+                             worst_mv < 0.05 && worst_gemm < 0.05 && worst_pair < 0.05;
+        if (!ok_nvf4) ++failures;
+        std::printf("%-24s %s (tiled=%d pair=%d rel_rms=%.4f tile_deq=%.1e mv=%.4f gemm=%.4f pair=%.4f)\n",
+                    "nvf4t_repack", ok_nvf4 ? "PASS" : "FAIL", int(tiled_ok), int(pair_ok),
+                    deq_rel, worst_tile_deq, worst_mv, worst_gemm, worst_pair);
+        cudaFree(dw); cudaFree(dq_untiled); cudaFree(dq_tiled); cudaFree(dx);
+        cudaFree(d_codes); cudaFree(d_aux); cudaFree(dy); cudaFree(dy2);
+    }
     const auto err = cudaGetLastError();
     if (err != cudaSuccess) {
         std::printf("CUDA error: %s\n", cudaGetErrorString(err));

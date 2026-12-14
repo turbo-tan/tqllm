@@ -741,6 +741,7 @@ void u4h_dense_tiled_matvec_f32(int fmt, const uint8_t * w, const void * aux, co
         case 6: u4h_launch<float, 6, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 7: u4h_launch<float, 7, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 15: u4h_launch<float, 15, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        case 16: u4h_launch<float, 16, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 18: u4h_launch<float, 18, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 19: u4h_launch<float, 19, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 20: u4h_launch<float, 20, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
@@ -754,6 +755,7 @@ void u4h_dense_tiled_matvec_bf16(int fmt, const uint8_t * w, const void * aux, c
         case 6: u4h_launch<__nv_bfloat16, 6, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 7: u4h_launch<__nv_bfloat16, 7, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 15: u4h_launch<__nv_bfloat16, 15, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        case 16: u4h_launch<__nv_bfloat16, 16, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 18: u4h_launch<__nv_bfloat16, 18, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 19: u4h_launch<__nv_bfloat16, 19, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
         case 20: u4h_launch<__nv_bfloat16, 20, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
@@ -765,6 +767,7 @@ void u4h_dense_tiled_tune(int fmt, const uint8_t * w, const void * aux, int rows
     if (fmt == 6) tune_impl<6, true>(w, a, rows, k, s);
     else if (fmt == 7) tune_impl<7, true>(w, a, rows, k, s);
     else if (fmt == 15) tune_impl<15, true>(w, a, rows, k, s);
+    else if (fmt == 16) tune_impl<16, true>(w, a, rows, k, s);
     else if (fmt == 18) tune_impl<18, true>(w, a, rows, k, s);
     else if (fmt == 19) tune_impl<19, true>(w, a, rows, k, s);
     else if (fmt == 20) tune_impl<20, true>(w, a, rows, k, s);
@@ -776,6 +779,7 @@ bool u4h_dense_tiled_gemm_f32(int fmt, const uint8_t * w, const void * aux, cons
         case 6: u4h_gemm_launch<6, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
         case 7: u4h_gemm_launch<7, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
         case 15: u4h_gemm_launch<15, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
+        case 16: u4h_gemm_launch<16, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
         case 18: u4h_gemm_launch<18, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
         case 19: u4h_gemm_launch<19, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
         case 20: u4h_gemm_launch<20, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
@@ -788,6 +792,7 @@ void u4h_dense_tiled_gemm(int fmt, const uint8_t * w, const void * aux, const __
         case 6: u4h_gemm_launch<6, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 7: u4h_gemm_launch<7, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 15: u4h_gemm_launch<15, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        case 16: u4h_gemm_launch<16, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 18: u4h_gemm_launch<18, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 19: u4h_gemm_launch<19, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
         case 20: u4h_gemm_launch<20, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
@@ -800,6 +805,7 @@ void u4h_dense_tiled_dequant_h(int fmt, const uint8_t * w, const void * aux, __h
     if (fmt == 6) k5_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, r, out, ng, k, true);
     else if (fmt == 7) k6_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, r, out, ng, k, true);
     else if (fmt == 15) i8h_tiled_dequant_h_k<false><<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, static_cast<const __half *>(aux), out, ng, k);
+    else if (fmt == 16) nvf4_dequant_h(w, aux, out, 0, int(ng * 16 / k), k, s, true);
     else if (fmt == 18) i8h_tiled_dequant_h_k<true><<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, static_cast<const __half *>(aux), out, ng, k);
     else if (fmt == 19) u5h_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, static_cast<const uint2 *>(aux), out, ng, k, true);
     else if (fmt == 20) u5s_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, r, out, ng, k, true);
@@ -850,6 +856,7 @@ bool u4h_pair_matvec_f32(int fmt, bool dt, const uint8_t * wa, const void * auxa
         if (fmt == 6) { u4h_pair_dispatch<6, true>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true; }
         if (fmt == 7) { u4h_pair_dispatch<7, true>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true; }
         if (fmt == 15) { u4h_pair_dispatch<15, true>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true; }
+        if (fmt == 16) { u4h_pair_dispatch<16, true>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true; }
         return false;
     }
     switch (fmt) {
@@ -858,6 +865,7 @@ bool u4h_pair_matvec_f32(int fmt, bool dt, const uint8_t * wa, const void * auxa
         case 7: u4h_pair_dispatch<7, false>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true;
         case 13: u4h_pair_dispatch<13, false>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true;
         case 15: u4h_pair_dispatch<15, false>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true;
+        case 16: u4h_pair_dispatch<16, false>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true;
         case 18: u4h_pair_dispatch<18, false>(wa, auxa, rows_a, ya, wb, auxb, rows_b, yb, xh, k, ncols, mt, s); return true;
         default: return false;
     }

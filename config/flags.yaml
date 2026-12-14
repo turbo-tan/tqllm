@@ -47,6 +47,14 @@ flags:
     kind: user
     default: "1"
     doc: "DeepSeek-V4.1-Flash-1214: enable SuffixCopy n-gram drafting with batched verify/commit in greedy decode (0 disables)"
+  - name: TQLLM_DS41_NVFP4
+    kind: user
+    default: "1"
+    doc: "DeepSeek-V4.1-Flash-1214: repack eligible dense projections into NVF4/NVF4T (4.5 bpw NVFP4) at load time (0 disables, 2 keeps output.weight in native format)"
+  - name: TQLLM_DS41_PREWARM
+    kind: user
+    default: "0"
+    doc: "DeepSeek-V4.1-Flash-1214: sequential multi-thread prewarm of up to N routed experts per layer bank on load (0 disables)"
   - name: TQLLM_DEBUG_DRAFT
     kind: retired
     default: "-"

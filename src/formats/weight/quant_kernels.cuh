@@ -337,7 +337,8 @@ void tqt_dequant_i8(const uint8_t * w, const __half * sc, int8_t * out, float * 
 // NVFP4 (modelopt, Qwen3.8-Flash-Next experts): codes [rows][k / 2] (E2M1, low nibble = even column), E4M3 scale per
 // 16 [rows][k / 16], FP32 global scale. x: [ncols][k] BF16 -> y: [ncols][rows] FP32. Reference kernel (not tuned).
 // NVF4 (q4.cpp layout) rows [row0, row0 + nrows) -> FP16 [nrows][k]
-void nvf4_dequant_h(const uint8_t * w, const void * aux, __half * out, int row0, int nrows, int k, cudaStream_t);
+void nvf4_dequant_h(const uint8_t * w, const void * aux, __half * out, int row0, int nrows, int k, cudaStream_t, bool tiled = false);
+void nvf4_quantize_h(const __half * w, int rows, int k, uint8_t * codes, void * aux, cudaStream_t);
 void nvfp4_matvec(const uint8_t * w, const uint8_t * sc, float gscale, const __nv_bfloat16 * x, float * y, int rows,
                   int k, int ncols, cudaStream_t);
 void tq4_rotate_h(const __nv_bfloat16 * x, __half * xh, int k, int ncols, cudaStream_t);
