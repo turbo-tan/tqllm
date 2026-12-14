@@ -854,7 +854,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         const int chunk0 = turn && T < 2048 ? turn_min_chunk(T)
                          : std::min(f_.cp->run.tune.chunk_set || !f_.cp->run.small_card ? f_.chunk : tqllm::flashnext::small_card_chunk(T, kMaxChunk), chunk_cap);
         const int chunk_split = split && checkpoint.run.head_only && !checkpoint.run.tune.chunk_set && !turn ? split_prefill_chunk(T, chunk0) : chunk0;
-        const int min_chunk = turn ? turn_min_chunk(T) : std::min(2048, chunk_split);
+        // the floor never sits above the start (--prefill-chunk 1024 failed every chat prompt of 2048+ new tokens)
+        const int min_chunk = prefill_min_chunk(chunk_split, T, turn);
         chunk = chunk_split;
         planned = (turn ? turn_lm : T >= 256) && chunk >= 256;
         if (!planned) return;

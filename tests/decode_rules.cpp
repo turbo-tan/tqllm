@@ -952,6 +952,9 @@ int main() {
         }
         check(turn_min_chunk(5) == 256 && turn_min_chunk(300) == 512 && turn_min_chunk(2047) == 2048 && turn_min_chunk(9000) == 2048,
               "a short new part plans its own rows (256-token steps), from 2048 the usual floor");
+        check(prefill_min_chunk(1024, 66284, true) == 1024 && prefill_min_chunk(4096, 66284, true) == 2048 &&
+                  prefill_min_chunk(512, 300, true) == 512 && prefill_min_chunk(1024, 66284, false) == 1024 && prefill_min_chunk(8192, 9000, false) == 2048,
+              "the prefill floor: a configured chunk below 2048 is kept for chat and plain prompts, larger ones floor at 2048");
         {   // one long message, then the same message with more text pasted in: the second kept state (turn_grid_kept_at)
             const int G = 8192, gen = 31738;  // a 31.7K-token message, its generation prompt at 31738
             const std::vector<int> s1 = {gen};

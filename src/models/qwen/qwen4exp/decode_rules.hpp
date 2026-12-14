@@ -766,6 +766,12 @@ inline bool turn_has_long(const std::vector<int> & starts, int from, int prompt)
 // the chunk a turn prompt's new part plans with: under 2048 tokens its own length (256-token steps), so a follow-up
 // message borrows no bank for a 2K chunk's buffers; the chunks themselves still follow turn_chunk_end
 inline int turn_min_chunk(int new_tokens) { return new_tokens < 2048 ? std::max(256, (new_tokens + 255) / 256 * 256) : 2048; }
+// the smallest chunk prefill_choice may step down to: never above the chunk it starts from (it refuses a start below its
+// floor: with --prefill-chunk 1024 a chat prompt of 2048+ new tokens started at 1024 with a 2048 floor and failed every
+// time, "no tokens or no chunk"). A smaller configured chunk is kept, as for plain prompts and the turn grid.
+inline int prefill_min_chunk(int chunk, int new_tokens, bool turn) {
+    return turn ? std::min(turn_min_chunk(new_tokens), chunk) : std::min(2048, chunk);
+}
 
 // The pinned residual buffer of a multi-chunk prefill (prompt x width floats) is pinned once at start-up when the host
 // easily holds it: four times its size available and at most a tenth of RAM. Pinning it per request cost a 32K prompt
