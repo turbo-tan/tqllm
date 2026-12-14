@@ -681,8 +681,11 @@ private:
                 total_routed_bytes += tensor(p + "ffn_up_exps.weight").bytes;
                 total_routed_bytes += tensor(p + "ffn_down_exps.weight").bytes;
             }
+            int dev = 0, integrated = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
             const size_t free_b = device_free_bytes();
-            const size_t kHeadroom = size_t(8) << 30;
+            const size_t kHeadroom = integrated ? std::max(size_t(28) << 30, free_b / 4) : (size_t(8) << 30);
             bank_mode_ = (slots_ > 0) || (b_env != nullptr) ||
                          (total_routed_bytes > (size_t(1) << 30) && free_b < total_routed_bytes + kHeadroom);
         }
