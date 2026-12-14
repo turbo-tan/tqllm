@@ -833,16 +833,11 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (snap_at_start) take_snapshot(S());  // a short next message: the same prompt again restores here
         stamp("model ready");
         // Short turns plan their own rows. Other split prompts may size chunks for the two-rank pipeline.
-        const int chunk_base = std::min(f_.cp->run.tune.chunk_set || !f_.cp->run.small_card ? f_.chunk : tqllm::flashnext::small_card_chunk(T, kMaxChunk), chunk_cap);
-        // a chat prompt's chunks are never below turn_min_chunk (2048 from 2048 new tokens on): --prefill-chunk 1024 made
-        // every chat prompt fail with "prefill_choice: no tokens or no chunk"; it reads at 2048 instead
-        const int chunk0 = turn && T < 2048 ? turn_min_chunk(T) : turn ? turn_chunk_floor(chunk_base, T) : chunk_base;
-        if (turn && chunk0 > chunk_base) {
-            static bool said = false;
-            if (!said) { said = true; std::fprintf(stderr, "tqllm: --prefill-chunk %d is below the %d a chat prompt reads in: chat prompts use %d\n", chunk_base, chunk0, chunk0); }
-        }
+        const int chunk0 = turn && T < 2048 ? turn_min_chunk(T)
+                         : std::min(f_.cp->run.tune.chunk_set || !f_.cp->run.small_card ? f_.chunk : tqllm::flashnext::small_card_chunk(T, kMaxChunk), chunk_cap);
         const int chunk_split = split && checkpoint.run.head_only && !checkpoint.run.tune.chunk_set && !turn ? split_prefill_chunk(T, chunk0) : chunk0;
-        const int min_chunk = turn ? turn_min_chunk(T) : std::min(2048, chunk_split);
+        // the floor never sits above the start (--prefill-chunk 1024 failed every chat prompt of 2048+ new tokens)
+        const int min_chunk = prefill_min_chunk(chunk_split, T, turn);
         chunk = chunk_split;
         planned = (turn ? turn_lm : T >= 256) && chunk >= 256;
         if (!planned) return;
