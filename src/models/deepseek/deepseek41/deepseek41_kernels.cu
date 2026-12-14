@@ -1,0 +1,574 @@
+#include "deepseek41_kernels.cuh"
+#include "common_kernels.cuh"
+
+#include <cub/cub.cuh>
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <stdexcept>
+
+namespace tqllm_cuda {
+namespace {
+
+void ck_launch(const char * where) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string(where) + ": " + cudaGetErrorString(e));
+}
+
+__device__ __forceinline__ float sigm_d(float x) {
+    return x >= 0.f ? 1.f / (1.f + expf(-x)) : expf(x) / (1.f + expf(x));
+}
+
+__device__ __forceinline__ float softplus_d(float x) {
+    if (x > 20.f) return x;
+    if (x < -20.f) return expf(x);
+    return log1pf(expf(x));
+}
+
+__device__ __forceinline__ float silu_d(float x) {
+    return x * sigm_d(x);
+}
+
+constexpr uint32_t kMaxHc = 8;
+
+__global__ void hc_mixes_k(const float * __restrict__ h, const float * __restrict__ mixes_raw,
+                           const float * __restrict__ scale, const float * __restrict__ base,
+                           uint32_t hc, uint32_t H, uint32_t iters, float hc_eps, float norm_eps,
+                           float * __restrict__ pre_out, float * __restrict__ post_out,
+                           float * __restrict__ comb_out) {
+    __shared__ float red[32];
+    const uint32_t total = hc * H;
+    double ss = 0.0;
+    for (uint32_t i = threadIdx.x; i < total; i += blockDim.x) {
+        const double v = double(h[i]);
+        ss += v * v;
+    }
+    const float total_ss = common::block_sum(static_cast<float>(ss), red);
+    if (threadIdx.x != 0) return;
+
+    const float rs = rsqrtf(total_ss / float(total) + norm_eps);
+    const float sc0 = scale[0], sc1 = scale[1], sc2 = scale[2];
+    for (uint32_t j = 0; j < hc; ++j) {
+        pre_out[j] = sigm_d((mixes_raw[j] * rs) * sc0 + base[j]) + hc_eps;
+        post_out[j] = 2.f * sigm_d((mixes_raw[hc + j] * rs) * sc1 + base[hc + j]);
+    }
+    float comb[kMaxHc * kMaxHc];
+    for (uint32_t r = 0; r < hc; ++r) {
+        float mx = -FLT_MAX;
+        for (uint32_t c = 0; c < hc; ++c) {
+            const float v = (mixes_raw[2 * hc + r * hc + c] * rs) * sc2 + base[2 * hc + r * hc + c];
+            comb[r * hc + c] = v;
+            mx = fmaxf(mx, v);
+        }
+        float rsum = 0.f;
+        for (uint32_t c = 0; c < hc; ++c) {
+            const float e = expf(comb[r * hc + c] - mx);
+            comb[r * hc + c] = e;
+            rsum += e;
+        }
+        for (uint32_t c = 0; c < hc; ++c) {
+            comb[r * hc + c] = comb[r * hc + c] / rsum + hc_eps;
+        }
+    }
+    for (uint32_t c = 0; c < hc; ++c) {
+        float csum = 0.f;
+        for (uint32_t r = 0; r < hc; ++r) csum += comb[r * hc + c];
+        const float inv = 1.f / (csum + hc_eps);
+        for (uint32_t r = 0; r < hc; ++r) comb[r * hc + c] *= inv;
+    }
+    for (uint32_t it = 1; it < iters; ++it) {
+        for (uint32_t r = 0; r < hc; ++r) {
+            float rsum = 0.f;
+            for (uint32_t c = 0; c < hc; ++c) rsum += comb[r * hc + c];
+            const float inv = 1.f / (rsum + hc_eps);
+            for (uint32_t c = 0; c < hc; ++c) comb[r * hc + c] *= inv;
+        }
+        for (uint32_t c = 0; c < hc; ++c) {
+            float csum = 0.f;
+            for (uint32_t r = 0; r < hc; ++r) csum += comb[r * hc + c];
+            const float inv = 1.f / (csum + hc_eps);
+            for (uint32_t r = 0; r < hc; ++r) comb[r * hc + c] *= inv;
+        }
+    }
+    for (uint32_t i = 0; i < hc * hc; ++i) comb_out[i] = comb[i];
+}
+
+__global__ void hc_pre_rmsnorm_k(const float * __restrict__ h, const float * __restrict__ pre,
+                                 const float * __restrict__ norm_w, uint32_t hc, uint32_t H, float norm_eps,
+                                 float * __restrict__ out_f32, __half * __restrict__ out_f16) {
+    __shared__ float red[32];
+    __shared__ float pw[kMaxHc];
+    if (threadIdx.x < hc) pw[threadIdx.x] = pre[threadIdx.x];
+    __syncthreads();
+
+    double ss = 0.0;
+    for (uint32_t j = threadIdx.x; j < H; j += blockDim.x) {
+        float acc = 0.f;
+        for (uint32_t s = 0; s < hc; ++s) acc += pw[s] * h[size_t(s) * H + j];
+        out_f32[j] = acc;
+        ss += double(acc) * double(acc);
+    }
+    const float inv = rsqrtf(common::block_sum(static_cast<float>(ss), red) / float(H) + norm_eps);
+    for (uint32_t j = threadIdx.x; j < H; j += blockDim.x) {
+        float v = out_f32[j] * inv;
+        if (norm_w) v *= norm_w[j];
+        out_f32[j] = v;
+        if (out_f16) out_f16[j] = __float2half(v);
+    }
+}
+
+__global__ void hc_post_k(const float * __restrict__ f, const float * __restrict__ h_in,
+                          const float * __restrict__ post, const float * __restrict__ comb, uint32_t hc, uint32_t H,
+                          float * __restrict__ h_out) {
+    const uint32_t j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= H) return;
+    const float fj = f[j];
+    for (uint32_t d = 0; d < hc; ++d) {
+        float acc = post[d] * fj;
+        for (uint32_t s = 0; s < hc; ++s) acc += comb[s * hc + d] * h_in[size_t(s) * H + j];
+        h_out[size_t(d) * H + j] = acc;
+    }
+}
+
+__global__ void engram_gate_add_k(float * __restrict__ h, const float * __restrict__ ekv,
+                                  const float * __restrict__ egate, uint32_t hc, uint32_t H, float norm_eps) {
+    __shared__ float red[32];
+    const uint32_t c = blockIdx.x;
+    float * hc_ptr = h + size_t(c) * H;
+    const float * k_ptr = ekv + size_t(c) * H;
+    const float * w_ptr = egate + size_t(c) * H;
+    const float * val = ekv + size_t(hc) * H;
+
+    float sh = 0.f, sk = 0.f, dot = 0.f;
+    for (uint32_t j = threadIdx.x; j < H; j += blockDim.x) {
+        const float hv = hc_ptr[j], kv = k_ptr[j], wv = w_ptr[j];
+        sh += hv * hv;
+        sk += kv * kv;
+        dot += hv * wv * kv;
+    }
+    const float rsh = common::block_sum(sh, red);
+    const float rsk = common::block_sum(sk, red);
+    const float rdot = common::block_sum(dot, red);
+    const float rstd_h = rsqrtf(rsh / float(H) + norm_eps);
+    const float rstd_k = rsqrtf(rsk / float(H) + norm_eps);
+    const float ndot = rdot * rstd_h * rstd_k * rsqrtf(float(H));
+    const float ssqrt = copysignf(sqrtf(fmaxf(fabsf(ndot), 1e-6f)), ndot);
+    const float gate = sigm_d(ssqrt);
+    for (uint32_t j = threadIdx.x; j < H; j += blockDim.x) {
+        hc_ptr[j] += gate * val[j];
+    }
+}
+
+__global__ void rope_interleaved_last_k(float * __restrict__ vec, uint32_t n_vecs, uint32_t full_dim, uint32_t rope_dim,
+                                        const float * __restrict__ cos_row, const float * __restrict__ sin_row,
+                                        float sgn) {
+    const uint32_t half = rope_dim >> 1;
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_vecs * half) return;
+    const uint32_t v = idx / half;
+    const uint32_t i = idx % half;
+    const uint32_t off = v * full_dim + (full_dim - rope_dim) + 2 * i;
+    const float re = vec[off], im = vec[off + 1];
+    const float c = cos_row[i], s = sgn * sin_row[i];
+    vec[off] = re * c - im * s;
+    vec[off + 1] = re * s + im * c;
+}
+
+__global__ void compress_store_pool_k(const float * __restrict__ ckv, const float * __restrict__ cgate,
+                                      const float * __restrict__ norm_w, float * __restrict__ kv_state,
+                                      float * __restrict__ sc_state, uint32_t slot, uint32_t ratio, uint32_t kd,
+                                      float norm_eps, bool pool_now, float * __restrict__ latent_out) {
+    __shared__ float red[32];
+    for (uint32_t d = threadIdx.x; d < kd; d += blockDim.x) {
+        kv_state[size_t(slot) * kd + d] = ckv[d];
+        sc_state[size_t(slot) * kd + d] = cgate[d];
+    }
+    __syncthreads();
+    if (!pool_now || !latent_out) return;
+
+    float ss = 0.f;
+    for (uint32_t d = threadIdx.x; d < kd; d += blockDim.x) {
+        float mx = -FLT_MAX;
+        for (uint32_t s = 0; s < ratio; ++s) mx = fmaxf(mx, sc_state[size_t(s) * kd + d]);
+        float se = 0.f, acc = 0.f;
+        for (uint32_t s = 0; s < ratio; ++s) {
+            const float e = expf(sc_state[size_t(s) * kd + d] - mx);
+            se += e;
+            acc += e * kv_state[size_t(s) * kd + d];
+        }
+        const float p = acc / se;
+        latent_out[d] = p;
+        ss += p * p;
+    }
+    const float inv = rsqrtf(common::block_sum(ss, red) / float(kd) + norm_eps);
+    for (uint32_t d = threadIdx.x; d < kd; d += blockDim.x) {
+        latent_out[d] = latent_out[d] * inv * norm_w[d];
+    }
+}
+
+__global__ void indexer_score_k(const float * __restrict__ iq, const float * __restrict__ iw,
+                                const float * __restrict__ idx_k_cache, uint32_t compress_len, uint32_t ih,
+                                uint32_t ikd, float iw_scale, float * __restrict__ scores_out) {
+    __shared__ float red[32];
+    const uint32_t t = blockIdx.x;
+    if (t >= compress_len) return;
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    const float * kptr = idx_k_cache + size_t(t) * ikd;
+
+    float acc = 0.f;
+    for (uint32_t h = warp; h < ih; h += nw) {
+        const float * qptr = iq + size_t(h) * ikd;
+        float dp = 0.f;
+        for (uint32_t d = lane; d < ikd; d += 32) dp += qptr[d] * kptr[d];
+        dp = common::warp_sum(dp);
+        if (lane == 0 && dp > 0.f) acc += dp * (iw[h] * iw_scale);
+    }
+    const float total = common::block_sum(acc, red);
+    if (threadIdx.x == 0) scores_out[t] = (total == 0.f ? 0.f : total);  // avoid -0.0f for radix sort tie-break
+}
+
+__global__ void block_max_k(const float * __restrict__ scores, uint32_t compress_len, uint32_t bs, uint32_t last_blk,
+                            float * __restrict__ blk_scores) {
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t nblk = (compress_len + bs - 1) / bs;
+    if (b >= nblk) return;
+    if (b == last_blk) {
+        blk_scores[b] = FLT_MAX;
+        return;
+    }
+    const uint32_t t0 = b * bs;
+    const uint32_t t1 = min(t0 + bs, compress_len);
+    float mx = -FLT_MAX;
+    for (uint32_t t = t0; t < t1; ++t) mx = fmaxf(mx, scores[t]);
+    blk_scores[b] = (mx == 0.f ? 0.f : mx);
+}
+
+__global__ void iota_i32_k(int32_t * __restrict__ out, uint32_t n) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = static_cast<int32_t>(i);
+}
+
+__global__ void clear_u8_k(uint8_t * __restrict__ dst, uint32_t n, uint8_t val) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = val;
+}
+
+__global__ void mark_blocks_k(uint8_t * __restrict__ mask, uint32_t compress_len, uint32_t bs,
+                              const float * __restrict__ blk_sorted, const int32_t * __restrict__ blk_ids,
+                              uint32_t keep_blks) {
+    const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= keep_blks) return;
+    if (blk_sorted[k] <= -FLT_MAX * 0.5f) return;
+    const uint32_t b = static_cast<uint32_t>(blk_ids[k]);
+    const uint32_t t0 = b * bs;
+    const uint32_t t1 = min(t0 + bs, compress_len);
+    for (uint32_t t = t0; t < t1; ++t) mask[t] = 1;
+}
+
+__global__ void apply_cand_mask_k(float * __restrict__ scores, const uint8_t * __restrict__ mask, uint32_t n) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && !mask[i]) scores[i] = -FLT_MAX;
+}
+
+__global__ void sparse_attn_sink_k(const float * __restrict__ q, const float * __restrict__ win_kv,
+                                   const float * __restrict__ compress_kv, const int32_t * __restrict__ topk_idxs,
+                                   const float * __restrict__ attn_sinks, uint32_t win_start, uint32_t n_win,
+                                   uint32_t win_size, uint32_t kd, uint32_t n_comp, float * __restrict__ o_out) {
+    extern __shared__ float sh_logits[];
+    __shared__ float red[32];
+    const uint32_t h = blockIdx.x;
+    const uint32_t M = n_win + n_comp;
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    const float * qh = q + size_t(h) * kd;
+    const float scale = rsqrtf(float(kd));
+
+    auto kv_row = [&](uint32_t m) -> const float * {
+        if (m < n_win) {
+            const uint32_t t = win_start + m;
+            return win_kv + size_t(t % win_size) * kd;
+        }
+        return compress_kv + size_t(topk_idxs[m - n_win]) * kd;
+    };
+
+    for (uint32_t m = warp; m < M; m += nw) {
+        const float * kptr = kv_row(m);
+        float dp = 0.f;
+        for (uint32_t d = lane; d < kd; d += 32) dp += qh[d] * kptr[d];
+        dp = common::warp_sum(dp);
+        if (lane == 0) sh_logits[m] = dp * scale;
+    }
+    __syncthreads();
+
+    const float sink = attn_sinks[h];
+    float local_mx = sink;
+    for (uint32_t m = threadIdx.x; m < M; m += blockDim.x) local_mx = fmaxf(local_mx, sh_logits[m]);
+    const float mx = common::block_max(local_mx, red);
+
+    float local_sum = 0.f;
+    for (uint32_t m = threadIdx.x; m < M; m += blockDim.x) {
+        const float e = expf(sh_logits[m] - mx);
+        sh_logits[m] = e;
+        local_sum += e;
+    }
+    const float denom = common::block_sum(local_sum, red) + expf(sink - mx);
+    const float inv_denom = 1.f / denom;
+    __syncthreads();
+
+    float * oh = o_out + size_t(h) * kd;
+    for (uint32_t d = threadIdx.x; d < kd; d += blockDim.x) {
+        float acc = 0.f;
+        for (uint32_t m = 0; m < M; ++m) acc += sh_logits[m] * kv_row(m)[d];
+        oh[d] = acc * inv_denom;
+    }
+}
+
+__global__ void route_sqrtsoftplus_k(const float * __restrict__ logits, const float * __restrict__ bias,
+                                     uint32_t n_exp, uint32_t k, bool norm, float scale,
+                                     int32_t * __restrict__ ids_out, float * __restrict__ weights_out) {
+    extern __shared__ float sh[];  // [2 * n_exp]: scores then sel_scores
+    float * scores = sh;
+    float * sel = sh + n_exp;
+    for (uint32_t e = threadIdx.x; e < n_exp; e += blockDim.x) {
+        const float s = sqrtf(softplus_d(logits[e]));
+        scores[e] = s;
+        sel[e] = s + (bias ? bias[e] : 0.f);
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+
+    float wsum = 0.f;
+    for (uint32_t i = 0; i < k; ++i) {
+        int best_id = 0;
+        float best_v = -FLT_MAX;
+        for (uint32_t e = 0; e < n_exp; ++e) {
+            if (sel[e] > best_v) {
+                best_v = sel[e];
+                best_id = static_cast<int>(e);
+            }
+        }
+        ids_out[i] = best_id;
+        weights_out[i] = scores[best_id];
+        wsum += scores[best_id];
+        sel[best_id] = -FLT_MAX;
+    }
+    for (uint32_t i = 0; i < k; ++i) {
+        float w = weights_out[i];
+        if (norm && k > 1) w /= (wsum + 1e-20f);
+        weights_out[i] = w * scale;
+    }
+}
+
+__global__ void swiglu_clamp_f32_k(const float * __restrict__ gate, const float * __restrict__ up,
+                                   __half * __restrict__ out, float * __restrict__ out_f32, uint32_t n, float limit) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = gate[i], u = up[i];
+    if (limit > 0.f) {
+        u = fminf(fmaxf(u, -limit), limit);
+        g = fminf(g, limit);
+    }
+    const float v = silu_d(g) * u;
+    out[i] = __float2half(v);
+    if (out_f32) out_f32[i] = v;
+}
+
+__global__ void swiglu_clamp_bf16_k(const __nv_bfloat16 * __restrict__ gate, const __nv_bfloat16 * __restrict__ up,
+                                    __half * __restrict__ out, uint32_t n, float limit) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = __bfloat162float(gate[i]), u = __bfloat162float(up[i]);
+    if (limit > 0.f) {
+        u = fminf(fmaxf(u, -limit), limit);
+        g = fminf(g, limit);
+    }
+    out[i] = __float2half(silu_d(g) * u);
+}
+
+__global__ void expert_mv_f32_k(const float * __restrict__ exps, const __half * __restrict__ x,
+                                  __nv_bfloat16 * __restrict__ y, int rows, int cols,
+                                  const int * __restrict__ ids, bool per_expert_input) {
+    const int k = static_cast<int>(blockIdx.y);
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= rows) return;
+    const int eid = ids[k];
+    const float * wrow = exps + (size_t(eid) * rows + r) * cols;
+    const __half * xr = per_expert_input ? (x + size_t(k) * cols) : x;
+    __shared__ float red[32];
+    float acc = 0.f;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) acc += wrow[c] * __half2float(xr[c]);
+    acc = common::block_sum(acc, red);
+    if (threadIdx.x == 0) y[size_t(k) * rows + r] = __float2bfloat16(acc);
+}
+
+}  // namespace
+
+void ds41_hc_mixes(const float * h, const float * mixes_raw, const float * scale, const float * base, uint32_t hc,
+                   uint32_t H, uint32_t iters, float hc_eps, float norm_eps, float * pre_out, float * post_out,
+                   float * comb_out, cudaStream_t s) {
+    if (hc == 0 || hc > kMaxHc) throw std::invalid_argument("ds41_hc_mixes: unsupported hc stream count");
+    hc_mixes_k<<<1, 256, 0, s>>>(h, mixes_raw, scale, base, hc, H, iters, hc_eps, norm_eps, pre_out, post_out,
+                                 comb_out);
+    ck_launch("ds41_hc_mixes");
+}
+
+void ds41_hc_pre_rmsnorm(const float * h, const float * pre, const float * norm_w, uint32_t hc, uint32_t H,
+                         float norm_eps, float * out_f32, __half * out_f16, cudaStream_t s) {
+    if (hc == 0 || hc > kMaxHc) throw std::invalid_argument("ds41_hc_pre_rmsnorm: unsupported hc stream count");
+    hc_pre_rmsnorm_k<<<1, 256, 0, s>>>(h, pre, norm_w, hc, H, norm_eps, out_f32, out_f16);
+    ck_launch("ds41_hc_pre_rmsnorm");
+}
+
+void ds41_hc_post(const float * f, const float * h_in, const float * post, const float * comb, uint32_t hc, uint32_t H,
+                  float * h_out, cudaStream_t s) {
+    hc_post_k<<<(H + 255) / 256, 256, 0, s>>>(f, h_in, post, comb, hc, H, h_out);
+    ck_launch("ds41_hc_post");
+}
+
+void ds41_engram_gate_add(float * h, const float * ekv, const float * egate, uint32_t hc, uint32_t H, float norm_eps,
+                          cudaStream_t s) {
+    engram_gate_add_k<<<hc, 256, 0, s>>>(h, ekv, egate, hc, H, norm_eps);
+    ck_launch("ds41_engram_gate_add");
+}
+
+void ds41_rope_interleaved_last(float * vec, uint32_t n_vecs, uint32_t full_dim, uint32_t rope_dim,
+                                const float * cos_row, const float * sin_row, bool inverse, cudaStream_t s) {
+    const uint32_t total = n_vecs * (rope_dim >> 1);
+    rope_interleaved_last_k<<<(total + 255) / 256, 256, 0, s>>>(vec, n_vecs, full_dim, rope_dim, cos_row, sin_row,
+                                                                inverse ? -1.f : 1.f);
+    ck_launch("ds41_rope_interleaved_last");
+}
+
+void ds41_compress_store_and_pool(const float * ckv, const float * cgate, const float * norm_w, float * comp_kv_state,
+                                  float * comp_sc_state, uint32_t pos, uint32_t ratio, uint32_t kd, float norm_eps,
+                                  float * latent_out, cudaStream_t s) {
+    const uint32_t slot = pos % ratio;
+    const bool pool_now = ((pos + 1) % ratio == 0);
+    compress_store_pool_k<<<1, 256, 0, s>>>(ckv, cgate, norm_w, comp_kv_state, comp_sc_state, slot, ratio, kd,
+                                            norm_eps, pool_now, latent_out);
+    ck_launch("ds41_compress_store_and_pool");
+}
+
+void ds41_indexer_score(const float * iq, const float * iw, const float * idx_k_cache, uint32_t compress_len,
+                        uint32_t ih, uint32_t ikd, float iw_scale, float * scores_out, cudaStream_t s) {
+    if (compress_len == 0) return;
+    indexer_score_k<<<compress_len, 256, 0, s>>>(iq, iw, idx_k_cache, compress_len, ih, ikd, iw_scale, scores_out);
+    ck_launch("ds41_indexer_score");
+}
+
+size_t ds41_select_scratch_bytes(uint32_t max_compress_len) {
+    const uint32_t n = std::max<uint32_t>(1, max_compress_len);
+    size_t temp_pairs = 0, temp_keys = 0;
+    cub::DeviceRadixSort::SortPairsDescending(nullptr, temp_pairs, static_cast<const float *>(nullptr),
+                                              static_cast<float *>(nullptr), static_cast<const int32_t *>(nullptr),
+                                              static_cast<int32_t *>(nullptr), static_cast<int>(n));
+    cub::DeviceRadixSort::SortKeys(nullptr, temp_keys, static_cast<const int32_t *>(nullptr),
+                                   static_cast<int32_t *>(nullptr), static_cast<int>(n));
+    const size_t cub_temp = std::max(temp_pairs, temp_keys);
+    // sorted_f[n] + blk_sc[n] + blk_sorted[n] + ids_in[n] + ids_out[n] + blk_ids_in[n] + blk_ids_out[n] + cub
+    return size_t(n) * (3 * sizeof(float) + 4 * sizeof(int32_t)) + cub_temp + 4096;
+}
+
+void ds41_select_topk(float * scores, uint32_t compress_len, uint32_t topk, bool is_cand_src, bool use_cand,
+                      uint32_t cand_bs, uint32_t cand_topk_blks, uint8_t * cand_mask, void * scratch,
+                      size_t scratch_bytes, int32_t * out_idxs, cudaStream_t s) {
+    if (compress_len == 0) return;
+    const uint32_t k = std::min(topk, compress_len);
+    char * base = static_cast<char *>(scratch);
+    auto align16 = [](char * p) {
+        const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+        return reinterpret_cast<char *>((u + 15) & ~uintptr_t(15));
+    };
+    float * sorted_f = reinterpret_cast<float *>(base);
+    float * blk_sc = sorted_f + compress_len;
+    float * blk_sorted = blk_sc + compress_len;
+    int32_t * ids_in = reinterpret_cast<int32_t *>(blk_sorted + compress_len);
+    int32_t * ids_out = ids_in + compress_len;
+    int32_t * blk_ids_in = ids_out + compress_len;
+    int32_t * blk_ids_out = blk_ids_in + compress_len;
+    char * temp_ptr = align16(reinterpret_cast<char *>(blk_ids_out + compress_len));
+    if (static_cast<size_t>(temp_ptr - base) >= scratch_bytes) {
+        throw std::invalid_argument("ds41_select_topk: scratch buffer too small");
+    }
+    size_t temp_bytes = scratch_bytes - static_cast<size_t>(temp_ptr - base);
+
+    if (is_cand_src) {
+        const uint32_t nblk = (compress_len + cand_bs - 1) / cand_bs;
+        if (nblk <= cand_topk_blks) {
+            clear_u8_k<<<(compress_len + 255) / 256, 256, 0, s>>>(cand_mask, compress_len, 1);
+        } else {
+            const uint32_t last_blk = (compress_len - 1) / cand_bs;
+            block_max_k<<<(nblk + 255) / 256, 256, 0, s>>>(scores, compress_len, cand_bs, last_blk, blk_sc);
+            iota_i32_k<<<(nblk + 255) / 256, 256, 0, s>>>(blk_ids_in, nblk);
+            size_t t = temp_bytes;
+            if (cub::DeviceRadixSort::SortPairsDescending(temp_ptr, t, blk_sc, blk_sorted, blk_ids_in, blk_ids_out,
+                                                          static_cast<int>(nblk), 0, 32, s) != cudaSuccess) {
+                throw std::runtime_error("ds41_select_topk: candidate block sort failed");
+            }
+            clear_u8_k<<<(compress_len + 255) / 256, 256, 0, s>>>(cand_mask, compress_len, 0);
+            mark_blocks_k<<<(cand_topk_blks + 255) / 256, 256, 0, s>>>(cand_mask, compress_len, cand_bs, blk_sorted,
+                                                                       blk_ids_out, cand_topk_blks);
+        }
+        ck_launch("ds41_select_cand");
+    } else if (use_cand) {
+        apply_cand_mask_k<<<(compress_len + 255) / 256, 256, 0, s>>>(scores, cand_mask, compress_len);
+        ck_launch("ds41_apply_cand");
+    }
+
+    if (compress_len <= topk) {
+        iota_i32_k<<<(k + 255) / 256, 256, 0, s>>>(out_idxs, k);
+        ck_launch("ds41_iota_topk");
+        return;
+    }
+
+    iota_i32_k<<<(compress_len + 255) / 256, 256, 0, s>>>(ids_in, compress_len);
+    size_t t1 = temp_bytes;
+    if (cub::DeviceRadixSort::SortPairsDescending(temp_ptr, t1, scores, sorted_f, ids_in, ids_out,
+                                                  static_cast<int>(compress_len), 0, 32, s) != cudaSuccess) {
+        throw std::runtime_error("ds41_select_topk: score sort failed");
+    }
+    size_t t2 = temp_bytes;
+    if (cub::DeviceRadixSort::SortKeys(temp_ptr, t2, ids_out, out_idxs, static_cast<int>(k), 0, 32, s) != cudaSuccess) {
+        throw std::runtime_error("ds41_select_topk: index sort failed");
+    }
+    ck_launch("ds41_select_topk");
+}
+
+void ds41_sparse_attn_sink(const float * q, const float * win_kv, const float * compress_kv, const int32_t * topk_idxs,
+                           const float * attn_sinks, uint32_t pos, uint32_t win_size, uint32_t kd, uint32_t heads,
+                           uint32_t n_comp, float * o_out, cudaStream_t s) {
+    const uint32_t n_win = std::min(pos + 1, win_size);
+    const uint32_t win_start = pos + 1 - n_win;
+    const uint32_t M = n_win + n_comp;
+    const size_t smem = size_t(std::max<uint32_t>(1, M)) * sizeof(float);
+    sparse_attn_sink_k<<<heads, 256, smem, s>>>(q, win_kv, compress_kv, topk_idxs, attn_sinks, win_start, n_win,
+                                                win_size, kd, n_comp, o_out);
+    ck_launch("ds41_sparse_attn_sink");
+}
+
+void ds41_route_sqrtsoftplus(const float * logits, const float * bias, uint32_t n_exp, uint32_t k, bool norm,
+                             float scale, int32_t * ids_out, float * weights_out, cudaStream_t s) {
+    const size_t smem = size_t(n_exp) * 2 * sizeof(float);
+    route_sqrtsoftplus_k<<<1, 256, smem, s>>>(logits, bias, n_exp, k, norm, scale, ids_out, weights_out);
+    ck_launch("ds41_route_sqrtsoftplus");
+}
+
+void ds41_swiglu_clamp_f32(const float * gate, const float * up, __half * out, float * out_f32, uint32_t n, float limit,
+                           cudaStream_t s) {
+    swiglu_clamp_f32_k<<<(n + 255) / 256, 256, 0, s>>>(gate, up, out, out_f32, n, limit);
+    ck_launch("ds41_swiglu_clamp_f32");
+}
+
+void ds41_swiglu_clamp_bf16(const __nv_bfloat16 * gate, const __nv_bfloat16 * up, __half * out, uint32_t n,
+                            float limit, cudaStream_t s) {
+    swiglu_clamp_bf16_k<<<(n + 255) / 256, 256, 0, s>>>(gate, up, out, n, limit);
+    ck_launch("ds41_swiglu_clamp_bf16");
+}
+
+void ds41_expert_mv_f32(const float * exps, const __half * x, __nv_bfloat16 * y, int rows, int cols,
+                        const int * ids, int topk, bool per_expert_input, cudaStream_t s) {
+    expert_mv_f32_k<<<dim3(unsigned(rows), unsigned(topk)), 256, 0, s>>>(exps, x, y, rows, cols, ids, per_expert_input);
+    ck_launch("ds41_expert_mv_f32");
+}
+
+}  // namespace tqllm_cuda

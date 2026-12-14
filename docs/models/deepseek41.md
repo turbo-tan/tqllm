@@ -18,5 +18,7 @@ Support for `general.architecture == "deepseek41"` (`DeepSeek-V4.1-Flash-1214`, 
 | `joyai-llm` pre-tokenizer (`src/core/tokenizer.cpp`) | done, 25/25 parity vs HF `tokenizer.json` |
 | Metadata & 1,043-tensor schema (`deepseek41_arch.{hpp,cpp}`) | done, ctest `deepseek41-arch` |
 | Engram hash & NVMe gather (`deepseek41_engram.{hpp,cpp}`) | done, ctest `deepseek41-cpu` |
-| FP32 CPU reference (`deepseek41_cpu.{hpp,cpp}`) | done, ctest `deepseek41-cpu` |
-| CUDA kernels & `DeepSeek41Engine` | in progress |
+| FP32 CPU reference (`deepseek41_cpu.{hpp,cpp}`) | done, ctest `deepseek41-cpu` (`4.77e-6` vs `ds41_ref`) |
+| CUDA kernels (`deepseek41_kernels.{cuh,cu}`) | done, ctest `deepseek41-kernels` |
+| CUDA engine & registration (`deepseek41_engine.{hpp,cpp}`, `builtin_cuda.cpp`) | done, ctest `deepseek41-parity` (`f32_5layer`, `quant_resident`, `quant_bank_slots6` + `spec_*`) |
+| Real 206B `IQ1_M` bring-up & gates on `.55` GB10 | pending weights download/copy on `.55` |

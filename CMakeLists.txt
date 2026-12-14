@@ -419,7 +419,8 @@ if(TQLLM_CUDA)
     src/models/inkling2/loop/inkling2_mtp.cu src/models/inkling2/loop/inkling2_dflash2.cu src/models/inkling2/loop/inkling2_engine.cpp
     src/models/inkling2/loop/inkling2_gguf.cpp src/spec/head_sampler.cu
     src/models/gemma/gemma4/gemma4_arch.cpp src/models/gemma/gemma4/gemma4_layout.cpp
-    src/models/gemma/gemma4/gemma4_engine.cpp src/models/gemma/gemma4/gemma4_kernels.cu)
+    src/models/gemma/gemma4/gemma4_engine.cpp src/models/gemma/gemma4/gemma4_kernels.cu
+    src/models/deepseek/deepseek41/deepseek41_arch.cpp)
   # GLM-5.3-Flash (src/models/glm/glm5next): Model dispatch opens it by its GGUF arch, so the engine is in the library; it reads
   # weights through MappedGguf, which moves here from the per-tool source lists (tqserve, tqfn-stage).
   target_sources(tqllm PRIVATE src/core/common_kernels.cu src/experts/moe_common.cu src/core/gguf_mapped.cpp)
@@ -427,6 +428,8 @@ if(TQLLM_CUDA)
     target_sources(tqllm PRIVATE src/models/glm/glm5next/glm5next.cpp src/models/glm/glm5next/glm5next.cu src/models/glm/glm5next/glm5next_dsa.cu)
     # MiniMax-M3.1-Flash (src/models/minimax/m3, GGUF arch minimax-m3 from tools/minimax_convert.cpp); reuses the GLM kernels
     target_sources(tqllm PRIVATE src/models/minimax/m3/minimax.cpp src/models/minimax/m3/minimax.cu)
+    target_sources(tqllm PRIVATE src/models/deepseek/deepseek41/deepseek41_engram.cpp src/models/deepseek/deepseek41/deepseek41_cpu.cpp
+                   src/models/deepseek/deepseek41/deepseek41_engine.cpp src/models/deepseek/deepseek41/deepseek41_kernels.cu)
   else()
     target_sources(tqllm PRIVATE src/backends/cuda/moe_unsupported.cpp)
   endif()
@@ -586,6 +589,21 @@ if(TQLLM_CUDA)
   target_link_libraries(test-gemma4-first-logits PRIVATE tqllm CUDA::cudart)
   add_test(NAME gemma4-first-logits COMMAND test-gemma4-first-logits)
   set_tests_properties(gemma4-first-logits PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(test-deepseek41-kernels tests/deepseek41_kernels.cu src/models/deepseek/deepseek41/deepseek41_kernels.cu
+                 src/models/deepseek/deepseek41/deepseek41_arch.cpp src/models/deepseek/deepseek41/deepseek41_engram.cpp
+                 src/models/deepseek/deepseek41/deepseek41_cpu.cpp src/core/common_kernels.cu src/core/gguf_mapped.cpp
+                 $<TARGET_OBJECTS:tqllm-dequant-host> $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-qwen4exp-host>)
+  target_include_directories(test-deepseek41-kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/deepseek/deepseek41
+                             ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight)
+  target_link_libraries(test-deepseek41-kernels PRIVATE CUDA::cudart)
+  add_test(NAME deepseek41-kernels COMMAND test-deepseek41-kernels)
+  set_tests_properties(deepseek41-kernels PROPERTIES SKIP_RETURN_CODE 77)
+  if(TQLLM_MOE_ENGINES)
+    add_executable(test-deepseek41-parity tests/deepseek41_parity.cpp)
+    target_link_libraries(test-deepseek41-parity PRIVATE tqllm CUDA::cudart)
+    add_test(NAME deepseek41-parity COMMAND test-deepseek41-parity)
+    set_tests_properties(deepseek41-parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   add_executable(test-minimax tests/minimax.cu src/models/minimax/m3/minimax.cu src/core/common_kernels.cu src/experts/moe_common.cu)
   target_include_directories(test-minimax PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3)
   target_link_libraries(test-minimax PRIVATE CUDA::cudart)

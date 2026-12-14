@@ -22,4 +22,7 @@ std::unique_ptr<Engine> make_minimax_engine(const std::string &, uint32_t, const
                                             const std::string &, const std::string &) {
     unavailable("MiniMax-M3.1-Flash");
 }
+std::unique_ptr<Engine> make_deepseek41_engine(const std::string &, const std::string &, uint32_t, int, const EngineOptions &) {
+    unavailable("DeepSeek-V4.1-Flash-1214");
+}
 }  // namespace tqllm

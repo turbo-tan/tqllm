@@ -35,6 +35,14 @@ flags:
     kind: user
     default: "-"
     doc: "GLM-5.3-Flash: packed expert file (glm-pack-experts MODEL.gguf OUT.tqfnexp) for the expert banks: a bank miss copies the expert instead of repacking it; the engine page-locks it when it is at most half the host RAM, which also lets it prefetch (TQLLM_GLM_EXPERT_PF); a bigger file copies misses through pinned staging"
+  - name: TQLLM_DS41_EXPERT_SLOTS
+    kind: user
+    default: "0"
+    doc: "DeepSeek-V4.1-Flash-1214: keep this many routed experts per MoE layer in a MixedExpertCache bank (0: auto-fit full resident or bank within available memory)"
+  - name: TQLLM_DS41_EXPERT_BUDGET_MB
+    kind: user
+    default: "auto"
+    doc: "DeepSeek-V4.1-Flash-1214: device MiB budget for MixedExpertCache expert banks; forces banked mode when set"
   - name: TQLLM_DEBUG_DRAFT
     kind: retired
     default: "-"
