@@ -572,6 +572,16 @@ inline size_t cached_sequence_rows(size_t prompt, size_t max_tokens, size_t slot
 }
 // does the kept sequence (K/V capacity `kept_rows`) hold the next request?
 inline bool kept_sequence_fits(size_t prompt, size_t max_tokens, size_t kept_rows) { return prompt + max_tokens + 16 <= kept_rows; }
+// Quantized K/V (qsa-q8, qsa-q8q4): attention below the indexer budget reads a BF16 copy of the first rows (dense_k /
+// dense_v, fn_layers.hpp), written as the rows are and only then. A sequence without it (a conversation taken back from
+// the prompt park: the blob holds the quantized rows only; or one whose eager prefill passed the budget and freed it)
+// allocated a new copy at its kept position, leaving every earlier row unwritten: attention read them and the next
+// layer's router picked expert 256 of 256 ("mixed cache: expert out of range", 2 x V100 --split layer, np 2; the
+// ranks then diverged and the server hung). Such a prefix is not reused: the prompt is read again from the start.
+// dense_until: the first position whose attention no longer reads the copy (fn_layers' sparse_from_approx + 64).
+inline bool kept_prefix_lacks_dense(int kept, int dense_until, bool quant_kv, bool has_dense) {
+    return quant_kv && kept > 0 && kept < dense_until && !has_dense;
+}
 // the K/V rows the kept sequence has for the next request: kept_rows when it holds it, else it grows (its rows copied, or
 // more pages mapped) to the request plus room for the next turn, by a quarter at least so a long chat does not grow every
 // turn, never past the slot context; 0: the slot does not hold the request. Reading the whole prompt again instead cost a
