@@ -376,6 +376,11 @@ public:
     }
 
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
+        if (prof_ && prof_toks_ > 0) {
+            report_prof();
+            prof_ms_.fill(0.0);
+            prof_toks_ = 0;
+        }
         if (stats) {
             stats[0] = gen_.steps;
             stats[1] = gen_.drafted;
@@ -1334,6 +1339,7 @@ private:
         if (prof_) {
             prof_acc(7, 7, 8);
             ++prof_toks_;
+            if (prof_toks_ == 1 || (prof_toks_ % 8) == 0) report_prof();
         }
     }
 
