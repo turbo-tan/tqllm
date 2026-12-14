@@ -2,6 +2,7 @@
 // user-defined ones still match atomically (HF split_special_tokens=True, how pplx-embed-v2-context builds its document
 // input: "[D] " is split, "<|chunk_sep|>" is one token), and every id comes with the byte range of the text it covers.
 #include "tqllm/tokenizer.hpp"
+#include "chat_renderer.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -75,6 +76,32 @@ int main() {
     check(t.piece(6) == "<|sep|>", "piece() of a user-defined token: '" + t.piece(6) + "'");
     check(t.piece(0) == "a" && t.piece(99999999).empty(), "piece() of a normal token / an id outside the vocabulary");
     check(join(t.encode(t.piece(7) + "a")) == "7 0 ", "piece(id) encodes back to id");
+    {  // the renderer tqserve / tqtop serve chat with: a control-token BOS from the GGUF reaches the encoded prompt. A
+       // renderer built with "" (3.2.0) or with piece() blind to control tokens (cd7309bc9) starts with 'x' instead
+        GgufWriter g;
+        g.kv_str("general.architecture", "qwen35");
+        g.kv_str("tokenizer.ggml.model", "gpt2");
+        g.kv_str("tokenizer.ggml.pre", "qwen35");
+        //                                     0    1    2        3
+        g.kv_strs("tokenizer.ggml.tokens", {"x", "y", "<bos>", "<eos>"});
+        g.kv_i32s("tokenizer.ggml.token_type", {1, 1, 3, 3});
+        g.kv_strs("tokenizer.ggml.merges", {});
+        g.kv_u32("tokenizer.ggml.bos_token_id", 2);
+        g.kv_u32("tokenizer.ggml.eos_token_id", 3);
+        const std::string bpath = dir + "/bos.gguf";
+        g.write(bpath);
+        tqllm::Tokenizer bt;
+        bt.load(bpath);
+        const auto render = tqserve::model_chat_renderer("{{ bos_token }}{{ messages[0]['content'] }}{{ eos_token }}", bt);
+        tqllm::Json content; content.kind = tqllm::Json::String; content.str = "xy";
+        tqllm::Json role; role.kind = tqllm::Json::String; role.str = "user";
+        tqllm::Json m; m.kind = tqllm::Json::Object; m.obj = {{"role", role}, {"content", content}};
+        tqllm::Json msgs; msgs.kind = tqllm::Json::Array; msgs.arr.push_back(m);
+        tqllm::Json kw; kw.kind = tqllm::Json::Object;
+        const auto ids = bt.encode(render(msgs, nullptr, kw));
+        check(join(ids) == "2 0 1 3 ", "model_chat_renderer: BOS / EOS ids in the encoded chat prompt: " + join(ids));
+        std::remove(bpath.c_str());
+    }
     std::remove(path.c_str()); rmdir(dir.c_str());
     std::cout << (failures ? "tokenizer specials: FAILED\n" : "tokenizer specials: OK\n");
     return failures ? 1 : 0;

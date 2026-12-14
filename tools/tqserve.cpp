@@ -8,7 +8,7 @@
 #include "serve/session.hpp"
 #include "serve/api_adapters.hpp"
 #include "serve/stream_heartbeat.hpp"
-#include "serve/jinja_template.hpp"
+#include "serve/chat_renderer.hpp"
 #include "serve/embeddings.hpp"
 #include "serve/cuda_health.hpp"
 #include "gguf.hpp"
@@ -918,8 +918,7 @@ int main(int argc, char ** argv) {
             std::cerr << "tqserve: no chat template in the model (GGUF tokenizer.chat_template or <model-dir>/chat_template.jinja); using the native Qwen layout\n";
         } else {
             try {
-                renderer = tqserve::chat_renderer(std::make_shared<const tqserve::JinjaTemplate>(src),
-                                                  tokenizer.piece(tokenizer.bos_id()), tokenizer.piece(tokenizer.eos_id()));
+                renderer = tqserve::model_chat_renderer(src, tokenizer);
             } catch (const std::exception & e) { std::cerr << "tqserve: chat template: " << e.what() << "\n"; return 2; }
             if (!template_kwargs_text.empty()) {
                 try { default_kwargs = tqllm::parse_json(template_kwargs_text); } catch (const std::exception & e) { std::cerr << "tqserve: --chat-template-kwargs: " << e.what() << "\n"; return 2; }
