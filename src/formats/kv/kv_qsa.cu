@@ -1377,18 +1377,18 @@ template<int G> static void qsa_tc_attr_g() {
 }
 template<int G> static void launch_qsa_tc(int tc, const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                                           const int32_t * positions, const uint8_t * valid, float * output, int width, int first_cells,
-                                          int kv_heads, int tokens, cudaStream_t stream) {
+                                          int kv_heads, int tokens, cudaStream_t stream, bool allow_cp_async = true) {
     qsa_tc_attr_g<G>();
     if constexpr (G == 8) {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         const bool capturing = cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone;
-        if (tc == 4 && tokens >= 32 && !capturing && !tqllm_dev::attn_volta()) {
+        if (allow_cp_async && tc == 4 && tokens >= 32 && !capturing && !tqllm_dev::attn_volta()) {
             if (qsa_launch_grp_g8(4, query, keys, values, positions, valid, output, width, first_cells, kv_heads, tokens, stream)) return;
         }
     }
     if (tc == 4 && !tqllm_dev::attn_volta() && tqllm_dev::smem_optin() >= qsatc::smem_fast_bytes())
         qsa_prefill_tc_fast_k<G><<<dim3(tokens, kv_heads), 256, qsatc::smem_fast_bytes(), stream>>>(query, keys, values, positions, valid, output, width, first_cells, kv_heads);
-    else if (tc == 3 && !tqllm_dev::attn_volta()) qsa_prefill_tc_pipe_k<G><<<dim3(kv_heads, tokens), 256, qsatc::smem_pipe_bytes(), stream>>>(query, keys, values, positions, valid, output, width, first_cells, kv_heads);
+    else if (allow_cp_async && tc == 3 && !tqllm_dev::attn_volta()) qsa_prefill_tc_pipe_k<G><<<dim3(kv_heads, tokens), 256, qsatc::smem_pipe_bytes(), stream>>>(query, keys, values, positions, valid, output, width, first_cells, kv_heads);
     else if (tc >= 2) qsa_prefill_tc_k<8, G><<<dim3(kv_heads, tokens), 256, qsatc::smem_bytes(), stream>>>(query, keys, values, positions, valid, output, width, first_cells, kv_heads);
     else qsa_prefill_tc_k<4, G><<<dim3(kv_heads, tokens), 128, qsatc::smem_bytes(), stream>>>(query, keys, values, positions, valid, output, width, first_cells, kv_heads);
     ck(cudaPeekAtLastError());
@@ -1411,7 +1411,7 @@ bool qsa_tc_ok(int heads, int kv_heads, int dim) {
 }
 void qsa_attention_grouped(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                            const QsaDeviceSelection & selected, float * scores, float * inv, float * output, int tokens,
-                           int first_cells, int heads, int kv_heads, int dim, cudaStream_t stream) {
+                           int first_cells, int heads, int kv_heads, int dim, cudaStream_t stream, bool any_host) {
     const int tc = tqllm_dev::attn_volta() ? (qsa_tc_mode() == 0 ? 0 : 2) : qsa_tc_mode(), g = heads / kv_heads;
     const bool tc_path = tc != 0 && (g == 12 || g == 8) && dim == 256;
     if (!query || !keys || !values || !selected.positions || !selected.valid || (!tc_path && (!scores || !inv)) || !output || tokens <= 0 ||
@@ -1419,8 +1419,9 @@ void qsa_attention_grouped(const float * query, const __nv_bfloat16 * keys, cons
         heads / kv_heads > kQsaMaxGroup || dim <= 0 || dim > 256)
         throw std::invalid_argument("QSA grouped attention: invalid dimensions or pointer");
     if (tc_path) {
-        if (g == 12) launch_qsa_tc<12>(tc, query, keys, values, selected.positions, selected.valid, output, selected.width, first_cells, kv_heads, tokens, stream);
-        else launch_qsa_tc<8>(tc, query, keys, values, selected.positions, selected.valid, output, selected.width, first_cells, kv_heads, tokens, stream);
+        const bool allow_cp_async = !any_host && !scores;
+        if (g == 12) launch_qsa_tc<12>(tc, query, keys, values, selected.positions, selected.valid, output, selected.width, first_cells, kv_heads, tokens, stream, allow_cp_async);
+        else launch_qsa_tc<8>(tc, query, keys, values, selected.positions, selected.valid, output, selected.width, first_cells, kv_heads, tokens, stream, allow_cp_async);
         return;
     }
     if (heads / kv_heads == 12 && dim == 256) {  // fixed-shape kernel (bitwise equal to the generic one)

@@ -48,6 +48,7 @@ struct KvSelected {
     float * scores = nullptr;     // prefill blocks (tokens >= 32): [tokens][heads][width] scratch; null: the per-query path
     float * inv = nullptr;        // [tokens][heads]
     cudaStream_t stream = nullptr;
+    bool any_host = false;        // true when K or V maps VMM host pages (disables cp.async kernels on sm_80+)
 };
 
 // Who made the format and what was borrowed; printed by `tqserve --list-kv` and logged when a format loads (TQLLM_DEBUG=memlog).

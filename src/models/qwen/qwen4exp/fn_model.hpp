@@ -99,13 +99,14 @@ struct DecodeModel {
     float draft_conf = 1.f;  // top probability of the last MTP draft (FnConfig::draft_tau)
     // After a long prompt: the trunk's K/V pages wholly below len - keep move to pinned host memory (same addresses);
     // returns the device bytes freed. TQFN_KV_HOST_KEEP: positions kept on the device (32768); TQFN_KV_HOST=0: off.
-    size_t kv_to_host(size_t keep_rows = SIZE_MAX) {
+    size_t kv_to_host(size_t keep_rows = SIZE_MAX, bool reset_gather_cache = true) {
         const size_t keep = keep_rows == SIZE_MAX ? size_t(fn_kv_host_keep(cp)) : keep_rows;
         size_t freed = 0;
         for (size_t l = 0; l <= att.size(); ++l) {  // the trunk's attention layers, then the MTP layer (index L, its own gather)
             auto & a = l < att.size() ? att[l] : mtp_att;
             const int world = cp.run.split && !cp.run.small_card ? int(cp.run.ranges.size()) : 1;  // measured on 24 GB cards
             if (!a.k || !a.k->vmm || !tqllm::flashnext::kv_host_moves(size_t(a.len), keep, world)) continue;
+            const bool had_host = a.k->any_host() || a.v->any_host();
             const size_t cap = size_t(kv_cap(a, cp.rt.kv_capacity));
             const size_t k_row = a.k->bytes / cap, v_row = a.v->bytes / cap;
             const size_t kept = tqllm::flashnext::kv_host_keep(keep, world);
@@ -116,8 +117,9 @@ struct DecodeModel {
             for (size_t i = 0; i < cut_v; ++i)
                 if (!a.v->on_host[i] && a.v->move(i, true)) freed += a.v->page;
             if (a.k->any_host() || a.v->any_host()) {
+                const bool fresh = size_t(l) >= host_gathers().size() || !host_gathers()[size_t(l)];
                 make_host_gather(cp, int(l));  // decode reads these rows through it: made before the bank refill
-                host_gather(int(l))->reset_cache(a.k->p, nullptr);
+                if (fresh || !had_host || reset_gather_cache) host_gather(int(l))->reset_cache(a.k->p, nullptr);
             }
         }
         return freed;
@@ -127,10 +129,28 @@ struct DecodeModel {
     size_t kv_to_device() {
         size_t moved = 0;
         for (size_t l = 0; l <= att.size(); ++l)
-            if (auto & a = l < att.size() ? att[l] : mtp_att; a.k && a.k->vmm)
-            for (KvBuf * b : {a.k.get(), a.v.get()}) for (size_t i = 0; i < b->on_host.size(); ++i)
-                if (b->on_host[i] && b->move(i, false)) moved += b->page;
+            if (auto & a = l < att.size() ? att[l] : mtp_att; a.k && a.k->vmm) {
+                const size_t cap = size_t(kv_cap(a, cp.rt.kv_capacity));
+                const size_t k_row = cap ? a.k->bytes / cap : 0, v_row = cap ? a.v->bytes / cap : 0;
+                const size_t written_k = size_t(std::max(0, a.len)) * k_row, written_v = size_t(std::max(0, a.len)) * v_row;
+                for (size_t i = 0; i < a.k->on_host.size() && i * a.k->page < written_k; ++i)
+                    if (a.k->on_host[i] && tqllm::device_free_bytes() > (size_t(3072) << 20) && a.k->move(i, false)) moved += a.k->page;
+                for (size_t i = 0; i < a.v->on_host.size() && i * a.v->page < written_v; ++i)
+                    if (a.v->on_host[i] && tqllm::device_free_bytes() > (size_t(3072) << 20) && a.v->move(i, false)) moved += a.v->page;
+            }
         return moved;
+    }
+    void ensure_kv_tail_on_device(int pos_end) {
+        for (size_t l = 0; l <= att.size(); ++l) {
+            auto & a = l < att.size() ? att[l] : mtp_att;
+            if (!a.k || !a.k->vmm) continue;
+            const int cap = kv_cap(a, cp.rt.kv_capacity);
+            if (cap <= 0) continue;
+            const size_t k_row = a.k->bytes / size_t(cap), v_row = a.v->bytes / size_t(cap);
+            const int end = std::min(cap, pos_end);
+            a.k->ensure_range_on_device(k_row, a.len, end, a.len);
+            a.v->ensure_range_on_device(v_row, a.len, end, a.len);
+        }
     }
     size_t kv_device_bytes() const {
         size_t total = 0;

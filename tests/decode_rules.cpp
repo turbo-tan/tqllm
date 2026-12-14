@@ -1488,13 +1488,48 @@ int main() {
               keep_request_graphs(42, 42, 3, 3, &dummy_arena, &dummy_arena, false) &&
               keep_mtp_graphs(true, 3, 3, &dummy_arena, &dummy_arena),
               "decoupled mtp_graphs stays valid when full_graphs was never captured under --split layer");
-        for (const int cap : {1024, 4096, 16384, 262144}) {
+        for (const int cap : {1024, 4096, 16384, 262144, 1048576}) {
             const int64_t positions = mrope_table_positions(cap);
             check(graph_prepare_rope_last(0, 1, cap) < positions &&
                   graph_prepare_rope_last(cap - 1, 1, cap) < positions &&
                   graph_prepare_rope_last(cap - 8, 8, cap) < positions &&
                   graph_prepare_rope_last(cap, 0, cap) == positions - 1,
                   "graph_prepare_rope_last stays strictly inside mrope_table_positions for all valid decode/verify steps");
+        }
+        check(small_card_auto_keep_bytes(false) == (size_t(512) << 20) &&
+              small_card_auto_keep_bytes(true) == (size_t(864) << 20),
+              "small_card_auto_keep_bytes reserves 352 MiB extra when DFlash2 is loaded");
+        check(small_card_mtp_slots(false, 128, 8) == 128 &&
+              small_card_mtp_slots(false, 128, 23) == 128 &&
+              std::string(flashnext_layer_profile(40, 128)) == std::string(flashnext_layer_profile(40, 256)) &&
+              !std::string(flashnext_layer_profile(40, 128)).empty(),
+              "REAP-128E: Volta MTP bank clamps to 128/128 experts and 40x128 shares the Qwen4 layer entropy profile");
+        {
+            const size_t MB = size_t(1) << 20;
+            check(pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, true) == AutoKv::Q8Q4,
+                  "16 GB REAP-128E at 1M context: auto-KV selects qsa-q8q4 + host_kv when all experts fit");
+            check(pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, false, 1048576, true) == AutoKv::Bf16Host &&
+                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 131072, true) == AutoKv::Bf16Host &&
+                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, false) == AutoKv::Bf16Host,
+                  "pick_auto_kv_long preserves Bf16Host on non-small cards, <256K context, or spilling experts");
+            check(small_card_max_chunk(true, 16384, 32768) == 16384 &&
+                  small_card_max_chunk(false, 16384, 32768) == 32768 &&
+                  !small_card_borrows_all_banks(true, true, 20465, 16384, true) &&
+                  small_card_borrows_all_banks(true, false, 20465, 16384, true),
+                  "full-resident 16 GB small card caps chunk at engine_chunk and avoids evicting all 40 banks on multi-chunk prompts");
+            bool slices_ok = true;
+            for (int nb = 32; nb <= 4096 && slices_ok; ++nb) {
+                int sum = 0;
+                for (int rem = nb; rem > 0;) {
+                    const int sn = qsa_host_gather_slice(rem);
+                    if (sn < 32 || sn > 64) { slices_ok = false; break; }
+                    sum += sn;
+                    rem -= sn;
+                }
+                if (sum != nb) slices_ok = false;
+            }
+            check(slices_ok && qsa_host_gather_slice(2048) == 64 && qsa_host_gather_slice(95) == 47,
+                  "qsa_host_gather_slice decomposes every prefill QSA batch >= 32 into Tensor-Core [32, 64] slices");
         }
     }
     {   // presence_penalty window: the last lastn tokens in front of a verify row (output tail, then the drafts)

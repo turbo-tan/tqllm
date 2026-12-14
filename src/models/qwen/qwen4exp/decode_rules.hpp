@@ -238,6 +238,12 @@ inline void drafter_done(DrafterPick & p, int which, int tokens, double seconds)
 inline size_t auto_keep_bytes(size_t sequences, size_t state, size_t reserve) {
     return (std::max<size_t>(sequences, 1) - 1) * state + reserve + (size_t(256) << 20);
 }
+// Extra keep on a small card when DFlash2 is loaded: short prompts (< 256 tokens) skip prefill bank borrowing while
+// verify steps still allocate DFlash2 target-layer capture / verify scratch and Volta's 16-row head logits buffer.
+constexpr size_t kSmallCardDflashKeepBytes = size_t(352) << 20;
+inline size_t small_card_auto_keep_bytes(bool dflash = false) {
+    return (size_t(512) << 20) + (dflash ? kSmallCardDflashKeepBytes : 0);
+}
 // The fewest slots a bank keeps: every distinct expert of the largest verify block (drafts + 1 rows of topk), rounded up
 // to 8 (5 drafts x top-10: 64; a small card's 3 drafts: 40), so layer_takes_waves keeps the split path at every bank size.
 inline int verify_slot_min(int drafts, int topk) { return ((std::max(drafts, 0) + 1) * topk + 7) / 8 * 8; }
@@ -1245,7 +1251,7 @@ inline bool cpu_miss_supports_type(int type) {
 // (BF16 30 / F16 1 / Q8_0 8 trunks: 144), 64 above 256 experts.
 inline int small_card_mtp_slots(bool mma, int experts, int trunk_type) {
     if (mma || experts > 256) return 64;
-    return (trunk_type == 30 || trunk_type == 1 || trunk_type == 8) ? 144 : experts;
+    return (trunk_type == 30 || trunk_type == 1 || trunk_type == 8) ? std::min(experts, 144) : experts;
 }
 // Resident Q8_0 (I8H) gate+up/split projection kernel: the mma kernel where the caller picked it, the Volta kernel
 // below sm_80 across all batch widths (on sm_80+ small matrices it misroutes UD-IQ4_XS), else the fast split-K matvec.
@@ -1287,7 +1293,7 @@ inline bool cpu_pool_reads_packed(int env_threads, bool exact, int cores, bool s
 inline const char * flashnext_layer_profile(int layers, int experts) {
     if (layers == 48 && experts == 512)
         return "314,291,269,160,189,219,248,239,208,135,212,160,227,227,172,128,128,145,227,169,164,197,236,141,152,134,182,137,189,167,167,128,128,135,213,143,153,170,226,128,129,140,161,131,140,140,176,165";
-    if (layers == 40 && experts == 256)
+    if (layers == 40 && (experts == 256 || experts == 128))
         return "203,174,182,135,155,154,118,122,143,141,121,128,143,155,198,110,115,140,185,87,96,135,162,157,94,126,162,120,128,138,136,122,129,148,159,162,172,159,176,201";
     return "";
 }
@@ -1510,6 +1516,15 @@ inline int small_card_chunk(int prompt_tokens, int max_chunk) {
     const int up = (prompt_tokens + 1023) / 1024 * 1024;
     return std::min(max_chunk, std::max(up, 1024));
 }
+// When every expert already fits in VRAM on a 16 GB card (e.g. REAP-128E: 128/128 slots), no non-resident experts
+// stream per chunk, so multi-chunk prompts keep the engine's 16K chunk cap instead of inflating to 32K (which evicted
+// banks) and borrow only the shortfall instead of releasing all 40 banks.
+inline int small_card_max_chunk(bool all_experts_resident, int engine_chunk, int max_chunk = 32768) {
+    return all_experts_resident && engine_chunk > 0 ? std::min(engine_chunk, max_chunk) : max_chunk;
+}
+inline bool small_card_borrows_all_banks(bool small_card, bool all_experts_resident, int tokens, int chunk, bool auto_borrow) {
+    return small_card && !all_experts_resident && tokens > chunk && auto_borrow;
+}
 // A 24 GB card's prefill chunk for a prompt shorter than the engine chunk: the prompt's length rounded up to 1 KiB (at
 // least min_chunk, prefill_choice's floor), so its plan sizes the scratch arena for the prompt and not for a 16K chunk.
 // The prompt is one chunk either way (same chunk boundaries, same selection block), so the text does not change; the plan
@@ -1624,6 +1639,15 @@ inline AutoKv pick_auto_kv(size_t headroom, size_t need_bf16, size_t need_q8, si
     if (need_q8 <= headroom) return AutoKv::Q8;
     if (need_q8q4 <= headroom) return AutoKv::Q8Q4;
     return AutoKv::Bf16Host;
+}
+// On 16 GB cards where all experts fit (e.g. REAP-128E: ~5.9 GiB banks) and context >= 256K, full-context K/V overflows
+// device VRAM onto host VMM pages: qsa-q8q4 + host_kv keeps all 128/128 banks resident while cutting 1M host-K/V RAM and
+// PCIe gather traffic by 2.46x (8.1 GiB vs 20.0 GiB BF16).
+inline AutoKv pick_auto_kv_long(size_t headroom, size_t need_bf16, size_t need_q8, size_t need_q8q4,
+                                bool small_card, int context, bool all_experts_fit) {
+    const AutoKv base = pick_auto_kv(headroom, need_bf16, need_q8, need_q8q4);
+    if (base == AutoKv::Bf16Host && small_card && all_experts_fit && context >= 262144) return AutoKv::Q8Q4;
+    return base;
 }
 // Map CLI / TQFN_KV names (including llama.cpp / --list-kv aliases) onto Flash-Next's QSA-capable KV formats.
 inline std::string resolve_fn_kv_name(const char * raw) {
@@ -1882,5 +1906,11 @@ inline bool presence_window_has(const std::vector<int> & win, const int * block,
     if (lastn <= 0) return false;
     const int drop = std::min(int(win.size()), std::max(0, int(win.size()) + row - lastn));
     return std::find(win.begin() + drop, win.end(), tok) != win.end();
+}
+// Prefill QSA slice size through QsaGather when part of K/V lives on the host: 32..64 queries per gather so every slice
+// stays on the Tensor-Core prefill kernel (nb >= 32) while shared QsaGather scratch stays <= 64 x 2051 rows (~105 MiB).
+inline int qsa_host_gather_slice(int rem) {
+    if (rem <= 64) return rem;
+    return rem < 96 ? rem / 2 : 64;
 }
 }  // namespace tqllm::flashnext

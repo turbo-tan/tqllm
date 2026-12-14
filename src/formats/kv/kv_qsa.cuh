@@ -29,7 +29,7 @@ bool qsa_attention_dense_tc(const float * query, const __nv_bfloat16 * keys, con
 bool qsa_tc_ok(int heads, int kv_heads, int dim);
 void qsa_attention_grouped(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                            const QsaDeviceSelection & selected, float * scores, float * inv, float * output, int tokens,
-                           int first_cells, int heads, int kv_heads, int dim, cudaStream_t);
+                           int first_cells, int heads, int kv_heads, int dim, cudaStream_t, bool any_host = false);
 
 enum class QsaKvKind : int { Bf16 = 0, Q8 = 1, Q4 = 2 };
 
