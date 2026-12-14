@@ -170,7 +170,7 @@ Neural Engine route. [MLX_BACKEND.md](MLX_BACKEND.md) is the older development l
 | `router.hpp`, `peer.hpp`, `state_peer.hpp` | `--peer` multi-box routing and conversation states fetched between boxes |
 | `embeddings.hpp`, `readouts.hpp` | `/v1/embeddings`, tqSense readouts |
 | `monitor*.hpp`, `monitor.html` | read-only telemetry at `/monitor` ([MONITOR.md](MONITOR.md)) |
-| `monitor_server.hpp`, `chat.html` | tqChat: the built-in chat page at `/` and `/chat` (tool loop, settings, HTML / SVG preview), proxied to the server's own `/v1/chat/completions`; `tests/test_chat_ui.py` |
+| `monitor_server.hpp`, `chat.html` | tqChat: the built-in chat page at `/` and `/chat` (tool loop, settings, HTML / SVG preview, html file cards, per-reply stats chip), proxied to the server's own `/v1/chat/completions`; `tests/test_chat_ui.py`, `tests/test_chat_filecard.py` |
 
 ## Where to start
 
