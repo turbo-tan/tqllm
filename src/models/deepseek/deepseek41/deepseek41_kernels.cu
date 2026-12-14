@@ -479,6 +479,125 @@ __global__ void sparse_attn_sink_batch_k(const float * __restrict__ q, const flo
     }
 }
 
+template <int H_TILE, int KV_TILE, bool BATCH>
+__global__ void __launch_bounds__(256) sparse_attn_gqa_k(
+    const float * __restrict__ q, const float * __restrict__ win_kv, const float * __restrict__ chunk_kv,
+    const float * __restrict__ compress_kv, const int32_t * __restrict__ topk_idxs, uint32_t topk_cap,
+    const float * __restrict__ attn_sinks, uint32_t pos0, uint32_t win_size, uint32_t kd, uint32_t heads,
+    uint32_t ratio, float * __restrict__ o_out) {
+    extern __shared__ float sh_mem[];
+    const uint32_t h0 = blockIdx.x * uint32_t(H_TILE);
+    const uint32_t t = blockIdx.y;
+    const uint32_t pos = pos0 + t;
+    const uint32_t n_win = min(pos + 1, win_size);
+    const uint32_t win_start = pos + 1 - n_win;
+    const uint32_t compress_len = BATCH ? (ratio ? (pos + 1) / ratio : 0u) : topk_cap;
+    const uint32_t n_comp = BATCH ? (topk_cap ? min(topk_cap, compress_len) : 0u) : topk_cap;
+    const uint32_t M = n_win + n_comp;
+    const int32_t * tk_t = topk_idxs ? (topk_idxs + size_t(t) * topk_cap) : nullptr;
+    const float scale = rsqrtf(float(kd));
+
+    float * Q_s = sh_mem;
+    float * K_tile = Q_s + size_t(H_TILE) * kd;
+    float * sh_s = K_tile + size_t(KV_TILE) * kd;
+    float * sh_p = sh_s + size_t(H_TILE) * KV_TILE;
+    float * sh_alpha = sh_p + size_t(H_TILE) * KV_TILE;
+    float * m_s = sh_alpha + H_TILE;
+    float * l_s = m_s + H_TILE;
+
+    const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (uint32_t i = tid; i < uint32_t(H_TILE) * kd; i += 256) {
+        const uint32_t hi = i / kd, d = i % kd;
+        const uint32_t h = h0 + hi;
+        Q_s[i] = (h < heads) ? q[(size_t(t) * heads + h) * kd + d] : 0.f;
+    }
+    if (tid < uint32_t(H_TILE)) {
+        const uint32_t h = h0 + tid;
+        m_s[tid] = (h < heads) ? attn_sinks[h] : 0.f;
+        l_s[tid] = 1.f;
+    }
+    __syncthreads();
+
+    float acc0[H_TILE]{};
+    float acc1[H_TILE]{};
+    const uint32_t d0 = tid, d1 = tid + 256;
+
+    auto kv_row = [&](uint32_t m) -> const float * {
+        if (m < n_win) {
+            const uint32_t w = win_start + m;
+            if (BATCH && w >= pos0) return chunk_kv + size_t(w - pos0) * kd;
+            return win_kv + size_t(w % win_size) * kd;
+        }
+        const uint32_t j = m - n_win;
+        const int32_t ci = (!BATCH) ? (tk_t ? tk_t[j] : int32_t(j))
+                                    : ((compress_len <= topk_cap || !tk_t) ? int32_t(j) : tk_t[j]);
+        return compress_kv + size_t(ci) * kd;
+    };
+
+    for (uint32_t m0 = 0; m0 < M; m0 += uint32_t(KV_TILE)) {
+        const uint32_t cnt = min(uint32_t(KV_TILE), M - m0);
+        if (warp < cnt) {
+            const float * kptr = kv_row(m0 + warp);
+            float dp[H_TILE]{};
+            for (uint32_t d = lane; d < kd; d += 32) {
+                const float kv = kptr[d];
+                K_tile[size_t(warp) * kd + d] = kv;
+#pragma unroll
+                for (int hi = 0; hi < H_TILE; ++hi) dp[hi] += Q_s[size_t(hi) * kd + d] * kv;
+            }
+#pragma unroll
+            for (int hi = 0; hi < H_TILE; ++hi) {
+                const float s = common::warp_sum(dp[hi]);
+                if (lane == 0) sh_s[hi * KV_TILE + int(warp)] = s * scale;
+            }
+        }
+        __syncthreads();
+
+        if (tid < uint32_t(H_TILE)) {
+            float m_new = m_s[tid];
+            for (uint32_t w = 0; w < cnt; ++w) m_new = fmaxf(m_new, sh_s[int(tid) * KV_TILE + int(w)]);
+            const float alpha = expf(m_s[tid] - m_new);
+            float l_add = 0.f;
+            for (uint32_t w = 0; w < cnt; ++w) {
+                const float p = expf(sh_s[int(tid) * KV_TILE + int(w)] - m_new);
+                sh_p[int(tid) * KV_TILE + int(w)] = p;
+                l_add += p;
+            }
+            sh_alpha[tid] = alpha;
+            m_s[tid] = m_new;
+            l_s[tid] = l_s[tid] * alpha + l_add;
+        }
+        __syncthreads();
+
+        if (d0 < kd) {
+#pragma unroll
+            for (int hi = 0; hi < H_TILE; ++hi) {
+                float a = acc0[hi] * sh_alpha[hi];
+                for (uint32_t w = 0; w < cnt; ++w) a += sh_p[hi * KV_TILE + int(w)] * K_tile[size_t(w) * kd + d0];
+                acc0[hi] = a;
+            }
+        }
+        if (d1 < kd) {
+#pragma unroll
+            for (int hi = 0; hi < H_TILE; ++hi) {
+                float a = acc1[hi] * sh_alpha[hi];
+                for (uint32_t w = 0; w < cnt; ++w) a += sh_p[hi * KV_TILE + int(w)] * K_tile[size_t(w) * kd + d1];
+                acc1[hi] = a;
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int hi = 0; hi < H_TILE; ++hi) {
+        const uint32_t h = h0 + uint32_t(hi);
+        if (h >= heads) continue;
+        const float inv = 1.f / l_s[hi];
+        float * oh = o_out + (size_t(t) * heads + h) * kd;
+        if (d0 < kd) oh[d0] = acc0[hi] * inv;
+        if (d1 < kd) oh[d1] = acc1[hi] * inv;
+    }
+}
+
 __global__ void commit_win_kv_k(const float * __restrict__ chunk_kv, float * __restrict__ win_kv, uint32_t pos0,
                                 uint32_t t0, uint32_t cnt, uint32_t win_size, uint32_t kd) {
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -810,6 +929,15 @@ void ds41_select_topk(float * scores, uint32_t compress_len, uint32_t topk, bool
 void ds41_sparse_attn_sink(const float * q, const float * win_kv, const float * compress_kv, const int32_t * topk_idxs,
                            const float * attn_sinks, uint32_t pos, uint32_t win_size, uint32_t kd, uint32_t heads,
                            uint32_t n_comp, float * o_out, cudaStream_t s) {
+    if (kd <= 512 && (kd % 32) == 0 && (heads % 8) == 0) {
+        const size_t smem = (size_t(8 + 8) * kd + 8 * 8 * 2 + 24) * sizeof(float);
+        if (smem > 48u * 1024u)
+            cudaFuncSetAttribute(sparse_attn_gqa_k<8, 8, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+        sparse_attn_gqa_k<8, 8, false><<<dim3(heads / 8, 1), 256, smem, s>>>(
+            q, win_kv, nullptr, compress_kv, topk_idxs, n_comp, attn_sinks, pos, win_size, kd, heads, 0, o_out);
+        ck_launch("ds41_sparse_attn_sink");
+        return;
+    }
     const uint32_t n_win = std::min(pos + 1, win_size);
     const uint32_t win_start = pos + 1 - n_win;
     const uint32_t M = n_win + n_comp;
@@ -824,6 +952,24 @@ void ds41_sparse_attn_sink_batch(const float * q, const float * win_kv, const fl
                                  const float * attn_sinks, uint32_t pos0, uint32_t n, uint32_t win_size, uint32_t kd,
                                  uint32_t heads, uint32_t ratio, float * o_out, cudaStream_t s) {
     if (n == 0) return;
+    if (kd <= 512 && (kd % 32) == 0 && n >= 4 && (heads % 16) == 0) {
+        const size_t smem = (size_t(16 + 8) * kd + 16 * 8 * 2 + 48) * sizeof(float);
+        if (smem > 48u * 1024u)
+            cudaFuncSetAttribute(sparse_attn_gqa_k<16, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+        sparse_attn_gqa_k<16, 8, true><<<dim3(heads / 16, n), 256, smem, s>>>(
+            q, win_kv, chunk_kv, compress_kv, topk_idxs, topk_cap, attn_sinks, pos0, win_size, kd, heads, ratio, o_out);
+        ck_launch("ds41_sparse_attn_sink_batch");
+        return;
+    }
+    if (kd <= 512 && (kd % 32) == 0 && (heads % 8) == 0) {
+        const size_t smem = (size_t(8 + 8) * kd + 8 * 8 * 2 + 24) * sizeof(float);
+        if (smem > 48u * 1024u)
+            cudaFuncSetAttribute(sparse_attn_gqa_k<8, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+        sparse_attn_gqa_k<8, 8, true><<<dim3(heads / 8, n), 256, smem, s>>>(
+            q, win_kv, chunk_kv, compress_kv, topk_idxs, topk_cap, attn_sinks, pos0, win_size, kd, heads, ratio, o_out);
+        ck_launch("ds41_sparse_attn_sink_batch");
+        return;
+    }
     const uint32_t max_win = std::min(pos0 + n, win_size);
     const uint32_t max_comp = ratio ? std::min(topk_cap, (pos0 + n) / ratio) : 0;
     const uint32_t M = max_win + max_comp;
