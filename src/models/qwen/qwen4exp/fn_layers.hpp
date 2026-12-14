@@ -567,7 +567,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                         tqllm::KvSelected sub = att;
                         sub.keys = gather->keys();
                         sub.values = gather->values();
-                        sub.queries = qp + size_t(s0) * heads * dim;
+                        sub.query = qp + size_t(s0) * heads * dim;
                         sub.output = op + size_t(s0) * heads * dim;
                         sub.positions = gather->positions();
                         sub.valid = sel.valid + size_t(s0) * sel.width;
