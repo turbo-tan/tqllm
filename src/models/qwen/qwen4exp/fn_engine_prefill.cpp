@@ -973,7 +973,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             const auto r_now = room_for(mtp_room, heads_parked);
             const size_t live_free = free_now() + mtp_room + heads_parked;
             const size_t plan_free = r_now.have < r_now.room ? live_free : (std::max(r_now.room, banks_total) - banks_total);
-            plan = tqllm::prefill_plan(sh, tu, T, plan_free);
+            tqllm::PrefillTuning tg = tu;  // the admit check's workspace; tu keeps the chunk choice's
+            tg.workspace_bytes = tqllm::flashnext::general_plan_workspace(volta_sc, f_.cp->run.tune.reserve_set, P0 + T > sparse_from_plan,
+                                                                         T, tu.workspace_bytes);
+            plan = tqllm::prefill_plan(sh, tg, T, plan_free);
             if (!f_.cp->run.split && f_.cp->run.tune.borrow == tqllm::BorrowMode::Auto && (T <= chunk || all_res)) {
                 int piece = 0; bool seen_short = false, has_interior_short_turn = false;
                 for (int b = P0, e; b < P; b = e) {
