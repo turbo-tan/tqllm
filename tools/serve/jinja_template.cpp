@@ -103,4 +103,12 @@ std::string JinjaTemplate::render(const tqllm::Json & messages, const tqllm::Jso
     return parts->as_string().str();
 }
 
+std::function<std::string(const tqllm::Json &, const tqllm::Json *, const tqllm::Json &)>
+chat_renderer(std::shared_ptr<const JinjaTemplate> tpl, std::string bos_token, std::string eos_token) {
+    return [tpl = std::move(tpl), bos = std::move(bos_token), eos = std::move(eos_token)](
+               const tqllm::Json & messages, const tqllm::Json * tools, const tqllm::Json & kwargs) {
+        return tpl->render(messages, tools, true, &kwargs, bos, eos);
+    };
+}
+
 }  // namespace tqserve

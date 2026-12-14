@@ -918,10 +918,8 @@ int main(int argc, char ** argv) {
             std::cerr << "tqserve: no chat template in the model (GGUF tokenizer.chat_template or <model-dir>/chat_template.jinja); using the native Qwen layout\n";
         } else {
             try {
-                auto tpl = std::make_shared<tqserve::JinjaTemplate>(src);
-                renderer = [tpl](const tqllm::Json & messages, const tqllm::Json * tools, const tqllm::Json & kwargs) {
-                    return tpl->render(messages, tools, true, &kwargs);
-                };
+                renderer = tqserve::chat_renderer(std::make_shared<const tqserve::JinjaTemplate>(src),
+                                                  tokenizer.piece(tokenizer.bos_id()), tokenizer.piece(tokenizer.eos_id()));
             } catch (const std::exception & e) { std::cerr << "tqserve: chat template: " << e.what() << "\n"; return 2; }
             if (!template_kwargs_text.empty()) {
                 try { default_kwargs = tqllm::parse_json(template_kwargs_text); } catch (const std::exception & e) { std::cerr << "tqserve: --chat-template-kwargs: " << e.what() << "\n"; return 2; }

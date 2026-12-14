@@ -4,6 +4,7 @@
 // like llama.cpp --jinja, and is the reference the native renderer is tested against.
 #include "nlohmann/json.hpp"
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -22,5 +23,12 @@ private:
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };
+
+// The renderer tqserve --jinja serves chat with: bos_token / eos_token are the model's own BOS / EOS text, as HF
+// apply_chat_template passes them. The chat path adds no BOS of its own (session.hpp prepare), so a template that opens
+// with {{ bos_token }} (Gemma 4, Llama 3) rendered with "" sends the prompt without BOS; Gemma 4 then drifts (tqGem-E4B
+// blind_ood: MOC flags on dealer tables, invented NEWS rows) while the same prompt with BOS matches HF token for token.
+std::function<std::string(const tqllm::Json & messages, const tqllm::Json * tools, const tqllm::Json & kwargs)>
+chat_renderer(std::shared_ptr<const JinjaTemplate> tpl, std::string bos_token, std::string eos_token);
 
 }  // namespace tqserve

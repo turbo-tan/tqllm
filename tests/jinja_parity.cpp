@@ -110,6 +110,19 @@ int main(int argc, char ** argv) {
         std::cout << "server --system reaches the Jinja template: " << (sys_ok ? "yes" : "NO") << "\n";
         bad += !sys_ok;
     }
+    {  // tqserve's chat renderer passes the model's BOS text: a {{ bos_token }} template (Gemma 4) keeps its BOS. The old
+       // renderer passed "", so the chat prompt had no BOS (tqGem-E4B blind_ood 534 vs HF 535 tokens, replies drift)
+        const auto gem = std::make_shared<const tqserve::JinjaTemplate>(
+            "{{ bos_token }}{% for m in messages %}<|turn>{{ m['role'] }}\n{{ m['content'] }}<turn|>\n{% endfor %}"
+            "{% if add_generation_prompt %}<|turn>model\n{% endif %}");
+        const auto r = tqserve::chat_renderer(gem, "<bos>", "<eos>");
+        tqserve::PromptRenderer pr = r;
+        const auto viaparse = tqserve::parse_request(R"({"messages":[{"role":"user","content":"Say OK"}]})", 512, "", true, true,
+                                                     "xhigh", &pr, nullptr);
+        const bool ok = viaparse.ok && viaparse.prompt_text == "<bos><|turn>user\nSay OK<turn|>\n<|turn>model\n";
+        std::cout << "chat renderer keeps the template's bos_token: " << (ok ? "yes" : "NO (" + viaparse.prompt_text + ")") << "\n";
+        bad += !ok;
+    }
     std::cout << (bad ? "FAIL" : "PASS") << ": " << cases.obj.size() << " cases, " << bad << " differ\n";
     return bad ? 1 : 0;
 }
