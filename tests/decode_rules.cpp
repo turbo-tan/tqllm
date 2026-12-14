@@ -1431,6 +1431,14 @@ int main() {
               !presence_window_has({}, block, 6, 0, 14) && !presence_window_has({}, nullptr, 0, 0, 14),
               "presence window: lastn 0 counts all drafts in front of the row");
     }
+    {
+        // 16 GB V100: a 5-token decode-step tail after 2048-row chunks, banks lent, MTP bank cleared -> restore first
+        check(restore_mtp_before_step_chunk(5, true, true, true), "MTP bank restored before a decode-step tail");
+        check(!restore_mtp_before_step_chunk(2048, true, true, true), "layer-major chunk: no MTP restore");
+        check(!restore_mtp_before_step_chunk(5, false, true, true), "first chunk: no MTP restore");
+        check(!restore_mtp_before_step_chunk(5, true, false, true), "banks not lent: no MTP restore");
+        check(!restore_mtp_before_step_chunk(5, true, true, false), "MTP bank present: no restore");
+    }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }
