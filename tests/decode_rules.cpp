@@ -2,6 +2,7 @@
 #include <array>
 // Flash-Next decode rules (no CUDA): the F39 verify path choice, the F38 slots=auto keep, the adaptive draft stop.
 #include "models/qwen/qwen4exp/decode_rules.hpp"
+#include "models/qwen/qwen4exp/prefill_plan.hpp"
 #include "experts/packed_span.hpp"
 #include <cstdio>
 #include <memory>
@@ -514,6 +515,17 @@ int main() {
         // the same prompt again (kTail new tokens) runs as decode steps: its host K/V stays on the host
         check(!kv_back_for_prompt(64, 16384) && !kv_back_for_prompt(255, 16384) && kv_back_for_prompt(256, 16384) && kv_back_for_prompt(32000, 8192) &&
               !kv_back_for_prompt(4096, 128), "host K/V returns to the device only for a layer-major chunk");
+        // the QSA score buffer: only the grouped scalar kernel allocates one (2 x V100, 16/2 heads: the tensor-core kernel)
+        check(qsa_score_elem_bytes(true, true, false) == 0, "tensor-core QSA (sm_70 too) allocates no score buffer");
+        check(qsa_score_elem_bytes(true, false, false) == 4 && qsa_score_elem_bytes(true, true, true) == 4,
+              "the scalar kernel (heads it does not fit, or K/V pages left on the host) keeps fp32 scores");
+        check(qsa_score_elem_bytes(false, false, true) == 0, "no QSA in the prompt: no score buffer");
+        // #216: sm_70, tensor-core QSA, no host pages: main planned 8 bytes (chunk choice) and 4 (sized plan) for a buffer
+        // never allocated; now 0. sm_80+ keeps its chunk choice's 8 bytes.
+        check(tune_score_elem_bytes(false, qsa_score_elem_bytes(true, true, false)) == 0 && tune_score_elem_bytes(true, qsa_score_elem_bytes(true, true, false)) == 8,
+              "the chunk choice drops the score buffer on sm_70 only");
+        check(tqllm::prefill_arena_req(size_t(2600) << 20, 2048, 2048, 16, size_t(64) << 20, true, qsa_score_elem_bytes(true, true, false)) ==
+              tqllm::prefill_arena_req(size_t(2600) << 20, 2048, 0, 16, size_t(64) << 20, false), "the arena of a tensor-core QSA prompt holds no scores");
     }
     check(qsa_key_ring_cells(true, 32768) == 32768 && qsa_key_ring_cells(false, 32768) == 0, "QSA key ring + host mirror on discrete GPUs only (GB10: the full array, no mirror)");
     check(keep_prefill_buffers(true, size_t(26) << 30) && !keep_prefill_buffers(false, size_t(26) << 30), "GB10 keeps the engine's prefill buffers between requests; discrete cards hand them to the banks");

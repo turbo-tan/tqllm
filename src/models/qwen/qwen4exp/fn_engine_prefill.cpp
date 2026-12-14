@@ -831,7 +831,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                                        c.index_dim, 4, 2048, f_.mem_shape.kv_pos_bytes, uses_qsa);
         // the QSA score scratch holds one block of queries when the prompt enters QSA; shorter prompts never allocate it
         const int score_q = uses_qsa ? std::min(block, plan_T) : 0;
-        t.arena_bytes = tqllm::prefill_arena_req(f_.arena_prefill, arena_chunk, score_q, checkpoint.attention_heads, size_t(64) << 20, uses_qsa);
+        const bool kv_host_stays = S().model_ && S().model_->any_host_kv() && !(turn ? turn_lm : kv_back_for_prompt(plan_T, chunk));
+        const size_t score_elem = tqllm::flashnext::tune_score_elem_bytes(tqllm::has_mma_m16n8(), tqllm::flashnext::qsa_score_elem_bytes(
+            uses_qsa, tqllm_cuda::qsa_tc_ok(checkpoint.attention_heads, checkpoint.attention_kvheads, checkpoint.attention_dim), kv_host_stays));
+        t.arena_bytes = tqllm::prefill_arena_req(f_.arena_prefill, arena_chunk, score_q, checkpoint.attention_heads, size_t(64) << 20, uses_qsa, score_elem);
         return t;
     };
     prepare([&] {
@@ -1043,8 +1046,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 const size_t sized_dense = tqllm::flashnext::dense_pool_size(tu.dense_cache_bytes, f_.cp->rt.dhc.seen);
                 tn.dense_cache_bytes = sized_dense;
                 const int score_q = qsa_active ? std::min(block, n) : 0;
-                const size_t score_elem = (!qsa_active || (tqllm::has_mma_m16n8() &&
-                    tqllm_cuda::qsa_tc_ok(checkpoint.attention_heads, checkpoint.attention_kvheads, checkpoint.attention_dim))) ? 0 : 4;
+                const size_t score_elem = tqllm::flashnext::qsa_score_elem_bytes(
+                    qsa_active, tqllm_cuda::qsa_tc_ok(checkpoint.attention_heads, checkpoint.attention_kvheads, checkpoint.attention_dim),
+                    S().model_->any_host_kv() && !move_kv_back);
                 const size_t areq = tqllm::prefill_arena_req(f_.arena_prefill, std::max(256, n), score_q, checkpoint.attention_heads,
                                                              size_t(64) << 20, qsa_active, score_elem ? score_elem : 4);
                 tn.arena_bytes = score_elem == 0 ? tqllm::prefill_arena_req(f_.arena_prefill, std::max(256, n), 0, checkpoint.attention_heads,
