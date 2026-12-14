@@ -286,7 +286,8 @@ void DecodeModel::mtp_kv_prefill(const std::vector<int> & tokens, const float * 
                 const int world = cp.run.split && !cp.run.small_card ? int(cp.run.ranges.size()) : 1;
                 const size_t max_rows = std::max(size_t(cap), size_t(cp.rt.kv_capacity_full));
                 const bool allow_vmm = kv_host_enabled(&cp) &&
-                                       (tqllm::has_mma_m16n8() || tqllm::flashnext::kv_host_moves(max_rows, kv_keep, world));
+                                       tqllm::flashnext::kv_vmm_pages(tqllm::has_mma_m16n8(), max_rows, kv_keep, world,
+                                                                      cp.run.parallel && cp.run.prompt_cache);
                 a.k = std::make_unique<KvBuf>(size_t(cap) * row * sizeof(__nv_bfloat16), most, allow_vmm); a.v = std::make_unique<KvBuf>(size_t(cap) * row * sizeof(__nv_bfloat16), most, allow_vmm); }
     require(a.len + n <= kv_cap(a, cp.rt.kv_capacity), "MTP KV exceeds the attention KV capacity");
     const float * attn_gamma = cp.dense_device(prefix + "hc_attn_norm.weight");

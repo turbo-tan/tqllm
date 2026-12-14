@@ -7,7 +7,13 @@
 
 namespace tqserve {
 enum class OnOom { Requeue, Fail };
-inline bool is_out_of_memory(const char * what) { return what && std::strstr(what, "out of memory") != nullptr; }
+// "prefill plan: N MB needed, M MB free after releasing K banks" (src/experts/expert_bank_plan.hpp) is the same shortage,
+// found before the allocation: --np 2, a 75K chat prompt beside a slot decoding another conversation got HTTP 500 and
+// the client's retries hit it again; queued, it runs once that slot finishes and its K/V can move to host.
+inline bool is_out_of_memory(const char * what) {
+    return what && (std::strstr(what, "out of memory") != nullptr ||
+                    (std::strstr(what, "prefill plan: ") != nullptr && std::strstr(what, " MB needed, ") != nullptr));
+}
 inline OnOom on_prefill_error(const char * what, int others_running) {
     return is_out_of_memory(what) && others_running > 0 ? OnOom::Requeue : OnOom::Fail;
 }
