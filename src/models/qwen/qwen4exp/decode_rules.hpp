@@ -621,6 +621,14 @@ inline bool kept_sequence_fits(size_t prompt, size_t max_tokens, size_t kept_row
 inline bool kept_prefix_lacks_dense(int kept, int dense_until, bool quant_kv, bool has_dense) {
     return quant_kv && kept > 0 && kept < dense_until && !has_dense;
 }
+// The K/V bytes of a prefill plan's need that are already allocated: the sequence's resident K/V, but never more than the
+// plan's context term (its need above the larger of the trunk and catch-up peaks)
+inline size_t resident_kv_in_plan(size_t kv_device_bytes, size_t need, size_t peak) {
+    return std::min(kv_device_bytes, need > peak ? need - peak : 0);
+}
+// The attention layers a prefill plan counts K/V for: every one, or under --split layer this rank's own (plus the MTP
+// layer's when this rank drafts)
+inline int plan_attention_layers(int all, int owned, bool split, bool mtp_here) { return split ? owned + (mtp_here ? 1 : 0) : all; }
 // the K/V rows the kept sequence has for the next request: kept_rows when it holds it, else it grows (its rows copied, or
 // more pages mapped) to the request plus room for the next turn, by a quarter at least so a long chat does not grow every
 // turn, never past the slot context; 0: the slot does not hold the request. Reading the whole prompt again instead cost a

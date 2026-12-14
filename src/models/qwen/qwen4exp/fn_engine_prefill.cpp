@@ -878,7 +878,17 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         tu.workspace_bytes = sc_ws_bytes;  // --prefill-reserve-mb: headroom for the kernels' own scratch
         // above 128K keep a small margin beyond the plan's own terms (allocator granularity, kernel scratch)
         if (T > 131072) tu.workspace_bytes += size_t(448) << 20;
-        attn = checkpoint.count_attention_slots();
+        // the attention layers whose K/V this device holds: --split layer gives each rank its own layers' state (and the MTP
+        // layer's to the rank that drafts); counting every layer of the model planned twice the K/V of a 198K conversation
+        // per card on 2 x V100 (ctx 3501 MB at 254K rows, ~1.8 GB real) and refused its follow-up turns
+        {   int owned = 0;
+            for (int sl = 0; sl < S().model_->state_slots(); ++sl) {
+                const int phys = S().model_->phys_layer(sl);
+                if (checkpoint.has_tensor("blk." + std::to_string(phys) + ".indexer.k_proj.weight") &&
+                    (!f_.cp->run.split || f_.cp->run.lr.owns(uint32_t(phys)))) ++owned;
+            }
+            attn = tqllm::flashnext::plan_attention_layers(checkpoint.count_attention_slots(), owned, bool(f_.cp->run.split), need_mtp);
+        }
         const int seq_cap = S().model_ && S().model_->kv_capacity ? S().model_->kv_capacity : f_.cp->rt.kv_capacity;
         plan_cap = seq_cap;
         // the plan counts the QSA selection scratch in context_bytes: release the old one so the free memory it reads is right
@@ -1247,8 +1257,17 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         S().ledger_ = std::make_unique<tqllm::BankLedger>(std::move(ops));
         std::vector<int> bankless; for (int l = 0; l < c.layers; ++l) if (!f_.cache->bank_ready(l) && f_.cache->has_layout(l)) bankless.push_back(l);
         auto & ledger = *S().ledger_;
-        tqllm::borrow_banks(ledger, plan, borrow_all ? tqllm::BorrowMode::All : f_.cp->run.tune.borrow, f_.cp->run.tune.borrow_count, bankless,
-                            tqllm::borrow_spare_bytes(plan, f_.cp->run.small_card));
+        // The plan counts this sequence's K/V at its whole capacity (context_bytes), but the rows already on the device are
+        // no longer in the free memory the ledger reads: a follow-up turn of a 198K conversation (one slot, 2 x V100) was
+        // refused "5377 MB needed, 3720 MB free" while ~2.7 GB of that need was its own K/V, in place. The ledger checks
+        // the part not yet allocated.
+        const size_t kv_resident = std::min(tqllm::flashnext::resident_kv_in_plan(S().model_ ? S().model_->kv_device_bytes() : 0,
+                                                                                  plan.need, std::max(plan.trunk_peak, plan.catchup_peak)),
+                                            plan.need);
+        tqllm::PrefillPlan ledger_plan = plan;
+        ledger_plan.need -= kv_resident;
+        tqllm::borrow_banks(ledger, ledger_plan, borrow_all ? tqllm::BorrowMode::All : f_.cp->run.tune.borrow, f_.cp->run.tune.borrow_count, bankless,
+                            tqllm::borrow_spare_bytes(ledger_plan, f_.cp->run.small_card));
         S().plan_catchup_bytes_ = plan.catchup_peak;
         f_.cp->rt.trim_below = ledger.borrowed_bytes() + (f_.mtp_cache ? f_.mtp_cache->peak_device_bytes() : 0) + (size_t(512) << 20);
         for (const auto & [l, k] : kv_lent_) ledger.adopt(l);
