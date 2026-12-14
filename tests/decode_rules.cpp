@@ -2,6 +2,7 @@
 #include <array>
 // Flash-Next decode rules (no CUDA): the F39 verify path choice, the F38 slots=auto keep, the adaptive draft stop.
 #include "models/qwen/qwen4exp/decode_rules.hpp"
+#include "models/qwen/qwen4exp/prefill_plan.hpp"
 #include "experts/packed_span.hpp"
 #include <cstdio>
 #include <memory>
@@ -131,6 +132,34 @@ int main() {
     // issue 186: a kept 57K conversation stays whole on the device under the default window, but moves under the kept-slot window
     check(!kv_host_moves(57000, 32768, 1) && kv_host_moves(57000, kKeptKvKeepRows, 1) && kv_host_front(57000, kKeptKvKeepRows, 256) > 0,
           "a kept conversation under 2 x 32768 rows moves its old pages when a request is short of memory");
+    // sm_70 with TQFN_KV_HOST_KEEP=262144 (slow-PCIe setups): a 131072-row slot's buffers still get VMM pages, so a kept
+    // conversation can move; a short context (16K rows) still gets plain buffers; sm_80+ always gets them
+    check(!kv_host_moves(131072, 262144, 1) && kv_vmm_pages(false, 131072, 262144, 1, true) && !kv_vmm_pages(false, 16384, 262144, 1, true) &&
+              kv_vmm_pages(true, 16384, 262144, 1, true) && kv_vmm_pages(false, 131072, 16384, 1, true),
+          "VMM pages for kept-conversation moves on sm_70 even with the host keep raised past the context");
+    // np 1 or the prompt cache off: nothing else can be kept, so sm_70 keeps its plain buffers (the Volta default)
+    check(!kv_vmm_pages(false, 131072, 262144, 1, false) && kv_vmm_pages(false, 131072, 16384, 1, false) && kv_vmm_pages(true, 131072, 262144, 1, false),
+          "sm_70 without another keepable slot: plain buffers unless its own window moves");
+    {   // --split layer rank 1 owns layers 20..39: only those must be full; a rank with no layers is not "resident"
+        auto owns = [](int l) { return l >= 20; };
+        check(own_layers_resident(40, owns, [](int l) { return l >= 20; }) && !own_layers_resident(40, owns, [](int l) { return l != 30; }) &&
+                  own_layers_resident(40, owns, [](int l) { return l >= 10; }) && !own_layers_resident(40, [](int) { return false; }, [](int) { return true; }) &&
+                  own_layers_resident(40, [](int) { return true; }, [](int) { return true; }),
+              "experts resident on the layers a rank runs");
+        // #214 review: staging is dropped only when no bank is lent whatever the fit
+        check(plan_lends_no_bank(false, true, 0, true, true) && !plan_lends_no_bank(false, true, 1, false, false),
+              "--prefill-borrow 0 lends nothing; --prefill-borrow 1 lends a bank even when the plan fits");
+        check(plan_lends_no_bank(true, false, 0, false, true) && plan_lends_no_bank(true, false, 0, true, false) &&
+                  !plan_lends_no_bank(true, false, 0, true, true) && !plan_lends_no_bank(false, false, 0, false, false),
+              "auto lends nothing unless a small card's multi-chunk prompt lends every bank; all always lends");
+    }
+    {   // #215: the general plan's admit check on small sm_70 cards counts the sized plan's workspace, not the chunk choice's
+        // 1024 MB; the >128K margin already in the planned figure stays
+        const size_t MB = size_t(1) << 20;
+        check(admit_workspace(1024 * MB, 1024 * MB, 512 * MB) == 512 * MB && admit_workspace(1472 * MB, 1024 * MB, 512 * MB) == 960 * MB &&
+                  admit_workspace(512 * MB, 512 * MB, 320 * MB) == 320 * MB && admit_workspace(2024 * MB, 2024 * MB, 2024 * MB) == 2024 * MB,
+              "general prefill plan admit workspace: sm_70 small card 512 MB with QSA, the >128K margin kept, other cards unchanged");
+    }
     // batched steps at high np (3090, 11-03): fewer drafts per slot instead of one slot at a time
     check(batch_drafts(2, 3, 10, 145, 512) == 3, "np 2, 145 slots: 8 rows x 10 fit, full drafts");
     check(batch_drafts(4, 3, 10, 114, 512) == 1, "np 4, 114 slots: 2 rows per slot (80 routed) fit, 4 would not (160)");
@@ -470,12 +499,31 @@ int main() {
         check(cached_sequence_rows(32000, 8192, 131072) == 32000 + 8192 + 16 + 8192 + 2048, "kept sequence: room for a max_tokens reply and a message");
         check(cached_sequence_rows(128000, 4096, 131072) == 131072, "kept sequence: never past the slot context");
         check(kept_sequence_fits(33000, 512, 36624) && !kept_sequence_fits(36200, 512, 36624), "a turn that outgrew the kept K/V does not fit it");
+        {   // a follow-up turn of a 198K conversation: need 5377 MB with a 1876 MB peak, 2700 MB of K/V resident
+            using tqllm::flashnext::resident_kv_in_plan;
+            const size_t MB = size_t(1) << 20;
+            check(resident_kv_in_plan(2700 * MB, 5377 * MB, 1876 * MB) == 2700 * MB, "resident K/V comes off the ledger's need");
+            using tqllm::flashnext::plan_attention_layers;
+            check(plan_attention_layers(10, 5, true, true) == 6 && plan_attention_layers(10, 5, true, false) == 5,
+                  "--split layer: a rank plans its own attention layers' K/V (and the MTP layer's where it drafts)");
+            check(plan_attention_layers(10, 10, false, true) == 10, "one device plans every attention layer, as before");
+            check(resident_kv_in_plan(4000 * MB, 5377 * MB, 1876 * MB) == 3501 * MB, "never more than the plan's context term");
+            check(resident_kv_in_plan(0, 5377 * MB, 1876 * MB) == 0 && resident_kv_in_plan(100 * MB, 1000 * MB, 2000 * MB) == 0,
+                  "a cold prompt, or a need below its peak, keeps the whole need");
+        }
         check(kept_sequence_rows(33000, 512, 36864, 131072) == 36864, "a turn that fits keeps the kept K/V as it is");
         // GB10 rc170d gate, 128K chat: turn 1 (119511 + 24) kept 123904 rows, turn 5 (122480 + 1500) needs 123996: it keeps
         // its prefix and the K/V grows (it read the whole prompt again: 64 s to the first token instead of 0.3 s)
         check(kept_sequence_rows(122480, 1500, 123904, 131072) == 131072, "a turn that outgrew the kept K/V grows it, up to the slot context");
         check(kept_sequence_rows(40000, 512, 36864, 131072) == 36864 + 36864 / 4, "the kept K/V grows by a quarter at least (a long chat does not regrow every turn)");
         check(kept_sequence_rows(60000, 512, 36864, 131072) == cached_sequence_rows(60000, 512, 131072), "a large step grows to the request plus room for the next turn");
+        // quantized K/V: a kept prefix below the indexer budget is reused only with its BF16 attention rows
+        check(kept_prefix_lacks_dense(1862, 4160, true, false), "a parked qsa-q8 conversation kept at 1862 tokens is read again");
+        check(!kept_prefix_lacks_dense(1862, 4160, true, true) && !kept_prefix_lacks_dense(1862, 4160, false, false),
+              "with its BF16 rows, or BF16 K/V, the prefix is reused");
+        check(!kept_prefix_lacks_dense(4160, 4160, true, false) && !kept_prefix_lacks_dense(77000, 4160, true, false),
+              "a prefix at or past the budget reads the quantized rows only");
+        check(!kept_prefix_lacks_dense(0, 4160, true, false), "nothing kept: nothing to check");
         // TQFN_KV_GROW_REPLY: the reply's rows beyond the first 2048 are mapped while it is written
         check(reply_reserve_rows(16384, false) == 16384 && reply_reserve_rows(16384, true) == 2048 && reply_reserve_rows(200, true) == 200,
               "growing replies reserve their first 2048 rows (or max_tokens when smaller)");
@@ -494,6 +542,17 @@ int main() {
         // the same prompt again (kTail new tokens) runs as decode steps: its host K/V stays on the host
         check(!kv_back_for_prompt(64, 16384) && !kv_back_for_prompt(255, 16384) && kv_back_for_prompt(256, 16384) && kv_back_for_prompt(32000, 8192) &&
               !kv_back_for_prompt(4096, 128), "host K/V returns to the device only for a layer-major chunk");
+        // the QSA score buffer: only the grouped scalar kernel allocates one (2 x V100, 16/2 heads: the tensor-core kernel)
+        check(qsa_score_elem_bytes(true, true, false) == 0, "tensor-core QSA (sm_70 too) allocates no score buffer");
+        check(qsa_score_elem_bytes(true, false, false) == 4 && qsa_score_elem_bytes(true, true, true) == 4,
+              "the scalar kernel (heads it does not fit, or K/V pages left on the host) keeps fp32 scores");
+        check(qsa_score_elem_bytes(false, false, true) == 0, "no QSA in the prompt: no score buffer");
+        // #216: sm_70, tensor-core QSA, no host pages: main planned 8 bytes (chunk choice) and 4 (sized plan) for a buffer
+        // never allocated; now 0. sm_80+ keeps its chunk choice's 8 bytes.
+        check(tune_score_elem_bytes(false, qsa_score_elem_bytes(true, true, false)) == 0 && tune_score_elem_bytes(true, qsa_score_elem_bytes(true, true, false)) == 8,
+              "the chunk choice drops the score buffer on sm_70 only");
+        check(tqllm::prefill_arena_req(size_t(2600) << 20, 2048, 2048, 16, size_t(64) << 20, true, qsa_score_elem_bytes(true, true, false)) ==
+              tqllm::prefill_arena_req(size_t(2600) << 20, 2048, 0, 16, size_t(64) << 20, false), "the arena of a tensor-core QSA prompt holds no scores");
     }
     check(qsa_key_ring_cells(true, 32768) == 32768 && qsa_key_ring_cells(false, 32768) == 0, "QSA key ring + host mirror on discrete GPUs only (GB10: the full array, no mirror)");
     check(keep_prefill_buffers(true, size_t(26) << 30) && !keep_prefill_buffers(false, size_t(26) << 30), "GB10 keeps the engine's prefill buffers between requests; discrete cards hand them to the banks");
@@ -920,6 +979,9 @@ int main() {
         }
         check(turn_min_chunk(5) == 256 && turn_min_chunk(300) == 512 && turn_min_chunk(2047) == 2048 && turn_min_chunk(9000) == 2048,
               "a short new part plans its own rows (256-token steps), from 2048 the usual floor");
+        check(prefill_min_chunk(1024, 66284, true) == 1024 && prefill_min_chunk(4096, 66284, true) == 2048 &&
+                  prefill_min_chunk(512, 300, true) == 512 && prefill_min_chunk(1024, 66284, false) == 1024 && prefill_min_chunk(8192, 9000, false) == 2048,
+              "the prefill floor: a configured chunk below 2048 is kept for chat and plain prompts, larger ones floor at 2048");
         {   // one long message, then the same message with more text pasted in: the second kept state (turn_grid_kept_at)
             const int G = 8192, gen = 31738;  // a 31.7K-token message, its generation prompt at 31738
             const std::vector<int> s1 = {gen};
