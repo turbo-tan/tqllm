@@ -133,6 +133,8 @@ class ChatFixture(BaseHTTPRequestHandler):
             # the closing fence waits for the test, so the card is seen in its writing state in every browser
             emit({'choices': [{'delta': {'content': 'Writing it:\n\n```html\n<!doctype html><html><head><title>Slow Page</title></head>\n<body>\n'}}]})
             self.server.release.wait(20)
+            emit({'choices': [{'delta': {'content': '<p>mid</p>\n'}}]})
+            self.server.release2.wait(20)
             emit({'choices': [{'delta': {'content': '<p>done</p>\n</body></html>\n```\n\nAfter the file.'}}]})
             emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
                   'usage': {'prompt_tokens': 20, 'completion_tokens': 30},
@@ -198,6 +200,7 @@ def main():
             upstream.requests = []
             upstream.release = threading.Event()
             upstream.release_raw = threading.Event()
+            upstream.release2 = threading.Event()
             upstream.key = 'browser-test-key'
             upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
             upstream_thread.start()
@@ -215,6 +218,10 @@ def main():
                 def on_page_error(e):
                     msg = str(e)
                     if expecting_preview_error[0] and 'boom preview' in msg:
+                        return
+                    # WebKit reports a snapshot poll cut off by the /chat <-> /monitor page switch as a page error;
+                    # the page already catches it (pollSnapshot retries). Seen 1 in 9 local runs.
+                    if browser_name == 'webkit' and 'due to access control checks' in msg and '/api/monitor/v1/snapshot' in msg:
                         return
                     errors.append(msg)
                 page.on('pageerror', on_page_error)
@@ -409,7 +416,12 @@ def main():
                 expect(s_msg.locator('.file-card-title')).to_have_text('Slow Page')
                 assert s_msg.locator('.file-card button.file-play').count() == 0
                 assert s_msg.locator('.file-card button.file-download').count() == 0
+                # keyboard focus on Show code survives the re-render of the next delta
+                s_msg.locator('.file-card button.file-code').focus()
                 upstream.release.set()
+                expect(s_msg.locator('.file-card-sub')).to_have_text('writing... 3 lines')
+                assert page.evaluate("document.activeElement.classList.contains('file-code')"), 'focus lost on delta'
+                upstream.release2.set()
                 expect(page.locator('#chatStatus')).to_have_text('Done')
                 expect(s_msg.locator('.file-card')).not_to_have_class(re.compile(r'writing'))
                 expect(s_msg.locator('.file-card button.file-play')).to_be_visible()
