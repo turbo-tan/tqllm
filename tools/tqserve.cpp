@@ -173,7 +173,7 @@ void usage() {
               << "  GET /admin/slots: allocated / active limit / busy / queued; POST /admin/slots {\"slots\": k}: live parallelism (np > 1)\n"
                  "  --np N: serve N requests concurrently (batched verify; drafts with -md, else one token per step); --context is split evenly across them\n"
                  "  --idle-exit-seconds N: exit cleanly after N seconds with no request in flight (0 = disabled; frees VRAM in on-demand setups)\n"
-                 "  --peer URL (repeatable, needs --np > 1): other tqserve boxes with the same model; each chat request goes to the box expected to\n"
+                 "  --peer URL (repeatable): other tqserve boxes with the same model; each chat request goes to the box expected to\n"
                  "    answer first (free slots, decoding load, the K/V a slot already holds for the prompt); POST /admin/route reports a box's status\n";
 }
 // A generation that throws (e.g. a kernel launch that fails on a nearly full device) fails its own request only: `on_fail`
@@ -550,7 +550,6 @@ int main(int argc, char ** argv) {
             usage();
             return 2;
         }
-        if (!peers.empty() && np < 2) throw std::invalid_argument("--peer needs --np N (N > 1): the router reads the slot scheduler");
         if (state_port && (np < 2 || !engine.prompt_cache)) throw std::invalid_argument("--state-listen needs --np N (N > 1) and --prompt-cache on");
         if (state_port && state_port == port && (state_host == host || state_host == "0.0.0.0" || host == "0.0.0.0"))
             throw std::invalid_argument("--state-listen must not be the API address");
@@ -739,7 +738,8 @@ int main(int argc, char ** argv) {
             std::cerr << "tqserve: monitor http://" << host << ':' << (monitor_port ? monitor_port : port) << "/monitor (read-only)\n";
         }
         std::unique_ptr<tqserve::Scheduler> scheduler;
-        if (np > 1) scheduler = std::make_unique<tqserve::Scheduler>(tokenizer, model, slot_context);
+        // the slot scheduler: np > 1, or one slot with --peer (the router reads the scheduler's slots and conversations)
+        if (np > 1 || !peers.empty()) scheduler = std::make_unique<tqserve::Scheduler>(tokenizer, model, slot_context);
         // conversation states across boxes: the owner side (internal listener) and the fetch-vs-prefill rule of this box
         const std::string state_addr = state_port ? state_host + ":" + std::to_string(state_port) : std::string();
         static tqserve::LinkRate link_rate;
