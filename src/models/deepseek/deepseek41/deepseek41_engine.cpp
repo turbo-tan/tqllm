@@ -622,6 +622,10 @@ private:
             tqllm_cuda::common::f32_to_half(x_f32, f32_scratch_.as<__half>(), size_t(n) * ldx, stream_);
             xh = f32_scratch_.as<__half>();
         }
+        if (n > m.m.fmt->max_matvec_cols() && ldx == m.cols && ldy == m.rows && n <= m.m.fmt->fused_gemm_cols() &&
+            m.m.fmt->has_gemm() && m.m.fmt->gemm_f32(m.m, xh, y_f32, n, stream_)) {
+            return;
+        }
         if ((n > m.m.fmt->max_matvec_cols() || ldx != m.cols || ldy != m.rows) && cublas_ &&
             size_t(m.rows) * size_t(m.cols) * sizeof(__half) <= wdq_.bytes) {
             m.m.fmt->dequant_h(m.m, wdq_.as<__half>(), stream_);
