@@ -1300,7 +1300,12 @@ int main(int argc, char ** argv) {
                     auto run = [&](const tqserve::ChatRequest & r) {
                         bool slot_started = false;
                         auto result = guarded([&] {
-                            return scheduler ? scheduler->submit(r) : tqserve::decode(tokenizer, model, r, slot_context, slot_started);
+                            // a client that hung up (pi cancelled, a peer's proxy closed) cancels its request, as a stream's does
+                            auto alive = [client] {
+                                tqnet::pollfd_t pf[1] = {tqnet::poll_entry(client, POLLRDHUP)};
+                                return tqnet::poll(pf, 1, 0) <= 0 || !(pf[0].revents & (POLLRDHUP | POLLHUP | POLLERR));
+                            };
+                            return scheduler ? scheduler->submit(r, alive) : tqserve::decode(tokenizer, model, r, slot_context, slot_started);
                         }, [&] { if (slot_started) model.spec_abort(0); }, !scheduler);
                         observe_result(r.observation, result);
                         return result;
