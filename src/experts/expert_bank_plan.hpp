@@ -169,6 +169,9 @@ public:
         std::function<void(int)> release;                    // free the bank
         std::function<bool(int)> refill;                     // true if rebuilt; may throw (out of memory)
         std::function<size_t()> free_bytes;                  // device bytes free now
+        // optional, called once when the plan is still short after the banks the mode allows: frees device memory held
+        // outside the banks (the engine moves kept conversations' old K/V to host); the plan then reads free_bytes again
+        std::function<void(size_t short_bytes)> make_room;
     };
     enum class State { Idle, Borrowed, BuffersReleased, Refilled };
 
@@ -192,6 +195,10 @@ public:
             const int l = lru[next++]; borrowed_.push_back(l); borrowed_bytes_ += ops_.bank_bytes(l); ops_.release(l);
         }
         for (int l : bankless) if (!borrowed(l)) borrowed_.push_back(l);
+        // still short (--prefill-borrow 0 or N, or every bank already released): before refusing the prompt, let the
+        // engine free what it holds outside the banks. A small card with --prompt-cache on and a finished 66K conversation
+        // kept in the other slot refused a 117K prompt 70 MB short ("3918 MB needed, 3848 MB free after releasing 0 banks")
+        if (const size_t fr = ops_.free_bytes(); fr < need_bytes && ops_.make_room) ops_.make_room(need_bytes - fr);
         if (ops_.free_bytes() < need_bytes)
             throw std::runtime_error("prefill plan: " + std::to_string(need_bytes >> 20) + " MB needed, " +
                                      std::to_string(ops_.free_bytes() >> 20) + " MB free after releasing " + std::to_string(next) + " banks");

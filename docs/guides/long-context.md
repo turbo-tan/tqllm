@@ -32,8 +32,9 @@ a flag.
   the experts it needs through the link (about 26 GB for a 4.5K prompt on Qwen4-35B-A3B TQ_XS), and the decode that
   follows stays at 2-5 tok/s. `--prefill-borrow 0 --prefill-chunk 4096` keeps every expert resident, so a prompt of any
   length that fits is read at the GPU's own speed and decode stays fast. A prompt whose plan does not fit with no banks
-  lent is refused with `prefill plan: N MB needed, M MB free after releasing 0 banks`; lend a few banks
-  (`--prefill-borrow 3`) to take it, at the cost of the slow decode above.
+  lent is refused with `prefill plan: N MB needed, M MB free after releasing 0 banks`. `--prefill-borrow N` lends N
+  banks to every prompt past one chunk, not only to the one that does not fit, so it slows every long prompt (see the
+  prompt-cache table below); a smaller chunk is the cheaper fix.
 - **K/V older than 16384 positions lives in host memory on small cards** and each decode step reads the picked blocks
   back over the link. `TQFN_KV_HOST_KEEP=262144` keeps it on the GPU. That leaves less room for the prompt plan, so
   pair it with `--kv qsa-q8` (1088 B per position against 2048 for bf16; the other K/V formats have no selected-position
@@ -58,3 +59,37 @@ With bf16 K/V the longest prompt that fits is about 133K tokens (133,246 read at
 3.0.0, commit d6076c9; 144K is refused); with `qsa-q8` 246,656 tokens fit on 40cd74d. A hidden-code-word check (temperature 0, the
 word placed 30% and 85% of the way in) answered correctly at 99K, 198K and 246K with `qsa-q8`; it is a sanity check, not a
 quality benchmark.
+
+### With the prompt cache on
+
+`--prompt-cache on` makes a conversation's next turn read only its new tokens: a 66K-token chat prompt's second turn
+starts in 0.3-0.4 s instead of re-reading 66K tokens. With `--np 2` or more, the cache also keeps finished
+conversations' K/V on the device, which takes room from the next prompt's plan:
+
+- **Use `--prefill-chunk 2048`.** The prefill plan of a 66K prompt needs about 3.9 GB free at a 2048 chunk against
+  4.3-4.7 GB at 4096; it grows with the prompt (about 4.45 GB for 75K at 2048), and a replica with every expert
+  resident has about 4.5-4.8 GB. 2048 is the floor for chat prompts (a smaller value reads chat prompts at 2048).
+- **Two long conversations at once do not fit.** A 75K prompt beside a slot still generating a 23K conversation was
+  short (4459 MB needed, 4320 MB free); a running conversation's K/V does not move, so such a prompt waits for the
+  other to finish (#213).
+- **Keep `--prefill-borrow 0`.** Any N above 0 lends N banks to every multi-chunk prompt and streams the experts over
+  the link; on small cards `auto` lends every bank.
+- **A kept conversation's K/V moves to host when a new prompt is short.** A finished 66K conversation holds about
+  0.9 GB. When the next prompt's plan is short, the old positions of kept conversations move to host memory (the newest
+  8192 stay on the device) and the prompt is read. Before that, a second 66K conversation beside a kept one was refused
+  102 MB short.
+
+Two CMP 100-210 (`sm_70`, 16 GB each, both on PCIe Gen1 x1), `--split layer --split-at 20 --np 2 --prompt-cache on
+--kv qsa-q8 --context 262144`, `TQFN_KV_HOST_KEEP=262144`, the same model and draft setup as above, a 66,284-token chat
+prompt (Python source), 64-token greedy reply:
+
+| setup | first read | prefill tok/s | second turn |
+|---|---|---|---|
+| `--prefill-borrow 0 --prefill-chunk 4096` | refused (4733 MB needed, 4572 MB free) beside a kept 29.6K conversation | - | - |
+| `--prefill-borrow auto --prefill-chunk 4096` | all 20 banks lent, ~297 GB of experts streamed; not finished after 15 min | 36 | - |
+| `--prefill-borrow 4 --prefill-chunk 4096` | 369 s | 180 | 0.33 s |
+| `--prefill-borrow 2 --prefill-chunk 2048` | 2 banks lent though the plan fit; ~5 min | ~200 | - |
+| `--prefill-borrow 0 --prefill-chunk 2048` | 82 s | 810 | 0.33 s |
+| the same, a second 66K conversation beside the kept one | 86 s (412 MB of kept K/V moved to host) | 770 | 0.4-5.8 s |
+
+Decode at 66K stayed at 80-110 tok/s in every row that finished.

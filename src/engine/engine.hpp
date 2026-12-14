@@ -116,6 +116,9 @@ struct Engine {
         throw std::runtime_error("batched speculative decoding not supported for this model");
     }
     virtual std::vector<uint32_t> spec_finish(uint64_t *) { return {}; }
+    // the current slot's answer ends at the tokens it has (a cancelled request): spec_finish then returns without decoding
+    // to max_tokens. Engines without it decode the rest, as before.
+    virtual void spec_stop() {}
     // slot s's answer was ended by the engine before end-of-sequence or max_tokens (out of K / V pages): "length", not "stop"
     virtual bool spec_cut(int) const { return false; }
     // slot's ids so far (streaming), by reference: valid until the slot's next step / begin

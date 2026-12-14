@@ -9,6 +9,11 @@ int main() {
     expect(on_prefill_error("out of memory (fn_engine_prefill.cpp:120)", 0) == OnOom::Fail, "OOM with nothing else running: an error");
     expect(on_prefill_error("glm5next: prefill beyond the context", 3) == OnOom::Fail, "other errors still fail");
     expect(on_prefill_error(nullptr, 3) == OnOom::Fail, "no message: fail");
+    expect(on_prefill_error("generation failed: prefill plan: 4459 MB needed, 4320 MB free after releasing 0 banks", 1) == OnOom::Requeue,
+           "a prefill plan short of memory beside a running request: queued");
+    expect(on_prefill_error("prefill plan: 4459 MB needed, 4320 MB free after releasing 0 banks", 0) == OnOom::Fail,
+           "a prefill plan short of memory with nothing else running: an error");
+    expect(on_prefill_error("prefill plan room: 12544 MB fixed", 1) == OnOom::Fail, "other prefill plan messages still fail");
     expect(!admission_open(4, 5) && admission_open(5, 5) && admission_open(9, 0), "admission waits for one finish after a requeue");
     // shared prefixes: the slot holding 32K of this prompt lends it; a few hundred tokens more is not worth a copy
     {
