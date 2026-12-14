@@ -94,6 +94,14 @@ class ChatFixture(BaseHTTPRequestHandler):
                   'timings': {'prompt_n': 131072, 'prompt_ms': 420.0, 'prompt_per_second': 312076.2,
                               'predicted_n': 16, 'predicted_ms': 144.0, 'predicted_per_second': 111.2,
                               'draft_n': 20, 'draft_n_accepted': 16}})
+        elif prompt == 'think stream':
+            # held in two places so the waiting note and the live Thinking box are both seen in every browser
+            self.server.think_wait.wait(20)
+            emit({'choices': [{'delta': {'reasoning_content': 'Step one. '}}]})
+            self.server.think_go.wait(20)
+            emit({'choices': [{'delta': {'content': 'Answer: 42.'}}]})
+            emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 9, 'completion_tokens': 5},
+                  'timings': {'predicted_per_second': 90.0}})
         elif prompt == 'prefix followup':
             emit({'choices': [{'delta': {'content': 'Prefix preserved.'}}]})
             emit({'choices': [{'delta': {}, 'finish_reason': 'stop'}],
@@ -201,6 +209,8 @@ def main():
             upstream.release = threading.Event()
             upstream.release_raw = threading.Event()
             upstream.release2 = threading.Event()
+            upstream.think_wait = threading.Event()
+            upstream.think_go = threading.Event()
             upstream.key = 'browser-test-key'
             upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
             upstream_thread.start()
@@ -256,6 +266,28 @@ def main():
                 expect(first_msg.locator('.msg-telemetry')).to_contain_text('111.2 tok/s')
                 expect(first_msg.locator('.msg-telemetry')).to_contain_text(re.compile(r'total [0-9.]+ m?s'))
                 assert first_msg.locator('.msg-telemetry').get_attribute('aria-label').startswith('Reply stats: models/fixture-27B.gguf')
+                expect(first_msg.locator('details.thought-box summary')).to_have_text(re.compile(r'^Thought for [0-9.]+ s$'))
+
+                # before the first token: a waiting note, not a bare cursor; then a live, open Thinking box;
+                # once the answer starts the box folds to "Thought for N s"
+                page.locator('#chatPrompt').fill('think stream')
+                page.locator('#sendBtn').click()
+                think_msg = page.locator('#messageList .msg.assistant').last
+                expect(think_msg.locator('.msg-body')).to_have_class(re.compile(r'\bawaiting\b'))
+                assert 'Waiting for the model' in think_msg.locator('.msg-body').evaluate(
+                    "e => getComputedStyle(e, '::before').content"), 'waiting note missing'
+                upstream.think_wait.set()
+                expect(think_msg.locator('details.thought-box summary')).to_have_text('Thinking...')
+                expect(think_msg.locator('details.thought-box')).to_have_attribute('open', '')
+                expect(think_msg.locator('details.thought-box pre')).to_have_text('Step one.')
+                assert think_msg.locator('.msg-body').evaluate(
+                    "e => getComputedStyle(e, '::before').content") in ('none', 'normal'), 'waiting note shown while thinking'
+                upstream.think_go.set()
+                expect(page.locator('#chatStatus')).to_have_text('Done')
+                think_msg = page.locator('#messageList .msg.assistant').last
+                expect(think_msg.locator('details.thought-box summary')).to_have_text(re.compile(r'^Thought for [0-9.]+ s$'))
+                assert think_msg.locator('details.thought-box').get_attribute('open') is None, 'thinking box should fold after the answer'
+                expect(think_msg.locator('.msg-body')).not_to_have_class(re.compile(r'\bawaiting\b'))
                 first_msg.get_by_role('button', name='Run details').click()
                 expect(page.locator('#runDetails')).to_be_visible()
                 expect(page.locator('#detailSpeed')).to_contain_text('111.2 tok/s')

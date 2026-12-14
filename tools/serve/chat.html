@@ -179,6 +179,11 @@ details.tool-step summary::-webkit-details-marker{display:none}
 .file-card-btns button svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .file-card-btns .file-play{color:var(--acc2);border-color:var(--acc)}
 .streaming-cursor::after{content:"_";color:var(--acc2);animation:blink 1s steps(2) infinite}
+.msg-body.awaiting::before{content:"Waiting for the model";color:var(--mute);font-size:13px;animation:pulse 1.4s ease-in-out infinite}
+.msg-body.awaiting.thinking-now::before{content:none}
+details.thought-box.live summary{color:var(--acc2);animation:pulse 1.4s ease-in-out infinite}
+details.thought-box.live pre{max-height:14em;overflow:auto}
+@keyframes pulse{50%{opacity:.45}}
 @keyframes blink{to{opacity:0}}
 
 #compareView{width:min(100%,1120px);margin:0 auto;display:flex;flex-direction:column;gap:12px}
@@ -1756,7 +1761,8 @@ function createMessageNode(m, index, thread) {
   if (m.role === 'assistant') {
     const details = document.createElement('details'); details.className = 'thought-box';
     details.hidden = !m.reasoning;
-    const sum = document.createElement('summary'); sum.textContent = 'Thinking';
+    const sum = document.createElement('summary'); sum.textContent = thoughtLabel(m);
+    if (m.streaming && m.reasoning && !m.content) { details.open = true; details.classList.add('live'); }
     const pre = document.createElement('pre'); pre.textContent = m.reasoning || '';
     details.append(sum, pre);
     wrap.append(details);
@@ -1771,7 +1777,8 @@ function createMessageNode(m, index, thread) {
   }
 
   const body = document.createElement('div');
-  body.className = 'msg-body' + (m.streaming ? ' streaming-cursor' : '');
+  body.className = 'msg-body' + (m.streaming ? ' streaming-cursor' : '')
+    + (m.streaming && !m.content ? ' awaiting' : '') + (m.streaming && m.reasoning && !m.content ? ' thinking-now' : '');
   if (m.role === 'user') {
     const p = document.createElement('p'); p.textContent = m.content; body.append(p);
   } else {
@@ -2213,6 +2220,12 @@ function isConnectionError(err) {
   return err.name === 'TypeError' || /failed to fetch|networkerror|load failed|network error|connection|terminated|stream ended/i.test(String(err.message || ''));
 }
 
+function thoughtLabel(m) {
+  if (m.streaming && m.reasoning && !m.content) return 'Thinking...';
+  if (Number.isFinite(m.thinkMs)) return 'Thought for ' + (m.thinkMs >= 10000 ? Math.round(m.thinkMs / 1000) : (m.thinkMs / 1000).toFixed(1)) + ' s';
+  return 'Thinking';
+}
+
 async function runAssistantTurn(thread) {
   const tools = buildEnabledToolSchemas();
   const maxRounds = tools.length ? Math.min(12, Math.max(1, Number(state.config.tools.maxRounds) || 6)) : 1;
@@ -2247,13 +2260,28 @@ async function runAssistantTurn(thread) {
     let res;
     try {
       $('chatStatus').textContent = (tools.length ? 'Round ' + round + '/' + maxRounds + ' . ' : '') + 'waiting for first token...';
+      const thoughtSum = thoughtBox.querySelector('summary');
       const onUpdate = upd => {
         msg.content = upd.content;
         msg.reasoning = upd.reasoning;
         if (upd.reasoning) {
+          if (msg.thinkStartMs == null) msg.thinkStartMs = performance.now();
           thoughtBox.hidden = false;
           thoughtPre.textContent = upd.reasoning;
+          if (!upd.content && !upd.done) {
+            // Live: open while the model thinks; the user's own toggle is respected after the first open.
+            if (!thoughtBox.classList.contains('live')) { thoughtBox.classList.add('live'); thoughtBox.open = true; }
+            thoughtSum.textContent = 'Thinking...';
+            thoughtPre.scrollTop = thoughtPre.scrollHeight;
+          }
         }
+        if (msg.thinkStartMs != null && msg.thinkMs == null && (upd.content || upd.done)) {
+          msg.thinkMs = performance.now() - msg.thinkStartMs;
+          thoughtBox.classList.remove('live'); thoughtBox.open = false;
+          thoughtSum.textContent = thoughtLabel(msg);
+        }
+        bodyEl.classList.toggle('awaiting', !upd.done && !upd.content);
+        bodyEl.classList.toggle('thinking-now', !upd.done && !upd.content && !!upd.reasoning);
         renderMarkdown(bodyEl, upd.content, msg.id, !upd.done);
         if (upd.done) msg.metrics = upd.metrics;
         $('chatStatus').textContent = upd.done ? 'Done' : ((tools.length ? 'Round ' + round + '/' + maxRounds + ' . ' : '') + 'streaming...');
