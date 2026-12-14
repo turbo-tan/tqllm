@@ -1978,4 +1978,10 @@ inline const char * fitq_admission_error(const FitqAdmission & a) {
     if (a.unsupported_manifest) return "FITQ does not support hot/cold expert manifests or loop adapters; serve the FITQ folder directly";
     return nullptr;
 }
+// Prefill QSA slice size through QsaGather when part of K/V lives on the host: 32..64 queries per gather so every slice
+// stays on the Tensor-Core prefill kernel (nb >= 32) while shared QsaGather scratch stays <= 64 x 2051 rows (~105 MiB).
+inline int qsa_host_gather_slice(int rem) {
+    if (rem <= 64) return rem;
+    return rem < 96 ? rem / 2 : 64;
+}
 }  // namespace tqllm::flashnext

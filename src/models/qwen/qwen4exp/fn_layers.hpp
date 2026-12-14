@@ -314,7 +314,7 @@ inline void make_host_gather(const Checkpoint & checkpoint, int layer) {
     const size_t k_row = kvf.key_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
     const size_t v_row = kvf.value_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
     PersistentAlloc keep;
-    gather = std::make_unique<tqllm_cuda::QsaGather>(std::max(checkpoint.rt.kv_capacity, checkpoint.rt.kv_capacity_full) + 8, k_row, v_row, 16384, 16 * (2048 + 4 - 1),
+    gather = std::make_unique<tqllm_cuda::QsaGather>(std::max(checkpoint.rt.kv_capacity, checkpoint.rt.kv_capacity_full) + 8, k_row, v_row, 16384, 64 * (2048 + 4 - 1),
                                                      layer < checkpoint.trunk_state_slots());  // the MTP layer's (index trunk_state_slots) keeps its own
 }
 // pre: q (with gate), k, v of this sequence's rows projected for a whole batch; raw_out: write the attention output
@@ -541,8 +541,8 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                     att.scores = sc->p; att.inv = inv->p;
                 }
                 // part of this layer's K/V in host memory (TQFN_KV_HOST): the selected rows go to one compact device copy
-                // first (read once, wide loads), then the attention reads that copy with the same rows in the same order
-                if (nb < 32 && any_host_kv) {
+                // first (read once, wide loads, cached in HBM2), then attention reads that copy at full device speed
+                if (any_host_kv && (nb < 32 || (!d_pos && !d_par))) {
                     static std::vector<uint64_t> epochs;
                     if (size_t(sl) >= epochs.size()) epochs.resize(size_t(sl) + 1, 0);
                     if (!d_pos) make_host_gather(checkpoint, sl);
@@ -551,10 +551,35 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                     if (!d_pos && epochs[size_t(sl)] != checkpoint.rt.kv_epoch) gather->reset_cache(carry->k->p, nullptr);
                     epochs[size_t(sl)] = checkpoint.rt.kv_epoch;
                     const int host_cells = std::max(carry->k->host_rows(k_row_bytes), carry->v->host_rows(v_row_bytes));
-                    gather->run(sel.positions, sel.valid, nb, sel.width, (d_pos ? d_pos_max : pos) + (d_par ? n : (q0 + 1)),
-                                carry->k->p, carry->v->p, nullptr, host_cells, written_from, d_pos, d_par ? n : 1);
-                    att.keys = gather->keys(); att.values = gather->values(); att.positions = gather->positions();
-                    att.first_cells = nb * sel.width + 1;  // renumbered cells all lie below this; the causal cut is already applied
+                    if (nb < 32) {
+                        gather->run(sel.positions, sel.valid, nb, sel.width, (d_pos ? d_pos_max : pos) + (d_par ? n : (q0 + 1)),
+                                    carry->k->p, carry->v->p, nullptr, host_cells, written_from, d_pos, d_par ? n : 1);
+                        att.keys = gather->keys(); att.values = gather->values(); att.positions = gather->positions();
+                        att.first_cells = nb * sel.width + 1;  // renumbered cells all lie below this; the causal cut is already applied
+                        att.any_host = false;
+                        kvf.attend_selected(att);
+                        continue;
+                    }
+                    for (int s0 = 0; s0 < nb;) {
+                        const int sn = tqllm::flashnext::qsa_host_gather_slice(nb - s0);
+                        gather->run(sel.positions + size_t(s0) * sel.width, sel.valid + size_t(s0) * sel.width, sn, sel.width,
+                                    pos + q0 + s0 + 1, carry->k->p, carry->v->p, nullptr, host_cells, written_from, nullptr, 1);
+                        tqllm::KvSelected sub = att;
+                        sub.keys = gather->keys();
+                        sub.values = gather->values();
+                        sub.queries = qp + size_t(s0) * heads * dim;
+                        sub.output = op + size_t(s0) * heads * dim;
+                        sub.positions = gather->positions();
+                        sub.valid = sel.valid + size_t(s0) * sel.width;
+                        sub.tokens = sn;
+                        sub.first_cells = sn * sel.width + 1;
+                        sub.any_host = false;
+                        if (sc) sub.scores = sc->p + size_t(s0) * heads * sel.width;
+                        if (inv) sub.inv = inv->p + size_t(s0) * heads;
+                        kvf.attend_selected(sub);
+                        s0 += sn;
+                    }
+                    continue;
                 }
                 kvf.attend_selected(att);
             }

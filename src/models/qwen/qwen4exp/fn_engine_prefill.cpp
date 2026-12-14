@@ -813,8 +813,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         t.chunk = arena_chunk; t.sub = std::min(f_.cp->run.tune.sub, block);
         const bool uses_qsa = P0 + plan_T > sparse_from_plan;
         const size_t kv_dev_rows = kv_host ? (2 * kv_keep + size_t(std::max(chunk, 16384))) : 0;
+        const bool gather_ready = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
+        const size_t gather_bytes = (kv_host && uses_qsa && size_t(plan_cap) > 2 * kv_keep && !gather_ready) ? (size_t(320) << 20) : 0;
         t.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, attn, checkpoint.attention_kvheads, checkpoint.attention_dim,
-                                                       c.index_dim, 4, 2048, f_.mem_shape.kv_pos_bytes, uses_qsa, kv_dev_rows);
+                                                       c.index_dim, 4, 2048, f_.mem_shape.kv_pos_bytes, uses_qsa, kv_dev_rows) + gather_bytes;
         // the QSA score scratch holds one block of queries when the prompt enters QSA; shorter prompts never allocate it
         const int score_q = uses_qsa ? std::min(block, plan_T) : 0;
         t.arena_bytes = tqllm::prefill_arena_req(f_.arena_prefill, arena_chunk, score_q, checkpoint.attention_heads, size_t(64) << 20, uses_qsa);
@@ -1020,9 +1022,11 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 tn.arena_bytes = score_elem == 0 ? tqllm::prefill_arena_req(f_.arena_prefill, std::max(256, n), 0, checkpoint.attention_heads,
                                                                             size_t(64) << 20, false) : areq;
                 const size_t kv_dev_rows = kv_host ? (2 * kv_keep + size_t(std::max(chunk, 16384))) : 0;
+                const bool gather_ready = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
+                const size_t gather_bytes = (kv_host && qsa_active && size_t(plan_cap) > 2 * kv_keep && !gather_ready) ? (size_t(320) << 20) : 0;
                 tn.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, unalloc_attn, checkpoint.attention_kvheads,
                                                                 checkpoint.attention_dim, c.index_dim, 4, 2048,
-                                                                f_.mem_shape.kv_pos_bytes, qsa_active, kv_dev_rows) + host_kv_back;
+                                                                f_.mem_shape.kv_pos_bytes, qsa_active, kv_dev_rows) + host_kv_back + gather_bytes;
                 tn.workspace_bytes = tqllm::flashnext::select_prefill_reserve_bytes(
                     f_.cp->run.tune.reserve_set, f_.cp->run.tune.reserve_mb, qsa_active, tqllm::has_mma_m16n8());
                 tn.policy.expert_io = volta_direct ? tqllm::PrefillExpertIo::DirectOut : tqllm::PrefillExpertIo::FullIntermediates;
@@ -1398,8 +1402,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 S().model_->release_prefill(); arena_resize(f_.arena_decode);
                 if (b >= 256) {
                     using kclk = std::chrono::steady_clock; const auto k0 = kclk::now();
-                    if (const size_t freed = S().model_->kv_to_host()) {
-                        ++f_.cp->rt.kv_epoch;
+                    const bool had_any_host = std::any_of(S().model_->att.begin(), S().model_->att.end(),
+                        [](const auto & a) { return a.k && a.k->vmm && (a.k->any_host() || a.v->any_host()); });
+                    if (const size_t freed = S().model_->kv_to_host(SIZE_MAX, !had_any_host)) {
+                        if (!had_any_host) ++f_.cp->rt.kv_epoch;
                         std::fprintf(stderr, "tqllm: attention KV: %.0f MB of old positions moved to host memory in %.0f ms\n", freed / 1048576.0,
                                      std::chrono::duration<double, std::milli>(kclk::now() - k0).count());
                         const size_t rk = f_.cp->run.small_card
@@ -1433,7 +1439,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         stamp("step returned");
         after_chunk(b, e, rows.get(), tl);
         if (host_res && kv_host && e > int(2 * kv_keep) && e < P) {
-            if (S().model_->kv_to_host()) ++f_.cp->rt.kv_epoch;
+            const bool had_any_host = std::any_of(S().model_->att.begin(), S().model_->att.end(),
+                [](const auto & a) { return a.k && a.k->vmm && (a.k->any_host() || a.v->any_host()); });
+            if (S().model_->kv_to_host(SIZE_MAX, false) && !had_any_host) ++f_.cp->rt.kv_epoch;
             const int next_end = chunk_end(e, step_rows);
             S().model_->ensure_kv_tail_on_device(std::min(S().model_->kv_capacity, next_end + 4096));
         }
@@ -1481,8 +1489,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     f_.arena.high = 0;  // decode high-water from here (LEDGER decode of: arena high)
     if (P >= 256 && !tail_refilled) {  // long prompt: the old K/V rows to host memory, the refill below takes the freed device memory
         using kclk = std::chrono::steady_clock; const auto k0 = kclk::now();
-        if (const size_t freed = S().model_->kv_to_host()) {
-            ++f_.cp->rt.kv_epoch;
+        const bool had_any_host = std::any_of(S().model_->att.begin(), S().model_->att.end(),
+            [](const auto & a) { return a.k && a.k->vmm && (a.k->any_host() || a.v->any_host()); });
+        if (const size_t freed = S().model_->kv_to_host(SIZE_MAX, !had_any_host)) {
+            if (!had_any_host) ++f_.cp->rt.kv_epoch;
             std::fprintf(stderr, "tqllm: attention KV: %.0f MB of old positions moved to host memory in %.0f ms\n", freed / 1048576.0,
                          std::chrono::duration<double, std::milli>(kclk::now() - k0).count());
             // banks an earlier long prompt left below their slot target grow back into the freed memory with the refill

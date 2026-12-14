@@ -1429,6 +1429,19 @@ int main() {
                   !small_card_borrows_all_banks(true, true, 20465, 16384, true) &&
                   small_card_borrows_all_banks(true, false, 20465, 16384, true),
                   "full-resident 16 GB small card caps chunk at engine_chunk and avoids evicting all 40 banks on multi-chunk prompts");
+            bool slices_ok = true;
+            for (int nb = 32; nb <= 4096 && slices_ok; ++nb) {
+                int sum = 0;
+                for (int rem = nb; rem > 0;) {
+                    const int sn = qsa_host_gather_slice(rem);
+                    if (sn < 32 || sn > 64) { slices_ok = false; break; }
+                    sum += sn;
+                    rem -= sn;
+                }
+                if (sum != nb) slices_ok = false;
+            }
+            check(slices_ok && qsa_host_gather_slice(2048) == 64 && qsa_host_gather_slice(95) == 47,
+                  "qsa_host_gather_slice decomposes every prefill QSA batch >= 32 into Tensor-Core [32, 64] slices");
         }
     }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
