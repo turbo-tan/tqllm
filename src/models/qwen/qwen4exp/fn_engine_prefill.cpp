@@ -510,6 +510,20 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().block_seq_, S().block_imgs_, S().block_snap_, prompt, cur_imgs))) { S().swap_block(); S().drop_block(); }
         if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().grid_seq_, S().grid_imgs_, S().grid_snap_, prompt, cur_imgs))) { S().swap_grid(); S().drop_grid(); }
         if (!S().stash_) S().drop_alt();
+        if (P0 && S().model_) {  // quantized K/V: a prefix below the indexer budget needs its BF16 rows (kept_prefix_lacks_dense)
+            const int dense_until = std::max(2048, f_.cp->run.qsa_from) + 64;
+            const auto & kvf = attn_kv_fmt(*f_.cp, 0);
+            const bool quant = fn_kv_kind(kvf, true) != tqllm_cuda::QsaKvKind::Bf16 || fn_kv_kind(kvf, false) != tqllm_cuda::QsaKvKind::Bf16;
+            bool has_dense = true;
+            for (int sl = 0; sl < S().model_->state_slots(); ++sl) {
+                const auto & a = S().model_->att[size_t(sl)];
+                if (a.k && (!a.dense_k || !a.dense_v || a.dense_cap < P0)) has_dense = false;
+            }
+            if (tqllm::flashnext::kept_prefix_lacks_dense(P0, dense_until, quant, has_dense)) {
+                std::fprintf(stderr, "tqllm: prompt cache: the kept %d tokens have no BF16 attention rows (quantized K/V): the prompt is read again\n", P0);
+                P0 = 0;
+            }
+        }
         verify_prefix = P0 && tqllm::debug_on("pc_verify");
     });
     if (two_rank_single_slot) {
@@ -823,7 +837,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (profiling) ck(cudaProfilerStart());
         S().t_begin_ = std::chrono::steady_clock::now(); S().prefill_us_ = S().decode_us_ = 0;
         S().ctx_ = ids; S().ctx_index_.reset(); S().plen_ = ids.size(); S().copied_ = 0; S().copy_rate_ = 1.f; S().allow_wide_copy_ = true;
-        S().out_.clear(); S().out_view_.clear(); S().generate_ = int(count); S().steps_ = S().toks_ = S().offered_ = 0; S().taken_ = {}; S().refilled_ = false; S().pick_ = {}; S().live_drafts_ = {}; S().dcut_ = {}; if (f_.cp->run.unified_memory || f_.slots >= c.experts) S().dcut_.seed_unified();
+        S().out_.clear(); S().out_view_.clear(); S().pen_upto_ = 0; std::fill(S().pen_seen_.begin(), S().pen_seen_.end(), uint8_t(0)); S().generate_ = int(count); S().steps_ = S().toks_ = S().offered_ = 0; S().taken_ = {}; S().refilled_ = false; S().pick_ = {}; S().live_drafts_ = {}; S().dcut_ = {}; if (f_.cp->run.unified_memory || f_.slots >= c.experts) S().dcut_.seed_unified();
         if (chat) starts = turn_starts(ids, f_.cp->run.im_start);
         turn = chat && (!starts.empty() || P0 > 0);
         S().chat_ = chat;

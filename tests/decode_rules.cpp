@@ -484,6 +484,13 @@ int main() {
         check(kept_sequence_rows(122480, 1500, 123904, 131072) == 131072, "a turn that outgrew the kept K/V grows it, up to the slot context");
         check(kept_sequence_rows(40000, 512, 36864, 131072) == 36864 + 36864 / 4, "the kept K/V grows by a quarter at least (a long chat does not regrow every turn)");
         check(kept_sequence_rows(60000, 512, 36864, 131072) == cached_sequence_rows(60000, 512, 131072), "a large step grows to the request plus room for the next turn");
+        // quantized K/V: a kept prefix below the indexer budget is reused only with its BF16 attention rows
+        check(kept_prefix_lacks_dense(1862, 4160, true, false), "a parked qsa-q8 conversation kept at 1862 tokens is read again");
+        check(!kept_prefix_lacks_dense(1862, 4160, true, true) && !kept_prefix_lacks_dense(1862, 4160, false, false),
+              "with its BF16 rows, or BF16 K/V, the prefix is reused");
+        check(!kept_prefix_lacks_dense(4160, 4160, true, false) && !kept_prefix_lacks_dense(77000, 4160, true, false),
+              "a prefix at or past the budget reads the quantized rows only");
+        check(!kept_prefix_lacks_dense(0, 4160, true, false), "nothing kept: nothing to check");
         // the same prompt again (kTail new tokens) runs as decode steps: its host K/V stays on the host
         check(!kv_back_for_prompt(64, 16384) && !kv_back_for_prompt(255, 16384) && kv_back_for_prompt(256, 16384) && kv_back_for_prompt(32000, 8192) &&
               !kv_back_for_prompt(4096, 128), "host K/V returns to the device only for a layer-major chunk");
@@ -1416,6 +1423,28 @@ int main() {
                   graph_prepare_rope_last(cap, 0, cap) == positions - 1,
                   "graph_prepare_rope_last stays strictly inside mrope_table_positions for all valid decode/verify steps");
         }
+    }
+    {   // presence_penalty window: the last lastn tokens in front of a verify row (output tail, then the drafts)
+        const std::vector<int> win{11, 12, 13, 14};           // output tail, lastn = 4
+        const int block[] = {14, 21, 22, 23, 24, 25, 26};     // block[0] = last output token, then six drafts
+        check(presence_window_has(win, nullptr, 0, 4, 11) && !presence_window_has(win, nullptr, 0, 4, 21),
+              "presence window: row 0 sees the output tail only");
+        check(presence_window_has(win, block, 2, 4, 13) && !presence_window_has(win, block, 2, 4, 12) &&
+              presence_window_has(win, block, 2, 4, 21) && !presence_window_has(win, block, 2, 4, 23),
+              "presence window: row 2 = two output tokens and drafts 1..2, never a later draft");
+        check(!presence_window_has(win, block, 4, 4, 14) && presence_window_has(win, block, 4, 4, 21),
+              "presence window: row == lastn holds drafts only");
+        // a block longer than the window: the oldest drafts leave it too (and nothing is read in front of win)
+        check(!presence_window_has(win, block, 6, 4, 21) && !presence_window_has(win, block, 6, 4, 22) &&
+              presence_window_has(win, block, 6, 4, 23) && presence_window_has(win, block, 6, 4, 26) &&
+              !presence_window_has(win, block, 6, 4, 14),
+              "presence window: row > lastn keeps the last lastn drafts only");
+        check(presence_window_has({}, block, 6, 1, 26) && !presence_window_has({}, block, 6, 1, 25),
+              "presence window: lastn 1 with no output yet");
+        // whole-output window (lastn 0): every draft in front of the row counts, the output is the caller's lookup
+        check(presence_window_has({}, block, 6, 0, 21) && !presence_window_has({}, block, 2, 0, 23) &&
+              !presence_window_has({}, block, 6, 0, 14) && !presence_window_has({}, nullptr, 0, 0, 14),
+              "presence window: lastn 0 counts all drafts in front of the row");
     }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

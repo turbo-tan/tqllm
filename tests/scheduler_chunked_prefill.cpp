@@ -251,8 +251,16 @@ public:
             stats[3] = 100;
             stats[4] = 100;
         }
+        while (!st.done && st.out.size() < st.count) {  // as the engines do: an unfinished answer decodes on to max_tokens
+            st.tok = (st.tok + 1u) % 26u;
+            st.out.push_back(st.tok);
+        }
         st.done = true;
         return std::move(st.out);
+    }
+    void spec_stop() override {  // the answer ends at the tokens it has
+        auto & st = slot_[size_t(cur_)];
+        st.count = uint32_t(st.out.size());
     }
 
     const std::vector<uint32_t> & spec_tokens(int s) const override { return slot_[size_t(s)].out; }
@@ -674,6 +682,34 @@ int main() {
             else break;
         }
         check(p0 == 8, "test 4: solo prompt finished all 8 prefill chunks immediately");
+    }
+
+    // Test 5: a blocking request whose client hangs up is cancelled (submit's `alive`), not decoded to max_tokens.
+    {
+        MockConfig cfg;
+        cfg.chunked_enabled = true;
+        cfg.chunk_sz = 4;
+        cfg.slots = 2;
+        cfg.on_decode_step = [](int) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); };
+        g_cfg = &cfg;
+
+        tqllm::Model model("scheduler-chunked.fixture", "", 4096, 2);
+        tqserve::Scheduler sched(tok, model, 4096);
+
+        tqserve::ChatRequest req;
+        req.chat = false;
+        req.prompt_ids = make_prompt(8, 21);
+        req.max_tokens = 3000;  // ~6 s of steps at 2 ms
+        req.return_token_ids = true;
+
+        const auto t0 = std::chrono::steady_clock::now();
+        auto alive = [t0] { return std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(300); };
+        const auto r = sched.submit(req, alive);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        check(r.token_ids.size() < 3000, "test 5: a hung-up client's request stops before max_tokens");
+        check(ms < 3000, "test 5: and returns within a check interval or two");
+        const auto again = sched.submit([&] { auto q = req; q.max_tokens = 3; return q; }());
+        check(again.error.empty() && again.token_ids.size() == 3, "test 5: the slot serves the next request");
     }
 
     std::filesystem::remove_all(dir);
