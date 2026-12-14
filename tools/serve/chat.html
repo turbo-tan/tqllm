@@ -163,8 +163,8 @@ details.tool-step summary::-webkit-details-marker{display:none}
 .msg-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:2px;opacity:.9}
 .msg-actions button{min-height:44px;padding:0 12px;font-size:12px;border-radius:8px}
 .msg-actions button svg{width:15px;height:15px}
-.msg-telemetry{margin-left:auto;font:11px var(--mono);color:var(--mute);padding:4px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);white-space:nowrap;max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis}
-.msg-telemetry .chip-model{color:var(--fg);font-weight:600}
+.msg-telemetry{margin-left:auto;font:11px var(--mono);color:var(--mute);padding:4px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);max-width:100%;min-width:0;overflow-wrap:anywhere}
+.msg-telemetry .chip-model{display:inline-block;max-width:24ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom;color:var(--fg);font-weight:600}
 .file-card{display:flex;flex-wrap:wrap;align-items:center;gap:10px 12px;margin:8px 0;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--panel2);max-width:100%;min-width:0}
 .file-card-icon{flex:0 0 auto;width:40px;height:40px;display:grid;place-items:center;border-radius:10px;background:var(--bg);border:1px solid var(--line);color:var(--acc)}
 .file-card-icon svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
@@ -495,7 +495,7 @@ body[data-preview-mode="modal"] #previewPanel{position:fixed;inset:16px;width:au
       </div>
       <div class="cfg-box">
         <strong>Display</strong>
-        <label class="check-row"><input type="checkbox" id="cfgHtmlFileCard"><span>Show html as file card (Play, Show code, Download) instead of raw code</span></label>
+        <label class="check-row"><input type="checkbox" id="cfgHtmlFileCard" checked><span>Show html as file card (Play, Show code, Download) instead of raw code</span></label>
       </div>
       <div class="modal-foot">
         <button type="button" id="cfgResetBtn">Reset to defaults</button>
@@ -1800,10 +1800,10 @@ function formatCtxTokens(n) {
   return n >= 10000 ? num(n) + ' (' + (n / 1000).toFixed(1) + 'K)' : num(n);
 }
 
-// model name as the server reported it in the stream; a path keeps only its file name
+// model name exactly as the server reported it in the stream (tqserve: its --name alias)
 function chipModelName(m) {
   if (!m || typeof m.model !== 'string') return '';
-  return m.model.trim().split(/[\\/]/).pop();
+  return m.model.trim();
 }
 
 function formatTelemetryPill(m) {

@@ -31,7 +31,7 @@ out.nameLong = htmlFileName('a'.repeat(59) + ' bcd');
 out.sub = htmlFileSub('a'.repeat(2048) + '\\nb\\nc', false);
 out.subOne = htmlFileSub('<p>x</p>', false);
 out.subWriting = htmlFileSub('<html>\\n<body>\\n', true);
-out.modelPath = chipModelName({model: '/models/Qwen3.8-27B-TQ_L.gguf'});
+out.modelPath = chipModelName({model: ' org/Qwen3.8-27B-TQ_L '});
 out.modelNone = chipModelName({});
 out.pill = formatTelemetryPill({tokPerSec: 111.2, ttftMs: 420, promptTokens: 131072, completionTokens: 16,
                                 drafted: 20, draftAccepted: 16, elapsedMs: 4210, model: 'tqllm'});
@@ -66,8 +66,8 @@ class ChatFileCardTest(unittest.TestCase):
         self.assertEqual(self.out["subOne"], "0.1 KB . 1 line")
         self.assertEqual(self.out["subWriting"], "writing... 3 lines")
 
-    def test_chip_model_name_keeps_the_file_name(self):
-        self.assertEqual(self.out["modelPath"], "Qwen3.8-27B-TQ_L.gguf")
+    def test_chip_model_name_is_shown_as_reported(self):
+        self.assertEqual(self.out["modelPath"], "org/Qwen3.8-27B-TQ_L")
         self.assertEqual(self.out["modelNone"], "")
 
     def test_status_chip_text_from_sample_telemetry(self):

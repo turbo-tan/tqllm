@@ -217,11 +217,11 @@ def main():
                 expect(first_msg.locator('.code-block button.copy-code')).to_be_visible()
                 expect(first_msg.locator('.msg-telemetry')).to_contain_text('131.1K in / 16 out')
                 expect(first_msg.locator('.msg-telemetry')).to_contain_text('draft 80%')
-                # status chip: model name as the server reported it (file name only) + total time
-                expect(first_msg.locator('.msg-telemetry .chip-model')).to_have_text('fixture-27B.gguf')
+                # status chip: model name as the server reported it + total time
+                expect(first_msg.locator('.msg-telemetry .chip-model')).to_have_text('models/fixture-27B.gguf')
                 expect(first_msg.locator('.msg-telemetry')).to_contain_text('111.2 tok/s')
                 expect(first_msg.locator('.msg-telemetry')).to_contain_text(re.compile(r'total [0-9.]+ m?s'))
-                assert first_msg.locator('.msg-telemetry').get_attribute('aria-label').startswith('Reply stats: fixture-27B.gguf')
+                assert first_msg.locator('.msg-telemetry').get_attribute('aria-label').startswith('Reply stats: models/fixture-27B.gguf')
                 first_msg.get_by_role('button', name='Run details').click()
                 expect(page.locator('#runDetails')).to_be_visible()
                 expect(page.locator('#detailSpeed')).to_contain_text('111.2 tok/s')
@@ -338,6 +338,9 @@ def main():
                 # Check mobile 390px overflow with preview open
                 page.set_viewport_size({'width': 390, 'height': 844})
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'mobile preview overflow'
+                chip0 = page.locator('#messageList .msg-telemetry').first
+                if chip0.count():
+                    assert chip0.evaluate('e => e.scrollWidth <= e.clientWidth + 1'), 'stats chip clipped at 390px'
                 page.set_viewport_size({'width': 1440, 'height': 900})
                 page.locator('#previewCloseBtn').click()
                 expect(page.locator('#previewPanel')).not_to_be_visible()
