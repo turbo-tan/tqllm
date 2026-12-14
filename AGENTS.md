@@ -109,7 +109,7 @@ component live in the same folder. Dependencies point down only, and `tests/test
 tqLLM is free to use under Apache-2.0. We ask one thing back from anyone who uses it and improves on it (a fork, a port
 of its kernels, formats or decoding methods into another engine, a model or benchmark result built on it):
 
-1. **Keep the credit.** Every copy and every derived project keeps the [NOTICE](NOTICE) credit. This part is a licence
+1. **Keep the credit.** Every copy and every derived project keeps the [NOTICE](NOTICE) file, credit request included. This part is a licence
    condition (Apache-2.0 section 4(d)), not a request.
 2. **Post the credit on X.** When you publish the improvement or a result built on tqLLM, post on X naming tqLLM and
    linking the repository (tag [@coffeecup2020](https://x.com/coffeecup2020)).
