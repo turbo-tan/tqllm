@@ -20,7 +20,7 @@ namespace lockstep {
 enum class Op : uint32_t {
     stop = 1, step, verify, commit, generate_spec, ignore_eos, continuation, penalties, sampling, select_slot, spec_begin,
     spec_advance, spec_abort, spec_step, spec_finish, drafter_features, prefill_state, full_logits, kv_idle_step,
-    prompt_images,
+    prompt_images, spec_stop,
 };
 
 // Each rank needs the image's position, grid and cache key. The call carries no embedding pointer; Qwen4 transfers
@@ -146,6 +146,7 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
         break;
     }
     case Op::spec_finish: e.spec_finish(nullptr); break;
+    case Op::spec_stop: e.spec_stop(); break;
     case Op::drafter_features: {
         const auto t = r.vec<uint32_t>();
         std::vector<uint16_t> f;
@@ -280,6 +281,7 @@ public:
         call(lockstep::Writer(lockstep::Op::spec_finish));
         return e_->spec_finish(stats);
     }
+    void spec_stop() override { call(lockstep::Writer(lockstep::Op::spec_stop)); e_->spec_stop(); }  // every rank stops at the same step
     const std::vector<uint32_t> & spec_tokens(int s) const override { return e_->spec_tokens(s); }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p) const override { return e_->prefix_reuse(s, p); }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) const override {

@@ -67,6 +67,7 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
         o << '\n';
     }
     std::vector<uint32_t> spec_finish(uint64_t *) override { o << "finish\n"; return {7}; }
+    void spec_stop() override { o << "stop\n"; }
     bool prefill_state(const std::vector<uint32_t> & t, uint32_t pos) override { o << "prefill " << t.size() << ' ' << pos << '\n'; return true; }
     void set_full_logits(bool b) override { o << "full_logits " << b << '\n'; }
     bool kv_idle_step() override { o << "idle\n"; return false; }
@@ -122,6 +123,7 @@ int main() {
     r0.set_full_logits(true);
     r0.kv_idle_step();
     r0.spec_abort(1);
+    r0.spec_stop();
     check(r0.spec_finish(nullptr) == std::vector<uint32_t>{7}, "spec_finish result");
     check(r0.slots() == 4 && r0.layers() == 64, "queries are local");
     check(!r0.has_chunked_prefill() && !r1.has_chunked_prefill(), "lockstep keeps chunked prefill disabled");
@@ -130,6 +132,7 @@ int main() {
     check(pipe->q.empty(), "rank 1 read every call");
     check(l0->o.str() == l1->o.str(), "rank 1 made the same calls with the same arguments");
     check(l1->o.str().find("begin 50 7 1 2 3 70000\n") != std::string::npos, "prompt tokens carried");
+    check(l1->o.str().find("abort 1\nstop\nfinish\n") != std::string::npos, "a cancelled answer's stop reaches rank 1 before its finish");
     check(l1->o.str().find("images 2:3x2:123 40:1x4:456\n") != std::string::npos, "image placeholders, grids and cache keys carried");
     check(l0->image_pointers == 2 && l1->image_pointers == 0, "embedding pointers stay on their original rank");
     check(l1->o.str().find("begin 5 1\n") != std::string::npos, "rank 1 also made the failing call and kept following");

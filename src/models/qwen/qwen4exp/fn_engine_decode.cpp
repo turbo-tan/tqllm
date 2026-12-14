@@ -25,9 +25,26 @@ void FlashNextEngine::verify(const uint32_t * tokens, int n, uint32_t pos, uint3
     if (next) for (int i = 0; i < n; ++i) next[i] = uint32_t(std::max_element(lg.begin() + long(size_t(i) * V), lg.begin() + long(size_t(i + 1) * V)) - lg.begin() - long(size_t(i) * V));
 }
 
-std::vector<int> FlashNextEngine::pick(const float * rows, int n) {
+std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * block) {
     auto & checkpoint = *f_.cp;
     if (S().temp_ <= 0.f) return checkpoint.head_argmax_rows(rows, n);
+    // presence penalty: logit - presence for the tokens in the window (the output so far, then this block's drafts)
+    static const int lastn = [] { const char * e = std::getenv("TQFN_PRESENCE_LASTN"); return e ? std::max(0, std::atoi(e)) : 64; }();
+    const bool pen = S().presence_ > 0.f;
+    const double pen_f = pen ? std::exp(-double(S().presence_) / double(S().temp_)) : 1.0;
+    std::vector<int> win;  // lastn > 0: the window's tokens before row 0
+    if (pen && lastn == 0) {
+        auto & sl = S();
+        if (sl.pen_seen_.size() != size_t(vocab())) { sl.pen_seen_.assign(size_t(vocab()), 0); sl.pen_upto_ = 0; }
+        for (; sl.pen_upto_ < sl.out_.size(); ++sl.pen_upto_) { const int t = sl.out_[sl.pen_upto_]; if (t >= 0 && size_t(t) < sl.pen_seen_.size()) sl.pen_seen_[size_t(t)] = 1; }
+    } else if (pen) {
+        const auto & o = S().out_;
+        win.assign(o.end() - long(std::min(o.size(), size_t(lastn))), o.end());
+    }
+    auto penalized = [&](int row, int tok) {  // the window slides over the drafts in front of the row too
+        if (presence_window_has(win, block, row, lastn, tok)) return true;
+        return lastn == 0 && size_t(tok) < S().pen_seen_.size() && S().pen_seen_[size_t(tok)] != 0;
+    };
     std::vector<std::vector<std::pair<float, int>>> fast_cands;
     const bool gpu_ok = checkpoint.head_filter_exp_device(rows, n, S().temp_, 1e-7f, 4096, fast_cands);
     std::vector<float> lg;
@@ -42,6 +59,7 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n) {
             cand.clear();
             for (size_t v = 0; v < V; ++v) { const float p = std::exp((l[v] - mx) / S().temp_); if (p > 1e-9f) cand.push_back({p, int(v)}); }
         }
+        if (pen) for (auto & c : cand) if (penalized(block ? i : 0, c.second)) c.first = float(double(c.first) * pen_f);
         std::sort(cand.begin(), cand.end(), [](auto a, auto b) { return a.first > b.first; });
         if (S().top_k_ > 0 && int(cand.size()) > S().top_k_) cand.resize(size_t(S().top_k_));
         double total = 0; for (auto & c : cand) total += c.first;
@@ -246,7 +264,7 @@ bool FlashNextEngine::spec_advance() try {
         if (is_chain) {
             auto rows = S().model_->step(tree_toks);
             ph.mark("trunk");
-            std::vector<int> v = pick(rows->p, int(tree_toks.size()));
+            std::vector<int> v = pick(rows->p, int(tree_toks.size()), tree_toks.data());
             ph.mark("picked");
             int m = 1;
             while (m < int(tree_toks.size()) && v[size_t(m - 1)] == tree_toks[size_t(m)]) ++m;
@@ -399,7 +417,7 @@ bool FlashNextEngine::spec_advance() try {
             v.resize(block.size());
             for (size_t i = 0; i < block.size(); ++i) v[i] = int(S().model_->full_graphs.h_verify_ids[i]);
         } else {
-            v = head ? pick(rows->p, int(block.size())) : std::vector<int>(block.size());
+            v = head ? pick(rows->p, int(block.size()), block.data()) : std::vector<int>(block.size());
         }
         if (run.head_only) from_head(run, v);
         ph.mark("picked");
@@ -555,7 +573,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     for (size_t a = 0; a < act.size(); ++a) {  // pick each slot; all roll back below, before any MTP catch-up reuses the arena
         select_slot(ids[act[a]]); auto & sl = S();
         const auto v = greedy ? std::vector<int>(all.begin() + long(off), all.begin() + long(off + blocks[a].size()))
-                              : pick(rows_d->p + off * size_t(f_.cp->config.hidden), int(blocks[a].size()));
+                              : pick(rows_d->p + off * size_t(f_.cp->config.hidden), int(blocks[a].size()), blocks[a].data());
         off += blocks[a].size();
         int m = 1; while (m <= int(drs[a].size()) && v[m - 1] == drs[a][m - 1]) ++m;
         const size_t out0 = sl.out_.size();
