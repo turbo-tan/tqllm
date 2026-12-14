@@ -470,6 +470,18 @@ int main() {
         check(cached_sequence_rows(32000, 8192, 131072) == 32000 + 8192 + 16 + 8192 + 2048, "kept sequence: room for a max_tokens reply and a message");
         check(cached_sequence_rows(128000, 4096, 131072) == 131072, "kept sequence: never past the slot context");
         check(kept_sequence_fits(33000, 512, 36624) && !kept_sequence_fits(36200, 512, 36624), "a turn that outgrew the kept K/V does not fit it");
+        {   // a follow-up turn of a 198K conversation: need 5377 MB with a 1876 MB peak, 2700 MB of K/V resident
+            using tqllm::flashnext::resident_kv_in_plan;
+            const size_t MB = size_t(1) << 20;
+            check(resident_kv_in_plan(2700 * MB, 5377 * MB, 1876 * MB) == 2700 * MB, "resident K/V comes off the ledger's need");
+            using tqllm::flashnext::plan_attention_layers;
+            check(plan_attention_layers(10, 5, true, true) == 6 && plan_attention_layers(10, 5, true, false) == 5,
+                  "--split layer: a rank plans its own attention layers' K/V (and the MTP layer's where it drafts)");
+            check(plan_attention_layers(10, 10, false, true) == 10, "one device plans every attention layer, as before");
+            check(resident_kv_in_plan(4000 * MB, 5377 * MB, 1876 * MB) == 3501 * MB, "never more than the plan's context term");
+            check(resident_kv_in_plan(0, 5377 * MB, 1876 * MB) == 0 && resident_kv_in_plan(100 * MB, 1000 * MB, 2000 * MB) == 0,
+                  "a cold prompt, or a need below its peak, keeps the whole need");
+        }
         check(kept_sequence_rows(33000, 512, 36864, 131072) == 36864, "a turn that fits keeps the kept K/V as it is");
         // GB10 rc170d gate, 128K chat: turn 1 (119511 + 24) kept 123904 rows, turn 5 (122480 + 1500) needs 123996: it keeps
         // its prefix and the K/V grows (it read the whole prompt again: 64 s to the first token instead of 0.3 s)
