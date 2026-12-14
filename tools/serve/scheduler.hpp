@@ -41,7 +41,9 @@ public:
     }
 
     // Blocks the calling (connection) thread until the request has been generated.
-    DecodeResult submit(const ChatRequest & req) {
+    // `alive` (optional, connection thread): checked every 500 ms while the request runs; false (the client hung up)
+    // cancels it as a stream whose write failed is (a slot otherwise kept decoding to max_tokens for nobody)
+    DecodeResult submit(const ChatRequest & req, const std::function<bool()> & alive = {}) {
         auto job = std::make_shared<Job>();
         job->req = req;
         job->start = std::chrono::steady_clock::now();
@@ -57,7 +59,16 @@ public:
         }
         wake_.notify_all();
         std::unique_lock<std::mutex> lock(mutex_);
-        done_.wait(lock, [&] { return job->done; });
+        while (!done_.wait_for(lock, std::chrono::milliseconds(500), [&] { return job->done; })) {
+            if (!alive || job->cancel) continue;
+            lock.unlock();
+            const bool ok = alive();
+            lock.lock();
+            if (!ok && !job->done) {
+                job->cancel = true;
+                if (job->req.observation) job->req.observation->finish("cancelled");
+            }
+        }
         return job->result;
     }
 
@@ -257,7 +268,12 @@ private:
         return active_[size_t(s)] && active_[size_t(s)]->cancel;
     }
     void cancel_slot(int s) {
-        if (phase_[size_t(s)] == SlotPhase::Decoding) { finish_slot(s); return; }
+        if (phase_[size_t(s)] == SlotPhase::Decoding) {  // the answer ends here: spec_finish would decode on to max_tokens
+            model_.select_slot(s);
+            model_.spec_stop();
+            finish_slot(s);
+            return;
+        }
         auto & job = active_[size_t(s)];
         if (job && job->req.observation) job->req.observation->finish("cancelled");
         abort_slot(s);

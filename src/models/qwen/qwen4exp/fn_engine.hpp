@@ -235,6 +235,12 @@ public:
         sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear();
     }
     void set_prompt_images(const std::vector<PromptImage> & images) override;
+    // a cancelled request: the answer ends at the tokens it has; the next spec_advance (spec_finish's loop) takes the
+    // usual end-of-answer path (done_, the kept state, the MTP rows) without decoding on to max_tokens
+    void spec_stop() override {
+        const auto lk = ep_lock();
+        if (S().model_ && !S().done_) S().generate_ = std::min(S().generate_, int(S().out_.size()));
+    }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
         const auto lk = ep_lock();
         struct Done { FlashNextEngine & e; SlotState & sl; ~Done() { sl.serving_ = false; e.ep_note_state(); } } done{*this, S()};
