@@ -8,7 +8,9 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ### New
 - tqChat: an html block in a reply (```html / ```htm or a whole `<!DOCTYPE html>` document) shows as a file card with
   its title, size and line count and Play (opens the preview), Show code and Download (`<title>.html`) buttons; while
-  the block streams the card shows `writing...` and a live line count. Settings > Generation > Display "Show html as
+  the block streams the card shows `writing...` and a live line count. A block the reply never closed (Stop, max
+  tokens, lost connection) shows as `incomplete` with "Download partial", and a lost-connection note stays out of the
+  file. Settings > Generation > Display "Show html as
   file card" (on by default) turns it off. Copy, regenerate and the conversation sent to the model keep the original
   text.
 - tqChat: the stats chip under each reply also shows the model name the server reported and the total time.
