@@ -539,14 +539,8 @@ private:
         if (!r.m.fmt) {
             std::vector<float> v(size_t(rows) * size_t(cols), 0.0f);
             dequantize_host(ggml_type, raw_ptr, v.data(), int64_t(rows) * int64_t(cols));
-            if (ggml_type == GGML_F32 && !f32_experts_ && size_t(rows) * size_t(cols) >= 65536) {
-                std::vector<__half> vh(v.size());
-                for (size_t i = 0; i < v.size(); ++i) vh[i] = __float2half(v[i]);
-                r.f16 = static_cast<const __half *>(put(vh.data(), vh.size() * sizeof(__half)));
-            } else {
-                r.f32 = static_cast<const float *>(put(v.data(), v.size() * sizeof(float)));
-                if (rows <= kSmallRows) max_split_elems_ = std::max(max_split_elems_, size_t(rows) * split_count(cols));
-            }
+            r.f32 = static_cast<const float *>(put(v.data(), v.size() * sizeof(float)));
+            if (rows <= kSmallRows) max_split_elems_ = std::max(max_split_elems_, size_t(rows) * split_count(cols));
         }
         max_mv_elems_ = std::max(max_mv_elems_, size_t(std::max(rows, cols)));
         if (n != "output.weight" && r.m.fmt) max_wdq_elems_ = std::max(max_wdq_elems_, size_t(rows) * size_t(cols));
