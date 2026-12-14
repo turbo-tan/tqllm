@@ -1203,6 +1203,24 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             if (!later.empty()) f_.cache->queue_refill(l, later);
             return f_.cache->bank_ready(l); };
         ops.free_bytes = free_now;
+        // the plan is short after the banks the mode allows: finished conversations the prompt cache keeps in other slots
+        // move their old K/V to host memory, as a request short of K/V does (#186), instead of the prompt being refused.
+        // Independent of TQFN_KV_HOST_KEEP, which slow-link setups raise to keep the running sequence's K/V on the device.
+        // The log reports the net change in free memory: kv_to_host also builds the host gathers (device memory), so for a
+        // kept conversation just past the window the gross bytes moved overstate what the plan gains.
+        ops.make_room = [this, free_now](size_t short_bytes) {
+            const size_t before = free_now();
+            size_t moved = 0;
+            for (auto & sl : slots_)
+                if (&sl != &S() && sl.done_ && sl.model_) moved += sl.model_->kv_to_host(tqllm::flashnext::kKeptKvKeepRows);
+            if (moved) {
+                ++f_.cp->rt.kv_epoch;
+                { cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
+                const size_t after = free_now();
+                std::fprintf(stderr, "tqllm: prefill plan %zu MB short: kept conversations' old positions to host memory, %+.0f MB free (%.0f MB moved)\n",
+                             short_bytes >> 20, (double(after) - double(before)) / 1048576.0, moved / 1048576.0);
+            }
+        };
         S().ledger_ = std::make_unique<tqllm::BankLedger>(std::move(ops));
         std::vector<int> bankless; for (int l = 0; l < c.layers; ++l) if (!f_.cache->bank_ready(l) && f_.cache->has_layout(l)) bankless.push_back(l);
         auto & ledger = *S().ledger_;

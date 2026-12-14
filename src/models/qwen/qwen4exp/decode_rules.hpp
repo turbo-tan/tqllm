@@ -110,6 +110,15 @@ inline bool kv_host_moves(size_t len, size_t keep, int world) { return len > 2 *
 // Device rows a finished (kept) conversation may hold while a new request is short of memory: its older pages go to host
 // memory first, before any expert bank gives slots back or the request fails (np 4, 4 x 57K kept, then a 229K prompt: HTTP 500)
 inline constexpr size_t kKeptKvKeepRows = 8192;
+// Whether a sequence's K/V buffers get VMM pages (the only ones kv_to_host can move). Without mma m16n8 (sm_70) only a
+// buffer expected to move gets them (plain buffers stay the Volta default). A kept conversation moves past
+// kKeptKvKeepRows too, whatever TQFN_KV_HOST_KEEP says, but only where one can be kept beside another request (np > 1
+// with the prompt cache on): with the keep raised to 262144 (slow-PCIe setups) no buffer got VMM pages, so a request or a
+// prefill plan short of memory moved 0 bytes of kept conversations and failed (sm_70 x2, np 2, a 66K prompt beside a
+// kept 66K one). np 1, or the cache off, keeps plain buffers.
+inline bool kv_vmm_pages(bool mma_m16n8, size_t max_rows, size_t keep, int world, bool keeps_others) {
+    return mma_m16n8 || kv_host_moves(max_rows, keep, world) || (keeps_others && kv_host_moves(max_rows, kKeptKvKeepRows, world));
+}
 // After a long prompt the pages wholly older than the newest `keep` rows go to host memory: [0, kv_host_front) of a buffer
 // with rows_per_page rows per page (decode reads them through the gather); the device keeps keep .. keep + one page of rows.
 inline size_t kv_host_front(size_t len, size_t keep, size_t rows_per_page) {

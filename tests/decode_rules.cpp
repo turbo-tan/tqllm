@@ -131,6 +131,14 @@ int main() {
     // issue 186: a kept 57K conversation stays whole on the device under the default window, but moves under the kept-slot window
     check(!kv_host_moves(57000, 32768, 1) && kv_host_moves(57000, kKeptKvKeepRows, 1) && kv_host_front(57000, kKeptKvKeepRows, 256) > 0,
           "a kept conversation under 2 x 32768 rows moves its old pages when a request is short of memory");
+    // sm_70 with TQFN_KV_HOST_KEEP=262144 (slow-PCIe setups): a 131072-row slot's buffers still get VMM pages, so a kept
+    // conversation can move; a short context (16K rows) still gets plain buffers; sm_80+ always gets them
+    check(!kv_host_moves(131072, 262144, 1) && kv_vmm_pages(false, 131072, 262144, 1, true) && !kv_vmm_pages(false, 16384, 262144, 1, true) &&
+              kv_vmm_pages(true, 16384, 262144, 1, true) && kv_vmm_pages(false, 131072, 16384, 1, true),
+          "VMM pages for kept-conversation moves on sm_70 even with the host keep raised past the context");
+    // np 1 or the prompt cache off: nothing else can be kept, so sm_70 keeps its plain buffers (the Volta default)
+    check(!kv_vmm_pages(false, 131072, 262144, 1, false) && kv_vmm_pages(false, 131072, 16384, 1, false) && kv_vmm_pages(true, 131072, 262144, 1, false),
+          "sm_70 without another keepable slot: plain buffers unless its own window moves");
     // batched steps at high np (3090, 11-03): fewer drafts per slot instead of one slot at a time
     check(batch_drafts(2, 3, 10, 145, 512) == 3, "np 2, 145 slots: 8 rows x 10 fit, full drafts");
     check(batch_drafts(4, 3, 10, 114, 512) == 1, "np 4, 114 slots: 2 rows per slot (80 routed) fit, 4 would not (160)");
