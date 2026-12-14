@@ -66,9 +66,12 @@ quality benchmark.
 starts in 0.3-0.4 s instead of re-reading 66K tokens. With `--np 2` or more, the cache also keeps finished
 conversations' K/V on the device, which takes room from the next prompt's plan:
 
-- **Use `--prefill-chunk 2048`.** The prefill plan of a long prompt needs about 3.9 GB free at a 2048 chunk against
-  4.3-4.7 GB at 4096, whatever the prompt's length, and a replica with every expert resident has about 4.7 GB. 2048 is
-  the floor for chat prompts (a smaller value reads chat prompts at 2048).
+- **Use `--prefill-chunk 2048`.** The prefill plan of a 66K prompt needs about 3.9 GB free at a 2048 chunk against
+  4.3-4.7 GB at 4096; it grows with the prompt (about 4.45 GB for 75K at 2048), and a replica with every expert
+  resident has about 4.5-4.8 GB. 2048 is the floor for chat prompts (a smaller value reads chat prompts at 2048).
+- **Two long conversations at once do not fit.** A 75K prompt beside a slot still generating a 23K conversation was
+  short (4459 MB needed, 4320 MB free); a running conversation's K/V does not move, so such a prompt waits for the
+  other to finish (#213).
 - **Keep `--prefill-borrow 0`.** Any N above 0 lends N banks to every multi-chunk prompt and streams the experts over
   the link; on small cards `auto` lends every bank.
 - **A kept conversation's K/V moves to host when a new prompt is short.** A finished 66K conversation holds about
