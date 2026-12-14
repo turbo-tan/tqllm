@@ -740,6 +740,12 @@ inline int turn_kept_at(const std::vector<int> & starts, int from) { return !sta
 // 24-token follow-ups 2.5 s layer-major). kTurnShort is the layer-major floor (kLayerMajorChunkMin); kTurnStep is the
 // decode-size block a reused part already used (reused_read_rows: one step of every row did not fit at 128K).
 constexpr int kTurnShort = 256, kTurnStep = 8;
+// A short chunk after the prompt's first one runs as decode steps, which build the lent layers' banks until the device is
+// full: while banks are lent and the MTP bank is still cleared for the prompt, it comes back before that chunk (16 GB
+// V100, --prompt-cache on, 7.6K prompt in 2048 chunks + a 5-token tail: the tail's banks took 10.5 GB, MTP upload OOM).
+inline bool restore_mtp_before_step_chunk(int rows, bool after_first, bool banks_lent, bool mtp_cleared) {
+    return rows < kTurnShort && after_first && banks_lent && mtp_cleared;
+}
 // The second state a turn prompt keeps: the last chunk-grid boundary inside the message that holds position upto - 1
 // (upto: the kept message start, or the prompt's end), past `from`. A longer version of that message (more text pasted
 // into the same message, a document sent again with more of it) resumes there and reads the chunks a cold read reads,

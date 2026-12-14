@@ -425,6 +425,18 @@ void FlashNextEngine::attach_images(DecodeModel & m, SlotState::PendingImages & 
     std::fprintf(stderr, "tqllm: image prompt: %zu image(s), %zu of %d prompt tokens, RoPE positions end at %d\n", images.spans.size(), rows, P, end);
 }
 
+bool FlashNextEngine::restore_mtp_bank() {
+    auto * mc = f_.mtp_cache.get();
+    if (!mc || !f_.mtp_bank_bytes) return false;
+    const int L = f_.cp->config.layers;
+    if (mc->bank_ready(L) || !mc->has_layout(L)) return false;
+    std::vector<int> ids(size_t(std::min(mc->plan_slots(L), mc->experts())));
+    for (size_t e = 0; e < ids.size(); ++e) ids[e] = int(e);
+    (void) mc->prepare(L, ids); mc->wait_misses(); ck(cudaDeviceSynchronize());
+    ++f_.cp->rt.bank_epoch;
+    return true;
+}
+
 bool FlashNextEngine::abort_prefill(tqllm::TpComm * agreed_split) {
     const auto lk = ep_lock();
     try {
@@ -445,15 +457,7 @@ bool FlashNextEngine::abort_prefill(tqllm::TpComm * agreed_split) {
         arena_resize(f_.arena_decode);
         // a multi-chunk prompt cleared the MTP bank for its room and only its catch-up rebuilds it: rebuilt here before the
         // refill takes the free memory, else every later request failed at "expert bank upload of 500 MiB for layer 40"
-        if (auto * mc = f_.mtp_cache.get(); mc && f_.mtp_bank_bytes) {
-            const int L = f_.cp->config.layers;
-            if (!mc->bank_ready(L) && mc->has_layout(L)) {
-                std::vector<int> ids(size_t(std::min(mc->plan_slots(L), mc->experts())));
-                for (size_t e = 0; e < ids.size(); ++e) ids[e] = int(e);
-                (void) mc->prepare(L, ids); mc->wait_misses(); ck(cudaDeviceSynchronize());
-                ++f_.cp->rt.bank_epoch;
-            }
-        }
+        restore_mtp_bank();
         refill_borrowed();
     } catch (const std::exception & e) {
         f_.cp->rt.trim_below = SIZE_MAX;
@@ -1495,6 +1499,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 tail_refilled = !pending_catchup;
             }
         }
+        // decode-step chunk: the MTP bank comes back before it builds the lent banks (restore_mtp_before_step_chunk)
+        if (tqllm::flashnext::restore_mtp_before_step_chunk(e - b, b > b0,
+                S().ledger_ && S().ledger_->state() == tqllm::BankLedger::State::Borrowed, true) && restore_mtp_bank())
+            std::fprintf(stderr, "tqllm: MTP bank restored before the %d-token decode-step tail\n", e - b);
         stepped = turn && e - b < kTurnShort ? true : e - b >= kTurnShort ? false : stepped;
         auto tl = pclk::now();
         auto & dm = *S().model_;  // a kept state inside this chunk is taken while its layers run (prefill_layer)

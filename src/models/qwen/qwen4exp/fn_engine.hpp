@@ -216,6 +216,8 @@ public:
     // after release_prefill (buffers freed, pool trimmed): the ledger rebuilds the borrowed banks; a bank that no longer
     // fits refills on its first use in decode
     void refill_borrowed(bool before_catchup = false);
+    // the MTP bank rebuilt whole when a long prompt cleared it for its room (true when it was rebuilt)
+    bool restore_mtp_bank();
     void arena_resize(size_t bytes);
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int drafts) override;
     void warm_decode_graphs();  // fn_engine_load.cpp: a short chat's decode graphs, captured at load on the kept model
