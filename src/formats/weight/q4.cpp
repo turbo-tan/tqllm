@@ -1081,7 +1081,7 @@ struct U5h final : WeightFormat {
         return gemm_ld(m, x, y, n, m.rows, s);
     }
     bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
-        if (m.cols % 64) return false;
+        if (!tqllm::has_mma_m16n8() || m.cols % 64) return false;
         tqllm_cuda::u4h_family_gemm(19, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, ldy);
         return true;
     }
@@ -1133,7 +1133,7 @@ struct U5s final : WeightFormat {
         return gemm_ld(m, x, y, n, m.rows, s);
     }
     bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
-        if (m.cols % 64) return false;
+        if (!tqllm::has_mma_m16n8() || m.cols % 64) return false;
         tqllm_cuda::u4h_family_gemm(20, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, ldy);
         return true;
     }
