@@ -148,7 +148,9 @@ struct GgufFile {
     std::vector<char> read(const GgufTensor & t) const;
 };
 
-enum class GgufDialect { Native, GsqRco };
+// Metadata: the header's key/values only, no tensor table (readers that never touch weights, e.g. the tokenizer and the
+// architecture probe: they then open any tensor type, such as RCO's type 42, #225). gguf_open in Metadata reads the first shard.
+enum class GgufDialect { Native, GsqRco, Metadata };
 // Opens a GGUF. A split GGUF (`split.count` > 1, files `<prefix>-00001-of-0000N.gguf`) opens as one file from any of
 // its shards: metadata from the first shard, tensors from all of them (each tensor's `file` names its shard).
 // general.architecture of a GGUF file (its first shard's header only) or of a Hugging Face checkpoint folder; "" if none.
