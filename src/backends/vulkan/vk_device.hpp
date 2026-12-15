@@ -91,6 +91,9 @@ public:
     Buffer host_buffer(size_t bytes);                 // host-visible, coherent, mapped (readback / per-step inputs)
     void release(Buffer & b);
     void upload(const Buffer & dst, size_t offset, const void * src, size_t bytes);  // chunked through a staging buffer
+    struct CopyOp { size_t dst_offset; const void * src; size_t bytes; };
+    // copy all regions into staging and issue one batched transfer + compute barrier (async when wait=false; drains before next use)
+    void upload_batch(const Buffer & dst, const std::vector<CopyOp> & ops, bool wait = true);
     void download(const Buffer & src, size_t offset, void * dst, size_t bytes);
     void fill_zero(const Buffer & dst);
     const Pipeline & pipeline(const std::string & name);  // built-in shader by name (vk_shaders.hpp), built on first use
@@ -109,6 +112,9 @@ private:
     uint32_t family_ = 0, subgroup_ = 0;
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
+    VkCommandBuffer batch_cmd_ = VK_NULL_HANDLE;
+    VkFence batch_fence_ = VK_NULL_HANDLE;
+    bool batch_pending_ = false;
     VkQueryPool queries_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem_{};
     Buffer staging_;

@@ -8,6 +8,7 @@
 // Each step is layers + 1 recorded graphs: graph l = the experts of layer l - 1 + layer l up to its router (the router
 // logits land in host memory); the host routes, uploads misses and writes the slot table and weights between graphs.
 #include "engine_vulkan.hpp"
+#include "debug.hpp"
 #include "dequant.hpp"
 #include "gguf.hpp"
 #include "gguf_mapped.hpp"
@@ -225,6 +226,7 @@ public:
                     if (m->file().tensors.count("per_layer_token_embd.weight")) { ngram_map_ = std::move(m); owner = ngram_map_.get(); break; }
                 }
             ngram_ = &tensor_at(owner->file(), "per_layer_token_embd.weight");
+            owner->advise_random("per_layer_token_embd.weight");
             ngram_bytes_ = owner->tensor("per_layer_token_embd.weight").data;
             ngram_dim_ = uint32_t(ngram_->ne.at(0));
             if (ngram_->type != GGML_Q8_0 && ngram_->type != GGML_BF16 && ngram_->type != GGML_F32)
@@ -234,13 +236,26 @@ public:
         }
         plan_slots();
         reset_state();
+        stats_on_ = debug_on("profile");
         note = "Vulkan " + dev_.name() + ", experts on the card (" + std::to_string(L_[0].slots) + " slots / layer)";
+        if (stats_on_)
+            std::cerr << "q4vk: " << note << ", vram " << (dev_.device_bytes() >> 20) << "/" << (dev_.device_heap() >> 20)
+                      << " MiB, slot_bytes[0]=" << (L_[0].slot_bytes >> 10) << " KiB\n";
+    }
+    ~VulkanQwen4() override {
+        if (stats_on_ && step_calls_) {
+            std::cerr << "q4vk stats (" << step_calls_ << " steps): ple_emb=" << (t_ple_ms_ / step_calls_)
+                      << " ms, gpu=" << (t_gpu_ms_ / step_calls_) << " ms, route+miss=" << (t_route_ms_ / step_calls_)
+                      << " ms, hit=" << (100.0 * hit_rate()) << "% (" << hits_ << "/" << picks_ << ")\n";
+        }
     }
 
     uint32_t step(uint32_t token, uint32_t pos, bool sample, float *) override {
         if (pos >= context_) throw std::out_of_range("position beyond the context");
         if (token >= vocab_) throw std::out_of_range("token id beyond the vocabulary");
         if (pos == 0) reset_state();
+        using clk = std::chrono::steady_clock;
+        const auto t0 = stats_on_ ? clk::now() : clk::time_point{};
         const uint32_t in[2] = {token, pos};
         std::memcpy(step_in_.mapped, in, sizeof(in));
         // embedding row (host) and, for the PLE layer, the hashed n-gram rows of this token
@@ -253,12 +268,20 @@ public:
             for (size_t h = 0; h < rows.size(); ++h)
                 dequantize_host(ngram_->type, ngram_bytes_ + rb * size_t(rows[h]), out + h * ngram_dim_, ngram_dim_);
         }
+        if (stats_on_) t_ple_ms_ += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         if (graphs_.empty())
             for (int l = 0; l <= layers_; ++l) graphs_.push_back(record(l));
         for (int l = 0; l <= layers_; ++l) {
+            const auto tg = stats_on_ ? clk::now() : clk::time_point{};
             graphs_[size_t(l)]->run();
-            if (l < layers_) route(L_[size_t(l)]);
+            if (stats_on_) t_gpu_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tg).count();
+            if (l < layers_) {
+                const auto tr = stats_on_ ? clk::now() : clk::time_point{};
+                route(L_[size_t(l)]);
+                if (stats_on_) t_route_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tr).count();
+            }
         }
+        ++step_calls_;
         if (!sample) return 0;
         uint32_t next;
         std::memcpy(&next, result_.mapped, 4);
@@ -335,7 +358,9 @@ private:
     std::function<void()> first_hook_;
     std::vector<uint32_t> out_;
     uint32_t pos_ = 0, count_ = 0;
-    uint64_t steps_ = 0, prefill_us_ = 0, hits_ = 0, picks_ = 0, clock_ = 0;
+    uint64_t steps_ = 0, prefill_us_ = 0, hits_ = 0, picks_ = 0, clock_ = 0, step_calls_ = 0;
+    bool stats_on_ = false;
+    double t_ple_ms_ = 0, t_gpu_ms_ = 0, t_route_ms_ = 0;
     std::chrono::steady_clock::time_point decode_start_;
     std::vector<uint32_t> stop_ids_;
     bool is_stop(uint32_t t) const { return std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end(); }
@@ -389,6 +414,7 @@ private:
             m.d_word = vk::q8_d_word(blocks);
             m.buf = dev_.device_buffer(q8.size());
             dev_.upload(m.buf, 0, q8.data(), q8.size());
+            map_.release_tensor(name);
             return m;
         }
         if (t.type == GGML_Q6_K) {
@@ -397,10 +423,12 @@ private:
             vk::q6k_regions(blocks, m.scales_word, m.d_word);
             m.buf = dev_.device_buffer(split.size());
             dev_.upload(m.buf, 0, split.data(), split.size());
+            map_.release_tensor(name);
             return m;
         }
         m.buf = dev_.device_buffer((bytes.size + 3) / 4 * 4);
         dev_.upload(m.buf, 0, bytes.data, bytes.size);
+        map_.release_tensor(name);
         return m;
     }
     // router rows (F32) then the shared-expert gate row, one F32 matrix
@@ -414,6 +442,8 @@ private:
         m.buf = dev_.device_buffer(size_t(m.rows) * H * 4);
         dev_.upload(m.buf, 0, map_.tensor(p + "ffn_gate_inp.weight").data, size_t(experts_) * H * 4);
         dev_.upload(m.buf, size_t(experts_) * H * 4, map_.tensor(p + "ffn_gate_inp_shexp.weight").data, size_t(H) * 4);
+        map_.release_tensor(p + "ffn_gate_inp.weight");
+        map_.release_tensor(p + "ffn_gate_inp_shexp.weight");
         return m;
     }
     Buffer vector(const std::string & name, size_t n) {
@@ -426,6 +456,7 @@ private:
         dequantize_host(t.type, map_.tensor(name).data, v.data(), int64_t(n));
         Buffer b = dev_.device_buffer(n * 4);
         dev_.upload(b, 0, v.data(), n * 4);
+        map_.release_tensor(name);
         return b;
     }
     void ple_layer_init(Layer & L, const std::string & p) {
@@ -479,6 +510,8 @@ private:
         for (int k = 0; k < 8; ++k) wout[k] = k < topk_ ? float(w[k] / sum) : 0.f;
         wout[8] = lg[experts_];
         uint32_t * table = static_cast<uint32_t *>(L.table.mapped);
+        std::vector<vk::Device::CopyOp> copies;
+        copies.reserve(24);
         ++clock_;
         for (int k = 0; k < 8; ++k) {
             const int e = ids[size_t(k < topk_ ? k : 0)];
@@ -496,7 +529,7 @@ private:
                 const char * names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
                 for (int i = 0; i < 3; ++i) {
                     const auto b = map_.expert(p + names[i], uint64_t(e));
-                    dev_.upload(L.pool, size_t(s) * L.slot_bytes + L.part[i].at, b.data, L.part[i].bytes);
+                    copies.push_back({size_t(s) * L.slot_bytes + L.part[i].at, b.data, L.part[i].bytes});
                 }
             }
             L.stamp[size_t(s)] = clock_;
@@ -507,6 +540,7 @@ private:
                 table[i * 8 + k] = uint32_t(w32 ? at / 4 : at / 2);
             }
         }
+        if (!copies.empty()) dev_.upload_batch(L.pool, copies, false);
     }
 
     // ---- recording ----

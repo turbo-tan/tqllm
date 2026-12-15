@@ -152,7 +152,9 @@ int main(int argc, char ** argv) {
             std::vector<uint32_t> forced;
             for (uint32_t id; f >> id;) forced.push_back(id);
             const bool inkling = tqllm::vulkan_inkling_supported(path);
-            const auto make_engine = inkling ? &tqllm::make_vulkan_inkling_engine : &tqllm::make_vulkan_qwen35_engine;
+            const bool qwen4 = !inkling && tqllm::vulkan_qwen4_supported(path);
+            const auto make_engine = inkling ? &tqllm::make_vulkan_inkling_engine
+                                             : (qwen4 ? &tqllm::make_vulkan_qwen4_engine : &tqllm::make_vulkan_qwen35_engine);
             auto engine = make_engine(path, path, context, 1, tqllm::EngineOptions{});
             const uint32_t n = uint32_t(input.size());
             if (n > 1) engine->prefill_state(std::vector<uint32_t>(input.begin(), input.end() - 1), 0);  // the path a normal run takes
@@ -160,7 +162,8 @@ int main(int argc, char ** argv) {
             int differ = 0;
             for (uint32_t i = 0; i < forced.size(); ++i) {
                 const uint32_t ours = engine->step(cur, n - 1 + i, true, nullptr);
-                auto l = inkling ? tqllm::vulkan_inkling_last_logits(*engine) : tqllm::vulkan_last_logits(*engine);
+                auto l = inkling ? tqllm::vulkan_inkling_last_logits(*engine)
+                                 : (qwen4 ? tqllm::vulkan_qwen4_last_logits(*engine) : tqllm::vulkan_last_logits(*engine));
                 uint32_t t1 = 0, t2 = 1;
                 if (l[t2] > l[t1]) std::swap(t1, t2);
                 for (uint32_t v = 2; v < l.size(); ++v) {

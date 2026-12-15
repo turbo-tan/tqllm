@@ -91,6 +91,10 @@ Device::Device(int index) {
     check(vkCreateCommandPool(device_, &pci, nullptr, &cmd_pool_), "vkCreateCommandPool");
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     check(vkCreateFence(device_, &fci, nullptr, &fence_), "vkCreateFence");
+    check(vkCreateFence(device_, &fci, nullptr, &batch_fence_), "vkCreateFence(batch)");
+    VkCommandBufferAllocateInfo bcai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    bcai.commandPool = cmd_pool_; bcai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; bcai.commandBufferCount = 1;
+    check(vkAllocateCommandBuffers(device_, &bcai, &batch_cmd_), "vkAllocateCommandBuffers(batch)");
     VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = kQueries;
     check(vkCreateQueryPool(device_, &qpi, nullptr, &queries_), "vkCreateQueryPool");
@@ -108,7 +112,9 @@ Device::~Device() {
         vkDestroyShaderModule(device_, p->module, nullptr);
     }
     vkDestroyQueryPool(device_, queries_, nullptr);
+    vkDestroyFence(device_, batch_fence_, nullptr);
     vkDestroyFence(device_, fence_, nullptr);
+    vkFreeCommandBuffers(device_, cmd_pool_, 1, &batch_cmd_);
     vkDestroyCommandPool(device_, cmd_pool_, nullptr);
     vkDestroyDevice(device_, nullptr);
     vkDestroyInstance(instance_, nullptr);
@@ -203,6 +209,11 @@ void Device::submit(VkCommandBuffer cmd, bool wait) {
 void Device::upload(const Buffer & dst, size_t offset, const void * src, size_t bytes) {
     if (offset + bytes > dst.bytes) throw std::out_of_range("Vulkan upload past the buffer");
     if (dst.mapped) { std::memcpy(static_cast<char *>(dst.mapped) + offset, src, bytes); return; }
+    if (batch_pending_) {
+        check(vkWaitForFences(device_, 1, &batch_fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences(batch)");
+        check(vkResetFences(device_, 1, &batch_fence_), "vkResetFences(batch)");
+        batch_pending_ = false;
+    }
     const char * p = static_cast<const char *>(src);
     for (size_t done = 0; done < bytes;) {
         const size_t n = std::min(kStaging, bytes - done);
@@ -214,9 +225,69 @@ void Device::upload(const Buffer & dst, size_t offset, const void * src, size_t 
         done += n;
     }
 }
+void Device::upload_batch(const Buffer & dst, const std::vector<CopyOp> & ops, bool wait) {
+    if (ops.empty()) return;
+    if (dst.mapped) {
+        for (const auto & op : ops) {
+            if (op.dst_offset + op.bytes > dst.bytes) throw std::out_of_range("Vulkan upload_batch past the buffer");
+            std::memcpy(static_cast<char *>(dst.mapped) + op.dst_offset, op.src, op.bytes);
+        }
+        return;
+    }
+    if (batch_pending_) {
+        check(vkWaitForFences(device_, 1, &batch_fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences(batch)");
+        check(vkResetFences(device_, 1, &batch_fence_), "vkResetFences(batch)");
+        batch_pending_ = false;
+    }
+    size_t total = 0;
+    for (const auto & op : ops) {
+        if (op.dst_offset + op.bytes > dst.bytes) throw std::out_of_range("Vulkan upload_batch past the buffer");
+        total += op.bytes;
+    }
+    if (total > kStaging) {
+        for (const auto & op : ops) upload(dst, op.dst_offset, op.src, op.bytes);
+        return;
+    }
+    std::vector<VkBufferCopy> regions;
+    regions.reserve(ops.size());
+    size_t pos = 0;
+    char * st = static_cast<char *>(staging_.mapped);
+    for (const auto & op : ops) {
+        if (!op.bytes) continue;
+        std::memcpy(st + pos, op.src, op.bytes);
+        regions.push_back(VkBufferCopy{pos, op.dst_offset, op.bytes});
+        pos += op.bytes;
+    }
+    if (regions.empty()) return;
+    check(vkResetCommandBuffer(batch_cmd_, 0), "vkResetCommandBuffer(batch)");
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(vkBeginCommandBuffer(batch_cmd_, &bi), "vkBeginCommandBuffer(batch)");
+    vkCmdCopyBuffer(batch_cmd_, staging_.buffer, dst.buffer, uint32_t(regions.size()), regions.data());
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(batch_cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    check(vkEndCommandBuffer(batch_cmd_), "vkEndCommandBuffer(batch)");
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1; si.pCommandBuffers = &batch_cmd_;
+    check(vkQueueSubmit(queue_, 1, &si, batch_fence_), "vkQueueSubmit(batch)");
+    batch_pending_ = true;
+    if (wait) {
+        check(vkWaitForFences(device_, 1, &batch_fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences(batch)");
+        check(vkResetFences(device_, 1, &batch_fence_), "vkResetFences(batch)");
+        batch_pending_ = false;
+    }
+}
 void Device::download(const Buffer & src, size_t offset, void * dst, size_t bytes) {
     if (offset + bytes > src.bytes) throw std::out_of_range("Vulkan download past the buffer");
     if (src.mapped) { std::memcpy(dst, static_cast<const char *>(src.mapped) + offset, bytes); return; }
+    if (batch_pending_) {
+        check(vkWaitForFences(device_, 1, &batch_fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences(batch)");
+        check(vkResetFences(device_, 1, &batch_fence_), "vkResetFences(batch)");
+        batch_pending_ = false;
+    }
     char * p = static_cast<char *>(dst);
     for (size_t done = 0; done < bytes;) {
         const size_t n = std::min(kStaging, bytes - done);
