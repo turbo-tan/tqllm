@@ -105,7 +105,8 @@ void FlashNextEngine::trace_step(int slots, int drafts, const std::vector<std::p
 }
 // a finished request's prompt + output becomes copy history for the next ones (the last 4, at most 32K tokens each)
 void FlashNextEngine::remember_copy(SlotState & sl) {
-    auto & c = sl.ctx_; c.insert(c.end(), sl.out_.begin() + long(std::min(c.size() - sl.plen_, sl.out_.size())), sl.out_.end());
+    auto & c = sl.ctx_;
+    if (!tqllm::flashnext::keep_copy_history(f_.cp->run.exact)) { c.clear(); sl.ctx_index_.reset(); return; } c.insert(c.end(), sl.out_.begin() + long(std::min(c.size() - sl.plen_, sl.out_.size())), sl.out_.end());
     bool trimmed = false;
     if (c.size() > (size_t(32) << 10)) { c.erase(c.begin(), c.end() - long(size_t(32) << 10)); trimmed = true; }
     if (trimmed) sl.ctx_index_.reset();

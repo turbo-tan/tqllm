@@ -1927,4 +1927,12 @@ inline int qsa_host_gather_slice(int rem) {
     if (rem <= 64) return rem;
     return rem < 96 ? rem / 2 : 64;
 }
+// A gather for 32+ queries feeds the grouped Tensor-Core kernel (launch_qsa_tc, kv_qsa.cu), which tiles and sums by compact
+// row: its rows go in cell order, not claim order, or the same prompt sums in another order on every run (--exact on).
+// Fewer queries read through the per-query kernel, where the order does not matter, and keep the cheaper claim order.
+inline bool gather_canonical(int tokens) { return tokens >= 32; }
+// A finished request becomes copy history (copy drafts for the next requests) unless --exact on: drafts copied from an
+// earlier request lay a verify block out differently, and the greedy token at a near tie can follow the layout (DFlash2,
+// 10K-token prompt on a 3090: 3 requests, 3 texts), so the same request must not draft from what ran before it.
+inline bool keep_copy_history(bool exact) { return !exact; }
 }  // namespace tqllm::flashnext

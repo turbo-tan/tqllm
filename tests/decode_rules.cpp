@@ -1530,6 +1530,11 @@ int main() {
             }
             check(slices_ok && qsa_host_gather_slice(2048) == 64 && qsa_host_gather_slice(95) == 47,
                   "qsa_host_gather_slice decomposes every prefill QSA batch >= 32 into Tensor-Core [32, 64] slices");
+            check(gather_canonical(qsa_host_gather_slice(2048)) && gather_canonical(qsa_host_gather_slice(95)) && gather_canonical(32) &&
+                  !gather_canonical(31) && !gather_canonical(8),
+                  "every prefill gather slice (grouped kernel, 32+ queries) numbers its rows in cell order; decode / verify keep claim order");
+            check(!keep_copy_history(true) && keep_copy_history(false),
+                  "--exact on: no copy drafts from earlier requests (the same request gives the same text whatever ran before)");
         }
     }
     {   // presence_penalty window: the last lastn tokens in front of a verify row (output tail, then the drafts)
