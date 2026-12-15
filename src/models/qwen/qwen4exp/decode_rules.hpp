@@ -1927,12 +1927,18 @@ inline int qsa_host_gather_slice(int rem) {
     if (rem <= 64) return rem;
     return rem < 96 ? rem / 2 : 64;
 }
-// A gather for 32+ queries feeds the grouped Tensor-Core kernel (launch_qsa_tc, kv_qsa.cu), which tiles and sums by compact
-// row: its rows go in cell order, not claim order, or the same prompt sums in another order on every run (--exact on).
-// Fewer queries read through the per-query kernel, where the order does not matter, and keep the cheaper claim order.
-inline bool gather_canonical(int tokens) { return tokens >= 32; }
+// QSA selected attention on a VMM K/V buffer (TQFN_KV_HOST, pages may sit in host memory) reads per query, never the grouped
+// kernel: the grouped one tiles a slice's union of picks, so a row's rounding followed the other queries of its slice, and
+// with some pages on the host (free memory decides which) the slice's picks went through QsaGather renumbered in claim order.
+// The same 10K-token prompt then gave other rows, drafts and text per request and per run (3090, --exact on).
+inline bool kv_reads_per_query(bool vmm) { return vmm; }
 // A finished request becomes copy history (copy drafts for the next requests) unless --exact on: drafts copied from an
 // earlier request lay a verify block out differently, and the greedy token at a near tie can follow the layout (DFlash2,
 // 10K-token prompt on a 3090: 3 requests, 3 texts), so the same request must not draft from what ran before it.
 inline bool keep_copy_history(bool exact) { return !exact; }
+// A prompt slice (32+ queries) reads its selection through QsaGather only when some cell it can reach is in host memory.
+// Gathered, the grouped kernel tiles the slice's union of picks, so a row's rounding follows the other queries of its slice,
+// and the slices follow the prefill plan, which follows free memory: the first request (one pass) and the next ones
+// (chunked) gave other rows, other drafts, other text (10K-token prompt, 3090). In place, each query reads alone.
+inline bool prefill_gathers(bool host_cell_in_reach) { return host_cell_in_reach; }
 }  // namespace tqllm::flashnext

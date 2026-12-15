@@ -535,15 +535,22 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                 ArenaMark block_scratch;
                 std::unique_ptr<Device<float>> sc, inv;
                 const bool any_host_kv = carry->k->vmm && (carry->k->any_host() || carry->v->any_host());
-                att.any_host = any_host_kv;
+                // the kernel follows the buffer kind, not where its pages sit now (free memory decides that): a VMM buffer
+                // (TQFN_KV_HOST) always reads per query, so in place, gathered or a mix give the same bits (kv_reads_per_query)
+                att.any_host = tqllm::flashnext::kv_reads_per_query(carry->k->vmm);
                 const bool tc_qsa = tqllm_cuda::qsa_tc_ok(heads, kvheads, dim);
                 if (nb >= 32 && !tc_qsa) {  // grouped scalar kernel needs scores/inv; TC QSA fuses softmax online
                     sc = std::make_unique<Device<float>>(size_t(nb) * heads * sel.width); inv = std::make_unique<Device<float>>(size_t(nb) * heads);
                     att.scores = sc->p; att.inv = inv->p;
                 }
                 // part of this layer's K/V in host memory (TQFN_KV_HOST): the selected rows go to one compact device copy
-                // first (read once, wide loads, cached in HBM2), then attention reads that copy at full device speed
-                if (any_host_kv && (nb < 32 || (!d_pos && !d_par))) {
+                // first (read once, wide loads, cached in HBM2), then attention reads that copy at full device speed. A prompt
+                // slice gathers only when a cell it can read is on the host (the unwritten tail of a VMM buffer starts there):
+                // in place, each query's result does not depend on the slice around it (prefill_gathers)
+                const int reach = pos + q0 + nb;
+                const bool host_in_reach = any_host_kv && !(carry->k->range_on_device(k_row_bytes, 0, reach) &&
+                                                            carry->v->range_on_device(v_row_bytes, 0, reach));
+                if (any_host_kv && (nb < 32 || (!d_pos && !d_par && tqllm::flashnext::prefill_gathers(host_in_reach)))) {
                     static std::vector<uint64_t> epochs;
                     if (size_t(sl) >= epochs.size()) epochs.resize(size_t(sl) + 1, 0);
                     if (!d_pos) make_host_gather(checkpoint, sl);
@@ -574,7 +581,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                         sub.valid = sel.valid + size_t(s0) * sel.width;
                         sub.tokens = sn;
                         sub.first_cells = sn * sel.width + 1;
-                        sub.any_host = false;
+                        sub.any_host = att.any_host;  // the per-query kernel, as in place
                         if (sc) sub.scores = sc->p + size_t(s0) * heads * sel.width;
                         if (inv) sub.inv = inv->p + size_t(s0) * heads;
                         kvf.attend_selected(sub);

@@ -1,8 +1,6 @@
 // QsaGather (qwen4exp_kernels.cuh): selected K/V rows copied into one compact device buffer before QSA attention when part
 // of the K/V lives in host memory; split from qwen4exp_qsa.cu (file size limit)
 #include "qwen4exp_kernels.cuh"
-#include "decode_rules.hpp"
-#include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 #include <climits>
 #include <cstdio>
@@ -71,8 +69,8 @@ __global__ void gather_remap_k(const int32_t * positions, const uint8_t * valid,
 }
 // O(selected) marking (no pass over every cell): a cell's stamp is the call's epoch once one of its picks claimed it; that
 // pick appends the cell to the list (its compact index is its list index, in claim order, which varies run to run). The
-// per-query attention reads each pick's row through the remapped position, so the order does not change its result; the
-// grouped kernel (32+ queries) tiles and sums by compact row, so those calls renumber in cell order (gather_canonical)
+// attention after a gather reads per query (kv_reads_per_query), through the remapped position, so the order does not
+// change its result; the grouped kernel would tile and sum by compact row
 __global__ void gather_begin_k(unsigned * ctl) { if (++ctl[0] == 0u) ctl[0] = 1u; ctl[1] = 0u; }
 __global__ void gather_mark_list_k(const int32_t * positions, const uint8_t * valid, int tokens, int width, int first_cells,
                                    unsigned * stamp, int * map, int * list, unsigned * ctl, const int * d_pos, int d_pos_add) {
@@ -104,18 +102,6 @@ __global__ void gather_rows_list_k(const int * list, const unsigned * ctl, const
     for (int x = lane; x < v_rv; x += 32) v_out[dst * v_rv + x] = vs[x];
     if (lane == 0 && c < host_cells) { atomicAdd(counters, 1ull); if (hit) atomicAdd(counters + 1, 1ull); }
 }
-// canonical numbering: the claimed cells sorted, then each cell's compact row is its rank (entries past the claim count
-// sort last as `pad`, which is above every cell)
-__global__ void gather_pad_list_k(int * list, const unsigned * ctl, int items, int pad) {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j < items && j >= int(ctl[1])) list[j] = pad;
-}
-__global__ void gather_rank_k(const int * sorted, const unsigned * ctl, int * list, int * map) {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= int(ctl[1])) return;
-    const int c = sorted[j];
-    list[j] = c; map[c] = j;
-}
 }  // namespace
 
 // the per-call buffers of a QsaGather; one set for every shared gather of the process (one GPU; grown, never shrunk; a grown
@@ -126,11 +112,9 @@ struct QsaGather::Scratch {
     int cells = 0, rows = 0; size_t row_k_bytes = 0, row_v_bytes = 0, temp_bytes = 0; bool scan = false;
     int * flags = nullptr; int * map = nullptr; void * temp = nullptr; void * k = nullptr; void * v = nullptr; int32_t * pos = nullptr;
     int * list = nullptr; unsigned * ctl = nullptr;  // O(selected) marking: flags hold epochs (never cleared), list / ctl the claims
-    int * sorted = nullptr; void * sort_temp = nullptr; size_t sort_temp_bytes = 0;  // canonical numbering (gather_canonical)
     std::vector<void *> retired; bool owned = false;
     ~Scratch() { if (owned) { for (void * p : retired) cudaFree(p); for (void * p : {static_cast<void *>(flags), static_cast<void *>(map), temp, k, v,
-                                                    static_cast<void *>(pos), static_cast<void *>(list), static_cast<void *>(ctl),
-                                                    static_cast<void *>(sorted), sort_temp}) cudaFree(p); } }
+                                                    static_cast<void *>(pos), static_cast<void *>(list), static_cast<void *>(ctl)}) cudaFree(p); } }
     void drop(void * p) { if (!p) return; if (owned) cudaFree(p); else retired.push_back(p); }
     // sizes are recorded only once every buffer exists: a failed allocation (out of memory) must not leave cells / rows
     // claiming freed buffers (the next request failed "invalid dimensions" / illegal address)
@@ -155,11 +139,7 @@ struct QsaGather::Scratch {
             drop(k); drop(v); drop(pos); drop(list); k = v = nullptr; pos = nullptr; list = nullptr; rows = 0;
             ck(cudaMalloc(&k, size_t(max_rows) * row_k_bytes)); ck(cudaMalloc(&v, size_t(max_rows) * row_v_bytes));
             ck(cudaMalloc(&pos, size_t(max_rows) * sizeof(int32_t)));
-            drop(sorted); drop(sort_temp); sorted = nullptr; sort_temp = nullptr; sort_temp_bytes = 0;
-            if (!scan) {
-                ck(cudaMalloc(&list, size_t(max_rows) * sizeof(int))); ck(cudaMalloc(&sorted, size_t(max_rows) * sizeof(int)));
-                ck(cub::DeviceRadixSort::SortKeys(nullptr, sort_temp_bytes, list, sorted, max_rows)); ck(cudaMalloc(&sort_temp, sort_temp_bytes));
-            }
+            if (!scan) ck(cudaMalloc(&list, size_t(max_rows) * sizeof(int)));
             rows = max_rows;
         }
     }
@@ -216,15 +196,6 @@ void QsaGather::run(const int32_t * positions, const uint8_t * valid, int tokens
         gather_begin_k<<<1, 1, 0, stream>>>(g.ctl);
         gather_mark_list_k<<<(items + 255) / 256, 256, 0, stream>>>(positions, valid, tokens, width, first_cells,
             reinterpret_cast<unsigned *>(g.flags), g.map, g.list, g.ctl, d_pos, d_pos_add);
-        if (tqllm::flashnext::gather_canonical(tokens)) {
-            int bits = 1;
-            while (bits < 31 && (1 << bits) <= cells) ++bits;  // 2^bits > cells: the pad sorts after every cell
-            const int pad = bits < 31 ? (1 << bits) - 1 : INT_MAX;
-            gather_pad_list_k<<<(items + 255) / 256, 256, 0, stream>>>(g.list, g.ctl, items, pad);
-            size_t tb = g.sort_temp_bytes;
-            ck(cub::DeviceRadixSort::SortKeys(g.sort_temp, tb, g.list, g.sorted, items, 0, bits, stream));
-            gather_rank_k<<<(items + 255) / 256, 256, 0, stream>>>(g.sorted, g.ctl, g.list, g.map);
-        }
         gather_rows_list_k<<<(int64_t(items) * 32 + 255) / 256, 256, 0, stream>>>(g.list, g.ctl, static_cast<const uint4 *>(keys),
             static_cast<const uint4 *>(values), static_cast<uint4 *>(g.k), static_cast<uint4 *>(g.v), krv, vrv, std::max(0, host_cells), cached ? cache_rows_ : 0,
             tag_, claim_, static_cast<const uint4 *>(ck_), static_cast<const uint4 *>(cv_), counters_);

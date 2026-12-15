@@ -1,9 +1,9 @@
-// --exact on promises the same text on every run. With part of the K/V in host memory (TQFN_KV_HOST, VMM pages), prefill
-// slices of 32+ queries read their selected rows through QsaGather and then the grouped Tensor-Core kernel, which tiles and
-// sums by compact row. The gather numbered rows in claim order (atomics), so the same prompt summed in another order on
-// every run (10K-token prompt on a 3090: prefill residual differs from the first QSA layer). The gather now numbers those
-// rows in cell order: checked directly (row order follows cell order), and end to end (gather + grouped attention, the
-// Flash-Next Qwen4-35B-A3B shape: 16 heads, 2 kv heads, dim 256, 64 queries x 2051 picks, bit-identical over repeats).
+// --exact on promises the same text on every run. With a VMM K/V buffer (TQFN_KV_HOST) some of a prompt's picks may sit in
+// host memory (free memory decides which pages), and those slices read through QsaGather, which renumbers rows in claim
+// order (atomics). Read by the grouped kernel, a row's rounding then followed its slice and the claim order: the same 10K-token
+// prompt gave other text per request and per run (3090). A VMM buffer now always reads per query (kv_reads_per_query): the
+// gathered result must equal the in-place one bit for bit, on every repeat (Flash-Next Qwen4-35B-A3B shape: 16 heads,
+// 2 kv heads, dim 256, 64 queries x 2051 picks over 9K cells).
 #include "qwen4exp_kernels.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -42,27 +42,25 @@ int main() {
     cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice); cudaMemcpy(dp, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dval, val.data(), val.size(), cudaMemcpyHostToDevice);
     tqllm_cuda::QsaGather gather(cells, row);
-    std::vector<float> first(q.size()), again(q.size());
-    std::vector<int32_t> remap(pos.size());
-    bool ordered = true; int differ = 0;
+    // in place, per query (any_host: the engine's flag for a VMM buffer)
+    std::vector<float> ref(q.size()), got(q.size());
+    tqllm_cuda::QsaDeviceSelection in_place; in_place.positions = dp; in_place.valid = dval; in_place.width = width;
+    tqllm_cuda::qsa_attention_grouped(dq, dk, dv, in_place, nullptr, nullptr, dout, tokens, cut0, heads, kvh, dim, nullptr, true);
+    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("CUDA error\n"); return 1; }
+    cudaMemcpy(ref.data(), dout, q.size() * 4, cudaMemcpyDeviceToHost);
+    int differ = 0;
     for (int r = 0; r < reps; ++r) {
+        cudaMemset(dout, 0xff, q.size() * 4);
         gather.run(dp, dval, tokens, width, cut0, dk, dv, nullptr);
         tqllm_cuda::QsaDeviceSelection sel; sel.positions = gather.positions(); sel.valid = dval; sel.width = width;
         tqllm_cuda::qsa_attention_grouped(dq, static_cast<const __nv_bfloat16 *>(gather.keys()), static_cast<const __nv_bfloat16 *>(gather.values()),
-                                          sel, nullptr, nullptr, dout, tokens, tokens * width + 1, heads, kvh, dim, nullptr, false);
+                                          sel, nullptr, nullptr, dout, tokens, tokens * width + 1, heads, kvh, dim, nullptr, true);
         if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("CUDA error\n"); return 1; }
-        cudaMemcpy(remap.data(), gather.positions(), remap.size() * 4, cudaMemcpyDeviceToHost);
-        // compact row of every cell: the cells' rows must rise with the cell index
-        std::vector<int> row_of(size_t(cells), -1);
-        for (size_t i = 0; i < pos.size(); ++i) if (remap[i] >= 0) row_of[size_t(pos[i])] = remap[i];
-        int last = -1;
-        for (int c = 0; c < cells; ++c) if (row_of[size_t(c)] >= 0) { ordered = ordered && row_of[size_t(c)] == last + 1; last = row_of[size_t(c)]; }
-        cudaMemcpy(r ? again.data() : first.data(), dout, q.size() * 4, cudaMemcpyDeviceToHost);
-        if (r && std::memcmp(first.data(), again.data(), q.size() * 4) != 0) ++differ;
+        cudaMemcpy(got.data(), dout, q.size() * 4, cudaMemcpyDeviceToHost);
+        differ += std::memcmp(ref.data(), got.data(), q.size() * 4) != 0;
     }
-    const bool ok = ordered && differ == 0;
-    std::printf("QSA gather %d queries x %d picks: compact rows %s; gather + grouped attention: %d of %d repeats differ\n",
-                tokens, width, ordered ? "in cell order" : "NOT in cell order", differ, reps - 1);
+    const bool ok = differ == 0;
+    std::printf("QSA gather %d queries x %d picks, per-query reads: %d of %d gathered runs differ from in place\n", tokens, width, differ, reps);
     std::printf("qsa_grp_repeat: %s\n", ok ? "PASS" : "FAIL");
     cudaFree(dk); cudaFree(dv); cudaFree(dq); cudaFree(dout); cudaFree(dp); cudaFree(dval);
     return ok ? 0 : 1;
