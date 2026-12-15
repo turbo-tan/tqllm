@@ -247,6 +247,53 @@ void test_attention_and_moe_kernels(cudaStream_t s) {
     cudaFree(d_iq); cudaFree(d_iw); cudaFree(d_ikc); cudaFree(d_sc); cudaFree(d_cm);
     cudaFree(d_out_idx); cudaFree(d_scr); cudaFree(d_q); cudaFree(d_wkv); cudaFree(d_ckv);
     cudaFree(d_sk); cudaFree(d_o); cudaFree(d_rl); cudaFree(d_rb); cudaFree(d_ri); cudaFree(d_rw);
+
+    // 4. Batched Tensor Core sparse attention (heads=32, kd=512, pos0=3, n=4, win=4, ratio=2) vs CPU FP32
+    {
+        const uint32_t bheads = 32, bkd = 512, bwin = 4, bpos0 = 3, bn = 4, bratio = 2, btopk = 2;
+        std::vector<float> bq(bn * bheads * bkd), bw(bwin * bkd), bchk(bn * bkd), bc((bpos0 + bn) * bkd), bsk(bheads);
+        for (size_t i = 0; i < bq.size(); ++i) bq[i] = 0.08f * std::sin(float(i) * 0.17f);
+        for (size_t i = 0; i < bw.size(); ++i) bw[i] = 0.09f * std::cos(float(i) * 0.23f);
+        for (size_t i = 0; i < bchk.size(); ++i) bchk[i] = 0.07f * std::sin(float(i) * 0.31f);
+        for (size_t i = 0; i < bc.size(); ++i) bc[i] = 0.06f * std::cos(float(i) * 0.11f);
+        for (uint32_t h = 0; h < bheads; ++h) bsk[h] = -0.5f + 0.05f * float(h);
+        std::vector<float> bo_cpu(bn * bheads * bkd, 0.f);
+        for (uint32_t t = 0; t < bn; ++t) {
+            const uint32_t p = bpos0 + t, nw = std::min(p + 1, bwin), ws = p + 1 - nw;
+            const uint32_t nc = std::min(btopk, (p + 1) / bratio);
+            for (uint32_t h = 0; h < bheads; ++h) {
+                std::vector<const float *> rows;
+                for (uint32_t m = 0; m < nw; ++m) {
+                    const uint32_t w = ws + m;
+                    rows.push_back(w >= bpos0 ? &bchk[(w - bpos0) * bkd] : &bw[(w % bwin) * bkd]);
+                }
+                for (uint32_t j = 0; j < nc; ++j) rows.push_back(&bc[j * bkd]);
+                float mx = bsk[h];
+                std::vector<float> sc(rows.size());
+                for (size_t m = 0; m < rows.size(); ++m) {
+                    float dp = 0.f;
+                    for (uint32_t d = 0; d < bkd; ++d) dp += bq[(t * bheads + h) * bkd + d] * rows[m][d];
+                    sc[m] = dp / std::sqrt(float(bkd));
+                    mx = std::max(mx, sc[m]);
+                }
+                float se = std::exp(bsk[h] - mx);
+                for (size_t m = 0; m < rows.size(); ++m) {
+                    const float ew = std::exp(sc[m] - mx);
+                    se += ew;
+                    for (uint32_t d = 0; d < bkd; ++d) bo_cpu[(t * bheads + h) * bkd + d] += ew * rows[m][d];
+                }
+                for (uint32_t d = 0; d < bkd; ++d) bo_cpu[(t * bheads + h) * bkd + d] /= se;
+            }
+        }
+        float * dbq = dev_upload(bq), * dbw = dev_upload(bw), * dbchk = dev_upload(bchk), * dbc = dev_upload(bc),
+              * dbsk = dev_upload(bsk), * dbo = nullptr;
+        ck(cudaMalloc(&dbo, bo_cpu.size() * sizeof(float)));
+        tqllm_cuda::ds41_sparse_attn_sink_batch(dbq, dbw, dbchk, dbc, nullptr, btopk, dbsk, bpos0, bn, bwin, bkd,
+                                                bheads, bratio, dbo, s);
+        ck(cudaStreamSynchronize(s));
+        check_near(dev_download(dbo, bo_cpu.size()), bo_cpu, 1e-2f, "sparse_attn_tc_512");
+        cudaFree(dbq); cudaFree(dbw); cudaFree(dbchk); cudaFree(dbc); cudaFree(dbsk); cudaFree(dbo);
+    }
 }
 
 }  // namespace

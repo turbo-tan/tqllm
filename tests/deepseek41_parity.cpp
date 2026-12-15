@@ -596,15 +596,22 @@ int main() {
             cudaEvent_t ev0, ev1;
             cudaEventCreate(&ev0);
             cudaEventCreate(&ev1);
+            void * evict = nullptr;
+            cudaMalloc(&evict, size_t(64) << 20);
             auto time_ms = [&](int reps, auto && fn) {
                 for (int i = 0; i < 3; ++i) fn();
-                cudaEventRecord(ev0, s);
-                for (int i = 0; i < reps; ++i) fn();
-                cudaEventRecord(ev1, s);
-                cudaEventSynchronize(ev1);
-                float ms = 0.f;
-                cudaEventElapsedTime(&ms, ev0, ev1);
-                return double(ms) / reps;
+                double sum = 0.0;
+                for (int i = 0; i < reps; ++i) {
+                    if (evict) cudaMemsetAsync(evict, i & 0xff, size_t(64) << 20, s);
+                    cudaEventRecord(ev0, s);
+                    fn();
+                    cudaEventRecord(ev1, s);
+                    cudaEventSynchronize(ev1);
+                    float ms = 0.f;
+                    cudaEventElapsedTime(&ms, ev0, ev1);
+                    sum += double(ms);
+                }
+                return sum / reps;
             };
             struct Shape { const char * name; int rows, cols; };
             const Shape shapes[] = {
@@ -670,6 +677,7 @@ int main() {
             });
             std::printf("sparse_attn (1 layer, M~228): n=1 %.3f ms | n=16 %.3f ms | n=92 %.3f ms\n", att1, att16, att92);
             cudaFree(dq); cudaFree(dwkv); cudaFree(dckv); cudaFree(dsnk); cudaFree(do_out); cudaFree(d_tk);
+            if (evict) cudaFree(evict);
             cudaFree(xh); cudaFree(wh); cudaFree(wdq); cudaFree(y);
             cudaEventDestroy(ev0); cudaEventDestroy(ev1);
             cublasDestroy(cublas);

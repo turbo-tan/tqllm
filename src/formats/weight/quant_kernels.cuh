@@ -76,6 +76,10 @@ void u4h_dense_tiled_dequant_h(int fmt, const uint8_t * w, const void * aux, __h
 bool u4h_pair_matvec_f32(int fmt, bool dt, const uint8_t * wa, const void * auxa, int rows_a, float * ya,
                          const uint8_t * wb, const void * auxb, int rows_b, float * yb,
                          const __half * xh, int k, int ncols, cudaStream_t);
+// Grouped NVF4T matvec across 4 disjoint slices of input `xh` ([ncols][ldx], group g at +g*x_stride) into
+// `y` ([ncols][ldy], group g at +g*y_stride) in one launch (supports ncols <= 32).
+bool u4h_group4_nvf4t_f32(const uint8_t * const * w, const void * const * aux, int rows, int k, int ncols,
+                          const __half * xh, int ldx, int x_stride, float * y, int ldy, int y_stride, cudaStream_t);
 int tiled_block_bytes(int fmt);  // code bytes per 32 weights of a tileable u4h format, else 0
 void tile_expert_rows(const char * src, char * dst, int rows, int k, int bpb);
 // the same layout in place on the device for `count` experts stored back to back (rows x k each, data only)

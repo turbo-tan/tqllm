@@ -881,6 +881,108 @@ bool u4h_pair_matvec_f32(int fmt, bool dt, const uint8_t * wa, const void * auxa
     }
 }
 
+namespace nvf4_grp4 {
+struct Nvf4Group4Desc {
+    const uint8_t * w[4];
+    const __half2 * sm[4];
+};
+template <int NCOL, int NW = 4>
+__global__ void __launch_bounds__(NW * 32) nvf4t_group4_k(Nvf4Group4Desc desc, int rows, int k, int nc,
+                                                          const __half * xh, int ldx, int x_stride,
+                                                          float * y, int ldy, int y_stride) {
+#if !TQLLM_SM70_PATH
+    constexpr int NT = (NCOL + 7) / 8;
+    __shared__ float red[NW][32][4 * NT];
+    const int gr = int(blockIdx.z);
+    const uint8_t * w4 = desc.w[gr];
+    const __half2 * sm = desc.sm[gr];
+    const __half * xg = xh + int64_t(gr) * x_stride;
+    float * yg = y + int64_t(gr) * y_stride;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int row0 = int(blockIdx.x) * 16, nb = k / 32;
+    const uint32_t NEG1024 = 0xE400E400u;
+    float c[NT][4] = {};
+    for (int s0 = warp * 4; s0 < nb; s0 += NW * 4) {
+        const int s = s0 + t;
+        const bool ok = s < nb;
+        uint4 x[NT][4];
+#pragma unroll
+        for (int tt = 0; tt < NT; ++tt)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x[tt][i] = make_uint4(0, 0, 0, 0);
+        if (ok) {
+#pragma unroll
+            for (int tt = 0; tt < NT; ++tt)
+                if (8 * tt + g < nc) {
+                    const uint4 * xp = reinterpret_cast<const uint4 *>(xg + int64_t(8 * tt + g) * ldx + int64_t(s) * 32);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) x[tt][i] = __ldg(&xp[i]);
+                }
+        }
+        const int ra = min(row0 + g, rows - 1), rb = min(row0 + g + 8, rows - 1);
+        U4hTile<16, false, true> q;
+        q.load(w4, sm, k, ra, rb, s, nb, ok);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            uint32_t wa4[4], wb4[4];
+            q.codes(h, s, ok, nullptr, wa4, wb4);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t d0 = hfma2u(hadd2u(__byte_perm(wa4[u], 0x64646464u, 0x5140), NEG1024), q.sa[h], q.ma[h]);
+                const uint32_t d1 = hfma2u(hadd2u(__byte_perm(wb4[u], 0x64646464u, 0x5140), NEG1024), q.sb[h], q.mb[h]);
+                const uint32_t d2 = hfma2u(hadd2u(__byte_perm(wa4[u], 0x64646464u, 0x5342), NEG1024), q.sa[h], q.ma[h]);
+                const uint32_t d3 = hfma2u(hadd2u(__byte_perm(wb4[u], 0x64646464u, 0x5342), NEG1024), q.sb[h], q.mb[h]);
+#pragma unroll
+                for (int tt = 0; tt < NT; ++tt) {
+                    const uint4 xa = x[tt][2 * h], xb = x[tt][2 * h + 1];
+                    const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                    mma_f16(c[tt], d0, d1, d2, d3, xw[2 * u], xw[2 * u + 1]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int tt = 0; tt < NT; ++tt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) red[warp][lane][4 * tt + i] = c[tt][i];
+    __syncthreads();
+    if (warp < NT) {
+        const int tt = warp;
+        float v[4] = {};
+        for (int w2 = 0; w2 < NW; ++w2)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] += red[w2][lane][4 * tt + i];
+        const int n0 = 8 * tt + 2 * t, n1 = n0 + 1, r = row0 + g;
+        if (r < rows) {
+            if (n0 < nc) yg[int64_t(n0) * ldy + r] = v[0];
+            if (n1 < nc) yg[int64_t(n1) * ldy + r] = v[1];
+        }
+        if (r + 8 < rows) {
+            if (n0 < nc) yg[int64_t(n0) * ldy + r + 8] = v[2];
+            if (n1 < nc) yg[int64_t(n1) * ldy + r + 8] = v[3];
+        }
+    }
+#endif
+}
+}  // namespace nvf4_grp4
+
+bool u4h_group4_nvf4t_f32(const uint8_t * const * w, const void * const * aux, int rows, int k, int ncols,
+                          const __half * xh, int ldx, int x_stride, float * y, int ldy, int y_stride, cudaStream_t s) {
+    if (!tqllm::has_mma_m16n8() || ncols < 1 || ncols > 32 || (k % 128) || (rows % 16)) return false;
+    nvf4_grp4::Nvf4Group4Desc desc;
+    for (int g = 0; g < 4; ++g) {
+        desc.w[g] = w[g];
+        desc.sm[g] = reinterpret_cast<const __half2 *>(aux[g]);
+    }
+    const dim3 grid((rows + 15) / 16, 1, 4);
+    if (ncols == 1) nvf4_grp4::nvf4t_group4_k<1><<<grid, 128, 0, s>>>(desc, rows, k, ncols, xh, ldx, x_stride, y, ldy, y_stride);
+    else if (ncols <= 8) nvf4_grp4::nvf4t_group4_k<8><<<grid, 128, 0, s>>>(desc, rows, k, ncols, xh, ldx, x_stride, y, ldy, y_stride);
+    else if (ncols <= 16) nvf4_grp4::nvf4t_group4_k<16><<<grid, 128, 0, s>>>(desc, rows, k, ncols, xh, ldx, x_stride, y, ldy, y_stride);
+    else if (ncols <= 24) nvf4_grp4::nvf4t_group4_k<24><<<grid, 128, 0, s>>>(desc, rows, k, ncols, xh, ldx, x_stride, y, ldy, y_stride);
+    else nvf4_grp4::nvf4t_group4_k<32><<<grid, 128, 0, s>>>(desc, rows, k, ncols, xh, ldx, x_stride, y, ldy, y_stride);
+    return true;
+}
+
 void udq_tune(int fmt, const uint8_t * w, const uint8_t * rec, int rows, int k, cudaStream_t s) {
     const auto * r = reinterpret_cast<const __half2 *>(rec);
     switch (fmt) {

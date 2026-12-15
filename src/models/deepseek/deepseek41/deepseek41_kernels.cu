@@ -1,5 +1,7 @@
 #include "deepseek41_kernels.cuh"
+#include "common.cuh"
 #include "common_kernels.cuh"
+#include "device_caps.hpp"
 
 #include <cub/cub.cuh>
 
@@ -52,7 +54,45 @@ __global__ void hc_mixes_k(const float * __restrict__ h, const float * __restric
         const double v = double(h_t[i]);
         ss += v * v;
     }
-    const float total_ss = common::block_sum(static_cast<float>(ss), red);
+    const float ss_f = common::block_sum(static_cast<float>(ss), red);
+    if (hc == 4u) {
+        if (threadIdx.x >= 32u) return;
+        const uint32_t lane = threadIdx.x;
+        const float rs = rsqrtf(ss_f / float(total) + norm_eps);
+        const float sc0 = scale[0], sc1 = scale[1], sc2 = scale[2];
+        if (lane < 4u) {
+            pre_t[lane] = sigm_d((mix_t[lane] * rs) * sc0 + base[lane]) + hc_eps;
+            post_t[lane] = 2.f * sigm_d((mix_t[4u + lane] * rs) * sc1 + base[4u + lane]);
+        }
+        if (lane < 16u) {
+            float v = (mix_t[8u + lane] * rs) * sc2 + base[8u + lane];
+            float mx = v;
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFu, mx, 2));
+            float e = expf(v - mx);
+            float rsum = e;
+            rsum += __shfl_xor_sync(0xFFFFu, rsum, 1);
+            rsum += __shfl_xor_sync(0xFFFFu, rsum, 2);
+            e = e / rsum + hc_eps;
+            float csum = e;
+            csum += __shfl_xor_sync(0xFFFFu, csum, 4);
+            csum += __shfl_xor_sync(0xFFFFu, csum, 8);
+            e /= (csum + hc_eps);
+            for (uint32_t it = 1; it < iters; ++it) {
+                float rs2 = e;
+                rs2 += __shfl_xor_sync(0xFFFFu, rs2, 1);
+                rs2 += __shfl_xor_sync(0xFFFFu, rs2, 2);
+                e /= (rs2 + hc_eps);
+                float cs2 = e;
+                cs2 += __shfl_xor_sync(0xFFFFu, cs2, 4);
+                cs2 += __shfl_xor_sync(0xFFFFu, cs2, 8);
+                e /= (cs2 + hc_eps);
+            }
+            comb_t[lane] = e;
+        }
+        return;
+    }
+    const float total_ss = ss_f;
     if (threadIdx.x != 0) return;
 
     const float rs = rsqrtf(total_ss / float(total) + norm_eps);
@@ -598,6 +638,147 @@ __global__ void __launch_bounds__(256) sparse_attn_gqa_k(
     }
 }
 
+#if !TQLLM_SM70_PATH
+template <int KD>
+__global__ void __launch_bounds__(256, 2) sparse_attn_tc_k(
+    const float * __restrict__ q, const float * __restrict__ win_kv, const float * __restrict__ chunk_kv,
+    const float * __restrict__ compress_kv, const int32_t * __restrict__ topk_idxs, uint32_t topk_cap,
+    const float * __restrict__ attn_sinks, uint32_t pos0, uint32_t win_size, uint32_t heads,
+    uint32_t ratio, float * __restrict__ o_out) {
+    constexpr int H_TILE = 16, KV_TILE = 16, SQ = KD + 8, SP = 24;
+    constexpr int D_PER_WARP = KD / 8;
+    constexpr int DS_STEPS = D_PER_WARP / 8;
+    __shared__ __align__(16) __half Q_s[H_TILE * SQ];
+    __shared__ __align__(16) __half K_tile[KV_TILE * SQ];
+    __shared__ __align__(16) __half P_s[H_TILE * SP];
+    __shared__ float S_red[8][16][16];
+    __shared__ float alpha_s[16], m_s[16], l_s[16];
+
+    const uint32_t h0 = blockIdx.x * uint32_t(H_TILE);
+    const uint32_t t = blockIdx.y;
+    const uint32_t pos = pos0 + t;
+    const uint32_t n_win = min(pos + 1, win_size);
+    const uint32_t win_start = pos + 1 - n_win;
+    const uint32_t compress_len = ratio ? (pos + 1) / ratio : 0u;
+    const uint32_t n_comp = topk_cap ? min(topk_cap, compress_len) : 0u;
+    const uint32_t M = n_win + n_comp;
+    const int32_t * tk_t = topk_idxs ? (topk_idxs + size_t(t) * topk_cap) : nullptr;
+    const float scale = rsqrtf(float(KD));
+
+    const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, l = lane & 3;
+    for (uint32_t i = tid; i < uint32_t(H_TILE * KD); i += 256) {
+        const uint32_t hi = i / uint32_t(KD), d = i % uint32_t(KD);
+        const uint32_t h = h0 + hi;
+        Q_s[hi * SQ + d] = (h < heads) ? __float2half_rn(q[(size_t(t) * heads + h) * KD + d]) : __float2half_rn(0.f);
+    }
+    if (tid < uint32_t(H_TILE)) {
+        const uint32_t h = h0 + tid;
+        m_s[tid] = (h < heads) ? attn_sinks[h] : 0.f;
+        l_s[tid] = 1.f;
+    }
+    __syncthreads();
+
+    float acc[DS_STEPS][4] = {};
+    auto kv_row = [&](uint32_t m) -> const float * {
+        if (m < n_win) {
+            const uint32_t w = win_start + m;
+            if (w >= pos0) return chunk_kv + size_t(w - pos0) * KD;
+            return win_kv + size_t(w % win_size) * KD;
+        }
+        const uint32_t j = m - n_win;
+        const int32_t ci = (compress_len <= topk_cap || !tk_t) ? int32_t(j) : tk_t[j];
+        return compress_kv + size_t(ci) * KD;
+    };
+
+    for (uint32_t m0 = 0; m0 < M; m0 += uint32_t(KV_TILE)) {
+        const uint32_t cnt = min(uint32_t(KV_TILE), M - m0);
+        for (uint32_t w = 0; w < cnt; ++w) {
+            const float * kptr = kv_row(m0 + w);
+            for (uint32_t d = tid; d < uint32_t(KD); d += 256) K_tile[w * SQ + d] = __float2half_rn(kptr[d]);
+        }
+        for (uint32_t w = cnt; w < uint32_t(KV_TILE); ++w) {
+            for (uint32_t d = tid; d < uint32_t(KD); d += 256) K_tile[w * SQ + d] = __float2half_rn(0.f);
+        }
+        __syncthreads();
+
+        const int k_start = int(warp) * D_PER_WARP;
+#pragma unroll
+        for (int j = 0; j < 16; j += 8) {
+            float sc[4] = {};
+            for (int kk = 0; kk < D_PER_WARP; kk += 16) {
+                uint32_t a[4], b[2];
+                tqllm_dev::ldsm_x4(a, &Q_s[(lane & 15) * SQ + k_start + kk + (lane >> 4) * 8]);
+                tqllm_dev::ldsm<2, false>(b, &K_tile[(j + (lane & 7)) * SQ + k_start + kk + ((lane >> 3) & 1) * 8]);
+                tqllm_dev::mma_f32_f16_k16r(sc[0], sc[1], sc[2], sc[3], a[0], a[1], a[2], a[3], b[0], b[1]);
+            }
+            S_red[warp][g][j + 2 * l] = sc[0];
+            S_red[warp][g][j + 2 * l + 1] = sc[1];
+            S_red[warp][g + 8][j + 2 * l] = sc[2];
+            S_red[warp][g + 8][j + 2 * l + 1] = sc[3];
+        }
+        __syncthreads();
+
+        {
+            const uint32_t row = tid >> 4, col = tid & 15;
+            float sum = 0.f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sum += S_red[w][row][col];
+            const float sv = (col < cnt) ? (sum * scale) : -1e30f;
+            float mx = sv;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            const float m_old = m_s[row];
+            const float m_new = fmaxf(m_old, mx);
+            const float alpha_r = expf(m_old - m_new);
+            const float p = (col < cnt) ? expf(sv - m_new) : 0.f;
+            P_s[row * SP + col] = __float2half_rn(p);
+            float l_add = p;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) l_add += __shfl_xor_sync(0xffffffffu, l_add, o);
+            if (col == 0) {
+                alpha_s[row] = alpha_r;
+                m_s[row] = m_new;
+                l_s[row] = l_s[row] * alpha_r + l_add;
+            }
+        }
+        __syncthreads();
+
+        uint32_t pa[4];
+        tqllm_dev::ldsm_x4(pa, &P_s[(lane & 15) * SP + (lane >> 4) * 8]);
+        const float ag = alpha_s[g], ag8 = alpha_s[g + 8];
+#pragma unroll
+        for (int ds = 0; ds < DS_STEPS; ++ds) {
+            acc[ds][0] *= ag;
+            acc[ds][1] *= ag;
+            acc[ds][2] *= ag8;
+            acc[ds][3] *= ag8;
+            uint32_t pb[2];
+            tqllm_dev::ldsm<2, true>(pb, &K_tile[((lane & 7) + ((lane >> 3) & 1) * 8) * SQ + k_start + ds * 8]);
+            tqllm_dev::mma_f32_f16_k16r(acc[ds][0], acc[ds][1], acc[ds][2], acc[ds][3], pa[0], pa[1], pa[2], pa[3], pb[0], pb[1]);
+        }
+        __syncthreads();
+    }
+
+    const int d_base = int(warp) * D_PER_WARP;
+    const float inv_g = ((h0 + g) < heads) ? (1.f / l_s[g]) : 0.f;
+    const float inv_g8 = ((h0 + g + 8) < heads) ? (1.f / l_s[g + 8]) : 0.f;
+    float * oh0 = o_out + (size_t(t) * heads + h0 + g) * KD + d_base;
+    float * oh1 = o_out + (size_t(t) * heads + h0 + g + 8) * KD + d_base;
+#pragma unroll
+    for (int ds = 0; ds < DS_STEPS; ++ds) {
+        const int c = ds * 8 + 2 * int(l);
+        if (h0 + g < heads) {
+            oh0[c] = acc[ds][0] * inv_g;
+            oh0[c + 1] = acc[ds][1] * inv_g;
+        }
+        if (h0 + g + 8 < heads) {
+            oh1[c] = acc[ds][2] * inv_g8;
+            oh1[c + 1] = acc[ds][3] * inv_g8;
+        }
+    }
+}
+#endif
+
 __global__ void commit_win_kv_k(const float * __restrict__ chunk_kv, float * __restrict__ win_kv, uint32_t pos0,
                                 uint32_t t0, uint32_t cnt, uint32_t win_size, uint32_t kd) {
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -943,6 +1124,19 @@ void ds41_sparse_attn_sink_batch(const float * q, const float * win_kv, const fl
                                  const float * attn_sinks, uint32_t pos0, uint32_t n, uint32_t win_size, uint32_t kd,
                                  uint32_t heads, uint32_t ratio, float * o_out, cudaStream_t s) {
     if (n == 0) return;
+#if !TQLLM_SM70_PATH
+    if ((kd == 256 || kd == 512) && (heads % 16) == 0 && n >= 2 && tqllm::has_mma_m16n8()) {
+        if (kd == 512) {
+            sparse_attn_tc_k<512><<<dim3(heads / 16, n), 256, 0, s>>>(
+                q, win_kv, chunk_kv, compress_kv, topk_idxs, topk_cap, attn_sinks, pos0, win_size, heads, ratio, o_out);
+        } else {
+            sparse_attn_tc_k<256><<<dim3(heads / 16, n), 256, 0, s>>>(
+                q, win_kv, chunk_kv, compress_kv, topk_idxs, topk_cap, attn_sinks, pos0, win_size, heads, ratio, o_out);
+        }
+        ck_launch("ds41_sparse_attn_sink_batch");
+        return;
+    }
+#endif
     if (kd <= 512 && (kd % 32) == 0 && (heads % 8) == 0 && n >= 2) {
         const size_t smem = (size_t(8 + 8) * kd + 8 * 8 * 2 + 24) * sizeof(float);
         if (smem > 48u * 1024u)

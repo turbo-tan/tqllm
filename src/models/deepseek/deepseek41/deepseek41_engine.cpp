@@ -717,6 +717,19 @@ private:
         mv_ex(m, x_f32, x_f16, y_f32, 1, 0, 0, allow_splitk);
     }
 
+    bool try_wo_a_group4(const DsLayer & Y, int n, uint32_t q_dim, uint32_t o_in, uint32_t o_mid) {
+        if (n > 32 || cfg_.o_group_count != 4 || !Y.wo_a[0].m.fmt || Y.wo_a[0].m.fmt->u4h_id() != 16 ||
+            Y.wo_a[1].m.fmt != Y.wo_a[0].m.fmt || Y.wo_a[2].m.fmt != Y.wo_a[0].m.fmt ||
+            Y.wo_a[3].m.fmt != Y.wo_a[0].m.fmt) return false;
+        const uint8_t * wp[4] = {
+            static_cast<const uint8_t *>(Y.wo_a[0].m.p), static_cast<const uint8_t *>(Y.wo_a[1].m.p),
+            static_cast<const uint8_t *>(Y.wo_a[2].m.p), static_cast<const uint8_t *>(Y.wo_a[3].m.p)};
+        const void * ap[4] = {Y.wo_a[0].m.aux, Y.wo_a[1].m.aux, Y.wo_a[2].m.aux, Y.wo_a[3].m.aux};
+        return tqllm_cuda::u4h_group4_nvf4t_f32(wp, ap, int(cfg_.o_lora_rank), int(o_in), n, d_o_h_.as<__half>(),
+                                                int(q_dim), int(o_in), d_o_lora_.as<float>(), int(o_mid),
+                                                int(cfg_.o_lora_rank), stream_);
+    }
+
     void load() {
         const uint32_t nl = cfg_.block_count;
         L_.resize(nl);
@@ -1336,9 +1349,12 @@ private:
             const uint32_t o_in = (cfg_.head_count / cfg_.o_group_count) * cfg_.key_length;
             tqllm_cuda::common::f32_to_half(d_o_.as<float>(), d_o_h_.as<__half>(), int(cfg_.head_count * cfg_.key_length),
                                             stream_);
-            for (uint32_t g = 0; g < cfg_.o_group_count; ++g) {
-                mv(Y.wo_a[g], d_o_.as<float>() + size_t(g) * o_in, d_o_h_.as<__half>() + size_t(g) * o_in,
-                   d_o_lora_.as<float>() + size_t(g) * cfg_.o_lora_rank);
+            if (!try_wo_a_group4(Y, 1, cfg_.head_count * cfg_.key_length, o_in,
+                                 cfg_.o_group_count * cfg_.o_lora_rank)) {
+                for (uint32_t g = 0; g < cfg_.o_group_count; ++g) {
+                    mv(Y.wo_a[g], d_o_.as<float>() + size_t(g) * o_in, d_o_h_.as<__half>() + size_t(g) * o_in,
+                       d_o_lora_.as<float>() + size_t(g) * cfg_.o_lora_rank);
+                }
             }
             tqllm_cuda::common::f32_to_half(d_o_lora_.as<float>(), d_o_lora_h_.as<__half>(),
                                             int(cfg_.o_group_count * cfg_.o_lora_rank), stream_);
@@ -1754,17 +1770,18 @@ private:
 
             const uint32_t o_in = (cfg_.head_count / cfg_.o_group_count) * kd;
             tqllm_cuda::common::f32_to_half(d_o_.as<float>(), d_o_h_.as<__half>(), int(n * q_dim), stream_);
-            for (uint32_t g = 0; g < cfg_.o_group_count; ++g) {
-                if (Y.wo_a[g].m.fmt) {
-                    tqllm_cuda::ds41_pack_strided_h(d_o_h_.as<__half>() + size_t(g) * o_in, d_o_grp_h_.as<__half>(), n,
-                                                    o_in, q_dim, stream_);
-                    mv_ex(Y.wo_a[g], nullptr, d_o_grp_h_.as<__half>(), d_o_lora_grp_.as<float>(), int(n));
-                    tqllm_cuda::ds41_unpack_strided_f32(d_o_lora_grp_.as<float>(),
-                                                        d_o_lora_.as<float>() + size_t(g) * cfg_.o_lora_rank, n,
-                                                        cfg_.o_lora_rank, o_mid, stream_);
-                } else {
-                    mv_ex(Y.wo_a[g], d_o_.as<float>() + size_t(g) * o_in, d_o_h_.as<__half>() + size_t(g) * o_in,
-                          d_o_lora_.as<float>() + size_t(g) * cfg_.o_lora_rank, int(n), int(q_dim), int(o_mid));
+            if (!try_wo_a_group4(Y, int(n), q_dim, o_in, o_mid)) {
+                for (uint32_t g = 0; g < cfg_.o_group_count; ++g) {
+                    const size_t go = size_t(g) * o_in, gr = size_t(g) * cfg_.o_lora_rank;
+                    if (Y.wo_a[g].m.fmt) {
+                        tqllm_cuda::ds41_pack_strided_h(d_o_h_.as<__half>() + go, d_o_grp_h_.as<__half>(), n, o_in, q_dim, stream_);
+                        mv_ex(Y.wo_a[g], nullptr, d_o_grp_h_.as<__half>(), d_o_lora_grp_.as<float>(), int(n));
+                        tqllm_cuda::ds41_unpack_strided_f32(d_o_lora_grp_.as<float>(), d_o_lora_.as<float>() + gr, n,
+                                                            cfg_.o_lora_rank, o_mid, stream_);
+                    } else {
+                        mv_ex(Y.wo_a[g], d_o_.as<float>() + go, d_o_h_.as<__half>() + go, d_o_lora_.as<float>() + gr,
+                              int(n), int(q_dim), int(o_mid));
+                    }
                 }
             }
             tqllm_cuda::common::f32_to_half(d_o_lora_.as<float>(), d_o_lora_h_.as<__half>(), int(n * o_mid), stream_);
@@ -1883,12 +1900,7 @@ private:
             if (prof_) {
                 prof_mark(6);
                 ck(cudaStreamSynchronize(stream_));
-                bms[0] += bt(0, 1);
-                bms[1] += bt(1, 2);
-                bms[2] += bt(2, 3);
-                bms[3] += bt(3, 4);
-                bms[4] += bt(4, 5);
-                bms[5] += bt(5, 6);
+                for (int k = 0; k < 6; ++k) bms[k] += bt(k, k + 1);
             }
         }
         if (sample_all) {
