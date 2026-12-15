@@ -6,6 +6,7 @@
 #include "vk_device.hpp"
 #include "vk_layout.hpp"
 #include "vk_shaders.hpp"
+#include "vk_iq.hpp"
 #include "cpu_kquant.hpp"
 #include "cpu_moe.hpp"
 #include "inkling_situ.hpp"
@@ -232,6 +233,45 @@ void test_bf16_matvec(vk::Device & d) {
             expect(close(y[r], (1 + accumulate) * ref, 2e-5 * magnitude), "BF16 matvec row " + std::to_string(r));
         }
     }
+}
+
+// IQ matvec (shaders/iq.glsl through quant.glsl) vs dequantize_host on random blocks whose FP16 scale is fixed at 0.01
+// (random bits there give inf / NaN): every IQ type the GSQ-RCO Qwen4 files use, odd and even block counts
+void test_iq_matvec(vk::Device & d) {
+    const auto tables = vk::iq_tables();
+    Buffer tb = upload(d, tables.data(), tables.size() * 4);
+    std::mt19937 rng(7);
+    for (uint32_t type : {GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_IQ3_S, GGML_IQ1_S, GGML_IQ1_M, GGML_IQ4_XS})
+        for (uint32_t cols : {256u, 512u, 2048u}) {
+            const uint32_t rows = 5, bb = vk::iq_block_bytes(type), blocks = rows * cols / 256;
+            std::vector<unsigned char> w(size_t(blocks) * bb + 4);
+            for (auto & b : w) b = uint8_t(rng());
+            const uint16_t h = 0x211f;  // 0.01
+            for (uint32_t k = 0; k < blocks; ++k) {
+                unsigned char * blk = w.data() + size_t(k) * bb;
+                if (type == GGML_IQ1_M)
+                    for (int s = 0; s < 4; ++s) { blk[49 + 2 * s] = uint8_t((blk[49 + 2 * s] & 0x0f) | (((h >> (4 * s)) & 0xf) << 4)); }
+                else std::memcpy(blk, &h, 2);
+            }
+            auto x = randoms(cols);
+            Buffer wb = upload(d, w.data(), w.size()), xb = upload(d, x), yb = d.device_buffer(rows * 4);
+            const std::string kernel = "matvec_" + vk::iq_suffix(type);
+            Graph g(d);
+            const uint32_t push[4] = {cols, rows, cols / 256 * bb / 2, 0};
+            g.dispatch(d.pipeline(kernel), {wb, xb, yb, tb}, push, sizeof(push), rows);
+            g.run();
+            const auto y = download(d, yb, rows);
+            std::vector<float> row(cols);
+            double worst = 0;
+            for (uint32_t r = 0; r < rows; ++r) {
+                dequantize_host(type, w.data() + size_t(r) * (cols / 256) * bb, row.data(), cols);
+                double ref = 0, mag = 0;
+                for (uint32_t c = 0; c < cols; ++c) { ref += double(row[c]) * x[c]; mag += std::abs(double(row[c]) * x[c]); }
+                worst = std::max(worst, std::abs(y[r] - ref) / (mag + 1e-12));
+                expect(close(y[r], ref, 1e-5 * mag + 1e-6), kernel + " cols " + std::to_string(cols) + " row " + std::to_string(r));
+            }
+            std::cout << kernel << " cols=" << cols << " max_rel=" << worst << '\n';
+        }
 }
 
 void test_matvec(vk::Device & d) {
@@ -1327,6 +1367,7 @@ int main(int argc, char ** argv) {
     }
     std::cout << "device: " << d->name() << " subgroup " << d->subgroup() << '\n';
     try {
+        if (argc > 1 && std::string(argv[1]) == "--iq") { test_iq_matvec(*d); return failures ? 1 : 0; }
         if (argc > 1 && std::string(argv[1]) == "--bench") { bench(*d); bench_matmul(*d); return 0; }
         if (argc > 1 && std::string(argv[1]) == "--bench-matmul") { bench_matmul(*d); return 0; }
         if (argc > 1 && std::string(argv[1]) == "--bench-gemm") { bench_gemm(*d, argc > 2 ? argv[2] : ""); return 0; }
@@ -1351,6 +1392,7 @@ int main(int argc, char ** argv) {
             return failures ? 1 : 0;
         }
         test_matvec(*d);
+        test_iq_matvec(*d);
         test_bf16_matvec(*d);
         test_inkling_batch_projections(*d);
         test_inkling_kv_checkpoints(*d);

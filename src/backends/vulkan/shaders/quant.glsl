@@ -28,8 +28,27 @@ const uint BLOCK_WORDS = 17u, BLOCK_COLS = 32u;
 const uint BLOCK_WORDS = 48u, BLOCK_COLS = 256u;  // quant words; scales and d live in their own regions
 #elif FMT == 16
 const uint BLOCK_WORDS = 8u, BLOCK_COLS = 32u;
+#elif FMT == 116
+const uint BLOCK_WORDS = 33u, BLOCK_COLS = 256u;  // IQ: 16-bit words a block (iq.glsl)
+#elif FMT == 117
+const uint BLOCK_WORDS = 37u, BLOCK_COLS = 256u;
+#elif FMT == 118
+const uint BLOCK_WORDS = 49u, BLOCK_COLS = 256u;
+#elif FMT == 119
+const uint BLOCK_WORDS = 25u, BLOCK_COLS = 256u;
+#elif FMT == 121
+const uint BLOCK_WORDS = 55u, BLOCK_COLS = 256u;
+#elif FMT == 122
+const uint BLOCK_WORDS = 41u, BLOCK_COLS = 256u;
+#elif FMT == 123
+const uint BLOCK_WORDS = 68u, BLOCK_COLS = 256u;
+#elif FMT == 129
+const uint BLOCK_WORDS = 28u, BLOCK_COLS = 256u;
 #else
 #error "unsupported FMT"
+#endif
+#if FMT >= 116
+#include "iq.glsl"
 #endif
 
 #if FMT == 12 || FMT == 13
@@ -135,6 +154,10 @@ void chunk_values(uint base, uint ci, out float v[16], out uint i0, out uint i1)
     }
     i0 = (ci >> 1) * 32u + 16u * h;
     i1 = i0 + 8u;
+#elif FMT >= 116
+    i0 = ci * 16u;
+    i1 = i0 + 8u;
+    iq_chunk(base + (ci >> 4) * BLOCK_WORDS, ci & 15u, v);
 #elif FMT == 8
     const uint b = ci >> 1, h = ci & 1u;
     const uint bb = base + b * BLOCK_WORDS;
