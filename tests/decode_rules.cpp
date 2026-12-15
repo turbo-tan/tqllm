@@ -659,6 +659,10 @@ int main() {
     check(!kv_host_on(nullptr, true, true), "GB10 (unified memory): off by default");
     check(!kv_host_on(nullptr, false, false), "no VMM granule: plain allocations");
     check(!kv_host_on("0", true, false) && kv_host_on("1", true, true), "TQFN_KV_HOST=0 / 1 forces it");
+    check(kv_host_on("auto", true, false) && !kv_host_on("auto", true, true) && kv_host_on("", true, false),
+          "TQFN_KV_HOST=auto / empty keeps the GPU default (#224)");
+    check(!kv_host_forced(nullptr) && !kv_host_forced("auto") && !kv_host_forced("") && kv_host_forced("0") &&
+          kv_host_forced("1"), "only 0 / 1 force host K/V; auto leaves the load-time choice (#224)");
     // approximate tail skip (Strata's route-tail-skip): a token's assignments of rank R or lower are replaced by the token's
     // first choice with weight 0, resident or not, whatever the other rows route; never the first choice itself
     {
