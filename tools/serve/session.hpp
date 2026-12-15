@@ -37,6 +37,9 @@
 namespace tqserve {
 
 struct ServeOptions {
+    // thinking is on only by the template's default (no --reasoning): requests with tools think at effort low unless they
+    // name enable_thinking or a reasoning_effort; agent loops spent their turn budget thinking (12-15)
+    bool tools_effort_low = false;
     int draft_max = 0;            // --draft-max N: drafts per step (1..15); 0: the drafter's default (DFlash2 7, DSpark 3)
     uint32_t repeat_limit = 256;  // --repeat-limit N: one token N times in a row ends the request (0 = off)
     // the model's thinking tags (single special tokens): Qwen <think> / </think>, MiniMax-M3 <mm:think> / </mm:think>;
@@ -480,6 +483,12 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
             }
             // a request that names a thinking level (low / high / xhigh ...) and does not say enable_thinking asks to think
             req.thinking = effort_thinks(req.thinking, thinking_named, effort_named, effort);
+            bool tools_low = false;  // the template gets effort low as if the request had named it
+            if (serve_options().tools_effort_low && req.thinking && !thinking_named && !effort_named)
+                if (const auto * t = root.get("tools"); t && t->kind == tqllm::Json::Array && !t->arr.empty()) {
+                    effort = "low";
+                    effort_named = tools_low = true;
+                }
             if (!serve_options().keep_high) {  // the native Qwen levels; keep_high: the template's own levels, verbatim
                 if (effort == "minimal") effort = "low";
                 if (effort == "none") effort = "off";
@@ -517,7 +526,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 // effort when thinking is off avoids conflicts in templates that forbid enable_thinking=false with an
                 // active reasoning_effort (e.g. Qwen4).
                 const auto * rkw = root.get("chat_template_kwargs");
-                const bool request_effort = root.get("reasoning_effort") ||
+                const bool request_effort = tools_low || root.get("reasoning_effort") ||
                                             (rkw && rkw->kind == tqllm::Json::Object && rkw->get("reasoning_effort"));
                 const bool server_kwargs_effort = default_kwargs && default_kwargs->kind == tqllm::Json::Object &&
                                                   default_kwargs->get("reasoning_effort");

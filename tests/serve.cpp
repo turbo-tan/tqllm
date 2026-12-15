@@ -214,6 +214,25 @@ void test_jinja_reasoning_effort() {
     const std::string plain = R"({"messages":[{"role":"user","content":"Hi"}]})";
     check(effort_for(plain, "medium") == "medium", "jinja: server --reasoning-effort medium reaches the template");
     check(effort_for(plain, "low") == "low", "jinja: server --reasoning-effort low reaches the template");
+    {   // thinking on only by the template's default (no --reasoning): a request with tools thinks at effort low unless it
+        // names a level or enable_thinking (agent loop of 8 turns x 1536 tokens, 12-15: xhigh thinking spent the budget, 80 -> 60 %)
+        auto & so = tqserve::serve_options();
+        const bool saved = so.tools_effort_low;
+        so.tools_effort_low = true;
+        const std::string msg = R"({"messages":[{"role":"user","content":"hi"}])";
+        const std::string tools = R"(,"tools":[{"type":"function","function":{"name":"run","parameters":{"type":"object","properties":{}}}}])";
+        check(effort_for(msg + tools + "}", "xhigh") == "low", "auto default: tools think at low effort");
+        check(effort_for(msg + "}", "xhigh") == "xhigh", "auto default: no tools keeps the server effort");
+        check(effort_for(msg + R"(,"tools":[]})", "xhigh") == "xhigh", "an empty tools list keeps the server effort");
+        check(effort_for(msg + tools + R"(,"reasoning_effort":"high"})", "xhigh") == "xhigh", "tools + a named level keeps it");
+        check(effort_for(msg + tools + R"(,"chat_template_kwargs":{"enable_thinking":true}})", "xhigh") == "xhigh",
+              "tools + enable_thinking keeps the server effort");
+        check(effort_for(msg + tools + R"(,"chat_template_kwargs":{"enable_thinking":false}})", "xhigh") == "<unset>",
+              "tools + thinking off: no effort");
+        so.tools_effort_low = false;
+        check(effort_for(msg + tools + "}", "xhigh") == "xhigh", "--reasoning on given: tools keep the server effort");
+        so.tools_effort_low = saved;
+    }
     check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"xhigh"})", "medium") == "xhigh",
           "jinja: top-level request effort overrides the server default");
     check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"reasoning_effort":"low"}})",
