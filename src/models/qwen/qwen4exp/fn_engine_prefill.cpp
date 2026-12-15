@@ -1319,7 +1319,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     };
     std::vector<int> first_tokens;
     std::optional<DecodeModel::HostPrep> first_prep;
-    prepare([&] {
+    auto setup = [&] {
         reserve_banks();
         host_res = T > chunk;
         // The head writes MTP K/V while each trunk chunk's residuals are still on the device.
@@ -1356,7 +1356,11 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             if (e < P) m->prepare_next(std::vector<int>(ids.begin() + e, ids.begin() + chunk_end(e, step_rows)));
             prepare_cuts(*m, P0, e);
         }
-    });
+    };
+    // the two-rank one-sequence path votes in prepare(); any other layer split votes here, before the first forward (#203)
+    if (split && !two_rank_single_slot)
+        tqllm::flashnext::agree_split_setup([split](int & ok) { DecodeModel::split_min(*split, &ok); }, setup);
+    else prepare(setup);
     // tokens per MTP catch-up batch (each needs topk unique MTP slots)
     // a cache holding every expert takes any width (the whole chunk: grouped GEMM path); else unique experts <= slots
     const int cw = !f_.mtp_cache ? 1
