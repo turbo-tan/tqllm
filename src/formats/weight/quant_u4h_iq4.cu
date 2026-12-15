@@ -172,6 +172,8 @@ TQ_U4H_BOTH(15);
 TQ_U4H_LAUNCH(float, 15, true);
 TQ_U4H_LAUNCH(__nv_bfloat16, 15, true);
 TQ_U4H_BOTH(16);
+TQ_U4H_LAUNCH(float, 16, true);
+TQ_U4H_LAUNCH(__nv_bfloat16, 16, true);
 TQ_U4H_BOTH(18);
 TQ_U4H_LAUNCH(float, 18, true);
 TQ_U4H_LAUNCH(__nv_bfloat16, 18, true);
