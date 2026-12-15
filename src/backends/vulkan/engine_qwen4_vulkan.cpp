@@ -60,6 +60,11 @@ uint32_t row_words(uint32_t t, uint32_t cols) {
     const size_t b = row_bytes(t, cols);
     return uint32_t(t == GGML_F32 || t == GGML_Q4_K || t == GGML_Q5_K ? b / 4 : b / 2);
 }
+const GgufTensor & tensor_at(const GgufFile & f, const std::string & name) {
+    const auto it = f.tensors.find(name);
+    if (it == f.tensors.end()) throw std::invalid_argument("qwen4exp: missing tensor " + name);
+    return it->second;
+}
 std::string expert_suffix(uint32_t t) { return vk::iq_type(t) ? vk::iq_suffix(t) : std::string(mat_suffix(t) ? mat_suffix(t) : "?"); }
 
 struct Mat {
@@ -117,7 +122,7 @@ public:
             hidden_ % 256 || sff_ % 256 || eff_ % 256 || topk_ > 8 || hc_ < 1)
             throw std::invalid_argument("not built for Vulkan: qwen4exp dimensions outside the shaders' limits");
         const auto rec = f.kv.find("qwen4exp.attention.recurrent_layers");
-        const auto & emb = f.tensors.at("token_embd.weight");
+        const auto & emb = tensor_at(f, "token_embd.weight");
         vocab_ = uint32_t(emb.ne.at(1));
         embed_type_ = emb.type;
         eos_ = uint32_t(f.num("tokenizer.ggml.eos_token_id"));
@@ -176,7 +181,7 @@ public:
             L.sh_down = matrix(p + "ffn_down_shexp.weight", uint32_t(sff_), H);
             const char * parts[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
             for (int k = 0; k < 3; ++k) {
-                const auto & t = f.tensors.at(p + parts[k]);
+                const auto & t = tensor_at(f, p + parts[k]);
                 auto & e = L.part[k];
                 e.type = t.type; e.cols = uint32_t(t.ne.at(0)); e.rows = uint32_t(t.ne.at(1));
                 if (t.ne.at(2) != uint64_t(experts_) || e.cols != uint32_t(k < 2 ? H : eff_) || e.rows != uint32_t(k < 2 ? eff_ : H))
@@ -208,15 +213,24 @@ public:
         rlog_ = dev_.host_buffer(size_t(experts_ + 1) * 4);
         emb_in_ = dev_.host_buffer(size_t(H) * 4);
         if (ple_layer >= 0) {
-            ple_in_ = dev_.host_buffer(size_t(cfg_.ple_dim) * 4);
+            ple_in_ = dev_.host_buffer(size_t(cfg_.ple_dim) * cfg_.ple.offsets.size() * 4);
             pk_ = act(HC); pkn_ = act(HC); pqn_ = act(HC); pval_ = act(H); pgate_ = act(HC); pgn_ = act(HC);
             ple_hist_ = std::make_unique<PleTokenHistory>(cfg_.ple, size_t(context_) + 8);
-            ngram_ = &f.tensors.at("per_layer_token_embd.weight");
+            // the n-gram table is the second shard (MappedGguf maps one file)
+            const MappedGguf * owner = &map_;
+            if (!f.tensors.count("per_layer_token_embd.weight"))
+                for (const auto & sp : gguf_split_paths(path)) {
+                    if (sp == path) continue;
+                    auto m = std::make_unique<MappedGguf>(sp);
+                    if (m->file().tensors.count("per_layer_token_embd.weight")) { ngram_map_ = std::move(m); owner = ngram_map_.get(); break; }
+                }
+            ngram_ = &tensor_at(owner->file(), "per_layer_token_embd.weight");
+            ngram_bytes_ = owner->tensor("per_layer_token_embd.weight").data;
             ngram_dim_ = uint32_t(ngram_->ne.at(0));
             if (ngram_->type != GGML_Q8_0 && ngram_->type != GGML_BF16 && ngram_->type != GGML_F32)
                 throw std::invalid_argument("not built for Vulkan: n-gram table type " + std::to_string(ngram_->type));
-            if (ngram_dim_ * cfg_.ple.offsets.size() != size_t(cfg_.ple_dim))
-                throw std::invalid_argument("qwen4exp: n-gram row width x heads != PLE dim");
+            if (ngram_dim_ != uint32_t(cfg_.ple_dim))
+                throw std::invalid_argument("qwen4exp: n-gram row width != PLE dim per head");
         }
         plan_slots();
         reset_state();
@@ -234,11 +248,10 @@ public:
                         static_cast<float *>(emb_in_.mapped), hidden_);
         if (ple_hist_) {
             const auto rows = ple_hist_->append(int32_t(token));
-            const auto bytes = map_.tensor("per_layer_token_embd.weight");
             const size_t rb = row_bytes(ngram_->type, ngram_dim_);
             float * out = static_cast<float *>(ple_in_.mapped);
             for (size_t h = 0; h < rows.size(); ++h)
-                dequantize_host(ngram_->type, bytes.data + rb * size_t(rows[h]), out + h * ngram_dim_, ngram_dim_);
+                dequantize_host(ngram_->type, ngram_bytes_ + rb * size_t(rows[h]), out + h * ngram_dim_, ngram_dim_);
         }
         if (graphs_.empty())
             for (int l = 0; l <= layers_; ++l) graphs_.push_back(record(l));
@@ -353,13 +366,15 @@ private:
     // PLE
     std::unique_ptr<PleTokenHistory> ple_hist_;
     const GgufTensor * ngram_ = nullptr;
+    std::unique_ptr<MappedGguf> ngram_map_;
+    const char * ngram_bytes_ = nullptr;
     uint32_t ngram_dim_ = 0;
     Buffer ple_in_, pk_, pkn_, pqn_, pval_, pgate_, pgn_;
     std::vector<std::unique_ptr<Graph>> graphs_;
 
     // ---- loading ----
     Mat matrix(const std::string & name, uint32_t cols, uint32_t rows) {
-        const auto & t = map_.file().tensors.at(name);
+        const auto & t = tensor_at(map_.file(), name);
         if (t.ne.size() != 2 || t.ne[0] != cols || t.ne[1] != rows)
             throw std::invalid_argument("qwen4exp tensor shape: " + name + " " + gguf_shape_string(t));
         if (!vk::iq_type(t.type) && !mat_suffix(t.type))
@@ -390,8 +405,8 @@ private:
     }
     // router rows (F32) then the shared-expert gate row, one F32 matrix
     Mat router(const std::string & p, uint32_t H) {
-        const auto & r = map_.file().tensors.at(p + "ffn_gate_inp.weight");
-        const auto & s = map_.file().tensors.at(p + "ffn_gate_inp_shexp.weight");
+        const auto & r = tensor_at(map_.file(), p + "ffn_gate_inp.weight");
+        const auto & s = tensor_at(map_.file(), p + "ffn_gate_inp_shexp.weight");
         if (r.type != GGML_F32 || s.type != GGML_F32 || r.ne.at(0) != H || r.ne.at(1) != uint64_t(experts_))
             throw std::invalid_argument("qwen4exp router shape / type: " + p);
         Mat m;
@@ -402,7 +417,7 @@ private:
         return m;
     }
     Buffer vector(const std::string & name, size_t n) {
-        const auto & t = map_.file().tensors.at(name);
+        const auto & t = tensor_at(map_.file(), name);
         size_t count = 1;
         for (auto d : t.ne) count *= size_t(d);
         if (count != n || (t.type != GGML_F32 && t.type != GGML_F16 && t.type != GGML_BF16))
@@ -414,7 +429,7 @@ private:
         return b;
     }
     void ple_layer_init(Layer & L, const std::string & p) {
-        const uint32_t H = uint32_t(hidden_), HC = H * uint32_t(hc_), D = uint32_t(cfg_.ple_dim);
+        const uint32_t H = uint32_t(hidden_), HC = H * uint32_t(hc_), D = uint32_t(cfg_.ple_dim * cfg_.ple.offsets.size());
         L.ple = true;
         L.ple_key = matrix(p + "ple_key.weight", D, HC);
         L.ple_value = matrix(p + "ple_value.weight", D, H);
