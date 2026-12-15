@@ -44,7 +44,7 @@ double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::d
 
 int main(int argc, char ** argv) {
     try {
-        std::string path, prompt, force_path, verify_path;
+        std::string path, prompt, force_path, verify_path, verify8_path;
         uint32_t max_tokens = 64, context = 4096;
         bool prompt_lookup = false, raw = false, ids = false, ignore_eos = false, profile = false, profile_prefill = false, moe_times = false;
         for (int i = 1; i < argc; ++i) {
@@ -67,6 +67,7 @@ int main(int argc, char ** argv) {
             else if (arg == "--lookup") prompt_lookup = true;
             else if (arg == "--force") force_path = value();
             else if (arg == "--verify-four") verify_path = value();
+            else if (arg == "--verify-eight") verify8_path = value();
             else if (arg == "--profile") profile = true;
             else if (arg == "--profile-prefill") profile_prefill = true;
             else if (arg == "--moe-times") moe_times = true;
@@ -107,6 +108,48 @@ int main(int argc, char ** argv) {
             for (uint32_t i = 0; i < input.size(); ++i) engine->step(input[i], i, true, nullptr);
             std::cout << (qwen4 ? tqllm::vulkan_qwen4_profile(*engine, input.back(), uint32_t(input.size()))
                                 : tqllm::vulkan_profile(*engine, input.back(), uint32_t(input.size())));
+            return 0;
+        }
+        if (!verify8_path.empty()) {
+            if (!tqllm::vulkan_qwen4_supported(path)) throw std::invalid_argument("verify-eight is for Qwen4 Vulkan");
+            std::ifstream f(verify8_path);
+            std::vector<uint32_t> forced;
+            for (uint32_t id; f >> id;) forced.push_back(id);
+            if (forced.size() < 8 || input.size() < 2) throw std::invalid_argument("verify-eight requires a prompt and >= 8 forced IDs");
+            auto engine = tqllm::make_vulkan_qwen4_engine(path, path, context, 1, tqllm::EngineOptions{});
+            const uint32_t pos = uint32_t(input.size() - 1);
+            engine->prefill_state({input.begin(), input.end() - 1}, 0);
+            std::vector<uint32_t> predictions;
+            size_t n = 0, rounds = 0, passed = 0;
+            double verify_seconds = 0, commit_seconds = 0, cold_verify_seconds = 0;
+            while (n + 8 <= forced.size()) {
+                uint32_t src[8];
+                src[0] = n == 0 ? input.back() : forced[n - 1];
+                for (int j = 1; j < 8; ++j) src[j] = forced[n + size_t(j - 1)];
+                uint32_t next[8];
+                const auto before = Clock::now();
+                engine->verify(src, 8, pos + uint32_t(n), next);
+                const auto after = Clock::now();
+                const int keep = 1 + int((rounds * 3 + 4) % 8);  // tests partial commits (1..8) and full commit (8)
+                engine->commit(keep);
+                if (rounds) {
+                    verify_seconds += seconds(before, after);
+                    commit_seconds += seconds(after, Clock::now());
+                } else cold_verify_seconds = seconds(before, after);
+                for (int i = 0; i < keep; ++i) {
+                    predictions.push_back(next[i]);
+                    passed += next[i] == forced[n + size_t(i)];
+                }
+                n += size_t(keep);
+                ++rounds;
+            }
+            const size_t warm = rounds > 1 ? rounds - 1 : 1;
+            std::cout << "verify-eight " << rounds << " rounds, " << passed << '/' << n << " reference IDs"
+                      << ", cold verify " << 1e3 * cold_verify_seconds << " ms"
+                      << ", warm verify " << 1e3 * verify_seconds / warm << " ms/round"
+                      << ", warm commit " << 1e3 * commit_seconds / warm << " ms/round\nverify_ids:";
+            for (const auto id : predictions) std::cout << ' ' << id;
+            std::cout << '\n';
             return 0;
         }
         if (!verify_path.empty()) {

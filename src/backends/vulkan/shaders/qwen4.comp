@@ -1,16 +1,16 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// Qwen4 (qwen4exp) one-token ops around the trunk: the residual is HC streams x H (stream-major), as the CUDA engine's
-// qwen4exp.cu kernels (mix_k, combine_k, ple_gate_k, ple_broadcast_k, ple_conv_hist_k, ple_apply_k).
-// MODE 1 hc_norm   : out[s, j] = x[s, j] / rms(x[s, :]) * gamma[s, j]          one workgroup per stream
-// MODE 2 hc_low    : y[j] = silu(y[j] / C) for j < low (the inject logits after them stay raw)
-// MODE 3 hc_mix    : out[j] = mean_s(norm[s, j] * sigmoid(logits[s, j]))
-// MODE 4 hc_combine: res[s, j] += block[j] * 2 / (1 + exp(-inject[s] / C))
-// MODE 5 ple_gate  : gated[s, j] = value[j] * sigmoid(signed_sqrt(key[s] . query[s] / sqrt(H)))   one workgroup per stream
-// MODE 6 ple_conv  : res[i] += gated[i] + silu(sum_t ring[pos - (T - 1 - t) * D][i] * k[i, t]) with the current row from
-//                    `normed`; ring = the last (T - 1) * D rows, slot = position % ((T - 1) * D); zero before position 0
-// MODE 7 moe_sum   : out[j] = sum_k w[k] * y[k, j] + sigmoid(w[8]) * shared[j]        (w: 8 weights, then the shared gate logit)
-// MODE 8 gdn_out   : per value head (one workgroup each): o = rmsnorm(o) * weight * sigmoid(z), in place (qwen4exp fn_gated_rms)
+// Qwen4 (qwen4exp) ops around the trunk (1..8 tokens per step; gl_WorkGroupID.y = token t):
+// residual is [K][C][H] (token-major, stream-major, FP32), matching CUDA qwen4exp.cu.
+// MODE 1 hc_norm   : out[t, s, j] = x[t, s, j] / rms(x[t, s, :]) * gamma[s, j]         grid (C, K)
+// MODE 2 hc_low    : out[t, j] = silu(y[t * stride + j] / C) for j < low               grid ((low+255)/256, K)  p.h=stride, p.n=low
+// MODE 3 hc_mix    : out[t, j] = mean_s(norm[t, s, j] * sigmoid(logits[t, s, j]))      grid ((H+255)/256, K)
+// MODE 4 hc_combine: res[t, s, j] += block[t, j] * 2 / (1 + exp(-inj[t * stride + s] / C))  grid ((H*C+255)/256, K)  p.n=stride
+// MODE 5 ple_gate  : gated[t, s, j] = value[t, j] * sigmoid(signed_sqrt(key[t,s].query[t,s]/sqrt(H)))  grid (C, K)
+// MODE 6 ple_conv  : for tk=0..K-1: res[tk,i] += gated[tk,i] + silu(conv(ring, normed[tk,i]))  K = max(step_in[2], 1)
+// MODE 7 moe_sum   : out[t, j] = sum_k w[t*16+k] * y[(t*8+k), j] + sigmoid(w[t*16+8]) * shared[t, j]   grid ((H+255)/256, K)
+// MODE 8 gdn_out   : per (head, token): o = rmsnorm(o) * weight * sigmoid(z)           grid (vh, K)  p.h=dv, p.c=vh
+// MODE 9 split2    : split [K][a + b] -> a_out [K][a], b_out [K][b]                    grid ((a+b+255)/256, K)  p.h=a, p.c=b
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform Push { uint h, c, n; float eps; } p;
@@ -20,42 +20,46 @@ layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 1) readonly buffer G { float gamma[]; };
 layout(std430, binding = 2) writeonly buffer O { float o[]; };
 void main() {
-    const uint s = gl_WorkGroupID.x, base = s * p.h;
+    const uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    const uint base = (t * p.c + s) * p.h, gbase = s * p.h;
     float sum = 0.0;
     for (uint j = gl_LocalInvocationID.x; j < p.h; j += 256u) { const float v = x[base + j]; sum += v * v; }
     float total;
     WG_SUM(sum, red, total);
     const float inv = inversesqrt(total / float(p.h) + p.eps);
-    for (uint j = gl_LocalInvocationID.x; j < p.h; j += 256u) o[base + j] = x[base + j] * inv * gamma[base + j];
+    for (uint j = gl_LocalInvocationID.x; j < p.h; j += 256u) o[base + j] = x[base + j] * inv * gamma[gbase + j];
 }
 #elif MODE == 2
-layout(std430, binding = 0) buffer Y { float y[]; };
+layout(std430, binding = 0) readonly buffer Y { float y[]; };
+layout(std430, binding = 1) writeonly buffer O { float o[]; };
 void main() {
-    const uint j = gl_GlobalInvocationID.x;
+    const uint j = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
     if (j >= p.n) return;
-    const float v = y[j] / float(p.c);
-    y[j] = v / (1.0 + exp(-v));
+    const float v = y[t * p.h + j] / float(p.c);
+    o[t * p.n + j] = v / (1.0 + exp(-v));
 }
 #elif MODE == 3
 layout(std430, binding = 0) readonly buffer N { float nrm[]; };
 layout(std430, binding = 1) readonly buffer L { float logits[]; };
 layout(std430, binding = 2) writeonly buffer O { float o[]; };
 void main() {
-    const uint j = gl_GlobalInvocationID.x;
+    const uint j = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
     if (j >= p.h) return;
+    const uint tb = t * p.c * p.h;
     float sum = 0.0;
-    for (uint s = 0u; s < p.c; ++s) sum += nrm[s * p.h + j] * (1.0 / (1.0 + exp(-logits[s * p.h + j])));
-    o[j] = sum / float(p.c);
+    for (uint s = 0u; s < p.c; ++s) sum += nrm[tb + s * p.h + j] * (1.0 / (1.0 + exp(-logits[tb + s * p.h + j])));
+    o[t * p.h + j] = sum / float(p.c);
 }
 #elif MODE == 4
 layout(std430, binding = 0) buffer R { float res[]; };
 layout(std430, binding = 1) readonly buffer B { float block[]; };
 layout(std430, binding = 2) readonly buffer I { float inj[]; };
 void main() {
-    const uint i = gl_GlobalInvocationID.x;
+    const uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
     if (i >= p.h * p.c) return;
     const uint s = i / p.h, j = i % p.h;
-    res[i] += block[j] * (2.0 / (1.0 + exp(-inj[s] / float(p.c))));
+    const uint istride = p.n > 0u ? p.n : p.c;
+    res[t * p.h * p.c + i] += block[t * p.h + j] * (2.0 / (1.0 + exp(-inj[t * istride + s] / float(p.c))));
 }
 #elif MODE == 5
 layout(std430, binding = 0) readonly buffer K { float key[]; };
@@ -63,7 +67,8 @@ layout(std430, binding = 1) readonly buffer Q { float query[]; };
 layout(std430, binding = 2) readonly buffer V { float value[]; };
 layout(std430, binding = 3) writeonly buffer O { float gated[]; };
 void main() {
-    const uint s = gl_WorkGroupID.x, base = s * p.h;
+    const uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    const uint base = (t * p.c + s) * p.h, vbase = t * p.h;
     float sum = 0.0;
     for (uint j = gl_LocalInvocationID.x; j < p.h; j += 256u) sum += key[base + j] * query[base + j];
     float total;
@@ -72,10 +77,10 @@ void main() {
     const float mag = sqrt(max(abs(score), 1e-6));
     const float root = score > 0.0 ? mag : (score < 0.0 ? -mag : 0.0);
     const float gate = 1.0 / (1.0 + exp(-root));
-    for (uint j = gl_LocalInvocationID.x; j < p.h; j += 256u) gated[base + j] = value[j] * gate;
+    for (uint j = gl_LocalInvocationID.x; j < p.h; j += 256u) gated[base + j] = value[vbase + j] * gate;
 }
 #elif MODE == 6
-// p.h: channels, p.c: taps, p.n: dilation; position from the step buffer (token, position)
+// p.h: channels (HC), p.c: taps, p.n: dilation; step_in = {token, pos0, count}
 layout(std430, binding = 0) buffer R { float res[]; };
 layout(std430, binding = 1) readonly buffer G { float gated[]; };
 layout(std430, binding = 2) readonly buffer N { float normed[]; };
@@ -85,17 +90,20 @@ layout(std430, binding = 5) readonly buffer S { uint step_in[]; };
 void main() {
     const uint i = gl_GlobalInvocationID.x;
     if (i >= p.h) return;
-    const uint pos = step_in[1], hist = (p.c - 1u) * p.n;
-    float sum = 0.0;
-    for (uint t = 0u; t + 1u < p.c; ++t) {
-        const uint back = (p.c - 1u - t) * p.n;
-        const float v = pos >= back ? ring[((pos - back) % hist) * p.h + i] : 0.0;
-        sum += v * kernel_w[i * p.c + t];
+    const uint pos0 = step_in[1], cnt = max(step_in[2], 1u), hist = (p.c - 1u) * p.n;
+    for (uint tk = 0u; tk < cnt; ++tk) {
+        const uint pos = pos0 + tk, idx = tk * p.h + i;
+        float sum = 0.0;
+        for (uint t = 0u; t + 1u < p.c; ++t) {
+            const uint back = (p.c - 1u - t) * p.n;
+            const float v = pos >= back ? ring[((pos - back) % hist) * p.h + i] : 0.0;
+            sum += v * kernel_w[i * p.c + t];
+        }
+        const float cur = normed[idx];
+        sum += cur * kernel_w[i * p.c + p.c - 1u];
+        ring[(pos % hist) * p.h + i] = cur;
+        res[idx] += gated[idx] + sum / (1.0 + exp(-sum));
     }
-    const float cur = normed[i];
-    sum += cur * kernel_w[i * p.c + p.c - 1u];
-    ring[(pos % hist) * p.h + i] = cur;  // after the reads: position pos - hist shares the slot
-    res[i] += gated[i] + sum / (1.0 + exp(-sum));
 }
 #elif MODE == 7
 layout(std430, binding = 0) readonly buffer Y { float y[]; };
@@ -103,23 +111,38 @@ layout(std430, binding = 1) readonly buffer W { float w[]; };
 layout(std430, binding = 2) readonly buffer S { float shared_out[]; };
 layout(std430, binding = 3) writeonly buffer O { float o[]; };
 void main() {
-    const uint j = gl_GlobalInvocationID.x;
+    const uint j = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
     if (j >= p.h) return;
+    const uint wb = t * 16u;
     float sum = 0.0;
-    for (uint k = 0u; k < p.n; ++k) sum += w[k] * y[k * p.h + j];
-    o[j] = sum + shared_out[j] / (1.0 + exp(-w[8]));
+    for (uint k = 0u; k < p.n; ++k) sum += w[wb + k] * y[(t * 8u + k) * p.h + j];
+    o[t * p.h + j] = sum + shared_out[t * p.h + j] / (1.0 + exp(-w[wb + 8u]));
 }
 #elif MODE == 8
 layout(std430, binding = 0) buffer O { float o[]; };
 layout(std430, binding = 1) readonly buffer Z { float z[]; };
 layout(std430, binding = 2) readonly buffer W { float w[]; };
 void main() {
-    const uint base = gl_WorkGroupID.x * p.h;
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    const uint vh = p.c > 0u ? p.c : gl_NumWorkGroups.x;
+    const uint base = (t * vh + h) * p.h;
     float ss = 0.0;
     for (uint i = gl_LocalInvocationID.x; i < p.h; i += 256u) { const float v = o[base + i]; ss = fma(v, v, ss); }
     float total;
     WG_SUM(ss, red, total);
     const float f = inversesqrt(total / float(p.h) + p.eps);
     for (uint i = gl_LocalInvocationID.x; i < p.h; i += 256u) o[base + i] = o[base + i] * f * w[i] * sigmoid(z[base + i]);
+}
+#elif MODE == 9
+layout(std430, binding = 0) readonly buffer I { float src[]; };
+layout(std430, binding = 1) writeonly buffer A { float dst_a[]; };
+layout(std430, binding = 2) writeonly buffer B { float dst_b[]; };
+void main() {
+    const uint j = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    const uint ab = p.h + p.c;
+    if (j >= ab) return;
+    const float v = src[t * ab + j];
+    if (j < p.h) dst_a[t * p.h + j] = v;
+    else dst_b[t * p.c + (j - p.h)] = v;
 }
 #endif

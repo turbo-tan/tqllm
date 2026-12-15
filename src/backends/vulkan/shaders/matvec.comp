@@ -7,7 +7,13 @@
 layout(local_size_x = 64) in;
 layout(std430, binding = 1) readonly buffer X { float x[]; };
 layout(std430, binding = 2) buffer Y { float y[]; };
-#ifdef EXPERTS
+#ifdef EXPERT_GROUPS
+// Deduplicated routed experts for a batch of tokens (workgroup z = group g):
+// grp[g * 20 + 0] = slot_base, grp[g * 20 + 1] = count (0..8),
+// grp[g * 20 + 2..9] = x row indices, grp[g * 20 + 10..17] = y row indices.
+layout(std430, binding = 4) readonly buffer Groups { uint grp[]; };
+layout(push_constant) uniform Push { uint cols, rows, row_words, accumulate, x_stride; } p;
+#elif defined(EXPERTS)
 // routed experts in a slot pool: workgroup z = pick k; slot_base[k] = the 16-bit word (32-bit for Q4_K / Q5_K) where its
 // matrix starts; x of pick k at k * x_stride, y of pick k at k * rows (IQ tables at binding 3)
 layout(std430, binding = 4) readonly buffer Slots { uint slot_base[]; };
@@ -22,6 +28,36 @@ shared float red[8];
 void main() {
     const uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     if (row >= p.rows) return;
+#ifdef EXPERT_GROUPS
+    const uint goff = gl_WorkGroupID.z * 20u;
+    const uint cnt = grp[goff + 1u];
+    if (cnt == 0u) return;
+    const uint base = grp[goff] + row * p.row_words;
+    float acc[8];
+    uint xoff[8], yoff[8];
+    for (uint j = 0u; j < cnt; ++j) {
+        acc[j] = 0.0;
+        xoff[j] = grp[goff + 2u + j] * p.x_stride;
+        yoff[j] = grp[goff + 10u + j] * p.rows;
+    }
+    float v[16];
+    uint i0, i1;
+    for (uint ci = gl_LocalInvocationID.x; ci < p.cols / 16u; ci += gl_WorkGroupSize.x) {
+        chunk_values(base, ci, v, i0, i1);
+        for (uint j = 0u; j < cnt; ++j) {
+            const uint offset = xoff[j];
+            for (uint k = 0u; k < 8u; ++k) acc[j] = fma(v[k], x[offset + i0 + k], acc[j]);
+            for (uint k = 0u; k < 8u; ++k) acc[j] = fma(v[8u + k], x[offset + i1 + k], acc[j]);
+        }
+    }
+    for (uint j = 0u; j < cnt; ++j) {
+        float total;
+        WG_SUM(acc[j], red, total);
+        const uint index = yoff[j] + row;
+        if (gl_LocalInvocationID.x == 0u) y[index] = p.accumulate != 0u ? y[index] + total : total;
+    }
+    return;
+#else
 #ifdef EXPERTS
     const uint pick = gl_WorkGroupID.z, base = slot_base[pick] + row * p.row_words, xo = pick * p.x_stride, yo = pick * p.rows;
 #else
@@ -45,4 +81,5 @@ void main() {
         const uint index = yo + j * p.rows + row;
         if (gl_LocalInvocationID.x == 0u) y[index] = p.accumulate != 0u ? y[index] + total : total;
     }
+#endif
 }
