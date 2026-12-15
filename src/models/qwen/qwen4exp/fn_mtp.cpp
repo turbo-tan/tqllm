@@ -76,6 +76,29 @@ void upload_mtp_graph_inputs(const Checkpoint & cp, DecodeModel::MtpGraphs & g,
 }
 }  // namespace
 
+namespace {
+// the coupled pick's parameter block and scratch, zeroed (on = 0: argmax drafts) before any graph that reads them is captured
+void ensure_draft_noise(DecodeModel::MtpGraphs & g) {
+    if (g.d_noise) return;
+    static_assert(sizeof(tqllm_cuda::FnDraftNoise) == 6 * sizeof(uint32_t), "FnDraftNoise layout");
+    g.d_noise = std::make_unique<Device<uint32_t>>(6);
+    g.d_noise_scratch = std::make_unique<Device<float>>(size_t(tqllm_cuda::kFnCoupledPickScratch));
+    ck(cudaHostAlloc(&g.h_noise, DecodeModel::MtpGraphs::kNoiseRing * sizeof(tqllm_cuda::FnDraftNoise), cudaHostAllocDefault));
+    g.noise_now = tqllm_cuda::FnDraftNoise{0, 0, 0, 1.f, 0.f};
+    g.h_noise[0] = g.noise_now;
+    ck(cudaMemcpy(g.d_noise->p, g.h_noise, sizeof(tqllm_cuda::FnDraftNoise), cudaMemcpyHostToDevice));
+}
+}  // namespace
+
+void DecodeModel::set_draft_noise(bool on, uint64_t seed, uint32_t pos, float temp, float log_cut) {
+    auto & g = mtp_graphs;
+    if (!g.d_noise || (!on && !g.noise_now.on)) return;  // no captured draft head yet, or argmax drafts already set
+    g.noise_now = tqllm_cuda::FnDraftNoise{seed, pos, on ? 1u : 0u, on && temp > 0.f ? 1.f / temp : 1.f, log_cut};
+    g.noise_at = (g.noise_at + 1) % MtpGraphs::kNoiseRing;
+    g.h_noise[g.noise_at] = g.noise_now;
+    ck(cudaMemcpyAsync(g.d_noise->p, g.h_noise + g.noise_at, sizeof(tqllm_cuda::FnDraftNoise), cudaMemcpyHostToDevice, cudaStreamPerThread));
+}
+
 int DecodeModel::mtp_batch(const std::vector<int> & tokens, const float * h_rows, int first_prompt_token) {
     require(mtp_experts, "MTP not loaded (--mtp)");
     const int n = int(tokens.size()), L = c.layers;
@@ -171,6 +194,7 @@ int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * 
         else (void) cp.head_resident();
         if (!g.d_logits || g.d_logits->count < size_t(cp.draft_head_rows())) g.d_logits = std::make_unique<Device<float>>(size_t(cp.draft_head_rows()));
         if (!g.d_pack) g.d_pack = std::make_unique<Device<uint32_t>>(2 + tqllm_cuda::kFnSoftmaxPeakScratch);
+        ensure_draft_noise(g);
         if (!g.h_toks) ck(cudaHostAlloc(&g.h_toks, size_t(MN) * sizeof(int), cudaHostAllocDefault));
         if (!g.h_pos) ck(cudaHostAlloc(&g.h_pos, sizeof(int), cudaHostAllocDefault));
         if (!g.h_pack) ck(cudaHostAlloc(&g.h_pack, 2 * sizeof(uint32_t), cudaHostAllocDefault));
@@ -220,7 +244,7 @@ int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * 
         tqllm_cuda::hc_norm(residual->p + size_t(n - 1) * width, cp.dense_device(nx + "hc_head_norm.weight"), g.d_norm->p, h, c.hc, 1,
                             float(cp.epsilon), nullptr);
         mix_device(cp, nx + "hc_head_", g.d_norm->p, 1, g.d_out->p, nullptr);
-        cp.draft_head_argmax_into(g.d_out->p, 1, g.d_head_in->p, g.d_logits->p, g.d_pack->p);
+        cp.draft_head_argmax_into(g.d_out->p, 1, g.d_head_in->p, g.d_logits->p, g.d_pack->p, g.noise_dev(), g.d_noise_scratch->p, 0);
         ck(cudaStreamEndCapture(cudaStreamPerThread, &cg));
         if (tqllm::flashnext::graph_test_hooks().fail_mtp_graph_oom > 0) {
             --tqllm::flashnext::graph_test_hooks().fail_mtp_graph_oom;
@@ -572,6 +596,7 @@ bool DecodeModel::mtp_draft_chain_graph(int d1, int steps, std::vector<int> & ou
             if (!g.d_head_in) g.d_head_in = std::make_unique<Device<__half>>(size_t(h));
             if (!g.d_logits || g.d_logits->count < size_t(cp.draft_head_rows())) g.d_logits = std::make_unique<Device<float>>(size_t(cp.draft_head_rows()));
             if (!g.d_pack) g.d_pack = std::make_unique<Device<uint32_t>>(2 + tqllm_cuda::kFnSoftmaxPeakScratch);
+            ensure_draft_noise(g);
             if (!g.d_chain_packs) g.d_chain_packs = std::make_unique<Device<uint32_t>>(2 * MC);
             if (!g.h_toks) ck(cudaHostAlloc(&g.h_toks, size_t(MN) * sizeof(int), cudaHostAllocDefault));
             if (!g.h_pos) ck(cudaHostAlloc(&g.h_pos, sizeof(int), cudaHostAllocDefault));
@@ -605,7 +630,7 @@ bool DecodeModel::mtp_draft_chain_graph(int d1, int steps, std::vector<int> & ou
             ck(cudaMemcpyAsync(mtp_h->p, residual->p, size_t(width) * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
             tqllm_cuda::hc_norm(residual->p, cp.dense_device(nx + "hc_head_norm.weight"), g.d_norm->p, h, c.hc, 1, float(cp.epsilon), nullptr);
             mix_device(cp, nx + "hc_head_", g.d_norm->p, 1, g.d_out->p, nullptr);
-            cp.draft_head_argmax_into(g.d_out->p, 1, g.d_head_in->p, g.d_logits->p, g.d_pack->p);
+            cp.draft_head_argmax_into(g.d_out->p, 1, g.d_head_in->p, g.d_logits->p, g.d_pack->p, g.noise_dev(), g.d_noise_scratch->p, st);
             ck(cudaMemcpyAsync(g.d_chain_packs->p + 2 * st, g.d_pack->p, 2 * sizeof(uint32_t), cudaMemcpyDeviceToDevice, nullptr));
             mtp_att.len += 1;
             if (mtp_att.qsa) mtp_att.qsa->advance_dpos(1);

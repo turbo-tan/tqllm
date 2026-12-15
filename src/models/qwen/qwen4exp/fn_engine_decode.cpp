@@ -1,6 +1,7 @@
 // Flash-Next decode: speculative MTP steps per slot and token selection.
 #include "fn_engine.hpp"
 #include "fn_phases.hpp"
+#include "token_sampling.hpp"
 #include <cstring>
 #include <map>
 
@@ -25,7 +26,7 @@ void FlashNextEngine::verify(const uint32_t * tokens, int n, uint32_t pos, uint3
     if (next) for (int i = 0; i < n; ++i) next[i] = uint32_t(std::max_element(lg.begin() + long(size_t(i) * V), lg.begin() + long(size_t(i + 1) * V)) - lg.begin() - long(size_t(i) * V));
 }
 
-std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * block) {
+std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * block, int64_t pos0, const std::vector<int> * drafts) {
     auto & checkpoint = *f_.cp;
     if (S().temp_ <= 0.f) return checkpoint.head_argmax_rows(rows, n);
     // presence penalty: logit - presence for the tokens in the window (the output so far, then this block's drafts)
@@ -46,18 +47,16 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
         return lastn == 0 && size_t(tok) < S().pen_seen_.size() && S().pen_seen_[size_t(tok)] != 0;
     };
     std::vector<std::vector<std::pair<float, int>>> fast_cands;
-    const bool gpu_ok = checkpoint.head_filter_exp_device(rows, n, S().temp_, 1e-7f, 4096, fast_cands);
-    std::vector<float> lg;
-    size_t V = 0;
-    if (!gpu_ok) { lg = checkpoint.head_logits_device(rows, n); V = lg.size() / size_t(n); }
-    std::vector<int> r(n); std::vector<std::pair<float, int>> cand;
+    checkpoint.head_filter_exp_device(rows, n, S().temp_, 1e-7f, 4096, fast_cands);
+    std::vector<int> r(size_t(n), -1); std::vector<std::pair<float, int>> cand;
     for (int i = 0; i < n; ++i) {
-        if (gpu_ok) {
-            cand = std::move(fast_cands[size_t(i)]);
-        } else {
-            const float * l = lg.data() + size_t(i) * V; float mx = l[0]; for (size_t v = 1; v < V; ++v) mx = std::max(mx, l[v]);
-            cand.clear();
-            for (size_t v = 0; v < V; ++v) { const float p = std::exp((l[v] - mx) / S().temp_); if (p > 1e-9f) cand.push_back({p, int(v)}); }
+        // row i is the draw after drafts[0, i): once a draft was not the draw, the later rows saw the wrong context
+        if (drafts && i > 0 && (i - 1 >= int(drafts->size()) || r[size_t(i - 1)] != (*drafts)[size_t(i - 1)])) break;
+        cand = std::move(fast_cands[size_t(i)]);
+        if (cand.empty()) {  // more candidates than the filter returns (a flat row): this row's logits on the host
+            const auto lg = checkpoint.head_logits_device(rows + size_t(i) * size_t(checkpoint.config.hidden), 1);
+            const size_t V = lg.size(); float mx = lg[0]; for (size_t v = 1; v < V; ++v) mx = std::max(mx, lg[v]);
+            for (size_t v = 0; v < V; ++v) { const float p = std::exp((lg[v] - mx) / S().temp_); if (p > 1e-9f) cand.push_back({p, int(v)}); }
         }
         if (pen) for (auto & c : cand) if (penalized(block ? i : 0, c.second)) c.first = float(double(c.first) * pen_f);
         std::sort(cand.begin(), cand.end(), [](auto a, auto b) { return a.first > b.first; });
@@ -65,8 +64,15 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
         double total = 0; for (auto & c : cand) total += c.first;
         if (S().top_p_ < 1.f) { double acc = 0; size_t keep = 0; for (; keep < cand.size(); ++keep) { acc += cand[keep].first / total; if (acc >= S().top_p_) { ++keep; break; } }
                             cand.resize(std::max<size_t>(1, std::min(keep, cand.size()))); total = 0; for (auto & c : cand) total += c.first; }
-        double u = std::uniform_real_distribution<double>(0, total)(S().rng_), acc = 0; r[i] = cand.back().second;
-        for (auto & c : cand) { acc += c.first; if (acc >= u) { r[i] = c.second; break; } }
+        // Gumbel-max over the kept candidates: an exact sample of their renormalised probabilities, and a function of
+        // (seed, output index) only, so the draw does not depend on what was drafted (token_sampling.hpp)
+        const uint32_t idx = pos0 >= 0 ? uint32_t(pos0 + i) : 0x80000000u + S().loose_draws_++;
+        const uint64_t key = tqllm::gumbel_key(S().seed_, idx);
+        double best = -std::numeric_limits<double>::infinity(); r[size_t(i)] = cand.front().second;
+        for (auto & c : cand) {
+            const double sc = std::log(double(c.first)) + tqllm::gumbel(key, uint32_t(c.second));
+            if (sc > best || (sc == best && c.second < r[size_t(i)])) { best = sc; r[size_t(i)] = c.second; }
+        }
     }
     return r;
 }
@@ -289,7 +295,8 @@ bool FlashNextEngine::spec_advance() try {
         if (is_chain) {
             auto rows = S().model_->step(tree_toks);
             ph.mark("trunk");
-            std::vector<int> v = pick(rows->p, int(tree_toks.size()), tree_toks.data());
+            const std::vector<int> chain_drafts(tree_toks.begin() + 1, tree_toks.end());
+            std::vector<int> v = pick(rows->p, int(tree_toks.size()), tree_toks.data(), int64_t(S().out_.size()), &chain_drafts);
             ph.mark("picked");
             int m = 1;
             while (m < int(tree_toks.size()) && v[size_t(m - 1)] == tree_toks[size_t(m)]) ++m;
@@ -408,6 +415,7 @@ bool FlashNextEngine::spec_advance() try {
                         if (!cdr.empty() && cdr[0] == dr[0] && cdr.size() > dr.size()) dr.assign(cdr.begin(), cdr.end());
                     }
                 } else if (f_.mtp_cache && drafts > 0) {
+                    draft_noise(uint32_t(S().out_.size()) + 1);  // the chain drafts output indexes size + 1, ... (d1_ is size + 0)
                     dr = S().model_->mtp_drafts(S().d1_, drafts);
                     const int win_cap = run.exact ? std::max(drafts, tqllm::flashnext::kCopyWideMid) : copy_cap;
                     if (S().allow_wide_copy_ && !dr.empty() && int(dr.size()) < win_cap && S().copy_rate_ >= tqllm::flashnext::kCopyWideRate) {
@@ -442,7 +450,7 @@ bool FlashNextEngine::spec_advance() try {
             v.resize(block.size());
             for (size_t i = 0; i < block.size(); ++i) v[i] = int(S().model_->full_graphs.h_verify_ids[i]);
         } else {
-            v = head ? pick(rows->p, int(block.size()), block.data()) : std::vector<int>(block.size());
+            v = head ? pick(rows->p, int(block.size()), block.data(), int64_t(S().out_.size()), &dr) : std::vector<int>(block.size());
         }
         if (run.head_only) from_head(run, v);
         ph.mark("picked");
@@ -471,6 +479,7 @@ bool FlashNextEngine::spec_advance() try {
         if (head && f_.mtp_cache && !dfl_only && !run.self_spec && mtp_after_step(drafts, bool(f_.drafter))) {
             if (!run.split && !S().model_->gpu_ple_active()) S().model_->ple_queue(S().out_.back());
             const std::vector<int> acc_toks(v.begin(), v.begin() + m);
+            draft_noise(uint32_t(S().out_.size()));  // d1_ of the next step: the draft of the next output index
             if (done_now || !S().model_->mtp_batch_async(acc_toks, S().model_->res_keep->p))
                 S().d1_ = S().model_->mtp_batch(acc_toks, S().model_->res_keep->p);
         }
