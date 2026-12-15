@@ -195,6 +195,30 @@ Matrix FitqView::matrix(const Record & r, size_t row0, size_t rows) const {
     return m;
 }
 
+// A FITQ matrix decoded on the host to its original basis when the tensor is read, as F32 or BF16 (round to nearest
+// even): for consumers that want plain values (the MTP router, #223) and for matrices wider than the A8 kernels take.
+constexpr size_t kFitqA8MaxCols = size_t(1) << kFitqMaxRotInLog2;
+GgufTensor host_decoded(const Matrix & m, size_t rows, size_t cols, uint32_t type, std::shared_ptr<const void> keep) {
+    GgufTensor t;
+    t.type = type;
+    t.ne = {cols, rows};
+    t.bytes = rows * cols * (type == GGML_F32 ? 4 : 2);
+    t.make = [m, rows, cols, type, keep] {
+        const std::vector<char> raw = m.build();
+        std::vector<float> f(rows * cols);
+        fitq::decode_mat_original(m.hdr.code, raw, int64_t(rows), int64_t(cols), f.data());
+        std::vector<char> out(rows * cols * (type == GGML_F32 ? 4 : 2));
+        if (type == GGML_F32) { std::memcpy(out.data(), f.data(), out.size()); return out; }
+        for (size_t i = 0; i < f.size(); ++i) {
+            uint32_t b; std::memcpy(&b, &f[i], 4);
+            const uint16_t h = std::isnan(f[i]) ? uint16_t(0x7fc0) : uint16_t((b + 0x7fffu + ((b >> 16) & 1u)) >> 16);
+            std::memcpy(out.data() + 2 * i, &h, 2);
+        }
+        return out;
+    };
+    return t;
+}
+
 GgufTensor FitqView::weight(const std::string & name, size_t row0, size_t rows) const {
     const Record & r = at(name);
     if (r.shape.size() != 2) bad(name, "expected a 2-D weight");
@@ -211,6 +235,8 @@ GgufTensor FitqView::weight(const std::string & name, size_t row0, size_t rows) 
         t.file = u8_path(p.path());
         t.offset = p.offset() + row0 * stride;
         t.bytes = rows * stride;
+    } else if (cols > kFitqA8MaxCols) {  // wider than the A8 kernels (Flash-Next 125B HC down-mixers, 4 x 2560): BF16 (#223)
+        return host_decoded(matrix(r, row0, rows), rows, cols, GGML_BF16, source_);
     } else {
         const Matrix m = matrix(r, row0, rows);
         t.type = GGML_FITQ_T2 + m.hdr.code;
@@ -222,6 +248,10 @@ GgufTensor FitqView::weight(const std::string & name, size_t row0, size_t rows) 
 
 GgufTensor FitqView::values(const std::string & name, uint32_t type, float (*transform)(float), bool conv, bool flatten) const {
     const Record & r = at(name);
+    // A quantized 2-D matrix asked for as F32 values (the MTP router: plain8 in community FITQ files, #223) is decoded on
+    // the host to its original basis, once, when the tensor is read.
+    if ((r.kind == "plain8" || r.kind == "packed") && type == GGML_F32 && !transform && !conv && !flatten && r.shape.size() == 2)
+        return host_decoded(matrix(r, 0, r.shape[0]), r.shape[0], r.shape[1], GGML_F32, source_);
     if (r.kind != "exact" || (r.dtype != "BF16" && r.dtype != "F16" && r.dtype != "F32"))
         bad(name, "expected exact BF16, F16, or F32 values");
     std::vector<uint64_t> shape(r.shape.begin(), r.shape.end());
