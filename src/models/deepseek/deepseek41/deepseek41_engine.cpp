@@ -51,7 +51,7 @@ namespace {
 using bf16 = __nv_bfloat16;
 
 constexpr int kSmallRows = 32;
-constexpr uint32_t kPrefillChunk = 512;
+constexpr uint32_t kPrefillChunk = 128;
 constexpr uint32_t kVerifyCap = 16;
 
 void ck(cudaError_t e) {
@@ -863,7 +863,7 @@ private:
                 cudaGetDevice(&dev);
                 cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
                 const size_t free_after_dense = device_free_bytes();
-                const size_t reserve = integrated ? std::max(size_t(10) << 30, free_after_dense / 10) : (size_t(6) << 30);
+                const size_t reserve = integrated ? std::max(size_t(14) << 30, free_after_dense / 6) : (size_t(6) << 30);
                 const size_t min_floor = auto_bank_bytes + auto_bank_bytes / 4;
                 budget_ = free_after_dense > reserve ? std::max(min_floor, free_after_dense - reserve) : min_floor;
             }
