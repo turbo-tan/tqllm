@@ -624,6 +624,12 @@ private:
         if (!m.fmt || !m.fmt->has_expert_matvec() || m.fmt->basis() != Basis::Plain) {
             throw std::runtime_error("deepseek41: " + n + " has no grouped expert matvec");
         }
+        const int bpb = tqllm_cuda::is_tiled_experts() ? tqllm_cuda::tiled_block_bytes(m.fmt->expert_kernel_id()) : 0;
+        const int rows = int(t.ne[1]), k = int(t.ne[0]), count = int(t.ne[2]);
+        if (bpb > 0 && rows % 16 == 0 && (k / 32) % 4 == 0 && count > 0) {
+            tqllm_cuda::tile_expert_rows_device(static_cast<char *>(const_cast<void *>(m.p)), count, rows, k, bpb,
+                                                stream_);
+        }
         return m;
     }
 
@@ -677,11 +683,12 @@ private:
             tqllm_cuda::common::f32_to_half(x_f32, f32_scratch_.as<__half>(), size_t(n) * ldx, stream_);
             xh = f32_scratch_.as<__half>();
         }
-        if (n > m.m.fmt->max_matvec_cols() && ldx == m.cols && ldy == m.rows && n <= m.m.fmt->fused_gemm_cols() &&
-            m.m.fmt->has_gemm() && m.m.fmt->gemm_f32(m.m, xh, y_f32, n, stream_)) {
+        const bool prefer_nvf4_mv = (m.m.fmt->u4h_id() == 16 && n <= 32 && m.rows <= 8192);
+        if (!prefer_nvf4_mv && n > m.m.fmt->max_matvec_cols() && ldx == m.cols && ldy == m.rows &&
+            n <= m.m.fmt->fused_gemm_cols() && m.m.fmt->has_gemm() && m.m.fmt->gemm_f32(m.m, xh, y_f32, n, stream_)) {
             return;
         }
-        if ((n > m.m.fmt->max_matvec_cols() || ldx != m.cols || ldy != m.rows) && cublas_ &&
+        if (!prefer_nvf4_mv && (n > m.m.fmt->max_matvec_cols() || ldx != m.cols || ldy != m.rows) && cublas_ &&
             size_t(m.rows) * size_t(m.cols) * sizeof(__half) <= wdq_.bytes) {
             m.m.fmt->dequant_h(m.m, wdq_.as<__half>(), stream_);
             const float one = 1.f, zero = 0.f;
@@ -742,6 +749,10 @@ private:
             bank_mode_ = (slots_ > 0) || (b_env != nullptr) ||
                          (total_routed_bytes > (size_t(1) << 30) && free_b < total_routed_bytes + kHeadroom);
         }
+        const bool can_tile_experts = !f32_experts_ && tqllm::has_mma_m16n8() &&
+                                      (cfg_.embedding_length % 16 == 0) && (cfg_.expert_ff % 16 == 0) &&
+                                      ((cfg_.embedding_length / 32) % 4 == 0) && ((cfg_.expert_ff / 32) % 4 == 0);
+        tqllm_cuda::set_tiled_experts(can_tile_experts);
 
         slot_bytes_.assign(nl, 0);
         spread_.assign(nl, 0.0);
@@ -1497,7 +1508,8 @@ private:
                     tqllm_cuda::mmq_quantize_act(x, nx, m.cols, yq, stream_, need_ds4 != 0);
                     q_fid = need_ds4;
                 }
-                if (!tqllm_cuda::mmq_expert_gemm(fid, static_cast<const uint8_t *>(m.p), m.aux, false, rows, m.cols,
+                const bool tiled_mmq = tqllm_cuda::is_tiled_experts() && tqllm_cuda::tiled_block_bytes(fid) != 0;
+                if (!tqllm_cuda::mmq_expert_gemm(fid, static_cast<const uint8_t *>(m.p), m.aux, tiled_mmq, rows, m.cols,
                                                  counts, get_ch(), groups, wv_toks, slots_cnt, per_slot ? 1 : K, yq,
                                                  nx, y, mq_tiles_.as<int2>(), tcap, stream_, sw_gate, sw_act)) {
                     throw std::runtime_error(std::string("deepseek41: MMQ expert GEMM refused ") + m.fmt->name());
@@ -1603,7 +1615,7 @@ private:
             const float * cos_tbl = (ratio > 0 ? d_cos_yarn_ : d_cos_base_).as<float>();
             const float * sin_tbl = (ratio > 0 ? d_sin_yarn_ : d_sin_base_).as<float>();
 
-            if (n <= 8 && Y.q_a.m.fmt && Y.kv.m.fmt && Y.q_a.cols == Y.kv.cols) {
+            if (n <= 24 && Y.q_a.m.fmt && Y.kv.m.fmt && Y.q_a.cols == Y.kv.cols) {
                 bool dt_a = false, dt_b = false;
                 const int fa = Y.q_a.m.fmt->pair_matvec_id(dt_a), fb = Y.kv.m.fmt->pair_matvec_id(dt_b);
                 if (fa >= 0 && fa == fb && dt_a == dt_b &&
@@ -1784,7 +1796,7 @@ private:
                 ck(cudaEventRecord(ev_route_, stream_));
             }
             // Queue shared expert before bank prepare/miss overlap
-            if (n <= 8 && Y.sh_gate.m.fmt && Y.sh_up.m.fmt && Y.sh_gate.cols == Y.sh_up.cols) {
+            if (n <= 24 && Y.sh_gate.m.fmt && Y.sh_up.m.fmt && Y.sh_gate.cols == Y.sh_up.cols) {
                 bool dt_a = false, dt_b = false;
                 const int fa = Y.sh_gate.m.fmt->pair_matvec_id(dt_a), fb = Y.sh_up.m.fmt->pair_matvec_id(dt_b);
                 if (fa < 0 || fa != fb || dt_a != dt_b ||

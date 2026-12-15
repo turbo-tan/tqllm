@@ -488,13 +488,14 @@ struct Nvf4 final : WeightFormat {
         return true;
     }
     const char * name() const override { return "NVF4"; }
+    int max_matvec_cols() const override { return 24; }
     int fused_gemm_cols() const override { return 640; }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override { return gemm_ld(m, x, y, n, m.rows, s); }
     bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
         tqllm_cuda::u4h_family_gemm(16, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, ldy);
         return true;
     }
-    int max_batch_cols() const override { return 16; }
+    int max_batch_cols() const override { return 24; }
     Basis basis() const override { return Basis::Plain; }
     size_t row_bytes(int cols) const override { return size_t(cols) / 2; }
     size_t aux_row_bytes(int cols) const override { return size_t(cols) / 16 + 4; }

@@ -821,6 +821,16 @@ static void u4h_pair_dispatch(const uint8_t * wa, const void * auxa, int rows_a,
     const int ta = (rows_a + 16 * mt - 1) / (16 * mt);
     const int tb = (rows_b + 16 * mt - 1) / (16 * mt);
     const int grid = ta + tb;
+    if (ncols > 8) {
+        if (mt >= 2) {
+            u4h_matvec_k<16, float, 2, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(
+                wa, sa, xh, ya, rows_a, k, ncols, nullptr, 0, nullptr, 1, false, wb, sb, yb, 0, rows_b, ta);
+        } else {
+            u4h_matvec_k<16, float, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(
+                wa, sa, xh, ya, rows_a, k, ncols, nullptr, 0, nullptr, 1, false, wb, sb, yb, 0, rows_b, ta);
+        }
+        return;
+    }
     if (mt == 4) {
         u4h_matvec_k<8, float, 4, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(
             wa, sa, xh, ya, rows_a, k, ncols, nullptr, 0, nullptr, 1, false, wb, sb, yb, 0, rows_b, ta);
@@ -842,11 +852,11 @@ bool u4h_pair_matvec_f32(int fmt, bool dt, const uint8_t * wa, const void * auxa
     if (!tqllm::has_mma_m16n8() || ncols < 1 || k % 64) return false;
     if ((fmt == 6 || fmt == 7) && k % 256) return false;
     if (fmt != 6 && fmt != 7 && k % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256)) return false;
-    if (ncols > 8) {
-        for (int c0 = 0; c0 < ncols; c0 += 8) {
+    if (ncols > 16) {
+        for (int c0 = 0; c0 < ncols; c0 += 16) {
             if (!u4h_pair_matvec_f32(fmt, dt, wa, auxa, rows_a, ya + int64_t(c0) * rows_a,
                                      wb, auxb, rows_b, yb + int64_t(c0) * rows_b,
-                                     xh + int64_t(c0) * k, k, std::min(8, ncols - c0), s))
+                                     xh + int64_t(c0) * k, k, std::min(16, ncols - c0), s))
                 return false;
         }
         return true;
