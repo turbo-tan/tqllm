@@ -553,7 +553,16 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                 if (any_host_kv && (nb < 32 || (!d_pos && !d_par && tqllm::flashnext::prefill_gathers(host_in_reach)))) {
                     static std::vector<uint64_t> epochs;
                     if (size_t(sl) >= epochs.size()) epochs.resize(size_t(sl) + 1, 0);
-                    if (!d_pos) make_host_gather(checkpoint, sl);
+                    // made whenever missing, outside graph capture: a VMM buffer's unwritten tail starts on the host, so a
+                    // device-position step (DFlash2 tree verify) can reach here before kv_to_host made one (null gather:
+                    // segfault on TrueTok agentic, 3090, UD-IQ4_XS + DFlash2); a capture makes its gathers first (fn_step)
+                    if (!host_gather(sl)) {
+                        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                        cudaStreamIsCapturing(cudaStreamPerThread, &cs);
+                        if (cs != cudaStreamCaptureStatusNone)
+                            throw std::runtime_error("host K/V gather of layer " + std::to_string(sl) + " missing inside graph capture");
+                        make_host_gather(checkpoint, sl);
+                    }
                     auto & gather = host_gather(sl);
                     const int written_from = epochs[size_t(sl)] == checkpoint.rt.kv_epoch ? pos : 0;  // a new request: the cache starts empty
                     if (!d_pos && epochs[size_t(sl)] != checkpoint.rt.kv_epoch) gather->reset_cache(carry->k->p, nullptr);
