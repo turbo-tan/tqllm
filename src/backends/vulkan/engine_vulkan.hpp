@@ -30,6 +30,7 @@ std::unique_ptr<Engine> make_vulkan_qwen4_engine(const std::string & weights, co
                                                  int slots, const EngineOptions & options);
 std::vector<float> vulkan_qwen4_last_logits(Engine & engine);
 double vulkan_qwen4_hit_rate(Engine & engine);
+std::string vulkan_qwen4_profile(Engine & engine, uint32_t token, uint32_t pos);
 bool vulkan_inkling_supported(const std::filesystem::path & model);
 std::unique_ptr<Engine> make_vulkan_inkling_engine(const std::string & weights, const std::string & tokenizer, uint32_t context,
                                                    int slots, const EngineOptions & options);

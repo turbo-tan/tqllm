@@ -32,6 +32,8 @@ set(TQ_VK_SHADERS
   "mvq8_r1_q4|matvec_q8|ROWS=1,QUERIES=4|4|16" "mvq8_r2_q4|matvec_q8|ROWS=2,QUERIES=4|4|16"
   "matvec_f32_q4|matvec|FMT=0,QUERIES=4|3|16" "matvec_bf16_q4|matvec|FMT=30,QUERIES=4|3|16"
   "mvq8_r1|matvec_q8|ROWS=1|4|16" "mvq8_r2|matvec_q8|ROWS=2|4|16" "mvq8_r4|matvec_q8|ROWS=4|4|16"
+  "mviq4_r2|matvec_iq4|ROWS=2|3|16" "mviq4_r4|matvec_iq4|ROWS=4|3|16"
+  "mviq4_r2_q4|matvec_iq4|ROWS=2,QUERIES=4|3|16" "mviq4_r2_q8|matvec_iq4|ROWS=2,QUERIES=8|3|16"
   "mm2_q8s|matmul|FMT=16,MR=2,FMACHAIN=1|3|28"
   "mvq6_r1|matvec_q6|ROWS=1|4|20" "mvq6_r2|matvec_q6|ROWS=2|4|20" "mvq6_r4|matvec_q6|ROWS=4|4|20" "mvq6_r8|matvec_q6|ROWS=8|4|20"
   "mm_q4_k_m2t32|matmul|FMT=12,MR=2,TOKENS=32|3|28" "mm_q4_k_m4t16|matmul|FMT=12,MR=4,TOKENS=16|3|28" "mm_q4_k_m2t16|matmul|FMT=12,MR=2,TOKENS=16|3|28" "mm_q4_k_m4t32|matmul|FMT=12,MR=4,TOKENS=32|3|28" "mm_q4_k_s2t32|matmul|FMT=12,MR=2,TOKENS=32,SCALARX=1|3|28" "mm_q4_k_s4t32|matmul|FMT=12,MR=4,TOKENS=32,SCALARX=1|3|28" "mm_q4_k_s2t64|matmul|FMT=12,MR=2,TOKENS=64,SCALARX=1|3|28" "mm_q4_k_s1t32|matmul|FMT=12,MR=1,TOKENS=32,SCALARX=1|3|28" "mm_q4_k_nox|matmul|FMT=12,MR=2,TOKENS=32,NOX=1|3|28" "mm_q4_k_fc2t32|matmul|FMT=12,MR=2,TOKENS=32,FMACHAIN=1|3|28" "mm_q4_k_fc2t16|matmul|FMT=12,MR=2,TOKENS=16,FMACHAIN=1|3|28" "mm_q4_k_fc4t16|matmul|FMT=12,MR=4,TOKENS=16,FMACHAIN=1|3|28" "mm_q4_k_fc1t32|matmul|FMT=12,MR=1,TOKENS=32,FMACHAIN=1|3|28"

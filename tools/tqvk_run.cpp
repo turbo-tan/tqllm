@@ -101,9 +101,12 @@ int main(int argc, char ** argv) {
             return 0;
         }
         if (profile) {  // GPU time per kernel of one decode step after the prompt
-            auto engine = tqllm::make_vulkan_qwen35_engine(path, path, context, 1, tqllm::EngineOptions{});
+            const bool qwen4 = tqllm::vulkan_qwen4_supported(path);
+            auto engine = qwen4 ? tqllm::make_vulkan_qwen4_engine(path, path, context, 1, tqllm::EngineOptions{})
+                                : tqllm::make_vulkan_qwen35_engine(path, path, context, 1, tqllm::EngineOptions{});
             for (uint32_t i = 0; i < input.size(); ++i) engine->step(input[i], i, true, nullptr);
-            std::cout << tqllm::vulkan_profile(*engine, input.back(), uint32_t(input.size()));
+            std::cout << (qwen4 ? tqllm::vulkan_qwen4_profile(*engine, input.back(), uint32_t(input.size()))
+                                : tqllm::vulkan_profile(*engine, input.back(), uint32_t(input.size())));
             return 0;
         }
         if (!verify_path.empty()) {

@@ -271,6 +271,25 @@ void test_iq_matvec(vk::Device & d) {
                 expect(close(y[r], ref, 1e-5 * mag + 1e-6), kernel + " cols " + std::to_string(cols) + " row " + std::to_string(r));
             }
             std::cout << kernel << " cols=" << cols << " max_rel=" << worst << '\n';
+            if (type == GGML_IQ4_XS) {
+                for (uint32_t per : {2u, 4u}) {
+                    Buffer y4 = d.device_buffer(rows * 4);
+                    Graph g4(d);
+                    const uint32_t p4[4] = {cols, rows, cols / 256 * bb / 4, 0};
+                    g4.dispatch(d.pipeline("mviq4_r" + std::to_string(per)), {wb, xb, y4}, p4, sizeof(p4), (rows + per - 1) / per);
+                    g4.run();
+                    const auto yv = download(d, y4, rows);
+                    double w4 = 0;
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        dequantize_host(type, w.data() + size_t(r) * (cols / 256) * bb, row.data(), cols);
+                        double ref = 0, mag = 0;
+                        for (uint32_t c = 0; c < cols; ++c) { ref += double(row[c]) * x[c]; mag += std::abs(double(row[c]) * x[c]); }
+                        w4 = std::max(w4, std::abs(yv[r] - ref) / (mag + 1e-12));
+                        expect(close(yv[r], ref, 1e-5 * mag + 1e-6), "mviq4_r" + std::to_string(per));
+                    }
+                    std::cout << "mviq4_r" << per << " cols=" << cols << " max_rel=" << w4 << '\n';
+                }
+            }
         }
 }
 

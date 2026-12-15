@@ -349,6 +349,48 @@ public:
         return v;
     }
     double hit_rate() const { return picks_ ? double(hits_) / double(picks_) : 0.0; }
+    std::string profile(uint32_t token, uint32_t pos) {
+        const uint32_t in[2] = {token, pos};
+        std::memcpy(step_in_.mapped, in, sizeof(in));
+        dequantize_host(embed_type_, map_.tensor("token_embd.weight").data + row_bytes(embed_type_, uint32_t(hidden_)) * token,
+                        static_cast<float *>(emb_in_.mapped), hidden_);
+        if (ple_hist_) {
+            const auto rows = ple_hist_->append(int32_t(token));
+            const size_t rb = row_bytes(ngram_->type, ngram_dim_);
+            float * out = static_cast<float *>(ple_in_.mapped);
+            for (size_t h = 0; h < rows.size(); ++h)
+                dequantize_host(ngram_->type, ngram_bytes_ + rb * size_t(rows[h]), out + h * ngram_dim_, ngram_dim_);
+        }
+        std::vector<std::pair<std::string, double>> sum;
+        std::vector<std::pair<std::string, uint32_t>> cnt;
+        double total = 0;
+        for (int l = 0; l <= layers_; ++l) {
+            auto g = record(l, true);
+            g->run();
+            const auto & names = g->stamps();
+            const auto t = dev_.timestamps(uint32_t(names.size() + 1));
+            for (size_t i = 0; i < names.size(); ++i) {
+                const double us = double(t[i + 1] - t[i]) * dev_.timestamp_ns() / 1e3;
+                total += us;
+                auto it = std::find_if(sum.begin(), sum.end(), [&](const auto & e) { return e.first == names[i]; });
+                if (it == sum.end()) { sum.push_back({names[i], us}); cnt.push_back({names[i], 1}); }
+                else { it->second += us; cnt[size_t(it - sum.begin())].second += 1; }
+            }
+            if (l < layers_) route(L_[size_t(l)]);
+        }
+        std::vector<size_t> ord(sum.size());
+        std::iota(ord.begin(), ord.end(), 0);
+        std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return sum[a].second > sum[b].second; });
+        std::string out = "qwen4 decode step GPU timestamps: " + std::to_string(total / 1e3) + " ms (" +
+                          std::to_string(1e6 / std::max(total, 1.0)) + " tok/s)\n";
+        char buf[160];
+        for (size_t idx : ord) {
+            std::snprintf(buf, sizeof(buf), "  %-22s %4u calls  %8.2f ms (%5.1f%%)\n",
+                          sum[idx].first.c_str(), cnt[idx].second, sum[idx].second / 1e3, 100.0 * sum[idx].second / std::max(total, 1.0));
+            out += buf;
+        }
+        return out;
+    }
 
 private:
     static constexpr uint32_t kSpan = 8192;
@@ -568,6 +610,13 @@ private:
             g.dispatch(dev_.pipeline(std::string("mvk_") + mat_suffix(m.type) + "_r4"), {m.buf, in, out, m.buf}, push, sizeof(push), gx, gy);
             return;
         }
+        if (m.type == GGML_IQ4_XS) {
+            const uint32_t per = 4;
+            groups2((m.rows + per - 1) / per, gx, gy);
+            const uint32_t push4[4] = {m.cols, m.rows, uint32_t(row_bytes(m.type, m.cols) / 4), acc};
+            g.dispatch(dev_.pipeline("mviq4_r4"), {m.buf, in, out}, push4, sizeof(push4), gx, gy);
+            return;
+        }
         groups2(m.rows, gx, gy);
         if (vk::iq_type(m.type))
             g.dispatch(dev_.pipeline("matvec_" + vk::iq_suffix(m.type)), {m.buf, in, out, tables_}, push, sizeof(push), gx, gy);
@@ -667,8 +716,9 @@ private:
         g.barrier();
     }
     // graph l: the routed experts of layer l - 1 (l > 0), then layer l up to its router; graph `layers_`: the head
-    std::unique_ptr<Graph> record(int l) {
+    std::unique_ptr<Graph> record(int l, bool profile_gpu = false) {
         auto g = std::make_unique<Graph>(dev_);
+        if (profile_gpu) g->profile();
         const uint32_t H = uint32_t(hidden_), C = uint32_t(hc_);
         if (l == 0) {
             for (uint32_t s = 0; s < C; ++s) g->copy(emb_in_, 0, res_, size_t(s) * H * 4, size_t(H) * 4);
@@ -739,4 +789,5 @@ std::unique_ptr<Engine> make_vulkan_qwen4_engine(const std::string & weights, co
 }
 std::vector<float> vulkan_qwen4_last_logits(Engine & engine) { return dynamic_cast<VulkanQwen4 &>(engine).last_logits(); }
 double vulkan_qwen4_hit_rate(Engine & engine) { return dynamic_cast<VulkanQwen4 &>(engine).hit_rate(); }
+std::string vulkan_qwen4_profile(Engine & engine, uint32_t token, uint32_t pos) { return dynamic_cast<VulkanQwen4 &>(engine).profile(token, pos); }
 }  // namespace tqllm
