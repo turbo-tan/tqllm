@@ -413,6 +413,12 @@ int main() {
         std::cout << "deepseek41_parity: no CUDA device, skipping\n";
         return 77;
     }
+    // The deepseek41 expert matvec only has sm_80+ tensor-core kernels; older cards skip instead of aborting.
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.major < 8) {
+        std::cout << "deepseek41_parity: needs sm_80+, device is sm_" << prop.major << prop.minor << ", skipping\n";
+        return 77;
+    }
 
     const auto dir = std::filesystem::temp_directory_path() /
                      ("tqllm_ds41_par_" + std::to_string(tqllm::os::process_id()));
