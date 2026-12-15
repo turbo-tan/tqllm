@@ -929,19 +929,10 @@ void ds41_select_topk(float * scores, uint32_t compress_len, uint32_t topk, bool
 void ds41_sparse_attn_sink(const float * q, const float * win_kv, const float * compress_kv, const int32_t * topk_idxs,
                            const float * attn_sinks, uint32_t pos, uint32_t win_size, uint32_t kd, uint32_t heads,
                            uint32_t n_comp, float * o_out, cudaStream_t s) {
-    if (kd <= 512 && (kd % 32) == 0 && (heads % 8) == 0) {
-        const size_t smem = (size_t(8 + 8) * kd + 8 * 8 * 2 + 24) * sizeof(float);
-        if (smem > 48u * 1024u)
-            cudaFuncSetAttribute(sparse_attn_gqa_k<8, 8, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
-        sparse_attn_gqa_k<8, 8, false><<<dim3(heads / 8, 1), 256, smem, s>>>(
-            q, win_kv, nullptr, compress_kv, topk_idxs, n_comp, attn_sinks, pos, win_size, kd, heads, 0, o_out);
-        ck_launch("ds41_sparse_attn_sink");
-        return;
-    }
     const uint32_t n_win = std::min(pos + 1, win_size);
     const uint32_t win_start = pos + 1 - n_win;
     const uint32_t M = n_win + n_comp;
-    const size_t smem = size_t(std::max<uint32_t>(1, M)) * sizeof(float);
+    const size_t smem = size_t(((M + 3) / 4) * 4 + 4) * sizeof(float);
     sparse_attn_sink_k<<<heads, 256, smem, s>>>(q, win_kv, compress_kv, topk_idxs, attn_sinks, win_start, n_win,
                                                 win_size, kd, n_comp, o_out);
     ck_launch("ds41_sparse_attn_sink");
@@ -952,16 +943,7 @@ void ds41_sparse_attn_sink_batch(const float * q, const float * win_kv, const fl
                                  const float * attn_sinks, uint32_t pos0, uint32_t n, uint32_t win_size, uint32_t kd,
                                  uint32_t heads, uint32_t ratio, float * o_out, cudaStream_t s) {
     if (n == 0) return;
-    if (kd <= 512 && (kd % 32) == 0 && n >= 4 && (heads % 16) == 0) {
-        const size_t smem = (size_t(16 + 8) * kd + 16 * 8 * 2 + 48) * sizeof(float);
-        if (smem > 48u * 1024u)
-            cudaFuncSetAttribute(sparse_attn_gqa_k<16, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
-        sparse_attn_gqa_k<16, 8, true><<<dim3(heads / 16, n), 256, smem, s>>>(
-            q, win_kv, chunk_kv, compress_kv, topk_idxs, topk_cap, attn_sinks, pos0, win_size, kd, heads, ratio, o_out);
-        ck_launch("ds41_sparse_attn_sink_batch");
-        return;
-    }
-    if (kd <= 512 && (kd % 32) == 0 && (heads % 8) == 0) {
+    if (kd <= 512 && (kd % 32) == 0 && (heads % 8) == 0 && n >= 2) {
         const size_t smem = (size_t(8 + 8) * kd + 8 * 8 * 2 + 24) * sizeof(float);
         if (smem > 48u * 1024u)
             cudaFuncSetAttribute(sparse_attn_gqa_k<8, 8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
@@ -973,7 +955,7 @@ void ds41_sparse_attn_sink_batch(const float * q, const float * win_kv, const fl
     const uint32_t max_win = std::min(pos0 + n, win_size);
     const uint32_t max_comp = ratio ? std::min(topk_cap, (pos0 + n) / ratio) : 0;
     const uint32_t M = max_win + max_comp;
-    const size_t smem = size_t(std::max<uint32_t>(1, M)) * sizeof(float);
+    const size_t smem = size_t(((M + 3) / 4) * 4 + 4) * sizeof(float);
     sparse_attn_sink_batch_k<<<dim3(heads, n), 256, smem, s>>>(q, win_kv, chunk_kv, compress_kv, topk_idxs, topk_cap,
                                                                attn_sinks, pos0, win_size, kd, heads, ratio, o_out);
     ck_launch("ds41_sparse_attn_sink_batch");

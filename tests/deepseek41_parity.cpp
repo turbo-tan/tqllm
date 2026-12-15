@@ -3,9 +3,14 @@
 //   2. Quantized IQ1_M / IQ1_S / IQ2_XXS / IQ2_S / Q5_K / Q8_0 GGUF: resident GPU vs MixedExpertCache banked GPU vs CPU reference.
 #include "deepseek41_cpu.hpp"
 #include "deepseek41_engine.hpp"
+#include "deepseek41_kernels.cuh"
 #include "gguf.hpp"
 #include "platform/os_file.hpp"
+#include "quant_kernels.cuh"
+#include "weight_format.hpp"
 
+#include <cublas_v2.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -536,7 +541,7 @@ int main() {
         setenv("TQLLM_DS41_NVFP4", "1", 1);
         setenv("TQLLM_DS41_EXPERT_SLOTS", "6", 1);
         const std::vector<uint32_t> prm = {0, 3, 7, 11};
-        const size_t vocab = 64;
+        const size_t vocab = 32;
 
         auto ref_eng = tqllm::make_deepseek41_engine(q_path, "", 64);
         std::vector<uint32_t> ref_out(40);
@@ -581,6 +586,96 @@ int main() {
     unsetenv("TQLLM_DS41_EXPERT_SLOTS");
 
     std::filesystem::remove_all(dir);
+    if (const char * b = std::getenv("TQLLM_DS41_BENCH")) {
+        if (std::atoi(b) != 0) {
+            cudaStream_t s = nullptr;
+            cudaStreamCreate(&s);
+            cublasHandle_t cublas = nullptr;
+            cublasCreate(&cublas);
+            cublasSetStream(cublas, s);
+            cudaEvent_t ev0, ev1;
+            cudaEventCreate(&ev0);
+            cudaEventCreate(&ev1);
+            auto time_ms = [&](int reps, auto && fn) {
+                for (int i = 0; i < 3; ++i) fn();
+                cudaEventRecord(ev0, s);
+                for (int i = 0; i < reps; ++i) fn();
+                cudaEventRecord(ev1, s);
+                cudaEventSynchronize(ev1);
+                float ms = 0.f;
+                cudaEventElapsedTime(&ms, ev0, ev1);
+                return double(ms) / reps;
+            };
+            struct Shape { const char * name; int rows, cols; };
+            const Shape shapes[] = {
+                {"q_b (32768x1280)", 32768, 1280},
+                {"wo_a (1024x4096)", 1024, 4096},
+                {"wo_b (5120x8192)", 5120, 8192},
+                {"shexp (2304x5120)", 2304, 5120},
+            };
+            const tqllm::WeightFormat * nvf4_wf = tqllm::weight_format(1018);
+            __half * xh = nullptr, * wh = nullptr, * wdq = nullptr;
+            float * y = nullptr;
+            cudaMalloc(&xh, size_t(128) * 8192 * sizeof(__half));
+            cudaMalloc(&wh, size_t(32768) * 1280 * sizeof(__half));
+            cudaMalloc(&wdq, size_t(5120) * 8192 * sizeof(__half));
+            cudaMalloc(&y, size_t(128) * 32768 * sizeof(float));
+            cudaMemsetAsync(xh, 0, size_t(128) * 8192 * sizeof(__half), s);
+            cudaMemsetAsync(wh, 0, size_t(32768) * 1280 * sizeof(__half), s);
+            std::printf("\n--- NVF4T Dense GEMV/GEMM Benchmark (ms per 1 call) ---\n");
+            for (const auto & sh : shapes) {
+                void * p = nullptr, * aux = nullptr;
+                cudaMalloc(&p, size_t(sh.rows) * sh.cols / 2);
+                cudaMalloc(&aux, size_t(sh.rows) * (sh.cols / 16 + 4));
+                tqllm_cuda::nvf4_quantize_h(wh, sh.rows, sh.cols, static_cast<uint8_t *>(p), aux, s);
+                tqllm::Mat m{p, 1018, sh.rows, sh.cols, aux, nvf4_wf};
+                tqllm::tile_dense(m, s);
+                std::printf("%-18s:", sh.name);
+                for (int n : {1, 8, 16, 32, 92, 128}) {
+                    double t_mv = time_ms(20, [&] { m.fmt->matvec_f32(m, xh, y, n, s); });
+                    double t_gm = (n > 8) ? time_ms(20, [&] { m.fmt->gemm_f32(m, xh, y, n, s); }) : 0.0;
+                    double t_cb = (n > 8) ? time_ms(20, [&] {
+                        m.fmt->dequant_h(m, wdq, s);
+                        const float one = 1.f, zero = 0.f;
+                        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, sh.rows, n, sh.cols, &one, wdq, CUDA_R_16F, sh.cols,
+                                     xh, CUDA_R_16F, sh.cols, &zero, y, CUDA_R_32F, sh.rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    }) : 0.0;
+                    if (n <= 8) std::printf(" n=%d mv=%.3f", n, t_mv);
+                    else std::printf(" | n=%d mv=%.3f gemm=%.3f cb=%.3f", n, t_mv, t_gm, t_cb);
+                }
+                std::printf("\n");
+                cudaFree(p); cudaFree(aux);
+            }
+            float * dq = nullptr, * dwkv = nullptr, * dckv = nullptr, * dsnk = nullptr, * do_out = nullptr;
+            int32_t * d_tk = nullptr;
+            cudaMalloc(&dq, size_t(128) * 64 * 512 * sizeof(float));
+            cudaMalloc(&dwkv, size_t(128) * 512 * sizeof(float));
+            cudaMalloc(&dckv, size_t(512) * 512 * sizeof(float));
+            cudaMalloc(&dsnk, size_t(64) * sizeof(float));
+            cudaMalloc(&do_out, size_t(128) * 64 * 512 * sizeof(float));
+            cudaMalloc(&d_tk, size_t(128) * 512 * sizeof(int32_t));
+            cudaMemsetAsync(dq, 0, size_t(128) * 64 * 512 * sizeof(float), s);
+            cudaMemsetAsync(dwkv, 0, size_t(128) * 512 * sizeof(float), s);
+            cudaMemsetAsync(dckv, 0, size_t(512) * 512 * sizeof(float), s);
+            cudaMemsetAsync(dsnk, 0, size_t(64) * sizeof(float), s);
+            cudaMemsetAsync(d_tk, 0, size_t(128) * 512 * sizeof(int32_t), s);
+            const double att1 = time_ms(30, [&] {
+                tqllm_cuda::ds41_sparse_attn_sink(dq, dwkv, dckv, d_tk, dsnk, 200, 128, 512, 64, 100, do_out, s);
+            });
+            const double att16 = time_ms(30, [&] {
+                tqllm_cuda::ds41_sparse_attn_sink_batch(dq, dwkv, dq, dckv, d_tk, 512, dsnk, 200, 16, 128, 512, 64, 2, do_out, s);
+            });
+            const double att92 = time_ms(30, [&] {
+                tqllm_cuda::ds41_sparse_attn_sink_batch(dq, dwkv, dq, dckv, d_tk, 512, dsnk, 128, 92, 128, 512, 64, 2, do_out, s);
+            });
+            std::printf("sparse_attn (1 layer, M~228): n=1 %.3f ms | n=16 %.3f ms | n=92 %.3f ms\n", att1, att16, att92);
+            cudaFree(dq); cudaFree(dwkv); cudaFree(dckv); cudaFree(dsnk); cudaFree(do_out); cudaFree(d_tk);
+            cudaFree(xh); cudaFree(wh); cudaFree(wdq); cudaFree(y);
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+            cublasDestroy(cublas);
+            cudaStreamDestroy(s);
+        }
+    }
     if (failures) {
         std::cerr << failures << " failure(s)\n";
         return 1;
