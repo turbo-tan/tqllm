@@ -631,7 +631,9 @@ int main(int argc, char ** argv) {
         // the dequantised weight scratch and one pass of activations), so the fit leaves that much free on top of -fitt
         std::vector<tqllm::TqSenseMode> tq_modes;
         if (model_path.size() > 5 && model_path.compare(model_path.size() - 5, 5, ".gguf") == 0) {
-            const auto gf = tqllm::gguf_open(model_path);
+            // header first: only a tqSense file needs the tensor table (an RCO type-42 GGUF has none of its keys, #225)
+            const auto gf = tqllm::is_tqsense(tqllm::gguf_open(model_path, tqllm::GgufDialect::Metadata))
+                                ? tqllm::gguf_open(model_path) : tqllm::GgufFile{};
             tq_modes = tqllm::tqsense_modes(gf);
             uint64_t bytes = 0;
             for (const auto & m : tq_modes) {
@@ -899,11 +901,12 @@ int main(int argc, char ** argv) {
                 return std::filesystem::is_directory(p) || p.extension() == ".gguf" || p.extension() == ".fitq";
             };
             auto open_fallback = [](const std::filesystem::path & p) {
-                return p.extension() == ".gguf" ? tqllm::gguf_open_shard(p.string()) : tqllm::gguf_open(p.string());
+                return p.extension() == ".gguf" ? tqllm::gguf_open_shard(p.string(), tqllm::GgufDialect::Metadata)
+                                                 : tqllm::gguf_open(p.string(), tqllm::GgufDialect::Metadata);
             };
             const bool own = metadata(model_path);
             if (own || metadata(tokenizer_path)) {
-                const auto g = own ? tqllm::gguf_open(model_path) : open_fallback(tokenizer_path);
+                const auto g = own ? tqllm::gguf_open(model_path, tqllm::GgufDialect::Metadata) : open_fallback(tokenizer_path);
                 if (const auto it = g.kv.find("tokenizer.chat_template"); it != g.kv.end()) src = it->second.str;
             }
             if (src.empty() && own && tokenizer_path != model_path && metadata(tokenizer_path)) {

@@ -79,7 +79,7 @@ void Tokenizer::load_gguf(const std::string & path) {
     static const std::tuple<uint32_t, uint32_t, uint8_t> ranges[] = {
 #include "unicode_ranges.inc"
     };
-    const auto g = gguf_open(path);
+    const auto g = gguf_open(path, GgufDialect::Metadata);  // key/values only: RCO type-42 tensors are not read (#225)
     auto key = [&](const char * k) -> const GgufValue & {
         const auto it = g.kv.find(k);
         if (it == g.kv.end()) throw std::runtime_error(std::string("GGUF has no ") + k + ": " + path);
