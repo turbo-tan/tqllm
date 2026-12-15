@@ -15,6 +15,10 @@ flags:
     kind: user
     default: "-"
     doc: "N: Vulkan builds use physical device N (vulkaninfo order) instead of the first discrete GPU"
+  - name: TQLLM_VK_EXPERT_SLOTS
+    kind: user
+    default: "-"
+    doc: "N: Vulkan qwen4exp keeps at most N routed experts per layer on the card (default: what the card has left)"
   - name: TQLLM_DEBUG
     kind: debug
     default: "off"

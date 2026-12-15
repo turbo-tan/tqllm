@@ -1,0 +1,694 @@
+// The Vulkan Qwen4 engine (qwen4exp GGUF: Flash-Next / Qwen4-35B-A3B): one token a step, greedy head on the card.
+// Residual = 4 hyper-connection streams x hidden (stream-major, FP32). Every layer: hc norm -> down+inject -> silu(low / C)
+// -> up -> sigmoid mix -> GDN or gated attention -> combine; the same around the MoE. Layer 1 adds the hashed n-gram
+// (PLE) branch first. Routed experts run on the card from a per-layer slot pool (least recently used slots replaced,
+// misses copied from the mapped file at the routing readback); everything else is resident. Attention is dense: exact up
+// to the indexer's token budget (qwen4exp.attention.indexer.top_k, 2048), refused beyond it. No MTP layer, no prefill
+// batching (a prompt is stepped token by token), greedy or host top-16 sampling.
+// Each step is layers + 1 recorded graphs: graph l = the experts of layer l - 1 + layer l up to its router (the router
+// logits land in host memory); the host routes, uploads misses and writes the slot table and weights between graphs.
+#include "engine_vulkan.hpp"
+#include "dequant.hpp"
+#include "gguf.hpp"
+#include "gguf_mapped.hpp"
+#include "vk_device.hpp"
+#include "vk_iq.hpp"
+#include "vk_layout.hpp"
+#include "token_sampling.hpp"
+#include "../../models/qwen/qwen4exp/qwen4exp.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+
+namespace tqllm {
+namespace {
+using vk::Arg;
+using vk::Buffer;
+using vk::Graph;
+
+const char * mat_suffix(uint32_t t) {
+    switch (t) {
+        case GGML_F32: return "f32";
+        case GGML_BF16: return "bf16";
+        case GGML_Q8_0: return "q8_0";
+        case GGML_Q4_K: return "q4_k";
+        case GGML_Q5_K: return "q5_k";
+        case GGML_Q6_K: return "q6_k";
+        default: return nullptr;
+    }
+}
+// bytes of one row in the file; words of one row as the shaders index it (32-bit for Q4_K / Q5_K / F32, else 16-bit)
+size_t row_bytes(uint32_t t, uint32_t cols) {
+    switch (t) {
+        case GGML_F32: return size_t(cols) * 4;
+        case GGML_BF16: return size_t(cols) * 2;
+        case GGML_Q8_0: return size_t(cols) / 32 * 34;
+        case GGML_Q4_K: return size_t(cols) / 256 * 144;
+        case GGML_Q5_K: return size_t(cols) / 256 * 176;
+        case GGML_Q6_K: return size_t(cols) / 256 * 210;
+        default: return size_t(cols) / 256 * vk::iq_block_bytes(t);
+    }
+}
+uint32_t row_words(uint32_t t, uint32_t cols) {
+    const size_t b = row_bytes(t, cols);
+    return uint32_t(t == GGML_F32 || t == GGML_Q4_K || t == GGML_Q5_K ? b / 4 : b / 2);
+}
+std::string expert_suffix(uint32_t t) { return vk::iq_type(t) ? vk::iq_suffix(t) : std::string(mat_suffix(t) ? mat_suffix(t) : "?"); }
+
+struct Mat {
+    Buffer buf;
+    uint32_t type = 0, cols = 0, rows = 0, words = 0;
+    uint32_t scales_word = 0, d_word = 0;  // Q6_K / Q8_0 split layouts (vk_layout.hpp)
+};
+struct ExpertPart { uint32_t type = 0, cols = 0, rows = 0; size_t bytes = 0, at = 0; };
+struct Layer {
+    bool attention = false;
+    Buffer hc_attn_norm, hc_ffn_norm;
+    Mat attn_di, attn_up, ffn_di, ffn_up;
+    // attention
+    Mat q, k, v, o;
+    Buffer q_norm, k_norm, kc, vc;
+    // Gated DeltaNet: qkv rows then z rows; beta rows then alpha rows
+    Mat qkvz, ba, out;
+    Buffer conv_w, a, dt_bias, ssm_norm, hist, state;
+    // MoE: router rows then the shared-expert gate row (F32); shared expert; routed experts in the slot pool
+    Mat router, sh_gate, sh_up, sh_down;
+    ExpertPart part[3];  // gate, up, down
+    size_t slot_bytes = 0;
+    int slots = 0;
+    Buffer pool, table, weights;  // table: 24 slot bases (gate[8], up[8], down[8]); weights: 8 route weights + shared logit
+    std::vector<int> slot_of, expert_in, stamp;
+    // PLE (one layer)
+    bool ple = false;
+    Mat ple_key, ple_value;
+    Buffer ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv, ple_ring;
+};
+
+class VulkanQwen4 final : public Engine {
+public:
+    VulkanQwen4(const std::string & path, uint32_t context) : map_(path) {
+        const GgufFile & f = map_.file();
+        cfg_ = qwen4exp_config(f);
+        auto meta = [&](const std::string & key) {
+            const double v = f.num("qwen4exp." + key);
+            if (!std::isfinite(v) || v <= 0 || v != std::floor(v)) throw std::invalid_argument("invalid qwen4exp metadata: " + key);
+            return int(v);
+        };
+        const int blocks = meta("block_count");
+        const int nextn = int(f.num("qwen4exp.nextn_predict_layers", 0));
+        layers_ = blocks - nextn;
+        hidden_ = meta("embedding_length"); hc_ = cfg_.hc; low_ = cfg_.hc_low_rank;
+        experts_ = cfg_.experts; topk_ = cfg_.topk; eff_ = cfg_.expert_ff; sff_ = cfg_.shared_ff;
+        heads_ = meta("attention.head_count"); kv_heads_ = meta("attention.head_count_kv");
+        hd_ = meta("attention.key_length"); rot_ = meta("rope.dimension_count");
+        kh_ = meta("ssm.group_count"); vh_ = meta("ssm.time_step_rank"); dk_ = meta("ssm.state_size");
+        dv_ = meta("ssm.inner_size") / vh_; conv_ = meta("ssm.conv_kernel");
+        eps_ = float(f.num("qwen4exp.attention.layer_norm_rms_epsilon"));
+        theta_ = float(f.num("qwen4exp.rope.freq_base"));
+        budget_ = cfg_.index_topk > 0 ? uint32_t(cfg_.index_topk) : 2048;
+        if (hd_ > 256 || heads_ % kv_heads_ || rot_ > hd_ || rot_ % 2 || dk_ != 128 || dv_ != 128 || vh_ % kh_ || conv_ < 2 ||
+            hidden_ % 256 || sff_ % 256 || eff_ % 256 || topk_ > 8 || hc_ < 1)
+            throw std::invalid_argument("not built for Vulkan: qwen4exp dimensions outside the shaders' limits");
+        const auto rec = f.kv.find("qwen4exp.attention.recurrent_layers");
+        const auto & emb = f.tensors.at("token_embd.weight");
+        vocab_ = uint32_t(emb.ne.at(1));
+        embed_type_ = emb.type;
+        eos_ = uint32_t(f.num("tokenizer.ggml.eos_token_id"));
+        for (const char * k : {"tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"})
+            if (f.has(k)) stop_ids_.push_back(uint32_t(f.num(k)));
+        context_ = context ? context : 2048;
+        if (context_ > budget_)
+            throw std::invalid_argument("not built for Vulkan: context " + std::to_string(context_) + " beyond the attention indexer's "
+                                        "token budget " + std::to_string(budget_) + " (dense attention only)");
+        width_ = uint32_t(2 * kh_ * dk_ + vh_ * dv_);
+        const uint32_t H = uint32_t(hidden_), HC = H * uint32_t(hc_);
+        tables_ = dev_.device_buffer(vk::iq_tables().size() * 4);
+        { const auto t = vk::iq_tables(); dev_.upload(tables_, 0, t.data(), t.size() * 4); }
+
+        head_ = matrix("output.weight", H, vocab_);
+        out_hc_norm_ = vector("output_hc_norm.weight", HC);
+        out_di_ = matrix("output_hc_down.weight", HC, uint32_t(low_));
+        out_up_ = matrix("output_hc_up.weight", uint32_t(low_), HC);
+        L_.resize(size_t(layers_));
+        const int ple_layer = cfg_.ple_layers.empty() ? -1 : cfg_.ple_layers[0];
+        for (int l = 0; l < layers_; ++l) {
+            auto & L = L_[size_t(l)];
+            const std::string p = "blk." + std::to_string(l) + ".";
+            L.attention = rec != f.kv.end() && size_t(l) < rec->second.arr.size() ? rec->second.arr[size_t(l)] == 0
+                                                                                  : f.tensors.count(p + "attn_q.weight") > 0;
+            L.hc_attn_norm = vector(p + "hc_attn_norm.weight", HC);
+            L.hc_ffn_norm = vector(p + "hc_ffn_norm.weight", HC);
+            L.attn_di = matrix(p + "hc_attn_down_inject.weight", HC, uint32_t(low_ + hc_));
+            L.attn_up = matrix(p + "hc_attn_up.weight", uint32_t(low_), HC);
+            L.ffn_di = matrix(p + "hc_ffn_down_inject.weight", HC, uint32_t(low_ + hc_));
+            L.ffn_up = matrix(p + "hc_ffn_up.weight", uint32_t(low_), HC);
+            if (L.attention) {
+                L.q = matrix(p + "attn_q.weight", H, uint32_t(2 * heads_ * hd_));
+                L.k = matrix(p + "attn_k.weight", H, uint32_t(kv_heads_ * hd_));
+                L.v = matrix(p + "attn_v.weight", H, uint32_t(kv_heads_ * hd_));
+                L.o = matrix(p + "attn_output.weight", uint32_t(heads_ * hd_), H);
+                L.q_norm = vector(p + "attn_q_norm.weight", size_t(hd_));
+                L.k_norm = vector(p + "attn_k_norm.weight", size_t(hd_));
+                const size_t kv = size_t(context_) * kv_heads_ * hd_ * 2;
+                L.kc = dev_.device_buffer(kv); L.vc = dev_.device_buffer(kv);
+                dev_.fill_zero(L.kc); dev_.fill_zero(L.vc);
+            } else {
+                L.qkvz = matrix(p + "attn_qkv_gate.weight", H, width_ + uint32_t(vh_ * dv_));
+                L.ba = matrix(p + "ssm_beta_alpha.weight", H, uint32_t(2 * vh_));
+                L.out = matrix(p + "ssm_out.weight", uint32_t(vh_ * dv_), H);
+                L.conv_w = vector(p + "ssm_conv1d.weight", size_t(conv_) * width_);
+                L.a = vector(p + "ssm_a", size_t(vh_));
+                L.dt_bias = vector(p + "ssm_dt.bias", size_t(vh_));
+                L.ssm_norm = vector(p + "ssm_norm.weight", size_t(dv_));
+                L.hist = dev_.device_buffer(size_t(conv_ - 1) * width_ * 4);
+                L.state = dev_.device_buffer(size_t(vh_) * dv_ * dk_ * 4);
+            }
+            L.router = router(p, H);
+            L.sh_gate = matrix(p + "ffn_gate_shexp.weight", H, uint32_t(sff_));
+            L.sh_up = matrix(p + "ffn_up_shexp.weight", H, uint32_t(sff_));
+            L.sh_down = matrix(p + "ffn_down_shexp.weight", uint32_t(sff_), H);
+            const char * parts[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+            for (int k = 0; k < 3; ++k) {
+                const auto & t = f.tensors.at(p + parts[k]);
+                auto & e = L.part[k];
+                e.type = t.type; e.cols = uint32_t(t.ne.at(0)); e.rows = uint32_t(t.ne.at(1));
+                if (t.ne.at(2) != uint64_t(experts_) || e.cols != uint32_t(k < 2 ? H : eff_) || e.rows != uint32_t(k < 2 ? eff_ : H))
+                    throw std::invalid_argument("qwen4exp expert shape: " + p + parts[k] + " " + gguf_shape_string(t));
+                if (!vk::iq_type(t.type) && !mat_suffix(t.type))
+                    throw std::invalid_argument("not built for Vulkan: " + p + parts[k] + " has weight type " + std::to_string(t.type));
+                e.bytes = row_bytes(e.type, e.cols) * e.rows;
+                e.at = L.slot_bytes;
+                L.slot_bytes += (e.bytes + 255) / 256 * 256;
+            }
+            L.table = dev_.host_buffer(24 * 4);
+            L.weights = dev_.host_buffer(16 * 4);
+            if (l == ple_layer) ple_layer_init(L, p);
+        }
+        // activations
+        auto act = [&](size_t n) { return dev_.device_buffer(n * 4); };
+        res_ = act(HC); nrm_ = act(HC); hy_ = act(size_t(low_ + hc_)); hl_ = act(HC); mix_ = act(H); blk_ = act(H);
+        qg_ = act(size_t(2 * heads_ * hd_)); kb_ = act(size_t(kv_heads_ * hd_)); vb_ = act(size_t(kv_heads_ * hd_)); ao_ = act(size_t(heads_ * hd_));
+        qkvz_ = act(width_ + size_t(vh_ * dv_)); filt_ = act(width_); ba_ = act(size_t(2 * vh_)); go_ = act(size_t(vh_ * dv_));
+        sg_ = act(size_t(sff_)); su_ = act(size_t(sff_)); sd_ = act(H);
+        eg_ = act(size_t(8) * eff_); eu_ = act(size_t(8) * eff_); ey_ = act(size_t(8) * H);
+        logits_ = act(vocab_);
+        parts_ = (vocab_ + kSpan - 1) / kSpan;
+        pv_ = act(parts_); pi_ = act(parts_);
+        chunks_ = (context_ + 127) / 128;
+        part_ = act(size_t(heads_) * chunks_ * (2 + hd_));
+        result_ = dev_.host_buffer(16);
+        step_in_ = dev_.host_buffer(16);
+        rlog_ = dev_.host_buffer(size_t(experts_ + 1) * 4);
+        emb_in_ = dev_.host_buffer(size_t(H) * 4);
+        if (ple_layer >= 0) {
+            ple_in_ = dev_.host_buffer(size_t(cfg_.ple_dim) * 4);
+            pk_ = act(HC); pkn_ = act(HC); pqn_ = act(HC); pval_ = act(H); pgate_ = act(HC); pgn_ = act(HC);
+            ple_hist_ = std::make_unique<PleTokenHistory>(cfg_.ple, size_t(context_) + 8);
+            ngram_ = &f.tensors.at("per_layer_token_embd.weight");
+            ngram_dim_ = uint32_t(ngram_->ne.at(0));
+            if (ngram_->type != GGML_Q8_0 && ngram_->type != GGML_BF16 && ngram_->type != GGML_F32)
+                throw std::invalid_argument("not built for Vulkan: n-gram table type " + std::to_string(ngram_->type));
+            if (ngram_dim_ * cfg_.ple.offsets.size() != size_t(cfg_.ple_dim))
+                throw std::invalid_argument("qwen4exp: n-gram row width x heads != PLE dim");
+        }
+        plan_slots();
+        reset_state();
+        note = "Vulkan " + dev_.name() + ", experts on the card (" + std::to_string(L_[0].slots) + " slots / layer)";
+    }
+
+    uint32_t step(uint32_t token, uint32_t pos, bool sample, float *) override {
+        if (pos >= context_) throw std::out_of_range("position beyond the context");
+        if (token >= vocab_) throw std::out_of_range("token id beyond the vocabulary");
+        if (pos == 0) reset_state();
+        const uint32_t in[2] = {token, pos};
+        std::memcpy(step_in_.mapped, in, sizeof(in));
+        // embedding row (host) and, for the PLE layer, the hashed n-gram rows of this token
+        dequantize_host(embed_type_, map_.tensor("token_embd.weight").data + row_bytes(embed_type_, uint32_t(hidden_)) * token,
+                        static_cast<float *>(emb_in_.mapped), hidden_);
+        if (ple_hist_) {
+            const auto rows = ple_hist_->append(int32_t(token));
+            const auto bytes = map_.tensor("per_layer_token_embd.weight");
+            const size_t rb = row_bytes(ngram_->type, ngram_dim_);
+            float * out = static_cast<float *>(ple_in_.mapped);
+            for (size_t h = 0; h < rows.size(); ++h)
+                dequantize_host(ngram_->type, bytes.data + rb * size_t(rows[h]), out + h * ngram_dim_, ngram_dim_);
+        }
+        if (graphs_.empty())
+            for (int l = 0; l <= layers_; ++l) graphs_.push_back(record(l));
+        for (int l = 0; l <= layers_; ++l) {
+            graphs_[size_t(l)]->run();
+            if (l < layers_) route(L_[size_t(l)]);
+        }
+        if (!sample) return 0;
+        uint32_t next;
+        std::memcpy(&next, result_.mapped, 4);
+        return next;
+    }
+    bool prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos) override {
+        if (pos + tokens.size() > context_) throw std::out_of_range("prefill beyond the context");
+        for (size_t i = 0; i < tokens.size(); ++i) step(tokens[i], pos + uint32_t(i), false, nullptr);
+        return true;
+    }
+    bool incremental() const override { return true; }
+    void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence) override {
+        sp_.temperature = temperature; sp_.top_p = top_p; sp_.top_k = top_k; sp_.seed = seed; sp_.presence = presence;
+        rng_.seed(seed);
+    }
+    void set_penalties(float repeat, float frequency) override { sp_.repeat = repeat; sp_.frequency = frequency; }
+    void set_ignore_eos(bool on) override { ignore_eos_ = on; }
+    void set_first_token_hook(std::function<void()> hook) override { first_hook_ = std::move(hook); }
+    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override {
+        if (prompt.empty()) throw std::invalid_argument("empty prompt");
+        if (prompt.size() + count > context_) throw std::runtime_error("request exceeds context capacity");
+        const auto t0 = std::chrono::steady_clock::now();
+        out_.clear();
+        if (prompt.size() > 1) prefill_state(std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), 0);
+        pos_ = uint32_t(prompt.size()) - 1;
+        count_ = count;
+        out_.push_back(next_token(prompt.back()));
+        if (first_hook_) first_hook_();
+        const auto t1 = std::chrono::steady_clock::now();
+        prefill_us_ = uint64_t(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        decode_start_ = t1;
+        steps_ = 1;
+    }
+    bool spec_advance() override {
+        if (out_.empty() || out_.size() >= count_ || (!ignore_eos_ && (out_.back() == eos_ || is_stop(out_.back())))) return false;
+        out_.push_back(next_token(out_.back()));
+        ++steps_;
+        return out_.size() < count_;
+    }
+    const std::vector<uint32_t> & spec_tokens(int) const override { return out_; }
+    std::vector<uint32_t> spec_finish(uint64_t * stats) override {
+        if (stats) {
+            stats[0] = steps_; stats[1] = 0; stats[2] = 0;
+            stats[3] = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - decode_start_).count());
+            stats[4] = prefill_us_;
+        }
+        return std::move(out_);
+    }
+    void synchronize() override {}
+    uint32_t layers() const override { return uint32_t(layers_); }
+    uint32_t hidden() const override { return uint32_t(hidden_); }
+    uint32_t vocab() const override { return vocab_; }
+    uint32_t eos() const override { return eos_; }
+    uint32_t context() const override { return context_; }
+    std::string kernels() const override { return "vulkan(" + dev_.name() + ", subgroup " + std::to_string(dev_.subgroup()) + ")"; }
+    size_t kv_token_bytes() const override {
+        size_t n = 0;
+        for (const auto & L : L_) n += L.attention ? size_t(kv_heads_) * hd_ * 2 * 2 : 0;
+        return n;
+    }
+    size_t kv_device_bytes() const override { return kv_token_bytes() * context_; }
+    std::vector<float> last_logits() {
+        std::vector<float> v(vocab_);
+        dev_.download(logits_, 0, v.data(), v.size() * 4);
+        return v;
+    }
+    double hit_rate() const { return picks_ ? double(hits_) / double(picks_) : 0.0; }
+
+private:
+    static constexpr uint32_t kSpan = 8192;
+    SamplingParams sp_;
+    std::mt19937_64 rng_{0};
+    bool ignore_eos_ = false;
+    std::function<void()> first_hook_;
+    std::vector<uint32_t> out_;
+    uint32_t pos_ = 0, count_ = 0;
+    uint64_t steps_ = 0, prefill_us_ = 0, hits_ = 0, picks_ = 0, clock_ = 0;
+    std::chrono::steady_clock::time_point decode_start_;
+    std::vector<uint32_t> stop_ids_;
+    bool is_stop(uint32_t t) const { return std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end(); }
+    uint32_t next_token(uint32_t token) {
+        const uint32_t greedy = step(token, pos_++, true, nullptr);
+        if (sp_.temperature <= 0.f) return greedy;
+        const auto l = last_logits();
+        std::vector<uint32_t> ids(l.size());
+        std::iota(ids.begin(), ids.end(), 0u);
+        std::partial_sort(ids.begin(), ids.begin() + 16, ids.end(), [&](uint32_t a, uint32_t b) { return l[a] > l[b]; });
+        float top[16];
+        for (int i = 0; i < 16; ++i) top[i] = l[ids[size_t(i)]];
+        return draw(top_dist(top, ids.data(), sp_, out_), rng_);
+    }
+
+    vk::Device dev_;
+    MappedGguf map_;
+    Qwen4ExpConfig cfg_;
+    int layers_, hidden_, hc_, low_, experts_, topk_, eff_, sff_, heads_, kv_heads_, hd_, rot_, kh_, vh_, dk_, dv_, conv_;
+    uint32_t vocab_, eos_, context_, width_, budget_, parts_ = 0, chunks_ = 0, embed_type_ = 0;
+    float eps_, theta_;
+    Buffer tables_;
+    Mat head_, out_di_, out_up_;
+    Buffer out_hc_norm_;
+    std::vector<Layer> L_;
+    Buffer res_, nrm_, hy_, hl_, mix_, blk_, qg_, kb_, vb_, ao_, qkvz_, filt_, ba_, go_, sg_, su_, sd_, eg_, eu_, ey_;
+    Buffer logits_, pv_, pi_, part_, result_, step_in_, rlog_, emb_in_;
+    // PLE
+    std::unique_ptr<PleTokenHistory> ple_hist_;
+    const GgufTensor * ngram_ = nullptr;
+    uint32_t ngram_dim_ = 0;
+    Buffer ple_in_, pk_, pkn_, pqn_, pval_, pgate_, pgn_;
+    std::vector<std::unique_ptr<Graph>> graphs_;
+
+    // ---- loading ----
+    Mat matrix(const std::string & name, uint32_t cols, uint32_t rows) {
+        const auto & t = map_.file().tensors.at(name);
+        if (t.ne.size() != 2 || t.ne[0] != cols || t.ne[1] != rows)
+            throw std::invalid_argument("qwen4exp tensor shape: " + name + " " + gguf_shape_string(t));
+        if (!vk::iq_type(t.type) && !mat_suffix(t.type))
+            throw std::invalid_argument("not built for Vulkan: " + name + " has weight type " + std::to_string(t.type));
+        if (vk::iq_type(t.type) && cols % 256) throw std::invalid_argument("not built for Vulkan: " + name + " columns");
+        Mat m;
+        m.type = t.type; m.cols = cols; m.rows = rows; m.words = row_words(t.type, cols);
+        const auto bytes = map_.tensor(name);
+        if (t.type == GGML_Q8_0) {
+            const size_t blocks = size_t(rows) * cols / 32;
+            const auto q8 = vk::q8_split(reinterpret_cast<const unsigned char *>(bytes.data), blocks);
+            m.d_word = vk::q8_d_word(blocks);
+            m.buf = dev_.device_buffer(q8.size());
+            dev_.upload(m.buf, 0, q8.data(), q8.size());
+            return m;
+        }
+        if (t.type == GGML_Q6_K) {
+            const size_t blocks = size_t(rows) * cols / 256;
+            const auto split = vk::q6k_split(reinterpret_cast<const unsigned char *>(bytes.data), blocks);
+            vk::q6k_regions(blocks, m.scales_word, m.d_word);
+            m.buf = dev_.device_buffer(split.size());
+            dev_.upload(m.buf, 0, split.data(), split.size());
+            return m;
+        }
+        m.buf = dev_.device_buffer((bytes.size + 3) / 4 * 4);
+        dev_.upload(m.buf, 0, bytes.data, bytes.size);
+        return m;
+    }
+    // router rows (F32) then the shared-expert gate row, one F32 matrix
+    Mat router(const std::string & p, uint32_t H) {
+        const auto & r = map_.file().tensors.at(p + "ffn_gate_inp.weight");
+        const auto & s = map_.file().tensors.at(p + "ffn_gate_inp_shexp.weight");
+        if (r.type != GGML_F32 || s.type != GGML_F32 || r.ne.at(0) != H || r.ne.at(1) != uint64_t(experts_))
+            throw std::invalid_argument("qwen4exp router shape / type: " + p);
+        Mat m;
+        m.type = GGML_F32; m.cols = H; m.rows = uint32_t(experts_ + 1); m.words = H;
+        m.buf = dev_.device_buffer(size_t(m.rows) * H * 4);
+        dev_.upload(m.buf, 0, map_.tensor(p + "ffn_gate_inp.weight").data, size_t(experts_) * H * 4);
+        dev_.upload(m.buf, size_t(experts_) * H * 4, map_.tensor(p + "ffn_gate_inp_shexp.weight").data, size_t(H) * 4);
+        return m;
+    }
+    Buffer vector(const std::string & name, size_t n) {
+        const auto & t = map_.file().tensors.at(name);
+        size_t count = 1;
+        for (auto d : t.ne) count *= size_t(d);
+        if (count != n || (t.type != GGML_F32 && t.type != GGML_F16 && t.type != GGML_BF16))
+            throw std::invalid_argument("qwen4exp vector shape / type: " + name);
+        std::vector<float> v(n);
+        dequantize_host(t.type, map_.tensor(name).data, v.data(), int64_t(n));
+        Buffer b = dev_.device_buffer(n * 4);
+        dev_.upload(b, 0, v.data(), n * 4);
+        return b;
+    }
+    void ple_layer_init(Layer & L, const std::string & p) {
+        const uint32_t H = uint32_t(hidden_), HC = H * uint32_t(hc_), D = uint32_t(cfg_.ple_dim);
+        L.ple = true;
+        L.ple_key = matrix(p + "ple_key.weight", D, HC);
+        L.ple_value = matrix(p + "ple_value.weight", D, H);
+        L.ple_norm_key = vector(p + "ple_norm_key.weight", HC);
+        L.ple_norm_query = vector(p + "ple_norm_query.weight", HC);
+        L.ple_norm_conv = vector(p + "ple_norm_conv.weight", HC);
+        L.ple_conv = vector(p + "ple_conv1d.weight", size_t(cfg_.ple_kernel) * HC);
+        L.ple_ring = dev_.device_buffer(size_t(cfg_.ple_kernel - 1) * cfg_.ple.ngram * HC * 4);
+    }
+    // the slot pools take what the card has left after the resident weights and a reserve
+    void plan_slots() {
+        const size_t heap = dev_.device_heap(), used = dev_.device_bytes(), reserve = size_t(384) << 20;
+        size_t per_expert = 0;
+        for (const auto & L : L_) per_expert += L.slot_bytes;
+        const size_t left = heap > used + reserve ? heap - used - reserve : 0;
+        int slots = int(std::min<size_t>(size_t(experts_), left / std::max<size_t>(per_expert, 1)));
+        if (const char * e = std::getenv("TQLLM_VK_EXPERT_SLOTS")) slots = std::min(slots, std::max(topk_, std::atoi(e)));
+        if (slots < topk_)
+            throw std::runtime_error("not built for this card: " + std::to_string(left >> 20) + " MiB left for experts, a layer needs " +
+                                     std::to_string(topk_) + " slots of " + std::to_string(per_expert >> 10) + " KiB (all layers)");
+        for (auto & L : L_) {
+            L.slots = slots;
+            L.pool = dev_.device_buffer(L.slot_bytes * size_t(slots));
+            L.slot_of.assign(size_t(experts_), -1);
+            L.expert_in.assign(size_t(slots), -1);
+            L.stamp.assign(size_t(slots), 0);
+        }
+    }
+    void reset_state() {
+        for (auto & L : L_)
+            if (!L.attention) { dev_.fill_zero(L.hist); dev_.fill_zero(L.state); }
+        if (ple_hist_) ple_hist_->reset();
+    }
+
+    // ---- routing (host, between graphs): softmax top-k over the router logits, renormalised; misses uploaded ----
+    void route(Layer & L) {
+        const float * lg = static_cast<const float *>(rlog_.mapped);
+        float mx = lg[0];
+        for (int e = 1; e < experts_; ++e) mx = std::max(mx, lg[e]);
+        std::vector<int> ids(static_cast<size_t>(experts_));
+        std::iota(ids.begin(), ids.end(), 0);
+        std::partial_sort(ids.begin(), ids.begin() + topk_, ids.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
+        double sum = 0;
+        float w[8];
+        for (int k = 0; k < topk_; ++k) sum += (w[k] = std::exp(lg[ids[size_t(k)]] - mx));
+        float * wout = static_cast<float *>(L.weights.mapped);
+        for (int k = 0; k < 8; ++k) wout[k] = k < topk_ ? float(w[k] / sum) : 0.f;
+        wout[8] = lg[experts_];
+        uint32_t * table = static_cast<uint32_t *>(L.table.mapped);
+        ++clock_;
+        for (int k = 0; k < 8; ++k) {
+            const int e = ids[size_t(k < topk_ ? k : 0)];
+            int s = L.slot_of[size_t(e)];
+            ++picks_;
+            if (s >= 0) ++hits_;
+            else {
+                // least recently used slot that no pick of this token holds
+                s = 0;
+                for (int i = 1; i < L.slots; ++i) if (L.stamp[size_t(i)] < L.stamp[size_t(s)]) s = i;
+                if (L.expert_in[size_t(s)] >= 0) L.slot_of[size_t(L.expert_in[size_t(s)])] = -1;
+                L.expert_in[size_t(s)] = e;
+                L.slot_of[size_t(e)] = s;
+                const std::string p = "blk." + std::to_string(&L - L_.data()) + ".";
+                const char * names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+                for (int i = 0; i < 3; ++i) {
+                    const auto b = map_.expert(p + names[i], uint64_t(e));
+                    dev_.upload(L.pool, size_t(s) * L.slot_bytes + L.part[i].at, b.data, L.part[i].bytes);
+                }
+            }
+            L.stamp[size_t(s)] = clock_;
+            for (int i = 0; i < 3; ++i) {
+                const auto & pt = L.part[i];
+                const bool w32 = pt.type == GGML_Q4_K || pt.type == GGML_Q5_K;
+                const size_t at = size_t(s) * L.slot_bytes + pt.at;
+                table[i * 8 + k] = uint32_t(w32 ? at / 4 : at / 2);
+            }
+        }
+    }
+
+    // ---- recording ----
+    void matvec(Graph & g, const Mat & m, const Arg & in, const Arg & out, bool accumulate) {
+        const uint32_t acc = accumulate ? 1u : 0u;
+        auto groups2 = [](uint32_t groups, uint32_t & gx, uint32_t & gy) { gx = groups <= 65535 ? groups : 32768; gy = (groups + gx - 1) / gx; };
+        uint32_t gx, gy;
+        if (m.type == GGML_Q6_K) {
+            const uint32_t per = m.cols >= 8192 ? 2 : 4;
+            groups2((m.rows + per - 1) / per, gx, gy);
+            const uint32_t push[5] = {m.cols, m.rows, m.scales_word, m.d_word, acc};
+            g.dispatch(dev_.pipeline("mvq6_r" + std::to_string(per)), {m.buf, in, out, m.buf}, push, sizeof(push), gx, gy);
+            return;
+        }
+        if (m.type == GGML_Q8_0) {
+            const uint32_t per = m.rows < 256 ? 1 : 2;
+            groups2((m.rows + per - 1) / per, gx, gy);
+            const uint32_t push[4] = {m.cols, m.rows, m.d_word, acc};
+            g.dispatch(dev_.pipeline("mvq8_r" + std::to_string(per)), {m.buf, in, out, m.buf}, push, sizeof(push), gx, gy);
+            return;
+        }
+        const uint32_t push[4] = {m.cols, m.rows, m.words, acc};
+        if (m.type == GGML_Q4_K || m.type == GGML_Q5_K) {
+            groups2((m.rows + 3) / 4, gx, gy);
+            g.dispatch(dev_.pipeline(std::string("mvk_") + mat_suffix(m.type) + "_r4"), {m.buf, in, out, m.buf}, push, sizeof(push), gx, gy);
+            return;
+        }
+        groups2(m.rows, gx, gy);
+        if (vk::iq_type(m.type))
+            g.dispatch(dev_.pipeline("matvec_" + vk::iq_suffix(m.type)), {m.buf, in, out, tables_}, push, sizeof(push), gx, gy);
+        else
+            g.dispatch(dev_.pipeline(std::string("matvec_") + mat_suffix(m.type)), {m.buf, in, out}, push, sizeof(push), gx, gy);
+    }
+    // the 8 picks of one expert matrix (i: gate, up, down) from the slot pool
+    void experts(Graph & g, Layer & L, int i, const Buffer & in, const Buffer & out, uint32_t x_stride) {
+        const auto & pt = L.part[i];
+        const uint32_t push[5] = {pt.cols, pt.rows, row_words(pt.type, pt.cols), 0u, x_stride};
+        g.dispatch(dev_.pipeline("mvx_" + expert_suffix(pt.type)), {L.pool, in, out, tables_, Arg(L.table, size_t(i) * 32, 32)}, push,
+                   sizeof(push), pt.rows, 1, uint32_t(topk_));
+    }
+    void q4op(Graph & g, const char * name, std::vector<Arg> args, uint32_t h, uint32_t c, uint32_t n, uint32_t groups) {
+        struct { uint32_t h, c, n; float eps; } push{h, c, n, eps_};
+        g.dispatch(dev_.pipeline(std::string("q4_") + name), args, &push, sizeof(push), groups);
+    }
+    void norm(Graph & g, const Buffer & in, const Buffer & out, const Buffer & w, uint32_t n, uint32_t segments, uint32_t in_stride,
+              uint32_t out_stride, uint32_t mode, float eps, float scale, size_t in_off = 0) {
+        struct { uint32_t n, in_stride, out_stride, mode; float eps, scale; uint32_t tok_in, tok_out; } push{
+            n, in_stride, out_stride, mode, eps, scale, 0, 0};
+        g.dispatch(dev_.pipeline("norm"), {Arg(in, in_off * 4, 0), Arg(out, in_off * 4, 0), w}, &push, sizeof(push), segments, 1);
+    }
+    void rope(Graph & g, const Buffer & x, uint32_t heads, uint32_t stride) {
+        struct { uint32_t heads, stride, rot; float log2_theta; } push{heads, stride, uint32_t(rot_), std::log2(theta_)};
+        g.dispatch(dev_.pipeline("rope"), {x, step_in_}, &push, sizeof(push), (heads * rot_ / 2 + 63) / 64);
+    }
+    // hc norm of the residual with `gamma`, then down + inject, silu(low / C), up, sigmoid mix into mix_ (inject left in hy_)
+    void hc_in(Graph & g, const Buffer & gamma, const Mat & di, const Mat & up, bool inject) {
+        const uint32_t H = uint32_t(hidden_), C = uint32_t(hc_), low = uint32_t(low_);
+        q4op(g, "hc_norm", {res_, gamma, nrm_}, H, C, 0, C); g.barrier();
+        matvec(g, di, nrm_, hy_, false); g.barrier();
+        q4op(g, "hc_low", {hy_}, H, C, low, (low + 255) / 256); g.barrier();
+        matvec(g, up, Arg(hy_, 0, size_t(low) * 4), hl_, false); g.barrier();
+        q4op(g, "hc_mix", {nrm_, hl_, mix_}, H, C, 0, (H + 255) / 256); g.barrier();
+        (void) inject;
+    }
+    void hc_out(Graph & g) {
+        const uint32_t H = uint32_t(hidden_), C = uint32_t(hc_), low = uint32_t(low_);
+        q4op(g, "hc_combine", {res_, blk_, Arg(hy_, size_t(low) * 4, size_t(C) * 4)}, H, C, 0, (H * C + 255) / 256); g.barrier();
+    }
+    void attention(Graph & g, Layer & L) {
+        matvec(g, L.q, mix_, qg_, false); g.parallel();
+        matvec(g, L.k, mix_, kb_, false); g.parallel();
+        matvec(g, L.v, mix_, vb_, false);
+        g.barrier();
+        norm(g, qg_, qg_, L.q_norm, uint32_t(hd_), uint32_t(heads_), uint32_t(2 * hd_), uint32_t(2 * hd_), 1, eps_, 1.f); g.parallel();
+        norm(g, kb_, kb_, L.k_norm, uint32_t(hd_), uint32_t(kv_heads_), uint32_t(hd_), uint32_t(hd_), 1, eps_, 1.f);
+        g.barrier();
+        rope(g, qg_, uint32_t(heads_), uint32_t(2 * hd_)); g.parallel();
+        rope(g, kb_, uint32_t(kv_heads_), uint32_t(hd_));
+        g.barrier();
+        const uint32_t width = uint32_t(kv_heads_ * hd_);
+        g.dispatch(dev_.pipeline("kv_store"), {kb_, vb_, L.kc, L.vc, step_in_}, &width, 4, (width + 63) / 64);
+        g.barrier();
+        struct { uint32_t heads, kv_heads, hd, q_stride, chunks; float scale; } push{uint32_t(heads_), uint32_t(kv_heads_), uint32_t(hd_),
+                                                                                     uint32_t(2 * hd_), chunks_, 1.f / std::sqrt(float(hd_))};
+        g.dispatch(dev_.pipeline("attention_split"), {qg_, L.kc, L.vc, part_, step_in_}, &push, sizeof(push), uint32_t(heads_), chunks_);
+        g.barrier();
+        const uint32_t mp[4] = {uint32_t(heads_), uint32_t(hd_), uint32_t(2 * hd_), chunks_};
+        g.dispatch(dev_.pipeline("attention_merge"), {qg_, part_, ao_, step_in_}, mp, sizeof(mp), uint32_t(heads_));
+        g.barrier();
+        matvec(g, L.o, ao_, blk_, false);
+    }
+    void gdn(Graph & g, Layer & L) {
+        const size_t vz = size_t(vh_) * dv_;
+        matvec(g, L.qkvz, mix_, qkvz_, false); g.parallel();
+        matvec(g, L.ba, mix_, ba_, false);
+        g.barrier();
+        const Arg qkv(qkvz_, 0, size_t(width_) * 4), z(qkvz_, size_t(width_) * 4, vz * 4);
+        const Arg beta(ba_, 0, size_t(vh_) * 4), alpha(ba_, size_t(vh_) * 4, size_t(vh_) * 4);
+        const uint32_t cp[2] = {width_, uint32_t(conv_)};
+        g.dispatch(dev_.pipeline("gdn_conv"), {qkv, L.hist, L.conv_w, filt_}, cp, sizeof(cp), (width_ + 63) / 64);
+        g.barrier();
+        norm(g, filt_, filt_, filt_, uint32_t(dk_), uint32_t(kh_), uint32_t(dk_), uint32_t(dk_), 2, 1e-6f, 1.f / std::sqrt(float(dk_))); g.parallel();
+        norm(g, filt_, filt_, filt_, uint32_t(dk_), uint32_t(kh_), uint32_t(dk_), uint32_t(dk_), 2, 1e-6f, 1.f, size_t(kh_) * dk_);
+        g.barrier();
+        constexpr uint32_t rows = 8;
+        const uint32_t dp[5] = {uint32_t(kh_), uint32_t(vh_), uint32_t(dk_), uint32_t(dv_), rows};
+        g.dispatch(dev_.pipeline("gdn_delta"), {filt_, alpha, beta, L.a, L.dt_bias, L.state, go_}, dp, sizeof(dp), uint32_t(vh_), uint32_t(dv_) / rows);
+        g.barrier();
+        struct { uint32_t dv; float eps; } op{uint32_t(dv_), eps_};
+        g.dispatch(dev_.pipeline("gdn_out"), {go_, z, L.ssm_norm}, &op, sizeof(op), uint32_t(vh_));
+        g.barrier();
+        matvec(g, L.out, go_, blk_, false);
+    }
+    void ple(Graph & g, Layer & L) {
+        const uint32_t H = uint32_t(hidden_), C = uint32_t(hc_), HC = H * C;
+        matvec(g, L.ple_key, ple_in_, pk_, false); g.parallel();
+        matvec(g, L.ple_value, ple_in_, pval_, false); g.parallel();
+        q4op(g, "hc_norm", {res_, L.ple_norm_query, pqn_}, H, C, 0, C);
+        g.barrier();
+        q4op(g, "hc_norm", {pk_, L.ple_norm_key, pkn_}, H, C, 0, C); g.barrier();
+        q4op(g, "ple_gate", {pkn_, pqn_, pval_, pgate_}, H, C, 0, C); g.barrier();
+        q4op(g, "hc_norm", {pgate_, L.ple_norm_conv, pgn_}, H, C, 0, C); g.barrier();
+        q4op(g, "ple_conv", {res_, pgate_, pgn_, L.ple_ring, L.ple_conv, step_in_}, HC, uint32_t(cfg_.ple_kernel), uint32_t(cfg_.ple.ngram),
+             (HC + 255) / 256);
+        g.barrier();
+    }
+    // graph l: the routed experts of layer l - 1 (l > 0), then layer l up to its router; graph `layers_`: the head
+    std::unique_ptr<Graph> record(int l) {
+        auto g = std::make_unique<Graph>(dev_);
+        const uint32_t H = uint32_t(hidden_), C = uint32_t(hc_);
+        if (l == 0) {
+            for (uint32_t s = 0; s < C; ++s) g->copy(emb_in_, 0, res_, size_t(s) * H * 4, size_t(H) * 4);
+            g->barrier();
+        } else {
+            Layer & P = L_[size_t(l - 1)];
+            experts(*g, P, 0, mix_, eg_, 0); g->parallel();
+            experts(*g, P, 1, mix_, eu_, 0);
+            g->barrier();
+            const uint32_t n = uint32_t(topk_ * eff_);
+            g->dispatch(dev_.pipeline("silu_mul"), {eg_, eu_}, &n, 4, (n + 63) / 64);
+            g->barrier();
+            experts(*g, P, 2, eg_, ey_, uint32_t(eff_));
+            g->barrier();
+            q4op(*g, "moe_sum", {ey_, P.weights, sd_, blk_}, H, C, uint32_t(topk_), (H + 255) / 256);
+            g->barrier();
+            hc_out(*g);
+        }
+        if (l == layers_) {
+            const uint32_t low = uint32_t(low_);
+            q4op(*g, "hc_norm", {res_, out_hc_norm_, nrm_}, H, C, 0, C); g->barrier();
+            matvec(*g, out_di_, nrm_, hy_, false); g->barrier();
+            q4op(*g, "hc_low", {hy_}, H, C, low, (low + 255) / 256); g->barrier();
+            matvec(*g, out_up_, Arg(hy_, 0, size_t(low) * 4), hl_, false); g->barrier();
+            q4op(*g, "hc_mix", {nrm_, hl_, mix_}, H, C, 0, (H + 255) / 256); g->barrier();
+            matvec(*g, head_, mix_, logits_, false);
+            g->barrier();
+            const uint32_t a0[3] = {vocab_, kSpan, 0}, a1[3] = {parts_, 0, 1};
+            g->dispatch(dev_.pipeline("argmax"), {logits_, pv_, pi_, result_}, a0, sizeof(a0), parts_);
+            g->barrier();
+            g->dispatch(dev_.pipeline("argmax"), {logits_, pv_, pi_, result_}, a1, sizeof(a1), 1);
+            g->finish();
+            return g;
+        }
+        Layer & L = L_[size_t(l)];
+        if (L.ple) ple(*g, L);
+        hc_in(*g, L.hc_attn_norm, L.attn_di, L.attn_up, true);
+        if (L.attention) attention(*g, L); else gdn(*g, L);
+        g->barrier();
+        hc_out(*g);
+        hc_in(*g, L.hc_ffn_norm, L.ffn_di, L.ffn_up, true);
+        matvec(*g, L.router, mix_, rlog_, false); g->parallel();
+        matvec(*g, L.sh_gate, mix_, sg_, false); g->parallel();
+        matvec(*g, L.sh_up, mix_, su_, false);
+        g->barrier();
+        const uint32_t n = uint32_t(sff_);
+        g->dispatch(dev_.pipeline("silu_mul"), {sg_, su_}, &n, 4, (n + 63) / 64);
+        g->barrier();
+        matvec(*g, L.sh_down, sg_, sd_, false);
+        g->finish();
+        return g;
+    }
+};
+}  // namespace
+
+bool vulkan_qwen4_supported(const std::filesystem::path & model) {
+    try {
+        if (model.extension() != ".gguf") return false;
+        return gguf_open(model.string(), GgufDialect::Metadata).str("general.architecture") == "qwen4exp";
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+std::unique_ptr<Engine> make_vulkan_qwen4_engine(const std::string & weights, const std::string &, uint32_t context, int slots,
+                                                 const EngineOptions &) {
+    if (slots > 1) throw std::invalid_argument("not built for Vulkan: qwen4exp serves one slot");
+    return std::make_unique<VulkanQwen4>(weights, context);
+}
+std::vector<float> vulkan_qwen4_last_logits(Engine & engine) { return dynamic_cast<VulkanQwen4 &>(engine).last_logits(); }
+double vulkan_qwen4_hit_rate(Engine & engine) { return dynamic_cast<VulkanQwen4 &>(engine).hit_rate(); }
+}  // namespace tqllm

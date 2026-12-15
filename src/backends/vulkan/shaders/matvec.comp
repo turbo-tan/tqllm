@@ -7,7 +7,14 @@
 layout(local_size_x = 64) in;
 layout(std430, binding = 1) readonly buffer X { float x[]; };
 layout(std430, binding = 2) buffer Y { float y[]; };
+#ifdef EXPERTS
+// routed experts in a slot pool: workgroup z = pick k; slot_base[k] = the 16-bit word (32-bit for Q4_K / Q5_K) where its
+// matrix starts; x of pick k at k * x_stride, y of pick k at k * rows (IQ tables at binding 3)
+layout(std430, binding = 4) readonly buffer Slots { uint slot_base[]; };
+layout(push_constant) uniform Push { uint cols, rows, row_words, accumulate, x_stride; } p;
+#else
 layout(push_constant) uniform Push { uint cols, rows, row_words, accumulate; } p;
+#endif
 shared float red[8];
 #ifndef QUERIES
 #define QUERIES 1
@@ -15,7 +22,11 @@ shared float red[8];
 void main() {
     const uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     if (row >= p.rows) return;
-    const uint base = row * p.row_words;
+#ifdef EXPERTS
+    const uint pick = gl_WorkGroupID.z, base = slot_base[pick] + row * p.row_words, xo = pick * p.x_stride, yo = pick * p.rows;
+#else
+    const uint base = row * p.row_words, xo = 0u, yo = 0u;
+#endif
     float acc[QUERIES];
     for (uint j = 0u; j < QUERIES; ++j) acc[j] = 0.0;
     float v[16];
@@ -23,7 +34,7 @@ void main() {
     for (uint ci = gl_LocalInvocationID.x; ci < p.cols / 16u; ci += gl_WorkGroupSize.x) {
         chunk_values(base, ci, v, i0, i1);
         for (uint j = 0u; j < QUERIES; ++j) {
-            const uint offset = j * p.cols;
+            const uint offset = xo + j * p.cols;
             for (uint k = 0u; k < 8u; ++k) acc[j] = fma(v[k], x[offset + i0 + k], acc[j]);
             for (uint k = 0u; k < 8u; ++k) acc[j] = fma(v[8u + k], x[offset + i1 + k], acc[j]);
         }
@@ -31,7 +42,7 @@ void main() {
     for (uint j = 0u; j < QUERIES; ++j) {
         float total;
         WG_SUM(acc[j], red, total);
-        const uint index = j * p.rows + row;
+        const uint index = yo + j * p.rows + row;
         if (gl_LocalInvocationID.x == 0u) y[index] = p.accumulate != 0u ? y[index] + total : total;
     }
 }
