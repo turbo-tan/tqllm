@@ -13,6 +13,7 @@
 #include "gguf.hpp"
 #include "gguf_mapped.hpp"
 #include "vk_device.hpp"
+#include "vk_dflash2.hpp"
 #include "vk_iq.hpp"
 #include "vk_layout.hpp"
 #include "token_sampling.hpp"
@@ -106,7 +107,7 @@ struct Layer {
 
 class VulkanQwen4 final : public Engine {
 public:
-    VulkanQwen4(const std::string & path, uint32_t context) : map_(path) {
+    VulkanQwen4(const std::string & path, uint32_t context, const std::string & draft_path = {}) : map_(path) {
         const GgufFile & f = map_.file();
         cfg_ = qwen4exp_config(f);
         auto meta = [&](const std::string & key) {
@@ -252,10 +253,15 @@ public:
             if (ngram_dim_ != uint32_t(cfg_.ple_dim))
                 throw std::invalid_argument("qwen4exp: n-gram row width != PLE dim per head");
         }
+        if (!draft_path.empty()) {
+            drafter_ = std::make_unique<vk::VkDflash2>(dev_, draft_path, H, vocab_, eps_);
+            feat_ = dev_.device_buffer(B * size_t(drafter_->features()) * 4);
+        }
         plan_slots();
         reset_state();
         stats_on_ = debug_on("profile");
         note = "Vulkan " + dev_.name() + ", experts on the card (" + std::to_string(L_[0].slots) + " slots / layer)";
+        if (drafter_) note += ", DFlash2 (" + std::to_string(drafter_->vram_bytes() >> 20) + " MiB)";
         if (stats_on_)
             std::cerr << "q4vk: " << note << ", vram " << (dev_.device_bytes() >> 20) << "/" << (dev_.device_heap() >> 20)
                       << " MiB, slot_bytes[0]=" << (L_[0].slot_bytes >> 10) << " KiB\n";
@@ -264,7 +270,11 @@ public:
         if (stats_on_ && step_calls_) {
             std::cerr << "q4vk stats (" << step_calls_ << " steps): ple_emb=" << (t_ple_ms_ / step_calls_)
                       << " ms, gpu=" << (t_gpu_ms_ / step_calls_) << " ms, route+miss=" << (t_route_ms_ / step_calls_)
-                      << " ms, hit=" << (100.0 * hit_rate()) << "% (" << hits_ << "/" << picks_ << ")\n";
+                      << " ms, hit=" << (100.0 * hit_rate()) << "% (" << hits_ << "/" << picks_ << ")";
+            if (draft_rounds_)
+                std::cerr << ", dflash=" << (t_draft_ms_ / draft_rounds_) << " ms/rd, inj=" << (t_inj_ms_ / draft_rounds_)
+                          << " ms/rd, commit=" << (t_commit_ms_ / draft_rounds_) << " ms/rd";
+            std::cerr << "\n";
         }
     }
 
@@ -308,9 +318,13 @@ public:
         if (pos == 0 && !tokens.empty()) { reset_state(); }
         while (i + kBatch <= tokens.size()) {
             step_batch_8(&tokens[i], kBatch, pos + uint32_t(i), false, false, nullptr);
+            if (drafter_) drafter_->inject(feat_, kBatch, pos + uint32_t(i));
             i += kBatch;
         }
-        for (; i < tokens.size(); ++i) step(tokens[i], pos + uint32_t(i), false, nullptr);
+        for (; i < tokens.size(); ++i) {
+            step(tokens[i], pos + uint32_t(i), false, nullptr);
+            if (drafter_) drafter_->inject(feat_, 1, pos + uint32_t(i));
+        }
         return true;
     }
     void verify(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next) override {
@@ -359,6 +373,12 @@ public:
         g->run();
     }
     bool incremental() const override { return true; }
+    bool has_drafter() const override { return drafter_ != nullptr; }
+    std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & prompt, uint32_t count, int drafts, uint64_t * stats) override {
+        spec_begin(prompt, count, drafts);
+        while (spec_advance()) {}
+        return spec_finish(stats);
+    }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence) override {
         sp_.temperature = temperature; sp_.top_p = top_p; sp_.top_k = top_k; sp_.seed = seed; sp_.presence = presence;
         rng_.seed(seed);
@@ -366,7 +386,7 @@ public:
     void set_penalties(float repeat, float frequency) override { sp_.repeat = repeat; sp_.frequency = frequency; }
     void set_ignore_eos(bool on) override { ignore_eos_ = on; }
     void set_first_token_hook(std::function<void()> hook) override { first_hook_ = std::move(hook); }
-    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override {
+    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int drafts) override {
         if (prompt.empty()) throw std::invalid_argument("empty prompt");
         if (prompt.size() + count > context_) throw std::runtime_error("request exceeds context capacity");
         const auto t0 = std::chrono::steady_clock::now();
@@ -374,7 +394,11 @@ public:
         if (prompt.size() > 1) prefill_state(std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), 0);
         pos_ = uint32_t(prompt.size()) - 1;
         count_ = count;
+        draft_depth_ = drafts > 0 ? drafts : (drafter_ ? int(drafter_->block()) - 1 : 0);
+        drafted_ = 0;
+        accepted_drafts_ = 0;
         out_.push_back(next_token(prompt.back()));
+        if (drafter_) drafter_->inject(feat_, 1, pos_ - 1);
         if (first_hook_) first_hook_();
         const auto t1 = std::chrono::steady_clock::now();
         prefill_us_ = uint64_t(std::chrono::duration<double, std::micro>(t1 - t0).count());
@@ -383,14 +407,68 @@ public:
     }
     bool spec_advance() override {
         if (out_.empty() || out_.size() >= count_ || (!ignore_eos_ && (out_.back() == eos_ || is_stop(out_.back())))) return false;
+        if (drafter_ && sp_.temperature <= 0.f && draft_depth_ > 0) {
+            const int rem_tok = int(count_ - out_.size());
+            const int rem_ctx = int(context_) - int(pos_) - 1;
+            const int want = std::min({draft_depth_, int(drafter_->block()) - 1, rem_tok - 1, rem_ctx});
+            if (want > 0) {
+                using clk = std::chrono::steady_clock;
+                const uint32_t anchor = out_.back();
+                const uint32_t pos0 = pos_;
+                const auto td0 = stats_on_ ? clk::now() : clk::time_point{};
+                auto embed_fn = [&](const std::vector<uint32_t> & toks, float * dst) {
+                    const char * base = map_.tensor("token_embd.weight").data;
+                    const size_t erb = row_bytes(embed_type_, uint32_t(hidden_));
+                    for (size_t i = 0; i < toks.size(); ++i)
+                        dequantize_host(embed_type_, base + erb * toks[i], dst + i * size_t(hidden_), hidden_);
+                };
+                auto head_fn = [&](Graph & g, const Buffer & x_in, const Buffer & lout) {
+                    matvec_b8(g, head_, x_in, lout, false);
+                };
+                const auto drafts = drafter_->draft(anchor, pos0, want, embed_fn, head_fn, logits_);
+                if (stats_on_) t_draft_ms_ += std::chrono::duration<double, std::milli>(clk::now() - td0).count();
+                std::vector<uint32_t> blk;
+                blk.reserve(1 + drafts.size());
+                blk.push_back(anchor);
+                blk.insert(blk.end(), drafts.begin(), drafts.end());
+                uint32_t next[kBatch] = {};
+                verify(blk.data(), int(blk.size()), pos0, next);
+                drafted_ += drafts.size();
+                int accept = 1;
+                uint32_t emit_tok = next[0];
+                bool stopped = (!ignore_eos_ && (emit_tok == eos_ || is_stop(emit_tok)));
+                out_.push_back(emit_tok);
+                for (size_t i = 0; i < drafts.size() && !stopped && out_.size() < count_; ++i) {
+                    if (emit_tok != drafts[i]) break;
+                    ++accept;
+                    ++accepted_drafts_;
+                    emit_tok = next[i + 1];
+                    out_.push_back(emit_tok);
+                    if (!ignore_eos_ && (emit_tok == eos_ || is_stop(emit_tok))) stopped = true;
+                }
+                const auto tc0 = stats_on_ ? clk::now() : clk::time_point{};
+                commit(accept);
+                const auto ti0 = stats_on_ ? clk::now() : clk::time_point{};
+                if (stats_on_) t_commit_ms_ += std::chrono::duration<double, std::milli>(ti0 - tc0).count();
+                drafter_->inject(feat_, uint32_t(accept), pos0);
+                if (stats_on_) {
+                    t_inj_ms_ += std::chrono::duration<double, std::milli>(clk::now() - ti0).count();
+                    ++draft_rounds_;
+                }
+                pos_ = pos0 + uint32_t(accept);
+                ++steps_;
+                return !stopped && out_.size() < count_;
+            }
+        }
         out_.push_back(next_token(out_.back()));
+        if (drafter_) drafter_->inject(feat_, 1, pos_ - 1);
         ++steps_;
         return out_.size() < count_;
     }
     const std::vector<uint32_t> & spec_tokens(int) const override { return out_; }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
         if (stats) {
-            stats[0] = steps_; stats[1] = 0; stats[2] = 0;
+            stats[0] = steps_; stats[1] = drafted_; stats[2] = accepted_drafts_;
             stats[3] = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - decode_start_).count());
             stats[4] = prefill_us_;
         }
@@ -513,10 +591,12 @@ private:
     std::function<void()> first_hook_;
     std::vector<uint32_t> out_;
     uint32_t pos_ = 0, count_ = 0, verify_pos_ = 0, verify_n_ = 0;
+    int draft_depth_ = 0;
     size_t verify_ple_size_ = 0;
-    uint64_t steps_ = 0, prefill_us_ = 0, hits_ = 0, picks_ = 0, clock_ = 0, step_calls_ = 0;
+    uint64_t steps_ = 0, drafted_ = 0, accepted_drafts_ = 0, draft_rounds_ = 0;
+    uint64_t prefill_us_ = 0, hits_ = 0, picks_ = 0, clock_ = 0, step_calls_ = 0;
     bool stats_on_ = false;
-    double t_ple_ms_ = 0, t_gpu_ms_ = 0, t_route_ms_ = 0;
+    double t_ple_ms_ = 0, t_gpu_ms_ = 0, t_route_ms_ = 0, t_draft_ms_ = 0, t_inj_ms_ = 0, t_commit_ms_ = 0;
     std::chrono::steady_clock::time_point decode_start_;
     std::vector<uint32_t> stop_ids_;
     bool is_stop(uint32_t t) const { return std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end(); }
@@ -551,6 +631,8 @@ private:
     const char * ngram_bytes_ = nullptr;
     uint32_t ngram_dim_ = 0;
     Buffer ple_in_, pk_, pkn_, pqn_, pval_, pgate_, pgn_;
+    std::unique_ptr<vk::VkDflash2> drafter_;
+    Buffer feat_;
     std::vector<std::unique_ptr<Graph>> graphs_, graphs_b8_, graphs_v8_;
 
     // ---- loading ----
@@ -1115,6 +1197,14 @@ private:
         Layer & L = L_[size_t(l)];
         if (L.ple) ple(*g, L);
         hc_in(*g, L.hc_attn_norm, L.attn_di, L.attn_up, true);
+        if (drafter_ && drafter_->next_attn_mix() && l > 0) {
+            const auto & tl = drafter_->target_layers();
+            for (size_t ci = 0; ci < tl.size(); ++ci)
+                if (tl[ci] == l - 1) {
+                    g->copy(mix_, 0, feat_, ci * size_t(H) * 4, size_t(H) * 4);
+                    g->barrier();
+                }
+        }
         if (L.attention) attention(*g, L); else gdn(*g, L);
         g->barrier();
         hc_out(*g);
@@ -1174,6 +1264,18 @@ private:
         Layer & L = L_[size_t(l)];
         if (L.ple) ple_b8(*g, L, save_snap);
         hc_in_b8(*g, L.hc_attn_norm, L.attn_di, L.attn_up, true);
+        if (drafter_ && drafter_->next_attn_mix() && l > 0) {
+            const auto & tl = drafter_->target_layers();
+            const size_t nf = tl.size();
+            for (size_t ci = 0; ci < nf; ++ci)
+                if (tl[ci] == l - 1) {
+                    for (uint32_t t = 0; t < kBatch; ++t) {
+                        if (t) g->parallel();
+                        g->copy(mix_, size_t(t) * H * 4, feat_, (size_t(t) * nf + ci) * H * 4, size_t(H) * 4);
+                    }
+                    g->barrier();
+                }
+        }
         if (L.attention) attention_b8(*g, L); else gdn_b8(*g, L, save_snap);
         g->barrier();
         hc_out(*g, kBatch);
@@ -1241,9 +1343,9 @@ bool vulkan_qwen4_supported(const std::filesystem::path & model) {
     }
 }
 std::unique_ptr<Engine> make_vulkan_qwen4_engine(const std::string & weights, const std::string &, uint32_t context, int slots,
-                                                 const EngineOptions &) {
+                                                 const EngineOptions & options) {
     if (slots > 1) throw std::invalid_argument("not built for Vulkan: qwen4exp serves one slot");
-    return std::make_unique<VulkanQwen4>(weights, context);
+    return std::make_unique<VulkanQwen4>(weights, context, options.draft_model);
 }
 std::vector<float> vulkan_qwen4_last_logits(Engine & engine) { return dynamic_cast<VulkanQwen4 &>(engine).last_logits(); }
 double vulkan_qwen4_hit_rate(Engine & engine) { return dynamic_cast<VulkanQwen4 &>(engine).hit_rate(); }

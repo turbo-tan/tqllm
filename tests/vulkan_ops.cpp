@@ -1448,6 +1448,61 @@ void test_b8_matmul(vk::Device & d) {
     }
 }
 
+void test_dflash2_ops(vk::Device & d) {
+    // 1. df_conv (B=8, C=256, group=16, G=16, ds=64, side=0 & 1)
+    {
+        const uint32_t B = 8, C = 256, group = 16, G = C / group, ds = 4 * G;
+        auto h = randoms(B * C), dyn = randoms(B * ds), base = randoms(4 * C);
+        Buffer hb = upload(d, h), db = upload(d, dyn), bb = upload(d, base), yb = d.device_buffer(B * C * 4);
+        for (uint32_t side : {0u, 1u}) {
+            Graph g(d);
+            const uint32_t push[4] = {C, ds, group, side};
+            g.dispatch(d.pipeline("df_conv"), {hb, db, bb, yb}, push, sizeof(push), (C + 255) / 256, B);
+            g.run();
+            const auto y = download(d, yb, B * C);
+            for (uint32_t t = 0; t < B; ++t)
+                for (uint32_t c = 0; c < C; ++c) {
+                    double ref = 0.0;
+                    for (uint32_t tap = 0; tap < 2; ++tap) {
+                        if (t < tap) continue;
+                        const uint32_t ci = tap + 2 * side;
+                        ref += (double(dyn[t * ds + c / group + G * ci]) + double(base[ci * C + c])) * double(h[(t - tap) * C + c]);
+                    }
+                    expect(close(y[t * C + c], ref, 1e-5), "df_conv side=" + std::to_string(side));
+                }
+        }
+    }
+    // 2. df_topk16 (rows=3, len=5000, chunks=64)
+    {
+        const uint32_t rows = 3, len = 5000, chunks = 64;
+        auto x = randoms(rows * len);
+        x[0 * len + 123] = 50.0f; x[0 * len + 4567] = 50.0f;  // exact tie test
+        Buffer xb = upload(d, x), pv = d.device_buffer(rows * chunks * 16 * 4), pi = d.device_buffer(rows * chunks * 16 * 4);
+        Buffer ov = d.device_buffer(rows * 16 * 4), oi = d.device_buffer(rows * 16 * 4);
+        Graph g(d);
+        const uint32_t p0[3] = {len, chunks, 0u}, p1[3] = {len, chunks, 1u};
+        g.dispatch(d.pipeline("df_topk16"), {xb, oi, pv, pi}, p0, sizeof(p0), chunks, rows);
+        g.barrier();
+        g.dispatch(d.pipeline("df_topk16"), {pv, pi, ov, oi}, p1, sizeof(p1), 1, rows);
+        g.run();
+        const auto vals = download(d, ov, rows * 16);
+        std::vector<uint32_t> idxs(rows * 16);
+        d.download(oi, 0, idxs.data(), idxs.size() * 4);
+        for (uint32_t r = 0; r < rows; ++r) {
+            std::vector<uint32_t> ord(len);
+            std::iota(ord.begin(), ord.end(), 0u);
+            std::partial_sort(ord.begin(), ord.begin() + 16, ord.end(), [&](uint32_t a, uint32_t b) {
+                return x[r * len + a] > x[r * len + b] || (x[r * len + a] == x[r * len + b] && a < b);
+            });
+            for (uint32_t k = 0; k < 16; ++k) {
+                expect(idxs[r * 16 + k] == ord[k], "df_topk16 idx");
+                expect(vals[r * 16 + k] == x[r * len + ord[k]], "df_topk16 val");
+            }
+        }
+    }
+    std::cout << "dflash2 ops (df_conv, df_topk16): PASS\n";
+}
+
 int main(int argc, char ** argv) {
     std::unique_ptr<vk::Device> d;
     try {
@@ -1485,6 +1540,7 @@ int main(int argc, char ** argv) {
         test_matvec(*d);
         test_iq_matvec(*d);
         test_b8_matmul(*d);
+        test_dflash2_ops(*d);
         test_bf16_matvec(*d);
         test_inkling_batch_projections(*d);
         test_inkling_kv_checkpoints(*d);

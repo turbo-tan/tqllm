@@ -44,8 +44,9 @@ double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::d
 
 int main(int argc, char ** argv) {
     try {
-        std::string path, prompt, force_path, verify_path, verify8_path;
-        uint32_t max_tokens = 64, context = 4096;
+        std::string path, prompt, force_path, verify_path, verify8_path, draft_path;
+        uint32_t max_tokens = 64, context = 4096, repeats = 1;
+        int draft_depth = 0;
         bool prompt_lookup = false, raw = false, ids = false, ignore_eos = false, profile = false, profile_prefill = false, moe_times = false;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -70,6 +71,9 @@ int main(int argc, char ** argv) {
             else if (arg == "--verify-eight") verify8_path = value();
             else if (arg == "--profile") profile = true;
             else if (arg == "--profile-prefill") profile_prefill = true;
+            else if (arg == "--draft-model" || arg == "-md") draft_path = value();
+            else if (arg == "--draft-depth") draft_depth = std::stoi(value());
+            else if (arg == "--repeats") repeats = uint32_t(std::stoul(value()));
             else if (arg == "--moe-times") moe_times = true;
             else { usage(); return 2; }
         }
@@ -235,10 +239,38 @@ int main(int argc, char ** argv) {
             return 0;
         }
         if (prompt_lookup && !tqllm::vulkan_inkling_supported(path)) throw std::invalid_argument("lookup requires Inkling Vulkan");
-        tqllm::Model model(path, path, context, 1, tqllm::EngineOptions{});
+        tqllm::EngineOptions opts;
+        opts.draft_model = draft_path;
+        tqllm::Model model(path, path, context, 1, opts);
         const auto t1 = Clock::now();
         std::cerr << "engine: " << model.kernels() << "; load " << seconds(t0, t1) << " s\n";
         if (input.size() + max_tokens > model.context()) throw std::invalid_argument("prompt + max tokens exceed the context");
+        if (model.has_drafter()) {
+            model.set_ignore_eos(ignore_eos);
+            std::vector<uint32_t> out;
+            for (uint32_t rep = 0; rep < repeats; ++rep) {
+                uint64_t stats[5] = {};
+                out = model.generate_spec(input, max_tokens, draft_depth, stats);
+                const double pref_s = double(stats[4]) / 1e6;
+                const double dec_s = double(stats[3]) / 1e6;
+                const double dec_toks = out.size() > 1 ? double(out.size() - 1) : 0.0;
+                const double acc_len = stats[0] > 1 ? dec_toks / double(stats[0] - 1) : 0.0;
+                std::cerr << "run " << (rep + 1) << "/" << repeats << ": prefill " << input.size() << " tok in " << pref_s
+                          << " s (" << (pref_s > 0 ? input.size() / pref_s : 0.0) << " tok/s), decode " << dec_toks
+                          << " tok in " << dec_s << " s (" << (dec_s > 0 ? dec_toks / dec_s : 0.0)
+                          << " tok/s), rounds=" << (stats[0] > 0 ? stats[0] - 1 : 0) << ", drafted=" << stats[1]
+                          << ", accepted=" << stats[2] << " (mean " << acc_len << " tok/round)\n";
+            }
+            std::cout << tokenizer.decode(out) << "\n";
+            if (ids) {
+                std::cout << "prompt_ids:";
+                for (auto t : input) std::cout << ' ' << t;
+                std::cout << "\noutput_ids:";
+                for (auto t : out) std::cout << ' ' << t;
+                std::cout << "\n";
+            }
+            return 0;
+        }
         const uint32_t n = uint32_t(input.size());
         const auto p0 = Clock::now();
         if (n > 1) model.prefill_state(std::vector<uint32_t>(input.begin(), input.end() - 1), 0);
