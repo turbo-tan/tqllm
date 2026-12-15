@@ -454,6 +454,55 @@ public:
         }
         return out;
     }
+    std::string profile_b8(const std::vector<uint32_t> & tokens, uint32_t pos0) {
+        const uint32_t in[4] = {tokens[0], pos0, kBatch, 0u};
+        std::memcpy(step_in_.mapped, in, sizeof(in));
+        const char * emb_base = map_.tensor("token_embd.weight").data;
+        const size_t erb = row_bytes(embed_type_, uint32_t(hidden_));
+        float * eout = static_cast<float *>(emb_in_.mapped);
+        for (uint32_t t = 0; t < kBatch; ++t) {
+            const uint32_t tok = tokens[t < tokens.size() ? t : tokens.size() - 1];
+            dequantize_host(embed_type_, emb_base + erb * tok, eout + size_t(t) * hidden_, hidden_);
+        }
+        if (ple_hist_) {
+            std::vector<int32_t> all_rows;
+            for (uint32_t t = 0; t < kBatch; ++t) {
+                const uint32_t tok = tokens[t < tokens.size() ? t : tokens.size() - 1];
+                const auto rows = ple_hist_->append(int32_t(tok));
+                all_rows.insert(all_rows.end(), rows.begin(), rows.end());
+            }
+            gather_ple_rows(all_rows, static_cast<float *>(ple_in_.mapped));
+        }
+        std::vector<std::pair<std::string, double>> sum;
+        std::vector<std::pair<std::string, uint32_t>> cnt;
+        double total = 0;
+        for (int l = 0; l <= layers_; ++l) {
+            auto g = record_b8(l, false, true);
+            g->run();
+            const auto & names = g->stamps();
+            const auto t = dev_.timestamps(uint32_t(names.size() + 1));
+            for (size_t i = 0; i < names.size(); ++i) {
+                const double us = double(t[i + 1] - t[i]) * dev_.timestamp_ns() / 1e3;
+                total += us;
+                auto it = std::find_if(sum.begin(), sum.end(), [&](const auto & e) { return e.first == names[i]; });
+                if (it == sum.end()) { sum.push_back({names[i], us}); cnt.push_back({names[i], 1}); }
+                else { it->second += us; cnt[size_t(it - sum.begin())].second += 1; }
+            }
+            if (l < layers_) route_b8(L_[size_t(l)]);
+        }
+        std::vector<size_t> ord(sum.size());
+        std::iota(ord.begin(), ord.end(), 0);
+        std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return sum[a].second > sum[b].second; });
+        std::string out = "qwen4 batch-8 GPU timestamps: " + std::to_string(total / 1e3) + " ms (" +
+                          std::to_string(8e6 / std::max(total, 1.0)) + " tok/s for 8 tok)\n";
+        char buf[160];
+        for (size_t idx : ord) {
+            std::snprintf(buf, sizeof(buf), "  %-22s %4u calls  %8.2f ms (%5.1f%%)\n",
+                          sum[idx].first.c_str(), cnt[idx].second, sum[idx].second / 1e3, 100.0 * sum[idx].second / std::max(total, 1.0));
+            out += buf;
+        }
+        return out;
+    }
 
 private:
     static constexpr uint32_t kSpan = 8192;
@@ -821,22 +870,21 @@ private:
             return;
         }
         if (m.type == GGML_Q8_0) {
-            const uint32_t per = m.rows < 256 ? 1 : 2;
-            groups2((m.rows + per - 1) / per, gx, gy);
+            groups2((m.rows + 31) / 32, gx, gy);
             const uint32_t push[4] = {m.cols, m.rows, m.d_word, acc};
-            g.dispatch(dev_.pipeline("mvq8_r" + std::to_string(per) + "_q8"), {m.buf, in, out, m.buf}, push, sizeof(push), gx, gy);
+            g.dispatch(dev_.pipeline("b8_q8"), {m.buf, in, out, m.buf}, push, sizeof(push), gx, gy);
             return;
         }
         const uint32_t push[4] = {m.cols, m.rows, m.words, acc};
         if (m.type == GGML_Q4_K || m.type == GGML_Q5_K) {
-            groups2((m.rows + 1) / 2, gx, gy);
-            g.dispatch(dev_.pipeline(std::string("mvk_") + mat_suffix(m.type) + "_r2_q8"), {m.buf, in, out, m.buf}, push, sizeof(push), gx, gy);
+            groups2((m.rows + 31) / 32, gx, gy);
+            g.dispatch(dev_.pipeline(std::string("b8_") + mat_suffix(m.type)), {m.buf, in, out, m.buf}, push, sizeof(push), gx, gy);
             return;
         }
         if (m.type == GGML_IQ4_XS) {
-            groups2((m.rows + 1) / 2, gx, gy);
+            groups2((m.rows + 31) / 32, gx, gy);
             const uint32_t push4[4] = {m.cols, m.rows, uint32_t(row_bytes(m.type, m.cols) / 4), acc};
-            g.dispatch(dev_.pipeline("mviq4_r2_q8"), {m.buf, in, out}, push4, sizeof(push4), gx, gy);
+            g.dispatch(dev_.pipeline("b8_iq4_xs"), {m.buf, in, out}, push4, sizeof(push4), gx, gy);
             return;
         }
         if (m.type == GGML_F32 || m.type == GGML_BF16) {
@@ -1082,8 +1130,9 @@ private:
         g->finish();
         return g;
     }
-    std::unique_ptr<Graph> record_b8(int l, bool save_snap) {
+    std::unique_ptr<Graph> record_b8(int l, bool save_snap, bool stamp = false) {
         auto g = std::make_unique<Graph>(dev_);
+        if (stamp) g->profile();
         const uint32_t H = uint32_t(hidden_), C = uint32_t(hc_);
         if (l == 0) {
             for (uint32_t t = 0; t < kBatch; ++t)
@@ -1199,4 +1248,5 @@ std::unique_ptr<Engine> make_vulkan_qwen4_engine(const std::string & weights, co
 std::vector<float> vulkan_qwen4_last_logits(Engine & engine) { return dynamic_cast<VulkanQwen4 &>(engine).last_logits(); }
 double vulkan_qwen4_hit_rate(Engine & engine) { return dynamic_cast<VulkanQwen4 &>(engine).hit_rate(); }
 std::string vulkan_qwen4_profile(Engine & engine, uint32_t token, uint32_t pos) { return dynamic_cast<VulkanQwen4 &>(engine).profile(token, pos); }
+std::string vulkan_qwen4_profile_b8(Engine & engine, const std::vector<uint32_t> & tokens, uint32_t pos) { return dynamic_cast<VulkanQwen4 &>(engine).profile_b8(tokens, pos); }
 }  // namespace tqllm

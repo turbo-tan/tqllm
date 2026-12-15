@@ -1394,6 +1394,60 @@ void bench(vk::Device & d) {
 }
 }  // namespace
 
+void test_b8_matmul(vk::Device & d) {
+    std::mt19937 rng_iq(11);
+    for (uint32_t type : {GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_IQ4_XS}) {
+        const std::vector<uint32_t> col_list = (type == GGML_Q8_0) ? std::vector<uint32_t>{128u, 256u, 512u, 2048u} : std::vector<uint32_t>{256u, 512u, 2048u};
+        for (uint32_t cols : col_list) {
+            const uint32_t rows = 37;
+            std::vector<unsigned char> w;
+            if (type == GGML_IQ4_XS) {
+                const uint32_t bb = vk::iq_block_bytes(type), blocks = rows * cols / 256;
+                w.resize(size_t(blocks) * bb + 4);
+                for (auto & b : w) b = uint8_t(rng_iq());
+                const uint16_t h = 0x211f;
+                for (uint32_t k = 0; k < blocks; ++k) std::memcpy(w.data() + size_t(k) * bb, &h, 2);
+            } else {
+                w = random_rows(type, cols, rows);
+            }
+            auto x = randoms(8 * cols);
+            Buffer xb = upload(d, x), yb = d.device_buffer(8 * rows * 4);
+            const auto split = type == GGML_Q8_0 ? vk::q8_split(w.data(), size_t(rows) * cols / 32) : std::vector<unsigned char>(4);
+            Buffer wb = type == GGML_Q8_0 ? upload(d, split.data(), split.size()) : upload(d, w.data(), w.size());
+            const std::vector<float> y0(8 * rows, 0.25f);
+            for (uint32_t acc : {0u, 1u}) {
+                d.upload(yb, 0, y0.data(), y0.size() * 4);
+                Graph g(d);
+                if (type == GGML_Q8_0) {
+                    const uint32_t push[4] = {cols, rows, vk::q8_d_word(size_t(rows) * cols / 32), acc};
+                    g.dispatch(d.pipeline("b8_q8"), {wb, xb, yb, wb}, push, sizeof(push), (rows + 31) / 32);
+                } else if (type == GGML_IQ4_XS) {
+                    const uint32_t push[4] = {cols, rows, cols / 256 * vk::iq_block_bytes(type) / 4, acc};
+                    g.dispatch(d.pipeline("b8_iq4_xs"), {wb, xb, yb}, push, sizeof(push), (rows + 31) / 32);
+                } else {
+                    const uint32_t push[4] = {cols, rows, words(type, cols), acc};
+                    g.dispatch(d.pipeline(std::string("b8_") + suffix(type)), {wb, xb, yb, wb}, push, sizeof(push), (rows + 31) / 32);
+                }
+                g.run();
+                const auto y = download(d, yb, 8 * rows);
+                std::vector<float> row(cols);
+                const size_t rb = type == GGML_IQ4_XS ? size_t(cols / 256) * vk::iq_block_bytes(type) : w.size() / rows;
+                double worst = 0;
+                for (uint32_t r = 0; r < rows; ++r) {
+                    dequantize_host(type, w.data() + r * rb, row.data(), cols);
+                    for (uint32_t q = 0; q < 8; ++q) {
+                        double ref = acc ? y0[q * rows + r] : 0.0, mag = 0;
+                        for (uint32_t c = 0; c < cols; ++c) { ref += double(row[c]) * x[q * cols + c]; mag += std::abs(double(row[c]) * x[q * cols + c]); }
+                        worst = std::max(worst, std::abs(y[q * rows + r] - ref) / (mag + 1e-12));
+                        expect(close(y[q * rows + r], ref, 1e-5 * mag + 1e-6), "b8 type=" + std::to_string(type) + " cols=" + std::to_string(cols));
+                    }
+                }
+                if (acc == 0) std::cout << "b8 type=" << type << " cols=" << cols << " max_rel=" << worst << '\n';
+            }
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     std::unique_ptr<vk::Device> d;
     try {
@@ -1430,6 +1484,7 @@ int main(int argc, char ** argv) {
         }
         test_matvec(*d);
         test_iq_matvec(*d);
+        test_b8_matmul(*d);
         test_bf16_matvec(*d);
         test_inkling_batch_projections(*d);
         test_inkling_kv_checkpoints(*d);

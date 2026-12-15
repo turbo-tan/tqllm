@@ -97,8 +97,17 @@ int main(int argc, char ** argv) {
             return 0;
         }
         if (profile_prefill) {  // GPU time per kernel of one prefill chunk of the prompt
-            auto engine = tqllm::make_vulkan_qwen35_engine(path, path, context, 1, tqllm::EngineOptions{});
-            std::cout << tqllm::vulkan_profile_prefill(*engine, input);
+            const bool qwen4 = tqllm::vulkan_qwen4_supported(path);
+            auto engine = qwen4 ? tqllm::make_vulkan_qwen4_engine(path, path, context, 1, tqllm::EngineOptions{})
+                                : tqllm::make_vulkan_qwen35_engine(path, path, context, 1, tqllm::EngineOptions{});
+            if (qwen4) {
+                for (uint32_t i = 0; i < input.size(); ++i) engine->step(input[i], i, true, nullptr);
+                std::vector<uint32_t> blk(8, input.back());
+                for (size_t i = 0; i < 8 && i < input.size(); ++i) blk[i] = input[i];
+                std::cout << tqllm::vulkan_qwen4_profile_b8(*engine, blk, uint32_t(input.size()));
+            } else {
+                std::cout << tqllm::vulkan_profile_prefill(*engine, input);
+            }
             return 0;
         }
         if (profile) {  // GPU time per kernel of one decode step after the prompt
