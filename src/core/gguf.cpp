@@ -312,6 +312,7 @@ GgufFile gguf_open_shard(const std::string & path, GgufDialect dialect) {
     }
     f.n_kv = n_kv;
     f.kv_end = uint64_t(r.in.tellg());
+    if (dialect == GgufDialect::Metadata) return f;
     // TQV-12 files (docs/reference/formats.md): tensor type 305 + the codebook tag; any other tag is a codebook this build does not have
     const auto tqv = f.kv.find("tqllm.tqv.codebook");
     const bool tqv12 = tqv != f.kv.end();
@@ -389,7 +390,7 @@ GgufFile gguf_open_shard(const std::string & path, GgufDialect dialect) {
 
 std::string gguf_architecture(const std::string & path) {
     if (const std::string a = hf_folder_arch(path); !a.empty()) return a;
-    const GgufFile f = gguf_open_shard(path);
+    const GgufFile f = gguf_open_shard(path, GgufDialect::Metadata);  // header only: any tensor type (#225)
     return f.has("general.architecture") ? f.str("general.architecture") : std::string();
 }
 
@@ -464,6 +465,11 @@ std::vector<std::string> gguf_split_paths(const std::string & path, GgufDialect 
 GgufFile gguf_open(const std::string & path, GgufDialect dialect) {
     if (fitq::is_fitq_source(path) || hf_folder(path)) return hf_open(path);  // a FITQ or HF checkpoint folder, opened in place
     const auto paths = gguf_split_paths(path, dialect);
+    if (dialect == GgufDialect::Metadata) {  // key/values live in the first shard
+        GgufFile f = gguf_open_shard(paths[0], dialect);
+        f.path = paths[0];
+        return f;
+    }
     if (paths.size() <= 1) {
         GgufFile f = gguf_open_shard(path, dialect);
         paw_adapt(f);

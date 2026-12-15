@@ -7,12 +7,15 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <map>
 #include <stdexcept>
 #include <tuple>
 #include <cstdlib>
+#include <cstring>
 #include <cstddef>
 #include <vector>
 #include <string>
@@ -495,6 +498,25 @@ inline void agree_split_prefill_phase(Peer * split, std::exception_ptr error, bo
     if (error) std::rethrow_exception(error);
 }
 
+// --split layer beside the two-rank one-sequence path (more ranks, or --np > 1): the bank borrow and the K/V / arena
+// set-up check each card's own free memory. One rank refusing a prompt the others ran left the ranks on different sets
+// of requests ("the ranks diverged (forward of 262144 bytes here, 196608 on rank 2)", 4 ranks, np 2, mixed V100 / CMP
+// cards, #203). Every rank runs the phase, then one vote (min_all: the minimum over all ranks, a collective every rank
+// reaches): a rank that failed rethrows its own error, the others refuse with an out-of-memory error, so tqserve queues
+// the request on rank 0 (admission.hpp) whichever rank was short, and no rank runs a forward for it.
+inline constexpr const char * kSplitPeerRefused =
+    "out of memory: another --split layer rank cannot fit this prompt's prefill; every rank refuses it";
+template<class MinAll, class Phase>
+inline void agree_split_setup(const MinAll & min_all, const Phase & phase) {
+    std::exception_ptr error;
+    try { phase(); }
+    catch (...) { error = std::current_exception(); }
+    int ok = error ? 0 : 1;
+    min_all(ok);
+    if (error) std::rethrow_exception(error);
+    if (!ok) throw std::runtime_error(kSplitPeerRefused);
+}
+
 // Only rank-local work belongs in the callback: the failure vote must be its next collective on both ranks.
 template<class Peer, class Phase>
 inline void prepare_split_prefill_phase(Peer * split, bool & agreed_failure, const Phase & phase) {
@@ -833,9 +855,11 @@ inline bool pin_residual_at_start(size_t bytes, size_t host_ram, size_t availabl
 
 // Host K/V for positions older than TQFN_KV_HOST_KEEP (32768): on by default for discrete GPUs with VMM pages (RTX 3090,
 // 256K: 52-56 -> 65-71 tok/s; contexts up to 2 x 32K move nothing), off on unified memory (GB10: host and device memory are
-// the same). env (TQFN_KV_HOST) "0" / "1" forces it either way.
+// the same). env (TQFN_KV_HOST) "0" / "1" forces it either way; unset, empty or "auto" (the documented default) keeps the
+// GPU's default (#224: atoi("auto") == 0 turned it off on a 16 GB 5080 and decode ran out of memory at 75K).
+inline bool kv_host_forced(const char * env) { return env && *env && std::strcmp(env, "auto") != 0; }
 inline bool kv_host_on(const char * env, bool vmm, bool unified) {
-    if (env) return std::atoi(env) != 0 && vmm;
+    if (kv_host_forced(env)) return std::atoi(env) != 0 && vmm;
     return vmm && !unified;
 }
 

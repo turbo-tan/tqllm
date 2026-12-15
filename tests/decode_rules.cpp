@@ -659,6 +659,10 @@ int main() {
     check(!kv_host_on(nullptr, true, true), "GB10 (unified memory): off by default");
     check(!kv_host_on(nullptr, false, false), "no VMM granule: plain allocations");
     check(!kv_host_on("0", true, false) && kv_host_on("1", true, true), "TQFN_KV_HOST=0 / 1 forces it");
+    check(kv_host_on("auto", true, false) && !kv_host_on("auto", true, true) && kv_host_on("", true, false),
+          "TQFN_KV_HOST=auto / empty keeps the GPU default (#224)");
+    check(!kv_host_forced(nullptr) && !kv_host_forced("auto") && !kv_host_forced("") && kv_host_forced("0") &&
+          kv_host_forced("1"), "only 0 / 1 force host K/V; auto leaves the load-time choice (#224)");
     // approximate tail skip (Strata's route-tail-skip): a token's assignments of rank R or lower are replaced by the token's
     // first choice with weight 0, resident or not, whatever the other rows route; never the first choice itself
     {
@@ -1507,6 +1511,34 @@ int main() {
         check(presence_window_has({}, block, 6, 0, 21) && !presence_window_has({}, block, 2, 0, 23) &&
               !presence_window_has({}, block, 6, 0, 14) && !presence_window_has({}, nullptr, 0, 0, 14),
               "presence window: lastn 0 counts all drafts in front of the row");
+    }
+    {
+        // #203: 4 layer ranks, rank 2 short of memory for the prefill plan. Every rank votes once; the short rank keeps
+        // its own error, the others refuse with an out-of-memory error (tqserve requeues it), none runs the forward.
+        const bool short_rank[4] = {false, false, true, false};
+        int votes = 0;
+        auto min_all = [&](int & ok) { ++votes; for (bool sr : short_rank) ok = std::min(ok, sr ? 0 : 1); };
+        for (int r = 0; r < 4; ++r) {
+            std::string what;
+            bool ran_on = false;
+            try {
+                agree_split_setup(min_all, [&] {
+                    if (short_rank[r]) throw std::runtime_error("prefill plan: 11715 MB needed, 11318 MB free after releasing 0 banks");
+                });
+                ran_on = true;
+            } catch (const std::exception & e) { what = e.what(); }
+            check(!ran_on, "split setup vote: no rank runs past a refusal on rank 2 (#203)");
+            check(r == 2 ? what.rfind("prefill plan: 11715", 0) == 0 : what == kSplitPeerRefused,
+                  "split setup vote: the short rank keeps its error, the others refuse together (#203)");
+            check(what.find("out of memory") != std::string::npos || what.find(" MB needed, ") != std::string::npos,
+                  "split setup vote: every rank's error is one tqserve requeues (#203)");
+        }
+        check(votes == 4, "split setup vote: one vote per rank (#203)");
+        bool all_ran = true;
+        for (int r = 0; r < 4; ++r) {
+            try { agree_split_setup([](int &) {}, [] {}); } catch (...) { all_ran = false; }
+        }
+        check(all_ran, "split setup vote: every rank fits -> every rank runs (#203)");
     }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
