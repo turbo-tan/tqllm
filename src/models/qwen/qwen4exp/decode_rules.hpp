@@ -7,12 +7,15 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <map>
 #include <stdexcept>
 #include <tuple>
 #include <cstdlib>
+#include <cstring>
 #include <cstddef>
 #include <vector>
 #include <string>
@@ -833,9 +836,11 @@ inline bool pin_residual_at_start(size_t bytes, size_t host_ram, size_t availabl
 
 // Host K/V for positions older than TQFN_KV_HOST_KEEP (32768): on by default for discrete GPUs with VMM pages (RTX 3090,
 // 256K: 52-56 -> 65-71 tok/s; contexts up to 2 x 32K move nothing), off on unified memory (GB10: host and device memory are
-// the same). env (TQFN_KV_HOST) "0" / "1" forces it either way.
+// the same). env (TQFN_KV_HOST) "0" / "1" forces it either way; unset, empty or "auto" (the documented default) keeps the
+// GPU's default (#224: atoi("auto") == 0 turned it off on a 16 GB 5080 and decode ran out of memory at 75K).
+inline bool kv_host_forced(const char * env) { return env && *env && std::strcmp(env, "auto") != 0; }
 inline bool kv_host_on(const char * env, bool vmm, bool unified) {
-    if (env) return std::atoi(env) != 0 && vmm;
+    if (kv_host_forced(env)) return std::atoi(env) != 0 && vmm;
     return vmm && !unified;
 }
 
