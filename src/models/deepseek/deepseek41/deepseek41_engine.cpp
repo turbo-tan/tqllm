@@ -3,6 +3,7 @@
 #include "deepseek41_cpu.hpp"
 #include "deepseek41_engram.hpp"
 #include "deepseek41_kernels.cuh"
+#include "deepseek41_spec.hpp"
 
 #include "common_kernels.cuh"
 #include "debug.hpp"
@@ -50,7 +51,7 @@ namespace {
 using bf16 = __nv_bfloat16;
 
 constexpr int kSmallRows = 32;
-constexpr uint32_t kPrefillChunk = 128;
+constexpr uint32_t kPrefillChunk = 512;
 constexpr uint32_t kVerifyCap = 16;
 
 void ck(cudaError_t e) {
@@ -175,9 +176,7 @@ public:
         if (h_slots_pin_) cudaFreeHost(h_slots_pin_);
         if (h_next_pin_) cudaFreeHost(h_next_pin_);
         if (ev_route_) cudaEventDestroy(ev_route_);
-        for (auto & ev : ev_p_) {
-            if (ev) cudaEventDestroy(ev);
-        }
+        for (auto & ev : ev_p_) if (ev) cudaEventDestroy(ev);
         if (cublas_) cublasDestroy(cublas_);
         if (copy_) cudaStreamDestroy(copy_);
         if (stream_) cudaStreamDestroy(stream_);
@@ -314,8 +313,7 @@ public:
         gen_.pos = static_cast<uint32_t>(prompt.size());
         gen_.done = (count == 0);
         gen_.tok = pick_token({});
-        gen_.copy.reset();
-        if (draft_) gen_.copy.append(prompt.data(), prompt.size());
+        spec_.begin(prompt, draft_);
         gen_.t1 = std::chrono::steady_clock::now();
         gen_.prefill_us = static_cast<uint64_t>(
             std::chrono::duration<double, std::micro>(gen_.t1 - t0).count());
@@ -327,14 +325,15 @@ public:
             gen_.done = true;
             return false;
         }
+        const auto st0 = std::chrono::steady_clock::now();
         const bool can_draft = draft_ && sp_.temperature <= 0.0f && !sp_.penalized();
         if (can_draft) {
-            gen_.copy.append(gen_.tok);
+            spec_.observe_token(gen_.tok);
             const uint32_t max_add = std::min<uint32_t>(
                 std::min<uint32_t>(kVerifyCap, std::min(batch_cap_, cfg_.sliding_window)),
                 std::min<uint32_t>(gen_.count - static_cast<uint32_t>(gen_.out.size()), context_ - gen_.pos - 1));
             const int room = max_add > 1 ? int(max_add - 1) : 0;
-            const auto dr = room > 0 ? gen_.copy.propose(room) : std::vector<uint32_t>{};
+            const auto dr = room > 0 ? spec_.propose(room) : std::vector<uint32_t>{};
             if (!dr.empty()) {
                 std::vector<uint32_t> blk;
                 blk.reserve(1 + dr.size());
@@ -351,12 +350,14 @@ public:
                     ++k;
                 }
                 commit(1 + k);
-                if (k > 0) gen_.copy.append(dr.data(), size_t(k));
+                if (k > 0) spec_.observe_committed(dr.data(), size_t(k));
                 gen_.pos += uint32_t(1 + k);
                 gen_.tok = next_tok[size_t(k)];
                 ++gen_.steps;
                 gen_.drafted += uint64_t(L);
                 gen_.accepted += uint64_t(k);
+                const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - st0).count();
+                spec_.record_step(true, L, k, secs);
                 if (gen_.out.size() >= gen_.count || gen_.pos + 1 >= context_) {
                     gen_.done = true;
                     return false;
@@ -374,6 +375,8 @@ public:
         ++gen_.pos;
         gen_.tok = pick_token(gen_.out);
         ++gen_.steps;
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - st0).count();
+        spec_.record_step(false, 0, 0, secs);
         return true;
     }
 
@@ -401,12 +404,12 @@ public:
 private:
     struct GenState {
         std::vector<uint32_t> out;
-        tqllm::SuffixCopy copy{tqllm::SuffixCopyOptions{2, 2, 64, 64}};
         uint32_t count = 0, pos = 0, tok = 0;
         uint64_t steps = 0, drafted = 0, accepted = 0, prefill_us = 0;
         std::chrono::steady_clock::time_point t1;
         bool done = true;
     };
+    Ds41Speculator spec_;
 
     GgufFile meta_;
     DeepSeek41Config cfg_;
@@ -454,29 +457,18 @@ private:
     Buf logits_, amax_, d_verify_next_, bf_scratch_, f32_scratch_, mv_partial_, wdq_;
     Buf nvf4_tmp_h_, nvf4_tmp_f_;
     Buf d_cos_base_, d_sin_base_, d_cos_yarn_, d_sin_yarn_;
-    size_t max_mv_elems_ = 0;
-    size_t max_wdq_elems_ = 0;
-    size_t max_split_elems_ = 0;
+    size_t max_mv_elems_ = 0, max_head_elems_ = 0, max_wdq_elems_ = 0, max_split_elems_ = 0;
 
-    float * h_embed_pin_ = nullptr;
-    float * h_pm0_pin_ = nullptr;
-    int32_t * h_routed_pin_ = nullptr;
-    int32_t * h_slots_pin_ = nullptr;
+    float * h_embed_pin_ = nullptr, * h_pm0_pin_ = nullptr;
+    int32_t * h_routed_pin_ = nullptr, * h_slots_pin_ = nullptr;
     uint32_t * h_next_pin_ = nullptr;
     cudaEvent_t ev_route_ = nullptr;
     std::array<cudaEvent_t, 9> ev_p_{};
     std::array<double, 8> prof_ms_{};
     uint64_t prof_toks_ = 0;
-    uint32_t last_logits_row_ = 0;
-    int verified_ = 0;
-    uint32_t verified_pos_ = 0;
-    bool can_commit_ = false;
-    bool draft_ = true;
-    int nvfp4_ = 1;
-    int prewarm_ = 0;
-    bool prof_ = false;
-    bool dump_ = false;
-    bool ignore_eos_ = false;
+    uint32_t last_logits_row_ = 0, verified_pos_ = 0;
+    int verified_ = 0, nvfp4_ = 1, prewarm_ = 0;
+    bool can_commit_ = false, draft_ = true, prof_ = false, dump_ = false, ignore_eos_ = false;
     SamplingParams sp_{};
     std::mt19937_64 rng_{1337};
     GenState gen_;
@@ -601,7 +593,8 @@ private:
             r.f32 = static_cast<const float *>(put(v.data(), v.size() * sizeof(float)));
             if (rows <= kSmallRows) max_split_elems_ = std::max(max_split_elems_, size_t(rows) * split_count(cols));
         }
-        max_mv_elems_ = std::max(max_mv_elems_, size_t(std::max(rows, cols)));
+        if (n == "output.weight") max_head_elems_ = std::max(max_head_elems_, size_t(std::max(rows, cols)));
+        else max_mv_elems_ = std::max(max_mv_elems_, size_t(std::max(rows, cols)));
         if (n != "output.weight" && r.m.fmt) max_wdq_elems_ = std::max(max_wdq_elems_, size_t(rows) * size_t(cols));
         return r;
     }
@@ -870,7 +863,7 @@ private:
                 cudaGetDevice(&dev);
                 cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
                 const size_t free_after_dense = device_free_bytes();
-                const size_t reserve = integrated ? std::max(size_t(16) << 30, free_after_dense / 5) : (size_t(6) << 30);
+                const size_t reserve = integrated ? std::max(size_t(10) << 30, free_after_dense / 10) : (size_t(6) << 30);
                 const size_t min_floor = auto_bank_bytes + auto_bank_bytes / 4;
                 budget_ = free_after_dense > reserve ? std::max(min_floor, free_after_dense - reserve) : min_floor;
             }
@@ -1008,8 +1001,10 @@ private:
         logits_ = Buf(size_t(std::max<uint32_t>(1, kVerifyCap)) * cfg_.vocab_size * sizeof(float));
         amax_ = Buf(sizeof(uint32_t));
         d_verify_next_ = Buf(size_t(kVerifyCap) * sizeof(int32_t));
-        bf_scratch_ = Buf(std::max<size_t>(1, size_t(B) * max_mv_elems_) * sizeof(bf16));
-        f32_scratch_ = Buf(std::max<size_t>(1, size_t(B) * std::max<size_t>(max_mv_elems_, q_dim)) * sizeof(float));
+        const size_t mv_buf_elems =
+            std::max(size_t(B) * max_mv_elems_, size_t(std::max<uint32_t>(1, kVerifyCap)) * max_head_elems_);
+        bf_scratch_ = Buf(std::max<size_t>(1, mv_buf_elems) * sizeof(bf16));
+        f32_scratch_ = Buf(std::max<size_t>(1, std::max(mv_buf_elems, size_t(B) * q_dim)) * sizeof(float));
         if (max_wdq_elems_ > 0) wdq_ = Buf(max_wdq_elems_ * sizeof(__half));
         if (max_split_elems_ > 0) mv_partial_ = Buf(size_t(B) * max_split_elems_ * sizeof(float));
 
