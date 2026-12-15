@@ -1,6 +1,6 @@
 // moe_dedup_maps (device-built slot and dedup maps for a layer whose bank holds every expert) must equal the host build
 // of the split path: same groups in the same order, same slot, columns, inputs and outputs; the groups after them slot -1.
-// moe_topk_dedup (one launch) must equal moe_topk + moe_dedup_maps, and decline n > 32.
+// moe_topk_dedup (one launch) must equal moe_topk + moe_dedup_maps (+ moe_tail_skip between them), and decline n > 32.
 #include "experts/moe_kernels.cuh"
 #include "formats/weight/quant_kernels.cuh"
 #include "models/qwen/qwen4exp/decode_rules.hpp"
@@ -106,7 +106,7 @@ int main() {
     // moe_topk_dedup (top-k and the maps in one launch, 256 experts) = moe_topk then moe_dedup_maps: the same ids, weights,
     // slots and maps (every group header; for a used group its column count and those columns), bit for bit. 32 n threads
     // in one block: n > 32 must decline (the caller then runs the two launches).
-    for (int n : {1, 2, 3, 6, 8, 16, 32, 33, 64}) {
+    for (int tail : {0, 6, 7}) for (int n : {1, 2, 3, 6, 8, 16, 32, 33, 64}) {
         const int e = 256, k = 8, A = n * k; std::mt19937 rng(77 + n); std::normal_distribution<float> nd(0.f, 2.f);
         std::vector<float> logits(size_t(n) * (e + 1)); for (auto & v : logits) v = nd(rng);
         std::vector<int> slot_of(e); std::iota(slot_of.begin(), slot_of.end(), 0); std::shuffle(slot_of.begin(), slot_of.end(), rng);
@@ -118,8 +118,9 @@ int main() {
             check(cudaMalloc(&d_gu[i], size_t(A) * DS * 4)); check(cudaMalloc(&d_dn[i], size_t(A) * DS * 4));
         }
         tqllm_cuda::moe_topk(d_l, d_id[0], d_w[0], d_sw[0], e, k, n, 1.f, nullptr);
+        tqllm_cuda::moe_tail_skip(d_id[0], d_w[0], n, k, tail, true, nullptr);
         tqllm_cuda::moe_dedup_maps(d_id[0], d_so, A, k, d_sl[0], d_gu[0], d_dn[0], A, nullptr);
-        const bool ran = tqllm_cuda::moe_topk_dedup(d_l, d_id[1], d_w[1], d_sw[1], e, k, n, 1.f, d_so, d_sl[1], d_gu[1], d_dn[1], A, nullptr);
+        const bool ran = tqllm_cuda::moe_topk_dedup(d_l, d_id[1], d_w[1], d_sw[1], e, k, n, 1.f, d_so, d_sl[1], d_gu[1], d_dn[1], A, nullptr, tail, true);
         check(cudaDeviceSynchronize());
         auto get = [&](const void * p, size_t count) { std::vector<int> v(count); check(cudaMemcpy(v.data(), p, count * 4, cudaMemcpyDeviceToHost)); return v; };
         auto same_map = [&](const std::vector<int> & x, const std::vector<int> & y) {
@@ -138,7 +139,7 @@ int main() {
             const bool same = ran && get(d_id[0], A) == get(d_id[1], A) && get(d_w[0], A) == get(d_w[1], A) && get(d_sw[0], n) == get(d_sw[1], n) &&
                               get(d_sl[0], A) == get(d_sl[1], A) && same_map(get(d_gu[0], size_t(A) * DS), get(d_gu[1], size_t(A) * DS)) &&
                               same_map(get(d_dn[0], size_t(A) * DS), get(d_dn[1], size_t(A) * DS));
-            if (!same) { std::printf("FAIL top-k + maps in one launch: n %d%s\n", n, ran ? "" : " (not launched)"); ok = false; }
+            if (!same) { std::printf("FAIL top-k + maps in one launch: tail %d n %d%s\n", tail, n, ran ? "" : " (not launched)"); ok = false; }
         }
         ++cases;
         cudaFree(d_l); cudaFree(d_so);

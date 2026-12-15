@@ -1034,10 +1034,23 @@ __global__ void dedup_maps_k(const int * ids, const int * slot_of, int count, in
 }
 template <int R, int K_FIX = 0, bool SMALL = false>
 __global__ void topk_dedup_k(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, float scale, int n,
-                             const int * slot_of, int * slots, int * gu, int * dn, int groups, bool stats) {
+                             const int * slot_of, int * slots, int * gu, int * dn, int groups, bool stats, int tail_r, int renorm) {
     const int warp = threadIdx.x / 32;
     if (warp < n) tqllm_cuda::topk_warp_body<R, K_FIX>(logits, ids, weights, shared_weights, e, k, scale, warp, threadIdx.x & 31);
     __syncthreads();
+    if (tail_r > 0) {  // moe_tail_skip's arithmetic per token, between the top-k and the maps (as the three launches ran)
+        for (int t = threadIdx.x; t < n; t += blockDim.x) {
+            float * x = weights + int64_t(t) * k; int * id = ids + int64_t(t) * k;
+            float all = 0.f, off = 0.f;
+            for (int i = 0; i < k; ++i) { all += x[i]; if (i >= tail_r - 1) off += x[i]; }
+            const float f = renorm && all - off > 0.f ? all / (all - off) : 1.f;
+            for (int i = 0; i < k; ++i) {
+                if (i >= tail_r - 1) { x[i] = 0.f; id[i] = id[0]; }
+                else if (renorm) x[i] *= f;
+            }
+        }
+        __syncthreads();
+    }
     if constexpr (SMALL) dedup_maps_small_body(ids, slot_of, n * k, k, slots, gu, dn, groups, -1, stats);
     else dedup_maps_body(ids, slot_of, n * k, k, slots, gu, dn, groups, -1, stats);
 }
@@ -1059,14 +1072,14 @@ __global__ void moe_group_slots_k(const int * __restrict__ slots, int count, int
 }
 namespace tqllm_cuda {
 bool moe_topk_dedup(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, int n, float scale,
-                    const int * slot_of, int * slots, int * gu, int * dn, int groups, cudaStream_t stream) {
+                    const int * slot_of, int * slots, int * gu, int * dn, int groups, cudaStream_t stream, int tail_r, bool renorm) {
     const int count = n * k, threads = std::max(32 * n, (count + 31) / 32 * 32);
     if (e <= 0 || e > 256 || k <= 0 || k > e || n <= 0 || threads > 1024 || !logits || !ids || !weights || !shared_weights || !slot_of ||
         groups < count) return false;
     const bool stats = tqllm::debug_on("mem");
-    if (k == 8 && count <= 64 && threads >= 64) topk_dedup_k<1, 8, true><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups, stats);
-    else if (k == 8) topk_dedup_k<1, 8, false><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups, stats);
-    else topk_dedup_k<1, 0, false><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups, stats);
+    if (k == 8 && count <= 64 && threads >= 64) topk_dedup_k<1, 8, true><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups, stats, tail_r, renorm ? 1 : 0);
+    else if (k == 8) topk_dedup_k<1, 8, false><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups, stats, tail_r, renorm ? 1 : 0);
+    else topk_dedup_k<1, 0, false><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups, stats, tail_r, renorm ? 1 : 0);
     return true;
 }
 void moe_dedup_stats(unsigned long long out[3]) {
