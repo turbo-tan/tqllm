@@ -608,15 +608,14 @@ private:
         const uint32_t cp[2] = {width_, uint32_t(conv_)};
         g.dispatch(dev_.pipeline("gdn_conv"), {qkv, L.hist, L.conv_w, filt_}, cp, sizeof(cp), (width_ + 63) / 64);
         g.barrier();
-        norm(g, filt_, filt_, filt_, uint32_t(dk_), uint32_t(kh_), uint32_t(dk_), uint32_t(dk_), 2, 1e-6f, 1.f / std::sqrt(float(dk_))); g.parallel();
-        norm(g, filt_, filt_, filt_, uint32_t(dk_), uint32_t(kh_), uint32_t(dk_), uint32_t(dk_), 2, 1e-6f, 1.f, size_t(kh_) * dk_);
+        norm(g, filt_, filt_, filt_, uint32_t(dk_), uint32_t(kh_), uint32_t(dk_), uint32_t(dk_), 2, eps_ * eps_, 1.f / std::sqrt(float(dk_))); g.parallel();
+        norm(g, filt_, filt_, filt_, uint32_t(dk_), uint32_t(kh_), uint32_t(dk_), uint32_t(dk_), 2, eps_ * eps_, 1.f, size_t(kh_) * dk_);
         g.barrier();
         constexpr uint32_t rows = 8;
         const uint32_t dp[5] = {uint32_t(kh_), uint32_t(vh_), uint32_t(dk_), uint32_t(dv_), rows};
         g.dispatch(dev_.pipeline("gdn_delta"), {filt_, alpha, beta, L.a, L.dt_bias, L.state, go_}, dp, sizeof(dp), uint32_t(vh_), uint32_t(dv_) / rows);
         g.barrier();
-        struct { uint32_t dv; float eps; } op{uint32_t(dv_), eps_};
-        g.dispatch(dev_.pipeline("gdn_out"), {go_, z, L.ssm_norm}, &op, sizeof(op), uint32_t(vh_));
+        q4op(g, "gdn_out", {go_, z, L.ssm_norm}, uint32_t(dv_), 0, 0, uint32_t(vh_));
         g.barrier();
         matvec(g, L.out, go_, blk_, false);
     }

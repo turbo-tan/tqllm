@@ -1112,6 +1112,24 @@ void test_gdn(vk::Device & d) {
             expect(close(go[h * dv + i], ref, 1e-5 * std::abs(ref) + 1e-6), "gdn_out");
         }
     }
+    // qwen4exp GDN output norm and sigmoid gate (fn_gated_rms)
+    Buffer q4ob = upload(d, o);
+    struct { uint32_t h, c, n; float eps; } q4op{dv, 0, 0, 1e-6f};
+    {
+        Graph g(d);
+        g.dispatch(d.pipeline("q4_gdn_out"), {q4ob, zb, nwb}, &q4op, sizeof(q4op), vh);
+        g.run();
+    }
+    const auto q4go = download(d, q4ob, vh * dv);
+    for (uint32_t h = 0; h < vh; ++h) {
+        double ss = 0;
+        for (uint32_t i = 0; i < dv; ++i) ss += double(o[h * dv + i]) * o[h * dv + i];
+        const double fct = 1.0 / std::sqrt(ss / dv + 1e-6);
+        for (uint32_t i = 0; i < dv; ++i) {
+            const double zv = z[h * dv + i], ref = o[h * dv + i] * fct * nw[i] * sigmoid(float(zv));
+            expect(close(q4go[h * dv + i], ref, 1e-5 * std::abs(ref) + 1e-6), "q4_gdn_out");
+        }
+    }
 }
 
 void bench_matmul(vk::Device & d) {

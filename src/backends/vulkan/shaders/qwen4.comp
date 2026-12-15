@@ -10,6 +10,7 @@
 // MODE 6 ple_conv  : res[i] += gated[i] + silu(sum_t ring[pos - (T - 1 - t) * D][i] * k[i, t]) with the current row from
 //                    `normed`; ring = the last (T - 1) * D rows, slot = position % ((T - 1) * D); zero before position 0
 // MODE 7 moe_sum   : out[j] = sum_k w[k] * y[k, j] + sigmoid(w[8]) * shared[j]        (w: 8 weights, then the shared gate logit)
+// MODE 8 gdn_out   : per value head (one workgroup each): o = rmsnorm(o) * weight * sigmoid(z), in place (qwen4exp fn_gated_rms)
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform Push { uint h, c, n; float eps; } p;
@@ -107,5 +108,18 @@ void main() {
     float sum = 0.0;
     for (uint k = 0u; k < p.n; ++k) sum += w[k] * y[k * p.h + j];
     o[j] = sum + shared_out[j] / (1.0 + exp(-w[8]));
+}
+#elif MODE == 8
+layout(std430, binding = 0) buffer O { float o[]; };
+layout(std430, binding = 1) readonly buffer Z { float z[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+void main() {
+    const uint base = gl_WorkGroupID.x * p.h;
+    float ss = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < p.h; i += 256u) { const float v = o[base + i]; ss = fma(v, v, ss); }
+    float total;
+    WG_SUM(ss, red, total);
+    const float f = inversesqrt(total / float(p.h) + p.eps);
+    for (uint i = gl_LocalInvocationID.x; i < p.h; i += 256u) o[base + i] = o[base + i] * f * w[i] * sigmoid(z[base + i]);
 }
 #endif
