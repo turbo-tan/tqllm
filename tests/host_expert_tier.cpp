@@ -907,13 +907,113 @@ static void exception_safety_and_abort_cleanup() {
 #endif
 }
 
+static void multiclass_freq_aging_and_find_pinned() {
+    // 1) HostTierIndex scales age_period to the class's own layer count (not total rank layers),
+    //    clamps frequency to kMaxFreq (15), and advances aging proportionally to credit weight.
+    {
+        HostTierIndex small_cls(26, 384, 64, /*class_layers=*/2);
+        HostTierIndex med_cls(26, 384, 64, /*class_layers=*/10);
+        HostTierIndex all_cls(26, 384, 64, /*class_layers=*/0);
+        require(small_cls.age_period() == 2u * 384u * 2u, "T23: 2-layer class scales age_period to 2*384*2");
+        require(med_cls.age_period() == 10u * 384u * 2u, "T23: 10-layer class scales age_period to 10*384*2");
+        require(all_cls.age_period() == 26u * 384u * 2u, "T23: default class_layers uses total layers");
+        small_cls.set_frequency_admission(true);
+        for (int i = 0; i < 10; ++i) small_cls.credit(0, 5, 4);
+        require(small_cls.frequency(0, 5) == HostTierIndex::kMaxFreq, "T23: frequency saturates at kMaxFreq (15)");
+        small_cls.ensure_min_freq(0, 6, 100);
+        require(small_cls.frequency(0, 6) == HostTierIndex::kMaxFreq, "T23: ensure_min_freq clamps to kMaxFreq");
+    }
+
+    // 2) Multi-class HostExpertTier: a 2-layer size class inside a 20-layer rank ages cleanly during a
+    //    topic shift instead of starving behind total-rank age_period; 1-shot cold misses still bypass,
+    //    while 2nd-use new-topic experts admit after stale residents halve.
+    constexpr size_t kSmall = 4096, kBig = 8192;
+    std::vector<size_t> sizes(20, kBig);
+    sizes[0] = kSmall;
+    sizes[1] = kSmall;
+    // Provide enough memory for 4 small blocks + plenty of big blocks.
+    std::vector<char> mem(4 * kSmall + 36 * kBig, 0);
+    HostExpertTier tier(20, 64, sizes, mem.data(), mem.size(),
+                        [](int l, int e, char * dst) {
+                            const size_t sz = (l < 2) ? kSmall : kBig;
+                            std::memset(dst, char((l * 17 + e + 1) & 0x7F), sz);
+                        }, 2);
+    tier.set_frequency_admission(true);
+    // Fill all small-class blocks with old-topic experts on layer 0 and saturate their frequency to 15.
+    const int small_cap = tier.class_active_blocks(0);
+    require(small_cap >= 2 && small_cap <= 16, "T23: small class has expected bounded block count");
+    std::vector<int> old_ids;
+    for (int e = 0; e < small_cap; ++e) old_ids.push_back(e);
+    tier.ensure(0, old_ids, [] {});
+    tier.unpin_all();
+    tier.complete(tier.mark() + 1);
+    for (int e : old_ids) tier.credit(0, e, 20);
+    for (int e : old_ids) require(tier.frequency(0, e) == HostTierIndex::kMaxFreq, "T23: old residents saturated at 15");
+
+    // Simulate new-topic traffic across layers 0..1 (age_period = max(1024, 2*64*2) = 1024):
+    // 520 weight-2 accesses per round advance freq_ops by 1040 -> 3 rounds halve stale residents (15 -> 7 -> 3 -> 1).
+    for (int round = 0; round < 3; ++round) {
+        for (int step = 0; step < 520; ++step) {
+            const int l = step & 1;
+            const int e = 20 + (step % 40);
+            tier.credit(l, e, 2);
+        }
+    }
+    for (int e : old_ids)
+        require(tier.frequency(0, e) <= 2, "T23: stale small-class residents aged down during topic shift");
+
+    // 1-shot brand-new expert (freq=0 -> find_cpu raises to 1) still bypasses without evicting residents.
+    const uint64_t ev_before = tier.index_stats().evictions;
+    HostExpertTier::CpuLaneFetch f_cold{};
+    tier.begin_cpu_lane_fetch(0, {63}, [] {}, f_cold);
+    tier.finish_cpu_lane_fetch(f_cold);
+    tier.unpin_all();
+    require(tier.peek(0, 63) < 0 && tier.index_stats().evictions == ev_before,
+            "T23: 1-shot cold miss still bypasses after aging");
+
+    // A repeated new-topic expert (seen 3 times -> freq >= 3) now beats aged stale residents and admits cleanly.
+    tier.credit(0, 62, 2);
+    HostExpertTier::CpuLaneFetch f_warm{};
+    tier.begin_cpu_lane_fetch(0, {62}, [] {}, f_warm);
+    tier.finish_cpu_lane_fetch(f_warm);
+    tier.unpin_all();
+    require(tier.peek(0, 62) >= 0 && tier.index_stats().evictions == ev_before + 1,
+            "T23: repeated new-topic expert admits cleanly against aged stale residents");
+
+    // 3) find_pinned() protects a selected source block from interleaved demote() evictions in the same class,
+    //    even in non-freq (full-RAM/copy-back) mode with a fence.
+    {
+        const std::vector<size_t> one{kSmall, kSmall};
+        std::vector<char> pmem(2 * kSmall, 0);
+        HostExpertTier ptier(2, 8, one, pmem.data(), pmem.size(),
+                             [](int l, int e, char * dst) { std::memset(dst, char(10 + l * 8 + e), kSmall); }, 1);
+        ptier.ensure(0, {0}, [] {});
+        ptier.ensure(1, {1}, [] {});
+        ptier.unpin_all();
+        ptier.complete(ptier.mark() + 1);
+        const char * p0 = ptier.find_pinned(0, 0);
+        const char * p1 = ptier.find_pinned(1, 1);
+        require(p0 != nullptr && p1 != nullptr, "T23: find_pinned locates both residents");
+        // All 2 blocks are now pinned: demote() in same shared class must return nullptr instead of evicting either.
+        char * d = ptier.demote(0, 7, [] {});
+        require(d == nullptr && ptier.peek(0, 0) >= 0 && ptier.peek(1, 1) >= 0,
+                "T23: find_pinned prevents demote from evicting selected source blocks");
+        ptier.unpin_all();
+        ptier.complete(ptier.mark() + 1);
+        char * d_after = ptier.demote(0, 7, [] {});
+        require(d_after != nullptr && ptier.peek(0, 7) >= 0,
+                "T23: unpin_all releases find_pinned blocks cleanly");
+        ptier.unpin_all();
+    }
+}
+
 int main() {
     try {
         lru_order(); unfenced_blocks_wait(); fence_covers_submitted_only(); pins_hold(); released_blocks(); released_stays(); ensure_reads_once(); size_classes(); demote_once();
         elastic_chunks(); fit_chunks(); warm_start(); demote_and_byte_stats(); persistent_read_pool(); part_loader_fanout();
         frequency_admission_and_bypass(); chunk_slack_packing(); async_cpu_lane_fetch(); ext_pins_and_touch_dma();
         streaming_cpu_lane_fetch(); fair_prefill_scan_lot_admission(); freq_gated_nonblocking_demote();
-        exception_safety_and_abort_cleanup();
+        exception_safety_and_abort_cleanup(); multiclass_freq_aging_and_find_pinned();
     } catch (const std::exception & e) { std::fprintf(stderr, "host_expert_tier: FAIL %s\n", e.what()); return 1; }
     std::printf("host_expert_tier: ok\n");
     return 0;

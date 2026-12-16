@@ -68,6 +68,7 @@ void Ds41Cuda::set_penalties(float repeat, float frequency) {
 // so a request arriving now waits at most that long); what is left drips in during the next decode.
 void Ds41Cuda::drain_idle() {
     if (unusable) return;
+    pending_async_promotes.clear();
     const auto start = Clock::now();
     const size_t budget = current_peer_drip_budget();
     while (budget > 0 && drip_refill_quietly(budget) > 0 &&
@@ -293,6 +294,7 @@ void Ds41Cuda::set_prompt_images(const std::vector<PromptImage> &ims) {
 
 int Ds41Cuda::lend_device_memory(size_t bytes) {
     if (!bytes || unusable) return 0;
+    pending_async_promotes.clear();
     synchronize();
     if (device_free_bytes() >= bytes) return 0;
     if (pf_work && !pf_session.active) pf_work.reset();
@@ -395,6 +397,7 @@ void Ds41Cuda::spec_abort(int) {
     cached_tokens.clear();
     cached_images.clear();
     pending_images.clear();
+    pending_async_promotes.clear();
     vision_lent.clear();
     copy_idx.reset();
     if (dspark) dspark->reset();
@@ -813,9 +816,10 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     // residents are never evicted or D2H-demoted across interactive follow-up turns.
     const int max_promote = (!is_prefill_chunk && int(hit_uniq.size()) < bank_cap) ? 1 : 0;
     std::vector<int> async_promote;
+    float async_promote_gain = 0.0f;
     const auto promote = bank->plan_cpu_lane_promotions(
         local_layer, miss_asg_ids, n, defer_heat, /*has_gpu_hits=*/n_vram_hit > 0, max_promote,
-        /*require_in_tier=*/bank->host_tier() != nullptr, &async_promote);
+        /*require_in_tier=*/bank->host_tier() != nullptr, &async_promote, &async_promote_gain);
     auto is_promoted = [&](int id) {
         return std::find(promote.begin(), promote.end(), id) != promote.end();
     };
@@ -1262,10 +1266,67 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     }
     moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), n);
     if (do_hc_post) ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
-    if (!async_promote.empty()) (void) bank->promote_async(local_layer, async_promote, defer_heat);
+    if (!async_promote.empty()) {
+        // Defer background D2H+H2D promotion to the peer-wait / step boundary so mid-forward copies never
+        // stall subsequent layers' tiny router D2H (route_ev) or collide with CPU-lane DDR / scratch H2D.
+        for (int pid : async_promote)
+            pending_async_promotes.push_back({local_layer, pid, async_promote_gain, defer_heat});
+    }
     lap(Ds41Prof::expert);
     (void) layer;
     return true;
+}
+
+void Ds41Cuda::flush_deferred_async_promotes() {
+    if (pending_async_promotes.empty()) return;
+    auto cands = std::move(pending_async_promotes);
+    pending_async_promotes.clear();
+    if (!bank || unusable) return;
+
+    const int n_loc = std::max(1, hi - lo);
+    const int cur = ((async_promote_cursor % n_loc) + n_loc) % n_loc;
+    auto gain_bucket = [](float g) {
+        const float clamped = (std::isfinite(g) && g > 0.0f) ? std::min(g, 1e6f) : 0.0f;
+        return int(clamped * 4.0f);
+    };
+    auto rot_layer = [cur, n_loc](int ll) {
+        const int m = ((ll % n_loc) + n_loc) % n_loc;
+        return (m - cur + n_loc) % n_loc;
+    };
+    std::stable_sort(cands.begin(), cands.end(), [&](const PendingAsyncPromote &a, const PendingAsyncPromote &b) {
+        const int ba = gain_bucket(a.gain);
+        const int bb = gain_bucket(b.gain);
+        if (ba != bb) return ba > bb;
+        return rot_layer(a.local_layer) < rot_layer(b.local_layer);
+    });
+
+    std::vector<MixedExpertCache::AsyncPromoteItem> batch;
+    batch.reserve(cands.size());
+    for (const auto &c : cands) batch.push_back({c.local_layer, c.expert_id, c.defer_heat});
+
+    const bool multi_gpu = tp && tp->world() > 1;
+    size_t max_bytes = 1;  // single-GPU: pace to at most 1 valid promotion per step
+    if (multi_gpu && max_layer_slot_bytes > 0) {
+        constexpr size_t kMaxPeerPromotes = 3;
+        const size_t ceiling = kMaxPeerPromotes * max_layer_slot_bytes;
+        if (last_relay_wait_us > 0.0) {
+            // Each promotion may move up to ~2x slot bytes (D2H demote + H2D promote); keep total DMA
+            // inside ~35% of the measured peer relay wait window using startup-measured PCIe bandwidth.
+            const double bw_bpus = (pcie_h2d_gbps > 0.0)
+                                       ? (pcie_h2d_gbps * 1000.0)
+                                       : (drip_bw_bpus > 0.0 ? drip_bw_bpus : 12000.0);
+            const size_t window_b = size_t(std::max(0.0, 0.35 * last_relay_wait_us * bw_bpus * 0.5));
+            max_bytes = std::min(ceiling, std::max(max_layer_slot_bytes, window_b));
+        } else {
+            max_bytes = ceiling;
+        }
+    }
+    try {
+        const int promoted = bank->promote_async_batch(batch, max_bytes);
+        if (promoted > 0) async_promote_cursor = (cur + promoted) % n_loc;
+    } catch (const std::exception &) {
+        // Non-fatal background promotion failure: experts remain runnable via HostTier CPU/scratch lane.
+    }
 }
 
 void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h) {
@@ -1444,6 +1505,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
         cached_tokens.clear();
         cached_images.clear();
         pending_images.clear();
+        pending_async_promotes.clear();
         first_logits_ready = false;
         if (tp) tp->shutdown();
         const bool drained = drain_streams();
@@ -1458,6 +1520,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
         verify_pending.layer_routes.assign(size_t(hi - lo), {});
         if (pos == 0) history.clear();
         if (lo == 0) {
+            pending_async_promotes.clear();
             int64_t rows[kDs41VerifyMax];
             for (int t = 0; t < n; ++t) rows[t] = int64_t(ids[t]);
             embedding.gather_f32(rows, size_t(n), pinned_embed, reference_quant);
@@ -1469,6 +1532,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
         } else {
             const auto t_wait0 = Clock::now();
             drip_refill_quietly(current_peer_drip_budget());
+            flush_deferred_async_promotes();
             relay(incoming, false, pos, n);
             // Block (0% CPU) until upstream peer relay completes so idle local ranks never spin-steal
             // a physical CPU core from the active rank's HostTierCpuExec worker pool.
@@ -1553,6 +1617,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
             lap(Ds41Prof::relay_send);
             t_post_relay = Clock::now();
             drip_refill_quietly(current_peer_drip_budget());
+            flush_deferred_async_promotes();
         }
         const bool use_sampling = client && samp.temperature > 0.f;
         const bool use_gpu_gumbel = use_sampling && full_vocab_draw(samp, cfg.vocab);
@@ -1623,6 +1688,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
         }
         if (tp && !tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
         for (int t = 0; t < n; ++t) next_out[t] = uint32_t(next_tokens_host[t]);
+        if (lo == 0 && hi == cfg.n_layer) flush_deferred_async_promotes();
         position = uint32_t(pos + n);
         record_cached(ids, uint32_t(pos), n);
         valid = true;

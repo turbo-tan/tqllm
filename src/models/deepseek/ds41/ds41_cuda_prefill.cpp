@@ -240,6 +240,7 @@ void Ds41Cuda::fail_prefill_setup(Ds41PrefillBorrow &borrow) {
     cached_tokens.clear();
     cached_images.clear();
     pending_images.clear();
+    pending_async_promotes.clear();
     release_prefill_borrow(borrow, /*allow_refill=*/false);
 }
 
@@ -334,6 +335,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
         std::vector<uint8_t> img_mask;
         const bool has_img = pf_session.active && build_window_image_mask(pf_session.images, wpos, n, img_mask);
         if (prof.on) prof.begin_chunk(cache_stats(), bank ? bank->host_tier() : nullptr);
+        pending_async_promotes.clear();
         valid = false;
         if (wpos == 0) history.clear();
         if (lo == 0) {
@@ -1232,6 +1234,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
         cached_tokens.clear();
         cached_images.clear();
         pending_images.clear();
+        pending_async_promotes.clear();
         if (tp) tp->shutdown();
         const bool drained = drain_streams();
         if (pf_work) pf_work->cpu_out_pending = false;
