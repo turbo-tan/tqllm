@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tqllm-logo-dark.png">
-    <img src="docs/assets/tqllm-logo.png" alt="tqllm" width="360">
+    <img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/tqllm-logo.png" alt="tqllm" width="360">
   </picture>
 </p>
 
@@ -63,7 +63,7 @@ Also: [Docker, source build and your own GGUF](docs/guides/quickstart.md) | [Win
 - **Built in:** chat page at `/`, [monitor](docs/MONITOR.md) at `/monitor`, image input, [embeddings](docs/guides/embeddings.md).
 - **Coding agents:** `tqllm claude`, `tqllm codex` or `tqllm opencode` ([setup](docs/guides/coding-agents.md)).
 
-![Prefill and output rates together in the tqLLM monitor](docs/demos/monitor/completed.png)
+![Prefill and output rates together in the tqLLM monitor](https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/demos/monitor/completed.png)
 
 ## Models
 
