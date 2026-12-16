@@ -1526,6 +1526,13 @@ int main() {
                   pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 131072, true) == AutoKv::Bf16Host &&
                   pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, false) == AutoKv::Bf16Host,
                   "pick_auto_kv_long preserves Bf16Host on non-small cards, <256K context, or spilling experts");
+            // .188 3090 driving the display (12-16): all banks + working room fit, a full 140K context beside them does not
+            check(pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, true) == AutoKv::Q8Borrow &&
+                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, false) == AutoKv::Bf16Host &&
+                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, true, 140000, false, true) == AutoKv::Bf16Host &&
+                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 1048576, false, true) == AutoKv::Bf16Host &&
+                  pick_auto_kv_long(4000 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, true, true) == AutoKv::Bf16,
+                  "auto kv: device qsa-q8 (banks borrowed) instead of BF16 host K/V when every bank + working room fits");
             check(small_card_max_chunk(true, 16384, 32768) == 16384 &&
                   small_card_max_chunk(false, 16384, 32768) == 32768 &&
                   !small_card_borrows_all_banks(true, true, 20465, 16384, true) &&

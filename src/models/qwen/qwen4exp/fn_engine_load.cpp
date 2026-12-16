@@ -806,10 +806,12 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                 const size_t q8_need = kv_state_of(f_q8), q8q4_need = kv_state_of(f_q8q4);
                 const size_t warm_pad = (size_t(1024) << 20) + (f.mtp_cache ? (f.mtp_bank_bytes ? f.mtp_bank_bytes : (size_t(528) << 20)) : 0);
                 const size_t host_cut = headroom > warm_pad ? headroom - warm_pad : 0;
+                const bool banks_fit_working = fr_now > banks_full + warm_pad;
                 switch (tqllm::flashnext::pick_auto_kv_long(headroom, kv_state_of(f_bf16), q8_need, q8q4_need,
-                                                            run.small_card, int(context), all_experts_fit)) {
+                                                            run.small_card, int(context), all_experts_fit, banks_fit_working)) {
                     case tqllm::flashnext::AutoKv::Bf16: case tqllm::flashnext::AutoKv::Bf16Host: rt.kv_fmt = f_bf16; break;
                     case tqllm::flashnext::AutoKv::Q8: rt.kv_fmt = f_q8; if (!run.small_card && !tqllm::flashnext::kv_host_forced(std::getenv("TQFN_KV_HOST")) && q8_need <= host_cut) rt.kv_host_mode = 0; break;
+                    case tqllm::flashnext::AutoKv::Q8Borrow: rt.kv_fmt = f_q8; if (!tqllm::flashnext::kv_host_forced(std::getenv("TQFN_KV_HOST"))) rt.kv_host_mode = 0; break;
                     case tqllm::flashnext::AutoKv::Q8Q4: rt.kv_fmt = f_q8q4; if (!run.small_card && !tqllm::flashnext::kv_host_forced(std::getenv("TQFN_KV_HOST")) && q8q4_need <= host_cut) rt.kv_host_mode = 0; break;
                 }
             } else {
