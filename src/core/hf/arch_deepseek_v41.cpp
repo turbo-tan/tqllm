@@ -122,19 +122,22 @@ const std::array<float, 256> & e8m0_lut() {
 
 struct NgramModule {
     uint64_t start_row = 0;
+    size_t w_file = 0;
+    size_t s_file = 0;
     uint64_t w_begin = 0;
     uint64_t s_begin = 0;
 };
 
 struct NgramTable {
-    os::ReadFile file;
+    std::vector<std::unique_ptr<os::ReadFile>> files;
+    std::vector<std::string> file_paths;
     std::vector<NgramModule> mods;
     uint64_t head_dim = 0;
     uint64_t scale_cols = 0;
     uint64_t total_rows = 0;
 
     // Lightweight persistent I/O pool (lazy-started on first parallel gather) so decode/verify Engram
-    // random preads run at NVMe queue depth up to 8 instead of serial QD=1 or per-call thread spawns.
+    // random preads run at NVMe queue depth up to 32 instead of serial QD=1 or per-call thread spawns.
     mutable std::mutex run_mu_;
     mutable std::mutex pool_mu_;
     mutable std::condition_variable cv_work_;
@@ -152,13 +155,22 @@ struct NgramTable {
     cpu_set_t init_affinity_{};
 #endif
 
-    explicit NgramTable(const std::string & path) : file(path) {
-        if (!file.ok()) throw std::runtime_error("hf: cannot open " + path);
-        file.advise_random();
+    NgramTable() {
 #if defined(__linux__)
         CPU_ZERO(&init_affinity_);
         has_init_affinity_ = (pthread_getaffinity_np(pthread_self(), sizeof(init_affinity_), &init_affinity_) == 0);
 #endif
+    }
+
+    size_t add_file(const std::string & path) {
+        for (size_t i = 0; i < file_paths.size(); ++i)
+            if (file_paths[i] == path) return i;
+        auto f = std::make_unique<os::ReadFile>(path);
+        if (!f->ok()) throw std::runtime_error("hf: cannot open " + path);
+        f->advise_random();
+        file_paths.push_back(path);
+        files.push_back(std::move(f));
+        return files.size() - 1;
     }
 
     ~NgramTable() {
@@ -296,8 +308,8 @@ struct NgramTable {
         while (m + 1 < mods.size() && row >= mods[m + 1].start_row) ++m;
         const NgramModule & mod = mods[m];
         const uint64_t local = row - mod.start_row;
-        if (file.read_direct_at(qbuf, size_t(head_dim), mod.w_begin + local * head_dim) != int64_t(head_dim) ||
-            file.read_direct_at(sbuf, size_t(scale_cols), mod.s_begin + local * scale_cols) != int64_t(scale_cols))
+        if (files[mod.w_file]->read_direct_at(qbuf, size_t(head_dim), mod.w_begin + local * head_dim) != int64_t(head_dim) ||
+            files[mod.s_file]->read_direct_at(sbuf, size_t(scale_cols), mod.s_begin + local * scale_cols) != int64_t(scale_cols))
             throw std::runtime_error("hf: DeepSeek-V4.1 ngram_embedding pread failed or hit EOF");
         const auto & qtab = e4m3_lut();
         const auto & stab = e8m0_lut();
@@ -314,28 +326,78 @@ GgufTensor build_engram_table(const HfFolder & h, const std::vector<int> & engra
                               const std::vector<uint64_t> & layer_row_counts, uint64_t head_dim) {
     if (head_dim == 0 || (head_dim % 32) != 0)
         throw std::runtime_error("hf: DeepSeek-V4.1 engram_head_dim must be a positive multiple of 32");
+
+    struct FoundTensor {
+        bool ok = false;
+        SafeTensor tensor;
+    };
+    std::vector<FoundTensor> found_w(engram_layers.size()), found_s(engram_layers.size());
+    std::vector<std::string> w_names(engram_layers.size()), s_names(engram_layers.size());
+    for (size_t i = 0; i < engram_layers.size(); ++i) {
+        const std::string p = "layers." + std::to_string(engram_layers[i]) + ".engram.embed.";
+        w_names[i] = p + "weight";
+        s_names[i] = p + "scale";
+        if (h.has(w_names[i])) found_w[i] = {true, h.at(w_names[i])};
+        if (h.has(s_names[i])) found_s[i] = {true, h.at(s_names[i])};
+    }
+    auto all_found = [&]() {
+        for (size_t i = 0; i < engram_layers.size(); ++i)
+            if (!found_w[i].ok || !found_s[i].ok) return false;
+        return true;
+    };
+    auto absorb_file = [&](const fs::path & path) {
+        const auto idx = safetensors_index_file(path);
+        for (size_t i = 0; i < engram_layers.size(); ++i) {
+            if (!found_w[i].ok) {
+                if (const auto it = idx.find(w_names[i]); it != idx.end()) found_w[i] = {true, it->second};
+            }
+            if (!found_s[i].ok) {
+                if (const auto it = idx.find(s_names[i]); it != idx.end()) found_s[i] = {true, it->second};
+            }
+        }
+    };
+
     const fs::path local_path = h.dir() / "ngram_embedding.safetensors";
     const fs::path shared_path = h.dir().parent_path() / "shared" / "ngram_embedding.safetensors";
     std::error_code ec;
-    fs::path ngram_path;
-    if (fs::is_regular_file(local_path, ec)) ngram_path = local_path;
-    else if (fs::is_regular_file(shared_path, ec)) ngram_path = shared_path;
-    else {
-        throw std::runtime_error("hf: DeepSeek-V4.1 missing ngram_embedding.safetensors (checked " +
-                                 local_path.string() + " and " + shared_path.string() + ")");
+    if (!all_found()) {
+        if (fs::is_regular_file(local_path, ec)) absorb_file(local_path);
+        else if (fs::is_regular_file(shared_path, ec)) absorb_file(shared_path);
     }
-    const auto idx = safetensors_index_file(ngram_path);
-    auto tab = std::make_shared<NgramTable>(ngram_path.string());
+    if (!all_found()) {
+        // Fallback for checkpoints whose Engram tables live in separate safetensors shards in the folder
+        // (e.g. official 1214 model-00047/00048-of-00048.safetensors symlinked alongside EXL3 shards).
+        std::vector<fs::path> extra;
+        for (const auto & entry : fs::directory_iterator(h.dir(), ec)) {
+            if (ec) break;
+            const fs::path p = entry.path();
+            if (p.extension() != ".safetensors") continue;
+            if (p.filename() == "ngram_embedding.safetensors") continue;
+            std::error_code fec;
+            if (!fs::is_regular_file(p, fec)) continue;
+            extra.push_back(p);
+        }
+        // Check reverse-lexicographically so high-numbered Engram shards (e.g. 00047/00048) match first.
+        std::sort(extra.begin(), extra.end(), std::greater<fs::path>());
+        for (const fs::path & p : extra) {
+            absorb_file(p);
+            if (all_found()) break;
+        }
+    }
+    if (!all_found()) {
+        throw std::runtime_error("hf: DeepSeek-V4.1 missing Engram embed tables (checked model index, " +
+                                 local_path.string() + ", " + shared_path.string() + ", and *.safetensors in " +
+                                 h.dir().string() + ")");
+    }
+
+    auto tab = std::make_shared<NgramTable>();
     tab->head_dim = head_dim;
     tab->scale_cols = head_dim / 32;
     uint64_t row_cursor = 0;
     for (size_t i = 0; i < engram_layers.size(); ++i) {
         const std::string p = "layers." + std::to_string(engram_layers[i]) + ".engram.embed.";
-        const auto wit = idx.find(p + "weight");
-        const auto sit = idx.find(p + "scale");
-        if (wit == idx.end() || sit == idx.end())
-            throw std::runtime_error("hf: DeepSeek-V4.1 ngram_embedding.safetensors missing " + p + "{weight,scale}");
-        const SafeTensor & w = wit->second, & sc = sit->second;
+        const SafeTensor & w = found_w[i].tensor;
+        const SafeTensor & sc = found_s[i].tensor;
         if (w.dtype != "F8_E4M3" || (sc.dtype != "F8_E8M0" && sc.dtype != "U8"))
             throw std::runtime_error("hf: DeepSeek-V4.1 unexpected ngram_embedding dtype for " + p);
         if (w.shape.size() != 2 || w.shape[1] != head_dim || w.shape[0] < layer_row_counts[i] ||
@@ -350,7 +412,9 @@ GgufTensor build_engram_table(const HfFolder & h, const std::vector<int> & engra
         // shard padding beyond layer_row_counts[i] so subsequent modules map to their exact logical row range.
         if (layer_row_counts[i] > std::numeric_limits<uint64_t>::max() - row_cursor)
             throw std::runtime_error("hf: DeepSeek-V4.1 ngram_embedding total rows overflow");
-        tab->mods.push_back({row_cursor, w.begin, sc.begin});
+        const size_t wf = tab->add_file(w.file);
+        const size_t sf = tab->add_file(sc.file);
+        tab->mods.push_back({row_cursor, wf, sf, w.begin, sc.begin});
         row_cursor += layer_row_counts[i];
     }
     if (row_cursor > std::numeric_limits<uint64_t>::max() / (head_dim * 4u))

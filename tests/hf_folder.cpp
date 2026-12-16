@@ -334,6 +334,29 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
         }
         check(padded_ok, "padded multi-module parallel Engram gather maps logical offsets without reading padding rows");
 
+        // 3b. Multi-shard Engram discovery (official 1214 layout: separate model-00047/00048-of-00048.safetensors,
+        // no ngram_embedding.safetensors).
+        {
+            const fs::path sd = base_dir / "ds41-split-engram";
+            fs::create_directories(sd);
+            for (const char * fn : {"config.json", "tokenizer.json", "tokenizer_config.json",
+                                    "chat_template.jinja", "model.safetensors"})
+                fs::copy_file(pd / fn, sd / fn);
+            std::map<std::string, T> s0, s1;
+            s0["layers.0.engram.embed.weight"] = ets.at("layers.0.engram.embed.weight");
+            s0["layers.0.engram.embed.scale"] = ets.at("layers.0.engram.embed.scale");
+            s1["layers.1.engram.embed.weight"] = ets.at("layers.1.engram.embed.weight");
+            s1["layers.1.engram.embed.scale"] = ets.at("layers.1.engram.embed.scale");
+            write_safetensors(sd / "model-00047-of-00048.safetensors", s0);
+            write_safetensors(sd / "model-00048-of-00048.safetensors", s1);
+            const GgufFile sf = gguf_open(sd.string());
+            const auto & set = sf.tensors.at("per_layer_token_embd.weight");
+            check(set.ne == et.ne, "split-shard Engram preserves logical row shape");
+            std::vector<float> sout(req.size() * size_t(edim), -99.f);
+            set.gather(req, sout.data());
+            check(sout == out, "split-shard parallel Engram gather matches single-file gather bit-identically");
+        }
+
         // 4. Malformed rejection checks:
         // 4a) Duplicate & unsorted engram_layer_ids rejected.
         for (const char * bad_ids : {"[1,1]", "[1,0]"}) {
