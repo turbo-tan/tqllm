@@ -125,7 +125,7 @@ __global__ void __launch_bounds__(128, 4) k_idx_score_tc_fp4(
                 const uint32_t h1_b = __shfl_sync(0xffffffffu, e2m1_lut, int((byte >> 4) & 0xfu), 16);
                 const uint32_t packed = h0_b | (h1_b << 16);
                 const __half2 h2 = *reinterpret_cast<const __half2 *>(&packed);
-                if (__builtin_expect(normal_e, 1)) {
+                if (normal_e) {
                     dst[w * 4 + j] = __hmul2(h2, sc);
                 } else {
                     const float2 f2 = __half22float2(h2);

@@ -31,7 +31,7 @@ __device__ __forceinline__ double block_sum_f64(double v, double * red) {
 __device__ __forceinline__ float round_e4m3fn_dev(float x) {
     const uint32_t u = __float_as_uint(x);
     const uint32_t au = u & 0x7FFFFFFFu;
-    if (__builtin_expect(au >= 0x7F800000u, 0)) return x;  // NaN / Inf
+    if (au >= 0x7F800000u) return x;  // NaN / Inf
     const uint32_t sign = u & 0x80000000u;
     if (au >= 0x43E00000u) return __uint_as_float(sign | 0x43E00000u);  // clamp to +-448.0f
     if (au >= 0x3C800000u) {
@@ -48,7 +48,7 @@ __device__ __forceinline__ float round_e4m3fn_dev(float x) {
 // for finite positive normal floats q in [2^-126, 2^126) (covers every finite amax in FP8/FP4 quantization).
 __device__ __forceinline__ void ceil_pow2_scale_inv(float q, float & s, float & inv_s) {
     const uint32_t qu = __float_as_uint(q);
-    if (__builtin_expect(qu >= 0x00800000u && qu < 0x7E800000u, 1)) {
+    if (qu >= 0x00800000u && qu < 0x7E800000u) {
         const uint32_t su = (qu + 0x007FFFFFu) & 0x7F800000u;
         s = __uint_as_float(su);
         inv_s = __uint_as_float(0x7F000000u - su);

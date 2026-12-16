@@ -44,7 +44,7 @@ __device__ __forceinline__ float iq_sum32_h(const uint4 x[4]) {
     s0 = __hadd2(s0, s2); s4 = __hadd2(s4, s6);
     const float2 f0 = __half22float2(s0), f4 = __half22float2(s4);
     float sum = (f0.x + f0.y) + (f4.x + f4.y);
-    if (__builtin_expect(!isfinite(sum), 0)) {
+    if (!isfinite(sum)) {
         sum = 0.0f;
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
@@ -76,7 +76,7 @@ __device__ __forceinline__ float iq1s_dot32(uint32_t qs, uint32_t qh, float d,
         const float2 a2 = __half22float2(gacc);
         dot += a2.x + a2.y;
     }
-    if (__builtin_expect(!isfinite(dot), 0)) {
+    if (!isfinite(dot)) {
         dot = 0.0f;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
@@ -122,7 +122,7 @@ __device__ __forceinline__ float iq2xxs_dot32(uint2 w01, float d, const uint4 x_
         dot += a2.x + a2.y;
     }
     dot *= scale_back;
-    if (__builtin_expect(!isfinite(dot), 0)) {
+    if (!isfinite(dot)) {
         dot = 0.0f;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
@@ -305,7 +305,7 @@ iq2xxs_vec_k(const uint8_t * __restrict__ wa, const void * __restrict__ auxa,
         const float2 vm = __half22float2(vmax2);
         const bool need_scale = fmaxf(vm.x, vm.y) > 256.0f;
         const float scale_back = need_scale ? 64.0f : 1.0f;
-        if (__builtin_expect(need_scale, 0)) {
+        if (need_scale) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 x[i].x = iq_h2u2(__hmul2(iq_u2h2(x[i].x), sc64));

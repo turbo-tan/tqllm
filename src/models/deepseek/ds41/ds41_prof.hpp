@@ -7,7 +7,9 @@
 #include "host_expert_tier.hpp"
 #include "tq3_expert_cache.hpp"
 
+#if !defined(_WIN32)
 #include <sys/resource.h>
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -57,21 +59,28 @@ struct Ds41Prof {
 
     // bytes this process caused to be read from storage (page-cache misses of the mapped expert shards included)
     static uint64_t disk_read_bytes() {
+#if defined(__linux__)
         std::ifstream io("/proc/self/io");
         for (std::string key; io >> key;) {
             uint64_t value = 0;
             io >> value;
             if (key == "read_bytes:") return value;
         }
+#endif
         return 0;
     }
     static uint64_t major_page_faults() {
+#if !defined(_WIN32)
         rusage usage{};
         getrusage(RUSAGE_SELF, &usage);
         return uint64_t(usage.ru_majflt);
+#else
+        return 0;
+#endif
     }
     static void vmstat_swap(uint64_t &in_pages, uint64_t &out_pages) {
         in_pages = out_pages = 0;
+#if defined(__linux__)
         std::ifstream vm("/proc/vmstat");
         for (std::string key; vm >> key;) {
             uint64_t value = 0;
@@ -79,6 +88,7 @@ struct Ds41Prof {
             if (key == "pswpin") in_pages = value;
             else if (key == "pswpout") out_pages = value;
         }
+#endif
     }
     static double ms_between(Clock::time_point a, Clock::time_point b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
