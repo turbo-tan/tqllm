@@ -31,7 +31,7 @@ std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, cons
     }
     FnConfig cfg; cfg.exact = o.exact; cfg.tree = o.tree; cfg.gdn_state_f16 = o.gdn_state_f16; cfg.native_mtp = o.native_mtp;
     cfg.prompt_cache = o.prompt_cache; cfg.prompt_cache_set = o.prompt_cache_set; cfg.prompt_park = o.prompt_park; cfg.turn_fast = o.turn_fast;
-    cfg.ablate = o.ablate; cfg.draft_model = o.draft_model; cfg.draft_vocab = o.draft_vocab; cfg.qsa_from = o.qsa_from; cfg.kv = o.kv;
+    cfg.ablate = o.ablate; cfg.draft_model = o.draft_model; cfg.draft_keep_mtp = o.draft_keep_mtp; cfg.draft_vocab = o.draft_vocab; cfg.qsa_from = o.qsa_from; cfg.kv = o.kv;
     cfg.loop_adapter = o.loop_adapter; cfg.loop_passes = o.loop_passes; cfg.loop_cd_omega = o.loop_cd_omega; cfg.self_spec = o.self_spec;
     if (!tokenizer.empty() && ((o.prompt_cache || !o.prompt_cache_set) || !o.loop_adapter.empty() || o.loop_passes > 1)) {
         tqllm::Tokenizer tok; tok.load(tokenizer);
