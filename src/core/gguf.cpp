@@ -434,6 +434,10 @@ std::string find_alt_shard(const std::filesystem::path & shard0, uint64_t idx, u
 
 std::vector<std::string> gguf_split_paths(const std::string & path, GgufDialect dialect) {
     if (hf_folder(path)) return {path};
+    // Finding the shards needs only the split.* keys, so every header is read without tensor-type checks: a direct
+    // --model <RCO shard 1> (type 42 experts) must resolve its shards the same as a .tqfn manifest does (#225).
+    (void) dialect;
+    dialect = GgufDialect::Metadata;
     const GgufFile f = gguf_open_shard(path, dialect);
     const uint64_t count = uint64_t(f.num("split.count", 1));
     if (count <= 1) return {path};

@@ -1423,7 +1423,8 @@ void pplx_gdn_chunked_varlen(const void * qkv, const void * a0, const void * b0,
 
 bool PplxEmbedder::is_embedding_gguf(const std::string & gguf_path) {
     if (gguf_path.size() < 5 || gguf_path.compare(gguf_path.size() - 5, 5, ".gguf") != 0) return false;
-    return gguf_open(gguf_path).has("pplx.embedding_length");
+    // header only: tqserve asks this of every --model .gguf, including RCO files with type-42 experts (#225)
+    return gguf_open(gguf_path, GgufDialect::Metadata).has("pplx.embedding_length");
 }
 
 }  // namespace tqllm

@@ -177,7 +177,7 @@ static void check_real_file() {
 
 static void write_dummy_split_gguf(const std::filesystem::path & path, uint64_t split_no, uint64_t split_count,
                                    uint64_t total_tensors, const std::string & tensor_name, uint32_t tensor_type,
-                                   uint64_t n0, uint64_t n1) {
+                                   uint64_t n0, uint64_t n1, uint64_t payload_bytes = 0) {
     std::vector<char> buf;
     auto push_bytes = [&](const void * p, size_t n) {
         const auto * c = static_cast<const char *>(p);
@@ -203,7 +203,7 @@ static void write_dummy_split_gguf(const std::filesystem::path & path, uint64_t 
     push_u32(tensor_type);
     push_u64(0);
     while (buf.size() % 32) buf.push_back(0);
-    const uint64_t payload = tqllm::gguf_tensor_bytes(tensor_type, {n0, n1}, tensor_name);
+    const uint64_t payload = payload_bytes ? payload_bytes : tqllm::gguf_tensor_bytes(tensor_type, {n0, n1}, tensor_name);
     buf.resize(buf.size() + size_t(payload), 0);
     std::filesystem::create_directories(path.parent_path());
     std::ofstream out(path, std::ios::binary);
@@ -238,6 +238,16 @@ static void check_split_ngram_fallback() {
         const auto canon_paths = tqllm::gguf_split_paths(s0.string());
         if (canon_paths.size() != 2 || canon_paths[1] != s1_canon.string()) {
             printf("   FAIL split canonical precedence\n");
+            ++failures;
+        }
+        // #225: a split whose shards hold RCO type-42 experts resolves with the default dialect (direct --model shard 1)
+        const fs::path r0 = tmp / "rco" / "Qwen3.8-Flash-Next-RCO-00001-of-00002.gguf";
+        const fs::path r1 = tmp / "rco" / "Qwen3.8-Flash-Next-RCO-00002-of-00002.gguf";
+        write_dummy_split_gguf(r0, 0, 2, 2, "blk.0.ffn_down_exps.weight", 42, 64, 2, 2 * 18);
+        write_dummy_split_gguf(r1, 1, 2, 2, "blk.1.ffn_down_exps.weight", 42, 64, 2, 2 * 18);
+        const auto rco_paths = tqllm::gguf_split_paths(r0.string());
+        if (rco_paths.size() != 2 || rco_paths[1] != r1.string()) {
+            printf("   FAIL split paths over type-42 shards\n");
             ++failures;
         }
         printf("   ngram split shard fallback: OK\n");
