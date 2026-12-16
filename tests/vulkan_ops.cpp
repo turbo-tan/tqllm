@@ -1321,7 +1321,7 @@ void test_qsa(vk::Device & d) {
         struct { uint32_t heads, stride, rot; float log2_theta; } rp{heads, stride, kRot, std::log2(kTheta)};
         struct { uint32_t heads, stride, rot; float log2_theta; uint32_t n, token_stride; } bp{heads, stride, kRot, std::log2(kTheta), n, heads * stride};
         Graph g(d);
-        g.dispatch(d.pipeline("rope_tab"), {xa, step, tb}, &rp, sizeof(rp), 1);
+        g.dispatch(d.pipeline("rope_tab"), {xa, step, tb}, &rp, sizeof(rp), (heads * kRot / 2 + 63) / 64);
         g.dispatch(d.pipeline("rope_batch_tab"), {xb, step, tb}, &bp, sizeof(bp), (heads * kRot / 2 + 63) / 64, n);
         g.run();
         const auto ra = download(d, xa, x.size()), rb = download(d, xb, x.size());
