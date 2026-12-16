@@ -1830,9 +1830,13 @@ inline DrafterChoice select_drafter_by_residency(bool dflash_available, bool mtp
 
 // Single-slot runs load DFlash2 when auto-slots or residency picks it; multi-slot batched DFlash2 (~1.3 GB for
 // weights, K/V rings, and feature table) loads only when every expert fits on device (or on unified memory).
+// small_volta: a small card without m16n8 MMA (V100 16 GB). Its DFlash2 weights cost expert slots (230 vs 247 of 256
+// per layer) and greedy decode measured 80.5 tok/s with DFlash2 vs 115.4 MTP-only (12-16, 3.3 ad3767b30, 16K context):
+// with an MTP head it drafts with MTP and leaves DFlash2 unloaded (owner 12-16: DFlash2 on the 3090, not on the V100).
 inline bool should_load_dflash(int nslots, bool dflash_available, bool mtp_available,
-                               bool every_expert_resident, bool slots_auto, bool unified_memory) {
+                               bool every_expert_resident, bool slots_auto, bool unified_memory, bool small_volta = false) {
     if (!dflash_available) return false;
+    if (small_volta && mtp_available) return false;
     if (nslots <= 1) {
         return slots_auto ||
                select_drafter_by_residency(true, mtp_available, every_expert_resident) == DrafterChoice::Dflash2;

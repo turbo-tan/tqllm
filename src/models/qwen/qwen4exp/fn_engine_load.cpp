@@ -217,7 +217,12 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     { int dev = 0, um = 0; cudaGetDevice(&dev);
       f.cp->run.unified_memory = cudaDeviceGetAttribute(&um, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) == cudaSuccess && um; }
     const auto & c = f.cp->config; auto & checkpoint = *f.cp; FnConfig & run = checkpoint.run; FnRuntime & rt = checkpoint.rt;
-    const bool mtp_loaded = checkpoint.has_mtp && f.drafts > 0 && (f.dflash.empty() || !f.mtp.empty() || options.draft_keep_mtp);
+    // a 16 GB card without m16n8 MMA (V100) drafts with the checkpoint's MTP head even when a dflash= line is given:
+    // DFlash2 costs it expert slots and speed there (should_load_dflash small_volta, measured 12-16)
+    const bool volta_16g = [] { size_t fr = 0, tot = 0; return !tqllm::has_mma_m16n8() && cudaMemGetInfo(&fr, &tot) == cudaSuccess &&
+                                                            tot <= (size_t(17) << 30); }();
+    const bool mtp_loaded = checkpoint.has_mtp && f.drafts > 0 &&
+                            (f.dflash.empty() || !f.mtp.empty() || options.draft_keep_mtp || volta_16g);
     const uint64_t mtp_bytes = mtp_loaded ? checkpoint.mtp_bytes() : 0;
     if (run.split) {  // --split layer: this rank's trunk layers; what one rank cannot cover yet is refused
         require(!run.ep, "--split layer and --split experts cannot be combined");
@@ -742,7 +747,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // DFlash2 drafter (manifest dflash=): one sequence at a time drafts with it, several with MTP (Strata's Auto rule);
     // loaded before the banks are sized so its weights, tables and K/V ring are counted
     if (tqllm::flashnext::should_load_dflash(int(slots_.size()), !f.dflash.empty(), bool(f.mtp_cache),
-                                             f.slots >= c.experts, f.slots_auto, checkpoint.run.unified_memory)) {
+                                             f.slots >= c.experts, f.slots_auto, checkpoint.run.unified_memory, volta_small)) {
         PersistentAlloc keep;
         const int dvocab = checkpoint.draft_vocab_size();
         const uint32_t * dmap = checkpoint.draft_vocab_device();

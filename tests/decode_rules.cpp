@@ -1289,6 +1289,12 @@ int main() {
               "multi-slot dual drafter with spilling experts falls back to MTP");
         check(should_load_dflash(16, true, true, true, true, false),
               "multi-slot discrete card loads batched DFlash2 when all experts fit");
+        check(!should_load_dflash(1, true, true, false, true, false, true),
+              "small V100 with an MTP head: DFlash2 stays unloaded, MTP drafts");
+        check(should_load_dflash(1, true, false, false, true, false, true),
+              "small V100 without an MTP head: DFlash2 is still the only drafter");
+        check(should_load_dflash(1, true, true, false, true, false, false),
+              "3090-class single slot, auto slots: DFlash2 loads as before");
     }
     {   // MTP step graphs (fn_mtp.cpp mtp_batch_graph)
         check(mtp_graph_ok(1, 8, false, true, false, false, true, true, 40, 1024, false) &&
