@@ -1,6 +1,7 @@
 #pragma once
 // DeepSeek-V4.1-Flash-1214 (GGUF architecture `deepseek41`) metadata parser and schema validator.
 #include "gguf.hpp"
+#include "layer_split.hpp"
 
 #include <cstdint>
 #include <string>
@@ -98,5 +99,17 @@ std::vector<DeepSeek41TensorSpec> deepseek41_required_tensors(const DeepSeek41Co
 
 // Validates both metadata config and all required tensors + shapes in `gguf`.
 DeepSeek41Config deepseek41_validate_gguf(const GgufFile & gguf);
+
+// Returns all dependency-clean layer split boundaries b in [1, block_count - 1]
+// (no layer l >= b references a kv_source, index_source, or candidate_source_layer < b).
+std::vector<uint32_t> deepseek41_valid_split_points(const DeepSeek41Config & cfg);
+
+// Throws std::invalid_argument if any split boundary crosses a cross-layer SLA dependency.
+void deepseek41_validate_split(const DeepSeek41Config & cfg, const std::vector<LayerRange> & ranges);
+
+// Picks world - 1 strictly increasing dependency-clean split boundaries closest to each rank's budget share.
+std::vector<uint32_t> deepseek41_choose_split_at(const DeepSeek41Config & cfg,
+                                                 const std::vector<uint64_t> & cost,
+                                                 const std::vector<uint64_t> & budget);
 
 }  // namespace tqllm

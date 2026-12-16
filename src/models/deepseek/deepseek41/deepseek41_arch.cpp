@@ -1,5 +1,6 @@
 #include "deepseek41_arch.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <unordered_set>
@@ -407,6 +408,113 @@ DeepSeek41Config deepseek41_validate_gguf(const GgufFile & gguf) {
         }
     }
     return cfg;
+}
+
+std::vector<uint32_t> deepseek41_valid_split_points(const DeepSeek41Config & cfg) {
+    std::vector<uint32_t> valid;
+    const uint32_t nl = cfg.block_count;
+    if (nl < 2) return valid;
+    for (uint32_t b = 1; b < nl; ++b) {
+        bool ok = true;
+        for (uint32_t l = b; l < nl; ++l) {
+            if (l < cfg.layer_kv_source.size() && cfg.layer_kv_source[l] >= 0 &&
+                uint32_t(cfg.layer_kv_source[l]) < b) {
+                ok = false;
+                break;
+            }
+            if (l < cfg.layer_index_source.size() && cfg.layer_index_source[l] >= 0 &&
+                uint32_t(cfg.layer_index_source[l]) < b) {
+                ok = false;
+                break;
+            }
+            if (l < cfg.is_index_source.size() && cfg.is_index_source[l] && cfg.candidate_source_layer >= 0 &&
+                int32_t(l) > cfg.candidate_source_layer && uint32_t(cfg.candidate_source_layer) < b) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) valid.push_back(b);
+    }
+    return valid;
+}
+
+void deepseek41_validate_split(const DeepSeek41Config & cfg, const std::vector<LayerRange> & ranges) {
+    if (ranges.size() <= 1) return;
+    const auto valid = deepseek41_valid_split_points(cfg);
+    auto fmt_valid = [&]() {
+        std::string s;
+        for (size_t i = 0; i < valid.size(); ++i) {
+            if (i) s += ",";
+            s += std::to_string(valid[i]);
+        }
+        return s.empty() ? std::string("none") : s;
+    };
+    for (size_t r = 1; r < ranges.size(); ++r) {
+        const uint32_t b = ranges[r].lo;
+        if (std::find(valid.begin(), valid.end(), b) == valid.end()) {
+            throw std::invalid_argument("deepseek41: --split-at boundary " + std::to_string(b) +
+                                        " crosses a shared KV/index/candidate layer dependency (valid cut points: " +
+                                        fmt_valid() + ")");
+        }
+    }
+}
+
+std::vector<uint32_t> deepseek41_choose_split_at(const DeepSeek41Config & cfg,
+                                                 const std::vector<uint64_t> & cost,
+                                                 const std::vector<uint64_t> & budget) {
+    const size_t W = budget.size();
+    const uint32_t nl = cfg.block_count;
+    if (W < 2) return {};
+    if (cost.size() != nl) {
+        throw std::invalid_argument("deepseek41: split cost vector size mismatch");
+    }
+    const auto valid = deepseek41_valid_split_points(cfg);
+    const size_t K = W - 1;
+    if (valid.size() < K) {
+        throw std::invalid_argument("deepseek41: only " + std::to_string(valid.size()) +
+                                    " dependency-clean split boundaries for " + std::to_string(W) + " ranks");
+    }
+    std::vector<double> pref(size_t(nl) + 1, 0.0);
+    for (uint32_t l = 0; l < nl; ++l) pref[size_t(l) + 1] = pref[l] + double(cost[l]);
+    if (pref[nl] <= 0.0) {
+        for (uint32_t l = 0; l < nl; ++l) pref[size_t(l) + 1] = double(l + 1);
+    }
+    double sum_b = 0.0;
+    for (uint64_t b : budget) sum_b += double(b ? b : 1);
+    std::vector<double> target(K, 0.0);
+    double run_b = 0.0;
+    for (size_t r = 0; r < K; ++r) {
+        run_b += double(budget[r] ? budget[r] : 1);
+        target[r] = pref[nl] * (run_b / sum_b);
+    }
+    const size_t M = valid.size();
+    const double kInf = 1e300;
+    std::vector<std::vector<double>> dp(K, std::vector<double>(M, kInf));
+    std::vector<std::vector<int>> par(K, std::vector<int>(M, -1));
+    for (size_t i = 0; i < M; ++i) dp[0][i] = std::abs(pref[valid[i]] - target[0]);
+    for (size_t r = 1; r < K; ++r) {
+        for (size_t i = r; i < M; ++i) {
+            const double err = std::abs(pref[valid[i]] - target[r]);
+            for (size_t p = r - 1; p < i; ++p) {
+                const double cand = dp[r - 1][p] + err;
+                if (cand < dp[r][i]) {
+                    dp[r][i] = cand;
+                    par[r][i] = int(p);
+                }
+            }
+        }
+    }
+    size_t best_i = K - 1;
+    for (size_t i = K; i < M; ++i) {
+        if (dp[K - 1][i] < dp[K - 1][best_i]) best_i = i;
+    }
+    std::vector<uint32_t> bounds(K, 0);
+    int cur = int(best_i);
+    for (size_t r = K; r-- > 0;) {
+        bounds[r] = valid[size_t(cur)];
+        cur = par[r][size_t(cur)];
+    }
+    return bounds;
 }
 
 }  // namespace tqllm

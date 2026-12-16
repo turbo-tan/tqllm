@@ -230,6 +230,31 @@ int main() {
         // 4 global + 24 base per layer * 40 (960) + 16 kv_src + 3 comp_gate + 16 idx_src + 4 engram = 1003
         check(specs.size() == 1003, "required tensor count == 1003 (got " + std::to_string(specs.size()) + ")");
 
+        // Layer split boundary invariants for 40-layer prod topology:
+        // {1, 2, 8, 14, 20} are the only cuts that do not cross shared KV/index/candidate sources.
+        const auto valid_cuts = tqllm::deepseek41_valid_split_points(cfg);
+        const std::vector<uint32_t> expect_cuts = {1, 2, 8, 14, 20};
+        check(valid_cuts == expect_cuts, "prod valid split points == {1,2,8,14,20}");
+
+        std::vector<uint64_t> uniform_cost(40, 100);
+        const auto sym2 = tqllm::deepseek41_choose_split_at(cfg, uniform_cost, {24ULL << 30, 24ULL << 30});
+        check(sym2 == std::vector<uint32_t>{20}, "symmetric 2-GPU picks split at 20");
+        const auto asym2 = tqllm::deepseek41_choose_split_at(cfg, uniform_cost, {12ULL << 30, 24ULL << 30});
+        check(asym2 == std::vector<uint32_t>{14}, "1:2 asymmetric 2-GPU picks split at 14");
+        const auto tri3 = tqllm::deepseek41_choose_split_at(cfg, uniform_cost, {10, 10, 20});
+        check(tri3 == std::vector<uint32_t>({8, 20}), "3-GPU picks valid increasing split {8, 20}");
+
+        tqllm::deepseek41_validate_split(cfg, tqllm::split_ranges(40, 2, {20}));
+        for (uint32_t bad : {3u, 7u, 18u, 21u, 30u}) {
+            bool threw = false;
+            try {
+                tqllm::deepseek41_validate_split(cfg, tqllm::split_ranges(40, 2, {bad}));
+            } catch (const std::invalid_argument &) {
+                threw = true;
+            }
+            check(threw, "invalid split boundary " + std::to_string(bad) + " rejected");
+        }
+
         // Full validation pass on a small complete GGUF whose tensor bytes fit cleanly in a tiny file.
         MiniGgufWriter full;
         full.kv_str("general.architecture", "deepseek41");

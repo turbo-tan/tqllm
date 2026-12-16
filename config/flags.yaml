@@ -55,6 +55,18 @@ flags:
     kind: user
     default: "0"
     doc: "DeepSeek-V4.1-Flash-1214: sequential multi-thread prewarm of up to N routed experts per layer bank on load (0 disables)"
+  - name: TQLLM_DS41_HOST_TIER_MB
+    kind: user
+    default: "auto"
+    doc: "DeepSeek-V4.1-Flash-1214: pinned host RAM MiB budget for HostExpertTier on discrete GPUs (0 disables; auto sizes from available host RAM divided by local split ranks)"
+  - name: TQLLM_DS41_RESERVE_MB
+    kind: user
+    default: "2048"
+    doc: "DeepSeek-V4.1-Flash-1214: device MiB reserve kept free on discrete GPUs after dense weights and workspace alloc when auto-sizing MixedExpertCache banks"
+  - name: TQLLM_DS41_WARM_TIER
+    kind: user
+    default: "0"
+    doc: "DeepSeek-V4.1-Flash-1214: fill HostExpertTier pinned RAM blocks sequentially at startup (1 enables; 0 loads on demand)"
   - name: TQLLM_DEBUG_DRAFT
     kind: retired
     default: "-"

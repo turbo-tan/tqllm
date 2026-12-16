@@ -183,6 +183,21 @@ void register_builtin_engines() {
                          return p.extension() == ".gguf" && is_deepseek41_gguf(p.string());
                      },
                      [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions & o) {
+                         if (o.split_layers) {
+                             if (o.tp_world < 2) {
+                                 throw std::invalid_argument("--split layer: two or more GPUs (--tp-rank R, --tp-world N)");
+                             }
+                             if (o.tp_rank > 0 && o.tp_peer.empty()) {
+                                 throw std::invalid_argument("--split layer: rank " + std::to_string(o.tp_rank) +
+                                                             " needs --tp-peer (rank 0's address)");
+                             }
+                             auto comm = std::make_shared<TpComm>(o.tp_rank, o.tp_world,
+                                                                  o.tp_peer.empty() ? "127.0.0.1" : o.tp_peer, o.tp_port);
+                             auto e = make_deepseek41_split_engine(m, t, c, slots, comm, o.split_at);
+                             e->lockstep_channel = std::make_shared<TpChannel>(comm);
+                             e->lockstep_rank = o.tp_rank;
+                             return e;
+                         }
                          return make_deepseek41_engine(m, t, c, slots, o);
                      },
                      false});

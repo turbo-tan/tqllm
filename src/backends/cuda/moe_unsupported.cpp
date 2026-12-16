@@ -25,4 +25,8 @@ std::unique_ptr<Engine> make_minimax_engine(const std::string &, uint32_t, const
 std::unique_ptr<Engine> make_deepseek41_engine(const std::string &, const std::string &, uint32_t, int, const EngineOptions &) {
     unavailable("DeepSeek-V4.1-Flash-1214");
 }
+std::unique_ptr<Engine> make_deepseek41_split_engine(const std::string &, const std::string &, uint32_t, int,
+                                                     std::shared_ptr<TpComm>, const std::vector<uint32_t> &) {
+    unavailable("DeepSeek-V4.1-Flash-1214");
+}
 }  // namespace tqllm

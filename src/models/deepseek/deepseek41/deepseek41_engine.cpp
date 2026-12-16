@@ -2,17 +2,21 @@
 #include "deepseek41_arch.hpp"
 #include "deepseek41_cpu.hpp"
 #include "deepseek41_engram.hpp"
+#include "deepseek41_host_tier.hpp"
 #include "deepseek41_kernels.cuh"
 #include "deepseek41_spec.hpp"
+#include "deepseek41_state.hpp"
 
 #include "common_kernels.cuh"
 #include "debug.hpp"
 #include "dequant.hpp"
-#include "dev_alloc.cuh"
+#include "device_free.hpp"
 #include "device_free_cuda.hpp"
 #include "expert_bank_plan.hpp"
 #include "gguf.hpp"
 #include "gguf_mapped.hpp"
+#include "host_expert_tier.hpp"
+#include "layer_split.hpp"
 #include "moe_common.cuh"
 #include "moe_kernels.cuh"
 #include "packed_experts.hpp"
@@ -20,6 +24,7 @@
 #include "stacked_experts.hpp"
 #include "suffix_copy.hpp"
 #include "token_sampling.hpp"
+#include "tp_comm.hpp"
 #include "tq3_expert_cache.hpp"
 #include "tqllm/tokenizer.hpp"
 #include "weight_format.hpp"
@@ -36,6 +41,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -49,104 +56,21 @@ namespace tqllm {
 namespace {
 
 using bf16 = __nv_bfloat16;
+using ds41_detail::Buf;
+using ds41_detail::ck;
+using ds41_detail::DsLayer;
+using ds41_detail::M;
+using ds41_detail::split_count;
 
 constexpr int kSmallRows = 32;
 constexpr uint32_t kPrefillChunk = 128;
 constexpr uint32_t kVerifyCap = 16;
 
-void ck(cudaError_t e) {
-    if (e != cudaSuccess) throw std::runtime_error(std::string("deepseek41: ") + cudaGetErrorString(e));
-}
-
-struct Buf {
-    void * p = nullptr;
-    size_t bytes = 0;
-    Buf() = default;
-    explicit Buf(size_t n) : bytes(n) {
-        if (bytes) ck(tqllm_cuda::dev_malloc(&p, bytes));
-    }
-    ~Buf() {
-        if (p) tqllm_cuda::dev_free(p);
-    }
-    Buf(Buf && o) noexcept : p(std::exchange(o.p, nullptr)), bytes(std::exchange(o.bytes, 0)) {}
-    Buf & operator=(Buf && o) noexcept {
-        if (this != &o) {
-            if (p) tqllm_cuda::dev_free(p);
-            p = std::exchange(o.p, nullptr);
-            bytes = std::exchange(o.bytes, 0);
-        }
-        return *this;
-    }
-    Buf(const Buf &) = delete;
-    Buf & operator=(const Buf &) = delete;
-    template <class T>
-    T * as() const {
-        return static_cast<T *>(p);
-    }
-};
-
-struct M {
-    Mat m;
-    const float * f32 = nullptr;
-    const __half * f16 = nullptr;
-    int rows = 0, cols = 0;
-    mutable int f32_out = -1;
-    explicit operator bool() const { return rows != 0; }
-};
-
-struct DsLayer {
-    const float * attn_norm = nullptr, * ffn_norm = nullptr;
-    const float * q_a_norm = nullptr, * kv_a_norm = nullptr, * attn_sinks = nullptr;
-    M hc_fn[2];
-    const float * hc_base[2] = {}, * hc_scale[2] = {};
-
-    M q_a, q_b, kv;
-    std::vector<M> wo_a;  // o_group_count slices of [o_lora_rank, o_group_in]
-    M wo_b;
-
-    // Compressor & Indexer
-    M comp_kv, comp_gate;
-    const float * comp_norm = nullptr;
-    M idx_k, idx_q, idx_w;
-    const float * idx_k_norm = nullptr;
-
-    // Engram
-    M engram_kv;
-    const float * engram_gate = nullptr;
-
-    // MoE
-    M router;
-    const float * probs_bias = nullptr;
-    M sh_gate, sh_up, sh_down;
-    Mat e_gate, e_up, e_down;
-    const float * e_gate_f32 = nullptr, * e_up_f32 = nullptr, * e_down_f32 = nullptr;
-    int paired = -1;
-
-    // State buffers on device
-    Buf win_kv;        // [sliding_window, key_length] F32
-    Buf win_kv_bak;    // [kVerifyCap, key_length] F32 (verify rollback)
-    Buf comp_kv_state; // [ratio, key_length] F32
-    Buf comp_sc_state; // [ratio, key_length] F32
-    Buf comp_kv_bak, comp_sc_bak;
-    Buf comp_ckv_hist, comp_cgate_hist;
-    Buf compress_kv;   // [max_clen, key_length] F32 (kv_source layers)
-    Buf idx_k_cache;   // [max_clen, indexer_key_length] F32 (kv_source layers)
-    Buf cand_mask;     // [max_clen] u8 (candidate_source_layer)
-    Buf cand_mask_bak;
-    Buf topk_idxs;     // [indexer_top_k] i32 (index_source layers)
-    uint32_t n_comp_sel = 0;
-};
-
-int split_count(int cols) {
-    if (cols >= 4096) return 8;
-    if (cols >= 1024) return 4;
-    if (cols >= 256) return 2;
-    return 1;
-}
-
 class DeepSeek41Engine final : public Engine {
 public:
-    DeepSeek41Engine(const std::string & path, const std::string & tok_path, uint32_t context, int slots) {
+    DeepSeek41Engine(const std::string & path, const std::string & tok_path, uint32_t context, int slots,
+                     std::shared_ptr<TpComm> tp = nullptr, std::vector<uint32_t> split_at = {})
+        : tp_(std::move(tp)), split_at_(std::move(split_at)) {
         if (slots != 1) throw std::invalid_argument("deepseek41: single slot (--np 1) only");
         ck(cudaStreamCreate(&stream_));
         meta_ = gguf_open(path);
@@ -159,9 +83,11 @@ public:
         if (const char * v = std::getenv("TQLLM_DS41_NVFP4")) nvfp4_ = std::atoi(v);
         if (const char * v = std::getenv("TQLLM_DS41_PREWARM")) prewarm_ = std::max(0, std::atoi(v));
 
+        plan_split();
         open_maps();
-        load();
+        load_dense();
         alloc();
+        init_banks();
     }
 
     ~DeepSeek41Engine() override {
@@ -170,6 +96,7 @@ public:
             report_bank();
             bank_.reset();
         }
+        host_tier_.reset();
         if (h_embed_pin_) cudaFreeHost(h_embed_pin_);
         if (h_pm0_pin_) cudaFreeHost(h_pm0_pin_);
         if (h_routed_pin_) cudaFreeHost(h_routed_pin_);
@@ -258,7 +185,9 @@ public:
         return true;
     }
 
-    const float * logits() const override { return logits_.as<float>() + size_t(last_logits_row_) * cfg_.vocab_size; }
+    const float * logits() const override {
+        return is_last_ ? (logits_.as<float>() + size_t(last_logits_row_) * cfg_.vocab_size) : nullptr;
+    }
     void synchronize() override { ck(cudaStreamSynchronize(stream_)); }
     uint32_t layers() const override { return cfg_.block_count; }
     uint32_t hidden() const override { return cfg_.embedding_length; }
@@ -430,6 +359,18 @@ private:
     std::vector<float> h_embed_;
     std::vector<uint32_t> history_;
 
+    std::shared_ptr<TpComm> tp_;
+    std::vector<uint32_t> split_at_;
+    std::vector<LayerRange> ranges_;
+    LayerRange lr_{0, 0};
+    bool is_first_ = true;
+    bool is_last_ = true;
+    bool owns_engram_ = false;
+    bool can_tile_experts_ = false;
+    size_t host_avail_init_ = 0;
+    size_t total_routed_bytes_ = 0;
+    size_t auto_bank_bytes_ = 0;
+
     bool bank_mode_ = false;
     bool f32_experts_ = false;
     bool pf_ = false;
@@ -438,6 +379,7 @@ private:
     std::vector<size_t> slot_bytes_;
     std::vector<double> spread_;
     std::vector<std::vector<int>> pf_hist_;
+    Ds41HostTierState host_tier_;
     std::unique_ptr<MixedExpertCache> bank_;
 
     // Device workspaces (sized up to batch_cap_ tokens)
@@ -473,6 +415,27 @@ private:
     std::mt19937_64 rng_{1337};
     GenState gen_;
 
+    void plan_split() {
+        {
+            std::ifstream mi("/proc/meminfo");
+            const std::string text(std::istreambuf_iterator<char>(mi), {});
+            host_avail_init_ = std::min(tqllm::host_available_bytes(text), tqllm::host_ram_bytes());
+        }
+        ranges_ = ds41_agree_split(cfg_, meta_, tp_, split_at_, device_free_bytes());
+        const int r = tp_ ? tp_->rank() : 0;
+        const int w = tp_ ? tp_->world() : 1;
+        lr_ = ranges_[size_t(r)];
+        is_first_ = (r == 0);
+        is_last_ = (r == w - 1);
+        owns_engram_ = false;
+        for (uint32_t l = lr_.lo; l < lr_.hi; ++l) {
+            if (cfg_.layer_engram_index[l] >= 0) {
+                owns_engram_ = true;
+                break;
+            }
+        }
+    }
+
     void open_maps() {
         for (const auto & [name, t] : meta_.tensors) {
             const std::string f = t.file.empty() ? meta_.path : t.file;
@@ -480,11 +443,12 @@ private:
                 maps_.push_back(std::make_unique<MappedGguf>(f));
                 map_of_[f] = maps_.back().get();
             }
-            if ((prewarm_ <= 0 && name.find("_exps.weight") != std::string::npos) || name == "per_layer_token_embd.weight") {
+            if ((prewarm_ <= 0 && name.find("_exps.weight") != std::string::npos) ||
+                (owns_engram_ && name == "per_layer_token_embd.weight")) {
                 map_of_.at(f)->advise_random(name);
             }
         }
-        if (cfg_.has_engram()) {
+        if (owns_engram_) {
             const auto & pt = tensor("per_layer_token_embd.weight");
             ple_map_ = map_of_.at(pt.file.empty() ? meta_.path : pt.file);
         }
@@ -711,26 +675,40 @@ private:
     }
 
     bool try_wo_a_group4(const DsLayer & Y, int n, uint32_t q_dim, uint32_t o_in, uint32_t o_mid) {
-        if (n > 32 || cfg_.o_group_count != 4 || !Y.wo_a[0].m.fmt || Y.wo_a[0].m.fmt->u4h_id() != 16 ||
-            Y.wo_a[1].m.fmt != Y.wo_a[0].m.fmt || Y.wo_a[2].m.fmt != Y.wo_a[0].m.fmt ||
-            Y.wo_a[3].m.fmt != Y.wo_a[0].m.fmt) return false;
-        const uint8_t * wp[4] = {
-            static_cast<const uint8_t *>(Y.wo_a[0].m.p), static_cast<const uint8_t *>(Y.wo_a[1].m.p),
-            static_cast<const uint8_t *>(Y.wo_a[2].m.p), static_cast<const uint8_t *>(Y.wo_a[3].m.p)};
-        const void * ap[4] = {Y.wo_a[0].m.aux, Y.wo_a[1].m.aux, Y.wo_a[2].m.aux, Y.wo_a[3].m.aux};
-        return tqllm_cuda::u4h_group4_nvf4t_f32(wp, ap, int(cfg_.o_lora_rank), int(o_in), n, d_o_h_.as<__half>(),
-                                                int(q_dim), int(o_in), d_o_lora_.as<float>(), int(o_mid),
-                                                int(cfg_.o_lora_rank), stream_);
+        if (n > 32 || cfg_.o_group_count == 0 || (cfg_.o_group_count % 4) != 0 || !tqllm::has_mma_m16n8() ||
+            (o_in % 128) != 0 || (cfg_.o_lora_rank % 16) != 0) {
+            return false;
+        }
+        const WeightFormat * f0 = Y.wo_a[0].m.fmt;
+        if (!f0 || f0->u4h_id() != 16) return false;
+        for (uint32_t g = 1; g < cfg_.o_group_count; ++g) {
+            if (Y.wo_a[g].m.fmt != f0) return false;
+        }
+        for (uint32_t g0 = 0; g0 < cfg_.o_group_count; g0 += 4) {
+            const uint8_t * wp[4] = {
+                static_cast<const uint8_t *>(Y.wo_a[g0 + 0].m.p), static_cast<const uint8_t *>(Y.wo_a[g0 + 1].m.p),
+                static_cast<const uint8_t *>(Y.wo_a[g0 + 2].m.p), static_cast<const uint8_t *>(Y.wo_a[g0 + 3].m.p)};
+            const void * ap[4] = {Y.wo_a[g0 + 0].m.aux, Y.wo_a[g0 + 1].m.aux,
+                                  Y.wo_a[g0 + 2].m.aux, Y.wo_a[g0 + 3].m.aux};
+            if (!tqllm_cuda::u4h_group4_nvf4t_f32(wp, ap, int(cfg_.o_lora_rank), int(o_in), n,
+                                                  d_o_h_.as<__half>() + size_t(g0) * o_in, int(q_dim), int(o_in),
+                                                  d_o_lora_.as<float>() + size_t(g0) * cfg_.o_lora_rank, int(o_mid),
+                                                  int(cfg_.o_lora_rank), stream_)) {
+                return false;
+            }
+        }
+        return true;
     }
 
-    void load() {
+    void load_dense() {
         const uint32_t nl = cfg_.block_count;
         L_.resize(nl);
         h_embed_.resize(cfg_.embedding_length);
 
         // Decide expert placement BEFORE uploading routed experts.
-        const auto & t_exp0 = tensor("blk.0.ffn_gate_exps.weight");
+        const auto & t_exp0 = tensor("blk." + std::to_string(lr_.lo) + ".ffn_gate_exps.weight");
         f32_experts_ = (t_exp0.type == GGML_F32);
+        total_routed_bytes_ = 0;
         if (!f32_experts_) {
             if (const char * v = std::getenv("TQLLM_DS41_EXPERT_SLOTS")) slots_ = std::atoi(v);
             if (slots_ < 0 || slots_ > int(cfg_.expert_count)) {
@@ -740,31 +718,30 @@ private:
                 throw std::runtime_error("deepseek41: TQLLM_DS41_EXPERT_SLOTS below expert_used_count");
             }
             const char * b_env = std::getenv("TQLLM_DS41_EXPERT_BUDGET_MB");
-            size_t total_routed_bytes = 0;
-            for (uint32_t l = 0; l < nl; ++l) {
+            for (uint32_t l = lr_.lo; l < lr_.hi; ++l) {
                 const std::string p = "blk." + std::to_string(l) + ".";
-                total_routed_bytes += tensor(p + "ffn_gate_exps.weight").bytes;
-                total_routed_bytes += tensor(p + "ffn_up_exps.weight").bytes;
-                total_routed_bytes += tensor(p + "ffn_down_exps.weight").bytes;
+                total_routed_bytes_ += tensor(p + "ffn_gate_exps.weight").bytes;
+                total_routed_bytes_ += tensor(p + "ffn_up_exps.weight").bytes;
+                total_routed_bytes_ += tensor(p + "ffn_down_exps.weight").bytes;
             }
             int dev = 0, integrated = 0;
             cudaGetDevice(&dev);
             cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
             const size_t free_b = device_free_bytes();
-            const size_t kHeadroom = integrated ? std::max(size_t(28) << 30, free_b / 4) : (size_t(8) << 30);
+            const size_t kHeadroom = integrated ? std::max(size_t(28) << 30, free_b / 4) : (size_t(6) << 30);
             bank_mode_ = (slots_ > 0) || (b_env != nullptr) ||
-                         (total_routed_bytes > (size_t(1) << 30) && free_b < total_routed_bytes + kHeadroom);
+                         (total_routed_bytes_ > (size_t(1) << 30) && free_b < total_routed_bytes_ + kHeadroom);
         }
-        const bool can_tile_experts = !f32_experts_ && tqllm::has_mma_m16n8() &&
-                                      (cfg_.embedding_length % 16 == 0) && (cfg_.expert_ff % 16 == 0) &&
-                                      ((cfg_.embedding_length / 32) % 4 == 0) && ((cfg_.expert_ff / 32) % 4 == 0);
-        tqllm_cuda::set_tiled_experts(can_tile_experts);
+        can_tile_experts_ = !f32_experts_ && tqllm::has_mma_m16n8() &&
+                            (cfg_.embedding_length % 16 == 0) && (cfg_.expert_ff % 16 == 0) &&
+                            ((cfg_.embedding_length / 32) % 4 == 0) && ((cfg_.expert_ff / 32) % 4 == 0);
+        tqllm_cuda::set_tiled_experts(can_tile_experts_);
 
         slot_bytes_.assign(nl, 0);
         spread_.assign(nl, 0.0);
-        size_t auto_bank_bytes = 0;
+        auto_bank_bytes_ = 0;
 
-        for (uint32_t l = 0; l < nl; ++l) {
+        for (uint32_t l = lr_.lo; l < lr_.hi; ++l) {
             auto & Y = L_[l];
             const std::string p = "blk." + std::to_string(l) + ".";
             Y.attn_norm = vec(p + "attn_norm.weight");
@@ -827,7 +804,7 @@ private:
             } else if (bank_mode_) {
                 std::array<ExpertFormat, 3> fmt{};
                 const auto parts = repack_expert(expert_payload(int(l), 0), int(cfg_.embedding_length),
-                                                 int(cfg_.expert_ff), false, &fmt);
+                                                 int(cfg_.expert_ff), can_tile_experts_, &fmt);
                 for (int pr = 0; pr < 3; ++pr) {
                     if (!fmt[pr].bank_row_layout) {
                         throw std::runtime_error("deepseek41: " + p + kGlmExpertProjection[pr] +
@@ -835,7 +812,7 @@ private:
                     }
                 }
                 for (const auto & part : parts) slot_bytes_[l] += part.size();
-                auto_bank_bytes += size_t(slots_ > 0 ? slots_ : int(cfg_.expert_used_count)) * slot_bytes_[l];
+                auto_bank_bytes_ += size_t(slots_ > 0 ? slots_ : int(cfg_.expert_used_count)) * slot_bytes_[l];
             } else {
                 Y.e_gate = experts(p + "ffn_gate_exps.weight");
                 Y.e_up = experts(p + "ffn_up_exps.weight");
@@ -846,67 +823,102 @@ private:
             }
         }
 
-        out_norm_ = vec("output_norm.weight");
-        out_ = mat("output.weight");
+        if (is_last_) {
+            out_norm_ = vec("output_norm.weight");
+            out_ = mat("output.weight");
+        }
         nvf4_tmp_h_ = Buf();
         nvf4_tmp_f_ = Buf();
         for (auto & mp : maps_) mp->release_pages();
+    }
 
-        if (bank_mode_) {
-            const char * b_env = std::getenv("TQLLM_DS41_EXPERT_BUDGET_MB");
-            if (b_env) {
-                budget_ = size_t(std::atoll(b_env)) << 20;
-            } else if (slots_ > 0) {
-                budget_ = auto_bank_bytes + auto_bank_bytes / 4;
-            } else {
-                int dev = 0, integrated = 0;
-                cudaGetDevice(&dev);
-                cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
-                const size_t free_after_dense = device_free_bytes();
-                const size_t reserve = integrated ? std::max(size_t(14) << 30, free_after_dense / 6) : (size_t(6) << 30);
-                const size_t min_floor = auto_bank_bytes + auto_bank_bytes / 4;
-                budget_ = free_after_dense > reserve ? std::max(min_floor, free_after_dense - reserve) : min_floor;
+    void init_banks() {
+        if (!bank_mode_) return;
+        const uint32_t nl = cfg_.block_count;
+        int dev = 0, integrated = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
+
+        const char * b_env = std::getenv("TQLLM_DS41_EXPERT_BUDGET_MB");
+        if (b_env) {
+            budget_ = size_t(std::atoll(b_env)) << 20;
+        } else if (slots_ > 0) {
+            budget_ = auto_bank_bytes_ + auto_bank_bytes_ / 4;
+        } else {
+            const size_t free_after_alloc = device_free_bytes();
+            size_t reserve = integrated ? std::max(size_t(14) << 30, free_after_alloc / 6) : (size_t(2) << 30);
+            if (const char * r_env = std::getenv("TQLLM_DS41_RESERVE_MB")) {
+                const long long r_mb = std::atoll(r_env);
+                if (r_mb >= 0) reserve = size_t(r_mb) << 20;
             }
-            std::vector<int> caps(nl, 1);
-            if (slots_ > 0) {
-                caps.assign(nl, slots_);
-            } else {
-                const auto plan = expert_layer_slots(budget_, slot_bytes_, spread_, int(cfg_.expert_used_count),
-                                                     int(cfg_.expert_count));
-                if (!plan.fits) {
-                    throw std::runtime_error("deepseek41: budget too small for top-k experts per layer");
-                }
-                caps = plan.slots;
-            }
-            int cap = 1;
-            for (int c : caps) cap = std::max(cap, c);
-            bank_ = std::make_unique<MixedExpertCache>(
-                int(nl), int(cfg_.expert_count), int(cfg_.embedding_length), int(cfg_.expert_ff), cap, budget_,
-                [this](int l, int e) { return expert_payload(l, e); }, stream_);
-            bank_->set_layer_slots(caps);
-            ck(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
-            bank_->set_miss_stream(copy_);
-            if (prewarm_ > 0) {
-                for (uint32_t l = 0; l < nl; ++l) {
-                    const int kw = std::min(prewarm_, caps[l]);
-                    std::vector<int> ids(static_cast<size_t>(kw), 0);
-                    std::iota(ids.begin(), ids.end(), 0);
-                    bank_->prepare(int(l), ids);
-                    ck(cudaStreamSynchronize(stream_));
-                    if ((l & 3u) == 3u) {
-                        for (auto & mp : maps_) mp->release_pages();
-                    }
-                }
-                for (const auto & [tname, tmeta] : meta_.tensors) {
-                    if (tname.find("_exps.weight") != std::string::npos) {
-                        const std::string f = tmeta.file.empty() ? meta_.path : tmeta.file;
-                        map_of_.at(f)->advise_random(tname);
-                    }
-                }
-            }
-            pf_hist_.assign(nl, {});
-            pf_ = !dump_;
+            const size_t min_floor = auto_bank_bytes_ + auto_bank_bytes_ / 4;
+            budget_ = free_after_alloc > reserve ? std::max(min_floor, free_after_alloc - reserve) : min_floor;
         }
+
+        std::vector<int> caps(nl, 1);
+        if (slots_ > 0) {
+            for (uint32_t l = lr_.lo; l < lr_.hi; ++l) caps[l] = slots_;
+        } else {
+            const size_t n_own = size_t(lr_.hi - lr_.lo);
+            std::vector<size_t> own_sb(slot_bytes_.begin() + long(lr_.lo), slot_bytes_.begin() + long(lr_.hi));
+            std::vector<double> own_sp(n_own, 0.0);
+            const auto plan = expert_layer_slots(budget_, own_sb, own_sp, int(cfg_.expert_used_count),
+                                                 int(cfg_.expert_count));
+            if (!plan.fits) {
+                throw std::runtime_error("deepseek41: budget too small for top-k experts per layer");
+            }
+            for (uint32_t l = lr_.lo; l < lr_.hi; ++l) caps[l] = plan.slots[size_t(l - lr_.lo)];
+        }
+        int cap = 1;
+        for (uint32_t l = lr_.lo; l < lr_.hi; ++l) cap = std::max(cap, caps[l]);
+
+        ds41_init_host_tier(host_tier_, cfg_, meta_, map_of_, lr_, slot_bytes_, total_routed_bytes_,
+                            host_avail_init_, kVerifyCap, integrated != 0, can_tile_experts_, tp_);
+
+        bank_ = std::make_unique<MixedExpertCache>(
+            int(nl), int(cfg_.expert_count), int(cfg_.embedding_length), int(cfg_.expert_ff), cap, budget_,
+            [this](int l, int e) { return expert_payload(l, e); }, stream_);
+        bank_->set_layer_slots(caps);
+        if (host_tier_.tier) bank_->set_host_tier(host_tier_.tier.get());
+        ck(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
+        bank_->set_miss_stream(copy_);
+
+        std::fprintf(stderr, "deepseek41: rank %d expert banks: layers %u..%u, %d slots/layer (budget %.2f GB, split_dma=%d)\n",
+                     tp_ ? tp_->rank() : 0, lr_.lo, lr_.hi - 1, cap, double(budget_) / 1e9, bank_->split() ? 1 : 0);
+
+        if (host_tier_.tier) {
+            if (const char * wt = std::getenv("TQLLM_DS41_WARM_TIER"); wt && std::atoi(wt) > 0) {
+                const auto t0 = std::chrono::steady_clock::now();
+                std::vector<char> owned(nl, 0);
+                for (uint32_t l = lr_.lo; l < lr_.hi; ++l) owned[l] = 1;
+                const int read = tqllm::warm_tier(*host_tier_.tier, owned, int(cfg_.expert_count));
+                std::fprintf(stderr, "deepseek41: rank %d warmed host tier: %d experts in %.1f s\n",
+                             tp_ ? tp_->rank() : 0, read,
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            }
+        }
+
+        if (prewarm_ > 0) {
+            for (uint32_t l = lr_.lo; l < lr_.hi; ++l) {
+                const int kw = std::min(prewarm_, caps[l]);
+                std::vector<int> ids(static_cast<size_t>(kw), 0);
+                std::iota(ids.begin(), ids.end(), 0);
+                bank_->prepare(int(l), ids);
+                bank_->wait_misses();
+                ck(cudaStreamSynchronize(stream_));
+                if ((l & 3u) == 3u) {
+                    for (auto & mp : maps_) mp->release_pages();
+                }
+            }
+            for (const auto & [tname, tmeta] : meta_.tensors) {
+                if (tname.find("_exps.weight") != std::string::npos) {
+                    const std::string f = tmeta.file.empty() ? meta_.path : tmeta.file;
+                    map_of_.at(f)->advise_random(tname);
+                }
+            }
+        }
+        pf_hist_.assign(nl, {});
+        pf_ = !dump_;
     }
 
     void alloc() {
@@ -960,7 +972,7 @@ private:
         d_o_grp_h_ = Buf(size_t(B) * o_in_alloc * sizeof(__half));
         d_o_lora_grp_ = Buf(size_t(B) * cfg_.o_lora_rank * sizeof(float));
 
-        if (cfg_.has_engram()) {
+        if (owns_engram_) {
             const uint32_t ple_cols = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
             const uint32_t ple_len = ple_cols * cfg_.ple_dim;
             d_ekv_ = Buf(size_t(B) * (hc + 1) * H * sizeof(float));
@@ -971,7 +983,8 @@ private:
         d_router_logits_ = Buf(size_t(B) * cfg_.expert_count * sizeof(float));
         d_exp_ids_ = Buf(size_t(B) * cfg_.expert_used_count * sizeof(int32_t));
         d_exp_w_ = Buf(size_t(B) * cfg_.expert_used_count * sizeof(float));
-        d_slots_ = Buf(size_t(B) * cfg_.expert_used_count * sizeof(int32_t));
+        const size_t slot_buf_ints = std::max<size_t>(size_t(B), 3u) * cfg_.expert_used_count;
+        d_slots_ = Buf(slot_buf_ints * sizeof(int32_t));
         const size_t dedup_max = size_t(std::max<uint32_t>(1, kVerifyCap)) * cfg_.expert_used_count;
         dedup_gu_ = Buf(dedup_max * size_t(tqllm_cuda::kDedupStride) * sizeof(int));
         dedup_dn_ = Buf(dedup_max * size_t(tqllm_cuda::kDedupStride) * sizeof(int));
@@ -998,7 +1011,9 @@ private:
         sh_act_ = Buf(size_t(B) * cfg_.shared_ff * sizeof(__half));
         sh_out_ = Buf(size_t(B) * H * sizeof(float));
 
-        logits_ = Buf(size_t(std::max<uint32_t>(1, kVerifyCap)) * cfg_.vocab_size * sizeof(float));
+        if (is_last_) {
+            logits_ = Buf(size_t(std::max<uint32_t>(1, kVerifyCap)) * cfg_.vocab_size * sizeof(float));
+        }
         amax_ = Buf(sizeof(uint32_t));
         d_verify_next_ = Buf(size_t(kVerifyCap) * sizeof(int32_t));
         const size_t mv_buf_elems =
@@ -1008,14 +1023,16 @@ private:
         if (max_wdq_elems_ > 0) wdq_ = Buf(max_wdq_elems_ * sizeof(__half));
         if (max_split_elems_ > 0) mv_partial_ = Buf(size_t(B) * max_split_elems_ * sizeof(float));
 
-        ck(cudaHostAlloc(&h_embed_pin_, size_t(B) * hc * H * sizeof(float), cudaHostAllocDefault));
-        ck(cudaHostAlloc(&h_pm0_pin_, size_t(B) * hc * sizeof(float), cudaHostAllocDefault));
-        for (uint32_t t = 0; t < B; ++t) {
-            h_pm0_pin_[size_t(t) * hc] = 1.0f;
-            for (uint32_t c = 1; c < hc; ++c) h_pm0_pin_[size_t(t) * hc + c] = 0.0f;
+        if (is_first_) {
+            ck(cudaHostAlloc(&h_embed_pin_, size_t(B) * hc * H * sizeof(float), cudaHostAllocDefault));
+            ck(cudaHostAlloc(&h_pm0_pin_, size_t(B) * hc * sizeof(float), cudaHostAllocDefault));
+            for (uint32_t t = 0; t < B; ++t) {
+                h_pm0_pin_[size_t(t) * hc] = 1.0f;
+                for (uint32_t c = 1; c < hc; ++c) h_pm0_pin_[size_t(t) * hc + c] = 0.0f;
+            }
         }
         ck(cudaHostAlloc(&h_routed_pin_, size_t(B) * cfg_.expert_used_count * sizeof(int32_t), cudaHostAllocDefault));
-        ck(cudaHostAlloc(&h_slots_pin_, size_t(B) * cfg_.expert_used_count * sizeof(int32_t), cudaHostAllocDefault));
+        ck(cudaHostAlloc(&h_slots_pin_, slot_buf_ints * sizeof(int32_t), cudaHostAllocDefault));
         ck(cudaHostAlloc(&h_next_pin_, size_t(kVerifyCap) * sizeof(uint32_t), cudaHostAllocDefault));
         ck(cudaEventCreateWithFlags(&ev_route_, cudaEventDisableTiming));
         if (prof_) {
@@ -1037,89 +1054,17 @@ private:
         ck(cudaMemcpyAsync(d_cos_yarn_.p, cy.data(), d_cos_yarn_.bytes, cudaMemcpyHostToDevice, stream_));
         ck(cudaMemcpyAsync(d_sin_yarn_.p, sy.data(), d_sin_yarn_.bytes, cudaMemcpyHostToDevice, stream_));
 
-        for (uint32_t l = 0; l < cfg_.block_count; ++l) {
-            auto & Y = L_[l];
-            Y.win_kv = Buf(size_t(cfg_.sliding_window) * cfg_.key_length * sizeof(float));
-            Y.win_kv_bak = Buf(size_t(kVerifyCap) * cfg_.key_length * sizeof(float));
-            const uint32_t r = cfg_.compress_ratios[l];
-            if (r > 0) {
-                const uint32_t cap = context_ / r + 1;
-                if (cfg_.is_kv_source[l]) {
-                    if (r > 1) {
-                        Y.comp_kv_state = Buf(size_t(r) * cfg_.key_length * sizeof(float));
-                        Y.comp_sc_state = Buf(size_t(r) * cfg_.key_length * sizeof(float));
-                        Y.comp_kv_bak = Buf(size_t(r) * cfg_.key_length * sizeof(float));
-                        Y.comp_sc_bak = Buf(size_t(r) * cfg_.key_length * sizeof(float));
-                        Y.comp_ckv_hist = Buf(size_t(kVerifyCap) * cfg_.key_length * sizeof(float));
-                        Y.comp_cgate_hist = Buf(size_t(kVerifyCap) * cfg_.key_length * sizeof(float));
-                    }
-                    Y.compress_kv = Buf(size_t(cap) * cfg_.key_length * sizeof(float));
-                    Y.idx_k_cache = Buf(size_t(cap) * cfg_.indexer_key_length * sizeof(float));
-                }
-                if (int32_t(l) == cfg_.candidate_source_layer) {
-                    Y.cand_mask = Buf(cap * sizeof(uint8_t));
-                    Y.cand_mask_bak = Buf(cap * sizeof(uint8_t));
-                }
-                if (cfg_.is_index_source[l]) {
-                    Y.topk_idxs = Buf(std::min(cfg_.indexer_top_k, cap) * sizeof(int32_t));
-                }
-            }
-        }
+        ds41_detail::alloc_layer_states(L_, cfg_, lr_, context_, kVerifyCap);
         ck(cudaStreamSynchronize(stream_));
     }
 
     void snapshot_verify_state(uint32_t pos0, uint32_t n) {
-        const uint32_t kd = cfg_.key_length;
-        for (uint32_t l = 0; l < cfg_.block_count; ++l) {
-            auto & Y = L_[l];
-            tqllm_cuda::ds41_snapshot_win_kv(Y.win_kv.as<float>(), Y.win_kv_bak.as<float>(), pos0, n,
-                                             cfg_.sliding_window, kd, stream_);
-            const uint32_t r = cfg_.compress_ratios[l];
-            if (r > 1 && cfg_.is_kv_source[l]) {
-                ck(cudaMemcpyAsync(Y.comp_kv_bak.p, Y.comp_kv_state.p, Y.comp_kv_state.bytes, cudaMemcpyDeviceToDevice,
-                                   stream_));
-                ck(cudaMemcpyAsync(Y.comp_sc_bak.p, Y.comp_sc_state.p, Y.comp_sc_state.bytes, cudaMemcpyDeviceToDevice,
-                                   stream_));
-            }
-            if (int32_t(l) == cfg_.candidate_source_layer && Y.cand_mask.p) {
-                ck(cudaMemcpyAsync(Y.cand_mask_bak.p, Y.cand_mask.p, Y.cand_mask.bytes, cudaMemcpyDeviceToDevice,
-                                   stream_));
-            }
-        }
+        ds41_detail::snapshot_verify_state(L_, cfg_, lr_, pos0, n, stream_);
     }
 
     void restore_verify_state(uint32_t pos0, uint32_t k, uint32_t n) {
-        const uint32_t kd = cfg_.key_length;
-        for (uint32_t l = 0; l < cfg_.block_count; ++l) {
-            auto & Y = L_[l];
-            tqllm_cuda::ds41_restore_win_kv(Y.win_kv_bak.as<float>(), Y.win_kv.as<float>(), pos0, k, n,
-                                             cfg_.sliding_window, kd, stream_);
-            const uint32_t r = cfg_.compress_ratios[l];
-            if (r > 0 && cfg_.is_kv_source[l] && r > 1) {
-                ck(cudaMemcpyAsync(Y.comp_kv_state.p, Y.comp_kv_bak.p, Y.comp_kv_state.bytes, cudaMemcpyDeviceToDevice,
-                                   stream_));
-                ck(cudaMemcpyAsync(Y.comp_sc_state.p, Y.comp_sc_bak.p, Y.comp_sc_bak.bytes, cudaMemcpyDeviceToDevice,
-                                   stream_));
-                tqllm_cuda::ds41_compress_store_and_pool_batch(
-                    Y.comp_ckv_hist.as<float>(), Y.comp_cgate_hist.as<float>(), Y.comp_norm,
-                    Y.comp_kv_state.as<float>(), Y.comp_sc_state.as<float>(), pos0, k, r, kd, cfg_.norm_eps,
-                    Y.compress_kv.as<float>(), nullptr, stream_);
-                const uint32_t g0_emit = pos0 / r;
-                const uint32_t n_emit = (pos0 + k) / r - g0_emit;
-                if (n_emit > 0) {
-                    tqllm_cuda::ds41_rope_interleaved_last_batch(
-                        Y.compress_kv.as<float>() + size_t(g0_emit) * kd, n_emit, 1, kd, cfg_.rope_dim,
-                        d_cos_yarn_.as<float>(), d_sin_yarn_.as<float>(), g0_emit * r, r, false, stream_);
-                }
-            }
-            if (int32_t(l) == cfg_.candidate_source_layer && Y.cand_mask.p) {
-                ck(cudaMemcpyAsync(Y.cand_mask.p, Y.cand_mask_bak.p, Y.cand_mask.bytes, cudaMemcpyDeviceToDevice,
-                                   stream_));
-            }
-            if (r > 0 && cfg_.is_index_source[l]) {
-                Y.n_comp_sel = std::min(cfg_.indexer_top_k, (pos0 + k) / r);
-            }
-        }
+        ds41_detail::restore_verify_state(L_, cfg_, lr_, d_cos_yarn_.as<float>(), d_sin_yarn_.as<float>(), pos0, k, n,
+                                          stream_);
     }
 
     void report_prof() const {
@@ -1168,23 +1113,28 @@ private:
         const uint32_t K = cfg_.expert_used_count;
 
         prof_mark(0);
-        // Embedding lookup on host -> expand to hc copies on pinned host -> one H2D
-        {
+        int cur_buf = 0;
+        if (is_first_) {
+            // Embedding lookup on host -> expand to hc copies on pinned host -> one H2D
             const auto & et = tensor("token_embd.weight");
             uint64_t blk_el = 0, blk_b = 0;
             gguf_block_layout(et.type, blk_el, blk_b);
             const size_t row_bytes = (size_t(H) / size_t(blk_el)) * size_t(blk_b);
             dequantize_host(et.type, bytes("token_embd.weight").data + size_t(token_id) * row_bytes, h_embed_pin_, H);
             for (uint32_t c = 1; c < hc; ++c) std::memcpy(h_embed_pin_ + size_t(c) * H, h_embed_pin_, size_t(H) * 4);
+            ck(cudaMemcpyAsync(d_h_[cur_buf].p, h_embed_pin_, size_t(hc) * H * sizeof(float), cudaMemcpyHostToDevice,
+                               stream_));
+            ck(cudaMemcpyAsync(d_pre_mix_.p, h_pm0_pin_, size_t(hc) * sizeof(float), cudaMemcpyHostToDevice, stream_));
+        } else {
+            tp_->group_begin();
+            tp_->recv(d_h_[cur_buf].p, size_t(hc) * H * sizeof(float), tp_->rank() - 1, stream_);
+            tp_->recv(d_pre_mix_.p, size_t(hc) * sizeof(float), tp_->rank() - 1, stream_);
+            tp_->group_end();
         }
-        int cur_buf = 0;
-        ck(cudaMemcpyAsync(d_h_[cur_buf].p, h_embed_pin_, size_t(hc) * H * sizeof(float), cudaMemcpyHostToDevice,
-                           stream_));
-        ck(cudaMemcpyAsync(d_pre_mix_.p, h_pm0_pin_, size_t(hc) * sizeof(float), cudaMemcpyHostToDevice, stream_));
         prof_mark(1);
         prof_acc(0, 0, 1);
 
-        for (uint32_t l = 0; l < cfg_.block_count; ++l) {
+        for (uint32_t l = lr_.lo; l < lr_.hi; ++l) {
             auto & Y = L_[l];
             if (pf_ && bank_mode_ && !pf_hist_[l].empty()) bank_->prefetch_released(int(l), pf_hist_[l], copy_);
             prof_mark(0);
@@ -1424,14 +1374,36 @@ private:
                     if (ph.size() > keep_pf) ph.erase(ph.begin(), ph.begin() + long(ph.size() - keep_pf));
                 }
                 const auto slot = bank_->prepare(int(l), routed);
-                for (uint32_t i = 0; i < K; ++i) h_slots_pin_[i] = slot[i];
-                bank_->wait_misses();
-                prof_mark(4);
-                ck(cudaMemcpyAsync(d_slots_.p, h_slots_pin_, size_t(K) * sizeof(int32_t), cudaMemcpyHostToDevice,
-                                   stream_));
                 const Mat g = bank_->gate(), u = bank_->up(), dn = bank_->down();
-                run_paired_experts(g, u, Y.paired, d_x_norm_h_.as<__half>(), ye_g_.as<bf16>(), ye_u_.as<bf16>(),
-                                   int(cfg_.expert_ff), d_slots_.as<int>(), int(K));
+                const auto & missed = bank_->last_missed();
+                const bool split_ov = bank_->split() && missed.size() == K && g.fmt && u.fmt &&
+                                      g.fmt->u4h_id() >= 0 && u.fmt->u4h_id() >= 0;
+                int hit_n = 0, miss_n = 0;
+                for (uint32_t i = 0; i < K; ++i) {
+                    h_slots_pin_[i] = slot[i];
+                    const bool m = split_ov && missed[i] != 0;
+                    h_slots_pin_[K + i] = m ? -1 : slot[i];
+                    h_slots_pin_[2 * K + i] = m ? slot[i] : -1;
+                    hit_n += !m;
+                    miss_n += m;
+                }
+                if (split_ov && hit_n > 0 && miss_n > 0) {
+                    ck(cudaMemcpyAsync(d_slots_.p, h_slots_pin_, size_t(3) * K * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream_));
+                    prof_mark(4);
+                    run_paired_experts(g, u, Y.paired, d_x_norm_h_.as<__half>(), ye_g_.as<bf16>(), ye_u_.as<bf16>(),
+                                       int(cfg_.expert_ff), d_slots_.as<int>() + K, int(K));
+                    bank_->wait_misses();
+                    run_paired_experts(g, u, Y.paired, d_x_norm_h_.as<__half>(), ye_g_.as<bf16>(), ye_u_.as<bf16>(),
+                                       int(cfg_.expert_ff), d_slots_.as<int>() + 2 * K, int(K));
+                } else {
+                    bank_->wait_misses();
+                    prof_mark(4);
+                    ck(cudaMemcpyAsync(d_slots_.p, h_slots_pin_, size_t(K) * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                       stream_));
+                    run_paired_experts(g, u, Y.paired, d_x_norm_h_.as<__half>(), ye_g_.as<bf16>(), ye_u_.as<bf16>(),
+                                       int(cfg_.expert_ff), d_slots_.as<int>(), int(K));
+                }
                 tqllm_cuda::ds41_swiglu_clamp_bf16(ye_g_.as<bf16>(), ye_u_.as<bf16>(), exp_act_.as<__half>(),
                                                    K * cfg_.expert_ff, c_exp, stream_);
                 dn.fmt->expert_matvec(dn, exp_act_.as<__half>(), yd_.as<bf16>(), int(H), d_slots_.as<int>(), 1,
@@ -1467,15 +1439,27 @@ private:
             }
         }
 
+        if (!is_last_) {
+            tp_->group_begin();
+            tp_->send(d_h_[cur_buf].p, size_t(hc) * H * sizeof(float), tp_->rank() + 1, stream_);
+            tp_->send(d_pre_mix_.p, size_t(hc) * sizeof(float), tp_->rank() + 1, stream_);
+            tp_->group_end();
+        }
+
         if (!sample) return;
 
         prof_mark(7);
-        // Final collapse via delayed pre_mix + output_norm + lm_head
-        tqllm_cuda::ds41_hc_pre_rmsnorm(d_h_[cur_buf].as<float>(), d_pre_mix_.as<float>(), out_norm_, hc, H,
-                                        cfg_.norm_eps, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), stream_);
-        dump_sum("final_norm", int(cfg_.block_count), d_x_norm_.as<float>(), H);
-        mv(out_, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), logits_.as<float>());
-        tqllm_cuda::common::argmax(logits_.as<float>(), int(cfg_.vocab_size), amax_.as<int>(), stream_);
+        if (is_last_) {
+            // Final collapse via delayed pre_mix + output_norm + lm_head
+            tqllm_cuda::ds41_hc_pre_rmsnorm(d_h_[cur_buf].as<float>(), d_pre_mix_.as<float>(), out_norm_, hc, H,
+                                            cfg_.norm_eps, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), stream_);
+            dump_sum("final_norm", int(cfg_.block_count), d_x_norm_.as<float>(), H);
+            mv(out_, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), logits_.as<float>());
+            tqllm_cuda::common::argmax(logits_.as<float>(), int(cfg_.vocab_size), amax_.as<int>(), stream_);
+        }
+        if (tp_) {
+            tp_->broadcast(amax_.p, sizeof(uint32_t), tp_->world() - 1, stream_);
+        }
         prof_mark(8);
         if (prof_) {
             prof_acc(7, 7, 8);
@@ -1566,8 +1550,9 @@ private:
         const uint32_t iq_dim = cfg_.indexer_head_count * cfg_.indexer_key_length;
         const uint32_t K = cfg_.expert_used_count;
 
-        // Batched embedding lookup on pinned host -> one H2D [n, hc, H]
-        {
+        int cur_buf = 0;
+        if (is_first_) {
+            // Batched embedding lookup on pinned host -> one H2D [n, hc, H]
             const auto & et = tensor("token_embd.weight");
             uint64_t blk_el = 0, blk_b = 0;
             gguf_block_layout(et.type, blk_el, blk_b);
@@ -1580,9 +1565,14 @@ private:
             }
             ck(cudaMemcpyAsync(d_h_[0].p, h_embed_pin_, size_t(n) * hc * H * sizeof(float), cudaMemcpyHostToDevice,
                                stream_));
+            ck(cudaMemcpyAsync(d_pre_mix_.p, h_pm0_pin_, size_t(n) * hc * sizeof(float), cudaMemcpyHostToDevice,
+                               stream_));
+        } else {
+            tp_->group_begin();
+            tp_->recv(d_h_[0].p, size_t(n) * hc * H * sizeof(float), tp_->rank() - 1, stream_);
+            tp_->recv(d_pre_mix_.p, size_t(n) * hc * sizeof(float), tp_->rank() - 1, stream_);
+            tp_->group_end();
         }
-        int cur_buf = 0;
-        ck(cudaMemcpyAsync(d_pre_mix_.p, h_pm0_pin_, size_t(n) * hc * sizeof(float), cudaMemcpyHostToDevice, stream_));
 
         std::array<double, 7> bms{};
         auto bt = [&](int a, int b) {
@@ -1591,7 +1581,7 @@ private:
             return double(dt);
         };
 
-        for (uint32_t l = 0; l < cfg_.block_count; ++l) {
+        for (uint32_t l = lr_.lo; l < lr_.hi; ++l) {
             auto & Y = L_[l];
             if (prof_) prof_mark(0);
 
@@ -1898,13 +1888,25 @@ private:
                 for (int k = 0; k < 6; ++k) bms[k] += bt(k, k + 1);
             }
         }
+        if (!is_last_) {
+            tp_->group_begin();
+            tp_->send(d_h_[cur_buf].p, size_t(n) * hc * H * sizeof(float), tp_->rank() + 1, stream_);
+            tp_->send(d_pre_mix_.p, size_t(n) * hc * sizeof(float), tp_->rank() + 1, stream_);
+            tp_->group_end();
+        }
         if (sample_all) {
             if (prof_) prof_mark(7);
-            tqllm_cuda::ds41_hc_pre_rmsnorm(d_h_[cur_buf].as<float>(), d_pre_mix_.as<float>(), out_norm_, hc, H,
-                                            cfg_.norm_eps, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), stream_, n);
-            mv_ex(out_, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), logits_.as<float>(), int(n));
-            tqllm_cuda::common::argmax_rows(logits_.as<float>(), int(cfg_.vocab_size), int(n),
-                                            d_verify_next_.as<int>(), stream_);
+            if (is_last_) {
+                tqllm_cuda::ds41_hc_pre_rmsnorm(d_h_[cur_buf].as<float>(), d_pre_mix_.as<float>(), out_norm_, hc, H,
+                                                cfg_.norm_eps, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(),
+                                                stream_, n);
+                mv_ex(out_, d_x_norm_.as<float>(), d_x_norm_h_.as<__half>(), logits_.as<float>(), int(n));
+                tqllm_cuda::common::argmax_rows(logits_.as<float>(), int(cfg_.vocab_size), int(n),
+                                                d_verify_next_.as<int>(), stream_);
+            }
+            if (tp_) {
+                tp_->broadcast(d_verify_next_.p, size_t(n) * sizeof(uint32_t), tp_->world() - 1, stream_);
+            }
             if (prof_) {
                 prof_mark(8);
                 ck(cudaStreamSynchronize(stream_));
@@ -1941,9 +1943,17 @@ private:
     void report_bank() {
         if (!bank_) return;
         const auto s = bank_->stats();
-        std::fprintf(stderr, "deepseek41: expert banks: hits %llu misses %llu evictions %llu, %.2f GB on device\n",
-                     (unsigned long long)s.hits, (unsigned long long)s.misses, (unsigned long long)s.evictions,
-                     s.device_bytes / 1e9);
+        std::fprintf(stderr, "deepseek41: rank %d expert banks: hits %llu misses %llu evictions %llu, %.2f GB on device",
+                     tp_ ? tp_->rank() : 0, (unsigned long long)s.hits, (unsigned long long)s.misses,
+                     (unsigned long long)s.evictions, s.device_bytes / 1e9);
+        if (host_tier_.tier) {
+            const auto ts = host_tier_.tier->stats();
+            const auto ix = host_tier_.tier->index_stats();
+            std::fprintf(stderr, " | host tier: hits %llu loads %llu demotes %llu (%.1f ms drive, %d/%d resident)",
+                         (unsigned long long)ix.hits, (unsigned long long)ts.loads, (unsigned long long)ts.demotes,
+                         ts.load_ms, host_tier_.tier->resident(), host_tier_.tier->blocks());
+        }
+        std::fprintf(stderr, "\n");
     }
 
     uint32_t pick_token(const std::vector<uint32_t> & recent) {
@@ -1952,39 +1962,35 @@ private:
             ck(cudaStreamSynchronize(stream_));
             return *h_next_pin_;
         }
-        std::vector<float> h(cfg_.vocab_size);
-        ck(cudaMemcpyAsync(h.data(), logits_.p, h.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_));
-        ck(cudaStreamSynchronize(stream_));
-        if (sp_.temperature <= 0.0f) {
-            const size_t r0 = recent.size() > static_cast<size_t>(kPresenceLastN) ? recent.size() - kPresenceLastN : 0;
-            for (size_t i = r0; i < recent.size(); ++i) {
-                const uint32_t tid = recent[i];
-                if (tid >= cfg_.vocab_size) continue;
-                if (sp_.repeat != 1.0f) h[tid] = h[tid] > 0.0f ? (h[tid] / sp_.repeat) : (h[tid] * sp_.repeat);
-                h[tid] -= sp_.frequency + sp_.presence;
+        uint32_t tok = 0;
+        if (is_last_) {
+            tok = ds41_detail::sample_logits_host(logits_.p, cfg_.vocab_size, sp_, recent, rng_, stream_);
+            if (tp_) {
+                *h_next_pin_ = tok;
+                ck(cudaMemcpyAsync(amax_.p, h_next_pin_, sizeof(uint32_t), cudaMemcpyHostToDevice, stream_));
             }
-            return static_cast<uint32_t>(std::max_element(h.begin(), h.end()) - h.begin());
         }
-        std::vector<uint32_t> idx(cfg_.vocab_size);
-        std::iota(idx.begin(), idx.end(), 0u);
-        const size_t topk = std::min<size_t>(16, cfg_.vocab_size);
-        std::partial_sort(idx.begin(), idx.begin() + long(topk), idx.end(),
-                          [&](uint32_t a, uint32_t b) { return h[a] > h[b]; });
-        float l16[16]{};
-        uint32_t i16[16]{};
-        for (size_t i = 0; i < topk; ++i) {
-            i16[i] = idx[i];
-            l16[i] = h[i16[i]];
+        if (tp_) {
+            tp_->broadcast(amax_.p, sizeof(uint32_t), tp_->world() - 1, stream_);
+            ck(cudaMemcpyAsync(h_next_pin_, amax_.p, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream_));
+            ck(cudaStreamSynchronize(stream_));
+            return *h_next_pin_;
         }
-        return draw(top_dist(l16, i16, sp_, recent), rng_);
+        return tok;
     }
 };
 
 }  // namespace
 
+std::unique_ptr<Engine> make_deepseek41_split_engine(const std::string & path, const std::string & tokenizer,
+                                                     uint32_t context, int slots, std::shared_ptr<TpComm> tp,
+                                                     const std::vector<uint32_t> & split_at) {
+    return std::make_unique<DeepSeek41Engine>(path, tokenizer, context, slots, std::move(tp), split_at);
+}
+
 std::unique_ptr<Engine> make_deepseek41_engine(const std::string & path, const std::string & tokenizer,
-                                               uint32_t context, int, const EngineOptions &) {
-    return std::make_unique<DeepSeek41Engine>(path, tokenizer, context, 1);
+                                               uint32_t context, int slots, const EngineOptions &) {
+    return std::make_unique<DeepSeek41Engine>(path, tokenizer, context, slots);
 }
 
 }  // namespace tqllm

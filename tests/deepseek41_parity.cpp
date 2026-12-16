@@ -5,13 +5,19 @@
 #include "deepseek41_engine.hpp"
 #include "deepseek41_kernels.cuh"
 #include "gguf.hpp"
+#include "lockstep.hpp"
 #include "platform/os_file.hpp"
 #include "quant_kernels.cuh"
+#include "tp_comm.hpp"
 #include "weight_format.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -407,7 +413,42 @@ void run_parity_check(const std::string & path, const std::vector<uint32_t> & to
 
 }  // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+#ifndef _WIN32
+    if (argc == 7 && std::string(argv[1]) == "--split-child") {
+        // Must run before any CUDA API call in parent/child so CUDA_VISIBLE_DEVICES takes effect cleanly.
+        struct ChildChan final : tqllm::ByteChannel {
+            explicit ChildChan(std::shared_ptr<tqllm::TpComm> t) : tp(std::move(t)) {}
+            void send(const void * p, size_t n) override { tp->ctl_send(p, n); }
+            void recv(void * p, size_t n) override { tp->ctl_recv(p, n); }
+            bool alive() const noexcept override { return tp->alive(); }
+            void shutdown() noexcept override { tp->shutdown(); }
+            std::shared_ptr<tqllm::TpComm> tp;
+        };
+        const std::string model_path = argv[2];
+        const int rank = std::atoi(argv[3]);
+        const int port = std::atoi(argv[4]);
+        const uint32_t split_at = uint32_t(std::atoi(argv[5]));
+        const std::string out_file = argv[6];
+        auto comm = std::make_shared<tqllm::TpComm>(rank, 2, "127.0.0.1", port);
+        auto raw = tqllm::make_deepseek41_split_engine(model_path, "", 64, 1, comm, {split_at});
+        tqllm::LockstepEngine eng(std::move(raw), std::make_shared<ChildChan>(comm), rank);
+        if (rank > 0) {
+            eng.follow();
+            return 0;
+        }
+        eng.set_ignore_eos(true);
+        const std::vector<uint32_t> prm = {1, 2, 3, 4, 5, 6, 7, 8};
+        eng.spec_begin(prm, 32, 0);
+        while (eng.spec_advance()) {}
+        const auto out = eng.spec_finish(nullptr);
+        std::ofstream f(out_file);
+        for (uint32_t t : out) f << t << "\n";
+        return 0;
+    }
+#endif
+    (void)argc;
+    (void)argv;
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
         std::cout << "deepseek41_parity: no CUDA device, skipping\n";
@@ -588,8 +629,92 @@ int main() {
         check(spec_out == sr_out, "nvfp4 spec_finish exact match");
         std::cout << "nvfp4_self_parity: worst_bat=" << worst_bat << " spec_steps=" << stats[0]
                   << " exact_tokens=40/40\n";
+
+        // Test 5: HostExpertTier pinned RAM offload + split DMA + hit/miss overlap exact match.
+        setenv("TQLLM_DS41_EXPERT_SLOTS", "6", 1);
+        setenv("TQLLM_DS41_HOST_TIER_MB", "64", 1);
+        setenv("TQLLM_DS41_WARM_TIER", "1", 1);
+        setenv("TQLLM_DS41_DRAFT", "1", 1);
+        {
+            auto tier_eng = tqllm::make_deepseek41_engine(q_path, "", 64);
+            tier_eng->set_ignore_eos(true);
+            tier_eng->spec_begin(prm, 40, 0);
+            while (tier_eng->spec_advance()) {}
+            uint64_t tstats[5]{};
+            const auto tier_out = tier_eng->spec_finish(tstats);
+            check(tier_out == sr_out, "host_tier + split_dma spec_finish exact match");
+            std::cout << "host_tier_parity: exact_tokens=40/40 spec_steps=" << tstats[0] << "\n";
+        }
+        unsetenv("TQLLM_DS41_WARM_TIER");
+        unsetenv("TQLLM_DS41_HOST_TIER_MB");
     }
     unsetenv("TQLLM_DS41_EXPERT_SLOTS");
+
+#ifndef _WIN32
+    // Test 6: 2-process --split layer parity against single-GPU reference
+    // (automatic on 2+ GPU boxes; also runnable on 1-GPU boxes with TQLLM_DS41_TEST_SPLIT_1GPU=1).
+    {
+        int n_dev = 0;
+        const bool force_1gpu = std::getenv("TQLLM_DS41_TEST_SPLIT_1GPU") &&
+                                std::atoi(std::getenv("TQLLM_DS41_TEST_SPLIT_1GPU")) != 0;
+        if (cudaGetDeviceCount(&n_dev) == cudaSuccess && (n_dev >= 2 || (n_dev >= 1 && force_1gpu))) {
+            auto run_split_case = [&](const std::string & model, uint32_t split_at, const char * tag, bool use_tier) {
+                setenv("TQLLM_DS41_DRAFT", "1", 1);
+                if (use_tier) {
+                    setenv("TQLLM_DS41_EXPERT_SLOTS", "6", 1);
+                    setenv("TQLLM_DS41_HOST_TIER_MB", "64", 1);
+                } else {
+                    unsetenv("TQLLM_DS41_EXPERT_SLOTS");
+                    unsetenv("TQLLM_DS41_HOST_TIER_MB");
+                }
+                auto ref_eng = tqllm::make_deepseek41_engine(model, "", 64);
+                ref_eng->set_ignore_eos(true);
+                const std::vector<uint32_t> prm = {1, 2, 3, 4, 5, 6, 7, 8};
+                ref_eng->spec_begin(prm, 32, 0);
+                while (ref_eng->spec_advance()) {}
+                const auto ref_out = ref_eng->spec_finish(nullptr);
+                ref_eng.reset();
+
+                const std::string out_file = (dir / (std::string("split_") + tag + ".txt")).string();
+                const int port = 29450 + int(tqllm::os::process_id() % 1000) + (use_tier ? 1 : 0);
+                auto spawn = [&](int rank) -> pid_t {
+                    pid_t pid = ::fork();
+                    if (pid == 0) {
+                        const std::string dev_s = std::to_string(n_dev >= 2 ? rank : 0);
+                        setenv("CUDA_VISIBLE_DEVICES", dev_s.c_str(), 1);
+                        const std::string r_s = std::to_string(rank);
+                        const std::string p_s = std::to_string(port);
+                        const std::string s_s = std::to_string(split_at);
+                        char * args[] = {argv[0], const_cast<char *>("--split-child"),
+                                         const_cast<char *>(model.c_str()), const_cast<char *>(r_s.c_str()),
+                                         const_cast<char *>(p_s.c_str()), const_cast<char *>(s_s.c_str()),
+                                         const_cast<char *>(out_file.c_str()), nullptr};
+                        ::execv(argv[0], args);
+                        _exit(127);
+                    }
+                    return pid;
+                };
+                const pid_t p0 = spawn(0);
+                const pid_t p1 = spawn(1);
+                int st0 = 0, st1 = 0;
+                ::waitpid(p0, &st0, 0);
+                ::waitpid(p1, &st1, 0);
+                check(WIFEXITED(st0) && WEXITSTATUS(st0) == 0, std::string("split ") + tag + " rank 0 exited 0");
+                check(WIFEXITED(st1) && WEXITSTATUS(st1) == 0, std::string("split ") + tag + " rank 1 exited 0");
+                std::vector<uint32_t> got;
+                std::ifstream fin(out_file);
+                uint32_t tok = 0;
+                while (fin >> tok) got.push_back(tok);
+                check(got == ref_out, std::string("split ") + tag + " 2-GPU exact token match (32/32)");
+                std::cout << "split_layer_parity (" << tag << "): exact_tokens=" << got.size() << "/32\n";
+                unsetenv("TQLLM_DS41_EXPERT_SLOTS");
+                unsetenv("TQLLM_DS41_HOST_TIER_MB");
+            };
+            run_split_case(f32_path, 3, "f32", false);
+            run_split_case(q_path, 1, "quant_tier", true);
+        }
+    }
+#endif
 
     std::filesystem::remove_all(dir);
     if (const char * b = std::getenv("TQLLM_DS41_BENCH")) {
