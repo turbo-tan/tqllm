@@ -183,7 +183,11 @@ public:
         if (state_ != State::Idle && state_ != State::Refilled) throw std::logic_error("BankLedger::borrow: previous request not refilled");
         const auto lru = ops_.lru_layers();
         std::vector<size_t> bytes; for (int l : lru) bytes.push_back(ops_.bank_bytes(l));
-        const int k = banks_to_borrow(release_bytes, bytes, mode, count);
+        // Auto with more to release than every bank holds: borrow them all and let make_room and the check below decide.
+        // Throwing here (banks_to_borrow) refused the prompt before the engine could move kept K/V to host (#226).
+        size_t all_bytes = 0; for (size_t b : bytes) all_bytes += b;
+        const int k = mode == BorrowMode::Auto && release_bytes > all_bytes ? int(lru.size())
+                                                                            : banks_to_borrow(release_bytes, bytes, mode, count);
         borrowed_.assign(lru.begin(), lru.begin() + k); borrowed_bytes_ = 0;
         for (int l : borrowed_) { borrowed_bytes_ += ops_.bank_bytes(l); ops_.release(l); }
         // a release frees a little less than the bank's bytes (allocator rounding, pool blocks): when the plan still does

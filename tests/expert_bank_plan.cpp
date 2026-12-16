@@ -261,6 +261,29 @@ int main() {
         try { refuse.borrow(0, BorrowMode::Count, 0, 3918 * MB); } catch (const std::runtime_error &) { threw = true; }
         ok(threw, "make_room: nothing to move, the prompt is still refused with the plan's message");
     }
+    {   // #226: Auto with more to release than every bank holds still reaches make_room before refusing. 20 GB card, one
+        // slot: "prefill plan: 847 MB short with every bank released (11272 MB to release, 10424 MB of banks)" was thrown
+        // by banks_to_borrow, so the kept K/V never got the chance to move to host memory.
+        MockDevice dev(20000 * MB, std::vector<size_t>(8, 1303 * MB));  // 10424 MB of banks
+        dev.other = 20000 * MB - 8 * 1303 * MB;                         // nothing free with every bank present
+        int calls = 0; size_t asked = 0;
+        BankLedger::Ops o = dev.ops();
+        o.make_room = [&](size_t short_bytes) { ++calls; asked = short_bytes; dev.other -= 900 * MB; };
+        BankLedger ledger(o);
+        bool threw = false;
+        try { ledger.borrow(11272 * MB, BorrowMode::Auto, 0, 11272 * MB); } catch (const std::runtime_error &) { threw = true; }
+        ok(!threw && calls == 1 && asked == 848 * MB && ledger.borrowed_layers().size() == 8,
+           "#226: every bank borrowed, make_room asked for the rest, the prompt taken");
+
+        MockDevice dev2(20000 * MB, std::vector<size_t>(8, 1303 * MB));
+        dev2.other = 20000 * MB - 8 * 1303 * MB;
+        BankLedger::Ops o2 = dev2.ops();
+        o2.make_room = [&](size_t) {};  // nothing to move: still refused, after trying
+        BankLedger refuse(o2);
+        threw = false;
+        try { refuse.borrow(11272 * MB, BorrowMode::Auto, 0, 11272 * MB); } catch (const std::runtime_error &) { threw = true; }
+        ok(threw, "#226: nothing to move, the prompt is still refused");
+    }
     {   // shrink_caps (11-05): slots come back from the largest layers, never below the floor, until enough is free
         const std::vector<int> caps = {150, 120, 160, 100}; const std::vector<int> floor(4, 120); const std::vector<size_t> sb(4, 100);
         const auto a = tqllm::shrink_caps(caps, floor, sb, 2500);
