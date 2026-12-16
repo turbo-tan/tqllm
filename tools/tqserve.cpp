@@ -613,6 +613,17 @@ int main(int argc, char ** argv) {
         mallopt(M_MMAP_THRESHOLD, 1 << 30);
         mallopt(M_TRIM_THRESHOLD, 1 << 30);
 #endif
+        const bool is_gguf = model_path.size() > 5 && model_path.compare(model_path.size() - 5, 5, ".gguf") == 0;
+        // header first; only a tqSense or DeepSeek-V4.1 file needs the tensor table here (an RCO type-42 GGUF has none of
+        // its keys, #225)
+        std::unique_ptr<tqllm::GgufFile> gf_opt;
+        bool is_tqsense_file = false;
+        if (is_gguf) {
+            const auto hdr = tqllm::gguf_open(model_path, tqllm::GgufDialect::Metadata);
+            is_tqsense_file = tqllm::is_tqsense(hdr);
+            const bool ds41 = hdr.has("general.architecture") && hdr.str("general.architecture") == "deepseek41";
+            if (is_tqsense_file || ds41) gf_opt = std::make_unique<tqllm::GgufFile>(tqllm::gguf_open(model_path));
+        }
 #if TQLLM_WITH_CUDA
         {  // GPU memory shared with the CPU (GB10): refuse a load that cannot fit beside another model process (.44, 11-08)
             int dev = 0, integrated = 0;
@@ -621,7 +632,30 @@ int main(int argc, char ** argv) {
             std::ifstream mi("/proc/meminfo");
             const std::string meminfo((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
             if (integrated && !meminfo.empty()) {
-                const uint64_t need = tqllm::model_files_bytes(model_path) + tqllm::model_files_bytes(engine.draft_model);
+                uint64_t need = tqllm::model_files_bytes(model_path) + tqllm::model_files_bytes(engine.draft_model);
+                if (gf_opt && gf_opt->has("general.architecture") &&
+                    gf_opt->str("general.architecture") == "deepseek41") {
+                    uint64_t nvme_streamed = 0, banked_routed = 0;
+                    const auto ends_with = [](const std::string & s, const char * suf) {
+                        const size_t n = std::strlen(suf);
+                        return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+                    };
+                    for (const auto & [name, t] : gf_opt->tensors) {
+                        if (name == "per_layer_token_embd.weight") {
+                            nvme_streamed += t.bytes;
+                        } else if (t.type != 0 &&
+                                   (ends_with(name, "ffn_gate_exps.weight") ||
+                                    ends_with(name, "ffn_up_exps.weight") ||
+                                    ends_with(name, "ffn_down_exps.weight"))) {
+                            banked_routed += t.bytes;
+                        }
+                    }
+                    const char * b_env = std::getenv("TQLLM_DS41_EXPERT_BUDGET_MB");
+                    const uint64_t expert_budget = b_env ? (uint64_t(std::atoll(b_env)) << 20) : 0;
+                    need = tqllm::streaming_resident_need(tqllm::model_files_bytes(model_path), nvme_streamed,
+                                                        banked_routed, expert_budget) +
+                           tqllm::model_files_bytes(engine.draft_model);
+                }
                 const std::string why = tqllm::unified_memory_refusal(tqllm::meminfo_available(meminfo), need);
                 if (!why.empty()) throw std::runtime_error(why);
             }
@@ -630,10 +664,8 @@ int main(int argc, char ** argv) {
         // a tqSense file's modes; its embedding modes allocate after the chat engine's memory fit (their add-ons in BF16,
         // the dequantised weight scratch and one pass of activations), so the fit leaves that much free on top of -fitt
         std::vector<tqllm::TqSenseMode> tq_modes;
-        if (model_path.size() > 5 && model_path.compare(model_path.size() - 5, 5, ".gguf") == 0) {
-            // header first: only a tqSense file needs the tensor table (an RCO type-42 GGUF has none of its keys, #225)
-            const auto gf = tqllm::is_tqsense(tqllm::gguf_open(model_path, tqllm::GgufDialect::Metadata))
-                                ? tqllm::gguf_open(model_path) : tqllm::GgufFile{};
+        if (is_tqsense_file) {
+            const auto & gf = *gf_opt;
             tq_modes = tqllm::tqsense_modes(gf);
             uint64_t bytes = 0;
             for (const auto & m : tq_modes) {

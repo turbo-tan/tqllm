@@ -35,6 +35,38 @@ flags:
     kind: user
     default: "-"
     doc: "GLM-5.3-Flash: packed expert file (glm-pack-experts MODEL.gguf OUT.tqfnexp) for the expert banks: a bank miss copies the expert instead of repacking it; the engine page-locks it when it is at most half the host RAM, which also lets it prefetch (TQLLM_GLM_EXPERT_PF); a bigger file copies misses through pinned staging"
+  - name: TQLLM_DS41_EXPERT_SLOTS
+    kind: user
+    default: "0"
+    doc: "DeepSeek-V4.1-Flash-1214: keep this many routed experts per MoE layer in a MixedExpertCache bank (0: auto-fit full resident or bank within available memory)"
+  - name: TQLLM_DS41_EXPERT_BUDGET_MB
+    kind: user
+    default: "auto"
+    doc: "DeepSeek-V4.1-Flash-1214: device MiB budget for MixedExpertCache expert banks; forces banked mode when set"
+  - name: TQLLM_DS41_DRAFT
+    kind: user
+    default: "1"
+    doc: "DeepSeek-V4.1-Flash-1214: enable SuffixCopy n-gram drafting with batched verify/commit in greedy decode (0 disables)"
+  - name: TQLLM_DS41_NVFP4
+    kind: user
+    default: "1"
+    doc: "DeepSeek-V4.1-Flash-1214: repack eligible dense projections into NVF4/NVF4T (4.5 bpw NVFP4) at load time (0 disables, 2 keeps output.weight in native format)"
+  - name: TQLLM_DS41_PREWARM
+    kind: user
+    default: "0"
+    doc: "DeepSeek-V4.1-Flash-1214: sequential multi-thread prewarm of up to N routed experts per layer bank on load (0 disables)"
+  - name: TQLLM_DS41_HOST_TIER_MB
+    kind: user
+    default: "auto"
+    doc: "DeepSeek-V4.1-Flash-1214: pinned host RAM MiB budget for HostExpertTier on discrete GPUs (0 disables; auto sizes from available host RAM divided by local split ranks)"
+  - name: TQLLM_DS41_RESERVE_MB
+    kind: user
+    default: "2048"
+    doc: "DeepSeek-V4.1-Flash-1214: device MiB reserve kept free on discrete GPUs after dense weights and workspace alloc when auto-sizing MixedExpertCache banks"
+  - name: TQLLM_DS41_WARM_TIER
+    kind: user
+    default: "0"
+    doc: "DeepSeek-V4.1-Flash-1214: fill HostExpertTier pinned RAM blocks sequentially at startup (1 enables; 0 loads on demand)"
   - name: TQLLM_DEBUG_DRAFT
     kind: retired
     default: "-"

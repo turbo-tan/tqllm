@@ -72,7 +72,7 @@ void Tokenizer::load(const std::string & path) {
     const auto nr=read<uint32_t>(in); unicode_ranges_.clear(); unicode_ranges_.reserve(nr);
     for (uint32_t i=0;i<nr;++i) { const auto a=read<uint32_t>(in); const auto b=read<uint32_t>(in); const auto m=read<uint8_t>(in); unicode_ranges_.emplace_back(a,b,m); }
     const auto regex_len=read<uint32_t>(in); marks_in_letters_=read_string(in,regex_len).find("\\p{M}")!=std::string::npos;
-    o200k_ = false; digits3_ = false; spm_ = false; ignore_merges_ = false; tiktoken_ranks_ = false;
+    o200k_ = false; digits3_ = false; joyai_ = false; spm_ = false; ignore_merges_ = false; tiktoken_ranks_ = false;
 }
 
 void Tokenizer::load_gguf(const std::string & path) {
@@ -88,7 +88,7 @@ void Tokenizer::load_gguf(const std::string & path) {
     const auto & model_name = key("tokenizer.ggml.model").str;
     const bool is_gemma4 = (model_name == "gemma4");
     const std::string pre = is_gemma4 ? std::string("gemma4") : key("tokenizer.ggml.pre").str;
-    if (!is_gemma4 && (model_name != "gpt2" || (pre != "qwen2" && pre != "qwen35" && pre != "qwen4" && pre != "minimax-m3" && pre != "inkling2" && pre != "glm4" && pre != "nanbeige" && pre != "pixtral" && pre != "tekken" && pre != "llama4")))
+    if (!is_gemma4 && (model_name != "gpt2" || (pre != "qwen2" && pre != "qwen35" && pre != "qwen4" && pre != "minimax-m3" && pre != "inkling2" && pre != "glm4" && pre != "nanbeige" && pre != "pixtral" && pre != "tekken" && pre != "llama4" && pre != "joyai-llm")))
         throw std::runtime_error("GGUF tokenizer differs from the implemented byte-level / Nanbeige / Gemma4 BPE (model " + model_name + ", pre " + pre + "); pass --tokenizer");
     const auto & tokens = key("tokenizer.ggml.tokens").strs;
     const auto & types = key("tokenizer.ggml.token_type").arr;
@@ -126,6 +126,7 @@ void Tokenizer::load_gguf(const std::string & path) {
     tekken_ = pre == "pixtral" || pre == "tekken";
     o200k_ = pre == "minimax-m3" || pre == "inkling2" || pre == "llama4" || tekken_;  // Inkling-2's tokenizer.json Split regex is the same (Isolated, ByteLevel without its own)
     digits3_ = pre == "glm4";
+    joyai_ = pre == "joyai-llm";
     static const std::tuple<uint32_t, uint32_t, uint8_t> cases[] = {
 #include "unicode_case_ranges.inc"
     };
@@ -202,6 +203,126 @@ std::vector<std::string> Tokenizer::pretokenize_o200k(const std::string & text) 
     return out;
 }
 
+// DeepSeek-V4.1 (`joyai-llm`): Sequence of three Isolated regex splits:
+//   1. \p{N}{1,3}
+//   2. [\u4E00-\u9FA5\u3040-\u309F\u30A0-\u30FF]+ (CJK / Hiragana / Katakana runs)
+//   3. [ascii punct][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ |  ?[\p{P}\p{S}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+std::vector<std::string> Tokenizer::pretokenize_joyai(const std::string & text) const {
+    static const std::tuple<uint32_t, uint32_t, uint8_t> ps_ranges[] = {
+#include "unicode_ps_ranges.inc"
+    };
+    auto is_ps = [&](uint32_t cp) -> bool {
+        auto it = std::upper_bound(std::begin(ps_ranges), std::end(ps_ranges), cp,
+                                   [](uint32_t x, const auto & r) { return x < std::get<0>(r); });
+        if (it == std::begin(ps_ranges)) return false;
+        --it;
+        return cp <= std::get<1>(*it) && std::get<2>(*it) != 0;
+    };
+    auto is_ascii_punct = [](uint32_t cp) -> bool {
+        return (cp >= 0x21 && cp <= 0x2F) || (cp >= 0x3A && cp <= 0x40) ||
+               (cp >= 0x5B && cp <= 0x60) || (cp >= 0x7B && cp <= 0x7E);
+    };
+    auto is_ascii_alpha = [](uint32_t cp) -> bool {
+        return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+    };
+    auto is_cjk = [](uint32_t cp) -> bool {
+        return (cp >= 0x4E00 && cp <= 0x9FA5) || (cp >= 0x3040 && cp <= 0x309F) || (cp >= 0x30A0 && cp <= 0x30FF);
+    };
+    std::vector<std::string> out;
+    const auto rs = runes(text);
+    const size_t n = rs.size();
+    auto cat = [&](size_t p) { return p < n ? category(rs[p].cp) : uint8_t(0); };
+    auto letter = [&](size_t p) { return p < n && (cat(p) & 1) != 0; };
+    auto mark = [&](size_t p) { return p < n && (cat(p) & 2) != 0; };
+    auto num = [&](size_t p) { return p < n && (cat(p) & 4) != 0; };
+    auto space = [&](size_t p) { return p < n && (cat(p) & 8) != 0; };
+    auto ps = [&](size_t p) { return p < n && is_ps(rs[p].cp); };
+    auto nl = [&](size_t p) { return p < n && (rs[p].cp == '\r' || rs[p].cp == '\n'); };
+    auto emit_range = [&](size_t a, size_t b) {
+        if (a < b) out.push_back(text.substr(rs[a].begin, rs[b - 1].end - rs[a].begin));
+    };
+    auto split_stage3 = [&](size_t s0, size_t s1) {
+        size_t i = s0, gap = s0;
+        while (i < s1) {
+            size_t j = 0;
+            if (is_ascii_punct(rs[i].cp) && i + 1 < s1 && is_ascii_alpha(rs[i + 1].cp)) {
+                j = i + 2;
+                while (j < s1 && is_ascii_alpha(rs[j].cp)) ++j;
+            }
+            if (!j) {
+                const bool lm_here = letter(i) || mark(i);
+                const bool alt2_prefix = !nl(i) && !letter(i) && !ps(i) && (i + 1 < s1) && (letter(i + 1) || mark(i + 1));
+                if (alt2_prefix) {
+                    j = i + 2;
+                    while (j < s1 && (letter(j) || mark(j))) ++j;
+                } else if (lm_here) {
+                    j = i + 1;
+                    while (j < s1 && (letter(j) || mark(j))) ++j;
+                }
+            }
+            if (!j) {
+                const bool sp_ps = rs[i].cp == ' ' && (i + 1 < s1) && ps(i + 1);
+                if (sp_ps || ps(i)) {
+                    j = sp_ps ? i + 2 : i + 1;
+                    while (j < s1 && ps(j)) ++j;
+                    while (j < s1 && nl(j)) ++j;
+                }
+            }
+            if (!j && space(i)) {
+                size_t w = i;
+                while (w < s1 && space(w)) ++w;
+                size_t last_nl = s1;
+                for (size_t p = i; p < w; ++p) if (nl(p)) last_nl = p;
+                if (last_nl < s1) j = last_nl + 1;
+                else if (w == s1) j = w;
+                else if (w - i >= 2) j = w - 1;
+                else j = w;
+            }
+            if (j) {
+                emit_range(gap, i);
+                emit_range(i, j);
+                i = j;
+                gap = j;
+            } else {
+                ++i;
+            }
+        }
+        emit_range(gap, s1);
+    };
+    auto split_stage2 = [&](size_t a, size_t b) {
+        size_t i = a, gap = a;
+        while (i < b) {
+            if (is_cjk(rs[i].cp)) {
+                if (gap < i) split_stage3(gap, i);
+                size_t j = i + 1;
+                while (j < b && is_cjk(rs[j].cp)) ++j;
+                emit_range(i, j);
+                i = j;
+                gap = j;
+            } else {
+                ++i;
+            }
+        }
+        if (gap < b) split_stage3(gap, b);
+    };
+    // Stage 1: Isolate \p{N}{1,3}; run Stage 2/3 on intervening slices (and digits themselves don't split further in Stage 2/3).
+    size_t i = 0, gap = 0;
+    while (i < n) {
+        if (num(i)) {
+            if (gap < i) split_stage2(gap, i);
+            size_t j = i + 1;
+            while (j < n && j < i + 3 && num(j)) ++j;
+            emit_range(i, j);
+            i = j;
+            gap = j;
+        } else {
+            ++i;
+        }
+    }
+    if (gap < n) split_stage2(gap, n);
+    return out;
+}
+
 uint8_t Tokenizer::category(uint32_t cp) const {
     auto it=std::upper_bound(unicode_ranges_.begin(),unicode_ranges_.end(),cp,[](uint32_t x,const auto & r){return x<std::get<0>(r);});
     if (it==unicode_ranges_.begin()) return 0;
@@ -223,6 +344,7 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string & text) const 
         }
         return out;
     }
+    if (joyai_) return pretokenize_joyai(text);
     if (o200k_) return pretokenize_o200k(text);
     std::vector<std::string> out; const auto rs=runes(text); size_t i=0;
     auto has=[&](size_t p,uint8_t mask){return p<rs.size()&&(category(rs[p].cp)&mask)!=0;};

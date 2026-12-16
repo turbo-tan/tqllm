@@ -40,6 +40,12 @@ int main() {
     check(tqllm::unified_memory_refusal(60 * G, 85 * G).find("85 GB") != std::string::npos, "message names the sizes");
     check(tqllm::host_ram_fits(64ULL << 20, 4 * G) && !tqllm::host_ram_fits(1280ULL << 20, 3 * G) && tqllm::host_ram_fits(64ULL << 20, 0),
           "host_ram_fits enforces 2 GiB headroom when MemAvailable is known");
+    check(tqllm::streaming_resident_need(216 * G, 103 * G, 111 * G, 32 * G) == 36 * G,
+          "streaming_resident_need bounds banked experts and excludes NVMe Engram");
+    check(tqllm::unified_memory_refusal(115 * G, tqllm::streaming_resident_need(216 * G, 103 * G, 111 * G)).empty(),
+          "idle GB10, 216 GB DeepSeek-V4.1 streaming: loads");
+    check(!tqllm::unified_memory_refusal(20 * G, tqllm::streaming_resident_need(216 * G, 103 * G, 111 * G, 32 * G)).empty(),
+          "crowded GB10, 32 GB DeepSeek budget: refused");
 
     fs::remove_all(d);
     if (failures) return 1;

@@ -7,6 +7,7 @@
 #include "tqueue.hpp"
 #include "expert_prediction.hpp"
 #include "host_expert_tier.hpp"
+#include "quant_kernels.cuh"
 #include <deque>
 #include <cstdio>
 #include <algorithm>
@@ -30,6 +31,15 @@ void checked(cudaError_t s, int line = __builtin_LINE()) {
     if (s == cudaSuccess) return;
     if (s != cudaErrorMemoryAllocation) dump_expert_links(cudaGetErrorString(s));  // refusals for memory are routine
     throw std::runtime_error(std::string(cudaGetErrorString(s)) + " (mixed_expert_cache.cpp:" + std::to_string(line) + ")");
+}
+void maybe_tile_staged_expert(const Mat & m, int rows, int cols, size_t stride_bytes) {
+    const int bpb = tqllm_cuda::is_tiled_experts() ? tqllm_cuda::tiled_block_bytes(m.fmt->expert_kernel_id()) : 0;
+    if (bpb > 0 && rows % 16 == 0 && (cols / 32) % 4 == 0 && stride_bytes == size_t(rows) * (cols / 32) * size_t(bpb)) {
+        thread_local std::vector<char> tmp;
+        tmp.resize(stride_bytes);
+        tqllm_cuda::tile_expert_rows(static_cast<const char *>(m.p), tmp.data(), rows, cols, bpb);
+        std::memcpy(const_cast<void *>(m.p), tmp.data(), stride_bytes);
+    }
 }
 }
 void dump_expert_links(const char * why) {
@@ -705,6 +715,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
                             std::vector<char>(payload.bytes.data, payload.bytes.data + payload.bytes.size), rows, cols, stage, nullptr);
                         if (m.fmt != bank->matrices[p].fmt || m.type != bank->matrices[p].type)
                             throw std::invalid_argument("mixed cache: per-expert runtime format changed");
+                        maybe_tile_staged_expert(m, rows, cols, bank->stride[p]);
                         repacked[k].p[size_t(p)] = m.p; repacked[k].aux[size_t(p)] = m.aux;
                     }
                 } catch (...) { std::lock_guard<std::mutex> lock(error_mutex); if (!error) error = std::current_exception(); }
@@ -890,6 +901,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
                 std::vector<char>(payload[p].bytes.data, payload[p].bytes.data + payload[p].bytes.size), rows, cols, stage, nullptr);
             const auto & destination = bank->matrices[p];
             if (m.fmt != destination.fmt || m.type != destination.type) throw std::invalid_argument("mixed cache: per-expert runtime format changed");
+            maybe_tile_staged_expert(m, rows, cols, bank->stride[p]);
             checked(cudaMemcpyAsync(static_cast<char *>(const_cast<void *>(destination.p)) + size_t(target) * bank->stride[p],
                                     m.p, bank->stride[p], cudaMemcpyHostToDevice, s.stream));
             s.counters.transfer_bytes += bank->stride[p];

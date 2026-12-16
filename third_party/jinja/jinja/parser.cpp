@@ -471,11 +471,16 @@ private:
         statements args;
         while (!is(token::close_paren)) {
             statement_ptr arg;
-            // unpacking: *expr
+            // unpacking: *expr or **expr
             if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
                 size_t start_pos = current;
                 ++current; // consume *
-                arg = mk_stmt<spread_expression>(start_pos, parse_expression());
+                bool is_kw = false;
+                if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
+                    ++current; // consume second *
+                    is_kw = true;
+                }
+                arg = mk_stmt<spread_expression>(start_pos, parse_expression(), is_kw);
             } else {
                 arg = parse_expression();
                 if (is(token::equals)) {
