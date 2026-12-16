@@ -978,7 +978,8 @@ int main(int argc, char ** argv) {
             if (!reasoning_set &&
                 (src.find("enable_thinking") != std::string::npos || src.find("<think>") != std::string::npos || template_effort)) {
                 reasoning = true;
-                tqserve::serve_options().tools_effort_low = true;  // agent requests (tools) think briefly
+                tqserve::serve_options().tools_effort_low =  // agent requests (tools) think briefly
+                    tqserve::tools_effort_low_by_default(reasoning_set, effort_set);
                 std::cerr << "tqserve: thinking on by the template's default; requests with tools: effort low unless they name one"
                              " (--reasoning on|off to set it for all)\n";
             }

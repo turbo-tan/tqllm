@@ -237,6 +237,9 @@ void test_jinja_reasoning_effort() {
         so.tools_effort_low = false;
         check(effort_for(msg + tools + "}", "xhigh") == "xhigh", "--reasoning on given: tools keep the server effort");
         so.tools_effort_low = saved;
+        check(tqserve::tools_effort_low_by_default(false, false), "no --reasoning, no --reasoning-effort: tools think low");
+        check(!tqserve::tools_effort_low_by_default(false, true), "--reasoning-effort on the CLI: tools keep it");
+        check(!tqserve::tools_effort_low_by_default(true, false), "--reasoning given: tools keep the server effort");
     }
     check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"xhigh"})", "medium") == "xhigh",
           "jinja: top-level request effort overrides the server default");

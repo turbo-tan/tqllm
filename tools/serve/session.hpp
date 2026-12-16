@@ -39,6 +39,10 @@
 
 namespace tqserve {
 
+// tools_effort_low (requests with tools think at effort low) applies only when the operator named neither --reasoning nor
+// --reasoning-effort: a CLI effort is the operator's choice for every request (#235 review, @fdematos)
+inline bool tools_effort_low_by_default(bool reasoning_set, bool effort_set) { return !reasoning_set && !effort_set; }
+
 struct ServeOptions {
     // thinking is on only by the template's default (no --reasoning): requests with tools think at effort low unless they
     // name enable_thinking or a reasoning_effort; agent loops spent their turn budget thinking (12-15)
