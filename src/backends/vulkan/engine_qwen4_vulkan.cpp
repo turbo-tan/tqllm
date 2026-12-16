@@ -207,13 +207,13 @@ public:
                 L.slot_bytes += (e.bytes + 255) / 256 * 256;
             }
             L.table = dev_.host_buffer(24 * 4);
-            L.grp_table = dev_.host_buffer(3 * 64 * 20 * 4);
-            L.weights = dev_.host_buffer(size_t(kBatch) * 16 * 4);
+            L.grp_table = dev_.host_buffer(3 * 128 * 36 * 4);
+            L.weights = dev_.host_buffer(size_t(kPrefill) * 16 * 4);
             if (l == ple_layer) ple_layer_init(L, p);
         }
-        // activations (sized for up to kBatch = 8 tokens in one pass)
+        // activations (sized for up to kPrefill = 16 tokens in prefill, kBatch = 8 for logits / verify)
         auto act = [&](size_t n) { return dev_.device_buffer(n * 4); };
-        const size_t B = kBatch;
+        const size_t B = kPrefill, BV = kBatch;
         res_ = act(B * HC); nrm_ = act(B * HC); hy_ = act(B * size_t(low_ + hc_)); hl_in_ = act(B * size_t(low_));
         hl_ = act(B * HC); mix_ = act(B * H); blk_ = act(B * H);
         qg_ = act(B * size_t(2 * heads_ * hd_)); kb_ = act(B * size_t(kv_heads_ * hd_));
@@ -223,19 +223,19 @@ public:
         beta_b_ = act(B * size_t(vh_)); alpha_b_ = act(B * size_t(vh_)); go_ = act(B * size_t(vh_ * dv_));
         sg_ = act(B * size_t(sff_)); su_ = act(B * size_t(sff_)); sd_ = act(B * H);
         eg_ = act(B * size_t(8) * eff_); eu_ = act(B * size_t(8) * eff_); ey_ = act(B * size_t(8) * H);
-        logits_ = act(B * vocab_);
+        logits_ = act(BV * vocab_);
         parts_ = (vocab_ + kSpan - 1) / kSpan;
-        pv_ = act(B * parts_); pi_ = act(B * parts_);
+        pv_ = act(BV * parts_); pi_ = act(BV * parts_);
         chunks_ = (context_ + 127) / 128;
         part_ = act(size_t(heads_) * chunks_ * (2 + hd_));
-        result_ = dev_.host_buffer(B * 4);
+        result_ = dev_.host_buffer(BV * 4);
         step_in_ = dev_.host_buffer(16);
         rlog_ = dev_.host_buffer(B * size_t(experts_ + 1) * 4);
         emb_in_ = dev_.host_buffer(B * size_t(H) * 4);
         if (ple_layer >= 0) {
             ple_in_ = dev_.host_buffer(B * size_t(cfg_.ple_dim) * cfg_.ple.offsets.size() * 4);
             pk_ = act(B * HC); pkn_ = act(B * HC); pqn_ = act(B * HC); pval_ = act(B * H); pgate_ = act(B * HC); pgn_ = act(B * HC);
-            ple_hist_ = std::make_unique<PleTokenHistory>(cfg_.ple, size_t(context_) + 8);
+            ple_hist_ = std::make_unique<PleTokenHistory>(cfg_.ple, size_t(context_) + kPrefill);
             // the n-gram table is the second shard (MappedGguf maps one file)
             const MappedGguf * owner = &map_;
             if (!f.tensors.count("per_layer_token_embd.weight"))
@@ -317,14 +317,30 @@ public:
         if (pos + tokens.size() > context_) throw std::out_of_range("prefill beyond the context");
         size_t i = 0;
         if (pos == 0 && !tokens.empty()) { reset_state(); }
+        const bool use_p16 = !L_.empty() && L_[0].slots >= int(kPrefill) * topk_;
+        while (use_p16 && i + kPrefill <= tokens.size()) {
+            step_batch(&tokens[i], kPrefill, pos + uint32_t(i), kPrefill, false, false, nullptr);
+            if (drafter_) {
+                drafter_->inject(feat_, kBatch, pos + uint32_t(i), 0);
+                drafter_->inject(feat_, kBatch, pos + uint32_t(i) + kBatch, size_t(kBatch) * drafter_->features() * 4);
+            }
+            i += kPrefill;
+        }
         while (i + kBatch <= tokens.size()) {
-            step_batch_8(&tokens[i], kBatch, pos + uint32_t(i), false, false, nullptr);
-            if (drafter_) drafter_->inject(feat_, kBatch, pos + uint32_t(i));
+            step_batch(&tokens[i], kBatch, pos + uint32_t(i), kBatch, false, false, nullptr);
+            if (drafter_) drafter_->inject(feat_, kBatch, pos + uint32_t(i), 0);
             i += kBatch;
         }
-        for (; i < tokens.size(); ++i) {
-            step(tokens[i], pos + uint32_t(i), false, nullptr);
-            if (drafter_) drafter_->inject(feat_, 1, pos + uint32_t(i));
+        if (i < tokens.size()) {
+            const size_t rem = tokens.size() - i;
+            if (rem >= 2) {
+                verify(&tokens[i], int(rem), pos + uint32_t(i), nullptr);
+                commit(int(rem));
+                if (drafter_) drafter_->inject(feat_, uint32_t(rem), pos + uint32_t(i), 0);
+            } else {
+                step(tokens[i], pos + uint32_t(i), false, nullptr);
+                if (drafter_) drafter_->inject(feat_, 1, pos + uint32_t(i), 0);
+            }
         }
         return true;
     }
@@ -335,7 +351,7 @@ public:
         verify_pos_ = pos;
         verify_n_ = uint32_t(n);
         verify_ple_size_ = ple_hist_ ? ple_hist_->size() : 0;
-        step_batch_8(tokens, uint32_t(n), pos, true, true, next);
+        step_batch(tokens, uint32_t(n), pos, kBatch, next != nullptr, true, next);
     }
     void commit(int keep) override {
         if (keep < 1 || keep > int(verify_n_)) throw std::invalid_argument("qwen4exp commit: keep out of range");
@@ -392,14 +408,47 @@ public:
         if (prompt.size() + count > context_) throw std::runtime_error("request exceeds context capacity");
         const auto t0 = std::chrono::steady_clock::now();
         out_.clear();
-        if (prompt.size() > 1) prefill_state(std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), 0);
-        pos_ = uint32_t(prompt.size()) - 1;
         count_ = count;
         draft_depth_ = drafts > 0 ? drafts : (drafter_ ? int(drafter_->block()) - 1 : 0);
         drafted_ = 0;
         accepted_drafts_ = 0;
-        out_.push_back(next_token(prompt.back()));
-        if (drafter_) drafter_->inject(feat_, 1, pos_ - 1);
+        if (sp_.temperature <= 0.f) {
+            const size_t P = prompt.size();
+            size_t i = 0;
+            const bool use_p16 = !L_.empty() && L_[0].slots >= int(kPrefill) * topk_;
+            if (P > 0) reset_state();
+            while (use_p16 && P - i > kPrefill) {
+                step_batch(&prompt[i], kPrefill, uint32_t(i), kPrefill, false, false, nullptr);
+                if (drafter_) {
+                    drafter_->inject(feat_, kBatch, uint32_t(i), 0);
+                    drafter_->inject(feat_, kBatch, uint32_t(i) + kBatch, size_t(kBatch) * drafter_->features() * 4);
+                }
+                i += kPrefill;
+            }
+            while (P - i > kBatch) {
+                step_batch(&prompt[i], kBatch, uint32_t(i), kBatch, false, false, nullptr);
+                if (drafter_) drafter_->inject(feat_, kBatch, uint32_t(i), 0);
+                i += kBatch;
+            }
+            const size_t rem = P - i;
+            if (rem == 1) {
+                pos_ = uint32_t(i);
+                out_.push_back(next_token(prompt[i]));
+                if (drafter_) drafter_->inject(feat_, 1, uint32_t(i), 0);
+            } else {
+                uint32_t next[kBatch] = {};
+                verify(&prompt[i], int(rem), uint32_t(i), next);
+                commit(int(rem));
+                if (drafter_) drafter_->inject(feat_, uint32_t(rem), uint32_t(i), 0);
+                pos_ = uint32_t(P);
+                out_.push_back(next[rem - 1]);
+            }
+        } else {
+            if (prompt.size() > 1) prefill_state(std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), 0);
+            pos_ = uint32_t(prompt.size()) - 1;
+            out_.push_back(next_token(prompt.back()));
+            if (drafter_) drafter_->inject(feat_, 1, pos_ - 1, 0);
+        }
         if (first_hook_) first_hook_();
         const auto t1 = std::chrono::steady_clock::now();
         prefill_us_ = uint64_t(std::chrono::duration<double, std::micro>(t1 - t0).count());
@@ -534,18 +583,19 @@ public:
         return out;
     }
     std::string profile_b8(const std::vector<uint32_t> & tokens, uint32_t pos0) {
-        const uint32_t in[4] = {tokens[0], pos0, kBatch, 0u};
+        const uint32_t B = (!L_.empty() && L_[0].slots >= int(kPrefill) * topk_) ? kPrefill : kBatch;
+        const uint32_t in[4] = {tokens[0], pos0, B, 0u};
         std::memcpy(step_in_.mapped, in, sizeof(in));
         const char * emb_base = map_.tensor("token_embd.weight").data;
         const size_t erb = row_bytes(embed_type_, uint32_t(hidden_));
         float * eout = static_cast<float *>(emb_in_.mapped);
-        for (uint32_t t = 0; t < kBatch; ++t) {
+        for (uint32_t t = 0; t < B; ++t) {
             const uint32_t tok = tokens[t < tokens.size() ? t : tokens.size() - 1];
             dequantize_host(embed_type_, emb_base + erb * tok, eout + size_t(t) * hidden_, hidden_);
         }
         if (ple_hist_) {
             std::vector<int32_t> all_rows;
-            for (uint32_t t = 0; t < kBatch; ++t) {
+            for (uint32_t t = 0; t < B; ++t) {
                 const uint32_t tok = tokens[t < tokens.size() ? t : tokens.size() - 1];
                 const auto rows = ple_hist_->append(int32_t(tok));
                 all_rows.insert(all_rows.end(), rows.begin(), rows.end());
@@ -555,8 +605,8 @@ public:
         std::vector<std::pair<std::string, double>> sum;
         std::vector<std::pair<std::string, uint32_t>> cnt;
         double total = 0;
-        for (int l = 0; l <= layers_; ++l) {
-            auto g = record_b8(l, false, true);
+        for (int l = 0; l < layers_; ++l) {
+            auto g = record_batch(l, B, false, true);
             g->run();
             const auto & names = g->stamps();
             const auto t = dev_.timestamps(uint32_t(names.size() + 1));
@@ -567,13 +617,13 @@ public:
                 if (it == sum.end()) { sum.push_back({names[i], us}); cnt.push_back({names[i], 1}); }
                 else { it->second += us; cnt[size_t(it - sum.begin())].second += 1; }
             }
-            if (l < layers_) route_b8(L_[size_t(l)]);
+            if (l + 1 < layers_) route_batch(L_[size_t(l)], B, B * 8u);
         }
         std::vector<size_t> ord(sum.size());
         std::iota(ord.begin(), ord.end(), 0);
         std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return sum[a].second > sum[b].second; });
-        std::string out = "qwen4 batch-8 GPU timestamps: " + std::to_string(total / 1e3) + " ms (" +
-                          std::to_string(8e6 / std::max(total, 1.0)) + " tok/s for 8 tok)\n";
+        std::string out = "qwen4 prefill batch-" + std::to_string(B) + " GPU timestamps: " + std::to_string(total / 1e3) + " ms (" +
+                          std::to_string(double(B) * 1e6 / std::max(total, 1.0)) + " tok/s for " + std::to_string(B) + " tok)\n";
         char buf[160];
         for (size_t idx : ord) {
             std::snprintf(buf, sizeof(buf), "  %-22s %4u calls  %8.2f ms (%5.1f%%)\n",
@@ -586,6 +636,7 @@ public:
 private:
     static constexpr uint32_t kSpan = 8192;
     static constexpr uint32_t kBatch = 8;
+    static constexpr uint32_t kPrefill = 16;
     SamplingParams sp_;
     std::mt19937_64 rng_{0};
     bool ignore_eos_ = false;
@@ -634,7 +685,7 @@ private:
     Buffer ple_in_, pk_, pkn_, pqn_, pval_, pgate_, pgn_;
     std::unique_ptr<vk::VkDflash2> drafter_;
     Buffer feat_;
-    std::vector<std::unique_ptr<Graph>> graphs_, graphs_b8_, graphs_v8_;
+    std::vector<std::unique_ptr<Graph>> graphs_, graphs_b8_, graphs_v8_, graphs_p16_;
 
     // ---- loading ----
     Mat matrix(const std::string & name, uint32_t cols, uint32_t rows) {
@@ -835,11 +886,11 @@ private:
         if (!copies.empty()) dev_.upload_batch(L.pool, copies, false);
     }
 
-    // ---- batch routing (up to K = 8 tokens): deduplicates experts across active tokens into groups ----
-    void route_b8(Layer & L, uint32_t n = kBatch) {
+    // ---- batch routing (up to K = 16 tokens): deduplicates experts across active tokens into groups ----
+    void route_batch(Layer & L, uint32_t n, uint32_t max_groups) {
         const float * rbase = static_cast<const float *>(rlog_.mapped);
         float * wout = static_cast<float *>(L.weights.mapped);
-        int picked[kBatch][8];
+        int picked[kPrefill][8];
         std::vector<int> ids(static_cast<size_t>(experts_));
         ++clock_;
         for (uint32_t t = 0; t < n; ++t) {
@@ -862,16 +913,16 @@ private:
                 if (s >= 0) L.stamp[size_t(s)] = clock_;
             }
         }
-        for (uint32_t t = n; t < kBatch; ++t) std::memset(wout + size_t(t) * 16, 0, 16 * sizeof(float));
+        for (uint32_t t = n; t < kPrefill; ++t) std::memset(wout + size_t(t) * 16, 0, 16 * sizeof(float));
         // ensure every unique expert in the active tokens is resident in L.pool
         std::vector<vk::Device::CopyOp> copies;
-        copies.reserve(192);
+        copies.reserve(384);
         const std::string p = "blk." + std::to_string(&L - L_.data()) + ".";
         const char * names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
         std::vector<int> slot_to_grp(size_t(L.slots), -1);
         int ng = 0;
-        struct Grp { int slot; uint32_t cnt; uint32_t tok[8]; uint32_t asg[8]; };
-        Grp gs[64];
+        struct Grp { int slot; uint32_t cnt; uint32_t tok[kPrefill]; uint32_t asg[kPrefill]; };
+        Grp gs[128];
         for (uint32_t t = 0; t < n; ++t) {
             for (int k = 0; k < topk_; ++k) {
                 const int e = picked[t][k];
@@ -901,18 +952,18 @@ private:
         for (int i = 0; i < 3; ++i) {
             const auto & pt = L.part[i];
             const bool w32 = pt.type == GGML_Q4_K || pt.type == GGML_Q5_K;
-            uint32_t * base_g = gt + size_t(i) * 64 * 20;
+            uint32_t * base_g = gt + size_t(i) * 128 * 36;
             for (int g = 0; g < ng; ++g) {
-                uint32_t * row = base_g + size_t(g) * 20;
+                uint32_t * row = base_g + size_t(g) * 36;
                 const size_t at = size_t(gs[g].slot) * L.slot_bytes + pt.at;
                 row[0] = uint32_t(w32 ? at / 4 : at / 2);
                 row[1] = gs[g].cnt;
                 for (uint32_t j = 0; j < gs[g].cnt; ++j) {
                     row[2 + j] = (i < 2) ? gs[g].tok[j] : gs[g].asg[j];
-                    row[10 + j] = gs[g].asg[j];
+                    row[18 + j] = gs[g].asg[j];
                 }
             }
-            for (int g = ng; g < 64; ++g) base_g[size_t(g) * 20 + 1] = 0u;
+            for (uint32_t g = uint32_t(ng); g < max_groups; ++g) base_g[size_t(g) * 36 + 1] = 0u;
         }
     }
 
@@ -989,6 +1040,34 @@ private:
         }
         throw std::invalid_argument("qwen4exp batch-8: unsupported dense matrix type " + std::to_string(m.type));
     }
+    void matvec_batch(Graph & g, const Mat & m, const Buffer & in, const Buffer & out, bool accumulate, uint32_t B) {
+        if (B == kBatch) { matvec_b8(g, m, in, out, accumulate); return; }
+        const uint32_t acc = accumulate ? 1u : 0u;
+        auto groups2 = [](uint32_t groups, uint32_t & gx, uint32_t & gy) { gx = groups <= 65535 ? groups : 32768; gy = (groups + gx - 1) / gx; };
+        uint32_t gx, gy;
+        if (m.type == GGML_Q8_0) {
+            groups2((m.rows + 31) / 32, gx, gy);
+            const uint32_t push[4] = {m.cols, m.rows, m.d_word, acc};
+            g.dispatch(dev_.pipeline("b16_q8"), {m.buf, in, out, m.buf}, push, sizeof(push), gx, gy);
+            return;
+        }
+        const uint32_t push[4] = {m.cols, m.rows, m.words, acc};
+        if (m.type == GGML_Q4_K || m.type == GGML_Q5_K) {
+            groups2((m.rows + 31) / 32, gx, gy);
+            g.dispatch(dev_.pipeline(std::string("b16_") + mat_suffix(m.type)), {m.buf, in, out, m.buf}, push, sizeof(push), gx, gy);
+            return;
+        }
+        if (m.type == GGML_IQ4_XS) {
+            groups2((m.rows + 31) / 32, gx, gy);
+            const uint32_t push4[4] = {m.cols, m.rows, uint32_t(row_bytes(m.type, m.cols) / 4), acc};
+            g.dispatch(dev_.pipeline("b16_iq4_xs"), {m.buf, in, out}, push4, sizeof(push4), gx, gy);
+            return;
+        }
+        // Small / rare formats (F32 router, BF16 hc_up, Q6_K): two parallel 8-token slices
+        matvec_b8(g, m, Arg(in, 0, 0), Arg(out, 0, 0), accumulate);
+        g.parallel();
+        matvec_b8(g, m, Arg(in, size_t(kBatch) * m.cols * 4, 0), Arg(out, size_t(kBatch) * m.rows * 4, 0), accumulate);
+    }
     // the 8 picks of one expert matrix (i: gate, up, down) from the slot pool
     void experts(Graph & g, Layer & L, int i, const Buffer & in, const Buffer & out, uint32_t x_stride) {
         const auto & pt = L.part[i];
@@ -996,12 +1075,14 @@ private:
         g.dispatch(dev_.pipeline("mvx_" + expert_suffix(pt.type)), {L.pool, in, out, tables_, Arg(L.table, size_t(i) * 32, 32)}, push,
                    sizeof(push), pt.rows, 1, uint32_t(topk_));
     }
-    void experts_b8(Graph & g, Layer & L, int i, const Buffer & in, const Buffer & out, uint32_t x_stride) {
+    void experts_batch(Graph & g, Layer & L, int i, const Buffer & in, const Buffer & out, uint32_t x_stride, uint32_t B) {
         const auto & pt = L.part[i];
         const uint32_t push[5] = {pt.cols, pt.rows, row_words(pt.type, pt.cols), 0u, x_stride};
-        const size_t gbytes = size_t(64) * 20 * 4;
+        const size_t part_stride = size_t(128) * 36 * 4;
+        const uint32_t ng_max = B * 8u;
         g.dispatch(dev_.pipeline("mvxg_" + expert_suffix(pt.type)),
-                   {L.pool, in, out, tables_, Arg(L.grp_table, size_t(i) * gbytes, gbytes)}, push, sizeof(push), pt.rows, 1, 64);
+                   {L.pool, in, out, tables_, Arg(L.grp_table, size_t(i) * part_stride, size_t(ng_max) * 36 * 4)}, push, sizeof(push),
+                   (pt.rows + 1u) / 2u, 1, ng_max);
     }
     void q4op(Graph & g, const char * name, std::vector<Arg> args, uint32_t h, uint32_t c, uint32_t n, uint32_t groups, uint32_t gy = 1) {
         struct { uint32_t h, c, n; float eps; } push{h, c, n, eps_};
@@ -1017,10 +1098,10 @@ private:
         struct { uint32_t heads, stride, rot; float log2_theta; } push{heads, stride, uint32_t(rot_), std::log2(theta_)};
         g.dispatch(dev_.pipeline("rope"), {x, step_in_}, &push, sizeof(push), (heads * rot_ / 2 + 63) / 64);
     }
-    void rope_b8(Graph & g, const Buffer & x, uint32_t heads, uint32_t stride, uint32_t token_stride) {
+    void rope_batch(Graph & g, const Buffer & x, uint32_t heads, uint32_t stride, uint32_t token_stride, uint32_t B) {
         struct { uint32_t heads, stride, rot; float log2_theta; uint32_t n, token_stride; } push{
-            heads, stride, uint32_t(rot_), std::log2(theta_), kBatch, token_stride};
-        g.dispatch(dev_.pipeline("rope_batch"), {x, step_in_}, &push, sizeof(push), (heads * rot_ / 2 + 63) / 64, kBatch);
+            heads, stride, uint32_t(rot_), std::log2(theta_), B, token_stride};
+        g.dispatch(dev_.pipeline("rope_batch"), {x, step_in_}, &push, sizeof(push), (heads * rot_ / 2 + 63) / 64, B);
     }
     // hc norm of the residual with `gamma`, then down + inject, silu(low / C), up, sigmoid mix into mix_ (inject left in hy_)
     void hc_in(Graph & g, const Buffer & gamma, const Mat & di, const Mat & up, bool inject) {
@@ -1031,13 +1112,13 @@ private:
         matvec(g, up, hl_in_, hl_, false); g.barrier();
         q4op(g, "hc_mix", {nrm_, hl_, mix_}, H, C, 0, (H + 255) / 256); g.barrier();
     }
-    void hc_in_b8(Graph & g, const Buffer & gamma, const Mat & di, const Mat & up, bool inject) {
+    void hc_in_batch(Graph & g, const Buffer & gamma, const Mat & di, const Mat & up, bool inject, uint32_t B) {
         const uint32_t H = uint32_t(hidden_), C = uint32_t(hc_), low = uint32_t(low_);
-        q4op(g, "hc_norm", {res_, gamma, nrm_}, H, C, 0, C, kBatch); g.barrier();
-        matvec_b8(g, di, nrm_, hy_, false); g.barrier();
-        q4op(g, "hc_low", {hy_, hl_in_}, inject ? (low + C) : low, C, low, (low + 255) / 256, kBatch); g.barrier();
-        matvec_b8(g, up, hl_in_, hl_, false); g.barrier();
-        q4op(g, "hc_mix", {nrm_, hl_, mix_}, H, C, 0, (H + 255) / 256, kBatch); g.barrier();
+        q4op(g, "hc_norm", {res_, gamma, nrm_}, H, C, 0, C, B); g.barrier();
+        matvec_batch(g, di, nrm_, hy_, false, B); g.barrier();
+        q4op(g, "hc_low", {hy_, hl_in_}, inject ? (low + C) : low, C, low, (low + 255) / 256, B); g.barrier();
+        matvec_batch(g, up, hl_in_, hl_, false, B); g.barrier();
+        q4op(g, "hc_mix", {nrm_, hl_, mix_}, H, C, 0, (H + 255) / 256, B); g.barrier();
     }
     void hc_out(Graph & g, uint32_t gy = 1) {
         const uint32_t H = uint32_t(hidden_), C = uint32_t(hc_), low = uint32_t(low_);
@@ -1087,69 +1168,69 @@ private:
         g.barrier();
         matvec(g, L.out, go_, blk_, false);
     }
-    void attention_b8(Graph & g, Layer & L) {
-        matvec_b8(g, L.q, mix_, qg_, false); g.parallel();
-        matvec_b8(g, L.k, mix_, kb_, false); g.parallel();
-        matvec_b8(g, L.v, mix_, vb_, false);
+    void attention_batch(Graph & g, Layer & L, uint32_t B) {
+        matvec_batch(g, L.q, mix_, qg_, false, B); g.parallel();
+        matvec_batch(g, L.k, mix_, kb_, false, B); g.parallel();
+        matvec_batch(g, L.v, mix_, vb_, false, B);
         g.barrier();
         const uint32_t q_tok = uint32_t(2 * heads_ * hd_), kv_tok = uint32_t(kv_heads_ * hd_);
-        norm(g, qg_, qg_, L.q_norm, uint32_t(hd_), uint32_t(heads_), uint32_t(2 * hd_), uint32_t(2 * hd_), 1, eps_, 1.f, 0, kBatch, q_tok, q_tok); g.parallel();
-        norm(g, kb_, kb_, L.k_norm, uint32_t(hd_), uint32_t(kv_heads_), uint32_t(hd_), uint32_t(hd_), 1, eps_, 1.f, 0, kBatch, kv_tok, kv_tok);
+        norm(g, qg_, qg_, L.q_norm, uint32_t(hd_), uint32_t(heads_), uint32_t(2 * hd_), uint32_t(2 * hd_), 1, eps_, 1.f, 0, B, q_tok, q_tok); g.parallel();
+        norm(g, kb_, kb_, L.k_norm, uint32_t(hd_), uint32_t(kv_heads_), uint32_t(hd_), uint32_t(hd_), 1, eps_, 1.f, 0, B, kv_tok, kv_tok);
         g.barrier();
-        rope_b8(g, qg_, uint32_t(heads_), uint32_t(2 * hd_), q_tok); g.parallel();
-        rope_b8(g, kb_, uint32_t(kv_heads_), uint32_t(hd_), kv_tok);
+        rope_batch(g, qg_, uint32_t(heads_), uint32_t(2 * hd_), q_tok, B); g.parallel();
+        rope_batch(g, kb_, uint32_t(kv_heads_), uint32_t(hd_), kv_tok, B);
         g.barrier();
-        const uint32_t kvp[2] = {kv_tok, kBatch};
-        g.dispatch(dev_.pipeline("kv_store_batch"), {kb_, vb_, L.kc, L.vc, step_in_}, kvp, sizeof(kvp), (kv_tok * kBatch + 63) / 64);
+        const uint32_t kvp[2] = {kv_tok, B};
+        g.dispatch(dev_.pipeline("kv_store_batch"), {kb_, vb_, L.kc, L.vc, step_in_}, kvp, sizeof(kvp), (kv_tok * B + 63) / 64);
         g.barrier();
         struct { uint32_t heads, kv_heads, hd, q_stride; float scale; } push{
             uint32_t(heads_), uint32_t(kv_heads_), uint32_t(hd_), uint32_t(2 * hd_), 1.f / std::sqrt(float(hd_))};
-        g.dispatch(dev_.pipeline("attention_prefill"), {qg_, L.kc, L.vc, ao_, step_in_}, &push, sizeof(push), uint32_t(heads_), kBatch);
+        g.dispatch(dev_.pipeline("attention_prefill"), {qg_, L.kc, L.vc, ao_, step_in_}, &push, sizeof(push), uint32_t(heads_), B);
         g.barrier();
-        matvec_b8(g, L.o, ao_, blk_, false);
+        matvec_batch(g, L.o, ao_, blk_, false, B);
     }
-    void gdn_b8(Graph & g, Layer & L, bool save_snap) {
+    void gdn_batch(Graph & g, Layer & L, uint32_t B, bool save_snap) {
         const uint32_t vz = uint32_t(vh_ * dv_);
-        matvec_b8(g, L.qkvz, mix_, qkvz_, false); g.parallel();
-        matvec_b8(g, L.ba, mix_, ba_, false);
+        matvec_batch(g, L.qkvz, mix_, qkvz_, false, B); g.parallel();
+        matvec_batch(g, L.ba, mix_, ba_, false, B);
         g.barrier();
-        q4op(g, "split2", {qkvz_, qkv_b_, z_b_}, width_, vz, 0, (width_ + vz + 255) / 256, kBatch); g.parallel();
-        q4op(g, "split2", {ba_, beta_b_, alpha_b_}, uint32_t(vh_), uint32_t(vh_), 0, (uint32_t(2 * vh_) + 255) / 256, kBatch);
+        q4op(g, "split2", {qkvz_, qkv_b_, z_b_}, width_, vz, 0, (width_ + vz + 255) / 256, B); g.parallel();
+        q4op(g, "split2", {ba_, beta_b_, alpha_b_}, uint32_t(vh_), uint32_t(vh_), 0, (uint32_t(2 * vh_) + 255) / 256, B);
         g.barrier();
         if (save_snap) {
             g.copy(L.hist, 0, L.hist_snap, 0, L.hist.bytes); g.parallel();
             g.copy(L.state, 0, L.state_snap, 0, L.state.bytes); g.parallel();
-            g.copy(qkv_b_, 0, L.qkv_snap, 0, size_t(kBatch) * width_ * 4); g.parallel();
-            g.copy(beta_b_, 0, L.beta_snap, 0, size_t(kBatch) * vh_ * 4); g.parallel();
-            g.copy(alpha_b_, 0, L.alpha_snap, 0, size_t(kBatch) * vh_ * 4);
+            g.copy(qkv_b_, 0, L.qkv_snap, 0, size_t(B) * width_ * 4); g.parallel();
+            g.copy(beta_b_, 0, L.beta_snap, 0, size_t(B) * vh_ * 4); g.parallel();
+            g.copy(alpha_b_, 0, L.alpha_snap, 0, size_t(B) * vh_ * 4);
             g.barrier();
         }
-        const uint32_t cp[3] = {width_, uint32_t(conv_), kBatch};
+        const uint32_t cp[3] = {width_, uint32_t(conv_), B};
         g.dispatch(dev_.pipeline("gdn_conv_batch"), {qkv_b_, L.hist, L.conv_w, filt_}, cp, sizeof(cp), (width_ + 63) / 64);
         g.barrier();
-        norm(g, filt_, filt_, filt_, uint32_t(dk_), uint32_t(kh_), uint32_t(dk_), uint32_t(dk_), 2, eps_ * eps_, 1.f / std::sqrt(float(dk_)), 0, kBatch, width_, width_); g.parallel();
-        norm(g, filt_, filt_, filt_, uint32_t(dk_), uint32_t(kh_), uint32_t(dk_), uint32_t(dk_), 2, eps_ * eps_, 1.f, size_t(kh_) * dk_, kBatch, width_, width_);
+        norm(g, filt_, filt_, filt_, uint32_t(dk_), uint32_t(kh_), uint32_t(dk_), uint32_t(dk_), 2, eps_ * eps_, 1.f / std::sqrt(float(dk_)), 0, B, width_, width_); g.parallel();
+        norm(g, filt_, filt_, filt_, uint32_t(dk_), uint32_t(kh_), uint32_t(dk_), uint32_t(dk_), 2, eps_ * eps_, 1.f, size_t(kh_) * dk_, B, width_, width_);
         g.barrier();
         constexpr uint32_t rows = 8;
-        const uint32_t dp[7] = {uint32_t(kh_), uint32_t(vh_), uint32_t(dk_), uint32_t(dv_), rows, kBatch, width_};
+        const uint32_t dp[7] = {uint32_t(kh_), uint32_t(vh_), uint32_t(dk_), uint32_t(dv_), rows, B, width_};
         g.dispatch(dev_.pipeline("gdn_delta_batch"), {filt_, alpha_b_, beta_b_, L.a, L.dt_bias, L.state, go_}, dp, sizeof(dp), uint32_t(vh_), uint32_t(dv_) / rows);
         g.barrier();
-        q4op(g, "gdn_out", {go_, z_b_, L.ssm_norm}, uint32_t(dv_), uint32_t(vh_), 0, uint32_t(vh_), kBatch);
+        q4op(g, "gdn_out", {go_, z_b_, L.ssm_norm}, uint32_t(dv_), uint32_t(vh_), 0, uint32_t(vh_), B);
         g.barrier();
-        matvec_b8(g, L.out, go_, blk_, false);
+        matvec_batch(g, L.out, go_, blk_, false, B);
     }
-    void ple_b8(Graph & g, Layer & L, bool save_snap) {
+    void ple_batch(Graph & g, Layer & L, uint32_t B, bool save_snap) {
         const uint32_t H = uint32_t(hidden_), C = uint32_t(hc_), HC = H * C;
-        matvec_b8(g, L.ple_key, ple_in_, pk_, false); g.parallel();
-        matvec_b8(g, L.ple_value, ple_in_, pval_, false); g.parallel();
-        q4op(g, "hc_norm", {res_, L.ple_norm_query, pqn_}, H, C, 0, C, kBatch);
+        matvec_batch(g, L.ple_key, ple_in_, pk_, false, B); g.parallel();
+        matvec_batch(g, L.ple_value, ple_in_, pval_, false, B); g.parallel();
+        q4op(g, "hc_norm", {res_, L.ple_norm_query, pqn_}, H, C, 0, C, B);
         g.barrier();
-        q4op(g, "hc_norm", {pk_, L.ple_norm_key, pkn_}, H, C, 0, C, kBatch); g.barrier();
-        q4op(g, "ple_gate", {pkn_, pqn_, pval_, pgate_}, H, C, 0, C, kBatch); g.barrier();
-        q4op(g, "hc_norm", {pgate_, L.ple_norm_conv, pgn_}, H, C, 0, C, kBatch); g.barrier();
+        q4op(g, "hc_norm", {pk_, L.ple_norm_key, pkn_}, H, C, 0, C, B); g.barrier();
+        q4op(g, "ple_gate", {pkn_, pqn_, pval_, pgate_}, H, C, 0, C, B); g.barrier();
+        q4op(g, "hc_norm", {pgate_, L.ple_norm_conv, pgn_}, H, C, 0, C, B); g.barrier();
         if (save_snap) {
             g.copy(L.ple_ring, 0, L.ple_ring_snap, 0, L.ple_ring.bytes); g.parallel();
-            g.copy(pgn_, 0, L.pgn_snap, 0, size_t(kBatch) * HC * 4);
+            g.copy(pgn_, 0, L.pgn_snap, 0, size_t(B) * HC * 4);
             g.barrier();
         }
         q4op(g, "ple_conv", {res_, pgate_, pgn_, L.ple_ring, L.ple_conv, step_in_}, HC, uint32_t(cfg_.ple_kernel), uint32_t(cfg_.ple.ngram),
@@ -1233,12 +1314,12 @@ private:
         g->finish();
         return g;
     }
-    std::unique_ptr<Graph> record_b8(int l, bool save_snap, bool stamp = false) {
+    std::unique_ptr<Graph> record_batch(int l, uint32_t B, bool save_snap, bool stamp = false) {
         auto g = std::make_unique<Graph>(dev_);
         if (stamp) g->profile();
         const uint32_t H = uint32_t(hidden_), C = uint32_t(hc_);
         if (l == 0) {
-            for (uint32_t t = 0; t < kBatch; ++t)
+            for (uint32_t t = 0; t < B; ++t)
                 for (uint32_t s = 0; s < C; ++s) {
                     if (t || s) g->parallel();
                     g->copy(emb_in_, size_t(t) * H * 4, res_, (size_t(t) * C + s) * H * 4, size_t(H) * 4);
@@ -1246,73 +1327,73 @@ private:
             g->barrier();
         } else {
             Layer & P = L_[size_t(l - 1)];
-            experts_b8(*g, P, 0, mix_, eg_, H); g->parallel();
-            experts_b8(*g, P, 1, mix_, eu_, H);
+            experts_batch(*g, P, 0, mix_, eg_, H, B); g->parallel();
+            experts_batch(*g, P, 1, mix_, eu_, H, B);
             g->barrier();
-            const uint32_t n = uint32_t(kBatch * 8 * eff_);
+            const uint32_t n = uint32_t(B * 8 * eff_);
             g->dispatch(dev_.pipeline("silu_mul"), {eg_, eu_}, &n, 4, (n + 63) / 64);
             g->barrier();
-            experts_b8(*g, P, 2, eg_, ey_, uint32_t(eff_));
+            experts_batch(*g, P, 2, eg_, ey_, uint32_t(eff_), B);
             g->barrier();
-            q4op(*g, "moe_sum", {ey_, P.weights, sd_, blk_}, H, C, uint32_t(topk_), (H + 255) / 256, kBatch);
+            q4op(*g, "moe_sum", {ey_, P.weights, sd_, blk_}, H, C, uint32_t(topk_), (H + 255) / 256, B);
             g->barrier();
-            hc_out(*g, kBatch);
+            hc_out(*g, B);
         }
         if (l == layers_) {
             const uint32_t low = uint32_t(low_);
-            q4op(*g, "hc_norm", {res_, out_hc_norm_, nrm_}, H, C, 0, C, kBatch); g->barrier();
-            matvec_b8(*g, out_di_, nrm_, hy_, false); g->barrier();
-            q4op(*g, "hc_low", {hy_, hl_in_}, low, C, low, (low + 255) / 256, kBatch); g->barrier();
-            matvec_b8(*g, out_up_, hl_in_, hl_, false); g->barrier();
-            q4op(*g, "hc_mix", {nrm_, hl_, mix_}, H, C, 0, (H + 255) / 256, kBatch); g->barrier();
-            matvec_b8(*g, head_, mix_, logits_, false);
+            q4op(*g, "hc_norm", {res_, out_hc_norm_, nrm_}, H, C, 0, C, B); g->barrier();
+            matvec_batch(*g, out_di_, nrm_, hy_, false, B); g->barrier();
+            q4op(*g, "hc_low", {hy_, hl_in_}, low, C, low, (low + 255) / 256, B); g->barrier();
+            matvec_batch(*g, out_up_, hl_in_, hl_, false, B); g->barrier();
+            q4op(*g, "hc_mix", {nrm_, hl_, mix_}, H, C, 0, (H + 255) / 256, B); g->barrier();
+            matvec_batch(*g, head_, mix_, logits_, false, B);
             g->barrier();
             const uint32_t a0[3] = {vocab_, kSpan, 0}, a1[3] = {parts_, 0, 1};
-            g->dispatch(dev_.pipeline("argmax"), {logits_, pv_, pi_, result_}, a0, sizeof(a0), parts_, kBatch);
+            g->dispatch(dev_.pipeline("argmax"), {logits_, pv_, pi_, result_}, a0, sizeof(a0), parts_, B);
             g->barrier();
-            g->dispatch(dev_.pipeline("argmax"), {logits_, pv_, pi_, result_}, a1, sizeof(a1), 1, kBatch);
+            g->dispatch(dev_.pipeline("argmax"), {logits_, pv_, pi_, result_}, a1, sizeof(a1), 1, B);
             g->finish();
             return g;
         }
         Layer & L = L_[size_t(l)];
-        if (L.ple) ple_b8(*g, L, save_snap);
-        hc_in_b8(*g, L.hc_attn_norm, L.attn_di, L.attn_up, true);
+        if (L.ple) ple_batch(*g, L, B, save_snap);
+        hc_in_batch(*g, L.hc_attn_norm, L.attn_di, L.attn_up, true, B);
         if (drafter_ && drafter_->next_attn_mix() && l > 0) {
             const auto & tl = drafter_->target_layers();
             const size_t nf = tl.size();
             for (size_t ci = 0; ci < nf; ++ci)
                 if (tl[ci] == l - 1) {
-                    for (uint32_t t = 0; t < kBatch; ++t) {
+                    for (uint32_t t = 0; t < B; ++t) {
                         if (t) g->parallel();
                         g->copy(mix_, size_t(t) * H * 4, feat_, (size_t(t) * nf + ci) * H * 4, size_t(H) * 4);
                     }
                     g->barrier();
                 }
         }
-        if (L.attention) attention_b8(*g, L); else gdn_b8(*g, L, save_snap);
+        if (L.attention) attention_batch(*g, L, B); else gdn_batch(*g, L, B, save_snap);
         g->barrier();
-        hc_out(*g, kBatch);
-        hc_in_b8(*g, L.hc_ffn_norm, L.ffn_di, L.ffn_up, true);
-        matvec_b8(*g, L.router, mix_, rlog_, false); g->parallel();
-        matvec_b8(*g, L.sh_gate, mix_, sg_, false); g->parallel();
-        matvec_b8(*g, L.sh_up, mix_, su_, false);
+        hc_out(*g, B);
+        hc_in_batch(*g, L.hc_ffn_norm, L.ffn_di, L.ffn_up, true, B);
+        matvec_batch(*g, L.router, mix_, rlog_, false, B); g->parallel();
+        matvec_batch(*g, L.sh_gate, mix_, sg_, false, B); g->parallel();
+        matvec_batch(*g, L.sh_up, mix_, su_, false, B);
         g->barrier();
-        const uint32_t n = uint32_t(kBatch * sff_);
+        const uint32_t n = uint32_t(B * sff_);
         g->dispatch(dev_.pipeline("silu_mul"), {sg_, su_}, &n, 4, (n + 63) / 64);
         g->barrier();
-        matvec_b8(*g, L.sh_down, sg_, sd_, false);
+        matvec_batch(*g, L.sh_down, sg_, sd_, false, B);
         g->finish();
         return g;
     }
-    void step_batch_8(const uint32_t * tokens, uint32_t n, uint32_t pos0, bool sample, bool save_snap, uint32_t * out_ids) {
+    void step_batch(const uint32_t * tokens, uint32_t n, uint32_t pos0, uint32_t B, bool sample, bool save_snap, uint32_t * out_ids) {
         using clk = std::chrono::steady_clock;
         const auto t0 = stats_on_ ? clk::now() : clk::time_point{};
-        const uint32_t in[4] = {tokens[0], pos0, kBatch, 0u};
+        const uint32_t in[4] = {tokens[0], pos0, B, 0u};
         std::memcpy(step_in_.mapped, in, sizeof(in));
         const char * emb_base = map_.tensor("token_embd.weight").data;
         const size_t erb = row_bytes(embed_type_, uint32_t(hidden_));
         float * eout = static_cast<float *>(emb_in_.mapped);
-        for (uint32_t t = 0; t < kBatch; ++t) {
+        for (uint32_t t = 0; t < B; ++t) {
             const uint32_t tok = tokens[t < n ? t : n - 1];
             dequantize_host(embed_type_, emb_base + erb * tok, eout + size_t(t) * hidden_, hidden_);
         }
@@ -1320,20 +1401,23 @@ private:
         bool ple_pending = false;
         if (ple_hist_) {
             const size_t nheads = cfg_.ple.offsets.size();
-            ple_rows.reserve(size_t(kBatch) * nheads);
+            ple_rows.reserve(size_t(B) * nheads);
             std::vector<int32_t> last_rows;
-            for (uint32_t t = 0; t < kBatch; ++t) {
+            for (uint32_t t = 0; t < B; ++t) {
                 if (t < n) last_rows = ple_hist_->append(int32_t(tokens[t]));
                 ple_rows.insert(ple_rows.end(), last_rows.begin(), last_rows.end());
             }
-            advise_ple_rows(ple_rows);  // start sorted-LBA HDD readahead before Layer 0 runs on GPU
+            advise_ple_rows(ple_rows);  // start sorted-LBA readahead before Layer 0 runs on GPU
             ple_pending = true;
         }
         if (stats_on_) t_ple_ms_ += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
-        auto & gs = save_snap ? graphs_v8_ : graphs_b8_;
-        if (gs.empty())
-            for (int l = 0; l <= layers_; ++l) gs.push_back(record_b8(l, save_snap));
-        for (int l = 0; l <= layers_; ++l) {
+        auto & gs = (B == kPrefill) ? graphs_p16_ : (save_snap ? graphs_v8_ : graphs_b8_);
+        const int end_l = sample ? layers_ : (layers_ - 1);
+        if (int(gs.size()) <= end_l) {
+            const int start_g = int(gs.size());
+            for (int l = start_g; l <= end_l; ++l) gs.push_back(record_batch(l, B, save_snap));
+        }
+        for (int l = 0; l <= end_l; ++l) {
             if (ple_pending && l < layers_ && L_[size_t(l)].ple) {
                 const auto tp = stats_on_ ? clk::now() : clk::time_point{};
                 dequant_ple_rows(ple_rows, static_cast<float *>(ple_in_.mapped));
@@ -1343,9 +1427,9 @@ private:
             const auto tg = stats_on_ ? clk::now() : clk::time_point{};
             gs[size_t(l)]->run();
             if (stats_on_) t_gpu_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tg).count();
-            if (l < layers_) {
+            if (l < end_l) {
                 const auto tr = stats_on_ ? clk::now() : clk::time_point{};
-                route_b8(L_[size_t(l)], n);
+                route_batch(L_[size_t(l)], n, B * 8u);
                 if (stats_on_) t_route_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tr).count();
             }
         }

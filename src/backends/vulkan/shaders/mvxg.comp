@@ -1,0 +1,103 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Deduplicated routed expert matmul for batched verify (<= 8 tokens) and prefill (<= 16 tokens).
+// Workgroup = (32, 2): 2 output rows per wave64 (100% lane utilization even for cols=512 down projections),
+// vec4 activation loads, and scalar accumulators (a0..a15) guarded by uniform cnt (zero VGPR scratch spill).
+// Group layout (36 uints per group g = gl_WorkGroupID.z):
+//   grp[g*36 + 0]     = slot_base (16-bit or 32-bit word offset into pool)
+//   grp[g*36 + 1]     = cnt (0..16)
+//   grp[g*36 + 2..17] = x row indices (multiplied by x_stride / 4 for vec4 indexing)
+//   grp[g*36 + 18..33]= y row indices (multiplied by rows)
+#include "common.glsl"
+#include "quant.glsl"
+layout(local_size_x = 32, local_size_y = 2) in;
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 4) readonly buffer Groups { uint grp[]; };
+layout(push_constant) uniform Push { uint cols, rows, row_words, accumulate, x_stride; } p;
+
+shared float sred[2][32];
+
+void emit_row(float val, uint lx, uint ly, uint row, uint y_row) {
+    sred[ly][lx] = val;
+    barrier();
+    if (lx < 16u) sred[ly][lx] += sred[ly][lx + 16u];
+    barrier();
+    if (lx < 8u) sred[ly][lx] += sred[ly][lx + 8u];
+    barrier();
+    if (lx < 4u) sred[ly][lx] += sred[ly][lx + 4u];
+    barrier();
+    if (lx < 2u) sred[ly][lx] += sred[ly][lx + 2u];
+    barrier();
+    if (lx == 0u && row < p.rows) {
+        const float total = sred[ly][0] + sred[ly][1];
+        const uint index = y_row * p.rows + row;
+        y[index] = p.accumulate != 0u ? y[index] + total : total;
+    }
+    barrier();
+}
+
+void main() {
+    const uint goff = gl_WorkGroupID.z * 36u;
+    const uint cnt = grp[goff + 1u];
+    if (cnt == 0u) return;
+    const uint lx = gl_LocalInvocationID.x, ly = gl_LocalInvocationID.y;
+    const uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 2u + ly;
+    const uint rsafe = min(row, p.rows - 1u);
+    const uint base = grp[goff] + rsafe * p.row_words;
+    const uint xs4 = p.x_stride >> 2;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+    float a8 = 0.0, a9 = 0.0, a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0, a14 = 0.0, a15 = 0.0;
+
+    float v[16];
+    uint i0, i1;
+    const uint nchunks = p.cols / 16u;
+    for (uint ci = lx; ci < nchunks; ci += 32u) {
+        chunk_values(base, ci, v, i0, i1);
+        const vec4 v0 = vec4(v[0], v[1], v[2], v[3]);
+        const vec4 v1 = vec4(v[4], v[5], v[6], v[7]);
+        const vec4 v2 = vec4(v[8], v[9], v[10], v[11]);
+        const vec4 v3 = vec4(v[12], v[13], v[14], v[15]);
+        const uint c0 = i0 >> 2, c1 = i1 >> 2;
+#define ACC_G(a, j) \
+        { \
+            const uint xo = grp[goff + 2u + (j)] * xs4; \
+            a += dot(v0, x4[xo + c0]) + dot(v1, x4[xo + c0 + 1u]) + dot(v2, x4[xo + c1]) + dot(v3, x4[xo + c1 + 1u]); \
+        }
+        ACC_G(a0, 0u);
+        if (cnt > 1u) ACC_G(a1, 1u);
+        if (cnt > 2u) ACC_G(a2, 2u);
+        if (cnt > 3u) ACC_G(a3, 3u);
+        if (cnt > 4u) ACC_G(a4, 4u);
+        if (cnt > 5u) ACC_G(a5, 5u);
+        if (cnt > 6u) ACC_G(a6, 6u);
+        if (cnt > 7u) ACC_G(a7, 7u);
+        if (cnt > 8u) ACC_G(a8, 8u);
+        if (cnt > 9u) ACC_G(a9, 9u);
+        if (cnt > 10u) ACC_G(a10, 10u);
+        if (cnt > 11u) ACC_G(a11, 11u);
+        if (cnt > 12u) ACC_G(a12, 12u);
+        if (cnt > 13u) ACC_G(a13, 13u);
+        if (cnt > 14u) ACC_G(a14, 14u);
+        if (cnt > 15u) ACC_G(a15, 15u);
+#undef ACC_G
+    }
+
+    emit_row(a0, lx, ly, row, grp[goff + 18u]);
+    if (cnt > 1u) emit_row(a1, lx, ly, row, grp[goff + 19u]);
+    if (cnt > 2u) emit_row(a2, lx, ly, row, grp[goff + 20u]);
+    if (cnt > 3u) emit_row(a3, lx, ly, row, grp[goff + 21u]);
+    if (cnt > 4u) emit_row(a4, lx, ly, row, grp[goff + 22u]);
+    if (cnt > 5u) emit_row(a5, lx, ly, row, grp[goff + 23u]);
+    if (cnt > 6u) emit_row(a6, lx, ly, row, grp[goff + 24u]);
+    if (cnt > 7u) emit_row(a7, lx, ly, row, grp[goff + 25u]);
+    if (cnt > 8u) emit_row(a8, lx, ly, row, grp[goff + 26u]);
+    if (cnt > 9u) emit_row(a9, lx, ly, row, grp[goff + 27u]);
+    if (cnt > 10u) emit_row(a10, lx, ly, row, grp[goff + 28u]);
+    if (cnt > 11u) emit_row(a11, lx, ly, row, grp[goff + 29u]);
+    if (cnt > 12u) emit_row(a12, lx, ly, row, grp[goff + 30u]);
+    if (cnt > 13u) emit_row(a13, lx, ly, row, grp[goff + 31u]);
+    if (cnt > 14u) emit_row(a14, lx, ly, row, grp[goff + 32u]);
+    if (cnt > 15u) emit_row(a15, lx, ly, row, grp[goff + 33u]);
+}

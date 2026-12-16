@@ -1,0 +1,260 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Batched 16-token quantized matmul Y[q][row] (+)= W[row] . X[q] (q = 0..15) for Q8_0 (FMT 8), Q4_K (FMT 12),
+// Q5_K (FMT 13), and IQ4_XS (FMT 23). Workgroup = (8, 32): 32 output rows share a 16 KB LDS tile of 16 x 256
+// activations (bank-conflict-free swizzle), reading weights once per 16 tokens for 2x prefill throughput on RX 580.
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 32) in;
+layout(std430, binding = 0) readonly buffer W { uint w32[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+#if FMT == 8 || FMT == 12 || FMT == 13
+layout(std430, binding = 3) readonly buffer W4 { uvec4 w4[]; };
+#endif
+#if FMT == 8
+layout(push_constant) uniform Push { uint cols, rows, d_word, accumulate; } p;
+#else
+layout(push_constant) uniform Push { uint cols, rows, row_words, accumulate; } p;
+#endif
+
+shared vec4 sx[16][64];
+
+#if FMT == 8
+vec4 codes(uint u) {
+    const int s = int(u);
+    return vec4(bitfieldExtract(s, 0, 8), bitfieldExtract(s, 8, 8), bitfieldExtract(s, 16, 8), bitfieldExtract(s, 24, 8));
+}
+#elif FMT == 12 || FMT == 13
+#if FMT == 12
+const uint BW = 36u, QS = 1u;
+#else
+const uint BW = 44u, QS = 3u;
+#endif
+shared float ssl[16][8];
+shared float ssh[16][8];
+uint sbyte(uvec4 hd, uint n) { return (hd[1u + (n >> 2)] >> (8u * (n & 3u))) & 0xffu; }
+void scale_min(uvec4 hd, uint k, out float sc, out float mn) {
+    if (k < 4u) {
+        sc = float(sbyte(hd, k) & 63u);
+        mn = float(sbyte(hd, k + 4u) & 63u);
+    } else {
+        sc = float((sbyte(hd, k + 4u) & 0xfu) | ((sbyte(hd, k - 4u) >> 6) << 4));
+        mn = float((sbyte(hd, k + 4u) >> 4) | ((sbyte(hd, k) >> 6) << 4));
+    }
+}
+vec4 nib(uint u, uint shift) {
+    return vec4((u >> shift) & 0xfu, (u >> (shift + 8u)) & 0xfu, (u >> (shift + 16u)) & 0xfu, (u >> (shift + 24u)) & 0xfu);
+}
+#if FMT == 13
+vec4 hbit(uint u, uint bit) {
+    return vec4((u >> bit) & 1u, (u >> (bit + 8u)) & 1u, (u >> (bit + 16u)) & 1u, (u >> (bit + 24u)) & 1u) * 16.0;
+}
+#endif
+#elif FMT == 23
+const float KV4[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
+);
+#endif
+
+void main() {
+    const uint lx = gl_LocalInvocationID.x, ly = gl_LocalInvocationID.y;
+    const uint tid = ly * 8u + lx;
+    const uint row0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 32u;
+    const uint row = row0 + ly;
+    const uint rsafe = min(row, p.rows - 1u);
+    const uint cols4 = p.cols / 4u;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+    float a8 = 0.0, a9 = 0.0, a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0, a14 = 0.0, a15 = 0.0;
+
+#if FMT == 8
+    const uint blocks = p.cols / 32u;
+    const uint tiles = (blocks + 7u) / 8u;
+    for (uint tile = 0u; tile < tiles; ++tile) {
+        const uint c0 = tid & 63u, qb = tid >> 6;
+        const uint dst0 = (c0 & 7u) * 8u + (c0 >> 3);
+        const uint gc0 = tile * 64u + c0;
+        if (gc0 < cols4) {
+            sx[qb][dst0] = x4[qb * cols4 + gc0];
+            sx[qb + 4u][dst0] = x4[(qb + 4u) * cols4 + gc0];
+            sx[qb + 8u][dst0] = x4[(qb + 8u) * cols4 + gc0];
+            sx[qb + 12u][dst0] = x4[(qb + 12u) * cols4 + gc0];
+        } else {
+            sx[qb][dst0] = vec4(0.0);
+            sx[qb + 4u][dst0] = vec4(0.0);
+            sx[qb + 8u][dst0] = vec4(0.0);
+            sx[qb + 12u][dst0] = vec4(0.0);
+        }
+        barrier();
+        const uint b = tile * 8u + lx;
+        if (b < blocks) {
+            const uint blk = rsafe * blocks + b;
+            const uvec4 qw0 = w4[blk * 2u], qw1 = w4[blk * 2u + 1u];
+            const float d = unpackHalf2x16(w32[p.d_word + (blk >> 1)] >> (16u * (blk & 1u))).x;
+            for (uint k = 0u; k < 4u; ++k) {
+                const vec4 wa = codes(qw0[k]) * d, wc = codes(qw1[k]) * d;
+                const uint i0 = k * 8u + lx, i1 = (k + 4u) * 8u + lx;
+                a0 += dot(wa, sx[0][i0]) + dot(wc, sx[0][i1]);
+                a1 += dot(wa, sx[1][i0]) + dot(wc, sx[1][i1]);
+                a2 += dot(wa, sx[2][i0]) + dot(wc, sx[2][i1]);
+                a3 += dot(wa, sx[3][i0]) + dot(wc, sx[3][i1]);
+                a4 += dot(wa, sx[4][i0]) + dot(wc, sx[4][i1]);
+                a5 += dot(wa, sx[5][i0]) + dot(wc, sx[5][i1]);
+                a6 += dot(wa, sx[6][i0]) + dot(wc, sx[6][i1]);
+                a7 += dot(wa, sx[7][i0]) + dot(wc, sx[7][i1]);
+                a8 += dot(wa, sx[8][i0]) + dot(wc, sx[8][i1]);
+                a9 += dot(wa, sx[9][i0]) + dot(wc, sx[9][i1]);
+                a10 += dot(wa, sx[10][i0]) + dot(wc, sx[10][i1]);
+                a11 += dot(wa, sx[11][i0]) + dot(wc, sx[11][i1]);
+                a12 += dot(wa, sx[12][i0]) + dot(wc, sx[12][i1]);
+                a13 += dot(wa, sx[13][i0]) + dot(wc, sx[13][i1]);
+                a14 += dot(wa, sx[14][i0]) + dot(wc, sx[14][i1]);
+                a15 += dot(wa, sx[15][i0]) + dot(wc, sx[15][i1]);
+            }
+        }
+        barrier();
+    }
+#elif FMT == 12 || FMT == 13
+    const uint tiles = p.cols / 256u;
+    const uint j = lx >> 1, h = lx & 1u;
+    for (uint b = 0u; b < tiles; ++b) {
+        const uint c = tid & 63u, qb = tid >> 6;
+        const uint sw = (((c & 3u) | ((c & 8u) >> 1)) << 3) | ((c >> 4) << 1) | ((c >> 2) & 1u);
+        const uint gc = b * 64u + c;
+        sx[qb][sw] = x4[qb * cols4 + gc];
+        sx[qb + 4u][sw] = x4[(qb + 4u) * cols4 + gc];
+        sx[qb + 8u][sw] = x4[(qb + 8u) * cols4 + gc];
+        sx[qb + 12u][sw] = x4[(qb + 12u) * cols4 + gc];
+        barrier();
+        if (ly < 16u) {
+            const uint qn = ly;
+            const vec4 slv = sx[qn][lx] + sx[qn][8u + lx] + sx[qn][16u + lx] + sx[qn][24u + lx];
+            const vec4 shv = sx[qn][32u + lx] + sx[qn][40u + lx] + sx[qn][48u + lx] + sx[qn][56u + lx];
+            ssl[qn][lx] = dot(slv, vec4(1.0));
+            ssh[qn][lx] = dot(shv, vec4(1.0));
+        }
+        barrier();
+        const uint bb = rsafe * p.row_words + b * BW;
+        const uvec4 q = w4[bb / 4u + QS + 2u * j + h];
+#if FMT == 13
+        const uvec4 qh = w4[bb / 4u + 1u + h];
+#endif
+        const uvec4 hd = w4[bb / 4u];
+        const vec2 dm = unpackHalf2x16(hd.x);
+        float s0, m0, s1, m1;
+        scale_min(hd, 2u * j, s0, m0);
+        scale_min(hd, 2u * j + 1u, s1, m1);
+        const float ds0 = dm.x * s0, ds1 = dm.x * s1;
+        const float dm0 = dm.y * m0, dm1 = dm.y * m1;
+        for (uint k = 0u; k < 4u; ++k) {
+#if FMT == 12
+            const vec4 wl = nib(q[k], 0u) * ds0, wh = nib(q[k], 4u) * ds1;
+#else
+            const vec4 wl = (nib(q[k], 0u) + hbit(qh[k], 2u * j)) * ds0;
+            const vec4 wh = (nib(q[k], 4u) + hbit(qh[k], 2u * j + 1u)) * ds1;
+#endif
+            const uint i0 = k * 8u + lx, i1 = (k + 4u) * 8u + lx;
+            a0 += dot(wl, sx[0][i0]) + dot(wh, sx[0][i1]);
+            a1 += dot(wl, sx[1][i0]) + dot(wh, sx[1][i1]);
+            a2 += dot(wl, sx[2][i0]) + dot(wh, sx[2][i1]);
+            a3 += dot(wl, sx[3][i0]) + dot(wh, sx[3][i1]);
+            a4 += dot(wl, sx[4][i0]) + dot(wh, sx[4][i1]);
+            a5 += dot(wl, sx[5][i0]) + dot(wh, sx[5][i1]);
+            a6 += dot(wl, sx[6][i0]) + dot(wh, sx[6][i1]);
+            a7 += dot(wl, sx[7][i0]) + dot(wh, sx[7][i1]);
+            a8 += dot(wl, sx[8][i0]) + dot(wh, sx[8][i1]);
+            a9 += dot(wl, sx[9][i0]) + dot(wh, sx[9][i1]);
+            a10 += dot(wl, sx[10][i0]) + dot(wh, sx[10][i1]);
+            a11 += dot(wl, sx[11][i0]) + dot(wh, sx[11][i1]);
+            a12 += dot(wl, sx[12][i0]) + dot(wh, sx[12][i1]);
+            a13 += dot(wl, sx[13][i0]) + dot(wh, sx[13][i1]);
+            a14 += dot(wl, sx[14][i0]) + dot(wh, sx[14][i1]);
+            a15 += dot(wl, sx[15][i0]) + dot(wh, sx[15][i1]);
+        }
+        a0 -= dm0 * ssl[0][lx] + dm1 * ssh[0][lx];
+        a1 -= dm0 * ssl[1][lx] + dm1 * ssh[1][lx];
+        a2 -= dm0 * ssl[2][lx] + dm1 * ssh[2][lx];
+        a3 -= dm0 * ssl[3][lx] + dm1 * ssh[3][lx];
+        a4 -= dm0 * ssl[4][lx] + dm1 * ssh[4][lx];
+        a5 -= dm0 * ssl[5][lx] + dm1 * ssh[5][lx];
+        a6 -= dm0 * ssl[6][lx] + dm1 * ssh[6][lx];
+        a7 -= dm0 * ssl[7][lx] + dm1 * ssh[7][lx];
+        a8 -= dm0 * ssl[8][lx] + dm1 * ssh[8][lx];
+        a9 -= dm0 * ssl[9][lx] + dm1 * ssh[9][lx];
+        a10 -= dm0 * ssl[10][lx] + dm1 * ssh[10][lx];
+        a11 -= dm0 * ssl[11][lx] + dm1 * ssh[11][lx];
+        a12 -= dm0 * ssl[12][lx] + dm1 * ssh[12][lx];
+        a13 -= dm0 * ssl[13][lx] + dm1 * ssh[13][lx];
+        a14 -= dm0 * ssl[14][lx] + dm1 * ssh[14][lx];
+        a15 -= dm0 * ssl[15][lx] + dm1 * ssh[15][lx];
+        barrier();
+    }
+#elif FMT == 23
+    const uint tiles = p.cols / 256u;
+    for (uint b = 0u; b < tiles; ++b) {
+        const uint c0 = tid & 63u, qb = tid >> 6;
+        const uint dst0 = (c0 & 7u) * 8u + (c0 >> 3);
+        const uint gc0 = b * 64u + c0;
+        sx[qb][dst0] = x4[qb * cols4 + gc0];
+        sx[qb + 4u][dst0] = x4[(qb + 4u) * cols4 + gc0];
+        sx[qb + 8u][dst0] = x4[(qb + 8u) * cols4 + gc0];
+        sx[qb + 12u][dst0] = x4[(qb + 12u) * cols4 + gc0];
+        barrier();
+        const uint bb = rsafe * p.row_words + b * 34u;
+        const uint hdr = w32[bb];
+        const float d = unpackHalf2x16(hdr).x;
+        const uint sh = hdr >> 16;
+        const uint sl = w32[bb + 1u];
+        const int ls = int(((sl >> (4u * lx)) & 15u) | (((sh >> (2u * lx)) & 3u) << 4));
+        const float dl = d * float(ls - 32);
+        const uint qb_w = bb + 2u + 4u * lx;
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint q = w32[qb_w + k];
+            const vec4 lo = vec4(KV4[q & 15u], KV4[(q >> 8) & 15u], KV4[(q >> 16) & 15u], KV4[(q >> 24) & 15u]) * dl;
+            const vec4 hi = vec4(KV4[(q >> 4) & 15u], KV4[(q >> 12) & 15u], KV4[(q >> 20) & 15u], KV4[q >> 28]) * dl;
+            const uint i0 = k * 8u + lx, i1 = (k + 4u) * 8u + lx;
+            a0 += dot(lo, sx[0][i0]) + dot(hi, sx[0][i1]);
+            a1 += dot(lo, sx[1][i0]) + dot(hi, sx[1][i1]);
+            a2 += dot(lo, sx[2][i0]) + dot(hi, sx[2][i1]);
+            a3 += dot(lo, sx[3][i0]) + dot(hi, sx[3][i1]);
+            a4 += dot(lo, sx[4][i0]) + dot(hi, sx[4][i1]);
+            a5 += dot(lo, sx[5][i0]) + dot(hi, sx[5][i1]);
+            a6 += dot(lo, sx[6][i0]) + dot(hi, sx[6][i1]);
+            a7 += dot(lo, sx[7][i0]) + dot(hi, sx[7][i1]);
+            a8 += dot(lo, sx[8][i0]) + dot(hi, sx[8][i1]);
+            a9 += dot(lo, sx[9][i0]) + dot(hi, sx[9][i1]);
+            a10 += dot(lo, sx[10][i0]) + dot(hi, sx[10][i1]);
+            a11 += dot(lo, sx[11][i0]) + dot(hi, sx[11][i1]);
+            a12 += dot(lo, sx[12][i0]) + dot(hi, sx[12][i1]);
+            a13 += dot(lo, sx[13][i0]) + dot(hi, sx[13][i1]);
+            a14 += dot(lo, sx[14][i0]) + dot(hi, sx[14][i1]);
+            a15 += dot(lo, sx[15][i0]) + dot(hi, sx[15][i1]);
+        }
+        barrier();
+    }
+#endif
+
+    // Reduce across lx = 0..7 using sx (32 rows x 8 lanes x 4 vec4 = 1024 vec4 = exact size of sx)
+    const uint grp = ly >> 1, sub = (ly & 1u) * 32u;
+    sx[grp][sub + lx * 4u + 0u] = vec4(a0, a1, a2, a3);
+    sx[grp][sub + lx * 4u + 1u] = vec4(a4, a5, a6, a7);
+    sx[grp][sub + lx * 4u + 2u] = vec4(a8, a9, a10, a11);
+    sx[grp][sub + lx * 4u + 3u] = vec4(a12, a13, a14, a15);
+    barrier();
+    if (lx == 0u && row < p.rows) {
+        vec4 v0 = vec4(0.0), v1 = vec4(0.0), v2 = vec4(0.0), v3 = vec4(0.0);
+        for (uint i = 0u; i < 8u; ++i) {
+            v0 += sx[grp][sub + i * 4u + 0u];
+            v1 += sx[grp][sub + i * 4u + 1u];
+            v2 += sx[grp][sub + i * 4u + 2u];
+            v3 += sx[grp][sub + i * 4u + 3u];
+        }
+        const float outv[16] = float[16](v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w,
+                                         v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w);
+        for (uint qn = 0u; qn < 16u; ++qn) {
+            const uint idx = qn * p.rows + row;
+            y[idx] = p.accumulate != 0u ? y[idx] + outv[qn] : outv[qn];
+        }
+    }
+}

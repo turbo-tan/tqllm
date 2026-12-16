@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -136,18 +137,16 @@ public:
     size_t vram_bytes() const { return vram_bytes_; }
     void set_tau(float t) { tau_ = t; }
 
-    // Inject n (1..8) committed target feature rows from feat_buf ([8][features()] FP32) at pos0..pos0+n-1
-    void inject(const Buffer & feat_buf, uint32_t n, uint32_t pos0) {
+    // Inject n (1..8) committed target feature rows from feat_buf at byte_offset into pos0..pos0+n-1
+    void inject(const Buffer & feat_buf, uint32_t n, uint32_t pos0, size_t byte_offset = 0) {
         if (n == 0 || n > block_) return;
         const uint32_t in[4] = {0u, pos0, n, 0u};
         std::memcpy(step_in_.mapped, in, sizeof(in));
-        if (feat_buf_key_ != feat_buf.buffer) {
-            inj_graphs_.clear();
-            feat_buf_key_ = feat_buf.buffer;
-        }
-        if (inj_graphs_.size() <= n) inj_graphs_.resize(block_ + 1);
-        if (!inj_graphs_[n]) inj_graphs_[n] = record_inject(feat_buf, n);
-        inj_graphs_[n]->run();
+        const InjKey key{feat_buf.buffer, byte_offset, n};
+        auto it = inj_graphs_.find(key);
+        if (it == inj_graphs_.end())
+            it = inj_graphs_.emplace(key, record_inject(feat_buf, byte_offset, n)).first;
+        it->second->run();
     }
 
     // Draft up to `want` (<= 7) tokens after `anchor` at `pos0`
@@ -289,10 +288,10 @@ private:
         g.dispatch(dev_.pipeline("df_conv"), {h, dyn, base, y}, push, sizeof(push), (hidden_ + 255) / 256, block_);
     }
 
-    std::unique_ptr<Graph> record_inject(const Buffer & feat_buf, uint32_t n) {
+    std::unique_ptr<Graph> record_inject(const Buffer & feat_buf, size_t byte_offset, uint32_t n) {
         auto g = std::make_unique<Graph>(dev_);
         const uint32_t kd = kvheads_ * hd_, ts = w_kv_all_.rows;
-        mm8(*g, fc_, feat_buf, inj_g_);
+        mm8(*g, fc_, Arg(feat_buf, byte_offset, 0), inj_g_);
         g->barrier();
         rms(*g, inj_g_, inj_g_, enc_norm_, hidden_, 1, 0, 0, n, hidden_, hidden_);
         g->barrier();
@@ -426,8 +425,18 @@ private:
     // Scratch
     Buffer x_, r_, a_, b_, te_, t_, o_, q_, act_, dyn_, dynf_, inj_g_, inj_kv_, pv_, pi_;
     Buffer x_host_, step_in_, vals_host_, idx_host_, gate_host_;
-    VkBuffer feat_buf_key_ = VK_NULL_HANDLE, logits_buf_key_ = VK_NULL_HANDLE;
-    std::vector<std::unique_ptr<Graph>> inj_graphs_;
+    struct InjKey {
+        VkBuffer buf;
+        size_t off;
+        uint32_t n;
+        bool operator<(const InjKey & o) const {
+            if (buf != o.buf) return buf < o.buf;
+            if (off != o.off) return off < o.off;
+            return n < o.n;
+        }
+    };
+    VkBuffer logits_buf_key_ = VK_NULL_HANDLE;
+    std::map<InjKey, std::unique_ptr<Graph>> inj_graphs_;
     std::unique_ptr<Graph> draft_graph_;
 };
 
