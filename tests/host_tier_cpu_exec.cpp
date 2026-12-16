@@ -513,7 +513,9 @@ void test_heterogeneous_bank_formats() {
             check(std::isfinite(a) && std::isfinite(b) && std::fabs(a - b) <= 1e-2f * std::max(1.0f, std::fabs(a)),
                   std::string("M=1 matches M=6 row 0 for ") + mc.name);
         }
-        const int min_vw = (mc.g == GGML_Q4_K || mc.u == GGML_Q4_K || mc.d == GGML_Q4_K) ? 1 : 5;
+        const int min_vw = (mc.g == GGML_Q4_K || mc.u == GGML_Q4_K || mc.d == GGML_Q4_K) ? 1
+                         : (mc.g == GGML_MXFP4 || mc.u == GGML_MXFP4 || mc.d == GGML_MXFP4) ? 5
+                         : 6;
         const auto tm = exec4.calibrate(desc);
         check(tm.valid() && tm.estimate_ms(1) > 0.0 && tm.vec_width == min_vw,
               std::string("calibrate valid for ") + mc.name);
