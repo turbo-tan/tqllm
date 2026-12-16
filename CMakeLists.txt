@@ -604,7 +604,7 @@ if(TQLLM_CUDA)
   set_tests_properties(deepseek41-kernels PROPERTIES SKIP_RETURN_CODE 77)
   if(TQLLM_MOE_ENGINES)
     add_executable(test-deepseek41-parity tests/deepseek41_parity.cpp)
-    target_link_libraries(test-deepseek41-parity PRIVATE tqllm CUDA::cudart)
+    target_link_libraries(test-deepseek41-parity PRIVATE tqllm CUDA::cudart CUDA::cublas)  # calls cuBLAS itself
     add_test(NAME deepseek41-parity COMMAND test-deepseek41-parity)
     set_tests_properties(deepseek41-parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()
