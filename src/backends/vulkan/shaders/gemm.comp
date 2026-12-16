@@ -100,8 +100,7 @@ void load_step(inout Raw r, uint base, uint c0) {
 #elif FMT == 23
     const uint bb = base + (c0 >> 8) * 34u;
     const uint sub = (c0 & 255u) >> 5, qw = (c0 >> 3) & 1u;
-    r.q.x = w32[bb + 2u + 4u * sub + 2u * qw];
-    r.q.y = w32[bb + 2u + 4u * sub + 2u * qw + 1u];
+    r.q = w64[(bb + 2u + 4u * sub + 2u * qw) / 2u];
 #elif FMT == 30
     r.h = w128[(base + c0 / 2u) / 4u];
 #elif FMT == 0

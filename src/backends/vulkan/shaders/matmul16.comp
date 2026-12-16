@@ -64,6 +64,7 @@ void main() {
     const uint row = row0 + ly;
     const uint rsafe = min(row, p.rows - 1u);
     const uint cols4 = p.cols / 4u;
+    const uint q0 = gl_WorkGroupID.z * 16u;
 
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
     float a8 = 0.0, a9 = 0.0, a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0, a14 = 0.0, a15 = 0.0;
@@ -76,10 +77,10 @@ void main() {
         const uint dst0 = (c0 & 7u) * 8u + (c0 >> 3);
         const uint gc0 = tile * 64u + c0;
         if (gc0 < cols4) {
-            sx[qb][dst0] = x4[qb * cols4 + gc0];
-            sx[qb + 4u][dst0] = x4[(qb + 4u) * cols4 + gc0];
-            sx[qb + 8u][dst0] = x4[(qb + 8u) * cols4 + gc0];
-            sx[qb + 12u][dst0] = x4[(qb + 12u) * cols4 + gc0];
+            sx[qb][dst0] = x4[(q0 + qb) * cols4 + gc0];
+            sx[qb + 4u][dst0] = x4[(q0 + qb + 4u) * cols4 + gc0];
+            sx[qb + 8u][dst0] = x4[(q0 + qb + 8u) * cols4 + gc0];
+            sx[qb + 12u][dst0] = x4[(q0 + qb + 12u) * cols4 + gc0];
         } else {
             sx[qb][dst0] = vec4(0.0);
             sx[qb + 4u][dst0] = vec4(0.0);
@@ -122,10 +123,10 @@ void main() {
         const uint c = tid & 63u, qb = tid >> 6;
         const uint sw = (((c & 3u) | ((c & 8u) >> 1)) << 3) | ((c >> 4) << 1) | ((c >> 2) & 1u);
         const uint gc = b * 64u + c;
-        sx[qb][sw] = x4[qb * cols4 + gc];
-        sx[qb + 4u][sw] = x4[(qb + 4u) * cols4 + gc];
-        sx[qb + 8u][sw] = x4[(qb + 8u) * cols4 + gc];
-        sx[qb + 12u][sw] = x4[(qb + 12u) * cols4 + gc];
+        sx[qb][sw] = x4[(q0 + qb) * cols4 + gc];
+        sx[qb + 4u][sw] = x4[(q0 + qb + 4u) * cols4 + gc];
+        sx[qb + 8u][sw] = x4[(q0 + qb + 8u) * cols4 + gc];
+        sx[qb + 12u][sw] = x4[(q0 + qb + 12u) * cols4 + gc];
         barrier();
         if (ly < 16u) {
             const uint qn = ly;
@@ -196,10 +197,10 @@ void main() {
         const uint c0 = tid & 63u, qb = tid >> 6;
         const uint dst0 = (c0 & 7u) * 8u + (c0 >> 3);
         const uint gc0 = b * 64u + c0;
-        sx[qb][dst0] = x4[qb * cols4 + gc0];
-        sx[qb + 4u][dst0] = x4[(qb + 4u) * cols4 + gc0];
-        sx[qb + 8u][dst0] = x4[(qb + 8u) * cols4 + gc0];
-        sx[qb + 12u][dst0] = x4[(qb + 12u) * cols4 + gc0];
+        sx[qb][dst0] = x4[(q0 + qb) * cols4 + gc0];
+        sx[qb + 4u][dst0] = x4[(q0 + qb + 4u) * cols4 + gc0];
+        sx[qb + 8u][dst0] = x4[(q0 + qb + 8u) * cols4 + gc0];
+        sx[qb + 12u][dst0] = x4[(q0 + qb + 12u) * cols4 + gc0];
         barrier();
         const uint bb = rsafe * p.row_words + b * 34u;
         const uint hdr = w32[bb];
@@ -253,7 +254,7 @@ void main() {
         const float outv[16] = float[16](v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w,
                                          v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w);
         for (uint qn = 0u; qn < 16u; ++qn) {
-            const uint idx = qn * p.rows + row;
+            const uint idx = (q0 + qn) * p.rows + row;
             y[idx] = p.accumulate != 0u ? y[idx] + outv[qn] : outv[qn];
         }
     }
