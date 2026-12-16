@@ -1,4 +1,5 @@
 #include "tokenizer_path.hpp"
+#include "auto_drafter.hpp"
 #include "serve/http.hpp"
 #include "serve/monitor_server.hpp"
 #include "serve/scheduler.hpp"
@@ -171,6 +172,7 @@ void usage() {
                  "[--monitor-port N (optional separate dashboard port; default: API port)] [--repeat-limit N (default 256, 0 off)] [--idle-exit-seconds N (default 0, off)] [--peer http://HOST:PORT ...] [--state-listen HOST:PORT] [--state-peer HOST:PORT ...] [--list-kv] [--list-flags]\n"
               << tqllm::engine_options_usage()
               << "  GET /admin/slots: allocated / active limit / busy / queued; POST /admin/slots {\"slots\": k}: live parallelism (np > 1)\n"
+                 "  --no-auto-draft: do not attach the default drafter (Qwen4-35B-A3B, one user: DFlash2, found next to the model or downloaded once)\n"
                  "  --np N: serve N requests concurrently (batched verify; drafts with -md, else one token per step); --context is split evenly across them\n"
                  "  --idle-exit-seconds N: exit cleanly after N seconds with no request in flight (0 = disabled; frees VRAM in on-demand setups)\n"
                  "  --peer URL (repeatable): other tqserve boxes with the same model; each chat request goes to the box expected to\n"
@@ -442,6 +444,7 @@ int main(int argc, char ** argv) {
     std::string template_file, template_kwargs_text;
     int image_min_tokens = 8, image_max_tokens = 4096;
     tqllm::EngineOptions engine;
+    bool no_auto_draft = false;  // --no-auto-draft: never attach the default drafter (auto_drafter.hpp)
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -509,6 +512,7 @@ int main(int argc, char ** argv) {
             else if (arg == "--repeat-penalty") tqserve::sampling_defaults().repeat_penalty = std::stof(value());
             else if (arg == "--frequency-penalty") tqserve::sampling_defaults().frequency_penalty = std::stof(value());
             else if (arg == "--np") np = static_cast<uint32_t>(std::stoul(value()));
+            else if (arg == "--no-auto-draft") no_auto_draft = true;
             else if (arg == "--mmproj") mmproj = value();
             else if (arg == "--image-min-tokens") image_min_tokens = std::stoi(value());
             else if (arg == "--image-max-tokens") image_max_tokens = std::stoi(value());
@@ -623,6 +627,15 @@ int main(int argc, char ** argv) {
             is_tqsense_file = tqllm::is_tqsense(hdr);
             const bool ds41 = hdr.has("general.architecture") && hdr.str("general.architecture") == "deepseek41";
             if (is_tqsense_file || ds41) gf_opt = std::make_unique<tqllm::GgufFile>(tqllm::gguf_open(model_path));
+            const std::string arch = hdr.has("general.architecture") ? hdr.str("general.architecture") : std::string{};
+            if (tqllm::auto_drafter_wanted(arch, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np,
+                                           fitq::is_fitq_source(model_path))) {
+                const auto & f = *tqllm::auto_drafter_for(arch);
+                if (auto d = tqllm::auto_drafter_path(model_path, f); !d.empty()) {
+                    engine.draft_model = d;
+                    std::cerr << "tqserve: drafting with DFlash2 " << d << " (default for one user; --no-auto-draft or --mtp to change)\n";
+                }
+            }
         }
 #if TQLLM_WITH_CUDA
         {  // GPU memory shared with the CPU (GB10): refuse a load that cannot fit beside another model process (.44, 11-08)
