@@ -1,8 +1,12 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// Deduplicated routed expert matmul for batched verify (<= 8 tokens) and prefill (<= 16 tokens).
-// Workgroup = (32, 2): 2 output rows per wave64 (100% lane utilization even for cols=512 down projections),
-// vec4 activation loads, and scalar accumulators (a0..a15) guarded by uniform cnt (zero VGPR scratch spill).
+#extension GL_KHR_shader_subgroup_shuffle : require
+// LDS-tiled deduplicated routed expert GEMM for batched verify (<= 8 tokens) and prefill (<= 128/256 tokens).
+// Workgroup = 256 threads (4 wave64s on Polaris10): 64 output rows x 4 lanes/row (each lane owns 2 sub-blocks =
+// 64 weights of each 256-column superblock). Activations for up to 16 tokens in the group are staged cooperatively
+// into 16 KB LDS sx[16][64] once per 256-column tile (cutting global X traffic 8x vs 8-row mvxg and eliminating L1
+// thrashing). IQ formats use branchless sign-bit OR + factored sub-block scale db + single superblock d load;
+// reduction across the 4 lanes/row uses 2 subgroupShuffleXor instructions with zero barriers.
 // Group layout (36 uints per group g = gl_WorkGroupID.z):
 //   grp[g*36 + 0]     = slot_base (16-bit or 32-bit word offset into pool)
 //   grp[g*36 + 1]     = cnt (0..16)
@@ -10,94 +14,272 @@
 //   grp[g*36 + 18..33]= y row indices (multiplied by rows)
 #include "common.glsl"
 #include "quant.glsl"
-layout(local_size_x = 32, local_size_y = 2) in;
+layout(local_size_x = 256) in;
 layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
 layout(std430, binding = 2) buffer Y { float y[]; };
 layout(std430, binding = 4) readonly buffer Groups { uint grp[]; };
 layout(push_constant) uniform Push { uint cols, rows, row_words, accumulate, x_stride; } p;
 
-shared float sred[2][32];
+shared uint s_xo[16];
+shared uint s_yo[16];
+shared vec4 sx[16][64];
 
-void emit_row(float val, uint lx, uint ly, uint row, uint y_row) {
-    sred[ly][lx] = val;
-    barrier();
-    if (lx < 16u) sred[ly][lx] += sred[ly][lx + 16u];
-    barrier();
-    if (lx < 8u) sred[ly][lx] += sred[ly][lx + 8u];
-    barrier();
-    if (lx < 4u) sred[ly][lx] += sred[ly][lx + 4u];
-    barrier();
-    if (lx < 2u) sred[ly][lx] += sred[ly][lx + 2u];
-    barrier();
+float iq_ms(uint ubyte, uint sg, uint bit) {
+    return uintBitsToFloat(floatBitsToUint(float(ubyte)) | (((sg >> bit) & 1u) << 31u));
+}
+
+void emit_row(float val, uint lx, uint row, uint y_row) {
+    val += subgroupShuffleXor(val, 2u);
+    val += subgroupShuffleXor(val, 1u);
     if (lx == 0u && row < p.rows) {
-        const float total = sred[ly][0] + sred[ly][1];
         const uint index = y_row * p.rows + row;
-        y[index] = p.accumulate != 0u ? y[index] + total : total;
+        y[index] = p.accumulate != 0u ? y[index] + val : val;
     }
-    barrier();
 }
 
 void main() {
     const uint goff = gl_WorkGroupID.z * 36u;
     const uint cnt = grp[goff + 1u];
     if (cnt == 0u) return;
-    const uint lx = gl_LocalInvocationID.x, ly = gl_LocalInvocationID.y;
-    const uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 2u + ly;
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lx = tid & 3u, ly = tid >> 2;
+    const uint c4 = tid & 63u, tb = tid >> 6;
+    const uint xs4 = p.x_stride >> 2;
+    if (tid < cnt) {
+        s_xo[tid] = grp[goff + 2u + tid] * xs4;
+        s_yo[tid] = grp[goff + 18u + tid];
+    }
+    barrier();
+
+    const uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u + ly;
     const uint rsafe = min(row, p.rows - 1u);
     const uint base = grp[goff] + rsafe * p.row_words;
-    const uint xs4 = p.x_stride >> 2;
 
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
     float a8 = 0.0, a9 = 0.0, a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0, a14 = 0.0, a15 = 0.0;
 
-    float v[16];
-    uint i0, i1;
-    const uint nchunks = p.cols / 16u;
-    for (uint ci = lx; ci < nchunks; ci += 32u) {
-        chunk_values(base, ci, v, i0, i1);
-        const vec4 v0 = vec4(v[0], v[1], v[2], v[3]);
-        const vec4 v1 = vec4(v[4], v[5], v[6], v[7]);
-        const vec4 v2 = vec4(v[8], v[9], v[10], v[11]);
-        const vec4 v3 = vec4(v[12], v[13], v[14], v[15]);
-        const uint c0 = i0 >> 2, c1 = i1 >> 2;
-#define ACC_G(a, j) \
-        { \
-            const uint xo = grp[goff + 2u + (j)] * xs4; \
-            a += dot(v0, x4[xo + c0]) + dot(v1, x4[xo + c0 + 1u]) + dot(v2, x4[xo + c1]) + dot(v3, x4[xo + c1 + 1u]); \
+    const uint nblocks = p.cols / 256u;
+    for (uint b = 0u; b < nblocks; ++b) {
+        if (b > 0u) barrier();
+        const uint col_off = b * 64u + c4;
+        for (uint t = tb; t < cnt; t += 4u) {
+            sx[t][c4] = x4[s_xo[t] + col_off];
         }
-        ACC_G(a0, 0u);
-        if (cnt > 1u) ACC_G(a1, 1u);
-        if (cnt > 2u) ACC_G(a2, 2u);
-        if (cnt > 3u) ACC_G(a3, 3u);
-        if (cnt > 4u) ACC_G(a4, 4u);
-        if (cnt > 5u) ACC_G(a5, 5u);
-        if (cnt > 6u) ACC_G(a6, 6u);
-        if (cnt > 7u) ACC_G(a7, 7u);
-        if (cnt > 8u) ACC_G(a8, 8u);
-        if (cnt > 9u) ACC_G(a9, 9u);
-        if (cnt > 10u) ACC_G(a10, 10u);
-        if (cnt > 11u) ACC_G(a11, 11u);
-        if (cnt > 12u) ACC_G(a12, 12u);
-        if (cnt > 13u) ACC_G(a13, 13u);
-        if (cnt > 14u) ACC_G(a14, 14u);
-        if (cnt > 15u) ACC_G(a15, 15u);
-#undef ACC_G
+        barrier();
+
+#define ACC_TILE(c0, c1, scale) \
+        { \
+            a0 = fma(scale, dot(v0, sx[0][c0]) + dot(v1, sx[0][c0 + 1u]) + dot(v2, sx[0][c1]) + dot(v3, sx[0][c1 + 1u]), a0); \
+            if (cnt > 1u)  a1  = fma(scale, dot(v0, sx[1][c0])  + dot(v1, sx[1][c0 + 1u])  + dot(v2, sx[1][c1])  + dot(v3, sx[1][c1 + 1u]),  a1);  \
+            if (cnt > 2u)  a2  = fma(scale, dot(v0, sx[2][c0])  + dot(v1, sx[2][c0 + 1u])  + dot(v2, sx[2][c1])  + dot(v3, sx[2][c1 + 1u]),  a2);  \
+            if (cnt > 3u)  a3  = fma(scale, dot(v0, sx[3][c0])  + dot(v1, sx[3][c0 + 1u])  + dot(v2, sx[3][c1])  + dot(v3, sx[3][c1 + 1u]),  a3);  \
+            if (cnt > 4u)  a4  = fma(scale, dot(v0, sx[4][c0])  + dot(v1, sx[4][c0 + 1u])  + dot(v2, sx[4][c1])  + dot(v3, sx[4][c1 + 1u]),  a4);  \
+            if (cnt > 5u)  a5  = fma(scale, dot(v0, sx[5][c0])  + dot(v1, sx[5][c0 + 1u])  + dot(v2, sx[5][c1])  + dot(v3, sx[5][c1 + 1u]),  a5);  \
+            if (cnt > 6u)  a6  = fma(scale, dot(v0, sx[6][c0])  + dot(v1, sx[6][c0 + 1u])  + dot(v2, sx[6][c1])  + dot(v3, sx[6][c1 + 1u]),  a6);  \
+            if (cnt > 7u)  a7  = fma(scale, dot(v0, sx[7][c0])  + dot(v1, sx[7][c0 + 1u])  + dot(v2, sx[7][c1])  + dot(v3, sx[7][c1 + 1u]),  a7);  \
+            if (cnt > 8u)  a8  = fma(scale, dot(v0, sx[8][c0])  + dot(v1, sx[8][c0 + 1u])  + dot(v2, sx[8][c1])  + dot(v3, sx[8][c1 + 1u]),  a8);  \
+            if (cnt > 9u)  a9  = fma(scale, dot(v0, sx[9][c0])  + dot(v1, sx[9][c0 + 1u])  + dot(v2, sx[9][c1])  + dot(v3, sx[9][c1 + 1u]),  a9);  \
+            if (cnt > 10u) a10 = fma(scale, dot(v0, sx[10][c0]) + dot(v1, sx[10][c0 + 1u]) + dot(v2, sx[10][c1]) + dot(v3, sx[10][c1 + 1u]), a10); \
+            if (cnt > 11u) a11 = fma(scale, dot(v0, sx[11][c0]) + dot(v1, sx[11][c0 + 1u]) + dot(v2, sx[11][c1]) + dot(v3, sx[11][c1 + 1u]), a11); \
+            if (cnt > 12u) a12 = fma(scale, dot(v0, sx[12][c0]) + dot(v1, sx[12][c0 + 1u]) + dot(v2, sx[12][c1]) + dot(v3, sx[12][c1 + 1u]), a12); \
+            if (cnt > 13u) a13 = fma(scale, dot(v0, sx[13][c0]) + dot(v1, sx[13][c0 + 1u]) + dot(v2, sx[13][c1]) + dot(v3, sx[13][c1 + 1u]), a13); \
+            if (cnt > 14u) a14 = fma(scale, dot(v0, sx[14][c0]) + dot(v1, sx[14][c0 + 1u]) + dot(v2, sx[14][c1]) + dot(v3, sx[14][c1 + 1u]), a14); \
+            if (cnt > 15u) a15 = fma(scale, dot(v0, sx[15][c0]) + dot(v1, sx[15][c0 + 1u]) + dot(v2, sx[15][c1]) + dot(v3, sx[15][c1 + 1u]), a15); \
+        }
+
+#if FMT == 116
+        const uint bb = base + b * 33u;
+        const float d = iq_half(iq_u16(bb, 0u));
+        for (uint s = 0u; s < 2u; ++s) {
+            const uint ib = 2u * lx + s;
+            const uint a0w = iq_u32(bb, 2u + 8u * ib), a1w = iq_u32(bb, 6u + 8u * ib);
+            const float db = d * (0.5 + float(a1w >> 28)) * 0.25;
+            for (uint hf = 0u; hf < 2u; ++hf) {
+                const uint l0 = 2u * hf, l1 = l0 + 1u;
+                const uint g0 = (a0w >> (8u * l0)) & 0xffu, sg0 = iqt[IQT_SIGNS + ((a1w >> (7u * l0)) & 127u)];
+                const uint g1 = (a0w >> (8u * l1)) & 0xffu, sg1 = iqt[IQT_SIGNS + ((a1w >> (7u * l1)) & 127u)];
+                const uint w00 = iqt[IQT_2XXS + 2u * g0], w01 = iqt[IQT_2XXS + 2u * g0 + 1u];
+                const uint w10 = iqt[IQT_2XXS + 2u * g1], w11 = iqt[IQT_2XXS + 2u * g1 + 1u];
+                const vec4 v0 = vec4(iq_ms(w00 & 0xffu, sg0, 0u), iq_ms((w00 >> 8) & 0xffu, sg0, 1u), iq_ms((w00 >> 16) & 0xffu, sg0, 2u), iq_ms(w00 >> 24, sg0, 3u));
+                const vec4 v1 = vec4(iq_ms(w01 & 0xffu, sg0, 4u), iq_ms((w01 >> 8) & 0xffu, sg0, 5u), iq_ms((w01 >> 16) & 0xffu, sg0, 6u), iq_ms(w01 >> 24, sg0, 7u));
+                const vec4 v2 = vec4(iq_ms(w10 & 0xffu, sg1, 0u), iq_ms((w10 >> 8) & 0xffu, sg1, 1u), iq_ms((w10 >> 16) & 0xffu, sg1, 2u), iq_ms(w10 >> 24, sg1, 3u));
+                const vec4 v3 = vec4(iq_ms(w11 & 0xffu, sg1, 4u), iq_ms((w11 >> 8) & 0xffu, sg1, 5u), iq_ms((w11 >> 16) & 0xffu, sg1, 6u), iq_ms(w11 >> 24, sg1, 7u));
+                const uint c0 = ib * 8u + hf * 4u;
+                ACC_TILE(c0, c0 + 2u, db);
+            }
+        }
+#elif FMT == 117
+        const uint bb = base + b * 37u;
+        const float d = iq_half(iq_u16(bb, 0u));
+        for (uint s = 0u; s < 2u; ++s) {
+            const uint ib = 2u * lx + s;
+            const uint sc = iq_u8(bb, 66u + ib);
+            for (uint hf = 0u; hf < 2u; ++hf) {
+                const float db = d * (0.5 + float(hf == 0u ? (sc & 15u) : (sc >> 4))) * 0.25;
+                const uint qpair = iq_u32(bb, 2u + 2u * (4u * ib + 2u * hf));
+                const uint q0 = qpair & 0xffffu, g0 = q0 & 511u, sg0 = iqt[IQT_SIGNS + (q0 >> 9)];
+                const uint q1 = qpair >> 16,     g1 = q1 & 511u, sg1 = iqt[IQT_SIGNS + (q1 >> 9)];
+                const uint w00 = iqt[IQT_2XS + 2u * g0], w01 = iqt[IQT_2XS + 2u * g0 + 1u];
+                const uint w10 = iqt[IQT_2XS + 2u * g1], w11 = iqt[IQT_2XS + 2u * g1 + 1u];
+                const vec4 v0 = vec4(iq_ms(w00 & 0xffu, sg0, 0u), iq_ms((w00 >> 8) & 0xffu, sg0, 1u), iq_ms((w00 >> 16) & 0xffu, sg0, 2u), iq_ms(w00 >> 24, sg0, 3u));
+                const vec4 v1 = vec4(iq_ms(w01 & 0xffu, sg0, 4u), iq_ms((w01 >> 8) & 0xffu, sg0, 5u), iq_ms((w01 >> 16) & 0xffu, sg0, 6u), iq_ms(w01 >> 24, sg0, 7u));
+                const vec4 v2 = vec4(iq_ms(w10 & 0xffu, sg1, 0u), iq_ms((w10 >> 8) & 0xffu, sg1, 1u), iq_ms((w10 >> 16) & 0xffu, sg1, 2u), iq_ms(w10 >> 24, sg1, 3u));
+                const vec4 v3 = vec4(iq_ms(w11 & 0xffu, sg1, 4u), iq_ms((w11 >> 8) & 0xffu, sg1, 5u), iq_ms((w11 >> 16) & 0xffu, sg1, 6u), iq_ms(w11 >> 24, sg1, 7u));
+                const uint c0 = ib * 8u + hf * 4u;
+                ACC_TILE(c0, c0 + 2u, db);
+            }
+        }
+#elif FMT == 122
+        const uint bb = base + b * 41u;
+        const float d = iq_half(iq_u16(bb, 0u));
+        for (uint s = 0u; s < 2u; ++s) {
+            const uint ib = 2u * lx + s;
+            const uint sc = iq_u8(bb, 74u + ib), qh = iq_u8(bb, 66u + ib);
+            for (uint hf = 0u; hf < 2u; ++hf) {
+                const float db = d * (0.5 + float(hf == 0u ? (sc & 15u) : (sc >> 4))) * 0.25;
+                const uint qs2 = iq_u16(bb, 2u + 4u * ib + 2u * hf);
+                const uint sg2 = iq_u16(bb, 34u + 4u * ib + 2u * hf);
+                const uint l0 = 2u * hf, l1 = l0 + 1u;
+                const uint g0 = (qs2 & 0xffu) | ((qh << (8u - 2u * l0)) & 0x300u), sg0 = sg2 & 0xffu;
+                const uint g1 = (qs2 >> 8)    | ((qh << (8u - 2u * l1)) & 0x300u), sg1 = sg2 >> 8;
+                const uint w00 = iqt[IQT_2S + 2u * g0], w01 = iqt[IQT_2S + 2u * g0 + 1u];
+                const uint w10 = iqt[IQT_2S + 2u * g1], w11 = iqt[IQT_2S + 2u * g1 + 1u];
+                const vec4 v0 = vec4(iq_ms(w00 & 0xffu, sg0, 0u), iq_ms((w00 >> 8) & 0xffu, sg0, 1u), iq_ms((w00 >> 16) & 0xffu, sg0, 2u), iq_ms(w00 >> 24, sg0, 3u));
+                const vec4 v1 = vec4(iq_ms(w01 & 0xffu, sg0, 4u), iq_ms((w01 >> 8) & 0xffu, sg0, 5u), iq_ms((w01 >> 16) & 0xffu, sg0, 6u), iq_ms(w01 >> 24, sg0, 7u));
+                const vec4 v2 = vec4(iq_ms(w10 & 0xffu, sg1, 0u), iq_ms((w10 >> 8) & 0xffu, sg1, 1u), iq_ms((w10 >> 16) & 0xffu, sg1, 2u), iq_ms(w10 >> 24, sg1, 3u));
+                const vec4 v3 = vec4(iq_ms(w11 & 0xffu, sg1, 4u), iq_ms((w11 >> 8) & 0xffu, sg1, 5u), iq_ms((w11 >> 16) & 0xffu, sg1, 6u), iq_ms(w11 >> 24, sg1, 7u));
+                const uint c0 = ib * 8u + hf * 4u;
+                ACC_TILE(c0, c0 + 2u, db);
+            }
+        }
+#elif FMT == 118
+        const uint bb = base + b * 49u;
+        const float d = iq_half(iq_u16(bb, 0u));
+        for (uint s = 0u; s < 2u; ++s) {
+            const uint ib = 2u * lx + s;
+            const uint a = iq_u32(bb, 66u + 4u * ib);
+            const float db = d * (0.5 + float(a >> 28)) * 0.5;
+            for (uint hf = 0u; hf < 2u; ++hf) {
+                const uint qs4 = iq_u32(bb, 2u + 8u * ib + 4u * hf);
+                const uint l0 = 2u * hf, l1 = l0 + 1u;
+                const uint i70 = (a >> (7u * l0)) & 127u, sg0 = i70 | ((bitCount(i70) & 1u) << 7);
+                const uint i71 = (a >> (7u * l1)) & 127u, sg1 = i71 | ((bitCount(i71) & 1u) << 7);
+                const uint gw0 = iqt[IQT_3XXS + (qs4 & 0xffu)];
+                const uint gw1 = iqt[IQT_3XXS + ((qs4 >> 8) & 0xffu)];
+                const uint gw2 = iqt[IQT_3XXS + ((qs4 >> 16) & 0xffu)];
+                const uint gw3 = iqt[IQT_3XXS + (qs4 >> 24)];
+                const vec4 v0 = vec4(iq_ms(gw0 & 0xffu, sg0, 0u), iq_ms((gw0 >> 8) & 0xffu, sg0, 1u), iq_ms((gw0 >> 16) & 0xffu, sg0, 2u), iq_ms(gw0 >> 24, sg0, 3u));
+                const vec4 v1 = vec4(iq_ms(gw1 & 0xffu, sg0, 4u), iq_ms((gw1 >> 8) & 0xffu, sg0, 5u), iq_ms((gw1 >> 16) & 0xffu, sg0, 6u), iq_ms(gw1 >> 24, sg0, 7u));
+                const vec4 v2 = vec4(iq_ms(gw2 & 0xffu, sg1, 0u), iq_ms((gw2 >> 8) & 0xffu, sg1, 1u), iq_ms((gw2 >> 16) & 0xffu, sg1, 2u), iq_ms(gw2 >> 24, sg1, 3u));
+                const vec4 v3 = vec4(iq_ms(gw3 & 0xffu, sg1, 4u), iq_ms((gw3 >> 8) & 0xffu, sg1, 5u), iq_ms((gw3 >> 16) & 0xffu, sg1, 6u), iq_ms(gw3 >> 24, sg1, 7u));
+                const uint c0 = ib * 8u + hf * 4u;
+                ACC_TILE(c0, c0 + 2u, db);
+            }
+        }
+#elif FMT == 121
+        const uint bb = base + b * 55u;
+        const float d = iq_half(iq_u16(bb, 0u));
+        for (uint s = 0u; s < 2u; ++s) {
+            const uint ib = 2u * lx + s;
+            const float db = d * float(1u + 2u * ((iq_u8(bb, 106u + (ib >> 1)) >> (4u * (ib & 1u))) & 15u));
+            const uint qh = iq_u8(bb, 66u + ib);
+            for (uint hf = 0u; hf < 2u; ++hf) {
+                const uint qs4 = iq_u32(bb, 2u + 8u * ib + 4u * hf);
+                const uint sg2 = iq_u16(bb, 74u + 4u * ib + 2u * hf);
+                const uint w0 = 4u * hf;
+                const uint gw0 = iqt[IQT_3S + ((qs4 & 0xffu) | (((qh >> w0) & 1u) << 8))];
+                const uint gw1 = iqt[IQT_3S + (((qs4 >> 8) & 0xffu) | (((qh >> (w0 + 1u)) & 1u) << 8))];
+                const uint gw2 = iqt[IQT_3S + (((qs4 >> 16) & 0xffu) | (((qh >> (w0 + 2u)) & 1u) << 8))];
+                const uint gw3 = iqt[IQT_3S + ((qs4 >> 24) | (((qh >> (w0 + 3u)) & 1u) << 8))];
+                const uint sg0 = sg2 & 0xfu, sg1 = (sg2 >> 4) & 0xfu, sg2s = (sg2 >> 8) & 0xfu, sg3 = sg2 >> 12;
+                const vec4 v0 = vec4(iq_ms(gw0 & 0xffu, sg0, 0u), iq_ms((gw0 >> 8) & 0xffu, sg0, 1u), iq_ms((gw0 >> 16) & 0xffu, sg0, 2u), iq_ms(gw0 >> 24, sg0, 3u));
+                const vec4 v1 = vec4(iq_ms(gw1 & 0xffu, sg1, 0u), iq_ms((gw1 >> 8) & 0xffu, sg1, 1u), iq_ms((gw1 >> 16) & 0xffu, sg1, 2u), iq_ms(gw1 >> 24, sg1, 3u));
+                const vec4 v2 = vec4(iq_ms(gw2 & 0xffu, sg2s, 0u), iq_ms((gw2 >> 8) & 0xffu, sg2s, 1u), iq_ms((gw2 >> 16) & 0xffu, sg2s, 2u), iq_ms(gw2 >> 24, sg2s, 3u));
+                const vec4 v3 = vec4(iq_ms(gw3 & 0xffu, sg3, 0u), iq_ms((gw3 >> 8) & 0xffu, sg3, 1u), iq_ms((gw3 >> 16) & 0xffu, sg3, 2u), iq_ms(gw3 >> 24, sg3, 3u));
+                const uint c0 = ib * 8u + hf * 4u;
+                ACC_TILE(c0, c0 + 2u, db);
+            }
+        }
+#elif FMT == 119
+        const uint bb = base + b * 25u;
+        const float d = iq_half(iq_u16(bb, 0u));
+        for (uint s = 0u; s < 2u; ++s) {
+            const uint ib = 2u * lx + s;
+            const uint qh = iq_u16(bb, 34u + 2u * ib);
+            const float dl = d * float(2u * ((qh >> 12) & 7u) + 1u);
+            const float delta = (qh & 0x8000u) != 0u ? -0.125 : 0.125;
+            for (uint hf = 0u; hf < 2u; ++hf) {
+                const uint qs2 = iq_u16(bb, 2u + 4u * ib + 2u * hf);
+                const uint l0 = 2u * hf, l1 = l0 + 1u;
+                const uint g0 = (qs2 & 0xffu) | (((qh >> (3u * l0)) & 7u) << 8);
+                const uint g1 = (qs2 >> 8)    | (((qh >> (3u * l1)) & 7u) << 8);
+                const uint w00 = iqt[IQT_1S + 2u * g0], w01 = iqt[IQT_1S + 2u * g0 + 1u];
+                const uint w10 = iqt[IQT_1S + 2u * g1], w11 = iqt[IQT_1S + 2u * g1 + 1u];
+                const vec4 v0 = vec4(iq_s8(w00 & 0xffu), iq_s8((w00 >> 8) & 0xffu), iq_s8((w00 >> 16) & 0xffu), iq_s8(w00 >> 24)) + delta;
+                const vec4 v1 = vec4(iq_s8(w01 & 0xffu), iq_s8((w01 >> 8) & 0xffu), iq_s8((w01 >> 16) & 0xffu), iq_s8(w01 >> 24)) + delta;
+                const vec4 v2 = vec4(iq_s8(w10 & 0xffu), iq_s8((w10 >> 8) & 0xffu), iq_s8((w10 >> 16) & 0xffu), iq_s8(w10 >> 24)) + delta;
+                const vec4 v3 = vec4(iq_s8(w11 & 0xffu), iq_s8((w11 >> 8) & 0xffu), iq_s8((w11 >> 16) & 0xffu), iq_s8(w11 >> 24)) + delta;
+                const uint c0 = ib * 8u + hf * 4u;
+                ACC_TILE(c0, c0 + 2u, dl);
+            }
+        }
+#elif FMT == 129
+        const uint bb = base + b * 28u;
+        const uint s0 = iq_u16(bb, 48u), s1 = iq_u16(bb, 50u), s2 = iq_u16(bb, 52u), s3 = iq_u16(bb, 54u);
+        const float d = iq_half((s0 >> 12) | ((s1 >> 8) & 0xf0u) | ((s2 >> 4) & 0xf00u) | (s3 & 0xf000u));
+        for (uint s = 0u; s < 2u; ++s) {
+            const uint ib = 2u * lx + s;
+            const uint sc = iq_u16(bb, 48u + 2u * (ib >> 1));
+            for (uint hf = 0u; hf < 2u; ++hf) {
+                const float dl = d * float(2u * ((sc >> (6u * (ib & 1u) + 3u * hf)) & 7u) + 1u);
+                const uint qh = iq_u8(bb, 32u + 2u * ib + hf);
+                const uint qs2 = iq_u16(bb, 4u * ib + 2u * hf);
+                const uint g0 = (qs2 & 0xffu) | ((qh << 8) & 0x700u);
+                const uint g1 = (qs2 >> 8)    | ((qh << 4) & 0x700u);
+                const float d0 = (qh & 0x08u) != 0u ? -0.125 : 0.125;
+                const float d1 = (qh & 0x80u) != 0u ? -0.125 : 0.125;
+                const uint w00 = iqt[IQT_1S + 2u * g0], w01 = iqt[IQT_1S + 2u * g0 + 1u];
+                const uint w10 = iqt[IQT_1S + 2u * g1], w11 = iqt[IQT_1S + 2u * g1 + 1u];
+                const vec4 v0 = vec4(iq_s8(w00 & 0xffu), iq_s8((w00 >> 8) & 0xffu), iq_s8((w00 >> 16) & 0xffu), iq_s8(w00 >> 24)) + d0;
+                const vec4 v1 = vec4(iq_s8(w01 & 0xffu), iq_s8((w01 >> 8) & 0xffu), iq_s8((w01 >> 16) & 0xffu), iq_s8(w01 >> 24)) + d0;
+                const vec4 v2 = vec4(iq_s8(w10 & 0xffu), iq_s8((w10 >> 8) & 0xffu), iq_s8((w10 >> 16) & 0xffu), iq_s8(w10 >> 24)) + d1;
+                const vec4 v3 = vec4(iq_s8(w11 & 0xffu), iq_s8((w11 >> 8) & 0xffu), iq_s8((w11 >> 16) & 0xffu), iq_s8(w11 >> 24)) + d1;
+                const uint c0 = ib * 8u + hf * 4u;
+                ACC_TILE(c0, c0 + 2u, dl);
+            }
+        }
+#else
+        float v[16];
+        uint i0, i1;
+        for (uint ch = 0u; ch < 4u; ++ch) {
+            const uint ci = b * 16u + lx * 4u + ch;
+            chunk_values(base, ci, v, i0, i1);
+            const vec4 v0 = vec4(v[0], v[1], v[2], v[3]);
+            const vec4 v1 = vec4(v[4], v[5], v[6], v[7]);
+            const vec4 v2 = vec4(v[8], v[9], v[10], v[11]);
+            const vec4 v3 = vec4(v[12], v[13], v[14], v[15]);
+            const uint c0 = (i0 & 255u) >> 2, c1 = (i1 & 255u) >> 2;
+            ACC_TILE(c0, c1, 1.0);
+        }
+#endif
+#undef ACC_TILE
     }
 
-    emit_row(a0, lx, ly, row, grp[goff + 18u]);
-    if (cnt > 1u) emit_row(a1, lx, ly, row, grp[goff + 19u]);
-    if (cnt > 2u) emit_row(a2, lx, ly, row, grp[goff + 20u]);
-    if (cnt > 3u) emit_row(a3, lx, ly, row, grp[goff + 21u]);
-    if (cnt > 4u) emit_row(a4, lx, ly, row, grp[goff + 22u]);
-    if (cnt > 5u) emit_row(a5, lx, ly, row, grp[goff + 23u]);
-    if (cnt > 6u) emit_row(a6, lx, ly, row, grp[goff + 24u]);
-    if (cnt > 7u) emit_row(a7, lx, ly, row, grp[goff + 25u]);
-    if (cnt > 8u) emit_row(a8, lx, ly, row, grp[goff + 26u]);
-    if (cnt > 9u) emit_row(a9, lx, ly, row, grp[goff + 27u]);
-    if (cnt > 10u) emit_row(a10, lx, ly, row, grp[goff + 28u]);
-    if (cnt > 11u) emit_row(a11, lx, ly, row, grp[goff + 29u]);
-    if (cnt > 12u) emit_row(a12, lx, ly, row, grp[goff + 30u]);
-    if (cnt > 13u) emit_row(a13, lx, ly, row, grp[goff + 31u]);
-    if (cnt > 14u) emit_row(a14, lx, ly, row, grp[goff + 32u]);
-    if (cnt > 15u) emit_row(a15, lx, ly, row, grp[goff + 33u]);
+    emit_row(a0, lx, row, s_yo[0]);
+    if (cnt > 1u) emit_row(a1, lx, row, s_yo[1]);
+    if (cnt > 2u) emit_row(a2, lx, row, s_yo[2]);
+    if (cnt > 3u) emit_row(a3, lx, row, s_yo[3]);
+    if (cnt > 4u) emit_row(a4, lx, row, s_yo[4]);
+    if (cnt > 5u) emit_row(a5, lx, row, s_yo[5]);
+    if (cnt > 6u) emit_row(a6, lx, row, s_yo[6]);
+    if (cnt > 7u) emit_row(a7, lx, row, s_yo[7]);
+    if (cnt > 8u) emit_row(a8, lx, row, s_yo[8]);
+    if (cnt > 9u) emit_row(a9, lx, row, s_yo[9]);
+    if (cnt > 10u) emit_row(a10, lx, row, s_yo[10]);
+    if (cnt > 11u) emit_row(a11, lx, row, s_yo[11]);
+    if (cnt > 12u) emit_row(a12, lx, row, s_yo[12]);
+    if (cnt > 13u) emit_row(a13, lx, row, s_yo[13]);
+    if (cnt > 14u) emit_row(a14, lx, row, s_yo[14]);
+    if (cnt > 15u) emit_row(a15, lx, row, s_yo[15]);
 }

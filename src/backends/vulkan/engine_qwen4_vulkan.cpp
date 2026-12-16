@@ -207,11 +207,11 @@ public:
                 L.slot_bytes += (e.bytes + 255) / 256 * 256;
             }
             L.table = dev_.host_buffer(24 * 4);
-            L.grp_table = dev_.host_buffer(3 * 128 * 36 * 4);
+            L.grp_table = dev_.host_buffer(3 * 256 * 36 * 4);
             L.weights = dev_.host_buffer(size_t(kPrefill) * 16 * 4);
             if (l == ple_layer) ple_layer_init(L, p);
         }
-        // activations (sized for up to kPrefill = 16 tokens in prefill, kBatch = 8 for logits / verify)
+        // activations (sized for up to kPrefill = 64 tokens in prefill, kBatch = 8 for logits / verify)
         auto act = [&](size_t n) { return dev_.device_buffer(n * 4); };
         const size_t B = kPrefill, BV = kBatch;
         res_ = act(B * HC); nrm_ = act(B * HC); hy_ = act(B * size_t(low_ + hc_)); hl_in_ = act(B * size_t(low_));
@@ -313,18 +313,31 @@ public:
         std::memcpy(&next, result_.mapped, 4);
         return next;
     }
+    void inject_prefill_feats(uint32_t B, uint32_t pos0) {
+        if (!drafter_) return;
+        const size_t slice_bytes = size_t(kBatch) * drafter_->features() * 4;
+        for (uint32_t off = 0; off < B; off += kBatch)
+            drafter_->inject(feat_, kBatch, pos0 + off, size_t(off / kBatch) * slice_bytes);
+    }
     bool prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos) override {
         if (pos + tokens.size() > context_) throw std::out_of_range("prefill beyond the context");
         size_t i = 0;
         if (pos == 0 && !tokens.empty()) { reset_state(); }
-        const bool use_p16 = !L_.empty() && L_[0].slots >= int(kPrefill) * topk_;
-        while (use_p16 && i + kPrefill <= tokens.size()) {
-            step_batch(&tokens[i], kPrefill, pos + uint32_t(i), kPrefill, false, false, nullptr);
-            if (drafter_) {
-                drafter_->inject(feat_, kBatch, pos + uint32_t(i), 0);
-                drafter_->inject(feat_, kBatch, pos + uint32_t(i) + kBatch, size_t(kBatch) * drafter_->features() * 4);
-            }
+        const bool use_p16 = !L_.empty() && L_[0].slots >= int(kPrefill16) * topk_;
+        while (i + kPrefill <= tokens.size()) {
+            step_prefill_gemm(&tokens[i], kPrefill, pos + uint32_t(i));
+            inject_prefill_feats(kPrefill, pos + uint32_t(i));
             i += kPrefill;
+        }
+        while (i + kPrefill64 <= tokens.size()) {
+            step_prefill_gemm(&tokens[i], kPrefill64, pos + uint32_t(i));
+            inject_prefill_feats(kPrefill64, pos + uint32_t(i));
+            i += kPrefill64;
+        }
+        while (use_p16 && i + kPrefill16 <= tokens.size()) {
+            step_batch(&tokens[i], kPrefill16, pos + uint32_t(i), kPrefill16, false, false, nullptr);
+            inject_prefill_feats(kPrefill16, pos + uint32_t(i));
+            i += kPrefill16;
         }
         while (i + kBatch <= tokens.size()) {
             step_batch(&tokens[i], kBatch, pos + uint32_t(i), kBatch, false, false, nullptr);
@@ -415,15 +428,22 @@ public:
         if (sp_.temperature <= 0.f) {
             const size_t P = prompt.size();
             size_t i = 0;
-            const bool use_p16 = !L_.empty() && L_[0].slots >= int(kPrefill) * topk_;
+            const bool use_p16 = !L_.empty() && L_[0].slots >= int(kPrefill16) * topk_;
             if (P > 0) reset_state();
-            while (use_p16 && P - i > kPrefill) {
-                step_batch(&prompt[i], kPrefill, uint32_t(i), kPrefill, false, false, nullptr);
-                if (drafter_) {
-                    drafter_->inject(feat_, kBatch, uint32_t(i), 0);
-                    drafter_->inject(feat_, kBatch, uint32_t(i) + kBatch, size_t(kBatch) * drafter_->features() * 4);
-                }
+            while (P - i > kPrefill) {
+                step_prefill_gemm(&prompt[i], kPrefill, uint32_t(i));
+                inject_prefill_feats(kPrefill, uint32_t(i));
                 i += kPrefill;
+            }
+            while (P - i > kPrefill64) {
+                step_prefill_gemm(&prompt[i], kPrefill64, uint32_t(i));
+                inject_prefill_feats(kPrefill64, uint32_t(i));
+                i += kPrefill64;
+            }
+            while (use_p16 && P - i > kPrefill16) {
+                step_batch(&prompt[i], kPrefill16, uint32_t(i), kPrefill16, false, false, nullptr);
+                inject_prefill_feats(kPrefill16, uint32_t(i));
+                i += kPrefill16;
             }
             while (P - i > kBatch) {
                 step_batch(&prompt[i], kBatch, uint32_t(i), kBatch, false, false, nullptr);
@@ -583,7 +603,7 @@ public:
         return out;
     }
     std::string profile_b8(const std::vector<uint32_t> & tokens, uint32_t pos0) {
-        const uint32_t B = (!L_.empty() && L_[0].slots >= int(kPrefill) * topk_) ? kPrefill : kBatch;
+        const uint32_t B = kPrefill;
         const uint32_t in[4] = {tokens[0], pos0, B, 0u};
         std::memcpy(step_in_.mapped, in, sizeof(in));
         const char * emb_base = map_.tensor("token_embd.weight").data;
@@ -605,10 +625,8 @@ public:
         std::vector<std::pair<std::string, double>> sum;
         std::vector<std::pair<std::string, uint32_t>> cnt;
         double total = 0;
-        for (int l = 0; l < layers_; ++l) {
-            auto g = record_batch(l, B, false, true);
-            g->run();
-            const auto & names = g->stamps();
+        auto accum = [&](Graph & g) {
+            const auto & names = g.stamps();
             const auto t = dev_.timestamps(uint32_t(names.size() + 1));
             for (size_t i = 0; i < names.size(); ++i) {
                 const double us = double(t[i + 1] - t[i]) * dev_.timestamp_ns() / 1e3;
@@ -617,7 +635,15 @@ public:
                 if (it == sum.end()) { sum.push_back({names[i], us}); cnt.push_back({names[i], 1}); }
                 else { it->second += us; cnt[size_t(it - sum.begin())].second += 1; }
             }
-            if (l + 1 < layers_) route_batch(L_[size_t(l)], B, B * 8u);
+        };
+        for (int l = 0; l < layers_; ++l) {
+            auto gl = record_p_layer(l, B, true);
+            gl->run();
+            accum(*gl);
+            if (l + 1 < layers_) {
+                auto ge = record_p_exp(l, B, true);
+                route_and_run_experts_p(L_[size_t(l)], B, *ge, [&](Graph & g) { accum(g); });
+            }
         }
         std::vector<size_t> ord(sum.size());
         std::iota(ord.begin(), ord.end(), 0);
@@ -636,7 +662,9 @@ public:
 private:
     static constexpr uint32_t kSpan = 8192;
     static constexpr uint32_t kBatch = 8;
-    static constexpr uint32_t kPrefill = 16;
+    static constexpr uint32_t kPrefill16 = 16;
+    static constexpr uint32_t kPrefill64 = 64;
+    static constexpr uint32_t kPrefill = 128;
     SamplingParams sp_;
     std::mt19937_64 rng_{0};
     bool ignore_eos_ = false;
@@ -686,6 +714,7 @@ private:
     std::unique_ptr<vk::VkDflash2> drafter_;
     Buffer feat_;
     std::vector<std::unique_ptr<Graph>> graphs_, graphs_b8_, graphs_v8_, graphs_p16_;
+    std::vector<std::unique_ptr<Graph>> graphs_p64_layer_, graphs_p64_exp_, graphs_p128_layer_, graphs_p128_exp_;
 
     // ---- loading ----
     Mat matrix(const std::string & name, uint32_t cols, uint32_t rows) {
@@ -952,7 +981,7 @@ private:
         for (int i = 0; i < 3; ++i) {
             const auto & pt = L.part[i];
             const bool w32 = pt.type == GGML_Q4_K || pt.type == GGML_Q5_K;
-            uint32_t * base_g = gt + size_t(i) * 128 * 36;
+            uint32_t * base_g = gt + size_t(i) * 256 * 36;
             for (int g = 0; g < ng; ++g) {
                 uint32_t * row = base_g + size_t(g) * 36;
                 const size_t at = size_t(gs[g].slot) * L.slot_bytes + pt.at;
@@ -964,6 +993,141 @@ private:
                 }
             }
             for (uint32_t g = uint32_t(ng); g < max_groups; ++g) base_g[size_t(g) * 36 + 1] = 0u;
+        }
+    }
+
+    // ---- 2-pass resident-first routed experts for B = 32 / 64 prefill ----
+    void route_and_run_experts_p(Layer & L, uint32_t B, Graph & exp_graph,
+                                 const std::function<void(Graph &)> & on_run = {}) {
+        using clk = std::chrono::steady_clock;
+        const auto tr0 = stats_on_ ? clk::now() : clk::time_point{};
+        const float * rbase = static_cast<const float *>(rlog_.mapped);
+        float * wout = static_cast<float *>(L.weights.mapped);
+        std::vector<int> ids(static_cast<size_t>(experts_));
+        std::vector<std::vector<std::pair<uint32_t, uint32_t>>> by_exp(static_cast<size_t>(experts_));
+        for (uint32_t t = 0; t < B; ++t) {
+            const float * lg = rbase + size_t(t) * size_t(experts_ + 1);
+            float mx = lg[0];
+            for (int e = 1; e < experts_; ++e) mx = std::max(mx, lg[e]);
+            std::iota(ids.begin(), ids.end(), 0);
+            std::partial_sort(ids.begin(), ids.begin() + topk_, ids.end(),
+                              [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
+            double sum = 0;
+            float w[8];
+            for (int k = 0; k < topk_; ++k) sum += (w[k] = std::exp(lg[ids[size_t(k)]] - mx));
+            float * wt = wout + size_t(t) * 16;
+            for (int k = 0; k < 8; ++k) wt[k] = k < topk_ ? float(w[k] / sum) : 0.f;
+            wt[8] = lg[experts_];
+            for (int k = 0; k < topk_; ++k) {
+                const int e = ids[size_t(k)];
+                by_exp[size_t(e)].push_back({t, t * 8u + uint32_t(k)});
+                if (++L.freq[size_t(e)] > 2048u) for (auto & f : L.freq) f >>= 1;
+            }
+        }
+        std::vector<int> res_exps, miss_exps;
+        res_exps.reserve(size_t(experts_));
+        miss_exps.reserve(size_t(experts_));
+        for (int e = 0; e < experts_; ++e) {
+            if (by_exp[size_t(e)].empty()) continue;
+            if (L.slot_of[size_t(e)] >= 0) res_exps.push_back(e);
+            else miss_exps.push_back(e);
+        }
+        std::sort(miss_exps.begin(), miss_exps.end(), [&](int a, int b) {
+            const size_t na = by_exp[size_t(a)].size(), nb = by_exp[size_t(b)].size();
+            return na > nb || (na == nb && L.freq[size_t(a)] > L.freq[size_t(b)]);
+        });
+        const std::string p = "blk." + std::to_string(&L - L_.data()) + ".";
+        const char * names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+        uint64_t pass1_clock = 0;
+        auto run_pass = [&](const std::vector<int> & exps, bool is_tail) {
+            if (exps.empty()) return;
+            const auto tp0 = stats_on_ ? clk::now() : clk::time_point{};
+            ++clock_;
+            if (!is_tail) pass1_clock = clock_;
+            for (int e : exps) {
+                const int s = L.slot_of[size_t(e)];
+                if (s >= 0) L.stamp[size_t(s)] = clock_;
+            }
+            std::vector<vk::Device::CopyOp> copies;
+            copies.reserve(exps.size() * 3);
+            std::vector<int> tail_slots;
+            if (is_tail) tail_slots.reserve(exps.size());
+            for (int e : exps) {
+                int s = L.slot_of[size_t(e)];
+                const size_t n_asg = by_exp[size_t(e)].size();
+                picks_ += n_asg;
+                if (s >= 0) hits_ += n_asg;
+                else {
+                    s = pick_victim(L);
+                    if (L.expert_in[size_t(s)] >= 0) L.slot_of[size_t(L.expert_in[size_t(s)])] = -1;
+                    L.expert_in[size_t(s)] = e;
+                    L.slot_of[size_t(e)] = s;
+                    for (int i = 0; i < 3; ++i) {
+                        const auto b = map_.expert(p + names[i], uint64_t(e));
+                        copies.push_back({size_t(s) * L.slot_bytes + L.part[i].at, b.data, L.part[i].bytes});
+                    }
+                }
+                L.stamp[size_t(s)] = clock_;
+                if (is_tail) tail_slots.push_back(s);
+            }
+            if (!copies.empty()) dev_.upload_batch(L.pool, copies, false);
+            struct Grp { int slot; uint32_t cnt; uint32_t tok[16]; uint32_t asg[16]; };
+            std::vector<Grp> gs;
+            gs.reserve(exps.size() + 32);
+            for (int e : exps) {
+                const int s = L.slot_of[size_t(e)];
+                const auto & asgs = by_exp[size_t(e)];
+                for (size_t off = 0; off < asgs.size(); off += 16) {
+                    const uint32_t cnt = uint32_t(std::min<size_t>(16, asgs.size() - off));
+                    Grp g{s, cnt, {}, {}};
+                    for (uint32_t j = 0; j < cnt; ++j) {
+                        g.tok[j] = asgs[off + j].first;
+                        g.asg[j] = asgs[off + j].second;
+                    }
+                    gs.push_back(g);
+                }
+            }
+            uint32_t * gt = static_cast<uint32_t *>(L.grp_table.mapped);
+            const uint32_t ng = uint32_t(gs.size());
+            if (ng > 256u) throw std::runtime_error("qwen4exp prefill: expert groups exceeded 256");
+            for (int i = 0; i < 3; ++i) {
+                const auto & pt = L.part[i];
+                const bool w32 = pt.type == GGML_Q4_K || pt.type == GGML_Q5_K;
+                uint32_t * base_g = gt + size_t(i) * 256 * 36;
+                for (uint32_t g = 0; g < ng; ++g) {
+                    uint32_t * row = base_g + size_t(g) * 36;
+                    const size_t at = size_t(gs[g].slot) * L.slot_bytes + pt.at;
+                    row[0] = uint32_t(w32 ? at / 4 : at / 2);
+                    row[1] = gs[g].cnt;
+                    for (uint32_t j = 0; j < gs[g].cnt; ++j) {
+                        row[2 + j] = (i < 2) ? gs[g].tok[j] : gs[g].asg[j];
+                        row[18 + j] = gs[g].asg[j];
+                    }
+                }
+                for (uint32_t g = ng; g < 256u; ++g) base_g[size_t(g) * 36 + 1] = 0u;
+            }
+            const auto tg0 = stats_on_ ? clk::now() : clk::time_point{};
+            if (stats_on_) t_route_ms_ += std::chrono::duration<double, std::milli>(tg0 - tp0).count();
+            exp_graph.run();
+            if (on_run) on_run(exp_graph);
+            if (stats_on_) t_gpu_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tg0).count();
+            if (is_tail && pass1_clock > 0) {
+                for (int s : tail_slots) L.stamp[size_t(s)] = pass1_clock - 1;
+            }
+        };
+        if (stats_on_) t_route_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tr0).count();
+        const size_t cap = size_t(L.slots);
+        std::vector<int> pass1 = res_exps;
+        size_t take_miss = 0;
+        if (pass1.size() < cap) {
+            take_miss = std::min(miss_exps.size(), cap - pass1.size());
+            pass1.insert(pass1.end(), miss_exps.begin(), miss_exps.begin() + ptrdiff_t(take_miss));
+        }
+        run_pass(pass1, false);
+        const size_t tail_cap = std::max<size_t>(16, cap / 4);
+        for (size_t off = take_miss; off < miss_exps.size(); off += tail_cap) {
+            const size_t end = std::min(miss_exps.size(), off + tail_cap);
+            run_pass(std::vector<int>(miss_exps.begin() + ptrdiff_t(off), miss_exps.begin() + ptrdiff_t(end)), true);
         }
     }
 
@@ -1045,6 +1209,46 @@ private:
         const uint32_t acc = accumulate ? 1u : 0u;
         auto groups2 = [](uint32_t groups, uint32_t & gx, uint32_t & gy) { gx = groups <= 65535 ? groups : 32768; gy = (groups + gx - 1) / gx; };
         uint32_t gx, gy;
+        if (B >= kPrefill64) {
+            if (m.type == GGML_Q8_0 || m.type == GGML_Q4_K || m.type == GGML_Q5_K || m.type == GGML_Q6_K ||
+                m.type == GGML_F32 || m.type == GGML_BF16) {
+                const uint32_t push[7] = {m.cols, m.rows, m.words, B, acc, m.scales_word, m.d_word};
+                const std::string sfx = m.type == GGML_Q6_K ? "q6s" : m.type == GGML_Q8_0 ? "q8s" : mat_suffix(m.type);
+                if (m.rows >= 128) {
+                    if (B >= kPrefill)
+                        g.dispatch(dev_.pipeline("gemm_" + sfx), {m.buf, in, out}, push, sizeof(push), (m.rows + 127) / 128, (B + 127) / 128);
+                    else
+                        g.dispatch(dev_.pipeline("gemm64_" + sfx), {m.buf, in, out}, push, sizeof(push), (m.rows + 127) / 128, (B + 63) / 64);
+                    return;
+                }
+                g.dispatch(dev_.pipeline("mms_" + sfx), {m.buf, in, out}, push, sizeof(push), (m.rows + 31) / 32, (B + 3) / 4);
+                return;
+            }
+            if (m.type == GGML_IQ4_XS) {
+                if (m.rows >= 128) {
+                    const uint32_t push[7] = {m.cols, m.rows, uint32_t(row_bytes(m.type, m.cols) / 4), B, acc, 0u, 0u};
+                    if (B >= kPrefill)
+                        g.dispatch(dev_.pipeline("gemm_iq4_xs"), {m.buf, in, out}, push, sizeof(push), (m.rows + 127) / 128, (B + 127) / 128);
+                    else
+                        g.dispatch(dev_.pipeline("gemm64_iq4_xs"), {m.buf, in, out}, push, sizeof(push), (m.rows + 127) / 128, (B + 63) / 64);
+                    return;
+                }
+                groups2((m.rows + 31) / 32, gx, gy);
+                const uint32_t push4[4] = {m.cols, m.rows, uint32_t(row_bytes(m.type, m.cols) / 4), acc};
+                for (uint32_t off = 0; off < B; off += kPrefill16) {
+                    if (off) g.parallel();
+                    g.dispatch(dev_.pipeline("b16_iq4_xs"),
+                               {m.buf, Arg(in, size_t(off) * m.cols * 4, 0), Arg(out, size_t(off) * m.rows * 4, 0)},
+                               push4, sizeof(push4), gx, gy);
+                }
+                return;
+            }
+            for (uint32_t off = 0; off < B; off += kBatch) {
+                if (off) g.parallel();
+                matvec_b8(g, m, Arg(in, size_t(off) * m.cols * 4, 0), Arg(out, size_t(off) * m.rows * 4, 0), accumulate);
+            }
+            return;
+        }
         if (m.type == GGML_Q8_0) {
             groups2((m.rows + 31) / 32, gx, gy);
             const uint32_t push[4] = {m.cols, m.rows, m.d_word, acc};
@@ -1075,14 +1279,14 @@ private:
         g.dispatch(dev_.pipeline("mvx_" + expert_suffix(pt.type)), {L.pool, in, out, tables_, Arg(L.table, size_t(i) * 32, 32)}, push,
                    sizeof(push), pt.rows, 1, uint32_t(topk_));
     }
-    void experts_batch(Graph & g, Layer & L, int i, const Buffer & in, const Buffer & out, uint32_t x_stride, uint32_t B) {
+    void experts_batch(Graph & g, Layer & L, int i, const Buffer & in, const Buffer & out, uint32_t x_stride, uint32_t B, uint32_t ng_override = 0) {
         const auto & pt = L.part[i];
         const uint32_t push[5] = {pt.cols, pt.rows, row_words(pt.type, pt.cols), 0u, x_stride};
-        const size_t part_stride = size_t(128) * 36 * 4;
-        const uint32_t ng_max = B * 8u;
+        const size_t part_stride = size_t(256) * 36 * 4;
+        const uint32_t ng_max = ng_override ? ng_override : (B * 8u);
         g.dispatch(dev_.pipeline("mvxg_" + expert_suffix(pt.type)),
                    {L.pool, in, out, tables_, Arg(L.grp_table, size_t(i) * part_stride, size_t(ng_max) * 36 * 4)}, push, sizeof(push),
-                   (pt.rows + 1u) / 2u, 1, ng_max);
+                   (pt.rows + 63u) / 64u, 1, ng_max);
     }
     void q4op(Graph & g, const char * name, std::vector<Arg> args, uint32_t h, uint32_t c, uint32_t n, uint32_t groups, uint32_t gy = 1) {
         struct { uint32_t h, c, n; float eps; } push{h, c, n, eps_};
@@ -1411,7 +1615,7 @@ private:
             ple_pending = true;
         }
         if (stats_on_) t_ple_ms_ += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
-        auto & gs = (B == kPrefill) ? graphs_p16_ : (save_snap ? graphs_v8_ : graphs_b8_);
+        auto & gs = (B == kPrefill16) ? graphs_p16_ : (save_snap ? graphs_v8_ : graphs_b8_);
         const int end_l = sample ? layers_ : (layers_ - 1);
         if (int(gs.size()) <= end_l) {
             const int start_g = int(gs.size());
@@ -1435,6 +1639,113 @@ private:
         }
         step_calls_ += n;
         if (sample && out_ids) std::memcpy(out_ids, result_.mapped, size_t(n) * 4);
+    }
+    std::unique_ptr<Graph> record_p_layer(int l, uint32_t B, bool stamp = false) {
+        auto g = std::make_unique<Graph>(dev_);
+        if (stamp) g->profile();
+        const uint32_t H = uint32_t(hidden_), C = uint32_t(hc_);
+        if (l == 0) {
+            for (uint32_t t = 0; t < B; ++t)
+                for (uint32_t s = 0; s < C; ++s) {
+                    if (t || s) g->parallel();
+                    g->copy(emb_in_, size_t(t) * H * 4, res_, (size_t(t) * C + s) * H * 4, size_t(H) * 4);
+                }
+            g->barrier();
+        } else {
+            Layer & P = L_[size_t(l - 1)];
+            q4op(*g, "moe_sum", {ey_, P.weights, sd_, blk_}, H, C, uint32_t(topk_), (H + 255) / 256, B);
+            g->barrier();
+            hc_out(*g, B);
+        }
+        Layer & L = L_[size_t(l)];
+        if (L.ple) ple_batch(*g, L, B, false);
+        hc_in_batch(*g, L.hc_attn_norm, L.attn_di, L.attn_up, true, B);
+        if (drafter_ && drafter_->next_attn_mix() && l > 0) {
+            const auto & tl = drafter_->target_layers();
+            const size_t nf = tl.size();
+            for (size_t ci = 0; ci < nf; ++ci)
+                if (tl[ci] == l - 1) {
+                    for (uint32_t t = 0; t < B; ++t) {
+                        if (t) g->parallel();
+                        g->copy(mix_, size_t(t) * H * 4, feat_, (size_t(t) * nf + ci) * H * 4, size_t(H) * 4);
+                    }
+                    g->barrier();
+                }
+        }
+        if (L.attention) attention_batch(*g, L, B); else gdn_batch(*g, L, B, false);
+        g->barrier();
+        if (l + 1 < layers_) {
+            hc_out(*g, B);
+            hc_in_batch(*g, L.hc_ffn_norm, L.ffn_di, L.ffn_up, true, B);
+            matvec_batch(*g, L.router, mix_, rlog_, false, B); g->parallel();
+            matvec_batch(*g, L.sh_gate, mix_, sg_, false, B); g->parallel();
+            matvec_batch(*g, L.sh_up, mix_, su_, false, B);
+            g->barrier();
+            const uint32_t n = uint32_t(B * sff_);
+            g->dispatch(dev_.pipeline("silu_mul"), {sg_, su_}, &n, 4, (n + 63) / 64);
+            g->barrier();
+            matvec_batch(*g, L.sh_down, sg_, sd_, false, B);
+        }
+        g->finish();
+        return g;
+    }
+    std::unique_ptr<Graph> record_p_exp(int l, uint32_t B, bool stamp = false) {
+        auto g = std::make_unique<Graph>(dev_);
+        if (stamp) g->profile();
+        const uint32_t H = uint32_t(hidden_);
+        Layer & L = L_[size_t(l)];
+        experts_batch(*g, L, 0, mix_, eg_, H, B, 256u); g->parallel();
+        experts_batch(*g, L, 1, mix_, eu_, H, B, 256u);
+        g->barrier();
+        const uint32_t n = uint32_t(B * 8 * eff_);
+        g->dispatch(dev_.pipeline("silu_mul"), {eg_, eu_}, &n, 4, (n + 63) / 64);
+        g->barrier();
+        experts_batch(*g, L, 2, eg_, ey_, uint32_t(eff_), B, 256u);
+        g->finish();
+        return g;
+    }
+    void step_prefill_gemm(const uint32_t * tokens, uint32_t B, uint32_t pos0) {
+        using clk = std::chrono::steady_clock;
+        const auto t0 = stats_on_ ? clk::now() : clk::time_point{};
+        const uint32_t in[4] = {tokens[0], pos0, B, 0u};
+        std::memcpy(step_in_.mapped, in, sizeof(in));
+        const char * emb_base = map_.tensor("token_embd.weight").data;
+        const size_t erb = row_bytes(embed_type_, uint32_t(hidden_));
+        float * eout = static_cast<float *>(emb_in_.mapped);
+        for (uint32_t t = 0; t < B; ++t)
+            dequantize_host(embed_type_, emb_base + erb * tokens[t], eout + size_t(t) * hidden_, hidden_);
+        std::vector<int32_t> ple_rows;
+        bool ple_pending = false;
+        if (ple_hist_) {
+            const size_t nheads = cfg_.ple.offsets.size();
+            ple_rows.reserve(size_t(B) * nheads);
+            for (uint32_t t = 0; t < B; ++t) {
+                const auto rows = ple_hist_->append(int32_t(tokens[t]));
+                ple_rows.insert(ple_rows.end(), rows.begin(), rows.end());
+            }
+            advise_ple_rows(ple_rows);
+            ple_pending = true;
+        }
+        if (stats_on_) t_ple_ms_ += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        auto & gl = (B == kPrefill) ? graphs_p128_layer_ : graphs_p64_layer_;
+        auto & ge = (B == kPrefill) ? graphs_p128_exp_ : graphs_p64_exp_;
+        if (gl.empty()) {
+            for (int l = 0; l < layers_; ++l) gl.push_back(record_p_layer(l, B));
+            for (int l = 0; l + 1 < layers_; ++l) ge.push_back(record_p_exp(l, B));
+        }
+        for (int l = 0; l < layers_; ++l) {
+            if (ple_pending && L_[size_t(l)].ple) {
+                const auto tp = stats_on_ ? clk::now() : clk::time_point{};
+                dequant_ple_rows(ple_rows, static_cast<float *>(ple_in_.mapped));
+                if (stats_on_) t_ple_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tp).count();
+                ple_pending = false;
+            }
+            const auto tg = stats_on_ ? clk::now() : clk::time_point{};
+            gl[size_t(l)]->run();
+            if (stats_on_) t_gpu_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tg).count();
+            if (l + 1 < layers_) route_and_run_experts_p(L_[size_t(l)], B, *ge[size_t(l)]);
+        }
+        step_calls_ += B;
     }
 };
 }  // namespace

@@ -428,17 +428,27 @@ void test_matmul(vk::Device & d) {
 // ragged row and token tails over several tiles, accumulate, and a row range bound at a byte offset (the GLU halves)
 void test_gemm(vk::Device & d) {
     struct Case { uint32_t rows, cols, n; bool accumulate; uint32_t first; };
-    for (uint32_t type : {GGML_F32, GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K})
+    for (uint32_t type : {GGML_F32, GGML_BF16, GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K, GGML_IQ4_XS})
         for (const Case & c : {Case{70, 256, 37, false, 0}, Case{300, 4096, 233, true, 0}, Case{32, 512, 130, false, 0},
-                               Case{256, 512, 70, true, 128}}) {
+                               Case{36, 8192, 128, false, 0}, Case{256, 512, 70, true, 128}}) {
             const bool split = type == GGML_Q6_K || type == GGML_Q8_0;
-            if (c.first && (split || type == GGML_F32)) continue;  // row ranges: Q4_K / Q5_K (the engine's GLU buffers)
+            if (c.first && (split || type == GGML_F32 || type == GGML_BF16 || type == GGML_IQ4_XS)) continue;  // row ranges: Q4_K / Q5_K
+            if (c.cols == 8192 && type != GGML_BF16 && type != GGML_F32) continue;  // multi-pass mm_small (hc_down shape)
             const uint32_t total = c.first + c.rows, cols = c.cols, n = c.n;
             std::vector<unsigned char> w;
             if (type == GGML_F32) {
                 const auto f = randoms(size_t(total) * cols);
                 w.resize(f.size() * 4);
                 std::memcpy(w.data(), f.data(), w.size());
+            } else if (type == GGML_BF16) {
+                const auto f = randoms(size_t(total) * cols);
+                w.resize(f.size() * 2);
+                for (size_t i = 0; i < f.size(); ++i) {
+                    uint32_t bits;
+                    std::memcpy(&bits, &f[i], 4);
+                    const uint16_t b16 = uint16_t(bits >> 16);
+                    std::memcpy(&w[i * 2], &b16, 2);
+                }
             } else {
                 w = random_rows(type, cols, total);
             }
@@ -450,10 +460,12 @@ void test_gemm(vk::Device & d) {
             if (type == GGML_Q6_K) { dev = vk::q6k_split(w.data(), size_t(total) * cols / 256); vk::q6k_regions(size_t(total) * cols / 256, sw, dw); }
             if (type == GGML_Q8_0) { dev = vk::q8_split(w.data(), size_t(total) * cols / 32); dw = vk::q8_d_word(size_t(total) * cols / 32); }
             Buffer wb = upload(d, dev.data(), dev.size()), xb = upload(d, x);
-            const uint32_t push[7] = {cols, c.rows, type == GGML_F32 ? cols : words(type, cols), n, c.accumulate ? 1u : 0u, sw, dw};
-            const std::string sfx = type == GGML_F32 ? "f32" : type == GGML_Q6_K ? "q6s" : type == GGML_Q8_0 ? "q8s" : suffix(type);
-            std::vector<std::tuple<std::string, uint32_t, uint32_t>> kernels{{"gemm_" + sfx, 128, 128}, {"mms_" + sfx, 32, 4}, {"mms_" + sfx, 32, 4}};
-            kernels.push_back({"gemm64_" + sfx, 128, 64});
+            const uint32_t rw = type == GGML_F32 || type == GGML_BF16 ? cols : type == GGML_IQ4_XS ? (cols / 256 * 34) : words(type, cols);
+            const uint32_t push[7] = {cols, c.rows, rw, n, c.accumulate ? 1u : 0u, sw, dw};
+            const std::string sfx = type == GGML_F32 ? "f32" : type == GGML_BF16 ? "bf16" : type == GGML_IQ4_XS ? "iq4_xs"
+                                    : type == GGML_Q6_K ? "q6s" : type == GGML_Q8_0 ? "q8s" : suffix(type);
+            std::vector<std::tuple<std::string, uint32_t, uint32_t>> kernels{{"gemm_" + sfx, 128, 128}, {"gemm64_" + sfx, 128, 64}};
+            if (type != GGML_IQ4_XS) kernels.push_back({"mms_" + sfx, 32, 4});
             for (const auto & [kernel, bm, bn] : kernels) {
                 Buffer yb = upload(d, y0);
                 Graph g(d);

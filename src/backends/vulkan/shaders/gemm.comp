@@ -57,9 +57,13 @@ void scale_min(uvec4 h, uint k, out float sc, out float mn) {
         mn = float((hbyte(h, k + 4u) >> 4) | ((hbyte(h, k) >> 6) << 4));
     }
 }
+#elif FMT == 23
+const float KV4[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0);
 #endif
 
-// base: the row's first word (Q4_K / Q5_K / F32) or first block (Q6_K / Q8_0 split)
+// base: the row's first word (Q4_K / Q5_K / F32 / IQ4_XS / BF16) or first block (Q6_K / Q8_0 split)
 void load_block(inout Raw r, uint base, uint c0) {
 #if FMT == 12 || FMT == 13
     r.h = w128[(base + (c0 >> 8) * (FMT == 12 ? 36u : 44u)) / 4u];
@@ -68,6 +72,10 @@ void load_block(inout Raw r, uint base, uint c0) {
     r.h = w128[(Q6S_SCALES + blk * 4u) / 4u];
     r.d = w32[Q6S_D + blk / 2u];
     r.dh = blk & 1u;  // which half of the d word
+#elif FMT == 23
+    const uint bb = base + (c0 >> 8) * 34u;
+    r.h.x = w32[bb];
+    r.h.y = w32[bb + 1u];
 #endif
 }
 void load_step(inout Raw r, uint base, uint c0) {
@@ -89,6 +97,13 @@ void load_step(inout Raw r, uint base, uint c0) {
     r.q = w64[(blk * 8u + (c0 & 31u) / 4u) / 2u];
     r.d = w32[Q8S_D + blk / 2u];
     r.dh = blk & 1u;
+#elif FMT == 23
+    const uint bb = base + (c0 >> 8) * 34u;
+    const uint sub = (c0 & 255u) >> 5, qw = (c0 >> 3) & 1u;
+    r.q.x = w32[bb + 2u + 4u * sub + 2u * qw];
+    r.q.y = w32[bb + 2u + 4u * sub + 2u * qw + 1u];
+#elif FMT == 30
+    r.h = w128[(base + c0 / 2u) / 4u];
 #elif FMT == 0
     r.h = w128[(base + c0) / 4u];
     r.e = w128[(base + c0) / 4u + 1u].xy;
@@ -98,7 +113,7 @@ void load_step(inout Raw r, uint base, uint c0) {
 // the raw data of the step at column kc (re-loading the block data when the step is among the first `ahead` of a block,
 // which covers every block a lane's chain of steps enters); a uniform branch
 void load_raw(inout Raw r, uint base, uint kc, uint lh, uint ahead) {
-#if FMT == 12 || FMT == 13 || FMT == 15
+#if FMT == 12 || FMT == 13 || FMT == 15 || FMT == 23
     if ((kc & 255u) < ahead * BK) load_block(r, base, kc + 8u * lh);
 #endif
     load_step(r, base, kc + 8u * lh);
@@ -136,6 +151,21 @@ void decode(Raw r, uint c0, out float v[8]) {
     for (uint i = 0u; i < 4u; ++i) {
         v[i] = d * float(bitfieldExtract(int(r.q.x), int(8u * i), 8));
         v[4u + i] = d * float(bitfieldExtract(int(r.q.y), int(8u * i), 8));
+    }
+#elif FMT == 23
+    const uint sub = (c0 & 255u) >> 5, hi = (c0 >> 4) & 1u;
+    const float d = unpackHalf2x16(r.h.x).x;
+    const uint sh = r.h.x >> 16, sl = r.h.y;
+    const int ls = int(((sl >> (4u * sub)) & 15u) | (((sh >> (2u * sub)) & 3u) << 4));
+    const float dl = d * float(ls - 32);
+    for (uint i = 0u; i < 4u; ++i) {
+        v[i] = dl * KV4[(r.q.x >> (8u * i + 4u * hi)) & 15u];
+        v[4u + i] = dl * KV4[(r.q.y >> (8u * i + 4u * hi)) & 15u];
+    }
+#elif FMT == 30
+    for (uint i = 0u; i < 4u; ++i) {
+        v[2u * i] = uintBitsToFloat((r.h[i] & 0xffffu) << 16u);
+        v[2u * i + 1u] = uintBitsToFloat(r.h[i] & 0xffff0000u);
     }
 #elif FMT == 0
     for (uint i = 0u; i < 4u; ++i) {
@@ -179,6 +209,8 @@ void main() {
     const uint base = lrow * (p.cols / 32u);
 #elif FMT == 0
     const uint base = lrow * p.cols;
+#elif FMT == 30
+    const uint base = lrow * (p.cols / 2u);
 #else
     const uint base = lrow * p.row_words;
 #endif
