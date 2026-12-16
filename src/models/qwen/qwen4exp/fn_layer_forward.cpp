@@ -561,8 +561,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             if (predict) tqllm_cuda::logits_mask(nl->p, cp.rt.keep_mask + size_t(layer + 1) * c.experts, n, c.experts + 1, c.experts, nullptr);
         }
         const bool fused_slots_path = full_slots && !sink && !ep_on && n == 1 && c.experts <= 1024 && !dump_route;
-        topk_later = !predict && !fused_slots_path && full_slots && !ep_on && c.experts <= 256 && n * c.topk <= 1024 &&
-                     !dump_route && !(trunk && tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)) > 0);
+        topk_later = !predict && !fused_slots_path && full_slots && !ep_on && c.experts <= 256 && n * c.topk <= 1024 && !dump_route;
         if (predict) {
             Device<float> nw(size_t(n) * c.topk), nsw(n); next_ids = std::make_unique<Device<int>>(Device<int>::View{}, route_ids.p + weights.count, nw.count);
             if (fused) tqllm_cuda::moe_topk2(logits.p, routed.p, weights.p, shared_weights.p, nl->p, next_ids->p, nw.p, nsw.p, c.experts, c.topk, n, 1.f, nullptr);
@@ -790,11 +789,13 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             slots_p = maps->p;
             if (dedup_gu) gu = maps->p + A;
             if (dedup_dn) dn = maps->p + A + (dedup_gu ? size_t(A) * DS : 0);
-            if (trunk) tqllm_cuda::moe_tail_skip(routed.p, weights.p, n, c.topk, tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)),
-                                                 tqllm::flashnext::kTailSkipRenorm, nullptr);
+            // top-k (unless done above), tail skip, then the maps; one launch when the fused kernel takes the shape
+            const int tail_r = trunk ? tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)) : 0;
             if (!topk_later || !tqllm_cuda::moe_topk_dedup(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, full_slots, slots_p,
-                                                           dedup_gu ? gu : nullptr, dedup_dn ? dn : nullptr, A, nullptr)) {
+                                                           dedup_gu ? gu : nullptr, dedup_dn ? dn : nullptr, A, nullptr, tail_r,
+                                                           tqllm::flashnext::kTailSkipRenorm)) {
                 if (topk_later) tqllm_cuda::moe_topk(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, nullptr);
+                if (tail_r > 0) tqllm_cuda::moe_tail_skip(routed.p, weights.p, n, c.topk, tail_r, tqllm::flashnext::kTailSkipRenorm, nullptr);
                 tqllm_cuda::moe_dedup_maps(routed.p, full_slots, A, c.topk, slots_p, dedup_gu ? gu : nullptr, dedup_dn ? dn : nullptr, A, nullptr);
             }
         }

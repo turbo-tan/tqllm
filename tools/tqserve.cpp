@@ -963,8 +963,12 @@ int main(int argc, char ** argv) {
             // Match Hugging Face / vLLM / llama.cpp defaults when --reasoning is not passed explicitly: templates
             // with <think> or enable_thinking think by default unless a request disables it.
             if (!reasoning_set &&
-                (src.find("enable_thinking") != std::string::npos || src.find("<think>") != std::string::npos || template_effort))
+                (src.find("enable_thinking") != std::string::npos || src.find("<think>") != std::string::npos || template_effort)) {
                 reasoning = true;
+                tqserve::serve_options().tools_effort_low = true;  // agent requests (tools) think briefly
+                std::cerr << "tqserve: thinking on by the template's default; requests with tools: effort low unless they name one"
+                             " (--reasoning on|off to set it for all)\n";
+            }
         }
     }
 
