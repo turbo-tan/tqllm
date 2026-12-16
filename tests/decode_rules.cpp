@@ -1522,17 +1522,27 @@ int main() {
             const size_t MB = size_t(1) << 20;
             check(pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, true) == AutoKv::Q8Q4,
                   "16 GB REAP-128E at 1M context: auto-KV selects qsa-q8q4 + host_kv when all experts fit");
-            check(pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, false, 1048576, true) == AutoKv::Bf16Host &&
-                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 131072, true) == AutoKv::Bf16Host &&
-                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, false) == AutoKv::Bf16Host,
-                  "pick_auto_kv_long preserves Bf16Host on non-small cards, <256K context, or spilling experts");
+            check(pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, false, 1048576, true, false, true) == AutoKv::Bf16Host &&
+                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 131072, true, false, true) == AutoKv::Bf16Host &&
+                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, false, false, true) == AutoKv::Bf16Host,
+                  "--exact on: pick_auto_kv_long keeps BF16 host K/V when nothing fits (a lossy KV is an exact conflict)");
+            check(pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, false, 1048576, true) == AutoKv::Q8 &&
+                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 131072, true) == AutoKv::Q8 &&
+                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, false) == AutoKv::Q8,
+                  "--exact off: no BF16 fallback; q8 with host K/V when no device format fits");
             // .188 3090 driving the display (12-16): all banks + working room fit, a full 140K context beside them does not
             check(pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, true) == AutoKv::Q8Borrow &&
-                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, false) == AutoKv::Bf16Host &&
-                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, true, 140000, false, true) == AutoKv::Bf16Host &&
-                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 1048576, false, true) == AutoKv::Bf16Host &&
+                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, false) == AutoKv::Q8 &&
+                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, true, 140000, false, true) == AutoKv::Q8 &&
+                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 1048576, false, true) == AutoKv::Q8 &&
+                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, true, true) == AutoKv::Bf16Host &&
                   pick_auto_kv_long(4000 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, true, true) == AutoKv::Bf16,
                   "auto kv: device qsa-q8 (banks borrowed) instead of BF16 host K/V when every bank + working room fits");
+            check(pick_auto_kv_long(1500 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, false, 400 * MB) == AutoKv::Q8Borrow &&
+                  pick_auto_kv_long(2000 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, false, 400 * MB) == AutoKv::Q8Borrow &&
+                  pick_auto_kv_long(2500 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, false, 2000 * MB) == AutoKv::Q8 &&
+                  pick_auto_kv_long(1500 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, true, 400 * MB) == AutoKv::Q8Q4,
+                  "auto kv: a q8 / q8q4 pick with host K/V becomes device qsa-q8 (banks borrowed) when every bank fits");
             check(small_card_max_chunk(true, 16384, 32768) == 16384 &&
                   small_card_max_chunk(false, 16384, 32768) == 32768 &&
                   !small_card_borrows_all_banks(true, true, 20465, 16384, true) &&
