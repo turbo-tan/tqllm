@@ -148,15 +148,31 @@ static std::vector<char> make_raw_matrix(uint32_t type, int rows, int cols, std:
             if (type == tqllm::GGML_Q6_K) {
                 put_f16(p, 208, sc(rng) / 8.f);
                 for (int j = 192; j < 208; ++j) p[j] = char(1 + (static_cast<unsigned char>(p[j]) % 16));
+            } else if (type == tqllm::GGML_Q2_K) {
+                put_f16(p, 80, sc(rng) / 4.f);
+                put_f16(p, 82, sc(rng) / 4.f);
+            } else if (type == tqllm::GGML_Q3_K) {
+                put_f16(p, 108, sc(rng) / 4.f);
             } else if (type == tqllm::GGML_Q4_K || type == tqllm::GGML_Q5_K) {
                 put_f16(p, 0, sc(rng) / 4.f);
                 put_f16(p, 2, sc(rng) / 4.f);
             } else if (type == tqllm::GGML_Q8_0 || type == tqllm::GGML_IQ4_NL || type == tqllm::GGML_IQ4_XS ||
                        type == tqllm::GGML_IQ3_XXS || type == tqllm::GGML_IQ3_S || type == tqllm::GGML_IQ2_S ||
+                       type == tqllm::GGML_IQ2_XS || type == tqllm::GGML_IQ2_XXS || type == tqllm::GGML_IQ1_S ||
                        type == tqllm::GGML_TQT || type == tqllm::GGML_FNT5 || type == tqllm::GGML_FNT5X ||
                        type == tqllm::GGML_FNT4G512 || type == tqllm::GGML_FNT5G512 ||
                        type == tqllm::GGML_FNT6G512 || type == tqllm::GGML_FNT7G512) {
                 put_f16(p, 0, sc(rng) / 4.f);
+            } else if (type == tqllm::GGML_IQ1_M) {
+                const __half dh = __float2half_rn(sc(rng) / 4.f);
+                uint16_t d_bits = 0;
+                std::memcpy(&d_bits, &dh, 2);
+                for (int k = 0; k < 4; ++k) {
+                    uint16_t sv = 0;
+                    std::memcpy(&sv, p + 48 + k * 2, 2);
+                    sv = uint16_t((sv & 0x0FFFu) | (((d_bits >> (k * 4)) & 0xFu) << 12));
+                    std::memcpy(p + 48 + k * 2, &sv, 2);
+                }
             }
         }
     }
@@ -533,7 +549,7 @@ static ExpertAuditRow audit_expert_format(const std::string & label, uint32_t ty
         return row;
     }
     const auto * rf = lm128.mat.fmt;
-    row.u4h = rf->u4h_id();
+    row.u4h = rf->gemm_f32_id() >= 0 ? rf->gemm_f32_id() : rf->u4h_id();
 
     std::normal_distribution<float> nd(0.f, 0.25f);
     std::vector<__half> hx(size_t(kMaxA) * cols);
@@ -710,14 +726,14 @@ static ExpertAuditRow audit_expert_format(const std::string & label, uint32_t ty
             }
 
             // c. tqllm_cuda::mmq_expert_gemm (fallback=false rows=128, fallback=true rows=96, tiled=false/true)
-            const bool need_mmq = (row.u4h == 18 || row.u4h == 7);
+            const bool need_mmq = (row.u4h == 18 || row.u4h == 7 || row.u4h == 2 || row.u4h == 9 || row.u4h == 12);
             if (need_mmq && !tqllm_cuda::mmq_supports(row.u4h, cols)) {
                 row.mmq_req_fail = true;
                 if (row.mmq_note.empty()) row.mmq_note = "mmq_supports=false";
             }
             if (row.u4h >= 0 && tqllm_cuda::mmq_supports(row.u4h, cols)) {
-                const bool ds4 = (row.u4h == 1 || row.u4h == 6 || row.u4h == 11);
-                tqllm_cuda::mmq_quantize_act(dx, A, cols, d_yq, nullptr, ds4);
+                const int layout = tqllm_cuda::mmq_act_layout(row.u4h);
+                tqllm_cuda::mmq_quantize_act(dx, A, cols, d_yq, nullptr, layout);
                 const int tiles_cap = tqllm_cuda::mmq_max_tiles(cap, E);
 
                 auto check_fp64_ref = [&](const std::vector<char> & raw_bank, const std::vector<uint16_t> & got_bf16,
@@ -746,7 +762,9 @@ static ExpertAuditRow audit_expert_format(const std::string & label, uint32_t ty
                     }
                     const double rel = std::sqrt(num / std::max(den, 1e-30));
                     row.mmq_rel_rms = std::max(row.mmq_rel_rms, rel);
-                    if (!(rel < 6e-3)) {
+                    // Q2_K (D2S6, layout=2) quantizes activations per 64 values rather than 32, so its Q8_1 RMS is ~6.6e-3.
+                    const double rel_limit = (layout == 2) ? 8e-3 : 6e-3;
+                    if (!(rel < rel_limit)) {
                         row.mmq_req_fail = true;
                         char buf[96];
                         std::snprintf(buf, sizeof(buf), "%s/D%zu/rel=%.4g", tag, di + 1, rel);
@@ -831,7 +849,7 @@ static ExpertAuditRow audit_expert_format(const std::string & label, uint32_t ty
                             check_cuda(cudaDeviceSynchronize(), "tile_expert_rows sync");
                             run_mmq_variant(lm_tiled.mat, raw_t, kRowsFast, true, "r128_tiled");
                         }
-                    } else if (need_mmq) {
+                    } else if (need_mmq && row.u4h != 2) {
                         row.mmq_req_fail = true;
                         if (row.mmq_note.empty()) row.mmq_note = "tiled_bpb=0";
                     }
@@ -938,6 +956,9 @@ static void run_bench(std::mt19937 & rng) {
         {"Q8E(18)", tqllm::GGML_Q8_0, false},
         {"K6(7)", tqllm::GGML_Q6_K, false},
         {"K5(6)", tqllm::GGML_Q5_K, false},
+        {"K3(2)", tqllm::GGML_Q3_K, false},
+        {"Q2_K(12)", tqllm::GGML_Q2_K, false},
+        {"IQ2_XS(9)", tqllm::GGML_IQ2_XS, false},
         {"I8H(15)", tqllm::GGML_Q8_0, true},
     };
     std::printf("\nBENCH_EXPERT_D1 [%d x %d, E=%d, A=%d] (warmup=5, reps=30)\n", eRows, eCols, E, A);
@@ -953,21 +974,21 @@ static void run_bench(std::mt19937 & rng) {
             std::printf("%-10s SKIP (%s)\n", ec.name, err.c_str());
             continue;
         }
-        const int u4h = lm.mat.fmt->u4h_id();
+        const int u4h = lm.mat.fmt->gemm_f32_id();
         const double k_us = time_ms([&] {
             lm.mat.fmt->expert_gemm(lm.mat, dx, dy, eRows, d_counts, d_groups, cap, E, 1, true, nullptr);
         }, 5, 30) * 1e3;
         if (u4h >= 0 && tqllm_cuda::mmq_supports(u4h, eCols)) {
-            const bool ds4 = (u4h == 1 || u4h == 6 || u4h == 11);
+            const int layout = tqllm_cuda::mmq_act_layout(u4h);
             const int tcap = tqllm_cuda::mmq_max_tiles(cap, E);
-            tqllm_cuda::mmq_quantize_act(dx, A, eCols, d_yq, nullptr, ds4);
+            tqllm_cuda::mmq_quantize_act(dx, A, eCols, d_yq, nullptr, layout);
             const double m_only_us = time_ms([&] {
                 tqllm_cuda::mmq_expert_gemm(
                     u4h, static_cast<const uint8_t *>(lm.mat.p), lm.mat.aux, false, eRows, eCols,
                     d_counts, d1.data(), d_groups, cap, E, 1, d_yq, A, dy, d_tiles, tcap, nullptr);
             }, 5, 30) * 1e3;
             const double m_tot_us = time_ms([&] {
-                tqllm_cuda::mmq_quantize_act(dx, A, eCols, d_yq, nullptr, ds4);
+                tqllm_cuda::mmq_quantize_act(dx, A, eCols, d_yq, nullptr, layout);
                 tqllm_cuda::mmq_expert_gemm(
                     u4h, static_cast<const uint8_t *>(lm.mat.p), lm.mat.aux, false, eRows, eCols,
                     d_counts, d1.data(), d_groups, cap, E, 1, d_yq, A, dy, d_tiles, tcap, nullptr);
@@ -1178,10 +1199,14 @@ int main(int argc, char ** argv) {
         int cols;
     };
     const std::vector<ExpertCase> exp_cases = {
+        {"Q2_K", tqllm::GGML_Q2_K, 512},
+        {"Q3_K", tqllm::GGML_Q3_K, 512},
         {"Q4_K", tqllm::GGML_Q4_K, 512},
         {"Q5_K", tqllm::GGML_Q5_K, 512},
         {"Q6_K", tqllm::GGML_Q6_K, 512},
         {"Q8_0", tqllm::GGML_Q8_0, 512},
+        {"IQ1_M", tqllm::GGML_IQ1_M, 512},
+        {"IQ2_XS", tqllm::GGML_IQ2_XS, 512},
         {"IQ3_XXS", tqllm::GGML_IQ3_XXS, 512},
         {"IQ3_S", tqllm::GGML_IQ3_S, 512},
         {"IQ4_NL", tqllm::GGML_IQ4_NL, 512},

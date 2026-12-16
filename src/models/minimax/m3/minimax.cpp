@@ -1155,11 +1155,11 @@ private:
             };
             // IQ1_S reads each 32-value block's sum (DS4 layout); gate and up share one format per layer
             if (ig != iu) throw std::runtime_error("minimax: gate and up in different formats");
-            tqllm_cuda::mmq_quantize_act(xh, n, H_, mq_x_.p, stream_, ig == 11);
+            tqllm_cuda::mmq_quantize_act(xh, n, H_, mq_x_.p, stream_, tqllm_cuda::mmq_act_layout(ig));
             mmq(Y.e_gate, ig, effl_, mq_x_.p, n, topk_, ye_g_);
             mmq(Y.e_up, iu, effl_, mq_x_.p, n, topk_, ye_u_);
             tqllm_cuda::mm_swigluoai_bf16(ye_g_, ye_u_, act_.as<__half>(), A * effl_, alpha_, limit_, stream_);
-            tqllm_cuda::mmq_quantize_act(act_.as<__half>(), A, effl_, mq_a_.p, stream_, id == 11);
+            tqllm_cuda::mmq_quantize_act(act_.as<__half>(), A, effl_, mq_a_.p, stream_, tqllm_cuda::mmq_act_layout(id));
             mmq(Y.e_down, id, H_, mq_a_.p, A, 1, yd_.as<bf16>());
             ffn(Y.sh_gate_up, Y.sh_down, xn_.as<float>(), sh_.as<float>(), n);
             tqllm_cuda::moe_common::moe_sum(yd_.as<bf16>(), d_w_.as<float>(), sh_.as<float>(), fo_.as<float>(), topk_, H_, stream_, n);

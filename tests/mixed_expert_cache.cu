@@ -788,7 +788,7 @@ static void run_gpu_repack_pipeline() {
                     const int gfid = gm.fmt->gemm_f32_id();
                     const size_t mq_b = tqllm_cuda::mmq_act_bytes(1, hidden);
                     Device<char> dmq(mq_b);
-                    tqllm_cuda::mmq_quantize_act(dx.p, 1, hidden, dmq.p, st, tqllm_cuda::mmq_needs_ds4(gfid));
+                    tqllm_cuda::mmq_quantize_act(dx.p, 1, hidden, dmq.p, st, tqllm_cuda::mmq_act_layout(gfid));
                     std::vector<int> hcnt(n_sl, 0), hgrp(n_sl, 0);
                     hcnt[size_t(sl[0])] = 1; hgrp[size_t(sl[0])] = 0;
                     Device<int> dcnt(n_sl), dgrp(n_sl);

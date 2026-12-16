@@ -14,8 +14,8 @@ static void check(cudaError_t x) { if (x != cudaSuccess) throw std::runtime_erro
 int main() {
     constexpr size_t kBlock = 144;  // block_q8_1_mmq: 4 scales + 128 int8 values
     bool ok = true;
-    for (int k : {640, 2560}) for (int rows : {37, 1000, 4096}) for (int slots : {1, 7, 48}) {
-        std::mt19937 rng(k * 7 + rows * 131 + slots); std::normal_distribution<float> nd(0.f, 2.f);
+    for (int layout : {0, 1, 2}) for (int k : {640, 2560}) for (int rows : {37, 1000, 4096}) for (int slots : {1, 7, 48}) {
+        std::mt19937 rng(layout * 997 + k * 7 + rows * 131 + slots); std::normal_distribution<float> nd(0.f, 2.f);
         std::vector<__half> x(size_t(rows) * k); for (auto & v : x) v = __float2half(nd(rng));
         // uneven slot lists (one slot gets most rows when slots == 1), some slots empty
         std::vector<std::vector<int>> lists(static_cast<size_t>(slots));
@@ -36,8 +36,8 @@ int main() {
         check(cudaMemcpy(dc, counts.data(), counts.size() * 4, cudaMemcpyHostToDevice));
         check(cudaMemcpy(dgr, groups.data(), groups.size() * 4, cudaMemcpyHostToDevice));
         check(cudaMemset(part, 0x5a, bytes));
-        tqllm_cuda::mmq_quantize_act(dx, rows, k, full, nullptr);
-        tqllm_cuda::mmq_quantize_act_rows(dx, rows, k, dgr, dc, cap, slots, part, nullptr);
+        tqllm_cuda::mmq_quantize_act(dx, rows, k, full, nullptr, layout);
+        tqllm_cuda::mmq_quantize_act_rows(dx, rows, k, dgr, dc, cap, slots, part, nullptr, layout);
         check(cudaDeviceSynchronize());
         std::vector<unsigned char> f(bytes), p(bytes);
         check(cudaMemcpy(f.data(), full, bytes, cudaMemcpyDeviceToHost)); check(cudaMemcpy(p.data(), part, bytes, cudaMemcpyDeviceToHost));
@@ -50,7 +50,7 @@ int main() {
             bad += std::memcmp(p.data() + at, want, kBlock) != 0;
         }
         ok = ok && bad == 0;
-        if (bad) std::printf("k %d rows %d slots %d cap %d: %zu of %zu blocks wrong\n", k, rows, slots, cap, bad, nb * size_t(rows));
+        if (bad) std::printf("layout %d k %d rows %d slots %d cap %d: %zu of %zu blocks wrong\n", layout, k, rows, slots, cap, bad, nb * size_t(rows));
         cudaFree(dx); cudaFree(full); cudaFree(part); cudaFree(dc); cudaFree(dgr);
     }
     std::printf(ok ? "MMQ_QUANT_ROWS PASS\n" : "MMQ_QUANT_ROWS FAIL\n");

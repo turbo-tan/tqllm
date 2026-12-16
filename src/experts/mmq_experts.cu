@@ -17,20 +17,25 @@ namespace tqllm_cuda {
 // Same arithmetic as ggml's quantize_mmq_q8_1 on the fp32 values of the halves.
 // Columns k .. kpad - 1 (kpad: k rounded up to MMQ's 256-wide K step) are written as zeros.
 // rows_of != null: blockIdx.z is a slot, blockIdx.x its column (< counts[z]), the row = rows_of[z cap + column]
-// DS4 (IQ1_S): a 16-bit scale and the 32 values' sum (before quantisation, as ggml's quantize_mmq_q8_1) per 32 instead of D4.
-template <bool DS4 = false>
+// LAYOUT 0 = D4 (one FP32 scale per 32), 1 = DS4 (FP16 scale + sum per 32: Q4_K/Q5_K/IQ1_S),
+// 2 = D2S6 (FP16 scale per 64 + 6x FP16 sums per 16 for the first 96 values: Q2_K).
+template <int LAYOUT = 0>
 __device__ __forceinline__ void mmq_quant_row(const __half * __restrict__ x, block_q8_1_mmq * __restrict__ y, int rows, int k,
                                               int row, int i0) {
     const uint2 raw = i0 < k ? *reinterpret_cast<const uint2 *>(x + int64_t(row) * k + i0) : make_uint2(0, 0);
     const float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&raw.x));
     const float2 b = __half22float2(*reinterpret_cast<const __half2 *>(&raw.y));
     float amax = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y)));
+    constexpr int amax_span = (LAYOUT == 2) ? 8 : 4;  // D2S6: 64 vals (16 lanes); D4/DS4: 32 vals (8 lanes)
 #pragma unroll
-    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, o, 32));
+    for (int o = amax_span; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, o, 32));
     float sum = a.x + a.y + b.x + b.y;
-    if constexpr (DS4) {
+    if constexpr (LAYOUT == 1) {
 #pragma unroll
         for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor_sync(0xFFFFFFFF, sum, o, 32);
+    } else if constexpr (LAYOUT == 2) {
+#pragma unroll
+        for (int o = 2; o > 0; o >>= 1) sum += __shfl_xor_sync(0xFFFFFFFF, sum, o, 32);
     }
     const float d_inv = amax > 0.0f && i0 < k ? 127.0f / amax : 0.0f;
     const float d = d_inv > 0.0f ? 1.0f / d_inv : 0.0f;
@@ -39,57 +44,67 @@ __device__ __forceinline__ void mmq_quant_row(const __half * __restrict__ x, blo
     block_q8_1_mmq & blk = y[int64_t(i0 / QK8_1_MMQ) * rows + row];
     const int iqs = i0 % QK8_1_MMQ;
     reinterpret_cast<char4 *>(blk.qs)[iqs / 4] = q;
-    if (iqs % 32 == 0) {
-        if constexpr (DS4) blk.ds4[iqs / 32] = make_half2(d, i0 < k ? sum : 0.0f);
+    if constexpr (LAYOUT == 2) {
+        if (iqs % 64 == 0) blk.d2s6[iqs / 64] = __float2half_rn(d);
+        if (iqs < 96 && (iqs % 16 == 0)) blk.d2s6[2 + iqs / 16] = __float2half_rn(i0 < k ? sum : 0.0f);
+    } else if (iqs % 32 == 0) {
+        if constexpr (LAYOUT == 1) blk.ds4[iqs / 32] = make_half2(d, i0 < k ? sum : 0.0f);
         else blk.d4[iqs / 32] = d;
     }
 }
-template <bool DS4 = false>
+template <int LAYOUT = 0>
 __global__ void mmq_quant_d4_k(const __half * __restrict__ x, block_q8_1_mmq * __restrict__ y, int rows, int k, int kpad) {
     const int row = blockIdx.x;
     const int i0 = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
     if (i0 >= kpad) return;
-    mmq_quant_row<DS4>(x, y, rows, k, row, i0);
+    mmq_quant_row<LAYOUT>(x, y, rows, k, row, i0);
 }
 // the rows of a grouped pass: blockIdx.x strides over the slot's rows (a cap x slots grid would launch mostly empty blocks)
-template <bool DS4 = false>
+template <int LAYOUT = 0>
 __global__ void mmq_quant_rows_k(const __half * __restrict__ x, block_q8_1_mmq * __restrict__ y, int rows, int k, int kpad,
                                       const int * __restrict__ rows_of, const int * __restrict__ counts, int cap) {
     const int i0 = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
     if (i0 >= kpad) return;
     const int n = counts[blockIdx.z];
-    for (int c = blockIdx.x; c < n; c += gridDim.x) mmq_quant_row<DS4>(x, y, rows, k, rows_of[int64_t(blockIdx.z) * cap + c], i0);
+    for (int c = blockIdx.x; c < n; c += gridDim.x) mmq_quant_row<LAYOUT>(x, y, rows, k, rows_of[int64_t(blockIdx.z) * cap + c], i0);
 }
 
 static int mmq_kpad(int k) { return (k + MMQ_ITER_K - 1) / MMQ_ITER_K * MMQ_ITER_K; }
 size_t mmq_act_bytes(int rows, int k) { return size_t(mmq_kpad(k) / QK8_1_MMQ) * size_t(rows) * sizeof(block_q8_1_mmq); }
 
-void mmq_quantize_act(const __half * x, int rows, int k, void * yq, cudaStream_t s, bool ds4) {
+void mmq_quantize_act(const __half * x, int rows, int k, void * yq, cudaStream_t s, int layout) {
     if (rows <= 0) return;
     if (k % QK8_1_MMQ) throw std::invalid_argument("mmq_quantize_act: k must be a multiple of 128");
     const int kpad = mmq_kpad(k);
     const dim3 grid(unsigned(rows), unsigned((kpad / 4 + 127) / 128));
-    if (ds4) mmq_quant_d4_k<true><<<grid, 128, 0, s>>>(x, static_cast<block_q8_1_mmq *>(yq), rows, k, kpad);
-    else mmq_quant_d4_k<false><<<grid, 128, 0, s>>>(x, static_cast<block_q8_1_mmq *>(yq), rows, k, kpad);
+    if (layout == 2) mmq_quant_d4_k<2><<<grid, 128, 0, s>>>(x, static_cast<block_q8_1_mmq *>(yq), rows, k, kpad);
+    else if (layout == 1) mmq_quant_d4_k<1><<<grid, 128, 0, s>>>(x, static_cast<block_q8_1_mmq *>(yq), rows, k, kpad);
+    else if (layout == 0) mmq_quant_d4_k<0><<<grid, 128, 0, s>>>(x, static_cast<block_q8_1_mmq *>(yq), rows, k, kpad);
+    else throw std::invalid_argument("mmq_quantize_act: invalid layout");
 }
 
 // the rows of a layer-major pass only (rows_of / counts / cap / slots: the pass's groups); rows = the buffer's row count
-void mmq_quantize_act_rows(const __half * x, int rows, int k, const int * rows_of, const int * counts, int cap, int slots, void * yq, cudaStream_t s, bool ds4) {
+void mmq_quantize_act_rows(const __half * x, int rows, int k, const int * rows_of, const int * counts, int cap, int slots, void * yq, cudaStream_t s, int layout) {
     if (cap <= 0 || slots <= 0) return;
     if (k % QK8_1_MMQ) throw std::invalid_argument("mmq_quantize_act_rows: k must be a multiple of 128");
     const int kpad = mmq_kpad(k);
     const dim3 grid(unsigned(std::min(cap, 32)), unsigned((kpad / 4 + 127) / 128), unsigned(slots));
-    if (ds4) mmq_quant_rows_k<true><<<grid, 128, 0, s>>>(x, static_cast<block_q8_1_mmq *>(yq), rows, k, kpad, rows_of, counts, cap);
-    else mmq_quant_rows_k<false><<<grid, 128, 0, s>>>(x, static_cast<block_q8_1_mmq *>(yq), rows, k, kpad, rows_of, counts, cap);
+    if (layout == 2) mmq_quant_rows_k<2><<<grid, 128, 0, s>>>(x, static_cast<block_q8_1_mmq *>(yq), rows, k, kpad, rows_of, counts, cap);
+    else if (layout == 1) mmq_quant_rows_k<1><<<grid, 128, 0, s>>>(x, static_cast<block_q8_1_mmq *>(yq), rows, k, kpad, rows_of, counts, cap);
+    else if (layout == 0) mmq_quant_rows_k<0><<<grid, 128, 0, s>>>(x, static_cast<block_q8_1_mmq *>(yq), rows, k, kpad, rows_of, counts, cap);
+    else throw std::invalid_argument("mmq_quantize_act_rows: invalid layout");
 }
 
 extern TQ_MMQ_RUN(GGML_TYPE_IQ3_S);
 extern TQ_MMQ_RUN(GGML_TYPE_IQ3_XXS);
 extern TQ_MMQ_RUN(GGML_TYPE_IQ2_S);
+extern TQ_MMQ_RUN(GGML_TYPE_IQ2_XS);
 extern TQ_MMQ_RUN(GGML_TYPE_IQ2_XXS);
 extern TQ_MMQ_RUN(GGML_TYPE_IQ1_S);
 extern TQ_MMQ_RUN(GGML_TYPE_IQ4_XS);
 extern TQ_MMQ_RUN(GGML_TYPE_IQ4_NL);
+extern TQ_MMQ_RUN(GGML_TYPE_Q2_K);
+extern TQ_MMQ_RUN(GGML_TYPE_Q3_K);
 extern TQ_MMQ_RUN(GGML_TYPE_Q4_K);
 extern TQ_MMQ_RUN(GGML_TYPE_Q5_K);
 extern TQ_MMQ_RUN(GGML_TYPE_Q6_K);
@@ -97,10 +112,13 @@ extern TQ_MMQ_RUN(GGML_TYPE_Q8_0);
 extern TQ_MMQ_WARM(GGML_TYPE_IQ3_S);
 extern TQ_MMQ_WARM(GGML_TYPE_IQ3_XXS);
 extern TQ_MMQ_WARM(GGML_TYPE_IQ2_S);
+extern TQ_MMQ_WARM(GGML_TYPE_IQ2_XS);
 extern TQ_MMQ_WARM(GGML_TYPE_IQ2_XXS);
 extern TQ_MMQ_WARM(GGML_TYPE_IQ1_S);
 extern TQ_MMQ_WARM(GGML_TYPE_IQ4_XS);
 extern TQ_MMQ_WARM(GGML_TYPE_IQ4_NL);
+extern TQ_MMQ_WARM(GGML_TYPE_Q2_K);
+extern TQ_MMQ_WARM(GGML_TYPE_Q3_K);
 extern TQ_MMQ_WARM(GGML_TYPE_Q4_K);
 extern TQ_MMQ_WARM(GGML_TYPE_Q5_K);
 extern TQ_MMQ_WARM(GGML_TYPE_Q6_K);
@@ -112,16 +130,21 @@ size_t mmq_warm() {
     size_t f0 = 0, f1 = 0, tot = 0; cudaMemGetInfo(&f0, &tot);
     using namespace mmqx;
     warm_type<GGML_TYPE_IQ3_S>(); warm_type<GGML_TYPE_IQ3_XXS>(); warm_type<GGML_TYPE_IQ2_S>();
+    warm_type<GGML_TYPE_IQ2_XS>();
     warm_type<GGML_TYPE_IQ4_XS>(); warm_type<GGML_TYPE_IQ4_NL>();
+    warm_type<GGML_TYPE_Q2_K>(); warm_type<GGML_TYPE_Q3_K>();
     warm_type<GGML_TYPE_Q4_K>(); warm_type<GGML_TYPE_Q5_K>(); warm_type<GGML_TYPE_Q6_K>();
     warm_type<GGML_TYPE_Q8_0>();
     warm_type<GGML_TYPE_IQ1_S>(); warm_type<GGML_TYPE_IQ2_XXS>();
-    mmq_quant_d4_k<false><<<1, 128>>>(nullptr, nullptr, 0, 0, 0); mmq_quant_d4_k<true><<<1, 128>>>(nullptr, nullptr, 0, 0, 0);  // k = 0: returns at once, loads the quantizer
+    mmq_quant_d4_k<0><<<1, 128>>>(nullptr, nullptr, 0, 0, 0);
+    mmq_quant_d4_k<1><<<1, 128>>>(nullptr, nullptr, 0, 0, 0);
+    mmq_quant_d4_k<2><<<1, 128>>>(nullptr, nullptr, 0, 0, 0);  // k = 0: returns at once, loads the quantizer
     cudaDeviceSynchronize(); cudaGetLastError(); cudaMemGetInfo(&f1, &tot);
     return f0 > f1 ? f0 - f1 : 0;
 }
 
-// fmt: u4h_matvec_k's FMT (4 IQ3_S, 5 IQ3_XXS, 8 IQ2_XXS, 10 IQ2_S, 11 IQ1_S, 13 IQ4_XS, 14 IQ4_NL). rows / k per slot, slot z's rows at z * rows of the bank. yq: mmq_quantize_act
+// fmt: u4h_matvec_k's FMT (1 Q4_K, 2 Q3_K, 4 IQ3_S, 5 IQ3_XXS, 6 Q5_K, 7 Q6_K, 8 IQ2_XXS, 9 IQ2_XS, 10 IQ2_S, 11 IQ1_S,
+// 12 Q2_K, 13 IQ4_XS, 14 IQ4_NL, 18 Q8_0). rows / k per slot, slot z's rows at z * rows of the bank. yq: mmq_quantize_act
 // of ny input rows; column j of slot z reads row groups[z cap + j] / div and writes y[groups[z cap + j] * rows + r].
 // counts_host: the slots' column counts (the launch lists only the tiles that hold columns); tiles: a device buffer of
 // at least mmq_max_tiles(cap, slots) int2.
@@ -131,7 +154,9 @@ bool mmq_supports(int fmt, int k) {
     // unwritten (V100 + UD-IQ4_XS: garbage from layer 0), so the callers take their Volta / SIMT paths there
     if (!tqllm::has_mma_m16n8()) return false;
     const int qk = (fmt == 14 || fmt == 18) ? 32 : 256;
-    return (fmt == 1 || fmt == 4 || fmt == 5 || fmt == 6 || fmt == 7 || fmt == 8 || fmt == 10 || fmt == 11 || fmt == 13 || fmt == 14 || fmt == 18) && k % qk == 0 && k % QK8_1_MMQ == 0;
+    return (fmt == 1 || fmt == 2 || fmt == 4 || fmt == 5 || fmt == 6 || fmt == 7 || fmt == 8 || fmt == 9 ||
+            fmt == 10 || fmt == 11 || fmt == 12 || fmt == 13 || fmt == 14 || fmt == 18) &&
+           k % qk == 0 && k % QK8_1_MMQ == 0;
 }
 __global__ void mmq_scatter_resident_k(const int * __restrict__ routed, int total_assigns,
                                          const int * __restrict__ slot_of, int experts, int cap,
@@ -207,13 +232,16 @@ bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tile
     ggml_type type; int qk;
     switch (fmt) {
         case 1: type = GGML_TYPE_Q4_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q4_K>::qk; break;
+        case 2: type = GGML_TYPE_Q3_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q3_K>::qk; break;
         case 4: type = GGML_TYPE_IQ3_S; qk = ggml_cuda_type_traits<GGML_TYPE_IQ3_S>::qk; break;
         case 5: type = GGML_TYPE_IQ3_XXS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ3_XXS>::qk; break;
         case 6: type = GGML_TYPE_Q5_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q5_K>::qk; break;
         case 7: type = GGML_TYPE_Q6_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q6_K>::qk; break;
         case 8: type = GGML_TYPE_IQ2_XXS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ2_XXS>::qk; break;
+        case 9: type = GGML_TYPE_IQ2_XS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ2_XS>::qk; break;
         case 10: type = GGML_TYPE_IQ2_S; qk = ggml_cuda_type_traits<GGML_TYPE_IQ2_S>::qk; break;
         case 11: type = GGML_TYPE_IQ1_S; qk = ggml_cuda_type_traits<GGML_TYPE_IQ1_S>::qk; break;
+        case 12: type = GGML_TYPE_Q2_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q2_K>::qk; break;
         case 13: type = GGML_TYPE_IQ4_XS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ4_XS>::qk; break;
         case 14: type = GGML_TYPE_IQ4_NL; qk = ggml_cuda_type_traits<GGML_TYPE_IQ4_NL>::qk; break;
         case 18: type = GGML_TYPE_Q8_0; qk = ggml_cuda_type_traits<GGML_TYPE_Q8_0>::qk; break;
@@ -233,10 +261,13 @@ bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tile
         case GGML_TYPE_IQ3_S: mmqx::run_type<GGML_TYPE_IQ3_S>(r, s); break;
         case GGML_TYPE_IQ3_XXS: mmqx::run_type<GGML_TYPE_IQ3_XXS>(r, s); break;
         case GGML_TYPE_IQ2_S: mmqx::run_type<GGML_TYPE_IQ2_S>(r, s); break;
+        case GGML_TYPE_IQ2_XS: mmqx::run_type<GGML_TYPE_IQ2_XS>(r, s); break;
         case GGML_TYPE_IQ2_XXS: mmqx::run_type<GGML_TYPE_IQ2_XXS>(r, s); break;
         case GGML_TYPE_IQ1_S: mmqx::run_type<GGML_TYPE_IQ1_S>(r, s); break;
         case GGML_TYPE_IQ4_XS: mmqx::run_type<GGML_TYPE_IQ4_XS>(r, s); break;
         case GGML_TYPE_IQ4_NL: mmqx::run_type<GGML_TYPE_IQ4_NL>(r, s); break;
+        case GGML_TYPE_Q2_K: mmqx::run_type<GGML_TYPE_Q2_K>(r, s); break;
+        case GGML_TYPE_Q3_K: mmqx::run_type<GGML_TYPE_Q3_K>(r, s); break;
         case GGML_TYPE_Q4_K: mmqx::run_type<GGML_TYPE_Q4_K>(r, s); break;
         case GGML_TYPE_Q5_K: mmqx::run_type<GGML_TYPE_Q5_K>(r, s); break;
         case GGML_TYPE_Q6_K: mmqx::run_type<GGML_TYPE_Q6_K>(r, s); break;

@@ -69,7 +69,21 @@ static void run(uint32_t type, int rows, int cols, bool per_expert, const std::v
     std::vector<char> raw(size_t(experts) * rows * cols / elems * bytes);
     for (auto & b : raw) b = char(rng());
     const auto half = __float2half_rn(0.02f);
-    for (size_t b = 0; b < raw.size(); b += bytes) std::memcpy(raw.data() + b, &half, 2);  // sane d at block start
+    for (size_t b = 0; b < raw.size(); b += bytes) {
+        if (type == GGML_IQ1_M) {  // FP16 d scattered over top nibbles of scales[0..3] at offset 48
+            uint16_t hu = 0; std::memcpy(&hu, &half, 2);
+            uint16_t sc[4]; std::memcpy(sc, raw.data() + b + 48, 8);
+            for (int j = 0; j < 4; ++j) sc[j] = uint16_t((sc[j] & 0x0FFFu) | (((hu >> (4 * j)) & 0xFu) << 12));
+            std::memcpy(raw.data() + b + 48, sc, 8);
+        } else if (type == GGML_Q2_K) {
+            std::memcpy(raw.data() + b + 80, &half, 2);
+            std::memcpy(raw.data() + b + 82, &half, 2);
+        } else if (type == GGML_Q3_K) {
+            std::memcpy(raw.data() + b + 108, &half, 2);
+        } else {
+            std::memcpy(raw.data() + b, &half, 2);  // sane d at block start
+        }
+    }
     std::vector<std::unique_ptr<Device<char>>> owned;
     Upload up = [&](const void * h, size_t nb) { owned.push_back(std::make_unique<Device<char>>(nb)); check(cudaMemcpy(owned.back()->p, h, nb, cudaMemcpyHostToDevice)); return (const void *)owned.back()->p; };
     const auto * format = weight_format(type); require(format, "format");
@@ -232,6 +246,9 @@ int main() {
             run(GGML_IQ1_S, 24, 256, pe);          // fmt 11 dedup (Udq): DS41 / MiniMax experts
             run(GGML_IQ1_S, 24, 2560, pe, heavy());
             run(GGML_IQ1_S, 40, 256, pe, many());
+            run(GGML_IQ1_M, 24, 256, pe);          // fmt 17 dedup (Udq): IQ1_M experts
+            run(GGML_IQ1_M, 24, 2560, pe, heavy());
+            run(GGML_IQ1_M, 40, 256, pe, many());
             run(GGML_IQ4_NL, 40, 640, pe, heavy());
             run(GGML_Q4_1, 40, 2560, pe, heavy());
             run(GGML_IQ3_S, 40, 2560, pe, skipped());  // the Flash-Next experts' format

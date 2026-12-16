@@ -458,8 +458,8 @@ if(TQLLM_CUDA)
     src/models/qwen/qwen4exp/qwen4exp_gemv_r16b.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu src/models/qwen/qwen4exp/qwen4exp_qsa.cu src/models/qwen/qwen4exp/qwen4exp_qsa_gather.cu src/models/qwen/qwen4exp/qwen4exp_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu src/models/qwen/qwen35/attention.cu src/core/attn_volta.cu src/core/attn_volta_prefill.cu src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu src/models/qwen/qwen35/readout_lse.cu
     src/spec/dflash.cu src/spec/dflash2_drafter.cpp src/spec/dspine.cu src/spec/suffix_copy.cpp src/vision/vision.cpp src/vision/vision_ds41.cpp src/vision/vision.cu
-    src/core/fp8_gemm.cu src/core/int8_gemm.cu src/experts/mmq_experts.cu src/experts/mmq_experts_iq3.cu src/experts/mmq_experts_iq2.cu
-    src/experts/mmq_experts_iq4.cu src/experts/mmq_experts_k4.cu src/experts/mmq_experts_k6.cu src/experts/mmq_experts_iq1_q8.cu src/experts/mmq_runtime.cpp src/models/inkling2/loop/inkling2_attention.cu src/models/inkling2/loop/inkling2_prompt_attn.cu
+    src/core/fp8_gemm.cu src/core/int8_gemm.cu src/experts/mmq_experts.cu src/experts/mmq_experts_iq3.cu src/experts/mmq_experts_iq2.cu src/experts/mmq_experts_iq2xs.cu
+    src/experts/mmq_experts_iq4.cu src/experts/mmq_experts_k2.cu src/experts/mmq_experts_k3.cu src/experts/mmq_experts_k4.cu src/experts/mmq_experts_k6.cu src/experts/mmq_experts_iq1_q8.cu src/experts/mmq_runtime.cpp src/models/inkling2/loop/inkling2_attention.cu src/models/inkling2/loop/inkling2_prompt_attn.cu
     src/models/inkling2/loop/inkling2_model.cpp src/models/inkling2/loop/inkling2_kernels.cu src/models/inkling2/loop/inkling2_expert_dedup.cu
     src/models/inkling2/loop/inkling2_expert_rows.cu src/models/inkling2/loop/inkling2_grouped.cu
     src/models/inkling2/loop/inkling2_mtp.cu src/models/inkling2/loop/inkling2_dflash2.cu src/models/inkling2/loop/inkling2_engine.cpp
@@ -543,8 +543,8 @@ if(TQLLM_CUDA)
   target_include_directories(tqllm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   # llama.cpp's MMQ (MIT, third_party/ggml_mmq): its ggml headers and llama.cpp's compile flags for this unit only
   # (-use_fast_math as upstream; the fused SwiGLU epilogue uses explicit precise intrinsics, so it matches qwen4exp.cu)
-  set_source_files_properties(src/experts/mmq_experts.cu src/experts/mmq_experts_iq3.cu src/experts/mmq_experts_iq2.cu
-    src/experts/mmq_experts_iq4.cu src/experts/mmq_experts_k4.cu src/experts/mmq_experts_k6.cu src/experts/mmq_experts_iq1_q8.cu PROPERTIES
+  set_source_files_properties(src/experts/mmq_experts.cu src/experts/mmq_experts_iq3.cu src/experts/mmq_experts_iq2.cu src/experts/mmq_experts_iq2xs.cu
+    src/experts/mmq_experts_iq4.cu src/experts/mmq_experts_k2.cu src/experts/mmq_experts_k3.cu src/experts/mmq_experts_k4.cu src/experts/mmq_experts_k6.cu src/experts/mmq_experts_iq1_q8.cu PROPERTIES
     INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml_mmq/ggml
     COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;-use_fast_math>")
   target_compile_definitions(tqrun PRIVATE TQLLM_HAS_CUDA=1)

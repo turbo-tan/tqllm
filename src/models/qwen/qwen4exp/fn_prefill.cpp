@@ -243,7 +243,6 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     if (bank_can_hold_all && !borrowed && !needs_stage && !pf_int8 && !tqllm::debug_cstr("pf_mmq_check") &&
         n <= 8192 && tqllm::has_mma_m16n8()) {
         const Mat bm0 = cache.bank_mat(layer, 0), bm1 = cache.bank_mat(layer, 1), bm2 = cache.bank_mat(layer, 2);
-        auto ds4_id = [](int fmt) { return fmt == 1 || fmt == 6 || fmt == 11; };
         const bool all_a8 = a8_experts && bm0.fmt && bm1.fmt && bm2.fmt &&
             bm0.fmt->has_expert_a8() && bm1.fmt->has_expert_a8() && bm2.fmt->has_expert_a8();
         const bool all_nvf4 = !all_a8 && tqllm_cuda::nvfp4_mma_available() &&
@@ -255,7 +254,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
             tqllm_cuda::mmq_supports(bm0.fmt->u4h_id(), bm0.cols) &&
             tqllm_cuda::mmq_supports(bm1.fmt->u4h_id(), bm1.cols) &&
             tqllm_cuda::mmq_supports(bm2.fmt->u4h_id(), bm2.cols) &&
-            ds4_id(bm1.fmt->u4h_id()) == ds4_id(bm0.fmt->u4h_id());
+            tqllm_cuda::mmq_act_layout(bm1.fmt->u4h_id()) == tqllm_cuda::mmq_act_layout(bm0.fmt->u4h_id());
         if (all_mmq || all_a8 || all_nvf4) {
             static std::vector<int> slot_of;
             if (cache.full_bank(layer, slot_of)) {
@@ -371,8 +370,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     // the rest. Gate/up read the layer's tokens quantised once; the down input is quantised per pass into pf_eg (dead
     // after the swiglu: the next pass rewrites its own gate rows first).
     auto mmq_on = [&](const Mat & mm) { return tqllm_cuda::mmq_supports(mm.fmt->u4h_id(), mm.cols); };
-    auto mmq_ds4 = [](int fmt) { return fmt == 1 || fmt == 6 || fmt == 11; };
-    const bool gu_ds4 = mmq_ds4(cache.bank_mat(layer, 0).fmt->u4h_id());
+    const int gu_layout = tqllm_cuda::mmq_act_layout(cache.bank_mat(layer, 0).fmt->u4h_id());
     // the q8_1 tiles of the gate/up input and the tile lists live in the prefill arena: the dense part handed it back
     const bool nvfp4_mma_on = tqllm_cuda::nvfp4_mma_available() &&
         cache.bank_mat(layer, 0).fmt && cache.bank_mat(layer, 0).fmt->u4h_id() == 16 &&
@@ -402,7 +400,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         if (gpu_resident_pass) nt = std::max<size_t>(1, size_t(tqllm_cuda::mmq_device_tiles_bound(A, E, 8)));
         else for (const auto & ps : passes) nt = std::max(nt, size_t(tqllm_cuda::mmq_max_tiles(ps.cap, ps.W)));
         pf_mq = std::make_unique<Device<uint8_t>>(tqllm_cuda::mmq_act_bytes(n, h)); pf_tiles = std::make_unique<Device<int2>>(nt);
-        tqllm_cuda::mmq_quantize_act(pf_xr->p, n, h, pf_mq ? pf_mq->p : nullptr, nullptr, gu_ds4);
+        tqllm_cuda::mmq_quantize_act(pf_xr->p, n, h, pf_mq ? pf_mq->p : nullptr, nullptr, gu_layout);
     }
     static int mmq_checks = tqllm::debug_cstr("pf_mmq_check") ? std::atoi(tqllm::debug_cstr("pf_mmq_check")) : 0;
     auto gemm_mmq = [&](const Mat & mm, const void * yq, int ny, int div, __nv_bfloat16 * y, int rows, const Pass & ps,
@@ -410,7 +408,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         if (!need_mmq) return false;
         const int id = fmt_override >= 0 ? fmt_override : mm.fmt->u4h_id();
         if (!tqllm_cuda::mmq_supports(id, mm.cols)) return false;
-        if (div > 1 && mmq_ds4(id) != gu_ds4) return false;
+        if (div > 1 && tqllm_cuda::mmq_act_layout(id) != gu_layout) return false;
         const bool ok = tqllm_cuda::mmq_expert_gemm(id, static_cast<const uint8_t *>(mm.p), mm.aux, fmt_override < 0 && cp.run.tile_experts && tqllm_cuda::tiled_block_bytes(id),
                                            rows, mm.cols, pf_idx->p + ps.at, gpu_resident_pass ? nullptr : (st.idx_host + ps.at), pf_idx->p + ps.at + ps.W, ps.cap, ps.W,
                                            div, yq, ny, y, pf_tiles->p, int(pf_tiles->count), nullptr, gate, act, gpu_resident_pass ? A : 0);
@@ -509,7 +507,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
             static_assert(sizeof(__nv_bfloat16) == 2, "pf_eg holds the down q8_1 tiles");
             require(tqllm_cuda::mmq_act_bytes(A, ff) <= size_t(A) * ff * 2, "layer-major MMQ: down tiles larger than pf_eg");
             tqllm_cuda::mmq_quantize_act_rows(pf_ax->p, A, ff, pf_idx->p + ps.at + ps.W, pf_idx->p + ps.at, ps.cap, ps.W, pf_eg->p, nullptr,
-                                              mmq_ds4(m[2].fmt->u4h_id()));
+                                              tqllm_cuda::mmq_act_layout(m[2].fmt->u4h_id()));
             require(gemm_mmq(m[2], pf_eg->p, A, 1, pf_ed->p, h, ps, nullptr, nullptr, -1), "layer-major MMQ: down GEMM failed");
             return;
         }

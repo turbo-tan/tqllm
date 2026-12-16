@@ -708,7 +708,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     const int dfid = dm.fmt ? dm.fmt->gemm_f32_id() : -1;
                     const bool all_mmq = pf.mq_x && pf.mq_a &&
                                          mmq_supports(gfid, H) && mmq_supports(ufid, H) && mmq_supports(dfid, F) &&
-                                         mmq_needs_ds4(gfid) == mmq_needs_ds4(ufid);
+                                         mmq_act_layout(gfid) == mmq_act_layout(ufid);
                     const int tb_min = mmq_device_tiles_bound(int(total_asg), E, 8);
                     if (all_mmq && tb_min <= pf.tiles_cap) {
                         const uint64_t sig = bank->bank_gen(local_layer);
@@ -733,7 +733,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                         pf.ensure_groups(0, group_ints);
                         mmq_build_resident_pass(pf.ids, int(total_asg), static_cast<const int *>(ent.dev.get()), E, n,
                                                 pf.d_counts[0], pf.d_groups[0], s());
-                        mmq_quantize_act(pf.xh, n, H, pf.mq_x, s(), mmq_needs_ds4(gfid));
+                        mmq_quantize_act(pf.xh, n, H, pf.mq_x, s(), mmq_act_layout(gfid));
                         const bool ok_g = mmq_expert_gemm(gfid, static_cast<const uint8_t *>(gm.p), gm.aux, tiled_experts && tiled_block_bytes(gfid) > 0, F, H,
                                                           pf.d_counts[0], nullptr, pf.d_groups[0], n, E, K, pf.mq_x, n,
                                                           pf.batch_gate_b, pf.d_tiles, pf.tiles_cap, s(), nullptr, nullptr, int(total_asg));
@@ -742,7 +742,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                                                   pf.batch_up_b, pf.d_tiles, pf.tiles_cap, s(), pf.batch_gate_b, pf.batch_act, int(total_asg), limit);
                         if (!ok_u)
                             throw std::runtime_error("deepseek41: full-bank MMQ gate/up GEMM failed");
-                        mmq_quantize_act(pf.batch_act, int(total_asg), F, pf.mq_a, s(), mmq_needs_ds4(dfid));
+                        mmq_quantize_act(pf.batch_act, int(total_asg), F, pf.mq_a, s(), mmq_act_layout(dfid));
                         if (!mmq_expert_gemm(dfid, static_cast<const uint8_t *>(dm.p), dm.aux, tiled_experts && tiled_block_bytes(dfid) > 0, H, F,
                                              pf.d_counts[0], nullptr, pf.d_groups[0], n, E, 1, pf.mq_a, int(total_asg),
                                              pf.down_b, pf.d_tiles, pf.tiles_cap, s(), nullptr, nullptr, int(total_asg)))
@@ -978,9 +978,9 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                                 float fuse_clamp = 0.f) -> bool {
                                 const int fid = m.fmt->gemm_f32_id();
                                 if (yq && mmq_supports(fid, cols)) {
-                                    const int mode = mmq_needs_ds4(fid) ? 1 : 0;
+                                    const int mode = mmq_act_layout(fid);
                                     if (q_mode != mode) {
-                                        mmq_quantize_act(xin, a_batch, cols, yq, s(), mode != 0);
+                                        mmq_quantize_act(xin, a_batch, cols, yq, s(), mode);
                                         q_mode = mode;
                                     }
                                     if (!mmq_expert_gemm(fid, static_cast<const uint8_t *>(m.p), m.aux, tiled_experts && tiled_block_bytes(fid) > 0, rows, cols,

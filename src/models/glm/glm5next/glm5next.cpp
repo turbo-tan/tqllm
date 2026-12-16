@@ -1561,7 +1561,7 @@ private:
         // a projection takes MMQ when its format has it, else the format's own grouped expert GEMM (K4: Q4_K layers)
         auto run_proj = [&](const Mat & m, int fid, int rows, const __half * x, int nx, bool per_slot, bf16 * y, void * yq, bool & quantised) {
             if (tqllm_cuda::mmq_supports(fid, m.cols)) {
-                if (!quantised) { tqllm_cuda::mmq_quantize_act(x, nx, m.cols, yq, stream_, fid == 11); quantised = true; }
+                if (!quantised) { tqllm_cuda::mmq_quantize_act(x, nx, m.cols, yq, stream_, tqllm_cuda::mmq_act_layout(fid)); quantised = true; }
                 mmq(m, fid, rows, yq, nx, per_slot ? 1 : topk_, y);
                 return;
             }

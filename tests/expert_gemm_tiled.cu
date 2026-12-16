@@ -63,6 +63,15 @@ static void run(uint32_t type, int rows, int cols, bool per_expert) {
             std::memcpy(raw.data() + b + 48, sc, 8);
             continue;
         }
+        if (type == GGML_Q2_K) {  // scales[16], qs[64], d (fp16), dmin (fp16) at offsets 80 / 82
+            std::memcpy(raw.data() + b + 80, &half, 2);
+            std::memcpy(raw.data() + b + 82, &half, 2);
+            continue;
+        }
+        if (type == GGML_Q3_K) {  // hmask[32], qs[64], scales[12], d (fp16) at offset 108
+            std::memcpy(raw.data() + b + 108, &half, 2);
+            continue;
+        }
         std::memcpy(raw.data() + b, &half, 2);
         if (type == GGML_Q4_K) std::memcpy(raw.data() + b + 2, &half, 2);  // Q4_K: d and dmin are both FP16 scales
     }
@@ -102,20 +111,21 @@ static void run(uint32_t type, int rows, int cols, bool per_expert) {
     const double rel = std::sqrt(num / std::max(den, 1e-30));
     require(rel < 1e-2, std::string(m.fmt->name()) + ": grouped GEMM vs dedup rel err " + std::to_string(rel));
     double rel_mmq = -1;
+    std::vector<__nv_bfloat16> mq_plain;
     if (tqllm_cuda::mmq_supports(m.fmt->gemm_f32_id(), cols)) {  // int8 tensor-core path (MMQ on the bank), per format
         const int fid = m.fmt->gemm_f32_id(), ny = per_expert ? A : n;
         Device<uint8_t> yq(tqllm_cuda::mmq_act_bytes(ny, cols)); Device<int2> tiles(tqllm_cuda::mmq_max_tiles(cap, experts));
         Device<__nv_bfloat16> ym(size_t(A) * rows);
-        tqllm_cuda::mmq_quantize_act(dx.p, ny, cols, yq.p, nullptr, fid == 1 || fid == 6 || fid == 11);
+        tqllm_cuda::mmq_quantize_act(dx.p, ny, cols, yq.p, nullptr, tqllm_cuda::mmq_act_layout(fid));
         require(tqllm_cuda::mmq_expert_gemm(fid, static_cast<const uint8_t *>(m.p), m.aux, false, rows, cols, dcnt.p, cnt.data(), dgrp.p, cap,
                                             experts, per_expert ? 1 : topk, yq.p, ny, ym.p, tiles.p, tqllm_cuda::mmq_max_tiles(cap, experts), nullptr, nullptr, nullptr),
                 std::string(m.fmt->name()) + ": MMQ refused");
         check(cudaDeviceSynchronize());
-        const auto mq = ym.get(size_t(A) * rows);
+        mq_plain = ym.get(size_t(A) * rows);
         double nm = 0;
-        for (size_t i = 0; i < d.size(); ++i) { const double e = bf(mq[i]) - bf(g[i]); nm += e * e; }
+        for (size_t i = 0; i < d.size(); ++i) { const double e = bf(mq_plain[i]) - bf(g[i]); nm += e * e; }
         rel_mmq = std::sqrt(nm / std::max(den, 1e-30));
-        if (!(rel_mmq < 3e-2)) for (int i = 0; i < 4; ++i) std::printf("  [%d] mmq %g grouped %g\n", i, bf(mq[i]), bf(g[i]));
+        if (!(rel_mmq < 3e-2)) for (int i = 0; i < 4; ++i) std::printf("  [%d] mmq %g grouped %g\n", i, bf(mq_plain[i]), bf(g[i]));
         require(rel_mmq < 3e-2, std::string(m.fmt->name()) + ": MMQ vs grouped GEMM rel err " + std::to_string(rel_mmq));
     }
 
@@ -146,6 +156,19 @@ static void run(uint32_t type, int rows, int cols, bool per_expert) {
                 std::string(m.fmt->name()) + (tiled ? ": tiled" : ": plain (untiled) bank under the tiled flag:") + " grouped GEMM differs from plain");
         require(std::memcmp(mvt.data(), mv.data(), mv.size() * sizeof(mv[0])) == 0,
                 std::string(m.fmt->name()) + (tiled ? ": tiled" : ": plain (untiled) bank under the tiled flag:") + " expert matvec differs from plain");
+        if (tiled && !mq_plain.empty()) {
+            const int fid = m.fmt->gemm_f32_id(), ny = per_expert ? A : n;
+            Device<uint8_t> yq(tqllm_cuda::mmq_act_bytes(ny, cols)); Device<int2> tiles(tqllm_cuda::mmq_max_tiles(cap, experts));
+            Device<__nv_bfloat16> ymt_mmq(size_t(A) * rows);
+            tqllm_cuda::mmq_quantize_act(dx.p, ny, cols, yq.p, nullptr, tqllm_cuda::mmq_act_layout(fid));
+            require(tqllm_cuda::mmq_expert_gemm(fid, static_cast<const uint8_t *>(mt.p), mt.aux, true, rows, cols, dcnt.p, cnt.data(), dgrp.p, cap,
+                                                experts, per_expert ? 1 : topk, yq.p, ny, ymt_mmq.p, tiles.p, tqllm_cuda::mmq_max_tiles(cap, experts), nullptr, nullptr, nullptr),
+                    std::string(m.fmt->name()) + ": tiled MMQ refused");
+            check(cudaDeviceSynchronize());
+            const auto mq_tiled = ymt_mmq.get(size_t(A) * rows);
+            require(std::memcmp(mq_tiled.data(), mq_plain.data(), mq_plain.size() * sizeof(mq_plain[0])) == 0,
+                    std::string(m.fmt->name()) + ": tiled MMQ differs from plain MMQ");
+        }
     }
     std::printf("expert gemm %s (u4h %d) rows %d cols %d per_expert %d: rel err vs dedup %.2e%s", m.fmt->name(), m.fmt->u4h_id(),
                 rows, cols, per_expert, rel, tiled ? ", tiled bit-identical" : ", plain under the tiled flag bit-identical");
@@ -165,7 +188,12 @@ int main() {
             run(GGML_IQ1_S, 64, 512, pe);    // MiniMax-M3.1-Flash experts (layers 8-54), batched prefill
             run(GGML_IQ1_M, 64, 512, pe);    // GSQ-RCO low-bit routed experts (blk.1 IQ1_M)
             run(GGML_IQ2_XXS, 64, 512, pe);  // MiniMax experts (layers 3-7, 55-59); Flash-Next GSQ-RCO gate/up
-            run(GGML_IQ2_XS, 64, 512, pe);   // Flash-Next GSQ-RCO gate/up (layers 0, 2, 4, 5, 9, ...)
+            run(GGML_IQ2_XS, 64, 512, pe);   // Flash-Next GSQ-RCO / DS41 gate/up (fallback=true)
+            run(GGML_IQ2_XS, 128, 512, pe);  // IQ2_XS MMQ fast path (rows % 128 == 0)
+            run(GGML_Q2_K, 64, 512, pe);     // Q2_K MMQ D2S6 (fallback=true)
+            run(GGML_Q2_K, 128, 512, pe);    // Q2_K MMQ D2S6 fast path (rows % 128 == 0)
+            run(GGML_Q3_K, 64, 512, pe);     // Q3_K MMQ D4 (fallback=true)
+            run(GGML_Q3_K, 128, 512, pe);    // Q3_K MMQ D4 fast path (rows % 128 == 0)
             run(GGML_Q4_K, 64, 512, pe);
             run(GGML_Q5_0, 64, 512, pe);     // Q5_0 -> I8H (15), scale per 16, tiled
             run(GGML_Q8_0, 64, 512, pe);     // Q8_0 -> Q8E (18), scale per 32, tiled
