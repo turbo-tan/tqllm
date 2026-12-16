@@ -1,16 +1,22 @@
 #include "ds41_cuda_impl.hpp"
 
+#include "common_kernels.cuh"
 #include "device_caps.hpp"
 #include "ds41_kernels.cuh"
 #include "graph_capture.hpp"
 #include "moe_common.cuh"
 #include "prefill_observer.hpp"
+#include "quant_kernels.cuh"
+#include "stacked_experts.hpp"
 #include "tp_comm.hpp"
 
 #include <algorithm>
 #include <numeric>
 
 namespace tqllm {
+static_assert(kDs41VerifyDedupCols == tqllm_cuda::kDedupCols &&
+              kDs41VerifyDedupStride == tqllm_cuda::kDedupStride,
+              "DS41 verify dedup constants must match CUDA kDedupCols/kDedupStride");
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -77,6 +83,7 @@ void Ds41Cuda::validate(const uint32_t *ids, uint32_t pos, size_t n) const {
 
 uint32_t Ds41Cuda::step(uint32_t id, uint32_t pos, bool sample, float *capture) {
     validate(&id, pos, 1);
+    verify_pending = VerifyPending{};
     if (host_tier && !host_tier_fitted_once) {
         try {
             fit_host_tier_for_request(0);
@@ -94,8 +101,38 @@ uint32_t Ds41Cuda::step(uint32_t id, uint32_t pos, bool sample, float *capture) 
     return next;
 }
 
+void Ds41Cuda::verify(const uint32_t *tokens, int n, uint32_t pos, uint32_t *next) {
+    if (!tokens || !next || n < 1 || n > kDs41VerifyMax)
+        throw std::invalid_argument("deepseek41: verify requires 1.." + std::to_string(kDs41VerifyMax) + " tokens");
+    if (!ds41_can_verify_tokens(n, ring_rows, cfg.sliding_window))
+        throw std::invalid_argument("deepseek41: context too small for safe multi-token verify rollback");
+    validate(tokens, pos, size_t(n));
+    if (host_tier && !host_tier_fitted_once) {
+        try {
+            fit_host_tier_for_request(0);
+        } catch (...) {
+            Ds41PrefillBorrow empty{};
+            fail_prefill_setup(empty);
+            throw;
+        }
+    }
+    first_logits_ready = false;
+    if (!prof.on) {
+        forward_verify(tokens, int(pos), n, next, /*client=*/false);
+        return;
+    }
+    prof.begin_chunk(cache_stats());
+    forward_verify(tokens, int(pos), n, next, /*client=*/false);
+    prof.end_chunk(tp ? tp->rank() : 0, -1, int(pos), n, cache_stats());
+}
+
+void Ds41Cuda::commit(int k) {
+    commit_verify(k);
+}
+
 bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     validate(ids.data(), pos, ids.size());
+    verify_pending = VerifyPending{};
     try {
         const int engram_w = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
         const size_t win = use_layer_major(ids.size()) ? std::min<size_t>(ids.size(), size_t(pf_window)) : size_t(chunk);
@@ -167,13 +204,25 @@ void Ds41Cuda::spec_abort(int) {
     }
     generated.clear();
     cached_tokens.clear();
+    copy_idx.reset();
+    verify_pending = VerifyPending{};
+    spec_steps = spec_drafted = spec_accepted = 0;
+    spec_reject_streak = 0;
     first_logits_ready = false;
     valid = false;
 }
 
-void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) {
+void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t limit, int drafts) {
     if (ids.empty()) throw std::invalid_argument("deepseek41: empty prompt");
     validate(ids.data(), 0, ids.size());
+    verify_pending = VerifyPending{};
+    spec_steps = spec_drafted = spec_accepted = 0;
+    spec_reject_streak = 0;
+    spec_draft_limit = drafts < 0 ? 0
+                     : drafts == 0 ? default_suffix_draft
+                     : std::min(drafts, kDs41VerifyMax - 1);
+    copy_idx.reset();
+    if (spec_draft_limit > 0) copy_idx.append(ids.data(), ids.size());
     if (pf_session.active) {
         release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
         pf_session = Ds41PrefillSession{};
@@ -265,7 +314,10 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     if (!is_last) return true;
 
     first_logits_ready = scores != nullptr;
-    if (generation_limit && (ignore_eos || pending_token != eos())) generated.push_back(pending_token);
+    if (generation_limit && (ignore_eos || pending_token != eos())) {
+        generated.push_back(pending_token);
+        if (spec_draft_limit > 0) copy_idx.append(pending_token);
+    }
     Ds41PrefillSession done = std::move(pf_session);
     pf_session = Ds41PrefillSession{};
     // the first token goes out before the bank refill: the time to first token is the prefill's
@@ -293,8 +345,63 @@ void Ds41Cuda::spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int 
 bool Ds41Cuda::spec_advance() {
     if (generated.empty() || generated.size() >= generation_limit || position >= capacity) return false;
     if (!ignore_eos && pending_token == eos()) return false;
+    const size_t rem_gen = size_t(generation_limit) - generated.size();
+    const size_t rem_ctx = size_t(capacity - position);
+    int max_draft = 0;
+    if (spec_draft_limit > 0 && rem_gen > 1 && rem_ctx > 1) {
+        max_draft = int(std::min<size_t>({size_t(spec_draft_limit), rem_gen - 1, rem_ctx - 1}));
+        while (max_draft > 0 && !ds41_can_verify_tokens(1 + max_draft, ring_rows, cfg.sliding_window))
+            --max_draft;
+    }
+    std::vector<uint32_t> draft = max_draft > 0 ? copy_idx.propose(max_draft) : std::vector<uint32_t>{};
+    if (!draft.empty()) {
+        const int budget = ds41_suffix_draft_budget(copy_idx.last_match(), copy_idx.last_match_count(),
+                                                    copy_idx.last_consensus(), max_draft, spec_reject_streak);
+        if (budget <= 0) draft.clear();
+        else if (int(draft.size()) > budget) draft.resize(size_t(budget));
+    }
+    if (!draft.empty()) {
+        const int d = int(draft.size());
+        const int n = 1 + d;
+        uint32_t batch[kDs41VerifyMax];
+        uint32_t next_out[kDs41VerifyMax];
+        batch[0] = pending_token;
+        for (int i = 0; i < d; ++i) batch[1 + i] = draft[size_t(i)];
+        validate(batch, position, size_t(n));
+        first_logits_ready = false;
+        const uint32_t start_pos = position;
+        if (!prof.on) {
+            forward_verify(batch, int(start_pos), n, next_out, /*client=*/true);
+        } else {
+            prof.begin_chunk(cache_stats());
+            forward_verify(batch, int(start_pos), n, next_out, /*client=*/true);
+            prof.end_chunk(tp ? tp->rank() : 0, -1, int(start_pos), n, cache_stats());
+        }
+        int accepted = 0;
+        while (accepted < d && next_out[accepted] == draft[size_t(accepted)]) {
+            if (!ignore_eos && draft[size_t(accepted)] == eos()) break;
+            ++accepted;
+        }
+        commit_verify(1 + accepted);
+        ++spec_steps;
+        spec_drafted += uint64_t(d);
+        spec_accepted += uint64_t(accepted);
+        if (accepted > 0) spec_reject_streak = 0;
+        else ++spec_reject_streak;
+        for (int i = 0; i < accepted; ++i) {
+            generated.push_back(draft[size_t(i)]);
+            copy_idx.append(draft[size_t(i)]);
+        }
+        const uint32_t bonus = next_out[accepted];
+        pending_token = bonus;
+        if (!ignore_eos && bonus == eos()) return accepted > 0;
+        generated.push_back(bonus);
+        copy_idx.append(bonus);
+        return true;
+    }
     validate(&pending_token, position, 1);
     first_logits_ready = false;
+    ++spec_steps;
     if (!prof.on) {
         pending_token = forward(&pending_token, int(position), 1, true, nullptr, false, /*need_logits_on_rank0=*/false,
                                 /*client=*/true);
@@ -306,13 +413,15 @@ bool Ds41Cuda::spec_advance() {
     }
     if (!ignore_eos && pending_token == eos()) return false;
     generated.push_back(pending_token);
+    if (spec_draft_limit > 0) copy_idx.append(pending_token);
     return true;
 }
 
 std::vector<uint32_t> Ds41Cuda::spec_finish(uint64_t *stats) {
     if (stats) {
-        stats[0] = generated.empty() ? 0 : generated.size() - 1;
-        stats[1] = stats[2] = 0;
+        stats[0] = spec_steps;
+        stats[1] = spec_drafted;
+        stats[2] = spec_accepted;
         stats[3] = elapsed_us(prefill_done, Clock::now());
         stats[4] = prefill_us;
     }
@@ -511,6 +620,332 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
         };
         run_or_capture(dg.moe_hit, need_moe, [&] { dg.moe_sig = sig; std::copy_n(ptrs, 6, dg.moe_ptrs); }, moe_body, moe_body);
     }
+}
+
+void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h) {
+    using namespace tqllm_cuda;
+    const int H = cfg.hidden, F = cfg.ff_exp, K = cfg.n_experts_used;
+    const int total_asg = n * K;
+    const float limit = cfg.swiglu_clamp_exp[layer];
+    const float *shared_output = nullptr;
+
+    ds41_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(total_asg) * sizeof(int),
+                              cudaMemcpyDeviceToHost, s()), "reading verify routed experts");
+    ds41_check(cudaEventRecord(route_ev.get(), s()), "recording verify router event");
+
+    const __half *xh = x_h;
+    if (!xh) {
+        common::f32_to_half(x, expert_input, n * H, s());
+        xh = expert_input;
+    }
+    if (cfg.n_expert_shared) {
+        project_with_half_in(w.shared_gate.mat, x, xh, gate_f, n);
+        project_with_half_in(w.shared_up.mat, x, xh, up_f, n);
+        const int sh_w = F * cfg.n_expert_shared;
+        if (w.shared_down.mat.fmt && n <= w.shared_down.mat.fmt->max_matvec_cols() &&
+            size_t(n) * size_t(sh_w) <= input_half_elems) {
+            ds41_swiglu_clamp_f32_to_half(gate_f, up_f, input_half, n * sh_w, cfg.swiglu_clamp_shexp[layer], s());
+            project_with_half_in(w.shared_down.mat, nullptr, input_half, shared, n);
+        } else {
+            ds41_swiglu_clamp_f32_to_f32(gate_f, up_f, act_f, n * sh_w, cfg.swiglu_clamp_shexp[layer], s());
+            project(w.shared_down.mat, act_f, shared, n);
+        }
+        shared_output = shared;
+    }
+    ds41_check(cudaEventSynchronize(route_ev.get()), "waiting for verify routed experts");
+    lap(Ds41Prof::route);
+
+    const int local_layer = layer - lo;
+    const std::vector<int> req_ids(pinned_experts, pinned_experts + total_asg);
+    auto uniq = req_ids;
+    std::sort(uniq.begin(), uniq.end());
+    const int n_unique = int(std::unique(uniq.begin(), uniq.end()) - uniq.begin());
+    const int tier_cap = host_tier_layer_max_miss(local_layer);
+    const int wave_slots = tier_cap > 0 ? std::min(bank->slots(local_layer), tier_cap) : bank->slots(local_layer);
+
+    if (n_unique <= wave_slots) {
+        if (prof.on) {
+            prof.chunk.unique += uint64_t(n_unique);
+            prof.chunk.waves += 1;
+            prof.chunk.requested += uint64_t(n_unique);
+        }
+        const auto slots = route_trace.on
+            ? prepare_traced_experts(layer, pos, req_ids, false, n)
+            : bank->prepare_verify(local_layer, req_ids, n);
+        const auto g = bank->gate(), u = bank->up(), d = bank->down();
+        const bool can_dedup = g.fmt && u.fmt && d.fmt &&
+                               g.fmt->has_expert_dedup() && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup();
+        if (can_dedup) {
+            const auto dp = ds41_build_verify_dedup_maps(slots, bank->last_missed(), n, K);
+            if (dp.hit_asgs + dp.miss_asgs != total_asg)
+                throw std::logic_error("deepseek41: verify dedup plan does not cover every assignment");
+            const size_t gu_ints = dp.gu_map.size();
+            const size_t dn_ints = dp.dn_map.size();
+            std::copy(dp.gu_map.begin(), dp.gu_map.end(), pinned_dmap);
+            std::copy(dp.dn_map.begin(), dp.dn_map.end(), pinned_dmap + gu_ints);
+            ds41_check(cudaMemcpyAsync(verify_dmap, pinned_dmap, (gu_ints + dn_ints) * sizeof(int),
+                                      cudaMemcpyHostToDevice, s()), "uploading verify dedup maps");
+            const int *d_gu = verify_dmap;
+            const int *d_dn = verify_dmap + gu_ints;
+            const bool pair_dedup = (g.fmt == u.fmt);
+            auto run_phase = [&](int grp_off, int grp_cnt, int asg_off, int asg_cnt) {
+                if (grp_cnt <= 0) return;
+                const int *gu_p = d_gu + size_t(grp_off) * size_t(kDs41VerifyDedupStride);
+                const int *dn_p = d_dn + size_t(grp_off) * size_t(kDs41VerifyDedupStride);
+                if (pair_dedup) {
+                    g.fmt->expert_matvec_dedup2(g, u, xh, gate_b, up_b, F, gu_p, grp_cnt, s());
+                } else {
+                    g.fmt->expert_matvec_dedup(g, xh, gate_b, F, gu_p, grp_cnt, s());
+                    u.fmt->expert_matvec_dedup(u, xh, up_b, F, gu_p, grp_cnt, s());
+                }
+                if (asg_cnt > 0) {
+                    moe_common::swiglu_clamp_bf16(gate_b + size_t(asg_off) * F, up_b + size_t(asg_off) * F,
+                                                  expert_act + size_t(asg_off) * F, asg_cnt * F, limit, s());
+                }
+                d.fmt->expert_matvec_dedup(d, expert_act, down_b, H, dn_p, grp_cnt, s());
+            };
+            if (dp.hit_groups > 0 && dp.miss_groups > 0) {
+                run_phase(0, dp.hit_groups, 0, dp.hit_asgs);
+                bank->wait_misses();
+                lap(Ds41Prof::load);
+                run_phase(dp.hit_groups, dp.miss_groups, dp.hit_asgs, dp.miss_asgs);
+            } else {
+                if (dp.miss_groups > 0) bank->wait_misses();
+                lap(Ds41Prof::load);
+                run_phase(0, dp.hit_groups + dp.miss_groups, 0, dp.hit_asgs + dp.miss_asgs);
+            }
+            moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), n);
+            lap(Ds41Prof::expert);
+            return;
+        }
+        std::copy(slots.begin(), slots.end(), pinned_experts);
+        ds41_check(cudaMemcpyAsync(expert_ids, pinned_experts, slots.size() * sizeof(int),
+                                  cudaMemcpyHostToDevice, s()), "uploading verify expert slot IDs");
+        bank->wait_misses();
+        lap(Ds41Prof::load);
+        g.fmt->expert_matvec(g, xh, gate_b, F, expert_ids, n, K, false, s());
+        u.fmt->expert_matvec(u, xh, up_b, F, expert_ids, n, K, false, s());
+        moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, total_asg * F, limit, s());
+        d.fmt->expert_matvec(d, expert_act, down_b, H, expert_ids, n, K, true, s());
+        moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), n);
+        lap(Ds41Prof::expert);
+        return;
+    }
+
+    // Multi-wave fallback when bank/tier capacity is smaller than the verify batch's unique experts.
+    host_experts = req_ids;
+    const auto waves = stacked_expert_waves(host_experts, K, wave_slots);
+    if (prof.on) {
+        prof.chunk.unique += uint64_t(n_unique);
+        prof.chunk.waves += waves.size();
+        for (const auto &wave : waves) prof.chunk.requested += wave.ids.size();
+    }
+    for (const auto &wave : waves) {
+        const int first = wave.first, count = wave.tokens;
+        const auto begin = host_experts.begin() + first * K;
+        const auto slots = bank->prepare_verify(local_layer, {begin, begin + count * K}, count);
+        std::copy(slots.begin(), slots.end(), pinned_experts + first * K);
+        int *wave_ids = expert_ids + first * K;
+        ds41_check(cudaMemcpyAsync(wave_ids, pinned_experts + first * K, slots.size() * sizeof(int),
+                                  cudaMemcpyHostToDevice, s()), "uploading verify wave slot IDs");
+        bank->wait_misses();
+        lap(Ds41Prof::load);
+        const auto g = bank->gate(), u = bank->up(), d = bank->down();
+        g.fmt->expert_matvec(g, xh + size_t(first) * H, gate_b, F, wave_ids, count, K, false, s());
+        u.fmt->expert_matvec(u, xh + size_t(first) * H, up_b, F, wave_ids, count, K, false, s());
+        if (count * K * F > 0) moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, count * K * F, limit, s());
+        d.fmt->expert_matvec(d, expert_act, down_b, H, wave_ids, count, K, true, s());
+        moe_common::moe_sum(down_b, route_weights + first * K,
+                            shared_output ? shared_output + size_t(first) * H : nullptr,
+                            y + size_t(first) * H, K, H, s(), count);
+        lap(Ds41Prof::expert);
+    }
+}
+
+void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *next_out, bool client) {
+    using namespace tqllm_cuda;
+    require_usable();
+    const int H = cfg.hidden, hc = cfg.hc_mult;
+    valid = false;
+    verify_pending = VerifyPending{};
+    verify_pending.pos = uint32_t(pos);
+    verify_pending.n = n;
+    verify_pending.tokens.assign(ids, ids + n);
+    verify_pending.history_before = (pos == 0) ? std::vector<int32_t>{} : history;
+    struct RecordingGuard {
+        bool &flag;
+        explicit RecordingGuard(bool &f) : flag(f) { flag = true; }
+        ~RecordingGuard() { flag = false; }
+    } rec_guard{verify_recording};
+    auto fail = [&]() noexcept {
+        valid = false;
+        verify_pending = VerifyPending{};
+        cached_tokens.clear();
+        first_logits_ready = false;
+        if (tp) tp->shutdown();
+        const bool drained = drain_streams();
+        unusable = !drained || tp;
+    };
+    try {
+        if (pos == 0) history.clear();
+        if (lo == 0) {
+            int64_t rows[kDs41VerifyMax];
+            for (int t = 0; t < n; ++t) rows[t] = int64_t(ids[t]);
+            embedding.gather_f32(rows, size_t(n), pinned_embed, reference_quant);
+            for (int t = n - 1; t >= 0; --t)
+                for (int c = hc - 1; c >= 0; --c) {
+                    const size_t dst = size_t(t) * hc + c;
+                    if (dst != size_t(t)) std::copy_n(pinned_embed + size_t(t) * H, H, pinned_embed + dst * H);
+                }
+            ds41_check(cudaMemcpyAsync(h, pinned_embed, size_t(n) * hc * H * sizeof(float),
+                                      cudaMemcpyHostToDevice, s()), "uploading verify embeddings");
+            ds41_init_pre(pre, hc, n, s());
+            lap(Ds41Prof::embed);
+        } else {
+            const auto t_wait0 = Clock::now();
+            drip_refill_quietly(current_peer_drip_budget());
+            relay(incoming, false, pos, n);
+            const double dt_us = std::chrono::duration<double, std::micro>(Clock::now() - t_wait0).count();
+            if (dt_us > 10.0) last_relay_wait_us = last_relay_wait_us > 0.0 ? (0.75 * last_relay_wait_us + 0.25 * dt_us) : dt_us;
+            lap(Ds41Prof::relay_wait);
+        }
+        const std::vector<int64_t> hashes = advance_engram_hashes(ids, n);
+        for (int l = lo; l < hi; ++l) {
+            const auto &w = local[l - lo];
+            if (w.engram_gate) {
+                const int cols = cfg.engram_cols, count = n * cols;
+                const int eidx = cfg.engram_index(l);
+                const size_t engram_w = size_t(cols) * size_t(cfg.engram_head_dim);
+                float *ebuf = pinned_engram + size_t(eidx) * size_t(kDs41VerifyMax) * engram_w;
+                engram.gather_f32(hashes.data() + size_t(eidx) * count, size_t(count), ebuf, reference_quant);
+                ds41_check(cudaMemcpyAsync(engram_input, ebuf, size_t(n) * engram_w * sizeof(float),
+                                          cudaMemcpyHostToDevice, s()), "uploading verify Engram rows");
+                project(w.engram.mat, engram_input, engram_output, n);
+                ds41_engram_apply(h, engram_output, w.engram_gate, hc, H, cfg.rms_eps, n, s());
+                lap(Ds41Prof::embed);
+            }
+            const bool attn_ov = mhc_stream && w.attn.raw_f32();
+            prepare_into(w.attn, h, pre, x, mix, post, comb, n, attn_ov, expert_input);
+            attention(w, l, pos, n, expert_input);
+            if (attn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for verify mHC mixes");
+            ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
+            lap(Ds41Prof::attn);
+            const bool ffn_ov = mhc_stream && w.ffn.raw_f32();
+            prepare_into(w.ffn, h, pre, x, mix, post, comb, n, ffn_ov, expert_input);
+            moe(w, l, pos, n, /*is_prefill=*/false, expert_input);
+            if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for verify mHC mixes");
+            ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
+            lap(Ds41Prof::expert);
+        }
+        auto t_post_relay = Clock::time_point{};
+        if (hi < cfg.n_layer) {
+            relay(outgoing, true, pos, n);
+            lap(Ds41Prof::relay_send);
+            t_post_relay = Clock::now();
+            drip_refill_quietly(current_peer_drip_budget());
+        }
+        const bool use_sampling = client && samp.temperature > 0.f;
+        if (hi == cfg.n_layer) {
+            ds41_hc_pre(h, pre, x, hc, H, n, s());
+            const int head_step = (head.mat.fmt && head.mat.fmt->max_matvec_cols() > 0)
+                                      ? head.mat.fmt->max_matvec_cols()
+                                      : n;
+            const bool head_half = head.mat.fmt && head_step >= 1 && size_t(n) * size_t(H) <= input_half_elems;
+            common::rmsnorm(x, final_norm, x, head_half ? input_half : nullptr, H, cfg.rms_eps, s(), n);
+            for (int d = 0; d < n; d += head_step) {
+                const int nd = std::min(head_step, n - d);
+                float *dst = scores + size_t(d) * size_t(cfg.vocab);
+                if (head_half) head.mat.fmt->matvec_f32(head.mat, input_half + size_t(d) * H, dst, nd, s());
+                else project(head.mat, x + size_t(d) * H, dst, nd);
+            }
+            if (!use_sampling) {
+                for (int t = 0; t < n; ++t)
+                    common::argmax(scores + size_t(t) * size_t(cfg.vocab), cfg.vocab, next_token + t, s());
+            } else {
+                host_logits.resize(size_t(n) * size_t(cfg.vocab));
+                ds41_check(cudaMemcpyAsync(host_logits.data(), scores, size_t(n) * size_t(cfg.vocab) * sizeof(float),
+                                          cudaMemcpyDeviceToHost, s()), "reading verify logits for sampling");
+                synchronize();
+                std::vector<uint32_t> recent = generated;
+                recent.reserve(generated.size() + size_t(n));
+                for (int t = 0; t < n; ++t) {
+                    if (t > 0) recent.push_back(ids[t]);
+                    float *row = host_logits.data() + size_t(t) * size_t(cfg.vocab);
+                    if (!mask_nonfinite_logits(row, cfg.vocab))
+                        throw std::runtime_error("deepseek41: no finite logit to sample at position " +
+                                                 std::to_string(uint32_t(pos + t + 1)));
+                    const uint32_t tok = sample_reference(row, cfg.vocab, samp, recent,
+                                                          gumbel_key(samp.seed, uint32_t(pos + t + 1)));
+                    next_tokens_host[t] = int(tok);
+                }
+                if (tp) {
+                    ds41_check(cudaMemcpyAsync(next_token, next_tokens_host, size_t(n) * sizeof(int),
+                                              cudaMemcpyHostToDevice, s()), "uploading sampled verify tokens");
+                }
+            }
+        }
+        if (tp) {
+            tp->broadcast(next_token, size_t(n) * sizeof(int), tp->world() - 1, s());
+            ds41_check(cudaMemcpyAsync(next_tokens_host, next_token, size_t(n) * sizeof(int),
+                                      cudaMemcpyDeviceToHost, s()), "reading broadcast verify tokens");
+        } else if (!use_sampling) {
+            ds41_check(cudaMemcpyAsync(next_tokens_host, next_token, size_t(n) * sizeof(int),
+                                      cudaMemcpyDeviceToHost, s()), "reading greedy verify tokens");
+        }
+        if (tp || !use_sampling) synchronize();
+        if (hi < cfg.n_layer) {
+            const double dt_us = std::chrono::duration<double, std::micro>(Clock::now() - t_post_relay).count();
+            if (dt_us > 10.0) last_relay_wait_us = last_relay_wait_us > 0.0 ? (0.75 * last_relay_wait_us + 0.25 * dt_us) : dt_us;
+        }
+        if (tp && !tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
+        for (int t = 0; t < n; ++t) next_out[t] = uint32_t(next_tokens_host[t]);
+        position = uint32_t(pos + n);
+        record_cached(ids, uint32_t(pos), n);
+        valid = true;
+        verify_pending.active = true;
+        lap(Ds41Prof::head);
+    } catch (...) {
+        fail();
+        throw;
+    }
+}
+
+void Ds41Cuda::commit_verify(int k) {
+    require_usable();
+    if (!verify_pending.active)
+        throw std::logic_error("deepseek41: commit() called without an active verify()");
+    if (k < 0 || k > verify_pending.n)
+        throw std::invalid_argument("deepseek41: commit(" + std::to_string(k) + ") outside 0.." +
+                                    std::to_string(verify_pending.n));
+    if (k < verify_pending.n) {
+        const uint32_t new_pos = verify_pending.pos + uint32_t(k);
+        if ((new_pos & 1u) != 0u) {
+            const int D = cfg.head_dim;
+            const size_t bytes = size_t(D) * sizeof(float);
+            for (int l = lo; l < hi; ++l) {
+                if (!verify_pending_v[l] || !verify_pending_g[l]) continue;
+                const float *src_v = (k == 0) ? verify_pending_snap_v[l]
+                                              : (verify_pending_v[l] + size_t(k - 1) * D);
+                const float *src_g = (k == 0) ? verify_pending_snap_g[l]
+                                              : (verify_pending_g[l] + size_t(k - 1) * D);
+                ds41_check(cudaMemcpyAsync(pending_values[l], src_v, bytes, cudaMemcpyDeviceToDevice, s()),
+                           "restoring pending compressor values after verify commit");
+                ds41_check(cudaMemcpyAsync(pending_gates[l], src_g, bytes, cudaMemcpyDeviceToDevice, s()),
+                           "restoring pending compressor gates after verify commit");
+            }
+        }
+        history = verify_pending.history_before;
+        if (engram.is_open() && cfg.engram_ngram_size > 1) {
+            const int keep = cfg.engram_ngram_size - 1;
+            for (int i = 0; i < k; ++i) {
+                if (int(history.size()) == keep) history.erase(history.begin());
+                history.push_back(int32_t(verify_pending.tokens[size_t(i)]));
+            }
+        }
+        position = new_pos;
+        cached_tokens.resize(position);
+    }
+    verify_pending = VerifyPending{};
 }
 
 }  // namespace tqllm

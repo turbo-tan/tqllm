@@ -181,6 +181,55 @@ ContractReport contract_pass(uint32_t type, const WeightFormat & loader, const W
                 for (int i = 0; i < kRows; ++i)
                     if (gy[size_t(i)] != gr[size_t(i)]) { r.error = "grouped_matvec_f32 differs from per-slice matvec_f32"; break; }
             }
+            if (r.error.empty()) {
+                constexpr int kN = 5;
+                constexpr int kDedupStride = 2 + 2 * 8;
+                __half * dmx = nullptr; float * dmy = nullptr; int * ddm = nullptr;
+                check(cudaMalloc(&dmx, size_t(kN) * kGroups * kCols * sizeof(__half)));
+                check(cudaMalloc(&dmy, size_t(kN) * kRows * sizeof(float)));
+                check(cudaMalloc(&ddm, size_t(kGroups) * kDedupStride * sizeof(int)));
+                std::vector<__half> mx(size_t(kN) * kGroups * kCols);
+                for (auto & v : mx) v = __float2half(nd(rng));
+                std::vector<int> dm(size_t(kGroups) * kDedupStride, 0);
+                for (int g = 0; g < kGroups; ++g) {
+                    dm[size_t(g) * kDedupStride + 0] = g;
+                    dm[size_t(g) * kDedupStride + 1] = kN;
+                    for (int t = 0; t < kN; ++t) {
+                        dm[size_t(g) * kDedupStride + 2 + t] = t * kGroups + g;
+                        dm[size_t(g) * kDedupStride + 2 + 8 + t] = t * kGroups + g;
+                    }
+                }
+                check(cudaMemcpy(dmx, mx.data(), mx.size() * sizeof(__half), cudaMemcpyHostToDevice));
+                check(cudaMemcpy(ddm, dm.data(), dm.size() * sizeof(int), cudaMemcpyHostToDevice));
+                if (!fmt.grouped_matvec_f32_dedup(m, dmx, dmy, kGroups, kGroupRows, ddm, nullptr)) {
+                    r.error = "grouped_matvec_f32_dedup returned false after grouped_matvec_f32_supported returned true";
+                } else {
+                    const size_t rb = fmt.row_bytes(kCols), ab = fmt.aux_row_bytes(kCols);
+                    std::vector<__half> g_in(size_t(kN) * kCols);
+                    __half * dg_in = nullptr; float * dg_out = nullptr;
+                    check(cudaMalloc(&dg_in, g_in.size() * sizeof(__half)));
+                    check(cudaMalloc(&dg_out, size_t(kN) * kGroupRows * sizeof(float)));
+                    std::vector<uint32_t> my(size_t(kN) * kRows), mr(size_t(kN) * kRows), sl_out(size_t(kN) * kGroupRows);
+                    check(cudaMemcpy(my.data(), dmy, my.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                    for (int g = 0; g < kGroups; ++g) {
+                        for (int t = 0; t < kN; ++t)
+                            std::copy_n(mx.data() + size_t(t * kGroups + g) * kCols, kCols, g_in.data() + size_t(t) * kCols);
+                        check(cudaMemcpy(dg_in, g_in.data(), g_in.size() * sizeof(__half), cudaMemcpyHostToDevice));
+                        Mat sl = m; sl.rows = kGroupRows;
+                        sl.p = static_cast<const char *>(m.p) + size_t(g) * size_t(kGroupRows) * rb;
+                        if (ab) sl.aux = static_cast<const char *>(m.aux) + size_t(g) * size_t(kGroupRows) * ab;
+                        fmt.matvec_f32(sl, dg_in, dg_out, kN, nullptr);
+                        check(cudaMemcpy(sl_out.data(), dg_out, sl_out.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                        for (int t = 0; t < kN; ++t)
+                            std::copy_n(sl_out.data() + size_t(t) * kGroupRows, kGroupRows,
+                                        mr.data() + size_t(t * kGroups + g) * kGroupRows);
+                    }
+                    cudaFree(dg_in); cudaFree(dg_out);
+                    for (size_t i = 0; i < my.size(); ++i)
+                        if (my[i] != mr[i]) { r.error = "grouped_matvec_f32_dedup differs from per-slice matvec_f32"; break; }
+                }
+                cudaFree(dmx); cudaFree(dmy); cudaFree(ddm);
+            }
         }
         // Paired T=1 FP32 matvec hook parity: when supported, pair_matvec_f32 must match two matvec_f32 calls bit-for-bit.
         if (r.error.empty() && fmt.row_bytes(kCols) > 0) {

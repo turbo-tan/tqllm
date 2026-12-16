@@ -27,4 +27,12 @@ bool u4h_grouped_matvec_f32(const Mat & w, const __half * x, float * y,
                             int groups, int rows_per_group, const int * group_ids,
                             cudaStream_t s);
 
+// Multi-token (1..kDedupCols) grouped FP32 matvec driven by a dedup map [groups][kDedupStride]:
+// for each group g, reads W[dmap[0] * rows_per_group ..] once for nc = dmap[1] columns, reading
+// x[dmap[2 + c] * w.cols] and writing y[dmap[2 + kDedupCols + c] * rows_per_group].
+// Bitwise identical to per-slice w.fmt->matvec_f32(..., nc, s).
+bool u4h_grouped_matvec_f32_dedup(const Mat & w, const __half * x, float * y,
+                                  int groups, int rows_per_group, const int * dmap,
+                                  cudaStream_t s);
+
 }  // namespace tqllm

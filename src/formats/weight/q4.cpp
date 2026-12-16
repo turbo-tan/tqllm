@@ -1287,9 +1287,9 @@ struct Udq final : WeightFormat {
         tqllm_cuda::k_expert_matvec(fmt, static_cast<const uint8_t *>(m.p), m.aux, x, y,
                                   rows, m.cols, ids, n, topk, per_expert_input, stream);
     }
-    // IQ2_XXS / IQ2_XS / IQ2_S, Q2_K: the dedup kernels (one read of an expert's weights for all verify rows that route to
+    // IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / Q2_K: the dedup kernels (one read of an expert's weights for all verify rows that route to
     // it); per row the same k split, MMA order and warp reduction as the per-assignment kernel, so the same output bits
-    bool has_expert_dedup() const override { return (fmt >= 8 && fmt <= 10) || fmt == 12; }
+    bool has_expert_dedup() const override { return fmt >= 8 && fmt <= 12; }
     void expert_matvec_dedup(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * dmap, int groups, cudaStream_t s) const override {
         tqllm_cuda::k_expert_matvec_dedup(fmt, static_cast<const uint8_t *>(m.p), m.aux, x, y, rows, m.cols, dmap, groups, s);
     }

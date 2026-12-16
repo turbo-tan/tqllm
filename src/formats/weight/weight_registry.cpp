@@ -184,6 +184,12 @@ bool WeightFormat::grouped_matvec_f32(const Mat & m, const __half * x, float * y
     view.fmt = this;
     return u4h_grouped_matvec_f32(view, x, y, groups, rows_per_group, group_ids, s);
 }
+bool WeightFormat::grouped_matvec_f32_dedup(const Mat & m, const __half * x, float * y,
+                                            int groups, int rows_per_group, const int * dmap, cudaStream_t s) const {
+    Mat view = m;
+    view.fmt = this;
+    return u4h_grouped_matvec_f32_dedup(view, x, y, groups, rows_per_group, dmap, s);
+}
 bool WeightFormat::pair_matvec_f32(const Mat & a, const Mat & b, const __half * x,
                                    float * ya, float * yb, int n, cudaStream_t s) const {
     if (a.fmt != b.fmt || a.cols != b.cols || !a.p || !a.aux || !b.p || !b.aux || !x || !ya || !yb) return false;

@@ -45,6 +45,7 @@ using namespace tqllm;
 #ifdef DS41_TEST_CUDA
 int ds41_cuda_serve_tests(const std::string &iq_path);  // ds41_cuda_serve.cpp
 int ds41_cuda_candidate_stride_test(const GgufFile &g, const Ds41Config &cfg, Model *split = nullptr);
+int ds41_cuda_split_verify_test(Model &model, const Ds41Config &cfg);
 #endif
 #endif
 
@@ -1750,6 +1751,7 @@ void test_cuda_split_cancel(const std::string &iq_path, int port, uint32_t cut =
         check(model.first_logits(p2_cold), "2-GPU cold reference logits");
         compare_gpu(p2_logits, p2_cold.data(), 1e-3f, "2-GPU prefix cached vs cold logits");
         check(model.spec_advance() && model.spec_tokens(0) == p2_tokens, "2-GPU prefix cached vs cold decode");
+        g_failures += ds41_cuda_split_verify_test(model, cfg);
     }
     peer.get();
     std::fprintf(stderr, "ds41 test: 2-GPU multi-window split cancel & prefix cache OK\n");

@@ -23,7 +23,10 @@ and the remaining 18 on rank 1, add `--split-at 22` to both commands. The engine
 free VRAM and reads missing expert slices from the GGUF shards. Engram is read row by row.
 
 The engine serves one slot (`--np 1`). It honours the client's `temperature`, `top_p`, `top_k`, `seed` and the
-repeat / frequency / presence penalties; with `temperature: 0` it is greedy and ignores the penalties. Routed experts
+repeat / frequency / presence penalties; with `temperature: 0` it is greedy and ignores the penalties. SuffixCopy
+context-lookup speculative drafting is enabled by default (exact with respect to the verify pass; override via
+`--draft-max N` or `TQLLM_DS41_SUFFIX_DRAFT=auto|off|0..7`, and in `--split layer` mode all ranks must use the same
+`TQLLM_DS41_SUFFIX_DRAFT`). Routed experts
 are IQ1_S or IQ2_XXS (F32 or MXFP4 for a whole layer); another type is refused at load. They run int8-activation
 GEMMs, so `--exact on` logs that this engine has no exact path. DSpark, EXL3 and vision are outside this milestone.
 Chunked and incremental inference can round differently. The CUDA engine has not passed the release coherence gate.

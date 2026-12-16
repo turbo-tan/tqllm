@@ -10,6 +10,7 @@
 #include "expert_bank_plan.hpp"
 #include "host_expert_tier.hpp"
 #include "kv_store.hpp"
+#include "suffix_copy.hpp"
 #include "token_sampling.hpp"
 #include "tq3_expert_cache.hpp"
 
@@ -186,6 +187,8 @@ struct Ds41Cuda final : Engine {
     ~Ds41Cuda() override;
 
     uint32_t step(uint32_t id, uint32_t pos, bool sample, float *capture) override;
+    void verify(const uint32_t *tokens, int n, uint32_t pos, uint32_t *next) override;
+    void commit(int k) override;
     bool prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) override;
     bool incremental() const override { return true; }
     bool has_chunked_prefill() const override { return !tp; }
@@ -206,6 +209,7 @@ struct Ds41Cuda final : Engine {
     void set_ignore_eos(bool flag) override { ignore_eos = flag; }
     void set_first_token_hook(std::function<void()> hook) override { first_token_hook = std::move(hook); }
     const float *logits() const override { return scores; }
+    const float *verify_logits() const override { return tp ? nullptr : scores; }  // [n][vocab] of the last verify
     void synchronize() override;
     uint32_t layers() const override { return cfg.n_layer; }
     uint32_t hidden() const override { return cfg.hidden; }
@@ -226,6 +230,7 @@ struct Ds41Cuda final : Engine {
     int pf_window = 0;
     int sm_count = 1;
     int attn_splits = 0;
+    int attn_split_cap = 0;
     int mhc_splits = 4;
     int mhc_split_rows = 0;
     size_t main_split_cap = 0;
@@ -255,6 +260,19 @@ struct Ds41Cuda final : Engine {
     std::vector<float> host_logits;
     std::chrono::steady_clock::time_point prefill_done;
     uint64_t prefill_us = 0;
+    uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+    int default_suffix_draft = kDs41DefaultSuffixDraft;
+    int spec_draft_limit = 0;
+    int spec_reject_streak = 0;
+    SuffixCopy copy_idx{SuffixCopyOptions{4, 4, 64, 64}};
+    struct VerifyPending {
+        bool active = false;
+        uint32_t pos = 0;
+        int n = 0;
+        std::vector<uint32_t> tokens;
+        std::vector<int32_t> history_before;
+    } verify_pending;
+    bool verify_recording = false;
     size_t expert_bytes = 0;
     std::vector<size_t> layer_slot_bytes;
     std::vector<int> layer_planned_slots;
@@ -303,6 +321,8 @@ struct Ds41Cuda final : Engine {
     Ds41Kv swa;
     std::vector<Ds41Kv> compressed;
     std::vector<float *> pending_values, pending_gates;
+    std::vector<float *> verify_pending_v, verify_pending_g;
+    std::vector<float *> verify_pending_snap_v, verify_pending_snap_g;
     std::vector<Ds41Layer> local;
     std::vector<std::unique_ptr<MappedGguf>> maps;
     size_t initial_host_avail = 0;
@@ -352,8 +372,11 @@ struct Ds41Cuda final : Engine {
     float *route_scores, *route_weights, *shared, *gate_f, *up_f, *act_f, *down_f, *scores = nullptr;
     float *attn_split_buf = nullptr, *mhc_split_buf = nullptr, *main_split_buf = nullptr;
     int *expert_ids, *decode_asg_ids = nullptr, *topk_ids, *topk_counts, *next_token, *d_pos = nullptr;
+    int *verify_dmap = nullptr;
     const int *o_group_ids = nullptr;
+    std::array<const int *, kDs41VerifyMax + 1> o_group_dmaps{};
     int *pinned_experts = nullptr, *pinned_slots = nullptr, *pinned_asg = nullptr, *pinned_pos = nullptr;
+    int *pinned_dmap = nullptr, *next_tokens_host = nullptr;
     float *pinned_embed = nullptr, *pinned_engram = nullptr;
     uint8_t *candidates;
     __half *input_half, *dequant_half, *expert_input, *expert_act;
@@ -429,7 +452,8 @@ struct Ds41Cuda final : Engine {
     void forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos);
     void moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefill, const __half *x_h = nullptr);
     void seed_route_trace(uint32_t pos) noexcept;
-    std::vector<int> prepare_traced_experts(int layer, int pos, const std::vector<int> &ids, bool is_prefill);
+    std::vector<int> prepare_traced_experts(int layer, int pos, const std::vector<int> &ids, bool is_prefill,
+                                            int n_tokens = 1);
     void trace_unbanked_layer(int layer, int pos, int n, const int *device_ids, bool is_prefill) noexcept;
     void trace_prefill_layer(int layer, int pos, int n, const std::vector<int> &ids,
                              const ExpertCacheStats &before) noexcept;
@@ -438,6 +462,9 @@ struct Ds41Cuda final : Engine {
     void relay(const Ds41Cut &cut, bool send, int pos, int n);
     // client: the request's sampling (spec_* path); otherwise the greedy argmax of step() / Model::generate
     uint32_t pick_next_token(uint32_t token_pos, bool need_logits_on_rank0, bool client);
+    void forward_verify(const uint32_t *ids, int pos, int n, uint32_t *next_out, bool client);
+    void commit_verify(int k);
+    void run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h);
     uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr,
                      bool is_prefill = false, bool need_logits_on_rank0 = true, bool client = false);
     uint32_t prefill_layer_major_window(const uint32_t *ids, int wpos, int n, int widx, bool do_sample,

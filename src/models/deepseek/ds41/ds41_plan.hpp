@@ -33,6 +33,10 @@ inline constexpr int kDs41RefillSeedSlots = 16;
 inline constexpr int kDs41PeerDripExperts = 12;      // max GGUF-repack experts per peer step (fallback cap)
 inline constexpr int kDs41PeerDripExpertsTier = 24;  // max host-tier experts per peer step (time-budgeted cap)
 inline constexpr int kDs41IdleDrainMs = 250;         // drain_idle's refill budget between requests
+inline constexpr int kDs41VerifyMax = 8;             // max tokens per speculative verify pass (1 + up to 7 drafts)
+inline constexpr int kDs41DefaultSuffixDraft = 6;    // default SuffixCopy draft length when --draft-max is 0
+inline constexpr int kDs41VerifyDedupCols = 8;       // matches tqllm_cuda::kDedupCols
+inline constexpr int kDs41VerifyDedupStride = 2 + 2 * kDs41VerifyDedupCols;  // matches tqllm_cuda::kDedupStride
 inline constexpr size_t kDs41HostTierChunk = size_t(512) << 20;  // elastic pinned host tier chunk (matches Flash-Next)
 inline constexpr size_t kDs41MinDecodeReserve = size_t(384) << 20;
 inline constexpr size_t kDs41PrefillMargin = size_t(384) << 20;
@@ -95,6 +99,16 @@ inline int ds41_attn_splits(int n_heads, int sm_count, bool tc_path) {
     const int target_ctas = sm_count > 0 ? std::max(64, sm_count * 2) : 128;
     const int splits = (target_ctas + head_blocks - 1) / head_blocks;
     return std::clamp(splits, 4, 32);
+}
+
+// Per-token Split-K splits for multi-token verify (T = 2..kDs41VerifyMax) fitting inside `max_total_slots`.
+inline int ds41_verify_attn_splits(int n_heads, int sm_count, int n_tokens, int max_total_slots) {
+    if (n_tokens <= 1 || n_tokens > kDs41VerifyMax || max_total_slots < 2 * n_tokens) return 0;
+    const int head_blocks = std::max(1, (std::max(1, n_heads) + 15) / 16);
+    const int target_ctas = sm_count > 0 ? std::max(64, sm_count * 2) : 128;
+    const int want = (target_ctas + head_blocks * n_tokens - 1) / (head_blocks * n_tokens);
+    const int cap = std::min(32, max_total_slots / n_tokens);
+    return cap >= 2 ? std::clamp(want, 2, cap) : 0;
 }
 
 // Shared layout arithmetic for Ds41PrefillWork so ds41_prefill_work_bytes() and ensure_prefill_work()
@@ -303,6 +317,147 @@ inline Ds41HostTierEnv ds41_parse_host_tier_env(const char *val) {
     }
     throw std::invalid_argument("deepseek41: invalid TQLLM_HOST_TIER='" + std::string(val) +
                                 "' (expected auto, off, 0, or positive GiB)");
+}
+
+// Parse TQLLM_DS41_SUFFIX_DRAFT ("auto"/empty -> default, "off"/"0"/"false"/"no" -> 0, or integer 1..kDs41VerifyMax-1).
+inline int ds41_parse_suffix_draft_env(const char *val) {
+    if (!val) return kDs41DefaultSuffixDraft;
+    std::string s(val);
+    auto is_sp = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+    size_t b = 0, e = s.size();
+    while (b < e && is_sp(s[b])) ++b;
+    while (e > b && is_sp(s[e - 1])) --e;
+    s = s.substr(b, e - b);
+    if (s.empty()) return kDs41DefaultSuffixDraft;
+    for (char &c : s)
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    if (s == "auto") return kDs41DefaultSuffixDraft;
+    if (s == "off" || s == "0" || s == "false" || s == "no") return 0;
+    char *end = nullptr;
+    const long n = std::strtol(s.c_str(), &end, 10);
+    if (end != s.c_str() && *end == '\0' && n >= 0 && n < kDs41VerifyMax) return int(n);
+    throw std::invalid_argument("deepseek41: invalid TQLLM_DS41_SUFFIX_DRAFT='" + std::string(val) +
+                                "' (expected auto, off, or integer 0.." + std::to_string(kDs41VerifyMax - 1) + ")");
+}
+
+// Adaptive SuffixCopy draft budget from longest-match length, occurrence count, unanimous continuation
+// prefix length (consensus_len), and consecutive zero-accept streak.
+// - When multiple occurrences reach `match_len`, drafts stop right before the first branching token
+//   (consensus_len == 0 skips branch points entirely, avoiding wasted off-distribution MoE misses).
+// - When a single occurrence matches, depth scales smoothly with match length and backs off on weak streaks.
+inline int ds41_suffix_draft_budget(int match_len, int match_count, int consensus_len,
+                                    int max_draft, int reject_streak) {
+    if (max_draft <= 0 || match_len < 4 || consensus_len <= 0) return 0;
+    const int cap = std::min({max_draft, consensus_len, kDs41VerifyMax - 1});
+    if (match_count >= 2) return cap;
+    if (reject_streak >= 2 && match_len < 8) return 0;
+    if (match_len < 7) return std::min(cap, 2);
+    if (match_len < 12) return std::min(cap, 3);
+    if (match_len < 16) return std::min(cap, 5);
+    return cap;
+}
+
+// Static dedup map [groups][kDs41VerifyDedupStride] for batched grouped OA projection on n tokens (1..kDs41VerifyMax).
+inline std::vector<int> ds41_build_oa_group_dmap(int groups, int n) {
+    std::vector<int> dm;
+    if (groups <= 0 || n <= 0 || n > kDs41VerifyDedupCols) return dm;
+    dm.assign(size_t(groups) * size_t(kDs41VerifyDedupStride), 0);
+    for (int g = 0; g < groups; ++g) {
+        const size_t base = size_t(g) * size_t(kDs41VerifyDedupStride);
+        dm[base + 0] = g;
+        dm[base + 1] = n;
+        for (int t = 0; t < n; ++t) {
+            dm[base + 2 + size_t(t)] = t * groups + g;
+            dm[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(t)] = t * groups + g;
+        }
+    }
+    return dm;
+}
+
+// Safe multi-token speculative verify requires enough SWA ring slack that writing n tokens at pos..pos+n-1
+// cannot overwrite live SWA rows [pos - win + 1, pos - 1] needed on rollback.
+inline bool ds41_can_verify_tokens(int n, int ring_rows, int sliding_window) {
+    return n >= 1 && n <= kDs41VerifyMax && (n == 1 || ring_rows >= sliding_window + n);
+}
+
+// Hit-first deduplicated dispatch maps for multi-token verify (n = 2..kDs41VerifyMax).
+// Compact indices [0..n_hit_asg) belong to resident hit groups and [n_hit_asg..n*K) to miss groups,
+// so gate/up + SwiGLU + down for all resident hits overlap with miss DMA and write directly to down_b[a].
+struct Ds41VerifyDedupPlan {
+    std::vector<int> gu_map;
+    std::vector<int> dn_map;
+    int hit_groups = 0;
+    int miss_groups = 0;
+    int hit_asgs = 0;
+    int miss_asgs = 0;
+};
+
+inline Ds41VerifyDedupPlan ds41_build_verify_dedup_maps(const std::vector<int> &slots,
+                                                        const std::vector<uint8_t> &missed,
+                                                        int n, int K) {
+    Ds41VerifyDedupPlan plan;
+    const int total = n * K;
+    if (total <= 0 || int(slots.size()) != total || int(missed.size()) != total) return plan;
+    struct Bucket {
+        int slot = -1;
+        bool is_miss = false;
+        std::vector<int> asgs;
+    };
+    std::vector<Bucket> buckets;
+    buckets.reserve(size_t(total));
+    for (int a = 0; a < total; ++a) {
+        const int sl = slots[size_t(a)];
+        const bool ms = missed[size_t(a)] != 0;
+        Bucket *found = nullptr;
+        for (auto &b : buckets) {
+            if (b.slot == sl && b.is_miss == ms) {
+                found = &b;
+                break;
+            }
+        }
+        if (!found) {
+            buckets.push_back({sl, ms, {}});
+            found = &buckets.back();
+        }
+        found->asgs.push_back(a);
+    }
+    int compact = 0;
+    auto emit_phase = [&](bool want_miss) {
+        int groups = 0, asgs_out = 0;
+        for (const auto &b : buckets) {
+            if (b.is_miss != want_miss) continue;
+            for (size_t off = 0; off < b.asgs.size(); off += size_t(kDs41VerifyDedupCols)) {
+                const int cnt = int(std::min<size_t>(size_t(kDs41VerifyDedupCols), b.asgs.size() - off));
+                const size_t base = plan.gu_map.size();
+                plan.gu_map.resize(base + size_t(kDs41VerifyDedupStride), 0);
+                plan.dn_map.resize(base + size_t(kDs41VerifyDedupStride), 0);
+                plan.gu_map[base + 0] = b.slot;
+                plan.gu_map[base + 1] = cnt;
+                plan.dn_map[base + 0] = b.slot;
+                plan.dn_map[base + 1] = cnt;
+                for (int c = 0; c < cnt; ++c) {
+                    const int a = b.asgs[off + size_t(c)];
+                    const int idx = compact++;
+                    plan.gu_map[base + 2 + size_t(c)] = a / K;
+                    plan.gu_map[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = idx;
+                    plan.dn_map[base + 2 + size_t(c)] = idx;
+                    plan.dn_map[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = a;
+                }
+                ++groups;
+                asgs_out += cnt;
+            }
+        }
+        if (want_miss) {
+            plan.miss_groups = groups;
+            plan.miss_asgs = asgs_out;
+        } else {
+            plan.hit_groups = groups;
+            plan.hit_asgs = asgs_out;
+        }
+    };
+    emit_phase(false);
+    emit_phase(true);
+    return plan;
 }
 
 // Minimum number of attached elastic chunks required to satisfy both aggregate block count and

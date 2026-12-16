@@ -323,7 +323,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
 #endif
 }
 
-// Dual-FP16 residual-split Tensor Core Split-K FlashDecoding kernel for T == 1, D == 512, compact FP4 CKV.
+// Dual-FP16 residual-split Tensor Core Split-K FlashDecoding kernel for T = 1..8, D == 512, compact FP4 CKV.
 // Writes un-normalized partial accumulators and (m, den) for k_sparse_attn_mqa_reduce.
 template <bool SWA_FP16>
 __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
@@ -343,20 +343,23 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
     const int tg = lane & 3;
     const int h0 = blockIdx.x * kTcHeads;
     const int sp = blockIdx.y;
-    const int p0 = d_pos ? *d_pos : pos0;
-    const int pm = d_pos ? (p0 % ring_cap) : pos_mod;
+    const int t = int(blockIdx.z);
+    const int p0 = (d_pos ? *d_pos : pos0) + t;
+    const int pm = d_pos ? (p0 % ring_cap) : ((pos_mod + t) % ring_cap);
     const int n_swa = min(p0 + 1, win);
-    const int n_comp = (has_ckv && ckv_cache) ? min(max(topk_counts[0], 0), max_topk) : 0;
+    const int * tids = topk_ids + size_t(t) * size_t(max_topk);
+    const int n_comp = (has_ckv && ckv_cache) ? min(max(topk_counts[t], 0), max_topk) : 0;
     const int total = n_swa + n_comp;
     const int chunk_k = (total + splits - 1) / splits;
     const int k0 = sp * chunk_k;
     const int k1 = min(total, k0 + chunk_k);
+    const size_t t_sp_base = (size_t(t) * size_t(splits) + size_t(sp)) * size_t(nh);
 
     if (sp > 0 && k0 >= k1) {
         if (tid < 16) {
             const int h = h0 + tid;
             if (h < nh) {
-                const size_t slot = size_t(sp) * nh + h;
+                const size_t slot = t_sp_base + size_t(h);
                 part_md[slot * 2 + 0] = -1e30f;
                 part_md[slot * 2 + 1] = 0.0f;
             }
@@ -392,8 +395,8 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
         const int d0 = d_warp + ks * 16 + tg * 2;
         const int h_lo = h0 + group;
         const int h_hi = h0 + group + 8;
-        const float * p_lo = (h_lo < nh) ? (q + size_t(h_lo) * kTcDim) : nullptr;
-        const float * p_hi = (h_hi < nh) ? (q + size_t(h_hi) * kTcDim) : nullptr;
+        const float * p_lo = (h_lo < nh) ? (q + (size_t(t) * nh + h_lo) * kTcDim) : nullptr;
+        const float * p_hi = (h_hi < nh) ? (q + (size_t(t) * nh + h_hi) * kTcDim) : nullptr;
         split_f32_to_h2(p_lo ? p_lo[d0] : 0.0f, p_lo ? p_lo[d0 + 1] : 0.0f, q_hi[ks][0], q_lo[ks][0]);
         split_f32_to_h2(p_hi ? p_hi[d0] : 0.0f, p_hi ? p_hi[d0 + 1] : 0.0f, q_hi[ks][1], q_lo[ks][1]);
         split_f32_to_h2(p_lo ? p_lo[d0 + 8] : 0.0f, p_lo ? p_lo[d0 + 9] : 0.0f, q_hi[ks][2], q_lo[ks][2]);
@@ -451,7 +454,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
                     }
                 }
             } else {
-                const int cid = __ldg(topk_ids + (k_idx - n_swa));
+                const int cid = __ldg(tids + (k_idx - n_swa));
                 const unsigned half_mask = 0xffffu << (lane & 16);
                 const uint8_t * row_ptr = static_cast<const uint8_t *>(ckv_cache) + size_t(cid) * kCkvFp4RowBytes;
                 const uint4 nib4 = reinterpret_cast<const uint4 *>(row_ptr)[c_blk];
@@ -572,15 +575,15 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
     if (tid < 16) {
         const int h = h0 + tid;
         if (h < nh) {
-            const size_t slot = size_t(sp) * nh + h;
+            const size_t slot = t_sp_base + size_t(h);
             part_md[slot * 2 + 0] = m_s[tid];
             part_md[slot * 2 + 1] = den_s[tid];
         }
     }
     const int h_lo = h0 + group;
     const int h_hi = h0 + group + 8;
-    float * o_lo = (h_lo < nh) ? (part_acc + (size_t(sp) * nh + h_lo) * kTcDim + d_warp) : nullptr;
-    float * o_hi = (h_hi < nh) ? (part_acc + (size_t(sp) * nh + h_hi) * kTcDim + d_warp) : nullptr;
+    float * o_lo = (h_lo < nh) ? (part_acc + (t_sp_base + size_t(h_lo)) * kTcDim + d_warp) : nullptr;
+    float * o_hi = (h_hi < nh) ? (part_acc + (t_sp_base + size_t(h_hi)) * kTcDim + d_warp) : nullptr;
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
         const int c = nt * 8 + 2 * tg;
@@ -598,19 +601,20 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
 
 }  // namespace
 
-// Note: T == 1 decode/tail uses the Dual-FP16 TC Split-K path when ckv_fp4 + D == 512, else FP32 Split-K / unsplit MQA.
+// Note: T == 1..8 decode/verify uses the Dual-FP16 TC Split-K path when ckv_fp4 + D == 512, else FP32 Split-K / unsplit MQA.
 bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                                    const int * topk_ids, const int * topk_counts, float * part_acc, float * part_md,
                                    int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                                    float scale, bool has_ckv, int split_k, cudaStream_t s,
-                                   bool ckv_fp4, bool swa_fp16, const int * d_pos) {
+                                   bool ckv_fp4, bool swa_fp16, const int * d_pos, int T) {
     const bool aligned16 = (reinterpret_cast<uintptr_t>(swa_ring) & 15) == 0 &&
                            (!ckv_cache || (reinterpret_cast<uintptr_t>(ckv_cache) & 15) == 0);
-    if (!ckv_fp4 || D != kTcDim || nh < kTcHeads || split_k < 2 || split_k > 32 || pos0 < 0 ||
-        win <= 0 || ring_cap < win || ring_cap > INT_MAX / 2 || max_topk < 0 ||
+    if (!ckv_fp4 || D != kTcDim || nh < kTcHeads || T < 1 || T > 8 || (T > 1 && d_pos) ||
+        split_k < 2 || split_k > 32 || pos0 < 0 || pos0 > INT_MAX - T ||
+        win <= 0 || ring_cap < win || ring_cap < T || ring_cap > INT_MAX / 2 || max_topk < 0 ||
         !aligned16 || !tqllm::has_mma_m16n8())
         return false;
-    const dim3 grid(unsigned((nh + kTcHeads - 1) / kTcHeads), unsigned(split_k));
+    const dim3 grid(unsigned((nh + kTcHeads - 1) / kTcHeads), unsigned(split_k), unsigned(T));
     if (swa_fp16) {
         k_mqa_tc_512_split_fp4<true><<<grid, 256, 0, s>>>(
             q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, part_acc, part_md,

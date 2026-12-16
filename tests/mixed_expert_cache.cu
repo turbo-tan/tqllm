@@ -1522,6 +1522,17 @@ static void run() {
             require(tier.stats().demotes == 0, "inclusive host tier must perform zero D2H demotes");
             for (int e = 0; e < 10; ++e) require(tc.resident(0, e), "host-tier dripped expert not resident");
             tc.prepare_for_compute(0, {4, 5});
+            // Multi-token prepare_verify must preserve hot residents under repeated speculative misses.
+            for (int e = 0; e < cap; ++e) init_ids[size_t(e)] = e;
+            tc.prepare_for_compute(0, init_ids);
+            for (int step = 0; step < 12; ++step) tc.prepare_for_compute(0, {0, 1, 2, 3, 4, 5});
+            for (int step = 0; step < 8; ++step) {
+                const int b = 64 + (step % 2) * 8;
+                tc.prepare_verify(0, {0, 1, b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7}, 5);
+                tc.wait_misses();
+            }
+            for (int e = 0; e < 6; ++e)
+                require(tc.resident(0, e), "prepare_verify must preserve hot decode residents");
             tc.set_miss_stream(nullptr);
         }
         check(cudaStreamDestroy(ms));

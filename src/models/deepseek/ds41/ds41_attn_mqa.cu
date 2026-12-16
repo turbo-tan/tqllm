@@ -428,16 +428,18 @@ __global__ void k_sparse_attn_mqa_reduce(const float * __restrict__ part_acc, co
     __shared__ float s_w[32];
     __shared__ float s_inv_den;
     const int h = blockIdx.x;
+    const int t = int(blockIdx.y);
     if (h >= nh) return;
+    const size_t t_base = size_t(t) * size_t(splits) * size_t(nh);
     if (threadIdx.x == 0) {
         float m_max = -1e30f;
         for (int sp = 0; sp < splits; ++sp) {
-            const size_t slot = size_t(sp) * nh + h;
+            const size_t slot = t_base + size_t(sp) * nh + h;
             if (part_md[slot * 2 + 1] > 0.0f) m_max = fmaxf(m_max, part_md[slot * 2 + 0]);
         }
         float den = 0.0f;
         for (int sp = 0; sp < splits; ++sp) {
-            const size_t slot = size_t(sp) * nh + h;
+            const size_t slot = t_base + size_t(sp) * nh + h;
             const float d = part_md[slot * 2 + 1];
             const float w = (d > 0.0f) ? expf(part_md[slot * 2 + 0] - m_max) : 0.0f;
             s_w[sp] = w;
@@ -447,12 +449,12 @@ __global__ void k_sparse_attn_mqa_reduce(const float * __restrict__ part_acc, co
     }
     __syncthreads();
     const float inv_den = s_inv_den;
-    float * oh = out + size_t(h) * D;
+    float * oh = out + (size_t(t) * nh + h) * D;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float sum = 0.0f;
         for (int sp = 0; sp < splits; ++sp) {
             const float w = s_w[sp];
-            if (w != 0.0f) sum += part_acc[(size_t(sp) * nh + h) * D + d] * w;
+            if (w != 0.0f) sum += part_acc[(t_base + size_t(sp) * nh + h) * D + d] * w;
         }
         oh[d] = sum * inv_den;
     }
@@ -469,7 +471,19 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const void * swa
                            (!ckv_cache || (reinterpret_cast<uintptr_t>(ckv_cache) & 15) == 0);
     if (nh < 4 || (D & 31) != 0 || !aligned16) return false;
     const size_t smem = size_t(kMqaTileK) * size_t(D) * sizeof(float);
-    const int max_rows = T == 1 ? (pos0 + 1 < win ? pos0 + 1 : win) + (has_ckv && ckv_cache ? max_topk : 0) : 0;
+    const int max_rows = (T >= 1 && T <= 8) ? (pos0 + T < win ? pos0 + T : win) + (has_ckv && ckv_cache ? max_topk : 0) : 0;
+    if (T >= 2 && T <= 8 && !d_pos && split_scratch && split_k >= 2 && split_k <= 32 && max_rows >= 128 &&
+        D == 512 && ckv_fp4) {
+        float * part_acc = split_scratch;
+        float * part_md = split_scratch + size_t(T) * size_t(split_k) * size_t(nh) * size_t(D);
+        if (ds41_sparse_attn_mqa_tc_split(q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts,
+                                          part_acc, part_md, nh, D, win, ring_cap, pos0, max_topk,
+                                          scale, has_ckv, split_k, s, true, swa_fp16, nullptr, T)) {
+            k_sparse_attn_mqa_reduce<<<dim3(unsigned(nh), unsigned(T)), 256, 0, s>>>(
+                part_acc, part_md, out, nh, D, split_k);
+            return true;
+        }
+    }
     if (T == 1 && split_scratch && split_k >= 2 && split_k <= 32 && max_rows >= 128 && (D == 512 || D <= 256)) {
         float * part_acc = split_scratch;
         float * part_md = split_scratch + size_t(split_k) * size_t(nh) * size_t(D);

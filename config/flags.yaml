@@ -39,6 +39,10 @@ flags:
     kind: user
     default: "auto"
     doc: "DeepSeek-V4.1: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM in 512 MiB chunks on discrete Linux/Windows GPUs, off under WSL; off / 0: disable; N: cap at N GiB)"
+  - name: TQLLM_DS41_SUFFIX_DRAFT
+    kind: user
+    default: "auto"
+    doc: "DeepSeek-V4.1: SuffixCopy context-lookup speculative drafting depth (auto: adaptive up to 6 tokens, 0 / off: disable, 1..7: explicit max draft tokens)"
   - name: TQLLM_DEBUG_DRAFT
     kind: retired
     default: "-"

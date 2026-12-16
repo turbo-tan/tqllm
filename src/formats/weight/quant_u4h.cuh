@@ -29,6 +29,14 @@ void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT *
 
 // the c_tiled_experts copy of the file that defines it (each file has its own __constant__); set_tiled_experts calls all
 void quant_i8_set_tiled(int v);
+void quant_iq1s_dedup_set_tiled(int v);
+
+// Dedicated dedup grouped expert matvec / paired gate+up for IQ1_S (FMT 11) (quant_u4h_iq1s_dedup.cu).
+void k_iq1s_expert_matvec_dedup(const uint8_t * w, const void * aux, const __half * x, __nv_bfloat16 * y,
+                                int rows, int cols, const int * dmap, int groups, int mt, cudaStream_t stream);
+void k_iq1s_expert_matvec_dedup2(const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb,
+                                 const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
+                                 int rows, int cols, const int * dmap, int groups, int mt, bool pf, cudaStream_t stream);
 
 // Dedicated T=1 vector-dot grouped expert matvec for IQ1_S (11) and IQ2_XXS (8) (quant_iq_vec.cu).
 bool k_iq_vec_matvec(int fmt, const uint8_t * w, const void * aux, const __half * x,

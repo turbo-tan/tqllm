@@ -209,23 +209,27 @@ struct ExpertHeatPolicy {
 
     void prepare_decode(int layer, int cap, const std::vector<int> & slot_ids,
                         const std::vector<uint64_t> & slot_ages, const std::vector<int> & missing,
-                        std::vector<uint8_t> & protected_slots, bool & use_prob_lru, int top_k = 6) {
+                        std::vector<uint8_t> & protected_slots, bool & use_prob_lru, int top_k = 6,
+                        int n_tokens = 1) {
         use_prob_lru = false;
         const size_t base = size_t(layer) * size_t(experts);
+        const int nt = std::max(1, n_tokens);
         if (!missing.empty()) {
             std::vector<float> vals(long_h.begin() + ptrdiff_t(base),
                                     long_h.begin() + ptrdiff_t(base + size_t(experts)));
             const size_t kth = size_t(std::min(std::max(1, cap) - 1, experts - 1));
             std::nth_element(vals.begin(), vals.begin() + ptrdiff_t(kth), vals.end(), std::greater<float>());
             const float thr = std::max(1.5f, vals[kth]);
+            const float inv_nt = 1.0f / float(nt);
             for (int e : missing) {
                 if (long_h[base + size_t(e)] > thr)
-                    w_long[size_t(layer)] = std::min(0.95f, w_long[size_t(layer)] + 0.05f);
+                    w_long[size_t(layer)] = std::min(0.95f, w_long[size_t(layer)] + 0.05f * inv_nt);
                 else
-                    w_long[size_t(layer)] = std::max(0.0f, w_long[size_t(layer)] - 0.04f);
+                    w_long[size_t(layer)] = std::max(0.0f, w_long[size_t(layer)] - 0.04f * inv_nt);
             }
             const size_t burst = size_t(std::max(2, top_k / 2));
-            decay_layer(layer, kShortDecay, missing.size() >= burst ? kLongBurstDecay : kLongDecay);
+            const float long_dec = (nt == 1 && missing.size() >= burst) ? kLongBurstDecay : kLongDecay;
+            decay_layer(layer, kShortDecay, long_dec);
             const int eff_prob = probation_slots_for(cap);
             if (eff_prob > 0) {
                 mark_top_slots(layer, slot_ids, slot_ages, cap - eff_prob, protected_slots);
@@ -239,11 +243,11 @@ struct ExpertHeatPolicy {
         }
     }
 
-    void credit_decode(int layer, const std::vector<int> & needed) {
+    void credit_decode(int layer, const std::vector<int> & needed, float weight = 1.f) {
         const size_t base = size_t(layer) * size_t(experts);
         for (int e : needed) {
-            short_h[base + size_t(e)] += 1.f;
-            long_h[base + size_t(e)] += 1.f;
+            short_h[base + size_t(e)] += weight;
+            long_h[base + size_t(e)] += weight;
         }
     }
 

@@ -79,7 +79,8 @@ class MixedExpertCache {
     std::unique_ptr<State> state_;
     void prefetch_impl(int layer, const std::vector<int> & expert_ids, cudaStream_t copy_stream, bool after_release);
     std::vector<int> prepare_impl(int layer, const std::vector<int> & expert_ids, int temporary_slots,
-                                  bool prefill_lot, bool protect_scan, bool demand_accounting = true);
+                                  bool prefill_lot, bool protect_scan, bool demand_accounting = true,
+                                  int verify_tokens = 1);
     int drip_from_loader(size_t budget);
 public:
     using Source = std::function<std::array<ExpertPayload, 3>(int layer, int expert)>;
@@ -103,6 +104,9 @@ public:
     std::vector<int> prepare_prefill_lot(int layer, const std::vector<int> & expert_ids,
                                          int temporary_slots, bool protect_scan);
     std::vector<int> prepare(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);
+    // Multi-token speculative verify prepare: scales ARC-Heat adaptation by 1/n_tokens so speculative
+    // misses do not collapse long-term heat or evict hot VRAM residents.
+    std::vector<int> prepare_verify(int layer, const std::vector<int> & expert_ids, int n_tokens);
     // Order miss uploads before subsequent work on the compute stream.
     std::vector<int> prepare_for_compute(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);
     // Optional source of experts already in the bank row layout: one contiguous block per expert,

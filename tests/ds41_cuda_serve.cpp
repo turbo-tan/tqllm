@@ -785,11 +785,174 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
     }
 }
 
+void test_verify_commit_and_suffix_copy(const std::string &iq_path) {
+    const auto g = gguf_open(iq_path);
+    const auto cfg = ds41_parse_config(g);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    const uint32_t V = uint32_t(cfg.vocab);
+    const uint32_t ctx = std::max<uint32_t>(1024, V * 8 + 128);
+
+    // 1) Direct verify(n) + commit(k) parity vs sequential step() across both even and odd positions
+    // (exercises ratio=2 KV compression rollback, Engram history rollback, IQ1_S/IQ2_XXS dedup, and prefix reuse).
+    for (int start_parity = 0; start_parity < 2; ++start_parity) {
+        const size_t plen = size_t(24 + start_parity);  // 24 (even) and 25 (odd)
+        std::vector<uint32_t> prompt(plen);
+        for (size_t i = 0; i < plen; ++i) prompt[i] = uint32_t((i * 5 + 3) % V);
+
+        auto ref = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+        ref->prefill_state(prompt, 0);
+        std::vector<uint32_t> seq(10);
+        uint32_t cur = uint32_t((plen * 7 + 1) % V);
+        for (size_t s = 0; s < seq.size(); ++s) {
+            seq[s] = cur;
+            cur = ref->step(cur, uint32_t(plen + s), true, nullptr);
+        }
+        const uint32_t ref_after = cur;
+
+        auto eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+        eng->prefill_state(prompt, 0);
+        // (a) verify(4) with wrong tokens + commit(0) must roll back cleanly (including odd pending_values/gates):
+        const uint32_t wrong4[4] = {(seq[0] + 1) % V, (seq[1] + 2) % V, (seq[2] + 3) % V, (seq[3] + 4) % V};
+        uint32_t out4[4] = {};
+        eng->verify(wrong4, 4, uint32_t(plen), out4);
+        eng->commit(0);
+        // (b) verify(4) with first 2 tokens matching seq[0..1] + 2 wrong drafts, commit(2):
+        const uint32_t partial4[4] = {seq[0], seq[1], (seq[2] + 5) % V, (seq[3] + 6) % V};
+        eng->verify(partial4, 4, uint32_t(plen), out4);
+        check(out4[0] == seq[1] && out4[1] == seq[2], "verify(4) produces exact next tokens for matching prefix");
+        eng->commit(2);
+        // (c) verify(4) with all 4 matching seq[2..5], commit(4):
+        eng->verify(&seq[2], 4, uint32_t(plen + 2), out4);
+        check(out4[0] == seq[3] && out4[1] == seq[4] && out4[2] == seq[5] && out4[3] == seq[6],
+              "verify(4) after partial commit(2) matches sequential step() across ratio=2");
+        eng->commit(4);
+        // (d) Continue with step() for seq[6..9] and verify exact final token:
+        uint32_t got_after = 0;
+        for (size_t s = 6; s < seq.size(); ++s)
+            got_after = eng->step(seq[s], uint32_t(plen + s), true, nullptr);
+        check(got_after == ref_after, "step() after verify+commit matches reference token-for-token");
+
+        // (e) Turn-2 prefix reuse after verify+partial commit must match a cold engine:
+        std::vector<uint32_t> turn2 = prompt;
+        turn2.insert(turn2.end(), seq.begin(), seq.begin() + 6);
+        turn2.push_back((seq[6] + 3) % V);
+        turn2.push_back((seq[7] + 3) % V);
+        const auto reused = eng->generate_spec(turn2, 4, -1, nullptr);
+        auto cold = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+        const auto want = cold->generate_spec(turn2, 4, -1, nullptr);
+        check(reused == want, "prefix reuse after verify+commit matches cold engine");
+    }
+
+    // 2) SuffixCopy ON (drafts=4) vs OFF (drafts=-1) end-to-end parity (greedy and sampled with penalties):
+    // Build a prompt containing [A, B, C, D, t, u1, u2, u3, u4] for every t in 0..V-1, ending with [A, B, C, D],
+    // so SuffixCopy is guaranteed to find a 5-token match [A, B, C, D, t_0] on the very first decode step.
+    const uint32_t A = 1 % V, B = 2 % V, C = 3 % V, D = 4 % V;
+    std::vector<uint32_t> rep_prompt;
+    rep_prompt.reserve(size_t(V) * 9 + 8);
+    for (uint32_t t = 0; t < V; ++t) {
+        rep_prompt.push_back(A);
+        rep_prompt.push_back(B);
+        rep_prompt.push_back(C);
+        rep_prompt.push_back(D);
+        rep_prompt.push_back(t);
+        rep_prompt.push_back((t + 1) % V);
+        rep_prompt.push_back((t + 2) % V);
+        rep_prompt.push_back((t + 3) % V);
+        rep_prompt.push_back((t + 4) % V);
+    }
+    rep_prompt.push_back(A);
+    rep_prompt.push_back(B);
+    rep_prompt.push_back(C);
+    rep_prompt.push_back(D);
+
+    auto run_suffix_pair = [&](bool sampled) {
+        auto off = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        auto on = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        off->set_ignore_eos(true);
+        on->set_ignore_eos(true);
+        if (sampled) {
+            off->set_sampling(0.7f, 0.9f, 16, 12345u, 0.3f);
+            off->set_penalties(1.15f, 0.2f);
+            on->set_sampling(0.7f, 0.9f, 16, 12345u, 0.3f);
+            on->set_penalties(1.15f, 0.2f);
+        }
+        uint64_t st_off[5] = {}, st_on[5] = {};
+        const auto toks_off = off->generate_spec(rep_prompt, 12, -1, st_off);
+        const auto toks_on = on->generate_spec(rep_prompt, 12, 4, st_on);
+        check(st_off[1] == 0 && st_off[2] == 0, "drafts=-1 disables SuffixCopy cleanly");
+        check(st_on[1] >= 2, "SuffixCopy proposed drafts on repeating suffix");
+        check(toks_on == toks_off, sampled ? "SuffixCopy sampled+penalties matches baseline token-for-token"
+                                           : "SuffixCopy greedy matches baseline token-for-token");
+    };
+    run_suffix_pair(false);
+    run_suffix_pair(true);
+}
+
+int ds41_cuda_split_verify_test(Model &model, const Ds41Config &cfg) {
+    const int before = g_failures;
+    const uint32_t V = uint32_t(cfg.vocab);
+    const uint32_t A = 1 % V, B = 2 % V, C = 3 % V, D = 4 % V;
+    std::vector<uint32_t> rep_p;
+    rep_p.reserve(size_t(V) * 7 + 4);
+    for (uint32_t t = 0; t < V; ++t) {
+        rep_p.push_back(A); rep_p.push_back(B); rep_p.push_back(C); rep_p.push_back(D); rep_p.push_back(t);
+        rep_p.push_back((t + 1) % V); rep_p.push_back((t + 2) % V);
+    }
+    rep_p.push_back(A); rep_p.push_back(B); rep_p.push_back(C); rep_p.push_back(D);
+    model.set_ignore_eos(true);
+    for (int sm = 0; sm < 2; ++sm) {
+        if (sm == 1) {
+            model.set_sampling(0.7f, 0.9f, 16, 4242u, 0.25f);
+            model.set_penalties(1.1f, 0.15f);
+        } else {
+            model.set_sampling(0.f, 1.f, 0, 0u, 0.f);
+            model.set_penalties(1.f, 0.f);
+        }
+        uint64_t st_off[5] = {}, st_on[5] = {};
+        model.spec_abort(0);
+        const auto t_off = model.generate_spec(rep_p, 8, -1, st_off);
+        model.spec_abort(0);
+        const auto t_on = model.generate_spec(rep_p, 8, 4, st_on);
+        check(st_off[1] == 0 && st_on[1] >= 2, "2-GPU SuffixCopy proposes drafts on repeating suffix");
+        check(t_on == t_off, sm ? "2-GPU SuffixCopy sampled+penalties matches baseline"
+                                : "2-GPU SuffixCopy greedy matches baseline");
+    }
+    // Direct 2-GPU LockstepEngine verify(4) + commit(0/2) vs sequential forward() at odd position (ratio=2 rollback):
+    model.set_sampling(0.f, 1.f, 0, 0u, 0.f);
+    model.set_penalties(1.f, 0.f);
+    std::vector<uint32_t> vp(25);
+    for (size_t i = 0; i < vp.size(); ++i) vp[i] = uint32_t((i * 5 + 1) % V);
+    model.prefill_state(vp, 0);
+    std::vector<uint32_t> vseq(6);
+    uint32_t vc = uint32_t(7 % V);
+    for (size_t i = 0; i < vseq.size(); ++i) {
+        vseq[i] = vc;
+        vc = model.forward(vc, uint32_t(vp.size() + i), true);
+    }
+    const uint32_t want_end = vc;
+    model.prefill_state(vp, 0);
+    std::vector<uint32_t> vout;
+    const std::vector<uint32_t> bad4 = {(vseq[0] + 1) % V, (vseq[1] + 2) % V, (vseq[2] + 3) % V, (vseq[3] + 4) % V};
+    model.verify(bad4, uint32_t(vp.size()), vout);
+    model.commit(0);
+    const std::vector<uint32_t> first4(vseq.begin(), vseq.begin() + 4);
+    model.verify(first4, uint32_t(vp.size()), vout);
+    check(vout.size() == 4 && vout[0] == vseq[1] && vout[1] == vseq[2] && vout[2] == vseq[3] && vout[3] == vseq[4],
+          "2-GPU lockstep verify(4) after commit(0) matches sequential forward()");
+    model.commit(2);
+    uint32_t got_end = 0;
+    for (size_t i = 2; i < vseq.size(); ++i)
+        got_end = model.forward(vseq[i], uint32_t(vp.size() + i), true);
+    check(got_end == want_end, "2-GPU forward() after verify+commit(2) matches sequential reference");
+    return g_failures - before;
+}
+
 int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_chunked_prefill_and_sampling(iq_path);
     test_cuda_borrow_and_cancel(iq_path);
     test_cuda_oa_grouped(std::filesystem::path(iq_path).parent_path().string());
     test_decode_graphs_and_fallback(std::filesystem::path(iq_path).parent_path().string());
+    test_verify_commit_and_suffix_copy(iq_path);
     test_prefill_attn_chunk_and_hoist(iq_path);
     {
         const auto g = gguf_open(iq_path);

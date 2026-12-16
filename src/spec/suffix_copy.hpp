@@ -29,7 +29,9 @@ public:
     // The copy draft for the current context: up to `max_tokens` tokens that followed the longest earlier repeat of the
     // context's suffix (the most recent one among equally long repeats). Empty when no repeat reaches min_match.
     std::vector<uint32_t> propose(int max_tokens) const;
-    int last_match() const { return last_match_; }  // the matched length of the last propose() (0: none)
+    int last_match() const { return last_match_; }              // matched length of the last propose() (0: none)
+    int last_match_count() const { return last_match_count_; }  // examined occurrences reaching last_match()
+    int last_consensus() const { return last_consensus_; }      // unanimous continuation prefix length across those occurrences
     size_t size() const { return context_.size(); }
 
 private:
@@ -39,5 +41,7 @@ private:
     std::vector<uint32_t> context_;
     std::unordered_map<uint64_t, std::vector<uint32_t>> index_;  // key hash -> end positions, oldest first
     mutable int last_match_ = 0;
+    mutable int last_match_count_ = 0;
+    mutable int last_consensus_ = 0;
 };
 }  // namespace tqllm

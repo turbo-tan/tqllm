@@ -101,6 +101,11 @@ struct WeightFormat {
     virtual bool grouped_matvec_f32(const Mat & m, const __half * x, float * y,
                                     int groups, int rows_per_group, const int * group_ids,
                                     cudaStream_t s) const;
+    // Multi-token (1..8) grouped FP32 matvec driven by a dedup map [groups][kDedupStride].
+    // Uses grouped_matvec_f32_supported() as its support check and returns false without launching when unsupported.
+    virtual bool grouped_matvec_f32_dedup(const Mat & m, const __half * x, float * y,
+                                          int groups, int rows_per_group, const int * dmap,
+                                          cudaStream_t s) const;
     // Paired FP32-output matvec on two matrices of this format sharing the same input x[n][a.cols]:
     // bitwise identical to two matvec_f32() calls. Returns false without launching when unsupported.
     virtual bool pair_matvec_f32(const Mat & a, const Mat & b, const __half * x,

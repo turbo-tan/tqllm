@@ -2,6 +2,7 @@
 #include "device_caps.hpp"
 #include "ds41_fp4_kv.cuh"
 #include "ds41_kernels.cuh"
+#include "ds41_plan.hpp"
 #include "gguf.hpp"
 #include "graph_capture.hpp"
 #include "moe_common.cuh"
@@ -893,6 +894,152 @@ void test_iq_vec_matvec() {
     run_fmt(tqllm::GGML_IQ1_S, 11, 4, 77, 1024, 2, false);
     run_fmt(tqllm::GGML_IQ2_XXS, 8, 8, 256, 1024, 4, true);
     run_fmt(tqllm::GGML_IQ2_XXS, 8, 8, 77, 1024, 2, false);
+}
+
+void test_iq_dedup_matvec() {
+    if (!tqllm::has_mma_m16n8()) return;
+    struct TiledGuard {
+        bool prev = tqllm_cuda::is_tiled_experts();
+        explicit TiledGuard(bool on) { tqllm_cuda::set_tiled_experts(on); }
+        ~TiledGuard() { tqllm_cuda::set_tiled_experts(prev); }
+    };
+    struct ExpertMtGuard {
+        int fmt = 0, prev = 0;
+        ExpertMtGuard(int f, int mt) : fmt(f), prev(tqllm_cuda::get_expert_mt(f)) { tqllm_cuda::set_expert_mt(f, mt); }
+        ~ExpertMtGuard() { tqllm_cuda::set_expert_mt(fmt, prev); }
+    };
+    auto run_dedup = [](uint32_t ggml_type, int u4h_fmt, int bpb, int rows, int cols, bool test_tiled) {
+        constexpr int n_exp = 5, n_tok = 5, K = 3, total_asg = n_tok * K;
+        const tqllm::WeightFormat *wf = tqllm::expert_weight_format(ggml_type);
+        if (!wf || !wf->has_load_into())
+            throw std::runtime_error("test_iq_dedup_matvec: format missing load_into");
+        const size_t raw_bytes = size_t(rows) * size_t(cols / 256) * size_t(ggml_type == tqllm::GGML_IQ1_S ? 50 : 66);
+        const size_t w_stride = wf->row_bytes(cols) * size_t(rows);
+        const size_t aux_stride = wf->aux_row_bytes(cols) * size_t(rows);
+        std::mt19937 rng(uint32_t(ggml_type * 1009 + rows * 7 + cols));
+        std::vector<uint8_t> ha_w(size_t(n_exp) * w_stride), hb_w(size_t(n_exp) * w_stride);
+        std::vector<uint8_t> ha_aux(size_t(n_exp) * aux_stride), hb_aux(size_t(n_exp) * aux_stride);
+        std::vector<uint8_t> raw(raw_bytes);
+        uint32_t rt_type = 0;
+        const tqllm::WeightFormat *rt_fmt = nullptr;
+        auto fill_raw = [&]() {
+            const size_t bsz = ggml_type == tqllm::GGML_IQ1_S ? 50u : 66u;
+            for (size_t i = 0; i < raw.size(); ++i) raw[i] = uint8_t(rng() & 0xFFu);
+            for (size_t off = 0; off < raw.size(); off += bsz) {
+                const uint16_t d = uint16_t(0x3400u + (rng() & 0x03FFu));
+                raw[off] = uint8_t(d & 0xFFu);
+                raw[off + 1] = uint8_t(d >> 8);
+            }
+        };
+        for (int e = 0; e < n_exp; ++e) {
+            tqllm::Mat ma{}, mb{};
+            fill_raw();
+            if (!wf->load_into(reinterpret_cast<const char *>(raw.data()), raw.size(), rows, cols,
+                               ha_w.data() + size_t(e) * w_stride, w_stride,
+                               ha_aux.data() + size_t(e) * aux_stride, aux_stride, ma))
+                throw std::runtime_error("test_iq_dedup_matvec: load_into A failed");
+            fill_raw();
+            if (!wf->load_into(reinterpret_cast<const char *>(raw.data()), raw.size(), rows, cols,
+                               hb_w.data() + size_t(e) * w_stride, w_stride,
+                               hb_aux.data() + size_t(e) * aux_stride, aux_stride, mb))
+                throw std::runtime_error("test_iq_dedup_matvec: load_into B failed");
+            rt_type = ma.type;
+            rt_fmt = ma.fmt;
+        }
+        if (!rt_fmt || !rt_fmt->has_expert_dedup())
+            throw std::runtime_error("test_iq_dedup_matvec: runtime format missing has_expert_dedup");
+
+        uint8_t *d_wa = nullptr, *d_wb = nullptr, *d_auxa = nullptr, *d_auxb = nullptr;
+        __half *d_x = nullptr;
+        __nv_bfloat16 *d_ref_a = nullptr, *d_ref_b = nullptr, *d_ded_a = nullptr, *d_ded_b = nullptr;
+        __nv_bfloat16 *d_pair_a = nullptr, *d_pair_b = nullptr;
+        int *d_ids = nullptr, *d_dmap = nullptr;
+        check(cudaMalloc(&d_wa, ha_w.size())); check(cudaMalloc(&d_wb, hb_w.size()));
+        check(cudaMalloc(&d_auxa, ha_aux.size())); check(cudaMalloc(&d_auxb, hb_aux.size()));
+        check(cudaMalloc(&d_x, size_t(n_tok) * cols * sizeof(__half)));
+        check(cudaMalloc(&d_ref_a, size_t(total_asg) * rows * sizeof(__nv_bfloat16)));
+        check(cudaMalloc(&d_ref_b, size_t(total_asg) * rows * sizeof(__nv_bfloat16)));
+        check(cudaMalloc(&d_ded_a, size_t(total_asg) * rows * sizeof(__nv_bfloat16)));
+        check(cudaMalloc(&d_ded_b, size_t(total_asg) * rows * sizeof(__nv_bfloat16)));
+        check(cudaMalloc(&d_pair_a, size_t(total_asg) * rows * sizeof(__nv_bfloat16)));
+        check(cudaMalloc(&d_pair_b, size_t(total_asg) * rows * sizeof(__nv_bfloat16)));
+        check(cudaMalloc(&d_ids, size_t(total_asg) * sizeof(int)));
+        check(cudaMemcpy(d_wa, ha_w.data(), ha_w.size(), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_wb, hb_w.data(), hb_w.size(), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_auxa, ha_aux.data(), ha_aux.size(), cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_auxb, hb_aux.data(), hb_aux.size(), cudaMemcpyHostToDevice));
+
+        std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+        std::vector<__half> hx(size_t(n_tok) * cols);
+        for (__half &v : hx) v = __float2half_rn(dist(rng));
+        check(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(__half), cudaMemcpyHostToDevice));
+
+        // 5 tokens x 3 experts with heavy expert sharing (groups of 1..5 tokens per expert).
+        const std::vector<int> h_ids = {0, 1, 2, 0, 2, 3, 0, 1, 4, 0, 2, 1, 0, 3, 2};
+        const std::vector<uint8_t> h_missed(total_asg, 0);
+        const auto dp = tqllm::ds41_build_verify_dedup_maps(h_ids, h_missed, n_tok, K);
+        check(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+        check(cudaMalloc(&d_dmap, dp.gu_map.size() * sizeof(int)));
+        check(cudaMemcpy(d_dmap, dp.gu_map.data(), dp.gu_map.size() * sizeof(int), cudaMemcpyHostToDevice));
+
+        tqllm::Mat mat_a{d_wa, rt_type, rows, cols, d_auxa, rt_fmt};
+        tqllm::Mat mat_b{d_wb, rt_type, rows, cols, d_auxb, rt_fmt};
+
+        auto run_and_compare = [&](bool tiled) {
+            TiledGuard tg(tiled);
+            ExpertMtGuard mt_def(u4h_fmt, 1);
+            // Reference: non-dedup u4h_matvec_k writes row a = 0..total_asg-1 directly.
+            rt_fmt->expert_matvec(mat_a, d_x, d_ref_a, rows, d_ids, n_tok, K, false, nullptr);
+            rt_fmt->expert_matvec(mat_b, d_x, d_ref_b, rows, d_ids, n_tok, K, false, nullptr);
+            // Dedup single & paired write to compact index `idx = gu_map[2 + 8 + c]`.
+            rt_fmt->expert_matvec_dedup(mat_a, d_x, d_ded_a, rows, d_dmap, dp.hit_groups, nullptr);
+            rt_fmt->expert_matvec_dedup(mat_b, d_x, d_ded_b, rows, d_dmap, dp.hit_groups, nullptr);
+            rt_fmt->expert_matvec_dedup2(mat_a, mat_b, d_x, d_pair_a, d_pair_b, rows, d_dmap, dp.hit_groups, nullptr);
+            check(cudaDeviceSynchronize());
+
+            std::vector<uint16_t> ra(size_t(total_asg) * rows), rb(size_t(total_asg) * rows);
+            std::vector<uint16_t> da(size_t(total_asg) * rows), db(size_t(total_asg) * rows);
+            std::vector<uint16_t> pa(size_t(total_asg) * rows), pb(size_t(total_asg) * rows);
+            check(cudaMemcpy(ra.data(), d_ref_a, ra.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(rb.data(), d_ref_b, rb.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(da.data(), d_ded_a, da.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(db.data(), d_ded_b, db.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(pa.data(), d_pair_a, pa.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(pb.data(), d_pair_b, pb.size() * 2, cudaMemcpyDeviceToHost));
+            if (da != pa || db != pb)
+                throw std::runtime_error("test_iq_dedup_matvec: dedup2 != 2x dedup bitwise");
+            for (int g = 0; g < dp.hit_groups; ++g) {
+                const size_t base = size_t(g) * size_t(tqllm::kDs41VerifyDedupStride);
+                const int cnt = dp.gu_map[base + 1];
+                for (int c = 0; c < cnt; ++c) {
+                    const int idx = dp.gu_map[base + 2 + size_t(tqllm::kDs41VerifyDedupCols) + size_t(c)];
+                    const int asg = dp.dn_map[base + 2 + size_t(tqllm::kDs41VerifyDedupCols) + size_t(c)];
+                    for (int r = 0; r < rows; ++r) {
+                        if (da[size_t(idx) * rows + r] != ra[size_t(asg) * rows + r] ||
+                            db[size_t(idx) * rows + r] != rb[size_t(asg) * rows + r])
+                            throw std::runtime_error("test_iq_dedup_matvec: dedup != non-dedup bitwise");
+                    }
+                }
+            }
+        };
+
+        run_and_compare(false);
+        if (test_tiled) {
+            tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(d_wa), n_exp, rows, cols, bpb, nullptr);
+            tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(d_wb), n_exp, rows, cols, bpb, nullptr);
+            run_and_compare(true);
+        }
+
+        check(cudaFree(d_wa)); check(cudaFree(d_wb)); check(cudaFree(d_auxa)); check(cudaFree(d_auxb));
+        check(cudaFree(d_x)); check(cudaFree(d_ref_a)); check(cudaFree(d_ref_b));
+        check(cudaFree(d_ded_a)); check(cudaFree(d_ded_b)); check(cudaFree(d_pair_a)); check(cudaFree(d_pair_b));
+        check(cudaFree(d_ids)); check(cudaFree(d_dmap));
+    };
+
+    run_dedup(tqllm::GGML_IQ1_S, 11, 4, 256, 1024, true);
+    run_dedup(tqllm::GGML_IQ1_S, 11, 4, 77, 1024, false);
+    run_dedup(tqllm::GGML_IQ2_XXS, 8, 8, 256, 1024, true);
+    run_dedup(tqllm::GGML_IQ2_XXS, 8, 8, 77, 1024, false);
 }
 
 void test_fp16_swa_and_f32_math_parity() {

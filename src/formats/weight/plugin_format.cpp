@@ -63,6 +63,10 @@ struct PluginPatch final : WeightFormat {
                             const int * group_ids, cudaStream_t s) const override {
         return !d.gpu_matvec && base->grouped_matvec_f32(m, x, y, groups, rows_per_group, group_ids, s);
     }
+    bool grouped_matvec_f32_dedup(const Mat & m, const __half * x, float * y, int groups, int rows_per_group,
+                                  const int * dmap, cudaStream_t s) const override {
+        return !d.gpu_matvec && base->grouped_matvec_f32_dedup(m, x, y, groups, rows_per_group, dmap, s);
+    }
     bool pair_matvec_f32(const Mat & a, const Mat & b, const __half * x, float * ya, float * yb, int n,
                          cudaStream_t s) const override {
         return !d.gpu_matvec && base->pair_matvec_f32(a, b, x, ya, yb, n, s);

@@ -56,6 +56,23 @@ void launch_grouped_f32(const uint8_t * w, const __half2 * aux, const __half * x
     }
 }
 
+template <int FMT>
+void launch_grouped_f32_dedup(const uint8_t * w, const __half2 * aux, const __half * x, float * y,
+                              int groups, int rows_per_group, int cols, const int * dmap, cudaStream_t s) {
+    const dim3 grid(unsigned((int64_t(rows_per_group) + 15) / 16),
+                    unsigned(std::min(groups, tqllm_cuda::kDedupGridGroups)));
+    if (cols <= 256) {
+        u4h_matvec_k<tqllm_cuda::kDedupCols, float, 1, FMT, 0, true, 1, false, 2><<<grid, 64, 0, s>>>(
+            w, aux, x, y, rows_per_group, cols, 0, nullptr, 0, dmap, 1, false, nullptr, nullptr, nullptr, groups);
+    } else if (cols <= 512) {
+        u4h_matvec_k<tqllm_cuda::kDedupCols, float, 1, FMT, 0, true, 1, false, 4><<<grid, 128, 0, s>>>(
+            w, aux, x, y, rows_per_group, cols, 0, nullptr, 0, dmap, 1, false, nullptr, nullptr, nullptr, groups);
+    } else {
+        u4h_matvec_k<tqllm_cuda::kDedupCols, float, 1, FMT, 0, true, 1, false, 8><<<grid, 256, 0, s>>>(
+            w, aux, x, y, rows_per_group, cols, 0, nullptr, 0, dmap, 1, false, nullptr, nullptr, nullptr, groups);
+    }
+}
+
 }  // namespace
 
 bool u4h_grouped_matvec_f32_can_run(const Mat & w, int groups, int rows_per_group,
@@ -79,6 +96,18 @@ bool u4h_grouped_matvec_f32(const Mat & w, const __half * x, float * y,
     const auto * aux_ptr = static_cast<const __half2 *>(w.aux);
     if (id == 6) launch_grouped_f32<6>(w_ptr, aux_ptr, x, y, groups, rows_per_group, w.cols, group_ids, s);
     else launch_grouped_f32<7>(w_ptr, aux_ptr, x, y, groups, rows_per_group, w.cols, group_ids, s);
+    return true;
+}
+
+bool u4h_grouped_matvec_f32_dedup(const Mat & w, const __half * x, float * y,
+                                  int groups, int rows_per_group, const int * dmap,
+                                  cudaStream_t s) {
+    int id = -1;
+    if (!check_grouped_f32(w, groups, rows_per_group, device_caps(), x, y, dmap, true, id)) return false;
+    const auto * w_ptr = static_cast<const uint8_t *>(w.p);
+    const auto * aux_ptr = static_cast<const __half2 *>(w.aux);
+    if (id == 6) launch_grouped_f32_dedup<6>(w_ptr, aux_ptr, x, y, groups, rows_per_group, w.cols, dmap, s);
+    else launch_grouped_f32_dedup<7>(w_ptr, aux_ptr, x, y, groups, rows_per_group, w.cols, dmap, s);
     return true;
 }
 

@@ -262,6 +262,7 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
         case 8: TQ_DEDUP(8); break;
         case 9: TQ_DEDUP(9); break;
         case 10: TQ_DEDUP(10); break;
+        case 11: k_iq1s_expert_matvec_dedup(w, aux, x, y, rows, cols, dmap, groups, mt, stream); break;
         case 12: TQ_DEDUP(12); break;
         case 13: TQ_DEDUP(13); break;
         case 14: TQ_DEDUP(14); break;
@@ -287,6 +288,7 @@ void set_tiled_experts(bool on) {
     if (g_dev_tiled_refs[dev][0] == 0 && g_dev_tiled_refs[dev][1] == 0) g_dev_tiled_base[dev] = on;
     cudaMemcpyToSymbol(c_tiled_experts, &v, sizeof v);
     quant_i8_set_tiled(v);
+    quant_iq1s_dedup_set_tiled(v);
 }
 bool is_tiled_experts() {
     return g_tiled_experts.load(std::memory_order_acquire);
@@ -306,6 +308,7 @@ void acquire_tiled_experts(bool on) {
     // Always sync the current device's __constant__ symbol (cudaMemcpyToSymbol is per-device).
     cudaMemcpyToSymbol(c_tiled_experts, &want, sizeof want);
     quant_i8_set_tiled(want);
+    quant_iq1s_dedup_set_tiled(want);
 }
 void release_tiled_experts(bool on) noexcept {
     std::lock_guard<std::mutex> lk(g_dispatch_mu);
@@ -319,6 +322,7 @@ void release_tiled_experts(bool on) noexcept {
         const int prev = g_dev_tiled_base[dev] ? 1 : 0;
         (void) cudaMemcpyToSymbol(c_tiled_experts, &prev, sizeof prev);
         quant_i8_set_tiled(prev);
+        quant_iq1s_dedup_set_tiled(prev);
     }
 }
 int tiled_block_bytes(int fmt) { return tiled_bpb(fmt); }
@@ -415,6 +419,7 @@ static void dedup2_launch(int fmt, const uint8_t * wa, const void * auxa, const 
         case 8: TQ_DEDUP2(8); break;
         case 9: TQ_DEDUP2(9); break;
         case 10: TQ_DEDUP2(10); break;
+        case 11: k_iq1s_expert_matvec_dedup2(wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, mt, pf, stream); break;
         case 12: TQ_DEDUP2(12); break;
         case 13: TQ_DEDUP2(13); break;
         case 14: TQ_DEDUP2(14); break;

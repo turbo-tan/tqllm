@@ -40,9 +40,14 @@ int main() {
         expect(s.propose(2) == Tokens({10, 11}), "longest repeat");
         expect(s.last_match() == 4, "longest length");
     }
-    {   // equally long repeats: the most recent
-        auto s = make(2, 2, {5, 1, 2, 30, 6, 1, 2, 40, 7, 1, 2});
-        expect(s.propose(1) == Tokens({40}), "most recent of equals");
+    {   // equally long repeats: the most recent, with match_count and unanimous continuation consensus
+        auto s = make(2, 2, {5, 1, 2, 30, 31, 32, 6, 1, 2, 30, 31, 99, 7, 1, 2});
+        expect(s.propose(3) == Tokens({30, 31, 99}), "most recent of equals");
+        expect(s.last_match() == 2 && s.last_match_count() == 2 && s.last_consensus() == 2,
+               "consensus stops before branching token");
+        auto b = make(2, 2, {5, 1, 2, 30, 6, 1, 2, 40, 7, 1, 2});
+        expect(b.propose(2) == Tokens({40, 7}), "most recent at immediate branch");
+        expect(b.last_match_count() == 2 && b.last_consensus() == 0, "immediate branch has consensus 0");
     }
     {   // a repeat running into the suffix continues with its period
         auto s = make(2, 4, {5, 6, 7, 5, 6, 7, 5, 6});

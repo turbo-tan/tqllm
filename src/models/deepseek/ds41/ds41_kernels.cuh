@@ -140,6 +140,6 @@ bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const v
                                    const int * topk_ids, const int * topk_counts, float * part_acc, float * part_md,
                                    int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                                    float scale, bool has_ckv, int split_k, cudaStream_t s, bool ckv_fp4 = false,
-                                   bool swa_fp16 = false, const int * d_pos = nullptr);
+                                   bool swa_fp16 = false, const int * d_pos = nullptr, int T = 1);
 
 }  // namespace tqllm_cuda
