@@ -742,7 +742,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // DFlash2 drafter (manifest dflash=): one sequence at a time drafts with it, several with MTP (Strata's Auto rule);
     // loaded before the banks are sized so its weights, tables and K/V ring are counted
     if (tqllm::flashnext::should_load_dflash(int(slots_.size()), !f.dflash.empty(), bool(f.mtp_cache),
-                                             f.slots >= c.experts, f.slots_auto, checkpoint.run.unified_memory)) {
+                                             f.slots >= c.experts, f.slots_auto, checkpoint.run.unified_memory, volta_small)) {
         PersistentAlloc keep;
         const int dvocab = checkpoint.draft_vocab_size();
         const uint32_t * dmap = checkpoint.draft_vocab_device();
