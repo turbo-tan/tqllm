@@ -1387,7 +1387,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             S().d1_ = S().model_->mtp_batch(toks, res + size_t(q - b) * W, q + 1);
         }
     };
-    const bool dfl = f_.drafter && f_.dfl_feat;
+    const bool dfl = tqllm::flashnext::request_uses_dflash(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_);
     // hold the first streamed token until post-prompt KV moves and bank refills finish so decode does not stall at token 1
     const bool hold_first = host_res || (!run.split && S().ledger_ && S().ledger_->borrowed_total() > 0);
     const bool late_first = split_first_token_late(run.head_only, host_res);
@@ -1407,6 +1407,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (first_token_hook_ && !hold_first) first_token_hook_();
     };
     if (dfl) { S().model_->cap_layers = &f_.drafter->target_layers(); S().model_->cap_out = f_.dfl_feat->p; S().model_->cap_stride = f_.drafter->features(); S().model_->cap_next_attn_mix = f_.drafter->next_attn_mix(); }
+    else if (f_.drafter) { S().model_->cap_layers = nullptr; S().model_->cap_out = nullptr; S().model_->cap_next_attn_mix = false; }  // an MTP request: no capture
     std::unique_ptr<Device<float>> last_res;  // kv_inline: the prompt's last residual row, for its MTP layer after the trunk
     // a multi-chunk prompt's forwards (its 64-row snapshot tail too) take the split's pipelined send (pipelined_forward)
     struct PromptChunks { DecodeModel & m; PromptChunks(DecodeModel & d, bool on) : m(d) { m.prompt_chunks = on; } ~PromptChunks() { m.prompt_chunks = false; } }

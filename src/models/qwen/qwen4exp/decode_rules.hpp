@@ -225,7 +225,11 @@ inline bool split_admit(const std::vector<int> & per_rank_fits) {
 struct DrafterPick { double rate[2] = {0, 0}; int seen[2] = {0, 0}; int step = 0, cur = 0; };
 constexpr int kPickWarm = 4, kPickEvery = 32, kPickProbe = 2;
 constexpr double kPickAlpha = 0.25;
-inline bool sampled_drafts_with_mtp(float temp) { return temp > 0.f; }  // both drafters loaded: sampled -> MTP
+// Both drafters loaded (--drafter auto): each request runs as if only one were: greedy as DFlash2 alone, sampled as MTP
+// alone (no DFlash2 capture / inject, MTP side accept on). Sharing steps cost ~10 % either way (3090 16 prompts 12-16:
+// shared greedy 278 vs DFlash2 alone 313, shared temp 1.0 218 vs MTP alone 242 tok/s).
+inline bool request_uses_dflash(bool dflash_loaded, bool mtp_loaded, float temp) { return dflash_loaded && !(mtp_loaded && temp > 0.f); }
+inline bool request_uses_mtp(bool dflash_loaded, bool mtp_loaded, float temp) { return mtp_loaded && !request_uses_dflash(dflash_loaded, mtp_loaded, temp); }
 inline int pick_drafter(const DrafterPick & p) {  // 0 = DFlash2, 1 = MTP
     if (p.step < kPickWarm) return 0;
     if (p.step < 2 * kPickWarm) return 1;

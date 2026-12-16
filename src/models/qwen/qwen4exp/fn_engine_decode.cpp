@@ -235,16 +235,14 @@ bool FlashNextEngine::spec_advance() try {
     const int drafts = S().req_drafts_ > 0 ? S().req_drafts_ : S().live_drafts_.window(f_.drafts, resident);
     const uint64_t step_misses0 = f_.cache ? f_.cache->stats().misses : 0;
     const int y = S().out_.back();
-    const bool dfl_on = f_.drafter && f_.dfl_feat;
+    const bool dfl_on = tqllm::flashnext::request_uses_dflash(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_);
+    const bool mtp_on = tqllm::flashnext::request_uses_mtp(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_);
     // head_only: drafting, the head and the MTP layer run on the last rank; it sends the block and the picked tokens
     auto & run = f_.cp->run; const bool head = run.head_here();
     int which = 1;
     if (dfl_on && head) {
         const auto choice = tqllm::flashnext::select_drafter_by_residency(dfl_on, bool(f_.mtp_cache), resident);
-        which = (choice == tqllm::flashnext::DrafterChoice::Mtp) ? 1 : ((!f_.mtp_cache || drafts <= 0) ? 0 : pick_drafter(S().pick_));
-        // --drafter auto: a sampled request accepts fewer of the DFlash2 chain's drafts than MTP's (3090 12-16, temp 1:
-        // DFlash2 182, MTP 242 tok/s), so it drafts with MTP; greedy keeps the pick above
-        if (f_.mtp_cache && drafts > 0 && tqllm::flashnext::sampled_drafts_with_mtp(S().temp_)) which = 1;
+        which = (choice == tqllm::flashnext::DrafterChoice::Mtp && mtp_on) ? 1 : ((!mtp_on || drafts <= 0) ? 0 : pick_drafter(S().pick_));
     }
     // --split layer, every rank drafting: the pick reads wall-clock rates, which differ per rank; rank 0's choice goes to the
     // others so all run the same step (a rank-local pick made rank 0 verify 32 rows while rank 1 ran 8: "the ranks diverged")
@@ -466,7 +464,7 @@ bool FlashNextEngine::spec_advance() try {
         for (int i = 0; i < m && int(S().out_.size()) < S().generate_; ++i) { S().out_.push_back(v[i]); if (is_eos(v[i])) { m = i + 1; break; } }
         m = committed_rows(m, int(S().out_.size()) - int(out0));  // a max_tokens cut keeps the state at the output's end
         // one sequence, MTP catch-up next: the state commit runs beside it (joined after the catch-up)
-        const bool side_accept = head && f_.mtp_cache && !dfl_on && !run.self_spec && (!run.split || run.head_only);
+        const bool side_accept = head && mtp_on && !dfl_on && !run.self_spec && (!run.split || run.head_only);
         if (side_accept) S().model_->accept_overlapped(m); else S().model_->accept(m);
         count_step(S(), dr.size(), m);
         if (copy_step)
@@ -481,8 +479,8 @@ bool FlashNextEngine::spec_advance() try {
         // no decode-time bank growth: growing every bank at the first decode step rebuilt all 48 banks and cut the hit rate
         // (3090 one card, 32K after short chats: 80 -> 88 % hit, 50.1 -> 80.9 tok/s without; 2x4090 split 8K: 26-36 -> 101)
         const bool done_now = int(S().out_.size()) >= S().generate_ || is_eos(S().out_.back());
-        const bool dfl_only = dfl_on && !f_.mtp_cache;
-        if (head && f_.mtp_cache && !dfl_only && !run.self_spec && mtp_after_step(drafts, bool(f_.drafter))) {
+        const bool dfl_only = dfl_on && !mtp_on;
+        if (head && mtp_on && !dfl_only && !run.self_spec && mtp_after_step(drafts, bool(f_.drafter))) {
             if (!run.split && !S().model_->gpu_ple_active()) S().model_->ple_queue(S().out_.back());
             const std::vector<int> acc_toks(v.begin(), v.begin() + m);
             draft_noise(uint32_t(S().out_.size()));  // d1_ of the next step: the draft of the next output index

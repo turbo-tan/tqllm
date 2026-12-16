@@ -344,7 +344,10 @@ public:
     void spec_step(const int * ids, int n, bool * done) override;
     bool incremental() const override { return true; }
     bool has_drafter() const override { return f_.cp->has_mtp || f_.drafter != nullptr; }
-    bool native_mtp() const override { return f_.cp->has_mtp && !f_.drafter; }
+    // MTP drafts this request (--drafter auto: a sampled one); set_sampling runs first, so tqserve's MTP depth applies
+    bool native_mtp() const override {
+        return f_.cp->has_mtp && (!f_.drafter || tqllm::flashnext::request_uses_mtp(true, bool(f_.mtp_cache), slots_[size_t(cur_)].temp_));
+    }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) override {
         S().presence_ = presence > 0.f ? presence : 0.f;
         S().temp_ = temperature; S().top_p_ = top_p > 0.f && top_p <= 1.f ? top_p : 1.f; S().top_k_ = top_k; S().seed_ = seed ? seed : 0x9e3779b97f4a7c15ull; S().loose_draws_ = 0; S().rng_.seed(seed ? seed : 0x9e3779b97f4a7c15ull);
