@@ -242,6 +242,9 @@ bool FlashNextEngine::spec_advance() try {
     if (dfl_on && head) {
         const auto choice = tqllm::flashnext::select_drafter_by_residency(dfl_on, bool(f_.mtp_cache), resident);
         which = (choice == tqllm::flashnext::DrafterChoice::Mtp) ? 1 : ((!f_.mtp_cache || drafts <= 0) ? 0 : pick_drafter(S().pick_));
+        // --drafter auto: a sampled request accepts fewer of the DFlash2 chain's drafts than MTP's (3090 12-16, temp 1:
+        // DFlash2 182, MTP 242 tok/s), so it drafts with MTP; greedy keeps the pick above
+        if (f_.mtp_cache && drafts > 0 && tqllm::flashnext::sampled_drafts_with_mtp(S().temp_)) which = 1;
     }
     // --split layer, every rank drafting: the pick reads wall-clock rates, which differ per rank; rank 0's choice goes to the
     // others so all run the same step (a rank-local pick made rank 0 verify 32 rows while rank 1 ran 8: "the ranks diverged")

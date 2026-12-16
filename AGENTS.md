@@ -61,8 +61,10 @@ Use these unless the user asks otherwise. Clients send sampling per request (`te
 **Drafter (speculative decoding: same output, faster).** For Qwen4-35B-A3B served to one user, tqserve drafts with
 DFlash2 by default: it uses `drafters/Qwen4-35B-A3B-DFlash2-Q8_0.gguf` from the model's folder, else from
 `~/.cache/tqllm/`, else downloads it once from the model repo (420 MB, sha256-checked; needs `curl`). One RTX 3090,
-coding prompts: 446 tok/s with the MTP head, 647 tok/s with DFlash2, same pass rate. Change it with `--no-auto-draft`,
-`--mtp` (the model's own MTP head) or `-md FILE`. With `--np 2` or more it is not attached: several users draft with
+coding prompts: 446 tok/s with the MTP head, 647 tok/s with DFlash2, same pass rate. The default `--drafter auto` also
+keeps the MTP head loaded and picks per request: greedy (temperature 0) drafts with DFlash2, sampled requests with MTP,
+which accepts more of its drafts there (16 mixed prompts, one 3090: greedy 313 tok/s; temperature 1.0 242 with MTP
+vs 182 with DFlash2). `--drafter dflash2` or `--drafter mtp` forces one; `-md FILE` and `--mtp` work as before. With `--np 2` or more it is not attached: several users draft with
 the MTP head (`--mtp`). In Docker the models folder is read-only and the cache is lost with the container, so put the
 drafter in the models folder:
 `hf download YTan2000/Qwen4.0-35B-A3B-TQ Qwen4-35B-A3B-TQT.gguf drafters/Qwen4-35B-A3B-DFlash2-Q8_0.gguf --local-dir models`.

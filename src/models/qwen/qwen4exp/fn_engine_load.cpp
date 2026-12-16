@@ -217,7 +217,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     { int dev = 0, um = 0; cudaGetDevice(&dev);
       f.cp->run.unified_memory = cudaDeviceGetAttribute(&um, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) == cudaSuccess && um; }
     const auto & c = f.cp->config; auto & checkpoint = *f.cp; FnConfig & run = checkpoint.run; FnRuntime & rt = checkpoint.rt;
-    const bool mtp_loaded = checkpoint.has_mtp && f.drafts > 0 && (f.dflash.empty() || !f.mtp.empty());
+    const bool mtp_loaded = checkpoint.has_mtp && f.drafts > 0 && (f.dflash.empty() || !f.mtp.empty() || options.draft_keep_mtp);
     const uint64_t mtp_bytes = mtp_loaded ? checkpoint.mtp_bytes() : 0;
     if (run.split) {  // --split layer: this rank's trunk layers; what one rank cannot cover yet is refused
         require(!run.ep, "--split layer and --split experts cannot be combined");

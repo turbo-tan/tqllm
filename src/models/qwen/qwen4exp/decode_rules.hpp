@@ -225,6 +225,7 @@ inline bool split_admit(const std::vector<int> & per_rank_fits) {
 struct DrafterPick { double rate[2] = {0, 0}; int seen[2] = {0, 0}; int step = 0, cur = 0; };
 constexpr int kPickWarm = 4, kPickEvery = 32, kPickProbe = 2;
 constexpr double kPickAlpha = 0.25;
+inline bool sampled_drafts_with_mtp(float temp) { return temp > 0.f; }  // both drafters loaded: sampled -> MTP
 inline int pick_drafter(const DrafterPick & p) {  // 0 = DFlash2, 1 = MTP
     if (p.step < kPickWarm) return 0;
     if (p.step < 2 * kPickWarm) return 1;

@@ -172,7 +172,10 @@ void usage() {
                  "[--monitor-port N (optional separate dashboard port; default: API port)] [--repeat-limit N (default 256, 0 off)] [--idle-exit-seconds N (default 0, off)] [--peer http://HOST:PORT ...] [--state-listen HOST:PORT] [--state-peer HOST:PORT ...] [--list-kv] [--list-flags]\n"
               << tqllm::engine_options_usage()
               << "  GET /admin/slots: allocated / active limit / busy / queued; POST /admin/slots {\"slots\": k}: live parallelism (np > 1)\n"
-                 "  --no-auto-draft: do not attach the default drafter (Qwen4-35B-A3B, one user: DFlash2, found next to the model or downloaded once)\n"
+                 "  --drafter auto|dflash2|mtp: Qwen4-35B-A3B, one user (default auto): auto loads DFlash2 (next to the model or\n"
+                 "    downloaded once) and the MTP head, greedy requests draft with DFlash2, sampled ones with MTP; dflash2 = DFlash2\n"
+                 "    only; mtp = MTP head only (same as --no-auto-draft)\n"
+                 "  --no-auto-draft: do not attach the default drafter (= --drafter mtp)\n"
                  "  --np N: serve N requests concurrently (batched verify; drafts with -md, else one token per step); --context is split evenly across them\n"
                  "  --idle-exit-seconds N: exit cleanly after N seconds with no request in flight (0 = disabled; frees VRAM in on-demand setups)\n"
                  "  --peer URL (repeatable): other tqserve boxes with the same model; each chat request goes to the box expected to\n"
@@ -444,7 +447,8 @@ int main(int argc, char ** argv) {
     std::string template_file, template_kwargs_text;
     int image_min_tokens = 8, image_max_tokens = 4096;
     tqllm::EngineOptions engine;
-    bool no_auto_draft = false;  // --no-auto-draft: never attach the default drafter (auto_drafter.hpp)
+    bool no_auto_draft = false;  // --no-auto-draft / --drafter mtp: never attach the default drafter (auto_drafter.hpp)
+    bool drafter_keep_mtp = true;  // --drafter auto (default): the MTP head stays loaded beside the default DFlash2
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -513,6 +517,11 @@ int main(int argc, char ** argv) {
             else if (arg == "--frequency-penalty") tqserve::sampling_defaults().frequency_penalty = std::stof(value());
             else if (arg == "--np") np = static_cast<uint32_t>(std::stoul(value()));
             else if (arg == "--no-auto-draft") no_auto_draft = true;
+            else if (arg == "--drafter") {
+                const std::string v = value();
+                if (v == "mtp") no_auto_draft = true; else if (v == "dflash2") drafter_keep_mtp = false;
+                else if (v != "auto") { std::cerr << "--drafter: auto, dflash2 or mtp\n"; return 2; }
+            }
             else if (arg == "--mmproj") mmproj = value();
             else if (arg == "--image-min-tokens") image_min_tokens = std::stoi(value());
             else if (arg == "--image-max-tokens") image_max_tokens = std::stoi(value());
@@ -633,7 +642,9 @@ int main(int argc, char ** argv) {
                 const auto & f = *tqllm::auto_drafter_for(arch);
                 if (auto d = tqllm::auto_drafter_path(model_path, f); !d.empty()) {
                     engine.draft_model = d;
-                    std::cerr << "tqserve: drafting with DFlash2 " << d << " (default for one user; --no-auto-draft or --mtp to change)\n";
+                    engine.draft_keep_mtp = drafter_keep_mtp;
+                    std::cerr << "tqserve: drafting with DFlash2 " << d << (drafter_keep_mtp ? " for greedy requests, the MTP head for sampled ones" : "")
+                              << " (--drafter auto|dflash2|mtp to change)\n";
                 }
             }
         }

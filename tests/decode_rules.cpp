@@ -899,6 +899,8 @@ int main() {
         DrafterPick r; for (int s = 0; s < 8; ++s) drafter_done(r, pick_drafter(r), 5, 0.025);
         for (int s = 0; s < 40; ++s) { const int w = pick_drafter(r); drafter_done(r, w, w ? 5 : 1, 0.025); }
         check(pick_drafter(r) == 1 || r.step % kPickEvery >= kPickEvery - kPickProbe, "DFlash2 falling behind mid-request: MTP takes over");
+        check(sampled_drafts_with_mtp(1.0f) && sampled_drafts_with_mtp(0.6f) && !sampled_drafts_with_mtp(0.f),
+              "--drafter auto: sampled requests draft with MTP, greedy ones keep the DFlash2 pick");
     }
     {   // side branches: one sequence on device maps only
         check(side_branches(true, false, false, false), "device maps, one sequence: side branches");
