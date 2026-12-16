@@ -3,6 +3,7 @@
 // Causal gated attention for n prompt tokens at positions pos .. pos + n - 1 (their K / V already in the caches):
 // workgroup (query head h, token t) walks positions 0 .. pos + t in tiles of 256 with an online softmax. Scores: one
 // subgroup per position, lanes over the head dims (8-byte FP16 loads); values: lane = dim. q [n][heads][2 hd].
+// QSA: token t walks its selection entries (sel row t, qsa_select.glsl) instead of positions 0 .. pos + t.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer Q { vec4 q4[]; };
@@ -10,13 +11,23 @@ layout(std430, binding = 1) readonly buffer KC { uvec2 kc[]; };
 layout(std430, binding = 2) readonly buffer VC { float16_t vc[]; };
 layout(std430, binding = 3) writeonly buffer O { float o[]; };
 layout(std430, binding = 4) readonly buffer Step { uint token; uint pos; } s;
+#ifdef QSA
+layout(std430, binding = 5) readonly buffer Sel { uint sel[]; };
+layout(push_constant) uniform Push { uint heads, kv_heads, hd, q_stride; float scale; uint width, ratio, need_cap; } p;
+#include "qsa_select.glsl"
+#define LAST(qp) (qsa_entries(qp, p.width) - 1u)
+#define POSITION(i) qsa_position(i, last_pos, p.width, p.ratio, tk * p.need_cap)
+#else
 layout(push_constant) uniform Push { uint heads, kv_heads, hd, q_stride; float scale; } p;
+#define LAST(qp) (qp)
+#define POSITION(i) (i)
+#endif
 const uint TILE = 256u;
 shared float sc[TILE];
 void main() {
     const uint h = gl_WorkGroupID.x, tk = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
     const uint kvh = h / (p.heads / p.kv_heads), width = p.kv_heads * p.hd, koff = kvh * p.hd;
-    const uint last = s.pos + tk, qb = tk * p.heads * p.q_stride + h * p.q_stride;
+    const uint last_pos = s.pos + tk, last = LAST(last_pos), qb = tk * p.heads * p.q_stride + h * p.q_stride;
     const uint lane = gl_SubgroupInvocationID, lanes = gl_SubgroupSize, sg = gl_SubgroupID, groups = gl_NumSubgroups;
     const uint per_lane = p.hd / 4u / lanes;
     vec4 qv[4];
@@ -26,7 +37,7 @@ void main() {
         const uint count = min(TILE, last + 1u - first);
         barrier();
         for (uint i = sg; i < count; i += groups) {
-            const uint row = ((first + i) * width + koff) / 4u;
+            const uint row = (POSITION(first + i) * width + koff) / 4u;
             float d = 0.0;
             for (uint u = 0u; u < per_lane; ++u) {
                 const uvec2 k2 = kc[row + lane + u * lanes];
@@ -43,7 +54,7 @@ void main() {
         for (uint i = 0u; i < count; ++i) {
             const float e = exp(sc[i] - mt);
             l += e;
-            if (t < p.hd) acc = fma(e, float(vc[(first + i) * width + koff + t]), acc);
+            if (t < p.hd) acc = fma(e, float(vc[POSITION(first + i) * width + koff + t]), acc);
         }
         m = mt;
     }
