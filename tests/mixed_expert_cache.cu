@@ -901,6 +901,14 @@ static void run() {
                 exact.stats().bank_drops == 1, "same-capacity rebuild must fit with every other bank still live");
         selected = &cache;
     }
+    // First bank build on load_into()-capable formats must not upload zero-filled bank slots over PCIe.
+    {
+        MixedExpertCache partial(1, experts, hidden, ff, slots, limit, source, nullptr);
+        partial.prepare_for_compute(0, {0});
+        const uint64_t expected_one_slot = partial.bank_bytes(0) / uint64_t(slots);
+        require(partial.stats().transfer_bytes == expected_one_slot,
+                "first load_into bank build transferred unpopulated zero slots");
+    }
     const auto stable = cache.stats(); bool rejected = false; bad = true;
     try { cache.prepare(3, {3, 4}); } catch (const std::invalid_argument &) { rejected = true; }
     bad = false; require(rejected && cache.stats().misses == stable.misses, "bad mixed source mutated cache");

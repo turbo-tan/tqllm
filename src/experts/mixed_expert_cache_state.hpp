@@ -634,6 +634,76 @@ struct MixedExpertCache::State {
             }
             return bank;
         }
+        // Fast path for formats with load_into(): probe runtime format/layout on 1 single zero row
+        // (avoiding a multi-hundred-MB zero vector, CPU zero-repack, pageable PCIe zero-upload, and dead
+        // dense *_tune() launches), then allocate all bank planes in one coalesced device buffer matching
+        // the saved_cap rebuild path above (every slot starts empty and is written before it is read).
+        std::array<Mat, 3> probed_mat{};
+        std::array<size_t, 3> probed_w{}, probed_a{};
+        bool all_fast_bank = true;
+        for (int p = 0; p < 3 && all_fast_bank; ++p) {
+            const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+            if (sample[p].bytes.size > budget / capacity) throw std::invalid_argument("mixed cache: raw bank exceeds budget");
+            const auto * format = expert_weight_format(sample[p].type);
+            size_t slot = 0;
+            if (format->expert_slot_layout(sample[p].type, rows, cols, sample[p].bytes.size, slot) ||
+                !format->has_load_into() || rows <= 0 || (sample[p].bytes.size % size_t(rows)) != 0) {
+                all_fast_bank = false;
+                break;
+            }
+            const size_t w_rb = format->row_bytes(cols);
+            const size_t a_rb = format->aux_row_bytes(cols);
+            if (!w_rb) { all_fast_bank = false; break; }
+            std::vector<char> one_raw(sample[p].bytes.size / size_t(rows), 0);
+            std::vector<char> one_w(w_rb, 0);
+            std::vector<char> one_a(a_rb ? a_rb : 1u, 0);
+            Mat pm{};
+            if (!format->load_into(one_raw.data(), one_raw.size(), 1, cols,
+                                   one_w.data(), w_rb, a_rb ? one_a.data() : nullptr, a_rb, pm) ||
+                !pm.fmt || pm.fmt->basis() != Basis::Plain ||
+                pm.fmt->row_bytes(cols) != w_rb || pm.fmt->aux_row_bytes(cols) != a_rb) {
+                all_fast_bank = false;
+                break;
+            }
+            pm.fmt->check_expert_support();
+            const size_t st = w_rb * size_t(rows);
+            const size_t ax = a_rb * size_t(rows);
+            if ((st + ax) > budget / size_t(capacity)) {
+                all_fast_bank = false;
+                break;
+            }
+            pm.p = nullptr;
+            pm.aux = nullptr;
+            pm.rows = capacity * rows;
+            pm.cols = cols;
+            probed_mat[size_t(p)] = pm;
+            probed_w[size_t(p)] = st;
+            probed_a[size_t(p)] = ax;
+        }
+        if (all_fast_bank) {
+            for (int p = 0; p < 3; ++p) {
+                bank->types[p] = sample[p].type;
+                bank->raw_stride[p] = sample[p].bytes.size;
+                bank->stride[p] = probed_w[size_t(p)];
+                bank->aux_stride[p] = probed_a[size_t(p)];
+                const size_t w_b = bank->stride[p] * size_t(capacity);
+                const size_t a_b = bank->aux_stride[p] * size_t(capacity);
+                const size_t bytes = w_b + a_b;
+                const size_t total = expert_bank_piece_span(w_b) + (a_b ? expert_bank_piece_span(a_b) : 0u);
+                char * base = static_cast<char *>(const_cast<void *>(upload(nullptr, bytes, bank->memory, layer, total - bytes)));
+                Mat m = probed_mat[size_t(p)];
+                m.p = base;
+                m.aux = a_b ? (base + expert_bank_piece_span(w_b)) : nullptr;
+                bank->matrices[p] = m;
+            }
+            auto & sm = saved_mat[layer]; auto & sp = saved_piece[layer];
+            for (int p = 0; p < 3; ++p) {
+                sm[p] = bank->matrices[p]; sm[p].p = nullptr; sm[p].aux = nullptr;
+                sp[2 * p] = bank->stride[p]; sp[2 * p + 1] = bank->aux_stride[p];
+            }
+            saved_type[layer] = bank->types; saved_cap[layer] = capacity;
+            return bank;
+        }
         for (int p = 0; p < 3; ++p) {
             const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
             if (sample[p].bytes.size > budget / capacity) throw std::invalid_argument("mixed cache: raw bank exceeds budget");
