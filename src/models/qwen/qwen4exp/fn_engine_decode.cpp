@@ -399,6 +399,8 @@ bool FlashNextEngine::spec_advance() try {
                     const int dlim = S().req_drafts_ > 0 ? S().req_drafts_ : (drafts > 0 ? drafts : f_.drafter->block() - 1);
                     const int want = std::min(dlim, f_.drafter->block() - 1);
                     const auto td0 = std::chrono::steady_clock::now();
+                    f_.drafter->set_noise(S().temp_ > 0.f, S().seed_, uint32_t(S().out_.size()), S().temp_,
+                                          tqllm::flashnext::coupled_draft_log_cut(S().top_k_, S().top_p_));
                     const auto d = f_.drafter->draft(uint32_t(y), pos0, want, dfl_embed(), dfl_head());
                     dfl_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - td0).count();
                     int keep = int(d.size());

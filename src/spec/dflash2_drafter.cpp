@@ -675,7 +675,10 @@ std::vector<uint32_t> Dflash2Drafter::draft(uint32_t anchor, uint32_t pos, int w
     want = std::min(want, B - 1);
     if (want <= 0) return {};
     run_lattice(anchor, pos, embed, head);
-    tqllm_cuda::dflash_chain(idx_, score_, want, tok_, s_);
+    if (noise_on_)
+        tqllm_cuda::dflash_chain_coupled(idx_, score_, want, tok_, noise_seed_, noise_base_, noise_inv_temp_, noise_log_cut_, s_);
+    else
+        tqllm_cuda::dflash_chain(idx_, score_, want, tok_, s_);
     std::vector<uint32_t> out(static_cast<size_t>(want)), cand(size_t(B) * 16); std::vector<float> val(size_t(B) * 16);
     ck(cudaMemcpyAsync(out.data(), tok_, size_t(want) * 4, cudaMemcpyDeviceToHost, s_));
     if (tau_ > 0.f || record_confs_) {

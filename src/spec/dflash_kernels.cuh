@@ -32,6 +32,12 @@ void dflash_tree(const uint32_t * idx, const float * score, const uint32_t * anc
                  int * par, int * dep, cudaStream_t, float inv_temp = 1.f, float min_prob = 0.f);
 // Device-side greedy chain (want tokens) from the DFlash2 lattice, the same picks as the host chain.
 void dflash_chain(const uint32_t * idx, const float * score, int want, uint32_t * tok, cudaStream_t);
+// Coupled chain for a sampled request: draft i (output index base + i) is the Gumbel-max of score / T + g(gumbel_key(seed,
+// base + i), token) over its 16 candidates (those within log_cut of the row's best), the noise the target's own draw at that
+// index uses (fn_engine_decode.cpp pick). The drafts then equal the target's sampled tokens whenever the two distributions
+// agree; the output stays an exact sample of the target whatever is drafted.
+void dflash_chain_coupled(const uint32_t * idx, const float * score, int want, uint32_t * tok, uint64_t seed, uint32_t base,
+                          float inv_temp, float log_cut, cudaStream_t);
 void dflash_chain_multi(const uint32_t * idx, const float * score, int idx_stride, int score_stride, int want,
                         uint32_t * tok, int S, cudaStream_t);
 // idx[i] = ids[idx[i]] (draft-vocabulary row -> token id, on the device).
