@@ -44,8 +44,9 @@ double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::d
 
 int main(int argc, char ** argv) {
     try {
-        std::string path, prompt, force_path, verify_path;
-        uint32_t max_tokens = 64, context = 4096;
+        std::string path, prompt, force_path, verify_path, verify8_path, draft_path;
+        uint32_t max_tokens = 64, context = 4096, repeats = 1;
+        int draft_depth = 0;
         bool prompt_lookup = false, raw = false, ids = false, ignore_eos = false, profile = false, profile_prefill = false, moe_times = false;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -67,8 +68,12 @@ int main(int argc, char ** argv) {
             else if (arg == "--lookup") prompt_lookup = true;
             else if (arg == "--force") force_path = value();
             else if (arg == "--verify-four") verify_path = value();
+            else if (arg == "--verify-eight") verify8_path = value();
             else if (arg == "--profile") profile = true;
             else if (arg == "--profile-prefill") profile_prefill = true;
+            else if (arg == "--draft-model" || arg == "-md") draft_path = value();
+            else if (arg == "--draft-depth") draft_depth = std::stoi(value());
+            else if (arg == "--repeats") repeats = uint32_t(std::stoul(value()));
             else if (arg == "--moe-times") moe_times = true;
             else { usage(); return 2; }
         }
@@ -96,14 +101,68 @@ int main(int argc, char ** argv) {
             return 0;
         }
         if (profile_prefill) {  // GPU time per kernel of one prefill chunk of the prompt
-            auto engine = tqllm::make_vulkan_qwen35_engine(path, path, context, 1, tqllm::EngineOptions{});
-            std::cout << tqllm::vulkan_profile_prefill(*engine, input);
+            const bool qwen4 = tqllm::vulkan_qwen4_supported(path);
+            auto engine = qwen4 ? tqllm::make_vulkan_qwen4_engine(path, path, context, 1, tqllm::EngineOptions{})
+                                : tqllm::make_vulkan_qwen35_engine(path, path, context, 1, tqllm::EngineOptions{});
+            if (qwen4) {
+                for (uint32_t i = 0; i < input.size(); ++i) engine->step(input[i], i, true, nullptr);
+                std::vector<uint32_t> blk(8, input.back());
+                for (size_t i = 0; i < 8 && i < input.size(); ++i) blk[i] = input[i];
+                std::cout << tqllm::vulkan_qwen4_profile_b8(*engine, blk, uint32_t(input.size()));
+            } else {
+                std::cout << tqllm::vulkan_profile_prefill(*engine, input);
+            }
             return 0;
         }
         if (profile) {  // GPU time per kernel of one decode step after the prompt
-            auto engine = tqllm::make_vulkan_qwen35_engine(path, path, context, 1, tqllm::EngineOptions{});
+            const bool qwen4 = tqllm::vulkan_qwen4_supported(path);
+            auto engine = qwen4 ? tqllm::make_vulkan_qwen4_engine(path, path, context, 1, tqllm::EngineOptions{})
+                                : tqllm::make_vulkan_qwen35_engine(path, path, context, 1, tqllm::EngineOptions{});
             for (uint32_t i = 0; i < input.size(); ++i) engine->step(input[i], i, true, nullptr);
-            std::cout << tqllm::vulkan_profile(*engine, input.back(), uint32_t(input.size()));
+            std::cout << (qwen4 ? tqllm::vulkan_qwen4_profile(*engine, input.back(), uint32_t(input.size()))
+                                : tqllm::vulkan_profile(*engine, input.back(), uint32_t(input.size())));
+            return 0;
+        }
+        if (!verify8_path.empty()) {
+            if (!tqllm::vulkan_qwen4_supported(path)) throw std::invalid_argument("verify-eight is for Qwen4 Vulkan");
+            std::ifstream f(verify8_path);
+            std::vector<uint32_t> forced;
+            for (uint32_t id; f >> id;) forced.push_back(id);
+            if (forced.size() < 8 || input.size() < 2) throw std::invalid_argument("verify-eight requires a prompt and >= 8 forced IDs");
+            auto engine = tqllm::make_vulkan_qwen4_engine(path, path, context, 1, tqllm::EngineOptions{});
+            const uint32_t pos = uint32_t(input.size() - 1);
+            engine->prefill_state({input.begin(), input.end() - 1}, 0);
+            std::vector<uint32_t> predictions;
+            size_t n = 0, rounds = 0, passed = 0;
+            double verify_seconds = 0, commit_seconds = 0, cold_verify_seconds = 0;
+            while (n + 8 <= forced.size()) {
+                uint32_t src[8];
+                src[0] = n == 0 ? input.back() : forced[n - 1];
+                for (int j = 1; j < 8; ++j) src[j] = forced[n + size_t(j - 1)];
+                uint32_t next[8];
+                const auto before = Clock::now();
+                engine->verify(src, 8, pos + uint32_t(n), next);
+                const auto after = Clock::now();
+                const int keep = 1 + int((rounds * 3 + 4) % 8);  // tests partial commits (1..8) and full commit (8)
+                engine->commit(keep);
+                if (rounds) {
+                    verify_seconds += seconds(before, after);
+                    commit_seconds += seconds(after, Clock::now());
+                } else cold_verify_seconds = seconds(before, after);
+                for (int i = 0; i < keep; ++i) {
+                    predictions.push_back(next[i]);
+                    passed += next[i] == forced[n + size_t(i)];
+                }
+                n += size_t(keep);
+                ++rounds;
+            }
+            const size_t warm = rounds > 1 ? rounds - 1 : 1;
+            std::cout << "verify-eight " << rounds << " rounds, " << passed << '/' << n << " reference IDs"
+                      << ", cold verify " << 1e3 * cold_verify_seconds << " ms"
+                      << ", warm verify " << 1e3 * verify_seconds / warm << " ms/round"
+                      << ", warm commit " << 1e3 * commit_seconds / warm << " ms/round\nverify_ids:";
+            for (const auto id : predictions) std::cout << ' ' << id;
+            std::cout << '\n';
             return 0;
         }
         if (!verify_path.empty()) {
@@ -152,7 +211,9 @@ int main(int argc, char ** argv) {
             std::vector<uint32_t> forced;
             for (uint32_t id; f >> id;) forced.push_back(id);
             const bool inkling = tqllm::vulkan_inkling_supported(path);
-            const auto make_engine = inkling ? &tqllm::make_vulkan_inkling_engine : &tqllm::make_vulkan_qwen35_engine;
+            const bool qwen4 = !inkling && tqllm::vulkan_qwen4_supported(path);
+            const auto make_engine = inkling ? &tqllm::make_vulkan_inkling_engine
+                                             : (qwen4 ? &tqllm::make_vulkan_qwen4_engine : &tqllm::make_vulkan_qwen35_engine);
             auto engine = make_engine(path, path, context, 1, tqllm::EngineOptions{});
             const uint32_t n = uint32_t(input.size());
             if (n > 1) engine->prefill_state(std::vector<uint32_t>(input.begin(), input.end() - 1), 0);  // the path a normal run takes
@@ -160,7 +221,8 @@ int main(int argc, char ** argv) {
             int differ = 0;
             for (uint32_t i = 0; i < forced.size(); ++i) {
                 const uint32_t ours = engine->step(cur, n - 1 + i, true, nullptr);
-                auto l = inkling ? tqllm::vulkan_inkling_last_logits(*engine) : tqllm::vulkan_last_logits(*engine);
+                auto l = inkling ? tqllm::vulkan_inkling_last_logits(*engine)
+                                 : (qwen4 ? tqllm::vulkan_qwen4_last_logits(*engine) : tqllm::vulkan_last_logits(*engine));
                 uint32_t t1 = 0, t2 = 1;
                 if (l[t2] > l[t1]) std::swap(t1, t2);
                 for (uint32_t v = 2; v < l.size(); ++v) {
@@ -177,10 +239,38 @@ int main(int argc, char ** argv) {
             return 0;
         }
         if (prompt_lookup && !tqllm::vulkan_inkling_supported(path)) throw std::invalid_argument("lookup requires Inkling Vulkan");
-        tqllm::Model model(path, path, context, 1, tqllm::EngineOptions{});
+        tqllm::EngineOptions opts;
+        opts.draft_model = draft_path;
+        tqllm::Model model(path, path, context, 1, opts);
         const auto t1 = Clock::now();
         std::cerr << "engine: " << model.kernels() << "; load " << seconds(t0, t1) << " s\n";
         if (input.size() + max_tokens > model.context()) throw std::invalid_argument("prompt + max tokens exceed the context");
+        if (model.has_drafter()) {
+            model.set_ignore_eos(ignore_eos);
+            std::vector<uint32_t> out;
+            for (uint32_t rep = 0; rep < repeats; ++rep) {
+                uint64_t stats[5] = {};
+                out = model.generate_spec(input, max_tokens, draft_depth, stats);
+                const double pref_s = double(stats[4]) / 1e6;
+                const double dec_s = double(stats[3]) / 1e6;
+                const double dec_toks = out.size() > 1 ? double(out.size() - 1) : 0.0;
+                const double acc_len = stats[0] > 1 ? dec_toks / double(stats[0] - 1) : 0.0;
+                std::cerr << "run " << (rep + 1) << "/" << repeats << ": prefill " << input.size() << " tok in " << pref_s
+                          << " s (" << (pref_s > 0 ? input.size() / pref_s : 0.0) << " tok/s), decode " << dec_toks
+                          << " tok in " << dec_s << " s (" << (dec_s > 0 ? dec_toks / dec_s : 0.0)
+                          << " tok/s), rounds=" << (stats[0] > 0 ? stats[0] - 1 : 0) << ", drafted=" << stats[1]
+                          << ", accepted=" << stats[2] << " (mean " << acc_len << " tok/round)\n";
+            }
+            std::cout << tokenizer.decode(out) << "\n";
+            if (ids) {
+                std::cout << "prompt_ids:";
+                for (auto t : input) std::cout << ' ' << t;
+                std::cout << "\noutput_ids:";
+                for (auto t : out) std::cout << ' ' << t;
+                std::cout << "\n";
+            }
+            return 0;
+        }
         const uint32_t n = uint32_t(input.size());
         const auto p0 = Clock::now();
         if (n > 1) model.prefill_state(std::vector<uint32_t>(input.begin(), input.end() - 1), 0);

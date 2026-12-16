@@ -1,0 +1,187 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// DFlash2 block-diffusion drafter ops:
+//   MODE 1 (df_conv):     causal 2-tap grouped dynamic + static conv over block tokens [0..n-1]
+//   MODE 2 (df_kv_write): write K, V from strided projection into FP16-packed circular ring
+//   MODE 3 (df_attn):     non-causal sliding-window GQA over FP16-packed circular ring (hd = 128)
+//   MODE 4 (df_add):      in-place residual x[i] += y[i]
+//   MODE 5 (df_swiglu):   act[t, f] = silu(gu[t, f]) * gu[t, F + f]
+//   MODE 6 (df_topk16):   2-stage exact top-16 selection over [rows][len]
+#include "common.glsl"
+
+#if MODE == 1
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer H { float h[]; };
+layout(std430, binding = 1) readonly buffer Dyn { float dyn[]; };
+layout(std430, binding = 2) readonly buffer Base { float base[]; };
+layout(std430, binding = 3) buffer Y { float y[]; };
+layout(push_constant) uniform Push { uint C, ds, group, side; } p;
+void main() {
+    const uint t = gl_WorkGroupID.y;
+    const uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (c >= p.C) return;
+    const uint G = p.C / p.group, gi = c / p.group;
+    float acc = 0.0;
+    for (uint tap = 0u; tap < 2u; ++tap) {
+        if (t < tap) continue;
+        const uint ci = tap + 2u * p.side;
+        const float w = dyn[t * p.ds + gi + G * ci] + base[ci * p.C + c];
+        acc += w * h[(t - tap) * p.C + c];
+    }
+    y[t * p.C + c] = acc;
+}
+
+#elif MODE == 2
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Src { float src[]; };
+layout(std430, binding = 1) buffer KC { uint kc[]; };
+layout(std430, binding = 2) buffer VC { uint vc[]; };
+layout(std430, binding = 3) readonly buffer StepIn { uint step_in[]; };
+layout(push_constant) uniform Push { uint src_stride, k_off, v_off, kv_dim, ring, n; } p;
+void main() {
+    const uint t = gl_WorkGroupID.y;
+    const uint i = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    const uint half_kv = p.kv_dim >> 1;
+    if (t >= p.n || i >= half_kv) return;
+    const uint slot = (step_in[1] + t) % p.ring;
+    const uint sb = t * p.src_stride;
+    const uint k0 = sb + p.k_off + 2u * i;
+    const uint v0 = sb + p.v_off + 2u * i;
+    kc[slot * half_kv + i] = packHalf2x16(vec2(src[k0], src[k0 + 1u]));
+    vc[slot * half_kv + i] = packHalf2x16(vec2(src[v0], src[v0 + 1u]));
+}
+
+#elif MODE == 3
+// One workgroup (64 lanes) per (head, query token); each lane holds 2 elements of hd = 128.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer KC { uint kc[]; };
+layout(std430, binding = 2) readonly buffer VC { uint vc[]; };
+layout(std430, binding = 3) buffer Out { float out_buf[]; };
+layout(std430, binding = 4) readonly buffer StepIn { uint step_in[]; };
+layout(push_constant) uniform Push { uint heads, kv_heads, hd, window, ring, nq; float scale; } p;
+shared float red[8];
+void main() {
+    const uint h = gl_WorkGroupID.x, z = gl_WorkGroupID.y, lane = gl_LocalInvocationID.x;
+    const uint kh = h * p.kv_heads / p.heads;
+    const uint qbase = (z * p.heads + h) * 128u + 2u * lane;
+    const vec2 qv = vec2(q[qbase], q[qbase + 1u]);
+    const uint pos0 = step_in[1];
+    const uint cur = pos0 + z;
+    const uint hi = pos0 + p.nq;
+    const uint lo = (p.window > 0u && cur + 1u > p.window) ? (cur + 1u - p.window) : 0u;
+    const uint half_kv = p.kv_heads * 64u;
+    float m = -3.402823466e+38;
+    float l = 0.0;
+    vec2 acc = vec2(0.0);
+    for (uint s = lo; s < hi; ++s) {
+        const uint idx = (s % p.ring) * half_kv + kh * 64u + lane;
+        const vec2 kv = unpackHalf2x16(kc[idx]);
+        float dotv;
+        WG_SUM(dot(qv, kv), red, dotv);
+        const float sc = dotv * p.scale;
+        const float mn = max(m, sc);
+        const float a = exp(m - mn);
+        const float b = exp(sc - mn);
+        const vec2 vv = unpackHalf2x16(vc[idx]);
+        acc = acc * a + vv * b;
+        l = l * a + b;
+        m = mn;
+    }
+    const vec2 res = l > 0.0 ? acc / l : vec2(0.0);
+    out_buf[qbase] = res.x;
+    out_buf[qbase + 1u] = res.y;
+}
+
+#elif MODE == 4
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Y { float y[]; };
+layout(push_constant) uniform Push { uint n; } p;
+void main() {
+    const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i < p.n) x[i] += y[i];
+}
+
+#elif MODE == 5
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer GU { float gu[]; };
+layout(std430, binding = 1) buffer Act { float act[]; };
+layout(push_constant) uniform Push { uint F, n; } p;
+void main() {
+    const uint t = gl_WorkGroupID.y;
+    const uint f = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (t >= p.n || f >= p.F) return;
+    const float g = gu[t * 2u * p.F + f];
+    const float u = gu[t * 2u * p.F + p.F + f];
+    act[t * p.F + f] = g * sigmoid(g) * u;
+}
+
+#elif MODE == 6
+// Exact top-16 selection over [rows][len].
+// stage 0: gx = chunks (64), gy = rows -> writes pv[(row * chunks + c) * 16 + r], pi[...]
+// stage 1: gx = 1, gy = rows -> merges chunks * 16 candidates into vals[row * 16 + r], idx[...]
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer InV { float in_v[]; };
+layout(std430, binding = 1) readonly buffer InI { uint in_i[]; };
+layout(std430, binding = 2) buffer OutV { float out_v[]; };
+layout(std430, binding = 3) buffer OutI { uint out_i[]; };
+layout(push_constant) uniform Push { uint len, chunks, stage; } p;
+shared float red[8];
+shared uint red_i[8];
+void wg_best(float bv, uint bi, out float best_v, out uint best_i) {
+    WG_MAX(bv, red, best_v);
+    const uint cand_i = (bv == best_v) ? bi : 0xffffffffu;
+    uint si = subgroupMin(cand_i);
+    if (gl_NumSubgroups == 1) {
+        best_i = si;
+    } else {
+        barrier();
+        if (subgroupElect()) red_i[gl_SubgroupID] = si;
+        barrier();
+        uint m = red_i[0];
+        for (uint w = 1u; w < gl_NumSubgroups; ++w) m = min(m, red_i[w]);
+        best_i = m;
+    }
+}
+void main() {
+    const uint row = gl_WorkGroupID.y;
+    const uint lane = gl_LocalInvocationID.x;
+    uint beg, end, out_base;
+    if (p.stage == 0u) {
+        const uint span = (p.len + p.chunks - 1u) / p.chunks;
+        beg = gl_WorkGroupID.x * span;
+        end = min(beg + span, p.len);
+        out_base = (row * p.chunks + gl_WorkGroupID.x) * 16u;
+    } else {
+        beg = 0u;
+        end = p.chunks * 16u;
+        out_base = row * 16u;
+    }
+    const uint row_base = p.stage == 0u ? row * p.len : row * p.chunks * 16u;
+    float last_v = 3.402823466e+38;
+    uint last_i = 0xffffffffu;
+    for (uint r = 0u; r < 16u; ++r) {
+        float bv = -3.402823466e+38;
+        uint bi = 0xffffffffu;
+        for (uint i = beg + lane; i < end; i += 64u) {
+            const float v = in_v[row_base + i];
+            const uint id = p.stage == 0u ? i : in_i[row_base + i];
+            const bool below = (v < last_v) || (v == last_v && id > last_i);
+            if (below && (v > bv || (v == bv && id < bi))) {
+                bv = v;
+                bi = id;
+            }
+        }
+        float best_v;
+        uint best_i;
+        wg_best(bv, bi, best_v, best_i);
+        if (lane == 0u) {
+            out_v[out_base + r] = best_v;
+            out_i[out_base + r] = best_i;
+        }
+        last_v = best_v;
+        last_i = best_i;
+    }
+}
+#endif
