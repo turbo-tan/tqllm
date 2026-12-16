@@ -11,8 +11,10 @@
 #include <filesystem>
 #include <string>
 #include <vector>
+#ifndef _WIN32
 #include <pwd.h>
 #include <unistd.h>
+#endif
 
 namespace tqllm {
 
@@ -47,11 +49,14 @@ inline std::vector<std::filesystem::path> auto_drafter_candidates(const std::str
 }
 
 inline std::filesystem::path auto_drafter_cache() {  // ~/.cache/tqllm of the user running tqserve (passwd entry)
+#ifndef _WIN32  // Windows: the temp directory below
     if (const passwd * pw = getpwuid(getuid()); pw && pw->pw_dir && *pw->pw_dir)
         return std::filesystem::path(pw->pw_dir) / ".cache" / "tqllm";
+#endif
     return std::filesystem::temp_directory_path() / "tqllm";
 }
 
+#ifndef _WIN32  // the download uses POSIX shell quoting, curl and sha256sum
 namespace auto_drafter_detail {
 inline std::string quote(const std::string & s) {  // single-quoted shell word
     std::string o = "'";
@@ -67,6 +72,7 @@ inline bool sha256_ok(const std::filesystem::path & p, const char * want) {
     return n == 64 && std::string(buf, 64) == want;
 }
 }  // namespace auto_drafter_detail
+#endif
 
 // A local path to the default drafter for `model`, downloading it into the cache when no copy exists; empty (and a note on
 // stderr) when it cannot be had. A local copy of the right size is used as is; a download is checked against its sha256.
@@ -77,12 +83,17 @@ inline std::string auto_drafter_path(const std::string & model, const AutoDrafte
         std::error_code ec;
         if (fs::is_regular_file(p, ec) && fs::file_size(p, ec) == f.bytes) return p.string();
     }
+#ifdef _WIN32  // no download on Windows: a local copy only
+    std::fprintf(stderr, "tqserve: no DFlash2 drafter next to the model or in %s: serving without it. Put %s next to the model "
+                         "to use it.\n", cache.string().c_str(), f.path);
+    return {};
+#else
     const auto dst = cache / f.path, part = fs::path(dst.string() + ".part");
     std::error_code ec;
     fs::create_directories(dst.parent_path(), ec);
     const std::string url = std::string("https://huggingface.co/") + f.repo + "/resolve/main/" + f.path;
     std::fprintf(stderr, "tqserve: downloading the DFlash2 drafter (%.0f MB, first run only)\n  %s\n  -> %s\n",
-                 f.bytes / 1048576.0, url.c_str(), dst.c_str());
+                 f.bytes / 1048576.0, url.c_str(), dst.string().c_str());
     const std::string cmd = "curl -fL --retry 3 --connect-timeout 15 -sS -o " + auto_drafter_detail::quote(part.string()) + " " +
                             auto_drafter_detail::quote(url);
     if (std::system(cmd.c_str()) != 0 || !fs::is_regular_file(part, ec) || fs::file_size(part, ec) != f.bytes ||
@@ -94,6 +105,7 @@ inline std::string auto_drafter_path(const std::string & model, const AutoDrafte
     }
     fs::rename(part, dst, ec);
     return ec ? std::string{} : dst.string();
+#endif
 }
 
 }  // namespace tqllm
