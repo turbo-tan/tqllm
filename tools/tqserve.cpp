@@ -629,7 +629,7 @@ int main(int argc, char ** argv) {
             if (is_tqsense_file || ds41) gf_opt = std::make_unique<tqllm::GgufFile>(tqllm::gguf_open(model_path));
             const std::string arch = hdr.has("general.architecture") ? hdr.str("general.architecture") : std::string{};
             if (tqllm::auto_drafter_wanted(arch, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np,
-                                           fitq::is_fitq_source(model_path))) {
+                                           tqllm::fitq::is_fitq_source(model_path))) {
                 const auto & f = *tqllm::auto_drafter_for(arch);
                 if (auto d = tqllm::auto_drafter_path(model_path, f); !d.empty()) {
                     engine.draft_model = d;
