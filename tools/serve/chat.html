@@ -163,8 +163,27 @@ details.tool-step summary::-webkit-details-marker{display:none}
 .msg-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:2px;opacity:.9}
 .msg-actions button{min-height:44px;padding:0 12px;font-size:12px;border-radius:8px}
 .msg-actions button svg{width:15px;height:15px}
-.msg-telemetry{margin-left:auto;font:11px var(--mono);color:var(--mute);padding:4px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);white-space:nowrap}
+.msg-telemetry{margin-left:auto;font:11px var(--mono);color:var(--mute);padding:4px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);max-width:100%;min-width:0;overflow-wrap:anywhere}
+.msg-telemetry .chip-model{display:inline-block;max-width:24ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom;color:var(--fg);font-weight:600}
+.file-card{display:flex;flex-wrap:wrap;align-items:center;gap:10px 12px;margin:8px 0;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--panel2);max-width:100%;min-width:0}
+.file-card-icon{flex:0 0 auto;width:40px;height:40px;display:grid;place-items:center;border-radius:10px;background:var(--bg);border:1px solid var(--line);color:var(--acc)}
+.file-card-icon svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.file-card-meta{flex:1 1 160px;min-width:0;display:flex;flex-direction:column;gap:2px}
+.file-card-title{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file-card-sub{font:11px var(--mono);color:var(--mute)}
+.file-card.writing .file-card-sub{color:var(--acc2)}
+.file-card.incomplete{border-style:dashed}
+.file-card.incomplete .file-card-sub{color:var(--warn)}
+.file-card-btns{display:flex;flex-wrap:wrap;gap:6px}
+.file-card-btns button{min-height:36px;padding:2px 10px;font-size:12px;border-radius:8px;display:inline-flex;align-items:center;gap:5px}
+.file-card-btns button svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.file-card-btns .file-play{color:var(--acc2);border-color:var(--acc)}
 .streaming-cursor::after{content:"_";color:var(--acc2);animation:blink 1s steps(2) infinite}
+.msg-body.awaiting::before{content:"Waiting for the model";color:var(--mute);font-size:13px;animation:pulse 1.4s ease-in-out infinite}
+.msg-body.awaiting.thinking-now::before{content:none}
+details.thought-box.live summary{color:var(--acc2);animation:pulse 1.4s ease-in-out infinite}
+details.thought-box.live pre{max-height:14em;overflow:auto}
+@keyframes pulse{50%{opacity:.45}}
 @keyframes blink{to{opacity:0}}
 
 #compareView{width:min(100%,1120px);margin:0 auto;display:flex;flex-direction:column;gap:12px}
@@ -245,6 +264,7 @@ body[data-preview-mode="modal"] #previewPanel{position:fixed;inset:16px;width:au
 .cfg-item-text{min-width:0;flex:1;overflow-wrap:anywhere}
 
 @media(max-width:860px){
+  .file-card-btns button{min-height:44px}
   #sidebar{position:fixed;left:0;top:0;bottom:0;width:280px;transform:translateX(0)}
   body[data-sidebar="closed"] #sidebar{width:280px;transform:translateX(-100%)}
   body[data-sidebar="open"] .backdrop{display:block}
@@ -481,6 +501,10 @@ body[data-preview-mode="modal"] #previewPanel{position:fixed;inset:16px;width:au
         <label class="field"><span>max_tokens</span><input id="cfgMaxTokens" type="number" step="64" min="1" placeholder="Server default"></label>
         <label class="field"><span>seed</span><input id="cfgSeed" type="number" step="1" placeholder="Random"></label>
       </div>
+      <div class="cfg-box">
+        <strong>Display</strong>
+        <label class="check-row"><input type="checkbox" id="cfgHtmlFileCard" checked><span>Show html as file card (Play, Show code, Download) instead of raw code</span></label>
+      </div>
       <div class="modal-foot">
         <button type="button" id="cfgResetBtn">Reset to defaults</button>
       </div>
@@ -601,6 +625,7 @@ function defaultConfig() {
       webHelper: 'http://127.0.0.1:8088',
       custom: []
     },
+    display: {htmlFileCard: true},
     memory: []
   };
 }
@@ -622,6 +647,7 @@ function mergeConfig(saved) {
       custom: Array.isArray(saved.tools?.custom) ? saved.tools.custom : []
     },
     model: typeof saved.model === 'string' ? saved.model : '',
+    display: {htmlFileCard: saved.display?.htmlFileCard !== false},
     memory: Array.isArray(saved.memory) ? saved.memory : []
   };
 }
@@ -1202,15 +1228,37 @@ function extractArtifact(text) {
   return null;
 }
 
+// Models often load three.js r128 (the newest classic build on cdnjs) and then call APIs added later (CapsuleGeometry is
+// r139+), which fails with "not a constructor". The preview swaps an old classic build (global THREE, < r139) and its
+// examples/js add-ons for r147: the last release with both build/three.min.js and examples/js, so the page code runs as
+// written. Module builds and r139+ are left alone. The reply text itself is never changed.
+const THREE_PREVIEW_VERSION = '0.147.0';
+function upgradeLegacyThree(doc) {
+  let n = 0;
+  const out = String(doc || '').replace(
+    /https?:\/\/(?:cdnjs\.cloudflare\.com\/ajax\/libs\/three\.js\/r(\d+)\/(three(?:\.min)?\.js)|(?:cdn\.jsdelivr\.net\/npm|unpkg\.com)\/three@0\.(\d+)(?:\.\d+)?\/((?:build\/three(?:\.min)?\.js)|(?:examples\/js\/[\w\/.-]+\.js)))/g,
+    (url, cdnjsRev, cdnjsFile, npmRev, npmPath) => {
+      const rev = Number(cdnjsRev || npmRev);
+      if (!(rev > 0 && rev < 139)) return url;
+      n++;
+      const path = cdnjsFile ? 'build/' + cdnjsFile : npmPath;
+      return 'https://cdn.jsdelivr.net/npm/three@' + THREE_PREVIEW_VERSION + '/' + path;
+    });
+  return {doc: out, upgraded: n};
+}
+
 function previewDocument(src, title) {
   const doc = title === 'SVG preview'
     ? '<!doctype html><html><body style="margin:0;display:grid;place-items:center;min-height:100vh;background:#f3f4f6">' + src + '\n</body></html>'
     : String(src || '');
+  const up = upgradeLegacyThree(doc);
   const bridge = '<script>window.addEventListener("error",function(e){if(e.target&&e.target.tagName==="SCRIPT"&&e.target.src){parent.postMessage({type:"tqc-preview-error",message:"Failed to load script: "+e.target.src},"*");return;}parent.postMessage({type:"tqc-preview-error",message:e.message||"Script error"},"*")},true);' +
     'window.addEventListener("unhandledrejection",function(e){parent.postMessage({type:"tqc-preview-error",message:String(e.reason)},"*")});<' + '/script>';
-  return /<head(?:\s|>)/i.test(doc)
-    ? doc.replace(/(<head[^>]*>)/i, '$1' + bridge)
-    : bridge + doc;
+  const note = up.upgraded ? '<script>console.info("tqChat preview: old three.js build replaced by r147 so newer APIs (CapsuleGeometry ...) work")<' + '/script>' : '';
+  const d = up.doc;
+  return /<head(?:\s|>)/i.test(d)
+    ? d.replace(/(<head[^>]*>)/i, '$1' + bridge + note)
+    : bridge + note + d;
 }
 
 let previewRevisions = [];
@@ -1321,12 +1369,168 @@ function renderComparePreviews() {
   $('compareFrameB').srcdoc = aB ? previewDocument(aB.src, aB.title) : '';
 }
 
+// html file card: title from <title>, else the first <h1>, else page.html
+function htmlDocTitle(src) {
+  const cp = n => (Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : '');
+  const plain = t => t.replace(/<[^>]*>/g, '').replace(/&nbsp;/gi, ' ').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"').replace(/&#x([0-9a-f]{1,6});/gi, (_, h) => cp(parseInt(h, 16)))
+    .replace(/&#([0-9]{1,7});/g, (_, d) => cp(parseInt(d, 10))).replace(/&amp;/gi, '&').replace(/\s+/g, ' ').trim();
+  // a <title> or <h1> inside a comment, script or style is not the page's own
+  const s = String(src || '').replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '');
+  for (const re of [/<title[^>]*>([\s\S]*?)<\/title>/i, /<h1[^>]*>([\s\S]*?)<\/h1>/i]) {
+    const m = s.match(re);
+    const t = m ? plain(m[1]) : '';
+    if (t) return t.slice(0, 120);
+  }
+  return 'page.html';
+}
+
+function htmlFileName(title) {
+  const slug = String(title || '').toLowerCase().replace(/\.html?$/, '').replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+/, '').slice(0, 60).replace(/-+$/, '');
+  return (slug || 'page') + '.html';
+}
+
+// state: 'done' (closed block), 'writing' (still streaming), 'incomplete' (reply ended before the block closed)
+function htmlFileSub(src, state) {
+  // a streamed buffer ends in the newline of the line being written: that empty tail is not a line yet
+  let str = String(src || '');
+  if (state !== 'done') str = str.replace(/\n$/, '');
+  const lines = str ? str.split('\n').length : 0;
+  const ln = lines + (lines === 1 ? ' line' : ' lines');
+  if (state === 'writing') return 'writing... ' + ln;
+  const bytes = new TextEncoder().encode(str).length;
+  const size = bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MB' : Math.max(0.1, bytes / 1024).toFixed(1) + ' KB';
+  return (state === 'incomplete' ? 'incomplete . ' : '') + size + ' . ' + ln;
+}
+
+function downloadHtmlFile(src, name) {
+  const url = URL.createObjectURL(new Blob([src], {type: 'text/html'}));
+  const a = document.createElement('a');
+  a.href = url; a.download = name; a.hidden = true;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+const FILE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5"/><path d="m10 13-2 2 2 2M14 13l2 2-2 2"/></svg>';
+const CARD_ICONS = {
+  play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l12-7.5z" fill="currentColor" stroke="none"/></svg>',
+  code: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 8-5 4 5 4M16 8l5 4-5 4M14 5l-4 14"/></svg>',
+  download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 11l5 5 5-5M4 20h16"/></svg>',
+  copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>'
+};
+// expanded "Show code" per (message, block) so a re-render (streaming delta, new message) keeps it open
+const openFileCards = new Set();
+
+function cardButton(cls, icon, label, aria) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = cls;
+  b.innerHTML = CARD_ICONS[icon];
+  const sp = document.createElement('span'); sp.textContent = label;
+  b.append(sp);
+  b.setAttribute('aria-label', aria);
+  b.title = aria;
+  return b;
+}
+
+// view only: the card replaces how an html block looks; message text, copy and the API history are unchanged
+// state: 'done' | 'writing' | 'incomplete' (see htmlFileSub)
+function buildFileCard(codeStr, codeBlock, key, state, msgId) {
+  const writing = state === 'writing';
+  const partial = state === 'incomplete';
+  const title = htmlDocTitle(codeStr);
+  const fileName = htmlFileName(title);
+  const card = document.createElement('div');
+  card.className = 'file-card' + (writing ? ' writing' : '') + (partial ? ' incomplete' : '');
+  if (key !== null) card.dataset.cardKey = key;
+  card.setAttribute('role', 'group');
+  card.setAttribute('aria-label', (partial ? 'Incomplete HTML file ' : 'HTML file ') + title);
+  const icon = document.createElement('span'); icon.className = 'file-card-icon'; icon.innerHTML = FILE_ICON;
+  const meta = document.createElement('div'); meta.className = 'file-card-meta';
+  const tEl = document.createElement('strong'); tEl.className = 'file-card-title'; tEl.textContent = title; tEl.title = title;
+  const sub = document.createElement('span'); sub.className = 'file-card-sub'; sub.textContent = htmlFileSub(codeStr, state);
+  if (writing) sub.setAttribute('aria-live', 'polite');
+  meta.append(tEl, sub);
+  const btns = document.createElement('div'); btns.className = 'file-card-btns';
+  if (!writing) {
+    const play = cardButton('file-play', 'play', 'Play', 'Play ' + fileName + ' in preview');
+    play.addEventListener('click', () => openArtifact(codeStr, 'HTML preview', msgId));
+    btns.append(play);
+  }
+  const open = key !== null && openFileCards.has(key);
+  const codeLabel = o => (o ? 'Hide code of ' : 'Show code of ') + fileName;
+  const show = cardButton('file-code', 'code', open ? 'Hide code' : 'Show code', codeLabel(open));
+  show.setAttribute('aria-expanded', String(open));
+  codeBlock.hidden = !open;
+  show.addEventListener('click', () => {
+    const now = codeBlock.hidden;
+    codeBlock.hidden = !now;
+    show.setAttribute('aria-expanded', String(now));
+    show.querySelector('span').textContent = now ? 'Hide code' : 'Show code';
+    show.setAttribute('aria-label', codeLabel(now));
+    show.title = codeLabel(now);
+    if (key !== null) { if (now) openFileCards.add(key); else openFileCards.delete(key); }
+  });
+  btns.append(show);
+  if (!writing) {
+    // a block the reply never closed (Stop, max tokens, lost connection) is saved, but named as partial
+    const dl = cardButton('file-download', 'download', partial ? 'Download partial' : 'Download',
+      (partial ? 'Download partial ' : 'Download ') + fileName);
+    dl.addEventListener('click', () => downloadHtmlFile(codeStr, fileName));
+    const cp = cardButton('file-copy', 'copy', 'Copy', 'Copy the html of ' + fileName);
+    cp.addEventListener('click', async () => {
+      const sp = cp.querySelector('span');
+      const ok = await copyText(codeStr, null);
+      sp.textContent = ok ? 'Copied' : 'Copy failed';
+      setTimeout(() => { sp.textContent = 'Copy'; }, 1200);
+    });
+    btns.append(cp, dl);
+  }
+  card.append(icon, meta, btns);
+  return card;
+}
+
+// the note runAssistantTurn appends when the connection drops mid-reply
+const STOP_NOTE_RE = /\n\n(\[Stopped early: [^\n]*\])\s*$/;
+
 function renderMarkdown(container, text, msgId = null, streaming = false) {
+  // a streaming re-render replaces the card buttons: keep keyboard focus on the same button of the same card
+  const ae = document.activeElement;
+  const aeCard = ae && container.contains(ae) ? ae.closest('.file-card') : null;
+  const refocus = aeCard && aeCard.dataset.cardKey ? {key: aeCard.dataset.cardKey, cls: ae.className} : null;
   container.replaceChildren();
-  const src = String(text || '').replace(/\r\n/g, '\n');
+  let src = String(text || '').replace(/\r\n/g, '\n');
+  const asCard = state.config.display?.htmlFileCard !== false;
+  // card view: a stop note that landed inside an open html block (or a raw document) is moved out of the file
+  let stopNote = '';
+  let noteInFence = false;
+  if (asCard && !streaming) {
+    const nm = src.match(STOP_NOTE_RE);
+    const head = nm ? src.slice(0, nm.index) : '';
+    const hl = nm ? head.split('\n') : [];
+    const fenceIdx = hl.reduce((a, l, k) => (l.startsWith('```') ? a.concat(k) : a), []);
+    const openAt = fenceIdx.length % 2 === 1 ? fenceIdx[fenceIdx.length - 1] : -1;
+    // only an open html block becomes a card: other open blocks keep the note as they always did
+    noteInFence = openAt >= 0 && (/^(html?)$/i.test(hl[openAt].slice(3).trim())
+      || /^\s*<!doctype\s+html\b|^\s*<html(?:\s|>)/i.test(hl.slice(openAt + 1).join('\n')));
+    if (nm && (noteInFence || extractRawArtifact(head)?.title === 'HTML preview')) { src = head; stopNote = nm[1]; }
+  }
   const rawArt = extractRawArtifact(src);
-  const normSrc = rawArt ? ('```' + (rawArt.title === 'SVG preview' ? 'svg' : 'html') + '\n' + rawArt.src + '\n```') : src;
+  // a raw document that does not end in </html> after the reply finished was cut off
+  const rawCut = !!(rawArt && rawArt.title === 'HTML preview' && !streaming && !/<\/html\s*>\s*$/i.test(rawArt.src));
+  let normSrc = rawArt ? ('```' + (rawArt.title === 'SVG preview' ? 'svg' : 'html') + '\n' + rawArt.src + '\n```') : src;
+  // the fence closed here for the note is not a real end of the block: that block stays incomplete
+  let cutLine = -1;
+  if (stopNote) {
+    if (noteInFence && !rawArt) { cutLine = normSrc.split('\n').length; normSrc += '\n```'; }
+    normSrc += '\n\n' + stopNote;
+  }
   const lines = normSrc.split('\n');
+  let blockNo = 0;
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
@@ -1338,7 +1542,10 @@ function renderMarkdown(container, text, msgId = null, streaming = false) {
         buf.push(lines[i]);
         i++;
       }
+      // a raw (unfenced) document has no closing fence of its own: it is open until the reply ends
+      const closed = i < lines.length && i !== cutLine && !(rawArt && (streaming || rawCut));
       if (i < lines.length && lines[i].startsWith('```')) i++;
+      blockNo++;
       const wrap = document.createElement('div'); wrap.className = 'code-block';
       const head = document.createElement('div'); head.className = 'code-head';
       const span = document.createElement('span'); span.textContent = lang;
@@ -1366,6 +1573,10 @@ function renderMarkdown(container, text, msgId = null, streaming = false) {
       code.textContent = codeStr;
       pre.append(code);
       wrap.append(head, pre);
+      if (asCard && isHtml && !isSvg) {
+        const key = msgId ? msgId + ':' + blockNo : null;
+        container.append(buildFileCard(codeStr, wrap, key, closed ? 'done' : (streaming ? 'writing' : 'incomplete'), msgId));
+      }
       container.append(wrap);
       continue;
     }
@@ -1420,13 +1631,42 @@ function renderMarkdown(container, text, msgId = null, streaming = false) {
     appendInline(p, pLines.join('\n'));
     container.append(p);
   }
+  if (refocus) {
+    const card = [...container.querySelectorAll('.file-card')].find(c => c.dataset.cardKey === refocus.key);
+    const btn = card && [...card.querySelectorAll('button')].find(b => b.className === refocus.cls);
+    if (btn) btn.focus({preventScroll: true});
+  }
+}
+
+// navigator.clipboard exists only in a secure context (https or localhost); tqChat is often opened as
+// http://<lan-ip>:port, where it is undefined. Fall back to a hidden textarea + execCommand('copy'), and say
+// "Copy failed" instead of a false "Copied" when neither works.
+function copyFallback(str) {
+  const ta = document.createElement('textarea');
+  ta.value = str; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.top = '-1000px'; ta.style.opacity = '0';
+  document.body.append(ta);
+  const prevFocus = document.activeElement;
+  ta.select(); ta.setSelectionRange(0, str.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+  ta.remove();
+  if (prevFocus && prevFocus.focus) prevFocus.focus({preventScroll: true});
+  return ok;
 }
 
 async function copyText(str, btn) {
-  try {
-    if (navigator.clipboard) await navigator.clipboard.writeText(str);
-    if (btn) { const prev = btn.textContent; btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = prev; }, 1200); }
-  } catch (_) {}
+  let ok = false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(str); ok = true; } catch (_) { ok = false; }
+  }
+  if (!ok) ok = copyFallback(String(str ?? ''));
+  if (btn) {
+    const prev = btn.dataset.label || btn.textContent;
+    btn.dataset.label = prev;
+    btn.textContent = ok ? 'Copied' : 'Copy failed';
+    setTimeout(() => { btn.textContent = prev; }, 1200);
+  }
+  return ok;
 }
 
 function renderTodos() {
@@ -1575,7 +1815,8 @@ function createMessageNode(m, index, thread) {
   if (m.role === 'assistant') {
     const details = document.createElement('details'); details.className = 'thought-box';
     details.hidden = !m.reasoning;
-    const sum = document.createElement('summary'); sum.textContent = 'Thinking';
+    const sum = document.createElement('summary'); sum.textContent = thoughtLabel(m);
+    if (m.streaming && m.reasoning && !m.content) { details.open = true; details.classList.add('live'); }
     const pre = document.createElement('pre'); pre.textContent = m.reasoning || '';
     details.append(sum, pre);
     wrap.append(details);
@@ -1590,7 +1831,8 @@ function createMessageNode(m, index, thread) {
   }
 
   const body = document.createElement('div');
-  body.className = 'msg-body' + (m.streaming ? ' streaming-cursor' : '');
+  body.className = 'msg-body' + (m.streaming ? ' streaming-cursor' : '')
+    + (m.streaming && !m.content ? ' awaiting' : '') + (m.streaming && m.reasoning && !m.content ? ' thinking-now' : '');
   if (m.role === 'user') {
     const p = document.createElement('p'); p.textContent = m.content; body.append(p);
   } else {
@@ -1620,7 +1862,15 @@ function createMessageNode(m, index, thread) {
     if (pillParts) {
       const pill = document.createElement('span');
       pill.className = 'msg-telemetry';
-      pill.textContent = pillParts;
+      const modelName = chipModelName(m.metrics);
+      if (modelName) {
+        const mEl = document.createElement('span'); mEl.className = 'chip-model'; mEl.textContent = modelName;
+        pill.append(mEl, ' . ');
+      }
+      pill.append(pillParts);
+      pill.title = (modelName ? modelName + ' . ' : '') + pillParts;
+      pill.setAttribute('role', 'note');
+      pill.setAttribute('aria-label', 'Reply stats: ' + pill.title);
       actions.append(pill);
     }
     wrap.append(actions);
@@ -1666,6 +1916,12 @@ function formatCtxTokens(n) {
   return n >= 10000 ? num(n) + ' (' + (n / 1000).toFixed(1) + 'K)' : num(n);
 }
 
+// model name exactly as the server reported it in the stream (tqserve: its --name alias)
+function chipModelName(m) {
+  if (!m || typeof m.model !== 'string') return '';
+  return m.model.trim();
+}
+
 function formatTelemetryPill(m) {
   if (!m) return '';
   const parts = [];
@@ -1678,6 +1934,7 @@ function formatTelemetryPill(m) {
   if (Number.isFinite(m.drafted) && m.drafted > 0 && Number.isFinite(m.draftAccepted)) {
     parts.push('draft ' + num(m.draftAccepted / m.drafted * 100, 0) + '%');
   }
+  if (parts.length && Number.isFinite(m.elapsedMs)) parts.push('total ' + formatTtft(m.elapsedMs));
   return parts.join(' . ');
 }
 
@@ -1882,6 +2139,7 @@ async function streamCompletion(payload, signal, onUpdate) {
     let reasoning = '';
     let usage = null;
     let timings = null;
+    let modelName = '';
     let finishReason = null;
     let sawDone = false;
     const tcMap = new Map();
@@ -1925,6 +2183,7 @@ async function streamCompletion(payload, signal, onUpdate) {
         if (chunk.error) throw new Error(typeof chunk.error === 'string' ? chunk.error : (chunk.error.message || 'inference error'));
         if (chunk.usage) usage = chunk.usage;
         if (chunk.timings) timings = chunk.timings;
+        if (typeof chunk.model === 'string' && chunk.model) modelName = chunk.model;
         const choice = chunk.choices?.[0] || {};
         const delta = choice.delta || {};
         if (Array.isArray(delta.tool_calls)) collectToolDelta(delta.tool_calls);
@@ -1959,6 +2218,7 @@ async function streamCompletion(payload, signal, onUpdate) {
       cachedTokens: Number.isFinite(timings?.cache_n) ? timings.cache_n : null,
       drafted: Number.isFinite(timings?.draft_n) ? timings.draft_n : null,
       draftAccepted: Number.isFinite(timings?.draft_n_accepted) ? timings.draft_n_accepted : null,
+      model: modelName || null,
       elapsedMs
     };
     onUpdate({content, reasoning, firstTokenMs, metrics, done: true});
@@ -2014,6 +2274,12 @@ function isConnectionError(err) {
   return err.name === 'TypeError' || /failed to fetch|networkerror|load failed|network error|connection|terminated|stream ended/i.test(String(err.message || ''));
 }
 
+function thoughtLabel(m) {
+  if (m.streaming && m.reasoning && !m.content) return 'Thinking...';
+  if (Number.isFinite(m.thinkMs)) return 'Thought for ' + (m.thinkMs >= 10000 ? Math.round(m.thinkMs / 1000) : (m.thinkMs / 1000).toFixed(1)) + ' s';
+  return 'Thinking';
+}
+
 async function runAssistantTurn(thread) {
   const tools = buildEnabledToolSchemas();
   const maxRounds = tools.length ? Math.min(12, Math.max(1, Number(state.config.tools.maxRounds) || 6)) : 1;
@@ -2048,13 +2314,28 @@ async function runAssistantTurn(thread) {
     let res;
     try {
       $('chatStatus').textContent = (tools.length ? 'Round ' + round + '/' + maxRounds + ' . ' : '') + 'waiting for first token...';
+      const thoughtSum = thoughtBox.querySelector('summary');
       const onUpdate = upd => {
         msg.content = upd.content;
         msg.reasoning = upd.reasoning;
         if (upd.reasoning) {
+          if (msg.thinkStartMs == null) msg.thinkStartMs = performance.now();
           thoughtBox.hidden = false;
           thoughtPre.textContent = upd.reasoning;
+          if (!upd.content && !upd.done) {
+            // Live: open while the model thinks; the user's own toggle is respected after the first open.
+            if (!thoughtBox.classList.contains('live')) { thoughtBox.classList.add('live'); thoughtBox.open = true; }
+            thoughtSum.textContent = 'Thinking...';
+            thoughtPre.scrollTop = thoughtPre.scrollHeight;
+          }
         }
+        if (msg.thinkStartMs != null && msg.thinkMs == null && (upd.content || upd.done)) {
+          msg.thinkMs = performance.now() - msg.thinkStartMs;
+          thoughtBox.classList.remove('live'); thoughtBox.open = false;
+          thoughtSum.textContent = thoughtLabel(msg);
+        }
+        bodyEl.classList.toggle('awaiting', !upd.done && !upd.content);
+        bodyEl.classList.toggle('thinking-now', !upd.done && !upd.content && !!upd.reasoning);
         renderMarkdown(bodyEl, upd.content, msg.id, !upd.done);
         if (upd.done) msg.metrics = upd.metrics;
         $('chatStatus').textContent = upd.done ? 'Done' : ((tools.length ? 'Round ' + round + '/' + maxRounds + ' . ' : '') + 'streaming...');
@@ -2403,6 +2684,7 @@ function syncConfigFormFromState() {
   for (const el of document.querySelectorAll('.tool-chk')) {
     el.checked = !!t.builtins[el.dataset.tool];
   }
+  $('cfgHtmlFileCard').checked = state.config.display.htmlFileCard !== false;
   renderCustomToolsList();
   renderMemoryList();
 }
@@ -2427,6 +2709,7 @@ function readConfigFormToState() {
   for (const el of document.querySelectorAll('.tool-chk')) {
     t.builtins[el.dataset.tool] = el.checked;
   }
+  state.config.display.htmlFileCard = $('cfgHtmlFileCard').checked;
   saveState();
   syncToolsToggleBtn();
 }
@@ -2451,6 +2734,11 @@ for (const id of ['cfgSystemPrompt', 'cfgThinkBudget', 'cfgTemp', 'cfgTopP', 'cf
 for (const el of document.querySelectorAll('.tool-chk')) {
   el.addEventListener('change', readConfigFormToState);
 }
+$('cfgHtmlFileCard').addEventListener('change', () => {
+  readConfigFormToState();
+  // a running reply re-renders itself when it ends; re-rendering now would detach its live nodes
+  if (!activeController) renderMessages();
+});
 
 $('configBtn').addEventListener('click', () => {
   syncConfigFormFromState();
