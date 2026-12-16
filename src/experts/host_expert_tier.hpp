@@ -84,23 +84,19 @@ public:
     };
     static constexpr uint16_t kMaxFreq = 15;
     HostTierIndex(int layers, int experts, int blocks, int class_layers = 0)
-        : layers_(layers), class_layers_(class_layers > 0 && class_layers < layers ? class_layers : layers),
-          experts_(experts), where_(size_t(layers) * size_t(experts), -1),
+        : layers_(layers), experts_(experts), where_(size_t(layers) * size_t(experts), -1),
           layer_resident_(size_t(layers), 0), blocks_(size_t(blocks)), free_buf_(size_t(blocks)) {
         if (layers < 1 || experts < 1 || blocks < 0) throw std::invalid_argument("host tier: invalid shape");
-        age_period_ = std::max<uint64_t>(1024, uint64_t(class_layers_) * uint64_t(experts_) * 2u);
+        const int eff_layers = (class_layers > 0 && class_layers < layers) ? class_layers : layers;
+        age_period_ = std::max<uint64_t>(1024, uint64_t(eff_layers) * uint64_t(experts_) * 2u);
         pinned_.reserve(size_t(blocks));
         for (int b = 0; b < blocks; ++b) free_buf_[size_t(b)] = {b, 0};
         free_size_ = size_t(blocks);
     }
     void set_frequency_admission(bool on) {
         freq_mode_ = on;
-        if (on && freq_.empty()) {
-            freq_.assign(size_t(layers_) * size_t(experts_), 0);
-            age_period_ = std::max<uint64_t>(1024, uint64_t(class_layers_) * uint64_t(experts_) * 2u);
-        }
+        if (on && freq_.empty()) freq_.assign(size_t(layers_) * size_t(experts_), 0);
     }
-    uint64_t age_period() const { return age_period_; }
     bool frequency_admission() const { return freq_mode_; }
     void credit(int layer, int expert, uint16_t weight = 1) {
         if (!freq_mode_ || !weight) return;
@@ -283,8 +279,7 @@ public:
         if (!freq_mode_) return take(layer, expert, fence);
         const size_t k = key(layer, expert);
         if (where_[k] >= 0) throw std::logic_error("host tier: take of a held expert");
-        const uint16_t clamped_hint = std::min<uint16_t>(hint_freq, kMaxFreq);
-        if (clamped_hint > freq_[k]) freq_[k] = clamped_hint;
+        ensure_min_freq(layer, expert, hint_freq);
         if (int b = take_free_or_released_safe(); b >= 0) {
             assign_block(b, layer, k, /*for_cpu=*/false);
             return b;
@@ -571,7 +566,7 @@ private:
         if (mru_ >= 0) blocks_[size_t(mru_)].next = b; else lru_ = b;
         mru_ = b;
     }
-    int layers_, class_layers_, experts_;
+    int layers_, experts_;
     std::vector<int> where_;
     std::vector<int> layer_resident_;
     std::vector<Block> blocks_;
@@ -1459,7 +1454,7 @@ private:
             scratch_bytes_ = 0;
         }
     }
-    int layers_, class_layers_, experts_;
+    int layers_, experts_;
     Load load_;
     LoadPart part_load_;
     int parts_ = 1;

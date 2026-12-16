@@ -262,6 +262,24 @@ inline size_t ds41_peer_drip_budget(double relay_wait_us, double bytes_per_us,
     return std::min(ceiling, size_t(target));
 }
 
+// Time-budgeted async VRAM promotion byte cap:
+// - Single-GPU (!multi_gpu): returns 1 (promote_async_batch admits at most 1 valid item per step).
+// - Multi-GPU (multi_gpu): keeps total DMA (up to ~2x slot bytes for D2H demote + H2D promote)
+//   within 35% of the measured peer relay wait window, clamped to [1, 3] * max_slot_bytes.
+inline size_t ds41_peer_async_promote_budget(bool multi_gpu, double relay_wait_us,
+                                             double pcie_h2d_gbps, double drip_bw_bpus,
+                                             size_t max_slot_bytes) {
+    if (!multi_gpu || !max_slot_bytes) return 1;
+    constexpr size_t kMaxPeerPromotes = 3;
+    const size_t ceiling = kMaxPeerPromotes * max_slot_bytes;
+    if (relay_wait_us <= 0.0) return ceiling;
+    const double bw_bpus = (pcie_h2d_gbps > 0.0)
+                               ? (pcie_h2d_gbps * 1000.0)
+                               : (drip_bw_bpus > 0.0 ? drip_bw_bpus : 12000.0);
+    const size_t window_b = size_t(std::max(0.0, 0.35 * relay_wait_us * bw_bpus * 0.5));
+    return std::min(ceiling, std::max(max_slot_bytes, window_b));
+}
+
 // Estimate average resident expert slots per layer for multi-GPU layer-split cost balancing from real
 // cluster free VRAM, falling back to 128 when free VRAM is unknown (unit tests or zero budget).
 inline uint64_t ds41_estimate_split_slots(uint64_t total_free_budget, uint64_t non_expert_bytes,

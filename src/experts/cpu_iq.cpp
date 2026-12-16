@@ -429,58 +429,26 @@ const std::array<Mask8, 256> kSignMask8 = [] {
 // 4 KiB direct 7-bit sign-index -> AVX2 sign-flip mask (eliminates kSignsIq2Xs indirection in IQ2_XXS/IQ2_XS/IQ3_XXS).
 const std::array<Mask8, 128> kSignMaskIq2Xs = [] {
     std::array<Mask8, 128> t{};
-    for (size_t i = 0; i < 128; ++i) {
-        const uint8_t sg = kSignsIq2Xs[i];
-        for (int j = 0; j < 8; ++j)
-            t[i].v[j] = ((sg >> j) & 1u) ? 0x80000000u : 0u;
-    }
+    for (size_t i = 0; i < 128; ++i) t[i] = kSignMask8[kSignsIq2Xs[i]];
     return t;
 }();
 
-const std::array<Float8, 256> kIq2XxsGridF32 = [] {
-    std::array<Float8, 256> t{};
-    for (size_t i = 0; i < 256; ++i) {
-        const uint64_t g = kIq2XxsGrid[i];
-        for (int j = 0; j < 8; ++j) t[i].v[j] = float((g >> (8 * j)) & 0xFFu);
+template <class Vec, class T, size_t N>
+std::array<Vec, N> make_grid_f32(const T (&src)[N]) {
+    constexpr int lanes = int(sizeof(Vec) / sizeof(float));
+    std::array<Vec, N> t{};
+    for (size_t i = 0; i < N; ++i) {
+        const T g = src[i];
+        for (int j = 0; j < lanes; ++j) t[i].v[j] = float((g >> (8 * j)) & 0xFFu);
     }
     return t;
-}();
+}
 
-const std::array<Float8, 512> kIq2XsGridF32 = [] {
-    std::array<Float8, 512> t{};
-    for (size_t i = 0; i < 512; ++i) {
-        const uint64_t g = kIq2XsGrid[i];
-        for (int j = 0; j < 8; ++j) t[i].v[j] = float((g >> (8 * j)) & 0xFFu);
-    }
-    return t;
-}();
-
-const std::array<Float8, 1024> kIq2SGridF32 = [] {
-    std::array<Float8, 1024> t{};
-    for (size_t i = 0; i < 1024; ++i) {
-        const uint64_t g = kIq2SGrid[i];
-        for (int j = 0; j < 8; ++j) t[i].v[j] = float((g >> (8 * j)) & 0xFFu);
-    }
-    return t;
-}();
-
-const std::array<Float4, 256> kIq3XxsGridF32 = [] {
-    std::array<Float4, 256> t{};
-    for (size_t i = 0; i < 256; ++i) {
-        const uint32_t g = kIq3XxsGrid[i];
-        for (int j = 0; j < 4; ++j) t[i].v[j] = float((g >> (8 * j)) & 0xFFu);
-    }
-    return t;
-}();
-
-const std::array<Float4, 512> kIq3SGridF32 = [] {
-    std::array<Float4, 512> t{};
-    for (size_t i = 0; i < 512; ++i) {
-        const uint32_t g = kIq3SGrid[i];
-        for (int j = 0; j < 4; ++j) t[i].v[j] = float((g >> (8 * j)) & 0xFFu);
-    }
-    return t;
-}();
+const auto kIq2XxsGridF32 = make_grid_f32<Float8>(kIq2XxsGrid);
+const auto kIq2XsGridF32  = make_grid_f32<Float8>(kIq2XsGrid);
+const auto kIq2SGridF32   = make_grid_f32<Float8>(kIq2SGrid);
+const auto kIq3XxsGridF32 = make_grid_f32<Float4>(kIq3XxsGrid);
+const auto kIq3SGridF32   = make_grid_f32<Float4>(kIq3SGrid);
 
 __attribute__((target("avx2,fma,f16c"), always_inline))
 inline float h2f_avx2(const uint8_t * p) { return _cvtsh_ss(rd16(p)); }

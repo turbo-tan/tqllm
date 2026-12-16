@@ -268,7 +268,7 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
         case 14: TQ_DEDUP(14); break;
         case 15: TQ_DEDUP(15); break;
         case 16: TQ_DEDUP(16); break;
-        case 17: TQ_DEDUP(17); break;
+        case 17: k_iq1m_expert_matvec_dedup(w, aux, x, y, rows, cols, dmap, groups, mt, stream); break;
         case 18: TQ_DEDUP(18); break;
         case 19: TQ_DEDUP(19); break;
         case 20: TQ_DEDUP(20); break;
@@ -426,7 +426,7 @@ static void dedup2_launch(int fmt, const uint8_t * wa, const void * auxa, const 
         case 14: TQ_DEDUP2(14); break;
         case 15: TQ_DEDUP2(15); break;
         case 16: TQ_DEDUP2(16); break;
-        case 17: TQ_DEDUP2(17); break;
+        case 17: k_iq1m_expert_matvec_dedup2(wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, mt, pf, stream); break;
         case 18: TQ_DEDUP2(18); break;
         case 19: TQ_DEDUP2(19); break;
         case 20: TQ_DEDUP2(20); break;

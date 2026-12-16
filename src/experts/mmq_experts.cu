@@ -148,15 +148,35 @@ size_t mmq_warm() {
 // of ny input rows; column j of slot z reads row groups[z cap + j] / div and writes y[groups[z cap + j] * rows + r].
 // counts_host: the slots' column counts (the launch lists only the tiles that hold columns); tiles: a device buffer of
 // at least mmq_max_tiles(cap, slots) int2.
+namespace {
+bool mmq_fmt_info(int fmt, ggml_type & type, int & qk) {
+    switch (fmt) {
+        case 1: type = GGML_TYPE_Q4_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q4_K>::qk; return true;
+        case 2: type = GGML_TYPE_Q3_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q3_K>::qk; return true;
+        case 4: type = GGML_TYPE_IQ3_S; qk = ggml_cuda_type_traits<GGML_TYPE_IQ3_S>::qk; return true;
+        case 5: type = GGML_TYPE_IQ3_XXS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ3_XXS>::qk; return true;
+        case 6: type = GGML_TYPE_Q5_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q5_K>::qk; return true;
+        case 7: type = GGML_TYPE_Q6_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q6_K>::qk; return true;
+        case 8: type = GGML_TYPE_IQ2_XXS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ2_XXS>::qk; return true;
+        case 9: type = GGML_TYPE_IQ2_XS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ2_XS>::qk; return true;
+        case 10: type = GGML_TYPE_IQ2_S; qk = ggml_cuda_type_traits<GGML_TYPE_IQ2_S>::qk; return true;
+        case 11: type = GGML_TYPE_IQ1_S; qk = ggml_cuda_type_traits<GGML_TYPE_IQ1_S>::qk; return true;
+        case 12: type = GGML_TYPE_Q2_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q2_K>::qk; return true;
+        case 13: type = GGML_TYPE_IQ4_XS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ4_XS>::qk; return true;
+        case 14: type = GGML_TYPE_IQ4_NL; qk = ggml_cuda_type_traits<GGML_TYPE_IQ4_NL>::qk; return true;
+        case 18: type = GGML_TYPE_Q8_0; qk = ggml_cuda_type_traits<GGML_TYPE_Q8_0>::qk; return true;
+        default: return false;
+    }
+}
+}  // namespace
+
 int mmq_max_tiles(int cap, int slots) { return slots * ((cap + 7) / 8); }
 bool mmq_supports(int fmt, int k) {
     // the MMQ kernels are built on the sm_80 int8 tensor-core shapes: below sm_80 they have no device code and leave y
     // unwritten (V100 + UD-IQ4_XS: garbage from layer 0), so the callers take their Volta / SIMT paths there
     if (!tqllm::has_mma_m16n8()) return false;
-    const int qk = (fmt == 14 || fmt == 18) ? 32 : 256;
-    return (fmt == 1 || fmt == 2 || fmt == 4 || fmt == 5 || fmt == 6 || fmt == 7 || fmt == 8 || fmt == 9 ||
-            fmt == 10 || fmt == 11 || fmt == 12 || fmt == 13 || fmt == 14 || fmt == 18) &&
-           k % qk == 0 && k % QK8_1_MMQ == 0;
+    ggml_type type; int qk = 0;
+    return mmq_fmt_info(fmt, type, qk) && k % qk == 0 && k % QK8_1_MMQ == 0;
 }
 __global__ void mmq_scatter_resident_k(const int * __restrict__ routed, int total_assigns,
                                          const int * __restrict__ slot_of, int experts, int cap,
@@ -229,24 +249,8 @@ bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tile
                      __nv_bfloat16 * y, int2 * tiles, int tiles_cap, cudaStream_t s, const __nv_bfloat16 * gate, __half * act,
                      int total_assigns, float swiglu_clamp) {
     if (!tqllm::has_mma_m16n8()) return false;  // no device code below sm_80 (see mmq_supports)
-    ggml_type type; int qk;
-    switch (fmt) {
-        case 1: type = GGML_TYPE_Q4_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q4_K>::qk; break;
-        case 2: type = GGML_TYPE_Q3_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q3_K>::qk; break;
-        case 4: type = GGML_TYPE_IQ3_S; qk = ggml_cuda_type_traits<GGML_TYPE_IQ3_S>::qk; break;
-        case 5: type = GGML_TYPE_IQ3_XXS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ3_XXS>::qk; break;
-        case 6: type = GGML_TYPE_Q5_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q5_K>::qk; break;
-        case 7: type = GGML_TYPE_Q6_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q6_K>::qk; break;
-        case 8: type = GGML_TYPE_IQ2_XXS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ2_XXS>::qk; break;
-        case 9: type = GGML_TYPE_IQ2_XS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ2_XS>::qk; break;
-        case 10: type = GGML_TYPE_IQ2_S; qk = ggml_cuda_type_traits<GGML_TYPE_IQ2_S>::qk; break;
-        case 11: type = GGML_TYPE_IQ1_S; qk = ggml_cuda_type_traits<GGML_TYPE_IQ1_S>::qk; break;
-        case 12: type = GGML_TYPE_Q2_K; qk = ggml_cuda_type_traits<GGML_TYPE_Q2_K>::qk; break;
-        case 13: type = GGML_TYPE_IQ4_XS; qk = ggml_cuda_type_traits<GGML_TYPE_IQ4_XS>::qk; break;
-        case 14: type = GGML_TYPE_IQ4_NL; qk = ggml_cuda_type_traits<GGML_TYPE_IQ4_NL>::qk; break;
-        case 18: type = GGML_TYPE_Q8_0; qk = ggml_cuda_type_traits<GGML_TYPE_Q8_0>::qk; break;
-        default: return false;
-    }
+    ggml_type type; int qk = 0;
+    if (!mmq_fmt_info(fmt, type, qk)) return false;
     if (k % qk || k % QK8_1_MMQ || cap <= 0 || slots <= 0) return false;
     const tq_u4h_desc du = {static_cast<const uint8_t *>(rec), k / qk, k / 32, tiled ? 1 : 0};
     const tq_grp_desc dg = {counts, groups, cap, div, tiles, gate, act, y, swiglu_clamp};

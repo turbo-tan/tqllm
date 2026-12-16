@@ -263,7 +263,7 @@ int main() {
     check(tqllm::cpu::iq_bank_row_bytes(tqllm::GGML_NVFP4G, 128) == 64, "NVFP4G accepts cols=128");
 
     const int rows = 40;
-    const int r0 = 7, r1 = 35;  // non-zero sub-range test
+    const int r0 = 7, r1 = 36;  // odd-length sub-range (29 rows): exercises 2-row lockstep single-row tail
     std::normal_distribution<float> nd(0.f, 1.f);
 
     for (uint32_t ty : types) {

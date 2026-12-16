@@ -59,10 +59,7 @@ void Ds41CancelGate::follow() {
 void Ds41Cuda::finish_prefill_cancel(bool broadcast) {
     valid = false;
     generated.clear();
-    cached_tokens.clear();
-    cached_images.clear();
-    pending_images.clear();
-    pending_async_promotes.clear();
+    clear_session_state();
     first_logits_ready = false;
     if (!broadcast) {
         if (tp) {
@@ -917,10 +914,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
     Ds41CancelGate gate{tp.get(), is_prefill};
     auto fail = [&]() noexcept {
         valid = false;
-        cached_tokens.clear();
-        cached_images.clear();
-        pending_images.clear();
-        pending_async_promotes.clear();
+        clear_session_state();
         // Ready may be downstream of a peer receive. Signal the split before blocking on either stream.
         if (tp) tp->shutdown();
         first_logits_ready = false;
@@ -976,12 +970,8 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             gate.follow();
             // Hide background refill and paced async promotions behind the upstream rank's forward pass during decode.
             const auto t_wait0 = std::chrono::steady_clock::now();
-            if (decode) {
-                drip_refill_quietly(current_peer_drip_budget());
-                flush_deferred_async_promotes();
-            } else {
-                pending_async_promotes.clear();
-            }
+            if (decode) run_peer_wait_work();
+            else pending_async_promotes.clear();
             relay(incoming, false, pos, n);
             // Block (0% CPU) until upstream peer relay completes so idle local ranks never spin-steal
             // a physical CPU core from the active rank's HostTierCpuExec worker pool.
@@ -1083,10 +1073,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             lap(Ds41Prof::relay_send);
             t_post_relay = std::chrono::steady_clock::now();
             // Downstream rank is now running its layers; refill empty slots of borrowed banks or flush paced promotions.
-            if (decode) {
-                drip_refill_quietly(current_peer_drip_budget());
-                flush_deferred_async_promotes();
-            }
+            if (decode) run_peer_wait_work();
         }
         uint32_t next = 0;
         if (hi == cfg.n_layer && (sample || capture)) {

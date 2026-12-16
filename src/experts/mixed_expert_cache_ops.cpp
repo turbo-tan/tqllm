@@ -814,10 +814,7 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
     const auto it = s.banks.find(layer);
     if (it == s.banks.end()) return cpu_miss_ids;  // bank not built yet: let GPU prepare() initialize it
     auto & bank = *it->second;
-    if (bank.pending && bank.ready && cudaEventQuery(bank.ready) == cudaSuccess) {
-        bank.pending = false;
-        std::fill(bank.inflight.begin(), bank.inflight.end(), 0);
-    }
+    (void) State::reap_ready(bank);
 
     // Deduplicate incoming CPU misses while preserving order.
     std::vector<int> uniq;
@@ -847,7 +844,7 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
         const int take = std::min<int>(cap, int(uniq.size()));
         promote.assign(uniq.begin(), uniq.begin() + take);
     } else if (max_promote > 0 && use_adaptive) {
-        const bool async_capable = s.tier && s.registered && s.miss_stream && !host_coherent();
+        const bool async_capable = s.async_promote_capable();
         // When the caller opted into non-blocking async promotion on an async-capable GPU, never downgrade
         // a still-pending bank to synchronous blocking `promote`: skip this layer until its drip finishes.
         if (!(async_promote && async_capable && bank.pending)) {
@@ -937,15 +934,10 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
 
 bool MixedExpertCache::can_promote_async(int layer) const {
     const auto & s = *state_;
-    if (!s.tier || !s.registered || !s.miss_stream || host_coherent()) return false;
+    if (!s.async_promote_capable()) return false;
     const auto it = s.banks.find(layer);
     if (it == s.banks.end()) return false;
-    auto & bank = *it->second;
-    if (bank.pending && bank.ready && cudaEventQuery(bank.ready) == cudaSuccess) {
-        bank.pending = false;
-        std::fill(bank.inflight.begin(), bank.inflight.end(), 0);
-    }
-    return !bank.pending;
+    return State::reap_ready(*it->second);
 }
 
 bool MixedExpertCache::quiesce_drip_noexcept() noexcept {
@@ -970,7 +962,7 @@ int MixedExpertCache::promote_async(int layer, const std::vector<int> & expert_i
 
 int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & items, size_t max_bytes) {
     auto & s = *state_;
-    if (items.empty() || !s.tier || !s.registered || !s.miss_stream || host_coherent()) return 0;
+    if (items.empty() || !s.async_promote_capable()) return 0;
     if (s.drip_flying) {
         const cudaError_t q = cudaEventQuery(s.drip_done);
         if (q == cudaErrorNotReady) return 0;  // keep at most 1 async promotion flight across the rank
@@ -1021,8 +1013,10 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
     size_t selected_count = 0;
     for (const auto & item : items) {
         if (item.layer < 0 || item.layer >= s.layers || item.expert_id < 0 || item.expert_id >= s.experts) continue;
-        if (!can_promote_async(item.layer)) continue;
-        State::Bank & bank = *s.banks.at(item.layer);
+        const auto bit = s.banks.find(item.layer);
+        if (bit == s.banks.end()) continue;
+        State::Bank & bank = *bit->second;
+        if (!State::reap_ready(bank)) continue;
         if (std::find(bank.ids.begin(), bank.ids.end(), item.expert_id) != bank.ids.end()) continue;
         if (s.tier->peek(item.layer, item.expert_id) < 0) continue;
 
@@ -1072,9 +1066,12 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
             grp.h2d_bytes.reserve(n_want * 6u);
             grp.commits.reserve(n_want);
 
+            // Protect every expert requested for this layer (including already-resident IDs filtered in Phase 1).
             auto is_protected = [&](int e) {
-                return e >= 0 && std::any_of(grp.want.begin(), grp.want.end(),
-                                             [&](const Selected & x) { return x.id == e; });
+                if (e < 0) return false;
+                return std::any_of(items.begin(), items.end(), [&](const AsyncPromoteItem & req) {
+                    return req.layer == layer && req.expert_id == e;
+                });
             };
             for (const auto & sel : grp.want) {
                 if (std::find(bank.ids.begin(), bank.ids.end(), sel.id) != bank.ids.end()) continue;
@@ -1149,14 +1146,16 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
             checked(cudaEventRecord(s.order_ev, s.miss_stream));
             checked(cudaStreamWaitEvent(s.drip, s.order_ev, 0));
         }
+        cudaEvent_t last_released = nullptr;
         for (auto & grp : groups) {
             if (grp.commits.empty()) continue;
             State::Bank & bank = *grp.bank;
             if (!bank.released) checked(cudaEventCreateWithFlags(&bank.released, cudaEventDisableTiming));
             checked(cudaEventRecord(bank.released, s.stream));
             bank.used = true;
-            checked(cudaStreamWaitEvent(s.drip, bank.released, 0));
+            last_released = bank.released;
         }
+        if (last_released) checked(cudaStreamWaitEvent(s.drip, last_released, 0));
         for (auto & grp : groups) {
             if (grp.commits.empty()) continue;
             State::Bank & bank = *grp.bank;
@@ -1173,23 +1172,24 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
             checked(cudaEventRecord(bank.ready, s.drip));
             bank.pending = true;
         }
+        checked(cudaEventRecord(s.drip_done, s.drip));
+        s.drip_flying = true;
         if (tier_do_release) {
             for (const auto & grp : groups) {
                 for (const auto & c : grp.commits) s.tier->release(grp.layer, c.id);
             }
         }
-        checked(cudaEventRecord(s.drip_done, s.drip));
-        s.drip_flying = true;
         s.tier_epoch(s.drip);
         return total_commits;
     } catch (...) {
-        if (s.drip) cudaStreamSynchronize(s.drip);
+        const bool drip_synced = !s.drip || cudaStreamSynchronize(s.drip) == cudaSuccess;
         for (auto & grp : groups) {
             State::Bank & bank = *grp.bank;
             for (const auto & c : grp.commits) {
                 if (bank.ids[size_t(c.slot)] == c.id) {
-                    if (grp.h2d_started) {
-                        // H2D submission may have overwritten slot contents: invalidate instead of restoring old_id.
+                    if (grp.h2d_started || !drip_synced) {
+                        // H2D submission may have overwritten slot contents (or drip failed to drain):
+                        // invalidate instead of restoring old_id.
                         bank.ids[size_t(c.slot)] = -1;
                         bank.ages[size_t(c.slot)] = 0;
                         bank.pf_age[size_t(c.slot)] = 0;
@@ -1203,10 +1203,12 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                     bank.inflight[size_t(c.slot)] = 0;
                 }
             }
-            bank.pending = false;
+            if (drip_synced) bank.pending = false;
         }
-        s.drip_flying = false;
-        for (const auto & [l, old_id] : demoted) s.tier->discard(l, old_id);
+        if (drip_synced) {
+            s.drip_flying = false;
+            for (const auto & [l, old_id] : demoted) s.tier->discard(l, old_id);
+        }
         throw;
     }
 }

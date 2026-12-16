@@ -1295,6 +1295,24 @@ void test_coexec_partitioners() {
               "cpu_lane_effective: tileable GGUF capped to 16 GiB becomes partial-RAM and enables CPU-lane");
         check(tqllm::ds41_target_cpu_lane_effective(false, true, 180 * GB, 35 * GB, auto180, true),
               "cpu_lane_effective: tileable partial-RAM GGUF (<85% combined RAM+VRAM) enables untiled CPU-lane");
+
+        // 11) ds41_peer_async_promote_budget pacing rules (single-GPU vs multi-GPU peer-wait window).
+        const size_t kSlot = 12 * MB;
+        check(tqllm::ds41_peer_async_promote_budget(false, 20000.0, 13.4, 0.0, kSlot) == 1,
+              "async_promote_budget: single-GPU paces to 1 (admits at most 1 item)");
+        check(tqllm::ds41_peer_async_promote_budget(true, 20000.0, 13.4, 0.0, 0) == 1,
+              "async_promote_budget: zero slot size returns 1");
+        check(tqllm::ds41_peer_async_promote_budget(true, 0.0, 13.4, 0.0, kSlot) == 3 * kSlot,
+              "async_promote_budget: unknown relay wait uses 3-slot ceiling");
+        check(tqllm::ds41_peer_async_promote_budget(true, 500.0, 13.4, 0.0, kSlot) == kSlot,
+              "async_promote_budget: short relay wait clamps to 1-slot floor");
+        const size_t mid = tqllm::ds41_peer_async_promote_budget(true, 10000.0, 13.4, 0.0, kSlot);
+        check(mid > kSlot && mid < 3 * kSlot,
+              "async_promote_budget: medium relay wait scales within [1, 3] slots using measured PCIe BW");
+        const size_t drip_fb = tqllm::ds41_peer_async_promote_budget(true, 10000.0, 0.0, 13400.0, kSlot);
+        check(drip_fb == mid, "async_promote_budget: falls back to drip_bw_bpus when pcie_h2d_gbps is unset");
+        check(tqllm::ds41_peer_async_promote_budget(true, 50000.0, 13.4, 0.0, kSlot) == 3 * kSlot,
+              "async_promote_budget: long relay wait caps at 3-slot ceiling");
     }
 }
 }  // namespace

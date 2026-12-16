@@ -237,10 +237,7 @@ void Ds41Cuda::fail_prefill_setup(Ds41PrefillBorrow &borrow) {
     }
     valid = false;
     first_logits_ready = false;
-    cached_tokens.clear();
-    cached_images.clear();
-    pending_images.clear();
-    pending_async_promotes.clear();
+    clear_session_state();
     release_prefill_borrow(borrow, /*allow_refill=*/false);
 }
 
@@ -1231,10 +1228,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
     } catch (...) {
         valid = false;
         first_logits_ready = false;
-        cached_tokens.clear();
-        cached_images.clear();
-        pending_images.clear();
-        pending_async_promotes.clear();
+        clear_session_state();
         if (tp) tp->shutdown();
         const bool drained = drain_streams();
         if (pf_work) pf_work->cpu_out_pending = false;

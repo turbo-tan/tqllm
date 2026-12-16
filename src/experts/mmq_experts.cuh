@@ -1,7 +1,7 @@
 #pragma once
 // mmq_experts.cu split for build parallelism (AGENTS.md rule 12): the MMQ launch templates, instantiated per weight type
-// in mmq_experts_{iq3,iq2,iq4,iq1_q8}.cu (32 mul_mat_q kernels per type); mmq_experts.cu keeps the activation quantiser,
-// the format switch and the warm-up list. tq_u4h / tq_grp are per-file __constant__ copies: each type file sets its own.
+// in mmq_experts_{iq1_q8,iq2,iq2xs,iq3,iq4,k2,k3,k4,k6}.cu (32 mul_mat_q kernels per type); mmq_experts.cu keeps the
+// activation quantiser, the format switch and the warm-up list. tq_u4h / tq_grp are per-file __constant__ copies: each type file sets its own.
 // Prefill expert GEMMs on llama.cpp's MMQ kernel (vendored in third_party/ggml_mmq, MIT, see NOTICE there), reading
 // tqLLM's expert banks in place: the tile loaders take our bank layout (codes + records, tiled or not), the columns are
 // the layer-major pass's slot groups (counts / groups / cap), the activations are quantised once per input row (token or

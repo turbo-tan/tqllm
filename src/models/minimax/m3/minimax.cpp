@@ -1143,7 +1143,7 @@ private:
         // int8 tensor-core GEMM (llama.cpp's MMQ on our banks) when all three projections have it: gate / up read the
         // tokens quantised once (group entry = assignment, row = entry / topk), down the assignments' activations
         const int ig = Y.e_gate.fmt->gemm_f32_id(), iu = Y.e_up.fmt->gemm_f32_id(), id = Y.e_down.fmt->gemm_f32_id();
-        if (tqllm_cuda::mmq_supports(ig, H_) && tqllm_cuda::mmq_supports(iu, H_) && tqllm_cuda::mmq_supports(id, effl_)) {
+        if (ig == iu && tqllm_cuda::mmq_supports(ig, H_) && tqllm_cuda::mmq_supports(iu, H_) && tqllm_cuda::mmq_supports(id, effl_)) {
             std::vector<int> ch(static_cast<size_t>(experts_));
             ck(cudaMemcpyAsync(ch.data(), moe_counts_.p, ch.size() * sizeof(int), cudaMemcpyDeviceToHost, stream_));
             ck(cudaStreamSynchronize(stream_));

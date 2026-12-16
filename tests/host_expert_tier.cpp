@@ -909,19 +909,32 @@ static void exception_safety_and_abort_cleanup() {
 
 static void multiclass_freq_aging_and_find_pinned() {
     // 1) HostTierIndex scales age_period to the class's own layer count (not total rank layers),
-    //    clamps frequency to kMaxFreq (15), and advances aging proportionally to credit weight.
+    //    clamps frequency to kMaxFreq (15) across credit/ensure_min_freq/try_take_demote,
+    //    and advances aging proportionally to credit weight.
     {
         HostTierIndex small_cls(26, 384, 64, /*class_layers=*/2);
         HostTierIndex med_cls(26, 384, 64, /*class_layers=*/10);
-        HostTierIndex all_cls(26, 384, 64, /*class_layers=*/0);
-        require(small_cls.age_period() == 2u * 384u * 2u, "T23: 2-layer class scales age_period to 2*384*2");
-        require(med_cls.age_period() == 10u * 384u * 2u, "T23: 10-layer class scales age_period to 10*384*2");
-        require(all_cls.age_period() == 26u * 384u * 2u, "T23: default class_layers uses total layers");
         small_cls.set_frequency_admission(true);
-        for (int i = 0; i < 10; ++i) small_cls.credit(0, 5, 4);
+        med_cls.set_frequency_admission(true);
+        for (int i = 0; i < 10; ++i) {
+            small_cls.credit(0, 5, 4);
+            med_cls.credit(0, 5, 4);
+        }
         require(small_cls.frequency(0, 5) == HostTierIndex::kMaxFreq, "T23: frequency saturates at kMaxFreq (15)");
         small_cls.ensure_min_freq(0, 6, 100);
         require(small_cls.frequency(0, 6) == HostTierIndex::kMaxFreq, "T23: ensure_min_freq clamps to kMaxFreq");
+        const int bd = small_cls.try_take_demote(0, 7, {}, /*hint_freq=*/100);
+        require(bd >= 0 && small_cls.frequency(0, 7) == HostTierIndex::kMaxFreq,
+                "T23: try_take_demote clamps hint_freq to kMaxFreq");
+        small_cls.unpin_all();
+        // 1600 credits exceed the 2-layer class period (2*384*2 = 1536) once, but stay far below
+        // the 10-layer class period (10*384*2 = 7680): small_cls halves (15 -> 7), med_cls stays 15.
+        for (int i = 0; i < 800; ++i) {
+            small_cls.credit(1, 10, 2);
+            med_cls.credit(1, 10, 2);
+        }
+        require(small_cls.frequency(0, 5) == 7 && med_cls.frequency(0, 5) == HostTierIndex::kMaxFreq,
+                "T23: observed halving scales to class_layers instead of total rank layers");
     }
 
     // 2) Multi-class HostExpertTier: a 2-layer size class inside a 20-layer rank ages cleanly during a
@@ -994,12 +1007,13 @@ static void multiclass_freq_aging_and_find_pinned() {
         const char * p0 = ptier.find_pinned(0, 0);
         const char * p1 = ptier.find_pinned(1, 1);
         require(p0 != nullptr && p1 != nullptr, "T23: find_pinned locates both residents");
-        // All 2 blocks are now pinned: demote() in same shared class must return nullptr instead of evicting either.
+        // Complete the epoch WHILE still pinned so epoch safety alone cannot protect the blocks:
+        // only find_pinned()'s pins prevent demote() from evicting (0, 0) or (1, 1).
+        ptier.complete(ptier.mark() + 1);
         char * d = ptier.demote(0, 7, [] {});
         require(d == nullptr && ptier.peek(0, 0) >= 0 && ptier.peek(1, 1) >= 0,
-                "T23: find_pinned prevents demote from evicting selected source blocks");
+                "T23: find_pinned prevents demote from evicting selected source blocks even after epoch completion");
         ptier.unpin_all();
-        ptier.complete(ptier.mark() + 1);
         char * d_after = ptier.demote(0, 7, [] {});
         require(d_after != nullptr && ptier.peek(0, 7) >= 0,
                 "T23: unpin_all releases find_pinned blocks cleanly");

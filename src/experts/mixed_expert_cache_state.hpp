@@ -285,6 +285,25 @@ struct MixedExpertCache::State {
         if (rec != cudaSuccess) { tier_spare_evs.push_back(ev); checked(rec); }
         tier_evs.push_back({closed, ev});
     }
+    bool async_promote_capable() const {
+        return tier && registered && miss_stream && !host_coherent();
+    }
+    // Non-blocking reap of a bank's `ready` event: returns true when the bank is not pending (or just completed),
+    // returns false only on cudaErrorNotReady, and throws on real CUDA errors via checked().
+    static bool reap_ready(Bank & bank) {
+        if (!bank.pending) return true;
+        if (!bank.ready) {
+            bank.pending = false;
+            std::fill(bank.inflight.begin(), bank.inflight.end(), 0);
+            return true;
+        }
+        const cudaError_t q = cudaEventQuery(bank.ready);
+        if (q == cudaErrorNotReady) return false;
+        checked(q);
+        bank.pending = false;
+        std::fill(bank.inflight.begin(), bank.inflight.end(), 0);
+        return true;
+    }
     // Guarantee any in-flight async promotion / drip or miss-stream D2H copy on `layer` has landed in host RAM
     // before the CPU reads it.
     void sync_layer_ready_host(int layer) {
@@ -614,7 +633,6 @@ struct MixedExpertCache::State {
         // count (no zero payload repacked on the CPU and uploaded: a slot tier refill at a new size took 4.8 s instead of
         // 0.76 s); every slot starts empty and is written before it is read
         if (const auto c = saved_cap.find(layer); c != saved_cap.end() && c->second > 0) {
-            const int saved = c->second;
             const auto & sm = saved_mat.at(layer); const auto & sp = saved_piece.at(layer); const auto & st = saved_type.at(layer);
             // one allocation carved into the six pieces, each followed by the same 64 KB tail upload() leaves: every
             // cudaMalloc / cudaFree costs ~1 ms (implicit sync), six per bank made a 32K refill's bank rebuilds ~0.2 s
@@ -625,9 +643,9 @@ struct MixedExpertCache::State {
             }
             char * base = static_cast<char *>(const_cast<void *>(upload(nullptr, bytes, bank->memory, layer, total - bytes)));
             for (int p = 0; p < 3; ++p) {
-                bank->types[p] = st[size_t(p)]; bank->raw_stride[p] = sample[p].bytes.size;
-                bank->stride[p] = sp[size_t(2 * p)]; bank->aux_stride[p] = sp[size_t(2 * p + 1)];
-                Mat m = sm[size_t(p)]; m.rows = m.rows / saved * capacity;
+                bank->types[p] = st[p]; bank->raw_stride[p] = sample[p].bytes.size;
+                bank->stride[p] = sp[2 * p]; bank->aux_stride[p] = sp[2 * p + 1];
+                Mat m = sm[p]; m.rows = m.rows / c->second * capacity;
                 m.p = base; base += expert_bank_piece_span(bank->stride[p] * size_t(capacity));
                 m.aux = nullptr; if (bank->aux_stride[p]) { m.aux = base; base += expert_bank_piece_span(bank->aux_stride[p] * size_t(capacity)); }
                 bank->matrices[p] = m;
@@ -636,10 +654,9 @@ struct MixedExpertCache::State {
         }
         // Fast path for formats with load_into(): probe runtime format/layout on 1 single zero row
         // (avoiding a multi-hundred-MB zero vector, CPU zero-repack, pageable PCIe zero-upload, and dead
-        // dense *_tune() launches), then allocate all bank planes in one coalesced device buffer matching
-        // the saved_cap rebuild path above (every slot starts empty and is written before it is read).
+        // dense *_tune() launches), then allocate each projection's planes in one coalesced device buffer.
         std::array<Mat, 3> probed_mat{};
-        std::array<size_t, 3> probed_w{}, probed_a{};
+        std::array<size_t, 6> probed_piece{};
         bool all_fast_bank = true;
         for (int p = 0; p < 3 && all_fast_bank; ++p) {
             const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
@@ -656,7 +673,7 @@ struct MixedExpertCache::State {
             if (!w_rb) { all_fast_bank = false; break; }
             std::vector<char> one_raw(sample[p].bytes.size / size_t(rows), 0);
             std::vector<char> one_w(w_rb, 0);
-            std::vector<char> one_a(a_rb ? a_rb : 1u, 0);
+            std::vector<char> one_a(a_rb, 0);
             Mat pm{};
             if (!format->load_into(one_raw.data(), one_raw.size(), 1, cols,
                                    one_w.data(), w_rb, a_rb ? one_a.data() : nullptr, a_rb, pm) ||
@@ -677,70 +694,69 @@ struct MixedExpertCache::State {
             pm.rows = capacity * rows;
             pm.cols = cols;
             probed_mat[size_t(p)] = pm;
-            probed_w[size_t(p)] = st;
-            probed_a[size_t(p)] = ax;
+            probed_piece[size_t(2 * p)] = st;
+            probed_piece[size_t(2 * p + 1)] = ax;
         }
         if (all_fast_bank) {
             for (int p = 0; p < 3; ++p) {
+                const size_t st = probed_piece[size_t(2 * p)];
+                const size_t ax = probed_piece[size_t(2 * p + 1)];
+                const size_t st_b = st * size_t(capacity);
+                const size_t ax_b = ax * size_t(capacity);
+                const size_t span = expert_bank_piece_span(st_b) + (ax_b ? expert_bank_piece_span(ax_b) : 0);
+                char * base = static_cast<char *>(const_cast<void *>(
+                    upload(nullptr, st_b + ax_b, bank->memory, layer, span - (st_b + ax_b))));
                 bank->types[p] = sample[p].type;
                 bank->raw_stride[p] = sample[p].bytes.size;
-                bank->stride[p] = probed_w[size_t(p)];
-                bank->aux_stride[p] = probed_a[size_t(p)];
-                const size_t w_b = bank->stride[p] * size_t(capacity);
-                const size_t a_b = bank->aux_stride[p] * size_t(capacity);
-                const size_t bytes = w_b + a_b;
-                const size_t total = expert_bank_piece_span(w_b) + (a_b ? expert_bank_piece_span(a_b) : 0u);
-                char * base = static_cast<char *>(const_cast<void *>(upload(nullptr, bytes, bank->memory, layer, total - bytes)));
+                bank->stride[p] = st;
+                bank->aux_stride[p] = ax;
                 Mat m = probed_mat[size_t(p)];
                 m.p = base;
-                m.aux = a_b ? (base + expert_bank_piece_span(w_b)) : nullptr;
+                m.aux = ax_b ? (base + expert_bank_piece_span(st_b)) : nullptr;
                 bank->matrices[p] = m;
             }
-            auto & sm = saved_mat[layer]; auto & sp = saved_piece[layer];
+        } else {
             for (int p = 0; p < 3; ++p) {
-                sm[p] = bank->matrices[p]; sm[p].p = nullptr; sm[p].aux = nullptr;
-                sp[2 * p] = bank->stride[p]; sp[2 * p + 1] = bank->aux_stride[p];
+                const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+                if (sample[p].bytes.size > budget / capacity) throw std::invalid_argument("mixed cache: raw bank exceeds budget");
+                bank->types[p] = sample[p].type; bank->raw_stride[p] = sample[p].bytes.size;
+                const auto * format = expert_weight_format(sample[p].type);
+                size_t slot = 0;
+                if (format->expert_slot_layout(sample[p].type, rows, cols, sample[p].bytes.size, slot)) {
+                    format->check_expert_support();
+                    format->warm_expert_bank(rows, cols);
+                    if (!slot || slot > budget / capacity || slot > UINT32_MAX)
+                        throw std::invalid_argument("mixed cache: expert bank stride exceeds budget or layout limit");
+                    bank->stride[p] = slot;
+                    bank->matrices[p] = {upload(nullptr, slot * capacity, bank->memory, layer),
+                                         sample[p].type, capacity * rows, cols, nullptr, format, nullptr, uint32_t(slot)};
+                    if (tqllm::debug_on("mem"))
+                        std::fprintf(stderr, "CACHE layer %d projection %d: %s (%u), %d slots x %zu bytes\n",
+                                     layer, p, format->name(), sample[p].type, capacity, slot);
+                    continue;
+                }
+                std::vector<char> zeros(sample[p].bytes.size * capacity, 0);
+                Upload put = [&](const void * data, size_t bytes) { return upload(data, bytes, bank->memory, layer); };
+                auto m = format->load(zeros, capacity * rows, cols, put, stream);
+                if (!m.fmt || m.fmt->basis() != Basis::Plain || !m.fmt->row_bytes(cols))  // no grouped kernel: callers slice rows
+                    throw std::invalid_argument("mixed cache: native grouped row layout unavailable");
+                bank->stride[p] = m.fmt->row_bytes(cols) * rows;
+                bank->aux_stride[p] = m.fmt->aux_row_bytes(cols) * rows;
+                auto allocation_matches = [&](const void * ptr, size_t bytes) {
+                    return std::any_of(bank->memory.begin(), bank->memory.end(), [&](const Allocation & a) { return a.p == ptr && a.bytes == bytes; });
+                };
+                if (!allocation_matches(m.p, bank->stride[p] * capacity) ||
+                    (bank->aux_stride[p] && !allocation_matches(m.aux, bank->aux_stride[p] * capacity)))
+                    throw std::invalid_argument("mixed cache: loader upload differs from native row layout");
+                bank->matrices[p] = m;
             }
-            saved_type[layer] = bank->types; saved_cap[layer] = capacity;
-            return bank;
+            checked(cudaStreamSynchronize(stream));
         }
-        for (int p = 0; p < 3; ++p) {
-            const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
-            if (sample[p].bytes.size > budget / capacity) throw std::invalid_argument("mixed cache: raw bank exceeds budget");
-            bank->types[p] = sample[p].type; bank->raw_stride[p] = sample[p].bytes.size;
-            const auto * format = expert_weight_format(sample[p].type);
-            size_t slot = 0;
-            if (format->expert_slot_layout(sample[p].type, rows, cols, sample[p].bytes.size, slot)) {
-                format->check_expert_support();
-                format->warm_expert_bank(rows, cols);
-                if (!slot || slot > budget / capacity || slot > UINT32_MAX)
-                    throw std::invalid_argument("mixed cache: expert bank stride exceeds budget or layout limit");
-                bank->stride[p] = slot;
-                bank->matrices[p] = {upload(nullptr, slot * capacity, bank->memory, layer),
-                                     sample[p].type, capacity * rows, cols, nullptr, format, nullptr, uint32_t(slot)};
-                if (tqllm::debug_on("mem"))
-                    std::fprintf(stderr, "CACHE layer %d projection %d: %s (%u), %d slots x %zu bytes\n",
-                                 layer, p, format->name(), sample[p].type, capacity, slot);
-                continue;
-            }
-            std::vector<char> zeros(sample[p].bytes.size * capacity, 0);
-            Upload put = [&](const void * data, size_t bytes) { return upload(data, bytes, bank->memory, layer); };
-            auto m = format->load(zeros, capacity * rows, cols, put, stream);
-            if (!m.fmt || m.fmt->basis() != Basis::Plain || !m.fmt->row_bytes(cols))  // no grouped kernel: callers slice rows
-                throw std::invalid_argument("mixed cache: native grouped row layout unavailable");
-            bank->stride[p] = m.fmt->row_bytes(cols) * rows;
-            bank->aux_stride[p] = m.fmt->aux_row_bytes(cols) * rows;
-            auto allocation_matches = [&](const void * ptr, size_t bytes) {
-                return std::any_of(bank->memory.begin(), bank->memory.end(), [&](const Allocation & a) { return a.p == ptr && a.bytes == bytes; });
-            };
-            if (!allocation_matches(m.p, bank->stride[p] * capacity) ||
-                (bank->aux_stride[p] && !allocation_matches(m.aux, bank->aux_stride[p] * capacity)))
-                throw std::invalid_argument("mixed cache: loader upload differs from native row layout");
-            bank->matrices[p] = m;
-        }
-        checked(cudaStreamSynchronize(stream));
         auto & sm = saved_mat[layer]; auto & sp = saved_piece[layer];
-        for (int p = 0; p < 3; ++p) { sm[p] = bank->matrices[p]; sm[p].p = nullptr; sm[p].aux = nullptr; sp[2 * p] = bank->stride[p]; sp[2 * p + 1] = bank->aux_stride[p]; }
+        for (int p = 0; p < 3; ++p) {
+            sm[p] = bank->matrices[p]; sm[p].p = nullptr; sm[p].aux = nullptr;
+            sp[2 * p] = bank->stride[p]; sp[2 * p + 1] = bank->aux_stride[p];
+        }
         saved_type[layer] = bank->types; saved_cap[layer] = capacity;
         return bank;
     }

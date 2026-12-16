@@ -54,16 +54,9 @@ inline int mmq_act_layout(int fmt) {
     if (fmt == 1 || fmt == 6 || fmt == 11) return 1;
     return 0;
 }
-inline bool mmq_needs_ds4(int fmt) { return mmq_act_layout(fmt) == 1; }
 size_t mmq_act_bytes(int rows, int k);
-void mmq_quantize_act(const __half * x, int rows, int k, void * yq, cudaStream_t, int layout);
-void mmq_quantize_act_rows(const __half * x, int rows, int k, const int * rows_of, const int * counts, int cap, int slots, void * yq, cudaStream_t, int layout);
-inline void mmq_quantize_act(const __half * x, int rows, int k, void * yq, cudaStream_t s, bool ds4 = false) {
-    mmq_quantize_act(x, rows, k, yq, s, ds4 ? 1 : 0);
-}
-inline void mmq_quantize_act_rows(const __half * x, int rows, int k, const int * rows_of, const int * counts, int cap, int slots, void * yq, cudaStream_t s, bool ds4 = false) {
-    mmq_quantize_act_rows(x, rows, k, rows_of, counts, cap, slots, yq, s, ds4 ? 1 : 0);
-}
+void mmq_quantize_act(const __half * x, int rows, int k, void * yq, cudaStream_t, int layout = 0);
+void mmq_quantize_act_rows(const __half * x, int rows, int k, const int * rows_of, const int * counts, int cap, int slots, void * yq, cudaStream_t, int layout = 0);
 int mmq_max_tiles(int cap, int slots);
 inline int mmq_device_tiles_bound(int total_assigns, int slots, int jb) {
     return (jb > 0 && slots > 0 && total_assigns > 0) ? (total_assigns + slots * (jb - 1)) / jb : 0;

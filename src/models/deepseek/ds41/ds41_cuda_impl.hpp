@@ -341,7 +341,6 @@ struct Ds41Cuda final : Engine {
         bool defer_heat = false;
     };
     std::vector<PendingAsyncPromote> pending_async_promotes;
-    int async_promote_cursor = 0;
     bool force_borrow = false;  // tests (ds41_force_prefill_borrow)
     std::function<void()> first_token_hook;  // set_first_token_hook: streams the first token before the bank refill
     std::exception_ptr deferred_hook_error;  // generate_spec: raised once every rank has run the whole generation
@@ -673,6 +672,16 @@ struct Ds41Cuda final : Engine {
     void fail_prefill_setup(Ds41PrefillBorrow &borrow);
     int drip_refill_quietly(size_t budget);
     void flush_deferred_async_promotes();
+    void run_peer_wait_work() {
+        drip_refill_quietly(current_peer_drip_budget());
+        flush_deferred_async_promotes();
+    }
+    void clear_session_state() noexcept {
+        cached_tokens.clear();
+        cached_images.clear();
+        pending_images.clear();
+        pending_async_promotes.clear();
+    }
     bool prefill_step(bool defer_hook_error);  // spec_prefill_step; generate_spec defers a first-token hook error
     bool use_layer_major(size_t n) const { return n > size_t(chunk) && pf_window >= 2 * chunk; }
     void allocate_state();
