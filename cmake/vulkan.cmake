@@ -55,9 +55,12 @@ set(TQ_VK_SHADERS
   "matmul_q8_0|matmul|FMT=8|3|28" "matmul_q4_k|matmul|FMT=12|3|28" "matmul_q5_k|matmul|FMT=13|3|28" "matmul_q6s|matmul|FMT=15|3|28"
   "embed_batch_q8_0|embed_batch|FMT=8|3|8" "embed_batch_q4_k|embed_batch|FMT=12|3|8" "embed_batch_q5_k|embed_batch|FMT=13|3|8"
   "embed_batch_q6_k|embed_batch|FMT=14|3|8" "rope_batch|rope_batch||2|24" "kv_store_batch|kv_store_batch||5|8"
-  "gdn_conv_batch|gdn_conv_batch||4|12" "gdn_delta_batch|gdn_delta_batch||7|28" "attention_prefill|attention_prefill||5|20"
+  "gdn_conv_batch|gdn_conv_batch||4|12" "gdn_delta_batch|gdn_delta_batch||7|28" "attention_prefill|attention_prefill||5|20" "attention_prefill_qsa|attention_prefill|QSA=1|6|32"
+  "rope_batch_tab|rope_batch|TAB=1|3|24" "rope_tab|rope|TAB=1|3|16"
+  "qsa_key_store|qsa|MODE=1|3|36" "qsa_pool|qsa|MODE=2|5|36" "qsa_query|qsa|MODE=3|4|36" "qsa_score|qsa|MODE=4|4|36" "qsa_topk|qsa|MODE=5|3|36"
   "embed_q8_0|embed|FMT=8|3|8" "embed_q4_k|embed|FMT=12|3|8" "embed_q5_k|embed|FMT=13|3|8" "embed_q6_k|embed|FMT=14|3|8"
   "norm|norm||3|32" "rope|rope||2|16" "kv_store|kv_store||5|4" "attention|attention||5|20" "attention_split|attention_split||5|24" "attention_merge|attention_merge||4|16"
+  "attention_split_qsa|attention_split|QSA=1|6|32" "attention_merge_qsa|attention_merge|QSA=1|4|20"
   "gdn_conv|gdn_conv||4|8" "gdn_delta|gdn_delta||7|20" "gdn_out|gdn_out||3|8" "silu_mul|silu_mul||2|4" "moe_combine|moe_combine||6|8" "moe_combine_batch|moe_combine_batch||4|12" "kq_gemm_q4_k|kq_gemm|FMT=12|7|16" "kq_gemm_q5_k|kq_gemm|FMT=13|7|16" "kq_gemm_q6_k|kq_gemm|FMT=14|7|16" "kq_rows_q4_k|kq_rows|FMT=12|7|16" "kq_rows_q5_k|kq_rows|FMT=13|7|16" "kq_rows_q6_k|kq_rows|FMT=14|7|16" "argmax|argmax||4|12")
 set(TQ_VK_HEADERS)
 set(TQ_VK_INCLUDES "")
@@ -80,7 +83,7 @@ foreach(entry IN LISTS TQ_VK_SHADERS)
   add_custom_command(OUTPUT ${out}
     COMMAND ${TQLLM_GLSLANG} -V --target-env vulkan1.2 -S comp ${flags} -I${TQ_VK_SRC}/shaders --vn spv_${name} -o ${out}
             ${TQ_VK_SRC}/shaders/${source}.comp
-    DEPENDS ${TQ_VK_SRC}/shaders/${source}.comp ${TQ_VK_SRC}/shaders/common.glsl ${TQ_VK_SRC}/shaders/quant.glsl ${TQ_VK_SRC}/shaders/iq.glsl
+    DEPENDS ${TQ_VK_SRC}/shaders/${source}.comp ${TQ_VK_SRC}/shaders/common.glsl ${TQ_VK_SRC}/shaders/qsa_select.glsl ${TQ_VK_SRC}/shaders/quant.glsl ${TQ_VK_SRC}/shaders/iq.glsl
     COMMENT "SPIR-V ${name}" VERBATIM)
   list(APPEND TQ_VK_HEADERS ${out})
   string(APPEND TQ_VK_INCLUDES "#include \"${name}.spv.h\"\n")

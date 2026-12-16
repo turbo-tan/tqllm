@@ -2,9 +2,11 @@
 // Residual = 4 hyper-connection streams x hidden (stream-major, FP32). Every layer: hc norm -> down+inject -> silu(low / C)
 // -> up -> sigmoid mix -> GDN or gated attention -> combine; the same around the MoE. Layer 1 adds the hashed n-gram
 // (PLE) branch first. Routed experts run on the card from a per-layer slot pool (least recently used slots replaced,
-// misses copied from the mapped file at the routing readback); everything else is resident. Attention is dense: exact up
-// to the indexer's token budget (qwen4exp.attention.indexer.top_k, 2048), refused beyond it. No MTP layer, no prefill
-// batching (a prompt is stepped token by token), greedy or host top-16 sampling.
+// misses copied from the mapped file at the routing readback); everything else is resident. Attention: dense while a
+// query sees at most the indexer's width (top_k + ratio - 1 = 2051 positions); beyond it QSA, the model's own sparse
+// attention (shaders/qsa.comp: indexer keys per block of 4 positions, top-k blocks per query, attention over the selected
+// positions), so the context is bounded by memory only. RoPE cosine / sine from a host FP64 table (as CUDA). No MTP
+// layer; greedy or host top-16 sampling.
 // Each step is layers + 1 recorded graphs: graph l = the experts of layer l - 1 + layer l up to its router (the router
 // logits land in host memory); the host routes, uploads misses and writes the slot table and weights between graphs.
 #include "engine_vulkan.hpp"
@@ -86,6 +88,10 @@ struct Layer {
     // attention
     Mat q, k, v, o;
     Buffer q_norm, k_norm, kc, vc;
+    // QSA indexer (qsa_ layers): raw keys of the newest kQsaRing positions, one normed + rotated key per block
+    bool qsa = false;
+    Mat iq, ik;
+    Buffer iq_norm, ik_norm, ik_ring, ik_blk;
     // Gated DeltaNet: qkv rows then z rows; beta rows then alpha rows
     Mat qkvz, ba, out;
     Buffer conv_w, a, dt_bias, ssm_norm, hist, state;
@@ -138,9 +144,20 @@ public:
         for (const char * k : {"tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"})
             if (f.has(k)) stop_ids_.push_back(uint32_t(f.num(k)));
         context_ = context ? context : 2048;
-        if (context_ > budget_)
-            throw std::invalid_argument("not built for Vulkan: context " + std::to_string(context_) + " beyond the attention indexer's "
-                                        "token budget " + std::to_string(budget_) + " (dense attention only)");
+        // QSA (qwen4exp_qsa.cu): a query at position p attends to min(p + 1, width) positions; the indexer state is kept
+        // only when some position of the context passes the width (at or below it the engine is the dense one)
+        qratio_ = 4;
+        qwidth_ = budget_ + qratio_ - 1;
+        qneed_ = (qwidth_ - 1) / qratio_ + 1;
+        qsa_ = context_ > qwidth_;
+        if (qsa_) {
+            const bool shapes = cfg_.index_heads == int(kQsaHeads) && cfg_.index_dim == int(kQsaDim) && rot_ <= int(kQsaDim) &&
+                                std::all_of(cfg_.compress_ratios.begin(), cfg_.compress_ratios.end(), [&](int r) { return r == 0 || r == int(qratio_); });
+            if (!shapes || qneed_ > 4096)
+                throw std::invalid_argument("not built for Vulkan: context " + std::to_string(context_) + " needs the QSA indexer, and this "
+                                            "model's indexer (heads / dim / ratio) is not the 4 x 128, ratio 4 one the shaders take");
+            qblocks_ = (context_ + kBatch) / qratio_ + 1;
+        }
         width_ = uint32_t(2 * kh_ * dk_ + vh_ * dv_);
         const uint32_t H = uint32_t(hidden_), HC = H * uint32_t(hc_);
         tables_ = dev_.device_buffer(vk::iq_tables().size() * 4);
@@ -170,9 +187,24 @@ public:
                 L.o = matrix(p + "attn_output.weight", uint32_t(heads_ * hd_), H);
                 L.q_norm = vector(p + "attn_q_norm.weight", size_t(hd_));
                 L.k_norm = vector(p + "attn_k_norm.weight", size_t(hd_));
-                const size_t kv = size_t(context_) * kv_heads_ * hd_ * 2;
+                // + kBatch rows: a verify block of n < 8 tokens runs (and stores) 8 rows
+                const size_t kv = size_t(context_ + kBatch) * kv_heads_ * hd_ * 2;
                 L.kc = dev_.device_buffer(kv); L.vc = dev_.device_buffer(kv);
                 dev_.fill_zero(L.kc); dev_.fill_zero(L.vc);
+                L.qsa = qsa_ && size_t(l) < cfg_.compress_ratios.size() && cfg_.compress_ratios[size_t(l)] > 0 &&
+                        f.tensors.count(p + "indexer.k_proj.weight");
+                if (qsa_ && !L.qsa)
+                    throw std::invalid_argument("not built for Vulkan: attention layer " + std::to_string(l) + " has no QSA indexer and the "
+                                                "context " + std::to_string(context_) + " passes the indexer width " + std::to_string(qwidth_));
+                if (L.qsa) {
+                    L.iq = matrix(p + "indexer.q_proj.weight", H, kQsaHeads * kQsaDim);
+                    L.ik = matrix(p + "indexer.k_proj.weight", H, kQsaDim);
+                    L.iq_norm = vector(p + "indexer.q_norm.weight", kQsaDim);
+                    L.ik_norm = vector(p + "indexer.k_norm.weight", kQsaDim);
+                    L.ik_ring = dev_.device_buffer(size_t(kQsaRing) * kQsaDim * 4);
+                    L.ik_blk = dev_.device_buffer(size_t(qblocks_) * kQsaDim * 4);
+                    dev_.fill_zero(L.ik_ring); dev_.fill_zero(L.ik_blk);
+                }
             } else {
                 L.qkvz = matrix(p + "attn_qkv_gate.weight", H, width_ + uint32_t(vh_ * dv_));
                 L.ba = matrix(p + "ssm_beta_alpha.weight", H, uint32_t(2 * vh_));
@@ -226,7 +258,14 @@ public:
         logits_ = act(BV * vocab_);
         parts_ = (vocab_ + kSpan - 1) / kSpan;
         pv_ = act(BV * parts_); pi_ = act(BV * parts_);
-        chunks_ = (context_ + 127) / 128;
+        // decode attention chunks of 128 entries: a query reads at most min(context, width) of them under QSA
+        chunks_ = ((qsa_ ? qwidth_ : context_) + 127) / 128;
+        rope_table();
+        if (qsa_) {
+            ikb_ = act(B * kQsaDim); iqb_ = act(B * kQsaHeads * kQsaDim);
+            isc_ = dev_.device_buffer(B * qblocks_ * 4);
+            isel_ = dev_.device_buffer(B * qneed_ * 4);
+        }
         part_ = act(size_t(heads_) * chunks_ * (2 + hd_));
         result_ = dev_.host_buffer(BV * 4);
         step_in_ = dev_.host_buffer(16);
@@ -262,10 +301,11 @@ public:
         reset_state();
         stats_on_ = debug_on("profile");
         note = "Vulkan " + dev_.name() + ", experts on the card (" + std::to_string(L_[0].slots) + " slots / layer)";
+        if (qsa_) note += ", QSA top-" + std::to_string(budget_) + " beyond " + std::to_string(qwidth_) + " positions";
         if (drafter_) note += ", DFlash2 (" + std::to_string(drafter_->vram_bytes() >> 20) + " MiB)";
         if (stats_on_)
             std::cerr << "q4vk: " << note << ", vram " << (dev_.device_bytes() >> 20) << "/" << (dev_.device_heap() >> 20)
-                      << " MiB, slot_bytes[0]=" << (L_[0].slot_bytes >> 10) << " KiB\n";
+                      << " MiB, slot_bytes[0]=" << (L_[0].slot_bytes >> 10) << " KiB\nq4vk memory: " << memory_plan() << "\n";
     }
     ~VulkanQwen4() override {
         if (stats_on_ && step_calls_) {
@@ -564,9 +604,22 @@ public:
     size_t kv_token_bytes() const override {
         size_t n = 0;
         for (const auto & L : L_) n += L.attention ? size_t(kv_heads_) * hd_ * 2 * 2 : 0;
+        for (const auto & L : L_) n += L.qsa ? size_t(kQsaDim) * 4 / qratio_ : 0;  // indexer block keys
         return n;
     }
     size_t kv_device_bytes() const override { return kv_token_bytes() * context_; }
+    // the memory plan: KV + indexer keys per token, the per-context scratch (RoPE table, QSA scores), one expert slot level
+    std::string memory_plan() const {
+        const size_t per_expert = [&] { size_t n = 0; for (const auto & L : L_) n += L.slot_bytes; return n; }();
+        const size_t scratch = rtab_.bytes + (qsa_ ? isc_.bytes + isel_.bytes : 0);
+        size_t ring = 0;
+        for (const auto & L : L_) ring += L.qsa ? L.ik_ring.bytes : 0;
+        return "kv+indexer " + std::to_string(kv_token_bytes()) + " B/token x " + std::to_string(context_) + " = " +
+               std::to_string((kv_device_bytes()) >> 20) + " MiB, scratch " + std::to_string(scratch >> 20) + " MiB, rings " +
+               std::to_string(ring >> 10) + " KiB, expert slot level " + std::to_string(per_expert >> 10) + " KiB x " +
+               std::to_string(L_.empty() ? 0 : L_[0].slots) + " slots, vram " + std::to_string(dev_.device_bytes() >> 20) + "/" +
+               std::to_string(dev_.device_heap() >> 20) + " MiB";
+    }
     std::vector<float> last_logits() {
         std::vector<float> v(vocab_);
         dev_.download(logits_, 0, v.data(), v.size() * 4);
@@ -677,6 +730,7 @@ private:
     static constexpr uint32_t kPrefill128 = 128;
     static constexpr uint32_t kPrefill = 256;
     static constexpr uint32_t kMaxGroups = 384;
+    static constexpr uint32_t kQsaHeads = 4, kQsaDim = 128, kQsaRing = 512;  // ring > kPrefill + ratio: a batch's blocks
     SamplingParams sp_;
     std::mt19937_64 rng_{0};
     bool ignore_eos_ = false;
@@ -709,6 +763,9 @@ private:
     Qwen4ExpConfig cfg_;
     int layers_, hidden_, hc_, low_, experts_, topk_, eff_, sff_, heads_, kv_heads_, hd_, rot_, kh_, vh_, dk_, dv_, conv_;
     uint32_t vocab_, eos_, context_, width_, budget_, parts_ = 0, chunks_ = 0, embed_type_ = 0;
+    bool qsa_ = false;
+    uint32_t qratio_ = 4, qwidth_ = 0, qneed_ = 0, qblocks_ = 0;
+    Buffer rtab_, ikb_, iqb_, isc_, isel_;
     float eps_, theta_;
     Buffer tables_;
     Mat head_, out_di_, out_up_;
@@ -1332,14 +1389,27 @@ private:
             n, in_stride, out_stride, mode, eps, scale, tok_in, tok_out};
         g.dispatch(dev_.pipeline("norm"), {Arg(in, in_off * 4, 0), Arg(out, in_off * 4, 0), w}, &push, sizeof(push), segments, gy);
     }
+    // cos / sin of position p, pair i at [p][i]: the FP64 angle p / theta^(2i / rot) rounded to FP32 (CUDA fn_rope_table_k)
+    void rope_table() {
+        const uint32_t half = uint32_t(rot_ / 2), rows = context_ + kBatch;
+        std::vector<float> t(size_t(rows) * half * 2);
+        for (uint32_t p = 0; p < rows; ++p)
+            for (uint32_t i = 0; i < half; ++i) {
+                const double angle = double(p) / std::pow(double(theta_), double(2 * i) / rot_);
+                t[(size_t(p) * half + i) * 2] = float(std::cos(angle));
+                t[(size_t(p) * half + i) * 2 + 1] = float(std::sin(angle));
+            }
+        rtab_ = dev_.device_buffer(t.size() * 4);
+        dev_.upload(rtab_, 0, t.data(), t.size() * 4);
+    }
     void rope(Graph & g, const Buffer & x, uint32_t heads, uint32_t stride) {
         struct { uint32_t heads, stride, rot; float log2_theta; } push{heads, stride, uint32_t(rot_), std::log2(theta_)};
-        g.dispatch(dev_.pipeline("rope"), {x, step_in_}, &push, sizeof(push), (heads * rot_ / 2 + 63) / 64);
+        g.dispatch(dev_.pipeline("rope_tab"), {x, step_in_, rtab_}, &push, sizeof(push), (heads * rot_ / 2 + 63) / 64);
     }
     void rope_batch(Graph & g, const Buffer & x, uint32_t heads, uint32_t stride, uint32_t token_stride, uint32_t B) {
         struct { uint32_t heads, stride, rot; float log2_theta; uint32_t n, token_stride; } push{
             heads, stride, uint32_t(rot_), std::log2(theta_), B, token_stride};
-        g.dispatch(dev_.pipeline("rope_batch"), {x, step_in_}, &push, sizeof(push), (heads * rot_ / 2 + 63) / 64, B);
+        g.dispatch(dev_.pipeline("rope_batch_tab"), {x, step_in_, rtab_}, &push, sizeof(push), (heads * rot_ / 2 + 63) / 64, B);
     }
     // hc norm of the residual with `gamma`, then down + inject, silu(low / C), up, sigmoid mix into mix_ (inject left in hy_)
     void hc_in(Graph & g, const Buffer & gamma, const Mat & di, const Mat & up, bool inject) {
@@ -1362,11 +1432,32 @@ private:
         const uint32_t H = uint32_t(hidden_), C = uint32_t(hc_), low = uint32_t(low_);
         q4op(g, "hc_combine", {res_, blk_, Arg(hy_, size_t(low) * 4, 0)}, H, C, low + C, (H * C + 255) / 256, gy); g.barrier();
     }
+    // QSA selection of n queries at step positions pos .. pos + n - 1 (ikb_ / iqb_ projected): the indexer keys stored
+    // and the blocks they complete pooled, the queries normed + rotated, block scores, top-k blocks into isel_
+    void qsa_select(Graph & g, Layer & L, uint32_t n) {
+        struct { uint32_t dim, ring, n, ratio, rot, blocks, width, need_cap; float eps; } push{
+            kQsaDim, kQsaRing, n, qratio_, uint32_t(rot_), qblocks_, qwidth_, qneed_, eps_};
+        g.dispatch(dev_.pipeline("qsa_key_store"), {step_in_, ikb_, L.ik_ring}, &push, sizeof(push), (n * kQsaDim + 255) / 256);
+        g.parallel();
+        g.dispatch(dev_.pipeline("qsa_query"), {step_in_, iqb_, L.iq_norm, rtab_}, &push, sizeof(push), kQsaHeads, n);
+        g.barrier();
+        g.dispatch(dev_.pipeline("qsa_pool"), {step_in_, L.ik_ring, L.ik_norm, rtab_, L.ik_blk}, &push, sizeof(push), n / qratio_ + 1);
+        g.barrier();
+        g.dispatch(dev_.pipeline("qsa_score"), {step_in_, L.ik_blk, iqb_, isc_}, &push, sizeof(push), (qblocks_ + 255) / 256, (n + 3) / 4);
+        g.barrier();
+        g.dispatch(dev_.pipeline("qsa_topk"), {step_in_, isc_, isel_}, &push, sizeof(push), 1, n);
+        g.barrier();
+    }
     void attention(Graph & g, Layer & L) {
         matvec(g, L.q, mix_, qg_, false); g.parallel();
         matvec(g, L.k, mix_, kb_, false); g.parallel();
         matvec(g, L.v, mix_, vb_, false);
+        if (L.qsa) {
+            g.parallel(); matvec(g, L.ik, mix_, ikb_, false);
+            g.parallel(); matvec(g, L.iq, mix_, iqb_, false);
+        }
         g.barrier();
+        if (L.qsa) qsa_select(g, L, 1);
         norm(g, qg_, qg_, L.q_norm, uint32_t(hd_), uint32_t(heads_), uint32_t(2 * hd_), uint32_t(2 * hd_), 1, eps_, 1.f); g.parallel();
         norm(g, kb_, kb_, L.k_norm, uint32_t(hd_), uint32_t(kv_heads_), uint32_t(hd_), uint32_t(hd_), 1, eps_, 1.f);
         g.barrier();
@@ -1378,10 +1469,19 @@ private:
         g.barrier();
         struct { uint32_t heads, kv_heads, hd, q_stride, chunks; float scale; } push{uint32_t(heads_), uint32_t(kv_heads_), uint32_t(hd_),
                                                                                      uint32_t(2 * hd_), chunks_, 1.f / std::sqrt(float(hd_))};
-        g.dispatch(dev_.pipeline("attention_split"), {qg_, L.kc, L.vc, part_, step_in_}, &push, sizeof(push), uint32_t(heads_), chunks_);
-        g.barrier();
-        const uint32_t mp[4] = {uint32_t(heads_), uint32_t(hd_), uint32_t(2 * hd_), chunks_};
-        g.dispatch(dev_.pipeline("attention_merge"), {qg_, part_, ao_, step_in_}, mp, sizeof(mp), uint32_t(heads_));
+        if (L.qsa) {
+            struct { uint32_t heads, kv_heads, hd, q_stride, chunks; float scale; uint32_t width, ratio; } qp{
+                push.heads, push.kv_heads, push.hd, push.q_stride, push.chunks, push.scale, qwidth_, qratio_};
+            g.dispatch(dev_.pipeline("attention_split_qsa"), {qg_, L.kc, L.vc, part_, step_in_, isel_}, &qp, sizeof(qp), uint32_t(heads_), chunks_);
+            g.barrier();
+            const uint32_t mp[5] = {uint32_t(heads_), uint32_t(hd_), uint32_t(2 * hd_), chunks_, qwidth_};
+            g.dispatch(dev_.pipeline("attention_merge_qsa"), {qg_, part_, ao_, step_in_}, mp, sizeof(mp), uint32_t(heads_));
+        } else {
+            g.dispatch(dev_.pipeline("attention_split"), {qg_, L.kc, L.vc, part_, step_in_}, &push, sizeof(push), uint32_t(heads_), chunks_);
+            g.barrier();
+            const uint32_t mp[4] = {uint32_t(heads_), uint32_t(hd_), uint32_t(2 * hd_), chunks_};
+            g.dispatch(dev_.pipeline("attention_merge"), {qg_, part_, ao_, step_in_}, mp, sizeof(mp), uint32_t(heads_));
+        }
         g.barrier();
         matvec(g, L.o, ao_, blk_, false);
     }
@@ -1410,7 +1510,12 @@ private:
         matvec_batch(g, L.q, mix_, qg_, false, B); g.parallel();
         matvec_batch(g, L.k, mix_, kb_, false, B); g.parallel();
         matvec_batch(g, L.v, mix_, vb_, false, B);
+        if (L.qsa) {
+            g.parallel(); matvec_batch(g, L.ik, mix_, ikb_, false, B);
+            g.parallel(); matvec_batch(g, L.iq, mix_, iqb_, false, B);
+        }
         g.barrier();
+        if (L.qsa) qsa_select(g, L, B);
         const uint32_t q_tok = uint32_t(2 * heads_ * hd_), kv_tok = uint32_t(kv_heads_ * hd_);
         norm(g, qg_, qg_, L.q_norm, uint32_t(hd_), uint32_t(heads_), uint32_t(2 * hd_), uint32_t(2 * hd_), 1, eps_, 1.f, 0, B, q_tok, q_tok); g.parallel();
         norm(g, kb_, kb_, L.k_norm, uint32_t(hd_), uint32_t(kv_heads_), uint32_t(hd_), uint32_t(hd_), 1, eps_, 1.f, 0, B, kv_tok, kv_tok);
@@ -1423,7 +1528,13 @@ private:
         g.barrier();
         struct { uint32_t heads, kv_heads, hd, q_stride; float scale; } push{
             uint32_t(heads_), uint32_t(kv_heads_), uint32_t(hd_), uint32_t(2 * hd_), 1.f / std::sqrt(float(hd_))};
-        g.dispatch(dev_.pipeline("attention_prefill"), {qg_, L.kc, L.vc, ao_, step_in_}, &push, sizeof(push), uint32_t(heads_), B);
+        if (L.qsa) {
+            struct { uint32_t heads, kv_heads, hd, q_stride; float scale; uint32_t width, ratio, need_cap; } qp{
+                push.heads, push.kv_heads, push.hd, push.q_stride, push.scale, qwidth_, qratio_, qneed_};
+            g.dispatch(dev_.pipeline("attention_prefill_qsa"), {qg_, L.kc, L.vc, ao_, step_in_, isel_}, &qp, sizeof(qp), uint32_t(heads_), B);
+        } else {
+            g.dispatch(dev_.pipeline("attention_prefill"), {qg_, L.kc, L.vc, ao_, step_in_}, &push, sizeof(push), uint32_t(heads_), B);
+        }
         g.barrier();
         matvec_batch(g, L.o, ao_, blk_, false, B);
     }
