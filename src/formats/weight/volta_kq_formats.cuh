@@ -169,6 +169,47 @@ struct Q8e {
         return w;
     }
 };
+// 19 U5H: 16 B low-4-bit codes per 32, uint2(qh, FP16(scale, min)) per 32
+struct U5h {
+    struct Blk { uint4 q; uint2 qa; };
+    static __device__ __forceinline__ Blk load(const Args & a, int r, int sb) {
+        const int nb = a.k / 32;
+        return {__ldg(reinterpret_cast<const uint4 *>(a.w + (int64_t(r) * nb + sb) * 16)),
+                __ldg(static_cast<const uint2 *>(a.aux) + int64_t(r) * nb + sb)};
+    }
+    static __device__ __forceinline__ Dec decode(const Blk & b, int) {
+        Dec w;
+        nibbles(b.q, w.cw);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) w.cw[i] |= ((((b.qa.x >> (4 * i)) & 0xFu) * 0x00204081u) & 0x01010101u) << 4;
+        const float2 sm = __half22float2(u2h(b.qa.y));
+        w.s0 = w.s1 = sm.x, w.m = sm.y;
+        return w;
+    }
+};
+// 20 U5S: 16 B low-4-bit codes per 32, per-row (uint32_t qh[nb], FP16 d[nb]), symmetric (code - 16) * d
+struct U5s {
+    static constexpr bool kHasMin = false;
+    static constexpr bool kOneScale = true;
+    struct Blk { uint4 q; uint32_t qh; uint16_t d; };
+    static __device__ __forceinline__ Blk load(const Args & a, int r, int sb) {
+        const int nb = a.k / 32;
+        const uint8_t * ra = static_cast<const uint8_t *>(a.aux) + int64_t(r) * nb * 6;
+        return {__ldg(reinterpret_cast<const uint4 *>(a.w + (int64_t(r) * nb + sb) * 16)),
+                __ldg(reinterpret_cast<const uint32_t *>(ra) + sb),
+                __ldg(reinterpret_cast<const uint16_t *>(ra + nb * 4) + sb)};
+    }
+    static __device__ __forceinline__ Dec decode(const Blk & b, int) {
+        Dec w;
+        nibbles(b.q, w.cw);
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            w.cw[i] = __vsub4(w.cw[i] | (((((b.qh >> (4 * i)) & 0xFu) * 0x00204081u) & 0x01010101u) << 4), 0x10101010u);
+        const float s = __half2float(__ushort_as_half(b.d));
+        w.s0 = s, w.s1 = s, w.m = 0.f;
+        return w;
+    }
+};
 
 }  // namespace
 }  // namespace tqllm_cuda::volta

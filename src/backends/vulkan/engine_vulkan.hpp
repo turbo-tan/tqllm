@@ -24,6 +24,14 @@ double vulkan_moe_hit_rate(Engine & engine);
 std::unique_ptr<Engine> make_vulkan_qwen35_engine(const std::string & weights, const std::string & tokenizer, uint32_t context,
                                                   int slots, const EngineOptions & options);
 std::vector<float> vulkan_inkling_last_logits(Engine & engine);
+// qwen4exp (Flash-Next / Qwen4-35B-A3B): routed experts in per-layer slot pools on the card, dense attention up to the indexer width, QSA sparse attention beyond it
+bool vulkan_qwen4_supported(const std::filesystem::path & model);
+std::unique_ptr<Engine> make_vulkan_qwen4_engine(const std::string & weights, const std::string & tokenizer, uint32_t context,
+                                                 int slots, const EngineOptions & options);
+std::vector<float> vulkan_qwen4_last_logits(Engine & engine);
+double vulkan_qwen4_hit_rate(Engine & engine);
+std::string vulkan_qwen4_profile(Engine & engine, uint32_t token, uint32_t pos);
+std::string vulkan_qwen4_profile_b8(Engine & engine, const std::vector<uint32_t> & tokens, uint32_t pos);
 bool vulkan_inkling_supported(const std::filesystem::path & model);
 std::unique_ptr<Engine> make_vulkan_inkling_engine(const std::string & weights, const std::string & tokenizer, uint32_t context,
                                                    int slots, const EngineOptions & options);

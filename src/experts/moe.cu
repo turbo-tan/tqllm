@@ -501,19 +501,24 @@ __global__ void __launch_bounds__(256) route_topk_slots_256_f32_k(const float * 
     }
     __syncthreads();
     if (is_last) {
-        if (e == 256 && k <= 32 && tail_r == 0) {
+        if ((e == 256 || e == 128) && k <= 32 && tail_r == 0) {
             if (warp == 0) {
                 float vals[8], st[8];
                 float mx = -CUDART_INF_F;
 #pragma unroll
                 for (int s = 0; s < 8; ++s) {
-                    vals[s] = __ldcg(&logits[s * 32 + lane]);
+                    const int idx = s * 32 + lane;
+                    vals[s] = idx < e ? __ldcg(&logits[idx]) : -CUDART_INF_F;
                     mx = fmaxf(mx, vals[s]);
                 }
                 for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
                 // Match topk_warp_body<1> tree reduction and division order bit-for-bit.
 #pragma unroll
-                for (int s = 0; s < 8; ++s) { vals[s] = expf(vals[s] - mx); st[s] = vals[s]; }
+                for (int s = 0; s < 8; ++s) {
+                    const int idx = s * 32 + lane;
+                    vals[s] = idx < e ? expf(vals[s] - mx) : 0.f;
+                    st[s] = vals[s];
+                }
 #pragma unroll
                 for (int q = 0; q < 4; ++q) st[q] += st[q + 4];
 #pragma unroll
@@ -522,7 +527,10 @@ __global__ void __launch_bounds__(256) route_topk_slots_256_f32_k(const float * 
                 for (int d = 16; d; d >>= 1) psum += __shfl_down_sync(0xffffffffu, psum, d);
                 psum = __shfl_sync(0xffffffffu, psum, 0);
 #pragma unroll
-                for (int s = 0; s < 8; ++s) vals[s] /= psum;
+                for (int s = 0; s < 8; ++s) {
+                    const int idx = s * 32 + lane;
+                    vals[s] = idx < e ? (vals[s] / psum) : -2.f;
+                }
                 float selected = 0.f;
                 int sel_id = 0;
                 float sel_w = 0.f;
@@ -531,7 +539,8 @@ __global__ void __launch_bounds__(256) route_topk_slots_256_f32_k(const float * 
                     int bi = lane;
 #pragma unroll
                     for (int s = 1; s < 8; ++s) {
-                        if (vals[s] > bv) { bv = vals[s]; bi = s * 32 + lane; }
+                        const int idx = s * 32 + lane;
+                        if (idx < e && vals[s] > bv) { bv = vals[s]; bi = idx; }
                     }
                     for (int d = 16; d; d >>= 1) {
                         const float ov = __shfl_xor_sync(0xffffffffu, bv, d);
@@ -539,7 +548,7 @@ __global__ void __launch_bounds__(256) route_topk_slots_256_f32_k(const float * 
                         if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
                     }
 #pragma unroll
-                    for (int s = 0; s < 8; ++s) if (bi == s * 32 + lane) vals[s] = -1.f;
+                    for (int s = 0; s < 8; ++s) if (bi == s * 32 + lane) vals[s] = -2.f;
                     if (lane == i) { sel_id = bi; sel_w = bv; }
                     selected += bv;
                 }
@@ -1025,10 +1034,23 @@ __global__ void dedup_maps_k(const int * ids, const int * slot_of, int count, in
 }
 template <int R, int K_FIX = 0, bool SMALL = false>
 __global__ void topk_dedup_k(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, float scale, int n,
-                             const int * slot_of, int * slots, int * gu, int * dn, int groups, bool stats) {
+                             const int * slot_of, int * slots, int * gu, int * dn, int groups, bool stats, int tail_r, int renorm) {
     const int warp = threadIdx.x / 32;
     if (warp < n) tqllm_cuda::topk_warp_body<R, K_FIX>(logits, ids, weights, shared_weights, e, k, scale, warp, threadIdx.x & 31);
     __syncthreads();
+    if (tail_r > 0) {  // moe_tail_skip's arithmetic per token, between the top-k and the maps (as the three launches ran)
+        for (int t = threadIdx.x; t < n; t += blockDim.x) {
+            float * x = weights + int64_t(t) * k; int * id = ids + int64_t(t) * k;
+            float all = 0.f, off = 0.f;
+            for (int i = 0; i < k; ++i) { all += x[i]; if (i >= tail_r - 1) off += x[i]; }
+            const float f = renorm && all - off > 0.f ? all / (all - off) : 1.f;
+            for (int i = 0; i < k; ++i) {
+                if (i >= tail_r - 1) { x[i] = 0.f; id[i] = id[0]; }
+                else if (renorm) x[i] *= f;
+            }
+        }
+        __syncthreads();
+    }
     if constexpr (SMALL) dedup_maps_small_body(ids, slot_of, n * k, k, slots, gu, dn, groups, -1, stats);
     else dedup_maps_body(ids, slot_of, n * k, k, slots, gu, dn, groups, -1, stats);
 }
@@ -1050,14 +1072,14 @@ __global__ void moe_group_slots_k(const int * __restrict__ slots, int count, int
 }
 namespace tqllm_cuda {
 bool moe_topk_dedup(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, int n, float scale,
-                    const int * slot_of, int * slots, int * gu, int * dn, int groups, cudaStream_t stream) {
+                    const int * slot_of, int * slots, int * gu, int * dn, int groups, cudaStream_t stream, int tail_r, bool renorm) {
     const int count = n * k, threads = std::max(32 * n, (count + 31) / 32 * 32);
     if (e <= 0 || e > 256 || k <= 0 || k > e || n <= 0 || threads > 1024 || !logits || !ids || !weights || !shared_weights || !slot_of ||
         groups < count) return false;
     const bool stats = tqllm::debug_on("mem");
-    if (k == 8 && count <= 64 && threads >= 64) topk_dedup_k<1, 8, true><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups, stats);
-    else if (k == 8) topk_dedup_k<1, 8, false><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups, stats);
-    else topk_dedup_k<1, 0, false><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups, stats);
+    if (k == 8 && count <= 64 && threads >= 64) topk_dedup_k<1, 8, true><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups, stats, tail_r, renorm ? 1 : 0);
+    else if (k == 8) topk_dedup_k<1, 8, false><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups, stats, tail_r, renorm ? 1 : 0);
+    else topk_dedup_k<1, 0, false><<<1, threads, 0, stream>>>(logits, ids, weights, shared_weights, e, k, scale, n, slot_of, slots, gu, dn, groups, stats, tail_r, renorm ? 1 : 0);
     return true;
 }
 void moe_dedup_stats(unsigned long long out[3]) {

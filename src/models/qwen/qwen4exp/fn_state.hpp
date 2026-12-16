@@ -35,7 +35,8 @@ struct KvBuf {
     // most: the bytes a kept sequence may grow to (the slot context's rows; grow): VMM buffers reserve that address range
     // and map only n bytes of it
     size_t reserved = 0;
-    explicit KvBuf(size_t n, size_t most = 0, bool allow_vmm = kv_host_enabled()) : bytes(n) {
+    static constexpr size_t kVmmDeviceFloorBytes = size_t(1024) << 20;
+    explicit KvBuf(size_t n, size_t most = 0, bool allow_vmm = kv_host_enabled(), size_t init_device_bytes = SIZE_MAX) : bytes(n) {
         auto & m = mem(); const size_t g = m.granule();
         { static const bool log = tqllm::debug_on("seqmem"); if (log) std::fprintf(stderr, "SEQMEM kvbuf %zu KiB asked\n", n >> 10); }
         // host K/V (kv_host_enabled: discrete GPUs by default): VMM pages, so old ones can move to host memory; else
@@ -43,11 +44,22 @@ struct KvBuf {
         if (g && allow_vmm) {
             page = tqllm::flashnext::kv_page_bytes(n, g); span = (n + page - 1) / page * page;
             reserved = std::max(span, (most + page - 1) / page * page);
+            const size_t dev_cap = init_device_bytes == SIZE_MAX ? span : ((init_device_bytes + page - 1) / page * page);
             if (void * va = m.reserve(reserved)) {
                 p = static_cast<__nv_bfloat16 *>(va); vmm = true; on_host.assign(span / page, 0);
-                for (size_t i = 0; i < on_host.size(); ++i)
-                    if (!m.map(at(i), page, tqllm::KvTier::device) && !(trim_pool() && m.map(at(i), page, tqllm::KvTier::device))) {
-                        m.unreserve(p, reserved); throw std::runtime_error("out of memory: attention KV page"); }
+                for (size_t i = 0; i < on_host.size(); ++i) {
+                    const bool want_dev = (i * page < dev_cap) && (tqllm::device_free_bytes() > kVmmDeviceFloorBytes);
+                    if (want_dev && (m.map(at(i), page, tqllm::KvTier::device) ||
+                                     (trim_pool() && tqllm::device_free_bytes() > kVmmDeviceFloorBytes && m.map(at(i), page, tqllm::KvTier::device)))) {
+                        on_host[i] = 0;
+                        continue;
+                    }
+                    if (m.map(at(i), page, tqllm::KvTier::host)) {
+                        on_host[i] = 1;
+                        continue;
+                    }
+                    m.unreserve(p, reserved); throw std::runtime_error("out of memory: attention KV page");
+                }
                 return;
             }
         }
@@ -69,9 +81,16 @@ struct KvBuf {
             const size_t want = (n + page - 1) / page * page;
             if (want > reserved) return false;
             auto & m = mem(); const size_t had = on_host.size();
-            for (size_t i = had; i < want / page; ++i)
-                if (!m.map(at(i), page, tqllm::KvTier::device)) { for (size_t j = had; j < i; ++j) m.unmap(at(j), page); return false; }
-            on_host.resize(want / page, 0); span = want; bytes = n;
+            std::vector<uint8_t> added(want / page - had, 0);
+            for (size_t i = had; i < want / page; ++i) {
+                const bool want_dev = tqllm::device_free_bytes() > kVmmDeviceFloorBytes;
+                if (want_dev && m.map(at(i), page, tqllm::KvTier::device)) { added[i - had] = 0; continue; }
+                if (m.map(at(i), page, tqllm::KvTier::host)) { added[i - had] = 1; continue; }
+                for (size_t j = had; j < i; ++j) m.unmap(at(j), page);
+                return false;
+            }
+            on_host.insert(on_host.end(), added.begin(), added.end());
+            span = want; bytes = n;
             return true;
         }
         void * q = nullptr;
@@ -103,6 +122,32 @@ struct KvBuf {
         if (p1 >= on_host.size()) return false;
         for (size_t i = p0; i <= p1; ++i) if (on_host[i]) return false;
         return true;
+    }
+    void ensure_range_on_device(size_t row_bytes, int pos_begin, int pos_end, int written_rows) {
+        if (!vmm || pos_end <= pos_begin || !row_bytes || !page) return;
+        const size_t p0 = size_t(std::max(0, pos_begin)) * row_bytes / page;
+        const size_t p1 = std::min(on_host.size(), (size_t(pos_end) * row_bytes + page - 1) / page);
+        if (p0 >= p1) return;
+        const size_t written_bytes = size_t(std::max(0, written_rows)) * row_bytes;
+        auto & m = mem();
+        for (size_t i = p0; i < p1; ++i) {
+            if (!on_host[i]) continue;
+            if (tqllm::device_free_bytes() <= (size_t(512) << 20) && !trim_pool()) break;
+            if (tqllm::device_free_bytes() <= (size_t(512) << 20)) break;
+            if (i * page >= written_bytes) {
+                char * a = at(i);
+                m.unmap(a, page);
+                if (m.map(a, page, tqllm::KvTier::device) || (trim_pool() && m.map(a, page, tqllm::KvTier::device))) {
+                    on_host[i] = 0;
+                } else if (!m.map(a, page, tqllm::KvTier::host)) {
+                    tqllm::kv_lost_mapping("promoting unwritten attention K/V page");
+                } else {
+                    break;
+                }
+            } else if (!move(i, false)) {
+                break;
+            }
+        }
     }
     size_t device_bytes() const {
         if (!vmm) return bytes;

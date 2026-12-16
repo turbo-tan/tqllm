@@ -544,12 +544,14 @@ struct Nvf4 final : WeightFormat {
         return true;
     }
     const char * name() const override { return "NVF4"; }
+    int max_matvec_cols() const override { return 24; }
+    int fused_gemm_cols() const override { return 256; }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override { return gemm_ld(m, x, y, n, m.rows, s); }
     bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
         tqllm_cuda::u4h_family_gemm(16, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, ldy);
         return true;
     }
-    int max_batch_cols() const override { return 16; }
+    int max_batch_cols() const override { return 24; }
     Basis basis() const override { return Basis::Plain; }
     size_t row_bytes(int cols) const override { return size_t(cols) / 2; }
     size_t aux_row_bytes(int cols) const override { return size_t(cols) / 16 + 4; }
@@ -1246,7 +1248,7 @@ struct U5h final : WeightFormat {
         return gemm_ld(m, x, y, n, m.rows, s);
     }
     bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
-        if (m.cols % 64) return false;
+        if (!tqllm::has_mma_m16n8() || m.cols % 64) return false;
         tqllm_cuda::u4h_family_gemm(19, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, ldy);
         return true;
     }
@@ -1298,7 +1300,7 @@ struct U5s final : WeightFormat {
         return gemm_ld(m, x, y, n, m.rows, s);
     }
     bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
-        if (m.cols % 64) return false;
+        if (!tqllm::has_mma_m16n8() || m.cols % 64) return false;
         tqllm_cuda::u4h_family_gemm(20, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, ldy);
         return true;
     }
@@ -1467,7 +1469,7 @@ struct Udq final : WeightFormat {
     }
     // IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / Q2_K: the dedup kernels (one read of an expert's weights for all verify rows that route to
     // it); per row the same k split, MMA order and warp reduction as the per-assignment kernel, so the same output bits
-    bool has_expert_dedup() const override { return fmt >= 8 && fmt <= 12; }
+    bool has_expert_dedup() const override { return (fmt >= 8 && fmt <= 12) || fmt == 17; }
     void expert_matvec_dedup(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * dmap, int groups, cudaStream_t s) const override {
         tqllm_cuda::k_expert_matvec_dedup(fmt, static_cast<const uint8_t *>(m.p), m.aux, x, y, rows, m.cols, dmap, groups, s);
     }
@@ -1709,9 +1711,11 @@ bool tile_dense(Mat & m, cudaStream_t s) {
     using formats::DenseTiled;
     static const DenseTiled k6t(7, "K6T", weight_format(formats::ID_K6)), k5t(6, "K5T", weight_format(formats::ID_K5)),
                             i8ht(15, "I8HT", weight_format(1000)), q8et(18, "Q8ET", weight_format(1020)),
-                            u5ht(19, "U5HT", weight_format(formats::ID_U5H)), u5st(20, "U5ST", weight_format(formats::ID_U5S));
+                            u5ht(19, "U5HT", weight_format(formats::ID_U5H)), u5st(20, "U5ST", weight_format(formats::ID_U5S)),
+                            nvf4t(16, "NVF4T", weight_format(formats::ID_NVF4));
     const DenseTiled * t = m.fmt == k6t.base ? &k6t : m.fmt == k5t.base ? &k5t : m.fmt == i8ht.base ? &i8ht
-                         : m.fmt == q8et.base ? &q8et : m.fmt == u5ht.base ? &u5ht : m.fmt == u5st.base ? &u5st : nullptr;
+                         : m.fmt == q8et.base ? &q8et : m.fmt == u5ht.base ? &u5ht : m.fmt == u5st.base ? &u5st
+                         : m.fmt == nvf4t.base ? &nvf4t : nullptr;
     if (!t || !m.p || m.rows % 16 || m.cols % 128 || !tqllm::has_mma_m16n8()) return false;  // the SIMT kernels read untiled rows
     tqllm_cuda::u4h_dense_tile(const_cast<void *>(m.p), t->id, m.rows, m.cols, s);
     tqllm_cuda::u4h_dense_tiled_tune(t->id, static_cast<const uint8_t *>(m.p), m.aux, m.rows, m.cols, s);

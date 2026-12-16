@@ -2,6 +2,7 @@
 #include "attention_gen.cuh"
 #include "attn_route.hpp"
 #include "dflash_kernels.cuh"
+#include "gumbel.hpp"
 #include "qwen2_kernels.cuh"
 #include "qwen35_kernels.cuh"
 #include "quant_kernels.cuh"
@@ -916,6 +917,30 @@ int main() {
             ref.push_back(idx[size_t(i) * 16 + pred]);
         }
         verdict("dflash_chain", got == ref, "vs host chain");
+        // coupled chain (sampled request): Gumbel-max of score / T + g(key(seed, base + i - 1), token) within the cut
+        const uint64_t seed = 12345; const uint32_t base = 77; const float T = 0.7f, cut = std::log(0.02f);
+        tqllm_cuda::dflash_chain_coupled(di, ds, want, dt, seed, base, 1.f / T, cut, nullptr);
+        const auto gotc = host(dt, size_t(want));
+        std::vector<uint32_t> refc;
+        for (int i = 1, pred = 0; i <= want; ++i) {
+            const float * row = score.data() + (size_t(i) * 16 + pred) * 16;
+            const float top = *std::max_element(row, row + 16);
+            const uint64_t key = tqllm::gumbel_key(seed, base + uint32_t(i - 1));
+            int b = -1; float best = -INFINITY;
+            for (int k = 0; k < 16; ++k) {
+                const float l = (row[k] - top) * (1.f / T);
+                if (l < cut) continue;
+                const uint32_t t = idx[size_t(i) * 16 + k];
+                const float u = (float(tqllm::gumbel_bits(key, t)) + 0.5f) * tqllm::kGumbelUnit;
+                const float v = l - std::log(-std::log(u));
+                if (b < 0 || v > best || (v == best && t < idx[size_t(i) * 16 + b])) best = v, b = k;
+            }
+            pred = b; refc.push_back(idx[size_t(i) * 16 + b]);
+        }
+        verdict("dflash_chain_coupled", gotc == refc, "vs host Gumbel chain");
+        // the same seed and index reproduce the same drafts; a different seed changes some of them
+        tqllm_cuda::dflash_chain_coupled(di, ds, want, dt, seed + 1, base, 1.f / T, cut, nullptr);
+        verdict("dflash_chain_coupled_seed", host(dt, size_t(want)) != gotc || want < 3, "seed changes the draw");
     }
     { // batched DFlash2 kernels vs single-sequence launches across varying sequence lengths & ring > 0
         const int S = 4, heads = 16, kvheads = 4, dim = 128, rot = 128, max_n = 8, nq = 6;

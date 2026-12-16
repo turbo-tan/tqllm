@@ -225,6 +225,11 @@ inline bool split_admit(const std::vector<int> & per_rank_fits) {
 struct DrafterPick { double rate[2] = {0, 0}; int seen[2] = {0, 0}; int step = 0, cur = 0; };
 constexpr int kPickWarm = 4, kPickEvery = 32, kPickProbe = 2;
 constexpr double kPickAlpha = 0.25;
+// Both drafters loaded (--drafter auto): each request runs as if only one were: greedy as DFlash2 alone, sampled as MTP
+// alone (no DFlash2 capture / inject, MTP side accept on). Sharing steps cost ~10 % either way (3090 16 prompts 12-16:
+// shared greedy 278 vs DFlash2 alone 313, shared temp 1.0 218 vs MTP alone 242 tok/s).
+inline bool request_uses_dflash(bool dflash_loaded, bool mtp_loaded, float temp) { return dflash_loaded && !(mtp_loaded && temp > 0.f); }
+inline bool request_uses_mtp(bool dflash_loaded, bool mtp_loaded, float temp) { return mtp_loaded && !request_uses_dflash(dflash_loaded, mtp_loaded, temp); }
 inline int pick_drafter(const DrafterPick & p) {  // 0 = DFlash2, 1 = MTP
     if (p.step < kPickWarm) return 0;
     if (p.step < 2 * kPickWarm) return 1;
@@ -240,6 +245,12 @@ inline void drafter_done(DrafterPick & p, int which, int tokens, double seconds)
 // np 1: a working room per sequence left 2.9 GB idle at np 8 with all 8 decoding (3090, 11-03: 120 slots / layer).
 inline size_t auto_keep_bytes(size_t sequences, size_t state, size_t reserve) {
     return (std::max<size_t>(sequences, 1) - 1) * state + reserve + (size_t(256) << 20);
+}
+// Extra keep on a small card when DFlash2 is loaded: short prompts (< 256 tokens) skip prefill bank borrowing while
+// verify steps still allocate DFlash2 target-layer capture / verify scratch and Volta's 16-row head logits buffer.
+constexpr size_t kSmallCardDflashKeepBytes = size_t(352) << 20;
+inline size_t small_card_auto_keep_bytes(bool dflash = false) {
+    return (size_t(512) << 20) + (dflash ? kSmallCardDflashKeepBytes : 0);
 }
 // The fewest slots a bank keeps: every distinct expert of the largest verify block (drafts + 1 rows of topk), rounded up
 // to 8 (5 drafts x top-10: 64; a small card's 3 drafts: 40), so layer_takes_waves keeps the split path at every bank size.
@@ -756,6 +767,12 @@ inline int turn_kept_at(const std::vector<int> & starts, int from) { return !sta
 // 24-token follow-ups 2.5 s layer-major). kTurnShort is the layer-major floor (kLayerMajorChunkMin); kTurnStep is the
 // decode-size block a reused part already used (reused_read_rows: one step of every row did not fit at 128K).
 constexpr int kTurnShort = 256, kTurnStep = 8;
+// A short chunk after the prompt's first one runs as decode steps, which build the lent layers' banks until the device is
+// full: while banks are lent and the MTP bank is still cleared for the prompt, it comes back before that chunk (16 GB
+// V100, --prompt-cache on, 7.6K prompt in 2048 chunks + a 5-token tail: the tail's banks took 10.5 GB, MTP upload OOM).
+inline bool restore_mtp_before_step_chunk(int rows, bool after_first, bool banks_lent, bool mtp_cleared) {
+    return rows < kTurnShort && after_first && banks_lent && mtp_cleared;
+}
 // The second state a turn prompt keeps: the last chunk-grid boundary inside the message that holds position upto - 1
 // (upto: the kept message start, or the prompt's end), past `from`. A longer version of that message (more text pasted
 // into the same message, a document sent again with more of it) resumes there and reads the chunks a cold read reads,
@@ -1156,6 +1173,14 @@ inline bool draft_head_as_q4_0(uint32_t gguf_type) {
            gguf_type == 13 || gguf_type == 14;
 }
 
+// Coupled draft pick (sampled requests, fn_coupled_pick): the draft head keeps the tokens whose probability is at least this
+// share of its top token's before the Gumbel argmax, standing in for the target's top-k / top-p cut (a draft outside the
+// target's kept set can never be its draw). ln of the share; no cut (every token competes) for a whole-vocabulary request.
+// The cut only changes how often a draft is kept, never the output's distribution.
+constexpr float kCoupledDraftShare = 0.02f;
+inline float coupled_draft_log_cut(int top_k, float top_p) {
+    return (top_k > 0 || top_p < 1.f) ? std::log(kCoupledDraftShare) : -std::numeric_limits<float>::infinity();
+}
 // Copy windows (one sequence, MTP): a copy continuation longer than the MTP's window verifies 8 or 16 rows (two more graph
 // sizes, not one per length; Strata's lookup windows are the same sizes) while this request's copies keep being taken whole; otherwise
 // the MTP's window. A copy-heavy answer (code repeating its names, a summary quoting its document) then takes up to 16
@@ -1269,7 +1294,7 @@ inline bool cpu_miss_supports_type(int type) {
 // (BF16 30 / F16 1 / Q8_0 8 trunks: 144), 64 above 256 experts.
 inline int small_card_mtp_slots(bool mma, int experts, int trunk_type) {
     if (mma || experts > 256) return 64;
-    return (trunk_type == 30 || trunk_type == 1 || trunk_type == 8) ? 144 : experts;
+    return (trunk_type == 30 || trunk_type == 1 || trunk_type == 8) ? std::min(experts, 144) : experts;
 }
 // Resident Q8_0 (I8H) gate+up/split projection kernel: the mma kernel where the caller picked it, the Volta kernel
 // below sm_80 across all batch widths (on sm_80+ small matrices it misroutes UD-IQ4_XS), else the fast split-K matvec.
@@ -1311,7 +1336,7 @@ inline bool cpu_pool_reads_packed(int env_threads, bool exact, int cores, bool s
 inline const char * flashnext_layer_profile(int layers, int experts) {
     if (layers == 48 && experts == 512)
         return "314,291,269,160,189,219,248,239,208,135,212,160,227,227,172,128,128,145,227,169,164,197,236,141,152,134,182,137,189,167,167,128,128,135,213,143,153,170,226,128,129,140,161,131,140,140,176,165";
-    if (layers == 40 && experts == 256)
+    if (layers == 40 && (experts == 256 || experts == 128))
         return "203,174,182,135,155,154,118,122,143,141,121,128,143,155,198,110,115,140,185,87,96,135,162,157,94,126,162,120,128,138,136,122,129,148,159,162,172,159,176,201";
     return "";
 }
@@ -1534,6 +1559,15 @@ inline int small_card_chunk(int prompt_tokens, int max_chunk) {
     const int up = (prompt_tokens + 1023) / 1024 * 1024;
     return std::min(max_chunk, std::max(up, 1024));
 }
+// When every expert already fits in VRAM on a 16 GB card (e.g. REAP-128E: 128/128 slots), no non-resident experts
+// stream per chunk, so multi-chunk prompts keep the engine's 16K chunk cap instead of inflating to 32K (which evicted
+// banks) and borrow only the shortfall instead of releasing all 40 banks.
+inline int small_card_max_chunk(bool all_experts_resident, int engine_chunk, int max_chunk = 32768) {
+    return all_experts_resident && engine_chunk > 0 ? std::min(engine_chunk, max_chunk) : max_chunk;
+}
+inline bool small_card_borrows_all_banks(bool small_card, bool all_experts_resident, int tokens, int chunk, bool auto_borrow) {
+    return small_card && !all_experts_resident && tokens > chunk && auto_borrow;
+}
 // A 24 GB card's prefill chunk for a prompt shorter than the engine chunk: the prompt's length rounded up to 1 KiB (at
 // least min_chunk, prefill_choice's floor), so its plan sizes the scratch arena for the prompt and not for a 16K chunk.
 // The prompt is one chunk either way (same chunk boundaries, same selection block), so the text does not change; the plan
@@ -1642,12 +1676,35 @@ inline bool tile_expert_banks(bool mma_m16n8) { return mma_m16n8; }
 // Auto KV for one long sequence on a discrete card: the most exact format whose context state fits on the device beside
 // every expert bank. When none fits, BF16 with the K/V in host memory (2.1.2): a lossy device K/V that still borrows expert
 // banks halved decode after a 105K prompt on a 3090 (UD-IQ4_XS, qsa-q8q4: 196 -> 97 tok/s) and changed the output.
-enum class AutoKv { Bf16, Q8, Q8Q4, Bf16Host };
+enum class AutoKv { Bf16, Q8, Q8Q4, Bf16Host, Q8Borrow };  // Q8Borrow: device qsa-q8, long prompts borrow banks
 inline AutoKv pick_auto_kv(size_t headroom, size_t need_bf16, size_t need_q8, size_t need_q8q4) {
     if (need_bf16 <= headroom) return AutoKv::Bf16;
     if (need_q8 <= headroom) return AutoKv::Q8;
     if (need_q8q4 <= headroom) return AutoKv::Q8Q4;
     return AutoKv::Bf16Host;
+}
+// On 16 GB cards where all experts fit (e.g. REAP-128E: ~5.9 GiB banks) and context >= 256K, full-context K/V overflows
+// device VRAM onto host VMM pages: qsa-q8q4 + host_kv keeps all 128/128 banks resident while cutting 1M host-K/V RAM and
+// PCIe gather traffic by 2.46x (8.1 GiB vs 20.0 GiB BF16).
+// A discrete card that holds every bank plus the working room (decode reserve + MTP bank) but not a full context beside
+// them (a 3090 that also drives the display: ~1.5 GB less free): device qsa-q8 whose long prompts borrow banks beats
+// BF16 host K/V, whose host gather keeps decode graphs from capturing (.188 3090, UD-IQ4_XS + DFlash2, 140K context,
+// ad3767b30, 12-16: coding 334 -> 626 tok/s; 100K prompt 121 -> 187; short after it 108 -> 173; passkeys 3/3 both).
+// --exact off never falls back to BF16 host K/V: short of memory, the smaller format is the right trade (BF16 is twice
+// q8's host RAM and PCIe gather); only --exact on, where a lossy KV is a conflict, keeps BF16 host K/V.
+inline AutoKv pick_auto_kv_long(size_t headroom, size_t need_bf16, size_t need_q8, size_t need_q8q4,
+                                bool small_card, int context, bool all_experts_fit, bool banks_fit_working = false,
+                                bool exact = false, size_t host_cut = ~size_t(0)) {
+    const AutoKv base = pick_auto_kv(headroom, need_bf16, need_q8, need_q8q4);
+    // a q8 / q8q4 pick whose K/V would still live in host memory (need > host_cut) loses to device qsa-q8 with borrowed
+    // banks the same way BF16 host does (.188 3090, 12-16: the display moved 150 MB, auto chose q8q4 + host K/V, 410 tok/s)
+    const bool host_side = (base == AutoKv::Q8 && need_q8 > host_cut) || (base == AutoKv::Q8Q4 && need_q8q4 > host_cut);
+    if (host_side && !exact && !small_card && banks_fit_working && context <= 262144) return AutoKv::Q8Borrow;
+    if (base != AutoKv::Bf16Host) return base;
+    if (small_card && all_experts_fit && context >= 262144) return AutoKv::Q8Q4;
+    if (exact) return AutoKv::Bf16Host;
+    if (!small_card && banks_fit_working && context <= 262144) return AutoKv::Q8Borrow;
+    return AutoKv::Q8;  // q8 with its K/V in host memory (half BF16's)
 }
 // Map CLI / TQFN_KV names (including llama.cpp / --list-kv aliases) onto Flash-Next's QSA-capable KV formats.
 inline std::string resolve_fn_kv_name(const char * raw) {
@@ -1787,9 +1844,13 @@ inline DrafterChoice select_drafter_by_residency(bool dflash_available, bool mtp
 
 // Single-slot runs load DFlash2 when auto-slots or residency picks it; multi-slot batched DFlash2 (~1.3 GB for
 // weights, K/V rings, and feature table) loads only when every expert fits on device (or on unified memory).
+// small_volta: a small card without m16n8 MMA (V100 16 GB). Its DFlash2 weights cost expert slots (230 vs 247 of 256
+// per layer) and greedy decode measured 80.5 tok/s with DFlash2 vs 115.4 MTP-only (12-16, 3.3 ad3767b30, 16K context):
+// with an MTP head it drafts with MTP and leaves DFlash2 unloaded (owner 12-16: DFlash2 on the 3090, not on the V100).
 inline bool should_load_dflash(int nslots, bool dflash_available, bool mtp_available,
-                               bool every_expert_resident, bool slots_auto, bool unified_memory) {
+                               bool every_expert_resident, bool slots_auto, bool unified_memory, bool small_volta = false) {
     if (!dflash_available) return false;
+    if (small_volta && mtp_available) return false;
     if (nslots <= 1) {
         return slots_auto ||
                select_drafter_by_residency(true, mtp_available, every_expert_resident) == DrafterChoice::Dflash2;
@@ -1907,4 +1968,24 @@ inline bool presence_window_has(const std::vector<int> & win, const int * block,
     const int drop = std::min(int(win.size()), std::max(0, int(win.size()) + row - lastn));
     return std::find(win.begin() + drop, win.end(), tok) != win.end();
 }
+// Prefill QSA slice size through QsaGather when part of K/V lives on the host: 32..64 queries per gather so every slice
+// stays on the Tensor-Core prefill kernel (nb >= 32) while shared QsaGather scratch stays <= 64 x 2051 rows (~105 MiB).
+inline int qsa_host_gather_slice(int rem) {
+    if (rem <= 64) return rem;
+    return rem < 96 ? rem / 2 : 64;
+}
+// QSA selected attention on a VMM K/V buffer (TQFN_KV_HOST, pages may sit in host memory) reads per query, never the grouped
+// kernel: the grouped one tiles a slice's union of picks, so a row's rounding followed the other queries of its slice, and
+// with some pages on the host (free memory decides which) the slice's picks went through QsaGather renumbered in claim order.
+// The same 10K-token prompt then gave other rows, drafts and text per request and per run (3090, --exact on).
+inline bool kv_reads_per_query(bool vmm) { return vmm; }
+// A finished request becomes copy history (copy drafts for the next requests) unless --exact on: drafts copied from an
+// earlier request lay a verify block out differently, and the greedy token at a near tie can follow the layout (DFlash2,
+// 10K-token prompt on a 3090: 3 requests, 3 texts), so the same request must not draft from what ran before it.
+inline bool keep_copy_history(bool exact) { return !exact; }
+// A prompt slice (32+ queries) reads its selection through QsaGather only when some cell it can reach is in host memory.
+// Gathered, the grouped kernel tiles the slice's union of picks, so a row's rounding follows the other queries of its slice,
+// and the slices follow the prefill plan, which follows free memory: the first request (one pass) and the next ones
+// (chunked) gave other rows, other drafts, other text (10K-token prompt, 3090). In place, each query reads alone.
+inline bool prefill_gathers(bool host_cell_in_reach) { return host_cell_in_reach; }
 }  // namespace tqllm::flashnext

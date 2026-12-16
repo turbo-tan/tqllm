@@ -184,7 +184,7 @@ __constant__ int c_tiled_experts = 0;
 __host__ __device__ constexpr int tiled_bpb(int f) { return f == 4 || f == 5 ? 12 : f == 1 || f == 13 || f == 14 || f == 16 || f == 19 || f == 20 ? 16 : f == 7 ? 24 : f == 15 || f == 18 ? 32 : (f >= 8 && f <= 12) || f == 17 ? ud_bpb(f) : 0; }
 // dense matrices stored as the same 16-row x 4-block tiles (Q6_K / Q5_K: 24- / 20-byte blocks read 8 rows x 96 / 80 bytes per
 // warp load untiled: ~185 GB/s on a GB10, ~215 tiled); a tiled dense Mat has its own format (DenseTiled, q4.cpp)
-__host__ __device__ constexpr int dense_tiled_bpb(int f) { return f == 7 ? 24 : f == 6 ? 20 : f == 15 || f == 18 ? 32 : f == 19 || f == 20 ? 16 : 0; }
+__host__ __device__ constexpr int dense_tiled_bpb(int f) { return f == 7 ? 24 : f == 6 ? 20 : f == 15 || f == 18 ? 32 : f == 16 || f == 19 || f == 20 ? 16 : 0; }
 __device__ __forceinline__ int64_t u4h_block_off(int r, int s, int nb, int bpb, bool tiled) {
     if (!tiled) return (int64_t(r) * nb + s) * bpb;
     return (((int64_t(r >> 4) * (nb >> 2) + (s >> 2)) * 16 + (r & 15)) * 4 + (s & 3)) * bpb;
@@ -991,7 +991,7 @@ template <int FMT> __host__ __device__ constexpr int i8_offset() {  // min == -o
     // IQ4_NL / IQ4_XS: code - 128 is exact (verified against the fp16 kernel and an fp64 oracle). Every other format takes the
     // generic path: operand code - 128 plus (128 scale + min) * sum(q) from the kernel's own (scale, min), exact by construction
     // whatever the format's code offset is (the per-format offset table was wrong for IQ2_S and unverified for IQ3_S).
-    return (FMT == 13 || FMT == 14 || FMT == 15 || FMT == 18) ? 128 : 0;
+    return (FMT == 13 || FMT == 14 || FMT == 15 || FMT == 16 || FMT == 18) ? 128 : 0;
 }
 template <int FMT> __host__ __device__ constexpr bool i8_one_scale() { return FMT == 1 || FMT == 5 || FMT == 6 || FMT == 13 || FMT == 14 || FMT == 18 || FMT == 19 || FMT == 20; }
 // TOKEN: one activation scale per token (xs[row][0]), applied once at the store; the per-block epilogue is then weight

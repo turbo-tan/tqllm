@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 
 namespace tqllm_cuda {
 namespace {
@@ -47,23 +48,111 @@ __global__ void __launch_bounds__(256) nvfp4_matvec_k(const uint8_t * w, const u
 // NVF4 device layout (q4.cpp): codes [rows][k / 2] natural nibbles (low = even column); aux row = k / 16 E4M3 group scales,
 // then the row's F32 global. FP16 of the exact value e2m1 * scale * global.
 __global__ void nvf4_dequant_h_k(const uint8_t * __restrict__ w, const uint8_t * __restrict__ aux, __half * out, int64_t row0,
-                                 int64_t n, int k) {
+                                 int64_t n, int k, bool tiled) {
     const int64_t ab = k / 16 + 4;
+    const int nb = k / 32;
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += int64_t(gridDim.x) * blockDim.x) {
         const int64_t r = row0 + i / k, c = i % k;
         const uint8_t * a = aux + r * ab;
         __nv_fp8_e4m3 s8;
         s8.__x = a[c / 16];
         const float gl = *reinterpret_cast<const float *>(a + k / 16);
-        const uint8_t q = w[r * (k / 2) + c / 2];
+        const int64_t off = tiled
+            ? (((int64_t(r >> 4) * (nb >> 2) + ((c >> 5) >> 2)) * 16 + (int(r) & 15)) * 4 + ((int(c) >> 5) & 3)) * 16 + ((c & 31) >> 1)
+            : (r * (k / 2) + c / 2);
+        const uint8_t q = w[off];
         out[i] = __float2half(E2M1[(c & 1) ? q >> 4 : q & 15] * float(s8) * gl);
+    }
+}
+
+__device__ __forceinline__ uint8_t nvf4_quant_elem(float v) {
+    const uint8_t sign = v < 0.0f ? 8u : 0u;
+    const float a = fabsf(v);
+    uint8_t mag = 0u;
+    if (a >= 0.25f) {
+        if (a < 0.75f) mag = 1u;
+        else if (a < 1.25f) mag = 2u;
+        else if (a < 1.75f) mag = 3u;
+        else if (a < 2.5f) mag = 4u;
+        else if (a < 3.5f) mag = 5u;
+        else if (a < 5.0f) mag = 6u;
+        else mag = 7u;
+    }
+    return sign | mag;
+}
+
+__global__ void __launch_bounds__(256) nvf4_quantize_h_k(const __half * __restrict__ w, int rows, int k,
+                                                           uint8_t * __restrict__ codes,
+                                                           uint8_t * __restrict__ aux) {
+    const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (r >= rows) return;
+    const __half * wr = w + int64_t(r) * k;
+    float amax = 0.0f;
+    for (int c = tid * 2; c < k; c += blockDim.x * 2) {
+        const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(wr + c));
+        amax = fmaxf(amax, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+    }
+    for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    __shared__ float wmax[8], g_s;
+    if (lane == 0) wmax[warp] = amax;
+    __syncthreads();
+    if (tid == 0) {
+        float m = 0.0f;
+        for (int i = 0; i < 8; ++i) m = fmaxf(m, wmax[i]);
+        g_s = m > 0.0f ? m / (6.0f * 256.0f) : 1.0f;
+        *reinterpret_cast<float *>(aux + int64_t(r) * (k / 16 + 4) + k / 16) = g_s;
+    }
+    __syncthreads();
+    const float gl = g_s;
+    const float inv_gl = 1.0f / gl;
+    const int ng = k >> 4;
+    uint8_t * cr = codes + int64_t(r) * (k >> 1);
+    uint8_t * sr = aux + int64_t(r) * (ng + 4);
+    for (int g = tid; g < ng; g += blockDim.x) {
+        const uint4 * gp = reinterpret_cast<const uint4 *>(wr + g * 16);
+        const uint4 v0 = gp[0], v1 = gp[1];
+        const __half * h0 = reinterpret_cast<const __half *>(&v0);
+        const __half * h1 = reinterpret_cast<const __half *>(&v1);
+        float vals[16];
+        float gm = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            vals[j] = __half2float(h0[j]);
+            vals[j + 8] = __half2float(h1[j]);
+            gm = fmaxf(gm, fmaxf(fabsf(vals[j]), fabsf(vals[j + 8])));
+        }
+        const float sf = gm > 0.0f ? (gm * inv_gl) / 6.0f : 0.0f;
+        uint8_t sc = 0;
+        if (sf > 0.0f) {
+            sc = __nv_fp8_e4m3(sf).__x;
+            if ((sc & 0x7fu) > 0x7eu) sc = 0x7eu;
+        }
+        __nv_fp8_e4m3 s8;
+        s8.__x = sc;
+        const float step = float(s8) * gl;
+        const float inv = step > 0.0f ? 1.0f / step : 0.0f;
+        uint8_t packed[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const uint8_t lo = nvf4_quant_elem(vals[2 * u] * inv);
+            const uint8_t hi = nvf4_quant_elem(vals[2 * u + 1] * inv);
+            packed[u] = uint8_t(lo | (hi << 4));
+        }
+        *reinterpret_cast<uint64_t *>(cr + g * 8) = *reinterpret_cast<const uint64_t *>(packed);
+        sr[g] = sc;
     }
 }
 }  // namespace
 
-void nvf4_dequant_h(const uint8_t * w, const void * aux, __half * out, int row0, int nrows, int k, cudaStream_t s) {
+void nvf4_dequant_h(const uint8_t * w, const void * aux, __half * out, int row0, int nrows, int k, cudaStream_t s, bool tiled) {
     const int64_t n = int64_t(nrows) * k;
-    nvf4_dequant_h_k<<<int(std::min<int64_t>((n + 255) / 256, 4096)), 256, 0, s>>>(w, static_cast<const uint8_t *>(aux), out, row0, n, k);
+    nvf4_dequant_h_k<<<int(std::min<int64_t>((n + 255) / 256, 4096)), 256, 0, s>>>(w, static_cast<const uint8_t *>(aux), out, row0, n, k, tiled);
+}
+
+void nvf4_quantize_h(const __half * w, int rows, int k, uint8_t * codes, void * aux, cudaStream_t s) {
+    if (!w || !codes || !aux || rows <= 0 || k <= 0 || (k % 32) != 0)
+        throw std::invalid_argument("nvf4_quantize_h: invalid shape or pointer");
+    nvf4_quantize_h_k<<<unsigned(rows), 256, 0, s>>>(w, rows, k, codes, static_cast<uint8_t *>(aux));
 }
 
 void nvfp4_matvec(const uint8_t * w, const uint8_t * sc, float gscale, const __nv_bfloat16 * x, float * y, int rows,

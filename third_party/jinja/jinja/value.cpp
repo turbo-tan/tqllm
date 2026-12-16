@@ -340,6 +340,29 @@ const func_builtins & global_builtins() {
             }
             return out;
         }},
+        {"dict", [](const func_args & args) -> value {
+            auto out = mk_val<value_object>();
+            for (const auto & arg : args.get_args()) {
+                if (is_val<value_kwarg>(arg)) {
+                    auto kwarg = cast_val<value_kwarg>(arg);
+                    out->insert(kwarg->key, kwarg->val);
+                } else if (is_val<value_object>(arg)) {
+                    for (const auto & [k, v] : arg->as_ordered_object()) {
+                        out->insert(k, v);
+                    }
+                } else if (is_val<value_array>(arg)) {
+                    for (const auto & pair : arg->as_array()) {
+                        if (!is_val<value_array>(pair) || pair->as_array().size() != 2) {
+                            throw raised_exception("dict() iterable element must be a 2-item pair");
+                        }
+                        out->insert(pair->as_array()[0], pair->as_array()[1]);
+                    }
+                } else {
+                    throw raised_exception("dict() arguments must be mappings or kwargs");
+                }
+            }
+            return out;
+        }},
         {"strftime_now", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
             std::string format = args.get_pos(0)->as_string().str();

@@ -1,5 +1,6 @@
 // tqspec: MTP self-speculative greedy generation vs plain greedy (same engine): exactness and tok/s.
 // Usage: tqspec --model-dir DIR --weights FILE.gguf --text PROMPT [--draft 3] [--gen 256] [--context 8192]
+// --save-ids FILE: the plain greedy output ids (space separated), e.g. for another engine's teacher-forced check
 #include "tqllm/options.hpp"
 #include "tqllm/model.hpp"
 #include "tqllm/tokenizer.hpp"
@@ -22,7 +23,7 @@ int main(int argc, char ** argv) {
         int draft = 3;
         uint32_t gen = 256, context = 8192;
         bool compare = true, warmup = true, show_diff = false;
-        std::string save;
+        std::string save, save_ids;
         tqllm::EngineOptions engine;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -44,6 +45,7 @@ int main(int argc, char ** argv) {
             else if (arg == "--no-compare") compare = false;
             else if (arg == "--no-warmup") warmup = false;  // long prompts: one prefill in total
             else if (arg == "--save") save = value();      // generated text (quality gates re-feed it)
+            else if (arg == "--save-ids") save_ids = value();
             else if (arg == "--show-diff") show_diff = true;
             else if (tqllm::parse_engine_option(argc, argv, i, engine)) continue;
             else throw std::invalid_argument("unknown argument " + arg);
@@ -68,6 +70,11 @@ int main(int argc, char ** argv) {
             const auto t0 = clk::now();
             base = model.generate(prompt, gen);
             base_tps = base.size() / std::chrono::duration<double>(clk::now() - t0).count();
+            if (!save_ids.empty()) {
+                std::ofstream out(save_ids);
+                for (const uint32_t t : base) out << t << ' ';
+                out << '\n';
+            }
         }
         if (warmup)  // without: the timed prefill run below captures the graphs too
             model.generate_spec(prompt, 16, draft);  // warm-up: captures the verify graphs

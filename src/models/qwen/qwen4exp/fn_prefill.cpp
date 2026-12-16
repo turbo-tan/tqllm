@@ -246,13 +246,17 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         auto ds4_id = [](int fmt) { return fmt == 1 || fmt == 6 || fmt == 11; };
         const bool all_a8 = a8_experts && bm0.fmt && bm1.fmt && bm2.fmt &&
             bm0.fmt->has_expert_a8() && bm1.fmt->has_expert_a8() && bm2.fmt->has_expert_a8();
-        const bool all_mmq = !all_a8 && bm0.fmt && bm1.fmt && bm2.fmt &&
+        const bool all_nvf4 = !all_a8 && tqllm_cuda::nvfp4_mma_available() &&
+            bm0.fmt && bm1.fmt && bm2.fmt &&
+            bm0.fmt->u4h_id() == 16 && bm1.fmt->u4h_id() == 16 && bm2.fmt->u4h_id() == 16 &&
+            (ff % 128 == 0) && (h % 128 == 0);
+        const bool all_mmq = !all_a8 && !all_nvf4 && bm0.fmt && bm1.fmt && bm2.fmt &&
             bm0.fmt->u4h_id() != 16 && bm1.fmt->u4h_id() != 16 && bm2.fmt->u4h_id() != 16 &&
             tqllm_cuda::mmq_supports(bm0.fmt->u4h_id(), bm0.cols) &&
             tqllm_cuda::mmq_supports(bm1.fmt->u4h_id(), bm1.cols) &&
             tqllm_cuda::mmq_supports(bm2.fmt->u4h_id(), bm2.cols) &&
             ds4_id(bm1.fmt->u4h_id()) == ds4_id(bm0.fmt->u4h_id());
-        if (all_mmq || all_a8) {
+        if (all_mmq || all_a8 || all_nvf4) {
             static std::vector<int> slot_of;
             if (cache.full_bank(layer, slot_of)) {
                 gpu_resident_pass = true;

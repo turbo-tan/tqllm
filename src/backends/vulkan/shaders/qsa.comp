@@ -1,0 +1,196 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// QSA, the qwen4exp sparse attention (CUDA reference: src/models/qwen/qwen4exp/qwen4exp_qsa.cu). Per attention layer an
+// indexer keeps one key (dim 128) per block of `ratio` positions: the block's raw keys averaged, RMS-normed and rotated
+// at the block's first position. A query (4 heads x 128, RMS-normed and rotated at its position) scores each complete
+// block as sum_h relu(q_h . k_block); it attends to the positions of its incomplete block (the tail) and of its top
+// `need_cap` blocks (key: score desc, then block asc), `width` = top_k + ratio - 1 positions in all. A query at position
+// qp with qp + 1 <= width sees every position (the same set as dense attention), so scoring and top-k skip it.
+// n tokens at positions pos .. pos + n - 1 (Step.pos); gl_WorkGroupID.y = token unless stated.
+// MODE 1 key_store: ring[(pos + t) % ring][d] = raw[t][d]                                    grid ((n * dim + 255) / 256)
+// MODE 2 pool     : blocks whose last position lies in [pos, pos + n): blk[b] = rope(rms(mean of ring rows) * w)
+//                   grid (n / ratio + 1), workgroup = 128 dims
+// MODE 3 query    : q[t][h] = rope(rms(q[t][h]) * w) in place at position pos + t             grid (heads, n), 128 dims
+// MODE 4 score    : sc[t][b] = float bits of sum_h relu(q[t][h] . blk[b]), b < complete(t)   grid (blocks / 256, n / QT)
+// MODE 5 topk     : sel[t][0 .. need - 2] = the top-need blocks but the last, ascending; sel[t][need - 1] = the last
+//                   (the need-th largest key: its first width - tail - 4 (need - 1) positions are attended)   grid (1, n)
+// Norms reduce in a fixed shared-memory tree (dim 128: 64, 32, ..., 1) so the bits do not depend on the subgroup size;
+// the rotary cosine / sine come from a host table (FP64 angle, as CUDA's fn_rope_positions).
+#include "common.glsl"
+layout(push_constant) uniform Push { uint dim, ring, n, ratio, rot, blocks, width, need_cap; float eps; } p;
+layout(std430, binding = 0) readonly buffer Step { uint token; uint pos; } s;
+
+#if MODE == 1
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer Raw { float raw[]; };
+layout(std430, binding = 2) writeonly buffer Ring { float ring[]; };
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n * p.dim) return;
+    const uint t = i / p.dim, d = i % p.dim;
+    ring[((s.pos + t) % p.ring) * p.dim + d] = raw[i];
+}
+#elif MODE == 2 || MODE == 3
+layout(local_size_x = 128) in;
+#if MODE == 2
+layout(std430, binding = 1) readonly buffer Ring { float ring[]; };
+layout(std430, binding = 4) writeonly buffer Blk { float blk[]; };
+#else
+layout(std430, binding = 1) buffer Q { float q[]; };
+#endif
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(std430, binding = 3) readonly buffer Tab { vec2 tab[]; };  // [position][rot / 2]: cos, sin
+shared float xs[128];
+shared float tree[128];
+void main() {
+    const uint d = gl_LocalInvocationID.x;
+#if MODE == 2
+    const uint b = s.pos / p.ratio + gl_WorkGroupID.x, last = b * p.ratio + p.ratio - 1u;
+    if (last < s.pos || last >= s.pos + p.n || b >= p.blocks) return;  // uniform per workgroup
+    const uint at = b * p.ratio;
+    float x = ring[(at % p.ring) * p.dim + d];
+    for (uint r = 1u; r < p.ratio; ++r) x = x + ring[((at + r) % p.ring) * p.dim + d];
+    x = x * (1.0 / float(p.ratio));
+    const uint out_at = b * p.dim;
+#else
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, at = s.pos + t;
+    const uint out_at = (t * gl_NumWorkGroups.x + h) * p.dim;
+    const float x = q[out_at + d];
+#endif
+    xs[d] = x;
+    tree[d] = x * x;
+    barrier();
+    for (uint half_n = 64u; half_n > 0u; half_n >>= 1) {
+        if (d < half_n) tree[d] = tree[d] + tree[d + half_n];
+        barrier();
+    }
+    const float inv = inversesqrt(tree[0] / float(p.dim) + p.eps);
+    float v = xs[d] * inv * w[d];
+    const uint hr = p.rot / 2u;
+    if (d < p.rot) {
+        const uint other = d < hr ? d + hr : d - hr;
+        const float o = xs[other] * inv * w[other];
+        const vec2 cs = tab[at * hr + d % hr];
+        v = d < hr ? v * cs.x - o * cs.y : v * cs.x + o * cs.y;
+    }
+#if MODE == 2
+    blk[out_at + d] = v;
+#else
+    barrier();  // every lane read its pair before the row is overwritten
+    q[out_at + d] = v;
+#endif
+}
+#elif MODE == 4
+// one block per invocation, QT queries per workgroup row (each block key read once per QT queries); 4 heads x 128 dims.
+// Each (query, head) dot is one fma chain over d = 0 .. 127, the heads' relu summed in head order: fixed bits.
+const uint QT = 4u, H = 4u, DIM = 128u;
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer Blk { vec4 blk4[]; };
+layout(std430, binding = 2) readonly buffer Q { float q[]; };
+layout(std430, binding = 3) writeonly buffer Sc { uint sc[]; };
+shared float qs[QT * H * DIM];
+void main() {
+    const uint b = gl_GlobalInvocationID.x, t0 = gl_WorkGroupID.y * QT, tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < QT * H * DIM; i += 256u) {
+        const uint t = t0 + i / (H * DIM);
+        qs[i] = t < p.n ? q[t * H * DIM + i % (H * DIM)] : 0.0;
+    }
+    barrier();
+    uint complete[QT];
+    uint most = 0u;
+    for (uint j = 0u; j < QT; ++j) {
+        const uint qp = s.pos + t0 + j;
+        complete[j] = t0 + j < p.n && qp + 1u > p.width ? (qp + 1u) / p.ratio : 0u;
+        most = max(most, complete[j]);
+    }
+    if (b >= most) return;
+    float acc[QT * H];
+    for (uint i = 0u; i < QT * H; ++i) acc[i] = 0.0;
+    for (uint c = 0u; c < DIM / 4u; ++c) {
+        const vec4 k = blk4[b * (DIM / 4u) + c];
+        for (uint i = 0u; i < QT * H; ++i) {
+            const uint qb = i * DIM + c * 4u;
+            float a = acc[i];
+            a = fma(k.x, qs[qb], a); a = fma(k.y, qs[qb + 1u], a);
+            a = fma(k.z, qs[qb + 2u], a); a = fma(k.w, qs[qb + 3u], a);
+            acc[i] = a;
+        }
+    }
+    for (uint j = 0u; j < QT; ++j) {
+        if (b >= complete[j]) continue;
+        float total = 0.0;
+        for (uint h = 0u; h < H; ++h) total = total + max(acc[j * H + h], 0.0);
+        sc[(t0 + j) * p.blocks + b] = total == 0.0 ? 0u : floatBitsToUint(total);
+    }
+}
+#elif MODE == 5
+// radix select of the need-th largest score (4 passes of 8 bits; scores >= 0, so the bits order as the floats), then a
+// compaction in block order: scores above it, and the lowest-index ties at it (the key breaks ties by block asc)
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer Sc { uint sc[]; };
+layout(std430, binding = 2) writeonly buffer Sel { uint sel[]; };
+shared uint hist[256];
+shared uint scan_a[256];
+shared uint scan_b[256];
+shared uint sh_prefix, sh_remain;
+void main() {
+    const uint t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    if (t >= p.n) return;
+    const uint qp = s.pos + t;
+    if (qp + 1u <= p.width) return;
+    const uint complete = (qp + 1u) / p.ratio, need = min(complete, p.need_cap);
+    const uint row = t * p.blocks, out_row = t * p.need_cap;
+    uint prefix = 0u, mask = 0u, remain = need;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0u;
+        barrier();
+        for (uint b = tid; b < complete; b += 256u) {
+            const uint v = sc[row + b];
+            if ((v & mask) == prefix) atomicAdd(hist[(v >> uint(shift)) & 255u], 1u);
+        }
+        barrier();
+        if (tid == 0u) {
+            uint acc = 0u, bin = 255u;
+            for (; bin > 0u; --bin) {
+                if (acc + hist[bin] >= remain) break;
+                acc += hist[bin];
+            }
+            sh_prefix = prefix | (bin << uint(shift));
+            sh_remain = remain - acc;
+        }
+        barrier();
+        prefix = sh_prefix; remain = sh_remain; mask |= 255u << uint(shift);
+        barrier();
+    }
+    const uint T = prefix, ties_take = remain;  // ties_take >= 1: T is the need-th largest score
+    uint base = 0u, tie_base = 0u;
+    for (uint b0 = 0u; b0 < complete; b0 += 256u) {
+        const uint b = b0 + tid;
+        const uint v = b < complete ? sc[row + b] : 0u;
+        const bool tie = b < complete && v == T;
+        scan_a[tid] = tie ? 1u : 0u;
+        barrier();
+        for (uint off = 1u; off < 256u; off <<= 1) {  // inclusive Hillis-Steele scan
+            const uint add = tid >= off ? scan_a[tid - off] : 0u;
+            barrier();
+            scan_a[tid] += add;
+            barrier();
+        }
+        const uint tie_rank = tie_base + scan_a[tid] - (tie ? 1u : 0u);
+        const bool take = b < complete && (v > T || (tie && tie_rank + 1u < ties_take));
+        if (tie && tie_rank + 1u == ties_take) sel[out_row + need - 1u] = b;
+        scan_b[tid] = take ? 1u : 0u;
+        barrier();
+        for (uint off = 1u; off < 256u; off <<= 1) {
+            const uint add = tid >= off ? scan_b[tid - off] : 0u;
+            barrier();
+            scan_b[tid] += add;
+            barrier();
+        }
+        if (take) sel[out_row + base + scan_b[tid] - 1u] = b;
+        base += scan_b[255];
+        tie_base += scan_a[255];
+        barrier();
+    }
+}
+#endif

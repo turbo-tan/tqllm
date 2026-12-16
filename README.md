@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tqllm-logo-dark.png">
-    <img src="docs/assets/tqllm-logo.png" alt="tqllm" width="360">
+    <img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/tqllm-logo.png" alt="tqllm" width="360">
   </picture>
 </p>
 
@@ -63,7 +63,7 @@ Also: [Docker, source build and your own GGUF](docs/guides/quickstart.md) | [Win
 - **Built in:** chat page at `/`, [monitor](docs/MONITOR.md) at `/monitor`, image input, [embeddings](docs/guides/embeddings.md).
 - **Coding agents:** `tqllm claude`, `tqllm codex` or `tqllm opencode` ([setup](docs/guides/coding-agents.md)).
 
-![Prefill and output rates together in the tqLLM monitor](docs/demos/monitor/completed.png)
+![Prefill and output rates together in the tqLLM monitor](https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/demos/monitor/completed.png)
 
 ## Models
 
@@ -95,4 +95,5 @@ quantisers, and a large part of the Flash-Next and Qwen3.8 engine work: 32 merge
 Third-party notices remain in [NOTICE](NOTICE). Thank you to our community testers.
 
 tqLLM is created by David Y. Tan and licensed under Apache-2.0: if you copy or redistribute it, keep the
-[NOTICE](NOTICE) file's credit with your copy. Model weights and third-party components retain their own licences.
+[NOTICE](NOTICE) file's credit with your copy. Built something better on tqLLM? Post the credit on X (tag @coffeecup2020); work that drops the credit is not
+merged, listed or supported ([policy](AGENTS.md#credit-when-you-build-on-tqllm)). Model weights and third-party components retain their own licences.

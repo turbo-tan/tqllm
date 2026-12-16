@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include "dflash_kernels.cuh"
+#include "gumbel.hpp"
 
 #include <math_constants.h>
 
@@ -339,6 +340,36 @@ __global__ void dflash_chain_k(const uint32_t * idx, const float * score, int wa
     }
 }
 }  // namespace
+
+namespace {
+__global__ void dflash_chain_coupled_k(const uint32_t * idx, const float * score, int want, uint32_t * tok, uint64_t seed,
+                                       uint32_t base, float inv_temp, float log_cut) {
+    if (threadIdx.x) return;
+    int pred = 0;
+    for (int i = 1; i <= want; ++i) {
+        const float * row = score + (int64_t(i) * 16 + pred) * 16;
+        float top = row[0];
+        for (int k = 1; k < 16; ++k) top = fmaxf(top, row[k]);
+        const uint64_t key = tqllm::gumbel_key(seed, base + uint32_t(i - 1));
+        int b = -1; float best = -CUDART_INF_F;
+        for (int k = 0; k < 16; ++k) {
+            const float l = (row[k] - top) * inv_temp;
+            if (l < log_cut) continue;  // the cut stands in for the target's top-k / top-p (decode_rules coupled_draft_log_cut)
+            const uint32_t t = idx[i * 16 + k];
+            const float u = (float(tqllm::gumbel_bits(key, t)) + 0.5f) * tqllm::kGumbelUnit;
+            const float v = l - logf(-logf(u));
+            if (b < 0 || v > best || (v == best && t < idx[i * 16 + b])) best = v, b = k;
+        }
+        pred = b;
+        tok[i - 1] = idx[i * 16 + b];
+    }
+}
+}  // namespace
+
+void dflash_chain_coupled(const uint32_t * idx, const float * score, int want, uint32_t * tok, uint64_t seed, uint32_t base,
+                          float inv_temp, float log_cut, cudaStream_t s) {
+    if (want > 0) dflash_chain_coupled_k<<<1, 32, 0, s>>>(idx, score, want, tok, seed, base, inv_temp, log_cut);
+}
 
 void dflash_chain(const uint32_t * idx, const float * score, int want, uint32_t * tok, cudaStream_t s) {
     if (want > 0) dflash_chain_k<<<1, 32, 0, s>>>(idx, score, want, tok);

@@ -15,6 +15,14 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   medians): `1017 UD-IQ1_S` 8.09 s prefill / 62.2 tok/s decode; `1017 EXL3 2.68bpw` 10.99–11.29 s / 31.5–33.4 tok/s;
   `1214 UD-IQ2_XXS` (+ DSpark BF16) 10.06–10.54 s / 43.1–44.5 tok/s; `1214 EXL3 2.9bpw` 11.41–11.80 s / 32.4–34.1 tok/s.
   Docs: `docs/models/deepseek41.md`.
+- tqChat: an html block in a reply (```html / ```htm or a whole `<!DOCTYPE html>` document) shows as a file card with
+  its title, size and line count and Play (opens the preview), Show code and Download (`<title>.html`) buttons; while
+  the block streams the card shows `writing...` and a live line count. A block the reply never closed (Stop, max
+  tokens, lost connection) shows as `incomplete` with "Download partial", and a lost-connection note stays out of the
+  file. Settings > Generation > Display "Show html as
+  file card" (on by default) turns it off. Copy, regenerate and the conversation sent to the model keep the original
+  text.
+- tqChat: the stats chip under each reply also shows the model name the server reported and the total time.
 
 ### Fixed
 - Flash-Next (Qwen4 and the other Flash-Next models) ignored `presence_penalty` (request field and

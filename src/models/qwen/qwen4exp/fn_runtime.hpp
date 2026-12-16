@@ -201,6 +201,7 @@ struct FnConfig {
     bool turn_fast = false;     // --turn-chunks fast: turn prompts in plain chunks, cut only at the kept message start (turn_fast_piece_end)
     std::string ablate;         // --ablate FILE: directional ablation directions and weights (TQAB, fn_ablate.hpp); empty: off
     std::string draft_model, draft_vocab;  // --model-draft / --draft-vocab CLI overrides when opening a GGUF directly
+    bool draft_keep_mtp = false;  // --drafter auto: the MTP head stays loaded beside DFlash2 (EngineOptions::draft_keep_mtp)
     std::string kv;             // --kv FORMAT: attention KV format (empty: TQFN_KV env / auto)
     std::string loop_adapter;   // --loop-adapter PATH: looped-model adapter (.safetensors or .json)
     int loop_passes = 0;        // --loop-passes T: override loop pass count (0 = checkpoint/adapter default)

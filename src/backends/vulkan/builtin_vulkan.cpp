@@ -17,6 +17,7 @@ std::unique_ptr<Engine> refuse(const std::string & w, const std::string &, uint3
 void register_builtin_engines() {
     register_engine({"qwen35-vulkan", [](const std::filesystem::path & p) { return vulkan_qwen35_supported(p); },
                      &make_vulkan_qwen35_engine});
+    register_engine({"qwen4exp-vulkan", &vulkan_qwen4_supported, &make_vulkan_qwen4_engine});
     register_engine({"inkling2-vulkan", &vulkan_inkling_supported, &make_vulkan_inkling_engine});
     register_engine({"gguf-not-vulkan", &any_gguf, &refuse});
 }

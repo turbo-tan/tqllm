@@ -95,6 +95,26 @@ int main() {
     check(q4.encode("hel") == std::vector<uint32_t>{5, 2}, "qwen4: a pre-token that is no piece still merges: " + join(q4.encode("hel")));
     check(q4.encode("helo hello") == std::vector<uint32_t>{13, 4, 8}, "qwen4: words: " + join(q4.encode("helo hello")));
 
+    {
+        GgufWriter jw;
+        jw.kv_str("general.architecture", "deepseek41");
+        jw.kv_str("tokenizer.ggml.model", "gpt2");
+        jw.kv_str("tokenizer.ggml.pre", "joyai-llm");
+        jw.kv_strs("tokenizer.ggml.tokens", {"h", "e", "l", "o", "\xc4\xa0", ".", "1", "2", "3", "4", "hello", ".helo", "he", "ll", "hell", "12", "123", "<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>", "\xc4\xa0h", ".h", ".he", ".hel"});
+        jw.kv_i32s("tokenizer.ggml.token_type", {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 1, 1});
+        jw.kv_strs("tokenizer.ggml.merges", {". h", ".h e", ".he l", ".hel o", "h e", "l l", "he ll", "hell o", "1 2", "12 3", "\xc4\xa0 h"});
+        jw.kv_u32("tokenizer.ggml.eos_token_id", 17);
+        const auto jp = dir.string() + "/mock_joyai.gguf";
+        jw.write(jp);
+        tqllm::Tokenizer jy;
+        jy.load(jp);
+        check(jy.eos_id() == 17, "joyai eos");
+        check(jy.encode("hello") == std::vector<uint32_t>{10}, "joyai merges: " + join(jy.encode("hello")));
+        check(jy.encode(".helo") == std::vector<uint32_t>{11}, "joyai ASCII punct+alpha grouped: " + join(jy.encode(".helo")));
+        check(jy.encode(" .helo") == std::vector<uint32_t>{4, 5, 12, 2, 3}, "joyai space+punct separates from alpha: " + join(jy.encode(" .helo")));
+        check(jy.encode("1234") == std::vector<uint32_t>{16, 9}, "joyai digits 1..3 isolated: " + join(jy.encode("1234")));
+    }
+
     bool threw = false;
     try { tqllm::Tokenizer bad; bad.load(mock(dir.string(), "llama-bpe")); } catch (const std::exception &) { threw = true; }
     check(threw, "unsupported pre-tokenizer is rejected");

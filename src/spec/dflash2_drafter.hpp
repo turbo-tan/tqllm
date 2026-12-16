@@ -45,6 +45,12 @@ public:
     size_t device_bytes() const { return bytes_; }
     // stop a chain at the first draft below this probability among its position's 16 best (0: always block - 1)
     void set_tau(float t) { tau_ = t; }
+    // sampled request: the next draft() chain picks by the target's Gumbel noise for output indexes base, base + 1, ...
+    // (dflash_chain_coupled); off = the greedy lattice chain
+    void set_noise(bool on, uint64_t seed, uint32_t base, float temp, float log_cut) {
+        noise_on_ = on && temp > 0.f; noise_seed_ = seed; noise_base_ = base; noise_inv_temp_ = temp > 0.f ? 1.f / temp : 1.f;
+        noise_log_cut_ = log_cut;
+    }
     void set_record_confs(bool on) { record_confs_ = on; }
     void set_head_topk(HeadTopkFn fn) { head_topk_ = std::move(fn); }
     const std::vector<float> & last_confs() const { return last_confs_; }
@@ -93,6 +99,7 @@ private:
     int rank_ = 0, ring_ = 0, conv_rows_ = 0, shortlist_k_ = 0;
     const uint32_t * shortlist_map_ = nullptr;
     float eps_ = 1e-6f, theta_ = 10000.f, tau_ = 0.f;
+    bool noise_on_ = false; uint64_t noise_seed_ = 0; uint32_t noise_base_ = 0; float noise_inv_temp_ = 1.f, noise_log_cut_ = 0.f;
     uint32_t mask_id_ = 0;
     bool next_attn_mix_ = false, warmed_ = false, inj_warmed_ = false, record_confs_ = false;
     std::vector<float> last_confs_;

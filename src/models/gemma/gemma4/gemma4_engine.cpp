@@ -171,6 +171,7 @@ struct Gemma4Engine final : Engine {
     std::vector<DevBuf> vc_;
     std::vector<uint32_t> kv_cap_;
     uint32_t min_swa_cap_ = 0;
+    bool first_ok_ = false;  // logits_ holds the last spec_begin's final prompt position (first_logits)
 
     // Workspace buffers
     uint32_t max_qd_ = 0;
@@ -869,6 +870,7 @@ struct Gemma4Engine final : Engine {
     }
 
     void forward(const uint32_t * ids, int n, uint32_t pos, bool head) {
+        first_ok_ = false;  // logits_ is about to hold another position
         if (n < 1 || n > rows_ || static_cast<uint64_t>(pos) + static_cast<uint64_t>(n) > context_) {
             throw std::runtime_error("gemma4: token block outside context");
         }
@@ -999,6 +1001,15 @@ struct Gemma4Engine final : Engine {
     }
 
     void commit(int) override {}
+    // logprobs / option-code readouts (session.hpp read_first_logprobs): the full-vocabulary logits, after the final logit
+    // softcap, of the last spec_begin's final prompt position, as HF Gemma 4 returns them. false once decoding moved on.
+    bool first_logits(std::vector<float> & out) const override {
+        if (!first_ok_) return false;
+        out.resize(hp_.vocab_size);
+        ck(cudaMemcpyAsync(out.data(), logits_.p, out.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        ck(cudaStreamSynchronize(stream_));
+        return true;
+    }
     const float * logits() const override { return logits_.as<float>(); }
     const float * verify_logits() const override { return vlog_.p ? vlog_.as<float>() : nullptr; }
 
@@ -1051,6 +1062,7 @@ struct Gemma4Engine final : Engine {
         gen_.pos = static_cast<uint32_t>(prompt.size());
         gen_.done = (count == 0);
         gen_.tok = pick_token({});
+        first_ok_ = true;  // pick_token reads logits_ without changing it: first_logits() serves these until the next forward
         gen_.t1 = std::chrono::steady_clock::now();
         gen_.prefill_us = static_cast<uint64_t>(
             std::chrono::duration<double, std::micro>(gen_.t1 - t0).count());

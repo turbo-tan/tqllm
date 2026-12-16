@@ -1,0 +1,66 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// y[row] (+)= W[row] . x for IQ4_XS (136 B = 34 u32 per 256-weight block), ROWS rows per workgroup.
+// Lane t handles 32-weight sub-blocks sb = t, t + 64, ...: loads 8 vec4 activations once and shares them across ROWS rows;
+// reads each sub-block's 16-byte qs once (both low and high nibbles) with an in-shader 16-entry KV4 table.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer W { uint w32[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(push_constant) uniform Push { uint cols, rows, row_words32, accumulate; } p;
+shared float red[8];
+#ifndef QUERIES
+#define QUERIES 1
+#endif
+const float KV4[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
+);
+void main() {
+    const uint t = gl_LocalInvocationID.x, n_sb = p.cols / 32u;
+    const uint row0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * ROWS;
+    float acc[ROWS][QUERIES];
+    for (uint r = 0u; r < ROWS; ++r)
+        for (uint j = 0u; j < QUERIES; ++j) acc[r][j] = 0.0;
+    for (uint sb = t; sb < n_sb; sb += 64u) {
+        const uint b = sb >> 3, ib = sb & 7u;
+        vec4 xv[QUERIES][8];
+        for (uint j = 0u; j < QUERIES; ++j)
+            for (uint k = 0u; k < 8u; ++k) xv[j][k] = x4[j * (p.cols / 4u) + sb * 8u + k];
+        for (uint r = 0u; r < ROWS; ++r) {
+            const uint row = min(row0 + r, p.rows - 1u);
+            const uint bb = row * p.row_words32 + b * 34u;
+            const uint hdr = w32[bb];
+            const float d = unpackHalf2x16(hdr).x;
+            const uint sh = hdr >> 16;
+            const uint sl = w32[bb + 1u];
+            const int ls = int(((sl >> (4u * ib)) & 15u) | (((sh >> (2u * ib)) & 3u) << 4));
+            const float dl = d * float(ls - 32);
+            const uint qb = bb + 2u + 4u * ib;
+            vec4 lo[4], hi[4];
+            for (uint k = 0u; k < 4u; ++k) {
+                const uint q = w32[qb + k];
+                lo[k] = vec4(KV4[q & 15u], KV4[(q >> 8) & 15u], KV4[(q >> 16) & 15u], KV4[(q >> 24) & 15u]);
+                hi[k] = vec4(KV4[(q >> 4) & 15u], KV4[(q >> 12) & 15u], KV4[(q >> 20) & 15u], KV4[q >> 28]);
+            }
+            for (uint j = 0u; j < QUERIES; ++j) {
+                float sum = 0.0;
+                for (uint k = 0u; k < 4u; ++k) {
+                    sum += dot(lo[k], xv[j][k]);
+                    sum += dot(hi[k], xv[j][4u + k]);
+                }
+                acc[r][j] = fma(dl, sum, acc[r][j]);
+            }
+        }
+    }
+    for (uint r = 0u; r < ROWS; ++r) {
+        const uint row = row0 + r;
+        for (uint j = 0u; j < QUERIES; ++j) {
+            float total;
+            WG_SUM(acc[r][j], red, total);
+            const uint index = j * p.rows + row;
+            if (t == 0u && row < p.rows) y[index] = p.accumulate != 0u ? y[index] + total : total;
+        }
+    }
+}

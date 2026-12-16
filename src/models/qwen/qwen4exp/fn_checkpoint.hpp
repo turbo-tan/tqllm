@@ -228,14 +228,16 @@ public:
     }
     bool ensure_fp8() const {
         if (fp8_) return true;
-        if (run.small_card) return false;
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return false;
         const size_t fr = tqllm::device_free_bytes();
-        if (fr < (size_t(24) << 30)) return false;
+        // ~100 MB workspace enables MXFP8 matmul on 16-32 GB Blackwell GPUs; only cache persistent weights with ample headroom
+        if (fr < (size_t(512) << 20)) return false;
         PersistentAlloc keep;
         auto g = std::make_unique<tqllm_cuda::Fp8Gemm>();
-        const size_t res_budget = std::min<size_t>(size_t(4) << 30, fr / 4);
+        const size_t res_budget = (!run.small_card && fr >= (size_t(12) << 30))
+            ? std::min<size_t>(size_t(4) << 30, (fr - (size_t(8) << 30)) / 2)
+            : 0;
         g->init(size_t(32) << 20, size_t(32) << 20, 16384, 8192, res_budget);
         fp8_ = std::move(g);
         return true;
@@ -995,6 +997,7 @@ public:
         return output.get();
     }
     // GPU-filtered candidate list for temperature > 0 sampling: avoids copying count*V*4 bytes to CPU and running V CPU exp()s.
+    // Always true; out[i] is empty for a row whose candidates did not fit max_cand.
     bool head_filter_exp_device(const float * rows, int count, float temp, float min_p, int max_cand,
                                 std::vector<std::vector<std::pair<float, int>>> & out) const {
         const auto * r = &head_resident();
@@ -1006,15 +1009,15 @@ public:
         tqllm_cuda::logits_filter_exp(output.p, int(V), count, temp, min_p, rmax.p, dp.p, did.p, cnt.p, max_cand, nullptr);
         const auto h_cnt = cnt.get();
         int max_got = 0;
-        for (int i = 0; i < count; ++i) {
-            if (h_cnt[i] <= 0 || h_cnt[i] > max_cand) return false;
-            max_got = std::max(max_got, h_cnt[i]);
-        }
+        // a row with more candidates than max_cand (a flat row: typically the rows after a wrong draft, which the caller
+        // never reads) comes back empty and the caller reads that row's logits itself if it needs it
+        for (int i = 0; i < count; ++i) if (h_cnt[i] > 0 && h_cnt[i] <= max_cand) max_got = std::max(max_got, h_cnt[i]);
         out.assign(size_t(count), {});
         std::vector<float> hp(static_cast<size_t>(max_got));
         std::vector<int> hi(static_cast<size_t>(max_got));
         for (int i = 0; i < count; ++i) {
             const int c = h_cnt[i];
+            if (c <= 0 || c > max_cand) continue;
             ck(cudaMemcpy(hp.data(), dp.p + size_t(i) * max_cand, size_t(c) * sizeof(float), cudaMemcpyDeviceToHost));
             ck(cudaMemcpy(hi.data(), did.p + size_t(i) * max_cand, size_t(c) * sizeof(int), cudaMemcpyDeviceToHost));
             auto & v = out[size_t(i)]; v.resize(size_t(c));
@@ -1433,12 +1436,16 @@ public:
     }
     // draft_head_argmax_device into fixed buffers, capturable: the draft-vocabulary (or vocabulary) index of the last row's
     // argmax to pack[0], its softmax peak to pack[1] (pack holds 2 + kFnSoftmaxPeakScratch); logits holds draft_head_rows()
-    void draft_head_argmax_into(const float * rows, int count, __half * input, float * logits, uint32_t * pack) const {
+    // noise (optional, with its kFnCoupledPickScratch floats): a sampled request's coupled pick replaces the argmax in pack[0]
+    // (fn_coupled_pick; pos_step: this draft's offset from noise->pos); pack[1] stays the argmax's softmax peak
+    void draft_head_argmax_into(const float * rows, int count, __half * input, float * logits, uint32_t * pack,
+                                const tqllm_cuda::FnDraftNoise * noise = nullptr, float * noise_scratch = nullptr, int pos_step = 0) const {
         const auto * ids = draft_vocab();
         const auto & r = ids ? draft_head_resident() : head_resident();
         const uint32_t * dmap = ids ? draft_vocab_device() : nullptr;
         head_matvec(r.m, rows + size_t(count - 1) * config.hidden, input, logits, 1, 1, nullptr);
         tqllm_cuda::fn_softmax_peak(logits, int(r.m.rows), reinterpret_cast<float *>(pack + 1), nullptr, pack, dmap);
+        if (noise) tqllm_cuda::fn_coupled_pick(logits, int(r.m.rows), reinterpret_cast<const float *>(pack + 1) + 1, pack, dmap, noise, noise_scratch, pos_step, nullptr);
     }
     int draft_head_rows() const { return draft_vocab() ? int(draft_vocab()->size()) : int(head_resident().m.rows); }
     int draft_head_token(uint32_t idx) const { return draft_vocab() ? (*draft_vocab())[size_t(idx)] : int(idx); }

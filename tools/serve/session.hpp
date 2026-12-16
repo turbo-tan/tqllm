@@ -13,6 +13,7 @@
 #include "json_out.hpp"
 #include "readouts.hpp"
 #include "tool_opener.hpp"
+#include "reply_text.hpp"
 
 #if TQLLM_WITH_CUDA
 #include <cuda_runtime.h>
@@ -39,6 +40,9 @@
 namespace tqserve {
 
 struct ServeOptions {
+    // thinking is on only by the template's default (no --reasoning): requests with tools think at effort low unless they
+    // name enable_thinking or a reasoning_effort; agent loops spent their turn budget thinking (12-15)
+    bool tools_effort_low = false;
     int draft_max = 0;            // --draft-max N: drafts per step (1..15); 0: the drafter's default (DFlash2 7, DSpark 3)
     uint32_t repeat_limit = 256;  // --repeat-limit N: one token N times in a row ends the request (0 = off)
     // the model's thinking tags (single special tokens): Qwen <think> / </think>, MiniMax-M3 <mm:think> / </mm:think>;
@@ -501,6 +505,13 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
             } else {
                 req.thinking = effort_thinks(req.thinking, thinking_named, effort_named, effort);
             }
+            // a request with tools thinks at effort low when thinking is on only by the template's default (3.3, 9df4cf360);
+            // naming the effort sends it to the template like a request's own level
+            if (serve_options().tools_effort_low && req.thinking && !thinking_named && !effort_named && !request_num_effort)
+                if (const auto * t = root.get("tools"); t && t->kind == tqllm::Json::Array && !t->arr.empty()) {
+                    effort = "low";
+                    effort_named = true;
+                }
             if (!verbatim) {  // the native Qwen levels; verbatim: the template's own levels, passed unchanged
                 if (effort == "minimal") effort = "low";
                 if (effort == "none") effort = "off";
@@ -799,6 +810,7 @@ struct DecodeResult {
     std::string reasoning;  // thinking text (before </think>) when the request thinks
     std::vector<ToolCall> tool_calls;
     uint32_t prompt_tokens = 0;
+    uint32_t cached_tokens = 0;
     uint32_t completion_tokens = 0;
     std::vector<uint32_t> token_ids;  // generated ids before EOS, when the request set return_token_ids
     // engine timings (llama.cpp `timings` fields): prefill / decode wall time, speculative drafts proposed / accepted
@@ -945,55 +957,6 @@ inline std::string next_prompt_prefix(const std::string & body, const DecodeResu
     return next_prompt_prefix_parts(body, reply, with_reasoning, default_max_tokens, system, reasoning,
                                     default_effort, renderer, default_kwargs).text;
 }
-// whether the client returns reasoning: an assistant message of its request carries some
-inline bool returns_reasoning(const std::string & body) {
-    try {
-        const auto root = tqllm::parse_json(body);
-        const auto * messages = root.get("messages");
-        if (!messages || messages->kind != tqllm::Json::Array) return false;
-        for (const auto & m : messages->arr) {
-            const auto * role = m.kind == tqllm::Json::Object ? m.get("role") : nullptr;
-            if (!role || role->kind != tqllm::Json::String || role->str != "assistant") continue;
-            for (const char * key : {"reasoning_content", "thinking"})
-                if (const auto * r = m.get(key); r && r->kind == tqllm::Json::String && !r->str.empty()) return true;
-        }
-    } catch (const std::exception &) {}
-    return false;
-}
-
-// Closing tags of the tool-call syntax at the end of plain prose, with no call before them: the model echoes them
-// after a long tool-using conversation ("... done.\n</parameter>"). They are never answer text: where the trailing run
-// of such tags (and whitespace) starts, or t.size() when the text does not end with one. `partial`: a tail that may still
-// grow into one of them counts too (streaming holds it back until the next token decides).
-inline size_t orphan_tool_tail(std::string_view t, bool partial = false) {
-    static constexpr std::string_view closers[] = {
-        "</" "parameter>", "</" "function>", "</" "tool_call>",
-        "</ parameter>", "</ invoke>", "</ calls>",
-        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>",
-        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>",
-        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>"
-    };
-    auto ws = [](char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; };
-    size_t end = t.size();
-    if (partial) {
-        size_t hold = 0;
-        for (const auto & m : closers)
-            for (size_t k = std::min(end, m.size() - 1); k > hold; --k)
-                if (t.compare(end - k, k, m.substr(0, k)) == 0) { hold = k; break; }
-        end -= hold;
-    }
-    bool any = false;
-    for (bool cut = true; cut;) {
-        cut = false;
-        size_t e = end;
-        while (e > 0 && ws(t[e - 1])) --e;
-        for (const auto & m : closers)
-            if (e >= m.size() && t.compare(e - m.size(), m.size(), m) == 0) { end = e - m.size(); cut = any = true; break; }
-    }
-    if (any) while (end > 0 && ws(t[end - 1])) --end;
-    return end;
-}
-
 inline size_t tool_stream_limit(std::string_view t, ToolOpenerScan &scan) {
     if (serve_options().keep_high) return 0;  // Inkling-2: a call starts with its bare name, so the answer streams at the end
     return orphan_tool_tail(t.substr(0, scan.scan(t, true).at), true);
@@ -1010,6 +973,25 @@ inline void set_timings(DecodeResult & r, const uint64_t * st) {
     r.draft_accepted = st[2];
     r.decode_ms = double(st[3]) / 1000.0;
     r.prefill_ms = double(st[4]) / 1000.0;
+}
+
+inline void resolve_thinking_budget(ChatRequest & parsed, int32_t server_budget, const std::string & server_message,
+                                    uint32_t answer_reserve) {
+    if (!parsed.budget_set) parsed.thinking_budget = server_budget;
+    if (!parsed.message_set) parsed.budget_message = server_message;
+    if (parsed.thinking_budget > 0 && answer_reserve > 0) {  // keep room for the answer after the thinking budget
+        const uint64_t want = static_cast<uint64_t>(parsed.thinking_budget) + answer_reserve;
+        if (parsed.max_tokens < want) parsed.max_tokens = static_cast<uint32_t>(std::min<uint64_t>(want, 0xFFFFFFFFull));
+    } else if (parsed.thinking && !parsed.budget_set && parsed.thinking_budget < 0 && answer_reserve > 0 &&
+               parsed.max_tokens > 256) {
+        // Unbounded budget with tight max_tokens (e.g. BFCL/SWE/MATH): reserve room for the final answer / tool call.
+        const uint32_t reserve = std::min<uint32_t>(answer_reserve, std::max<uint32_t>(256u, parsed.max_tokens / 4u));
+        parsed.thinking_budget = static_cast<int32_t>(parsed.max_tokens - reserve);
+    }
+    if (parsed.thinking_budget == 0) {  // budget 0: end thinking immediately (llama.cpp): force message + end tag
+        parsed.prompt_text += parsed.budget_message + serve_options().think_close;
+        parsed.thinking = false;
+    }
 }
 
 // Server-wide vision encoder (--mmproj); requests encode under the mutex (the encoder reuses its buffers).
@@ -1296,6 +1278,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         try {
             tqllm::PrefillObservation progress(observe_prefill(req.observation));
             tqllm::PrefillCancellation cancel(req.is_cancelled);
+            result.cached_tokens = std::min<uint32_t>(model.prefix_reuse(0, prompt, images.spans), result.prompt_tokens);
             if (!images.spans.empty()) model.set_prompt_images(images.spans);
             slot_started = true;
             model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
@@ -1636,6 +1619,7 @@ inline std::string completion_json(const std::string & model, const std::vector<
         if (k) out.push_back(',');
         choice_json(out, results[k], chat, k);
         sum.prompt_tokens += results[k].prompt_tokens;
+        sum.cached_tokens += results[k].cached_tokens;
         sum.completion_tokens += results[k].completion_tokens;
         sum.prefill_ms += results[k].prefill_ms;
         sum.decode_ms += results[k].decode_ms;
@@ -1654,6 +1638,7 @@ inline std::string completion_json(const std::string & model, const DecodeResult
 // ,"usage":{...},"timings":{...} (llama.cpp-style engine timings)
 inline void usage_timings(std::string & out, const DecodeResult & result) {
     out += ",\"usage\":{\"prompt_tokens\":" + std::to_string(result.prompt_tokens);
+    out += ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(result.cached_tokens) + "}";
     out += ",\"completion_tokens\":" + std::to_string(result.completion_tokens);
     out += ",\"total_tokens\":" + std::to_string(result.prompt_tokens + result.completion_tokens) + "}";
     // llama.cpp-style engine timings; the first token comes from prefill, so decode rate = (n - 1) / decode time
@@ -1955,6 +1940,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
         model.set_first_token_hook(send_first);
         tqllm::PrefillObservation progress(observe_prefill(req.observation));
         tqllm::PrefillCancellation cancel(req.is_cancelled);
+        result.cached_tokens = std::min<uint32_t>(model.prefix_reuse(0, prompt, images.spans), result.prompt_tokens);
         if (!images.spans.empty()) model.set_prompt_images(images.spans);
         slot_started = true;
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
