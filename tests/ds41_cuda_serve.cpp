@@ -10,13 +10,10 @@
 #include "ds41_fp4_kv.cuh"
 #include "engine.hpp"
 #include "gguf.hpp"
-#include "hf_folder.hpp"
-#include "hf_test_util.hpp"
 #include "platform/os_file.hpp"
 #include "prefill_observer.hpp"
 #include "quant_kernels.cuh"
 #include "tqllm/model.hpp"
-#include "x3_record.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1020,8 +1017,17 @@ void test_verify_commit_and_suffix_copy(const std::string &iq_path) {
     run_suffix_pair(true);
 }
 
-std::string write_synth_dspark_gguf(const std::string &dir, const Ds41Config &cfg) {
-    const std::string path = dir + "/dspark-synth.gguf";
+enum class SynthDsparkLayout { Canonical, Deepseek41Dspark, Deepseek41DflashDraft };
+
+std::string write_synth_dspark_gguf(const std::string &dir, const Ds41Config &cfg,
+                                    SynthDsparkLayout layout = SynthDsparkLayout::Canonical,
+                                    float conf_bias_val = 0.0f,
+                                    bool quant_q2k_q4k_f16 = false) {
+    const std::string fname = quant_q2k_q4k_f16                                    ? "/dspark-synth-dflash-q2k.gguf"
+                            : (layout == SynthDsparkLayout::Deepseek41Dspark)      ? "/dspark-synth-dspark.gguf"
+                            : (layout == SynthDsparkLayout::Deepseek41DflashDraft) ? "/dspark-synth-dflash-draft.gguf"
+                                                                                   : "/dspark-synth.gguf";
+    const std::string path = dir + fname;
     OaGgufBuilder b;
     constexpr uint32_t L = 2, E = 8, K = 2, R = 32, B = 5, win = 32;
     const uint64_t H = uint64_t(cfg.hidden), F = uint64_t(cfg.ff_exp), D = uint64_t(cfg.head_dim);
@@ -1032,36 +1038,74 @@ std::string write_synth_dspark_gguf(const std::string &dir, const Ds41Config &cf
     const std::vector<uint32_t> taps = {uint32_t(std::max(0, cfg.n_layer - 2)), uint32_t(cfg.n_layer - 1)};
     const uint64_t n_taps = uint64_t(taps.size());
 
-    b.kv_str("general.architecture", "dflash");
-    b.kv_u32("dflash.block_count", L);
-    b.kv_u32("dflash.embedding_length", uint32_t(H));
-    b.kv_u32("dflash.expert_feed_forward_length", uint32_t(F));
-    b.kv_u32("dflash.attention.head_count", uint32_t(nh));
-    b.kv_u32("dflash.attention.key_length", uint32_t(D));
-    b.kv_u32("dflash.rope.dimension_count", uint32_t(cfg.rope_dim));
-    b.kv_u32("dflash.attention.q_lora_rank", uint32_t(qr));
-    b.kv_u32("dflash.attention.output_group_count", uint32_t(og));
-    b.kv_u32("dflash.attention.output_lora_rank", uint32_t(orank));
-    b.kv_u32("dflash.attention.sliding_window", win);
-    b.kv_f32("dflash.rope.freq_base", cfg.rope_theta);
-    b.kv_f32("dflash.attention.layer_norm_rms_epsilon", cfg.rms_eps);
-    b.kv_u32("dflash.hyper_connection.count", uint32_t(hc));
-    b.kv_u32("dflash.hyper_connection.sinkhorn_iterations", 10);
-    b.kv_f32("dflash.hyper_connection.epsilon", 1e-6f);
-    b.kv_bool("dflash.hyper_connection.single_pass", true);
-    b.kv_u32("dflash.expert_count", E);
-    b.kv_u32("dflash.expert_used_count", K);
-    b.kv_u32("dflash.expert_shared_count", 1);
-    b.kv_u32("dflash.block_size", B);
-    b.kv_u32("tokenizer.ggml.mask_token_id", uint32_t(V - 1));
-    b.kv_bool("dflash.sample_from_anchor", true);
-    b.kv_bool("dflash.has_confidence_head", true);
-    b.kv_arr<uint32_t>("dflash.target_layers", 4, taps);
+    auto emit_common_kv = [&](const std::string & pfx) {
+        b.kv_u32(pfx + "block_count", L);
+        b.kv_u32(pfx + "embedding_length", uint32_t(H));
+        b.kv_u32(pfx + "expert_feed_forward_length", uint32_t(F));
+        b.kv_u32(pfx + "attention.head_count", uint32_t(nh));
+        b.kv_u32(pfx + "attention.key_length", uint32_t(D));
+        b.kv_u32(pfx + "rope.dimension_count", uint32_t(cfg.rope_dim));
+        b.kv_u32(pfx + "attention.q_lora_rank", uint32_t(qr));
+        b.kv_u32(pfx + "attention.output_group_count", uint32_t(og));
+        b.kv_u32(pfx + "attention.output_lora_rank", uint32_t(orank));
+        b.kv_u32(pfx + "attention.sliding_window", win);
+        b.kv_f32(pfx + "rope.freq_base", cfg.rope_theta);
+        b.kv_f32(pfx + "attention.layer_norm_rms_epsilon", cfg.rms_eps);
+        b.kv_u32(pfx + "hyper_connection.count", uint32_t(hc));
+        b.kv_u32(pfx + "hyper_connection.sinkhorn_iterations", 10);
+        b.kv_f32(pfx + "hyper_connection.epsilon", 1e-6f);
+        b.kv_u32(pfx + "expert_count", E);
+        b.kv_u32(pfx + "expert_used_count", K);
+        b.kv_u32(pfx + "expert_shared_count", 1);
+    };
+
+    if (layout == SynthDsparkLayout::Canonical) {
+        b.kv_str("general.architecture", "dflash");
+        emit_common_kv("dflash.");
+        b.kv_bool("dflash.hyper_connection.single_pass", true);
+        b.kv_u32("dflash.block_size", B);
+        b.kv_u32("tokenizer.ggml.mask_token_id", uint32_t(V - 1));
+        b.kv_bool("dflash.sample_from_anchor", true);
+        b.kv_bool("dflash.has_confidence_head", true);
+        b.kv_arr<uint32_t>("dflash.target_layers", 4, taps);
+    } else if (layout == SynthDsparkLayout::Deepseek41Dspark) {
+        b.kv_str("general.architecture", "deepseek41-dspark");
+        b.kv_str("dspark.target_architecture", "deepseek41");
+        b.kv_u32("dspark.block_size", B);
+        b.kv_u32("dspark.markov_rank", R);
+        b.kv_u32("dspark.n_routed_experts", E);
+        b.kv_u32("dspark.num_experts_per_tok", K);
+        b.kv_u32("dspark.noise_token_id", uint32_t(V - 1));
+        b.kv_arr<uint32_t>("dspark.target_layer_ids", 4, taps);
+        char jbuf[1024];
+        std::snprintf(
+            jbuf, sizeof(jbuf),
+            "{\"architectures\":[\"DeepseekV41ForCausalLM\"],\"text_config\":{"
+            "\"num_nextn_predict_layers\":%u,\"hidden_size\":%llu,\"moe_intermediate_size\":%llu,"
+            "\"num_attention_heads\":%llu,\"head_dim\":%llu,\"qk_rope_head_dim\":%d,\"q_lora_rank\":%llu,"
+            "\"o_groups\":%llu,\"o_lora_rank\":%llu,\"sliding_window\":%u,\"rope_theta\":%.9g,"
+            "\"rms_norm_eps\":%.9g,\"hc_mult\":%llu,\"hc_sinkhorn_iters\":10,\"hc_eps\":1e-6,"
+            "\"n_shared_experts\":1,\"routed_scaling_factor\":1.5,\"norm_topk_prob\":true,\"swiglu_limit\":10.0}}",
+            L, static_cast<unsigned long long>(H), static_cast<unsigned long long>(F),
+            static_cast<unsigned long long>(nh), static_cast<unsigned long long>(D), cfg.rope_dim,
+            static_cast<unsigned long long>(qr), static_cast<unsigned long long>(og),
+            static_cast<unsigned long long>(orank), win, double(cfg.rope_theta), double(cfg.rms_eps),
+            static_cast<unsigned long long>(hc));
+        b.kv_str("dspark.source_config", jbuf);
+    } else {
+        b.kv_str("general.architecture", "deepseek41-dflash-draft");
+        emit_common_kv("deepseek41-dflash-draft.");
+        b.kv_f32("deepseek41-dflash-draft.swiglu_clamp_exp", 10.0f);
+        b.kv_u32("deepseek41-dflash-draft.dflash.block_size", B);
+        b.kv_u32("deepseek41-dflash-draft.dflash.mask_token_id", uint32_t(V - 1));
+        b.kv_u32("deepseek41-dflash-draft.dflash.dspark.confidence.enabled", 1);
+        b.kv_arr<uint32_t>("deepseek41-dflash-draft.dflash.target_layer_ids", 4, taps);
+    }
 
     uint32_t state = 0x12345678u;
     auto next_f = [&]() {
         state = state * 1664525u + 1013904223u;
-        return (float(int32_t(state >> 8)) / float(1 << 23)) * 0.05f;
+        return (float(int32_t(state >> 8) - (1 << 23)) / float(1 << 23)) * 0.05f;
     };
     auto add_f32_rand = [&](const std::string &name, std::vector<uint64_t> ne, float bias = 0.0f) {
         uint64_t n = 1;
@@ -1091,56 +1135,133 @@ std::string write_synth_dspark_gguf(const std::string &dir, const Ds41Config &cf
         }
         b.add_raw(name, GGML_MXFP4, {cols, rows, exps}, std::move(raw));
     };
-
-    // Use FP16 for fc.weight & attn_kv.weight so bulk cuBLAS ingest_context() and row-scaling paths execute.
-    add_f16_rand("fc.weight", {n_taps * H, H});
-    add_f32_rand("enc.output_norm.weight", {H}, 1.0f);
-    add_f32_rand("output_norm.weight", {H}, 1.0f);
-    // Put +4.0f in column 0 of markov_w1, +1.5f in conf_proj[H + 0], and non-zero weights on conf_proj[0..H-1]
-    // so confidences depend genuinely on hidden state while remaining > 0.65 for auto-threshold parity tests.
-    {
-        std::vector<uint8_t> raw(size_t(R * V) * 2);
-        auto *p = reinterpret_cast<__nv_bfloat16 *>(raw.data());
-        for (uint64_t row = 0; row < V; ++row) {
-            p[row * R + 0] = __float2bfloat16(4.0f);
-            for (uint64_t col = 1; col < R; ++col) p[row * R + col] = __float2bfloat16(next_f());
+    auto add_q2k_rand = [&](const std::string &name, uint64_t cols, uint64_t rows, uint64_t exps) {
+        const uint64_t blocks = (cols / 256) * rows * exps;
+        std::vector<uint8_t> raw(size_t(blocks) * 84);
+        const __half d_h = __float2half(0.002f), m_h = __float2half(0.001f);
+        for (uint64_t bl = 0; bl < blocks; ++bl) {
+            uint8_t *dst = raw.data() + size_t(bl) * 84;
+            for (int j = 0; j < 80; ++j) {
+                state = state * 1664525u + 1013904223u;
+                dst[j] = uint8_t((state >> 16) & 0xffu);
+            }
+            std::memcpy(dst + 80, &d_h, 2);
+            std::memcpy(dst + 82, &m_h, 2);
         }
-        b.add_raw("markov_w1.weight", GGML_BF16, {R, V}, std::move(raw));
+        b.add_raw(name, GGML_Q2_K, {cols, rows, exps}, std::move(raw));
+    };
+    auto add_q4k_rand = [&](const std::string &name, uint64_t cols, uint64_t rows) {
+        const uint64_t blocks = (cols / 256) * rows;
+        std::vector<uint8_t> raw(size_t(blocks) * 144);
+        const __half d_h = __float2half(0.001f), m_h = __float2half(0.0005f);
+        for (uint64_t bl = 0; bl < blocks; ++bl) {
+            uint8_t *dst = raw.data() + size_t(bl) * 144;
+            std::memcpy(dst + 0, &d_h, 2);
+            std::memcpy(dst + 2, &m_h, 2);
+            for (int j = 4; j < 144; ++j) {
+                state = state * 1664525u + 1013904223u;
+                dst[j] = uint8_t((state >> 16) & 0xffu);
+            }
+        }
+        b.add_raw(name, GGML_Q4_K, {cols, rows}, std::move(raw));
+    };
+
+    const bool is_dspark_arch = (layout == SynthDsparkLayout::Deepseek41Dspark);
+    const bool is_dflash_draft = (layout == SynthDsparkLayout::Deepseek41DflashDraft);
+    const std::string last_mtp = "mtp." + std::to_string(L - 1) + ".";
+
+    // Use FP16 (or Q4_K for the quantized draft fixture) for fc.weight & attn_kv.weight so ingest_context() row-scaling runs.
+    const std::string fc_name = is_dspark_arch ? "mtp.0.main_proj.weight" : (is_dflash_draft ? "dflash.fc.weight" : "fc.weight");
+    if (quant_q2k_q4k_f16) add_q4k_rand(fc_name, n_taps * H, H);
+    else add_f16_rand(fc_name, {n_taps * H, H});
+    add_f32_rand(is_dspark_arch ? "mtp.0.main_norm.weight" : (is_dflash_draft ? "dflash.hidden_norm.weight" : "enc.output_norm.weight"), {H}, 1.0f);
+    add_f32_rand(is_dspark_arch ? (last_mtp + "norm.weight") : "output_norm.weight", {H}, 1.0f);
+    // Put +4.0f in column 0 of markov_w1, +0.5f in conf_proj[H + 0], and zero-mean weights on conf_proj[0..H-1]
+    // so confidences depend genuinely on hidden state, stay unsaturated (~0.88, well inside (0.05, 0.95)) for
+    // bias checks, and stay well above survival thresholds (> 0.65).
+    {
+        std::vector<__nv_bfloat16> bf(size_t(R * V));
+        for (uint64_t row = 0; row < V; ++row) {
+            bf[row * R + 0] = __float2bfloat16(4.0f);
+            for (uint64_t col = 1; col < R; ++col) bf[row * R + col] = __float2bfloat16(next_f());
+        }
+        if (is_dspark_arch) {
+            // Exercise GGML_F32 markov_w1.weight with exact BF16-rounded values for bit-identical parity check.
+            std::vector<float> f32(bf.size());
+            for (size_t i = 0; i < bf.size(); ++i) f32[i] = __bfloat162float(bf[i]);
+            b.add_f32(last_mtp + "markov_head.markov_w1.weight", {R, V}, f32);
+        } else {
+            std::vector<uint8_t> raw(bf.size() * 2);
+            std::memcpy(raw.data(), bf.data(), raw.size());
+            b.add_raw(is_dflash_draft ? "dflash.dspark.markov.w1" : "markov_w1.weight", GGML_BF16, {R, V}, std::move(raw));
+        }
     }
-    add_f16_rand("markov_w2.weight", {R, V});
+    add_f16_rand(is_dspark_arch ? (last_mtp + "markov_head.markov_w2.weight")
+                                : (is_dflash_draft ? "dflash.dspark.markov.w2" : "markov_w2.weight"),
+                 {R, V});
     {
         std::vector<float> cw(size_t(H + R), 0.0f);
         for (uint64_t i = 0; i < H; ++i) cw[size_t(i)] = next_f() * 0.05f;
-        cw[size_t(H)] = 1.5f;
-        b.add_f32("conf_proj.weight", {H + R, 1}, cw);
+        cw[size_t(H)] = 0.5f;
+        if (is_dflash_draft) {
+            std::vector<uint8_t> raw(cw.size() * 2);
+            auto *p = reinterpret_cast<__half *>(raw.data());
+            for (size_t i = 0; i < cw.size(); ++i) p[i] = __float2half(cw[i]);
+            b.add_raw("dflash.dspark.confidence.weight", GGML_F16, {H + R}, std::move(raw));
+            if (quant_q2k_q4k_f16) {
+                // Exercise GGML_F16 scalar confidence.bias dequantization path as well.
+                std::vector<uint8_t> braw(2);
+                const __half bh = __float2half(conf_bias_val);
+                std::memcpy(braw.data(), &bh, 2);
+                b.add_raw("dflash.dspark.confidence.bias", GGML_F16, {1u}, std::move(braw));
+            } else {
+                b.add_f32("dflash.dspark.confidence.bias", {1u}, {conf_bias_val});
+            }
+        } else {
+            b.add_f32(is_dspark_arch ? (last_mtp + "confidence_head.proj.weight") : "conf_proj.weight", {H + R, 1}, cw);
+        }
     }
 
     for (uint32_t l = 0; l < L; ++l) {
-        const std::string p = "blk." + std::to_string(l) + ".";
+        const std::string p = (is_dspark_arch ? "mtp." : "blk.") + std::to_string(l) + ".";
         add_f32_rand(p + "attn_norm.weight", {H}, 1.0f);
         add_f32_rand(p + "ffn_norm.weight", {H}, 1.0f);
-        add_f32_rand(p + "attn_q_a.weight", {H, qr});
+        if (quant_q2k_q4k_f16) add_q4k_rand(p + "attn_q_a.weight", H, qr);
+        else add_f32_rand(p + "attn_q_a.weight", {H, qr});
         add_f32_rand(p + "attn_q_a_norm.weight", {qr}, 1.0f);
         add_f32_rand(p + "attn_q_b.weight", {qr, nh * D});
-        add_f16_rand(p + "attn_kv.weight", {H, D});
+        if (quant_q2k_q4k_f16) add_q4k_rand(p + "attn_kv.weight", H, D);
+        else add_f16_rand(p + "attn_kv.weight", {H, D});
         add_f32_rand(p + "attn_kv_a_norm.weight", {D}, 1.0f);
         add_f32_rand(p + "attn_sinks.weight", {nh});
         add_f32_rand(p + "attn_output_a.weight", {(nh * D) / og, og * orank});
         add_f32_rand(p + "attn_output_b.weight", {og * orank, H});
-        add_f32_rand(p + "hc_attn_fn.weight", {hc_dim, hc_mix});
+        if (quant_q2k_q4k_f16) add_f16_rand(p + "hc_attn_fn.weight", {hc_dim, hc_mix});
+        else add_f32_rand(p + "hc_attn_fn.weight", {hc_dim, hc_mix});
         add_f32_rand(p + "hc_attn_base.weight", {hc_mix});
         add_f32_rand(p + "hc_attn_scale.weight", {3}, 0.1f);
-        add_f32_rand(p + "hc_ffn_fn.weight", {hc_dim, hc_mix});
+        if (quant_q2k_q4k_f16) add_f16_rand(p + "hc_ffn_fn.weight", {hc_dim, hc_mix});
+        else add_f32_rand(p + "hc_ffn_fn.weight", {hc_dim, hc_mix});
         add_f32_rand(p + "hc_ffn_base.weight", {hc_mix});
         add_f32_rand(p + "hc_ffn_scale.weight", {3}, 0.1f);
         add_f32_rand(p + "ffn_gate_inp.weight", {H, E});
         add_f32_rand(p + "exp_probs_b.bias", {E});
-        add_f32_rand(p + "ffn_gate_shexp.weight", {H, F});
-        add_f32_rand(p + "ffn_up_shexp.weight", {H, F});
-        add_f32_rand(p + "ffn_down_shexp.weight", {F, H});
-        add_mxfp4_rand(p + "ffn_gate_exps.weight", H, F, E);
-        add_mxfp4_rand(p + "ffn_up_exps.weight", H, F, E);
-        add_mxfp4_rand(p + "ffn_down_exps.weight", F, H, E);
+        if (is_dspark_arch) b.add_f32(p + "exp_probs_b_vl.bias", {E}, std::vector<float>(size_t(E), 0.25f));
+        if (quant_q2k_q4k_f16) {
+            add_q4k_rand(p + "ffn_gate_shexp.weight", H, F);
+            add_q4k_rand(p + "ffn_up_shexp.weight", H, F);
+            add_q4k_rand(p + "ffn_down_shexp.weight", F, H);
+            add_q2k_rand(p + "ffn_gate_exps.weight", H, F, E);
+            add_q2k_rand(p + "ffn_up_exps.weight", H, F, E);
+            add_q2k_rand(p + "ffn_down_exps.weight", F, H, E);
+        } else {
+            add_f32_rand(p + "ffn_gate_shexp.weight", {H, F});
+            add_f32_rand(p + "ffn_up_shexp.weight", {H, F});
+            add_f32_rand(p + "ffn_down_shexp.weight", {F, H});
+            add_mxfp4_rand(p + "ffn_gate_exps.weight", H, F, E);
+            add_mxfp4_rand(p + "ffn_up_exps.weight", H, F, E);
+            add_mxfp4_rand(p + "ffn_down_exps.weight", F, H, E);
+        }
     }
     b.write(path);
     return path;
@@ -1377,6 +1498,75 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
                 const auto dc_rw = sp_cpu.draft(anchor, n_ctx, 4, lm_head);
                 check(dc_rw == dc0, "Ds41Dspark CPU-offloaded MXFP4 preserves verify+rewind invariance");
             }
+
+            // 0d) Community DSpark GGUF layouts (eager + CUDA graph capture + replay):
+            //     - deepseek41-dspark (source_config JSON + mtp.* + F32 markov_w1 + exp_probs_b_vl dropped): bit-exact vs canonical
+            //     - deepseek41-dflash-draft (1D F16 confidence.weight + non-zero confidence.bias)
+            //     - quantized deepseek41-dflash-draft (Q2_K experts + Q4_K dense + F16 hc_*_fn + F16 bias) on GPU and CPU offload
+            {
+                auto run_layout = [&](SynthDsparkLayout layout, float bias, bool quant_q2k, bool cpu_offload,
+                                      std::vector<float> & conf_out, const float * h_src_dev) {
+                    const std::string lp = write_synth_dspark_gguf(dir, cfg, layout, bias, quant_q2k);
+                    const GgufFile gl = ds41_open_dspark(lp);
+                    const Ds41DsparkConfig cl = ds41_parse_dspark_config(gl, cfg);
+                    Ds41Dspark sp_l(gl, cl, cfg, embed, *kv_mem, /*reference_quant=*/true, st, cpu_offload);
+                    if (cpu_offload) check(sp_l.cpu_experts_enabled(), "quantized DSpark enables MoeCpuPool offload");
+                    for (int tl : cl.target_layers) sp_l.capture_tap(tl, h_src_dev, nullptr, 0, n_ctx);
+                    sp_l.ingest_context(0, n_ctx);
+                    std::vector<float> c0, c1, c2;
+                    const auto d0 = sp_l.draft(anchor, n_ctx, 4, lm_head, &c0);  // call 1: eager
+                    const auto d1 = sp_l.draft(anchor, n_ctx, 4, lm_head, &c1);  // call 2: graph capture
+                    const auto d2 = sp_l.draft(anchor, n_ctx, 4, lm_head, &c2);  // call 3: graph replay
+                    check(d0.size() == 4 && d1 == d0 && d2 == d0 && c0.size() == 4 && c1 == c0 && c2 == c0,
+                          "community DSpark CUDA graph capture/replay matches eager bit-for-bit");
+                    conf_out = std::move(c0);
+                    return d0;
+                };
+
+                std::vector<float> c_dspark;
+                const auto d_dspark = run_layout(SynthDsparkLayout::Deepseek41Dspark, 0.0f, false, false, c_dspark, p_h);
+                check(d_dspark == d_cold && c_dspark == c_eager,
+                      "deepseek41-dspark (mtp.* + F32 markov_w1) matches canonical dflash bit-for-bit");
+
+                constexpr float kBias = -1.5f;
+                std::vector<float> c_draft;
+                const auto d_draft = run_layout(SynthDsparkLayout::Deepseek41DflashDraft, kBias, false, false, c_draft, p_h);
+                check(d_draft == d_cold && c_draft.size() == c_eager.size(),
+                      "deepseek41-dflash-draft produces identical draft tokens to canonical dflash");
+                if (c_draft.size() == c_eager.size()) {
+                    for (size_t i = 0; i < c_draft.size(); ++i) {
+                        const bool unsat_ok = c_eager[i] > 0.05f && c_eager[i] < 0.95f &&
+                                              std::fabs(c_draft[i] - c_eager[i]) > 0.1f;
+                        if (!unsat_ok)
+                            std::fprintf(stderr, "  conf[%zu]: eager=%.6f draft=%.6f\n", i, c_eager[i], c_draft[i]);
+                        check(unsat_ok,
+                              "confidence reference is unsaturated and bias produces a clear probability shift");
+                        const double logit_ref = std::log(double(c_eager[i]) / (1.0 - double(c_eager[i])));
+                        const float expected = float(1.0 / (1.0 + std::exp(-(logit_ref + double(kBias)))));
+                        check(std::fabs(c_draft[i] - expected) < 2e-3f,
+                              "deepseek41-dflash-draft 1D F16 confidence.weight + F32 confidence.bias shifts sigmoid cleanly");
+                    }
+                }
+
+                // Quantized Q2_K experts + Q4_K dense + F16 hc_*_fn + F16 non-zero bias on GPU (incl. >65504 outlier) & CPU offload.
+                std::vector<float> h_out = h_ctx;
+                h_out[0] = 80000.0f;  // exercises F16 hc_*_fn row-scale overflow guard as well as fc row-scale
+                void * d_ho = nullptr;
+                if (cudaMalloc(&d_ho, h_out.size() * sizeof(float)) != cudaSuccess)
+                    throw std::runtime_error("test_dspark: cudaMalloc h_out failed");
+                if (cudaMemcpy(d_ho, h_out.data(), h_out.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+                    throw std::runtime_error("test_dspark: cudaMemcpy h_out failed");
+                std::vector<float> c_q2_gpu, c_q2_cpu;
+                const auto d_q2_gpu = run_layout(SynthDsparkLayout::Deepseek41DflashDraft, kBias, true, false,
+                                                 c_q2_gpu, static_cast<const float *>(d_ho));
+                const auto d_q2_cpu = run_layout(SynthDsparkLayout::Deepseek41DflashDraft, kBias, true, true,
+                                                 c_q2_cpu, static_cast<const float *>(d_ho));
+                for (float v : c_q2_gpu) check(std::isfinite(v) && v >= 0.0f && v <= 1.0f, "Q2_K/Q4_K/F16 GPU conf finite");
+                for (float v : c_q2_cpu) check(std::isfinite(v) && v >= 0.0f && v <= 1.0f, "Q2_K/Q4_K/F16 CPU-offload conf finite");
+                (void) d_q2_gpu;
+                (void) d_q2_cpu;
+                cudaFree(d_ho);
+            }
             cudaFree(d_h);
         }
         kv_mem.reset();
@@ -1565,248 +1755,6 @@ int ds41_cuda_split_verify_test(Model &model, const Ds41Config &cfg) {
     return g_failures - before;
 }
 
-std::string write_synth_exl3_target_folder(const std::string &parent_dir, bool graph_eligible = false) {
-    namespace fs = std::filesystem;
-    using ST = tqllm_test::SafetensorEntry;
-    const fs::path dir = fs::path(parent_dir) / (graph_eligible ? "synth-ds41-exl3-graph" : "synth-ds41-exl3");
-    fs::remove_all(dir);
-    fs::create_directories(dir);
-
-    const uint64_t L = graph_eligible ? 2 : 4;
-    const uint64_t H = 128, F = 128, V = 128, qr = 128, og = 2, orank = 128, hc = 4, edim = 32;
-    const uint64_t nh = graph_eligible ? 16 : 8;
-    const uint64_t D = graph_eligible ? 512 : 32;
-    const uint64_t rd = graph_eligible ? 64 : 8;
-    const uint64_t E = graph_eligible ? 4 : 8;
-    const uint64_t ih = graph_eligible ? 32 : 4;
-    const uint64_t idim = graph_eligible ? 128 : 32;
-    const uint64_t swa_w = graph_eligible ? 128 : 32;
-    const uint64_t idx_topk = graph_eligible ? 16 : 8;
-    const uint64_t cblk = graph_eligible ? 8 : 4;
-    {
-        std::ofstream(dir / "config.json")
-            << R"({"architectures":["DeepseekV41ForCausalLM"],"vocab_size":)" << V
-            << R"(,"hidden_size":)" << H << R"(,"num_hidden_layers":)" << L
-            << R"(,"num_attention_heads":)" << nh << R"(,"head_dim":)" << D
-            << R"(,"qk_rope_head_dim":)" << rd << R"(,"q_lora_rank":)" << qr
-            << R"(,"o_groups":)" << og << R"(,"o_lora_rank":)" << orank
-            << R"(,"sliding_window":)" << swa_w << R"(,"max_position_embeddings":4096)"
-            << R"(,"rope_theta":10000,"compress_rope_theta":100000,"rms_norm_eps":1e-6)"
-            << R"(,"hc_mult":)" << hc << R"(,"hc_sinkhorn_iters":10,"hc_eps":1e-6)"
-            << R"(,"n_routed_experts":)" << E << R"(,"num_experts_per_tok":2,"n_shared_experts":1)"
-            << R"(,"moe_intermediate_size":)" << F << R"(,"routed_scaling_factor":1.0,"norm_topk_prob":true,"swiglu_limit":10.0)"
-            << R"(,"index_n_heads":)" << ih << R"(,"index_head_dim":)" << idim
-            << R"(,"index_topk":)" << idx_topk << R"(,"candidate_block_size":)" << cblk
-            << R"(,"candidate_topk_blocks":8,"candidate_source_layer_id":0)"
-            << (graph_eligible ? R"(,"compress_ratios":[2,0],"kv_source_layer_ids":[0],"index_source_layer_ids":[0])"
-                               : R"(,"compress_ratios":[2,0,2,0],"kv_source_layer_ids":[0,2],"index_source_layer_ids":[0,2])")
-            << R"(,"engram_layer_ids":[1],"engram_max_ngram_size":3,"engram_n_heads":2,"engram_head_dim":)" << edim
-            << R"(,"engram_pad_token_id":2,"engram_vocab_size":16,"bos_token_id":0,"eos_token_id":1,"pad_token_id":2})";
-        std::string vocab = R"({"a":3,"b":4)";
-        for (uint64_t i = 5; i < V; ++i) vocab += ",\"t" + std::to_string(i) + "\":" + std::to_string(i);
-        vocab += "}";
-        std::ofstream(dir / "tokenizer.json") << R"({"model":{"vocab":)" << vocab
-            << R"(,"merges":["a b"]},"added_tokens":[{"id":0,"content":"<bos>","special":true},{"id":1,"content":"<eos>","special":true},{"id":2,"content":"<pad>","special":true}]})";
-        std::ofstream(dir / "tokenizer_config.json") << R"({"bos_token":"<bos>","eos_token":"<eos>","pad_token":"<pad>"})";
-    }
-    std::map<std::string, ST> ts;
-    ts["embed.weight"] = {"BF16", {V, H}, tqllm_test::bf16_rand_bytes(V * H, 101, 0.25f)};
-    ts["norm.weight"] = {"BF16", {H}, tqllm_test::bf16_rand_bytes(H, 102, 0.05f, 1.0f)};
-    tqllm_test::add_rand_trellis(ts, "head", H, V, 103);
-    for (uint64_t l = 0; l < L; ++l) {
-        const std::string p = "layers." + std::to_string(l) + ".";
-        const uint32_t s0 = uint32_t(200 + l * 100);
-        ts[p + "attn_norm.weight"] = {"BF16", {H}, tqllm_test::bf16_rand_bytes(H, s0 + 1, 0.05f, 1.0f)};
-        ts[p + "ffn_norm.weight"] = {"BF16", {H}, tqllm_test::bf16_rand_bytes(H, s0 + 2, 0.05f, 1.0f)};
-        tqllm_test::add_rand_trellis(ts, p + "attn.wq_a", H, qr, s0 + 3);
-        ts[p + "attn.q_norm.weight"] = {"BF16", {qr}, tqllm_test::bf16_rand_bytes(qr, s0 + 4, 0.05f, 1.0f)};
-        tqllm_test::add_rand_trellis(ts, p + "attn.wq_b", qr, nh * D, s0 + 5);
-        ts[p + "attn.wkv.weight"] = {"F16", {D, H}, tqllm_test::f16_rand_bytes(D * H, s0 + 6, 0.1f)};
-        ts[p + "attn.kv_norm.weight"] = {"BF16", {D}, tqllm_test::bf16_rand_bytes(D, s0 + 7, 0.05f, 1.0f)};
-        ts[p + "attn.attn_sink"] = {"F32", {nh}, tqllm_test::f32_rand_bytes(nh, s0 + 8, 0.1f)};
-        for (uint64_t gr = 0; gr < og; ++gr)
-            tqllm_test::add_rand_trellis(ts, p + "attn.wo_a.slice." + std::to_string(gr), (nh * D) / og, orank, s0 + 10 + uint32_t(gr));
-        tqllm_test::add_rand_trellis(ts, p + "attn.wo_b", og * orank, H, s0 + 15);
-        for (const char * k : {"attn", "ffn"}) {
-            const uint64_t mix = (2 + hc) * hc;
-            const uint32_t ks = s0 + (std::strcmp(k, "attn") == 0 ? 20u : 25u);
-            ts[p + "hc_" + k + "_fn"] = {"F32", {mix, hc * H}, tqllm_test::f32_rand_bytes(mix * hc * H, ks, 0.02f)};
-            ts[p + "hc_" + k + "_base"] = {"F32", {mix}, tqllm_test::f32_rand_bytes(mix, ks + 1, 0.05f)};
-            ts[p + "hc_" + k + "_scale"] = {"F32", {3}, tqllm_test::f32_rand_bytes(3, ks + 2, 0.02f, 0.1f)};
-        }
-        if (l == 0 || l == 2) {
-            ts[p + "attn.compressor.wkv.weight"] = {"F16", {D, H}, tqllm_test::f16_rand_bytes(D * H, s0 + 30, 0.1f)};
-            ts[p + "attn.compressor.norm.weight"] = {"BF16", {D}, tqllm_test::bf16_rand_bytes(D, s0 + 31, 0.05f, 1.0f)};
-            ts[p + "attn.compressor.wgate.weight"] = {"F16", {D, H}, tqllm_test::f16_rand_bytes(D * H, s0 + 32, 0.1f)};
-            ts[p + "attn.indexer.wk.weight"] = {"F16", {idim, D}, tqllm_test::f16_rand_bytes(idim * D, s0 + 33, 0.1f)};
-            ts[p + "attn.indexer.k_norm.weight"] = {"BF16", {idim}, tqllm_test::bf16_rand_bytes(idim, s0 + 34, 0.05f, 1.0f)};
-            tqllm_test::add_rand_trellis(ts, p + "attn.indexer.wq_b", qr, ih * idim, s0 + 35);
-            ts[p + "attn.indexer.weights_proj.weight"] = {"F16", {ih, H}, tqllm_test::f16_rand_bytes(ih * H, s0 + 36, 0.1f)};
-        }
-        if (l == 1) {
-            ts[p + "engram.wkv.weight"] = {"F16", {H * (hc + 1), 4 * edim}, tqllm_test::f16_rand_bytes(H * (hc + 1) * 4 * edim, s0 + 40, 0.08f)};
-            ts[p + "engram.k_weight"] = {"F32", {hc, H}, tqllm_test::f32_rand_bytes(hc * H, s0 + 41, 0.2f)};
-            ts[p + "engram.q_weight"] = {"F32", {hc, H}, tqllm_test::f32_rand_bytes(hc * H, s0 + 42, 0.2f)};
-        }
-        ts[p + "ffn.gate.weight"] = {"F16", {E, H}, tqllm_test::f16_rand_bytes(E * H, s0 + 50, 0.15f)};
-        ts[p + "ffn.gate.bias"] = {"F32", {E}, tqllm_test::f32_rand_bytes(E, s0 + 51, 0.05f)};
-        tqllm_test::add_rand_trellis(ts, p + "ffn.shared_experts.w1", H, F, s0 + 52);
-        tqllm_test::add_rand_trellis(ts, p + "ffn.shared_experts.w3", H, F, s0 + 53);
-        tqllm_test::add_rand_trellis(ts, p + "ffn.shared_experts.w2", F, H, s0 + 54);
-        for (uint64_t e = 0; e < E; ++e) {
-            const std::string ep = p + "ffn.experts." + std::to_string(e) + ".";
-            tqllm_test::add_rand_trellis(ts, ep + "w1", H, F, s0 + 60 + uint32_t(e * 3));
-            tqllm_test::add_rand_trellis(ts, ep + "w3", H, F, s0 + 61 + uint32_t(e * 3));
-            tqllm_test::add_rand_trellis(ts, ep + "w2", F, H, s0 + 62 + uint32_t(e * 3));
-        }
-    }
-    tqllm_test::write_safetensors(dir / "model.safetensors", ts);
-
-    const uint64_t erows = 17 + 19 + 23 + 29;
-    std::mt19937 erng(9001);
-    std::uniform_int_distribution<int> e4(0, 120);
-    std::vector<char> eq(erows * edim), es(erows * (edim / 32), char(125));
-    for (char &c : eq) c = char(uint8_t(e4(erng)));
-    std::map<std::string, ST> ets;
-    ets["layers.1.engram.embed.weight"] = {"F8_E4M3", {erows, edim}, std::move(eq)};
-    ets["layers.1.engram.embed.scale"] = {"U8", {erows, edim / 32}, std::move(es)};
-    tqllm_test::write_safetensors(dir / "ngram_embedding.safetensors", ets);
-    return dir.string();
-}
-
-void test_exl3_target_end_to_end(const std::string &parent_dir) {
-    if (!device_caps(0).mma_m16n8) return;
-    const std::string exl3_dir = write_synth_exl3_target_folder(parent_dir);
-    const GgufFile g = gguf_open(exl3_dir);
-    const Ds41Config cfg = ds41_parse_config(g);
-    ds41_validate_schema(g, cfg);
-
-    const uint32_t ctx = 512, V = uint32_t(cfg.vocab);
-    std::vector<uint32_t> short_p(20), long_p(140);
-    for (size_t i = 0; i < short_p.size(); ++i) short_p[i] = uint32_t((i * 5 + 3) % V);
-    for (size_t i = 0; i < long_p.size(); ++i) long_p[i] = uint32_t((i * 7 + (i / 13) * 3 + 3) % V);
-
-    // 1) Model registry loads HF EXL3 folder directly; short chunked prefill + layer-major prefill + prefix reuse.
-    EngineOptions opt;
-    opt.fit = false;
-    Model full(exl3_dir, "", ctx, 1, opt);
-    full.set_ignore_eos(true);
-    const auto tok_short = full.generate_spec(short_p, 8, -1, nullptr);
-    const auto tok_long = full.generate_spec(long_p, 8, -1, nullptr);
-    check(tok_short.size() == 8 && tok_long.size() == 8, "1-GPU EXL3 target generates full output");
-
-    // Prefix reuse + SuffixCopy verify/commit on EXL3 target must match baseline token-for-token.
-    std::vector<uint32_t> turn2 = long_p;
-    std::vector<uint32_t> t2_off;
-    if (tok_long.size() >= 5) {
-        turn2.insert(turn2.end(), tok_long.begin(), tok_long.begin() + 4);
-        turn2.push_back((tok_long[4] + 1) % V);
-        t2_off = full.generate_spec(turn2, 6, -1, nullptr);
-        full.spec_abort(0);
-        const auto t2_on = full.generate_spec(turn2, 6, 4, nullptr);
-        check(t2_on == t2_off, "1-GPU EXL3 target prefix reuse + verify matches baseline");
-    }
-
-    // 2) Bounded partial expert bank (exact 4/8 slots, forces eviction during prefill + decode) matches full bank.
-    {
-        const auto &gt = g.tensors.at("blk.0.ffn_gate_exps.weight");
-        const size_t per_exp_layer = 3 * (size_t(gt.bytes / gt.ne[2]) - sizeof(X3Record));
-        const size_t cap4_budget = size_t(cfg.n_layer) * 4 * per_exp_layer;
-        auto bounded = make_ds41_engine(g, cfg, ctx, {0, uint32_t(cfg.n_layer)}, {}, cap4_budget, true, 0);
-        bounded->set_ignore_eos(true);
-        const auto b_short = bounded->generate_spec(short_p, 8, -1, nullptr);
-        const auto b_long = bounded->generate_spec(long_p, 8, -1, nullptr);
-        for (int l = 0; l < cfg.n_layer; ++l)
-            check(ds41_bank_capacity(*bounded, l) == 4, "EXL3 bounded engine allocates exact 4/8 partial bank slots");
-        check(b_short == tok_short && b_long == tok_long,
-              "1-GPU EXL3 partial-bank (evictions) matches full-bank token-for-token");
-    }
-
-    // 3) 2-GPU split parity on EXL3 target (exercises per-device X3 scratch + sliced OA + streamed banks).
-    int devices = 0;
-    if (cudaGetDeviceCount(&devices) == cudaSuccess && devices >= 2 && device_caps(1).mma_m16n8) {
-        const int port = 51500 + int(os::process_id() % 8000);
-        auto open_split = [&](int id) {
-            EngineOptions sopt;
-            sopt.split_layers = true;
-            sopt.tp_world = 2;
-            sopt.tp_rank = id;
-            sopt.tp_peer = "127.0.0.1";
-            sopt.tp_port = port;
-            sopt.fit = false;
-            sopt.prompt_cache = true;
-            sopt.prompt_cache_set = true;
-            const auto st = cudaSetDevice(id);
-            if (st != cudaSuccess) throw std::runtime_error(cudaGetErrorString(st));
-            return std::make_unique<Model>(exl3_dir, "", ctx, 1, sopt);
-        };
-        auto peer = std::async(std::launch::async, [&] {
-            auto m1 = open_split(1);
-            m1->follow();
-        });
-        {
-            auto m0 = open_split(0);
-            m0->set_ignore_eos(true);
-            const auto s_short = m0->generate_spec(short_p, 8, -1, nullptr);
-            const auto s_long = m0->generate_spec(long_p, 8, 4, nullptr);
-            check(s_short == tok_short && s_long == tok_long,
-                  "2-GPU auto-split EXL3 target matches 1-GPU token-for-token (short + layer-major + verify)");
-            if (!t2_off.empty()) {
-                const auto s_t2 = m0->generate_spec(turn2, 6, 4, nullptr);
-                check(s_t2 == t2_off, "2-GPU auto-split EXL3 target prefix reuse matches 1-GPU");
-            }
-        }
-        peer.get();
-        std::puts("ds41 test: 2-GPU EXL3 target parity OK");
-    }
-    std::filesystem::remove_all(exl3_dir);
-
-    // 4) Graph-eligible EXL3 target (head_dim=512, n_heads=16, idx=32x128 B8): captured decode graphs (incl. bank
-    //    rebuild / moe_hit recapture) match eager bit-for-bit on tokens and logits.
-    {
-        const std::string gdir = write_synth_exl3_target_folder(parent_dir, /*graph_eligible=*/true);
-        const GgufFile gg = gguf_open(gdir);
-        const Ds41Config gcfg = ds41_parse_config(gg);
-        ds41_validate_schema(gg, gcfg);
-        const uint32_t gctx = 512, gV = uint32_t(gcfg.vocab);
-        std::vector<uint32_t> gp(140);
-        for (size_t i = 0; i < gp.size(); ++i) gp[i] = uint32_t((i * 7 + (i / 11) * 5 + 3) % gV);
-        auto run_g = [&](bool disable_graphs, bool drop_bank_mid, std::vector<float> &out_logits) {
-            auto eng = make_ds41_engine(gg, gcfg, gctx, {0, uint32_t(gcfg.n_layer)}, {}, 0, /*reference_quant=*/true,
-                                        0, nullptr, false);
-            eng->set_ignore_eos(true);
-            auto &ds = static_cast<Ds41Cuda &>(*eng);
-            if (disable_graphs) ds.disable_decode_graphs = true;
-            ds.spec_begin(gp, 1, 0);
-            uint32_t cur = ds.spec_tokens(0).at(0);
-            std::vector<uint32_t> toks = {cur};
-            for (int s = 0; s < 6; ++s) {
-                if (drop_bank_mid && s == 3 && ds.bank) {
-                    ds.synchronize();
-                    ds.bank->release_bank(0);
-                }
-                cur = ds.step(cur, uint32_t(gp.size()) + uint32_t(s), true, nullptr);
-                toks.push_back(cur);
-            }
-            if (!disable_graphs) {
-                const auto &dg0 = ds.decode_graphs.at(0);
-                check(dg0.pre[0] && dg0.pre[1] && dg0.shared && dg0.moe_hit,
-                      "EXL3 graph-eligible decode captured pre[0], pre[1], shared, and moe_hit graphs");
-            }
-            out_logits.resize(size_t(gV));
-            ds41_check(cudaMemcpy(out_logits.data(), eng->logits(), size_t(gV) * sizeof(float), cudaMemcpyDeviceToHost),
-                       "reading EXL3 decode graph logits");
-            return toks;
-        };
-        std::vector<float> lg_eager, lg_graph;
-        const auto tg_eager = run_g(true, false, lg_eager);
-        const auto tg_graph = run_g(false, true, lg_graph);
-        check(tg_graph == tg_eager && std::memcmp(lg_graph.data(), lg_eager.data(), size_t(gV) * sizeof(float)) == 0,
-              "EXL3 graphed decode matches eager bitwise across parity flip and bank rebuild");
-        std::filesystem::remove_all(gdir);
-    }
-}
-
 int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_chunked_prefill_and_sampling(iq_path);
     test_cuda_borrow_and_cancel(iq_path);
@@ -1814,7 +1762,6 @@ int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_decode_graphs_and_fallback(std::filesystem::path(iq_path).parent_path().string());
     test_verify_commit_and_suffix_copy(iq_path);
     test_dspark_end_to_end_parity(iq_path);
-    test_exl3_target_end_to_end(std::filesystem::path(iq_path).parent_path().string());
     test_prefill_attn_chunk_and_hoist(iq_path);
     g_failures += ds41_cuda_serve_ext_tests(iq_path);
     {

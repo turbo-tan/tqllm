@@ -1,6 +1,7 @@
 #pragma once
-// Pure-CPU config, schema validation, dual-format opener (GGUF "dflash" or EXL3 HF folder `mtp.0..2`),
-// and VRAM footprint estimation for DeepSeek-V4.1 native DSpark neural drafters. No CUDA headers.
+// Pure-CPU config, schema validation, multi-layout opener (GGUF "dflash" / "deepseek41-dspark" /
+// "deepseek41-dflash-draft" or EXL3 HF folder `mtp.0..2`), and VRAM footprint estimation for
+// DeepSeek-V4.1 native DSpark neural drafters. No CUDA headers.
 #include "ds41_config.hpp"
 
 #include <cstddef>
@@ -56,7 +57,13 @@ struct Ds41DsparkSplitInfo {
     std::vector<uint32_t> routed_expert_types;  // unique GGML types of routed *_exps.weight tensors
 };
 
-// Open a DSpark drafter from either a standalone GGUF ("dflash") or an EXL3 HF folder (`mtp.0..2`).
+// Normalize community DSpark GGUF layouts ("deepseek41-dspark" with mtp.*/dspark.*, and
+// "deepseek41-dflash-draft" with deepseek41-dflash-draft.*/dflash.*) in place to canonical "dflash".
+// No-op for already-canonical "dflash" checkpoints; unrecognized architectures are left untouched.
+void ds41_normalize_dspark_gguf(GgufFile & g);
+
+// Open a DSpark drafter from either a standalone GGUF ("dflash", "deepseek41-dspark",
+// "deepseek41-dflash-draft") or an EXL3 HF folder (`mtp.0..2`).
 GgufFile ds41_open_dspark(const std::string & path);
 
 // Parse and validate DSpark metadata & tensor schema against the target DS41 config.

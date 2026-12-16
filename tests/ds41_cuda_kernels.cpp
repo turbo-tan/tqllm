@@ -1469,7 +1469,7 @@ void test_dspark_kernels() {
         }
     }
 
-    // 3) ds41_dspark_gather_row (BF16, FP16, and OOB clamp to zero), add_inplace, and conf_dot.
+    // 3) ds41_dspark_gather_row (BF16, FP16, FP32, and OOB clamp to zero), add_inplace, and conf_dot (zero + non-zero bias).
     {
         constexpr int rows = 16, width = 256;
         std::vector<float> h_src(size_t(rows) * width);
@@ -1480,34 +1480,34 @@ void test_dspark_kernels() {
             h_bf16[i] = __float2bfloat16(h_src[i]);
             h_fp16[i] = __float2half(h_src[i]);
         }
-        DevBuf dbf, dfp, did, dof, doh;
+        DevBuf dbf, dfp, df32, did, dof, doh;
         auto *p_bf = dbf.upload(h_bf16);
         auto *p_fp = dfp.upload(h_fp16);
+        auto *p_f32 = df32.upload(h_src);
         auto *p_of = dof.alloc<float>(width);
         auto *p_oh = doh.alloc<__half>(width);
-        for (bool is_bf16 : {true, false}) {
+        auto check_gather = [&](tqllm_cuda::DsparkRowType dtype, const void * tbl, auto decode_at) {
             for (int id : {0, 11, -1, rows}) {
                 auto *p_id = did.upload(std::vector<int>{id});
-                tqllm_cuda::ds41_dspark_gather_row(is_bf16 ? static_cast<const void *>(p_bf) : static_cast<const void *>(p_fp),
-                                                   is_bf16, p_id, p_of, p_oh, rows, width, nullptr);
+                tqllm_cuda::ds41_dspark_gather_row(tbl, dtype, p_id, p_of, p_oh, rows, width, nullptr);
                 check(cudaDeviceSynchronize());
                 std::vector<float> gf(width);
                 std::vector<__half> gh(width);
                 dof.download(gf);
                 doh.download(gh);
                 for (int i = 0; i < width; ++i) {
-                    float ref = 0.0f;
-                    if (id >= 0 && id < rows) {
-                        const size_t idx = size_t(id) * width + i;
-                        ref = is_bf16 ? __bfloat162float(h_bf16[idx]) : __half2float(h_fp16[idx]);
-                    }
-                    if (std::fabs(gf[size_t(i)] - ref) > 1e-6f || std::fabs(__half2float(gh[size_t(i)]) - __half2float(__float2half(ref))) > 1e-5f)
+                    const float ref = (id >= 0 && id < rows) ? decode_at(size_t(id) * width + i) : 0.0f;
+                    if (std::fabs(gf[size_t(i)] - ref) > 1e-6f ||
+                        std::fabs(__half2float(gh[size_t(i)]) - __half2float(__float2half(ref))) > 1e-5f)
                         throw std::runtime_error("ds41_dspark_gather_row mismatch");
                 }
             }
-        }
+        };
+        check_gather(tqllm_cuda::DsparkRowType::BF16, p_bf, [&](size_t idx) { return __bfloat162float(h_bf16[idx]); });
+        check_gather(tqllm_cuda::DsparkRowType::F16, p_fp, [&](size_t idx) { return __half2float(h_fp16[idx]); });
+        check_gather(tqllm_cuda::DsparkRowType::F32, p_f32, [&](size_t idx) { return h_src[idx]; });
 
-        // conf_dot
+        // conf_dot (zero bias and non-zero bias)
         constexpr int H = 5120, R = 256;
         std::vector<float> h_a(H), h_cw(H + R), h_m(R);
         for (float &v : h_a) v = dist(rng);
@@ -1518,16 +1518,18 @@ void test_dspark_kernels() {
         auto *p_cw = dcw.upload(h_cw);
         auto *p_m = dm.upload(h_m);
         auto *p_prob = dp.alloc<float>(1);
-        tqllm_cuda::ds41_dspark_conf_dot(p_cw, p_a, p_m, H, R, p_prob, nullptr);
-        check(cudaDeviceSynchronize());
-        std::vector<float> gp(1);
-        dp.download(gp);
         double dot = 0.0;
         for (int i = 0; i < H; ++i) dot += double(h_cw[size_t(i)]) * double(h_a[size_t(i)]);
         for (int i = 0; i < R; ++i) dot += double(h_cw[size_t(H + i)]) * double(h_m[size_t(i)]);
-        const float ref_p = float(1.0 / (1.0 + std::exp(-dot)));
-        if (!std::isfinite(gp[0]) || std::fabs(gp[0] - ref_p) > 1e-5f)
-            throw std::runtime_error("ds41_dspark_conf_dot mismatch");
+        for (float bias : {0.0f, -1.75f, 2.25f}) {
+            tqllm_cuda::ds41_dspark_conf_dot(p_cw, p_a, p_m, H, R, p_prob, nullptr, bias);
+            check(cudaDeviceSynchronize());
+            std::vector<float> gp(1);
+            dp.download(gp);
+            const float ref_p = float(1.0 / (1.0 + std::exp(-(dot + double(bias)))));
+            if (!std::isfinite(gp[0]) || std::fabs(gp[0] - ref_p) > 1e-5f)
+                throw std::runtime_error("ds41_dspark_conf_dot mismatch");
+        }
 
         // 3b) ds41_dspark_add_argmax: large vocab, cross-CTA tie-breaking to lowest index, NaN skipping, read-only logits.
         for (int nv : {131077, 513}) {

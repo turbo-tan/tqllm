@@ -322,6 +322,24 @@ int main(int argc, char ** argv) {
               nv_info.routed_expert_types == std::vector<uint32_t>{GGML_NVFP4},
               "accepts valid GGML NVFP4 DSpark checkpoint and records GGML_NVFP4 in routed_expert_types");
 
+        // GGML Q2_K (type 10): CPU-offloadable via cpu_kquant when H and F are 256-aligned (e.g. Lucebox Q2K-Q4K).
+        Ds41Config tq2 = target;
+        tq2.hidden = 256;
+        tq2.ff_exp = 256;
+        GgufFile ok_q2 = make_mock_dspark(tq2, false, true);
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            for (const char * suf : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+                auto & ten = ok_q2.tensors[p + suf];
+                ten.type = GGML_Q2_K;
+                ten.bytes = 84u * 256u * 8u;  // 1 block/row (84 B) * 256 rows * 8 experts
+            }
+        }
+        const auto q2_info = ds41_dspark_split_info(ok_q2);
+        check(ds41_dspark_cpu_offload_supported(ok_q2) && q2_info.cpu_offload_supported &&
+                  q2_info.routed_expert_types == std::vector<uint32_t>{GGML_Q2_K},
+              "accepts 256-aligned GGML_Q2_K DSpark checkpoint for CPU offload");
+
         // Rejects K-quant with F=32 (not a multiple of 256).
         GgufFile bad_align = make_mock_dspark(target, false, true);
         set_exact_exp_bytes(bad_align, GGML_Q4_K, GGML_Q4_K, GGML_Q4_K);
@@ -375,6 +393,357 @@ int main(int argc, char ** argv) {
         GgufFile bad_dim = ok;
         bad_dim.kv["dflash.embedding_length"].num = 8224.0;
         check(!ds41_dspark_cpu_offload_supported(bad_dim), "rejects hidden > 8192 for CPU offload");
+    }
+
+    // 4. Community DSpark GGUF layouts:
+    //    (a) "dflash" omitting dflash.has_confidence_head
+    //    (b) "deepseek41-dspark" (dspark.source_config JSON + dspark.* + mtp.* + F32 markov_w1/w2)
+    //    (c) "deepseek41-dflash-draft" (deepseek41-dflash-draft.* + dflash.dspark.* + scalar clamp + 1D/2D conf + bias)
+    {
+        auto calc_bytes = [](uint32_t type, const std::vector<uint64_t> & ne) -> uint64_t {
+            uint64_t elems = 1;
+            for (uint64_t d : ne) elems *= d;
+            uint64_t qk = 0, qb = 0;
+            check(gguf_block_layout(type, qk, qb) && (elems % qk) == 0, "valid mock block layout");
+            return (elems / qk) * qb;
+        };
+        auto rename_tensor = [](GgufFile & g, const std::string & from, const std::string & to) {
+            GgufTensor t = std::move(g.tensors.at(from));
+            g.tensors.erase(from);
+            g.tensors.emplace(to, std::move(t));
+        };
+
+        // (a) dflash omitting dflash.has_confidence_head defaults to enabled iff conf_proj.weight exists.
+        GgufFile g_omit = make_mock_dspark(target, false, true);
+        g_omit.kv.erase("dflash.has_confidence_head");
+        g_omit.tensors["conf_proj.weight"].type = GGML_BF16;
+        ds41_normalize_dspark_gguf(g_omit);  // no-op on canonical dflash
+        const Ds41DsparkConfig c_omit = ds41_parse_dspark_config(g_omit, target);
+        check(c_omit.has_confidence_head, "dflash omitting has_confidence_head enables head when conf_proj.weight exists");
+        ds41_validate_dspark_schema(g_omit, c_omit);
+
+        // Omitted has_confidence_head without conf_proj.weight stays cleanly disabled.
+        {
+            GgufFile g_none = make_mock_dspark(target, false, false);
+            g_none.kv.erase("dflash.has_confidence_head");
+            check(!ds41_parse_dspark_config(g_none, target).has_confidence_head,
+                  "omitted has_confidence_head disables confidence head when conf_proj.weight is absent");
+        }
+        // Explicit has_confidence_head=1 without conf_proj.weight must throw.
+        {
+            GgufFile bad = make_mock_dspark(target, false, false);
+            bad.kv["dflash.has_confidence_head"].num = 1.0;
+            expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); },
+                         "rejects explicit has_confidence_head=1 when conf_proj.weight is missing");
+        }
+        // Explicit has_confidence_head=0 disables head even when tensor exists.
+        g_omit.kv["dflash.has_confidence_head"].num = 0.0;
+        check(!ds41_parse_dspark_config(g_omit, target).has_confidence_head,
+              "explicit has_confidence_head=0 disables confidence head even when tensor exists");
+
+        // Malformed scalar/bool/clamp KV representations must throw instead of silently defaulting to 0 or 10.
+        {
+            GgufFile bad = make_mock_dspark(target, false, true);
+            bad.kv["tokenizer.ggml.mask_token_id"] = {};
+            bad.kv["tokenizer.ggml.mask_token_id"].str = "127";
+            expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects string mask_token_id");
+        }
+        {
+            GgufFile bad = make_mock_dspark(target, false, true);
+            bad.kv["dflash.has_confidence_head"] = {};
+            bad.kv["dflash.has_confidence_head"].str = "true";
+            expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects string has_confidence_head");
+        }
+        {
+            GgufFile bad = make_mock_dspark(target, false, true);
+            bad.kv["dflash.has_confidence_head"].num = std::numeric_limits<double>::quiet_NaN();
+            expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects NaN has_confidence_head");
+        }
+        {
+            GgufFile bad = make_mock_dspark(target, false, true);
+            bad.kv["dflash.swiglu_clamp_exp"].arr = {10.0};  // wrong length (1 != 2)
+            expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects short swiglu_clamp_exp array");
+        }
+        {
+            GgufFile bad = make_mock_dspark(target, false, true);
+            bad.kv["dflash.swiglu_clamp_exp"].arr = {10.0, 10.0, 10.0};  // wrong length (3 != 2)
+            expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects long swiglu_clamp_exp array");
+        }
+        {
+            GgufFile bad = make_mock_dspark(target, false, true);
+            bad.kv["dflash.swiglu_clamp_exp"].arr = {-1.0, 10.0};
+            expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects negative swiglu_clamp_exp element");
+        }
+        {
+            GgufFile bad = make_mock_dspark(target, false, true);
+            bad.kv["dflash.swiglu_clamp_exp"] = {};
+            bad.kv["dflash.swiglu_clamp_exp"].str = "10.0";
+            expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects string swiglu_clamp_exp");
+        }
+        {
+            GgufFile bad = make_mock_dspark(target, false, true);
+            bad.kv["dflash.swiglu_clamp_exp"].num = std::numeric_limits<double>::quiet_NaN();
+            expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); }, "rejects NaN scalar swiglu_clamp_exp");
+        }
+
+        // (b) deepseek41-dspark layout: transformed from make_mock_dspark with source_config JSON, dspark.*, mtp.*.
+        const uint64_t H = uint64_t(target.hidden), E = 8, R = 16;
+        auto make_dspark_arch_mock = [&]() {
+            GgufFile g = make_mock_dspark(target, false, true);
+            g.kv.clear();
+            g.kv["general.architecture"].str = "deepseek41-dspark";
+            g.kv["dspark.target_architecture"].str = "deepseek41";
+            g.kv["dspark.block_size"].num = 5;
+            g.kv["dspark.markov_rank"].num = double(R);
+            g.kv["dspark.n_routed_experts"].num = double(E);
+            g.kv["dspark.num_experts_per_tok"].num = 2;
+            g.kv["dspark.noise_token_id"].num = 127;
+            g.kv["dspark.target_layer_ids"].arr = {37.0, 38.0, 39.0};
+            g.kv["dspark.source_config"].str =
+                "{\"architectures\":[\"DeepseekV41ForCausalLM\"],\"text_config\":{"
+                "\"num_nextn_predict_layers\":2,\"hidden_size\":64,\"moe_intermediate_size\":32,"
+                "\"num_attention_heads\":4,\"head_dim\":32,\"qk_rope_head_dim\":8,\"q_lora_rank\":16,"
+                "\"o_groups\":2,\"o_lora_rank\":16,\"sliding_window\":32,\"rope_theta\":10000,"
+                "\"rms_norm_eps\":1e-6,\"hc_mult\":4,\"hc_sinkhorn_iters\":20,\"hc_eps\":1e-6,"
+                "\"n_shared_experts\":1,\"routed_scaling_factor\":1.5,\"norm_topk_prob\":true,"
+                "\"n_routed_experts\":384,\"num_experts_per_tok\":6,\"swiglu_limit\":8.5,"
+                "\"dspark_n_routed_experts\":128,\"dspark_num_experts_per_tok\":3,"
+                "\"dspark_block_size\":4,\"dspark_noise_token_id\":100,\"dspark_target_layer_ids\":[35,36,37]"
+                "}}";
+            std::map<std::string, GgufTensor> mtp_tensors;
+            for (auto & [name, ten] : g.tensors) {
+                if (ten.type == GGML_Q8_0) ten.type = GGML_F16;
+                if (name == "markov_w1.weight" || name == "markov_w2.weight") ten.type = GGML_F32;
+                ten.bytes = calc_bytes(ten.type, ten.ne);
+                std::string dst = name;
+                if (name == "fc.weight") dst = "mtp.0.main_proj.weight";
+                else if (name == "enc.output_norm.weight") dst = "mtp.0.main_norm.weight";
+                else if (name == "output_norm.weight") dst = "mtp.1.norm.weight";
+                else if (name == "markov_w1.weight") dst = "mtp.1.markov_head.markov_w1.weight";
+                else if (name == "markov_w2.weight") dst = "mtp.1.markov_head.markov_w2.weight";
+                else if (name == "conf_proj.weight") dst = "mtp.1.confidence_head.proj.weight";
+                else if (name.compare(0, 4, "blk.") == 0) dst = "mtp." + name.substr(4);
+                mtp_tensors.emplace(std::move(dst), std::move(ten));
+            }
+            for (int l = 0; l < 2; ++l) {
+                GgufTensor vl;
+                vl.type = GGML_F32;
+                vl.ne = {E};
+                vl.bytes = calc_bytes(GGML_F32, vl.ne);
+                mtp_tensors.emplace("mtp." + std::to_string(l) + ".exp_probs_b_vl.bias", std::move(vl));
+            }
+            g.tensors = std::move(mtp_tensors);
+            return g;
+        };
+        {
+            const GgufFile raw = make_dspark_arch_mock();
+            expect_throw([&] { (void) ds41_dspark_split_info(raw); },
+                         "ds41_dspark_split_info rejects unnormalized deepseek41-dspark GGUF");
+        }
+        GgufFile gd = make_dspark_arch_mock();
+        ds41_normalize_dspark_gguf(gd);
+        ds41_normalize_dspark_gguf(gd);  // idempotent
+        check(gd.str("general.architecture") == "dflash", "deepseek41-dspark normalizes architecture to dflash");
+        check(gd.tensors.count("blk.0.exp_probs_b_vl.bias") == 0 && gd.tensors.count("mtp.0.exp_probs_b_vl.bias") == 0,
+              "deepseek41-dspark drops unused exp_probs_b_vl.bias");
+        const Ds41DsparkConfig cd = ds41_parse_dspark_config(gd, target);
+        // Explicit dspark.* GGUF KVs must override differing values in dspark.source_config.
+        check(cd.n_layer == 2 && cd.block_size == 5 && cd.n_experts == 8 && cd.n_experts_used == 2 &&
+                  cd.noise_token_id == 127 && cd.has_confidence_head &&
+                  cd.target_layers == std::vector<int>({37, 38, 39}) &&
+                  cd.swiglu_clamp_exp == std::vector<float>({8.5f, 8.5f}) &&
+                  cd.swiglu_clamp_shexp == std::vector<float>({8.5f, 8.5f}),
+              "deepseek41-dspark explicit KVs override source_config and parse scalar swiglu_limit");
+        ds41_validate_dspark_schema(gd, cd);
+        const Ds41DsparkSplitInfo sd = ds41_dspark_split_info(gd);
+        check(sd.min_target_layer == 37 && sd.cpu_offload_supported &&
+                  sd.routed_expert_types == std::vector<uint32_t>{GGML_MXFP4},
+              "deepseek41-dspark split_info reports target layer and MXFP4 CPU offload support");
+
+        // Inferred 1-layer deepseek41-dspark (no num_nextn_predict_layers: l == 0 is both first and last layer).
+        {
+            GgufFile g1 = make_dspark_arch_mock();
+            g1.kv["dspark.source_config"].str =
+                "{\"text_config\":{\"hidden_size\":64,\"moe_intermediate_size\":32,"
+                "\"num_attention_heads\":4,\"head_dim\":32,\"qk_rope_head_dim\":8,\"q_lora_rank\":16,"
+                "\"o_groups\":2,\"o_lora_rank\":16,\"sliding_window\":32,\"rope_theta\":10000,"
+                "\"rms_norm_eps\":1e-6,\"hc_mult\":4,\"hc_sinkhorn_iters\":20,\"hc_eps\":1e-6,"
+                "\"n_shared_experts\":1,\"routed_scaling_factor\":1.5,\"norm_topk_prob\":true}}";
+            rename_tensor(g1, "mtp.1.norm.weight", "mtp.0.norm.weight");
+            rename_tensor(g1, "mtp.1.markov_head.markov_w1.weight", "mtp.0.markov_head.markov_w1.weight");
+            rename_tensor(g1, "mtp.1.markov_head.markov_w2.weight", "mtp.0.markov_head.markov_w2.weight");
+            rename_tensor(g1, "mtp.1.confidence_head.proj.weight", "mtp.0.confidence_head.proj.weight");
+            for (auto it = g1.tensors.begin(); it != g1.tensors.end();) {
+                if (it->first.compare(0, 6, "mtp.1.") == 0) it = g1.tensors.erase(it);
+                else ++it;
+            }
+            ds41_normalize_dspark_gguf(g1);
+            const Ds41DsparkConfig c1 = ds41_parse_dspark_config(g1, target);
+            check(c1.n_layer == 1 && c1.has_confidence_head, "deepseek41-dspark infers n_layer=1 cleanly");
+            ds41_validate_dspark_schema(g1, c1);
+        }
+
+        // Strict JSON, mtp.* index, alias conflict, and strong-exception-safety rejections.
+        {
+            GgufFile bad = make_dspark_arch_mock();
+            bad.kv["dspark.target_architecture"].str = "qwen35";
+            expect_throw([&] { ds41_normalize_dspark_gguf(bad); }, "rejects non-deepseek41 dspark.target_architecture");
+        }
+        {
+            GgufFile bad = make_dspark_arch_mock();
+            bad.kv["dspark.source_config"].str = "{not valid json";
+            expect_throw([&] { ds41_normalize_dspark_gguf(bad); }, "rejects malformed dspark.source_config JSON");
+        }
+        {
+            GgufFile bad = make_dspark_arch_mock();
+            bad.kv["dspark.source_config"].str = "[1,2,3]";
+            expect_throw([&] { ds41_normalize_dspark_gguf(bad); }, "rejects non-object dspark.source_config root");
+        }
+        {
+            GgufFile bad = make_dspark_arch_mock();
+            bad.kv["dspark.source_config"].str = "{\"text_config\":123}";
+            expect_throw([&] { ds41_normalize_dspark_gguf(bad); }, "rejects non-object text_config");
+        }
+        {
+            GgufFile bad = make_dspark_arch_mock();
+            bad.kv["dspark.source_config"].str = "{\"text_config\":{\"routed_scaling_factor\":true}}";
+            expect_throw([&] { ds41_normalize_dspark_gguf(bad); }, "rejects JSON bool on numeric field");
+        }
+        {
+            GgufFile bad = make_dspark_arch_mock();
+            bad.kv["dspark.source_config"].str = "{\"text_config\":{\"num_nextn_predict_layers\":\"2\"}}";
+            expect_throw([&] { ds41_normalize_dspark_gguf(bad); }, "rejects JSON string on numeric field");
+        }
+        {
+            GgufFile bad = make_dspark_arch_mock();
+            bad.kv["dspark.source_config"].str = "{\"text_config\":{\"swiglu_limit\":\"10\"}}";
+            expect_throw([&] { ds41_normalize_dspark_gguf(bad); }, "rejects string swiglu_limit in JSON");
+        }
+        {
+            GgufFile bad = make_dspark_arch_mock();
+            bad.kv["dspark.source_config"].str = "{\"text_config\":{\"dspark_target_layer_ids\":[\"37\"]}}";
+            expect_throw([&] { ds41_normalize_dspark_gguf(bad); }, "rejects non-numeric dspark_target_layer_ids element");
+        }
+        {
+            GgufFile bad = make_dspark_arch_mock();
+            bad.kv["dspark.source_config"].str =
+                "{\"text_config\":{\"num_nextn_predict_layers\":2,\"hidden_size\":64,\"moe_intermediate_size\":32,"
+                "\"num_attention_heads\":4,\"head_dim\":32,\"qk_rope_head_dim\":8,\"q_lora_rank\":16,"
+                "\"o_groups\":2,\"o_lora_rank\":16,\"sliding_window\":32,\"rope_theta\":10000,"
+                "\"rms_norm_eps\":1e-6,\"swiglu_limit\":[-1]}}";
+            ds41_normalize_dspark_gguf(bad);
+            expect_throw([&] { (void) ds41_parse_dspark_config(bad, target); },
+                         "rejects wrong-length negative swiglu_limit JSON array");
+        }
+        {
+            GgufFile bad = make_dspark_arch_mock();
+            bad.tensors["mtp.00.attn_norm.weight"] = bad.tensors.at("mtp.0.attn_norm.weight");
+            expect_throw([&] { ds41_normalize_dspark_gguf(bad); }, "rejects leading-zero mtp.00.* tensor");
+        }
+        {
+            GgufFile bad = make_dspark_arch_mock();
+            bad.tensors["mtp.2.attn_norm.weight"] = bad.tensors.at("mtp.0.attn_norm.weight");
+            expect_throw([&] { ds41_normalize_dspark_gguf(bad); }, "rejects mtp.<l>.* with l >= block_count");
+        }
+        {
+            GgufFile bad = make_dspark_arch_mock();
+            bad.kv["dspark.mask_token_id"].num = 126;
+            expect_throw([&] { ds41_normalize_dspark_gguf(bad); }, "rejects conflicting dspark noise/mask_token_id aliases");
+        }
+        {
+            GgufFile bad = make_dspark_arch_mock();
+            const size_t kv_before = bad.kv.size();
+            bad.tensors["fc.weight"] = bad.tensors.at("mtp.0.main_proj.weight");
+            expect_throw([&] { ds41_normalize_dspark_gguf(bad); }, "rejects duplicate tensor collision on normalization");
+            check(bad.str("general.architecture") == "deepseek41-dspark" && bad.kv.size() == kv_before &&
+                      !bad.has("dflash.block_count"),
+                  "failed deepseek41-dspark normalization leaves GgufFile unmutated");
+        }
+
+        // (c) deepseek41-dflash-draft layout: prefix-rewritten from make_mock_dspark + 1D/2D F16 conf + bias + scalar clamp.
+        auto make_dflash_draft_mock = [&](bool conf_1d) {
+            GgufFile g = make_mock_dspark(target, false, true);
+            std::map<std::string, GgufValue> kv;
+            kv["general.architecture"].str = "deepseek41-dflash-draft";
+            for (const auto & [k, v] : g.kv) {
+                if (k == "general.architecture" || k == "dflash.block_size" || k == "tokenizer.ggml.mask_token_id" ||
+                    k == "dflash.target_layers" || k == "dflash.has_confidence_head" || k == "dflash.sample_from_anchor" ||
+                    k == "dflash.hyper_connection.single_pass")
+                    continue;
+                if (k.compare(0, 7, "dflash.") == 0) kv["deepseek41-dflash-draft." + k.substr(7)] = v;
+            }
+            kv["deepseek41-dflash-draft.swiglu_clamp_exp"].num = 7.5;  // scalar clamp (shexp omitted -> inherits 7.5)
+            kv["deepseek41-dflash-draft.dflash.block_size"].num = 5;
+            kv["deepseek41-dflash-draft.dflash.mask_token_id"].num = 127;
+            kv["deepseek41-dflash-draft.dflash.target_layer_ids"].arr = {37.0, 38.0, 39.0};
+            kv["deepseek41-dflash-draft.dflash.capture_layer_ids"].arr = {36.0, 37.0, 38.0};
+            kv["deepseek41-dflash-draft.dflash.dspark.confidence.enabled"].num = 1;
+            g.kv = std::move(kv);
+
+            rename_tensor(g, "fc.weight", "dflash.fc.weight");
+            rename_tensor(g, "enc.output_norm.weight", "dflash.hidden_norm.weight");
+            rename_tensor(g, "markov_w1.weight", "dflash.dspark.markov.w1");
+            rename_tensor(g, "markov_w2.weight", "dflash.dspark.markov.w2");
+            rename_tensor(g, "conf_proj.weight", "dflash.dspark.confidence.weight");
+            g.tensors["dflash.dspark.confidence.weight"].type = GGML_F16;
+            g.tensors["dflash.dspark.confidence.weight"].ne =
+                conf_1d ? std::vector<uint64_t>{H + R} : std::vector<uint64_t>{H + R, 1u};
+            GgufTensor cb;
+            cb.type = GGML_F32;
+            cb.ne = {1u};
+            cb.bytes = 4u;
+            g.tensors.emplace("dflash.dspark.confidence.bias", std::move(cb));
+            return g;
+        };
+        for (bool conf_1d : {true, false}) {
+            GgufFile gl = make_dflash_draft_mock(conf_1d);
+            ds41_normalize_dspark_gguf(gl);
+            ds41_normalize_dspark_gguf(gl);  // idempotent
+            const Ds41DsparkConfig cl = ds41_parse_dspark_config(gl, target);
+            check(cl.n_layer == 2 && cl.block_size == 5 && cl.has_confidence_head &&
+                      cl.target_layers == std::vector<int>({37, 38, 39}) &&
+                      cl.swiglu_clamp_exp == std::vector<float>({7.5f, 7.5f}) &&
+                      cl.swiglu_clamp_shexp == std::vector<float>({7.5f, 7.5f}),
+                  "deepseek41-dflash-draft parses scalar clamp (+ shexp inherit), nested KVs, and 1D/2D confidence head");
+            ds41_validate_dspark_schema(gl, cl);
+        }
+        {
+            GgufFile g_off = make_dflash_draft_mock(true);
+            g_off.kv["deepseek41-dflash-draft.dflash.dspark.confidence.enabled"].num = 0;
+            ds41_normalize_dspark_gguf(g_off);
+            check(!ds41_parse_dspark_config(g_off, target).has_confidence_head,
+                  "deepseek41-dflash-draft confidence.enabled=0 disables head even with tensor present");
+        }
+        {
+            GgufFile bad_alias = make_dflash_draft_mock(true);
+            bad_alias.kv["deepseek41-dflash-draft.target_layers"].arr = {36.0, 37.0, 38.0};
+            expect_throw([&] { ds41_normalize_dspark_gguf(bad_alias); },
+                         "rejects conflicting target_layers aliases in deepseek41-dflash-draft");
+        }
+        {
+            GgufFile bad_col = make_dflash_draft_mock(true);
+            const size_t kv_before = bad_col.kv.size();
+            bad_col.tensors["fc.weight"] = bad_col.tensors.at("dflash.fc.weight");
+            expect_throw([&] { ds41_normalize_dspark_gguf(bad_col); },
+                         "rejects duplicate tensor collision in deepseek41-dflash-draft");
+            check(bad_col.str("general.architecture") == "deepseek41-dflash-draft" && bad_col.kv.size() == kv_before,
+                  "failed deepseek41-dflash-draft normalization leaves GgufFile unmutated");
+        }
+        {
+            GgufFile bad_bias = make_dflash_draft_mock(true);
+            bad_bias.tensors["dflash.dspark.confidence.bias"].ne = {2u};
+            ds41_normalize_dspark_gguf(bad_bias);
+            const Ds41DsparkConfig cl = ds41_parse_dspark_config(bad_bias, target);
+            expect_throw([&] { ds41_validate_dspark_schema(bad_bias, cl); },
+                         "rejects conf_proj.bias with shape != {1}");
+        }
+        {
+            GgufFile bad_clamp = make_dflash_draft_mock(true);
+            bad_clamp.kv["deepseek41-dflash-draft.swiglu_clamp_exp"].num = 0.0;
+            ds41_normalize_dspark_gguf(bad_clamp);
+            expect_throw([&] { (void) ds41_parse_dspark_config(bad_clamp, target); },
+                         "rejects non-positive scalar swiglu_clamp_exp");
+        }
     }
 
     std::puts("ds41_dspark_schema: ok");
