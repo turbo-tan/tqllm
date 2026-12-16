@@ -29,7 +29,7 @@ constexpr int kDedupCols = 8, kDedupStride = 2 + 2 * kDedupCols;
 constexpr int kDedupGridGroups = 128;
 // u4h family members with a dedup kernel (k_expert_matvec_dedup / _dedup2)
 inline bool k_expert_dedup_fmt(int fmt) {
-    return fmt == 0 || fmt == 1 || fmt == 2 || (fmt >= 4 && fmt <= 7) || fmt == 10 || fmt == 12 || (fmt >= 13 && fmt <= 19);
+    return fmt == 0 || fmt == 1 || fmt == 2 || (fmt >= 4 && fmt <= 19);
 }
 void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const __half * x, __nv_bfloat16 * y,
                            int rows, int cols, const int * dmap, int groups, cudaStream_t stream);
@@ -85,6 +85,10 @@ void u4h_dense_tiled_dequant_h(int fmt, const uint8_t * w, const void * aux, __h
 bool u4h_pair_matvec_f32(int fmt, bool dt, const uint8_t * wa, const void * auxa, int rows_a, float * ya,
                          const uint8_t * wb, const void * auxb, int rows_b, float * yb,
                          const __half * xh, int k, int ncols, cudaStream_t);
+// Grouped NVF4T matvec across 4 disjoint slices of input `xh` ([ncols][ldx], group g at +g*x_stride) into
+// `y` ([ncols][ldy], group g at +g*y_stride) in one launch (supports ncols <= 32).
+bool u4h_group4_nvf4t_f32(const uint8_t * const * w, const void * const * aux, int rows, int k, int ncols,
+                          const __half * xh, int ldx, int x_stride, float * y, int ldy, int y_stride, cudaStream_t);
 int tiled_block_bytes(int fmt);  // code bytes per 32 weights of a tileable u4h format, else 0
 void tile_expert_rows(const char * src, char * dst, int rows, int k, int bpb);
 // the same layout in place on the device for `count` experts stored back to back (rows x k each, data only)
@@ -346,7 +350,8 @@ void tqt_dequant_i8(const uint8_t * w, const __half * sc, int8_t * out, float * 
 // NVFP4 (modelopt, Qwen3.8-Flash-Next experts): codes [rows][k / 2] (E2M1, low nibble = even column), E4M3 scale per
 // 16 [rows][k / 16], FP32 global scale. x: [ncols][k] BF16 -> y: [ncols][rows] FP32. Reference kernel (not tuned).
 // NVF4 (q4.cpp layout) rows [row0, row0 + nrows) -> FP16 [nrows][k]
-void nvf4_dequant_h(const uint8_t * w, const void * aux, __half * out, int row0, int nrows, int k, cudaStream_t);
+void nvf4_dequant_h(const uint8_t * w, const void * aux, __half * out, int row0, int nrows, int k, cudaStream_t, bool tiled = false);
+void nvf4_quantize_h(const __half * w, int rows, int k, uint8_t * codes, void * aux, cudaStream_t);
 void nvfp4_matvec(const uint8_t * w, const uint8_t * sc, float gscale, const __nv_bfloat16 * x, float * y, int rows,
                   int k, int ncols, cudaStream_t);
 void tq4_rotate_h(const __nv_bfloat16 * x, __half * xh, int k, int ncols, cudaStream_t);

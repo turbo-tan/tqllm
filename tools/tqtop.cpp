@@ -11,7 +11,7 @@
 
 #include "src/core/gguf.hpp"
 #include "third_party/nlohmann/json.hpp"
-#include "jinja_template.hpp"
+#include "chat_renderer.hpp"
 
 #include <algorithm>
 #include <cuda_runtime.h>
@@ -45,22 +45,23 @@ int main(int argc, char ** argv) {
         }
         if (model.empty()) throw std::invalid_argument("--model is required");
 
+        tqllm::Tokenizer tok;  // before the template: bos_token / eos_token are its BOS / EOS text, as tqserve renders
+        tok.load(model);
         std::string text = prompt;
         if (use_template) {
             const auto g = tqllm::gguf_open(model);
             const auto it = g.kv.find("tokenizer.chat_template");
             if (it == g.kv.end()) throw std::runtime_error("no tokenizer.chat_template in " + model + " (use --no-template)");
-            tqserve::JinjaTemplate tpl(it->second.str);
+            const auto render = tqserve::model_chat_renderer(it->second.str, tok);
             tqllm::Json role; role.kind = tqllm::Json::String; role.str = "user";
             tqllm::Json content; content.kind = tqllm::Json::String; content.str = prompt;
             tqllm::Json m; m.kind = tqllm::Json::Object; m.obj = {{"role", role}, {"content", content}};
             tqllm::Json msgs; msgs.kind = tqllm::Json::Array; msgs.arr.push_back(std::move(m));
-            text = tpl.render(msgs, nullptr, true, nullptr);
+            tqllm::Json kw; kw.kind = tqllm::Json::Object;
+            text = render(msgs, nullptr, kw);
         }
         text += prefix;
 
-        tqllm::Tokenizer tok;
-        tok.load(model);
         tqllm::Model mdl(model, model, context, 1, engine);
         mdl.set_full_logits(true);
         const std::vector<uint32_t> ids = tok.encode(text);

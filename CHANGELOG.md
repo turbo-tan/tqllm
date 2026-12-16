@@ -3,7 +3,7 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
-## Unreleased
+## 3.3.0 (2026-12-17)
 
 ### New
 - DeepSeek-V4.1-Flash (`deepseek41`, `1017` and `1214` checkpoints): native CUDA + CPU-reference engine supporting
@@ -14,13 +14,42 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   input-provenance special-token protection. 2× RTX 3090 (7,918-token prompt, 400K ctx, 128 greedy tokens, converged
   medians): `1017 UD-IQ1_S` 8.09 s prefill / 62.2 tok/s decode; `1017 EXL3 2.68bpw` 10.99–11.29 s / 31.5–33.4 tok/s;
   `1214 UD-IQ2_XXS` (+ DSpark BF16) 10.06–10.54 s / 43.1–44.5 tok/s; `1214 EXL3 2.9bpw` 11.41–11.80 s / 32.4–34.1 tok/s.
-  Docs: `docs/models/deepseek41.md`.
+  Docs: `docs/models/deepseek41.md`. Engine by @fdematos (#233). Our check on 2x RTX 3090 (8,318-token prompt,
+  `--context 409600`, 128 greedy tokens, medians of passes 6-8): GSQ-RCO-IQ1_M 880 tok/s prefill / 36.2 tok/s decode,
+  UD-IQ2_XXS 494 / 19.4.
+- `--drafter auto|dflash2|mtp` (default `auto`) for Qwen4-35B-A3B: greedy requests draft with DFlash2, sampled ones
+  with the model's MTP head; the DFlash2 file is found next to the model or downloaded once into the cache (not on
+  Windows). One RTX 3090, UD-IQ4_XS: HumanEval+ coding decode 638 tok/s (pass 93.3 %), greedy 312 tok/s, sampled
+  (temp 1.0) 238 tok/s.
+- Coupled sampling: sampled MTP decode with `--draft-vocab 40960` 243 tok/s on one RTX 3090 (was 181), greedy
+  unchanged, speculation stays exact.
+- Auto K/V: with no K/V flag Qwen4 picks q8 K/V on the device when it fits (`-ctk q8_0 -ctv q8_0` is honoured again).
+- Vulkan Qwen4-35B-A3B: QSA sparse attention past the 2,051-position indexer, so the RX 580 8 GB runs 128K context
+  with DFlash2 (drafts exact, 30K-token recall correct).
+- tqChat: an html block in a reply (```html / ```htm or a whole `<!DOCTYPE html>` document) shows as a file card with
+  its title, size and line count and Play (opens the preview), Show code and Download (`<title>.html`) buttons; while
+  the block streams the card shows `writing...` and a live line count. A block the reply never closed (Stop, max
+  tokens, lost connection) shows as `incomplete` with "Download partial", and a lost-connection note stays out of the
+  file. Settings > Generation > Display "Show html as
+  file card" (on by default) turns it off. Copy, regenerate and the conversation sent to the model keep the original
+  text.
+- tqChat: the stats chip under each reply also shows the model name the server reported and the total time.
 
 ### Fixed
+- Flash-Next prefill and memory planning (@jajmangold, #210-#222): a plan short of memory moves kept conversations'
+  K/V instead of failing, `--prefill-chunk` below 2048 works, the plans count only the buffers they use, `--split
+  layer` plans each rank's own K/V, a reply's K/V grows while it is written (`TQFN_KV_GROW_REPLY`), and a cancelled
+  request stops decoding.
+- `--exact`: DFlash2 greedy gives the same text on every server start and request (host K/V gather and the prefill
+  plan follow claim order); 10K-token prompts prefill faster (1.60 s, was 2.06 s).
+- Tesla V100 (sm_70): the q5_0 format test no longer aborts, and long prompts fit on one 16 GB card with prompt reuse.
+- #203 `--split layer` ranks refuse a request together instead of hanging; #223 FITQ MTP router and >8192-column
+  matrices; #224 `TQFN_KV_HOST=auto` was read as off; #225 RCO GGUF shards load directly (`--model <shard>.gguf`);
+  #226 Qwen4 prefill plan short after kept K/V growth.
 - Flash-Next (Qwen4 and the other Flash-Next models) ignored `presence_penalty` (request field and
   `--presence-penalty`): the sampler now subtracts it from every candidate seen in the last 64 output tokens, as the other
   engines do, drafts of the verify block included, so speculative decoding stays exact. `TQFN_PRESENCE_LASTN=0` uses the
-  whole output instead.
+  whole output instead. (@Scoobylolo, #209)
 - FITQ: allow full-row `rot_in = 8192` (`rot_in_log2 <= 13`) to match the existing `cols <= 8192` A8 kernel width cap,
   unblocking FITQ packs that quantize `[256, 8192]` MTP hyper-connection projections with 8192-wide input rotations.
 

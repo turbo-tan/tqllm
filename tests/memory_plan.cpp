@@ -219,6 +219,25 @@ int main() {
               "unified shrink: new slot counts stripped seq_fixed once");
     }
 
+    // V100 16 GB DFlash2 slots=auto reserve + REAP-128E full residency:
+    // On .77 V100 (11,606 MiB free before banks, 46.3 MiB/slot for TQ_XS-v2 FNT-512), 512 MiB keep picked 239/256 slots
+    // and OOMed on short DFlash2 prompts; dflash=true reserves 864 MiB (-> 232/256 slots), while REAP-128E keeps 128/128.
+    {
+        MemShape q4_256; q4_256.attention_layers = 10; q4_256.kv_heads = 2; q4_256.head_dim = 256; q4_256.index_dim = 128;
+        q4_256.experts = 256; q4_256.topk = 8;
+        MemShape q4_128 = q4_256; q4_128.experts = 128;
+        const size_t fnt_slot = mb(46.3);
+        MemRun r_mtp; r_mtp.context = 65536; r_mtp.kv_host = true; r_mtp.small_card = true;
+        MemRun r_dfl = r_mtp; r_dfl.dflash = true;
+        const SlotPlan p256_mtp = auto_slot_plan(q4_256, r_mtp, mb(11606), fnt_slot, 0);
+        const SlotPlan p256_dfl = auto_slot_plan(q4_256, r_dfl, mb(11606), fnt_slot, 0);
+        const SlotPlan p128_dfl = auto_slot_plan(q4_128, r_dfl, mb(11606), fnt_slot, 0);
+        check(p256_mtp.keep == 512 * kMiB && p256_dfl.keep == 864 * kMiB && p256_dfl.slots <= 232 && p256_dfl.slots < p256_mtp.slots,
+              "V100 16 GB DFlash2 slots=auto reserves 864 MiB and drops 256E slots to leave room for verify buffers");
+        check(p128_dfl.slots == 128 && p128_dfl.drafts == 7,
+              "V100 16 GB REAP-128E fits 128/128 resident experts with >4.8 GiB headroom even with DFlash2 reserve");
+    }
+
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

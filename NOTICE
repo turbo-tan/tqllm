@@ -5,6 +5,12 @@ TQ4, TQ_XS to TQ_L), TqCache and TQueue. The TurboQuant method itself (arXiv 250
 quantization) is Google Research's work; the TQ weight formats apply its transform-quantization ideas to model weights.
 Redistributions must keep this notice (Apache License 2.0, section 4(d)).
 
+Credit: if you build on tqLLM and publish an improvement or a result based on it (a fork, a port of its kernels, formats
+or decoding methods into another engine, a model or benchmark built on it), post the credit on X naming tqLLM and
+tagging @coffeecup2020 (https://x.com/coffeecup2020), with a link to https://github.com/turbo-tan/tqllm. Work that drops
+this notice or presents tqLLM's work as its own is not merged, listed or supported by the tqLLM project. Policy:
+AGENTS.md, "Credit when you build on tqLLM".
+
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This product includes third-party code under its own licence:

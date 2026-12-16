@@ -59,9 +59,11 @@ void moe_dedup_maps(const int * ids, const int * slot_of, int count, int topk, i
 // Build per-slot assignment lists [experts][cap] and per-slot counts [experts] on device (zero host sync).
 void moe_group_slots(const int * slots, int count, int experts, int cap, int * counts, int * groups, cudaStream_t stream);
 // moe_topk (scale, n tokens of e <= 256 logits + the shared logit) then moe_dedup_maps(ids, slot_of, n * k, k, ...) in one
-// launch, the same outputs; false (nothing launched) outside its shapes
+// launch, the same outputs; false (nothing launched) outside its shapes. tail_r > 0: moe_tail_skip(tail_r, renorm) runs
+// between the top-k and the maps, as the separate launches do
 bool moe_topk_dedup(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, int n, float scale,
-                    const int * slot_of, int * slots, int * gu, int * dn, int groups, cudaStream_t stream);
+                    const int * slot_of, int * slots, int * gu, int * dn, int groups, cudaStream_t stream, int tail_r = 0,
+                    bool renorm = false);
 // Expert parallelism over two ranks (rank r owns the experts e with e % 2 == r; every rank keeps every expert resident).
 // Per layer a rank runs one expert launch over its own A assignments followed by the peer's Ap (inputs: its own rows, then
 // the peer's). An own assignment of a peer-owned expert goes to the peer when it is among the first `cap` such assignments

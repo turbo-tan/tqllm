@@ -8,12 +8,18 @@ layout(std430, binding = 0) readonly buffer Q { float q[]; };
 layout(std430, binding = 1) readonly buffer P { float part[]; };
 layout(std430, binding = 2) writeonly buffer O { float o[]; };
 layout(std430, binding = 3) readonly buffer Step { uint token; uint pos; } s;
+#ifdef QSA
+layout(push_constant) uniform Push { uint heads, hd, q_stride, chunks, width; } p;  // chunks of min(pos + 1, width) entries
+#define ENTRIES min(s.pos + 1u, p.width)
+#else
 layout(push_constant) uniform Push { uint heads, hd, q_stride, chunks; } p;
+#define ENTRIES (s.pos + 1u)
+#endif
 const uint CHUNK = 128u;
 void main() {
     const uint h = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
     if (t >= p.hd) return;
-    const uint used = s.pos / CHUNK + 1u;
+    const uint used = (ENTRIES - 1u) / CHUNK + 1u;
     float M = -1.0 / 0.0;
     for (uint c = 0u; c < used; ++c) M = max(M, part[(h * p.chunks + c) * (2u + p.hd)]);
     float l = 0.0, acc = 0.0;

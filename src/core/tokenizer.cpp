@@ -208,6 +208,10 @@ std::vector<std::string> Tokenizer::pretokenize_o200k(const std::string & text) 
     return out;
 }
 
+// DeepSeek-V4.1 (`joyai-llm`): Sequence of three Isolated regex splits:
+//   1. \p{N}{1,3}
+//   2. [\u4E00-\u9FA5\u3040-\u309F\u30A0-\u30FF]+ (CJK / Hiragana / Katakana runs)
+//   3. [ascii punct][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ |  ?[\p{P}\p{S}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
 uint8_t Tokenizer::category(uint32_t cp) const {
     auto it=std::upper_bound(unicode_ranges_.begin(),unicode_ranges_.end(),cp,[](uint32_t x,const auto & r){return x<std::get<0>(r);});
     if (it==unicode_ranges_.begin()) return 0;

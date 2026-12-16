@@ -86,7 +86,7 @@ jobs:
       - name: Browser regression gate (no model or GPU)
         run: |
           docker run --rm --ipc=host -v "$PWD:/w" -w /w mcr.microsoft.com/playwright/python:v1.64.0-noble bash -c \
-            "pip install -q --break-system-packages playwright==1.64.0 && python3 tests/test_monitor_ui.py --binary build-monitor/test-monitor --output build-monitor/monitor-artifacts"
+            "pip install -q --break-system-packages playwright==1.64.0 && python3 tests/test_monitor_ui.py --binary build-monitor/test-monitor --output build-monitor/monitor-artifacts && python3 tests/test_chat_ui.py --binary build-monitor/test-monitor --output build-monitor/monitor-artifacts"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

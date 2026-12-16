@@ -314,7 +314,7 @@ inline void make_host_gather(const Checkpoint & checkpoint, int layer) {
     const size_t k_row = kvf.key_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
     const size_t v_row = kvf.value_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
     PersistentAlloc keep;
-    gather = std::make_unique<tqllm_cuda::QsaGather>(std::max(checkpoint.rt.kv_capacity, checkpoint.rt.kv_capacity_full) + 8, k_row, v_row, 16384, 8 * (2048 + 4 - 1),
+    gather = std::make_unique<tqllm_cuda::QsaGather>(std::max(checkpoint.rt.kv_capacity, checkpoint.rt.kv_capacity_full) + 8, k_row, v_row, 16384, 64 * (2048 + 4 - 1),
                                                      layer < checkpoint.trunk_state_slots());  // the MTP layer's (index trunk_state_slots) keeps its own
 }
 // pre: q (with gate), k, v of this sequence's rows projected for a whole batch; raw_out: write the attention output
@@ -397,8 +397,9 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                          const bool allow_vmm = kv_host_enabled(&checkpoint) &&
                                                 tqllm::flashnext::kv_vmm_pages(tqllm::has_mma_m16n8(), max_rows, kv_keep, world,
                                                                                checkpoint.run.parallel && checkpoint.run.prompt_cache);
-                         carry->k = std::make_unique<KvBuf>(size_t(cap) * k_row_bytes, most_k, allow_vmm);
-                         carry->v = std::make_unique<KvBuf>(size_t(cap) * v_row_bytes, most_v, allow_vmm); }
+                         const size_t init_dev_rows = allow_vmm ? std::min<size_t>(size_t(cap), 2 * kv_keep + 32768) : size_t(cap);
+                         carry->k = std::make_unique<KvBuf>(size_t(cap) * k_row_bytes, most_k, allow_vmm, init_dev_rows * k_row_bytes);
+                         carry->v = std::make_unique<KvBuf>(size_t(cap) * v_row_bytes, most_v, allow_vmm, init_dev_rows * v_row_bytes); }
         if (quant_kv) {
             if (!carry->dense_k && pos < sparse_from_approx + 64) {
                 PersistentAlloc keep;
@@ -418,6 +419,10 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     __nv_bfloat16 * prep_kc = carry ? (quant_kv ? nullptr : carry->k->p) : nullptr;
     __nv_bfloat16 * prep_vc = carry ? (quant_kv ? nullptr : carry->v->p) : nullptr;
     const int tail_end = carry ? std::min(cap, d_pos ? std::max(pos + n, d_pos_max) : (pos + n)) : 0;
+    if (carry && carry->k->vmm && n >= 64 && !d_par && !d_pos) {
+        carry->k->ensure_range_on_device(k_row_bytes, pos, tail_end, carry->len);
+        carry->v->ensure_range_on_device(v_row_bytes, pos, tail_end, carry->len);
+    }
     const bool tail_dev = carry && carry->k->range_on_device(k_row_bytes, pos, tail_end) &&
                           carry->v->range_on_device(v_row_bytes, pos, tail_end);
     Device<__nv_bfloat16> kb(quant_kv || !(carry && !fixtures && n < 64 && tail_dev) ? k.count : 1);
@@ -459,8 +464,8 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
             tqllm_cuda::qsa_quantize_kv(kb.p, vb.p, carry->k->p, carry->v->p, kvheads, dim, n, pos, k_kind, v_kind, nullptr, d_pos,
                                         dk, dv, carry->dense_cap);
         } else if (!prep) {
-            ck(cudaMemcpyAsync(carry->k->p + size_t(pos) * row, kb.p, kb.count * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, nullptr));
-            ck(cudaMemcpyAsync(carry->v->p + size_t(pos) * row, vb.p, vb.count * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, nullptr));
+            ck(cudaMemcpyAsync(carry->k->p + size_t(pos) * row, kb.p, kb.count * sizeof(__nv_bfloat16), cudaMemcpyDefault, nullptr));
+            ck(cudaMemcpyAsync(carry->v->p + size_t(pos) * row, vb.p, vb.count * sizeof(__nv_bfloat16), cudaMemcpyDefault, nullptr));
         }
         // QSA (the model's own long-context attention): every token's indexer key is kept; once the context passes the
         // indexer budget each query attends to its top-k selected positions (dense attention is the same below it)
@@ -529,14 +534,23 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                                       (d_pos ? d_pos_max : pos) + (d_par ? n : (q0 + 1)), heads, kvheads, dim};
                 ArenaMark block_scratch;
                 std::unique_ptr<Device<float>> sc, inv;
-                const bool tc_qsa = tqllm_cuda::qsa_tc_ok(heads, kvheads, dim) && (!carry->k->vmm || !carry->k->any_host());
+                const bool any_host_kv = carry->k->vmm && (carry->k->any_host() || carry->v->any_host());
+                // the kernel follows the buffer kind, not where its pages sit now (free memory decides that): a VMM buffer
+                // (TQFN_KV_HOST) always reads per query, so in place, gathered or a mix give the same bits (kv_reads_per_query)
+                att.any_host = tqllm::flashnext::kv_reads_per_query(carry->k->vmm);
+                const bool tc_qsa = tqllm_cuda::qsa_tc_ok(heads, kvheads, dim);
                 if (nb >= 32 && !tc_qsa) {  // grouped scalar kernel needs scores/inv; TC QSA fuses softmax online
                     sc = std::make_unique<Device<float>>(size_t(nb) * heads * sel.width); inv = std::make_unique<Device<float>>(size_t(nb) * heads);
                     att.scores = sc->p; att.inv = inv->p;
                 }
                 // part of this layer's K/V in host memory (TQFN_KV_HOST): the selected rows go to one compact device copy
-                // first (read once, wide loads), then the attention reads that copy with the same rows in the same order
-                if (nb < 32 && carry->k->vmm && (carry->k->any_host() || carry->v->any_host())) {
+                // first (read once, wide loads, cached in HBM2), then attention reads that copy at full device speed. A prompt
+                // slice gathers only when a cell it can read is on the host (the unwritten tail of a VMM buffer starts there):
+                // in place, each query's result does not depend on the slice around it (prefill_gathers)
+                const int reach = pos + q0 + nb;
+                const bool host_in_reach = any_host_kv && !(carry->k->range_on_device(k_row_bytes, 0, reach) &&
+                                                            carry->v->range_on_device(v_row_bytes, 0, reach));
+                if (any_host_kv && (nb < 32 || (!d_pos && !d_par && tqllm::flashnext::prefill_gathers(host_in_reach)))) {
                     static std::vector<uint64_t> epochs;
                     if (size_t(sl) >= epochs.size()) epochs.resize(size_t(sl) + 1, 0);
                     // made whenever missing, outside graph capture: a VMM buffer's unwritten tail starts on the host, so a
@@ -554,10 +568,35 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                     if (!d_pos && epochs[size_t(sl)] != checkpoint.rt.kv_epoch) gather->reset_cache(carry->k->p, nullptr);
                     epochs[size_t(sl)] = checkpoint.rt.kv_epoch;
                     const int host_cells = std::max(carry->k->host_rows(k_row_bytes), carry->v->host_rows(v_row_bytes));
-                    gather->run(sel.positions, sel.valid, nb, sel.width, (d_pos ? d_pos_max : pos) + (d_par ? n : (q0 + 1)),
-                                carry->k->p, carry->v->p, nullptr, host_cells, written_from, d_pos, d_par ? n : 1);
-                    att.keys = gather->keys(); att.values = gather->values(); att.positions = gather->positions();
-                    att.first_cells = nb * sel.width + 1;  // renumbered cells all lie below this; the causal cut is already applied
+                    if (nb < 32) {
+                        gather->run(sel.positions, sel.valid, nb, sel.width, (d_pos ? d_pos_max : pos) + (d_par ? n : (q0 + 1)),
+                                    carry->k->p, carry->v->p, nullptr, host_cells, written_from, d_pos, d_par ? n : 1);
+                        att.keys = gather->keys(); att.values = gather->values(); att.positions = gather->positions();
+                        att.first_cells = nb * sel.width + 1;  // renumbered cells all lie below this; the causal cut is already applied
+                        att.any_host = false;
+                        kvf.attend_selected(att);
+                        continue;
+                    }
+                    for (int s0 = 0; s0 < nb;) {
+                        const int sn = tqllm::flashnext::qsa_host_gather_slice(nb - s0);
+                        gather->run(sel.positions + size_t(s0) * sel.width, sel.valid + size_t(s0) * sel.width, sn, sel.width,
+                                    pos + q0 + s0 + 1, carry->k->p, carry->v->p, nullptr, host_cells, written_from, nullptr, 1);
+                        tqllm::KvSelected sub = att;
+                        sub.keys = gather->keys();
+                        sub.values = gather->values();
+                        sub.query = qp + size_t(s0) * heads * dim;
+                        sub.output = op + size_t(s0) * heads * dim;
+                        sub.positions = gather->positions();
+                        sub.valid = sel.valid + size_t(s0) * sel.width;
+                        sub.tokens = sn;
+                        sub.first_cells = sn * sel.width + 1;
+                        sub.any_host = att.any_host;  // the per-query kernel, as in place
+                        if (sc) sub.scores = sc->p + size_t(s0) * heads * sel.width;
+                        if (inv) sub.inv = inv->p + size_t(s0) * heads;
+                        kvf.attend_selected(sub);
+                        s0 += sn;
+                    }
+                    continue;
                 }
                 kvf.attend_selected(att);
             }

@@ -1,7 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// gdn_delta.comp over n consecutive tokens: each state row stays in registers across the tokens (f [n][width],
+// gdn_delta.comp over n consecutive tokens: each state row stays in scalar VGPRs across the tokens (f [n][width],
 // alpha / beta [n][vh], out [n][vh][dv]); per token the same arithmetic as the one-token kernel.
+// Fast scalar-register specialization for p.rows == 4 (eliminates dynamic sr[] indexing / register spill on RADV).
 #include "common.glsl"
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer F { float f[]; };
@@ -14,9 +15,48 @@ layout(std430, binding = 6) writeonly buffer O { float o[]; };
 layout(push_constant) uniform Push { uint kh, vh, dk, dv, rows, n, width; } p;
 shared float red[8];
 const uint PER = 2u;
+
 void main() {
     const uint h = gl_WorkGroupID.x, r0 = gl_WorkGroupID.y * p.rows, t = gl_LocalInvocationID.x, nl = gl_WorkGroupSize.x;
     const uint qo = (h % p.kh) * p.dk, ko = (p.kh + h % p.kh) * p.dk, vo = 2u * p.kh * p.dk + h * p.dv;
+    if (p.rows == 4u && r0 + 4u <= p.dv) {
+        const uint sb0 = (h * p.dv + r0) * p.dk + t;
+        float s00 = state[sb0],              s01 = state[sb0 + nl];
+        float s10 = state[sb0 + p.dk],       s11 = state[sb0 + p.dk + nl];
+        float s20 = state[sb0 + 2u * p.dk],  s21 = state[sb0 + 2u * p.dk + nl];
+        float s30 = state[sb0 + 3u * p.dk],  s31 = state[sb0 + 3u * p.dk + nl];
+        const float ah = a[h], dbh = dt_bias[h];
+        for (uint k = 0u; k < p.n; ++k) {
+            const float dt = alpha[k * p.vh + h] + dbh;
+            const float softplus = max(dt, 0.0) + log(1.0 + exp(-abs(dt)));
+            const float decay = exp(softplus * ah), b = sigmoid(beta[k * p.vh + h]);
+            const uint fb = k * p.width;
+            const float kr0 = f[fb + ko + t], kr1 = f[fb + ko + t + nl];
+            const float qr0 = f[fb + qo + t], qr1 = f[fb + qo + t + nl];
+            const uint ob = (k * p.vh + h) * p.dv + r0;
+#define GDN_ROW(sA, sB, ri) \
+            { \
+                sA *= decay; sB *= decay; \
+                float kd = fma(sB, kr1, sA * kr0); \
+                float kdot; WG_SUM(kd, red, kdot); \
+                const float delta = (f[fb + vo + r0 + (ri)] - kdot) * b; \
+                sA = fma(delta, kr0, sA); sB = fma(delta, kr1, sB); \
+                float od = fma(sB, qr1, sA * qr0); \
+                float out_r; WG_SUM(od, red, out_r); \
+                if (t == 0u) o[ob + (ri)] = out_r; \
+            }
+            GDN_ROW(s00, s01, 0u);
+            GDN_ROW(s10, s11, 1u);
+            GDN_ROW(s20, s21, 2u);
+            GDN_ROW(s30, s31, 3u);
+#undef GDN_ROW
+        }
+        state[sb0] = s00;              state[sb0 + nl] = s01;
+        state[sb0 + p.dk] = s10;       state[sb0 + p.dk + nl] = s11;
+        state[sb0 + 2u * p.dk] = s20;  state[sb0 + 2u * p.dk + nl] = s21;
+        state[sb0 + 3u * p.dk] = s30;  state[sb0 + 3u * p.dk + nl] = s31;
+        return;
+    }
     const uint rend = min(r0 + p.rows, p.dv);
     float sr[8][PER];  // rows <= 8
     for (uint r = r0; r < rend; ++r)

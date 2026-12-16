@@ -1,4 +1,5 @@
 #include "tokenizer_path.hpp"
+#include "auto_drafter.hpp"
 #include "serve/http.hpp"
 #include "serve/monitor_server.hpp"
 #include "serve/scheduler.hpp"
@@ -8,7 +9,7 @@
 #include "serve/session.hpp"
 #include "serve/api_adapters.hpp"
 #include "serve/stream_heartbeat.hpp"
-#include "serve/jinja_template.hpp"
+#include "serve/chat_renderer.hpp"
 #include "serve/embeddings.hpp"
 #include "serve/cuda_health.hpp"
 #include "gguf.hpp"
@@ -171,6 +172,10 @@ void usage() {
                  "[--monitor-port N (optional separate dashboard port; default: API port)] [--repeat-limit N (default 256, 0 off)] [--idle-exit-seconds N (default 0, off)] [--peer http://HOST:PORT ...] [--state-listen HOST:PORT] [--state-peer HOST:PORT ...] [--list-kv] [--list-flags]\n"
               << tqllm::engine_options_usage()
               << "  GET /admin/slots: allocated / active limit / busy / queued; POST /admin/slots {\"slots\": k}: live parallelism (np > 1)\n"
+                 "  --drafter auto|dflash2|mtp: Qwen4-35B-A3B, one user (default auto): auto loads DFlash2 (next to the model or\n"
+                 "    downloaded once) and the MTP head, greedy requests draft with DFlash2, sampled ones with MTP; dflash2 = DFlash2\n"
+                 "    only; mtp = MTP head only (same as --no-auto-draft)\n"
+                 "  --no-auto-draft: do not attach the default drafter (= --drafter mtp)\n"
                  "  --np N: serve N requests concurrently (batched verify; drafts with -md, else one token per step); --context is split evenly across them\n"
                  "  --idle-exit-seconds N: exit cleanly after N seconds with no request in flight (0 = disabled; frees VRAM in on-demand setups)\n"
                  "  --peer URL (repeatable): other tqserve boxes with the same model; each chat request goes to the box expected to\n"
@@ -442,6 +447,8 @@ int main(int argc, char ** argv) {
     std::string template_file, template_kwargs_text;
     int image_min_tokens = -1, image_max_tokens = -1;
     tqllm::EngineOptions engine;
+    bool no_auto_draft = false;  // --no-auto-draft / --drafter mtp: never attach the default drafter (auto_drafter.hpp)
+    bool drafter_keep_mtp = true;  // --drafter auto (default): the MTP head stays loaded beside the default DFlash2
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -509,6 +516,12 @@ int main(int argc, char ** argv) {
             else if (arg == "--repeat-penalty") tqserve::sampling_defaults().repeat_penalty = std::stof(value());
             else if (arg == "--frequency-penalty") tqserve::sampling_defaults().frequency_penalty = std::stof(value());
             else if (arg == "--np") np = static_cast<uint32_t>(std::stoul(value()));
+            else if (arg == "--no-auto-draft") no_auto_draft = true;
+            else if (arg == "--drafter") {
+                const std::string v = value();
+                if (v == "mtp") no_auto_draft = true; else if (v == "dflash2") drafter_keep_mtp = false;
+                else if (v != "auto") { std::cerr << "--drafter: auto, dflash2 or mtp\n"; return 2; }
+            }
             else if (arg == "--mmproj") mmproj = value();
             else if (arg == "--image-min-tokens") image_min_tokens = std::stoi(value());
             else if (arg == "--image-max-tokens") image_max_tokens = std::stoi(value());
@@ -620,6 +633,26 @@ int main(int argc, char ** argv) {
         mallopt(M_MMAP_THRESHOLD, 1 << 30);
         mallopt(M_TRIM_THRESHOLD, 1 << 30);
 #endif
+        const bool is_gguf = model_path.size() > 5 && model_path.compare(model_path.size() - 5, 5, ".gguf") == 0;
+        // header first; only a tqSense file needs the tensor table here (an RCO type-42 GGUF has none of its keys, #225)
+        std::unique_ptr<tqllm::GgufFile> gf_opt;
+        bool is_tqsense_file = false;
+        if (is_gguf) {
+            const auto hdr = tqllm::gguf_open(model_path, tqllm::GgufDialect::Metadata);
+            is_tqsense_file = tqllm::is_tqsense(hdr);
+            if (is_tqsense_file) gf_opt = std::make_unique<tqllm::GgufFile>(tqllm::gguf_open(model_path));
+            const std::string arch = hdr.has("general.architecture") ? hdr.str("general.architecture") : std::string{};
+            if (tqllm::auto_drafter_wanted(arch, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np,
+                                           tqllm::fitq::is_fitq_source(model_path))) {
+                const auto & f = *tqllm::auto_drafter_for(arch);
+                if (auto d = tqllm::auto_drafter_path(model_path, f); !d.empty()) {
+                    engine.draft_model = d;
+                    engine.draft_keep_mtp = drafter_keep_mtp;
+                    std::cerr << "tqserve: drafting with DFlash2 " << d << (drafter_keep_mtp ? " for greedy requests, the MTP head for sampled ones" : "")
+                              << " (--drafter auto|dflash2|mtp to change)\n";
+                }
+            }
+        }
 #if TQLLM_WITH_CUDA
         {  // GPU memory shared with the CPU (GB10): refuse a load that cannot fit beside another model process (.44, 11-08)
             int dev = 0, integrated = 0;
@@ -637,10 +670,8 @@ int main(int argc, char ** argv) {
         // a tqSense file's modes; its embedding modes allocate after the chat engine's memory fit (their add-ons in BF16,
         // the dequantised weight scratch and one pass of activations), so the fit leaves that much free on top of -fitt
         std::vector<tqllm::TqSenseMode> tq_modes;
-        if (model_path.size() > 5 && model_path.compare(model_path.size() - 5, 5, ".gguf") == 0) {
-            // header first: only a tqSense file needs the tensor table (an RCO type-42 GGUF has none of its keys, #225)
-            const auto gf = tqllm::is_tqsense(tqllm::gguf_open(model_path, tqllm::GgufDialect::Metadata))
-                                ? tqllm::gguf_open(model_path) : tqllm::GgufFile{};
+        if (is_tqsense_file) {
+            const auto & gf = *gf_opt;
             tq_modes = tqllm::tqsense_modes(gf);
             uint64_t bytes = 0;
             for (const auto & m : tq_modes) {
@@ -929,10 +960,7 @@ int main(int argc, char ** argv) {
             std::cerr << "tqserve: no chat template in the model (GGUF tokenizer.chat_template or <model-dir>/chat_template.jinja); using the native Qwen layout\n";
         } else {
             try {
-                auto tpl = std::make_shared<tqserve::JinjaTemplate>(src);
-                renderer = [tpl](const tqllm::Json & messages, const tqllm::Json * tools, const tqllm::Json & kwargs) {
-                    return tpl->render_parts(messages, tools, true, &kwargs, "", "", /*mark_input=*/true);
-                };
+                renderer = tqserve::model_chat_parts_renderer(src, tokenizer);
             } catch (const std::exception & e) { std::cerr << "tqserve: chat template: " << e.what() << "\n"; return 2; }
             if (!template_kwargs_text.empty()) {
                 try { default_kwargs = tqllm::parse_json(template_kwargs_text); } catch (const std::exception & e) { std::cerr << "tqserve: --chat-template-kwargs: " << e.what() << "\n"; return 2; }
@@ -944,6 +972,16 @@ int main(int argc, char ** argv) {
             if (te.verbatim && !tqserve::serve_options().keep_high) {
                 tqserve::serve_options().verbatim_effort = true;
                 if (!effort_set) effort = te.default_effort;
+            }
+            // Match Hugging Face / vLLM / llama.cpp defaults when --reasoning is not passed explicitly: templates
+            // with <think> or enable_thinking think by default unless a request disables it.
+            if (!reasoning_set &&
+                (src.find("enable_thinking") != std::string::npos || src.find("<think>") != std::string::npos || template_effort)) {
+                reasoning = true;
+                tqserve::serve_options().tools_effort_low =  // agent requests (tools) think briefly
+                    tqserve::tools_effort_low_by_default(reasoning_set, effort_set);
+                std::cerr << "tqserve: thinking on by the template's default; requests with tools: effort low unless they name one"
+                             " (--reasoning on|off to set it for all)\n";
             }
         }
     }
@@ -1216,18 +1254,8 @@ int main(int argc, char ** argv) {
                 }
                 if (monitor && parsed.ok) parsed.observation = monitor->begin();
                 if (!adapt_error.empty()) { parsed.ok = false; parsed.error = adapt_error; }
-                if (parsed.ok && parsed.thinking) {
-                    if (!parsed.budget_set) parsed.thinking_budget = thinking_budget;
-                    if (!parsed.message_set) parsed.budget_message = budget_message;
-                    if (parsed.thinking_budget > 0 && answer_reserve > 0) {  // keep room for the answer after the thinking budget
-                        const uint64_t want = static_cast<uint64_t>(parsed.thinking_budget) + answer_reserve;
-                        if (parsed.max_tokens < want) parsed.max_tokens = static_cast<uint32_t>(std::min<uint64_t>(want, 0xFFFFFFFFull));
-                    }
-                    if (parsed.thinking_budget == 0) {  // budget 0: end thinking immediately (llama.cpp): force message + end tag
-                        parsed.prompt_text += parsed.budget_message + tqserve::serve_options().think_close;
-                        parsed.thinking = false;
-                    }
-                }
+                if (parsed.ok && parsed.thinking)
+                    tqserve::resolve_thinking_budget(parsed, thinking_budget, budget_message, answer_reserve);
                 // --prompt-cache on (or not given: an engine may keep the cache by default, Flash-Next does), after a chat reply: the
                 // engine may prefill the reply as the client will return it while the server is idle (Engine::prefill_ahead; an
                 // engine that keeps no cache returns at once). Not for tool calls (the next request follows at once) or image prompts.
@@ -1319,6 +1347,7 @@ int main(int argc, char ** argv) {
                                 more.draft_n += first.draft_n;
                                 more.draft_accepted += first.draft_accepted;
                                 more.prompt_tokens = first.prompt_tokens;
+                                more.cached_tokens = first.cached_tokens;
                                 w2.close(more);
                             }
                             }

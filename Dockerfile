@@ -22,7 +22,7 @@ RUN arch="${CUDA_ARCHITECTURES}"; \
 
 FROM nvidia/cuda:13.0.1-runtime-ubuntu24.04
 # libwebp7: the runtime half of WebP input; the build stage links against libwebp-dev
-RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates libwebp7 \
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates curl libwebp7 \
       && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/build/tqserve /usr/local/bin/tqserve
 COPY --from=build /src/build/tqtokenize /usr/local/bin/tqtokenize

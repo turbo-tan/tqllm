@@ -32,6 +32,7 @@ struct MemRun {
     int pool_rows = 0;           // the decode CPU pool's row budget (0: no pool): decode_rules.hpp cpu_pool_rows
     bool caching = false;        // --prompt-cache: every slot keeps its full context
     int manifest_drafts = 3;
+    bool dflash = false;         // DFlash2 drafter loaded: reserve lazy verify / head buffer room on small cards
 };
 
 struct ContextKeep { size_t state = 0, reserve = 0; };
@@ -121,7 +122,7 @@ inline SlotPlan auto_slot_plan(const MemShape & s, const MemRun & r, size_t free
     SlotPlan p;
     const ContextKeep ck = context_keep(s, r);
     const size_t state = keep_state(s, r, ck.state, measured_state);
-    p.keep = (r.small_card ? 512 * kMiB : auto_keep_bytes(r.sequences, state, ck.reserve)) + extra;
+    p.keep = (r.small_card ? small_card_auto_keep_bytes(r.dflash) : auto_keep_bytes(r.sequences, state, ck.reserve)) + extra;
     p.slots = tqllm::auto_expert_slots(free, p.keep, slot_bytes, s.experts);
     p.drafts = r.manifest_drafts;
     if (r.sequences == 1) {

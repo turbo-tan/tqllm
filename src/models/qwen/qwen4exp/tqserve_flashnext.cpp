@@ -10,6 +10,16 @@
 
 namespace {
 using tqllm::flashnext::FlashNextEngine;
+// --kv wins; otherwise -ctk / -ctv (llama.cpp names) count: q8_0/q8_0 -> qsa-q8, q8_0/q4_0 -> qsa-q8q4. A pair without a
+// Flash-Next selected-position path (tq3, turbo3, ...) keeps the auto choice and says so instead of being dropped silently.
+std::string flashnext_kv_option(const tqllm::EngineOptions & o) {
+    if (!o.kv.empty() || (o.cache_k.empty() && o.cache_v.empty())) return o.kv;
+    const std::string name = tqllm::flashnext::resolve_fn_kv_name(o.kv_format().c_str());
+    bool ok = false;
+    try { ok = tqllm::kv_format(name)->selected_ok(); } catch (const std::exception &) {}
+    if (!ok) std::fprintf(stderr, "tqllm: -ctk/-ctv %s has no Flash-Next attention path; the KV format is chosen automatically\n", o.kv_format().c_str());
+    return ok ? name : std::string();
+}
 struct TpChannel final : tqllm::ByteChannel {  // the lockstep calls go over the link's host control socket
     explicit TpChannel(std::shared_ptr<tqllm::TpComm> t) : tp(std::move(t)) {}
     void send(const void * p, size_t n) override { tp->ctl_send(p, n); }
@@ -31,7 +41,7 @@ std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, cons
     }
     FnConfig cfg; cfg.exact = o.exact; cfg.tree = o.tree; cfg.gdn_state_f16 = o.gdn_state_f16; cfg.native_mtp = o.native_mtp;
     cfg.prompt_cache = o.prompt_cache; cfg.prompt_cache_set = o.prompt_cache_set; cfg.prompt_park = o.prompt_park; cfg.turn_fast = o.turn_fast;
-    cfg.ablate = o.ablate; cfg.draft_model = o.draft_model; cfg.draft_vocab = o.draft_vocab; cfg.qsa_from = o.qsa_from; cfg.kv = o.kv;
+    cfg.ablate = o.ablate; cfg.draft_model = o.draft_model; cfg.draft_keep_mtp = o.draft_keep_mtp; cfg.draft_vocab = o.draft_vocab; cfg.qsa_from = o.qsa_from; cfg.kv = flashnext_kv_option(o);
     cfg.loop_adapter = o.loop_adapter; cfg.loop_passes = o.loop_passes; cfg.loop_cd_omega = o.loop_cd_omega; cfg.self_spec = o.self_spec;
     if (!tokenizer.empty() && ((o.prompt_cache || !o.prompt_cache_set) || !o.loop_adapter.empty() || o.loop_passes > 1)) {
         tqllm::Tokenizer tok; tok.load(tokenizer);

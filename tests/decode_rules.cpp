@@ -764,6 +764,17 @@ int main() {
         check(device_maps(kBatchRowsMax, 8, 512, 512, true, false) && !device_maps(kBatchRowsMax + 1, 8, 512, 512, true, false),
               "without dedup: device maps reach kBatchRowsMax");
         check(!device_maps(2, 10, 150, 512, true) && reads_routes_for_waves(false, false, 16, 10, 150, true), "a partial bank keeps the host maps");
+        // MTP wide-copy catch-up (e.g. 16 accepted tokens on a 64-slot MTP bank, topk 8) must trigger waves when >64 distinct experts route
+        check(!device_maps(16, 8, 64, 256, true) && reads_routes_for_waves(false, false, 16, 8, 64, true),
+              "wide MTP verify block on a 64-slot bank reads routes for waves");
+        {
+            std::vector<int> wide80(128);
+            for (int i = 0; i < 128; ++i) wide80[size_t(i)] = i % 80;
+            check(layer_takes_waves(wide80, 16, 8, 64, true), "wide MTP verify block (>64 distinct on 64-slot bank) takes waves");
+            std::vector<int> fit48(128);
+            for (int i = 0; i < 128; ++i) fit48[size_t(i)] = i % 48;
+            check(!layer_takes_waves(fit48, 16, 8, 64, true), "wide MTP verify block (<=64 distinct on 64-slot bank) keeps split path");
+        }
         check(!device_maps(4, 10, 512, 512, false) && device_maps(1, 10, 512, 512, false), "prompt chunks keep the host maps");
         check(!device_maps(graph_rows_max(10) + 1, 10, 512, 512, true), "past 1024 assignments with dedup: host maps");
         check(device_maps(kBatchRowsMax, 8, 512, 512, true, false) && !device_maps(kBatchRowsMax + 1, 8, 512, 512, true, false),
@@ -888,6 +899,10 @@ int main() {
         DrafterPick r; for (int s = 0; s < 8; ++s) drafter_done(r, pick_drafter(r), 5, 0.025);
         for (int s = 0; s < 40; ++s) { const int w = pick_drafter(r); drafter_done(r, w, w ? 5 : 1, 0.025); }
         check(pick_drafter(r) == 1 || r.step % kPickEvery >= kPickEvery - kPickProbe, "DFlash2 falling behind mid-request: MTP takes over");
+        check(request_uses_dflash(true, true, 0.f) && !request_uses_mtp(true, true, 0.f), "both loaded, greedy: DFlash2 alone");
+        check(!request_uses_dflash(true, true, 1.f) && request_uses_mtp(true, true, 0.6f), "both loaded, sampled: MTP alone");
+        check(request_uses_dflash(true, false, 1.f) && request_uses_mtp(false, true, 0.f) && !request_uses_mtp(true, false, 0.f),
+              "one drafter loaded: it drafts every request");
     }
     {   // side branches: one sequence on device maps only
         check(side_branches(true, false, false, false), "device maps, one sequence: side branches");
@@ -1274,6 +1289,12 @@ int main() {
               "multi-slot dual drafter with spilling experts falls back to MTP");
         check(should_load_dflash(16, true, true, true, true, false),
               "multi-slot discrete card loads batched DFlash2 when all experts fit");
+        check(!should_load_dflash(1, true, true, false, true, false, true),
+              "small V100 with an MTP head: DFlash2 stays unloaded, MTP drafts");
+        check(should_load_dflash(1, true, false, false, true, false, true),
+              "small V100 without an MTP head: DFlash2 is still the only drafter");
+        check(should_load_dflash(1, true, true, false, true, false, false),
+              "3090-class single slot, auto slots: DFlash2 loads as before");
     }
     {   // MTP step graphs (fn_mtp.cpp mtp_batch_graph)
         check(mtp_graph_ok(1, 8, false, true, false, false, true, true, 40, 1024, false) &&
@@ -1481,13 +1502,71 @@ int main() {
               keep_request_graphs(42, 42, 3, 3, &dummy_arena, &dummy_arena, false) &&
               keep_mtp_graphs(true, 3, 3, &dummy_arena, &dummy_arena),
               "decoupled mtp_graphs stays valid when full_graphs was never captured under --split layer");
-        for (const int cap : {1024, 4096, 16384, 262144}) {
+        for (const int cap : {1024, 4096, 16384, 262144, 1048576}) {
             const int64_t positions = mrope_table_positions(cap);
             check(graph_prepare_rope_last(0, 1, cap) < positions &&
                   graph_prepare_rope_last(cap - 1, 1, cap) < positions &&
                   graph_prepare_rope_last(cap - 8, 8, cap) < positions &&
                   graph_prepare_rope_last(cap, 0, cap) == positions - 1,
                   "graph_prepare_rope_last stays strictly inside mrope_table_positions for all valid decode/verify steps");
+        }
+        check(small_card_auto_keep_bytes(false) == (size_t(512) << 20) &&
+              small_card_auto_keep_bytes(true) == (size_t(864) << 20),
+              "small_card_auto_keep_bytes reserves 352 MiB extra when DFlash2 is loaded");
+        check(small_card_mtp_slots(false, 128, 8) == 128 &&
+              small_card_mtp_slots(false, 128, 23) == 128 &&
+              std::string(flashnext_layer_profile(40, 128)) == std::string(flashnext_layer_profile(40, 256)) &&
+              !std::string(flashnext_layer_profile(40, 128)).empty(),
+              "REAP-128E: Volta MTP bank clamps to 128/128 experts and 40x128 shares the Qwen4 layer entropy profile");
+        {
+            const size_t MB = size_t(1) << 20;
+            check(pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, true) == AutoKv::Q8Q4,
+                  "16 GB REAP-128E at 1M context: auto-KV selects qsa-q8q4 + host_kv when all experts fit");
+            check(pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, false, 1048576, true, false, true) == AutoKv::Bf16Host &&
+                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 131072, true, false, true) == AutoKv::Bf16Host &&
+                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, false, false, true) == AutoKv::Bf16Host,
+                  "--exact on: pick_auto_kv_long keeps BF16 host K/V when nothing fits (a lossy KV is an exact conflict)");
+            check(pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, false, 1048576, true) == AutoKv::Q8 &&
+                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 131072, true) == AutoKv::Q8 &&
+                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, false) == AutoKv::Q8,
+                  "--exact off: no BF16 fallback; q8 with host K/V when no device format fits");
+            // .188 3090 driving the display (12-16): all banks + working room fit, a full 140K context beside them does not
+            check(pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, true) == AutoKv::Q8Borrow &&
+                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, false) == AutoKv::Q8 &&
+                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, true, 140000, false, true) == AutoKv::Q8 &&
+                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 1048576, false, true) == AutoKv::Q8 &&
+                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, true, true) == AutoKv::Bf16Host &&
+                  pick_auto_kv_long(4000 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, true, true) == AutoKv::Bf16,
+                  "auto kv: device qsa-q8 (banks borrowed) instead of BF16 host K/V when every bank + working room fits");
+            check(pick_auto_kv_long(1500 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, false, 400 * MB) == AutoKv::Q8Borrow &&
+                  pick_auto_kv_long(2000 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, false, 400 * MB) == AutoKv::Q8Borrow &&
+                  pick_auto_kv_long(2500 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, false, 2000 * MB) == AutoKv::Q8 &&
+                  pick_auto_kv_long(1500 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, true, 400 * MB) == AutoKv::Q8Q4,
+                  "auto kv: a q8 / q8q4 pick with host K/V becomes device qsa-q8 (banks borrowed) when every bank fits");
+            check(small_card_max_chunk(true, 16384, 32768) == 16384 &&
+                  small_card_max_chunk(false, 16384, 32768) == 32768 &&
+                  !small_card_borrows_all_banks(true, true, 20465, 16384, true) &&
+                  small_card_borrows_all_banks(true, false, 20465, 16384, true),
+                  "full-resident 16 GB small card caps chunk at engine_chunk and avoids evicting all 40 banks on multi-chunk prompts");
+            bool slices_ok = true;
+            for (int nb = 32; nb <= 4096 && slices_ok; ++nb) {
+                int sum = 0;
+                for (int rem = nb; rem > 0;) {
+                    const int sn = qsa_host_gather_slice(rem);
+                    if (sn < 32 || sn > 64) { slices_ok = false; break; }
+                    sum += sn;
+                    rem -= sn;
+                }
+                if (sum != nb) slices_ok = false;
+            }
+            check(slices_ok && qsa_host_gather_slice(2048) == 64 && qsa_host_gather_slice(95) == 47,
+                  "qsa_host_gather_slice decomposes every prefill QSA batch >= 32 into Tensor-Core [32, 64] slices");
+            check(kv_reads_per_query(true) && !kv_reads_per_query(false),
+                  "a VMM K/V buffer reads QSA picks per query (in place and gathered give the same bits)");
+            check(!keep_copy_history(true) && keep_copy_history(false),
+                  "--exact on: no copy drafts from earlier requests (the same request gives the same text whatever ran before)");
+            check(prefill_gathers(true) && !prefill_gathers(false),
+                  "a prompt slice gathers only when a cell it can reach is in host memory (else in place, independent of the slice)");
         }
     }
     {   // presence_penalty window: the last lastn tokens in front of a verify row (output tail, then the drafts)
@@ -1511,6 +1590,14 @@ int main() {
         check(presence_window_has({}, block, 6, 0, 21) && !presence_window_has({}, block, 2, 0, 23) &&
               !presence_window_has({}, block, 6, 0, 14) && !presence_window_has({}, nullptr, 0, 0, 14),
               "presence window: lastn 0 counts all drafts in front of the row");
+    }
+    {
+        // 16 GB V100: a 5-token decode-step tail after 2048-row chunks, banks lent, MTP bank cleared -> restore first
+        check(restore_mtp_before_step_chunk(5, true, true, true), "MTP bank restored before a decode-step tail");
+        check(!restore_mtp_before_step_chunk(2048, true, true, true), "layer-major chunk: no MTP restore");
+        check(!restore_mtp_before_step_chunk(5, false, true, true), "first chunk: no MTP restore");
+        check(!restore_mtp_before_step_chunk(5, true, false, true), "banks not lent: no MTP restore");
+        check(!restore_mtp_before_step_chunk(5, true, true, false), "MTP bank present: no restore");
     }
     {
         // #203: 4 layer ranks, rank 2 short of memory for the prefill plan. Every rank votes once; the short rank keeps

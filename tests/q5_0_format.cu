@@ -1,5 +1,6 @@
 // Q5_0 (GGUF 6) and Q5_1 (GGUF 7) loaders -> native U5H (u4h FMT 19):
 // verifies bit-exact FP16 dequant, dense matvec_f32 & gemm, and stacked expert_matvec & grouped expert_gemm.
+#include "device_caps.hpp"
 #include "experts/moe_kernels.cuh"
 #include "formats/weight/dequant.hpp"
 #include "formats/weight/quant_kernels.cuh"
@@ -132,8 +133,8 @@ static bool test_type(uint32_t gguf_type, const char * label, int rows, int cols
                 }
             }
         }
-        // Also test tiled expert bank path when cols % 128 == 0
-        if ((cols % 128) == 0 && (rows % 16) == 0) {
+        // Also test tiled expert bank path on sm_80+ when cols % 128 == 0
+        if (tqllm::has_mma_m16n8() && (cols % 128) == 0 && (rows % 16) == 0) {
             tqllm_cuda::tile_expert_rows_device(static_cast<char *>(const_cast<void *>(m.p)), n_exp, rows, cols, 16, nullptr);
             tqllm_cuda::set_tiled_experts(true);
             __nv_bfloat16 * d_y_emv_t = nullptr, * d_y_eg_t = nullptr;
@@ -156,8 +157,8 @@ static bool test_type(uint32_t gguf_type, const char * label, int rows, int cols
         cudaFree(d_ids); cudaFree(d_counts); cudaFree(d_groups); cudaFree(d_y_emv); cudaFree(d_y_eg);
     }
 
-    // 4. DenseTiled (U5HT) bit-exact equivalence check when cols % 128 == 0
-    if ((cols % 128) == 0 && (tot_rows % 16) == 0) {
+    // 4. DenseTiled (U5HT / U5ST) bit-exact equivalence check on sm_80+ when cols % 128 == 0
+    if (tqllm::has_mma_m16n8() && (cols % 128) == 0 && (tot_rows % 16) == 0) {
         tqllm::Mat mt = fmt->load(raw, tot_rows, cols, up, nullptr);
         if (!tqllm::tile_dense(mt)) {
             std::printf("FAIL %s: tile_dense returned false for %dx%d\n", label, tot_rows, cols);

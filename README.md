@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tqllm-logo-dark.png">
-    <img src="docs/assets/tqllm-logo.png" alt="tqllm" width="360">
+    <img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/tqllm-logo.png" alt="tqllm" width="360">
   </picture>
 </p>
 
@@ -18,13 +18,14 @@ Qwen4-35B-A3B (Unsloth UD-IQ4_XS) on one RTX 3090, exact mode, MTP drafting: sho
 code and **300 tok/s** on prose, and a **261K-token** prompt gets its first token in **48 s**
 ([method, every length, and Strata beside it](docs/BENCHMARKS.md)).
 
-**New in [3.2.0](https://github.com/turbo-tan/tqllm/releases/tag/v3.2.0)** ([all changes](CHANGELOG.md)): FITQ model
-files for Qwen4-35B-A3B (a `.fitq` file or FITQ folder, with MTP drafting, vision and two GPUs; by @fdematos,
-[guide](docs/models/qwen4exp-fitq.md)), new engines for Gemma 4 E4B / E2B, Nemotron-H and Muse Glimmer 30B, and
-faster Qwen4-35B prefill on Apple Silicon (M5 Pro, 32K prompt: 2,693 tok/s, 3.1.0: 2,403).
+**New in [3.3.0](https://github.com/turbo-tan/tqllm/releases/tag/v3.3.0)** ([all changes](CHANGELOG.md)): DeepSeek-V4.1-Flash
+(1017 and 1214, GGUF and EXL3, vision, two GPUs; engine by @fdematos, [guide](docs/models/deepseek41.md)) runs on two
+RTX 3090s (GSQ-RCO-IQ1_M, 8,318-token prompt: 880 tok/s prefill, 36.2 tok/s decode); DFlash2 drafting is on by
+default for Qwen4-35B-A3B (`--drafter auto`: HumanEval+ coding 638 tok/s on one RTX 3090), sampled decode 1.35x 3.2.0,
+Tesla V100 and RX 580 (128K context on Vulkan) fixes, and steadier memory planning (@jajmangold).
 
 <p align="center">
-  <img src="https://tqllm.com/assets/tqllm-3.2.0.png" alt="tqLLM 3.2.0" width="860">
+  <img src="https://tqllm.com/assets/tqllm-3.3.0.png" alt="tqLLM 3.3.0" width="860">
 </p>
 
 ## Install and run
@@ -63,7 +64,7 @@ Also: [Docker, source build and your own GGUF](docs/guides/quickstart.md) | [Win
 - **Built in:** chat page at `/`, [monitor](docs/MONITOR.md) at `/monitor`, image input, [embeddings](docs/guides/embeddings.md).
 - **Coding agents:** `tqllm claude`, `tqllm codex` or `tqllm opencode` ([setup](docs/guides/coding-agents.md)).
 
-![Prefill and output rates together in the tqLLM monitor](docs/demos/monitor/completed.png)
+![Prefill and output rates together in the tqLLM monitor](https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/demos/monitor/completed.png)
 
 ## Models
 
@@ -95,4 +96,5 @@ quantisers, and a large part of the Flash-Next and Qwen3.8 engine work: 32 merge
 Third-party notices remain in [NOTICE](NOTICE). Thank you to our community testers.
 
 tqLLM is created by David Y. Tan and licensed under Apache-2.0: if you copy or redistribute it, keep the
-[NOTICE](NOTICE) file's credit with your copy. Model weights and third-party components retain their own licences.
+[NOTICE](NOTICE) file's credit with your copy. Built something better on tqLLM? Post the credit on X (tag @coffeecup2020); work that drops the credit is not
+merged, listed or supported ([policy](AGENTS.md#credit-when-you-build-on-tqllm)). Model weights and third-party components retain their own licences.

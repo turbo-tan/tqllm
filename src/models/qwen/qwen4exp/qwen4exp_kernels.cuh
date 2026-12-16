@@ -279,6 +279,16 @@ void fn_round_bf16(const float * x, __nv_bfloat16 * xb, int64_t n, cudaStream_t)
 // 1 + kFnSoftmaxPeakScratch floats (out[1..] scratch)
 constexpr int kFnSoftmaxPeakScratch = 96;
 void fn_softmax_peak(const float * x, int n, float * out, cudaStream_t, uint32_t * out_id = nullptr, const uint32_t * id_map = nullptr);
+// Coupled draft pick (sampled requests): the draft token is the Gumbel-max argmax of x / T + g(key, token) over the rows
+// within `log_cut` of the row maximum, g the noise the target's own draw at that output position uses (gumbel.hpp,
+// key = gumbel_key(seed, pos + pos_step)). Drafter and target then pick the same token whenever their distributions are
+// close, instead of only when the target's draw happens to be the drafter's top token; the target's draw stays an exact
+// sample whatever is drafted. Runs after fn_softmax_peak on the same row (peak_part: its out + 1, the 32 warp maxima) and
+// replaces *out_id; a no-op while noise->on is 0 (greedy requests), so one captured graph serves both.
+struct FnDraftNoise { uint64_t seed; uint32_t pos; uint32_t on; float inv_temp; float log_cut; };
+constexpr int kFnCoupledPickScratch = 64;  // 32 scores, 32 tokens
+void fn_coupled_pick(const float * x, int n, const float * peak_part, uint32_t * out_id, const uint32_t * id_map,
+                     const FnDraftNoise * noise, float * scratch, int pos_step, cudaStream_t);
 void fn_gemv_bf16_chunk_bx(const __nv_bfloat16 * w, const __nv_bfloat16 * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t);
 // fn_gemv_bf16_tokens on its block-per-row path with output row t at y + t * ldy (same sums, bit-identical).
 void fn_gemv_bf16_tokens_ld(const __nv_bfloat16 * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t, int rows_per_block = 0);

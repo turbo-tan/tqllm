@@ -2,6 +2,7 @@
 // Start-up memory guard for GPUs that share memory with the CPU (GB10, Jetson-class): a model loaded while another model
 // process holds most of that memory exhausts it, and a process blocked in the GPU driver cannot be killed, so the box
 // hangs until the watchdog panics (.44, 11-08). tqserve refuses to load instead. Pure functions: no CUDA, testable.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -57,6 +58,15 @@ inline uint64_t model_files_bytes(const std::string & path) {
 // Empty when the load fits; otherwise the reason to refuse. `available`: memory the OS can hand out (MemAvailable,
 // page cache included); `need`: the model's files. A load that fits only without the margin is allowed (the engine's
 // own fit trims buffers), but only `available >= need` is a real chance of loading at all.
+inline uint64_t streaming_resident_need(uint64_t file_bytes, uint64_t nvme_streamed, uint64_t banked_routed,
+                                        uint64_t expert_budget = 0) {
+    const uint64_t non_resident = nvme_streamed + banked_routed;
+    const uint64_t base = file_bytes > non_resident ? (file_bytes - non_resident) : 0;
+    const uint64_t bank_need =
+        banked_routed ? std::min(banked_routed, expert_budget ? expert_budget : (uint64_t(4) << 30)) : 0;
+    return base + bank_need + ((banked_routed || nvme_streamed) ? (uint64_t(2) << 30) : 0);
+}
+
 inline std::string unified_memory_refusal(uint64_t available, uint64_t need) {
     if (!need || available >= need) return {};
     const auto gb = [](uint64_t b) { return std::to_string((b + (uint64_t(1) << 29)) >> 30); };

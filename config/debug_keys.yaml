@@ -56,6 +56,9 @@ keys:
   - name: draft
     value: ""
     doc: "first draft / accept decisions"
+  - name: ds41_prof
+    value: ""
+    doc: "DeepSeek-V4.1: per-stage CUDA event latency breakdown for single-token decode"
   - name: nax_col_rm
     value: "R"
     doc: "nax_affine_col 2-16 rows: use the old R-row tile kernel (2, 4 or 8; each tile rereads the weights) instead of nax_col_rows"

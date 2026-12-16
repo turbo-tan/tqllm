@@ -219,6 +219,28 @@ void test_jinja_reasoning_effort() {
     const std::string plain = R"({"messages":[{"role":"user","content":"Hi"}]})";
     check(effort_for(plain, "medium") == "medium", "jinja: server --reasoning-effort medium reaches the template");
     check(effort_for(plain, "low") == "low", "jinja: server --reasoning-effort low reaches the template");
+    {   // thinking on only by the template's default (no --reasoning): a request with tools thinks at effort low unless it
+        // names a level or enable_thinking (agent loop of 8 turns x 1536 tokens, 12-15: xhigh thinking spent the budget, 80 -> 60 %)
+        auto & so = tqserve::serve_options();
+        const bool saved = so.tools_effort_low;
+        so.tools_effort_low = true;
+        const std::string msg = R"({"messages":[{"role":"user","content":"hi"}])";
+        const std::string tools = R"(,"tools":[{"type":"function","function":{"name":"run","parameters":{"type":"object","properties":{}}}}])";
+        check(effort_for(msg + tools + "}", "xhigh") == "low", "auto default: tools think at low effort");
+        check(effort_for(msg + "}", "xhigh") == "xhigh", "auto default: no tools keeps the server effort");
+        check(effort_for(msg + R"(,"tools":[]})", "xhigh") == "xhigh", "an empty tools list keeps the server effort");
+        check(effort_for(msg + tools + R"(,"reasoning_effort":"high"})", "xhigh") == "xhigh", "tools + a named level keeps it");
+        check(effort_for(msg + tools + R"(,"chat_template_kwargs":{"enable_thinking":true}})", "xhigh") == "xhigh",
+              "tools + enable_thinking keeps the server effort");
+        check(effort_for(msg + tools + R"(,"chat_template_kwargs":{"enable_thinking":false}})", "xhigh") == "<unset>",
+              "tools + thinking off: no effort");
+        so.tools_effort_low = false;
+        check(effort_for(msg + tools + "}", "xhigh") == "xhigh", "--reasoning on given: tools keep the server effort");
+        so.tools_effort_low = saved;
+        check(tqserve::tools_effort_low_by_default(false, false), "no --reasoning, no --reasoning-effort: tools think low");
+        check(!tqserve::tools_effort_low_by_default(false, true), "--reasoning-effort on the CLI: tools keep it");
+        check(!tqserve::tools_effort_low_by_default(true, false), "--reasoning given: tools keep the server effort");
+    }
     check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"xhigh"})", "medium") == "xhigh",
           "jinja: top-level request effort overrides the server default");
     check(effort_for(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"reasoning_effort":"low"}})",
@@ -678,6 +700,24 @@ int main(int argc, char ** argv) {
     test_jinja_images();
     test_jinja_reasoning_effort();
     test_jinja_literal_specials();
+    {   // resolve_thinking_budget: tight max_tokens reserves answer room when budget is unlimited (-1)
+        auto bfcl = tqserve::parse_request(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1024})", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(bfcl, -1, "\nTime is up.\n", 8192);
+        check(bfcl.max_tokens == 1024 && bfcl.thinking_budget == 768, "answer_reserve clamps unbounded budget to 768/1024");
+        auto unlim = tqserve::parse_request(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1024,"thinking_budget":-1})", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(unlim, -1, "\nTime is up.\n", 8192);
+        check(unlim.max_tokens == 1024 && unlim.thinking_budget == -1, "explicit thinking_budget -1 stays unlimited");
+        auto explicit_b = tqserve::parse_request(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1024,"thinking_budget":500})", 4096, "", true, true);
+        tqserve::resolve_thinking_budget(explicit_b, -1, "\nTime is up.\n", 8192);
+        check(explicit_b.thinking_budget == 500 && explicit_b.max_tokens == 8692, "explicit budget raises max_tokens by reserve");
+    }
+    {   // OpenAI usage.prompt_tokens_details.cached_tokens
+        tqserve::DecodeResult dr;
+        dr.prompt_tokens = 129120; dr.cached_tokens = 129116; dr.completion_tokens = 40; dr.finish_reason = "stop"; dr.text = "ok";
+        const auto cj = tqllm::parse_json(tqserve::completion_json("m", dr, true));
+        const auto * det = cj.get("usage") ? cj.get("usage")->get("prompt_tokens_details") : nullptr;
+        check(det && det->get("cached_tokens") && det->get("cached_tokens")->num == 129116, "completion_json emits prompt_tokens_details.cached_tokens");
+    }
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
     test_jinja_images();
     std::cout << "PASS\n";

@@ -3,9 +3,11 @@
 #include "dequant.hpp"
 #include "gguf.hpp"
 #include "models/inkling2/loop/inkling2_gguf.hpp"
+#include "models/qwen/qwen4exp/qwen4exp.hpp"
 #include "vk_device.hpp"
 #include "vk_layout.hpp"
 #include "vk_shaders.hpp"
+#include "vk_iq.hpp"
 #include "cpu_kquant.hpp"
 #include "cpu_moe.hpp"
 #include "inkling_situ.hpp"
@@ -16,6 +18,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -234,6 +237,64 @@ void test_bf16_matvec(vk::Device & d) {
     }
 }
 
+// IQ matvec (shaders/iq.glsl through quant.glsl) vs dequantize_host on random blocks whose FP16 scale is fixed at 0.01
+// (random bits there give inf / NaN): every IQ type the GSQ-RCO Qwen4 files use, odd and even block counts
+void test_iq_matvec(vk::Device & d) {
+    const auto tables = vk::iq_tables();
+    Buffer tb = upload(d, tables.data(), tables.size() * 4);
+    std::mt19937 rng(7);
+    for (uint32_t type : {GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_IQ3_S, GGML_IQ1_S, GGML_IQ1_M, GGML_IQ4_XS})
+        for (uint32_t cols : {256u, 512u, 2048u}) {
+            const uint32_t rows = 5, bb = vk::iq_block_bytes(type), blocks = rows * cols / 256;
+            std::vector<unsigned char> w(size_t(blocks) * bb + 4);
+            for (auto & b : w) b = uint8_t(rng());
+            const uint16_t h = 0x211f;  // 0.01
+            for (uint32_t k = 0; k < blocks; ++k) {
+                unsigned char * blk = w.data() + size_t(k) * bb;
+                if (type == GGML_IQ1_M)
+                    for (int s = 0; s < 4; ++s) { blk[49 + 2 * s] = uint8_t((blk[49 + 2 * s] & 0x0f) | (((h >> (4 * s)) & 0xf) << 4)); }
+                else std::memcpy(blk, &h, 2);
+            }
+            auto x = randoms(cols);
+            Buffer wb = upload(d, w.data(), w.size()), xb = upload(d, x), yb = d.device_buffer(rows * 4);
+            const std::string kernel = "matvec_" + vk::iq_suffix(type);
+            Graph g(d);
+            const uint32_t push[4] = {cols, rows, cols / 256 * bb / 2, 0};
+            g.dispatch(d.pipeline(kernel), {wb, xb, yb, tb}, push, sizeof(push), rows);
+            g.run();
+            const auto y = download(d, yb, rows);
+            std::vector<float> row(cols);
+            double worst = 0;
+            for (uint32_t r = 0; r < rows; ++r) {
+                dequantize_host(type, w.data() + size_t(r) * (cols / 256) * bb, row.data(), cols);
+                double ref = 0, mag = 0;
+                for (uint32_t c = 0; c < cols; ++c) { ref += double(row[c]) * x[c]; mag += std::abs(double(row[c]) * x[c]); }
+                worst = std::max(worst, std::abs(y[r] - ref) / (mag + 1e-12));
+                expect(close(y[r], ref, 1e-5 * mag + 1e-6), kernel + " cols " + std::to_string(cols) + " row " + std::to_string(r));
+            }
+            std::cout << kernel << " cols=" << cols << " max_rel=" << worst << '\n';
+            if (type == GGML_IQ4_XS) {
+                for (uint32_t per : {2u, 4u}) {
+                    Buffer y4 = d.device_buffer(rows * 4);
+                    Graph g4(d);
+                    const uint32_t p4[4] = {cols, rows, cols / 256 * bb / 4, 0};
+                    g4.dispatch(d.pipeline("mviq4_r" + std::to_string(per)), {wb, xb, y4}, p4, sizeof(p4), (rows + per - 1) / per);
+                    g4.run();
+                    const auto yv = download(d, y4, rows);
+                    double w4 = 0;
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        dequantize_host(type, w.data() + size_t(r) * (cols / 256) * bb, row.data(), cols);
+                        double ref = 0, mag = 0;
+                        for (uint32_t c = 0; c < cols; ++c) { ref += double(row[c]) * x[c]; mag += std::abs(double(row[c]) * x[c]); }
+                        w4 = std::max(w4, std::abs(yv[r] - ref) / (mag + 1e-12));
+                        expect(close(yv[r], ref, 1e-5 * mag + 1e-6), "mviq4_r" + std::to_string(per));
+                    }
+                    std::cout << "mviq4_r" << per << " cols=" << cols << " max_rel=" << w4 << '\n';
+                }
+            }
+        }
+}
+
 void test_matvec(vk::Device & d) {
     for (uint32_t type : {GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K})
         for (uint32_t cols : {256u, 768u, 4096u}) {
@@ -369,17 +430,27 @@ void test_matmul(vk::Device & d) {
 // ragged row and token tails over several tiles, accumulate, and a row range bound at a byte offset (the GLU halves)
 void test_gemm(vk::Device & d) {
     struct Case { uint32_t rows, cols, n; bool accumulate; uint32_t first; };
-    for (uint32_t type : {GGML_F32, GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K})
+    for (uint32_t type : {GGML_F32, GGML_BF16, GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K, GGML_IQ4_XS})
         for (const Case & c : {Case{70, 256, 37, false, 0}, Case{300, 4096, 233, true, 0}, Case{32, 512, 130, false, 0},
-                               Case{256, 512, 70, true, 128}}) {
+                               Case{36, 8192, 128, false, 0}, Case{256, 512, 70, true, 128}}) {
             const bool split = type == GGML_Q6_K || type == GGML_Q8_0;
-            if (c.first && (split || type == GGML_F32)) continue;  // row ranges: Q4_K / Q5_K (the engine's GLU buffers)
+            if (c.first && (split || type == GGML_F32 || type == GGML_BF16 || type == GGML_IQ4_XS)) continue;  // row ranges: Q4_K / Q5_K
+            if (c.cols == 8192 && type != GGML_BF16 && type != GGML_F32) continue;  // multi-pass mm_small (hc_down shape)
             const uint32_t total = c.first + c.rows, cols = c.cols, n = c.n;
             std::vector<unsigned char> w;
             if (type == GGML_F32) {
                 const auto f = randoms(size_t(total) * cols);
                 w.resize(f.size() * 4);
                 std::memcpy(w.data(), f.data(), w.size());
+            } else if (type == GGML_BF16) {
+                const auto f = randoms(size_t(total) * cols);
+                w.resize(f.size() * 2);
+                for (size_t i = 0; i < f.size(); ++i) {
+                    uint32_t bits;
+                    std::memcpy(&bits, &f[i], 4);
+                    const uint16_t b16 = uint16_t(bits >> 16);
+                    std::memcpy(&w[i * 2], &b16, 2);
+                }
             } else {
                 w = random_rows(type, cols, total);
             }
@@ -391,10 +462,12 @@ void test_gemm(vk::Device & d) {
             if (type == GGML_Q6_K) { dev = vk::q6k_split(w.data(), size_t(total) * cols / 256); vk::q6k_regions(size_t(total) * cols / 256, sw, dw); }
             if (type == GGML_Q8_0) { dev = vk::q8_split(w.data(), size_t(total) * cols / 32); dw = vk::q8_d_word(size_t(total) * cols / 32); }
             Buffer wb = upload(d, dev.data(), dev.size()), xb = upload(d, x);
-            const uint32_t push[7] = {cols, c.rows, type == GGML_F32 ? cols : words(type, cols), n, c.accumulate ? 1u : 0u, sw, dw};
-            const std::string sfx = type == GGML_F32 ? "f32" : type == GGML_Q6_K ? "q6s" : type == GGML_Q8_0 ? "q8s" : suffix(type);
-            std::vector<std::tuple<std::string, uint32_t, uint32_t>> kernels{{"gemm_" + sfx, 128, 128}, {"mms_" + sfx, 32, 4}, {"mms_" + sfx, 32, 4}};
-            kernels.push_back({"gemm64_" + sfx, 128, 64});
+            const uint32_t rw = type == GGML_F32 || type == GGML_BF16 ? cols : type == GGML_IQ4_XS ? (cols / 256 * 34) : words(type, cols);
+            const uint32_t push[7] = {cols, c.rows, rw, n, c.accumulate ? 1u : 0u, sw, dw};
+            const std::string sfx = type == GGML_F32 ? "f32" : type == GGML_BF16 ? "bf16" : type == GGML_IQ4_XS ? "iq4_xs"
+                                    : type == GGML_Q6_K ? "q6s" : type == GGML_Q8_0 ? "q8s" : suffix(type);
+            std::vector<std::tuple<std::string, uint32_t, uint32_t>> kernels{{"gemm_" + sfx, 128, 128}, {"gemm64_" + sfx, 128, 64}};
+            if (type != GGML_IQ4_XS) kernels.push_back({"mms_" + sfx, 32, 4});
             for (const auto & [kernel, bm, bn] : kernels) {
                 Buffer yb = upload(d, y0);
                 Graph g(d);
@@ -1006,6 +1079,269 @@ void test_attention(vk::Device & d) {
     }
 }
 
+// QSA (shaders/qsa.comp + the attention *_qsa variants) against host references: the selection against the CPU oracle
+// qsa_select_visible (qwen4exp.cpp), the scores bit for bit (one fma chain per (query, head)), norms / RoPE within FP32
+// rounding of the GPU inverse square root, attention against an FP64 softmax over the oracle's positions.
+namespace qsa_ref {
+constexpr uint32_t kDim = 128, kHeads = 4, kRatio = 4, kRing = 512, kRot = 64;
+constexpr float kTheta = 1e7f, kEps = 1e-6f;
+struct Push { uint32_t dim, ring, n, ratio, rot, blocks, width, need_cap; float eps; };
+std::vector<float> table(uint32_t rows) {
+    std::vector<float> t(size_t(rows) * kRot);
+    for (uint32_t p = 0; p < rows; ++p)
+        for (uint32_t i = 0; i < kRot / 2; ++i) {
+            const double a = double(p) / std::pow(double(kTheta), double(2 * i) / kRot);
+            t[(size_t(p) * kRot / 2 + i) * 2] = float(std::cos(a));
+            t[(size_t(p) * kRot / 2 + i) * 2 + 1] = float(std::sin(a));
+        }
+    return t;
+}
+// the shader's RMS norm (fixed tree of squares) + RoPE at `at`, double after the sum of squares
+std::vector<float> norm_rope(const float * x, const std::vector<float> & w, const std::vector<float> & tab, uint32_t at) {
+    float tree[kDim];
+    for (uint32_t d = 0; d < kDim; ++d) tree[d] = x[d] * x[d];
+    for (uint32_t h = kDim / 2; h > 0; h >>= 1)
+        for (uint32_t d = 0; d < h; ++d) tree[d] = tree[d] + tree[d + h];
+    const double inv = 1.0 / std::sqrt(double(tree[0]) / kDim + double(kEps));
+    std::vector<float> y(kDim);
+    for (uint32_t d = 0; d < kDim; ++d) {
+        double v = x[d] * inv * w[d];
+        if (d < kRot) {
+            const uint32_t hr = kRot / 2, o = d < hr ? d + hr : d - hr;
+            const double ov = x[o] * inv * w[o], c = tab[(size_t(at) * hr + d % hr) * 2], s = tab[(size_t(at) * hr + d % hr) * 2 + 1];
+            v = d < hr ? v * c - ov * s : v * c + ov * s;
+        }
+        y[d] = float(v);
+    }
+    return y;
+}
+float score(const float * q, const float * k) {
+    float total = 0.f;
+    for (uint32_t h = 0; h < kHeads; ++h) {
+        float a = 0.f;
+        for (uint32_t d = 0; d < kDim; ++d) a = std::fma(k[d], q[h * kDim + d], a);
+        total = total + std::max(a, 0.f);
+    }
+    return total;
+}
+// positions entry i of sel stands for (qsa_select.glsl)
+uint32_t position(uint32_t i, uint32_t qp, uint32_t width, const uint32_t * sel) {
+    if (qp + 1 <= width) return i;
+    const uint32_t complete = (qp + 1) / kRatio, tail = (qp + 1) % kRatio;
+    if (i < tail) return complete * kRatio + i;
+    const uint32_t r = i - tail;
+    return sel[r / kRatio] * kRatio + r % kRatio;
+}
+}  // namespace qsa_ref
+
+void test_qsa(vk::Device & d) {
+    using namespace qsa_ref;
+    const uint32_t rows = 9000;
+    const auto tab = table(rows);
+    Buffer tb = upload(d, tab), step = d.host_buffer(16);
+    auto set_pos = [&](uint32_t pos) { const uint32_t in[4] = {0, pos, 1, 0}; std::memcpy(step.mapped, in, 16); };
+    const auto kw = randoms(kDim, 0.5f, 1.5f), qw = randoms(kDim, 0.5f, 1.5f);
+    Buffer kwb = upload(d, kw), qwb = upload(d, qw);
+    auto max_err = [](const std::vector<float> & a, const std::vector<float> & b) {
+        double e = 0; for (size_t i = 0; i < a.size(); ++i) e = std::max(e, std::abs(double(a[i]) - b[i])); return e;
+    };
+    // key store + pool: two appends (positions 0..4, then 5..14 from position 5) complete blocks 0, 1, 2
+    {
+        const uint32_t blocks = 8;
+        const auto raw = randoms(15 * kDim, -2.f, 2.f);
+        Buffer ring = d.device_buffer(size_t(kRing) * kDim * 4), blk = d.device_buffer(size_t(blocks) * kDim * 4);
+        d.fill_zero(blk);
+        for (auto [pos, n] : {std::pair<uint32_t, uint32_t>{0, 5}, {5, 10}}) {
+            Buffer rb = upload(d, raw.data() + size_t(pos) * kDim, size_t(n) * kDim * 4);
+            set_pos(pos);
+            Push push{kDim, kRing, n, kRatio, kRot, blocks, 67, 17, kEps};
+            Graph g(d);
+            g.dispatch(d.pipeline("qsa_key_store"), {step, rb, ring}, &push, sizeof(push), (n * kDim + 255) / 256);
+            g.dispatch(d.pipeline("qsa_pool"), {step, ring, kwb, tb, blk}, &push, sizeof(push), n / kRatio + 1);
+            g.run();
+        }
+        const auto got = download(d, blk, size_t(blocks) * kDim);
+        for (uint32_t b = 0; b < blocks; ++b) {
+            std::vector<float> ref(kDim, 0.f);
+            if (b < 3) {
+                float x[kDim];
+                for (uint32_t i = 0; i < kDim; ++i) {
+                    float sum = raw[size_t(b * kRatio) * kDim + i];
+                    for (uint32_t r = 1; r < kRatio; ++r) sum = sum + raw[size_t(b * kRatio + r) * kDim + i];
+                    x[i] = sum * (1.f / float(kRatio));
+                }
+                ref = norm_rope(x, kw, tab, b * kRatio);
+            }
+            const std::vector<float> g(got.begin() + b * kDim, got.begin() + (b + 1) * kDim);
+            expect(max_err(g, ref) <= 4e-6, "qsa_pool block " + std::to_string(b) + " err " + std::to_string(max_err(g, ref)));
+        }
+    }
+    // query norm + RoPE: 3 tokens at 4097 .. 4099
+    {
+        const uint32_t n = 3, pos = 4097;
+        const auto q = randoms(n * kHeads * kDim, -3.f, 3.f);
+        Buffer qb = upload(d, q);
+        set_pos(pos);
+        Push push{kDim, kRing, n, kRatio, kRot, 8, 67, 17, kEps};
+        Graph g(d);
+        g.dispatch(d.pipeline("qsa_query"), {step, qb, qwb, tb}, &push, sizeof(push), kHeads, n);
+        g.run();
+        const auto got = download(d, qb, q.size());
+        for (uint32_t r = 0; r < n * kHeads; ++r) {
+            const auto ref = norm_rope(&q[size_t(r) * kDim], qw, tab, pos + r / kHeads);
+            const std::vector<float> gv(got.begin() + r * kDim, got.begin() + (r + 1) * kDim);
+            expect(max_err(gv, ref) <= 4e-6, "qsa_query row " + std::to_string(r) + " err " + std::to_string(max_err(gv, ref)));
+        }
+    }
+    // scores (bit for bit) and top-k (against qsa_select_visible) for 7 queries around a small width and the real one
+    for (auto [width, pos0, blocks, same] : {std::tuple<uint32_t, uint32_t, uint32_t, bool>{67, 64, 40, false}, {67, 1200, 400, false},
+                                             {67, 1200, 400, true}, {2051, 2046, 900, false}, {2051, 3597, 902, false}}) {
+        const uint32_t n = 7, need_cap = (width - 1) / kRatio + 1;
+        auto keys = randoms(size_t(blocks) * kDim), q = randoms(n * kHeads * kDim);
+        // planted ties: whole-number keys / queries for a third of the blocks give exactly equal scores
+        for (uint32_t b = 0; b < blocks; b += same ? 1 : 3)  // same: every score equal (the lowest blocks win)
+            for (uint32_t i = 0; i < kDim; ++i) keys[size_t(b) * kDim + i] = (i % 5 == 0) ? 1.f : 0.f;
+        Buffer kb = upload(d, keys), qb = upload(d, q), sc = d.device_buffer(size_t(n) * blocks * 4), sel = d.device_buffer(size_t(n) * need_cap * 4);
+        set_pos(pos0);
+        Push push{kDim, kRing, n, kRatio, kRot, blocks, width, need_cap, kEps};
+        Graph g(d);
+        g.dispatch(d.pipeline("qsa_score"), {step, kb, qb, sc}, &push, sizeof(push), (blocks + 255) / 256, (n + 3) / 4);
+        g.dispatch(d.pipeline("qsa_topk"), {step, sc, sel}, &push, sizeof(push), 1, n);
+        g.run();
+        std::vector<uint32_t> gs(size_t(n) * blocks), gsel(size_t(n) * need_cap);
+        d.download(sc, 0, gs.data(), gs.size() * 4);
+        d.download(sel, 0, gsel.data(), gsel.size() * 4);
+        const std::string tag = " width " + std::to_string(width) + " pos " + std::to_string(pos0) + (same ? " ties" : "");
+        for (uint32_t t = 0; t < n; ++t) {
+            const uint32_t qp = pos0 + t;
+            if (qp + 1 <= width) continue;  // dense: neither kernel writes
+            const uint32_t complete = (qp + 1) / kRatio;
+            if (complete > blocks) continue;
+            // GLSL fma() need not be fused (Vulkan: inherited from mul + add): equal bits where the driver fuses, else
+            // within a few ulp; the selection is checked on the GPU's own scores
+            std::vector<float> got(complete);
+            uint32_t bits = 0, far = 0;
+            for (uint32_t b = 0; b < complete; ++b) {
+                const float r = score(&q[size_t(t) * kHeads * kDim], &keys[size_t(b) * kDim]);
+                got[b] = std::bit_cast<float>(gs[size_t(t) * blocks + b]);
+                bits += std::bit_cast<uint32_t>(r == 0.f ? 0.f : r) != gs[size_t(t) * blocks + b];
+                far += !(std::abs(double(got[b]) - r) <= 1e-5 * (1.0 + std::abs(double(r))));
+            }
+            expect(far == 0, "qsa_score" + tag + " token " + std::to_string(t) + ": " + std::to_string(far) + " off");
+            if (bits) std::cout << "note: qsa_score" << tag << " token " << t << ": " << bits << " scores not bit-equal to the fused host chain\n";
+            const auto oracle = qsa_select_visible(got, int(qp + 1), int(qp), int(kRatio), int(width - kRatio + 1));
+            std::vector<uint32_t> got_pos, want_pos;
+            for (uint32_t i = 0; i < std::min(qp + 1, width); ++i) got_pos.push_back(position(i, qp, width, &gsel[size_t(t) * need_cap]));
+            for (size_t i = 0; i < oracle.positions.size(); ++i) if (oracle.valid[i]) want_pos.push_back(uint32_t(oracle.positions[i]));
+            std::sort(got_pos.begin(), got_pos.end());
+            std::sort(want_pos.begin(), want_pos.end());
+            expect(got_pos == want_pos, "qsa_topk selection == qsa_select_visible" + tag + " token " + std::to_string(t));
+        }
+    }
+    // attention over the selection: decode (split + merge) and prefill, against FP64 over the oracle's positions
+    {
+        const uint32_t heads = 16, kvh = 2, hd = 256, width = 2051, need_cap = 513, ctx = 2700, kvw = kvh * hd;
+        const uint32_t blocks = ctx / kRatio, n = 4, pos0 = 2696;  // tokens 2696 .. 2699 (sparse), plus a dense-regime run below
+        auto k = randoms(size_t(ctx) * kvw), v = randoms(size_t(ctx) * kvw);
+        std::vector<uint16_t> kh(k.size()), vh(v.size());
+        for (size_t i = 0; i < k.size(); ++i) { kh[i] = float_to_half(k[i]); k[i] = half_to_float(kh[i]); vh[i] = float_to_half(v[i]); v[i] = half_to_float(vh[i]); }
+        Buffer kc = upload(d, kh.data(), kh.size() * 2), vc = upload(d, vh.data(), vh.size() * 2);
+        const auto bsc = randoms(blocks, 0.f, 10.f);
+        for (uint32_t base : {pos0, 1500u}) {
+            const uint32_t nq = base == pos0 ? n : 2;
+            std::vector<uint32_t> sel(size_t(nq) * need_cap, 0);
+            std::vector<std::vector<uint32_t>> want(nq);
+            for (uint32_t t = 0; t < nq; ++t) {
+                const uint32_t qp = base + t, complete = (qp + 1) / kRatio;
+                const auto o = qsa_select_visible(std::vector<float>(bsc.begin(), bsc.begin() + complete), int(qp + 1), int(qp), int(kRatio), 2048);
+                for (size_t i = 0; i < o.positions.size(); ++i) if (o.valid[i]) want[t].push_back(uint32_t(o.positions[i]));
+                if (qp + 1 <= width) continue;
+                // sel as qsa_topk writes it: the top-need blocks but the last ascending, then the last (the need-th key)
+                std::vector<uint32_t> ord(complete);
+                std::iota(ord.begin(), ord.end(), 0u);
+                std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return bsc[a] > bsc[b] || (bsc[a] == bsc[b] && a < b); });
+                const uint32_t need = std::min(complete, need_cap);
+                std::vector<uint32_t> top(ord.begin(), ord.begin() + need - 1);
+                std::sort(top.begin(), top.end());
+                std::copy(top.begin(), top.end(), sel.begin() + size_t(t) * need_cap);
+                sel[size_t(t) * need_cap + need - 1] = ord[need - 1];
+            }
+            const auto q = randoms(size_t(nq) * heads * 2 * hd);
+            Buffer qb = upload(d, q), sb = upload(d, sel.data(), sel.size() * 4), ob = d.device_buffer(size_t(nq) * heads * hd * 4);
+            auto reference = [&](uint32_t t, uint32_t h, uint32_t j) {
+                const uint32_t off = (h / (heads / kvh)) * hd;
+                const float * qh = &q[(size_t(t) * heads + h) * 2 * hd];
+                std::vector<double> sc;
+                double m = -1e300, sum = 0, y = 0;
+                for (uint32_t p : want[t]) {
+                    double s = 0;
+                    for (uint32_t i = 0; i < hd; ++i) s += double(qh[i]) * k[size_t(p) * kvw + off + i];
+                    sc.push_back(s / 16.0); m = std::max(m, sc.back());
+                }
+                for (size_t i = 0; i < sc.size(); ++i) { const double e = std::exp(sc[i] - m); sum += e; y += e * v[size_t(want[t][i]) * kvw + off + j]; }
+                return y / sum * sigmoid(qh[hd + j]);
+            };
+            set_pos(base);
+            struct { uint32_t heads, kv_heads, hd, q_stride; float scale; uint32_t width, ratio, need_cap; } pp{heads, kvh, hd, 2 * hd, 1.f / 16.f, width, kRatio, need_cap};
+            {
+                Graph g(d);
+                g.dispatch(d.pipeline("attention_prefill_qsa"), {qb, kc, vc, ob, step, sb}, &pp, sizeof(pp), heads, nq);
+                g.run();
+            }
+            const auto o = download(d, ob, size_t(nq) * heads * hd);
+            uint32_t bad = 0;
+            for (uint32_t t = 0; t < nq; ++t)
+                for (uint32_t h = 0; h < heads; h += 5)
+                    for (uint32_t j = 0; j < hd; j += 7) bad += !close(o[(size_t(t) * heads + h) * hd + j], reference(t, h, j), 2e-5);
+            expect(bad == 0, "attention_prefill_qsa pos " + std::to_string(base) + ": " + std::to_string(bad) + " off");
+            // decode: the first token alone through the split + merge pair
+            const uint32_t chunks = (width + 127) / 128;
+            Buffer part = d.device_buffer(size_t(heads) * chunks * (2 + hd) * 4);
+            struct { uint32_t heads, kv_heads, hd, q_stride, chunks; float scale; uint32_t width, ratio; } sp{heads, kvh, hd, 2 * hd, chunks, 1.f / 16.f, width, kRatio};
+            const uint32_t mp[5] = {heads, hd, 2 * hd, chunks, width};
+            {
+                Graph g(d);
+                g.dispatch(d.pipeline("attention_split_qsa"), {qb, kc, vc, part, step, sb}, &sp, sizeof(sp), heads, chunks);
+                g.dispatch(d.pipeline("attention_merge_qsa"), {qb, part, ob, step}, mp, sizeof(mp), heads);
+                g.run();
+            }
+            const auto od = download(d, ob, size_t(heads) * hd);
+            bad = 0;
+            for (uint32_t h = 0; h < heads; ++h)
+                for (uint32_t j = 0; j < hd; j += 3) bad += !close(od[size_t(h) * hd + j], reference(0, h, j), 2e-5);
+            expect(bad == 0, "attention_split_qsa pos " + std::to_string(base) + ": " + std::to_string(bad) + " off");
+        }
+    }
+    // the table RoPE (main attention): rope_tab / rope_batch_tab against the table rotation
+    {
+        const uint32_t heads = 3, stride = 2 * kRot, pos = 8000, n = 2;
+        auto x = randoms(size_t(n) * heads * stride);
+        Buffer xa = upload(d, x), xb = upload(d, x);
+        set_pos(pos);
+        struct { uint32_t heads, stride, rot; float log2_theta; } rp{heads, stride, kRot, std::log2(kTheta)};
+        struct { uint32_t heads, stride, rot; float log2_theta; uint32_t n, token_stride; } bp{heads, stride, kRot, std::log2(kTheta), n, heads * stride};
+        Graph g(d);
+        g.dispatch(d.pipeline("rope_tab"), {xa, step, tb}, &rp, sizeof(rp), (heads * kRot / 2 + 63) / 64);
+        g.dispatch(d.pipeline("rope_batch_tab"), {xb, step, tb}, &bp, sizeof(bp), (heads * kRot / 2 + 63) / 64, n);
+        g.run();
+        const auto ra = download(d, xa, x.size()), rb = download(d, xb, x.size());
+        for (uint32_t t = 0; t < n; ++t)
+            for (uint32_t h = 0; h < heads; ++h)
+                for (uint32_t i = 0; i < stride; ++i) {
+                    const size_t at = (size_t(t) * heads + h) * stride;
+                    double ref = x[at + i];
+                    if (i < kRot) {
+                        const uint32_t kk = i % (kRot / 2);
+                        const double c = tab[(size_t(pos + t) * kRot / 2 + kk) * 2], s = tab[(size_t(pos + t) * kRot / 2 + kk) * 2 + 1];
+                        const double a = x[at + kk], b = x[at + kk + kRot / 2];
+                        ref = i < kRot / 2 ? a * c - b * s : a * s + b * c;
+                    }
+                    if (t == 0) expect(close(ra[at + i], ref, 1e-6), "rope_tab");
+                    expect(close(rb[at + i], ref, 1e-6), "rope_batch_tab");
+                }
+    }
+}
+
 void test_gdn(vk::Device & d) {
     const uint32_t kh = 2, vh = 4, dk = 128, dv = 128, K = 4, width = 2 * kh * dk + vh * dv;
     // conv
@@ -1070,6 +1406,24 @@ void test_gdn(vk::Device & d) {
         for (uint32_t i = 0; i < dv; ++i) {
             const double zv = z[h * dv + i], ref = o[h * dv + i] * fct * nw[i] * zv * sigmoid(float(zv));
             expect(close(go[h * dv + i], ref, 1e-5 * std::abs(ref) + 1e-6), "gdn_out");
+        }
+    }
+    // qwen4exp GDN output norm and sigmoid gate (fn_gated_rms)
+    Buffer q4ob = upload(d, o);
+    struct { uint32_t h, c, n; float eps; } q4op{dv, 0, 0, 1e-6f};
+    {
+        Graph g(d);
+        g.dispatch(d.pipeline("q4_gdn_out"), {q4ob, zb, nwb}, &q4op, sizeof(q4op), vh);
+        g.run();
+    }
+    const auto q4go = download(d, q4ob, vh * dv);
+    for (uint32_t h = 0; h < vh; ++h) {
+        double ss = 0;
+        for (uint32_t i = 0; i < dv; ++i) ss += double(o[h * dv + i]) * o[h * dv + i];
+        const double fct = 1.0 / std::sqrt(ss / dv + 1e-6);
+        for (uint32_t i = 0; i < dv; ++i) {
+            const double zv = z[h * dv + i], ref = o[h * dv + i] * fct * nw[i] * sigmoid(float(zv));
+            expect(close(q4go[h * dv + i], ref, 1e-5 * std::abs(ref) + 1e-6), "q4_gdn_out");
         }
     }
 }
@@ -1317,6 +1671,118 @@ void bench(vk::Device & d) {
 }
 }  // namespace
 
+void test_b8_matmul(vk::Device & d) {
+    std::mt19937 rng_iq(11);
+    for (uint32_t type : {GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_IQ4_XS}) {
+        const std::vector<uint32_t> col_list = (type == GGML_Q8_0) ? std::vector<uint32_t>{128u, 256u, 512u, 2048u} : std::vector<uint32_t>{256u, 512u, 2048u};
+        for (uint32_t cols : col_list) {
+            const uint32_t rows = 37;
+            std::vector<unsigned char> w;
+            if (type == GGML_IQ4_XS) {
+                const uint32_t bb = vk::iq_block_bytes(type), blocks = rows * cols / 256;
+                w.resize(size_t(blocks) * bb + 4);
+                for (auto & b : w) b = uint8_t(rng_iq());
+                const uint16_t h = 0x211f;
+                for (uint32_t k = 0; k < blocks; ++k) std::memcpy(w.data() + size_t(k) * bb, &h, 2);
+            } else {
+                w = random_rows(type, cols, rows);
+            }
+            for (uint32_t Q : {8u, 16u}) {
+                const std::string pfx = Q == 8u ? "b8_" : "b16_";
+                auto x = randoms(Q * cols);
+                Buffer xb = upload(d, x), yb = d.device_buffer(Q * rows * 4);
+                const auto split = type == GGML_Q8_0 ? vk::q8_split(w.data(), size_t(rows) * cols / 32) : std::vector<unsigned char>(4);
+                Buffer wb = type == GGML_Q8_0 ? upload(d, split.data(), split.size()) : upload(d, w.data(), w.size());
+                const std::vector<float> y0(Q * rows, 0.25f);
+                for (uint32_t acc : {0u, 1u}) {
+                    d.upload(yb, 0, y0.data(), y0.size() * 4);
+                    Graph g(d);
+                    if (type == GGML_Q8_0) {
+                        const uint32_t push[4] = {cols, rows, vk::q8_d_word(size_t(rows) * cols / 32), acc};
+                        g.dispatch(d.pipeline(pfx + "q8"), {wb, xb, yb, wb}, push, sizeof(push), (rows + 31) / 32);
+                    } else if (type == GGML_IQ4_XS) {
+                        const uint32_t push[4] = {cols, rows, cols / 256 * vk::iq_block_bytes(type) / 4, acc};
+                        g.dispatch(d.pipeline(pfx + "iq4_xs"), {wb, xb, yb}, push, sizeof(push), (rows + 31) / 32);
+                    } else {
+                        const uint32_t push[4] = {cols, rows, words(type, cols), acc};
+                        g.dispatch(d.pipeline(pfx + suffix(type)), {wb, xb, yb, wb}, push, sizeof(push), (rows + 31) / 32);
+                    }
+                    g.run();
+                    const auto y = download(d, yb, Q * rows);
+                    std::vector<float> row(cols);
+                    const size_t rb = type == GGML_IQ4_XS ? size_t(cols / 256) * vk::iq_block_bytes(type) : w.size() / rows;
+                    double worst = 0;
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        dequantize_host(type, w.data() + r * rb, row.data(), cols);
+                        for (uint32_t q = 0; q < Q; ++q) {
+                            double ref = acc ? y0[q * rows + r] : 0.0, mag = 0;
+                            for (uint32_t c = 0; c < cols; ++c) { ref += double(row[c]) * x[q * cols + c]; mag += std::abs(double(row[c]) * x[q * cols + c]); }
+                            worst = std::max(worst, std::abs(y[q * rows + r] - ref) / (mag + 1e-12));
+                            expect(close(y[q * rows + r], ref, 1e-5 * mag + 1e-6), pfx + "type=" + std::to_string(type) + " cols=" + std::to_string(cols));
+                        }
+                    }
+                    if (acc == 0) std::cout << pfx << "type=" << type << " cols=" << cols << " max_rel=" << worst << '\n';
+                }
+            }
+        }
+    }
+}
+
+void test_dflash2_ops(vk::Device & d) {
+    // 1. df_conv (B=8, C=256, group=16, G=16, ds=64, side=0 & 1)
+    {
+        const uint32_t B = 8, C = 256, group = 16, G = C / group, ds = 4 * G;
+        auto h = randoms(B * C), dyn = randoms(B * ds), base = randoms(4 * C);
+        Buffer hb = upload(d, h), db = upload(d, dyn), bb = upload(d, base), yb = d.device_buffer(B * C * 4);
+        for (uint32_t side : {0u, 1u}) {
+            Graph g(d);
+            const uint32_t push[4] = {C, ds, group, side};
+            g.dispatch(d.pipeline("df_conv"), {hb, db, bb, yb}, push, sizeof(push), (C + 255) / 256, B);
+            g.run();
+            const auto y = download(d, yb, B * C);
+            for (uint32_t t = 0; t < B; ++t)
+                for (uint32_t c = 0; c < C; ++c) {
+                    double ref = 0.0;
+                    for (uint32_t tap = 0; tap < 2; ++tap) {
+                        if (t < tap) continue;
+                        const uint32_t ci = tap + 2 * side;
+                        ref += (double(dyn[t * ds + c / group + G * ci]) + double(base[ci * C + c])) * double(h[(t - tap) * C + c]);
+                    }
+                    expect(close(y[t * C + c], ref, 1e-5), "df_conv side=" + std::to_string(side));
+                }
+        }
+    }
+    // 2. df_topk16 (rows=3, len=5000, chunks=64)
+    {
+        const uint32_t rows = 3, len = 5000, chunks = 64;
+        auto x = randoms(rows * len);
+        x[0 * len + 123] = 50.0f; x[0 * len + 4567] = 50.0f;  // exact tie test
+        Buffer xb = upload(d, x), pv = d.device_buffer(rows * chunks * 16 * 4), pi = d.device_buffer(rows * chunks * 16 * 4);
+        Buffer ov = d.device_buffer(rows * 16 * 4), oi = d.device_buffer(rows * 16 * 4);
+        Graph g(d);
+        const uint32_t p0[3] = {len, chunks, 0u}, p1[3] = {len, chunks, 1u};
+        g.dispatch(d.pipeline("df_topk16"), {xb, oi, pv, pi}, p0, sizeof(p0), chunks, rows);
+        g.barrier();
+        g.dispatch(d.pipeline("df_topk16"), {pv, pi, ov, oi}, p1, sizeof(p1), 1, rows);
+        g.run();
+        const auto vals = download(d, ov, rows * 16);
+        std::vector<uint32_t> idxs(rows * 16);
+        d.download(oi, 0, idxs.data(), idxs.size() * 4);
+        for (uint32_t r = 0; r < rows; ++r) {
+            std::vector<uint32_t> ord(len);
+            std::iota(ord.begin(), ord.end(), 0u);
+            std::partial_sort(ord.begin(), ord.begin() + 16, ord.end(), [&](uint32_t a, uint32_t b) {
+                return x[r * len + a] > x[r * len + b] || (x[r * len + a] == x[r * len + b] && a < b);
+            });
+            for (uint32_t k = 0; k < 16; ++k) {
+                expect(idxs[r * 16 + k] == ord[k], "df_topk16 idx");
+                expect(vals[r * 16 + k] == x[r * len + ord[k]], "df_topk16 val");
+            }
+        }
+    }
+    std::cout << "dflash2 ops (df_conv, df_topk16): PASS\n";
+}
+
 int main(int argc, char ** argv) {
     std::unique_ptr<vk::Device> d;
     try {
@@ -1327,6 +1793,8 @@ int main(int argc, char ** argv) {
     }
     std::cout << "device: " << d->name() << " subgroup " << d->subgroup() << '\n';
     try {
+        if (argc > 1 && std::string(argv[1]) == "--iq") { test_iq_matvec(*d); return failures ? 1 : 0; }
+        if (argc > 1 && std::string(argv[1]) == "--qsa") { test_qsa(*d); std::cout << (failures ? "FAILED" : "PASS") << '\n'; return failures ? 1 : 0; }
         if (argc > 1 && std::string(argv[1]) == "--bench") { bench(*d); bench_matmul(*d); return 0; }
         if (argc > 1 && std::string(argv[1]) == "--bench-matmul") { bench_matmul(*d); return 0; }
         if (argc > 1 && std::string(argv[1]) == "--bench-gemm") { bench_gemm(*d, argc > 2 ? argv[2] : ""); return 0; }
@@ -1351,6 +1819,9 @@ int main(int argc, char ** argv) {
             return failures ? 1 : 0;
         }
         test_matvec(*d);
+        test_iq_matvec(*d);
+        test_b8_matmul(*d);
+        test_dflash2_ops(*d);
         test_bf16_matvec(*d);
         test_inkling_batch_projections(*d);
         test_inkling_kv_checkpoints(*d);
@@ -1377,6 +1848,7 @@ int main(int argc, char ** argv) {
         test_inkling_attention(*d, false);
         test_inkling_attention(*d, true);
         test_gdn(*d);
+        test_qsa(*d);
     } catch (const std::exception & e) {
         std::cerr << "error: " << e.what() << '\n';
         return 1;
