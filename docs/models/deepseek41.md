@@ -1,8 +1,10 @@
 # DeepSeek-V4.1 (`deepseek41`)
 
-The experimental CUDA engine targets the text path of DeepSeek-V4.1-Flash-1017 from either the Unsloth
-`UD-IQ1_S` GGUF or a Hugging Face EXL3 checkpoint folder (`config.json` + safetensors shards +
-`ngram_embedding.safetensors`). The `ds41-ref` tool runs a separate CPU reference on GGUF weights and token IDs.
+The experimental CUDA engine targets DeepSeek-V4.1-Flash (`1017` and `1214` checkpoints) from either GGUF shards
+(e.g. Unsloth `UD-IQ1_S`, `UD-IQ2_XXS`, or other supported banked GGUF quantizations) or a Hugging Face EXL3
+checkpoint folder (`config.json` + safetensors shards + either single-file `ngram_embedding.safetensors` or the
+official `1214` multi-shard Engram FP8 files `model-00047-of-00048.safetensors` / `model-00048-of-00048.safetensors`).
+The `ds41-ref` tool runs a separate CPU reference on GGUF weights and token IDs.
 
 ## CUDA bring-up
 
@@ -29,17 +31,17 @@ context-lookup speculative drafting is enabled by default (exact with respect to
 `--draft-max N` or `TQLLM_DS41_SUFFIX_DRAFT=auto|off|0..7`, and in `--split layer` mode all ranks must use the same
 `TQLLM_DS41_SUFFIX_DRAFT`). Optional native DSpark neural drafting is enabled with `-md / --model-draft`, accepting
 either a standalone DSpark GGUF (`general.architecture = "dflash"`, e.g. `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf`
-with native `MXFP4` experts) or an EXL3 checkpoint folder containing `mtp.0..2` (`GGML_X3` experts). DSpark runs on the
+or `dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf`) or an EXL3 checkpoint folder containing `mtp.0..2` (`GGML_X3` experts). DSpark runs on the
 last split rank alongside `output.weight` and layers 37-39; only the last rank opens the drafter file, though in
 `--split layer` mode all ranks must pass the same `-md` value. Its VRAM footprint and lowest tapped layer are accounted
-for automatically by `--split layer`, and confidence truncation is configured via `TQLLM_DS41_DSPARK_CONF` (`auto` =
+for automatically by `--split layer` (staying GPU-resident when headroom allows, or offloading to CPU otherwise), and confidence truncation is configured via `TQLLM_DS41_DSPARK_CONF` (`auto` =
 0.65 on partial-VRAM expert banks / 0.25 on full-VRAM banks, `0` / `off` = accept all slots, or explicit `0..1`).
 Routed experts of the target model load via the shared WeightFormat capability path: all banked GGUF formats with
 `load_into` + grouped expert kernels (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`,
-`IQ4_XS`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `MXFP4`, `NVFP4G`), streamed uniform EXL3 (`GGML_X3`) banks,
+`IQ4_XS`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `MXFP4`, `NVFP4G`), streamed EXL3 (`GGML_X3`, `K=1..8`) banks,
 or `F32` / mixed `F32`+`MXFP4` layers; unsupported types are refused at load. An EXL3 checkpoint folder can serve both the target model and its
-bundled `mtp.0..2` DSpark drafter (`--model <folder> -md <folder>`), reading `ngram_embedding.safetensors` row by row
-on demand and streaming cold experts through the elastic pinned host tier. Neither the GGUF nor EXL3 CUDA path has a
+bundled `mtp.0..2` DSpark drafter (`--model <folder> -md <folder>`), reading single-file or multi-shard Engram FP8 tables row by row
+on demand via `O_DIRECT` and co-executing cold experts across the elastic pinned host tier (AVX2+FMA CPU lane + GPU transient scratch). Neither the GGUF nor EXL3 CUDA path has a
 bit-exact reference path yet (GGUF routed experts run int8-activation MMQ, and EXL3 weights use quantized trellis kernels),
 so `--exact on` logs that this engine has no exact path. Vision is supported via `--mmproj <mmproj-BF16.gguf>`
 (`clip.projector_type = deepseek41v`, 32-layer ViT + 3x3 aligner on rank 0, Engram `DEAD` masking and content-keyed
