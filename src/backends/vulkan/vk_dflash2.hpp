@@ -57,7 +57,7 @@ public:
         out_norm_ = load_f32("output_norm.weight", hidden_);
         sel_hidden_ = load_q8({"selector_hidden.weight"}, hidden_);
 
-        // Selector tables stay host-mapped (only 112 rows dequantized per draft round)
+        // Selector tables stay in host RAM (~135 MB total, zero VRAM, zero HDD page faults during draft)
         const auto & tp = f.tensors.at("selector_predecessor.weight");
         const auto & tn = f.tensors.at("selector_successor.weight");
         if (tp.ne.size() != 2 || tn.ne.size() != 2 || tp.ne[0] != rank_ || tn.ne[0] != rank_)
@@ -66,8 +66,16 @@ public:
         sel_next_type_ = tn.type;
         sel_prev_rb_ = gguf_row_bytes(tp.type, rank_);
         sel_next_rb_ = gguf_row_bytes(tn.type, rank_);
-        sel_prev_data_ = map_.tensor("selector_predecessor.weight").data;
-        sel_next_data_ = map_.tensor("selector_successor.weight").data;
+        {
+            const auto bp = map_.tensor("selector_predecessor.weight");
+            sel_prev_buf_.assign(bp.data, bp.data + bp.size);
+            map_.release_tensor("selector_predecessor.weight");
+            const auto bn = map_.tensor("selector_successor.weight");
+            sel_next_buf_.assign(bn.data, bn.data + bn.size);
+            map_.release_tensor("selector_successor.weight");
+            sel_prev_data_ = sel_prev_buf_.data();
+            sel_next_data_ = sel_next_buf_.data();
+        }
 
         std::vector<std::string> kv_names;
         L_.reserve(nl);
@@ -410,9 +418,10 @@ private:
     Q8Mat fc_, sel_hidden_, w_kv_all_;
     Buffer enc_norm_, out_norm_;
     std::vector<Layer> L_;
-    // Host-mapped selector tables
+    // Host-RAM selector tables (loaded once, zero VRAM and zero HDD page faults)
     uint32_t sel_prev_type_ = 0, sel_next_type_ = 0;
     size_t sel_prev_rb_ = 0, sel_next_rb_ = 0;
+    std::vector<char> sel_prev_buf_, sel_next_buf_;
     const char * sel_prev_data_ = nullptr, * sel_next_data_ = nullptr;
     // Scratch
     Buffer x_, r_, a_, b_, te_, t_, o_, q_, act_, dyn_, dynf_, inj_g_, inj_kv_, pv_, pi_;

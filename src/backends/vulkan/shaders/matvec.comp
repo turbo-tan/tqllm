@@ -33,29 +33,50 @@ void main() {
     const uint cnt = grp[goff + 1u];
     if (cnt == 0u) return;
     const uint base = grp[goff] + row * p.row_words;
-    float acc[8];
-    uint xoff[8], yoff[8];
-    for (uint j = 0u; j < cnt; ++j) {
-        acc[j] = 0.0;
-        xoff[j] = grp[goff + 2u + j] * p.x_stride;
-        yoff[j] = grp[goff + 10u + j] * p.rows;
-    }
+    const uint xo0 = grp[goff + 2u] * p.x_stride;
+    const uint xo1 = cnt > 1u ? grp[goff + 3u] * p.x_stride : 0u;
+    const uint xo2 = cnt > 2u ? grp[goff + 4u] * p.x_stride : 0u;
+    const uint xo3 = cnt > 3u ? grp[goff + 5u] * p.x_stride : 0u;
+    const uint xo4 = cnt > 4u ? grp[goff + 6u] * p.x_stride : 0u;
+    const uint xo5 = cnt > 5u ? grp[goff + 7u] * p.x_stride : 0u;
+    const uint xo6 = cnt > 6u ? grp[goff + 8u] * p.x_stride : 0u;
+    const uint xo7 = cnt > 7u ? grp[goff + 9u] * p.x_stride : 0u;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
     float v[16];
     uint i0, i1;
+#define ACC_TOK(a, xo) \
+    { \
+        for (uint k = 0u; k < 8u; ++k) a = fma(v[k], x[(xo) + i0 + k], a); \
+        for (uint k = 0u; k < 8u; ++k) a = fma(v[8u + k], x[(xo) + i1 + k], a); \
+    }
     for (uint ci = gl_LocalInvocationID.x; ci < p.cols / 16u; ci += gl_WorkGroupSize.x) {
         chunk_values(base, ci, v, i0, i1);
-        for (uint j = 0u; j < cnt; ++j) {
-            const uint offset = xoff[j];
-            for (uint k = 0u; k < 8u; ++k) acc[j] = fma(v[k], x[offset + i0 + k], acc[j]);
-            for (uint k = 0u; k < 8u; ++k) acc[j] = fma(v[8u + k], x[offset + i1 + k], acc[j]);
-        }
+        ACC_TOK(a0, xo0);
+        if (cnt > 1u) ACC_TOK(a1, xo1);
+        if (cnt > 2u) ACC_TOK(a2, xo2);
+        if (cnt > 3u) ACC_TOK(a3, xo3);
+        if (cnt > 4u) ACC_TOK(a4, xo4);
+        if (cnt > 5u) ACC_TOK(a5, xo5);
+        if (cnt > 6u) ACC_TOK(a6, xo6);
+        if (cnt > 7u) ACC_TOK(a7, xo7);
     }
-    for (uint j = 0u; j < cnt; ++j) {
-        float total;
-        WG_SUM(acc[j], red, total);
-        const uint index = yoff[j] + row;
-        if (gl_LocalInvocationID.x == 0u) y[index] = p.accumulate != 0u ? y[index] + total : total;
+#undef ACC_TOK
+#define EMIT_TOK(a, j) \
+    { \
+        float total; \
+        WG_SUM(a, red, total); \
+        const uint index = grp[goff + 10u + (j)] * p.rows + row; \
+        if (gl_LocalInvocationID.x == 0u) y[index] = p.accumulate != 0u ? y[index] + total : total; \
     }
+    EMIT_TOK(a0, 0u);
+    if (cnt > 1u) EMIT_TOK(a1, 1u);
+    if (cnt > 2u) EMIT_TOK(a2, 2u);
+    if (cnt > 3u) EMIT_TOK(a3, 3u);
+    if (cnt > 4u) EMIT_TOK(a4, 4u);
+    if (cnt > 5u) EMIT_TOK(a5, 5u);
+    if (cnt > 6u) EMIT_TOK(a6, 6u);
+    if (cnt > 7u) EMIT_TOK(a7, 7u);
+#undef EMIT_TOK
     return;
 #else
 #ifdef EXPERTS

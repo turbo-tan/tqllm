@@ -736,22 +736,33 @@ private:
         if (ple_hist_) ple_hist_->reset();
     }
 
-    // ---- PLE parallel NCQ prefetch + host dequant ----
-    void gather_ple_rows(const std::vector<int32_t> & rows, float * out) const {
-        const size_t rb = row_bytes(ngram_->type, ngram_dim_);
+    // ---- PLE sorted-LBA parallel NCQ prefetch + host dequant ----
+    void advise_ple_rows(const std::vector<int32_t> & rows) const {
 #ifdef __linux__
         static const size_t page = size_t(sysconf(_SC_PAGESIZE));
-        if (rows.size() > 1 && page > 0) {
-            for (int32_t r : rows) {
-                const uintptr_t p = reinterpret_cast<uintptr_t>(ngram_bytes_ + rb * size_t(r));
-                const uintptr_t base = p & ~(page - 1);
-                const size_t len = ((p + rb) - base + page - 1) & ~(page - 1);
-                ::madvise(reinterpret_cast<void *>(base), len, MADV_WILLNEED);
-            }
+        if (rows.empty() || page == 0) return;
+        const size_t rb = row_bytes(ngram_->type, ngram_dim_);
+        std::vector<int32_t> sorted(rows.begin(), rows.end());
+        std::sort(sorted.begin(), sorted.end());
+        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+        for (int32_t r : sorted) {
+            const uintptr_t p = reinterpret_cast<uintptr_t>(ngram_bytes_ + rb * size_t(r));
+            const uintptr_t base = p & ~(page - 1);
+            const size_t len = ((p + rb) - base + page - 1) & ~(page - 1);
+            ::madvise(reinterpret_cast<void *>(base), len, MADV_WILLNEED);
         }
+#else
+        (void) rows;
 #endif
+    }
+    void dequant_ple_rows(const std::vector<int32_t> & rows, float * out) const {
+        const size_t rb = row_bytes(ngram_->type, ngram_dim_);
         for (size_t h = 0; h < rows.size(); ++h)
             dequantize_host(ngram_->type, ngram_bytes_ + rb * size_t(rows[h]), out + h * ngram_dim_, ngram_dim_);
+    }
+    void gather_ple_rows(const std::vector<int32_t> & rows, float * out) const {
+        if (rows.size() > 1) advise_ple_rows(rows);
+        dequant_ple_rows(rows, out);
     }
 
     // ---- LFU+LRU victim slot picker (never evicts a slot stamped == clock_) ----
@@ -1303,22 +1314,30 @@ private:
             const uint32_t tok = tokens[t < n ? t : n - 1];
             dequantize_host(embed_type_, emb_base + erb * tok, eout + size_t(t) * hidden_, hidden_);
         }
+        std::vector<int32_t> ple_rows;
+        bool ple_pending = false;
         if (ple_hist_) {
-            std::vector<int32_t> all_rows;
             const size_t nheads = cfg_.ple.offsets.size();
-            all_rows.reserve(size_t(kBatch) * nheads);
+            ple_rows.reserve(size_t(kBatch) * nheads);
+            std::vector<int32_t> last_rows;
             for (uint32_t t = 0; t < kBatch; ++t) {
-                const uint32_t tok = tokens[t < n ? t : n - 1];
-                const auto rows = ple_hist_->append(int32_t(tok));
-                all_rows.insert(all_rows.end(), rows.begin(), rows.end());
+                if (t < n) last_rows = ple_hist_->append(int32_t(tokens[t]));
+                ple_rows.insert(ple_rows.end(), last_rows.begin(), last_rows.end());
             }
-            gather_ple_rows(all_rows, static_cast<float *>(ple_in_.mapped));
+            advise_ple_rows(ple_rows);  // start sorted-LBA HDD readahead before Layer 0 runs on GPU
+            ple_pending = true;
         }
         if (stats_on_) t_ple_ms_ += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         auto & gs = save_snap ? graphs_v8_ : graphs_b8_;
         if (gs.empty())
             for (int l = 0; l <= layers_; ++l) gs.push_back(record_b8(l, save_snap));
         for (int l = 0; l <= layers_; ++l) {
+            if (ple_pending && l < layers_ && L_[size_t(l)].ple) {
+                const auto tp = stats_on_ ? clk::now() : clk::time_point{};
+                dequant_ple_rows(ple_rows, static_cast<float *>(ple_in_.mapped));
+                if (stats_on_) t_ple_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tp).count();
+                ple_pending = false;
+            }
             const auto tg = stats_on_ ? clk::now() : clk::time_point{};
             gs[size_t(l)]->run();
             if (stats_on_) t_gpu_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tg).count();

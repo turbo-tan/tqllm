@@ -31,52 +31,79 @@ void iq_chunk(uint bb, uint c, out float v[16]) {
     const float db = d * (0.5 + float(a1 >> 28)) * 0.25;
     for (uint gi = 0u; gi < 2u; ++gi) {
         const uint l = 2u * hf + gi, g = (a0 >> (8u * l)) & 0xffu, sg = iqt[IQT_SIGNS + ((a1 >> (7u * l)) & 127u)];
-        for (uint j = 0u; j < 8u; ++j) v[8u * gi + j] = db * float(iq_g8(IQT_2XXS, g, j)) * iq_sign(sg, j);
+        const uint w0 = iqt[IQT_2XXS + 2u * g], w1 = iqt[IQT_2XXS + 2u * g + 1u];
+        for (uint j = 0u; j < 4u; ++j) {
+            v[8u * gi + j] = db * float((w0 >> (8u * j)) & 0xffu) * iq_sign(sg, j);
+            v[8u * gi + 4u + j] = db * float((w1 >> (8u * j)) & 0xffu) * iq_sign(sg, 4u + j);
+        }
     }
 #elif FMT == 117  // IQ2_XS 74 bytes: d, 32 x u16 (9-bit grid index, 7-bit sign index), 8 scale bytes
     const float d = iq_half(iq_u16(bb, 0u));
     const uint sc = iq_u8(bb, 66u + ib);
     const float db = d * (0.5 + float(hf == 0u ? (sc & 15u) : (sc >> 4))) * 0.25;
+    const uint qpair = iq_u32(bb, 2u + 2u * (4u * ib + 2u * hf));
     for (uint gi = 0u; gi < 2u; ++gi) {
-        const uint l = 2u * hf + gi, q = iq_u16(bb, 2u + 2u * (4u * ib + l)), sg = iqt[IQT_SIGNS + (q >> 9)];
-        for (uint j = 0u; j < 8u; ++j) v[8u * gi + j] = db * float(iq_g8(IQT_2XS, q & 511u, j)) * iq_sign(sg, j);
+        const uint q = (qpair >> (16u * gi)) & 0xffffu, g = q & 511u, sg = iqt[IQT_SIGNS + (q >> 9)];
+        const uint w0 = iqt[IQT_2XS + 2u * g], w1 = iqt[IQT_2XS + 2u * g + 1u];
+        for (uint j = 0u; j < 4u; ++j) {
+            v[8u * gi + j] = db * float((w0 >> (8u * j)) & 0xffu) * iq_sign(sg, j);
+            v[8u * gi + 4u + j] = db * float((w1 >> (8u * j)) & 0xffu) * iq_sign(sg, 4u + j);
+        }
     }
 #elif FMT == 122  // IQ2_S 82 bytes: d, qs[32] grid-index low bytes, signs[32], qh[8], scales[8]
     const float d = iq_half(iq_u16(bb, 0u));
     const uint sc = iq_u8(bb, 74u + ib), qh = iq_u8(bb, 66u + ib);
     const float db = d * (0.5 + float(hf == 0u ? (sc & 15u) : (sc >> 4))) * 0.25;
+    const uint qs2 = iq_u16(bb, 2u + 4u * ib + 2u * hf);
+    const uint sg2 = iq_u16(bb, 34u + 4u * ib + 2u * hf);
     for (uint gi = 0u; gi < 2u; ++gi) {
-        const uint l = 2u * hf + gi, g = iq_u8(bb, 2u + 4u * ib + l) | ((qh << (8u - 2u * l)) & 0x300u);
-        const uint sg = iq_u8(bb, 34u + 4u * ib + l);
-        for (uint j = 0u; j < 8u; ++j) v[8u * gi + j] = db * float(iq_g8(IQT_2S, g, j)) * iq_sign(sg, j);
+        const uint l = 2u * hf + gi;
+        const uint g = ((qs2 >> (8u * gi)) & 0xffu) | ((qh << (8u - 2u * l)) & 0x300u);
+        const uint sg = (sg2 >> (8u * gi)) & 0xffu;
+        const uint w0 = iqt[IQT_2S + 2u * g], w1 = iqt[IQT_2S + 2u * g + 1u];
+        for (uint j = 0u; j < 4u; ++j) {
+            v[8u * gi + j] = db * float((w0 >> (8u * j)) & 0xffu) * iq_sign(sg, j);
+            v[8u * gi + 4u + j] = db * float((w1 >> (8u * j)) & 0xffu) * iq_sign(sg, 4u + j);
+        }
     }
 #elif FMT == 118  // IQ3_XXS 98 bytes: d, qs[64] grid indices, per 32 weights a u32 (4 x 7-bit sign index, parity, 4-bit scale)
     const float d = iq_half(iq_u16(bb, 0u));
     const uint a = iq_u32(bb, 66u + 4u * ib);
     const float db = d * (0.5 + float(a >> 28)) * 0.5;
+    const uint qs4 = iq_u32(bb, 2u + 8u * ib + 4u * hf);
     for (uint gi = 0u; gi < 2u; ++gi) {
         const uint l = 2u * hf + gi, i7 = (a >> (7u * l)) & 127u, sg = i7 | ((bitCount(i7) & 1u) << 7);
         for (uint h = 0u; h < 2u; ++h) {
-            const uint g = iq_u8(bb, 2u + 8u * ib + 2u * l + h);
-            for (uint j = 0u; j < 4u; ++j) v[8u * gi + 4u * h + j] = db * float(iq_g4(IQT_3XXS, g, j)) * iq_sign(sg, 4u * h + j);
+            const uint g = (qs4 >> (8u * (2u * gi + h))) & 0xffu;
+            const uint gw = iqt[IQT_3XXS + g];
+            for (uint j = 0u; j < 4u; ++j) v[8u * gi + 4u * h + j] = db * float((gw >> (8u * j)) & 0xffu) * iq_sign(sg, 4u * h + j);
         }
     }
 #elif FMT == 121  // IQ3_S 110 bytes: d, qs[64], qh[8], signs[32], scales[4]
     const float d = iq_half(iq_u16(bb, 0u));
     const float db = d * float(1u + 2u * ((iq_u8(bb, 106u + (ib >> 1)) >> (4u * (ib & 1u))) & 15u));
     const uint qh = iq_u8(bb, 66u + ib);
+    const uint qs4 = iq_u32(bb, 2u + 8u * ib + 4u * hf);
+    const uint sg2 = iq_u16(bb, 74u + 4u * ib + 2u * hf);
     for (uint k = 0u; k < 4u; ++k) {
-        const uint w = 4u * hf + k, g = iq_u8(bb, 2u + 8u * ib + w) | (((qh >> w) & 1u) << 8);
-        const uint sg = iq_u8(bb, 74u + 4u * ib + (w >> 1)) >> (4u * (w & 1u));
-        for (uint j = 0u; j < 4u; ++j) v[4u * k + j] = db * float(iq_g4(IQT_3S, g, j)) * iq_sign(sg, j);
+        const uint w = 4u * hf + k;
+        const uint g = ((qs4 >> (8u * k)) & 0xffu) | (((qh >> w) & 1u) << 8);
+        const uint sg = (sg2 >> (4u * k)) & 0xfu;
+        const uint gw = iqt[IQT_3S + g];
+        for (uint j = 0u; j < 4u; ++j) v[4u * k + j] = db * float((gw >> (8u * j)) & 0xffu) * iq_sign(sg, j);
     }
 #elif FMT == 119  // IQ1_S 50 bytes: d, qs[32], qh[8] x u16 (3 index bits a group of 8, 3-bit scale, delta sign)
     const float d = iq_half(iq_u16(bb, 0u));
     const uint qh = iq_u16(bb, 34u + 2u * ib);
     const float dl = d * float(2u * ((qh >> 12) & 7u) + 1u), delta = (qh & 0x8000u) != 0u ? -0.125 : 0.125;
+    const uint qs2 = iq_u16(bb, 2u + 4u * ib + 2u * hf);
     for (uint gi = 0u; gi < 2u; ++gi) {
-        const uint l = 2u * hf + gi, g = iq_u8(bb, 2u + 4u * ib + l) | (((qh >> (3u * l)) & 7u) << 8);
-        for (uint j = 0u; j < 8u; ++j) v[8u * gi + j] = dl * (iq_s8(iq_g8(IQT_1S, g, j)) + delta);
+        const uint l = 2u * hf + gi, g = ((qs2 >> (8u * gi)) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8);
+        const uint w0 = iqt[IQT_1S + 2u * g], w1 = iqt[IQT_1S + 2u * g + 1u];
+        for (uint j = 0u; j < 4u; ++j) {
+            v[8u * gi + j] = dl * (iq_s8((w0 >> (8u * j)) & 0xffu) + delta);
+            v[8u * gi + 4u + j] = dl * (iq_s8((w1 >> (8u * j)) & 0xffu) + delta);
+        }
     }
 #elif FMT == 129  // IQ1_M 56 bytes: qs[32], qh[16], scales[4] x u16 (FP16 d in the four top nibbles, 3-bit sub-block scales)
     const uint s0 = iq_u16(bb, 48u), s1 = iq_u16(bb, 50u), s2 = iq_u16(bb, 52u), s3 = iq_u16(bb, 54u);
@@ -84,11 +111,15 @@ void iq_chunk(uint bb, uint c, out float v[16]) {
     const uint sc = iq_u16(bb, 48u + 2u * (ib >> 1));
     const float dl = d * float(2u * ((sc >> (6u * (ib & 1u) + 3u * hf)) & 7u) + 1u);
     const uint qh = iq_u8(bb, 32u + 2u * ib + hf);
+    const uint qs2 = iq_u16(bb, 4u * ib + 2u * hf);
     for (uint gi = 0u; gi < 2u; ++gi) {
-        const uint l = 2u * hf + gi;
-        const uint g = iq_u8(bb, 4u * ib + l) | ((gi == 0u ? (qh << 8) : (qh << 4)) & 0x700u);
+        const uint g = ((qs2 >> (8u * gi)) & 0xffu) | ((gi == 0u ? (qh << 8) : (qh << 4)) & 0x700u);
         const float delta = (qh & (gi == 0u ? 0x08u : 0x80u)) != 0u ? -0.125 : 0.125;
-        for (uint j = 0u; j < 8u; ++j) v[8u * gi + j] = dl * (iq_s8(iq_g8(IQT_1S, g, j)) + delta);
+        const uint w0 = iqt[IQT_1S + 2u * g], w1 = iqt[IQT_1S + 2u * g + 1u];
+        for (uint j = 0u; j < 4u; ++j) {
+            v[8u * gi + j] = dl * (iq_s8((w0 >> (8u * j)) & 0xffu) + delta);
+            v[8u * gi + 4u + j] = dl * (iq_s8((w1 >> (8u * j)) & 0xffu) + delta);
+        }
     }
 #elif FMT == 123  // IQ4_XS 136 bytes: d, scales_h (u16), scales_l[4], qs[128] (two 4-bit non-linear indices a byte)
     const float d = iq_half(iq_u16(bb, 0u));
