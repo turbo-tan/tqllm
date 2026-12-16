@@ -1030,7 +1030,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                   for (int l = 0; l <= c.layers; ++l) {
                       auto * cache = l < c.layers ? f.cache.get() : f.mtp_cache.get();
                       if (!cache) continue;
-                      (void) cache->prepare(l, all);
+                      (void) cache->prepare_for_compute(l, all);
                       fn(cache->gate(), c.expert_ff, c.hidden);
                       fn(cache->up(), c.expert_ff, c.hidden);
                       fn(cache->down(), c.hidden, c.expert_ff);
@@ -1062,7 +1062,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           std::vector<int> seen;
           for (int l = 0; l < c.layers; ++l) {
               if (!f.cache->has_layout(l) || f.cache->slots(l) < 16) continue;
-              (void) f.cache->prepare(l, {0});
+              (void) f.cache->prepare_for_compute(l, {0});
               const tqllm::Mat g = f.cache->gate(), u = f.cache->up();
               if (!g.fmt || !u.fmt || g.fmt->u4h_id() < 0 || g.fmt->u4h_id() != u.fmt->u4h_id()) continue;
               const int id = g.fmt->u4h_id();

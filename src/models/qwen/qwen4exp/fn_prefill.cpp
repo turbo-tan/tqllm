@@ -298,7 +298,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         if (st.layer != layer || st.cache != &cache) { st.cache = &cache; st.layer = layer; st.plan.clear(); st.issued = 0; }
     } else if (!cache.bank_ready(layer)) {  // first use of this layer: its bank takes the most routed experts (later decode hits)
         std::vector<int> top = tqllm::flashnext::bank_experts(cnt, layer, size_t(cache.plan_slots(layer)), cp.rt.cpu_owned); std::sort(top.begin(), top.end());
-        cache.prepare(layer, top); ck(cudaStreamSynchronize(nullptr));
+        cache.prepare_for_compute(layer, top); ck(cudaStreamSynchronize(nullptr));
         if (stage_k > 0) {
             size_t off[6]; const auto b_lay = cache.bank_layout(layer); stage_offsets(b_lay, stage_k, off);
             const size_t need = off[5] + align256(size_t(stage_k) * b_lay.piece[5]);
@@ -338,7 +338,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     hot_passes = tqllm::flashnext::bank_passes(hot, size_t(bank_cap), [&](int e) { return cache.resident(layer, e); });
     require(hot_passes.size() == 1 || groups == 0, "layer-major prefill: bank passes beside staged experts");
     if (!hot.empty()) {
-        const auto slots = cache.prepare(layer, hot_passes[0], temp_bank ? bank_cap : 0);
+        const auto slots = cache.prepare_for_compute(layer, hot_passes[0], temp_bank ? bank_cap : 0);
         plan_pass(hot_passes[0], slots, bank_cap);
     }
     for (int g = 0; g < groups; ++g) {
@@ -544,7 +544,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     for (size_t k = 1; k < hot_passes.size(); ++k) {
         ck(cudaDeviceSynchronize());
         const int cap = cache.plan_slots(layer);
-        const auto slots = cache.prepare(layer, hot_passes[k]);
+        const auto slots = cache.prepare_for_compute(layer, hot_passes[k]);
         passes.clear(); total = 0;
         {   Pass ps{cap, 1, 0, std::vector<int>(size_t(E), -1)};
             const int * ids_h = st.ids_host;

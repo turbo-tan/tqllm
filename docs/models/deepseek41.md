@@ -1,0 +1,60 @@
+# DeepSeek-V4.1 (`deepseek41`)
+
+The experimental CUDA engine targets the text path of DeepSeek-V4.1-Flash-1017 with the Unsloth
+`UD-IQ1_S` GGUF. The `ds41-ref` tool runs a separate CPU reference on the same weights and token IDs.
+
+## CUDA bring-up
+
+Pass the first GGUF shard and keep all five shards together. For a two-GPU run, use one `tqserve`
+process per GPU. Rank 0 serves HTTP; rank 1 follows rank 0:
+
+```bash
+# Terminal 1
+CUDA_VISIBLE_DEVICES=0 tqserve --model "$MODEL" --context 4096 --np 1 \
+  --split layer --tp-rank 0 --tp-world 2 --tp-port 29600 --port 8086
+
+# Terminal 2
+CUDA_VISIBLE_DEVICES=1 tqserve --model "$MODEL" --context 4096 --np 1 \
+  --split layer --tp-rank 1 --tp-world 2 --tp-peer 127.0.0.1 --tp-port 29600
+```
+
+By default the ranks choose the layer split from available VRAM. To put the first 22 layers on rank 0
+and the remaining 18 on rank 1, add `--split-at 22` to both commands. The engine sizes expert banks from
+free VRAM and reads missing expert slices from the GGUF shards. Engram is read row by row.
+
+The engine serves one slot (`--np 1`). It honours the client's `temperature`, `top_p`, `top_k`, `seed` and the
+repeat / frequency / presence penalties; with `temperature: 0` it is greedy and ignores the penalties. Routed experts
+are IQ1_S or IQ2_XXS (F32 or MXFP4 for a whole layer); another type is refused at load. They run int8-activation
+GEMMs, so `--exact on` logs that this engine has no exact path. DSpark, EXL3 and vision are outside this milestone.
+Chunked and incremental inference can round differently. The CUDA engine has not passed the release coherence gate.
+
+When a long prompt needs more memory than is free, the prefill lends expert banks: lent layers compute on a small
+temporary bank, and after the prefill each bank is reloaded with the prompt's last experts first, the rest arriving
+while the ranks wait on each other or between requests. `TQLLM_DEBUG=ds41_route_trace:PATH` writes the routed experts
+and bank events of each request.
+
+## CPU reference
+
+- **Config & schema validation** (`ds41_config.hpp` / `ds41_config.cpp`): parses `deepseek41.*` GGUF metadata, verifies
+  all required tensor names and shapes (including 2-D/3-D `attn_output_a.weight` and combined-table `ple.layers` Engram
+  metadata), and rejects unsupported Engram dialects explicitly.
+- **Engram hashing & positioned row I/O** (`ds41_engram.hpp` / `ds41_engram.cpp`): stateless `uint64_t` rolling XOR
+  n-gram hash and cross-platform lazy row reader (`os::ReadFile`) for `per_layer_token_embd.weight` and
+  `token_embd.weight` (never loads the 111 GB Engram table into RAM).
+- **CPU reference forward** (`ds41_cpu_ref.hpp` / `ds41_cpu_ref.cpp`): FP32 host forward using shared `src/experts/moe.cpp`
+  (`SqrtSoftplus` routing), 4-stream Sinkhorn mHC with lagged `pre`, sliding-window ring buffer + compressed shared KV
+  (`ratio` 0/1/2), 2-stage sparse indexer with candidate block selection, grouped Output LoRA, and optional DeepSeek/Maya
+  FP8/FP4 activation rounding (`--act-quant ref|fp32`).
+- **Core GGUF & tokenizer extensions**: `GGML_MXFP4` (39), `GGML_F8_E4M3` (43), `GGML_MXFP8_BLK` (67 / Unsloth 43),
+  exact 64-bit integer metadata arrays, shard-preserving `gguf_expert_slice`, and the `joyai-llm` / `deepseek3`
+  pre-tokenizer in `src/core/tokenizer.cpp`.
+
+## Usage
+
+```bash
+ds41-ref --model <path-to-shard-00001-of-0000N.gguf> --schema-only
+ds41-ref --model <path-to-shard-00001-of-0000N.gguf> --ids 0,671,6102 --act-quant ref --dump-logits out.f32
+```
+
+`ctest -R '^ds41-'` checks the CPU reference and, in a CUDA build, the CUDA kernels, CPU/GPU logits,
+bounded expert banks, and layer splits when two devices are visible.

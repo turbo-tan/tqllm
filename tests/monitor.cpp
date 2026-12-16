@@ -274,6 +274,18 @@ int main(int argc, char ** argv) {
             const auto reqs = snapshot(fm).get("requests")->arr;
             check(reqs.size() == 1 && reqs[0].get("phase")->str == "complete", "empty fixture mode spawned ghost request");
         }
+        {
+            // tqnet::peer_closed: idle -> false, pipelined byte -> false (not consumed), closed -> true
+            int pair[2]; check(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "peer_closed socketpair");
+            check(!tqnet::peer_closed(-1), "peer_closed ignores invalid fd");
+            check(!tqnet::peer_closed(pair[0]), "peer_closed false on idle socket");
+            check(::send(pair[1], "x", 1, 0) == 1, "peer_closed send pipelined byte");
+            check(!tqnet::peer_closed(pair[0]), "peer_closed false when readable bytes are buffered");
+            char b = 0; check(::recv(pair[0], &b, 1, 0) == 1 && b == 'x', "peer_closed peek did not consume byte");
+            ::close(pair[1]);
+            check(tqnet::peer_closed(pair[0]), "peer_closed true after peer close");
+            ::close(pair[0]);
+        }
 #endif
         std::cout << "monitor: all checks passed\n";
         return 0;

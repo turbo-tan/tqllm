@@ -21,6 +21,7 @@ size_t page_size() {
     return p > 0 ? size_t(p) : 4096;
 }
 size_t physical_ram_bytes() { return size_t(sysconf(_SC_PHYS_PAGES)) * page_size(); }
+size_t available_ram_bytes() { return 0; }  // Linux reads MemAvailable + cgroup limits in device_free.hpp
 
 struct MappedFile::Impl { int fd = -1; };
 

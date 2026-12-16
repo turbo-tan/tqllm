@@ -150,6 +150,71 @@ static void test_messages() {
     CHECK(!has(sent, "thinking"));  // unsigned thinking blocks stall Anthropic clients
 }
 
+static void test_messages_tool_input() {
+    auto check_reinjected = [](const std::string & block, const std::string & expected) {
+        const auto id_at = block.find("\"toolu_");
+        CHECK(id_at != std::string::npos);
+        if (id_at == std::string::npos) return;
+        const auto id_end = block.find('"', id_at + 1);
+        CHECK(id_end != std::string::npos);
+        if (id_end == std::string::npos) return;
+        const std::string request = R"({"max_tokens":64,"messages":[{"role":"assistant","content":[)" + block +
+                                    R"(]},{"role":"user","content":[{"type":"tool_result","tool_use_id":)" +
+                                    block.substr(id_at, id_end - id_at + 1) + R"(,"content":"ok"}]}]})";
+        std::string error;
+        const std::string rewritten = tqserve::messages_to_chat(request, error);
+        CHECK(error.empty() && !rewritten.empty());
+        if (!error.empty() || rewritten.empty()) return;
+        const Json response = tqllm::parse_json(rewritten);
+        const auto *messages = at(response, "messages");
+        CHECK(messages && messages->arr.size() == 2);
+        if (!messages || messages->arr.size() != 2) return;
+        const auto *calls = at(messages->arr[0], "tool_calls");
+        CHECK(calls && calls->arr.size() == 1);
+        if (!calls || calls->arr.size() != 1) return;
+        const auto *function = at(calls->arr[0], "function");
+        CHECK(function && s(at(*function, "arguments")) == expected);
+        CHECK(s(at(messages->arr[1], "tool_call_id")) == s(at(calls->arr[0], "id")));
+        CHECK(at(response, "max_tokens") && at(response, "max_tokens")->num == 64);
+    };
+    struct InputCase { const char * args; bool object; };
+    for (const InputCase &c : {InputCase{R"({"id":1e400,"mode":"read"})", true},
+                               InputCase{R"({"id":9007199254740993,"mode":"read"})", true},
+                               InputCase{R"({"id":01,"mode":"read"})", false},
+                               InputCase{R"({"mode":"read"},"extra":1)", false},
+                               InputCase{R"(["read"])", false}}) {
+        std::string chat = R"({"choices":[{"message":{"tool_calls":[{"id":"call_0","function":{"name":"lookup","arguments":)";
+        tqserve::jstr(chat, c.args);
+        chat += R"(}}]},"finish_reason":"tool_calls"}]})";
+        const auto answer = tqserve::chat_to_messages(chat, "tqllm");
+        std::string expected;
+        if (c.object) expected = c.args;
+        else {
+            expected = "{\"_raw\": ";
+            tqserve::jstr(expected, c.args);
+            expected += "}";
+        }
+        CHECK(has(answer, "\"input\": " + expected));
+        const std::string content_key = "\"content\": [";
+        const auto block = answer.find(content_key), end = answer.rfind("], \"stop_reason\":");
+        CHECK(block != std::string::npos && end != std::string::npos);
+        if (block != std::string::npos && end != std::string::npos) {
+            const auto start = block + content_key.size();
+            check_reinjected(answer.substr(start, end - start), expected);
+        }
+    }
+    check_reinjected(R"({"type":"tool_use","id":"toolu_test","name":"lookup","input":{"id":01,"mode":"read"}})",
+                     R"({"_raw": "{\"id\":01,\"mode\":\"read\"}"})");
+    check_reinjected(R"({"type":"tool_use","id":"toolu_test","name":"lookup","input":{"id":e}})",
+                     R"({"_raw": "{\"id\":e}"})");
+    check_reinjected(R"({"type":"tool_use","id":"toolu_test","name":"lookup","input":"x"})", R"("x")");
+    check_reinjected(R"({"type":"tool_use","id":"toolu_test","name":"lookup","input":[1e400]})",
+                     R"({"_raw": "[1e400]"})");
+    std::string error;
+    const auto rejected = tqserve::messages_to_chat(R"({"max_tokens":1e400,"messages":[{"role":"user","content":"Hi"}]})", error);
+    CHECK(rejected.empty() && !error.empty());
+}
+
 // Heartbeats are real events of the stream's API (Hermes on /v1/responses drops a stream with no event for 12 s; SSE
 // comments do not count), and none follow a finished Responses stream
 static void test_heartbeat_events() {
@@ -202,6 +267,7 @@ int main() {
     test_responses_stream(false);
     test_responses_stream(true);
     test_messages();
+    test_messages_tool_input();
     test_heartbeat_events();
     test_stream_heartbeat();
     if (failures) { std::printf("%d failure(s)\n", failures); return 1; }

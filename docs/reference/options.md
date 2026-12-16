@@ -77,6 +77,10 @@ prompt's reply can differ in the last digits from the same prompt with `--prompt
 turn gives the same text as a cold read of the same prompt. Chats whose last message starts before position 1024 read
 exactly as with the cache off. `--prompt-cache off` reads every prompt afresh.
 
+DeepSeek-V4.1 reuses a prompt prefix by default with `--exact off`. `--prompt-cache on` enables reuse under
+`--exact on` as well; `--prompt-cache off` always disables it. With `--split layer`, all ranks need the same
+effective prompt cache setting.
+
 Flash-Next with `--exact off` gives the same text for the same request on every run (1.9.0). It prefills with fp16
 accumulation and skips each token's weakest routed experts from a fixed rank: rank 10 with `--split layer` (KLD vs exact
 0.025, GSM8K-200 0.985 vs 0.980), rank 8 on one card, where skipping also saves expert copies (KLD 0.066; the rule

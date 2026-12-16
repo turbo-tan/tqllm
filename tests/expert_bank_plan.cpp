@@ -77,6 +77,11 @@ struct MockDevice {
 }  // namespace
 
 int main() {
+    const size_t smallest_piece = 1, aligned_piece = kExpertBankAlignment;
+    ok(expert_bank_piece_span(0) == 0 &&
+           expert_bank_piece_span(aligned_piece) == aligned_piece + kExpertBankTail &&
+           6 * (expert_bank_piece_span(smallest_piece) - smallest_piece) == kExpertBankMaxPadding,
+       "DS41 reserve covers the worst six aligned MMQ tails; absent planes require no tail");
     // 1. the byte budget alone: every banked layer starts at the floor (the model's top-k), the rest of the budget goes
     //    out by marginal value per byte, so slots follow the routing spread.
     {

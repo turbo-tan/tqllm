@@ -114,4 +114,30 @@ inline int socket_error(int s) {
     return ::getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len) == 0 ? err : -1;
 }
 #endif
+
+// Non-blocking disconnect check for a client socket waiting on a server response.
+// Consistent with peer_proxy (peer.hpp POLLRDHUP), a client FIN (including TCP half-close SHUT_WR) or RST
+// reports disconnected; idle keep-alive sockets and pipelined readable bytes return false.
+inline bool peer_closed(int s) {
+    if (s < 0) return false;
+#ifdef _WIN32
+    constexpr short read_ev = POLLRDNORM;  // exclude POLLRDBAND so MSG_PEEK without MSG_DONTWAIT cannot block
+#else
+    constexpr short read_ev = POLLIN;
+#endif
+    pollfd_t p = tqnet::poll_entry(s, read_ev);
+    const int rc = tqnet::poll(&p, 1, 0);
+    if (rc <= 0) return false;
+    if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
+    if (p.revents & read_ev) {
+        char ch = 0;
+        const ssize_t n = tqnet::recv(s, &ch, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true;
+        if (n < 0) {
+            const int err = tqnet::last_error();
+            return !tqnet::would_block(err) && !tqnet::interrupted(err);
+        }
+    }
+    return false;
+}
 }  // namespace tqnet

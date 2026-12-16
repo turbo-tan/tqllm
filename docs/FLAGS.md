@@ -15,6 +15,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQLLM_GLM_EXPERT_SLOTS` | 0 | GLM-5.3-Flash: keep only this many routed experts of every MoE layer resident, in a MixedExpertCache bank (0: the whole expert stack on the device). The experts a token needs are streamed from the GGUF / the packed file, so the tokens do not change; it also turns off the decode CUDA graph |  |
 | `TQLLM_GLM_EXPERT_BUDGET_MB` | banks + 25 % | GLM-5.3-Flash: device bytes the expert banks plus loader staging may hold. With TQLLM_GLM_EXPERT_SLOTS it caps them; on its own it turns on the shared byte-budget plan (src/experts/expert_bank_plan.hpp), which gives every MoE layer top-k slots and the rest of the bytes to the layers whose routing spreads over more experts (measured over the prompt, re-planned when it ends) |  |
 | `TQLLM_GLM_EXPERTS` | - | GLM-5.3-Flash: packed expert file (glm-pack-experts MODEL.gguf OUT.tqfnexp) for the expert banks: a bank miss copies the expert instead of repacking it; the engine page-locks it when it is at most half the host RAM, which also lets it prefetch (TQLLM_GLM_EXPERT_PF); a bigger file copies misses through pinned staging |  |
+| `TQLLM_HOST_TIER` | auto | DeepSeek-V4.1: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM in 512 MiB chunks on discrete Linux/Windows GPUs, off under WSL; off / 0: disable; N: cap at N GiB) |  |
 | `TQFN_ARENA_MB` | - | MB: Flash-Next scratch arena size instead of the measured rule (the high-water mark is printed at exit) |  |
 | `TQFN_CPU_MISS` | 0 | N: compute up to N missed experts per layer call on the CPU instead of copying them to the GPU (default on small cards with non-trellis expert formats: min(15, cores / 2 - 1); GGML_TQT opt-in via explicit N > 0; else off) |  |
 | `TQFN_DENSE_INT8` | 0 | 1 / 2: int8 activations for the dense prefill projections (per-32 / per-token scales); 0 = fp16 (exact path) |  |
@@ -117,6 +118,8 @@ Generated from `config/debug_keys.yaml`.
 | `draft_split_sync` |  | Metal DFlash2: as draft_split, evaluating at each mark (GPU time per part) |
 | `draft_stages` |  | tqmlx-dflash bench: time the draft-ahead draft per stage |
 | `drip` |  | expert caches: each background refill drip (experts, MB, still queued) on stderr |
+| `ds41_prof` |  | DeepSeek-V4.1 CUDA: per prefill chunk and request, wall ms per phase (synchronized), expert bank hits / misses / upload MB and storage reads on stderr |
+| `ds41_route_trace` | FILE | DeepSeek-V4.1 CUDA: write a binary expert-routing trace to a new file at this path (layer split appends .rank<N>; prefix all: to include prefill; replay with tools/perf/ds41_route_replay.py) |
 | `dump_attn` | FILE | Flash-Next: keep fp32 attention input rows instead of skipping them |
 | `dump_feats` | DIR | DSpark drafter training data: the target layers' rows per request |
 | `dump_gdn` | FILE | Flash-Next: Gated DeltaNet layer dumps (turns off the FP16 input images so the dump sees fp32 rows) |

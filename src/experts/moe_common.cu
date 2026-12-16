@@ -1,4 +1,4 @@
-// Shared MoE kernels (moe_common.cuh): the GLM-5.3 engine's originals, unchanged.
+// Shared MoE kernels (moe_common.cuh).
 #include "moe_common.cuh"
 #include <cfloat>
 #include <stdexcept>
@@ -15,6 +15,7 @@ int blocks(int n, int t) { return (n + t - 1) / t; }
 
 // one block per token; experts <= 1024 (288 for GLM-5.3-Flash). Stable top-k: larger biased prob first, then lower
 // index; each round is a block-wide argmax over (value, -index).
+template<bool SqrtSoftplus = false>
 __global__ void route_k(const float * logits, const float * bias, int * ids, float * w, int experts, int k, bool norm,
                         float scale) {
     __shared__ float p[1024], sel[1024];
@@ -23,8 +24,13 @@ __global__ void route_k(const float * logits, const float * bias, int * ids, flo
     __shared__ int ri[32];
     logits += size_t(blockIdx.x) * experts; ids += blockIdx.x * k; w += blockIdx.x * k;
     for (int i = threadIdx.x; i < experts; i += blockDim.x) {
-        p[i] = sigm(logits[i]);
+        const float x = logits[i];
+        if constexpr (SqrtSoftplus) p[i] = sqrtf(x > 20.f ? x : log1pf(expf(x)));
+        else p[i] = sigm(x);
         sel[i] = p[i] + (bias ? bias[i] : 0.f);
+        if constexpr (SqrtSoftplus) {
+            if (!isfinite(sel[i])) { sel[i] = -FLT_MAX; p[i] = 0.f; }
+        }
     }
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
@@ -46,18 +52,21 @@ __global__ void route_k(const float * logits, const float * bias, int * ids, flo
             for (int q = 1; q < nw; ++q)
                 if (rv[q] > v || (rv[q] == v && ri[q] < ix)) { v = rv[q]; ix = ri[q]; }
             chosen[r] = ix;
-            sel[ix] = -FLT_MAX;
+            if constexpr (SqrtSoftplus) sel[ix] = -INFINITY;
+            else sel[ix] = -FLT_MAX;
         }
         __syncthreads();
     }
     if (threadIdx.x == 0) {
         float sum = 0.f;
         for (int r = 0; r < k; ++r) sum += p[chosen[r]];
-        sum = fmaxf(sum, 6.103515625e-5f);
+        if constexpr (SqrtSoftplus) sum += 1e-20f;
+        else sum = fmaxf(sum, 6.103515625e-5f);
         for (int r = 0; r < k; ++r) {
             float v = p[chosen[r]];
             if (norm) v /= sum;
-            if (scale != 0.f && scale != 1.f) v *= scale;
+            if constexpr (SqrtSoftplus) v *= scale;
+            else if (scale != 0.f && scale != 1.f) v *= scale;
             ids[r] = chosen[r];
             w[r] = v;
         }
@@ -183,22 +192,53 @@ __global__ void route_partial_warp_k(const float * __restrict__ partial, float *
     }
 }
 
-__global__ void moe_sum_k(const __nv_bfloat16 * y, const float * w, const float * shared, float * out, int k, int hidden) {
+__global__ void swiglu_clamp_bf16_k(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out, int n, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gate = __bfloat162float(g[i]), up = __bfloat162float(u[i]);
+    if (limit > 1e-6f) {
+        gate = fminf(gate, limit);
+        up = fminf(fmaxf(up, -limit), limit);
+    }
+    out[i] = __float2half((gate / (1.0f + expf(-gate))) * up);
+}
+
+template<class T>
+__global__ void moe_sum_k(const T * y, const float * w, const float * shared, float * out, int k, int hidden) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (j >= hidden) return;
     y += size_t(t) * k * hidden; w += t * k; out += size_t(t) * hidden;
     if (shared) shared += size_t(t) * hidden;
     float v = shared ? shared[j] : 0.f;
-    for (int i = 0; i < k; ++i) v += w[i] * __bfloat162float(y[size_t(i) * hidden + j]);
+    for (int i = 0; i < k; ++i) v += w[i] * float(y[size_t(i) * hidden + j]);
     out[j] = v;
+}
+
+__global__ void expert_matvec_f32_k(const float *weights, const float *x, float *y, int rows, int cols,
+                                    const int *ids, int k, bool per_expert_input) {
+    const int row = blockIdx.x, assignment = blockIdx.y;
+    const float *w = weights + (size_t(ids[assignment]) * rows + row) * cols;
+    const float *input = x + size_t(per_expert_input ? assignment : assignment / k) * cols;
+    float sum = 0;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) sum += w[c] * input[c];
+    __shared__ float scratch[32];
+    sum = block_sum(sum, scratch);
+    if (threadIdx.x == 0) y[size_t(assignment) * rows + row] = sum;
 }
 }  // namespace
 
 void route(const float * logits, const float * bias, int * ids, float * w, int experts, int k, bool norm, float scale,
                cudaStream_t s, int n) {
     if (experts > 1024 || k > 64 || k > experts) throw std::invalid_argument("glm_route: experts <= 1024, k <= 64");
-    route_k<<<n, 256, 0, s>>>(logits, bias, ids, w, experts, k, norm, scale);
+    route_k<><<<n, 256, 0, s>>>(logits, bias, ids, w, experts, k, norm, scale);
     check_launch("moe_common kernel: ");
+}
+void route_sqrt_softplus(const float *logits, const float *bias, int *ids, float *w, int experts, int k,
+                         bool norm, float scale, cudaStream_t s, int n) {
+    if (experts > 1024 || k > 64 || k > experts || k <= 0 || n <= 0)
+        throw std::invalid_argument("sqrt-softplus router: invalid geometry");
+    route_k<true><<<n, 256, 0, s>>>(logits, bias, ids, w, experts, k, norm && k > 1, scale);
+    check_launch("sqrt-softplus router: ");
 }
 void route_partial(const float * partial, float * logits, const float * bias, int * ids, float * w, int experts,
                        int k, bool norm, float scale, cudaStream_t s, int n, int splits) {
@@ -210,9 +250,22 @@ void route_partial(const float * partial, float * logits, const float * bias, in
     }
     check_launch("moe_common kernel: ");
 }
+void swiglu_clamp_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out,
+                       int n, float limit, cudaStream_t s) {
+    swiglu_clamp_bf16_k<<<blocks(n, 256), 256, 0, s>>>(g, u, out, n, limit);
+}
 void moe_sum(const __nv_bfloat16 * y, const float * w, const float * shared, float * out, int k, int hidden,
                  cudaStream_t s, int n) {
     moe_sum_k<<<dim3(blocks(hidden, 256), n), 256, 0, s>>>(y, w, shared, out, k, hidden);
     check_launch("moe_common kernel: ");
+}
+void moe_sum(const float *y, const float *w, const float *shared, float *out, int k, int hidden, cudaStream_t s, int n) {
+    moe_sum_k<<<dim3(blocks(hidden, 256), n), 256, 0, s>>>(y, w, shared, out, k, hidden);
+    check_launch("moe_common FP32 sum: ");
+}
+void expert_matvec_f32(const float *weights, const float *x, float *y, int rows, int cols,
+                       const int *ids, int n, int k, bool per_expert_input, cudaStream_t s) {
+    expert_matvec_f32_k<<<dim3(rows, n * k), 128, 0, s>>>(weights, x, y, rows, cols, ids, k, per_expert_input);
+    check_launch("moe_common FP32 expert matvec: ");
 }
 }  // namespace tqllm_cuda::moe_common

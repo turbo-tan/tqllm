@@ -13,7 +13,8 @@
 namespace tqllm {
 class CpuPool {
 public:
-    explicit CpuPool(int threads) {
+    // Delegate so a partial startup failure runs the destructor and joins the workers already created.
+    explicit CpuPool(int threads) : CpuPool() {
         for (int i = 1; i < threads; ++i) workers_.emplace_back([this] { loop(); });
     }
     ~CpuPool() {
@@ -39,6 +40,7 @@ public:
     }
 
 private:
+    CpuPool() = default;
     void work() {
         for (int i; (i = next_.fetch_add(1)) < n_;) {
             try { (*f_)(i); } catch (...) { std::lock_guard<std::mutex> l(m_); if (!err_) err_ = std::current_exception(); }

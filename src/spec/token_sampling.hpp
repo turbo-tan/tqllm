@@ -147,6 +147,17 @@ inline uint32_t gumbel_argmax(const uint32_t * ids, const float * pl, size_t n, 
 }
 }  // namespace sampling_detail
 
+// Host logits from a device: a NaN or an infinity becomes -inf (never drawn, and the draw's ordering and softmax stay
+// defined). false: no finite logit is left, nothing can be drawn.
+inline bool mask_nonfinite_logits(float * logits, int rows) {
+    bool finite = false;
+    for (int i = 0; i < rows; ++i) {
+        if (std::isfinite(logits[i])) finite = true;
+        else logits[i] = -std::numeric_limits<float>::infinity();
+    }
+    return finite;
+}
+
 // Reference draw from all `rows` exact logits of one position (TQLLM_DEBUG=full_head, and the screened head's fallback).
 inline uint32_t sample_reference(const float * logits, int rows, const SamplingParams & s, const std::vector<uint32_t> & recent,
                                  uint64_t key) {

@@ -1,7 +1,5 @@
 #pragma once
-// MoE pieces shared by model engines (moved from the GLM-5.3 engine, 11-02, now used by GLM-5.3 and MiniMax-M3): sigmoid
-// routing with a selection bias (plain, and fused with the router's split-k sum) and the weighted sum of the routed and
-// shared expert outputs.
+// Shared MoE routing, activations and expert output accumulation.
 #include "common_kernels.cuh"
 
 namespace tqllm_cuda::moe_common {
@@ -9,15 +7,23 @@ namespace tqllm_cuda::moe_common {
 // unless it is 0 or 1). ids / w [k]
 // n tokens: logits [n][experts], ids / w [n][k]
 void route(const float * logits, const float * bias, int * ids, float * w, int experts, int k, bool norm, float scale,
-               cudaStream_t s, int n = 1);
+                cudaStream_t s, int n = 1);
+void route_sqrt_softplus(const float *logits, const float *bias, int *ids, float *w, int experts, int k,
+                         bool norm, float scale, cudaStream_t s, int n);
 // the same routing over the split-k partials of a router matvec instead of over summed logits: partial
 // [(t * experts + e) * splits + sp] is what a split-k router pass writes (mm_mv_f32_splitk). The block sums its
 // expert's splits in the ascending order router_sum_k used and runs the same top-k walk, so logits / ids / w are the
 // bits glm_route of those logits would give, with one launch fewer per layer. `logits` may be null.
 void route_partial(const float * partial, float * logits, const float * bias, int * ids, float * w, int experts,
                        int k, bool norm, float scale, cudaStream_t s, int n, int splits);
+// BF16 to FP16; limit > 1e-6f clamps gate from above and up to [-limit, limit]. The caller checks CUDA errors.
+void swiglu_clamp_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out,
+                       int n, float limit, cudaStream_t s);
 // out[j] = shared[j] + sum_i w[i] y[i][j]   y BF16 [k][hidden]
 // n tokens: y [n][k][hidden], w [n][k], shared / out [n][hidden]
 void moe_sum(const __nv_bfloat16 * y, const float * w, const float * shared, float * out, int k, int hidden,
-                 cudaStream_t s, int n = 1);
+                  cudaStream_t s, int n = 1);
+void moe_sum(const float *y, const float *w, const float *shared, float *out, int k, int hidden, cudaStream_t s, int n);
+void expert_matvec_f32(const float *weights, const float *x, float *y, int rows, int cols,
+                       const int *ids, int n, int k, bool per_expert_input, cudaStream_t s);
 }  // namespace tqllm_cuda::moe_common

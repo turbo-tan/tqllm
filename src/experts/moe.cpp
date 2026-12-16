@@ -103,8 +103,9 @@ MoeSelection moe_route(const MoeConfig & cfg, const float * logits, const float 
     if (cfg.norm_weights) {
         float sum = 0.f;
         for (float w : out.weights) sum += w;
-        sum = std::max(sum, MoeConfig::WEIGHT_SUM_EPS);
-        for (float & w : out.weights) w /= sum;
+        const float denom = cfg.weight_sum_add_eps > 0.f ? (sum + cfg.weight_sum_add_eps)
+                                                         : std::max(sum, MoeConfig::WEIGHT_SUM_EPS);
+        for (float & w : out.weights) w /= denom;
     }
     if (cfg.weight_scale != 0.f && cfg.weight_scale != 1.f)
         for (float & w : out.weights) w *= cfg.weight_scale;

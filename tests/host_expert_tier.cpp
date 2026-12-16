@@ -101,6 +101,14 @@ static void released_stays() {
     require(tier.demote(0, 3, no_fence) == nullptr && tier.stats().demotes == 0, "T4b: an evicted bank expert the tier still holds is not copied back");
     tier.ensure(0, {3}, no_fence); tier.unpin_all();
     require(reads == 1 && tier.find(0, 3)[63] == 3, "T4b: the released expert is found again without a read");
+    // A demoted-in-place expert is no longer in VRAM: it must move back to MRU so a still-released expert is evicted first.
+    tier.ensure(0, {0, 1, 2}, no_fence); tier.unpin_all();
+    tier.release(0, 3);
+    tier.release(0, 0);
+    require(tier.demote(0, 3, no_fence) == nullptr, "T4b: demote of held expert returns null");
+    tier.complete(tier.mark() + 1);
+    tier.ensure(0, {4}, no_fence); tier.unpin_all();
+    require(tier.peek(0, 3) >= 0 && tier.peek(0, 0) < 0, "T4b: demoted expert restored to MRU; still-released expert evicted first");
 }
 
 static void ensure_reads_once() {
@@ -143,6 +151,11 @@ static void demote_once() {
     require(tier.demote(0, 1, no_fence) == nullptr, "T6: a held expert is not demoted twice");
     char * d = tier.demote(0, 2, no_fence);
     require(d && tier.peek(0, 2) >= 0 && tier.stats().demotes == 1, "T6: an evicted expert gets a block");
+    tier.discard(0, 2);  // the copy failed: the next demand must use the loader
+    tier.unpin_all();
+    require(tier.find(0, 2) == nullptr && tier.peek(0, 1) >= 0, "T6: a failed demotion is not a tier hit");
+    tier.ensure(0, {2}, no_fence);
+    require(tier.find(0, 2) != nullptr && tier.stats().loads == 2, "T6: a discarded demotion is reloaded");
 }
 
 static void elastic_chunks() {

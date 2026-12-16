@@ -67,6 +67,22 @@ struct WeightFormat {
     virtual Basis basis() const = 0;
     // `raw`: GGUF bytes of `rows` rows (one tensor or several row-concatenated tensors of this type).
     virtual Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const = 0;
+    // Optional zero-allocation host repack straight into caller-owned buffers (MixedExpertCache misses):
+    // writes row data into dst_p[dst_bytes] and optional side data into dst_aux[aux_bytes], fills `out`
+    // (runtime fmt/type, p = dst_p, aux = dst_aux), and returns true. Runs serially on the calling thread;
+    // false falls back to load().
+    virtual bool has_load_into() const { return false; }
+    // True when load_into() writes independent row-major halves: two rows/2 calls into half-sized slices
+    // of raw/dst_p/dst_aux are byte-identical to one full rows call.
+    virtual bool has_row_split_load_into() const { return false; }
+    // Nonzero when the raw GGUF payload can be uploaded directly and split into data/aux planes on device:
+    // 1 = IQ1_S (50 -> 32 + 20 per 256 weights), 2 = IQ2_XXS (66 -> 64 + 4).
+    virtual int gpu_repack_kind() const { return 0; }
+    virtual bool load_into(const char * /*raw*/, size_t /*raw_bytes*/, int /*rows*/, int /*cols*/,
+                           void * /*dst_p*/, size_t /*dst_bytes*/, void * /*dst_aux*/, size_t /*aux_bytes*/,
+                           Mat & /*out*/) const {
+        return false;
+    }
     virtual int max_matvec_cols() const { return 8; }
     // columns one matvec_f32 may take with each column's result equal to launches of max_matvec_cols() (tests/matvec_wide.cu):
     // a several-sequence verify block then reads the weights once, not once per max_matvec_cols() columns
@@ -76,6 +92,19 @@ struct WeightFormat {
     // y[n][rows] = W x[n] for n <= max_matvec_cols(); x in basis().
     virtual void matvec(const Mat &, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t) const = 0;
     virtual void matvec_f32(const Mat &, const __half * x, float * y, int n, cudaStream_t) const;
+    // Grouped T=1 FP32 matvec over `groups` contiguous slices of `rows_per_group` rows (m.rows == groups * rows_per_group),
+    // with per-group input x[g * m.cols] and slice index group_ids[g]; bitwise identical to per-slice matvec_f32(..., 1, s).
+    // Returns false without launching when format, geometry, alignment, or device capability is unsupported.
+    virtual bool grouped_matvec_f32_supported(const Mat & m, int groups, int rows_per_group,
+                                              const __half * x = nullptr, const float * y = nullptr,
+                                              const int * group_ids = nullptr) const;
+    virtual bool grouped_matvec_f32(const Mat & m, const __half * x, float * y,
+                                    int groups, int rows_per_group, const int * group_ids,
+                                    cudaStream_t s) const;
+    // Paired FP32-output matvec on two matrices of this format sharing the same input x[n][a.cols]:
+    // bitwise identical to two matvec_f32() calls. Returns false without launching when unsupported.
+    virtual bool pair_matvec_f32(const Mat & a, const Mat & b, const __half * x,
+                                 float * ya, float * yb, int n, cudaStream_t s) const;
     // Dynamic per-token INT8 activation path (FITQ A8): engines share one activation across matrices with equal
     // a8_input_key() and dispatch every dense projection through project_a8() without naming the format.
     virtual bool has_a8() const { return false; }

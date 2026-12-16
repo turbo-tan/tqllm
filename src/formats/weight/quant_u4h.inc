@@ -296,6 +296,33 @@ struct U4hTile {
                     pk(__floats2half2_rn(fa, -4.f * fa), sa[h], ma[h]);
                     pk(__floats2half2_rn(fb, -4.f * fb), sb[h], mb[h]);
                 }
+            } else if constexpr (FMT == 11) {  // IQ1_S: 4 B codes/32, 20 B rec/256 (d + 8x uint16 qh); d/qh shared by h=0,1
+                const auto * wpa = reinterpret_cast<const uint32_t *>(w4 + u4h_block_off(ra, s, nb, 4, tl));
+                const auto * wpb = reinterpret_cast<const uint32_t *>(w4 + u4h_block_off(rb, s, nb, 4, tl));
+                wa.x = __ldg(wpa), wb.x = __ldg(wpb);
+                const auto * kh = reinterpret_cast<const uint8_t *>(sm);
+                const uint8_t * rca = kh + (int64_t(ra) * (k / 256) + s / 8) * 20;
+                const uint8_t * rcb = kh + (int64_t(rb) * (k / 256) + s / 8) * 20;
+                ha = __ldg(reinterpret_cast<const uint16_t *>(rca + 2) + s % 8);
+                hb = __ldg(reinterpret_cast<const uint16_t *>(rcb + 2) + s % 8);
+                const float dla = __half2float(__ldg(reinterpret_cast<const __half *>(rca))) * float(2 * ((ha >> 12) & 7) + 1);
+                const float dlb = __half2float(__ldg(reinterpret_cast<const __half *>(rcb))) * float(2 * ((hb >> 12) & 7) + 1);
+                pk(__floats2half2_rn(0.125f * dla, -2.f * dla), sa[0], ma[0]);
+                pk(__floats2half2_rn(0.125f * dlb, -2.f * dlb), sb[0], mb[0]);
+                sa[1] = sa[0], ma[1] = ma[0], sb[1] = sb[0], mb[1] = mb[0];
+            } else if constexpr (FMT == 8) {  // IQ2_XXS: 8 B codes/32, 4 B rec/256 (d); d shared by h=0,1
+                const auto * wpa = reinterpret_cast<const uint2 *>(w4 + u4h_block_off(ra, s, nb, 8, tl));
+                const auto * wpb = reinterpret_cast<const uint2 *>(w4 + u4h_block_off(rb, s, nb, 8, tl));
+                const uint2 a2 = __ldg(wpa), b2 = __ldg(wpb);
+                wa.x = a2.x, wa.y = a2.y, wb.x = b2.x, wb.y = b2.y;
+                const auto * kh = reinterpret_cast<const uint8_t *>(sm);
+                const float da = __half2float(__ldg(reinterpret_cast<const __half *>(kh + (int64_t(ra) * (k / 256) + s / 8) * 4)));
+                const float db = __half2float(__ldg(reinterpret_cast<const __half *>(kh + (int64_t(rb) * (k / 256) + s / 8) * 4)));
+                const float dba = da * (0.5f + float(wa.y >> 28)) * 0.25f;
+                const float dbb = db * (0.5f + float(wb.y >> 28)) * 0.25f;
+                pk(__floats2half2_rn(dba, -64.f * dba), sa[0], ma[0]);
+                pk(__floats2half2_rn(dbb, -64.f * dbb), sb[0], mb[0]);
+                sa[1] = sa[0], ma[1] = ma[0], sb[1] = sb[0], mb[1] = mb[0];
             } else if constexpr ((FMT >= 8 && FMT <= 12) || FMT == 17) {
                 const auto * wpa = reinterpret_cast<const uint32_t *>(w4 + u4h_block_off(ra, s, nb, ud_bpb(FMT), tl));
                 const auto * wpb = reinterpret_cast<const uint32_t *>(w4 + u4h_block_off(rb, s, nb, ud_bpb(FMT), tl));
@@ -440,7 +467,44 @@ struct U4hTile {
             wb4[0] = qb.x ^ 0x80808080u, wb4[1] = qb.y ^ 0x80808080u, wb4[2] = qb.z ^ 0x80808080u, wb4[3] = qb.w ^ 0x80808080u;
             return;
         }
-        if constexpr ((FMT >= 8 && FMT <= 12) || FMT == 17) {
+        if constexpr (FMT == 11) {
+            if (ok) {
+                const auto * g64 = reinterpret_cast<const uint2 *>(grid);
+                const uint32_t adda = (ha & 0x8000u) ? 0x07070707u : 0x09090909u;
+                const uint32_t addb = (hb & 0x8000u) ? 0x07070707u : 0x09090909u;
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const int l = 2 * h + p;
+                    const uint32_t ia = ((wa.x >> (8 * l)) & 0xFFu) | (((ha >> (3 * l)) & 7u) << 8);
+                    const uint32_t ib = ((wb.x >> (8 * l)) & 0xFFu) | (((hb >> (3 * l)) & 7u) << 8);
+                    const uint2 ga = __ldg(g64 + ia), gb = __ldg(g64 + ib);
+                    wa4[2 * p + 0] = (__vadd4(ga.x, 0x01010101u) << 3) + adda;
+                    wa4[2 * p + 1] = (__vadd4(ga.y, 0x01010101u) << 3) + adda;
+                    wb4[2 * p + 0] = (__vadd4(gb.x, 0x01010101u) << 3) + addb;
+                    wb4[2 * p + 1] = (__vadd4(gb.y, 0x01010101u) << 3) + addb;
+                }
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) wa4[u] = wb4[u] = 0;
+            }
+        } else if constexpr (FMT == 8) {
+            if (ok) {
+                const auto * g64 = reinterpret_cast<const uint2 *>(grid);
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const int l = 2 * h + p;
+                    const uint2 ga = g64[(wa.x >> (8 * l)) & 0xFFu];
+                    const uint2 gb = g64[(wb.x >> (8 * l)) & 0xFFu];
+                    wa4[2 * p + 0] = iq3x_code(ga.x, iq3x_signs(wa.y, 2 * l + 0));
+                    wa4[2 * p + 1] = iq3x_code(ga.y, iq3x_signs(wa.y, 2 * l + 1));
+                    wb4[2 * p + 0] = iq3x_code(gb.x, iq3x_signs(wb.y, 2 * l + 0));
+                    wb4[2 * p + 1] = iq3x_code(gb.y, iq3x_signs(wb.y, 2 * l + 1));
+                }
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) wa4[u] = wb4[u] = 0;
+            }
+        } else if constexpr ((FMT >= 8 && FMT <= 12) || FMT == 17) {
             __half2 pa = __floats2half2_rn(0.f, 0.f), pb = pa;
             if (ok) {
                 ud_group<FMT>(wa.x, wa.y, ua, s, h, grid, wa4, pa);

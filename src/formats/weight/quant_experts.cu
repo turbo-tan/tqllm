@@ -1,6 +1,8 @@
 #include "quant_u4h.cuh"  // split from quant.cu: grouped expert matvec / GEMM and the decode dedup kernels
+#include <atomic>
 #include <cstdlib>
 #include <map>
+#include <mutex>
 
 namespace {
 #include "quant_u4h_dedup.inc"
@@ -53,6 +55,40 @@ static void launch_expert_mv_mode(int mode, const uint8_t * w, const __half2 * s
     }
 }
 
+// Opt-in row tiles per CTA for k_expert_matvec / k_expert_matvec2 (default 1: non-DS41 engines unchanged).
+static std::mutex g_dispatch_mu;
+static std::atomic<int> g_expert_mt[32]{};
+static int g_expert_mt_refs[32] = {};
+static int g_tiled_refs[2] = {};        // process-wide owners: [0]=untiled, [1]=tiled
+static int g_dev_tiled_refs[64][2] = {}; // per-device owners for __constant__ c_tiled_experts
+static bool g_tiled_base = false;       // process-wide value before the first ref-counted owner acquired
+static bool g_dev_tiled_base[64] = {};  // per-device value before the first ref-counted owner on that device acquired
+static int expert_mt(int fmt) { return (fmt >= 0 && fmt < 32 && g_expert_mt[fmt].load(std::memory_order_relaxed) == 2) ? 2 : 1; }
+void set_expert_mt(int fmt, int mt) {
+    if (fmt < 0 || fmt >= 32) return;
+    if (mt != 0 && mt != 1 && mt != 2) throw std::invalid_argument("set_expert_mt: mt must be 0, 1, or 2");
+    std::lock_guard<std::mutex> lk(g_dispatch_mu);
+    g_expert_mt[fmt].store(mt, std::memory_order_release);
+}
+int get_expert_mt(int fmt) {
+    if (fmt < 0 || fmt >= 32) return 0;
+    return g_expert_mt[fmt].load(std::memory_order_acquire);
+}
+void acquire_expert_mt(int fmt, int mt) {
+    if (fmt < 0 || fmt >= 32) return;
+    if (mt != 2) throw std::invalid_argument("acquire_expert_mt: only mt == 2 is ref-counted");
+    std::lock_guard<std::mutex> lk(g_dispatch_mu);
+    ++g_expert_mt_refs[fmt];
+    g_expert_mt[fmt].store(2, std::memory_order_release);
+}
+void release_expert_mt(int fmt, int mt) noexcept {
+    if (fmt < 0 || fmt >= 32 || mt != 2) return;
+    std::lock_guard<std::mutex> lk(g_dispatch_mu);
+    if (g_expert_mt_refs[fmt] > 0 && --g_expert_mt_refs[fmt] == 0) g_expert_mt[fmt].store(0, std::memory_order_release);
+}
+
+// host copy of c_tiled_experts (defined early so k_expert_matvec / k_expert_matvec2 can forward it)
+static std::atomic<bool> g_tiled_experts{false};
 void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half * x,
                      __nv_bfloat16 * y, int rows, int cols, const int * ids, int n, int topk,
                      bool per_expert_input, cudaStream_t stream) {
@@ -62,6 +98,9 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
     if (!w || !aux || !x || !y || !ids || rows <= 0 || cols <= 0 ||
         cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
         throw std::invalid_argument("k_expert_matvec: invalid shape");
+    if (n == 1 && expert_mt(fmt) == 2 &&
+        k_iq_vec_matvec(fmt, w, aux, x, y, rows, cols, ids, topk, per_expert_input, g_tiled_experts.load(std::memory_order_relaxed), stream))
+        return;
     const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk));
     const auto * scales = static_cast<const __half2 *>(aux);
     if (fmt == 18 || fmt == 19 || fmt == 20) {
@@ -75,6 +114,13 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
 #define TQ_KEXP_NW(F, NW) u4h_matvec_k<1, __nv_bfloat16, 1, F, 0, true, 1, false, NW><<<grid, (NW) * 32, 0, stream>>>( \
         w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input)
 #define TQ_KEXP(F) (cols <= 256 ? TQ_KEXP_NW(F, 2) : cols <= 512 ? TQ_KEXP_NW(F, 4) : TQ_KEXP_NW(F, 8))
+#define TQ_KEXP_MT2(F) do { \
+    if (expert_mt(F) == 2 && cols > 512 && (rows % 32) == 0) { \
+        const dim3 grid2(unsigned(rows / 32), unsigned(n * topk)); \
+        u4h_matvec_k<1, __nv_bfloat16, 2, F, 0, true, 1, false, 8><<<grid2, 256, 0, stream>>>( \
+            w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input); \
+    } else { TQ_KEXP(F); } \
+} while (0)
     switch (fmt) {
     case 0: TQ_KEXP(0); break;
     case 1: TQ_KEXP(1); break;
@@ -83,10 +129,10 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
     case 5: TQ_KEXP(5); break;
     case 6: TQ_KEXP(6); break;
     case 7: TQ_KEXP(7); break;
-    case 8: TQ_KEXP(8); break;
+    case 8: TQ_KEXP_MT2(8); break;
     case 9: TQ_KEXP(9); break;
     case 10: TQ_KEXP(10); break;
-    case 11: TQ_KEXP(11); break;
+    case 11: TQ_KEXP_MT2(11); break;
     case 12: TQ_KEXP(12); break;
     case 13: TQ_KEXP(13); break;
     case 14: TQ_KEXP(14); break;
@@ -95,6 +141,7 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
     case 17: TQ_KEXP(17); break;
     default: throw std::invalid_argument("k_expert_matvec: unsupported format");
     }
+#undef TQ_KEXP_MT2
 #undef TQ_KEXP
 #undef TQ_KEXP_NW
 }
@@ -173,13 +220,12 @@ void set_dedup_mt(int fmt, int paired_mt, int single_mt) {
 // the decode dedup kernel of quant_u4h_dedup.inc (IQ3_XXS, IQ2_S; the same bits as u4h_matvec_k) for tiled expert banks
 // (the layout it was measured on: untiled IQ3_XXS ran 4-10 % slower): on unless calibrate_dedup_pf timed it slower on this GPU
 // or set_dedup_fast turned it off
-static bool g_tiled_experts = false;  // host copy of c_tiled_experts
 static bool g_dedup_fast_off[32] = {};
 void set_dedup_fast(int fmt, bool on) { if (fmt >= 0 && fmt < 32) g_dedup_fast_off[fmt] = !on; }
 bool dedup_fast_enabled(int fmt) { return fmt >= 0 && fmt < 32 && dedup_fast_fmt(fmt) && !g_dedup_fast_off[fmt]; }
 static bool dedup_fast_launch(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
                               __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t stream) {
-    if (!g_tiled_experts || !dedup_fast_enabled(fmt) || rows % (16 * dedup_fast_mt(fmt)) || cols % 256) return false;
+    if (!g_tiled_experts.load(std::memory_order_relaxed) || !dedup_fast_enabled(fmt) || rows % (16 * dedup_fast_mt(fmt)) || cols % 256) return false;
     const dim3 grid(unsigned(rows / (16 * dedup_fast_mt(fmt))), unsigned(std::min(groups, kDedupGridGroups)), wb ? 2u : 1u);
     const auto * sa = static_cast<const __half2 *>(auxa), * sb = static_cast<const __half2 *>(auxb);
     if (fmt == 5) u4h_dedup_k<5, dedup_fast_mt(5)><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, dmap, groups, wb, sb, yb);
@@ -232,12 +278,49 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
 }
 
 void set_tiled_experts(bool on) {
+    std::lock_guard<std::mutex> lk(g_dispatch_mu);
     const int v = on ? 1 : 0;
-    g_tiled_experts = on;
+    g_tiled_experts.store(on, std::memory_order_release);
+    if (g_tiled_refs[0] == 0 && g_tiled_refs[1] == 0) g_tiled_base = on;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    if (g_dev_tiled_refs[dev][0] == 0 && g_dev_tiled_refs[dev][1] == 0) g_dev_tiled_base[dev] = on;
     cudaMemcpyToSymbol(c_tiled_experts, &v, sizeof v);
     quant_i8_set_tiled(v);
 }
-bool is_tiled_experts() { return g_tiled_experts; }
+bool is_tiled_experts() {
+    return g_tiled_experts.load(std::memory_order_acquire);
+}
+void acquire_tiled_experts(bool on) {
+    std::lock_guard<std::mutex> lk(g_dispatch_mu);
+    const int want = on ? 1 : 0, other = want ^ 1;
+    if (g_tiled_refs[other] > 0)
+        throw std::logic_error("set_tiled_experts: conflicting tiled/untiled engines cannot share one process");
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    if (g_tiled_refs[0] == 0 && g_tiled_refs[1] == 0) g_tiled_base = g_tiled_experts.load(std::memory_order_relaxed);
+    if (g_dev_tiled_refs[dev][0] == 0 && g_dev_tiled_refs[dev][1] == 0) g_dev_tiled_base[dev] = g_tiled_base;
+    ++g_tiled_refs[want];
+    ++g_dev_tiled_refs[dev][want];
+    g_tiled_experts.store(on, std::memory_order_release);
+    // Always sync the current device's __constant__ symbol (cudaMemcpyToSymbol is per-device).
+    cudaMemcpyToSymbol(c_tiled_experts, &want, sizeof want);
+    quant_i8_set_tiled(want);
+}
+void release_tiled_experts(bool on) noexcept {
+    std::lock_guard<std::mutex> lk(g_dispatch_mu);
+    const int want = on ? 1 : 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    const bool dev_zero = g_dev_tiled_refs[dev][want] > 0 && --g_dev_tiled_refs[dev][want] == 0;
+    const bool all_zero = g_tiled_refs[want] > 0 && --g_tiled_refs[want] == 0;
+    if (all_zero && g_tiled_refs[want ^ 1] == 0) g_tiled_experts.store(g_tiled_base, std::memory_order_release);
+    if (dev_zero && g_dev_tiled_refs[dev][want ^ 1] == 0) {
+        const int prev = g_dev_tiled_base[dev] ? 1 : 0;
+        (void) cudaMemcpyToSymbol(c_tiled_experts, &prev, sizeof prev);
+        quant_i8_set_tiled(prev);
+    }
+}
 int tiled_block_bytes(int fmt) { return tiled_bpb(fmt); }
 void tile_expert_rows(const char * src, char * dst, int rows, int k, int bpb) {
     const int nb = k / 32;
@@ -267,9 +350,24 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
     if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !ids || rows <= 0 || cols <= 0 ||
         cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
         throw std::invalid_argument("k_expert_matvec2: invalid shape");
+    if (n == 1 && expert_mt(fmt) == 2 &&
+        k_iq_vec_matvec2(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, ids, topk, g_tiled_experts.load(std::memory_order_relaxed), stream))
+        return;
+    // Match k_expert_matvec warp count (NW=2/4) for cols <= 512 without extra kernel instantiations.
+    if (cols <= 512) {
+        k_expert_matvec(fmt, wa, auxa, x, ya, rows, cols, ids, n, topk, false, stream);
+        k_expert_matvec(fmt, wb, auxb, x, yb, rows, cols, ids, n, topk, false, stream);
+        return;
+    }
     const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk), 2u);
     const auto * sa = static_cast<const __half2 *>(auxa); const auto * sb = static_cast<const __half2 *>(auxb);
 #define TQ_PAIR(F) u4h_matvec_k<1, __nv_bfloat16, 1, F, 0, true><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 1, nullptr, 0, ids, topk, false, wb, sb, yb)
+#define TQ_PAIR_MT2(F) do { \
+    if (expert_mt(F) == 2 && (rows % 32) == 0) { \
+        const dim3 grid2(unsigned(rows / 32), unsigned(n * topk), 2u); \
+        u4h_matvec_k<1, __nv_bfloat16, 2, F, 0, true><<<grid2, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 1, nullptr, 0, ids, topk, false, wb, sb, yb); \
+    } else { TQ_PAIR(F); } \
+} while (0)
     switch (fmt) {
         case 0: TQ_PAIR(0); break;
         case 1: TQ_PAIR(1); break;
@@ -278,10 +376,10 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
         case 5: TQ_PAIR(5); break;
         case 6: TQ_PAIR(6); break;
         case 7: TQ_PAIR(7); break;
-        case 8: TQ_PAIR(8); break;
+        case 8: TQ_PAIR_MT2(8); break;
         case 9: TQ_PAIR(9); break;
         case 10: TQ_PAIR(10); break;
-        case 11: TQ_PAIR(11); break;
+        case 11: TQ_PAIR_MT2(11); break;
         case 12: TQ_PAIR(12); break;
         case 13: TQ_PAIR(13); break;
         case 14: TQ_PAIR(14); break;
@@ -293,6 +391,7 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
         case 20: TQ_PAIR(20); break;
         default: throw std::invalid_argument("k_expert_matvec2: unsupported format");
     }
+#undef TQ_PAIR_MT2
 #undef TQ_PAIR
 }
 

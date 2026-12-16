@@ -1,0 +1,818 @@
+// DeepSeek-V4.1 CUDA engine as the server drives it: chunked prefill, client sampling, idle drain, and layer-major
+// prefill on lent expert banks with a cancel at every prefill check. Part of test-ds41-cuda-parity (fixture from
+// ds41_ref.cpp).
+#include "ds41_config.hpp"
+#include "ds41_cpu_ref.hpp"
+#include "ds41_cuda_impl.hpp"
+#include "ds41_fp4_kv.cuh"
+#include "engine.hpp"
+#include "gguf.hpp"
+#include "prefill_observer.hpp"
+#include "quant_kernels.cuh"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace tqllm;
+
+namespace {
+
+int g_failures = 0;
+void check(bool ok, const std::string & what) {
+    if (!ok) {
+        std::cerr << "FAIL: " << what << "\n";
+        ++g_failures;
+    }
+}
+
+void test_chunked_prefill_and_sampling(const std::string &iq_path) {
+    // Chunked prefill + client sampling + drain_idle tests on the IQ fixture.
+    const auto giq = gguf_open(iq_path);
+    const auto ciq = ds41_parse_config(giq);
+    auto eng = make_ds41_engine(giq, ciq, 512, {0, uint32_t(ciq.n_layer)}, {}, 0, true, 0, nullptr, false);
+    auto ref = make_ds41_engine(giq, ciq, 512, {0, uint32_t(ciq.n_layer)}, {}, 0, true, 0, nullptr, false);
+    check(eng->has_chunked_prefill(), "single-GPU DS41 exposes v3 chunked prefill");
+    ds41_set_prefill_window(*eng, 128);
+    ds41_set_prefill_window(*ref, 128);
+    std::vector<uint32_t> prompt(270);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 5 + 3) % ciq.vocab);
+    eng->set_ignore_eos(true);
+    ref->set_ignore_eos(true);
+    eng->spec_prefill_begin(prompt, 6, 0);
+    int steps = 0;
+    while (eng->spec_prefill_step()) ++steps;
+    check(steps == 2, "chunked prefill splits 270 tokens into 3 windows of 128 (2 intermediate steps)");
+    while (eng->spec_advance()) {}
+    const auto got_chunked = eng->spec_finish(nullptr);
+    const auto want_mono = ref->generate_spec(prompt, 6, 0, nullptr);
+    check(got_chunked == want_mono, "spec_prefill_begin/step matches spec_begin bit-for-bit");
+    eng->drain_idle();
+
+    // Mid-prefill abort cleanly resets session so next request succeeds.
+    eng->spec_prefill_begin(prompt, 4, 0);
+    check(eng->spec_prefill_step(), "first window leaves more chunks pending");
+    eng->spec_abort(0);
+    const auto after_abort = eng->generate_spec(prompt, 6, 0, nullptr);
+    check(after_abort == want_mono, "request after mid-prefill spec_abort matches reference");
+
+    // Sampling respects temperature/seed (reproducible) and penalties (repeat/presence/frequency).
+    eng->set_sampling(1.2f, 0.95f, 8, 12345ull, 0.0f);
+    eng->set_penalties(1.0f, 0.0f);
+    const auto s1 = eng->generate_spec(prompt, 10, 0, nullptr);
+    eng->set_sampling(1.2f, 0.95f, 8, 12345ull, 0.0f);
+    const auto s2 = eng->generate_spec(prompt, 10, 0, nullptr);
+    check(s1 == s2 && s1.size() == 10, "sampling is deterministic for identical seed");
+    eng->set_sampling(1.2f, 0.95f, 8, 99999ull, 0.0f);
+    const auto s3 = eng->generate_spec(prompt, 10, 0, nullptr);
+    check(s3 != s1, "different sampling seeds change sampled tokens");
+    // step() is the greedy API (Engine::step, Model::generate) even while a client's sampling is set.
+    {
+        const std::vector<uint32_t> head(prompt.begin(), prompt.begin() + 39);
+        eng->prefill_state(head, 0);
+        ref->prefill_state(head, 0);
+        uint32_t a = prompt[39], b = prompt[39];
+        bool same = true;
+        for (uint32_t p = 39; p < 45; ++p) {
+            a = eng->step(a, p, true, nullptr);
+            b = ref->step(b, p, true, nullptr);
+            same = same && a == b;
+        }
+        check(same, "step() stays greedy after set_sampling");
+    }
+    // Penalties are sampling options: at temperature 0 the output stays the plain greedy one.
+    eng->set_sampling(0.0f, 1.0f, 0, 0ull, 100.0f);
+    eng->set_penalties(1.5f, 1.0f);
+    const auto sp = eng->generate_spec(prompt, 4, 0, nullptr);
+    check(sp == std::vector<uint32_t>(want_mono.begin(), want_mono.begin() + 4),
+          "temperature 0 ignores penalties (greedy output)");
+}
+
+// Layer-major prefill with every bank lent, as on a 24 GB card with a long prompt: a cold request computes the unbuilt
+// layers on temporary banks, a warm one lends its built banks through the ledger and refills them afterwards. A cancel
+// at any prefill check (between two lots of a temporary bank too) leaves an engine whose next request is unchanged.
+void test_cuda_borrow_and_cancel(const std::string &iq_path) {
+    const auto g = gguf_open(iq_path);
+    const auto cfg = ds41_parse_config(g);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    const size_t one_slot = size_t(cfg.ff_exp) * (2 * 52 + 68);
+    const size_t full = size_t(cfg.n_layer) * size_t(cfg.n_experts) * one_slot;
+    auto ref = make_ds41_engine(g, cfg, 512, range, {}, full, true, 0, nullptr, false);
+    auto eng = make_ds41_engine(g, cfg, 512, range, {}, full, true, 0, nullptr, false);
+    for (Engine *e : {ref.get(), eng.get()}) {
+        ds41_set_prefill_window(*e, 128);
+        e->set_ignore_eos(true);
+    }
+    std::vector<uint32_t> prompt(200);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 11 + i / 3 + 7) % cfg.vocab);
+    const auto want = ref->generate_spec(prompt, 4, 0, nullptr);
+    std::vector<int> planned(cfg.n_layer);
+    for (int l = 0; l < int(cfg.n_layer); ++l) planned[size_t(l)] = ds41_bank_capacity(*ref, l);
+    check(planned[0] > int(cfg.n_experts_used), "full banks hold more experts than one temporary bank");
+    auto banks_at_plan = [&] {
+        for (int l = 0; l < int(cfg.n_layer); ++l) {
+            const int cap = ds41_bank_capacity(*eng, l);
+            if (cap && cap != planned[size_t(l)]) return false;
+        }
+        return true;
+    };
+
+    const int temp = int(cfg.n_experts_used);  // temporary banks smaller than the planned ones: several lots per layer
+    ds41_force_prefill_borrow(*eng, true, temp);
+    check(eng->generate_spec(prompt, 4, 0, nullptr) == want, "cold prefill on temporary banks keeps greedy tokens");
+    check(eng->generate_spec(prompt, 4, 0, nullptr) == want, "warm banks lent through the ledger keep greedy tokens");
+
+    // The first token is streamed before the lent banks are rebuilt (time to first token = the prefill's).
+    {
+        int calls = 0, banks_at_hook = -1;
+        std::vector<uint32_t> first;
+        eng->set_first_token_hook([&] {
+            ++calls;
+            first = eng->spec_tokens(0);
+            banks_at_hook = 0;
+            for (int l = 0; l < int(cfg.n_layer); ++l) banks_at_hook += ds41_bank_capacity(*eng, l) > 0;
+        });
+        eng->spec_begin(prompt, 4, 0);
+        eng->set_first_token_hook(nullptr);
+        int banks_after = 0;
+        for (int l = 0; l < int(cfg.n_layer); ++l) banks_after += ds41_bank_capacity(*eng, l) > 0;
+        while (eng->spec_advance()) {}
+        check(calls == 1 && first.size() == 1 && first[0] == want[0], "first-token hook sees the first token once");
+        check(banks_at_hook == 0 && banks_after > 0, "first-token hook runs before the lent banks are rebuilt");
+        check(eng->spec_finish(nullptr) == want, "request with a first-token hook keeps greedy tokens");
+    }
+
+    // generate_spec is one lockstep call on every rank: a hook error surfaces only after the whole generation ran, and
+    // the engine serves the next request unchanged.
+    {
+        int hook_calls = 0;
+        eng->set_first_token_hook([&] { ++hook_calls; throw std::runtime_error("client gone"); });
+        bool threw = false;
+        try {
+            (void)eng->generate_spec(prompt, 4, 0, nullptr);
+        } catch (const std::runtime_error &e) {
+            threw = std::string(e.what()) == "client gone";
+        }
+        eng->set_first_token_hook(nullptr);
+        // the three decode steps ran: the state continues right after them
+        bool continues = true;
+        try {
+            (void)eng->step(want[3], uint32_t(prompt.size()) + 3, true, nullptr);
+        } catch (const std::exception &) {
+            continues = false;
+        }
+        check(threw && hook_calls == 1 && continues, "generate_spec raises a first-token hook error after the generation");
+        check(eng->generate_spec(prompt, 4, 0, nullptr) == want, "request after a hook error keeps greedy tokens");
+    }
+
+    int checks = 0;
+    {
+        PrefillCancellation count([&] { ++checks; return false; });
+        (void)eng->generate_spec(prompt, 1, 0, nullptr);
+    }
+    check(checks > 2 * int(cfg.n_layer), "borrowed prefill polls the cancel between lots");
+    for (int k = 1; k <= checks; ++k) {
+        int seen = 0;
+        bool cancelled = false;
+        try {
+            PrefillCancellation cancel([&] { return ++seen == k; });
+            (void)eng->generate_spec(prompt, 1, 0, nullptr);
+        } catch (const PrefillCancelled &) {
+            cancelled = true;
+        }
+        check(cancelled, "a cancel at any prefill check stops the borrowed prefill");
+        check(banks_at_plan(), "a cancel never leaves a layer on its temporary bank");
+        ds41_force_prefill_borrow(*eng, k % 2 == 0, temp);  // the next request with and without lending
+        check(eng->generate_spec(prompt, 4, 0, nullptr) == want, "request after a cancel at a prefill check is unchanged");
+        ds41_force_prefill_borrow(*eng, true, temp);
+    }
+    check(banks_at_plan(), "banks are back at their planned size after the requests");
+}
+
+// Minimal GGUF v3 writer for standalone OA parity fixtures.
+struct OaGgufBuilder {
+    std::string kv;
+    uint64_t n_kv = 0;
+    struct Rec { std::string name; uint32_t type; std::vector<uint64_t> ne; std::vector<uint8_t> data; };
+    std::vector<Rec> tensors;
+    template <class T> static void put(std::string &s, T v) { s.append(reinterpret_cast<const char *>(&v), sizeof(v)); }
+    static void put_str(std::string &s, const std::string &x) { put<uint64_t>(s, x.size()); s += x; }
+    void kv_str(const std::string &k, const std::string &v) { put_str(kv, k); put<uint32_t>(kv, 8); put_str(kv, v); ++n_kv; }
+    void kv_u32(const std::string &k, uint32_t v) { put_str(kv, k); put<uint32_t>(kv, 4); put<uint32_t>(kv, v); ++n_kv; }
+    void kv_f32(const std::string &k, float v) { put_str(kv, k); put<uint32_t>(kv, 6); put<float>(kv, v); ++n_kv; }
+    void kv_bool(const std::string &k, bool v) { put_str(kv, k); put<uint32_t>(kv, 7); put<uint8_t>(kv, v ? 1 : 0); ++n_kv; }
+    template <class T> void kv_arr(const std::string &k, uint32_t et, const std::vector<T> &v) {
+        put_str(kv, k); put<uint32_t>(kv, 9); put<uint32_t>(kv, et); put<uint64_t>(kv, v.size());
+        for (const auto &x : v) put<T>(kv, x);
+        ++n_kv;
+    }
+    void add_raw(const std::string &name, uint32_t type, std::vector<uint64_t> ne, std::vector<uint8_t> data) {
+        tensors.push_back({name, type, std::move(ne), std::move(data)});
+    }
+    void add_f32(const std::string &name, std::vector<uint64_t> ne, const std::vector<float> &vals) {
+        std::vector<uint8_t> b(vals.size() * sizeof(float));
+        std::memcpy(b.data(), vals.data(), b.size());
+        add_raw(name, GGML_F32, std::move(ne), std::move(b));
+    }
+    void write(const std::string &path) const {
+        constexpr uint32_t align = 32;
+        std::string hdr = "GGUF";
+        put<uint32_t>(hdr, 3);
+        put<uint64_t>(hdr, tensors.size());
+        put<uint64_t>(hdr, n_kv);
+        hdr += kv;
+        uint64_t off = 0;
+        std::vector<uint64_t> offs;
+        for (const auto &t : tensors) {
+            off = (off + align - 1) / align * align;
+            offs.push_back(off);
+            put_str(hdr, t.name);
+            put<uint32_t>(hdr, uint32_t(t.ne.size()));
+            for (uint64_t d : t.ne) put<uint64_t>(hdr, d);
+            put<uint32_t>(hdr, t.type);
+            put<uint64_t>(hdr, off);
+            off += t.data.size();
+        }
+        const uint64_t data_start = (hdr.size() + align - 1) / align * align;
+        hdr.resize(size_t(data_start), '\0');
+        std::string payload;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            if (payload.size() < offs[i]) payload.resize(size_t(offs[i]), '\0');
+            payload.append(reinterpret_cast<const char *>(tensors[i].data.data()), tensors[i].data.size());
+        }
+        std::ofstream out(path, std::ios::binary);
+        out.write(hdr.data(), std::streamsize(hdr.size()));
+        out.write(payload.data(), std::streamsize(payload.size()));
+        if (!out) throw std::runtime_error("failed writing " + path);
+    }
+};
+
+// End-to-end DS4.1 OA grouped projection parity: Q6_K (3-D), Q5_K (2-D), Q4_K (fallback), and BF16 (fallback)
+// with tail rank (19), o_groups=4, width=256, tiny ctx < o_groups, and set_tiled_experts(true) active.
+void test_cuda_oa_grouped(const std::string &dir) {
+    auto det = [](size_t n, uint32_t seed, float scale = 0.12f) {
+        std::vector<float> out(n);
+        uint64_t s = uint64_t(seed) * 6364136223846793005ull + 1442695040888963407ull;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 6364136223846793005ull + 1442695040888963407ull;
+            out[i] = float(int32_t((s >> 33) & 0xFFFFu) - 32768) / 32768.0f * scale;
+        }
+        return out;
+    };
+    auto make_kquant = [](uint32_t type, int rows, int cols, uint32_t seed) {
+        const size_t blk_bytes = type == GGML_Q6_K ? 210u : type == GGML_Q5_K ? 176u : 144u;
+        const size_t nb = size_t(rows) * size_t(cols / 256);
+        std::vector<uint8_t> raw(nb * blk_bytes);
+        uint64_t s = uint64_t(seed) * 6364136223846793005ull + 1442695040888963407ull;
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t *p = raw.data() + b * blk_bytes;
+            for (size_t i = 0; i < blk_bytes; ++i) {
+                s = s * 6364136223846793005ull + 1442695040888963407ull;
+                p[i] = uint8_t(s >> 56);
+            }
+            if (type == GGML_Q6_K) {
+                for (int j = 0; j < 16; ++j) p[192 + j] = uint8_t(int8_t(int(p[192 + j] % 31) - 15));
+                p[208] = uint8_t(0x40 + (b & 0x3f));
+                p[209] = uint8_t((p[209] & 0x80) | 0x0c);  // bounded finite FP16 scale (~2^-12)
+            } else {
+                p[0] = uint8_t(0x30 + (b & 0x3f));
+                p[1] = 0x08;  // bounded finite FP16 d (~2^-13)
+                p[2] = uint8_t(0x20 + ((b * 3) & 0x3f));
+                p[3] = 0x08;  // bounded finite FP16 dmin (~2^-13)
+            }
+        }
+        return raw;
+    };
+
+    constexpr int L = 4, H = 64, V = 16, nh = 8, D = 128, rd = 8, qr = 32, og = 4, orank = 19;
+    constexpr int width = nh * D / og, hc = 2, idx_h = 1, idx_d = 32, E = 2, K = 1, F = 64;
+    OaGgufBuilder b;
+    b.kv_str("general.architecture", "deepseek41");
+    b.kv_u32("deepseek41.block_count", L);
+    b.kv_u32("deepseek41.embedding_length", H);
+    b.kv_u32("deepseek41.attention.head_count", nh);
+    b.kv_u32("deepseek41.attention.head_count_kv", 1);
+    b.kv_u32("deepseek41.attention.key_length", D);
+    b.kv_u32("deepseek41.attention.value_length", D);
+    b.kv_u32("deepseek41.rope.dimension_count", rd);
+    b.kv_f32("deepseek41.rope.freq_base", 10000.0f);
+    b.kv_f32("deepseek41.attention.compress_rope_freq_base", 160000.0f);
+    b.kv_f32("deepseek41.attention.layer_norm_rms_epsilon", 1e-6f);
+    b.kv_u32("deepseek41.attention.q_lora_rank", qr);
+    b.kv_u32("deepseek41.attention.sliding_window", 8);
+    b.kv_u32("deepseek41.attention.output_group_count", og);
+    b.kv_u32("deepseek41.attention.output_lora_rank", orank);
+    b.kv_u32("deepseek41.hyper_connection.count", hc);
+    b.kv_u32("deepseek41.hyper_connection.sinkhorn_iterations", 4);
+    b.kv_f32("deepseek41.hyper_connection.epsilon", 1e-6f);
+    b.kv_u32("deepseek41.attention.indexer.head_count", idx_h);
+    b.kv_u32("deepseek41.attention.indexer.key_length", idx_d);
+    b.kv_u32("deepseek41.attention.indexer.top_k", 2);
+    b.kv_arr<int32_t>("deepseek41.attention.compress_ratios", 5, std::vector<int32_t>(L, 0));
+    b.kv_arr<int32_t>("deepseek41.attention.kv_source_layers", 5, {});
+    b.kv_arr<int32_t>("deepseek41.attention.indexer.source_layers", 5, {});
+    b.kv_u32("deepseek41.expert_count", E);
+    b.kv_u32("deepseek41.expert_used_count", K);
+    b.kv_u32("deepseek41.expert_shared_count", 0);
+    b.kv_u32("deepseek41.expert_feed_forward_length", F);
+    b.kv_u32("deepseek41.expert_gating_func", 4);
+    b.kv_f32("deepseek41.expert_weights_scale", 1.0f);
+    b.kv_bool("deepseek41.expert_weights_norm", true);
+
+    uint32_t seed = 4100;
+    b.add_f32("token_embd.weight", {H, V}, det(H * V, ++seed, 0.25f));
+    b.add_f32("output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    b.add_f32("output.weight", {H, V}, det(H * V, ++seed, 0.25f));
+    for (int l = 0; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        b.add_f32(p + "attn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        b.add_f32(p + "attn_sinks.weight", {nh}, det(nh, ++seed, 0.2f));
+        b.add_f32(p + "attn_q_a.weight", {H, qr}, det(H * qr, ++seed));
+        b.add_f32(p + "attn_q_a_norm.weight", {qr}, std::vector<float>(qr, 1.0f));
+        b.add_f32(p + "attn_q_b.weight", {qr, nh * D}, det(qr * nh * D, ++seed));
+        b.add_f32(p + "attn_kv.weight", {H, D}, det(H * D, ++seed));
+        b.add_f32(p + "attn_kv_a_norm.weight", {D}, std::vector<float>(D, 1.0f));
+        if (l == 0) {
+            b.add_raw(p + "attn_output_a.weight", GGML_Q6_K, {width, orank, og},
+                      make_kquant(GGML_Q6_K, og * orank, width, ++seed));
+        } else if (l == 1) {
+            b.add_raw(p + "attn_output_a.weight", GGML_Q5_K, {width, og * orank},
+                      make_kquant(GGML_Q5_K, og * orank, width, ++seed));
+        } else if (l == 2) {
+            b.add_raw(p + "attn_output_a.weight", GGML_Q4_K, {width, orank, og},
+                      make_kquant(GGML_Q4_K, og * orank, width, ++seed));
+        } else {
+            const auto vals = det(size_t(og * orank) * width, ++seed, 0.1f);
+            std::vector<uint8_t> bf16(vals.size() * sizeof(uint16_t));
+            for (size_t j = 0; j < vals.size(); ++j) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &vals[j], sizeof(bits));
+                const uint16_t rounded = uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+                std::memcpy(bf16.data() + j * sizeof(rounded), &rounded, sizeof(rounded));
+            }
+            b.add_raw(p + "attn_output_a.weight", GGML_BF16, {width, og * orank}, std::move(bf16));
+        }
+        b.add_f32(p + "attn_output_b.weight", {og * orank, H}, det(size_t(og * orank) * H, ++seed));
+        const uint64_t hc_dim = hc * H, hc_mix = (2 + hc) * hc;
+        b.add_f32(p + "hc_attn_fn.weight", {hc_dim, hc_mix}, det(hc_dim * hc_mix, ++seed, 0.05f));
+        b.add_f32(p + "hc_attn_base.weight", {hc_mix}, det(hc_mix, ++seed, 0.1f));
+        b.add_f32(p + "hc_attn_scale.weight", {3}, {0.1f, 0.1f, 0.1f});
+        b.add_f32(p + "hc_ffn_fn.weight", {hc_dim, hc_mix}, det(hc_dim * hc_mix, ++seed, 0.05f));
+        b.add_f32(p + "hc_ffn_base.weight", {hc_mix}, det(hc_mix, ++seed, 0.1f));
+        b.add_f32(p + "hc_ffn_scale.weight", {3}, {0.1f, 0.1f, 0.1f});
+        b.add_f32(p + "ffn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        b.add_f32(p + "ffn_gate_inp.weight", {H, E}, det(H * E, ++seed, 0.2f));
+        b.add_f32(p + "exp_probs_b.bias", {E}, {2.0f, -2.0f});
+        b.add_f32(p + "ffn_gate_exps.weight", {H, F, E}, det(size_t(H) * F * E, ++seed));
+        b.add_f32(p + "ffn_up_exps.weight", {H, F, E}, det(size_t(H) * F * E, ++seed));
+        b.add_f32(p + "ffn_down_exps.weight", {F, H, E}, det(size_t(F) * H * E, ++seed));
+    }
+    const std::string path = dir + "/ds41_oa_grouped.gguf";
+    b.write(path);
+
+    const auto g = gguf_open(path);
+    const auto cfg = ds41_parse_config(g);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    const std::vector<uint32_t> tokens = {1, 5, 11, 3, 7};
+    const std::vector<int32_t> signed_tokens(tokens.begin(), tokens.end());
+
+    auto read_logits = [](Engine &eng) {
+        std::vector<float> out(eng.vocab());
+        const auto st = cudaMemcpy(out.data(), eng.logits(), out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        if (st != cudaSuccess) throw std::runtime_error(cudaGetErrorString(st));
+        return out;
+    };
+    auto max_diff = [](const std::vector<float> &a, const float *b) {
+        float e = 0.f;
+        for (size_t i = 0; i < a.size(); ++i)
+            e = std::isfinite(a[i]) ? std::max(e, std::abs(a[i] - b[i])) : INFINITY;
+        return e;
+    };
+
+    for (bool quant : {false, true}) {
+        const std::string tag = quant ? "ref" : "fp32";
+        Ds41CpuRef cpu(g, cfg, quant ? Ds41ActQuant::Reference : Ds41ActQuant::None);
+        const auto cpu_all = cpu.forward_sequence(signed_tokens);
+        auto pf = make_ds41_engine(g, cfg, 16, range, {}, 0, quant, 0, nullptr, false);
+        auto dec = make_ds41_engine(g, cfg, 16, range, {}, 0, quant, 0, nullptr, false);
+        pf->spec_begin(tokens, 1, 0);
+        for (uint32_t t = 0; t < tokens.size(); ++t) dec->step(tokens[t], t, t + 1 == tokens.size(), nullptr);
+        const auto pf_lg = read_logits(*pf);
+        const auto dec_lg = read_logits(*dec);
+        const float *cpu_last = cpu_all.data() + (tokens.size() - 1) * cfg.vocab;
+        const float diff_main = max_diff(dec_lg, cpu_last);
+        std::fprintf(stderr, "OA grouped (%s) Q6_K/Q5_K/Q4_K/BF16 T=1 vs CPU ref: max_abs_diff=%.6g\n",
+                     tag.c_str(), diff_main);
+        const float cpu_tol = quant ? 0.1f : 5e-3f;
+        check(diff_main <= cpu_tol, "OA grouped (" + tag + ") Q6_K/Q5_K/Q4_K/BF16 T=1 logits match CPU ref");
+        check(std::max_element(dec_lg.begin(), dec_lg.end()) - dec_lg.begin() ==
+                  std::max_element(cpu_last, cpu_last + cfg.vocab) - cpu_last,
+              "OA grouped (" + tag + ") Q6_K/Q5_K/Q4_K/BF16 greedy token agrees with CPU ref");
+        check(std::memcmp(dec_lg.data(), pf_lg.data(), size_t(cfg.vocab) * sizeof(float)) == 0,
+              "OA grouped (" + tag + ") T=1 decode logits match T>1 prefill bitwise");
+
+        struct TiledGuard {
+            bool prev;
+            TiledGuard() : prev(tqllm_cuda::is_tiled_experts()) {}
+            ~TiledGuard() { tqllm_cuda::set_tiled_experts(prev); }
+        } tiled_guard;
+        tqllm_cuda::set_tiled_experts(true);
+        for (uint32_t t = 0; t < tokens.size(); ++t) dec->step(tokens[t], t, t + 1 == tokens.size(), nullptr);
+        const auto tiled_lg = read_logits(*dec);
+        tqllm_cuda::set_tiled_experts(tiled_guard.prev);
+        check(std::memcmp(tiled_lg.data(), pf_lg.data(), size_t(cfg.vocab) * sizeof(float)) == 0,
+              "OA grouped (" + tag + ") T=1 decode logits stay bitwise identical with set_tiled_experts(true)");
+
+        // Tiny context (ctx=2 < o_groups=4) where chunk * max_width < heads * D: checks input_half sizing and fallback safety.
+        const std::vector<uint32_t> tiny_tokens = {1, 5};
+        auto tiny_pf = make_ds41_engine(g, cfg, 2, range, {}, 0, quant, 0, nullptr, false);
+        auto tiny_dec = make_ds41_engine(g, cfg, 2, range, {}, 0, quant, 0, nullptr, false);
+        tiny_pf->spec_begin(tiny_tokens, 1, 0);
+        tiny_dec->step(tiny_tokens[0], 0, false, nullptr);
+        tiny_dec->step(tiny_tokens[1], 1, true, nullptr);
+        const auto tiny_pf_lg = read_logits(*tiny_pf);
+        const auto tiny_dec_lg = read_logits(*tiny_dec);
+        const float diff_tiny = max_diff(tiny_dec_lg, cpu_all.data() + cfg.vocab);
+        std::fprintf(stderr, "OA grouped (%s) tiny-ctx T=1 vs CPU ref: max_abs_diff=%.6g\n",
+                     tag.c_str(), diff_tiny);
+        check(diff_tiny <= cpu_tol, "OA grouped (" + tag + ") tiny-ctx T=1 matches CPU ref");
+        check(std::memcmp(tiny_dec_lg.data(), tiny_pf_lg.data(), size_t(cfg.vocab) * sizeof(float)) == 0,
+              "OA grouped (" + tag + ") tiny-ctx T=1 matches T=2 prefill bitwise");
+    }
+}
+
+}  // namespace
+
+int ds41_cuda_candidate_stride_test(const GgufFile &g, const Ds41Config &cfg, Model *split) {
+    const int before = g_failures;
+    auto engine = make_ds41_engine(g, cfg, 191, {0, uint32_t(cfg.n_layer)});
+    auto &gpu = static_cast<Ds41Cuda &>(*engine);
+    gpu.set_ignore_eos(true);
+    if (gpu.pf_window != 128 || gpu.block_stride != 96 || !ds41_cut(cfg, 4).candidates)
+        throw std::logic_error("expected 128-row IQ candidate relay fixture");
+    std::vector<uint32_t> ids(191);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = uint32_t((i * 7 + i / 5 + 3) % cfg.vocab);
+    auto read_logits = [&] {
+        std::vector<float> scores(size_t(cfg.vocab));
+        ds41_check(cudaMemcpy(scores.data(), gpu.logits(), scores.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                   "reading candidate stride logits");
+        return scores;
+    };
+
+    // Layer 3 forcibly keeps the newest visible block. Layer 5 reads, but never rewrites, its mask.
+    auto inspect = [&](int pos, int n, int stride) {
+        if (!gpu.pf_work || !gpu.pf_work->cand || gpu.pf_work->win_cap < n)
+            throw std::logic_error("IQ candidate work not retained");
+        check(static_cast<const void *>(gpu.pf_work->q) == static_cast<const void *>(gpu.pf_work->down_b),
+              "disjoint prefill q and down_b share storage");
+        std::vector<uint8_t> bytes(size_t(n) * stride);
+        ds41_check(cudaMemcpy(bytes.data(), gpu.pf_work->cand, bytes.size(), cudaMemcpyDeviceToHost), "reading mask");
+        check(bytes[pos / 2] == 1, "IQ fixture emitted a nonempty candidate mask");
+        bool packed = true;
+        for (int t = 0; t < n; ++t) {
+            const auto *row = bytes.data() + size_t(t) * stride;
+            const int newest = (pos + t) / 2;
+            packed &= row[newest] == 1 && std::count(row, row + newest + 1, 1) == std::min(2, newest + 1) &&
+                      std::count(row + newest + 1, row + stride, 0) == stride - newest - 1;
+        }
+        check(packed, "packed IQ mask pos=" + std::to_string(pos) + " stride=" + std::to_string(stride));
+        const int last = pos + n - 1, row = (n - 1) % gpu.index_group;
+        float newest = 0;
+        ds41_check(cudaMemcpy(&newest, gpu.block_max + row * 96 + last / 2, sizeof(float), cudaMemcpyDeviceToHost),
+                   "reading block maximum");
+        check(newest == INFINITY && gpu.max_compressed == 191 && gpu.work_shape().block_stride == 96,
+              "block maxima and planning retain full pitch");
+    };
+    // Compare these exact rows against the unmodified engine, even if both split and local regress together.
+    auto record = [&](int end, uint32_t token) {
+        const auto scores = read_logits();
+        check(std::all_of(scores.begin(), scores.end(), [](float v) { return std::isfinite(v); }), "finite IQ logits");
+        if (!split) {
+            std::fprintf(stderr, "ds41_candidate end %d token %u", end, token);
+            for (float v : scores) std::fprintf(stderr, " %a", double(v));
+            std::fprintf(stderr, "\n");
+        }
+        return scores;
+    };
+    // 96 x 48 -> 95 x 96 (more bytes) -> 128 x 65 (fewer bytes, more rows).
+    gpu.spec_begin({ids.begin(), ids.begin() + 96}, 1, 0);
+    check(gpu.prefix_reuse(0, ids) == 96, "IQ full-context request resumes at 96");
+    gpu.spec_begin(ids, 1, 0);
+    inspect(96, 95, 96);
+    record(191, gpu.spec_tokens(0).at(0));
+    const uint8_t *grown = nullptr;
+    auto request = [&](int end) {
+        const std::vector<uint32_t> prompt(ids.begin(), ids.begin() + end);
+        const int stride = (end + 1) / 2;
+        gpu.spec_abort(0);
+        gpu.spec_prefill_begin(prompt, 2, 0);
+        if (!gpu.pf_work || gpu.pf_work->win_cap < 128) throw std::logic_error("candidate reuse missed row growth");
+        if (end == 135) grown = gpu.pf_work->cand;
+        if (end == 129 && grown) check(gpu.pf_work->cand == grown, "shrink reuses larger candidate storage");
+        check(gpu.spec_prefill_step(), "IQ first window leaves a tail");
+        inspect(0, 128, stride);
+        check(!gpu.spec_prefill_step(), "IQ second window completes");
+        inspect(128, end - 128, stride);
+        const auto ref = record(end, gpu.spec_tokens(0).at(0));
+        check(gpu.spec_advance() == (end < 191), "IQ decode stops at full context");
+        if (end < 191) record(end + 1, gpu.spec_tokens(0).at(1));
+        if (split) {
+            split->spec_abort(0);
+            split->spec_begin(prompt, 2, 0);
+            std::vector<float> got;
+            check(split->first_logits(got) && got.size() == ref.size() &&
+                  !std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)), "cut 4 IQ logits bits");
+            check(split->spec_advance() == (end < 191) && split->spec_tokens(0) == gpu.spec_tokens(0), "cut 4 IQ tokens");
+        }
+    };
+    for (int end : {129, 135, 129}) request(end);
+    const std::vector<uint32_t> prefix(ids.begin(), ids.begin() + 5), tail(ids.begin() + 5, ids.begin() + 135);
+    gpu.prefill_state(prefix, 0);
+    gpu.prefill_state(tail, 5);
+    inspect(133, 2, 68);
+    const auto token = gpu.step(ids[135], 135, true, nullptr);
+    record(136, token);
+    if (split) {
+        split->prefill_state(prefix, 0);
+        split->prefill_state(tail, 5);
+        check(split->forward(ids[135], 135, true) == token, "cut 4 IQ decode after 5 + 130");
+    }
+    request(191);
+    if (split) split->spec_abort(0);
+    return g_failures - before;
+}
+
+void test_prefill_attn_chunk_and_hoist(const std::string &iq_path) {
+    const auto g = gguf_open(iq_path);
+    const auto cfg = ds41_parse_config(g);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    const uint32_t ctx = 1152;
+    const int n = 1024;  // > kDs41AttnChunk (960): covers 960 + 64 tail, hoisted ob, swa_step, parallel gather >= 64
+    std::vector<uint32_t> prompt(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) prompt[size_t(i)] = uint32_t((i * 5 + i / 13 + 2) % cfg.vocab);
+
+    auto ref = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+    auto eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+    ref->set_ignore_eos(true);
+    eng->set_ignore_eos(true);
+    ds41_set_prefill_window(*ref, 128);
+    auto &ds = static_cast<Ds41Cuda &>(*eng);
+
+    const auto want = ref->generate_spec(prompt, 4, 0, nullptr);
+    const auto got = eng->generate_spec(prompt, 4, 0, nullptr);
+    check(ds.pf_work && ds.pf_work->attn_chunk == 960, "prefill attn_chunk reaches 960 for n=1024");
+    check(ds.pf_work && static_cast<const void *>(ds.pf_work->o_mid) == static_cast<const void *>(ds.pf_work->q),
+          "prefill o_mid aliases disjoint q buffer");
+    check(got == want, "960-chunk aliased-q prefill matches 128-window tokens");
+    std::vector<float> l_ref(static_cast<size_t>(cfg.vocab)), l_got(static_cast<size_t>(cfg.vocab));
+    ds41_check(cudaMemcpy(l_ref.data(), ref->logits(), l_ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "ref logits");
+    ds41_check(cudaMemcpy(l_got.data(), eng->logits(), l_got.size() * sizeof(float), cudaMemcpyDeviceToHost), "got logits");
+    float max_d = 0.f;
+    for (int i = 0; i < cfg.vocab; ++i) max_d = std::max(max_d, std::fabs(l_ref[size_t(i)] - l_got[size_t(i)]));
+    std::fprintf(stderr, "prefill attn_chunk=960 aliased-q n=1024 logits max_diff=%.6g\n", max_d);
+    check(max_d <= 1e-4f, "960-chunk aliased-q prefill logits match 128-window reference");
+}
+
+void test_decode_graphs_and_fallback(const std::string &dir) {
+    if (!has_mma_m16n8()) return;
+    auto det = [](size_t n, uint32_t seed, float scale = 0.08f) {
+        std::vector<float> out(n);
+        uint64_t s = uint64_t(seed) * 6364136223846793005ull + 1442695040888963407ull;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 6364136223846793005ull + 1442695040888963407ull;
+            out[i] = float(int32_t((s >> 33) & 0xFFFFu) - 32768) / 32768.0f * scale;
+        }
+        return out;
+    };
+    auto make_iq1s = [](int rows, int cols, int E, uint32_t seed) {
+        const size_t nb = size_t(E) * size_t(rows) * size_t(cols / 256);
+        std::vector<uint8_t> raw(nb * 50u);
+        uint64_t s = uint64_t(seed) * 6364136223846793005ull + 1442695040888963407ull;
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t *p = raw.data() + b * 50u;
+            for (size_t i = 0; i < 50u; ++i) {
+                s = s * 6364136223846793005ull + 1442695040888963407ull;
+                p[i] = uint8_t(s >> 56);
+            }
+            const uint16_t d = uint16_t((10u << 10) | (uint32_t(b) & 0x1FFu));
+            std::memcpy(p, &d, 2);
+        }
+        return raw;
+    };
+
+    constexpr int L = 2, H = 256, F = 256, V = 32, nh = 16, D = 512, rd = 64, qr = 64, orank = 64;
+    constexpr int hc = 4, idx_h = 32, idx_d = 128, E = 4, K = 2, win = 128, topk = 16, cand_blk = 8;
+    OaGgufBuilder b;
+    b.kv_str("general.architecture", "deepseek41");
+    b.kv_u32("deepseek41.block_count", L);
+    b.kv_u32("deepseek41.embedding_length", H);
+    b.kv_u32("deepseek41.attention.head_count", nh);
+    b.kv_u32("deepseek41.attention.head_count_kv", 1);
+    b.kv_u32("deepseek41.attention.key_length", D);
+    b.kv_u32("deepseek41.attention.value_length", D);
+    b.kv_u32("deepseek41.rope.dimension_count", rd);
+    b.kv_f32("deepseek41.rope.freq_base", 10000.0f);
+    b.kv_f32("deepseek41.attention.compress_rope_freq_base", 160000.0f);
+    b.kv_f32("deepseek41.attention.layer_norm_rms_epsilon", 1e-6f);
+    b.kv_u32("deepseek41.attention.q_lora_rank", qr);
+    b.kv_u32("deepseek41.attention.sliding_window", win);
+    b.kv_u32("deepseek41.attention.output_group_count", 1);
+    b.kv_u32("deepseek41.attention.output_lora_rank", orank);
+    b.kv_u32("deepseek41.hyper_connection.count", hc);
+    b.kv_u32("deepseek41.hyper_connection.sinkhorn_iterations", 4);
+    b.kv_f32("deepseek41.hyper_connection.epsilon", 1e-6f);
+    b.kv_u32("deepseek41.attention.indexer.head_count", idx_h);
+    b.kv_u32("deepseek41.attention.indexer.key_length", idx_d);
+    b.kv_u32("deepseek41.attention.indexer.top_k", topk);
+    b.kv_u32("deepseek41.attention.indexer.candidate_block_size", cand_blk);
+    b.kv_u32("deepseek41.attention.indexer.candidate_top_k_blocks", 8);
+    b.kv_arr<int32_t>("deepseek41.attention.compress_ratios", 5, {2, 2});
+    b.kv_arr<int32_t>("deepseek41.attention.kv_source_layers", 5, {0});
+    b.kv_arr<int32_t>("deepseek41.attention.indexer.source_layers", 5, {0});
+    b.kv_u32("deepseek41.expert_count", E);
+    b.kv_u32("deepseek41.expert_used_count", K);
+    b.kv_u32("deepseek41.expert_shared_count", 1);
+    b.kv_u32("deepseek41.expert_feed_forward_length", F);
+    b.kv_u32("deepseek41.expert_gating_func", 4);
+    b.kv_f32("deepseek41.expert_weights_scale", 1.0f);
+    b.kv_bool("deepseek41.expert_weights_norm", true);
+
+    uint32_t seed = 8200;
+    b.add_f32("token_embd.weight", {H, V}, det(H * V, ++seed, 0.2f));
+    b.add_f32("output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    b.add_f32("output.weight", {H, V}, det(H * V, ++seed, 0.2f));
+    for (int l = 0; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        b.add_f32(p + "attn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        b.add_f32(p + "attn_sinks.weight", {nh}, det(nh, ++seed, 0.1f));
+        b.add_f32(p + "attn_q_a.weight", {H, qr}, det(H * qr, ++seed));
+        b.add_f32(p + "attn_q_a_norm.weight", {qr}, std::vector<float>(qr, 1.0f));
+        b.add_f32(p + "attn_q_b.weight", {qr, nh * D}, det(qr * nh * D, ++seed, 0.04f));
+        b.add_f32(p + "attn_kv.weight", {H, D}, det(H * D, ++seed));
+        b.add_f32(p + "attn_kv_a_norm.weight", {D}, std::vector<float>(D, 1.0f));
+        b.add_f32(p + "attn_output_a.weight", {nh * D, orank}, det(size_t(nh) * D * orank, ++seed, 0.03f));
+        b.add_f32(p + "attn_output_b.weight", {orank, H}, det(size_t(orank) * H, ++seed));
+        if (l == 0) {
+            b.add_f32(p + "attn_compressor_kv.weight", {H, D}, det(H * D, ++seed));
+            b.add_f32(p + "attn_compressor_gate.weight", {H, D}, det(H * D, ++seed));
+            b.add_f32(p + "attn_compressor_norm.weight", {D}, std::vector<float>(D, 1.0f));
+            b.add_f32(p + "indexer.attn_k.weight", {D, idx_d}, det(D * idx_d, ++seed));
+            b.add_f32(p + "indexer.k_norm.weight", {idx_d}, std::vector<float>(idx_d, 1.0f));
+            b.add_f32(p + "indexer.attn_q_b.weight", {qr, idx_h * idx_d}, det(qr * idx_h * idx_d, ++seed, 0.04f));
+            b.add_f32(p + "indexer.proj.weight", {H, idx_h}, det(H * idx_h, ++seed));
+        }
+        const uint64_t hc_dim = hc * H, hc_mix = (2 + hc) * hc;
+        b.add_f32(p + "hc_attn_fn.weight", {hc_dim, hc_mix}, det(hc_dim * hc_mix, ++seed, 0.04f));
+        b.add_f32(p + "hc_attn_base.weight", {hc_mix}, det(hc_mix, ++seed, 0.1f));
+        b.add_f32(p + "hc_attn_scale.weight", {3}, {0.1f, 0.1f, 0.1f});
+        b.add_f32(p + "hc_ffn_fn.weight", {hc_dim, hc_mix}, det(hc_dim * hc_mix, ++seed, 0.04f));
+        b.add_f32(p + "hc_ffn_base.weight", {hc_mix}, det(hc_mix, ++seed, 0.1f));
+        b.add_f32(p + "hc_ffn_scale.weight", {3}, {0.1f, 0.1f, 0.1f});
+        b.add_f32(p + "ffn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        b.add_f32(p + "ffn_gate_inp.weight", {H, E}, det(H * E, ++seed, 0.15f));
+        b.add_f32(p + "exp_probs_b.bias", {E}, det(E, ++seed, 0.2f));
+        b.add_f32(p + "ffn_gate_shexp.weight", {H, F}, det(H * F, ++seed));
+        b.add_f32(p + "ffn_up_shexp.weight", {H, F}, det(H * F, ++seed));
+        b.add_f32(p + "ffn_down_shexp.weight", {F, H}, det(F * H, ++seed));
+        b.add_raw(p + "ffn_gate_exps.weight", GGML_IQ1_S, {H, F, E}, make_iq1s(F, H, E, ++seed));
+        b.add_raw(p + "ffn_up_exps.weight", GGML_IQ1_S, {H, F, E}, make_iq1s(F, H, E, ++seed));
+        b.add_raw(p + "ffn_down_exps.weight", GGML_IQ1_S, {F, H, E}, make_iq1s(H, F, E, ++seed));
+    }
+    const std::string path = dir + "/ds41_decode_graphs.gguf";
+    b.write(path);
+
+    const auto g = gguf_open(path);
+    const auto cfg = ds41_parse_config(g);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    constexpr uint32_t ctx = 256;
+    std::vector<uint32_t> prompt(136);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 7 + 3) % V);
+
+    auto run_decode = [&](bool disable_graphs, bool drop_bank_mid, bool inject_fail,
+                          std::vector<float> &final_logits) {
+        auto eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        eng->set_ignore_eos(true);
+        auto &ds = static_cast<Ds41Cuda &>(*eng);
+        ds.disable_decode_graphs = disable_graphs;
+        ds.spec_begin(prompt, 1, 0);
+        uint32_t cur = ds.spec_tokens(0).at(0);
+        std::vector<uint32_t> toks = {cur};
+        if (inject_fail) ds.fail_next_graph_capture = true;
+        for (int s = 0; s < 6; ++s) {
+            if (drop_bank_mid && s == 2) ds.bank->release_bank(0);
+            cur = ds.step(cur, uint32_t(prompt.size()) + uint32_t(s), true, nullptr);
+            toks.push_back(cur);
+            if (inject_fail && s == 0) {
+                check(ds.disable_decode_graphs, "graph capture failure disables decode graphs");
+                for (const auto &dg : ds.decode_graphs)
+                    check(!dg.pre[0] && !dg.pre[1] && !dg.shared && !dg.moe_hit,
+                          "graph capture failure clears all decode graphs");
+            }
+        }
+        if (!disable_graphs && !inject_fail) {
+            const auto &dg0 = ds.decode_graphs.at(0);
+            check(dg0.pre[0] && dg0.pre[1] && dg0.shared && dg0.moe_hit,
+                  "graphed decode captured pre[0], pre[1], shared, and moe_hit graphs");
+        }
+        final_logits.resize(size_t(V));
+        ds41_check(cudaMemcpy(final_logits.data(), eng->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost),
+                   "reading decode graph test logits");
+        return toks;
+    };
+
+    std::vector<float> l_eager, l_graph, l_fail;
+    const auto t_eager = run_decode(/*disable_graphs=*/true, false, false, l_eager);
+    const auto t_graph = run_decode(/*disable_graphs=*/false, /*drop_bank_mid=*/true, false, l_graph);
+    const auto t_fail = run_decode(/*disable_graphs=*/false, false, /*inject_fail=*/true, l_fail);
+    check(t_graph == t_eager, "graphed decode tokens match eager across parity flip & bank drop");
+    check(std::memcmp(l_graph.data(), l_eager.data(), size_t(V) * sizeof(float)) == 0,
+          "graphed decode logits match eager bitwise");
+    check(t_fail == t_eager, "decode after injected graph capture failure matches eager tokens");
+    check(std::memcmp(l_fail.data(), l_eager.data(), size_t(V) * sizeof(float)) == 0,
+          "decode after injected graph capture failure matches eager logits bitwise");
+
+    // Short context (context < sliding_window -> ring_rows < sliding_window): must cleanly skip TC graphs.
+    {
+        auto short_cfg = cfg;
+        short_cfg.sliding_window = 256;
+        const uint32_t short_ctx = 160;
+        check(short_ctx < uint32_t(short_cfg.sliding_window), "short-context fixture has ctx < sliding_window");
+        auto eng = make_ds41_engine(g, short_cfg, short_ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        eng->set_ignore_eos(true);
+        auto &ds = static_cast<Ds41Cuda &>(*eng);
+        ds.spec_begin(prompt, 1, 0);
+        uint32_t cur = ds.spec_tokens(0).at(0);
+        cur = ds.step(cur, uint32_t(prompt.size()), true, nullptr);
+        check(!ds.disable_decode_graphs, "short context skips graphs cleanly without triggering capture error");
+        check(!ds.decode_graphs.at(0).pre[0] && !ds.decode_graphs.at(0).pre[1],
+              "short context leaves decode graphs uncaptured");
+    }
+
+    // Non-LIFO dual-engine lifetime: destroying engine A before engine B keeps tiled/mt settings intact for B,
+    // and destroying B restores globals cleanly.
+    {
+        const int mt8_0 = tqllm_cuda::get_expert_mt(8), mt11_0 = tqllm_cuda::get_expert_mt(11);
+        const bool tiled_0 = tqllm_cuda::is_tiled_experts();
+        auto eng_a = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        auto eng_b = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        eng_a.reset();  // non-LIFO: destroy older engine first
+        check(tqllm_cuda::get_expert_mt(8) == 2 && tqllm_cuda::get_expert_mt(11) == 2,
+              "non-LIFO destruction preserves expert_mt for surviving DS41 engine");
+        check(tqllm_cuda::is_tiled_experts(), "non-LIFO destruction preserves tiled_experts for surviving DS41 engine");
+        eng_b->set_ignore_eos(true);
+        auto &ds_b = static_cast<Ds41Cuda &>(*eng_b);
+        ds_b.spec_begin(prompt, 1, 0);
+        uint32_t cur = ds_b.spec_tokens(0).at(0);
+        std::vector<uint32_t> toks = {cur};
+        for (int s = 0; s < 6; ++s) {
+            cur = ds_b.step(cur, uint32_t(prompt.size()) + uint32_t(s), true, nullptr);
+            toks.push_back(cur);
+        }
+        check(toks == t_eager, "surviving DS41 engine after non-LIFO peer destruction decodes identically");
+        eng_b.reset();
+        check(tqllm_cuda::get_expert_mt(8) == mt8_0 && tqllm_cuda::get_expert_mt(11) == mt11_0,
+              "destroying final DS41 engine restores expert_mt");
+        check(tqllm_cuda::is_tiled_experts() == tiled_0, "destroying final DS41 engine restores tiled_experts");
+    }
+}
+
+int ds41_cuda_serve_tests(const std::string &iq_path) {
+    test_chunked_prefill_and_sampling(iq_path);
+    test_cuda_borrow_and_cancel(iq_path);
+    test_cuda_oa_grouped(std::filesystem::path(iq_path).parent_path().string());
+    test_decode_graphs_and_fallback(std::filesystem::path(iq_path).parent_path().string());
+    test_prefill_attn_chunk_and_hoist(iq_path);
+    {
+        const auto g = gguf_open(iq_path);
+        const auto cfg = ds41_parse_config(g);
+        const LayerRange range{0, uint32_t(cfg.n_layer)};
+        const uint32_t ctx = 256;
+        auto fp32_eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/false);
+        auto fp4_eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true);
+        const size_t b32 = static_cast<Ds41Cuda &>(*fp32_eng).kv_device_bytes();
+        const size_t b4 = static_cast<Ds41Cuda &>(*fp4_eng).kv_device_bytes();
+        size_t expected_saved = 0;
+        const size_t fp32_row = size_t(cfg.head_dim + cfg.indexer_head_dim) * sizeof(float);
+        const size_t fp4_row = tqllm_cuda::ds41_fp4_row_bytes(cfg.head_dim, 16) +
+                               tqllm_cuda::ds41_fp4_row_bytes(cfg.indexer_head_dim, 32);
+        for (int l = 0; l < cfg.n_layer; ++l) {
+            if (cfg.is_kv_source(l)) {
+                const size_t rows = size_t(std::max(1, int(ctx) / cfg.compress_ratios[l]));
+                expected_saved += rows * (fp32_row - fp4_row);
+            }
+        }
+        expected_saved += size_t(cfg.n_layer) * size_t(static_cast<Ds41Cuda &>(*fp4_eng).ring_rows) *
+                          size_t(cfg.head_dim) * (sizeof(float) - sizeof(__half));
+        check(b4 < b32 && (b32 - b4) == expected_saved, "reference_quant compacts compressed KV and SWA storage");
+    }
+    return g_failures;
+}

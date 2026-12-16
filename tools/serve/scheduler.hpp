@@ -10,6 +10,7 @@
 #include "tqllm/tokenizer.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <condition_variable>
@@ -168,9 +169,22 @@ public:
                 seen = job->version;
                 ids = job->partial;
             }
-            if (!on_tokens(ids)) {
+            bool keep = false;
+            try {
+                keep = on_tokens(ids);
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    job->cancel.store(true, std::memory_order_relaxed);
+                    if (job->req.observation) job->req.observation->finish("cancelled");
+                }
+                std::unique_lock<std::mutex> lock(mutex_);
+                done_.wait(lock, [&] { return job->done; });
+                throw;
+            }
+            if (!keep) {
                 std::lock_guard<std::mutex> lock(mutex_);
-                job->cancel = true;
+                job->cancel.store(true, std::memory_order_relaxed);
                 if (job->req.observation) job->req.observation->finish("cancelled");
             }
         }
@@ -186,7 +200,8 @@ private:
         uint32_t count = 0, reused = 0;  // reused: prompt tokens the engine resumed at admission (prefix_reuse)
         DecodeResult result;
         bool done = false;
-        bool stream = false, cancel = false;  // stream: partial / version updated after every step
+        bool stream = false;  // stream: partial / version updated after every step
+        std::atomic<bool> cancel{false};
         std::chrono::steady_clock::time_point start;
         std::vector<uint32_t> partial;
         uint64_t version = 0;
@@ -239,6 +254,7 @@ private:
             job->result.finish_reason = "length";
             std::fprintf(stderr, "tqserve: WARN slot %d: the answer was cut at %u tokens (out of K/V memory beside the other requests): finish_reason length\n", s, job->result.completion_tokens);
         }
+        if (job->cancel.load(std::memory_order_relaxed)) job->result.finish_reason = "cancelled";
         set_timings(job->result, st);
         {  // what the router reads: this slot now holds the conversation; measured rates for the cost model
             std::lock_guard<std::mutex> lock(mutex_);
@@ -262,21 +278,28 @@ private:
 
     // the engine forgets a failed request's slot (Engine::spec_abort): otherwise it still counts it as running, refuses
     // the next request for memory while the scheduler sees nothing to wait for, and that refusal becomes another 500
-    void abort_slot(int s) { try { model_.spec_abort(s); } catch (...) {} }
-    bool is_cancelled(int s) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return active_[size_t(s)] && active_[size_t(s)]->cancel;
+    void abort_slot(int s) {
+        try { model_.spec_abort(s); }
+        catch (const std::exception & e) { std::fprintf(stderr, "tqserve: spec_abort(slot %d) failed: %s\n", s, e.what()); }
+        catch (...) { std::fprintf(stderr, "tqserve: spec_abort(slot %d) failed\n", s); }
+    }
+    bool is_cancelled(int s) const {
+        const auto & job = active_[size_t(s)];
+        return job->cancel.load(std::memory_order_relaxed) ||
+               (job->req.is_cancelled && job->req.is_cancelled());
     }
     void cancel_slot(int s) {
+        auto & job = active_[size_t(s)];
+        if (job->req.observation) job->req.observation->finish("cancelled");
         if (phase_[size_t(s)] == SlotPhase::Decoding) {  // the answer ends here: spec_finish would decode on to max_tokens
+            job->cancel.store(true, std::memory_order_relaxed);
             model_.select_slot(s);
             model_.spec_stop();
             finish_slot(s);
             return;
         }
-        auto & job = active_[size_t(s)];
-        if (job && job->req.observation) job->req.observation->finish("cancelled");
-        abort_slot(s);
+        job->result.finish_reason = "cancelled";
+        if (phase_[size_t(s)] == SlotPhase::Prefilling) abort_slot(s);
         phase_[size_t(s)] = SlotPhase::Idle;
         complete(job);
     }
@@ -334,14 +357,22 @@ private:
     }
     void run_monolithic_prefill(int s) {
         auto & job = active_[size_t(s)];
+        if (is_cancelled(s)) { cancel_slot(s); return; }
+        phase_[size_t(s)] = SlotPhase::Prefilling;
         try {
             prepare_slot_prefill(s);
             bool first_published = false;
             struct HookReset { tqllm::Model & m; ~HookReset() { m.set_first_token_hook(nullptr); } } hook_reset{model_};  // also on a throw
             if (job->stream) model_.set_first_token_hook([&] { first_published = true; publish(*job, model_.spec_tokens(s)); });
-            { tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
-            model_.spec_begin(job->prompt, job->count, draft_length()); }
+            {
+                tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
+                tqllm::PrefillCancellation cancel([&] { return is_cancelled(s); });
+                model_.spec_begin(job->prompt, job->count, draft_length());
+            }
+            if (is_cancelled(s)) throw tqllm::PrefillCancelled();
             complete_slot_prefill(s, first_published);
+        } catch (const tqllm::PrefillCancelled &) {
+            cancel_slot(s);
         } catch (const std::exception & e) {
             handle_prefill_exception(s, e);
         }
@@ -356,12 +387,17 @@ private:
         }
         if (prefilling_slot < 0 && pending_slot >= 0) {
             auto & job = active_[size_t(pending_slot)];
+            if (is_cancelled(pending_slot)) { cancel_slot(pending_slot); return; }
+            phase_[size_t(pending_slot)] = SlotPhase::Prefilling;
             try {
                 prepare_slot_prefill(pending_slot);
                 tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
+                tqllm::PrefillCancellation cancel([&] { return is_cancelled(pending_slot); });
                 model_.spec_prefill_begin(job->prompt, job->count, draft_length());
-                phase_[size_t(pending_slot)] = SlotPhase::Prefilling;
                 prefilling_slot = pending_slot;
+            } catch (const tqllm::PrefillCancelled &) {
+                cancel_slot(pending_slot);
+                return;
             } catch (const std::exception & e) {
                 handle_prefill_exception(pending_slot, e);
                 return;
@@ -380,8 +416,10 @@ private:
                 bool more = false;
                 {
                     tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
+                    tqllm::PrefillCancellation cancel([&] { return is_cancelled(s); });
                     more = model_.spec_prefill_step();
                 }
+                if (is_cancelled(s)) { cancel_slot(s); return; }
                 if (!more) {
                     complete_slot_prefill(s, first_published);
                     return;
@@ -389,6 +427,8 @@ private:
                 if (job->stream) publish(*job, {});
                 if (decoding_count > 0) return;  // interleave one chunk with one decode tick
             }
+        } catch (const tqllm::PrefillCancelled &) {
+            cancel_slot(s);
         } catch (const std::exception & e) {
             handle_prefill_exception(s, e);
         }

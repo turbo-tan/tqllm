@@ -14,24 +14,25 @@ inline cudaError_t memcpy_batch_async(void ** dst, const void * const * src, con
                                       cudaStream_t stream, bool prefer_overlap = false) {
     if (n == 0) return cudaSuccess;
 #if CUDART_VERSION >= 12080
-    cudaMemcpyAttributes attr = {};
-    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-    if (prefer_overlap) attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
-    size_t first = 0;
+    if (stream) {
+        cudaMemcpyAttributes attr = {};
+        attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+        if (prefer_overlap) attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+        size_t first = 0;
 #if CUDART_VERSION >= 13000
-    return cudaMemcpyBatchAsync(dst, src, bytes, n, &attr, &first, 1, stream);
+        return cudaMemcpyBatchAsync(dst, src, bytes, n, &attr, &first, 1, stream);
 #else
-    std::vector<void *> src_mut(n);
-    for (size_t i = 0; i < n; ++i) src_mut[i] = const_cast<void *>(src[i]);
-    size_t fail_idx = 0;
-    return cudaMemcpyBatchAsync(dst, src_mut.data(), const_cast<size_t *>(bytes), n, &attr, &first, 1, &fail_idx, stream);
+        std::vector<void *> src_mut(n);
+        for (size_t i = 0; i < n; ++i) src_mut[i] = const_cast<void *>(src[i]);
+        size_t fail_idx = 0;
+        return cudaMemcpyBatchAsync(dst, src_mut.data(), const_cast<size_t *>(bytes), n, &attr, &first, 1, &fail_idx, stream);
 #endif
-#else
+    }
+#endif
     (void) prefer_overlap;
     for (size_t i = 0; i < n; ++i)
         if (const cudaError_t e = cudaMemcpyAsync(dst[i], src[i], bytes[i], cudaMemcpyDefault, stream); e != cudaSuccess) return e;
     return cudaSuccess;
-#endif
 }
 
 // The capture status of `stream` and, while capturing, the nodes the next captured work will depend on.

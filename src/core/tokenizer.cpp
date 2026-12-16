@@ -72,7 +72,7 @@ void Tokenizer::load(const std::string & path) {
     const auto nr=read<uint32_t>(in); unicode_ranges_.clear(); unicode_ranges_.reserve(nr);
     for (uint32_t i=0;i<nr;++i) { const auto a=read<uint32_t>(in); const auto b=read<uint32_t>(in); const auto m=read<uint8_t>(in); unicode_ranges_.emplace_back(a,b,m); }
     const auto regex_len=read<uint32_t>(in); marks_in_letters_=read_string(in,regex_len).find("\\p{M}")!=std::string::npos;
-    o200k_ = false; digits3_ = false; spm_ = false; ignore_merges_ = false; tiktoken_ranks_ = false;
+    o200k_ = false; digits3_ = false; spm_ = false; spm_bpe_ = false; deepseek3_ = false; ignore_merges_ = false; tiktoken_ranks_ = false;
 }
 
 void Tokenizer::load_gguf(const std::string & path) {
@@ -88,7 +88,11 @@ void Tokenizer::load_gguf(const std::string & path) {
     const auto & model_name = key("tokenizer.ggml.model").str;
     const bool is_gemma4 = (model_name == "gemma4");
     const std::string pre = is_gemma4 ? std::string("gemma4") : key("tokenizer.ggml.pre").str;
-    if (!is_gemma4 && (model_name != "gpt2" || (pre != "qwen2" && pre != "qwen35" && pre != "qwen4" && pre != "minimax-m3" && pre != "inkling2" && pre != "glm4" && pre != "nanbeige" && pre != "pixtral" && pre != "tekken" && pre != "llama4")))
+    const bool known_pre = pre == "qwen2" || pre == "qwen35" || pre == "qwen4" || pre == "minimax-m3" ||
+                           pre == "inkling2" || pre == "glm4" || pre == "nanbeige" || pre == "pixtral" ||
+                           pre == "tekken" || pre == "llama4" || pre == "deepseek3" || pre == "deepseek-v3" ||
+                           pre == "joyai-llm";
+    if (!is_gemma4 && (model_name != "gpt2" || !known_pre))
         throw std::runtime_error("GGUF tokenizer differs from the implemented byte-level / Nanbeige / Gemma4 BPE (model " + model_name + ", pre " + pre + "); pass --tokenizer");
     const auto & tokens = key("tokenizer.ggml.tokens").strs;
     const auto & types = key("tokenizer.ggml.token_type").arr;
@@ -126,6 +130,7 @@ void Tokenizer::load_gguf(const std::string & path) {
     tekken_ = pre == "pixtral" || pre == "tekken";
     o200k_ = pre == "minimax-m3" || pre == "inkling2" || pre == "llama4" || tekken_;  // Inkling-2's tokenizer.json Split regex is the same (Isolated, ByteLevel without its own)
     digits3_ = pre == "glm4";
+    deepseek3_ = pre == "deepseek3" || pre == "deepseek-v3" || pre == "joyai-llm";
     static const std::tuple<uint32_t, uint32_t, uint8_t> cases[] = {
 #include "unicode_case_ranges.inc"
     };
@@ -209,6 +214,101 @@ uint8_t Tokenizer::category(uint32_t cp) const {
 }
 bool Tokenizer::is_letter(uint32_t cp) const { const auto c=category(cp); return (c&3)!=0; }
 
+// DeepSeek-V3 / V4 / V4.1 pre-tokenizer (llama.cpp LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM / JOYAI_LLM):
+// three sequential Isolated splits over a single UTF-8 decode:
+//   1. \p{N}{1,3}
+//   2. [\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+
+//   3. [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+//      |  ?[\p{P}\p{S}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+std::vector<std::string> Tokenizer::pretokenize_deepseek3(const std::string & text) const {
+    const auto rs = runes(text);
+    const size_t n = rs.size();
+    if (n == 0) return {};
+
+    auto is_ascii_punct = [](uint32_t cp) {
+        return (cp >= 0x21 && cp <= 0x2F) || (cp >= 0x3A && cp <= 0x40) ||
+               (cp >= 0x5B && cp <= 0x60) || (cp >= 0x7B && cp <= 0x7E);
+    };
+    auto is_ascii_alpha = [](uint32_t cp) { return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z'); };
+    auto is_cjk_kana = [](uint32_t cp) {
+        return (cp >= 0x4E00 && cp <= 0x9FA5) || (cp >= 0x3040 && cp <= 0x309F) || (cp >= 0x30A0 && cp <= 0x30FF);
+    };
+    auto is_num = [&](uint32_t cp) { return (category(cp) & 4) != 0; };
+
+    std::vector<std::string> out;
+    auto emit = [&](size_t a, size_t b) {
+        if (a < b) out.push_back(text.substr(rs[a].begin, rs[b - 1].end - rs[a].begin));
+    };
+
+    // Pass 3: main alternation within one non-digit span [start, end) bounded by pass 1/2 split barriers.
+    // Note: pass 2 CJK/Kana spans still run pass 3 inside (e.g. Katakana middle dot U+30FB splits as punctuation).
+    auto split_pass3 = [&](size_t start, size_t end) {
+        auto cat = [&](size_t p) { return p < end ? category(rs[p].cp) : uint8_t(0); };
+        auto letter = [&](size_t p) { return p < end && (cat(p) & 1) != 0; };
+        auto let_mark = [&](size_t p) { return p < end && (cat(p) & (1 | 2)) != 0; };
+        // Unicode White_Space (\s in Rust/HF regex excludes ASCII FS..US 0x1C..0x1F)
+        auto space = [&](size_t p) {
+            return p < end && (cat(p) & 8) != 0 && !(rs[p].cp >= 0x1C && rs[p].cp <= 0x1F);
+        };
+        auto ps = [&](size_t p) { return p < end && (cat(p) & 16) != 0; };
+        auto nl = [&](size_t p) { return p < end && (rs[p].cp == '\r' || rs[p].cp == '\n'); };
+        size_t i = start, raw = start;
+        while (i < end) {
+            size_t j = 0;
+            if (is_ascii_punct(rs[i].cp) && i + 1 < end && is_ascii_alpha(rs[i + 1].cp)) {
+                j = i + 2;
+                while (j < end && is_ascii_alpha(rs[j].cp)) ++j;
+            }
+            if (!j) {
+                size_t p = i;
+                if (!nl(p) && !letter(p) && !ps(p) && p + 1 < end && let_mark(p + 1)) ++p;
+                if (let_mark(p)) { j = p + 1; while (let_mark(j)) ++j; }
+            }
+            if (!j) {
+                size_t p = i;
+                if (rs[p].cp == ' ' && p + 1 < end && ps(p + 1)) ++p;
+                if (ps(p)) {
+                    j = p + 1;
+                    while (ps(j)) ++j;
+                    while (nl(j)) ++j;
+                }
+            }
+            if (!j && space(i)) {
+                size_t w = i; while (space(w)) ++w;
+                size_t last = end; for (size_t p = i; p < w; ++p) if (nl(p)) last = p;
+                if (last < end) j = last + 1;
+                else if (w == end || w - i == 1) j = w;
+                else j = w - 1;
+            }
+            if (j) {
+                emit(raw, i);
+                emit(i, j);
+                i = raw = j;
+            } else {
+                ++i;
+            }
+        }
+        emit(raw, end);
+    };
+
+    // Stream pass 1 (\p{N}{1,3}) and pass 2 (CJK/Kana barriers) directly into emit / split_pass3.
+    for (size_t i = 0; i < n; ) {
+        if (is_num(rs[i].cp)) {
+            size_t j = i + 1;
+            while (j < n && j < i + 3 && is_num(rs[j].cp)) ++j;
+            emit(i, j);
+            i = j;
+        } else {
+            const bool cjk = is_cjk_kana(rs[i].cp);
+            size_t j = i + 1;
+            while (j < n && !is_num(rs[j].cp) && is_cjk_kana(rs[j].cp) == cjk) ++j;
+            split_pass3(i, j);
+            i = j;
+        }
+    }
+    return out;
+}
+
 std::vector<std::string> Tokenizer::pretokenize(const std::string & text) const {
     if (spm_bpe_) {
         // Gemma 4 (LLAMA_VOCAB_PRE_TYPE_GEMMA4): split only on newline runs ([^\n]+|[\n]+).
@@ -224,6 +324,7 @@ std::vector<std::string> Tokenizer::pretokenize(const std::string & text) const 
         return out;
     }
     if (o200k_) return pretokenize_o200k(text);
+    if (deepseek3_) return pretokenize_deepseek3(text);
     std::vector<std::string> out; const auto rs=runes(text); size_t i=0;
     auto has=[&](size_t p,uint8_t mask){return p<rs.size()&&(category(rs[p].cp)&mask)!=0;};
     const uint8_t let=marks_in_letters_?(1|2):1;  // letter-run class

@@ -55,6 +55,18 @@ struct PluginPatch final : WeightFormat {
         else base->matvec(m, x, y, n, s);
     }
     void matvec_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const override { base->matvec_f32(m, x, y, n, s); }
+    bool grouped_matvec_f32_supported(const Mat & m, int groups, int rows_per_group, const __half * x,
+                                      const float * y, const int * group_ids) const override {
+        return !d.gpu_matvec && base->grouped_matvec_f32_supported(m, groups, rows_per_group, x, y, group_ids);
+    }
+    bool grouped_matvec_f32(const Mat & m, const __half * x, float * y, int groups, int rows_per_group,
+                            const int * group_ids, cudaStream_t s) const override {
+        return !d.gpu_matvec && base->grouped_matvec_f32(m, x, y, groups, rows_per_group, group_ids, s);
+    }
+    bool pair_matvec_f32(const Mat & a, const Mat & b, const __half * x, float * ya, float * yb, int n,
+                         cudaStream_t s) const override {
+        return !d.gpu_matvec && base->pair_matvec_f32(a, b, x, ya, yb, n, s);
+    }
     // a patched matvec replaces the strided variant too, so every decode matvec runs the plugin's kernel
     bool matvec_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
         return !d.gpu_matvec && base->matvec_ld(m, x, y, n, ldy, s);
@@ -101,6 +113,11 @@ struct PluginPatch final : WeightFormat {
     const WeightFormat * expert_format() const override { return base->expert_format() == base.get() ? this : base->expert_format(); }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * ids, int n, int topk, bool per,
                        cudaStream_t s) const override { base->expert_matvec(m, x, y, rows, ids, n, topk, per, s); }
+    bool has_expert_matvec2() const override { return base->has_expert_matvec2(); }
+    void expert_matvec2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
+                        int rows, const int * ids, int n, int topk, cudaStream_t s) const override {
+        base->expert_matvec2(a, b, x, ya, yb, rows, ids, n, topk, s);
+    }
     int u4h_id() const override { return base->u4h_id(); }
     int expert_kernel_id() const override { return base->expert_kernel_id(); }
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {

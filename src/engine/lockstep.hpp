@@ -20,7 +20,7 @@ namespace lockstep {
 enum class Op : uint32_t {
     stop = 1, step, verify, commit, generate_spec, ignore_eos, continuation, penalties, sampling, select_slot, spec_begin,
     spec_advance, spec_abort, spec_step, spec_finish, drafter_features, prefill_state, full_logits, kv_idle_step,
-    prompt_images, spec_stop,
+    prompt_images, spec_stop, drain_idle,
 };
 
 // Each rank needs the image's position, grid and cache key. The call carries no embedding pointer; Qwen4 transfers
@@ -91,7 +91,8 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     const auto op = Op(r.get<uint32_t>());
     // The sender may already be waiting for this prefill operation. If decoding its arguments fails,
     // the follower must close the link instead of treating it as a symmetric engine failure.
-    recoverable = op != Op::prompt_images && op != Op::spec_begin;
+    recoverable = op != Op::prompt_images && op != Op::spec_begin &&
+                  op != Op::generate_spec && op != Op::prefill_state;
     switch (op) {
     case Op::stop: return false;
     case Op::step: {
@@ -110,7 +111,10 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     case Op::generate_spec: {
         const auto p = r.vec<uint32_t>();
         const auto count = r.get<uint32_t>();
-        e.generate_spec(p, count, r.get<int32_t>(), nullptr);
+        const auto drafts = r.get<int32_t>();
+        if (!r.done()) throw std::runtime_error("lockstep: call has trailing bytes");
+        recoverable = true;
+        e.generate_spec(p, count, drafts, nullptr);
         break;
     }
     case Op::ignore_eos: e.set_ignore_eos(r.get<uint8_t>() != 0); break;
@@ -155,11 +159,15 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     }
     case Op::prefill_state: {
         const auto t = r.vec<uint32_t>();
-        e.prefill_state(t, r.get<uint32_t>());
+        const auto pos = r.get<uint32_t>();
+        if (!r.done()) throw std::runtime_error("lockstep: call has trailing bytes");
+        recoverable = true;
+        e.prefill_state(t, pos);
         break;
     }
     case Op::full_logits: e.set_full_logits(r.get<uint8_t>() != 0); break;
     case Op::kv_idle_step: e.kv_idle_step(); break;
+    case Op::drain_idle: e.drain_idle(); break;
     case Op::prompt_images: {
         const auto v = r.vec<ImageSpan>();
         std::vector<Engine::PromptImage> ims;
@@ -283,6 +291,7 @@ public:
     }
     void spec_stop() override { call(lockstep::Writer(lockstep::Op::spec_stop)); e_->spec_stop(); }  // every rank stops at the same step
     const std::vector<uint32_t> & spec_tokens(int s) const override { return e_->spec_tokens(s); }
+    bool first_logits(std::vector<float> & out) const override { return e_->first_logits(out); }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p) const override { return e_->prefix_reuse(s, p); }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) const override {
         return e_->prefix_reuse(s, p, images);
@@ -311,6 +320,7 @@ public:
     size_t host_placed_bytes(bool head) const override { return e_->host_placed_bytes(head); }
     bool kv_idle_pending() const override { return e_->kv_idle_pending(); }
     bool kv_idle_step() override { call(lockstep::Writer(lockstep::Op::kv_idle_step)); return e_->kv_idle_step(); }
+    void drain_idle() override { call(lockstep::Writer(lockstep::Op::drain_idle)); e_->drain_idle(); }
 
 private:
     void call(const lockstep::Writer & w) {

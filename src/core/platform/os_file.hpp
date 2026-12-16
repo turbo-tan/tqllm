@@ -11,6 +11,7 @@ namespace tqllm::os {
 
 size_t page_size();
 size_t physical_ram_bytes();
+size_t available_ram_bytes();
 
 // A whole file mapped read-only (copy-on-write private mapping on POSIX, a read-only view on Windows).
 class MappedFile {

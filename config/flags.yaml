@@ -35,6 +35,10 @@ flags:
     kind: user
     default: "-"
     doc: "GLM-5.3-Flash: packed expert file (glm-pack-experts MODEL.gguf OUT.tqfnexp) for the expert banks: a bank miss copies the expert instead of repacking it; the engine page-locks it when it is at most half the host RAM, which also lets it prefetch (TQLLM_GLM_EXPERT_PF); a bigger file copies misses through pinned staging"
+  - name: TQLLM_HOST_TIER
+    kind: user
+    default: "auto"
+    doc: "DeepSeek-V4.1: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM in 512 MiB chunks on discrete Linux/Windows GPUs, off under WSL; off / 0: disable; N: cap at N GiB)"
   - name: TQLLM_DEBUG_DRAFT
     kind: retired
     default: "-"

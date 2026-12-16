@@ -33,7 +33,7 @@ include(GNUInstallDirs)
 include(CTest)
 # Source layout (AGENTS.md): one folder per component and per model architecture, host and device code together.
 # Includes name the file only; these folders are the search path.
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/spec ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/glm5next ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nemotron/nemotron_h ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4 ${CMAKE_CURRENT_SOURCE_DIR}/src/vision ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/spec ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/glm5next ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nemotron/nemotron_h ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/deepseek/ds41 ${CMAKE_CURRENT_SOURCE_DIR}/src/vision ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 find_package(Threads REQUIRED)
 # CPU experts round every float operation once, in the order written: a GPU recomputes some experts' rows with the same
 # arithmetic (src/backends/vulkan/shaders/kq_rows.comp), so the result must not depend on the compiler fusing a multiply-add
@@ -369,6 +369,35 @@ find_package(OpenMP)
 if(OpenMP_CXX_FOUND)
   target_link_libraries(glm-ref PRIVATE OpenMP::OpenMP_CXX)
 endif()
+# DeepSeek-V4.1 host config, schema check, Engram reader and CPU reference (no CUDA).
+add_library(tqllm-ds41-host OBJECT src/models/deepseek/ds41/ds41_cpu_ref.cpp)
+set(TQLLM_DS41_TRACE src/models/deepseek/ds41/ds41_route_trace.cpp)
+set_source_files_properties(${TQLLM_DS41_TRACE} PROPERTIES COMPILE_DEFINITIONS TQLLM_COMMIT="${TQLLM_COMMIT}")
+set(TQLLM_DS41_SCHEMA src/models/deepseek/ds41/ds41_config.cpp src/models/deepseek/ds41/ds41_engram.cpp)
+if(TQLLM_CUDA)
+  target_sources(tqllm PRIVATE ${TQLLM_DS41_SCHEMA})
+else()
+  target_sources(tqllm-ds41-host PRIVATE ${TQLLM_DS41_SCHEMA})
+endif()
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(tqllm-ds41-host PUBLIC OpenMP::OpenMP_CXX)
+endif()
+if(NOT TQLLM_CUDA)  # tqllm compiles src/formats/weight/dequant.cpp when TQLLM_CUDA=ON
+  target_sources(tqllm-ds41-host INTERFACE $<TARGET_OBJECTS:tqllm-dequant-host>)
+endif()
+add_executable(ds41-ref tools/ds41_ref.cpp)
+target_link_libraries(ds41-ref PRIVATE tqllm-ds41-host tqllm)
+if(BUILD_TESTING)
+  add_executable(test-ds41-ref tests/ds41_ref.cpp)
+  target_link_libraries(test-ds41-ref PRIVATE tqllm-ds41-host tqllm)
+  add_test(NAME ds41-ref COMMAND test-ds41-ref)
+  add_executable(test-ds41-route-trace tests/ds41_route_trace.cpp ${TQLLM_DS41_TRACE})
+  add_test(NAME ds41-route-replay COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ds41_route_replay.py
+    $<TARGET_FILE:test-ds41-route-trace>)
+  add_executable(test-ds41-plan tests/ds41_plan.cpp)
+  add_test(NAME ds41-plan COMMAND test-ds41-plan)
+  set_tests_properties(ds41-plan PROPERTIES LABELS cpu)
+endif()
 # chat templates and the serve session are host code: built in CPU-only builds too (tests run in the PR CI)
 add_library(tqjinja STATIC third_party/jinja/jinja/lexer.cpp third_party/jinja/jinja/parser.cpp third_party/jinja/jinja/runtime.cpp
             third_party/jinja/jinja/string.cpp third_party/jinja/jinja/value.cpp tools/serve/jinja_template.cpp)
@@ -398,7 +427,7 @@ if(TQLLM_CUDA)
   target_include_directories(tqllm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/x3)
   target_sources(tqllm PRIVATE src/kv/kv_store_cuda.cpp src/engine/model.cpp src/engine/registry.cpp src/backends/cuda/builtin_cuda.cpp
     src/backends/cuda/qwen2_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_kernels.cu src/models/nemotron/nemotron_h/nemotron_h_engine.cpp src/models/nemotron/nemotron_h/mamba2_scan.cu src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_kernels.cu src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
-    src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/cpu_kquant.cpp src/experts/moe_cpu_pool.cpp
+    src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/moe_cpu_pool.cpp
     src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu src/models/qwen/qwen4exp/qwen4exp_volta.cu src/models/qwen/qwen4exp/qwen4exp_tree.cu src/models/qwen/qwen4exp/qwen4exp_gemv_chunk.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r16a.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r16b.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu src/models/qwen/qwen4exp/qwen4exp_qsa.cu src/models/qwen/qwen4exp/qwen4exp_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu src/models/qwen/qwen35/attention.cu src/core/attn_volta.cu src/core/attn_volta_prefill.cu src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu src/models/qwen/qwen35/readout_lse.cu
@@ -414,6 +443,21 @@ if(TQLLM_CUDA)
   # GLM-5.3-Flash (src/models/glm/glm5next): Model dispatch opens it by its GGUF arch, so the engine is in the library; it reads
   # weights through MappedGguf, which moves here from the per-tool source lists (tqserve, tqfn-stage).
   target_sources(tqllm PRIVATE src/core/common_kernels.cu src/experts/moe_common.cu src/core/gguf_mapped.cpp)
+  target_sources(tqllm PRIVATE ${TQLLM_DS41_TRACE} src/models/deepseek/ds41/ds41_cuda.cpp src/models/deepseek/ds41/ds41_cuda_load.cpp
+    src/models/deepseek/ds41/ds41_cuda_forward.cpp src/models/deepseek/ds41/ds41_kernels.cu
+    src/models/deepseek/ds41/ds41_attn.cu src/models/deepseek/ds41/ds41_attn_mqa.cu
+    src/models/deepseek/ds41/ds41_attn_mqa_tc.cu src/models/deepseek/ds41/ds41_idx_tc.cu)
+  if(BUILD_TESTING)
+    add_executable(test-ds41-cuda tests/ds41_cuda.cpp tests/ds41_cuda_kernels.cpp)
+    target_link_libraries(test-ds41-cuda PRIVATE tqllm CUDA::cudart)
+    add_test(NAME ds41-cuda COMMAND test-ds41-cuda)
+    set_tests_properties(ds41-cuda PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+    add_executable(test-ds41-cuda-parity tests/ds41_ref.cpp tests/ds41_cuda_serve.cpp)
+    target_compile_definitions(test-ds41-cuda-parity PRIVATE DS41_TEST_CUDA)
+    target_link_libraries(test-ds41-cuda-parity PRIVATE tqllm-ds41-host tqllm CUDA::cudart)
+    add_test(NAME ds41-cuda-parity COMMAND test-ds41-cuda-parity)
+    set_tests_properties(ds41-cuda-parity PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 90)
+  endif()
   if(TQLLM_MOE_ENGINES)
     target_sources(tqllm PRIVATE src/models/glm/glm5next/glm5next.cpp src/models/glm/glm5next/glm5next.cu src/models/glm/glm5next/glm5next_dsa.cu)
     # MiniMax-M3.1-Flash (src/models/minimax/m3, GGUF arch minimax-m3 from tools/minimax_convert.cpp); reuses the GLM kernels

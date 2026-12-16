@@ -1,4 +1,5 @@
 #include "jinja_template.hpp"
+#include "json_out.hpp"
 
 #include "jinja/lexer.h"
 #include "jinja/parser.h"
@@ -6,6 +7,7 @@
 #include "jinja/value.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace tqserve {
@@ -27,9 +29,13 @@ static jinja::value to_value(const tqllm::Json & j, bool mark_input) {
     switch (j.kind) {
         case K::Null: return jinja::mk_val<jinja::value_none>();
         case K::Bool: return jinja::mk_val<jinja::value_bool>(j.num != 0);
-        case K::Number:
-            if (std::floor(j.num) == j.num && std::fabs(j.num) < 9.0e15) return jinja::mk_val<jinja::value_int>(static_cast<int64_t>(j.num));
-            return jinja::mk_val<jinja::value_float>(j.num);
+        case K::Number: {
+            // Templates can still use the value as a number; direct rendering and tojson use the original literal.
+            const double n = j.str.empty() ? j.num : std::strtod(j.str.c_str(), nullptr);
+            if (std::floor(n) == n && std::fabs(n) < 9.0e15)
+                return jinja::mk_val<jinja::value_int>(static_cast<int64_t>(n), j.str);
+            return jinja::mk_val<jinja::value_float>(n, j.str);
+        }
         case K::String: {
             auto s = jinja::mk_val<jinja::value_string>(j.str);
             if (mark_input) s->mark_input();
@@ -45,6 +51,7 @@ static jinja::value to_value(const tqllm::Json & j, bool mark_input) {
             for (const auto & [k, v] : j.obj) o->insert(k, to_value(v, mark_input));
             return o;
         }
+        case K::Raw: break;
     }
     throw std::runtime_error("unsupported JSON value");
 }
@@ -65,7 +72,7 @@ static tqllm::Json normalise_messages(const tqllm::Json & messages) {
                     for (auto & [ak, av] : fv.obj) {
                         if (ak != "arguments" || av.kind != tqllm::Json::String) continue;
                         try {
-                            tqllm::Json parsed = tqllm::Parser(av.str).parse();
+                            tqllm::Json parsed = parse_prompt_arguments(av.str);
                             if (parsed.kind == tqllm::Json::Object) av = std::move(parsed);
                         } catch (const std::exception &) {
                         }

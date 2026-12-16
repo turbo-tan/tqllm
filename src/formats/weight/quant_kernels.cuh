@@ -36,6 +36,11 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
 // row tiles per CTA of the dedup launches for one u4h format (same bits for every value): paired gate / up 1 or 2,
 // single 1, 2 or 4; 0 keeps the default (paired 1, single 2)
 void set_dedup_mt(int fmt, int paired_mt, int single_mt);
+// row tiles per CTA (and optional T=1 vector-dot kernel) for k_expert_matvec / k_expert_matvec2 (1 or 2; 0 keeps default 1). Opt-in per engine.
+void set_expert_mt(int fmt, int mt);
+int get_expert_mt(int fmt);
+void acquire_expert_mt(int fmt, int mt);
+void release_expert_mt(int fmt, int mt) noexcept;
 // Layer-major prefill experts (src/experts/mmq_experts.cu): llama.cpp's MMQ on our expert banks. gate / act on the up
 // projection fuse the SwiGLU into its epilogue (act = half silu(gate) * up, nothing stored in y). Activations quantised to q8_1 tiles once per
 // input row (mmq_quantize_act: rows 0..rows-1; _rows: a pass's groups only); the GEMM reads slot z's columns
@@ -52,13 +57,17 @@ void mmq_build_resident_pass(const int * routed, int total_assigns, const int * 
 void mmq_build_tiles_device(const int * counts, int slots, int jb, int2 * tiles, int tiles_bound, cudaStream_t);
 size_t mmq_warm();  // load the MMQ kernels now; returns the device bytes it cost
 bool mmq_supports(int fmt, int k);
+inline bool mmq_needs_ds4(int fmt) { return fmt == 1 || fmt == 6 || fmt == 11; }  // Q4_K, Q5_K, IQ1_S: scale + sum layout
 bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tiled, int rows, int k, const int * counts,
                      const int * counts_host, const int * groups, int cap, int slots, int div, const void * yq, int ny,
                      __nv_bfloat16 * y, int2 * tiles, int tiles_cap, cudaStream_t,
-                     const __nv_bfloat16 * gate = nullptr, __half * act = nullptr, int total_assigns = 0);
+                     const __nv_bfloat16 * gate = nullptr, __half * act = nullptr, int total_assigns = 0,
+                     float swiglu_clamp = 0.f);
 // TQFN_TILED: grouped expert kernels read lane-contiguous tiles (16 rows x 4 blocks); tile_expert_rows writes them.
 void set_tiled_experts(bool on);
 bool is_tiled_experts();
+void acquire_tiled_experts(bool on);
+void release_tiled_experts(bool on) noexcept;
 // dense K6 / K5 matrices stored as 16-row x 4-block tiles (quant_u4h.inc dense_tiled_bpb): code bytes per 32 weights or 0
 int dense_tiled_block_bytes(int fmt);
 void u4h_dense_tile(void * w, int fmt, int rows, int k, cudaStream_t);  // in place; rows % 16 == 0, (k / 32) % 4 == 0

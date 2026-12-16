@@ -202,7 +202,7 @@ void mmq_build_tiles_device(const int * counts, int slots, int jb, int2 * tiles,
 bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tiled, int rows, int k, const int * counts,
                      const int * counts_host, const int * groups, int cap, int slots, int div, const void * yq, int ny,
                      __nv_bfloat16 * y, int2 * tiles, int tiles_cap, cudaStream_t s, const __nv_bfloat16 * gate, __half * act,
-                     int total_assigns) {
+                     int total_assigns, float swiglu_clamp) {
     if (!tqllm::has_mma_m16n8()) return false;  // no device code below sm_80 (see mmq_supports)
     ggml_type type; int qk;
     switch (fmt) {
@@ -221,7 +221,7 @@ bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tile
     }
     if (k % qk || k % QK8_1_MMQ || cap <= 0 || slots <= 0) return false;
     const tq_u4h_desc du = {static_cast<const uint8_t *>(rec), k / qk, k / 32, tiled ? 1 : 0};
-    const tq_grp_desc dg = {counts, groups, cap, div, tiles, gate, act, y};
+    const tq_grp_desc dg = {counts, groups, cap, div, tiles, gate, act, y, swiglu_clamp};
     const mmq_args a = {reinterpret_cast<const char *>(codes), type, static_cast<const int *>(yq), groups, counts,
                         reinterpret_cast<float *>(y), nullptr,
                         k, rows, cap, k / qk, ny, rows,

@@ -10,8 +10,8 @@ namespace tqllm {
 class TpComm {
 public:
     static constexpr int kMaxRanks = 8;
-    // rank 0 listens on port; every other rank connects to peer:port
-    TpComm(int rank, int world, const std::string & peer, int port);
+    // Rank 0 listens on port; every other rank connects to peer:port. All ranks must use the same protocol.
+    TpComm(int rank, int world, const std::string & peer, int port, const std::string & protocol = {});
     ~TpComm();
     TpComm(const TpComm &) = delete;
     TpComm & operator=(const TpComm &) = delete;

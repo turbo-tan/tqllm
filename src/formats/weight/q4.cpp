@@ -1281,6 +1281,7 @@ struct Udq final : WeightFormat {
     int expert_kernel_id() const override { return fmt; }  // expert_matvec / expert_gemm below run fmt
     int gemm_f32_id() const override { return fmt; }
     bool has_expert_matvec() const override { return true; }  // every UD format (grouped kernels cover u4h fmt 0..15)
+    bool has_expert_matvec2() const override { return true; }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                        const int * ids, int n, int topk, bool per_expert_input, cudaStream_t stream) const override {
         tqllm_cuda::k_expert_matvec(fmt, static_cast<const uint8_t *>(m.p), m.aux, x, y,
@@ -1355,52 +1356,90 @@ struct UdqLoader final : WeightFormat {
         : fmt(f), nm(n), id(i), gguf_type(t), block_bytes(bb), bpb(b), rb(r) {}
     const char * name() const override { return nm; }
     Basis basis() const override { return Basis::Plain; }
+    int expert_kernel_id() const override { return fmt->expert_kernel_id(); }
     int pair_matvec_id(bool & tiled) const override { tiled = true; return id; }
+    size_t row_bytes(int cols) const override { return fmt->row_bytes(cols); }
+    size_t aux_row_bytes(int cols) const override { return fmt->aux_row_bytes(cols); }
+    void repack_block(const uint8_t * blk, uint8_t * o, uint8_t * r) const {
+        switch (gguf_type) {
+            case 16:  // IQ2_XXS: d, qs[64] (8 bytes per 32)
+                std::memcpy(r, blk, 2);
+                r[2] = 0;
+                r[3] = 0;
+                std::memcpy(o, blk + 2, 64);
+                break;
+            case 17:  // IQ2_XS: d, qs[64] (8 bytes per 32), scales[8]
+                std::memcpy(r, blk, 2);
+                r[2] = 0;
+                r[3] = 0;
+                std::memcpy(r + 4, blk + 66, 8);
+                std::memcpy(o, blk + 2, 64);
+                break;
+            case 22:  // IQ2_S: d, qs[32] grid low bytes, signs[32], qh[8], scales[8]
+                std::memcpy(r, blk, 2);
+                std::memcpy(r + 2, blk + 66, 16);
+                r[18] = 0;
+                r[19] = 0;
+                for (int ib = 0; ib < 8; ++ib) {
+                    std::memcpy(o + ib * 8, blk + 2 + ib * 4, 4);
+                    std::memcpy(o + ib * 8 + 4, blk + 34 + ib * 4, 4);
+                }
+                break;
+            case 19:  // IQ1_S: d, qs[32] (4 bytes per 32), qh[8] x uint16
+                std::memcpy(r, blk, 2);
+                std::memcpy(r + 2, blk + 34, 16);
+                r[18] = 0;
+                r[19] = 0;
+                std::memcpy(o, blk + 2, 32);
+                break;
+            case 29:  // IQ1_M: qs[32], qh[16], scales[8] -> rec = qh[16] + scales[8]
+                std::memcpy(o, blk, 32);
+                std::memcpy(r, blk + 32, 16);
+                std::memcpy(r + 16, blk + 48, 8);
+                break;
+            case 10:  // Q2_K: scales[16], qs[64], d, dmin; code of weight e: qs[(e / 128) * 32 + e % 32] >> 2 ((e % 128) / 32)
+                std::memcpy(r, blk, 16);
+                std::memcpy(r + 16, blk + 80, 4);
+                std::memset(o, 0, 64);
+                for (int e = 0; e < 256; ++e) {
+                    const uint32_t q = (blk[16 + (e / 128) * 32 + e % 32] >> (2 * ((e % 128) / 32))) & 3;
+                    const int word = (e / 32) * 2 + (e % 32) / 16, ei = e % 16;
+                    o[word * 4 + (2 * ei) / 8] |= uint8_t(q << ((2 * ei) % 8));
+                }
+                break;
+        }
+    }
+    bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
+    int gpu_repack_kind() const override { return gguf_type == 19 ? 1 : gguf_type == 16 ? 2 : 0; }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
+                   void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                   Mat & out) const override {
+        if (!raw || !dst_p || !dst_aux || rows <= 0 || cols <= 0 || cols % 256) return false;
+        const int64_t nb = int64_t(rows) * cols / 256;
+        const size_t need_raw = size_t(nb) * size_t(block_bytes);
+        const size_t need_w = size_t(nb) * 8 * size_t(bpb);
+        const size_t need_r = size_t(nb) * size_t(rb);
+        if (raw_bytes != need_raw || dst_bytes != need_w || aux_bytes != need_r) return false;
+        const auto * src = reinterpret_cast<const uint8_t *>(raw);
+        auto * w = static_cast<uint8_t *>(dst_p);
+        auto * rec = static_cast<uint8_t *>(dst_aux);
+        for (int64_t b = 0; b < nb; ++b) {
+            repack_block(src + size_t(b) * size_t(block_bytes),
+                         w + size_t(b) * 8 * size_t(bpb),
+                         rec + size_t(b) * size_t(rb));
+        }
+        out = {dst_p, id, rows, cols, dst_aux, fmt};
+        return true;
+    }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 256) throw std::runtime_error(std::string(nm) + " needs a multiple of 256 columns");
         const int64_t nb = int64_t(rows) * cols / 256;
         std::vector<uint8_t> w(size_t(nb) * 8 * bpb, 0), rec(size_t(nb) * rb, 0);
         tqllm::parallel_blocks(nb, [&](int64_t b) {
-            const auto * blk = reinterpret_cast<const uint8_t *>(raw.data()) + b * block_bytes;
-            uint8_t * o = w.data() + size_t(b) * 8 * bpb, * r = rec.data() + size_t(b) * rb;
-            switch (gguf_type) {
-                case 16:  // IQ2_XXS: d, qs[64] (8 bytes per 32)
-                    std::memcpy(r, blk, 2);
-                    std::memcpy(o, blk + 2, 64);
-                    break;
-                case 17:  // IQ2_XS: d, qs[64] (8 bytes per 32), scales[8]
-                    std::memcpy(r, blk, 2);
-                    std::memcpy(r + 4, blk + 66, 8);
-                    std::memcpy(o, blk + 2, 64);
-                    break;
-                case 22:  // IQ2_S: d, qs[32] grid low bytes, signs[32], qh[8], scales[8]
-                    std::memcpy(r, blk, 2);
-                    std::memcpy(r + 2, blk + 66, 16);
-                    for (int ib = 0; ib < 8; ++ib) {
-                        std::memcpy(o + ib * 8, blk + 2 + ib * 4, 4);
-                        std::memcpy(o + ib * 8 + 4, blk + 34 + ib * 4, 4);
-                    }
-                    break;
-                case 19:  // IQ1_S: d, qs[32] (4 bytes per 32), qh[8] x uint16
-                    std::memcpy(r, blk, 2);
-                    std::memcpy(r + 2, blk + 34, 16);
-                    std::memcpy(o, blk + 2, 32);
-                    break;
-                case 29:  // IQ1_M: qs[32], qh[16], scales[8] -> rec = qh[16] + scales[8]
-                    std::memcpy(o, blk, 32);
-                    std::memcpy(r, blk + 32, 16);
-                    std::memcpy(r + 16, blk + 48, 8);
-                    break;
-                case 10:  // Q2_K: scales[16], qs[64], d, dmin; code of weight e: qs[(e / 128) * 32 + e % 32] >> 2 ((e % 128) / 32)
-                    std::memcpy(r, blk, 16);
-                    std::memcpy(r + 16, blk + 80, 4);
-                    for (int e = 0; e < 256; ++e) {
-                        const uint32_t q = (blk[16 + (e / 128) * 32 + e % 32] >> (2 * ((e % 128) / 32))) & 3;
-                        const int word = (e / 32) * 2 + (e % 32) / 16, ei = e % 16;
-                        o[word * 4 + (2 * ei) / 8] |= uint8_t(q << ((2 * ei) % 8));
-                    }
-                    break;
-            }
+            repack_block(reinterpret_cast<const uint8_t *>(raw.data()) + b * block_bytes,
+                         w.data() + size_t(b) * 8 * bpb,
+                         rec.data() + size_t(b) * rb);
         });
         const void * p = up(w.data(), w.size());
         const void * a = up(rec.data(), rec.size());

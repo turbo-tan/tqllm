@@ -47,6 +47,11 @@ size_t physical_ram_bytes() {
     m.dwLength = sizeof(m);
     return GlobalMemoryStatusEx(&m) ? size_t(m.ullTotalPhys) : 0;
 }
+size_t available_ram_bytes() {
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? size_t(m.ullAvailPhys) : 0;
+}
 
 struct MappedFile::Impl { HANDLE file = INVALID_HANDLE_VALUE, mapping = nullptr; };
 

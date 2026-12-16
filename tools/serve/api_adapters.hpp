@@ -382,12 +382,54 @@ private:
 // tool_use ids: Anthropic clients send our ids back as tool_use_id; strip the prefix chat_to_messages adds
 inline std::string messages_tool_id(const std::string & id) { return id.rfind("toolu_", 0) == 0 ? id.substr(6) : id; }
 
-// ---- ------------------------------------------------------------------------
+namespace adapt {
+inline Json tool_input(std::string_view args) {
+    if (args.empty()) return O({});
+    const size_t start = args.find_first_not_of(" \t\r\n");
+    if (start != std::string_view::npos && args[start] == '{' && valid_json_text(args)) {
+        Json input;
+        input.kind = Json::Raw;
+        input.str = args;
+        return input;
+    }
+    return O({{"_raw", S(std::string(args))}});
+}
+
+inline void preserve_message_tool_inputs(Json & request, std::string_view body, const tqllm::Parser & parser) {
+    auto * messages = request.get("messages");
+    if (!messages || messages->kind != Json::Array) return;
+    for (auto & message : messages->arr) {
+        if (!is_str(field(message, "role"), "assistant")) continue;
+        auto * content = message.get("content");
+        if (!content || content->kind != Json::Array) continue;
+        for (auto & block : content->arr) {
+            if (!is_str(field(block, "type"), "tool_use")) continue;
+            auto * input = block.get("input");
+            if (!input) continue;
+            const auto text = body.substr(input->src_begin, input->src_end - input->src_begin);
+            if (input->kind == Json::Object) {
+                *input = tool_input(text);
+                continue;
+            }
+            // Preserve legacy serialization for non-object inputs that can be decoded.
+            try { parser.read_numbers(*input); }
+            catch (const std::invalid_argument &) { *input = tool_input(text); }
+            catch (const std::out_of_range &) { *input = tool_input(text); }
+        }
+    }
+}
+} // namespace adapt
 
 inline std::string messages_to_chat(const std::string & body, std::string & error) {
     using namespace adapt;
     Json in;
-    try { in = tqllm::parse_json(body); } catch (const std::exception & e) { error = e.what(); return {}; }
+    try {
+        // A tool input can hold valid number literals that cannot be represented as doubles.
+        tqllm::Parser parser(body, tqllm::Parser::Numbers::Defer);
+        in = parser.parse();
+        preserve_message_tool_inputs(in, body, parser);
+        parser.read_numbers(in);
+    } catch (const std::exception & e) { error = e.what(); return {}; }
     if (in.kind != Json::Object) { error = "body must be a JSON object"; return {}; }
     std::vector<Json> msgs;
     if (const auto * sys = field(in, "system")) {
@@ -471,13 +513,6 @@ inline std::string stop_reason(const std::string & finish, bool tools) {
 inline Json anthropic_usage(const Json * u) {
     return O({{"input_tokens", N(u && field(*u, "prompt_tokens") ? field(*u, "prompt_tokens")->num : 0)},
               {"output_tokens", N(u && field(*u, "completion_tokens") ? field(*u, "completion_tokens")->num : 0)}});
-}
-inline Json tool_input(const std::string & args) {
-    try {
-        Json j = tqllm::parse_json(args.empty() ? "{}" : args);
-        if (j.kind == Json::Object) return j;
-    } catch (...) {}
-    return O({{"_raw", S(args)}});
 }
 } // namespace adapt
 

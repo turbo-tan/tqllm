@@ -8,12 +8,17 @@
 #include "../../core/split_bounds.hpp"
 #include "cuda_engines.hpp"
 #include "gemma4_engine.hpp"
+#include "ds41_cuda.hpp"
+#include "ds41_split.hpp"
+#include "device_free.hpp"
+#include "device_free_cuda.hpp"
 #include "hf_folder.hpp"
 #include "fitq_file.hpp"
 #include "device_caps.hpp"
 #include "nlohmann/json.hpp"
 
 #include <cuda_runtime.h>
+#include <array>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -43,47 +48,121 @@ struct TpChannel final : ByteChannel {
     void shutdown() noexcept override { tp->shutdown(); }
     std::shared_ptr<TpComm> tp;
 };
+
+bool ds41_prompt_reuse(const EngineOptions &o) {
+    return o.prompt_cache_set ? o.prompt_cache : tail_prefill_reuse(o);
+}
+
+void check_ds41_split(TpComm &comm, const GgufFile &g, const Ds41Config &cfg, uint32_t context,
+                      const EngineOptions &o, uint64_t margin) {
+    uint64_t layout = 14695981039346656037ull;
+    auto add = [&](int v) { layout = (layout ^ uint32_t(v)) * 1099511628211ull; };
+    for (int v : {cfg.n_layer, cfg.hidden, cfg.hc_mult, cfg.head_dim, cfg.indexer_head_dim, cfg.indexer_top_k,
+                  cfg.candidate_source_layer, cfg.candidate_block_size, cfg.vocab, int(g.num("tokenizer.ggml.eos_token_id", 1))})
+        add(v);
+    for (const auto *values : {&cfg.compress_ratios, &cfg.kv_src_of, &cfg.topk_src_of})
+        for (int v : *values) add(v);
+    add(ds41_prompt_reuse(o));
+    const std::array<uint64_t, 5> mine{context, o.fit, o.fit_min_ctx, margin, layout};
+    std::vector<uint64_t> ranks(mine.size() * comm.world());
+    comm.ctl_all_gather(mine.data(), ranks.data(), sizeof mine);
+    for (int r = 0; r < comm.world(); ++r)
+        if (!std::equal(mine.begin(), mine.end(), ranks.begin() + r * mine.size()))
+            throw std::invalid_argument("deepseek41: all layer-split ranks need the same context, fit settings, prompt cache and model layout");
+}
 // --split layer: each rank loads its layers; the ranks first agree on the layer ranges (by each card's free memory, or
 // --split-at). With the memory fit (-fit, default on) all ranks load at the same context, gather their memory readings
 // and -fitl settings over the control sockets, then take the same step (src/engine/split_fit.hpp).
 // -fit off: one load at the requested context, as before.
-std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions & o_in) {
+std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & t, uint32_t c, int slots,
+                                     const EngineOptions & o_in, const GgufFile *ds = nullptr) {
     if (o_in.tp_world < 2) throw std::invalid_argument("--split layer: two or more GPUs (--tp-rank R, --tp-world N)");
     if (o_in.tp_rank > 0 && o_in.tp_peer.empty())
         throw std::invalid_argument("--split layer: rank " + std::to_string(o_in.tp_rank) + " needs --tp-peer (rank 0's address)");
-    auto comm = std::make_shared<TpComm>(o_in.tp_rank, o_in.tp_world, o_in.tp_peer.empty() ? "127.0.0.1" : o_in.tp_peer, o_in.tp_port);
+    auto comm = std::make_shared<TpComm>(o_in.tp_rank, o_in.tp_world, o_in.tp_peer.empty() ? "127.0.0.1" : o_in.tp_peer,
+                                          o_in.tp_port, ds ? "ds41-v3" : "");
+    try {
     EngineOptions o = o_in;
+    const long reserve_mb = fit_slot_reserve_mb(o.slot_reserve_mb, !o.draft_model.empty() || o.native_mtp);
+    const uint64_t margin = fit_margin(o.fit, o.fit_target_mb, false) + (slots > 1 ? uint64_t(slots) * (uint64_t(reserve_mb) << 20) : 0);
+    Ds41Config ds_cfg;
+    LayerRange ds_range{};
+    size_t expert_bytes = 0;
+    size_t shared_host_avail = 0;
     {
         std::vector<uint64_t> cost; uint64_t fixed = 0;
-        qwen35_split_costs(m, c, slots, o, cost, fixed);
-        size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) fr = 0;
-        o.split_at = range_bounds(agree_split(*comm, cost, fixed, fr, o.split_at));
+        std::function<bool(uint32_t)> clean_cut;
+        const size_t fr = device_free_bytes();
+        if (ds) {
+            ds_cfg = ds41_parse_config(*ds);
+            ds41_validate_schema(*ds, ds_cfg);
+            check_ds41_split(*comm, *ds, ds_cfg, c, o, margin);
+            const uint64_t base_fixed = std::max(uint64_t(2) << 30, margin);
+            const uint64_t head_bytes = ds->tensors.at("output.weight").bytes;
+            // output.weight is allocated only on the last rank (hi == n_layer), not on every rank:
+            // charge it to cost.back() so agree_split balances VRAM and expert slots across all ranks.
+            fixed = base_fixed;
+            const uint64_t my_fixed = base_fixed + (comm->rank() == comm->world() - 1 ? head_bytes : 0);
+            const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0;
+            const uint64_t my_host_avail = uint64_t(host_available_ram_bytes());
+            struct SplitInit { uint64_t vram_budget, host_avail; };
+            const SplitInit mine{my_budget, my_host_avail};
+            std::vector<SplitInit> all_init(static_cast<size_t>(comm->world()));
+            comm->ctl_all_gather(&mine, all_init.data(), sizeof mine);
+            uint64_t total_budget = 0;
+            uint64_t min_host_avail = my_host_avail;
+            for (const auto &r : all_init) {
+                total_budget += r.vram_budget;
+                if (r.host_avail && (!min_host_avail || r.host_avail < min_host_avail)) min_host_avail = r.host_avail;
+            }
+            shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
+            cost = ds41_split_costs(*ds, ds_cfg, c, total_budget, /*reference_quant=*/true);
+            if (!cost.empty()) cost.back() += head_bytes;
+            clean_cut = [&](uint32_t cut) { return ds41_cut(ds_cfg, int(cut)).clean(); };
+        } else {
+            qwen35_split_costs(m, c, slots, o, cost, fixed);
+        }
+        const auto ranges = agree_split(*comm, cost, fixed, fr, o.split_at, {}, clean_cut);
+        o.split_at = range_bounds(ranges);
+        ds_range = ranges[o.tp_rank];
     }
+    auto load = [&](uint32_t ctx) {
+        return ds ? make_ds41_engine(*ds, ds_cfg, ctx, ds_range, comm, 0, true, margin, &expert_bytes,
+                                     ds41_prompt_reuse(o), shared_host_avail)
+                  : make_qwen35_split_engine(m, t, ctx, slots, o, comm);
+    };
+    auto sync_ds41_window = [&](Engine &e) {
+        if (!ds) return;
+        // Attach elastic host-tier chunks one rank at a time (heaviest downstream rank first) so
+        // concurrent local ranks do not race on cudaMallocHost or starve the downstream rank.
+        for (int turn = comm->world() - 1; turn >= 0; --turn) {
+            if (comm->rank() == turn) ds41_fit_host_tier(e);
+            int32_t bar = turn;
+            std::vector<int32_t> bars(static_cast<size_t>(comm->world()), 0);
+            comm->ctl_all_gather(&bar, bars.data(), sizeof bar);
+        }
+        const int32_t local_win = ds41_prefill_window(e);
+        std::vector<int32_t> all(static_cast<size_t>(comm->world()), 0);
+        comm->ctl_all_gather(&local_win, all.data(), sizeof local_win);
+        int agreed = local_win;
+        for (int32_t w : all) agreed = std::min(agreed, int(w));
+        ds41_set_prefill_window(e, agreed);
+    };
     auto wrap = [&](std::unique_ptr<Engine> e) {
         return std::make_unique<LockstepEngine>(std::move(e), std::make_shared<TpChannel>(comm), o.tp_rank);
     };
-    if (!o.fit) return wrap(make_qwen35_split_engine(m, t, c, slots, o, comm));
-    const long reserve_mb = fit_slot_reserve_mb(o.slot_reserve_mb, !o.draft_model.empty() || o.native_mtp);
-    const uint64_t margin = fit_margin(true, o.fit_target_mb, false) + (slots > 1 ? uint64_t(slots) * (uint64_t(reserve_mb) << 20) : 0);
+    if (!o.fit) {
+        auto e = load(c);
+        sync_ds41_window(*e);
+        return wrap(std::move(e));
+    }
     SplitFit fit(c, o.fit_min_ctx, margin);
     struct Wire { uint32_t ctx; uint32_t loaded; uint64_t free_b, total_b; uint32_t lossy, pad; };
     for (uint32_t ctx = c;;) {
-        auto e = fit_try_load([&] { return make_qwen35_split_engine(m, t, ctx, slots, o, comm); }, [] { cudaGetLastError(); });
-        size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) fr = tot = 0;
-        int dev = 0, integrated = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
-        if (integrated) {  // GB10: the page cache the OS reclaims on demand is free for the device too (as load_fitted)
-            size_t avail = 0, mfree = 0;
-            std::ifstream mi("/proc/meminfo");
-            for (std::string k; mi >> k;) {
-                size_t v = 0; std::string unit; mi >> v >> unit;
-                if (k == "MemAvailable:") avail = v << 10; else if (k == "MemFree:") mfree = v << 10;
-            }
-            fr = unified_free(fr, tot, avail, mfree);
-        }
+        auto e = fit_try_load([&] { return load(ctx); }, [] { cudaGetLastError(); });
+        size_t tot = 0;
+        size_t fr = device_free_bytes(&tot);
+        fr = fr > expert_bytes ? fr - expert_bytes : 0;
         const Wire mine{ctx, e ? 1u : 0u, e ? uint64_t(fr) : 0, uint64_t(tot), o.fit_lossy ? 1u : 0u, 0};
         std::vector<Wire> all(static_cast<size_t>(o.tp_world));
         comm->ctl_all_gather(&mine, all.data(), sizeof mine);
@@ -109,6 +188,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
                           " GPUs (--split layer): context " + std::to_string(ctx);
                 std::fprintf(stderr, "tqserve: fit: %s (choose yourself with a smaller --context or --split-at)\n", e->note.c_str());
             }
+            sync_ds41_window(*e);
             return wrap(std::move(e));
         }
         e.reset();
@@ -117,6 +197,10 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
         std::fprintf(stderr, "tqllm: fit: --split layer: every rank loads again at context %u\n", step.ctx);
         ctx = step.ctx;
     }
+    } catch (...) {
+        comm->shutdown();
+        throw;
+    }
 }
 void one_slot(int slots, const char * what) {
     if (slots != 1) throw std::invalid_argument(std::string(what) + " runs one slot (--np 1)");
@@ -124,6 +208,53 @@ void one_slot(int slots, const char * what) {
 }  // namespace
 
 void register_builtin_engines() {
+    register_engine({"deepseek41", [](const std::filesystem::path &p) {
+                         return p.extension() == ".gguf" && gguf_architecture(p.string()) == "deepseek41";
+                     }, [](const std::string &m, const std::string &t, uint32_t c, int slots, const EngineOptions &o) {
+                         one_slot(slots, "DeepSeek-V4.1");
+                         tqllm::require_mma("DeepSeek-V4.1 (CUDA engine)");
+                         if (o.native_mtp || !o.draft_model.empty() || !o.lora.empty())
+                             throw std::invalid_argument("DeepSeek-V4.1 does not support a drafter or LoRA");
+                         if (o.split_experts || (o.tp_world > 1 && !o.split_layers))
+                             throw std::invalid_argument("DeepSeek-V4.1 uses --split layer for multiple GPUs");
+                         const auto g = gguf_open(m);
+                         if (o.split_layers) return split_engine(m, t, c, slots, o, &g);
+                         const auto cfg = ds41_parse_config(g);
+                         const uint32_t layers = cfg.n_layer;
+                         const uint64_t margin = fit_margin(o.fit, o.fit_target_mb, false);
+                         const bool reuse = ds41_prompt_reuse(o);
+                         if (!o.fit) {
+                             auto e = make_ds41_engine(g, cfg, c, {0, layers}, {}, 0, true, margin, nullptr, reuse);
+                             ds41_fit_host_tier(*e);
+                             return e;
+                         }
+                         SplitFit fit(c, o.fit_min_ctx, margin);
+                         for (uint32_t ctx = c;;) {
+                             size_t planned_exp = 0;
+                             auto e = fit_try_load([&] {
+                                 return make_ds41_engine(g, cfg, ctx, {0, layers}, {}, 0, true, margin, &planned_exp, reuse);
+                             }, [] { cudaGetLastError(); });
+                             size_t tot = 0;
+                             size_t fr = device_free_bytes(&tot);
+                             fr = fr > planned_exp ? fr - planned_exp : 0;
+                             const SplitFitStep step = fit.next(ctx, {{e != nullptr, uint64_t(fr), uint64_t(tot)}});
+                             if (step.kind == SplitFitStep::keep) {
+                                 if (ctx != c) {
+                                     e->note = "to fit DeepSeek-V4.1 context " + std::to_string(c) + ": context " + std::to_string(ctx);
+                                     std::fprintf(stderr, "tqserve: fit: %s (choose yourself with a smaller --context)\n", e->note.c_str());
+                                 }
+                                 ds41_fit_host_tier(*e);
+                                 return e;
+                             }
+                             e.reset();
+                             cudaGetLastError();
+                             if (step.kind == SplitFitStep::fail) throw std::runtime_error(fit.failure(ctx));
+                             if (!o.fit_lossy)
+                                 throw std::runtime_error("DeepSeek-V4.1: does not fit at the requested context " + std::to_string(c) +
+                                                          ", and -fitl off refuses a shorter one. Ask for a smaller --context, or drop -fitl off");
+                             ctx = step.ctx;
+                         }
+                     }, false});  // routed experts run int8-activation MMQ: no exact path yet
     register_engine({"inkling2", [](const std::filesystem::path & p) {  // the checkpoint folder, or llama.cpp's inkling2_loop GGUF
                          return hf_folder_arch(p.string()) == "inkling2-loop" || (p.extension() == ".gguf" && gguf_architecture(p.string()) == "inkling2_loop");
                      },

@@ -151,6 +151,94 @@ ContractReport contract_pass(uint32_t type, const WeightFormat & loader, const W
         se += e * e; sr += dot * dot; ++r.rows_used;
     }
     r.matvec_rel = r.rows_used && sr > 0 ? std::sqrt(se / sr) : 0.0;
+    // Grouped T=1 FP32 matvec hook parity: when supported by a format, grouped output must match per-slice matvec_f32 bit-for-bit.
+    if (pass == 0) {
+        constexpr int kGroups = 4, kGroupRows = kRows / kGroups;
+        __half * dgx = nullptr; float * dgy = nullptr; float * dgr = nullptr; int * dgid = nullptr;
+        check(cudaMalloc(&dgx, size_t(kGroups) * kCols * sizeof(__half)));
+        check(cudaMalloc(&dgy, size_t(kRows) * sizeof(float)));
+        check(cudaMalloc(&dgr, size_t(kRows) * sizeof(float)));
+        check(cudaMalloc(&dgid, size_t(kGroups) * sizeof(int)));
+        if (fmt.grouped_matvec_f32_supported(m, kGroups, kGroupRows, dgx, dgy, dgid)) {
+            std::vector<__half> gx(size_t(kGroups) * kCols);
+            for (auto & v : gx) v = __float2half(nd(rng));
+            const int gids[kGroups] = {0, 1, 2, 3};
+            check(cudaMemcpy(dgx, gx.data(), gx.size() * sizeof(__half), cudaMemcpyHostToDevice));
+            check(cudaMemcpy(dgid, gids, sizeof(gids), cudaMemcpyHostToDevice));
+            if (!fmt.grouped_matvec_f32(m, dgx, dgy, kGroups, kGroupRows, dgid, nullptr)) {
+                r.error = "grouped_matvec_f32 returned false after grouped_matvec_f32_supported returned true";
+            } else {
+                const size_t rb = fmt.row_bytes(kCols), ab = fmt.aux_row_bytes(kCols);
+                for (int g = 0; g < kGroups; ++g) {
+                    Mat sl = m; sl.rows = kGroupRows;
+                    sl.p = static_cast<const char *>(m.p) + size_t(g) * size_t(kGroupRows) * rb;
+                    if (ab) sl.aux = static_cast<const char *>(m.aux) + size_t(g) * size_t(kGroupRows) * ab;
+                    fmt.matvec_f32(sl, dgx + size_t(g) * kCols, dgr + size_t(g) * kGroupRows, 1, nullptr);
+                }
+                std::vector<uint32_t> gy(kRows), gr(kRows);
+                check(cudaMemcpy(gy.data(), dgy, size_t(kRows) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                check(cudaMemcpy(gr.data(), dgr, size_t(kRows) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                for (int i = 0; i < kRows; ++i)
+                    if (gy[size_t(i)] != gr[size_t(i)]) { r.error = "grouped_matvec_f32 differs from per-slice matvec_f32"; break; }
+            }
+        }
+        // Paired T=1 FP32 matvec hook parity: when supported, pair_matvec_f32 must match two matvec_f32 calls bit-for-bit.
+        if (r.error.empty() && fmt.row_bytes(kCols) > 0) {
+            constexpr int kHalf = kRows / 2;
+            const size_t rb = fmt.row_bytes(kCols), ab = fmt.aux_row_bytes(kCols);
+            Mat ma = m, mb = m;
+            ma.rows = kHalf;
+            mb.rows = kHalf;
+            mb.p = static_cast<const char *>(m.p) + size_t(kHalf) * rb;
+            if (ab) mb.aux = static_cast<const char *>(m.aux) + size_t(kHalf) * ab;
+            std::vector<__half> px(kCols);
+            for (auto & v : px) v = __float2half(nd(rng));
+            check(cudaMemcpy(dgx, px.data(), size_t(kCols) * sizeof(__half), cudaMemcpyHostToDevice));
+            if (fmt.pair_matvec_f32(ma, mb, dgx, dgy, dgy + kHalf, 1, nullptr)) {
+                fmt.matvec_f32(ma, dgx, dgr, 1, nullptr);
+                fmt.matvec_f32(mb, dgx, dgr + kHalf, 1, nullptr);
+                std::vector<uint32_t> py(kRows), pr(kRows);
+                check(cudaMemcpy(py.data(), dgy, size_t(kRows) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                check(cudaMemcpy(pr.data(), dgr, size_t(kRows) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                for (int i = 0; i < kRows; ++i)
+                    if (py[size_t(i)] != pr[size_t(i)]) { r.error = "pair_matvec_f32 differs from matvec_f32"; break; }
+            }
+        }
+        // Paired grouped expert matvec hook parity: when supported, expert_matvec2 must match two expert_matvec calls bit-for-bit.
+        if (r.error.empty() && fmt.has_expert_matvec() && fmt.has_expert_matvec2() && fmt.row_bytes(kCols) > 0) {
+            constexpr int kHalf = kRows / 2, kExpRows = kRows / 4, kTopk = 2;
+            const size_t rb = fmt.row_bytes(kCols), ab = fmt.aux_row_bytes(kCols);
+            Mat ea = m, eb = m;
+            ea.rows = kHalf;
+            eb.rows = kHalf;
+            eb.p = static_cast<const char *>(m.p) + size_t(kHalf) * rb;
+            if (ab) eb.aux = static_cast<const char *>(m.aux) + size_t(kHalf) * ab;
+            std::vector<__half> ex(kCols);
+            for (auto & v : ex) v = __float2half(nd(rng));
+            const int eids[kTopk] = {1, 0};
+            __nv_bfloat16 * deya = nullptr; __nv_bfloat16 * deyb = nullptr;
+            __nv_bfloat16 * dera = nullptr; __nv_bfloat16 * derb = nullptr;
+            check(cudaMalloc(&deya, size_t(kTopk * kExpRows) * sizeof(__nv_bfloat16)));
+            check(cudaMalloc(&deyb, size_t(kTopk * kExpRows) * sizeof(__nv_bfloat16)));
+            check(cudaMalloc(&dera, size_t(kTopk * kExpRows) * sizeof(__nv_bfloat16)));
+            check(cudaMalloc(&derb, size_t(kTopk * kExpRows) * sizeof(__nv_bfloat16)));
+            check(cudaMemcpy(dgx, ex.data(), size_t(kCols) * sizeof(__half), cudaMemcpyHostToDevice));
+            check(cudaMemcpy(dgid, eids, sizeof(eids), cudaMemcpyHostToDevice));
+            fmt.expert_matvec2(ea, eb, dgx, deya, deyb, kExpRows, dgid, 1, kTopk, nullptr);
+            fmt.expert_matvec(ea, dgx, dera, kExpRows, dgid, 1, kTopk, false, nullptr);
+            fmt.expert_matvec(eb, dgx, derb, kExpRows, dgid, 1, kTopk, false, nullptr);
+            std::vector<uint16_t> ya(kTopk * kExpRows), yb(kTopk * kExpRows), ra(kTopk * kExpRows), rb_v(kTopk * kExpRows);
+            check(cudaMemcpy(ya.data(), deya, ya.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(yb.data(), deyb, yb.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(ra.data(), dera, ra.size() * 2, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(rb_v.data(), derb, rb_v.size() * 2, cudaMemcpyDeviceToHost));
+            cudaFree(deya); cudaFree(deyb); cudaFree(dera); cudaFree(derb);
+            for (size_t i = 0; i < ya.size(); ++i)
+                if (ya[i] != ra[i] || yb[i] != rb_v[i]) { r.error = "expert_matvec2 differs from expert_matvec"; break; }
+        }
+        cudaFree(dgx); cudaFree(dgy); cudaFree(dgr); cudaFree(dgid);
+        if (!r.error.empty()) return r;
+    }
     r.gap = r.bad && contract_known_gap(type);
     r.ok = (r.bad == 0 || r.gap) && (pass || r.matvec_rel <= 2e-2);
     return r;

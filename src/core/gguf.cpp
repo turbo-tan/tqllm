@@ -5,6 +5,7 @@
 #include "fitq_file.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -33,7 +34,7 @@ struct Reader {
         if (!in) throw std::runtime_error("truncated GGUF string");
         return s;
     }
-    // Reads a value of GGUF type `t`; numbers go to v.num (or v.arr), strings to v.str (or v.strs).
+    // Reads a value of GGUF type `t`; numbers go to v.num (or v.arr; exact 64-bit arrays also keep uarr / iarr), strings to v.str (or v.strs).
     void value(uint32_t t, GgufValue & v, bool in_array = false) {
         auto push = [&](double x) { in_array ? v.arr.push_back(x) : void(v.num = x); };
         switch (t) {
@@ -54,11 +55,24 @@ struct Reader {
             case 9: {
                 const auto et = get<uint32_t>();
                 const auto n = get<uint64_t>();
+                if (et == 10) v.uarr.reserve(size_t(n));
+                if (et == 11) v.iarr.reserve(size_t(n));
+                if (et <= 7 || (et >= 10 && et <= 12)) v.arr.reserve(size_t(n));
                 for (uint64_t i = 0; i < n; ++i) value(et, v, true);
                 break;
             }
-            case 10: push(double(get<uint64_t>())); break;
-            case 11: push(double(get<int64_t>())); break;
+            case 10: {
+                const auto u = get<uint64_t>();
+                if (in_array) v.uarr.push_back(u);
+                push(double(u));
+                break;
+            }
+            case 11: {
+                const auto s = get<int64_t>();
+                if (in_array) v.iarr.push_back(s);
+                push(double(s));
+                break;
+            }
             case 12: push(get<double>()); break;
             default: throw std::runtime_error("unknown GGUF value type " + std::to_string(t));
         }
@@ -138,6 +152,9 @@ bool gguf_block_layout(uint32_t type, uint64_t & elems, uint64_t & bytes) {
         case GGML_Q5_0:   elems = 32;  bytes = 22;  return true;  // d, 32 high bits, 16 bytes of low nibbles
         case GGML_Q5_1:   elems = 32;  bytes = 24;  return true;  // d, m, 32 high bits, 16 bytes of low nibbles
         case GGML_MXFP8:  elems = 32;  bytes = 33;  return true;  // per row: the E4M3 bytes, then the row's scales
+        case GGML_MXFP8_BLK: elems = 32; bytes = 33; return true; // per 32: 1 B E8M0 scale, then 32 B E4M3 (unsloth)
+        case GGML_F8_E4M3:   elems = 1;  bytes = 1;  return true; // upstream ggml: 1 B E4M3 per weight
+        case GGML_MXFP4:  elems = 32;  bytes = 17;  return true;  // 1 B E8M0 scale, 16 B of E2M1 nibbles (ggml)
         case GGML_NVFP4G: elems = 128; bytes = 76;  return true;  // F32 global, 8 E4M3 scales, 64 B of E2M1 nibbles
         case GGML_NVFP4:  elems = 64;  bytes = 36;  return true;  // 4 UE4M3 scales, 32 B of E2M1 nibbles (ggml)
         case GGML_FP8T:   elems = 128; bytes = 132; return true;  // F32 scale (repeated per block), 128 E4M3
@@ -226,6 +243,7 @@ GgufTensor gguf_expert_slice(const GgufTensor & t, uint64_t idx, const std::stri
     s.type = t.type;
     s.ne = {t.ne[0], t.ne[1]};
     s.offset = t.offset + idx * per_expert_bytes;
+    s.file = t.file;
     s.bytes = per_expert_bytes;
     return s;
 }
@@ -293,7 +311,62 @@ std::vector<char> GgufFile::read(const GgufTensor & t) const {
     return buf;
 }
 
-GgufFile gguf_open_shard(const std::string & path, GgufDialect dialect) {
+namespace {
+bool is_unsloth_producer(const GgufFile & f) {
+    const auto it = f.kv.find("general.quantized_by");
+    if (it == f.kv.end()) return false;
+    std::string qb = it->second.str;
+    for (char & ch : qb) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    return qb.find("unsloth") != std::string::npos;
+}
+
+struct SplitName {
+    std::string prefix, total;
+    int width = 0;
+    std::string path_for(uint64_t idx) const {
+        char num[32];
+        std::snprintf(num, sizeof num, "%0*llu", width, static_cast<unsigned long long>(idx + 1));
+        return prefix + "-" + num + "-of-" + total + ".gguf";
+    }
+};
+
+bool parse_split_name(const std::string & path, uint64_t expected_count, SplitName & out) {
+    static const std::regex re(R"((.*)-(\d+)-of-(\d+)\.gguf$)");
+    std::smatch m;
+    if (!std::regex_match(path, m, re) || std::stoull(m[3].str()) != expected_count) return false;
+    out.prefix = m[1].str();
+    out.total = m[3].str();
+    out.width = int(m[2].length());
+    return true;
+}
+
+struct ShardHints {
+    int unsloth_mxfp8 = -1;  // -1 = auto (peek shard 0 if needed), 0 = false, 1 = true
+    uint64_t alignment = 0;  // 0 = auto (inherit shard 0 general.alignment if absent)
+};
+
+bool uses_mxfp8(const GgufFile & shard) {
+    return is_unsloth_producer(shard) ||
+           std::any_of(shard.tensors.begin(), shard.tensors.end(),
+                       [](const auto & kv) { return kv.second.type == GGML_MXFP8_BLK; });
+}
+
+GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHints hints);
+
+bool peek_split_shard0(const std::string & path, uint64_t count, GgufDialect dialect,
+                       bool & out_unsloth, uint64_t & out_alignment) {
+    SplitName sn;
+    if (!parse_split_name(path, count, sn)) return false;
+    const std::string shard0 = sn.path_for(0);
+    if (!std::ifstream(shard0, std::ios::binary)) return false;
+    const GgufFile s0 = open_shard_impl(shard0, dialect, {0, 32});
+    if (uint64_t(s0.num("split.no", 1)) != 0 || uint64_t(s0.num("split.count", 0)) != count) return false;
+    out_unsloth = uses_mxfp8(s0);
+    out_alignment = s0.alignment;
+    return true;
+}
+
+GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHints hints) {
     GgufFile f;
     f.path = path;
     Reader r{std::ifstream(path, std::ios::binary)};
@@ -369,7 +442,25 @@ GgufFile gguf_open_shard(const std::string & path, GgufDialect dialect) {
         }
         infos.emplace_back(std::move(name), std::move(t));
     }
-    const uint64_t align = uint64_t(f.num("general.alignment", 32));
+    const bool has_t43 = std::any_of(infos.begin(), infos.end(),
+                                     [](const auto & kv) { return kv.second.type == GGML_F8_E4M3; });
+    bool unsloth_producer = hints.unsloth_mxfp8 > 0 || is_unsloth_producer(f);
+    uint64_t inherited_align = hints.alignment;
+    const uint64_t sno = uint64_t(f.num("split.no", 0));
+    const uint64_t scount = uint64_t(f.num("split.count", 1));
+    const bool need_align = !f.has("general.alignment") && inherited_align == 0 && sno > 0 && scount > 1;
+    const bool need_unsloth = has_t43 && hints.unsloth_mxfp8 < 0 && !unsloth_producer &&
+                              !f.has("general.quantized_by") && sno > 0 && scount > 1;
+    if (need_align || need_unsloth) {
+        bool s0_unsloth = false;
+        uint64_t s0_align = 0;
+        if (peek_split_shard0(path, scount, dialect, s0_unsloth, s0_align)) {
+            if (need_align) inherited_align = s0_align;
+            if (need_unsloth) unsloth_producer = s0_unsloth;
+        }
+    }
+    const uint64_t align = f.has("general.alignment") ? uint64_t(f.num("general.alignment"))
+                                                      : (inherited_align ? inherited_align : 32);
     f.alignment = align;
     uint64_t data = uint64_t(r.in.tellg());
     if (align == 0 || (align & (align - 1))) throw std::runtime_error("GGUF alignment must be a power of two");
@@ -378,7 +469,58 @@ GgufFile gguf_open_shard(const std::string & path, GgufDialect dialect) {
     data = (data + align - 1) / align * align;
     r.in.seekg(0, std::ios::end);
     const uint64_t size = uint64_t(r.in.tellg());
+    // Type 43 is shared by upstream ggml F8_E4M3 (1 B / elem) and Unsloth GGUFs' block-32 MXFP8 (33 B / 32 elems).
+    // Resolve the type-43 dialect once per shard from producer metadata or any decisive MXFP8 slot so every type-43
+    // tensor in the same file decodes consistently.
+    std::vector<uint64_t> offsets;
+    bool use_mxfp8 = unsloth_producer;
+    auto align_up = [align](uint64_t v) { return (v + align - 1) / align * align; };
+    auto slot_span = [&](uint64_t off) -> uint64_t {
+        const auto it = std::upper_bound(offsets.begin(), offsets.end(), off);
+        const uint64_t slot_end = it != offsets.end() ? *it : (size - data);
+        return slot_end >= off ? (slot_end - off) : 0;
+    };
+    if (has_t43) {
+        offsets.reserve(infos.size());
+        for (const auto & [name, t] : infos) offsets.push_back(t.offset);
+        std::sort(offsets.begin(), offsets.end());
+        if (!use_mxfp8 && data <= size) {
+            for (const auto & [name, t] : infos) {
+                if (t.type != GGML_F8_E4M3 || t.offset > size - data) continue;
+                const uint64_t n = t.bytes;
+                const bool can_mx = !t.ne.empty() && (t.ne[0] % 32) == 0 && (n % 32) == 0;
+                if (!can_mx) continue;
+                const uint64_t raw_aligned = align_up(n);
+                const uint64_t mx_bytes = checked_mul(n / 32, 33, name);
+                const uint64_t mx_aligned = align_up(mx_bytes);
+                const uint64_t span = slot_span(t.offset);
+                if (mx_aligned > raw_aligned && span >= mx_bytes && span <= mx_aligned + align) {
+                    use_mxfp8 = true;
+                    break;
+                }
+            }
+        }
+    }
     for (auto & [name, t] : infos) {
+        if (t.type == GGML_F8_E4M3 && data <= size && t.offset <= size - data) {
+            const uint64_t n = t.bytes;  // GGML_F8_E4M3 is 1 B / elem, so t.bytes == element count
+            const uint64_t span = slot_span(t.offset);
+            const uint64_t raw_aligned = align_up(n);
+            const bool can_mx = !t.ne.empty() && (t.ne[0] % 32) == 0 && (n % 32) == 0;
+            const uint64_t mx_bytes = can_mx ? checked_mul(n / 32, 33, name) : 0;
+            const uint64_t mx_aligned = can_mx ? align_up(mx_bytes) : 0;
+            if (use_mxfp8) {
+                if (!can_mx || span < mx_bytes)
+                    throw std::runtime_error("GGUF Unsloth type-43 MXFP8 tensor " + name + " has insufficient bytes (" +
+                                             std::to_string(span) + " < " + std::to_string(mx_bytes) + ")");
+                t.type = GGML_MXFP8_BLK;
+                t.bytes = mx_bytes;
+            } else if (can_mx && mx_aligned > raw_aligned && span > raw_aligned && span < mx_bytes) {
+                throw std::runtime_error("GGUF type-43 tensor " + name + " has inconsistent byte span " +
+                                         std::to_string(span) + " (raw " + std::to_string(n) + ", MXFP8 " +
+                                         std::to_string(mx_bytes) + ")");
+            }
+        }
         if (data > size || t.offset > size - data)
             throw std::runtime_error("GGUF tensor out of bounds: " + name);
         t.offset += data;
@@ -386,6 +528,11 @@ GgufFile gguf_open_shard(const std::string & path, GgufDialect dialect) {
         f.tensors.emplace(name, std::move(t));
     }
     return f;
+}
+}  // namespace
+
+GgufFile gguf_open_shard(const std::string & path, GgufDialect dialect) {
+    return open_shard_impl(path, dialect, ShardHints{});
 }
 
 std::string gguf_architecture(const std::string & path) {
@@ -396,7 +543,7 @@ std::string gguf_architecture(const std::string & path) {
 
 namespace {
 std::string find_alt_shard(const std::filesystem::path & shard0, uint64_t idx, uint64_t count,
-                           const GgufFile & first, GgufDialect dialect) {
+                           const GgufFile & first, GgufDialect dialect, ShardHints hints) {
     namespace fs = std::filesystem;
     const fs::path base = shard0.parent_path().empty() ? fs::path(".") : shard0.parent_path();
     std::vector<std::tuple<uint64_t, std::string>> cands;
@@ -419,7 +566,7 @@ std::string find_alt_shard(const std::filesystem::path & shard0, uint64_t idx, u
     for (const auto & [sz, cand] : cands) {
         (void)sz;
         try {
-            const GgufFile s = gguf_open_shard(cand, dialect);
+            const GgufFile s = open_shard_impl(cand, dialect, hints);
             if (uint64_t(s.num("split.no", -1)) != idx || uint64_t(s.num("split.count", 0)) != count) continue;
             if (has_tc && s.has("split.tensors.count") && uint64_t(s.num("split.tensors.count")) != tc) continue;
             std::fprintf(stderr, "tqllm: split GGUF shard %llu/%llu resolved via fallback: %s\n",
@@ -430,6 +577,29 @@ std::string find_alt_shard(const std::filesystem::path & shard0, uint64_t idx, u
     }
     return {};
 }
+std::vector<std::string> split_paths(const std::string & path, GgufDialect dialect, GgufFile & first) {
+    const uint64_t count = uint64_t(first.num("split.count", 1));
+    if (count <= 1) return {path};
+    SplitName sn;
+    if (!parse_split_name(path, count, sn))
+        throw std::runtime_error("split GGUF " + path + ": expected a name ending -NNNNN-of-" + std::to_string(count) + ".gguf");
+    const std::string shard0 = sn.path_for(0);
+    if (path != shard0) first = gguf_open_shard(shard0, dialect);
+    if (uint64_t(first.num("split.no", 0)) != 0 || uint64_t(first.num("split.count", 1)) != count)
+        throw std::runtime_error("split GGUF " + shard0 + ": not the first of " + std::to_string(count) + " shards");
+    const ShardHints hints{uses_mxfp8(first) ? 1 : 0, first.alignment};
+    std::vector<std::string> out;
+    out.reserve(size_t(count));
+    out.push_back(shard0);
+    for (uint64_t i = 1; i < count; ++i) {
+        std::string p = sn.path_for(i);
+        if (!std::filesystem::exists(p)) {
+            if (const std::string alt = find_alt_shard(shard0, i, count, first, dialect, hints); !alt.empty()) p = alt;
+        }
+        out.push_back(std::move(p));
+    }
+    return out;
+}
 }  // namespace
 
 std::vector<std::string> gguf_split_paths(const std::string & path, GgufDialect dialect) {
@@ -438,56 +608,35 @@ std::vector<std::string> gguf_split_paths(const std::string & path, GgufDialect 
     // --model <RCO shard 1> (type 42 experts) must resolve its shards the same as a .tqfn manifest does (#225).
     (void) dialect;
     dialect = GgufDialect::Metadata;
-    const GgufFile f = gguf_open_shard(path, dialect);
-    const uint64_t count = uint64_t(f.num("split.count", 1));
-    if (count <= 1) return {path};
-    static const std::regex name(R"((.*)-(\d+)-of-(\d+)\.gguf$)");
-    std::smatch m;
-    if (!std::regex_match(path, m, name) || std::stoull(m[3].str()) != count)
-        throw std::runtime_error("split GGUF " + path + ": expected a name ending -NNNNN-of-" + std::to_string(count) + ".gguf");
-    const int width = int(m[2].length());
-    auto canonical = [&](uint64_t i) {
-        char num[32];
-        std::snprintf(num, sizeof num, "%0*llu", width, static_cast<unsigned long long>(i + 1));
-        return m[1].str() + "-" + num + "-of-" + m[3].str() + ".gguf";
-    };
-    const std::string shard0 = canonical(0);
-    const GgufFile first = uint64_t(f.num("split.no", 0)) == 0 && path == shard0 ? f : gguf_open_shard(shard0, dialect);
-    std::vector<std::string> out;
-    out.reserve(size_t(count));
-    out.push_back(shard0);
-    for (uint64_t i = 1; i < count; ++i) {
-        std::string p = canonical(i);
-        if (!std::filesystem::exists(p)) {
-            if (const std::string alt = find_alt_shard(shard0, i, count, first, dialect); !alt.empty()) p = alt;
-        }
-        out.push_back(std::move(p));
-    }
-    return out;
+    GgufFile first = gguf_open_shard(path, dialect);
+    return split_paths(path, dialect, first);
 }
 
 GgufFile gguf_open(const std::string & path, GgufDialect dialect) {
     if (fitq::is_fitq_source(path) || hf_folder(path)) return hf_open(path);  // a FITQ or HF checkpoint folder, opened in place
-    const auto paths = gguf_split_paths(path, dialect);
+    GgufFile all = gguf_open_shard(path, dialect);
+    const auto paths = split_paths(path, dialect, all);
     if (dialect == GgufDialect::Metadata) {  // key/values live in the first shard
-        GgufFile f = gguf_open_shard(paths[0], dialect);
-        f.path = paths[0];
-        return f;
+        if (!paths.empty() && paths[0] != path) {
+            GgufFile f = gguf_open_shard(paths[0], dialect);
+            f.path = paths[0];
+            return f;
+        }
+        all.path = paths.empty() ? path : paths[0];
+        return all;
     }
     if (paths.size() <= 1) {
-        GgufFile f = gguf_open_shard(path, dialect);
-        paw_adapt(f);
-        return f;
+        paw_adapt(all);
+        return all;
     }
+    if (paths[0] != path) all = gguf_open_shard(paths[0], dialect);
     const uint64_t count = paths.size();
-    GgufFile all = gguf_open_shard(paths[0], dialect);
-    if (uint64_t(all.num("split.no", 0)) != 0 || uint64_t(all.num("split.count", 1)) != count)
-        throw std::runtime_error("split GGUF " + paths[0] + ": not the first of " + std::to_string(count) + " shards");
     all.path = paths[0];
+    const ShardHints hints{uses_mxfp8(all) ? 1 : 0, all.alignment};
     for (auto & [n, t] : all.tensors) t.file = all.path;
     for (uint64_t i = 1; i < count; ++i) {
         const auto & p = paths[i];
-        GgufFile s = gguf_open_shard(p, dialect);
+        GgufFile s = open_shard_impl(p, dialect, hints);
         if (uint64_t(s.num("split.no", -1)) != i || uint64_t(s.num("split.count", 0)) != count)
             throw std::runtime_error("split GGUF " + p + ": split.no / split.count do not match its name");
         for (auto & [n, t] : s.tensors) {

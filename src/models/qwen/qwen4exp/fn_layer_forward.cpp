@@ -875,7 +875,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         if (branch) branch->join();
         moe_out(ed.p);
         cache.add_device_counters(uint64_t(A), 0, 0, 0);
-    } else if (cache.split()) {
+    } else if (cache.split_bank_layout_misses()) {
         // Shared expert and hit experts run while the host prepares the cache and misses land on the miss stream.
         const int A = n * c.topk;
         static PinnedInts ids_host; ids_host.need(size_t(2) * A);
@@ -1174,7 +1174,9 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         if (static FILE * dump = tqllm::debug_cstr("route_dump") ? std::fopen(tqllm::debug_cstr("route_dump"), "ab") : nullptr; dump && trunk) {
             const int32_t hdr[2] = {layer, n}; std::fwrite(hdr, 4, 2, dump); std::fwrite(routed_ids.data(), 4, routed_ids.size(), dump);
         }
-        const auto slots = cache.prepare(layer, routed_ids); routed.put(slots); auto h2 = clk::now();
+        const auto slots = cache.prepare(layer, routed_ids);
+        cache.wait_misses();
+        routed.put(slots); auto h2 = clk::now();
         if (predict) cache.prefetch(layer + 1, next_ids->get(), copy_stream);
         const auto h3 = clk::now();
         g_host_ms[0] += ms(h0, h1); g_host_ms[1] += ms(h1, h2); g_host_ms[2] += ms(h2, h3);

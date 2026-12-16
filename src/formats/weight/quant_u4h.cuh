@@ -30,6 +30,15 @@ void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT *
 // the c_tiled_experts copy of the file that defines it (each file has its own __constant__); set_tiled_experts calls all
 void quant_i8_set_tiled(int v);
 
+// Dedicated T=1 vector-dot grouped expert matvec for IQ1_S (11) and IQ2_XXS (8) (quant_iq_vec.cu).
+bool k_iq_vec_matvec(int fmt, const uint8_t * w, const void * aux, const __half * x,
+                     __nv_bfloat16 * y, int rows, int cols, const int * ids, int topk,
+                     bool per_expert_input, bool tiled, cudaStream_t stream);
+bool k_iq_vec_matvec2(int fmt, const uint8_t * wa, const void * auxa,
+                      const uint8_t * wb, const void * auxb, const __half * x,
+                      __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols,
+                      const int * ids, int topk, bool tiled, cudaStream_t stream);
+
 template <int ITEMS>
 __device__ __forceinline__ void u4h_topk16_merge_body(const float * cv, const uint32_t * ci, int ncand, int row,
                                                       float * out_vals, uint32_t * out_idx) {

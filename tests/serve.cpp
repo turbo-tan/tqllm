@@ -294,11 +294,15 @@ void test_tool_stream_limit() {
         check(r.text == "All set." && r.tool_calls.empty(), "tools: extract_tool_calls drops the orphan tail of plain prose");
     }
     // whatever streams is a prefix of the parsed answer (up to the whitespace trim): the streamed text never shows markup
-    for (const std::string raw : {std::string("Checking now.\n<function=ls>\n</function>"), std::string("Sure. <tool_call>\n<function=f>\n</function>")}) {
+    for (const std::string raw : {std::string("Checking now.\n<function=ls>\n</function>"),
+                                  std::string("Sure. <tool_call>\n<function=f>\n</function>"),
+                                  std::string("Exploring.\n< calls>\n< invoke name=\"shell\">\n< parameter name=\"cmd\" string=\"true\">ls</ parameter>\n</ invoke>\n</ calls>")}) {
         tqserve::DecodeResult r; r.text = raw; tqserve::extract_tool_calls(r);
         const std::string streamed = raw.substr(0, tool_stream_limit(raw));
         check(streamed.find('<') == std::string::npos && streamed.compare(0, r.text.size(), r.text) == 0, "tools: streamed prose is the parsed answer's prefix");
     }
+    check(tool_stream_limit("Exploring.\n< cal") == 11, "tools: partial < calls> tail held back");
+    check(tool_stream_limit("Done.\n</ calls>") == 5, "tools: trailing orphan </ calls> dropped");
 }
 
 void test_chat_prompt() {

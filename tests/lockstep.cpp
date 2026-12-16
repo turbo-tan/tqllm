@@ -1,5 +1,6 @@
 // The layer split's call forwarding (src/engine/lockstep.hpp): rank 1 makes the calls rank 0 makes, with the same arguments.
-#include "../src/engine/lockstep.hpp"
+#include "lockstep.hpp"
+#include "prefill_observer.hpp"
 
 #include <cstdio>
 #include <deque>
@@ -68,9 +69,14 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     }
     std::vector<uint32_t> spec_finish(uint64_t *) override { o << "finish\n"; return {7}; }
     void spec_stop() override { o << "stop\n"; }
-    bool prefill_state(const std::vector<uint32_t> & t, uint32_t pos) override { o << "prefill " << t.size() << ' ' << pos << '\n'; return true; }
+    bool prefill_state(const std::vector<uint32_t> & t, uint32_t pos) override {
+        o << "prefill " << t.size() << ' ' << pos << '\n';
+        if (t.empty()) throw tqllm::PrefillCancelled();
+        return true;
+    }
     void set_full_logits(bool b) override { o << "full_logits " << b << '\n'; }
     bool kv_idle_step() override { o << "idle\n"; return false; }
+    void drain_idle() override { o << "drain_idle\n"; }
     void synchronize() override {}
     uint32_t layers() const override { return 64; }
     uint32_t hidden() const override { return 8; }
@@ -120,8 +126,12 @@ int main() {
     r0.commit(2);
     check(r0.step(9, 4, true, nullptr) == 10, "step result");
     r0.prefill_state(std::vector<uint32_t>(5000, 1), 12);
+    threw = false;
+    try { r0.prefill_state({}, 0); } catch (const tqllm::PrefillCancelled &) { threw = true; }
+    check(threw, "rank 0 propagates PrefillCancelled from prefill_state");
     r0.set_full_logits(true);
     r0.kv_idle_step();
+    r0.drain_idle();
     r0.spec_abort(1);
     r0.spec_stop();
     check(r0.spec_finish(nullptr) == std::vector<uint32_t>{7}, "spec_finish result");
@@ -164,6 +174,36 @@ int main() {
     threw = false;
     try { bad_rank.follow(); } catch (const std::exception &) { threw = true; }
     check(threw && !bad_rank.available(), "unreadable image metadata closes the link and makes the engine unavailable");
+
+    // Malformed prefill_state and generate_spec frames must close the link (not be treated as recoverable)
+    for (const auto bad_op : {tqllm::lockstep::Op::prefill_state, tqllm::lockstep::Op::generate_spec}) {
+        auto p = std::make_shared<Pipe>();
+        tqllm::LockstepEngine r(std::make_unique<Log>(), p, 1);
+        tqllm::lockstep::Writer(bad_op).put(uint64_t(0)).put(uint32_t(0)).put(uint32_t(0)).put(uint32_t(0)).send(*p);
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*p);
+        threw = false;
+        try { r.follow(); } catch (const std::exception &) { threw = true; }
+        check(threw && !r.available(), "malformed prefill_state / generate_spec frame closes the link");
+    }
+
+    // Pure-CPU PrefillCancellation scope checks (runs in CPU CI too)
+    {
+        check(!tqllm::prefill_cancelled(), "prefill_cancelled false by default");
+        bool trip = false;
+        tqllm::PrefillCancellation outer([&] { return trip; });
+        check(!tqllm::prefill_cancelled(), "outer cancel scope false");
+        {
+            tqllm::PrefillCancellation inner([] { return true; });
+            check(tqllm::prefill_cancelled(), "inner cancel scope overrides outer");
+            bool threw_cancel = false;
+            try { tqllm::throw_if_prefill_cancelled(); } catch (const tqllm::PrefillCancelled &) { threw_cancel = true; }
+            check(threw_cancel, "throw_if_prefill_cancelled throws PrefillCancelled");
+        }
+        check(!tqllm::prefill_cancelled(), "outer cancel scope restored");
+        trip = true;
+        check(tqllm::prefill_cancelled(), "outer cancel scope observes trip");
+    }
+    check(!tqllm::prefill_cancelled(), "prefill_cancelled cleared after scope exit");
     if (failures) { std::fprintf(stderr, "rank 0:\n%s\nrank 1:\n%s", l0->o.str().c_str(), l1->o.str().c_str()); return 1; }
     std::puts("lockstep: ok");
     return 0;
