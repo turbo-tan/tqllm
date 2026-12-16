@@ -18,13 +18,14 @@ Qwen4-35B-A3B (Unsloth UD-IQ4_XS) on one RTX 3090, exact mode, MTP drafting: sho
 code and **300 tok/s** on prose, and a **261K-token** prompt gets its first token in **48 s**
 ([method, every length, and Strata beside it](docs/BENCHMARKS.md)).
 
-**New in [3.2.0](https://github.com/turbo-tan/tqllm/releases/tag/v3.2.0)** ([all changes](CHANGELOG.md)): FITQ model
-files for Qwen4-35B-A3B (a `.fitq` file or FITQ folder, with MTP drafting, vision and two GPUs; by @fdematos,
-[guide](docs/models/qwen4exp-fitq.md)), new engines for Gemma 4 E4B / E2B, Nemotron-H and Muse Glimmer 30B, and
-faster Qwen4-35B prefill on Apple Silicon (M5 Pro, 32K prompt: 2,693 tok/s, 3.1.0: 2,403).
+**New in [3.3.0](https://github.com/turbo-tan/tqllm/releases/tag/v3.3.0)** ([all changes](CHANGELOG.md)): DeepSeek-V4.1-Flash
+(1017 and 1214, GGUF and EXL3, vision, two GPUs; engine by @fdematos, [guide](docs/models/deepseek41.md)) runs on two
+RTX 3090s (GSQ-RCO-IQ1_M, 8,318-token prompt: 880 tok/s prefill, 36.2 tok/s decode); DFlash2 drafting is on by
+default for Qwen4-35B-A3B (`--drafter auto`: HumanEval+ coding 638 tok/s on one RTX 3090), sampled decode 1.35x 3.2.0,
+Tesla V100 and RX 580 (128K context on Vulkan) fixes, and steadier memory planning (@jajmangold).
 
 <p align="center">
-  <img src="https://tqllm.com/assets/tqllm-3.2.0.png" alt="tqLLM 3.2.0" width="860">
+  <img src="https://tqllm.com/assets/tqllm-3.3.0.png" alt="tqLLM 3.3.0" width="860">
 </p>
 
 ## Install and run
