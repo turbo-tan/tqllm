@@ -3,6 +3,7 @@
 #include "quant_kernels.cuh"
 #include "tq3_expert_cache.hpp"
 #include "udq_gpu_repack.cuh"
+#include "x3_record.hpp"
 #include "device_cap.h"
 #include <algorithm>
 #include <atomic>
@@ -1579,4 +1580,286 @@ static void run() {
     }
     std::puts("mixed IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS + IQ4_NL/Q2_0 banks: cold/warm/grouped/duplicates/per-expert/eviction/budget/clear PASS");
 }
-int main() { try { run_loader_pipeline(); run_small_miss_early_dma(); run_gpu_repack_pipeline(); run(); return 0; } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; } }
+static void run_x3_streamed_bank() {
+    if (!tqllm::has_mma_m16n8()) return;
+    const auto * wf = expert_weight_format(GGML_X3);
+    require(wf != nullptr && wf->has_load_into() && wf->has_expert_matvec(), "X3 expert format capabilities");
+
+    // hidden=512 (multiple of XW_PMOE_COLS=512 -> tests pmoe expert_gemm on down)
+    // ff=256 (not multiple of 512 -> tests dequant+cuBLAS expert_gemm on gate/up)
+    constexpr int layers = 2, experts = 8, slots = 4, hidden = 512, ff = 256, words = 32;
+    auto make_x3_rec = [](int rows, int cols, uint32_t seed) {
+        const X3Record rec = x3_record_make(uint32_t(rows), uint32_t(cols), words, X3_CODEC_MUL1);
+        const size_t tb = size_t(rows / 16) * size_t(cols / 16) * size_t(words) * 2;
+        const size_t sb = size_t(cols) * 2, vb = size_t(rows) * 2;
+        std::vector<char> raw(sizeof rec + tb + sb + vb);
+        std::memcpy(raw.data(), &rec, sizeof rec);
+        std::mt19937 rng(seed);
+        std::uniform_int_distribution<int> byte_d(0, 255);
+        for (size_t i = 0; i < tb; ++i) raw[sizeof rec + i] = char(uint8_t(byte_d(rng)));
+        const uint16_t pos1 = 0x3c00u, neg1 = 0xbc00u;  // +/- 1.0 FP16 Hadamard sign flips
+        for (int i = 0; i < cols; ++i) {
+            const uint16_t s = (rng() & 1u) ? pos1 : neg1;
+            std::memcpy(raw.data() + sizeof rec + tb + size_t(i) * 2, &s, 2);
+        }
+        for (int i = 0; i < rows; ++i) {
+            const uint16_t s = (rng() & 1u) ? 0x3400u : 0xb400u;  // +/- 0.25 FP16
+            std::memcpy(raw.data() + sizeof rec + tb + sb + size_t(i) * 2, &s, 2);
+        }
+        return raw;
+    };
+
+    std::array<std::array<std::vector<char>, 3>, layers * experts> raw;
+    for (int l = 0; l < layers; ++l)
+        for (int e = 0; e < experts; ++e) {
+            const uint32_t base = uint32_t(1000 + l * 100 + e * 7);
+            raw[size_t(l * experts + e)][0] = make_x3_rec(ff, hidden, base + 0);
+            raw[size_t(l * experts + e)][1] = make_x3_rec(ff, hidden, base + 1);
+            raw[size_t(l * experts + e)][2] = make_x3_rec(hidden, ff, base + 2);
+        }
+
+    // Validate slot layout + reject corrupted record.
+    size_t gu_body = 0, dn_body = 0;
+    require(wf->expert_slot_layout(GGML_X3, ff, hidden, raw[0][0].size(), gu_body) &&
+            gu_body == raw[0][0].size() - sizeof(X3Record), "X3 gate/up slot_layout strips X3Record");
+    require(wf->expert_slot_layout(GGML_X3, hidden, ff, raw[0][2].size(), dn_body) &&
+            dn_body == raw[0][2].size() - sizeof(X3Record), "X3 down slot_layout strips X3Record");
+    size_t gu_body2 = 0;
+    require(wf->expert_slot_layout(GGML_X3, ff, hidden, gu_body, gu_body2) && gu_body2 == gu_body,
+            "X3 slot_layout accepts prepacked body size");
+    {
+        auto bad = raw[0][0];
+        bad[0] ^= 0x55;
+        bool threw = false;
+        try { wf->validate_expert_slot(bad.data(), bad.size(), ff, hidden); }
+        catch (const std::exception &) { threw = true; }
+        require(threw, "X3 validate_expert_slot rejects corrupted X3Record");
+    }
+
+    // Dense reference banks for layer 0 (all 8 experts resident via X3Format::load).
+    std::vector<void *> owned;
+    auto cleanup = [&] { for (void * p : owned) cudaFree(p); owned.clear(); };
+    auto up_fn = [&](const void * src, size_t n) -> const void * {
+        void * p = nullptr;
+        check(cudaMalloc(&p, n));
+        owned.push_back(p);
+        check(cudaMemcpy(p, src, n, cudaMemcpyHostToDevice));
+        return p;
+    };
+    cudaStream_t st = nullptr, ms = nullptr;
+    check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+    try {
+        // Inputs for n=1, n=3 dedup, n=18 (> XW_MAX_N sub-chunk), and grouped expert_gemm.
+        constexpr int kMaxN = 18, topk = 2;
+        std::vector<__half> hx(size_t(kMaxN) * hidden), ha(size_t(kMaxN * topk) * ff);
+        for (size_t i = 0; i < hx.size(); ++i) hx[i] = __float2half(0.08f * std::sin(float(i) * 0.11f + 0.3f));
+        for (size_t i = 0; i < ha.size(); ++i) ha[i] = __float2half(0.08f * std::cos(float(i) * 0.13f - 0.2f));
+        Device<__half> dx(hx.size()), da(ha.size());
+        dx.put(hx); da.put(ha);
+        Device<__nv_bfloat16> dgu_ref(2 * size_t(kMaxN * topk) * ff), dgu_got(2 * size_t(kMaxN * topk) * ff);
+        Device<__nv_bfloat16> ddn_ref(size_t(kMaxN * topk) * hidden), ddn_got(size_t(kMaxN * topk) * hidden);
+
+        MixedExpertCache::Source src = [&](int l, int e) -> std::array<ExpertPayload, 3> {
+            const auto & r = raw[size_t(l * experts + e)];
+            return {{{GGML_X3, {r[0].data(), r[0].size()}},
+                     {GGML_X3, {r[1].data(), r[1].size()}},
+                     {GGML_X3, {r[2].data(), r[2].size()}}}};
+        };
+
+        // 0) CUDA graph capture safety on uniform X3 bank BEFORE any warm_expert_bank / MixedExpertCache::create / load:
+        //    unwarmed capture must throw rather than cudaMalloc inside capture; MixedExpertCache auto-warms and replays
+        //    bit-identically.
+        {
+            const size_t gu_off = size_t(kMaxN * topk) * ff;
+            Device<int> dids0{size_t(topk)};
+            dids0.put(std::vector<int>{0, 0});
+            const void * d_raw0 = up_fn(raw[0][0].data() + sizeof(X3Record), gu_body);
+            const Mat unwarmed{d_raw0, GGML_X3, ff, hidden, nullptr, wf, nullptr, uint32_t(gu_body)};
+
+            bool threw_unwarmed = false;
+            check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            try {
+                unwarmed.fmt->expert_matvec(unwarmed, dx.p, dgu_got.p, ff, dids0.p, 1, topk, false, st);
+            } catch (const std::exception & e) {
+                threw_unwarmed = std::string(e.what()).find("not warmed before CUDA graph capture") != std::string::npos;
+            }
+            cudaGraph_t bad_gr = nullptr;
+            (void) cudaStreamEndCapture(st, &bad_gr);
+            if (bad_gr) cudaGraphDestroy(bad_gr);
+            (void) cudaGetLastError();
+            require(threw_unwarmed, "X3 uniform bank capture without warm_expert_bank must throw");
+
+            MixedExpertCache gcache(layers, experts, hidden, ff, slots, size_t(256) << 20, src, st);
+            const auto sl0 = gcache.prepare_for_compute(0, {0, 1});
+            const Mat g0 = gcache.gate(), u0 = gcache.up(), d0 = gcache.down();
+            dids0.put(sl0);
+            g0.fmt->expert_matvec2(g0, u0, dx.p, dgu_ref.p, dgu_ref.p + gu_off, ff, dids0.p, 1, topk, st);
+            d0.fmt->expert_matvec(d0, da.p, ddn_ref.p, hidden, dids0.p, 1, topk, true, st);
+            check(cudaStreamSynchronize(st));
+
+            check(cudaMemsetAsync(dgu_got.p, 0, 2 * size_t(kMaxN * topk) * ff * sizeof(__nv_bfloat16), st));
+            check(cudaMemsetAsync(ddn_got.p, 0, size_t(kMaxN * topk) * hidden * sizeof(__nv_bfloat16), st));
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            try {
+                g0.fmt->expert_matvec2(g0, u0, dx.p, dgu_got.p, dgu_got.p + gu_off, ff, dids0.p, 1, topk, st);
+                d0.fmt->expert_matvec(d0, da.p, ddn_got.p, hidden, dids0.p, 1, topk, true, st);
+            } catch (...) {
+                (void) cudaStreamEndCapture(st, &gr);
+                if (gr) cudaGraphDestroy(gr);
+                throw;
+            }
+            check(cudaStreamEndCapture(st, &gr));
+            check(cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
+            check(cudaGraphLaunch(exec, st));
+            check(cudaStreamSynchronize(st));
+            check(cudaGraphExecDestroy(exec));
+            check(cudaGraphDestroy(gr));
+
+            const auto ga_ref = dgu_ref.get(size_t(topk) * ff), ga_got = dgu_got.get(size_t(topk) * ff);
+            const auto gb_ref = dgu_ref.get(gu_off + size_t(topk) * ff), gb_got = dgu_got.get(gu_off + size_t(topk) * ff);
+            const auto dn_ref = ddn_ref.get(size_t(topk) * hidden), dn_got = ddn_got.get(size_t(topk) * hidden);
+            require(std::memcmp(ga_ref.data(), ga_got.data(), size_t(topk) * ff * 2) == 0 &&
+                    std::memcmp(gb_ref.data() + gu_off, gb_got.data() + gu_off, size_t(topk) * ff * 2) == 0 &&
+                    std::memcmp(dn_ref.data(), dn_got.data(), size_t(topk) * hidden * 2) == 0,
+                    "X3 warmed uniform bank CUDA graph replay differs from eager");
+        }
+
+        std::array<Mat, 3> ref_m{};
+        for (int p = 0; p < 3; ++p) {
+            std::vector<char> cat;
+            for (int e = 0; e < experts; ++e)
+                cat.insert(cat.end(), raw[size_t(e)][size_t(p)].begin(), raw[size_t(e)][size_t(p)].end());
+            const int rows = p == 2 ? hidden : ff, cols = p == 2 ? ff : hidden;
+            ref_m[size_t(p)] = wf->load(cat, experts * rows, cols, up_fn, st);
+        }
+        check(cudaStreamSynchronize(st));
+        auto verify_cache = [&](MixedExpertCache & cache, const char * tag) {
+            // Force eviction across 8 experts in 4-slot bank first.
+            cache.prepare_for_compute(0, {0, 1, 2, 3});
+            cache.prepare_for_compute(0, {4, 5, 6, 7});
+            // Active 3-token verify batch touching 4 distinct experts {1, 3, 5, 7}.
+            const std::vector<int> req_e = {1, 5,  5, 7,  3, 1};
+            const auto sl = cache.prepare_for_compute(0, req_e);
+            const Mat g = cache.gate(), u = cache.up(), d = cache.down();
+            require(g.fmt->can_expert_matvec2(g, u, ff), "X3 uniform bank must support can_expert_matvec2");
+
+            Device<int> dids_ref(size_t(kMaxN * topk)), dids_got(size_t(kMaxN * topk));
+            // 1) n=1 paired gate+up + down.
+            dids_ref.put(std::vector<int>{req_e[0], req_e[1]});
+            dids_got.put(std::vector<int>{sl[0], sl[1]});
+            const size_t gu_off = size_t(kMaxN * topk) * ff;
+            ref_m[0].fmt->expert_matvec2(ref_m[0], ref_m[1], dx.p, dgu_ref.p, dgu_ref.p + gu_off, ff, dids_ref.p, 1, topk, st);
+            g.fmt->expert_matvec2(g, u, dx.p, dgu_got.p, dgu_got.p + gu_off, ff, dids_got.p, 1, topk, st);
+            ref_m[2].fmt->expert_matvec(ref_m[2], da.p, ddn_ref.p, hidden, dids_ref.p, 1, topk, true, st);
+            d.fmt->expert_matvec(d, da.p, ddn_got.p, hidden, dids_got.p, 1, topk, true, st);
+            check(cudaStreamSynchronize(st));
+            auto cmp_bf16 = [](Device<__nv_bfloat16> & a, Device<__nv_bfloat16> & b, size_t off, size_t n, const char * msg) {
+                const auto va = a.get(off + n), vb = b.get(off + n);
+                require(std::memcmp(va.data() + off, vb.data() + off, n * 2) == 0, msg);
+            };
+            cmp_bf16(dgu_ref, dgu_got, 0, size_t(topk) * ff, tag);
+            cmp_bf16(dgu_ref, dgu_got, gu_off, size_t(topk) * ff, tag);
+            cmp_bf16(ddn_ref, ddn_got, 0, size_t(topk) * hidden, tag);
+
+            // 2) n=3 dedup paired gate+up + down.
+            dids_ref.put(req_e); dids_got.put(sl);
+            ref_m[0].fmt->expert_matvec2(ref_m[0], ref_m[1], dx.p, dgu_ref.p, dgu_ref.p + gu_off, ff, dids_ref.p, 3, topk, st);
+            g.fmt->expert_matvec2(g, u, dx.p, dgu_got.p, dgu_got.p + gu_off, ff, dids_got.p, 3, topk, st);
+            ref_m[2].fmt->expert_matvec(ref_m[2], da.p, ddn_ref.p, hidden, dids_ref.p, 3, topk, true, st);
+            d.fmt->expert_matvec(d, da.p, ddn_got.p, hidden, dids_got.p, 3, topk, true, st);
+            check(cudaStreamSynchronize(st));
+            cmp_bf16(dgu_ref, dgu_got, 0, size_t(3 * topk) * ff, tag);
+            cmp_bf16(dgu_ref, dgu_got, gu_off, size_t(3 * topk) * ff, tag);
+            cmp_bf16(ddn_ref, ddn_got, 0, size_t(3 * topk) * hidden, tag);
+
+            // 3) n=18 (> XW_MAX_N=16) sub-chunked expert_matvec2 + down.
+            std::vector<int> e18(kMaxN * topk), s18(kMaxN * topk);
+            for (int i = 0; i < kMaxN * topk; ++i) { e18[size_t(i)] = req_e[size_t(i % 6)]; s18[size_t(i)] = sl[size_t(i % 6)]; }
+            dids_ref.put(e18); dids_got.put(s18);
+            ref_m[0].fmt->expert_matvec2(ref_m[0], ref_m[1], dx.p, dgu_ref.p, dgu_ref.p + gu_off, ff, dids_ref.p, kMaxN, topk, st);
+            g.fmt->expert_matvec2(g, u, dx.p, dgu_got.p, dgu_got.p + gu_off, ff, dids_got.p, kMaxN, topk, st);
+            ref_m[2].fmt->expert_matvec(ref_m[2], da.p, ddn_ref.p, hidden, dids_ref.p, kMaxN, topk, true, st);
+            d.fmt->expert_matvec(d, da.p, ddn_got.p, hidden, dids_got.p, kMaxN, topk, true, st);
+            check(cudaStreamSynchronize(st));
+            cmp_bf16(dgu_ref, dgu_got, 0, size_t(kMaxN * topk) * ff, tag);
+            cmp_bf16(dgu_ref, dgu_got, gu_off, size_t(kMaxN * topk) * ff, tag);
+            cmp_bf16(ddn_ref, ddn_got, 0, size_t(kMaxN * topk) * hidden, tag);
+
+            // 4) Grouped expert_gemm: both gate (rows=256 cuBLAS) and down (rows=512 pmoe) + empty counts guard.
+            constexpr int cap_g = 4;
+            std::vector<int> rc(experts, 0), rg(experts * cap_g, 0), gc(slots, 0), gg(slots * cap_g, 0);
+            for (int a = 0; a < 6; ++a) {
+                const int re = req_e[size_t(a)], gs = sl[size_t(a)];
+                rg[size_t(re) * cap_g + size_t(rc[size_t(re)]++)] = a;
+                gg[size_t(gs) * cap_g + size_t(gc[size_t(gs)]++)] = a;
+            }
+            Device<int> drc(experts), drg(experts * cap_g), dgc(slots), dgg(slots * cap_g), dzero(slots);
+            drc.put(rc); drg.put(rg); dgc.put(gc); dgg.put(gg); dzero.put(std::vector<int>(slots, 0));
+            require(g.fmt->expert_gemm(g, dx.p, dgu_got.p, ff, dzero.p, dgg.p, cap_g, slots, topk, false, st),
+                    "X3 uniform expert_gemm empty counts guard");
+            require(ref_m[0].fmt->expert_gemm(ref_m[0], dx.p, dgu_ref.p, ff, drc.p, drg.p, cap_g, experts, topk, false, st) &&
+                    g.fmt->expert_gemm(g, dx.p, dgu_got.p, ff, dgc.p, dgg.p, cap_g, slots, topk, false, st),
+                    "X3 gate expert_gemm (cuBLAS path)");
+            require(ref_m[2].fmt->expert_gemm(ref_m[2], da.p, ddn_ref.p, hidden, drc.p, drg.p, cap_g, experts, 1, true, st) &&
+                    d.fmt->expert_gemm(d, da.p, ddn_got.p, hidden, dgc.p, dgg.p, cap_g, slots, 1, true, st),
+                    "X3 down expert_gemm (pmoe path)");
+            check(cudaStreamSynchronize(st));
+            cmp_bf16(dgu_ref, dgu_got, 0, size_t(6) * ff, tag);
+            cmp_bf16(ddn_ref, ddn_got, 0, size_t(6) * hidden, tag);
+        };
+
+        // Direct streamed MixedExpertCache (no host tier, loader pipeline ON).
+        {
+            MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(256) << 20, src, st);
+            cache.set_miss_stream(ms);
+            cache.set_loader_miss_pipeline(true);
+            verify_cache(cache, "X3 streamed uniform bank differs from dense reference");
+        }
+        // HostExpertTier-backed MixedExpertCache (load_into strips X3Record into pinned tier, validate_prepacked).
+        {
+            const size_t slot_total = 2 * gu_body + dn_body;
+            const size_t tier_bytes = size_t(layers * experts) * slot_total;
+            char * tier_mem = nullptr;
+            check(cudaMallocHost(reinterpret_cast<void **>(&tier_mem), tier_bytes));
+            try {
+                HostExpertTier tier(layers, experts, {slot_total, slot_total}, tier_mem, tier_bytes,
+                    [&](int l, int e, char * dst) {
+                        size_t off = 0;
+                        for (int p = 0; p < 3; ++p) {
+                            const int rows = p == 2 ? hidden : ff, cols = p == 2 ? ff : hidden;
+                            const size_t sb = p == 2 ? dn_body : gu_body;
+                            const auto & r = raw[size_t(l * experts + e)][size_t(p)];
+                            Mat out{};
+                            require(wf->load_into(r.data(), r.size(), rows, cols, dst + off, sb, nullptr, 0, out),
+                                    "X3 host tier load_into failed");
+                            off += sb;
+                        }
+                    }, 2);
+                MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(256) << 20, src, st);
+                cache.set_miss_stream(ms);
+                cache.set_host_tier(&tier, false, false);
+                verify_cache(cache, "X3 host-tier uniform bank differs from dense reference");
+                require(tier.stats().loads > 0, "X3 host tier did not serve experts");
+                cache.set_miss_stream(nullptr);
+            } catch (...) {
+                cudaFreeHost(tier_mem);
+                throw;
+            }
+            check(cudaFreeHost(tier_mem));
+        }
+        cleanup();
+    } catch (...) {
+        cleanup();
+        cudaStreamDestroy(ms);
+        cudaStreamDestroy(st);
+        throw;
+    }
+    check(cudaStreamDestroy(ms));
+    check(cudaStreamDestroy(st));
+    std::puts("X3 streamed uniform expert bank (load_into, matvec/matvec2/sub-chunk, cuBLAS+pmoe gemm, host tier) PASS");
+}
+
+int main() { try { run_loader_pipeline(); run_small_miss_early_dma(); run_gpu_repack_pipeline(); run_x3_streamed_bank(); run(); return 0; } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; } }

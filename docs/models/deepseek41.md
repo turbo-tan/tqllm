@@ -1,12 +1,13 @@
 # DeepSeek-V4.1 (`deepseek41`)
 
-The experimental CUDA engine targets the text path of DeepSeek-V4.1-Flash-1017 with the Unsloth
-`UD-IQ1_S` GGUF. The `ds41-ref` tool runs a separate CPU reference on the same weights and token IDs.
+The experimental CUDA engine targets the text path of DeepSeek-V4.1-Flash-1017 from either the Unsloth
+`UD-IQ1_S` GGUF or a Hugging Face EXL3 checkpoint folder (`config.json` + safetensors shards +
+`ngram_embedding.safetensors`). The `ds41-ref` tool runs a separate CPU reference on GGUF weights and token IDs.
 
 ## CUDA bring-up
 
-Pass the first GGUF shard and keep all five shards together. For a two-GPU run, use one `tqserve`
-process per GPU. Rank 0 serves HTTP; rank 1 follows rank 0:
+Pass either the first GGUF shard (keeping all shards together) or an EXL3 checkpoint folder directory to `--model`.
+For a two-GPU run, use one `tqserve` process per GPU. Rank 0 serves HTTP; rank 1 follows rank 0:
 
 ```bash
 # Terminal 1
@@ -20,7 +21,7 @@ CUDA_VISIBLE_DEVICES=1 tqserve --model "$MODEL" --context 4096 --np 1 \
 
 By default the ranks choose the layer split from available VRAM. To put the first 22 layers on rank 0
 and the remaining 18 on rank 1, add `--split-at 22` to both commands. The engine sizes expert banks from
-free VRAM and reads missing expert slices from the GGUF shards. Engram is read row by row.
+free VRAM and reads missing expert slices from the GGUF or EXL3 shards. Engram is read row by row.
 
 The engine serves one slot (`--np 1`). It honours the client's `temperature`, `top_p`, `top_k`, `seed` and the
 repeat / frequency / presence penalties; with `temperature: 0` it is greedy and ignores the penalties. SuffixCopy
@@ -33,9 +34,12 @@ last split rank alongside `output.weight` and layers 37-39; only the last rank o
 `--split layer` mode all ranks must pass the same `-md` value. Its VRAM footprint and lowest tapped layer are accounted
 for automatically by `--split layer`, and confidence truncation is configured via `TQLLM_DS41_DSPARK_CONF` (`auto` =
 0.65 on partial-VRAM expert banks / 0.25 on full-VRAM banks, `0` / `off` = accept all slots, or explicit `0..1`).
-Routed experts of the target model are IQ1_S or IQ2_XXS (F32 or MXFP4 for a whole layer); another type is refused at
-load. They run int8-activation GEMMs, so `--exact on` logs that this engine has no exact path. Full EXL3 target-model
-loading and vision are outside this milestone.
+Routed experts of the target model support IQ1_S, IQ2_XXS, and streamed uniform EXL3 (`GGML_X3`) banks (or F32 / MXFP4
+for a whole layer); another type is refused at load. An EXL3 checkpoint folder can serve both the target model and its
+bundled `mtp.0..2` DSpark drafter (`--model <folder> -md <folder>`), reading `ngram_embedding.safetensors` row by row
+on demand and streaming cold experts through the elastic pinned host tier. Neither the GGUF nor EXL3 CUDA path has a
+bit-exact reference path yet (GGUF routed experts run int8-activation MMQ, and EXL3 weights use quantized trellis kernels),
+so `--exact on` logs that this engine has no exact path. Vision is outside this milestone.
 Chunked and incremental inference can round differently. The CUDA engine has not passed the release coherence gate.
 
 When a long prompt needs more memory than is free, the prefill lends expert banks: lent layers compute on a small

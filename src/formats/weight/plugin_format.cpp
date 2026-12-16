@@ -127,7 +127,10 @@ struct PluginPatch final : WeightFormat {
     }
     void expert_matvec2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
                         int rows, const int * ids, int n, int topk, cudaStream_t s) const override {
-        base->expert_matvec2(a, b, x, ya, yb, rows, ids, n, topk, s);
+        Mat pa = a, pb = b;
+        if (pa.fmt == this) pa.fmt = base.get();
+        if (pb.fmt == this) pb.fmt = base.get();
+        base->expert_matvec2(pa, pb, x, ya, yb, rows, ids, n, topk, s);
     }
     int u4h_id() const override { return base->u4h_id(); }
     int expert_kernel_id() const override { return base->expert_kernel_id(); }

@@ -326,7 +326,12 @@ void ds41_validate_schema(const GgufFile & g, const Ds41Config & c) {
         require_tensor(g, p + "attn_q_b.weight", {qr, nh * D});
         require_tensor(g, p + "attn_kv.weight", {H, D});
         require_tensor(g, p + "attn_kv_a_norm.weight", {D});
-        require_tensor(g, p + "attn_output_a.weight", {nh * D / og, orank, og}, /*allow_2d_3d_equiv=*/true);
+        if (g.tensors.count(p + "attn_output_a.slice.0.weight")) {
+            for (uint64_t gr = 0; gr < og; ++gr)
+                require_tensor(g, p + "attn_output_a.slice." + std::to_string(gr) + ".weight", {nh * D / og, orank});
+        } else {
+            require_tensor(g, p + "attn_output_a.weight", {nh * D / og, orank, og}, /*allow_2d_3d_equiv=*/true);
+        }
         require_tensor(g, p + "attn_output_b.weight", {og * orank, H});
 
         require_tensor(g, p + "hc_attn_fn.weight", {hc_dim, hc_mix});

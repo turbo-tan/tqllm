@@ -13,7 +13,8 @@
 namespace tqllm {
 namespace x3 {
 
-struct XwList;   // window.hpp
+struct XwBank;   // window.hpp
+struct XwList;
 struct XwMoeList;
 
 // One codec row: metadata plus the launch entry points for one (codec, words) pair.
@@ -61,7 +62,7 @@ struct X3Codec {
 // Verify blocks: one part per distinct expert with all n columns; aindex[u * n + t] = the assignment of token t routed
 // to part u (-1 for none), which the out launch uses to write y [assignment][rows] directly and, for a per-slot input
 // (the down projection), which had_in uses to read the assignment's row of x: no staged per-part copy.
-void x3_moe_build_dedup(const int* ids, int n, int topk, const void* bank, int rows, int cols, int kparts, int ncodec,
+void x3_moe_build_dedup(const int* ids, int n, int topk, const XwBank& bank, int rows, int cols, int kparts, int ncodec,
                         const half* x, bool per_slot_input, half* A, float* P, int* aindex, XwMoeList* lists,
                         cudaStream_t stream);
 
@@ -69,19 +70,18 @@ void x3_moe_build_dedup(const int* ids, int n, int topk, const void* bank, int r
 void x3_moe_gather(const half* x, const int* group, int count, int topk, bool per_slot_input, int cols, half* out,
                    cudaStream_t stream);
 void x3_moe_scatter(const float* in, const int* group, int count, int rows, __nv_bfloat16* y, cudaStream_t stream);
-void x3_moe_scatter_bf16(const __nv_bfloat16* in, const int* group, int count, int rows, __nv_bfloat16* y, cudaStream_t stream);
 
 // The same pass over the routing for gate and up together (two banks, one codec index space, the caller's two outputs in
 // one allocation `up_base` = yb - ya elements apart): two parts per routed slot / distinct expert, A / P slot 2u + m.
-void x3_moe_build2(const int* ids, int count, int topk, const void* bankA, const void* bankB, int rows, int cols,
+void x3_moe_build2(const int* ids, int count, int topk, const XwBank& bankA, const XwBank& bankB, int rows, int cols,
                    int kparts, int ncodec, const half* x, int up_base, half* A, float* P, XwMoeList* lists,
                    cudaStream_t stream);
-void x3_moe_build_dedup2(const int* ids, int n, int topk, const void* bankA, const void* bankB, int rows, int cols,
+void x3_moe_build_dedup2(const int* ids, int n, int topk, const XwBank& bankA, const XwBank& bankB, int rows, int cols,
                          int kparts, int ncodec, const half* x, int up_base, half* A, float* P,
                          int* aindex, XwMoeList* lists, cudaStream_t stream);
 
 // Device bank of routed experts -> one list per codec slot, from the routing ids (count = tokens x top-k).
-void x3_moe_build(const int* ids, int count, int topk, bool per_slot_input, const void* bank, int rows, int cols,
+void x3_moe_build(const int* ids, int count, int topk, bool per_slot_input, const XwBank& bank, int rows, int cols,
                   int kparts, int ncodec, const half* x, half* A, float* P, XwMoeList* lists, cudaStream_t stream);
 
 // The full table (null-terminated count). Defined in dispatch.cu.
@@ -92,7 +92,6 @@ bool x3_window_enabled();
 
 // Element-wise casts the format layer uses to present f32 buffers to the codec entry points.
 void x3_cast_h_f32(const half* src, float* dst, int n, cudaStream_t stream);
-void x3_cast_f32_bf16(const float* src, __nv_bfloat16* dst, int n, cudaStream_t stream);
 // dst[t*ld + off + c] = bf16(src[t*part_rows + c]) - a row-part of a row-concatenated matvec output.
 void x3_copy_f32_bf16_strided(const float* src, __nv_bfloat16* dst, int part_rows, int ld, int off, int n,
                               cudaStream_t stream);

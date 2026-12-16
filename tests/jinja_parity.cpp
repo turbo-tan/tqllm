@@ -37,6 +37,56 @@ int main(int argc, char ** argv) {
         const std::string got = t.render(msgs, nullptr, false, nullptr);
         if (got != "user:new:old") { std::fprintf(stderr, "dict copy and override: got %s\n", got.c_str()); return 1; }
     }
+    {  // **kwargs / *args unpacking (calls, filters, tests, call blocks) + chained comparisons + error checks
+        tqserve::JinjaTemplate t(R"({% set d = namespace(v={}) -%}
+{%- for k, v in messages[0].items() if k != "skip" -%}{%- set d.v = dict(d.v, **{k: v}) -%}{%- endfor -%}
+{%- set ok = 1 <= d.v.n <= 100 and not (1 <= d.v.hi <= 100) and not (1 <= d.v.lo <= 100) -%}
+{%- set eq_chain = (1 <= 2 == True) -%}
+{%- set sc = (0 > 1 > (1 / 0)) -%}
+{%- set opts = {"sort_keys": true, "separators": [",", ":"]} -%}
+{%- set in_ok = ("a" in "ab" in "abc") -%}
+{%- macro wrap(p, q=0) -%}[{{ p }}:{{ q }}:{{ caller() }}]{%- endmacro -%}
+{%- set cw = namespace(s="") -%}
+{%- set kw = {"q": 7} -%}
+{%- set pa = ["hi"] -%}
+{%- call wrap(*pa, **kw) -%}ok{%- endcall -%}|{{ d.v | tojson(**opts) }}:{{ ok }}:{{ eq_chain }}:{{ sc }}:{{ in_ok }}:{{ 5 is in(*[[1, 5, 9]]) }})");
+        const auto msgs = tqllm::parse_json(R"([{"n":50,"hi":101,"lo":0,"skip":"x"}])");
+        const std::string got = t.render(msgs, nullptr, false, nullptr);
+        if (got != R"([hi:7:ok]|{"hi":101,"lo":0,"n":50}:True:False:False:True:True)") {
+            std::fprintf(stderr, "kwargs unpack + chained cmp: got %s\n", got.c_str());
+            return 1;
+        }
+        // Single evaluation of middle operand in chained comparison:
+        {
+            tqserve::JinjaTemplate tm(R"({% set c = namespace(n=0) -%}
+{%- macro bump() -%}{%- set c.n = c.n + 1 -%}5{%- endmacro -%}
+{%- set r = 1 <= (bump() | int) <= 9 -%}{{ r }}:{{ c.n }})");
+            const auto em = tqllm::parse_json("[]");
+            const std::string g = tm.render(em, nullptr, false, nullptr);
+            if (g != "True:1") { std::fprintf(stderr, "chained cmp single-eval: got %s\n", g.c_str()); return 1; }
+        }
+        // Error checks: duplicate kwargs, non-object **, non-string ** key, non-array *, positional/* after **
+        const char * bad_tpls[] = {
+            R"({{ dict(a=1, **{"a": 2}) }})",
+            R"({{ dict(**{"a": 1}, **{"a": 2}) }})",
+            R"({{ dict(**[1, 2]) }})",
+            R"({{ dict(**{1: "a"}) }})",
+            R"({{ range(*5) }})",
+            R"({{ dict(**{"a": 1}, 2) }})",
+            R"({{ dict(a=1, *[2]) }})",
+        };
+        const auto em = tqllm::parse_json("[]");
+        for (const char * src : bad_tpls) {
+            bool threw = false;
+            try {
+                tqserve::JinjaTemplate bt(src);
+                (void) bt.render(em, nullptr, false, nullptr);
+            } catch (const std::exception &) {
+                threw = true;
+            }
+            if (!threw) { std::fprintf(stderr, "expected Jinja error for: %s\n", src); return 1; }
+        }
+    }
     {  // tojson(sort_keys=true) (Inkling-2's tool_declare): keys sorted at every level, compact separators
         tqserve::JinjaTemplate t(R"({{- tools | tojson(sort_keys=true, separators=(",", ":")) -}})");
         const auto tools = tqllm::parse_json(R"([{"z":1,"a":{"y":2,"b":3}}])");

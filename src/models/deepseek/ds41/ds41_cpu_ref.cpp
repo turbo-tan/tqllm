@@ -539,7 +539,16 @@ void Ds41CpuRef::proj_output_lora(int layer, float * o, size_t T, std::vector<fl
         fp8_round_rows(o, T * og, g_in);
     }
 
-    const auto wo_a = load_tensor_f32(p + "attn_output_a.weight");
+    std::vector<float> wo_a;
+    if (g_.tensors.count(p + "attn_output_a.slice.0.weight")) {
+        wo_a.resize(og * orank * g_in);
+        for (size_t g = 0; g < og; ++g) {
+            const auto sl = load_tensor_f32(p + "attn_output_a.slice." + std::to_string(g) + ".weight");
+            std::copy(sl.begin(), sl.end(), wo_a.begin() + static_cast<ptrdiff_t>(g * orank * g_in));
+        }
+    } else {
+        wo_a = load_tensor_f32(p + "attn_output_a.weight");
+    }
     const auto wo_b = load_tensor_f32(p + "attn_output_b.weight");
     std::vector<float> o_mid(T * og * orank);
     for (size_t t = 0; t < T; ++t) {

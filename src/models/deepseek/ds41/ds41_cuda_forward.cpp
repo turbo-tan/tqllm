@@ -364,9 +364,20 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
                             ? int(std::min<size_t>(input_half_elems / size_t(att_stride),
                                                    size_t(std::numeric_limits<int>::max() / att_stride)))
                             : 0;
-    const bool has_quant_oa = groups > 1 && w.oa.mat.fmt != nullptr;
-    const bool all_quant_oa = has_quant_oa;
-    const int oa_max_mv = has_quant_oa ? w.oa.mat.fmt->max_matvec_cols() : 0;
+    bool has_quant_oa = false, all_quant_oa = (groups > 1);
+    int oa_max_mv = std::numeric_limits<int>::max();
+    if (groups > 1) {
+        for (int group = 0; group < groups; ++group) {
+            const Mat &gm = w.oa.groups[size_t(group)];
+            if (gm.fmt) {
+                has_quant_oa = true;
+                oa_max_mv = std::min(oa_max_mv, gm.fmt->max_matvec_cols());
+            } else {
+                all_quant_oa = false;
+            }
+        }
+        if (!has_quant_oa) oa_max_mv = 0;
+    }
     if (groups == 1) {
         if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
         if (oa_dq && oa_dq[0] && w.oa.mat.fmt) project_with_half_weights(w.oa.mat, oa_dq[0], att, mid, n);
@@ -385,6 +396,12 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
         else common::f32_to_half(att, input_half, n * heads * D, s());
         if (!w.oa.mat.fmt->grouped_matvec_f32_dedup(w.oa.mat, input_half, mid, groups, rank, o_group_dmaps[size_t(n)], s()))
             throw std::logic_error("deepseek41: batched grouped attention output projection unexpectedly unsupported");
+    } else if (n == 1 && all_quant_oa && oa_max_mv >= 1 && size_t(heads) * size_t(D) <= input_half_elems) {
+        if (reference_quant) ds41_fp8_round_to_half(att, input_half, groups, width, s());
+        else common::f32_to_half(att, input_half, heads * D, s());
+        for (int group = 0; group < groups; ++group)
+            project_half(w.oa.groups[size_t(group)], att + size_t(group) * width,
+                         input_half + size_t(group) * width, mid + size_t(group) * rank);
     } else if (n > 1 && oa_step >= 1 && (!has_quant_oa || n > oa_max_mv)) {
         // Strided direct cuBLAS GEMM on att -> mid: avoids 8x gather_cols, 8x scatter_cols, and 7x f32_to_half.
         const bool fused_fp8 = reference_quant && all_quant_oa;
@@ -545,17 +562,18 @@ void Ds41Cuda::partition_decode_slots(const std::vector<int> &slots, const std::
     }
 }
 
-void Ds41Cuda::project_decode_experts(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
-                                      const int *slot_ids, int count, float limit, __nv_bfloat16 *out_b) {
+void Ds41Cuda::project_experts(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
+                               const int *slot_ids, int n, int topk, float limit, __nv_bfloat16 *out_b) {
     const int F = cfg.ff_exp, H = cfg.hidden;
-    if (g.fmt && g.fmt == u.fmt && (g.fmt->has_expert_matvec2() || g.fmt->expert_kernel_id() >= 0)) {
-        g.fmt->expert_matvec2(g, u, xh, gate_b, up_b, F, slot_ids, 1, count, s());
+    if (g.fmt && g.fmt->can_expert_matvec2(g, u, F)) {
+        g.fmt->expert_matvec2(g, u, xh, gate_b, up_b, F, slot_ids, n, topk, s());
     } else {
-        g.fmt->expert_matvec(g, xh, gate_b, F, slot_ids, 1, count, false, s());
-        u.fmt->expert_matvec(u, xh, up_b, F, slot_ids, 1, count, false, s());
+        g.fmt->expert_matvec(g, xh, gate_b, F, slot_ids, n, topk, false, s());
+        u.fmt->expert_matvec(u, xh, up_b, F, slot_ids, n, topk, false, s());
     }
-    moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, count * F, limit, s());
-    d.fmt->expert_matvec(d, expert_act, out_b, H, slot_ids, 1, count, true, s());
+    const int elements = n * topk * F;
+    if (elements > 0) moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, elements, limit, s());
+    d.fmt->expert_matvec(d, expert_act, out_b, H, slot_ids, n, topk, true, s());
 }
 
 void Ds41Cuda::seed_route_trace(uint32_t pos) noexcept {
@@ -672,7 +690,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
             ds41_check(cudaMemcpyAsync(decode_asg_ids, asg_buf, size_t(K) * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading split expert assignment IDs");
             auto run_split = [&](int offset, int count) {
-                project_decode_experts(g, u, d, xh, expert_ids + offset, count, limit, decode_tmp_b);
+                project_experts(g, u, d, xh, expert_ids + offset, 1, count, limit, decode_tmp_b);
                 ds41_scatter_rows_bf16(decode_tmp_b, decode_asg_ids + offset, down_b, count, H, s());
             };
             run_split(0, n_hit);
@@ -686,7 +704,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
                                       cudaMemcpyHostToDevice, s()), "uploading expert slot IDs");
             if (n_miss > 0) bank->wait_misses();
             lap(Ds41Prof::load);
-            project_decode_experts(g, u, d, xh, expert_ids, K, limit, down_b);
+            project_experts(g, u, d, xh, expert_ids, 1, K, limit, down_b);
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             lap(Ds41Prof::expert);
         }
@@ -746,11 +764,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
         bank->wait_misses();
         lap(Ds41Prof::load);
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
-        g.fmt->expert_matvec(g, expert_input + size_t(first) * H, gate_b, F, wave_ids, count, K, false, s());
-        u.fmt->expert_matvec(u, expert_input + size_t(first) * H, up_b, F, wave_ids, count, K, false, s());
-        const int elements = count * K * F;
-        if (elements > 0) moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, elements, limit, s());
-        d.fmt->expert_matvec(d, expert_act, down_b, H, wave_ids, count, K, true, s());
+        project_experts(g, u, d, expert_input + size_t(first) * H, wave_ids, count, K, limit, down_b);
         moe_common::moe_sum(down_b, route_weights + first * K, shared_output ? shared_output + size_t(first) * H : nullptr,
                             y + size_t(first) * H, K, H, s(), count);
         lap(Ds41Prof::expert);

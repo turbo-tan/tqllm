@@ -16,6 +16,7 @@
 
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,7 @@ struct HfBlockOrder { std::vector<uint32_t> order; uint64_t block = 0, offset = 
 class HfFolder {
 public:
     explicit HfFolder(const std::string & path, const fitq::File * fitq = nullptr);
+    ~HfFolder();
     HfFolder(const HfFolder &) = delete;  // cfg_ points into root_
     HfFolder & operator=(const HfFolder &) = delete;
     const std::filesystem::path & dir() const { return dir_; }
@@ -45,8 +47,9 @@ public:
     // The same with blocks of rows (or columns) in a new order (an exl3 matrix: blocks of 128 rows / columns, the Hadamard
     // blocks, so the reordered matrix is exact; a stored BF16 / F16 / F32 matrix: any block).
     GgufTensor matrix(const std::string & module, const HfBlockOrder & rows, const HfBlockOrder & cols) const;
-    // Routed experts: one tensor [cols, rows, experts] with one part per module (every module the same shape).
-    GgufTensor stack(const std::vector<std::string> & modules) const;
+    // Routed experts: one tensor [cols, rows, experts] with one part per module (every module the same shape;
+    // when require_uniform is true, every expert must also share the same trellis width / byte size for uniform banks).
+    GgufTensor stack(const std::vector<std::string> & modules, bool require_uniform = false) const;
     // A 1-D weight as F32; plus_one stores 1 + w (the engine's norms are plain x * w).
     GgufTensor norm(const std::string & tensor, bool plus_one) const;
     // A tensor stored as is (BF16 / F16 / F32), the engine type from its dtype.
@@ -76,11 +79,14 @@ public:
     void tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, const fitq::File * fitq = nullptr) const;
 
 private:
+    struct ShardMaps;
+    std::shared_ptr<ShardMaps> shard_maps() const;
     std::filesystem::path dir_;
     std::string config_text_;
     Json root_;
     const Json * cfg_ = nullptr;
     std::map<std::string, SafeTensor> index_;
+    mutable std::shared_ptr<ShardMaps> shard_maps_;
 };
 
 // The HF value conversion also applies to exact FITQ tensors stored as byte ranges.

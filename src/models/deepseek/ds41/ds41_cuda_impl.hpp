@@ -187,6 +187,8 @@ class Ds41Dspark;
 const float *ds41_load_vec_f32(const GgufFile &g, const std::string &name, const Upload &put);
 Ds41Matrix ds41_load_matrix(const GgufFile &g, const std::string &name, int groups, bool allow_tile_dense,
                             const Upload &put, cudaStream_t stream, const char *err_prefix);
+Ds41Matrix ds41_load_grouped_matrix(const GgufFile &g, const std::string &prefix, int groups, bool allow_tile_dense,
+                                    const Upload &put, cudaStream_t stream, const char *err_prefix);
 
 struct Ds41Cuda final : Engine {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
@@ -465,8 +467,8 @@ struct Ds41Cuda final : Engine {
     void decode_shared_expert(const Ds41Layer &w, int layer, const __half *xh);
     void partition_decode_slots(const std::vector<int> &slots, const std::vector<uint8_t> &missed,
                                 int *slot_buf, int *asg_buf, int &n_hit, int &n_miss) const;
-    void project_decode_experts(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
-                                const int *slot_ids, int count, float limit, __nv_bfloat16 *out_b);
+    void project_experts(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
+                         const int *slot_ids, int n, int topk, float limit, __nv_bfloat16 *out_b);
     bool can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) const;
     void forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos);
     void moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefill, const __half *x_h = nullptr);

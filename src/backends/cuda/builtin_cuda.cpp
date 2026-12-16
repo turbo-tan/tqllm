@@ -256,7 +256,8 @@ void one_slot(int slots, const char * what) {
 
 void register_builtin_engines() {
     register_engine({"deepseek41", [](const std::filesystem::path &p) {
-                         return p.extension() == ".gguf" && gguf_architecture(p.string()) == "deepseek41";
+                         return (p.extension() == ".gguf" && gguf_architecture(p.string()) == "deepseek41") ||
+                                hf_folder_arch(p.string()) == "deepseek41";
                      }, [](const std::string &m, const std::string &t, uint32_t c, int slots, const EngineOptions &o) {
                          one_slot(slots, "DeepSeek-V4.1");
                          tqllm::require_mma("DeepSeek-V4.1 (CUDA engine)");

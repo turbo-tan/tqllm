@@ -687,7 +687,7 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
         ds41_check(cudaMemcpyAsync(decode_asg_ids, asg_buf, size_t(K) * sizeof(int),
                                   cudaMemcpyHostToDevice, s()), "uploading split expert assignment IDs");
         auto run_split = [&](int offset, int count) {
-            project_decode_experts(g, u, d, expert_input, expert_ids + offset, count, limit, decode_tmp_b);
+            project_experts(g, u, d, expert_input, expert_ids + offset, 1, count, limit, decode_tmp_b);
             ds41_scatter_rows_bf16(decode_tmp_b, decode_asg_ids + offset, down_b, count, H, s());
         };
         run_split(0, n_hit);
@@ -703,7 +703,7 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
         auto moe_body = [&] {
             ds41_check(cudaMemcpyAsync(expert_ids, slot_buf, size_t(K) * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading expert slot IDs");
-            project_decode_experts(g, u, d, expert_input, expert_ids, K, limit, down_b);
+            project_experts(g, u, d, expert_input, expert_ids, 1, K, limit, down_b);
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             ds41_hc_post(y, h, post, comb, h, hc, H, 1, s());
         };
@@ -814,10 +814,7 @@ void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, con
                                   cudaMemcpyHostToDevice, s()), "uploading verify expert slot IDs");
         bank->wait_misses();
         lap(Ds41Prof::load);
-        g.fmt->expert_matvec(g, xh, gate_b, F, expert_ids, n, K, false, s());
-        u.fmt->expert_matvec(u, xh, up_b, F, expert_ids, n, K, false, s());
-        moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, total_asg * F, limit, s());
-        d.fmt->expert_matvec(d, expert_act, down_b, H, expert_ids, n, K, true, s());
+        project_experts(g, u, d, xh, expert_ids, n, K, limit, down_b);
         moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), n);
         lap(Ds41Prof::expert);
         return;
@@ -845,10 +842,7 @@ void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, con
         bank->wait_misses();
         lap(Ds41Prof::load);
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
-        g.fmt->expert_matvec(g, xh + size_t(first) * H, gate_b, F, wave_ids, count, K, false, s());
-        u.fmt->expert_matvec(u, xh + size_t(first) * H, up_b, F, wave_ids, count, K, false, s());
-        if (count * K * F > 0) moe_common::swiglu_clamp_bf16(gate_b, up_b, expert_act, count * K * F, limit, s());
-        d.fmt->expert_matvec(d, expert_act, down_b, H, wave_ids, count, K, true, s());
+        project_experts(g, u, d, xh + size_t(first) * H, wave_ids, count, K, limit, down_b);
         moe_common::moe_sum(down_b, route_weights + first * K,
                             shared_output ? shared_output + size_t(first) * H : nullptr,
                             y + size_t(first) * H, K, H, s(), count);

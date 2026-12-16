@@ -13,13 +13,8 @@ namespace tqllm {
 namespace {
 
 void read_exact(const os::ReadFile & file, void * dst, size_t n, uint64_t off) {
-    auto * p = static_cast<uint8_t *>(dst);
-    size_t done = 0;
-    while (done < n) {
-        const int64_t r = file.read_at(p + done, n - done, off + done);
-        if (r <= 0) throw std::runtime_error("ds41: positioned read failed or hit EOF");
-        done += static_cast<size_t>(r);
-    }
+    if (file.read_at(dst, n, off) != int64_t(n))
+        throw std::runtime_error("ds41: positioned read failed or hit EOF");
 }
 
 float round_bf16(float x) {
@@ -31,6 +26,10 @@ float round_bf16(float x) {
     float y;
     std::memcpy(&y, &u, sizeof(y));
     return y;
+}
+
+void round_bf16_buf(float * dst, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = round_bf16(dst[i]);
 }
 
 }  // namespace
@@ -158,16 +157,16 @@ void Ds41RowReader::gather_f32(const int64_t * rows, size_t count, float * dst, 
             valid_pos.push_back(i);
         }
         if (!valid_rows.empty()) {
-            std::vector<float> tmp(valid_rows.size() * static_cast<size_t>(cols_));
-            gather_(valid_rows, tmp.data());
-            for (size_t k = 0; k < valid_pos.size(); ++k) {
-                float * out = dst + valid_pos[k] * static_cast<size_t>(cols_);
-                const float * src = tmp.data() + k * static_cast<size_t>(cols_);
-                if (bf16_round) {
-                    for (int j = 0; j < cols_; ++j) out[j] = round_bf16(src[j]);
-                } else {
-                    std::memcpy(out, src, static_cast<size_t>(cols_) * sizeof(float));
-                }
+            const size_t cols = static_cast<size_t>(cols_);
+            if (valid_rows.size() == count) {
+                gather_(valid_rows, dst);
+                if (bf16_round) round_bf16_buf(dst, count * cols);
+            } else {
+                std::vector<float> tmp(valid_rows.size() * cols);
+                gather_(valid_rows, tmp.data());
+                if (bf16_round) round_bf16_buf(tmp.data(), tmp.size());
+                for (size_t k = 0; k < valid_pos.size(); ++k)
+                    std::memcpy(dst + valid_pos[k] * cols, tmp.data() + k * cols, cols * sizeof(float));
             }
         }
         return;
@@ -196,9 +195,7 @@ void Ds41RowReader::gather_f32(const int64_t * rows, size_t count, float * dst, 
         const uint64_t off = base_offset_ + static_cast<uint64_t>(r) * row_bytes_;
         read_exact(*file_, raw_ptr, static_cast<size_t>(row_bytes_), off);
         dequantize_host_rows(type_, raw_ptr, dst, 1, cols_);
-        if (bf16_round) {
-            for (int j = 0; j < cols_; ++j) dst[j] = round_bf16(dst[j]);
-        }
+        if (bf16_round) round_bf16_buf(dst, static_cast<size_t>(cols_));
         return;
     }
 
@@ -225,9 +222,7 @@ void Ds41RowReader::gather_f32(const int64_t * rows, size_t count, float * dst, 
             const uint64_t off = base_offset_ + static_cast<uint64_t>(r) * row_bytes_;
             read_exact(*file_, raw.data(), static_cast<size_t>(row_bytes_), off);
             dequantize_host_rows(type_, raw.data(), out, 1, cols_);
-            if (bf16_round) {
-                for (int j = 0; j < cols_; ++j) out[j] = round_bf16(out[j]);
-            }
+            if (bf16_round) round_bf16_buf(out, static_cast<size_t>(cols_));
             prev_r = r;
             prev_out = out;
         }

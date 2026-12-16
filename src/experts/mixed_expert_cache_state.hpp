@@ -555,6 +555,7 @@ struct MixedExpertCache::State {
             size_t slot = 0;
             if (format->expert_slot_layout(sample[p].type, rows, cols, sample[p].bytes.size, slot)) {
                 format->check_expert_support();
+                format->warm_expert_bank(rows, cols);
                 if (!slot || slot > budget / capacity || slot > UINT32_MAX)
                     throw std::invalid_argument("mixed cache: expert bank stride exceeds budget or layout limit");
                 bank->stride[p] = slot;

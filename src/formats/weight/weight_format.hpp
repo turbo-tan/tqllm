@@ -262,6 +262,8 @@ struct WeightFormat {
     virtual void validate_expert_slot(const char * /*slot*/, size_t /*bytes*/, int /*rows*/, int /*cols*/) const;
     // Throws a format-owned diagnostic when routed experts are unsupported on this GPU (AGENTS.md rule 14).
     virtual void check_expert_support() const;
+    // Pre-warms format-owned routed-expert scratch for (rows, cols) on the current GPU outside graph capture.
+    virtual void warm_expert_bank(int /*rows*/, int /*cols*/) const {}
     // Row blocks of a composite matrix (non-null only for composite_format); each is a matrix of its own format.
     virtual const std::vector<Mat> * parts() const { return nullptr; }
 };

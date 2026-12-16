@@ -103,15 +103,8 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
         w.kv = load_mat(p + "attn_kv.weight");
         w.kv_norm = load_vec(p + "attn_kv_a_norm.weight");
         w.sinks = load_vec(p + "attn_sinks.weight");
-        if (g.tensors.count(p + "attn_output_a.slice.0.weight")) {
-            for (int gr = 0; gr < cfg_.o_groups; ++gr) {
-                auto sl = load_mat(p + "attn_output_a.slice." + std::to_string(gr) + ".weight");
-                w.oa.groups.push_back(sl.mat);
-            }
-            w.oa.mat = w.oa.groups.front();
-        } else {
-            w.oa = load_mat(p + "attn_output_a.weight", cfg_.o_groups);
-        }
+        w.oa = ds41_load_grouped_matrix(g, p + "attn_output_a", cfg_.o_groups, /*allow_tile_dense=*/true,
+                                        put, stream_, "deepseek41 dspark");
         w.ob = load_mat(p + "attn_output_b.weight");
         w.router = load_mat(p + "ffn_gate_inp.weight");
         w.router_bias = load_vec(p + "exp_probs_b.bias");
