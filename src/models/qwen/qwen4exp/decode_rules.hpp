@@ -1676,7 +1676,7 @@ inline bool tile_expert_banks(bool mma_m16n8) { return mma_m16n8; }
 // Auto KV for one long sequence on a discrete card: the most exact format whose context state fits on the device beside
 // every expert bank. When none fits, BF16 with the K/V in host memory (2.1.2): a lossy device K/V that still borrows expert
 // banks halved decode after a 105K prompt on a 3090 (UD-IQ4_XS, qsa-q8q4: 196 -> 97 tok/s) and changed the output.
-enum class AutoKv { Bf16, Q8, Q8Q4, Bf16Host };
+enum class AutoKv { Bf16, Q8, Q8Q4, Bf16Host, Q8Borrow };  // Q8Borrow: device qsa-q8, long prompts borrow banks
 inline AutoKv pick_auto_kv(size_t headroom, size_t need_bf16, size_t need_q8, size_t need_q8q4) {
     if (need_bf16 <= headroom) return AutoKv::Bf16;
     if (need_q8 <= headroom) return AutoKv::Q8;
@@ -1686,10 +1686,15 @@ inline AutoKv pick_auto_kv(size_t headroom, size_t need_bf16, size_t need_q8, si
 // On 16 GB cards where all experts fit (e.g. REAP-128E: ~5.9 GiB banks) and context >= 256K, full-context K/V overflows
 // device VRAM onto host VMM pages: qsa-q8q4 + host_kv keeps all 128/128 banks resident while cutting 1M host-K/V RAM and
 // PCIe gather traffic by 2.46x (8.1 GiB vs 20.0 GiB BF16).
+// A discrete card that holds every bank plus the working room (decode reserve + MTP bank) but not a full context beside
+// them (a 3090 that also drives the display: ~1.5 GB less free): device qsa-q8 whose long prompts borrow banks beats
+// BF16 host K/V, whose host gather keeps decode graphs from capturing (.188 3090, UD-IQ4_XS + DFlash2, 140K context,
+// ad3767b30, 12-16: coding 334 -> 626 tok/s; 100K prompt 121 -> 187; short after it 108 -> 173; passkeys 3/3 both).
 inline AutoKv pick_auto_kv_long(size_t headroom, size_t need_bf16, size_t need_q8, size_t need_q8q4,
-                                bool small_card, int context, bool all_experts_fit) {
+                                bool small_card, int context, bool all_experts_fit, bool banks_fit_working = false) {
     const AutoKv base = pick_auto_kv(headroom, need_bf16, need_q8, need_q8q4);
     if (base == AutoKv::Bf16Host && small_card && all_experts_fit && context >= 262144) return AutoKv::Q8Q4;
+    if (base == AutoKv::Bf16Host && !small_card && banks_fit_working && context <= 262144) return AutoKv::Q8Borrow;
     return base;
 }
 // Map CLI / TQFN_KV names (including llama.cpp / --list-kv aliases) onto Flash-Next's QSA-capable KV formats.
