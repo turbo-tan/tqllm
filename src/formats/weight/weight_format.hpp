@@ -203,6 +203,10 @@ struct WeightFormat {
     // two stacked matrices of this format (gate, up) over the same device IDs in one launch; per row expert_matvec.
     // Virtual: a format with its own paired expert path (x3) runs both matrices with one build and one launch set.
     virtual bool has_expert_matvec2() const { return u4h_id() >= 0; }
+    // True when `a` and `b` can be paired into a single expert_matvec2() launch for `rows` output rows per expert.
+    virtual bool can_expert_matvec2(const Mat & a, const Mat & b, int /*rows*/) const {
+        return has_expert_matvec2() && a.fmt == this && b.fmt == this && a.cols == b.cols;
+    }
     virtual void expert_matvec2(const Mat &, const Mat &, const __half *, __nv_bfloat16 *, __nv_bfloat16 *, int rows, const int * ids, int n,
                                 int topk, cudaStream_t) const;
     virtual bool has_expert_matvec2_swiglu() const;

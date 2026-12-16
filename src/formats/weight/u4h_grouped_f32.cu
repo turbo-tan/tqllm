@@ -16,17 +16,23 @@ bool check_grouped_f32(const Mat & w, int groups, int rows_per_group, const Devi
     if (w.fmt->basis() != Basis::Plain) return false;
     if (w.fmt->max_matvec_cols() < 1) return false;
     const int id = w.fmt->u4h_id();
-    if (id != 6 && id != 7) return false;
+    if (id != 6 && id != 7 && id != 15) return false;
     if (groups <= 0 || groups > 65535 || rows_per_group <= 0 || w.rows <= 0 || w.cols <= 0) return false;
     if ((w.cols % 256) != 0) return false;
     if (int64_t(groups) * int64_t(rows_per_group) != int64_t(w.rows)) return false;
     if (int64_t(groups) * int64_t(w.cols) > int64_t(std::numeric_limits<int>::max())) return false;
-    const size_t expected_row = (id == 7) ? (size_t(w.cols) / 32 * 24) : (size_t(w.cols) / 32 * 20);
-    const size_t expected_aux = (id == 7) ? (size_t(w.cols) / 256 * 20) : (size_t(w.cols) / 256 * 16);
+    const size_t expected_row = (id == 15) ? size_t(w.cols)
+                              : (id == 7)  ? (size_t(w.cols) / 32 * 24)
+                                           : (size_t(w.cols) / 32 * 20);
+    const size_t expected_aux = (id == 15) ? (size_t(w.cols) / 16 * sizeof(__half))
+                              : (id == 7)  ? (size_t(w.cols) / 256 * 20)
+                                           : (size_t(w.cols) / 256 * 16);
     if (w.fmt->row_bytes(w.cols) != expected_row || w.fmt->aux_row_bytes(w.cols) != expected_aux) return false;
     const uintptr_t p_addr = reinterpret_cast<uintptr_t>(w.p);
     const uintptr_t aux_addr = reinterpret_cast<uintptr_t>(w.aux);
-    if (id == 7) {
+    if (id == 15) {
+        if ((p_addr & 15u) != 0 || (aux_addr & 1u) != 0) return false;
+    } else if (id == 7) {
         if ((p_addr & 7u) != 0 || (aux_addr & 3u) != 0) return false;
     } else {
         if ((p_addr & 3u) != 0 || (aux_addr & 15u) != 0) return false;
@@ -95,7 +101,8 @@ bool u4h_grouped_matvec_f32(const Mat & w, const __half * x, float * y,
     const auto * w_ptr = static_cast<const uint8_t *>(w.p);
     const auto * aux_ptr = static_cast<const __half2 *>(w.aux);
     if (id == 6) launch_grouped_f32<6>(w_ptr, aux_ptr, x, y, groups, rows_per_group, w.cols, group_ids, s);
-    else launch_grouped_f32<7>(w_ptr, aux_ptr, x, y, groups, rows_per_group, w.cols, group_ids, s);
+    else if (id == 7) launch_grouped_f32<7>(w_ptr, aux_ptr, x, y, groups, rows_per_group, w.cols, group_ids, s);
+    else launch_grouped_f32<15>(w_ptr, aux_ptr, x, y, groups, rows_per_group, w.cols, group_ids, s);
     return true;
 }
 
@@ -107,7 +114,8 @@ bool u4h_grouped_matvec_f32_dedup(const Mat & w, const __half * x, float * y,
     const auto * w_ptr = static_cast<const uint8_t *>(w.p);
     const auto * aux_ptr = static_cast<const __half2 *>(w.aux);
     if (id == 6) launch_grouped_f32_dedup<6>(w_ptr, aux_ptr, x, y, groups, rows_per_group, w.cols, dmap, s);
-    else launch_grouped_f32_dedup<7>(w_ptr, aux_ptr, x, y, groups, rows_per_group, w.cols, dmap, s);
+    else if (id == 7) launch_grouped_f32_dedup<7>(w_ptr, aux_ptr, x, y, groups, rows_per_group, w.cols, dmap, s);
+    else launch_grouped_f32_dedup<15>(w_ptr, aux_ptr, x, y, groups, rows_per_group, w.cols, dmap, s);
     return true;
 }
 

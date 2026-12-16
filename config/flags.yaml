@@ -43,6 +43,10 @@ flags:
     kind: user
     default: "auto"
     doc: "DeepSeek-V4.1: SuffixCopy context-lookup speculative drafting depth (auto: adaptive up to 6 tokens, 0 / off: disable, 1..7: explicit max draft tokens)"
+  - name: TQLLM_DS41_DSPARK_CONF
+    kind: user
+    default: "auto"
+    doc: "DeepSeek-V4.1: DSpark neural drafter confidence gating (auto: survival policy slot0>=0.65 / cum>=0.48 on partial-VRAM expert banks, 0.25 / 0.15 on full-VRAM banks; 0 / off: accept all draft slots; float in [0.0, 1.0]: explicit per-slot cutoff)"
   - name: TQLLM_DEBUG_DRAFT
     kind: retired
     default: "-"

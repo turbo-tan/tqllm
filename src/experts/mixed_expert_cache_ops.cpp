@@ -625,6 +625,74 @@ void MixedExpertCache::release_bank(int layer) {
     it->second->synced = true;
     s.banks.erase(it);
 }
+void MixedExpertCache::commit_verify_heat(int layer, const int * committed_ids, size_t count, int n_committed) {
+    auto & s = *state_;
+    if (layer < 0 || layer >= s.layers) return;
+    auto & vm = s.verify_misses[size_t(layer)];
+    if (!committed_ids || count == 0 || n_committed <= 0) {
+        vm.clear();
+        return;
+    }
+    const auto it = s.banks.find(layer);
+    if (it == s.banks.end()) {
+        vm.clear();
+        return;
+    }
+    auto & bank = *it->second;
+    const bool use_adaptive = s.adaptive_heat && !host_coherent();
+    if (++s.gen == 0) { std::fill(s.mark.begin(), s.mark.end(), 0u); s.gen = 1; }
+    std::vector<int> uniq;
+    uniq.reserve(count);
+    for (size_t idx = 0; idx < count; ++idx) {
+        const int id = committed_ids[idx];
+        if (id < 0 || id >= s.experts) continue;
+        ++s.frequency[size_t(layer) * size_t(s.experts) + size_t(id)];
+        if (s.mark[size_t(id)] != s.gen) {
+            s.mark[size_t(id)] = s.gen;
+            uniq.push_back(id);
+        }
+    }
+    for (int j = 0; j < bank.cap; ++j) {
+        const int e = bank.ids[size_t(j)];
+        if (e >= 0 && s.mark[size_t(e)] == s.gen) bank.ages[size_t(j)] = ++s.clock;
+    }
+    for (int id : uniq) {
+        const size_t k = size_t(layer) * size_t(s.experts) + size_t(id);
+        s.heat[k] = s.heat_of(layer, id) + 1.f;
+        s.heat_at[k] = s.layer_uses[size_t(layer)];
+    }
+    if (use_adaptive) {
+        std::vector<int> committed_misses;
+        if (!vm.empty()) {
+            committed_misses.reserve(vm.size());
+            for (int id : vm)
+                if (id >= 0 && id < s.experts && s.mark[size_t(id)] == s.gen) committed_misses.push_back(id);
+            s.policy.adapt_w_long(layer, bank.cap, committed_misses, n_committed);
+        }
+        const size_t per_tok = count / size_t(n_committed);
+        if (per_tok > 0) {
+            std::vector<int> tok_uniq;
+            tok_uniq.reserve(per_tok + count % size_t(n_committed));
+            for (int t = 0; t < n_committed; ++t) {
+                s.policy.decay_layer(layer, ExpertHeatPolicy::kShortDecay, ExpertHeatPolicy::kLongDecay);
+                tok_uniq.clear();
+                const size_t beg = size_t(t) * per_tok;
+                const size_t end = (t + 1 == n_committed) ? count : (beg + per_tok);
+                for (size_t i = beg; i < end; ++i) {
+                    const int id = committed_ids[i];
+                    if (id >= 0 && id < s.experts && std::find(tok_uniq.begin(), tok_uniq.end(), id) == tok_uniq.end())
+                        tok_uniq.push_back(id);
+                }
+                s.policy.credit_decode(layer, tok_uniq, 1.0f);
+            }
+        } else {
+            s.policy.decay_layer(layer, ExpertHeatPolicy::kShortDecay, ExpertHeatPolicy::kLongDecay);
+            s.policy.credit_decode(layer, uniq, 1.0f);
+        }
+    }
+    vm.clear();
+}
+
 void MixedExpertCache::reset_usage() { auto & s = *state_; std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); if (s.policy.layers) s.policy.reset(); }
 void MixedExpertCache::add_device_counters(uint64_t hits, uint64_t misses, uint64_t prefetched, uint64_t bytes) {
     auto & s = *state_; s.counters.hits += hits; s.counters.misses += misses; s.counters.transfer_bytes += bytes; s.prefetch_count += prefetched;

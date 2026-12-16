@@ -1,4 +1,5 @@
 #include "ds41_cuda_impl.hpp"
+#include "ds41_dspark.hpp"
 
 #include "common_kernels.cuh"
 #include "device_caps.hpp"
@@ -205,6 +206,7 @@ void Ds41Cuda::spec_abort(int) {
     generated.clear();
     cached_tokens.clear();
     copy_idx.reset();
+    if (dspark) dspark->reset();
     verify_pending = VerifyPending{};
     spec_steps = spec_drafted = spec_accepted = 0;
     spec_reject_streak = 0;
@@ -218,11 +220,15 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
     verify_pending = VerifyPending{};
     spec_steps = spec_drafted = spec_accepted = 0;
     spec_reject_streak = 0;
+    const int default_limit = std::max(default_suffix_draft, dspark_max_slots);
     spec_draft_limit = drafts < 0 ? 0
-                     : drafts == 0 ? default_suffix_draft
+                     : drafts == 0 ? default_limit
                      : std::min(drafts, kDs41VerifyMax - 1);
+    spec_suffix_limit = drafts < 0 ? 0
+                      : drafts > 0 ? spec_draft_limit
+                      : default_suffix_draft;
     copy_idx.reset();
-    if (spec_draft_limit > 0) copy_idx.append(ids.data(), ids.size());
+    if (spec_suffix_limit > 0) copy_idx.append(ids.data(), ids.size());
     if (pf_session.active) {
         release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
         pf_session = Ds41PrefillSession{};
@@ -240,6 +246,10 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
             history.reserve(resume - from);
             for (uint32_t t = from; t < resume; ++t) history.push_back(int32_t(ids[t]));
         }
+    }
+    if (dspark) {
+        if (resume > 0) dspark->rewind(int(resume));
+        else dspark->reset();
     }
     const size_t fresh = ids.size() - resume;
     generated.clear();
@@ -316,7 +326,7 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     first_logits_ready = scores != nullptr;
     if (generation_limit && (ignore_eos || pending_token != eos())) {
         generated.push_back(pending_token);
-        if (spec_draft_limit > 0) copy_idx.append(pending_token);
+        if (spec_suffix_limit > 0) copy_idx.append(pending_token);
     }
     Ds41PrefillSession done = std::move(pf_session);
     pf_session = Ds41PrefillSession{};
@@ -353,12 +363,72 @@ bool Ds41Cuda::spec_advance() {
         while (max_draft > 0 && !ds41_can_verify_tokens(1 + max_draft, ring_rows, cfg.sliding_window))
             --max_draft;
     }
-    std::vector<uint32_t> draft = max_draft > 0 ? copy_idx.propose(max_draft) : std::vector<uint32_t>{};
-    if (!draft.empty()) {
-        const int budget = ds41_suffix_draft_budget(copy_idx.last_match(), copy_idx.last_match_count(),
-                                                    copy_idx.last_consensus(), max_draft, spec_reject_streak);
-        if (budget <= 0) draft.clear();
-        else if (int(draft.size()) > budget) draft.resize(size_t(budget));
+    std::vector<uint32_t> draft;
+    std::vector<float> dspark_confs;
+    double dspark_draft_ms = 0.0;
+    bool used_dspark = false;
+    bool attempted_dspark = false;
+    const int suffix_cap = std::min(max_draft, spec_suffix_limit);
+    if (suffix_cap > 0) {
+        draft = copy_idx.propose(suffix_cap);
+        if (!draft.empty()) {
+            const int budget = ds41_suffix_draft_budget(copy_idx.last_match(), copy_idx.last_match_count(),
+                                                        copy_idx.last_consensus(), suffix_cap, spec_reject_streak);
+            if (budget <= 0) draft.clear();
+            else if (int(draft.size()) > budget) draft.resize(size_t(budget));
+        }
+    }
+    auto print_dspark_confs = [&] {
+        if (!dspark_confs.empty()) {
+            std::fprintf(stderr, " conf=");
+            for (size_t i = 0; i < dspark_confs.size(); ++i)
+                std::fprintf(stderr, "%s%.3f", i ? "," : "", dspark_confs[i]);
+        }
+        std::fprintf(stderr, "\n");
+    };
+    if (draft.empty() && has_dspark() && max_draft > 0) {
+        const int dspark_cap = std::min(max_draft, dspark_max_slots);
+        const auto t_peer0 = (!dspark && tp && tp->world() > 1) ? Clock::now() : Clock::time_point{};
+        // Peer ranks (e.g. Rank 0) overlap tightly budgeted background bank refill with Rank 1's DSpark draft.
+        if (!dspark && hi < cfg.n_layer && bank && bank->refill_queued() &&
+            last_dspark_draft_us > 150.0 && max_layer_slot_bytes > 0) {
+            const double bw = drip_bw_bpus > 0.0 ? drip_bw_bpus : 12000.0;
+            const size_t est = size_t(std::max(0.0, 0.50 * last_dspark_draft_us * bw));
+            const size_t cap_b = std::min(est, size_t(2) * max_layer_slot_bytes);
+            if (cap_b >= max_layer_slot_bytes) drip_refill_quietly(cap_b);
+        }
+        if (dspark) {
+            attempted_dspark = true;
+            try {
+                const auto t_d0 = dspark_probe_log ? Clock::now() : Clock::time_point{};
+                draft = dspark->draft(pending_token, int(position), dspark_cap, head.mat,
+                                      dspark_probe_log ? &dspark_confs : nullptr);
+                if (dspark_probe_log) dspark_draft_ms = double(elapsed_us(t_d0, Clock::now())) * 1e-3;
+            } catch (...) {
+                if (tp) tp->shutdown();
+                throw;
+            }
+        }
+        if (tp && tp->world() > 1) {
+            std::array<int32_t, kDs41VerifyMax + 1> mine{};
+            if (dspark) {
+                const int cnt = std::min<int>(int(draft.size()), kDs41VerifyMax - 1);
+                mine[0] = cnt;
+                for (int i = 0; i < cnt; ++i) mine[size_t(1 + i)] = int32_t(draft[size_t(i)]);
+            }
+            std::vector<std::array<int32_t, kDs41VerifyMax + 1>> all(size_t(tp->world()));
+            tp->ctl_all_gather(mine.data(), all.data(), sizeof mine);
+            const auto &src = all[size_t(tp->world() - 1)];
+            const int cnt = std::clamp(int(src[0]), 0, dspark_cap);
+            draft.resize(size_t(cnt));
+            for (int i = 0; i < cnt; ++i) draft[size_t(i)] = uint32_t(src[size_t(1 + i)]);
+            if (!dspark) {
+                const double dt_us = double(elapsed_us(t_peer0, Clock::now()));
+                if (dt_us > 50.0)
+                    last_dspark_draft_us = last_dspark_draft_us > 0.0 ? (0.75 * last_dspark_draft_us + 0.25 * dt_us) : dt_us;
+            }
+        }
+        used_dspark = !draft.empty();
     }
     if (!draft.empty()) {
         const int d = int(draft.size());
@@ -370,6 +440,7 @@ bool Ds41Cuda::spec_advance() {
         validate(batch, position, size_t(n));
         first_logits_ready = false;
         const uint32_t start_pos = position;
+        const auto t_ver0 = (dspark_probe_log && dspark) ? Clock::now() : Clock::time_point{};
         if (!prof.on) {
             forward_verify(batch, int(start_pos), n, next_out, /*client=*/true);
         } else {
@@ -383,25 +454,37 @@ bool Ds41Cuda::spec_advance() {
             ++accepted;
         }
         commit_verify(1 + accepted);
+        if (used_dspark && dspark_probe_log && dspark) {
+            const double verify_ms = double(elapsed_us(t_ver0, Clock::now())) * 1e-3;
+            std::fprintf(stderr, "ds41_dspark_probe pos=%u acc=%d/%d draft_ms=%.2f ver_ms=%.1f match=",
+                         start_pos, accepted, d, dspark_draft_ms, verify_ms);
+            for (int i = 0; i < d; ++i)
+                std::fprintf(stderr, "%c", next_out[i] == draft[size_t(i)] ? '1' : '0');
+            print_dspark_confs();
+        }
         ++spec_steps;
         spec_drafted += uint64_t(d);
         spec_accepted += uint64_t(accepted);
-        if (accepted > 0) spec_reject_streak = 0;
-        else ++spec_reject_streak;
+        if (!used_dspark) {
+            if (accepted > 0) spec_reject_streak = 0;
+            else ++spec_reject_streak;
+        }
         for (int i = 0; i < accepted; ++i) {
             generated.push_back(draft[size_t(i)]);
-            copy_idx.append(draft[size_t(i)]);
+            if (spec_suffix_limit > 0) copy_idx.append(draft[size_t(i)]);
         }
         const uint32_t bonus = next_out[accepted];
         pending_token = bonus;
         if (!ignore_eos && bonus == eos()) return accepted > 0;
         generated.push_back(bonus);
-        copy_idx.append(bonus);
+        if (spec_suffix_limit > 0) copy_idx.append(bonus);
         return true;
     }
+    const uint32_t plain_pos = position;
     validate(&pending_token, position, 1);
     first_logits_ready = false;
     ++spec_steps;
+    const auto t_pl0 = (dspark_probe_log && dspark) ? Clock::now() : Clock::time_point{};
     if (!prof.on) {
         pending_token = forward(&pending_token, int(position), 1, true, nullptr, false, /*need_logits_on_rank0=*/false,
                                 /*client=*/true);
@@ -411,9 +494,15 @@ bool Ds41Cuda::spec_advance() {
                                 /*client=*/true);
         prof.end_chunk(tp ? tp->rank() : 0, -1, int(position) - 1, 1, cache_stats());
     }
+    if (attempted_dspark && dspark_probe_log && dspark) {
+        const double plain_ms = double(elapsed_us(t_pl0, Clock::now())) * 1e-3;
+        std::fprintf(stderr, "ds41_dspark_probe pos=%u acc=0/0 draft_ms=%.2f plain_ms=%.1f match=-",
+                     plain_pos, dspark_draft_ms, plain_ms);
+        print_dspark_confs();
+    }
     if (!ignore_eos && pending_token == eos()) return false;
     generated.push_back(pending_token);
-    if (spec_draft_limit > 0) copy_idx.append(pending_token);
+    if (spec_suffix_limit > 0) copy_idx.append(pending_token);
     return true;
 }
 
@@ -662,6 +751,8 @@ void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, con
     const int n_unique = int(std::unique(uniq.begin(), uniq.end()) - uniq.begin());
     const int tier_cap = host_tier_layer_max_miss(local_layer);
     const int wave_slots = tier_cap > 0 ? std::min(bank->slots(local_layer), tier_cap) : bank->slots(local_layer);
+    const bool defer_heat = (n > 1) && local_layer >= 0 && size_t(local_layer) < verify_pending.layer_routes.size();
+    if (defer_heat) verify_pending.layer_routes[size_t(local_layer)] = req_ids;
 
     if (n_unique <= wave_slots) {
         if (prof.on) {
@@ -670,8 +761,8 @@ void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, con
             prof.chunk.requested += uint64_t(n_unique);
         }
         const auto slots = route_trace.on
-            ? prepare_traced_experts(layer, pos, req_ids, false, n)
-            : bank->prepare_verify(local_layer, req_ids, n);
+            ? prepare_traced_experts(layer, pos, req_ids, false, n, defer_heat)
+            : bank->prepare_verify(local_layer, req_ids, n, defer_heat);
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
         const bool can_dedup = g.fmt && u.fmt && d.fmt &&
                                g.fmt->has_expert_dedup() && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup();
@@ -743,7 +834,10 @@ void Ds41Cuda::run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, con
     for (const auto &wave : waves) {
         const int first = wave.first, count = wave.tokens;
         const auto begin = host_experts.begin() + first * K;
-        const auto slots = bank->prepare_verify(local_layer, {begin, begin + count * K}, count);
+        const std::vector<int> wave_req(begin, begin + count * K);
+        const auto slots = route_trace.on
+            ? prepare_traced_experts(layer, pos + first, wave_req, false, count, defer_heat)
+            : bank->prepare_verify(local_layer, wave_req, count, defer_heat);
         std::copy(slots.begin(), slots.end(), pinned_experts + first * K);
         int *wave_ids = expert_ids + first * K;
         ds41_check(cudaMemcpyAsync(wave_ids, pinned_experts + first * K, slots.size() * sizeof(int),
@@ -772,6 +866,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
     verify_pending.n = n;
     verify_pending.tokens.assign(ids, ids + n);
     verify_pending.history_before = (pos == 0) ? std::vector<int32_t>{} : history;
+    verify_pending.layer_routes.assign(size_t(hi - lo), {});
     struct RecordingGuard {
         bool &flag;
         explicit RecordingGuard(bool &f) : flag(f) { flag = true; }
@@ -792,13 +887,9 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
             int64_t rows[kDs41VerifyMax];
             for (int t = 0; t < n; ++t) rows[t] = int64_t(ids[t]);
             embedding.gather_f32(rows, size_t(n), pinned_embed, reference_quant);
-            for (int t = n - 1; t >= 0; --t)
-                for (int c = hc - 1; c >= 0; --c) {
-                    const size_t dst = size_t(t) * hc + c;
-                    if (dst != size_t(t)) std::copy_n(pinned_embed + size_t(t) * H, H, pinned_embed + dst * H);
-                }
-            ds41_check(cudaMemcpyAsync(h, pinned_embed, size_t(n) * hc * H * sizeof(float),
+            ds41_check(cudaMemcpyAsync(x, pinned_embed, size_t(n) * size_t(H) * sizeof(float),
                                       cudaMemcpyHostToDevice, s()), "uploading verify embeddings");
+            ds41_broadcast_embed(x, h, hc, H, n, s());
             ds41_init_pre(pre, hc, n, s());
             lap(Ds41Prof::embed);
         } else {
@@ -835,6 +926,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
             moe(w, l, pos, n, /*is_prefill=*/false, expert_input);
             if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for verify mHC mixes");
             ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
+            if (dspark) dspark->capture_tap(l, h, pre, 0, n);
             lap(Ds41Prof::expert);
         }
         auto t_post_relay = Clock::time_point{};
@@ -859,8 +951,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
                 else project(head.mat, x + size_t(d) * H, dst, nd);
             }
             if (!use_sampling) {
-                for (int t = 0; t < n; ++t)
-                    common::argmax(scores + size_t(t) * size_t(cfg.vocab), cfg.vocab, next_token + t, s());
+                common::argmax_rows(scores, cfg.vocab, n, next_token, s());
             } else {
                 host_logits.resize(size_t(n) * size_t(cfg.vocab));
                 ds41_check(cudaMemcpyAsync(host_logits.data(), scores, size_t(n) * size_t(cfg.vocab) * sizeof(float),
@@ -917,35 +1008,60 @@ void Ds41Cuda::commit_verify(int k) {
     if (k < 0 || k > verify_pending.n)
         throw std::invalid_argument("deepseek41: commit(" + std::to_string(k) + ") outside 0.." +
                                     std::to_string(verify_pending.n));
-    if (k < verify_pending.n) {
-        const uint32_t new_pos = verify_pending.pos + uint32_t(k);
-        if ((new_pos & 1u) != 0u) {
-            const int D = cfg.head_dim;
-            const size_t bytes = size_t(D) * sizeof(float);
-            for (int l = lo; l < hi; ++l) {
-                if (!verify_pending_v[l] || !verify_pending_g[l]) continue;
-                const float *src_v = (k == 0) ? verify_pending_snap_v[l]
-                                              : (verify_pending_v[l] + size_t(k - 1) * D);
-                const float *src_g = (k == 0) ? verify_pending_snap_g[l]
-                                              : (verify_pending_g[l] + size_t(k - 1) * D);
-                ds41_check(cudaMemcpyAsync(pending_values[l], src_v, bytes, cudaMemcpyDeviceToDevice, s()),
-                           "restoring pending compressor values after verify commit");
-                ds41_check(cudaMemcpyAsync(pending_gates[l], src_g, bytes, cudaMemcpyDeviceToDevice, s()),
-                           "restoring pending compressor gates after verify commit");
+    try {
+        if (k < verify_pending.n) {
+            const uint32_t new_pos = verify_pending.pos + uint32_t(k);
+            if ((new_pos & 1u) != 0u) {
+                const int D = cfg.head_dim;
+                const size_t bytes = size_t(D) * sizeof(float);
+                for (int l = lo; l < hi; ++l) {
+                    if (!verify_pending_v[l] || !verify_pending_g[l]) continue;
+                    const float *src_v = (k == 0) ? verify_pending_snap_v[l]
+                                                  : (verify_pending_v[l] + size_t(k - 1) * D);
+                    const float *src_g = (k == 0) ? verify_pending_snap_g[l]
+                                                  : (verify_pending_g[l] + size_t(k - 1) * D);
+                    ds41_check(cudaMemcpyAsync(pending_values[l], src_v, bytes, cudaMemcpyDeviceToDevice, s()),
+                               "restoring pending compressor values after verify commit");
+                    ds41_check(cudaMemcpyAsync(pending_gates[l], src_g, bytes, cudaMemcpyDeviceToDevice, s()),
+                               "restoring pending compressor gates after verify commit");
+                }
+            }
+            history = verify_pending.history_before;
+            if (engram.is_open() && cfg.engram_ngram_size > 1) {
+                const int keep = cfg.engram_ngram_size - 1;
+                for (int i = 0; i < k; ++i) {
+                    if (int(history.size()) == keep) history.erase(history.begin());
+                    history.push_back(int32_t(verify_pending.tokens[size_t(i)]));
+                }
+            }
+            position = new_pos;
+            cached_tokens.resize(position);
+        }
+        if (bank && !verify_pending.layer_routes.empty()) {
+            const size_t committed_asgs = size_t(k) * size_t(cfg.n_experts_used);
+            for (int ll = 0; ll < int(verify_pending.layer_routes.size()); ++ll) {
+                const auto & routes = verify_pending.layer_routes[size_t(ll)];
+                if (routes.empty()) continue;
+                if (k == 0) bank->commit_verify_heat(ll, nullptr, 0, 0);
+                else if (routes.size() >= committed_asgs)
+                    bank->commit_verify_heat(ll, routes.data(), committed_asgs, k);
             }
         }
-        history = verify_pending.history_before;
-        if (engram.is_open() && cfg.engram_ngram_size > 1) {
-            const int keep = cfg.engram_ngram_size - 1;
-            for (int i = 0; i < k; ++i) {
-                if (int(history.size()) == keep) history.erase(history.begin());
-                history.push_back(int32_t(verify_pending.tokens[size_t(i)]));
-            }
+        if (dspark) {
+            if (k > 0) dspark->ingest_context(int(verify_pending.pos), k);
+            else dspark->rewind(int(position));
         }
-        position = new_pos;
-        cached_tokens.resize(position);
+        verify_pending = VerifyPending{};
+    } catch (...) {
+        valid = false;
+        verify_pending = VerifyPending{};
+        cached_tokens.clear();
+        first_logits_ready = false;
+        if (tp) tp->shutdown();
+        const bool drained = drain_streams();
+        unusable = !drained || tp;
+        throw;
     }
-    verify_pending = VerifyPending{};
 }
 
 }  // namespace tqllm

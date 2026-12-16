@@ -97,4 +97,7 @@ GgufFile hf_open(const std::string & path);
 // Vision tower of a FITQ checkpoint (folder or .fitq file) as a clip/qwen3vl_merger GgufFile.
 GgufFile fitq_open_vision(const std::string & path);
 
+// DeepSeek-V4.1 DSpark MTP layers (`mtp.0..2`) inside a HF/EXL3 checkpoint folder as a GGUF "dflash" file.
+GgufFile hf_open_ds41_dspark(const std::string & path);
+
 }  // namespace tqllm

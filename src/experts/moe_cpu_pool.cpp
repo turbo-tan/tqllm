@@ -21,7 +21,24 @@
 
 namespace tqllm {
 namespace {
-constexpr int kRows1 = 64, kRows3 = 128;  // gate / up and down rows per work item
+constexpr int kRows1 = 64, kRows3 = 128, kMatChunk = 8;  // gate / up and down rows per work item; multi-token kq_matmul chunk
+
+// Dispatch `nt` activation vectors through kq_matmul (in kMatChunk batches) or per-token kq_matvec (for native aux layouts).
+template <class GetX, class GetY>
+void dispatch_expert_rows(const MoeCpuProj & proj, const uint8_t * W, const uint8_t * A, int cols,
+                          int r0, int r1, int nt, GetX && get_x, GetY && get_y) {
+    if (nt > 1 && !A) {
+        const cpu::Xq * xs[kMatChunk];
+        float * ys[kMatChunk];
+        for (int k0 = 0; k0 < nt; k0 += kMatChunk) {
+            const int m = std::min(kMatChunk, nt - k0);
+            for (int j = 0; j < m; ++j) { xs[j] = get_x(k0 + j); ys[j] = get_y(k0 + j); }
+            cpu::kq_matmul(proj.type, W, cols, xs, m, r0, r1, ys);
+        }
+        return;
+    }
+    for (int k = 0; k < nt; ++k) cpu::kq_matvec(proj.type, W, A, cols, *get_x(k), r0, r1, get_y(k));
+}
 
 void * mapped(size_t bytes, void ** dev) {
     void * p = nullptr;
@@ -63,7 +80,8 @@ float bf_round(float v) {
 }  // namespace
 
 MoeCpuPool::MoeCpuPool(int hidden, int ff, int layers) : H(hidden), F(ff), layers_(size_t(layers)) {
-    if (H % 256 || F % 256) throw std::runtime_error("MoeCpuPool: hidden and expert width must be multiples of 256");
+    if (H <= 0 || F <= 0 || H % 32 || F % 32 || H > cpu::kMoeCpuMaxHidden || F > cpu::kMoeCpuMaxFf)
+        throw std::runtime_error("MoeCpuPool: hidden (<=8192) and expert width (<=4096) must be positive multiples of 32");
     req_ = static_cast<MoeCpuReq *>(mapped(sizeof(MoeCpuReq), reinterpret_cast<void **>(&req_d_)));
     dn_ = static_cast<MoeCpuDone *>(mapped(sizeof(MoeCpuDone), reinterpret_cast<void **>(&done_d_)));
     x_ = mapped(size_t(MoeCpuReq::kMaxTokens) * H * 2, &x_d_);
@@ -71,6 +89,7 @@ MoeCpuPool::MoeCpuPool(int hidden, int ff, int layers) : H(hidden), F(ff), layer
     xq_.resize(MoeCpuReq::kMaxTokens);
     gu_.resize(size_t(MoeCpuReq::kMaxAssign) * 2 * F);
     aq_.resize(size_t(MoeCpuReq::kMaxAssign));
+    slots_ = std::make_unique<PlanSlot[]>(kPlanRing);
 }
 
 MoeCpuPool::~MoeCpuPool() {
@@ -82,31 +101,40 @@ MoeCpuPool::~MoeCpuPool() {
 
 void MoeCpuPool::set_layer(int l, uint32_t gate_type, uint32_t up_type, uint32_t down_type, std::vector<uint8_t> gate,
                            std::vector<uint8_t> up, std::vector<uint8_t> down, int experts) {
+    set_layer_bytes(l, gate_type, up_type, down_type,
+                    gate.data(), gate.size(), up.data(), up.size(), down.data(), down.size(), experts);
+}
+
+void MoeCpuPool::set_layer_bytes(int l, uint32_t gate_type, uint32_t up_type, uint32_t down_type,
+                                 const void * gate, size_t gate_bytes, const void * up, size_t up_bytes,
+                                 const void * down, size_t down_bytes, int experts) {
     const int64_t rg = cpu::kq_row_bytes(gate_type, H), rd = cpu::kq_row_bytes(down_type, F);
     if (!cpu::kq_supported(gate_type) || !cpu::kq_supported(up_type) || !cpu::kq_supported(down_type) ||
         cpu::kq_aux_row_bytes(gate_type, H) || cpu::kq_aux_row_bytes(up_type, H) || cpu::kq_aux_row_bytes(down_type, F))
         throw std::runtime_error("MoeCpuPool: set_layer takes GGUF K-quant rows");
     if (cpu::kq_row_bytes(up_type, H) != rg) throw std::runtime_error("MoeCpuPool: gate and up rows differ in size");
-    if (int64_t(gate.size()) != rg * F * experts || int64_t(up.size()) != rg * F * experts || int64_t(down.size()) != rd * H * experts)
+    if (experts < 0 || int64_t(gate_bytes) != rg * F * experts || int64_t(up_bytes) != rg * F * experts ||
+        int64_t(down_bytes) != rd * H * experts)
         throw std::runtime_error("MoeCpuPool: expert bytes do not match the shapes");
-    std::vector<uint8_t> own;
-    own.reserve(gate.size() + up.size() + down.size());
-    own.insert(own.end(), gate.begin(), gate.end());
-    own.insert(own.end(), up.begin(), up.end());
-    own.insert(own.end(), down.begin(), down.end());
-    std::vector<int> at(size_t(std::max(0, experts)));
+    std::vector<uint8_t> own(gate_bytes + up_bytes + down_bytes);
+    if (gate_bytes) std::memcpy(own.data(), gate, gate_bytes);
+    if (up_bytes) std::memcpy(own.data() + gate_bytes, up, up_bytes);
+    if (down_bytes) std::memcpy(own.data() + gate_bytes + up_bytes, down, down_bytes);
+    std::vector<int> at(static_cast<size_t>(experts));
     for (int c = 0; c < experts; ++c) at[size_t(c)] = c;
     set_layer_view(l, {gate_type, nullptr, nullptr, rg * F, 0}, {up_type, nullptr, nullptr, rg * F, 0},
                    {down_type, nullptr, nullptr, rd * H, 0}, std::move(at));
     auto & L = layers_[size_t(l)];
     L.own = std::move(own);
-    L.g.w = L.own.data(), L.u.w = L.g.w + gate.size(), L.d.w = L.u.w + up.size();
+    L.g.w = L.own.data(), L.u.w = L.g.w + gate_bytes, L.d.w = L.u.w + up_bytes;
 }
 
 void MoeCpuPool::set_layer_view(int l, MoeCpuProj g, MoeCpuProj u, MoeCpuProj d, std::vector<int> at) {
     if (l < 0 || l >= int(layers_.size())) throw std::runtime_error("MoeCpuPool: layer out of range");
     if (!cpu::kq_supported(g.type) || !cpu::kq_supported(u.type) || !cpu::kq_supported(d.type))
         throw std::runtime_error("MoeCpuPool: expert type has no CPU kernel");
+    if ((H % cpu::kq_col_align(g.type)) != 0 || (H % cpu::kq_col_align(u.type)) != 0 || (F % cpu::kq_col_align(d.type)) != 0)
+        throw std::runtime_error("MoeCpuPool: hidden / expert width does not match format block alignment");
     // per expert: gate / up F rows of H, down H rows of F, in the layout of their type
     if (g.ew != cpu::kq_row_bytes(g.type, H) * F || u.ew != cpu::kq_row_bytes(u.type, H) * F || d.ew != cpu::kq_row_bytes(d.type, F) * H ||
         g.ea != cpu::kq_aux_row_bytes(g.type, H) * F || u.ea != cpu::kq_aux_row_bytes(u.type, H) * F ||
@@ -116,6 +144,11 @@ void MoeCpuPool::set_layer_view(int l, MoeCpuProj g, MoeCpuProj u, MoeCpuProj d,
     auto & L = layers_[size_t(l)];
     L.g = g, L.u = u, L.d = d, L.n = int(at.size()), L.at = std::move(at);
     L.own.clear();
+}
+
+void MoeCpuPool::set_swiglu_limit(int l, float limit) {
+    if (l < 0 || l >= int(layers_.size())) throw std::runtime_error("MoeCpuPool: layer out of range");
+    layers_[size_t(l)].swiglu_limit = limit;
 }
 
 namespace {
@@ -216,7 +249,8 @@ void MoeCpuPool::loop(int id) {
             if (id == 0 && stats_every_) {  // thread 0 waits for this job's done, then books it
                 while (dn_->seq != seq && !stop_.load(std::memory_order_relaxed)) TQ_PAUSE();
                 const int64_t td = t_done_.load(std::memory_order_acquire), prev = st_prev_done_;
-                st_job_ += td - t0, st_assign_ += plan_.count, st_distinct_ += plan_.ne;
+                const Plan & lp = slots_[seq & (kPlanRing - 1)].plan;
+                st_job_ += td - t0, st_assign_ += lp.count, st_distinct_ += lp.ne;
                 if (prev && t0 - prev < 2000000) st_gap_ += t0 - prev, ++st_n_;  // within a decode step's stream of jobs
                 st_prev_done_ = td;
                 if (st_n_ >= stats_every_) {
@@ -237,9 +271,12 @@ void MoeCpuPool::loop(int id) {
 }
 
 void MoeCpuPool::plan_job(uint32_t seq) {
-    // retire the last job's counters before its plan is overwritten: a late thread then sees another tag and stops
+    // retire the last job's counters before planning the next slot
     for (int k = 0; k < 3; ++k) next_[k].store(tag(0, 0), std::memory_order_release), done_[k].store(tag(0, 0), std::memory_order_release);
-    Plan & p = plan_;
+    PlanSlot & sl = slots_[seq & (kPlanRing - 1)];
+    sl.seq.store(0, std::memory_order_release);
+    while (sl.active.load(std::memory_order_acquire) != 0 && !stop_.load(std::memory_order_relaxed)) TQ_PAUSE();
+    Plan & p = sl.plan;
     p.n = req_->n, p.count = req_->count, p.layer = req_->layer, p.ne = 0;
     if (p.n < 1 || p.n > MoeCpuReq::kMaxTokens || p.count < 0 || p.count > MoeCpuReq::kMaxAssign || p.layer < 0 ||
         p.layer >= int(layers_.size()))
@@ -253,73 +290,107 @@ void MoeCpuPool::plan_job(uint32_t seq) {
         if (p.nt[g] < MoeCpuReq::kMaxTokens) p.tok_of[g][p.nt[g]] = t, p.asg_of[g][p.nt[g]] = o, ++p.nt[g];
     }
     const auto * xh = static_cast<const uint16_t *>(x_);
-    float xf[8192];
+    float xf[cpu::kMoeCpuMaxHidden];
     bool used[MoeCpuReq::kMaxTokens] = {};
     for (int g = 0; g < p.ne; ++g) for (int i = 0; i < p.nt[g]; ++i) used[p.tok_of[g][i]] = true;
-    for (int t = 0; t < p.n && H <= 8192; ++t) {
+    const int g_blk = p.ne > 0 && layers_[size_t(p.layer)].g.type == layers_[size_t(p.layer)].u.type
+                          ? cpu::kq_act_block(layers_[size_t(p.layer)].g.type)
+                          : 256;
+    for (int t = 0; t < p.n; ++t) {
         if (!used[t]) continue;
         for (int j = 0; j < H; ++j) xf[j] = h2f(xh[size_t(t) * H + j]);
-        cpu::quantize_x(xf, H, xq_[size_t(t)]);
+        cpu::quantize_x(xf, H, xq_[size_t(t)], g_blk);
     }
-    p.items1 = p.ne * (2 * F / kRows1);
+    const int per1_half = (F + kRows1 - 1) / kRows1;
+    const int per3 = (H + kRows3 - 1) / kRows3;
+    p.items1 = p.ne * (2 * per1_half);
     p.items2 = 0;
     for (int g = 0; g < p.ne; ++g) p.off[g] = p.items2, p.items2 += p.nt[g];
-    p.items3 = p.ne * (H / kRows3);
+    p.items3 = p.ne * per3;
+    sl.seq.store(seq, std::memory_order_release);
     for (int k = 0; k < 3; ++k) done_[k].store(tag(seq, 0), std::memory_order_release);
     for (int k = 0; k < 3; ++k) next_[k].store(tag(seq, 0), std::memory_order_release);
     ready_.store(seq, std::memory_order_release);
 }
 
 void MoeCpuPool::run_job(uint32_t seq) {
-    const Plan & p = plan_;
-    const int per1 = 2 * F / kRows1, per3 = H / kRows3;
-    if (uint32_t(next_[0].load(std::memory_order_acquire) >> 32) != seq) return;  // a job this thread arrived too late for
+    PlanSlot & sl = slots_[seq & (kPlanRing - 1)];
+    sl.active.fetch_add(1, std::memory_order_acq_rel);
+    struct SlotRelease {
+        std::atomic<int> & a;
+        ~SlotRelease() { a.fetch_sub(1, std::memory_order_release); }
+    } rel{sl.active};
+    if (sl.seq.load(std::memory_order_acquire) != seq ||
+        uint32_t(next_[0].load(std::memory_order_acquire) >> 32) != seq)
+        return;  // a job this thread arrived too late for
+    const Plan & p = sl.plan;
+    const int items1 = p.items1, items2 = p.items2, items3 = p.items3;
+    const int per1_half = (F + kRows1 - 1) / kRows1, per1 = 2 * per1_half, per3 = (H + kRows3 - 1) / kRows3;
     if (p.ne == 0) {  // nothing to compute (the GPU posts only jobs with CPU assignments): answer at once
         int i;
-        if (claim(next_[2], seq, 1, i)) { if (stats_every_) t_done_.store(now_ns(), std::memory_order_release); std::atomic_thread_fence(std::memory_order_release); dn_->seq = seq; jobs_.fetch_add(1); }
+        if (claim(next_[2], seq, 1, i)) {
+            if (stats_every_) t_done_.store(now_ns(), std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_release);
+            dn_->seq = seq;
+            jobs_.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
     }
     const Layer & L = layers_[size_t(p.layer)];
-    // 1: gate and up rows of every distinct expert, each row against every token that routes to it
-    for (int i; claim(next_[0], seq, p.items1, i);) {
-        const int g = i / per1, r0 = (i % per1) * kRows1;
-        const bool up = r0 >= F;
-        const int s = L.at[size_t(p.ex[g])], rr = up ? r0 - F : r0;
+    // 1: gate and up rows of every distinct expert, reading each weight block once across multi-token hits via kq_matmul
+    for (int i; claim(next_[0], seq, items1, i);) {
+        const int g = i / per1, slot = i % per1;
+        const bool up = slot >= per1_half;
+        const int rr = (up ? slot - per1_half : slot) * kRows1;
+        const int rc = std::min(kRows1, F - rr);
+        const int out_off = (up ? F : 0) + rr;
+        const int s = L.at[size_t(p.ex[g])];
         const MoeCpuProj & P = up ? L.u : L.g;
         const uint8_t * W = P.w + int64_t(s) * P.ew, * A = P.aux ? P.aux + int64_t(s) * P.ea : nullptr;
-        for (int k = 0; k < p.nt[g]; ++k) {
-            float * y = gu_.data() + size_t(p.off[g] + k) * 2 * F + r0;
-            cpu::kq_matvec(P.type, W, A, H, xq_[size_t(p.tok_of[g][k])], rr, rr + kRows1, y);
-        }
+        dispatch_expert_rows(
+            P, W, A, H, rr, rr + rc, p.nt[g],
+            [&](int k) { return &xq_[size_t(p.tok_of[g][k])]; },
+            [&](int k) { return gu_.data() + size_t(p.off[g] + k) * 2 * F + out_off; });
         done_[0].fetch_add(1, std::memory_order_acq_rel);
     }
-    if (!await(done_[0], seq, p.items1)) return;
-    // 2: SwiGLU (inputs and result rounded to bf16 as the GPU's expert path rounds them) and its int8 form for the down rows
-    for (int i; claim(next_[1], seq, p.items2, i);) {
+    if (!await(done_[0], seq, items1)) return;
+    // 2: SwiGLU (inputs and result rounded to bf16 as the GPU's expert path rounds them, with optional DS41 clamp)
+    const int d_blk = cpu::kq_act_block(L.d.type);
+    const float limit = L.swiglu_limit;
+    for (int i; claim(next_[1], seq, items2, i);) {
         int g = 0, k = i;
         while (k >= p.nt[g]) k -= p.nt[g], ++g;
         const float * gu = gu_.data() + size_t(i) * 2 * F;
-        float a[4096];
-        for (int j = 0; j < F && F <= 4096; ++j) {
-            const float gv = bf_round(gu[j]), uv = bf_round(gu[F + j]);
+        float a[cpu::kMoeCpuMaxFf];
+        for (int j = 0; j < F; ++j) {
+            float gv = bf_round(gu[j]), uv = bf_round(gu[F + j]);
+            if (limit > 1e-6f) {
+                gv = std::min(gv, limit);
+                uv = std::clamp(uv, -limit, limit);
+            }
             a[j] = bf_round(gv / (1.f + std::exp(-gv)) * uv);
         }
-        cpu::quantize_x(a, F, aq_[size_t(i)]);
+        cpu::quantize_x(a, F, aq_[size_t(i)], d_blk);
         done_[1].fetch_add(1, std::memory_order_acq_rel);
     }
-    if (!await(done_[1], seq, p.items2)) return;
+    if (!await(done_[1], seq, items2)) return;
     // 3: down rows, written as bf16 rows of the expert output at each assignment's row
     auto * out = static_cast<uint16_t *>(out_);
-    for (int i; claim(next_[2], seq, p.items3, i);) {
-        const int g = i / per3, r0 = (i % per3) * kRows3, s = L.at[size_t(p.ex[g])];
+    for (int i; claim(next_[2], seq, items3, i);) {
+        const int g = i / per3, r0 = (i % per3) * kRows3, rc = std::min(kRows3, H - r0), s = L.at[size_t(p.ex[g])];
         const uint8_t * W = L.d.w + int64_t(s) * L.d.ew, * A = L.d.aux ? L.d.aux + int64_t(s) * L.d.ea : nullptr;
-        float y[kRows3];
-        for (int k = 0; k < p.nt[g]; ++k) {
-            cpu::kq_matvec(L.d.type, W, A, F, aq_[size_t(p.off[g] + k)], r0, r0 + kRows3, y);
+        const int nt = p.nt[g];
+        float ybuf[MoeCpuReq::kMaxTokens][kRows3];
+        dispatch_expert_rows(
+            L.d, W, A, F, r0, r0 + rc, nt,
+            [&](int k) { return &aq_[size_t(p.off[g] + k)]; },
+            [&](int k) { return ybuf[k]; });
+        for (int k = 0; k < nt; ++k) {
             uint16_t * row = out + size_t(p.asg_of[g][k]) * H + r0;
-            for (int j = 0; j < kRows3; ++j) row[j] = f2bf(y[j]);
+            for (int c = 0; c < rc; ++c) row[c] = f2bf(ybuf[k][c]);
         }
-        if (int(uint32_t(done_[2].fetch_add(1, std::memory_order_acq_rel))) + 1 == p.items3) {
+        const uint64_t prev = done_[2].fetch_add(1, std::memory_order_acq_rel);
+        if (uint32_t(prev >> 32) == seq && int(uint32_t(prev)) + 1 == items3) {
             if (stats_every_) t_done_.store(now_ns(), std::memory_order_release);
             std::atomic_thread_fence(std::memory_order_release);
             dn_->seq = seq;

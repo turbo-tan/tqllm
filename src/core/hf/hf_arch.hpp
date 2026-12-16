@@ -19,6 +19,7 @@ std::string hf_read_sidecar(const std::filesystem::path & dir, const fitq::File 
 // arch_minimax_m3.cpp, arch_minimax_m3_dspark.cpp
 void hf_map_minimax_m3(const HfFolder & h, GgufFile & f);
 void hf_map_minimax_m3_dspark(const HfFolder & h, GgufFile & f);
+void hf_map_ds41_dspark(const HfFolder & h, GgufFile & f);
 void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f);  // arch_qwen4_exp.cpp
 std::vector<bool> qwen4_exp_metadata(const HfFolder & h, GgufFile & f, const std::vector<double> & ple_layers);
 void fitq_map_qwen4_exp(const fitq::File & source, const HfFolder & h, GgufFile & f);

@@ -207,29 +207,51 @@ struct ExpertHeatPolicy {
         for (size_t i = 0; i < keep; ++i) protected_slots[size_t(occ[i].slot)] = 1;
     }
 
+    void adapt_w_long(int layer, int cap, const std::vector<int> & missing, int n_tokens = 1) {
+        if (missing.empty()) return;
+        const size_t base = size_t(layer) * size_t(experts);
+        const int nt = std::max(1, n_tokens);
+        std::vector<float> vals(long_h.begin() + ptrdiff_t(base),
+                                long_h.begin() + ptrdiff_t(base + size_t(experts)));
+        const size_t kth = size_t(std::min(std::max(1, cap) - 1, experts - 1));
+        std::nth_element(vals.begin(), vals.begin() + ptrdiff_t(kth), vals.end(), std::greater<float>());
+        const float thr = std::max(1.5f, vals[kth]);
+        const float inv_nt = 1.0f / float(nt);
+        for (int e : missing) {
+            if (e < 0 || e >= experts) continue;
+            if (long_h[base + size_t(e)] > thr)
+                w_long[size_t(layer)] = std::min(0.95f, w_long[size_t(layer)] + 0.05f * inv_nt);
+            else
+                w_long[size_t(layer)] = std::max(0.0f, w_long[size_t(layer)] - 0.04f * inv_nt);
+        }
+    }
+
+    // Read-only protection setup for deferred speculative verify: protects warm decode residents without
+    // mutating w_long or heat until commit_verify_heat() confirms the accepted prefix.
+    void prepare_verify_deferred(int layer, int cap, const std::vector<int> & slot_ids,
+                                 const std::vector<uint64_t> & slot_ages,
+                                 std::vector<uint8_t> & protected_slots, bool & use_prob_lru) const {
+        use_prob_lru = false;
+        const int eff_prob = probation_slots_for(cap);
+        if (eff_prob > 0 && w_long[size_t(layer)] >= kProbLruThresh) {
+            mark_top_slots(layer, slot_ids, slot_ages, cap - eff_prob, protected_slots);
+            use_prob_lru = true;
+        } else {
+            protected_slots.assign(slot_ids.size(), 0);
+        }
+    }
+
     void prepare_decode(int layer, int cap, const std::vector<int> & slot_ids,
                         const std::vector<uint64_t> & slot_ages, const std::vector<int> & missing,
                         std::vector<uint8_t> & protected_slots, bool & use_prob_lru, int top_k = 6,
-                        int n_tokens = 1) {
+                        int n_tokens = 1, bool do_decay = true) {
         use_prob_lru = false;
-        const size_t base = size_t(layer) * size_t(experts);
         const int nt = std::max(1, n_tokens);
         if (!missing.empty()) {
-            std::vector<float> vals(long_h.begin() + ptrdiff_t(base),
-                                    long_h.begin() + ptrdiff_t(base + size_t(experts)));
-            const size_t kth = size_t(std::min(std::max(1, cap) - 1, experts - 1));
-            std::nth_element(vals.begin(), vals.begin() + ptrdiff_t(kth), vals.end(), std::greater<float>());
-            const float thr = std::max(1.5f, vals[kth]);
-            const float inv_nt = 1.0f / float(nt);
-            for (int e : missing) {
-                if (long_h[base + size_t(e)] > thr)
-                    w_long[size_t(layer)] = std::min(0.95f, w_long[size_t(layer)] + 0.05f * inv_nt);
-                else
-                    w_long[size_t(layer)] = std::max(0.0f, w_long[size_t(layer)] - 0.04f * inv_nt);
-            }
+            adapt_w_long(layer, cap, missing, nt);
             const size_t burst = size_t(std::max(2, top_k / 2));
             const float long_dec = (nt == 1 && missing.size() >= burst) ? kLongBurstDecay : kLongDecay;
-            decay_layer(layer, kShortDecay, long_dec);
+            if (do_decay) decay_layer(layer, kShortDecay, long_dec);
             const int eff_prob = probation_slots_for(cap);
             if (eff_prob > 0) {
                 mark_top_slots(layer, slot_ids, slot_ages, cap - eff_prob, protected_slots);
@@ -239,7 +261,7 @@ struct ExpertHeatPolicy {
             }
         } else {
             protected_slots.clear();
-            decay_layer(layer, kShortDecay, kLongDecay);
+            if (do_decay) decay_layer(layer, kShortDecay, kLongDecay);
         }
     }
 

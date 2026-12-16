@@ -15,7 +15,7 @@
 
 namespace tqllm { namespace cpu {
 namespace {
-constexpr uint32_t kQ8 = 8, kQ2K = 10, kQ3K = 11, kQ4K = 12, kQ5K = 13, kQ6K = 14, kNVFP4 = 40;  // kK4 / kK5 / kK6: cpu_kquant.hpp
+constexpr uint32_t kQ8 = 8, kQ2K = 10, kQ3K = 11, kQ4K = 12, kQ5K = 13, kQ6K = 14, kMXFP4 = 39, kNVFP4 = 40;  // kK4 / kK5 / kK6: cpu_kquant.hpp
 
 float h2f(uint16_t h) {
     const uint32_t s = uint32_t(h & 0x8000) << 16, e = (h >> 10) & 0x1F, m = h & 0x3FF;
@@ -184,6 +184,39 @@ void nvfp4_rows_scalar(const uint8_t * W, int cols, const Xq & x, int r0, int r1
     }
 }
 
+// MXFP4 (ggml type 39, per 32 weights: 1 B E8M0 scale 2^(e - 128) + 16 B E2M1 nibbles, low = 0..15, high = 16..31).
+// Uses the same 2 x E2M1 signed integer codes as NVFP4 (kNvfp4Codes), with E8M0 scale already divided by 2 (e - 128).
+constexpr auto mxfp4_scales = [] {
+    std::array<float, 256> values{};
+    for (uint32_t e = 0; e < 256; ++e) {
+        values[e] = e >= 2 ? std::bit_cast<float>((e - 1) << 23)
+                           : (e == 1 ? std::bit_cast<float>(0x00400000u)
+                                     : std::bit_cast<float>(0x00200000u));
+    }
+    return values;
+}();
+
+void mxfp4_rows_scalar(const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
+    const int blocks = cols / 32;
+    const int64_t rb = int64_t(blocks) * 17;
+    const int d_shift = x.block == 32 ? 0 : 3;
+    for (int r = r0; r < r1; ++r) {
+        float sum = 0.f;
+        const uint8_t * row = W + int64_t(r) * rb;
+        for (int b = 0; b < blocks; ++b) {
+            const uint8_t * blk = row + int64_t(b) * 17;
+            const int8_t * q = x.q.data() + b * 32;
+            int32_t dot = 0;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t v = blk[1 + j];
+                dot += kNvfp4Codes[v & 0x0F] * q[j] + kNvfp4Codes[v >> 4] * q[16 + j];
+            }
+            sum += (mxfp4_scales[blk[0]] * x.d[size_t(b >> d_shift)]) * float(dot);
+        }
+        y[r - r0] = sum;
+    }
+}
+
 template<int ActivationBlock>
 void q8_rows_scalar(const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
     const int blocks = cols / 32;
@@ -255,7 +288,7 @@ float k6_block(const uint8_t * c, const uint8_t * h, const int8_t * q, const int
 }
 
 #ifdef TQ_KQ_X86
-__attribute__((target("avx2,fma,f16c"))) inline int32_t hsum_epi32(__m256i v) {
+__attribute__((target("avx2"))) inline int32_t hsum_epi32(__m256i v) {
     __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
     s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
     s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
@@ -718,6 +751,36 @@ __attribute__((target("avx2,fma,f16c"))) void nvfp4_rows_avx2(const uint8_t * W,
         for (int j = 0; j < N; ++j) y[j][r - r0] = sum[j];
     }
 }
+__attribute__((target("avx2"))) inline __m256i mxfp4_weights32(const uint8_t * codes, __m128i lut, __m128i mask) {
+    const auto q = _mm_loadu_si128(reinterpret_cast<const __m128i *>(codes));
+    const auto lo = _mm_and_si128(q, mask), hi = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
+    return _mm256_set_m128i(_mm_shuffle_epi8(lut, hi), _mm_shuffle_epi8(lut, lo));
+}
+template <int N>
+__attribute__((target("avx2"))) void mxfp4_rows_avx2(const uint8_t * W, int cols, const Xq * const * x, int r0, int r1, float * const * y) {
+    const int blocks = cols / 32;
+    const int64_t rb = int64_t(blocks) * 17;
+    const int d_shift = x[0]->block == 32 ? 0 : 3;
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kNvfp4Codes)), m4 = _mm_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t * row = W + int64_t(r) * rb;
+        float sum[N]{};
+        for (int b = 0; b < blocks; ++b) {
+            const uint8_t * blk = row + int64_t(b) * 17;
+            const auto w = mxfp4_weights32(blk + 1, lut, m4);
+            const auto abs_w = _mm256_abs_epi8(w);
+            const float d = mxfp4_scales[blk[0]];
+            const size_t xdi = size_t(b >> d_shift);
+            for (int j = 0; j < N; ++j) {
+                const auto xv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[j]->q.data() + b * 32));
+                const auto p = _mm256_madd_epi16(_mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(xv, w)), ones);
+                sum[j] += (d * x[j]->d[xdi]) * float(hsum_epi32(p));
+            }
+        }
+        for (int j = 0; j < N; ++j) y[j][r - r0] = sum[j];
+    }
+}
 template<int ActivationBlock>
 __attribute__((target("avx2,fma,f16c"))) void q8_rows_avx2(const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
     const int blocks = cols / 32;
@@ -835,13 +898,21 @@ void quantize_x(const float * x, int cols, Xq & out, int block) {
             }
 }
 
-bool kq_supported(uint32_t type) { return type == kQ8 || block_bytes(type) != 0; }
-int64_t kq_row_bytes(uint32_t type, int cols) { if (type == kQ8) return int64_t(cols / 32) * 34; return type == kNVFP4 ? int64_t(cols / 64) * 36 : int64_t(cols / 256) * block_bytes(type); }
+bool kq_supported(uint32_t type) { return type == kQ8 || type == kMXFP4 || block_bytes(type) != 0; }
+int64_t kq_row_bytes(uint32_t type, int cols) {
+    if (type == kQ8) return int64_t(cols / 32) * 34;
+    if (type == kMXFP4) return int64_t(cols / 32) * 17;
+    return type == kNVFP4 ? int64_t(cols / 64) * 36 : int64_t(cols / 256) * block_bytes(type);
+}
 int64_t kq_aux_row_bytes(uint32_t type, int cols) { return int64_t(cols / 256) * aux_bytes(type); }
 
 void kq_matvec_scalar(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, const Xq & x, int r0, int r1, float * y) {
     if (type == kQ8) {
         (x.block == 32 ? q8_rows_scalar<32> : q8_rows_scalar<256>)(W, cols, x, r0, r1, y);
+        return;
+    }
+    if (type == kMXFP4) {
+        mxfp4_rows_scalar(W, cols, x, r0, r1, y);
         return;
     }
     if (type == kNVFP4) {
@@ -866,10 +937,16 @@ void kq_matvec_scalar(uint32_t type, const uint8_t * W, const uint8_t * aux, int
 }
 
 void kq_matvec(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, const Xq & x, int r0, int r1, float * y) {
-    if (x.block != 256 && type != kNVFP4 && type != kQ8) throw std::invalid_argument("K-quant weights require 256-column activation blocks");
+    if (x.block != 256 && kq_act_block(type) != 32)
+        throw std::invalid_argument("K-quant weights require 256-column activation blocks");
 #ifdef TQ_KQ_X86
     if (have_avx2() && type == kQ8) {
         (x.block == 32 ? q8_rows_avx2<32> : q8_rows_avx2<256>)(W, cols, x, r0, r1, y);
+        return;
+    }
+    if (have_avx2() && type == kMXFP4) {
+        const Xq * x_ptr = &x;
+        mxfp4_rows_avx2<1>(W, cols, &x_ptr, r0, r1, &y);
         return;
     }
     if (have_avx2() && type == kNVFP4) {
@@ -889,10 +966,19 @@ void kq_matvec(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, 
 
 void kq_matmul(uint32_t type, const uint8_t * W, int cols, const Xq * const * x, int m, int r0, int r1, float * const * y) {
     for (int j = 0; j < m; ++j) {
-        if (x[j]->block != x[0]->block || (x[j]->block != 256 && type != kNVFP4 && type != kQ8))
+        if (x[j]->block != x[0]->block || (x[j]->block != 256 && kq_act_block(type) != 32))
             throw std::invalid_argument("incompatible activation quant blocks in expert matmul");
     }
 #ifdef TQ_KQ_X86
+    if (have_avx2() && type == kMXFP4) {
+        if (m == 5) { mxfp4_rows_avx2<5>(W, cols, x, r0, r1, y); return; }
+        int j = 0;
+        for (; j + 4 <= m; j += 4) mxfp4_rows_avx2<4>(W, cols, x + j, r0, r1, y + j);
+        if (m - j == 3) { mxfp4_rows_avx2<3>(W, cols, x + j, r0, r1, y + j); return; }
+        if (m - j == 2) { mxfp4_rows_avx2<2>(W, cols, x + j, r0, r1, y + j); return; }
+        if (j < m) mxfp4_rows_avx2<1>(W, cols, x + j, r0, r1, y + j);
+        return;
+    }
     if (have_avx2() && type == kNVFP4) {
         int j = 0;
         const bool short_block = m > 0 && x[0]->block == 32;

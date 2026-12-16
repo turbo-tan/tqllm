@@ -245,6 +245,168 @@ int main() {
     std::printf("graph: %llu jobs answered\n", (unsigned long long)(pool.jobs() - jobs0));
     if (pool.jobs() - jobs0 != 2000) { std::fprintf(stderr, "FAIL expected 2000 jobs\n"); ++fails; }
     for (void * p : blocks) cudaFreeHost(p);
+
+    // MXFP4 (type 39) + per-layer SwiGLU clamping + block-32 small dims (H=64, F=32) + multi-token kq_matmul under graph replay.
+    {
+        constexpr int mH = 64, mF = 32, mE = 6, mK = 3, mN = 5;
+        constexpr float mLim = 3.5f;
+        const int64_t rg = tqllm::cpu::kq_row_bytes(39, mH), rd = tqllm::cpu::kq_row_bytes(39, mF);
+        auto mk_mx = [&](int nrows, int cols) {
+            const int64_t rb = tqllm::cpu::kq_row_bytes(39, cols);
+            std::vector<uint8_t> w(size_t(rb * nrows));
+            for (auto & b : w) b = uint8_t(rng());
+            for (int64_t k = 0; k < int64_t(w.size()) / 17; ++k) w[size_t(k * 17)] = uint8_t(125 + rng() % 5);
+            return w;
+        };
+        const auto mg = mk_mx(mE * mF, mH), mu = mk_mx(mE * mF, mH), md = mk_mx(mE * mH, mF);
+        tqllm::MoeCpuPool mpool(mH, mF, 1);
+        mpool.set_layer(0, 39, 39, 39, mg, mu, md, mE);
+        mpool.set_swiglu_limit(0, mLim);
+        mpool.start(2);
+
+        std::vector<__half> mx(size_t(mN) * mH);
+        for (auto & v : mx) v = __float2half(std::uniform_real_distribution<float>(-4.f, 4.f)(rng));
+        // Force multi-token expert sharing (all 5 tokens share expert 0, 3 share expert 2).
+        const std::vector<int> mids = {0, 2, 1,  0, 2, 3,  0, 2, 4,  0, 5, 1,  0, 3, 5};
+        const std::vector<int> mslot = {0, 1, 2, 3, 4, 5};
+        int * dm_ids = nullptr, * dm_slot = nullptr, * dm_dev = nullptr;
+        __half * dm_x = nullptr;
+        __nv_bfloat16 * dm_out = nullptr;
+        CK(cudaMalloc(&dm_ids, mids.size() * 4));
+        CK(cudaMalloc(&dm_slot, mslot.size() * 4));
+        CK(cudaMalloc(&dm_dev, (3 + tqllm::MoeCpuReq::kMaxAssign) * 4));
+        CK(cudaMemset(dm_dev, 0, (3 + tqllm::MoeCpuReq::kMaxAssign) * 4));
+        CK(cudaMalloc(&dm_x, mx.size() * 2));
+        CK(cudaMalloc(&dm_out, size_t(mN) * mK * mH * 2));
+        CK(cudaMemcpy(dm_ids, mids.data(), mids.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dm_slot, mslot.data(), mslot.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dm_x, mx.data(), mx.size() * 2, cudaMemcpyHostToDevice));
+        const tqllm_cuda::MoeCpuLink mlk = link_of(mpool, dm_dev);
+
+        cudaGraph_t mg_g = nullptr;
+        cudaGraphExec_t mg_ge = nullptr;
+        CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+        tqllm_cuda::moe_cpu_post(dm_ids, mN, mK, mK, dm_slot, 0, dm_x, mH, mlk, s);
+        tqllm_cuda::moe_cpu_wait(mlk, dm_out, mH, s);
+        CK(cudaStreamEndCapture(s, &mg_g));
+        CK(cudaGraphInstantiate(&mg_ge, mg_g, 0));
+        CK(cudaGraphLaunch(mg_ge, s));
+        CK(cudaStreamSynchronize(s));
+        std::vector<uint16_t> mgot(size_t(mN) * mK * mH);
+        CK(cudaMemcpy(mgot.data(), dm_out, mgot.size() * 2, cudaMemcpyDeviceToHost));
+        for (int a = 0; a < mN * mK; ++a) {
+            const int e = mids[size_t(a)], t = a / mK;
+            std::vector<float> xf(mH), gv(mF), uv(mF), av(mF), ov(mH);
+            for (int j = 0; j < mH; ++j) xf[size_t(j)] = __half2float(mx[size_t(t) * mH + j]);
+            tqllm::cpu::Xq xq, aq;
+            tqllm::cpu::quantize_x(xf.data(), mH, xq, 32);
+            tqllm::cpu::kq_matvec(39, mg.data() + int64_t(e) * mF * rg, mH, xq, 0, mF, gv.data());
+            tqllm::cpu::kq_matvec(39, mu.data() + int64_t(e) * mF * rg, mH, xq, 0, mF, uv.data());
+            for (int j = 0; j < mF; ++j) {
+                const float g0 = std::min(bfr(gv[size_t(j)]), mLim);
+                const float u0 = std::clamp(bfr(uv[size_t(j)]), -mLim, mLim);
+                av[size_t(j)] = bfr(g0 / (1.f + std::exp(-g0)) * u0);
+            }
+            tqllm::cpu::quantize_x(av.data(), mF, aq, 32);
+            tqllm::cpu::kq_matvec(39, md.data() + int64_t(e) * mH * rd, mF, aq, 0, mH, ov.data());
+            for (int j = 0; j < mH; ++j) {
+                if (mgot[size_t(a) * mH + j] != f2bf(ov[size_t(j)])) {
+                    std::fprintf(stderr, "FAIL MXFP4 MoeCpuPool assignment %d col %d mismatch\n", a, j);
+                    ++fails;
+                    break;
+                }
+            }
+        }
+        cudaGraphExecDestroy(mg_ge);
+        cudaGraphDestroy(mg_g);
+        cudaFree(dm_ids); cudaFree(dm_slot); cudaFree(dm_dev); cudaFree(dm_x); cudaFree(dm_out);
+    }
+
+    // Bounds validation (H > kMoeCpuMaxHidden / F > kMoeCpuMaxFf rejected) & multi-layer varying-ne graph stress (plan ring).
+    {
+        bool threw_h = false, threw_f = false;
+        try { tqllm::MoeCpuPool bad_h(tqllm::cpu::kMoeCpuMaxHidden + 32, 64, 1); }
+        catch (const std::runtime_error &) { threw_h = true; }
+        try { tqllm::MoeCpuPool bad_f(64, tqllm::cpu::kMoeCpuMaxFf + 32, 1); }
+        catch (const std::runtime_error &) { threw_f = true; }
+        if (!threw_h || !threw_f) {
+            std::fprintf(stderr, "FAIL MoeCpuPool must reject hidden > %d or ff > %d\n",
+                         tqllm::cpu::kMoeCpuMaxHidden, tqllm::cpu::kMoeCpuMaxFf);
+            ++fails;
+        }
+
+        // Back-to-back multi-layer graph stress with 4 threads and alternating ne (1..6 unique experts)
+        // to exercise PlanSlot ring isolation under overlapping worker exit / next-job posting.
+        constexpr int sH = 64, sF = 32, sE = 8, sK = 3, sN = 5, sL = 3;
+        auto mk_mx_s = [&](int nrows, int cols) {
+            const int64_t rb = tqllm::cpu::kq_row_bytes(39, cols);
+            std::vector<uint8_t> w(size_t(rb * nrows));
+            for (auto & b : w) b = uint8_t(rng());
+            for (int64_t k = 0; k < int64_t(w.size()) / 17; ++k) w[size_t(k * 17)] = uint8_t(125 + rng() % 4);
+            return w;
+        };
+        tqllm::MoeCpuPool spool(sH, sF, sL);
+        for (int l = 0; l < sL; ++l) {
+            const auto sg = mk_mx_s(sE * sF, sH), su = mk_mx_s(sE * sF, sH), sd = mk_mx_s(sE * sH, sF);
+            spool.set_layer_bytes(l, 39, 39, 39, sg.data(), sg.size(), su.data(), su.size(), sd.data(), sd.size(), sE);
+            spool.set_swiglu_limit(l, 4.0f);
+        }
+        spool.start(4);
+        std::vector<__half> sx(size_t(sN) * sH);
+        for (auto & v : sx) v = __float2half(std::uniform_real_distribution<float>(-2.f, 2.f)(rng));
+        const std::vector<int> sslot = {0, 1, 2, 3, 4, 5, 6, 7};
+        // Three distinct routing patterns with different unique expert counts (ne = 1, 4, 6).
+        const std::vector<int> sids0(size_t(sN * sK), 0);
+        const std::vector<int> sids1 = {0, 1, 2,  0, 1, 3,  1, 2, 3,  0, 2, 3,  0, 1, 2};
+        const std::vector<int> sids2 = {0, 1, 2,  3, 4, 5,  0, 3, 5,  1, 2, 4,  0, 4, 5};
+        int * d_si0 = nullptr, * d_si1 = nullptr, * d_si2 = nullptr, * d_ss = nullptr, * d_sdev = nullptr;
+        __half * d_sx = nullptr;
+        __nv_bfloat16 * d_so[3] = {};
+        CK(cudaMalloc(&d_si0, sids0.size() * 4)); CK(cudaMalloc(&d_si1, sids1.size() * 4)); CK(cudaMalloc(&d_si2, sids2.size() * 4));
+        CK(cudaMalloc(&d_ss, sslot.size() * 4));
+        CK(cudaMalloc(&d_sdev, (3 + tqllm::MoeCpuReq::kMaxAssign) * 4));
+        CK(cudaMemset(d_sdev, 0, (3 + tqllm::MoeCpuReq::kMaxAssign) * 4));
+        CK(cudaMalloc(&d_sx, sx.size() * 2));
+        CK(cudaMemcpy(d_si0, sids0.data(), sids0.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_si1, sids1.data(), sids1.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_si2, sids2.data(), sids2.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_ss, sslot.data(), sslot.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_sx, sx.data(), sx.size() * 2, cudaMemcpyHostToDevice));
+        for (int l = 0; l < 3; ++l) CK(cudaMalloc(&d_so[l], size_t(sN) * sK * sH * 2));
+        const tqllm_cuda::MoeCpuLink slk = link_of(spool, d_sdev);
+        const int * d_si[3] = {d_si0, d_si1, d_si2};
+
+        cudaGraph_t sg_g = nullptr;
+        cudaGraphExec_t sg_ge = nullptr;
+        CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+        for (int l = 0; l < 3; ++l) {
+            tqllm_cuda::moe_cpu_post(d_si[l], sN, sK, sK, d_ss, l, d_sx, sH, slk, s);
+            tqllm_cuda::moe_cpu_wait(slk, d_so[l], sH, s);
+        }
+        CK(cudaStreamEndCapture(s, &sg_g));
+        CK(cudaGraphInstantiate(&sg_ge, sg_g, 0));
+        std::vector<uint16_t> sref[3];
+        for (int rep = 0; rep < 64; ++rep) {
+            CK(cudaGraphLaunch(sg_ge, s));
+            CK(cudaStreamSynchronize(s));
+            for (int l = 0; l < 3; ++l) {
+                std::vector<uint16_t> cur(size_t(sN) * sK * sH);
+                CK(cudaMemcpy(cur.data(), d_so[l], cur.size() * 2, cudaMemcpyDeviceToHost));
+                if (rep == 0) sref[l] = std::move(cur);
+                else if (cur != sref[l]) {
+                    std::fprintf(stderr, "FAIL multi-layer varying-ne replay %d layer %d differs\n", rep, l);
+                    ++fails;
+                    rep = 64;
+                    break;
+                }
+            }
+        }
+        cudaGraphExecDestroy(sg_ge);
+        cudaGraphDestroy(sg_g);
+        for (int l = 0; l < 3; ++l) cudaFree(d_so[l]);
+        cudaFree(d_si0); cudaFree(d_si1); cudaFree(d_si2); cudaFree(d_ss); cudaFree(d_sdev); cudaFree(d_sx);
+    }
+
     if (fails) return 1;
     std::puts("moe_cpu_pool: ok");
     return 0;

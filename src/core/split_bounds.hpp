@@ -22,7 +22,8 @@ struct HostRoom { bool limited = false; uint64_t cap = 0, available = 0, need_on
 // `cost`: each layer's device bytes; `fixed`: bytes every rank holds besides its layers; `free_b`: this rank's free bytes
 inline std::vector<LayerRange> agree_split(TpComm & tp, const std::vector<uint64_t> & cost, uint64_t fixed, uint64_t free_b,
                                            const std::vector<uint32_t> & manual, const HostRoom & room = {},
-                                           const std::function<bool(uint32_t)> & clean_cut = {}) {
+                                           const std::function<bool(uint32_t)> & clean_cut = {},
+                                           int max_last_cut = -1) {
     const int world = tp.world();
     const uint32_t layers = uint32_t(cost.size());
     struct Report { uint64_t free_b, layers, cap_b, avail_b, need_b, limited; char host[48]; };
@@ -58,6 +59,7 @@ inline std::vector<LayerRange> agree_split(TpComm & tp, const std::vector<uint64
             std::fprintf(stderr, "tqllm: --split layer: the last rank (%s) has the least host RAM room and also holds the head's prompt buffers: "
                                  "start the box with the most RAM as the last rank (--tp-rank %d)\n", all[size_t(world - 1)].host, world - 1);
         bounds = manual.empty() ? bounds_by_budget(cost, budget, cap) : manual;
+        if (manual.empty() && max_last_cut >= 0) clamp_last_bound(bounds, max_last_cut);
         if (manual.empty() && clean_cut) prefer_clean_cuts(bounds, cost, budget, cap, clean_cut);
         split_ranges(layers, world, bounds);  // validates --split-at
         tp.ctl_send(bounds.data(), bounds.size() * sizeof(uint32_t));

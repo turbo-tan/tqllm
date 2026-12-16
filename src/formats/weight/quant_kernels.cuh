@@ -477,6 +477,20 @@ void mxfp8_expert_matvec(const void * w, const __half * x, __nv_bfloat16 * y, in
 // expert's rows decoded once per 64 assignments to FP16 tiles, FP16 tensor-core GEMM, F32 accumulate
 void mxfp8_expert_gemm(const void * w, const __half * x, __nv_bfloat16 * y, int rows, int k, const int * counts, const int * groups, int capacity,
                        int experts, int topk, bool per_expert_input, cudaStream_t);
+// GGML_MXFP4 (type 39): split 16-byte nibble blocks (w) + 1-byte E8M0 scales per 32 weights (aux); k % 32 == 0
+void mxfp4_matvec(const void * w, const void * aux, const __half * x, void * y, bool f32_out,
+                  int rows, int k, int n, cudaStream_t, int ldy = 0);
+void mxfp4_dequant_h(const void * w, const void * aux, __half * out, int rows, int k, cudaStream_t);
+void mxfp4_expert_matvec(const void * w, const void * aux, const __half * x, __nv_bfloat16 * y,
+                         int rows, int k, const int * ids, int n, int topk, bool per_expert_input, cudaStream_t);
+void mxfp4_expert_matvec2(const void * wa, const void * auxa, const void * wb, const void * auxb,
+                          const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
+                          int rows, int k, const int * ids, int n, int topk, cudaStream_t);
+void mxfp4_expert_matvec_dedup(const void * w, const void * aux, const __half * x, __nv_bfloat16 * y,
+                               int rows, int k, const int * dmap, int groups, cudaStream_t);
+void mxfp4_expert_matvec_dedup2(const void * wa, const void * auxa, const void * wb, const void * auxb,
+                                const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
+                                int rows, int k, const int * dmap, int groups, cudaStream_t);
 // FP8T: rows of k E4M3 bytes, one F32 scale per row (k % 64 == 0); 1..16 columns, tensor cores; ldy 0 = rows
 void fp8t_matvec(const void * w, const float * scale, const __half * x, void * y, bool f32_out, int rows, int k, int n,
                  cudaStream_t, int ldy);

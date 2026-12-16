@@ -1801,7 +1801,7 @@ void test_cuda_split_mixed_engine(const std::string &path, const std::string &di
             Model model(id == 0 ? other : path, "", 96, 1, options);
         } catch (const std::runtime_error &e) {
             const std::string error = e.what();
-            return error.find(" runs build ") != std::string::npos && error.find("/ds41-v3") != std::string::npos;
+            return error.find(" runs build ") != std::string::npos && error.find("/ds41-v5") != std::string::npos;
         }
         return false;
     };

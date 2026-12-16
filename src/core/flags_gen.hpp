@@ -22,6 +22,7 @@ inline constexpr Flag ALL[] = {
     {"TQLLM_GLM_EXPERTS", Kind::User, "-", "GLM-5.3-Flash: packed expert file (glm-pack-experts MODEL.gguf OUT.tqfnexp) for the expert banks: a bank miss copies the expert instead of repacking it; the engine page-locks it when it is at most half the host RAM, which also lets it prefetch (TQLLM_GLM_EXPERT_PF); a bigger file copies misses through pinned staging", ""},
     {"TQLLM_HOST_TIER", Kind::User, "auto", "DeepSeek-V4.1: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM in 512 MiB chunks on discrete Linux/Windows GPUs, off under WSL; off / 0: disable; N: cap at N GiB)", ""},
     {"TQLLM_DS41_SUFFIX_DRAFT", Kind::User, "auto", "DeepSeek-V4.1: SuffixCopy context-lookup speculative drafting depth (auto: adaptive up to 6 tokens, 0 / off: disable, 1..7: explicit max draft tokens)", ""},
+    {"TQLLM_DS41_DSPARK_CONF", Kind::User, "auto", "DeepSeek-V4.1: DSpark neural drafter confidence gating (auto: survival policy slot0>=0.65 / cum>=0.48 on partial-VRAM expert banks, 0.25 / 0.15 on full-VRAM banks; 0 / off: accept all draft slots; float in [0.0, 1.0]: explicit per-slot cutoff)", ""},
     {"TQLLM_DEBUG_DRAFT", Kind::Retired, "-", "removed", "TQLLM_DEBUG=draft"},
     {"TQLLM_DFLASH", Kind::Retired, "-", "removed", "-md / --model-draft FILE"},
     {"TQLLM_DRAFT_D", Kind::Retired, "-", "removed", "tqserve --draft-max N"},

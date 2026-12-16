@@ -118,6 +118,13 @@ struct PluginPatch final : WeightFormat {
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * ids, int n, int topk, bool per,
                        cudaStream_t s) const override { base->expert_matvec(m, x, y, rows, ids, n, topk, per, s); }
     bool has_expert_matvec2() const override { return base->has_expert_matvec2(); }
+    bool can_expert_matvec2(const Mat & a, const Mat & b, int rows) const override {
+        if (a.fmt != this || b.fmt != this) return false;
+        Mat aa = a, bb = b;
+        aa.fmt = base.get();
+        bb.fmt = base.get();
+        return base->can_expert_matvec2(aa, bb, rows);
+    }
     void expert_matvec2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
                         int rows, const int * ids, int n, int topk, cudaStream_t s) const override {
         base->expert_matvec2(a, b, x, ya, yb, rows, ids, n, topk, s);

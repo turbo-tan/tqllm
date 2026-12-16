@@ -141,6 +141,21 @@ inline std::vector<uint32_t> bounds_by_budget(const std::vector<uint64_t> & cost
     return bounds;
 }
 
+// Cap the final split boundary at `max_last_cut` (e.g. so a last-rank drafter's tapped layers all reside on the last
+// rank), pulling earlier boundaries down strictly as needed so every rank keeps at least one layer.
+inline void clamp_last_bound(std::vector<uint32_t> & bounds, int max_last_cut) {
+    if (bounds.empty() || max_last_cut < 0) return;
+    if (uint32_t(max_last_cut) < uint32_t(bounds.size()))
+        throw std::invalid_argument("--split layer: cannot place required last-rank layers on rank " +
+                                    std::to_string(bounds.size()) + " (min layer " + std::to_string(max_last_cut) +
+                                    " < rank index)");
+    if (bounds.back() <= uint32_t(max_last_cut)) return;
+    bounds.back() = uint32_t(max_last_cut);
+    for (size_t i = bounds.size() - 1; i > 0; --i) {
+        if (bounds[i - 1] >= bounds[i]) bounds[i - 1] = bounds[i] - 1;
+    }
+}
+
 // Prefer a nearby cut that avoids relaying state, if both affected ranks still fit.
 inline void prefer_clean_cuts(std::vector<uint32_t> & bounds, const std::vector<uint64_t> & cost,
                               const std::vector<uint64_t> & budget, const std::vector<uint64_t> & cap,

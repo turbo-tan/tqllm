@@ -83,6 +83,9 @@ keys:
   - name: drip
     value: ""
     doc: "expert caches: each background refill drip (experts, MB, still queued) on stderr"
+  - name: ds41_dspark_probe
+    value: ""
+    doc: "DeepSeek-V4.1 DSpark: log per-slot draft agreement, latency (ms), and confidence scores on stderr"
   - name: ds41_prof
     value: ""
     doc: "DeepSeek-V4.1 CUDA: per prefill chunk and request, wall ms per phase (synchronized), expert bank hits / misses / upload MB and storage reads on stderr"

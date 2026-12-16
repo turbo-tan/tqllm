@@ -1,9 +1,12 @@
 // Pure CPU tests for DeepSeek-V4.1 VRAM budget, bank borrowing, and hot-preserving prefill lot planning.
 #include "ds41_plan.hpp"
 #include "expert_heat_policy.hpp"
+#include "layer_split.hpp"
+#include "spec_depth_policy.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -720,6 +723,40 @@ void test_adaptive_heat_policy() {
         try { (void) ds41_parse_suffix_draft_env(bad); } catch (const std::invalid_argument &) { threw = true; }
         check(threw, "TQLLM_DS41_SUFFIX_DRAFT parser rejects out-of-range/malformed values");
     }
+    check(ds41_parse_dspark_conf_env(nullptr) < 0.0f &&
+          ds41_parse_dspark_conf_env("") < 0.0f &&
+          ds41_parse_dspark_conf_env("auto") < 0.0f &&
+          ds41_parse_dspark_conf_env(" AUTO ") < 0.0f &&
+          ds41_parse_dspark_conf_env("off") == 0.0f &&
+          ds41_parse_dspark_conf_env("0") == 0.0f &&
+          ds41_parse_dspark_conf_env(" 0.65 ") == 0.65f &&
+          ds41_parse_dspark_conf_env("1.0") == 1.0f,
+          "TQLLM_DS41_DSPARK_CONF parser handles auto, off/0 and [0.0, 1.0]");
+    // Single/multi-GPU CPU-offload planner: exact VRAM boundary, host headroom, and overflow safety.
+    {
+        constexpr uint64_t GiB = uint64_t(1) << 30;
+        // 2x3090 partial VRAM + 125 GiB RAM -> offload enabled.
+        check(ds41_should_offload_dspark_experts(true, 8 * GiB, 7 * GiB, 220 * GiB, 34 * GiB, 100 * GiB),
+              "offloads DSpark experts when target routed experts exceed available VRAM and host RAM has headroom");
+        // Full-VRAM GPU where target fits with DSpark GPU-resident -> keep on GPU.
+        check(!ds41_should_offload_dspark_experts(true, 8 * GiB, 7 * GiB, 120 * GiB, 160 * GiB, 100 * GiB),
+              "keeps DSpark experts on GPU when target model fits in VRAM");
+        // Insufficient host RAM (<= 2 * routed + 4 GiB) -> keep on GPU.
+        check(!ds41_should_offload_dspark_experts(true, 8 * GiB, 7 * GiB, 220 * GiB, 34 * GiB, 18 * GiB),
+              "refuses DSpark CPU offload when host RAM headroom <= 2*routed + 4 GiB");
+        // Unsupported format or overflow guard -> keep on GPU.
+        check(!ds41_should_offload_dspark_experts(false, 8 * GiB, 7 * GiB, 220 * GiB, 34 * GiB, 100 * GiB) &&
+              !ds41_should_offload_dspark_experts(true, 7 * GiB, 7 * GiB, 220 * GiB, 34 * GiB, 100 * GiB) &&
+              !ds41_should_offload_dspark_experts(true, std::numeric_limits<uint64_t>::max(),
+                                                  std::numeric_limits<uint64_t>::max() - 1,
+                                                  220 * GiB, 34 * GiB, std::numeric_limits<uint64_t>::max()),
+              "offload planner rejects unsupported formats, invalid sizes, and uint64 overflow");
+    }
+    for (const char *bad : {"-0.1", "1.01", "0.5x", "nan", "inf", "abc"}) {
+        bool threw = false;
+        try { (void) ds41_parse_dspark_conf_env(bad); } catch (const std::invalid_argument &) { threw = true; }
+        check(threw, "TQLLM_DS41_DSPARK_CONF parser rejects out-of-range/malformed values");
+    }
     check(ds41_can_verify_tokens(1, 64, 512) &&
           !ds41_can_verify_tokens(2, 512, 512) &&
           !ds41_can_verify_tokens(5, 516, 512) &&
@@ -791,6 +828,66 @@ void test_adaptive_heat_policy() {
         p5.credit_decode(0, {20}, 0.2f);
         check(std::fabs((p5.short_h[20] - h20_before) - 0.2f) < 1e-6f,
               "credit_decode(weight=1/n) applies fractional credit cleanly");
+    }
+    // 9l. Automatic split last-rank tap bound (clamp_last_bound + prefer_clean_cuts when initial cut > min_tap + 2).
+    {
+        const std::vector<uint64_t> cost(40, 100);
+        const std::vector<uint64_t> budget = {3200, 1000};
+        const std::vector<uint64_t> cap = {0, 0};
+        auto bounds = bounds_by_budget(cost, budget, cap);
+        check(bounds.size() == 1 && bounds[0] > 26, "unconstrained split places cut > min_tap + 2");
+        clamp_last_bound(bounds, 24);
+        prefer_clean_cuts(bounds, cost, budget, cap, [](uint32_t cut) { return cut <= 24 && (cut % 2 == 0); });
+        check(bounds[0] <= 24, "clamp_last_bound enforces hard upper bound <= min_tap even when > min_tap + 2");
+
+        // Multi-rank strict ordering when clamping pulls earlier boundaries down.
+        std::vector<uint32_t> b3 = {25, 30};
+        clamp_last_bound(b3, 24);
+        check(b3[0] == 23 && b3[1] == 24, "clamp_last_bound preserves strict ordering on 3+ ranks");
+
+        bool threw = false;
+        std::vector<uint32_t> b_bad = {2};
+        try { clamp_last_bound(b_bad, 0); } catch (const std::invalid_argument &) { threw = true; }
+        check(threw, "clamp_last_bound rejects impossible min_tap < world - 1");
+    }
+    // 9m. DsparkSpecPolicy: deterministic slot-0 + cumulative-survival depth selection (partial vs full VRAM),
+    // pre-LM-head slot-0 admission, NaN rejection, and explicit marginal override.
+    {
+        // Partial-VRAM auto: slot 0 >= 0.65, tail cumulative survival >= 0.48.
+        DsparkSpecPolicy p_part(/*partial_vram=*/true, -1.0f);
+        check(p_part.is_auto() && std::fabs(p_part.slot0_threshold() - 0.65f) < 1e-6f &&
+              std::fabs(p_part.active_threshold() - 0.48f) < 1e-6f,
+              "partial-VRAM auto policy uses 0.65 slot0 + 0.48 cumulative survival");
+        check(!p_part.admit_slot0(0.64f, 4) && p_part.admit_slot0(0.65f, 4) &&
+              !p_part.admit_slot0(std::numeric_limits<float>::quiet_NaN(), 4),
+              "partial-VRAM admit_slot0 enforces 0.65 and rejects NaN");
+        // [0.75, 0.78, 0.75, 0.90]: surv = [0.75, 0.585, 0.439, ...] -> keeps strong slot-1, prunes weak slot-2 tail.
+        const float c_tail[4] = {0.75f, 0.78f, 0.75f, 0.90f};
+        check(p_part.choose_depth(c_tail, 4) == 2,
+              "partial-VRAM cumulative survival keeps strong slot-1 and prunes weak slot-2 tail");
+        const float c_high[4] = {0.95f, 0.95f, 0.95f, 0.95f};
+        check(p_part.choose_depth(c_high, 4) == 4, "high-confidence chain keeps full depth");
+
+        // Full-VRAM auto: slot 0 >= 0.25, tail cumulative survival >= 0.15.
+        DsparkSpecPolicy p_full(/*partial_vram=*/false, -1.0f);
+        check(p_full.admit_slot0(0.25f, 4) && !p_full.admit_slot0(0.24f, 4),
+              "full-VRAM auto policy uses 0.25 slot0 + 0.15 cumulative survival");
+        check(p_full.choose_depth(c_tail, 4) == 4, "full-VRAM keeps all 4 slots when survival >= 0.15");
+
+        // Explicit threshold preserves per-slot marginal cutoff (and 0 disables pruning).
+        DsparkSpecPolicy p_exp(/*partial_vram=*/true, 0.65f);
+        check(!p_exp.is_auto() && !p_exp.admit_slot0(0.64f, 4) && p_exp.admit_slot0(0.65f, 4),
+              "explicit threshold enforces exact slot-0 cutoff");
+        const float e_confs[4] = {0.70f, 0.66f, 0.60f, 0.90f};
+        check(p_exp.choose_depth(e_confs, 4) == 2, "explicit threshold truncates at first slot < thresh");
+        DsparkSpecPolicy p_off(/*partial_vram=*/true, 0.0f);
+        const float z_confs[4] = {0.01f, 0.01f, 0.01f, 0.01f};
+        check(!p_off.needs_confidence() && p_off.admit_slot0(0.01f, 4) && p_off.choose_depth(z_confs, 4) == 4,
+              "explicit threshold 0 disables confidence gating and accepts all slots");
+        // NaN explicit_conf must fall back to auto instead of disabling thresholds.
+        DsparkSpecPolicy p_nan(/*partial_vram=*/true, std::numeric_limits<float>::quiet_NaN());
+        check(p_nan.is_auto() && p_nan.needs_confidence() && std::fabs(p_nan.slot0_threshold() - 0.65f) < 1e-6f,
+              "NaN explicit_conf safely falls back to hardware-aware auto policy");
     }
 }
 }  // namespace

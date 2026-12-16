@@ -80,7 +80,7 @@ class MixedExpertCache {
     void prefetch_impl(int layer, const std::vector<int> & expert_ids, cudaStream_t copy_stream, bool after_release);
     std::vector<int> prepare_impl(int layer, const std::vector<int> & expert_ids, int temporary_slots,
                                   bool prefill_lot, bool protect_scan, bool demand_accounting = true,
-                                  int verify_tokens = 1);
+                                  int verify_tokens = 1, bool defer_heat = false);
     int drip_from_loader(size_t budget);
 public:
     using Source = std::function<std::array<ExpertPayload, 3>(int layer, int expert)>;
@@ -105,8 +105,17 @@ public:
                                          int temporary_slots, bool protect_scan);
     std::vector<int> prepare(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);
     // Multi-token speculative verify prepare: scales ARC-Heat adaptation by 1/n_tokens so speculative
-    // misses do not collapse long-term heat or evict hot VRAM residents.
-    std::vector<int> prepare_verify(int layer, const std::vector<int> & expert_ids, int n_tokens);
+    // misses do not collapse long-term heat or evict hot VRAM residents. When `defer_heat` is true,
+    // heat/age/frequency updates are deferred to commit_verify_heat() so rejected draft tokens do not
+    // pollute resident cache priority.
+    std::vector<int> prepare_verify(int layer, const std::vector<int> & expert_ids, int n_tokens,
+                                    bool defer_heat = false);
+    // Apply committed-prefix heat/age/frequency updates for the `n_committed` tokens accepted after verify.
+    // Calling with n_committed == 0 discards any deferred verify-miss state without updating heat or ages.
+    void commit_verify_heat(int layer, const int * committed_ids, size_t count, int n_committed);
+    void commit_verify_heat(int layer, const std::vector<int> & committed_ids, int n_committed) {
+        commit_verify_heat(layer, committed_ids.data(), committed_ids.size(), n_committed);
+    }
     // Order miss uploads before subsequent work on the compute stream.
     std::vector<int> prepare_for_compute(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);
     // Optional source of experts already in the bank row layout: one contiguous block per expert,

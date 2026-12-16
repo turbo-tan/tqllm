@@ -107,11 +107,12 @@ void* grow(void** p, size_t& cap, size_t need) {
     if (need <= cap) return *p;
     if (*p) { cudaFree(*p); *p = nullptr; cap = 0; }
     void* np = nullptr;
-    if (cudaMalloc(&np, need) != cudaSuccess) {
+    const cudaError_t err = cudaMalloc(&np, need);
+    if (err != cudaSuccess) {
         size_t free_b = 0, tot = 0;
         cudaMemGetInfo(&free_b, &tot);
         throw std::runtime_error("x3: scratch allocation failed (" + std::to_string(need) + " bytes, free " +
-                                 std::to_string(free_b) + ")");
+                                 std::to_string(free_b) + "): " + std::string(cudaGetErrorString(err)));
     }
     *p = np; cap = need;
     return np;
@@ -234,17 +235,20 @@ struct X3Format final : WeightFormat {
                 throw std::runtime_error("x3: weights on a second GPU in one process are not supported (the routed-expert and "
                                          "matvec scratch is one per process): run one tqserve per GPU (--split layer)");
             sc.device = dev;
-            size_t lb = 0;
-            for (const X3Part& p : d->parts) {
-                lb = std::max(lb, p.codec->ws_bytes(p.cols, p.rows));
-            }
-            const int nb = max_matvec_cols();
-            grow(reinterpret_cast<void**>(&sc.a), sc.a_cap, size_t(nb) * cols * sizeof(float));
-            grow(reinterpret_cast<void**>(&sc.had), sc.had_cap, size_t(nb) * cols * sizeof(half));
-            grow(reinterpret_cast<void**>(&sc.c), sc.c_cap, size_t(nb) * rows * sizeof(float));
-            if (lb) grow(reinterpret_cast<void**>(&sc.locks), sc.locks_cap, lb);
-            window_scratch(sc, *d);
             build_bank(*d, sc);
+            const bool dense_like = !d->bank || d->parts.size() <= size_t(x3::XW_MAX_PARTS);
+            if (dense_like) {
+                if (window_ok(*d) || window_f32_ok(*d)) window_scratch(sc, *d);
+                if (!window_ok(*d)) {
+                    size_t lb = 0;
+                    for (const X3Part& p : d->parts) lb = std::max(lb, p.codec->ws_bytes(p.cols, p.rows));
+                    const int nb = max_matvec_cols();
+                    grow(reinterpret_cast<void**>(&sc.a), sc.a_cap, size_t(nb) * cols * sizeof(float));
+                    grow(reinterpret_cast<void**>(&sc.had), sc.had_cap, size_t(nb) * cols * sizeof(half));
+                    grow(reinterpret_cast<void**>(&sc.c), sc.c_cap, size_t(nb) * rows * sizeof(float));
+                    if (lb) grow(reinterpret_cast<void**>(&sc.locks), sc.locks_cap, lb);
+                }
+            }
         }
 
         // dense matrices take the int8 prefill path: their row scales at load, as before (built on the first prefill they
@@ -277,7 +281,9 @@ struct X3Format final : WeightFormat {
         if (d.sc) return;
         const int rows = d.rows, cols = d.cols;
         {
-            if (cudaMalloc(&d.sc, size_t(rows) * 4) != cudaSuccess) throw std::runtime_error("x3: row scale allocation failed");
+            const cudaError_t err = cudaMalloc(&d.sc, size_t(rows) * 4);
+            if (err != cudaSuccess)
+                throw std::runtime_error(std::string("x3: row scale allocation failed: ") + cudaGetErrorString(err));
             void* tmp_h = nullptr;
             size_t tmp_h_cap = 0;
             void* tmp_q = nullptr;
@@ -297,6 +303,10 @@ struct X3Format final : WeightFormat {
     }
 
     bool has_expert_matvec() const override { return true; }
+    bool can_expert_matvec2(const Mat& a, const Mat& b, int rows) const override {
+        if (a.fmt != this || b.fmt != this || !a.aux || !b.aux) return false;
+        return can_pair(*static_cast<const X3Desc*>(a.aux), *static_cast<const X3Desc*>(b.aux), rows);
+    }
 
     // y [count][rows], count = n * topk routed slots (ids [n][topk]); x [n][cols], or [count][cols] when
     // per_slot_input (the down projection reads each slot's own activation).
@@ -465,10 +475,14 @@ private:
         }
         d.expert_codec = std::move(ec);
         void* dev = nullptr;
-        if (cudaMalloc(&dev, host.size() * sizeof(x3::XwExpert)) != cudaSuccess ||
-            cudaMemcpy(dev, host.data(), host.size() * sizeof(x3::XwExpert), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)  // landed before any stream reads the bank
-            throw std::runtime_error("x3: expert bank upload failed");
+        cudaError_t err = cudaMalloc(&dev, host.size() * sizeof(x3::XwExpert));
+        if (err == cudaSuccess)
+            err = cudaMemcpy(dev, host.data(), host.size() * sizeof(x3::XwExpert), cudaMemcpyHostToDevice);
+        if (err == cudaSuccess) err = cudaStreamSynchronize(cudaStreamPerThread);  // landed before any stream reads the bank
+        if (err != cudaSuccess) {
+            if (dev) cudaFree(dev);
+            throw std::runtime_error(std::string("x3: expert bank upload failed: ") + cudaGetErrorString(err));
+        }
         d.bank = static_cast<x3::XwExpert*>(dev);
         // parts x columns: a decode part has one column, a verify part (distinct expert) up to n; parts x n <= MAX x MAX_N / 4
         const size_t slots = x3::XW_MOE_MAX_PARTS, cols_n = slots * x3::XW_MAX_N, rows = size_t(d.parts.front().rows);

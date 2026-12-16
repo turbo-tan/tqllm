@@ -963,6 +963,7 @@ void test_dpos_graph_replay();
 void test_iq_vec_matvec();
 void test_iq_dedup_matvec();
 void test_fp16_swa_and_f32_math_parity();
+void test_dspark_kernels();
 
 int main() {
     int devices = 0;
@@ -996,6 +997,7 @@ int main() {
         test_iq_vec_matvec();
         test_iq_dedup_matvec();
         test_fp16_swa_and_f32_math_parity();
+        test_dspark_kernels();
     } catch (const std::exception &e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

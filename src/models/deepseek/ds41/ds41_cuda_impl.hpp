@@ -8,8 +8,10 @@
 #include "ds41_split.hpp"
 #include "engine.hpp"
 #include "expert_bank_plan.hpp"
+#include "graph_capture.hpp"
 #include "host_expert_tier.hpp"
 #include "kv_store.hpp"
+#include "spec_depth_policy.hpp"
 #include "suffix_copy.hpp"
 #include "token_sampling.hpp"
 #include "tq3_expert_cache.hpp"
@@ -29,7 +31,6 @@ namespace tqllm {
 inline constexpr int kDs41Chunk = kDs41PlanChunk;
 inline constexpr int kDs41IndexGroup = 16;
 inline constexpr int kDs41BatchAssign = kDs41PlanBatchAssign;
-inline constexpr int kDs41PrefixSlack = 1024;
 
 void ds41_check(cudaError_t status, const char *what);
 
@@ -180,16 +181,25 @@ struct Ds41PrefillSession {
     Ds41PrefillBorrow borrow;
 };
 
+class Ds41Dspark;
+
+// Shared dense tensor loaders used by both Ds41Cuda and Ds41Dspark (AGENTS.md rule 15).
+const float *ds41_load_vec_f32(const GgufFile &g, const std::string &name, const Upload &put);
+Ds41Matrix ds41_load_matrix(const GgufFile &g, const std::string &name, int groups, bool allow_tile_dense,
+                            const Upload &put, cudaStream_t stream, const char *err_prefix);
+
 struct Ds41Cuda final : Engine {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
              size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse,
-             size_t shared_host_avail = 0);
+             size_t shared_host_avail = 0, const std::string &draft_model = "", bool dspark_cpu_experts = false);
     ~Ds41Cuda() override;
 
     uint32_t step(uint32_t id, uint32_t pos, bool sample, float *capture) override;
     void verify(const uint32_t *tokens, int n, uint32_t pos, uint32_t *next) override;
     void commit(int k) override;
     bool prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) override;
+    bool has_dspark() const { return dspark_max_slots > 0; }
+    bool has_drafter() const override { return has_dspark(); }
     bool incremental() const override { return true; }
     bool has_chunked_prefill() const override { return !tp; }
     void spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int) override;
@@ -237,6 +247,7 @@ struct Ds41Cuda final : Engine {
     size_t decode_keep_free = kDs41MinDecodeReserve;  // free bytes the decode keeps (the fit target, at least the floor)
     size_t max_layer_slot_bytes = 0;
     double last_relay_wait_us = 0.0;  // EMA of peer relay wait window during decode (us)
+    double last_dspark_draft_us = 0.0;  // EMA of last-rank DSpark draft duration observed by peer ranks (us)
     double drip_bw_bpus = 0.0;        // EMA of refill bandwidth (bytes/us)
     uint64_t drip_pending_bytes = 0;
     bool drip_timing_pending = false;
@@ -263,7 +274,14 @@ struct Ds41Cuda final : Engine {
     uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
     int default_suffix_draft = kDs41DefaultSuffixDraft;
     int spec_draft_limit = 0;
+    int spec_suffix_limit = 0;
     int spec_reject_streak = 0;
+    bool any_partial_experts = false;
+    int dspark_max_slots = 0;
+    float dspark_conf_env = -1.0f;
+    bool dspark_probe_log = false;
+    DsparkSpecPolicy dspark_policy{};
+    void apply_dspark_conf(bool any_partial, bool log_threshold);
     SuffixCopy copy_idx{SuffixCopyOptions{4, 4, 64, 64}};
     struct VerifyPending {
         bool active = false;
@@ -271,6 +289,7 @@ struct Ds41Cuda final : Engine {
         int n = 0;
         std::vector<uint32_t> tokens;
         std::vector<int32_t> history_before;
+        std::vector<std::vector<int>> layer_routes;
     } verify_pending;
     bool verify_recording = false;
     size_t expert_bytes = 0;
@@ -282,8 +301,6 @@ struct Ds41Cuda final : Engine {
     struct StreamFree { void operator()(cudaStream_t s) const { cudaStreamDestroy(s); } };
     struct EventFree { void operator()(cudaEvent_t e) const { cudaEventDestroy(e); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
-    struct GraphExecFree { void operator()(cudaGraphExec_t e) const { cudaGraphExecDestroy(e); } };
-    using GraphExec = std::unique_ptr<std::remove_pointer_t<cudaGraphExec_t>, GraphExecFree>;
     struct TiledExpertsGuard {
         bool active = false, on = false;
         void set(bool v);
@@ -342,6 +359,8 @@ struct Ds41Cuda final : Engine {
     cudaStream_t bank_miss_stream = nullptr;
     std::unique_ptr<Ds41PrefillWork> pf_work;
     Ds41RowReader embedding, engram;
+    // Destroyed before embedding, kv_memory, and stream (holds references to embedding and kv_memory).
+    std::unique_ptr<Ds41Dspark> dspark;
     std::vector<int32_t> history;
     std::vector<float> host_rows;
     Ds41HostAllocation pinned_rows;
@@ -453,7 +472,7 @@ struct Ds41Cuda final : Engine {
     void moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefill, const __half *x_h = nullptr);
     void seed_route_trace(uint32_t pos) noexcept;
     std::vector<int> prepare_traced_experts(int layer, int pos, const std::vector<int> &ids, bool is_prefill,
-                                            int n_tokens = 1);
+                                            int n_tokens = 1, bool defer_heat = false);
     void trace_unbanked_layer(int layer, int pos, int n, const int *device_ids, bool is_prefill) noexcept;
     void trace_prefill_layer(int layer, int pos, int n, const std::vector<int> &ids,
                              const ExpertCacheStats &before) noexcept;
@@ -479,6 +498,17 @@ struct Ds41Cuda final : Engine {
     void lap(Ds41Prof::Phase phase);
     ExpertCacheStats cache_stats() const { return bank ? bank->stats() : ExpertCacheStats{}; }
     void validate(const uint32_t *ids, uint32_t pos, size_t n) const;
+};
+
+// Symmetric 1-byte cancel gate shared by forward() and prefill_layer_major_window().
+struct Ds41CancelGate {
+    TpComm *tp = nullptr;
+    bool enabled = false;
+    bool sent = false;
+    bool broadcast = false;
+    void check();
+    void commit();
+    void follow();
 };
 
 }  // namespace tqllm

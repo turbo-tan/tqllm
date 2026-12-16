@@ -34,6 +34,7 @@ inline constexpr int kDs41PeerDripExperts = 12;      // max GGUF-repack experts 
 inline constexpr int kDs41PeerDripExpertsTier = 24;  // max host-tier experts per peer step (time-budgeted cap)
 inline constexpr int kDs41IdleDrainMs = 250;         // drain_idle's refill budget between requests
 inline constexpr int kDs41VerifyMax = 8;             // max tokens per speculative verify pass (1 + up to 7 drafts)
+inline constexpr int kDs41PrefixSlack = 1024;        // SWA ring slack for prefix reuse and DSpark context ring
 inline constexpr int kDs41DefaultSuffixDraft = 6;    // default SuffixCopy draft length when --draft-max is 0
 inline constexpr int kDs41VerifyDedupCols = 8;       // matches tqllm_cuda::kDedupCols
 inline constexpr int kDs41VerifyDedupStride = 2 + 2 * kDs41VerifyDedupCols;  // matches tqllm_cuda::kDedupStride
@@ -319,25 +320,62 @@ inline Ds41HostTierEnv ds41_parse_host_tier_env(const char *val) {
                                 "' (expected auto, off, 0, or positive GiB)");
 }
 
-// Parse TQLLM_DS41_SUFFIX_DRAFT ("auto"/empty -> default, "off"/"0"/"false"/"no" -> 0, or integer 1..kDs41VerifyMax-1).
-inline int ds41_parse_suffix_draft_env(const char *val) {
-    if (!val) return kDs41DefaultSuffixDraft;
+// ASCII trim + lowercase helper shared by DS41 environment parsers.
+inline std::string ds41_norm_env_ascii(const char *val) {
+    if (!val) return {};
     std::string s(val);
     auto is_sp = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
     size_t b = 0, e = s.size();
     while (b < e && is_sp(s[b])) ++b;
     while (e > b && is_sp(s[e - 1])) --e;
     s = s.substr(b, e - b);
-    if (s.empty()) return kDs41DefaultSuffixDraft;
     for (char &c : s)
         if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    if (s == "auto") return kDs41DefaultSuffixDraft;
+    return s;
+}
+
+// Parse TQLLM_DS41_SUFFIX_DRAFT ("auto"/empty -> default, "off"/"0"/"false"/"no" -> 0, or integer 1..kDs41VerifyMax-1).
+inline int ds41_parse_suffix_draft_env(const char *val) {
+    const std::string s = ds41_norm_env_ascii(val);
+    if (s.empty() || s == "auto") return kDs41DefaultSuffixDraft;
     if (s == "off" || s == "0" || s == "false" || s == "no") return 0;
     char *end = nullptr;
     const long n = std::strtol(s.c_str(), &end, 10);
     if (end != s.c_str() && *end == '\0' && n >= 0 && n < kDs41VerifyMax) return int(n);
     throw std::invalid_argument("deepseek41: invalid TQLLM_DS41_SUFFIX_DRAFT='" + std::string(val) +
                                 "' (expected auto, off, or integer 0.." + std::to_string(kDs41VerifyMax - 1) + ")");
+}
+
+// Parse TQLLM_DS41_DSPARK_CONF (empty/"auto" -> -1.0f hardware-aware survival policy, "off"/"0"/"false"/"no" -> 0.0f
+// disabled, or explicit float in [0.0, 1.0]).
+inline float ds41_parse_dspark_conf_env(const char *val) {
+    const std::string s = ds41_norm_env_ascii(val);
+    if (s.empty() || s == "auto") return -1.0f;
+    if (s == "off" || s == "0" || s == "false" || s == "no") return 0.0f;
+    char *end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (end != s.c_str() && *end == '\0' && std::isfinite(v) && v >= 0.0 && v <= 1.0) return float(v);
+    throw std::invalid_argument("deepseek41: invalid TQLLM_DS41_DSPARK_CONF='" + std::string(val) +
+                                "' (expected auto, off, 0, or float in [0.0, 1.0])");
+}
+
+// Decide whether DSpark's routed experts should offload to pageable CPU RAM (MoeCpuPool) so the target DS41 model
+// reclaims VRAM expert slots.
+// - `need_target_vram`: remaining target VRAM required for 100% routed-expert residency (multi-GPU: non_expert + routed;
+//                       single-GPU after dense/KV/head load: routed only).
+// - `avail_target_vram`: VRAM available for `need_target_vram` if DSpark stays 100% GPU-resident (already deducts
+//                        decode reserve, output.weight, and full `dspark_vram_bytes`).
+inline bool ds41_should_offload_dspark_experts(bool cpu_offload_supported,
+                                               uint64_t dspark_vram_bytes,
+                                               uint64_t dspark_routed_bytes,
+                                               uint64_t need_target_vram,
+                                               uint64_t avail_target_vram,
+                                               uint64_t host_avail_bytes) {
+    constexpr uint64_t kMinHostHeadroom = uint64_t(4) << 30;
+    if (!cpu_offload_supported || !dspark_routed_bytes || dspark_routed_bytes >= dspark_vram_bytes) return false;
+    if (need_target_vram <= avail_target_vram) return false;
+    if (dspark_routed_bytes > (std::numeric_limits<uint64_t>::max() - kMinHostHeadroom) / 2u) return false;
+    return host_avail_bytes > dspark_routed_bytes * 2u + kMinHostHeadroom;
 }
 
 // Adaptive SuffixCopy draft budget from longest-match length, occurrence count, unanimous continuation

@@ -142,6 +142,7 @@ struct MixedExpertCache::State {
     }
     std::array<float, 256> heat_pow{};
     bool adaptive_heat = false, has_prefill_lots = false; ExpertHeatPolicy policy;
+    std::vector<std::vector<int>> verify_misses;  // deferred-verify misses per layer awaiting commit_verify_heat()
     std::vector<uint32_t> evicted_at, layer_calls;  // refetch accounting: the layer's call count at an expert's eviction (0: never)
     void note_evict(int layer, Bank & b, int slot) {
         const int old = b.ids[size_t(slot)]; if (old < 0) return;
@@ -328,7 +329,7 @@ struct MixedExpertCache::State {
             uint64_t(l) * e > std::numeric_limits<size_t>::max() / sizeof(uint64_t))
             throw std::invalid_argument("mixed cache: invalid dimensions or source");
         frequency.resize(size_t(l) * e); heat.assign(size_t(l) * e, 0.f); heat_at.assign(size_t(l) * e, 0u); layer_uses.assign(size_t(l), 0u);
-        layer_gen.assign(size_t(l), 1u);
+        layer_gen.assign(size_t(l), 1u); verify_misses.resize(size_t(l));
         heat_pow[0] = 1.f; for (size_t k = 1; k < heat_pow.size(); ++k) heat_pow[k] = heat_pow[k - 1] * kHeatDecay;
         mark.assign(size_t(e), 0u); where.assign(size_t(e), -1);
         {

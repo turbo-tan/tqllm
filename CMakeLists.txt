@@ -95,11 +95,11 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/fitq)
 # host sources that many host-only tests and tools compile in (GGUF / HF readers, dequant, the Flash-Next config):
 # built once each and linked as objects (build budget, AGENTS.md rule 12)
 set(TQLLM_FITQ_SOURCES src/core/fitq_file.cpp src/core/fitq_json.cpp src/core/fitq_codec.cpp src/core/fitq_sha256.cpp src/core/hf/fitq_qwen4_exp.cpp)
-add_library(tqllm-gguf-host OBJECT src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/safetensors.cpp ${TQLLM_FITQ_SOURCES} ${TQLLM_OS_SOURCE})
+add_library(tqllm-gguf-host OBJECT src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41_dspark.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/safetensors.cpp ${TQLLM_FITQ_SOURCES} ${TQLLM_OS_SOURCE})
 add_library(tqllm-dequant-host OBJECT src/formats/weight/dequant.cpp)
 add_library(tqllm-qwen4exp-host OBJECT src/models/qwen/qwen4exp/qwen4exp.cpp)
 add_library(tqllm src/core/runtime.cpp ${TQLLM_OS_SOURCE})
-target_sources(tqllm PRIVATE src/core/tokenizer.cpp src/core/embed_inputs.cpp src/core/options.cpp src/kv/kv_store.cpp src/kv/conversation_state.cpp src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/safetensors.cpp src/experts/moe.cpp src/models/qwen/qwen4exp/qwen4exp.cpp src/models/nemotron/nemotron_h/nemotron_h_arch.cpp src/models/muse/glimmer/muse_arch.cpp)
+target_sources(tqllm PRIVATE src/core/tokenizer.cpp src/core/embed_inputs.cpp src/core/options.cpp src/kv/kv_store.cpp src/kv/conversation_state.cpp src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41_dspark.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/safetensors.cpp src/experts/moe.cpp src/models/qwen/qwen4exp/qwen4exp.cpp src/models/nemotron/nemotron_h/nemotron_h_arch.cpp src/models/muse/glimmer/muse_arch.cpp)
 target_sources(tqllm PRIVATE src/core/ctl_star.cpp)  # the multi-GPU control star (POSIX sockets or Winsock)
 target_sources(tqllm PRIVATE ${TQLLM_FITQ_SOURCES})
 if(WIN32)
@@ -373,7 +373,7 @@ endif()
 add_library(tqllm-ds41-host OBJECT src/models/deepseek/ds41/ds41_cpu_ref.cpp)
 set(TQLLM_DS41_TRACE src/models/deepseek/ds41/ds41_route_trace.cpp)
 set_source_files_properties(${TQLLM_DS41_TRACE} PROPERTIES COMPILE_DEFINITIONS TQLLM_COMMIT="${TQLLM_COMMIT}")
-set(TQLLM_DS41_SCHEMA src/models/deepseek/ds41/ds41_config.cpp src/models/deepseek/ds41/ds41_engram.cpp)
+set(TQLLM_DS41_SCHEMA src/models/deepseek/ds41/ds41_config.cpp src/models/deepseek/ds41/ds41_engram.cpp src/models/deepseek/ds41/ds41_dspark_config.cpp)
 if(TQLLM_CUDA)
   target_sources(tqllm PRIVATE ${TQLLM_DS41_SCHEMA})
 else()
@@ -397,6 +397,10 @@ if(BUILD_TESTING)
   add_executable(test-ds41-plan tests/ds41_plan.cpp)
   add_test(NAME ds41-plan COMMAND test-ds41-plan)
   set_tests_properties(ds41-plan PROPERTIES LABELS cpu)
+  add_executable(test-ds41-dspark-schema tests/ds41_dspark_schema.cpp)
+  target_link_libraries(test-ds41-dspark-schema PRIVATE tqllm-ds41-host tqllm)
+  add_test(NAME ds41-dspark-schema COMMAND test-ds41-dspark-schema)
+  set_tests_properties(ds41-dspark-schema PROPERTIES LABELS cpu)
 endif()
 # chat templates and the serve session are host code: built in CPU-only builds too (tests run in the PR CI)
 add_library(tqjinja STATIC third_party/jinja/jinja/lexer.cpp third_party/jinja/jinja/parser.cpp third_party/jinja/jinja/runtime.cpp
@@ -444,9 +448,12 @@ if(TQLLM_CUDA)
   # weights through MappedGguf, which moves here from the per-tool source lists (tqserve, tqfn-stage).
   target_sources(tqllm PRIVATE src/core/common_kernels.cu src/experts/moe_common.cu src/core/gguf_mapped.cpp)
   target_sources(tqllm PRIVATE ${TQLLM_DS41_TRACE} src/models/deepseek/ds41/ds41_cuda.cpp src/models/deepseek/ds41/ds41_cuda_load.cpp
-    src/models/deepseek/ds41/ds41_cuda_forward.cpp src/models/deepseek/ds41/ds41_kernels.cu
+    src/models/deepseek/ds41/ds41_cuda_forward.cpp src/models/deepseek/ds41/ds41_cuda_prefill.cpp
+    src/models/deepseek/ds41/ds41_kernels.cu
     src/models/deepseek/ds41/ds41_attn.cu src/models/deepseek/ds41/ds41_attn_mqa.cu
-    src/models/deepseek/ds41/ds41_attn_mqa_tc.cu src/models/deepseek/ds41/ds41_idx_tc.cu)
+    src/models/deepseek/ds41/ds41_attn_mqa_tc.cu src/models/deepseek/ds41/ds41_idx_tc.cu
+    src/models/deepseek/ds41/ds41_dspark.cpp src/models/deepseek/ds41/ds41_dspark_attn.cu
+    src/models/deepseek/ds41/ds41_dspark_kernels.cu)
   if(BUILD_TESTING)
     add_executable(test-ds41-cuda tests/ds41_cuda.cpp tests/ds41_cuda_kernels.cpp)
     target_link_libraries(test-ds41-cuda PRIVATE tqllm CUDA::cudart)

@@ -142,4 +142,23 @@ bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const v
                                    float scale, bool has_ckv, int split_k, cudaStream_t s, bool ckv_fp4 = false,
                                    bool swa_fp16 = false, const int * d_pos = nullptr, int T = 1);
 
+// ---- ds41_dspark_kernels.cu / ds41_dspark_attn.cu ----
+void ds41_dspark_swa_attn(const float * q, const float * sinks, const float * ctx_ring, const float * blk_kv,
+                          float * out, int nh, int D, int win, int ring_cap, int anchor_pos, int B,
+                          float scale, cudaStream_t s, const int * anchor_pos_dev = nullptr);
+void ds41_hc_collapse_into(const float * h, const float * pre, float * dst,
+                           int col_off, int stride, int hc, int H, int n, cudaStream_t s);
+void ds41_dspark_gather_row(const void * table, bool is_bf16, const int * tok_id,
+                            float * out_f32, __half * out_h, int rows, int width, cudaStream_t s);
+// Fused read-only logits + bias -> 2-stage multi-CTA parallel argmax (128 CTAs; tie breaks to lowest index).
+// tmp_vals and tmp_idx must each hold at least kDsparkArgmaxBlocks (128) elements.
+inline constexpr int kDsparkArgmaxBlocks = 128;
+void ds41_dspark_add_argmax(const float * logits, const float * add, int n, float * tmp_vals, int * tmp_idx,
+                            int * out_tok, cudaStream_t s);
+void ds41_dspark_conf_dot(const float * conf_w, const float * h_norm, const float * m_vec,
+                          int H, int R, float * out_prob, cudaStream_t s);
+void ds41_dspark_f32_to_half_rowscale(const float * x, __half * out_h, float * row_scales,
+                                      int rows, int cols, cudaStream_t s);
+void ds41_dspark_scale_rows(float * y, const float * row_scales, int rows, int cols, cudaStream_t s);
+
 }  // namespace tqllm_cuda

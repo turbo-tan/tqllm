@@ -179,6 +179,29 @@ void Ds41RowReader::gather_f32(const int64_t * rows, size_t count, float * dst, 
                                      std::to_string(num_rows_) + ")");
     }
 
+    // Zero-allocation fast path for single-row decode / DSpark anchor gathers.
+    if (count == 1) {
+        const int64_t r = rows[0];
+        if (r < 0) {
+            std::fill(dst, dst + cols_, 0.0f);
+            return;
+        }
+        alignas(16) uint8_t stack_buf[16384];
+        std::vector<uint8_t> heap_buf;
+        uint8_t * raw_ptr = stack_buf;
+        if (row_bytes_ > sizeof(stack_buf)) {
+            heap_buf.resize(static_cast<size_t>(row_bytes_));
+            raw_ptr = heap_buf.data();
+        }
+        const uint64_t off = base_offset_ + static_cast<uint64_t>(r) * row_bytes_;
+        read_exact(*file_, raw_ptr, static_cast<size_t>(row_bytes_), off);
+        dequantize_host_rows(type_, raw_ptr, dst, 1, cols_);
+        if (bf16_round) {
+            for (int j = 0; j < cols_; ++j) dst[j] = round_bf16(dst[j]);
+        }
+        return;
+    }
+
     std::vector<size_t> order(count);
     std::iota(order.begin(), order.end(), 0);
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return rows[a] < rows[b]; });

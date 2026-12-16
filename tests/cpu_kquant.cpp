@@ -111,6 +111,63 @@ int main() {
         std::printf("NVFP4 %d cols: max |kq - fp32 dot| %.3g of %.3g (%.2f %%)\n", C, worst, scale, 100 * worst / scale);
         if (worst > 0.02 * scale) { std::fprintf(stderr, "FAIL NVFP4 %d cols: error over 2 %%\n", C); ++failures; }
     }
+    // MXFP4 (type 39, DSpark routed experts): block 32 and 256, AVX2 == portable bit for bit, kq_matmul m=1..6 == kq_matvec
+    for (int C : {5120, 2304, 64}) {
+        const int R = 48;
+        const int64_t rb = tqllm::cpu::kq_row_bytes(39, C);
+        std::vector<uint8_t> W(size_t(rb * R));
+        for (auto & b : W) b = uint8_t(rng());
+        for (int64_t blk = 0; blk < int64_t(W.size()) / 17; ++blk)
+            W[size_t(blk * 17)] = uint8_t(124 + rng() % 8);  // E8M0 scales 2^-4 .. 2^3
+        for (int ablk : {32, 256}) {
+            if (C < ablk) continue;
+            std::vector<float> x(static_cast<size_t>(C)), wrow(static_cast<size_t>(C)), fast(R), ref(R);
+            std::normal_distribution<float> nd(0.f, 1.f);
+            for (auto & v : x) v = nd(rng);
+            tqllm::cpu::Xq xq;
+            tqllm::cpu::quantize_x(x.data(), C, xq, ablk);
+            tqllm::cpu::kq_matvec(39, W.data(), C, xq, 0, R, fast.data());
+            tqllm::cpu::kq_matvec_scalar(39, W.data(), C, xq, 0, R, ref.data());
+            if (std::memcmp(fast.data(), ref.data(), size_t(R) * 4)) {
+                std::fprintf(stderr, "FAIL MXFP4 %d cols blk=%d: avx2 != scalar\n", C, ablk); ++failures;
+            }
+            double worst = 0, scale = 0;
+            for (int r = 0; r < R; ++r) {
+                tqllm::dequantize_host(39, W.data() + r * rb, wrow.data(), C);
+                double exact = 0;
+                for (int c = 0; c < C; ++c) exact += double(wrow[size_t(c)]) * x[size_t(c)];
+                worst = std::max(worst, std::fabs(double(fast[size_t(r)]) - exact));
+                scale = std::max(scale, std::fabs(exact));
+            }
+            const double bar = (ablk == 32 ? 0.015 : 0.025) * std::max(scale, 1e-9);
+            if (worst > bar) {
+                std::fprintf(stderr, "FAIL MXFP4 %d cols blk=%d: error %.3f %%\n", C, ablk, 100 * worst / std::max(scale, 1e-9));
+                ++failures;
+            }
+            for (int M : {1, 2, 3, 4, 5, 6}) {
+                std::vector<tqllm::cpu::Xq> xs(static_cast<size_t>(M));
+                std::vector<std::vector<float>> ym(static_cast<size_t>(M), std::vector<float>(R)),
+                    yv(static_cast<size_t>(M), std::vector<float>(R));
+                std::vector<const tqllm::cpu::Xq *> xp;
+                std::vector<float *> yp;
+                for (int j = 0; j < M; ++j) {
+                    std::vector<float> xv(static_cast<size_t>(C));
+                    for (auto & v : xv) v = nd(rng);
+                    tqllm::cpu::quantize_x(xv.data(), C, xs[size_t(j)], ablk);
+                    xp.push_back(&xs[size_t(j)]);
+                    yp.push_back(ym[size_t(j)].data());
+                    tqllm::cpu::kq_matvec(39, W.data(), C, xs[size_t(j)], 0, R, yv[size_t(j)].data());
+                }
+                tqllm::cpu::kq_matmul(39, W.data(), C, xp.data(), M, 0, R, yp.data());
+                for (int j = 0; j < M; ++j) {
+                    if (std::memcmp(ym[size_t(j)].data(), yv[size_t(j)].data(), size_t(R) * 4)) {
+                        std::fprintf(stderr, "FAIL MXFP4 %d cols blk=%d M=%d tok=%d: matmul != matvec\n", C, ablk, M, j);
+                        ++failures;
+                    }
+                }
+            }
+        }
+    }
     {   // Q8_0 experts: signed extrema and an incomplete 256-value activation block.
         constexpr int cols = 1152, rows = 11;
         const auto rb = tqllm::cpu::kq_row_bytes(8, cols);

@@ -1,15 +1,22 @@
 // DeepSeek-V4.1 CUDA engine as the server drives it: chunked prefill, client sampling, idle drain, and layer-major
 // prefill on lent expert banks with a cancel at every prefill check. Part of test-ds41-cuda-parity (fixture from
 // ds41_ref.cpp).
+#include "dequant.hpp"
+#include "device_caps.hpp"
 #include "ds41_config.hpp"
 #include "ds41_cpu_ref.hpp"
 #include "ds41_cuda_impl.hpp"
+#include "ds41_dspark.hpp"
 #include "ds41_fp4_kv.cuh"
 #include "engine.hpp"
 #include "gguf.hpp"
+#include "platform/os_file.hpp"
 #include "prefill_observer.hpp"
 #include "quant_kernels.cuh"
+#include "tqllm/model.hpp"
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -18,6 +25,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -888,6 +896,492 @@ void test_verify_commit_and_suffix_copy(const std::string &iq_path) {
     run_suffix_pair(true);
 }
 
+std::string write_synth_dspark_gguf(const std::string &dir, const Ds41Config &cfg) {
+    const std::string path = dir + "/dspark-synth.gguf";
+    OaGgufBuilder b;
+    constexpr uint32_t L = 2, E = 8, K = 2, R = 32, B = 5, win = 32;
+    const uint64_t H = uint64_t(cfg.hidden), F = uint64_t(cfg.ff_exp), D = uint64_t(cfg.head_dim);
+    const uint64_t nh = uint64_t(cfg.n_heads), qr = uint64_t(cfg.q_lora_rank);
+    const uint64_t og = uint64_t(cfg.o_groups), orank = uint64_t(cfg.o_lora_rank);
+    const uint64_t hc = uint64_t(cfg.hc_mult), hc_dim = hc * H, hc_mix = (2 + hc) * hc;
+    const uint64_t V = uint64_t(cfg.vocab);
+    const std::vector<uint32_t> taps = {uint32_t(std::max(0, cfg.n_layer - 2)), uint32_t(cfg.n_layer - 1)};
+    const uint64_t n_taps = uint64_t(taps.size());
+
+    b.kv_str("general.architecture", "dflash");
+    b.kv_u32("dflash.block_count", L);
+    b.kv_u32("dflash.embedding_length", uint32_t(H));
+    b.kv_u32("dflash.expert_feed_forward_length", uint32_t(F));
+    b.kv_u32("dflash.attention.head_count", uint32_t(nh));
+    b.kv_u32("dflash.attention.key_length", uint32_t(D));
+    b.kv_u32("dflash.rope.dimension_count", uint32_t(cfg.rope_dim));
+    b.kv_u32("dflash.attention.q_lora_rank", uint32_t(qr));
+    b.kv_u32("dflash.attention.output_group_count", uint32_t(og));
+    b.kv_u32("dflash.attention.output_lora_rank", uint32_t(orank));
+    b.kv_u32("dflash.attention.sliding_window", win);
+    b.kv_f32("dflash.rope.freq_base", cfg.rope_theta);
+    b.kv_f32("dflash.attention.layer_norm_rms_epsilon", cfg.rms_eps);
+    b.kv_u32("dflash.hyper_connection.count", uint32_t(hc));
+    b.kv_u32("dflash.hyper_connection.sinkhorn_iterations", 10);
+    b.kv_f32("dflash.hyper_connection.epsilon", 1e-6f);
+    b.kv_bool("dflash.hyper_connection.single_pass", true);
+    b.kv_u32("dflash.expert_count", E);
+    b.kv_u32("dflash.expert_used_count", K);
+    b.kv_u32("dflash.expert_shared_count", 1);
+    b.kv_u32("dflash.block_size", B);
+    b.kv_u32("tokenizer.ggml.mask_token_id", uint32_t(V - 1));
+    b.kv_bool("dflash.sample_from_anchor", true);
+    b.kv_bool("dflash.has_confidence_head", true);
+    b.kv_arr<uint32_t>("dflash.target_layers", 4, taps);
+
+    uint32_t state = 0x12345678u;
+    auto next_f = [&]() {
+        state = state * 1664525u + 1013904223u;
+        return (float(int32_t(state >> 8)) / float(1 << 23)) * 0.05f;
+    };
+    auto add_f32_rand = [&](const std::string &name, std::vector<uint64_t> ne, float bias = 0.0f) {
+        uint64_t n = 1;
+        for (uint64_t d : ne) n *= d;
+        std::vector<float> v(static_cast<size_t>(n));
+        for (float &x : v) x = bias + next_f();
+        b.add_f32(name, std::move(ne), v);
+    };
+    auto add_f16_rand = [&](const std::string &name, std::vector<uint64_t> ne) {
+        uint64_t n = 1;
+        for (uint64_t d : ne) n *= d;
+        std::vector<uint8_t> raw(size_t(n) * 2);
+        auto *p = reinterpret_cast<__half *>(raw.data());
+        for (uint64_t i = 0; i < n; ++i) p[i] = __float2half(next_f());
+        b.add_raw(name, GGML_F16, std::move(ne), std::move(raw));
+    };
+    auto add_mxfp4_rand = [&](const std::string &name, uint64_t cols, uint64_t rows, uint64_t exps) {
+        const uint64_t blocks = (cols / 32) * rows * exps;
+        std::vector<uint8_t> raw(size_t(blocks) * 17);
+        for (uint64_t bl = 0; bl < blocks; ++bl) {
+            uint8_t *dst = raw.data() + size_t(bl) * 17;
+            dst[0] = 123;  // 2^-4 scale
+            for (int j = 0; j < 16; ++j) {
+                state = state * 1664525u + 1013904223u;
+                dst[1 + j] = uint8_t((state >> 16) & 0xffu);
+            }
+        }
+        b.add_raw(name, GGML_MXFP4, {cols, rows, exps}, std::move(raw));
+    };
+
+    // Use FP16 for fc.weight & attn_kv.weight so bulk cuBLAS ingest_context() and row-scaling paths execute.
+    add_f16_rand("fc.weight", {n_taps * H, H});
+    add_f32_rand("enc.output_norm.weight", {H}, 1.0f);
+    add_f32_rand("output_norm.weight", {H}, 1.0f);
+    // Put +4.0f in column 0 of markov_w1, +1.5f in conf_proj[H + 0], and non-zero weights on conf_proj[0..H-1]
+    // so confidences depend genuinely on hidden state while remaining > 0.65 for auto-threshold parity tests.
+    {
+        std::vector<uint8_t> raw(size_t(R * V) * 2);
+        auto *p = reinterpret_cast<__nv_bfloat16 *>(raw.data());
+        for (uint64_t row = 0; row < V; ++row) {
+            p[row * R + 0] = __float2bfloat16(4.0f);
+            for (uint64_t col = 1; col < R; ++col) p[row * R + col] = __float2bfloat16(next_f());
+        }
+        b.add_raw("markov_w1.weight", GGML_BF16, {R, V}, std::move(raw));
+    }
+    add_f16_rand("markov_w2.weight", {R, V});
+    {
+        std::vector<float> cw(size_t(H + R), 0.0f);
+        for (uint64_t i = 0; i < H; ++i) cw[size_t(i)] = next_f() * 0.05f;
+        cw[size_t(H)] = 1.5f;
+        b.add_f32("conf_proj.weight", {H + R, 1}, cw);
+    }
+
+    for (uint32_t l = 0; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32_rand(p + "attn_norm.weight", {H}, 1.0f);
+        add_f32_rand(p + "ffn_norm.weight", {H}, 1.0f);
+        add_f32_rand(p + "attn_q_a.weight", {H, qr});
+        add_f32_rand(p + "attn_q_a_norm.weight", {qr}, 1.0f);
+        add_f32_rand(p + "attn_q_b.weight", {qr, nh * D});
+        add_f16_rand(p + "attn_kv.weight", {H, D});
+        add_f32_rand(p + "attn_kv_a_norm.weight", {D}, 1.0f);
+        add_f32_rand(p + "attn_sinks.weight", {nh});
+        add_f32_rand(p + "attn_output_a.weight", {(nh * D) / og, og * orank});
+        add_f32_rand(p + "attn_output_b.weight", {og * orank, H});
+        add_f32_rand(p + "hc_attn_fn.weight", {hc_dim, hc_mix});
+        add_f32_rand(p + "hc_attn_base.weight", {hc_mix});
+        add_f32_rand(p + "hc_attn_scale.weight", {3}, 0.1f);
+        add_f32_rand(p + "hc_ffn_fn.weight", {hc_dim, hc_mix});
+        add_f32_rand(p + "hc_ffn_base.weight", {hc_mix});
+        add_f32_rand(p + "hc_ffn_scale.weight", {3}, 0.1f);
+        add_f32_rand(p + "ffn_gate_inp.weight", {H, E});
+        add_f32_rand(p + "exp_probs_b.bias", {E});
+        add_f32_rand(p + "ffn_gate_shexp.weight", {H, F});
+        add_f32_rand(p + "ffn_up_shexp.weight", {H, F});
+        add_f32_rand(p + "ffn_down_shexp.weight", {F, H});
+        add_mxfp4_rand(p + "ffn_gate_exps.weight", H, F, E);
+        add_mxfp4_rand(p + "ffn_up_exps.weight", H, F, E);
+        add_mxfp4_rand(p + "ffn_down_exps.weight", F, H, E);
+    }
+    b.write(path);
+    return path;
+}
+
+void test_dspark_end_to_end_parity(const std::string &iq_path) {
+    const auto g = gguf_open(iq_path);
+    const auto cfg = ds41_parse_config(g);
+    const std::string dir = std::filesystem::path(iq_path).parent_path().string();
+    const std::string dspark_path = write_synth_dspark_gguf(dir, cfg);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    const uint32_t V = uint32_t(cfg.vocab);
+    const uint32_t ctx = 512;
+
+    // Non-repeating prompt so SuffixCopy never fires and every draft comes from DSpark.
+    std::vector<uint32_t> prompt(260);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 7 + (i / 11) * 3 + 1) % V);
+
+    // 0) Explicit --draft-max 7 raises step-1 SuffixCopy count above default_suffix_draft (6) cleanly (M1 / Astra #9).
+    {
+        const uint32_t A = 1 % V, B = 2 % V, C = 3 % V, D = 4 % V;
+        std::vector<uint32_t> rep;
+        rep.reserve(size_t(V) * 24 + 4);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (uint32_t t = 0; t < V; ++t) {
+                rep.push_back(A); rep.push_back(B); rep.push_back(C); rep.push_back(D); rep.push_back(t);
+                for (uint32_t k = 1; k <= 7; ++k) rep.push_back((t + k) % V);
+            }
+        }
+        rep.push_back(A); rep.push_back(B); rep.push_back(C); rep.push_back(D);
+        const uint32_t rep_ctx = std::max<uint32_t>(ctx, uint32_t(rep.size() + 24));
+        auto eng = make_ds41_engine(g, cfg, rep_ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true, 0, "");
+        eng->set_ignore_eos(true);
+        auto step1_drafts = [&](int drafts) {
+            eng->spec_abort(0);
+            eng->spec_prefill_begin(rep, 12, drafts);
+            while (eng->spec_prefill_step()) {}
+            (void) eng->spec_advance();
+            uint64_t st[5] = {};
+            (void) eng->spec_finish(st);
+            return st[1];
+        };
+        const uint64_t step1_def = step1_drafts(0);
+        const uint64_t step1_7 = step1_drafts(7);
+        check(step1_def == 6 && step1_7 == 7,
+              "SuffixCopy step-1 draft count is 6 by default and 7 with explicit --draft-max 7");
+        eng->spec_abort(0);
+        uint64_t st_off[5] = {}, st_7[5] = {};
+        const auto t_off = eng->generate_spec(rep, 12, -1, st_off);
+        eng->spec_abort(0);
+        const auto t_7 = eng->generate_spec(rep, 12, 7, st_7);
+        check(st_7[1] >= 7 && t_7 == t_off, "SuffixCopy --draft-max 7 matches baseline token-for-token");
+    }
+
+    // 0b) Direct Ds41Dspark determinism, ring-wrap & rollback invariance (H1b / Astra #10).
+    {
+        const GgufFile dg = ds41_open_dspark(dspark_path);
+        const Ds41DsparkConfig dcfg = ds41_parse_dspark_config(dg, cfg);
+        Ds41RowReader embed;
+        embed.open(g, "token_embd.weight");
+        cudaStream_t st = nullptr;
+        if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess)
+            throw std::runtime_error("test_dspark: cudaStreamCreateWithFlags failed");
+        auto kv_mem = make_cuda_kv_memory(st);
+        const auto & head_t = g.tensors.at("output.weight");
+        const auto head_raw = g.read(head_t);
+        std::vector<float> head_f32(size_t(cfg.vocab) * size_t(cfg.hidden));
+        dequantize_host(head_t.type, head_raw.data(), head_f32.data(), head_f32.size());
+        void * d_head = nullptr;
+        if (cudaMalloc(&d_head, head_f32.size() * sizeof(float)) != cudaSuccess)
+            throw std::runtime_error("test_dspark: cudaMalloc lm_head failed");
+        if (cudaMemcpy(d_head, head_f32.data(), head_f32.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+            throw std::runtime_error("test_dspark: cudaMemcpy lm_head failed");
+        const Mat lm_head{d_head, GGML_F32, cfg.vocab, cfg.hidden, nullptr, nullptr};
+
+        {
+            Ds41Dspark sp(dg, dcfg, cfg, embed, *kv_mem, /*reference_quant=*/true, st);
+            const int n_ctx = 20, n_extra = 5, hc = cfg.hc_mult, H = cfg.hidden;
+            const int wrap_total = sp.ring_cap() + 24;
+            std::vector<float> h_ctx(size_t(wrap_total + n_extra) * size_t(hc) * size_t(H));
+            for (size_t i = 0; i < h_ctx.size(); ++i) h_ctx[i] = float(int(i % 29) - 14) * 0.03f;
+            void * d_h = nullptr;
+            if (cudaMalloc(&d_h, h_ctx.size() * sizeof(float)) != cudaSuccess)
+                throw std::runtime_error("test_dspark: cudaMalloc h_ctx failed");
+            if (cudaMemcpy(d_h, h_ctx.data(), h_ctx.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+                throw std::runtime_error("test_dspark: cudaMemcpy h_ctx failed");
+            const auto * p_h = static_cast<const float *>(d_h);
+
+            auto feed = [&](int pos, int off, int n) {
+                for (int tl : dcfg.target_layers) sp.capture_tap(tl, p_h, nullptr, off, n);
+                sp.ingest_context(pos, n);
+            };
+            const uint32_t anchor = 7u % V;
+            feed(0, 0, n_ctx);
+            std::vector<float> c_eager, c_cap, c_replay, c_early, c_keep;
+            const auto d_cold = sp.draft(anchor, n_ctx, 4, lm_head, &c_eager);      // call 1: eager warm-up
+            const auto d_cap = sp.draft(anchor, n_ctx, 4, lm_head, &c_cap);         // call 2: CUDA graph capture
+            const auto d_replay = sp.draft(anchor, n_ctx, 4, lm_head, &c_replay);   // call 3: CUDA graph replay
+            sp.set_conf_thresh(1.01f);  // force pre-LM-head slot-0 early exit
+            const auto d_early = sp.draft(anchor, n_ctx, 4, lm_head, &c_early);
+            sp.set_conf_thresh(0.01f);  // admit slot 0, keep full chain
+            const auto d_keep = sp.draft(anchor, n_ctx, 4, lm_head, &c_keep);
+            sp.set_conf_thresh(0.0f);
+            check(d_cold.size() == 4 && d_cap == d_cold && d_replay == d_cold && d_keep == d_cold &&
+                  c_cap == c_eager && c_replay == c_eager && c_keep == c_eager &&
+                  d_early.empty() && c_early.size() == 1 && c_early[0] == c_eager[0] && c_eager[0] > 0.65f,
+                  "Ds41Dspark CUDA graph capture/replay and slot-0 early-exit match eager bit-for-bit");
+
+            // Dynamic graph replay test: changing anchor + advancing pos + new ingested context must match fresh eager.
+            feed(n_ctx, n_ctx, 3);
+            const uint32_t anchor2 = (anchor + 5u) % V;
+            std::vector<float> c_dyn_graph, c_dyn_eager;
+            const auto d_dyn_graph = sp.draft(anchor2, n_ctx + 3, 4, lm_head, &c_dyn_graph);
+            {
+                Ds41Dspark sp_ref(dg, dcfg, cfg, embed, *kv_mem, /*reference_quant=*/true, st);
+                for (int tl : dcfg.target_layers) sp_ref.capture_tap(tl, p_h, nullptr, 0, n_ctx + 3);
+                sp_ref.ingest_context(0, n_ctx + 3);
+                const auto d_dyn_eager = sp_ref.draft(anchor2, n_ctx + 3, 4, lm_head, &c_dyn_eager);  // call 1 = eager
+                check(d_dyn_graph == d_dyn_eager && c_dyn_graph == c_dyn_eager,
+                      "Ds41Dspark CUDA graph replay with changed anchor/position/context matches eager bit-for-bit");
+            }
+            sp.rewind(n_ctx);
+            // Simulate a rejected verify writing 5 speculative rows at [n_ctx..n_ctx+4], then rewinding to n_ctx.
+            feed(n_ctx, n_ctx, n_extra);
+            sp.rewind(n_ctx);
+            const auto d_rewound = sp.draft(anchor, n_ctx, 4, lm_head);
+            // Gap guard: drafting past ctx_pos_ must return empty.
+            const auto d_gap = sp.draft(anchor, n_ctx + 3, 4, lm_head);
+            // Reset + identical cold prefill must produce identical drafts.
+            sp.reset();
+            feed(0, 0, n_ctx);
+            const auto d_reset = sp.draft(anchor, n_ctx, 4, lm_head);
+
+            check(d_cold.size() == 4 && d_rewound == d_cold && d_reset == d_cold && d_gap.empty(),
+                  "Ds41Dspark drafts are deterministic and invariant across verify+rewind rollback");
+
+            // Bulk cuBLAS ingest_context(n=96 > kIngestTile=64) with BOS outlier (> 65504) vs tiled ingest_context().
+            {
+                const int n_bulk = 96;
+                std::vector<float> h_bulk(h_ctx.begin(), h_ctx.begin() + long(size_t(n_bulk) * size_t(hc) * size_t(H)));
+                h_bulk[0] = 80000.0f;  // BOS outlier exercising row-scale FP16 overflow guard
+                void * d_hb = nullptr;
+                if (cudaMalloc(&d_hb, h_bulk.size() * sizeof(float)) != cudaSuccess)
+                    throw std::runtime_error("test_dspark: cudaMalloc h_bulk failed");
+                if (cudaMemcpy(d_hb, h_bulk.data(), h_bulk.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+                    throw std::runtime_error("test_dspark: cudaMemcpy h_bulk failed");
+                cublasHandle_t bh = nullptr;
+                if (cublasCreate(&bh) != CUBLAS_STATUS_SUCCESS)
+                    throw std::runtime_error("test_dspark: cublasCreate failed");
+                const size_t n_taps = dcfg.target_layers.size();
+                const size_t w_halfs = std::max(size_t(H) * n_taps * size_t(H), size_t(dcfg.head_dim) * size_t(H));
+                const size_t x_halfs = size_t(n_bulk) * std::max(n_taps * size_t(H), size_t(H));
+                const size_t y_floats = size_t(n_bulk) * size_t(std::max(H, dcfg.head_dim));
+                void * dw = nullptr, * dx = nullptr, * dy = nullptr, * dsc = nullptr;
+                cudaMalloc(&dw, w_halfs * sizeof(__half));
+                cudaMalloc(&dx, x_halfs * sizeof(__half));
+                cudaMalloc(&dy, y_floats * sizeof(float));
+                cudaMalloc(&dsc, size_t(n_bulk) * sizeof(float));
+                Ds41DsparkIngestScratch isc{bh, static_cast<__half *>(dw), w_halfs,
+                                            static_cast<__half *>(dx), x_halfs,
+                                            static_cast<float *>(dy), y_floats,
+                                            static_cast<float *>(dsc), size_t(n_bulk)};
+                sp.reset();
+                for (int tl : dcfg.target_layers) sp.capture_tap(tl, static_cast<const float *>(d_hb), nullptr, 0, n_bulk);
+                sp.ingest_context(0, n_bulk, &isc);
+                std::vector<float> cb, ct;
+                const auto db = sp.draft(anchor, n_bulk, 4, lm_head, &cb);
+                sp.reset();
+                for (int tl : dcfg.target_layers) sp.capture_tap(tl, static_cast<const float *>(d_hb), nullptr, 0, n_bulk);
+                sp.ingest_context(0, n_bulk, nullptr);
+                const auto dt = sp.draft(anchor, n_bulk, 4, lm_head, &ct);
+                float max_cdiff = 0.0f;
+                for (size_t i = 0; i < std::min(cb.size(), ct.size()); ++i)
+                    max_cdiff = std::max(max_cdiff, std::fabs(cb[i] - ct[i]));
+                check(db.size() == 4 && db == dt && cb.size() == 4 && ct.size() == 4 &&
+                      std::isfinite(max_cdiff) && max_cdiff < 1e-3f,
+                      "Ds41Dspark bulk cuBLAS ingest_context (n=96 + BOS outlier) matches tiled ingest_context");
+                cublasDestroy(bh);
+                cudaFree(dw); cudaFree(dx); cudaFree(dy); cudaFree(dsc); cudaFree(d_hb);
+            }
+
+            // Wrap past ring_cap() in chunks and test retained rewind vs out-of-retention rewind.
+            sp.reset();
+            const int chunk_n = std::min(64, sp.ring_cap());
+            for (int pos = 0; pos < wrap_total; pos += chunk_n) {
+                const int n = std::min(chunk_n, wrap_total - pos);
+                feed(pos, pos, n);
+            }
+            const auto d_wrap = sp.draft(anchor, wrap_total, 4, lm_head);
+            feed(wrap_total, wrap_total, n_extra);
+            sp.rewind(wrap_total);
+            const auto d_wrap_rw = sp.draft(anchor, wrap_total, 4, lm_head);
+            // Rewind before retained history (ctx_valid_from_ >= wrap_total + n_extra - ring_cap() > 0):
+            // drafting at an evicted position where sliding_window extends before ctx_valid_from_ must return empty.
+            const int evicted_pos = wrap_total - sp.ring_cap() + 1;
+            sp.rewind(evicted_pos);
+            const auto d_evicted = sp.draft(anchor, evicted_pos, 4, lm_head);
+            check(d_wrap.size() == 4 && d_wrap_rw == d_wrap && d_evicted.empty(),
+                  "Ds41Dspark preserves wrapped-ring rewind invariance and refuses evicted-history drafts");
+
+            // 0c) CPU-offloaded MXFP4 routed experts (MoeCpuPool inside CUDA graph) + bulk cuBLAS ingest_context():
+            {
+                Ds41Dspark sp_cpu(dg, dcfg, cfg, embed, *kv_mem, /*reference_quant=*/true, st,
+                                  /*cpu_offload_experts=*/true);
+                check(sp_cpu.cpu_experts_enabled(), "Ds41Dspark enables MoeCpuPool offload on MXFP4 GGUF");
+                auto feed_cpu = [&](int pos, int off, int n) {
+                    for (int tl : dcfg.target_layers) sp_cpu.capture_tap(tl, p_h, nullptr, off, n);
+                    sp_cpu.ingest_context(pos, n);
+                };
+                feed_cpu(0, 0, n_ctx);
+                std::vector<float> cc0, cc1, cc2;
+                const auto dc0 = sp_cpu.draft(anchor, n_ctx, 4, lm_head, &cc0);
+                const auto dc1 = sp_cpu.draft(anchor, n_ctx, 4, lm_head, &cc1);
+                const auto dc2 = sp_cpu.draft(anchor, n_ctx, 4, lm_head, &cc2);
+                check(dc0.size() == 4 && dc1 == dc0 && dc2 == dc0 && cc1 == cc0 && cc2 == cc0,
+                      "Ds41Dspark CPU-offloaded MXFP4 CUDA graph capture/replay is deterministic");
+                // Dynamic CPU-offloaded graph replay with changed anchor + advanced pos + new context vs fresh eager.
+                feed_cpu(n_ctx, n_ctx, 3);
+                std::vector<float> cc_dyn_g, cc_dyn_e;
+                const uint32_t anchor3 = (anchor + 9u) % V;
+                const auto dc_dyn_g = sp_cpu.draft(anchor3, n_ctx + 3, 4, lm_head, &cc_dyn_g);
+                {
+                    Ds41Dspark sp_cpu_ref(dg, dcfg, cfg, embed, *kv_mem, /*reference_quant=*/true, st,
+                                          /*cpu_offload_experts=*/true);
+                    for (int tl : dcfg.target_layers) sp_cpu_ref.capture_tap(tl, p_h, nullptr, 0, n_ctx + 3);
+                    sp_cpu_ref.ingest_context(0, n_ctx + 3);
+                    const auto dc_dyn_e = sp_cpu_ref.draft(anchor3, n_ctx + 3, 4, lm_head, &cc_dyn_e);
+                    check(dc_dyn_g == dc_dyn_e && cc_dyn_g == cc_dyn_e,
+                          "Ds41Dspark CPU-offloaded MXFP4 dynamic graph replay matches eager bit-for-bit");
+                }
+                sp_cpu.rewind(n_ctx);
+                feed_cpu(n_ctx, n_ctx, n_extra);
+                sp_cpu.rewind(n_ctx);
+                const auto dc_rw = sp_cpu.draft(anchor, n_ctx, 4, lm_head);
+                check(dc_rw == dc0, "Ds41Dspark CPU-offloaded MXFP4 preserves verify+rewind invariance");
+            }
+            cudaFree(d_h);
+        }
+        kv_mem.reset();
+        cudaFree(d_head);
+        cudaStreamDestroy(st);
+    }
+
+    // Isolate neural drafts by setting TQLLM_DS41_SUFFIX_DRAFT=0 and passing drafts=0 so spec_suffix_limit == 0.
+    struct SuffixOffGuard {
+        std::string prev;
+        bool had = false;
+        SuffixOffGuard() {
+            if (const char * p = std::getenv("TQLLM_DS41_SUFFIX_DRAFT")) { had = true; prev = p; }
+#ifdef _WIN32
+            _putenv_s("TQLLM_DS41_SUFFIX_DRAFT", "0");
+#else
+            setenv("TQLLM_DS41_SUFFIX_DRAFT", "0", 1);
+#endif
+        }
+        ~SuffixOffGuard() {
+#ifdef _WIN32
+            _putenv_s("TQLLM_DS41_SUFFIX_DRAFT", had ? prev.c_str() : "");
+#else
+            if (had) setenv("TQLLM_DS41_SUFFIX_DRAFT", prev.c_str(), 1);
+            else unsetenv("TQLLM_DS41_SUFFIX_DRAFT");
+#endif
+        }
+    } suffix_off;
+
+    // 1) 1-GPU DSpark parity (greedy, sampled+penalties, chunked prefill, turn-2 prefix reuse, spec_abort).
+    auto run_1gpu = [&](bool sampled) {
+        auto off = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true, 0, "");
+        auto on = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true, 0, dspark_path);
+        off->set_ignore_eos(true);
+        on->set_ignore_eos(true);
+        if (sampled) {
+            off->set_sampling(0.7f, 0.9f, 16, 9876u, 0.25f);
+            off->set_penalties(1.15f, 0.2f);
+            on->set_sampling(0.7f, 0.9f, 16, 9876u, 0.25f);
+            on->set_penalties(1.15f, 0.2f);
+        }
+        uint64_t st_off[5] = {}, st_on[5] = {};
+        const auto toks_off = off->generate_spec(prompt, 10, -1, st_off);
+        const auto toks_on = on->generate_spec(prompt, 10, 0, st_on);
+        check(st_off[1] == 0 && st_on[1] >= 4, "1-GPU DSpark proposed confirmed neural drafts (SuffixCopy off)");
+        check(toks_on == toks_off, sampled ? "1-GPU DSpark sampled+penalties matches baseline token-for-token"
+                                           : "1-GPU DSpark greedy matches baseline token-for-token");
+
+        if (!sampled && toks_on.size() >= 6) {
+            // Turn-2 prefix reuse after DSpark speculative decode + rollback:
+            std::vector<uint32_t> turn2 = prompt;
+            turn2.insert(turn2.end(), toks_on.begin(), toks_on.begin() + 5);
+            turn2.push_back((toks_on[5] + 2) % V);
+            const auto t2_on = on->generate_spec(turn2, 6, 0, nullptr);
+            const auto t2_off = off->generate_spec(turn2, 6, -1, nullptr);
+            check(t2_on == t2_off, "1-GPU DSpark turn-2 prefix reuse matches baseline");
+
+            // Chunked prefill + spec_abort:
+            ds41_set_prefill_window(*on, 128);
+            on->spec_abort(0);
+            on->spec_prefill_begin(prompt, 10, 0);
+            while (on->spec_prefill_step()) {}
+            while (on->spec_advance()) {}
+            uint64_t st_chunk[5] = {};
+            const auto t_chunk = on->spec_finish(st_chunk);
+            check(st_chunk[1] >= 4 && t_chunk == toks_off, "1-GPU DSpark chunked prefill matches baseline");
+        }
+    };
+    run_1gpu(false);
+    run_1gpu(true);
+
+    // 2) 2-GPU automatic split DSpark parity + mismatched draft_model rejection (when 2+ Ampere+ GPUs are present).
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) == cudaSuccess && devices >= 2 && device_caps(1).mma_m16n8) {
+        const int port = 50500 + int(os::process_id() % 9000);
+        auto open_split = [&](int id, const std::string &draft, int p, std::vector<uint32_t> split_at = {}) {
+            EngineOptions opt;
+            opt.split_layers = true;
+            opt.tp_world = 2;
+            opt.tp_rank = id;
+            opt.tp_peer = "127.0.0.1";
+            opt.tp_port = p;
+            opt.fit = false;
+            opt.split_at = std::move(split_at);  // empty: exercises automatic split + clean_cut(min_tap)
+            opt.draft_model = draft;
+            const auto status = cudaSetDevice(id);
+            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+            return std::make_unique<Model>(iq_path, "", ctx, 1, opt);
+        };
+        auto peer = std::async(std::launch::async, [&] {
+            auto m1 = open_split(1, dspark_path, port);
+            m1->follow();
+        });
+        {
+            auto m0 = open_split(0, dspark_path, port);
+            m0->set_ignore_eos(true);
+            uint64_t st_off[5] = {}, st_on[5] = {};
+            const auto t_off = m0->generate_spec(prompt, 8, -1, st_off);
+            m0->spec_abort(0);
+            const auto t_on = m0->generate_spec(prompt, 8, 0, st_on);
+            check(st_off[1] == 0 && st_on[1] >= 4, "2-GPU auto-split DSpark proposed confirmed neural drafts (SuffixCopy off)");
+            check(t_on == t_off, "2-GPU auto-split DSpark greedy matches baseline token-for-token");
+            if (t_on.size() >= 5) {
+                std::vector<uint32_t> turn2 = prompt;
+                turn2.insert(turn2.end(), t_on.begin(), t_on.begin() + 4);
+                turn2.push_back((t_on[4] + 1) % V);
+                const auto t2_on = m0->generate_spec(turn2, 6, 0, nullptr);
+                m0->spec_abort(0);
+                const auto t2_off = m0->generate_spec(turn2, 6, -1, nullptr);
+                check(t2_on == t2_off, "2-GPU auto-split DSpark turn-2 prefix reuse matches baseline");
+            }
+        }
+        peer.get();
+
+        // Mismatched draft_model between ranks must be rejected cleanly without deadlock.
+        auto mis = [&](int id) {
+            try {
+                (void) open_split(id, id == 0 ? dspark_path : "", port + 1, {2});
+            } catch (const std::invalid_argument &e) {
+                return std::string(e.what()).find("same context, fit settings") != std::string::npos;
+            }
+            return false;
+        };
+        auto mpeer = std::async(std::launch::async, mis, 1);
+        const bool m0_refused = mis(0);
+        check(mpeer.get() && m0_refused, "2-GPU split rejects mismatched draft_model before loading");
+    }
+}
+
 int ds41_cuda_split_verify_test(Model &model, const Ds41Config &cfg) {
     const int before = g_failures;
     const uint32_t V = uint32_t(cfg.vocab);
@@ -953,6 +1447,7 @@ int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_cuda_oa_grouped(std::filesystem::path(iq_path).parent_path().string());
     test_decode_graphs_and_fallback(std::filesystem::path(iq_path).parent_path().string());
     test_verify_commit_and_suffix_copy(iq_path);
+    test_dspark_end_to_end_parity(iq_path);
     test_prefill_attn_chunk_and_hoist(iq_path);
     {
         const auto g = gguf_open(iq_path);

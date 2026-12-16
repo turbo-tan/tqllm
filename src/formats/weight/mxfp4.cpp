@@ -1,0 +1,110 @@
+#include "quant_kernels.cuh"
+#include "weight_format.hpp"
+#include "gguf.hpp"
+#include "parallel_blocks.hpp"
+
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+
+namespace tqllm::formats {
+namespace {
+
+// GGML_MXFP4 (type 39): per 32 weights = 1 B E8M0 scale + 16 B E2M1 nibbles (low = 0..15, high = 16..31).
+// Stored on device as aligned 16-byte nibble blocks (`p`, rows * cols / 2) plus separate E8M0 scales (`aux`, rows * cols / 32).
+void split_mxfp4_blocks(const char * raw, int rows, int cols, char * dst_w, char * dst_aux) {
+    const int nb = cols >> 5;
+    const size_t row_raw = size_t(nb) * 17u;
+    const size_t row_w = size_t(nb) * 16u;
+    const size_t row_a = size_t(nb);
+    tqllm::parallel_blocks(rows, [&](int64_t r) {
+        const char * src = raw + size_t(r) * row_raw;
+        char * wd = dst_w + size_t(r) * row_w;
+        char * ad = dst_aux + size_t(r) * row_a;
+        for (int b = 0; b < nb; ++b) {
+            const char * blk = src + size_t(b) * 17u;
+            ad[b] = blk[0];
+            std::memcpy(wd + size_t(b) * 16u, blk + 1, 16);
+        }
+    });
+}
+
+struct Mxfp4 final : WeightFormat {
+    const char * name() const override { return "MXFP4"; }
+    Basis basis() const override { return Basis::Plain; }
+    // Scoped to DSpark/direct weight_format() until non-DS41 MoE engines add MXFP4 expert_gemm + coherence gates.
+    const WeightFormat * expert_format() const override { return nullptr; }
+    size_t row_bytes(int cols) const override { return (cols > 0 && (cols % 32) == 0) ? size_t(cols) / 2 : 0; }
+    size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 32) == 0) ? size_t(cols) / 32 : 0; }
+    bool has_load_into() const override { return true; }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
+                   void * dst, size_t dst_bytes, void * dst_aux, size_t dst_aux_bytes, Mat & out) const override {
+        if (!raw || rows <= 0 || cols <= 0 || (cols % 32) != 0) return false;
+        const size_t need_raw = size_t(rows) * size_t(cols >> 5) * 17u;
+        const size_t need_w = size_t(rows) * size_t(cols >> 1);
+        const size_t need_a = size_t(rows) * size_t(cols >> 5);
+        if (raw_bytes != need_raw || !dst || !dst_aux || dst_bytes < need_w || dst_aux_bytes < need_a) return false;
+        split_mxfp4_blocks(raw, rows, cols, static_cast<char *>(dst), static_cast<char *>(dst_aux));
+        out = {dst, GGML_MXFP4, rows, cols, dst_aux, this};
+        return true;
+    }
+    Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
+        tqllm::require_mma("MXFP4 weights");
+        if (rows <= 0 || cols <= 0 || (cols % 32) != 0)
+            throw std::runtime_error("MXFP4: expected positive rows and cols % 32 == 0");
+        const size_t need_raw = size_t(rows) * size_t(cols >> 5) * 17u;
+        if (raw.size() != need_raw)
+            throw std::runtime_error("MXFP4: tensor byte size does not match shape");
+        std::vector<char> w(size_t(rows) * size_t(cols >> 1));
+        std::vector<char> a(size_t(rows) * size_t(cols >> 5));
+        split_mxfp4_blocks(raw.data(), rows, cols, w.data(), a.data());
+        const void * p = up(w.data(), w.size());
+        const void * aux = up(a.data(), a.size());
+        return {p, GGML_MXFP4, rows, cols, aux, this};
+    }
+    void matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
+        tqllm_cuda::mxfp4_matvec(m.p, m.aux, x, y, false, m.rows, m.cols, n, s, 0);
+    }
+    bool has_matvec_ld() const override { return true; }
+    bool matvec_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
+        if (ldy < m.rows) return false;
+        tqllm_cuda::mxfp4_matvec(m.p, m.aux, x, y, false, m.rows, m.cols, n, s, ldy);
+        return true;
+    }
+    void matvec_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const override {
+        tqllm_cuda::mxfp4_matvec(m.p, m.aux, x, y, true, m.rows, m.cols, n, s, 0);
+    }
+    int max_exact_cols() const override { return 8; }
+    int max_batch_cols() const override { return 8; }
+    void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
+        tqllm_cuda::mxfp4_dequant_h(m.p, m.aux, out, m.rows, m.cols, s);
+    }
+    bool has_expert_matvec() const override { return true; }
+    bool has_expert_matvec2() const override { return true; }
+    bool has_expert_dedup() const override { return true; }
+    void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                       const int * ids, int n, int topk, bool per_expert_input, cudaStream_t s) const override {
+        tqllm_cuda::mxfp4_expert_matvec(m.p, m.aux, x, y, rows, m.cols, ids, n, topk, per_expert_input, s);
+    }
+    void expert_matvec2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
+                        int rows, const int * ids, int n, int topk, cudaStream_t s) const override {
+        if (a.cols != b.cols) throw std::runtime_error("MXFP4: paired experts need equal columns");
+        tqllm_cuda::mxfp4_expert_matvec2(a.p, a.aux, b.p, b.aux, x, ya, yb, rows, a.cols, ids, n, topk, s);
+    }
+    void expert_matvec_dedup(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                             const int * dmap, int groups, cudaStream_t s) const override {
+        tqllm_cuda::mxfp4_expert_matvec_dedup(m.p, m.aux, x, y, rows, m.cols, dmap, groups, s);
+    }
+    void expert_matvec_dedup2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
+                              int rows, const int * dmap, int groups, cudaStream_t s) const override {
+        if (a.cols != b.cols) throw std::runtime_error("MXFP4: paired dedup experts need equal columns");
+        tqllm_cuda::mxfp4_expert_matvec_dedup2(a.p, a.aux, b.p, b.aux, x, ya, yb, rows, a.cols, dmap, groups, s);
+    }
+};
+
+}  // namespace
+
+void register_mxfp4() { register_weight_format(GGML_MXFP4, std::make_unique<Mxfp4>()); }
+
+}  // namespace tqllm::formats
