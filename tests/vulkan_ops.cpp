@@ -1217,15 +1217,19 @@ void test_qsa(vk::Device & d) {
             if (qp + 1 <= width) continue;  // dense: neither kernel writes
             const uint32_t complete = (qp + 1) / kRatio;
             if (complete > blocks) continue;
-            std::vector<float> ref(complete);
-            uint32_t bad = 0;
+            // GLSL fma() need not be fused (Vulkan: inherited from mul + add): equal bits where the driver fuses, else
+            // within a few ulp; the selection is checked on the GPU's own scores
+            std::vector<float> got(complete);
+            uint32_t bits = 0, far = 0;
             for (uint32_t b = 0; b < complete; ++b) {
-                ref[b] = score(&q[size_t(t) * kHeads * kDim], &keys[size_t(b) * kDim]);
-                const float r = ref[b] == 0.f ? 0.f : ref[b];
-                bad += std::bit_cast<uint32_t>(r) != gs[size_t(t) * blocks + b];
+                const float r = score(&q[size_t(t) * kHeads * kDim], &keys[size_t(b) * kDim]);
+                got[b] = std::bit_cast<float>(gs[size_t(t) * blocks + b]);
+                bits += std::bit_cast<uint32_t>(r == 0.f ? 0.f : r) != gs[size_t(t) * blocks + b];
+                far += !(std::abs(double(got[b]) - r) <= 1e-5 * (1.0 + std::abs(double(r))));
             }
-            expect(bad == 0, "qsa_score bits" + tag + " token " + std::to_string(t) + ": " + std::to_string(bad) + " differ");
-            const auto oracle = qsa_select_visible(ref, int(qp + 1), int(qp), int(kRatio), int(width - kRatio + 1));
+            expect(far == 0, "qsa_score" + tag + " token " + std::to_string(t) + ": " + std::to_string(far) + " off");
+            if (bits) std::cout << "note: qsa_score" << tag << " token " << t << ": " << bits << " scores not bit-equal to the fused host chain\n";
+            const auto oracle = qsa_select_visible(got, int(qp + 1), int(qp), int(kRatio), int(width - kRatio + 1));
             std::vector<uint32_t> got_pos, want_pos;
             for (uint32_t i = 0; i < std::min(qp + 1, width); ++i) got_pos.push_back(position(i, qp, width, &gsel[size_t(t) * need_cap]));
             for (size_t i = 0; i < oracle.positions.size(); ++i) if (oracle.valid[i]) want_pos.push_back(uint32_t(oracle.positions[i]));
