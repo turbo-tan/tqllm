@@ -53,6 +53,9 @@ public:
     bool ok() const;
     // bytes read (short at end of file), or -1 on error
     int64_t read_at(void * dst, size_t bytes, uint64_t offset) const;
+    // Positioned read bypassing the OS page cache (O_DIRECT on Linux with aligned bounce fallback);
+    // falls back to read_at() + inward drop_cache() where direct I/O is unavailable.
+    int64_t read_direct_at(void * dst, size_t bytes, uint64_t offset) const;
     // Disable sequential read-ahead for this handle where supported.
     void advise_random() const noexcept;
     // drop the OS page cache for [offset, offset + bytes) (0 bytes: the whole file); false where unsupported

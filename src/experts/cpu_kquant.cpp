@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 
 #if defined(__x86_64__)  // GCC / Clang: target attributes and __builtin_cpu_supports (MSVC takes the scalar path, as cpu_expert_matvec.cpp)
 #include <immintrin.h>
@@ -196,38 +197,44 @@ constexpr auto mxfp4_scales = [] {
     return values;
 }();
 
-void mxfp4_rows_scalar(const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
+template<bool Split>
+void mxfp4_rows_scalar(const uint8_t * W, const uint8_t * aux, int cols, const Xq & x, int r0, int r1, float * y) {
     const int blocks = cols / 32;
-    const int64_t rb = int64_t(blocks) * 17;
+    const int64_t rb = int64_t(blocks) * (Split ? 16 : 17);
     const int d_shift = x.block == 32 ? 0 : 3;
     for (int r = r0; r < r1; ++r) {
         float sum = 0.f;
         const uint8_t * row = W + int64_t(r) * rb;
+        const uint8_t * arow = Split ? (aux + int64_t(r) * blocks) : nullptr;
         for (int b = 0; b < blocks; ++b) {
-            const uint8_t * blk = row + int64_t(b) * 17;
+            const uint8_t * codes = Split ? (row + int64_t(b) * 16) : (row + int64_t(b) * 17 + 1);
+            const uint8_t e8m0 = Split ? arow[b] : row[int64_t(b) * 17];
             const int8_t * q = x.q.data() + b * 32;
             int32_t dot = 0;
             for (int j = 0; j < 16; ++j) {
-                const uint8_t v = blk[1 + j];
+                const uint8_t v = codes[j];
                 dot += kNvfp4Codes[v & 0x0F] * q[j] + kNvfp4Codes[v >> 4] * q[16 + j];
             }
-            sum += (mxfp4_scales[blk[0]] * x.d[size_t(b >> d_shift)]) * float(dot);
+            sum += (mxfp4_scales[e8m0] * x.d[size_t(b >> d_shift)]) * float(dot);
         }
         y[r - r0] = sum;
     }
 }
 
-template<int ActivationBlock>
-void q8_rows_scalar(const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
+template<int ActivationBlock, bool Split>
+void q8_rows_scalar(const uint8_t * W, const uint8_t * aux, int cols, const Xq & x, int r0, int r1, float * y) {
     const int blocks = cols / 32;
+    const int64_t rb = int64_t(blocks) * (Split ? 32 : 34);
     for (int r = r0; r < r1; ++r) {
         float sum = 0.f;
-        const uint8_t * row = W + int64_t(r) * blocks * 34;
+        const uint8_t * row = W + int64_t(r) * rb;
+        const uint8_t * arow = Split ? (aux + int64_t(r) * blocks * 2) : nullptr;
         for (int b = 0; b < blocks; ++b) {
-            const uint8_t * packed = row + b * 34;
+            const uint8_t * qs = Split ? (row + int64_t(b) * 32) : (row + int64_t(b) * 34 + 2);
+            const uint8_t * dp = Split ? (arow + int64_t(b) * 2) : (row + int64_t(b) * 34);
             int dot = 0;
-            for (int i = 0; i < 32; ++i) dot += int(int8_t(packed[2 + i])) * x.q[b * 32 + i];
-            sum += (h2f(rd16(packed)) * x.d[b / (ActivationBlock / 32)]) * float(dot);
+            for (int i = 0; i < 32; ++i) dot += int(int8_t(qs[i])) * x.q[b * 32 + i];
+            sum += (h2f(rd16(dp)) * x.d[b / (ActivationBlock / 32)]) * float(dot);
         }
         y[r - r0] = sum;
     }
@@ -756,21 +763,22 @@ __attribute__((target("avx2"))) inline __m256i mxfp4_weights32(const uint8_t * c
     const auto lo = _mm_and_si128(q, mask), hi = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
     return _mm256_set_m128i(_mm_shuffle_epi8(lut, hi), _mm_shuffle_epi8(lut, lo));
 }
-template <int N>
-__attribute__((target("avx2"))) void mxfp4_rows_avx2(const uint8_t * W, int cols, const Xq * const * x, int r0, int r1, float * const * y) {
+template <int N, bool Split>
+__attribute__((target("avx2"))) void mxfp4_rows_avx2(const uint8_t * W, const uint8_t * aux, int cols, const Xq * const * x, int r0, int r1, float * const * y) {
     const int blocks = cols / 32;
-    const int64_t rb = int64_t(blocks) * 17;
+    const int64_t rb = int64_t(blocks) * (Split ? 16 : 17);
     const int d_shift = x[0]->block == 32 ? 0 : 3;
     const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kNvfp4Codes)), m4 = _mm_set1_epi8(0x0F);
     const __m256i ones = _mm256_set1_epi16(1);
     for (int r = r0; r < r1; ++r) {
         const uint8_t * row = W + int64_t(r) * rb;
+        const uint8_t * arow = Split ? (aux + int64_t(r) * blocks) : nullptr;
         float sum[N]{};
         for (int b = 0; b < blocks; ++b) {
-            const uint8_t * blk = row + int64_t(b) * 17;
-            const auto w = mxfp4_weights32(blk + 1, lut, m4);
+            const uint8_t * codes = Split ? (row + int64_t(b) * 16) : (row + int64_t(b) * 17 + 1);
+            const auto w = mxfp4_weights32(codes, lut, m4);
             const auto abs_w = _mm256_abs_epi8(w);
-            const float d = mxfp4_scales[blk[0]];
+            const float d = mxfp4_scales[Split ? arow[b] : row[int64_t(b) * 17]];
             const size_t xdi = size_t(b >> d_shift);
             for (int j = 0; j < N; ++j) {
                 const auto xv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[j]->q.data() + b * 32));
@@ -781,22 +789,30 @@ __attribute__((target("avx2"))) void mxfp4_rows_avx2(const uint8_t * W, int cols
         for (int j = 0; j < N; ++j) y[j][r - r0] = sum[j];
     }
 }
-template<int ActivationBlock>
-__attribute__((target("avx2,fma,f16c"))) void q8_rows_avx2(const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
+template<int N, int ActivationBlock, bool Split>
+__attribute__((target("avx2,fma,f16c"))) void q8_rows_avx2(const uint8_t * W, const uint8_t * aux, int cols, const Xq * const * x, int r0, int r1, float * const * y) {
     const int blocks = cols / 32;
+    const int64_t rb = int64_t(blocks) * (Split ? 32 : 34);
     const __m256i ones = _mm256_set1_epi16(1);
     for (int r = r0; r < r1; ++r) {
-        float sum = 0.f;
-        const uint8_t * row = W + int64_t(r) * blocks * 34;
+        float sum[N]{};
+        const uint8_t * row = W + int64_t(r) * rb;
+        const uint8_t * arow = Split ? (aux + int64_t(r) * blocks * 2) : nullptr;
         for (int b = 0; b < blocks; ++b) {
-            const uint8_t * packed = row + b * 34;
-            const auto w = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(packed + 2));
-            const auto q = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x.q.data() + b * 32));
-            const auto products = _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(q, w));
-            const int dot = hsum_epi32(_mm256_madd_epi16(products, ones));
-            sum += (_cvtsh_ss(rd16(packed)) * x.d[b / (ActivationBlock / 32)]) * float(dot);
+            const uint8_t * qs = Split ? (row + int64_t(b) * 32) : (row + int64_t(b) * 34 + 2);
+            const uint8_t * dp = Split ? (arow + int64_t(b) * 2) : (row + int64_t(b) * 34);
+            const auto w = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(qs));
+            const auto abs_w = _mm256_sign_epi8(w, w);
+            const float d = _cvtsh_ss(rd16(dp));
+            const size_t xdi = size_t(b / (ActivationBlock / 32));
+            for (int j = 0; j < N; ++j) {
+                const auto q = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[j]->q.data() + b * 32));
+                const auto products = _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(q, w));
+                const int dot = hsum_epi32(_mm256_madd_epi16(products, ones));
+                sum[j] += (d * x[j]->d[xdi]) * float(dot);
+            }
         }
-        y[r - r0] = sum;
+        for (int j = 0; j < N; ++j) y[j][r - r0] = sum[j];
     }
 }
 
@@ -898,21 +914,35 @@ void quantize_x(const float * x, int cols, Xq & out, int block) {
             }
 }
 
-bool kq_supported(uint32_t type) { return type == kQ8 || type == kMXFP4 || block_bytes(type) != 0; }
+bool kq_supported(uint32_t type) {
+    return type == kQ8 || type == kQ8e || type == kMXFP4 || type == kMxfp4Split || block_bytes(type) != 0;
+}
 int64_t kq_row_bytes(uint32_t type, int cols) {
+    if (cols <= 0 || (cols % kq_col_align(type)) != 0) return 0;
     if (type == kQ8) return int64_t(cols / 32) * 34;
+    if (type == kQ8e) return int64_t(cols / 32) * 32;
     if (type == kMXFP4) return int64_t(cols / 32) * 17;
+    if (type == kMxfp4Split) return int64_t(cols / 32) * 16;
     return type == kNVFP4 ? int64_t(cols / 64) * 36 : int64_t(cols / 256) * block_bytes(type);
 }
-int64_t kq_aux_row_bytes(uint32_t type, int cols) { return int64_t(cols / 256) * aux_bytes(type); }
+int64_t kq_aux_row_bytes(uint32_t type, int cols) {
+    if (cols <= 0 || (cols % kq_col_align(type)) != 0) return 0;
+    if (type == kQ8e) return int64_t(cols / 32) * 2;
+    if (type == kMxfp4Split) return int64_t(cols / 32);
+    return int64_t(cols / 256) * aux_bytes(type);
+}
 
 void kq_matvec_scalar(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, const Xq & x, int r0, int r1, float * y) {
-    if (type == kQ8) {
-        (x.block == 32 ? q8_rows_scalar<32> : q8_rows_scalar<256>)(W, cols, x, r0, r1, y);
+    if (type == kQ8 || type == kQ8e) {
+        if (type == kQ8e && !aux) throw std::invalid_argument("Q8E weights require aux scales");
+        if (type == kQ8e) (x.block == 32 ? q8_rows_scalar<32, true> : q8_rows_scalar<256, true>)(W, aux, cols, x, r0, r1, y);
+        else (x.block == 32 ? q8_rows_scalar<32, false> : q8_rows_scalar<256, false>)(W, nullptr, cols, x, r0, r1, y);
         return;
     }
-    if (type == kMXFP4) {
-        mxfp4_rows_scalar(W, cols, x, r0, r1, y);
+    if (type == kMXFP4 || type == kMxfp4Split) {
+        if (type == kMxfp4Split && !aux) throw std::invalid_argument("MXFP4 split weights require aux scales");
+        if (type == kMxfp4Split) mxfp4_rows_scalar<true>(W, aux, cols, x, r0, r1, y);
+        else mxfp4_rows_scalar<false>(W, nullptr, cols, x, r0, r1, y);
         return;
     }
     if (type == kNVFP4) {
@@ -921,6 +951,7 @@ void kq_matvec_scalar(uint32_t type, const uint8_t * W, const uint8_t * aux, int
     }
     if (x.block != 256) throw std::invalid_argument("K-quant weights require 256-column activation blocks");
     if (aux_bytes(type)) {
+        if (!aux) throw std::invalid_argument("split K-quant weights require aux headers");
         const KBlockFn f = type == kK4 ? k4_block : type == kK5 ? k5_block : k6_block;
         const int nb = cols / 256, cb = block_bytes(type), ab = aux_bytes(type);
         for (int r = r0; r < r1; ++r) {
@@ -940,13 +971,18 @@ void kq_matvec(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, 
     if (x.block != 256 && kq_act_block(type) != 32)
         throw std::invalid_argument("K-quant weights require 256-column activation blocks");
 #ifdef TQ_KQ_X86
-    if (have_avx2() && type == kQ8) {
-        (x.block == 32 ? q8_rows_avx2<32> : q8_rows_avx2<256>)(W, cols, x, r0, r1, y);
+    if (have_avx2() && (type == kQ8 || type == kQ8e)) {
+        if (type == kQ8e && !aux) throw std::invalid_argument("Q8E weights require aux scales");
+        const Xq * x_ptr = &x;
+        if (type == kQ8e) (x.block == 32 ? q8_rows_avx2<1, 32, true> : q8_rows_avx2<1, 256, true>)(W, aux, cols, &x_ptr, r0, r1, &y);
+        else (x.block == 32 ? q8_rows_avx2<1, 32, false> : q8_rows_avx2<1, 256, false>)(W, nullptr, cols, &x_ptr, r0, r1, &y);
         return;
     }
-    if (have_avx2() && type == kMXFP4) {
+    if (have_avx2() && (type == kMXFP4 || type == kMxfp4Split)) {
+        if (type == kMxfp4Split && !aux) throw std::invalid_argument("MXFP4 split weights require aux scales");
         const Xq * x_ptr = &x;
-        mxfp4_rows_avx2<1>(W, cols, &x_ptr, r0, r1, &y);
+        if (type == kMxfp4Split) mxfp4_rows_avx2<1, true>(W, aux, cols, &x_ptr, r0, r1, &y);
+        else mxfp4_rows_avx2<1, false>(W, nullptr, cols, &x_ptr, r0, r1, &y);
         return;
     }
     if (have_avx2() && type == kNVFP4) {
@@ -955,33 +991,65 @@ void kq_matvec(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, 
         return;
     }
     if (have_avx2()) {
-        if (aux_bytes(type)) (type == kK4 ? k4_rows_avx2 : type == kK5 ? k5_rows_avx2 : k6_rows_avx2)(W, aux, cols, x, r0, r1, y);
-        else (type == kQ2K ? q2k_rows_avx2 : type == kQ3K ? q3k_rows_avx2 : type == kQ4K ? q4k_rows_avx2 :
-              type == kQ5K ? q5k_rows_avx2 : q6k_rows_avx2)(W, cols, x, r0, r1, y);
+        if (aux_bytes(type)) {
+            if (!aux) throw std::invalid_argument("split K-quant weights require aux headers");
+            (type == kK4 ? k4_rows_avx2 : type == kK5 ? k5_rows_avx2 : k6_rows_avx2)(W, aux, cols, x, r0, r1, y);
+        } else {
+            (type == kQ2K ? q2k_rows_avx2 : type == kQ3K ? q3k_rows_avx2 : type == kQ4K ? q4k_rows_avx2 :
+             type == kQ5K ? q5k_rows_avx2 : q6k_rows_avx2)(W, cols, x, r0, r1, y);
+        }
         return;
     }
 #endif
     kq_matvec_scalar(type, W, aux, cols, x, r0, r1, y);
 }
 
-void kq_matmul(uint32_t type, const uint8_t * W, int cols, const Xq * const * x, int m, int r0, int r1, float * const * y) {
+void kq_matmul(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, const Xq * const * x, int m, int r0, int r1, float * const * y) {
+    if (m <= 0 || r0 >= r1) return;
     for (int j = 0; j < m; ++j) {
         if (x[j]->block != x[0]->block || (x[j]->block != 256 && kq_act_block(type) != 32))
             throw std::invalid_argument("incompatible activation quant blocks in expert matmul");
     }
 #ifdef TQ_KQ_X86
-    if (have_avx2() && type == kMXFP4) {
-        if (m == 5) { mxfp4_rows_avx2<5>(W, cols, x, r0, r1, y); return; }
-        int j = 0;
-        for (; j + 4 <= m; j += 4) mxfp4_rows_avx2<4>(W, cols, x + j, r0, r1, y + j);
-        if (m - j == 3) { mxfp4_rows_avx2<3>(W, cols, x + j, r0, r1, y + j); return; }
-        if (m - j == 2) { mxfp4_rows_avx2<2>(W, cols, x + j, r0, r1, y + j); return; }
-        if (j < m) mxfp4_rows_avx2<1>(W, cols, x + j, r0, r1, y + j);
+    if (have_avx2() && (type == kMXFP4 || type == kMxfp4Split)) {
+        if (type == kMxfp4Split && !aux) throw std::invalid_argument("MXFP4 split weights require aux scales");
+        auto dispatch = [&](auto split_tag) {
+            constexpr bool S = decltype(split_tag)::value;
+            if (m == 5) { mxfp4_rows_avx2<5, S>(W, aux, cols, x, r0, r1, y); return; }
+            int j = 0;
+            for (; j + 4 <= m; j += 4) mxfp4_rows_avx2<4, S>(W, aux, cols, x + j, r0, r1, y + j);
+            if (m - j == 3) { mxfp4_rows_avx2<3, S>(W, aux, cols, x + j, r0, r1, y + j); return; }
+            if (m - j == 2) { mxfp4_rows_avx2<2, S>(W, aux, cols, x + j, r0, r1, y + j); return; }
+            if (j < m) mxfp4_rows_avx2<1, S>(W, aux, cols, x + j, r0, r1, y + j);
+        };
+        if (type == kMxfp4Split) dispatch(std::true_type{});
+        else dispatch(std::false_type{});
+        return;
+    }
+    if (have_avx2() && (type == kQ8 || type == kQ8e)) {
+        if (type == kQ8e && !aux) throw std::invalid_argument("Q8E weights require aux scales");
+        const bool short_block = x[0]->block == 32;
+        auto dispatch = [&](auto act_tag, auto split_tag) {
+            constexpr int AB = decltype(act_tag)::value;
+            constexpr bool S = decltype(split_tag)::value;
+            int j = 0;
+            for (; j + 4 <= m; j += 4) q8_rows_avx2<4, AB, S>(W, aux, cols, x + j, r0, r1, y + j);
+            if (m - j == 3) { q8_rows_avx2<3, AB, S>(W, aux, cols, x + j, r0, r1, y + j); return; }
+            if (m - j == 2) { q8_rows_avx2<2, AB, S>(W, aux, cols, x + j, r0, r1, y + j); return; }
+            if (j < m) q8_rows_avx2<1, AB, S>(W, aux, cols, x + j, r0, r1, y + j);
+        };
+        if (type == kQ8e) {
+            if (short_block) dispatch(std::integral_constant<int, 32>{}, std::true_type{});
+            else dispatch(std::integral_constant<int, 256>{}, std::true_type{});
+        } else {
+            if (short_block) dispatch(std::integral_constant<int, 32>{}, std::false_type{});
+            else dispatch(std::integral_constant<int, 256>{}, std::false_type{});
+        }
         return;
     }
     if (have_avx2() && type == kNVFP4) {
         int j = 0;
-        const bool short_block = m > 0 && x[0]->block == 32;
+        const bool short_block = x[0]->block == 32;
         const auto mat4 = short_block ? nvfp4_rows_avx2<4, 32> : nvfp4_rows_avx2<4, 256>;
         const auto mat2 = short_block ? nvfp4_rows_avx2<2, 32> : nvfp4_rows_avx2<2, 256>;
         const auto mat1 = short_block ? nvfp4_rows_avx2<1, 32> : nvfp4_rows_avx2<1, 256>;
@@ -993,7 +1061,7 @@ void kq_matmul(uint32_t type, const uint8_t * W, int cols, const Xq * const * x,
     if (have_avx2() && (type == kQ4K || type == kQ5K)) { q45k_rows_mm_avx2(type == kQ5K, W, cols, x, m, r0, r1, y); return; }
     if (have_avx2() && type == kQ6K) { q6k_rows_mm_avx2(W, cols, x, m, r0, r1, y); return; }
 #endif
-    for (int j = 0; j < m; ++j) kq_matvec(type, W, cols, *x[j], r0, r1, y[j]);
+    for (int j = 0; j < m; ++j) kq_matvec(type, W, aux, cols, *x[j], r0, r1, y[j]);
 }
 
 }}  // namespace tqllm::cpu

@@ -12,6 +12,7 @@
 #include <iterator>
 #include <queue>
 #include <stdexcept>
+#include <string_view>
 
 namespace tqllm {
 namespace {
@@ -502,7 +503,7 @@ std::vector<uint32_t> Tokenizer::encode(const std::string & text) const {
     std::vector<uint32_t> ids; size_t cursor=0;
     while(cursor<text.size()) {
         size_t pos=std::string::npos, end=0; std::string found;
-        for(const auto & [sp,id]:special_to_id_){(void)id;auto p=text.find(sp,cursor);if(p<pos){pos=p;end=p+sp.size();found=sp;}}
+        for(const auto & [sp,id]:special_to_id_){(void)id;if(sp.empty())continue;auto p=text.find(sp,cursor);if(p<pos||(p==pos&&sp.size()>found.size())){pos=p;end=p+sp.size();found=sp;}}
         if(pos==std::string::npos){
             if(spm_){auto x=encode_spm(text.substr(cursor),cursor==0);ids.insert(ids.end(),x.begin(),x.end());break;}
             for(const auto & part:pretokenize(text.substr(cursor))){auto x=encode_piece(part);ids.insert(ids.end(),x.begin(),x.end());}break;}
@@ -514,11 +515,36 @@ std::vector<uint32_t> Tokenizer::encode(const std::string & text) const {
     return ids;
 }
 std::vector<uint32_t> Tokenizer::encode(const std::string & text, Specials specials,
-                                       std::vector<std::pair<uint32_t, uint32_t>> * offsets) const {
-    if (specials == Specials::all && !offsets) return encode(text);
+                                       std::vector<std::pair<uint32_t, uint32_t>> * offsets,
+                                       const std::vector<std::pair<size_t, size_t>> * literal_ranges) const {
+    const bool has_lit = literal_ranges && !literal_ranges->empty();
+    if (specials == Specials::all && !offsets && !has_lit) return encode(text);
     std::vector<uint32_t> ids, lens; size_t cursor=0;
     if (offsets) offsets->clear();
     if (spm_ && offsets) throw std::runtime_error("tokenizer: byte offsets are not supported for the Nanbeige tokenizer");
+    std::vector<std::pair<size_t, size_t>> norm_lit;
+    if (has_lit && specials != Specials::none) {
+        norm_lit.reserve(literal_ranges->size());
+        bool sorted = true;
+        for (const auto & [b, e] : *literal_ranges) {
+            const size_t lo = std::min(b, text.size());
+            const size_t hi = std::min(e, text.size());
+            if (lo >= hi) continue;
+            if (!norm_lit.empty() && lo < norm_lit.back().first) sorted = false;
+            norm_lit.emplace_back(lo, hi);
+        }
+        if (!sorted) std::sort(norm_lit.begin(), norm_lit.end());
+        if (norm_lit.size() > 1) {
+            size_t w = 0;
+            for (size_t r = 1; r < norm_lit.size(); ++r) {
+                if (norm_lit[r].first <= norm_lit[w].second)
+                    norm_lit[w].second = std::max(norm_lit[w].second, norm_lit[r].second);
+                else
+                    norm_lit[++w] = norm_lit[r];
+            }
+            norm_lit.resize(w + 1);
+        }
+    }
     auto plain=[&](size_t from, size_t to){
         if (spm_) { auto x=encode_spm(text.substr(from,to-from),from==0); ids.insert(ids.end(),x.begin(),x.end()); return; }
         size_t at=from;
@@ -529,11 +555,46 @@ std::vector<uint32_t> Tokenizer::encode(const std::string & text, Specials speci
         }
         if(at!=to) throw std::runtime_error("tokenizer: pretokenized pieces do not cover the text");
     };
+    size_t lit_idx = 0;
     while(cursor<text.size()) {
+        while (lit_idx < norm_lit.size() && norm_lit[lit_idx].second <= cursor) ++lit_idx;
         size_t pos=std::string::npos, end=0; const std::string * found=nullptr;
-        auto scan=[&](const std::string & sp){auto p=text.find(sp,cursor);if(p<pos){pos=p;end=p+sp.size();found=&sp;}};
+        auto scan=[&](const std::string & sp){
+            if (sp.empty()) return;
+            const bool can_tie = (found && sp.size() > found->size());
+            if (pos != std::string::npos && !can_tie && pos <= cursor) return;
+            const size_t max_start = (pos == std::string::npos) ? (text.size() - 1)
+                                   : (can_tie ? pos : (pos - 1));
+            size_t seg_start = cursor;
+            size_t li = lit_idx;
+            while (seg_start <= max_start && seg_start < text.size()) {
+                while (li < norm_lit.size() && norm_lit[li].second <= seg_start) ++li;
+                if (li < norm_lit.size() && norm_lit[li].first <= seg_start) {
+                    seg_start = norm_lit[li].second;
+                    continue;
+                }
+                const size_t raw_end = (li < norm_lit.size()) ? norm_lit[li].first : text.size();
+                const size_t avail = raw_end - seg_start;
+                if (avail >= sp.size()) {
+                    const size_t span_budget = max_start - seg_start;
+                    const size_t seg_len = (span_budget >= avail - sp.size()) ? avail : (span_budget + sp.size());
+                    const size_t rel = std::string_view(text.data() + seg_start, seg_len).find(sp);
+                    if (rel != std::string_view::npos) {
+                        const size_t p = seg_start + rel;
+                        if (p < pos || (p == pos && (!found || sp.size() > found->size()))) {
+                            pos = p;
+                            end = p + sp.size();
+                            found = &sp;
+                        }
+                        return;
+                    }
+                }
+                if (li >= norm_lit.size()) break;
+                seg_start = norm_lit[li].second;
+            }
+        };
         if(specials==Specials::all) for(const auto & [sp,id]:special_to_id_){(void)id;scan(sp);}
-        else for(const auto & sp:user_specials_) scan(sp);
+        else if(specials==Specials::user_only) for(const auto & sp:user_specials_) scan(sp);
         if(pos==std::string::npos){plain(cursor,text.size());break;}
         if(pos>cursor) plain(cursor,pos);
         ids.push_back(special_to_id_.at(*found));

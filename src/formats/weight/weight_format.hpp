@@ -133,6 +133,14 @@ struct WeightFormat {
     virtual bool expert_gemm(const Mat &, const __half *, __nv_bfloat16 *, int,
                               const int *, const int *, int, int,
                               int, bool, cudaStream_t) const { return false; }
+    // Same as expert_gemm(), accepting optional host-side counts [experts] so formats whose host dispatch reads counts
+    // (e.g. X3) avoid a per-launch D2H copy + cudaStreamSynchronize. Default forwards to expert_gemm().
+    virtual bool expert_gemm_with_host_counts(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                                              const int * counts, const int * /*host_counts*/, const int * groups,
+                                              int capacity, int experts, int topk, bool per_slot_input,
+                                              cudaStream_t s) const {
+        return expert_gemm(m, x, y, rows, counts, groups, capacity, experts, topk, per_slot_input, s);
+    }
     virtual bool has_expert_gemm_rot() const { return false; }
     virtual void rot128_rows(const __half *, __half *, int, int, cudaStream_t) const {}
     virtual void swiglu_bf16_h_rot128(const __nv_bfloat16 *, const __nv_bfloat16 *, __half *, int, int, cudaStream_t) const {}
@@ -255,6 +263,9 @@ struct WeightFormat {
     // of the same device layout in another basis (TQT: dense matrices in TQ4's rotated basis, experts in the plain basis
     // with kernels that rotate their inputs, tqt_experts.cu).
     virtual const WeightFormat * expert_format() const { return this; }
+    // The runtime WeightFormat stored on Mat::fmt once this loader repacks an expert tensor (differs from `this` for
+    // GGUF loaders such as Q4_K -> K4, IQ3_XXS -> IQ3X, UdqLoader -> Udq).
+    virtual const WeightFormat * runtime_expert_format() const { return this; }
     // Non-row-sliceable expert formats may store one self-contained, fixed-size slot per payload.
     // On success load() uploads exactly slot_bytes at Mat::p and uses Mat::layout for the slot stride.
     virtual bool expert_slot_layout(uint32_t, int, int, size_t, size_t &) const { return false; }

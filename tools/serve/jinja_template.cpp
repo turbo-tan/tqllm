@@ -48,7 +48,11 @@ static jinja::value to_value(const tqllm::Json & j, bool mark_input) {
         }
         case K::Object: {
             auto o = jinja::mk_val<jinja::value_object>();
-            for (const auto & [k, v] : j.obj) o->insert(k, to_value(v, mark_input));
+            for (const auto & [k, v] : j.obj) {
+                auto ks = jinja::mk_val<jinja::value_string>(k);
+                if (mark_input) ks->mark_input();
+                o->insert(ks, to_value(v, mark_input));
+            }
             return o;
         }
         case K::Raw: break;
@@ -84,14 +88,48 @@ static tqllm::Json normalise_messages(const tqllm::Json & messages) {
     return out;
 }
 
-std::string JinjaTemplate::render(const tqllm::Json & messages, const tqllm::Json * tools, bool add_generation_prompt,
-                                  const tqllm::Json * kwargs, const std::string & bos_token, const std::string & eos_token,
-                                  bool mark_input) const {
+static bool is_canonical_role(const std::string & r) {
+    return r == "system" || r == "developer" || r == "user" || r == "assistant" || r == "tool";
+}
+
+static jinja::value to_value_messages(const tqllm::Json & messages, bool mark_input) {
+    if (!mark_input || messages.kind != tqllm::Json::Array) return to_value(messages, mark_input);
+    auto a = jinja::mk_val<jinja::value_array>();
+    for (const auto & item : messages.arr) {
+        if (item.kind != tqllm::Json::Object) {
+            a->push_back(to_value(item, true));
+            continue;
+        }
+        const auto * role = item.get("role");
+        // Preserve assistant-role special tokens (e.g. grounding tags like <|ref|>) while marking
+        // untrusted non-assistant messages (system, developer, user, tool) as literal input.
+        const bool is_assistant = role && role->kind == tqllm::Json::String && role->str == "assistant";
+        if (is_assistant) {
+            a->push_back(to_value(item, false));
+            continue;
+        }
+        // Keep canonical role names unmarked so templates building dynamic role tokens
+        // (e.g. `{{ '<|' ~ m.role ~ '|>' }}`) still emit genuine role control tokens.
+        auto o = jinja::mk_val<jinja::value_object>();
+        for (const auto & [k, v] : item.obj) {
+            const bool field_mark = !(k == "role" && v.kind == tqllm::Json::String && is_canonical_role(v.str));
+            auto ks = jinja::mk_val<jinja::value_string>(k);
+            if (field_mark) ks->mark_input();
+            o->insert(ks, to_value(v, field_mark));
+        }
+        a->push_back(std::move(o));
+    }
+    return a;
+}
+
+RenderedPrompt JinjaTemplate::render_parts(const tqllm::Json & messages, const tqllm::Json * tools, bool add_generation_prompt,
+                                           const tqllm::Json * kwargs, const std::string & bos_token, const std::string & eos_token,
+                                           bool mark_input) const {
     jinja::context ctx(impl_->source);
-    ctx.set_val("messages", to_value(normalise_messages(messages), mark_input));
+    ctx.set_val("messages", to_value_messages(normalise_messages(messages), mark_input));
     ctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(bos_token));
     ctx.set_val("eos_token", jinja::mk_val<jinja::value_string>(eos_token));
-    if (tools && tools->kind == tqllm::Json::Array && !tools->arr.empty()) ctx.set_val("tools", to_value(*tools, false));
+    if (tools && tools->kind == tqllm::Json::Array && !tools->arr.empty()) ctx.set_val("tools", to_value(*tools, mark_input));
     if (add_generation_prompt) ctx.set_val("add_generation_prompt", jinja::mk_val<jinja::value_bool>(true));
     if (kwargs && kwargs->kind == tqllm::Json::Object) {
         for (const auto & [k, v] : kwargs->obj) ctx.set_val(k, to_value(v, false));
@@ -107,7 +145,28 @@ std::string JinjaTemplate::render(const tqllm::Json & messages, const tqllm::Jso
     jinja::runtime runtime(ctx);
     const jinja::value results = runtime.execute(impl_->prog);
     auto parts = jinja::runtime::gather_string_parts(results);
-    return parts->as_string().str();
+    RenderedPrompt out;
+    size_t total = 0;
+    for (const auto & part : parts->val_str.parts) total += part.val.size();
+    out.text.reserve(total);
+    for (const auto & part : parts->val_str.parts) {
+        if (part.val.empty()) continue;
+        const size_t beg = out.text.size();
+        out.text += part.val;
+        if (part.is_input) {
+            if (!out.literal_ranges.empty() && out.literal_ranges.back().second == beg)
+                out.literal_ranges.back().second = out.text.size();
+            else
+                out.literal_ranges.emplace_back(beg, out.text.size());
+        }
+    }
+    return out;
+}
+
+std::string JinjaTemplate::render(const tqllm::Json & messages, const tqllm::Json * tools, bool add_generation_prompt,
+                                  const tqllm::Json * kwargs, const std::string & bos_token, const std::string & eos_token,
+                                  bool mark_input) const {
+    return render_parts(messages, tools, add_generation_prompt, kwargs, bos_token, eos_token, mark_input).text;
 }
 
 }  // namespace tqserve

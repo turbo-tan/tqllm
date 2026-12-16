@@ -38,7 +38,7 @@ flags:
   - name: TQLLM_HOST_TIER
     kind: user
     default: "auto"
-    doc: "DeepSeek-V4.1: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM in 512 MiB chunks on discrete Linux/Windows GPUs, off under WSL; off / 0: disable; N: cap at N GiB)"
+    doc: "DeepSeek-V4.1: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM, or 88 % on Linux/POSIX with direct I/O / 75 % on Windows when routed experts exceed host RAM, in 512 MiB chunks on discrete GPUs, off under WSL; off / 0: disable; N: cap at N GiB)"
   - name: TQLLM_DS41_SUFFIX_DRAFT
     kind: user
     default: "auto"
@@ -47,6 +47,10 @@ flags:
     kind: user
     default: "auto"
     doc: "DeepSeek-V4.1: DSpark neural drafter confidence gating (auto: survival policy slot0>=0.65 / cum>=0.48 on partial-VRAM expert banks, 0.25 / 0.15 on full-VRAM banks; 0 / off: accept all draft slots; float in [0.0, 1.0]: explicit per-slot cutoff)"
+  - name: TQLLM_DS41_ENGRAM_CACHE_MB
+    kind: user
+    default: "auto"
+    doc: "DeepSeek-V4.1: bounded in-RAM exact FP32 Engram row cache in MiB (auto: 512 MiB on >= 32 GiB hosts, 128 MiB on >= 16 GiB, else off; 0 / off: disable; N: MiB clamped to 0..4096)"
   - name: TQLLM_DEBUG_DRAFT
     kind: retired
     default: "-"

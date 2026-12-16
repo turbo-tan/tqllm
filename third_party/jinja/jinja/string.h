@@ -48,6 +48,7 @@ struct string {
     void mark_input_based_on(const string & other);
 
     string & append(const string & other);
+    string slice_bytes(size_t pos, size_t len) const;
 
     // in-place transformations
 

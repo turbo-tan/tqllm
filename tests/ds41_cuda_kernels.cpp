@@ -681,6 +681,124 @@ void test_dpos_graph_replay() {
             throw std::runtime_error("d_pos CUDA graph replay differs from eager at step " + std::to_string(step));
     }
 
+    // Multi-token verify d_pos graph replay (T = 3): covers odd & even pos, multi-row ckv/ik pack, TC indexer,
+    // and TC Split-K MQA attention with blockIdx.z = 0..T-1 inside one captured CUDA graph.
+    {
+        constexpr int T = 3;
+        constexpr int v_splits = 4;
+        const int v_base = 128;
+        const int v_max_valid = (v_base + T + 8) / ratio;
+        const int v_stride_blk = (v_max_valid + cand_blk - 1) / cand_blk;
+        const int v_cand_topk = std::max(1, v_stride_blk / 2);
+        std::vector<float> hq3(size_t(T) * nh * D), hkv3(size_t(T) * D), hlat3(size_t(T) * D);
+        std::vector<float> hik3(size_t(T) * idx_d), hiq3(size_t(T) * idx_h * idx_d), hiw3(size_t(T) * idx_h);
+        for (size_t i = 0; i < hq3.size(); ++i) hq3[i] = float((int(i * 31 + 7) % 101) - 50) * 0.015f;
+        for (size_t i = 0; i < hkv3.size(); ++i) hkv3[i] = float((int(i * 19 + 3) % 97) - 48) * 0.02f;
+        for (size_t i = 0; i < hlat3.size(); ++i) hlat3[i] = float((int(i * 23 + 11) % 89) - 44) * 0.02f;
+        for (size_t i = 0; i < hik3.size(); ++i) hik3[i] = float((int(i * 41 + 5) % 83) - 41) * 0.02f;
+        for (size_t i = 0; i < hiq3.size(); ++i) hiq3[i] = float((int(i * 37 + 13) % 79) - 39) * 0.02f;
+        for (size_t i = 0; i < hiw3.size(); ++i) hiw3[i] = 0.05f + 0.01f * float(i % 7);
+
+        float *vq0 = nullptr, *vq1 = nullptr, *vkv0 = nullptr, *vkv1 = nullptr;
+        float *vlat0 = nullptr, *vlat1 = nullptr, *vik0 = nullptr, *vik1 = nullptr;
+        float *viq0 = nullptr, *viq1 = nullptr, *viw = nullptr;
+        float *vsc0 = nullptr, *vsc1 = nullptr, *vbm0 = nullptr, *vbm1 = nullptr;
+        float *vsp0 = nullptr, *vsp1 = nullptr, *vo0 = nullptr, *vo1 = nullptr;
+        uint8_t *vm0 = nullptr, *vm1 = nullptr;
+        int *vid0 = nullptr, *vid1 = nullptr, *vcnt0 = nullptr, *vcnt1 = nullptr;
+        check(cudaMalloc(&vq0, hq3.size() * sizeof(float))); check(cudaMalloc(&vq1, hq3.size() * sizeof(float)));
+        check(cudaMalloc(&vkv0, hkv3.size() * sizeof(float))); check(cudaMalloc(&vkv1, hkv3.size() * sizeof(float)));
+        check(cudaMalloc(&vlat0, hlat3.size() * sizeof(float))); check(cudaMalloc(&vlat1, hlat3.size() * sizeof(float)));
+        check(cudaMalloc(&vik0, hik3.size() * sizeof(float))); check(cudaMalloc(&vik1, hik3.size() * sizeof(float)));
+        check(cudaMalloc(&viq0, hiq3.size() * sizeof(float))); check(cudaMalloc(&viq1, hiq3.size() * sizeof(float)));
+        check(cudaMalloc(&viw, hiw3.size() * sizeof(float)));
+        check(cudaMalloc(&vsc0, size_t(T) * v_max_valid * sizeof(float))); check(cudaMalloc(&vsc1, size_t(T) * v_max_valid * sizeof(float)));
+        check(cudaMalloc(&vbm0, size_t(T) * v_stride_blk * sizeof(float))); check(cudaMalloc(&vbm1, size_t(T) * v_stride_blk * sizeof(float)));
+        check(cudaMalloc(&vsp0, size_t(T) * v_splits * nh * (D + 2) * sizeof(float)));
+        check(cudaMalloc(&vsp1, size_t(T) * v_splits * nh * (D + 2) * sizeof(float)));
+        check(cudaMalloc(&vo0, hq3.size() * sizeof(float))); check(cudaMalloc(&vo1, hq3.size() * sizeof(float)));
+        check(cudaMalloc(&vm0, size_t(T) * v_stride_blk)); check(cudaMalloc(&vm1, size_t(T) * v_stride_blk));
+        check(cudaMalloc(&vid0, size_t(T) * top_k * sizeof(int))); check(cudaMalloc(&vid1, size_t(T) * top_k * sizeof(int)));
+        check(cudaMalloc(&vcnt0, size_t(T) * sizeof(int))); check(cudaMalloc(&vcnt1, size_t(T) * sizeof(int)));
+        check(cudaMemcpy(viw, hiw3.data(), hiw3.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        for (int parity = 0; parity < 2; ++parity) {
+            const int cap_pos = v_base + parity;
+            const int n_comp_rows = (cap_pos + T) / ratio - (cap_pos / ratio);
+            cudaGraph_t vraw = tqllm::capture_graph(st, [&] {
+                tqllm_cuda::ds41_rope_tail(vq1, nh, D, rd, d_freqs, cap_pos, 1, false, T, st, d_pos, 0);
+                tqllm_cuda::ds41_rope_tail(vkv1, 1, D, rd, d_freqs, cap_pos, 1, false, T, st, d_pos, 0);
+                tqllm_cuda::ds41_fp8_round(vkv1, T, D, st);
+                tqllm_cuda::ds41_swa_write_ring(vkv1, d_r1, D, ring_cap, cap_pos, T, st, true, d_pos);
+                tqllm_cuda::ds41_rope_tail(vik1, 1, idx_d, rd, d_freqs, cap_pos, ratio, false, n_comp_rows, st, d_pos, ratio);
+                tqllm_cuda::ds41_rope_tail(vlat1, 1, D, rd, d_freqs, cap_pos, ratio, false, n_comp_rows, st, d_pos, ratio);
+                tqllm_cuda::ds41_ckv_write_fp4(vlat1, vik1, d_c1, d_k1, D, idx_d, 0, n_comp_rows, st, d_pos, ratio);
+                tqllm_cuda::ds41_rope_tail(viq1, idx_h, idx_d, rd, d_freqs, cap_pos, 1, false, T, st, d_pos, 0);
+                tqllm_cuda::ds41_fp4_round(viq1, T * idx_h, idx_d, 32, false, st);
+                tqllm_cuda::ds41_indexer_select(viq1, viw, d_k1, vm1, vm1, vid1, vcnt1, vsc1, vbm1,
+                                                idx_h, idx_d, top_k, cand_blk, v_cand_topk, true, false, ratio, cap_pos,
+                                                v_max_valid, v_stride_blk, T, st, v_stride_blk, true, true, d_pos, v_max_valid);
+                tqllm_cuda::ds41_sparse_attn(vq1, d_sinks, d_r1, d_c1, vid1, vcnt1, vo1,
+                                             nh, D, win, ring_cap, cap_pos, top_k, scale, true, T, st,
+                                             vsp1, v_splits, true, true, d_pos);
+                tqllm_cuda::ds41_rope_tail(vo1, nh, D, rd, d_freqs, cap_pos, 1, true, T, st, d_pos, 0);
+            });
+            cudaGraphExec_t vexec = tqllm::instantiate_graph(vraw);
+
+            std::vector<uint32_t> out0(hq3.size()), out1(hq3.size());
+            for (int delta : {0, 2, 4}) {
+                const int pos = cap_pos + delta;
+                const int row = pos / ratio;
+                check(cudaMemcpyAsync(vq0, hq3.data(), hq3.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+                check(cudaMemcpyAsync(vq1, hq3.data(), hq3.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+                check(cudaMemcpyAsync(vkv0, hkv3.data(), hkv3.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+                check(cudaMemcpyAsync(vkv1, hkv3.data(), hkv3.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+                check(cudaMemcpyAsync(vlat0, hlat3.data(), hlat3.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+                check(cudaMemcpyAsync(vlat1, hlat3.data(), hlat3.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+                check(cudaMemcpyAsync(vik0, hik3.data(), hik3.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+                check(cudaMemcpyAsync(vik1, hik3.data(), hik3.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+                check(cudaMemcpyAsync(viq0, hiq3.data(), hiq3.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+                check(cudaMemcpyAsync(viq1, hiq3.data(), hiq3.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+
+                tqllm_cuda::ds41_rope_tail(vq0, nh, D, rd, d_freqs, pos, 1, false, T, st);
+                tqllm_cuda::ds41_rope_tail(vkv0, 1, D, rd, d_freqs, pos, 1, false, T, st);
+                tqllm_cuda::ds41_fp8_round(vkv0, T, D, st);
+                tqllm_cuda::ds41_swa_write_ring(vkv0, d_r0, D, ring_cap, pos, T, st, true);
+                tqllm_cuda::ds41_rope_tail(vik0, 1, idx_d, rd, d_freqs, row * ratio, ratio, false, n_comp_rows, st);
+                tqllm_cuda::ds41_rope_tail(vlat0, 1, D, rd, d_freqs, row * ratio, ratio, false, n_comp_rows, st);
+                tqllm_cuda::ds41_ckv_write_fp4(vlat0, vik0, d_c0, d_k0, D, idx_d, row, n_comp_rows, st);
+                tqllm_cuda::ds41_rope_tail(viq0, idx_h, idx_d, rd, d_freqs, pos, 1, false, T, st);
+                tqllm_cuda::ds41_fp4_round(viq0, T * idx_h, idx_d, 32, false, st);
+                tqllm_cuda::ds41_indexer_select(viq0, viw, d_k0, vm0, vm0, vid0, vcnt0, vsc0, vbm0,
+                                                idx_h, idx_d, top_k, cand_blk, v_cand_topk, true, false, ratio, pos,
+                                                v_max_valid, v_stride_blk, T, st, v_stride_blk, true, true);
+                tqllm_cuda::ds41_sparse_attn(vq0, d_sinks, d_r0, d_c0, vid0, vcnt0, vo0,
+                                             nh, D, win, ring_cap, pos, top_k, scale, true, T, st,
+                                             vsp0, v_splits, true, true);
+                tqllm_cuda::ds41_rope_tail(vo0, nh, D, rd, d_freqs, pos, 1, true, T, st);
+
+                *h_pos = pos;
+                check(cudaMemcpyAsync(d_pos, h_pos, sizeof(int), cudaMemcpyHostToDevice, st));
+                check(cudaGraphLaunch(vexec, st));
+                check(cudaStreamSynchronize(st));
+
+                check(cudaMemcpy(out0.data(), vo0, out0.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                check(cudaMemcpy(out1.data(), vo1, out1.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                if (out0 != out1)
+                    throw std::runtime_error("verify T=3 d_pos CUDA graph replay differs from eager at pos=" + std::to_string(pos));
+            }
+            check(cudaGraphExecDestroy(vexec));
+        }
+
+        check(cudaFree(vq0)); check(cudaFree(vq1)); check(cudaFree(vkv0)); check(cudaFree(vkv1));
+        check(cudaFree(vlat0)); check(cudaFree(vlat1)); check(cudaFree(vik0)); check(cudaFree(vik1));
+        check(cudaFree(viq0)); check(cudaFree(viq1)); check(cudaFree(viw));
+        check(cudaFree(vsc0)); check(cudaFree(vsc1)); check(cudaFree(vbm0)); check(cudaFree(vbm1));
+        check(cudaFree(vsp0)); check(cudaFree(vsp1)); check(cudaFree(vo0)); check(cudaFree(vo1));
+        check(cudaFree(vm0)); check(cudaFree(vm1));
+        check(cudaFree(vid0)); check(cudaFree(vid1)); check(cudaFree(vcnt0)); check(cudaFree(vcnt1));
+    }
+
     check(cudaGraphExecDestroy(exec));
     check(cudaStreamDestroy(st));
     check(cudaFree(d_freqs)); check(cudaFree(d_sinks)); check(cudaFree(d_q0)); check(cudaFree(d_q1));
@@ -1280,8 +1398,7 @@ void test_dspark_kernels() {
             if (got != got_dev) throw std::runtime_error("ds41_dspark_swa_attn anchor_pos_dev mismatch");
 
             for (int t = 0; t < B; ++t) {
-                const int pos = anchor_pos + t;
-                const int ctx_lo = std::max(0, pos - win + 1);
+                const int ctx_lo = std::max(0, anchor_pos - win);
                 const int n_ctx = std::max(0, anchor_pos - ctx_lo);
                 const int n_tot = n_ctx + B;
                 for (int h = 0; h < nh; ++h) {
@@ -1496,8 +1613,8 @@ void test_dspark_kernels() {
     if (tqllm::has_mma_m16n8()) {
         const auto * fmt = tqllm::weight_format(tqllm::GGML_MXFP4);
         if (!fmt) throw std::runtime_error("MXFP4 weight_format missing");
-        if (tqllm::expert_weight_format(tqllm::GGML_MXFP4) != nullptr)
-            throw std::runtime_error("MXFP4 expert_weight_format must be null outside DS41/DSpark");
+        if (tqllm::expert_weight_format(tqllm::GGML_MXFP4) != fmt)
+            throw std::runtime_error("MXFP4 expert_weight_format must return MXFP4 format");
         if (!fmt->has_expert_matvec() || !fmt->has_expert_matvec2() || !fmt->has_expert_dedup())
             throw std::runtime_error("MXFP4 capability flags mismatch");
 
@@ -1694,6 +1811,63 @@ void test_dspark_kernels() {
             check(cudaMemcpy(r8b.data(), p_r8b, r8b.size() * 2, cudaMemcpyDeviceToHost));
             if (y8a != r8a || y8b != r8b)
                 throw std::runtime_error("MXFP4 8-col dedup2 differs from expert_matvec");
+
+            // Grouped MXFP4 expert_gemm (WMMA TC) parity vs FP32 reference: both shared & per_expert, plus multi-tile (>64).
+            {
+                const int cap_g = 72;
+                std::vector<int> h_cnt(E, 0), h_grp(size_t(E) * size_t(cap_g), 0);
+                for (int a = 0; a < n_asg; ++a) {
+                    const int e = h_ids_ok[size_t(a)];
+                    h_grp[size_t(e) * size_t(cap_g) + size_t(h_cnt[size_t(e)]++)] = a;
+                }
+                // Exercise multi-tile capacity (> 64 assignments on expert 4) using a dedicated 70-asg batch.
+                constexpr int kBigAsg = 70;
+                std::vector<__half> hx_big(size_t(kBigAsg) * cols);
+                for (auto & v : hx_big) v = __float2half(dist(rng));
+                std::vector<int> h_cnt_big(E, 0), h_grp_big(size_t(E) * size_t(cap_g), 0);
+                h_cnt_big[4] = kBigAsg;
+                for (int a = 0; a < kBigAsg; ++a) h_grp_big[size_t(4) * size_t(cap_g) + size_t(a)] = a;
+
+                DevBuf dcnt, dgrp, dyg_s, dyg_p, dx_big, dcnt_b, dgrp_b, dyg_b;
+                auto * p_cnt = dcnt.upload(h_cnt);
+                auto * p_grp = dgrp.upload(h_grp);
+                auto * p_yg_s = dyg_s.alloc<__nv_bfloat16>(size_t(n_asg) * rows);
+                auto * p_yg_p = dyg_p.alloc<__nv_bfloat16>(size_t(n_asg) * rows);
+                auto * p_xbig = dx_big.upload(hx_big);
+                auto * p_cbig = dcnt_b.upload(h_cnt_big);
+                auto * p_gbig = dgrp_b.upload(h_grp_big);
+                auto * p_ybig = dyg_b.alloc<__nv_bfloat16>(size_t(kBigAsg) * rows);
+
+                if (!fmt->expert_gemm(ma, p_xs, p_yg_s, rows, p_cnt, p_grp, cap_g, E, topk, false, nullptr) ||
+                    !fmt->expert_gemm(ma, p_xp, p_yg_p, rows, p_cnt, p_grp, cap_g, E, topk, true, nullptr) ||
+                    !fmt->expert_gemm(ma, p_xbig, p_ybig, rows, p_cbig, p_gbig, cap_g, E, 1, true, nullptr))
+                    throw std::runtime_error("MXFP4 expert_gemm returned false");
+                check(cudaDeviceSynchronize());
+                std::vector<uint16_t> gys(hya.size()), gyp(hya.size()), gyb(size_t(kBigAsg) * rows);
+                check(cudaMemcpy(gys.data(), p_yg_s, gys.size() * 2, cudaMemcpyDeviceToHost));
+                check(cudaMemcpy(gyp.data(), p_yg_p, gyp.size() * 2, cudaMemcpyDeviceToHost));
+                check(cudaMemcpy(gyb.data(), p_ybig, gyb.size() * 2, cudaMemcpyDeviceToHost));
+                auto check_gemm_ref = [&](const std::vector<uint16_t> & got, const std::vector<int> & eids,
+                                          const std::vector<__half> & X, int tk, bool per_e, const char * tag) {
+                    for (size_t a = 0; a < eids.size(); ++a) {
+                        const int e = eids[a], xr_i = per_e ? int(a) : (int(a) / tk);
+                        for (int r = 0; r < rows; ++r) {
+                            double acc = 0.0;
+                            const float * wr = ref_wa.data() + (size_t(e) * rows + r) * cols;
+                            const __half * xr = X.data() + size_t(xr_i) * cols;
+                            for (int c = 0; c < cols; ++c) acc += double(wr[c]) * double(__half2float(xr[c]));
+                            __nv_bfloat16 gb; std::memcpy(&gb, &got[a * rows + r], 2);
+                            const float gf = __bfloat162float(gb);
+                            const float tol = std::max(5e-3f, std::fabs(float(acc)) * 2.5e-2f);
+                            if (!std::isfinite(gf) || std::fabs(gf - float(acc)) > tol)
+                                throw std::runtime_error(std::string(tag) + ": reference mismatch");
+                        }
+                    }
+                };
+                check_gemm_ref(gys, h_ids_ok, hx_shared, topk, false, "MXFP4 expert_gemm(shared)");
+                check_gemm_ref(gyp, h_ids_ok, hx_per, topk, true, "MXFP4 expert_gemm(per_expert)");
+                check_gemm_ref(gyb, std::vector<int>(kBigAsg, 4), hx_big, 1, true, "MXFP4 expert_gemm(multi-tile)");
+            }
             cleanup();
         } catch (...) {
             cleanup();

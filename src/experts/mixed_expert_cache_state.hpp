@@ -59,6 +59,7 @@ struct MixedExpertCache::State {
         std::vector<uint64_t> ages;
         uint64_t touched = 0;
         cudaEvent_t ready = nullptr; bool pending = false;
+        bool miss_d2h_pending = false;
         cudaEvent_t released = nullptr, prev_released = nullptr; bool used = false, prev_used = false;
         bool synced = false;
         std::vector<uint8_t> speculative, inflight, dripping, in_use;  // prefetch / drip / last-compute slot masks
@@ -140,6 +141,16 @@ struct MixedExpertCache::State {
         const size_t k = size_t(layer) * experts + id; const uint32_t dt = layer_uses[size_t(layer)] - heat_at[k];
         return dt >= 256 ? 0.f : heat[k] * heat_pow[dt];
     }
+    // Translate an evicted VRAM resident's L1 warmth into a HostTier frequency floor so warm decode
+    // residents preserve priority on demotion while cold scan-slot residents never evict warm RAM blocks.
+    uint16_t demote_freq_hint(int layer, int id) const {
+        if (layer < 0 || layer >= layers || id < 0 || id >= experts) return 0;
+        const float h = heat_of(layer, id);
+        const float b = (adaptive_heat && !host_coherent() && policy.layers > 0) ? policy.blended(layer, id) : h;
+        const float w = std::max(h, b);
+        if (w < 0.5f) return 0;
+        return uint16_t(std::clamp(int(w * 2.0f + 0.5f), 1, 8));
+    }
     std::array<float, 256> heat_pow{};
     bool adaptive_heat = false, has_prefill_lots = false; ExpertHeatPolicy policy;
     std::vector<std::vector<int>> verify_misses;  // deferred-verify misses per layer awaiting commit_verify_heat()
@@ -160,6 +171,12 @@ struct MixedExpertCache::State {
     char * staging = nullptr; size_t staging_bytes = 0;
     char * staging_alt = nullptr; size_t staging_alt_bytes = 0;
     cudaEvent_t staging_ready = nullptr, staging_alt_ready = nullptr, staging_join = nullptr;
+    // Shared double-buffered transient GPU scratch bank (reusable across layers without evicting VRAM banks).
+    char * scratch_dev = nullptr; size_t scratch_bytes = 0; int scratch_slots = 0;
+    cudaEvent_t scratch_ready[2]{}, scratch_done[2]{};
+    bool scratch_done_valid[2]{};
+    std::array<size_t, 3> scratch_last_stride{}, scratch_last_aux{};
+    bool scratch_has_layout = false;
     bool staged_misses = false;
     bool pipeline_loader_misses = false, repack_pool_unavailable = false, tiled_experts = false;
     static void tile_buf_if(bool on, const WeightFormat * wf, char * dst, size_t bytes, int rows, int cols) {
@@ -222,22 +239,77 @@ struct MixedExpertCache::State {
     // paths that rebuild or rewrite banks without prepare()'s wait on a bank's ready event wait for the drip first
     void drip_quiesce() { if (drip_flying) { checked(cudaStreamSynchronize(drip)); drip_flying = false; } drip_unmark(); }
     // experts read from the GGUF on demand: the host RAM tier is the prepacked source (host_expert_tier.hpp). Its blocks
-    // are reused once the miss stream has passed the epoch that last read them (tier_ev), or after a device sync (fence).
-    HostExpertTier * tier = nullptr; cudaEvent_t tier_ev = nullptr; uint64_t tier_ev_mark = 0; bool tier_ev_pending = false;
-    bool tier_prefetch = true, tier_copy_back = true;
-    std::function<void()> tier_fence = [] { checked(cudaDeviceSynchronize()); };
-    // every cache call opens an epoch; one event at a time tracks how far the copy stream got
-    void tier_epoch() {
+    // are reused once the copy stream has passed the epoch that last read/wrote them (tier_evs), or after a fence.
+    struct TierEpochEv { uint64_t mark; cudaEvent_t ev; };
+    HostExpertTier * tier = nullptr;
+    std::deque<TierEpochEv> tier_evs;
+    std::vector<cudaEvent_t> tier_spare_evs;
+    bool tier_prefetch = true, tier_copy_back = true, tier_scan_bypass = false, tier_decode_exclusive = false;
+    std::vector<std::vector<uint8_t>> prefill_admit_mask;  // per-layer HostTier admission tags from begin_prefill_window
+    std::vector<int> prefill_admit_rem;                    // per-layer cold-evict admission budget during prefill
+    std::function<void()> tier_fence;
+    void tier_poll() {
         if (!tier) return;
-        if (tier_ev_pending) {
-            const cudaError_t q = cudaEventQuery(tier_ev);
-            if (q != cudaErrorNotReady) { checked(q); tier->complete(tier_ev_mark + 1); tier_ev_pending = false; }
+        while (!tier_evs.empty()) {
+            const cudaError_t q = cudaEventQuery(tier_evs.front().ev);
+            if (q == cudaErrorNotReady) break;
+            checked(q);
+            tier->complete(tier_evs.front().mark + 1);
+            tier_spare_evs.push_back(tier_evs.front().ev);
+            tier_evs.pop_front();
+        }
+    }
+    void tier_clear_evs() {
+        while (!tier_evs.empty()) {
+            tier_spare_evs.push_back(tier_evs.front().ev);
+            tier_evs.pop_front();
+        }
+    }
+    // every cache call opens an epoch and tracks completion on its copy stream with a bounded event ring;
+    // never drops cross-stream events (syncs and retires the oldest event if the ring saturates at 128).
+    void tier_epoch(cudaStream_t copy_stream = nullptr) {
+        if (!tier) return;
+        tier_poll();
+        while (tier_evs.size() >= 128) {
+            checked(cudaEventSynchronize(tier_evs.front().ev));
+            tier->complete(tier_evs.front().mark + 1);
+            tier_spare_evs.push_back(tier_evs.front().ev);
+            tier_evs.pop_front();
         }
         const uint64_t closed = tier->mark();
-        if (tier_ev_pending) return;
-        if (!tier_ev) checked(cudaEventCreateWithFlags(&tier_ev, cudaEventDisableTiming));
-        tier_ev_mark = closed;
-        checked(cudaEventRecord(tier_ev, miss_stream ? miss_stream : stream)); tier_ev_pending = true;
+        cudaEvent_t ev = nullptr;
+        if (!tier_spare_evs.empty()) { ev = tier_spare_evs.back(); tier_spare_evs.pop_back(); }
+        else checked(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        cudaStream_t rec_s = copy_stream ? copy_stream : (miss_stream ? miss_stream : stream);
+        const cudaError_t rec = cudaEventRecord(ev, rec_s);
+        if (rec != cudaSuccess) { tier_spare_evs.push_back(ev); checked(rec); }
+        tier_evs.push_back({closed, ev});
+    }
+    // Guarantee any in-flight async promotion / drip or miss-stream D2H copy on `layer` has landed in host RAM
+    // before the CPU reads it.
+    void sync_layer_ready_host(int layer) {
+        const auto it = banks.find(layer);
+        if (it == banks.end()) return;
+        auto & bank = *it->second;
+        if (bank.ready) {
+            const cudaError_t q = cudaEventQuery(bank.ready);
+            if (q == cudaErrorNotReady) checked(cudaEventSynchronize(bank.ready));
+            else checked(q);
+            if (bank.pending) {
+                bank.pending = false;
+                std::fill(bank.inflight.begin(), bank.inflight.end(), 0);
+            }
+        }
+        if (bank.miss_d2h_pending) {
+            if (miss_done) {
+                const cudaError_t q = cudaEventQuery(miss_done);
+                if (q == cudaErrorNotReady) checked(cudaEventSynchronize(miss_done));
+                else checked(q);
+            } else {
+                checked(cudaStreamSynchronize(miss_stream ? miss_stream : stream));
+            }
+            bank.miss_d2h_pending = false;
+        }
     }
     // TQueue consumer (PCIe GPUs, split mode): every host-to-device expert copy goes on own_miss. Guesses queue, at most
     // kLinkDepth fly, and they land in park spaces (pf_staging, kPfBatch spaces of space_bytes), never in a cache slot;
@@ -300,7 +372,8 @@ struct MixedExpertCache::State {
     ~State() {
         cudaDeviceSynchronize();
         if (miss_done) cudaEventDestroy(miss_done);
-        if (tier_ev) cudaEventDestroy(tier_ev);
+        for (const auto & e : tier_evs) cudaEventDestroy(e.ev);
+        for (cudaEvent_t e : tier_spare_evs) cudaEventDestroy(e);
         if (order_ev) cudaEventDestroy(order_ev);
         for (const auto & f : flights) cudaEventDestroy(f.done);
         for (cudaEvent_t e : spare_events) cudaEventDestroy(e);
@@ -317,6 +390,11 @@ struct MixedExpertCache::State {
         if (staging_join) cudaEventDestroy(staging_join);
         if (staging_ready) cudaEventDestroy(staging_ready);
         if (staging_alt_ready) cudaEventDestroy(staging_alt_ready);
+        for (int g = 0; g < 2; ++g) {
+            if (scratch_ready[g]) cudaEventDestroy(scratch_ready[g]);
+            if (scratch_done[g]) cudaEventDestroy(scratch_done[g]);
+        }
+        if (scratch_dev) cudaFree(scratch_dev);
         if (staging_alt) cudaFreeHost(staging_alt);
         if (staging) cudaFreeHost(staging);
         if (device_staging) cudaFree(device_staging);
@@ -332,6 +410,15 @@ struct MixedExpertCache::State {
         layer_gen.assign(size_t(l), 1u); verify_misses.resize(size_t(l));
         heat_pow[0] = 1.f; for (size_t k = 1; k < heat_pow.size(); ++k) heat_pow[k] = heat_pow[k - 1] * kHeatDecay;
         mark.assign(size_t(e), 0u); where.assign(size_t(e), -1);
+        tier_fence = [this] {
+            if (miss_stream && !host_coherent()) {
+                checked(cudaStreamSynchronize(miss_stream));
+                if (drip_flying && drip) checked(cudaStreamSynchronize(drip));
+            } else {
+                checked(cudaDeviceSynchronize());
+            }
+            tier_poll();
+        };
         {
             std::lock_guard<std::mutex> lock(link_traces_mu());
             link_traces().push_back(&trace);

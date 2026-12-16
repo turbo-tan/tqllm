@@ -1,5 +1,6 @@
 #include "common_kernels.cuh"
 #include "device_caps.hpp"
+#include "ds41_cuda.hpp"
 #include "ds41_fp4_kv.cuh"
 #include "ds41_kernels.cuh"
 #include "gguf.hpp"
@@ -952,6 +953,26 @@ void test_fp4_compact_kv() {
     run_attn_case(8, 512, 3, 11, 23, 19, 13, 11, 0, true);         // misaligned ckv_fp4 -> scalar fallback
 }
 
+void test_dspark_gpu_experts_supported() {
+    auto check_case = [](std::vector<uint32_t> types, bool expected, const char *label) {
+        tqllm::Ds41DsparkSplitInfo info;
+        info.routed_expert_types = std::move(types);
+        if (tqllm::ds41_dspark_gpu_experts_supported(info) != expected)
+            throw std::runtime_error(std::string("ds41_dspark_gpu_experts_supported mismatch: ") + label);
+    };
+    check_case({tqllm::GGML_MXFP4}, true, "MXFP4");
+    check_case({tqllm::GGML_X3}, true, "X3");
+    check_case({tqllm::GGML_Q4_K}, true, "Q4_K loader -> K4 runtime");
+    check_case({tqllm::GGML_Q5_K}, true, "Q5_K loader -> K5 runtime");
+    check_case({tqllm::GGML_Q6_K}, true, "Q6_K loader -> K6 runtime");
+    check_case({tqllm::GGML_Q8_0}, true, "Q8_0 -> Q8e expert");
+    check_case({tqllm::GGML_Q4_K, tqllm::GGML_Q6_K}, true, "mixed Q4_K+Q6_K");
+    check_case({}, false, "empty");
+    check_case({tqllm::GGML_NVFP4}, false, "GGML NVFP4 (type 40, CPU-only)");
+    check_case({tqllm::GGML_BF16}, false, "BF16 (no expert matvec)");
+    check_case({tqllm::GGML_Q4_K, tqllm::GGML_NVFP4}, false, "mixed Q4_K + NVFP4");
+}
+
 }  // namespace
 
 void test_mqa_tc_512();
@@ -998,6 +1019,7 @@ int main() {
         test_iq_dedup_matvec();
         test_fp16_swa_and_f32_math_parity();
         test_dspark_kernels();
+        test_dspark_gpu_experts_supported();
     } catch (const std::exception &e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

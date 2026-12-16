@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
@@ -103,9 +104,102 @@ std::vector<int64_t> ds41_engram_hash_sequence(const Ds41Config & cfg, const std
     return out;
 }
 
+struct Ds41RowReader::RowCache {
+    static constexpr uint8_t kMaxRef = 3;
+    std::mutex mu;
+    size_t cols = 0;
+    size_t cap = 0;
+    size_t mask = 0;
+    size_t hand = 0;
+    std::vector<float> data;
+    std::vector<int64_t> slot_row;
+    std::vector<int32_t> buckets;
+    std::vector<int32_t> next;
+    std::vector<uint8_t> ref;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+
+    static size_t bucket_of(int64_t row, size_t m) {
+        uint64_t x = static_cast<uint64_t>(row) + 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        x = x ^ (x >> 31);
+        return static_cast<size_t>(x) & m;
+    }
+
+    RowCache(size_t c, size_t rows_cap) : cols(c), cap(rows_cap) {
+        size_t ht = 16;
+        while (ht < cap * 2u) ht <<= 1;
+        mask = ht - 1u;
+        data.resize(cap * cols);
+        slot_row.assign(cap, -1);
+        buckets.assign(ht, -1);
+        next.assign(cap, -1);
+        ref.assign(cap, 0);
+    }
+
+    int32_t lookup_locked(int64_t row) {
+        for (int32_t s = buckets[bucket_of(row, mask)]; s >= 0; s = next[size_t(s)]) {
+            if (slot_row[size_t(s)] == row) {
+                if (ref[size_t(s)] < kMaxRef) ++ref[size_t(s)];
+                return s;
+            }
+        }
+        return -1;
+    }
+
+    void unlink_locked(int32_t s, int64_t old_row) {
+        const size_t b = bucket_of(old_row, mask);
+        int32_t * cur = &buckets[b];
+        while (*cur >= 0) {
+            if (*cur == s) {
+                *cur = next[size_t(s)];
+                next[size_t(s)] = -1;
+                return;
+            }
+            cur = &next[size_t(*cur)];
+        }
+    }
+
+    void insert_locked(int64_t row, const float * src) {
+        if (lookup_locked(row) >= 0) return;
+        for (;;) {
+            const size_t s = hand;
+            hand = (hand + 1u == cap) ? 0u : (hand + 1u);
+            if (slot_row[s] < 0) {
+                slot_row[s] = row;
+                ref[s] = 1;
+                const size_t b = bucket_of(row, mask);
+                next[s] = buckets[b];
+                buckets[b] = int32_t(s);
+                std::memcpy(data.data() + s * cols, src, cols * sizeof(float));
+                return;
+            }
+            if (ref[s] > 0) {
+                --ref[s];
+                continue;
+            }
+            unlink_locked(int32_t(s), slot_row[s]);
+            slot_row[s] = row;
+            ref[s] = 1;
+            const size_t b = bucket_of(row, mask);
+            next[s] = buckets[b];
+            buckets[b] = int32_t(s);
+            std::memcpy(data.data() + s * cols, src, cols * sizeof(float));
+            return;
+        }
+    }
+};
+
+Ds41RowReader::Ds41RowReader() = default;
+Ds41RowReader::~Ds41RowReader() = default;
+Ds41RowReader::Ds41RowReader(Ds41RowReader &&) noexcept = default;
+Ds41RowReader & Ds41RowReader::operator=(Ds41RowReader &&) noexcept = default;
+
 void Ds41RowReader::open(const GgufFile & g, const std::string & tensor_name) {
     file_.reset();
     gather_ = nullptr;
+    cache_.reset();
     const auto it = g.tensors.find(tensor_name);
     if (it == g.tensors.end())
         throw std::runtime_error("ds41: missing tensor " + tensor_name);
@@ -135,7 +229,101 @@ void Ds41RowReader::open(const GgufFile & g, const std::string & tensor_name) {
     base_offset_ = t.offset;
 }
 
+void Ds41RowReader::set_cache_bytes(size_t bytes) {
+    cache_.reset();
+    if (!bytes || cols_ <= 0 || num_rows_ <= 0) return;
+    const size_t row_f32_bytes = size_t(cols_) * sizeof(float);
+    const size_t rows_cap = std::min({bytes / row_f32_bytes, size_t(num_rows_),
+                                      size_t(std::numeric_limits<int32_t>::max())});
+    if (rows_cap < 16) return;
+    cache_ = std::make_unique<RowCache>(size_t(cols_), rows_cap);
+}
+
+size_t Ds41RowReader::cache_bytes() const {
+    return cache_ ? cache_->data.size() * sizeof(float) : 0;
+}
+
+size_t Ds41RowReader::cache_capacity_rows() const {
+    return cache_ ? cache_->cap : 0;
+}
+
+uint64_t Ds41RowReader::cache_hits() const {
+    if (!cache_) return 0;
+    std::lock_guard<std::mutex> lk(cache_->mu);
+    return cache_->hits;
+}
+
+uint64_t Ds41RowReader::cache_misses() const {
+    if (!cache_) return 0;
+    std::lock_guard<std::mutex> lk(cache_->mu);
+    return cache_->misses;
+}
+
 void Ds41RowReader::gather_f32(const int64_t * rows, size_t count, float * dst, bool bf16_round) const {
+    if (count == 0) return;
+    if (!is_open()) throw std::runtime_error("ds41: row reader not opened");
+    if (!cache_) {
+        gather_uncached_f32(rows, count, dst, bf16_round);
+        return;
+    }
+
+    const size_t cols = static_cast<size_t>(cols_);
+    std::vector<std::pair<int64_t, size_t>> misses;
+    misses.reserve(std::min<size_t>(count, 256));
+    {
+        std::lock_guard<std::mutex> lk(cache_->mu);
+        for (size_t i = 0; i < count; ++i) {
+            const int64_t r = rows[i];
+            if (r < 0) {
+                std::fill(dst + i * cols, dst + (i + 1) * cols, 0.0f);
+                continue;
+            }
+            if (r >= num_rows_) {
+                throw std::runtime_error("ds41: row index " + std::to_string(r) + " out of bounds (" +
+                                         std::to_string(num_rows_) + ")");
+            }
+            const int32_t s = cache_->lookup_locked(r);
+            if (s >= 0) {
+                std::memcpy(dst + i * cols, cache_->data.data() + size_t(s) * cols, cols * sizeof(float));
+                ++cache_->hits;
+            } else {
+                ++cache_->misses;
+                misses.emplace_back(r, i);
+            }
+        }
+    }
+
+    if (!misses.empty()) {
+        std::sort(misses.begin(), misses.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+        std::vector<int64_t> uniq_rows;
+        std::vector<std::pair<size_t, size_t>> groups;
+        uniq_rows.reserve(misses.size());
+        groups.reserve(misses.size());
+        for (size_t i = 0; i < misses.size();) {
+            size_t j = i + 1;
+            while (j < misses.size() && misses[j].first == misses[i].first) ++j;
+            uniq_rows.push_back(misses[i].first);
+            groups.emplace_back(i, j);
+            i = j;
+        }
+        std::vector<float> fetched(uniq_rows.size() * cols);
+        gather_uncached_f32(uniq_rows.data(), uniq_rows.size(), fetched.data(), /*bf16_round=*/false);
+        for (size_t g = 0; g < groups.size(); ++g) {
+            const float * src = fetched.data() + g * cols;
+            for (size_t k = groups[g].first; k < groups[g].second; ++k) {
+                std::memcpy(dst + misses[k].second * cols, src, cols * sizeof(float));
+            }
+        }
+        std::lock_guard<std::mutex> lk(cache_->mu);
+        for (size_t g = 0; g < uniq_rows.size(); ++g) {
+            cache_->insert_locked(uniq_rows[g], fetched.data() + g * cols);
+        }
+    }
+
+    if (bf16_round) round_bf16_buf(dst, count * cols);
+}
+
+void Ds41RowReader::gather_uncached_f32(const int64_t * rows, size_t count, float * dst, bool bf16_round) const {
     if (count == 0) return;
     if (!is_open()) throw std::runtime_error("ds41: row reader not opened");
 
@@ -228,8 +416,7 @@ void Ds41RowReader::gather_f32(const int64_t * rows, size_t count, float * dst, 
         }
     };
 
-    const unsigned hw = std::thread::hardware_concurrency();
-    const size_t nthreads = count >= 256 ? std::min<size_t>(8, std::max<size_t>(1, hw ? hw / 2 : 4)) : 1;
+    const size_t nthreads = count >= 256 ? std::min<size_t>(32, std::max<size_t>(1, count / 64)) : 1;
     if (nthreads <= 1) {
         process_range(0, count);
         return;

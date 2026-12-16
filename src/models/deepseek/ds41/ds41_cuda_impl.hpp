@@ -9,7 +9,10 @@
 #include "engine.hpp"
 #include "expert_bank_plan.hpp"
 #include "graph_capture.hpp"
+#include "gumbel_gpu.hpp"
 #include "host_expert_tier.hpp"
+#include "host_tier_cpu_exec.hpp"
+#include "image_cache_key.hpp"
 #include "kv_store.hpp"
 #include "spec_depth_policy.hpp"
 #include "suffix_copy.hpp"
@@ -19,10 +22,13 @@
 #include <cublas_v2.h>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <exception>
 #include <functional>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -93,6 +99,15 @@ struct Ds41PrefillWork {
     cudaEvent_t meta_ev[2]{};
     cudaEvent_t meta_done[2]{};
     int *pinned_all_ids = nullptr;
+    __half *h_cpu_xh = nullptr;
+    size_t h_cpu_xh_cap = 0;
+    uint16_t *h_cpu_out = nullptr;
+    size_t h_cpu_out_cap = 0;
+    int *h_cpu_asg = nullptr;
+    size_t h_cpu_asg_cap = 0;
+    cudaEvent_t xh_done_ev = nullptr;
+    cudaEvent_t cpu_out_ev = nullptr;
+    bool cpu_out_pending = false;
 
     float *h = nullptr, *pre = nullptr, *post = nullptr, *comb = nullptr, *y = nullptr, *weights = nullptr;
     float *qr = nullptr, *kv = nullptr, *mix = nullptr, *route_scores = nullptr, *iw = nullptr;
@@ -140,10 +155,53 @@ struct Ds41PrefillWork {
         }
         return h_meta[buf];
     }
+    __half *ensure_cpu_xh(size_t need) {
+        if (need > h_cpu_xh_cap) {
+            if (stream) ds41_check(cudaStreamSynchronize(stream), "growing layer-major CPU activation staging");
+            if (miss_stream) ds41_check(cudaStreamSynchronize(miss_stream), "growing layer-major CPU activation staging (miss)");
+            if (h_cpu_xh) cudaFreeHost(h_cpu_xh);
+            h_cpu_xh = nullptr;
+            h_cpu_xh_cap = 0;
+            ds41_check(cudaMallocHost(reinterpret_cast<void **>(&h_cpu_xh), need * sizeof(__half)),
+                       "allocating pinned layer-major CPU activations");
+            h_cpu_xh_cap = need;
+        }
+        return h_cpu_xh;
+    }
+    void ensure_cpu_out(size_t need_asg, int H) {
+        const size_t need_elems = need_asg * size_t(H);
+        if (need_elems > h_cpu_out_cap || need_asg > h_cpu_asg_cap) {
+            if (cpu_out_pending && cpu_out_ev) {
+                ds41_check(cudaEventSynchronize(cpu_out_ev), "growing layer-major CPU output staging");
+                cpu_out_pending = false;
+            }
+            if (need_elems > h_cpu_out_cap) {
+                if (h_cpu_out) cudaFreeHost(h_cpu_out);
+                h_cpu_out = nullptr;
+                h_cpu_out_cap = 0;
+                ds41_check(cudaMallocHost(reinterpret_cast<void **>(&h_cpu_out), need_elems * sizeof(uint16_t)),
+                           "allocating pinned layer-major CPU outputs");
+                h_cpu_out_cap = need_elems;
+            }
+            if (need_asg > h_cpu_asg_cap) {
+                if (h_cpu_asg) cudaFreeHost(h_cpu_asg);
+                h_cpu_asg = nullptr;
+                h_cpu_asg_cap = 0;
+                ds41_check(cudaMallocHost(reinterpret_cast<void **>(&h_cpu_asg), need_asg * sizeof(int)),
+                           "allocating pinned layer-major CPU assignment IDs");
+                h_cpu_asg_cap = need_asg;
+            }
+        }
+    }
     ~Ds41PrefillWork() {
         if (stream) cudaStreamSynchronize(stream);
         if (miss_stream) cudaStreamSynchronize(miss_stream);
         if (pinned_all_ids) cudaFreeHost(pinned_all_ids);
+        if (h_cpu_xh) cudaFreeHost(h_cpu_xh);
+        if (h_cpu_out) cudaFreeHost(h_cpu_out);
+        if (h_cpu_asg) cudaFreeHost(h_cpu_asg);
+        if (xh_done_ev) cudaEventDestroy(xh_done_ev);
+        if (cpu_out_ev) cudaEventDestroy(cpu_out_ev);
         for (int b = 0; b < 2; ++b) {
             if (meta_done[b]) cudaEventDestroy(meta_done[b]);
             if (meta_ev[b]) cudaEventDestroy(meta_ev[b]);
@@ -167,9 +225,19 @@ struct Ds41ResSlotCache {
     int count = 0;
 };
 
+struct Ds41PendingImage {
+    uint32_t at = 0;
+    uint32_t count = 0;
+    int nx = 0, ny = 0;
+    size_t row0 = 0;  // offset in device mm_img [rows][H] FP32 (rank 0 only)
+    uint64_t key = 0;
+};
+
 struct Ds41PrefillSession {
     bool active = false;
     std::vector<uint32_t> prompt;
+    std::vector<Ds41PendingImage> images;
+    std::vector<ImageSpanKey> image_keys;
     uint32_t resume = 0;
     size_t fresh = 0;
     size_t offset = 0;
@@ -209,10 +277,17 @@ struct Ds41Cuda final : Engine {
     bool spec_prefill_step() override;
     bool spec_advance() override;
     void spec_abort(int) override;
+    void set_prompt_images(const std::vector<PromptImage> &images) override;
+    int lend_device_memory(size_t bytes) override;
+    void return_device_memory() noexcept override;
     std::vector<uint32_t> spec_finish(uint64_t *stats) override;
     std::vector<uint32_t> generate_spec(const std::vector<uint32_t> &ids, uint32_t limit, int drafts, uint64_t *stats) override;
     const std::vector<uint32_t> &spec_tokens(int) const override { return generated; }
     uint32_t prefix_reuse(int, const std::vector<uint32_t> &prompt) const override { return compute_resume(prompt); }
+    uint32_t prefix_reuse(int, const std::vector<uint32_t> &prompt,
+                          const std::vector<PromptImage> &images) const override {
+        return compute_resume(prompt, make_image_span_keys(images));
+    }
     bool first_logits(std::vector<float> &out) const override;
     void drain_idle() override;
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) override;
@@ -223,6 +298,7 @@ struct Ds41Cuda final : Engine {
     const float *logits() const override { return scores; }
     const float *verify_logits() const override { return tp ? nullptr : scores; }  // [n][vocab] of the last verify
     void synchronize() override;
+    void synchronize_blocking(const char *what);
     uint32_t layers() const override { return cfg.n_layer; }
     uint32_t hidden() const override { return cfg.hidden; }
     uint32_t vocab() const override { return cfg.vocab; }
@@ -250,6 +326,11 @@ struct Ds41Cuda final : Engine {
     size_t max_layer_slot_bytes = 0;
     double last_relay_wait_us = 0.0;  // EMA of peer relay wait window during decode (us)
     double last_dspark_draft_us = 0.0;  // EMA of last-rank DSpark draft duration observed by peer ranks (us)
+    double pcie_h2d_gbps = 0.0;       // startup-measured pinned host->device PCIe H2D link bandwidth (GB/s)
+    double host_ddr_gbps = 0.0;       // startup-measured multi-threaded host DDR streaming read bandwidth (GB/s)
+    size_t cpu_lane_scratch_bytes = 0;
+    int cpu_lane_eligible_count = 0;
+    bool cpu_lane_calibrated = false;
     double drip_bw_bpus = 0.0;        // EMA of refill bandwidth (bytes/us)
     uint64_t drip_pending_bytes = 0;
     bool drip_timing_pending = false;
@@ -270,6 +351,13 @@ struct Ds41Cuda final : Engine {
     SamplingParams samp{};
     std::vector<uint32_t> generated;
     std::vector<uint32_t> cached_tokens;
+    std::vector<ImageSpanKey> cached_images;
+    std::vector<Ds41PendingImage> pending_images;
+    Ds41Allocation mm_img;
+    size_t mm_img_rows = 0;
+    Ds41Allocation engram_skip;
+    size_t engram_skip_cap = 0;
+    std::map<int, std::vector<int>> vision_lent;
     std::vector<float> host_logits;
     std::chrono::steady_clock::time_point prefill_done;
     uint64_t prefill_us = 0;
@@ -315,8 +403,13 @@ struct Ds41Cuda final : Engine {
     } expert_mt_guard;
     bool tiled_experts = false;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, mhc_stream;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev, rows_done, drip_t0, drip_t1;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev, rows_done, drip_t0, drip_t1, peer_wait_ev;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
+    struct VerifyLayerGraphs {
+        GraphExec pre[2];
+        uint64_t pre_key[2] = {0, 0};
+        GraphExec shared;
+    };
     struct DecodeLayerGraphs {
         GraphExec pre[2];
         uint64_t pre_key[2] = {0, 0};
@@ -324,6 +417,7 @@ struct Ds41Cuda final : Engine {
         GraphExec moe_hit;
         uint64_t moe_sig = 0;
         const void *moe_ptrs[6] = {};
+        std::array<VerifyLayerGraphs, kDs41VerifyMax - 1> verify;
     };
     std::vector<DecodeLayerGraphs> decode_graphs;
     bool disable_decode_graphs = false;     // disabled on capture failure or by tests comparing graphed vs eager decode
@@ -348,21 +442,157 @@ struct Ds41Cuda final : Engine {
     Ds41HostTierPlan host_tier_plan{};
     size_t host_tier_min_blocks = 0;
     size_t host_tier_total_experts_b = 0;
+    size_t host_tier_model_experts_b = 0;
     size_t host_tier_vram_bank_b = 0;
     std::vector<int> layer_tier_per_chunk;
     int host_tier_min_viable_chunks = 0;
     bool host_tier_fitted_once = false;
     bool host_tier_enabled_in_bank = false;
+    bool host_tier_partial_ram = false;
     bool host_tier_copy_back = false;
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     std::unique_ptr<HostExpertTier> host_tier;
     int host_tier_layer_max_miss(int local_layer) const;
+    std::unique_ptr<HostTierCpuExec> cpu_exec;
+    std::vector<HostTierCpuLayerDesc> layer_cpu_desc;
+    std::vector<HostTierCpuTiming> layer_cpu_cost;
+    std::vector<uint8_t> layer_cpu_eligible;
+    static constexpr size_t kDs41ScrIdsCap = 4096;
+    __half *pinned_cpu_x = nullptr;
+    uint16_t *pinned_cpu_out = nullptr;
+    int *pinned_cpu_asg = nullptr;
+    int *pinned_scr_ids = nullptr;
+    int *dev_scr_ids = nullptr;
+    __nv_bfloat16 *cpu_out_dev_b = nullptr;
+    int *cpu_asg_dev_ids = nullptr;
+    std::vector<float> cpu_x_f32;
+    bool cpu_lane_active(int local_layer) const {
+        return cpu_exec && host_tier_enabled_in_bank && host_tier && host_tier->attached_chunks() > 0 &&
+               local_layer >= 0 && size_t(local_layer) < layer_cpu_eligible.size() &&
+               layer_cpu_eligible[size_t(local_layer)] != 0;
+    }
     std::unique_ptr<MixedExpertCache> bank;
     cudaStream_t bank_miss_stream = nullptr;
     std::unique_ptr<Ds41PrefillWork> pf_work;
     Ds41RowReader embedding, engram;
+    size_t engram_cache_bytes = 0;
+    // Persistent single-thread async prefetcher for Engram rows on decode and verify passes:
+    // fetches layer 1 behind layer 0 and layer 14 behind layers 1..13. Destroyed before `engram`.
+    class Ds41EngramPrefetcher {
+    public:
+        struct Task {
+            int eidx = -1;
+            const int64_t *rows = nullptr;
+            size_t count = 0;
+            float *dst = nullptr;
+        };
+        explicit Ds41EngramPrefetcher(const Ds41RowReader *reader) : reader_(reader) {
+            worker_ = std::thread([this] { run_loop(); });
+        }
+        ~Ds41EngramPrefetcher() noexcept {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true;
+                cv_work_.notify_one();
+            }
+            if (worker_.joinable()) worker_.join();
+        }
+        Ds41EngramPrefetcher(const Ds41EngramPrefetcher &) = delete;
+        Ds41EngramPrefetcher &operator=(const Ds41EngramPrefetcher &) = delete;
+
+        void start(std::vector<Task> tasks, bool bf16_round) {
+            if (tasks.empty()) return;
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [&] { return !busy_; });
+            tasks_ = std::move(tasks);
+            done_.assign(tasks_.size(), 0);
+            bf16_round_ = bf16_round;
+            err_ = nullptr;
+            busy_ = true;
+            ++gen_;
+            cv_work_.notify_one();
+        }
+
+        void wait(int eidx) {
+            std::unique_lock<std::mutex> lk(mu_);
+            size_t idx = tasks_.size();
+            for (size_t i = 0; i < tasks_.size(); ++i) {
+                if (tasks_[i].eidx == eidx) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx == tasks_.size()) return;
+            cv_done_.wait(lk, [&] { return done_[idx] != 0 || !busy_; });
+            if (err_) {
+                auto e = err_;
+                err_ = nullptr;
+                std::rethrow_exception(e);
+            }
+        }
+
+        void drain() noexcept {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [&] { return !busy_; });
+            tasks_.clear();
+            done_.clear();
+            err_ = nullptr;
+        }
+
+    private:
+        void run_loop() {
+            uint64_t seen = 0;
+            for (;;) {
+                size_t n_tasks = 0;
+                bool bf16 = false;
+                {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_work_.wait(lk, [&] { return stop_ || gen_ != seen; });
+                    if (stop_) return;
+                    seen = gen_;
+                    n_tasks = tasks_.size();
+                    bf16 = bf16_round_;
+                }
+                // `tasks_` is immutable while `busy_ == true` (start()/drain() wait for `!busy_`).
+                for (size_t i = 0; i < n_tasks; ++i) {
+                    std::exception_ptr e;
+                    try {
+                        reader_->gather_f32(tasks_[i].rows, tasks_[i].count, tasks_[i].dst, bf16);
+                    } catch (...) {
+                        e = std::current_exception();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        if (e && !err_) err_ = e;
+                        if (i < done_.size()) done_[i] = 1;
+                        if (i + 1 == n_tasks) busy_ = false;
+                    }
+                    cv_done_.notify_all();
+                }
+                if (n_tasks == 0) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    busy_ = false;
+                    cv_done_.notify_all();
+                }
+            }
+        }
+
+        const Ds41RowReader *reader_ = nullptr;
+        std::mutex mu_;
+        std::condition_variable cv_work_, cv_done_;
+        std::vector<Task> tasks_;
+        std::vector<uint8_t> done_;
+        bool bf16_round_ = false;
+        bool busy_ = false;
+        bool stop_ = false;
+        uint64_t gen_ = 0;
+        std::exception_ptr err_;
+        std::thread worker_;
+    };
+    std::unique_ptr<Ds41EngramPrefetcher> engram_prefetch;
     // Destroyed before embedding, kv_memory, and stream (holds references to embedding and kv_memory).
     std::unique_ptr<Ds41Dspark> dspark;
+    std::unique_ptr<GumbelGpuSampler> gumbel_sampler;
     std::vector<int32_t> history;
     std::vector<float> host_rows;
     Ds41HostAllocation pinned_rows;
@@ -412,6 +642,7 @@ struct Ds41Cuda final : Engine {
     const void *upload(const void *src, size_t bytes);
     void load_weights(const GgufFile &g);
     void setup_experts(const GgufFile &g, size_t budget, size_t keep_free);
+    void calibrate_cpu_lane_once();
     void fit_host_tier(size_t extra_host_need = 0, bool allow_reattach = true);
     void fit_host_tier_for_request(size_t extra_host_need = 0);
     size_t current_peer_drip_budget() const;
@@ -463,14 +694,24 @@ struct Ds41Cuda final : Engine {
     void hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n);
     void attention(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h = nullptr,
                    const int *pos_dev = nullptr, int idx_cap = 0);
-    std::vector<int64_t> advance_engram_hashes(const uint32_t *ids, int n);
+    std::vector<int64_t> advance_engram_hashes(const uint32_t *ids, int n, const uint8_t *is_image = nullptr);
+    uint8_t *ensure_engram_skip(size_t n);
+    bool build_window_image_mask(const std::vector<Ds41PendingImage> &imgs, int wpos, int n,
+                                 std::vector<uint8_t> &mask) const;
+    void inject_window_image_embeddings(const std::vector<Ds41PendingImage> &imgs, int wpos, int n, float *dst_rows);
     void decode_shared_expert(const Ds41Layer &w, int layer, const __half *xh);
+    void verify_shared_expert(const Ds41Layer &w, int layer, int n, const __half *xh);
     void partition_decode_slots(const std::vector<int> &slots, const std::vector<uint8_t> &missed,
                                 int *slot_buf, int *asg_buf, int &n_hit, int &n_miss) const;
     void project_experts(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
                          const int *slot_ids, int n, int topk, float limit, __nv_bfloat16 *out_b);
     bool can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) const;
+    bool can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, int n) const;
+    void run_or_capture_layer_graph(GraphExec &slot, bool need_capture, const std::function<void()> &on_captured,
+                                    const std::function<void()> &body, const std::function<void()> &eager_fallback,
+                                    bool drain_before_capture, const char *label);
     void forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos);
+    void forward_verify_layer_graphed(const Ds41Layer &w, int layer, int pos, int n);
     void moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefill, const __half *x_h = nullptr);
     void seed_route_trace(uint32_t pos) noexcept;
     std::vector<int> prepare_traced_experts(int layer, int pos, const std::vector<int> &ids, bool is_prefill,
@@ -486,6 +727,15 @@ struct Ds41Cuda final : Engine {
     void forward_verify(const uint32_t *ids, int pos, int n, uint32_t *next_out, bool client);
     void commit_verify(int k);
     void run_verify_moe(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h);
+    void run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int n, const __half *xh,
+                               const float *shared_output, bool do_hc_post);
+    void run_verify_dedup_phase(const Mat &g, const Mat &u, const Mat &d, const __half *xh,
+                                const int *d_gu, const int *d_dn, int grp_off, int grp_cnt,
+                                int asg_off, int asg_cnt, float limit, __nv_bfloat16 *out_down_b = nullptr);
+    bool run_moe_cpu_lane(int local_layer, int layer, int n, const __half *xh,
+                          const std::vector<int> &req_ids, float limit,
+                          const float *shared_output, bool defer_heat, bool do_hc_post,
+                          bool is_prefill_chunk = false);
     uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr,
                      bool is_prefill = false, bool need_logits_on_rank0 = true, bool client = false);
     uint32_t prefill_layer_major_window(const uint32_t *ids, int wpos, int n, int widx, bool do_sample,
@@ -495,7 +745,7 @@ struct Ds41Cuda final : Engine {
     uint32_t prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample, bool need_logits_on_rank0 = true,
                            bool client = false);
     void finish_prefill_cancel(bool broadcast);
-    uint32_t compute_resume(const std::vector<uint32_t> &ids) const;
+    uint32_t compute_resume(const std::vector<uint32_t> &ids, const std::vector<ImageSpanKey> &cur_imgs = {}) const;
     void record_cached(const uint32_t *ids, uint32_t pos, int n);
     void lap(Ds41Prof::Phase phase);
     ExpertCacheStats cache_stats() const { return bank ? bank->stats() : ExpertCacheStats{}; }

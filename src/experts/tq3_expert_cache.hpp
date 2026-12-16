@@ -1,6 +1,7 @@
 #pragma once
 
 #include "expert_route_history.hpp"
+#include "host_expert_tier.hpp"
 #include "weight_format.hpp"
 #include "gguf_mapped.hpp"
 #include <algorithm>
@@ -32,6 +33,7 @@ struct ExpertCacheStats {
     // prefetched experts evicted before any use
     uint64_t refetch = 0, refetch_soon = 0, refetch_bytes = 0, pf_evicted_unused = 0;
     uint64_t miss_copies = 0, miss_copy_bytes = 0, pf_copy_bytes = 0;  // H2D DMAs of demand misses (pieces), prefetch bytes
+    uint64_t demote_copies = 0, demote_bytes = 0, demote_skipped = 0;  // actual D2H demotions to host tier vs skipped (already in tier)
     uint64_t zero_copy_items = 0;  // miss pieces read from pinned host memory by kernels (zero-copy)
     // TQueue link (PCIe GPUs): guesses queued / copied into the park / dropped before their copy started / turned into a
     // demand while queued (one copy) / demanded while their copy was on the link (shared); parked experts picked up by a
@@ -100,7 +102,8 @@ public:
     // Opt in for dual-timescale scan-resistant victim policy (ARC-Heat, expert_heat_policy.hpp).
     void set_adaptive_heat(bool enabled);
     std::vector<float> begin_prefill_window(int layer, const std::vector<int> & tail_counts,
-                                            const std::vector<int> & total_counts, int cap, bool borrowed);
+                                            const std::vector<int> & total_counts, int cap, bool borrowed,
+                                            bool incremental = false);
     std::vector<int> prepare_prefill_lot(int layer, const std::vector<int> & expert_ids,
                                          int temporary_slots, bool protect_scan);
     std::vector<int> prepare(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);
@@ -116,6 +119,50 @@ public:
     void commit_verify_heat(int layer, const std::vector<int> & committed_ids, int n_committed) {
         commit_verify_heat(layer, committed_ids.data(), committed_ids.size(), n_committed);
     }
+    // Account for decode/verify misses executed on the CPU host-tier lane and return at most `max_promote`
+    // expert IDs that warrant VRAM promotion (empty slots, or strictly hotter than the coldest resident
+    // with hysteresis). Returned IDs are NOT accounted here so the caller can hand them to prepare()/prepare_verify().
+    // When `async_promote` is non-null and the bank is full on a split host-tier GPU, hot replacement candidates
+    // are placed into `*async_promote` (and accounted here) so the caller can execute them on the CPU/scratch
+    // lane immediately and call `promote_async()` after layer compute with zero stall.
+    std::vector<int> plan_cpu_lane_promotions(int layer, const std::vector<int> & cpu_miss_ids,
+                                              int n_tokens, bool defer_heat, bool has_gpu_hits,
+                                              int max_promote = 1, bool require_in_tier = false,
+                                              std::vector<int> * async_promote = nullptr);
+    // True when `layer` can run non-blocking background VRAM promotions on the cache's low-priority drip stream.
+    bool can_promote_async(int layer) const;
+    // Queue non-blocking background D2H+H2D VRAM promotions for RAM-resident `expert_ids` on `layer` after
+    // compute on `stream` finishes. Keeps at most one async promotion in flight across the cache; returns count issued.
+    int promote_async(int layer, const std::vector<int> & expert_ids, bool defer_heat = false);
+    // Non-throwing drain of the background drip/async-promotion stream (for engine error cleanup & stream drains).
+    bool quiesce_drip_noexcept() noexcept;
+    // Async CPU-lane fetch: pins RAM-resident hits immediately in `out.ptrs` and kicks off background
+    // storage reads for disk misses (with 1-shot frequency bypass into temporary scratch when enabled).
+    // Caller must call finish_cpu_lane_fetch(out) (or abort_cpu_lane_fetch(out) on error) and
+    // release_host_tier_pins() before leaving scope.
+    void begin_cpu_lane_fetch(int layer, const std::vector<int> & expert_ids, HostExpertTier::CpuLaneFetch & out);
+    bool take_ready_cpu_lane_misses(HostExpertTier::CpuLaneFetch & out, std::vector<size_t> & ready_u);
+    void finish_cpu_lane_fetch(HostExpertTier::CpuLaneFetch & out);
+    void abort_cpu_lane_fetch(HostExpertTier::CpuLaneFetch & out) noexcept;
+    void release_host_tier_pins();
+    // Long-lived external pins for concurrent CPU-lane prefill (immune to unpin_all() across interleaved GPU lots).
+    void pin_host_tier_ram_hits_ext(int layer, const std::vector<int> & expert_ids,
+                                    std::vector<const char *> & out_ptrs, std::vector<int> & out_blocks);
+    void unpin_host_tier_ext(int layer, const std::vector<int> & blocks);
+    // Shared double-buffered transient GPU scratch bank for co-executing RAM-hit misses on GPU in parallel
+    // with the CPU lane without evicting or demoting hot VRAM bank residents.
+    struct TransientScratchBatch {
+        Mat gate{}, up{}, down{};
+        int slot_base = 0;
+        int count = 0;
+        int group = 0;
+    };
+    size_t init_transient_scratch(int num_slots, size_t max_slot_bytes);
+    int transient_scratch_slots() const;
+    TransientScratchBatch stage_transient_scratch(int layer, const std::vector<int> & expert_ids,
+                                                  const std::vector<const char *> & ptrs, int group);
+    void wait_transient_scratch(int group);
+    void release_transient_scratch(int group);
     // Order miss uploads before subsequent work on the compute stream.
     std::vector<int> prepare_for_compute(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);
     // Optional source of experts already in the bank row layout: one contiguous block per expert,
@@ -125,7 +172,8 @@ public:
     void set_prepacked(Prepacked, bool registered = false);
     // experts read from the GGUF on demand: misses come out of (and evicted experts go back to) a pinned host RAM tier
     // Demand-only users disable speculative staging and use DMA. prepare() requires a bound miss stream in this mode.
-    void set_host_tier(HostExpertTier * tier, bool prefetch = true, bool copy_back = true);
+    void set_host_tier(HostExpertTier * tier, bool prefetch = true, bool copy_back = true,
+                       bool scan_bypass = false, bool decode_exclusive = false);
     HostExpertTier * host_tier() const;
     // copies on another stream read tier blocks up to `done`: the tier reuses a block only after it (prefill staging)
     void tier_after(cudaEvent_t done);

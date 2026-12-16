@@ -472,13 +472,13 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const void * swa
     if (nh < 4 || (D & 31) != 0 || !aligned16) return false;
     const size_t smem = size_t(kMqaTileK) * size_t(D) * sizeof(float);
     const int max_rows = (T >= 1 && T <= 8) ? (pos0 + T < win ? pos0 + T : win) + (has_ckv && ckv_cache ? max_topk : 0) : 0;
-    if (T >= 2 && T <= 8 && !d_pos && split_scratch && split_k >= 2 && split_k <= 32 && max_rows >= 128 &&
+    if (T >= 2 && T <= 8 && split_scratch && split_k >= 2 && split_k <= 32 && max_rows >= 128 &&
         D == 512 && ckv_fp4) {
         float * part_acc = split_scratch;
         float * part_md = split_scratch + size_t(T) * size_t(split_k) * size_t(nh) * size_t(D);
         if (ds41_sparse_attn_mqa_tc_split(q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts,
                                           part_acc, part_md, nh, D, win, ring_cap, pos0, max_topk,
-                                          scale, has_ckv, split_k, s, true, swa_fp16, nullptr, T)) {
+                                          scale, has_ckv, split_k, s, true, swa_fp16, d_pos, T)) {
             k_sparse_attn_mqa_reduce<<<dim3(unsigned(nh), unsigned(T)), 256, 0, s>>>(
                 part_acc, part_md, out, nh, D, split_k);
             return true;

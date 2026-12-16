@@ -15,9 +15,10 @@ command-line options (`docs/CONFIG.md`).
 | `TQLLM_GLM_EXPERT_SLOTS` | 0 | GLM-5.3-Flash: keep only this many routed experts of every MoE layer resident, in a MixedExpertCache bank (0: the whole expert stack on the device). The experts a token needs are streamed from the GGUF / the packed file, so the tokens do not change; it also turns off the decode CUDA graph |  |
 | `TQLLM_GLM_EXPERT_BUDGET_MB` | banks + 25 % | GLM-5.3-Flash: device bytes the expert banks plus loader staging may hold. With TQLLM_GLM_EXPERT_SLOTS it caps them; on its own it turns on the shared byte-budget plan (src/experts/expert_bank_plan.hpp), which gives every MoE layer top-k slots and the rest of the bytes to the layers whose routing spreads over more experts (measured over the prompt, re-planned when it ends) |  |
 | `TQLLM_GLM_EXPERTS` | - | GLM-5.3-Flash: packed expert file (glm-pack-experts MODEL.gguf OUT.tqfnexp) for the expert banks: a bank miss copies the expert instead of repacking it; the engine page-locks it when it is at most half the host RAM, which also lets it prefetch (TQLLM_GLM_EXPERT_PF); a bigger file copies misses through pinned staging |  |
-| `TQLLM_HOST_TIER` | auto | DeepSeek-V4.1: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM in 512 MiB chunks on discrete Linux/Windows GPUs, off under WSL; off / 0: disable; N: cap at N GiB) |  |
+| `TQLLM_HOST_TIER` | auto | DeepSeek-V4.1: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM, or 88 % on Linux/POSIX with direct I/O / 75 % on Windows when routed experts exceed host RAM, in 512 MiB chunks on discrete GPUs, off under WSL; off / 0: disable; N: cap at N GiB) |  |
 | `TQLLM_DS41_SUFFIX_DRAFT` | auto | DeepSeek-V4.1: SuffixCopy context-lookup speculative drafting depth (auto: adaptive up to 6 tokens, 0 / off: disable, 1..7: explicit max draft tokens) |  |
 | `TQLLM_DS41_DSPARK_CONF` | auto | DeepSeek-V4.1: DSpark neural drafter confidence gating (auto: survival policy slot0>=0.65 / cum>=0.48 on partial-VRAM expert banks, 0.25 / 0.15 on full-VRAM banks; 0 / off: accept all draft slots; float in [0.0, 1.0]: explicit per-slot cutoff) |  |
+| `TQLLM_DS41_ENGRAM_CACHE_MB` | auto | DeepSeek-V4.1: bounded in-RAM exact FP32 Engram row cache in MiB (auto: 512 MiB on >= 32 GiB hosts, 128 MiB on >= 16 GiB, else off; 0 / off: disable; N: MiB clamped to 0..4096) |  |
 | `TQFN_ARENA_MB` | - | MB: Flash-Next scratch arena size instead of the measured rule (the high-water mark is printed at exit) |  |
 | `TQFN_CPU_MISS` | 0 | N: compute up to N missed experts per layer call on the CPU instead of copying them to the GPU (default on small cards with non-trellis expert formats: min(15, cores / 2 - 1); GGML_TQT opt-in via explicit N > 0; else off) |  |
 | `TQFN_DENSE_INT8` | 0 | 1 / 2: int8 activations for the dense prefill projections (per-32 / per-token scales); 0 = fp16 (exact path) |  |
@@ -163,7 +164,7 @@ Generated from `config/debug_keys.yaml`.
 | `minimax_routes` | FILE | MiniMax: int64 routing counts [layers][experts] at exit (includes rejected verify rows) |
 | `moe_cpu_share` | R | qwen35moe host experts: the CPU set's share of the host set's profiled routing, 0-1 (A/B; adaptive residency uses 1) |
 | `moe_cpu_stats` |  | qwen35moe CPU expert pool: CPU time per job and GPU + handoff time between jobs, every 4000 jobs |
-| `moe_cpu_threads` | N | qwen35moe CPU expert threads (0: no CPU experts; default one per physical core but one) |
+| `moe_cpu_threads` | N | CPU expert threads for qwen35moe, DS41 HostTierCpuExec, and DSpark CPU offload (0: disable CPU experts) |
 | `layer_dump` | L:DIR | Flash-Next: every stage buffer of trunk layer L (mixers, attention block, shared and routed expert outputs, combine) as raw f32 files in DIR, to diff two GPUs stage by stage |
 | `moe_dump` | DIR[@L] | qwen35 MoE expert inputs of prefill chunks, layer L only with @L; Flash-Next: moe_dump:A-B:DIR, the routed experts' FP16 inputs and routes of trunk layers A..B per forward, for expert quantisers |
 | `moe_nan` |  | Flash-Next decode split path: every layer call's routed-expert outputs checked for non-finite values; synchronises, slow |

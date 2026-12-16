@@ -158,11 +158,13 @@ void test_hot_preserving_prefill_lots() {
     for (size_t i = 1; i + 1 < plan.lots.size(); ++i)
         check(int(plan.lots[i].size()) <= slots_bank - 4, "cold-miss lots leave room for hot resident set");
 
-    // Borrowed layer respects temp_slots cap and records tail_hot.
+    // Borrowed layer respects temp_slots cap, records tail_hot, and marks non-tail_hot lots as cold scans.
     const auto bplan = ds41_plan_prefill_lots(buckets, 100, res, slots_bank, batch_cap, /*borrowed=*/true, /*temp_slots=*/4);
-    check(!bplan.lots.empty(), "borrowed plan emits lots");
+    check(!bplan.lots.empty() && bplan.is_cold_lot.size() == bplan.lots.size(), "borrowed plan emits lots and flags");
     for (const auto &lot : bplan.lots) check(int(lot.size()) <= 4, "borrowed lot respects temp_slots");
     check(bplan.tail_hot.size() == 8, "borrowed plan records tail_hot for refill");
+    check(bplan.is_cold_lot.front() == 1 && bplan.is_cold_lot.back() == 0,
+          "borrowed plan marks cold non-tail_hot lots as cold scans and hot refill lots as warm");
 }
 
 void test_merge_refill() {
@@ -371,7 +373,8 @@ void test_adaptive_heat_policy() {
         check(arc_misses < lru_misses, "ARC-Heat beats pure LRU across noisy decode + domain shift replay");
     }
 
-    // 2. Scan protection & decode probation LRU: top (cap - prob_k) residents protected on scaled banks.
+    // 2. Scan protection & blended victim selection: top (cap - prob_k) residents protected on scaled banks,
+    //    lowest blended score (LRU tie-break) evicted among probation slots.
     ExpertHeatPolicy p2;
     p2.init(1, 128);
     p2.w_long[0] = 0.5f;
@@ -380,36 +383,41 @@ void test_adaptive_heat_policy() {
     std::iota(s2.begin(), s2.end(), 0);
     std::vector<uint64_t> a2(96);
     for (int j = 0; j < 96; ++j) a2[size_t(j)] = uint64_t(200 - j);
-    a2[90] = 1;  // make slot 90 the oldest among the bottom 6 probation slots (90..95)
+    a2[90] = 1;  // older, but higher blended score than 95
     std::vector<uint8_t> drip(96, 0), prot2;
     bool use_lru = false;
     p2.prepare_decode(0, 96, s2, a2, {105}, prot2, use_lru);
-    check(use_lru, "decode probation activates LRU when w_long >= 0.25 and cap >= 96");
+    check(!use_lru && prot2[89] == 1 && prot2[90] == 0,
+          "decode probation protects top 90 blended residents and ranks bottom 6 by blended score + age tie-break");
     bool skipped = false;
     const int vic = p2.pick_victim(0, s2, a2, drip, [](int) { return false; }, prot2, use_lru, skipped);
-    check(vic == 90, "probation LRU evicts oldest probation slot (90) while protecting top 90 blended residents");
+    check(vic == 95, "blended probation evicts lowest blended slot (95) rather than warmer older slot (90)");
 
-    // 2b. Smaller 32-slot bank scales probation to 2 slots (30..31).
+    // 2b. Smaller 32-slot bank scales probation to 2 slots (30..31), breaking equal blended ties by LRU age.
     ExpertHeatPolicy p_small;
     p_small.init(1, 48);
     p_small.w_long[0] = 0.5f;
     for (int e = 0; e < 32; ++e) { p_small.short_h[size_t(e)] = float(32 - e); p_small.long_h[size_t(e)] = float(64 - e); }
+    p_small.short_h[30] = p_small.short_h[31];
+    p_small.long_h[30] = p_small.long_h[31];
     std::vector<int> s_sm(32);
     std::iota(s_sm.begin(), s_sm.end(), 0);
     std::vector<uint64_t> a_sm(32, 50);
     a_sm[26] = 1;  // older, but protected (top 30)
-    a_sm[30] = 2;  // oldest among bottom 2 probation slots (30..31)
+    a_sm[30] = 2;  // tied blended score with 31, older -> evicted first
     std::vector<uint8_t> drip_sm(32, 0), prot_sm;
     bool use_lru_sm = false;
     p_small.prepare_decode(0, 32, s_sm, a_sm, {40}, prot_sm, use_lru_sm);
     const int vic_sm = p_small.pick_victim(0, s_sm, a_sm, drip_sm, [](int) { return false; }, prot_sm, use_lru_sm, skipped);
-    check(use_lru_sm && vic_sm == 30, "32-slot bank protects top 30 residents and runs probation LRU over bottom 2");
+    check(!use_lru_sm && prot_sm[29] == 1 && vic_sm == 30,
+          "32-slot bank protects top 30 residents and breaks tied probation scores by LRU age");
 
     // 3. Snapshot save/restore preserves exact state (used by drip_from_loader).
     const auto snap = p2.save_layer(0);
+    p2.short_h[105] = 500.f;  // recency-only miss pushes w_long down
     p2.prepare_decode(0, 96, s2, a2, {105, 106, 107}, prot2, use_lru);
     p2.credit_decode(0, {105, 106, 107});
-    check(p2.w_long[0] != snap.w_long, "decode burst mutates policy state");
+    check(p2.w_long[0] < snap.w_long, "recency-favored decode burst mutates policy state");
     p2.restore_layer(0, snap);
     check(p2.w_long[0] == snap.w_long && p2.short_h == snap.short_h && p2.long_h == snap.long_h,
           "save_layer/restore_layer restores policy bit-identically");
@@ -576,11 +584,17 @@ void test_adaptive_heat_policy() {
               "host tier attach returns attachable chunks once RAM reaches >= min_viable_chunks");
         check(ds41_host_tier_attach_chunks(0, 4, min_ch, 64 * GiB, 7 * GiB, 512 * MiB) == 0,
               "structurally impossible max_chunks < min_viable_chunks attaches 0 chunks");
+        check(ds41_host_tier_fit_margin(512 * MiB, 1, 512 * MiB, /*first_fit=*/true) == 1 * GiB + 512 * MiB,
+              "first-fit margin reserves 1 GiB + lazy host buffers on single rank");
+        check(ds41_host_tier_fit_margin(512 * MiB, 2, 512 * MiB, /*first_fit=*/true) == 2 * GiB,
+              "first-fit margin scales with local_ranks + lazy host buffers to prevent mid-run detaches");
+        check(ds41_host_tier_fit_margin(512 * MiB, 2, 512 * MiB, /*first_fit=*/false) == 2 * GiB,
+              "post-first-fit re-attach keeps multi-rank hysteresis");
     }
-    // 9a. 128 GiB host: reserve=12 GiB, auto 60% cap=76.8 GiB -> usable=76.8 GiB, proportional 60/40 aligned to 512 MiB.
+    // 9a. 128 GiB host: reserve=5 GiB, auto 60% cap=76.8 GiB -> usable=76.8 GiB, proportional 60/40 aligned to 512 MiB.
     const auto tp0 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 60 * GiB, 100 * GiB, 2, 2, 2 * GiB);
     const auto tp1 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 40 * GiB, 100 * GiB, 2, 2, 2 * GiB);
-    check(tp0.reserve_bytes == 12 * GiB && tp0.want_bytes == 46 * GiB && tp1.want_bytes == 30 * GiB + 512 * MiB &&
+    check(tp0.reserve_bytes == 5 * GiB && tp0.want_bytes == 46 * GiB && tp1.want_bytes == 30 * GiB + 512 * MiB &&
           tp0.elastic_chunks == 92 && tp1.elastic_chunks == 61 && tp0.vram_overhead == 46 * 4 * MiB,
           "2-GPU host tier splits usable RAM proportionally into 512 MiB elastic chunks with VRAM overhead");
     // 9a2. Mixed-quant PCIe traffic weighting (sum slot_bytes^2) shifts usable host RAM toward heavier-expert rank,
@@ -589,17 +603,22 @@ void test_adaptive_heat_policy() {
     const auto tpw1 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 58 * GiB, 114 * GiB, 2, 2, 2 * GiB, {}, false, 55.0, 100.0);
     check(tpw1.want_bytes > tpw0.want_bytes && tpw1.want_bytes == 42 * GiB && tpw0.want_bytes == 34 * GiB + 512 * MiB,
           "weighted host-tier share gives heavier-expert rank proportionally more pinned chunks");
-    // 9b. Exclusive copy_back is active below 85% combined (VRAM banks + host tier) and disabled at >= 85%:
-    check(ds41_host_tier_needs_copy_back(31 * GiB, 52 * GiB),
-          "partial 31/52 GiB host tier (without VRAM) enables copy_back");
-    check(!ds41_host_tier_needs_copy_back(52 * GiB, 52 * GiB),
+    // 9b. Separate partial_ram (< 85% combined) from exclusive copy_back (partial_ram && tier < 40%):
+    check(ds41_host_tier_partial_ram(31 * GiB, 52 * GiB) && !ds41_host_tier_needs_copy_back(31 * GiB, 52 * GiB),
+          "59.6% host tier (without VRAM) is partial_ram but stays inclusive MRU with zero D2H copy_back");
+    check(ds41_host_tier_partial_ram(45 * GiB, 90 * GiB, 17 * GiB) &&
+              !ds41_host_tier_needs_copy_back(45 * GiB, 90 * GiB, 17 * GiB),
+          "partial-RAM 45+17/90 GiB (68.9% < 85%, tier 50% >= 40%) enables partial_ram without D2H copy_back");
+    check(!ds41_host_tier_partial_ram(52 * GiB, 52 * GiB) && !ds41_host_tier_needs_copy_back(52 * GiB, 52 * GiB),
           "full-rank 52/52 GiB host tier stays inclusive with zero D2H copy_back");
-    check(!ds41_host_tier_needs_copy_back(32 * GiB, 56 * GiB, 17 * GiB),
-          "combined 49/56 GiB (87.5% >= 85%) stays inclusive MRU with zero D2H copy_back");
-    check(ds41_host_tier_needs_copy_back(18 * GiB, 56 * GiB, 17 * GiB),
-          "constrained 35/56 GiB (62.5% < 85%) keeps exclusive copy_back enabled");
-    check(!ds41_host_tier_needs_copy_back(0, 52 * GiB),
-          "disabled host tier disables copy_back");
+    check(!ds41_host_tier_partial_ram(32 * GiB, 56 * GiB, 17 * GiB) &&
+              !ds41_host_tier_needs_copy_back(32 * GiB, 56 * GiB, 17 * GiB),
+          "combined 49/56 GiB (87.5% >= 85%) stays full-RAM inclusive MRU with zero D2H copy_back");
+    check(ds41_host_tier_partial_ram(18 * GiB, 56 * GiB, 17 * GiB) &&
+              ds41_host_tier_needs_copy_back(18 * GiB, 56 * GiB, 17 * GiB),
+          "RAM-starved 18+17/56 GiB (tier 32.1% < 40%) keeps exclusive copy_back enabled");
+    check(!ds41_host_tier_partial_ram(0, 52 * GiB) && !ds41_host_tier_needs_copy_back(0, 52 * GiB),
+          "disabled host tier disables partial_ram and copy_back");
     // 9c. WSL2 disables auto mode cleanly; explicit GiB cap overrides WSL guard; off disables everywhere:
     const auto tp_wsl = ds41_plan_host_tier(96 * GiB, 128 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB, {}, /*wsl=*/true);
     check(tp_wsl.want_bytes == 0 && tp_wsl.elastic_chunks == 0, "auto host tier disables cleanly under WSL2");
@@ -610,12 +629,12 @@ void test_adaptive_heat_policy() {
     const auto tp_off = ds41_plan_host_tier(96 * GiB, 128 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB,
                                             ds41_parse_host_tier_env("off"), /*wsl=*/false);
     check(tp_off.want_bytes == 0, "TQLLM_HOST_TIER=off disables host tier");
-    // 9d. 32 GiB host reserves 6 GiB (min reserve); 16 GiB disables cleanly if below min:
+    // 9d. 32 GiB host reserves 4 GiB (min reserve); 16 GiB disables cleanly if below min:
     const auto tp_32 = ds41_plan_host_tier(24 * GiB, 32 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB);
-    check(tp_32.reserve_bytes == 6 * GiB && tp_32.want_bytes == 9 * GiB &&
+    check(tp_32.reserve_bytes == 4 * GiB && tp_32.want_bytes == 10 * GiB &&
           ds41_host_tier_needs_copy_back(tp_32.want_bytes, 40 * GiB),
-          "32 GiB machine reserves 6 GiB and requires exclusive copy-back tier");
-    const auto tp_16 = ds41_plan_host_tier(7 * GiB, 16 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB);
+          "32 GiB machine reserves 4 GiB and requires exclusive copy-back tier");
+    const auto tp_16 = ds41_plan_host_tier(6 * GiB, 16 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB);
     check(tp_16.want_bytes == 0, "16 GiB machine below min_bytes cleanly disables host tier");
     // 9e. 4-GPU single-node and 2-node multi-node share correctly (60% cap = 76.8 GiB usable on 128 GiB):
     const auto tp_4g = ds41_plan_host_tier(96 * GiB, 128 * GiB, 30 * GiB, 100 * GiB, 4, 4, 2 * GiB);
@@ -630,15 +649,47 @@ void test_adaptive_heat_policy() {
     check(ds41_estimate_split_slots(42 * GiB, non_exp, slot_sum, 6, 384) == 126, "24 GB cluster estimates ~126 slots");
     check(ds41_estimate_split_slots(150 * GiB, non_exp, slot_sum, 6, 384) == 384, "80 GB cluster clamps at n_experts");
     check(ds41_estimate_split_slots(0, non_exp, slot_sum, 6, 384) == 128, "zero budget falls back to 128 slots");
+    // 9f2. Elastic split-slot slack lets prefer_clean_cuts land on zero-relay cut 20 (both 19->20 and 22->20),
+    // while keeping full-VRAM clusters exact at n_experts:
+    check(ds41_split_elastic_slots(150 * GiB, non_exp, slot_sum, 6, 384) == 384,
+          "full-VRAM cluster keeps exact n_experts without elastic slack");
+    {
+        const uint64_t b0 = 21880ull * MiB, b1 = 22760ull * MiB, head_b = 450ull * MiB, dspark_b = 4180ull * MiB;
+        const uint64_t slot_b = 450ull * MiB;  // ~450 MiB/slot across 40 layers (EXL3 2.68bpw scale)
+        const uint64_t non_exp_40 = 4500ull * MiB;
+        auto run_cut = [&](uint64_t extra_last) {
+            const uint64_t tot_b = b0 + (b1 - head_b - extra_last);
+            const uint64_t sl = ds41_split_elastic_slots(tot_b, non_exp_40, slot_b, 6, 384);
+            std::vector<uint64_t> cost(40, (non_exp_40 + sl * slot_b) / 40u);
+            cost[1] += 200ull * MiB; cost[14] += 200ull * MiB;  // Engram layers slightly weight lower half
+            cost.back() += head_b + extra_last;
+            auto bnd = bounds_by_budget(cost, {b0, b1}, {0, 0});
+            prefer_clean_cuts(bnd, cost, {b0, b1}, {0, 0}, [](uint32_t c) { return c == 1 || c == 2 || c == 20; });
+            return bnd[0];
+        };
+        check(run_cut(0) == 20 && run_cut(dspark_b) == 20,
+              "elastic split-slot headroom lets prefer_clean_cuts land on clean cut 20 with and without DSpark");
+    }
+    // 9f3. Large model (> host_total) raises auto HostTier cap from 60% to 88%, still bounded by avail - reserve:
+    {
+        const auto tp_big_free = ds41_plan_host_tier(120 * GiB, 128 * GiB, 84 * GiB, 168 * GiB, 2, 2, 2 * GiB);
+        check(tp_big_free.want_bytes == 56 * GiB, "large model (> host_total) with ample free RAM uses 88% auto cap (56 GiB/rank)");
+        const auto tp_big_tight = ds41_plan_host_tier(96 * GiB, 128 * GiB, 84 * GiB, 168 * GiB, 2, 2, 2 * GiB);
+        check(tp_big_tight.want_bytes == 45 * GiB + 512 * MiB, "large model 88% auto cap still respects host_avail - reserve_bytes");
+    }
     // 9g. Prefill window limit: single-GPU allows 8192 with >=25% banks + sufficient host tier or free headroom;
     // multi-GPU --split layer (split_world > 1) caps at 4096 to preserve cross-rank pipeline overlap:
     auto lin_work = [](int w) -> size_t { return size_t(w) * (256u << 10); };  // 256 KiB/tok -> 4096=1G, 8192=2G
     check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 4 * GiB, 2 * GiB, 1) == 8192,
           "single-GPU wide (>=25%) banks + sufficient host tier allow 8192-token 1-pass prefill");
     check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 4 * GiB, 2 * GiB, 2) == 4096,
-          "multi-GPU layer-split caps prefill window at 4096 to keep cross-rank pipeline overlap");
+          "multi-GPU layer-split caps prefill window at 4096 when experts fit in VRAM+RAM");
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 80, 4 * GiB, 2 * GiB, 2, /*partial_ram=*/true) == 8192,
+          "multi-GPU partial-RAM large model allows 8192-token 1-pass prefill to avoid double expert sweeps");
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 80, 0, 2 * GiB, 2, /*partial_ram=*/true) == 4096,
+          "multi-GPU partial-RAM without host tier keeps 4096 cap");
     check(ds41_prefill_window_limit(409600, 2 * GiB, 64, lin_work, 384, 384, 0, 0, 2) == 4096,
-          "multi-GPU layer-split keeps 4096 micro-batches even with free headroom");
+          "multi-GPU layer-split keeps 4096 micro-batches even with free headroom when not partial-RAM");
     check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 0, 2 * GiB, 1) == 4096,
           "without host tier, borrowed prefill caps at 4096 tokens");
     check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 1 * GiB, 2 * GiB, 1) == 4096,
@@ -751,6 +802,52 @@ void test_adaptive_heat_policy() {
                                                   std::numeric_limits<uint64_t>::max() - 1,
                                                   220 * GiB, 34 * GiB, std::numeric_limits<uint64_t>::max()),
               "offload planner rejects unsupported formats, invalid sizes, and uint64 overflow");
+        // GPU-capable DSpark with target CPU-lane (unified max(10 GiB, 1.5x routed) last-rank VRAM rule):
+        // - EXL3 DSpark (3 GiB routed) on 24 GiB GPU (18 GiB left): stays GPU-resident!
+        check(!ds41_should_offload_dspark_experts(true, 4 * GiB, 3 * GiB, 220 * GiB, 36 * GiB, 100 * GiB,
+                                                  /*gpu_experts_supported=*/true, /*target_cpu_lane=*/true,
+                                                  /*last_rank_avail_vram=*/18 * GiB),
+              "EXL3 DSpark stays GPU-resident when target has CPU-lane and last rank keeps >= max(10 GiB, 1.5x routed)");
+        // - Target lacks CPU-lane (e.g. UD-IQ1_S + EXL3 DSpark): still offload to protect target VRAM & layer split!
+        check(ds41_should_offload_dspark_experts(true, 4 * GiB, 3 * GiB, 140 * GiB, 36 * GiB, 100 * GiB,
+                                                 /*gpu_experts_supported=*/true, /*target_cpu_lane=*/false,
+                                                 /*last_rank_avail_vram=*/18 * GiB),
+              "EXL3 DSpark still offloads when target lacks CPU-lane (e.g. UD-IQ1_S)");
+        // - Tight VRAM on last rank (< 10 GiB, e.g. 16 GiB GPU): still offload to avoid starving banks!
+        check(ds41_should_offload_dspark_experts(true, 4 * GiB, 3 * GiB, 220 * GiB, 20 * GiB, 100 * GiB,
+                                                 /*gpu_experts_supported=*/true, /*target_cpu_lane=*/true,
+                                                 /*last_rank_avail_vram=*/9 * GiB),
+              "EXL3 DSpark offloads when last rank VRAM after DSpark < max(10 GiB, 1.5x routed)");
+        // - GGUF MXFP4/BF16 DSpark (~7 GiB routed):
+        //   * Target has CPU-lane + last rank retains >= max(10 GiB, 1.5x routed): keep GPU-resident!
+        check(!ds41_should_offload_dspark_experts(true, 8 * GiB, 7 * GiB, 220 * GiB, 34 * GiB, 100 * GiB,
+                                                  /*gpu_experts_supported=*/true, /*target_cpu_lane=*/true,
+                                                  /*last_rank_avail_vram=*/13 * GiB),
+              "MXFP4 DSpark stays GPU-resident when target has CPU-lane and last rank keeps >= max(10 GiB, 1.5x routed)");
+        //   * Target lacks CPU-lane (e.g. UD-IQ1_S): still offload to protect target VRAM!
+        check(ds41_should_offload_dspark_experts(true, 8 * GiB, 7 * GiB, 140 * GiB, 34 * GiB, 100 * GiB,
+                                                 /*gpu_experts_supported=*/true, /*target_cpu_lane=*/false,
+                                                 /*last_rank_avail_vram=*/13 * GiB),
+              "MXFP4 DSpark still offloads when target lacks CPU-lane");
+        //   * Tight VRAM on last rank (< max(10 GiB, 1.5x routed), e.g. 16 GiB GPU): still offload!
+        check(ds41_should_offload_dspark_experts(true, 8 * GiB, 7 * GiB, 220 * GiB, 20 * GiB, 100 * GiB,
+                                                 /*gpu_experts_supported=*/true, /*target_cpu_lane=*/true,
+                                                 /*last_rank_avail_vram=*/10 * GiB),
+              "MXFP4 DSpark offloads when last rank VRAM after DSpark < max(10 GiB, 1.5x routed)");
+        // - CPU-only DSpark format (e.g. GGML NVFP4 type 40: gpu_experts_supported=false):
+        //   must offload whenever host RAM allows, even when target has CPU-lane or fits in VRAM!
+        check(ds41_should_offload_dspark_experts(true, 4 * GiB, 3 * GiB, 220 * GiB, 36 * GiB, 100 * GiB,
+                                                 /*gpu_experts_supported=*/false, /*target_cpu_lane=*/true,
+                                                 /*last_rank_avail_vram=*/18 * GiB),
+              "CPU-only DSpark format (e.g. GGML NVFP4) offloads even when target has CPU-lane and ample VRAM");
+        check(ds41_should_offload_dspark_experts(true, 4 * GiB, 3 * GiB, 20 * GiB, 36 * GiB, 100 * GiB,
+                                                 /*gpu_experts_supported=*/false, /*target_cpu_lane=*/false,
+                                                 /*last_rank_avail_vram=*/18 * GiB),
+              "CPU-only DSpark format offloads even when target fits in VRAM");
+        check(!ds41_should_offload_dspark_experts(true, 4 * GiB, 3 * GiB, 220 * GiB, 36 * GiB, 8 * GiB,
+                                                  /*gpu_experts_supported=*/false, /*target_cpu_lane=*/true,
+                                                  /*last_rank_avail_vram=*/18 * GiB),
+              "CPU-only DSpark format still respects host RAM headroom guard");
     }
     for (const char *bad : {"-0.1", "1.01", "0.5x", "nan", "inf", "abc"}) {
         bool threw = false;
@@ -804,23 +901,31 @@ void test_adaptive_heat_policy() {
               dp2.gu_map[1] == 8 && dp2.gu_map[size_t(kDs41VerifyDedupStride) + 1] == 2,
               "verify dedup chunks >8 duplicate assignments into groups of <=8");
     }
-    // 9k. ExpertHeatPolicy multi-token verify scaling: scales w_long drop by 1/n_tokens, suppresses burst decay,
-    // and scales credit_decode by 1/n_tokens while preserving bit-identical behavior for n_tokens == 1.
+    // 9k. ExpertHeatPolicy symmetric online regret & multi-token verify scaling:
+    //     - cold misses outside both short_h and long_h top-cap leave w_long unchanged (zero regret);
+    //     - recency-only misses lower w_long by 0.04 / n_tokens; frequency-only hits raise w_long;
+    //     - n>1 verify suppresses single-token burst decay on long_h.
     {
         ExpertHeatPolicy p1, p5;
         p1.init(1, 32);
         p5.init(1, 32);
         p1.w_long[0] = p5.w_long[0] = 0.80f;
         for (int e = 0; e < 16; ++e) p1.long_h[size_t(e)] = p5.long_h[size_t(e)] = 10.f;
+        for (int e = 0; e < 11; ++e) p1.short_h[size_t(e)] = p5.short_h[size_t(e)] = 5.f;
+        // Experts 20..24 are recency-hot (in short_h top-16) but frequency-cold (outside long_h top-16).
+        for (int e = 20; e < 25; ++e) p1.short_h[size_t(e)] = p5.short_h[size_t(e)] = 10.f;
         std::vector<int> sl(16);
         std::iota(sl.begin(), sl.end(), 0);
         std::vector<uint64_t> ag(16, 100);
         std::vector<uint8_t> pr1, pr5;
         bool lru1 = false, lru5 = false;
+        // First check zero-regret invariance on purely cold misses (26..30 outside both top-16 sets).
+        p1.adapt_w_long(0, 16, {26, 27, 28, 29, 30}, 1);
+        check(std::fabs(p1.w_long[0] - 0.80f) < 1e-6f, "cold misses outside both top-cap sets leave w_long unchanged");
         const std::vector<int> miss = {20, 21, 22, 23, 24};
         p1.prepare_decode(0, 16, sl, ag, miss, pr1, lru1, 6, 1);
         p5.prepare_decode(0, 16, sl, ag, miss, pr5, lru5, 6, 5);
-        check(std::fabs((0.80f - p1.w_long[0]) - 0.20f) < 1e-5f, "n=1 decode drops w_long by 0.04 per cold miss");
+        check(std::fabs((0.80f - p1.w_long[0]) - 0.20f) < 1e-5f, "n=1 decode drops w_long by 0.04 per recency-only miss");
         check(std::fabs((0.80f - p5.w_long[0]) - 0.04f) < 1e-5f, "n=5 verify scales w_long drop by 1/n_tokens");
         check(p5.long_h[0] > p1.long_h[0] && std::fabs(p5.long_h[0] - 10.f * ExpertHeatPolicy::kLongDecay) < 1e-4f,
               "n>1 verify suppresses single-token burst decay on long_h");
@@ -828,6 +933,10 @@ void test_adaptive_heat_policy() {
         p5.credit_decode(0, {20}, 0.2f);
         check(std::fabs((p5.short_h[20] - h20_before) - 0.2f) < 1e-6f,
               "credit_decode(weight=1/n) applies fractional credit cleanly");
+        // Frequency-only hit (e=12: in long_h top-16, outside short_h top-16) raises w_long.
+        const float w_before_freq = p5.w_long[0];
+        p5.adapt_w_long(0, 16, {12}, 1);
+        check(p5.w_long[0] > w_before_freq + 0.035f, "frequency-only hit raises w_long");
     }
     // 9l. Automatic split last-rank tap bound (clamp_last_bound + prefer_clean_cuts when initial cut > min_tap + 2).
     {
@@ -889,6 +998,304 @@ void test_adaptive_heat_policy() {
         check(p_nan.is_auto() && p_nan.needs_confidence() && std::fabs(p_nan.slot0_threshold() - 0.65f) < 1e-6f,
               "NaN explicit_conf safely falls back to hardware-aware auto policy");
     }
+    // 9n. Verify dedup maps skip -1 slots cleanly (CPU-lane offloaded assignments).
+    {
+        // n=2, K=3 -> 6 assignments; a=1,3,5 offloaded to CPU (-1), a=0,4 hit slot 2, a=2 promoted miss slot 5.
+        const std::vector<int> slots = {2, -1, 5, -1, 2, -1};
+        const std::vector<uint8_t> missed = {0, 0, 1, 0, 0, 0};
+        const auto dp = ds41_build_verify_dedup_maps(slots, missed, 2, 3);
+        check(dp.hit_groups == 1 && dp.hit_asgs == 2 && dp.miss_groups == 1 && dp.miss_asgs == 1,
+              "dedup maps skip -1 slots and group remaining hit/miss assignments");
+        check(dp.dn_map[2 + kDs41VerifyDedupCols + 0] == 0 && dp.dn_map[2 + kDs41VerifyDedupCols + 1] == 4,
+              "dedup maps preserve original assignment indices for hit group");
+        check(dp.dn_map[kDs41VerifyDedupStride + 2 + kDs41VerifyDedupCols + 0] == 2,
+              "dedup maps preserve original assignment index for promoted miss group");
+    }
+    // 9o. Engram row cache planner (TQLLM_DS41_ENGRAM_CACHE_MB).
+    {
+        check(ds41_plan_engram_cache_bytes(128 * GiB, nullptr) == 512 * MiB &&
+              ds41_plan_engram_cache_bytes(32 * GiB, "auto") == 512 * MiB &&
+              ds41_plan_engram_cache_bytes(16 * GiB, "") == 128 * MiB &&
+              ds41_plan_engram_cache_bytes(8 * GiB, "auto") == 0,
+              "auto Engram cache scales with host RAM (512 MiB >=32G, 128 MiB >=16G, 0 <16G)");
+        check(ds41_plan_engram_cache_bytes(128 * GiB, "off") == 0 &&
+              ds41_plan_engram_cache_bytes(128 * GiB, "0") == 0 &&
+              ds41_plan_engram_cache_bytes(128 * GiB, "false") == 0 &&
+              ds41_plan_engram_cache_bytes(128 * GiB, " 256 ") == 256 * MiB &&
+              ds41_plan_engram_cache_bytes(128 * GiB, "8192") == 4096 * MiB,
+              "explicit TQLLM_DS41_ENGRAM_CACHE_MB handles off/0, numeric MiB, and 4096 MiB clamp");
+        for (const char *bad : {"-1", "abc", "512x", "nan", "inf"}) {
+            bool threw = false;
+            try { (void) ds41_plan_engram_cache_bytes(128 * GiB, bad); } catch (const std::invalid_argument &) { threw = true; }
+            check(threw, "invalid TQLLM_DS41_ENGRAM_CACHE_MB rejected");
+        }
+    }
+    // 9p. HostTier planner deducts extra_host_reserved (Engram cache / DSpark CPU experts) from per-rank share.
+    {
+        const auto p_base = ds41_plan_host_tier(110 * GiB, 128 * GiB, 90 * GiB, 180 * GiB, 2, 2, 1 * GiB);
+        const auto p_res = ds41_plan_host_tier(110 * GiB, 128 * GiB, 90 * GiB, 180 * GiB, 2, 2, 1 * GiB,
+                                               {}, false, 0.0, 0.0, 4 * GiB);
+        check(p_base.want_bytes == 52 * GiB + 512 * MiB && p_res.want_bytes == 48 * GiB + 512 * MiB,
+              "extra_host_reserved deducts rank-local Engram/DSpark RAM cleanly from per-rank HostTier share");
+        const auto p_zero = ds41_plan_host_tier(110 * GiB, 128 * GiB, 90 * GiB, 180 * GiB, 2, 2, 1 * GiB,
+                                                {}, false, 0.0, 0.0, 60 * GiB);
+        check(p_zero.elastic_chunks == 0 && p_zero.want_bytes == 0,
+              "extra_host_reserved exceeding per-rank share disables HostTier cleanly");
+        check(ds41_host_tier_should_discard_pages(true, 45 * GiB, 90 * GiB, 180 * GiB, 125 * GiB),
+              "partial_ram always discards OS page cache");
+        check(ds41_host_tier_should_discard_pages(false, 39 * GiB, 56 * GiB, 148 * GiB, 125 * GiB) &&
+              ds41_host_tier_should_discard_pages(false, 65 * GiB, 92 * GiB, 148 * GiB, 125 * GiB),
+              "full-RAM HostTier discards page cache when model exceeds host RAM");
+        check(ds41_host_tier_should_discard_pages(false, 31 * GiB, 44 * GiB, 105 * GiB, 125 * GiB) &&
+              ds41_host_tier_should_discard_pages(false, 43 * GiB, 61 * GiB, 105 * GiB, 125 * GiB),
+              "full-RAM HostTier discards page cache symmetrically when pinned tier + model exceed host RAM");
+        check(!ds41_host_tier_should_discard_pages(false, 31 * GiB, 44 * GiB, 105 * GiB, 256 * GiB),
+              "full-RAM HostTier retains OS page cache when pinned tier + model fit comfortably in host RAM");
+    }
+    // 9q. Incremental warm prefill preservation:
+    //     - ExpertHeatPolicy::begin_prefill_window(..., incremental=true) preserves w_long/short_h/long_h
+    //       and zeros per-lot credits even on a completely disjoint tool output;
+    //     - ds41_plan_prefill_lots(..., preserve_residents=true) routes every non-resident expert through
+    //       scan-protected cold lots capped at scan_slots/2 with zero hot_misses.
+    {
+        constexpr int E = 64, cap = 32, scan_k = 8, prob_k = 4;
+        ExpertHeatPolicy pol;
+        pol.init(1, E);
+        pol.w_long[0] = 0.85f;
+        for (int e = 0; e < cap; ++e) {
+            pol.short_h[size_t(e)] = 2.0f + 0.1f * float(cap - e);
+            pol.long_h[size_t(e)] = 10.0f + 0.2f * float(cap - e);
+        }
+        std::vector<int> dis_tail(E, 0), dis_tot(E, 0);
+        for (int e = cap; e < E; ++e) { dis_tail[size_t(e)] = 12; dis_tot[size_t(e)] = 40; }
+        const float w_before = pol.w_long[0];
+        const float l0_before = pol.long_h[0], s0_before = pol.short_h[0];
+        const auto proj = pol.begin_prefill_window(0, dis_tail, dis_tot, cap, false, /*incremental=*/true);
+        check(pol.w_long[0] == w_before && pol.long_h[0] == l0_before && pol.short_h[0] == s0_before,
+              "incremental begin_prefill_window preserves w_long, long_h, and short_h on disjoint tool output");
+        check(proj[0] > proj[size_t(cap)] && proj[size_t(cap)] == 0.0f,
+              "incremental begin_prefill_window returns warm blended scores without inflating cold tool experts");
+        pol.credit_prefill_lot(0, {cap, cap + 1, cap + 2});
+        check(pol.short_h[size_t(cap)] == 0.0f && pol.long_h[size_t(cap)] == 0.0f,
+              "incremental credit_prefill_lot adds zero heat for one-shot tool experts");
+
+        std::vector<std::vector<int>> buckets(E);
+        std::vector<uint8_t> res_mask(E, 0);
+        for (int e = 0; e < cap; ++e) {
+            res_mask[size_t(e)] = 1;
+            if (e < 20) buckets[size_t(e)] = {e, e + 100};
+        }
+        for (int e = cap; e < E; ++e) buckets[size_t(e)] = {e, e + 200, e + 400};
+        const auto pl = ds41_plan_prefill_lots(buckets, 0, res_mask, cap, 256, false, 8, &proj, scan_k, prob_k,
+                                               &dis_tail, 0, /*preserve_residents=*/true, /*interleave_res=*/false);
+        check(!pl.lots.empty() && pl.lots.size() == pl.is_cold_lot.size(), "incremental plan lots/flags aligned");
+        int cold_lots = 0, cold_experts = 0, res_experts = 0;
+        for (size_t i = 0; i < pl.lots.size(); ++i) {
+            bool any_miss = false, any_res = false;
+            for (int e : pl.lots[i]) {
+                if (res_mask[size_t(e)]) { any_res = true; ++res_experts; }
+                else { any_miss = true; ++cold_experts; }
+            }
+            if (any_miss) {
+                ++cold_lots;
+                check(pl.is_cold_lot[i] == 1 && !any_res,
+                      "incremental preserve_residents: all non-resident lots are scan-protected cold lots");
+                check(int(pl.lots[i].size()) <= std::max(1, scan_k / 2),
+                      "incremental preserve_residents: cold lot size ping-pongs in scan_slots/2 halves");
+            } else {
+                check(pl.is_cold_lot[i] == 0, "incremental preserve_residents: resident lots stay non-cold");
+                check(i == 0, "incremental preserve_residents (interleave_res=false): all active residents run first");
+            }
+        }
+        check(res_experts == 20 && cold_experts == E - cap && cold_lots >= 2,
+              "incremental preserve_residents covers all active resident and cold experts");
+
+        // With interleave_res=true + in_host_tier, residents interleave with cold lots AND disk misses spread evenly.
+        std::vector<uint8_t> in_tier(E, 0);
+        for (int e = cap; e < cap + (E - cap) * 3 / 4; ++e) in_tier[size_t(e)] = 1;  // 75% RAM, 25% disk (clustered!)
+        const auto pl_bal = ds41_plan_prefill_lots(buckets, 0, res_mask, cap, 256, false, 8, &proj, scan_k, prob_k,
+                                                   &dis_tail, 0, /*preserve_residents=*/true, /*interleave_res=*/true,
+                                                   /*stream_lot_cap=*/8, &in_tier);
+        int max_disk_in_lot = 0, res_wave_cnt = 0;
+        for (size_t i = 0; i < pl_bal.lots.size(); ++i) {
+            if (!pl_bal.is_cold_lot[i]) {
+                ++res_wave_cnt;
+                continue;
+            }
+            int d_cnt = 0;
+            for (int e : pl_bal.lots[i]) d_cnt += (in_tier[size_t(e)] == 0);
+            max_disk_in_lot = std::max(max_disk_in_lot, d_cnt);
+        }
+        check(res_wave_cnt >= 2 && max_disk_in_lot <= 2,
+              "incremental interleave_res + Bresenham in_host_tier spreads disk misses across cold lots");
+
+        // Cold start (no residents) with stream_lot_cap=8 splits both giant cold lots and giant hot_misses lots.
+        std::vector<uint8_t> no_res(E, 0);
+        std::vector<std::vector<int>> cold_b(E);
+        std::vector<int> cold_t(E, 1), cold_tot(E, 4);
+        for (int e = 0; e < E; ++e) cold_b[size_t(e)] = {e, e + E, e + 2 * E, e + 3 * E};
+        const auto pl_cold = ds41_plan_prefill_lots(cold_b, 0, no_res, 64, 512, false, 8, nullptr, 8, 8,
+                                                    &cold_t, 0, /*preserve_residents=*/false, /*interleave_res=*/true,
+                                                    /*stream_lot_cap=*/8);
+        int max_cold_sz = 0, max_hot_sz = 0, n_hot_lots = 0;
+        for (size_t i = 0; i < pl_cold.lots.size(); ++i) {
+            if (pl_cold.is_cold_lot[i]) max_cold_sz = std::max(max_cold_sz, int(pl_cold.lots[i].size()));
+            else { max_hot_sz = std::max(max_hot_sz, int(pl_cold.lots[i].size())); ++n_hot_lots; }
+        }
+        check(max_cold_sz <= 8 && max_hot_sz <= 10 && n_hot_lots >= 3,
+              "stream_lot_cap=8 caps both cold scan lots (<=8) and hot-miss fill lots (<=10) on cold start");
+    }
+}
+
+void test_coexec_partitioners() {
+    using tqllm::ds41_partition_cpu_gpu_misses;
+    using tqllm::ds41_select_prefill_cpu_experts;
+    constexpr size_t kSlot = 12u << 20;  // 12 MiB EXL3 expert
+    // 1) Single 1-token miss stays on CPU (faster than PCIe H2D).
+    {
+        const auto p = ds41_partition_cpu_gpu_misses({1}, kSlot, 8, 13.0, 0.0, 0.25);
+        check(p.gpu_idx.empty() && p.cpu_idx.size() == 1 && p.cpu_idx[0] == 0,
+              "coexec: single 1-token miss stays on CPU");
+    }
+    // 2) Single multi-token miss (nt=5) moves to GPU scratch (beats CPU compute).
+    {
+        const auto p = ds41_partition_cpu_gpu_misses({5}, kSlot, 8, 13.0, 0.0, 0.25);
+        check(p.gpu_idx.size() == 1 && p.gpu_idx[0] == 0 && p.cpu_idx.empty(),
+              "coexec: single high-nt miss runs on GPU scratch");
+    }
+    // 3) 2 single-token misses split 1 GPU + 1 CPU.
+    {
+        const auto p = ds41_partition_cpu_gpu_misses({1, 1}, kSlot, 8, 13.0, 0.0, 0.25);
+        check(p.gpu_idx.size() == 1 && p.cpu_idx.size() == 1,
+              "coexec: 2 single-token misses split evenly 1 GPU + 1 CPU");
+    }
+    // 4) 6 verify misses with mixed token counts: highest-nt experts go to GPU, nt=1 stay on CPU.
+    {
+        const std::vector<int> counts = {1, 3, 1, 2, 1, 2};
+        const auto p = ds41_partition_cpu_gpu_misses(counts, kSlot, 8, 13.0, 0.0, 0.25);
+        check(!p.gpu_idx.empty() && !p.cpu_idx.empty() && p.gpu_idx.size() + p.cpu_idx.size() == counts.size(),
+              "coexec: mixed verify batch partitions non-trivially");
+        check(p.gpu_idx[0] == 1, "coexec: highest-nt expert goes to GPU first");
+        for (int gi : p.gpu_idx)
+            for (int ci : p.cpu_idx)
+                check(counts[size_t(gi)] >= counts[size_t(ci)],
+                      "coexec: every GPU expert has token count >= every CPU expert");
+    }
+    // 5) When GPU miss_stream is already busy with a promotion (1.8ms), 2 light misses stay hidden on CPU.
+    {
+        const auto p = ds41_partition_cpu_gpu_misses({1, 1}, kSlot, 8, 13.0, 1.80, 0.25);
+        check(p.gpu_idx.empty() && p.cpu_idx.size() == 2,
+              "coexec: busy GPU promotion keeps light misses hidden on CPU");
+    }
+    // 6) Prefill CPU offload selector: peels lightest RAM hits without touching VRAM residents or disk misses.
+    {
+        const int E = 200;
+        std::vector<std::vector<int>> buckets(E);
+        std::vector<uint8_t> res(E, 0), tier(E, 0);
+        for (int e = 0; e < 40; ++e) { res[size_t(e)] = 1; buckets[size_t(e)].assign(15, e); }
+        for (int e = 40; e < 170; ++e) {
+            tier[size_t(e)] = 1;
+            const int cnt = 1 + ((e - 40) % 12);
+            buckets[size_t(e)].assign(size_t(cnt), e);
+        }
+        for (int e = 170; e < 200; ++e) buckets[size_t(e)].assign(4, e);  // disk misses
+        const auto picked = ds41_select_prefill_cpu_experts(buckets, res, tier, kSlot, 8, 13.0, 4.2, 24, 2048);
+        check(picked.size() >= 30 && picked.size() < 130,
+              "prefill cpu select: peels substantial subset of RAM hits to balance GPU makespan");
+        for (int e : picked) {
+            check(!res[size_t(e)] && tier[size_t(e)], "prefill cpu select: picks ONLY non-resident RAM hits");
+            check(int(buckets[size_t(e)].size()) <= 24, "prefill cpu select: respects max_tok_per_expert");
+        }
+        // Cold start (no HostTier hits): picks nothing.
+        std::vector<uint8_t> no_tier(E, 0);
+        const auto cold = ds41_select_prefill_cpu_experts(buckets, res, no_tier, kSlot, 8, 13.0, 4.2);
+        check(cold.empty(), "prefill cpu select: cold start with zero RAM hits picks nothing");
+
+        // 7) Calibrated fast AVX2 CPU cost model:
+        //    - 2 single-token 13.3MB misses with realistic 0.06ms VRAM-hit overlap stay on CPU (0.88ms < 0.99ms PCIe).
+        //    - 3 single-token misses split 1 GPU + 2 CPU (0.99ms < 1.32ms).
+        //    - Prefill selector peels strictly more RAM hits with calibrated fast CPU than slow fallback.
+        const tqllm::HostTierCpuTiming fast_cpu{0.34, 0.10, 4};
+        constexpr size_t kSlot13 = 13320000u;
+        const auto p2 = ds41_partition_cpu_gpu_misses({1, 1}, kSlot13, 8, 13.4, 0.0, 0.06, 64, &fast_cpu);
+        check(p2.gpu_idx.empty() && p2.cpu_idx.size() == 2,
+              "calibrated coexec: 2 light 13.3MB misses stay on fast CPU instead of slower PCIe scratch");
+        const auto p3 = ds41_partition_cpu_gpu_misses({1, 1, 1}, kSlot13, 8, 13.4, 0.0, 0.06, 64, &fast_cpu);
+        check(p3.gpu_idx.size() == 1 && p3.cpu_idx.size() == 2,
+              "calibrated coexec: 3 light 13.3MB misses split 1 GPU + 2 CPU for optimal makespan");
+        const auto p_nt5 = ds41_partition_cpu_gpu_misses({5}, kSlot13, 8, 13.4, 0.0, 0.06, 64, &fast_cpu);
+        check(p_nt5.gpu_idx.size() == 1 && p_nt5.cpu_idx.empty(),
+              "calibrated coexec: 5-token expert (2 CPU passes = 1.18ms > 1.05ms PCIe) moves to GPU scratch");
+        const auto picked_fast = ds41_select_prefill_cpu_experts(buckets, res, tier, kSlot13, 8, 13.4, 4.0, 16, 4096, &fast_cpu);
+        check(picked_fast.size() > picked.size(),
+              "calibrated prefill cpu select: fast calibrated CPU peels strictly more RAM hits off PCIe");
+        // 8) Coupled host DDR floor: when CPU alone already saturates DDR (e.g. Q4_K 20MB @ 39 GB/s on 39 GB/s DDR4),
+        //    nt=1 misses stay on CPU (zero wasted PCIe offload); compute-bound nt=4 misses still offload to GPU scratch,
+        //    and high-BW DDR hosts (120 GB/s) still split nt=1 misses across CPU + GPU.
+        const tqllm::HostTierCpuTiming ddr_sat_cpu{0.43, 0.08, 8};  // t(1)=0.51ms (~39.2 GB/s for 20MB), t(4)=0.75ms (~26.7 GB/s)
+        constexpr size_t kSlot20 = 20000000u;
+        const auto p_sat = ds41_partition_cpu_gpu_misses({1, 1, 1, 1}, kSlot20, 8, 13.4, 0.0, 0.06, 64, &ddr_sat_cpu, 39.0);
+        check(p_sat.gpu_idx.empty() && p_sat.cpu_idx.size() == 4,
+              "coupled DDR floor: DDR-saturated nt=1 misses skip redundant PCIe offload");
+        const auto p_comp = ds41_partition_cpu_gpu_misses({4, 4, 4}, kSlot20, 8, 13.4, 0.0, 0.06, 64, &ddr_sat_cpu, 39.0);
+        check(!p_comp.gpu_idx.empty() && !p_comp.cpu_idx.empty(),
+              "coupled DDR floor: compute-bound nt=4 misses still offload to GPU scratch");
+        const auto p_hi_ddr = ds41_partition_cpu_gpu_misses({1, 1, 1, 1}, kSlot20, 8, 13.4, 0.0, 0.06, 64, &ddr_sat_cpu, 120.0);
+        check(!p_hi_ddr.gpu_idx.empty() && !p_hi_ddr.cpu_idx.empty(),
+              "coupled DDR floor: high-BW DDR host splits nt=1 misses across CPU and GPU");
+        // 9) exclude_mask prevents peeling VRAM-bound hot_misses during warm cached==0 prefills.
+        std::vector<uint8_t> excl(E, 0);
+        for (int e = 40; e < 80; ++e) excl[size_t(e)] = 1;
+        const auto picked_excl = ds41_select_prefill_cpu_experts(buckets, res, tier, kSlot13, 8, 13.4, 4.0, 64, 4096,
+                                                                 &fast_cpu, &excl);
+        check(!picked_excl.empty(), "prefill cpu select: still peels non-excluded RAM hits");
+        for (int e : picked_excl)
+            check(!excl[size_t(e)], "prefill cpu select: never peels VRAM-bound excluded hot experts");
+
+        // 10) ds41_effective_host_tier_bytes & ds41_target_cpu_lane_effective agree with HostTier & untiling policy.
+        const uint64_t GB = uint64_t(1) << 30;
+        const uint64_t MB = uint64_t(1) << 20;
+        const auto env_auto = tqllm::ds41_parse_host_tier_env("auto");
+        const auto env_off = tqllm::ds41_parse_host_tier_env("off");
+        const auto env_cap16 = tqllm::ds41_parse_host_tier_env("16");
+        const auto env_cap05 = tqllm::ds41_parse_host_tier_env("0.5");
+        check(tqllm::ds41_effective_host_tier_bytes(110 * GB, 128 * GB, 180 * GB, 180 * GB, 1, 1, 0, env_off, false, true) == 0,
+              "effective_host_tier: TQLLM_HOST_TIER=off disables tier");
+        check(tqllm::ds41_effective_host_tier_bytes(110 * GB, 128 * GB, 180 * GB, 180 * GB, 1, 1, 0, env_auto, true, true) == 0,
+              "effective_host_tier: WSL auto disables tier");
+        check(tqllm::ds41_effective_host_tier_bytes(110 * GB, 128 * GB, 180 * GB, 180 * GB, 1, 1, 0, env_auto, false, false) == 0,
+              "effective_host_tier: cpu_threads=0 disables tier CPU lane");
+        check(tqllm::ds41_effective_host_tier_bytes(110 * GB, 128 * GB, 180 * GB, 180 * GB, 1, 1, 0, env_cap05, false, true, 512 * MB) == 0,
+              "effective_host_tier: 512 MiB cap minus 512 MiB Engram reserve predicts no viable tier");
+        check(tqllm::ds41_effective_host_tier_bytes(110 * GB, 128 * GB, 180 * GB, 180 * GB, 1, 1, 4 * GB, env_cap05, false, true) == 0,
+              "effective_host_tier: cap below min_bytes predicts no viable tier");
+        const uint64_t cap16 = tqllm::ds41_effective_host_tier_bytes(110 * GB, 128 * GB, 100 * GB, 100 * GB, 1, 1, 0, env_cap16, false, true);
+        check(cap16 == 16 * GB, "effective_host_tier: explicit CapGiB respected");
+        const uint64_t auto100 = tqllm::ds41_effective_host_tier_bytes(110 * GB, 128 * GB, 100 * GB, 100 * GB, 1, 1, 0, env_auto, false, true);
+        const uint64_t auto180 = tqllm::ds41_effective_host_tier_bytes(110 * GB, 128 * GB, 180 * GB, 180 * GB, 1, 1, 0, env_auto, false, true);
+        const uint64_t auto180_full = tqllm::ds41_effective_host_tier_bytes(120 * GB, 128 * GB, 180 * GB, 180 * GB, 1, 1, 0, env_auto, false, true);
+        const uint64_t auto180_nodio = tqllm::ds41_effective_host_tier_bytes(120 * GB, 128 * GB, 180 * GB, 180 * GB, 1, 1, 0, env_auto, false, true, 0, /*direct_io_supported=*/false);
+        check(auto100 >= 75 * GB && auto100 <= 77 * GB && auto180 == 105 * GB && auto180_full == 112 * GB + 512 * MB &&
+              auto180_nodio == 96 * GB,
+              "effective_host_tier: auto caps at 60% when model<=RAM, 88% with direct I/O and 75% without direct I/O when model>RAM");
+
+        check(!tqllm::ds41_target_cpu_lane_effective(true, false, 180 * GB, 30 * GB, 0, false),
+              "cpu_lane_effective: disabled host tier disables even untiled CPU lane");
+        check(!tqllm::ds41_target_cpu_lane_effective(false, false, 100 * GB, 30 * GB, 64 * GB, false),
+              "cpu_lane_effective: unsupported target stays false");
+        check(tqllm::ds41_target_cpu_lane_effective(true, false, 100 * GB, 30 * GB, auto100, false),
+              "cpu_lane_effective: untiled target (e.g. EXL3) is enabled when host tier is active");
+        check(!tqllm::ds41_target_cpu_lane_effective(false, true, 100 * GB, 35 * GB, auto100, false),
+              "cpu_lane_effective: tileable full-RAM high-VRAM GGUF stays tiled (CPU-lane off)");
+        check(tqllm::ds41_target_cpu_lane_effective(false, true, 100 * GB, 20 * GB, auto100, false),
+              "cpu_lane_effective: tileable GGUF with <25% VRAM coverage enables untiled CPU-lane");
+        check(tqllm::ds41_target_cpu_lane_effective(false, true, 100 * GB, 35 * GB, auto100, /*model_exceeds_ram=*/true),
+              "cpu_lane_effective: tileable full-RAM rank of a >RAM model enables untiled CPU-lane");
+        check(tqllm::ds41_target_cpu_lane_effective(false, true, 100 * GB, 35 * GB, cap16, false),
+              "cpu_lane_effective: tileable GGUF capped to 16 GiB becomes partial-RAM and enables CPU-lane");
+        check(tqllm::ds41_target_cpu_lane_effective(false, true, 180 * GB, 35 * GB, auto180, true),
+              "cpu_lane_effective: tileable partial-RAM GGUF (<85% combined RAM+VRAM) enables untiled CPU-lane");
+    }
 }
 }  // namespace
 
@@ -902,6 +1309,7 @@ int main() {
     test_tail_hot_across_windows();
     test_slot_weights();
     test_adaptive_heat_policy();
+    test_coexec_partitioners();
     if (failures) return 1;
     std::puts("ds41_plan: ok");
     return 0;

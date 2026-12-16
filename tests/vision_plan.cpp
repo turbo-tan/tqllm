@@ -42,6 +42,48 @@ int main() {
     const VisionShape s{1024, 512, 14, 896, 2, 1024};
     const auto c = vision_buffers(s, 64);
     ok(c.f == size_t(64) * 1024 * 4 && c.h == size_t(64) * 4096 * 2, "ff below the hidden size: hidden-wide buffers");
+
+    // DeepSeek-V4.1 vision grid planner and buffer sizing (deepseek41v: patch=14, merge=3, max_tok=1024, min_px=295936)
+    ok(ds41_round_half_even(0.5) == 0 && ds41_round_half_even(1.5) == 2 &&
+       ds41_round_half_even(2.5) == 2 && ds41_round_half_even(3.5) == 4 &&
+       ds41_round_half_even(2.4) == 2 && ds41_round_half_even(2.6) == 3,
+       "ds41 half-to-even rounding matches Python round()");
+    ok(ds41_image_token_count(672, 672, 14, 3) == 274 &&
+       ds41_image_token_count(13 * 42, 2 * 42, 14, 3) == 41,
+       "ds41 token count: [start] + ny*(nx + newline) + [end]");
+    int bw = 0, bh = 0;
+    ds41_plan_image_grid(672, 672, 14, 3, 1024, 295936, bw, bh);
+    ok(bw == 672 && bh == 672 && ds41_image_token_count(bh, bw, 14, 3) == 274,
+       "ds41 672x672 grid: 48x48 patches, 16x16 merged, 274 tokens");
+    ds41_plan_image_grid(100, 100, 14, 3, 1024, 295936, bw, bh);
+    ok(bw == bh && int64_t(bw) * bh >= 295936 && (bw % 14) == 0 && (bh % 14) == 0 &&
+       ds41_image_token_count(bh, bw, 14, 3) <= 1024,
+       "ds41 small image upscales to min_pixels within max_tokens");
+    ds41_plan_image_grid(4000, 3000, 14, 3, 1024, 295936, bw, bh);
+    const int big_tok = ds41_image_token_count(bh, bw, 14, 3);
+    ok(big_tok <= 1024 && big_tok > 800 && (bw % 14) == 0 && (bh % 14) == 0 && bw <= 4000 && bh <= 3000,
+       "ds41 large 4000x3000 image downscales cleanly under 1024 tokens");
+    ds41_plan_image_grid(4000, 100, 14, 3, 1024, 295936, bw, bh);
+    ok(bw >= 14 && bh >= 14 && bw > bh && ds41_image_token_count(bh, bw, 14, 3) <= 1024,
+       "ds41 extreme aspect ratio stays valid within max_tokens");
+    ds41_plan_image_grid(700, 700, 14, 3, 1024, 295936, bw, bh);
+    ok(bw == 700 && bh == 700 && ds41_image_token_count(bh, bw, 14, 3) == 308,
+       "ds41 non-multiple-of-3 patches ceil-divide into 17x17 merged tokens");
+    const Ds41VisionShape ds_sh{1024, 2816, 14, 5120, 3, 1024};
+    const auto ds_b = ds41_vision_buffers(ds_sh, 96, 93);
+    ok(ds_b.total() == ds_b.cols + ds_b.pos + ds_b.x + ds_b.t + ds_b.qkv + ds_b.a + ds_b.g + ds_b.u +
+                       ds_b.h + ds_b.s + ds_b.out,
+       "ds41 buffer total is the sum of all device buffers");
+    ok(ds41_vision_encode_need(ds_sh, 96, 93) == ds_b.total() + 2 * ds_b.out + kVisionMarginBytes,
+       "ds41 need includes buffers, output copies, and margin");
+    ok(ds41_vision_encode_need(ds_sh, 0, 0) == kVisionMarginBytes, "ds41 empty image needs only the margin");
+    ok(ds41_vision_encode_need(ds_sh, 96, 93) >= ds41_vision_encode_need(ds_sh, 48, 48),
+       "ds41 need grows monotonically with patch grid");
+    // Large dimensions / extreme aspect ratios stay overflow-safe in int64 arithmetic.
+    ds41_plan_image_grid(60000, 60000, 14, 3, 1024, 295936, bw, bh);
+    ok(bw >= 14 && bh >= 14 && ds41_image_token_count(bh, bw, 14, 3) <= 1024,
+       "ds41 60000x60000 image plans safely without 32-bit pixel overflow");
+
     if (fails) std::printf("vision_plan: %d FAILED\n", fails);
     return fails ? 1 : 0;
 }

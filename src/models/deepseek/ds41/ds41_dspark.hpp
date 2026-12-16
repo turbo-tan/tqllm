@@ -8,6 +8,7 @@
 #include "ds41_dspark_config.hpp"
 #include "ds41_cuda_impl.hpp"
 #include "graph_capture.hpp"
+#include "host_tier_cpu_exec.hpp"
 #include "moe_cpu_pool.hpp"
 #include "moe_kernels.cuh"
 
@@ -54,8 +55,13 @@ public:
     ~Ds41Dspark() noexcept;
 
     size_t kv_device_bytes() const { return ctx_kv_.pool ? ctx_kv_.pool->bytes(KvTier::device) : 0; }
-    bool cpu_experts_enabled() const { return cpu_pool_ != nullptr; }
-    size_t cpu_experts_bytes() const { return cpu_pool_ ? cpu_pool_->bytes() : 0; }
+    bool cpu_experts_enabled() const { return cpu_pool_ != nullptr || !cpu_x3_layers_.empty(); }
+    // True when GPU-resident untiled DSpark expert stacks use a format whose grouped matvec reads the global tiled flag.
+    bool has_tileable_gpu_experts() const;
+    size_t cpu_experts_bytes() const;
+    void set_shared_cpu_exec(HostTierCpuExec * exec) noexcept {
+        shared_cpu_exec_ = (exec && exec->hidden() == cfg_.hidden && exec->ff() == cfg_.ff_exp) ? exec : nullptr;
+    }
     int ring_cap() const { return ring_cap_; }
     int max_draft_slots() const { return cfg_.max_slots(); }
     void set_policy(const DsparkSpecPolicy & p) { policy_ = p; }
@@ -197,10 +203,48 @@ private:
     int * pinned_toks_ = nullptr;     // [B + 1]
     float * pinned_confs_ = nullptr;  // [B]
 
-    // Optional CPU-offloaded routed experts (pageable host RAM via MoeCpuPool, zero VRAM / zero pinned-RAM pressure).
+    // Optional CPU-offloaded routed experts (pageable host RAM: MoeCpuPool for K-quant/MXFP4, HostTierCpuExec for GGML_X3).
     std::unique_ptr<MoeCpuPool> cpu_pool_;
     int * cpu_dev_ = nullptr;
     tqllm_cuda::MoeCpuLink cpu_link_{};
+    struct CpuX3Layer {
+        HostTierCpuLayerDesc desc{};
+        size_t stride = 0;
+        std::vector<char> blocks;
+        bool mlocked = false;
+        CpuX3Layer() = default;
+        CpuX3Layer(const CpuX3Layer &) = delete;
+        CpuX3Layer & operator=(const CpuX3Layer &) = delete;
+        CpuX3Layer(CpuX3Layer && o) noexcept
+            : desc(o.desc), stride(o.stride), blocks(std::move(o.blocks)), mlocked(o.mlocked) {
+            o.mlocked = false;
+        }
+        CpuX3Layer & operator=(CpuX3Layer && o) noexcept {
+            if (this != &o) {
+                unlock();
+                desc = o.desc;
+                stride = o.stride;
+                blocks = std::move(o.blocks);
+                mlocked = o.mlocked;
+                o.mlocked = false;
+            }
+            return *this;
+        }
+        ~CpuX3Layer() noexcept { unlock(); }
+        void unlock() noexcept;
+    };
+    struct EventFree {
+        void operator()(cudaEvent_t e) const noexcept { if (e) (void) cudaEventDestroy(e); }
+    };
+    std::vector<CpuX3Layer> cpu_x3_layers_;
+    HostTierCpuExec * shared_cpu_exec_ = nullptr;
+    std::unique_ptr<HostTierCpuExec> owned_cpu_exec_;
+    int * pinned_cpu_exp_ids_ = nullptr;
+    __half * pinned_cpu_x_ = nullptr;
+    uint16_t * pinned_cpu_out_ = nullptr;
+    std::vector<float> cpu_x_f32_;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> cpu_route_ev_;
+    HostTierCpuExec * active_cpu_exec();
 
     // Declared last so graph execs are destroyed before device memory_ and cpu_pool_.
     GraphSlot graph_trunk_[2];        // indexed by need_conf (0 / 1)

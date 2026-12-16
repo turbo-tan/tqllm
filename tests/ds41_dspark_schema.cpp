@@ -289,6 +289,7 @@ int main(int argc, char ** argv) {
             const uint64_t E = uint64_t(g.num("dflash.expert_count"));
             auto rb = [](uint32_t t, uint64_t cols) -> uint64_t {
                 if (t == GGML_MXFP4) return (cols / 32) * 17;
+                if (t == GGML_NVFP4) return (cols / 64) * 36;
                 if (t == GGML_Q8_0) return (cols / 32) * 34;
                 if (t == GGML_Q4_K) return (cols / 256) * 144;
                 return cols * 2;
@@ -305,8 +306,21 @@ int main(int argc, char ** argv) {
         };
         GgufFile ok = make_mock_dspark(target, false, true);
         set_exact_exp_bytes(ok, GGML_MXFP4, GGML_MXFP4, GGML_MXFP4);
-        check(ds41_dspark_cpu_offload_supported(ok) && ds41_dspark_split_info(ok).cpu_offload_supported,
-              "accepts valid MXFP4 DSpark checkpoint for CPU offload");
+        const auto ok_info = ds41_dspark_split_info(ok);
+        check(ds41_dspark_cpu_offload_supported(ok) && ok_info.cpu_offload_supported &&
+              ok_info.routed_expert_types == std::vector<uint32_t>{GGML_MXFP4},
+              "accepts valid MXFP4 DSpark checkpoint for CPU offload and records routed expert types");
+
+        // GGML NVFP4 (type 40): CPU-offloadable via cpu_kquant, records GGML_NVFP4 so CUDA planner checks GPU support.
+        Ds41Config tnv = target;
+        tnv.hidden = 128;
+        tnv.ff_exp = 64;
+        GgufFile ok_nv = make_mock_dspark(tnv, false, true);
+        set_exact_exp_bytes(ok_nv, GGML_NVFP4, GGML_NVFP4, GGML_NVFP4);
+        const auto nv_info = ds41_dspark_split_info(ok_nv);
+        check(ds41_dspark_cpu_offload_supported(ok_nv) && nv_info.cpu_offload_supported &&
+              nv_info.routed_expert_types == std::vector<uint32_t>{GGML_NVFP4},
+              "accepts valid GGML NVFP4 DSpark checkpoint and records GGML_NVFP4 in routed_expert_types");
 
         // Rejects K-quant with F=32 (not a multiple of 256).
         GgufFile bad_align = make_mock_dspark(target, false, true);
@@ -318,10 +332,44 @@ int main(int argc, char ** argv) {
         set_exact_exp_bytes(bad_mismatch, GGML_Q8_0, GGML_MXFP4, GGML_MXFP4);
         check(!ds41_dspark_cpu_offload_supported(bad_mismatch), "rejects mismatched gate/up row widths for CPU offload");
 
-        // Rejects non-CPU-supported format (X3).
+        // Rejects non-uniform / unbacked X3 (missing uniform_slices / read_slice_body).
         GgufFile bad_x3 = make_mock_dspark(target, true, true);
         set_exact_exp_bytes(bad_x3, GGML_X3, GGML_X3, GGML_X3);
-        check(!ds41_dspark_cpu_offload_supported(bad_x3), "rejects X3 DSpark checkpoint for CPU offload");
+        check(!ds41_dspark_cpu_offload_supported(bad_x3), "rejects unbacked X3 DSpark checkpoint for CPU offload");
+
+        // Accepts uniform GGML_X3 mul1 stack with valid 128-aligned shapes and read_slice_body.
+        Ds41Config tx3 = target;
+        tx3.hidden = 256;
+        tx3.ff_exp = 128;
+        GgufFile ok_x3 = make_mock_dspark(tx3, true, true);
+        const uint64_t kh = 4, E = 8;
+        const uint64_t gu_body = (128u / 16u) * (256u / 16u) * (8u * kh) * 2u + (128u + 256u) * 2u;
+        const uint64_t dn_body = (256u / 16u) * (128u / 16u) * (8u * kh) * 2u + (256u + 128u) * 2u;
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            for (const auto & [suf, body] : std::vector<std::pair<std::string, uint64_t>>{
+                     {"ffn_gate_exps.weight", gu_body},
+                     {"ffn_up_exps.weight", gu_body},
+                     {"ffn_down_exps.weight", dn_body}}) {
+                auto & ten = ok_x3.tensors[p + suf];
+                ten.type = GGML_X3;
+                ten.bytes = (body + 20u) * E;  // sizeof(X3Record) == 20
+                ten.uniform_slices = true;
+                ten.read_slice_body = [](uint64_t, char *, size_t, bool) {};
+            }
+        }
+        check(ds41_dspark_cpu_x3_supported(ok_x3) && ds41_dspark_cpu_offload_supported(ok_x3) &&
+                  ds41_dspark_split_info(ok_x3).cpu_offload_supported,
+              "accepts uniform GGML_X3 mul1 DSpark checkpoint for CPU offload");
+        // Rejects B * K > HostTierCpuExec::kMaxAssign (128).
+        GgufFile bad_x3_asg = ok_x3;
+        bad_x3_asg.kv["dflash.expert_count"].num = 64.0;
+        bad_x3_asg.kv["dflash.expert_used_count"].num = 32.0;  // 5 * 32 = 160 > 128
+        check(!ds41_dspark_cpu_x3_supported(bad_x3_asg),
+              "rejects GGML_X3 DSpark checkpoint with block_size * n_used > 128");
+        ok_x3.tensors["blk.1.ffn_down_exps.weight"].uniform_slices = false;
+        check(!ds41_dspark_cpu_x3_supported(ok_x3) && !ds41_dspark_cpu_offload_supported(ok_x3),
+              "rejects non-uniform GGML_X3 DSpark checkpoint for CPU offload");
 
         // Rejects oversized hidden (> 8192).
         GgufFile bad_dim = ok;

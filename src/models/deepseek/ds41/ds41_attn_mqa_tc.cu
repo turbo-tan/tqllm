@@ -609,7 +609,7 @@ bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const v
                                    bool ckv_fp4, bool swa_fp16, const int * d_pos, int T) {
     const bool aligned16 = (reinterpret_cast<uintptr_t>(swa_ring) & 15) == 0 &&
                            (!ckv_cache || (reinterpret_cast<uintptr_t>(ckv_cache) & 15) == 0);
-    if (!ckv_fp4 || D != kTcDim || nh < kTcHeads || T < 1 || T > 8 || (T > 1 && d_pos) ||
+    if (!ckv_fp4 || D != kTcDim || nh < kTcHeads || T < 1 || T > 8 ||
         split_k < 2 || split_k > 32 || pos0 < 0 || pos0 > INT_MAX - T ||
         win <= 0 || ring_cap < win || ring_cap < T || ring_cap > INT_MAX / 2 || max_topk < 0 ||
         !aligned16 || !tqllm::has_mma_m16n8())

@@ -16,7 +16,7 @@ constexpr int kDsparkTileK = 16;
 
 // Bidirectional draft attention for B queries at positions anchor_pos + t (t in 0..B-1).
 // Each query attends to:
-//   - context keys [max(0, anchor_pos + t - win + 1), anchor_pos) in ctx_ring[k % ring_cap]
+//   - all min(anchor_pos, win) context keys [max(0, anchor_pos - win), anchor_pos) in ctx_ring[k % ring_cap]
 //   - all B block keys blk_kv[0..B-1] (bidirectional inside the draft block)
 //   - learned per-head attention sink sinks[h]
 template <int ELEMS_PER_LANE>
@@ -31,8 +31,7 @@ __global__ void k_dspark_swa_attn(const float * __restrict__ q, const float * __
     const int h = blockIdx.x * kDsparkWarps + warp;
     const int t = blockIdx.y;
     const int ap = anchor_pos_dev ? *anchor_pos_dev : anchor_pos;
-    const int pos = ap + t;
-    const int ctx_lo = max(0, pos - win + 1);
+    const int ctx_lo = max(0, ap - win);
     const int n_ctx = max(0, ap - ctx_lo);
     const int n_total = n_ctx + B;
     const int n_elems = D >> 5;

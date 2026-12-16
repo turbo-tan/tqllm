@@ -95,6 +95,10 @@ struct GgufTensor {
     // one slice of the last dimension (an expert of a routed bank), rows dequantised to F32 (a per-layer token
     // embedding read 16 rows a token), and one read of the stored bytes so the page cache holds them (bytes read).
     std::function<std::vector<char>(uint64_t)> make_slice;
+    // Direct zero-copy slice body read into caller buffer (e.g. X3 trellis+suh+svh for HostExpertTier),
+    // optionally dropping OS page-cache pages after reading.
+    std::function<void(uint64_t, char *, size_t, bool)> read_slice_body;
+    bool uniform_slices = false;  // true when every slice has identical layout/codec (e.g. uniform X3 mul1 stack)
     std::function<void(const std::vector<uint64_t> &, float *)> gather;
     std::function<size_t(int)> warm;
     std::function<void()> release;  // drop the stored ranges behind a built tensor

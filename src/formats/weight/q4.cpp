@@ -8,13 +8,35 @@
 #include "weight_format.hpp"
 #include "debug.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
 namespace tqllm::formats {
+template <class Repack>
+inline bool pack_fixed_blocks(const char * raw, size_t raw_bytes, int rows, int cols,
+                              void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                              int col_align, int blk_elems, size_t raw_blk, size_t w_blk, size_t aux_blk,
+                              uint32_t out_id, const WeightFormat * out_fmt, Mat & out, Repack && repack) {
+    if (!raw || !dst_p || !dst_aux || rows <= 0 || cols <= 0 || (cols % col_align) != 0) return false;
+    const int64_t nb = int64_t(rows) * int64_t(cols) / blk_elems;
+    const size_t max_blk = std::max({raw_blk, w_blk, aux_blk});
+    if (nb <= 0 || max_blk == 0 || size_t(nb) > std::numeric_limits<size_t>::max() / max_blk) return false;
+    if (raw_bytes != size_t(nb) * raw_blk || dst_bytes != size_t(nb) * w_blk || aux_bytes != size_t(nb) * aux_blk)
+        return false;
+    const auto * src = reinterpret_cast<const uint8_t *>(raw);
+    auto * w = static_cast<uint8_t *>(dst_p);
+    auto * a = static_cast<uint8_t *>(dst_aux);
+    for (int64_t b = 0; b < nb; ++b)
+        repack(src + size_t(b) * raw_blk, w + size_t(b) * w_blk, a + size_t(b) * aux_blk);
+    out = {dst_p, out_id, rows, cols, dst_aux, out_fmt};
+    return true;
+}
+
 namespace {
 // Grouped-expert entry points of the u4h kernel family. `fmt` is the family index
 // (0 u4h, 1 k4, 2 k3, 4 iq3, 5 iq3x, 6 k5, 7 k6, 8-12 UD types, 13 iq4n, 14 iq4l, 15 i8h) --
@@ -201,17 +223,34 @@ struct IQ3_XXS final : WeightFormat {
     explicit IQ3_XXS(const WeightFormat * f) : iq3x(f) {}
     const char * name() const override { return "IQ3_XXS"; }
     Basis basis() const override { return Basis::Plain; }
+    const WeightFormat * runtime_expert_format() const override { return iq3x; }
+    int expert_kernel_id() const override { return iq3x->expert_kernel_id(); }
+    int gemm_f32_id() const override { return iq3x->gemm_f32_id(); }
+    size_t row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? iq3x->row_bytes(cols) : 0; }
+    size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? iq3x->aux_row_bytes(cols) : 0; }
+    bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
+    static void repack_block(const uint8_t * blk, uint8_t * w, uint8_t * r) {
+        for (int ib = 0; ib < 8; ++ib) {
+            std::memcpy(w + ib * 12, blk + 2 + ib * 8, 8);
+            std::memcpy(w + ib * 12 + 8, blk + 66 + ib * 4, 4);
+        }
+        std::memcpy(r, blk, 2);
+        r[2] = 0;
+        r[3] = 0;
+    }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
+                   void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                   Mat & out) const override {
+        return pack_fixed_blocks(raw, raw_bytes, rows, cols, dst_p, dst_bytes, dst_aux, aux_bytes,
+                                 256, 256, 98u, 96u, 4u, ID_IQ3X, iq3x, out, repack_block);
+    }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 256) throw std::runtime_error("IQ3_XXS needs a multiple of 256 columns");
         const int64_t nb = int64_t(rows) * cols / 256;
         std::vector<uint8_t> w3(size_t(nb) * 96), rec(size_t(nb) * 4, 0);
         tqllm::parallel_blocks(nb, [&](int64_t b) {
-            const auto * blk = reinterpret_cast<const uint8_t *>(raw.data()) + b * 98;
-            for (int ib = 0; ib < 8; ++ib) {
-                std::memcpy(w3.data() + b * 96 + ib * 12, blk + 2 + ib * 8, 8);
-                std::memcpy(w3.data() + b * 96 + ib * 12 + 8, blk + 66 + ib * 4, 4);
-            }
-            std::memcpy(rec.data() + b * 4, blk, 2);
+            repack_block(reinterpret_cast<const uint8_t *>(raw.data()) + b * 98, w3.data() + b * 96, rec.data() + b * 4);
         });
         const void * p = up(w3.data(), w3.size());
         const void * a = up(rec.data(), rec.size());
@@ -300,19 +339,36 @@ struct IQ3_S final : WeightFormat {
     explicit IQ3_S(const WeightFormat * f) : iq3(f) {}
     const char * name() const override { return "IQ3_S"; }
     Basis basis() const override { return Basis::Plain; }
+    const WeightFormat * runtime_expert_format() const override { return iq3; }
+    int expert_kernel_id() const override { return iq3->expert_kernel_id(); }
+    int gemm_f32_id() const override { return iq3->gemm_f32_id(); }
+    size_t row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? iq3->row_bytes(cols) : 0; }
+    size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? iq3->aux_row_bytes(cols) : 0; }
+    bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
+    static void repack_block(const uint8_t * blk, uint8_t * w, uint8_t * r) {
+        for (int ib = 0; ib < 8; ++ib) {
+            std::memcpy(w + ib * 12, blk + 2 + ib * 8, 8);
+            std::memcpy(w + ib * 12 + 8, blk + 74 + ib * 4, 4);
+        }
+        std::memcpy(r, blk, 2);
+        std::memcpy(r + 2, blk + 66, 8);
+        std::memcpy(r + 10, blk + 106, 4);
+        r[14] = 0;
+        r[15] = 0;
+    }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
+                   void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                   Mat & out) const override {
+        return pack_fixed_blocks(raw, raw_bytes, rows, cols, dst_p, dst_bytes, dst_aux, aux_bytes,
+                                 256, 256, 110u, 96u, 16u, ID_IQ3, iq3, out, repack_block);
+    }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 256) throw std::runtime_error("IQ3_S needs a multiple of 256 columns");
         const int64_t nb = int64_t(rows) * cols / 256;
         std::vector<uint8_t> w3(size_t(nb) * 96), rec(size_t(nb) * 16, 0);
         tqllm::parallel_blocks(nb, [&](int64_t b) {
-            const auto * blk = reinterpret_cast<const uint8_t *>(raw.data()) + b * 110;
-            for (int ib = 0; ib < 8; ++ib) {
-                std::memcpy(w3.data() + b * 96 + ib * 12, blk + 2 + ib * 8, 8);
-                std::memcpy(w3.data() + b * 96 + ib * 12 + 8, blk + 74 + ib * 4, 4);
-            }
-            std::memcpy(rec.data() + b * 16, blk, 2);
-            std::memcpy(rec.data() + b * 16 + 2, blk + 66, 8);
-            std::memcpy(rec.data() + b * 16 + 10, blk + 106, 4);
+            repack_block(reinterpret_cast<const uint8_t *>(raw.data()) + b * 110, w3.data() + b * 96, rec.data() + b * 16);
         });
         const void * p = up(w3.data(), w3.size());
         const void * a = up(rec.data(), rec.size());
@@ -527,6 +583,43 @@ struct NVFP4G final : WeightFormat {
     explicit NVFP4G(const WeightFormat * f) : nvf4(f) {}
     const char * name() const override { return "NVFP4G"; }
     Basis basis() const override { return Basis::Plain; }
+    const WeightFormat * runtime_expert_format() const override { return nvf4; }
+    int expert_kernel_id() const override { return nvf4->expert_kernel_id(); }
+    int gemm_f32_id() const override { return nvf4->gemm_f32_id(); }
+    size_t row_bytes(int cols) const override { return (cols > 0 && (cols % 128) == 0) ? nvf4->row_bytes(cols) : 0; }
+    size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 128) == 0) ? nvf4->aux_row_bytes(cols) : 0; }
+    bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
+    static bool repack_row(const uint8_t * row, int nb, int cols, uint8_t * wr, uint8_t * ar) {
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t * blk = row + b * 76;
+            if (b && std::memcmp(blk, row, 4) != 0) return false;
+            std::memcpy(ar + b * 8, blk + 4, 8);
+            std::memcpy(wr + b * 64, blk + 12, 64);
+        }
+        std::memcpy(ar + cols / 16, row, 4);
+        return true;
+    }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
+                   void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                   Mat & out) const override {
+        if (!raw || !dst_p || !dst_aux || rows <= 0 || cols <= 0 || (cols % 128) != 0) return false;
+        const int nb = cols / 128;
+        const size_t ab = size_t(cols) / 16 + 4;
+        if (raw_bytes != size_t(rows) * size_t(nb) * 76u ||
+            dst_bytes != size_t(rows) * size_t(cols) / 2u ||
+            aux_bytes != size_t(rows) * ab) return false;
+        const auto * src = reinterpret_cast<const uint8_t *>(raw);
+        auto * w = static_cast<uint8_t *>(dst_p);
+        auto * a = static_cast<uint8_t *>(dst_aux);
+        for (int r = 0; r < rows; ++r) {
+            if (!repack_row(src + size_t(r) * size_t(nb) * 76u, nb, cols,
+                            w + size_t(r) * size_t(cols) / 2u, a + size_t(r) * ab))
+                return false;
+        }
+        out = {dst_p, ID_NVF4, rows, cols, dst_aux, nvf4};
+        return true;
+    }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 128) throw std::runtime_error("NVFP4G needs a multiple of 128 columns");
         const int nb = cols / 128;
@@ -535,15 +628,9 @@ struct NVFP4G final : WeightFormat {
         std::vector<uint8_t> w(size_t(rows) * cols / 2), a(size_t(rows) * ab);
         std::atomic<bool> mixed{false};
         tqllm::parallel_blocks(rows, [&](int64_t r) {
-            const auto * row = reinterpret_cast<const uint8_t *>(raw.data()) + r * int64_t(nb) * 76;
-            uint8_t * ar = a.data() + size_t(r) * ab;
-            for (int b = 0; b < nb; ++b) {
-                const uint8_t * blk = row + b * 76;
-                if (b && std::memcmp(blk, row, 4) != 0) mixed = true;
-                std::memcpy(ar + b * 8, blk + 4, 8);
-                std::memcpy(w.data() + (size_t(r) * nb + b) * 64, blk + 12, 64);
-            }
-            std::memcpy(ar + cols / 16, row, 4);
+            if (!repack_row(reinterpret_cast<const uint8_t *>(raw.data()) + r * int64_t(nb) * 76, nb, cols,
+                            w.data() + size_t(r) * size_t(cols) / 2, a.data() + size_t(r) * ab))
+                mixed = true;
         });
         if (mixed) throw std::runtime_error("NVFP4G: a row has more than one global scale");
         const void * p = up(w.data(), w.size());
@@ -564,6 +651,26 @@ struct IQ4_NL final : WeightFormat {
     explicit IQ4_NL(const WeightFormat * f) : iq4l(f) {}
     const char * name() const override { return "IQ4_NL"; }
     Basis basis() const override { return Basis::Plain; }
+    const WeightFormat * runtime_expert_format() const override { return iq4l; }
+    int expert_kernel_id() const override { return iq4l->expert_kernel_id(); }
+    int gemm_f32_id() const override { return iq4l->gemm_f32_id(); }
+    // IQ4L native layout applies only when cols % 128 == 0; narrower matrices fall back to Q8_0 in load().
+    size_t row_bytes(int cols) const override { return (cols > 0 && (cols % 128) == 0) ? iq4l->row_bytes(cols) : 0; }
+    size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 128) == 0) ? iq4l->aux_row_bytes(cols) : 0; }
+    bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
+    static void repack_block(const uint8_t * blk, uint8_t * w, uint8_t * d) {
+        std::memcpy(d, blk, 2);
+        const uint8_t * qs = blk + 2;
+        auto q = [&](int e) { return e < 16 ? qs[e] & 0xF : qs[e - 16] >> 4; };
+        for (int j = 0; j < 16; ++j) w[j] = uint8_t(q(2 * j) | (q(2 * j + 1) << 4));
+    }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
+                   void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                   Mat & out) const override {
+        return pack_fixed_blocks(raw, raw_bytes, rows, cols, dst_p, dst_bytes, dst_aux, aux_bytes,
+                                 128, 32, 18u, 16u, 2u, ID_IQ4L, iq4l, out, repack_block);
+    }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 128) {  // the IQ4L kernels need 128-column rows: the same values as Q8_0 (block scale x int8 table value)
             if (cols % 32) throw std::runtime_error("IQ4_NL needs a multiple of 32 columns");
@@ -585,11 +692,8 @@ struct IQ4_NL final : WeightFormat {
         std::vector<uint8_t> w(size_t(nb) * 16);
         std::vector<uint16_t> d(static_cast<size_t>(nb));
         tqllm::parallel_blocks(nb, [&](int64_t b) {
-            const auto * blk = reinterpret_cast<const uint8_t *>(raw.data()) + b * 18;
-            std::memcpy(&d[size_t(b)], blk, 2);
-            const uint8_t * qs = blk + 2;
-            auto q = [&](int e) { return e < 16 ? qs[e] & 0xF : qs[e - 16] >> 4; };
-            for (int j = 0; j < 16; ++j) w[size_t(b) * 16 + j] = uint8_t(q(2 * j) | (q(2 * j + 1) << 4));
+            repack_block(reinterpret_cast<const uint8_t *>(raw.data()) + b * 18,
+                         w.data() + size_t(b) * 16, reinterpret_cast<uint8_t *>(&d[size_t(b)]));
         });
         const void * p = up(w.data(), w.size());
         const void * a = up(d.data(), d.size() * 2);
@@ -609,19 +713,35 @@ struct IQ4_XS final : WeightFormat {
     explicit IQ4_XS(const WeightFormat * f) : iq4n(f) {}
     const char * name() const override { return "IQ4_XS"; }
     Basis basis() const override { return Basis::Plain; }
+    const WeightFormat * runtime_expert_format() const override { return iq4n; }
+    int expert_kernel_id() const override { return iq4n->expert_kernel_id(); }
+    int gemm_f32_id() const override { return iq4n->gemm_f32_id(); }
+    size_t row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? iq4n->row_bytes(cols) : 0; }
+    size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? iq4n->aux_row_bytes(cols) : 0; }
+    bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
+    static void repack_block(const uint8_t * blk, uint8_t * w, uint8_t * r) {
+        std::memcpy(r, blk, 8);
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t * qs = blk + 8 + ib * 16;
+            auto q = [&](int e) { return e < 16 ? qs[e] & 0xF : qs[e - 16] >> 4; };
+            for (int j = 0; j < 16; ++j) w[ib * 16 + j] = uint8_t(q(2 * j) | (q(2 * j + 1) << 4));
+        }
+    }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
+                   void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                   Mat & out) const override {
+        return pack_fixed_blocks(raw, raw_bytes, rows, cols, dst_p, dst_bytes, dst_aux, aux_bytes,
+                                 256, 256, 136u, 128u, 8u, ID_IQ4N, iq4n, out, repack_block);
+    }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 256) throw std::runtime_error("IQ4_XS needs a multiple of 256 columns");
         const int64_t nb = int64_t(rows) * cols / 256;
         // natural nibble order for the split-K kernel; the record stays as stored
         std::vector<uint8_t> w(size_t(nb) * 128), rec(size_t(nb) * 8);
         tqllm::parallel_blocks(nb, [&](int64_t b) {
-            const auto * blk = reinterpret_cast<const uint8_t *>(raw.data()) + b * 136;
-            std::memcpy(rec.data() + b * 8, blk, 8);
-            for (int ib = 0; ib < 8; ++ib) {
-                const uint8_t * qs = blk + 8 + ib * 16;
-                auto q = [&](int e) { return e < 16 ? qs[e] & 0xF : qs[e - 16] >> 4; };
-                for (int j = 0; j < 16; ++j) w[size_t(b) * 128 + ib * 16 + j] = uint8_t(q(2 * j) | (q(2 * j + 1) << 4));
-            }
+            repack_block(reinterpret_cast<const uint8_t *>(raw.data()) + b * 136,
+                         w.data() + size_t(b) * 128, rec.data() + b * 8);
         });
         const void * p = up(w.data(), w.size());
         const void * a = up(rec.data(), rec.size());
@@ -640,6 +760,7 @@ struct IQ4_XS final : WeightFormat {
 // scales, FP16 d): 3.6 bpw on the device. Matvec / dequant: the u4h kernels with FMT 2.
 struct K3 final : WeightFormat {
     int max_exact_cols() const override { return 64; }
+    int expert_kernel_id() const override { return 2; }
     const char * name() const override { return "K3"; }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                      const int * counts, const int * groups, int capacity, int experts,
@@ -705,23 +826,41 @@ struct Q3_K final : WeightFormat {
     explicit Q3_K(const WeightFormat * f) : k3(f) {}
     const char * name() const override { return "Q3_K"; }
     Basis basis() const override { return Basis::Plain; }
+    const WeightFormat * runtime_expert_format() const override { return k3; }
+    int expert_kernel_id() const override { return k3->expert_kernel_id(); }
+    int gemm_f32_id() const override { return k3->gemm_f32_id(); }
+    size_t row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? k3->row_bytes(cols) : 0; }
+    size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? k3->aux_row_bytes(cols) : 0; }
+    bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
+    static void repack_block(const uint8_t * blk, uint8_t * w3, uint8_t * r) {
+        std::memset(w3, 0, 96);
+        q3k_scales(blk + 96, reinterpret_cast<int8_t *>(r));
+        std::memcpy(r + 16, blk + 108, 2);
+        r[18] = 0;
+        r[19] = 0;
+        for (int e = 0; e < 256; ++e) {
+            const int n = e / 128, j = (e % 128) / 32, w = e % 32;
+            const int code = ((blk[32 + 32 * n + w] >> (2 * j)) & 3) | (((blk[w] >> (4 * n + j)) & 1) << 2);
+            // code = Q3_K value + 4 (high bit set means value 0..3, clear means -4..-1)
+            uint8_t * o = w3 + (e / 32) * 12;  // the 32-weight block's L0, L1, H words
+            const int g = (e % 32) / 16, ei = e % 16, u = ei / 4, jj = ei % 4;
+            o[g * 4 + jj] |= uint8_t((code & 3) << (2 * u));
+            o[8 + jj] |= uint8_t((code >> 2) << (u + 4 * g));
+        }
+    }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
+                   void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                   Mat & out) const override {
+        return pack_fixed_blocks(raw, raw_bytes, rows, cols, dst_p, dst_bytes, dst_aux, aux_bytes,
+                                 256, 256, 110u, 96u, 20u, ID_K3, k3, out, repack_block);
+    }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 256) throw std::runtime_error("Q3_K needs a multiple of 256 columns");
         const int64_t nb = int64_t(rows) * cols / 256;
         std::vector<uint8_t> w3(size_t(nb) * 96, 0), rec(size_t(nb) * 20, 0);
         tqllm::parallel_blocks(nb, [&](int64_t b) {
-            const auto * blk = reinterpret_cast<const uint8_t *>(raw.data()) + b * 110;
-            q3k_scales(blk + 96, reinterpret_cast<int8_t *>(rec.data() + b * 20));
-            std::memcpy(rec.data() + b * 20 + 16, blk + 108, 2);
-            for (int e = 0; e < 256; ++e) {
-                const int n = e / 128, j = (e % 128) / 32, w = e % 32;
-                const int code = ((blk[32 + 32 * n + w] >> (2 * j)) & 3) | (((blk[w] >> (4 * n + j)) & 1) << 2);
-                // code = Q3_K value + 4 (high bit set means value 0..3, clear means -4..-1)
-                uint8_t * o = w3.data() + b * 96 + (e / 32) * 12;  // the 32-weight block's L0, L1, H words
-                const int g = (e % 32) / 16, ei = e % 16, u = ei / 4, jj = ei % 4;
-                o[g * 4 + jj] |= uint8_t((code & 3) << (2 * u));
-                o[8 + jj] |= uint8_t((code >> 2) << (u + 4 * g));
-            }
+            repack_block(reinterpret_cast<const uint8_t *>(raw.data()) + b * 110, w3.data() + b * 96, rec.data() + b * 20);
         });
         const void * p = up(w3.data(), w3.size());
         const void * a = up(rec.data(), rec.size());
@@ -846,6 +985,19 @@ struct Q4_K final : WeightFormat {
     explicit Q4_K(const WeightFormat * c) : k4(c) {}
     const char * name() const override { return "Q4_K"; }
     Basis basis() const override { return Basis::Plain; }
+    const WeightFormat * runtime_expert_format() const override { return k4; }
+    int expert_kernel_id() const override { return k4->expert_kernel_id(); }
+    int gemm_f32_id() const override { return k4->gemm_f32_id(); }
+    size_t row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? k4->row_bytes(cols) : 0; }
+    size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? k4->aux_row_bytes(cols) : 0; }
+    bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
+                   void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                   Mat & out) const override {
+        return pack_fixed_blocks(raw, raw_bytes, rows, cols, dst_p, dst_bytes, dst_aux, aux_bytes,
+                                 256, 256, 144u, 128u, 16u, ID_K4, k4, out, tqllm::kpack::q4k);
+    }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 256) throw std::runtime_error("Q4_K needs a multiple of 256 columns");
         const int64_t nb = int64_t(rows) * cols / 256;
@@ -927,6 +1079,19 @@ struct Q6_K final : WeightFormat {
     explicit Q6_K(const WeightFormat * c) : k6(c) {}
     const char * name() const override { return "Q6_K"; }
     Basis basis() const override { return Basis::Plain; }
+    const WeightFormat * runtime_expert_format() const override { return k6; }
+    int expert_kernel_id() const override { return k6->expert_kernel_id(); }
+    int gemm_f32_id() const override { return k6->gemm_f32_id(); }
+    size_t row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? k6->row_bytes(cols) : 0; }
+    size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? k6->aux_row_bytes(cols) : 0; }
+    bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
+                   void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                   Mat & out) const override {
+        return pack_fixed_blocks(raw, raw_bytes, rows, cols, dst_p, dst_bytes, dst_aux, aux_bytes,
+                                 256, 256, 210u, 192u, 20u, ID_K6, k6, out, tqllm::kpack::q6k);
+    }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 256) throw std::runtime_error("Q6_K needs a multiple of 256 columns");
         const int64_t nb = int64_t(rows) * cols / 256;
@@ -1254,6 +1419,19 @@ struct Q5_K final : WeightFormat {
     explicit Q5_K(const WeightFormat * c) : k5(c) {}
     const char * name() const override { return "Q5_K"; }
     Basis basis() const override { return Basis::Plain; }
+    const WeightFormat * runtime_expert_format() const override { return k5; }
+    int expert_kernel_id() const override { return k5->expert_kernel_id(); }
+    int gemm_f32_id() const override { return k5->gemm_f32_id(); }
+    size_t row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? k5->row_bytes(cols) : 0; }
+    size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? k5->aux_row_bytes(cols) : 0; }
+    bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
+                   void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                   Mat & out) const override {
+        return pack_fixed_blocks(raw, raw_bytes, rows, cols, dst_p, dst_bytes, dst_aux, aux_bytes,
+                                 256, 256, 176u, 160u, 16u, ID_K5, k5, out, tqllm::kpack::q5k);
+    }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 256) throw std::runtime_error("Q5_K needs a multiple of 256 columns");
         const int64_t nb = int64_t(rows) * cols / 256;
@@ -1356,10 +1534,12 @@ struct UdqLoader final : WeightFormat {
         : fmt(f), nm(n), id(i), gguf_type(t), block_bytes(bb), bpb(b), rb(r) {}
     const char * name() const override { return nm; }
     Basis basis() const override { return Basis::Plain; }
+    const WeightFormat * runtime_expert_format() const override { return fmt; }
     int expert_kernel_id() const override { return fmt->expert_kernel_id(); }
+    int gemm_f32_id() const override { return fmt->gemm_f32_id(); }
     int pair_matvec_id(bool & tiled) const override { tiled = true; return id; }
-    size_t row_bytes(int cols) const override { return fmt->row_bytes(cols); }
-    size_t aux_row_bytes(int cols) const override { return fmt->aux_row_bytes(cols); }
+    size_t row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? fmt->row_bytes(cols) : 0; }
+    size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 256) == 0) ? fmt->aux_row_bytes(cols) : 0; }
     void repack_block(const uint8_t * blk, uint8_t * o, uint8_t * r) const {
         switch (gguf_type) {
             case 16:  // IQ2_XXS: d, qs[64] (8 bytes per 32)
@@ -1415,22 +1595,9 @@ struct UdqLoader final : WeightFormat {
     bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
                    void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
                    Mat & out) const override {
-        if (!raw || !dst_p || !dst_aux || rows <= 0 || cols <= 0 || cols % 256) return false;
-        const int64_t nb = int64_t(rows) * cols / 256;
-        const size_t need_raw = size_t(nb) * size_t(block_bytes);
-        const size_t need_w = size_t(nb) * 8 * size_t(bpb);
-        const size_t need_r = size_t(nb) * size_t(rb);
-        if (raw_bytes != need_raw || dst_bytes != need_w || aux_bytes != need_r) return false;
-        const auto * src = reinterpret_cast<const uint8_t *>(raw);
-        auto * w = static_cast<uint8_t *>(dst_p);
-        auto * rec = static_cast<uint8_t *>(dst_aux);
-        for (int64_t b = 0; b < nb; ++b) {
-            repack_block(src + size_t(b) * size_t(block_bytes),
-                         w + size_t(b) * 8 * size_t(bpb),
-                         rec + size_t(b) * size_t(rb));
-        }
-        out = {dst_p, id, rows, cols, dst_aux, fmt};
-        return true;
+        return pack_fixed_blocks(raw, raw_bytes, rows, cols, dst_p, dst_bytes, dst_aux, aux_bytes,
+                                 256, 256, size_t(block_bytes), 8u * size_t(bpb), size_t(rb), id, fmt, out,
+                                 [&](const uint8_t * s, uint8_t * w, uint8_t * r) { repack_block(s, w, r); });
     }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         if (cols % 256) throw std::runtime_error(std::string(nm) + " needs a multiple of 256 columns");

@@ -34,12 +34,16 @@ last split rank alongside `output.weight` and layers 37-39; only the last rank o
 `--split layer` mode all ranks must pass the same `-md` value. Its VRAM footprint and lowest tapped layer are accounted
 for automatically by `--split layer`, and confidence truncation is configured via `TQLLM_DS41_DSPARK_CONF` (`auto` =
 0.65 on partial-VRAM expert banks / 0.25 on full-VRAM banks, `0` / `off` = accept all slots, or explicit `0..1`).
-Routed experts of the target model support IQ1_S, IQ2_XXS, and streamed uniform EXL3 (`GGML_X3`) banks (or F32 / MXFP4
-for a whole layer); another type is refused at load. An EXL3 checkpoint folder can serve both the target model and its
+Routed experts of the target model load via the shared WeightFormat capability path: all banked GGUF formats with
+`load_into` + grouped expert kernels (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`,
+`IQ4_XS`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `MXFP4`, `NVFP4G`), streamed uniform EXL3 (`GGML_X3`) banks,
+or `F32` / mixed `F32`+`MXFP4` layers; unsupported types are refused at load. An EXL3 checkpoint folder can serve both the target model and its
 bundled `mtp.0..2` DSpark drafter (`--model <folder> -md <folder>`), reading `ngram_embedding.safetensors` row by row
 on demand and streaming cold experts through the elastic pinned host tier. Neither the GGUF nor EXL3 CUDA path has a
 bit-exact reference path yet (GGUF routed experts run int8-activation MMQ, and EXL3 weights use quantized trellis kernels),
-so `--exact on` logs that this engine has no exact path. Vision is outside this milestone.
+so `--exact on` logs that this engine has no exact path. Vision is supported via `--mmproj <mmproj-BF16.gguf>`
+(`clip.projector_type = deepseek41v`, 32-layer ViT + 3x3 aligner on rank 0, Engram `DEAD` masking and content-keyed
+prompt reuse across `--split layer` ranks).
 Chunked and incremental inference can round differently. The CUDA engine has not passed the release coherence gate.
 
 When a long prompt needs more memory than is free, the prefill lends expert banks: lent layers compute on a small

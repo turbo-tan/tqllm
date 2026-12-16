@@ -88,6 +88,25 @@ struct Q8e final : I8Common {
     const char * name() const override { return "Q8E"; }
     int u4h_id() const override { return 18; }
     size_t aux_row_bytes(int cols) const override { return size_t(cols) / 32 * sizeof(__half); }
+    bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
+                   void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                   Mat & out) const override {
+        if (!raw || !dst_p || !dst_aux || rows <= 0 || cols <= 0 || (cols % 32) != 0) return false;
+        const int64_t nb = int64_t(rows) * int64_t(cols) / 32;
+        if (raw_bytes != size_t(nb) * 34u || dst_bytes != size_t(nb) * 32u || aux_bytes != size_t(nb) * 2u)
+            return false;
+        auto * q = static_cast<char *>(dst_p);
+        auto * sc = static_cast<char *>(dst_aux);
+        for (int64_t b = 0; b < nb; ++b) {
+            const char * blk = raw + size_t(b) * 34u;
+            std::memcpy(sc + size_t(b) * 2u, blk, 2);
+            std::memcpy(q + size_t(b) * 32u, blk + 2, 32);
+        }
+        out = {dst_p, ID_Q8E, rows, cols, dst_aux, this};
+        return true;
+    }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
         const int64_t nb = int64_t(rows) * cols / 32;
         if (cols % 32 || raw.size() != size_t(nb) * 34) throw std::invalid_argument("Q8E: invalid matrix shape or byte count");

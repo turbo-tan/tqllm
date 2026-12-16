@@ -112,7 +112,7 @@ def read_trace(path):
             layer, pos, tokens, cap, requested, misses, size = unpack(file, ROUTE)
             count = tokens * top_k
             if not (lo <= layer < hi and (cap == 0 or top_k <= cap <= experts)
-                    and 0 < count <= (4 << 20) and (prefill or tokens == 1)
+                    and 0 < count <= (4 << 20) and tokens >= 1
                     and 0 <= misses <= requested <= count and bool(misses) == bool(size)
                     and (cap or not misses)):
                 raise ValueError("invalid route record")
@@ -315,17 +315,138 @@ def print_tables(header, layers):
     return mismatches
 
 
+def simulate_decode_capacity(layer_routes, cap, seed_slots=(), policy="opt"):
+    """Simulate decode-round cache misses at capacity `cap` for `opt` (Belady) or `lru`."""
+    if cap <= 0 or not layer_routes:
+        return 0
+    rounds = [tuple(dict.fromkeys(r.ids)) for r in layer_routes]
+    res = set(e for e in seed_slots if e >= 0)
+    if len(res) > cap:
+        res = set(list(seed_slots)[:cap])
+    # Precompute next-use round index per expert for Belady OPT.
+    next_use = {}
+    if policy == "opt":
+        for idx in range(len(rounds) - 1, -1, -1):
+            for e in rounds[idx]:
+                next_use.setdefault(e, []).append(idx)
+    age = {e: i for i, e in enumerate(res)}
+    clock = len(res)
+    misses = 0
+    for idx, req in enumerate(rounds):
+        needed = set(req)
+        if policy == "opt":
+            for e in needed:
+                stk = next_use.get(e)
+                if stk and stk[-1] == idx:
+                    stk.pop()
+        missing = [e for e in req if e not in res]
+        misses += len(missing)
+        for e in missing:
+            if len(res) >= cap:
+                cands = [x for x in res if x not in needed]
+                if not cands:
+                    cands = list(res)
+                if policy == "opt":
+                    victim = max(cands, key=lambda x: (next_use[x][-1] if next_use.get(x) else 10**9, -age.get(x, 0), x))
+                else:
+                    victim = min(cands, key=lambda x: (age.get(x, 0), x))
+                res.remove(victim)
+                age.pop(victim, None)
+            res.add(e)
+            clock += 1
+            age[e] = clock
+        for e in req:
+            clock += 1
+            age[e] = clock
+    return misses
+
+
+def working_set_report(trace_list, caps=(80, 90, 100, 120, 140, 160, 180)):
+    """Compute exact prefill working-set union U, window overlap, and OPT/LRU decode miss curves."""
+    by_layer_pf = {}
+    by_layer_dec = {}
+    by_layer_seed = {}
+    by_layer_block = {}
+    for header, records in trace_list:
+        for rec in records:
+            if isinstance(rec, Seed):
+                by_layer_seed.setdefault(rec.layer, rec.slots)
+                if rec.block:
+                    by_layer_block[rec.layer] = rec.block
+            elif rec.prefill:
+                by_layer_pf.setdefault(rec.layer, []).append(rec)
+                if rec.misses and rec.bytes:
+                    by_layer_block.setdefault(rec.layer, rec.bytes // rec.misses)
+            else:
+                by_layer_dec.setdefault(rec.layer, []).append(rec)
+                if rec.misses and rec.bytes:
+                    by_layer_block.setdefault(rec.layer, rec.bytes // rec.misses)
+
+    all_layers = sorted(set(by_layer_pf) | set(by_layer_dec) | set(by_layer_seed))
+    print("\n## Working-set union U and decode miss curves (Phase 0)")
+    print("\n| Layer | Block B | PF windows | PF union U (exp) | PF union U (MB) | W0&W1 overlap | Dec rounds | Dec union (exp) | Dec in PF U | Obs dec misses |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    tot_pf_u_exp = 0
+    tot_pf_u_bytes = 0
+    tot_w0 = 0
+    tot_w1 = 0
+    tot_overlap = 0
+    tot_dec_u_exp = 0
+    tot_dec_in_pf = 0
+    tot_obs_dec_misses = 0
+    for l in all_layers:
+        blk = by_layer_block.get(l, 0)
+        pfs = by_layer_pf.get(l, [])
+        decs = by_layer_dec.get(l, [])
+        pf_sets = [set(r.ids) for r in pfs]
+        pf_u = set().union(*pf_sets) if pf_sets else set()
+        ov = len(pf_sets[0] & pf_sets[1]) if len(pf_sets) >= 2 else 0
+        if len(pf_sets) >= 1:
+            tot_w0 += len(pf_sets[0])
+        if len(pf_sets) >= 2:
+            tot_w1 += len(pf_sets[1])
+        dec_u = set().union(*(set(r.ids) for r in decs)) if decs else set()
+        dec_in_pf = len(dec_u & pf_u)
+        obs_m = sum(r.misses for r in decs)
+        tot_pf_u_exp += len(pf_u)
+        tot_pf_u_bytes += len(pf_u) * blk
+        tot_overlap += ov
+        tot_dec_u_exp += len(dec_u)
+        tot_dec_in_pf += dec_in_pf
+        tot_obs_dec_misses += obs_m
+        print(f"| {l} | {blk} | {len(pfs)} | {len(pf_u)} | {len(pf_u) * blk / 1e6:.1f} | {ov} | "
+              f"{len(decs)} | {len(dec_u)} | {dec_in_pf} | {obs_m} |")
+    print(f"| **all** | - | - | **{tot_pf_u_exp}** | **{tot_pf_u_bytes / 1e6:.1f}** ({tot_pf_u_bytes / 1e9:.2f} GB) | "
+          f"**{tot_overlap}** (W0={tot_w0}, W1={tot_w1}) | - | **{tot_dec_u_exp}** | **{tot_dec_in_pf}** | **{tot_obs_dec_misses}** |")
+
+    if any(by_layer_dec.values()):
+        print("\n### Decode miss curves across capacities (seeded from observed prefill end vs cold)")
+        print("\n| Cap (slots/layer) | Belady OPT (seeded) | LRU (seeded) | Belady OPT (cold) | LRU (cold) |")
+        print("|---:|---:|---:|---:|---:|")
+        for cap in caps:
+            opt_s = sum(simulate_decode_capacity(by_layer_dec.get(l, []), cap, by_layer_seed.get(l, ()), "opt") for l in all_layers)
+            lru_s = sum(simulate_decode_capacity(by_layer_dec.get(l, []), cap, by_layer_seed.get(l, ()), "lru") for l in all_layers)
+            opt_c = sum(simulate_decode_capacity(by_layer_dec.get(l, []), cap, (), "opt") for l in all_layers)
+            lru_c = sum(simulate_decode_capacity(by_layer_dec.get(l, []), cap, (), "lru") for l in all_layers)
+            print(f"| {cap} | {opt_s} | {lru_s} | {opt_c} | {lru_c} |")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("traces", nargs="+", help="per-rank trace files")
     parser.add_argument("--check-current", action="store_true", help="fail if any current-policy replay differs")
+    parser.add_argument("--working-set", action="store_true", help="print Phase 0 working-set union U and OPT/LRU miss curves")
     args = parser.parse_args()
     mismatch = 0
+    loaded = []
     try:
         for path in args.traces:
             header, records = read_trace(path)
+            loaded.append((header, records))
             print(f"## {path}")
             mismatch += print_tables(header, analyze(header, records))
+        if args.working_set:
+            working_set_report(loaded)
     except (OSError, ValueError) as error:
         print(f"route replay: {error}", file=sys.stderr)
         return 2

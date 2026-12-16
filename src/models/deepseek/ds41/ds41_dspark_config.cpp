@@ -2,9 +2,12 @@
 #include "ds41_plan.hpp"
 
 #include "cpu_kquant.hpp"
+#include "cpu_x3.hpp"
 #include "debug.hpp"
 #include "hf_folder.hpp"
+#include "host_tier_cpu_exec.hpp"
 #include "moe_cpu_link.hpp"
+#include "x3_record.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -56,7 +59,45 @@ GgufFile ds41_open_dspark(const std::string & path) {
     return gguf_open(path);
 }
 
+bool ds41_dspark_cpu_x3_supported(const GgufFile & g) {
+    // Honour explicit debug disable (TQLLM_DEBUG=moe_cpu_threads:0) consistently in both planner and loader.
+    if (debug_on("moe_cpu_threads") && debug_int("moe_cpu_threads") <= 0) return false;
+    int n_layer = 0, hidden = 0, ff_exp = 0, n_experts = 0, n_used = 0, block_size = 0;
+    if (!read_int_in(g, "dflash.block_count", 1, 64, n_layer)) return false;
+    if (!read_int_in(g, "dflash.embedding_length", 1, cpu::kMoeCpuMaxHidden, hidden)) return false;
+    const char * ff_key = g.has("dflash.expert_feed_forward_length")
+                              ? "dflash.expert_feed_forward_length"
+                              : "dflash.feed_forward_length";
+    if (!read_int_in(g, ff_key, 1, cpu::kMoeCpuMaxFf, ff_exp)) return false;
+    if (!read_int_in(g, "dflash.expert_count", 1, 1024, n_experts)) return false;
+    if (!read_int_in(g, "dflash.expert_used_count", 1, std::min(64, n_experts), n_used)) return false;
+    if (!read_int_in(g, "dflash.block_size", 2, std::min(kDs41VerifyMax - 1, HostTierCpuExec::kMaxTokens), block_size))
+        return false;
+    if ((hidden % 128) != 0 || (ff_exp % 128) != 0) return false;
+    if (int64_t(block_size) * int64_t(n_used) > int64_t(HostTierCpuExec::kMaxAssign)) return false;
+
+    for (int l = 0; l < n_layer; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const auto ig = g.tensors.find(p + "ffn_gate_exps.weight");
+        const auto iu = g.tensors.find(p + "ffn_up_exps.weight");
+        const auto id = g.tensors.find(p + "ffn_down_exps.weight");
+        if (ig == g.tensors.end() || iu == g.tensors.end() || id == g.tensors.end()) return false;
+        const auto check_x3 = [&](const GgufTensor & t, int rows, int cols) {
+            if (t.type != GGML_X3 || !t.uniform_slices || !t.read_slice_body) return false;
+            if ((t.bytes % uint64_t(n_experts)) != 0) return false;
+            const uint64_t slice_b = t.bytes / uint64_t(n_experts);
+            if (slice_b <= sizeof(X3Record)) return false;
+            return cpu::x3_body_kh(rows, cols, size_t(slice_b - sizeof(X3Record))) > 0;
+        };
+        if (!check_x3(ig->second, ff_exp, hidden) || !check_x3(iu->second, ff_exp, hidden) ||
+            !check_x3(id->second, hidden, ff_exp))
+            return false;
+    }
+    return true;
+}
+
 bool ds41_dspark_cpu_offload_supported(const GgufFile & g) {
+    if (ds41_dspark_cpu_x3_supported(g)) return true;
     // Honour explicit debug disable (TQLLM_DEBUG=moe_cpu_threads:0) consistently in both planner and loader.
     if (debug_on("moe_cpu_threads") && debug_int("moe_cpu_threads") <= 0) return false;
     int n_layer = 0, hidden = 0, ff_exp = 0, n_experts = 0, n_used = 0, block_size = 0;
@@ -105,7 +146,12 @@ Ds41DsparkSplitInfo ds41_dspark_split_info(const GgufFile & g) {
         if (t.bytes > std::numeric_limits<size_t>::max() - kHeadroom - total)
             throw std::runtime_error("deepseek41 dspark: tensor byte size overflow");
         total += size_t(t.bytes);
-        if (name.find("_exps.weight") != std::string::npos) routed += size_t(t.bytes);
+        if (name.find("_exps.weight") != std::string::npos) {
+            routed += size_t(t.bytes);
+            if (std::find(info.routed_expert_types.begin(), info.routed_expert_types.end(), t.type) ==
+                info.routed_expert_types.end())
+                info.routed_expert_types.push_back(t.type);
+        }
     }
     // Headroom for context KV rings, block scratch, and alignment padding.
     info.vram_bytes = total + kHeadroom;

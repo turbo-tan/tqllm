@@ -1,0 +1,615 @@
+#include "host_tier_cpu_exec.hpp"
+#include "cpu_iq.hpp"
+#include "gguf.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
+
+using namespace tqllm;
+
+namespace {
+
+uint32_t g_rng = 0x1234567u;
+uint32_t lcg() { g_rng = g_rng * 1664525u + 1013904223u; return g_rng; }
+
+uint16_t f32_to_fp16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const int32_t exp = int32_t((u >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t mant = (u >> 13) & 0x3FFu;
+    if (exp <= 0) return uint16_t(sign);
+    if (exp >= 31) return uint16_t(sign | 0x7C00u);
+    return uint16_t(sign | (uint32_t(exp) << 10) | mant);
+}
+
+void check(bool cond, const std::string & msg) {
+    if (!cond) throw std::runtime_error("host_tier_cpu_exec FAIL: " + msg);
+}
+
+std::vector<char> make_x3_expert(int H, int F, int kh) {
+    auto make_proj = [&](int rows, int cols) {
+        const size_t tb = size_t(rows / 16) * size_t(cols / 16) * size_t(8 * kh) * 2u;
+        const size_t total = tb + (size_t(rows) + size_t(cols)) * 2u;
+        std::vector<char> out(total);
+        auto * p16 = reinterpret_cast<uint16_t *>(out.data());
+        for (size_t i = 0; i < tb / 2u; ++i) p16[i] = uint16_t(lcg() >> 16);
+        for (size_t i = tb / 2u; i < total / 2u; ++i)
+            p16[i] = f32_to_fp16(0.25f + float(lcg() & 255u) * (0.5f / 255.0f));
+        return out;
+    };
+    const auto g = make_proj(F, H), u = make_proj(F, H), d = make_proj(H, F);
+    std::vector<char> blk;
+    blk.reserve(g.size() + u.size() + d.size());
+    blk.insert(blk.end(), g.begin(), g.end());
+    blk.insert(blk.end(), u.begin(), u.end());
+    blk.insert(blk.end(), d.begin(), d.end());
+    return blk;
+}
+
+void test_supports() {
+    constexpr int H = 512, F = 256;
+    const size_t x3_gu = size_t(F / 16) * size_t(H / 16) * 48u * 2u + (size_t(F) + size_t(H)) * 2u;
+    const size_t x3_dn = size_t(H / 16) * size_t(F / 16) * 48u * 2u + (size_t(H) + size_t(F)) * 2u;
+    HostTierCpuLayerDesc d_x3{GGML_X3, GGML_X3, GGML_X3, {x3_gu, 0, x3_gu, 0, x3_dn, 0}, 7.0f};
+    check(HostTierCpuExec::supports_layer(d_x3, H, F), "supports GGML_X3");
+
+    HostTierCpuLayerDesc d_bad_iq{GGML_IQ1_S, GGML_IQ1_S, GGML_IQ1_S, {1024, 0, 1024, 0, 1024, 0}, 0.0f};
+    check(!HostTierCpuExec::supports_layer(d_bad_iq, H, F), "rejects GGML_IQ1_S with mismatched piece sizes");
+    HostTierCpuLayerDesc d_f16{GGML_F16, GGML_F16, GGML_F16, {size_t(F) * H * 2, 0, size_t(F) * H * 2, 0, size_t(H) * F * 2, 0}, 0.0f};
+    check(!HostTierCpuExec::supports_layer(d_f16, H, F), "rejects unsupported GGML_F16");
+
+    const size_t q8_gu = size_t(cpu::kq_row_bytes(GGML_Q8_0, H)) * size_t(F);
+    const size_t q8_dn = size_t(cpu::kq_row_bytes(GGML_Q8_0, F)) * size_t(H);
+    HostTierCpuLayerDesc d_q8{GGML_Q8_0, GGML_Q8_0, GGML_Q8_0, {q8_gu, 0, q8_gu, 0, q8_dn, 0}, 0.0f};
+    check(HostTierCpuExec::supports_layer(d_q8, H, F), "supports GGML_Q8_0");
+
+    const size_t k4_gw = size_t(cpu::kq_row_bytes(cpu::kK4, H)) * size_t(F);
+    const size_t k4_ga = size_t(cpu::kq_aux_row_bytes(cpu::kK4, H)) * size_t(F);
+    const size_t k6_dw = size_t(cpu::kq_row_bytes(cpu::kK6, F)) * size_t(H);
+    const size_t k6_da = size_t(cpu::kq_aux_row_bytes(cpu::kK6, F)) * size_t(H);
+    HostTierCpuLayerDesc d_mix{GGML_Q4_K, GGML_Q4_K, GGML_Q6_K, {k4_gw, k4_ga, k4_gw, k4_ga, k6_dw, k6_da}, 0.0f};
+    check(HostTierCpuExec::supports_layer(d_mix, H, F), "supports mixed native K4/K6 bank layout");
+
+    // All 12 IQ/Q2_K/Q3_K/NVFP4G + Q8_0/MXFP4 split bank layouts must be accepted with exact piece sizes.
+    auto bank_sizes = [](uint32_t ty, int rows, int cols, size_t & wb, size_t & ab) {
+        if (ty == GGML_Q8_0) {
+            wb = size_t(cpu::kq_row_bytes(cpu::kQ8e, cols)) * size_t(rows);
+            ab = size_t(cpu::kq_aux_row_bytes(cpu::kQ8e, cols)) * size_t(rows);
+        } else if (ty == GGML_MXFP4) {
+            wb = size_t(cpu::kq_row_bytes(cpu::kMxfp4Split, cols)) * size_t(rows);
+            ab = size_t(cpu::kq_aux_row_bytes(cpu::kMxfp4Split, cols)) * size_t(rows);
+        } else if (ty == GGML_Q4_K || ty == GGML_Q5_K || ty == GGML_Q6_K) {
+            const uint32_t kt = ty == GGML_Q4_K ? cpu::kK4 : ty == GGML_Q5_K ? cpu::kK5 : cpu::kK6;
+            wb = size_t(cpu::kq_row_bytes(kt, cols)) * size_t(rows);
+            ab = size_t(cpu::kq_aux_row_bytes(kt, cols)) * size_t(rows);
+        } else {
+            wb = size_t(cpu::iq_bank_row_bytes(ty, cols)) * size_t(rows);
+            ab = size_t(cpu::iq_bank_aux_row_bytes(ty, cols)) * size_t(rows);
+        }
+    };
+    const uint32_t all_bank_types[] = {
+        GGML_Q8_0, GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K,
+        GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ3_XXS, GGML_IQ1_S, GGML_IQ4_NL,
+        GGML_IQ3_S, GGML_IQ2_S, GGML_IQ4_XS, GGML_IQ1_M, GGML_MXFP4, GGML_NVFP4G,
+    };
+    for (uint32_t ty : all_bank_types) {
+        size_t gw = 0, ga = 0, dw = 0, da = 0;
+        bank_sizes(ty, F, H, gw, ga);
+        bank_sizes(ty, H, F, dw, da);
+        HostTierCpuLayerDesc d{ty, ty, ty, {gw, ga, gw, ga, dw, da}, 0.0f};
+        check(HostTierCpuExec::supports_layer(d, H, F), "supports bank layout for type " + std::to_string(ty));
+    }
+}
+
+void test_x3_multithread_dedup(int kh) {
+    constexpr int H = 512, F = 256, N_TOK = 4, N_EXP = 3;
+    const size_t gu_b = size_t(F / 16) * size_t(H / 16) * size_t(8 * kh) * 2u + (size_t(F) + size_t(H)) * 2u;
+    const size_t dn_b = size_t(H / 16) * size_t(F / 16) * size_t(8 * kh) * 2u + (size_t(H) + size_t(F)) * 2u;
+    HostTierCpuLayerDesc desc{GGML_X3, GGML_X3, GGML_X3, {gu_b, 0, gu_b, 0, dn_b, 0}, 7.0f};
+
+    std::vector<std::vector<char>> exps;
+    for (int e = 0; e < N_EXP; ++e) exps.push_back(make_x3_expert(H, F, kh));
+
+    std::vector<float> x(size_t(N_TOK) * size_t(H));
+    for (float & v : x) v = float(int(lcg() & 511u) - 256) * 0.005f;
+
+    // 7 assignments across 4 tokens sharing 3 experts, written to non-contiguous out_rows
+    std::vector<HostTierCpuAssignment> asgs = {
+        {0, 0, 2, exps[2].data()},
+        {0, 1, 0, exps[0].data()},
+        {1, 2, 2, exps[2].data()},
+        {1, 3, 1, exps[1].data()},
+        {2, 4, 0, exps[0].data()},
+        {3, 5, 2, exps[2].data()},
+        {3, 6, 1, exps[1].data()},
+    };
+
+    HostTierCpuExec exec1(H, F, 1);
+    HostTierCpuExec exec4(H, F, 4);
+    check(exec4.hidden() == H && exec4.ff() == F, "hidden()/ff() accessors match constructor");
+    std::vector<uint16_t> out1(asgs.size() * size_t(H), 0xA5A5u);
+    std::vector<uint16_t> out4(asgs.size() * size_t(H), 0x5A5Au);
+    exec1.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out1.data());
+    exec4.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out4.data());
+    // K-slice count depends on thread count for KH in {4,5,6}, so FP32 reduction order can differ by ~1e-6 rel_rms;
+    // KH outside {4,5,6} uses identical K order across thread counts and must be bit-identical.
+    auto bf2f = [](uint16_t b) {
+        const uint32_t u = uint32_t(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    double err2 = 0.0, ref2 = 0.0;
+    for (size_t i = 0; i < out1.size(); ++i) {
+        if (kh < 4 || kh > 6) {
+            check(out1[i] == out4[i], "X3 4-thread run is bit-identical to 1-thread run for KH=" + std::to_string(kh));
+        } else {
+            const double a = bf2f(out1[i]), b = bf2f(out4[i]);
+            err2 += (a - b) * (a - b);
+            ref2 += a * a;
+        }
+    }
+    if (kh >= 4 && kh <= 6) {
+        const double rel_rms = std::sqrt(err2 / std::max(1e-12, ref2));
+        check(rel_rms < 1e-3, "X3 4-thread run matches 1-thread run within FP32 K-slice tolerance for KH=" + std::to_string(kh));
+    }
+    // Verify park() + wake produces identical output.
+    exec4.park();
+    std::vector<uint16_t> out4_park(asgs.size() * size_t(H), 0x3C3Cu);
+    exec4.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out4_park.data());
+    check(out4_park == out4, "X3 4-thread run after park() is bit-identical");
+
+    // Batch invariance: running a single assignment alone matches its row in the multi-token batch.
+    for (size_t i = 0; i < asgs.size(); ++i) {
+        HostTierCpuAssignment solo = asgs[i];
+        solo.out_row = 0;
+        std::vector<uint16_t> ys(size_t(H), 0);
+        exec4.run(desc, x.data(), N_TOK, &solo, 1, ys.data());
+        for (int c = 0; c < H; ++c) {
+            const uint16_t a = ys[size_t(c)], b = out4[i * size_t(H) + size_t(c)];
+            // Float32 summation order is identical per token -> bit-identical.
+            check(a == b, "X3 batch invariance bit-identical for assignment " + std::to_string(i));
+        }
+    }
+}
+
+void test_q8_multithread() {
+    constexpr int H = 256, F = 256, N_TOK = 2;
+    const size_t gu_b = size_t(cpu::kq_row_bytes(GGML_Q8_0, H)) * size_t(F);
+    const size_t dn_b = size_t(cpu::kq_row_bytes(GGML_Q8_0, F)) * size_t(H);
+    HostTierCpuLayerDesc desc{GGML_Q8_0, GGML_Q8_0, GGML_Q8_0, {gu_b, 0, gu_b, 0, dn_b, 0}, 0.0f};
+    std::vector<char> blk(2 * gu_b + dn_b, 0);
+    // Fill valid Q8_0 blocks (2-byte fp16 scale + 32 int8 weights)
+    for (size_t off = 0; off + 34 <= blk.size(); off += 34) {
+        const uint16_t sc = f32_to_fp16(0.05f);
+        std::memcpy(blk.data() + off, &sc, 2);
+        for (int j = 0; j < 32; ++j) blk[off + 2 + size_t(j)] = char(int(lcg() & 31u) - 16);
+    }
+    std::vector<float> x(size_t(N_TOK) * size_t(H));
+    for (float & v : x) v = float(int(lcg() & 255u) - 128) * 0.01f;
+    HostTierCpuAssignment asgs[2] = {{0, 0, 5, blk.data()}, {1, 1, 5, blk.data()}};
+    HostTierCpuExec exec1(H, F, 1), exec4(H, F, 4);
+    std::vector<uint16_t> o1(2 * size_t(H), 0), o4(2 * size_t(H), 0);
+    exec1.run(desc, x.data(), N_TOK, asgs, 2, o1.data());
+    exec4.run(desc, x.data(), N_TOK, asgs, 2, o4.data());
+    check(o1 == o4, "Q8_0 4-thread run is bit-identical to 1-thread run");
+}
+
+void test_f16_to_f32() {
+    // 11 elements (> 8 to cover both AVX/F16C vector body and scalar tail): +0, -0, +1, -2.5, subnormal, +inf, -inf, NaN, normals
+    const uint16_t in[11] = {0x0000u, 0x8000u, 0x3C00u, 0xC100u, 0x0001u, 0x7C00u, 0xFC00u, 0x7E00u, 0x3800u, 0xBC00u, 0x0400u};
+    float out[11] = {};
+    HostTierCpuExec::f16_to_f32(in, out, 11);
+    check(out[0] == 0.0f && !std::signbit(out[0]), "f16_to_f32 +0");
+    check(out[1] == 0.0f && std::signbit(out[1]), "f16_to_f32 -0");
+    check(out[2] == 1.0f && out[3] == -2.5f, "f16_to_f32 normal values");
+    check(std::fabs(out[4] - std::ldexp(1.0f, -24)) < 1e-12f, "f16_to_f32 min subnormal");
+    check(std::isinf(out[5]) && out[5] > 0.0f && std::isinf(out[6]) && out[6] < 0.0f, "f16_to_f32 +/-inf");
+    check(std::isnan(out[7]), "f16_to_f32 NaN");
+    check(out[8] == 0.5f && out[9] == -1.0f && std::fabs(out[10] - std::ldexp(1.0f, -14)) < 1e-10f, "f16_to_f32 tail");
+}
+
+void test_x3_prefill_chunk_multibatch() {
+    // 48 tokens x 4 assignments = 192 flat assignments (> 128 kslice scratch batch cap) across 6 experts.
+    constexpr int H = 512, F = 256, N_TOK = 48, N_EXP = 6, K = 4;
+    const int kh = 6;
+    const size_t gu_b = size_t(F / 16) * size_t(H / 16) * size_t(8 * kh) * 2u + (size_t(F) + size_t(H)) * 2u;
+    const size_t dn_b = size_t(H / 16) * size_t(F / 16) * size_t(8 * kh) * 2u + (size_t(H) + size_t(F)) * 2u;
+    HostTierCpuLayerDesc desc{GGML_X3, GGML_X3, GGML_X3, {gu_b, 0, gu_b, 0, dn_b, 0}, 7.0f};
+    std::vector<std::vector<char>> exps;
+    for (int e = 0; e < N_EXP; ++e) exps.push_back(make_x3_expert(H, F, kh));
+    std::vector<float> x(size_t(N_TOK) * size_t(H));
+    for (float & v : x) v = float(int(lcg() & 511u) - 256) * 0.004f;
+    std::vector<HostTierCpuAssignment> asgs;
+    asgs.reserve(N_TOK * K);
+    int row = 0;
+    for (int t = 0; t < N_TOK; ++t) {
+        for (int k = 0; k < K; ++k) {
+            const int e = (t * 3 + k) % N_EXP;
+            asgs.push_back({t, row++, e, exps[size_t(e)].data()});
+        }
+    }
+    HostTierCpuExec exec1(H, F, 1), exec4(H, F, 4);
+    std::vector<uint16_t> out1(asgs.size() * size_t(H), 0xA5A5u);
+    std::vector<uint16_t> out4(asgs.size() * size_t(H), 0x5A5Au);
+    exec1.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out1.data());
+    exec4.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out4.data());
+    auto bf2f = [](uint16_t b) {
+        const uint32_t u = uint32_t(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    double err2 = 0.0, ref2 = 0.0;
+    for (size_t i = 0; i < out1.size(); ++i) {
+        const double a = bf2f(out1[i]), b = bf2f(out4[i]);
+        err2 += (a - b) * (a - b);
+        ref2 += a * a;
+    }
+    check(std::sqrt(err2 / std::max(1e-12, ref2)) < 1e-3,
+          "X3 48-token multi-batch 4-thread matches 1-thread within K-slice FP32 tolerance");
+    // Determinism across repeated 4-thread runs.
+    std::vector<uint16_t> out4_b(asgs.size() * size_t(H), 0x3C3Cu);
+    exec4.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out4_b.data());
+    check(out4_b == out4, "X3 48-token multi-batch 4-thread is bit-deterministic");
+    // Spot-check solo invariance across the 128-assignment batch boundary (0, 127, 128, 191).
+    for (size_t i : {size_t(0), size_t(127), size_t(128), size_t(191)}) {
+        HostTierCpuAssignment solo = asgs[i];
+        solo.out_row = 0;
+        std::vector<uint16_t> ys(size_t(H), 0);
+        exec1.run(desc, x.data(), N_TOK, &solo, 1, ys.data());
+        for (int c = 0; c < H; ++c)
+            check(ys[size_t(c)] == out1[i * size_t(H) + size_t(c)],
+                  "X3 48-token multi-batch solo invariance bit-identical at " + std::to_string(i));
+    }
+}
+
+void test_x3_wide_prefill_token_indices() {
+    // n_tokens = 200 (> kMaxTokens = 64), while each distinct expert serves 1..3 tokens scattered across [0..199].
+    constexpr int H = 512, F = 256, N_TOK = 200, N_EXP = 5;
+    const int kh = 6;
+    const size_t gu_b = size_t(F / 16) * size_t(H / 16) * size_t(8 * kh) * 2u + (size_t(F) + size_t(H)) * 2u;
+    const size_t dn_b = size_t(H / 16) * size_t(F / 16) * size_t(8 * kh) * 2u + (size_t(H) + size_t(F)) * 2u;
+    HostTierCpuLayerDesc desc{GGML_X3, GGML_X3, GGML_X3, {gu_b, 0, gu_b, 0, dn_b, 0}, 7.0f};
+    std::vector<std::vector<char>> exps;
+    for (int e = 0; e < N_EXP; ++e) exps.push_back(make_x3_expert(H, F, kh));
+    std::vector<float> x(size_t(N_TOK) * size_t(H));
+    for (float & v : x) v = float(int(lcg() & 511u) - 256) * 0.004f;
+    std::vector<HostTierCpuAssignment> asgs = {
+        {0, 0, 0, exps[0].data()},
+        {75, 1, 0, exps[0].data()},
+        {199, 2, 0, exps[0].data()},
+        {64, 3, 1, exps[1].data()},
+        {128, 4, 2, exps[2].data()},
+        {150, 5, 2, exps[2].data()},
+        {190, 6, 3, exps[3].data()},
+        {101, 7, 4, exps[4].data()},
+    };
+    HostTierCpuExec exec1(H, F, 1), exec4(H, F, 4);
+    std::vector<uint16_t> out1(asgs.size() * size_t(H), 0xA5A5u);
+    std::vector<uint16_t> out4(asgs.size() * size_t(H), 0x5A5Au);
+    std::vector<uint16_t> out4_b(asgs.size() * size_t(H), 0x3C3Cu);
+    exec1.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out1.data());
+    exec4.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out4.data());
+    exec4.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), out4_b.data());
+    auto bf2f = [](uint16_t b) {
+        const uint32_t u = uint32_t(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    double err2 = 0.0, ref2 = 0.0;
+    for (size_t i = 0; i < out1.size(); ++i) {
+        const double a = bf2f(out1[i]), b = bf2f(out4[i]);
+        err2 += (a - b) * (a - b);
+        ref2 += a * a;
+    }
+    check(std::sqrt(err2 / std::max(1e-12, ref2)) < 1e-3,
+          "X3 wide n_tokens=200 4-thread run matches 1-thread run within K-slice FP32 tolerance");
+    check(out4_b == out4, "X3 wide n_tokens=200 4-thread run is bit-deterministic");
+    for (size_t i = 0; i < asgs.size(); ++i) {
+        HostTierCpuAssignment solo = asgs[i];
+        solo.out_row = 0;
+        std::vector<uint16_t> ys(size_t(H), 0);
+        exec1.run(desc, x.data(), N_TOK, &solo, 1, ys.data());
+        for (int c = 0; c < H; ++c)
+            check(ys[size_t(c)] == out1[i * size_t(H) + size_t(c)],
+                  "X3 wide n_tokens=200 solo invariance bit-identical at " + std::to_string(i));
+    }
+}
+
+void test_async_multiwave_and_error() {
+    // 600 assignments (> kMaxAssign = 512) with expert 0 having 75 tokens (> kMaxTokens = 64).
+    constexpr int H = 256, F = 256, N_TOK = 100, N_EXP = 8;
+    const int kh = 4;
+    const size_t gu_b = size_t(F / 16) * size_t(H / 16) * size_t(8 * kh) * 2u + (size_t(F) + size_t(H)) * 2u;
+    const size_t dn_b = size_t(H / 16) * size_t(F / 16) * size_t(8 * kh) * 2u + (size_t(H) + size_t(F)) * 2u;
+    HostTierCpuLayerDesc desc{GGML_X3, GGML_X3, GGML_X3, {gu_b, 0, gu_b, 0, dn_b, 0}, 7.0f};
+    std::vector<std::vector<char>> exps;
+    for (int e = 0; e < N_EXP; ++e) exps.push_back(make_x3_expert(H, F, kh));
+    std::vector<float> x(size_t(N_TOK) * size_t(H));
+    for (float & v : x) v = float(int(lcg() & 511u) - 256) * 0.004f;
+
+    std::vector<HostTierCpuAssignment> asgs;
+    int row = 0;
+    for (int t = 0; t < 75; ++t) asgs.push_back({t, row++, 0, exps[0].data()});
+    for (int e = 1; e < N_EXP; ++e) {
+        for (int t = 0; t < 75; ++t) asgs.push_back({(t + e * 7) % N_TOK, row++, e, exps[size_t(e)].data()});
+    }
+    check(int(asgs.size()) == 600, "async test has 600 > kMaxAssign assignments");
+
+    std::vector<uint16_t> x_f16(x.size());
+    for (size_t i = 0; i < x.size(); ++i) x_f16[i] = f32_to_fp16(x[i]);
+    std::vector<float> x_rt(x.size());
+    HostTierCpuExec::f16_to_f32(x_f16.data(), x_rt.data(), x_f16.size());
+
+    HostTierCpuExec exec(H, F, 4);
+    std::vector<uint16_t> out_async(asgs.size() * size_t(H), 0xA5A5u);
+    exec.start_async_f16(desc, x_f16.data(), N_TOK, asgs, out_async.data());
+    check(exec.async_active(), "async_active true while running");
+    const double ms = exec.wait_async();
+    check(!exec.async_active() && ms >= 0.0, "wait_async clears async_active and returns non-negative ms");
+
+    // Spot-check outputs across wave and >kMaxTokens boundaries against synchronous run().
+    HostTierCpuExec ref(H, F, 1);
+    auto bf2f = [](uint16_t b) {
+        const uint32_t u = uint32_t(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    for (size_t idx : {size_t(0), size_t(63), size_t(64), size_t(74), size_t(511), size_t(512), size_t(599)}) {
+        HostTierCpuAssignment solo = asgs[idx];
+        solo.out_row = 0;
+        std::vector<uint16_t> ys(size_t(H), 0);
+        ref.run(desc, x_rt.data(), N_TOK, &solo, 1, ys.data());
+        double err2 = 0.0, ref2 = 0.0;
+        for (int c = 0; c < H; ++c) {
+            const double a = bf2f(ys[size_t(c)]), b = bf2f(out_async[idx * size_t(H) + size_t(c)]);
+            err2 += (a - b) * (a - b);
+            ref2 += a * a;
+        }
+        check(std::sqrt(err2 / std::max(1e-12, ref2)) < 3e-3,
+              "async multi-wave output matches sync ref at " + std::to_string(idx) + " err=" +
+                  std::to_string(std::sqrt(err2 / std::max(1e-12, ref2))));
+    }
+    std::vector<uint16_t> out_async2(asgs.size() * size_t(H), 0x3C3Cu);
+    exec.start_async_f16(desc, x_f16.data(), N_TOK, asgs, out_async2.data());
+    (void) exec.wait_async();
+    check(out_async2 == out_async, "async multi-wave 4-thread run is bit-deterministic");
+
+    // Error propagation from async runner leaves exec healthy for subsequent calls.
+    std::vector<HostTierCpuAssignment> bad = {{0, 0, 0, nullptr}};
+    exec.start_async_f16(desc, x_f16.data(), N_TOK, bad, out_async.data());
+    bool threw = false;
+    try { (void) exec.wait_async(); } catch (const std::invalid_argument &) { threw = true; }
+    check(threw && !exec.async_active(), "async error propagates and resets async_active");
+
+    std::vector<HostTierCpuAssignment> good = {{0, 0, 0, exps[0].data()}};
+    std::vector<uint16_t> out_ok(size_t(H), 0);
+    exec.start_async_f16(desc, x_f16.data(), N_TOK, good, out_ok.data());
+    (void) exec.wait_async();
+    for (int c = 0; c < H; ++c) {
+        const double a = bf2f(out_ok[size_t(c)]), b = bf2f(out_async[size_t(c)]);
+        check(std::fabs(a - b) < 1e-2, "async runner healthy after error");
+    }
+}
+
+void test_heterogeneous_bank_formats() {
+    constexpr int H = 512, F = 256, N_TOK = 6;
+    auto bank_sizes = [](uint32_t ty, int rows, int cols, size_t & wb, size_t & ab) {
+        if (ty == GGML_Q8_0) {
+            wb = size_t(cpu::kq_row_bytes(cpu::kQ8e, cols)) * size_t(rows);
+            ab = size_t(cpu::kq_aux_row_bytes(cpu::kQ8e, cols)) * size_t(rows);
+        } else if (ty == GGML_MXFP4) {
+            wb = size_t(cpu::kq_row_bytes(cpu::kMxfp4Split, cols)) * size_t(rows);
+            ab = size_t(cpu::kq_aux_row_bytes(cpu::kMxfp4Split, cols)) * size_t(rows);
+        } else if (ty == GGML_Q4_K || ty == GGML_Q5_K || ty == GGML_Q6_K) {
+            const uint32_t kt = ty == GGML_Q4_K ? cpu::kK4 : ty == GGML_Q5_K ? cpu::kK5 : cpu::kK6;
+            wb = size_t(cpu::kq_row_bytes(kt, cols)) * size_t(rows);
+            ab = size_t(cpu::kq_aux_row_bytes(kt, cols)) * size_t(rows);
+        } else {
+            wb = size_t(cpu::iq_bank_row_bytes(ty, cols)) * size_t(rows);
+            ab = size_t(cpu::iq_bank_aux_row_bytes(ty, cols)) * size_t(rows);
+        }
+    };
+    auto fill_proj = [](uint32_t ty, int rows, int cols, uint8_t * w, size_t wb, uint8_t * a, size_t ab) {
+        for (size_t i = 0; i < wb; ++i) w[i] = uint8_t(lcg() >> 16);
+        for (size_t i = 0; i < ab; ++i) a[i] = uint8_t(lcg() >> 16);
+        const uint16_t h_sc = 0x1800u;  // small positive FP16 normal
+        auto put16 = [&](size_t off) { std::memcpy(a + off, &h_sc, 2); };
+        if (ty == GGML_MXFP4) {
+            std::memset(a, 123, ab);
+        } else if (ty == GGML_Q8_0 || ty == GGML_IQ4_NL) {
+            for (size_t off = 0; off + 2 <= ab; off += 2) put16(off);
+        } else if (ty == GGML_NVFP4G) {
+            const size_t ar = ab / size_t(rows);
+            const float gs = 0.05f;
+            for (int r = 0; r < rows; ++r) {
+                for (size_t j = 0; j < size_t(cols / 16); ++j) a[size_t(r) * ar + j] = 0x30u;
+                std::memcpy(a + size_t(r) * ar + size_t(cols / 16), &gs, 4);
+            }
+        } else if (ty == GGML_IQ1_M) {
+            const size_t nb = size_t(rows) * size_t(cols) / 256u;
+            for (size_t b = 0; b < nb; ++b) {
+                for (int s = 0; s < 4; ++s) {
+                    const uint16_t v = uint16_t((((h_sc >> (4 * s)) & 0xFu) << 12) | 0x0555u);
+                    std::memcpy(a + b * 24u + 16u + size_t(s) * 2u, &v, 2);
+                }
+            }
+        } else {
+            const size_t nb = size_t(rows) * size_t(cols) / 256u;
+            const size_t a_blk = ab / nb;
+            const size_t d_off = (ty == GGML_Q2_K || ty == GGML_Q3_K || ty == GGML_Q6_K) ? 16u : 0u;
+            for (size_t b = 0; b < nb; ++b) {
+                put16(b * a_blk + d_off);
+                if (ty == GGML_Q2_K || ty == GGML_Q4_K || ty == GGML_Q5_K) put16(b * a_blk + d_off + 2u);
+            }
+        }
+    };
+
+    struct MixCase { const char * name; uint32_t g, u, d; };
+    const MixCase cases[] = {
+        {"IQ2_XS/IQ2_XS/MXFP4", GGML_IQ2_XS, GGML_IQ2_XS, GGML_MXFP4},
+        {"IQ2_S/IQ2_S/IQ3_S", GGML_IQ2_S, GGML_IQ2_S, GGML_IQ3_S},
+        {"IQ3_XXS/IQ3_XXS/IQ3_S", GGML_IQ3_XXS, GGML_IQ3_XXS, GGML_IQ3_S},
+        {"Q2_K/Q3_K/IQ4_XS", GGML_Q2_K, GGML_Q3_K, GGML_IQ4_XS},
+        {"IQ4_NL/IQ1_S/IQ1_M", GGML_IQ4_NL, GGML_IQ1_S, GGML_IQ1_M},
+        {"Q8_0/Q4_K/NVFP4G", GGML_Q8_0, GGML_Q4_K, GGML_NVFP4G},
+    };
+    HostTierCpuExec exec1(H, F, 1);
+    HostTierCpuExec exec4(H, F, 4);
+    std::vector<float> x(size_t(N_TOK) * size_t(H));
+    for (float & v : x) v = float(int(lcg() & 511u) - 256) * 0.005f;
+
+    for (const auto & mc : cases) {
+        HostTierCpuLayerDesc desc{};
+        desc.gate_type = mc.g;
+        desc.up_type = mc.u;
+        desc.down_type = mc.d;
+        bank_sizes(mc.g, F, H, desc.piece[0], desc.piece[1]);
+        bank_sizes(mc.u, F, H, desc.piece[2], desc.piece[3]);
+        bank_sizes(mc.d, H, F, desc.piece[4], desc.piece[5]);
+        desc.swiglu_limit = 7.0f;
+        check(HostTierCpuExec::supports_layer(desc, H, F), std::string("supports ") + mc.name);
+
+        size_t total_b = 0;
+        for (size_t s : desc.piece) total_b += s;
+        std::vector<char> blk(total_b, 0);
+        size_t off = 0;
+        const uint32_t tys[3] = {mc.g, mc.u, mc.d};
+        const int rs[3] = {F, F, H}, cs[3] = {H, H, F};
+        for (int p = 0; p < 3; ++p) {
+            const size_t wb = desc.piece[size_t(2 * p)], ab = desc.piece[size_t(2 * p + 1)];
+            fill_proj(tys[p], rs[p], cs[p], reinterpret_cast<uint8_t *>(blk.data() + off), wb,
+                      reinterpret_cast<uint8_t *>(blk.data() + off + wb), ab);
+            off += wb + ab;
+        }
+        // Test M = 1..6 sharing one expert: 1-thread vs 4-thread must be bit-identical and finite.
+        std::vector<HostTierCpuAssignment> asgs;
+        for (int t = 0; t < N_TOK; ++t) asgs.push_back({t, t, 0, blk.data()});
+        std::vector<uint16_t> o1(size_t(N_TOK) * size_t(H), 0xA5A5u);
+        std::vector<uint16_t> o4(size_t(N_TOK) * size_t(H), 0x5A5Au);
+        exec1.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), o1.data());
+        exec4.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), o4.data());
+        check(o1 == o4, std::string("1t == 4t bit-identical for heterogeneous ") + mc.name);
+        // Single-token output must match row 0 of 6-token batched output (tolerance for FMA/batch order).
+        std::vector<uint16_t> o_single(size_t(H), 0);
+        exec4.run(desc, x.data(), N_TOK, asgs.data(), 1, o_single.data());
+        auto bf2f = [](uint16_t b) { const uint32_t u = uint32_t(b) << 16; float f; std::memcpy(&f, &u, 4); return f; };
+        for (int c = 0; c < H; ++c) {
+            const float a = bf2f(o_single[size_t(c)]), b = bf2f(o4[size_t(c)]);
+            check(std::isfinite(a) && std::isfinite(b) && std::fabs(a - b) <= 1e-2f * std::max(1.0f, std::fabs(a)),
+                  std::string("M=1 matches M=6 row 0 for ") + mc.name);
+        }
+        const int min_vw = (mc.g == GGML_Q4_K || mc.u == GGML_Q4_K || mc.d == GGML_Q4_K) ? 1 : 5;
+        const auto tm = exec4.calibrate(desc);
+        check(tm.valid() && tm.estimate_ms(1) > 0.0 && tm.vec_width == min_vw,
+              std::string("calibrate valid for ") + mc.name);
+    }
+}
+
+void test_calibrate() {
+    constexpr int H = 512, F = 256;
+    const size_t gu_b = size_t(F / 16) * size_t(H / 16) * 48u * 2u + (size_t(F) + size_t(H)) * 2u;
+    const size_t dn_b = size_t(H / 16) * size_t(F / 16) * 48u * 2u + (size_t(H) + size_t(F)) * 2u;
+    HostTierCpuLayerDesc d_x3{GGML_X3, GGML_X3, GGML_X3, {gu_b, 0, gu_b, 0, dn_b, 0}, 7.0f};
+#if defined(__linux__)
+    cpu_set_t orig_mask{};
+    CPU_ZERO(&orig_mask);
+    const bool have_orig_mask = (pthread_getaffinity_np(pthread_self(), sizeof(orig_mask), &orig_mask) == 0);
+#endif
+    HostTierCpuExec exec(H, F, 4);
+    const auto tx = exec.calibrate(d_x3);
+    check(tx.valid() && tx.vec_width == 6 && tx.estimate_ms(1) > 0.0 &&
+              tx.estimate_ms(6) >= tx.estimate_ms(1) && tx.estimate_ms(7) > tx.estimate_ms(6),
+          "calibrate returns monotonic positive timing model for GGML_X3 kslice");
+
+    const size_t q8_gu = size_t(cpu::kq_row_bytes(GGML_Q8_0, H)) * size_t(F);
+    const size_t q8_dn = size_t(cpu::kq_row_bytes(GGML_Q8_0, F)) * size_t(H);
+    HostTierCpuLayerDesc d_q8{GGML_Q8_0, GGML_Q8_0, GGML_Q8_0, {q8_gu, 0, q8_gu, 0, q8_dn, 0}, 0.0f};
+    const auto tq = exec.calibrate(d_q8);
+    check(tq.valid() && tq.vec_width == 4 && tq.estimate_ms(1) > 0.0,
+          "calibrate returns positive timing model for GGML_Q8_0");
+
+    HostTierCpuLayerDesc d_bad{GGML_IQ1_S, GGML_IQ1_S, GGML_IQ1_S, {1024, 0, 1024, 0, 1024, 0}, 0.0f};
+    check(!exec.calibrate(d_bad).valid(), "calibrate returns invalid timing for unsupported format");
+
+    const double ddr = exec.measure_ddr_gbps();
+    check(ddr >= 4.0 && ddr <= 2000.0, "measure_ddr_gbps returns positive bounded host memory bandwidth");
+
+    // Verify fail-fast validation on negative expert_id and mismatched block pointer for duplicate expert_id.
+    {
+        std::vector<float> x(size_t(H), 0.1f);
+        std::vector<uint16_t> y(size_t(2 * H), 0);
+        std::vector<char> b0(q8_gu * 2 + q8_dn, 0), b1(q8_gu * 2 + q8_dn, 0);
+        HostTierCpuAssignment bad_id{0, 0, -1, b0.data()};
+        bool threw_neg = false;
+        try { exec.run(d_q8, x.data(), 1, &bad_id, 1, y.data()); } catch (const std::invalid_argument &) { threw_neg = true; }
+        check(threw_neg, "run rejects negative expert_id");
+
+        HostTierCpuAssignment dup_diff[2] = {{0, 0, 3, b0.data()}, {0, 1, 3, b1.data()}};
+        bool threw_dup = false;
+        try { exec.run(d_q8, x.data(), 1, dup_diff, 2, y.data()); } catch (const std::invalid_argument &) { threw_dup = true; }
+        check(threw_dup, "run rejects duplicate expert_id with mismatched block pointer");
+    }
+
+#if defined(__linux__)
+    if (have_orig_mask) {
+        cpu_set_t after{};
+        CPU_ZERO(&after);
+        check(pthread_getaffinity_np(pthread_self(), sizeof(after), &after) == 0 && CPU_EQUAL(&orig_mask, &after),
+              "ScopedCorePin restores original multi-CPU affinity mask after calibrate, measure_ddr_gbps, and exception exits");
+        {
+            const HostTierCpuExec::ScopedCallerPin caller_pin(&exec);
+            (void) caller_pin;
+        }
+        CPU_ZERO(&after);
+        check(pthread_getaffinity_np(pthread_self(), sizeof(after), &after) == 0 && CPU_EQUAL(&orig_mask, &after),
+              "ScopedCallerPin restores caller thread affinity mask identically");
+        // Verify default_threads() respects restricted cpuset masks.
+        int first_cpu = -1;
+        for (int c = 0; c < CPU_SETSIZE; ++c) if (CPU_ISSET(c, &orig_mask)) { first_cpu = c; break; }
+        if (first_cpu >= 0) {
+            cpu_set_t one;
+            CPU_ZERO(&one);
+            CPU_SET(first_cpu, &one);
+            if (pthread_setaffinity_np(pthread_self(), sizeof(one), &one) == 0) {
+                const int dt = HostTierCpuExec::default_threads();
+                (void) pthread_setaffinity_np(pthread_self(), sizeof(orig_mask), &orig_mask);
+                check(dt == 1, "default_threads respects single-CPU affinity mask");
+            }
+        }
+    }
+#endif
+}
+
+}  // namespace
+
+int main() try {
+    test_supports();
+    test_f16_to_f32();
+    for (int kh : {4, 5, 6, 7, 8}) test_x3_multithread_dedup(kh);
+    test_x3_prefill_chunk_multibatch();
+    test_x3_wide_prefill_token_indices();
+    test_async_multiwave_and_error();
+    test_q8_multithread();
+    test_heterogeneous_bank_formats();
+    test_calibrate();
+    std::puts("host_tier_cpu_exec: ok");
+    return 0;
+} catch (const std::exception & e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
+}

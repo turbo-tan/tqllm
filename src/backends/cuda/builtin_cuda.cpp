@@ -12,6 +12,7 @@
 #include "ds41_dspark_config.hpp"
 #include "ds41_plan.hpp"
 #include "ds41_split.hpp"
+#include "host_tier_cpu_exec.hpp"
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
 #include "hf_folder.hpp"
@@ -85,7 +86,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     if (o_in.tp_rank > 0 && o_in.tp_peer.empty())
         throw std::invalid_argument("--split layer: rank " + std::to_string(o_in.tp_rank) + " needs --tp-peer (rank 0's address)");
     auto comm = std::make_shared<TpComm>(o_in.tp_rank, o_in.tp_world, o_in.tp_peer.empty() ? "127.0.0.1" : o_in.tp_peer,
-                                          o_in.tp_port, ds ? "ds41-v5" : "");
+                                          o_in.tp_port, ds ? "ds41-v6" : "");
     try {
     EngineOptions o = o_in;
     const long reserve_mb = fit_slot_reserve_mb(o.slot_reserve_mb, !o.draft_model.empty() || o.native_mtp);
@@ -120,37 +121,87 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
             const uint64_t my_fixed_cpu = base_fixed + (is_last ? (head_bytes + dspark_non_exp) : 0);
             const uint64_t my_budget_cpu = fr > my_fixed_cpu ? uint64_t(fr) - my_fixed_cpu : 0;
             const uint64_t my_host_avail = uint64_t(host_available_ram_bytes());
+            const Ds41TargetVram target_vram = ds41_target_vram_bytes(*ds, ds_cfg, c, /*reference_quant=*/true);
+            int my_coherent = 0;
+            {
+                int dev = 0;
+                if (cudaGetDevice(&dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&my_coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess)
+                    my_coherent = 0;
+            }
+            const int local_r = std::max(1, comm->local_ranks());
+            const int world_r = std::max(local_r, comm->world());
+            const int approx_rank_layers = std::max(1, (ds_cfg.n_layer + world_r - 1) / world_r);
+            const uint64_t approx_rank_exp =
+                (target_vram.routed_expert_bytes + uint64_t(world_r) - 1u) / uint64_t(world_r);
+            const uint64_t min_tier_bytes =
+                uint64_t(std::max(ds_cfg.n_experts_used * approx_rank_layers, 256)) * target_vram.max_expert_slot_bytes;
+            const uint64_t my_engram_b =
+                (!ds_cfg.engram_layers.empty() && comm->rank() == 0)
+                    ? uint64_t(ds41_plan_engram_cache_bytes(host_ram_bytes(), std::getenv("TQLLM_DS41_ENGRAM_CACHE_MB")))
+                    : 0u;
+            const uint64_t my_usable_tier_bytes = my_coherent ? 0u : ds41_effective_host_tier_bytes(
+                my_host_avail, uint64_t(host_ram_bytes()), approx_rank_exp, target_vram.routed_expert_bytes,
+                local_r, world_r, min_tier_bytes,
+                ds41_parse_host_tier_env(std::getenv("TQLLM_HOST_TIER")), is_wsl(),
+                HostTierCpuExec::default_threads() > 0, my_engram_b, ds41_os_direct_io_supported());
             struct SplitInit {
                 uint64_t vram_budget, vram_budget_cpu_dspark, host_avail, dspark_bytes, dspark_routed_bytes;
                 int64_t min_tap;
-                uint64_t dspark_cpu_ok;
+                uint64_t dspark_cpu_flags;
+                uint64_t usable_tier_bytes;
             };
+            const bool my_dspark_gpu_ok = ds41_dspark_gpu_experts_supported(my_dspark);
+            const bool my_model_exceeds_ram =
+                host_ram_bytes() > 0 && target_vram.routed_expert_bytes > uint64_t(host_ram_bytes());
+            const uint64_t my_cpu_flags = (my_dspark.cpu_offload_supported ? 1ull : 0ull) |
+                                          (my_dspark_gpu_ok ? 2ull : 0ull) |
+                                          (target_vram.cpu_lane_supported ? 4ull : 0ull) |
+                                          (target_vram.cpu_lane_tileable ? 8ull : 0ull) |
+                                          (my_model_exceeds_ram ? 16ull : 0ull);
             const SplitInit mine{my_budget, my_budget_cpu, my_host_avail, uint64_t(my_dspark.vram_bytes),
                                  uint64_t(my_dspark.routed_expert_bytes), int64_t(my_dspark.min_target_layer),
-                                 my_dspark.cpu_offload_supported ? 1ull : 0ull};
+                                 my_cpu_flags, my_usable_tier_bytes};
             std::vector<SplitInit> all_init(static_cast<size_t>(comm->world()));
             comm->ctl_all_gather(&mine, all_init.data(), sizeof mine);
             uint64_t dspark_bytes = all_init.back().dspark_bytes;
             const uint64_t dspark_routed = all_init.back().dspark_routed_bytes;
-            const bool dspark_cpu_ok = all_init.back().dspark_cpu_ok != 0;
+            const bool dspark_cpu_ok = (all_init.back().dspark_cpu_flags & 1ull) != 0;
+            const bool dspark_gpu_ok = (all_init.back().dspark_cpu_flags & 2ull) != 0;
+            const bool last_model_exceeds_ram = (all_init.back().dspark_cpu_flags & 16ull) != 0;
             const int min_tap = int(all_init.back().min_tap);
             max_last_cut = min_tap;
             uint64_t total_budget = 0;
             uint64_t min_host_avail = my_host_avail;
+            uint64_t cluster_tier_bytes = 0;
+            bool cluster_cpu_supported = true;
+            bool cluster_cpu_tileable = true;
             for (const auto &r : all_init) {
                 total_budget += r.vram_budget;
                 if (r.host_avail && (!min_host_avail || r.host_avail < min_host_avail)) min_host_avail = r.host_avail;
+                cluster_tier_bytes += r.usable_tier_bytes;
+                cluster_cpu_supported = cluster_cpu_supported && ((r.dspark_cpu_flags & 4ull) != 0);
+                cluster_cpu_tileable = cluster_cpu_tileable && ((r.dspark_cpu_flags & 8ull) != 0);
             }
+            if (all_init.back().usable_tier_bytes == 0) cluster_tier_bytes = 0;
             shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
             // When the target DS41 model does not fit 100% of routed experts in cluster VRAM and the DSpark
-            // drafter has CPU-kernel-backed experts (e.g. GGUF MXFP4), offload DSpark's routed experts to
-            // pageable host RAM via MoeCpuPool so the target model reclaims ~6.7 GiB of VRAM expert slots.
-            const Ds41TargetVram target_vram = ds41_target_vram_bytes(*ds, ds_cfg, c, /*reference_quant=*/true);
+            // drafter has CPU-kernel-backed experts (e.g. GGUF MXFP4/X3 when VRAM is tight or target lacks
+            // CPU-lane, or CPU-only NVFP4), offload DSpark's routed experts to CPU RAM.
+            // Derive all placement inputs purely from `all_init` so multi-host ranks agree identically.
             const uint64_t last_host_avail = all_init.back().host_avail;
+            const uint64_t last_rank_vram = all_init.back().vram_budget;
+            const uint64_t avail_vram_for_exp = total_budget > target_vram.non_expert_bytes
+                                                    ? (total_budget - target_vram.non_expert_bytes)
+                                                    : 0;
+            const bool target_cpu_lane = ds41_target_cpu_lane_effective(
+                cluster_cpu_supported, cluster_cpu_tileable,
+                target_vram.routed_expert_bytes, avail_vram_for_exp, cluster_tier_bytes, last_model_exceeds_ram);
             // total_budget already deducted head_bytes and full dspark_bytes on the last rank.
             dspark_cpu_experts = ds41_should_offload_dspark_experts(
                 dspark_cpu_ok, dspark_bytes, dspark_routed,
-                target_vram.non_expert_bytes + target_vram.routed_expert_bytes, total_budget, last_host_avail);
+                target_vram.non_expert_bytes + target_vram.routed_expert_bytes, total_budget, last_host_avail,
+                dspark_gpu_ok, target_cpu_lane, last_rank_vram);
             if (dspark_cpu_experts) {
                 dspark_bytes -= dspark_routed;
                 total_budget = total_budget - all_init.back().vram_budget + all_init.back().vram_budget_cpu_dspark;
@@ -174,7 +225,22 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     };
     auto sync_ds41_window = [&](Engine &e) {
         if (!ds) return;
-        // Attach elastic host-tier chunks one rank at a time (heaviest downstream rank first) so
+        // Synchronize all ranks before serializing HostTier calibration + chunk attachment so a faster-loading
+        // rank (e.g. without mmproj) never runs CPU/DDR calibration while peers are still loading weights.
+        {
+            int32_t ready = 1;
+            std::vector<int32_t> all_ready(static_cast<size_t>(comm->world()), 0);
+            comm->ctl_all_gather(&ready, all_ready.data(), sizeof ready);
+        }
+        // Pass 1: calibrate CPU/DDR/PCIe one rank at a time BEFORE any rank pins tens of GiB via cudaMallocHost,
+        // eliminating both cross-rank contention and kernel page-compaction jitter during measurement.
+        for (int turn = comm->world() - 1; turn >= 0; --turn) {
+            if (comm->rank() == turn) ds41_calibrate_cpu_lane(e);
+            int32_t bar = turn;
+            std::vector<int32_t> bars(static_cast<size_t>(comm->world()), 0);
+            comm->ctl_all_gather(&bar, bars.data(), sizeof bar);
+        }
+        // Pass 2: attach elastic host-tier chunks one rank at a time (heaviest downstream rank first) so
         // concurrent local ranks do not race on cudaMallocHost or starve the downstream rank.
         for (int turn = comm->world() - 1; turn >= 0; --turn) {
             if (comm->rank() == turn) ds41_fit_host_tier(e);

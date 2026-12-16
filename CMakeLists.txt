@@ -174,6 +174,19 @@ add_executable(test-cpu-kquant tests/cpu_kquant.cpp src/experts/cpu_kquant.cpp $
 target_include_directories(test-cpu-kquant PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 add_test(NAME cpu-kquant COMMAND test-cpu-kquant)
 set_tests_properties(cpu-kquant PROPERTIES LABELS cpu)
+add_executable(test-cpu-x3 tests/cpu_x3.cpp src/experts/cpu_x3.cpp)  # X3 mul1 experts on the CPU (EXL3)
+target_include_directories(test-cpu-x3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts)
+add_test(NAME cpu-x3 COMMAND test-cpu-x3)
+set_tests_properties(cpu-x3 PROPERTIES LABELS cpu)
+add_executable(test-cpu-iq tests/cpu_iq.cpp src/experts/cpu_iq.cpp $<TARGET_OBJECTS:tqllm-dequant-host>)  # bank-packed IQ/Q2_K/Q3_K/NVFP4G experts on the CPU
+target_include_directories(test-cpu-iq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+add_test(NAME cpu-iq COMMAND test-cpu-iq)
+set_tests_properties(cpu-iq PROPERTIES LABELS cpu)
+add_executable(test-host-tier-cpu-exec tests/host_tier_cpu_exec.cpp src/experts/host_tier_cpu_exec.cpp src/experts/cpu_x3.cpp src/experts/cpu_kquant.cpp src/experts/cpu_iq.cpp)
+target_include_directories(test-host-tier-cpu-exec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+target_link_libraries(test-host-tier-cpu-exec PRIVATE Threads::Threads)
+add_test(NAME host-tier-cpu-exec COMMAND test-host-tier-cpu-exec)
+set_tests_properties(host-tier-cpu-exec PROPERTIES LABELS cpu)
 add_executable(test-cpu-moe tests/cpu_moe.cpp src/experts/cpu_moe.cpp src/experts/cpu_kquant.cpp src/experts/moe.cpp $<TARGET_OBJECTS:tqllm-dequant-host>)  # routed experts on the CPU (GPU engines with experts in RAM)
 target_include_directories(test-cpu-moe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/experts)
 target_link_libraries(test-cpu-moe PRIVATE Threads::Threads)
@@ -391,6 +404,10 @@ if(BUILD_TESTING)
   add_executable(test-ds41-ref tests/ds41_ref.cpp)
   target_link_libraries(test-ds41-ref PRIVATE tqllm-ds41-host tqllm)
   add_test(NAME ds41-ref COMMAND test-ds41-ref)
+  add_executable(test-ds41-engram-cache tests/ds41_engram_cache.cpp)
+  target_link_libraries(test-ds41-engram-cache PRIVATE tqllm-ds41-host tqllm Threads::Threads)
+  add_test(NAME ds41-engram-cache COMMAND test-ds41-engram-cache)
+  set_tests_properties(ds41-engram-cache PROPERTIES LABELS cpu)
   add_executable(test-ds41-route-trace tests/ds41_route_trace.cpp ${TQLLM_DS41_TRACE})
   add_test(NAME ds41-route-replay COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ds41_route_replay.py
     $<TARGET_FILE:test-ds41-route-trace>)
@@ -431,17 +448,17 @@ if(TQLLM_CUDA)
   target_include_directories(tqllm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/x3)
   target_sources(tqllm PRIVATE src/kv/kv_store_cuda.cpp src/engine/model.cpp src/engine/registry.cpp src/backends/cuda/builtin_cuda.cpp
     src/backends/cuda/qwen2_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_kernels.cu src/models/nemotron/nemotron_h/nemotron_h_engine.cpp src/models/nemotron/nemotron_h/mamba2_scan.cu src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_kernels.cu src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
-    src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/moe_cpu_pool.cpp
+    src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/cpu_x3.cpp src/experts/cpu_iq.cpp src/experts/host_tier_cpu_exec.cpp src/experts/moe_cpu_pool.cpp
     src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu src/models/qwen/qwen4exp/qwen4exp_volta.cu src/models/qwen/qwen4exp/qwen4exp_tree.cu src/models/qwen/qwen4exp/qwen4exp_gemv_chunk.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r16a.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r16b.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu src/models/qwen/qwen4exp/qwen4exp_qsa.cu src/models/qwen/qwen4exp/qwen4exp_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu src/models/qwen/qwen35/attention.cu src/core/attn_volta.cu src/core/attn_volta_prefill.cu src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu src/models/qwen/qwen35/readout_lse.cu
-    src/spec/dflash.cu src/spec/dflash2_drafter.cpp src/spec/dspine.cu src/spec/suffix_copy.cpp src/vision/vision.cpp src/vision/vision.cu
+    src/spec/dflash.cu src/spec/dflash2_drafter.cpp src/spec/dspine.cu src/spec/suffix_copy.cpp src/vision/vision.cpp src/vision/vision_ds41.cpp src/vision/vision.cu
     src/core/fp8_gemm.cu src/core/int8_gemm.cu src/experts/mmq_experts.cu src/experts/mmq_experts_iq3.cu src/experts/mmq_experts_iq2.cu
     src/experts/mmq_experts_iq4.cu src/experts/mmq_experts_k4.cu src/experts/mmq_experts_k6.cu src/experts/mmq_experts_iq1_q8.cu src/experts/mmq_runtime.cpp src/models/inkling2/loop/inkling2_attention.cu src/models/inkling2/loop/inkling2_prompt_attn.cu
     src/models/inkling2/loop/inkling2_model.cpp src/models/inkling2/loop/inkling2_kernels.cu src/models/inkling2/loop/inkling2_expert_dedup.cu
     src/models/inkling2/loop/inkling2_expert_rows.cu src/models/inkling2/loop/inkling2_grouped.cu
     src/models/inkling2/loop/inkling2_mtp.cu src/models/inkling2/loop/inkling2_dflash2.cu src/models/inkling2/loop/inkling2_engine.cpp
-    src/models/inkling2/loop/inkling2_gguf.cpp src/spec/head_sampler.cu
+    src/models/inkling2/loop/inkling2_gguf.cpp src/spec/head_sampler.cu src/spec/gumbel_gpu.cu
     src/models/gemma/gemma4/gemma4_arch.cpp src/models/gemma/gemma4/gemma4_layout.cpp
     src/models/gemma/gemma4/gemma4_engine.cpp src/models/gemma/gemma4/gemma4_kernels.cu)
   # GLM-5.3-Flash (src/models/glm/glm5next): Model dispatch opens it by its GGUF arch, so the engine is in the library; it reads
@@ -459,7 +476,7 @@ if(TQLLM_CUDA)
     target_link_libraries(test-ds41-cuda PRIVATE tqllm CUDA::cudart)
     add_test(NAME ds41-cuda COMMAND test-ds41-cuda)
     set_tests_properties(ds41-cuda PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
-    add_executable(test-ds41-cuda-parity tests/ds41_ref.cpp tests/ds41_cuda_serve.cpp)
+    add_executable(test-ds41-cuda-parity tests/ds41_ref.cpp tests/ds41_cuda_serve.cpp tests/ds41_cuda_serve_ext.cpp)
     target_compile_definitions(test-ds41-cuda-parity PRIVATE DS41_TEST_CUDA)
     target_link_libraries(test-ds41-cuda-parity PRIVATE tqllm-ds41-host tqllm CUDA::cudart)
     add_test(NAME ds41-cuda-parity COMMAND test-ds41-cuda-parity)
@@ -544,6 +561,10 @@ if(TQLLM_CUDA)
   add_executable(test-vision-workspace tests/vision_workspace.cpp)
   target_link_libraries(test-vision-workspace PRIVATE tqllm CUDA::cudart)
   add_test(NAME vision-workspace COMMAND test-vision-workspace)
+  add_executable(test-vision-ds41 tests/vision_ds41.cpp)
+  target_link_libraries(test-vision-ds41 PRIVATE tqllm CUDA::cudart)
+  add_test(NAME vision-ds41 COMMAND test-vision-ds41)
+  set_tests_properties(vision-ds41 PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
     target_compile_definitions(test-vision-workspace PRIVATE TQLLM_WRAP_VISION_ALLOCATIONS)
     target_link_options(test-vision-workspace PRIVATE "LINKER:--wrap=cudaMalloc" "LINKER:--wrap=cudaFree")
@@ -780,6 +801,10 @@ if(TQLLM_CUDA)
   target_link_libraries(test-head-sampler PRIVATE tqllm CUDA::cudart)
   add_test(NAME head_sampler COMMAND test-head-sampler)
   set_tests_properties(head_sampler PROPERTIES RUN_SERIAL TRUE)  # its device buffers: beside other GPU tests (ctest -j) they did not fit
+  add_executable(test-gumbel-gpu tests/gumbel_gpu.cu)
+  target_include_directories(test-gumbel-gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/spec)
+  target_link_libraries(test-gumbel-gpu PRIVATE tqllm CUDA::cudart)
+  add_test(NAME gumbel_gpu COMMAND test-gumbel-gpu)
   add_executable(test-qsa-append-multi tests/qsa_append_multi.cu)
   target_include_directories(test-qsa-append-multi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp)
   target_link_libraries(test-qsa-append-multi PRIVATE tqllm CUDA::cudart)

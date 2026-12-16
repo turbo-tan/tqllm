@@ -129,8 +129,8 @@ int MixedExpertCache::drip_refill(size_t budget) {
     if (!s.drip) {
         int least = 0, greatest = 0; checked(cudaDeviceGetStreamPriorityRange(&least, &greatest));
         checked(cudaStreamCreateWithPriority(&s.drip, cudaStreamNonBlocking, least));
-        checked(cudaEventCreateWithFlags(&s.drip_done, cudaEventDisableTiming));
     }
+    if (!s.drip_done) checked(cudaEventCreateWithFlags(&s.drip_done, cudaEventDisableTiming));
     if (s.miss_pending && s.miss_done) checked(cudaStreamWaitEvent(s.drip, s.miss_done, 0));
     // the layers in the order they run: each bank's copies go together and its ready event follows them, so a layer's
     // next prepare waits for its own copies only (an event after the whole batch held the first layer for all of it)
@@ -247,6 +247,7 @@ void MixedExpertCache::set_loader_drip(bool on) { state_->loader_drip = on; }
 cudaStream_t MixedExpertCache::set_miss_stream(cudaStream_t m) {
     auto & s = *state_;
     if (!m) {
+        s.drip_quiesce();
         if (s.own_miss) checked(cudaStreamSynchronize(s.own_miss));
         checked(s.raw_repack.sync_split());
         s.miss_stream = nullptr; s.bound = nullptr; return nullptr;
@@ -316,8 +317,99 @@ void MixedExpertCache::set_tiled_experts(bool enabled) { state_->tiled_experts =
 void MixedExpertCache::set_adaptive_heat(bool enabled) {
     auto & s = *state_; if (enabled && s.policy.layers != s.layers) s.policy.init(s.layers, s.experts); s.adaptive_heat = enabled;
 }
-std::vector<float> MixedExpertCache::begin_prefill_window(int layer, const std::vector<int> & tc, const std::vector<int> & tot, int cap, bool borrowed) {
-    return (state_->adaptive_heat && !host_coherent()) ? state_->policy.begin_prefill_window(layer, tc, tot, cap, borrowed) : std::vector<float>{};
+std::vector<float> MixedExpertCache::begin_prefill_window(int layer, const std::vector<int> & tc, const std::vector<int> & tot, int cap, bool borrowed, bool incremental) {
+    if (layer >= 0 && layer < state_->layers) {
+        // Advance per-layer decay clock once per prefill window (matching 1 forward pass, not N lots).
+        ++state_->layer_uses[size_t(layer)];
+        if (state_->tier && state_->tier->frequency_admission() && state_->tier->has_layer(layer)) {
+            if (int(state_->prefill_admit_mask.size()) != state_->layers) {
+                state_->prefill_admit_mask.assign(size_t(state_->layers), {});
+                state_->prefill_admit_rem.assign(size_t(state_->layers), 0);
+            }
+            auto & mask = state_->prefill_admit_mask[size_t(layer)];
+            mask.assign(size_t(state_->experts), 0);
+            const size_t n_exp = std::min<size_t>(size_t(state_->experts), tot.size());
+            const int share = state_->tier->layer_blocks_share(layer);
+            std::vector<std::pair<double, int>> cands;
+            cands.reserve(n_exp);
+            for (size_t e = 0; e < n_exp; ++e) {
+                const int c_tot = tot[e];
+                if (c_tot <= 0) continue;
+                const int c_tail = e < tc.size() ? tc[e] : 0;
+                if (!incremental) {
+                    uint16_t w = 0;
+                    if (c_tot >= 4) w = uint16_t(std::min(4, c_tot / 4));
+                    if (c_tail >= 1 && w < 2) w = uint16_t(w + 1);
+                    if (w > 0) state_->tier->credit(layer, int(e), w);
+                } else {
+                    uint16_t w = 0;
+                    if (c_tail >= 2) w = uint16_t(std::min(4, 1 + c_tail / 2));
+                    else if (c_tot >= 4) w = uint16_t(std::min(4, std::min(3, c_tot / 4) + (c_tail >= 1 ? 1 : 0)));
+                    if (w > 0) state_->tier->credit(layer, int(e), w);
+                }
+                const double sc = double(c_tail) * 4.0 + double(c_tot) + double(e) * 1e-6;
+                cands.push_back({sc, int(e)});
+            }
+            std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            });
+            // Tag every active expert with non-zero mask (`3` = active/protected by default, overridden to
+            // `1` or `2` for admission candidates) so same-layer prefill admission NEVER self-evicts an
+            // expert that is still needed by a later lot in this same prefill window.
+            for (const auto & [sc, e] : cands) {
+                (void) sc;
+                mask[size_t(e)] = 3;
+            }
+            if (!incremental) {
+                // Cold prefill: top `cap` experts land in VRAM (`hot_misses`), so reserve HostTier's fair
+                // per-layer share for the NEXT `share` hottest non-VRAM experts (disjoint L1/L2 coverage).
+                // On cold startup free blocks absorb all `share` slots; on subsequent cold prompts (topic
+                // switch / repeat), allow the hottest non-VRAM experts to refresh inactive same-layer
+                // colder blocks up to a bounded per-layer budget (zero cross-layer or intra-layer theft).
+                const size_t vram_skip = (borrowed || cap <= 0) ? 0u : size_t(cap);
+                const int max_ev = std::clamp(share / 4, 8, 48);
+                state_->prefill_admit_rem[size_t(layer)] = max_ev;
+                int taken = 0;
+                int marked_ev = 0;
+                for (size_t i = vram_skip; i < cands.size() && taken < share; ++i) {
+                    const int e = cands[i].second;
+                    if (state_->tier->peek(layer, e) >= 0) { ++taken; continue; }
+                    const int c_tail = size_t(e) < tc.size() ? tc[size_t(e)] : 0;
+                    const int c_tot = tot[size_t(e)];
+                    if ((c_tot >= 4 || c_tail >= 1) && marked_ev < max_ev * 2) {
+                        mask[size_t(e)] = 2;
+                        ++marked_ev;
+                    } else {
+                        mask[size_t(e)] = 1;
+                    }
+                    ++taken;
+                }
+            } else {
+                // Incremental warm prefill: hot tool/context experts (`c_tail >= 2 || c_tot >= 4`) may
+                // reclaim free/released blocks or replace inactive same-layer cold/strictly-colder blocks
+                // within a bounded share-scaled budget (zero cross-layer or intra-layer prefill misses).
+                const int max_ev = std::clamp(share / 8, 8, 24);
+                state_->prefill_admit_rem[size_t(layer)] = max_ev;
+                int marked_ev = 0;
+                int marked_free = 0;
+                for (const auto & [sc, e] : cands) {
+                    (void) sc;
+                    if (resident(layer, e) || state_->tier->peek(layer, e) >= 0) continue;
+                    const int c_tail = size_t(e) < tc.size() ? tc[size_t(e)] : 0;
+                    const int c_tot = tot[size_t(e)];
+                    if ((c_tail >= 2 || c_tot >= 4) && marked_ev < max_ev * 2) {
+                        mask[size_t(e)] = 2;
+                        ++marked_ev;
+                    } else if (marked_free < share) {
+                        mask[size_t(e)] = 1;
+                        ++marked_free;
+                    }
+                }
+            }
+        }
+    }
+    return (state_->adaptive_heat && !host_coherent()) ? state_->policy.begin_prefill_window(layer, tc, tot, cap, borrowed, incremental) : std::vector<float>{};
 }
 void MixedExpertCache::set_staged_misses(bool enabled) {
     auto & s = *state_; checked(cudaStreamSynchronize(s.stream));
@@ -333,17 +425,34 @@ void MixedExpertCache::wait_misses() { state_->wait_misses_impl(); }
 uint64_t MixedExpertCache::prefetched() const { return state_->prefetch_count; }
 uint64_t MixedExpertCache::prefetch_used() const { return state_->prefetch_used; }
 void MixedExpertCache::set_prepacked(Prepacked p, bool registered) { state_->prepacked = std::move(p); state_->registered = registered; }
-void MixedExpertCache::set_host_tier(HostExpertTier * tier, bool prefetch, bool copy_back) {
-    auto & s = *state_; s.drip_quiesce(); s.tier_ev_pending = false;
+void MixedExpertCache::set_host_tier(HostExpertTier * tier, bool prefetch, bool copy_back, bool scan_bypass, bool decode_exclusive) {
+    auto & s = *state_;
+    if (s.tier && s.tier->cpu_lane_fetch_active())
+        throw std::logic_error("mixed cache: cannot replace host tier during active cpu lane fetch");
+    s.drip_quiesce();
+    if (s.tier || !s.tier_evs.empty() || s.scratch_done_valid[0] || s.scratch_done_valid[1]) {
+        checked(cudaStreamSynchronize(s.stream));
+        if (s.miss_stream) checked(cudaStreamSynchronize(s.miss_stream));
+        if (s.tier) s.tier->complete(s.tier->mark() + 1);
+    }
+    s.tier_clear_evs();
+    if (!tier) {
+        s.scratch_done_valid[0] = s.scratch_done_valid[1] = false;
+        s.scratch_has_layout = false;
+    }
     if (tier) { s.prepacked = [tier](int layer, int id) -> const char * { return tier->find(layer, id); }; s.registered = true; }
     else { s.prepacked = nullptr; s.registered = false; }
-    s.tier = tier; s.tier_prefetch = prefetch; s.tier_copy_back = copy_back;
+    s.tier = tier; s.tier_prefetch = prefetch; s.tier_copy_back = copy_back; s.tier_scan_bypass = scan_bypass;
+    s.tier_decode_exclusive = decode_exclusive;
+    s.prefill_admit_mask.clear();
+    s.prefill_admit_rem.clear();
 }
 HostExpertTier * MixedExpertCache::host_tier() const { return state_->tier; }
 void MixedExpertCache::tier_before(cudaStream_t other) {
     auto & s = *state_; if (!s.tier) return;
     if (!s.order_ev) checked(cudaEventCreateWithFlags(&s.order_ev, cudaEventDisableTiming));
     checked(cudaEventRecord(s.order_ev, s.miss_stream ? s.miss_stream : s.stream)); checked(cudaStreamWaitEvent(other, s.order_ev, 0));
+    if (s.drip_flying && s.drip_done) checked(cudaStreamWaitEvent(other, s.drip_done, 0));
 }
 void MixedExpertCache::tier_after(cudaEvent_t done) {
     auto & s = *state_; if (!s.tier) return;
@@ -585,7 +694,7 @@ void MixedExpertCache::reserve_staging(int min_cap) {
 }
 std::vector<int> MixedExpertCache::evict_until_free(size_t want, int protect) {
     auto & s = *state_; std::vector<int> out;
-    s.wait_misses_impl(); checked(cudaDeviceSynchronize());  // no kernel or copy may still use a victim
+    s.wait_misses_impl(); s.drip_quiesce(); checked(cudaDeviceSynchronize());  // no kernel or copy may still use a victim
     for (;;) {
         if (tqllm::device_free_bytes() >= want) break;
         auto victim = s.banks.end();
@@ -662,12 +771,11 @@ void MixedExpertCache::commit_verify_heat(int layer, const int * committed_ids, 
         s.heat_at[k] = s.layer_uses[size_t(layer)];
     }
     if (use_adaptive) {
-        std::vector<int> committed_misses;
         if (!vm.empty()) {
-            committed_misses.reserve(vm.size());
+            bool any_committed_miss = false;
             for (int id : vm)
-                if (id >= 0 && id < s.experts && s.mark[size_t(id)] == s.gen) committed_misses.push_back(id);
-            s.policy.adapt_w_long(layer, bank.cap, committed_misses, n_committed);
+                if (id >= 0 && id < s.experts && s.mark[size_t(id)] == s.gen) { any_committed_miss = true; break; }
+            if (any_committed_miss) s.policy.adapt_w_long(layer, bank.cap, uniq, n_committed);
         }
         const size_t per_tok = count / size_t(n_committed);
         if (per_tok > 0) {
@@ -693,6 +801,529 @@ void MixedExpertCache::commit_verify_heat(int layer, const int * committed_ids, 
     vm.clear();
 }
 
+std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std::vector<int> & cpu_miss_ids,
+                                                            int n_tokens, bool defer_heat, bool has_gpu_hits,
+                                                            int max_promote, bool require_in_tier,
+                                                            std::vector<int> * async_promote) {
+    auto & s = *state_;
+    std::vector<int> promote;
+    if (async_promote) async_promote->clear();
+    if (layer < 0 || layer >= s.layers || cpu_miss_ids.empty()) return promote;
+    const auto it = s.banks.find(layer);
+    if (it == s.banks.end()) return cpu_miss_ids;  // bank not built yet: let GPU prepare() initialize it
+    auto & bank = *it->second;
+
+    // Deduplicate incoming CPU misses while preserving order.
+    std::vector<int> uniq;
+    uniq.reserve(cpu_miss_ids.size());
+    for (int id : cpu_miss_ids) {
+        if (id < 0 || id >= s.experts) continue;
+        if (std::find(uniq.begin(), uniq.end(), id) == uniq.end()) uniq.push_back(id);
+    }
+    if (uniq.empty()) return promote;
+
+    const bool use_adaptive = s.adaptive_heat && !host_coherent() && s.policy.layers > 0;
+
+    // 1) Decide promotions BEFORE accounting so eagerly promoted IDs are accounted solely by the caller's prepare()
+    //    (zero double-counting and zero double-decay). Full-bank async promotions stay in `stay_uniq` so they are
+    //    accounted here and executed immediately on the CPU/scratch lane before background D2H+H2D runs after compute.
+    int empty_slots = 0;
+    for (int j = 0; j < bank.cap; ++j) empty_slots += (bank.ids[size_t(j)] < 0);
+    if (empty_slots > 0) {
+        int cap = empty_slots;
+        if (s.tier && s.tier->has_layer(layer)) {
+            const int tier_active = s.tier->class_active_blocks(layer);
+            if (tier_active > 0) {
+                const int max_tier = std::max(1, tier_active / (s.tier_copy_back ? 2 : 1));
+                cap = std::min(cap, max_tier);
+            }
+        }
+        const int take = std::min<int>(cap, int(uniq.size()));
+        promote.assign(uniq.begin(), uniq.begin() + take);
+    } else if (max_promote > 0 && use_adaptive) {
+        // Full bank: promote at most `max_promote` genuinely hot RAM-resident candidates that beat the
+        // coldest VRAM resident with hysteresis and recent decayed heat, keeping VRAM responsive across
+        // topic shifts without stalling GPU on NVMe reads.
+        float min_vram = 1e30f;
+        bool has_victim = false;
+        for (int j = 0; j < bank.cap; ++j) {
+            const int e = bank.ids[size_t(j)];
+            if (e < 0 || bank.dripping[size_t(j)]) continue;
+            const float sc = s.policy.blended(layer, e);
+            if (!has_victim || sc < min_vram) {
+                min_vram = sc;
+                has_victim = true;
+            }
+        }
+        if (has_victim) {
+            const float thresh = std::max(0.85f, min_vram * 1.50f);
+            std::vector<std::pair<float, int>> cands;
+            for (int id : uniq) {
+                if (require_in_tier && s.tier && s.tier->peek(layer, id) < 0) continue;
+                const float recent_heat = s.heat_of(layer, id);
+                const float sc = s.policy.blended(layer, id);
+                if (recent_heat >= 1.2f && sc > thresh) cands.push_back({sc, id});
+            }
+            std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+            std::vector<int> & dst = (async_promote && can_promote_async(layer)) ? *async_promote : promote;
+            for (size_t i = 0; i < cands.size() && int(dst.size()) < max_promote; ++i)
+                dst.push_back(cands[i].second);
+        }
+    }
+
+    auto is_promoted = [&](int id) {
+        return std::find(promote.begin(), promote.end(), id) != promote.end();
+    };
+    std::vector<int> stay_uniq;
+    stay_uniq.reserve(uniq.size());
+    for (int id : uniq)
+        if (!is_promoted(id)) stay_uniq.push_back(id);
+
+    // 2) Account only for experts staying on the CPU lane (promoted IDs will be accounted by prepare()).
+    const bool will_call_gpu = has_gpu_hits || !promote.empty();
+    if (!will_call_gpu) {
+        if (!s.layer_calls.empty()) ++s.layer_calls[size_t(layer)];
+        ++s.layer_uses[size_t(layer)];
+    }
+
+    if (stay_uniq.empty()) return promote;
+
+    if (defer_heat) {
+        auto & vm = s.verify_misses[size_t(layer)];
+        for (int id : stay_uniq) {
+            if (std::find(vm.begin(), vm.end(), id) == vm.end()) vm.push_back(id);
+        }
+    } else {
+        for (int id : cpu_miss_ids) {
+            if (id >= 0 && id < s.experts && !is_promoted(id))
+                ++s.frequency[size_t(layer) * size_t(s.experts) + size_t(id)];
+        }
+        for (int id : stay_uniq) {
+            const size_t k = size_t(layer) * size_t(s.experts) + size_t(id);
+            s.heat[k] = s.heat_of(layer, id) + 1.f;
+            // When caller will run prepare() for GPU hits/promotions in this same step, prepare() increments
+            // layer_uses[layer] and decays the layer once; align heat_at and pre-compensate credit_decode.
+            s.heat_at[k] = s.layer_uses[size_t(layer)] + (will_call_gpu ? 1u : 0u);
+        }
+        if (use_adaptive) {
+            s.policy.adapt_w_long(layer, bank.cap, stay_uniq, std::max(1, n_tokens));
+            const float w = 1.0f / float(std::max(1, n_tokens));
+            if (!will_call_gpu) {
+                s.policy.decay_layer(layer, ExpertHeatPolicy::kShortDecay, ExpertHeatPolicy::kLongDecay);
+                s.policy.credit_decode(layer, stay_uniq, w);
+            } else {
+                s.policy.credit_decode_split(layer, stay_uniq,
+                                             w / ExpertHeatPolicy::kShortDecay,
+                                             w / ExpertHeatPolicy::kLongDecay);
+            }
+        }
+    }
+    return promote;
+}
+
+bool MixedExpertCache::can_promote_async(int layer) const {
+    const auto & s = *state_;
+    if (!s.tier || !s.registered || !s.miss_stream || host_coherent()) return false;
+    const auto it = s.banks.find(layer);
+    return it != s.banks.end() && !it->second->pending;
+}
+
+bool MixedExpertCache::quiesce_drip_noexcept() noexcept {
+    auto & s = *state_;
+    if (!s.drip) return true;
+    const cudaError_t e = cudaStreamSynchronize(s.drip);
+    if (e == cudaSuccess) {
+        s.drip_flying = false;
+        s.drip_unmark();
+        return true;
+    }
+    return false;
+}
+
+int MixedExpertCache::promote_async(int layer, const std::vector<int> & expert_ids, bool defer_heat) {
+    auto & s = *state_;
+    if (!can_promote_async(layer) || expert_ids.empty()) return 0;
+    if (s.drip_flying) {
+        const cudaError_t q = cudaEventQuery(s.drip_done);
+        if (q == cudaErrorNotReady) return 0;  // keep at most 1 async promotion in flight across the rank
+        checked(q);
+        s.drip_flying = false;
+        s.drip_unmark();
+    }
+    if (!s.drip) {
+        int least = 0, greatest = 0;
+        checked(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        checked(cudaStreamCreateWithPriority(&s.drip, cudaStreamNonBlocking, least));
+    }
+    if (!s.drip_done) checked(cudaEventCreateWithFlags(&s.drip_done, cudaEventDisableTiming));
+    s.tier_poll();
+    struct UnpinTier { HostExpertTier * t; ~UnpinTier() { if (t) t->unpin_all(); } } unpin_tier{s.tier};
+    State::Bank & bank = *s.banks.at(layer);
+    const bool use_adaptive = s.adaptive_heat && !host_coherent() && s.policy.layers > 0;
+    const bool tier_do_demote = s.tier_copy_back || s.tier_decode_exclusive;
+    const bool tier_do_release = s.tier_decode_exclusive;
+    const size_t exp_b = State::expert_bytes(bank);
+
+    const size_t max_items = expert_ids.size();
+    std::vector<void *> back_dst, h2d_dst;
+    std::vector<const void *> back_src, h2d_src;
+    std::vector<size_t> back_bytes, h2d_bytes;
+    std::vector<int> demoted;
+    struct Commit {
+        int slot, old_id, id;
+        uint64_t old_age, old_pf_age;
+        uint8_t old_spec;
+    };
+    std::vector<Commit> commits;
+    back_dst.reserve(max_items * 6u);
+    back_src.reserve(max_items * 6u);
+    back_bytes.reserve(max_items * 6u);
+    h2d_dst.reserve(max_items * 6u);
+    h2d_src.reserve(max_items * 6u);
+    h2d_bytes.reserve(max_items * 6u);
+    demoted.reserve(max_items);
+    commits.reserve(max_items);
+
+    auto is_protected = [&](int e) {
+        return e >= 0 && std::find(expert_ids.begin(), expert_ids.end(), e) != expert_ids.end();
+    };
+
+    bool h2d_started = false;
+    try {
+        for (int id : expert_ids) {
+            if (id < 0 || id >= s.experts) continue;
+            if (std::find(bank.ids.begin(), bank.ids.end(), id) != bank.ids.end()) continue;
+            if (s.tier->peek(layer, id) < 0) continue;
+            const char * packed_src = s.tier->find(layer, id);
+            if (!packed_src) continue;
+            s.validate_prepacked(bank, packed_src);
+
+            int target = -1;
+            bool skipped_drip = false;
+            if (use_adaptive) {
+                static const std::vector<uint8_t> no_protected;
+                target = s.policy.pick_victim(layer, bank.ids, bank.ages, bank.dripping, is_protected,
+                                              no_protected, false, skipped_drip, &bank.in_use);
+            } else {
+                double vt = 0.0;
+                for (int pass = 0; pass < 2 && target < 0; ++pass) {
+                    for (int j = 0; j < bank.cap; ++j) {
+                        const int old = bank.ids[size_t(j)];
+                        if (is_protected(old) || bank.dripping[size_t(j)]) continue;
+                        if (pass == 0 && bank.in_use[size_t(j)]) continue;
+                        if (old < 0) { target = j; break; }
+                        const double vj = s.heat_of(layer, old);
+                        if (target < 0 || vj < vt || (vj == vt && bank.ages[size_t(j)] < bank.ages[size_t(target)])) {
+                            target = j;
+                            vt = vj;
+                        }
+                    }
+                }
+            }
+            if (target < 0) continue;
+            const int old_id = bank.ids[size_t(target)];
+            if (tier_do_demote && old_id >= 0) {
+                const uint16_t hint = s.demote_freq_hint(layer, old_id);
+                if (char * home = s.tier->demote(layer, old_id, s.tier_fence, hint)) {
+                    demoted.push_back(old_id);
+                    const size_t d2h_b = for_each_bank_plane(bank, target, [&](char * dev, size_t po, size_t bytes) {
+                        back_dst.push_back(home + po);
+                        back_src.push_back(dev);
+                        back_bytes.push_back(bytes);
+                    });
+                    ++s.counters.demote_copies;
+                    s.counters.demote_bytes += d2h_b;
+                } else if (s.tier->peek(layer, old_id) >= 0) {
+                    ++s.counters.demote_skipped;
+                }
+            }
+            const size_t off = for_each_bank_plane(bank, target, [&](char * dev, size_t po, size_t bytes) {
+                h2d_dst.push_back(dev);
+                h2d_src.push_back(packed_src + po);
+                h2d_bytes.push_back(bytes);
+                ++s.counters.miss_copies;
+            });
+            s.counters.transfer_bytes += off;
+            s.counters.miss_copy_bytes += off;
+            if (old_id >= 0) ++s.counters.evictions;
+            ++s.counters.misses;
+
+            commits.push_back({target, old_id, id, bank.ages[size_t(target)], bank.pf_age[size_t(target)],
+                               bank.speculative[size_t(target)]});
+            s.note_evict(layer, bank, target);
+            s.note_fetch(layer, id, exp_b);
+            bank.ids[size_t(target)] = id;
+            bank.ages[size_t(target)] = defer_heat ? 0 : ++s.clock;
+            bank.pf_age[size_t(target)] = 0;
+            bank.speculative[size_t(target)] = 0;
+            bank.inflight[size_t(target)] = 1;
+        }
+        if (commits.empty()) return 0;
+
+        // Order background D2H+H2D after this layer's compute on `s.stream` and any prior copies on `s.miss_stream`.
+        if (!bank.released) checked(cudaEventCreateWithFlags(&bank.released, cudaEventDisableTiming));
+        checked(cudaEventRecord(bank.released, s.stream));
+        bank.used = true;
+        checked(cudaStreamWaitEvent(s.drip, bank.released, 0));
+        if (s.miss_stream) {
+            if (!s.order_ev) checked(cudaEventCreateWithFlags(&s.order_ev, cudaEventDisableTiming));
+            checked(cudaEventRecord(s.order_ev, s.miss_stream));
+            checked(cudaStreamWaitEvent(s.drip, s.order_ev, 0));
+        }
+        if (!back_dst.empty()) {
+            checked(tqllm_cuda::memcpy_batch_async(back_dst.data(), back_src.data(), back_bytes.data(),
+                                                   back_dst.size(), s.drip, true));
+        }
+        if (!h2d_dst.empty()) {
+            h2d_started = true;
+            checked(tqllm_cuda::memcpy_batch_async(h2d_dst.data(), h2d_src.data(), h2d_bytes.data(),
+                                                   h2d_dst.size(), s.drip, true));
+        }
+        if (tier_do_release) {
+            for (const auto & c : commits) s.tier->release(layer, c.id);
+        }
+        if (!bank.ready) checked(cudaEventCreateWithFlags(&bank.ready, cudaEventDisableTiming));
+        checked(cudaEventRecord(bank.ready, s.drip));
+        bank.pending = true;
+        checked(cudaEventRecord(s.drip_done, s.drip));
+        s.drip_flying = true;
+        s.tier_epoch(s.drip);
+        return int(commits.size());
+    } catch (...) {
+        if (s.drip) cudaStreamSynchronize(s.drip);
+        for (const auto & c : commits) {
+            if (bank.ids[size_t(c.slot)] == c.id) {
+                if (h2d_started) {
+                    // H2D submission may have overwritten slot contents: invalidate instead of restoring old_id.
+                    bank.ids[size_t(c.slot)] = -1;
+                    bank.ages[size_t(c.slot)] = 0;
+                    bank.pf_age[size_t(c.slot)] = 0;
+                    bank.speculative[size_t(c.slot)] = 0;
+                } else {
+                    bank.ids[size_t(c.slot)] = c.old_id;
+                    bank.ages[size_t(c.slot)] = c.old_age;
+                    bank.pf_age[size_t(c.slot)] = c.old_pf_age;
+                    bank.speculative[size_t(c.slot)] = c.old_spec;
+                }
+                bank.inflight[size_t(c.slot)] = 0;
+            }
+        }
+        bank.pending = false;
+        s.drip_flying = false;
+        for (int old_id : demoted) s.tier->discard(layer, old_id);
+        throw;
+    }
+}
+
+void MixedExpertCache::begin_cpu_lane_fetch(int layer, const std::vector<int> & expert_ids,
+                                            HostExpertTier::CpuLaneFetch & out) {
+    auto & s = *state_;
+    if (out.async_active || !out.miss_pos.empty() || (s.tier && s.tier->cpu_lane_fetch_active()))
+        throw std::logic_error("mixed cache: overlapping cpu lane fetch");
+    out = HostExpertTier::CpuLaneFetch{};
+    if (!s.tier || layer < 0 || layer >= s.layers || expert_ids.empty()) {
+        out.layer = layer;
+        out.ids = expert_ids;
+        out.ptrs.assign(expert_ids.size(), nullptr);
+        return;
+    }
+    s.sync_layer_ready_host(layer);
+    s.tier_epoch();
+    try {
+        s.tier->begin_cpu_lane_fetch(layer, expert_ids, s.tier_fence, out);
+    } catch (...) {
+        if (!s.tier->cpu_lane_fetch_active()) s.tier->unpin_all();
+        throw;
+    }
+}
+
+bool MixedExpertCache::take_ready_cpu_lane_misses(HostExpertTier::CpuLaneFetch & out, std::vector<size_t> & ready_u) {
+    auto & s = *state_;
+    if (!s.tier) {
+        ready_u.clear();
+        return false;
+    }
+    return s.tier->take_ready_cpu_lane_misses(out, ready_u);
+}
+
+void MixedExpertCache::finish_cpu_lane_fetch(HostExpertTier::CpuLaneFetch & out) {
+    auto & s = *state_;
+    if (!s.tier) return;
+    s.tier->finish_cpu_lane_fetch(out);
+}
+
+void MixedExpertCache::abort_cpu_lane_fetch(HostExpertTier::CpuLaneFetch & out) noexcept {
+    auto & s = *state_;
+    if (!s.tier) return;
+    s.tier->abort_cpu_lane_fetch(out);
+    if (!s.tier->cpu_lane_fetch_active()) s.tier->unpin_all();
+}
+
+void MixedExpertCache::release_host_tier_pins() {
+    auto & s = *state_;
+    if (s.tier) s.tier->unpin_all();
+}
+
+void MixedExpertCache::pin_host_tier_ram_hits_ext(int layer, const std::vector<int> & expert_ids,
+                                                  std::vector<const char *> & out_ptrs, std::vector<int> & out_blocks) {
+    auto & s = *state_;
+    out_ptrs.assign(expert_ids.size(), nullptr);
+    out_blocks.clear();
+    if (!s.tier || layer < 0 || layer >= s.layers || expert_ids.empty()) return;
+    s.sync_layer_ready_host(layer);
+    s.tier_poll();
+    s.tier->pin_ram_hits_ext(layer, expert_ids, out_ptrs, out_blocks);
+}
+
+void MixedExpertCache::unpin_host_tier_ext(int layer, const std::vector<int> & blocks) {
+    auto & s = *state_;
+    if (s.tier && layer >= 0 && layer < s.layers && !blocks.empty()) s.tier->unpin_ext_blocks(layer, blocks);
+}
+
+size_t MixedExpertCache::init_transient_scratch(int num_slots, size_t max_slot_bytes) {
+    auto & s = *state_;
+    if (s.miss_stream) checked(cudaStreamSynchronize(s.miss_stream));
+    checked(cudaStreamSynchronize(s.stream));
+    s.scratch_done_valid[0] = s.scratch_done_valid[1] = false;
+    s.scratch_has_layout = false;
+    if (num_slots < 2 || (num_slots & 1) != 0 || max_slot_bytes == 0) {
+        if (s.scratch_dev) { cudaFree(s.scratch_dev); s.scratch_dev = nullptr; }
+        s.scratch_bytes = 0;
+        s.scratch_slots = 0;
+        return 0;
+    }
+    const size_t need = max_slot_bytes * size_t(num_slots) + 6u * (size_t(65536) + 256u);
+    if (need > s.scratch_bytes) {
+        if (s.scratch_dev) { cudaFree(s.scratch_dev); s.scratch_dev = nullptr; s.scratch_bytes = 0; }
+        void * p = nullptr;
+        checked(cudaMalloc(&p, need));
+        s.scratch_dev = static_cast<char *>(p);
+        s.scratch_bytes = need;
+    }
+    s.scratch_slots = num_slots;
+    return s.scratch_bytes;
+}
+
+int MixedExpertCache::transient_scratch_slots() const { return state_->scratch_slots; }
+
+MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratch(
+    int layer, const std::vector<int> & expert_ids, const std::vector<const char *> & ptrs, int group) {
+    auto & s = *state_;
+    if (group < 0 || group > 1) throw std::invalid_argument("mixed cache: invalid transient scratch group");
+    if (!s.scratch_dev || s.scratch_slots < 2)
+        throw std::logic_error("mixed cache: transient scratch not initialized");
+    const int half = s.scratch_slots / 2;
+    const int count = int(ptrs.size());
+    if (count <= 0 || count > half || expert_ids.size() != ptrs.size())
+        throw std::invalid_argument("mixed cache: invalid transient scratch batch size");
+    for (int i = 0; i < count; ++i) {
+        if (!ptrs[size_t(i)]) throw std::invalid_argument("mixed cache: null host pointer in stage_transient_scratch");
+    }
+    const auto it = s.banks.find(layer);
+    if (it == s.banks.end()) throw std::logic_error("mixed cache: transient scratch requires built layer bank");
+    const auto & bank = *it->second;
+
+    size_t total_need = 0;
+    for (int p = 0; p < 3; ++p) {
+        total_need += expert_bank_piece_span(bank.stride[p] * size_t(s.scratch_slots));
+        if (bank.aux_stride[p]) total_need += expert_bank_piece_span(bank.aux_stride[p] * size_t(s.scratch_slots));
+    }
+    if (total_need > s.scratch_bytes)
+        throw std::runtime_error("mixed cache: transient scratch too small for layer layout");
+
+    char * base = s.scratch_dev;
+    std::array<Mat, 3> mats{};
+    for (int p = 0; p < 3; ++p) {
+        Mat m = bank.matrices[p];
+        m.rows = (m.rows / bank.cap) * s.scratch_slots;
+        m.p = base;
+        base += expert_bank_piece_span(bank.stride[p] * size_t(s.scratch_slots));
+        if (bank.aux_stride[p]) {
+            m.aux = base;
+            base += expert_bank_piece_span(bank.aux_stride[p] * size_t(s.scratch_slots));
+        } else {
+            m.aux = nullptr;
+        }
+        mats[size_t(p)] = m;
+    }
+
+    const bool split = s.miss_stream != nullptr;
+    cudaStream_t up = split ? s.miss_stream : s.stream;
+    const bool same_layout = s.scratch_has_layout &&
+                             s.scratch_last_stride == bank.stride &&
+                             s.scratch_last_aux == bank.aux_stride;
+    if (split) {
+        if (!same_layout) {
+            for (int g = 0; g < 2; ++g) {
+                if (s.scratch_done_valid[g] && s.scratch_done[g])
+                    checked(cudaStreamWaitEvent(up, s.scratch_done[g], 0));
+            }
+        } else if (s.scratch_done_valid[group] && s.scratch_done[group]) {
+            checked(cudaStreamWaitEvent(up, s.scratch_done[group], 0));
+        }
+    }
+    s.scratch_last_stride = bank.stride;
+    s.scratch_last_aux = bank.aux_stride;
+    s.scratch_has_layout = true;
+
+    const int slot_base = group * half;
+    std::vector<void *> dsts;
+    std::vector<const void *> srcs;
+    std::vector<size_t> bytes;
+    dsts.reserve(size_t(count) * 6u);
+    srcs.reserve(size_t(count) * 6u);
+    bytes.reserve(size_t(count) * 6u);
+    size_t total_b = 0;
+    for (int i = 0; i < count; ++i) {
+        const char * src = ptrs[size_t(i)];
+        if (s.tier && expert_ids[size_t(i)] >= 0) s.tier->touch_for_dma(layer, expert_ids[size_t(i)]);
+        const int slot = slot_base + i;
+        size_t po = 0;
+        for (int p = 0; p < 3; ++p) {
+            char * dp = static_cast<char *>(const_cast<void *>(mats[size_t(p)].p)) + size_t(slot) * bank.stride[p];
+            dsts.push_back(dp);
+            srcs.push_back(src + po);
+            bytes.push_back(bank.stride[p]);
+            po += bank.stride[p];
+            if (bank.aux_stride[p]) {
+                char * da = static_cast<char *>(const_cast<void *>(mats[size_t(p)].aux)) + size_t(slot) * bank.aux_stride[p];
+                dsts.push_back(da);
+                srcs.push_back(src + po);
+                bytes.push_back(bank.aux_stride[p]);
+                po += bank.aux_stride[p];
+            }
+        }
+        total_b += po;
+    }
+    checked(tqllm_cuda::memcpy_batch_async(dsts.data(), srcs.data(), bytes.data(), dsts.size(), up, split));
+    s.counters.transfer_bytes += total_b;
+    s.counters.miss_copy_bytes += total_b;
+    s.counters.miss_copies += dsts.size();
+    if (split) {
+        if (!s.scratch_ready[group]) checked(cudaEventCreateWithFlags(&s.scratch_ready[group], cudaEventDisableTiming));
+        checked(cudaEventRecord(s.scratch_ready[group], up));
+    }
+    if (s.tier) s.tier_epoch();
+    return {mats[0], mats[1], mats[2], slot_base, count, group};
+}
+
+void MixedExpertCache::wait_transient_scratch(int group) {
+    auto & s = *state_;
+    if (group < 0 || group > 1) throw std::invalid_argument("mixed cache: invalid transient scratch group");
+    if (s.miss_stream && s.scratch_ready[group])
+        checked(cudaStreamWaitEvent(s.stream, s.scratch_ready[group], 0));
+}
+
+void MixedExpertCache::release_transient_scratch(int group) {
+    auto & s = *state_;
+    if (group < 0 || group > 1) throw std::invalid_argument("mixed cache: invalid transient scratch group");
+    if (s.miss_stream) {
+        if (!s.scratch_done[group]) checked(cudaEventCreateWithFlags(&s.scratch_done[group], cudaEventDisableTiming));
+        checked(cudaEventRecord(s.scratch_done[group], s.stream));
+        s.scratch_done_valid[group] = true;
+    }
+}
+
 void MixedExpertCache::reset_usage() { auto & s = *state_; std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); if (s.policy.layers) s.policy.reset(); }
 void MixedExpertCache::add_device_counters(uint64_t hits, uint64_t misses, uint64_t prefetched, uint64_t bytes) {
     auto & s = *state_; s.counters.hits += hits; s.counters.misses += misses; s.counters.transfer_bytes += bytes; s.prefetch_count += prefetched;
@@ -716,6 +1347,9 @@ void MixedExpertCache::clear() {
     auto & s = *state_; s.wait_misses_impl(); checked(cudaStreamSynchronize(s.stream)); s.drip_quiesce();
     checked(s.raw_repack.sync_split());
     s.active = -1; s.banks.clear(); s.refill_queue.clear();
+    s.prefill_admit_mask.clear(); s.prefill_admit_rem.clear();
+    s.scratch_done_valid[0] = s.scratch_done_valid[1] = false;
+    s.scratch_has_layout = false;
     std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); if (s.policy.layers) s.policy.reset(); s.counters = {}; s.peak = s.clock = 0;
 }
 }

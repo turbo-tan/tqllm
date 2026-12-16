@@ -38,6 +38,8 @@
 
 using namespace tqllm;
 
+int ds41_cuda_serve_ext_tests(const std::string &iq_path);  // ds41_cuda_serve_ext.cpp
+
 namespace {
 
 int g_failures = 0;
@@ -746,28 +748,145 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
     const auto t_eager = run_decode(/*disable_graphs=*/true, false, false, l_eager);
     const auto t_graph = run_decode(/*disable_graphs=*/false, /*drop_bank_mid=*/true, false, l_graph);
     const auto t_fail = run_decode(/*disable_graphs=*/false, false, /*inject_fail=*/true, l_fail);
-    check(t_graph == t_eager, "graphed decode tokens match eager across parity flip & bank drop");
-    check(std::memcmp(l_graph.data(), l_eager.data(), size_t(V) * sizeof(float)) == 0,
-          "graphed decode logits match eager bitwise");
-    check(t_fail == t_eager, "decode after injected graph capture failure matches eager tokens");
-    check(std::memcmp(l_fail.data(), l_eager.data(), size_t(V) * sizeof(float)) == 0,
-          "decode after injected graph capture failure matches eager logits bitwise");
+    check(t_graph == t_eager && std::memcmp(l_graph.data(), l_eager.data(), size_t(V) * sizeof(float)) == 0,
+          "graphed decode matches eager bitwise across parity flip & bank drop");
+    check(t_fail == t_eager && std::memcmp(l_fail.data(), l_eager.data(), size_t(V) * sizeof(float)) == 0,
+          "decode after injected graph capture failure matches eager bitwise");
+
+    // Multi-token verify CUDA graph parity across n in {2, 3, 5}, odd & even pos, partial commit rewind, and failure fallback.
+    {
+        auto run_verify = [&](bool disable_graphs, bool inject_fail, std::vector<float> &final_logits) {
+            auto eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+            eng->set_ignore_eos(true);
+            auto &ds = static_cast<Ds41Cuda &>(*eng);
+            ds.disable_decode_graphs = disable_graphs;
+            ds.spec_begin(prompt, 1, 0);
+            uint32_t cur = ds.spec_tokens(0).at(0), pos = uint32_t(prompt.size());
+            std::vector<uint32_t> out = {cur};
+            if (inject_fail) ds.fail_next_graph_capture = true;
+            const std::pair<int, int> plan[] = {{3, 1}, {3, 2}, {3, 3}, {2, 1}, {2, 2}, {5, 1}, {5, 3}};
+            for (size_t si = 0; si < sizeof(plan) / sizeof(plan[0]); ++si) {
+                const int vn = plan[si].first, ck = plan[si].second;
+                std::vector<uint32_t> batch(size_t(vn), 0u), next(size_t(vn), 0u);
+                batch[0] = cur;
+                for (int i = 1; i < vn; ++i) batch[size_t(i)] = uint32_t((cur + uint32_t(i * 5 + si)) % V);
+                ds.forward_verify(batch.data(), int(pos), vn, next.data(), /*client=*/false);
+                ds.commit_verify(ck);
+                pos += uint32_t(ck); cur = next[size_t(ck - 1)];
+                out.insert(out.end(), next.begin(), next.end());
+                if (inject_fail && si == 0) {
+                    check(ds.disable_decode_graphs, "verify graph capture failure disables graphs");
+                    for (const auto &dg : ds.decode_graphs)
+                        for (const auto &vg : dg.verify) check(!vg.pre[0] && !vg.pre[1] && !vg.shared, "verify fail clears");
+                }
+            }
+            if (!disable_graphs && !inject_fail) {
+                const auto &v = ds.decode_graphs.at(0).verify;
+                check(v[0].pre[0] && v[0].pre[1] && v[0].shared && v[1].pre[0] && v[1].pre[1] && v[1].shared &&
+                      v[3].pre[0] && v[3].pre[1] && v[3].shared, "graphed verify captured pre[0/1] & shared for n=2,3,5");
+            }
+            final_logits.resize(size_t(V));
+            ds41_check(cudaMemcpy(final_logits.data(), eng->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost), "verify logits");
+            return out;
+        };
+        std::vector<float> vl_e, vl_g, vl_f;
+        const auto vt_e = run_verify(true, false, vl_e), vt_g = run_verify(false, false, vl_g), vt_f = run_verify(false, true, vl_f);
+        check(vt_g == vt_e && std::memcmp(vl_g.data(), vl_e.data(), size_t(V) * sizeof(float)) == 0, "graphed verify matches eager bitwise");
+        check(vt_f == vt_e && std::memcmp(vl_f.data(), vl_e.data(), size_t(V) * sizeof(float)) == 0, "verify fallback matches eager bitwise");
+    }
+
+    // Short-context indexer boundary (non-cand_src topk-source layer with mv <= top_k crossing to mv > top_k):
+    // must graph BOTH sides (lightweight k_idx_topk-only below top_k, full TC scorer above top_k) and match eager bitwise.
+    {
+        auto bnd_cfg = cfg;
+        bnd_cfg.indexer_top_k = 70;  // prompt.size()=136 -> mv=68 <= 70; crosses to mv=71 > 70 at pos=141 (n=1) / pos=139 (n=3)
+        auto run_bnd_decode = [&](bool disable_graphs, std::vector<float> &final_logits) {
+            auto eng = make_ds41_engine(g, bnd_cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+            eng->set_ignore_eos(true);
+            auto &ds = static_cast<Ds41Cuda &>(*eng);
+            ds.disable_decode_graphs = disable_graphs;
+            ds.spec_begin(prompt, 1, 0);
+            uint32_t cur = ds.spec_tokens(0).at(0);
+            std::vector<uint32_t> toks = {cur};
+            for (int s = 0; s < 10; ++s) {
+                cur = ds.step(cur, uint32_t(prompt.size()) + uint32_t(s), true, nullptr);
+                toks.push_back(cur);
+                if (!disable_graphs && s == 1) {
+                    const auto &dg0 = ds.decode_graphs.at(0);
+                    check(dg0.pre[0] && dg0.pre[1] && dg0.pre_key[0] == 1ull && dg0.pre_key[1] == 1ull,
+                          "short-context decode captures lightweight pre[0/1] graphs when mv <= top_k");
+                }
+            }
+            if (!disable_graphs) {
+                const auto &dg0 = ds.decode_graphs.at(0);
+                check(dg0.pre[0] && dg0.pre[1] && (dg0.pre_key[0] & 2ull) != 0 && (dg0.pre_key[1] & 2ull) != 0,
+                      "short-context decode recaptures full indexer pre[0/1] graphs after crossing mv > top_k");
+            }
+            final_logits.resize(size_t(V));
+            ds41_check(cudaMemcpy(final_logits.data(), eng->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost),
+                       "reading boundary decode logits");
+            return toks;
+        };
+        std::vector<float> bd_e, bd_g;
+        const auto bt_e = run_bnd_decode(true, bd_e);
+        const auto bt_g = run_bnd_decode(false, bd_g);
+        check(bt_g == bt_e && std::memcmp(bd_g.data(), bd_e.data(), size_t(V) * sizeof(float)) == 0,
+              "short-context graphed decode matches eager bitwise across mv <= top_k -> mv > top_k boundary");
+
+        auto run_bnd_verify = [&](bool disable_graphs, std::vector<float> &final_logits) {
+            auto eng = make_ds41_engine(g, bnd_cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+            eng->set_ignore_eos(true);
+            auto &ds = static_cast<Ds41Cuda &>(*eng);
+            ds.disable_decode_graphs = disable_graphs;
+            ds.spec_begin(prompt, 1, 0);
+            uint32_t cur = ds.spec_tokens(0).at(0), pos = uint32_t(prompt.size());
+            std::vector<uint32_t> out = {cur};
+            // pos=136 (mv_hi=69,p=0), 137 (mv_hi=70,p=1), 139 (straddles 70->71,p=1), 140 (mv_hi=71,p=0), 142 (mv_hi=72,p=0)
+            const std::pair<int, int> plan[] = {{3, 1}, {3, 2}, {3, 1}, {3, 2}, {3, 2}};
+            for (size_t si = 0; si < sizeof(plan) / sizeof(plan[0]); ++si) {
+                const int vn = plan[si].first, ck = plan[si].second;
+                std::vector<uint32_t> batch(size_t(vn), 0u), next(size_t(vn), 0u);
+                batch[0] = cur;
+                for (int i = 1; i < vn; ++i) batch[size_t(i)] = uint32_t((cur + uint32_t(i * 3 + si)) % V);
+                ds.forward_verify(batch.data(), int(pos), vn, next.data(), /*client=*/false);
+                ds.commit_verify(ck);
+                pos += uint32_t(ck); cur = next[size_t(ck - 1)];
+                out.insert(out.end(), next.begin(), next.end());
+                if (!disable_graphs && si == 1) {
+                    const auto &vg1 = ds.decode_graphs.at(0).verify[1];
+                    check(vg1.pre[0] && vg1.pre[1] && vg1.pre_key[0] == 1ull && vg1.pre_key[1] == 1ull,
+                          "short-context verify captures lightweight pre[0/1] graphs when mv_hi <= top_k");
+                }
+            }
+            if (!disable_graphs) {
+                const auto &vg1 = ds.decode_graphs.at(0).verify[1];
+                check(vg1.pre[0] && vg1.pre[1] && (vg1.pre_key[0] & 2ull) != 0 && (vg1.pre_key[1] & 2ull) != 0,
+                      "short-context verify recaptures full indexer pre[0/1] graphs across straddling mv_hi > top_k");
+            }
+            final_logits.resize(size_t(V));
+            ds41_check(cudaMemcpy(final_logits.data(), eng->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost),
+                       "reading boundary verify logits");
+            return out;
+        };
+        std::vector<float> bv_e, bv_g;
+        const auto bvt_e = run_bnd_verify(true, bv_e);
+        const auto bvt_g = run_bnd_verify(false, bv_g);
+        check(bvt_g == bvt_e && std::memcmp(bv_g.data(), bv_e.data(), size_t(V) * sizeof(float)) == 0,
+              "short-context graphed verify matches eager bitwise across straddling mv_hi <= top_k -> mv_hi > top_k");
+    }
 
     // Short context (context < sliding_window -> ring_rows < sliding_window): must cleanly skip TC graphs.
     {
-        auto short_cfg = cfg;
-        short_cfg.sliding_window = 256;
-        const uint32_t short_ctx = 160;
+        auto short_cfg = cfg; short_cfg.sliding_window = 256;
+        constexpr uint32_t short_ctx = 160;
         check(short_ctx < uint32_t(short_cfg.sliding_window), "short-context fixture has ctx < sliding_window");
         auto eng = make_ds41_engine(g, short_cfg, short_ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
         eng->set_ignore_eos(true);
         auto &ds = static_cast<Ds41Cuda &>(*eng);
         ds.spec_begin(prompt, 1, 0);
-        uint32_t cur = ds.spec_tokens(0).at(0);
-        cur = ds.step(cur, uint32_t(prompt.size()), true, nullptr);
-        check(!ds.disable_decode_graphs, "short context skips graphs cleanly without triggering capture error");
-        check(!ds.decode_graphs.at(0).pre[0] && !ds.decode_graphs.at(0).pre[1],
-              "short context leaves decode graphs uncaptured");
+        (void) ds.step(ds.spec_tokens(0).at(0), uint32_t(prompt.size()), true, nullptr);
+        check(!ds.disable_decode_graphs && !ds.decode_graphs.at(0).pre[0] && !ds.decode_graphs.at(0).pre[1],
+              "short context skips graphs cleanly without capture error");
     }
 
     // Non-LIFO dual-engine lifetime: destroying engine A before engine B keeps tiled/mt settings intact for B,
@@ -1615,6 +1734,8 @@ void test_exl3_target_end_to_end(const std::string &parent_dir) {
             sopt.tp_peer = "127.0.0.1";
             sopt.tp_port = port;
             sopt.fit = false;
+            sopt.prompt_cache = true;
+            sopt.prompt_cache_set = true;
             const auto st = cudaSetDevice(id);
             if (st != cudaSuccess) throw std::runtime_error(cudaGetErrorString(st));
             return std::make_unique<Model>(exl3_dir, "", ctx, 1, sopt);
@@ -1695,6 +1816,7 @@ int ds41_cuda_serve_tests(const std::string &iq_path) {
     test_dspark_end_to_end_parity(iq_path);
     test_exl3_target_end_to_end(std::filesystem::path(iq_path).parent_path().string());
     test_prefill_attn_chunk_and_hoist(iq_path);
+    g_failures += ds41_cuda_serve_ext_tests(iq_path);
     {
         const auto g = gguf_open(iq_path);
         const auto cfg = ds41_parse_config(g);

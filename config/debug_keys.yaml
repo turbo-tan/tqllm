@@ -214,7 +214,7 @@ keys:
     doc: "qwen35moe CPU expert pool: CPU time per job and GPU + handoff time between jobs, every 4000 jobs"
   - name: moe_cpu_threads
     value: "N"
-    doc: "qwen35moe CPU expert threads (0: no CPU experts; default one per physical core but one)"
+    doc: "CPU expert threads for qwen35moe, DS41 HostTierCpuExec, and DSpark CPU offload (0: disable CPU experts)"
   - name: layer_dump
     value: "L:DIR"
     doc: "Flash-Next: every stage buffer of trunk layer L (mixers, attention block, shared and routed expert outputs, combine) as raw f32 files in DIR, to diff two GPUs stage by stage"

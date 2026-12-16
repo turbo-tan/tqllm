@@ -6,14 +6,21 @@
 #include "moe_common.cuh"
 #include "moe_kernels.cuh"
 #include "quant_kernels.cuh"
+#include "x3_record.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace tqllm {
 namespace {
@@ -44,8 +51,10 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     ds41_validate_dspark_schema(g, cfg_);
 
     // Single-source-of-truth CPU offload predicate shared with ds41_dspark_split_info() (clean GPU fallback).
-    if (cpu_offload_experts && ds41_dspark_cpu_offload_supported(g))
+    const bool use_cpu_x3 = cpu_offload_experts && ds41_dspark_cpu_x3_supported(g);
+    if (!use_cpu_x3 && cpu_offload_experts && ds41_dspark_cpu_offload_supported(g))
         cpu_pool_ = std::make_unique<MoeCpuPool>(cfg_.hidden, cfg_.ff_exp, cfg_.n_layer);
+    if (use_cpu_x3) cpu_x3_layers_.resize(size_t(cfg_.n_layer));
 
     const auto put = [this](const void * data, size_t bytes) { return upload(data, bytes); };
     auto load_vec = [&](const std::string & name) { return ds41_load_vec_f32(g, name, put); };
@@ -57,7 +66,7 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
         auto raw = g.read(t);
         const int cols = int(t.ne[0]);
         const int rows_total = int(t.ne[1] * t.ne[2]);
-        const auto * fmt = weight_format(t.type);
+        const auto * fmt = expert_weight_format(t.type);
         if (!fmt) throw std::runtime_error("deepseek41 dspark: no CUDA WeightFormat for experts " + name);
         Mat m = fmt->load(raw, rows_total, cols, put, stream_);
         if (!m.fmt || !m.fmt->has_expert_matvec())
@@ -113,7 +122,53 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
             w.shared_up = load_mat(p + "ffn_up_shexp.weight");
             w.shared_down = load_mat(p + "ffn_down_shexp.weight");
         }
-        if (cpu_pool_) {
+        if (use_cpu_x3) {
+            const auto & tg = g.tensors.at(p + "ffn_gate_exps.weight");
+            const auto & tu = g.tensors.at(p + "ffn_up_exps.weight");
+            const auto & td = g.tensors.at(p + "ffn_down_exps.weight");
+            const size_t gb = size_t(tg.bytes / uint64_t(cfg_.n_experts) - sizeof(X3Record));
+            const size_t ub = size_t(tu.bytes / uint64_t(cfg_.n_experts) - sizeof(X3Record));
+            const size_t db = size_t(td.bytes / uint64_t(cfg_.n_experts) - sizeof(X3Record));
+            auto & cl = cpu_x3_layers_[size_t(l)];
+            cl.desc = {GGML_X3, GGML_X3, GGML_X3, {gb, 0, ub, 0, db, 0}, cfg_.swiglu_clamp_exp[size_t(l)]};
+            cl.stride = gb + ub + db;
+            cl.blocks.resize(size_t(cfg_.n_experts) * cl.stride);
+            const int n_thr = std::max(1, std::min(8, int(std::thread::hardware_concurrency())));
+            std::atomic<int> next_e{0};
+            std::mutex err_mu;
+            std::exception_ptr err;
+            auto worker = [&] {
+                for (int e; (e = next_e.fetch_add(1, std::memory_order_relaxed)) < cfg_.n_experts;) {
+                    try {
+                        char * base = cl.blocks.data() + size_t(e) * cl.stride;
+                        tg.read_slice_body(uint64_t(e), base, gb, false);
+                        tu.read_slice_body(uint64_t(e), base + gb, ub, false);
+                        td.read_slice_body(uint64_t(e), base + gb + ub, db, false);
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (!err) err = std::current_exception();
+                    }
+                }
+            };
+            std::vector<std::thread> threads;
+            threads.reserve(size_t(n_thr - 1));
+            try {
+                for (int t = 1; t < n_thr; ++t) threads.emplace_back(worker);
+            } catch (...) {
+                next_e.store(cfg_.n_experts, std::memory_order_relaxed);
+                for (auto & t : threads) if (t.joinable()) t.join();
+                throw;
+            }
+            worker();
+            for (auto & t : threads) t.join();
+            if (err) std::rethrow_exception(err);
+#if defined(__linux__)
+            if (!cl.blocks.empty()) {
+                (void) ::madvise(cl.blocks.data(), cl.blocks.size(), MADV_WILLNEED);
+                if (::mlock(cl.blocks.data(), cl.blocks.size()) == 0) cl.mlocked = true;
+            }
+#endif
+        } else if (cpu_pool_) {
             const auto & tg = g.tensors.at(p + "ffn_gate_exps.weight");
             const auto & tu = g.tensors.at(p + "ffn_up_exps.weight");
             const auto & td = g.tensors.at(p + "ffn_down_exps.weight");
@@ -224,14 +279,30 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     route_scores_ = fbuf(size_t(B) * size_t(E));
     exp_ids_ = ibuf(size_t(B) * size_t(K));
     route_w_ = fbuf(size_t(B) * size_t(K));
-    id_slot_of_ = ibuf(size_t(E));
-    {
+    if (!use_cpu_x3) {
+        id_slot_of_ = ibuf(size_t(E));
         std::vector<int> ident(static_cast<size_t>(E));
         std::iota(ident.begin(), ident.end(), 0);
         ds41_check(cudaMemcpyAsync(id_slot_of_, ident.data(), size_t(E) * sizeof(int),
                                    cudaMemcpyHostToDevice, stream_), "uploading DSpark identity slots");
     }
-    if (cpu_pool_) {
+    if (use_cpu_x3) {
+        const size_t exp_id_b = align64(size_t(B) * size_t(K) * sizeof(int));
+        const size_t x_b = align64(size_t(B) * size_t(H) * sizeof(__half));
+        const size_t out_b = align64(size_t(B) * size_t(K) * size_t(H) * sizeof(uint16_t));
+        void * cpu_slab = nullptr;
+        ds41_check(cudaMallocHost(&cpu_slab, exp_id_b + x_b + out_b), "allocating pinned DSpark CPU-X3 staging");
+        host_memory_.emplace_back(cpu_slab);
+        auto * cb = static_cast<uint8_t *>(cpu_slab);
+        pinned_cpu_exp_ids_ = reinterpret_cast<int *>(cb);
+        pinned_cpu_x_ = reinterpret_cast<__half *>(cb + exp_id_b);
+        pinned_cpu_out_ = reinterpret_cast<uint16_t *>(cb + exp_id_b + x_b);
+        cpu_x_f32_.resize(size_t(B) * size_t(H));
+        cudaEvent_t ev = nullptr;
+        ds41_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming),
+                   "creating DSpark CPU-X3 router event");
+        cpu_route_ev_.reset(ev);
+    } else if (cpu_pool_) {
         const size_t link_ints = 3u + size_t(MoeCpuReq::kMaxAssign);
         cpu_dev_ = ibuf(link_ints);
         ds41_check(cudaMemsetAsync(cpu_dev_, 0, link_ints * sizeof(int), stream_), "clearing DSpark CPU MoE link");
@@ -275,7 +346,13 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     d_pos_ = ibuf(1);
 
     ds41_check(cudaStreamSynchronize(stream_), "finishing DSpark initialization");
-    if (cpu_pool_) {
+    if (use_cpu_x3) {
+        std::fprintf(stderr,
+                     "deepseek41: DSpark drafter loaded (%d layers, B=%d, %d experts K=%d, %.2f GiB VRAM, exp=x3/CPU %.2f GiB)\n",
+                     cfg_.n_layer, cfg_.block_size, cfg_.n_experts, cfg_.n_experts_used,
+                     double(total_device_bytes_) / double(size_t(1) << 30),
+                     double(cpu_experts_bytes()) / double(size_t(1) << 30));
+    } else if (cpu_pool_) {
         const auto & tg0 = g.tensors.at("blk.0.ffn_gate_exps.weight");
         const auto * fmt0 = weight_format(tg0.type);
         const std::string fmt_name = fmt0 ? fmt0->name() : ("type" + std::to_string(tg0.type));
@@ -293,13 +370,52 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     }
 }
 
+void Ds41Dspark::CpuX3Layer::unlock() noexcept {
+#if defined(__linux__)
+    if (mlocked && !blocks.empty()) {
+        (void) ::munlock(blocks.data(), blocks.size());
+        mlocked = false;
+    }
+#endif
+}
+
 Ds41Dspark::~Ds41Dspark() noexcept {
-    // Drain stream before destroying graphs and joining MoeCpuPool worker threads.
+    // Drain stream before destroying graphs and joining CPU worker threads.
     if (stream_) (void) cudaStreamSynchronize(stream_);
     graph_heads_.clear();
     graph_trunk_[0].exec.reset();
     graph_trunk_[1].exec.reset();
+    cpu_route_ev_.reset();
+    shared_cpu_exec_ = nullptr;
+    owned_cpu_exec_.reset();
     cpu_pool_.reset();
+}
+
+bool Ds41Dspark::has_tileable_gpu_experts() const {
+    if (cpu_experts_enabled()) return false;
+    auto is_tileable = [](const Mat & m) {
+        return m.fmt && tqllm_cuda::tiled_block_bytes(m.fmt->expert_kernel_id()) > 0;
+    };
+    for (const auto & w : layers_) {
+        if (is_tileable(w.exp_gate) || is_tileable(w.exp_up) || is_tileable(w.exp_down)) return true;
+    }
+    return false;
+}
+
+size_t Ds41Dspark::cpu_experts_bytes() const {
+    if (cpu_pool_) return cpu_pool_->bytes();
+    size_t b = 0;
+    for (const auto & cl : cpu_x3_layers_) b += cl.blocks.size();
+    return b;
+}
+
+HostTierCpuExec * Ds41Dspark::active_cpu_exec() {
+    if (shared_cpu_exec_) return shared_cpu_exec_;
+    if (!owned_cpu_exec_) {
+        const int thr = std::max(1, HostTierCpuExec::default_threads());
+        owned_cpu_exec_ = std::make_unique<HostTierCpuExec>(cfg_.hidden, cfg_.ff_exp, thr);
+    }
+    return owned_cpu_exec_.get();
 }
 
 void Ds41Dspark::reset() {
@@ -358,17 +474,19 @@ void Ds41Dspark::project_pair(const Mat & a, const Mat & b, const float * x_f32,
 void Ds41Dspark::mhc_prepare(const Ds41Mhc & w) {
     const int B = cfg_.block_size;
     if (cfg_.hc_single_pass) {
+        // DeepSeek-V4.1 single-pass lagged mHC (matches Ds41Cuda::prepare_into / Ds41CpuRef::prep_mhc_sublayer):
+        // consume incoming lagged `pre_` first, then compute next sublayer's `pre_` + current `post_`/`comb_`.
+        ds41_hc_pre(h_, pre_, x_, cfg_.hc_mult, cfg_.hidden, B, stream_);
+        common::rmsnorm(x_, w.norm, x_, x_in_half_, cfg_.hidden, cfg_.rms_eps, stream_, B);
         project(w.fn.mat, h_, nullptr, mix_, B);
         ds41_hc_mixes(h_, mix_, w.scale, w.base, pre_, post_, comb_,
                       cfg_.hc_mult, cfg_.hidden, cfg_.hc_sinkhorn_iters, cfg_.rms_eps, cfg_.hc_eps, B, stream_);
-        ds41_hc_pre(h_, pre_, x_, cfg_.hc_mult, cfg_.hidden, B, stream_);
-        common::rmsnorm(x_, w.norm, x_, x_in_half_, cfg_.hidden, cfg_.rms_eps, stream_, B);
     } else {
-        ds41_hc_pre(h_, pre_, x_, cfg_.hc_mult, cfg_.hidden, B, stream_);
-        common::rmsnorm(x_, w.norm, x_, x_in_half_, cfg_.hidden, cfg_.rms_eps, stream_, B);
         project(w.fn.mat, h_, nullptr, mix_, B);
         ds41_hc_mixes(h_, mix_, w.scale, w.base, pre_, post_, comb_,
                       cfg_.hc_mult, cfg_.hidden, cfg_.hc_sinkhorn_iters, cfg_.rms_eps, cfg_.hc_eps, B, stream_);
+        ds41_hc_pre(h_, pre_, x_, cfg_.hc_mult, cfg_.hidden, B, stream_);
+        common::rmsnorm(x_, w.norm, x_, x_in_half_, cfg_.hidden, cfg_.rms_eps, stream_, B);
     }
 }
 
@@ -495,7 +613,7 @@ void Ds41Dspark::run_trunk_ops(const int * pos_dev, bool need_conf) {
     const int slot0 = cfg_.sample_from_anchor ? 0 : 1;
 
     ds41_broadcast_embed(blk_emb_, h_, hc, H, B, stream_);
-    if (!cfg_.hc_single_pass) ds41_init_pre(pre_, hc, B, stream_);
+    if (cfg_.hc_single_pass) ds41_init_pre(pre_, hc, B, stream_);
 
     const float attn_scale = 1.0f / std::sqrt(float(D));
     for (int l = 0; l < cfg_.n_layer; ++l) {
@@ -548,7 +666,14 @@ void Ds41Dspark::run_trunk_ops(const int * pos_dev, bool need_conf) {
                 try { moe_cpu_wait(link, out, hidden, st); } catch (...) {}
             }
         } cpu_guard;
-        if (cpu_pool_) {
+        const bool cpu_x3 = !cpu_x3_layers_.empty();
+        if (cpu_x3) {
+            ds41_check(cudaMemcpyAsync(pinned_cpu_exp_ids_, exp_ids_, size_t(B) * size_t(K) * sizeof(int),
+                                       cudaMemcpyDeviceToHost, stream_), "reading DSpark CPU-X3 expert IDs");
+            ds41_check(cudaMemcpyAsync(pinned_cpu_x_, x_in_half_, size_t(B) * size_t(H) * sizeof(__half),
+                                       cudaMemcpyDeviceToHost, stream_), "reading DSpark CPU-X3 expert inputs");
+            ds41_check(cudaEventRecord(cpu_route_ev_.get(), stream_), "recording DSpark CPU-X3 router event");
+        } else if (cpu_pool_) {
             // Post CPU routed experts BEFORE GPU shared expert so both execute in parallel inside the CUDA graph.
             moe_cpu_post(exp_ids_, B, K, K, id_slot_of_, l, x_in_half_, H, cpu_link_, stream_);
             cpu_guard = {true, cpu_link_, exp_down_b_, H, stream_};
@@ -569,7 +694,26 @@ void Ds41Dspark::run_trunk_ops(const int * pos_dev, bool need_conf) {
             shared_ptr = sh_out_;
         }
         const int total_asg = B * K;
-        if (cpu_pool_) {
+        if (cpu_x3) {
+            if (total_asg > HostTierCpuExec::kMaxAssign)
+                throw std::logic_error("deepseek41 dspark: CPU-X3 assignments exceed HostTierCpuExec::kMaxAssign");
+            (void) cudaStreamQuery(stream_);
+            ds41_check(cudaEventSynchronize(cpu_route_ev_.get()), "waiting for DSpark CPU-X3 router event");
+            HostTierCpuExec::f16_to_f32(reinterpret_cast<const uint16_t *>(pinned_cpu_x_),
+                                        cpu_x_f32_.data(), size_t(B) * size_t(H));
+            const auto & cl = cpu_x3_layers_[size_t(l)];
+            HostTierCpuAssignment asgs[HostTierCpuExec::kMaxAssign];
+            for (int a = 0; a < total_asg; ++a) {
+                const int eid = pinned_cpu_exp_ids_[a];
+                if (eid < 0 || eid >= E)
+                    throw std::runtime_error("deepseek41 dspark: routed expert id out of range");
+                asgs[a] = {a / K, a, eid, cl.blocks.data() + size_t(eid) * cl.stride};
+            }
+            active_cpu_exec()->run(cl.desc, cpu_x_f32_.data(), B, asgs, total_asg, pinned_cpu_out_);
+            ds41_check(cudaMemcpyAsync(exp_down_b_, pinned_cpu_out_,
+                                       size_t(total_asg) * size_t(H) * sizeof(uint16_t),
+                                       cudaMemcpyHostToDevice, stream_), "uploading DSpark CPU-X3 expert outputs");
+        } else if (cpu_pool_) {
             cpu_guard.armed = false;
             moe_cpu_wait(cpu_link_, exp_down_b_, H, stream_);
         } else if (w.exp_use_dedup) {
@@ -594,10 +738,13 @@ void Ds41Dspark::run_trunk_ops(const int * pos_dev, bool need_conf) {
         moe_common::moe_sum(exp_down_b_, route_w_, shared_ptr, y_, K, H, stream_, B);
         ds41_hc_post(y_, h_, post_, comb_, h_, hc, H, B, stream_);
     }
+    if (!cpu_x3_layers_.empty()) active_cpu_exec()->park();
 
     // Final collapse + output_norm + slot-0 Markov latent & confidence (ready before target LM head).
-    ds41_hc_collapse_into(h_, nullptr, h_final_, 0, H, hc, H, B, stream_);
-    common::rmsnorm(h_final_, output_norm_, h_final_, x_in_half_, H, cfg_.rms_eps, stream_, B);
+    // Keep `h_final_` unnormalized (pre-norm collapsed state) for `conf_proj_`, and write the
+    // RMS-normalized hidden state for the target LM head into `x_` / `x_in_half_`.
+    ds41_hc_collapse_into(h_, cfg_.hc_single_pass ? pre_ : nullptr, h_final_, 0, H, hc, H, B, stream_);
+    common::rmsnorm(h_final_, output_norm_, x_, x_in_half_, H, cfg_.rms_eps, stream_, B);
     ds41_dspark_gather_row(markov_w1_, markov_w1_bf16_, dev_toks_, markov_lat_, markov_lat_h_, V, R, stream_);
     if (need_conf) {
         ds41_dspark_conf_dot(conf_proj_, h_final_ + size_t(slot0) * size_t(H), markov_lat_,
@@ -608,7 +755,7 @@ void Ds41Dspark::run_trunk_ops(const int * pos_dev, bool need_conf) {
 void Ds41Dspark::run_head_ops(const Mat & lm_head, int mk, bool need_conf) {
     const int H = cfg_.hidden, V = cfg_.vocab, R = cfg_.markov_rank;
     const int slot0 = cfg_.sample_from_anchor ? 0 : 1;
-    project(lm_head, h_final_ + size_t(slot0) * size_t(H), x_in_half_ + size_t(slot0) * size_t(H),
+    project(lm_head, x_ + size_t(slot0) * size_t(H), x_in_half_ + size_t(slot0) * size_t(H),
             logits_, mk);
     for (int k = 0; k < mk; ++k) {
         if (k > 0) {
@@ -628,7 +775,7 @@ std::vector<uint32_t> Ds41Dspark::draft(uint32_t anchor, int anchor_pos, int max
                                         std::vector<float> * confs_out) {
     const int max_slots = max_draft_slots();
     const int mk = std::min(max_draft, max_slots);
-    const int need_from = std::max(0, anchor_pos - cfg_.sliding_window + 1);
+    const int need_from = std::max(0, anchor_pos - cfg_.sliding_window);
     if (mk <= 0 || ctx_pos_ < anchor_pos || need_from < ctx_valid_from_) return {};
 
     const int H = cfg_.hidden;
@@ -647,10 +794,15 @@ std::vector<uint32_t> Ds41Dspark::draft(uint32_t anchor, int anchor_pos, int max
     ds41_check(cudaMemcpyAsync(dev_toks_, pinned_anchor_, sizeof(int), cudaMemcpyHostToDevice, stream_),
                "uploading DSpark anchor token");
 
-    // 2. Stage A (CUDA-graphed): 3 DSpark layers + collapse + rmsnorm + slot-0 Markov latent & conf[0].
-    run_or_capture(graph_trunk_[need_conf ? 1 : 0], [&] {
+    // 2. Stage A: 3 DSpark layers + collapse + rmsnorm + slot-0 Markov latent & conf[0].
+    //    CUDA-graphed on GPU/MoeCpuPool paths; eager when HostTierCpuExec runs host-side X3 experts.
+    if (!cpu_x3_layers_.empty()) {
         run_trunk_ops(d_pos_, need_conf);
-    });
+    } else {
+        run_or_capture(graph_trunk_[need_conf ? 1 : 0], [&] {
+            run_trunk_ops(d_pos_, need_conf);
+        });
+    }
 
     // 3. Pre-LM-head slot-0 early-exit: skips ~834 MiB (target lm_head + 5x markov_w2) on rejected steps.
     if (check_early_exit) {

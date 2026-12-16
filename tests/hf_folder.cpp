@@ -6,6 +6,7 @@
 #include "gguf.hpp"
 #include "hf_folder.hpp"
 #include "hf_test_util.hpp"
+#include "os_file.hpp"
 #include "x3_record.hpp"
 
 #include <algorithm>
@@ -198,7 +199,18 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
             const auto sl = exp_t.make_slice(e);
             check(sl.size() == per && std::memcmp(sl.data(), whole.data() + size_t(e) * per, per) == 0,
                   "ds41 HF make_slice(e) matches full read byte-for-byte");
+            check(bool(exp_t.read_slice_body), "ds41 HF stacked EXL3 provides read_slice_body");
+            const size_t body_sz = per - sizeof(X3Record);
+            std::vector<char> body(body_sz, 0);
+            exp_t.read_slice_body(e, body.data(), body.size(), (e & 1u) != 0);
+            check(std::memcmp(body.data(), sl.data() + sizeof(X3Record), body_sz) == 0,
+                  "ds41 HF read_slice_body matches make_slice body byte-for-byte");
         }
+        std::vector<char> bad(16, 0);
+        expect_throw([&] { exp_t.read_slice_body(0, bad.data(), bad.size(), false); },
+                     "read_slice_body rejects wrong destination size");
+        expect_throw([&] { exp_t.read_slice_body(E, bad.data(), per - sizeof(X3Record), false); },
+                     "read_slice_body rejects out-of-range expert index");
     }
 
     // Check Engram lazy MXFP8 gather (unsorted + duplicate rows).
@@ -534,6 +546,36 @@ int main(int argc, char ** argv) try {
         fs::create_directories(other);
         std::ofstream(other / "config.json") << R"({"architectures":["SomethingElse"]})";
         check(!hf_folder(other.string()), "an unmapped architecture is not opened");
+    }
+    {   // os::ReadFile::read_direct_at: aligned zero-copy, unaligned offset/length, >64 KiB, and EOF short read
+        const fs::path df = dir / "direct.bin";
+        const size_t total = 80 * 1024 + 317;
+        std::vector<char> src(total);
+        for (size_t i = 0; i < total; ++i) src[i] = char((i * 131u + 17u) & 0xFFu);
+        {
+            std::ofstream os(df, std::ios::binary);
+            os.write(src.data(), std::streamsize(src.size()));
+        }
+        os::ReadFile rf(df.string());
+        check(rf.ok(), "read_direct_at: open temp file");
+        // 1) Aligned 4 KiB offset, length, and destination pointer.
+        std::vector<char> aligned_raw(16 * 1024 + 4096);
+        auto addr = reinterpret_cast<uintptr_t>(aligned_raw.data());
+        char * aligned_dst = reinterpret_cast<char *>((addr + 4095u) & ~uintptr_t(4095u));
+        check(rf.read_direct_at(aligned_dst, 16 * 1024, 4096) == 16 * 1024 &&
+              std::memcmp(aligned_dst, src.data() + 4096, 16 * 1024) == 0,
+              "read_direct_at: aligned 16 KiB fast path exact");
+        // 2) Unaligned offset, length, and destination across >64 KiB.
+        std::vector<char> unaligned(70 * 1024 + 13);
+        check(rf.read_direct_at(unaligned.data() + 3, 70 * 1024, 137) == 70 * 1024 &&
+              std::memcmp(unaligned.data() + 3, src.data() + 137, 70 * 1024) == 0,
+              "read_direct_at: unaligned >64 KiB bounce path exact");
+        // 3) EOF short read on odd-sized file.
+        std::vector<char> tail(2048);
+        const uint64_t tail_off = total - 500;
+        check(rf.read_direct_at(tail.data(), tail.size(), tail_off) == 500 &&
+              std::memcmp(tail.data(), src.data() + tail_off, 500) == 0,
+              "read_direct_at: EOF short read exact");
     }
     test_ds41_engram_norm_and_hf(dir);
     fs::remove_all(dir);

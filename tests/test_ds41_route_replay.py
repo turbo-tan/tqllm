@@ -65,6 +65,21 @@ class RouteReplayTest(unittest.TestCase):
         self.assertEqual(result.totals["protected"].requested, 6)
         self.assertEqual(result.totals["observed"].previous, 0)
 
+    def test_verify_multi_token_and_opt_bound(self):
+        seed = replay.Seed(0, 10, 3, 100, True, 4, (1, 2, 0), (1, 2, 3),
+                           ((1.0, 0, 1),) * 8)
+        header = replay.Header(1, 8, 2, 0, 1, 64, 32, 1, "test")
+        # Multi-token verify records: r1 needs {0,3} (evicts 2 under OPT vs 1 under LRU),
+        # r2 needs {0,1} (OPT hits, LRU misses), r3 needs {3,1} (both hit).
+        r1 = replay.Route(False, 0, 10, 2, 3, 2, 1, 100, (0, 3, 3, 0), (3,))
+        r2 = replay.Route(False, 0, 12, 2, 3, 2, 1, 100, (0, 1, 1, 0), (1,))
+        r3 = replay.Route(False, 0, 14, 1, 3, 2, 0, 0, (3, 1), ())
+        opt_m = replay.simulate_decode_capacity([r1, r2, r3], 3, seed.slots, "opt")
+        lru_m = replay.simulate_decode_capacity([r1, r2, r3], 3, seed.slots, "lru")
+        self.assertEqual(opt_m, 1)
+        self.assertEqual(lru_m, 2)
+        self.assertLess(opt_m, lru_m)
+
 
 if __name__ == "__main__":
     unittest.main()

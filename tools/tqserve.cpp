@@ -440,7 +440,7 @@ int main(int argc, char ** argv) {
     std::string mmproj;
     bool use_jinja = true;  // llama.cpp default: render the prompt with the model's Jinja chat template; --no-jinja = native Qwen layout
     std::string template_file, template_kwargs_text;
-    int image_min_tokens = 8, image_max_tokens = 4096;
+    int image_min_tokens = -1, image_max_tokens = -1;
     tqllm::EngineOptions engine;
     try {
         for (int i = 1; i < argc; ++i) {
@@ -594,15 +594,22 @@ int main(int argc, char ** argv) {
         if (!mmproj.empty()) throw std::runtime_error("--mmproj (image input) needs a CUDA build");
 #else
         if (!mmproj.empty() && (!engine.split_layers || engine.tp_rank == 0)) {  // only the serving rank encodes; fit after its allocation
-            const auto pad = tokenizer.encode("<|image_pad|>");
-            if (pad.size() != 1) throw std::runtime_error("tokenizer has no <|image_pad|> token");
-            vis.pad_id = pad[0];
             if (cudaStreamCreateWithFlags(&vis.stream, cudaStreamNonBlocking) != cudaSuccess)
                 throw std::runtime_error("cannot create the vision stream");
             vis.enc = tqllm::VisionEncoder::load(mmproj, vis.stream);
-            vis.enc->set_token_limits(image_min_tokens, image_max_tokens);
+            if (image_min_tokens > 0 || image_max_tokens > 0)
+                vis.enc->set_token_limits(image_min_tokens, image_max_tokens);
+            const std::string pad_tok = vis.enc->pad_token();
+            const uint32_t sid = tokenizer.special_id(pad_tok);
+            if (sid != ~0u) {
+                vis.pad_id = sid;
+            } else {
+                const auto pad = tokenizer.encode(pad_tok);
+                if (pad.size() != 1) throw std::runtime_error("tokenizer has no " + pad_tok + " token");
+                vis.pad_id = pad[0];
+            }
             tqserve::vision() = &vis;
-            std::cerr << "tqserve: vision encoder " << mmproj << " (" << image_min_tokens << ".." << image_max_tokens
+            std::cerr << "tqserve: vision encoder " << mmproj << " (" << vis.enc->min_tokens() << ".." << vis.enc->max_tokens()
                       << " tokens per image)\n";
         }
 #endif
@@ -885,6 +892,7 @@ int main(int argc, char ** argv) {
         std::signal(SIGPIPE, SIG_IGN);
 #endif
     bool template_effort = false;  // the chat template reads reasoning_effort (the monitor chat then offers the levels)
+    bool template_has_max = false;
     tqserve::PromptRenderer renderer;
     tqllm::Json default_kwargs;
     if (use_jinja || !template_file.empty()) {
@@ -923,21 +931,33 @@ int main(int argc, char ** argv) {
             try {
                 auto tpl = std::make_shared<tqserve::JinjaTemplate>(src);
                 renderer = [tpl](const tqllm::Json & messages, const tqllm::Json * tools, const tqllm::Json & kwargs) {
-                    return tpl->render(messages, tools, true, &kwargs);
+                    return tpl->render_parts(messages, tools, true, &kwargs, "", "", /*mark_input=*/true);
                 };
             } catch (const std::exception & e) { std::cerr << "tqserve: chat template: " << e.what() << "\n"; return 2; }
             if (!template_kwargs_text.empty()) {
                 try { default_kwargs = tqllm::parse_json(template_kwargs_text); } catch (const std::exception & e) { std::cerr << "tqserve: --chat-template-kwargs: " << e.what() << "\n"; return 2; }
             }
             std::cerr << "tqserve: chat template: Jinja (" << src.size() << " bytes), llama.cpp's engine\n";
-            template_effort = src.find("reasoning_effort") != std::string::npos;
+            const auto te = tqserve::detect_template_effort(src);
+            template_effort = te.has_effort;
+            template_has_max = te.has_max;
+            if (te.verbatim && !tqserve::serve_options().keep_high) {
+                tqserve::serve_options().verbatim_effort = true;
+                if (!effort_set) effort = te.default_effort;
+            }
         }
     }
 
         if (monitor) {  // levels: the template's reasoning_effort, or the native Qwen layout where the server writes the effort text
-            std::string def = effort == "minimal" ? "low" : (effort == "high" || effort == "max") ? "xhigh" : effort;
-            monitor->reasoning(reasoning, (template_effort || !renderer) ? std::vector<std::string>{"low", "medium", "xhigh"}
-                                                                         : std::vector<std::string>{}, def);
+            if (tqserve::serve_options().verbatim_effort) {
+                std::vector<std::string> lvls = {"low", "medium", "high"};
+                if (template_has_max) lvls.push_back("max");
+                monitor->reasoning(reasoning, lvls, effort);
+            } else {
+                std::string def = effort == "minimal" ? "low" : (effort == "high" || effort == "max") ? "xhigh" : effort;
+                monitor->reasoning(reasoning, (template_effort || !renderer) ? std::vector<std::string>{"low", "medium", "xhigh"}
+                                                                             : std::vector<std::string>{}, def);
+            }
         }
         std::cerr << "tqserve: engine turbo-tan/tqllm " TQLLM_COMMIT "\n";
         std::cerr << "tqserve: listening on " << host << ':' << port << " (model=" << name
@@ -1216,9 +1236,12 @@ int main(int argc, char ** argv) {
                         reply.finish_reason == "cancelled" || !reply.tool_calls.empty() || !parsed.images.empty()) return false;
                     // rendered on the worker: a non-streamed reply is sent without waiting for it
                     ahead_worker.post([&tokenizer, &renderer, &default_kwargs, body = in, reply, max_tokens, system, reasoning, effort] {
-                        const auto prefix = tqserve::next_prompt_prefix(body, reply, tqserve::returns_reasoning(body), max_tokens, system, reasoning,
-                                                                        effort, renderer ? &renderer : nullptr, &default_kwargs);
-                        return prefix.empty() ? std::vector<uint32_t>{} : tokenizer.encode(prefix);
+                        const auto prefix = tqserve::next_prompt_prefix_parts(body, reply, tqserve::returns_reasoning(body), max_tokens, system, reasoning,
+                                                                              effort, renderer ? &renderer : nullptr, &default_kwargs);
+                        return prefix.text.empty()
+                                   ? std::vector<uint32_t>{}
+                                   : tokenizer.encode(prefix.text, tqllm::Tokenizer::Specials::all, nullptr,
+                                                      prefix.literal_ranges.empty() ? nullptr : &prefix.literal_ranges);
                     });
                     return true;
                 };

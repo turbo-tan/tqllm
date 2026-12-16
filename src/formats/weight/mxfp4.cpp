@@ -13,31 +13,40 @@ namespace {
 
 // GGML_MXFP4 (type 39): per 32 weights = 1 B E8M0 scale + 16 B E2M1 nibbles (low = 0..15, high = 16..31).
 // Stored on device as aligned 16-byte nibble blocks (`p`, rows * cols / 2) plus separate E8M0 scales (`aux`, rows * cols / 32).
+void split_mxfp4_row(const char * src, int nb, char * wd, char * ad) {
+    for (int b = 0; b < nb; ++b) {
+        const char * blk = src + size_t(b) * 17u;
+        ad[b] = blk[0];
+        std::memcpy(wd + size_t(b) * 16u, blk + 1, 16);
+    }
+}
+
 void split_mxfp4_blocks(const char * raw, int rows, int cols, char * dst_w, char * dst_aux) {
     const int nb = cols >> 5;
     const size_t row_raw = size_t(nb) * 17u;
     const size_t row_w = size_t(nb) * 16u;
     const size_t row_a = size_t(nb);
     tqllm::parallel_blocks(rows, [&](int64_t r) {
-        const char * src = raw + size_t(r) * row_raw;
-        char * wd = dst_w + size_t(r) * row_w;
-        char * ad = dst_aux + size_t(r) * row_a;
-        for (int b = 0; b < nb; ++b) {
-            const char * blk = src + size_t(b) * 17u;
-            ad[b] = blk[0];
-            std::memcpy(wd + size_t(b) * 16u, blk + 1, 16);
-        }
+        split_mxfp4_row(raw + size_t(r) * row_raw, nb, dst_w + size_t(r) * row_w, dst_aux + size_t(r) * row_a);
     });
+}
+
+void split_mxfp4_blocks_serial(const char * raw, int rows, int cols, char * dst_w, char * dst_aux) {
+    const int nb = cols >> 5;
+    const size_t row_raw = size_t(nb) * 17u;
+    const size_t row_w = size_t(nb) * 16u;
+    const size_t row_a = size_t(nb);
+    for (int r = 0; r < rows; ++r)
+        split_mxfp4_row(raw + size_t(r) * row_raw, nb, dst_w + size_t(r) * row_w, dst_aux + size_t(r) * row_a);
 }
 
 struct Mxfp4 final : WeightFormat {
     const char * name() const override { return "MXFP4"; }
     Basis basis() const override { return Basis::Plain; }
-    // Scoped to DSpark/direct weight_format() until non-DS41 MoE engines add MXFP4 expert_gemm + coherence gates.
-    const WeightFormat * expert_format() const override { return nullptr; }
     size_t row_bytes(int cols) const override { return (cols > 0 && (cols % 32) == 0) ? size_t(cols) / 2 : 0; }
     size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 32) == 0) ? size_t(cols) / 32 : 0; }
     bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
     bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
                    void * dst, size_t dst_bytes, void * dst_aux, size_t dst_aux_bytes, Mat & out) const override {
         if (!raw || rows <= 0 || cols <= 0 || (cols % 32) != 0) return false;
@@ -45,7 +54,7 @@ struct Mxfp4 final : WeightFormat {
         const size_t need_w = size_t(rows) * size_t(cols >> 1);
         const size_t need_a = size_t(rows) * size_t(cols >> 5);
         if (raw_bytes != need_raw || !dst || !dst_aux || dst_bytes < need_w || dst_aux_bytes < need_a) return false;
-        split_mxfp4_blocks(raw, rows, cols, static_cast<char *>(dst), static_cast<char *>(dst_aux));
+        split_mxfp4_blocks_serial(raw, rows, cols, static_cast<char *>(dst), static_cast<char *>(dst_aux));
         out = {dst, GGML_MXFP4, rows, cols, dst_aux, this};
         return true;
     }
@@ -83,6 +92,13 @@ struct Mxfp4 final : WeightFormat {
     bool has_expert_matvec() const override { return true; }
     bool has_expert_matvec2() const override { return true; }
     bool has_expert_dedup() const override { return true; }
+    bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                     const int * counts, const int * groups, int capacity, int experts,
+                     int topk, bool per_expert_input, cudaStream_t s) const override {
+        tqllm_cuda::mxfp4_expert_gemm(m.p, m.aux, x, y, rows, m.cols, counts, groups, capacity, experts, topk,
+                                      per_expert_input, s);
+        return true;
+    }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                        const int * ids, int n, int topk, bool per_expert_input, cudaStream_t s) const override {
         tqllm_cuda::mxfp4_expert_matvec(m.p, m.aux, x, y, rows, m.cols, ids, n, topk, per_expert_input, s);

@@ -55,6 +55,7 @@ struct ExpertHeatPolicy {
     std::vector<float> long_h;
     std::vector<float> w_long;
     std::vector<int> pf_tail_cnt;
+    std::vector<float> pf_long_credit;
 
     void init(int n_layers, int n_experts) {
         if (n_layers <= 0 || n_experts <= 0)
@@ -66,6 +67,7 @@ struct ExpertHeatPolicy {
         long_h.assign(n, 0.f);
         w_long.assign(size_t(layers), 0.f);
         pf_tail_cnt.assign(n, 0);
+        pf_long_credit.assign(n, 0.f);
     }
 
     void reset() {
@@ -73,6 +75,7 @@ struct ExpertHeatPolicy {
         std::fill(long_h.begin(), long_h.end(), 0.f);
         std::fill(w_long.begin(), w_long.end(), 0.f);
         std::fill(pf_tail_cnt.begin(), pf_tail_cnt.end(), 0);
+        std::fill(pf_long_credit.begin(), pf_long_credit.end(), 0.f);
     }
 
     LayerSnapshot save_layer(int layer) const {
@@ -114,13 +117,26 @@ struct ExpertHeatPolicy {
     // credits, and returns projected post-window blended scores for all experts.
     // When apply_credit_now is true (borrowed temporary-bank layers), credits active experts once
     // immediately so temporary-bank lots skip per-lot heat updates.
+    // When incremental is true (prefix-cached continuation on an already-warm conversation, e.g.
+    // an agentic tool output), keeps w_long/short_h/long_h intact and clears per-lot credits so
+    // one-shot appended text never triggers a false topic shift or evicts hot decode residents.
     std::vector<float> begin_prefill_window(int layer, const std::vector<int> & tail_counts,
                                             const std::vector<int> & total_counts, int cap,
-                                            bool apply_credit_now) {
+                                            bool apply_credit_now, bool incremental = false) {
         check_layer(layer);
         if (int(tail_counts.size()) != experts || int(total_counts.size()) != experts || cap <= 0)
             throw std::invalid_argument("expert heat policy: invalid prefill window inputs");
         const size_t base = size_t(layer) * size_t(experts);
+        if (incremental) {
+            std::vector<float> proj(size_t(experts), 0.f);
+            for (int e = 0; e < experts; ++e) {
+                const size_t k = base + size_t(e);
+                pf_tail_cnt[k] = 0;
+                pf_long_credit[k] = 0.f;
+                proj[size_t(e)] = blended(layer, e);
+            }
+            return proj;
+        }
         std::vector<int> active;
         active.reserve(size_t(experts));
         bool has_long = false;
@@ -165,16 +181,29 @@ struct ExpertHeatPolicy {
             decay_layer(layer, kShortDecay, kPfLongDecay);
         }
 
+        // Normalize full-window counts to the tail assignment scale (top-k independent) so long_h
+        // reflects whole-prompt expert frequency without drowning out decode updates.
+        uint64_t tot_asg = 0, tail_asg = 0;
+        for (int e = 0; e < experts; ++e) {
+            if (total_counts[size_t(e)] > 0) {
+                tot_asg += uint64_t(total_counts[size_t(e)]);
+                tail_asg += uint64_t(std::max(0, tail_counts[size_t(e)]));
+            }
+        }
+        const float pf_scale = tot_asg > 0 ? float(double(tail_asg) / double(tot_asg)) : 0.f;
         const float w = w_long[size_t(layer)];
         std::vector<float> proj(size_t(experts), 0.f);
         for (int e = 0; e < experts; ++e) {
             const size_t k = base + size_t(e);
-            const int tc = total_counts[size_t(e)] > 0 ? std::max(0, tail_counts[size_t(e)]) : 0;
+            const int tot_c = std::max(0, total_counts[size_t(e)]);
+            const int tc = tot_c > 0 ? std::max(0, tail_counts[size_t(e)]) : 0;
+            const float l_cred = tot_c > 0 ? (0.20f * float(tot_c) * pf_scale + 0.05f * float(tc)) : 0.f;
             pf_tail_cnt[k] = tc;
+            pf_long_credit[k] = l_cred;
             const float s_p = short_h[k] + float(tc);
-            const float l_p = long_h[k] + 0.05f * float(tc);
+            const float l_p = long_h[k] + l_cred;
             proj[size_t(e)] = (1.f - w) * s_p + w * l_p;
-            if (apply_credit_now && total_counts[size_t(e)] > 0) {
+            if (apply_credit_now && tot_c > 0) {
                 short_h[k] = s_p;
                 long_h[k] = l_p;
             }
@@ -207,22 +236,32 @@ struct ExpertHeatPolicy {
         for (size_t i = 0; i < keep; ++i) protected_slots[size_t(occ[i].slot)] = 1;
     }
 
-    void adapt_w_long(int layer, int cap, const std::vector<int> & missing, int n_tokens = 1) {
-        if (missing.empty()) return;
+    // Symmetric online regret update (LeCaR-style): compare virtual top-cap sets of long_h vs short_h.
+    // Only experts where the two experts disagree (in_long != in_short) move w_long; cold misses outside
+    // both top-cap sets carry zero regret and leave w_long intact instead of collapsing it to 0.
+    void adapt_w_long(int layer, int cap, const std::vector<int> & observed, int n_tokens = 1) {
+        if (observed.empty()) return;
         const size_t base = size_t(layer) * size_t(experts);
         const int nt = std::max(1, n_tokens);
-        std::vector<float> vals(long_h.begin() + ptrdiff_t(base),
-                                long_h.begin() + ptrdiff_t(base + size_t(experts)));
         const size_t kth = size_t(std::min(std::max(1, cap) - 1, experts - 1));
-        std::nth_element(vals.begin(), vals.begin() + ptrdiff_t(kth), vals.end(), std::greater<float>());
-        const float thr = std::max(1.5f, vals[kth]);
-        const float inv_nt = 1.0f / float(nt);
-        for (int e : missing) {
+        std::vector<float> lvals(long_h.begin() + ptrdiff_t(base),
+                                 long_h.begin() + ptrdiff_t(base + size_t(experts)));
+        std::vector<float> svals(short_h.begin() + ptrdiff_t(base),
+                                 short_h.begin() + ptrdiff_t(base + size_t(experts)));
+        std::nth_element(lvals.begin(), lvals.begin() + ptrdiff_t(kth), lvals.end(), std::greater<float>());
+        std::nth_element(svals.begin(), svals.begin() + ptrdiff_t(kth), svals.end(), std::greater<float>());
+        const float thr_l = lvals[kth];
+        const float thr_s = svals[kth];
+        const float step = 0.04f / float(nt);
+        for (int e : observed) {
             if (e < 0 || e >= experts) continue;
-            if (long_h[base + size_t(e)] > thr)
-                w_long[size_t(layer)] = std::min(0.95f, w_long[size_t(layer)] + 0.05f * inv_nt);
-            else
-                w_long[size_t(layer)] = std::max(0.0f, w_long[size_t(layer)] - 0.04f * inv_nt);
+            const size_t k = base + size_t(e);
+            const bool in_l = long_h[k] >= thr_l && long_h[k] > 0.f;
+            const bool in_s = short_h[k] >= thr_s && short_h[k] > 0.f;
+            if (in_l && !in_s)
+                w_long[size_t(layer)] = std::min(0.95f, w_long[size_t(layer)] + step);
+            else if (in_s && !in_l)
+                w_long[size_t(layer)] = std::max(0.0f, w_long[size_t(layer)] - step);
         }
     }
 
@@ -233,32 +272,25 @@ struct ExpertHeatPolicy {
                                  std::vector<uint8_t> & protected_slots, bool & use_prob_lru) const {
         use_prob_lru = false;
         const int eff_prob = probation_slots_for(cap);
-        if (eff_prob > 0 && w_long[size_t(layer)] >= kProbLruThresh) {
-            mark_top_slots(layer, slot_ids, slot_ages, cap - eff_prob, protected_slots);
-            use_prob_lru = true;
-        } else {
-            protected_slots.assign(slot_ids.size(), 0);
-        }
+        if (eff_prob > 0) mark_top_slots(layer, slot_ids, slot_ages, cap - eff_prob, protected_slots);
+        else protected_slots.assign(slot_ids.size(), 0);
     }
 
     void prepare_decode(int layer, int cap, const std::vector<int> & slot_ids,
                         const std::vector<uint64_t> & slot_ages, const std::vector<int> & missing,
                         std::vector<uint8_t> & protected_slots, bool & use_prob_lru, int top_k = 6,
-                        int n_tokens = 1, bool do_decay = true) {
+                        int n_tokens = 1, bool do_decay = true,
+                        const std::vector<int> * observed = nullptr) {
         use_prob_lru = false;
         const int nt = std::max(1, n_tokens);
         if (!missing.empty()) {
-            adapt_w_long(layer, cap, missing, nt);
+            adapt_w_long(layer, cap, (observed && !observed->empty()) ? *observed : missing, nt);
             const size_t burst = size_t(std::max(2, top_k / 2));
             const float long_dec = (nt == 1 && missing.size() >= burst) ? kLongBurstDecay : kLongDecay;
             if (do_decay) decay_layer(layer, kShortDecay, long_dec);
             const int eff_prob = probation_slots_for(cap);
-            if (eff_prob > 0) {
-                mark_top_slots(layer, slot_ids, slot_ages, cap - eff_prob, protected_slots);
-                use_prob_lru = w_long[size_t(layer)] >= kProbLruThresh;
-            } else {
-                protected_slots.assign(slot_ids.size(), 0);
-            }
+            if (eff_prob > 0) mark_top_slots(layer, slot_ids, slot_ages, cap - eff_prob, protected_slots);
+            else protected_slots.assign(slot_ids.size(), 0);
         } else {
             protected_slots.clear();
             if (do_decay) decay_layer(layer, kShortDecay, kLongDecay);
@@ -266,19 +298,23 @@ struct ExpertHeatPolicy {
     }
 
     void credit_decode(int layer, const std::vector<int> & needed, float weight = 1.f) {
+        credit_decode_split(layer, needed, weight, weight);
+    }
+
+    void credit_decode_split(int layer, const std::vector<int> & needed, float short_w, float long_w) {
         const size_t base = size_t(layer) * size_t(experts);
         for (int e : needed) {
-            short_h[base + size_t(e)] += weight;
-            long_h[base + size_t(e)] += weight;
+            short_h[base + size_t(e)] += short_w;
+            long_h[base + size_t(e)] += long_w;
         }
     }
 
     void credit_prefill_lot(int layer, const std::vector<int> & needed) {
         const size_t base = size_t(layer) * size_t(experts);
         for (int e : needed) {
-            const float tc = float(pf_tail_cnt[base + size_t(e)]);
-            short_h[base + size_t(e)] += tc;
-            long_h[base + size_t(e)] += 0.05f * tc;
+            const size_t k = base + size_t(e);
+            short_h[k] += float(pf_tail_cnt[k]);
+            long_h[k] += pf_long_credit[k];
         }
     }
 

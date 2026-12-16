@@ -538,6 +538,18 @@ struct X3Format final : WeightFormat {
     // decode step is the trellis matvec, the prompt is GEMM-bound.
     bool expert_gemm(const Mat& m, const __half* x, __nv_bfloat16* y, int rows, const int* counts, const int* groups,
                      int capacity, int experts, int topk, bool per_slot_input, cudaStream_t s) const override {
+        return expert_gemm_impl(m, x, y, rows, counts, nullptr, groups, capacity, experts, topk, per_slot_input, s);
+    }
+    bool expert_gemm_with_host_counts(const Mat& m, const __half* x, __nv_bfloat16* y, int rows, const int* counts,
+                                      const int* host_counts, const int* groups, int capacity, int experts, int topk,
+                                      bool per_slot_input, cudaStream_t s) const override {
+        return expert_gemm_impl(m, x, y, rows, counts, host_counts, groups, capacity, experts, topk, per_slot_input, s);
+    }
+
+private:
+    bool expert_gemm_impl(const Mat& m, const __half* x, __nv_bfloat16* y, int rows, const int* counts,
+                          const int* host_counts, const int* groups, int capacity, int experts, int topk,
+                          bool per_slot_input, cudaStream_t s) const {
         if (experts <= 0 || rows <= 0) return false;
         struct BankPart {
             const x3::X3Codec* codec;
@@ -577,11 +589,17 @@ struct X3Format final : WeightFormat {
                     reinterpret_cast<const half*>(ep + u_tb),
                     reinterpret_cast<const half*>(ep + u_tb + u_sb), 0};
         };
-        std::vector<int> cnt(static_cast<size_t>(experts));
-        if (cudaMemcpyAsync(cnt.data(), counts, cnt.size() * sizeof(int), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-            cudaStreamSynchronize(s) != cudaSuccess)
-            throw std::runtime_error("x3: expert counts copy failed");
-        const int most = *std::max_element(cnt.begin(), cnt.end());
+        std::vector<int> cnt;
+        const int* cnt_ptr = host_counts;
+        if (!cnt_ptr) {
+            if (!counts) throw std::invalid_argument("x3: expert_gemm requires device or host counts");
+            cnt.resize(static_cast<size_t>(experts));
+            if (cudaMemcpyAsync(cnt.data(), counts, cnt.size() * sizeof(int), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+                cudaStreamSynchronize(s) != cudaSuccess)
+                throw std::runtime_error("x3: expert counts copy failed");
+            cnt_ptr = cnt.data();
+        }
+        const int most = *std::max_element(cnt_ptr, cnt_ptr + experts);
         if (most <= 0) return true;
         Scratch& sc = scratch();
         std::lock_guard<std::mutex> lock(sc.mtx);
@@ -602,10 +620,10 @@ struct X3Format final : WeightFormat {
             std::vector<int> list_codec;
             std::vector<int> open(ncodecs, -1);  // the codec's list still taking parts
             for (int e = 0; e < experts; ++e) {
-                if (!cnt[size_t(e)]) continue;
+                if (!cnt_ptr[size_t(e)]) continue;
                 const BankPart p = part_of(e);
                 const int ci = p.codec_idx;
-                for (int t0 = 0; t0 < cnt[size_t(e)]; t0 += N) {
+                for (int t0 = 0; t0 < cnt_ptr[size_t(e)]; t0 += N) {
                     if (open[size_t(ci)] < 0 || lists[size_t(open[size_t(ci)])].count == MP) {
                         open[size_t(ci)] = int(lists.size());
                         lists.emplace_back();
@@ -621,7 +639,7 @@ struct X3Format final : WeightFormat {
                     q.A = A + size_t(u) * N * m.cols;
                     q.P = P + size_t(u) * kp * N * rows;
                     q.gsrc = groups + size_t(e) * capacity + t0;
-                    q.nv = std::min(N, cnt[size_t(e)] - t0);
+                    q.nv = std::min(N, cnt_ptr[size_t(e)] - t0);
                     q.sdiv = per_slot_input ? 1 : topk;
                     q.aidx = nullptr; q.xaidx = nullptr;
                     L.items += (rows / x3::XW_PMOE_COLS) * kp;
@@ -643,18 +661,18 @@ struct X3Format final : WeightFormat {
         cublasSetStream(sc.blas, s);
         const float one = 1.f, zero = 0.f;
         for (int e = 0; e < experts; ++e) {
-            if (!cnt[size_t(e)]) continue;
+            if (!cnt_ptr[size_t(e)]) continue;
             const BankPart p = part_of(e);
             const int* group = groups + size_t(e) * capacity;
             if (!w) w = static_cast<half*>(grow(reinterpret_cast<void**>(&sc.gw), sc.gw_cap, size_t(rows) * m.cols * sizeof(half)));
             p.codec->dequant_rows(w, m.cols, p.trellis, p.suh, p.svh, rows, m.cols, s);
-            x3::x3_moe_gather(x, group, cnt[size_t(e)], topk, per_slot_input, m.cols, gx, s);
+            x3::x3_moe_gather(x, group, cnt_ptr[size_t(e)], topk, per_slot_input, m.cols, gx, s);
             // row-major y_e [count][rows] = x_e [count][cols] . w [rows][cols]^T
-            if (cublasGemmEx(sc.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, cnt[size_t(e)], m.cols, &one, w, CUDA_R_16F, m.cols,
+            if (cublasGemmEx(sc.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, cnt_ptr[size_t(e)], m.cols, &one, w, CUDA_R_16F, m.cols,
                              gx, CUDA_R_16F, m.cols, &zero, gy, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F,
                              CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
                 throw std::runtime_error("x3: expert GEMM failed");
-            x3::x3_moe_scatter(gy, group, cnt[size_t(e)], rows, y, s);
+            x3::x3_moe_scatter(gy, group, cnt_ptr[size_t(e)], rows, y, s);
         }
         return true;
     }

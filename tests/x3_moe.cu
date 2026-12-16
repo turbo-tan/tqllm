@@ -4,6 +4,7 @@
 // Two column widths: 1024 (64 k slices, one k part per part) and 3072 (192 slices, so the routed path splits k into
 // parts and the partial sums of every column go through P in another order).
 #include "weight_format.hpp"
+#include "cpu_x3.hpp"
 #include "device_caps.hpp"
 #include "x3_record.hpp"
 #include "window.hpp"
@@ -118,6 +119,45 @@ int main(int argc, char ** argv) try {
         __half * wd; ck(cudaMalloc(&wd, size_t(E) * rows * cols * 2));
         wf->dequant_h(m, wd, s); ck(cudaStreamSynchronize(s));
         std::vector<__half> W = down(wd, size_t(E) * rows * cols);
+        {   // CPU cpu_x3 exactness vs GPU dequant_h across every expert (both K=2 and K=3) and m=3 tokens.
+            constexpr int M_CPU = 3;
+            std::vector<std::vector<float>> xs(M_CPU, std::vector<float>(size_t(cols)));
+            std::vector<const float *> x_ptrs(M_CPU);
+            for (int t = 0; t < M_CPU; ++t) {
+                for (int c = 0; c < cols; ++c) xs[size_t(t)][size_t(c)] = rnd();
+                x_ptrs[size_t(t)] = xs[size_t(t)].data();
+            }
+            size_t off = 0;
+            for (int e = 0; e < E; ++e) {
+                const size_t body_bytes = size_t(rows / 16) * size_t(cols / 16) * size_t(16 * K[e]) * 2u +
+                                          (size_t(rows) + size_t(cols)) * 2u;
+                cpu::X3BodyView v;
+                check(cpu::x3_body_parse(raw.data() + off + sizeof(X3Record), body_bytes, rows, cols, v),
+                      "cpu_x3 parses X3Record body");
+                cpu::X3PackedInput xp;
+                cpu::x3_pack_inputs(x_ptrs.data(), M_CPU, v.suh, cols, xp);
+                std::vector<std::vector<float>> y_cpu(M_CPU, std::vector<float>(size_t(rows), 0.0f));
+                std::vector<float *> y_ptrs(M_CPU);
+                for (int blk = 0; blk < rows / 128; ++blk) {
+                    for (int t = 0; t < M_CPU; ++t) y_ptrs[size_t(t)] = y_cpu[size_t(t)].data() + blk * 128;
+                    cpu::x3_matmul_block(v, xp, blk, y_ptrs.data());
+                }
+                double e2 = 0.0, r2 = 0.0;
+                for (int t = 0; t < M_CPU; ++t) {
+                    for (int r = 0; r < rows; ++r) {
+                        double ref = 0.0;
+                        const __half * wr = W.data() + (size_t(e) * rows + size_t(r)) * size_t(cols);
+                        for (int c = 0; c < cols; ++c) ref += double(__half2float(wr[c])) * double(xs[size_t(t)][size_t(c)]);
+                        const double d = double(y_cpu[size_t(t)][size_t(r)]) - ref;
+                        e2 += d * d;
+                        r2 += ref * ref;
+                    }
+                }
+                const double rel = std::sqrt(e2 / std::max(r2, 1e-30));
+                check(rel < 2e-3, "cpu_x3 vs GPU dequant_h expert " + std::to_string(e) + " rel_rms=" + std::to_string(rel));
+                off += sizeof(X3Record) + body_bytes;
+            }
+        }
         std::printf("x3_moe bank %dx%d: routed kparts %d (%d slices/item), prompt kparts %d\n", rows, cols,
                     x3::xw_moe_kparts(cols), cols / 16 / x3::xw_moe_kparts(cols), x3::xw_pmoe_kparts(cols));
         check(cols / 16 / x3::xw_moe_kparts(cols) <= x3::XW_MOE_MAX_ITEM_SLICES, "routed item within the slice bound");
@@ -192,6 +232,14 @@ int main(int argc, char ** argv) try {
             check(wf->expert_gemm(m, dx, dyg, rows, dc, dg, N, E, topk, per_slot != 0, s), "x3 expert_gemm available");
             ck(cudaStreamSynchronize(s));
             const auto yg = down(dyg, size_t(N) * topk * rows);
+            // Host-counts path skips the D2H counts sync and must be bit-identical to expert_gemm().
+            ck(cudaMemsetAsync(dyg, 0xA5, size_t(N) * topk * rows * 2, s));
+            check(wf->expert_gemm_with_host_counts(m, dx, dyg, rows, nullptr, counts.data(), dg, N, E, topk, per_slot != 0, s),
+                  "x3 expert_gemm_with_host_counts available");
+            ck(cudaStreamSynchronize(s));
+            const auto ygh = down(dyg, size_t(N) * topk * rows);
+            check(std::memcmp(yg.data(), ygh.data(), yg.size() * 2) == 0,
+                  "expert_gemm_with_host_counts == expert_gemm, bit for bit");
             double ge = 0, g2 = 0;
             for (size_t i = 0; i < yg.size(); ++i) { const double a = __bfloat162float(y[i]), b = __bfloat162float(yg[i]); ge += (a - b) * (a - b); g2 += a * a; }
             std::printf("x3_moe per_slot=%d expert_gemm vs matvec rel_rms %.2e\n", per_slot, std::sqrt(ge / g2));
@@ -304,6 +352,37 @@ int main(int argc, char ** argv) try {
                 const auto one = down(p1, 2 * el), two = down(p2, 2 * el);
                 check(std::memcmp(one.data(), two.data(), one.size() * 2) == 0, "expert_matvec2 == two expert_matvec calls");
                 std::printf("x3_moe paired n=%d: one pass == two calls, bit for bit\n", n);
+                // Hit/miss -1-masked split (used by verify overlap) must also be bit-identical to one pass.
+                if (n > 1) {
+                    std::vector<int> h_id(pid.size(), -1), m_id(pid.size(), -1);
+                    for (size_t a = 0; a < pid.size(); ++a) {
+                        if ((a & 1u) == 0) h_id[a] = pid[a];
+                        else m_id[a] = pid[a];
+                    }
+                    int * dhi = up(h_id); int * dmi = up(m_id);
+                    ck(cudaMemsetAsync(p1, 0xA5, 2 * el * 2, s));
+                    wf->expert_matvec2(m, m2, dx, p1, p1 + el, rows, dhi, n, topk, s);
+                    wf->expert_matvec2(m, m2, dx, p1, p1 + el, rows, dmi, n, topk, s);
+                    ck(cudaStreamSynchronize(s));
+                    const auto split_out = down(p1, 2 * el);
+                    check(std::memcmp(split_out.data(), two.data(), two.size() * 2) == 0,
+                          "expert_matvec2 hit/miss -1 split == single pass");
+                    // Also check per_slot_input = true (down projection).
+                    std::vector<__half> xp(size_t(n) * topk * cols);
+                    for (auto & v : xp) v = __float2half(rnd());
+                    __half * dxp = up(xp);
+                    __nv_bfloat16 * dp_ref, * dp_sp;
+                    ck(cudaMalloc(&dp_ref, el * 2)); ck(cudaMalloc(&dp_sp, el * 2));
+                    ck(cudaMemsetAsync(dp_sp, 0xA5, el * 2, s));
+                    wf->expert_matvec(m, dxp, dp_ref, rows, di, n, topk, true, s);
+                    wf->expert_matvec(m, dxp, dp_sp, rows, dhi, n, topk, true, s);
+                    wf->expert_matvec(m, dxp, dp_sp, rows, dmi, n, topk, true, s);
+                    ck(cudaStreamSynchronize(s));
+                    const auto dr = down(dp_ref, el), ds = down(dp_sp, el);
+                    check(std::memcmp(dr.data(), ds.data(), dr.size() * 2) == 0,
+                          "expert_matvec per_slot hit/miss -1 split == single pass");
+                    cudaFree(dhi); cudaFree(dmi); cudaFree(dxp); cudaFree(dp_ref); cudaFree(dp_sp);
+                }
                 cudaFree(dx); cudaFree(di); cudaFree(p1); cudaFree(p2);
             }
         }

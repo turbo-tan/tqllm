@@ -119,6 +119,9 @@ int64_t ReadFile::read_at(void * dst, size_t bytes, uint64_t offset) const {
     }
     return total;
 }
+int64_t ReadFile::read_direct_at(void * dst, size_t bytes, uint64_t offset) const {
+    return read_at(dst, bytes, offset);
+}
 bool ReadFile::drop_cache(uint64_t, uint64_t) const noexcept { return false; }
 
 void * load_library(const std::string & path) {

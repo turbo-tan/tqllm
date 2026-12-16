@@ -9,10 +9,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -21,6 +24,10 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 namespace tqllm {
 namespace {
@@ -126,9 +133,161 @@ struct NgramTable {
     uint64_t scale_cols = 0;
     uint64_t total_rows = 0;
 
+    // Lightweight persistent I/O pool (lazy-started on first parallel gather) so decode/verify Engram
+    // random preads run at NVMe queue depth up to 8 instead of serial QD=1 or per-call thread spawns.
+    mutable std::mutex run_mu_;
+    mutable std::mutex pool_mu_;
+    mutable std::condition_variable cv_work_;
+    mutable std::condition_variable cv_done_;
+    mutable std::vector<std::thread> workers_;
+    mutable uint64_t job_gen_ = 0;
+    mutable int job_active_ = 0;
+    mutable std::atomic<size_t> job_next_{0};
+    mutable size_t job_total_ = 0;
+    mutable const std::function<void(size_t, uint8_t *, uint8_t *)> * job_fn_ = nullptr;
+    mutable std::exception_ptr job_err_;
+    mutable bool pool_stop_ = false;
+#if defined(__linux__)
+    bool has_init_affinity_ = false;
+    cpu_set_t init_affinity_{};
+#endif
+
     explicit NgramTable(const std::string & path) : file(path) {
         if (!file.ok()) throw std::runtime_error("hf: cannot open " + path);
         file.advise_random();
+#if defined(__linux__)
+        CPU_ZERO(&init_affinity_);
+        has_init_affinity_ = (pthread_getaffinity_np(pthread_self(), sizeof(init_affinity_), &init_affinity_) == 0);
+#endif
+    }
+
+    ~NgramTable() {
+        {
+            std::lock_guard<std::mutex> lk(pool_mu_);
+            pool_stop_ = true;
+            cv_work_.notify_all();
+        }
+        for (auto & th : workers_) {
+            if (th.joinable()) th.join();
+        }
+    }
+
+    void ensure_pool() const {
+        if (!workers_.empty()) return;
+        // Random 4 KiB NVMe Engram reads are I/O-latency bound; deeper queue depth (up to 32 threads)
+        // saturates multi-channel NVMe IOPS (~3-4x over 8 threads) without competing on CPU ALU.
+        const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+        const size_t n_threads = std::min<size_t>(32, std::max<size_t>(8, hw * 2u));
+        const size_t n_bg = n_threads - 1;
+        // Pre-allocate every worker's scratch on the owning thread before launching any thread so
+        // worker bodies never allocate and startup failures propagate cleanly without dangling threads.
+        std::vector<std::vector<uint8_t>> qbufs(n_bg), sbufs(n_bg);
+        for (size_t i = 0; i < n_bg; ++i) {
+            qbufs[i].resize(static_cast<size_t>(head_dim));
+            sbufs[i].resize(static_cast<size_t>(scale_cols));
+        }
+        pool_stop_ = false;
+        workers_.reserve(n_bg);
+#if defined(__linux__)
+        const bool restore_aff = has_init_affinity_;
+        const cpu_set_t init_aff = init_affinity_;
+#endif
+        try {
+            for (size_t i = 0; i < n_bg; ++i) {
+#if defined(__linux__)
+                workers_.emplace_back([this, restore_aff, init_aff,
+                                       qbuf = std::move(qbufs[i]), sbuf = std::move(sbufs[i])]() mutable {
+                    if (restore_aff) (void) pthread_setaffinity_np(pthread_self(), sizeof(init_aff), &init_aff);
+#else
+                workers_.emplace_back([this, qbuf = std::move(qbufs[i]), sbuf = std::move(sbufs[i])]() mutable {
+#endif
+                    uint64_t seen = 0;
+                    for (;;) {
+                        std::unique_lock<std::mutex> lk(pool_mu_);
+                        cv_work_.wait(lk, [&] { return pool_stop_ || job_gen_ != seen; });
+                        if (pool_stop_) return;
+                        seen = job_gen_;
+                        const size_t total = job_total_;
+                        const auto * fn = job_fn_;
+                        lk.unlock();
+                        std::exception_ptr local_err;
+                        for (size_t idx; (idx = job_next_.fetch_add(1, std::memory_order_relaxed)) < total;) {
+                            try {
+                                (*fn)(idx, qbuf.data(), sbuf.data());
+                            } catch (...) {
+                                if (!local_err) local_err = std::current_exception();
+                            }
+                        }
+                        lk.lock();
+                        if (local_err && !job_err_) job_err_ = local_err;
+                        if (--job_active_ == 0) cv_done_.notify_one();
+                    }
+                });
+            }
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lk(pool_mu_);
+                pool_stop_ = true;
+            }
+            cv_work_.notify_all();
+            for (auto & th : workers_) if (th.joinable()) th.join();
+            workers_.clear();
+            pool_stop_ = false;
+            throw;
+        }
+    }
+
+    void dispatch_io(size_t total, const std::function<void(size_t, uint8_t *, uint8_t *)> & fn) const {
+        if (total < 4) {
+            std::vector<uint8_t> qbuf(static_cast<size_t>(head_dim)), sbuf(static_cast<size_t>(scale_cols));
+            for (size_t i = 0; i < total; ++i) fn(i, qbuf.data(), sbuf.data());
+            return;
+        }
+        std::lock_guard<std::mutex> run_lk(run_mu_);
+        // Allocate caller scratch BEFORE publishing work so allocation failure can never unwind past active workers.
+        std::vector<uint8_t> qbuf(static_cast<size_t>(head_dim)), sbuf(static_cast<size_t>(scale_cols));
+        ensure_pool();
+        {
+            std::lock_guard<std::mutex> lk(pool_mu_);
+            job_next_.store(0, std::memory_order_relaxed);
+            job_total_ = total;
+            job_fn_ = &fn;
+            job_err_ = nullptr;
+            job_active_ = int(workers_.size());
+            ++job_gen_;
+        }
+        struct JoinGuard {
+            const NgramTable * self;
+            bool joined = false;
+            ~JoinGuard() noexcept {
+                if (joined) return;
+                self->job_next_.store(self->job_total_, std::memory_order_relaxed);
+                std::unique_lock<std::mutex> lk(self->pool_mu_);
+                self->cv_done_.wait(lk, [&] { return self->job_active_ == 0; });
+                self->job_fn_ = nullptr;
+                self->job_err_ = nullptr;
+            }
+        } join_guard{this, false};
+        cv_work_.notify_all();
+        std::exception_ptr main_err;
+        for (size_t idx; (idx = job_next_.fetch_add(1, std::memory_order_relaxed)) < total;) {
+            try {
+                fn(idx, qbuf.data(), sbuf.data());
+            } catch (...) {
+                if (!main_err) main_err = std::current_exception();
+            }
+        }
+        std::exception_ptr worker_err;
+        {
+            std::unique_lock<std::mutex> lk(pool_mu_);
+            cv_done_.wait(lk, [&] { return job_active_ == 0; });
+            job_fn_ = nullptr;
+            worker_err = job_err_;
+            job_err_ = nullptr;
+            join_guard.joined = true;
+        }
+        if (main_err) std::rethrow_exception(main_err);
+        if (worker_err) std::rethrow_exception(worker_err);
     }
 
     void decode_row(uint64_t row, uint8_t * qbuf, uint8_t * sbuf, float * dst) const {
@@ -137,8 +296,8 @@ struct NgramTable {
         while (m + 1 < mods.size() && row >= mods[m + 1].start_row) ++m;
         const NgramModule & mod = mods[m];
         const uint64_t local = row - mod.start_row;
-        if (file.read_at(qbuf, size_t(head_dim), mod.w_begin + local * head_dim) != int64_t(head_dim) ||
-            file.read_at(sbuf, size_t(scale_cols), mod.s_begin + local * scale_cols) != int64_t(scale_cols))
+        if (file.read_direct_at(qbuf, size_t(head_dim), mod.w_begin + local * head_dim) != int64_t(head_dim) ||
+            file.read_direct_at(sbuf, size_t(scale_cols), mod.s_begin + local * scale_cols) != int64_t(scale_cols))
             throw std::runtime_error("hf: DeepSeek-V4.1 ngram_embedding pread failed or hit EOF");
         const auto & qtab = e4m3_lut();
         const auto & stab = e8m0_lut();
@@ -208,14 +367,14 @@ GgufTensor build_engram_table(const HfFolder & h, const std::vector<int> & engra
     t.gather = [tab](const std::vector<uint64_t> & want, float * out) {
         const size_t n = want.size();
         const size_t hd = size_t(tab->head_dim);
-        const size_t sc = size_t(tab->scale_cols);
         if (n == 0) return;
-        if (n <= 64) {
-            std::vector<uint8_t> qbuf(hd), sbuf(sc);
-            for (size_t i = 0; i < n; ++i) tab->decode_row(want[i], qbuf.data(), sbuf.data(), out + i * hd);
+        if (n == 1) {
+            std::vector<uint8_t> qbuf(hd), sbuf(size_t(tab->scale_cols));
+            tab->decode_row(want[0], qbuf.data(), sbuf.data(), out);
             return;
         }
-        // Sort & deduplicate requests by row index so prefill disk I/O is sequential and never reads a row twice.
+        // Sort & deduplicate requests by row index so disk I/O is ordered and never reads a row twice,
+        // then dispatch over the persistent I/O pool to keep NVMe queue depth high on decode, verify & prefill.
         std::vector<std::pair<uint64_t, size_t>> order(n);
         for (size_t i = 0; i < n; ++i) order[i] = {want[i], i};
         std::sort(order.begin(), order.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
@@ -227,46 +386,13 @@ GgufTensor build_engram_table(const HfFolder & h, const std::vector<int> & engra
             groups.emplace_back(i, j);
             i = j;
         }
-        const size_t ng = groups.size();
-        const size_t threads = ng >= 256 ? std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency())) : 1;
-        auto work = [&](size_t g0, size_t g1) {
-            std::vector<uint8_t> qbuf(hd), sbuf(sc);
-            for (size_t g = g0; g < g1; ++g) {
-                const auto [i0, i1] = groups[g];
-                float * first = out + order[i0].second * hd;
-                tab->decode_row(order[i0].first, qbuf.data(), sbuf.data(), first);
-                for (size_t k = i0 + 1; k < i1; ++k)
-                    std::memcpy(out + order[k].second * hd, first, hd * sizeof(float));
-            }
-        };
-        if (threads <= 1) {
-            work(0, ng);
-            return;
-        }
-        std::mutex err_mtx;
-        std::exception_ptr err;
-        struct AutoJoin {
-            std::vector<std::thread> threads;
-            ~AutoJoin() {
-                for (auto & th : threads) if (th.joinable()) th.join();
-            }
-        } pool;
-        pool.threads.reserve(threads);
-        for (size_t tid = 0; tid < threads; ++tid) {
-            const size_t g0 = (ng * tid) / threads;
-            const size_t g1 = (ng * (tid + 1)) / threads;
-            if (g0 >= g1) continue;
-            pool.threads.emplace_back([&, g0, g1] {
-                try {
-                    work(g0, g1);
-                } catch (...) {
-                    std::lock_guard<std::mutex> lk(err_mtx);
-                    if (!err) err = std::current_exception();
-                }
-            });
-        }
-        for (auto & th : pool.threads) th.join();
-        if (err) std::rethrow_exception(err);
+        tab->dispatch_io(groups.size(), [&](size_t g, uint8_t * qbuf, uint8_t * sbuf) {
+            const auto [i0, i1] = groups[g];
+            float * first = out + order[i0].second * hd;
+            tab->decode_row(order[i0].first, qbuf, sbuf, first);
+            for (size_t k = i0 + 1; k < i1; ++k)
+                std::memcpy(out + order[k].second * hd, first, hd * sizeof(float));
+        });
     };
     return t;
 }

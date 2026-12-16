@@ -54,8 +54,10 @@ void ds41_compress_pairs(const float * kvc, const float * sc, const float * pend
                          bool has_pend, float * out, int D, int T, cudaStream_t s);
 
 // Engram gating and residual add on h[T, hc, H] from kv[T, hc + 1, H] (keys 0..hc-1, val hc) and egate[hc, H].
+// Optional skip_tok[T] (non-zero for image tokens): leaves h untouched for skipped positions (gate = 0).
 void ds41_engram_apply(float * h, const float * kv, const float * egate,
-                       int hc, int H, float rms_eps, int T, cudaStream_t s);
+                       int hc, int H, float rms_eps, int T, cudaStream_t s,
+                       const uint8_t * skip_tok = nullptr);
 
 // Clamped SwiGLU (limit > 1e-6f clamps gate <= limit and up in [-limit, limit]).
 void ds41_swiglu_clamp_f32_to_f32(const float * g, const float * u, float * out,

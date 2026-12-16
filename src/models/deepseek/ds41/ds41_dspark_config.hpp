@@ -53,6 +53,7 @@ struct Ds41DsparkSplitInfo {
     size_t routed_expert_bytes = 0;
     int min_target_layer = -1;
     bool cpu_offload_supported = false;
+    std::vector<uint32_t> routed_expert_types;  // unique GGML types of routed *_exps.weight tensors
 };
 
 // Open a DSpark drafter from either a standalone GGUF ("dflash") or an EXL3 HF folder (`mtp.0..2`).
@@ -62,8 +63,10 @@ GgufFile ds41_open_dspark(const std::string & path);
 Ds41DsparkConfig ds41_parse_dspark_config(const GgufFile & g, const Ds41Config & target);
 void ds41_validate_dspark_schema(const GgufFile & g, const Ds41DsparkConfig & cfg);
 
-// Single source of truth for whether a DSpark checkpoint's routed experts can run on MoeCpuPool.
+// Single source of truth for whether a DSpark checkpoint's routed experts can run on CPU (MoeCpuPool or HostTierCpuExec).
 bool ds41_dspark_cpu_offload_supported(const GgufFile & g);
+// True when routed experts are uniform GGML_X3 mul1 stacks eligible for exact HostTierCpuExec offload.
+bool ds41_dspark_cpu_x3_supported(const GgufFile & g);
 
 // Cheap header-only VRAM footprint estimate and lowest tapped layer for agree_split() before loading weights.
 Ds41DsparkSplitInfo ds41_dspark_split_info(const GgufFile & g);

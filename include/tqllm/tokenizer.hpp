@@ -14,12 +14,15 @@ class Tokenizer {
 public:
     void load(const std::string & path);  // tokenizer.tqtok, or a GGUF model file (its tokenizer.ggml.* metadata)
     std::vector<uint32_t> encode(const std::string & text) const;
-    // Which added tokens are matched atomically in the text: all (encode() above), or the user-defined ones only, so
-    // that control tokens written in the text are tokenized as text (HF split_special_tokens=True: embedding inputs).
-    enum class Specials { all, user_only };
-    // offsets (optional): per id, the byte range [begin, end) of the text it covers
+    // Which added tokens are matched atomically in the text: all (encode() above), user-defined ones only
+    // (HF split_special_tokens=True: embedding inputs), or none (literal text without special-token injection).
+    enum class Specials { all, user_only, none };
+    // offsets (optional): per id, the byte range [begin, end) of the text it covers.
+    // literal_ranges (optional): sorted non-overlapping byte ranges [begin, end) where special-token spellings are
+    // treated as ordinary literal text (single-pass encoding preserving BPE and SPM boundaries).
     std::vector<uint32_t> encode(const std::string & text, Specials specials,
-                                 std::vector<std::pair<uint32_t, uint32_t>> * offsets = nullptr) const;
+                                 std::vector<std::pair<uint32_t, uint32_t>> * offsets = nullptr,
+                                 const std::vector<std::pair<size_t, size_t>> * literal_ranges = nullptr) const;
     std::string decode(const std::vector<uint32_t> & ids) const;
     // fill the piece cache with every ordinary vocabulary piece (most words of real text are one), so the first request
     // does not pay the merges; returns the entries added. Parallel; seconds at load for a 250K vocabulary.

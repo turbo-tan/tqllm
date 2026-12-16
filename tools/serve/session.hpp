@@ -3,6 +3,7 @@
 #include "tqllm/model.hpp"
 #include "image_cache_key.hpp"
 #include "tqllm/tokenizer.hpp"
+#include "jinja_template.hpp"
 #include <third_party/nlohmann/json.hpp>
 #if TQLLM_WITH_CUDA
 #include <src/vision/vision.hpp>
@@ -48,7 +49,8 @@ struct ServeOptions {
     // think_off opens the answer message, so think_close (one token) ends the reply (Inkling-2: after the answer's
     // <|end_message|> the model can open a thinking message and a second answer; the detokenizer joined all three)
     bool think_off_ends_at_close = false;
-    bool keep_high = false;  // the template has its own effort levels (Inkling-2: none .. high, numbers): passed verbatim, the template checks them
+    bool keep_high = false;  // Inkling-2: template-native effort levels + Inkling-2 bare-name tool-call extraction
+    bool verbatim_effort = false;  // template has its own reasoning_effort levels (e.g. DeepSeek-V4.1 low/medium/high/max/1..100, no xhigh): pass verbatim without changing tool-call parsing
 };
 inline ServeOptions & serve_options() {  // set by tqserve's main before the first request
     static ServeOptions o;
@@ -216,6 +218,7 @@ struct ChatRequest {
     std::shared_ptr<Monitor::Request> observation;  // server-owned counters; never parsed from client JSON
     std::function<bool()> is_cancelled;             // server-owned disconnect check; never parsed from client JSON
     std::string prompt_text;
+    std::vector<std::pair<size_t, size_t>> literal_ranges;
     std::vector<uint32_t> prompt_ids;  // /v1/completions "prompt" given as token ids (OpenAI): used as they are
     std::vector<std::string> stop;
     uint32_t max_tokens = 64;
@@ -315,7 +318,7 @@ inline std::string close_open_thinking(const std::string & prompt) {
     if (open.empty() || end < open.size() || prompt.compare(end - open.size(), open.size(), open) != 0) return {};
     return serve_options().think_close;
 }
-using PromptRenderer = std::function<std::string(const tqllm::Json & messages, const tqllm::Json * tools, const tqllm::Json & kwargs)>;
+using PromptRenderer = std::function<RenderedPrompt(const tqllm::Json & messages, const tqllm::Json * tools, const tqllm::Json & kwargs)>;
 
 inline ChatRequest parse_request(const std::string & body, uint32_t default_max_tokens, const std::string & system,
                                 bool chat_endpoint, bool reasoning = false, const std::string & default_effort = "xhigh",
@@ -473,22 +476,38 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     req.message_set = true;
                 }
             }
+            const auto * rkw = root.get("chat_template_kwargs");
+            const auto * rkw_obj = (rkw && rkw->kind == tqllm::Json::Object) ? rkw : nullptr;
+            const auto * root_eff = root.get("reasoning_effort");
+            const auto * rkw_eff = rkw_obj ? rkw_obj->get("reasoning_effort") : nullptr;
+            const auto * req_eff = rkw_eff ? rkw_eff : root_eff;  // chat_template_kwargs wins over top-level
             std::string effort = default_effort;
             bool thinking_named = false, effort_named = false;
-            if (const auto * e = root.get("reasoning_effort"); e && e->kind == tqllm::Json::String) { effort = e->str; effort_named = true; }
-            if (const auto * kw = root.get("chat_template_kwargs"); kw && kw->kind == tqllm::Json::Object) {
-                if (const auto * et = kw->get("enable_thinking"); et && et->kind == tqllm::Json::Bool) { req.thinking = et->num != 0; thinking_named = true; }
-                if (const auto * e = kw->get("reasoning_effort"); e && e->kind == tqllm::Json::String) { effort = e->str; effort_named = true; }
+            if (rkw_obj) {
+                if (const auto * et = rkw_obj->get("enable_thinking"); et && et->kind == tqllm::Json::Bool) {
+                    req.thinking = et->num != 0;
+                    thinking_named = true;
+                }
+            }
+            const bool verbatim = serve_options().keep_high || serve_options().verbatim_effort;
+            const bool request_num_effort = verbatim && req_eff && req_eff->kind == tqllm::Json::Number;
+            if (req_eff && req_eff->kind == tqllm::Json::String) {
+                effort = req_eff->str;
+                effort_named = true;
             }
             // a request that names a thinking level (low / high / xhigh ...) and does not say enable_thinking asks to think
-            req.thinking = effort_thinks(req.thinking, thinking_named, effort_named, effort);
-            if (!serve_options().keep_high) {  // the native Qwen levels; keep_high: the template's own levels, verbatim
+            if (request_num_effort) {
+                if (!thinking_named) req.thinking = (req_eff->num > 0);
+            } else {
+                req.thinking = effort_thinks(req.thinking, thinking_named, effort_named, effort);
+            }
+            if (!verbatim) {  // the native Qwen levels; verbatim: the template's own levels, passed unchanged
                 if (effort == "minimal") effort = "low";
                 if (effort == "none") effort = "off";
                 if (effort == "high" || effort == "max") effort = "xhigh";
             }
             std::string effort_text;
-            if (req.thinking && !serve_options().keep_high) {
+            if (req.thinking && !verbatim) {
                 if (effort == "xhigh")
                     effort_text = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key "
                                   "assumptions, consider plausible alternatives, and prioritize correctness, consistency, and "
@@ -518,18 +537,14 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 // the server's --chat-template-kwargs, then --reasoning-effort when thinking is on. Skipping the default
                 // effort when thinking is off avoids conflicts in templates that forbid enable_thinking=false with an
                 // active reasoning_effort (e.g. Qwen4).
-                const auto * rkw = root.get("chat_template_kwargs");
-                const bool request_effort = root.get("reasoning_effort") ||
-                                            (rkw && rkw->kind == tqllm::Json::Object && rkw->get("reasoning_effort"));
                 const bool server_kwargs_effort = default_kwargs && default_kwargs->kind == tqllm::Json::Object &&
                                                   default_kwargs->get("reasoning_effort");
-                // thinking off and no effort in the request: none (Qwen4's template refuses enable_thinking=false with
-                // any effort but "off"; Qwen3.8 reads the effort only when thinking)
-                // a request's "medium" is the default level (no effort text above): leave it to the template's default,
-                // since Qwen4's template accepts only xhigh / high / low / off (Hermes sends medium); a server
-                // --reasoning-effort medium is the operator's choice and still reaches the template
-                // thinking off: no effort to the template (Qwen4's refuses enable_thinking=false with any effort but off)
-                if ((request_effort || (!server_kwargs_effort && req.thinking)) && !(effort_named && effort == "medium") && (req.thinking || effort == "off")) {
+                const bool verbatim_req = verbatim && req_eff &&
+                                          (req_eff->kind == tqllm::Json::Number || req_eff->kind == tqllm::Json::String);
+                if (verbatim_req) {
+                    put("reasoning_effort", *req_eff);
+                } else if ((effort_named || (!server_kwargs_effort && req.thinking)) &&
+                           (verbatim || !(effort_named && effort == "medium")) && (req.thinking || effort == "off")) {
                     tqllm::Json ev;
                     ev.kind = tqllm::Json::String;
                     ev.str = effort;
@@ -537,7 +552,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 }
                 // the request's chat_template_kwargs were copied above as they came, so its "medium" is still there: drop
                 // it too, or Qwen4's template raises "Unexpected reasoning effort medium" (tqChat sends the level there)
-                if (effort_named && effort == "medium") {
+                if (!verbatim && effort_named && effort == "medium") {
                     kw.obj.erase(std::remove_if(kw.obj.begin(), kw.obj.end(), [](const auto & p) { return p.first == "reasoning_effort"; }),
                                  kw.obj.end());
                     // only the request's medium is dropped: the operator's --chat-template-kwargs effort stays the default
@@ -566,15 +581,18 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     const auto * content = m.kind == tqllm::Json::Object ? m.get("content") : nullptr;
                     if (!content || content->kind != tqllm::Json::Array) continue;
                     std::string unused;
-                    const bool user = role && role->kind == tqllm::Json::String && role->str == "user";
-                    if (!read_content(*content, unused, user ? &req.images : nullptr)) {
-                        req.error = "image_url parts are allowed in user messages only";
+                    const bool allows_images = role && role->kind == tqllm::Json::String &&
+                                               (role->str == "user" || role->str == "tool");
+                    if (!read_content(*content, unused, allows_images ? &req.images : nullptr)) {
+                        req.error = "image_url parts are allowed in user and tool messages only";
                         return req;
                     }
                 }
                 req.tools = tools && tools->kind == tqllm::Json::Array && !tools->arr.empty();
                 if (req.tools) req.string_params = tool_string_params(*tools);
-                req.prompt_text = (*renderer)(msgs, req.tools ? tools : nullptr, kw);
+                auto rendered = (*renderer)(msgs, req.tools ? tools : nullptr, kw);
+                req.prompt_text = std::move(rendered.text);
+                req.literal_ranges = std::move(rendered.literal_ranges);
                 if (!req.thinking && !(req.tools && serve_options().think_off_without_tools)) {
                     req.prompt_text += serve_options().think_off.empty() ? close_open_thinking(req.prompt_text) : serve_options().think_off;
                     req.answer_open = !serve_options().think_off.empty() && serve_options().think_off_ends_at_close;
@@ -878,10 +896,10 @@ inline void read_readouts(tqllm::Model & model, const ChatRequest & req, DecodeR
 // back (its content and tool calls; its reasoning too when the client returns reasoning), rendered as any request is, up to
 // the end of the reply's message. A request that begins with it shares that much with a prefill made in the meantime.
 // Empty when the request has no messages or does not render.
-inline std::string next_prompt_prefix(const std::string & body, const DecodeResult & reply, bool with_reasoning,
-                                      uint32_t default_max_tokens, const std::string & system, bool reasoning = false,
-                                      const std::string & default_effort = "xhigh", const PromptRenderer * renderer = nullptr,
-                                      const tqllm::Json * default_kwargs = nullptr) {
+inline RenderedPrompt next_prompt_prefix_parts(const std::string & body, const DecodeResult & reply, bool with_reasoning,
+                                               uint32_t default_max_tokens, const std::string & system, bool reasoning = false,
+                                               const std::string & default_effort = "xhigh", const PromptRenderer * renderer = nullptr,
+                                               const tqllm::Json * default_kwargs = nullptr) {
     static const std::string probe = "\x02tqllm-next-turn\x02";  // the next user message: the prefix ends where its message starts
     try {
         auto root = tqllm::parse_json(body);
@@ -907,10 +925,25 @@ inline std::string next_prompt_prefix(const std::string & body, const DecodeResu
         const auto next = parse_request(dump(root), default_max_tokens, system, true, reasoning, default_effort, renderer, default_kwargs);
         const auto at = next.ok ? next.prompt_text.find(probe) : std::string::npos;
         const auto start = at == std::string::npos ? at : next.prompt_text.rfind("<|im_start|>", at);
-        return start == std::string::npos ? std::string() : next.prompt_text.substr(0, start);
+        if (start == std::string::npos) return {};
+        RenderedPrompt out;
+        out.text = next.prompt_text.substr(0, start);
+        for (const auto & [b, e] : next.literal_ranges) {
+            if (b >= start) break;
+            const size_t hi = std::min(e, start);
+            if (b < hi) out.literal_ranges.emplace_back(b, hi);
+        }
+        return out;
     } catch (const std::exception &) {
         return {};
     }
+}
+inline std::string next_prompt_prefix(const std::string & body, const DecodeResult & reply, bool with_reasoning,
+                                      uint32_t default_max_tokens, const std::string & system, bool reasoning = false,
+                                      const std::string & default_effort = "xhigh", const PromptRenderer * renderer = nullptr,
+                                      const tqllm::Json * default_kwargs = nullptr) {
+    return next_prompt_prefix_parts(body, reply, with_reasoning, default_max_tokens, system, reasoning,
+                                    default_effort, renderer, default_kwargs).text;
 }
 // whether the client returns reasoning: an assistant message of its request carries some
 inline bool returns_reasoning(const std::string & body) {
@@ -1106,7 +1139,10 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
 inline std::vector<uint32_t> prepare(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, uint32_t context,
                                      DecodeResult & result, uint32_t & count, PreparedImages * images = nullptr, uint32_t vocab = 0,
                                      tqllm::Model * room = nullptr) {
-    auto prompt = req.prompt_ids.empty() ? tokenizer.encode(req.prompt_text) : req.prompt_ids;
+    auto prompt = req.prompt_ids.empty()
+        ? tokenizer.encode(req.prompt_text, tqllm::Tokenizer::Specials::all, nullptr,
+                           req.literal_ranges.empty() ? nullptr : &req.literal_ranges)
+        : req.prompt_ids;
     for (uint32_t id : req.prompt_ids)
         if (vocab && id >= vocab) { result.error = "prompt token id " + std::to_string(id) + " is outside the vocabulary"; return prompt; }
     // MiniMax M3 conditions every sequence on its beginning-of-document token (the chat template's first token); a raw

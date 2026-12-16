@@ -475,10 +475,12 @@ __global__ void k_compress_pairs(const float * kvc, const float * sc, const floa
 }
 
 __global__ void k_engram_apply(float * h, const float * kv, const float * egate,
-                               int hc, int H, float rms_eps, float inv_sqrt_h) {
+                               int hc, int H, float rms_eps, float inv_sqrt_h,
+                               const uint8_t * skip_tok) {
     __shared__ double red[32];
     const int ts = blockIdx.x;
     const int t = ts / hc;
+    if (skip_tok && skip_tok[t]) return;
     const int s = ts % hc;
     float * hs = h + size_t(ts) * H;
     const float * kvt = kv + size_t(t) * (hc + 1) * H;
@@ -558,16 +560,20 @@ __global__ void k_scatter_rows_bf16(const __nv_bfloat16 * src, const int * row_i
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= size_t(rows) * width) return;
     const int r = int(idx / size_t(width));
+    const int dst_r = row_ids[r];
+    if (dst_r < 0) return;
     const int c = int(idx % size_t(width));
-    dst[size_t(row_ids[r]) * width + c] = src[idx];
+    dst[size_t(dst_r) * width + c] = src[idx];
 }
 
 __global__ void k_scatter_rows_bf16x8(const uint4 * src, const int * row_ids, uint4 * dst, int rows, int width8) {
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= size_t(rows) * width8) return;
     const int r = int(idx / size_t(width8));
+    const int dst_r = row_ids[r];
+    if (dst_r < 0) return;
     const int c = int(idx % size_t(width8));
-    dst[size_t(row_ids[r]) * width8 + c] = src[idx];
+    dst[size_t(dst_r) * width8 + c] = src[idx];
 }
 
 }  // namespace
@@ -717,9 +723,10 @@ void ds41_compress_pairs(const float * kvc, const float * sc, const float * pend
 }
 
 void ds41_engram_apply(float * h, const float * kv, const float * egate,
-                       int hc, int H, float rms_eps, int T, cudaStream_t s) {
+                       int hc, int H, float rms_eps, int T, cudaStream_t s,
+                       const uint8_t * skip_tok) {
     if (T <= 0 || hc <= 0) return;
-    k_engram_apply<<<unsigned(T * hc), 256, 0, s>>>(h, kv, egate, hc, H, rms_eps, 1.0f / std::sqrt(float(H)));
+    k_engram_apply<<<unsigned(T * hc), 256, 0, s>>>(h, kv, egate, hc, H, rms_eps, 1.0f / std::sqrt(float(H)), skip_tok);
 }
 
 void ds41_swiglu_clamp_f32_to_f32(const float * g, const float * u, float * out,
