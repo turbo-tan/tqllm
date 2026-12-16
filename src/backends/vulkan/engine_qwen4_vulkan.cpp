@@ -255,6 +255,7 @@ public:
         }
         if (!draft_path.empty()) {
             drafter_ = std::make_unique<vk::VkDflash2>(dev_, draft_path, H, vocab_, eps_);
+            drafter_->set_tau(0.35f);
             feat_ = dev_.device_buffer(B * size_t(drafter_->features()) * 4);
         }
         plan_slots();
@@ -834,14 +835,14 @@ private:
         if (!copies.empty()) dev_.upload_batch(L.pool, copies, false);
     }
 
-    // ---- batch routing (K = 8 tokens): deduplicates experts across tokens into groups of up to 8 ----
-    void route_b8(Layer & L) {
+    // ---- batch routing (up to K = 8 tokens): deduplicates experts across active tokens into groups ----
+    void route_b8(Layer & L, uint32_t n = kBatch) {
         const float * rbase = static_cast<const float *>(rlog_.mapped);
         float * wout = static_cast<float *>(L.weights.mapped);
         int picked[kBatch][8];
         std::vector<int> ids(static_cast<size_t>(experts_));
         ++clock_;
-        for (uint32_t t = 0; t < kBatch; ++t) {
+        for (uint32_t t = 0; t < n; ++t) {
             const float * lg = rbase + size_t(t) * size_t(experts_ + 1);
             float mx = lg[0];
             for (int e = 1; e < experts_; ++e) mx = std::max(mx, lg[e]);
@@ -861,7 +862,8 @@ private:
                 if (s >= 0) L.stamp[size_t(s)] = clock_;
             }
         }
-        // ensure every unique expert in the batch is resident in L.pool
+        for (uint32_t t = n; t < kBatch; ++t) std::memset(wout + size_t(t) * 16, 0, 16 * sizeof(float));
+        // ensure every unique expert in the active tokens is resident in L.pool
         std::vector<vk::Device::CopyOp> copies;
         copies.reserve(192);
         const std::string p = "blk." + std::to_string(&L - L_.data()) + ".";
@@ -870,7 +872,7 @@ private:
         int ng = 0;
         struct Grp { int slot; uint32_t cnt; uint32_t tok[8]; uint32_t asg[8]; };
         Grp gs[64];
-        for (uint32_t t = 0; t < kBatch; ++t) {
+        for (uint32_t t = 0; t < n; ++t) {
             for (int k = 0; k < topk_; ++k) {
                 const int e = picked[t][k];
                 int s = L.slot_of[size_t(e)];
@@ -1343,7 +1345,7 @@ private:
             if (stats_on_) t_gpu_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tg).count();
             if (l < layers_) {
                 const auto tr = stats_on_ ? clk::now() : clk::time_point{};
-                route_b8(L_[size_t(l)]);
+                route_b8(L_[size_t(l)], n);
                 if (stats_on_) t_route_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tr).count();
             }
         }
