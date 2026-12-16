@@ -1690,12 +1690,21 @@ inline AutoKv pick_auto_kv(size_t headroom, size_t need_bf16, size_t need_q8, si
 // them (a 3090 that also drives the display: ~1.5 GB less free): device qsa-q8 whose long prompts borrow banks beats
 // BF16 host K/V, whose host gather keeps decode graphs from capturing (.188 3090, UD-IQ4_XS + DFlash2, 140K context,
 // ad3767b30, 12-16: coding 334 -> 626 tok/s; 100K prompt 121 -> 187; short after it 108 -> 173; passkeys 3/3 both).
+// --exact off never falls back to BF16 host K/V: short of memory, the smaller format is the right trade (BF16 is twice
+// q8's host RAM and PCIe gather); only --exact on, where a lossy KV is a conflict, keeps BF16 host K/V.
 inline AutoKv pick_auto_kv_long(size_t headroom, size_t need_bf16, size_t need_q8, size_t need_q8q4,
-                                bool small_card, int context, bool all_experts_fit, bool banks_fit_working = false) {
+                                bool small_card, int context, bool all_experts_fit, bool banks_fit_working = false,
+                                bool exact = false, size_t host_cut = ~size_t(0)) {
     const AutoKv base = pick_auto_kv(headroom, need_bf16, need_q8, need_q8q4);
-    if (base == AutoKv::Bf16Host && small_card && all_experts_fit && context >= 262144) return AutoKv::Q8Q4;
-    if (base == AutoKv::Bf16Host && !small_card && banks_fit_working && context <= 262144) return AutoKv::Q8Borrow;
-    return base;
+    // a q8 / q8q4 pick whose K/V would still live in host memory (need > host_cut) loses to device qsa-q8 with borrowed
+    // banks the same way BF16 host does (.188 3090, 12-16: the display moved 150 MB, auto chose q8q4 + host K/V, 410 tok/s)
+    const bool host_side = (base == AutoKv::Q8 && need_q8 > host_cut) || (base == AutoKv::Q8Q4 && need_q8q4 > host_cut);
+    if (host_side && !exact && !small_card && banks_fit_working && context <= 262144) return AutoKv::Q8Borrow;
+    if (base != AutoKv::Bf16Host) return base;
+    if (small_card && all_experts_fit && context >= 262144) return AutoKv::Q8Q4;
+    if (exact) return AutoKv::Bf16Host;
+    if (!small_card && banks_fit_working && context <= 262144) return AutoKv::Q8Borrow;
+    return AutoKv::Q8;  // q8 with its K/V in host memory (half BF16's)
 }
 // Map CLI / TQFN_KV names (including llama.cpp / --list-kv aliases) onto Flash-Next's QSA-capable KV formats.
 inline std::string resolve_fn_kv_name(const char * raw) {
