@@ -18,6 +18,15 @@
 
 namespace tqllm {
 
+// Cache budgets count packed data. Reserve the physical MMQ overread tails separately, including alignment
+// when rebuilding a bank as one allocation with up to six pieces.
+inline constexpr size_t kExpertBankTail = size_t(64) << 10;
+inline constexpr size_t kExpertBankAlignment = 4096;
+inline constexpr size_t kExpertBankMaxPadding = 6 * (kExpertBankTail + kExpertBankAlignment - 1);
+inline size_t expert_bank_piece_span(size_t bytes) {
+    return bytes ? (bytes + kExpertBankTail + kExpertBankAlignment - 1) / kExpertBankAlignment * kExpertBankAlignment : 0;
+}
+
 // Expert slots per layer from free device memory (slots=auto): what is free with no expert bank, less the room the
 // context and decode keep, over the bytes one slot takes in every layer; at least 1 (the fit check then reports), at
 // most every expert.

@@ -3,6 +3,7 @@
 #include "tqllm/model.hpp"
 #include "image_cache_key.hpp"
 #include "tqllm/tokenizer.hpp"
+#include "jinja_template.hpp"
 #include <third_party/nlohmann/json.hpp>
 #if TQLLM_WITH_CUDA
 #include <src/vision/vision.hpp>
@@ -11,6 +12,7 @@
 #include <src/core/debug.hpp>
 #include "json_out.hpp"
 #include "readouts.hpp"
+#include "tool_opener.hpp"
 
 #if TQLLM_WITH_CUDA
 #include <cuda_runtime.h>
@@ -47,7 +49,8 @@ struct ServeOptions {
     // think_off opens the answer message, so think_close (one token) ends the reply (Inkling-2: after the answer's
     // <|end_message|> the model can open a thinking message and a second answer; the detokenizer joined all three)
     bool think_off_ends_at_close = false;
-    bool keep_high = false;  // the template has its own effort levels (Inkling-2: none .. high, numbers): passed verbatim, the template checks them
+    bool keep_high = false;  // Inkling-2: template-native effort levels + Inkling-2 bare-name tool-call extraction
+    bool verbatim_effort = false;  // template has its own reasoning_effort levels (e.g. DeepSeek-V4.1 low/medium/high/max/1..100, no xhigh): pass verbatim without changing tool-call parsing
 };
 inline ServeOptions & serve_options() {  // set by tqserve's main before the first request
     static ServeOptions o;
@@ -213,7 +216,9 @@ inline std::map<std::string, std::set<std::string>> tool_string_params(const tql
 }
 struct ChatRequest {
     std::shared_ptr<Monitor::Request> observation;  // server-owned counters; never parsed from client JSON
+    std::function<bool()> is_cancelled;             // server-owned disconnect check; never parsed from client JSON
     std::string prompt_text;
+    std::vector<std::pair<size_t, size_t>> literal_ranges;
     std::vector<uint32_t> prompt_ids;  // /v1/completions "prompt" given as token ids (OpenAI): used as they are
     std::vector<std::string> stop;
     uint32_t max_tokens = 64;
@@ -313,7 +318,7 @@ inline std::string close_open_thinking(const std::string & prompt) {
     if (open.empty() || end < open.size() || prompt.compare(end - open.size(), open.size(), open) != 0) return {};
     return serve_options().think_close;
 }
-using PromptRenderer = std::function<std::string(const tqllm::Json & messages, const tqllm::Json * tools, const tqllm::Json & kwargs)>;
+using PromptRenderer = std::function<RenderedPrompt(const tqllm::Json & messages, const tqllm::Json * tools, const tqllm::Json & kwargs)>;
 
 inline ChatRequest parse_request(const std::string & body, uint32_t default_max_tokens, const std::string & system,
                                 bool chat_endpoint, bool reasoning = false, const std::string & default_effort = "xhigh",
@@ -471,22 +476,38 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     req.message_set = true;
                 }
             }
+            const auto * rkw = root.get("chat_template_kwargs");
+            const auto * rkw_obj = (rkw && rkw->kind == tqllm::Json::Object) ? rkw : nullptr;
+            const auto * root_eff = root.get("reasoning_effort");
+            const auto * rkw_eff = rkw_obj ? rkw_obj->get("reasoning_effort") : nullptr;
+            const auto * req_eff = rkw_eff ? rkw_eff : root_eff;  // chat_template_kwargs wins over top-level
             std::string effort = default_effort;
             bool thinking_named = false, effort_named = false;
-            if (const auto * e = root.get("reasoning_effort"); e && e->kind == tqllm::Json::String) { effort = e->str; effort_named = true; }
-            if (const auto * kw = root.get("chat_template_kwargs"); kw && kw->kind == tqllm::Json::Object) {
-                if (const auto * et = kw->get("enable_thinking"); et && et->kind == tqllm::Json::Bool) { req.thinking = et->num != 0; thinking_named = true; }
-                if (const auto * e = kw->get("reasoning_effort"); e && e->kind == tqllm::Json::String) { effort = e->str; effort_named = true; }
+            if (rkw_obj) {
+                if (const auto * et = rkw_obj->get("enable_thinking"); et && et->kind == tqllm::Json::Bool) {
+                    req.thinking = et->num != 0;
+                    thinking_named = true;
+                }
+            }
+            const bool verbatim = serve_options().keep_high || serve_options().verbatim_effort;
+            const bool request_num_effort = verbatim && req_eff && req_eff->kind == tqllm::Json::Number;
+            if (req_eff && req_eff->kind == tqllm::Json::String) {
+                effort = req_eff->str;
+                effort_named = true;
             }
             // a request that names a thinking level (low / high / xhigh ...) and does not say enable_thinking asks to think
-            req.thinking = effort_thinks(req.thinking, thinking_named, effort_named, effort);
-            if (!serve_options().keep_high) {  // the native Qwen levels; keep_high: the template's own levels, verbatim
+            if (request_num_effort) {
+                if (!thinking_named) req.thinking = (req_eff->num > 0);
+            } else {
+                req.thinking = effort_thinks(req.thinking, thinking_named, effort_named, effort);
+            }
+            if (!verbatim) {  // the native Qwen levels; verbatim: the template's own levels, passed unchanged
                 if (effort == "minimal") effort = "low";
                 if (effort == "none") effort = "off";
                 if (effort == "high" || effort == "max") effort = "xhigh";
             }
             std::string effort_text;
-            if (req.thinking && !serve_options().keep_high) {
+            if (req.thinking && !verbatim) {
                 if (effort == "xhigh")
                     effort_text = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key "
                                   "assumptions, consider plausible alternatives, and prioritize correctness, consistency, and "
@@ -516,18 +537,14 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 // the server's --chat-template-kwargs, then --reasoning-effort when thinking is on. Skipping the default
                 // effort when thinking is off avoids conflicts in templates that forbid enable_thinking=false with an
                 // active reasoning_effort (e.g. Qwen4).
-                const auto * rkw = root.get("chat_template_kwargs");
-                const bool request_effort = root.get("reasoning_effort") ||
-                                            (rkw && rkw->kind == tqllm::Json::Object && rkw->get("reasoning_effort"));
                 const bool server_kwargs_effort = default_kwargs && default_kwargs->kind == tqllm::Json::Object &&
                                                   default_kwargs->get("reasoning_effort");
-                // thinking off and no effort in the request: none (Qwen4's template refuses enable_thinking=false with
-                // any effort but "off"; Qwen3.8 reads the effort only when thinking)
-                // a request's "medium" is the default level (no effort text above): leave it to the template's default,
-                // since Qwen4's template accepts only xhigh / high / low / off (Hermes sends medium); a server
-                // --reasoning-effort medium is the operator's choice and still reaches the template
-                // thinking off: no effort to the template (Qwen4's refuses enable_thinking=false with any effort but off)
-                if ((request_effort || (!server_kwargs_effort && req.thinking)) && !(effort_named && effort == "medium") && (req.thinking || effort == "off")) {
+                const bool verbatim_req = verbatim && req_eff &&
+                                          (req_eff->kind == tqllm::Json::Number || req_eff->kind == tqllm::Json::String);
+                if (verbatim_req) {
+                    put("reasoning_effort", *req_eff);
+                } else if ((effort_named || (!server_kwargs_effort && req.thinking)) &&
+                           (verbatim || !(effort_named && effort == "medium")) && (req.thinking || effort == "off")) {
                     tqllm::Json ev;
                     ev.kind = tqllm::Json::String;
                     ev.str = effort;
@@ -535,7 +552,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 }
                 // the request's chat_template_kwargs were copied above as they came, so its "medium" is still there: drop
                 // it too, or Qwen4's template raises "Unexpected reasoning effort medium" (tqChat sends the level there)
-                if (effort_named && effort == "medium") {
+                if (!verbatim && effort_named && effort == "medium") {
                     kw.obj.erase(std::remove_if(kw.obj.begin(), kw.obj.end(), [](const auto & p) { return p.first == "reasoning_effort"; }),
                                  kw.obj.end());
                     // only the request's medium is dropped: the operator's --chat-template-kwargs effort stays the default
@@ -564,15 +581,18 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     const auto * content = m.kind == tqllm::Json::Object ? m.get("content") : nullptr;
                     if (!content || content->kind != tqllm::Json::Array) continue;
                     std::string unused;
-                    const bool user = role && role->kind == tqllm::Json::String && role->str == "user";
-                    if (!read_content(*content, unused, user ? &req.images : nullptr)) {
-                        req.error = "image_url parts are allowed in user messages only";
+                    const bool allows_images = role && role->kind == tqllm::Json::String &&
+                                               (role->str == "user" || role->str == "tool");
+                    if (!read_content(*content, unused, allows_images ? &req.images : nullptr)) {
+                        req.error = "image_url parts are allowed in user and tool messages only";
                         return req;
                     }
                 }
                 req.tools = tools && tools->kind == tqllm::Json::Array && !tools->arr.empty();
                 if (req.tools) req.string_params = tool_string_params(*tools);
-                req.prompt_text = (*renderer)(msgs, req.tools ? tools : nullptr, kw);
+                auto rendered = (*renderer)(msgs, req.tools ? tools : nullptr, kw);
+                req.prompt_text = std::move(rendered.text);
+                req.literal_ranges = std::move(rendered.literal_ranges);
                 if (!req.thinking && !(req.tools && serve_options().think_off_without_tools)) {
                     req.prompt_text += serve_options().think_off.empty() ? close_open_thinking(req.prompt_text) : serve_options().think_off;
                     req.answer_open = !serve_options().think_off.empty() && serve_options().think_off_ends_at_close;
@@ -708,7 +728,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                             req.prompt_text += (name && name->kind == tqllm::Json::String ? name->str : "") + ">\n";
                             tqllm::Json parsed;
                             if (args && args->kind == tqllm::Json::String) {
-                                try { parsed = tqllm::parse_json(args->str); } catch (const std::exception &) {}
+                                try { parsed = parse_prompt_arguments(args->str); } catch (const std::exception &) {}
                             } else if (args) parsed = *args;
                             for (const auto & [k, v] : parsed.obj)
                                 req.prompt_text += "<parameter=" + k + ">\n" +
@@ -876,10 +896,10 @@ inline void read_readouts(tqllm::Model & model, const ChatRequest & req, DecodeR
 // back (its content and tool calls; its reasoning too when the client returns reasoning), rendered as any request is, up to
 // the end of the reply's message. A request that begins with it shares that much with a prefill made in the meantime.
 // Empty when the request has no messages or does not render.
-inline std::string next_prompt_prefix(const std::string & body, const DecodeResult & reply, bool with_reasoning,
-                                      uint32_t default_max_tokens, const std::string & system, bool reasoning = false,
-                                      const std::string & default_effort = "xhigh", const PromptRenderer * renderer = nullptr,
-                                      const tqllm::Json * default_kwargs = nullptr) {
+inline RenderedPrompt next_prompt_prefix_parts(const std::string & body, const DecodeResult & reply, bool with_reasoning,
+                                               uint32_t default_max_tokens, const std::string & system, bool reasoning = false,
+                                               const std::string & default_effort = "xhigh", const PromptRenderer * renderer = nullptr,
+                                               const tqllm::Json * default_kwargs = nullptr) {
     static const std::string probe = "\x02tqllm-next-turn\x02";  // the next user message: the prefix ends where its message starts
     try {
         auto root = tqllm::parse_json(body);
@@ -905,10 +925,25 @@ inline std::string next_prompt_prefix(const std::string & body, const DecodeResu
         const auto next = parse_request(dump(root), default_max_tokens, system, true, reasoning, default_effort, renderer, default_kwargs);
         const auto at = next.ok ? next.prompt_text.find(probe) : std::string::npos;
         const auto start = at == std::string::npos ? at : next.prompt_text.rfind("<|im_start|>", at);
-        return start == std::string::npos ? std::string() : next.prompt_text.substr(0, start);
+        if (start == std::string::npos) return {};
+        RenderedPrompt out;
+        out.text = next.prompt_text.substr(0, start);
+        for (const auto & [b, e] : next.literal_ranges) {
+            if (b >= start) break;
+            const size_t hi = std::min(e, start);
+            if (b < hi) out.literal_ranges.emplace_back(b, hi);
+        }
+        return out;
     } catch (const std::exception &) {
         return {};
     }
+}
+inline std::string next_prompt_prefix(const std::string & body, const DecodeResult & reply, bool with_reasoning,
+                                      uint32_t default_max_tokens, const std::string & system, bool reasoning = false,
+                                      const std::string & default_effort = "xhigh", const PromptRenderer * renderer = nullptr,
+                                      const tqllm::Json * default_kwargs = nullptr) {
+    return next_prompt_prefix_parts(body, reply, with_reasoning, default_max_tokens, system, reasoning,
+                                    default_effort, renderer, default_kwargs).text;
 }
 // whether the client returns reasoning: an assistant message of its request carries some
 inline bool returns_reasoning(const std::string & body) {
@@ -931,7 +966,13 @@ inline bool returns_reasoning(const std::string & body) {
 // of such tags (and whitespace) starts, or t.size() when the text does not end with one. `partial`: a tail that may still
 // grow into one of them counts too (streaming holds it back until the next token decides).
 inline size_t orphan_tool_tail(std::string_view t, bool partial = false) {
-    static const std::string_view closers[3] = {"</" "parameter>", "</" "function>", "</" "tool_call>"};
+    static constexpr std::string_view closers[] = {
+        "</" "parameter>", "</" "function>", "</" "tool_call>",
+        "</ parameter>", "</ invoke>", "</ calls>",
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>",
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>",
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>"
+    };
     auto ws = [](char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; };
     size_t end = t.size();
     if (partial) {
@@ -953,18 +994,14 @@ inline size_t orphan_tool_tail(std::string_view t, bool partial = false) {
     return end;
 }
 
-// Streaming with tools: how much of the raw answer text can go out now. extract_tool_calls() cuts the answer at the
-// first <function= or <tool_call> marker and keeps the prose before it, so that prose is final and can stream; a
-// tail that could still grow into either marker is held back (as emit() holds back stop-sequence prefixes).
-inline size_t tool_stream_limit(const std::string & t) {
+inline size_t tool_stream_limit(std::string_view t, ToolOpenerScan &scan) {
     if (serve_options().keep_high) return 0;  // Inkling-2: a call starts with its bare name, so the answer streams at the end
-    static const std::string markers[2] = {"<" "function=", "<" "tool_call>"};
-    size_t end = t.size();
-    for (const auto & m : markers) { const auto p = t.find(m); if (p != std::string::npos) end = std::min(end, p); }
-    for (const auto & m : markers)
-        for (size_t k = std::min(end, m.size() - 1); k > 0; --k)
-            if (t.compare(end - k, k, m, 0, k) == 0) { end -= k; break; }
-    return orphan_tool_tail(std::string_view(t).substr(0, end));
+    return orphan_tool_tail(t.substr(0, scan.scan(t, true).at), true);
+}
+
+inline size_t tool_stream_limit(std::string_view t) {
+    ToolOpenerScan scan;
+    return tool_stream_limit(t, scan);
 }
 
 // stats from generate_spec / spec_finish: steps, drafted, accepted, decode us, prefill us
@@ -1102,7 +1139,10 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
 inline std::vector<uint32_t> prepare(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, uint32_t context,
                                      DecodeResult & result, uint32_t & count, PreparedImages * images = nullptr, uint32_t vocab = 0,
                                      tqllm::Model * room = nullptr) {
-    auto prompt = req.prompt_ids.empty() ? tokenizer.encode(req.prompt_text) : req.prompt_ids;
+    auto prompt = req.prompt_ids.empty()
+        ? tokenizer.encode(req.prompt_text, tqllm::Tokenizer::Specials::all, nullptr,
+                           req.literal_ranges.empty() ? nullptr : &req.literal_ranges)
+        : req.prompt_ids;
     for (uint32_t id : req.prompt_ids)
         if (vocab && id >= vocab) { result.error = "prompt token id " + std::to_string(id) + " is outside the vocabulary"; return prompt; }
     // MiniMax M3 conditions every sequence on its beginning-of-document token (the chat template's first token); a raw
@@ -1167,9 +1207,10 @@ inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatReques
     static const auto think_end = tokenizer.encode(serve_options().think_close);
     const auto at = think_end.size() == 1 ? std::find(output.begin(), output.end(), think_end[0]) : output.end();
     result.reasoning = trim(tokenizer.decode({output.begin(), at}));
-    result.text = at == output.end() ? std::string() : trim(tokenizer.decode({at + 1, output.end()}));
+    result.text = at == output.end() ? std::string() : tokenizer.decode({at + 1, output.end()});
     for (const auto & stop : req.stop)
         if (const auto p = stop.empty() ? std::string::npos : result.text.find(stop); p != std::string::npos) result.text.resize(p);
+    result.text = trim(result.text);
 }
 // A reply that ended before max_tokens with no EOS token in it: the engine stopped at end-of-sequence (or a stop rule),
 // not at the length limit. A trailing run of `limit` identical ids is the repeat guard's cut, which stays "length".
@@ -1222,6 +1263,16 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
     }
 }
 
+inline void finish_cancelled(tqllm::Model * model, const ChatRequest & req, DecodeResult & result, bool abort_engine) {
+    if (abort_engine && model) {
+        try { model->spec_abort(0); }
+        catch (const std::exception & e) { std::fprintf(stderr, "tqserve: spec_abort after cancel failed: %s\n", e.what()); }
+        catch (...) { std::fprintf(stderr, "tqserve: spec_abort after cancel failed\n"); }
+    }
+    if (req.observation) req.observation->finish("cancelled");
+    result.finish_reason = "cancelled";
+}
+
 inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & model, const ChatRequest & req,
                             uint32_t context, bool & slot_started) {
     DecodeResult result;
@@ -1230,6 +1281,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     PreparedImages images;
     const auto prompt = prepare(tokenizer, req, context, result, count, incremental ? &images : nullptr, model.vocab_size(), &model);
     if (!result.error.empty()) return result;
+    if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(nullptr, req, result, false); return result; }
     if (req.observation) req.observation->prefill(result.prompt_tokens);
     slot_started = images.spans.empty();
     // verify path (quantized qwen35 GGUF): chunked prefill, then DFlash2 drafts or one verified token per step.
@@ -1241,10 +1293,17 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         model.set_ignore_eos(req.ignore_eos);
         model.set_continuation(req.continuation);
         begin_readouts(model, req);
-        { tqllm::PrefillObservation progress(observe_prefill(req.observation));
-        if (!images.spans.empty()) model.set_prompt_images(images.spans);
-        slot_started = true;
-        model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth())); }
+        try {
+            tqllm::PrefillObservation progress(observe_prefill(req.observation));
+            tqllm::PrefillCancellation cancel(req.is_cancelled);
+            if (!images.spans.empty()) model.set_prompt_images(images.spans);
+            slot_started = true;
+            model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
+        } catch (const tqllm::PrefillCancelled &) {
+            finish_cancelled(&model, req, result, true);
+            return result;
+        }
+        if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(&model, req, result, true); return result; }
         read_readouts(model, req, result);
         if (req.observation) req.observation->decoding();
         if (req.top_logprobs >= 0) {
@@ -1267,9 +1326,22 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     if (!req.readouts.empty()) throw std::runtime_error("readouts need the verify path (a quantized GGUF model)");
     const auto t0 = std::chrono::steady_clock::now();
     // engines with a chunked prompt path take all but the last token at once; the rest step token by token
-    if (prompt.size() < 2 || !model.prefill_state(std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), 0))
-        for (uint32_t i = 0; i + 1 < prompt.size(); ++i) model.forward(prompt[i], i, false);
-    uint32_t next = model.forward(prompt.back(), static_cast<uint32_t>(prompt.size() - 1), true);
+    uint32_t next = 0;
+    try {
+        tqllm::PrefillCancellation cancel(req.is_cancelled);
+        tqllm::throw_if_prefill_cancelled();
+        if (prompt.size() < 2 || !model.prefill_state(std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), 0))
+            for (uint32_t i = 0; i + 1 < prompt.size(); ++i) {
+                tqllm::throw_if_prefill_cancelled();
+                model.forward(prompt[i], i, false);
+            }
+        tqllm::throw_if_prefill_cancelled();
+        next = model.forward(prompt.back(), static_cast<uint32_t>(prompt.size() - 1), true);
+    } catch (const tqllm::PrefillCancelled &) {
+        finish_cancelled(nullptr, req, result, false);
+        return result;
+    }
+    if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(nullptr, req, result, false); return result; }
     const auto t1 = std::chrono::steady_clock::now();
     if (req.observation) req.observation->decoding();
     result.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1364,16 +1436,107 @@ inline void extract_inkling_tool_calls(DecodeResult & r) {
     }
 }
 
+// The tokenizer normally drops the special DSML marker (token 128825), leaving
+// `< calls>`, `< invoke name="...">`, `< parameter name="..." string="...">`, `</ parameter>`, `</ invoke>`, `</ calls>`.
+inline bool dsml_attr(std::string_view tag, std::string_view attr, std::string & out) {
+    const std::string key = std::string(attr) + "=\"";
+    size_t p = tag.find(key);
+    while (p != std::string_view::npos && p > 0 && tag[p - 1] != ' ' && tag[p - 1] != '\t' && tag[p - 1] != '\n')
+        p = tag.find(key, p + 1);
+    if (p == std::string_view::npos) return false;
+    p += key.size();
+    const size_t q = tag.find('"', p);
+    if (q == std::string_view::npos) return false;
+    out = std::string(tag.substr(p, q - p));
+    return true;
+}
+
+inline size_t dsml_find_any(std::string_view text, size_t from, std::string_view a, std::string_view b, size_t & matched_len) {
+    const size_t pa = text.find(a, from), pb = text.find(b, from);
+    if (pa == std::string_view::npos && pb == std::string_view::npos) { matched_len = 0; return std::string_view::npos; }
+    if (pa <= pb) { matched_len = a.size(); return pa; }
+    matched_len = b.size();
+    return pb;
+}
+
+inline size_t dsml_tag_size(std::string_view text, size_t at, std::string_view a, std::string_view b) {
+    if (text.compare(at, a.size(), a) == 0) return a.size();
+    if (text.compare(at, b.size(), b) == 0) return b.size();
+    return 0;
+}
+
+inline void extract_dsml_tool_calls(DecodeResult & r, ToolOpener opener) {
+    static constexpr std::string_view kCallsClose0 = "</ calls>";
+    static constexpr std::string_view kCallsClose1 = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
+    static constexpr std::string_view kInvClose0 = "</ invoke>";
+    static constexpr std::string_view kInvClose1 = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>";
+    static constexpr std::string_view kParOpen0 = "< parameter ";
+    static constexpr std::string_view kParOpen1 = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter ";
+    static constexpr std::string_view kParClose0 = "</ parameter>";
+    static constexpr std::string_view kParClose1 = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>";
+
+    const std::string_view env(r.text);
+    std::vector<ToolCall> calls;
+    size_t at = opener.invocation;
+    while ((at = env.find_first_not_of(" \t\r\n", at)) != std::string_view::npos) {
+        if (dsml_tag_size(env, at, kCallsClose0, kCallsClose1)) {
+            if (!calls.empty()) {
+                r.tool_calls = std::move(calls);
+                r.finish_reason = "tool_calls";
+            }
+            break;
+        }
+        const size_t inv_len = dsml_tag_size(env, at, kDsmlInvoke0, kDsmlInvoke1);
+        if (!inv_len) break;
+        at += inv_len;
+        const size_t tag_end = env.find_first_of("<>", at);
+        ToolCall call;
+        if (tag_end == std::string_view::npos || env[tag_end] != '>' ||
+            !dsml_attr(env.substr(at, tag_end - at), "name", call.name) || call.name.empty()) break;
+        at = tag_end + 1;
+        std::string args = "{";
+        size_t inv_close = 0;
+        while ((at = env.find_first_not_of(" \t\r\n", at)) != std::string_view::npos) {
+            inv_close = dsml_tag_size(env, at, kInvClose0, kInvClose1);
+            if (inv_close) break;
+            const size_t par_len = dsml_tag_size(env, at, kParOpen0, kParOpen1);
+            if (!par_len) break;
+            at += par_len;
+            const size_t pe = env.find_first_of("<>", at);
+            if (pe == std::string_view::npos || env[pe] != '>') break;
+            const std::string_view phdr = env.substr(at, pe - at);
+            std::string key;
+            size_t pclen = 0;
+            const size_t ve = dsml_find_any(env, pe + 1, kParClose0, kParClose1, pclen);
+            if (ve == std::string_view::npos || !dsml_attr(phdr, "name", key)) break;
+            const std::string value(env.substr(pe + 1, ve - (pe + 1)));
+            at = ve + pclen;
+            std::string is_str;
+            const bool force_string = dsml_attr(phdr, "string", is_str) && is_str == "true";
+            if (args.size() > 1) args += ", ";
+            jstr(args, key);
+            args += ": ";
+            if (!force_string && valid_json_text(value)) args += value;
+            else jstr(args, value);
+        }
+        if (!inv_close) break;
+        call.arguments = args + "}";
+        calls.push_back(std::move(call));
+        at += inv_close;
+    }
+    r.text = trim(r.text.substr(0, opener.at));
+}
+
 inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std::set<std::string>> * string_params) {
     if (serve_options().keep_high) { extract_inkling_tool_calls(r); return; }
+    const auto opener = ToolOpenerScan{}.scan(r.text);
+    if (opener.invocation != std::string_view::npos) { extract_dsml_tool_calls(r, opener); return; }
     // <tool_call> / </tool_call> are special tokens the detokenizer drops, so blocks are found by <function=...>.
     const auto first_fn = r.text.find("<function=");
     if (first_fn == std::string::npos) {
         if (const size_t o = orphan_tool_tail(r.text); o < r.text.size()) r.text = trim(r.text.substr(0, o));
         return;
     }
-    const auto first_tc = r.text.find("<tool_call>");
-    const size_t first = std::min(first_fn, first_tc);
     size_t at = first_fn;
     while ((at = r.text.find("<function=", at)) != std::string::npos) {
         const auto end = r.text.find("</function>", at);
@@ -1412,7 +1575,7 @@ inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std
         r.tool_calls.push_back(std::move(call));
     }
     if (!r.tool_calls.empty()) {
-        r.text = trim(r.text.substr(0, first));
+        r.text = trim(r.text.substr(0, opener.at));
         r.finish_reason = "tool_calls";
     }
 }
@@ -1523,6 +1686,7 @@ public:
         : tok_(tok), req_(req), plain_(req), model_(std::move(model)), send_(std::move(send)),
           created_(std::to_string(std::time(nullptr))) {
         plain_.tools = false;
+        plain_.return_token_ids = true;  // the reference detects thinking after finish() filters ignored EOS tokens
         for (const auto & st : req.stop) hold_ = std::max(hold_, st.empty() ? size_t(0) : st.size() - 1);
         const auto te = tok_.encode(serve_options().think_close);  // finish() splits on this id only when it is one token
         think_id_ = te.size() == 1 ? int64_t(te[0]) : -1;
@@ -1541,8 +1705,12 @@ public:
             take(gen[k - 1]);
             if (thinking_ && !emit_view(view(rraw_, rlead_, rlast_), sr_, true)) return false;
             const std::string_view text = answer_view();
-            if (req_.tools) { if (!emit_view(text.substr(0, rstrip(text, tool_limit(text))), sc_, false)) return false; }
-            else if (!emit_view(text, sc_, false)) return false;
+            if (text.size() == answer_size_) continue;  // a trimmed answer can stay unchanged as whitespace arrives
+            answer_size_ = text.size();
+            if (req_.tools) {
+                const size_t last = text.empty() ? 0 : alast_ - alead_;
+                if (!emit_view(text.substr(0, tool_delta_limit(text, tool_scan_, last)), sc_, false)) return false;
+            } else if (!emit_view(text, sc_, false)) return false;
         }
         seen_ = std::max(seen_, gen.size());
         return true;
@@ -1552,6 +1720,7 @@ public:
         for (size_t k = std::min(seen_ + 1, gen.size()); k <= gen.size() && k > seen_; ++k) {
             DecodeResult r;
             finish(tok_, plain_, std::vector<uint32_t>(gen.begin(), gen.begin() + std::ptrdiff_t(k)), r);
+            if (!thinking_ && open_id_ >= 0) thinking_ = opens_thinking(tok_, r.token_ids);
             if (!emit(r.reasoning, sr_, true, false)) return false;
             if (req_.tools) { if (!emit_tool_text(r.text, sc_)) return false; }
             else if (!emit(r.text, sc_, false, false)) return false;
@@ -1583,7 +1752,7 @@ public:
             out += "\"text\":\"\",";
         }
         out += "\"finish_reason\":";
-        jstr(out, result.tool_calls.empty() ? result.finish_reason : std::string("tool_calls"));
+        jstr(out, result.finish_reason);
         out += "}]";
         usage_timings(out, result);
         out += "}";
@@ -1592,10 +1761,7 @@ public:
     bool error(const std::string & message) { return send_("data: " + json_error(message) + "\n\n"); }
     // thinking budget: send what is left of a phase's deltas without the final chunk; a phase-2 writer skips the role
     bool flush(const DecodeResult & r) {
-        if (!emit(r.reasoning, sr_, true, true)) return false;
-        if (!req_.tools) return emit(r.text, sc_, false, true);
-        const size_t end = rstrip(r.text, tool_text_limit(r.text));  // tool markup: nothing past the first block is ours to send
-        return end <= sc_.size() ? true : emit(r.text.substr(0, end), sc_, false, true);
+        return emit(r.reasoning, sr_, true, true) && emit(r.text, sc_, false, true);
     }
     void mark_role_sent() { role_sent_ = true; }
 
@@ -1620,15 +1786,15 @@ private:
         }
         return 0;
     }
-    static size_t tool_text_limit(const std::string & t) { return tool_stream_limit(t); }
     bool emit_tool_text(const std::string & raw, std::string & sent) {
         const size_t lead = raw.find_first_not_of(" \t\r\n");
         if (lead == std::string::npos) return true;
         const std::string t = raw.substr(lead);
-        const size_t end = rstrip(t, tool_text_limit(t));
+        ToolOpenerScan scan;
+        const size_t end = tool_delta_limit(t, scan, t.size());
         return end <= sent.size() ? true : emit(t.substr(0, end), sent, false, false);
     }
-    // tools mode holds trailing whitespace: finish() trims the prose before a tool call
+    // finish() trims thinking answers and prose before tool calls
     static size_t rstrip(std::string_view t, size_t end) { while (end > 0 && ws(t[end - 1])) --end; return end; }
     static bool ws(char c) {return c == ' ' || c == '\t' || c == '\r' || c == '\n';}
     static std::string_view view(const std::string & raw, size_t lead, size_t last) {
@@ -1653,35 +1819,30 @@ private:
         if (&raw == &rraw_) extend_trim(rraw_, from, rlead_, rlast_);
         else if (thinking_ || req_.tools) extend_trim(araw_, from, alead_, alast_);
     }
-    // the answer as finish() returns it: trimmed (thinking) or raw, cut at the first stop string
+    // Keep stop offsets in the raw answer, including whitespace that may be part of a stop.
     std::string_view answer_view() {
-        const std::string_view t = thinking_ ? view(araw_, alead_, alast_)
-                                 : req_.tools ? (alead_ == std::string::npos ? std::string_view() : std::string_view(araw_).substr(alead_))
-                                              : std::string_view(araw_);
-        if (stop_at_ != std::string::npos) return t.substr(0, std::min(stop_at_, t.size()));
-        size_t first = std::string::npos;
-        const size_t from = stop_scan_ > hold_ ? stop_scan_ - hold_ : 0;
-        for (const auto & st : req_.stop)
-            if (!st.empty())
-                if (const auto p = t.find(st, from); p != std::string::npos) first = std::min(first, p);
-        stop_scan_ = t.size();
-        if (first != std::string::npos) {stop_at_ = first; return t.substr(0, first);}
-        return t;
-    }
-    // tool_stream_limit() on the answer: the first marker found once, the partial-marker hold-back on the tail only
-    size_t tool_limit(std::string_view t) {
-        if (serve_options().keep_high) return 0;  // Inkling-2: a call starts with its bare name: hold the answer to the end
-        static const std::string markers[2] = {"<" "function=", "<" "tool_call>"};
-        if (tool_at_ == std::string::npos) {
-            const size_t from = tool_scan_ > 10 ? tool_scan_ - 10 : 0;
-            for (const auto & m : markers) if (const auto p = t.find(m, from); p != std::string::npos) tool_at_ = std::min(tool_at_, p);
-            tool_scan_ = t.size();
+        const std::string_view raw(araw_);
+        if (stop_at_ == std::string::npos) {
+            const size_t from = stop_scan_ > hold_ ? stop_scan_ - hold_ : 0;
+            for (const auto & st : req_.stop)
+                if (!st.empty()) stop_at_ = std::min(stop_at_, raw.find(st, from));
+            stop_scan_ = raw.size();
+            if (stop_at_ != std::string::npos) {
+                done_ = true;
+                if (thinking_) alast_ = rstrip(raw, std::min(alast_, stop_at_));
+            }
         }
-        size_t end = std::min(t.size(), tool_at_);
-        for (const auto & m : markers)
-            for (size_t k = std::min(end, m.size() - 1); k > 0; --k)
-                if (t.compare(end - k, k, m, 0, k) == 0) {end -= k; break;}
-        return orphan_tool_tail(t.substr(0, end), true);
+        const size_t end = std::min(raw.size(), stop_at_);
+        if (thinking_) return view(araw_, alead_, alast_);
+        if (req_.tools) return view(araw_, alead_, end);
+        return raw.substr(0, end);
+    }
+    size_t tool_delta_limit(std::string_view t, ToolOpenerScan &scan, size_t last) const {
+        // Neither the possible stop suffix nor whitespace that would be trimmed may disambiguate a tool marker.
+        // The incremental caller already knows where trailing whitespace begins in the full answer.
+        const size_t stable = char_boundary(t, t.size() - std::min(t.size(), hold_));
+        const size_t trimmed = rstrip(t, std::min(stable, last));
+        return rstrip(t, tool_stream_limit(t.substr(0, trimmed), scan));
     }
     static size_t unstable_tail_view(std::string_view t) {
         if (t.size() >= 3 && t.compare(t.size() - 3, 3, "\xEF\xBF\xBD") == 0) return 3;
@@ -1700,11 +1861,14 @@ private:
         while (end > 0 && end < t.size() && (static_cast<unsigned char>(t[end]) & 0xC0) == 0x80) --end;
         return end;
     }
+    size_t answer_delta_end(std::string_view full, size_t end) const {
+        const size_t stable = req_.tools ? end : end - std::min(end, hold_);
+        return req_.tools || thinking_ ? rstrip(full, stable) : stable;
+    }
     bool emit_view(std::string_view full, std::string & sent, bool reasoning) {
         if (full.size() <= sent.size()) return true;
         size_t end = full.size() - std::min(full.size(), unstable_tail_view(full));
-        if (!reasoning) end = end > hold_ ? end - hold_ : 0;
-        if (!reasoning && req_.tools) end = rstrip(full, end);
+        if (!reasoning) end = answer_delta_end(full, end);
         end = char_boundary(full, end);
         if (end <= sent.size()) return true;
         return send_piece(std::string(full.substr(sent.size(), end - sent.size())), sent, reasoning);
@@ -1714,8 +1878,7 @@ private:
         size_t end = full.size();
         if (!final) {
             end -= std::min(end, unstable_tail(full));
-            if (!reasoning) end = end > hold_ ? end - hold_ : 0;
-            if (!reasoning && req_.tools) end = rstrip(full, end);
+            if (!reasoning) end = answer_delta_end(full, end);
             end = char_boundary(full, end);
         }
         if (end <= sent.size()) return true;
@@ -1745,7 +1908,7 @@ private:
     std::string model_;
     Send send_;
     std::string created_, sr_, sc_;
-    size_t hold_ = 0, seen_ = 0;
+    size_t hold_ = 0, seen_ = 0, answer_size_ = 0;
     bool role_sent_ = false;
     // incremental update() state
     int64_t think_id_ = -1, end_id_ = -1;
@@ -1754,7 +1917,8 @@ private:
     size_t taken_ = 0;
     std::string rraw_, araw_;
     size_t rlead_ = std::string::npos, rlast_ = 0, alead_ = std::string::npos, alast_ = 0;
-    size_t stop_at_ = std::string::npos, stop_scan_ = 0, tool_at_ = std::string::npos, tool_scan_ = 0;
+    size_t stop_at_ = std::string::npos, stop_scan_ = 0;
+    ToolOpenerScan tool_scan_;
 };
 
 // np = 1 streaming: begin / advance / finish on the model, `on_tokens` after every step (false: client gone, stop).
@@ -1768,29 +1932,37 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     PreparedImages images;
     const auto prompt = prepare(tokenizer, req, context, result, count, &images, model.vocab_size(), &model);
     if (!result.error.empty()) return result;
+    if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(nullptr, req, result, false); return result; }
     if (req.observation) req.observation->prefill(result.prompt_tokens);
     slot_started = images.spans.empty();
     model.set_sampling(req.temperature, req.top_p, req.top_k, req.seed, req.presence_penalty);
     if (!req.lora.empty()) model.set_lora(req.lora);
     model.set_penalties(req.repeat_penalty, req.frequency_penalty);
-        model.set_ignore_eos(req.ignore_eos);
-        model.set_continuation(req.continuation);
+    model.set_ignore_eos(req.ignore_eos);
+    model.set_continuation(req.continuation);
     // the prefill chooses the first token before its remaining work (MTP catch-up, bank refill): engines with the hook
     // stream it from there, the others right after spec_begin, so the time to first token is the prefill's
-    bool live = true, sent = false;
+    bool live = true, sent = false, aborted = false;
     auto send_first = [&] {
         if (sent) return; sent = true;
         if (const auto & first = model.spec_tokens(0); !first.empty()) {
             if (req.observation) req.observation->tokens(static_cast<uint32_t>(first.size()));
-            if (!on_tokens(first)) { if (req.observation) req.observation->finish("cancelled"); live = false; }
+            if (!on_tokens(first)) { if (req.observation) req.observation->finish("cancelled"); live = false; aborted = true; }
         } else sent = false;
     };
-    {   struct HookReset { tqllm::Model & m; ~HookReset() { m.set_first_token_hook(nullptr); } } hook_reset{model};
+    try {
+        struct HookReset { tqllm::Model & m; ~HookReset() { m.set_first_token_hook(nullptr); } } hook_reset{model};
         model.set_first_token_hook(send_first);
         tqllm::PrefillObservation progress(observe_prefill(req.observation));
+        tqllm::PrefillCancellation cancel(req.is_cancelled);
         if (!images.spans.empty()) model.set_prompt_images(images.spans);
         slot_started = true;
-        model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth())); }
+        model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
+    } catch (const tqllm::PrefillCancelled &) {
+        finish_cancelled(&model, req, result, true);
+        return result;
+    }
+    if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(&model, req, result, true); return result; }
     if (req.observation) req.observation->decoding();
     RepeatGuard guard;
     AnswerEnd end{answer_end_id(tokenizer, req)};
@@ -1800,11 +1972,12 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
         if (req.observation) req.observation->tokens(static_cast<uint32_t>(ids.size()));
         if (guard.check(ids)) break;
         const bool ended = end.reached(tokenizer, ids);
-        if (!on_tokens(ids)) { if (req.observation) req.observation->finish("cancelled"); break; }
+        if (!on_tokens(ids)) { if (req.observation) req.observation->finish("cancelled"); aborted = true; break; }
         if (ended) break;
     }
     uint64_t st[5] = {};
     finish(tokenizer, req, model.spec_finish(st), result);
+    if (aborted) result.finish_reason = "cancelled";
     set_timings(result, st);
     return result;
 }

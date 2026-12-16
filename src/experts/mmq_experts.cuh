@@ -79,13 +79,12 @@ void switch_j(mmq_args a, const Plan & pl, cudaStream_t s) {
         mmq_build_tiles_device(a.expert_bounds, pl.slots, jb, pl.tiles_dev, tb, s);
         a.ncols_max = int64_t(tb);
     } else {
-        static thread_local std::vector<int2> tl;
-        tl.clear();
-        for (int z = 0; z < pl.slots; ++z) for (int j = 0; j * jb < pl.counts_host[z]; ++j) tl.push_back(make_int2(z, j));
-        if (tl.empty()) return;
-        if (int(tl.size()) > pl.tiles_cap) throw std::runtime_error("mmq: tile list larger than its buffer");
-        cudaMemcpyAsync(pl.tiles_dev, tl.data(), tl.size() * sizeof(int2), cudaMemcpyHostToDevice, s);
-        a.ncols_max = int64_t(tl.size());
+        int exact_tiles = 0;
+        for (int z = 0; z < pl.slots; ++z) exact_tiles += (pl.counts_host[z] + jb - 1) / jb;
+        if (exact_tiles == 0) return;
+        if (exact_tiles > pl.tiles_cap) throw std::runtime_error("mmq: tile list larger than its buffer");
+        mmq_build_tiles_device(a.expert_bounds, pl.slots, jb, pl.tiles_dev, exact_tiles, s);
+        a.ncols_max = int64_t(exact_tiles);
     }
     switch (jb) {
 #define TQ_J(j) case j: launch<type, j, fallback>(a, s); break;

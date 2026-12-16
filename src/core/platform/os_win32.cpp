@@ -47,6 +47,11 @@ size_t physical_ram_bytes() {
     m.dwLength = sizeof(m);
     return GlobalMemoryStatusEx(&m) ? size_t(m.ullTotalPhys) : 0;
 }
+size_t available_ram_bytes() {
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? size_t(m.ullAvailPhys) : 0;
+}
 
 struct MappedFile::Impl { HANDLE file = INVALID_HANDLE_VALUE, mapping = nullptr; };
 
@@ -113,6 +118,9 @@ int64_t ReadFile::read_at(void * dst, size_t bytes, uint64_t offset) const {
         total += got; out += got; bytes -= got; offset += got;
     }
     return total;
+}
+int64_t ReadFile::read_direct_at(void * dst, size_t bytes, uint64_t offset) const {
+    return read_at(dst, bytes, offset);
 }
 bool ReadFile::drop_cache(uint64_t, uint64_t) const noexcept { return false; }
 

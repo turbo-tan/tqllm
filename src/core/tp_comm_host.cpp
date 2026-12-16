@@ -171,17 +171,25 @@ struct TpComm::Impl {
     }
 };
 
-TpComm::TpComm(int rank, int world, const std::string & peer, int port) : impl_(std::make_unique<Impl>()), rank_(rank), world_(world) {
+TpComm::TpComm(int rank, int world, const std::string & peer, int port, const std::string & protocol)
+    : impl_(std::make_unique<Impl>()), rank_(rank), world_(world) {
     if (world < 2 || world > kMaxRanks || rank < 0 || rank >= world)
         throw std::invalid_argument("tp: rank " + std::to_string(rank) + " of " + std::to_string(world) + " (2 .. " + std::to_string(kMaxRanks) + " ranks)");
     Impl & im = *impl_;
-    // the control star; then every rank opens a data listener and rank 0 tells everyone where the others listen
-    const sock::fd_t ls = sock::tcp();
-    if (ls == sock::kBad || !sock::bind_listen(ls, 0, world)) throw std::runtime_error("tp: cannot open a data port");
     std::vector<char> blob;
-    im.ctl = std::make_unique<CtlStar>(rank, world, peer, port, blob, std::string(TQLLM_COMMIT) + "/host");
+    std::string tag = std::string(TQLLM_COMMIT) + "/host";
+    if (!protocol.empty()) tag += "/" + protocol;
+    im.ctl = std::make_unique<CtlStar>(rank, world, peer, port, blob, tag);
+    // Every rank opens a listener after agreeing on the protocol, then exchanges addresses on the control star.
+    struct DataListener {
+        sock::fd_t fd = sock::tcp();
+        void close() { sock::close(fd); fd = sock::kBad; }
+        ~DataListener() { close(); }
+    } listener;
+    if (listener.fd == sock::kBad || !sock::bind_listen(listener.fd, 0, world))
+        throw std::runtime_error("tp: cannot open a data port");
     struct Where { char ip[64]; int32_t port; };
-    Where mine{}; mine.port = sock::local_port(ls);
+    Where mine{}; mine.port = sock::local_port(listener.fd);
     std::vector<Where> all(static_cast<size_t>(world));
     im.ctl->all_gather(&mine, all.data(), sizeof mine);
     if (rank == 0) {  // the address each rank reached rank 0 from; rank 0 itself: the address the others used (peer_ip seen by them)
@@ -202,7 +210,7 @@ TpComm::TpComm(int rank, int world, const std::string & peer, int port) : impl_(
         bool ok = false;
         for (int tries = 0; tries < 600 && !(ok = sock::connect(fd, ip, all[size_t(r)].port)); ++tries)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (!ok) { sock::close(fd); sock::close(ls); throw std::runtime_error("tp: cannot open the data link to rank " + std::to_string(r) + " at " + ip); }
+        if (!ok) { sock::close(fd); throw std::runtime_error("tp: cannot open the data link to rank " + std::to_string(r) + " at " + ip); }
         sock::nodelay(fd);
         const int32_t me = rank;
         write_all(fd, &me, sizeof me);
@@ -210,16 +218,16 @@ TpComm::TpComm(int rank, int world, const std::string & peer, int port) : impl_(
         im.link[size_t(r)]->fd = fd;
     }
     for (int got = rank + 1; got < world; ++got) {
-        const sock::fd_t fd = sock::accept(ls);
-        if (fd == sock::kBad) { sock::close(ls); throw std::runtime_error("tp: data link accept failed"); }
+        const sock::fd_t fd = sock::accept(listener.fd);
+        if (fd == sock::kBad) throw std::runtime_error("tp: data link accept failed");
         sock::nodelay(fd);
         int32_t who = -1;
         read_all(fd, &who, sizeof who);
-        if (who <= rank || who >= world || im.link[size_t(who)]) { sock::close(fd); sock::close(ls); throw std::runtime_error("tp: bad data link handshake"); }
+        if (who <= rank || who >= world || im.link[size_t(who)]) { sock::close(fd); throw std::runtime_error("tp: bad data link handshake"); }
         im.link[size_t(who)] = std::make_unique<Link>();
         im.link[size_t(who)]->fd = fd;
     }
-    sock::close(ls);
+    listener.close();
     for (auto & l : im.link)
         if (l) {
             void * a = nullptr; void * b = nullptr;

@@ -1,4 +1,5 @@
 #include "vision.hpp"
+#include "vision_internal.hpp"
 
 #include "image_format.hpp"
 
@@ -205,10 +206,18 @@ public:
 
     int embd() const override { return proj; }
     int align() const override { return patch * merge; }
+    int min_tokens() const override { return min_tok; }
+    int max_tokens() const override { return max_tok; }
     void set_token_limits(int mn, int mx) override {
         const int area = patch * patch * merge * merge;
-        min_px = mn * area;
-        max_px = mx * area;
+        if (mn > 0) {
+            min_tok = mn;
+            min_px = mn * area;
+        }
+        if (mx > 0) {
+            max_tok = mx;
+            max_px = mx * area;
+        }
     }
 
     VisionImage preprocess(const uint8_t * rgb, int w, int h) const override {
@@ -376,6 +385,7 @@ private:
     cudaStream_t st;
     cublasHandle_t blas = nullptr;
     int n_embd = 0, n_ff = 0, n_layer = 0, n_head = 0, patch = 0, proj = 0, merge = 2, pos_side = 0;
+    int min_tok = 8, max_tok = 4096;
     int min_px = 0, max_px = 0;
     float eps = 1e-6f, mean[3] = {0.5f, 0.5f, 0.5f}, stdv[3] = {0.5f, 0.5f, 0.5f};
     Dev patch_w, patch_b, post_w, post_b;
@@ -469,7 +479,12 @@ private:
 
 std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string & mmproj, cudaStream_t stream) {
     const GgufFile f = fitq::is_fitq_source(mmproj) ? fitq_open_vision(mmproj) : gguf_open(mmproj);
-    return std::make_unique<Qwen3VL>(f, stream);
+    const auto it = f.kv.find("clip.projector_type");
+    if (it == f.kv.end()) throw std::runtime_error("mmproj: missing clip.projector_type");
+    if (it->second.str == "qwen3vl_merger") return std::make_unique<Qwen3VL>(f, stream);
+    if (it->second.str == "deepseek41v") return make_deepseek41_vision(f, stream);
+    throw std::runtime_error("mmproj: unsupported projector_type '" + it->second.str +
+                             "' (supported: qwen3vl_merger, deepseek41v)");
 }
 
 }  // namespace tqllm

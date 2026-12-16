@@ -9,7 +9,7 @@
 
 namespace tqllm { namespace cpu {
 
-// x quantised per `block` values (256; 32 only for Q8_0 / NVFP4): q[k], d[k / block] (x = q * d), sums of q per 16 values
+// x quantised per `block` values (256; 32 only for Q8_0 / MXFP4 / NVFP4): q[k], d[k / block] (x = q * d), sums of q per 16 values
 // (the K-quant min terms); qk: q in the nibble order of the native K4 / K5 / K6 codes (per 64 values: the low nibbles' 32
 // values, then the high nibbles')
 struct Xq {
@@ -18,21 +18,47 @@ struct Xq {
     std::vector<float> d;
     std::vector<int16_t> sum16;
 };
-void quantize_x(const float * x, int cols, Xq & out, int block = 256);  // block 32 only for Q8_0/NVFP4
+void quantize_x(const float * x, int cols, Xq & out, int block = 256);  // block 32 only for Q8_0/MXFP4/NVFP4
 
-// GGML type ids: Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, NVFP4 40 (ggml's: per 64, 4 UE4M3 scales; no K-quant mins).
+// GGML type ids: Q8_0 8, Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, MXFP4 39 (per 32: 1 B E8M0 + 16 B E2M1),
+// NVFP4 40 (ggml's: per 64, 4 UE4M3 scales; no K-quant mins).
 // Engine ids of the native layouts the Q4_K / Q5_K / Q6_K loaders produce (src/formats/weight/kpack.hpp): K4 1003, K5 1010,
 // K6 1011, codes in W and the per-256 header (K4 / K5: the GGUF block's 16 bytes; K6: 16 int8 scales + FP16 d + 2 pad) in
 // aux. They give bit-identical results to the GGUF block of the same values: the pinned host-expert set is read in place.
-constexpr uint32_t kK4 = 1003, kK5 = 1010, kK6 = 1011;
+constexpr uint32_t kK4 = 1003, kK5 = 1010, kK6 = 1011, kQ8e = 1020, kMxfp4Split = 1039;
+constexpr int kMoeCpuMaxHidden = 8192;
+constexpr int kMoeCpuMaxFf = 4096;
+
+// Pure-CPU format traits shared by MoeCpuPool, cpu_kquant, and model planners (no CUDA headers).
+inline constexpr bool kq_gguf_supported(uint32_t type) {
+    return type == 8 || (type >= 10 && type <= 14) || type == 39 || type == 40;
+}
+inline constexpr int kq_col_align(uint32_t type) {
+    return (type == 8 || type == 39 || type == kQ8e || type == kMxfp4Split) ? 32 : (type == 40 ? 64 : 256);
+}
+inline constexpr int kq_act_block(uint32_t type) {
+    return (type == 8 || type == 39 || type == 40 || type == kQ8e || type == kMxfp4Split) ? 32 : 256;
+}
+inline constexpr int64_t kq_gguf_row_bytes(uint32_t type, int cols) {
+    if (cols <= 0 || (cols % kq_col_align(type)) != 0) return 0;
+    if (type == 8) return int64_t(cols / 32) * 34;
+    if (type == 39) return int64_t(cols / 32) * 17;
+    if (type == 40) return int64_t(cols / 64) * 36;
+    const int64_t bb = type == 10 ? 84 : type == 11 ? 110 : type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : 0;
+    return int64_t(cols / 256) * bb;
+}
+
 bool kq_supported(uint32_t type);
 int64_t kq_row_bytes(uint32_t type, int cols);
 int64_t kq_aux_row_bytes(uint32_t type, int cols);  // 0: the GGUF layouts keep their scales inside the block
 // y[r] = dot(row r of W, x) for rows [r0, r1); W is rows x cols in the layout of `type` (aux: K4 / K5 / K6 headers)
 void kq_matvec(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, const Xq & x, int r0, int r1, float * y);
-// m activations at once (prompt chunks, GGUF layouts): y[j][r - r0] = dot(row r, x[j]), each block unpacked once; for every
-// j exactly kq_matvec's result (same integer sums, same float steps in the same order)
-void kq_matmul(uint32_t type, const uint8_t * W, int cols, const Xq * const * x, int m, int r0, int r1, float * const * y);
+// m activations at once (prompt chunks / verify batches): y[j][r - r0] = dot(row r, x[j]), each block unpacked once;
+// for every j exactly kq_matvec's result (same integer sums, same float steps in the same order).
+void kq_matmul(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, const Xq * const * x, int m, int r0, int r1, float * const * y);
+inline void kq_matmul(uint32_t type, const uint8_t * W, int cols, const Xq * const * x, int m, int r0, int r1, float * const * y) {
+    kq_matmul(type, W, nullptr, cols, x, m, r0, r1, y);
+}
 // the same with the portable loop (reference, and the path on CPUs without AVX2)
 void kq_matvec_scalar(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, const Xq & x, int r0, int r1, float * y);
 inline void kq_matvec(uint32_t type, const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {

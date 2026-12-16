@@ -34,6 +34,9 @@ struct MoeConfig {
     // GLM/DeepSeek-V4 clamp the SwiGLU inputs before the activation (swiglu_clamp_exp).
     // <= 0 disables the clamp, matching the reference's `limit > eps` test with eps 1e-6.
     float swiglu_clamp = 0.f;
+    // Optional additive denominator epsilon for norm_weights (0 = use ggml's std::max(sum, WEIGHT_SUM_EPS)).
+    // DeepSeek-V4.1 uses sum + 1e-20f (matching Maya ref.py and llama.cpp).
+    float weight_sum_add_eps = 0.f;
     // ggml clamps the weight sum to the smallest F16 normal before dividing.
     static constexpr float WEIGHT_SUM_EPS = 6.103515625e-5f;
 };

@@ -5,6 +5,17 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 
 ## Unreleased
 
+### New
+- DeepSeek-V4.1-Flash (`deepseek41`, `1017` and `1214` checkpoints): native CUDA + CPU-reference engine supporting
+  banked GGUF quantizations (`UD-IQ1_S`, `UD-IQ2_XXS`, `IQ*`, `Q2_K..Q6_K`, `Q8_0`, `MXFP4`, `NVFP4G`) and Hugging Face
+  EXL3 (`GGML_X3`, `K=1..8` `mul1`) folders (including official `1214` multi-shard Engram FP8 tables), SuffixCopy and
+  native `DSpark` (`-md`) speculative decoding, vision (`--mmproj`, `deepseek41v`), two-GPU `--split layer`, elastic
+  `O_DIRECT` `HostExpertTier` streaming with AVX2+FMA CPU-lane + GPU transient-scratch co-execution, and Jinja
+  input-provenance special-token protection. 2× RTX 3090 (7,918-token prompt, 400K ctx, 128 greedy tokens, converged
+  medians): `1017 UD-IQ1_S` 8.09 s prefill / 62.2 tok/s decode; `1017 EXL3 2.68bpw` 10.99–11.29 s / 31.5–33.4 tok/s;
+  `1214 UD-IQ2_XXS` (+ DSpark BF16) 10.06–10.54 s / 43.1–44.5 tok/s; `1214 EXL3 2.9bpw` 11.41–11.80 s / 32.4–34.1 tok/s.
+  Docs: `docs/models/deepseek41.md`.
+
 ### Fixed
 - Flash-Next (Qwen4 and the other Flash-Next models) ignored `presence_penalty` (request field and
   `--presence-penalty`): the sampler now subtracts it from every candidate seen in the last 64 output tokens, as the other

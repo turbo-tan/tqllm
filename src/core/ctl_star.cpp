@@ -30,6 +30,8 @@ CtlStar::CtlStar(int rank, int world, const std::string & peer, int port, std::v
                  const std::string & host_in)
     : rank_(rank), world_(world), fd_(size_t(world > 0 ? world : 1), -1) {
     if (world < 2 || rank < 0 || rank >= world) throw std::invalid_argument("tp: rank " + std::to_string(rank) + " of " + std::to_string(world));
+    if (tag.size() >= sizeof(Hello::tag))
+        throw std::invalid_argument("tp: control handshake tag exceeds " + std::to_string(sizeof(Hello::tag) - 1) + " bytes");
     std::string host = host_in;
     if (host.empty()) host = sock::hostname();
     if (rank == 0) {

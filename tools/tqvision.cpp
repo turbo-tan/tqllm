@@ -19,7 +19,7 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "usage: %s MMPROJ.gguf IMAGE OUT.bin [--image-min-tokens N] [--image-max-tokens N]\n", argv[0]);
         return 1;
     }
-    int mn = 8, mx = 4096;
+    int mn = -1, mx = -1;
     for (int i = 4; i + 1 < argc; i += 2) {
         if (!std::strcmp(argv[i], "--image-min-tokens")) mn = std::atoi(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--image-max-tokens")) mx = std::atoi(argv[i + 1]);
@@ -27,7 +27,7 @@ int main(int argc, char ** argv) {
     try {
         cudaStream_t s = cudaStreamPerThread;  // ordered with the synchronous copies (stream 0 is per thread)
         auto enc = tqllm::VisionEncoder::load(argv[1], s);
-        enc->set_token_limits(mn, mx);
+        if (mn > 0 || mx > 0) enc->set_token_limits(mn, mx);
         std::ifstream in(argv[2], std::ios::binary);
         const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         std::vector<uint8_t> rgb;

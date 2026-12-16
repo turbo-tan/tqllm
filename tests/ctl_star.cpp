@@ -18,6 +18,7 @@ static int port_base() {  // a port per run (parallel ctest runs on one box)
 }
 
 int main() {
+    const std::string full_tag = std::string(40, 'a') + "/nccl2147483647/ds41-v1";
     {   // three ranks; rank 2 connects before rank 1; ranks 0 and 2 share a host
         const int port = port_base();
         const std::vector<char> id = {'n', 'c', 'c', 'l'};
@@ -31,7 +32,7 @@ int main() {
             try {
                 if (r == 1) std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 if (r == 0) blob[0] = id;
-                tqllm::CtlStar s(r, 3, "127.0.0.1", port, blob[size_t(r)], "abc1234", hosts[r]);
+                tqllm::CtlStar s(r, 3, "127.0.0.1", port, blob[size_t(r)], full_tag, hosts[r]);
                 local[size_t(r)] = s.local_ranks();
                 const uint64_t mine = 100 + uint64_t(r);
                 s.all_gather(&mine, gathered[size_t(r)].data(), sizeof mine);
@@ -51,6 +52,16 @@ int main() {
         for (int r = 0; r < 3; ++r) same = same && gathered[size_t(r)] == std::vector<uint64_t>({100, 101, 102});
         check(same, "all-gather in rank order on every rank");
         check(got[1] == "hello" && got[2] == "hello", "rank 0 reaches every rank");
+    }
+    {
+        std::vector<char> blob;
+        std::string error;
+        try {
+            tqllm::CtlStar s(1, 2, "invalid", 0, blob, full_tag + "x");
+        } catch (const std::exception & e) {
+            error = e.what();
+        }
+        check(error.find("63 bytes") != std::string::npos, "a 64-byte tag is rejected before connecting");
     }
     {   // a rank started with another world size, or another build, is refused on every rank (no hang)
         for (int mode = 0; mode < 2; ++mode) {

@@ -79,6 +79,18 @@ int main() {
         // the result is a valid --split-at for split_ranges
         check(covers_once(split_ranges(64, 3, bb), 64), "bounds_by_budget feeds split_ranges");
     }
+    {
+        const std::vector<uint64_t> cost(8, 10);
+        const auto clean = [](uint32_t cut) { return cut == 3; };
+        auto prefer_clean = [&](const std::vector<uint64_t> & budget, const std::vector<uint64_t> & cap) {
+            std::vector<uint32_t> bounds = {4};
+            tqllm::prefer_clean_cuts(bounds, cost, budget, cap, clean);
+            return bounds;
+        };
+        check(prefer_clean({50, 50}, {0, 0}) == std::vector<uint32_t>({3}), "nearby clean cut fits both ranks");
+        check(prefer_clean({50, 49}, {0, 0}) == std::vector<uint32_t>({4}), "clean cut exceeds right rank's device budget");
+        check(prefer_clean({50, 50}, {0, 49}) == std::vector<uint32_t>({4}), "clean cut exceeds right rank's host cap");
+    }
     {   // Flash-Next trunk on two ranks (48 layers): rank 0 runs 0..23 and sends, rank 1 receives and runs 24..47, rank 1's
         // output is broadcast; every layer runs exactly once over the ranks
         using tqllm::trunk_plan;

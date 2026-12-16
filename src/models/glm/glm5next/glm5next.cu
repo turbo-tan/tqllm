@@ -343,14 +343,6 @@ __global__ void mla_vb_n_k(const float * kv, const __half * vb, float * out, __h
     }
 }
 
-__global__ void swiglu_k(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out, int n, float limit) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float gg = __bfloat162float(g[i]), uu = __bfloat162float(u[i]);
-    if (limit > 1e-6f) { gg = fminf(gg, limit); uu = fminf(fmaxf(uu, -limit), limit); }
-    out[i] = __float2half(silu_f(gg) * uu);
-}
-
 __global__ void swiglu_f32_k(const float * g, const float * u, __half * out, int n, float limit) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -468,7 +460,7 @@ void glm_mla_vb(const float * kv, const __half * vb, float * out, __half * outh,
     check_launch();
 }
 void glm_swiglu(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out, int n, float limit, cudaStream_t s) {
-    swiglu_k<<<blocks(n, 256), 256, 0, s>>>(g, u, out, n, limit);
+    moe_common::swiglu_clamp_bf16(g, u, out, n, limit, s);
     check_launch();
 }
 void glm_swiglu_f32(const float * g, const float * u, __half * out, int n, float limit, cudaStream_t s) {

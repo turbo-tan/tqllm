@@ -24,6 +24,20 @@ int main() {
         }
         mark<<<1,1,0,stream>>>(value,2);
         check(cudaStreamSynchronize(stream)==cudaSuccess && *value==2,"observer exception poisoned stream");
+        {
+            check(!tqllm::prefill_cancelled(), "cancel unset by default");
+            bool trip = false;
+            tqllm::PrefillCancellation outer([&] { return trip; });
+            check(!tqllm::prefill_cancelled(), "outer cancel false initially");
+            {
+                tqllm::PrefillCancellation inner([] { return true; });
+                check(tqllm::prefill_cancelled(), "inner cancel overrides outer");
+            }
+            check(!tqllm::prefill_cancelled(), "outer cancel restored");
+            trip = true;
+            check(tqllm::prefill_cancelled(), "outer cancel observes trip");
+        }
+        check(!tqllm::prefill_cancelled(), "cancel cleared on scope exit");
         cudaFree(value); cudaStreamDestroy(stream);
         std::cout<<"prefill_observer: PASS\n";
     } catch(const std::exception & e) { std::cerr<<e.what()<<'\n'; return 1; }

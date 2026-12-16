@@ -23,7 +23,11 @@ public:
     virtual ~VisionEncoder() = default;
     virtual int embd() const = 0;  // output width (the text model's hidden size)
     virtual int align() const = 0;  // patch * merge: input pixels per output token along each axis
-    // token budget per image (llama.cpp image_min_tokens / image_max_tokens)
+    // Placeholder special token emitted by the model's chat template (single token ID in the tokenizer).
+    virtual const char * pad_token() const { return "<|image_pad|>"; }
+    virtual int min_tokens() const { return 0; }
+    virtual int max_tokens() const { return 0; }
+    // token budget per image (llama.cpp image_min_tokens / image_max_tokens; <= 0 keeps the current/model default)
     virtual void set_token_limits(int min_tokens, int max_tokens) = 0;
     virtual VisionImage preprocess(const uint8_t * rgb, int w, int h) const = 0;
     // device bytes encode() needs free for this image (vision_plan.hpp: its buffers, output copies, a margin)

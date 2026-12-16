@@ -106,7 +106,7 @@ bool value_compare(const value & a, const value & b, value_compare_op op);
 struct value_t {
     int64_t val_int;
     double val_flt;
-    string val_str;
+    string val_str;  // string data; numeric values may carry a JSON literal for rendering
 
     std::vector<value> val_arr;
     std::vector<std::pair<value, value>> val_obj;
@@ -181,6 +181,7 @@ std::string value_to_json(const value & val, int indent = -1, const std::string_
 
 // Note: only used for debugging purposes
 std::string value_to_string_repr(const value & val);
+string value_to_string_repr_parts(const value & val);
 
 struct not_implemented_exception : public std::runtime_error {
     not_implemented_exception(const std::string & msg) : std::runtime_error("NotImplemented: " + msg) {}
@@ -212,9 +213,10 @@ struct value_equality {
 //
 
 struct value_int_t : public value_t {
-    value_int_t(int64_t v) {
+    value_int_t(int64_t v, const std::string & literal = {}) {
         val_int = v;
         val_flt = static_cast<double>(v);
+        if (!literal.empty()) val_str = string(literal);
         if (static_cast<int64_t>(val_flt) != v) {
             val_flt = v < 0 ? -INFINITY : INFINITY;
         }
@@ -222,7 +224,7 @@ struct value_int_t : public value_t {
     virtual std::string type() const override { return "Integer"; }
     virtual int64_t as_int() const override { return val_int; }
     virtual double as_float() const override { return val_flt; }
-    virtual string as_string() const override { return std::to_string(val_int); }
+    virtual string as_string() const override { return val_str.length() ? val_str : string(std::to_string(val_int)); }
     virtual bool as_bool() const override {
         return val_int != 0;
     }
@@ -247,15 +249,17 @@ using value_int = std::shared_ptr<value_int_t>;
 
 struct value_float_t : public value_t {
     value val;
-    value_float_t(double v) {
+    value_float_t(double v, const std::string & literal = {}) {
         val_flt = v;
-        val_int = std::isfinite(v) ? static_cast<int64_t>(v) : 0;
+        val_int = v >= -0x1p63 && v < 0x1p63 ? static_cast<int64_t>(v) : 0;
+        if (!literal.empty()) val_str = string(literal);
         val = mk_val<value_int>(val_int);
     }
     virtual std::string type() const override { return "Float"; }
     virtual double as_float() const override { return val_flt; }
     virtual int64_t as_int() const override { return val_int; }
     virtual string as_string() const override {
+        if (val_str.length()) return val_str;
         std::string out = std::to_string(val_flt);
         out.erase(out.find_last_not_of('0') + 1, std::string::npos); // remove trailing zeros
         if (out.back() == '.') out.push_back('0'); // leave one zero if no decimals
@@ -399,18 +403,16 @@ struct value_array_t : public value_t {
     virtual const std::vector<value> & as_array() const override { return val_arr; }
     virtual string as_string() const override {
         const bool immutable = is_immutable();
-        std::ostringstream ss;
-        ss << (immutable ? "(" : "[");
+        string out(immutable ? "(" : "[", false);
         for (size_t i = 0; i < val_arr.size(); i++) {
-            if (i > 0) ss << ", ";
-            value val = val_arr.at(i);
-            ss << value_to_string_repr(val);
+            if (i > 0) out.append(string(", ", false));
+            out.append(value_to_string_repr_parts(val_arr.at(i)));
         }
         if (immutable && val_arr.size() == 1) {
-            ss << ",";
+            out.append(string(",", false));
         }
-        ss << (immutable ? ")" : "]");
-        return ss.str();
+        out.append(string(immutable ? ")" : "]", false));
+        return out;
     }
     virtual bool as_bool() const override {
         return !val_arr.empty();
@@ -507,15 +509,16 @@ struct value_object_t : public value_t {
     virtual bool is_immutable() const override { return false; }
     virtual const std::vector<std::pair<value, value>> & as_ordered_object() const override { return val_obj; }
     virtual string as_string() const override {
-        std::ostringstream ss;
-        ss << "{";
+        string out("{", false);
         for (size_t i = 0; i < val_obj.size(); i++) {
-            if (i > 0) ss << ", ";
-            auto & [key, val] = val_obj.at(i);
-            ss << value_to_string_repr(key) << ": " << value_to_string_repr(val);
+            if (i > 0) out.append(string(", ", false));
+            const auto & [key, val] = val_obj.at(i);
+            out.append(value_to_string_repr_parts(key));
+            out.append(string(": ", false));
+            out.append(value_to_string_repr_parts(val));
         }
-        ss << "}";
-        return ss.str();
+        out.append(string("}", false));
+        return out;
     }
     virtual bool as_bool() const override {
         return !unordered.empty();

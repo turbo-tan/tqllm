@@ -12,31 +12,41 @@ namespace tqllm {
 
 // Just enough JSON for safetensors headers and index files: objects, arrays, strings, integers, literals.
 struct Json {
-    enum Kind { Null, Bool, Number, String, Array, Object } kind = Null;
-    std::string str;
+    enum Kind { Null, Bool, Number, String, Array, Object, Raw } kind = Null;  // Raw is writer-only, validated text.
+    std::string str;  // string or raw data, or an exact numeric literal retained for prompt rendering
     double num = 0;
     std::vector<Json> arr;
     std::vector<std::pair<std::string, Json>> obj;
+    size_t src_begin = 0, src_end = 0;  // span in the parser's source, excluding surrounding whitespace
 
     const Json * get(const std::string & k) const {
         for (const auto & [key, v] : obj)
             if (key == k) return &v;
         return nullptr;
     }
+    Json * get(const std::string & k) { return const_cast<Json *>(std::as_const(*this).get(k)); }
 };
 
 class Parser {
 public:
-    explicit Parser(const std::string & s) : s_(s) {}
+    enum class Numbers { Decode, Defer };
+    explicit Parser(const std::string & s, Numbers numbers = Numbers::Decode) : s_(s), numbers_(numbers) {}
     Json parse() {
         Json v = value();
         ws();
         if (i_ != s_.size()) fail("trailing data");
         return v;
     }
+    // Decode deferred numbers in a tree from this parser. Replaced subtrees need not be decoded.
+    void read_numbers(Json & v) const {
+        if (v.kind == Json::Number) read_number(v);
+        for (auto & item : v.arr) read_numbers(item);
+        for (auto & entry : v.obj) read_numbers(entry.second);
+    }
 
 private:
     const std::string & s_;
+    const Numbers numbers_;
     size_t i_ = 0;
     int depth_ = 0;  // arrays / objects open; request bodies are untrusted, so recursion is bounded
     static constexpr int kMaxDepth = 512;
@@ -129,9 +139,18 @@ private:
         expect('"');
         return out;
     }
+    void read_number(Json & v) const { v.num = std::stod(s_.substr(v.src_begin, v.src_end - v.src_begin)); }
     Json value() {
-        Json v;
         const char c = peek();
+        const size_t begin = i_;
+        Json v = value(c);
+        v.src_begin = begin;
+        v.src_end = i_;
+        if (numbers_ == Numbers::Decode && v.kind == Json::Number) read_number(v);
+        return v;
+    }
+    Json value(char c) {
+        Json v;
         if (c == '{') {
             const Nest nest(*this);
             v.kind = Json::Object;
@@ -171,7 +190,6 @@ private:
             ++i_;
         if (start == i_) fail("bad value");
         v.kind = Json::Number;
-        v.num = std::stod(s_.substr(start, i_ - start));
         return v;
     }
 };

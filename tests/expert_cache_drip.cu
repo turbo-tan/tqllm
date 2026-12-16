@@ -129,6 +129,51 @@ static void run() {
         check(cudaDeviceSynchronize());
         check(cudaStreamDestroy(compute));
     }
+    {   // GGUF loader source (DS41): no pinned pack, the queued experts go through the miss path into empty slots only,
+        // in the queue's order, as guesses: an expert the answer routes to outlives them
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(64) << 20, source, nullptr);
+        cache.prepare(0, {0});
+        cache.queue_refill(0, {5, 1});
+        require(cache.drip_refill(size_t(1) << 30) == 0 && !cache.refill_queued() && !cache.resident(0, 5),
+                "without set_loader_drip a loader source drops its queue (as before)");
+        cache.set_loader_drip(true);
+        // expert 3 was used before (a frequency sort would queue it first); the bank comes back holding expert 0 only,
+        // routed once before the guesses arrive, and the queue's order must win
+        cache.prepare(0, {3}); cache.prepare(0, {3});
+        cache.release_bank(0); cache.prepare(0, {0});
+        cache.queue_refill(0, {5, 1, 2, 3});
+        const auto before = cache.stats();
+        require(cache.drip_refill(size_t(1) << 30) == 3 && !cache.refill_queued(), "loader drip fills the three empty slots");
+        require(cache.stats().misses == before.misses, "a loader drip is not a decode miss");
+        check(cudaDeviceSynchronize());
+        require(cache.resident(0, 0) && cache.resident(0, 5) && cache.resident(0, 1) && cache.resident(0, 2) && !cache.resident(0, 3),
+                "loader drip: the held expert stays, the first three queued are resident");
+        const auto misses = cache.stats().misses;
+        cache.prepare(0, {5});
+        require(cache.stats().misses == misses, "a dripped expert is a hit");
+        cache.prepare(0, {6});
+        cache.prepare(0, {7});
+        check(cudaDeviceSynchronize());
+        require(cache.resident(0, 0), "a routed expert outlives the dripped guesses");
+        cache.queue_refill(0, {3});
+        require(cache.drip_refill(size_t(1) << 30) == 0 && !cache.resident(0, 3), "a full bank takes no loader drip");
+        cache.prepare(1, {4}); cache.queue_refill(1, {6, 7, 5});
+        require(cache.drip_refill(1) == 1 && cache.resident(1, 6) && !cache.resident(1, 7), "a 1-byte budget loads one expert");
+        check(cudaDeviceSynchronize()); check(cudaGetLastError());
+    }
+    {   // a bank the loader drip completes is no full bank until its next prepare waits for the copies (a reader of a
+        // full bank, like DS41's resident prefill, never reads slots still being written)
+        MixedExpertCache cache(layers, experts, hidden, ff, experts, size_t(64) << 20, source, nullptr);
+        cache.set_loader_drip(true);
+        cache.prepare(0, {0});
+        cache.queue_refill(0, {1, 2, 3, 4, 5, 6, 7});
+        require(cache.drip_refill(size_t(1) << 30) == 7, "the loader drip completes the bank");
+        std::vector<int> slot_of;
+        require(!cache.full_bank(0, slot_of), "a bank with loader-drip copies in flight is not exposed as full");
+        cache.prepare(0, {0});
+        require(cache.full_bank(0, slot_of), "after its next prepare the bank is full");
+        check(cudaDeviceSynchronize());
+    }
     // the quota stays size_t: an int cast of the drain's per-layer quota was 0 or negative for some sizes
     require(drip_quota(SIZE_MAX / 4, 1989870, 8) > (size_t(1) << 32) && drip_quota(1, 1989870, 8) == 1 && drip_quota(1, 0, 8) == 0,
             "drip_quota");

@@ -58,15 +58,19 @@ struct block_q8_1_mmq {
 // gate / act: set for the up projection of a SwiGLU pair: the epilogue reads the gate's bf16 output at the same index and
 // writes silu(gate) * up as half into act instead of storing up (the arithmetic of fn_swiglu_bf16_h_groups_k)
 struct tq_grp_desc { const int * counts; const int * groups; int cap; int div; const int2 * tiles; const __nv_bfloat16 * gate; __half * act;
-                     const __nv_bfloat16 * y_base; };  // tiles: (slot, column tile) per blockIdx.y; y_base: the launch's dst (gate / act share its layout)
+                     const __nv_bfloat16 * y_base; float clamp; };  // tiles: (slot, column tile) per blockIdx.y; y_base: the launch's dst (gate / act share its layout)
 static __constant__ tq_grp_desc tq_grp;
 extern "C" __device__ float __nv_expf(float);  // libdevice: precise expf even under -use_fast_math
 static __device__ __forceinline__ void tq_store(float * dst, int64_t idx, float v) {
     if constexpr (TQ_ON) {
         if (tq_grp.act) {  // dst arrives shifted by the row tile: gate / act take the same shift from the launch's base
             const int64_t at = (reinterpret_cast<const __nv_bfloat16 *>(dst) - tq_grp.y_base) + idx;
-            // precise exp / division regardless of this unit's -use_fast_math: the same values as fn_swiglu_bf16_h_groups_k
-            const float g = __bfloat162float(tq_grp.gate[at]), u = __bfloat162float(__float2bfloat16_rn(v));
+            // precise exp / division regardless of this unit's -use_fast_math: the same values as fn_swiglu_bf16_h_groups_k / swiglu_clamp_bf16_k
+            float g = __bfloat162float(tq_grp.gate[at]), u = __bfloat162float(__float2bfloat16_rn(v));
+            if (tq_grp.clamp > 1e-6f) {
+                g = fminf(g, tq_grp.clamp);
+                u = fminf(fmaxf(u, -tq_grp.clamp), tq_grp.clamp);
+            }
             tq_grp.act[at] = __float2half_rn(__fmul_rn(__fdiv_rn(g, __fadd_rn(1.f, __nv_expf(-g))), u));
         } else ((__nv_bfloat16 *) dst)[idx] = __float2bfloat16_rn(v);
     } else dst[idx] = v;

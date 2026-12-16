@@ -229,6 +229,9 @@ int main() {
             run(GGML_IQ2_XXS, 24, 2560, pe, heavy());
             run(GGML_IQ2_XS, 24, 256, pe);
             run(GGML_IQ2_XS, 24, 2560, pe, heavy());
+            run(GGML_IQ1_S, 24, 256, pe);          // fmt 11 dedup (Udq): DS41 / MiniMax experts
+            run(GGML_IQ1_S, 24, 2560, pe, heavy());
+            run(GGML_IQ1_S, 40, 256, pe, many());
             run(GGML_IQ4_NL, 40, 640, pe, heavy());
             run(GGML_Q4_1, 40, 2560, pe, heavy());
             run(GGML_IQ3_S, 40, 2560, pe, skipped());  // the Flash-Next experts' format

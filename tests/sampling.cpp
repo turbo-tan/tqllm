@@ -3,6 +3,7 @@
 // distributions, the same tokens and the same RNG draws for random top-16 logits, every parameter combination.
 #include "spec/token_sampling.hpp"
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstring>
 
@@ -194,6 +195,19 @@ int main() {
         expect(std::fabs((logp(frq, 0) - logp(frq, 2)) - 5.0) < 1e-6, "frequency 1: count 1 (-1 - 1)");
         tqllm::SamplingParams off = base; off.repeat = 1.f; off.frequency = 0.f;
         expect(!off.penalized() && rep.penalized() && frq.penalized(), "penalized() flags only active penalties");
+
+        const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> mixed{1.f, nan, -inf, 2.f, inf};
+        expect(tqllm::mask_nonfinite_logits(mixed.data(), int(mixed.size())), "a row with finite logits is drawable");
+        expect(mixed[1] == -inf && mixed[4] == -inf && mixed[0] == 1.f && mixed[3] == 2.f,
+               "NaN and +inf become -inf, finite logits stay");
+        tqllm::SamplingParams nucleus = base; nucleus.top_p = .9f;
+        for (uint64_t key = 0; key < 64; ++key) {
+            const uint32_t t = tqllm::sample_reference(mixed.data(), 5, nucleus, {}, key);
+            expect(t == 0 || t == 3, "a masked logit is never drawn");
+        }
+        std::vector<float> dead{-inf, nan, inf};
+        expect(!tqllm::mask_nonfinite_logits(dead.data(), int(dead.size())), "a row without a finite logit is refused");
     }
     fails += exact_sampling_cases(cases);
     std::printf("SAMPLING %s (%d cases, %d mismatches)\n", fails ? "FAIL" : "PASS", cases, fails);

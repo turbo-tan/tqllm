@@ -48,12 +48,36 @@ __global__ void layer_norm_k(const float * x, const float * w, const float * b, 
     for (int i = threadIdx.x; i < d; i += blockDim.x) yr[i] = (xr[i] - mean) * inv * w[i] + b[i];
 }
 
+__global__ void rms_norm_k(const float * x, const float * w, float * y, int d, float eps) {
+    __shared__ float sh[32];
+    const float * xr = x + int64_t(blockIdx.x) * d;
+    float * yr = y + int64_t(blockIdx.x) * d;
+    float v = 0.f;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) v += xr[i] * xr[i];
+    const float inv = rsqrtf(block_sum(v, sh) / float(d) + eps);
+    for (int i = threadIdx.x; i < d; i += blockDim.x) yr[i] = xr[i] * inv * w[i];
+}
+
 __global__ void bias_k(float * y, const float * b, int64_t n, int d, bool gelu) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float v = y[i] + b[i % d];
     if (gelu) v = 0.5f * v * (1.f + tanhf(0.7978845608028654f * v * (1.f + 0.044715f * v * v)));
     y[i] = v;
+}
+
+__global__ void bias_gelu_erf_k(float * y, const float * b, int64_t n, int d) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = b ? (y[i] + b[i % d]) : y[i];
+    y[i] = 0.5f * v * (1.f + erff(v * 0.7071067811865475244f));
+}
+
+__global__ void swiglu_k(const float * gate, const float * up, float * out, int64_t n) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = gate[i];
+    out[i] = (g / (1.f + expf(-g))) * up[i];
 }
 
 __global__ void add_k(float * y, const float * x, int64_t n) {
@@ -64,6 +88,57 @@ __global__ void add_k(float * y, const float * x, int64_t n) {
 __global__ void to_h_k(const float * x, __half * y, int64_t n) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __float2half_rn(x[i]);
+}
+
+// Bitwise round-to-nearest-even FP32 -> BF16 (native on all CUDA architectures including Volta sm_70).
+__global__ void to_bf16_k(const float * x, __nv_bfloat16 * y, int64_t n) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    uint32_t u = __float_as_uint(x[i]);
+    uint16_t bits;
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        bits = uint16_t((u >> 16) | ((u & 0xFFFFu) ? 0x40u : 0u));
+    } else {
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        bits = uint16_t(u >> 16);
+    }
+    reinterpret_cast<uint16_t *>(y)[i] = bits;
+}
+
+__global__ void unfold_merge_k(const float * x, float * out, int ph, int pw, int d, int merge, int nx) {
+    const int g = int(blockIdx.x);
+    const int gy = g / nx, gx = g % nx;
+    const int m2 = merge * merge;
+    const int out_w = d * m2;
+    float * dst = out + int64_t(g) * out_w;
+    for (int col = threadIdx.x; col < out_w; col += blockDim.x) {
+        const int c = col / m2;
+        const int rem = col % m2;
+        const int dy = rem / merge;
+        const int dx = rem % merge;
+        const int py = gy * merge + dy;
+        const int px = gx * merge + dx;
+        dst[col] = (py < ph && px < pw) ? x[(int64_t(py) * pw + px) * d + c] : 0.f;
+    }
+}
+
+__global__ void assemble_ds41_k(const float * grid, const float * img_start, const float * image_newline,
+                                const float * img_end, float * out, int nx, int ny, int proj) {
+    const int row = int(blockIdx.x);
+    const int n_out = ny * (nx + 1) + 2;
+    const float * src = nullptr;
+    if (row == 0) {
+        src = img_start;
+    } else if (row == n_out - 1) {
+        src = img_end;
+    } else {
+        const int body = row - 1;
+        const int gy = body / (nx + 1);
+        const int gx = body % (nx + 1);
+        src = (gx == nx) ? image_newline : (grid + int64_t(gy * nx + gx) * proj);
+    }
+    float * dst = out + int64_t(row) * proj;
+    for (int i = threadIdx.x; i < proj; i += blockDim.x) dst[i] = src[i];
 }
 
 // one block per row, one thread per (head, pair) of q and of k
@@ -113,13 +188,42 @@ unsigned blocks(int64_t n) { return unsigned((n + 255) / 256); }
 void vis_layer_norm(const float * x, const float * w, const float * b, float * y, int n, int d, float eps, cudaStream_t s) {
     layer_norm_k<<<n, 256, 0, s>>>(x, w, b, y, d, eps);
 }
+void vis_rms_norm(const float * x, const float * w, float * y, int n, int d, float eps, cudaStream_t s) {
+    if (n <= 0 || d <= 0) return;
+    rms_norm_k<<<unsigned(n), 256, 0, s>>>(x, w, y, d, eps);
+}
 void vis_bias(float * y, const float * b, int n, int d, bool gelu, cudaStream_t s) {
     bias_k<<<blocks(int64_t(n) * d), 256, 0, s>>>(y, b, int64_t(n) * d, d, gelu);
 }
+void vis_bias_gelu_erf(float * y, const float * b, int n, int d, cudaStream_t s) {
+    const int64_t total = int64_t(n) * d;
+    if (total <= 0) return;
+    bias_gelu_erf_k<<<blocks(total), 256, 0, s>>>(y, b, total, d);
+}
+void vis_swiglu(const float * gate, const float * up, float * out, int64_t n, cudaStream_t s) {
+    if (n <= 0) return;
+    swiglu_k<<<blocks(n), 256, 0, s>>>(gate, up, out, n);
+}
 void vis_add(float * y, const float * x, int64_t n, cudaStream_t s) { add_k<<<blocks(n), 256, 0, s>>>(y, x, n); }
 void vis_f32_to_h(const float * x, __half * y, int64_t n, cudaStream_t s) { to_h_k<<<blocks(n), 256, 0, s>>>(x, y, n); }
+void vis_f32_to_bf16(const float * x, __nv_bfloat16 * y, int64_t n, cudaStream_t s) {
+    if (n <= 0) return;
+    to_bf16_k<<<blocks(n), 256, 0, s>>>(x, y, n);
+}
 void vis_rope(float * qkv, const int * pos, int n, int heads, int hd, int ld, float base, cudaStream_t s) {
     rope_k<<<n, 256, 0, s>>>(qkv, pos, heads, hd, ld, base);
+}
+void vis_unfold_merge(const float * x, float * out, int ph, int pw, int d, int merge, cudaStream_t s) {
+    if (ph <= 0 || pw <= 0 || d <= 0 || merge <= 0) return;
+    const int nx = (pw + merge - 1) / merge;
+    const int ny = (ph + merge - 1) / merge;
+    unfold_merge_k<<<unsigned(nx * ny), 256, 0, s>>>(x, out, ph, pw, d, merge, nx);
+}
+void vis_assemble_ds41(const float * grid, const float * img_start, const float * image_newline, const float * img_end,
+                       float * out, int nx, int ny, int proj, cudaStream_t s) {
+    if (nx <= 0 || ny <= 0 || proj <= 0) return;
+    const int n_out = ny * (nx + 1) + 2;
+    assemble_ds41_k<<<unsigned(n_out), 256, 0, s>>>(grid, img_start, image_newline, img_end, out, nx, ny, proj);
 }
 void mm_scatter(__nv_bfloat16 * x, const int * tab, int n, const __nv_bfloat16 * img, int h, cudaStream_t s) {
     scatter_k<<<n, 256, 0, s>>>(x, tab, img, h);

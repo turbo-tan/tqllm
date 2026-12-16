@@ -2,6 +2,9 @@
 // Layer split across GPUs (one rank per GPU, NCCL between ranks; docs plan multi-gpu-20261109): rank r owns the
 // contiguous layers [lo, hi). Pure arithmetic, no CUDA: tests/layer_split.cpp.
 #include <cstdint>
+#include <functional>
+#include <iterator>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -136,6 +139,43 @@ inline std::vector<uint32_t> bounds_by_budget(const std::vector<uint64_t> & cost
         bounds[W - 2] = uint32_t(b);
     }
     return bounds;
+}
+
+// Cap the final split boundary at `max_last_cut` (e.g. so a last-rank drafter's tapped layers all reside on the last
+// rank), pulling earlier boundaries down strictly as needed so every rank keeps at least one layer.
+inline void clamp_last_bound(std::vector<uint32_t> & bounds, int max_last_cut) {
+    if (bounds.empty() || max_last_cut < 0) return;
+    if (uint32_t(max_last_cut) < uint32_t(bounds.size()))
+        throw std::invalid_argument("--split layer: cannot place required last-rank layers on rank " +
+                                    std::to_string(bounds.size()) + " (min layer " + std::to_string(max_last_cut) +
+                                    " < rank index)");
+    if (bounds.back() <= uint32_t(max_last_cut)) return;
+    bounds.back() = uint32_t(max_last_cut);
+    for (size_t i = bounds.size() - 1; i > 0; --i) {
+        if (bounds[i - 1] >= bounds[i]) bounds[i - 1] = bounds[i] - 1;
+    }
+}
+
+// Prefer a nearby cut that avoids relaying state, if both affected ranks still fit.
+inline void prefer_clean_cuts(std::vector<uint32_t> & bounds, const std::vector<uint64_t> & cost,
+                              const std::vector<uint64_t> & budget, const std::vector<uint64_t> & cap,
+                              const std::function<bool(uint32_t)> & clean_cut) {
+    std::vector<uint64_t> sum(1, 0);
+    std::partial_sum(cost.begin(), cost.end(), std::back_inserter(sum));
+    for (size_t i = 0; i < bounds.size(); ++i) {
+        if (clean_cut(bounds[i])) continue;
+        const uint32_t lo = i ? bounds[i - 1] : 0;
+        const uint32_t hi = i + 1 < bounds.size() ? bounds[i + 1] : uint32_t(cost.size());
+        for (int delta : {-1, 1, -2, 2}) {
+            const int64_t cut = int64_t(bounds[i]) + delta;
+            if (cut <= lo || cut >= hi || !clean_cut(uint32_t(cut))) continue;
+            const uint64_t left = sum[cut] - sum[lo], right = sum[hi] - sum[cut];
+            if (left > budget[i] || right > budget[i + 1] ||
+                (cap[i] && left > cap[i]) || (cap[i + 1] && right > cap[i + 1])) continue;
+            bounds[i] = uint32_t(cut);
+            break;
+        }
+    }
 }
 
 // One forward's trunk on a rank (Flash-Next DecodeModel::trunk_layers): the rank whose residual rows it receives before its

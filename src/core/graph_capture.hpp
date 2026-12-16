@@ -1,10 +1,19 @@
 #pragma once
 #include <cuda_runtime.h>
 
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace tqllm {
+struct GraphExecFree {
+    void operator()(cudaGraphExec_t e) const noexcept {
+        if (e) (void) cudaGraphExecDestroy(e);
+    }
+};
+using GraphExec = std::unique_ptr<std::remove_pointer_t<cudaGraphExec_t>, GraphExecFree>;
+
 // Takes ownership of the captured graph, including when instantiation fails.
 template <class Create, class Destroy>
 cudaGraphExec_t instantiate_graph(cudaGraph_t g, Create create, Destroy destroy) {

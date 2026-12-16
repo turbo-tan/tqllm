@@ -105,9 +105,40 @@ void string::mark_input_based_on(const string & other) {
 
 string & string::append(const string & other) {
     for (const auto & part : other.parts) {
-        parts.push_back(part);
+        if (part.val.empty()) continue;
+        if (!parts.empty() && parts.back().is_input == part.is_input)
+            parts.back().val += part.val;
+        else
+            parts.push_back(part);
     }
     return *this;
+}
+
+string string::slice_bytes(size_t pos, size_t len) const {
+    string res;
+    if (len == 0) {
+        res.parts.push_back({false, ""});
+        return res;
+    }
+    const size_t end = pos + len;
+    size_t off = 0;
+    for (const auto & part : parts) {
+        const size_t p_end = off + part.val.size();
+        if (p_end > pos && off < end) {
+            const size_t lo = std::max(pos, off) - off;
+            const size_t hi = std::min(end, p_end) - off;
+            if (hi > lo) {
+                if (!res.parts.empty() && res.parts.back().is_input == part.is_input)
+                    res.parts.back().val.append(part.val, lo, hi - lo);
+                else
+                    res.parts.push_back({part.is_input, part.val.substr(lo, hi - lo)});
+            }
+        }
+        off = p_end;
+        if (off >= end) break;
+    }
+    if (res.parts.empty()) res.parts.push_back({false, ""});
+    return res;
 }
 
 // in-place transformation
@@ -135,30 +166,34 @@ string string::lowercase() {
     });
 }
 string string::capitalize() {
-    return apply_transform(*this, [](const std::string & s) {
-        if (s.empty()) return s;
-        std::string res = s;
-        res[0] = ::toupper(static_cast<unsigned char>(res[0]));
-        std::transform(res.begin() + 1, res.end(), res.begin() + 1, ::tolower);
-        return res;
-    });
+    bool seen_first = false;
+    for (auto & part : parts) {
+        for (char & c : part.val) {
+            if (!seen_first) {
+                c = static_cast<char>(::toupper(static_cast<unsigned char>(c)));
+                seen_first = true;
+            } else {
+                c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+            }
+        }
+    }
+    return *this;
 }
 string string::titlecase() {
-    return apply_transform(*this, [](const std::string & s) {
-        std::string res = s;
-        bool capitalize_next = true;
-        for (char &c : res) {
+    bool capitalize_next = true;
+    for (auto & part : parts) {
+        for (char & c : part.val) {
             if (isspace(static_cast<unsigned char>(c))) {
                 capitalize_next = true;
             } else if (capitalize_next) {
-                c = ::toupper(static_cast<unsigned char>(c));
+                c = static_cast<char>(::toupper(static_cast<unsigned char>(c)));
                 capitalize_next = false;
             } else {
-                c = ::tolower(static_cast<unsigned char>(c));
+                c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
             }
         }
-        return res;
-    });
+    }
+    return *this;
 }
 string string::strip(bool left, bool right, std::optional<const std::string_view> chars) {
     static auto strip_part = [](const std::string & s, bool left, bool right, std::optional<const std::string_view> chars) -> std::string {

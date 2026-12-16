@@ -83,6 +83,15 @@ keys:
   - name: drip
     value: ""
     doc: "expert caches: each background refill drip (experts, MB, still queued) on stderr"
+  - name: ds41_dspark_probe
+    value: ""
+    doc: "DeepSeek-V4.1 DSpark: log per-slot draft agreement, latency (ms), and confidence scores on stderr"
+  - name: ds41_prof
+    value: ""
+    doc: "DeepSeek-V4.1 CUDA: per prefill chunk and request, wall ms per phase (synchronized), expert bank hits / misses / upload MB and storage reads on stderr"
+  - name: ds41_route_trace
+    value: "FILE"
+    doc: "DeepSeek-V4.1 CUDA: write a binary expert-routing trace to a new file at this path (layer split appends .rank<N>; prefix all: to include prefill; replay with tools/perf/ds41_route_replay.py)"
   - name: dump_attn
     value: "FILE"
     doc: "Flash-Next: keep fp32 attention input rows instead of skipping them"
@@ -205,7 +214,7 @@ keys:
     doc: "qwen35moe CPU expert pool: CPU time per job and GPU + handoff time between jobs, every 4000 jobs"
   - name: moe_cpu_threads
     value: "N"
-    doc: "qwen35moe CPU expert threads (0: no CPU experts; default one per physical core but one)"
+    doc: "CPU expert threads for qwen35moe, DS41 HostTierCpuExec, and DSpark CPU offload (0: disable CPU experts)"
   - name: layer_dump
     value: "L:DIR"
     doc: "Flash-Next: every stage buffer of trunk layer L (mixers, attention block, shared and routed expert outputs, combine) as raw f32 files in DIR, to diff two GPUs stage by stage"

@@ -52,6 +52,15 @@ int main() {
     expect(tqllm::cgroup_available("max\n", stat), SIZE_MAX, "no limit");
     expect(tqllm::cgroup_available("8589934592\n", stat), 0, "over the limit: nothing left");
     expect(tqllm::cgroup_available("68719476736\n", ""), 68719476736ull, "no stat: the limit");
+    // cgroup v1: subtract total_rss + total_shmem (or usage - inactive_file) from limit_in_bytes
+    const std::string v1_stat = "total_rss 17179869184\ntotal_shmem 8589934592\ntotal_inactive_file 4294967296\n";
+    expect(tqllm::cgroup_v1_available("34359738368\n", "30064771072\n", v1_stat), size_t(8) * GiB,
+           "cgroup v1 subtracts total_rss + total_shmem from 32 GiB limit");
+    expect(tqllm::cgroup_v1_available("34359738368\n", "25769803776\n", "total_inactive_file 4294967296\n"),
+           size_t(12) * GiB, "cgroup v1 falls back to usage - total_inactive_file");
+    expect(tqllm::cgroup_v1_available("9223372036854771712\n", "25769803776\n", v1_stat), SIZE_MAX,
+           "cgroup v1 unlimited returns SIZE_MAX");
+
     // B2 on .188 (11-20): the host tier's elastic chunks in a 64 GB scope. Every chunk attached is pinned host memory,
     // i.e. cgroup shmem; with shmem counted as free the fit kept attaching until the scope OOM-killed tqserve. Scaled: a
     // 10,000-byte limit, the base tier 6,000 bytes of shmem, 500 anon, four 1,000-byte chunks, 2,500 kept for decode.

@@ -28,8 +28,11 @@ enum GgmlType : uint32_t {
     GGML_IQ4_XS = 23,
     GGML_IQ1_M = 29,
     GGML_BF16 = 30,
+    GGML_MXFP4 = 39,     // ggml MXFP4 per 32: 1 B E8M0 scale, 16 B of E2M1 nibbles (low = 0..15, high = 16..31)
     GGML_NVFP4 = 40,     // ggml NVFP4 per 64: 4 UE4M3 scales (one per 16), 32 B of E2M1 (low nibble = j, high = j + 8)
+    GGML_F8_E4M3 = 43,   // upstream ggml FP8 E4M3 (1 B / elem); unsloth GGUFs reuse 43 for block-32 MXFP8 (resolved on open)
     GGML_TQ3_4S = 46,
+    GGML_MXFP8_BLK = 67, // block-interleaved OCP MXFP8 (unsloth / ggml fork): 1 B E8M0 scale + 32 B E4M3 per 32 weights
     GGML_TQ4 = 300, GGML_TQ3 = 301,  // TQLLM-only ids
     GGML_TQMLX_TILED3 = 310, GGML_TQMLX_TILED4 = 311, GGML_TQMLX_MMA8_3 = 312, GGML_TQMLX_MMA8_4 = 313,  // tq_mlx kernel-ready layouts
     GGML_NAX_A4_G128 = 314, GGML_NAX_A6_G64 = 315, GGML_AFF8_G64 = 316, GGML_NAX_A4_G64 = 317,  // affine, M5 matrix-unit lane order (8-bit: row-major)
@@ -92,6 +95,10 @@ struct GgufTensor {
     // one slice of the last dimension (an expert of a routed bank), rows dequantised to F32 (a per-layer token
     // embedding read 16 rows a token), and one read of the stored bytes so the page cache holds them (bytes read).
     std::function<std::vector<char>(uint64_t)> make_slice;
+    // Direct zero-copy slice body read into caller buffer (e.g. X3 trellis+suh+svh for HostExpertTier),
+    // optionally dropping OS page-cache pages after reading.
+    std::function<void(uint64_t, char *, size_t, bool)> read_slice_body;
+    bool uniform_slices = false;  // true when every slice has identical layout/codec (e.g. uniform X3 mul1 stack)
     std::function<void(const std::vector<uint64_t> &, float *)> gather;
     std::function<size_t(int)> warm;
     std::function<void()> release;  // drop the stored ranges behind a built tensor
@@ -129,7 +136,9 @@ std::string gguf_shape_string(const GgufTensor & t);
 struct GgufValue {
     std::string str;
     double num = 0;
-    std::vector<double> arr;  // numeric arrays
+    std::vector<double> arr;     // numeric arrays
+    std::vector<int64_t> iarr;   // exact signed 64-bit integer arrays (GGUF type 11)
+    std::vector<uint64_t> uarr;  // exact unsigned 64-bit integer arrays (GGUF type 10)
     std::vector<std::string> strs;  // string arrays
 };
 

@@ -1,4 +1,7 @@
 #pragma once
+
+#include "expert_route_history.hpp"
+#include "host_expert_tier.hpp"
 #include "weight_format.hpp"
 #include "gguf_mapped.hpp"
 #include <algorithm>
@@ -30,6 +33,7 @@ struct ExpertCacheStats {
     // prefetched experts evicted before any use
     uint64_t refetch = 0, refetch_soon = 0, refetch_bytes = 0, pf_evicted_unused = 0;
     uint64_t miss_copies = 0, miss_copy_bytes = 0, pf_copy_bytes = 0;  // H2D DMAs of demand misses (pieces), prefetch bytes
+    uint64_t demote_copies = 0, demote_bytes = 0, demote_skipped = 0;  // actual D2H demotions to host tier vs skipped (already in tier)
     uint64_t zero_copy_items = 0;  // miss pieces read from pinned host memory by kernels (zero-copy)
     // TQueue link (PCIe GPUs): guesses queued / copied into the park / dropped before their copy started / turned into a
     // demand while queued (one copy) / demanded while their copy was on the link (shared); parked experts picked up by a
@@ -37,6 +41,7 @@ struct ExpertCacheStats {
     // demand batch was ever issued behind
     uint64_t pf_queued = 0, pf_started = 0, pf_expired = 0, pf_promoted = 0, pf_shared = 0, pickups = 0, late_pickups = 0, pf_refused = 0;
     uint64_t demand_behind_max = 0;
+    uint64_t loader_miss_lots = 0;  // pipelined loader batches successfully submitted
 };
 
 // One stream owns preparation and projections. Views are valid until the next prepare/clear.
@@ -75,6 +80,10 @@ class MixedExpertCache {
     struct State;
     std::unique_ptr<State> state_;
     void prefetch_impl(int layer, const std::vector<int> & expert_ids, cudaStream_t copy_stream, bool after_release);
+    std::vector<int> prepare_impl(int layer, const std::vector<int> & expert_ids, int temporary_slots,
+                                  bool prefill_lot, bool protect_scan, bool demand_accounting = true,
+                                  int verify_tokens = 1, bool defer_heat = false);
+    int drip_from_loader(size_t budget);
 public:
     using Source = std::function<std::array<ExpertPayload, 3>(int layer, int expert)>;
     MixedExpertCache(int layers, int experts, int hidden, int ff, int slots, size_t budget_bytes, Source, cudaStream_t);
@@ -86,14 +95,85 @@ public:
     // Ordered read futures; known staged banks start copying each record before later reads finish.
     using AsyncBatchSource = std::function<std::vector<std::shared_future<std::array<ExpertPayload,3>>>(int,const std::vector<int> &)>;
     void set_async_batch_source(AsyncBatchSource);
+    // Opt in for the DS41 raw GGUF source: overlap CPU load_into() with H2D on the bound miss stream.
+    void set_loader_miss_pipeline(bool enabled);
+    // Opt in for 16-row x 4-block lane-contiguous tiled bank layout on loader/GPU-repack paths.
+    void set_tiled_experts(bool enabled);
+    // Opt in for dual-timescale scan-resistant victim policy (ARC-Heat, expert_heat_policy.hpp).
+    void set_adaptive_heat(bool enabled);
+    std::vector<float> begin_prefill_window(int layer, const std::vector<int> & tail_counts,
+                                            const std::vector<int> & total_counts, int cap, bool borrowed,
+                                            bool incremental = false);
+    std::vector<int> prepare_prefill_lot(int layer, const std::vector<int> & expert_ids,
+                                         int temporary_slots, bool protect_scan);
     std::vector<int> prepare(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);
+    // Multi-token speculative verify prepare: scales ARC-Heat adaptation by 1/n_tokens so speculative
+    // misses do not collapse long-term heat or evict hot VRAM residents. When `defer_heat` is true,
+    // heat/age/frequency updates are deferred to commit_verify_heat() so rejected draft tokens do not
+    // pollute resident cache priority.
+    std::vector<int> prepare_verify(int layer, const std::vector<int> & expert_ids, int n_tokens,
+                                    bool defer_heat = false);
+    // Apply committed-prefix heat/age/frequency updates for the `n_committed` tokens accepted after verify.
+    // Calling with n_committed == 0 discards any deferred verify-miss state without updating heat or ages.
+    void commit_verify_heat(int layer, const int * committed_ids, size_t count, int n_committed);
+    void commit_verify_heat(int layer, const std::vector<int> & committed_ids, int n_committed) {
+        commit_verify_heat(layer, committed_ids.data(), committed_ids.size(), n_committed);
+    }
+    // Account for decode/verify misses executed on the CPU host-tier lane and return at most `max_promote`
+    // expert IDs that warrant VRAM promotion (empty slots, or strictly hotter than the coldest resident
+    // with hysteresis). Returned IDs are NOT accounted here so the caller can hand them to prepare()/prepare_verify().
+    // When `async_promote` is non-null and the bank is full on a split host-tier GPU, hot replacement candidates
+    // are placed into `*async_promote` (and accounted here) so the caller can execute them on the CPU/scratch
+    // lane immediately and call `promote_async()` after layer compute with zero stall.
+    std::vector<int> plan_cpu_lane_promotions(int layer, const std::vector<int> & cpu_miss_ids,
+                                              int n_tokens, bool defer_heat, bool has_gpu_hits,
+                                              int max_promote = 1, bool require_in_tier = false,
+                                              std::vector<int> * async_promote = nullptr);
+    // True when `layer` can run non-blocking background VRAM promotions on the cache's low-priority drip stream.
+    bool can_promote_async(int layer) const;
+    // Queue non-blocking background D2H+H2D VRAM promotions for RAM-resident `expert_ids` on `layer` after
+    // compute on `stream` finishes. Keeps at most one async promotion in flight across the cache; returns count issued.
+    int promote_async(int layer, const std::vector<int> & expert_ids, bool defer_heat = false);
+    // Non-throwing drain of the background drip/async-promotion stream (for engine error cleanup & stream drains).
+    bool quiesce_drip_noexcept() noexcept;
+    // Async CPU-lane fetch: pins RAM-resident hits immediately in `out.ptrs` and kicks off background
+    // storage reads for disk misses (with 1-shot frequency bypass into temporary scratch when enabled).
+    // Caller must call finish_cpu_lane_fetch(out) (or abort_cpu_lane_fetch(out) on error) and
+    // release_host_tier_pins() before leaving scope.
+    void begin_cpu_lane_fetch(int layer, const std::vector<int> & expert_ids, HostExpertTier::CpuLaneFetch & out);
+    bool take_ready_cpu_lane_misses(HostExpertTier::CpuLaneFetch & out, std::vector<size_t> & ready_u);
+    void finish_cpu_lane_fetch(HostExpertTier::CpuLaneFetch & out);
+    void abort_cpu_lane_fetch(HostExpertTier::CpuLaneFetch & out) noexcept;
+    void release_host_tier_pins();
+    // Long-lived external pins for concurrent CPU-lane prefill (immune to unpin_all() across interleaved GPU lots).
+    void pin_host_tier_ram_hits_ext(int layer, const std::vector<int> & expert_ids,
+                                    std::vector<const char *> & out_ptrs, std::vector<int> & out_blocks);
+    void unpin_host_tier_ext(int layer, const std::vector<int> & blocks);
+    // Shared double-buffered transient GPU scratch bank for co-executing RAM-hit misses on GPU in parallel
+    // with the CPU lane without evicting or demoting hot VRAM bank residents.
+    struct TransientScratchBatch {
+        Mat gate{}, up{}, down{};
+        int slot_base = 0;
+        int count = 0;
+        int group = 0;
+    };
+    size_t init_transient_scratch(int num_slots, size_t max_slot_bytes);
+    int transient_scratch_slots() const;
+    TransientScratchBatch stage_transient_scratch(int layer, const std::vector<int> & expert_ids,
+                                                  const std::vector<const char *> & ptrs, int group);
+    void wait_transient_scratch(int group);
+    void release_transient_scratch(int group);
+    // Order miss uploads before subsequent work on the compute stream.
+    std::vector<int> prepare_for_compute(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);
     // Optional source of experts already in the bank row layout: one contiguous block per expert,
     // [gate data][gate aux][up data][up aux][down data][down aux]. Misses then skip the loader repack.
     using Prepacked = std::function<const char *(int layer, int expert)>;
     // registered: the blocks live in page-locked (cudaHostRegister) memory and are DMA-ed directly, no staging copy.
     void set_prepacked(Prepacked, bool registered = false);
     // experts read from the GGUF on demand: misses come out of (and evicted experts go back to) a pinned host RAM tier
-    void set_host_tier(HostExpertTier * tier);
+    // Demand-only users disable speculative staging and use DMA. prepare() requires a bound miss stream in this mode.
+    void set_host_tier(HostExpertTier * tier, bool prefetch = true, bool copy_back = true,
+                       bool scan_bypass = false, bool decode_exclusive = false);
     HostExpertTier * host_tier() const;
     // copies on another stream read tier blocks up to `done`: the tier reuses a block only after it (prefill staging)
     void tier_after(cudaEvent_t done);
@@ -113,21 +193,28 @@ public:
     // first) and drip_refill loads them into the bank's empty slots, never over a held expert, from the registered
     // prepacked pack on its own low-priority stream: at most `budget` bytes per call, one expert per layer in turn, and
     // nothing while the previous call's copies still fly. A bank's next prepare waits for its copies. Returns the experts
-    // issued. release_bank / clear drop a layer's queue.
+    // issued. release_bank / clear drop a layer's queue. Without a pack, drip_refill drops the queue unless
+    // set_loader_drip(true) (DS41): then the queue keeps the caller's order and loads through the miss path, as guesses a
+    // routed expert outlives.
     void queue_refill(int layer, const std::vector<int> & expert_ids);
     int drip_refill(size_t budget);
     bool refill_queued() const;
+    void set_loader_drip(bool on);
     // sm_70 one card: a prepare waits for the drip batch in flight only when it reads an expert the batch writes (and
     // never evicts one), instead of every prepare of a bank the batch touches waiting on the bank's ready event
     void set_drip_slot_waits(bool on);
-    // Split mode: misses upload on their own stream; the compute stream waits only in wait_misses(), so routed
-    // experts that hit (last_missed() == 0 per assignment of the last prepare) can run while misses land.
-    void set_miss_stream(cudaStream_t);
+    // Enable split uploads and return the cache-owned upload stream (borrowed; null when unbound).
+    // Hits (last_missed() == 0 per assignment) can run while misses land.
+    cudaStream_t set_miss_stream(cudaStream_t);
     // A sequence's stream that ends: unbinds only when `mine` is the stream bound last (np > 1: another sequence's
     // binding stays, so its misses keep the copy engine)
     void release_miss_stream(cudaStream_t mine);
     void set_staged_misses(bool enabled);
+    // prepare() can enqueue misses on a separate stream (including loader-repacked misses). Call wait_misses()
+    // before consuming missed slots.
     bool split() const;
+    // Split uploads for registered prepacked or staged bank-layout sources.
+    bool split_bank_layout_misses() const;
     const std::vector<uint8_t> & last_missed() const;
     void wait_misses();
     uint64_t prefetched() const;
@@ -148,6 +235,15 @@ public:
         bool streamable() const { return src0 || host_tier; }
     };
     struct BankState { std::vector<int> ids; std::vector<uint64_t> ages; std::vector<uint64_t> freq; };
+    struct RouteState {
+        std::vector<int> slots;
+        std::vector<uint64_t> ages;
+        std::vector<ExpertRouteHistory> history;
+        size_t expert_bytes;
+        bool by_heat;
+        uint64_t clock;
+    };
+    RouteState route_state(int layer) const;  // host metadata only; does not wait or mutate the bank
     int slots() const;           // the largest layer's slots
     int slots(int layer) const;
     void set_layer_slots(const std::vector<int> & per_layer);  // before the first prepare; same total bytes is the caller's choice
@@ -170,6 +266,7 @@ public:
     int shrink_to_free(size_t need, int floor_slots, bool preserve_full = false);  // gives back slots until need bytes are free; banks rebuilt with their most-used experts
     int experts() const; int layers() const;
     bool bank_ready(int layer) const;
+    uint64_t bank_gen(int layer) const;
     bool has_layout(int layer) const;  // a bank existed once: bank_layout / bank_mat answer without one (no device pointers)
     // Frees least-recently-used banks (never `protect`) until `want` bytes of device memory are free, after all queued work.
     // Returns the evicted layers; prepare() recreates a bank on its next use.

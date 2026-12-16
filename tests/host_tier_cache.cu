@@ -6,6 +6,7 @@
 #include "tq3_expert_cache.hpp"
 #include "host_expert_tier.hpp"
 #include "packed_experts.hpp"
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -17,7 +18,7 @@ using namespace tqllm;
 static void check(cudaError_t rc) { if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc)); }
 static void require(bool ok, const std::string & why) { if (!ok) throw std::runtime_error(why); }
 
-static void run(int tier_blocks, int rounds, bool expect_reuse) {
+static void run(int tier_blocks, int rounds, bool expect_reuse, bool prefetch = true) {
     const int layers = 2, experts = 12, hidden = 2048, ff = 768, slots = 4;
     const uint32_t type = 21;  // IQ3_S
     uint64_t qk = 0, qb = 0; require(gguf_block_layout(type, qk, qb), "IQ3_S layout");
@@ -39,13 +40,25 @@ static void run(int tier_blocks, int rounds, bool expect_reuse) {
     }
     const size_t block = packed[0].size();
     char * mem = nullptr; check(cudaMallocHost(reinterpret_cast<void **>(&mem), size_t(tier_blocks) * block));
-    int reads = 0;
+    std::atomic<int> reads{0};
     HostExpertTier tier(layers, experts, std::vector<size_t>(size_t(layers), block), mem, size_t(tier_blocks) * block, [&](int l, int e, char * dst) {
         ++reads; std::memcpy(dst, packed[size_t(l * experts + e)].data(), block); }, 3);
     {
-        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(256) << 20, payload, nullptr);
+        int samples = 0;
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(256) << 20,
+                               [&](int l, int e) { ++samples; return payload(l, e); }, nullptr);
         cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
-        cache.set_host_tier(&tier); cache.set_miss_stream(ms);
+        cache.set_host_tier(&tier, prefetch);
+        const auto require_unbound_rejected = [&] {
+            const auto before = cache.stats();
+            bool rejected = false;
+            try { cache.prepare(0, {0, 1}); }
+            catch (const std::logic_error &) { rejected = true; }
+            require(rejected && before.bank_builds == cache.stats().bank_builds && before.misses == cache.stats().misses,
+                    "an unbound demand-only tier is rejected before changing the cache");
+        };
+        if (!prefetch) require_unbound_rejected();
+        cache.set_miss_stream(ms);
         require(cache.split(), "the tier switches split mode on");
         std::vector<char> got(block);
         for (int r = 0; r < rounds; ++r) for (int l = 0; l < layers; ++l) {
@@ -70,10 +83,15 @@ static void run(int tier_blocks, int rounds, bool expect_reuse) {
         tier.for_each([&](int l, int e, const char * p) {  // every block the tier holds has its expert's bytes
             require(std::memcmp(p, packed[size_t(l * experts + e)].data(), block) == 0, "tier block of layer " + std::to_string(l) + " expert " + std::to_string(e) + " holds other bytes");
         });
-        cache.set_miss_stream(nullptr); check(cudaStreamDestroy(ms));
+        require(size_t(samples) == cache.stats().bank_builds, "the raw source is used only to describe a new bank");
+        if (!prefetch) require(cache.stats().zero_copy_items == 0 && cache.stats().miss_copies > 0,
+                               "the demand-only tier transfers by DMA");
+        cache.set_miss_stream(nullptr);
+        if (!prefetch) require_unbound_rejected();
+        check(cudaStreamDestroy(ms));
     }
     const auto & st = tier.stats(); const auto ix = tier.index_stats();
-    std::printf("host_tier_cache: %d blocks: %d drive reads, %llu demoted, %llu tier hits, %llu fences, %llu evictions\n", tier_blocks, reads,
+    std::printf("host_tier_cache: %d blocks: %d drive reads, %llu demoted, %llu tier hits, %llu fences, %llu evictions\n", tier_blocks, reads.load(),
                 (unsigned long long) st.demotes, (unsigned long long) ix.hits, (unsigned long long) ix.fences, (unsigned long long) ix.evictions);
     // released blocks wait for their copies, so "everything" needs room beside them: twice the experts
     // a tier with room for everything keeps what it sent to the card (inclusive): each expert read once, nothing copied back
@@ -84,13 +102,495 @@ static void run(int tier_blocks, int rounds, bool expect_reuse) {
     // host_coherent): only a PCIe card's small tier takes its evicted experts back
     int dev = 0, coherent = 0; check(cudaGetDevice(&dev));
     if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) coherent = 0;
-    if (expect_reuse) require(ix.evictions + ix.fences > 0 && (coherent ? st.demotes == 0 : st.demotes > 0),
-                              coherent ? "the small tier reused blocks (coherent host: nothing copied back)" : "the small tier reused blocks and took evicted experts back");
+    if (expect_reuse) {
+        require(ix.evictions + ix.fences > 0, "the small tier reused blocks");
+        require(coherent && prefetch ? st.demotes == 0 : st.demotes > 0, "the small tier follows its copy-back policy");
+    }
     check(cudaFreeHost(mem));
 }
 
+static void run_scan_bypass(bool copy_back, bool scan_bypass = true, bool decode_exclusive = false) {
+    const int layers = 1, experts = 16, hidden = 2048, ff = 768, slots = 4, tier_blocks = 6;
+    const uint32_t type = 21;  // IQ3_S
+    uint64_t qk = 0, qb = 0; require(gguf_block_layout(type, qk, qb), "scan_bypass IQ3_S layout");
+    std::mt19937 rng(copy_back ? 31 : 29);
+    std::vector<std::array<std::vector<char>, 3>> raw(static_cast<size_t>(experts));
+    for (auto & r : raw) for (int p = 0; p < 3; ++p) {
+        r[size_t(p)].resize(size_t(hidden) * ff / qk * qb);
+        for (auto & b : r[size_t(p)]) b = char(rng() & 255);
+        for (size_t o = 0; o < r[size_t(p)].size(); o += qb) { const auto s = __float2half_rn(0.01f); std::memcpy(r[size_t(p)].data() + o, &s, 2); }
+    }
+    auto payload = [&](int, int e) {
+        std::array<ExpertPayload, 3> pl;
+        for (int p = 0; p < 3; ++p) pl[size_t(p)] = {type, {raw[size_t(e)][size_t(p)].data(), raw[size_t(e)][size_t(p)].size()}};
+        return pl;
+    };
+    std::vector<std::vector<char>> packed(static_cast<size_t>(experts));
+    for (int e = 0; e < experts; ++e)
+        for (const auto & part : repack_expert(payload(0, e), hidden, ff, false))
+            packed[size_t(e)].insert(packed[size_t(e)].end(), part.begin(), part.end());
+    const size_t block = packed[0].size();
+    char * mem = nullptr; check(cudaMallocHost(reinterpret_cast<void **>(&mem), size_t(tier_blocks) * block));
+    HostExpertTier tier(layers, experts, std::vector<size_t>{block}, mem, size_t(tier_blocks) * block,
+                        [&](int, int e, char * dst) { std::memcpy(dst, packed[size_t(e)].data(), block); }, 3);
+    // Warm the tier completely with 6 decode-hot experts (0..5); 0 free blocks remain.
+    tier.ensure(0, {0, 1, 2, 3, 4, 5}, [] {});
+    tier.unpin_all();
+    require(tier.room(0) == 0 && tier.index_stats().evictions == 0, "scan_bypass: tier starts full with 0..5");
+    {
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(256) << 20, payload, nullptr);
+        cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+        cache.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/copy_back, /*scan_bypass=*/scan_bypass,
+                            /*decode_exclusive=*/decode_exclusive);
+        cache.set_miss_stream(ms);
+        // Seed bank with experts 0..3 (all hits in HostExpertTier).
+        (void) cache.prepare_prefill_lot(0, {0, 1, 2, 3}, 0, /*protect_scan=*/false);
+        cache.wait_misses();
+        const auto st_before = tier.stats();
+        const auto ix_before = tier.index_stats();
+
+        // Run 4 consecutive cold-scan prefill lots touching cold experts 6..15 plus a tier hit (4, 5).
+        const std::vector<std::vector<int>> waves = {{6, 7, 8}, {9, 10, 4}, {11, 12, 13}, {14, 15, 5}};
+        std::vector<char> got(block);
+        for (const auto & w : waves) {
+            const auto phys = cache.prepare_prefill_lot(0, w, 0, /*protect_scan=*/true);
+            cache.wait_misses();
+            check(cudaDeviceSynchronize());
+            const auto lay = cache.bank_layout(0);
+            for (size_t a = 0; a < w.size(); ++a) {
+                size_t off = 0;
+                for (int k = 0; k < 6; ++k) if (lay.piece[k]) {
+                    check(cudaMemcpy(got.data() + off, lay.dst[k] + size_t(phys[a]) * lay.piece[k], lay.piece[k], cudaMemcpyDeviceToHost));
+                    off += lay.piece[k];
+                }
+                require(off == block && std::memcmp(got.data(), packed[size_t(w[a])].data(), block) == 0,
+                        "scan_bypass: streamed cold expert bytes differ for id=" + std::to_string(w[a]));
+            }
+        }
+        const auto st_after = tier.stats();
+        const auto ix_after = tier.index_stats();
+        if (scan_bypass) {
+            require(ix_after.evictions == ix_before.evictions, "scan_bypass: cold prefill lots must cause 0 HostTier evictions");
+            require(st_after.demotes == st_before.demotes, "scan_bypass: cold prefill lots must emit 0 D2H demotes");
+            require(st_after.stream_reads == 10, "scan_bypass: 10 cold misses streamed directly via read_into");
+            if (decode_exclusive) {
+                require(ix_after.released == ix_before.released,
+                        "scan_bypass + decode_exclusive: transient scan lots must not release warm HostTier hits");
+            }
+            for (int e = 0; e < 6; ++e)
+                require(tier.peek(0, e) >= 0, "scan_bypass: warm resident " + std::to_string(e) + " preserved in HostTier");
+        } else {
+            require(st_after.stream_reads == 0 && ix_after.evictions > ix_before.evictions,
+                    "scan_bypass=false: normal ensure path populates HostTier instead of streaming");
+        }
+        cache.set_miss_stream(nullptr);
+        check(cudaStreamDestroy(ms));
+    }
+    check(cudaFreeHost(mem));
+}
+
+static void run_cpu_lane_api() {
+    const int layers = 1, experts = 12, hidden = 2048, ff = 768, slots = 4, tier_blocks = 8;
+    const uint32_t type = 21;  // IQ3_S
+    uint64_t qk = 0, qb = 0; require(gguf_block_layout(type, qk, qb), "cpu_lane IQ3_S layout");
+    std::mt19937 rng(73);
+    std::vector<std::array<std::vector<char>, 3>> raw(static_cast<size_t>(experts));
+    for (auto & r : raw) for (int p = 0; p < 3; ++p) {
+        r[size_t(p)].resize(size_t(hidden) * ff / qk * qb);
+        for (auto & b : r[size_t(p)]) b = char(rng() & 255);
+        for (size_t o = 0; o < r[size_t(p)].size(); o += qb) { const auto s = __float2half_rn(0.01f); std::memcpy(r[size_t(p)].data() + o, &s, 2); }
+    }
+    auto payload = [&](int, int e) {
+        std::array<ExpertPayload, 3> pl;
+        for (int p = 0; p < 3; ++p) pl[size_t(p)] = {type, {raw[size_t(e)][size_t(p)].data(), raw[size_t(e)][size_t(p)].size()}};
+        return pl;
+    };
+    std::vector<std::vector<char>> packed(static_cast<size_t>(experts));
+    for (int e = 0; e < experts; ++e)
+        for (const auto & part : repack_expert(payload(0, e), hidden, ff, false))
+            packed[size_t(e)].insert(packed[size_t(e)].end(), part.begin(), part.end());
+    const size_t block = packed[0].size();
+    char * mem = nullptr; check(cudaMallocHost(reinterpret_cast<void **>(&mem), size_t(tier_blocks) * block));
+    HostExpertTier tier(layers, experts, std::vector<size_t>{block}, mem, size_t(tier_blocks) * block,
+                        [&](int, int e, char * dst) { std::memcpy(dst, packed[size_t(e)].data(), block); }, 2);
+    {
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(256) << 20, payload, nullptr);
+        cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+        cache.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/false);
+        cache.set_adaptive_heat(true);
+        cache.set_miss_stream(ms);
+        // 1) Partially fill bank with 2 of 4 slots: empty slots promote without eviction.
+        (void) cache.prepare(0, {0, 1});
+        cache.wait_misses();
+        const auto p_empty = cache.plan_cpu_lane_promotions(0, {2, 3, 4}, 1, false, true, 1);
+        require(p_empty.size() == 2 && p_empty[0] == 2 && p_empty[1] == 3, "cpu_lane: fills empty bank slots first");
+        (void) cache.prepare(0, {0, 1, 2, 3});
+        cache.wait_misses();
+        const auto ev_before = cache.stats().evictions;
+        // 2) Full bank: single cold miss does not promote or evict VRAM.
+        const auto p_cold = cache.plan_cpu_lane_promotions(0, {5}, 1, false, true, 1);
+        require(p_cold.empty(), "cpu_lane: first cold miss stays on CPU without VRAM eviction");
+        require(cache.stats().evictions == ev_before, "cpu_lane: zero VRAM evictions for cold miss");
+        // 3) begin_cpu_lane_fetch + finish_cpu_lane_fetch pins and returns exact packed expert bytes.
+        HostExpertTier::CpuLaneFetch f_hit{};
+        cache.begin_cpu_lane_fetch(0, {5, 6}, f_hit);
+        cache.finish_cpu_lane_fetch(f_hit);
+        require(f_hit.ptrs.size() == 2 && f_hit.ptrs[0] && f_hit.ptrs[1], "cpu_lane: cpu_lane_fetch returns valid pointers");
+        require(std::memcmp(f_hit.ptrs[0], packed[5].data(), block) == 0 && std::memcmp(f_hit.ptrs[1], packed[6].data(), block) == 0,
+                "cpu_lane: acquired HostExpertTier bytes match exact packed experts");
+        cache.release_host_tier_pins();
+        // 3b) Overlapping begin_cpu_lane_fetch on an active fetch (same or second handle) throws without unpinning or corrupting it.
+        {
+            HostExpertTier::CpuLaneFetch active{}, other{};
+            cache.begin_cpu_lane_fetch(0, {9, 10}, active);
+            bool threw_same = false, threw_other = false, threw_replace = false;
+            try { cache.begin_cpu_lane_fetch(0, {5}, active); } catch (const std::logic_error &) { threw_same = true; }
+            try { cache.begin_cpu_lane_fetch(0, {5, 6, 7}, other); } catch (const std::logic_error &) { threw_other = true; }
+            try { cache.set_host_tier(nullptr, false, false, false, false); } catch (const std::logic_error &) { threw_replace = true; }
+            require(threw_same && threw_other && threw_replace && tier.cpu_lane_fetch_active(),
+                    "cpu_lane: overlapping fetch and mid-fetch tier replacement throw safely");
+            cache.abort_cpu_lane_fetch(other);  // must not disturb active fetch or its pins
+            cache.finish_cpu_lane_fetch(active);
+            require(active.ptrs.size() == 2 && active.ptrs[0] && active.ptrs[1] &&
+                    std::memcmp(active.ptrs[0], packed[9].data(), block) == 0 &&
+                    std::memcmp(active.ptrs[1], packed[10].data(), block) == 0,
+                    "cpu_lane: active fetch survives rejected overlap with exact bytes");
+            cache.release_host_tier_pins();
+        }
+        // 4) Deferred verify heat: rejected draft does not trigger promotion.
+        const auto p_def = cache.plan_cpu_lane_promotions(0, {7}, 4, /*defer_heat=*/true, true, 1);
+        require(p_def.empty(), "cpu_lane: deferred verify miss stays on CPU");
+        cache.commit_verify_heat(0, nullptr, 0, 0);
+        // 5) Repeated committed hits on expert 8 eventually beat coldest resident and trigger 1 promotion.
+        bool promoted_hot = false;
+        for (int step = 0; step < 30 && !promoted_hot; ++step) {
+            (void) cache.prepare(0, {0, 1, 2});  // keep 0,1,2 hot; let slot 3 cool down
+            const auto p_try = cache.plan_cpu_lane_promotions(0, {8}, 1, false, true, 1);
+            if (!p_try.empty()) {
+                require(p_try.size() == 1 && p_try[0] == 8, "cpu_lane: promotes strictly hotter expert");
+                promoted_hot = true;
+            }
+        }
+        int dev = 0, coherent = 0; check(cudaGetDevice(&dev));
+        if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) coherent = 0;
+        if (!coherent) require(promoted_hot, "cpu_lane: repeated hot miss eventually promotes into full bank");
+        cache.set_miss_stream(nullptr);
+        check(cudaStreamDestroy(ms));
+    }
+    check(cudaFreeHost(mem));
+}
+
+static void run_transient_scratch() {
+    // 2 layers with DIFFERENT weight types (IQ3_S vs Q4_K -> different piece sizes & strides) sharing one
+    // 4-slot (2x2 ping-pong) transient scratch buffer: verify bit-exact GPU matvec parity & zero bank evictions.
+    const int layers = 2, experts = 12, slots = 4, hidden = 256, ff = 256;
+    const uint32_t types[2] = {GGML_IQ3_S, GGML_Q4_K};
+    std::mt19937 rng(99);
+    std::vector<std::vector<std::array<std::vector<char>, 3>>> raw(2);
+    std::vector<std::vector<std::vector<char>>> packed(2);
+    std::vector<size_t> block_b(2, 0);
+    for (int l = 0; l < 2; ++l) {
+        uint64_t qk = 0, qb = 0; require(gguf_block_layout(types[l], qk, qb), "scratch layout");
+        raw[size_t(l)].resize(size_t(experts));
+        packed[size_t(l)].resize(size_t(experts));
+        for (int e = 0; e < experts; ++e) {
+            for (int p = 0; p < 3; ++p) {
+                auto & buf = raw[size_t(l)][size_t(e)][size_t(p)];
+                buf.resize(size_t(hidden) * ff / qk * qb);
+                for (auto & b : buf) b = char(rng() & 255);
+                for (size_t o = 0; o < buf.size(); o += qb) {
+                    const auto s = __float2half_rn(0.01f);
+                    std::memcpy(buf.data() + o, &s, 2);
+                }
+            }
+            std::array<ExpertPayload, 3> pl;
+            for (int p = 0; p < 3; ++p)
+                pl[size_t(p)] = {types[l], {raw[size_t(l)][size_t(e)][size_t(p)].data(), raw[size_t(l)][size_t(e)][size_t(p)].size()}};
+            for (const auto & part : repack_expert(pl, hidden, ff, false))
+                packed[size_t(l)][size_t(e)].insert(packed[size_t(l)][size_t(e)].end(), part.begin(), part.end());
+        }
+        block_b[size_t(l)] = packed[size_t(l)][0].size();
+    }
+    auto payload = [&](int l, int e) {
+        std::array<ExpertPayload, 3> pl;
+        for (int p = 0; p < 3; ++p)
+            pl[size_t(p)] = {types[l], {raw[size_t(l)][size_t(e)][size_t(p)].data(), raw[size_t(l)][size_t(e)][size_t(p)].size()}};
+        return pl;
+    };
+    const size_t max_blk = std::max(block_b[0], block_b[1]);
+    const size_t tier_mem_b = size_t(experts) * (block_b[0] + block_b[1]) + max_blk * 4;
+    char * mem = nullptr; check(cudaMallocHost(reinterpret_cast<void **>(&mem), tier_mem_b));
+    HostExpertTier tier(layers, experts, block_b, mem, tier_mem_b,
+                        [&](int l, int e, char * dst) { std::memcpy(dst, packed[size_t(l)][size_t(e)].data(), block_b[size_t(l)]); }, 2);
+    __half * dx = nullptr; __nv_bfloat16 * dy_ref = nullptr; __nv_bfloat16 * dy_scr = nullptr;
+    int * dids = nullptr;
+    check(cudaMalloc(reinterpret_cast<void **>(&dx), size_t(hidden) * sizeof(__half)));
+    check(cudaMalloc(reinterpret_cast<void **>(&dy_ref), size_t(experts) * ff * sizeof(__nv_bfloat16)));
+    check(cudaMalloc(reinterpret_cast<void **>(&dy_scr), size_t(experts) * ff * sizeof(__nv_bfloat16)));
+    check(cudaMalloc(reinterpret_cast<void **>(&dids), size_t(experts) * sizeof(int)));
+    std::vector<__half> hx(static_cast<size_t>(hidden));
+    for (int i = 0; i < hidden; ++i) hx[size_t(i)] = __float2half_rn(0.01f * float((i % 19) - 9));
+    check(cudaMemcpy(dx, hx.data(), size_t(hidden) * sizeof(__half), cudaMemcpyHostToDevice));
+    {
+        // Reference full-bank cache to capture ground-truth gate projection for experts 4..11 on both layers.
+        MixedExpertCache ref_cache(layers, experts, hidden, ff, experts, size_t(256) << 20, payload, nullptr);
+        std::vector<std::vector<uint16_t>> ref_y(2, std::vector<uint16_t>(size_t(experts) * ff));
+        for (int l = 0; l < 2; ++l) {
+            std::vector<int> all_ids(static_cast<size_t>(experts));
+            for (int e = 0; e < experts; ++e) all_ids[size_t(e)] = e;
+            const auto sl = ref_cache.prepare(l, all_ids);
+            ref_cache.wait_misses();
+            check(cudaMemcpy(dids, sl.data(), size_t(experts) * sizeof(int), cudaMemcpyHostToDevice));
+            const auto g = ref_cache.gate();
+            g.fmt->expert_matvec(g, dx, dy_ref, ff, dids, 1, experts, false, nullptr);
+            check(cudaDeviceSynchronize());
+            check(cudaMemcpy(ref_y[size_t(l)].data(), dy_ref, size_t(experts) * ff * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        }
+
+        // Bounded 4-slot bank + 4-slot (2x2 ping-pong) transient scratch on split miss_stream.
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(256) << 20, payload, nullptr);
+        cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+        cache.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true);
+        cache.set_miss_stream(ms);
+        const size_t scr_b = cache.init_transient_scratch(4, max_blk);
+        require(scr_b > 0 && cache.transient_scratch_slots() == 4, "scratch: initialized 4 slots");
+        for (int l = 0; l < 2; ++l) {
+            (void) cache.prepare(l, {0, 1, 2, 3});
+            cache.wait_misses();
+        }
+        const uint64_t ev_before = cache.stats().evictions;
+
+        // Preload experts 4..11 into HostTier RAM, then execute 4 ping-pong waves on layer 0 + 4 waves on layer 1.
+        std::vector<int> cold_ids = {4, 5, 6, 7, 8, 9, 10, 11};
+        for (int l = 0; l < 2; ++l) {
+            HostExpertTier::CpuLaneFetch f_cold{};
+            cache.begin_cpu_lane_fetch(l, cold_ids, f_cold);
+            cache.finish_cpu_lane_fetch(f_cold);
+            const auto & ptrs = f_cold.ptrs;
+            // Null pointer check must throw before mutating transient scratch layout state (L1.2).
+            if (l == 0) {
+                bool null_threw = false;
+                try { (void) cache.stage_transient_scratch(l, {cold_ids[0]}, {nullptr}, 0); }
+                catch (const std::invalid_argument &) { null_threw = true; }
+                require(null_threw, "scratch: null block pointer rejected before layout mutation");
+            }
+            for (size_t w = 0; w < 4; ++w) {
+                const int grp = int(w & 1u);
+                const std::vector<int> we = {cold_ids[2 * w], cold_ids[2 * w + 1]};
+                const std::vector<const char *> wp = {ptrs[2 * w], ptrs[2 * w + 1]};
+                const auto tb = cache.stage_transient_scratch(l, we, wp, grp);
+                cache.wait_transient_scratch(grp);
+                const int hslots[2] = {tb.slot_base, tb.slot_base + 1};
+                check(cudaMemcpyAsync(dids + 2 * w, hslots, 2 * sizeof(int), cudaMemcpyHostToDevice, nullptr));
+                tb.gate.fmt->expert_matvec(tb.gate, dx, dy_scr + (4 + 2 * w) * size_t(ff), ff, dids + 2 * w, 1, 2, false, nullptr);
+                cache.release_transient_scratch(grp);
+            }
+            cache.release_host_tier_pins();
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> got(size_t(experts) * ff);
+            check(cudaMemcpy(got.data(), dy_scr, size_t(experts) * ff * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            for (int e = 4; e < experts; ++e) {
+                require(std::memcmp(got.data() + size_t(e) * ff, ref_y[size_t(l)].data() + size_t(e) * ff,
+                                    size_t(ff) * sizeof(uint16_t)) == 0,
+                        "scratch: bit-exact projection for layer " + std::to_string(l) + " expert " + std::to_string(e));
+            }
+        }
+        require(cache.stats().evictions == ev_before, "scratch: zero VRAM bank evictions across 8 ping-pong waves");
+        cache.set_miss_stream(nullptr);
+        check(cudaStreamDestroy(ms));
+    }
+    check(cudaFree(dids)); check(cudaFree(dy_scr)); check(cudaFree(dy_ref)); check(cudaFree(dx));
+    check(cudaFreeHost(mem));
+}
+
+static void run_promote_async() {
+    int dev = 0, coherent = 0; check(cudaGetDevice(&dev));
+    if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) coherent = 0;
+    if (coherent) return;  // async drip promotion targets discrete PCIe GPUs
+    const int layers = 1, experts = 14, slots = 4, hidden = 256, ff = 256;
+    uint64_t qk = 0, qb = 0; require(gguf_block_layout(GGML_IQ3_S, qk, qb), "promote_async layout");
+    std::mt19937 rng(777);
+    std::vector<std::array<std::vector<char>, 3>> raw(static_cast<size_t>(experts));
+    std::vector<std::vector<char>> packed(static_cast<size_t>(experts));
+    for (int e = 0; e < experts; ++e) {
+        for (int p = 0; p < 3; ++p) {
+            raw[size_t(e)][size_t(p)].resize(size_t(hidden) * ff / qk * qb);
+            for (auto & b : raw[size_t(e)][size_t(p)]) b = char(rng() & 255);
+            for (size_t o = 0; o < raw[size_t(e)][size_t(p)].size(); o += qb) {
+                const auto s = __float2half_rn(0.01f);
+                std::memcpy(raw[size_t(e)][size_t(p)].data() + o, &s, 2);
+            }
+        }
+        std::array<ExpertPayload, 3> pl;
+        for (int p = 0; p < 3; ++p)
+            pl[size_t(p)] = {GGML_IQ3_S, {raw[size_t(e)][size_t(p)].data(), raw[size_t(e)][size_t(p)].size()}};
+        for (const auto & part : repack_expert(pl, hidden, ff, false))
+            packed[size_t(e)].insert(packed[size_t(e)].end(), part.begin(), part.end());
+    }
+    const size_t block = packed[0].size();
+    auto payload = [&](int, int e) {
+        std::array<ExpertPayload, 3> pl;
+        for (int p = 0; p < 3; ++p)
+            pl[size_t(p)] = {GGML_IQ3_S, {raw[size_t(e)][size_t(p)].data(), raw[size_t(e)][size_t(p)].size()}};
+        return pl;
+    };
+    // Use elastic chunks (2 chunks of 5 blocks each) so we can verify immediate detach() after promote_async D2H demotion.
+    const size_t chunk_b = 5u * block;
+    char * c0 = nullptr; char * c1 = nullptr;
+    check(cudaMallocHost(reinterpret_cast<void **>(&c0), chunk_b));
+    check(cudaMallocHost(reinterpret_cast<void **>(&c1), chunk_b));
+    HostExpertTier tier(layers, experts, std::vector<size_t>(1, block), nullptr, 0,
+                        [&](int, int e, char * dst) { std::memcpy(dst, packed[size_t(e)].data(), block); },
+                        2, chunk_b, 2);
+    tier.attach(0, c0);
+    tier.attach(1, c1);
+    __half * dx = nullptr; __nv_bfloat16 * dy_ref = nullptr; __nv_bfloat16 * dy_got = nullptr;
+    int * dids = nullptr;
+    check(cudaMalloc(reinterpret_cast<void **>(&dx), size_t(hidden) * sizeof(__half)));
+    check(cudaMalloc(reinterpret_cast<void **>(&dy_ref), size_t(ff) * sizeof(__nv_bfloat16)));
+    check(cudaMalloc(reinterpret_cast<void **>(&dy_got), size_t(ff) * sizeof(__nv_bfloat16)));
+    check(cudaMalloc(reinterpret_cast<void **>(&dids), sizeof(int)));
+    std::vector<__half> hx(static_cast<size_t>(hidden));
+    for (int i = 0; i < hidden; ++i) hx[size_t(i)] = __float2half_rn(0.01f * float((i % 13) - 6));
+    check(cudaMemcpy(dx, hx.data(), size_t(hidden) * sizeof(__half), cudaMemcpyHostToDevice));
+
+    std::vector<uint16_t> ref_out(static_cast<size_t>(ff));
+    {
+        MixedExpertCache ref(layers, experts, hidden, ff, experts, size_t(128) << 20, payload, nullptr);
+        const auto sl = ref.prepare(0, {8}); ref.wait_misses();
+        check(cudaMemcpy(dids, sl.data(), sizeof(int), cudaMemcpyHostToDevice));
+        const auto g = ref.gate();
+        g.fmt->expert_matvec(g, dx, dy_ref, ff, dids, 1, 1, false, nullptr);
+        check(cudaDeviceSynchronize());
+        check(cudaMemcpy(ref_out.data(), dy_ref, size_t(ff) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    }
+    {
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(128) << 20, payload, nullptr);
+        cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+        cache.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true, /*decode_exclusive=*/true);
+        cache.set_adaptive_heat(true);
+        cache.set_miss_stream(ms);
+        (void) cache.prepare(0, {0, 1, 2, 3});
+        cache.wait_misses();
+        // Preload expert 8 into HostTier RAM so require_in_tier allows async promotion.
+        {
+            HostExpertTier::CpuLaneFetch f8{};
+            cache.begin_cpu_lane_fetch(0, {8}, f8);
+            cache.finish_cpu_lane_fetch(f8);
+            cache.release_host_tier_pins();
+        }
+
+        std::vector<int> async_prom;
+        bool got_async = false;
+        for (int step = 0; step < 30 && !got_async; ++step) {
+            (void) cache.prepare(0, {0, 1, 2});  // keep 0,1,2 hot; let 3 cool
+            const auto eager = cache.plan_cpu_lane_promotions(0, {8}, 1, false, true, 1, true, &async_prom);
+            require(eager.empty(), "promote_async: full bank routes hot candidate to async_prom, not eager");
+            if (!async_prom.empty()) got_async = true;
+        }
+        require(got_async && async_prom.size() == 1 && async_prom[0] == 8,
+                "promote_async: selected hot RAM-resident expert 8");
+        const auto before_res = cache.resident_experts(0);
+        const int issued = cache.promote_async(0, async_prom, false);
+        require(issued == 1, "promote_async: issued 1 background promotion");
+        require(cache.resident(0, 8), "promote_async: expert 8 now resident in VRAM bank");
+        int evicted_id = -1;
+        for (int id : before_res) if (!cache.resident(0, id)) { evicted_id = id; break; }
+        require(evicted_id >= 0, "promote_async: evicted one cold resident");
+
+        // Immediately fetch evicted_id on CPU lane: must synchronize D2H and return exact demoted bytes.
+        HostExpertTier::CpuLaneFetch fetch{};
+        cache.begin_cpu_lane_fetch(0, {evicted_id}, fetch);
+        cache.finish_cpu_lane_fetch(fetch);
+        require(fetch.ptrs.size() == 1 && fetch.ptrs[0] != nullptr, "promote_async: evicted expert demoted to HostTier");
+        require(std::memcmp(fetch.ptrs[0], packed[size_t(evicted_id)].data(), block) == 0,
+                "promote_async: demoted expert bytes match exact packed reference");
+        cache.release_host_tier_pins();
+
+        // Immediately compute with promoted expert 8 on compute stream: prepare() waits on bank->ready.
+        const auto sl = cache.prepare(0, {8});
+        require(cache.last_missed().size() == 1 && cache.last_missed()[0] == 0,
+                "promote_async: expert 8 is a VRAM hit on next prepare");
+        check(cudaMemcpy(dids, sl.data(), sizeof(int), cudaMemcpyHostToDevice));
+        const auto g = cache.gate();
+        g.fmt->expert_matvec(g, dx, dy_got, ff, dids, 1, 1, false, nullptr);
+        check(cudaDeviceSynchronize());
+        std::vector<uint16_t> got_out(static_cast<size_t>(ff));
+        check(cudaMemcpy(got_out.data(), dy_got, size_t(ff) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        require(std::memcmp(got_out.data(), ref_out.data(), size_t(ff) * sizeof(uint16_t)) == 0,
+                "promote_async: promoted expert GPU output matches reference bitwise");
+        // Saturate tier_evs (> 128 events), evict VRAM-duplicate copies from the 10-block HostTier so the next
+        // promote_async must execute a real D2H demotion, then drain and detach chunk 1 WITHOUT any intervening unpin.
+        for (int s = 0; s < 140; ++s) {
+            HostExpertTier::CpuLaneFetch f{};
+            cache.begin_cpu_lane_fetch(0, {8}, f);
+            cache.finish_cpu_lane_fetch(f);
+            cache.release_host_tier_pins();
+        }
+        {
+            // Fill the 10-block HostTier with non-VRAM experts {3..7, 9..13} so no VRAM resident remains in HostTier.
+            HostExpertTier::CpuLaneFetch ffill{};
+            cache.begin_cpu_lane_fetch(0, {3, 4, 5, 6, 7, 9, 10, 11, 12, 13}, ffill);
+            cache.finish_cpu_lane_fetch(ffill);
+            cache.release_host_tier_pins();
+            check(cudaDeviceSynchronize());
+            tier.complete(tier.mark() + 1);
+        }
+        const uint64_t demotes_before = cache.stats().demote_copies;
+        const int issued2 = cache.promote_async(0, {9}, false);
+        require(issued2 == 1, "promote_async: second promotion succeeds after saturating tier_evs");
+        require(cache.stats().demote_copies > demotes_before,
+                "promote_async: second promotion exercised a live D2H demotion");
+        require(cache.quiesce_drip_noexcept(), "promote_async: quiesce_drip_noexcept succeeds");
+        check(cudaDeviceSynchronize());
+        tier.complete(tier.mark() + 1);
+        char * detached = tier.detach(1);  // throws logic_error if promote_async leaked any ordinary pin
+        require(detached == c1, "promote_async: immediate elastic detach succeeds with zero leaked pins");
+        tier.attach(1, detached);
+
+        // Sync prepare() D2H demotion on miss_stream followed immediately by begin_cpu_lane_fetch
+        // must synchronize miss_done before CPU reads the demoted HostTier block.
+        cache.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/true, /*scan_bypass=*/false, /*decode_exclusive=*/false);
+        const auto res_now = cache.resident_experts(0);
+        int victim_cand = res_now.front();
+        (void) cache.prepare(0, {4, 5, 6, 7});  // forces D2H demotion of res_now into HostTier on miss_stream
+        {
+            HostExpertTier::CpuLaneFetch f_dem{};
+            cache.begin_cpu_lane_fetch(0, {victim_cand}, f_dem);
+            cache.finish_cpu_lane_fetch(f_dem);
+            require(f_dem.ptrs.size() == 1 && f_dem.ptrs[0] != nullptr, "demoted block readable immediately");
+            require(std::memcmp(f_dem.ptrs[0], packed[size_t(victim_cand)].data(), block) == 0,
+                    "miss_stream D2H demotion synchronized before CPU read");
+            cache.release_host_tier_pins();
+        }
+        cache.set_miss_stream(nullptr);
+        check(cudaStreamDestroy(ms));
+    }
+    // Empty bank slots > HostTier class capacity must cap eager promotions to available class blocks.
+    {
+        char * tiny = nullptr;
+        check(cudaMallocHost(reinterpret_cast<void **>(&tiny), 2u * block));
+        HostExpertTier tiny_tier(layers, experts, std::vector<size_t>(1, block), tiny, 2u * block,
+                                 [&](int, int e, char * dst) { std::memcpy(dst, packed[size_t(e)].data(), block); }, 1);
+        MixedExpertCache cache(layers, experts, hidden, ff, 6, size_t(128) << 20, payload, nullptr);
+        cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+        cache.set_host_tier(&tiny_tier, /*prefetch=*/false, /*copy_back=*/true, /*scan_bypass=*/false);
+        cache.set_miss_stream(ms);
+        (void) cache.prepare(0, {0});  // builds 6-slot bank with 5 empty slots
+        cache.wait_misses();
+        const auto prom = cache.plan_cpu_lane_promotions(0, {1, 2, 3, 4, 5}, 1, false, true, 1);
+        require(prom.size() == 1, "empty-slot eager promotions capped by tiny HostTier capacity");
+        cache.set_miss_stream(nullptr);
+        check(cudaStreamDestroy(ms));
+        check(cudaFreeHost(tiny));
+    }
+    check(cudaFree(dids)); check(cudaFree(dy_got)); check(cudaFree(dy_ref)); check(cudaFree(dx));
+    check(cudaFreeHost(c0));
+    check(cudaFreeHost(c1));
+}
+
 int main() {
-    try { run(48, 40, false); run(8, 60, true); }
+    try { run(48, 40, false); run(8, 60, true); run(8, 60, true, false); run_scan_bypass(false, true); run_scan_bypass(true, true); run_scan_bypass(false, true, true); run_scan_bypass(false, false); run_cpu_lane_api(); run_transient_scratch(); run_promote_async(); }
     catch (const std::exception & e) { std::fprintf(stderr, "host_tier_cache: FAIL %s\n", e.what()); return 1; }
     std::printf("host_tier_cache: ok\n");
     return 0;

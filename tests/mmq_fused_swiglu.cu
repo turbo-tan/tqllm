@@ -1,6 +1,7 @@
 // MMQ up projection with the SwiGLU fused into its epilogue (mmq_expert_gemm gate / act) must equal the two-step path
 // (up stored as bf16, fn_swiglu_bf16_h_groups over gate and up) bit for bit, on a synthetic IQ4_NL expert bank at the
 // Flash-Next grouping (slot lists, per-assignment input), and leave the act rows of unlisted assignments untouched.
+#include "moe_common.cuh"
 #include "quant_kernels.cuh"
 #include "qwen4exp_kernels.cuh"
 #include <cuda_bf16.h>
@@ -17,17 +18,18 @@
 static void check(cudaError_t x) { if (x != cudaSuccess) throw std::runtime_error(cudaGetErrorString(x)); }
 template <typename T> static T * upload(const std::vector<T> & v) { T * d; check(cudaMalloc(&d, v.size() * sizeof(T))); check(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); return d; }
 
-static bool run_case(int fmt, int K, int ROWS, int SLOTS, int A) {
+static bool run_case(int fmt, int K, int ROWS, int SLOTS, int A, float clamp = 0.f) {
     const int NB = K / 32;
-    std::mt19937 rng(7); std::uniform_int_distribution<int> nib(0, 255); std::normal_distribution<float> nd(0.f, 1.f);
+    std::mt19937 rng(clamp > 0.f ? 19 : 7); std::uniform_int_distribution<int> nib(0, 255); std::normal_distribution<float> nd(0.f, 1.f);
     // tqLLM IQ4_NL bank: per expert [ROWS][NB] blocks of 16 nibble bytes (natural order) + a half scale per block
     const bool iq3s = fmt == 4;
     std::vector<uint8_t> codes(size_t(SLOTS) * ROWS * NB * (iq3s ? 12 : 16)); for (auto & b : codes) b = uint8_t(nib(rng));
     std::vector<uint8_t> aux(iq3s ? size_t(SLOTS) * ROWS * (K / 256) * 16 : size_t(SLOTS) * ROWS * NB * 2);
     if (iq3s) for (size_t i = 0; i < aux.size(); i += 16) { const __half d = __float2half(0.002f + 0.01f * std::abs(nd(rng))); std::memcpy(&aux[i], &d, 2); for (int j = 2; j < 16; ++j) aux[i + j] = uint8_t(nib(rng)); }
     else for (size_t i = 0; i < aux.size(); i += 2) { const __half d = __float2half(0.01f + 0.05f * std::abs(nd(rng))); std::memcpy(&aux[i], &d, 2); }
-    std::vector<__half> x(size_t(A) * K); for (auto & v : x) v = __float2half(nd(rng));
-    std::vector<__nv_bfloat16> gate(size_t(A) * ROWS); for (auto & g : gate) g = __float2bfloat16(2.f * nd(rng));
+    const float x_scale = clamp > 0.f ? 3.f : 1.f, g_scale = clamp > 0.f ? 6.f : 2.f;
+    std::vector<__half> x(size_t(A) * K); for (auto & v : x) v = __float2half(x_scale * nd(rng));
+    std::vector<__nv_bfloat16> gate(size_t(A) * ROWS); for (auto & g : gate) g = __float2bfloat16(g_scale * nd(rng));
     // slot lists: an uneven subset of the assignments, one slot empty
     std::vector<std::vector<int>> lists(SLOTS);
     for (int a = 0; a < A; ++a) if (rng() % 4) { const int s = int(rng() % SLOTS); if (s != 1) lists[size_t(s)].push_back(a); }
@@ -44,11 +46,12 @@ static bool run_case(int fmt, int K, int ROWS, int SLOTS, int A) {
     check(cudaMalloc(&dup, size_t(A) * ROWS * 2)); check(cudaMalloc(&act_ref, size_t(A) * ROWS * 2)); check(cudaMalloc(&act_fused, size_t(A) * ROWS * 2));
     check(cudaMemset(dup, 0, size_t(A) * ROWS * 2)); check(cudaMemset(act_ref, 0x7b, size_t(A) * ROWS * 2)); check(cudaMemset(act_fused, 0x7b, size_t(A) * ROWS * 2));
     if (!tqllm_cuda::mmq_supports(fmt, K)) { std::printf("fmt %d unsupported here\n", fmt); return true; }
-    // two steps: up -> bf16, then the grouped swiglu
+    // two steps: up -> bf16, then the grouped / clamped swiglu
     bool ok = tqllm_cuda::mmq_expert_gemm(fmt, dcodes, dscales, false, ROWS, K, dcounts, counts.data(), dgroups, cap, SLOTS, 1, yq, A, dup, tiles, ntiles, nullptr);
-    tqllm_cuda::fn_swiglu_bf16_h_groups(dgate, dup, act_ref, dcounts, dgroups, SLOTS, cap, ROWS, nullptr);
+    if (clamp > 1e-6f) tqllm_cuda::moe_common::swiglu_clamp_bf16(dgate, dup, act_ref, A * ROWS, clamp, nullptr);
+    else tqllm_cuda::fn_swiglu_bf16_h_groups(dgate, dup, act_ref, dcounts, dgroups, SLOTS, cap, ROWS, nullptr);
     // one launch: the epilogue reads the gate and writes the activation
-    ok = ok && tqllm_cuda::mmq_expert_gemm(fmt, dcodes, dscales, false, ROWS, K, dcounts, counts.data(), dgroups, cap, SLOTS, 1, yq, A, dup, tiles, ntiles, nullptr, dgate, act_fused);
+    ok = ok && tqllm_cuda::mmq_expert_gemm(fmt, dcodes, dscales, false, ROWS, K, dcounts, counts.data(), dgroups, cap, SLOTS, 1, yq, A, dup, tiles, ntiles, nullptr, dgate, act_fused, 0, clamp);
     check(cudaDeviceSynchronize());
     if (!ok) { std::printf("fmt %d: gemm refused\n", fmt); return false; }
     std::vector<uint16_t> r(size_t(A) * ROWS), f(r.size()), u(r.size());
@@ -73,7 +76,9 @@ static bool run_case(int fmt, int K, int ROWS, int SLOTS, int A) {
 }
 int main() {
     bool pass = run_case(14, 256, 64, 3, 200);          // IQ4_NL, small
+    pass = run_case(14, 256, 64, 3, 200, 7.0f) && pass; // IQ4_NL, clamped SwiGLU (DS41 limit=7.0)
     pass = run_case(4, 2560, 640, 48, 2000) && pass;    // IQ3_S at the Flash-Next gate/up shape (k = hidden, ff rows, a staging group)
+    pass = run_case(4, 2560, 640, 48, 2000, 7.0f) && pass;  // IQ3_S clamped SwiGLU
     pass = run_case(4, 640, 2560, 48, 2000) && pass;    // IQ3_S down shape
     pass = run_case(14, 640, 2560, 48, 2000) && pass;   // IQ4_NL down shape (Flash-Next IQ4_XS file: ffn_down_exps IQ4_NL [640])
     std::printf(pass ? "MMQ_FUSED_SWIGLU PASS\n" : "MMQ_FUSED_SWIGLU FAIL\n");

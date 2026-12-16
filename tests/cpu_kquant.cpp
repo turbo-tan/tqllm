@@ -111,6 +111,63 @@ int main() {
         std::printf("NVFP4 %d cols: max |kq - fp32 dot| %.3g of %.3g (%.2f %%)\n", C, worst, scale, 100 * worst / scale);
         if (worst > 0.02 * scale) { std::fprintf(stderr, "FAIL NVFP4 %d cols: error over 2 %%\n", C); ++failures; }
     }
+    // MXFP4 (type 39, DSpark routed experts): block 32 and 256, AVX2 == portable bit for bit, kq_matmul m=1..6 == kq_matvec
+    for (int C : {5120, 2304, 64}) {
+        const int R = 48;
+        const int64_t rb = tqllm::cpu::kq_row_bytes(39, C);
+        std::vector<uint8_t> W(size_t(rb * R));
+        for (auto & b : W) b = uint8_t(rng());
+        for (int64_t blk = 0; blk < int64_t(W.size()) / 17; ++blk)
+            W[size_t(blk * 17)] = uint8_t(124 + rng() % 8);  // E8M0 scales 2^-4 .. 2^3
+        for (int ablk : {32, 256}) {
+            if (C < ablk) continue;
+            std::vector<float> x(static_cast<size_t>(C)), wrow(static_cast<size_t>(C)), fast(R), ref(R);
+            std::normal_distribution<float> nd(0.f, 1.f);
+            for (auto & v : x) v = nd(rng);
+            tqllm::cpu::Xq xq;
+            tqllm::cpu::quantize_x(x.data(), C, xq, ablk);
+            tqllm::cpu::kq_matvec(39, W.data(), C, xq, 0, R, fast.data());
+            tqllm::cpu::kq_matvec_scalar(39, W.data(), C, xq, 0, R, ref.data());
+            if (std::memcmp(fast.data(), ref.data(), size_t(R) * 4)) {
+                std::fprintf(stderr, "FAIL MXFP4 %d cols blk=%d: avx2 != scalar\n", C, ablk); ++failures;
+            }
+            double worst = 0, scale = 0;
+            for (int r = 0; r < R; ++r) {
+                tqllm::dequantize_host(39, W.data() + r * rb, wrow.data(), C);
+                double exact = 0;
+                for (int c = 0; c < C; ++c) exact += double(wrow[size_t(c)]) * x[size_t(c)];
+                worst = std::max(worst, std::fabs(double(fast[size_t(r)]) - exact));
+                scale = std::max(scale, std::fabs(exact));
+            }
+            const double bar = (ablk == 32 ? 0.015 : 0.025) * std::max(scale, 1e-9);
+            if (worst > bar) {
+                std::fprintf(stderr, "FAIL MXFP4 %d cols blk=%d: error %.3f %%\n", C, ablk, 100 * worst / std::max(scale, 1e-9));
+                ++failures;
+            }
+            for (int M : {1, 2, 3, 4, 5, 6}) {
+                std::vector<tqllm::cpu::Xq> xs(static_cast<size_t>(M));
+                std::vector<std::vector<float>> ym(static_cast<size_t>(M), std::vector<float>(R)),
+                    yv(static_cast<size_t>(M), std::vector<float>(R));
+                std::vector<const tqllm::cpu::Xq *> xp;
+                std::vector<float *> yp;
+                for (int j = 0; j < M; ++j) {
+                    std::vector<float> xv(static_cast<size_t>(C));
+                    for (auto & v : xv) v = nd(rng);
+                    tqllm::cpu::quantize_x(xv.data(), C, xs[size_t(j)], ablk);
+                    xp.push_back(&xs[size_t(j)]);
+                    yp.push_back(ym[size_t(j)].data());
+                    tqllm::cpu::kq_matvec(39, W.data(), C, xs[size_t(j)], 0, R, yv[size_t(j)].data());
+                }
+                tqllm::cpu::kq_matmul(39, W.data(), C, xp.data(), M, 0, R, yp.data());
+                for (int j = 0; j < M; ++j) {
+                    if (std::memcmp(ym[size_t(j)].data(), yv[size_t(j)].data(), size_t(R) * 4)) {
+                        std::fprintf(stderr, "FAIL MXFP4 %d cols blk=%d M=%d tok=%d: matmul != matvec\n", C, ablk, M, j);
+                        ++failures;
+                    }
+                }
+            }
+        }
+    }
     {   // Q8_0 experts: signed extrema and an incomplete 256-value activation block.
         constexpr int cols = 1152, rows = 11;
         const auto rb = tqllm::cpu::kq_row_bytes(8, cols);
@@ -251,6 +308,100 @@ int main() {
         }
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / 50;
         std::printf("K4/K5 expert (pinned layout), one thread: %.0f us (%.1f GB/s)\n", s * 1e6, double(gu.size() + ga.size() + dn.size() + da.size()) / s / 1e9);
+    }
+    {  // Split bank layouts kMxfp4Split and kQ8e match raw kMXFP4 and kQ8 bit-for-bit across scalar, AVX2, and m = 1..7
+        constexpr int R = 48, C = 512, r0 = 5, r1 = 41, M = 7;
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<tqllm::cpu::Xq> xs(M);
+        std::vector<const tqllm::cpu::Xq *> xp(M);
+        for (int j = 0; j < M; ++j) {
+            std::vector<float> x(C);
+            for (auto & v : x) v = nd(rng);
+            tqllm::cpu::quantize_x(x.data(), C, xs[size_t(j)], 32);
+            xp[size_t(j)] = &xs[size_t(j)];
+        }
+        // kMxfp4Split vs kMXFP4 (39)
+        {
+            const int nb = R * (C / 32);
+            std::vector<uint8_t> raw(size_t(nb) * 17u), w(size_t(nb) * 16u), aux(static_cast<size_t>(nb), 0);
+            for (int b = 0; b < nb; ++b) {
+                raw[size_t(b) * 17u] = uint8_t(118 + rng() % 14);
+                aux[size_t(b)] = raw[size_t(b) * 17u];
+                for (int k = 0; k < 16; ++k) {
+                    const uint8_t q = uint8_t(rng());
+                    raw[size_t(b) * 17u + 1u + size_t(k)] = q;
+                    w[size_t(b) * 16u + size_t(k)] = q;
+                }
+            }
+            for (int m = 1; m <= M; ++m) {
+                std::vector<std::vector<float>> yr(size_t(m), std::vector<float>(size_t(r1 - r0)));
+                std::vector<std::vector<float>> ys(size_t(m), std::vector<float>(size_t(r1 - r0)));
+                std::vector<float *> yrp(static_cast<size_t>(m), nullptr), ysp(static_cast<size_t>(m), nullptr);
+                for (int j = 0; j < m; ++j) { yrp[size_t(j)] = yr[size_t(j)].data(); ysp[size_t(j)] = ys[size_t(j)].data(); }
+                tqllm::cpu::kq_matmul(39, raw.data(), nullptr, C, xp.data(), m, r0, r1, yrp.data());
+                tqllm::cpu::kq_matmul(tqllm::cpu::kMxfp4Split, w.data(), aux.data(), C, xp.data(), m, r0, r1, ysp.data());
+                for (int j = 0; j < m; ++j)
+                    if (std::memcmp(yr[size_t(j)].data(), ys[size_t(j)].data(), size_t(r1 - r0) * 4u) != 0) {
+                        std::fprintf(stderr, "FAIL kMxfp4Split m=%d tok=%d differs from MXFP4\n", m, j);
+                        ++failures;
+                    }
+            }
+            std::vector<float> s_raw(size_t(r1 - r0)), s_sp(size_t(r1 - r0));
+            tqllm::cpu::kq_matvec_scalar(39, raw.data(), nullptr, C, xs[0], r0, r1, s_raw.data());
+            tqllm::cpu::kq_matvec_scalar(tqllm::cpu::kMxfp4Split, w.data(), aux.data(), C, xs[0], r0, r1, s_sp.data());
+            if (std::memcmp(s_raw.data(), s_sp.data(), s_raw.size() * 4u) != 0) {
+                std::fprintf(stderr, "FAIL kMxfp4Split scalar differs from MXFP4 scalar\n");
+                ++failures;
+            }
+            bool threw = false;
+            try {
+                float * yp0 = s_sp.data();
+                tqllm::cpu::kq_matmul(tqllm::cpu::kMxfp4Split, w.data(), nullptr, C, xp.data(), 1, r0, r1, &yp0);
+            } catch (const std::invalid_argument &) { threw = true; }
+            if (!threw) { std::fprintf(stderr, "FAIL kMxfp4Split null aux did not throw\n"); ++failures; }
+        }
+        // kQ8e vs Q8_0 (8)
+        {
+            const int nb = R * (C / 32);
+            std::vector<uint8_t> raw(size_t(nb) * 34u), w(size_t(nb) * 32u), aux(size_t(nb) * 2u);
+            for (int b = 0; b < nb; ++b) {
+                const uint16_t d = uint16_t(0x1800 + rng() % 0x0800);
+                std::memcpy(raw.data() + size_t(b) * 34u, &d, 2);
+                std::memcpy(aux.data() + size_t(b) * 2u, &d, 2);
+                for (int k = 0; k < 32; ++k) {
+                    const uint8_t q = uint8_t(rng());
+                    raw[size_t(b) * 34u + 2u + size_t(k)] = q;
+                    w[size_t(b) * 32u + size_t(k)] = q;
+                }
+            }
+            for (int m = 1; m <= M; ++m) {
+                std::vector<std::vector<float>> yr(size_t(m), std::vector<float>(size_t(r1 - r0)));
+                std::vector<std::vector<float>> ys(size_t(m), std::vector<float>(size_t(r1 - r0)));
+                std::vector<float *> yrp(static_cast<size_t>(m), nullptr), ysp(static_cast<size_t>(m), nullptr);
+                for (int j = 0; j < m; ++j) { yrp[size_t(j)] = yr[size_t(j)].data(); ysp[size_t(j)] = ys[size_t(j)].data(); }
+                tqllm::cpu::kq_matmul(8, raw.data(), nullptr, C, xp.data(), m, r0, r1, yrp.data());
+                tqllm::cpu::kq_matmul(tqllm::cpu::kQ8e, w.data(), aux.data(), C, xp.data(), m, r0, r1, ysp.data());
+                for (int j = 0; j < m; ++j)
+                    if (std::memcmp(yr[size_t(j)].data(), ys[size_t(j)].data(), size_t(r1 - r0) * 4u) != 0) {
+                        std::fprintf(stderr, "FAIL kQ8e m=%d tok=%d differs from Q8_0\n", m, j);
+                        ++failures;
+                    }
+            }
+            std::vector<float> s_raw(size_t(r1 - r0)), s_sp(size_t(r1 - r0));
+            tqllm::cpu::kq_matvec_scalar(8, raw.data(), nullptr, C, xs[0], r0, r1, s_raw.data());
+            tqllm::cpu::kq_matvec_scalar(tqllm::cpu::kQ8e, w.data(), aux.data(), C, xs[0], r0, r1, s_sp.data());
+            if (std::memcmp(s_raw.data(), s_sp.data(), s_raw.size() * 4u) != 0) {
+                std::fprintf(stderr, "FAIL kQ8e scalar differs from Q8_0 scalar\n");
+                ++failures;
+            }
+            bool threw = false;
+            try {
+                float * yp0 = s_sp.data();
+                tqllm::cpu::kq_matmul(tqllm::cpu::kQ8e, w.data(), nullptr, C, xp.data(), 1, r0, r1, &yp0);
+            } catch (const std::invalid_argument &) { threw = true; }
+            if (!threw) { std::fprintf(stderr, "FAIL kQ8e null aux did not throw\n"); ++failures; }
+        }
+        std::puts("kMxfp4Split & kQ8e split bank layouts: bit-identical across m=1..7");
     }
     if (failures) return 1;
     std::puts("cpu_kquant: ok");

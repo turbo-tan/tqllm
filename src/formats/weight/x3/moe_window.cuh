@@ -11,7 +11,7 @@ namespace x3 {
 
 // Single thread: parts in (token, slot) order, so each list's item order is fixed for a given routing.
 static __global__ void xw_moe_build(const int* __restrict__ ids, int count, int topk, bool per_slot_input,
-                                    const XwExpert* __restrict__ bank, int rows, int cols, int kparts, int ncodec,
+                                    XwBank bank, int rows, int cols, int kparts, int ncodec,
                                     const half* __restrict__ x, half* A, float* P, XwMoeList* lists) {
     if (threadIdx.x != 0) return;
     for (int c = 0; c < ncodec; ++c) {
@@ -20,7 +20,7 @@ static __global__ void xw_moe_build(const int* __restrict__ ids, int count, int 
     const int items = (rows / XwGeom::COLS) * kparts;
     for (int i = 0; i < count; ++i) {
         if (ids[i] < 0) continue;   // id -1: another launch's assignment (hot / cold, hit / miss lists): nothing written
-        const XwExpert& e = bank[ids[i]];
+        const XwExpert e = bank[ids[i]];
         XwMoeList& L = lists[e.codec];
         XwPart& p = L.p[L.count++];
         p.B = e.B; p.suh = e.suh; p.svh = e.svh;
@@ -59,14 +59,13 @@ struct XwDedupPlan {
     int groups;
 };
 
-// bank1 == nullptr: one bank (the down projection), one part per distinct expert. With a pair, gate and up append two
-// parts per expert to the codec lists (the same codec for both whenever the banks are pairable), so a part's slot
+// Pair == false: one bank (the down projection), one part per distinct expert. With Pair == true, gate and up append
+// two parts per expert to the codec lists (the same codec for both whenever the banks are pairable), so a part's slot
 // counts both halves of every earlier expert. Everything below is shared-memory ALU over at most 64 slots.
+template <bool Pair>
 __device__ __forceinline__ void xw_dedup_plan(const int* __restrict__ ids, int n, int topk,
-                                              const XwExpert* __restrict__ bank0, const XwExpert* __restrict__ bank1,
-                                              XwDedupPlan& pl) {
+                                              XwBank bank0, XwBank bank1, XwDedupPlan& pl) {
     const int t = threadIdx.x, slots = n * topk;
-    const bool pair = bank1 != nullptr;
     if (t < slots) pl.ids[t] = ids[t];
     __syncthreads();
     if (t < slots) {
@@ -83,7 +82,8 @@ __device__ __forceinline__ void xw_dedup_plan(const int* __restrict__ ids, int n
             if (pl.first[s]) { if (pl.ids[s] == e) seen = rank; ++rank; }
         pl.u[t] = pl.first[t] ? rank : seen;
         pl.codec0[t] = e < 0 ? -1 : bank0[e].codec;
-        pl.codec1[t] = e < 0 ? -1 : pair ? bank1[e].codec : pl.codec0[t];
+        if constexpr (Pair) pl.codec1[t] = e < 0 ? -1 : bank1[e].codec;
+        else pl.codec1[t] = pl.codec0[t];
     }
     __syncthreads();
     if (t < slots) {
@@ -91,11 +91,11 @@ __device__ __forceinline__ void xw_dedup_plan(const int* __restrict__ ids, int n
         int p0 = 0, p1 = 0;
         for (int s = 0; s < t; ++s) {
             if (!pl.first[s]) continue;
-            p0 += (pl.codec0[s] == c0) + (pair && pl.codec1[s] == c0);
-            p1 += (pl.codec1[s] == c1) + (pair && pl.codec0[s] == c1);
+            p0 += (pl.codec0[s] == c0) + (Pair && pl.codec1[s] == c0);
+            p1 += (pl.codec1[s] == c1) + (Pair && pl.codec0[s] == c1);
         }
         // the up part of a pair follows the gate part of the same expert in the list when they share a codec
-        pl.pos0[t] = p0; pl.pos1[t] = p1 + (pair && c0 == c1);
+        pl.pos0[t] = p0; pl.pos1[t] = p1 + (Pair && c0 == c1);
     }
     for (int i = t; i < XW_MOE_MAX_PARTS * n; i += XW_DEDUP_THREADS) pl.aindex[i] = -1;
     __syncthreads();
@@ -108,11 +108,11 @@ __device__ __forceinline__ void xw_dedup_plan(const int* __restrict__ ids, int n
     __syncthreads();
 }
 
-static __global__ void xw_moe_build_dedup(const int* __restrict__ ids, int n, int topk, const XwExpert* __restrict__ bank,
+static __global__ void xw_moe_build_dedup(const int* __restrict__ ids, int n, int topk, XwBank bank,
                                           int rows, int cols, int kparts, int ncodec, const half* __restrict__ x,
                                           bool per_slot_input, half* A, float* P, int* aindex, XwMoeList* lists) {
     __shared__ XwDedupPlan pl;
-    xw_dedup_plan(ids, n, topk, bank, nullptr, pl);
+    xw_dedup_plan<false>(ids, n, topk, bank, bank, pl);
     const int slots = n * topk, items = (rows / XwGeom::COLS) * kparts;
     for (int c = threadIdx.x; c < ncodec; c += XW_DEDUP_THREADS) {
         int cnt = 0;
@@ -121,7 +121,7 @@ static __global__ void xw_moe_build_dedup(const int* __restrict__ ids, int n, in
     }
     if (threadIdx.x < slots && pl.first[threadIdx.x]) {
         const int u = pl.u[threadIdx.x], pos = pl.pos0[threadIdx.x];
-        const XwExpert& ex = bank[pl.ids[threadIdx.x]];
+        const XwExpert ex = bank[pl.ids[threadIdx.x]];
         XwPart& p = lists[pl.codec0[threadIdx.x]].p[pos];
         p.B = ex.B; p.suh = ex.suh; p.svh = ex.svh;
         p.rows = rows; p.kparts = kparts; p.item0 = pos * items;
@@ -140,7 +140,7 @@ static __global__ void xw_moe_build_dedup(const int* __restrict__ ids, int n, in
 // (up_base = yb - ya in elements). The A / P slots of a pair are adjacent (2i + m). Bit-identical to two calls: every
 // part keeps its own items, k split and partials, and the out launch sums each part's own P.
 static __global__ void xw_moe_build2(const int* __restrict__ ids, int count, int topk,
-                                     const XwExpert* __restrict__ bankA, const XwExpert* __restrict__ bankB,
+                                     XwBank bankA, XwBank bankB,
                                      int rows, int cols, int kparts, int ncodec, const half* __restrict__ x, int up_base,
                                      half* A, float* P, XwMoeList* lists) {
     if (threadIdx.x != 0) return;
@@ -151,7 +151,7 @@ static __global__ void xw_moe_build2(const int* __restrict__ ids, int count, int
     for (int i = 0; i < count; ++i) {
         if (ids[i] < 0) continue;   // id -1: nothing written
         for (int m = 0; m < 2; ++m) {
-            const XwExpert& e = (m ? bankB : bankA)[ids[i]];
+            const XwExpert e = (m ? bankB : bankA)[ids[i]];
             XwMoeList& L = lists[e.codec];
             XwPart& p = L.p[L.count++];
             p.B = e.B; p.suh = e.suh; p.svh = e.svh;
@@ -168,11 +168,11 @@ static __global__ void xw_moe_build2(const int* __restrict__ ids, int count, int
 // The same pair for a verify block: one part per (distinct expert, matrix) with all n columns. Gate and up read x
 // [n][cols] directly (never a staged input), so the pair shares one aindex row and writes the two halves of y.
 static __global__ void xw_moe_build_dedup2(const int* __restrict__ ids, int n, int topk,
-                                           const XwExpert* __restrict__ bankA, const XwExpert* __restrict__ bankB,
+                                           XwBank bankA, XwBank bankB,
                                            int rows, int cols, int kparts, int ncodec, const half* __restrict__ x,
                                            int up_base, half* A, float* P, int* aindex, XwMoeList* lists) {
     __shared__ XwDedupPlan pl;
-    xw_dedup_plan(ids, n, topk, bankA, bankB, pl);
+    xw_dedup_plan<true>(ids, n, topk, bankA, bankB, pl);
     const int slots = n * topk, items = (rows / XwGeom::COLS) * kparts;
     for (int c = threadIdx.x; c < ncodec; c += XW_DEDUP_THREADS) {
         int cnt = 0;
@@ -184,7 +184,7 @@ static __global__ void xw_moe_build_dedup2(const int* __restrict__ ids, int n, i
         const int e = pl.ids[threadIdx.x], u = pl.u[threadIdx.x];
         for (int m = 0; m < 2; ++m) {
             const int pos = (m ? pl.pos1[threadIdx.x] : pl.pos0[threadIdx.x]);
-            const XwExpert& w = (m ? bankB : bankA)[e];
+            const XwExpert w = (m ? bankB : bankA)[e];
             XwPart& p = lists[(m ? pl.codec1[threadIdx.x] : pl.codec0[threadIdx.x])].p[pos];
             p.B = w.B; p.suh = w.suh; p.svh = w.svh;
             p.rows = rows; p.kparts = kparts; p.item0 = pos * items; p.out_off = (m ? up_base : 0);
@@ -267,24 +267,14 @@ __global__ __launch_bounds__(XwGeom::THREADS) void xw_moe_gemv(const XwMoeList* 
 
 template <class Codec, int NB>
 void xw_moe_gemv_launch(const XwMoeList* L, int items, size_t smem, cudaStream_t s) {
-    static const int sms = [] {
-        int v = 1;
-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, 0);
-        return max(1, v);
-    }();
-    static size_t attr_for = 0;
-    if (smem > attr_for) {   // the launch's own stage: the 192-slice item is above the 48 KB default
+    const int dev = xw_current_device();
+    static size_t attr_for[kXwMaxDevices] = {};
+    if (smem > attr_for[dev]) {   // the launch's own stage: the 192-slice item is above the 48 KB default
         tqllm_dev::set_dyn_smem(xw_moe_gemv<Codec, NB>, int(smem), "xw_moe_gemv<Codec, NB>");
-        attr_for = smem;
+        attr_for[dev] = smem;
     }
-    static size_t last_smem = 0;
-    static int resident = 0;
-    if (smem != last_smem) {   // the resident grid for this launch's shared memory, as the prompt lists do
-        int b = 1;
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, xw_moe_gemv<Codec, NB>, XwGeom::THREADS, smem);
-        resident = max(1, b) * sms;
-        last_smem = smem;
-    }
+    static XwOccCache occ[kXwMaxDevices];
+    const int resident = occ[dev].resident(xw_moe_gemv<Codec, NB>, smem, xw_device_sms(dev));
     xw_moe_gemv<Codec, NB><<<min(items, resident), XwGeom::THREADS, smem, s>>>(L);
 }
 
@@ -338,10 +328,6 @@ static __global__ void xw_pmoe_out(const XwMoeList* __restrict__ Lg, __nv_bfloat
 // decode path's 4 tiles x 2 batch halves per warp) and every warp runs the item's whole k range, so one staged A slice
 // feeds 512 columns (the decode geometry splits k across the warps and feeds 64; there the 49 KB A stage outweighed the
 // 24 KB of K4 weights it served). No cross-warp reduction: each warp writes its columns' partial sums.
-struct XwOnePart {
-    XwPart p[1];
-    int count, cols, n;
-};
 template <class Codec>
 __device__ __forceinline__ void xw_pmoe_item(const XwPart& P, int cols, int n, int item) {
     using G = XwGeom;
@@ -475,21 +461,15 @@ __global__ __launch_bounds__(XwGeom::THREADS) void xw_pmoe_gemv(const XwMoeList*
 template <class Codec>
 void xw_pmoe_gemv_launch(const XwMoeList* L, int items, size_t smem, cudaStream_t s) {
     // the resident grid for this launch's shared memory (49 KB at MiniMax's 96-slice items: two blocks per SM)
-    static const int sms = [] {
+    const int dev = xw_current_device();
+    static bool attr_set[kXwMaxDevices] = {};
+    if (!attr_set[dev]) {
         const size_t most = size_t(XW_MAX_N) * xw_a_stride(XW_MAX_ITEM_SLICES) * 4;
         tqllm_dev::set_dyn_smem(xw_pmoe_gemv<Codec>, int(most), "xw_pmoe_gemv<Codec>");
-        int v = 1;
-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, 0);
-        return v;
-    }();
-    static size_t last_smem = 0;
-    static int resident = 0;
-    if (smem != last_smem) {
-        int b = 1;
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, xw_pmoe_gemv<Codec>, XwGeom::THREADS, smem);
-        resident = max(1, b) * sms;
-        last_smem = smem;
+        attr_set[dev] = true;
     }
+    static XwOccCache occ[kXwMaxDevices];
+    const int resident = occ[dev].resident(xw_pmoe_gemv<Codec>, smem, xw_device_sms(dev));
     xw_pmoe_gemv<Codec><<<min(items, resident), XwGeom::THREADS, smem, s>>>(L);
 }
 
@@ -511,12 +491,6 @@ static __global__ void xw_moe_gather(const half* __restrict__ x, const int* __re
     const int a = group[r], src = per_slot_input ? a : a / topk;
     for (int c = (blockIdx.x * blockDim.x + threadIdx.x) * 8; c < cols; c += gridDim.x * blockDim.x * 8)
         *reinterpret_cast<uint4*>(out + (size_t) r * cols + c) = *reinterpret_cast<const uint4*>(x + (size_t) src * cols + c);
-}
-static __global__ void xw_moe_scatter_bf16(const __nv_bfloat16* __restrict__ in, const int* __restrict__ group, int rows,
-                                           __nv_bfloat16* __restrict__ y) {
-    const int r = blockIdx.y, a = group[r];
-    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < rows; c += gridDim.x * blockDim.x)
-        y[(size_t) a * rows + c] = in[(size_t) r * rows + c];
 }
 static __global__ void xw_moe_scatter(const float* __restrict__ in, const int* __restrict__ group, int rows,
                                       __nv_bfloat16* __restrict__ y) {

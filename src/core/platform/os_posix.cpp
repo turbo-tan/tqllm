@@ -1,11 +1,14 @@
 #include "os_file.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -21,6 +24,7 @@ size_t page_size() {
     return p > 0 ? size_t(p) : 4096;
 }
 size_t physical_ram_bytes() { return size_t(sysconf(_SC_PHYS_PAGES)) * page_size(); }
+size_t available_ram_bytes() { return 0; }  // Linux reads MemAvailable + cgroup limits in device_free.hpp
 
 struct MappedFile::Impl { int fd = -1; };
 
@@ -69,11 +73,27 @@ void MappedFile::advise_random(size_t offset, size_t bytes) const noexcept { adv
 void MappedFile::prefetch(size_t offset, size_t bytes) const noexcept { advise_range(data_, size_, offset, bytes, MADV_WILLNEED); }
 void MappedFile::advise_willneed(size_t offset, size_t bytes) const noexcept { prefetch(offset, bytes); }
 
-struct ReadFile::Impl { int fd = -1; };
+struct ReadFile::Impl {
+    int fd = -1;
+#if defined(__linux__) && defined(O_DIRECT)
+    std::string path;
+    mutable std::once_flag direct_once;
+    mutable std::atomic<int> direct_fd{-1};
+#endif
+};
 ReadFile::ReadFile(const std::string & path) : impl_(std::make_unique<Impl>()) {
     impl_->fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+#if defined(__linux__) && defined(O_DIRECT)
+    impl_->path = path;
+#endif
 }
-ReadFile::~ReadFile() { if (impl_->fd >= 0) close(impl_->fd); }
+ReadFile::~ReadFile() {
+#if defined(__linux__) && defined(O_DIRECT)
+    const int dfd = impl_->direct_fd.load(std::memory_order_relaxed);
+    if (dfd >= 0) close(dfd);
+#endif
+    if (impl_->fd >= 0) close(impl_->fd);
+}
 bool ReadFile::ok() const { return impl_->fd >= 0; }
 int64_t ReadFile::read_at(void * dst, size_t bytes, uint64_t offset) const {
     auto * out = static_cast<char *>(dst);
@@ -88,6 +108,109 @@ int64_t ReadFile::read_at(void * dst, size_t bytes, uint64_t offset) const {
         done += size_t(r);
     }
     return int64_t(done);
+}
+int64_t ReadFile::read_direct_at(void * dst, size_t bytes, uint64_t offset) const {
+    if (!ok()) return -1;
+    if (!bytes) return 0;
+    auto fallback = [&](char * out, size_t rem, uint64_t off) -> int64_t {
+        const int64_t got = read_at(out, rem, off);
+        if (got > 0) {
+            const uint64_t page = uint64_t(page_size());
+            const uint64_t start = (off + page - 1) / page * page;
+            const uint64_t stop = (off + uint64_t(got)) / page * page;
+            if (stop > start) (void) drop_cache(start, stop - start);
+        }
+        return got;
+    };
+#if defined(__linux__) && defined(O_DIRECT)
+    std::call_once(impl_->direct_once, [&] {
+        const int dfd = open(impl_->path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+        if (dfd < 0) return;
+        struct stat st0{}, st1{};
+        if (fstat(impl_->fd, &st0) == 0 && fstat(dfd, &st1) == 0 &&
+            st0.st_dev == st1.st_dev && st0.st_ino == st1.st_ino) {
+            impl_->direct_fd.store(dfd, std::memory_order_release);
+        } else {
+            close(dfd);
+        }
+    });
+    const int dfd = impl_->direct_fd.load(std::memory_order_acquire);
+    if (dfd >= 0) {
+        constexpr size_t kAlign = 4096;
+        constexpr size_t kChunk = size_t(8) << 20;
+        auto * out = static_cast<char *>(dst);
+        // Zero-copy fast path when file offset, length, and destination pointer are 4 KiB-aligned.
+        if ((offset & (kAlign - 1)) == 0 && (bytes & (kAlign - 1)) == 0 &&
+            (reinterpret_cast<uintptr_t>(out) & (kAlign - 1)) == 0) {
+            size_t done = 0;
+            bool need_fallback = false;
+            while (done < bytes) {
+                const ssize_t r = pread(dfd, out + done, bytes - done, off_t(offset + done));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EINVAL) { need_fallback = true; break; }
+                    return -1;
+                }
+                if (r == 0) break;
+                done += size_t(r);
+                if ((done & (kAlign - 1)) != 0) break;  // short read at EOF
+            }
+            if (!need_fallback) return int64_t(done);
+            const int64_t tail = fallback(out + done, bytes - done, offset + done);
+            return tail < 0 ? -1 : int64_t(done) + tail;
+        }
+        struct DirectBounce {
+            char * buf = nullptr;
+            size_t cap = 0;
+            ~DirectBounce() noexcept { std::free(buf); }
+            char * ensure(size_t need) {
+                if (need <= cap) return buf;
+                void * p = nullptr;
+                if (posix_memalign(&p, kAlign, need) != 0) return nullptr;
+                std::free(buf);
+                buf = static_cast<char *>(p);
+                cap = need;
+                return buf;
+            }
+        };
+        thread_local DirectBounce bounce;
+        size_t done = 0;
+        while (done < bytes) {
+            const uint64_t cur = offset + done;
+            const uint64_t a_off = cur & ~uint64_t(kAlign - 1);
+            const size_t head = size_t(cur - a_off);
+            const size_t step = std::min(bytes - done, kChunk - head);
+            const size_t a_len = (head + step + kAlign - 1) & ~(kAlign - 1);
+            char * b = bounce.ensure(a_len);
+            if (!b) {
+                const int64_t tail = fallback(out + done, bytes - done, cur);
+                return tail < 0 ? -1 : int64_t(done) + tail;
+            }
+            size_t got = 0;
+            while (got < a_len) {
+                const ssize_t r = pread(dfd, b + got, a_len - got, off_t(a_off + got));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EINVAL) {
+                        const int64_t tail = fallback(out + done, bytes - done, cur);
+                        return tail < 0 ? -1 : int64_t(done) + tail;
+                    }
+                    return -1;
+                }
+                if (r == 0) break;
+                got += size_t(r);
+                if ((got & (kAlign - 1)) != 0) break;  // short read at EOF
+            }
+            if (got <= head) break;
+            const size_t avail = std::min(step, got - head);
+            std::memcpy(out + done, b + head, avail);
+            done += avail;
+            if (got < a_len) break;
+        }
+        return int64_t(done);
+    }
+#endif
+    return fallback(static_cast<char *>(dst), bytes, offset);
 }
 void ReadFile::advise_random() const noexcept {
 #if defined(__linux__)

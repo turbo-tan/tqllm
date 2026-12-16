@@ -1,5 +1,5 @@
 #pragma once
-// Vision encoder (Qwen3-VL ViT + 2x2 merger) element-wise kernels; FP32 activations [n][d] row-major.
+// Vision encoder (Qwen3-VL & DeepSeek-V4.1 ViT) element-wise kernels; FP32 activations [n][d] row-major.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -10,16 +10,30 @@ namespace tqllm_cuda {
 
 // y = LayerNorm(x) * w + b per row of d
 void vis_layer_norm(const float * x, const float * w, const float * b, float * y, int n, int d, float eps, cudaStream_t);
+// y = RMSNorm(x) * w per row of d
+void vis_rms_norm(const float * x, const float * w, float * y, int n, int d, float eps, cudaStream_t);
 // y[i][j] += b[j]; with gelu: y = gelu_tanh(y + b)
 void vis_bias(float * y, const float * b, int n, int d, bool gelu, cudaStream_t);
+// y[i][j] = gelu_erf(y[i][j] + (b ? b[j] : 0))
+void vis_bias_gelu_erf(float * y, const float * b, int n, int d, cudaStream_t);
+// out[i] = silu(gate[i]) * up[i] (safe in-place when out == gate)
+void vis_swiglu(const float * gate, const float * up, float * out, int64_t n, cudaStream_t);
 // y += x
 void vis_add(float * y, const float * x, int64_t n, cudaStream_t);
 void vis_f32_to_h(const float * x, __half * y, int64_t n, cudaStream_t);
+void vis_f32_to_bf16(const float * x, __nv_bfloat16 * y, int64_t n, cudaStream_t);
 // rotary on q (columns [0, heads * hd)) and k (next heads * hd) of qkv rows (stride ld): pair (j, j + hd / 2), angle
 // pos[r][0] * base^(-4j / hd) for j < hd / 4, else pos[r][1] * base^(-4(j - hd / 4) / hd) (ggml rope VISION mode)
 void vis_rope(float * qkv, const int * pos, int n, int heads, int hd, int ld, float base, cudaStream_t);
 // in-place softmax of each row (cols contiguous)
 void vis_softmax_rows(float * s, int rows, int cols, cudaStream_t);
+// DeepSeek-V4.1 3x3 (merge x merge) zero-padded spatial unfold: x[ph, pw, d] -> out[ny * nx, d * merge * merge]
+// with channel-major layout col = (c * merge + dy) * merge + dx (matching torch.nn.functional.unfold / ggml_im2col).
+void vis_unfold_merge(const float * x, float * out, int ph, int pw, int d, int merge, cudaStream_t);
+// DeepSeek-V4.1 reading-order sentinel assembly:
+// [img_start] + (row r: grid[r * nx .. +nx], image_newline)_{r=0..ny-1} + [img_end] -> out[ny * (nx + 1) + 2, proj].
+void vis_assemble_ds41(const float * grid, const float * img_start, const float * image_newline, const float * img_end,
+                       float * out, int nx, int ny, int proj, cudaStream_t);
 
 // prompt embeddings: row j of x (width h) <- img[tab[4 j]] where tab[4 j] >= 0 (image tokens; tab layout as the
 // M-RoPE positions: [n][4] = source row, t, h, w)

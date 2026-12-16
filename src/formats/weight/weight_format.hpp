@@ -67,6 +67,22 @@ struct WeightFormat {
     virtual Basis basis() const = 0;
     // `raw`: GGUF bytes of `rows` rows (one tensor or several row-concatenated tensors of this type).
     virtual Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const = 0;
+    // Optional zero-allocation host repack straight into caller-owned buffers (MixedExpertCache misses):
+    // writes row data into dst_p[dst_bytes] and optional side data into dst_aux[aux_bytes], fills `out`
+    // (runtime fmt/type, p = dst_p, aux = dst_aux), and returns true. Runs serially on the calling thread;
+    // false falls back to load().
+    virtual bool has_load_into() const { return false; }
+    // True when load_into() writes independent row-major halves: two rows/2 calls into half-sized slices
+    // of raw/dst_p/dst_aux are byte-identical to one full rows call.
+    virtual bool has_row_split_load_into() const { return false; }
+    // Nonzero when the raw GGUF payload can be uploaded directly and split into data/aux planes on device:
+    // 1 = IQ1_S (50 -> 32 + 20 per 256 weights), 2 = IQ2_XXS (66 -> 64 + 4).
+    virtual int gpu_repack_kind() const { return 0; }
+    virtual bool load_into(const char * /*raw*/, size_t /*raw_bytes*/, int /*rows*/, int /*cols*/,
+                           void * /*dst_p*/, size_t /*dst_bytes*/, void * /*dst_aux*/, size_t /*aux_bytes*/,
+                           Mat & /*out*/) const {
+        return false;
+    }
     virtual int max_matvec_cols() const { return 8; }
     // columns one matvec_f32 may take with each column's result equal to launches of max_matvec_cols() (tests/matvec_wide.cu):
     // a several-sequence verify block then reads the weights once, not once per max_matvec_cols() columns
@@ -76,6 +92,24 @@ struct WeightFormat {
     // y[n][rows] = W x[n] for n <= max_matvec_cols(); x in basis().
     virtual void matvec(const Mat &, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t) const = 0;
     virtual void matvec_f32(const Mat &, const __half * x, float * y, int n, cudaStream_t) const;
+    // Grouped T=1 FP32 matvec over `groups` contiguous slices of `rows_per_group` rows (m.rows == groups * rows_per_group),
+    // with per-group input x[g * m.cols] and slice index group_ids[g]; bitwise identical to per-slice matvec_f32(..., 1, s).
+    // Returns false without launching when format, geometry, alignment, or device capability is unsupported.
+    virtual bool grouped_matvec_f32_supported(const Mat & m, int groups, int rows_per_group,
+                                              const __half * x = nullptr, const float * y = nullptr,
+                                              const int * group_ids = nullptr) const;
+    virtual bool grouped_matvec_f32(const Mat & m, const __half * x, float * y,
+                                    int groups, int rows_per_group, const int * group_ids,
+                                    cudaStream_t s) const;
+    // Multi-token (1..8) grouped FP32 matvec driven by a dedup map [groups][kDedupStride].
+    // Uses grouped_matvec_f32_supported() as its support check and returns false without launching when unsupported.
+    virtual bool grouped_matvec_f32_dedup(const Mat & m, const __half * x, float * y,
+                                          int groups, int rows_per_group, const int * dmap,
+                                          cudaStream_t s) const;
+    // Paired FP32-output matvec on two matrices of this format sharing the same input x[n][a.cols]:
+    // bitwise identical to two matvec_f32() calls. Returns false without launching when unsupported.
+    virtual bool pair_matvec_f32(const Mat & a, const Mat & b, const __half * x,
+                                 float * ya, float * yb, int n, cudaStream_t s) const;
     // Dynamic per-token INT8 activation path (FITQ A8): engines share one activation across matrices with equal
     // a8_input_key() and dispatch every dense projection through project_a8() without naming the format.
     virtual bool has_a8() const { return false; }
@@ -99,6 +133,14 @@ struct WeightFormat {
     virtual bool expert_gemm(const Mat &, const __half *, __nv_bfloat16 *, int,
                               const int *, const int *, int, int,
                               int, bool, cudaStream_t) const { return false; }
+    // Same as expert_gemm(), accepting optional host-side counts [experts] so formats whose host dispatch reads counts
+    // (e.g. X3) avoid a per-launch D2H copy + cudaStreamSynchronize. Default forwards to expert_gemm().
+    virtual bool expert_gemm_with_host_counts(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                                              const int * counts, const int * /*host_counts*/, const int * groups,
+                                              int capacity, int experts, int topk, bool per_slot_input,
+                                              cudaStream_t s) const {
+        return expert_gemm(m, x, y, rows, counts, groups, capacity, experts, topk, per_slot_input, s);
+    }
     virtual bool has_expert_gemm_rot() const { return false; }
     virtual void rot128_rows(const __half *, __half *, int, int, cudaStream_t) const {}
     virtual void swiglu_bf16_h_rot128(const __nv_bfloat16 *, const __nv_bfloat16 *, __half *, int, int, cudaStream_t) const {}
@@ -169,6 +211,10 @@ struct WeightFormat {
     // two stacked matrices of this format (gate, up) over the same device IDs in one launch; per row expert_matvec.
     // Virtual: a format with its own paired expert path (x3) runs both matrices with one build and one launch set.
     virtual bool has_expert_matvec2() const { return u4h_id() >= 0; }
+    // True when `a` and `b` can be paired into a single expert_matvec2() launch for `rows` output rows per expert.
+    virtual bool can_expert_matvec2(const Mat & a, const Mat & b, int /*rows*/) const {
+        return has_expert_matvec2() && a.fmt == this && b.fmt == this && a.cols == b.cols;
+    }
     virtual void expert_matvec2(const Mat &, const Mat &, const __half *, __nv_bfloat16 *, __nv_bfloat16 *, int rows, const int * ids, int n,
                                 int topk, cudaStream_t) const;
     virtual bool has_expert_matvec2_swiglu() const;
@@ -217,6 +263,9 @@ struct WeightFormat {
     // of the same device layout in another basis (TQT: dense matrices in TQ4's rotated basis, experts in the plain basis
     // with kernels that rotate their inputs, tqt_experts.cu).
     virtual const WeightFormat * expert_format() const { return this; }
+    // The runtime WeightFormat stored on Mat::fmt once this loader repacks an expert tensor (differs from `this` for
+    // GGUF loaders such as Q4_K -> K4, IQ3_XXS -> IQ3X, UdqLoader -> Udq).
+    virtual const WeightFormat * runtime_expert_format() const { return this; }
     // Non-row-sliceable expert formats may store one self-contained, fixed-size slot per payload.
     // On success load() uploads exactly slot_bytes at Mat::p and uses Mat::layout for the slot stride.
     virtual bool expert_slot_layout(uint32_t, int, int, size_t, size_t &) const { return false; }
@@ -224,6 +273,8 @@ struct WeightFormat {
     virtual void validate_expert_slot(const char * /*slot*/, size_t /*bytes*/, int /*rows*/, int /*cols*/) const;
     // Throws a format-owned diagnostic when routed experts are unsupported on this GPU (AGENTS.md rule 14).
     virtual void check_expert_support() const;
+    // Pre-warms format-owned routed-expert scratch for (rows, cols) on the current GPU outside graph capture.
+    virtual void warm_expert_bank(int /*rows*/, int /*cols*/) const {}
     // Row blocks of a composite matrix (non-null only for composite_format); each is a matrix of its own format.
     virtual const std::vector<Mat> * parts() const { return nullptr; }
 };

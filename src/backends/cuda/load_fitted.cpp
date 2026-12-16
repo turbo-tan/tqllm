@@ -2,6 +2,7 @@
 #include "dev_alloc.cuh"
 #include "tqllm/model.hpp"
 #include "debug.hpp"
+#include "device_free.hpp"
 #include "../../engine/fit_context.hpp"
 #include "../../models/qwen/qwen35/qwen35_rules.hpp"
 #include "dev_alloc.cuh"
@@ -41,12 +42,7 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
                                     EngineOptions opt, std::string & note) {
     // WSL / Windows (WDDM): cudaMemGetInfo reads ~0 near the budget, and 0.30 GB free at 262K ran at full speed with
     // no spill on a 5060 Ti (results/20261008_kv_host_tail), so the default margin and the floor are 256 MB there
-    static const bool wsl = [] {
-        std::ifstream v("/proc/version");
-        std::string l;
-        std::getline(v, l);
-        return l.find("icrosoft") != std::string::npos;
-    }();
+    const bool wsl = tqllm::is_wsl();
     // parallel slots: each needs --slot-reserve MiB free after loading (its batched-verify / draft graphs); the fit makes
     // that room first (host placement, KV to host, context), then refuses an --np the memory cannot carry
     const size_t base_margin = fit_margin(opt.fit, opt.fit_target_mb, wsl);

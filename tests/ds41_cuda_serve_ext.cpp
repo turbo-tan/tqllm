@@ -1,0 +1,697 @@
+// DeepSeek-V4.1 CUDA serve extension tests (vision image injection, Engram masking, prefix reuse, and
+// multi-format routed-expert parity). Part of test-ds41-cuda-parity (fixture from ds41_ref.cpp).
+#include "dequant.hpp"
+#include "device_caps.hpp"
+#include "ds41_config.hpp"
+#include "ds41_cpu_ref.hpp"
+#include "ds41_cuda_impl.hpp"
+#include "engine.hpp"
+#include "gguf.hpp"
+#include "platform/os_file.hpp"
+#include "tqllm/model.hpp"
+#include "weight_format.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace tqllm;
+
+namespace {
+
+int g_failures = 0;
+void check(bool ok, const std::string &what) {
+    if (!ok) {
+        std::cerr << "FAIL: " << what << "\n";
+        ++g_failures;
+    }
+}
+
+void test_vision_images_and_reuse(const std::string &iq_path) {
+    const GgufFile g = gguf_open(iq_path);
+    const Ds41Config cfg = ds41_parse_config(g);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    const uint32_t ctx = 256, V = uint32_t(cfg.vocab);
+    const int H = cfg.hidden;
+
+    // Prompt with two odd-length image spans: [10, 25) (15 tokens) and [58, 71) (13 tokens, spans chunk-64 boundary).
+    std::vector<uint32_t> p1(96);
+    for (size_t i = 0; i < p1.size(); ++i) p1[i] = uint32_t((i * 5 + 3) % V);
+    const uint32_t img_pad = V - 1;
+    for (uint32_t i = 10; i < 25; ++i) p1[i] = img_pad;
+    for (uint32_t i = 58; i < 71; ++i) p1[i] = img_pad;
+
+    // Distinct device FP32 image embeddings.
+    auto make_dev_emb = [&](size_t rows, float seed) {
+        std::vector<float> h(rows * size_t(H));
+        for (size_t i = 0; i < h.size(); ++i)
+            h[i] = std::sin(seed + float(i % 257) * 0.031f) * 0.35f;
+        float *d = nullptr;
+        ds41_check(cudaMalloc(&d, h.size() * sizeof(float)), "allocating test image embeddings");
+        ds41_check(cudaMemcpy(d, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice),
+                   "uploading test image embeddings");
+        return d;
+    };
+    float *d_img1 = make_dev_emb(15, 0.7f);
+    float *d_img2 = make_dev_emb(13, 2.3f);
+    float *d_img1_alt = make_dev_emb(15, 5.1f);
+    struct FreeGuard {
+        float *a, *b, *c;
+        ~FreeGuard() { cudaFree(a); cudaFree(b); cudaFree(c); }
+    } guard{d_img1, d_img2, d_img1_alt};
+
+    const std::vector<Engine::PromptImage> ims_both = {
+        {10u, 15, 1, d_img1, 101ull},
+        {58u, 13, 1, d_img2, 202ull},
+    };
+    const std::vector<Engine::PromptImage> ims_one = {
+        {10u, 15, 1, d_img1, 101ull},
+    };
+    const std::vector<Engine::PromptImage> ims_one_alt = {
+        {10u, 15, 1, d_img1_alt, 999ull},
+    };
+
+    // 1) Chunked vs layer-major parity on prompt with two images (one crossing chunk boundary).
+    auto eng_chunk = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+    auto eng_lm = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+    ds41_set_prefill_window(*eng_chunk, 0);
+    ds41_set_prefill_window(*eng_lm, 256);
+    eng_chunk->set_ignore_eos(true);
+    eng_lm->set_ignore_eos(true);
+
+    auto run_with_logits = [](Engine &eng, const std::vector<uint32_t> &ids, uint32_t limit,
+                              std::vector<float> &lg_out) {
+        eng.spec_begin(ids, limit, -1);
+        check(eng.first_logits(lg_out), "first_logits valid right after spec_begin");
+        while (eng.spec_advance()) {}
+        return eng.spec_finish(nullptr);
+    };
+
+    eng_chunk->set_prompt_images(ims_both);
+    std::vector<float> lg_chunk;
+    const auto tok_chunk = run_with_logits(*eng_chunk, p1, 6, lg_chunk);
+    check(lg_chunk.size() == size_t(V), "chunked image first_logits size matches vocab");
+
+    eng_lm->set_prompt_images(ims_both);
+    std::vector<float> lg_lm;
+    const auto tok_lm = run_with_logits(*eng_lm, p1, 6, lg_lm);
+    check(lg_lm.size() == size_t(V), "layer-major image first_logits size matches vocab");
+    check(tok_chunk == tok_lm, "chunked vs layer-major DS41 prefill with images matches token-for-token");
+    float max_diff = 0.f;
+    for (size_t i = 0; i < lg_chunk.size(); ++i) {
+        check(std::isfinite(lg_chunk[i]) && std::isfinite(lg_lm[i]), "image prefill logits are finite");
+        max_diff = std::max(max_diff, std::fabs(lg_chunk[i] - lg_lm[i]));
+    }
+    std::fprintf(stderr, "ds41 vision chunked vs layer-major logits max_diff=%.6g\n", max_diff);
+    check(max_diff < 0.15f, "chunked vs layer-major image logits agree within MMQ tolerance");
+
+    // 1b) Strict cross-window layer-major parity (win=128 vs win=256) with an image spanning the 128 boundary:
+    //     both paths use identical MMQ kernels, isolating image injection & Engram masking to < 1e-4f.
+    {
+        std::vector<uint32_t> p_span(160);
+        for (size_t i = 0; i < p_span.size(); ++i) p_span[i] = uint32_t((i * 5 + 3) % V);
+        for (uint32_t i = 10; i < 25; ++i) p_span[i] = img_pad;
+        for (uint32_t i = 122; i < 135; ++i) p_span[i] = img_pad;
+        const std::vector<Engine::PromptImage> ims_span = {
+            {10u, 15, 1, d_img1, 101ull},
+            {122u, 13, 1, d_img2, 202ull},
+        };
+        auto lm128 = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        auto lm256 = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        ds41_set_prefill_window(*lm128, 128);
+        ds41_set_prefill_window(*lm256, 256);
+        lm128->set_ignore_eos(true);
+        lm256->set_ignore_eos(true);
+        lm128->set_prompt_images(ims_span);
+        lm256->set_prompt_images(ims_span);
+        std::vector<float> lg128, lg256;
+        const auto t128 = run_with_logits(*lm128, p_span, 4, lg128);
+        const auto t256 = run_with_logits(*lm256, p_span, 4, lg256);
+        float span_diff = 0.f;
+        for (size_t i = 0; i < lg128.size(); ++i) span_diff = std::max(span_diff, std::fabs(lg128[i] - lg256[i]));
+        std::fprintf(stderr, "ds41 vision win128 vs win256 cross-boundary logits max_diff=%.6g\n", span_diff);
+        check(t128 == t256 && span_diff < 1e-4f,
+              "layer-major win=128 vs win=256 with image crossing boundary matches within 1e-4f");
+    }
+
+    // 2) Image embeddings change logits vs text-only, AND changing placeholder token IDs inside image spans
+    //    produces bit-identical logits (proves both token embedding and Engram hash/apply skip image positions).
+    {
+        auto eng_txt = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        eng_txt->set_ignore_eos(true);
+        std::vector<float> lg_txt;
+        (void)run_with_logits(*eng_txt, p1, 2, lg_txt);
+        float txt_diff = 0.f;
+        for (size_t i = 0; i < lg_txt.size(); ++i) txt_diff = std::max(txt_diff, std::fabs(lg_txt[i] - lg_chunk[i]));
+        check(txt_diff > 1e-2f, "prompt image embeddings visibly alter DS41 logits vs text-only");
+
+        std::vector<uint32_t> p1_alt_pad = p1;
+        for (uint32_t i = 10; i < 25; ++i) p1_alt_pad[i] = uint32_t((i * 3 + 1) % (V - 1));
+        for (uint32_t i = 58; i < 71; ++i) p1_alt_pad[i] = uint32_t((i * 7 + 2) % (V - 1));
+        auto eng_pad = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        ds41_set_prefill_window(*eng_pad, 0);
+        eng_pad->set_ignore_eos(true);
+        eng_pad->set_prompt_images(ims_both);
+        std::vector<float> lg_pad;
+        const auto tok_pad = run_with_logits(*eng_pad, p1_alt_pad, 6, lg_pad);
+        check(tok_pad == tok_chunk &&
+              std::memcmp(lg_pad.data(), lg_chunk.data(), lg_pad.size() * sizeof(float)) == 0,
+              "DS41 image span ignores placeholder token IDs (both embedding & Engram DEAD masking exact)");
+    }
+
+    // 3) Multi-turn prefix reuse with odd-length image + replaced image + mid-image divergence + lend/return.
+    {
+        std::vector<uint32_t> turn1(48);
+        for (size_t i = 0; i < turn1.size(); ++i) turn1[i] = uint32_t((i * 7 + 5) % V);
+        for (uint32_t i = 10; i < 25; ++i) turn1[i] = img_pad;
+
+        auto eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+        eng->set_ignore_eos(true);
+        eng->set_prompt_images(ims_one);
+        const auto t1_tok = eng->generate_spec(turn1, 4, -1, nullptr);
+
+        // Turn 2: extends turn1 with same image key=101 -> reuses past position 25 and matches fresh engine.
+        std::vector<uint32_t> turn2 = turn1;
+        turn2.insert(turn2.end(), t1_tok.begin(), t1_tok.end());
+        for (int j = 0; j < 8; ++j) turn2.push_back(uint32_t((j * 11 + 2) % V));
+        const uint32_t r2 = eng->prefix_reuse(0, turn2, ims_one);
+        check(r2 >= 48u, "prefix_reuse hits past identical odd-length image span");
+        eng->set_prompt_images(ims_one);
+        const auto t2_reuse = eng->generate_spec(turn2, 6, -1, nullptr);
+
+        auto fresh2 = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        fresh2->set_ignore_eos(true);
+        fresh2->set_prompt_images(ims_one);
+        const auto t2_fresh = fresh2->generate_spec(turn2, 6, -1, nullptr);
+        check(t2_reuse == t2_fresh, "Turn-2 prefix reuse past image matches fresh prefill token-for-token");
+
+        // Turn 3: same tokens, DIFFERENT image key=999 at [10, 25) -> must stop at <= 10.
+        const uint32_t r3 = eng->prefix_reuse(0, turn2, ims_one_alt);
+        check(r3 <= 10u, "prefix_reuse stops before replaced image with different content key");
+        eng->set_prompt_images(ims_one_alt);
+        const auto t3_reuse = eng->generate_spec(turn2, 6, -1, nullptr);
+
+        auto fresh3 = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        fresh3->set_ignore_eos(true);
+        fresh3->set_prompt_images(ims_one_alt);
+        const auto t3_fresh = fresh3->generate_spec(turn2, 6, -1, nullptr);
+        check(t3_reuse == t3_fresh, "Turn-3 replaced image recomputes from before image and matches fresh");
+
+        // Mid-image divergence check: prompt diverges at pos 15 inside [10, 25) -> resume backs down to <= 10.
+        std::vector<uint32_t> mid_div = turn2;
+        mid_div[15] = (mid_div[15] + 1) % V;
+        const uint32_t r_mid = eng->prefix_reuse(0, mid_div, ims_one_alt);
+        check(r_mid <= 10u, "prefix_reuse never lands mid-image on divergence inside odd-length span");
+
+        // lend_device_memory / return_device_memory round-trip.
+        check(eng->lend_device_memory(1) == 0, "lend_device_memory(1) lends 0 banks when VRAM is free");
+        const int lent = eng->lend_device_memory(size_t(1) << 50);
+        check(lent > 0, "lend_device_memory under huge ask releases expert banks");
+        eng->return_device_memory();
+        eng->set_prompt_images(ims_one_alt);
+        const auto t3_after_lend = eng->generate_spec(turn2, 6, -1, nullptr);
+        check(t3_after_lend == t3_fresh, "generation matches after lend_device_memory + return_device_memory");
+    }
+
+    // 4) 2-GPU split-layer parity with images (rank 0 keeps embeddings, lockstep sends ImageSpan geometry to rank 1).
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) == cudaSuccess && devices >= 2 && device_caps(1).mma_m16n8) {
+        const int port = 52600 + int(os::process_id() % 8000);
+        auto open_split = [&](int id) {
+            EngineOptions sopt;
+            sopt.split_layers = true;
+            sopt.tp_world = 2;
+            sopt.tp_rank = id;
+            sopt.tp_peer = "127.0.0.1";
+            sopt.tp_port = port;
+            sopt.fit = false;
+            sopt.prompt_cache = true;
+            sopt.prompt_cache_set = true;
+            const auto st = cudaSetDevice(id);
+            if (st != cudaSuccess) throw std::runtime_error(cudaGetErrorString(st));
+            return std::make_unique<Model>(iq_path, "", ctx, 1, sopt);
+        };
+        auto peer = std::async(std::launch::async, [&] {
+            auto m1 = open_split(1);
+            m1->follow();
+        });
+        {
+            auto m0 = open_split(0);
+            m0->set_ignore_eos(true);
+            const std::vector<Model::PromptImage> m_ims = {
+                {10u, 15, 1, d_img1, 101ull},
+                {58u, 13, 1, d_img2, 202ull},
+            };
+            m0->set_prompt_images(m_ims);
+            const auto s_tok = m0->generate_spec(p1, 6, -1, nullptr);
+            check(s_tok == tok_lm, "2-GPU split-layer with prompt images matches 1-GPU token-for-token");
+
+            std::vector<uint32_t> p2 = p1;
+            p2.insert(p2.end(), s_tok.begin(), s_tok.end());
+            p2.push_back(7u % V);
+            check(m0->prefix_reuse(0, p2, m_ims) >= uint32_t(p1.size()),
+                  "2-GPU split-layer prefix_reuse hits past both images");
+            m0->set_prompt_images(m_ims);
+            const auto s_t2 = m0->generate_spec(p2, 4, -1, nullptr);
+
+            eng_lm->set_prompt_images(ims_both);
+            const auto r_t2 = eng_lm->generate_spec(p2, 4, -1, nullptr);
+            check(s_t2 == r_t2, "2-GPU split-layer Turn-2 image prefix reuse matches 1-GPU");
+        }
+        peer.get();
+        std::puts("ds41 test: 2-GPU vision image parity OK");
+    }
+    std::puts("ds41 test: vision images and reuse OK");
+}
+
+// Deterministic finite-scale GGUF raw bytes for any supported quantized expert format (cols % 256 == 0).
+std::vector<char> make_valid_quant_bytes(uint32_t ggml_type, int rows, int cols, uint32_t seed) {
+    if (ggml_type == GGML_F32) {
+        const size_t n = size_t(rows) * size_t(cols);
+        std::vector<char> raw(n * sizeof(float));
+        auto * dst = reinterpret_cast<float *>(raw.data());
+        for (size_t i = 0; i < n; ++i)
+            dst[i] = float(int((i * 31u + seed * 13u) & 63u) - 32) * 0.001f;
+        return raw;
+    }
+    uint64_t elems = 0, bbytes = 0;
+    if (!gguf_block_layout(ggml_type, elems, bbytes) || elems == 0 || (uint64_t(cols) % elems) != 0)
+        throw std::invalid_argument("unsupported ggml_type in make_valid_quant_bytes");
+    const size_t nblk = size_t(rows) * (size_t(cols) / size_t(elems));
+    std::vector<char> raw(nblk * size_t(bbytes), 0);
+    // Small normal FP16 scales calibrated to each format's integer range so dequantized weights stay in ~[-0.1, 0.1].
+    auto put_h16 = [](char *dst, uint16_t h) { std::memcpy(dst, &h, 2); };
+    for (size_t b = 0; b < nblk; ++b) {
+        char *blk = raw.data() + b * size_t(bbytes);
+        for (size_t j = 0; j < size_t(bbytes); ++j)
+            blk[j] = char(uint8_t((b * 31u + j * 17u + seed * 13u) & 0xFFu));
+        const uint16_t sc_small = uint16_t(0x1000u + ((b + seed) & 3u) * 0x0100u);  // ~2^-11
+        const uint16_t sc_tiny = uint16_t(0x0400u + ((b + seed) & 3u) * 0x0080u);   // ~2^-14
+        const uint16_t mn_tiny = uint16_t(0x0400u + ((b + seed) & 1u) * 0x0080u);
+        switch (ggml_type) {
+            case GGML_Q8_0:
+            case GGML_IQ4_NL:
+            case GGML_IQ2_XXS:
+            case GGML_IQ2_XS:
+            case GGML_IQ2_S:
+            case GGML_IQ1_S:
+            case GGML_IQ3_XXS:
+                put_h16(blk, sc_small);
+                break;
+            case GGML_IQ4_XS:
+            case GGML_IQ3_S:
+                put_h16(blk, sc_tiny);
+                break;
+            case GGML_Q4_K:
+            case GGML_Q5_K:
+                put_h16(blk, sc_tiny);
+                put_h16(blk + 2, mn_tiny);
+                break;
+            case GGML_Q2_K:
+                put_h16(blk + 80, sc_small);
+                put_h16(blk + 82, sc_small);
+                break;
+            case GGML_Q3_K:
+                put_h16(blk + 108, sc_small);
+                break;
+            case GGML_Q6_K:
+                put_h16(blk + 208, sc_tiny);
+                break;
+            case GGML_IQ1_M: {
+                // IQ1_M stores 12-bit FP16 scale exponent+mantissa top bits in the high 4 bits of scales[0..3] (bytes 48..55).
+                for (int s = 0; s < 4; ++s) {
+                    const uint16_t v = uint16_t((((sc_small >> (4 * s)) & 0xFu) << 12) |
+                                                (uint16_t((b + s + seed) & 7u) << 0) |
+                                                (uint16_t((b + s + 1u) & 7u) << 3) |
+                                                (uint16_t((b + s + 2u) & 7u) << 6) |
+                                                (uint16_t((b + s + 3u) & 7u) << 9));
+                    std::memcpy(blk + 48 + s * 2, &v, 2);
+                }
+                break;
+            }
+            case GGML_MXFP4:
+                blk[0] = char(uint8_t(119u + ((b + seed) & 3u)));
+                break;
+            default:
+                break;
+        }
+    }
+    return raw;
+}
+
+void test_gguf_load_into_parity() {
+    if (!has_mma_m16n8()) return;
+    const uint32_t types[] = {
+        GGML_Q8_0, GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K,
+        GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ3_XXS, GGML_IQ1_S, GGML_IQ4_NL,
+        GGML_IQ3_S, GGML_IQ2_S, GGML_IQ4_XS, GGML_IQ1_M, GGML_MXFP4,
+    };
+    constexpr int rows = 16, cols = 256;
+    for (uint32_t ty : types) {
+        const WeightFormat *wf = expert_weight_format(ty);
+        check(wf != nullptr, "expert_weight_format non-null for GGML type " + std::to_string(ty));
+        if (!wf) continue;
+        const WeightFormat *rf = wf->runtime_expert_format();
+        check(rf && rf->has_expert_matvec(), "runtime_expert_format has_expert_matvec for type " + std::to_string(ty));
+        check(wf->has_load_into() && wf->has_row_split_load_into(),
+              "has_load_into & has_row_split_load_into true for type " + std::to_string(ty));
+        const size_t rb = wf->row_bytes(cols), ab = wf->aux_row_bytes(cols);
+        check(rb > 0 && ab > 0, "positive row_bytes & aux_row_bytes for type " + std::to_string(ty));
+
+        const auto raw = make_valid_quant_bytes(ty, rows, cols, 100u + ty);
+        std::vector<void *> dev_ptrs;
+        std::vector<std::vector<char>> uploaded;
+        auto cleanup = [&] { for (void *p : dev_ptrs) cudaFree(p); dev_ptrs.clear(); };
+        auto up = [&](const void *src, size_t bytes) -> const void * {
+            void *p = nullptr;
+            ds41_check(cudaMalloc(&p, bytes), "allocating load_into parity device buffer");
+            dev_ptrs.push_back(p);
+            ds41_check(cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice), "uploading load_into parity buffer");
+            uploaded.emplace_back(static_cast<const char *>(src), static_cast<const char *>(src) + bytes);
+            return p;
+        };
+        try {
+            const Mat loaded = wf->load(raw, rows, cols, up, nullptr);
+            ds41_check(cudaDeviceSynchronize(), "sync after load() in load_into parity");
+            check(uploaded.size() == 2u, "load() uploaded data + aux for type " + std::to_string(ty));
+            check(loaded.fmt == rf, "load() Mat::fmt matches runtime_expert_format() for type " + std::to_string(ty));
+
+            // Full load_into into non-zero poisoned buffers (catches missing padding/code zeroing).
+            std::vector<char> dst_w(size_t(rows) * rb, char(0xA5));
+            std::vector<char> dst_a(size_t(rows) * ab, char(0x5A));
+            Mat out{};
+            const bool ok = wf->load_into(raw.data(), raw.size(), rows, cols,
+                                          dst_w.data(), dst_w.size(), dst_a.data(), dst_a.size(), out);
+            check(ok, "load_into() succeeded for type " + std::to_string(ty));
+            check(out.type == loaded.type && out.fmt == loaded.fmt && out.p == dst_w.data() && out.aux == dst_a.data(),
+                  "load_into() metadata matches load() for type " + std::to_string(ty));
+            check(dst_w == uploaded[0] && dst_a == uploaded[1],
+                  "load_into() bytes identical to load() for type " + std::to_string(ty));
+
+            // Row-split load_into (2 halves) must match full load_into byte-for-byte.
+            std::vector<char> sp_w(size_t(rows) * rb, char(0xCC));
+            std::vector<char> sp_a(size_t(rows) * ab, char(0x33));
+            Mat out0{}, out1{};
+            const size_t half_raw = raw.size() / 2, half_w = sp_w.size() / 2, half_a = sp_a.size() / 2;
+            const bool ok0 = wf->load_into(raw.data(), half_raw, rows / 2, cols,
+                                           sp_w.data(), half_w, sp_a.data(), half_a, out0);
+            const bool ok1 = wf->load_into(raw.data() + half_raw, half_raw, rows / 2, cols,
+                                           sp_w.data() + half_w, half_w, sp_a.data() + half_a, half_a, out1);
+            check(ok0 && ok1 && sp_w == dst_w && sp_a == dst_a,
+                  "row-split load_into() matches full load_into() for type " + std::to_string(ty));
+            cleanup();
+        } catch (...) {
+            cleanup();
+            throw;
+        }
+    }
+    std::puts("ds41 test: GGUF load_into parity (16 expert formats) OK");
+}
+
+void test_gguf_cpu_lane_parity() {
+    // End-to-end parity between production WeightFormat::load_into() -> HostTierCpuExec and exact
+    // FP32 dequantize_host_rows() SwiGLU across all 16 GGUF expert formats + UD-Q2_K_XL heterogeneous layers.
+    constexpr int H = 512, F = 256, N_TOK = 5;
+    HostTierCpuExec exec(H, F, 4);
+    std::vector<float> x(size_t(N_TOK) * size_t(H));
+    for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(float(i) * 0.037f + 0.2f) * 0.5f;
+
+    auto bf2f = [](uint16_t b) {
+        const uint32_t u = uint32_t(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+
+    auto verify_layer = [&](const char *label, uint32_t tg, uint32_t tu, uint32_t td) {
+        const uint32_t tys[3] = {tg, tu, td};
+        const int rs[3] = {F, F, H}, cs[3] = {H, H, F};
+        HostTierCpuLayerDesc desc{};
+        desc.gate_type = tg;
+        desc.up_type = tu;
+        desc.down_type = td;
+        desc.swiglu_limit = 7.0f;
+
+        std::vector<std::vector<char>> raws(3);
+        std::vector<char> blk;
+        for (int p = 0; p < 3; ++p) {
+            const WeightFormat *wf = expert_weight_format(tys[p]);
+            check(wf && wf->has_load_into(), std::string(label) + ": load_into available");
+            const size_t wb = wf->row_bytes(cs[p]) * size_t(rs[p]);
+            const size_t ab = wf->aux_row_bytes(cs[p]) * size_t(rs[p]);
+            desc.piece[size_t(2 * p)] = wb;
+            desc.piece[size_t(2 * p + 1)] = ab;
+            raws[size_t(p)] = make_valid_quant_bytes(tys[p], rs[p], cs[p], uint32_t(700 + p * 31 + tys[p]));
+            const size_t off = blk.size();
+            blk.resize(off + wb + ab, char(0xA5));
+            Mat m{};
+            check(wf->load_into(raws[size_t(p)].data(), raws[size_t(p)].size(), rs[p], cs[p],
+                                blk.data() + off, wb, ab ? (blk.data() + off + wb) : nullptr, ab, m),
+                  std::string(label) + ": load_into succeeded");
+        }
+        check(HostTierCpuExec::supports_layer(desc, H, F), std::string(label) + ": HostTierCpuExec supports_layer");
+
+        // Exact FP32 reference via dequantize_host_rows().
+        std::vector<float> wg(size_t(F) * size_t(H)), wu(size_t(F) * size_t(H)), wd(size_t(H) * size_t(F));
+        dequantize_host_rows(tg, raws[0].data(), wg.data(), size_t(F), size_t(H));
+        dequantize_host_rows(tu, raws[1].data(), wu.data(), size_t(F), size_t(H));
+        dequantize_host_rows(td, raws[2].data(), wd.data(), size_t(H), size_t(F));
+
+        std::vector<HostTierCpuAssignment> asgs(N_TOK);
+        for (int t = 0; t < N_TOK; ++t) asgs[size_t(t)] = {t, t, 0, blk.data()};
+        std::vector<uint16_t> out_bf(size_t(N_TOK) * size_t(H), 0);
+        exec.run(desc, x.data(), N_TOK, asgs.data(), N_TOK, out_bf.data());
+
+        double max_err = 0.0, max_ref = 0.0;
+        const bool any_kq_int8_act = (tg == GGML_Q4_K || tg == GGML_Q5_K || tg == GGML_Q6_K || tg == GGML_Q8_0 || tg == GGML_MXFP4 ||
+                                      tu == GGML_Q4_K || tu == GGML_Q5_K || tu == GGML_Q6_K || tu == GGML_Q8_0 || tu == GGML_MXFP4 ||
+                                      td == GGML_Q4_K || td == GGML_Q5_K || td == GGML_Q6_K || td == GGML_Q8_0 || td == GGML_MXFP4);
+        for (int t = 0; t < N_TOK; ++t) {
+            const float *xt = x.data() + size_t(t) * size_t(H);
+            std::vector<float> act(static_cast<size_t>(F), 0.f);
+            for (int r = 0; r < F; ++r) {
+                double sg = 0.0, su = 0.0;
+                for (int c = 0; c < H; ++c) {
+                    sg += double(wg[size_t(r) * size_t(H) + size_t(c)]) * double(xt[c]);
+                    su += double(wu[size_t(r) * size_t(H) + size_t(c)]) * double(xt[c]);
+                }
+                const float g = std::min(float(sg), 7.0f);
+                const float u = std::clamp(float(su), -7.0f, 7.0f);
+                act[size_t(r)] = (g / (1.0f + std::exp(-g))) * u;
+            }
+            for (int r = 0; r < H; ++r) {
+                double sd = 0.0;
+                for (int c = 0; c < F; ++c) sd += double(wd[size_t(r) * size_t(F) + size_t(c)]) * double(act[size_t(c)]);
+                const double got = bf2f(out_bf[size_t(t) * size_t(H) + size_t(r)]);
+                check(std::isfinite(got), std::string(label) + ": finite output");
+                max_ref = std::max(max_ref, std::fabs(sd));
+                max_err = std::max(max_err, std::fabs(got - sd));
+            }
+        }
+        const double rel = max_err / std::max(1e-6, max_ref);
+        const double tol = any_kq_int8_act ? 0.03 : 0.01;  // BF16 output rounding + int8 act quant for K-quants
+        check(rel < tol, std::string(label) + ": CPU-lane load_into vs FP32 ref rel=" + std::to_string(rel));
+    };
+
+    // Every single GGUF expert format homogenously + UD-Q2_K_XL heterogeneous combos.
+    const uint32_t all_16[] = {
+        GGML_Q8_0, GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K,
+        GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ3_XXS, GGML_IQ1_S, GGML_IQ4_NL,
+        GGML_IQ3_S, GGML_IQ2_S, GGML_IQ4_XS, GGML_IQ1_M, GGML_MXFP4,
+    };
+    for (uint32_t ty : all_16) {
+        const std::string lbl = "type_" + std::to_string(ty);
+        verify_layer(lbl.c_str(), ty, ty, ty);
+    }
+    verify_layer("UD-Q2_K_XL_L0", GGML_IQ2_XS, GGML_IQ2_XS, GGML_MXFP4);
+    verify_layer("UD-Q2_K_XL_L24", GGML_IQ2_S, GGML_IQ2_S, GGML_IQ3_S);
+    verify_layer("UD-Q2_K_XL_L25", GGML_IQ3_XXS, GGML_IQ3_XXS, GGML_IQ3_S);
+    verify_layer("mix_Q2K_Q3K_IQ4XS", GGML_Q2_K, GGML_Q3_K, GGML_IQ4_XS);
+    std::puts("ds41 test: GGUF CPU-lane load_into parity (all 16 formats + UD-Q2_K_XL mixes) OK");
+}
+
+void test_mixed_gguf_routed_parity(const std::string &iq_path) {
+    if (!has_mma_m16n8()) return;
+    const GgufFile base = gguf_open(iq_path);
+    const Ds41Config cfg = ds41_parse_config(base);
+    const int H = cfg.hidden, F = cfg.ff_exp, E = cfg.n_experts;
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    const uint32_t ctx = 128;
+
+    auto run_mix = [&](const char *label, const uint32_t types[6][3]) {
+        struct RawTensor {
+            std::string name;
+            uint32_t type = 0;
+            std::vector<uint64_t> ne;
+            std::vector<char> data;
+        };
+        std::vector<RawTensor> raws;
+        raws.reserve(18);
+        for (int l = 0; l < 6; ++l) {
+            const std::string prefix = "blk." + std::to_string(l) + ".";
+            const char *names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+            const int cols[3] = {H, H, F};
+            const int rows[3] = {F, F, H};
+            for (int p = 0; p < 3; ++p) {
+                const uint32_t ty = types[l][p];
+                raws.push_back({prefix + names[p], ty, {uint64_t(cols[p]), uint64_t(rows[p]), uint64_t(E)},
+                                make_valid_quant_bytes(ty, rows[p] * E, cols[p], uint32_t(500 + l * 17 + p * 7))});
+            }
+        }
+        const std::string shard_path = iq_path + ".mix-" + std::string(label) + ".gguf";
+        struct RmGuard {
+            std::string p;
+            ~RmGuard() { if (!p.empty()) std::remove(p.c_str()); }
+        } rm_guard{shard_path};
+        {
+            std::string hdr = "GGUF";
+            auto put_u32 = [&](uint32_t v) { hdr.append(reinterpret_cast<const char *>(&v), 4); };
+            auto put_u64 = [&](uint64_t v) { hdr.append(reinterpret_cast<const char *>(&v), 8); };
+            put_u32(3u);
+            put_u64(raws.size());
+            put_u64(0u);
+            uint64_t off = 0;
+            std::vector<uint64_t> offs;
+            offs.reserve(raws.size());
+            for (const auto &rt : raws) {
+                off = (off + 31u) & ~uint64_t(31u);
+                offs.push_back(off);
+                put_u64(rt.name.size());
+                hdr.append(rt.name);
+                put_u32(uint32_t(rt.ne.size()));
+                for (uint64_t d : rt.ne) put_u64(d);
+                put_u32(rt.type);
+                put_u64(off);
+                off += rt.data.size();
+            }
+            const size_t data_start = (hdr.size() + 31u) & ~size_t(31u);
+            hdr.resize(data_start, '\0');
+            std::ofstream out(shard_path, std::ios::binary | std::ios::trunc);
+            out.write(hdr.data(), std::streamsize(hdr.size()));
+            uint64_t cur = 0;
+            for (size_t i = 0; i < raws.size(); ++i) {
+                while (cur < offs[i]) { out.put('\0'); ++cur; }
+                out.write(raws[i].data.data(), std::streamsize(raws[i].data.size()));
+                cur += raws[i].data.size();
+            }
+            check(bool(out), std::string(label) + ": wrote synthetic expert GGUF shard");
+        }
+        const GgufFile shard_g = gguf_open_shard(shard_path);
+        GgufFile g = base;
+        for (const auto &rt : raws) {
+            GgufTensor t = shard_g.tensors.at(rt.name);
+            t.file = shard_path;
+            g.tensors.at(rt.name) = std::move(t);
+        }
+        // Layer 0 (MXFP4/MXFP4/MXFP4 at H=256, F=256, E=4 -> 3 MiB F32 > 1 MiB) MUST be banked in reference_quant=true!
+        const Ds41TargetVram tv = ds41_target_vram_bytes(g, cfg, ctx, /*reference_quant=*/true);
+        check(tv.routed_expert_bytes > 0, std::string(label) + ": banked routed_expert_bytes > 0");
+
+        std::vector<uint32_t> prompt(80);
+        for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 5 + 3) % uint32_t(cfg.vocab));
+
+        // 1) CPU reference (Reference FP8/FP4 activation quantization)
+        Ds41CpuRef ref(g, cfg, Ds41ActQuant::Reference);
+        std::vector<float> ref_lg;
+        for (uint32_t tok : prompt) ref_lg = ref.step(tok);
+
+        // 2) CUDA chunked prefill (pf_window=0), full banks
+        auto eng_chunk = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        ds41_set_prefill_window(*eng_chunk, 0);
+        eng_chunk->set_ignore_eos(true);
+        eng_chunk->spec_begin(prompt, 5, -1);
+        std::vector<float> lg_chunk;
+        check(eng_chunk->first_logits(lg_chunk), std::string(label) + ": chunked first_logits");
+        while (eng_chunk->spec_advance()) {}
+        const auto tok_chunk = eng_chunk->spec_finish(nullptr);
+
+        // 3) CUDA layer-major prefill (pf_window=128), full banks
+        auto eng_lm = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        ds41_set_prefill_window(*eng_lm, 128);
+        eng_lm->set_ignore_eos(true);
+        eng_lm->spec_begin(prompt, 5, -1);
+        std::vector<float> lg_lm;
+        check(eng_lm->first_logits(lg_lm), std::string(label) + ": layer-major first_logits");
+        while (eng_lm->spec_advance()) {}
+        const auto tok_lm = eng_lm->spec_finish(nullptr);
+
+        // 4) CUDA bounded banks (budget = K slots/layer -> forces continuous evictions + misses)
+        const size_t tight_budget = size_t(tv.routed_expert_bytes / uint64_t(E)) * size_t(cfg.n_experts_used) +
+                                    size_t(cfg.n_layer) * kExpertBankMaxPadding;
+        auto eng_evict = make_ds41_engine(g, cfg, ctx, range, {}, tight_budget, /*reference_quant=*/true, 0, nullptr, false);
+        ds41_set_prefill_window(*eng_evict, 128);
+        eng_evict->set_ignore_eos(true);
+        eng_evict->spec_begin(prompt, 5, -1);
+        std::vector<float> lg_evict;
+        check(eng_evict->first_logits(lg_evict), std::string(label) + ": bounded-bank first_logits");
+        while (eng_evict->spec_advance()) {}
+        const auto tok_evict = eng_evict->spec_finish(nullptr);
+
+        float max_ref = 0.f, diff_ref_chunk = 0.f, diff_chunk_lm = 0.f, diff_lm_evict = 0.f;
+        for (size_t v = 0; v < ref_lg.size(); ++v) {
+            check(std::isfinite(lg_chunk[v]) && std::isfinite(lg_lm[v]) && std::isfinite(lg_evict[v]),
+                  std::string(label) + ": logits finite");
+            max_ref = std::max(max_ref, std::fabs(ref_lg[v]));
+            diff_ref_chunk = std::max(diff_ref_chunk, std::fabs(ref_lg[v] - lg_chunk[v]));
+            diff_chunk_lm = std::max(diff_chunk_lm, std::fabs(lg_chunk[v] - lg_lm[v]));
+            diff_lm_evict = std::max(diff_lm_evict, std::fabs(lg_lm[v] - lg_evict[v]));
+        }
+        const int arg_ref = int(std::max_element(ref_lg.begin(), ref_lg.end()) - ref_lg.begin());
+        const int arg_chunk = int(std::max_element(lg_chunk.begin(), lg_chunk.end()) - lg_chunk.begin());
+        const int arg_lm = int(std::max_element(lg_lm.begin(), lg_lm.end()) - lg_lm.begin());
+        std::fprintf(stderr, "ds41 mixed GGUF (%s): max_ref=%.3g ref-vs-chunk=%.4g chunk-vs-lm=%.4g lm-vs-evict=%.4g arg=(%d,%d,%d)\n",
+                     label, max_ref, diff_ref_chunk, diff_chunk_lm, diff_lm_evict, arg_ref, arg_chunk, arg_lm);
+        check(diff_ref_chunk < 0.10f, std::string(label) + ": CPU ref vs CUDA chunked parity");
+        check(diff_chunk_lm < 0.10f, std::string(label) + ": CUDA chunked vs layer-major parity");
+        check(arg_ref == arg_chunk && arg_chunk == arg_lm, std::string(label) + ": greedy first token agrees");
+        check(diff_lm_evict < 1e-4f && tok_evict == tok_lm,
+              std::string(label) + ": bounded-bank eviction matches full-bank layer-major");
+        check(tok_chunk == tok_lm, std::string(label) + ": chunked vs layer-major generated tokens match");
+    };
+
+    // Suite A: exact UD-Q2_K_XL mix (banked all-MXFP4 + IQ3_XXS/MXFP4 + IQ2_S/IQ3_S + IQ2_XS/Q2_K + Q3..Q6_K + IQ4_XS + Q8_0).
+    const uint32_t mix_a[6][3] = {
+        {GGML_MXFP4, GGML_MXFP4, GGML_MXFP4},
+        {GGML_IQ3_XXS, GGML_IQ3_XXS, GGML_MXFP4},
+        {GGML_IQ2_S, GGML_IQ2_S, GGML_IQ3_S},
+        {GGML_IQ2_XS, GGML_IQ2_XS, GGML_Q2_K},
+        {GGML_Q3_K, GGML_Q4_K, GGML_Q5_K},
+        {GGML_Q6_K, GGML_IQ4_XS, GGML_Q8_0},
+    };
+    run_mix("UD-Q2_K_XL+Kquants", mix_a);
+
+    // Suite B: remaining GGUF expert types (IQ4_NL, IQ1_M, IQ1_S, IQ2_XXS) + mixed F32/MXFP4 layers.
+    const uint32_t mix_b[6][3] = {
+        {GGML_IQ4_NL, GGML_IQ4_NL, GGML_IQ4_NL},
+        {GGML_IQ1_M, GGML_IQ1_M, GGML_IQ1_S},
+        {GGML_IQ2_XXS, GGML_IQ2_S, GGML_IQ3_S},
+        {GGML_IQ3_XXS, GGML_Q2_K, GGML_Q3_K},
+        {GGML_MXFP4, GGML_F32, GGML_MXFP4},
+        {GGML_F32, GGML_MXFP4, GGML_F32},
+    };
+    run_mix("IQ4_NL+IQ1_M+mixedF32", mix_b);
+
+    std::puts("ds41 test: mixed GGUF routed-expert parity OK");
+}
+
+}  // namespace
+
+int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
+    g_failures = 0;
+    test_vision_images_and_reuse(iq_path);
+    test_gguf_load_into_parity();
+    test_gguf_cpu_lane_parity();
+    test_mixed_gguf_routed_parity(iq_path);
+    return g_failures;
+}

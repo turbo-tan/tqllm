@@ -411,6 +411,34 @@ void dequantize_host(uint32_t type, const void * src, float * dst, int64_t n) {
     const auto * s = static_cast<const uint8_t *>(src);
     switch (type) {
         case GGML_MXFP8: throw std::runtime_error("dequantize_host: MXFP8 rows carry their scales; use dequantize_host_rows");
+        case GGML_MXFP8_BLK: {  // block-interleaved OCP MXFP8: 1 B E8M0 scale + 32 B E4M3 per 32 weights (unsloth)
+            if (n < 0 || n % 32) break;
+            for (int64_t b = 0; b < n / 32; ++b) {
+                const uint8_t * blk = s + b * 33;
+                const float d = std::ldexp(1.0f, int(blk[0]) - 127);
+                for (int i = 0; i < 32; ++i) dst[b * 32 + i] = e4m3_to_float(blk[1 + i]) * d;
+            }
+            return;
+        }
+        case GGML_F8_E4M3: {  // upstream ggml: 1 B E4M3 per weight
+            if (n < 0) break;
+            for (int64_t i = 0; i < n; ++i) dst[i] = e4m3_to_float(s[i]);
+            return;
+        }
+        case GGML_MXFP4: {  // ggml MXFP4 per 32: 1 B E8M0 scale + 16 B E2M1 nibbles (low = 0..15, high = 16..31)
+            if (n < 0 || n % 32) break;
+            static const float kvals[16] = {0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f, 0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f};
+            for (int64_t b = 0; b < n / 32; ++b) {
+                const uint8_t * blk = s + b * 17;
+                const float d = std::ldexp(1.0f, int(blk[0]) - 128);
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t q = blk[1 + j];
+                    dst[b * 32 + j] = kvals[q & 0x0Fu] * d;
+                    dst[b * 32 + 16 + j] = kvals[q >> 4] * d;
+                }
+            }
+            return;
+        }
         case GGML_NVFP4G: {  // per 128: F32 global, 8 E4M3 group scales, 64 bytes of E2M1 (low nibble = even weight)
             if (n < 0 || n % 128) break;
             static const float e2m1[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
@@ -730,10 +758,7 @@ void dequantize_host_rows(uint32_t type, const void * src, float * dst, int64_t 
     for (int64_t r = 0; r < rows; ++r) {
         const uint8_t * row = s + r * (cols + cols / 32);
         for (int64_t c = 0; c < cols; ++c) {
-            const uint8_t b = row[c];
-            const int sg = b >> 7, e = (b >> 3) & 15, m = b & 7;
-            const float v = e == 15 && m == 7 ? NAN : e == 0 ? m / 8.0f * std::ldexp(1.0f, -6) : (1 + m / 8.0f) * std::ldexp(1.0f, e - 7);
-            dst[r * cols + c] = (sg ? -v : v) * std::ldexp(1.0f, int(row[cols + c / 32]) - 127);
+            dst[r * cols + c] = e4m3_to_float(row[c]) * std::ldexp(1.0f, int(row[cols + c / 32]) - 127);
         }
     }
 }

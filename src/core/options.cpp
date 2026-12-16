@@ -42,7 +42,7 @@ std::vector<std::string> exact_conflicts(const EngineOptions & o, bool flashnext
     if (flashnext)
         for (const char * v : {"TQFN_PREFILL_INT8", "TQFN_DENSE_INT8", "TQFN_CPU_MISS"})
             if (const char * s = env(v); s && std::atoi(s) != 0) out.push_back(std::string(v) + " set: an approximation");
-    if (no_exact_path) out.push_back("MiniMax / GLM have no exact path yet: they run their approximate path");
+    if (no_exact_path) out.push_back("this engine has no exact path yet: it runs its approximate path");
     for (const auto & p : o.inexact_patches) out.push_back("--plugin patch " + p + ": not byte-identical to the built-in kernel");
     return out;
 }
