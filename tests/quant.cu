@@ -628,6 +628,56 @@ int main() {
                 check(name, host(dy, ref.size()), ref, 2e-3);
             }
         }
+        { // Q8_0 LM head (tied Q8_0 embeddings, Qwen3.5-4B Q8_0): the int8 copy is exact, and i8h_matvec matches the CPU
+          // reference (the multi-token path refused a Q8_0 head: HTTP 500 on every request)
+            const int rows8 = 96, k8 = 512;
+            std::vector<uint8_t> q8(size_t(rows8) * k8 / 32 * 34);
+            std::vector<double> d8(size_t(rows8) * k8);
+            std::uniform_int_distribution<int> qi(-128, 127);
+            for (size_t b = 0; b < q8.size() / 34; ++b) {
+                const __half dh = __float2half_rn(0.001f + 0.01f * std::fabs(nd(g)));
+                std::memcpy(&q8[b * 34], &dh, 2);
+                for (int t = 0; t < 32; ++t) {
+                    const int8_t v = int8_t(qi(g));
+                    std::memcpy(&q8[b * 34 + 2 + t], &v, 1);
+                    d8[b * 32 + t] = double(__half2float(dh)) * v;
+                }
+            }
+            auto * dq8 = dev(q8);
+            int8_t * w8 = nullptr;
+            __half * sc = nullptr;
+            cudaMalloc(&w8, size_t(rows8) * k8);
+            cudaMalloc(&sc, size_t(rows8) * k8 / 16 * 2);
+            tqllm_cuda::q8_0_to_i8(dq8, w8, sc, rows8, k8, nullptr);
+            const auto hw = host(w8, size_t(rows8) * k8);
+            const auto hs = host(sc, size_t(rows8) * k8 / 16);
+            int bad = 0;
+            for (size_t i = 0; i < hw.size(); ++i)
+                if (double(__half2float(hs[i / 16])) * hw[i] != d8[i]) ++bad;
+            std::printf("%s q8_0_to_i8 exact (%d of %zu values differ)\n", bad ? "FAIL" : "PASS", bad, hw.size());
+            if (bad) ++failures;
+            for (int ncols : {1, 8}) {
+                std::vector<bf16> x(size_t(ncols) * k8);
+                for (auto & v : x) v = __float2bfloat16_rn(nd(g));
+                std::vector<double> ref(size_t(ncols) * rows8);
+                for (int n = 0; n < ncols; ++n)
+                    for (int r = 0; r < rows8; ++r) {
+                        double acc = 0;
+                        for (int i = 0; i < k8; ++i) acc += d8[size_t(r) * k8 + i] * __bfloat162float(x[size_t(n) * k8 + i]);
+                        ref[size_t(n) * rows8 + r] = acc;
+                    }
+                auto * dx = dev(x);
+                __half * dh = nullptr;
+                float * dy = nullptr;
+                cudaMalloc(&dh, x.size() * 2);
+                cudaMalloc(&dy, ref.size() * 4);
+                tqllm_cuda::bf16_to_h(dx, dh, int(x.size()), nullptr);
+                tqllm_cuda::i8h_matvec(w8, sc, dh, dy, rows8, k8, ncols, nullptr);
+                char name[32];
+                std::snprintf(name, sizeof(name), "i8h_q8_0_head_n%d", ncols);
+                check(name, host(dy, ref.size()), ref, 2e-3);
+            }
+        }
         bf16 * dr = nullptr;  // embedding row
         cudaMalloc(&dr, qk * 2);
         tqllm_cuda::q6k_row(dq, 77, dr, qk, nullptr);
