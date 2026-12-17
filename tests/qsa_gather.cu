@@ -368,6 +368,10 @@ static void runs_inside_graph_capture_dpos() {
 // throwing constructor): the caller then attends in place (3.3 gate, 16 GB card). The K cache takes ~60 % of free memory
 // so the V cache fails; the old code kept the K cache.
 static void oom_frees_partial() {
+    {   // fills device memory: skipped on unified memory (GB10), as failed_growth_keeps_working
+        int dev = 0, integrated = 0; ck(cudaGetDevice(&dev));
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess && integrated) {
+            std::printf("SKIP oom_frees_partial: unified memory\n"); return; } }
     size_t free0 = 0, total = 0; ck(cudaMemGetInfo(&free0, &total));
     const int rows = 1 << 16;
     const size_t row = (free0 * 6 / 10 / size_t(rows)) / 16 * 16;
