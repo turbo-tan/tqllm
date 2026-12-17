@@ -32,6 +32,42 @@ int main() {
         check(kv_device_rows(16384, 1024) == 2 * 16384 + 1024, "kv device rows: a known chunk replaces the largest");
         check(qsa_gather_rows(kQsaGatherDecodeQueries) == 16 * 2051, "gather rows: sized for a 16-query decode verify block, not a 64-query prefill slice");
     }
+    // #241 review: host pages are a prefix of the written pages. A page model of KvBuf (1 = host): the constructor gives
+    // the share to the oldest pages, so a state import that copies past the share in at once had the newest rows on the
+    // host after device ones (host_rows() = 0); kv_fill_host_pages moves the share to the newest. Decode writing page by
+    // page past the share keeps the prefix only when each written page is promoted first (oldest device page to the host,
+    // ensure_range_on_device), which attention_core now does for decode blocks too.
+    {
+        const size_t pg = size_t(2) << 20, share = 8 * pg, pages = 32;
+        auto made = [&] { std::vector<uint8_t> h(pages, 1); size_t d = 0;
+                          for (auto & x : h) if (kv_page_on_device(d, pg, share)) { x = 0; d += pg; }
+                          return h; };
+        check(kv_host_is_prefix({1, 1, 0, 0}, 4) && kv_host_is_prefix({0, 0, 1, 1}, 2) && !kv_host_is_prefix({0, 1, 0}, 3) &&
+              !kv_host_is_prefix({0, 0, 1}, 3), "kv prefix: host pages must lead the written pages");
+        check(!kv_host_is_prefix(made(), 20), "kv prefix: the constructor's layout filled past the share breaks it (the import bug)");
+        for (size_t w : {size_t(4), size_t(8), size_t(9), size_t(20), pages}) {
+            auto h = made(); const size_t front = kv_fill_host_pages(w * pg, pg, share, 0);
+            size_t d = 0; for (auto x : h) if (!x) d += pg;
+            for (size_t i = 0; i < front; ++i) if (!h[i]) { h[i] = 1; d -= pg; }
+            for (size_t i = w; i-- > front;) if (h[i]) { if (!kv_page_on_device(d, pg, share)) break; h[i] = 0; d += pg; }
+            check(kv_host_is_prefix(h, w), "kv prefix: an import of " + std::to_string(w) + " pages keeps host pages first");
+            check(d <= share, "kv prefix: the import stays within the share");
+            check(w <= 8 || std::count(h.begin(), h.begin() + long(w), 0) == 8, "kv prefix: the share holds the newest written pages");
+        }
+        check(kv_fill_host_pages(20 * pg, pg, share, 15) == 15, "kv fill: kv_to_host's front wins when it is larger");
+        check(kv_fill_host_pages(4 * pg, pg, SIZE_MAX, 0) == 0, "kv fill: no share -> nothing to the host");
+        for (bool promote : {false, true}) {
+            auto h = made(); size_t d = share;
+            for (size_t w = 1; w <= pages; ++w) {  // page w - 1 is written now
+                if (promote && h[w - 1]) {
+                    if (!kv_page_on_device(d, pg, share)) { size_t old = 0; while (h[old]) ++old; h[old] = 1; d -= pg; }
+                    h[w - 1] = 0; d += pg;
+                }
+                if (!kv_host_is_prefix(h, w)) { check(!promote, "kv prefix: decode past the share with promotion keeps host pages first"); break; }
+            }
+            if (!promote) check(!kv_host_is_prefix(h, pages), "kv prefix: decode past the share without promotion breaks it (the decode bug)");
+        }
+    }
     // Flash-Next: 512 experts, top-10; one slot in every layer of the IQ3_S / tqLLM file is 94.8 MB
     MemShape fn; fn.attention_layers = 12; fn.kv_heads = 2; fn.head_dim = 256; fn.index_dim = 128; fn.experts = 512; fn.topk = 10;
     const size_t slot = mb(94.8);

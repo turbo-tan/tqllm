@@ -47,13 +47,34 @@ int main() {
         KvBuf kv(64 * mib, 128 * mib, true, 32 * mib);  // reserves room to grow to 128 MB
         check(kv.device_bytes() <= 32 * mib && kv.device_bytes() + kv.page > 32 * mib,
               "a 32 MB share keeps about 32 MB on the device and the rest on the host - device " + std::to_string(kv.device_bytes() / mib) + " MB");
-        check(kv.grow(96 * mib, 64 * mib), "growing past the share succeeds (host pages)");
+        // writes walk forward as the engine makes them, each range promoted first (ensure_range_on_device: prefill chunks,
+        // and decode blocks past the device tail, kv_decode_tail_to_device): through the share, then into pages grow()
+        // appended on the host. The oldest device pages go to the host, the written range gets the device, within the
+        // share, and the host pages stay a prefix of the written rows (#241 review: host_rows() counts only leading ones)
+        const size_t row = 4096; int len = 0; bool prefix = true, tail = true;
+        auto write = [&](int n) {
+            kv.ensure_range_on_device(row, len, len + n, len); len += n;
+            prefix = prefix && kv.host_is_prefix(size_t(len) * row);
+            tail = tail && kv.range_on_device(row, len - n, len);
+        };
+        while (size_t(len) * row < 64 * mib) write(int(8 * mib / row));
+        check(kv.grow(96 * mib, size_t(len) * row), "growing past the share succeeds (host pages)");
         check(kv.device_bytes() <= 32 * mib, "growing past the share puts the new pages on the host");
-        // the tail being written: the oldest device pages go to the host so the tail gets the device, within the share
-        const size_t row = 4096; const int rows = int(96 * mib / row);
-        kv.ensure_range_on_device(row, rows - int(16 * mib / row), rows, rows - int(16 * mib / row));
-        check(kv.range_on_device(row, rows - int(16 * mib / row), rows), "a full share makes room for the written tail (oldest pages to host)");
-        check(kv.device_bytes() <= 32 * mib, "the tail move stays within the share");
+        while (size_t(len) * row < 96 * mib) write(4);  // decode-sized blocks into the grown pages
+        check(tail, "a full share makes room for each written range (oldest pages to host)");
+        check(kv.device_bytes() <= 32 * mib, "the moves stay within the share");
+        check(prefix, "host pages stay a prefix of the written rows after writes past the share and grow()");
+        check(kv.host_rows(row) > 0 && size_t(kv.host_rows(row)) * row + 32 * mib >= 96 * mib,
+              "host_rows counts every host page below the device tail - " + std::to_string(kv.host_rows(row)) + " rows");
+    }
+    {
+        // a state import copies its rows in at once: the share goes to the newest of them, the oldest to the host
+        KvBuf kv(64 * mib, 64 * mib, true, 16 * mib);
+        const size_t row = 4096, written = 48 * mib;
+        kv.place_for_fill(written, 0);
+        check(kv.host_is_prefix(written), "an import past the share keeps host pages first (constructor layout: device first)");
+        check(kv.device_bytes() <= 16 * mib, "the import stays within the share");
+        check(kv.range_on_device(row, int((written - 8 * mib) / row), int(written / row)), "the import's newest rows are on the device");
     }
     {
         // more than the device can map: spills to the host page by page, no exception

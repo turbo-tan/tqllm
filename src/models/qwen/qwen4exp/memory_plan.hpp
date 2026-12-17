@@ -38,6 +38,24 @@ inline size_t kv_device_rows(size_t kv_keep, int chunk = kPrefillChunkMax) { ret
 inline bool kv_page_on_device(size_t device_bytes, size_t page, size_t share) {
     return page <= share && device_bytes <= share - page;
 }
+// Invariant of a K/V buffer's pages (#241 review): among the written pages, the host ones form a prefix (kv_to_host moves
+// the oldest; host_rows() counts the leading host pages and QsaGather caches only rows below it). A host page after a
+// device page is read in place over PCIe, uncached, and keeps the decode step off its CUDA graph.
+inline bool kv_host_is_prefix(const std::vector<uint8_t> & on_host, size_t written_pages) {
+    const size_t w = std::min(written_pages, on_host.size());
+    size_t i = 0;
+    while (i < w && on_host[i]) ++i;
+    for (; i < w; ++i) if (on_host[i]) return false;
+    return true;
+}
+// Leading pages a fresh buffer puts on the host before `written` bytes are copied in at once (conversation state import):
+// kv_to_host's front for that length (`front`), and at least the written pages the device share cannot hold, so the share
+// takes the newest rows and the host pages stay a prefix of the written ones.
+inline size_t kv_fill_host_pages(size_t written, size_t page, size_t share, size_t front) {
+    if (!page) return 0;
+    const size_t w = (written + page - 1) / page, s = share / page;
+    return std::min(w, std::max(front, w > s ? w - s : 0));
+}
 struct MemShape {
     int attention_layers = 0;  // layers with QSA indexer keys
     int kv_heads = 0, head_dim = 0, index_dim = 0;

@@ -73,8 +73,32 @@ struct KvBuf {
     }
     ~KvBuf() { if (vmm) mem().unreserve(p, reserved); else if (p) cudaFree(p); }
     KvBuf(const KvBuf &) = delete; KvBuf & operator=(const KvBuf &) = delete;
-    // A kept sequence's buffer grown to n bytes with its first `keep` bytes: VMM maps device pages after the mapped ones
-    // inside the reserved range (same address, the host pages stay where they are); a plain buffer is copied into a new
+    // A fresh VMM buffer about to be filled with `written` bytes at once (conversation state import): the constructor put
+    // the share on the oldest pages, so the leading kv_fill_host_pages go to the host and the share to the newest written
+    // pages, newest first (a page the device cannot map ends it) - host pages stay a prefix of the written ones. Nothing is
+    // written yet, so no data moves.
+    void place_for_fill(size_t written, size_t front_pages) {
+        if (!vmm) return;
+        auto & m = mem();
+        const size_t w = std::min(on_host.size(), (written + page - 1) / page);
+        const size_t front = tqllm::flashnext::kv_fill_host_pages(written, page, device_share, front_pages);
+        for (size_t i = 0; i < front; ++i)
+            if (!on_host[i]) {
+                m.unmap(at(i), page);
+                if (!m.map(at(i), page, tqllm::KvTier::host)) tqllm::kv_lost_mapping("placing an imported attention K/V page");
+                on_host[i] = 1;
+            }
+        for (size_t i = w; i-- > front;) {
+            if (!on_host[i]) continue;
+            m.unmap(at(i), page);
+            if (!map_page(i)) tqllm::kv_lost_mapping("placing an imported attention K/V page");
+            if (on_host[i]) break;
+        }
+    }
+    bool host_is_prefix(size_t written) const { return !page || tqllm::flashnext::kv_host_is_prefix(on_host, (written + page - 1) / page); }
+    // A kept sequence's buffer grown to n bytes with its first `keep` bytes: VMM maps pages after the mapped ones inside
+    // the reserved range (same address, the host pages stay where they are), on the device while the share allows, else
+    // on the host (a write there promotes them first: ensure_range_on_device); a plain buffer is copied into a new
     // allocation. false (the buffer unchanged) when the memory or the reserved range does not hold it.
     bool grow(size_t n, size_t keep) {
         if (n <= bytes) return true;
