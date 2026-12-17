@@ -875,7 +875,13 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
     };
     std::vector<Group> groups;
     groups.reserve(size_t(n_asg));
-    const bool track_tok_used = (rg.kind == ProjKind::KQuant) || (ru.kind == ProjKind::KQuant);
+    const bool iq_q8_g = (rg.kind == ProjKind::IqBank) && cpu::iq_bank_q8_supported(rg.type);
+    const bool iq_q8_u = (ru.kind == ProjKind::IqBank) && cpu::iq_bank_q8_supported(ru.type);
+    const bool iq_q8_d = (rd.kind == ProjKind::IqBank) && cpu::iq_bank_q8_supported(rd.type);
+    const bool need_q8_g = (rg.kind == ProjKind::KQuant) || iq_q8_g;
+    const bool need_q8_u = (ru.kind == ProjKind::KQuant) || iq_q8_u;
+    const bool need_q8_d = (rd.kind == ProjKind::KQuant) || iq_q8_d;
+    const bool track_tok_used = need_q8_g || need_q8_u;
     std::vector<uint8_t> tok_used(track_tok_used ? size_t(n_tokens) : 0u, 0u);
     for (int i = 0; i < n_asg; ++i) {
         const auto & a = asgs[i];
@@ -1104,7 +1110,7 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
     if (gu_.size() < size_t(total_flat) * 2u * size_t(F_)) gu_.resize(size_t(total_flat) * 2u * size_t(F_));
     if (act_.size() < size_t(total_flat) * size_t(F_)) act_.resize(size_t(total_flat) * size_t(F_));
 
-    // Stage 0: pack / quantize inputs (IqBank reads x_f32 directly with zero input packing).
+    // Stage 0: pack / quantize inputs (Q8_K Xq for KQuant + Q8-capable IqBank; X3 pack for X3).
     if (rg.kind == ProjKind::X3) {
         if (int(x3_pg_.size()) < ne) x3_pg_.resize(size_t(ne));
     }
@@ -1114,17 +1120,20 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
     if (rd.kind == ProjKind::X3) {
         if (int(x3_pd_.size()) < ne) x3_pd_.resize(size_t(ne));
     }
-    const bool need_kq_g = (rg.kind == ProjKind::KQuant);
-    const bool need_kq_u = (ru.kind == ProjKind::KQuant);
-    const int g_blk = need_kq_g ? cpu::kq_act_block(rg.type) : 256;
-    const int u_blk = need_kq_u ? cpu::kq_act_block(ru.type) : 256;
-    if (need_kq_g || need_kq_u) {
+    const bool need_qk_g = (rg.kind == ProjKind::KQuant);
+    const bool need_qk_u = (ru.kind == ProjKind::KQuant);
+    const int g_blk = need_q8_g ? (iq_q8_g ? cpu::iq_bank_q8_act_block(rg.type) : cpu::kq_act_block(rg.type)) : 256;
+    const int u_blk = need_q8_u ? (iq_q8_u ? cpu::iq_bank_q8_act_block(ru.type) : cpu::kq_act_block(ru.type)) : 256;
+    if (need_q8_g || need_q8_u) {
         if (int(kq_x_.size()) < n_tokens * 2) kq_x_.resize(size_t(n_tokens) * 2u);
+        const bool share_gu = need_q8_g && need_q8_u && (u_blk == g_blk);
         for (int t = 0; t < n_tokens; ++t) {
             if (!tok_used[size_t(t)]) continue;
-            if (need_kq_g) cpu::quantize_x(x_f32 + size_t(t) * size_t(H_), H_, kq_x_[size_t(t)], g_blk);
-            if (need_kq_u && (!need_kq_g || u_blk != g_blk))
-                cpu::quantize_x(x_f32 + size_t(t) * size_t(H_), H_, kq_x_[size_t(n_tokens + t)], u_blk);
+            if (need_q8_g)
+                cpu::quantize_x(x_f32 + size_t(t) * size_t(H_), H_, kq_x_[size_t(t)], g_blk,
+                                share_gu ? (need_qk_g || need_qk_u) : need_qk_g);
+            if (need_q8_u && !share_gu)
+                cpu::quantize_x(x_f32 + size_t(t) * size_t(H_), H_, kq_x_[size_t(n_tokens + t)], u_blk, need_qk_u);
         }
     }
     if (rg.kind == ProjKind::X3 || ru.kind == ProjKind::X3) {
@@ -1159,20 +1168,26 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             const int r1 = std::min(F_, r0 + kKqRows1);
             const auto * W = reinterpret_cast<const uint8_t *>(grp.block + (is_up ? off_u_w : off_g_w));
             const auto * A = reinterpret_cast<const uint8_t *>(grp.block + (is_up ? off_u_a : off_g_a));
-            const float * xp[kMaxTokens];
             float * yp[kMaxTokens];
-            for (int k = 0; k < grp.nt; ++k) {
-                xp[k] = x_f32 + size_t(grp.tok[k]) * size_t(H_);
+            for (int k = 0; k < grp.nt; ++k)
                 yp[k] = gu_.data() + size_t(grp.off + k) * 2u * size_t(F_) + size_t(half_off + r0);
+            if (is_up ? iq_q8_u : iq_q8_g) {
+                const int x_base = (is_up && (!need_q8_g || u_blk != g_blk)) ? n_tokens : 0;
+                const cpu::Xq * xqp[kMaxTokens];
+                for (int k = 0; k < grp.nt; ++k) xqp[k] = &kq_x_[size_t(x_base + grp.tok[k])];
+                cpu::iq_bank_matmul_q8(rp.type, W, A, H_, xqp, grp.nt, r0, r1, yp);
+            } else {
+                const float * xp[kMaxTokens];
+                for (int k = 0; k < grp.nt; ++k) xp[k] = x_f32 + size_t(grp.tok[k]) * size_t(H_);
+                cpu::iq_bank_matmul(rp.type, W, A, H_, xp, grp.nt, r0, r1, yp);
             }
-            cpu::iq_bank_matmul(rp.type, W, A, H_, xp, grp.nt, r0, r1, yp);
         } else {
             const int r0 = blk * kKqRows1;
             const int r1 = std::min(F_, r0 + kKqRows1);
             const auto * W = reinterpret_cast<const uint8_t *>(grp.block + (is_up ? off_u_w : off_g_w));
             const size_t aux_b = is_up ? desc.piece[3] : desc.piece[1];
             const auto * A = aux_b ? reinterpret_cast<const uint8_t *>(grp.block + (is_up ? off_u_a : off_g_a)) : nullptr;
-            const int x_base = (is_up && (!need_kq_g || u_blk != g_blk)) ? n_tokens : 0;
+            const int x_base = (is_up && (!need_q8_g || u_blk != g_blk)) ? n_tokens : 0;
             run_kq_rows(
                 rp.type, W, A, H_, r0, r1, grp.nt,
                 [&](int k) { return &kq_x_[size_t(x_base + grp.tok[k])]; },
@@ -1182,30 +1197,73 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
 
     // Stage 2: SwiGLU (+ optional DS41 clamp) and down-projection input pack/quantize.
     const float limit = desc.swiglu_limit;
-    const bool need_kq_d = (rd.kind == ProjKind::KQuant);
-    if (need_kq_d && int(kq_a_.size()) < total_flat) kq_a_.resize(size_t(total_flat));
-    const int d_blk = need_kq_d ? cpu::kq_act_block(rd.type) : 0;
-    dispatch_stage(ne, [&](int g) {
-        const auto & grp = groups[size_t(g)];
-        const float * ap[kMaxTokens];
-        for (int k = 0; k < grp.nt; ++k) {
-            const int idx = grp.off + k;
+    const bool need_qk_d = (rd.kind == ProjKind::KQuant);
+    if (need_q8_d && int(kq_a_.size()) < total_flat) kq_a_.resize(size_t(total_flat));
+    const int d_blk = need_q8_d ? (iq_q8_d ? cpu::iq_bank_q8_act_block(rd.type) : cpu::kq_act_block(rd.type)) : 256;
+    if (rd.kind != ProjKind::X3 && !need_qk_d && total_flat <= threads_ && F_ >= 512 && (F_ % 256) == 0) {
+        const int s2_blks = F_ / 256;
+        if (need_q8_d) {
+            const int nb_d = F_ / d_blk;
+            for (int idx = 0; idx < total_flat; ++idx) {
+                auto & xq = kq_a_[size_t(idx)];
+                xq.cols = F_;
+                xq.block = d_blk;
+                xq.q.resize(size_t(F_));
+                xq.d.resize(size_t(nb_d));
+                xq.sum16.resize(size_t(F_ / 16));
+            }
+        }
+        dispatch_stage(total_flat * s2_blks, [&](int item) {
+            const int idx = item / s2_blks;
+            const int b = item % s2_blks;
+            const int j0 = b * 256;
             const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
-            float * dst = act_.data() + size_t(idx) * size_t(F_);
-            for (int j = 0; j < F_; ++j) {
-                float gv = bf_round(gu[j]);
-                float uv = bf_round(gu[F_ + j]);
+            float * dst = act_.data() + size_t(idx) * size_t(F_) + size_t(j0);
+            for (int j = 0; j < 256; ++j) {
+                float gv = bf_round(gu[j0 + j]);
+                float uv = bf_round(gu[F_ + j0 + j]);
                 if (limit > 1e-6f) {
                     gv = std::min(gv, limit);
                     uv = std::clamp(uv, -limit, limit);
                 }
                 dst[j] = gv / (1.0f + std::exp(-gv)) * uv;
             }
-            if (need_kq_d) cpu::quantize_x(dst, F_, kq_a_[size_t(idx)], d_blk);
-            ap[k] = dst;
-        }
-        if (rd.kind == ProjKind::X3) cpu::x3_pack_inputs(ap, grp.nt, grp.x3_d.suh, F_, x3_pd_[size_t(g)]);
-    });
+            if (need_q8_d) {
+                auto & xq = kq_a_[size_t(idx)];
+                if (d_blk == 256) {
+                    cpu::quantize_x_block(dst, 256, xq.d[size_t(b)], xq.q.data() + j0, xq.sum16.data() + b * 16, 16);
+                } else {
+                    for (int sb = 0; sb < 8; ++sb) {
+                        const int sidx = b * 8 + sb;
+                        cpu::quantize_x_block(dst + sb * 32, 32, xq.d[size_t(sidx)],
+                                              xq.q.data() + j0 + sb * 32, xq.sum16.data() + sidx * 2, 2);
+                    }
+                }
+            }
+        });
+    } else {
+        dispatch_stage(ne, [&](int g) {
+            const auto & grp = groups[size_t(g)];
+            const float * ap[kMaxTokens];
+            for (int k = 0; k < grp.nt; ++k) {
+                const int idx = grp.off + k;
+                const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
+                float * dst = act_.data() + size_t(idx) * size_t(F_);
+                for (int j = 0; j < F_; ++j) {
+                    float gv = bf_round(gu[j]);
+                    float uv = bf_round(gu[F_ + j]);
+                    if (limit > 1e-6f) {
+                        gv = std::min(gv, limit);
+                        uv = std::clamp(uv, -limit, limit);
+                    }
+                    dst[j] = gv / (1.0f + std::exp(-gv)) * uv;
+                }
+                if (need_q8_d) cpu::quantize_x(dst, F_, kq_a_[size_t(idx)], d_blk, need_qk_d);
+                ap[k] = dst;
+            }
+            if (rd.kind == ProjKind::X3) cpu::x3_pack_inputs(ap, grp.nt, grp.x3_d.suh, F_, x3_pd_[size_t(g)]);
+        });
+    }
 
     // Stage 3: down projection -> BF16 rows written directly to `out_bf16[out_row * H]`.
     const int dn_blks = rd.kind == ProjKind::X3 ? (H_ / 128) : ((H_ + kKqRows3 - 1) / kKqRows3);
@@ -1223,16 +1281,21 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         } else if (rd.kind == ProjKind::IqBank) {
             const auto * W = reinterpret_cast<const uint8_t *>(grp.block + off_d_w);
             const auto * A = reinterpret_cast<const uint8_t *>(grp.block + off_d_a);
-            const float * xp[kMaxTokens];
             float * yp[kMaxTokens];
-            for (int k = 0; k < grp.nt; ++k) {
-                xp[k] = act_.data() + size_t(grp.off + k) * size_t(F_);
-                yp[k] = ytmp[k];
+            for (int k = 0; k < grp.nt; ++k) yp[k] = ytmp[k];
+            if (iq_q8_d) {
+                const cpu::Xq * xqp[kMaxTokens];
+                for (int k = 0; k < grp.nt; ++k) xqp[k] = &kq_a_[size_t(grp.off + k)];
+                cpu::iq_bank_matmul_q8(rd.type, W, A, F_, xqp, grp.nt, r0, r0 + rc, yp);
+            } else {
+                const float * xp[kMaxTokens];
+                for (int k = 0; k < grp.nt; ++k) xp[k] = act_.data() + size_t(grp.off + k) * size_t(F_);
+                cpu::iq_bank_matmul(rd.type, W, A, F_, xp, grp.nt, r0, r0 + rc, yp);
             }
-            cpu::iq_bank_matmul(rd.type, W, A, F_, xp, grp.nt, r0, r0 + rc, yp);
         } else {
             const auto * W = reinterpret_cast<const uint8_t *>(grp.block + off_d_w);
-            const auto * A = desc.piece[5] ? reinterpret_cast<const uint8_t *>(grp.block + off_d_a) : nullptr;
+            const size_t aux_b = desc.piece[5];
+            const auto * A = aux_b ? reinterpret_cast<const uint8_t *>(grp.block + off_d_a) : nullptr;
             run_kq_rows(
                 rd.type, W, A, F_, r0, r0 + rc, grp.nt,
                 [&](int k) { return &kq_a_[size_t(grp.off + k)]; },

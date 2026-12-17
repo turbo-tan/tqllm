@@ -330,6 +330,62 @@ int main() {
             ++g_failures;
         }
 
+        // Q8_K int8-activation AVX2 path: check accuracy vs exact FP32 reference across m = 1..kMaxM,
+        // bitwise agreement between m = 1 (2-row lockstep) and row 0 of m = 6 (multi-token), and validation.
+        if (tqllm::cpu::iq_bank_q8_supported(ty)) {
+            const int act_blk = tqllm::cpu::iq_bank_q8_act_block(ty);
+            check(act_blk == (ty == tqllm::GGML_IQ4_NL ? 32 : 256), "iq_bank_q8_act_block matches format");
+            std::vector<tqllm::cpu::Xq> xqs(kMaxM);
+            for (int t = 0; t < kMaxM; ++t)
+                tqllm::cpu::quantize_x(xs[size_t(t)].data(), cols, xqs[size_t(t)], act_blk, /*fill_qk=*/false);
+
+            double sum_err2 = 0.0, sum_ref2 = 0.0;
+            std::vector<float> y_m1;
+            for (int m = 1; m <= kMaxM; ++m) {
+                std::vector<const tqllm::cpu::Xq *> xqp(static_cast<size_t>(m), nullptr);
+                std::vector<std::vector<float>> yq(static_cast<size_t>(m), std::vector<float>(static_cast<size_t>(r1 - r0), -99.f));
+                std::vector<float *> yqp(static_cast<size_t>(m), nullptr);
+                for (int t = 0; t < m; ++t) {
+                    xqp[size_t(t)] = &xqs[size_t(t)];
+                    yqp[size_t(t)] = yq[size_t(t)].data();
+                }
+                tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), cols, xqp.data(), m, r0, r1, yqp.data());
+                if (m == 1) y_m1 = yq[0];
+                if (m == 6) {
+                    check(yq[0] == y_m1, "q8 m=1 matches row 0 of m=6 bit-identically");
+                }
+                for (int t = 0; t < m; ++t) {
+                    for (int i = 0; i < r1 - r0; ++i) {
+                        const double ex = exact[size_t(t)][size_t(i)];
+                        const double qv = yq[size_t(t)][size_t(i)];
+                        const double d = qv - ex;
+                        sum_err2 += d * d;
+                        sum_ref2 += ex * ex;
+                    }
+                }
+            }
+            const double q8_rel_rms = std::sqrt(sum_err2 / std::max(1e-12, sum_ref2));
+            std::printf("type %3u q8 (act_blk=%3d): rel_rms=%.2e\n", ty, act_blk, q8_rel_rms);
+            if (q8_rel_rms > 1.5e-2) {
+                std::fprintf(stderr, "FAIL type %u: q8 rel_rms=%.3e > 1.5e-2\n", ty, q8_rel_rms);
+                ++g_failures;
+            }
+
+            // Validation: mismatched Xq::block must throw.
+            tqllm::cpu::Xq bad_xq;
+            tqllm::cpu::quantize_x(xs[0].data(), cols, bad_xq, act_blk == 256 ? 32 : 256, false);
+            const tqllm::cpu::Xq * bxp = &bad_xq;
+            float yq0[1] = {};
+            float * yqp0 = yq0;
+            bool threw_blk = false;
+            try {
+                tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), cols, &bxp, 1, 0, 1, &yqp0);
+            } catch (const std::invalid_argument &) {
+                threw_blk = true;
+            }
+            check(threw_blk, "q8 mismatched Xq::block throws invalid_argument");
+        }
+
         // Validation: null aux must throw.
         const float * x0 = xs[0].data();
         float y0[1] = {};
@@ -343,8 +399,9 @@ int main() {
         check(threw, "null aux throws invalid_argument");
     }
 
-    // Single-thread throughput on DS41-shaped gate/up matrices (2304 x 5120) for UD-Q2_K_XL hot types.
-    for (uint32_t ty : {tqllm::GGML_IQ2_S, tqllm::GGML_IQ3_XXS, tqllm::GGML_IQ3_S}) {
+    // Single-thread throughput on DS41-shaped gate/up matrices (2304 x 5120) for hot GGUF formats (FP32 vs Q8_K).
+    for (uint32_t ty : {tqllm::GGML_IQ1_S, tqllm::GGML_IQ2_XXS, tqllm::GGML_IQ2_XS, tqllm::GGML_IQ2_S,
+                        tqllm::GGML_IQ3_XXS, tqllm::GGML_IQ3_S, tqllm::GGML_Q2_K}) {
         const int R = 2304, C = 5120;
         std::vector<uint8_t> raw, W, aux;
         make_raw_and_bank(ty, R, C, rng, raw, W, aux);
@@ -358,7 +415,20 @@ int main() {
             tqllm::cpu::iq_bank_matmul(ty, W.data(), aux.data(), C, &xp, 1, 0, R, &yp);
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / kReps;
         const double bytes = double(W.size() + aux.size());
-        std::printf("perf type %2u %dx%d M=1 (1 thread): %.2f ms (%.1f GB/s)\n", ty, R, C, sec * 1e3, bytes / sec / 1e9);
+        if (tqllm::cpu::iq_bank_q8_supported(ty)) {
+            tqllm::cpu::Xq xq;
+            tqllm::cpu::quantize_x(x.data(), C, xq, tqllm::cpu::iq_bank_q8_act_block(ty), false);
+            const tqllm::cpu::Xq * xqp = &xq;
+            tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), C, &xqp, 1, 0, R, &yp);
+            const auto t1 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kReps; ++i)
+                tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), C, &xqp, 1, 0, R, &yp);
+            const double sec_q8 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() / kReps;
+            std::printf("perf type %2u %dx%d M=1 (1t): FP32 %.2f ms (%.1f GB/s) | Q8_K %.2f ms (%.1f GB/s, %.2fx)\n",
+                        ty, R, C, sec * 1e3, bytes / sec / 1e9, sec_q8 * 1e3, bytes / sec_q8 / 1e9, sec / sec_q8);
+        } else {
+            std::printf("perf type %2u %dx%d M=1 (1t): FP32 %.2f ms (%.1f GB/s)\n", ty, R, C, sec * 1e3, bytes / sec / 1e9);
+        }
     }
 
     if (g_failures) return 1;

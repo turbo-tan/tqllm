@@ -869,7 +869,30 @@ void matvec(BlockFn f, int bb, const uint8_t * W, int cols, const Xq & x, int r0
 }
 }  // namespace
 
-void quantize_x(const float * x, int cols, Xq & out, int block) {
+void quantize_x_block(const float * xb, int len, float & delta, int8_t * quant, int16_t * sums, int sum_count) {
+#ifdef TQ_KQ_X86
+    if (have_avx2() && (len % 16) == 0) {
+        quantize_x_block_avx2(xb, len, delta, quant, sums, sum_count);
+        return;
+    }
+#endif
+    float amax = 0.f;
+    for (int i = 0; i < len; ++i) amax = std::max(amax, std::fabs(xb[i]));
+    const float d = amax / 127.f, id = d > 0.f ? 1.f / d : 0.f;
+    delta = d;
+    for (int g = 0; g < sum_count; ++g) {
+        int s = 0;
+        if (16 * g >= len) { sums[g] = 0; continue; }
+        for (int i = 0; i < 16; ++i) {
+            const int v = int(std::lrintf(xb[16 * g + i] * id));
+            quant[16 * g + i] = int8_t(std::clamp(v, -127, 127));
+            s += quant[16 * g + i];
+        }
+        sums[g] = int16_t(s);
+    }
+}
+
+void quantize_x(const float * x, int cols, Xq & out, int block, bool fill_qk) {
     if (block != 32 && block != 256) throw std::invalid_argument("unsupported expert activation block");
     const int nb = (cols + block - 1) / block;
     const int sum_count = block / 16;
@@ -881,27 +904,9 @@ void quantize_x(const float * x, int cols, Xq & out, int block) {
     for (int k = 0; k < nb; ++k) {
         const float * xb = x + block * k;
         const int len = std::min(block, cols - block * k);
-#ifdef TQ_KQ_X86
-        if (have_avx2()) {
-            quantize_x_block_avx2(xb, len, out.d[size_t(k)], out.q.data() + block * k, out.sum16.data() + sum_count * k, sum_count);
-            continue;
-        }
-#endif
-        float amax = 0.f;
-        for (int i = 0; i < len; ++i) amax = std::max(amax, std::fabs(xb[i]));
-        const float d = amax / 127.f, id = d > 0.f ? 1.f / d : 0.f;
-        out.d[size_t(k)] = d;
-        for (int g = 0; g < sum_count; ++g) {
-            int s = 0;
-            if (16 * g >= len) { out.sum16[size_t(sum_count * k + g)] = 0; continue; }
-            for (int i = 0; i < 16; ++i) {
-                const int v = int(std::lrintf(xb[16 * g + i] * id));
-                out.q[size_t(block * k + 16 * g + i)] = int8_t(std::clamp(v, -127, 127));
-                s += out.q[size_t(block * k + 16 * g + i)];
-            }
-            out.sum16[size_t(sum_count * k + g)] = int16_t(s);
-        }
+        quantize_x_block(xb, len, out.d[size_t(k)], out.q.data() + block * k, out.sum16.data() + sum_count * k, sum_count);
     }
+    if (!fill_qk) return;
     // K order (kpack.hpp): per 64 values, byte i of each 32-value group's nibbles holds element P(i) (low) and P(i) + 4
     out.qk.resize(size_t(cols));
     for (int b = 0; b < cols / 64; ++b)
