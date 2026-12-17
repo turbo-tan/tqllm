@@ -3,11 +3,16 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#include <cerrno>
+#include <unistd.h>
+#endif
 
 using namespace tqllm;
 
@@ -743,6 +748,89 @@ int main(int argc, char ** argv) {
             ds41_normalize_dspark_gguf(bad_clamp);
             expect_throw([&] { (void) ds41_parse_dspark_config(bad_clamp, target); },
                          "rejects non-positive scalar swiglu_clamp_exp");
+        }
+        {
+            // Known informational dflash.* keys skip silently; unknown future dflash.* keys warn (sanitized) after commit.
+            GgufFile g_known = make_dflash_draft_mock(true);
+            g_known.kv["deepseek41-dflash-draft.dflash.n_target_layers"].num = 3;
+            g_known.kv["deepseek41-dflash-draft.dflash.head_hc_enabled"].num = 1;
+            g_known.kv["deepseek41-dflash-draft.dflash.dspark.enabled"].num = 1;
+            g_known.kv["deepseek41-dflash-draft.dflash.dspark.markov_rank"].num = double(R);
+            g_known.kv["deepseek41-dflash-draft.dflash.dspark.vocab_size"].num = double(target.vocab);
+            g_known.kv["deepseek41-dflash-draft.dflash.dspark.confidence_dim"].num = double(H + R);
+
+            GgufFile g_unk = make_dflash_draft_mock(true);
+            g_unk.kv["deepseek41-dflash-draft.dflash.future\x1bopt"].num = 42;
+
+            GgufFile g_fail = make_dflash_draft_mock(true);
+            g_fail.kv["deepseek41-dflash-draft.dflash.future_option"].num = 7;
+            g_fail.tensors["fc.weight"] = g_fail.tensors.at("dflash.fc.weight");
+#if !defined(_WIN32)
+            struct ScopedFd {
+                int fd = -1;
+                ~ScopedFd() {
+                    if (fd >= 0) close(fd);
+                }
+            };
+            auto retry_dup2 = [](int from, int to) {
+                int rc = -1;
+                do { rc = dup2(from, to); } while (rc < 0 && errno == EINTR);
+                return rc;
+            };
+            auto capture_stderr = [&](const auto & fn) -> std::string {
+                std::fflush(stderr);
+                int fds[2];
+                if (pipe(fds) != 0) throw std::runtime_error("pipe failed");
+                ScopedFd rd{fds[0]}, wr{fds[1]};
+                ScopedFd saved{dup(STDERR_FILENO)};
+                if (saved.fd < 0) throw std::runtime_error("dup failed");
+                if (retry_dup2(wr.fd, STDERR_FILENO) < 0) throw std::runtime_error("dup2 redirect failed");
+                close(wr.fd);
+                wr.fd = -1;
+                std::exception_ptr ep;
+                try {
+                    fn();
+                } catch (...) {
+                    ep = std::current_exception();
+                }
+                std::fflush(stderr);
+                const int restored = retry_dup2(saved.fd, STDERR_FILENO);
+                close(saved.fd);
+                saved.fd = -1;
+                if (restored < 0) {
+                    if (ep) std::rethrow_exception(ep);
+                    throw std::runtime_error("dup2 restore failed");
+                }
+                std::string out;
+                char buf[256];
+                for (;;) {
+                    const ssize_t r = read(rd.fd, buf, sizeof(buf));
+                    if (r > 0) out.append(buf, size_t(r));
+                    else if (r == 0) break;
+                    else if (errno != EINTR) throw std::runtime_error("read stderr pipe failed");
+                }
+                if (ep) std::rethrow_exception(ep);
+                return out;
+            };
+            const std::string known_err = capture_stderr([&] { ds41_normalize_dspark_gguf(g_known); });
+            check(known_err.empty(), "known informational deepseek41-dflash-draft.dflash.* keys emit no warning");
+            const std::string unk_err = capture_stderr([&] { ds41_normalize_dspark_gguf(g_unk); });
+            check(unk_err.find("deepseek41-dflash-draft.dflash.future?opt") != std::string::npos &&
+                      unk_err.find('\x1b') == std::string::npos,
+                  "unknown deepseek41-dflash-draft.dflash.* key warns with control chars sanitized");
+            const std::string fail_err = capture_stderr([&] {
+                expect_throw([&] { ds41_normalize_dspark_gguf(g_fail); },
+                             "unknown key + tensor collision throws during normalization");
+            });
+            check(fail_err.empty(), "failed normalization emits no spurious unknown-key warning");
+#else
+            ds41_normalize_dspark_gguf(g_known);
+            ds41_normalize_dspark_gguf(g_unk);
+            expect_throw([&] { ds41_normalize_dspark_gguf(g_fail); },
+                         "unknown key + tensor collision throws during normalization");
+#endif
+            check(g_known.str("general.architecture") == "dflash" && g_unk.str("general.architecture") == "dflash",
+                  "deepseek41-dflash-draft with known/unknown dflash.* keys completes normalization");
         }
     }
 

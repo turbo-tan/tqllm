@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <limits>
 #include <set>
@@ -114,6 +115,17 @@ GgufValue json_num_array(const Json & v, const char * field) {
 void insert_tensor_checked(std::map<std::string, GgufTensor> & out, std::string dst, const GgufTensor & t) {
     if (!out.emplace(dst, t).second)
         throw std::runtime_error("deepseek41 dspark: duplicate tensor after layout normalization: " + dst);
+}
+
+void commit_normalized_gguf(GgufFile & g, std::map<std::string, GgufValue> staged_kv,
+                            std::map<std::string, GgufTensor> renamed) {
+    std::map<std::string, GgufValue> next_kv = g.kv;
+    for (auto & [k, v] : staged_kv) next_kv[k] = std::move(v);
+    GgufValue arch;
+    arch.str = "dflash";
+    next_kv["general.architecture"] = std::move(arch);
+    g.kv.swap(next_kv);
+    g.tensors.swap(renamed);
 }
 
 void normalize_deepseek41_dspark(GgufFile & g) {
@@ -263,15 +275,14 @@ void normalize_deepseek41_dspark(GgufFile & g) {
             insert_tensor_checked(renamed, name, ten);
         }
     }
-    for (auto & [k, v] : staged_kv) g.kv[k] = std::move(v);
-    g.tensors = std::move(renamed);
-    g.kv["general.architecture"].str = "dflash";
+    commit_normalized_gguf(g, std::move(staged_kv), std::move(renamed));
 }
 
 void normalize_deepseek41_dflash_draft(GgufFile & g) {
     constexpr std::string_view kPfx = "deepseek41-dflash-draft.";
     std::map<std::string, GgufValue> staged_kv;
     std::set<std::string> seen_explicit;
+    std::vector<std::string> unknown_keys;
     for (const auto & [k, v] : g.kv) {
         if (k.compare(0, kPfx.size(), kPfx) != 0) continue;
         const std::string_view rest = std::string_view(k).substr(kPfx.size());
@@ -284,7 +295,25 @@ void normalize_deepseek41_dflash_draft(GgufFile & g) {
         else if (rest == "dflash.sample_from_anchor" || rest == "dflash.dspark.sample_from_anchor")
             dst = "dflash.sample_from_anchor";
         else if (rest.compare(0, 7, "dflash.") != 0) dst = "dflash." + std::string(rest);
-        else continue;
+        else {
+            static constexpr std::string_view kKnownIgnored[] = {
+                "dflash.n_target_layers",
+                "dflash.capture_layer_ids",
+                "dflash.head_hc_enabled",
+                "dflash.dspark.enabled",
+                "dflash.dspark.markov_rank",
+                "dflash.dspark.vocab_size",
+                "dflash.dspark.confidence_dim",
+            };
+            const bool known = std::find(std::begin(kKnownIgnored), std::end(kKnownIgnored), rest) != std::end(kKnownIgnored);
+            if (!known) {
+                std::string safe = k;
+                for (char & ch : safe)
+                    if (static_cast<unsigned char>(ch) < 32u || ch == 127) ch = '?';
+                unknown_keys.push_back(std::move(safe));
+            }
+            continue;
+        }
         if (!seen_explicit.insert(dst).second)
             throw std::runtime_error("deepseek41 dspark: conflicting metadata keys mapping to " + dst);
         staged_kv[dst] = v;
@@ -306,9 +335,9 @@ void normalize_deepseek41_dflash_draft(GgufFile & g) {
         }
         insert_tensor_checked(renamed, std::move(dst), ten);
     }
-    for (auto & [k, v] : staged_kv) g.kv[k] = std::move(v);
-    g.tensors = std::move(renamed);
-    g.kv["general.architecture"].str = "dflash";
+    commit_normalized_gguf(g, std::move(staged_kv), std::move(renamed));
+    for (const std::string & uk : unknown_keys)
+        std::fprintf(stderr, "deepseek41 dspark: ignoring unknown metadata key '%s'\n", uk.c_str());
 }
 
 }  // namespace
