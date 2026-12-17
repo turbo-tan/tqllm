@@ -18,7 +18,8 @@ struct Xq {
     std::vector<float> d;
     std::vector<int16_t> sum16;
 };
-void quantize_x(const float * x, int cols, Xq & out, int block = 256);  // block 32 only for Q8_0/MXFP4/NVFP4
+void quantize_x(const float * x, int cols, Xq & out, int block = 256, bool fill_qk = true);  // block 32 only for Q8_0/MXFP4/NVFP4
+void quantize_x_block(const float * x, int len, float & delta, int8_t * quant, int16_t * sums, int sum_count);
 
 // GGML type ids: Q8_0 8, Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, MXFP4 39 (per 32: 1 B E8M0 + 16 B E2M1),
 // NVFP4 40 (ggml's: per 64, 4 UE4M3 scales; no K-quant mins).
