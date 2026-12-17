@@ -199,7 +199,7 @@ void from_head(FnConfig & run, std::vector<int> & v) {
 // same position, capacity and draft bound, and keeps the grown capacity only when all of them grew. When the memory does
 // not hold it the reply ends where the capacity does (finish reason length) instead of failing the step.
 bool FlashNextEngine::grow_reply(SlotState & sl) {
-    if (!tqllm::flashnext::kv_grow_reply_on(f_.cp->run.small_card) || !sl.model_ || sl.model_->rope_mm || sl.done_) return true;
+    if (!tqllm::flashnext::kv_grow_reply_on() || !sl.model_ || sl.model_->rope_mm || sl.done_) return true;
     auto & m = *sl.model_;
     const size_t ahead = size_t(std::max(0, f_.drafts)) + 1, pos = size_t(m.position), cap = size_t(m.kv_capacity);
     const size_t remaining = sl.generate_ > int(sl.out_.size()) ? size_t(sl.generate_ - int(sl.out_.size())) : 0;
@@ -531,7 +531,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     std::vector<int> act;
     for (int i = 0; i < n; ++i) {
         auto & sl = slots_[size_t(ids[i])];
-        if (!sl.done_ && sl.model_ && sl.model_->mtp_pending && tqllm::flashnext::kv_grow_reply_on(f_.cp->run.small_card) &&
+        if (!sl.done_ && sl.model_ && sl.model_->mtp_pending && tqllm::flashnext::kv_grow_reply_on() &&
             tqllm::flashnext::reply_grow_rows(size_t(sl.model_->position), size_t(std::max(0, f_.drafts)) + 1,
                                               size_t(std::max(0, sl.generate_ - int(sl.out_.size()))), size_t(sl.model_->kv_capacity), size_t(slot_context()))) {
             select_slot(ids[i]); sl.d1_ = sl.model_->mtp_batch_end();  // the pending MTP rows land before the K/V moves

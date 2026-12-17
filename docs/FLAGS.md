@@ -29,7 +29,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQFN_KV` | - | KV format for Flash-Next attention (name from the KV format registry; default bf16) |  |
 | `TQFN_KV_HOST` | auto | auto (default): on for discrete GPUs, off on unified memory; 1 / 0 force it. On: K/V older than TQFN_KV_HOST_KEEP positions lives in host memory after a long prompt (frees VRAM for expert banks; decode copies only the selected rows) |  |
 | `TQFN_KV_HOST_KEEP` | 32768 (16384 on small cards) | positions of K/V kept on the device with TQFN_KV_HOST=1 (16384 on <=16 GB cards so 32K-64K contexts offload old K/V; 32768 otherwise) |  |
-| `TQFN_KV_GROW_REPLY` | auto | auto: on for a small (<=16 GB) card, off otherwise; 1: a sequence's K/V is sized for its prompt and the first 2048 reply rows and grows in place while the reply is written (grow_kept), instead of mapping max_tokens rows up front; a reply that cannot grow ends with finish reason length |  |
+| `TQFN_KV_GROW_REPLY` | 0 | 1: a sequence's K/V is sized for its prompt and the first 2048 reply rows and grows in place while the reply is written (grow_kept), instead of mapping max_tokens rows up front; a reply that cannot grow ends with finish reason length |  |
 | `TQFN_LAYER_SLOTS` | - | comma list of expert slots per layer (overrides the packed file's .slots profile) |  |
 | `TQFN_MTP_SLOTS` | 256 | MTP expert slots (every expert when the trunk keeps every expert; 64 on small cards) |  |
 | `TQFN_PREFILL_INT8` | 0 | 1 / 2: int8 activations for the layer-major expert GEMMs (per-32 / per-token scales) |  |

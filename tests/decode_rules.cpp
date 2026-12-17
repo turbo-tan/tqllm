@@ -532,10 +532,6 @@ int main() {
               "a prefix at or past the budget reads the quantized rows only");
         check(!kept_prefix_lacks_dense(0, 4160, true, false), "nothing kept: nothing to check");
         // TQFN_KV_GROW_REPLY: the reply's rows beyond the first 2048 are mapped while it is written
-        // #231: unset = on for a small card only; an explicit 0 / 1 wins
-        check(kv_grow_reply_default(nullptr, true) && !kv_grow_reply_default(nullptr, false) && kv_grow_reply_default("", true),
-              "#231: unset grows replies on a small card only");
-        check(!kv_grow_reply_default("0", true) && kv_grow_reply_default("1", false), "#231: TQFN_KV_GROW_REPLY=0 / 1 still decide");
         check(reply_reserve_rows(16384, false) == 16384 && reply_reserve_rows(16384, true) == 2048 && reply_reserve_rows(200, true) == 200,
               "growing replies reserve their first 2048 rows (or max_tokens when smaller)");
         check(cached_sequence_rows(77744, reply_reserve_rows(16384, true), 131072) == 77744 + 2048 + 16 + 4096 &&

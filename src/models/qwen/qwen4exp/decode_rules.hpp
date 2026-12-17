@@ -681,10 +681,7 @@ inline size_t reply_grow_rows(size_t position, size_t ahead, size_t remaining, s
 inline size_t reply_tokens_left(size_t position, size_t ahead, size_t capacity) {
     return position + ahead + 8 < capacity ? capacity - position - ahead - 8 : 0;
 }
-// TQFN_KV_GROW_REPLY set: 1 on, 0 off. Unset: on for a small card (#231: a 16 GB card keeps ~660 MB beside the expert
-// banks; mapping a 16384-token reply up front failed every request without max_tokens with "attention KV page")
-inline bool kv_grow_reply_default(const char * env, bool small_card) { return env && *env ? *env != '0' : small_card; }
-inline bool kv_grow_reply_on(bool small_card) { return kv_grow_reply_default(std::getenv("TQFN_KV_GROW_REPLY"), small_card); }
+inline bool kv_grow_reply_on() { static const bool on = [] { const char * e = std::getenv("TQFN_KV_GROW_REPLY"); return e && *e && *e != '0'; }(); return on; }
 // the K/V rows the kept sequence has for the next request: kept_rows when it holds it, else it grows (its rows copied, or
 // more pages mapped) to the request plus room for the next turn, by a quarter at least so a long chat does not grow every
 // turn, never past the slot context; 0: the slot does not hold the request. Reading the whole prompt again instead cost a
