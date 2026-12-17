@@ -1,6 +1,7 @@
 // Exact FP32-activation CPU matmul for bank-packed GGUF IQ / Q2_K / Q3_K / NVFP4G expert layouts (see cpu_iq.hpp).
 // Layouts match WeightFormat::load_into() in src/formats/weight/q4.cpp and dequantization in src/formats/weight/dequant.cpp.
 #include "cpu_iq.hpp"
+#include "cpu_iq_tables.hpp"
 
 #include "gguf.hpp"
 
@@ -16,8 +17,8 @@
 #endif
 
 namespace tqllm { namespace cpu {
-namespace {
 
+namespace iq_detail {
 const uint64_t kIq2XxsGrid[256] = {
 #include "iq2xxs_grid.inc"
 };
@@ -39,6 +40,17 @@ const uint64_t kIq1SGrid[2048] = {
 const uint8_t kSignsIq2Xs[128] = {
 #include "ksigns_iq2xs.inc"
 };
+}  // namespace iq_detail
+
+namespace {
+
+using iq_detail::kIq1SGrid;
+using iq_detail::kIq2SGrid;
+using iq_detail::kIq2XsGrid;
+using iq_detail::kIq2XxsGrid;
+using iq_detail::kIq3SGrid;
+using iq_detail::kIq3XxsGrid;
+using iq_detail::kSignsIq2Xs;
 alignas(16) const int8_t kValuesIq4Nl[16] = {
 #include "kvalues_iq4nl.inc"
 };

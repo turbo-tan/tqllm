@@ -1,5 +1,6 @@
 // DeepSeek-V4.1 CUDA serve extension tests (vision image injection, Engram masking, prefix reuse, and
 // multi-format routed-expert parity). Part of test-ds41-cuda-parity (fixture from ds41_ref.cpp).
+#include "cpu_iq.hpp"
 #include "dequant.hpp"
 #include "device_caps.hpp"
 #include "ds41_config.hpp"
@@ -479,9 +480,11 @@ void test_gguf_cpu_lane_parity() {
         exec.run(desc, x.data(), N_TOK, asgs.data(), N_TOK, out_bf.data());
 
         double max_err = 0.0, max_ref = 0.0;
-        const bool any_kq_int8_act = (tg == GGML_Q4_K || tg == GGML_Q5_K || tg == GGML_Q6_K || tg == GGML_Q8_0 || tg == GGML_MXFP4 ||
-                                      tu == GGML_Q4_K || tu == GGML_Q5_K || tu == GGML_Q6_K || tu == GGML_Q8_0 || tu == GGML_MXFP4 ||
-                                      td == GGML_Q4_K || td == GGML_Q5_K || td == GGML_Q6_K || td == GGML_Q8_0 || td == GGML_MXFP4);
+        auto uses_int8_act = [](uint32_t t) {
+            return t == GGML_Q4_K || t == GGML_Q5_K || t == GGML_Q6_K || t == GGML_Q8_0 || t == GGML_MXFP4 ||
+                   cpu::iq_bank_q8_supported(t);
+        };
+        const bool any_kq_int8_act = uses_int8_act(tg) || uses_int8_act(tu) || uses_int8_act(td);
         for (int t = 0; t < N_TOK; ++t) {
             const float *xt = x.data() + size_t(t) * size_t(H);
             std::vector<float> act(static_cast<size_t>(F), 0.f);
