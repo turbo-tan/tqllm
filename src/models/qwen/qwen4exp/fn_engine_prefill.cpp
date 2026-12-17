@@ -20,8 +20,11 @@ void FlashNextEngine::ledger(const char * at) const {
     const double M = 1048576.0, trunk = f_.cache->stats().device_bytes / M, mtp = (f_.mtp_cache ? f_.mtp_cache->stats().device_bytes : 0) / M,
                  stage = 2.0 * DecodeModel::stage().half_bytes / M, arena = f_.arena.size / M, gdn = tqllm_cuda::fn_gdn_workspace_bytes() / M,
                  inuse = (tot - fr) / M, other = inuse - res / M - trunk - mtp - stage - arena - gdn;
+    size_t kv = 0; for (const auto & sl : slots_) if (sl.model_) kv += sl.model_->kv_device_bytes();
+    // other, split: the slots' attention K/V on the device, and every tracked device allocation (K/V pages included)
     std::fprintf(stderr, "LEDGER %s: in use %.0f = pool %.0f (used %.0f) + trunk banks %.0f + MTP banks %.0f + staging %.0f + arena %.0f + "
-                 "GDN ws %.0f + other %.0f | free %.0f\n", at, inuse, res / M, used / M, trunk, mtp, stage, arena, gdn, other, fr / M);
+                 "GDN ws %.0f + other %.0f (K/V %.0f, tracked %.0f) | free %.0f\n", at, inuse, res / M, used / M, trunk, mtp, stage, arena,
+                 gdn, other, kv / M, tqllm_cuda::dev_bytes_counter().load() / M, fr / M);
 }
 
 void FlashNextEngine::refill_borrowed(bool before_catchup) {
