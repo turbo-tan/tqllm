@@ -379,7 +379,8 @@ static void oom_frees_partial() {
     try { tqllm_cuda::QsaGather g(10, row, row, rows, 0, false); }
     catch (const std::runtime_error & e) { oom = std::strstr(e.what(), "out of memory") != nullptr; }
     require(oom, "a row cache larger than free memory throws out of memory");
-    require(cudaGetLastError() == cudaSuccess, "no sticky error after the failed allocation");
+    (void)cudaGetLastError();  // the failed cudaMalloc's error, read once (make_host_gather does the same)
+    require(cudaDeviceSynchronize() == cudaSuccess && cudaGetLastError() == cudaSuccess, "no sticky error after the failed allocation");
     size_t free1 = 0; ck(cudaMemGetInfo(&free1, &total));
     require(free1 + (size_t(64) << 20) >= free0, "the partly made gather freed its K cache");
 }
