@@ -3,6 +3,14 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### New
+- DeepSeek-V4.1-Flash DSpark (`-md`): accept community DSpark GGUF layouts (`deepseek41-dspark` with
+  `dspark.source_config` JSON / `dspark.*` overrides / `mtp.*` tensors / `F32` `markov_w1`, `deepseek41-dflash-draft`
+  with nested `dflash.*` keys / `dflash.dspark.*` tensors / 1D or 2D `F16` confidence head + optional scalar bias /
+  quantized `Q2_K` + `Q4_K` + `F16` weights, and `dflash` GGUFs omitting `dflash.has_confidence_head`).
+
 ## 3.3.0 (2026-12-17)
 
 ### New

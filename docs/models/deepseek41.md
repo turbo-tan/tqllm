@@ -30,8 +30,9 @@ repeat / frequency / presence penalties; with `temperature: 0` it is greedy and 
 context-lookup speculative drafting is enabled by default (exact with respect to the verify pass; override via
 `--draft-max N` or `TQLLM_DS41_SUFFIX_DRAFT=auto|off|0..7`, and in `--split layer` mode all ranks must use the same
 `TQLLM_DS41_SUFFIX_DRAFT`). Optional native DSpark neural drafting is enabled with `-md / --model-draft`, accepting
-either a standalone DSpark GGUF (`general.architecture = "dflash"`, e.g. `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf`
-or `dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf`) or an EXL3 checkpoint folder containing `mtp.0..2` (`GGML_X3` experts). DSpark runs on the
+a standalone DSpark GGUF (`general.architecture` `"dflash"`, `"deepseek41-dspark"`, or `"deepseek41-dflash-draft"`,
+including `[H+R]` or `[H+R, 1]` confidence weight with optional scalar bias and omitted `has_confidence_head` enabling
+the head when its weight exists) or an EXL3 checkpoint folder containing `mtp.0..2` (`GGML_X3` experts). DSpark runs on the
 last split rank alongside `output.weight` and layers 37-39; only the last rank opens the drafter file, though in
 `--split layer` mode all ranks must pass the same `-md` value. Its VRAM footprint and lowest tapped layer are accounted
 for automatically by `--split layer` (staying GPU-resident when headroom allows, or offloading to CPU otherwise), and confidence truncation is configured via `TQLLM_DS41_DSPARK_CONF` (`auto` =

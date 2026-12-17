@@ -34,7 +34,7 @@ __global__ void k_hc_collapse_into(const float * __restrict__ h, const float * _
     dst[size_t(t) * size_t(stride) + size_t(col_off) + size_t(i)] = sum;
 }
 
-__global__ void k_dspark_gather_row(const void * __restrict__ table, bool is_bf16,
+__global__ void k_dspark_gather_row(const void * __restrict__ table, DsparkRowType dtype,
                                     const int * __restrict__ tok_id, float * __restrict__ out_f32,
                                     __half * __restrict__ out_h, int rows, int width) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -42,12 +42,15 @@ __global__ void k_dspark_gather_row(const void * __restrict__ table, bool is_bf1
     const int id = tok_id[0];
     float v = 0.0f;
     if (id >= 0 && id < rows) {
-        if (is_bf16) {
+        if (dtype == DsparkRowType::BF16) {
             const auto * row = static_cast<const __nv_bfloat16 *>(table) + size_t(id) * size_t(width);
             v = __bfloat162float(row[i]);
-        } else {
+        } else if (dtype == DsparkRowType::F16) {
             const auto * row = static_cast<const __half *>(table) + size_t(id) * size_t(width);
             v = __half2float(row[i]);
+        } else if (dtype == DsparkRowType::F32) {
+            const auto * row = static_cast<const float *>(table) + size_t(id) * size_t(width);
+            v = row[i];
         }
     }
     if (out_f32) out_f32[i] = v;
@@ -123,7 +126,8 @@ __global__ void k_dspark_argmax_stage2(const float * __restrict__ blk_val, const
 }
 
 __global__ void k_dspark_conf_dot(const float * __restrict__ conf_w, const float * __restrict__ h_norm,
-                                  const float * __restrict__ m_vec, int H, int R, float * __restrict__ out_prob) {
+                                  const float * __restrict__ m_vec, int H, int R, float conf_bias,
+                                  float * __restrict__ out_prob) {
     __shared__ float red[32];
     float sum = 0.0f;
     for (int i = threadIdx.x; i < H; i += blockDim.x) sum = __fmaf_rn(conf_w[i], h_norm[i], sum);
@@ -137,7 +141,7 @@ __global__ void k_dspark_conf_dot(const float * __restrict__ conf_w, const float
         const int nw = blockDim.x >> 5;
         float tot = lane < nw ? red[lane] : 0.0f;
         tot = common::warp_sum(tot);
-        if (lane == 0) out_prob[0] = common::sigm(tot);
+        if (lane == 0) out_prob[0] = common::sigm(tot + conf_bias);
     }
 }
 
@@ -189,10 +193,10 @@ void ds41_hc_collapse_into(const float * h, const float * pre, float * dst,
     k_hc_collapse_into<<<grid, 256, 0, s>>>(h, pre, dst, col_off, stride, hc, H, n);
 }
 
-void ds41_dspark_gather_row(const void * table, bool is_bf16, const int * tok_id,
+void ds41_dspark_gather_row(const void * table, DsparkRowType dtype, const int * tok_id,
                             float * out_f32, __half * out_h, int rows, int width, cudaStream_t s) {
     if (width <= 0 || rows <= 0) return;
-    k_dspark_gather_row<<<unsigned((width + 255) / 256), 256, 0, s>>>(table, is_bf16, tok_id, out_f32, out_h, rows, width);
+    k_dspark_gather_row<<<unsigned((width + 255) / 256), 256, 0, s>>>(table, dtype, tok_id, out_f32, out_h, rows, width);
 }
 
 void ds41_dspark_add_argmax(const float * logits, const float * add, int n, float * tmp_vals, int * tmp_idx,
@@ -204,8 +208,8 @@ void ds41_dspark_add_argmax(const float * logits, const float * add, int n, floa
 }
 
 void ds41_dspark_conf_dot(const float * conf_w, const float * h_norm, const float * m_vec,
-                          int H, int R, float * out_prob, cudaStream_t s) {
-    k_dspark_conf_dot<<<1, 256, 0, s>>>(conf_w, h_norm, m_vec, H, R, out_prob);
+                          int H, int R, float * out_prob, cudaStream_t s, float conf_bias) {
+    k_dspark_conf_dot<<<1, 256, 0, s>>>(conf_w, h_norm, m_vec, H, R, conf_bias, out_prob);
 }
 
 void ds41_dspark_f32_to_half_rowscale(const float * x, __half * out_h, float * row_scales,
