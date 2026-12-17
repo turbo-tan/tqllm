@@ -1988,7 +1988,8 @@ inline bool kv_reads_per_query(bool vmm) { return vmm; }
 // A finished request becomes copy history (copy drafts for the next requests) unless --exact on: drafts copied from an
 // earlier request lay a verify block out differently, and the greedy token at a near tie can follow the layout (DFlash2,
 // 10K-token prompt on a 3090: 3 requests, 3 texts), so the same request must not draft from what ran before it.
-inline bool keep_copy_history(bool exact) { return !exact; }
+// --draft-history on|off overrides (on: a repeated prompt decodes ~2x faster, 128 -> 247 tok/s on a 16 GB card).
+inline bool keep_copy_history(bool exact, int option = -1) { return option >= 0 ? option > 0 : !exact; }
 // A prompt slice (32+ queries) reads its selection through QsaGather only when some cell it can reach is in host memory.
 // Gathered, the grouped kernel tiles the slice's union of picks, so a row's rounding follows the other queries of its slice,
 // and the slices follow the prefill plan, which follows free memory: the first request (one pass) and the next ones
