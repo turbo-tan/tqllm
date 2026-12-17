@@ -152,13 +152,18 @@ QsaGather::QsaGather(int max_cells, size_t row_k_bytes, size_t row_v_bytes, int 
         throw std::invalid_argument("QSA gather: invalid shape");
     if (shared) sc_ = &shared_gather_scratch();
     else { own_ = std::make_unique<Scratch>(); own_->owned = true; own_->scan = g_gather_scan; sc_ = own_.get(); }
-    ck(cudaMalloc(&counters_, 2 * sizeof(unsigned long long))); ck(cudaMemset(counters_, 0, 2 * sizeof(unsigned long long)));
-    if (cache_rows_) {
-        ck(cudaMalloc(&tag_, size_t(cache_rows_) * sizeof(int))); ck(cudaMemset(tag_, 0xff, size_t(cache_rows_) * sizeof(int)));  // -1: empty
-        ck(cudaMalloc(&claim_, size_t(cache_rows_) * sizeof(int))); ck(cudaMemset(claim_, 0x7f, size_t(cache_rows_) * sizeof(int)));  // ~INT_MAX
-        ck(cudaMalloc(&ck_, size_t(cache_rows_) * row_k_bytes_)); ck(cudaMalloc(&cv_, size_t(cache_rows_) * row_v_bytes_));
+    try {  // a throw here runs no destructor: what was allocated is freed before the caller sees out of memory
+        ck(cudaMalloc(&counters_, 2 * sizeof(unsigned long long))); ck(cudaMemset(counters_, 0, 2 * sizeof(unsigned long long)));
+        if (cache_rows_) {
+            ck(cudaMalloc(&tag_, size_t(cache_rows_) * sizeof(int))); ck(cudaMemset(tag_, 0xff, size_t(cache_rows_) * sizeof(int)));  // -1: empty
+            ck(cudaMalloc(&claim_, size_t(cache_rows_) * sizeof(int))); ck(cudaMemset(claim_, 0x7f, size_t(cache_rows_) * sizeof(int)));  // ~INT_MAX
+            ck(cudaMalloc(&ck_, size_t(cache_rows_) * row_k_bytes_)); ck(cudaMalloc(&cv_, size_t(cache_rows_) * row_v_bytes_));
+        }
+        sc_->need(max_cells, max_rows, row_k_bytes_, row_v_bytes_, nullptr);
+    } catch (...) {
+        cudaFree(tag_); cudaFree(claim_); cudaFree(ck_); cudaFree(cv_); cudaFree(counters_);
+        throw;
     }
-    sc_->need(max_cells, max_rows, row_k_bytes_, row_v_bytes_, nullptr);
 }
 QsaGather::~QsaGather() { cudaFree(tag_); cudaFree(claim_); cudaFree(ck_); cudaFree(cv_); cudaFree(counters_); }
 const void * QsaGather::keys() const { return sc_->k; }

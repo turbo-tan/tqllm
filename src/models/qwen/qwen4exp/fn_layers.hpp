@@ -1,6 +1,7 @@
 #pragma once
 // Flash-Next layer cores: GDN recurrence, attention (dense and QSA) and the hyper-connection mixer.
 #include "debug.hpp"
+#include <cstring>
 #include "core/device_caps.hpp"
 #include "fn_state.hpp"
 #include "experts/moe_kernels.cuh"
@@ -308,14 +309,27 @@ inline std::unique_ptr<tqllm_cuda::QsaGather> & host_gather(int layer) {
     if (size_t(layer) >= gathers.size()) gathers.resize(size_t(layer) + 1);
     return gathers[size_t(layer)];
 }
+// A gather that does not fit (its row cache is ~32 MB per layer; a 16 GB card at 64K context has ~150-500 MB free once the
+// prompt ran, 3.3 gate) stays null and attention reads in place; not retried until the banks were sized again (bank_epoch).
+inline std::vector<uint64_t> & host_gather_oom_epoch() { static std::vector<uint64_t> e; return e; }
 inline void make_host_gather(const Checkpoint & checkpoint, int layer) {
     auto & gather = host_gather(layer); if (gather) return;
+    auto & oom = host_gather_oom_epoch();
+    if (size_t(layer) >= oom.size()) oom.resize(size_t(layer) + 1, UINT64_MAX);
+    if (oom[size_t(layer)] == checkpoint.rt.bank_epoch) return;
     const auto & kvf = attn_kv_fmt(checkpoint, layer);
     const size_t k_row = kvf.key_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
     const size_t v_row = kvf.value_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
     PersistentAlloc keep;
-    gather = std::make_unique<tqllm_cuda::QsaGather>(std::max(checkpoint.rt.kv_capacity, checkpoint.rt.kv_capacity_full) + 8, k_row, v_row, 16384, 64 * (2048 + 4 - 1),
-                                                     layer < checkpoint.trunk_state_slots());  // the MTP layer's (index trunk_state_slots) keeps its own
+    try {
+        gather = std::make_unique<tqllm_cuda::QsaGather>(std::max(checkpoint.rt.kv_capacity, checkpoint.rt.kv_capacity_full) + 8, k_row, v_row, 16384,
+                                                         64 * (2048 + 4 - 1), layer < checkpoint.trunk_state_slots());  // the MTP layer's keeps its own
+    } catch (const std::runtime_error & e) {
+        if (!std::strstr(e.what(), "out of memory")) throw;
+        (void)cudaGetLastError();
+        gather.reset(); oom[size_t(layer)] = checkpoint.rt.bank_epoch;
+        if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: layer %d host K/V gather does not fit; attention reads in place\n", layer);
+    }
 }
 // pre: q (with gate), k, v of this sequence's rows projected for a whole batch; raw_out: write the attention output
 // there and stop before the gate and the output projection (both row-wise, done for the batch)
@@ -550,19 +564,20 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                 const int reach = pos + q0 + nb;
                 const bool host_in_reach = any_host_kv && !(carry->k->range_on_device(k_row_bytes, 0, reach) &&
                                                             carry->v->range_on_device(v_row_bytes, 0, reach));
-                if (any_host_kv && (nb < 32 || (!d_pos && !d_par && tqllm::flashnext::prefill_gathers(host_in_reach)))) {
+                const bool want_gather = any_host_kv && (nb < 32 || (!d_pos && !d_par && tqllm::flashnext::prefill_gathers(host_in_reach)));
+                // made whenever missing, outside graph capture: a VMM buffer's unwritten tail starts on the host, so a
+                // device-position step (DFlash2 tree verify) can reach here before kv_to_host made one (null gather:
+                // segfault on TrueTok agentic, 3090, UD-IQ4_XS + DFlash2); a capture makes its gathers first (fn_step).
+                // No gather (no memory for its row cache, or inside a capture): attention reads in place, per query, which
+                // gives the same bits (kv_reads_per_query) - only slower when picked rows really sit on the host
+                if (want_gather && !host_gather(sl)) {
+                    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                    cudaStreamIsCapturing(cudaStreamPerThread, &cs);
+                    if (cs == cudaStreamCaptureStatusNone) make_host_gather(checkpoint, sl);
+                }
+                if (want_gather && host_gather(sl)) {
                     static std::vector<uint64_t> epochs;
                     if (size_t(sl) >= epochs.size()) epochs.resize(size_t(sl) + 1, 0);
-                    // made whenever missing, outside graph capture: a VMM buffer's unwritten tail starts on the host, so a
-                    // device-position step (DFlash2 tree verify) can reach here before kv_to_host made one (null gather:
-                    // segfault on TrueTok agentic, 3090, UD-IQ4_XS + DFlash2); a capture makes its gathers first (fn_step)
-                    if (!host_gather(sl)) {
-                        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-                        cudaStreamIsCapturing(cudaStreamPerThread, &cs);
-                        if (cs != cudaStreamCaptureStatusNone)
-                            throw std::runtime_error("host K/V gather of layer " + std::to_string(sl) + " missing inside graph capture");
-                        make_host_gather(checkpoint, sl);
-                    }
                     auto & gather = host_gather(sl);
                     const int written_from = epochs[size_t(sl)] == checkpoint.rt.kv_epoch ? pos : 0;  // a new request: the cache starts empty
                     if (!d_pos && epochs[size_t(sl)] != checkpoint.rt.kv_epoch) gather->reset_cache(carry->k->p, nullptr);

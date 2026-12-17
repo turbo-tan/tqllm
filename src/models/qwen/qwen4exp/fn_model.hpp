@@ -119,7 +119,7 @@ struct DecodeModel {
             if (a.k->any_host() || a.v->any_host()) {
                 const bool fresh = size_t(l) >= host_gathers().size() || !host_gathers()[size_t(l)];
                 make_host_gather(cp, int(l));  // decode reads these rows through it: made before the bank refill
-                if (fresh || !had_host || reset_gather_cache) host_gather(int(l))->reset_cache(a.k->p, nullptr);
+                if (host_gather(int(l)) && (fresh || !had_host || reset_gather_cache)) host_gather(int(l))->reset_cache(a.k->p, nullptr);
             }
         }
         return freed;
@@ -418,7 +418,7 @@ struct DecodeModel {
             auto & a = l < att.size() ? att[l] : mtp_att;
             if (a.k && a.v && (a.k->any_host() || a.v->any_host())) {
                 make_host_gather(cp, int(l));
-                host_gather(int(l))->reset_cache(a.k->p, nullptr);
+                if (host_gather(int(l))) host_gather(int(l))->reset_cache(a.k->p, nullptr);
             }
         }
         full_graphs.epoch = cp.rt.bank_epoch;

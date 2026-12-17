@@ -364,6 +364,21 @@ static void runs_inside_graph_capture_dpos() {
     cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(st);
 }
 
+// A gather whose row cache does not fit throws "out of memory" and frees what it had allocated (no destructor runs on a
+// throwing constructor): the caller then attends in place (3.3 gate, 16 GB card). The K cache takes ~60 % of free memory
+// so the V cache fails; the old code kept the K cache.
+static void oom_frees_partial() {
+    size_t free0 = 0, total = 0; ck(cudaMemGetInfo(&free0, &total));
+    const int rows = 1 << 16;
+    const size_t row = (free0 * 6 / 10 / size_t(rows)) / 16 * 16;
+    bool oom = false;
+    try { tqllm_cuda::QsaGather g(10, row, row, rows, 0, false); }
+    catch (const std::runtime_error & e) { oom = std::strstr(e.what(), "out of memory") != nullptr; }
+    require(oom, "a row cache larger than free memory throws out of memory");
+    require(cudaGetLastError() == cudaSuccess, "no sticky error after the failed allocation");
+    size_t free1 = 0; ck(cudaMemGetInfo(&free1, &total));
+    require(free1 + (size_t(64) << 20) >= free0, "the partly made gather freed its K cache");
+}
 static void rejects_bad_shapes() {
     auto throws = [](const std::function<void()> & f) { try { f(); } catch (const std::invalid_argument &) { return true; } return false; };
     require(throws([] { tqllm_cuda::QsaGather g(0, 512); }), "zero cells");
@@ -454,6 +469,7 @@ int main(int argc, char ** argv) {
         {"runs_inside_graph_capture", runs_inside_graph_capture},
         {"runs_inside_graph_capture_dpos", runs_inside_graph_capture_dpos},
         {"failed_growth_keeps_working", failed_growth_keeps_working},
+        {"oom_frees_partial", oom_frees_partial},
     };
     int failed = 0;
     for (const auto & c : cases) {
