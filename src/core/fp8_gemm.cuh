@@ -35,6 +35,9 @@ public:
     // buffers sized for W up to max_w elements, X up to max_x elements, max_rows W rows, max_tok tokens;
     // resident_bytes > 0: keep up to that many bytes of quantised weights (keyed by the weight pointer)
     void init(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t resident_bytes = 0);
+    // the activation buffers a long prompt grew (prepare_prequant_x) back to their init size; returns the bytes freed.
+    // Not inside graph capture; a graph captured with the grown buffers must be rebuilt (the caller's epoch).
+    size_t shrink_x();
     ~Fp8Gemm();
     bool mxfp8() const { return mxfp8_; }
     // one call: W [rows][k] FP16, X [tok][k] FP16 (row stride ldx), Y [tok][ldo] FP16, scaled in place
@@ -65,7 +68,7 @@ private:
     cublasLtHandle_t lt_ = nullptr;
     bool mxfp8_ = false;
     uint8_t * w8_ = nullptr, * x8_ = nullptr;
-    size_t w8_cap_ = 0, x8_cap_ = 0;
+    size_t w8_cap_ = 0, x8_cap_ = 0, x8_init_ = 0, mx_sx_init_ = 0;
     float * sw_ = nullptr, * sx_ = nullptr;
     uint8_t * mx_sw_ = nullptr, * mx_sx_ = nullptr;
     size_t mx_sw_cap_ = 0, mx_sx_cap_ = 0;

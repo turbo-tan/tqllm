@@ -176,12 +176,12 @@ void Fp8Gemm::init(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t
     ck(tqllm_cuda::dev_malloc(&w8_, max_w), "w8");
     ck(tqllm_cuda::dev_malloc(&x8_, max_x), "x8");
     w8_cap_ = max_w;
-    x8_cap_ = max_x;
+    x8_cap_ = x8_init_ = max_x;
     ck(tqllm_cuda::dev_malloc(&sw_, size_t(max_rows) * 4), "sw");
     ck(tqllm_cuda::dev_malloc(&sx_, size_t(max_tok) * 4), "sx");
     if (mxfp8_) {
         mx_sw_cap_ = max_w / 32 + size_t(max_rows) * 4 + 262144;
-        mx_sx_cap_ = max_x / 32 + size_t(max_tok) * 4 + 262144;
+        mx_sx_cap_ = mx_sx_init_ = max_x / 32 + size_t(max_tok) * 4 + 262144;
         ck(tqllm_cuda::dev_malloc(&mx_sw_, mx_sw_cap_), "mx_sw");
         ck(tqllm_cuda::dev_malloc(&mx_sx_, mx_sx_cap_), "mx_sx");
         // Keep sw_ / sx_ at 1/448 so legacy callers invoking fp8_h_to_bf16_scaled(..., kMul) multiply by 1.0
@@ -341,6 +341,20 @@ void Fp8Gemm::ensure_mxfp8_w(const void * key, const __half * w, int rows, int k
     launch_quant_mxfp8(w, rows, k, k, w8_, mx_sw_, s);
     w8_out = w8_;
     mx_sw_out = mx_sw_;
+}
+
+size_t Fp8Gemm::shrink_x() {
+    size_t freed = 0;
+    if (x8_cap_ > x8_init_ || (mxfp8_ && mx_sx_cap_ > mx_sx_init_)) ck(cudaDeviceSynchronize(), "shrink sync");
+    if (x8_cap_ > x8_init_) {
+        tqllm_cuda::dev_free(x8_); x8_ = nullptr; freed += x8_cap_ - x8_init_;
+        ck(tqllm_cuda::dev_malloc(&x8_, x8_init_), "x8 shrink"); x8_cap_ = x8_init_;
+    }
+    if (mxfp8_ && mx_sx_cap_ > mx_sx_init_) {
+        tqllm_cuda::dev_free(mx_sx_); mx_sx_ = nullptr; freed += mx_sx_cap_ - mx_sx_init_;
+        ck(tqllm_cuda::dev_malloc(&mx_sx_, mx_sx_init_), "mx_sx shrink"); mx_sx_cap_ = mx_sx_init_;
+    }
+    return freed;
 }
 
 bool Fp8Gemm::prepare_prequant_x(int tok, int k, uint8_t ** out_x8, uint8_t ** out_sx) {

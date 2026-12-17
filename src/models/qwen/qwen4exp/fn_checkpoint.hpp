@@ -242,6 +242,8 @@ public:
         fp8_ = std::move(g);
         return true;
     }
+    // a long prompt's FP8 activation rows back to the init size (#241: 224 MB kept after a 44.8K prompt on a 16 GB card)
+    size_t shrink_fp8_x() const { return (fp8_ ? fp8_->shrink_x() : 0) + (head_fp8_ ? head_fp8_->shrink_x() : 0); }
     bool ensure_head_fp8(int rows, int k) const {
         if (head_fp8_) return true;
         if (run.small_card) return false;
