@@ -288,6 +288,13 @@ int main() {
     check(small_card_chunk(25319, 32768) == 25600, "25.3K prompt: 25.6K, the largest the plan can take");
     check(small_card_chunk(25319, 16384) == 16384 && small_card_chunk(40000, 32768) == 32768, "capped at the max chunk");
     check(small_card_chunk(1, 32768) == 1024 && small_card_chunk(0, 32768) == 0, "tiny and empty prompts");
+    // #232: --prefill-chunk caps a small card's prompt chunk, it does not size a short prompt
+    check(small_card_prompt_chunk(257, true, true, 12288, 32768) == 1024, "#232: 257 tokens with --prefill-chunk 12288: one 1K chunk");
+    check(small_card_prompt_chunk(14673, true, true, 12288, 32768) == 12288, "#232: 14.7K tokens: chunks of the set 12288");
+    check(small_card_prompt_chunk(257, true, false, 16384, 32768) == 1024 && small_card_prompt_chunk(25319, true, false, 16384, 32768) == 25600,
+          "unset: the prompt's own length up to the small-card max (unchanged)");
+    check(small_card_prompt_chunk(257, false, true, 12288, 32768) == 12288 && small_card_prompt_chunk(257, false, false, 16384, 32768) == 16384,
+          "a card that is not small takes the engine chunk (unchanged)");
     check(short_prompt_chunk(300, 16384) == 2048 && short_prompt_chunk(2049, 16384) == 3072, "short prompt: its own length, at least 2K");
     check(short_prompt_chunk(16384, 16384) == 16384 && short_prompt_chunk(16385, 16384) == 16384 && short_prompt_chunk(0, 16384) == 16384,
           "a prompt of a chunk or more keeps the engine chunk");
@@ -525,6 +532,10 @@ int main() {
               "a prefix at or past the budget reads the quantized rows only");
         check(!kept_prefix_lacks_dense(0, 4160, true, false), "nothing kept: nothing to check");
         // TQFN_KV_GROW_REPLY: the reply's rows beyond the first 2048 are mapped while it is written
+        // #231: unset = on for a small card only; an explicit 0 / 1 wins
+        check(kv_grow_reply_default(nullptr, true) && !kv_grow_reply_default(nullptr, false) && kv_grow_reply_default("", true),
+              "#231: unset grows replies on a small card only");
+        check(!kv_grow_reply_default("0", true) && kv_grow_reply_default("1", false), "#231: TQFN_KV_GROW_REPLY=0 / 1 still decide");
         check(reply_reserve_rows(16384, false) == 16384 && reply_reserve_rows(16384, true) == 2048 && reply_reserve_rows(200, true) == 200,
               "growing replies reserve their first 2048 rows (or max_tokens when smaller)");
         check(cached_sequence_rows(77744, reply_reserve_rows(16384, true), 131072) == 77744 + 2048 + 16 + 4096 &&

@@ -681,7 +681,10 @@ inline size_t reply_grow_rows(size_t position, size_t ahead, size_t remaining, s
 inline size_t reply_tokens_left(size_t position, size_t ahead, size_t capacity) {
     return position + ahead + 8 < capacity ? capacity - position - ahead - 8 : 0;
 }
-inline bool kv_grow_reply_on() { static const bool on = [] { const char * e = std::getenv("TQFN_KV_GROW_REPLY"); return e && *e && *e != '0'; }(); return on; }
+// TQFN_KV_GROW_REPLY set: 1 on, 0 off. Unset: on for a small card (#231: a 16 GB card keeps ~660 MB beside the expert
+// banks; mapping a 16384-token reply up front failed every request without max_tokens with "attention KV page")
+inline bool kv_grow_reply_default(const char * env, bool small_card) { return env && *env ? *env != '0' : small_card; }
+inline bool kv_grow_reply_on(bool small_card) { return kv_grow_reply_default(std::getenv("TQFN_KV_GROW_REPLY"), small_card); }
 // the K/V rows the kept sequence has for the next request: kept_rows when it holds it, else it grows (its rows copied, or
 // more pages mapped) to the request plus room for the next turn, by a quarter at least so a long chat does not grow every
 // turn, never past the slot context; 0: the slot does not hold the request. Reading the whole prompt again instead cost a
@@ -1564,6 +1567,12 @@ inline int small_card_chunk(int prompt_tokens, int max_chunk) {
 // banks) and borrow only the shortfall instead of releasing all 40 banks.
 inline int small_card_max_chunk(bool all_experts_resident, int engine_chunk, int max_chunk = 32768) {
     return all_experts_resident && engine_chunk > 0 ? std::min(engine_chunk, max_chunk) : max_chunk;
+}
+// A small card's prompt chunk: --prefill-chunk caps the prompt's own length, never sizes a short prompt (#232: 12288 made
+// a 257-token prompt one 12288 chunk -> "active set exceeds slots"). A card that is not small takes the setting.
+inline int small_card_prompt_chunk(int prompt_tokens, bool small_card, bool chunk_set, int engine_chunk, int sc_max_chunk) {
+    if (!small_card) return engine_chunk;
+    return small_card_chunk(prompt_tokens, chunk_set ? std::min(engine_chunk, sc_max_chunk) : sc_max_chunk);
 }
 inline bool small_card_borrows_all_banks(bool small_card, bool all_experts_resident, int tokens, int chunk, bool auto_borrow) {
     return small_card && !all_experts_resident && tokens > chunk && auto_borrow;

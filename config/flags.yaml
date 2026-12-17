@@ -291,8 +291,8 @@ flags:
     doc: "positions of K/V kept on the device with TQFN_KV_HOST=1 (16384 on <=16 GB cards so 32K-64K contexts offload old K/V; 32768 otherwise)"
   - name: TQFN_KV_GROW_REPLY
     kind: user
-    default: "0"
-    doc: "1: a sequence's K/V is sized for its prompt and the first 2048 reply rows and grows in place while the reply is written (grow_kept), instead of mapping max_tokens rows up front; a reply that cannot grow ends with finish reason length"
+    default: "auto"
+    doc: "auto: on for a small (<=16 GB) card, off otherwise; 1: a sequence's K/V is sized for its prompt and the first 2048 reply rows and grows in place while the reply is written (grow_kept), instead of mapping max_tokens rows up front; a reply that cannot grow ends with finish reason length"
   - name: TQFN_LAYER_SLOTS
     kind: user
     default: "-"
