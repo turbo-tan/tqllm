@@ -16,6 +16,14 @@ namespace tqllm::flashnext {
 
 constexpr size_t kMiB = size_t(1) << 20;
 
+// QSA host K/V gather (#241): rows per query (2048 picked cells + 4 sinks + the query's own - 1), and the queries one
+// decode step gathers at most (an MTP / DFlash2 verify block). The shared per-call rows are sized for decode; a long
+// prompt's prefill slices (qsa_host_gather_slice, up to 64 queries) grow them while the expert banks are lent, and they
+// shrink back to this before the banks refill: kept at the prefill size they held 780 MB of a 16 GB card's banks, and a
+// 119K prompt after a 45K one was refused ("12115 MB needed, 11731 MB free after releasing 40 banks").
+constexpr int kQsaGatherRowsPerQuery = 2048 + 4 - 1;
+constexpr int kQsaGatherDecodeQueries = 16;
+inline int qsa_gather_rows(int queries) { return queries * kQsaGatherRowsPerQuery; }
 // The largest prefill chunk (tokens); fn_engine_prefill.cpp plans chunks up to it.
 constexpr int kPrefillChunkMax = 32768;
 // Rows of one attention K/V buffer the plan keeps on the device when old K/V moves to host memory: the decode window

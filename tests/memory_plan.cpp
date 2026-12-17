@@ -30,6 +30,7 @@ int main() {
         check(!kv_page_on_device(0, pg, pg - 1), "kv placement: a share smaller than one page keeps nothing on the device");
         check(kv_device_rows(16384) == 2 * 16384 + size_t(kPrefillChunkMax), "kv device rows: decode window + the largest prefill chunk");
         check(kv_device_rows(16384, 1024) == 2 * 16384 + 1024, "kv device rows: a known chunk replaces the largest");
+        check(qsa_gather_rows(kQsaGatherDecodeQueries) == 16 * 2051, "gather rows: sized for a 16-query decode verify block, not a 64-query prefill slice");
     }
     // Flash-Next: 512 experts, top-10; one slot in every layer of the IQ3_S / tqLLM file is 94.8 MB
     MemShape fn; fn.attention_layers = 12; fn.kv_heads = 2; fn.head_dim = 256; fn.index_dim = 128; fn.experts = 512; fn.topk = 10;
