@@ -9,6 +9,26 @@ static void check(bool ok, const std::string & what) { if (!ok) { std::printf("F
 static size_t mb(double x) { return size_t(x * double(kMiB)); }
 
 int main() {
+    // #241: a K/V page goes to the device while the buffer stays within the share the plan gave it, whatever the card has
+    // free; a smaller share moves pages one at a time (no cliff), and SIZE_MAX (no plan share) keeps every page there.
+    {
+        using tqllm::flashnext::kv_page_on_device;
+        const size_t pg = size_t(2) << 20, share = 50 * pg;
+        size_t dev = 0; int on = 0;
+        for (int i = 0; i < 64; ++i) if (kv_page_on_device(dev, pg, share)) { dev += pg; ++on; }
+        check(on == 50, "kv placement: exactly the plan's share of pages on the device (16 GB card, ~600 MB free)");
+        int prev = 64;
+        for (size_t sh = 64 * pg; sh + pg > pg; sh -= pg) {
+            size_t d = 0; int n = 0;
+            for (int i = 0; i < 64; ++i) if (kv_page_on_device(d, pg, sh)) { d += pg; ++n; }
+            check(prev - n <= 1, "kv placement: one page less share moves at most one page to the host (no cliff)");
+            prev = n;
+        }
+        size_t d = 0; int all = 0;
+        for (int i = 0; i < 64; ++i) if (kv_page_on_device(d, pg, SIZE_MAX)) { d += pg; ++all; }
+        check(all == 64, "kv placement: no plan share -> every page on the device");
+        check(!kv_page_on_device(0, pg, pg - 1), "kv placement: a share smaller than one page keeps nothing on the device");
+    }
     // Flash-Next: 512 experts, top-10; one slot in every layer of the IQ3_S / tqLLM file is 94.8 MB
     MemShape fn; fn.attention_layers = 12; fn.kv_heads = 2; fn.head_dim = 256; fn.index_dim = 128; fn.experts = 512; fn.topk = 10;
     const size_t slot = mb(94.8);

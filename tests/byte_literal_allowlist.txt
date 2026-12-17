@@ -1,0 +1,22 @@
+# Hard-coded memory sizes still in the code, per file (tests/test_no_byte_literals.py). Counts may only go down.
+src/experts/host_tier_cpu_exec.cpp 3
+src/experts/mixed_expert_cache_ops.cpp 3
+src/experts/mixed_expert_cache_state.hpp 2
+src/experts/packed_experts.hpp 1
+src/experts/tq3_expert_cache.hpp 1
+src/models/qwen/qwen4exp/decode_rules.hpp 30
+src/models/qwen/qwen4exp/fn_checkpoint.hpp 13
+src/models/qwen/qwen4exp/fn_engine.hpp 1
+src/models/qwen/qwen4exp/fn_engine_decode.cpp 1
+src/models/qwen/qwen4exp/fn_engine_load.cpp 15
+src/models/qwen/qwen4exp/fn_engine_prefill.cpp 22
+src/models/qwen/qwen4exp/fn_graphs.hpp 2
+src/models/qwen/qwen4exp/fn_layer_forward.cpp 1
+src/models/qwen/qwen4exp/fn_layers.hpp 5
+src/models/qwen/qwen4exp/fn_model.hpp 3
+src/models/qwen/qwen4exp/fn_prefill.cpp 3
+src/models/qwen/qwen4exp/fn_runtime.hpp 2
+src/models/qwen/qwen4exp/fn_state_io.cpp 9
+src/models/qwen/qwen4exp/memory_plan.hpp 2
+src/models/qwen/qwen4exp/prefill_plan.hpp 3
+src/models/qwen/qwen4exp/qwen4exp.cu 4

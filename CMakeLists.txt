@@ -1148,6 +1148,12 @@ if(TQLLM_CUDA)
     target_link_libraries(test-qwen4exp-graph-oom PRIVATE tqllm CUDA::cudart CUDA::cublas)
     add_test(NAME qwen4exp-graph-oom COMMAND test-qwen4exp-graph-oom)
     set_tests_properties(qwen4exp-graph-oom PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+    add_executable(test-qwen4exp-kv-placement tests/qwen4exp_kv_placement.cu $<TARGET_OBJECTS:tqllm-flashnext>)  # #241
+    set_target_properties(test-qwen4exp-kv-placement PROPERTIES CUDA_STANDARD 20)
+    target_include_directories(test-qwen4exp-kv-placement PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp)
+    target_link_libraries(test-qwen4exp-kv-placement PRIVATE tqllm CUDA::cudart CUDA::cublas)
+    add_test(NAME qwen4exp-kv-placement COMMAND test-qwen4exp-kv-placement)
+    set_tests_properties(qwen4exp-kv-placement PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)  # fills device memory
     if(UNIX)
       add_test(NAME fitq-serve-live COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fitq_live.py $<TARGET_FILE:tqserve>)
       set_tests_properties(fitq-serve-live PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)

@@ -1,0 +1,62 @@
+// #241 (16 GB card, 3.3.0 decode 248 -> 35 tok/s): attention K/V pages must follow the memory plan's share, not a fixed
+// free-memory floor. The test fills the device until about 600 MB is free (a 16 GB card after its expert banks), then
+// asks for a K/V buffer whose plan share is 64 MB: every page must land on the device. 3.3.0 put all of them in host
+// memory (free < 1 GB). It also checks the share bounds the device pages (the rest on the host, no cliff), and that a
+// buffer bigger than what the device can map spills page by page instead of failing.
+#include "fn_state.hpp"
+#include <cuda_runtime.h>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+static int failures = 0;
+static void check(bool ok, const std::string & what) { if (!ok) { std::printf("FAIL %s\n", what.c_str()); ++failures; } }
+
+int main() {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("SKIP no CUDA device\n"); return 77; }
+    if (!KvBuf::mem().granule()) { std::printf("SKIP no CUDA VMM\n"); return 77; }
+    int integrated = 0; cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0);
+    if (integrated) { std::printf("SKIP unified memory (GB10 / Jetson): filling it starves the host\n"); return 77; }
+    const size_t mib = size_t(1) << 20;
+    // fill the device to about 600 MB free, in 256 MB blocks then smaller ones
+    std::vector<void *> blocks;
+    auto fill_to = [&](size_t target_free) {
+        for (size_t step = 256 * mib; step >= 4 * mib; step /= 2)
+            for (;;) {
+                size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
+                if (fr < target_free + step) break;
+                void * b = nullptr;
+                if (cudaMalloc(&b, step) != cudaSuccess) { cudaGetLastError(); break; }
+                blocks.push_back(b);
+            }
+    };
+    fill_to(600 * mib);
+    size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
+    std::printf("free before K/V: %zu MB of %zu MB\n", fr / mib, tot / mib);
+    {
+        KvBuf kv(64 * mib, 64 * mib, true, 64 * mib);
+        check(kv.vmm, "K/V buffer uses VMM pages");
+        check(kv.device_bytes() == kv.span, "#241: with ~600 MB free, a 64 MB plan share is all on the device (3.3.0: all host) - device " +
+                                             std::to_string(kv.device_bytes() / mib) + " MB of " + std::to_string(kv.span / mib));
+    }
+    {
+        KvBuf kv(64 * mib, 128 * mib, true, 32 * mib);  // reserves room to grow to 128 MB
+        check(kv.device_bytes() <= 32 * mib && kv.device_bytes() + kv.page > 32 * mib,
+              "a 32 MB share keeps about 32 MB on the device and the rest on the host - device " + std::to_string(kv.device_bytes() / mib) + " MB");
+        check(kv.grow(96 * mib, 64 * mib), "growing past the share succeeds (host pages)");
+        check(kv.device_bytes() <= 32 * mib, "growing past the share puts the new pages on the host");
+    }
+    {
+        // more than the device can map: spills to the host page by page, no exception
+        cudaMemGetInfo(&fr, &tot);
+        bool threw = false; size_t dev = 0, span = 0;
+        try { KvBuf kv(fr + 256 * mib, fr + 256 * mib, true); dev = kv.device_bytes(); span = kv.span; } catch (const std::exception &) { threw = true; }
+        check(!threw, "a buffer larger than free device memory spills to the host instead of failing");
+        check(!threw && dev > 0 && dev < span, "spill is partial: some pages on the device, the rest on the host");
+    }
+    for (void * b : blocks) cudaFree(b);
+    if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
+    std::printf("kv placement: ok\n");
+    return 0;
+}

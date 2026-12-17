@@ -16,6 +16,14 @@ namespace tqllm::flashnext {
 
 constexpr size_t kMiB = size_t(1) << 20;
 
+// Where the next page of an attention K/V buffer goes (#241): on the device while the buffer's device pages stay within
+// the share the memory plan gave it (the decode tail its keep was sized for), else pinned host memory. No free-memory
+// floor: the plan already kept the share free beside the banks, and a page the device cannot map falls back to the host
+// one page at a time. A fixed 1 GB floor put every K/V page in host memory on a 16 GB card (about 600 MB free after
+// the banks; decode 248 -> 35 tok/s), and a smaller share now moves pages one by one, never the whole buffer.
+inline bool kv_page_on_device(size_t device_bytes, size_t page, size_t share) {
+    return page <= share && device_bytes <= share - page;
+}
 struct MemShape {
     int attention_layers = 0;  // layers with QSA indexer keys
     int kv_heads = 0, head_dim = 0, index_dim = 0;
