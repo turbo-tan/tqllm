@@ -1275,7 +1275,7 @@ void Qwen35Engine::head_argmax(const float * norm_w, int n, int col0) {
             tqllm_cuda::topk16_big(v_logits.as<float>(), lm_head.rows, n, lg_out, id_out, s_scr.p, stream);
         return;
     }
-    if (!k_head()) throw std::runtime_error("multi-token path needs a Q6_K / Q5_K LM head");
+    if (!k_head()) throw std::runtime_error("multi-token path needs a Q6_K / Q5_K / Q8_0 LM head");
     const bool two_stage = !full_logits;
     if (two_stage && head4.p && has_head8() && (n <= NVER || !segs.empty())) {  // same head path for decode and verify
         tqllm_cuda::bf16_to_h(NP, v_xh.as<__half>(), n * H, stream);
