@@ -483,7 +483,7 @@ if(TQLLM_CUDA)
     set_tests_properties(ds41-cuda PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
     add_executable(test-ds41-cuda-parity tests/ds41_ref.cpp tests/ds41_cuda_serve.cpp tests/ds41_cuda_serve_ext.cpp)
     target_compile_definitions(test-ds41-cuda-parity PRIVATE DS41_TEST_CUDA)
-    target_link_libraries(test-ds41-cuda-parity PRIVATE tqllm-ds41-host tqllm CUDA::cudart)
+    target_link_libraries(test-ds41-cuda-parity PRIVATE tqllm-ds41-host tqllm CUDA::cudart CUDA::cublas)  # calls cuBLAS itself
     add_test(NAME ds41-cuda-parity COMMAND test-ds41-cuda-parity)
     set_tests_properties(ds41-cuda-parity PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 90)
   endif()
