@@ -1552,20 +1552,22 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         after_chunk(b, e, rows.get(), tl);
         // #241: the K/V rows this prompt keeps on the device, set once its first chunk has run: every chunk buffer is at
         // its peak (the pool keeps its high-water blocks) and the K/V buffers hold the decode share, so the free memory
-        // beyond the plan's kernel-scratch headroom (its workspace term) is the room more rows can take, up to the whole
-        // request. The plan's chunk terms (and so the chunk, the block and the text) are left as chosen; the plan counts
+        // beyond the kernels' own scratch (the sized plan's workspace, select_prefill_reserve_bytes: the chunk choice's
+        // 2 GB admission term left 1.5 GB of it unused here) is the room more rows can take, up to the whole request. The plan's chunk terms (and so the chunk, the block and the text) are left as chosen; the plan counts
         // about 2.5 GB more than a 119K prompt's chunk allocates on a 16 GB card, which kept 54K of its rows on the host.
         if (host_res && kv_host && b == b0 && e < P && slots_.size() == 1) {
             size_t row_bytes = 0, round_bytes = 0;
             S().model_->kv_row_cost(row_bytes, round_bytes);
             const size_t cap = size_t(std::max(0, S().model_->kv_capacity)), fr = free_now();
             const size_t have = kv_init_device_rows(*f_.cp, cap, kv_keep), want = std::min(cap, size_t(P) + size_t(count));
-            const size_t spare = fr > tu.workspace_bytes ? fr - tu.workspace_bytes : 0;
+            const size_t headroom = tqllm::flashnext::select_prefill_reserve_bytes(
+                f_.cp->run.tune.reserve_set, f_.cp->run.tune.reserve_mb, P0 + T > sparse_from_plan, tqllm::has_mma_m16n8());
+            const size_t spare = fr > headroom ? fr - headroom : 0;
             f_.cp->rt.kv_plan_rows = tqllm::flashnext::kv_plan_device_rows(want, have, spare, row_bytes, round_bytes);
             S().model_->apply_kv_plan_rows();
             if (tqllm::debug_on("mem") || tqllm::debug_on("fn_prefill_log"))
                 std::fprintf(stderr, "tqllm: K/V plan: %zu of %zu request rows on the device (had %zu; %.0f MB free, %.0f MB kernel headroom, %zu bytes a row)\n",
-                             kv_init_device_rows(*f_.cp, cap, kv_keep), want, have, fr / 1048576.0, tu.workspace_bytes / 1048576.0, row_bytes);
+                             kv_init_device_rows(*f_.cp, cap, kv_keep), want, have, fr / 1048576.0, headroom / 1048576.0, row_bytes);
         }
         // the old K/V streams to host memory only once the next chunk's rows pass the share the plan gave this request
         // (kv_plan_rows): a request the device holds keeps every row there and reads none over PCIe (#241, 54.9 -> 44 s

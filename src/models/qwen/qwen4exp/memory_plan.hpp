@@ -32,8 +32,9 @@ constexpr int kPrefillChunkMax = 32768;
 inline size_t kv_device_rows(size_t kv_keep, int chunk = kPrefillChunkMax) { return 2 * kv_keep + size_t(chunk); }
 // The K/V rows of one request a multi-chunk prompt keeps on the device (#241): the rows its buffers already hold on the
 // device (`counted`: the decode share kv_device_rows), plus as many more of the request's `want` rows (prompt + reply,
-// within the sequence's capacity) as the leftover room holds (`spare`: what is free once the first chunk has every buffer
-// of the plan at its peak - banks left, arena, chunk buffers, staging - less the plan's kernel-scratch headroom).
+// within the sequence's capacity) as the leftover room holds (`spare`: what is free once the first chunk has every
+// buffer of the plan at its peak - banks left, arena, chunk buffers, staging - less the kernels' own scratch, the sized
+// plan's workspace).
 // `row_bytes`: one position of every K/V buffer of the sequence; `round_bytes`: what their page rounding can add. The
 // whole request fitting keeps all of it on the device (no K/V read over PCIe during the prefill); otherwise the oldest
 // rows stream to host memory past the share. Each row_bytes of spare is one more row: no cliff.
