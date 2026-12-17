@@ -320,6 +320,10 @@ inline void make_host_gather(const Checkpoint & checkpoint, int layer) {
     const auto & kvf = attn_kv_fmt(checkpoint, layer);
     const size_t k_row = kvf.key_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
     const size_t v_row = kvf.value_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
+    // a gather is a speed path only: made while it leaves 1 GB free (its row cache plus, the first time, the shared
+    // per-call rows), else attention reads in place - the gathers that fit took the last 17 MB on a 16 GB card (3.3 gate)
+    const size_t rows_bytes = (k_row + v_row) * (size_t(16384) + size_t(64) * (2048 + 4 - 1));
+    if (tqllm::device_free_bytes() < rows_bytes + (size_t(1) << 30)) { oom[size_t(layer)] = checkpoint.rt.bank_epoch; return; }
     PersistentAlloc keep;
     try {
         gather = std::make_unique<tqllm_cuda::QsaGather>(std::max(checkpoint.rt.kv_capacity, checkpoint.rt.kv_capacity_full) + 8, k_row, v_row, 16384,
