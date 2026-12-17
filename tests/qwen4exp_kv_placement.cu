@@ -19,6 +19,9 @@ int main() {
     int integrated = 0; cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0);
     if (integrated) { std::printf("SKIP unified memory (GB10 / Jetson): filling it starves the host\n"); return 77; }
     const size_t mib = size_t(1) << 20;
+    // the test takes the card to ~600 MB free: only on a card nobody else is using (a display or another job's GPU skips)
+    { size_t fr0 = 0, tot0 = 0; cudaMemGetInfo(&fr0, &tot0);
+      if (fr0 < tot0 / 10 * 9) { std::printf("SKIP the device is in use (%zu of %zu MB free)\n", fr0 / mib, tot0 / mib); return 77; } }
     // fill the device to about 600 MB free, in 256 MB blocks then smaller ones
     std::vector<void *> blocks;
     auto fill_to = [&](size_t target_free) {
@@ -46,6 +49,11 @@ int main() {
               "a 32 MB share keeps about 32 MB on the device and the rest on the host - device " + std::to_string(kv.device_bytes() / mib) + " MB");
         check(kv.grow(96 * mib, 64 * mib), "growing past the share succeeds (host pages)");
         check(kv.device_bytes() <= 32 * mib, "growing past the share puts the new pages on the host");
+        // the tail being written: the oldest device pages go to the host so the tail gets the device, within the share
+        const size_t row = 4096; const int rows = int(96 * mib / row);
+        kv.ensure_range_on_device(row, rows - int(16 * mib / row), rows, rows - int(16 * mib / row));
+        check(kv.range_on_device(row, rows - int(16 * mib / row), rows), "a full share makes room for the written tail (oldest pages to host)");
+        check(kv.device_bytes() <= 32 * mib, "the tail move stays within the share");
     }
     {
         // more than the device can map: spills to the host page by page, no exception

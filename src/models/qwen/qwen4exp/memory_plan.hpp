@@ -16,6 +16,12 @@ namespace tqllm::flashnext {
 
 constexpr size_t kMiB = size_t(1) << 20;
 
+// The largest prefill chunk (tokens); fn_engine_prefill.cpp plans chunks up to it.
+constexpr int kPrefillChunkMax = 32768;
+// Rows of one attention K/V buffer the plan keeps on the device when old K/V moves to host memory: the decode window
+// (2 x kv_host_keep, what context_keep counts as device state) plus the prefill chunk being written. A buffer is made
+// before the chunk is known, so it takes the largest one; this is its device share (kv_page_on_device).
+inline size_t kv_device_rows(size_t kv_keep, int chunk = kPrefillChunkMax) { return 2 * kv_keep + size_t(chunk); }
 // Where the next page of an attention K/V buffer goes (#241): on the device while the buffer's device pages stay within
 // the share the memory plan gave it (the decode tail its keep was sized for), else pinned host memory. No free-memory
 // floor: the plan already kept the share free beside the banks, and a page the device cannot map falls back to the host

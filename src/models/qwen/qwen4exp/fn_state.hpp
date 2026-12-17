@@ -131,7 +131,12 @@ struct KvBuf {
         auto & m = mem();
         for (size_t i = p0; i < p1; ++i) {
             if (!on_host[i]) continue;
-            if (!tqllm::flashnext::kv_page_on_device(device_bytes(), page, device_share)) break;  // the plan's share is full
+            // the plan's share is full: the oldest device page (before this range) goes to the host so the range - the
+            // rows being written and read next - gets the device; nothing older left means the share is the range itself
+            if (!tqllm::flashnext::kv_page_on_device(device_bytes(), page, device_share)) {
+                size_t old = 0; while (old < p0 && on_host[old]) ++old;
+                if (old >= p0 || !move(old, true)) break;
+            }
             if (i * page >= written_bytes) {
                 char * a = at(i);
                 m.unmap(a, page);

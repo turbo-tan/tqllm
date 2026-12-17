@@ -757,7 +757,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // kernels (nsys 10-19: 25K in 2 x 16K 90.7 % busy, in one chunk 86.3 % and 0.8 s slower). A prompt shorter than the
     // engine chunk gets its own length: the same experts stream either way, but the activation and staging buffers of a
     // 16K chunk cost 6.5 GB there, and giving up banks for them only adds the refill (11-11: 1.2K prompt 2.38 -> 2.16 s).
-    constexpr int kMaxChunk = 32768;
+    constexpr int kMaxChunk = tqllm::flashnext::kPrefillChunkMax;
     // a DFlash2 drafter captures every chunk row's features (5 x hidden BF16 each): the chunk is capped at its buffer
     const int chunk_cap = f_.dfl_feat ? int(f_.dfl_feat_rows) : kMaxChunk;
     int chunk = 0, block = 0; size_t arena_req = f_.arena_prefill; size_t heads_parked = 0;  // the arena a chunk needs: the start-up size, or less once the chunk has halved
@@ -833,7 +833,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             : chunk;
         t.chunk = arena_chunk; t.sub = std::min(f_.cp->run.tune.sub, block);
         const bool uses_qsa = P0 + plan_T > sparse_from_plan;
-        const size_t kv_dev_rows = kv_host ? (2 * kv_keep + size_t(std::max(chunk, 16384))) : 0;
+        const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
         const bool gather_ready = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
         const size_t gather_bytes = (kv_host && uses_qsa && size_t(plan_cap) > 2 * kv_keep && !gather_ready) ? (size_t(320) << 20) : 0;
         t.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, attn, checkpoint.attention_kvheads, checkpoint.attention_dim,
@@ -1074,7 +1074,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                                              size_t(64) << 20, qsa_active, score_elem ? score_elem : 4);
                 tn.arena_bytes = score_elem == 0 ? tqllm::prefill_arena_req(f_.arena_prefill, std::max(256, n), 0, checkpoint.attention_heads,
                                                                             size_t(64) << 20, false) : areq;
-                const size_t kv_dev_rows = kv_host ? (2 * kv_keep + size_t(std::max(chunk, 16384))) : 0;
+                const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
                 const bool gather_ready = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
                 const size_t gather_bytes = (kv_host && qsa_active && size_t(plan_cap) > 2 * kv_keep && !gather_ready) ? (size_t(320) << 20) : 0;
                 tn.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, unalloc_attn, checkpoint.attention_kvheads,

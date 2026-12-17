@@ -312,7 +312,7 @@ void DecodeModel::mtp_kv_prefill(const std::vector<int> & tokens, const float * 
                 const bool allow_vmm = kv_host_enabled(&cp) &&
                                        tqllm::flashnext::kv_vmm_pages(tqllm::has_mma_m16n8(), max_rows, kv_keep, world,
                                                                       cp.run.parallel && cp.run.prompt_cache);
-                const size_t init_dev_rows = allow_vmm ? std::min<size_t>(size_t(cap), 2 * kv_keep + 32768) : size_t(cap);
+                const size_t init_dev_rows = allow_vmm ? std::min<size_t>(size_t(cap), tqllm::flashnext::kv_device_rows(kv_keep)) : size_t(cap);
                 a.k = std::make_unique<KvBuf>(size_t(cap) * row * sizeof(__nv_bfloat16), most, allow_vmm, init_dev_rows * row * sizeof(__nv_bfloat16));
                 a.v = std::make_unique<KvBuf>(size_t(cap) * row * sizeof(__nv_bfloat16), most, allow_vmm, init_dev_rows * row * sizeof(__nv_bfloat16)); }
     require(a.len + n <= kv_cap(a, cp.rt.kv_capacity), "MTP KV exceeds the attention KV capacity");
