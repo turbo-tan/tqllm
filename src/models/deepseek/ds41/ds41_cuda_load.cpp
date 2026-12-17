@@ -1182,10 +1182,10 @@ void Ds41Cuda::allocate_state() {
     compressed_freq = static_cast<const float *>(upload(comp.data(), comp.size() * sizeof(float)));
     h = alloc(size_t(chunk) * hc * H);
     pre = alloc(chunk * hc); post = alloc(chunk * hc); comb = alloc(chunk * hc * hc); mix = alloc(chunk * hc * (2 + hc));
-    mhc_split_rows = hc * (2 + hc);
-    mhc_splits = std::clamp((sm_count * 2 + mhc_split_rows - 1) / std::max(1, mhc_split_rows), 4, 16);
-    mhc_split_buf = alloc(size_t(mhc_split_rows) * size_t(mhc_splits));
-    main_split_cap = size_t(std::max({cfg.n_experts, mhc_split_rows, cfg.indexer_heads, 64})) * 16u;
+    const int mhc_rows = hc * (2 + hc);
+    mhc_split_cap = size_t(mhc_rows) * 16u;
+    mhc_split_buf = alloc(mhc_split_cap);
+    main_split_cap = size_t(std::max({cfg.n_experts, mhc_rows, cfg.indexer_heads, 64})) * 16u;
     main_split_buf = alloc(main_split_cap);
     x = alloc(size_t(chunk) * H); y = alloc(size_t(chunk) * H);
     qr = alloc(chunk * cfg.q_lora_rank); q = alloc(size_t(chunk) * heads * D); kv = alloc(chunk * D);
