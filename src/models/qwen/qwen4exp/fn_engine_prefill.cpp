@@ -601,6 +601,12 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         // reads host K/V now, and kv_to_host makes them again before a refill)
         ck(cudaDeviceSynchronize());
         for (auto & g : host_gathers()) g.reset();
+        // and the rows they shared: kept past the last gather they held a 16 GB card's 262 MB the fixed plan room counts
+        // as free (#241: a 118.9K prompt after a 44.8K one, 12115 MB needed, 11923 MB free); a prefill slice regrows them
+        if (const size_t fr = tqllm_cuda::QsaGather::shrink_shared(0)) {
+            ++f_.cp->rt.kv_epoch;
+            if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: host K/V gather rows released: %.0f MB\n", fr / 1048576.0);
+        }
         if (f_.tier && f_.tier->chunks()) {  // a long prompt's host buffers take the elastic chunks' RAM; decode gives it back
             const uint64_t prompt_host = tqllm::flashnext::prompt_host_bytes(uint64_t(prompt.size() + count), f_.tier_rows_per_token,
                                                                             f_.tier_kv_per_token, kv_host ? kv_keep : 0);
@@ -1593,7 +1599,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (kv_host && S().model_) S().model_->ensure_kv_tail_on_device(S().model_->kv_capacity);
     }
     // a long prompt's prefill slices grew the shared gather rows: back to the decode size before the refill takes the memory
-    if (tqllm_cuda::QsaGather::shrink_shared(tqllm::flashnext::qsa_gather_rows(tqllm::flashnext::kQsaGatherDecodeQueries))) ++f_.cp->rt.kv_epoch;
+    if (const size_t fr = tqllm_cuda::QsaGather::shrink_shared(tqllm::flashnext::qsa_gather_rows(tqllm::flashnext::kQsaGatherDecodeQueries))) {
+        ++f_.cp->rt.kv_epoch;
+        if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: host K/V gather rows back to the decode size: %.0f MB freed\n", fr / 1048576.0);
+    }
     if (S().model_) S().model_->make_host_kv_gathers();  // decode's host K/V gathers, before the refill below takes the memory
     stamp("before the bank refill"); if (tqllm::debug_on("mem")) ledger("before the bank refill");
     refill_borrowed(); f_.cp->rt.trim_below = SIZE_MAX;
