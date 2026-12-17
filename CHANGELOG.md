@@ -52,6 +52,13 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   whole output instead. (@Scoobylolo, #209)
 - FITQ: allow full-row `rot_in = 8192` (`rot_in_log2 <= 13`) to match the existing `cols <= 8192` A8 kernel width cap,
   unblocking FITQ packs that quantize `[256, 8192]` MTP hyper-connection projections with 8192-wide input rotations.
+- Flash-Next small card: `--prefill-chunk` now caps a short prompt's chunk instead of sizing it (#232, #238): on a
+  16 GB RTX 5060 Ti a 640-token tool prompt with `--prefill-chunk 12288` is planned as one 1,024-token chunk (780 MB)
+  instead of one 12,288-token chunk (967 MB). #231 (HTTP 500 without `max_tokens` on 16 GB) no longer reproduces.
+
+### Known issues
+- DeepSeek-V4.1 on consumer Blackwell (sm_120, RTX 50): `ds41-cuda-parity` shows decode not bit-exact against the
+  one-token prefill reference (18 checks). It passes on RTX 3090 (sm_86) and GB10 (sm_121). Fix planned for 3.3.1.
 
 ## 3.2.0 (2026-12-13)
 
