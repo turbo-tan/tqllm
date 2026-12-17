@@ -1592,6 +1592,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
         if (kv_host && S().model_) S().model_->ensure_kv_tail_on_device(S().model_->kv_capacity);
     }
+    if (S().model_) S().model_->make_host_kv_gathers();  // decode's host K/V gathers, before the refill below takes the memory
     stamp("before the bank refill"); if (tqllm::debug_on("mem")) ledger("before the bank refill");
     refill_borrowed(); f_.cp->rt.trim_below = SIZE_MAX;
     stamp("banks refilled");
