@@ -172,6 +172,18 @@ struct DecodeModel {
             a.v->set_share(rows * v_row, len * v_row);
         }
     }
+    // What one more K/V row on the device costs across this sequence's VMM buffers (K and V of every attention layer and
+    // the MTP layer), and what their page rounding can add (one page each)
+    void kv_row_cost(size_t & row_bytes, size_t & round_bytes) const {
+        row_bytes = round_bytes = 0;
+        for (size_t l = 0; l <= att.size(); ++l) {
+            const auto & a = l < att.size() ? att[l] : mtp_att;
+            const int cap = kv_cap(a, cp.rt.kv_capacity);
+            if (!a.k || !a.v || !a.k->vmm || cap <= 0) continue;
+            row_bytes += a.k->bytes / size_t(cap) + a.v->bytes / size_t(cap);
+            round_bytes += a.k->page + a.v->page;
+        }
+    }
     // Every layer with a K/V page on the host gets its gather before the bank refill takes the free memory (decode reads
     // through it). The unwritten tail of a VMM buffer starts on the host, so a prompt below TQFN_KV_HOST_KEEP, which
     // kv_to_host skips, has one too: made at the first token instead, an 8.6K prompt on a 16 GB card ran out of memory.

@@ -30,13 +30,13 @@ constexpr int kPrefillChunkMax = 32768;
 // (2 x kv_host_keep, what context_keep counts as device state) plus the prefill chunk being written. A buffer is made
 // before the chunk is known, so it takes the largest one; this is its device share (kv_page_on_device).
 inline size_t kv_device_rows(size_t kv_keep, int chunk = kPrefillChunkMax) { return 2 * kv_keep + size_t(chunk); }
-// The K/V rows of one request a multi-chunk prompt keeps on the device (#241): the rows the prefill plan already counts
-// (`counted`, kv_device_rows of its chunk), plus as many more of the request's `want` rows (prompt + reply, within the
-// sequence's capacity) as the plan's leftover room holds (`spare`: room beside the banks left, the arena, the chunk and
-// catch-up peaks and every other planned buffer). `row_bytes`: one position of every K/V buffer of the sequence;
-// `round_bytes`: what their page rounding can add. The whole request fitting keeps all of it on the device (no K/V read
-// over PCIe during the prefill); otherwise the oldest rows stream to host memory as the counted share allows. Each
-// row_bytes of spare is one more row: no cliff.
+// The K/V rows of one request a multi-chunk prompt keeps on the device (#241): the rows its buffers already hold on the
+// device (`counted`: the decode share kv_device_rows), plus as many more of the request's `want` rows (prompt + reply,
+// within the sequence's capacity) as the leftover room holds (`spare`: what is free once the first chunk has every buffer
+// of the plan at its peak - banks left, arena, chunk buffers, staging - less the plan's kernel-scratch headroom).
+// `row_bytes`: one position of every K/V buffer of the sequence; `round_bytes`: what their page rounding can add. The
+// whole request fitting keeps all of it on the device (no K/V read over PCIe during the prefill); otherwise the oldest
+// rows stream to host memory past the share. Each row_bytes of spare is one more row: no cliff.
 inline size_t kv_plan_device_rows(size_t want, size_t counted, size_t spare, size_t row_bytes, size_t round_bytes) {
     if (want <= counted || !row_bytes) return std::min(want, counted);
     const size_t room = spare > round_bytes ? spare - round_bytes : 0;

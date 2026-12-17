@@ -1041,13 +1041,11 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 [&](int l) { return f_.cache->bank_ready(l) && f_.cache->slots(l) >= c.experts; });
         tqllm::PrefillPlan plan;
         bool clear_mtp_for_resident = false;
-        size_t plan_free_bytes = 0;  // the plan's free memory before any bank is lent (the K/V share below)
         {   // a multi-chunk prompt clears the MTP bank before its trunk, so its room comes back to the plan
             const size_t mtp_room = T > chunk ? (mtp_bank ? mtp_bank : (f_.mtp_cache ? f_.mtp_cache->stats().device_bytes : 0)) : 0;
             const auto r_now = room_for(mtp_room, heads_parked);
             const size_t live_free = free_now() + mtp_room + heads_parked;
             const size_t plan_free = r_now.have < r_now.room ? live_free : (std::max(r_now.room, banks_total) - banks_total);
-            plan_free_bytes = plan_free;
             plan = tqllm::prefill_plan(sh, tu, T, plan_free);
             if (volta_default_ws) {  // the ledger admits on the sized plan's workspace; release and catch-up peak stay tu's
                 tqllm::PrefillTuning tg = tu;
@@ -1307,27 +1305,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         ledger_plan.need -= kv_resident;
         tqllm::borrow_banks(ledger, ledger_plan, borrow_all ? tqllm::BorrowMode::All : f_.cp->run.tune.borrow, f_.cp->run.tune.borrow_count, bankless,
                             tqllm::borrow_spare_bytes(ledger_plan, f_.cp->run.small_card && !all_res));
-        // #241: the K/V rows of this request the device keeps during a multi-chunk prompt. The chunk, the block and the banks
-        // lent were chosen on the rows the plan counts (kv_device_rows of the chunk; the text follows the chunk); the
-        // room the plan leaves beside them - its free memory plus the banks now lent, less its need, and never more than
-        // the device has free beyond what the ledger still expects - holds more rows, up to the whole request. Then no
-        // K/V moves to host memory before the decode (3.2.0's placement); a request that does not fit streams its oldest
-        // rows as before.
-        if (kv_host && T > chunk && slots_.size() == 1 && S().model_) {
-            const size_t counted = tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384));
-            const size_t want = std::min<size_t>(size_t(std::max(plan_cap, 0)), size_t(P) + size_t(count));
-            const size_t kv_pos = f_.mem_shape.kv_pos_bytes ? f_.mem_shape.kv_pos_bytes
-                                                            : 2 * size_t(checkpoint.attention_kvheads) * size_t(checkpoint.attention_dim) * 2;
-            const size_t page = tqllm::flashnext::kv_page_bytes(size_t(std::max(plan_cap, 0)) * kv_pos / 2, KvBuf::mem().granule());
-            const size_t room = plan_free_bytes + ledger.borrowed_bytes(), fr = free_now();
-            const size_t spare = std::min(room > plan.need ? room - plan.need : 0, fr > ledger_plan.need ? fr - ledger_plan.need : 0);
-            f_.cp->rt.kv_plan_rows = tqllm::flashnext::kv_plan_device_rows(want, counted, spare, size_t(attn) * kv_pos, 2 * size_t(attn) * page);
-            S().model_->apply_kv_plan_rows();
-            if (tqllm::debug_on("mem") || tqllm::debug_on("fn_prefill_log"))
-                std::fprintf(stderr, "tqllm: K/V plan: %zu of %zu request rows on the device (counted %zu, spare %.0f MB: plan %.0f, free %.0f)\n",
-                             std::max(f_.cp->rt.kv_plan_rows, tqllm::flashnext::kv_device_rows(kv_keep)), want, counted, spare / 1048576.0,
-                             (room > plan.need ? room - plan.need : 0) / 1048576.0, (fr > ledger_plan.need ? fr - ledger_plan.need : 0) / 1048576.0);
-        }
         S().plan_catchup_bytes_ = plan.catchup_peak;
         f_.cp->rt.trim_below = ledger.borrowed_bytes() + (f_.mtp_cache ? f_.mtp_cache->peak_device_bytes() : 0) + (size_t(512) << 20);
         for (const auto & [l, k] : kv_lent_) ledger.adopt(l);
@@ -1573,6 +1550,23 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (req_log) std::fprintf(stderr, "tqllm: req chunk [%d, %d)\n", b, e);
         stamp("step returned");
         after_chunk(b, e, rows.get(), tl);
+        // #241: the K/V rows this prompt keeps on the device, set once its first chunk has run: every chunk buffer is at
+        // its peak (the pool keeps its high-water blocks) and the K/V buffers hold the decode share, so the free memory
+        // beyond the plan's kernel-scratch headroom (its workspace term) is the room more rows can take, up to the whole
+        // request. The plan's chunk terms (and so the chunk, the block and the text) are left as chosen; the plan counts
+        // about 2.5 GB more than a 119K prompt's chunk allocates on a 16 GB card, which kept 54K of its rows on the host.
+        if (host_res && kv_host && b == b0 && e < P && slots_.size() == 1) {
+            size_t row_bytes = 0, round_bytes = 0;
+            S().model_->kv_row_cost(row_bytes, round_bytes);
+            const size_t cap = size_t(std::max(0, S().model_->kv_capacity)), fr = free_now();
+            const size_t have = kv_init_device_rows(*f_.cp, cap, kv_keep), want = std::min(cap, size_t(P) + size_t(count));
+            const size_t spare = fr > tu.workspace_bytes ? fr - tu.workspace_bytes : 0;
+            f_.cp->rt.kv_plan_rows = tqllm::flashnext::kv_plan_device_rows(want, have, spare, row_bytes, round_bytes);
+            S().model_->apply_kv_plan_rows();
+            if (tqllm::debug_on("mem") || tqllm::debug_on("fn_prefill_log"))
+                std::fprintf(stderr, "tqllm: K/V plan: %zu of %zu request rows on the device (had %zu; %.0f MB free, %.0f MB kernel headroom, %zu bytes a row)\n",
+                             kv_init_device_rows(*f_.cp, cap, kv_keep), want, have, fr / 1048576.0, tu.workspace_bytes / 1048576.0, row_bytes);
+        }
         // the old K/V streams to host memory only once the next chunk's rows pass the share the plan gave this request
         // (kv_plan_rows): a request the device holds keeps every row there and reads none over PCIe (#241, 54.9 -> 44 s
         // at 119K on a 16 GB card with only this move skipped)
