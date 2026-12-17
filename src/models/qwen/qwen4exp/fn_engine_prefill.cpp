@@ -5,7 +5,10 @@
 #include <cmath>
 #include <exception>
 #include <limits>
+#include <algorithm>
+#include <cstring>
 #include <map>
+#include <mutex>
 #include <optional>
 #include "decode_rules.hpp"
 #include "prefill_observer_cuda.hpp"
@@ -25,6 +28,12 @@ void FlashNextEngine::ledger(const char * at) const {
     std::fprintf(stderr, "LEDGER %s: in use %.0f = pool %.0f (used %.0f) + trunk banks %.0f + MTP banks %.0f + staging %.0f + arena %.0f + "
                  "GDN ws %.0f + other %.0f (K/V %.0f, tracked %.0f) | free %.0f\n", at, inuse, res / M, used / M, trunk, mtp, stage, arena,
                  gdn, other, kv / M, tqllm_cuda::dev_bytes_counter().load() / M, fr / M);
+    if (std::strncmp(at, "request start", 13) == 0) {  // the largest tracked allocations: what a request start still holds
+        std::vector<size_t> sz; { std::lock_guard<std::mutex> lock(tqllm_cuda::dev_mutex()); for (const auto & e : tqllm_cuda::dev_sizes()) sz.push_back(e.second); }
+        std::sort(sz.rbegin(), sz.rend()); std::string top;
+        for (size_t i = 0; i < std::min<size_t>(sz.size(), 12); ++i) top += " " + std::to_string(sz[i] >> 20);
+        std::fprintf(stderr, "LEDGER tracked: %zu allocations, largest (MB):%s\n", sz.size(), top.c_str());
+    }
 }
 
 void FlashNextEngine::refill_borrowed(bool before_catchup) {
