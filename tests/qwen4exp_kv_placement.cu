@@ -77,6 +77,47 @@ int main() {
         check(kv.range_on_device(row, int((written - 8 * mib) / row), int(written / row)), "the import's newest rows are on the device");
     }
     {
+        // #241: a long prompt's plan raises the share of a buffer made with the decode share (set_share): its unwritten
+        // pages come to the device, so the prompt's later chunks write and read every row on the device (16feb53a3 kept
+        // the decode share: the rows past it were written to host pages, then read over PCIe by every later chunk)
+        const size_t row = 4096;
+        KvBuf kv(64 * mib, 64 * mib, true, 16 * mib);
+        int len = 0;
+        auto write = [&](int n) { kv.ensure_range_on_device(row, len, len + n, len); len += n; };
+        while (size_t(len) * row < 8 * mib) write(int(2 * mib / row));
+        kv.set_share(64 * mib, size_t(len) * row);
+        check(kv.device_bytes() == kv.span, "a raised share brings the unwritten pages to the device - device " + std::to_string(kv.device_bytes() / mib) + " MB");
+        while (size_t(len) * row < 64 * mib) write(int(8 * mib / row));
+        check(!kv.any_host(), "after a raised share the whole prompt's rows are on the device (no row read over PCIe)");
+        // its decode sets the decode share back: the unwritten pages leave the device now, the written ones stay
+        // (kv_to_host moves those), and host pages stay a prefix of the written rows
+        KvBuf kv2(64 * mib, 64 * mib, true, 64 * mib);
+        len = 0;
+        auto write2 = [&](int n) { kv2.ensure_range_on_device(row, len, len + n, len); len += n; };
+        while (size_t(len) * row < 40 * mib) write2(int(8 * mib / row));
+        kv2.set_share(16 * mib, size_t(len) * row);
+        check(kv2.device_bytes() == 40 * mib, "a lowered share sends the unwritten pages to the host and keeps the written ones - device " +
+                                              std::to_string(kv2.device_bytes() / mib) + " MB");
+        check(kv2.host_is_prefix(size_t(len) * row), "a lowered share keeps host pages a prefix of the written rows");
+        while (size_t(len) * row < 64 * mib) write2(4);
+        check(kv2.host_is_prefix(size_t(len) * row) && kv2.device_bytes() <= 40 * mib, "decode past a lowered share keeps the prefix and gives no page more");
+    }
+    {
+        // a share larger than what the device has free (an optimistic plan): the constructor spills the pages past the
+        // free memory to the host; writing forward into them must take the oldest device pages' room, not leave host pages
+        // after device ones (16feb53a3: the promotion failed and the written rows stayed on the host behind device rows)
+        cudaMemGetInfo(&fr, &tot);
+        const size_t n = fr + 64 * mib, row = 4096;
+        KvBuf kv(n, n, true, n);
+        check(kv.any_host(), "a share above the free memory spills the tail to the host");
+        int len = 0; bool prefix = true;
+        while (size_t(len) * row + 8 * mib <= n) {
+            kv.ensure_range_on_device(row, len, len + int(8 * mib / row), len); len += int(8 * mib / row);
+            prefix = prefix && kv.host_is_prefix(size_t(len) * row) && kv.range_on_device(row, len - int(8 * mib / row), len);
+        }
+        check(prefix, "writing past the free memory keeps host pages first and the written range on the device");
+    }
+    {
         // more than the device can map: spills to the host page by page, no exception
         cudaMemGetInfo(&fr, &tot);
         bool threw = false; size_t dev = 0, span = 0;

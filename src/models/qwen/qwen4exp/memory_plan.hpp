@@ -30,6 +30,18 @@ constexpr int kPrefillChunkMax = 32768;
 // (2 x kv_host_keep, what context_keep counts as device state) plus the prefill chunk being written. A buffer is made
 // before the chunk is known, so it takes the largest one; this is its device share (kv_page_on_device).
 inline size_t kv_device_rows(size_t kv_keep, int chunk = kPrefillChunkMax) { return 2 * kv_keep + size_t(chunk); }
+// The K/V rows of one request a multi-chunk prompt keeps on the device (#241): the rows the prefill plan already counts
+// (`counted`, kv_device_rows of its chunk), plus as many more of the request's `want` rows (prompt + reply, within the
+// sequence's capacity) as the plan's leftover room holds (`spare`: room beside the banks left, the arena, the chunk and
+// catch-up peaks and every other planned buffer). `row_bytes`: one position of every K/V buffer of the sequence;
+// `round_bytes`: what their page rounding can add. The whole request fitting keeps all of it on the device (no K/V read
+// over PCIe during the prefill); otherwise the oldest rows stream to host memory as the counted share allows. Each
+// row_bytes of spare is one more row: no cliff.
+inline size_t kv_plan_device_rows(size_t want, size_t counted, size_t spare, size_t row_bytes, size_t round_bytes) {
+    if (want <= counted || !row_bytes) return std::min(want, counted);
+    const size_t room = spare > round_bytes ? spare - round_bytes : 0;
+    return counted + std::min(want - counted, room / row_bytes);
+}
 // Where the next page of an attention K/V buffer goes (#241): on the device while the buffer's device pages stay within
 // the share the memory plan gave it (the decode tail its keep was sized for), else pinned host memory. No free-memory
 // floor: the plan already kept the share free beside the banks, and a page the device cannot map falls back to the host

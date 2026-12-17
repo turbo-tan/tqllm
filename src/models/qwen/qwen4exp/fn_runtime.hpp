@@ -234,6 +234,9 @@ struct FnRuntime {
     // it for long contexts (dense attention over every position, see TQFN_SERVE_ENGINE)
     int kv_capacity = 2048;
     int kv_capacity_full = 0;  // the slot context's K/V capacity (kv_capacity follows each request)
+    // K/V rows per buffer the running prompt's plan keeps on the device (memory_plan.hpp kv_plan_device_rows; #241);
+    // 0: the decode share kv_device_rows. Set per multi-chunk prompt, back to 0 before its decode.
+    size_t kv_plan_rows = 0;
     const tqllm::KvFormat * kv_fmt = nullptr;  // null: TQFN_KV env / bf16
     int kv_host_mode = -1;     // -1: auto/env, 0: off, 1: on
     bool cpu_owned = false;    // the CPU expert pool computes the owned experts (decode_rules.hpp cpu_owned); set by the decode pool

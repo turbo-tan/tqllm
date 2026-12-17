@@ -373,7 +373,7 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
             const bool allow_vmm = kv_host_enabled(&cp) &&
                                    tqllm::flashnext::kv_vmm_pages(tqllm::has_mma_m16n8(), max_rows, kv_keep, world,
                                                                   cp.run.parallel && cp.run.prompt_cache);
-            const size_t dev_rows = allow_vmm ? std::min<size_t>(size_t(capn), tqllm::flashnext::kv_device_rows(kv_keep)) : size_t(capn);
+            const size_t dev_rows = allow_vmm ? kv_init_device_rows(cp, size_t(capn), kv_keep) : size_t(capn);
             a.k = std::make_unique<KvBuf>(size_t(capn) * rk, max_rows * rk, allow_vmm, dev_rows * rk);
             a.v = std::make_unique<KvBuf>(size_t(capn) * rv, max_rows * rv, allow_vmm, dev_rows * rv);
             const bool moves = tqllm::flashnext::kv_host_moves(size_t(p), kv_keep, world);

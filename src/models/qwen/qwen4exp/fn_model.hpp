@@ -157,6 +157,21 @@ struct DecodeModel {
             a.v->ensure_range_on_device(v_row, a.len, end, a.len);
         }
     }
+    // The share rt.kv_plan_rows gives (kv_init_device_rows) on the buffers already made (#241): a long prompt raises it
+    // for its prefill, its decode sets it back. Buffers made later take it in their constructor.
+    void apply_kv_plan_rows() {
+        const size_t keep = size_t(fn_kv_host_keep(cp));
+        for (size_t l = 0; l <= att.size(); ++l) {
+            auto & a = l < att.size() ? att[l] : mtp_att;
+            if (!a.k || !a.k->vmm) continue;
+            const int cap = kv_cap(a, cp.rt.kv_capacity);
+            if (cap <= 0) continue;
+            const size_t rows = kv_init_device_rows(cp, size_t(cap), keep), len = size_t(std::max(0, a.len));
+            const size_t k_row = a.k->bytes / size_t(cap), v_row = a.v->bytes / size_t(cap);
+            a.k->set_share(rows * k_row, len * k_row);
+            a.v->set_share(rows * v_row, len * v_row);
+        }
+    }
     // Every layer with a K/V page on the host gets its gather before the bank refill takes the free memory (decode reads
     // through it). The unwritten tail of a VMM buffer starts on the host, so a prompt below TQFN_KV_HOST_KEEP, which
     // kv_to_host skips, has one too: made at the first token instead, an 8.6K prompt on a 16 GB card ran out of memory.

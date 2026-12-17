@@ -95,6 +95,35 @@ struct KvBuf {
             if (on_host[i]) break;
         }
     }
+    // The plan gave this buffer a new share (a long prompt's kv_plan_rows, and back to the decode share after it; #241).
+    // Only unwritten pages change tier, so no data moves and the host pages stay a prefix of the written ones: device
+    // pages past the new share go to the host from the end, host pages within it come to the device from the written
+    // boundary up (the first the device cannot map ends it). Written pages follow later through kv_to_host and
+    // ensure_range_on_device.
+    void set_share(size_t share, size_t written) {
+        if (!vmm) return;
+        device_share = share == SIZE_MAX ? SIZE_MAX : (share + page - 1) / page * page;
+        auto & m = mem();
+        const size_t w = std::min(on_host.size(), (written + page - 1) / page);
+        size_t dev = device_bytes();
+        for (size_t i = on_host.size(); i-- > w && dev > device_share;)
+            if (!on_host[i]) {
+                m.unmap(at(i), page);
+                if (!m.map(at(i), page, tqllm::KvTier::host)) tqllm::kv_lost_mapping("lowering an attention K/V share");
+                on_host[i] = 1; dev -= page;
+            }
+        for (size_t i = w; i < on_host.size(); ++i) {
+            if (!on_host[i]) continue;
+            if (!tqllm::flashnext::kv_page_on_device(dev, page, device_share)) break;
+            m.unmap(at(i), page);
+            if (m.map(at(i), page, tqllm::KvTier::device) || (trim_pool() && m.map(at(i), page, tqllm::KvTier::device))) {
+                on_host[i] = 0; dev += page;
+            } else {
+                if (!m.map(at(i), page, tqllm::KvTier::host)) tqllm::kv_lost_mapping("raising an attention K/V share");
+                break;
+            }
+        }
+    }
     bool host_is_prefix(size_t written) const { return !page || tqllm::flashnext::kv_host_is_prefix(on_host, (written + page - 1) / page); }
     // A kept sequence's buffer grown to n bytes with its first `keep` bytes: VMM maps pages after the mapped ones inside
     // the reserved range (same address, the host pages stay where they are), on the device while the share allows, else
@@ -164,7 +193,15 @@ struct KvBuf {
             if (i * page >= written_bytes) {
                 char * a = at(i);
                 m.unmap(a, page);
-                if (m.map(a, page, tqllm::KvTier::device) || (trim_pool() && m.map(a, page, tqllm::KvTier::device))) {
+                bool ok = m.map(a, page, tqllm::KvTier::device) || (trim_pool() && m.map(a, page, tqllm::KvTier::device));
+                // the device is full below the share (a plan share larger than what is free): the oldest device page
+                // before the range makes room, so the written rows keep their host pages first
+                while (!ok) {
+                    size_t old = 0; while (old < p0 && on_host[old]) ++old;
+                    if (old >= p0 || !move(old, true)) break;
+                    ok = m.map(a, page, tqllm::KvTier::device);
+                }
+                if (ok) {
                     on_host[i] = 0;
                 } else if (!m.map(a, page, tqllm::KvTier::host)) {
                     tqllm::kv_lost_mapping("promoting unwritten attention K/V page");
@@ -239,6 +276,12 @@ inline int fn_kv_host_keep(const Checkpoint & cp) {
     const size_t kv_pos = kf.key_bytes(1, cp.attention_kvheads, cp.attention_dim) +
                           kf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
     return tqllm::flashnext::default_kv_host_keep(cp.run.small_card, std::getenv("TQFN_KV_HOST_KEEP"), kv_pos);
+}
+// The device rows of a K/V buffer of `cap` rows: the running prompt's planned rows (rt.kv_plan_rows) when set, never
+// below the decode share kv_device_rows; at most the buffer. Every KvBuf site (attention_core, the batched attention,
+// mtp_kv_prefill, state import) and DecodeModel::apply_kv_plan_rows use it.
+inline size_t kv_init_device_rows(const Checkpoint & cp, size_t cap, size_t kv_keep) {
+    return std::min(cap, std::max(tqllm::flashnext::kv_device_rows(kv_keep), cp.rt.kv_plan_rows));
 }
 struct AttentionState { std::unique_ptr<KvBuf> k, v;
                         std::unique_ptr<Device<__nv_bfloat16>> dense_k, dense_v; int dense_cap = 0;
