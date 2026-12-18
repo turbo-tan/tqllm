@@ -105,6 +105,11 @@ class FlashNextEngine final : public tqllm::Engine {
         std::vector<int> alt_seq_; int alt_snap_ = 0; bool stash_ = false;
         std::vector<tqllm::ImageSpanKey> alt_imgs_;
         std::vector<std::unique_ptr<Device<float>>> alt_state_, alt_conv_, alt_ple_;
+        // the bytes a kept state holds on the device (TQLLM_DEBUG=mem request start), and the snapshot dropped
+        static size_t kept_bytes(const std::vector<std::unique_ptr<Device<float>>> & v) {
+            size_t b = 0; for (const auto & d : v) if (d) b += d->count * sizeof(float); return b;
+        }
+        void drop_snapshot() { snap_state_.clear(); snap_conv_.clear(); snap_ple_.clear(); }
         void swap_alt() { std::swap(seq_, alt_seq_); std::swap(imgs_, alt_imgs_); std::swap(snap_, alt_snap_); snap_state_.swap(alt_state_); snap_conv_.swap(alt_conv_); snap_ple_.swap(alt_ple_); }
         void drop_alt() { alt_seq_.clear(); alt_imgs_.clear(); alt_snap_ = 0; alt_state_.clear(); alt_conv_.clear(); alt_ple_.clear(); }
         // turn chunks: the state at the last chunk-grid boundary inside the kept message (turn_grid_kept_at), so the same

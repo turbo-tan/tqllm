@@ -1,6 +1,9 @@
 // Flash-Next start-up memory plan (memory_plan.hpp, no CUDA): pinned to the numbers of real starts.
 #include "models/qwen/qwen4exp/memory_plan.hpp"
 #include <cstdio>
+#include <set>
+#include <stdexcept>
+#include <vector>
 #include <string>
 
 using namespace tqllm::flashnext;
@@ -9,6 +12,38 @@ static void check(bool ok, const std::string & what) { if (!ok) { std::printf("F
 static size_t mb(double x) { return size_t(x * double(kMiB)); }
 
 int main() {
+    {   // #241 follow-up (RTX 5060 Ti 16 GB, --np 1, --prompt-cache on): after ordinary chat traffic a 119K prompt was refused
+        // "12122 MB needed, 12051-12085 MB free after releasing 40 banks"; with --prompt-cache off after the same traffic it
+        // ran (12115 MB needed, 12194 MB free). The slot still held the last conversation's kept snapshot (recurrent, conv
+        // and PLE state; ~110 MB on the V100 ledger), which the new conversation never reads and the plan's room, measured
+        // at start, does not count. The request start drops the kept states it cannot read, so the plan sees the room it
+        // measured. Modeled with the bank ledger: 40 banks, free memory as on the 5060 Ti.
+        const size_t MB = size_t(1) << 20, bank = 290 * MB, need = 12122 * MB, kept = 112 * MB;
+        const int banks = 40;
+        const size_t free_fresh = 12194 * MB - size_t(banks) * bank;  // banks resident, nothing kept: as with the cache off
+        auto fits = [&](int reused, int grid_snap, int block_snap, size_t snapshot, size_t grid, size_t block) {
+            const auto d = kept_states_unread(reused, grid_snap, block_snap);
+            size_t free_b = free_fresh - (d.snapshot ? 0 : snapshot) - (d.grid ? 0 : grid) - (d.block ? 0 : block);
+            std::set<int> resident; for (int l = 0; l < banks; ++l) resident.insert(l);
+            tqllm::BankLedger::Ops ops;
+            ops.lru_layers = [&] { return std::vector<int>(resident.begin(), resident.end()); };
+            ops.bank_bytes = [&](int) { return bank; };
+            ops.release = [&](int l) { resident.erase(l); free_b += bank; };
+            ops.refill = [&](int l) { resident.insert(l); free_b -= bank; return true; };
+            ops.free_bytes = [&] { return free_b; };
+            tqllm::BankLedger ledger(std::move(ops));
+            tqllm::PrefillPlan p; p.need = need; p.release = need > free_b ? need - free_b : 0;
+            try { tqllm::borrow_banks(ledger, p, tqllm::BorrowMode::Auto); return true; } catch (const std::exception &) { return false; }
+        };
+        check(fits(0, 0, 0, 0, 0, 0), "#241 kept states: nothing kept, the 119K prompt fits (the cache-off run)");
+        check(fits(0, 0, 0, kept, 0, 0), "#241 kept states: a new conversation's prompt fits beside the last one's kept snapshot");
+        check(fits(0, 3072, 4096, kept, kept, kept), "#241 kept states: and beside its grid and block states");
+        check(fits(0, 0, 0, kept, kept, kept), "#241 kept states: grid / block states left without a position go too");
+        const auto follow = kept_states_unread(5000, 3072, 4096);
+        check(!follow.snapshot && !follow.grid && !follow.block, "#241 kept states: a follow-up turn keeps what its restore reads");
+        const auto edited = kept_states_unread(3500, 3072, 4096);
+        check(!edited.snapshot && !edited.grid && edited.block, "#241 kept states: a resume below the block state drops only it");
+    }
     // #241: a K/V page goes to the device while the buffer stays within the share the plan gave it, whatever the card has
     // free; a smaller share moves pages one at a time (no cliff), and SIZE_MAX (no plan share) keeps every page there.
     {

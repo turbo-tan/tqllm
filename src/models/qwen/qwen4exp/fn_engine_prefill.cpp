@@ -33,6 +33,17 @@ void FlashNextEngine::ledger(const char * at) const {
         std::sort(sz.rbegin(), sz.rend()); std::string top;
         for (size_t i = 0; i < std::min<size_t>(sz.size(), 12); ++i) top += " " + std::to_string(sz[i] >> 20);
         std::fprintf(stderr, "LEDGER tracked: %zu allocations, largest (MB):%s\n", sz.size(), top.c_str());
+        // the prompt cache's kept states (pool memory, not in the tracked list): snapshot, idle-prefill (alt), grid, block
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const auto & s = slots_[i];
+            const auto kb = [M](const auto & a, const auto & b, const auto & c) {
+                return (SlotState::kept_bytes(a) + SlotState::kept_bytes(b) + SlotState::kept_bytes(c)) / M; };
+            const double snap = kb(s.snap_state_, s.snap_conv_, s.snap_ple_), alt = kb(s.alt_state_, s.alt_conv_, s.alt_ple_),
+                         grid = kb(s.grid_state_, s.grid_conv_, s.grid_ple_), block = kb(s.block_state_, s.block_conv_, s.block_ple_);
+            if (snap + alt + grid + block > 0)
+                std::fprintf(stderr, "LEDGER kept states, slot %zu: snapshot %.0f MB (at %d), alt %.0f, grid %.0f (at %d), block %.0f (at %d)\n",
+                             i, snap, s.snap_, alt, grid, s.grid_snap_, block, s.block_snap_);
+        }
     }
 }
 
@@ -586,8 +597,16 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     if (!P0 && slots_.size() == 1 && !caching() && f_.kv_capacity_full && f_.kv_capacity_full <= 32768 && !f_.cp->run.small_card)
         seq_rows = std::max(seq_rows, std::min<size_t>(size_t(f_.kv_capacity_full), 16384));
     const bool live = !chat && P0 && P0 == S().live_;  // the last reply's own state: no restore
-    if (P0 < S().grid_snap_) S().drop_grid();  // the K/V below the grid state is read again
-    if (P0 < S().block_snap_) S().drop_block();
+    // the kept states this request cannot read go before the plan reads the free memory (#241: a new conversation left the
+    // last one's snapshot on the device, uncounted, and a 119K prompt on a 16 GB card was refused 37-71 MB short)
+    {   const auto drop = tqllm::flashnext::kept_states_unread(P0, S().grid_snap_, S().block_snap_);
+        if (drop.snapshot && tqllm::debug_on("mem"))
+            std::fprintf(stderr, "LEDGER kept snapshot dropped: %.0f MB (a new conversation does not read it)\n",
+                         (SlotState::kept_bytes(S().snap_state_) + SlotState::kept_bytes(S().snap_conv_) + SlotState::kept_bytes(S().snap_ple_)) / 1048576.0);
+        if (drop.snapshot) S().drop_snapshot();
+        if (drop.grid) S().drop_grid();  // the K/V below the grid state is read again
+        if (drop.block) S().drop_block();
+    }
     S().snap_ = S().live_ = 0;  // set again once this prefill has completed
     const bool oversized_reuse = f_.cache && f_.cache->needs_regrow() && S().model_ && size_t(S().model_->kv_capacity) > seq_rows;
     const bool reuse_model = !P0 && S().model_ && seq_rows <= size_t(S().model_->kv_capacity) &&
