@@ -1348,28 +1348,34 @@ int main(int argc, char ** argv) {
                                 forced = tqserve::encode_budget_force_close(
                                     tokenizer, parsed.budget_message, tqserve::serve_options().think_close);
                             }
-                            if (!w.update(first.raw_token_ids) || !w.append(forced.data(), forced.size())) {
+                            auto phase2 = tqserve::make_budget_phase2(parsed, base_ids, first.raw_token_ids, forced, first.completion_tokens);
+                            const bool can_phase2 = phase2.max_tokens > 0 &&
+                                                    tqserve::budget_phase2_fits(base_ids.size(), first.raw_token_ids.size(),
+                                                                                forced.size(), slot_context);
+                            if (!can_phase2) {
+                                tqserve::DecodeResult empty_more;
+                                empty_more.finish_reason = "length";
+                                w.close(tqserve::combine_budget_phases(
+                                    tokenizer, parsed, first, empty_more, {},
+                                    [](const auto & tk, const auto & rq, const auto & ids, auto & res) {
+                                        tqserve::finish(tk, rq, ids, res);
+                                    }));
+                            } else if (!w.update(first.raw_token_ids) || !w.append(forced.data(), forced.size())) {
                                 if (parsed.observation) parsed.observation->finish("cancelled");
                                 std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
                             } else {
-                                auto phase2 = tqserve::make_budget_phase2(parsed, base_ids, first.raw_token_ids, forced, first.completion_tokens);
                                 size_t p2_seen = 0;
                                 auto on_phase2 = [&](const std::vector<uint32_t> & ids) {
                                     const size_t from = std::min(p2_seen, ids.size());
                                     p2_seen = std::max(p2_seen, ids.size());
                                     return w.append(ids.data() + from, ids.size() - from);
                                 };
-                                tqserve::DecodeResult more;
-                                if (phase2.max_tokens > 0) {
-                                    bool slot_started = false;
-                                    more = guarded([&] {
-                                        return scheduler ? scheduler->submit_stream(phase2, on_phase2)
-                                                         : tqserve::decode_stream(tokenizer, model, phase2, slot_context, on_phase2, slot_started);
-                                    }, [&] { if (slot_started) model.spec_abort(0); }, !scheduler);
-                                    observe_result(phase2.observation, more);
-                                } else {
-                                    more.finish_reason = "length";
-                                }
+                                bool slot_started = false;
+                                auto more = guarded([&] {
+                                    return scheduler ? scheduler->submit_stream(phase2, on_phase2)
+                                                     : tqserve::decode_stream(tokenizer, model, phase2, slot_context, on_phase2, slot_started);
+                                }, [&] { if (slot_started) model.spec_abort(0); }, !scheduler);
+                                observe_result(phase2.observation, more);
                                 if (!more.error.empty()) w.error(more.error);
                                 else if (more.finish_reason == "cancelled") std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
                                 else {
@@ -1439,9 +1445,15 @@ int main(int argc, char ** argv) {
                                     tokenizer, parsed.budget_message, tqserve::serve_options().think_close);
                             }
                             auto phase2 = tqserve::make_budget_phase2(parsed, base_ids, generated.raw_token_ids, forced, generated.completion_tokens);
+                            const bool can_phase2 = phase2.max_tokens > 0 &&
+                                                    tqserve::budget_phase2_fits(base_ids.size(), generated.raw_token_ids.size(),
+                                                                                forced.size(), slot_context);
                             tqserve::DecodeResult more;
-                            if (phase2.max_tokens > 0) more = run(phase2);
-                            else more.finish_reason = "length";
+                            if (can_phase2) more = run(phase2);
+                            else {
+                                forced.clear();
+                                more.finish_reason = "length";
+                            }
                             if (!more.error.empty()) generated.error = more.error;
                             else if (more.finish_reason == "cancelled") generated.finish_reason = "cancelled";
                             else {

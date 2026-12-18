@@ -137,10 +137,12 @@ std::unique_ptr<Engine> run_single_fit(const char * label, uint32_t req_ctx, uin
         }
         e.reset();
         cudaGetLastError();
-        if (step.kind == SplitFitStep::fail || step.ctx == ctx) throw std::runtime_error(fit.failure(ctx));
         if (!opt.fit_lossy)
             throw std::runtime_error(std::string(label) + ": does not fit at the requested context " + std::to_string(req_ctx) +
                                      ", and -fitl off refuses a shorter one. Ask for a smaller --context, or drop -fitl off");
+        if (step.kind == SplitFitStep::fail || step.ctx == ctx)
+            throw std::runtime_error(std::string(label) + ": out of GPU memory at context " + std::to_string(ctx) +
+                                     " (reduce --context or use --split layer)");
         ctx = step.ctx;
     }
 }

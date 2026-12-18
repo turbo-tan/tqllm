@@ -1,5 +1,6 @@
 // Mistral NemoChonk (Nano 95B-A7B & Flash 422B-A24B) native Hugging Face consolidated folder loader.
-// Opens `mistralai/NemoChonk-Nano-95B-A7B-Preview` (params.json + tekken.json + consolidated-*.safetensors)
+// Opens `mistralai/NemoChonk-Nano-95B-A7B-Preview` (params.json + tekken.json + consolidated.safetensors or
+// consolidated.safetensors.index.json with its referenced shards)
 // in place as a canonical llama.cpp-compatible `nemochonk` GgufFile: no conversion, no second copy on disk.
 // Routed MXFP4 experts stay compressed and are repacked lazily per expert (interleaved -> split-half GGML_MXFP4).
 #include "hf_arch.hpp"

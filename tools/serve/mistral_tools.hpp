@@ -106,17 +106,7 @@ inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokeni
             out.stop_hit = true;
         }
         std::string args = mistral_trim(args_raw);
-        if (args.empty() || !valid_json_text(args)) {
-            if (!stop_in_seg) out.truncated = true;
-            break;
-        }
-        try {
-            const auto parsed = tqllm::Parser(args, tqllm::Parser::Numbers::Defer).parse();
-            if (parsed.kind != tqllm::Json::Object) {
-                if (!stop_in_seg) out.truncated = true;
-                break;
-            }
-        } catch (const std::exception &) {
+        if (args.empty() || args.front() != '{' || !valid_json_text(args)) {
             if (!stop_in_seg) out.truncated = true;
             break;
         }
@@ -131,13 +121,14 @@ inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokeni
 template <class ResultT>
 inline bool apply_mistral_tool_calls(const tqllm::Tokenizer & tokenizer, const std::vector<uint32_t> & output,
                                      const std::string & think_close, const std::vector<std::string> & stops,
-                                     ResultT & result) {
+                                     const std::string & pre_stop_finish, bool defer_tool_finish, ResultT & result) {
     const auto mt = parse_mistral_tool_calls(tokenizer, output, result.think_opened, think_close, stops);
     if (!mt.has_marker) return false;
     result.text = mt.prose;
     for (const auto & [n, a] : mt.calls) result.tool_calls.push_back({n, a});
     if (mt.stop_hit) result.finish_reason = "stop";
-    else if (!mt.calls.empty() && !mt.truncated) result.finish_reason = "tool_calls";
+    else if (!defer_tool_finish && !mt.calls.empty() && !mt.truncated) result.finish_reason = "tool_calls";
+    else result.finish_reason = pre_stop_finish;
     return true;
 }
 

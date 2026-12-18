@@ -29,6 +29,18 @@ size_t elements(const GgufTensor & t) {
     return std::accumulate(t.ne.begin(), t.ne.end(), size_t(1), std::multiplies<>());
 }
 
+size_t gdp_verify_snapshot_bytes_per_layer(const NemoChonkConfig & cfg) {
+    const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
+    const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
+    const size_t V = size_t(kNemoChonkVerifyMax);
+    const size_t qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
+    const size_t kd = size_t(cfg.gdp_r) * qd;
+    const size_t vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
+    return (conv_elems + s_elems +
+            V * (qd + kd + vd + size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head))) *
+           sizeof(float);
+}
+
 }  // namespace
 
 void nemochonk_check(cudaError_t status, const char * what) {
@@ -132,11 +144,20 @@ bool NemoChonkCuda::drain_streams() noexcept {
     return main_err == cudaSuccess && miss_err == cudaSuccess && drip_ok;
 }
 
+void NemoChonkCuda::clear_pending_verify() noexcept {
+    if (verify_pending.active && bank) {
+        for (int mi = 0; mi < n_local_moe; ++mi) {
+            try { bank->commit_verify_heat(mi, nullptr, 0, 0); } catch (...) {}
+        }
+    }
+    verify_pending = VerifyPending{};
+}
+
 void NemoChonkCuda::fail() noexcept {
     valid = false;
     first_logits_ready = false;
     pf_session = PrefillSession{};
-    verify_pending = VerifyPending{};
+    clear_pending_verify();
     if (tp) {
         unusable = true;
         tp->shutdown();
@@ -163,6 +184,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
         throw std::invalid_argument("nemochonk: invalid context length " + std::to_string(ctx));
     if (lo < 0 || hi > cfg.n_layer || lo >= hi)
         throw std::invalid_argument("nemochonk: invalid layer range");
+    require_mma("NemoChonk (CUDA engine)");
     nemochonk_validate_schema(g, cfg);
     eos_id = nemochonk_eos_id(g, cfg);
     const size_t host_avail = shared_host_avail ? shared_host_avail : host_available_ram_bytes();
@@ -251,23 +273,6 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
                           const std::string & name, bool is_lm_head) -> Mat {
         if (type == GGML_F32) {
             return {upload(raw.data(), raw.size()), GGML_F32, rows, cols, nullptr, nullptr};
-        }
-        if (type == GGML_MXFP8 && (cols % 128) != 0) {
-            // mxfp8.cu uses 32-bit aligned row loads (row stride = cols + cols/32), requiring cols % 128 == 0.
-            std::vector<float> tmp(size_t(rows) * size_t(cols));
-            dequantize_host_rows(type, raw.data(), raw.size(), tmp.data(), rows, cols);
-            std::vector<char> bf16_raw(tmp.size() * 2u);
-            for (size_t i = 0; i < tmp.size(); ++i) {
-                uint32_t u = 0;
-                std::memcpy(&u, &tmp[i], 4);
-                const uint16_t b = (u & 0x7fffffffu) > 0x7f800000u
-                    ? uint16_t((u >> 16) | 0x0040u)
-                    : uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-                std::memcpy(bf16_raw.data() + 2u * i, &b, 2);
-            }
-            const WeightFormat * bf = weight_format(GGML_BF16);
-            if (!bf) throw std::runtime_error("nemochonk: missing BF16 weight format for " + name);
-            return bf->load(bf16_raw, rows, cols, put, s());
         }
         const WeightFormat * fmt = weight_format(type);
         if (!fmt) throw std::runtime_error("nemochonk: unsupported CUDA weight format for " + name);
@@ -653,15 +658,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     // so both expert bank budgeting and --fit reserve them upfront.
     size_t lazy_vram_reserve = 0;
     if (!gdp_states.empty()) {
-        const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
-        const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
-        const size_t V = size_t(kNemoChonkVerifyMax);
-        const size_t qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
-        const size_t kd = size_t(cfg.gdp_r) * qd;
-        const size_t vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
-        const size_t per_gdp = conv_elems + s_elems +
-                               V * (qd + kd + vd + size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head));
-        lazy_vram_reserve += gdp_states.size() * per_gdp * sizeof(float);
+        lazy_vram_reserve += gdp_states.size() * gdp_verify_snapshot_bytes_per_layer(cfg);
     }
     if (!attn_caches.empty() && capacity > uint32_t(cfg.idx_top_k)) {
         lazy_vram_reserve += size_t(chunk) * size_t(capacity) * sizeof(float);
@@ -848,7 +845,10 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         }
     }
 
-    size_t padding_with_tier = padding + ht_plan.vram_overhead + cpu_lane_dev_vram;
+    // Reserve 16 MiB post-plan CUDA allocator/stream slack so bank/CPU-lane allocations below
+    // never push device_free_bytes() - planned_exp below keep_free and trigger false --fit retries.
+    constexpr size_t kPostPlanVramSlack = size_t(16) << 20;
+    size_t padding_with_tier = padding + ht_plan.vram_overhead + cpu_lane_dev_vram + kPostPlanVramSlack;
     const size_t min_bank = slot_total * size_t(cfg.n_expert_used);
     if (budget == 0) {
         if (free_vram <= keep_free + padding_with_tier + min_bank && ht_plan.elastic_chunks > 0) {
@@ -857,7 +857,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             ht_plan.want_bytes = 0;
             ht_plan.vram_overhead = 0;
             cpu_lane_dev_vram = 0;
-            padding_with_tier = padding;
+            padding_with_tier = padding + kPostPlanVramSlack;
         }
         if (free_vram <= keep_free + padding_with_tier + min_bank)
             throw std::runtime_error("nemochonk: out of memory for MoE expert banks (reduce --context or add --split layer)");
@@ -989,9 +989,11 @@ void NemoChonkCuda::fit_host_tier() {
     const int before = host_tier->attached_chunks();
     const size_t cur_avail = host_available_ram_bytes();
     const bool want_detach = before > 0 && cur_avail < host_tier_reserve_b;
+    // Require 1 extra chunk of headroom on post-startup re-attaches (hysteresis prevents drain_idle oscillation).
+    const size_t attach_reserve = host_tier_fitted_once ? (host_tier_reserve_b + chunk_b) : host_tier_reserve_b;
     const int target_add = !want_detach
         ? host_tier_attach_chunks(before, host_tier->chunks(), host_tier_min_viable_chunks,
-                                  uint64_t(cur_avail), uint64_t(host_tier_reserve_b), uint64_t(chunk_b))
+                                  uint64_t(cur_avail), uint64_t(attach_reserve), uint64_t(chunk_b))
         : 0;
     const bool want_attach = target_add > 0;
     host_tier_fitted_once = true;

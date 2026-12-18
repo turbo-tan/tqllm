@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -144,8 +145,12 @@ int run(int argc, char ** argv) {
         std::vector<int> ord(size_t(cfg.vocab));
         for (int v = 0; v < cfg.vocab; ++v) ord[size_t(v)] = v;
         const int k = std::min(top_n, cfg.vocab);
-        std::partial_sort(ord.begin(), ord.begin() + k, ord.end(),
-                          [&](int a, int b) { return row[a] > row[b]; });
+        std::partial_sort(ord.begin(), ord.begin() + k, ord.end(), [&](int a, int b) {
+            const bool fa = std::isfinite(row[a]), fb = std::isfinite(row[b]);
+            if (fa != fb) return fa;
+            if (!fa) return a < b;
+            return row[a] > row[b] || (row[a] == row[b] && a < b);
+        });
         std::fprintf(stderr, "top%d:", k);
         for (int i = 0; i < k; ++i) std::fprintf(stderr, " %d(%.4f)", ord[size_t(i)], row[ord[size_t(i)]]);
         std::fprintf(stderr, "\n");

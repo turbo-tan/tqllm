@@ -176,8 +176,6 @@ void check_num3_grouping(const tqllm::Tokenizer & tok) {
     // Long numeric run (10,000 digits): must run in O(n) and group as 1 + 3333 * 3 digits.
     std::string big;
     big.reserve(10000);
-    for (int i = 0; i < 10000; ++i) big.push_back(char('1' + (i % 3)));  // "123123..." -> 1, 231, 231... or 1 + 3333 triples
-    // Use "123" repeated 3333 times with leading "1" -> "1" + 3333 x "123" (all in synthetic vocab!)
     big = "1";
     for (int i = 0; i < 3333; ++i) big += "123";
     const auto tbig = tok.encode(big);
@@ -432,7 +430,8 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         CHECK(pxres.tool_calls.empty());
         CHECK(pxres.text.find("<function=get_time>") != std::string::npos);
 
-        // Stop string spanning a stripped [TOOL_CALLS] or [ARGS] boundary must NOT falsely match.
+        // Stop string spanning a stripped [TOOL_CALLS] or [ARGS] boundary must NOT falsely match
+        // on EITHER complete or truncated calls (preserving finish_reason == "length" on truncation!).
         std::vector<uint32_t> bnd_stop;
         auto push_bs = [&](const std::vector<uint32_t> & v) { bnd_stop.insert(bnd_stop.end(), v.begin(), v.end()); };
         push_bs(tok.encode("AB"));
@@ -448,6 +447,31 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         CHECK(bsres.finish_reason == "tool_calls");
         CHECK(bsres.tool_calls.size() == 1);
         CHECK(bsres.tool_calls[0].name == "CD");
+
+        std::vector<uint32_t> trunc_bnd;
+        for (uint32_t id : tok.encode("AB")) trunc_bnd.push_back(id);
+        trunc_bnd.push_back(tok.special_id("[TOOL_CALLS]"));
+        for (uint32_t id : tok.encode("CD")) trunc_bnd.push_back(id);
+        tqserve::ChatRequest tbreq = treq;
+        tbreq.stop = {"ABCD"};
+        tbreq.max_tokens = uint32_t(trunc_bnd.size());
+        tbreq.continuation = 1;
+        tqserve::DecodeResult tbres;
+        tqserve::finish(tok, tbreq, trunc_bnd, tbres);
+        CHECK(tbres.finish_reason == "length");  // Phase 2 must NOT be aborted by cross-boundary stop!
+
+        // Complete tool call right at Phase 1 budget cap (continuation == 1, no EOS) must keep "length" so Phase 2 runs!
+        std::vector<uint32_t> p1_full_call;
+        p1_full_call.push_back(tok.special_id("[TOOL_CALLS]"));
+        for (uint32_t id : tok.encode("get_weather")) p1_full_call.push_back(id);
+        p1_full_call.push_back(tok.special_id("[ARGS]"));
+        for (uint32_t id : tok.encode(R"({"city":"Paris"})")) p1_full_call.push_back(id);
+        tqserve::ChatRequest p1_creq = treq;
+        p1_creq.max_tokens = uint32_t(p1_full_call.size());
+        p1_creq.continuation = 1;
+        tqserve::DecodeResult p1_cres;
+        tqserve::finish(tok, p1_creq, p1_full_call, p1_cres);
+        CHECK(p1_cres.finish_reason == "length");
 
         // RFC 8259 invalid numeric JSON (leading zero {"n":01}) must be rejected as malformed arguments.
         std::vector<uint32_t> bad_num;
@@ -478,7 +502,17 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         CHECK(tsres.finish_reason == "length");
         CHECK(tsres.tool_calls.empty());
 
-        // StreamWriter::update() must match StreamWriter::update_reference() on Mistral [TOOL_CALLS].
+        // StreamWriter::update() must match StreamWriter::update_reference() on Mistral [TOOL_CALLS]
+        // (strip "created":... timestamp so test is deterministic across wall-clock second boundaries).
+        auto strip_created = [](std::string s) {
+            size_t p = 0;
+            while ((p = s.find("\"created\":", p)) != std::string::npos) {
+                const size_t c = s.find(',', p);
+                if (c == std::string::npos) break;
+                s.erase(p, c - p);
+            }
+            return s;
+        };
         std::string inc_sse, ref_sse;
         tqserve::ChatRequest mreq = req;
         mreq.thinking = false;
@@ -489,7 +523,7 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
             CHECK(sw_inc.update(pfx));
             CHECK(sw_ref.update_reference(pfx));
         }
-        CHECK(inc_sse == ref_sse);
+        CHECK(strip_created(inc_sse) == strip_created(ref_sse));
     }
 
     // Server default_kwargs effort precedence, --reasoning off -> low, numeric effort -> HTTP 400, and budget gating.
@@ -546,6 +580,30 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         CHECK(pr_off_kw.ok);
         CHECK(pr_off_kw.prompt_text.find("\"high\"") != std::string::npos);
         CHECK(tqserve::chat_budget_eligible(pr_off_kw));
+
+        // Explicit client enable_thinking:false must NOT be overridden by server default_kwargs reasoning_effort:"high".
+        const auto pr_client_off = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"enable_thinking":false}})",
+            64, "", true, true, "high", &renderer, &srv_high);
+        CHECK(pr_client_off.ok);
+        CHECK(pr_client_off.prompt_text.find("\"low\"") != std::string::npos);
+        CHECK(!tqserve::chat_budget_eligible(pr_client_off));
+
+        // Non-finite logprob must serialize as RFC 8259 JSON "null", never "-inf".
+        tqserve::FirstLogprobs fl_nan;
+        fl_nan.ok = true;
+        fl_nan.chosen = {1u, -0.5, "a"};
+        fl_nan.asked = {{2u, -std::numeric_limits<double>::infinity(), "b"}};
+        std::string lp_out = "{";
+        tqserve::logprobs_json(lp_out, fl_nan, true);
+        lp_out += "\"x\":1}";
+        CHECK(lp_out.find("inf") == std::string::npos);
+        CHECK(lp_out.find("\"logprob\":null") != std::string::npos);
+        (void)tqllm::parse_json(lp_out);  // must be valid JSON
+
+        // budget_phase2_fits must reject prompts that would trip prepare()'s 64-token safety reserve.
+        CHECK(tqserve::budget_phase2_fits(1975, 8, 0, 2048));
+        CHECK(!tqserve::budget_phase2_fits(1976, 8, 0, 2048));
 
         // Zero-budget budget_message with [/THINK] must be recorded in literal_ranges and NOT tokenized as control [/THINK].
         auto pr_b0 = pr_srv;

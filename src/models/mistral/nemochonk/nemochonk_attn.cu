@@ -87,7 +87,7 @@ __global__ void dsa_mqa_k(const float * __restrict__ q, const __nv_bfloat16 * __
 
         const float m_new = (isnan(m_w) || isnan(sc)) ? NAN : fmaxf(m_w, sc);
         const float alpha = (l_w > 0.0f || isnan(l_w) || isnan(m_new)) ? expf(m_w - m_new) : 0.0f;
-        const float p = expf(sc - m_new);
+        const float p = (m_new == -INFINITY) ? 0.0f : expf(sc - m_new);
         l_w = l_w * alpha + p;
         m_w = m_new;
 
@@ -115,10 +115,13 @@ __global__ void dsa_mqa_k(const float * __restrict__ q, const __nv_bfloat16 * __
     const bool any_nan = isnan(s_m[0]) || isnan(s_m[1]) || isnan(s_m[2]) || isnan(s_m[3]) ||
                          isnan(s_l[0]) || isnan(s_l[1]) || isnan(s_l[2]) || isnan(s_l[3]);
     float m_all = any_nan ? NAN : fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
-    float w0 = (s_l[0] > 0.0f) ? expf(s_m[0] - m_all) : 0.0f;
-    float w1 = (s_l[1] > 0.0f) ? expf(s_m[1] - m_all) : 0.0f;
-    float w2 = (s_l[2] > 0.0f) ? expf(s_m[2] - m_all) : 0.0f;
-    float w3 = (s_l[3] > 0.0f) ? expf(s_m[3] - m_all) : 0.0f;
+    auto warp_w = [m_all](float l, float m) -> float {
+        return (l > 0.0f && m_all > -INFINITY) ? expf(m - m_all) : 0.0f;
+    };
+    const float w0 = warp_w(s_l[0], s_m[0]);
+    const float w1 = warp_w(s_l[1], s_m[1]);
+    const float w2 = warp_w(s_l[2], s_m[2]);
+    const float w3 = warp_w(s_l[3], s_m[3]);
     const float denom = s_l[0] * w0 + s_l[1] * w1 + s_l[2] * w2 + s_l[3] * w3;
     const float inv_l = any_nan ? NAN : ((denom > 0.0f) ? (1.0f / denom) : 0.0f);
 

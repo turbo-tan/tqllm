@@ -51,6 +51,19 @@ void NemoChonkCuda::set_penalties(float repeat, float frequency) {
     samp.frequency = frequency > 0.0f ? frequency : 0.0f;
 }
 
+void NemoChonkCuda::set_continuation(int phase) {
+    if (phase == 2) {
+        if (continuation_phase != 2) {
+            const size_t r0 = generated.size() > size_t(kPresenceLastN) ? generated.size() - size_t(kPresenceLastN) : 0;
+            cont_recent.assign(generated.begin() + ptrdiff_t(r0), generated.end());
+        }
+        continuation_phase = 2;
+    } else {
+        continuation_phase = phase;
+        cont_recent.clear();
+    }
+}
+
 void NemoChonkCuda::drain_idle() {
     if (unusable || tp) return;  // multi-GPU ranks coordinate host-tier attachment during setup
     fit_host_tier();
@@ -66,7 +79,9 @@ bool NemoChonkCuda::first_logits(std::vector<float> & out) const {
 
 uint32_t NemoChonkCuda::step(uint32_t id, uint32_t pos, bool sample, float * capture) {
     validate(&id, pos, 1);
-    verify_pending = VerifyPending{};
+    if (pos == 0) clear_pending_verify();
+    else if (verify_pending.active)
+        throw std::logic_error("nemochonk: step() called with an uncommitted verify()");
     if (host_tier && !host_tier_fitted_once) fit_host_tier();
     first_logits_ready = false;
     return forward(&id, int(pos), 1, sample, capture, /*is_prefill=*/false, /*need_logits_on_rank0=*/true,
@@ -77,6 +92,9 @@ void NemoChonkCuda::verify(const uint32_t * tokens, int n, uint32_t pos, uint32_
     if (!tokens || !next || n < 1 || n > kNemoChonkVerifyMax)
         throw std::invalid_argument("nemochonk: verify requires 1.." + std::to_string(kNemoChonkVerifyMax) + " tokens");
     validate(tokens, pos, size_t(n));
+    if (pos == 0) clear_pending_verify();
+    else if (verify_pending.active)
+        throw std::logic_error("nemochonk: verify() called before committing prior verify()");
     if (host_tier && !host_tier_fitted_once) fit_host_tier();
     first_logits_ready = false;
     forward_verify(tokens, int(pos), n, next, /*client=*/false);
@@ -88,7 +106,9 @@ void NemoChonkCuda::commit(int k) {
 
 bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t pos) {
     validate(ids.data(), pos, ids.size());
-    verify_pending = VerifyPending{};
+    if (pos == 0) clear_pending_verify();
+    else if (verify_pending.active)
+        throw std::logic_error("nemochonk: prefill_state() called with an uncommitted verify()");
     if (host_tier && !host_tier_fitted_once) fit_host_tier();
     first_logits_ready = false;
     for (size_t i = 0; i < ids.size(); i += size_t(chunk)) {
@@ -108,8 +128,10 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
 
 void NemoChonkCuda::spec_abort(int) {
     pf_session = PrefillSession{};
-    verify_pending = VerifyPending{};
+    clear_pending_verify();
     generated.clear();
+    cont_recent.clear();
+    continuation_phase = 0;
     copy_idx.reset();
     spec_steps = spec_drafted = spec_accepted = 0;
     spec_reject_streak = 0;
@@ -122,7 +144,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
     validate(ids.data(), 0, ids.size());
     try {
         if (host_tier && !host_tier_fitted_once) fit_host_tier();
-        verify_pending = VerifyPending{};
+        clear_pending_verify();
         spec_steps = spec_drafted = spec_accepted = 0;
         spec_reject_streak = 0;
         // SuffixCopy speculative drafting enabled when drafts >= 0 (default 4 on greedy/sampled).

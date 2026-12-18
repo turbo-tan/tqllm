@@ -172,7 +172,8 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
     if (g.has("nemochonk.ssm.decay_min")) {
         cfg.gdp_decay_min = f32_any({"nemochonk.ssm.decay_min"}, 0.0);
     } else if (const auto it = g.kv.find("nemochonk.params.gdp.decay.lower_bound");
-               it != g.kv.end() && it->second.str.empty() && std::isfinite(it->second.num) && it->second.num < 0.0) {
+               it != g.kv.end() && it->second.str.empty() && std::isfinite(it->second.num) &&
+               std::fabs(it->second.num) <= double(std::numeric_limits<float>::max()) && it->second.num < 0.0) {
         cfg.gdp_decay_min = float(it->second.num);
     }
 
@@ -215,10 +216,12 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
         const std::string pat = g.has("nemochonk.hybrid_layer_pattern")
                                     ? g.str("nemochonk.hybrid_layer_pattern")
                                     : g.str("nemochonk.params.hybrid_layer_pattern");
+        if (pat.size() > 4096u) throw std::runtime_error("nemochonk: hybrid_layer_pattern exceeds 4096 entries");
         cfg.n_kv_head = int_any({"nemochonk.attention.head_count_kv", "nemochonk.params.n_kv_heads"}, 1, false, 1, 1);
         cfg.ff_dense_default = int_any({"nemochonk.feed_forward_length", "nemochonk.params.hidden_dim"}, 12288, false, 0, 262144);
         cfg.ff_exp_default = int_any({"nemochonk.expert_feed_forward_length", "nemochonk.params.moe.expert_hidden_dim"}, 4096, false, 0, 262144);
         cfg.layers = parse_hybrid_pattern(pat, cfg.n_kv_head, cfg.ff_dense_default, cfg.ff_exp_default);
+        if (cfg.layers.empty() || cfg.layers.size() > 4096u) throw std::runtime_error("nemochonk: invalid block count");
         cfg.n_layer = int(cfg.layers.size());
         if (g.tensors.count("mtp_layers.0.attention.wq.weight") > 0) cfg.n_layer_nextn = 1;
     } else {

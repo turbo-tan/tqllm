@@ -172,6 +172,7 @@ struct NemoChonkCuda final : Engine {
     void set_penalties(float repeat, float frequency) override;
     void set_full_logits(bool flag) override { full_logits_ = flag; }
     void set_ignore_eos(bool flag) override { ignore_eos = flag; }
+    void set_continuation(int phase) override;
     void set_first_token_hook(std::function<void()> hook) override { first_token_hook = std::move(hook); }
     const float * logits() const override { return scores; }
     const float * verify_logits() const override { return tp ? nullptr : scores; }
@@ -205,7 +206,9 @@ struct NemoChonkCuda final : Engine {
     bool verify_snapshots_ready = false;
 
     SamplingParams samp{};
+    int continuation_phase = 0;
     std::vector<uint32_t> generated;
+    std::vector<uint32_t> cont_recent;  // preserved last kPresenceLastN generated IDs for Phase 2 continuation sampling
     std::vector<float> host_logits;
     std::function<void()> first_token_hook;
     std::unique_ptr<GumbelGpuSampler> gumbel_sampler;
@@ -242,6 +245,7 @@ struct NemoChonkCuda final : Engine {
     cudaStream_t s() const { return stream.get(); }
     void synchronize_blocking(const char * what);
     bool drain_streams() noexcept;
+    void clear_pending_verify() noexcept;
     void fail() noexcept;
 
     // Owned GPU / pinned-host allocations + KvMemory pools

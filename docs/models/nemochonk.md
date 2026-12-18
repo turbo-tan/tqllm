@@ -19,7 +19,7 @@ NemoChonk is Mistral's hybrid linear-recurrent + sparse-attention Latent Shortcu
 
 All three lossless / standard formats are wired into the engine (verified on synthetic parity fixtures; full 95B release coherence gate pending):
 
-1. **Official Mistral HF consolidated folder** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 63.3 GB): pass the folder path directly to `tqserve` or `nemochonk-ref` (`params.json` + `tekken.json` + `consolidated-*.safetensors`). Routed MXFP4 experts stay compressed and are repacked lazily per expert from Mistral interleaved nibbles to `GGML_MXFP4` split-half.
+1. **Official Mistral HF consolidated folder** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 63.3 GB): pass the folder path directly to `tqserve` or `nemochonk-ref` (`params.json` + `tekken.json` + `consolidated.safetensors` or `consolidated.safetensors.index.json` with all referenced shards). Routed MXFP4 experts stay compressed and are repacked lazily per expert from Mistral interleaved nibbles to `GGML_MXFP4` split-half.
 2. **Maya-L lossless GGUF** (`peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF`): raw Megatron tensor layout (`layers.0..71.*`), normalized automatically on load.
 3. **Standard `llama.cpp` GGUF** (`PR #35028` / `blk.0..39.*`, e.g. MXFP4, K-quants, IQ): canonical 40-block GGUF layout.
 

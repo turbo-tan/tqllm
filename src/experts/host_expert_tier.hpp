@@ -477,6 +477,18 @@ public:
     void restore(const std::vector<int> & bs) {
         for (int b : bs) { auto & x = blocks_.at(size_t(b)); if (!x.off) continue; x.off = false; x.used = 0; --off_; free_push_front({b, 0}); }
     }
+    // Non-allocating range restore for transactional chunk attachment (no heap allocations, never throws).
+    void restore_range(int begin, int end) noexcept {
+        for (int b = begin; b < end; ++b) {
+            if (b < 0 || size_t(b) >= blocks_.size()) continue;
+            auto & x = blocks_[size_t(b)];
+            if (!x.off) continue;
+            x.off = false;
+            x.used = 0;
+            --off_;
+            free_push_front({b, 0});
+        }
+    }
     bool retired(int b) const { return blocks_.at(size_t(b)).off; }
     // epochs: mark() closes the current epoch (the caller records an event on its copy stream right after); complete(e):
     // every copy issued in epochs before e has finished
@@ -778,11 +790,15 @@ public:
     size_t chunk_bytes() const { return chunk_bytes_; }
     bool attached(int chunk) const { return chunk_mem_.at(size_t(chunk)) != nullptr; }
     int attached_chunks() const { int n = 0; for (char * m : chunk_mem_) n += m != nullptr; return n; }
-    // chunk `chunk`'s blocks in use, in `memory` (chunk_bytes, caller-owned, pinned)
+    // chunk `chunk`'s blocks in use, in `memory` (chunk_bytes, caller-owned, pinned).
+    // Transactional & non-allocating: cannot throw after publishing `chunk_mem_[chunk]`.
     void attach(int chunk, char * memory) {
         if (!memory || attached(chunk)) throw std::logic_error("host tier: attach of an attached chunk or of no memory");
         chunk_mem_[size_t(chunk)] = memory;
-        for (auto & c : classes_) c->index.restore(chunk_blocks(*c, chunk));
+        for (auto & c : classes_) {
+            const int lo = c->base_blocks + chunk * c->per_chunk;
+            c->index.restore_range(lo, lo + c->per_chunk);
+        }
     }
     // chunk `chunk`'s experts dropped and its memory returned; no copy may still touch it (the caller drained them) and no
     // block may be pinned

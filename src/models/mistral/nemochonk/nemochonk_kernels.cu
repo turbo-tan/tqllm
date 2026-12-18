@@ -107,7 +107,7 @@ __global__ void layernorm_f32_k(const float * __restrict__ x, const float * __re
     }
 }
 
-__global__ void clamped_relu_sqr_f32_k(const float * __restrict__ in, float * __restrict__ out_f32,
+__global__ void clamped_relu_sqr_f32_k(const float * in, float * out_f32,
                                        __half * __restrict__ out_h, int count, float clamp_scale) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;

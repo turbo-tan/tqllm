@@ -64,6 +64,16 @@ inline ReqT make_budget_phase1(const ReqT & parsed, const std::vector<uint32_t> 
     return phase1;
 }
 
+// Check whether Phase 2 prompt (base + Phase 1 raw tokens + forced-close tokens) leaves room for at least 1 token
+// under prepare()'s 64-token safety reserve, so Phase 2 never turns a valid Phase 1 into an HTTP 400.
+inline bool budget_phase2_fits(size_t base_tokens, size_t phase1_raw_tokens, size_t forced_tokens,
+                               uint32_t context, uint32_t reserve = 64u) {
+    return base_tokens <= size_t(context) &&
+           phase1_raw_tokens <= size_t(context) - base_tokens &&
+           forced_tokens <= size_t(context) - base_tokens - phase1_raw_tokens &&
+           base_tokens + phase1_raw_tokens + forced_tokens + size_t(reserve) < size_t(context);
+}
+
 template <class ReqT>
 inline ReqT make_budget_phase2(const ReqT & parsed, const std::vector<uint32_t> & base_ids,
                                const std::vector<uint32_t> & raw_phase1_ids,
@@ -75,6 +85,7 @@ inline ReqT make_budget_phase2(const ReqT & parsed, const std::vector<uint32_t> 
     phase2.prompt_ids.insert(phase2.prompt_ids.end(), forced_ids.begin(), forced_ids.end());
     phase2.thinking = false;
     phase2.mistral_may_think = false;
+    phase2.tools = false;  // combine_budget_phases() runs full tool extraction once over all_raw
     phase2.continuation = 2;
     phase2.top_logprobs = -1;
     phase2.logprob_ids.clear();

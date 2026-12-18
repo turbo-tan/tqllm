@@ -120,6 +120,8 @@ void Tokenizer::load_gguf(const std::string & path) {
         auto a = merges[i].substr(0, sp), b = merges[i].substr(sp + 1);
         merge_rank_.emplace(a + char(0) + b, uint32_t(i)); merges_.emplace_back(std::move(a), std::move(b));
     }
+    eot_id_ = eom_id_ = bos_id_ = UINT32_MAX;
+    add_bos_ = false;
     eos_id_ = uint32_t(g.num("tokenizer.ggml.eos_token_id"));
     if (g.has("tokenizer.ggml.eot_token_id")) eot_id_ = uint32_t(g.num("tokenizer.ggml.eot_token_id"));
     else if (is_gemma4) { const auto it = special_to_id_.find("<turn|>"); if (it != special_to_id_.end()) eot_id_ = it->second; }
@@ -137,7 +139,8 @@ void Tokenizer::load_gguf(const std::string & path) {
     tekken_num3_ = pre == "tekken-num3";
     if (!tekken_num3_ && pre == "tekken") {
         // Maya-L GGUFs record pre="tekken" alongside arch="nemochonk" and/or nemochonk.tekken_config_json.
-        const std::string arch = g.has("general.architecture") ? g.str("general.architecture") : std::string();
+        const auto ait = g.kv.find("general.architecture");
+        const std::string arch = (ait != g.kv.end()) ? ait->second.str : std::string();
         const auto it = g.kv.find("nemochonk.tekken_config_json");
         if (arch == "nemochonk" ||
             (it != g.kv.end() &&

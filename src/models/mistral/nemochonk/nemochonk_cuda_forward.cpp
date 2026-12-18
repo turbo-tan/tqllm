@@ -389,11 +389,10 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
     const int max_prom = std::min(std::min(2, n), std::max(0, bank->slots(mi) - n_uniq_hits));
 
     std::vector<int> async_prom;
-    const auto sync_prom = max_prom > 0
-        ? bank->plan_cpu_lane_promotions(mi, raw_miss_ids, n, /*defer_heat=*/save_verify,
-                                         /*has_gpu_hits=*/n_uniq_hits > 0, max_prom,
-                                         /*require_in_tier=*/bank->host_tier() != nullptr, &async_prom)
-        : std::vector<int>{};
+    const auto sync_prom = bank->plan_cpu_lane_promotions(
+        mi, raw_miss_ids, n, /*defer_heat=*/save_verify, /*has_gpu_hits=*/n_uniq_hits > 0, max_prom,
+        /*require_in_tier=*/bank->host_tier() != nullptr,
+        bank->can_promote_async(mi) ? &async_prom : nullptr);
     auto is_prom = [&](int id) {
         return std::find(sync_prom.begin(), sync_prom.end(), id) != sync_prom.end();
     };
@@ -718,20 +717,33 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
     const bool gpu_sampled = !use_sampling || use_gpu_gumbel;
 
     if (hi == cfg.n_layer) {
+        auto build_recent = [&]() {
+            std::vector<uint32_t> recent;
+            if (continuation_phase == 2 && !cont_recent.empty()) {
+                recent = cont_recent;
+                recent.insert(recent.end(), generated.begin(), generated.end());
+            } else {
+                recent = generated;
+            }
+            if (recent.size() > size_t(kPresenceLastN)) {
+                recent.erase(recent.begin(), recent.end() - ptrdiff_t(kPresenceLastN));
+            }
+            return recent;
+        };
         if (!use_sampling) {
             common::argmax_finite_rows(scores, cfg.vocab, n, next_token, s());
         } else if (use_gpu_gumbel) {
             if (!gumbel_sampler) gumbel_sampler = std::make_unique<GumbelGpuSampler>();
             std::vector<uint32_t> pos_vec(static_cast<size_t>(n));
             for (int t = 0; t < n; ++t) pos_vec[size_t(t)] = first_pos + uint32_t(t);
-            gumbel_sampler->sample_rows(scores, cfg.vocab, n, samp, pos_vec.data(), generated, verify_ids, next_token, s());
+            const auto recent = build_recent();
+            gumbel_sampler->sample_rows(scores, cfg.vocab, n, samp, pos_vec.data(), recent, verify_ids, next_token, s());
         } else {
             host_logits.resize(size_t(n) * size_t(cfg.vocab));
             nemochonk_check(cudaMemcpyAsync(host_logits.data(), scores, host_logits.size() * sizeof(float),
                                             cudaMemcpyDeviceToHost, s()), "reading logits for sampling");
             synchronize();
-            const size_t r0 = generated.size() > size_t(kPresenceLastN) ? generated.size() - size_t(kPresenceLastN) : 0;
-            std::vector<uint32_t> recent(generated.begin() + ptrdiff_t(r0), generated.end());
+            auto recent = build_recent();
             recent.reserve(recent.size() + size_t(n));
             for (int t = 0; t < n; ++t) {
                 if (t > 0 && verify_ids) recent.push_back(verify_ids[t]);
