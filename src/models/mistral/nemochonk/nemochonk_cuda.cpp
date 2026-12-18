@@ -202,6 +202,7 @@ int NemoChonkCuda::lend_device_memory(size_t bytes) {
         if (device_free_bytes() >= bytes) break;
         if (!bank->bank_ready(l)) continue;
         vision_lent[l] = bank->hot_resident_experts(l);
+        if (l >= 0 && size_t(l) < moe_full_gen.size()) moe_full_gen[size_t(l)] = 0;
         bank->queue_refill(l, {});
         bank->release_bank(l);
         ++lent;

@@ -28,11 +28,11 @@
 
 namespace tqllm {
 
-inline constexpr int kNemoChonkChunk = 512;
 inline constexpr int kNemoChonkIdxChunk = 32;  // max rows in dsa_idx_scores (caps 400K scratch to 51 MiB)
 inline constexpr int kNemoChonkVerifyMax = 8;
-inline constexpr int kNemoChonkCpuSmallMax = 16;     // decode/verify + small incremental prefill CPU-lane threshold
-inline constexpr int kNemoChonkCpuPfMaxAsg = 1024;   // max concurrent CPU-lane assignments per big prefill chunk
+inline constexpr int kNemoChonkCpuSmallMax = 16;       // decode/verify + small incremental prefill CPU-lane threshold
+inline constexpr int kNemoChonkCpuPfMaxAsg = 2048;     // max concurrent CPU-lane assignments per big prefill chunk
+inline constexpr int kNemoChonkTransientSlots = 16;    // double-buffered (8+8) transient GPU scratch bank for RAM-hit misses
 inline constexpr float kNemoChonkMtpDraftTau = 0.35f;  // adaptive MTP early-stop confidence threshold
 inline constexpr size_t kNemoChonkHostTierChunk = size_t(512) << 20;  // 512 MiB elastic chunks
 inline constexpr size_t kNemoChonkMinDecodeReserve = size_t(384) << 20;
@@ -333,7 +333,10 @@ struct NemoChonkCuda final : Engine {
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream;
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev, cpu_out_ev;
+    std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> lot_slots_ev;
     bool cpu_out_pending = false;
+    std::array<bool, 2> lot_slots_pending{false, false};
+    int lot_slots_buf = 0;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
     cudaStream_t s() const { return stream.get(); }
     void synchronize_blocking(const char * what);
@@ -382,6 +385,8 @@ struct NemoChonkCuda final : Engine {
     std::vector<HostTierCpuLayerDesc> moe_cpu_desc;
     std::vector<uint8_t> moe_cpu_eligible;
     std::vector<uint8_t> moe_res_first_eligible;
+    std::vector<int *> moe_full_slot_of_dev;   // [n_local_moe] device slot_of[E] for 100%-resident E/E layers
+    std::vector<uint64_t> moe_full_gen;        // [n_local_moe] bank_gen(mi) last uploaded to moe_full_slot_of_dev (0 = inactive)
     std::vector<float> cpu_x_f32;
 
     bool cpu_lane_active(int moe_idx) const {
@@ -442,6 +447,7 @@ struct NemoChonkCuda final : Engine {
     float * moe_pre_out = nullptr;     // [chunk, n_expert + latent_dim]
     int * moe_slot_counts = nullptr;   // [n_expert]
     int * moe_slot_groups = nullptr;   // [n_expert * chunk]
+    int * full_dev_slots = nullptr;    // [chunk * K] GPU-mapped slots for zero-sync 100%-resident layers
     int * dmap_gu = nullptr;           // [kNemoChonkCpuSmallMax * K * kDedupStride]
     int * dmap_dn = nullptr;           // [kNemoChonkCpuSmallMax * K * kDedupStride]
     int * pinned_dmap_gu = nullptr;    // [kNemoChonkCpuSmallMax * K * kDedupStride]
@@ -464,7 +470,7 @@ struct NemoChonkCuda final : Engine {
     // Pinned host staging
     float * pinned_embed = nullptr;           // [chunk, hidden]
     int * pinned_experts = nullptr;           // [chunk, K]
-    int * pinned_slots = nullptr;             // [chunk * K]
+    int * pinned_slots = nullptr;             // [2 * chunk * K] (double-buffered for pipelined prefill lots)
     int * pinned_asg = nullptr;               // [kNemoChonkCpuSmallMax * K]
     __half * pinned_cpu_x = nullptr;          // [chunk, latent_dim]
     uint16_t * pinned_cpu_out = nullptr;      // [max(kNemoChonkCpuSmallMax * K, kNemoChonkCpuPfMaxAsg), latent_dim]
@@ -507,9 +513,11 @@ struct NemoChonkCuda final : Engine {
                                     const std::vector<int> & slot_ids, const std::vector<int> & asg_ids,
                                     int topk, int * h_gu, int * h_dn, int * h_slots, int * h_asg,
                                     __nv_bfloat16 * out_b, int dmap_off = 0);
+    bool try_activate_full_bank(int mi);
+    void run_full_bank_experts(int mi, int n);
     bool run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids, bool save_verify, bool is_prefill);
     void run_moe_routed_experts(const NemoChonkLayer & w, const float * lat_p, int n,
-                                bool is_prefill, bool save_verify, bool overlap_ready);
+                                bool is_prefill, bool save_verify, bool overlap_ready, bool full_gpu = false);
     void run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify);
     void run_mtp_layer(const float * h_in, const uint32_t * toks, int kv_pos, int n,
                        bool is_prefill, float * h_out, bool compute_logits, int tok_prompt_pos = -1);

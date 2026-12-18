@@ -28,7 +28,7 @@ All three lossless / standard formats are wired into the engine (3-format synthe
 
 ## Running on 2x RTX 3090 (48 GiB VRAM) + 128 GiB RAM
 
-With `--split layer`, `tqllm` balances the 40 blocks across both GPUs, keeps `token_embd.weight` host-resident, fills spare VRAM with hot routed-expert banks (`MixedExpertCache`), caches cold routed experts in pinned host RAM (`HostExpertTier`), and overlaps cold-expert CPU execution (`HostTierCpuExec` with `ClampedReluSqr`) behind the mixer + shared expert via Shortcut-MoE routing:
+With `--split layer`, `tqllm` balances the 40 blocks across both GPUs, keeps `token_embd.weight` host-resident, fills spare VRAM with hot routed-expert banks (`MixedExpertCache`), caches cold routed experts in pinned host RAM (`HostExpertTier`), and overlaps cold-expert CPU execution (`HostTierCpuExec` with `ClampedReluSqr`) behind the mixer + shared expert via Shortcut-MoE routing. Large prefills run in 1024-token chunks with disjoint-phase activation scratch, double-buffered slot uploads, async CPU-lane cold offload, and double-buffered transient GPU scratch waves (0 VRAM bank evictions); 100%-resident (`E/E`) MoE layers take a zero-sync GPU routing fast path (`moe_dedup_maps`):
 
 ```bash
 # Terminal 1 (rank 0, GPU 0, serves OpenAI API on port 8080; MTP drafts by default, add --no-mtp to disable)

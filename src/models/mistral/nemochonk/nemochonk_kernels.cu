@@ -17,7 +17,7 @@ void check_launch(const char * what) {
 }
 
 __device__ __forceinline__ float clamped_relu_sqr_dev(float x, float clamp_scale) {
-    if (x <= 0.0f) return 0.0f;
+    if (!(x > 0.0f)) return 0.0f;
     const float c = (clamp_scale > 0.0f) ? (clamp_scale * tanhf(x / clamp_scale)) : x;
     return c * c;
 }
@@ -154,7 +154,7 @@ __global__ void clamped_relu_sqr_f32_k(const float * in, float * out_f32,
     if (out_h) out_h[i] = __float2half(v);
 }
 
-__global__ void clamped_relu_sqr_bf16_to_half_k(const __nv_bfloat16 * __restrict__ in, __half * __restrict__ out,
+__global__ void clamped_relu_sqr_bf16_to_half_k(const __nv_bfloat16 * in, __half * out,
                                                 int count, float clamp_scale) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
