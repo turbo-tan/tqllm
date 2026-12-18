@@ -74,6 +74,93 @@ inline HostTierEnv parse_host_tier_env(const char * val, const char * err_prefix
                                 "' (expected auto, off, 0, or positive GiB)");
 }
 
+struct HostTierPlan {
+    size_t chunk_bytes = 0;
+    int elastic_chunks = 0;   // elastic chunks attached/detached dynamically
+    size_t want_bytes = 0;    // elastic_chunks * chunk_bytes
+    size_t reserve_bytes = 0; // host RAM kept available beside pinned chunks
+    size_t vram_overhead = 0; // approximate CUDA host-mapping page-table VRAM
+};
+
+// Minimum number of attached elastic chunks required to satisfy both aggregate block count and
+// per-size-class minimums. Returns INT_MAX when any active layer has zero blocks per chunk.
+inline int host_tier_min_chunks(size_t min_total_blocks, size_t total_per_chunk,
+                                const std::vector<size_t> & layer_slot_bytes,
+                                const std::vector<int> & layer_per_chunk,
+                                size_t min_class_blocks) {
+    if (!total_per_chunk) return std::numeric_limits<int>::max();
+    size_t need = (min_total_blocks + total_per_chunk - 1) / total_per_chunk;
+    for (size_t ll = 0; ll < layer_slot_bytes.size(); ++ll) {
+        if (!layer_slot_bytes[ll]) continue;
+        if (ll >= layer_per_chunk.size() || layer_per_chunk[ll] <= 0)
+            return std::numeric_limits<int>::max();
+        const size_t pc = size_t(layer_per_chunk[ll]);
+        need = std::max(need, (min_class_blocks + pc - 1) / pc);
+    }
+    return int(std::min<size_t>(need, size_t(std::numeric_limits<int>::max())));
+}
+
+// Number of additional chunks to attach given current available RAM and the minimum viable total chunks.
+// Returns 0 whenever RAM cannot reach min_viable_chunks, preventing repeated alloc/free thrashing.
+inline int host_tier_attach_chunks(int attached_now, int max_chunks, int min_viable_chunks,
+                                   uint64_t avail_bytes, uint64_t fit_need, uint64_t chunk_bytes) {
+    if (!chunk_bytes || attached_now >= max_chunks || min_viable_chunks > max_chunks) return 0;
+    if (avail_bytes < fit_need + chunk_bytes) return 0;
+    const uint64_t room = (avail_bytes - fit_need) / chunk_bytes;
+    const int add = int(std::min<uint64_t>(room, uint64_t(max_chunks - attached_now)));
+    return (attached_now + add >= min_viable_chunks) ? add : 0;
+}
+
+// Shared elastic pinned host expert-tier sizing policy (DeepSeek-V4.1, NemoChonk):
+// - Disabled when TQLLM_HOST_TIER=off or in auto mode under WSL2.
+// - Reserves clamp(host_total / 20, min_reserve, max_reserve), capping host-wide pinned RAM in auto mode
+//   at <= 60 % (or <= 88 % with direct I/O / 75 % without when model routed experts exceed host_total).
+// - Splits usable RAM proportionally to each rank's expert bytes/weight on single-node multi-GPU.
+inline HostTierPlan plan_host_tier(size_t host_avail, size_t host_total,
+                                   size_t rank_experts_bytes, size_t model_experts_bytes,
+                                   int local_ranks, int world_ranks, size_t min_bytes,
+                                   size_t chunk_bytes, size_t min_reserve, size_t max_reserve,
+                                   size_t pt_bytes_per_gib,
+                                   HostTierEnv env = {}, bool wsl = false,
+                                   double rank_tier_weight = 0.0, double total_tier_weight = 0.0,
+                                   size_t extra_host_reserved = 0,
+                                   bool direct_io_supported = true) {
+    HostTierPlan plan{};
+    plan.chunk_bytes = chunk_bytes;
+    if (!chunk_bytes || env.mode == HostTierEnv::Off || (env.mode == HostTierEnv::Auto && wsl)) return plan;
+    plan.reserve_bytes = host_total ? std::clamp(host_total / 20, min_reserve, max_reserve) : max_reserve;
+    if (!rank_experts_bytes || host_avail <= plan.reserve_bytes) return plan;
+    size_t usable = host_avail - plan.reserve_bytes;
+    if (env.mode == HostTierEnv::Auto && host_total > 0) {
+        const size_t cap_pct = model_experts_bytes > host_total ? (direct_io_supported ? 88u : 75u) : 60u;
+        usable = std::min(usable, (host_total * cap_pct) / 100u);
+    } else if (env.mode == HostTierEnv::CapGiB) {
+        usable = std::min(usable, env.cap_bytes);
+    }
+    const int loc = std::max(1, local_ranks);
+    const int wrd = std::max(loc, world_ranks);
+    size_t per_rank = usable / size_t(loc);
+    if (loc > 1 && loc == wrd) {
+        if (total_tier_weight > 0.0 && rank_tier_weight > 0.0) {
+            const double share = std::clamp(rank_tier_weight / total_tier_weight, 0.0, 1.0);
+            per_rank = std::min(usable, size_t(double(usable) * share));
+        } else if (model_experts_bytes >= rank_experts_bytes && model_experts_bytes > 0) {
+            const double share = double(rank_experts_bytes) / double(model_experts_bytes);
+            per_rank = std::min(usable, size_t(double(usable) * share));
+        }
+    }
+    if (extra_host_reserved > 0)
+        per_rank = per_rank > extra_host_reserved ? (per_rank - extra_host_reserved) : 0;
+    const size_t raw_want = std::min(per_rank, rank_experts_bytes);
+    const size_t aligned = (raw_want / chunk_bytes) * chunk_bytes;
+    if (aligned < min_bytes || aligned < chunk_bytes) return plan;
+    plan.elastic_chunks = int(aligned / chunk_bytes);
+    plan.want_bytes = size_t(plan.elastic_chunks) * chunk_bytes;
+    const size_t gib_unit = size_t(1024) * size_t(1024) * size_t(1024);
+    plan.vram_overhead = ((plan.want_bytes + gib_unit - 1u) / gib_unit) * pt_bytes_per_gib;
+    return plan;
+}
+
 // A class gets bytes in proportion to its layers' total packed bytes. Dividing by the
 // class's block size cancels it out, leaving this exact floor block count.
 inline int host_tier_class_blocks(size_t bytes, size_t class_layers, size_t layer_bytes_sum) {

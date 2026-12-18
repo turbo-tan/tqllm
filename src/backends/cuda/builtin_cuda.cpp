@@ -424,7 +424,9 @@ std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoCho
 
         SplitFit fit(c, o.fit_min_ctx, margin);
         struct Wire { uint32_t ctx; uint32_t loaded; uint64_t free_b, total_b; uint32_t lossy, pad; };
-        for (uint32_t ctx = c;;) {
+        uint32_t prev_ctx = 0;
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            const uint32_t ctx = (attempt == 0) ? c : prev_ctx;
             auto e = fit_try_load([&] { return load(ctx); }, [] { cudaGetLastError(); });
             size_t tot = 0;
             size_t free_now = device_free_bytes(&tot);
@@ -449,9 +451,11 @@ std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoCho
             }
             e.reset();
             cudaGetLastError();
-            if (step.kind == SplitFitStep::fail) throw std::runtime_error(fit.failure(ctx));
-            ctx = step.ctx;
+            if (step.kind == SplitFitStep::fail || step.ctx == ctx)
+                throw std::runtime_error(fit.failure(ctx));
+            prev_ctx = step.ctx;
         }
+        throw std::runtime_error(fit.failure(prev_ctx));
     } catch (...) {
         comm->shutdown();
         throw;
@@ -482,7 +486,8 @@ void register_builtin_engines() {
                              return e;
                          }
                          SplitFit fit(c, o.fit_min_ctx, margin);
-                         for (uint32_t ctx = c;;) {
+                         uint32_t ctx = c;
+                         for (int attempt = 0; attempt < 16; ++attempt) {
                              size_t planned_exp = 0;
                              auto e = fit_try_load([&] {
                                  return make_nemochonk_engine(g, cfg, ctx, {0, layers}, {}, 0, margin, &planned_exp);
@@ -490,7 +495,7 @@ void register_builtin_engines() {
                              size_t tot = 0;
                              size_t free_now = device_free_bytes(&tot);
                              free_now = free_now > planned_exp ? free_now - planned_exp : 0;
-                             const SplitFitStep step = fit.next(ctx, {{e != nullptr, uint64_t(free_now), uint64_t(tot)}});
+                             const SplitFitStep step = fit.next(ctx, {{e != nullptr, uint64_t(free_now), uint64_t(tot), o.fit_lossy}});
                              if (step.kind == SplitFitStep::keep) {
                                  if (ctx != c) {
                                      e->note = "to fit NemoChonk context " + std::to_string(c) + ": context " + std::to_string(ctx);
@@ -501,13 +506,11 @@ void register_builtin_engines() {
                              }
                              e.reset();
                              cudaGetLastError();
-                             if (step.kind == SplitFitStep::fail || !o.fit_lossy) {
-                                 throw std::runtime_error(
-                                     "NemoChonk: does not fit on this GPU at context " + std::to_string(ctx) +
-                                     (!o.fit_lossy ? " with -fitl off" : " (reduce --context or use --split layer)"));
-                             }
+                             if (step.kind == SplitFitStep::fail || step.ctx == ctx)
+                                 throw std::runtime_error(fit.failure(ctx));
                              ctx = step.ctx;
                          }
+                         throw std::runtime_error(fit.failure(ctx));
                      }, false});
     register_engine({"deepseek41", [](const std::filesystem::path &p) {
                          return (p.extension() == ".gguf" && gguf_architecture(p.string()) == "deepseek41") ||

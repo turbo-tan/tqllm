@@ -58,4 +58,6 @@ void add(float * a, const float * b, int n, cudaStream_t s);
 void argmax(const float * x, int n, int * out, cudaStream_t s);
 // per row of x [rows][n]
 void argmax_rows(const float * x, int n, int rows, int * out, cudaStream_t s);
+// finite-aware per-row argmax: ignores NaN/+Inf/-Inf, lowest-ID tie break, writes -1 if no finite value exists
+void argmax_finite_rows(const float * x, int n, int rows, int * out, cudaStream_t s);
 }  // namespace tqllm_cuda::common

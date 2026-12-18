@@ -622,22 +622,12 @@ inline Ds41VerifyDedupPlan ds41_build_verify_dedup_maps(const std::vector<int> &
     return plan;
 }
 
-// Minimum number of attached elastic chunks required to satisfy both aggregate block count and
-// per-size-class minimums. Returns INT_MAX when any active layer has zero blocks per chunk.
+// Shared elastic HostTier planning helpers (delegating to src/experts/host_expert_tier.hpp).
 inline int ds41_host_tier_min_chunks(size_t min_total_blocks, size_t total_per_chunk,
                                      const std::vector<size_t> &layer_slot_bytes,
                                      const std::vector<int> &layer_per_chunk,
                                      size_t min_class_blocks) {
-    if (!total_per_chunk) return std::numeric_limits<int>::max();
-    size_t need = (min_total_blocks + total_per_chunk - 1) / total_per_chunk;
-    for (size_t ll = 0; ll < layer_slot_bytes.size(); ++ll) {
-        if (!layer_slot_bytes[ll]) continue;
-        if (ll >= layer_per_chunk.size() || layer_per_chunk[ll] <= 0)
-            return std::numeric_limits<int>::max();
-        const size_t pc = size_t(layer_per_chunk[ll]);
-        need = std::max(need, (min_class_blocks + pc - 1) / pc);
-    }
-    return int(std::min<size_t>(need, size_t(std::numeric_limits<int>::max())));
+    return host_tier_min_chunks(min_total_blocks, total_per_chunk, layer_slot_bytes, layer_per_chunk, min_class_blocks);
 }
 
 // Extra host-RAM margin kept above `reserve_bytes` when attaching elastic HostTier chunks:
@@ -655,31 +645,13 @@ inline uint64_t ds41_host_tier_fit_margin(uint64_t chunk_bytes, uint64_t local_r
     return 2u * ranks * chunk_bytes;
 }
 
-// Number of additional chunks to attach given current available RAM and the minimum viable total chunks.
-// Returns 0 whenever RAM cannot reach min_viable_chunks, preventing repeated alloc/free thrashing.
 inline int ds41_host_tier_attach_chunks(int attached_now, int max_chunks, int min_viable_chunks,
                                         uint64_t avail_bytes, uint64_t fit_need, uint64_t chunk_bytes) {
-    if (!chunk_bytes || attached_now >= max_chunks || min_viable_chunks > max_chunks) return 0;
-    if (avail_bytes < fit_need + chunk_bytes) return 0;
-    const uint64_t room = (avail_bytes - fit_need) / chunk_bytes;
-    const int add = int(std::min<uint64_t>(room, uint64_t(max_chunks - attached_now)));
-    return (attached_now + add >= min_viable_chunks) ? add : 0;
+    return host_tier_attach_chunks(attached_now, max_chunks, min_viable_chunks, avail_bytes, fit_need, chunk_bytes);
 }
 
-struct Ds41HostTierPlan {
-    size_t chunk_bytes = kDs41HostTierChunk;
-    int elastic_chunks = 0;   // 512 MiB chunks attached/detached dynamically via fit_tier_chunks
-    size_t want_bytes = 0;    // elastic_chunks * chunk_bytes
-    size_t reserve_bytes = 0; // host RAM kept available beside pinned chunks
-    size_t vram_overhead = 0; // approximate CUDA host-mapping page-table VRAM (~4 MiB per GiB)
-};
+using Ds41HostTierPlan = HostTierPlan;
 
-// Size one rank's elastic pinned host expert tier (matching Flash-Next's 512 MiB elastic chunks):
-// - Disabled when TQLLM_HOST_TIER=off or in auto mode under WSL2.
-// - Reserves clamp(host_total / 20, 4 GiB, 5 GiB) (aligned with Flash-Next's 5 GiB reserve while keeping
-//   headroom for multi-rank growth and long-context host buffers), capping host-wide pinned RAM in auto mode
-//   at <= 60 % (or <= 88 % when routed experts exceed host_total and direct reads drop OS page cache).
-// - Splits usable RAM proportionally to each rank's actual expert bytes on single-node multi-GPU.
 inline Ds41HostTierPlan ds41_plan_host_tier(size_t host_avail, size_t host_total,
                                             size_t rank_experts_bytes, size_t model_experts_bytes,
                                             int local_ranks, int world_ranks, size_t min_bytes,
@@ -687,42 +659,11 @@ inline Ds41HostTierPlan ds41_plan_host_tier(size_t host_avail, size_t host_total
                                             double rank_tier_weight = 0.0, double total_tier_weight = 0.0,
                                             size_t extra_host_reserved = 0,
                                             bool direct_io_supported = true) {
-    Ds41HostTierPlan plan{};
-    if (env.mode == Ds41HostTierEnv::Off || (env.mode == Ds41HostTierEnv::Auto && wsl)) return plan;
-    constexpr size_t kMinReserve = size_t(4) << 30;
-    constexpr size_t kMaxReserve = size_t(5) << 30;
-    plan.reserve_bytes = host_total ? std::clamp(host_total / 20, kMinReserve, kMaxReserve) : kMaxReserve;
-    if (!rank_experts_bytes || host_avail <= plan.reserve_bytes) return plan;
-    size_t usable = host_avail - plan.reserve_bytes;
-    if (env.mode == Ds41HostTierEnv::Auto && host_total > 0) {
-        // Large models whose routed experts exceed total host RAM drop OS page cache after direct reads
-        // (discard_pages) on POSIX, so raising the auto cap to 88% converts idle RAM into pinned expert cache
-        // while still honoring host_avail - reserve_bytes. Platforms without direct I/O keep the 75% cap.
-        const size_t cap_pct = model_experts_bytes > host_total ? (direct_io_supported ? 88u : 75u) : 60u;
-        usable = std::min(usable, (host_total * cap_pct) / 100u);
-    } else if (env.mode == Ds41HostTierEnv::CapGiB)
-        usable = std::min(usable, env.cap_bytes);
-    const int loc = std::max(1, local_ranks);
-    const int wrd = std::max(loc, world_ranks);
-    size_t per_rank = usable / size_t(loc);
-    if (loc > 1 && loc == wrd) {
-        if (total_tier_weight > 0.0 && rank_tier_weight > 0.0) {
-            const double share = std::clamp(rank_tier_weight / total_tier_weight, 0.0, 1.0);
-            per_rank = std::min(usable, size_t(double(usable) * share));
-        } else if (model_experts_bytes >= rank_experts_bytes && model_experts_bytes > 0) {
-            const double share = double(rank_experts_bytes) / double(model_experts_bytes);
-            per_rank = std::min(usable, size_t(double(usable) * share));
-        }
-    }
-    if (extra_host_reserved > 0)
-        per_rank = per_rank > extra_host_reserved ? (per_rank - extra_host_reserved) : 0;
-    const size_t raw_want = std::min(per_rank, rank_experts_bytes);
-    const size_t aligned = (raw_want / kDs41HostTierChunk) * kDs41HostTierChunk;
-    if (aligned < min_bytes || aligned < kDs41HostTierChunk) return plan;
-    plan.elastic_chunks = int(aligned / kDs41HostTierChunk);
-    plan.want_bytes = size_t(plan.elastic_chunks) * kDs41HostTierChunk;
-    plan.vram_overhead = ((plan.want_bytes + (size_t(1) << 30) - 1) >> 30) * (size_t(4) << 20);
-    return plan;
+    return plan_host_tier(host_avail, host_total, rank_experts_bytes, model_experts_bytes,
+                          local_ranks, world_ranks, min_bytes, kDs41HostTierChunk,
+                          size_t(4) << 30, size_t(5) << 30, size_t(4) << 20,
+                          env, wsl, rank_tier_weight, total_tier_weight,
+                          extra_host_reserved, direct_io_supported);
 }
 
 // Effective usable pinned host-tier bytes for a rank/host plan, sharing ds41_plan_host_tier()'s exact

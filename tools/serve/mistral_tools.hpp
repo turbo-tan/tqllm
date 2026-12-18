@@ -1,6 +1,5 @@
 #pragma once
-// Mistral Tekken v15 (NemoChonk) special-token tool-call extraction, effort normalization,
-// and shared thinking-budget Phase-2 prompt reconstruction.
+// Mistral Tekken v15 (NemoChonk) special-token tool-call extraction and effort normalization.
 #include "tqllm/tokenizer.hpp"
 #include "json_out.hpp"
 
@@ -36,26 +35,6 @@ inline std::string normalize_mistral_effort(std::string & effort, bool thinking,
     else if (effort == "xhigh") effort = "max";
     if (effort != "low" && effort != "high" && effort != "max") return "reasoning_effort must be low, high or max";
     return {};
-}
-
-// Shared Phase-2 prompt builder for thinking-budget continuation (used by both streamed and non-streamed tqserve paths).
-// Returns true if `first_text` was carried into `prompt_text` (answer already started), false if thinking was force-closed.
-inline bool append_budget_phase2_prompt(std::string & prompt_text, bool prompt_opened_think,
-                                        bool think_opened, bool think_closed,
-                                        const std::string & think_open, const std::string & think_close,
-                                        const std::string & reasoning, const std::string & first_text) {
-    if (!prompt_opened_think && !think_opened) {
-        prompt_text += first_text;
-        return true;
-    }
-    if (!prompt_opened_think) prompt_text += think_open;
-    if (think_closed) {
-        if (!reasoning.empty()) prompt_text += reasoning + "\n";
-        prompt_text += think_close + "\n\n" + first_text;
-        return true;
-    }
-    prompt_text += reasoning + think_close;
-    return false;
 }
 
 struct MistralToolParse {
@@ -130,12 +109,12 @@ inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokeni
             out.stop_hit = true;
         }
         std::string args = mistral_trim(args_raw);
-        if (args.empty()) {
+        if (args.empty() || !valid_json_text(args)) {
             if (!stop_in_seg) out.truncated = true;
             break;
         }
         try {
-            const auto parsed = tqllm::parse_json(args);
+            const auto parsed = tqllm::Parser(args, tqllm::Parser::Numbers::Defer).parse();
             if (parsed.kind != tqllm::Json::Object) {
                 if (!stop_in_seg) out.truncated = true;
                 break;
@@ -167,27 +146,17 @@ inline bool apply_mistral_tool_calls(const tqllm::Tokenizer & tokenizer, const s
     return true;
 }
 
-template <class ReqT, class CloseThinkFn>
-inline void resolve_thinking_budget_impl(ReqT & parsed, int32_t server_budget, const std::string & server_message,
-                                         uint32_t answer_reserve, bool may_think,
-                                         const std::string & think_open, const std::string & think_close,
-                                         CloseThinkFn close_open) {
-    if (!parsed.budget_set) parsed.thinking_budget = server_budget;
-    if (!parsed.message_set) parsed.budget_message = server_message;
-    if (parsed.thinking_budget > 0 && answer_reserve > 0) {  // keep room for the answer after the thinking budget
-        const uint64_t want = static_cast<uint64_t>(parsed.thinking_budget) + answer_reserve;
-        if (parsed.max_tokens < want) parsed.max_tokens = static_cast<uint32_t>(std::min<uint64_t>(want, 0xFFFFFFFFull));
-    } else if (may_think && !parsed.budget_set && parsed.thinking_budget < 0 && answer_reserve > 0 &&
-               parsed.max_tokens > 256) {
-        const uint32_t reserve = std::min<uint32_t>(answer_reserve, std::max<uint32_t>(256u, parsed.max_tokens / 4u));
-        parsed.thinking_budget = static_cast<int32_t>(parsed.max_tokens - reserve);
+// Truncate `prefix` at the first answer-span `[TOOL_CALLS]` token for StreamWriter::update_reference().
+inline void strip_mistral_tool_prefix(std::vector<uint32_t> & prefix, int64_t tool_calls_id,
+                                      int64_t think_id, bool thinking_opened) {
+    if (tool_calls_id < 0) return;
+    auto scan_from = prefix.begin();
+    if (thinking_opened && think_id >= 0) {
+        const auto te = std::find(prefix.begin(), prefix.end(), uint32_t(think_id));
+        scan_from = (te == prefix.end()) ? prefix.end() : (te + 1);
     }
-    if (parsed.thinking_budget == 0 && may_think) {  // budget 0: end thinking immediately (llama.cpp): force message + end tag
-        if (close_open(parsed.prompt_text).empty()) parsed.prompt_text += think_open;
-        parsed.prompt_text += parsed.budget_message + think_close;
-        parsed.thinking = false;
-        parsed.mistral_may_think = false;
-    }
+    if (const auto tc = std::find(scan_from, prefix.end(), uint32_t(tool_calls_id)); tc != prefix.end())
+        prefix.erase(tc, prefix.end());
 }
 
 }  // namespace tqserve

@@ -34,9 +34,6 @@ void clamped_relu_sqr_f32(const float * in, float * out_f32, __half * out_h,
 void clamped_relu_sqr_bf16_to_half(const __nv_bfloat16 * in, __half * out,
                                    int count, float clamp_scale, cudaStream_t s);
 
-// FP32 -> BF16 cast for native cuBLAS BF16 GEMM inputs.
-void f32_to_bf16(const float * src, __nv_bfloat16 * dst, int count, cudaStream_t s);
-
 // Scatter [count, width] BF16 rows into dst[dst_idx[r], :].
 void scatter_rows_bf16(const __nv_bfloat16 * src, const int * dst_idx, __nv_bfloat16 * dst,
                        int count, int width, cudaStream_t s);
@@ -47,10 +44,6 @@ void split_5_f32(const float * src, float * d0, int w0, float * d1, int w1, floa
                  float * d3, int w3, float * d4, int w4, int n, cudaStream_t s);
 void split_6_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2,
                  float * d3, int w3, float * d4, int w4, float * d5, int w5, int n, cudaStream_t s);
-
-// Finite-aware greedy argmax over `n` logit rows [n, vocab]: ignores NaN and +/-Inf, breaks ties
-// toward smaller token IDs, and writes -1 if a row contains no finite logit.
-void argmax_finite_rows(const float * scores, int vocab, int n, int * out_ids, cudaStream_t s);
 
 // Weighted combine of [n, top_k, latent_dim] routed outputs + RMSNorm(ffn_routed_norm) -> [n, latent_dim].
 void moe_combine_rmsnorm_bf16(const __nv_bfloat16 * routed_lat, const float * weights, const float * norm_w,

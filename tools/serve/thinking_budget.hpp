@@ -1,0 +1,75 @@
+#pragma once
+// Generic thinking-budget resolution and lossless token-ID Phase-2 continuation helpers
+// shared across all model families served by tqserve (Qwen, DeepSeek, MiniMax, Inkling, Mistral).
+#include "tqllm/tokenizer.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace tqserve {
+
+template <class ReqT, class CloseThinkFn>
+inline void resolve_thinking_budget_impl(ReqT & parsed, int32_t server_budget, const std::string & server_message,
+                                         uint32_t answer_reserve, bool may_think,
+                                         const std::string & think_open, const std::string & think_close,
+                                         CloseThinkFn close_open) {
+    if (!parsed.budget_set) parsed.thinking_budget = server_budget;
+    if (!parsed.message_set) parsed.budget_message = server_message;
+    if (parsed.thinking_budget > 0 && answer_reserve > 0) {  // keep room for the answer after the thinking budget
+        const uint64_t want = static_cast<uint64_t>(parsed.thinking_budget) + answer_reserve;
+        if (parsed.max_tokens < want) parsed.max_tokens = static_cast<uint32_t>(std::min<uint64_t>(want, 0xFFFFFFFFull));
+    } else if (may_think && !parsed.budget_set && parsed.thinking_budget < 0 && answer_reserve > 0 &&
+               parsed.max_tokens > 256) {
+        const uint32_t reserve = std::min<uint32_t>(answer_reserve, std::max<uint32_t>(256u, parsed.max_tokens / 4u));
+        parsed.thinking_budget = static_cast<int32_t>(parsed.max_tokens - reserve);
+    }
+    if (parsed.thinking_budget == 0 && may_think) {  // budget 0: end thinking immediately (llama.cpp): force message + end tag
+        if (close_open(parsed.prompt_text).empty()) parsed.prompt_text += think_open;
+        parsed.prompt_text += parsed.budget_message + think_close;
+        parsed.thinking = false;
+        parsed.mistral_may_think = false;
+    }
+}
+
+// Encode the forced-close token sequence appended after Phase 1 when thinking remained open at the budget cap.
+// `budget_message` is encoded with Specials::none so it can never inject control tokens; `think_close` with Specials::all.
+inline std::vector<uint32_t> encode_budget_force_close(const tqllm::Tokenizer & tokenizer,
+                                                       const std::string & budget_message,
+                                                       const std::string & think_close) {
+    std::vector<uint32_t> out;
+    if (!budget_message.empty()) {
+        const auto msg_ids = tokenizer.encode(budget_message, tqllm::Tokenizer::Specials::none);
+        out.insert(out.end(), msg_ids.begin(), msg_ids.end());
+    }
+    if (!think_close.empty()) {
+        const auto close_ids = tokenizer.encode(think_close, tqllm::Tokenizer::Specials::all);
+        out.insert(out.end(), close_ids.begin(), close_ids.end());
+    }
+    return out;
+}
+
+template <class ReqT, class ResultT, class FinishFn>
+inline ResultT combine_budget_phases(const tqllm::Tokenizer & tokenizer, const ReqT & parsed,
+                                     const ResultT & first, const ResultT & more,
+                                     const std::vector<uint32_t> & prefix_ids, FinishFn finish_fn) {
+    std::vector<uint32_t> all_ids = prefix_ids;
+    all_ids.insert(all_ids.end(), more.token_ids.begin(), more.token_ids.end());
+    auto fin_req = parsed;
+    fin_req.max_tokens = (more.finish_reason == "length")
+        ? uint32_t(all_ids.size())
+        : std::max(parsed.max_tokens, uint32_t(all_ids.size()) + 1u);
+    ResultT combined;
+    finish_fn(tokenizer, fin_req, all_ids, combined);
+    combined.prompt_tokens = first.prompt_tokens;
+    combined.cached_tokens = first.cached_tokens;
+    combined.completion_tokens = first.completion_tokens + more.completion_tokens;
+    combined.prefill_ms = first.prefill_ms + more.prefill_ms;
+    combined.decode_ms = first.decode_ms + more.decode_ms;
+    combined.draft_n = first.draft_n + more.draft_n;
+    combined.draft_accepted = first.draft_accepted + more.draft_accepted;
+    return combined;
+}
+
+}  // namespace tqserve

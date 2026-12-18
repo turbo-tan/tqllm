@@ -3,11 +3,18 @@
 
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 namespace tqllm::nemochonk_cuda {
 namespace {
 
 using tqllm_cuda::common::block_sum;
+
+void check_gdp_launch(const char * what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("nemochonk: ") + what + ": " + cudaGetErrorString(e));
+}
 
 constexpr float kGdpL2Eps = 1e-6f;
 
@@ -266,6 +273,8 @@ void gdp_conv1d_silu(const float * q_raw, const float * k_raw, const float * v_r
                      float * q_act, float * k_act, float * v_act,
                      int H, int dk, int dv, int R, int conv_k, int n, cudaStream_t s) {
     if (n <= 0 || H <= 0) return;
+    if (conv_k < 1 || conv_k > 8)
+        throw std::invalid_argument("nemochonk: gdp_conv1d_silu conv_k out of range [1, 8]");
     const int q_dim = H * dk;
     const int k_dim = R * H * dk;
     const int v_dim = R * H * dv;
@@ -274,6 +283,7 @@ void gdp_conv1d_silu(const float * q_raw, const float * k_raw, const float * v_r
     const int blocks = (ch + threads - 1) / threads;
     gdp_conv1d_silu_k<<<blocks, threads, 0, s>>>(q_raw, k_raw, v_raw, conv_w, conv_state,
                                                  q_act, k_act, v_act, q_dim, k_dim, v_dim, conv_k, n);
+    check_gdp_launch("gdp_conv1d_silu");
 }
 
 void gdp_recurrence_mamba2(const float * q_act, const float * k_act, const float * v_act,
@@ -287,11 +297,15 @@ void gdp_recurrence_mamba2(const float * q_act, const float * k_act, const float
         gdp_recurrence_128x64_k<<<H, 128, 0, s>>>(q_act, k_act, v_act, gate_raw, alpha_raw, beta_raw,
                                                   ssm_a, dt_bias, ssm_norm, state, gdp_out,
                                                   H, R, decay_min, rms_eps, n);
+        check_gdp_launch("gdp_recurrence_128x64");
     } else {
         const size_t smem = size_t(dk + 2 * dv) * sizeof(float);
+        if (smem > 48u * 1024u)
+            throw std::invalid_argument("nemochonk: gdp_recurrence_generic shared memory exceeds 48 KiB");
         gdp_recurrence_generic_k<<<H, 128, smem, s>>>(q_act, k_act, v_act, gate_raw, alpha_raw, beta_raw,
                                                       ssm_a, dt_bias, ssm_norm, state, gdp_out,
                                                       H, dk, dv, R, decay_min, rms_eps, n);
+        check_gdp_launch("gdp_recurrence_generic");
     }
 }
 

@@ -35,16 +35,18 @@ std::vector<NemoChonkLayerCfg> parse_hybrid_pattern(const std::string & pattern,
 }
 
 void check_tensor(const GgufFile & g, const std::string & name, const std::vector<uint64_t> & want_ne,
-                  bool allow_squeezed = false) {
+                  bool allow_squeezed = false, bool exact_rank = false) {
     const auto it = g.tensors.find(name);
     if (it == g.tensors.end())
         throw std::runtime_error("nemochonk: missing required tensor " + name);
     const auto & t = it->second;
-    // Allow trailing singleton dimensions (e.g. llama.cpp writes 4-D (3072, 1, 1, 1) for 1-D norms).
+    // Allow trailing singleton dimensions unless `exact_rank` (routed expert stacks require exact 3-D).
     std::vector<uint64_t> norm_ne = t.ne;
-    while (norm_ne.size() > want_ne.size() && norm_ne.back() == 1) norm_ne.pop_back();
+    if (!exact_rank) {
+        while (norm_ne.size() > want_ne.size() && norm_ne.back() == 1) norm_ne.pop_back();
+    }
     bool shape_ok = (norm_ne == want_ne);
-    if (!shape_ok && allow_squeezed) {
+    if (!shape_ok && allow_squeezed && !exact_rank) {
         std::vector<uint64_t> sq;
         for (uint64_t d : t.ne) if (d != 1) sq.push_back(d);
         shape_ok = (sq == want_ne);
@@ -55,16 +57,11 @@ void check_tensor(const GgufFile & g, const std::string & name, const std::vecto
     }
     uint64_t blk_e = 0, blk_b = 0;
     if (gguf_block_layout(t.type, blk_e, blk_b)) {
-        uint64_t elems = 1;
-        for (uint64_t d : t.ne) {
-            if (d > 0 && elems > std::numeric_limits<uint64_t>::max() / d)
-                throw std::runtime_error("nemochonk: tensor element count overflow for " + name);
-            elems *= d;
-        }
-        if ((elems % blk_e) != 0 || (elems / blk_e) > std::numeric_limits<uint64_t>::max() / blk_b ||
-            (elems / blk_e) * blk_b != t.bytes) {
+        if (!t.ne.empty() && blk_e > 1 && (t.ne[0] % blk_e) != 0)
+            throw std::runtime_error("nemochonk: tensor row width not aligned to quant block size for " + name);
+        const uint64_t expect = gguf_tensor_bytes(t.type, t.ne, name);
+        if (expect != t.bytes)
             throw std::runtime_error("nemochonk: tensor payload byte size mismatch for " + name);
-        }
     }
 }
 
@@ -120,50 +117,70 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
         if (required) throw std::runtime_error(std::string("nemochonk: missing required metadata key ") + keys.front());
         return fallback;
     };
+    auto checked_int = [](double v, const char * label, int lo_v = 0, int hi_v = std::numeric_limits<int>::max()) -> int {
+        if (!std::isfinite(v) || std::floor(v) != v || v < double(lo_v) || v > double(hi_v))
+            throw std::runtime_error(std::string("nemochonk: invalid integer metadata for ") + label);
+        return int(v);
+    };
+    auto int_any = [&](const std::vector<const char *> & keys, int fallback, bool required = false,
+                       int lo_v = 0, int hi_v = std::numeric_limits<int>::max()) -> int {
+        return checked_int(num_any(keys, double(fallback), required), keys.front(), lo_v, hi_v);
+    };
+    auto f32_any = [&](const std::vector<const char *> & keys, double fallback, bool required = false) -> float {
+        const double v = num_any(keys, fallback, required);
+        if (!std::isfinite(v)) throw std::runtime_error(std::string("nemochonk: non-finite metadata for ") + keys.front());
+        return float(v);
+    };
 
-    cfg.hidden = int(num_any({"nemochonk.embedding_length", "nemochonk.params.dim"}, 0, true));
-    cfg.n_head = int(num_any({"nemochonk.attention.head_count", "nemochonk.params.n_heads"}, 0, true));
-    cfg.head_dim = int(num_any({"nemochonk.attention.key_length", "nemochonk.params.head_dim"}, 256));
-    cfg.rms_eps = float(num_any({"nemochonk.attention.layer_norm_rms_epsilon", "nemochonk.params.norm_eps"}, 1e-5));
-    cfg.idx_norm_eps = float(num_any({"nemochonk.attention.layer_norm_epsilon", "nemochonk.params.dsa.norm_eps"}, 1e-6));
+    cfg.hidden = int_any({"nemochonk.embedding_length", "nemochonk.params.dim"}, 0, true, 1, 65536);
+    cfg.n_head = int_any({"nemochonk.attention.head_count", "nemochonk.params.n_heads"}, 0, true, 1, 1024);
+    cfg.head_dim = int_any({"nemochonk.attention.key_length", "nemochonk.params.head_dim"}, 256, false, 1, 512);
+    cfg.rms_eps = f32_any({"nemochonk.attention.layer_norm_rms_epsilon", "nemochonk.params.norm_eps"}, 1e-5);
+    cfg.idx_norm_eps = f32_any({"nemochonk.attention.layer_norm_epsilon", "nemochonk.params.dsa.norm_eps"}, 1e-6);
 
-    cfg.idx_n_head = int(num_any({"nemochonk.attention.indexer.head_count", "nemochonk.params.dsa.n_heads"}, 4));
-    cfg.idx_head_dim = int(num_any({"nemochonk.attention.indexer.key_length", "nemochonk.params.dsa.head_dim"}, 128));
-    cfg.idx_top_k = int(num_any({"nemochonk.attention.indexer.top_k", "nemochonk.params.dsa.topk"}, 2048));
+    cfg.idx_n_head = int_any({"nemochonk.attention.indexer.head_count", "nemochonk.params.dsa.n_heads"}, 4, false, 1, 256);
+    cfg.idx_head_dim = int_any({"nemochonk.attention.indexer.key_length", "nemochonk.params.dsa.head_dim"}, 128, false, 1, 512);
+    cfg.idx_top_k = int_any({"nemochonk.attention.indexer.top_k", "nemochonk.params.dsa.topk"}, 2048, false, 1, 1 << 20);
 
-    cfg.gdp_conv_k = int(num_any({"nemochonk.ssm.conv_kernel", "nemochonk.params.gdp.conv_kernel_size"}, 4));
-    cfg.gdp_n_head = int(num_any({"nemochonk.ssm.group_count", "nemochonk.params.gdp.n_qk_heads"}, 24));
-    cfg.gdp_dk = int(num_any({"nemochonk.ssm.state_size", "nemochonk.params.gdp.qk_head_dim"}, 128));
+    cfg.gdp_conv_k = int_any({"nemochonk.ssm.conv_kernel", "nemochonk.params.gdp.conv_kernel_size"}, 4, false, 1, 8);
+    cfg.gdp_n_head = int_any({"nemochonk.ssm.group_count", "nemochonk.params.gdp.n_qk_heads"}, 24, false, 1, 4096);
+    cfg.gdp_dk = int_any({"nemochonk.ssm.state_size", "nemochonk.params.gdp.qk_head_dim"}, 128, false, 1, 16384);
     if (g.has("nemochonk.ssm.inner_size")) {
-        cfg.gdp_inner = int(g.num("nemochonk.ssm.inner_size"));
+        cfg.gdp_inner = checked_int(g.num("nemochonk.ssm.inner_size"), "nemochonk.ssm.inner_size", 1);
         cfg.gdp_dv = cfg.gdp_n_head > 0 ? cfg.gdp_inner / cfg.gdp_n_head : 0;
     } else {
-        cfg.gdp_dv = int(num_any({"nemochonk.params.gdp.v_head_dim"}, 64));
-        cfg.gdp_inner = cfg.gdp_n_head * cfg.gdp_dv;
+        cfg.gdp_dv = int_any({"nemochonk.params.gdp.v_head_dim"}, 64, false, 1, 16384);
+        const int64_t inner = int64_t(cfg.gdp_n_head) * int64_t(cfg.gdp_dv);
+        if (inner <= 0 || inner > std::numeric_limits<int>::max())
+            throw std::runtime_error("nemochonk: GDP inner_size overflow");
+        cfg.gdp_inner = int(inner);
     }
-    cfg.gdp_r = int(num_any({"nemochonk.params.gdp.num_householder"}, 3));
+    cfg.gdp_r = int_any({"nemochonk.params.gdp.num_householder"}, 3, false, 1, 16);
     if (g.has("nemochonk.ssm.decay_min")) {
-        cfg.gdp_decay_min = float(g.num("nemochonk.ssm.decay_min"));
+        cfg.gdp_decay_min = f32_any({"nemochonk.ssm.decay_min"}, 0.0);
     } else if (const auto it = g.kv.find("nemochonk.params.gdp.decay.lower_bound");
-               it != g.kv.end() && it->second.str.empty() && it->second.num < 0.0) {
+               it != g.kv.end() && it->second.str.empty() && std::isfinite(it->second.num) && it->second.num < 0.0) {
         cfg.gdp_decay_min = float(it->second.num);
     }
 
-    cfg.hc_mult = int(num_any({"nemochonk.hyper_connection.count", "nemochonk.params.residual.wide_residual.num_residuals"}, 3));
-    cfg.hc_max_forget = float(num_any({"nemochonk.params.residual.wide_residual.retention.max_forget"}, 0.1));
+    cfg.hc_mult = int_any({"nemochonk.hyper_connection.count", "nemochonk.params.residual.wide_residual.num_residuals"}, 3, false, 1, 16);
+    cfg.hc_max_forget = f32_any({"nemochonk.params.residual.wide_residual.retention.max_forget"}, 0.1);
 
-    cfg.n_expert = int(num_any({"nemochonk.expert_count", "nemochonk.params.moe.num_experts"}, 512));
-    cfg.n_expert_used = int(num_any({"nemochonk.expert_used_count", "nemochonk.params.moe.num_experts_per_tok"}, 10));
-    cfg.n_expert_shared = int(num_any({"nemochonk.expert_shared_count", "nemochonk.params.moe.num_shared_experts"}, 1));
-    cfg.moe_latent_dim = int(num_any({"nemochonk.moe_latent_size", "nemochonk.params.moe.expert_latent_dim"}, 768));
-    cfg.routed_scale = float(num_any({"nemochonk.expert_weights_scale", "nemochonk.params.moe.routed_scale"}, 3.16));
-    cfg.relu_clamp = float(num_any({"nemochonk.squared_relu_tanh_clamp_scale", "nemochonk.params.squared_relu_tanh_clamp_scale"}, 16.0));
-    cfg.n_layer_nextn = int(num_any({"nemochonk.nextn_predict_layers"}, 0));
+    cfg.n_expert = int_any({"nemochonk.expert_count", "nemochonk.params.moe.num_experts"}, 512, false, 0, 2048);
+    cfg.n_expert_used = int_any({"nemochonk.expert_used_count", "nemochonk.params.moe.num_experts_per_tok"}, 10, false, 0, 64);
+    cfg.n_expert_shared = int_any({"nemochonk.expert_shared_count", "nemochonk.params.moe.num_shared_experts"}, 1, false, 0, 1);
+    cfg.moe_latent_dim = int_any({"nemochonk.moe_latent_size", "nemochonk.params.moe.expert_latent_dim"}, 768, false, 1, 65536);
+    cfg.routed_scale = f32_any({"nemochonk.expert_weights_scale", "nemochonk.params.moe.routed_scale"}, 3.16);
+    cfg.relu_clamp = f32_any({"nemochonk.squared_relu_tanh_clamp_scale", "nemochonk.params.squared_relu_tanh_clamp_scale"}, 16.0);
+    cfg.n_layer_nextn = int_any({"nemochonk.nextn_predict_layers"}, 0, false, 0, 64);
 
     if (g.has("nemochonk.expert_weights_norm")) {
         cfg.expert_weights_norm = g.num("nemochonk.expert_weights_norm") != 0.0;
     } else if (g.has("nemochonk.params.moe.renorm_strategy")) {
-        cfg.expert_weights_norm = g.str("nemochonk.params.moe.renorm_strategy") == "NORMALIZED_SIGMOID";
+        const std::string renorm = g.str("nemochonk.params.moe.renorm_strategy");
+        if (renorm != "NORMALIZED_SIGMOID" && renorm != "NONE" && renorm != "SIGMOID")
+            throw std::runtime_error("nemochonk: unsupported moe.renorm_strategy '" + renorm + "'");
+        cfg.expert_weights_norm = (renorm == "NORMALIZED_SIGMOID");
     }
     std::string bias_space = "score";
     if (g.has("nemochonk.router_bias_space")) bias_space = g.str("nemochonk.router_bias_space");
@@ -173,9 +190,9 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
     cfg.router_bias_on_logits = (bias_space == "logit");
 
     if (g.has("nemochonk.vocab_size")) {
-        cfg.vocab = int(g.num("nemochonk.vocab_size"));
+        cfg.vocab = checked_int(g.num("nemochonk.vocab_size"), "nemochonk.vocab_size", 1, 1 << 24);
     } else if (const auto it = g.tensors.find(is_maya ? "tok_embeddings.weight" : "token_embd.weight");
-               it != g.tensors.end() && it->second.ne.size() >= 2) {
+               it != g.tensors.end() && it->second.ne.size() >= 2 && it->second.ne[1] > 0 && it->second.ne[1] <= (1u << 24)) {
         cfg.vocab = int(it->second.ne[1]);
     } else {
         throw std::runtime_error("nemochonk: cannot determine vocab_size");
@@ -185,16 +202,16 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
         const std::string pat = g.has("nemochonk.hybrid_layer_pattern")
                                     ? g.str("nemochonk.hybrid_layer_pattern")
                                     : g.str("nemochonk.params.hybrid_layer_pattern");
-        cfg.n_kv_head = int(num_any({"nemochonk.attention.head_count_kv", "nemochonk.params.n_kv_heads"}, 1));
-        cfg.ff_dense_default = int(num_any({"nemochonk.feed_forward_length", "nemochonk.params.hidden_dim"}, 12288));
-        cfg.ff_exp_default = int(num_any({"nemochonk.expert_feed_forward_length", "nemochonk.params.moe.expert_hidden_dim"}, 4096));
+        cfg.n_kv_head = int_any({"nemochonk.attention.head_count_kv", "nemochonk.params.n_kv_heads"}, 1, false, 1, 1);
+        cfg.ff_dense_default = int_any({"nemochonk.feed_forward_length", "nemochonk.params.hidden_dim"}, 12288, false, 0, 262144);
+        cfg.ff_exp_default = int_any({"nemochonk.expert_feed_forward_length", "nemochonk.params.moe.expert_hidden_dim"}, 4096, false, 0, 262144);
         cfg.layers = parse_hybrid_pattern(pat, cfg.n_kv_head, cfg.ff_dense_default, cfg.ff_exp_default);
         cfg.n_layer = int(cfg.layers.size());
         if (g.tensors.count("mtp_layers.0.attention.wq.weight") > 0) cfg.n_layer_nextn = 1;
     } else {
-        const int n_all = int(g.num("nemochonk.block_count"));
+        const int n_all = checked_int(g.num("nemochonk.block_count"), "nemochonk.block_count", 1, 4096);
         cfg.n_layer = n_all - cfg.n_layer_nextn;
-        if (cfg.n_layer <= 0) throw std::runtime_error("nemochonk: invalid block_count");
+        if (cfg.n_layer <= 0 || cfg.n_layer > 4096) throw std::runtime_error("nemochonk: invalid block_count");
         auto kv_arr = [&](const char * k, int def_v) -> std::vector<int> {
             std::vector<int> res(size_t(cfg.n_layer), def_v);
             const auto it = g.kv.find(k);
@@ -202,9 +219,9 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
             if (!it->second.arr.empty()) {
                 if (int(it->second.arr.size()) < cfg.n_layer)
                     throw std::runtime_error(std::string("nemochonk: array too short for ") + k);
-                for (int i = 0; i < cfg.n_layer; ++i) res[size_t(i)] = int(it->second.arr[size_t(i)]);
+                for (int i = 0; i < cfg.n_layer; ++i) res[size_t(i)] = checked_int(it->second.arr[size_t(i)], k, 0, 262144);
             } else {
-                std::fill(res.begin(), res.end(), int(it->second.num));
+                std::fill(res.begin(), res.end(), checked_int(it->second.num, k, 0, 262144));
             }
             return res;
         };
@@ -240,7 +257,7 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
     }
 
     if (cfg.hidden <= 0 || cfg.vocab <= 0 || cfg.n_layer <= 0 || cfg.hc_mult != 3 ||
-        cfg.rms_eps <= 0.0f || cfg.idx_norm_eps <= 0.0f || cfg.n_kv_head != 1) {
+        cfg.rms_eps <= 0.0f || cfg.idx_norm_eps <= 0.0f || cfg.n_kv_head != 1 || cfg.relu_clamp < 0.0f) {
         throw std::runtime_error("nemochonk: unsupported hyperparameter configuration");
     }
     if (cfg.n_gdp_layers() > 0) {
@@ -468,8 +485,8 @@ void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg) 
                 check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnLatentDown), {H, L});
                 check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnLatentUp), {L, H});
                 check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnRoutedNorm), {L});
-                check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpExps), {L, F, E});
-                check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownExps), {F, L, E});
+                check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpExps), {L, F, E}, false, /*exact_rank=*/true);
+                check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownExps), {F, L, E}, false, /*exact_rank=*/true);
                 if (cfg.n_expert_shared > 0) {
                     check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpShexp), {H, F});
                     check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownShexp), {F, H});
@@ -485,7 +502,13 @@ std::vector<float> nemochonk_read_f32_tensor(const GgufFile & g, const std::stri
     for (uint64_t d : t.ne) ne *= d;
     const auto raw = g.read(t);
     std::vector<float> out(static_cast<size_t>(ne));
-    dequantize_host(t.type, raw.data(), out.data(), int64_t(ne));
+    if (t.ne.size() >= 2 && t.ne[0] > 0) {
+        const int64_t cols = int64_t(t.ne[0]);
+        const int64_t rows = int64_t(ne / t.ne[0]);
+        dequantize_host_rows(t.type, raw.data(), raw.size(), out.data(), rows, cols);
+    } else {
+        dequantize_host(t.type, raw.data(), out.data(), int64_t(ne));
+    }
     return out;
 }
 

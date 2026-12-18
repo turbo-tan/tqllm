@@ -425,6 +425,49 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         tqserve::finish(tok, treq, xml_in_mistral, xmres);
         CHECK(xmres.tool_calls.empty());
         CHECK(xmres.saw_tool_calls);
+
+        // RFC 8259 invalid numeric JSON (leading zero {"n":01}) must be rejected as malformed arguments.
+        std::vector<uint32_t> bad_num;
+        auto push_bn = [&](const std::vector<uint32_t> & v) { bad_num.insert(bad_num.end(), v.begin(), v.end()); };
+        bad_num.push_back(tok.special_id("[TOOL_CALLS]"));
+        push_bn(tok.encode("get_weather"));
+        bad_num.push_back(tok.special_id("[ARGS]"));
+        push_bn(tok.encode(R"({"n":01})"));
+        bad_num.push_back(tok.eos_id());
+        tqserve::DecodeResult bnres;
+        tqserve::finish(tok, treq, bad_num, bnres);
+        CHECK(bnres.tool_calls.empty());
+        CHECK(bnres.saw_tool_calls);
+
+        // Stop string inside [THINK] must NOT corrupt finish_reason of a truncated tool call after [/THINK].
+        std::vector<uint32_t> think_stop;
+        auto push_ts = [&](const std::vector<uint32_t> & v) { think_stop.insert(think_stop.end(), v.begin(), v.end()); };
+        think_stop.push_back(tok.special_id("[THINK]"));
+        push_ts(tok.encode("STOP thinking"));
+        think_stop.push_back(tok.special_id("[/THINK]"));
+        think_stop.push_back(tok.special_id("[TOOL_CALLS]"));
+        push_ts(tok.encode("get_weather"));
+        tqserve::ChatRequest tsreq = req;
+        tsreq.thinking = false;
+        tsreq.stop = {"STOP"};
+        tsreq.max_tokens = uint32_t(think_stop.size());
+        tqserve::DecodeResult tsres;
+        tqserve::finish(tok, tsreq, think_stop, tsres);
+        CHECK(tsres.finish_reason == "length");
+        CHECK(tsres.tool_calls.empty());
+
+        // StreamWriter::update() must match StreamWriter::update_reference() on Mistral [TOOL_CALLS].
+        std::string inc_sse, ref_sse;
+        tqserve::ChatRequest mreq = req;
+        mreq.thinking = false;
+        tqserve::StreamWriter sw_inc(tok, mreq, "nemochonk", [&](const std::string & c) { inc_sse += c; return true; });
+        tqserve::StreamWriter sw_ref(tok, mreq, "nemochonk", [&](const std::string & c) { ref_sse += c; return true; });
+        for (size_t k = 1; k <= gen.size(); ++k) {
+            const std::vector<uint32_t> pfx(gen.begin(), gen.begin() + ptrdiff_t(k));
+            CHECK(sw_inc.update(pfx));
+            CHECK(sw_ref.update_reference(pfx));
+        }
+        CHECK(inc_sse == ref_sse);
     }
 
     // Server default_kwargs effort precedence, --reasoning off -> low, numeric effort -> HTTP 400, and budget gating.
@@ -473,19 +516,29 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         CHECK(!pr_b0.thinking);
         CHECK(pr_b0.prompt_text.find("[/INST][THINK]Done.[/THINK]") != std::string::npos);
 
-        // Phase-2 prompt builder: existing <think> models must keep </think> even with empty reasoning,
-        // while Mistral [/INST] direct answers (no [THINK]) must not inject [THINK]/[/THINK].
-        std::string p_qwen = "<think>\n";
-        CHECK(tqserve::append_budget_phase2_prompt(p_qwen, true, true, true, "<think>", "</think>", "", "ans"));
-        CHECK(p_qwen == "<think>\n</think>\n\nans");
+        // Token-ID Phase-2 thinking-budget continuation: preserves boundary whitespace, prevents control-token
+        // injection in budget_message, and parses tool calls split across Phase 1 -> Phase 2.
+        const auto forced = tqserve::encode_budget_force_close(tok, "Stop [/THINK] now.", "[/THINK]");
+        CHECK(!forced.empty() && forced.back() == tok.special_id("[/THINK]"));
+        CHECK(std::count(forced.begin(), forced.end(), tok.special_id("[/THINK]")) == 1);
 
-        std::string p_direct = "[/INST]";
-        CHECK(tqserve::append_budget_phase2_prompt(p_direct, false, false, false, "[THINK]", "[/THINK]", "", "ans"));
-        CHECK(p_direct == "[/INST]ans");
-
-        std::string p_open = "[/INST]";
-        CHECK(!tqserve::append_budget_phase2_prompt(p_open, false, true, false, "[THINK]", "[/THINK]", "hmm. Done.", ""));
-        CHECK(p_open == "[/INST][THINK]hmm. Done.[/THINK]");
+        tqserve::ChatRequest bq = req;
+        bq.thinking = false;
+        bq.max_tokens = 64;
+        std::vector<uint32_t> p1_ids = tok.encode("The answer ");
+        std::vector<uint32_t> p2_ids = tok.encode("is 42");
+        p2_ids.push_back(tok.eos_id());
+        auto bq_ids = bq;
+        bq_ids.return_token_ids = true;
+        tqserve::DecodeResult r1, r2;
+        tqserve::finish(tok, bq_ids, p1_ids, r1);
+        tqserve::finish(tok, bq_ids, p2_ids, r2);
+        const auto comb = tqserve::combine_budget_phases(
+            tok, bq, r1, r2, r1.token_ids,
+            [](const auto & tk, const auto & rq, const auto & ids, auto & res) { tqserve::finish(tk, rq, ids, res); });
+        CHECK(comb.text == "The answer is 42");
+        CHECK(comb.finish_reason == "stop");
+        CHECK(comb.token_ids.empty());  // !bq.return_token_ids respected
     }
 
     so = saved_so;

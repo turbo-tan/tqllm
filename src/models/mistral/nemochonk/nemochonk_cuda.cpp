@@ -120,25 +120,30 @@ void NemoChonkCuda::spec_abort(int) {
 void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32_t limit, int drafts) {
     if (ids.empty()) throw std::invalid_argument("nemochonk: empty prompt");
     validate(ids.data(), 0, ids.size());
-    if (host_tier && !host_tier_fitted_once) fit_host_tier();
-    verify_pending = VerifyPending{};
-    spec_steps = spec_drafted = spec_accepted = 0;
-    spec_reject_streak = 0;
-    // SuffixCopy speculative drafting enabled when drafts >= 0 (default 4 on greedy/sampled).
-    spec_draft_limit = (drafts < 0) ? 0
-                     : (drafts == 0) ? 4
-                     : std::min(drafts, kNemoChonkVerifyMax - 1);
-    copy_idx.reset();
-    if (spec_draft_limit > 0) copy_idx.append(ids.data(), ids.size());
+    try {
+        if (host_tier && !host_tier_fitted_once) fit_host_tier();
+        verify_pending = VerifyPending{};
+        spec_steps = spec_drafted = spec_accepted = 0;
+        spec_reject_streak = 0;
+        // SuffixCopy speculative drafting enabled when drafts >= 0 (default 4 on greedy/sampled).
+        spec_draft_limit = (drafts < 0) ? 0
+                         : (drafts == 0) ? 4
+                         : std::min(drafts, kNemoChonkVerifyMax - 1);
+        copy_idx.reset();
+        if (spec_draft_limit > 0) copy_idx.append(ids.data(), ids.size());
 
-    generated.clear();
-    first_logits_ready = false;
-    generation_limit = uint32_t(std::min<size_t>(size_t(limit), size_t(capacity) - ids.size() + 1u));
-    pf_session = PrefillSession{};
-    pf_session.active = true;
-    pf_session.prompt = ids;
-    pf_session.offset = 0;
-    pf_session.start = Clock::now();
+        generated.clear();
+        first_logits_ready = false;
+        generation_limit = uint32_t(std::min<size_t>(size_t(limit), size_t(capacity) - ids.size() + 1u));
+        pf_session = PrefillSession{};
+        pf_session.active = true;
+        pf_session.prompt = ids;
+        pf_session.offset = 0;
+        pf_session.start = Clock::now();
+    } catch (...) {
+        fail();
+        throw;
+    }
 }
 
 bool NemoChonkCuda::spec_prefill_step() {
@@ -148,31 +153,36 @@ bool NemoChonkCuda::spec_prefill_step() {
         spec_abort(0);
         throw PrefillCancelled();
     }
-    const size_t total = pf_session.prompt.size();
-    const int n = int(std::min<size_t>(size_t(chunk), total - pf_session.offset));
-    const int pos = int(pf_session.offset);
-    const bool is_last = (pf_session.offset + size_t(n) == total);
+    try {
+        const size_t total = pf_session.prompt.size();
+        const int n = int(std::min<size_t>(size_t(chunk), total - pf_session.offset));
+        const int pos = int(pf_session.offset);
+        const bool is_last = (pf_session.offset + size_t(n) == total);
 
-    const uint32_t tok = forward(pf_session.prompt.data() + pf_session.offset, pos, n,
-                                 /*sample=*/is_last, nullptr, /*is_prefill=*/true,
-                                 /*need_logits_on_rank0=*/is_last, /*client=*/true);
-    pf_session.offset += size_t(n);
-    if ((!tp || tp->rank() == 0) && prefill_observer) {
-        try { prefill_observer(uint32_t(pf_session.offset), uint32_t(total), 0); } catch (...) {}
-    }
-    if (!is_last) return true;
+        const uint32_t tok = forward(pf_session.prompt.data() + pf_session.offset, pos, n,
+                                     /*sample=*/is_last, nullptr, /*is_prefill=*/true,
+                                     /*need_logits_on_rank0=*/is_last, /*client=*/true);
+        pf_session.offset += size_t(n);
+        if ((!tp || tp->rank() == 0) && prefill_observer) {
+            try { prefill_observer(uint32_t(pf_session.offset), uint32_t(total), 0); } catch (...) {}
+        }
+        if (!is_last) return true;
 
-    pending_token = tok;
-    first_logits_ready = (scores != nullptr);
-    if (generation_limit > 0 && (ignore_eos || pending_token != eos())) {
-        generated.push_back(pending_token);
-        if (spec_draft_limit > 0) copy_idx.append(pending_token);
+        pending_token = tok;
+        first_logits_ready = (scores != nullptr);
+        if (generation_limit > 0 && (ignore_eos || pending_token != eos())) {
+            generated.push_back(pending_token);
+            if (spec_draft_limit > 0) copy_idx.append(pending_token);
+        }
+        prefill_done = Clock::now();
+        prefill_us = elapsed_us(pf_session.start, prefill_done);
+        pf_session = PrefillSession{};
+        if (first_token_hook) first_token_hook();
+        return false;
+    } catch (...) {
+        fail();
+        throw;
     }
-    prefill_done = Clock::now();
-    prefill_us = elapsed_us(pf_session.start, prefill_done);
-    pf_session = PrefillSession{};
-    if (first_token_hook) first_token_hook();
-    return false;
 }
 
 void NemoChonkCuda::spec_begin(const std::vector<uint32_t> & ids, uint32_t limit, int drafts) {
@@ -181,68 +191,74 @@ void NemoChonkCuda::spec_begin(const std::vector<uint32_t> & ids, uint32_t limit
 }
 
 bool NemoChonkCuda::spec_advance() {
+    require_usable();
     first_logits_ready = false;
     if (generated.empty() || generated.size() >= generation_limit || position >= capacity) return false;
     if (!ignore_eos && pending_token == eos()) return false;
 
-    const size_t rem_gen = size_t(generation_limit) - generated.size();
-    const size_t rem_ctx = size_t(capacity - position);
-    const int max_draft = (spec_draft_limit > 0 && rem_gen > 1 && rem_ctx > 1)
-                              ? int(std::min<size_t>({size_t(spec_draft_limit), rem_gen - 1, rem_ctx - 1}))
-                              : 0;
+    try {
+        const size_t rem_gen = size_t(generation_limit) - generated.size();
+        const size_t rem_ctx = size_t(capacity - position);
+        const int max_draft = (spec_draft_limit > 0 && rem_gen > 1 && rem_ctx > 1)
+                                  ? int(std::min<size_t>({size_t(spec_draft_limit), rem_gen - 1, rem_ctx - 1}))
+                                  : 0;
 
-    std::vector<uint32_t> draft;
-    if (max_draft > 0 && spec_reject_streak < 3) {
-        draft = copy_idx.propose(max_draft);
-        if (int(draft.size()) > max_draft) draft.resize(size_t(max_draft));
-    }
-
-    if (draft.empty()) {
-        const uint32_t next = forward(&pending_token, int(position), 1, /*sample=*/true, nullptr,
-                                      /*is_prefill=*/false, /*need_logits_on_rank0=*/false, /*client=*/true);
-        ++spec_steps;
-        pending_token = next;
-        if (!ignore_eos && next == eos()) return false;
-        generated.push_back(next);
-        if (spec_draft_limit > 0) copy_idx.append(next);
-        if (spec_reject_streak > 0) --spec_reject_streak;
-        return generated.size() < generation_limit && position < capacity;
-    }
-
-    // Multi-token SuffixCopy verify + exact GDP rollback on partial acceptance
-    std::vector<uint32_t> block;
-    block.reserve(1 + draft.size());
-    block.push_back(pending_token);
-    block.insert(block.end(), draft.begin(), draft.end());
-
-    std::vector<uint32_t> next_ids(block.size());
-    forward_verify(block.data(), int(position), int(block.size()), next_ids.data(), /*client=*/true);
-
-    int accepted = 0;
-    for (size_t i = 0; i < draft.size(); ++i) {
-        if (next_ids[i] == draft[i]) ++accepted;
-        else break;
-    }
-    const int commit_k = 1 + accepted;
-    commit_verify(commit_k);
-
-    ++spec_steps;
-    spec_drafted += uint64_t(draft.size());
-    spec_accepted += uint64_t(accepted);
-    spec_reject_streak = (accepted == 0) ? (spec_reject_streak + 1) : 0;
-
-    bool hit_eos = false;
-    for (int i = 0; i < commit_k && generated.size() < generation_limit; ++i) {
-        const uint32_t tok = next_ids[size_t(i)];
-        pending_token = tok;
-        if (!ignore_eos && tok == eos()) {
-            hit_eos = true;
-            break;
+        std::vector<uint32_t> draft;
+        if (max_draft > 0 && spec_reject_streak < 3) {
+            draft = copy_idx.propose(max_draft);
+            if (int(draft.size()) > max_draft) draft.resize(size_t(max_draft));
         }
-        generated.push_back(tok);
-        if (spec_draft_limit > 0) copy_idx.append(tok);
+
+        if (draft.empty()) {
+            const uint32_t next = forward(&pending_token, int(position), 1, /*sample=*/true, nullptr,
+                                          /*is_prefill=*/false, /*need_logits_on_rank0=*/false, /*client=*/true);
+            ++spec_steps;
+            pending_token = next;
+            if (!ignore_eos && next == eos()) return false;
+            generated.push_back(next);
+            if (spec_draft_limit > 0) copy_idx.append(next);
+            if (spec_reject_streak > 0) --spec_reject_streak;
+            return generated.size() < generation_limit && position < capacity;
+        }
+
+        // Multi-token SuffixCopy verify + exact GDP rollback on partial acceptance
+        std::vector<uint32_t> block;
+        block.reserve(1 + draft.size());
+        block.push_back(pending_token);
+        block.insert(block.end(), draft.begin(), draft.end());
+
+        std::vector<uint32_t> next_ids(block.size());
+        forward_verify(block.data(), int(position), int(block.size()), next_ids.data(), /*client=*/true);
+
+        int accepted = 0;
+        for (size_t i = 0; i < draft.size(); ++i) {
+            if (next_ids[i] == draft[i]) ++accepted;
+            else break;
+        }
+        const int commit_k = 1 + accepted;
+        commit_verify(commit_k);
+
+        ++spec_steps;
+        spec_drafted += uint64_t(draft.size());
+        spec_accepted += uint64_t(accepted);
+        spec_reject_streak = (accepted == 0) ? (spec_reject_streak + 1) : 0;
+
+        bool hit_eos = false;
+        for (int i = 0; i < commit_k && generated.size() < generation_limit; ++i) {
+            const uint32_t tok = next_ids[size_t(i)];
+            pending_token = tok;
+            if (!ignore_eos && tok == eos()) {
+                hit_eos = true;
+                break;
+            }
+            generated.push_back(tok);
+            if (spec_draft_limit > 0) copy_idx.append(tok);
+        }
+        return !hit_eos && generated.size() < generation_limit && position < capacity;
+    } catch (...) {
+        fail();
+        throw;
     }
-    return !hit_eos && generated.size() < generation_limit && position < capacity;
 }
 
 std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {

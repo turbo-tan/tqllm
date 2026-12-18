@@ -187,7 +187,7 @@ inline void clamped_relu_sqr_range(const float * up, float * dst, int n, float r
         if (uv <= 0.0f) {
             dst[j] = 0.0f;
         } else {
-            const float c = (rclamp > 1e-6f) ? (rclamp * std::tanh(uv / rclamp)) : uv;
+            const float c = (rclamp > 0.0f) ? (rclamp * std::tanh(uv / rclamp)) : uv;
             dst[j] = c * c;
         }
     }

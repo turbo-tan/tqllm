@@ -5,6 +5,7 @@
 //   - GDP Conv1d + 3-Householder Recurrence on EXACT production shape (H=24, dk=128, dv=64, R=3)
 //   - DSA Lightning Indexer (with tied scores) + Dense/Sparse NoPE MQA (n_head=16, head_dim=256, idx_dim=128)
 //   - 2-matrix HostTierCpuExec ClampedReluSqr MXFP4 parity vs FP32 reference
+#include "common_kernels.cuh"
 #include "dequant.hpp"
 #include "device_caps.hpp"
 #include "gguf.hpp"
@@ -240,7 +241,7 @@ void test_argmax_finite_rows() {
     DevBuf<float> d_l(logits.size());
     DevBuf<int> d_out(n_rows);
     d_l.upload(logits);
-    argmax_finite_rows(d_l.p, V, n_rows, d_out.p, nullptr);
+    tqllm_cuda::common::argmax_finite_rows(d_l.p, V, n_rows, d_out.p, nullptr);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     const auto got = d_out.download(n_rows);
     CHECK(got[0] == 17);
@@ -555,6 +556,16 @@ void test_2mat_host_tier_cpu_exec_mxfp4() {
     const double cos = dot / (std::sqrt(na) * std::sqrt(nb));
     std::fprintf(stderr, "nemochonk-cuda: 2-matrix HostTierCpuExec MXFP4 ClampedReluSqr cos=%.6f\n", cos);
     CHECK(cos > 0.999);
+
+    // Small positive relu_clamp (1e-6f) must still clamp (not fall back to unclamped x^2).
+    desc.relu_clamp = 1e-6f;
+    exec.run(desc, x.data(), 1, &asg, 1, out_bf16.data());
+    for (int i = 0; i < L; ++i) {
+        const uint32_t u = uint32_t(out_bf16[size_t(i)]) << 16;
+        float v = 0.0f;
+        std::memcpy(&v, &u, 4);
+        CHECK(std::isfinite(v) && std::fabs(v) < 1e-6f);
+    }
 }
 
 }  // namespace

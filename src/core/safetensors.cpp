@@ -40,8 +40,11 @@ void index_shard(const std::filesystem::path & file, std::map<std::string, SafeT
             !off || off->kind != Json::Array || off->arr.size() != 2 ||
             off->arr[0].kind != Json::Number || off->arr[1].kind != Json::Number)
             throw std::runtime_error("bad tensor entry: " + name);
+        constexpr double kMaxExactInt = 9007199254740991.0;  // 2^53 - 1
         const double d0 = off->arr[0].num, d1 = off->arr[1].num;
         if (!std::isfinite(d0) || !std::isfinite(d1) || d0 < 0.0 || d1 < d0 ||
+            std::floor(d0) != d0 || std::floor(d1) != d1 ||
+            d0 > kMaxExactInt || d1 > kMaxExactInt ||
             d0 > double(size - base) || d1 > double(size - base))
             throw std::runtime_error("tensor out of shard bounds: " + name);
         const uint64_t o0 = uint64_t(d0), o1 = uint64_t(d1);
@@ -50,7 +53,8 @@ void index_shard(const std::filesystem::path & file, std::map<std::string, SafeT
         st.file = file.string();
         st.dtype = dt->str;
         for (const auto & d : shape->arr) {
-            if (d.kind != Json::Number || !std::isfinite(d.num) || d.num < 0.0 || std::floor(d.num) != d.num)
+            if (d.kind != Json::Number || !std::isfinite(d.num) || d.num < 0.0 ||
+                std::floor(d.num) != d.num || d.num > kMaxExactInt)
                 throw std::runtime_error("bad tensor shape: " + name);
             st.shape.push_back(uint64_t(d.num));
         }

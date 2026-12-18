@@ -3,11 +3,18 @@
 
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 namespace tqllm::nemochonk_cuda {
 namespace {
 
 using tqllm_cuda::common::warp_sum;
+
+void check_attn_launch(const char * what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("nemochonk: ") + what + ": " + cudaGetErrorString(e));
+}
 
 constexpr float kNegInf = -3.402823466e+38f;
 
@@ -259,14 +266,18 @@ void dsa_kv_write(const float * k_in, const float * v_in, const float * ik_in,
     const int threads = 256;
     const dim3 grid((width + threads - 1) / threads, n);
     dsa_kv_write_k<<<grid, threads, 0, s>>>(k_in, v_in, ik_in, k_cache, v_cache, ik_cache, head_dim, idx_dim, pos, n);
+    check_attn_launch("dsa_kv_write");
 }
 
 void dsa_dense_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
                    float * out, int n_head, int head_dim, int pos, int n, float scale, cudaStream_t s) {
     if (n <= 0 || n_head <= 0) return;
+    if (head_dim < 1 || head_dim > 512)
+        throw std::invalid_argument("nemochonk: dsa_dense_mqa head_dim out of range [1, 512]");
     const dim3 grid(n_head, n);
     const size_t smem = size_t(4 * head_dim) * sizeof(float);
     dsa_mqa_k<false><<<grid, 128, smem, s>>>(q, k_cache, v_cache, nullptr, out, n_head, head_dim, pos, 0, scale);
+    check_attn_launch("dsa_dense_mqa");
 }
 
 void dsa_indexer_topk(const float * iq, const float * iw, const float * ik_cache,
@@ -277,17 +288,24 @@ void dsa_indexer_topk(const float * iq, const float * iw, const float * ik_cache
     const int threads = 128;
     const dim3 grid((seq_len + threads - 1) / threads, n);
     const size_t smem = size_t(idx_n_head * idx_dim + idx_n_head) * sizeof(float);
+    if (smem > 48u * 1024u)
+        throw std::invalid_argument("nemochonk: dsa_indexer_topk shared memory exceeds 48 KiB");
     dsa_indexer_scores_k<<<grid, threads, smem, s>>>(iq, iw, ik_cache, scores_buf, idx_n_head, idx_dim, pos, seq_len);
+    check_attn_launch("dsa_indexer_scores");
     dsa_select_topk_k<<<n, 256, 0, s>>>(scores_buf, topk_ids, pos, seq_len, top_k);
+    check_attn_launch("dsa_select_topk");
 }
 
 void dsa_sparse_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
                     const int * topk_ids, float * out,
                     int n_head, int head_dim, int pos, int n, int top_k, float scale, cudaStream_t s) {
     if (n <= 0 || n_head <= 0) return;
+    if (head_dim < 1 || head_dim > 512)
+        throw std::invalid_argument("nemochonk: dsa_sparse_mqa head_dim out of range [1, 512]");
     const dim3 grid(n_head, n);
     const size_t smem = size_t(4 * head_dim) * sizeof(float);
     dsa_mqa_k<true><<<grid, 128, smem, s>>>(q, k_cache, v_cache, topk_ids, out, n_head, head_dim, pos, top_k, scale);
+    check_attn_launch("dsa_sparse_mqa");
 }
 
 }  // namespace tqllm::nemochonk_cuda

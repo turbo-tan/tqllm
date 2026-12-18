@@ -239,7 +239,8 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     const int n_kv_heads = req_int(root, "n_kv_heads", 1, 1);
     const int hidden_dim = req_int(root, "hidden_dim", 1, 262144);
     const float norm_eps = float(req_num(root, "norm_eps"));
-    const float rope_theta = float(req_num(root, "rope_theta"));
+    const Json * rt = root.get("rope_theta");
+    const float rope_theta = (rt && rt->kind == Json::Number && std::isfinite(rt->num)) ? float(rt->num) : 0.0f;
     const uint64_t ctx_len = req_u64(root, "max_position_embeddings", 1, uint64_t(1) << 24);
     const Json * rc = root.get("squared_relu_tanh_clamp_scale");
     const float relu_clamp = (rc && rc->kind == Json::Number && std::isfinite(rc->num)) ? float(rc->num) : 16.0f;
@@ -258,6 +259,8 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     const int latent_dim = req_int(moe, "expert_latent_dim", 1, 65536);
     const float routed_scale = float(req_num(moe, "routed_scale"));
     const std::string renorm = req_str(moe, "renorm_strategy");
+    if (renorm != "NORMALIZED_SIGMOID" && renorm != "NONE" && renorm != "SIGMOID")
+        throw std::runtime_error("nemochonk hf: unsupported moe.renorm_strategy '" + renorm + "'");
     const std::string bias_space = req_str(moe, "router_bias_space");
 
     const Json & gdp = req_obj(root, "gdp");

@@ -65,6 +65,7 @@ private:
     size_t row_bytes_ = 0;
     std::function<void(const std::vector<uint64_t> &, float *)> gather_fn_;
     std::vector<float> fallback_f32_;
+    mutable std::vector<char> raw_buf_;
 };
 
 struct NemoChonkLayer {
@@ -165,6 +166,7 @@ struct NemoChonkCuda final : Engine {
                                         int drafts, uint64_t * stats) override;
     const std::vector<uint32_t> & spec_tokens(int) const override { return generated; }
     bool first_logits(std::vector<float> & out) const override;
+    bool available() const noexcept override { return !unusable; }
     void drain_idle() override;
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) override;
     void set_penalties(float repeat, float frequency) override;
@@ -270,15 +272,18 @@ struct NemoChonkCuda final : Engine {
     size_t host_tier_total_experts_b = 0;
     size_t host_tier_vram_bank_b = 0;
     size_t host_tier_reserve_b = 0;
+    int host_tier_min_viable_chunks = 0;
     bool host_tier_fitted_once = false;
     bool host_tier_enabled_in_bank = false;
     bool host_tier_partial_ram = false;
+    // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
+    std::unique_ptr<HostExpertTier> host_tier;
     std::unique_ptr<MixedExpertCache> bank;
     cudaStream_t bank_miss_stream = nullptr;
-    std::unique_ptr<HostExpertTier> host_tier;
     std::unique_ptr<HostTierCpuExec> cpu_exec;
     std::vector<HostTierCpuLayerDesc> moe_cpu_desc;
     std::vector<uint8_t> moe_cpu_eligible;
+    std::vector<float> cpu_x_f32;
 
     bool cpu_lane_active(int moe_idx) const {
         return cpu_exec && host_tier_enabled_in_bank && host_tier && host_tier->attached_chunks() > 0 &&
@@ -332,14 +337,14 @@ struct NemoChonkCuda final : Engine {
     size_t dsa_idx_scores_cap = 0;
     int * dsa_topk_ids = nullptr;       // [chunk, idx_top_k]
 
-    // MoE fused pre-projection + grouped GEMM + dedup maps (2 slices: primary + fallback)
+    // MoE fused pre-projection + grouped GEMM + dedup maps
     float * moe_pre_out = nullptr;     // [chunk, n_expert + latent_dim]
     int * moe_slot_counts = nullptr;   // [n_expert]
     int * moe_slot_groups = nullptr;   // [n_expert * chunk]
     int * dmap_gu = nullptr;           // [kNemoChonkVerifyMax * K * kDedupStride]
     int * dmap_dn = nullptr;           // [kNemoChonkVerifyMax * K * kDedupStride]
-    int * pinned_dmap_gu = nullptr;    // [2 * kNemoChonkVerifyMax * K * kDedupStride]
-    int * pinned_dmap_dn = nullptr;    // [2 * kNemoChonkVerifyMax * K * kDedupStride]
+    int * pinned_dmap_gu = nullptr;    // [kNemoChonkVerifyMax * K * kDedupStride]
+    int * pinned_dmap_dn = nullptr;    // [kNemoChonkVerifyMax * K * kDedupStride]
 
     // Quantized matmul & expert scratch
     __half * input_half = nullptr;
@@ -358,8 +363,8 @@ struct NemoChonkCuda final : Engine {
     // Pinned host staging
     float * pinned_embed = nullptr;           // [chunk, hidden]
     int * pinned_experts = nullptr;           // [chunk, K]
-    int * pinned_slots = nullptr;             // [max(chunk * K, 2 * kNemoChonkVerifyMax * K)]
-    int * pinned_asg = nullptr;               // [max(chunk * K, 2 * kNemoChonkVerifyMax * K)]
+    int * pinned_slots = nullptr;             // [chunk * K]
+    int * pinned_asg = nullptr;               // [kNemoChonkVerifyMax * K]
     __half * pinned_cpu_x = nullptr;          // [kNemoChonkVerifyMax, latent_dim]
     uint16_t * pinned_cpu_out = nullptr;      // [kNemoChonkVerifyMax * K, latent_dim]
     int * pinned_cpu_asg = nullptr;           // [kNemoChonkVerifyMax * K]

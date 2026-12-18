@@ -698,6 +698,33 @@ void test_config_bounds_rejection(const GgufFile & base) {
         bad.kv["nemochonk.ssm.inner_size"].num = 16384;
         expect_throw(bad);
     }
+    {
+        // 4D routed expert stack must be rejected by exact_rank validation.
+        GgufFile bad = base;
+        bad.tensors["blk.2.ffn_up_exps.weight"].ne.push_back(1);
+        bool threw = false;
+        try {
+            const NemoChonkConfig cfg = nemochonk_parse_config(bad);
+            nemochonk_validate_schema(bad, cfg);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    {
+        // Non-block-aligned quantized tensor row (Q8_0 requires ne[0] % 32 == 0) must be rejected.
+        GgufFile bad = base;
+        bad.tensors["blk.0.attn_q.weight"].type = GGML_Q8_0;
+        bad.tensors["blk.0.attn_q.weight"].ne[0] = 30;
+        bool threw = false;
+        try {
+            const NemoChonkConfig cfg = nemochonk_parse_config(bad);
+            nemochonk_validate_schema(bad, cfg);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
 }
 
 void test_truncated_hf_tensors_rejected(const std::filesystem::path & hf_src, const std::filesystem::path & root_dir) {
@@ -747,6 +774,104 @@ void test_truncated_hf_tensors_rejected(const std::filesystem::path & hf_src, co
     test_one("dense", "layers.0.attention.wq.weight\"");
     test_one("norm", "\"norm.weight\"");
     test_one("embed", "\"tok_embeddings.weight\"");
+
+    // Tekken.json omitting default_num_special_tokens on vocab=64 (< 1000) must throw (not wrap uint64_t).
+    {
+        const auto bad_dir = root_dir / "hf_bad_tekken";
+        std::filesystem::remove_all(bad_dir);
+        std::filesystem::copy(hf_src, bad_dir, std::filesystem::copy_options::recursive);
+        std::ofstream tj(bad_dir / "tekken.json", std::ios::trunc);
+        tj << R"({"config":{"pattern":"[a-z]+"},"special_tokens":[],"vocab":[{"rank":0,"token_bytes":"YQ=="}]})";
+        tj.close();
+        bool threw = false;
+        try {
+            (void)gguf_open(bad_dir.string());
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    // Zero-dimension HF tensor [0, hidden] must throw (not divide by zero in hf_tensor_values).
+    {
+        const auto bad_dir = root_dir / "hf_zero_dim";
+        std::filesystem::remove_all(bad_dir);
+        std::filesystem::copy(hf_src, bad_dir, std::filesystem::copy_options::recursive);
+        const auto sf_path = bad_dir / "consolidated.safetensors";
+        std::ifstream in(sf_path, std::ios::binary);
+        uint64_t hlen = 0;
+        in.read(reinterpret_cast<char *>(&hlen), 8);
+        std::string hdr(static_cast<size_t>(hlen), '\0');
+        in.read(hdr.data(), std::streamsize(hlen));
+        std::vector<char> body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        const size_t kp = hdr.find("layers.0.attention.wk.weight\"");
+        CHECK(kp != std::string::npos);
+        const size_t sp = hdr.find("\"shape\":[", kp);
+        const size_t sr = hdr.find(']', sp);
+        const size_t op = hdr.find("\"data_offsets\":[", kp);
+        const size_t or_ = hdr.find(']', op);
+        CHECK(sp != std::string::npos && sr != std::string::npos && op != std::string::npos && or_ != std::string::npos);
+        // Replace data_offsets first (after shape) so sp/sr stay valid
+        hdr.replace(op + 16, or_ - (op + 16), "0,0");
+        hdr.replace(sp + 9, sr - (sp + 9), "0,64");
+        const uint64_t nh = uint64_t(hdr.size());
+        std::ofstream out(sf_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(&nh), 8);
+        out.write(hdr.data(), std::streamsize(hdr.size()));
+        out.write(body.data(), std::streamsize(body.size()));
+        out.close();
+        bool threw = false;
+        try {
+            const GgufFile g = gguf_open(bad_dir.string());
+            const auto & t = g.tensors.at("blk.0.attn_k.weight");
+            (void)g.read(t);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    // Oversized MXFP8 weight payload with valid scale length must throw (no OOB scale read).
+    {
+        const auto bad_dir = root_dir / "hf_bad_mxfp8";
+        std::filesystem::remove_all(bad_dir);
+        std::filesystem::copy(hf_src, bad_dir, std::filesystem::copy_options::recursive);
+        const auto sf_path = bad_dir / "consolidated.safetensors";
+        std::ifstream in(sf_path, std::ios::binary);
+        uint64_t hlen = 0;
+        in.read(reinterpret_cast<char *>(&hlen), 8);
+        std::string hdr(static_cast<size_t>(hlen), '\0');
+        in.read(hdr.data(), std::streamsize(hlen));
+        std::vector<char> body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        const size_t kp = hdr.find("\"layers.0.attention.wq.weight\"");
+        CHECK(kp != std::string::npos);
+        const size_t close_obj = hdr.find('}', kp);
+        CHECK(close_obj != std::string::npos);
+        const size_t base_off = body.size();
+        body.resize(base_off + 4097 + 128, 0);
+        const std::string repl =
+            "\"layers.0.attention.wq.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[64,64],\"data_offsets\":[" +
+            std::to_string(base_off) + "," + std::to_string(base_off + 4097) + "]},"
+            "\"layers.0.attention.wq.weight_scale_inv\":{\"dtype\":\"U8\",\"shape\":[64,2],\"data_offsets\":[" +
+            std::to_string(base_off + 4097) + "," + std::to_string(base_off + 4097 + 128) + "]}";
+        hdr.replace(kp, close_obj - kp + 1, repl);
+        const uint64_t nh = uint64_t(hdr.size());
+        std::ofstream out(sf_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(&nh), 8);
+        out.write(hdr.data(), std::streamsize(hdr.size()));
+        out.write(body.data(), std::streamsize(body.size()));
+        out.close();
+        bool threw = false;
+        try {
+            const GgufFile g = gguf_open(bad_dir.string());
+            (void)g.read(g.tensors.at("blk.0.attn_q.weight"));
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
 }
 
 void test_zero_shared_experts(const GgufFile & base, const std::vector<int32_t> & ids) {
@@ -953,6 +1078,43 @@ void test_cuda_parity_for(const std::string & label, const std::filesystem::path
                 CHECK(gen_2gpu == gen_1gpu);
             }
             peer.get();
+
+            // 6b. Rank-0 first_token_hook exception during 2-GPU generate_spec must tear down peer cleanly (no deadlock).
+            if (label == "llama.cpp-gguf") {
+                const int port2 = port + 100;
+                auto open_split2 = [&](int rank) {
+                    EngineOptions sopt;
+                    sopt.split_layers = true;
+                    sopt.tp_world = 2;
+                    sopt.tp_rank = rank;
+                    sopt.tp_peer = "127.0.0.1";
+                    sopt.tp_port = port2;
+                    sopt.fit = false;
+                    sopt.fit_target_mb = 64;
+                    CHECK(cudaSetDevice(rank) == cudaSuccess);
+                    return std::make_unique<Model>(path.string(), "", 64, 1, sopt);
+                };
+                auto peer2 = std::async(std::launch::async, [&] {
+                    try {
+                        auto m1 = open_split2(1);
+                        m1->follow();
+                    } catch (const std::exception &) {}
+                });
+                {
+                    auto m0 = open_split2(0);
+                    m0->set_ignore_eos(true);
+                    m0->set_first_token_hook([] { throw std::runtime_error("injected rank0 hook error"); });
+                    bool threw = false;
+                    try {
+                        (void)m0->generate_spec(u_ids, 4, 0, nullptr);
+                    } catch (const std::exception &) {
+                        threw = true;
+                    }
+                    CHECK(threw);
+                    CHECK(!m0->available());
+                }
+                peer2.get();
+            }
             CHECK(cudaSetDevice(0) == cudaSuccess);
         }
     }

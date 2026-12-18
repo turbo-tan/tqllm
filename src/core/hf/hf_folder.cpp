@@ -132,16 +132,24 @@ void add_trellis(GgufTensor & t, const X3SliceMeta & s) {
 
 // [rows][cols] BF16 of an MXFP8 matrix (E4M3 values, one E8M0 scale per 32 along a row): exact in BF16
 GgufTensor mxfp8(const SafeTensor & w, const SafeTensor & sc) {
+    if (w.shape.size() != 2 || w.shape[0] == 0 || w.shape[1] == 0 || (w.shape[1] % 32) != 0)
+        throw std::runtime_error("hf: MXFP8 weight shape");
     const uint64_t rows = w.shape[0], cols = w.shape[1];
-    if (sc.bytes != rows * cols / 32) throw std::runtime_error("hf: MXFP8 scale shape");
+    if (rows > std::numeric_limits<uint64_t>::max() / cols)
+        throw std::runtime_error("hf: MXFP8 element count overflow");
+    const uint64_t elems = rows * cols;
+    if (w.bytes != elems || sc.bytes != elems / 32 || elems > std::numeric_limits<uint64_t>::max() / 2)
+        throw std::runtime_error("hf: MXFP8 weight/scale payload size mismatch");
     GgufTensor t;
     t.type = GGML_BF16;
     t.ne = {cols, rows};
-    t.bytes = rows * cols * 2;
-    t.make = [w, sc] {
+    t.bytes = elems * 2;
+    t.make = [w, sc, elems] {
         const auto q = safetensors_read(w), s = safetensors_read(sc);
-        std::vector<char> out(q.size() * 2);
-        for (size_t i = 0; i < q.size(); ++i) {
+        if (q.size() != size_t(elems) || s.size() != size_t(elems / 32))
+            throw std::runtime_error("hf: MXFP8 payload read size mismatch");
+        std::vector<char> out(size_t(elems) * 2);
+        for (size_t i = 0; i < size_t(elems); ++i) {
             const float f = e4m3_value(uint8_t(q[i])) * std::ldexp(1.0f, int(uint8_t(s[i / 32])) - 127);
             uint32_t u; std::memcpy(&u, &f, 4);
             const uint16_t b = uint16_t(u >> 16);
@@ -484,14 +492,23 @@ GgufTensor HfFolder::matrix(const std::string & m) const {
     if (w.shape.size() != 2) throw std::runtime_error("hf: " + m + ".weight is not a matrix");
     if (has(m + ".weight_scale_inv") && w.dtype == "F8_E4M3") {
         const auto & sc = at(m + ".weight_scale_inv");
-        if (w.shape[1] % 512 || sc.bytes != w.shape[0] * w.shape[1] / 32) return mxfp8(w, sc);  // BF16, exact
+        if (w.shape[0] == 0 || w.shape[1] == 0 || (w.shape[1] % 32) != 0)
+            throw std::runtime_error("hf: " + m + ": invalid MXFP8 matrix shape");
+        if (w.shape[0] > std::numeric_limits<uint64_t>::max() / w.shape[1])
+            throw std::runtime_error("hf: " + m + ": MXFP8 element count overflow");
+        const uint64_t elems = w.shape[0] * w.shape[1];
+        if (w.bytes != elems || sc.bytes != elems / 32)
+            throw std::runtime_error("hf: " + m + ": MXFP8 payload size mismatch");
+        if (w.shape[1] % 512) return mxfp8(w, sc);  // BF16, exact
         GgufTensor t;  // MXFP8 as stored, in GGML_MXFP8 rows: each row's E4M3 bytes, then its scales (stackable)
         t.type = GGML_MXFP8;
         t.ne = {w.shape[1], w.shape[0]};
         t.bytes = w.bytes + sc.bytes;
-        t.make = [w, sc] {
+        t.make = [w, sc, elems] {
             const auto q = safetensors_read(w), s = safetensors_read(sc);
-            const size_t rows = w.shape[0], cols = w.shape[1];
+            const size_t rows = size_t(w.shape[0]), cols = size_t(w.shape[1]);
+            if (q.size() != size_t(elems) || s.size() != size_t(elems / 32))
+                throw std::runtime_error("hf: MXFP8 payload read size mismatch");
             std::vector<char> out(q.size() + s.size());
             for (size_t r = 0; r < rows; ++r) {
                 std::memcpy(out.data() + r * (cols + cols / 32), q.data() + r * cols, cols);
@@ -687,13 +704,18 @@ void HfFolder::tekken_tokenizer(GgufFile & f, uint64_t vocab) const {
             throw std::runtime_error("hf: tekken.json invalid default_num_special_tokens");
         n_special = uint64_t(ns->num);
     }
+    if (n_special > vocab)
+        throw std::runtime_error("hf: tekken.json default_num_special_tokens exceeds vocab_size");
     const Json * pat = cfg->get("pattern");
     const std::string pattern = (pat && pat->kind == Json::String) ? pat->str : std::string();
     const bool is_num3 = pattern.find("\\p{N}{1,3}(?=(?:\\p{N}{3})*") != std::string::npos;
 
     std::vector<std::string> tokens(vocab);
     std::vector<double> types(vocab, 5);  // unused padding
-    uint64_t unk_id = 0, bos_id = 1, eos_id = 2, pad_id = 11;
+    uint64_t unk_id = 0;
+    uint64_t bos_id = vocab > 1 ? 1u : 0u;
+    uint64_t eos_id = vocab > 2 ? 2u : 0u;
+    uint64_t pad_id = vocab > 11 ? 11u : 0u;
     if (const Json * sps = root.get("special_tokens"); sps && sps->kind == Json::Array) {
         for (const Json & sp : sps->arr) {
             if (sp.kind != Json::Object) throw std::runtime_error("hf: tekken.json special_token is not an object");
@@ -1108,9 +1130,11 @@ GgufTensor HfFolder::values(const std::string & n, uint32_t type, std::vector<ui
 
 GgufTensor hf_tensor_values(const SafeTensor & s, const std::string & n, uint32_t type, std::vector<uint64_t> ne,
                             float (*f)(float), const HfBlockOrder & rows) {
+    if (ne.empty()) throw std::runtime_error("hf: " + n + ": empty tensor shape");
     uint64_t count = 1;
     for (auto d : ne) {
-        if (d > 0 && count > std::numeric_limits<uint64_t>::max() / d)
+        if (d == 0) throw std::runtime_error("hf: " + n + ": zero tensor dimension");
+        if (count > std::numeric_limits<uint64_t>::max() / d)
             throw std::runtime_error("hf: " + n + ": shape element count overflow");
         count *= d;
     }

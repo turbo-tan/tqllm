@@ -100,7 +100,7 @@ void matmul_nt(const float * x, const float * w, size_t T, size_t out_dim, size_
 void read_rows_from_file(const GgufFile & g, const GgufTensor & t, size_t row0, size_t n_rows,
                          size_t cols, float * dst) {
     const size_t vocab = size_t(t.ne[1]);
-    if (row0 + n_rows > vocab) throw std::out_of_range("nemochonk_cpu_ref: row read out of bounds");
+    if (row0 > vocab || n_rows > vocab - row0) throw std::out_of_range("nemochonk_cpu_ref: row read out of bounds");
     uint64_t blk_e = 0, blk_b = 0;
     if (!gguf_block_layout(t.type, blk_e, blk_b) || (cols % blk_e) != 0)
         throw std::runtime_error("nemochonk_cpu_ref: unsupported embedding/head tensor layout");
@@ -455,7 +455,9 @@ void NemoChonkCpuRef::run_dsa_mqa(int blk, const float * x, size_t T, AttnState 
                 scored[j] = {s, j};
             }
             auto cmp = [](const std::pair<float, size_t> & a, const std::pair<float, size_t> & b) {
-                if (a.first != b.first) return a.first > b.first;
+                const bool na = std::isnan(a.first), nb = std::isnan(b.first);
+                if (na != nb) return !na;  // NaN sorts strictly below any non-NaN score (matching CUDA)
+                if (!na && a.first != b.first) return a.first > b.first;
                 return a.second < b.second;
             };
             std::nth_element(scored.begin(), scored.begin() + ptrdiff_t(top_k), scored.end(), cmp);

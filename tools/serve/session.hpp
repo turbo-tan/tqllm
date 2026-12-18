@@ -12,6 +12,7 @@
 #include <src/core/debug.hpp>
 #include "json_out.hpp"
 #include "mistral_tools.hpp"
+#include "thinking_budget.hpp"
 #include "readouts.hpp"
 #include "tool_opener.hpp"
 #include "reply_text.hpp"
@@ -523,7 +524,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     effort = "low";
                     effort_named = true;
                 }
-            if (!effort_named && default_kwargs && default_kwargs->kind == tqllm::Json::Object)
+            if (serve_options().mistral_effort && !effort_named && default_kwargs && default_kwargs->kind == tqllm::Json::Object)
                 if (const auto * de = default_kwargs->get("reasoning_effort"); de && de->kind == tqllm::Json::String) effort = de->str;
             if (!verbatim) {  // the native Qwen levels; verbatim: the template's own levels, passed unchanged
                 if (effort == "minimal") effort = "low";
@@ -1193,7 +1194,7 @@ struct AnswerEnd {  // spec loops: the answer message ended (answer_open), so de
 };
 inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, const std::vector<uint32_t> & output,
                             DecodeResult & result) {
-    if (!req.thinking && !opens_thinking(tokenizer, output)) return;
+    if (!req.thinking && (req.continuation == 2 || !opens_thinking(tokenizer, output))) return;
     result.think_opened = true;
     const auto think_end = tokenizer.encode(serve_options().think_close);
     const auto at = think_end.size() == 1 ? std::find(output.begin(), output.end(), think_end[0]) : output.end();
@@ -1201,7 +1202,10 @@ inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatReques
     result.reasoning = trim(tokenizer.decode({output.begin(), at}));
     result.text = at == output.end() ? std::string() : tokenizer.decode({at + 1, output.end()});
     for (const auto & stop : req.stop)
-        if (const auto p = stop.empty() ? std::string::npos : result.text.find(stop); p != std::string::npos) result.text.resize(p);
+        if (const auto p = stop.empty() ? std::string::npos : result.text.find(stop); p != std::string::npos) {
+            result.text.resize(p);
+            result.finish_reason = "stop";
+        }
     result.text = trim(result.text);
 }
 // A reply that ended before max_tokens with no EOS token in it: the engine stopped at end-of-sequence (or a stop rule),
@@ -1240,14 +1244,16 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
             result.finish_reason = "stop";
         if (req.return_token_ids) result.token_ids = output;
         result.text = tokenizer.decode(output);
-        for (const auto & stop : req.stop) {
-            if (stop.empty()) continue;
-            if (const auto at = result.text.find(stop); at != std::string::npos) {
-                result.text.resize(at);
-                result.finish_reason = "stop";
+        split_reasoning(tokenizer, req, output, result);
+        if (!result.think_opened) {
+            for (const auto & stop : req.stop) {
+                if (stop.empty()) continue;
+                if (const auto at = result.text.find(stop); at != std::string::npos) {
+                    result.text.resize(at);
+                    result.finish_reason = "stop";
+                }
             }
         }
-        split_reasoning(tokenizer, req, output, result);
         if (req.tools) {  // the prose before a tool call is trimmed; trim without one too, so a stream can match before it knows
             if (!serve_options().mistral_tools ||
                 !apply_mistral_tool_calls(tokenizer, output, serve_options().think_close, req.stop, result))
@@ -1716,8 +1722,12 @@ public:
     bool update_reference(const std::vector<uint32_t> & gen) {
         for (size_t k = std::min(seen_ + 1, gen.size()); k <= gen.size() && k > seen_; ++k) {
             DecodeResult r;
-            finish(tok_, plain_, std::vector<uint32_t>(gen.begin(), gen.begin() + std::ptrdiff_t(k)), r);
-            if (!thinking_ && open_id_ >= 0) thinking_ = opens_thinking(tok_, r.token_ids);
+            std::vector<uint32_t> prefix(gen.begin(), gen.begin() + std::ptrdiff_t(k));
+            if (req_.tools)
+                strip_mistral_tool_prefix(prefix, tool_calls_id_, think_id_,
+                                          plain_.thinking || (plain_.continuation != 2 && opens_thinking(tok_, prefix)));
+            finish(tok_, plain_, prefix, r);
+            if (!thinking_ && open_id_ >= 0) thinking_ = (plain_.continuation != 2 && opens_thinking(tok_, r.token_ids));
             if (!emit(r.reasoning, sr_, true, false)) return false;
             if (req_.tools) { if (!emit_tool_text(r.text, sc_)) return false; }
             else if (!emit(r.text, sc_, false, false)) return false;

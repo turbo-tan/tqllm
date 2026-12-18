@@ -999,11 +999,15 @@ int main(int argc, char ** argv) {
 
         if (monitor) {  // levels: the template's reasoning_effort, or the native Qwen layout where the server writes the effort text
             if (tqserve::serve_options().verbatim_effort) {
+                std::string mon_effort = effort;
+                if (tqserve::serve_options().mistral_effort) {
+                    if (!tqserve::normalize_mistral_effort(mon_effort, reasoning, effort_set).empty()) mon_effort = "high";
+                }
                 std::vector<std::string> lvls = tqserve::serve_options().mistral_effort
                     ? std::vector<std::string>{"low", "high"}
                     : std::vector<std::string>{"low", "medium", "high"};
                 if (template_has_max || tqserve::serve_options().mistral_effort) lvls.push_back("max");
-                monitor->reasoning(reasoning, lvls, effort);
+                monitor->reasoning(reasoning, lvls, mon_effort);
             } else {
                 std::string def = effort == "minimal" ? "low" : (effort == "high" || effort == "max") ? "xhigh" : effort;
                 monitor->reasoning(reasoning, (template_effort || !renderer) ? std::vector<std::string>{"low", "medium", "xhigh"}
@@ -1327,47 +1331,64 @@ int main(int argc, char ** argv) {
                         return result;
                     };
                     if (tqserve::chat_budget_eligible(parsed) && parsed.thinking_budget > 0 && static_cast<uint32_t>(parsed.thinking_budget) < parsed.max_tokens) {
-                        auto phase1 = parsed;  // thinking budget, streamed: phase 1 deltas, then phase 2 continues the answer
+                        const auto base_ids = parsed.prompt_ids.empty()
+                            ? tokenizer.encode(parsed.prompt_text, tqllm::Tokenizer::Specials::all, nullptr,
+                                               parsed.literal_ranges.empty() ? nullptr : &parsed.literal_ranges)
+                            : parsed.prompt_ids;
+                        auto phase1 = parsed;  // thinking budget, streamed: single StreamWriter across token-ID Phase 1 + Phase 2
+                        phase1.prompt_ids = base_ids;
                         phase1.max_tokens = parsed.thinking_budget;
+                        phase1.return_token_ids = true;
                         phase1.continuation = 1;
-                        tqserve::StreamWriter w1(tokenizer, phase1, name, send);
-                        auto first = run_stream(phase1, w1);
-                        if (!first.error.empty()) w1.error(first.error);
+                        tqserve::StreamWriter w(tokenizer, parsed, name, send);
+                        auto first = run_stream(phase1, w);
+                        if (!first.error.empty()) w.error(first.error);
                         else if (first.finish_reason == "cancelled") std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
-                        else if (first.finish_reason != "length" || !first.tool_calls.empty() || first.saw_tool_calls) w1.close(first);
+                        else if (first.finish_reason != "length") w.close(first);
                         else {
-                            const bool prompt_opened_think = !tqserve::close_open_thinking(parsed.prompt_text).empty();
-                            if (first.think_opened && !first.think_closed)
-                                first.reasoning = tqserve::trim_incomplete_utf8(first.reasoning) + parsed.budget_message;
-                            if (!w1.flush(first)) {
+                            std::vector<uint32_t> prefix_ids = first.token_ids;
+                            if (first.think_opened && !first.think_closed) {
+                                const auto forced = tqserve::encode_budget_force_close(
+                                    tokenizer, parsed.budget_message, tqserve::serve_options().think_close);
+                                prefix_ids.insert(prefix_ids.end(), forced.begin(), forced.end());
+                            }
+                            if (!w.update(prefix_ids)) {
                                 if (parsed.observation) parsed.observation->finish("cancelled");
                                 std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
                             } else {
-                            auto phase2 = parsed;
-                            phase2.thinking = false;
-                            phase2.mistral_may_think = false;
-                            phase2.continuation = 2;
-                            phase2.max_tokens = parsed.max_tokens - std::min(parsed.max_tokens, first.completion_tokens);
-                            tqserve::append_budget_phase2_prompt(phase2.prompt_text, prompt_opened_think,
-                                                                 first.think_opened, first.think_closed,
-                                                                 tqserve::serve_options().think_open,
-                                                                 tqserve::serve_options().think_close,
-                                                                 first.reasoning, first.text);
-                            tqserve::StreamWriter w2(tokenizer, phase2, name, send);
-                            w2.mark_role_sent();
-                            auto more = phase2.max_tokens > 0 ? run_stream(phase2, w2) : tqserve::DecodeResult{};
-                            if (!more.error.empty()) w2.error(more.error);
-                            else if (more.finish_reason == "cancelled") std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
-                            else {
-                                more.completion_tokens += first.completion_tokens;
-                                more.prefill_ms += first.prefill_ms;
-                                more.decode_ms += first.decode_ms;
-                                more.draft_n += first.draft_n;
-                                more.draft_accepted += first.draft_accepted;
-                                more.prompt_tokens = first.prompt_tokens;
-                                more.cached_tokens = first.cached_tokens;
-                                w2.close(more);
-                            }
+                                auto phase2 = parsed;
+                                phase2.prompt_ids = base_ids;
+                                phase2.prompt_ids.insert(phase2.prompt_ids.end(), prefix_ids.begin(), prefix_ids.end());
+                                phase2.thinking = false;
+                                phase2.mistral_may_think = false;
+                                phase2.return_token_ids = true;
+                                phase2.continuation = 2;
+                                phase2.max_tokens = parsed.max_tokens - std::min(parsed.max_tokens, first.completion_tokens);
+                                auto on_phase2 = [&](const std::vector<uint32_t> & ids) {
+                                    std::vector<uint32_t> all = prefix_ids;
+                                    all.insert(all.end(), ids.begin(), ids.end());
+                                    return w.update(all);
+                                };
+                                tqserve::DecodeResult more;
+                                if (phase2.max_tokens > 0) {
+                                    bool slot_started = false;
+                                    more = guarded([&] {
+                                        return scheduler ? scheduler->submit_stream(phase2, on_phase2)
+                                                         : tqserve::decode_stream(tokenizer, model, phase2, slot_context, on_phase2, slot_started);
+                                    }, [&] { if (slot_started) model.spec_abort(0); }, !scheduler);
+                                    observe_result(phase2.observation, more);
+                                } else {
+                                    more.finish_reason = "length";
+                                }
+                                if (!more.error.empty()) w.error(more.error);
+                                else if (more.finish_reason == "cancelled") std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
+                                else {
+                                    w.close(tqserve::combine_budget_phases(
+                                        tokenizer, parsed, first, more, prefix_ids,
+                                        [](const auto & tk, const auto & rq, const auto & ids, auto & res) {
+                                            tqserve::finish(tk, rq, ids, res);
+                                        }));
+                                }
                             }
                         }
                     } else {
@@ -1413,38 +1434,47 @@ int main(int argc, char ** argv) {
                             }
                         }
                     } else if (tqserve::chat_budget_eligible(parsed) && parsed.thinking_budget > 0 && static_cast<uint32_t>(parsed.thinking_budget) < parsed.max_tokens) {
-                        // thinking budget (Qwen's method): think for at most N tokens; if the block is still open, close it with
-                        // the documented sentence and continue the answer from prompt + thinking (one extra prefill)
+                        // thinking budget (Qwen's method): think for at most N tokens; if still open at the budget cap,
+                        // append forced-close token IDs (no re-tokenization of Phase 1 text) and continue in Phase 2.
+                        const auto base_ids = parsed.prompt_ids.empty()
+                            ? tokenizer.encode(parsed.prompt_text, tqllm::Tokenizer::Specials::all, nullptr,
+                                               parsed.literal_ranges.empty() ? nullptr : &parsed.literal_ranges)
+                            : parsed.prompt_ids;
                         auto phase1 = parsed;
+                        phase1.prompt_ids = base_ids;
                         phase1.max_tokens = parsed.thinking_budget;
+                        phase1.return_token_ids = true;
                         phase1.continuation = 1;
                         generated = run(phase1);
-                        if (generated.error.empty() && generated.finish_reason == "length" && generated.tool_calls.empty() && !generated.saw_tool_calls) {
+                        if (generated.error.empty() && generated.finish_reason == "length") {
+                            std::vector<uint32_t> prefix_ids = generated.token_ids;
+                            if (generated.think_opened && !generated.think_closed) {
+                                const auto forced = tqserve::encode_budget_force_close(
+                                    tokenizer, parsed.budget_message, tqserve::serve_options().think_close);
+                                prefix_ids.insert(prefix_ids.end(), forced.begin(), forced.end());
+                            }
                             auto phase2 = parsed;
+                            phase2.prompt_ids = base_ids;
+                            phase2.prompt_ids.insert(phase2.prompt_ids.end(), prefix_ids.begin(), prefix_ids.end());
                             phase2.thinking = false;
                             phase2.mistral_may_think = false;
+                            phase2.return_token_ids = true;
                             phase2.continuation = 2;
                             phase2.max_tokens = parsed.max_tokens - std::min(parsed.max_tokens, generated.completion_tokens);
-                            const bool prompt_opened_think = !tqserve::close_open_thinking(parsed.prompt_text).empty();
-                            if (generated.think_opened && !generated.think_closed)
-                                generated.reasoning = tqserve::trim_incomplete_utf8(generated.reasoning) + parsed.budget_message;
-                            const bool carried_text = tqserve::append_budget_phase2_prompt(
-                                phase2.prompt_text, prompt_opened_think,
-                                generated.think_opened, generated.think_closed,
-                                tqserve::serve_options().think_open, tqserve::serve_options().think_close,
-                                generated.reasoning, generated.text);
-                            auto more = phase2.max_tokens > 0 ? run(phase2) : tqserve::DecodeResult{};
+                            tqserve::DecodeResult more;
+                            if (phase2.max_tokens > 0) more = run(phase2);
+                            else more.finish_reason = "length";
                             if (!more.error.empty()) generated.error = more.error;
+                            else if (more.finish_reason == "cancelled") generated.finish_reason = "cancelled";
                             else {
-                                generated.text = (carried_text ? generated.text : std::string()) + more.text;
-                                generated.tool_calls = more.tool_calls;
-                                generated.completion_tokens += more.completion_tokens;
-                                generated.prefill_ms += more.prefill_ms;
-                                generated.decode_ms += more.decode_ms;
-                                generated.draft_n += more.draft_n;
-                                generated.draft_accepted += more.draft_accepted;
-                                generated.finish_reason = more.finish_reason;
+                                generated = tqserve::combine_budget_phases(
+                                    tokenizer, parsed, generated, more, prefix_ids,
+                                    [](const auto & tk, const auto & rq, const auto & ids, auto & res) {
+                                        tqserve::finish(tk, rq, ids, res);
+                                    });
                             }
+                        } else if (!parsed.return_token_ids) {
+                            generated.token_ids.clear();
                         }
                     } else {
                         generated = run(parsed);

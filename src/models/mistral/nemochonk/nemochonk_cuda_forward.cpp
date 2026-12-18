@@ -67,7 +67,7 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
 
     // Native BF16 / F16 cuBLAS GEMM without dequant_half scratch (saves 1.6 GiB on output.weight & speeds up prefill).
     if (w.type == GGML_BF16 && need <= input_half_elems) {
-        nemochonk_cuda::f32_to_bf16(input_f32, input_bf16, int(need), s());
+        tqllm_cuda::f32_to_bf16(input_f32, input_bf16, int64_t(need), s());
         st = cublasGemmEx(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, n, w.cols,
                           &one, w.p, CUDA_R_16BF, w.cols, input_bf16, CUDA_R_16BF, w.cols,
                           &zero, output, CUDA_R_32F, w.rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
@@ -422,38 +422,30 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
     const int n_uniq_gpu = int(std::unique(uniq_gpu.begin(), uniq_gpu.end()) - uniq_gpu.begin());
     if (n_uniq_gpu > bank->slots(mi)) return false;
 
-    const size_t max_va = size_t(kNemoChonkVerifyMax) * size_t(K);
-    const size_t dmap_half = max_va * size_t(tqllm_cuda::kDedupStride);
-    auto run_gpu_subset = [&](const std::vector<int> & ids, const std::vector<int> & asgs, int slice_idx) {
+    // 1) Queue VRAM hits (+ any empty-slot fills) onto GPU stream FIRST (behind Mixer + Shared Expert)
+    if (!gpu_ids.empty()) {
         const auto slots = save_verify
-            ? bank->prepare_verify(mi, ids, n, /*defer_heat=*/true)
-            : bank->prepare(mi, ids);
+            ? bank->prepare_verify(mi, gpu_ids, n, /*defer_heat=*/true)
+            : bank->prepare(mi, gpu_ids);
         bank->wait_misses();
-        int * h_slots = pinned_slots + size_t(slice_idx) * max_va;
-        int * h_asg = pinned_asg + size_t(slice_idx) * max_va;
         if (n == 1) {
-            const int ng = int(ids.size());
-            std::copy_n(slots.data(), ng, h_slots);
-            std::copy_n(asgs.data(), ng, h_asg);
-            nemochonk_check(cudaMemcpyAsync(expert_ids, h_slots, size_t(ng) * sizeof(int),
+            const int ng = int(gpu_ids.size());
+            std::copy_n(slots.data(), ng, pinned_slots);
+            std::copy_n(gpu_asg.data(), ng, pinned_asg);
+            nemochonk_check(cudaMemcpyAsync(expert_ids, pinned_slots, size_t(ng) * sizeof(int),
                                             cudaMemcpyHostToDevice, s()), "uploading GPU subset slot IDs");
-            nemochonk_check(cudaMemcpyAsync(decode_asg_ids, h_asg, size_t(ng) * sizeof(int),
+            nemochonk_check(cudaMemcpyAsync(decode_asg_ids, pinned_asg, size_t(ng) * sizeof(int),
                                             cudaMemcpyHostToDevice, s()), "uploading GPU subset asg IDs");
             project_2mat_experts(bank->up(), bank->down(), expert_lat_h, expert_ids, 1, ng, expert_tmp_b);
             nemochonk_cuda::scatter_rows_bf16(expert_tmp_b, decode_asg_ids, expert_down_b, ng, L, s());
         } else {
-            project_2mat_experts_dedup(bank->up(), bank->down(), expert_lat_h, slots, asgs, K,
-                                       pinned_dmap_gu + size_t(slice_idx) * dmap_half,
-                                       pinned_dmap_dn + size_t(slice_idx) * dmap_half,
-                                       h_slots, h_asg, expert_down_b);
+            project_2mat_experts_dedup(bank->up(), bank->down(), expert_lat_h, slots, gpu_asg, K,
+                                       pinned_dmap_gu, pinned_dmap_dn, pinned_slots, pinned_asg, expert_down_b);
         }
-    };
+    }
 
-    // 1) Queue VRAM hits (+ any empty-slot fills) onto GPU stream FIRST (behind Mixer + Shared Expert)
-    if (!gpu_ids.empty()) run_gpu_subset(gpu_ids, gpu_asg, 0);
-
-    // 2) Pin & execute cold misses on CPU in parallel with GPU Mixer + Shared + VRAM Hits
-    std::vector<int> fallback_ids, fallback_asg, cpu_out_asg;
+    // 2) Pin & execute cold misses synchronously on the pinned calling thread in parallel with GPU Mixer + Shared + VRAM Hits
+    std::vector<int> cpu_out_asg;
     {
         HostExpertTier::CpuLaneFetch fetch;
         CpuLanePinGuard guard{bank.get(), &fetch, false};
@@ -463,23 +455,21 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
 
         std::vector<HostTierCpuAssignment> cpu_asgs;
         cpu_asgs.reserve(miss_ids.size());
+        cpu_out_asg.reserve(miss_ids.size());
         for (size_t i = 0; i < miss_ids.size(); ++i) {
             const char * ptr = (i < fetch.ptrs.size()) ? fetch.ptrs[i] : nullptr;
-            if (ptr) {
-                cpu_asgs.push_back({miss_asg[i] / K, int(cpu_asgs.size()), miss_ids[i], ptr});
-                cpu_out_asg.push_back(miss_asg[i]);
-            } else {
-                fallback_ids.push_back(miss_ids[i]);
-                fallback_asg.push_back(miss_asg[i]);
-            }
+            if (!ptr) throw std::logic_error("nemochonk: host tier returned null block after finish_cpu_lane_fetch");
+            cpu_asgs.push_back({miss_asg[i] / K, int(cpu_asgs.size()), miss_ids[i], ptr});
+            cpu_out_asg.push_back(miss_asg[i]);
         }
         if (!cpu_asgs.empty()) {
-            cpu_exec->start_async_f16(moe_cpu_desc[size_t(mi)],
-                                      reinterpret_cast<const uint16_t *>(pinned_cpu_x), n,
-                                      std::move(cpu_asgs), pinned_cpu_out);
-            (void)cpu_exec->wait_async();
+            const size_t x_elems = size_t(n) * size_t(L);
+            if (cpu_x_f32.size() < x_elems) cpu_x_f32.resize(x_elems);
+            HostTierCpuExec::f16_to_f32(reinterpret_cast<const uint16_t *>(pinned_cpu_x), cpu_x_f32.data(), x_elems);
+            cpu_exec->run(moe_cpu_desc[size_t(mi)], cpu_x_f32.data(), n,
+                          cpu_asgs.data(), int(cpu_asgs.size()), pinned_cpu_out);
         }
-    }  // releases host-tier pins safely before any fallback bank->prepare()
+    }  // releases host-tier pins safely
 
     if (!cpu_out_asg.empty()) {
         const int nc = int(cpu_out_asg.size());
@@ -490,28 +480,6 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
         nemochonk_check(cudaMemcpyAsync(cpu_asg_dev_ids, pinned_cpu_asg, size_t(nc) * sizeof(int),
                                         cudaMemcpyHostToDevice, s()), "uploading CPU asg IDs");
         nemochonk_cuda::scatter_rows_bf16(cpu_out_dev_b, cpu_asg_dev_ids, expert_down_b, nc, L, s());
-    }
-
-    if (!fallback_ids.empty()) {
-        int cap = bank->slots(mi);
-        if (host_tier_enabled_in_bank && host_tier) cap = std::min(cap, std::max(K, host_tier->class_active_blocks(mi)));
-        size_t off = 0;
-        bool first_fb = true;
-        while (off < fallback_ids.size()) {
-            if (!first_fb) synchronize();
-            first_fb = false;
-            std::vector<int> sub_ids, sub_asg, uniq;
-            while (off < fallback_ids.size()) {
-                const int id = fallback_ids[off];
-                const bool seen = std::find(uniq.begin(), uniq.end(), id) != uniq.end();
-                if (!seen && int(uniq.size()) >= cap) break;
-                if (!seen) uniq.push_back(id);
-                sub_ids.push_back(id);
-                sub_asg.push_back(fallback_asg[off]);
-                ++off;
-            }
-            run_gpu_subset(sub_ids, sub_asg, 1);
-        }
     }
 
     if (!async_prom.empty() && bank->can_promote_async(mi)) {
@@ -656,8 +624,10 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
                     __nv_bfloat16 * wave_out = expert_down_b + size_t(first) * size_t(K) * size_t(L);
 
                     if (count > kNemoChonkVerifyMax) {
+                        if (wi > 0) synchronize();
                         int * wave_ids = expert_ids + first * K;
-                        nemochonk_check(cudaMemcpyAsync(wave_ids, slots.data(), slots.size() * sizeof(int),
+                        std::copy_n(slots.data(), slots.size(), pinned_slots);
+                        nemochonk_check(cudaMemcpyAsync(wave_ids, pinned_slots, slots.size() * sizeof(int),
                                                         cudaMemcpyHostToDevice, s()), "uploading wave slot IDs");
                         project_2mat_experts_gemm(u, d, wave_xh, wave_ids, count, K, bank_cap, wave_out);
                     } else if (count >= 2 && u.fmt && d.fmt && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup()) {
@@ -667,8 +637,10 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
                         project_2mat_experts_dedup(u, d, wave_xh, slots, wave_asg, K,
                                                    pinned_dmap_gu, pinned_dmap_dn, pinned_slots, pinned_asg, wave_out);
                     } else {
+                        if (wi > 0) synchronize();
                         int * wave_ids = expert_ids + first * K;
-                        nemochonk_check(cudaMemcpyAsync(wave_ids, slots.data(), slots.size() * sizeof(int),
+                        std::copy_n(slots.data(), slots.size(), pinned_slots);
+                        nemochonk_check(cudaMemcpyAsync(wave_ids, pinned_slots, slots.size() * sizeof(int),
                                                         cudaMemcpyHostToDevice, s()), "uploading wave slot IDs");
                         project_2mat_experts(u, d, wave_xh, wave_ids, count, K, wave_out);
                     }
@@ -756,7 +728,7 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
 
     if (hi == cfg.n_layer) {
         if (!use_sampling) {
-            nemochonk_cuda::argmax_finite_rows(scores, cfg.vocab, n, next_token, s());
+            common::argmax_finite_rows(scores, cfg.vocab, n, next_token, s());
         } else if (use_gpu_gumbel) {
             if (!gumbel_sampler) gumbel_sampler = std::make_unique<GumbelGpuSampler>();
             std::vector<uint32_t> pos_vec(static_cast<size_t>(n));
@@ -793,7 +765,8 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
         tp->broadcast(next_token, size_t(n) * sizeof(int), last, s());
         nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, size_t(n) * sizeof(int),
                                         cudaMemcpyDeviceToHost, s()), "reading broadcast next tokens");
-        synchronize();
+        if (hi < cfg.n_layer) synchronize_blocking("waiting for peer token broadcast");
+        else synchronize();
     } else if (gpu_sampled) {
         nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, size_t(n) * sizeof(int),
                                         cudaMemcpyDeviceToHost, s()), "reading next tokens");

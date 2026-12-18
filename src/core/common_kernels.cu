@@ -142,6 +142,34 @@ __global__ void argmax_k(const float * x, int n, int * out) {
     }
     if (threadIdx.x == 0) *out = bi[0];
 }
+
+__global__ void argmax_finite_k(const float * x, int n, int * out) {
+    __shared__ float bv[1024];
+    __shared__ int bi[1024];
+    x += size_t(blockIdx.x) * n; out += blockIdx.x;
+    float v = -INFINITY;
+    int idx = -1;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float xi = x[i];
+        if (isfinite(xi) && (idx < 0 || xi > v || (xi == v && i < idx))) {
+            v = xi;
+            idx = i;
+        }
+    }
+    bv[threadIdx.x] = v; bi[threadIdx.x] = idx;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s; s >>= 1) {
+        if (threadIdx.x < s) {
+            const float o = bv[threadIdx.x + s];
+            const int oi = bi[threadIdx.x + s];
+            if (oi >= 0 && (bi[threadIdx.x] < 0 || o > bv[threadIdx.x] || (o == bv[threadIdx.x] && oi < bi[threadIdx.x]))) {
+                bv[threadIdx.x] = o; bi[threadIdx.x] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *out = bi[0];
+}
 }  // namespace
 
 void mv_f32(const float * w, const float * x, float * y, int rows, int cols, int n, cudaStream_t s) {
@@ -188,6 +216,11 @@ void argmax(const float * x, int n, int * out, cudaStream_t s) {
 }
 void argmax_rows(const float * x, int n, int rows, int * out, cudaStream_t s) {
     argmax_k<<<rows, 1024, 0, s>>>(x, n, out);
+    check_launch("common kernel: ");
+}
+void argmax_finite_rows(const float * x, int n, int rows, int * out, cudaStream_t s) {
+    if (rows <= 0 || n <= 0) return;
+    argmax_finite_k<<<rows, 1024, 0, s>>>(x, n, out);
     check_launch("common kernel: ");
 }
 }  // namespace tqllm_cuda::common

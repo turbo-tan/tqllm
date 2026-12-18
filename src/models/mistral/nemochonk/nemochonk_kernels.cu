@@ -3,11 +3,18 @@
 
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 namespace tqllm::nemochonk_cuda {
 namespace {
 
 using tqllm_cuda::common::block_sum;
+
+void check_launch(const char * what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("nemochonk: ") + what + ": " + cudaGetErrorString(e));
+}
 
 __device__ __forceinline__ float clamped_relu_sqr_dev(float x, float clamp_scale) {
     if (x <= 0.0f) return 0.0f;
@@ -117,12 +124,6 @@ __global__ void clamped_relu_sqr_bf16_to_half_k(const __nv_bfloat16 * __restrict
     out[i] = __float2half(v);
 }
 
-__global__ void f32_to_bf16_k(const float * __restrict__ src, __nv_bfloat16 * __restrict__ dst, int count) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    dst[i] = __float2bfloat16_rn(src[i]);
-}
-
 __global__ void scatter_rows_bf16_k(const __nv_bfloat16 * __restrict__ src, const int * __restrict__ dst_idx,
                                     __nv_bfloat16 * __restrict__ dst, int count, int width) {
     const int r = blockIdx.y;
@@ -164,51 +165,7 @@ void launch_split_n(const float * src, const SplitPlan<N> & plan, int n, cudaStr
     const int threads = 256;
     const dim3 grid((stride + threads - 1) / threads, n);
     split_n_f32_k<N><<<grid, threads, 0, s>>>(src, plan, n);
-}
-
-__device__ __forceinline__ bool finite_better(float av, int ai, float bv, int bi) {
-    if (ai < 0) return false;
-    if (bi < 0) return true;
-    return av > bv || (av == bv && ai < bi);
-}
-
-// Finite-aware rowwise argmax: ignores NaN and +/-Inf, returns -1 if no finite value exists.
-__global__ void argmax_finite_rows_k(const float * __restrict__ scores, int vocab, int * __restrict__ out_ids) {
-    const float * row = scores + size_t(blockIdx.x) * size_t(vocab);
-    float best_v = -INFINITY;
-    int best_i = -1;
-    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
-        const float v = row[i];
-        if (isfinite(v) && finite_better(v, i, best_v, best_i)) {
-            best_v = v;
-            best_i = i;
-        }
-    }
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int n_warps = blockDim.x >> 5;
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
-        const int oi = __shfl_down_sync(0xffffffffu, best_i, off);
-        if (finite_better(ov, oi, best_v, best_i)) {
-            best_v = ov;
-            best_i = oi;
-        }
-    }
-    __shared__ float wv[32];
-    __shared__ int wi[32];
-    if (lane == 0) { wv[warp] = best_v; wi[warp] = best_i; }
-    __syncthreads();
-    if (warp == 0) {
-        float bv = (lane < n_warps) ? wv[lane] : -INFINITY;
-        int bi = (lane < n_warps) ? wi[lane] : -1;
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
-            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
-            if (finite_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
-        }
-        if (lane == 0) out_ids[blockIdx.x] = bi;
-    }
+    check_launch("split_n_f32");
 }
 
 template <typename T>
@@ -261,6 +218,7 @@ void hc_init_streams(const float * emb, float * streams, int hc_mult, int hidden
     const int threads = 256;
     const int blocks = (total + threads - 1) / threads;
     hc_init_streams_k<<<blocks, threads, 0, s>>>(emb, streams, hc_mult, hidden, n);
+    check_launch("hc_init_streams");
 }
 
 void hc_read_rmsnorm(const float * streams, const float * w_read, const float * norm_w,
@@ -268,6 +226,7 @@ void hc_read_rmsnorm(const float * streams, const float * w_read, const float * 
     if (n <= 0 || hidden <= 0) return;
     const int threads = (hidden >= 512) ? 256 : 128;
     hc_read_rmsnorm_k<<<n, threads, 0, s>>>(streams, w_read, norm_w, out_f32, out_h, hidden, eps);
+    check_launch("hc_read_rmsnorm");
 }
 
 void hc_write_inplace(float * streams, const float * update, const float * mix, const float * w_write,
@@ -277,6 +236,7 @@ void hc_write_inplace(float * streams, const float * update, const float * mix, 
     const int threads = 256;
     const int blocks = (total + threads - 1) / threads;
     hc_write_inplace_k<<<blocks, threads, 0, s>>>(streams, update, mix, w_write, hidden, n);
+    check_launch("hc_write_inplace");
 }
 
 void layernorm_f32(const float * x, const float * w, const float * b,
@@ -284,6 +244,7 @@ void layernorm_f32(const float * x, const float * w, const float * b,
     if (n <= 0 || dim <= 0) return;
     const int threads = (dim >= 512) ? 256 : 128;
     layernorm_f32_k<<<n, threads, 0, s>>>(x, w, b, out_f32, out_h, dim, eps);
+    check_launch("layernorm_f32");
 }
 
 void clamped_relu_sqr_f32(const float * in, float * out_f32, __half * out_h,
@@ -292,6 +253,7 @@ void clamped_relu_sqr_f32(const float * in, float * out_f32, __half * out_h,
     const int threads = 256;
     const int blocks = (count + threads - 1) / threads;
     clamped_relu_sqr_f32_k<<<blocks, threads, 0, s>>>(in, out_f32, out_h, count, clamp_scale);
+    check_launch("clamped_relu_sqr_f32");
 }
 
 void clamped_relu_sqr_bf16_to_half(const __nv_bfloat16 * in, __half * out,
@@ -300,13 +262,7 @@ void clamped_relu_sqr_bf16_to_half(const __nv_bfloat16 * in, __half * out,
     const int threads = 256;
     const int blocks = (count + threads - 1) / threads;
     clamped_relu_sqr_bf16_to_half_k<<<blocks, threads, 0, s>>>(in, out, count, clamp_scale);
-}
-
-void f32_to_bf16(const float * src, __nv_bfloat16 * dst, int count, cudaStream_t s) {
-    if (count <= 0) return;
-    const int threads = 256;
-    const int blocks = (count + threads - 1) / threads;
-    f32_to_bf16_k<<<blocks, threads, 0, s>>>(src, dst, count);
+    check_launch("clamped_relu_sqr_bf16_to_half");
 }
 
 void scatter_rows_bf16(const __nv_bfloat16 * src, const int * dst_idx, __nv_bfloat16 * dst,
@@ -315,6 +271,7 @@ void scatter_rows_bf16(const __nv_bfloat16 * src, const int * dst_idx, __nv_bflo
     const int threads = 256;
     const dim3 grid((width + threads - 1) / threads, count);
     scatter_rows_bf16_k<<<grid, threads, 0, s>>>(src, dst_idx, dst, count, width);
+    check_launch("scatter_rows_bf16");
 }
 
 void split_2_f32(const float * src, float * d0, int w0, float * d1, int w1, int n, cudaStream_t s) {
@@ -336,12 +293,6 @@ void split_6_f32(const float * src, float * d0, int w0, float * d1, int w1, floa
     launch_split_n(src, p, n, s);
 }
 
-void argmax_finite_rows(const float * scores, int vocab, int n, int * out_ids, cudaStream_t s) {
-    if (n <= 0 || vocab <= 0) return;
-    const int threads = (vocab >= 256) ? 256 : 128;
-    argmax_finite_rows_k<<<n, threads, 0, s>>>(scores, vocab, out_ids);
-}
-
 void moe_combine_rmsnorm_bf16(const __nv_bfloat16 * routed_lat, const float * weights, const float * norm_w,
                               float * out_f32, __half * out_h, int top_k, int latent_dim, float eps,
                               int n, cudaStream_t s) {
@@ -349,6 +300,7 @@ void moe_combine_rmsnorm_bf16(const __nv_bfloat16 * routed_lat, const float * we
     const int threads = (latent_dim >= 512) ? 256 : 128;
     moe_combine_rmsnorm_k<__nv_bfloat16><<<n, threads, 0, s>>>(routed_lat, weights, norm_w, out_f32, out_h,
                                                                top_k, latent_dim, eps);
+    check_launch("moe_combine_rmsnorm_bf16");
 }
 
 void moe_combine_rmsnorm_f32(const float * routed_lat, const float * weights, const float * norm_w,
@@ -358,6 +310,7 @@ void moe_combine_rmsnorm_f32(const float * routed_lat, const float * weights, co
     const int threads = (latent_dim >= 512) ? 256 : 128;
     moe_combine_rmsnorm_k<float><<<n, threads, 0, s>>>(routed_lat, weights, norm_w, out_f32, out_h,
                                                        top_k, latent_dim, eps);
+    check_launch("moe_combine_rmsnorm_f32");
 }
 
 }  // namespace tqllm::nemochonk_cuda

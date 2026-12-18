@@ -326,7 +326,13 @@ __global__ void route_sigmoid_topk_k(const float * __restrict__ logits, const fl
                 if (route_better_gen(ov, oi, bv, bi)) { bv = ov; bi = oi; }
             }
             if (lane == 0) {
-                const int chosen = (bi >= 0 && bi < n_expert) ? bi : 0;
+                int chosen = (bi >= 0 && bi < n_expert && !s_picked[bi]) ? bi : -1;
+                if (chosen < 0) {
+                    for (int e = 0; e < n_expert; ++e) {
+                        if (!s_picked[e]) { chosen = e; break; }
+                    }
+                }
+                if (chosen < 0) chosen = 0;
                 picked_ids[k] = chosen;
                 picked_probs[k] = s_probs[chosen];
                 s_picked[chosen] = 1;

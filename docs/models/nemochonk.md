@@ -15,9 +15,9 @@ NemoChonk is Mistral's hybrid linear-recurrent + sparse-attention Latent Shortcu
 - **3-stream Wide Residual**: weighted read + RMSNorm, diagonal retention write (`mix @ S + w_write * update`).
 - **Tekken v15 tokenizer (`tekken-num3`)**: 262,144 vocab with right-to-left 3-digit grouping and Mistral special tokens (`[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`).
 
-## Supported checkpoint formats
+## Checkpoint formats
 
-All three lossless / standard formats load directly in the same engine:
+All three lossless / standard formats are wired into the engine (verified on synthetic parity fixtures; full 95B release coherence gate pending):
 
 1. **Official Mistral HF consolidated folder** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 63.3 GB): pass the folder path directly to `tqserve` or `nemochonk-ref` (`params.json` + `tekken.json` + `consolidated-*.safetensors`). Routed MXFP4 experts stay compressed and are repacked lazily per expert from Mistral interleaved nibbles to `GGML_MXFP4` split-half.
 2. **Maya-L lossless GGUF** (`peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF`): raw Megatron tensor layout (`layers.0..71.*`), normalized automatically on load.
