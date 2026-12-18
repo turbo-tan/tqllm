@@ -1,5 +1,6 @@
 #include "pplx_embed.hpp"
 
+#include "device_caps.hpp"
 #include "fp8_gemm.cuh"
 #include "gguf.hpp"
 #include "tqsense.hpp"
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1064,21 +1066,24 @@ private:
         // Pack ids, spans, cu_seqlens, per-token local positions, short/long segment ids, and bidir attention tiles in one H2D copy.
         std::vector<tqllm_cuda::BidirAttnTile> h_tiles;
         std::vector<int> h_short, h_long;
-        const int g_attn = nh_ / nkv_;
-        h_tiles.reserve(size_t(nsegs) + (T * size_t(g_attn)) / tqllm_cuda::kBidirAttnTileRows);
+        const int g_attn = nh_ / nkv_, tile_rows = tqllm_cuda::bidir_attn_tile_rows();
+        // segments over 64 tokens take the chunked GDN (m16n8 tensor cores); without them (Volta) every segment takes the
+        // sequential FP32 kernel, which runs any length
+        const size_t seq_gdn_max = tqllm::has_mma_m16n8() ? 64 : SIZE_MAX;
+        h_tiles.reserve(size_t(nsegs) + (T * size_t(g_attn)) / tile_rows);
         for (int i = 0; i < nsegs; ++i) {
             const int s0 = int(off[i]), slen = int(off[i + 1] - off[i]);
-            if (slen <= 64) h_short.push_back(i);
+            if (size_t(slen) <= seq_gdn_max) h_short.push_back(i);
             else h_long.push_back(i);
             const int rows = slen * g_attn;
-            for (int r0 = 0; r0 < rows; r0 += tqllm_cuda::kBidirAttnTileRows)
+            for (int r0 = 0; r0 < rows; r0 += tile_rows)
                 h_tiles.push_back({s0, slen, r0});
         }
         const int ntiles = int(h_tiles.size()), nshort = int(h_short.size()), nlong = int(h_long.size());
         const size_t meta_u32 = T + 2 * m + size_t(nsegs + 1) + T + size_t(nshort + nlong) + size_t(ntiles) * 3;
         const size_t meta_cap = Tc + 2 * mc + std::max<size_t>(size_t(nsegs + 1), 4096) + Tc +
                                 std::max<size_t>(size_t(nsegs), 4096) +
-                                std::max<size_t>(size_t(ntiles), Tc * size_t(g_attn) / tqllm_cuda::kBidirAttnTileRows + 4096) * 3;
+                                std::max<size_t>(size_t(ntiles), Tc * size_t(g_attn) / tile_rows + 4096) * 3;
         uint32_t * meta_dev = reinterpret_cast<uint32_t *>(ids_.get(meta_cap));
         std::vector<uint32_t> hmeta(meta_u32);
         size_t sp = T;
@@ -1413,7 +1418,15 @@ void pplx_gdn_chunked_varlen(const void * qkv, const void * a0, const void * b0,
                              void * y, int kheads, int vheads, int dk, int dv, bool tiled) {
     if (dk != 128 || dv % gdn_chunk::DV_TILE != 0)
         throw std::invalid_argument("pplx_gdn_chunked_varlen: requires dk == 128 and dv % 64 == 0");
-    // Exercise the BF16-smem chunked WY kernel across all segments in the unit test
+    // Exercise the BF16-smem chunked WY kernel across all segments in the unit test; without m16n8 tensor cores (Volta)
+    // the sequential kernel the fast path runs there instead
+    if (!tqllm::has_mma_m16n8()) {
+        k_gdn_seq_varlen<__nv_bfloat16><<<dim3(unsigned(num_segs * vheads), unsigned(dv / 32)), 128, 0, 0>>>(
+            static_cast<const __nv_bfloat16 *>(qkv), static_cast<const __nv_bfloat16 *>(a0),
+            static_cast<const __nv_bfloat16 *>(b0), ab_stride, neg_a, dt_bias, cu_seqlens, nullptr,
+            static_cast<__nv_bfloat16 *>(y), kheads, vheads, dv, tiled);
+        return;
+    }
     const dim3 grid(unsigned(num_segs * vheads), unsigned(dv / gdn_chunk::DV_TILE));
     k_gdn_chunked_varlen_bf16<__nv_bfloat16><<<grid, gdn_chunk::NW * 32, gdn_chunk::smem_bytes(), 0>>>(
         static_cast<const __nv_bfloat16 *>(qkv), static_cast<const __nv_bfloat16 *>(a0),

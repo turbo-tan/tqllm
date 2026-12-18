@@ -200,7 +200,8 @@ struct BidirAttnTile {
     int seg_len;
     int r0;
 };
-constexpr int kBidirAttnTileRows = 64;
+// query rows per tile on the current device (16 per warp of the block that fits its shared memory; Volta: its kernel's)
+int bidir_attn_tile_rows();
 void attention_mq256_prefill_bidir_varlen(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
                                           int v_stride, __nv_bfloat16 * y, const BidirAttnTile * tiles, int ntiles,
                                           int h, int kh, float scale, cudaStream_t);

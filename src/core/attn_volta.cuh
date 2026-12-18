@@ -30,5 +30,11 @@ void volta_mq_part(const __nv_bfloat16 * q, const void * kc, const void * vc, co
 // (bidirectional, contextual embedders). Any nq. kv: bf16 or tq3 (output in the rotated basis).
 void volta_prefill(const __nv_bfloat16 * q, const void * kc, const void * vc, __nv_bfloat16 * y, const int * dseq0, int nq,
                    int heads, int kvheads, float scale, bool causal, VoltaKv kv, cudaStream_t s);
+// The same kernel over packed segments (attention_mq256_prefill_bidir_varlen on Volta): BF16 K, V rows v_stride elements
+// apart; tiles holds ntiles x {seg_start, seg_len, r0} (BidirAttnTile), each tile volta_prefill_rows() query rows.
+int volta_prefill_rows();
+void volta_prefill_bidir_varlen(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, int v_stride,
+                                __nv_bfloat16 * y, const int * tiles, int ntiles, int heads, int kvheads, float scale,
+                                cudaStream_t s);
 
 }  // namespace tqllm_cuda

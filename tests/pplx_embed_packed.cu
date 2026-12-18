@@ -1,6 +1,8 @@
 // Packed and fused embedding kernels: unit tests against the per-segment reference kernels (no GGUF needed),
 // plus optional live packed-vs-single model check when TQLLM_PPLX_GGUF is set.
 #include "formats/weight/quant_kernels.cuh"
+#include "attn_route.hpp"
+#include "common.cuh"
 #include "device_caps.hpp"
 #include "models/qwen/qwen35/pplx_embed.hpp"
 #include "models/qwen/qwen35/qwen35_kernels.cuh"
@@ -16,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -201,17 +204,15 @@ void test_conv_and_gdn_varlen(bool tiled) {
         cudaFree(p);
 }
 
+// Varlen (packed, strided V) against per-segment attention_mq256_prefill_bidir, bit for bit, on the device's route and
+// on the routes of smaller GPUs: a 96 KB shared-memory limit (V100, fewer warps per block; 99 KB before 3.4 failed to
+// launch) and the Volta kernels (forced on newer GPUs; before 3.4 varlen ran the sm_80 kernel there, a trap on a V100).
 void test_bidir_attn_varlen() {
     const int nh = 16, nkv = 4, hd = 256, qd = nh * hd, kd = nkv * hd, R = 2 * qd + 2 * kd;
     const std::vector<int> lens = {1, 13, 35, 64, 150};
     std::vector<int> cu{0};
-    std::vector<tqllm_cuda::BidirAttnTile> tiles;
     const int g = nh / nkv;
-    for (int l : lens) {
-        const int s0 = cu.back();
-        cu.push_back(s0 + l);
-        for (int r0 = 0; r0 < l * g; r0 += tqllm_cuda::kBidirAttnTileRows) tiles.push_back({s0, l, r0});
-    }
+    for (int l : lens) cu.push_back(cu.back() + l);
     const int T = cu.back();
     std::mt19937 rng(99);
     std::normal_distribution<float> nd(0.f, 0.4f);
@@ -229,30 +230,54 @@ void test_bidir_attn_varlen() {
     tqllm_cuda::BidirAttnTile *dtiles;
     cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dk, hk.size() * 2); cudaMalloc(&dv, hv.size() * 2);
     cudaMalloc(&dbig, hbig.size() * 2); cudaMalloc(&dy_ref, hq.size() * 2); cudaMalloc(&dy_var, hq.size() * 2);
-    cudaMalloc(&done, 4); cudaMalloc(&dtiles, tiles.size() * sizeof(tqllm_cuda::BidirAttnTile));
+    const size_t max_tiles = size_t(T) * g;  // tiles of at least one row
+    cudaMalloc(&done, 4); cudaMalloc(&dtiles, max_tiles * sizeof(tqllm_cuda::BidirAttnTile));
     const int one = 1;
     cudaMemcpy(done, &one, 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dv, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dbig, hbig.data(), hbig.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dtiles, tiles.data(), tiles.size() * sizeof(tqllm_cuda::BidirAttnTile), cudaMemcpyHostToDevice);
 
     const float scale = 1.f / std::sqrt(float(hd));
-    for (size_t i = 0; i < lens.size(); ++i) {
-        const size_t o = size_t(cu[i]);
-        tqllm_cuda::attention_mq256_prefill_bidir(dq + o * qd, dk + o * kd, dv + o * kd, dy_ref + o * qd, done, lens[i], nh, nkv, scale, 0);
-    }
-    tqllm_cuda::attention_mq256_prefill_bidir_varlen(dq, dk, dbig + 2 * qd + kd, R, dy_var, dtiles, int(tiles.size()), nh, nkv, scale, 0);
-    check(cudaDeviceSynchronize() == cudaSuccess, "bidir_attn_varlen CUDA sync");
+    // route: "device" as found, "96 KB" a V100's opt-in shared memory limit, "volta" the Volta kernels
+    for (const char * route : {"device", "96 KB", "volta"}) {
+        const bool volta = !std::strcmp(route, "volta");
+        if (volta) tqllm_dev::attn_volta_override() = 1;
+        // the per-segment reference on the device's route (Volta: the Volta kernel); the launchers fix their block shape
+        // on first use, so it never runs under the limit
+        for (size_t i = 0; i < lens.size(); ++i) {
+            const size_t o = size_t(cu[i]);
+            tqllm_cuda::attention_mq256_prefill_bidir(dq + o * qd, dk + o * kd, dv + o * kd, dy_ref + o * qd, done, lens[i], nh, nkv, scale, 0);
+        }
+        if (!std::strcmp(route, "96 KB")) tqllm_dev::smem_optin_override() = 96 * 1024;
+        std::vector<tqllm_cuda::BidirAttnTile> tiles;
+        const int rows_per_tile = tqllm_cuda::bidir_attn_tile_rows();
+        for (size_t i = 0; i < lens.size(); ++i)
+            for (int r0 = 0; r0 < lens[i] * g; r0 += rows_per_tile) tiles.push_back({cu[i], lens[i], r0});
+        cudaMemcpy(dtiles, tiles.data(), tiles.size() * sizeof(tqllm_cuda::BidirAttnTile), cudaMemcpyHostToDevice);
+        cudaMemset(dy_var, 0xff, hq.size() * 2);
+        bool launched = true;
+        try {
+            tqllm_cuda::attention_mq256_prefill_bidir_varlen(dq, dk, dbig + 2 * qd + kd, R, dy_var, dtiles, int(tiles.size()), nh, nkv, scale, 0);
+        } catch (const std::exception & e) {
+            std::printf("bidir_attn_varlen [%s]: %s\n", route, e.what());
+            launched = false;
+        }
+        const bool synced = cudaDeviceSynchronize() == cudaSuccess;
+        tqllm_dev::smem_optin_override() = 0;
+        tqllm_dev::attn_volta_override() = -1;
+        check(launched && synced, "bidir_attn_varlen launches and syncs");
+        if (!synced) break;  // a trapped kernel leaves the context unusable
 
-    std::vector<uint16_t> a(hq.size()), b(hq.size());
-    cudaMemcpy(a.data(), dy_ref, a.size() * 2, cudaMemcpyDeviceToHost);
-    cudaMemcpy(b.data(), dy_var, b.size() * 2, cudaMemcpyDeviceToHost);
-    size_t diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) diff += a[i] != b[i];
-    std::printf("bidir_attn_varlen (strided V): %zu diffs / %zu\n", diff, a.size());
-    check(diff == 0, "attention_mq256_prefill_bidir_varlen bit-identical to per-segment");
+        std::vector<uint16_t> a(hq.size()), b(hq.size());
+        cudaMemcpy(a.data(), dy_ref, a.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(b.data(), dy_var, b.size() * 2, cudaMemcpyDeviceToHost);
+        size_t diff = 0;
+        for (size_t i = 0; i < a.size(); ++i) diff += a[i] != b[i];
+        std::printf("bidir_attn_varlen [%s, %d rows per tile] (strided V): %zu diffs / %zu\n", route, rows_per_tile, diff, a.size());
+        check(diff == 0, "attention_mq256_prefill_bidir_varlen bit-identical to per-segment");
+    }
 
     for (void * p : {static_cast<void *>(dq), static_cast<void *>(dk), static_cast<void *>(dv),
                      static_cast<void *>(dbig), static_cast<void *>(dy_ref), static_cast<void *>(dy_var),
@@ -285,7 +310,7 @@ void test_model_packed_vs_single() {
 }  // namespace
 
 int main() {
-    tqllm::skip_test_without_mma("pplx-embed-packed");
+    // no skip on Volta: the fast embedding path runs there (Volta attention kernels, sequential GDN)
     test_q8_vec();
     test_add_rms();
     test_conv_and_gdn_varlen(false);
