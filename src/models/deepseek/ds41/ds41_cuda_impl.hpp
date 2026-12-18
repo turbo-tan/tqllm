@@ -219,6 +219,13 @@ struct Ds41PrefillBorrow {
     bool release_work_after = false;
 };
 
+struct Ds41PipeStreamFree {
+    void operator()(cudaStream_t s) const { if (s) (void)cudaStreamDestroy(s); }
+};
+struct Ds41PipeEventFree {
+    void operator()(cudaEvent_t e) const { if (e) (void)cudaEventDestroy(e); }
+};
+
 struct Ds41SuperPrefillWork {
     struct PageableFree {
         void operator()(void *p) const noexcept { std::free(p); }
@@ -227,18 +234,26 @@ struct Ds41SuperPrefillWork {
     int win_cap = 0;
     int cand_stride = 0;
     bool use_down_b = false;
+    bool h_bf16 = false;
+    bool pipe_ready = false;
+    int pipe_stripe_toks = 0;
+    size_t pipe_slot_bytes = 0;
     std::vector<Ds41Allocation> dev_owned;
     // Large multi-GB super-window activation/metadata buffers stay pageable so long-context prefills
-    // never mlock multi-GB slabs on top of HostExpertTier and starve the OS; only pinned_ids stays pinned.
+    // never mlock multi-GB slabs on top of HostExpertTier and starve the OS; only pinned_ids + small pipe_pin stay pinned.
     std::unique_ptr<uint8_t[], PageableFree> host_slab;
     Ds41HostAllocation pinned_ids_slab;
+    Ds41HostAllocation pipe_pin_slab[2];
 
     __half *whole_xh = nullptr;
     float *whole_y = nullptr;
     float *whole_weights = nullptr;
     __nv_bfloat16 *whole_down_b = nullptr;
+    __nv_bfloat16 *dev_h_in = nullptr;
+    __nv_bfloat16 *dev_h_out = nullptr;
 
     float *h_host = nullptr;
+    __nv_bfloat16 *h_bf16_host = nullptr;
     float *pre_host = nullptr;
     float *post_host = nullptr;
     float *comb_host = nullptr;
@@ -246,6 +261,15 @@ struct Ds41SuperPrefillWork {
     int *tk_counts_host = nullptr;
     int *tk_ids_host = nullptr;
     uint8_t *cand_host = nullptr;
+    uint8_t *pipe_pin[2]{};
+
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, Ds41PipeEventFree> pipe_ev_in_done, pipe_ev_in_free,
+        pipe_ev_out_ready, pipe_ev_s[2];
+    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, Ds41PipeStreamFree> pipe_stream;
+
+    ~Ds41SuperPrefillWork() {
+        if (pipe_stream) (void)cudaStreamSynchronize(pipe_stream.get());
+    }
 };
 
 struct Ds41ResSlotCache {
