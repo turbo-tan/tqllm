@@ -181,6 +181,105 @@ __global__ void scatter_rows_bf16_k(const __nv_bfloat16 * __restrict__ src, cons
     dst[size_t(out_r) * size_t(width) + d] = src[size_t(r) * size_t(width) + d];
 }
 
+__global__ void split_2_f32_k(const float * __restrict__ src, float * __restrict__ d0, int w0,
+                              float * __restrict__ d1, int w1, int n) {
+    const int stride = w0 + w1;
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n || i >= stride) return;
+    const float v = src[size_t(t) * size_t(stride) + size_t(i)];
+    if (i < w0) d0[size_t(t) * size_t(w0) + size_t(i)] = v;
+    else d1[size_t(t) * size_t(w1) + size_t(i - w0)] = v;
+}
+
+__global__ void split_5_f32_k(const float * __restrict__ src,
+                              float * __restrict__ d0, int w0, float * __restrict__ d1, int w1,
+                              float * __restrict__ d2, int w2, float * __restrict__ d3, int w3,
+                              float * __restrict__ d4, int w4, int n) {
+    const int o1 = w0, o2 = o1 + w1, o3 = o2 + w2, o4 = o3 + w3, stride = o4 + w4;
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n || i >= stride) return;
+    const float v = src[size_t(t) * size_t(stride) + size_t(i)];
+    if (i < o1) d0[size_t(t) * size_t(w0) + size_t(i)] = v;
+    else if (i < o2) d1[size_t(t) * size_t(w1) + size_t(i - o1)] = v;
+    else if (i < o3) d2[size_t(t) * size_t(w2) + size_t(i - o2)] = v;
+    else if (i < o4) d3[size_t(t) * size_t(w3) + size_t(i - o3)] = v;
+    else d4[size_t(t) * size_t(w4) + size_t(i - o4)] = v;
+}
+
+__global__ void split_6_f32_k(const float * __restrict__ src,
+                              float * __restrict__ d0, int w0, float * __restrict__ d1, int w1,
+                              float * __restrict__ d2, int w2, float * __restrict__ d3, int w3,
+                              float * __restrict__ d4, int w4, float * __restrict__ d5, int w5, int n) {
+    const int o1 = w0, o2 = o1 + w1, o3 = o2 + w2, o4 = o3 + w3, o5 = o4 + w4, stride = o5 + w5;
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n || i >= stride) return;
+    const float v = src[size_t(t) * size_t(stride) + size_t(i)];
+    if (i < o1) d0[size_t(t) * size_t(w0) + size_t(i)] = v;
+    else if (i < o2) d1[size_t(t) * size_t(w1) + size_t(i - o1)] = v;
+    else if (i < o3) d2[size_t(t) * size_t(w2) + size_t(i - o2)] = v;
+    else if (i < o4) d3[size_t(t) * size_t(w3) + size_t(i - o3)] = v;
+    else if (i < o5) d4[size_t(t) * size_t(w4) + size_t(i - o4)] = v;
+    else d5[size_t(t) * size_t(w5) + size_t(i - o5)] = v;
+}
+
+// Grid: (2 * n), where blockIdx.x == 2*t handles e[t] -> [0..H-1] and 2*t+1 handles h[t] -> [H..2H-1].
+__global__ void rmsnorm_concat_f32_k(const float * __restrict__ e, const float * __restrict__ norm_e,
+                                     const float * __restrict__ h, const float * __restrict__ norm_h,
+                                     float * __restrict__ out_f32, __half * __restrict__ out_h,
+                                     int hidden, float eps) {
+    const int t = blockIdx.x >> 1;
+    const int side = blockIdx.x & 1;
+    const float * src = (side == 0 ? e : h) + size_t(t) * size_t(hidden);
+    const float * nw = (side == 0 ? norm_e : norm_h);
+    const size_t dst_off = size_t(t) * size_t(2 * hidden) + size_t(side) * size_t(hidden);
+    float * yf = out_f32 + dst_off;
+    __half * yh = out_h ? (out_h + dst_off) : nullptr;
+
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
+        const float v = src[d];
+        ss += v * v;
+    }
+    __shared__ float smem[32];
+    const float inv = rsqrtf(block_sum(ss, smem) / float(hidden) + eps);
+    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
+        const float v = src[d] * inv * nw[d];
+        yf[d] = v;
+        if (yh) yh[d] = __float2half(v);
+    }
+}
+
+__global__ void add_rmsnorm_f32_k(const float * __restrict__ a, const float * __restrict__ b,
+                                  const float * __restrict__ norm_w,
+                                  float * __restrict__ sum_out, float * __restrict__ norm_f32,
+                                  __half * __restrict__ norm_h, int hidden, float eps) {
+    const int t = blockIdx.x;
+    const size_t off = size_t(t) * size_t(hidden);
+    const float * at = a + off;
+    const float * bt = b + off;
+    float * st = sum_out ? (sum_out + off) : nullptr;
+    float * nf = norm_f32 + off;
+    __half * nh = norm_h ? (norm_h + off) : nullptr;
+
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
+        const float v = at[d] + bt[d];
+        if (st) st[d] = v;
+        nf[d] = v;
+        ss += v * v;
+    }
+    __shared__ float smem[32];
+    const float inv = rsqrtf(block_sum(ss, smem) / float(hidden) + eps);
+    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
+        const float v = nf[d] * inv * norm_w[d];
+        nf[d] = v;
+        if (nh) nh[d] = __float2half(v);
+    }
+}
+
 // Single-block-per-token exact top-K router (handles up to 2048 experts, typical E = 512, K = 10).
 __global__ void router_topk_k(const float * __restrict__ logits, const float * __restrict__ bias,
                               int * __restrict__ top_ids, float * __restrict__ top_weights,
@@ -378,6 +477,47 @@ void scatter_rows_bf16(const __nv_bfloat16 * src, const int * dst_idx, __nv_bflo
     const int threads = 256;
     const dim3 grid((width + threads - 1) / threads, count);
     scatter_rows_bf16_k<<<grid, threads, 0, s>>>(src, dst_idx, dst, count, width);
+}
+
+void split_2_f32(const float * src, float * d0, int w0, float * d1, int w1, int n, cudaStream_t s) {
+    const int stride = w0 + w1;
+    if (n <= 0 || stride <= 0) return;
+    const int threads = 256;
+    const dim3 grid((stride + threads - 1) / threads, n);
+    split_2_f32_k<<<grid, threads, 0, s>>>(src, d0, w0, d1, w1, n);
+}
+
+void split_5_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2,
+                 float * d3, int w3, float * d4, int w4, int n, cudaStream_t s) {
+    const int stride = w0 + w1 + w2 + w3 + w4;
+    if (n <= 0 || stride <= 0) return;
+    const int threads = 256;
+    const dim3 grid((stride + threads - 1) / threads, n);
+    split_5_f32_k<<<grid, threads, 0, s>>>(src, d0, w0, d1, w1, d2, w2, d3, w3, d4, w4, n);
+}
+
+void split_6_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2,
+                 float * d3, int w3, float * d4, int w4, float * d5, int w5, int n, cudaStream_t s) {
+    const int stride = w0 + w1 + w2 + w3 + w4 + w5;
+    if (n <= 0 || stride <= 0) return;
+    const int threads = 256;
+    const dim3 grid((stride + threads - 1) / threads, n);
+    split_6_f32_k<<<grid, threads, 0, s>>>(src, d0, w0, d1, w1, d2, w2, d3, w3, d4, w4, d5, w5, n);
+}
+
+void rmsnorm_concat_f32(const float * e, const float * norm_e, const float * h, const float * norm_h,
+                        float * out_f32, __half * out_h, int hidden, float eps, int n, cudaStream_t s) {
+    if (n <= 0 || hidden <= 0) return;
+    const int threads = (hidden >= 512) ? 256 : 128;
+    rmsnorm_concat_f32_k<<<2 * n, threads, 0, s>>>(e, norm_e, h, norm_h, out_f32, out_h, hidden, eps);
+}
+
+void add_rmsnorm_f32(const float * a, const float * b, const float * norm_w,
+                     float * sum_out, float * norm_f32, __half * norm_h,
+                     int hidden, float eps, int n, cudaStream_t s) {
+    if (n <= 0 || hidden <= 0) return;
+    const int threads = (hidden >= 512) ? 256 : 128;
+    add_rmsnorm_f32_k<<<n, threads, 0, s>>>(a, b, norm_w, sum_out, norm_f32, norm_h, hidden, eps);
 }
 
 void router_topk(const float * logits, const float * bias, int * top_ids, float * top_weights,

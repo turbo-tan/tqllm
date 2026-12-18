@@ -44,6 +44,23 @@ void add_f32(const float * a, const float * b, float * out, int count, cudaStrea
 void scatter_rows_bf16(const __nv_bfloat16 * src, const int * dst_idx, __nv_bfloat16 * dst,
                        int count, int width, cudaStream_t s);
 
+// Unpack row-fused projection outputs [n, sum(w_i)] into separate contiguous buffers [n, w_i] (for n > 1).
+void split_2_f32(const float * src, float * d0, int w0, float * d1, int w1, int n, cudaStream_t s);
+void split_5_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2,
+                 float * d3, int w3, float * d4, int w4, int n, cudaStream_t s);
+void split_6_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2,
+                 float * d3, int w3, float * d4, int w4, float * d5, int w5, int n, cudaStream_t s);
+
+// Fused MTP input preparation: out[t, 0..H-1] = rmsnorm(e[t], norm_e), out[t, H..2H-1] = rmsnorm(h[t], norm_h).
+void rmsnorm_concat_f32(const float * e, const float * norm_e, const float * h, const float * norm_h,
+                        float * out_f32, __half * out_h, int hidden, float eps, int n, cudaStream_t s);
+
+// Fused residual add + RMSNorm: sum_out[t] = a[t] + b[t]; norm_f32[t] = rmsnorm(sum_out[t], norm_w, eps).
+// sum_out may alias a or b (or be nullptr if only normalized output is needed).
+void add_rmsnorm_f32(const float * a, const float * b, const float * norm_w,
+                     float * sum_out, float * norm_f32, __half * norm_h,
+                     int hidden, float eps, int n, cudaStream_t s);
+
 // NemoChonk router: sigmoid(logits) + bias (score or logit space) -> top-K + optional renorm * routed_scale.
 void router_topk(const float * logits, const float * bias, int * top_ids, float * top_weights,
                  int n_expert, int top_k, bool norm_weights, float routed_scale,

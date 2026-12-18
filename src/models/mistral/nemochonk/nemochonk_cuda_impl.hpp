@@ -76,8 +76,10 @@ struct NemoChonkLayer {
     const float * hc_attn_write = nullptr;
     const float * hc_attn_mix = nullptr;
 
-    // Mixer projections (GDP or DSA-MQA)
+    // Mixer projections (GDP or DSA-MQA) + optional row-fused BF16/F16/F32 super-matrices (zero extra VRAM)
     Mat wq{}, wk{}, wv{}, wo{};
+    Mat gdp_fused{};  // [q_dim + k_dim + v_dim + inner + H_gdp + R*H_gdp, hidden]
+    Mat dsa_fused{};  // [n_head*D + D + D + idx_dim + idx_n_head, hidden]
 
     // GDP weights
     Mat wg{}, w_alpha{}, w_beta{};
@@ -108,6 +110,7 @@ struct NemoChonkLayer {
     Mat router{};
     const float * router_bias = nullptr;
     Mat latent_down{}, latent_up{};
+    Mat moe_pre_fused{};  // [n_expert + latent_dim, hidden]
     const float * routed_norm = nullptr;
     Mat shared_up{}, shared_down{};
 
@@ -229,9 +232,10 @@ struct NemoChonkCuda final : Engine {
     struct EventFree { void operator()(cudaEvent_t ev) const { cudaEventDestroy(ev); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
     cudaStream_t s() const { return stream.get(); }
+    void synchronize_blocking(const char * what);
     bool drain_streams() noexcept;
 
     // Owned GPU / pinned-host allocations
@@ -310,6 +314,7 @@ struct NemoChonkCuda final : Engine {
     float * gdp_alpha = nullptr;
     float * gdp_beta = nullptr;
     float * gdp_out = nullptr;
+    float * gdp_fused_out = nullptr;
 
     // DSA scratch
     float * dsa_q = nullptr;
@@ -321,9 +326,19 @@ struct NemoChonkCuda final : Engine {
     float * dsa_ik = nullptr;
     float * dsa_iq = nullptr;
     float * dsa_iw = nullptr;
+    float * dsa_fused_out = nullptr;
     float * dsa_idx_scores = nullptr;  // [chunk, capacity] (allocated lazily if seq > top_k)
     size_t dsa_idx_scores_cap = 0;
     int * dsa_topk_ids = nullptr;      // [chunk, idx_top_k]
+
+    // MoE fused pre-projection + grouped GEMM + dedup maps
+    float * moe_pre_out = nullptr;     // [chunk, n_expert + latent_dim]
+    int * moe_slot_counts = nullptr;   // [n_expert]
+    int * moe_slot_groups = nullptr;   // [n_expert * chunk]
+    int * dmap_gu = nullptr;           // [kNemoChonkVerifyMax * K * kDedupStride]
+    int * dmap_dn = nullptr;           // [kNemoChonkVerifyMax * K * kDedupStride]
+    int * pinned_dmap_gu = nullptr;    // [n_local_moe * 2 * kNemoChonkVerifyMax * K * kDedupStride]
+    int * pinned_dmap_dn = nullptr;    // [n_local_moe * 2 * kNemoChonkVerifyMax * K * kDedupStride]
 
     // Quantized matmul & expert scratch
     __half * input_half = nullptr;
@@ -370,6 +385,12 @@ struct NemoChonkCuda final : Engine {
     void run_shared_expert(const NemoChonkLayer & w, int n, const __half * x_h);
     void project_2mat_experts(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
                               int n, int topk, __nv_bfloat16 * out_b);
+    void project_2mat_experts_gemm(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
+                                   int n, int topk, int n_slots, __nv_bfloat16 * out_b);
+    void project_2mat_experts_dedup(const Mat & u, const Mat & d, const __half * xh,
+                                    const std::vector<int> & slot_ids, const std::vector<int> & asg_ids,
+                                    int topk, int * h_gu, int * h_dn, int * h_slots, int * h_asg,
+                                    __nv_bfloat16 * out_b);
     void run_block_moe_decode(const NemoChonkLayer & w, int blk, int pos);
     void run_block_moe_batch(const NemoChonkLayer & w, int blk, int pos, int n, bool is_prefill, bool save_verify);
     void relay_streams(bool send, int n);

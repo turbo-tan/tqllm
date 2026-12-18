@@ -143,6 +143,16 @@ bool NemoChonkCuda::drain_streams() noexcept {
     return main_err == cudaSuccess && miss_err == cudaSuccess && drip_ok;
 }
 
+void NemoChonkCuda::synchronize_blocking(const char * what) {
+    nemochonk_check(cudaGetLastError(), what);
+    if (sync_ev) {
+        nemochonk_check(cudaEventRecord(sync_ev.get(), s()), what);
+        nemochonk_check(cudaEventSynchronize(sync_ev.get()), what);
+    } else {
+        nemochonk_check(cudaStreamSynchronize(s()), what);
+    }
+}
+
 NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_t ctx, LayerRange range,
                              std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                              size_t * planned_experts, size_t shared_host_avail)
@@ -163,6 +173,10 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     cudaEvent_t ev = nullptr;
     nemochonk_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "creating router CUDA event");
     route_ev.reset(ev);
+    cudaEvent_t sev = nullptr;
+    nemochonk_check(cudaEventCreateWithFlags(&sev, cudaEventBlockingSync | cudaEventDisableTiming),
+                    "creating blocking sync CUDA event");
+    sync_ev.reset(sev);
 
     cublasHandle_t new_blas = nullptr;
     if (cublasCreate(&new_blas) != CUBLAS_STATUS_SUCCESS)
@@ -236,6 +250,57 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         return m;
     };
 
+    struct FusedPart {
+        NemoChonkRole role;
+        bool reorder_hh = false;
+        int hh_block = 0;
+    };
+    auto try_load_fused = [&](int blk, std::initializer_list<FusedPart> parts) -> Mat {
+        uint32_t common_type = 0;
+        int common_cols = 0;
+        int total_rows = 0;
+        size_t total_bytes = 0;
+        bool first = true;
+        for (const auto & p : parts) {
+            const auto & t = g.tensors.at(nemochonk_tensor_name(cfg, blk, p.role));
+            if (t.type != GGML_BF16 && t.type != GGML_F16 && t.type != GGML_F32) return {};
+            const int cols = int(t.ne[0]);
+            const int rows = int(elements(t) / size_t(cols));
+            if (first) {
+                common_type = t.type;
+                common_cols = cols;
+                first = false;
+            } else if (t.type != common_type || cols != common_cols) {
+                return {};
+            }
+            total_rows += rows;
+            total_bytes += size_t(t.bytes);
+        }
+        std::vector<char> combined;
+        combined.reserve(total_bytes);
+        for (const auto & p : parts) {
+            const std::string name = nemochonk_tensor_name(cfg, blk, p.role);
+            const auto & t = g.tensors.at(name);
+            auto raw = g.read(t);
+            const int rows = int(elements(t) / size_t(common_cols));
+            if (p.reorder_hh && cfg.dialect == NemoChonkDialect::Maya) {
+                if (raw.size() % size_t(rows) != 0)
+                    throw std::runtime_error("nemochonk: non-uniform row stride during Householder reorder on " + name);
+                raw = nemochonk_reorder_householder_bytes(raw, raw.size() / size_t(rows),
+                                                          cfg.gdp_n_head, cfg.gdp_r, p.hh_block);
+            }
+            combined.insert(combined.end(), raw.begin(), raw.end());
+        }
+        if (common_type == GGML_F32) {
+            return {upload(combined.data(), combined.size()), GGML_F32, total_rows, common_cols, nullptr, nullptr};
+        }
+        const WeightFormat * fmt = weight_format(common_type);
+        if (!fmt) return {};
+        Mat m = fmt->load(combined, total_rows, common_cols, put, s());
+        if (!m.fmt || m.fmt->basis() != Basis::Plain) return {};
+        return m;
+    };
+
     if (lo == 0) {
         embedding.open(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::TokenEmbd));
     }
@@ -261,30 +326,49 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
 
         if (lc.is_gdp) {
             w.gdp_idx = gdp_count++;
-            w.wq = load_role_mat(blk, NemoChonkRole::AttnQ);
-            w.wk = load_role_mat(blk, NemoChonkRole::AttnK, /*reorder_hh=*/true, cfg.gdp_dk);
-            w.wv = load_role_mat(blk, NemoChonkRole::AttnV, /*reorder_hh=*/true, cfg.gdp_dv);
+            w.gdp_fused = try_load_fused(blk, {
+                {NemoChonkRole::AttnQ, false, 0},
+                {NemoChonkRole::AttnK, true, cfg.gdp_dk},
+                {NemoChonkRole::AttnV, true, cfg.gdp_dv},
+                {NemoChonkRole::AttnGate, false, 0},
+                {NemoChonkRole::SsmAlpha, false, 0},
+                {NemoChonkRole::SsmBeta, true, 1},
+            });
+            if (!w.gdp_fused.p) {
+                w.wq = load_role_mat(blk, NemoChonkRole::AttnQ);
+                w.wk = load_role_mat(blk, NemoChonkRole::AttnK, /*reorder_hh=*/true, cfg.gdp_dk);
+                w.wv = load_role_mat(blk, NemoChonkRole::AttnV, /*reorder_hh=*/true, cfg.gdp_dv);
+                w.wg = load_role_mat(blk, NemoChonkRole::AttnGate);
+                w.w_alpha = load_role_mat(blk, NemoChonkRole::SsmAlpha);
+                w.w_beta = load_role_mat(blk, NemoChonkRole::SsmBeta, /*reorder_hh=*/true, 1);
+            }
             w.wo = load_role_mat(blk, NemoChonkRole::AttnOut);
-            w.wg = load_role_mat(blk, NemoChonkRole::AttnGate);
-            w.w_alpha = load_role_mat(blk, NemoChonkRole::SsmAlpha);
-            w.w_beta = load_role_mat(blk, NemoChonkRole::SsmBeta, /*reorder_hh=*/true, 1);
             w.ssm_a = load_f32_vec(nemochonk_load_ssm_a(g, cfg, blk));
             w.dt_bias = load_role_vec(blk, NemoChonkRole::SsmDtBias);
             w.conv_w = load_f32_vec(nemochonk_load_conv1d(g, cfg, blk));
             w.ssm_norm = load_role_vec(blk, NemoChonkRole::SsmNorm);
         } else {
             w.attn_idx = attn_count++;
-            w.wq = load_role_mat(blk, NemoChonkRole::AttnQ);
-            w.wk = load_role_mat(blk, NemoChonkRole::AttnK);
-            w.wv = load_role_mat(blk, NemoChonkRole::AttnV);
+            w.dsa_fused = try_load_fused(blk, {
+                {NemoChonkRole::AttnQ, false, 0},
+                {NemoChonkRole::AttnK, false, 0},
+                {NemoChonkRole::AttnV, false, 0},
+                {NemoChonkRole::IdxAttnK, false, 0},
+                {NemoChonkRole::IdxProj, false, 0},
+            });
+            if (!w.dsa_fused.p) {
+                w.wq = load_role_mat(blk, NemoChonkRole::AttnQ);
+                w.wk = load_role_mat(blk, NemoChonkRole::AttnK);
+                w.wv = load_role_mat(blk, NemoChonkRole::AttnV);
+                w.idx_wk = load_role_mat(blk, NemoChonkRole::IdxAttnK);
+                w.idx_proj = load_role_mat(blk, NemoChonkRole::IdxProj);
+            }
             w.wo = load_role_mat(blk, NemoChonkRole::AttnOut);
             w.idx_q_norm_w = load_role_vec(blk, NemoChonkRole::IdxQNormW);
             w.idx_q_norm_b = load_role_vec(blk, NemoChonkRole::IdxQNormB);
             w.idx_k_norm_w = load_role_vec(blk, NemoChonkRole::IdxKNormW);
             w.idx_k_norm_b = load_role_vec(blk, NemoChonkRole::IdxKNormB);
             w.idx_wqb = load_role_mat(blk, NemoChonkRole::IdxAttnQB);
-            w.idx_wk = load_role_mat(blk, NemoChonkRole::IdxAttnK);
-            w.idx_proj = load_role_mat(blk, NemoChonkRole::IdxProj);
         }
 
         if (lc.has_dense_ffn) {
@@ -302,9 +386,15 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
             w.hc_ffn_mix = load_f32_vec(nemochonk_load_hc_mix(g, cfg, blk, NemoChonkRole::HcFfnMix));
             w.hc_moe_read = load_f32_vec(nemochonk_load_hc_read(g, cfg, blk, NemoChonkRole::HcMoeRead));
             w.ffn_pre_exp_norm = load_role_vec(blk, NemoChonkRole::FfnPreExpNorm);
-            w.router = load_role_mat(blk, NemoChonkRole::FfnGateInp);
+            w.moe_pre_fused = try_load_fused(blk, {
+                {NemoChonkRole::FfnGateInp, false, 0},
+                {NemoChonkRole::FfnLatentDown, false, 0},
+            });
+            if (!w.moe_pre_fused.p) {
+                w.router = load_role_mat(blk, NemoChonkRole::FfnGateInp);
+                w.latent_down = load_role_mat(blk, NemoChonkRole::FfnLatentDown);
+            }
             w.router_bias = load_role_vec(blk, NemoChonkRole::ExpProbsBias);
-            w.latent_down = load_role_mat(blk, NemoChonkRole::FfnLatentDown);
             w.latent_up = load_role_mat(blk, NemoChonkRole::FfnLatentUp);
             w.routed_norm = load_role_vec(blk, NemoChonkRole::FfnRoutedNorm);
             w.shared_up = load_role_mat(blk, NemoChonkRole::FfnUpShexp);
@@ -384,6 +474,9 @@ void NemoChonkCuda::allocate_state() {
         gdp_alpha = alloc<float>(C * size_t(cfg.gdp_n_head));
         gdp_beta = alloc<float>(C * size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head));
         gdp_out = alloc<float>(C * size_t(cfg.gdp_inner));
+        const size_t gdp_fused_w = qd + kd + vd + size_t(cfg.gdp_inner) +
+                                   size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head);
+        gdp_fused_out = alloc<float>(C * gdp_fused_w);
     }
 
     if (!attn_caches.empty()) {
@@ -400,6 +493,7 @@ void NemoChonkCuda::allocate_state() {
         dsa_ik = alloc<float>(C * id);
         dsa_iq = alloc<float>(C * ih * id);
         dsa_iw = alloc<float>(C * ih);
+        dsa_fused_out = alloc<float>(C * (qd + 2u * hd + id + ih));
         dsa_topk_ids = alloc<int>(C * size_t(cfg.idx_top_k));
     }
 
@@ -414,6 +508,13 @@ void NemoChonkCuda::allocate_state() {
     }
 
     if (n_local_moe > 0) {
+        moe_pre_out = alloc<float>(C * (E + L));
+        moe_slot_counts = alloc<int>(E);
+        moe_slot_groups = alloc<int>(E * C);
+        const size_t max_ver_asg = size_t(kNemoChonkVerifyMax) * K;
+        const size_t dmap_elems = max_ver_asg * size_t(tqllm_cuda::kDedupStride);
+        dmap_gu = alloc<int>(dmap_elems);
+        dmap_dn = alloc<int>(dmap_elems);
         expert_lat_h = alloc<__half>(C * L);
         expert_up_b = alloc<__nv_bfloat16>(C * K * F_exp);
         expert_act_h = alloc<__half>(C * K * F_exp);
@@ -421,8 +522,10 @@ void NemoChonkCuda::allocate_state() {
         expert_tmp_b = alloc<__nv_bfloat16>(C * K * L);
         pinned_experts = alloc_host<int>(C * K);
         const size_t n_moe_pad = std::max<size_t>(1, size_t(n_local_moe));
-        pinned_slots = alloc_host<int>(std::max(C, n_moe_pad * 2u) * K);
-        pinned_asg = alloc_host<int>(std::max(C, n_moe_pad * 2u) * K);
+        pinned_slots = alloc_host<int>(std::max(C * K, n_moe_pad * 2u * max_ver_asg));
+        pinned_asg = alloc_host<int>(std::max(C * K, n_moe_pad * 2u * max_ver_asg));
+        pinned_dmap_gu = alloc_host<int>(n_moe_pad * 2u * dmap_elems);
+        pinned_dmap_dn = alloc_host<int>(n_moe_pad * 2u * dmap_elems);
     }
     if (lo == 0) {
         pinned_embed = alloc_host<float>(C * H);
