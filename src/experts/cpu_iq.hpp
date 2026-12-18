@@ -24,12 +24,16 @@ bool iq_bank_q8_supported(uint32_t gguf_type);
 int iq_bank_q8_act_block(uint32_t gguf_type);
 
 // y[j][r - r0] = dot(row r of (W, aux), x[j]) for j in [0, m) and r in [r0, r1).
-// Exact FP32-activation path: uses AVX2+FMA+F16C when available on x86-64, falling back to scalar otherwise.
+// Exact FP32-activation path: uses AVX2+FMA+F16C for NVFP4G when available on x86-64, and delegates
+// the 11 integer-grid formats to the portable scalar reference (production AVX2 uses iq_bank_matmul_q8).
 void iq_bank_matmul(uint32_t gguf_type, const uint8_t * W, const uint8_t * aux, int cols,
                     const float * const * x, int m, int r0, int r1, float * const * y);
 
 // High-throughput Q8_K int8-activation path (AVX2 maddubs_epi16 / sign_epi8 + madd_epi16).
-// Each `x[j]` must have `x[j]->cols == cols` and `x[j]->block == iq_bank_q8_act_block(gguf_type)`.
+// Preconditions for each j in [0, m):
+//   - y[j] != nullptr and x[j] != nullptr with x[j]->cols == cols and x[j]->block == iq_bank_q8_act_block(gguf_type),
+//   - x[j]->q.size() >= cols with quantized values in [-127, +127] (as produced by quantize_x*),
+//   - x[j]->d.size() >= cols / block, and x[j]->sum16.size() >= cols / 16 for IQ1_S / Q2_K / Q3_K.
 void iq_bank_matmul_q8(uint32_t gguf_type, const uint8_t * W, const uint8_t * aux, int cols,
                        const Xq * const * x, int m, int r0, int r1, float * const * y);
 
