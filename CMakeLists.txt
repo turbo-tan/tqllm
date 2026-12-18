@@ -503,7 +503,7 @@ if(TQLLM_CUDA)
   target_sources(tqllm PRIVATE src/core/common_kernels.cu src/experts/moe_common.cu src/core/gguf_mapped.cpp)
   target_sources(tqllm PRIVATE ${TQLLM_DS41_TRACE} src/models/deepseek/ds41/ds41_cuda.cpp src/models/deepseek/ds41/ds41_cuda_load.cpp
     src/models/deepseek/ds41/ds41_cuda_forward.cpp src/models/deepseek/ds41/ds41_cuda_prefill.cpp
-    src/models/deepseek/ds41/ds41_kernels.cu
+    src/models/deepseek/ds41/ds41_cuda_super_prefill.cpp src/models/deepseek/ds41/ds41_kernels.cu
     src/models/deepseek/ds41/ds41_attn.cu src/models/deepseek/ds41/ds41_attn_mqa.cu
     src/models/deepseek/ds41/ds41_attn_mqa_tc.cu src/models/deepseek/ds41/ds41_idx_tc.cu
     src/models/deepseek/ds41/ds41_dspark.cpp src/models/deepseek/ds41/ds41_dspark_attn.cu

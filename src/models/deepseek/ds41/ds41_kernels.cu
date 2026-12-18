@@ -588,6 +588,45 @@ __global__ void k_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const
     atomicAdd(&dst[size_t(tok) * width + c], weights[a] * __bfloat162float(src[idx]));
 }
 
+__global__ void k_f32_to_bf16_vec4(const float4 * __restrict__ src, uint2 * __restrict__ dst, size_t n4) {
+    const size_t stride = size_t(gridDim.x) * size_t(blockDim.x);
+    for (size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x); i < n4; i += stride) {
+        const float4 v = src[i];
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+        uint2 out;
+        out.x = *reinterpret_cast<const unsigned int *>(&lo);
+        out.y = *reinterpret_cast<const unsigned int *>(&hi);
+        dst[i] = out;
+    }
+}
+
+__global__ void k_f32_to_bf16(const float * __restrict__ src, __nv_bfloat16 * __restrict__ dst, size_t n) {
+    const size_t stride = size_t(gridDim.x) * size_t(blockDim.x);
+    for (size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x); i < n; i += stride) {
+        dst[i] = __float2bfloat16_rn(src[i]);
+    }
+}
+
+__global__ void k_bf16_to_f32_vec4(const uint2 * __restrict__ src, float4 * __restrict__ dst, size_t n4) {
+    const size_t stride = size_t(gridDim.x) * size_t(blockDim.x);
+    for (size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x); i < n4; i += stride) {
+        const uint2 in = src[i];
+        const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162 *>(&in.x);
+        const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162 *>(&in.y);
+        const float2 f0 = __bfloat1622float2(lo);
+        const float2 f1 = __bfloat1622float2(hi);
+        dst[i] = make_float4(f0.x, f0.y, f1.x, f1.y);
+    }
+}
+
+__global__ void k_bf16_to_f32(const __nv_bfloat16 * __restrict__ src, float * __restrict__ dst, size_t n) {
+    const size_t stride = size_t(gridDim.x) * size_t(blockDim.x);
+    for (size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x); i < n; i += stride) {
+        dst[i] = __bfloat162float(src[i]);
+    }
+}
+
 }  // namespace
 
 void ds41_init_pre(float * pre, int hc, int T, cudaStream_t s) {
@@ -797,6 +836,34 @@ void ds41_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * a
     const size_t n = size_t(rows) * width;
     k_weighted_scatter_add_bf16_f32<<<unsigned((n + 255) / 256), 256, 0, s>>>(
         src, asg_ids, weights, dst, rows, width, top_k);
+}
+
+void ds41_f32_to_bf16(const float * src, __nv_bfloat16 * dst, size_t n, cudaStream_t s) {
+    if (!n) return;
+    if ((n & 3u) == 0 && (reinterpret_cast<uintptr_t>(src) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(dst) & 7u) == 0) {
+        const size_t n4 = n >> 2;
+        const unsigned grid = unsigned(std::min<size_t>((n4 + 255u) / 256u, 8192u));
+        k_f32_to_bf16_vec4<<<grid, 256, 0, s>>>(
+            reinterpret_cast<const float4 *>(src), reinterpret_cast<uint2 *>(dst), n4);
+        return;
+    }
+    const unsigned grid = unsigned(std::min<size_t>((n + 255u) / 256u, 8192u));
+    k_f32_to_bf16<<<grid, 256, 0, s>>>(src, dst, n);
+}
+
+void ds41_bf16_to_f32(const __nv_bfloat16 * src, float * dst, size_t n, cudaStream_t s) {
+    if (!n) return;
+    if ((n & 3u) == 0 && (reinterpret_cast<uintptr_t>(src) & 7u) == 0 &&
+        (reinterpret_cast<uintptr_t>(dst) & 15u) == 0) {
+        const size_t n4 = n >> 2;
+        const unsigned grid = unsigned(std::min<size_t>((n4 + 255u) / 256u, 8192u));
+        k_bf16_to_f32_vec4<<<grid, 256, 0, s>>>(
+            reinterpret_cast<const uint2 *>(src), reinterpret_cast<float4 *>(dst), n4);
+        return;
+    }
+    const unsigned grid = unsigned(std::min<size_t>((n + 255u) / 256u, 8192u));
+    k_bf16_to_f32<<<grid, 256, 0, s>>>(src, dst, n);
 }
 
 }  // namespace tqllm_cuda

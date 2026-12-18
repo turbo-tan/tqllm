@@ -1411,6 +1411,15 @@ void test_super_prefill_plan() {
         check(p_tiny.super_cap == 4096 && p_tiny.dev_bytes == 0 && p_tiny.host_bytes == 0,
               "super prefill plan: insufficient host RAM falls back cleanly to win_cap");
     }
+    // 5. BF16 h_host halves residual staging footprint so tighter host RAM unlocks full 128K single-sweep.
+    {
+        const auto p_bf16 = tqllm::ds41_choose_super_prefill_plan(s, 131072, 4096, 8 * GiB, 6400 * MiB, false, true);
+        const auto p_fp32 = tqllm::ds41_choose_super_prefill_plan(s, 131072, 4096, 8 * GiB, 6400 * MiB, false, false);
+        check(p_bf16.super_cap == 131072 && p_fp32.super_cap < 131072 &&
+                  tqllm::ds41_super_prefill_host_bytes(s, 65536, true) <
+                      tqllm::ds41_super_prefill_host_bytes(s, 65536, false),
+              "super prefill plan: h_bf16 shrinks host_bytes and unlocks 128K single-sweep");
+    }
 }
 
 void test_super_prefill_dspark_and_subwin() {

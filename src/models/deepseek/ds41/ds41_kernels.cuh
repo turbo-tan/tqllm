@@ -83,6 +83,10 @@ void ds41_scatter_rows_bf16(const __nv_bfloat16 * src, const int * row_ids, __nv
 void ds41_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_ids, const float * weights,
                                         float * dst, int rows, int width, int top_k, cudaStream_t s);
 
+// Bulk FP32 <-> BF16 conversions for compact super-window residual staging.
+void ds41_f32_to_bf16(const float * src, __nv_bfloat16 * dst, size_t n, cudaStream_t s);
+void ds41_bf16_to_f32(const __nv_bfloat16 * src, float * dst, size_t n, cudaStream_t s);
+
 // ---- ds41_attn.cu ----
 
 // Write kv[T, D] into ring[(pos0 + t) % ring_cap, D] (FP32 when !swa_fp16, clamped FP16 when swa_fp16).
