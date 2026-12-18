@@ -423,9 +423,9 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
 void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
                                    float *att, float *mid, float *gin, float *gout, float *y_out,
                                    const __half *const *oa_dq, const __half *ob_dq, bool oa_dq_contiguous,
-                                   const int *pos_dev) {
+                                   const int *pos_dev, bool att_is_half_fp8) {
     const int D = cfg.head_dim, heads = cfg.n_heads, rd = cfg.rope_dim;
-    ds41_rope_tail(att, heads, D, rd, freq, pos, 1, true, n, s(), pos_dev, 0);
+    if (!att_is_half_fp8) ds41_rope_tail(att, heads, D, rd, freq, pos, 1, true, n, s(), pos_dev, 0);
     const int groups = cfg.o_groups, width = heads * D / groups, rank = cfg.o_lora_rank;
     const int att_stride = heads * D, mid_stride = groups * rank;
     const int oa_step = att_stride > 0
@@ -471,6 +471,28 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
         for (int group = 0; group < groups; ++group)
             project_half(w.oa.groups[size_t(group)], att + size_t(group) * width,
                          input_half + size_t(group) * width, mid + size_t(group) * rank);
+    } else if (n > 1 && att_is_half_fp8 && oa_dq_contiguous && all_quant_oa && oa_dq && oa_dq[0]) {
+        const bool mid_f16 = ob_dq && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols() &&
+                             w.ob.mat.cols == mid_stride;
+        mid_is_half = mid_f16;
+        const float one = 1.f, zero = 0.f;
+        const long long stride_a = (long long)(rank) * (long long)(width);
+        const __half * att_h = reinterpret_cast<const __half *>(att);
+        const cublasStatus_t status = mid_f16
+            ? cublasGemmStridedBatchedEx(
+                  blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, rank, n, width, &one,
+                  oa_dq[0], CUDA_R_16F, width, stride_a,
+                  att_h, CUDA_R_16F, att_stride, (long long)(width),
+                  &zero, reinterpret_cast<__half *>(mid), CUDA_R_16F, mid_stride,
+                  (long long)(rank), groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
+            : cublasGemmStridedBatchedEx(
+                  blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, rank, n, width, &one,
+                  oa_dq[0], CUDA_R_16F, width, stride_a,
+                  att_h, CUDA_R_16F, att_stride, (long long)(width),
+                  &zero, mid, CUDA_R_32F, mid_stride, (long long)(rank),
+                  groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (status != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("deepseek41: strided batched OA GEMM failed with status " + std::to_string(status));
     } else if (n > 1 && oa_step >= 1 && (!has_quant_oa || n > oa_max_mv)) {
         // Strided direct cuBLAS GEMM on att -> mid: avoids 8x gather_cols, 8x scatter_cols, and 7x f32_to_half.
         const bool fused_fp8 = reference_quant && all_quant_oa;

@@ -223,9 +223,10 @@ __global__ void __launch_bounds__(128, 4) k_dequant_ik_fp4_to_f16(
 #endif
 }
 
+template <bool USE_CAND_MASK>
 __global__ void __launch_bounds__(128, 2) k_idx_score_tc_f16_t4(
         const float * __restrict__ iq, const float * __restrict__ iw, const __half * __restrict__ ik_f16,
-        const uint8_t * __restrict__ cand_blk_in, float * __restrict__ scores, bool use_cand_mask,
+        const uint8_t * __restrict__ cand_blk_in, float * __restrict__ scores,
         int ratio, int pos0, int max_valid_stride, int max_blocks_stride, int groups_per_cta, int T) {
 #if TQLLM_SM70_PATH
     __trap();
@@ -269,8 +270,33 @@ __global__ void __launch_bounds__(128, 2) k_idx_score_tc_f16_t4(
     const int c_a = (lane & 16) ? 8 : 0;
     const int r_b = lane & 7;
     const int c_b = (lane & 8) ? 8 : 0;
+    const int r_b4 = ((lane & 16) ? 8 : 0) + r_b;
+    const int c_b4 = c_b;
     const int r_ld_blk = tid >> 4;
     const int c8_ld_blk = (tid & 15) * 8;
+
+    auto emit_block_f32 = [&](const float (&d0)[4], const float (&d1)[4], float * out_b, int left) {
+        float acc_even = 0.0f, acc_odd = 0.0f;
+        if (d0[0] > 0.0f) acc_even = __fmaf_rn(d0[0], iw0, acc_even);
+        if (d0[2] > 0.0f) acc_even = __fmaf_rn(d0[2], iw1, acc_even);
+        if (d1[0] > 0.0f) acc_even = __fmaf_rn(d1[0], iw2, acc_even);
+        if (d1[2] > 0.0f) acc_even = __fmaf_rn(d1[2], iw3, acc_even);
+        if (d0[1] > 0.0f) acc_odd  = __fmaf_rn(d0[1], iw0, acc_odd);
+        if (d0[3] > 0.0f) acc_odd  = __fmaf_rn(d0[3], iw1, acc_odd);
+        if (d1[1] > 0.0f) acc_odd  = __fmaf_rn(d1[1], iw2, acc_odd);
+        if (d1[3] > 0.0f) acc_odd  = __fmaf_rn(d1[3], iw3, acc_odd);
+        acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 16);
+        acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 16);
+        acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 8);
+        acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 8);
+        acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 4);
+        acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 4);
+        if (group == 0) {
+            const int k_even = 2 * tg;
+            if (k_even < left) out_b[k_even] = acc_even;
+            if (k_even + 1 < left) out_b[k_even + 1] = acc_odd;
+        }
+    };
 
     for (int g = 0; g < groups_per_cta; ++g) {
         const int b0 = b_cta + g * 4;
@@ -278,7 +304,7 @@ __global__ void __launch_bounds__(128, 2) k_idx_score_tc_f16_t4(
         if (first0 >= max_vl_cta) break;
 
         uint32_t blk_active = 0xfu;
-        if (use_cand_mask) {
+        if constexpr (USE_CAND_MASK) {
             if (tid == 0) s_blk_active = 0u;
             __syncthreads();
             if (tid < 16) {
@@ -293,11 +319,23 @@ __global__ void __launch_bounds__(128, 2) k_idx_score_tc_f16_t4(
             }
             __syncthreads();
             blk_active = s_blk_active;
+            if (blk_active == 0u) {
+                if (t < T) {
+                    const int valid_len = (pos0 + t + 1) / ratio;
+                    const int rem = min(32, valid_len - first0);
+                    if (rem > 0) {
+                        float * score_row = scores + size_t(t) * max_valid_stride + first0;
+                        if (lane < rem) score_row[lane] = -INFINITY;
+                    }
+                }
+                __syncthreads();
+                continue;
+            }
         }
 
         #pragma unroll
         for (int bk = 0; bk < 4; ++bk) {
-            if ((blk_active & (1u << bk)) && (first0 + bk * kIdxTcBlock < max_vl_cta)) {
+            if ((!USE_CAND_MASK || (blk_active & (1u << bk))) && (first0 + bk * kIdxTcBlock < max_vl_cta)) {
                 const int k_row = min(first0 + bk * kIdxTcBlock + r_ld_blk, max_vl_cta - 1);
                 *reinterpret_cast<uint4 *>(&ik_s[bk * kIdxTcBlock + r_ld_blk][c8_ld_blk]) =
                     *reinterpret_cast<const uint4 *>(ik_f16 + size_t(k_row) * size_t(kIdxTcDim) + c8_ld_blk);
@@ -307,53 +345,85 @@ __global__ void __launch_bounds__(128, 2) k_idx_score_tc_f16_t4(
 
         if (t < T) {
             const int valid_len = (pos0 + t + 1) / ratio;
-            #pragma unroll
-            for (int bk = 0; bk < 4; ++bk) {
-                const int b = b0 + bk;
-                const int first = b * kIdxTcBlock;
-                const int left = valid_len - first;
-                if (left <= 0) break;
-
-                float * out_b = scores + size_t(t) * max_valid_stride + first;
-                if (use_cand_mask && (b >= max_blocks_stride || !cand_blk_in[size_t(t) * max_blocks_stride + b])) {
-                    if (lane < kIdxTcBlock && lane < left) out_b[lane] = -INFINITY;
-                    continue;
-                }
-
-                float d0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                float d1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float * score_row = scores + size_t(t) * max_valid_stride;
+            if (!USE_CAND_MASK && first0 + 24 < valid_len) {
+                float d0_0[4] = {}, d1_0[4] = {}, d0_1[4] = {}, d1_1[4] = {};
+                float d0_2[4] = {}, d1_2[4] = {}, d0_3[4] = {}, d1_3[4] = {};
                 #pragma unroll
                 for (int ks = 0; ks < 8; ++ks) {
                     const int col_k = ks * 16;
-                    uint32_t a0[4], a1[4], bv[2];
+                    uint32_t a0[4], a1[4], bv0[4], bv1[4];
                     tqllm_dev::ldsm<4, false>(a0, &iq_s[warp][r_a][col_k + c_a]);
                     tqllm_dev::ldsm<4, false>(a1, &iq_s[warp][16 + r_a][col_k + c_a]);
-                    tqllm_dev::ldsm<2, false>(bv, &ik_s[bk * kIdxTcBlock + r_b][col_k + c_b]);
-                    tqllm_dev::mma_f16(d0, a0[0], a0[1], a0[2], a0[3], bv[0], bv[1]);
-                    tqllm_dev::mma_f16(d1, a1[0], a1[1], a1[2], a1[3], bv[0], bv[1]);
+                    tqllm_dev::ldsm_x4(bv0, &ik_s[r_b4][col_k + c_b4]);
+                    tqllm_dev::ldsm_x4(bv1, &ik_s[16 + r_b4][col_k + c_b4]);
+                    tqllm_dev::mma_f16(d0_0, a0[0], a0[1], a0[2], a0[3], bv0[0], bv0[1]);
+                    tqllm_dev::mma_f16(d1_0, a1[0], a1[1], a1[2], a1[3], bv0[0], bv0[1]);
+                    tqllm_dev::mma_f16(d0_1, a0[0], a0[1], a0[2], a0[3], bv0[2], bv0[3]);
+                    tqllm_dev::mma_f16(d1_1, a1[0], a1[1], a1[2], a1[3], bv0[2], bv0[3]);
+                    tqllm_dev::mma_f16(d0_2, a0[0], a0[1], a0[2], a0[3], bv1[0], bv1[1]);
+                    tqllm_dev::mma_f16(d1_2, a1[0], a1[1], a1[2], a1[3], bv1[0], bv1[1]);
+                    tqllm_dev::mma_f16(d0_3, a0[0], a0[1], a0[2], a0[3], bv1[2], bv1[3]);
+                    tqllm_dev::mma_f16(d1_3, a1[0], a1[1], a1[2], a1[3], bv1[2], bv1[3]);
                 }
+                emit_block_f32(d0_0, d1_0, score_row + first0, 8);
+                emit_block_f32(d0_1, d1_1, score_row + first0 + 8, 8);
+                emit_block_f32(d0_2, d1_2, score_row + first0 + 16, 8);
+                emit_block_f32(d0_3, d1_3, score_row + first0 + 24, valid_len - (first0 + 24));
+            } else {
+                #pragma unroll
+                for (int pair = 0; pair < 2; ++pair) {
+                    const int bk0 = pair * 2;
+                    const int bk1 = bk0 + 1;
+                    const int b_0 = b0 + bk0;
+                    const int b_1 = b0 + bk1;
+                    const int first0_b = b_0 * kIdxTcBlock;
+                    const int first1_b = b_1 * kIdxTcBlock;
+                    const int left0 = valid_len - first0_b;
+                    const int left1 = valid_len - first1_b;
+                    if (left0 <= 0) break;
 
-                float acc_even = 0.0f, acc_odd = 0.0f;
-                if (d0[0] > 0.0f) acc_even = __fmaf_rn(d0[0], iw0, acc_even);
-                if (d0[2] > 0.0f) acc_even = __fmaf_rn(d0[2], iw1, acc_even);
-                if (d1[0] > 0.0f) acc_even = __fmaf_rn(d1[0], iw2, acc_even);
-                if (d1[2] > 0.0f) acc_even = __fmaf_rn(d1[2], iw3, acc_even);
-                if (d0[1] > 0.0f) acc_odd  = __fmaf_rn(d0[1], iw0, acc_odd);
-                if (d0[3] > 0.0f) acc_odd  = __fmaf_rn(d0[3], iw1, acc_odd);
-                if (d1[1] > 0.0f) acc_odd  = __fmaf_rn(d1[1], iw2, acc_odd);
-                if (d1[3] > 0.0f) acc_odd  = __fmaf_rn(d1[3], iw3, acc_odd);
+                    float * out_b0 = score_row + first0_b;
+                    float * out_b1 = score_row + first1_b;
+                    const bool act0 = !USE_CAND_MASK || (b_0 < max_blocks_stride && cand_blk_in[size_t(t) * max_blocks_stride + b_0]);
+                    const bool act1 = (left1 > 0) && (!USE_CAND_MASK || (b_1 < max_blocks_stride && cand_blk_in[size_t(t) * max_blocks_stride + b_1]));
 
-                acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 16);
-                acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 16);
-                acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 8);
-                acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 8);
-                acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 4);
-                acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 4);
+                    if (!act0 && lane < kIdxTcBlock && lane < left0) out_b0[lane] = -INFINITY;
+                    if (left1 > 0 && !act1 && lane < kIdxTcBlock && lane < left1) out_b1[lane] = -INFINITY;
 
-                if (group == 0) {
-                    const int k_even = 2 * tg;
-                    if (k_even < left) out_b[k_even] = acc_even;
-                    if (k_even + 1 < left) out_b[k_even + 1] = acc_odd;
+                    if (act0 && act1) {
+                        float d0_a[4] = {}, d1_a[4] = {}, d0_b[4] = {}, d1_b[4] = {};
+                        #pragma unroll
+                        for (int ks = 0; ks < 8; ++ks) {
+                            const int col_k = ks * 16;
+                            uint32_t a0[4], a1[4], bv[4];
+                            tqllm_dev::ldsm<4, false>(a0, &iq_s[warp][r_a][col_k + c_a]);
+                            tqllm_dev::ldsm<4, false>(a1, &iq_s[warp][16 + r_a][col_k + c_a]);
+                            tqllm_dev::ldsm_x4(bv, &ik_s[pair * 16 + r_b4][col_k + c_b4]);
+                            tqllm_dev::mma_f16(d0_a, a0[0], a0[1], a0[2], a0[3], bv[0], bv[1]);
+                            tqllm_dev::mma_f16(d1_a, a1[0], a1[1], a1[2], a1[3], bv[0], bv[1]);
+                            tqllm_dev::mma_f16(d0_b, a0[0], a0[1], a0[2], a0[3], bv[2], bv[3]);
+                            tqllm_dev::mma_f16(d1_b, a1[0], a1[1], a1[2], a1[3], bv[2], bv[3]);
+                        }
+                        emit_block_f32(d0_a, d1_a, out_b0, left0);
+                        emit_block_f32(d0_b, d1_b, out_b1, left1);
+                    } else if (act0 || act1) {
+                        const int bk = act0 ? bk0 : bk1;
+                        float * out_b = act0 ? out_b0 : out_b1;
+                        const int left = act0 ? left0 : left1;
+                        float d0[4] = {}, d1[4] = {};
+                        #pragma unroll
+                        for (int ks = 0; ks < 8; ++ks) {
+                            const int col_k = ks * 16;
+                            uint32_t a0[4], a1[4], bv[2];
+                            tqllm_dev::ldsm<4, false>(a0, &iq_s[warp][r_a][col_k + c_a]);
+                            tqllm_dev::ldsm<4, false>(a1, &iq_s[warp][16 + r_a][col_k + c_a]);
+                            tqllm_dev::ldsm<2, false>(bv, &ik_s[bk * kIdxTcBlock + r_b][col_k + c_b]);
+                            tqllm_dev::mma_f16(d0, a0[0], a0[1], a0[2], a0[3], bv[0], bv[1]);
+                            tqllm_dev::mma_f16(d1, a1[0], a1[1], a1[2], a1[3], bv[0], bv[1]);
+                        }
+                        emit_block_f32(d0, d1, out_b, left);
+                    }
                 }
             }
         }
@@ -388,9 +458,15 @@ bool ds41_idx_score_tc_fp4(const float * iq, const float * iw, const void * ik_c
         constexpr int groups_per_cta = 4;
         constexpr int blocks_per_cta = groups_per_cta * 4;
         const dim3 grid(unsigned((nb_max + blocks_per_cta - 1) / blocks_per_cta), unsigned((T + 3) / 4));
-        k_idx_score_tc_f16_t4<<<grid, 128, 0, s>>>(
-            iq, iw, ik_f16, cand_blk_in, scores, use_cand_mask,
-            ratio, pos0, max_valid_stride, max_blocks_stride, groups_per_cta, T);
+        if (use_cand_mask) {
+            k_idx_score_tc_f16_t4<true><<<grid, 128, 0, s>>>(
+                iq, iw, ik_f16, cand_blk_in, scores,
+                ratio, pos0, max_valid_stride, max_blocks_stride, groups_per_cta, T);
+        } else {
+            k_idx_score_tc_f16_t4<false><<<grid, 128, 0, s>>>(
+                iq, iw, ik_f16, cand_blk_in, scores,
+                ratio, pos0, max_valid_stride, max_blocks_stride, groups_per_cta, T);
+        }
         return true;
     }
     const int blocks_per_warp = (T <= 4) ? 1 : 4;

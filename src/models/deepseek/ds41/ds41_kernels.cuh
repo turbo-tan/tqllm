@@ -157,12 +157,21 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const void * swa
 
 // ---- ds41_attn_mqa_tc.cu ----
 
+// Pre-dequantize FP4 E2M1xE4M3FN ckv_cache rows [row0, row0 + n_rows) into FP16 ckv_f16[n_rows, 512].
+bool ds41_dequant_ckv_fp4_to_f16(const void * ckv_cache, __half * ckv_f16, int row0, int n_rows, int D, cudaStream_t s);
+
 // Tensor-core FP16 MMA prefill MQA for D == 512, nh >= 16 on sm_80+; returns false to fall back to ds41_attn_mqa.cu.
 bool ds41_sparse_attn_mqa_tc(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                              const int * topk_ids, const int * topk_counts, float * out,
                              int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                              float scale, bool has_ckv, int T, cudaStream_t s, bool ckv_fp4 = false, bool swa_fp16 = false,
-                             bool fast_fp16 = false);
+                             bool fast_fp16 = false, const __half * ckv_f16 = nullptr);
+// Fused 32-head/CTA FlashAttention + inverse RoPE + block-32 E4M3FN rounding directly to FP16 out_h[T, nh, 512].
+bool ds41_sparse_attn_mqa_tc_f16_fp8(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
+                                     const __half * ckv_f16, const int * topk_ids, const int * topk_counts,
+                                     __half * out_h, const float * rope_freqs, int nh, int D, int rd,
+                                     int win, int ring_cap, int pos0, int max_topk, float scale, bool has_ckv,
+                                     int T, cudaStream_t s, bool ckv_fp4 = true, bool swa_fp16 = true);
 bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                                    const int * topk_ids, const int * topk_counts, float * part_acc, float * part_md,
                                    int nh, int D, int win, int ring_cap, int pos0, int max_topk,

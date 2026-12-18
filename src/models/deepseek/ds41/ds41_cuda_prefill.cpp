@@ -46,7 +46,8 @@ void swiglu_clamp_rows_half(const float *g, const float *u, __half *out, int row
 }  // namespace
 
 void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local_layer, int wpos, int n,
-                               int attn_chunk, Ds41PrefillWork &pf, Ds41SuperSubProf *sub_prof) {
+                               int attn_chunk, Ds41PrefillWork &pf, Ds41SuperSubProf *sub_prof,
+                               Ds41CkvF16Cache *ckv_f16) {
     using Clock = std::chrono::steady_clock;
     auto sub_lap = [&](Clock::time_point &tp, double &acc) {
         if (!sub_prof) return;
@@ -92,29 +93,37 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
         e.index_select_window(w, l, freq, wpos, n, pf.y, pf.qr, pf.iw, pf.topk_ids, pf.topk_counts, pf.cand,
                               pf.cand_stride, pf.xh, nullptr, 0, (pf.q && pf.attended) ? &idx_sc : nullptr);
     }
+    const __half *comp_f16 = nullptr;
+    if (source >= 0 && ckv_f16 && ckv_f16->buf && e.compact_ckv && e.reference_quant && D == 512) {
+        const int need_rows = ratio > 0 ? (wpos + n) / ratio : 0;
+        if (need_rows > 0 && need_rows <= ckv_f16->cap_rows) {
+            if (ckv_f16->src != source) {
+                ckv_f16->src = source;
+                ckv_f16->valid_rows = 0;
+            }
+            if (need_rows > ckv_f16->valid_rows) {
+                if (ds41_dequant_ckv_fp4_to_f16(e.compressed[source].row_raw(0, true, 0), ckv_f16->buf,
+                                                ckv_f16->valid_rows, need_rows - ckv_f16->valid_rows, D, e.s())) {
+                    ckv_f16->valid_rows = need_rows;
+                }
+            }
+            if (ckv_f16->valid_rows >= need_rows) comp_f16 = ckv_f16->buf;
+        }
+    }
     if (sub_prof) sub_lap(t_sub, sub_prof->attn_pre_ms);
 
     const bool multi_attn = n > attn_chunk;
     const bool multi_oa = multi_attn || (e.cfg.o_groups > 1 && n > 1 &&
                                          size_t(n) * size_t(heads) * size_t(D) > e.input_half_elems);
-    struct DqArena {
-        __half *ptr;
-        size_t cap;
-        size_t off;
-    } dq_arenas[4] = {
-        {reinterpret_cast<__half *>(pf.batch_slab), pf.batch_slab_halfs, 0},
-        {pf.xh, pf.xh_halfs, 0},
-        {reinterpret_cast<__half *>(pf.mq_x), pf.mq_x_halfs, 0},
-        {reinterpret_cast<__half *>(pf.mq_a), pf.mq_a_halfs, 0},
-    };
+    __half *dq_base = pf.dq_slab ? reinterpret_cast<__half *>(pf.dq_slab) : reinterpret_cast<__half *>(pf.batch_slab);
+    size_t dq_cap = pf.dq_slab ? pf.dq_slab_halfs : pf.batch_slab_halfs;
+    size_t dq_off = 0;
     auto alloc_dq = [&](size_t elems) -> __half * {
         const size_t aligned = (elems + 127u) & ~size_t(127u);
-        for (auto &ar : dq_arenas) {
-            if (ar.ptr && ar.off + aligned <= ar.cap) {
-                __half *out = ar.ptr + ar.off;
-                ar.off += aligned;
-                return out;
-            }
+        if (dq_base && dq_off + aligned <= dq_cap) {
+            __half *out = dq_base + dq_off;
+            dq_off += aligned;
+            return out;
         }
         return nullptr;
     };
@@ -177,22 +186,46 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
         const int swa_step = (e.ring_rows >= int(e.capacity))
                                  ? ns
                                  : std::max(1, std::min(ns, e.ring_rows - e.cfg.sliding_window + 1));
-        for (int sub = 0; sub < ns; sub += swa_step) {
-            const int nsub = std::min(swa_step, ns - sub);
-            ds41_swa_write_ring(pf.kv + size_t(d + sub) * D, ring, D, e.ring_rows, wpos + d + sub, nsub, e.s(),
-                                e.compact_ckv);
-            ds41_sparse_attn(pf.q + size_t(sub) * heads * D, w.sinks, ring, comp,
-                             pf.topk_ids + size_t(d + sub) * e.cfg.indexer_top_k, pf.topk_counts + d + sub,
-                             pf.attended + size_t(sub) * heads * D, heads, D, e.cfg.sliding_window,
-                             e.ring_rows, wpos + d + sub, e.cfg.indexer_top_k,
-                             1.f / std::sqrt(float(D)), source >= 0, nsub, e.s(), nullptr, 0,
-                             e.compact_ckv, e.compact_ckv, nullptr,
-                             nsub >= 256 && e.reference_quant && e.compact_ckv && e.cfg.hidden >= 1024);
+        const bool can_fused_f16 = swa_step == ns && ns >= 256 && e.reference_quant && e.compact_ckv &&
+                                   e.cfg.hidden >= 1024 && D == 512 && rd == 64 && heads >= 32 &&
+                                   (heads % 32) == 0 && e.cfg.o_groups > 1 && oa_dq_contiguous &&
+                                   !oa_dq.empty() && oa_dq[0] != nullptr;
+        bool did_fused = false;
+        if (can_fused_f16) {
+            ds41_swa_write_ring(pf.kv + size_t(d) * D, ring, D, e.ring_rows, wpos + d, ns, e.s(), e.compact_ckv);
+            did_fused = ds41_sparse_attn_mqa_tc_f16_fp8(
+                pf.q, w.sinks, ring, comp, comp_f16, pf.topk_ids + size_t(d) * e.cfg.indexer_top_k,
+                pf.topk_counts + d, reinterpret_cast<__half *>(pf.attended), freq, heads, D, rd,
+                e.cfg.sliding_window, e.ring_rows, wpos + d, e.cfg.indexer_top_k,
+                1.f / std::sqrt(float(D)), source >= 0, ns, e.s(), e.compact_ckv, e.compact_ckv);
+        }
+        if (!did_fused) {
+            for (int sub = 0; sub < ns; sub += swa_step) {
+                const int nsub = std::min(swa_step, ns - sub);
+                const bool fast_fp16 = nsub >= 256 && e.reference_quant && e.compact_ckv && e.cfg.hidden >= 1024;
+                ds41_swa_write_ring(pf.kv + size_t(d + sub) * D, ring, D, e.ring_rows, wpos + d + sub, nsub, e.s(),
+                                    e.compact_ckv);
+                if (comp_f16 && D == 512 && e.compact_ckv &&
+                    ds41_sparse_attn_mqa_tc(pf.q + size_t(sub) * heads * D, w.sinks, ring, comp,
+                                            pf.topk_ids + size_t(d + sub) * e.cfg.indexer_top_k,
+                                            pf.topk_counts + d + sub, pf.attended + size_t(sub) * heads * D, heads, D,
+                                            e.cfg.sliding_window, e.ring_rows, wpos + d + sub, e.cfg.indexer_top_k,
+                                            1.f / std::sqrt(float(D)), source >= 0, nsub, e.s(), e.compact_ckv,
+                                            e.compact_ckv, fast_fp16, comp_f16)) {
+                    continue;
+                }
+                ds41_sparse_attn(pf.q + size_t(sub) * heads * D, w.sinks, ring, comp,
+                                 pf.topk_ids + size_t(d + sub) * e.cfg.indexer_top_k, pf.topk_counts + d + sub,
+                                 pf.attended + size_t(sub) * heads * D, heads, D, e.cfg.sliding_window,
+                                 e.ring_rows, wpos + d + sub, e.cfg.indexer_top_k,
+                                 1.f / std::sqrt(float(D)), source >= 0, nsub, e.s(), nullptr, 0,
+                                 e.compact_ckv, e.compact_ckv, nullptr, fast_fp16);
+            }
         }
         if (sub_prof) sub_lap(t_sub, sub_prof->attn_mqa_ms);
         e.attention_output_at(w, freq, wpos + d, ns, pf.attended, pf.o_mid, pf.group_in, pf.group_out,
                               pf.y + size_t(d) * H, oa_dq.empty() ? nullptr : oa_dq.data(), ob_dq,
-                              oa_dq_contiguous);
+                              oa_dq_contiguous, nullptr, did_fused);
         if (sub_prof) sub_lap(t_sub, sub_prof->attn_out_ms);
     }
     e.hc_post_window(pf.y, pf.h, pf.post, pf.comb, n);
@@ -605,8 +638,14 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                         __half *u_sl = batch_up_h + size_t(sp.a_off) * F;
                         run_cublas_slot(g, 0, F, H, sp.z, x_sl, g_sl, sp.cnt);
                         run_cublas_slot(u, 1, F, H, sp.z, x_sl, u_sl, sp.cnt);
-                        moe_common::swiglu_clamp_f16(g_sl, u_sl, pf.batch_act + size_t(sp.a_off) * F,
-                                                     sp.cnt * F, limit, e.s());
+                    }
+                    for (size_t i = 0; i < slot_spans.size(); ) {
+                        if (!is_gu_fast[i] || slot_spans[i].cnt <= 0) { ++i; continue; }
+                        const int off = slot_spans[i].a_off;
+                        int rows_run = 0;
+                        while (i < slot_spans.size() && is_gu_fast[i]) rows_run += slot_spans[i++].cnt;
+                        moe_common::swiglu_clamp_f16(batch_gate_h + size_t(off) * F, batch_up_h + size_t(off) * F,
+                                                     pf.batch_act + size_t(off) * F, rows_run * F, limit, e.s());
                     }
                 }
                 if (has_gu_rem) {
@@ -868,8 +907,8 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
         w->group_in = layout.gin_elems ? w->alloc(layout.gin_elems) : nullptr;
         w->group_out = layout.gout_elems ? w->alloc(layout.gout_elems) : nullptr;
     }
+    auto align256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
     w->xh_halfs = size_t(win_cap) * H;
-    w->xh = w->alloc<__half>(w->xh_halfs);
     w->down_b = layout.down_bytes ? reinterpret_cast<__nv_bfloat16 *>(shared_buf) : nullptr;
     w->ids = w->alloc<int>(size_t(win_cap) * K);
     w->weights = w->alloc(size_t(win_cap) * K);
@@ -880,8 +919,18 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
     w->cand = w->cand_bytes ? w->alloc<uint8_t>(w->cand_bytes) : nullptr;
     w->batch_xh = w->alloc<__half>(size_t(w->batch_cap) * H);
     const size_t slab_bytes = layout.bg_b + layout.bu_b + layout.ba_b + layout.bd_b;
-    w->batch_slab = w->alloc<uint8_t>(slab_bytes);
+    const size_t xh_bytes = align256(w->xh_halfs * sizeof(__half));
+    const size_t mq_x_bytes = (H % 128 == 0) ? align256(mmq_act_bytes(w->batch_cap, H)) : 0u;
+    const size_t mq_a_bytes = (F % 128 == 0) ? align256(mmq_act_bytes(w->batch_cap, F)) : 0u;
+    const size_t dq_total_bytes = align256(slab_bytes) + xh_bytes + mq_x_bytes + mq_a_bytes;
+    w->dq_slab = w->alloc<uint8_t>(dq_total_bytes);
+    w->dq_slab_halfs = dq_total_bytes / sizeof(__half);
+    size_t dq_cur = 0;
+    w->batch_slab = w->dq_slab + dq_cur;
     w->batch_slab_halfs = slab_bytes / sizeof(__half);
+    dq_cur += align256(slab_bytes);
+    w->xh = reinterpret_cast<__half *>(w->dq_slab + dq_cur);
+    dq_cur += xh_bytes;
     w->batch_gate_b = reinterpret_cast<__nv_bfloat16 *>(w->batch_slab);
     w->batch_up_b = reinterpret_cast<__nv_bfloat16 *>(w->batch_slab + layout.bg_b);
     w->batch_act = reinterpret_cast<__half *>(w->batch_slab + layout.bg_b + layout.bu_b);
@@ -892,15 +941,15 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
         w->d_asg_of[b] = w->alloc<int>(size_t(w->batch_cap));
     }
     w->d_tiles = w->alloc<int2>(size_t(w->tiles_cap));
-    if (H % 128 == 0) {
-        const size_t mb = mmq_act_bytes(w->batch_cap, H);
-        w->mq_x = w->alloc<uint8_t>(mb);
-        w->mq_x_halfs = mb / sizeof(__half);
+    if (mq_x_bytes) {
+        w->mq_x = w->dq_slab + dq_cur;
+        w->mq_x_halfs = mq_x_bytes / sizeof(__half);
+        dq_cur += mq_x_bytes;
     }
-    if (F % 128 == 0) {
-        const size_t mb = mmq_act_bytes(w->batch_cap, F);
-        w->mq_a = w->alloc<uint8_t>(mb);
-        w->mq_a_halfs = mb / sizeof(__half);
+    if (mq_a_bytes) {
+        w->mq_a = w->dq_slab + dq_cur;
+        w->mq_a_halfs = mq_a_bytes / sizeof(__half);
+        dq_cur += mq_a_bytes;
     }
     for (int b = 0; b < 2; ++b) {
         ds41_check(cudaEventCreateWithFlags(&w->meta_ev[b], cudaEventDisableTiming), "creating prefill metadata event");
@@ -1451,7 +1500,8 @@ void Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total) {
     Ds41PrefillWork *work = nullptr;
     int super_cap = win_cap;
     try {
-        super_cap = prepare_super_prefill(total, win_cap, cand_stride, borrow, /*keep_dspark_last_win=*/false);
+        super_cap = prepare_super_prefill(total, win_cap, cand_stride, borrow, /*keep_dspark_last_win=*/false,
+                                          int(full_total));
         work = &ensure_prefill_work(win_cap, cand_stride);
     } catch (...) {
         fail_prefill_setup(borrow);
