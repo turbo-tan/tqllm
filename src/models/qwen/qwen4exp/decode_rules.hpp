@@ -1565,6 +1565,12 @@ inline int small_card_chunk(int prompt_tokens, int max_chunk) {
 inline int small_card_max_chunk(bool all_experts_resident, int engine_chunk, int max_chunk = 32768) {
     return all_experts_resident && engine_chunk > 0 ? std::min(engine_chunk, max_chunk) : max_chunk;
 }
+// A small card's prompt chunk: --prefill-chunk caps the prompt's own length, never sizes a short prompt (#232: 12288 made
+// a 257-token prompt one 12288 chunk -> "active set exceeds slots"). A card that is not small takes the setting.
+inline int small_card_prompt_chunk(int prompt_tokens, bool small_card, bool chunk_set, int engine_chunk, int sc_max_chunk) {
+    if (!small_card) return engine_chunk;
+    return small_card_chunk(prompt_tokens, chunk_set ? std::min(engine_chunk, sc_max_chunk) : sc_max_chunk);
+}
 inline bool small_card_borrows_all_banks(bool small_card, bool all_experts_resident, int tokens, int chunk, bool auto_borrow) {
     return small_card && !all_experts_resident && tokens > chunk && auto_borrow;
 }

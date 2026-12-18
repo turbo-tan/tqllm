@@ -1313,6 +1313,36 @@ void test_coexec_partitioners() {
         check(drip_fb == mid, "async_promote_budget: falls back to drip_bw_bpus when pcie_h2d_gbps is unset");
         check(tqllm::ds41_peer_async_promote_budget(true, 50000.0, 13.4, 0.0, kSlot) == 3 * kSlot,
               "async_promote_budget: long relay wait caps at 3-slot ceiling");
+
+        // 12) Shared FP32 small-row split-K factor (ds41_f32_mv_splits) matches across mhc_split_cap and main_split_cap
+        //     for every GPU SM count (including 36-SM RTX 5060 Ti and <=24-SM GPUs).
+        const size_t mhc_cap = 24u * 16u, main_cap = 384u * 16u;
+        check(tqllm::ds41_f32_mv_splits(24, 512, 1, 82, mhc_cap) == 0, "f32_mv_splits: cols < 1024 uses unsplit");
+        check(tqllm::ds41_f32_mv_splits(24, 1024, 1, 20, mhc_cap) == 0, "f32_mv_splits: rows >= sm_count (20) uses unsplit");
+        check(tqllm::ds41_f32_mv_splits(24, 1024, 1, 24, mhc_cap) == 0, "f32_mv_splits: rows == sm_count (24) uses unsplit");
+        check(tqllm::ds41_f32_mv_splits(24, 1024, 1, 25, mhc_cap) == 3, "f32_mv_splits: 25 SMs uses 3 splits");
+        check(tqllm::ds41_f32_mv_splits(24, 1024, 1, 36, mhc_cap) == 3, "f32_mv_splits: 36 SMs (RTX 5060 Ti) uses 3 splits");
+        check(tqllm::ds41_f32_mv_splits(24, 1024, 1, 48, mhc_cap) == 4, "f32_mv_splits: 48 SMs (GB10) uses 4 splits");
+        check(tqllm::ds41_f32_mv_splits(24, 1024, 1, 82, mhc_cap) == 7, "f32_mv_splits: 82 SMs (RTX 3090) uses 7 splits");
+        check(tqllm::ds41_f32_mv_splits(24, 1024, 1, 170, mhc_cap) == 15, "f32_mv_splits: 170 SMs (RTX 5090) uses 15 splits");
+        check(tqllm::ds41_f32_mv_splits(24, 1024, 1, 256, mhc_cap) == 16, "f32_mv_splits: caps at 16 splits");
+        for (int sm = 1; sm <= 256; ++sm) {
+            const std::string msg = "f32_mv_splits: mhc_split_cap and main_split_cap agree for sm=" + std::to_string(sm);
+            check(tqllm::ds41_f32_mv_splits(24, 1024, 1, sm, mhc_cap) ==
+                      tqllm::ds41_f32_mv_splits(24, 1024, 1, sm, main_cap),
+                  msg.c_str());
+        }
+        check(tqllm::ds41_f32_mv_splits(0, 1024, 1, 82, mhc_cap) == 0 &&
+                  tqllm::ds41_f32_mv_splits(24, 1024, 0, 82, mhc_cap) == 0 &&
+                  tqllm::ds41_f32_mv_splits(24, 1024, 1, 0, mhc_cap) == 0,
+              "f32_mv_splits: non-positive dims/sm_count return 0");
+        check(tqllm::ds41_f32_mv_splits(24, 1024, 2, 82, main_cap) == 4 &&
+                  tqllm::ds41_f32_mv_splits(24, 1024, 2, 48, main_cap) == 0,
+              "f32_mv_splits: multi-token n=2 scales by n*rows");
+        check(tqllm::ds41_f32_mv_splits(24, 1024, 1, 82, 24u * 1u) == 0,
+              "f32_mv_splits: insufficient partial_cap (<2*rows) falls back to unsplit");
+        check(tqllm::ds41_f32_mv_splits(24, 1024, 1, 82, 24u * 5u) == 5,
+              "f32_mv_splits: clamps split count to partial_cap / out_rows");
     }
 }
 }  // namespace

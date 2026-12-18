@@ -6,6 +6,17 @@ using namespace tqllm_cuda;
 
 #include "quant_q6k_i8h.inc"
 
+// Q8_0 -> int8 + FP16 scale per 16: exact (a Q8_0 block is 32 int8 values with one FP16 scale; both halves take it).
+// One thread per 16-group.
+__global__ void q8_0_to_i8_k(const uint8_t * w, int8_t * w8, __half * sc, int64_t ngroups) {
+    const int64_t gi = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (gi >= ngroups) return;
+    const uint8_t * blk = w + (gi / 2) * 34;
+    const int8_t * q = reinterpret_cast<const int8_t *>(blk + 2) + (gi % 2) * 16;
+    for (int t = 0; t < 16; ++t) w8[gi * 16 + t] = q[t];
+    sc[gi] = reinterpret_cast<const __half *>(blk)[0];
+}
+
 // Q5_K -> int8 + FP16 scale per 16 (symmetric, max-abs / 127): the affine Q5_K values are not exactly representable,
 // int8 adds about 1/8 of a Q5_K step of error. One thread per 16-group.
 __global__ void q5k_to_i8_k(const uint8_t * w, int8_t * w8, __half * sc, int64_t ngroups) {
@@ -153,6 +164,13 @@ void q5k_to_i8(const void * q5k, int8_t * w8, __half * sc, int rows, int k, cuda
     require_device_memory(q5k, "q5k_to_i8 source"); require_device_memory(w8, "q5k_to_i8 int8 rows"); require_device_memory(sc, "q5k_to_i8 scales");
     const int64_t ng = int64_t(rows) * k / 16;
     q5k_to_i8_k<<<int((ng + 255) / 256), 256, 0, s>>>(static_cast<const uint8_t *>(q5k), w8, sc, ng);
+}
+
+void q8_0_to_i8(const void * q8, int8_t * w8, __half * sc, int rows, int k, cudaStream_t s) {
+    require_device_memory(q8, "q8_0_to_i8 source"); require_device_memory(w8, "q8_0_to_i8 int8 rows"); require_device_memory(sc, "q8_0_to_i8 scales");
+    if (k % 32) throw std::invalid_argument("q8_0_to_i8: row length not a multiple of 32");
+    const int64_t ng = int64_t(rows) * k / 16;
+    q8_0_to_i8_k<<<int((ng + 255) / 256), 256, 0, s>>>(static_cast<const uint8_t *>(q8), w8, sc, ng);
 }
 
 void q6k_to_i8(const void * q6k, int8_t * w8, __half * sc, int rows, int k, cudaStream_t s) {

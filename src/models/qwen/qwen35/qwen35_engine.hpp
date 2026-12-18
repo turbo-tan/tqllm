@@ -682,7 +682,7 @@ private:
     const int8_t * w8() const { return h8_host ? h8_dev_w : head8.as<int8_t>(); }
     const __half * s8() const { return h8_host ? h8_dev_s : head8s.as<__half>(); }
     bool has_head8() const { return h8_host || head8.p; }
-    bool k_head() const { return lm_head.type == GGML_Q6_K || lm_head.type == GGML_Q5_K; }
+    bool k_head() const { return lm_head.type == GGML_Q6_K || lm_head.type == GGML_Q5_K || lm_head.type == GGML_Q8_0; }
     void * h8_host = nullptr;
     const int8_t * h8_dev_w = nullptr;
     const __half * h8_dev_s = nullptr;

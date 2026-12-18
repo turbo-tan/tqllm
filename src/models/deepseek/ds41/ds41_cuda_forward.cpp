@@ -93,11 +93,8 @@ void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *out
     if (!w.fmt) {
         const auto *weights = static_cast<const float *>(w.p);
         if (n <= 8) {
-            if (main_split_buf && w.cols >= 1024 && w.rows > 0 && w.rows * n < sm_count &&
-                size_t(n) * size_t(w.rows) * 2u <= main_split_cap) {
-                const int target_blocks = std::max(1, sm_count * 2);
-                const int max_sp = int(std::min<size_t>(16u, main_split_cap / (size_t(n) * size_t(w.rows))));
-                const int sp = std::clamp((target_blocks + w.rows * n - 1) / (w.rows * n), 2, max_sp);
+            const int sp = main_split_buf ? ds41_f32_mv_splits(w.rows, w.cols, n, sm_count, main_split_cap) : 0;
+            if (sp >= 2) {
                 common::mv_f32_splitk(weights, input, output, main_split_buf, w.rows, w.cols, n, sp, s());
                 return;
             }
@@ -230,8 +227,11 @@ void Ds41Cuda::prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, 
     common::rmsnorm(x_out, w.norm, x_out, x_h_out, cfg.hidden, cfg.rms_eps, s(), n);
     const auto &fn = w.fn.mat;
     if (overlap) {
-        if (mhc_split_buf && n == 1 && fn.rows <= mhc_split_rows && fn.cols >= 1024)
-            common::mv_f32_splitk(static_cast<const float *>(fn.p), h_in, mix_out, mhc_split_buf, fn.rows, fn.cols, n, mhc_splits, mix_stream);
+        const int sp = (mhc_split_buf && n == 1)
+                           ? ds41_f32_mv_splits(fn.rows, fn.cols, n, sm_count, mhc_split_cap)
+                           : 0;
+        if (sp >= 2)
+            common::mv_f32_splitk(static_cast<const float *>(fn.p), h_in, mix_out, mhc_split_buf, fn.rows, fn.cols, n, sp, mix_stream);
         else
             common::mv_f32(static_cast<const float *>(fn.p), h_in, mix_out, fn.rows, fn.cols, n, mix_stream);
     } else {

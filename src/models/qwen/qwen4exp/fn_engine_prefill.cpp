@@ -862,7 +862,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         // Short turns plan their own rows. Other split prompts may size chunks for the two-rank pipeline.
         const int sc_max_chunk = tqllm::flashnext::small_card_max_chunk(f_.slots >= c.experts, f_.chunk, kMaxChunk);
         const int chunk0 = turn && T < 2048 ? turn_min_chunk(T)
-                         : std::min(f_.cp->run.tune.chunk_set || !f_.cp->run.small_card ? f_.chunk : tqllm::flashnext::small_card_chunk(T, sc_max_chunk), chunk_cap);
+                         : std::min(tqllm::flashnext::small_card_prompt_chunk(T, f_.cp->run.small_card, f_.cp->run.tune.chunk_set, f_.chunk, sc_max_chunk), chunk_cap);
         const int chunk_split = split && checkpoint.run.head_only && !checkpoint.run.tune.chunk_set && !turn ? split_prefill_chunk(T, chunk0) : chunk0;
         // the floor never sits above the start (--prefill-chunk 1024 failed every chat prompt of 2048+ new tokens)
         const int min_chunk = prefill_min_chunk(chunk_split, T, turn);
@@ -937,7 +937,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             // a conversation's earlier turns were read as a cold read of its latest prompt reads them
             const size_t fixed_room = f_.plan_budget ? f_.plan_budget : base_room.room;
             const int whole_T = int(slot_context()) - 16;
-            const int grid0 = std::min(f_.cp->run.tune.chunk_set || !f_.cp->run.small_card ? f_.chunk : tqllm::flashnext::small_card_chunk(whole_T, sc_max_chunk), chunk_cap);
+            const int grid0 = std::min(tqllm::flashnext::small_card_prompt_chunk(whole_T, f_.cp->run.small_card, f_.cp->run.tune.chunk_set, f_.chunk, sc_max_chunk), chunk_cap);
             tqllm::PrefillShape sh_whole = sh; sh_whole.wide_bf16 = S().model_->prefill_wide_bf16(std::min(checkpoint.run.tune.sub, grid0));
             const tqllm::PrefillTuning tu_now = tu;
             const size_t whole_ws = (f_.cp->run.small_card && !tqllm::has_mma_m16n8() && !f_.cp->run.tune.reserve_set)
@@ -1592,6 +1592,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
         if (kv_host && S().model_) S().model_->ensure_kv_tail_on_device(S().model_->kv_capacity);
     }
+    if (S().model_) S().model_->make_host_kv_gathers();  // decode's host K/V gathers, before the refill below takes the memory
     stamp("before the bank refill"); if (tqllm::debug_on("mem")) ledger("before the bank refill");
     refill_borrowed(); f_.cp->rt.trim_below = SIZE_MAX;
     stamp("banks refilled");

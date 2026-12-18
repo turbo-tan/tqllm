@@ -288,6 +288,13 @@ int main() {
     check(small_card_chunk(25319, 32768) == 25600, "25.3K prompt: 25.6K, the largest the plan can take");
     check(small_card_chunk(25319, 16384) == 16384 && small_card_chunk(40000, 32768) == 32768, "capped at the max chunk");
     check(small_card_chunk(1, 32768) == 1024 && small_card_chunk(0, 32768) == 0, "tiny and empty prompts");
+    // #232: --prefill-chunk caps a small card's prompt chunk, it does not size a short prompt
+    check(small_card_prompt_chunk(257, true, true, 12288, 32768) == 1024, "#232: 257 tokens with --prefill-chunk 12288: one 1K chunk");
+    check(small_card_prompt_chunk(14673, true, true, 12288, 32768) == 12288, "#232: 14.7K tokens: chunks of the set 12288");
+    check(small_card_prompt_chunk(257, true, false, 16384, 32768) == 1024 && small_card_prompt_chunk(25319, true, false, 16384, 32768) == 25600,
+          "unset: the prompt's own length up to the small-card max (unchanged)");
+    check(small_card_prompt_chunk(257, false, true, 12288, 32768) == 12288 && small_card_prompt_chunk(257, false, false, 16384, 32768) == 16384,
+          "a card that is not small takes the engine chunk (unchanged)");
     check(short_prompt_chunk(300, 16384) == 2048 && short_prompt_chunk(2049, 16384) == 3072, "short prompt: its own length, at least 2K");
     check(short_prompt_chunk(16384, 16384) == 16384 && short_prompt_chunk(16385, 16384) == 16384 && short_prompt_chunk(0, 16384) == 16384,
           "a prompt of a chunk or more keeps the engine chunk");

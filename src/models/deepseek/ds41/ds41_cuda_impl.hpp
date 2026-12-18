@@ -319,8 +319,7 @@ struct Ds41Cuda final : Engine {
     int sm_count = 1;
     int attn_splits = 0;
     int attn_split_cap = 0;
-    int mhc_splits = 4;
-    int mhc_split_rows = 0;
+    size_t mhc_split_cap = 0;
     size_t main_split_cap = 0;
     size_t decode_keep_free = kDs41MinDecodeReserve;  // free bytes the decode keeps (the fit target, at least the floor)
     size_t max_layer_slot_bytes = 0;

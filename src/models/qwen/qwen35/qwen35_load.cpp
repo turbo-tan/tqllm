@@ -810,7 +810,8 @@ void Qwen35Engine::allocate() {
     ck(cudaHostAlloc(reinterpret_cast<void **>(&h_rpos), 2 * size_t(nslots) * sizeof(int), cudaHostAllocDefault));
     // any quantized target (TQ3 or a registered format such as TQ4) with a Q6_K head: the drafter and verify heads read head8
     const bool head_host = fmt_target && opt.head_host;
-    if (k_head() && (quantized || fmt_target)) {
+    // a Q8_0 head (tied Q8_0 embeddings: Qwen3.5-4B Q8_0) always gets head8: the decode and multi-token heads read it
+    if (k_head() && (quantized || fmt_target || lm_head.type == GGML_Q8_0)) {
         // head in host memory: the int8 copy is written straight into mapped host memory, so a load never holds it on
         // the device beside the Q6_K original (1.4 GB more at the load's peak than after it; the memory fit plans the end state)
         if (head_host) head8_host_alloc();
@@ -822,6 +823,8 @@ void Qwen35Engine::allocate() {
         if (head_host) head8_to_host();
         else if (lm_head.type == GGML_Q5_K)
             tqllm_cuda::q5k_to_i8(lm_head.p, const_cast<int8_t *>(w8()), const_cast<__half *>(s8()), lm_head.rows, int(H), stream);
+        else if (lm_head.type == GGML_Q8_0)
+            tqllm_cuda::q8_0_to_i8(lm_head.p, const_cast<int8_t *>(w8()), const_cast<__half *>(s8()), lm_head.rows, int(H), stream);
         else tqllm_cuda::q6k_to_i8(lm_head.p, const_cast<int8_t *>(w8()), const_cast<__half *>(s8()), lm_head.rows, int(H), stream);
         sync_ck();
         // every head read now goes through head8 (draft-vocab subsets are built from head8 rows or read from the
@@ -1674,15 +1677,16 @@ void Qwen35Engine::build_head4() {
 // engine (no kernel touches host memory: zero-copy beside the copy engine's DMA faults PCIe GPUs); the load peak is one chunk
 void Qwen35Engine::head8_to_host() {
     const int H = int(cfg.hidden), rows = lm_head.rows, chunk = std::min(rows, kHead8Chunk);
-    const bool q5 = lm_head.type == GGML_Q5_K;
-    const size_t qrow = size_t(H) / 256 * (q5 ? 176 : 210);
+    const bool q5 = lm_head.type == GGML_Q5_K, q8 = lm_head.type == GGML_Q8_0;
+    const size_t qrow = q8 ? size_t(H) / 32 * 34 : size_t(H) / 256 * (q5 ? 176 : 210);
     Buf w(size_t(chunk) * H), s(size_t(chunk) * H / 16 * 2);
     auto * hw = static_cast<int8_t *>(h8_host);
     auto * hs = reinterpret_cast<char *>(hw + size_t(rows) * H);
     for (int r0 = 0; r0 < rows; r0 += chunk) {
         const int nr = std::min(chunk, rows - r0);
         const char * src = static_cast<const char *>(lm_head.p) + size_t(r0) * qrow;
-        if (q5) tqllm_cuda::q5k_to_i8(src, w.as<int8_t>(), s.as<__half>(), nr, H, stream);
+        if (q8) tqllm_cuda::q8_0_to_i8(src, w.as<int8_t>(), s.as<__half>(), nr, H, stream);
+        else if (q5) tqllm_cuda::q5k_to_i8(src, w.as<int8_t>(), s.as<__half>(), nr, H, stream);
         else tqllm_cuda::q6k_to_i8(src, w.as<int8_t>(), s.as<__half>(), nr, H, stream);
         ck(cudaMemcpyAsync(hw + size_t(r0) * H, w.p, size_t(nr) * H, cudaMemcpyDeviceToHost, stream));
         ck(cudaMemcpyAsync(hs + size_t(r0) * H / 16 * 2, s.p, size_t(nr) * H / 16 * 2, cudaMemcpyDeviceToHost, stream));

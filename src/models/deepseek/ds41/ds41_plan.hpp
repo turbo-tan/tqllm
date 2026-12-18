@@ -113,6 +113,19 @@ inline int ds41_verify_attn_splits(int n_heads, int sm_count, int n_tokens, int 
     return cap >= 2 ? std::clamp(want, 2, cap) : 0;
 }
 
+// Shared Split-K factor for small-row FP32 GEMV (`mv_f32_splitk`): returns 0 when unsplit `mv_f32`
+// should run, or a split count in [2, min(16, partial_cap / (n * rows))]. Used by both the main
+// projection path and the overlapped mHC decode stream so 1-token decode stays bit-exact with
+// 1-token prefill across every GPU SM count (including <=36-SM cards like RTX 5060 Ti).
+inline int ds41_f32_mv_splits(int rows, int cols, int n, int sm_count, size_t partial_cap) {
+    if (cols < 1024 || rows <= 0 || n <= 0 || sm_count <= 0) return 0;
+    const size_t out_rows = size_t(n) * size_t(rows);
+    if (out_rows >= size_t(sm_count) || out_rows * 2u > partial_cap) return 0;
+    const size_t target = size_t(sm_count) * 2u;
+    const size_t max_sp = std::min<size_t>(16u, partial_cap / out_rows);
+    return int(std::clamp<size_t>(1u + (target - 1u) / out_rows, 2u, max_sp));
+}
+
 // Shared layout arithmetic for Ds41PrefillWork so ds41_prefill_work_bytes() and ensure_prefill_work()
 // never drift on chunk sizes, aliasing boundaries, or 256-byte alignments.
 struct Ds41PrefillLayout {

@@ -388,6 +388,7 @@ void argmax_cols(const float * x, int len, int ncols, uint32_t * out, void * scr
 void q6k_to_i8(const void * q6k, int8_t * w8, __half * sc, int rows, int k, cudaStream_t);
 // Q5_K [rows][k] -> int8 + FP16 scale per 16 (max-abs / 127; not exact: Q5_K values are affine)
 void q5k_to_i8(const void * q5k, int8_t * w8, __half * sc, int rows, int k, cudaStream_t);
+void q8_0_to_i8(const void * q8, int8_t * w8, __half * sc, int rows, int k, cudaStream_t);  // exact
 // logits[n][r] = sum_k W[r][k] x[n][k], x BF16 [n][k] (not rotated), FP16 tensor cores, ncols 1..12. Output FP32.
 void i8h_matvec(const int8_t * w8, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols,
                 cudaStream_t);

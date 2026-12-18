@@ -1,7 +1,7 @@
 #pragma once
-// DeepSeek-V4.1 native DSpark neural drafter (`mtp.0..2` / GGUF arch "dflash"):
-//   - Loads either a standalone GGUF drafter (`dspark-DeepSeek-V4.1-Flash-1017-{Q8_0,BF16}.gguf`, MXFP4 experts)
-//     or the MTP layers inside an EXL3 HF checkpoint folder (`hf_open_ds41_dspark`, GGML_X3 experts).
+// DeepSeek-V4.1 native DSpark neural drafter (`mtp.0..2` / GGUF arch "dflash", "deepseek41-dspark", "deepseek41-dflash-draft"):
+//   - Loads a standalone DSpark GGUF (MXFP4/K-quant/etc. experts) or the MTP layers inside an EXL3 HF checkpoint folder
+//     (`hf_open_ds41_dspark`, GGML_X3 experts).
 //   - Executes 100% locally on the last rank (`hi == target.n_layer`), where target_layers [37,38,39] and output.weight reside.
 //   - Uses target hidden taps -> fc -> enc_norm -> SWA context KV ring -> 3-layer bidirectional block forward (B=5)
 //     -> target LM head + sequential Markov head (R=256) + optional confidence head truncation.
@@ -17,6 +17,10 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+
+namespace tqllm_cuda {
+enum class DsparkRowType : uint8_t;
+}  // namespace tqllm_cuda
 
 namespace tqllm {
 
@@ -131,9 +135,10 @@ private:
     const float * enc_norm_ = nullptr;
     const float * output_norm_ = nullptr;
     const void * markov_w1_ = nullptr;
-    bool markov_w1_bf16_ = true;
+    tqllm_cuda::DsparkRowType markov_w1_type_{};
     Ds41Matrix markov_w2_;
     const float * conf_proj_ = nullptr;
+    float conf_bias_ = 0.0f;
     const float * rope_freqs_ = nullptr;
     std::vector<Ds41DsparkLayer> layers_;
 
@@ -145,7 +150,7 @@ private:
 
     // Reusable scratch (allocated once at construction; ingest buffers tiled to kIngestTile to save ~55 MiB)
     float * taps_ = nullptr;       // [ring_cap_, n_taps * H]
-    float * tap_scales_ = nullptr; // [kIngestTile] per-row FP16 overflow guard for fc(taps_)
+    float * tap_scales_ = nullptr; // [max(kIngestTile, B)] per-row FP16 overflow guard for fc(taps_) and quantized hc_*_fn(h_)
     float * fused_ = nullptr;      // [kIngestTile, H]
     float * kv_tmp_ = nullptr;     // [kIngestTile, D]
     __half * x_in_half_ = nullptr; // [B, H] dedicated normalized sublayer input (never aliased by project())

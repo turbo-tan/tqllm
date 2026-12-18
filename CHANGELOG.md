@@ -35,6 +35,11 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   text.
 - tqChat: the stats chip under each reply also shows the model name the server reported and the total time.
 
+- DeepSeek-V4.1-Flash DSpark (`-md`): also accepts community DSpark GGUF layouts (`deepseek41-dspark` with
+  `dspark.source_config` JSON / `dspark.*` overrides / `mtp.*` tensors / `F32` `markov_w1`, `deepseek41-dflash-draft`
+  with nested `dflash.*` keys / `dflash.dspark.*` tensors / 1D or 2D `F16` confidence head + optional scalar bias /
+  quantized `Q2_K` + `Q4_K` + `F16` weights, and `dflash` GGUFs omitting `dflash.has_confidence_head`). By @fdematos (#237).
+
 ### Fixed
 - Flash-Next prefill and memory planning (@jajmangold, #210-#222): a plan short of memory moves kept conversations'
   K/V instead of failing, `--prefill-chunk` below 2048 works, the plans count only the buffers they use, `--split
@@ -52,6 +57,18 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   whole output instead. (@Scoobylolo, #209)
 - FITQ: allow full-row `rot_in = 8192` (`rot_in_log2 <= 13`) to match the existing `cols <= 8192` A8 kernel width cap,
   unblocking FITQ packs that quantize `[256, 8192]` MTP hyper-connection projections with 8192-wide input rotations.
+- Flash-Next small card: `--prefill-chunk` now caps a short prompt's chunk instead of sizing it (#232, #238): on a
+  16 GB RTX 5060 Ti a 640-token tool prompt with `--prefill-chunk 12288` is planned as one 1,024-token chunk (780 MB)
+  instead of one 12,288-token chunk (967 MB). #231 (HTTP 500 without `max_tokens` on 16 GB) no longer reproduces.
+
+- Flash-Next with host K/V (the default): a long prompt (8.6K tokens, `--context 65536 --qsa-from 4096`) on a 16 GB
+  card or an RTX 3090 failed its first reply token with "out of memory (qwen4exp_qsa_gather.cu)": the host K/V row
+  gather was made after the expert banks took the free memory. A gather is now made only while it leaves 1 GB free,
+  before the bank refill when it fits; otherwise attention reads the K/V in place (same output, per query).
+
+### Known issues
+- DeepSeek-V4.1 on consumer Blackwell (sm_120, RTX 50): `ds41-cuda-parity` shows decode not bit-exact against the
+  one-token prefill reference (18 checks). It passes on RTX 3090 (sm_86) and GB10 (sm_121). Fix planned for 3.3.1.
 
 ## 3.2.0 (2026-12-13)
 

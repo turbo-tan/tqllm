@@ -2,6 +2,7 @@
 #include "ds41_kernels.cuh"
 
 #include "common_kernels.cuh"
+#include "dequant.hpp"
 #include "graph_capture.hpp"
 #include "moe_common.cuh"
 #include "moe_kernels.cuh"
@@ -79,14 +80,31 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     output_norm_ = load_vec("output_norm.weight");
     {
         const auto & mw1 = g.tensors.at("markov_w1.weight");
-        if (mw1.type != GGML_BF16 && mw1.type != GGML_F16)
-            throw std::runtime_error("deepseek41 dspark: markov_w1.weight must be BF16 or F16");
-        markov_w1_bf16_ = (mw1.type == GGML_BF16);
+        if (mw1.type == GGML_BF16) markov_w1_type_ = DsparkRowType::BF16;
+        else if (mw1.type == GGML_F16) markov_w1_type_ = DsparkRowType::F16;
+        else if (mw1.type == GGML_F32) markov_w1_type_ = DsparkRowType::F32;
+        else throw std::runtime_error("deepseek41 dspark: markov_w1.weight must be BF16, F16, or F32");
         const auto raw = g.read(mw1);
         markov_w1_ = upload(raw.data(), raw.size());
     }
     markov_w2_ = load_mat("markov_w2.weight");
-    if (cfg_.has_confidence_head) conf_proj_ = load_vec("conf_proj.weight");
+    if (cfg_.has_confidence_head) {
+        conf_proj_ = load_vec("conf_proj.weight");
+        if (const auto bit = g.tensors.find("conf_proj.bias"); bit != g.tensors.end()) {
+            const uint32_t bt = bit->second.type;
+            if (bt != GGML_F32 && bt != GGML_F16 && bt != GGML_BF16)
+                throw std::runtime_error("deepseek41 dspark: conf_proj.bias must be F32, F16, or BF16");
+            const size_t need_b = (bt == GGML_F32) ? 4u : 2u;
+            const auto raw = g.read(bit->second);
+            if (raw.size() < need_b)
+                throw std::runtime_error("deepseek41 dspark: truncated conf_proj.bias tensor");
+            float bias = 0.0f;
+            dequantize_host(bt, raw.data(), &bias, 1);
+            if (!std::isfinite(bias))
+                throw std::runtime_error("deepseek41 dspark: non-finite conf_proj.bias");
+            conf_bias_ = bias;
+        }
+    }
 
     // Precompute window RoPE frequencies matching target window RoPE.
     Ds41Config rope_cfg = target_cfg;
@@ -206,7 +224,7 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     auto ibuf = [&](size_t n) { return static_cast<int *>(alloc(n * sizeof(int))); };
 
     taps_ = fbuf(size_t(ring_cap_) * size_t(n_taps) * size_t(H));
-    tap_scales_ = fbuf(size_t(kIngestTile));
+    tap_scales_ = fbuf(size_t(std::max(kIngestTile, B)));
     fused_ = fbuf(size_t(kIngestTile) * size_t(H));
     kv_tmp_ = fbuf(size_t(kIngestTile) * size_t(D));
     proj_half_elems_ = std::max<size_t>({
@@ -473,16 +491,26 @@ void Ds41Dspark::project_pair(const Mat & a, const Mat & b, const float * x_f32,
 
 void Ds41Dspark::mhc_prepare(const Ds41Mhc & w) {
     const int B = cfg_.block_size;
+    auto project_hc_fn = [&](const Mat & fn) {
+        if (fn.fmt) {
+            // Guard unnormalized residual `h_` against FP16 saturation (> 65504 -> Inf -> NaN in Sinkhorn).
+            ds41_dspark_f32_to_half_rowscale(h_, proj_half_, tap_scales_, B, fn.cols, stream_);
+            project(fn, h_, proj_half_, mix_, B);
+            ds41_dspark_scale_rows(mix_, tap_scales_, B, fn.rows, stream_);
+        } else {
+            project(fn, h_, nullptr, mix_, B);
+        }
+    };
     if (cfg_.hc_single_pass) {
         // DeepSeek-V4.1 single-pass lagged mHC (matches Ds41Cuda::prepare_into / Ds41CpuRef::prep_mhc_sublayer):
         // consume incoming lagged `pre_` first, then compute next sublayer's `pre_` + current `post_`/`comb_`.
         ds41_hc_pre(h_, pre_, x_, cfg_.hc_mult, cfg_.hidden, B, stream_);
         common::rmsnorm(x_, w.norm, x_, x_in_half_, cfg_.hidden, cfg_.rms_eps, stream_, B);
-        project(w.fn.mat, h_, nullptr, mix_, B);
+        project_hc_fn(w.fn.mat);
         ds41_hc_mixes(h_, mix_, w.scale, w.base, pre_, post_, comb_,
                       cfg_.hc_mult, cfg_.hidden, cfg_.hc_sinkhorn_iters, cfg_.rms_eps, cfg_.hc_eps, B, stream_);
     } else {
-        project(w.fn.mat, h_, nullptr, mix_, B);
+        project_hc_fn(w.fn.mat);
         ds41_hc_mixes(h_, mix_, w.scale, w.base, pre_, post_, comb_,
                       cfg_.hc_mult, cfg_.hidden, cfg_.hc_sinkhorn_iters, cfg_.rms_eps, cfg_.hc_eps, B, stream_);
         ds41_hc_pre(h_, pre_, x_, cfg_.hc_mult, cfg_.hidden, B, stream_);
@@ -745,10 +773,10 @@ void Ds41Dspark::run_trunk_ops(const int * pos_dev, bool need_conf) {
     // RMS-normalized hidden state for the target LM head into `x_` / `x_in_half_`.
     ds41_hc_collapse_into(h_, cfg_.hc_single_pass ? pre_ : nullptr, h_final_, 0, H, hc, H, B, stream_);
     common::rmsnorm(h_final_, output_norm_, x_, x_in_half_, H, cfg_.rms_eps, stream_, B);
-    ds41_dspark_gather_row(markov_w1_, markov_w1_bf16_, dev_toks_, markov_lat_, markov_lat_h_, V, R, stream_);
+    ds41_dspark_gather_row(markov_w1_, markov_w1_type_, dev_toks_, markov_lat_, markov_lat_h_, V, R, stream_);
     if (need_conf) {
         ds41_dspark_conf_dot(conf_proj_, h_final_ + size_t(slot0) * size_t(H), markov_lat_,
-                             H, R, dev_confs_, stream_);
+                             H, R, dev_confs_, stream_, conf_bias_);
     }
 }
 
@@ -759,10 +787,10 @@ void Ds41Dspark::run_head_ops(const Mat & lm_head, int mk, bool need_conf) {
             logits_, mk);
     for (int k = 0; k < mk; ++k) {
         if (k > 0) {
-            ds41_dspark_gather_row(markov_w1_, markov_w1_bf16_, dev_toks_ + k, markov_lat_, markov_lat_h_, V, R, stream_);
+            ds41_dspark_gather_row(markov_w1_, markov_w1_type_, dev_toks_ + k, markov_lat_, markov_lat_h_, V, R, stream_);
             if (need_conf) {
                 ds41_dspark_conf_dot(conf_proj_, h_final_ + size_t(slot0 + k) * size_t(H), markov_lat_,
-                                     H, R, dev_confs_ + k, stream_);
+                                     H, R, dev_confs_ + k, stream_, conf_bias_);
             }
         }
         project(markov_w2_.mat, markov_lat_, markov_lat_h_, markov_bias_, 1);

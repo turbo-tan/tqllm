@@ -1193,16 +1193,26 @@ void test_cuda_mhc_decode(GgufFile g, const Ds41Config &cfg, const std::vector<u
         return a.size() == b.size() && std::all_of(a.begin(), a.end(), [](float v) { return std::isfinite(v); }) &&
                std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
     };
-    for (uint32_t p = 0; p < ids.size(); ++p) {
-        std::vector<float> want(size_t(cfg.n_layer) * cfg.hidden, NAN), got = want;
-        const bool capture = p % 2 == 0;
-        // Restart on the same buffers before doing any work on the reference.
-        const auto next = decode.step(ids[p], p, true, capture ? got.data() : nullptr);
-        const auto token = serial.forward(&ids[p], int(p), 1, true, want.data(), /*is_prefill=*/true);
-        const auto pos = " at position " + std::to_string(p);
-        if (capture) check(exact(want, got), "mHC hidden bits" + pos);
-        check(next == token && exact(gpu_logits(serial), gpu_logits(decode)), "mHC token and logits" + pos);
-    }
+    auto run_mhc_parity = [&](int fake_sm) {
+        const int saved_s = serial.sm_count, saved_d = decode.sm_count;
+        if (fake_sm > 0) serial.sm_count = decode.sm_count = fake_sm;
+        const std::string tag = fake_sm > 0 ? (" (sm_count=" + std::to_string(fake_sm) + ")") : "";
+        for (uint32_t p = 0; p < ids.size(); ++p) {
+            std::vector<float> want(size_t(cfg.n_layer) * cfg.hidden, NAN), got = want;
+            const bool capture = p % 2 == 0;
+            // Restart on the same buffers before doing any work on the reference.
+            const auto next = decode.step(ids[p], p, true, capture ? got.data() : nullptr);
+            const auto token = serial.forward(&ids[p], int(p), 1, true, want.data(), /*is_prefill=*/true);
+            const auto pos = " at position " + std::to_string(p) + tag;
+            if (capture) check(exact(want, got), "mHC hidden bits" + pos);
+            check(next == token && exact(gpu_logits(serial), gpu_logits(decode)), "mHC token and logits" + pos);
+        }
+        serial.sm_count = saved_s;
+        decode.sm_count = saved_d;
+    };
+    run_mhc_parity(0);
+    run_mhc_parity(36);  // RTX 5060 Ti (36 SMs): ceil(72/24)=3
+    run_mhc_parity(20);  // <=24-SM GPU: w.rows >= sm_count (unsplit vs split-K)
 }
 
 std::string test_cuda_expert_budgets(const std::string &dir, uint64_t multiplier) {
