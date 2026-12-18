@@ -583,6 +583,68 @@ int main(int argc, char ** argv) {
             }
         }
     }
+    // TQT3 (308, KB=6, 50 B/128) and TQT2 (307, KB=4, 34 B/128) routed expert formats (e.g. DSpark TQT).
+    {
+        struct SubSpec { uint32_t ty; int kb; const char * name; };
+        const SubSpec subs[] = {{tqllm::GGML_TQT3, 6, "TQT3"}, {tqllm::GGML_TQT2, 4, "TQT2"}};
+        std::normal_distribution<float> nd(0.f, 1.f);
+        for (const auto & sp : subs) {
+            const auto * efmt = tqllm::expert_weight_format(sp.ty);
+            check(efmt && efmt->has_expert_matvec() && efmt->has_expert_matvec2() && efmt->has_expert_dedup(),
+                  std::string(sp.name) + ": expert_weight_format registered with matvec2+dedup", efmt ? 0.0 : 1.0);
+            if (!efmt) continue;
+            const int rows = 128, cols = 512, experts = 4, topk = 2, ntok = 3;
+            const size_t sb = size_t(sp.kb) * 8u, gb = 2u + sb;
+            const size_t ng = size_t(experts) * size_t(rows) * size_t(cols / 128);
+            auto make_sub = [&] {
+                std::vector<char> raw(ng * gb);
+                for (size_t g = 0; g < ng; ++g) {
+                    const __half sc = __float2half_rn(0.05f + 0.02f * float(g % 7));
+                    std::memcpy(raw.data() + g * gb, &sc, 2);
+                    for (size_t b = 0; b < sb; ++b) raw[g * gb + 2 + b] = char(rng() & 0xFFu);
+                }
+                return raw;
+            };
+            const auto raw_a = make_sub(), raw_b = make_sub();
+            const tqllm::Mat ma = efmt->load(raw_a, experts * rows, cols, up, nullptr);
+            const tqllm::Mat mb = efmt->load(raw_b, experts * rows, cols, up, nullptr);
+            std::vector<__half> x(size_t(ntok) * size_t(cols));
+            for (auto & v : x) v = __float2half_rn(nd(rng));
+            std::vector<int> ids = {0, 2, 1, 2, 0, 3};
+            auto * dx = dev(x);
+            auto * dids = dev(ids);
+            auto * ya = dalloc<__nv_bfloat16>(size_t(ntok * topk) * size_t(rows));
+            auto * yb = dalloc<__nv_bfloat16>(size_t(ntok * topk) * size_t(rows));
+            auto * ya2 = dalloc<__nv_bfloat16>(size_t(ntok * topk) * size_t(rows));
+            auto * yb2 = dalloc<__nv_bfloat16>(size_t(ntok * topk) * size_t(rows));
+            efmt->expert_matvec(ma, dx, ya, rows, dids, ntok, topk, false, nullptr);
+            efmt->expert_matvec(mb, dx, yb, rows, dids, ntok, topk, false, nullptr);
+            efmt->expert_matvec2(ma, mb, dx, ya2, yb2, rows, dids, ntok, topk, nullptr);
+            const auto ha = host(ya, size_t(ntok * topk) * size_t(rows));
+            const auto hb = host(yb, size_t(ntok * topk) * size_t(rows));
+            const auto ha2 = host(ya2, size_t(ntok * topk) * size_t(rows));
+            const auto hb2 = host(yb2, size_t(ntok * topk) * size_t(rows));
+            const bool pair_ok = std::memcmp(ha.data(), ha2.data(), ha.size() * 2) == 0 &&
+                                 std::memcmp(hb.data(), hb2.data(), hb.size() * 2) == 0;
+            check(pair_ok, std::string(sp.name) + ": expert_matvec2 == 2x expert_matvec (bit-exact)", pair_ok ? 0.0 : 1.0);
+            // Verify against CPU dequantize_host + rot128 reference on expert 0, token 0.
+            std::vector<float> w_rot(size_t(rows) * size_t(cols));
+            tqllm::dequantize_host(sp.ty, raw_a.data(), w_rot.data(), int64_t(rows) * cols);
+            auto * dxr = dalloc<__half>(size_t(cols));
+            efmt->rot128_rows(dx, dxr, 1, cols, nullptr);
+            const auto hxr = host(dxr, size_t(cols));
+            double num = 0.0, den = 0.0;
+            for (int r = 0; r < rows; ++r) {
+                double ref = 0.0;
+                for (int c = 0; c < cols; ++c) ref += double(w_rot[size_t(r) * size_t(cols) + size_t(c)]) * double(__half2float(hxr[size_t(c)]));
+                const double got = double(__bfloat162float(ha[size_t(r)]));
+                num += (got - ref) * (got - ref);
+                den += ref * ref;
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-18));
+            check(rel < 5e-3, std::string(sp.name) + ": expert_matvec matches CPU dequantize_host + rot128", rel);
+        }
+    }
     const cudaError_t e = cudaDeviceSynchronize();
     check(e == cudaSuccess, std::string("CUDA: ") + cudaGetErrorString(e));
     for (void * p : allocs) cudaFree(p);

@@ -40,7 +40,8 @@ namespace {
 void check(const TrellisCall & k) {
     const Trellis & t = k.t;
     const bool code = (t.kb >= 4 && t.kb <= 7 && (t.group == 640 || (t.group == 512 && !t.mix))) ||
-                      (t.kb == 8 && (t.group == 512 || t.group == 128) && !t.mix);  // k = 8: FNT8 512-groups, TQT 128
+                      (t.kb == 8 && t.group == 512 && !t.mix) ||
+                      ((t.kb == 4 || t.kb == 6 || t.kb == 8) && t.group == 128 && !t.mix);  // TQT2 / TQT3 / TQT 128-groups
     if (!code || !k.w || !k.sc || (k.op != TrellisOp::DequantRot && !k.x) || !k.y || k.rows <= 0 || k.cols <= 0 || k.cols % t.group)
         throw std::invalid_argument("trellis: invalid pointer, code or shape");
     if ((k.op == TrellisOp::MatvecBf16Pair || k.op == TrellisOp::DedupPair || k.op == TrellisOp::MatvecBf16PairSwiglu) && (!k.wb || !k.scb || (k.op != TrellisOp::MatvecBf16PairSwiglu && !k.yb)))
