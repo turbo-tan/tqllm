@@ -32,37 +32,35 @@ All three lossless / standard formats are wired into the engine (3-format synthe
 
 ## Running on 2x RTX 3090 (48 GiB VRAM) + 128 GiB RAM
 
-With `--split layer`, `tqllm` balances blocks across both GPUs, keeps `token_embd.weight` host-resident, fills spare VRAM with hot routed-expert banks (`MixedExpertCache`), caches cold routed experts in pinned host RAM (`HostExpertTier` with deficit class weighting and `O_DIRECT` / page-cache discard when experts exceed RAM), calibrates actual PCIe H2D / host DDR / CPU kernel bandwidth once at load, and overlaps cold-expert CPU execution (`HostTierCpuExec` with `ClampedReluSqr`) behind the mixer + shared expert via Shortcut-MoE routing:
+With `--split layer`, `tqllm` automatically runs **in-process across local GPUs (no NCCL or `--tp-*` flags needed; explicit `--tp-rank`/`--tp-world` still selects multi-process NCCL/TCP for multi-node)**, balances blocks across both GPUs, keeps `token_embd.weight` host-resident, fills spare VRAM with hot routed-expert banks (`MixedExpertCache`), caches cold routed experts in pinned host RAM (`HostExpertTier` with deficit class weighting and `O_DIRECT` / page-cache discard when experts exceed RAM), calibrates actual PCIe H2D / host DDR / CPU kernel bandwidth once at load, and overlaps cold-expert CPU execution (`HostTierCpuExec` with `ClampedReluSqr`) behind the mixer + shared expert via Shortcut-MoE routing:
 
 - **Full-RAM models (Nano 95B on 128 GiB RAM)**: chunked 1024-token prefill with disjoint-phase activation scratch, double-buffered slot uploads, async CPU-lane cold offload, double-buffered (`8+8`) transient GPU scratch waves (0 VRAM bank evictions), zero-sync `E/E` full-bank GPU routing (`moe_dedup_maps`), and full 2-GPU chunk pipelining (**~1,759 tok/s** 80K prefill, **~89 tok/s** 80K cached decode @ 400K context).
 - **NVMe-spilling models (Flash 422B `MXFP4_MOE` on 48 GiB VRAM + 128 GiB RAM)**: adaptive 512-token chunks (`hidden > 4096`), **layer-outer super-window prefill** up to 16,384 tokens (amortizing cold NVMe expert reads across the full window with bounded 8-expert scan lots and 8+8 transient scratch waves: **~170 tok/s** @ 4K, **~266 tok/s** @ 8.6K, **~319 tok/s** @ 32K), streaming NVMe decode co-execution (`take_ready_cpu_lane_misses`), and peer-wait deferred async promotions (**~11-12 tok/s** warm decode with MTP ON, **~12.8 tok/s** with `--no-mtp`, up to 131K+ context).
 
 ```bash
-# Nano 95B (official HF folder, 400K context; MTP & vision auto-load)
-# Terminal 1 (rank 0, GPU 0, serves OpenAI API on port 8080; add --no-mtp to disable MTP)
-CUDA_VISIBLE_DEVICES=0 ./build/tqserve \
+# Single-process 2-GPU --split layer (auto-detects local GPUs, no NCCL or --tp-* flags needed)
+# Nano 95B (official HF folder, 400K context; MTP & vision auto-load, add --no-mtp to disable MTP)
+./build/tqserve \
   --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
-  --split layer --tp-rank 0 --tp-world 2 --tp-port 29600 \
-  --context 400000 --host 0.0.0.0 --port 8080
-
-# Terminal 2 (rank 1, GPU 1, follower)
-CUDA_VISIBLE_DEVICES=1 ./build/tqserve \
-  --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
-  --split layer --tp-rank 1 --tp-world 2 --tp-peer 127.0.0.1 --tp-port 29600 \
-  --context 400000
+  --split layer --context 400000 --host 0.0.0.0 --port 8080
 
 # Flash 422B (MXFP4_MOE multi-shard GGUF + BF16 mmproj, 65K-131K context)
+./build/tqserve \
+  --model /path/to/NemoChonk-Flash-422B-A24B-Preview-MXFP4_MOE-00001-of-00007.gguf \
+  --mmproj /path/to/mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf \
+  --split layer --context 65536 --host 0.0.0.0 --port 8080
+
+# Multi-process / multi-node --split layer (explicit --tp-rank / --tp-world over NCCL/TCP):
 # Terminal 1 (rank 0, GPU 0)
 CUDA_VISIBLE_DEVICES=0 ./build/tqserve \
   --model /path/to/NemoChonk-Flash-422B-A24B-Preview-MXFP4_MOE-00001-of-00007.gguf \
   --mmproj /path/to/mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf \
   --split layer --tp-rank 0 --tp-world 2 --tp-port 29600 \
   --context 65536 --host 0.0.0.0 --port 8080
-
 # Terminal 2 (rank 1, GPU 1)
 CUDA_VISIBLE_DEVICES=1 ./build/tqserve \
   --model /path/to/NemoChonk-Flash-422B-A24B-Preview-MXFP4_MOE-00001-of-00007.gguf \
-  --split layer --tp-rank 1 --tp-world 2 --tp-peer 127.0.0.1 --tp-port 29600 \
+  --split layer --tp-rank 1 --tp-world 2 --tp-peer <rank0-ip> --tp-port 29600 \
   --context 65536
 ```
 

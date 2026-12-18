@@ -9,6 +9,7 @@
 #include "nemochonk_plan.hpp"
 
 #ifdef NEMOCHONK_TEST_CUDA
+#include "device_caps.hpp"
 #include "engine.hpp"
 #include "nemochonk_cuda.hpp"
 #include "tqllm/model.hpp"
@@ -285,6 +286,57 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
         CHECK(st_sw[1] > 0 && st_sw[1] == st_full[1] && st_sw[2] == st_full[2]);
         CHECK(d_sw < 0.05 && c_sw > 0.9999);
         CHECK(out_super == out_full);
+    }
+
+    // Single-process in-process --split layer parity across local GPUs (no NCCL):
+    // verifies MTP decode, prefix cache reuse, prompt-image relay to rank last, and clean thread teardown.
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2 && device_caps(1).mma_m16n8) {
+        EngineOptions opt_inproc;
+        opt_inproc.split_layers = true;
+        opt_inproc.native_mtp = true;
+        opt_inproc.fit = false;
+        opt_inproc.split_at = {2};
+        Model m_ip(p_flash.string(), "", 64, 1, opt_inproc);
+        m_ip.set_ignore_eos(true);
+
+        uint64_t st_ip[5] = {};
+        const auto gen_ip = m_ip.generate_spec(u_ids, 8, 2, st_ip);
+        CHECK(st_ip[1] == st_fl[1] && st_ip[2] == st_fl[2]);
+        CHECK(gen_ip == gen_base);
+
+        // Turn 2 live prefix cache reuse across in-process ranks (full Turn 1 prompt + reply + new user suffix)
+        std::vector<uint32_t> u_turn2 = u_ids;
+        u_turn2.insert(u_turn2.end(), gen_base.begin(), gen_base.end());
+        u_turn2.push_back(15);
+        u_turn2.push_back(22);
+        CHECK(m_ip.prefix_reuse(0, u_turn2) == uint32_t(u_ids.size() + gen_base.size() - 1u));
+        uint64_t st_ref_t2[5] = {}, st_ip_t2[5] = {};
+        const auto ref_turn2 = m_mtp.generate_spec(u_turn2, 6, 2, st_ref_t2);
+        const auto ip_turn2 = m_ip.generate_spec(u_turn2, 6, 2, st_ip_t2);
+        CHECK(st_ip_t2[1] == st_ref_t2[1] && st_ip_t2[2] == st_ref_t2[2]);
+        CHECK(ip_turn2 == ref_turn2);
+
+        // Multimodal prompt images relayed from rank 0 -> rank last over InProcTransport
+        std::vector<float> img_emb(size_t(4) * size_t(D));
+        for (size_t i = 0; i < img_emb.size(); ++i) img_emb[i] = 0.05f * std::sin(float(i) * 0.13f);
+        struct DevImgGuard {
+            float * p = nullptr;
+            ~DevImgGuard() { if (p) cudaFree(p); }
+        } d_img;
+        CHECK(cudaSetDevice(0) == cudaSuccess);
+        CHECK(cudaMalloc(&d_img.p, img_emb.size() * sizeof(float)) == cudaSuccess);
+        CHECK(cudaMemcpy(d_img.p, img_emb.data(), img_emb.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        std::vector<uint32_t> img_ids = {1, 4, 10, 10, 12, 13, 8, 17};
+        const std::vector<Model::PromptImage> ims = {{2u, 2, 2, d_img.p, 0x123456789abcdef0ull}};
+        uint64_t st_ref_img[5] = {}, st_ip_img[5] = {};
+        m_mtp.set_prompt_images(ims);
+        const auto ref_img = m_mtp.generate_spec(img_ids, 6, 2, st_ref_img);
+        m_ip.set_prompt_images(ims);
+        const auto ip_img = m_ip.generate_spec(img_ids, 6, 2, st_ip_img);
+        CHECK(st_ref_img[1] > 0 && st_ip_img[1] == st_ref_img[1] && st_ip_img[2] == st_ref_img[2]);
+        CHECK(ip_img == ref_img);
+        std::fprintf(stderr, "nemochonk-parity [flash-q8-4d-postattn-mtp] 2-GPU in-process --split layer (MTP+cache+vision): EXACT\n");
     }
 #endif
 }

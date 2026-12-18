@@ -195,6 +195,7 @@ void NemoChonkCuda::set_prompt_images(const std::vector<PromptImage> & images) {
 
 int NemoChonkCuda::lend_device_memory(size_t bytes) {
     if (!bytes || unusable) return 0;
+    const NemoChonkScopedDevice dev_guard(owner_dev);
     synchronize();
     if (device_free_bytes() >= bytes || !bank) return 0;
     int lent = 0;
@@ -215,6 +216,7 @@ void NemoChonkCuda::return_device_memory() noexcept {
         vision_lent.clear();
         return;
     }
+    const NemoChonkScopedDevice dev_guard(owner_dev);
     try {
         (void)cudaDeviceSynchronize();
         for (const auto & kv : vision_lent) {
@@ -236,9 +238,12 @@ void NemoChonkCuda::return_device_memory() noexcept {
 
 bool NemoChonkCuda::first_logits(std::vector<float> & out) const {
     if (!first_logits_ready || !scores) return false;
+    const NemoChonkScopedDevice dev_guard(owner_dev);
     out.resize(size_t(cfg.vocab));
-    if (cudaMemcpy(out.data(), scores, out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (cudaMemcpy(out.data(), scores, out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError();
         return false;
+    }
     return mask_nonfinite_logits(out.data(), int(out.size()));
 }
 
@@ -837,6 +842,10 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
     return std::make_unique<NemoChonkCuda>(g, std::move(cfg), context, range, std::move(comm),
                                            expert_budget, keep_free, planned_experts, host_avail,
                                            enable_mtp, prompt_cache);
+}
+
+void nemochonk_calibrate_cpu_lane(Engine & engine) {
+    if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) nc->calibrate_cpu_lane_once();
 }
 
 void nemochonk_fit_host_tier(Engine & engine) {

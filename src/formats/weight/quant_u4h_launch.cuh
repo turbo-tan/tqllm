@@ -19,8 +19,11 @@ void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT *
         return;
     }
     if (mt < 0 && ncols <= 8) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = 0; }
+        std::lock_guard<std::mutex> lk(u4h_tuned_mutex());
         auto & tm = u4h_tuned<FMT + (DT ? 64 : 0)>();
-        const auto it = tm.find({rows, k * 2 + (ncols > 1 ? 1 : 0)});
+        const auto it = tm.find({dev, rows, k * 2 + (ncols > 1 ? 1 : 0)});
         mt = it == tm.end() ? 1 : it->second;
     }
     if (ncols <= 8 && mt == 5) {  // MT 1 with prefetch

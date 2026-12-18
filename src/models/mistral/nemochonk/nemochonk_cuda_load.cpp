@@ -201,6 +201,10 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     if (mtp_enabled && !cfg.has_mtp)
         throw std::invalid_argument("nemochonk: --mtp requested but checkpoint has no MTP head");
     require_mma("NemoChonk (CUDA engine)");
+    if (cudaGetDevice(&owner_dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        owner_dev = 0;
+    }
     nemochonk_validate_schema(g, cfg);
     eos_id = nemochonk_eos_id(g, cfg);
     if (const auto it = g.kv.find("tokenizer.ggml.tokens"); it != g.kv.end()) {
@@ -265,6 +269,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
 }
 
 NemoChonkCuda::~NemoChonkCuda() {
+    const NemoChonkScopedDevice dev_guard(owner_dev);
     drain_streams();
     mm_img_host.clear();
     dsa_idx_scores_mem.reset();
@@ -285,6 +290,25 @@ NemoChonkCuda::~NemoChonkCuda() {
             if (char * m = host_tier->release_chunk_noexcept(k)) (void)cudaFreeHost(m);
         }
     }
+    // Destroy all CUDA resources while owner_dev is still active (member dtors run after dev_guard unwinds).
+    bank.reset();
+    host_tier.reset();
+    pc_snap = PrefixSnap{};
+    pc_sys = PrefixSnap{};
+    pc_anchor = PrefixSnap{};
+    dsa_kv.reset();
+    dsa_ik_kv.reset();
+    kv_memory.reset();
+    blas.reset();
+    for (auto & ev : lot_slots_ev) ev.reset();
+    mtp_embed_ev.reset();
+    cpu_out_ev.reset();
+    sync_ev.reset();
+    route_ev.reset();
+    miss_stream.reset();
+    stream.reset();
+    memory.clear();
+    host_memory.clear();
 }
 
 void NemoChonkCuda::load_weights(const GgufFile & g) {
@@ -1293,6 +1317,7 @@ void NemoChonkCuda::calibrate_cpu_lane_once() {
     if (cpu_lane_calibrated) return;
     cpu_lane_calibrated = true;
     if (!cpu_exec) return;
+    const NemoChonkScopedDevice dev_guard(owner_dev);
 
     int coherent = 0;
     {
@@ -1399,12 +1424,17 @@ void NemoChonkCuda::calibrate_cpu_lane_once() {
 
 void NemoChonkCuda::fit_host_tier() {
     if (!host_tier || !bank || host_tier->chunks() <= 0 || host_tier_min_viable_chunks > host_tier->chunks()) return;
+    const NemoChonkScopedDevice dev_guard(owner_dev);
     const size_t chunk_b = host_tier->chunk_bytes();
+    const size_t local_ranks = size_t(std::max(1, tp ? tp->local_ranks() : 1));
     const int before = host_tier->attached_chunks();
     const size_t cur_avail = host_available_ram_bytes();
     const bool want_detach = before > 0 && cur_avail < host_tier_reserve_b;
-    // Require 1 extra chunk of headroom on post-startup re-attaches (hysteresis prevents drain_idle oscillation).
-    const size_t attach_reserve = host_tier_fitted_once ? (host_tier_reserve_b + chunk_b) : host_tier_reserve_b;
+    // Leave per-rank headroom on initial fit (preventing downstream ranks from starving upstream ranks or lazy
+    // host buffers) and 1 extra chunk of hysteresis on later re-attaches so drain_idle never oscillates.
+    const size_t attach_reserve = host_tier_fitted_once
+        ? (host_tier_reserve_b + chunk_b)
+        : (host_tier_reserve_b + (local_ranks > 1u ? local_ranks * chunk_b : size_t(0)));
     const int target_add = !want_detach
         ? host_tier_attach_chunks(before, host_tier->chunks(), host_tier_min_viable_chunks,
                                   uint64_t(cur_avail), uint64_t(attach_reserve), uint64_t(chunk_b))
@@ -1437,7 +1467,7 @@ void NemoChonkCuda::fit_host_tier() {
             if (!cpu_lane_calibrated) calibrate_cpu_lane_once();
             for (int k = 0; k < host_tier->chunks(); ++k) {
                 if (host_tier->attached(k)) continue;
-                if (host_available_ram_bytes() < host_tier_reserve_b + chunk_b) break;
+                if (host_available_ram_bytes() < attach_reserve + chunk_b) break;
                 char * m = nullptr;
                 if (cudaMallocHost(reinterpret_cast<void **>(&m), chunk_b) != cudaSuccess) {
                     (void)cudaGetLastError();

@@ -18,6 +18,9 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               size_t * planned_experts = nullptr, size_t host_avail = 0,
                                               bool enable_mtp = false, bool prompt_cache = true);
 
+// Calibrate PCIe/DDR/CPU-lane once (call across all ranks BEFORE pinning host RAM in nemochonk_fit_host_tier).
+void nemochonk_calibrate_cpu_lane(Engine & engine);
+
 // Attach/fit elastic pinned host expert tier chunks after --fit settles (avoids pinning RAM during OOM retries).
 void nemochonk_fit_host_tier(Engine & engine);
 

@@ -142,6 +142,9 @@ struct CudaKvMemory : KvMemory {
     void unreserve(void * base, size_t n) override {
         const auto it = ranges.find(reinterpret_cast<CUdeviceptr>(base));
         if (it == ranges.end()) return;
+        int prev_dev = -1;
+        const bool switch_dev = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev);
+        if (switch_dev && cudaSetDevice(dev) != cudaSuccess) (void)cudaGetLastError();
         cudaDeviceSynchronize();  // not the stream: the engine may have destroyed it already (WSL then loses the context)
         for (const auto & m : it->second) {
             cuMemUnmap(m.at, m.bytes);
@@ -150,6 +153,7 @@ struct CudaKvMemory : KvMemory {
         }
         cuMemAddressFree(it->first, n);
         ranges.erase(it);
+        if (switch_dev && prev_dev >= 0 && cudaSetDevice(prev_dev) != cudaSuccess) (void)cudaGetLastError();
     }
 };
 }  // namespace

@@ -274,15 +274,20 @@ __host__ __device__ inline int tq_split_point(int qpos) {
 // power cap). Launch configuration only: the arithmetic, and so every output bit, does not change. The carveout is per
 // function: a kernel that also serves 1-column decode gets a second instance for this.
 inline void prefer_l1(const void * kern, int threads, size_t dyn_smem = 0) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();
+        return;
+    }
     static std::mutex mu;
-    static std::unordered_set<const void *> done;
+    static std::unordered_set<const void *> done[64];
     {
         std::lock_guard<std::mutex> lock(mu);
-        if (!done.insert(kern).second) return;
+        if (!done[dev].insert(kern).second) return;
     }
-    int dev = 0, per_sm = 0, smem_sm = 0, reserved = 0;
+    int per_sm = 0, smem_sm = 0, reserved = 0;
     cudaFuncAttributes fa{};
-    if (cudaGetDevice(&dev) != cudaSuccess || cudaFuncGetAttributes(&fa, kern) != cudaSuccess ||
+    if (cudaFuncGetAttributes(&fa, kern) != cudaSuccess ||
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kern, threads, dyn_smem) != cudaSuccess ||
         cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, dev) != cudaSuccess || smem_sm <= 0) {

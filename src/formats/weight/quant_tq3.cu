@@ -129,14 +129,25 @@ void tq3_matvec_h_variant(const void * w, const __half * xh, __nv_bfloat16 * y, 
 }
 
 // 0 narrow, 1 / 2 prefetching with 1 / 2 row tiles, 3 / 4 row-tiled x2 / x4.
-static std::map<std::pair<int, int>, int> & tq3_tuned() {
-    static std::map<std::pair<int, int>, int> m;
+static std::mutex & tq3_tuned_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+static std::map<std::tuple<int, int, int>, int> & tq3_tuned() {
+    static std::map<std::tuple<int, int, int>, int> m;
     return m;
 }
 
 void tq3_tune(const void * w, int rows, int k, cudaStream_t s) {
     if (!tqllm::has_mma_m16n8()) return;
-    if (tq3_tuned().count({rows, k}) || !tune_pointer_ok(w)) return;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = 0; }
+    {
+        std::lock_guard<std::mutex> lk(tq3_tuned_mutex());
+        if (tq3_tuned().count({dev, rows, k})) return;
+    }
+    if (!tune_pointer_ok(w)) return;
     __half * x = nullptr;
     __nv_bfloat16 * y = nullptr;
     tune_scratch(&x, size_t(8) * k * 2, &y, size_t(8) * rows * 2, "tq3_tune");
@@ -149,7 +160,10 @@ void tq3_tune(const void * w, int rows, int k, cudaStream_t s) {
         if (ms < best_ms * 0.98f) best_ms = ms, best = v;  // keep the lower variant unless clearly faster
     }
     tune_done(x, y, "tq3_tune");
-    tq3_tuned()[{rows, k}] = best;
+    {
+        std::lock_guard<std::mutex> lk(tq3_tuned_mutex());
+        tq3_tuned()[{dev, rows, k}] = best;
+    }
     if (tqllm::debug_on("tune")) std::fprintf(stderr, "tq3_tune %d x %d -> variant %d (%.1f us)\n", rows, k, best, best_ms * 1000.f);
 }
 
@@ -159,9 +173,16 @@ void tq3_matvec_h(const void * w, const __half * xh, __nv_bfloat16 * y, int rows
     const auto * wp = static_cast<const uint4 *>(w);
     const int grid = (rows + 15) / 16;
     if (ncols <= 8) {  // tuned shape
-        const auto it = tq3_tuned().find({rows, k});
-        if (it != tq3_tuned().end() && (it->second != 0 || ncols == 8)) {
-            tq3_matvec_h_variant(w, xh, y, rows, k, ncols, it->second, s);
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = 0; }
+        int variant = -1;
+        {
+            std::lock_guard<std::mutex> lk(tq3_tuned_mutex());
+            const auto it = tq3_tuned().find({dev, rows, k});
+            if (it != tq3_tuned().end()) variant = it->second;
+        }
+        if (variant >= 0 && (variant != 0 || ncols == 8)) {
+            tq3_matvec_h_variant(w, xh, y, rows, k, ncols, variant, s);
             return;
         }
     }

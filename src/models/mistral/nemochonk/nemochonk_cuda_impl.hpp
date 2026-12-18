@@ -45,6 +45,22 @@ struct NemoChonkDeviceFree {
 struct NemoChonkHostFree {
     void operator()(void * p) const { cudaFreeHost(p); }
 };
+struct NemoChonkScopedDevice {
+    int prev = -1;
+    bool switched = false;
+    explicit NemoChonkScopedDevice(int target) noexcept {
+        if (target < 0) return;
+        if (cudaGetDevice(&prev) == cudaSuccess && prev != target) {
+            if (cudaSetDevice(target) == cudaSuccess) switched = true;
+            else (void)cudaGetLastError();
+        }
+    }
+    ~NemoChonkScopedDevice() noexcept {
+        if (switched && prev >= 0 && cudaSetDevice(prev) != cudaSuccess) (void)cudaGetLastError();
+    }
+    NemoChonkScopedDevice(const NemoChonkScopedDevice &) = delete;
+    NemoChonkScopedDevice & operator=(const NemoChonkScopedDevice &) = delete;
+};
 using NemoChonkAlloc = std::unique_ptr<void, NemoChonkDeviceFree>;
 using NemoChonkHostAlloc = std::unique_ptr<void, NemoChonkHostFree>;
 
@@ -52,6 +68,7 @@ struct NemoChonkKv {
     std::unique_ptr<KvPool> pool;
     std::unique_ptr<KvStore> store;
     void init(KvMemory & mem, int layers, int rows, size_t key_row, size_t value_row = 0);
+    void reset() noexcept { store.reset(); pool.reset(); }
     void * base(int layer, bool key) const { return store ? store->base(layer, key) : nullptr; }
 };
 
@@ -234,7 +251,8 @@ struct NemoChonkCuda final : Engine {
     uint32_t context() const override { return capacity; }
     size_t kv_device_bytes() const override { return kv_bytes_total; }
 
-    // Host-tier attachment (called from builtin_cuda.cpp after --fit settles)
+    // Host-tier attachment & CPU-lane calibration (called from builtin_cuda.cpp after --fit settles)
+    void calibrate_cpu_lane_once();
     void fit_host_tier();
     int bank_capacity_for_layer(int layer) const;
 
@@ -245,6 +263,7 @@ struct NemoChonkCuda final : Engine {
     const int chunk;
     const bool mtp_enabled;
     const bool prompt_cache_on;
+    int owner_dev = 0;
 
     uint32_t eos_id = 2;
     uint32_t position = 0;
@@ -503,7 +522,6 @@ struct NemoChonkCuda final : Engine {
     // Setup helpers
     void load_weights(const GgufFile & g);
     size_t setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail);
-    void calibrate_cpu_lane_once();
     void allocate_state();
     void ensure_verify_snapshots();
     void ensure_indexer_scores(int n, int seq_len);

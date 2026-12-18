@@ -15,9 +15,14 @@ namespace tqllm_cuda {
 // Per-shape row tiling for <= 8 columns (u4h_tune; bit-identical for every MT), one map per format, keyed by
 // (rows, k * 2 + wide): one column (decode) and 2..8 columns (verify) are timed apart - the 8-column winner applied to
 // one column ran MiniMax's 6144 x 6144 shared experts at ~150 GB/s instead of ~280 on a GB10.
+inline std::mutex & u4h_tuned_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
 template <int FMT>
-inline std::map<std::pair<int, int>, int> & u4h_tuned() {  // inline: one map per format for every file
-    static std::map<std::pair<int, int>, int> m;
+inline std::map<std::tuple<int, int, int>, int> & u4h_tuned() {  // inline: one map per format for every file
+    static std::map<std::tuple<int, int, int>, int> m;
     return m;
 }
 

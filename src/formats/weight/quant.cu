@@ -652,12 +652,21 @@ void u4h_matvec_mt(const uint8_t * w4, const __half2 * sm, const __half * xh, __
 template <int FMT, bool DT = false>
 static void tune_impl(const uint8_t * w4, const __half2 * sm, int rows, int k, cudaStream_t s) {
     if (!tqllm::has_mma_m16n8()) return;  // times the MMA row tilings; the SIMT path has nothing to tune
-    if (u4h_tuned<FMT + (DT ? 64 : 0)>().count({rows, k * 2}) || !tune_pointer_ok(w4)) return;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = 0; }
+    {
+        std::lock_guard<std::mutex> lk(u4h_tuned_mutex());
+        if (u4h_tuned<FMT + (DT ? 64 : 0)>().count({dev, rows, k * 2})) return;
+    }
+    if (!tune_pointer_ok(w4)) return;
     __half * x = nullptr;
     __nv_bfloat16 * y = nullptr;
     tune_scratch(&x, size_t(8) * k * 2, &y, size_t(8) * rows * 2, "u4h_tune");
     cudaMemsetAsync(x, 0, size_t(8) * k * 2, s);
-    for (int cols : {1, 8}) {
+    int best_cols[2] = {1, 1};
+    float best_ms_cols[2] = {0.f, 0.f};
+    for (int ci = 0; ci < 2; ++ci) {
+        const int cols = ci == 0 ? 1 : 8;
         int best = 1;
         float best_ms = 1e30f;
         for (int mt : {1, 2, 4, 5}) {  // 5: MT 1 with prefetch
@@ -665,11 +674,20 @@ static void tune_impl(const uint8_t * w4, const __half2 * sm, int rows, int k, c
             const float ms = timed_cold([&] { u4h_launch<__nv_bfloat16, FMT, DT>(w4, sm, x, y, rows, k, cols, s, mt); }, 12, s);
             if (ms < best_ms * 0.98f) best_ms = ms, best = mt;
         }
-        u4h_tuned<FMT + (DT ? 64 : 0)>()[{rows, k * 2 + (cols > 1 ? 1 : 0)}] = best;
-        if (tqllm::debug_on("tune"))
-            std::fprintf(stderr, "u4h_tune fmt %d%s %d x %d, %d col -> MT %d (%.1f us)\n", FMT, DT ? " tiled" : "", rows, k, cols, best, best_ms * 1000.f);
+        best_cols[ci] = best;
+        best_ms_cols[ci] = best_ms;
     }
     tune_done(x, y, "u4h_tune");
+    {
+        std::lock_guard<std::mutex> lk(u4h_tuned_mutex());
+        auto & tm = u4h_tuned<FMT + (DT ? 64 : 0)>();
+        tm[{dev, rows, k * 2}] = best_cols[0];
+        tm[{dev, rows, k * 2 + 1}] = best_cols[1];
+    }
+    if (tqllm::debug_on("tune")) {
+        std::fprintf(stderr, "u4h_tune fmt %d%s %d x %d, 1 col -> MT %d (%.1f us)\n", FMT, DT ? " tiled" : "", rows, k, best_cols[0], best_ms_cols[0] * 1000.f);
+        std::fprintf(stderr, "u4h_tune fmt %d%s %d x %d, 8 col -> MT %d (%.1f us)\n", FMT, DT ? " tiled" : "", rows, k, best_cols[1], best_ms_cols[1] * 1000.f);
+    }
 }
 
 void u4h_tune(const uint8_t * w4, const __half2 * sm, int rows, int k, cudaStream_t s) { tune_impl<0>(w4, sm, rows, k, s); }
