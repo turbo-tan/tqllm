@@ -87,7 +87,13 @@ void NemoChonkCuda::drain_idle() {
 void NemoChonkCuda::set_prompt_images(const std::vector<PromptImage> & images) {
     require_usable();
     pending_images.clear();
-    if (images.empty()) return;
+    if (images.empty()) {
+        if (active_images.empty() && !mm_img_host.empty()) {
+            mm_img_host.clear();
+            mm_img_host.shrink_to_fit();
+        }
+        return;
+    }
     try {
         std::vector<PromptImage> sorted = images;
         std::sort(sorted.begin(), sorted.end(), [](const PromptImage & a, const PromptImage & b) {
@@ -174,6 +180,10 @@ void NemoChonkCuda::set_prompt_images(const std::vector<PromptImage> & images) {
         throw;
     } catch (...) {
         pending_images.clear();
+        if (active_images.empty() && !mm_img_host.empty()) {
+            mm_img_host.clear();
+            mm_img_host.shrink_to_fit();
+        }
         if (tp) {
             unusable = true;
             tp->shutdown();
@@ -280,6 +290,8 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
         for (size_t i = 0; i < ids.size(); i += size_t(chunk)) {
             if (!tp && prefill_cancelled()) {
                 active_images.clear();
+                mm_img_host.clear();
+                mm_img_host.shrink_to_fit();
                 valid = false;
                 throw PrefillCancelled();
             }
@@ -291,9 +303,17 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
             }
         }
         active_images.clear();
+        if (!mm_img_host.empty()) {
+            mm_img_host.clear();
+            mm_img_host.shrink_to_fit();
+        }
         return true;
     } catch (...) {
         active_images.clear();
+        if (!mm_img_host.empty()) {
+            mm_img_host.clear();
+            mm_img_host.shrink_to_fit();
+        }
         throw;
     }
 }

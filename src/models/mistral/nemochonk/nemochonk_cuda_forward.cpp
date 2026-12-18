@@ -239,10 +239,9 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
         nemochonk_cuda::layernorm_f32(x_buf, w.idx_q_norm_w, w.idx_q_norm_b, dsa_x_ln,
                                       q_half ? input_half : nullptr, cfg.hidden, cfg.idx_norm_eps, n, s());
         project(w.idx_wqb, dsa_x_ln, q_half ? input_half : nullptr, dsa_iq, n);
+        ensure_indexer_scores(std::min(n, kNemoChonkIdxChunk), seq_len);
         for (int t0 = 0; t0 < n; t0 += kNemoChonkIdxChunk) {
             const int step = std::min(kNemoChonkIdxChunk, n - t0);
-            const int sub_seq = pos + t0 + step;
-            ensure_indexer_scores(step, sub_seq);
             nemochonk_cuda::dsa_indexer_topk(dsa_iq + size_t(t0) * size_t(ih * id),
                                              iw_p + size_t(t0) * size_t(ih),
                                              ac.ik, dsa_idx_scores,

@@ -79,6 +79,7 @@ void gdp_recurrence_mamba2(const float * q_act, const float * k_act, const float
 // ---- DSA Lightning Indexer + NoPE Sparse MQA ----
 inline constexpr int kDsaTopkBlocks = 32;
 inline constexpr int kDsaTopkScratchStride = 2048 + 4 + 2 * kDsaTopkBlocks;  // uint32_t per token
+inline constexpr int kDsaMqaMaxSplitTokens = 8;
 inline constexpr int kDsaMqaMaxSplits = 16;
 inline constexpr int kDsaMqaSplitStride = 256 + 4;  // 16-byte aligned floats per (token, split, head)
 

@@ -812,7 +812,7 @@ void launch_dsa_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_b
 
     if (n_head == 16 && head_dim == 256) {
         const int max_sel = kSparse ? ((pos + n > top_k) ? top_k : (pos + n)) : (pos + n);
-        const bool use_split = (split_scratch != nullptr && n <= 8 && max_sel >= 512);
+        const bool use_split = (split_scratch != nullptr && n <= kDsaMqaMaxSplitTokens && max_sel >= 512);
         if (use_split) {
             int splits = (n <= 2) ? 16 : (n <= 4) ? 12 : 8;
             splits = std::min(splits, kDsaMqaMaxSplits);
@@ -861,7 +861,7 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
                       float * scores_buf, int * topk_ids,
                       int idx_n_head, int idx_dim, int pos, int n, int top_k, cudaStream_t s,
                       uint32_t * topk_scratch) {
-    if (n <= 0) return;
+    if (n <= 0 || top_k <= 0) return;
     const int seq_len = pos + n;
     if (idx_dim == 128 && idx_n_head == 4) {
         const int nt_max = (n < 8) ? n : 8;

@@ -656,7 +656,7 @@ void NemoChonkCuda::allocate_state() {
             dsa_topk_scratch = alloc<uint32_t>(idx_rows * size_t(nemochonk_cuda::kDsaTopkScratchStride));
         }
         if (cfg.n_head == 16 && cfg.head_dim == 256) {
-            dsa_mqa_split_scratch = alloc<float>(size_t(kNemoChonkVerifyMax) *
+            dsa_mqa_split_scratch = alloc<float>(size_t(nemochonk_cuda::kDsaMqaMaxSplitTokens) *
                                                  size_t(nemochonk_cuda::kDsaMqaMaxSplits) * 16u *
                                                  size_t(nemochonk_cuda::kDsaMqaSplitStride));
         }
