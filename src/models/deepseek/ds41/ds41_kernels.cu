@@ -3,6 +3,7 @@
 #include "common_kernels.cuh"
 
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 

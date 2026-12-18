@@ -11,6 +11,7 @@
 //      experts (the base blocks keep theirs) and refuses while one of its blocks is pinned
 #include "host_expert_tier.hpp"
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <set>
