@@ -600,9 +600,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // the kept states this request cannot read go before the plan reads the free memory (#241: a new conversation left the
     // last one's snapshot on the device, uncounted, and a 119K prompt on a 16 GB card was refused 37-71 MB short)
     {   const auto drop = tqllm::flashnext::kept_states_unread(P0, S().grid_snap_, S().block_snap_);
-        if (drop.snapshot && tqllm::debug_on("mem"))
-            std::fprintf(stderr, "LEDGER kept snapshot dropped: %.0f MB (a new conversation does not read it)\n",
-                         (SlotState::kept_bytes(S().snap_state_) + SlotState::kept_bytes(S().snap_conv_) + SlotState::kept_bytes(S().snap_ple_)) / 1048576.0);
+        const size_t kept = drop.snapshot ? SlotState::kept_bytes(S().snap_state_) + SlotState::kept_bytes(S().snap_conv_) + SlotState::kept_bytes(S().snap_ple_) : 0;
+        if (kept && tqllm::debug_on("mem"))
+            std::fprintf(stderr, "LEDGER kept snapshot dropped: %.0f MB (a new conversation does not read it)\n", kept / 1048576.0);
         if (drop.snapshot) S().drop_snapshot();
         if (drop.grid) S().drop_grid();  // the K/V below the grid state is read again
         if (drop.block) S().drop_block();
