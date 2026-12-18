@@ -70,6 +70,8 @@ jobs:
       CUDA_VER: '12.8'
       CUDA_INSTALLER: https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe
       CUDA_PATH: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPILERCHECK: content
     steps:
       - uses: actions/checkout@v4
 
@@ -102,9 +104,41 @@ jobs:
             if ($_ -match '^([^=]+)=(.*)$') { "$($Matches[1])=$($Matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV } }
           "$env:CUDA_PATH\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
+      # ccache for cl and nvcc (Release: no /Zi, which ccache cannot cache): keys unique per run, restore the newest of
+      # this branch, else main's; a v* tag only restores
+      - name: ccache binary
+        shell: bash
+        run: |
+          f=ccache-4.14.4-windows-x86_64.zip
+          cd "$RUNNER_TEMP" && curl -sSfL -o $f https://github.com/ccache/ccache/releases/download/v4.14.4/$f
+          echo "e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e  $f" | sha256sum -c -
+          unzip -q $f
+          echo "$RUNNER_TEMP/ccache-4.14.4-windows-x86_64" >> "$GITHUB_PATH"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: ccache (restore and save)
+        if: github.ref_type != 'tag'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-msvc-cuda12.8-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-msvc-cuda12.8-${{ github.ref_name }}-
+            ccache-msvc-cuda12.8-main-
+      - name: ccache (restore only, v* tag)
+        if: github.ref_type == 'tag'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-msvc-cuda12.8-main-
+          restore-keys: |
+            ccache-msvc-cuda12.8-main-
+
       - name: Configure
         shell: pwsh
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DBUILD_TESTING=ON
+        run: |
+          ccache -z
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DBUILD_TESTING=ON `
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
 
       - name: Host objects (every C++ file of tqserve, MSVC)
         shell: bash
@@ -135,3 +169,8 @@ jobs:
           sed 's/^/- /' rest_failed.txt >> $GITHUB_STEP_SUMMARY
           for f in $(cat rest_failed.txt); do grep -A3 "^FAILED: .*$f" rest.log | grep -m1 -E "error C|fatal error" | sed "s#^#$f: #" || true; done | cut -c1-240
           exit $rc
+
+      - name: ccache statistics
+        if: always()
+        shell: bash
+        run: ccache -s || true
