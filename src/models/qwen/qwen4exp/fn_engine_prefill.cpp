@@ -524,14 +524,20 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         prepare_split_prefill_phase(two_rank_single_slot, agreed_failure, phase);
     };
     auto & checkpoint = *f_.cp; const auto & c = checkpoint.config;
+    // a thinking budget's phase 2 continues phase 1's own state (continuation_reuse), chat or not, cache on or off: it is
+    // read as the last reply's state (live), and the slot's kept states (snapshot, grid) stay as phase 1 left them
+    const int held = cur_imgs.empty() && S().model_ ? tqllm::flashnext::continuation_reuse(continuation_, S().held_, S().held_seq_, prompt) : 0;
+    S().held_seq_.clear(); S().held_ = 0;
+    const int held_snap = held ? S().snap_ : 0;  // phase 1's kept snapshot (prompt cache on), kept through phase 2
     // a chat prompt (turn chunks) resumes only at a kept message start, never from the last reply's own state (live_)
-    const bool chat = turns() && turn_prompt(prompt, f_.cp->run.im_start);
+    const bool chat_prompt = turns() && turn_prompt(prompt, f_.cp->run.im_start);
+    bool chat = !held && chat_prompt;
     int P0 = 0;  // prompt positions [0, P0) come from this slot's last request
     bool verify_prefix = false;
     prepare([&] {
         require(!prompt.empty() && prompt.size() + count + 16 <= slot_context(), "prompt plus max_tokens exceeds the slot context");
-        if (sharing()) park_swap(prompt, cur_imgs, count);
-        P0 = !caching() ? 0 : chat ? (S().model_ ? reusable_prefix(S().seq_, S().imgs_, S().snap_, prompt, cur_imgs) : 0) : reuse(S(), prompt, cur_imgs);
+        if (sharing() && !held) park_swap(prompt, cur_imgs, count);  // phase 2: the slot holds its own state
+        P0 = held ? held : !caching() ? 0 : chat ? (S().model_ ? reusable_prefix(S().seq_, S().imgs_, S().snap_, prompt, cur_imgs) : 0) : reuse(S(), prompt, cur_imgs);
         // the state before an idle prefill (prefill_ahead), or at the last block or grid boundary
         if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().alt_seq_, S().alt_imgs_, S().alt_snap_, prompt, cur_imgs))) S().swap_alt();
         if (chat && S().model_ && !P0 && (P0 = reusable_prefix(S().block_seq_, S().block_imgs_, S().block_snap_, prompt, cur_imgs))) { S().swap_block(); S().drop_block(); }
@@ -554,7 +560,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         verify_prefix = P0 && tqllm::debug_on("pc_verify");
     });
     if (two_rank_single_slot) {
-        const SplitKeptPrefix mine{P0, !chat && P0 && P0 == S().live_, P0 ? S().snap_rows_ : 0,
+        const SplitKeptPrefix mine{P0, (held && P0 == held) || (!chat && P0 && P0 == S().live_), P0 ? S().snap_rows_ : 0,
                                    caching() ? (chat ? 2 : 1) : 0, verify_prefix};
         SplitKeptPrefix ranks[2];
         two_rank_single_slot->ctl_all_gather(&mine, ranks, sizeof mine);
@@ -596,7 +602,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                           : caching() ? cached_sequence_rows(prompt.size(), reserve, size_t(slot_context())) : prompt.size() + reserve + 16;
     if (!P0 && slots_.size() == 1 && !caching() && f_.kv_capacity_full && f_.kv_capacity_full <= 32768 && !f_.cp->run.small_card)
         seq_rows = std::max(seq_rows, std::min<size_t>(size_t(f_.kv_capacity_full), 16384));
-    const bool live = !chat && P0 && P0 == S().live_;  // the last reply's own state: no restore
+    const bool cont = held && P0 == held;  // phase 2 continues phase 1 (else it fell back to a cold read)
+    if (held && !cont) chat = chat_prompt;
+    const bool live = cont || (!chat && P0 && P0 == S().live_);  // the last reply's own state: no restore
     // the kept states this request cannot read go before the plan reads the free memory (#241: a new conversation left the
     // last one's snapshot on the device, uncounted, and a 119K prompt on a 16 GB card was refused 37-71 MB short)
     {   const auto drop = tqllm::flashnext::kept_states_unread(P0, S().grid_snap_, S().block_snap_);
@@ -800,7 +808,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     std::vector<int> starts;
     int snap = 0;
     bool snap_at_start = false, turn = false, turn_lm = false, planned = false;
-    int keep_snap = P0;  // no new snapshot: the restored one still holds P0
+    int keep_snap = cont ? held_snap : P0;  // no new snapshot: the restored one still holds P0 (phase 2: phase 1's)
     int grid = 0;  // turn: the chunk grid inside a message (a constant of the server, set with the plan)
     int gsnap = 0;  // turn: the second state to keep, at the kept message's last grid boundary (0: none)
     int bsnap = 0;  // turn: the third, at its last selection-block boundary inside a chunk (0: none)
@@ -915,10 +923,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         S().out_.clear(); S().out_view_.clear(); S().pen_upto_ = 0; std::fill(S().pen_seen_.begin(), S().pen_seen_.end(), uint8_t(0)); S().generate_ = int(count); S().steps_ = S().toks_ = S().offered_ = 0; S().taken_ = {}; S().refilled_ = false; S().pick_ = {}; S().live_drafts_ = {}; S().dcut_ = {}; if (f_.cp->run.unified_memory || f_.slots >= c.experts) S().dcut_.seed_unified();
         if (chat) starts = turn_starts(ids, f_.cp->run.im_start);
         turn = chat && (!starts.empty() || P0 > 0);
-        S().chat_ = chat;
-        snap = chat ? turn_kept_at(starts, P0) : caching() ? snapshot_at(P, P0, kTail) : 0;
+        if (!cont) S().chat_ = chat;  // phase 2: phase 1's prompt kind decides what a next turn resumes from
+        snap = cont ? 0 : chat ? turn_kept_at(starts, P0) : caching() ? snapshot_at(P, P0, kTail) : 0;
         turn_lm = turn && (turn_fast ? turn_fast_has_long(P0, P, snap) : turn_has_long(starts, P0, P));
-        snap_at_start = live && !snap;
+        snap_at_start = live && !snap && !cont;
         if (snap_at_start) take_snapshot(S());  // a short next message: the same prompt again restores here
         f_.cp->rt.kv_plan_rows = 0;  // the decode share until this request's plan says more (reserve_banks)
         stamp("model ready");
@@ -1030,7 +1038,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 std::fprintf(stderr, "tqllm: turn chunks: grid %d, selection block %d (this prompt: %d of %d tokens, %zu message starts, chunk %d)%s\n", grid, block, T, P, starts.size(), chunk,
                              cut ? ": a message is longer than the plan's chunk, this read can differ from a cold one" : "");
             told_grid = grid; told_block = block;
-            if (!cut && !S().stash_) gsnap = turn_grid_kept_at(starts, P0, snap ? snap : P, grid);
+            if (!cut && !S().stash_) gsnap = turn_grid_keep(starts, P0, snap ? snap : P, grid);
             // --split layer, one sequence (where the block grid was measured exact): the state at the message's last block
             // boundary too. A read resumed there reads the cold read's grid chunks from it: the first one is short, so the
             // last rank waits less for the first (2x 3090, 64K after 32K: chunks counted from 30720 instead read 8192 + 1137
@@ -1516,6 +1524,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // stops part way leaves none of them half-written behind a valid position
     if (kept[0]) { S().grid_seq_.clear(); S().grid_snap_ = 0; }
     if (kept[1]) { S().block_seq_.clear(); S().block_snap_ = 0; }
+    // resumed exactly at the kept grid boundary (turn_grid_keep): the restored state, before any row is read, is that one
+    if (kept[0] && kept[0] == P0) { take_kept(S(), 0, -1); taken[0] = 1; }
     auto after_chunk = [&](int b, int e, const Device<float> * rows, pclk::time_point tl) {
         if (e == P && (heads_parked || kv_inline)) {  // picked after the trunk buffers go and the heads are back, or after the K/V catch-up below
             PersistentAlloc keep; last_row = std::make_unique<Device<float>>(size_t(c.hidden));

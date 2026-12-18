@@ -98,6 +98,9 @@ class FlashNextEngine final : public tqllm::Engine {
         std::vector<int> seq_; int snap_ = 0, live_ = 0, snap_rows_ = 0; bool chat_ = false;
         std::vector<tqllm::ImageSpanKey> imgs_;
         bool serving_ = false;  // a request is in this slot (spec_begin .. spec_finish / spec_abort): --split experts rank 1 is not idle
+        // thinking budget phase 1 (set_continuation(1)): its own state ends at held_ (held_seq_ = prompt ++ output), kept
+        // for phase 2 with the prompt cache on or off (continuation_reuse); phase 2's start or set_continuation(0) ends it
+        std::vector<int> held_seq_; int held_ = 0;
         std::vector<std::unique_ptr<Device<float>>> snap_state_, snap_conv_, snap_ple_;
         // prefill_ahead (one slot, turn chunks): the state at the generation prompt stays as alt_ while the snapshot moves
         // to the end of the answer as the client is expected to send it back; a next prompt that differs there (the client
@@ -250,7 +253,24 @@ public:
         sl.done_ = true; sl.serving_ = false; ep_note_state();
         try { if (sl.model_) { if (sl.model_->mtp_pending) (void) sl.model_->mtp_batch_end(); cudaDeviceSynchronize(); cudaGetLastError(); sl.model_.reset(); } } catch (...) {}
         sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
-        sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear();
+        sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear(); sl.held_seq_.clear(); sl.held_ = 0;
+    }
+    // without the prompt cache a finished request's model goes, unless it is small enough to keep for the next one
+    bool keep_uncached_model(const SlotState & sl) const {
+        return slots_.size() == 1 && !f_.cp->run.small_card && sl.model_ && !sl.model_->any_host_kv() && sl.model_->kv_capacity <= 32768;
+    }
+    // thinking budget phases (Engine::set_continuation): phase 1's finish keeps its state for phase 2 (held_); any other
+    // phase releases what an earlier phase 1 held in an idle slot (a phase 1 that had no phase 2)
+    int continuation_ = 0;
+    void set_continuation(int phase) override {
+        const auto lk = ep_lock();
+        continuation_ = phase;
+        if (phase == 2) return;
+        for (auto & sl : slots_) {
+            if (sl.serving_ || !sl.held_) continue;
+            sl.held_seq_.clear(); sl.held_ = 0;
+            if (!caching() && !keep_uncached_model(sl)) { cudaDeviceSynchronize(); sl.model_.reset(); }
+        }
     }
     void set_prompt_images(const std::vector<PromptImage> & images) override;
     // a cancelled request: the answer ends at the tokens it has; the next spec_advance (spec_finish's loop) takes the
@@ -305,13 +325,19 @@ public:
                          (unsigned long long) S().steps_, (unsigned long long) f_.cache->prefetched(), (unsigned long long) f_.cache->prefetch_used(),
                          (unsigned long long) s.pf_pending, (unsigned long long) s.pf_running, (unsigned long long) s.pf_waited_unread, (unsigned long long) s.pf_skipped);
         }
+        // thinking budget phase 1: its state (prompt ++ output, the last token not yet read) stays for phase 2
+        S().held_seq_.clear(); S().held_ = 0;
+        if (continuation_ == 1 && S().model_ && !S().out_.empty() && S().ctx_.size() >= S().plen_) {
+            S().held_seq_.assign(S().ctx_.begin(), S().ctx_.begin() + long(S().plen_));
+            S().held_seq_.insert(S().held_seq_.end(), S().out_.begin(), S().out_.end());
+            S().held_ = S().model_->position + 1 == int(S().held_seq_.size()) ? S().model_->position : 0;
+            if (!S().held_) S().held_seq_.clear();
+        }
         if (!caching()) {
             S().live_ = S().snap_ = 0;
             S().seq_.clear();
             S().imgs_.clear();
-            const bool keep_for_reuse = slots_.size() == 1 && !f_.cp->run.small_card && S().model_ &&
-                                        !S().model_->any_host_kv() && S().model_->kv_capacity <= 32768;
-            if (!keep_for_reuse) S().model_.reset();
+            if (!S().held_ && !keep_uncached_model(S())) S().model_.reset();
         }
         else if (slots_.size() == 1 && S().model_ && !S().out_.empty()) {  // the reply's state stays for the next turn
             S().seq_.insert(S().seq_.end(), S().out_.begin(), S().out_.end());
