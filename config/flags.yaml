@@ -47,6 +47,10 @@ flags:
     kind: user
     default: "auto"
     doc: "DeepSeek-V4.1: SuffixCopy context-lookup speculative drafting depth (auto: adaptive up to 6 tokens, 0 / off: disable, 1..7: explicit max draft tokens)"
+  - name: TQLLM_DS41_DRAFT
+    kind: user
+    default: "0"
+    doc: "DeepSeek-V4.1: enable session-aware n-gram drafting (per-request SuffixCopy(2) + 32K session SuffixCopy(3) + adaptive policy) beside SuffixCopy (1 enables, 0 keeps default SuffixCopy)"
   - name: TQLLM_DS41_DSPARK_CONF
     kind: user
     default: "auto"

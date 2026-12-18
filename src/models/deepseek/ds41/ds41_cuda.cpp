@@ -25,6 +25,11 @@ using Clock = std::chrono::steady_clock;
 uint64_t elapsed_us(Clock::time_point start, Clock::time_point end) {
     return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
 }
+bool ds41_uses_iq_vec(const Mat &m) {
+    if (!m.fmt || !tqllm::has_mma_m16n8() || m.cols < 1024 || (m.cols % 256) != 0) return false;
+    const int k = m.fmt->expert_kernel_id();
+    return (k == 8 || k == 11) && tqllm_cuda::get_expert_mt(k) == 2;
+}
 
 }  // namespace
 
@@ -148,9 +153,10 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     validate(ids.data(), pos, ids.size());
     verify_pending = VerifyPending{};
     try {
-        const int engram_w = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
-        const size_t win = use_layer_major(ids.size()) ? std::min<size_t>(ids.size(), size_t(pf_window)) : size_t(chunk);
-        fit_host_tier_for_request(win * size_t(std::max(cfg.hidden, engram_w)) * sizeof(float) * 2);
+        if (!use_layer_major(ids.size())) {
+            const int engram_w = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
+            fit_host_tier_for_request(size_t(chunk) * size_t(std::max(cfg.hidden, engram_w)) * sizeof(float) * 2);
+        }
     } catch (...) {
         Ds41PrefillBorrow empty{};
         fail_prefill_setup(empty);
@@ -158,6 +164,7 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     }
     first_logits_ready = false;
     prof.begin_request();
+    tier_log.begin_request(ids.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
     if (use_layer_major(ids.size())) {
         prefill_layer_major(ids.data(), int(pos), int(ids.size()));
     } else {
@@ -170,6 +177,7 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
         }
     }
     if (prof.on) prof.end_request(tp ? tp->rank() : 0);
+    tier_log.end_prefill(tp ? tp->rank() : 0, cache_stats(), bank ? bank->host_tier() : nullptr);
     if (route_trace.on) {
         route_trace.flush();
         route_trace.seed_pending = route_trace.on;
@@ -396,7 +404,8 @@ void Ds41Cuda::spec_abort(int) {
     generated.clear();
     clear_session_state();
     vision_lent.clear();
-    copy_idx.reset();
+    if (ngram_draft) ngram_spec.begin({}, false);
+    else copy_idx.reset();
     if (dspark) dspark->reset();
     verify_pending = VerifyPending{};
     spec_steps = spec_drafted = spec_accepted = 0;
@@ -425,7 +434,8 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
     spec_suffix_limit = drafts < 0 ? 0
                       : drafts > 0 ? spec_draft_limit
                       : default_suffix_draft;
-    copy_idx.reset();
+    if (ngram_draft) ngram_spec.begin(ids, spec_suffix_limit > 0);
+    else copy_idx.reset();
     if (pf_session.active) {
         release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
         pf_session = Ds41PrefillSession{};
@@ -435,6 +445,7 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
     first_logits_ready = false;
     generation_limit = uint32_t(std::min<size_t>(limit, capacity - ids.size() + 1));
     prof.begin_request();
+    tier_log.begin_request(ids.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
 
     // From here a failure (including rank-local host/image/device allocation) can hit one rank only:
     // fail_prefill_setup() tears down the split link, marks split ranks unusable, and resets session state.
@@ -443,7 +454,7 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
         active_keys.reserve(active_images.size());
         for (const auto &im : active_images)
             active_keys.push_back({im.at, im.count, int32_t(im.nx), int32_t(im.ny), im.key});
-        if (spec_suffix_limit > 0) copy_idx.append(ids.data(), ids.size());
+        if (!ngram_draft && spec_suffix_limit > 0) copy_idx.append(ids.data(), ids.size());
         const uint32_t resume = compute_resume(ids, active_keys);
         if (resume) {
             // Rewind logical cursor and Engram n-gram history to exact state right before `resume`.
@@ -481,17 +492,19 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
         pf_session.fresh = fresh;
         pf_session.offset = 0;
         pf_session.layer_major = use_layer_major(fresh);
-        pf_session.win_cap = pf_session.layer_major ? int(std::min<size_t>(fresh, size_t(pf_window))) : chunk;
+        pf_session.win_cap = pf_session.layer_major
+            ? ds41_balanced_prefill_window(int(fresh), pf_window, chunk, kDs41PlanPrefillMax)
+            : chunk;
         pf_session.cand_stride = pf_session.layer_major ? request_cand_stride(ids.size()) : block_stride;
         pf_session.widx = 0;
         pf_session.start = Clock::now();
-        {
-            const int engram_w = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
-            fit_host_tier_for_request(size_t(pf_session.win_cap) * size_t(std::max(cfg.hidden, engram_w)) * sizeof(float) * 2);
-        }
         if (pf_session.layer_major) {
-            pf_session.borrow = acquire_prefill_work(pf_session.win_cap, pf_session.cand_stride);
-            (void)ensure_prefill_work(pf_session.win_cap, pf_session.cand_stride);
+            pf_session.super_cap = prepare_super_prefill(int(fresh), pf_session.win_cap, pf_session.cand_stride,
+                                                         pf_session.borrow, /*keep_dspark_last_win=*/true);
+        } else {
+            const int engram_w = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
+            fit_host_tier_for_request(size_t(pf_session.win_cap) * size_t(std::max(cfg.hidden, engram_w)) *
+                                      sizeof(float) * 2);
         }
     } catch (...) {
         fail_prefill_setup(pf_session.borrow);
@@ -508,7 +521,14 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     const size_t total = pf_session.fresh;
     const uint32_t resume = pf_session.resume;
     const uint32_t full_total = uint32_t(pf_session.prompt.size());
-    const int n = int(std::min<size_t>(size_t(pf_session.win_cap), total - pf_session.offset));
+    int step_cap = pf_session.layer_major ? std::max(pf_session.win_cap, pf_session.super_cap) : pf_session.win_cap;
+    int n = int(std::min<size_t>(size_t(step_cap), total - pf_session.offset));
+    if (pf_session.layer_major && n > pf_session.win_cap && dspark && hi == cfg.n_layer &&
+        pf_session.offset + size_t(n) == total) {
+        const int sub_win = ds41_balanced_prefill_window(n, pf_session.win_cap, chunk, pf_session.win_cap);
+        const int last_nw = sub_win > 0 ? (n - ((n - 1) / sub_win) * sub_win) : 0;
+        if (last_nw < std::min(int(full_total), dspark->ring_cap())) n = pf_session.win_cap;
+    }
     const int wpos = int(resume + pf_session.offset);
     const bool is_last = pf_session.offset + size_t(n) == total;
     const uint32_t *slice = pf_session.prompt.data() + resume + pf_session.offset;
@@ -516,8 +536,11 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     try {
         if (pf_session.layer_major) {
             Ds41PrefillWork &pf = ensure_prefill_work(pf_session.win_cap, pf_session.cand_stride);
-            const uint32_t tok = prefill_layer_major_window(
-                slice, wpos, n, pf_session.widx, is_last, resume, full_total, pf, pf_session.borrow);
+            const uint32_t tok = (super_pf_work && n > pf_session.win_cap && n <= super_pf_work->super_cap)
+                ? prefill_layer_major_super(slice, wpos, n, is_last, resume, full_total, pf, *super_pf_work,
+                                            pf_session.borrow)
+                : prefill_layer_major_window(slice, wpos, n, pf_session.widx, is_last, resume, full_total, pf,
+                                             pf_session.borrow);
             if (is_last) pending_token = tok;
         } else {
             pending_token = prefill_chunk(slice, pf_session.widx, wpos, n, is_last, is_last, /*client=*/true);
@@ -538,7 +561,10 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     first_logits_ready = scores != nullptr;
     if (generation_limit && (ignore_eos || pending_token != eos())) {
         generated.push_back(pending_token);
-        if (spec_suffix_limit > 0) copy_idx.append(pending_token);
+        if (spec_suffix_limit > 0) {
+            if (ngram_draft) ngram_spec.observe_token(pending_token);
+            else copy_idx.append(pending_token);
+        }
     }
     Ds41PrefillSession done = std::move(pf_session);
     pf_session = Ds41PrefillSession{};
@@ -554,6 +580,7 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     prefill_done = Clock::now();
     prefill_us = elapsed_us(done.start, prefill_done);
     if (prof.on) prof.end_request(tp ? tp->rank() : 0);
+    tier_log.end_prefill(tp ? tp->rank() : 0, cache_stats(), bank ? bank->host_tier() : nullptr);
     if (hook_error && defer_hook_error) deferred_hook_error = hook_error;
     else if (hook_error) std::rethrow_exception(hook_error);
     return false;
@@ -580,14 +607,38 @@ bool Ds41Cuda::spec_advance() {
     double dspark_draft_ms = 0.0;
     bool used_dspark = false;
     bool attempted_dspark = false;
+    const auto t_ngram0 = ngram_draft ? Clock::now() : Clock::time_point{};
     const int suffix_cap = std::min(max_draft, spec_suffix_limit);
     if (suffix_cap > 0) {
-        draft = copy_idx.propose(suffix_cap);
-        if (!draft.empty()) {
-            const int budget = ds41_suffix_draft_budget(copy_idx.last_match(), copy_idx.last_match_count(),
-                                                        copy_idx.last_consensus(), suffix_cap, spec_reject_streak);
-            if (budget <= 0) draft.clear();
-            else if (int(draft.size()) > budget) draft.resize(size_t(budget));
+        if (ngram_draft) {
+            if (!tp || tp->rank() == 0) draft = ngram_spec.propose(suffix_cap);
+            if (tp && tp->world() > 1) {
+                std::array<int32_t, kDs41VerifyMax + 1> mine{};
+                if (tp->rank() == 0) {
+                    const int cnt = std::min<int>(int(draft.size()), kDs41VerifyMax - 1);
+                    mine[0] = cnt;
+                    for (int i = 0; i < cnt; ++i) mine[size_t(1 + i)] = int32_t(draft[size_t(i)]);
+                }
+                std::vector<std::array<int32_t, kDs41VerifyMax + 1>> all(size_t(tp->world()));
+                tp->ctl_all_gather(mine.data(), all.data(), sizeof mine);
+                const auto &src = all[0];
+                const int cnt = std::clamp(int(src[0]), 0, suffix_cap);
+                draft.resize(size_t(cnt));
+                for (int i = 0; i < cnt; ++i) draft[size_t(i)] = uint32_t(src[size_t(1 + i)]);
+            }
+        } else {
+            draft = copy_idx.propose(suffix_cap);
+            if (!draft.empty()) {
+                if (has_dspark() && copy_idx.last_match() < 12 &&
+                    !(copy_idx.last_match_count() >= 2 && copy_idx.last_match() >= 8)) {
+                    draft.clear();
+                } else {
+                    const int budget = ds41_suffix_draft_budget(copy_idx.last_match(), copy_idx.last_match_count(),
+                                                                copy_idx.last_consensus(), suffix_cap, spec_reject_streak);
+                    if (budget <= 0) draft.clear();
+                    else if (int(draft.size()) > budget) draft.resize(size_t(budget));
+                }
+            }
         }
     }
     auto print_dspark_confs = [&] {
@@ -687,13 +738,21 @@ bool Ds41Cuda::spec_advance() {
         }
         for (int i = 0; i < accepted; ++i) {
             generated.push_back(draft[size_t(i)]);
-            if (spec_suffix_limit > 0) copy_idx.append(draft[size_t(i)]);
+            if (!ngram_draft && spec_suffix_limit > 0) copy_idx.append(draft[size_t(i)]);
         }
         const uint32_t bonus = next_out[accepted];
+        if (ngram_draft && spec_suffix_limit > 0 && (!tp || tp->rank() == 0)) {
+            std::vector<uint32_t> committed;
+            committed.reserve(size_t(accepted + 1));
+            for (int i = 0; i < accepted; ++i) committed.push_back(draft[size_t(i)]);
+            if (ignore_eos || bonus != eos()) committed.push_back(bonus);
+            ngram_spec.observe_committed(committed.data(), committed.size());
+            if (!used_dspark) ngram_spec.record_step(true, d, accepted, double(elapsed_us(t_ngram0, Clock::now())) * 1e-6);
+        }
         pending_token = bonus;
         if (!ignore_eos && bonus == eos()) return accepted > 0;
         generated.push_back(bonus);
-        if (spec_suffix_limit > 0) copy_idx.append(bonus);
+        if (!ngram_draft && spec_suffix_limit > 0) copy_idx.append(bonus);
         return true;
     }
     const uint32_t plain_pos = position;
@@ -718,7 +777,14 @@ bool Ds41Cuda::spec_advance() {
     }
     if (!ignore_eos && pending_token == eos()) return false;
     generated.push_back(pending_token);
-    if (spec_suffix_limit > 0) copy_idx.append(pending_token);
+    if (spec_suffix_limit > 0) {
+        if (ngram_draft && (!tp || tp->rank() == 0)) {
+            ngram_spec.observe_token(pending_token);
+            ngram_spec.record_step(false, 0, 0, double(elapsed_us(t_ngram0, Clock::now())) * 1e-6);
+        } else if (!ngram_draft) {
+            copy_idx.append(pending_token);
+        }
+    }
     return true;
 }
 
@@ -731,6 +797,7 @@ std::vector<uint32_t> Ds41Cuda::spec_finish(uint64_t *stats) {
         stats[4] = prefill_us;
     }
     if (route_trace.on) route_trace.flush();
+    tier_log.end_request(tp ? tp->rank() : 0, spec_steps, generated.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
     return std::move(generated);
 }
 
@@ -793,10 +860,9 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
         if (tier_cap > 0 && tier_cap < bank_cap) return false;
     }
 
-    std::vector<int> miss_asg_ids;
-    miss_asg_ids.reserve(size_t(total_asg));
-    std::vector<int> hit_uniq;
-    hit_uniq.reserve(size_t(total_asg));
+    auto & sc = cpu_lane_scratch;
+    auto & miss_asg_ids = sc.miss_asg_ids; miss_asg_ids.clear();
+    auto & hit_uniq = sc.hit_uniq; hit_uniq.clear();
     int n_vram_hit = 0;
     for (int a = 0; a < total_asg; ++a) {
         const int id = req_ids[size_t(a)];
@@ -812,7 +878,8 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     // On small incremental prefill chunks (n <= 64), fill empty slots only (max_promote=0) so hot VRAM
     // residents are never evicted or D2H-demoted across interactive follow-up turns.
     const int max_promote = (!is_prefill_chunk && int(hit_uniq.size()) < bank_cap) ? 1 : 0;
-    std::vector<int> async_promote;
+    auto & async_promote = sc.async_promote;
+    async_promote.clear();
     float async_promote_gain = 0.0f;
     const auto promote = bank->plan_cpu_lane_promotions(
         local_layer, miss_asg_ids, n, defer_heat, /*has_gpu_hits=*/n_vram_hit > 0, max_promote,
@@ -821,11 +888,10 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
         return std::find(promote.begin(), promote.end(), id) != promote.end();
     };
 
-    std::vector<int> gpu_asg_idx, gpu_req_ids, cpu_asg_idx, cpu_uniq_ids;
-    gpu_asg_idx.reserve(size_t(total_asg));
-    gpu_req_ids.reserve(size_t(total_asg));
-    cpu_asg_idx.reserve(size_t(total_asg));
-    cpu_uniq_ids.reserve(size_t(total_asg));
+    auto & gpu_asg_idx = sc.gpu_asg_idx; gpu_asg_idx.clear();
+    auto & gpu_req_ids = sc.gpu_req_ids; gpu_req_ids.clear();
+    auto & cpu_asg_idx = sc.cpu_asg_idx; cpu_asg_idx.clear();
+    auto & cpu_uniq_ids = sc.cpu_uniq_ids; cpu_uniq_ids.clear();
     for (int a = 0; a < total_asg; ++a) {
         const int id = req_ids[size_t(a)];
         if (bank->resident(local_layer, id) || is_promoted(id)) {
@@ -907,7 +973,8 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                 any_gp |= (gpu_missed[i] != 0);
             }
             has_gpu_prom = any_gp;
-            can_dedup = g.fmt && u.fmt && d.fmt &&
+            can_dedup = !ds41_uses_iq_vec(g) && !ds41_uses_iq_vec(u) && !ds41_uses_iq_vec(d) &&
+                        g.fmt && u.fmt && d.fmt &&
                         g.fmt->has_expert_dedup() && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup();
             if (can_dedup) {
                 const size_t slice_stride = 2u * size_t(kDs41VerifyMax) * size_t(K) * size_t(kDs41VerifyDedupStride);
@@ -991,7 +1058,9 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     bank->begin_cpu_lane_fetch(local_layer, cpu_uniq_ids, fetch);
 
     const size_t n_uniq = cpu_uniq_ids.size();
-    std::vector<std::vector<int>> asgs_of_u(n_uniq);
+    auto & asgs_of_u = sc.asgs_of_u;
+    if (asgs_of_u.size() < n_uniq) asgs_of_u.resize(n_uniq);
+    for (size_t u = 0; u < n_uniq; ++u) asgs_of_u[u].clear();
     for (int a : cpu_asg_idx) {
         const int id = req_ids[size_t(a)];
         const auto it = std::find(cpu_uniq_ids.begin(), cpu_uniq_ids.end(), id);
@@ -1102,24 +1171,25 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
         if (bank_miss_stream) (void) cudaStreamQuery(bank_miss_stream);
     };
 
-    std::vector<size_t> ram_u, disk_u;
-    ram_u.reserve(n_uniq);
-    disk_u.reserve(n_uniq);
+    auto & ram_u = sc.ram_u; ram_u.clear();
+    auto & disk_u = sc.disk_u; disk_u.clear();
     for (size_t u = 0; u < n_uniq; ++u) {
         if (u < fetch.ptrs.size() && fetch.ptrs[u]) ram_u.push_back(u);
         else disk_u.push_back(u);
     }
 
-    std::vector<HostTierCpuAssignment> ram_asgs, miss_asgs;
-    ram_asgs.reserve(cpu_asg_idx.size());
+    auto & ram_asgs = sc.ram_asgs; ram_asgs.clear();
+    auto & miss_asgs = sc.miss_asgs; miss_asgs.clear();
     int n_cpu_out = 0;
     const HostTierCpuTiming *cpu_cost = (size_t(local_layer) < layer_cpu_cost.size() && layer_cpu_cost[size_t(local_layer)].valid())
                                             ? &layer_cpu_cost[size_t(local_layer)]
                                             : nullptr;
     if (!ram_u.empty()) {
-        std::vector<size_t> gpu_scr_u, cpu_ram_u;
+        auto & gpu_scr_u = sc.gpu_scr_u; gpu_scr_u.clear();
+        auto & cpu_ram_u = sc.cpu_ram_u; cpu_ram_u.clear();
         if (scr_half > 0 && slot_b > 0) {
-            std::vector<int> counts(ram_u.size());
+            auto & counts = sc.counts;
+            counts.resize(ram_u.size());
             for (size_t i = 0; i < ram_u.size(); ++i) counts[i] = int(asgs_of_u[ram_u[i]].size());
             const double gpu_busy = has_gpu_prom ? (2.0 * double(slot_b) / (pcie_gbps * 1.0e6)) : 0.0;
             // Realistic GPU VRAM-hit compute overlap (~12 us/expert at n=1), avoiding over-assigning light misses to PCIe.
@@ -1214,12 +1284,13 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
 
     // Stream completed NVMe disk misses one arrival batch at a time so CPU/GPU execution of expert i
     // overlaps with ReadPool reading experts i+1..k in the background.
-    std::vector<uint8_t> disk_handled(n_uniq, 0);
+    auto & disk_handled = sc.disk_handled;
+    disk_handled.assign(n_uniq, 0);
     if (fetch.async_active && fetch.miss_pos.size() > 1) {
-        std::vector<size_t> ready_u;
+        auto & ready_u = sc.ready_u; ready_u.clear();
+        auto & batch_u = sc.batch_u;
         while (bank->take_ready_cpu_lane_misses(fetch, ready_u)) {
-            std::vector<size_t> batch_u;
-            batch_u.reserve(ready_u.size());
+            batch_u.clear();
             for (size_t u : ready_u) {
                 if (u < n_uniq && !disk_handled[u] && u < fetch.ptrs.size() && fetch.ptrs[u]) {
                     disk_handled[u] = 1;
@@ -1232,8 +1303,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
 
     bank->finish_cpu_lane_fetch(fetch);
 
-    std::vector<size_t> rem_disk_u;
-    rem_disk_u.reserve(disk_u.size());
+    auto & rem_disk_u = sc.rem_disk_u; rem_disk_u.clear();
     for (size_t u : disk_u) {
         if (disk_handled[u]) continue;
         const char *blk = (u < fetch.ptrs.size()) ? fetch.ptrs[u] : nullptr;
@@ -1357,7 +1427,8 @@ void Ds41Cuda::run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int
             ? prepare_traced_experts(layer, pos, req_ids, false, n, defer_heat)
             : bank->prepare_verify(local_layer, req_ids, n, defer_heat);
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
-        const bool can_dedup = g.fmt && u.fmt && d.fmt &&
+        const bool can_dedup = !ds41_uses_iq_vec(g) && !ds41_uses_iq_vec(u) && !ds41_uses_iq_vec(d) &&
+                               g.fmt && u.fmt && d.fmt &&
                                g.fmt->has_expert_dedup() && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup();
         if (can_dedup) {
             const auto dp = ds41_build_verify_dedup_maps(slots, bank->last_missed(), n, K);

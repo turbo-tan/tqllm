@@ -36,6 +36,8 @@
 using namespace tqllm;
 
 int ds41_cuda_serve_ext_tests(const std::string &iq_path);  // ds41_cuda_serve_ext.cpp
+int ds41_check_verify_parity(const tqllm::GgufFile &gx, const tqllm::Ds41Config &cfg_x, uint32_t ctx,
+                             const std::vector<uint32_t> &prompt, int mt, const char *label);
 
 namespace {
 
@@ -790,6 +792,114 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
         const auto vt_e = run_verify(true, false, vl_e), vt_g = run_verify(false, false, vl_g), vt_f = run_verify(false, true, vl_f);
         check(vt_g == vt_e && std::memcmp(vl_g.data(), vl_e.data(), size_t(V) * sizeof(float)) == 0, "graphed verify matches eager bitwise");
         check(vt_f == vt_e && std::memcmp(vl_f.data(), vl_e.data(), size_t(V) * sizeof(float)) == 0, "verify fallback matches eager bitwise");
+
+        // Verify(4) vs sequential step() exact parity across split-K, IQ1_S (mt=1 & mt=2), and Q5_K dense mixes (rq=true).
+        g_failures += ds41_check_verify_parity(g, cfg, ctx, prompt, 2, "verify(4) matches sequential step() bitwise under split-K");
+
+        // H=1024, F=1024: triggers k_iq_vec_matvec (mt=2), MMA u4h (mt=1), and Q5_K dense weights.
+        {
+            auto make_kquant = [](uint32_t type, int rows, int cols, uint32_t seed) {
+                const size_t blk_bytes = type == GGML_Q6_K ? 210u : type == GGML_Q5_K ? 176u : 144u;
+                const size_t nb = size_t(rows) * size_t(cols / 256);
+                std::vector<uint8_t> raw(nb * blk_bytes);
+                uint64_t s = uint64_t(seed) * 6364136223846793005ull + 1442695040888963407ull;
+                for (size_t b = 0; b < nb; ++b) {
+                    uint8_t *p = raw.data() + b * blk_bytes;
+                    for (size_t i = 0; i < blk_bytes; ++i) {
+                        s = s * 6364136223846793005ull + 1442695040888963407ull;
+                        p[i] = uint8_t(s >> 56);
+                    }
+                    p[0] = uint8_t(0x30 + (b & 0x3f));
+                    p[1] = 0x08;
+                    p[2] = uint8_t(0x20 + ((b * 3) & 0x3f));
+                    p[3] = 0x08;
+                }
+                return raw;
+            };
+            constexpr int BH = 1024, BF = 1024, BQR = 256, BOR = 256;
+            OaGgufBuilder bb;
+            bb.kv_str("general.architecture", "deepseek41");
+            bb.kv_u32("deepseek41.block_count", L);
+            bb.kv_u32("deepseek41.embedding_length", BH);
+            bb.kv_u32("deepseek41.attention.head_count", nh);
+            bb.kv_u32("deepseek41.attention.head_count_kv", 1);
+            bb.kv_u32("deepseek41.attention.key_length", D);
+            bb.kv_u32("deepseek41.attention.value_length", D);
+            bb.kv_u32("deepseek41.rope.dimension_count", rd);
+            bb.kv_f32("deepseek41.rope.freq_base", 10000.0f);
+            bb.kv_f32("deepseek41.attention.compress_rope_freq_base", 160000.0f);
+            bb.kv_f32("deepseek41.attention.layer_norm_rms_epsilon", 1e-6f);
+            bb.kv_u32("deepseek41.attention.q_lora_rank", BQR);
+            bb.kv_u32("deepseek41.attention.sliding_window", win);
+            bb.kv_u32("deepseek41.attention.output_group_count", 1);
+            bb.kv_u32("deepseek41.attention.output_lora_rank", BOR);
+            bb.kv_u32("deepseek41.hyper_connection.count", hc);
+            bb.kv_u32("deepseek41.hyper_connection.sinkhorn_iterations", 4);
+            bb.kv_f32("deepseek41.hyper_connection.epsilon", 1e-6f);
+            bb.kv_u32("deepseek41.attention.indexer.head_count", idx_h);
+            bb.kv_u32("deepseek41.attention.indexer.key_length", idx_d);
+            bb.kv_u32("deepseek41.attention.indexer.top_k", topk);
+            bb.kv_u32("deepseek41.attention.indexer.candidate_block_size", cand_blk);
+            bb.kv_u32("deepseek41.attention.indexer.candidate_top_k_blocks", 8);
+            bb.kv_arr<int32_t>("deepseek41.attention.compress_ratios", 5, {2, 2});
+            bb.kv_arr<int32_t>("deepseek41.attention.kv_source_layers", 5, {0});
+            bb.kv_arr<int32_t>("deepseek41.attention.indexer.source_layers", 5, {0});
+            bb.kv_u32("deepseek41.expert_count", E);
+            bb.kv_u32("deepseek41.expert_used_count", K);
+            bb.kv_u32("deepseek41.expert_shared_count", 1);
+            bb.kv_u32("deepseek41.expert_feed_forward_length", BF);
+            bb.kv_u32("deepseek41.expert_gating_func", 4);
+            bb.kv_f32("deepseek41.expert_weights_scale", 1.0f);
+            bb.kv_bool("deepseek41.expert_weights_norm", true);
+            uint32_t bseed = 9200;
+            bb.add_f32("token_embd.weight", {BH, V}, det(BH * V, ++bseed, 0.2f));
+            bb.add_f32("output_norm.weight", {BH}, std::vector<float>(BH, 1.0f));
+            bb.add_raw("output.weight", GGML_Q5_K, {BH, V}, make_kquant(GGML_Q5_K, V, BH, ++bseed));
+            for (int l = 0; l < L; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                bb.add_f32(p + "attn_norm.weight", {BH}, std::vector<float>(BH, 1.0f));
+                bb.add_f32(p + "attn_sinks.weight", {nh}, det(nh, ++bseed, 0.1f));
+                bb.add_raw(p + "attn_q_a.weight", GGML_Q5_K, {BH, BQR}, make_kquant(GGML_Q5_K, BQR, BH, ++bseed));
+                bb.add_f32(p + "attn_q_a_norm.weight", {BQR}, std::vector<float>(BQR, 1.0f));
+                bb.add_raw(p + "attn_q_b.weight", GGML_Q5_K, {BQR, nh * D}, make_kquant(GGML_Q5_K, nh * D, BQR, ++bseed));
+                bb.add_raw(p + "attn_kv.weight", GGML_Q5_K, {BH, D}, make_kquant(GGML_Q5_K, D, BH, ++bseed));
+                bb.add_f32(p + "attn_kv_a_norm.weight", {D}, std::vector<float>(D, 1.0f));
+                bb.add_raw(p + "attn_output_a.weight", GGML_Q5_K, {nh * D, BOR}, make_kquant(GGML_Q5_K, BOR, nh * D, ++bseed));
+                bb.add_raw(p + "attn_output_b.weight", GGML_Q5_K, {BOR, BH}, make_kquant(GGML_Q5_K, BH, BOR, ++bseed));
+                if (l == 0) {
+                    bb.add_f32(p + "attn_compressor_kv.weight", {BH, D}, det(BH * D, ++bseed));
+                    bb.add_f32(p + "attn_compressor_gate.weight", {BH, D}, det(BH * D, ++bseed));
+                    bb.add_f32(p + "attn_compressor_norm.weight", {D}, std::vector<float>(D, 1.0f));
+                    bb.add_f32(p + "indexer.attn_k.weight", {D, idx_d}, det(D * idx_d, ++bseed));
+                    bb.add_f32(p + "indexer.k_norm.weight", {idx_d}, std::vector<float>(idx_d, 1.0f));
+                    bb.add_f32(p + "indexer.attn_q_b.weight", {BQR, idx_h * idx_d}, det(BQR * idx_h * idx_d, ++bseed, 0.04f));
+                    bb.add_f32(p + "indexer.proj.weight", {BH, idx_h}, det(BH * idx_h, ++bseed));
+                }
+                const uint64_t hc_dim = hc * BH, hc_mix = (2 + hc) * hc;
+                bb.add_f32(p + "hc_attn_fn.weight", {hc_dim, hc_mix}, det(hc_dim * hc_mix, ++bseed, 0.04f));
+                bb.add_f32(p + "hc_attn_base.weight", {hc_mix}, det(hc_mix, ++bseed, 0.1f));
+                bb.add_f32(p + "hc_attn_scale.weight", {3}, {0.1f, 0.1f, 0.1f});
+                bb.add_f32(p + "hc_ffn_fn.weight", {hc_dim, hc_mix}, det(hc_dim * hc_mix, ++bseed, 0.04f));
+                bb.add_f32(p + "hc_ffn_base.weight", {hc_mix}, det(hc_mix, ++bseed, 0.1f));
+                bb.add_f32(p + "hc_ffn_scale.weight", {3}, {0.1f, 0.1f, 0.1f});
+                bb.add_f32(p + "ffn_norm.weight", {BH}, std::vector<float>(BH, 1.0f));
+                bb.add_f32(p + "ffn_gate_inp.weight", {BH, E}, det(BH * E, ++bseed, 0.15f));
+                bb.add_f32(p + "exp_probs_b.bias", {E}, det(E, ++bseed, 0.2f));
+                bb.add_raw(p + "ffn_gate_shexp.weight", GGML_Q5_K, {BH, BF}, make_kquant(GGML_Q5_K, BF, BH, ++bseed));
+                bb.add_raw(p + "ffn_up_shexp.weight", GGML_Q5_K, {BH, BF}, make_kquant(GGML_Q5_K, BF, BH, ++bseed));
+                bb.add_raw(p + "ffn_down_shexp.weight", GGML_Q5_K, {BF, BH}, make_kquant(GGML_Q5_K, BH, BF, ++bseed));
+                bb.add_raw(p + "ffn_gate_exps.weight", GGML_IQ1_S, {BH, BF, E}, make_iq1s(BF, BH, E, ++bseed));
+                bb.add_raw(p + "ffn_up_exps.weight", GGML_IQ1_S, {BH, BF, E}, make_iq1s(BF, BH, E, ++bseed));
+                bb.add_raw(p + "ffn_down_exps.weight", GGML_IQ1_S, {BF, BH, E}, make_iq1s(BH, BF, E, ++bseed));
+            }
+            const std::string bpath = dir + "/ds41_1024_verify_parity.gguf";
+            bb.write(bpath);
+            const auto bg = gguf_open(bpath);
+            const auto bcfg = ds41_parse_config(bg);
+            g_failures += ds41_check_verify_parity(bg, bcfg, ctx, prompt, 2, "H=1024 IQ1_S+Q5_K mt=2 verify(4) parity");
+            g_failures += ds41_check_verify_parity(bg, bcfg, ctx, prompt, 1, "H=1024 IQ1_S+Q5_K mt=1 verify(4) parity");
+            std::filesystem::remove(bpath);
+        }
     }
 
     // Short-context indexer boundary (non-cand_src topk-source layer with mv <= top_k crossing to mv > top_k):

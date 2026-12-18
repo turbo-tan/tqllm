@@ -2,6 +2,7 @@
 
 #include "ds41_cuda.hpp"
 #include "ds41_engram.hpp"
+#include "ds41_ngram_draft.hpp"
 #include "ds41_plan.hpp"
 #include "ds41_prof.hpp"
 #include "ds41_route_trace.hpp"
@@ -218,6 +219,34 @@ struct Ds41PrefillBorrow {
     bool release_work_after = false;
 };
 
+struct Ds41SuperPrefillWork {
+    struct PageableFree {
+        void operator()(void *p) const noexcept { std::free(p); }
+    };
+    int super_cap = 0;
+    int cand_stride = 0;
+    bool use_down_b = false;
+    std::vector<Ds41Allocation> dev_owned;
+    // Large multi-GB super-window activation/metadata buffers stay pageable so long-context prefills
+    // never mlock multi-GB slabs on top of HostExpertTier and starve the OS; only pinned_ids stays pinned.
+    std::unique_ptr<uint8_t[], PageableFree> host_slab;
+    Ds41HostAllocation pinned_ids_slab;
+
+    __half *whole_xh = nullptr;
+    float *whole_y = nullptr;
+    float *whole_weights = nullptr;
+    __nv_bfloat16 *whole_down_b = nullptr;
+
+    float *h_host = nullptr;
+    float *pre_host = nullptr;
+    float *post_host = nullptr;
+    float *comb_host = nullptr;
+    int *pinned_ids = nullptr;
+    int *tk_counts_host = nullptr;
+    int *tk_ids_host = nullptr;
+    uint8_t *cand_host = nullptr;
+};
+
 struct Ds41ResSlotCache {
     uint64_t sig = 0;
     Ds41Allocation dev;
@@ -243,6 +272,7 @@ struct Ds41PrefillSession {
     size_t offset = 0;
     bool layer_major = false;
     int win_cap = 0;
+    int super_cap = 0;
     int cand_stride = 0;
     int widx = 0;
     std::chrono::steady_clock::time_point start;
@@ -330,6 +360,15 @@ struct Ds41Cuda final : Engine {
     size_t cpu_lane_scratch_bytes = 0;
     int cpu_lane_eligible_count = 0;
     bool cpu_lane_calibrated = false;
+    struct CpuLaneScratch {
+        std::vector<int> miss_asg_ids, hit_uniq, async_promote;
+        std::vector<int> gpu_asg_idx, gpu_req_ids, cpu_asg_idx, cpu_uniq_ids;
+        std::vector<std::vector<int>> asgs_of_u;
+        std::vector<size_t> ram_u, disk_u, gpu_scr_u, cpu_ram_u, ready_u, batch_u, rem_disk_u;
+        std::vector<int> counts;
+        std::vector<uint8_t> disk_handled;
+        std::vector<HostTierCpuAssignment> ram_asgs, miss_asgs;
+    } cpu_lane_scratch;
     double drip_bw_bpus = 0.0;        // EMA of refill bandwidth (bytes/us)
     uint64_t drip_pending_bytes = 0;
     bool drip_timing_pending = false;
@@ -379,6 +418,8 @@ struct Ds41Cuda final : Engine {
     DsparkSpecPolicy dspark_policy{};
     void apply_dspark_conf(bool any_partial, bool log_threshold);
     SuffixCopy copy_idx{SuffixCopyOptions{4, 4, 64, 64}};
+    bool ngram_draft = false;
+    Ds41NgramDrafter ngram_spec;
     struct VerifyPending {
         bool active = false;
         uint32_t pos = 0;
@@ -449,6 +490,7 @@ struct Ds41Cuda final : Engine {
     size_t host_tier_min_blocks = 0;
     size_t host_tier_total_experts_b = 0;
     size_t host_tier_model_experts_b = 0;
+    size_t host_tier_model_total_b = 0;
     size_t host_tier_vram_bank_b = 0;
     std::vector<int> layer_tier_per_chunk;
     int host_tier_min_viable_chunks = 0;
@@ -480,6 +522,7 @@ struct Ds41Cuda final : Engine {
     std::unique_ptr<MixedExpertCache> bank;
     cudaStream_t bank_miss_stream = nullptr;
     std::unique_ptr<Ds41PrefillWork> pf_work;
+    std::unique_ptr<Ds41SuperPrefillWork> super_pf_work;
     Ds41RowReader embedding, engram;
     size_t engram_cache_bytes = 0;
     // Persistent single-thread async prefetcher for Engram rows on decode and verify passes:
@@ -618,6 +661,7 @@ struct Ds41Cuda final : Engine {
     std::vector<int> host_experts;
     std::vector<int> host_slots;
     Ds41Prof prof;
+    Ds41TierLog tier_log;
     Ds41RouteTrace route_trace;
 
     Ds41Matrix head;
@@ -665,7 +709,9 @@ struct Ds41Cuda final : Engine {
     size_t work_bytes_for(int w, int cand_stride = -1) const;
     void plan_layer_major(size_t keep_free);
     Ds41PrefillWork &ensure_prefill_work(int win_cap, int cand_stride);
-    Ds41PrefillBorrow acquire_prefill_work(int win_cap, int cand_stride);
+    Ds41PrefillBorrow acquire_prefill_work(int win_cap, int cand_stride, size_t extra_dev_bytes = 0);
+    int prepare_super_prefill(int total, int win_cap, int cand_stride, Ds41PrefillBorrow &borrow,
+                              bool keep_dspark_last_win);
     void release_prefill_borrow(Ds41PrefillBorrow &borrow, bool allow_refill);
     void seed_refill(int l, const std::vector<int> &experts);  // load the hottest now, queue the rest (drip_refill)
     void fail_prefill_setup(Ds41PrefillBorrow &borrow);
@@ -758,6 +804,9 @@ struct Ds41Cuda final : Engine {
     uint32_t prefill_layer_major_window(const uint32_t *ids, int wpos, int n, int widx, bool do_sample,
                                         uint32_t cached, uint32_t full_total, Ds41PrefillWork &pf,
                                         Ds41PrefillBorrow &borrow);
+    uint32_t prefill_layer_major_super(const uint32_t *ids, int wpos, int total, bool do_sample,
+                                       uint32_t cached, uint32_t full_total, Ds41PrefillWork &pf,
+                                       Ds41SuperPrefillWork &sp, Ds41PrefillBorrow &borrow);
     void prefill_layer_major(const uint32_t *ids, int pos, int total);
     uint32_t prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample, bool need_logits_on_rank0 = true,
                            bool client = false);
