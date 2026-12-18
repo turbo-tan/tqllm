@@ -4,6 +4,7 @@
 #include "gumbel_gpu.hpp"
 #include "host_expert_tier.hpp"
 #include "host_tier_cpu_exec.hpp"
+#include "image_cache_key.hpp"
 #include "kv_store.hpp"
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_plan.hpp"
@@ -147,6 +148,8 @@ struct NemoChonkAttnCache {
 struct NemoChonkPendingImage {
     uint32_t at = 0;
     uint32_t count = 0;
+    int32_t nx = 0;
+    int32_t ny = 0;
     size_t row0 = 0;
     uint64_t key = 0;
 };
@@ -195,6 +198,9 @@ struct NemoChonkCuda final : Engine {
     bool spec_prefill_step() override;
     bool spec_advance() override;
     void spec_abort(int) override;
+    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override;
+    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt,
+                          const std::vector<PromptImage> & images) const override;
     void set_prompt_images(const std::vector<PromptImage> & images) override;
     int lend_device_memory(size_t bytes) override;
     void return_device_memory() noexcept override;
@@ -262,9 +268,41 @@ struct NemoChonkCuda final : Engine {
     struct PrefillSession {
         bool active = false;
         std::vector<uint32_t> prompt;
+        std::vector<ImageSpanKey> img_keys;
         size_t offset = 0;
+        size_t cached = 0;
+        size_t sys_target = 0;
+        size_t anchor_target = 0;
         std::chrono::steady_clock::time_point start;
     } pf_session;
+
+    // Prompt prefix reuse: DSA KV stays in-place; GDP recurrent states + MTP h_prev_last live in host RAM (0 VRAM).
+    struct PrefixSnap {
+        uint32_t pos = 0;
+        bool mtp_valid = false;
+        NemoChonkHostAlloc gdp_pinned;
+        std::vector<float> gdp_fallback;
+        size_t gdp_elems = 0;
+        NemoChonkHostAlloc mtp_h_pinned;
+        std::vector<float> mtp_h_fallback;
+
+        float * gdp_ptr() const {
+            return gdp_pinned ? static_cast<float *>(gdp_pinned.get())
+                              : (gdp_fallback.empty() ? nullptr : const_cast<float *>(gdp_fallback.data()));
+        }
+        float * mtp_h_ptr() const {
+            return mtp_h_pinned ? static_cast<float *>(mtp_h_pinned.get())
+                                : (mtp_h_fallback.empty() ? nullptr : const_cast<float *>(mtp_h_fallback.data()));
+        }
+    };
+    std::vector<uint32_t> pc_seq;
+    std::vector<ImageSpanKey> pc_imgs;
+    bool pc_live = false;
+    bool mtp_live_ok = false;
+    int mtp_pending_count = 0;
+    PrefixSnap pc_snap, pc_sys, pc_anchor;
+    uint32_t tok_inst = ~0u;
+    uint32_t tok_inst_end = ~0u;
 
     struct VerifyPending {
         bool active = false;
@@ -429,6 +467,14 @@ struct NemoChonkCuda final : Engine {
     void ensure_verify_snapshots();
     void ensure_indexer_scores(int n, int seq_len);
     void reset_recurrent_state();
+    void pc_drop_all() noexcept;
+    void ensure_prefix_snap_buf(PrefixSnap & snap);
+    void save_prefix_snap(PrefixSnap & snap, uint32_t at_pos);
+    void restore_prefix_snap(const PrefixSnap & snap);
+    void mtp_catchup_for_live_resume(uint32_t resume_pos);
+    uint32_t compute_prefix_reuse(const std::vector<uint32_t> & prompt,
+                                  const std::vector<ImageSpanKey> & cur_imgs,
+                                  bool need_mtp) const;
 
     // Forward helpers
     void require_usable() const;

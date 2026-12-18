@@ -152,7 +152,7 @@ void NemoChonkCuda::set_prompt_images(const std::vector<PromptImage> & images) {
                                                 cudaMemcpyDeviceToDevice, s()),
                                 "copying prompt image embeddings");
             }
-            pending.push_back({im.at, count, row0, im.key});
+            pending.push_back({im.at, count, int32_t(im.nx), int32_t(im.ny), row0, im.key});
             row0 += size_t(count);
         }
 
@@ -241,6 +241,7 @@ uint32_t NemoChonkCuda::step(uint32_t id, uint32_t pos, bool sample, float * cap
     if (pos == 0) clear_pending_verify();
     else if (verify_pending.active)
         throw std::logic_error("nemochonk: step() called with an uncommitted verify()");
+    pc_drop_all();
     if (host_tier && !host_tier_fitted_once) fit_host_tier();
     first_logits_ready = false;
     return forward(&id, int(pos), 1, sample, capture, /*is_prefill=*/false, /*need_logits_on_rank0=*/true,
@@ -254,6 +255,7 @@ void NemoChonkCuda::verify(const uint32_t * tokens, int n, uint32_t pos, uint32_
     if (pos == 0) clear_pending_verify();
     else if (verify_pending.active)
         throw std::logic_error("nemochonk: verify() called before committing prior verify()");
+    pc_drop_all();
     if (host_tier && !host_tier_fitted_once) fit_host_tier();
     first_logits_ready = false;
     forward_verify(tokens, int(pos), n, next, /*client=*/false);
@@ -275,6 +277,7 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
         if (uint64_t(im.at) < uint64_t(pos) || uint64_t(im.at) + uint64_t(im.count) > uint64_t(pos) + uint64_t(ids.size()))
             throw std::invalid_argument("nemochonk: prompt image spans outside prefill_state range");
     }
+    pc_drop_all();
     if (host_tier && !host_tier_fitted_once) fit_host_tier();
     first_logits_ready = false;
     active_images = std::move(staged_images);
@@ -300,10 +303,131 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
     }
 }
 
+void NemoChonkCuda::pc_drop_all() noexcept {
+    pc_seq.clear();
+    pc_imgs.clear();
+    pc_live = false;
+    mtp_live_ok = false;
+    mtp_pending_count = 0;
+    pc_snap.pos = 0;
+    pc_snap.mtp_valid = false;
+    pc_sys.pos = 0;
+    pc_sys.mtp_valid = false;
+    pc_anchor.pos = 0;
+    pc_anchor.mtp_valid = false;
+}
+
+void NemoChonkCuda::ensure_prefix_snap_buf(PrefixSnap & snap) {
+    if (!gdp_states.empty()) {
+        const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
+        const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
+        const size_t total = gdp_states.size() * (conv_elems + s_elems);
+        if (snap.gdp_elems < total) {
+            void * p = nullptr;
+            if (cudaMallocHost(&p, total * sizeof(float)) == cudaSuccess) {
+                snap.gdp_pinned.reset(p);
+                snap.gdp_fallback.clear();
+            } else {
+                (void)cudaGetLastError();
+                snap.gdp_pinned.reset();
+                snap.gdp_fallback.resize(total);
+            }
+            snap.gdp_elems = total;
+        }
+    }
+    if (mtp.loaded && !snap.mtp_h_ptr()) {
+        const size_t h_elems = size_t(cfg.hidden);
+        void * p = nullptr;
+        if (cudaMallocHost(&p, h_elems * sizeof(float)) == cudaSuccess) {
+            snap.mtp_h_pinned.reset(p);
+            snap.mtp_h_fallback.clear();
+        } else {
+            (void)cudaGetLastError();
+            snap.mtp_h_pinned.reset();
+            snap.mtp_h_fallback.resize(h_elems);
+        }
+    }
+}
+
+void NemoChonkCuda::save_prefix_snap(PrefixSnap & snap, uint32_t at_pos) {
+    ensure_prefix_snap_buf(snap);
+    if (!gdp_states.empty()) {
+        const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
+        const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
+        const size_t conv_b = conv_elems * sizeof(float);
+        const size_t s_b = s_elems * sizeof(float);
+        float * dst = snap.gdp_ptr();
+        for (const auto & gs : gdp_states) {
+            nemochonk_check(cudaMemcpyAsync(dst, gs.conv, conv_b, cudaMemcpyDeviceToHost, s()),
+                            "saving GDP conv prefix snapshot");
+            dst += conv_elems;
+            nemochonk_check(cudaMemcpyAsync(dst, gs.s, s_b, cudaMemcpyDeviceToHost, s()),
+                            "saving GDP state prefix snapshot");
+            dst += s_elems;
+        }
+    }
+    const bool mtp_ok = mtp_enabled && spec_draft_limit > 0;
+    if (mtp.loaded && mtp_ok) {
+        nemochonk_check(cudaMemcpyAsync(snap.mtp_h_ptr(), mtp.h_prev_last, size_t(cfg.hidden) * sizeof(float),
+                                        cudaMemcpyDeviceToHost, s()),
+                        "saving MTP prefix snapshot");
+    }
+    snap.pos = at_pos;
+    snap.mtp_valid = mtp_ok;
+}
+
+void NemoChonkCuda::restore_prefix_snap(const PrefixSnap & snap) {
+    if (!gdp_states.empty()) {
+        const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
+        const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
+        const size_t conv_b = conv_elems * sizeof(float);
+        const size_t s_b = s_elems * sizeof(float);
+        const float * src = snap.gdp_ptr();
+        for (auto & gs : gdp_states) {
+            nemochonk_check(cudaMemcpyAsync(gs.conv, src, conv_b, cudaMemcpyHostToDevice, s()),
+                            "restoring GDP conv prefix snapshot");
+            src += conv_elems;
+            nemochonk_check(cudaMemcpyAsync(gs.s, src, s_b, cudaMemcpyHostToDevice, s()),
+                            "restoring GDP state prefix snapshot");
+            src += s_elems;
+        }
+    }
+    if (mtp.loaded && spec_draft_limit > 0) {
+        nemochonk_check(cudaMemcpyAsync(mtp.h_prev_last, snap.mtp_h_ptr(), size_t(cfg.hidden) * sizeof(float),
+                                        cudaMemcpyHostToDevice, s()),
+                        "restoring MTP prefix snapshot");
+        mtp.kv_pos = int(snap.pos) - 1;
+        mtp.has_prev_h = true;
+        mtp.pending_toks.clear();
+    }
+}
+
+uint32_t NemoChonkCuda::compute_prefix_reuse(const std::vector<uint32_t> & prompt,
+                                             const std::vector<ImageSpanKey> & cur_imgs,
+                                             bool need_mtp) const {
+    if (unusable || verify_pending.active || pf_session.active) return 0;
+    if (prompt.size() <= 1 || prompt.size() > size_t(capacity) || pc_seq.empty()) return 0;
+    const bool live_ok = pc_live && valid && pc_seq.size() == size_t(position) && (!need_mtp || mtp_live_ok);
+    const uint32_t snap_p = (!need_mtp || pc_snap.mtp_valid) ? pc_snap.pos : 0u;
+    const uint32_t sys_p = (!need_mtp || pc_sys.mtp_valid) ? pc_sys.pos : 0u;
+    const uint32_t anchor_p = (!need_mtp || pc_anchor.mtp_valid) ? pc_anchor.pos : 0u;
+    return pc_shared_prefix(pc_seq, pc_imgs, live_ok, snap_p, sys_p, anchor_p, prompt, cur_imgs);
+}
+
+uint32_t NemoChonkCuda::prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const {
+    return slot == 0 ? compute_prefix_reuse(prompt, {}, mtp_enabled) : 0u;
+}
+
+uint32_t NemoChonkCuda::prefix_reuse(int slot, const std::vector<uint32_t> & prompt,
+                                     const std::vector<PromptImage> & images) const {
+    return slot == 0 ? compute_prefix_reuse(prompt, make_image_span_keys(images), mtp_enabled) : 0u;
+}
+
 void NemoChonkCuda::spec_abort(int) {
     pf_session = PrefillSession{};
     pending_images.clear();
     active_images.clear();
+    pc_drop_all();
     clear_pending_verify();
     generated.clear();
     cont_recent.clear();
@@ -333,6 +457,11 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         if (host_tier && !host_tier_fitted_once) fit_host_tier();
         clear_pending_verify();
         active_images = std::move(staged_images);
+        std::vector<ImageSpanKey> cur_imgs;
+        cur_imgs.reserve(active_images.size());
+        for (const auto & im : active_images) {
+            cur_imgs.push_back({im.at, im.count, im.nx, im.ny, im.key});
+        }
         spec_steps = spec_drafted = spec_accepted = 0;
         spec_reject_streak = 0;
         // MTP (when --mtp enabled) or SuffixCopy speculative drafting when drafts >= 0.
@@ -341,10 +470,96 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         spec_draft_limit = (drafts < 0) ? 0
                          : (drafts == 0) ? def_draft
                          : std::min(drafts, kNemoChonkVerifyMax - 1);
+        const bool need_mtp = mtp_enabled && spec_draft_limit > 0;
+
+        uint32_t resume = compute_prefix_reuse(ids, cur_imgs, need_mtp);
+        if (resume > 0) {
+            if (pc_live && valid && resume == uint32_t(pc_seq.size()) && (!need_mtp || mtp_live_ok)) {
+                if (need_mtp && mtp.loaded) mtp_catchup_for_live_resume(resume);
+            } else if (resume == pc_snap.pos && (!need_mtp || pc_snap.mtp_valid)) {
+                restore_prefix_snap(pc_snap);
+            } else if (resume == pc_anchor.pos && (!need_mtp || pc_anchor.mtp_valid)) {
+                restore_prefix_snap(pc_anchor);
+            } else if (resume == pc_sys.pos && (!need_mtp || pc_sys.mtp_valid)) {
+                restore_prefix_snap(pc_sys);
+            } else {
+                resume = 0;
+            }
+        }
+        if (pc_snap.pos > resume) {
+            pc_snap.pos = 0;
+            pc_snap.mtp_valid = false;
+        }
+        if (pc_anchor.pos > resume) {
+            pc_anchor.pos = 0;
+            pc_anchor.mtp_valid = false;
+        }
+        if (pc_sys.pos > resume) {
+            pc_sys.pos = 0;
+            pc_sys.mtp_valid = false;
+        }
+        if (resume == 0) {
+            pc_seq.clear();
+            pc_imgs.clear();
+            mtp.kv_pos = 0;
+            mtp.has_prev_h = false;
+            mtp.pending_toks.clear();
+            position = 0;
+        } else {
+            pc_seq.resize(resume);
+            pc_imgs = clip_image_spans(pc_imgs, resume);
+            position = resume;
+            valid = true;
+            if (!need_mtp) {
+                mtp.kv_pos = 0;
+                mtp.has_prev_h = false;
+                mtp.pending_toks.clear();
+            }
+            if (!tp || tp->rank() == 0) {
+                std::fprintf(stderr, "nemochonk: prompt cache: %u of %zu prompt tokens reused\n", resume, ids.size());
+            }
+        }
+        pc_live = false;
+        mtp_live_ok = false;
+        mtp_pending_count = 0;
+
+        auto inside_image = [&](size_t p) {
+            for (const auto & im : cur_imgs) {
+                if (uint64_t(im.at) < uint64_t(p) && uint64_t(p) < uint64_t(im.at) + uint64_t(im.count)) return true;
+            }
+            return false;
+        };
+        size_t sys_target = 0;
+        if (tok_inst != ~0u) {
+            for (size_t i = 1; i < ids.size(); ++i) {
+                if (ids[i] == tok_inst) {
+                    if (i >= 256u && i > size_t(resume) && !inside_image(i)) sys_target = i;
+                    break;
+                }
+            }
+        }
+        size_t anchor_target = 0;
+        if (tok_inst_end != ~0u) {
+            for (size_t i = ids.size(); i-- > 0;) {
+                if (ids[i] == tok_inst_end) {
+                    const size_t a = i + 1;
+                    if (a > 0 && a < ids.size()) {
+                        if (a <= size_t(resume)) {
+                            if (a == size_t(pc_snap.pos) && a != size_t(pc_anchor.pos) && a != size_t(pc_sys.pos)) {
+                                std::swap(pc_snap, pc_anchor);
+                                pc_snap.pos = 0;
+                                pc_snap.mtp_valid = false;
+                            }
+                        } else if (a != sys_target && !inside_image(a)) {
+                            anchor_target = a;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
         copy_idx.reset();
-        mtp.kv_pos = 0;
-        mtp.has_prev_h = false;
-        mtp.pending_toks.clear();
         if (!mtp_enabled && spec_draft_limit > 0) copy_idx.append(ids.data(), ids.size());
 
         generated.clear();
@@ -353,7 +568,11 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         pf_session = PrefillSession{};
         pf_session.active = true;
         pf_session.prompt = ids;
-        pf_session.offset = 0;
+        pf_session.img_keys = std::move(cur_imgs);
+        pf_session.offset = size_t(resume);
+        pf_session.cached = size_t(resume);
+        pf_session.sys_target = sys_target;
+        pf_session.anchor_target = anchor_target;
         pf_session.start = Clock::now();
     } catch (...) {
         fail();
@@ -370,26 +589,40 @@ bool NemoChonkCuda::spec_prefill_step() {
     }
     try {
         const size_t total = pf_session.prompt.size();
-        const int n = int(std::min<size_t>(size_t(chunk), total - pf_session.offset));
+        size_t end = std::min<size_t>(pf_session.offset + size_t(chunk), total);
+        if (pf_session.sys_target > pf_session.offset && pf_session.sys_target < end) end = pf_session.sys_target;
+        if (pf_session.anchor_target > pf_session.offset && pf_session.anchor_target < end) end = pf_session.anchor_target;
+        const int n = int(end - pf_session.offset);
         const int pos = int(pf_session.offset);
-        const bool is_last = (pf_session.offset + size_t(n) == total);
+        const bool is_last = (end == total);
 
         const uint32_t tok = forward(pf_session.prompt.data() + pf_session.offset, pos, n,
                                      /*sample=*/is_last, nullptr, /*is_prefill=*/true,
                                      /*need_logits_on_rank0=*/is_last, /*client=*/true,
                                      /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0);
-        pf_session.offset += size_t(n);
+        pf_session.offset = end;
+        if (end == pf_session.sys_target) save_prefix_snap(pc_sys, uint32_t(end));
+        if (end == pf_session.anchor_target) save_prefix_snap(pc_anchor, uint32_t(end));
         if ((!tp || tp->rank() == 0) && prefill_observer) {
-            try { prefill_observer(uint32_t(pf_session.offset), uint32_t(total), 0); } catch (...) {}
+            try { prefill_observer(uint32_t(pf_session.offset), uint32_t(total), uint32_t(pf_session.cached)); } catch (...) {}
         }
         if (!is_last) return true;
 
+        save_prefix_snap(pc_snap, uint32_t(total));
+        pc_seq = pf_session.prompt;
+        pc_imgs = pf_session.img_keys;
+        pc_live = true;
+
         pending_token = tok;
         first_logits_ready = (scores != nullptr);
-        if (mtp.loaded && spec_draft_limit > 0) {
-            nemochonk_check(cudaMemcpyAsync(mtp.h_in, mtp.h_prev_last, size_t(cfg.hidden) * sizeof(float),
-                                            cudaMemcpyDeviceToDevice, s()), "staging initial MTP h_in");
-            mtp.pending_toks = {pending_token};
+        if (mtp_enabled && spec_draft_limit > 0) {
+            if (mtp.loaded) {
+                nemochonk_check(cudaMemcpyAsync(mtp.h_in, mtp.h_prev_last, size_t(cfg.hidden) * sizeof(float),
+                                                cudaMemcpyDeviceToDevice, s()), "staging initial MTP h_in");
+                mtp.pending_toks = {pending_token};
+            }
+            mtp_pending_count = 1;
+            mtp_live_ok = true;
         }
         if (generation_limit > 0 && (ignore_eos || pending_token != eos())) {
             generated.push_back(pending_token);
@@ -444,19 +677,26 @@ bool NemoChonkCuda::spec_advance() {
         }
 
         if (draft.empty()) {
-            const uint32_t next = forward(&pending_token, int(position), 1, /*sample=*/true, nullptr,
+            const uint32_t fed_tok = pending_token;
+            const uint32_t next = forward(&fed_tok, int(position), 1, /*sample=*/true, nullptr,
                                           /*is_prefill=*/false, /*need_logits_on_rank0=*/false, /*client=*/true);
+            if (pc_live) pc_seq.push_back(fed_tok);
             ++spec_steps;
             pending_token = next;
-            if (mtp.loaded && spec_draft_limit > 0) {
-                const size_t cur_p = mtp.pending_toks.size();
-                if (cur_p < size_t(kNemoChonkVerifyMax)) {
-                    nemochonk_check(cudaMemcpyAsync(mtp.h_in + cur_p * size_t(cfg.hidden), mtp.h_prev_last,
-                                                    size_t(cfg.hidden) * sizeof(float),
-                                                    cudaMemcpyDeviceToDevice, s()), "staging single-step MTP h_in");
-                    mtp.pending_toks.push_back(next);
+            if (mtp_enabled && spec_draft_limit > 0) {
+                if (mtp_pending_count < kNemoChonkVerifyMax) {
+                    if (mtp.loaded) {
+                        const size_t cur_p = mtp.pending_toks.size();
+                        nemochonk_check(cudaMemcpyAsync(mtp.h_in + cur_p * size_t(cfg.hidden), mtp.h_prev_last,
+                                                        size_t(cfg.hidden) * sizeof(float),
+                                                        cudaMemcpyDeviceToDevice, s()), "staging single-step MTP h_in");
+                        mtp.pending_toks.push_back(next);
+                    }
+                    ++mtp_pending_count;
                 } else {
-                    mtp.pending_toks.clear();
+                    if (mtp.loaded) mtp.pending_toks.clear();
+                    mtp_pending_count = 0;
+                    mtp_live_ok = false;
                 }
             }
             if (!ignore_eos && next == eos()) return false;
@@ -483,7 +723,11 @@ bool NemoChonkCuda::spec_advance() {
         }
         const int commit_k = 1 + accepted;
         commit_verify(commit_k);
-        if (mtp.loaded) mtp_record_verify_commit(next_ids.data(), accepted);
+        if (pc_live) pc_seq.insert(pc_seq.end(), block.begin(), block.begin() + commit_k);
+        if (mtp_enabled && spec_draft_limit > 0) {
+            if (mtp.loaded) mtp_record_verify_commit(next_ids.data(), accepted);
+            mtp_pending_count = commit_k;
+        }
 
         ++spec_steps;
         spec_drafted += uint64_t(draft.size());

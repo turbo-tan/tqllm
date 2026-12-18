@@ -159,6 +159,7 @@ void NemoChonkCuda::fail() noexcept {
     pf_session = PrefillSession{};
     pending_images.clear();
     active_images.clear();
+    pc_drop_all();
     mtp.kv_pos = 0;
     mtp.has_prev_h = false;
     mtp.pending_toks.clear();
@@ -195,6 +196,20 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     require_mma("NemoChonk (CUDA engine)");
     nemochonk_validate_schema(g, cfg);
     eos_id = nemochonk_eos_id(g, cfg);
+    if (const auto it = g.kv.find("tokenizer.ggml.tokens"); it != g.kv.end()) {
+        const auto & toks = it->second.strs;
+        const size_t scan_lim = std::min<size_t>(toks.size(), 1024u);
+        for (size_t i = 0; i < scan_lim && (tok_inst == ~0u || tok_inst_end == ~0u); ++i) {
+            if (toks[i] == "[INST]") tok_inst = uint32_t(i);
+            else if (toks[i] == "[/INST]") tok_inst_end = uint32_t(i);
+        }
+        if (tok_inst == ~0u || tok_inst_end == ~0u) {
+            for (size_t i = scan_lim; i < toks.size() && (tok_inst == ~0u || tok_inst_end == ~0u); ++i) {
+                if (toks[i] == "[INST]") tok_inst = uint32_t(i);
+                else if (toks[i] == "[/INST]") tok_inst_end = uint32_t(i);
+            }
+        }
+    }
     const size_t host_avail = shared_host_avail ? shared_host_avail : host_available_ram_bytes();
 
     cudaStream_t st = nullptr;

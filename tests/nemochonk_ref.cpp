@@ -1583,6 +1583,298 @@ void test_cuda_prompt_images_parity(const std::filesystem::path & path) {
     }
     cudaFree(d_img);
 }
+
+void test_cuda_prefix_reuse_parity(const std::filesystem::path & hf_mtp_dir, const std::filesystem::path & work_dir) {
+    // Copy the MTP HF fixture and add a minimal tekken.json with [INST]=3 and [/INST]=4 so sys/anchor snapshots activate.
+    const auto dir = work_dir / "hf_prefix_reuse";
+    std::filesystem::remove_all(dir);
+    std::filesystem::copy(hf_mtp_dir, dir, std::filesystem::copy_options::recursive);
+    {
+        std::ofstream tj(dir / "tekken.json", std::ios::trunc);
+        tj << R"({"config":{"default_num_special_tokens":16,"pattern":"[a-z]+"},"special_tokens":[)"
+           << R"({"rank":0,"token_str":"<unk>","is_control":true},)"
+           << R"({"rank":1,"token_str":"<s>","is_control":true},)"
+           << R"({"rank":2,"token_str":"</s>","is_control":true},)"
+           << R"({"rank":3,"token_str":"[INST]","is_control":true},)"
+           << R"({"rank":4,"token_str":"[/INST]","is_control":true},)"
+           << R"({"rank":10,"token_str":"[IMG]","is_control":true}],)"
+           << R"("vocab":[)";
+        for (int r = 0; r < 48; ++r) {
+            if (r > 0) tj << ',';
+            tj << R"({"rank":)" << r << R"(,"token_bytes":"YQ=="})";
+        }
+        tj << "]}";
+    }
+
+    const GgufFile g = gguf_open(dir.string());
+    const NemoChonkConfig cfg = nemochonk_parse_config(g);
+    const size_t H = size_t(cfg.hidden);
+    const size_t V = size_t(cfg.vocab);
+    const uint32_t kCtx = 360;
+
+    // Build a realistic 4-turn Mistral-5 conversation:
+    //   sys prefix: 260 tokens (pos 0..259, >= 256 so pc_sys triggers at pos 260 = [INST])
+    //   Turn 1: sys + [INST](3) + user1(10t) + [/INST](4)  -> len 272 (pc_sys=260, pc_snap=272)
+    std::vector<uint32_t> sys_prefix(260);
+    sys_prefix[0] = 1;  // <s>
+    for (size_t i = 1; i < sys_prefix.size(); ++i) sys_prefix[i] = uint32_t(16 + (i % 40));
+
+    std::vector<uint32_t> p1 = sys_prefix;
+    p1.push_back(3);  // [INST] at pos 260
+    for (int i = 0; i < 10; ++i) p1.push_back(uint32_t(20 + i));
+    p1.push_back(4);  // [/INST] at pos 271 -> anchor_pos = 272
+    const uint32_t kSysPos = 260;
+    const uint32_t kP1Len = uint32_t(p1.size());  // 272
+
+    // Turn 2a (live reuse): p1 + reply1_committed + tool_results(8t)
+    // Turn 2b (snap/anchor reuse - thinking stripped after [/INST]): p1 + alt_assistant(12t)
+    std::vector<uint32_t> p_alt = p1;
+    for (int i = 0; i < 12; ++i) p_alt.push_back(uint32_t(35 + (i % 15)));
+
+    // Turn 3 (sys reuse - brand new conversation sharing the 260-token system+tools prefix):
+    std::vector<uint32_t> p_new_conv = sys_prefix;
+    p_new_conv.push_back(3);  // [INST]
+    for (int i = 0; i < 9; ++i) p_new_conv.push_back(uint32_t(45 + i));
+    p_new_conv.push_back(4);  // [/INST]
+
+    // Compute exact cold references for p_alt and p_new_conv on a fresh engine.
+    auto run_cold = [&](const std::vector<uint32_t> & prompt, int gen_n, std::vector<float> & fl,
+                        const std::vector<Model::PromptImage> & imgs = {}) {
+        EngineOptions opt;
+        opt.fit = false;
+        opt.fit_target_mb = 64;
+        Model mc(dir.string(), "", kCtx, 1, opt);
+        mc.set_ignore_eos(true);
+        if (!imgs.empty()) mc.set_prompt_images(imgs);
+        mc.spec_begin(prompt, uint32_t(gen_n), -1);
+        CHECK(mc.first_logits(fl) && fl.size() == V);
+        while (mc.spec_advance()) {}
+        return mc.spec_finish(nullptr);
+    };
+
+    std::vector<float> fl_alt_ref, fl_new_ref;
+    const auto gen_alt_ref = run_cold(p_alt, 6, fl_alt_ref);
+    const auto gen_new_ref = run_cold(p_new_conv, 6, fl_new_ref);
+
+    auto run_sequence = [&](bool use_mtp, bool use_2gpu) {
+        auto run_body = [&](Model & m) {
+            m.set_ignore_eos(true);
+            const int drafts = use_mtp ? 2 : 4;
+
+            // Turn 1: cold prefill + 6-token decode (populates pc_sys=260, pc_snap=272, pc_live > 272)
+            CHECK(m.prefix_reuse(0, p1) == 0u);
+            m.spec_begin(p1, 6, drafts);
+            while (m.spec_advance()) {}
+            const auto rep1 = m.spec_finish(nullptr);
+            CHECK(rep1.size() == 6u);
+
+            // Turn 2: extend with full Turn 1 generated reply + tool suffix -> MUST hit pc_live (> kP1Len)!
+            // Note: last generated token may still be pending (not yet run through trunk), so pc_live is in
+            // [kP1Len + 1, kP1Len + rep1.size() - 1] (at least kP1Len + 1 committed decode tokens).
+            std::vector<uint32_t> p2 = p1;
+            p2.insert(p2.end(), rep1.begin(), rep1.end());
+            for (int i = 0; i < 6; ++i) p2.push_back(uint32_t(25 + i));
+            const uint32_t r2 = m.prefix_reuse(0, p2);
+            CHECK(r2 > kP1Len && r2 < p2.size());
+
+            std::vector<float> fl_p2_ref;
+            const auto gen_p2_ref = run_cold(p2, 6, fl_p2_ref);
+
+            m.spec_begin(p2, 6, drafts);
+            std::vector<float> fl_p2_cached;
+            CHECK(m.first_logits(fl_p2_cached) && fl_p2_cached.size() == V);
+            const double diff_live = max_abs_diff(fl_p2_ref, fl_p2_cached);
+            const double cos_live = cosine_sim(fl_p2_ref, fl_p2_cached);
+            while (m.spec_advance()) {}
+            const auto gen_p2_cached = m.spec_finish(nullptr);
+            if (!(diff_live < 0.05 && cos_live > 0.9999)) {
+                std::fprintf(stderr, "live mismatch: diff=%.6f cos=%.7f\n", diff_live, cos_live);
+            }
+            CHECK(diff_live < 0.05 && cos_live > 0.9999);
+            CHECK(gen_p2_cached == gen_p2_ref);
+
+            // Turn 3: thinking stripped after [/INST] -> pc_snap moved to pc_anchor=272 during Turn 2!
+            // Must reuse exact kP1Len=272 via pc_anchor!
+            const uint32_t r3 = m.prefix_reuse(0, p_alt);
+            CHECK(r3 == kP1Len);
+            m.spec_begin(p_alt, 6, drafts);
+            std::vector<float> fl_alt_cached;
+            CHECK(m.first_logits(fl_alt_cached) && fl_alt_cached.size() == V);
+            const double diff_anchor = max_abs_diff(fl_alt_ref, fl_alt_cached);
+            const double cos_anchor = cosine_sim(fl_alt_ref, fl_alt_cached);
+            while (m.spec_advance()) {}
+            const auto gen_alt_cached = m.spec_finish(nullptr);
+            if (!(diff_anchor < 0.05 && cos_anchor > 0.9999)) {
+                std::fprintf(stderr, "anchor mismatch: diff=%.6f cos=%.7f\n", diff_anchor, cos_anchor);
+            }
+            CHECK(diff_anchor < 0.05 && cos_anchor > 0.9999);
+            CHECK(gen_alt_cached == gen_alt_ref);
+
+            // Turn 4: brand-new conversation sharing only the 260-token system+tools prefix -> MUST hit pc_sys=260!
+            const uint32_t r4 = m.prefix_reuse(0, p_new_conv);
+            CHECK(r4 == kSysPos);
+            m.spec_begin(p_new_conv, 6, drafts);
+            std::vector<float> fl_new_cached;
+            CHECK(m.first_logits(fl_new_cached) && fl_new_cached.size() == V);
+            const double diff_sys = max_abs_diff(fl_new_ref, fl_new_cached);
+            const double cos_sys = cosine_sim(fl_new_ref, fl_new_cached);
+            while (m.spec_advance()) {}
+            const auto gen_new_cached = m.spec_finish(nullptr);
+            if (!(diff_sys < 0.05 && cos_sys > 0.9999)) {
+                std::fprintf(stderr, "sys mismatch: diff=%.6f cos=%.7f\n", diff_sys, cos_sys);
+            }
+            CHECK(diff_sys < 0.05 && cos_sys > 0.9999);
+            CHECK(gen_new_cached == gen_new_ref);
+
+            // Turn 5: retry p_new_conv + 1 suffix token immediately -> MUST hit pc_snap=p_new_conv.size()!
+            std::vector<uint32_t> p5 = p_new_conv;
+            p5.push_back(59);
+            const uint32_t r5 = m.prefix_reuse(0, p5);
+            CHECK(r5 == uint32_t(p_new_conv.size()));
+            std::vector<float> fl_p5_ref, fl_p5_cached;
+            const auto gen_p5_ref = run_cold(p5, 5, fl_p5_ref);
+            m.spec_begin(p5, 5, drafts);
+            CHECK(m.first_logits(fl_p5_cached));
+            const double diff_snap = max_abs_diff(fl_p5_ref, fl_p5_cached);
+            const double cos_snap = cosine_sim(fl_p5_ref, fl_p5_cached);
+            while (m.spec_advance()) {}
+            const auto gen_p5_cached = m.spec_finish(nullptr);
+            if (!(diff_snap < 0.05 && cos_snap > 0.9999)) {
+                std::fprintf(stderr, "snap mismatch: diff=%.6f cos=%.7f\n", diff_snap, cos_snap);
+            }
+            CHECK(diff_snap < 0.05 && cos_snap > 0.9999);
+            CHECK(gen_p5_cached == gen_p5_ref);
+
+            // spec_abort must drop all prefix state
+            m.spec_abort(0);
+            CHECK(m.prefix_reuse(0, p5) == 0u);
+
+            // Under --mtp: a Turn with drafts=-1 must not allow a subsequent --mtp Turn to reuse stale MTP state.
+            if (use_mtp) {
+                m.spec_begin(p1, 4, -1);
+                while (m.spec_advance()) {}
+                CHECK(m.prefix_reuse(0, p_alt) == 0u);
+                m.spec_begin(p_alt, 6, 2);
+                std::vector<float> fl_after_nomtp;
+                CHECK(m.first_logits(fl_after_nomtp));
+                CHECK(max_abs_diff(fl_alt_ref, fl_after_nomtp) < 1e-4);
+                while (m.spec_advance()) {}
+                CHECK(m.spec_finish(nullptr) == gen_alt_ref);
+            }
+
+            std::fprintf(stderr, "nemochonk-prefix-reuse [%s, %s]: live=%.6f anchor=%.6f sys=%.6f snap=%.6f EXACT\n",
+                         use_2gpu ? "2-GPU" : "1-GPU", use_mtp ? "mtp" : "no-mtp",
+                         diff_live, diff_anchor, diff_sys, diff_snap);
+        };
+
+        if (!use_2gpu) {
+            EngineOptions opt;
+            opt.fit = false;
+            opt.fit_target_mb = 64;
+            opt.native_mtp = use_mtp;
+            Model m(dir.string(), "", kCtx, 1, opt);
+            run_body(m);
+        } else {
+            const int port = 28200 + int(os::process_id() % 1500) + (use_mtp ? 1 : 0);
+            auto open_split = [&](int rank) {
+                EngineOptions sopt;
+                sopt.split_layers = true;
+                sopt.tp_world = 2;
+                sopt.tp_rank = rank;
+                sopt.tp_peer = "127.0.0.1";
+                sopt.tp_port = port;
+                sopt.fit = false;
+                sopt.fit_target_mb = 64;
+                sopt.native_mtp = use_mtp;
+                CHECK(cudaSetDevice(rank) == cudaSuccess);
+                return std::make_unique<Model>(dir.string(), "", kCtx, 1, sopt);
+            };
+            auto peer = std::async(std::launch::async, [&] {
+                auto m1 = open_split(1);
+                m1->follow();
+            });
+            {
+                auto m0 = open_split(0);
+                run_body(*m0);
+            }
+            peer.get();
+            CHECK(cudaSetDevice(0) == cudaSuccess);
+        }
+    };
+
+    run_sequence(/*use_mtp=*/false, /*use_2gpu=*/false);
+    run_sequence(/*use_mtp=*/true, /*use_2gpu=*/false);
+
+    // Multimodal image-span key reuse + invalidation on key mismatch (with --mtp)
+    {
+        const uint32_t img_at = 2;
+        const int img_n = 4;
+        const std::vector<uint32_t> pi1 = {3, 17, 10, 10, 10, 10, 9, 31, 4};
+        std::vector<uint32_t> pi2 = pi1;
+        pi2.push_back(22);
+        pi2.push_back(23);
+
+        std::vector<float> h1(size_t(img_n) * H), h2(size_t(img_n) * H);
+        for (size_t i = 0; i < h1.size(); ++i) {
+            h1[i] = 0.6f * std::sin(float(i) * 0.17f + 0.3f);
+            h2[i] = -0.7f * std::cos(float(i) * 0.11f + 0.9f);
+        }
+        float * d1 = nullptr;
+        float * d2 = nullptr;
+        CHECK(cudaSetDevice(0) == cudaSuccess);
+        CHECK(cudaMalloc(&d1, h1.size() * sizeof(float)) == cudaSuccess);
+        CHECK(cudaMalloc(&d2, h2.size() * sizeof(float)) == cudaSuccess);
+        CHECK(cudaMemcpy(d1, h1.data(), h1.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(cudaMemcpy(d2, h2.data(), h2.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        const std::vector<Model::PromptImage> im1 = {{img_at, img_n, 1, d1, 111ull}};
+        const std::vector<Model::PromptImage> im2 = {{img_at, img_n, 1, d2, 222ull}};
+        std::vector<float> fl_im1_ref, fl_im2_ref;
+        const auto gen_im1_ref = run_cold(pi2, 5, fl_im1_ref, im1);
+        const auto gen_im2_ref = run_cold(pi2, 5, fl_im2_ref, im2);
+
+        EngineOptions opt;
+        opt.fit = false;
+        opt.fit_target_mb = 64;
+        opt.native_mtp = true;
+        Model m(dir.string(), "", 64, 1, opt);
+        m.set_ignore_eos(true);
+        m.set_prompt_images(im1);
+        m.spec_begin(pi1, 4, 2);
+        while (m.spec_advance()) {}
+
+        // Same image key -> MUST reuse pi1.size() and match cold im1!
+        CHECK(m.prefix_reuse(0, pi2, im1) == uint32_t(pi1.size()));
+        // Different image key at same span -> MUST return 0!
+        CHECK(m.prefix_reuse(0, pi2, im2) == 0u);
+
+        m.set_prompt_images(im1);
+        m.spec_begin(pi2, 5, 2);
+        std::vector<float> fl_im1_c;
+        CHECK(m.first_logits(fl_im1_c));
+        const double d_im1 = max_abs_diff(fl_im1_ref, fl_im1_c);
+        CHECK(d_im1 < 0.05 && cosine_sim(fl_im1_ref, fl_im1_c) > 0.9999);
+        while (m.spec_advance()) {}
+        CHECK(m.spec_finish(nullptr) == gen_im1_ref);
+
+        // Now switch to different image key -> cold prefill matching im2!
+        CHECK(m.prefix_reuse(0, pi2, im2) == 0u);
+        m.set_prompt_images(im2);
+        m.spec_begin(pi2, 5, 2);
+        std::vector<float> fl_im2_c;
+        CHECK(m.first_logits(fl_im2_c) && max_abs_diff(fl_im2_ref, fl_im2_c) < 1e-4);
+        while (m.spec_advance()) {}
+        CHECK(m.spec_finish(nullptr) == gen_im2_ref);
+
+        cudaFree(d1);
+        cudaFree(d2);
+    }
+
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2) {
+        run_sequence(/*use_mtp=*/true, /*use_2gpu=*/true);
+    }
+}
 #endif
 
 }  // namespace
@@ -1680,6 +1972,7 @@ int main() {
     test_cuda_mtp_parity("maya-gguf", fx_mtp.gguf_maya, ids);
     test_cuda_mtp_parity("native-hf", fx_mtp.hf_dir, ids);
     test_cuda_prompt_images_parity(fx_mtp.hf_dir);
+    test_cuda_prefix_reuse_parity(fx_mtp.hf_dir, dir);
 #endif
 
     std::filesystem::remove_all(dir);

@@ -929,9 +929,36 @@ void NemoChonkCuda::mtp_record_verify_commit(const uint32_t * next_ids, int acce
     mtp.pending_toks.assign(next_ids, next_ids + count);
 }
 
+void NemoChonkCuda::mtp_catchup_for_live_resume(uint32_t resume_pos) {
+    if (!mtp.loaded || resume_pos == 0) return;
+    const int H = cfg.hidden;
+    const int pcnt = int(mtp.pending_toks.size());
+    if (pcnt <= 0) {
+        throw std::logic_error("nemochonk: MTP live resume missing pending token state");
+    }
+    const int catchup = pcnt - 1;
+    if (mtp.kv_pos + catchup != int(resume_pos) - 1) {
+        throw std::logic_error("nemochonk: MTP live resume cursor mismatch (" + std::to_string(mtp.kv_pos) +
+                               " + " + std::to_string(catchup) + " != " + std::to_string(int(resume_pos) - 1) + ")");
+    }
+    if (catchup > 0) {
+        const HostTierCpuExec::ScopedCallerPin caller_pin(cpu_exec.get());
+        run_mtp_layer(mtp.h_in, mtp.pending_toks.data(), mtp.kv_pos, catchup, /*is_prefill=*/false,
+                      nullptr, /*compute_logits=*/false);
+        if (cpu_exec) cpu_exec->park();
+        mtp.kv_pos += catchup;
+    }
+    nemochonk_check(cudaMemcpyAsync(mtp.h_prev_last, mtp.h_in + size_t(catchup) * size_t(H),
+                                    size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, s()),
+                    "restoring MTP live h_prev_last");
+    mtp.has_prev_h = true;
+    mtp.pending_toks.clear();
+}
+
 void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, bool client) {
     out.clear();
     if (!mtp_enabled || count <= 0) return;
+    if (mtp_live_ok && position <= capacity) mtp_pending_count = 0;
     const bool use_sampling = client && samp.temperature > 0.0f;
     const bool use_gpu_gumbel = use_sampling && full_vocab_draw(samp, cfg.vocab);
 
