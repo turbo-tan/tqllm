@@ -29,9 +29,10 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_k(
     const uint8_t * aux = second ? auxb : auxa;
     __nv_bfloat16 * y = second ? yb : ya;
     const int nb = k >> 5;
-    const unsigned smask = (kW == 32)
-        ? 0xffffffffu
-        : (((1u << kW) - 1u) << ((threadIdx.x & 31) & ~(kW - 1)));
+    unsigned smask = 0xffffffffu;
+    if constexpr (kW < 32) {
+        smask = ((1u << kW) - 1u) << ((threadIdx.x & 31) & ~(kW - 1));
+    }
     const size_t row_idx = size_t(e) * size_t(rows) + size_t(row);
     const uint4 * wr = reinterpret_cast<const uint4 *>(w + row_idx * (size_t(k) >> 1));
     const uint8_t * sr = aux + row_idx * size_t(nb);
@@ -69,9 +70,10 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_dedup_k(
     const uint8_t * aux = second ? auxb : auxa;
     __nv_bfloat16 * y = second ? yb : ya;
     const int nb = k >> 5;
-    const unsigned smask = (kW == 32)
-        ? 0xffffffffu
-        : (((1u << kW) - 1u) << ((threadIdx.x & 31) & ~(kW - 1)));
+    unsigned smask = 0xffffffffu;
+    if constexpr (kW < 32) {
+        smask = ((1u << kW) - 1u) << ((threadIdx.x & 31) & ~(kW - 1));
+    }
     for (int gi = int(blockIdx.y); gi < groups; gi += int(gridDim.y)) {
         const int * rec = dmap + int64_t(gi) * tqllm_cuda::kDedupStride;
         const int e = rec[0];

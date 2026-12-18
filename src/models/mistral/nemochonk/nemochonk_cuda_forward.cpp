@@ -428,8 +428,8 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
     int gpu_hit_cnt_n = 0;
     Mat gpu_u{}, gpu_d{};
     if (!gpu_ids.empty()) {
-        const auto slots = save_verify
-            ? bank->prepare_verify(mi, gpu_ids, n, /*defer_heat=*/true)
+        const auto slots = (n > 1 || save_verify)
+            ? bank->prepare_verify(mi, gpu_ids, n, /*defer_heat=*/save_verify)
             : bank->prepare(mi, gpu_ids);
         gpu_u = bank->up();
         gpu_d = bank->down();

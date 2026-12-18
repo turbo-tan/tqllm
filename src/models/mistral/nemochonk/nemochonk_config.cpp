@@ -233,7 +233,7 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
         const int n_all = checked_int(g.num("nemochonk.block_count"), "nemochonk.block_count", 1, 4096);
         const bool has_mtp_prefix = g.tensors.count("mtp.eh_proj.weight") > 0 ||
                                     g.tensors.count("mtp.0.attn_norm.weight") > 0 ||
-                                    int_any({"nemochonk.mtp.layer_count"}, 0, false, 0, 8) > 0;
+                                    int_any({"nemochonk.mtp.layer_count"}, 0, false, 0, 1) > 0;
         const bool last_is_trunk = n_all > 0 &&
                                    g.tensors.count("blk." + std::to_string(n_all - 1) + ".hc_attn_read.weight") > 0;
         if (cfg.n_layer_nextn > 0 && !last_is_trunk) {
@@ -241,6 +241,7 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
         } else {
             cfg.n_layer = n_all;
         }
+        if (cfg.n_layer <= 0 || cfg.n_layer > 4096) throw std::runtime_error("nemochonk: invalid block_count");
         const std::string blk_nx = "blk." + std::to_string(cfg.n_layer) + ".";
         const bool has_blk_mtp = !has_mtp_prefix &&
                                  (g.tensors.count(blk_nx + "nextn.eh_proj.weight") > 0 ||
@@ -251,7 +252,6 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
             cfg.n_layer_nextn = 1;
             cfg.mtp_depth = int_any({"nemochonk.mtp.depth"}, 3, false, 1, 8);
         }
-        if (cfg.n_layer <= 0 || cfg.n_layer > 4096) throw std::runtime_error("nemochonk: invalid block_count");
         auto kv_arr = [&](const char * k, int def_v) -> std::vector<int> {
             std::vector<int> res(size_t(cfg.n_layer), def_v);
             const auto it = g.kv.find(k);
@@ -295,15 +295,18 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
             }
         }
         if (cfg.has_mtp && cfg.ff_exp_default <= 0) {
-            const auto it_ffe = g.kv.find("nemochonk.expert_feed_forward_length");
-            if (it_ffe != g.kv.end()) {
-                if (!it_ffe->second.arr.empty()) {
-                    for (double v : it_ffe->second.arr) {
-                        const int iv = checked_int(v, "nemochonk.expert_feed_forward_length", 0, 262144);
-                        if (iv > 0) { cfg.ff_exp_default = iv; break; }
+            cfg.ff_exp_default = int_any({"nemochonk.mtp.expert_feed_forward_length"}, 0, false, 0, 262144);
+            if (cfg.ff_exp_default <= 0) {
+                const auto it_ffe = g.kv.find("nemochonk.expert_feed_forward_length");
+                if (it_ffe != g.kv.end()) {
+                    if (!it_ffe->second.arr.empty()) {
+                        for (double v : it_ffe->second.arr) {
+                            const int iv = checked_int(v, "nemochonk.expert_feed_forward_length", 0, 262144);
+                            if (iv > 0) { cfg.ff_exp_default = iv; break; }
+                        }
+                    } else {
+                        cfg.ff_exp_default = checked_int(it_ffe->second.num, "nemochonk.expert_feed_forward_length", 0, 262144);
                     }
-                } else {
-                    cfg.ff_exp_default = checked_int(it_ffe->second.num, "nemochonk.expert_feed_forward_length", 0, 262144);
                 }
             }
         }

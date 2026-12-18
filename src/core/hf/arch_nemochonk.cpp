@@ -429,14 +429,17 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
         }
     }
 
-    if (const Json * mtp = root.get("mtp"); mtp && mtp->kind == Json::Object &&
-        (h.has("mtp_linear.weight") || h.has("mtp_layers.0.attention_norm.weight"))) {
-        const Json * nl = mtp->get("n_layers");
-        const Json * dp = mtp->get("depth");
-        const int mtp_layers = (nl && nl->kind != Json::Null) ? req_int(*mtp, "n_layers", 1, 1) : 1;
-        const int mtp_depth = (dp && dp->kind != Json::Null) ? req_int(*mtp, "depth", 1, 8) : 3;
-        f.kv[A + "mtp.layer_count"].num = double(mtp_layers);
-        f.kv[A + "mtp.depth"].num = double(mtp_depth);
+    if (const Json * mtp = root.get("mtp"); mtp && mtp->kind != Json::Null) {
+        if (mtp->kind != Json::Object)
+            throw std::runtime_error("nemochonk hf: 'mtp' must be an object or null");
+        if (h.has("mtp_linear.weight") || h.has("mtp_layers.0.attention_norm.weight")) {
+            const Json * nl = mtp->get("n_layers");
+            const Json * dp = mtp->get("depth");
+            const int mtp_layers = (nl && nl->kind != Json::Null) ? req_int(*mtp, "n_layers", 1, 1) : 1;
+            const int mtp_depth = (dp && dp->kind != Json::Null) ? req_int(*mtp, "depth", 1, 8) : 3;
+            f.kv[A + "mtp.layer_count"].num = double(mtp_layers);
+            f.kv[A + "mtp.depth"].num = double(mtp_depth);
+            f.kv[A + "mtp.expert_feed_forward_length"].num = double(exp_ff);
 
         T["mtp.enorm.weight"] = h.norm("mtp_norm_e.weight", false);
         T["mtp.hnorm.weight"] = h.norm("mtp_norm_h.weight", false);
@@ -477,8 +480,9 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
             w1_mods.push_back(ep + "w1");
             w2_mods.push_back(ep + "w2");
         }
-        T[d + "ffn_up_exps.weight"] = h.mxfp4_expert_list(w1_mods);
-        T[d + "ffn_down_exps.weight"] = h.mxfp4_expert_list(w2_mods);
+            T[d + "ffn_up_exps.weight"] = h.mxfp4_expert_list(w1_mods);
+            T[d + "ffn_down_exps.weight"] = h.mxfp4_expert_list(w2_mods);
+        }
     }
 
     if (std::filesystem::exists(h.dir() / "tekken.json")) {

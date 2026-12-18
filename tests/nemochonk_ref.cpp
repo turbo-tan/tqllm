@@ -1419,8 +1419,8 @@ void test_cuda_mtp_parity(const std::string & label, const std::filesystem::path
         m_mtp.set_ignore_eos(true);
     }
 
-    // Multi-chunk prefill (> kNemoChonkChunk = 256) with --mtp on llama-gguf
-    if (label == "llama-gguf") {
+    // Multi-chunk prefill (> kNemoChonkChunk = 256) with --mtp on llama.cpp-gguf
+    if (label == "llama.cpp-gguf") {
         std::vector<uint32_t> long_prompt(270);
         for (size_t i = 0; i < long_prompt.size(); ++i) long_prompt[i] = uint32_t(3 + (i % 50));
         Model m_ref_l(path.string(), "", 300, 1, opt_base);
