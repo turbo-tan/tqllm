@@ -2,6 +2,7 @@
 // Flash-Next weights: the GGUF checkpoint, resident tensors and the dense projection dispatch; stage fixtures.
 #include "debug.hpp"
 #include "decode_rules.hpp"
+#include "memory_plan.hpp"
 #include "device_caps.hpp"
 #include "fn_runtime.hpp"
 #include "fp8_gemm.cuh"
@@ -230,6 +231,7 @@ public:
         if (fp8_) return true;
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return false;
+        if (!tqllm::flashnext::fp8_gemm_buffers_here(run.small_card, std::getenv("TQFN_PREFILL_MXFP8"))) return false;
         const size_t fr = tqllm::device_free_bytes();
         // ~100 MB workspace enables MXFP8 matmul on 16-32 GB Blackwell GPUs; only cache persistent weights with ample headroom
         if (fr < (size_t(512) << 20)) return false;

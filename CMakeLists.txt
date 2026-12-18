@@ -1705,6 +1705,7 @@ if(BUILD_TESTING)
   if(TQLLM_CUDA AND UNIX)
     add_executable(test-qwen4exp-mtp-checkpoint tests/qwen4exp_mtp_checkpoint.cpp)
     target_link_libraries(test-qwen4exp-mtp-checkpoint PRIVATE tqllm CUDA::cudart CUDA::cublas)
+    target_include_directories(test-qwen4exp-mtp-checkpoint PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)  # fn_checkpoint.hpp -> memory_plan.hpp
     add_test(NAME qwen4exp_mtp_checkpoint COMMAND test-qwen4exp-mtp-checkpoint)
     foreach(case bf16_pair bf16_residency bf16_requantized_parent ple_device_gather mtp_embed_hnorm_cat)
       add_test(NAME qwen4exp_${case} COMMAND test-qwen4exp-mtp-checkpoint ${case})

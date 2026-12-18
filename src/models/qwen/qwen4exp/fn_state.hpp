@@ -48,6 +48,11 @@ struct KvBuf {
         if (m.map(at(i), page, tqllm::KvTier::host)) { on_host[i] = 1; return true; }
         return false;
     }
+    // an unwritten page in host memory, or on the device within the share when the host cannot map it
+    bool map_host_page(size_t i) {
+        if (mem().map(at(i), page, tqllm::KvTier::host)) { on_host[i] = 1; return true; }
+        return map_page(i);
+    }
     explicit KvBuf(size_t n, size_t most = 0, bool allow_vmm = kv_host_enabled(), size_t init_device_bytes = SIZE_MAX) : bytes(n) {
         auto & m = mem(); const size_t g = m.granule();
         { static const bool log = tqllm::debug_on("seqmem"); if (log) std::fprintf(stderr, "SEQMEM kvbuf %zu KiB asked\n", n >> 10); }
@@ -59,8 +64,14 @@ struct KvBuf {
             device_share = init_device_bytes == SIZE_MAX ? SIZE_MAX : (init_device_bytes + page - 1) / page * page;
             if (void * va = m.reserve(reserved)) {
                 p = static_cast<__nv_bfloat16 *>(va); vmm = true; on_host.assign(span / page, 1);
+                // nothing is written yet: every page starts in host memory and each writer brings the rows it writes to the
+                // device first, within the share (ensure_range_on_device; decode blocks kv_decode_tail_to_device; a state
+                // import place_for_fill). #241 round 3: mapping the share up front took a 16 GB card's last free memory for
+                // rows a short request may never write (a 31-token prompt with the default 32768-token reply budget: about
+                // 700 MB of K/V pages, about 690 MB free beside the banks), and the QSA indexer allocated next failed
+                // "out of memory (qwen4exp_qsa.cu:1209)"
                 for (size_t i = 0; i < on_host.size(); ++i)
-                    if (!map_page(i)) { m.unreserve(p, reserved); throw std::runtime_error("out of memory: attention KV page"); }
+                    if (!map_host_page(i)) { m.unreserve(p, reserved); throw std::runtime_error("out of memory: attention KV page"); }
                 return;
             }
         }
@@ -73,10 +84,9 @@ struct KvBuf {
     }
     ~KvBuf() { if (vmm) mem().unreserve(p, reserved); else if (p) cudaFree(p); }
     KvBuf(const KvBuf &) = delete; KvBuf & operator=(const KvBuf &) = delete;
-    // A fresh VMM buffer about to be filled with `written` bytes at once (conversation state import): the constructor put
-    // the share on the oldest pages, so the leading kv_fill_host_pages go to the host and the share to the newest written
-    // pages, newest first (a page the device cannot map ends it) - host pages stay a prefix of the written ones. Nothing is
-    // written yet, so no data moves.
+    // A fresh VMM buffer about to be filled with `written` bytes at once (conversation state import): the leading
+    // kv_fill_host_pages stay on the host and the share goes to the newest written pages, newest first (a page the device
+    // cannot map ends it) - host pages stay a prefix of the written ones. Nothing is written yet, so no data moves.
     void place_for_fill(size_t written, size_t front_pages) {
         if (!vmm) return;
         auto & m = mem();
@@ -126,8 +136,8 @@ struct KvBuf {
     }
     bool host_is_prefix(size_t written) const { return !page || tqllm::flashnext::kv_host_is_prefix(on_host, (written + page - 1) / page); }
     // A kept sequence's buffer grown to n bytes with its first `keep` bytes: VMM maps pages after the mapped ones inside
-    // the reserved range (same address, the host pages stay where they are), on the device while the share allows, else
-    // on the host (a write there promotes them first: ensure_range_on_device); a plain buffer is copied into a new
+    // the reserved range (same address, the host pages stay where they are), in host memory until written (a write
+    // promotes them first: ensure_range_on_device); a plain buffer is copied into a new
     // allocation. false (the buffer unchanged) when the memory or the reserved range does not hold it.
     bool grow(size_t n, size_t keep) {
         if (n <= bytes) return true;
@@ -136,8 +146,8 @@ struct KvBuf {
             if (want > reserved) return false;
             auto & m = mem(); const size_t had = on_host.size();
             on_host.resize(want / page, 1);
-            for (size_t i = had; i < want / page; ++i)
-                if (!map_page(i)) {
+            for (size_t i = had; i < want / page; ++i)  // unwritten: host until written, as in the constructor
+                if (!map_host_page(i)) {
                     for (size_t j = had; j < i; ++j) m.unmap(at(j), page);
                     on_host.resize(had);
                     return false;
@@ -175,7 +185,9 @@ struct KvBuf {
         for (size_t i = p0; i <= p1; ++i) if (on_host[i]) return false;
         return true;
     }
-    void ensure_range_on_device(size_t row_bytes, int pos_begin, int pos_end, int written_rows) {
+    // trim_pool_first: an unwritten page the device cannot map first gets the pool's cached blocks (a prefill, whose plan
+    // counted them); decode keeps them for its next step's scratch
+    void ensure_range_on_device(size_t row_bytes, int pos_begin, int pos_end, int written_rows, bool trim_pool_first = true) {
         if (!vmm || pos_end <= pos_begin || !row_bytes || !page) return;
         const size_t p0 = size_t(std::max(0, pos_begin)) * row_bytes / page;
         const size_t p1 = std::min(on_host.size(), (size_t(pos_end) * row_bytes + page - 1) / page);
@@ -193,7 +205,7 @@ struct KvBuf {
             if (i * page >= written_bytes) {
                 char * a = at(i);
                 m.unmap(a, page);
-                bool ok = m.map(a, page, tqllm::KvTier::device) || (trim_pool() && m.map(a, page, tqllm::KvTier::device));
+                bool ok = m.map(a, page, tqllm::KvTier::device) || (trim_pool_first && trim_pool() && m.map(a, page, tqllm::KvTier::device));
                 // the device is full below the share (a plan share larger than what is free): the oldest device page
                 // before the range makes room, so the written rows keep their host pages first
                 while (!ok) {

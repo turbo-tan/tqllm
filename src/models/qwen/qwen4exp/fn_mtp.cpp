@@ -132,9 +132,10 @@ int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * 
     const bool sparse = mtp_att.len + n > std::max(2048, cp.run.qsa_from);
     const int mtp_cap = kv_cap(mtp_att, kv_capacity);
     const int pos_bucket = tqllm::flashnext::decode_pos_bucket(mtp_att.len + n, kv_capacity, sparse);
-    const int tail_end = std::min(mtp_cap, pos_bucket);
+    const int tail_end = tqllm::flashnext::kv_step_rows_end(mtp_att.len, n, mtp_cap);  // the rows this call writes (fn_step)
     const size_t k_rb = mtp_att.k ? mtp_att.k->bytes / size_t(mtp_cap) : 0;
     const size_t v_rb = mtp_att.v ? mtp_att.v->bytes / size_t(mtp_cap) : 0;
+    if (mtp_att.k && mtp_att.v) kv_decode_tail_to_device(mtp_att, k_rb, v_rb, mtp_att.len, tail_end);
     const bool kv_dev = mtp_att.k && mtp_att.v && mtp_att.k->range_on_device(k_rb, mtp_att.len, tail_end) &&
                         mtp_att.v->range_on_device(v_rb, mtp_att.len, tail_end);
     auto eager = [&](const char * why) {  // TQLLM_DEBUG=graphs: why an MTP step ran eager (once per reason)
@@ -416,9 +417,10 @@ bool DecodeModel::mtp_batch_async(const std::vector<int> & tokens, const float *
     const bool sparse = mtp_att.len + n > sparse_from;
     const int mtp_cap = kv_cap(mtp_att, kv_capacity);
     const int pos_bucket = tqllm::flashnext::decode_pos_bucket(mtp_att.len + n, kv_capacity, sparse);
-    const int tail_end = std::min(mtp_cap, pos_bucket);
+    const int tail_end = tqllm::flashnext::kv_step_rows_end(mtp_att.len, n, mtp_cap);  // the rows this call writes (fn_step)
     const size_t k_rb = mtp_att.k ? mtp_att.k->bytes / size_t(mtp_cap) : 0;
     const size_t v_rb = mtp_att.v ? mtp_att.v->bytes / size_t(mtp_cap) : 0;
+    if (mtp_att.k && mtp_att.v) kv_decode_tail_to_device(mtp_att, k_rb, v_rb, mtp_att.len, tail_end);
     const bool kv_dev = mtp_att.k && mtp_att.v && mtp_att.k->range_on_device(k_rb, mtp_att.len, tail_end) &&
                         mtp_att.v->range_on_device(v_rb, mtp_att.len, tail_end);
     const bool split_blocks_mtp = tqllm::flashnext::split_blocks_mtp_graph(bool(cp.run.split), cp.run.head_only, cp.run.last_rank);
@@ -533,9 +535,10 @@ bool DecodeModel::mtp_draft_chain_graph(int d1, int steps, std::vector<int> & ou
     if ((mtp_att.len + steps > sparse_from) != sparse) return false;
     const int pos_bucket = tqllm::flashnext::decode_pos_bucket(mtp_att.len + 1, kv_capacity, sparse);
     if (tqllm::flashnext::decode_pos_bucket(mtp_att.len + steps, kv_capacity, sparse) != pos_bucket) return false;
-    const int tail_end = std::min(mtp_cap, pos_bucket);
+    const int tail_end = tqllm::flashnext::kv_step_rows_end(mtp_att.len, steps, mtp_cap);  // the rows the chain writes
     const size_t k_rb = mtp_att.k ? mtp_att.k->bytes / size_t(mtp_cap) : 0;
     const size_t v_rb = mtp_att.v ? mtp_att.v->bytes / size_t(mtp_cap) : 0;
+    if (mtp_att.k && mtp_att.v) kv_decode_tail_to_device(mtp_att, k_rb, v_rb, mtp_att.len, tail_end);
     if (!mtp_att.k || !mtp_att.v || !mtp_att.k->range_on_device(k_rb, mtp_att.len, tail_end) ||
         !mtp_att.v->range_on_device(v_rb, mtp_att.len, tail_end))
         return false;

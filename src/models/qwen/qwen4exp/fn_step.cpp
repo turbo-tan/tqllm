@@ -261,10 +261,14 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
             if (!c.compress_ratios[size_t(phys)]) {
                 if (!rec[size_t(sl)].state || !rec[size_t(sl)].state2 || !rec[size_t(sl)].history || !rec[size_t(sl)].history2) ok = false;
             } else {
+                // the rows this step writes on the device (a replay writes only them): an unwritten page is mapped when
+                // a step first writes it (kv_step_rows; #241 round 3), not the bucket's rows up front
                 const int acap = kv_cap(att[size_t(sl)], kv_capacity);
-                const int tail_end = std::min(acap, pos_bucket);
+                const int tail_end = tqllm::flashnext::kv_step_rows_end(position, n, acap);
                 const size_t k_rb = att[size_t(sl)].k ? att[size_t(sl)].k->bytes / size_t(acap) : 0;
                 const size_t v_rb = att[size_t(sl)].v ? att[size_t(sl)].v->bytes / size_t(acap) : 0;
+                if (att[size_t(sl)].k && att[size_t(sl)].v && att[size_t(sl)].len == position)
+                    kv_decode_tail_to_device(att[size_t(sl)], k_rb, v_rb, position, tail_end);
                 if (!att[size_t(sl)].k || !att[size_t(sl)].v || !att[size_t(sl)].k->range_on_device(k_rb, position, tail_end) ||
                     !att[size_t(sl)].v->range_on_device(v_rb, position, tail_end) || att[size_t(sl)].len != position) ok = false;
             }
