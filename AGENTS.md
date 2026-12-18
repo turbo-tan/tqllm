@@ -111,6 +111,7 @@ component live in the same folder. Dependencies point down only, and `tests/test
         muse/glimmer         Muse Glimmer 30B (dense hybrid SWA/NoPE, QK-norm, attn sigmoid gate, post-norm 1e-8) and Muse Spark arch schema
         gemma/gemma4         Gemma 4 (E2B / E4B / 26B-A4B MoE / 31B Dense: SWA + global, KV-sharing, PLE, MoE)
         deepseek/ds41        DeepSeek-V4.1 schema validator, Engram reader, CPU reference (ds41-ref) and CUDA forward
+        mistral/nemochonk    Mistral NemoChonk (GDP + DSA NoPE MQA + 3-stream Wide Residual + 2-matrix Latent Shortcut MoE)
         |   a model may use any component below; it never includes another model
         v
   src/formats/weight/        weight formats: host codec + kernels + registry (WeightFormat)

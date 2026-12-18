@@ -10,7 +10,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
+#include <stdexcept>
 #include <vector>
 static int failures = 0;
 int main() {
@@ -402,6 +404,81 @@ int main() {
             if (!threw) { std::fprintf(stderr, "FAIL kQ8e null aux did not throw\n"); ++failures; }
         }
         std::puts("kMxfp4Split & kQ8e split bank layouts: bit-identical across m=1..7");
+    }
+    {  // quantize_x_prepare / quantize_x_range: partial blocks, subnormals, NaN/Inf, stale qk clearing, bounds checks.
+        if (!tqllm::cpu::kq_needs_qk(tqllm::cpu::kK4) || !tqllm::cpu::kq_needs_qk(tqllm::cpu::kK5) ||
+            !tqllm::cpu::kq_needs_qk(tqllm::cpu::kK6) || tqllm::cpu::kq_needs_qk(tqllm::cpu::kMxfp4Split) ||
+            tqllm::cpu::kq_needs_qk(tqllm::cpu::kQ8e) || tqllm::cpu::kq_needs_qk(10u)) {
+            std::fprintf(stderr, "FAIL kq_needs_qk classification\n");
+            ++failures;
+        }
+        // Partial non-16-multiple tail (256 + 17 = 273) & block=32 range equivalence against quantize_x.
+        for (int blk : {256, 32}) {
+            const int cols = (blk == 256) ? 273 : 512;
+            std::vector<float> x(static_cast<size_t>(cols));
+            for (int i = 0; i < cols; ++i) x[size_t(i)] = std::uniform_real_distribution<float>(-3.f, 3.f)(rng);
+            tqllm::cpu::Xq ref, rng_q;
+            tqllm::cpu::quantize_x(x.data(), cols, ref, blk, /*fill_qk=*/false);
+            // Pre-populate rng_q.qk to verify quantize_x_prepare clears stale K-order storage.
+            rng_q.qk.assign(256, 7);
+            tqllm::cpu::quantize_x_prepare(rng_q, cols, blk);
+            if (!rng_q.qk.empty()) {
+                std::fprintf(stderr, "FAIL quantize_x_prepare did not clear stale qk\n");
+                ++failures;
+            }
+            if (blk == 256) {
+                tqllm::cpu::quantize_x_range(x.data(), 0, 256, rng_q);
+                tqllm::cpu::quantize_x_range(x.data() + 256, 256, 17, rng_q);
+            } else {
+                tqllm::cpu::quantize_x_range(x.data(), 0, 256, rng_q);
+                tqllm::cpu::quantize_x_range(x.data() + 256, 256, 256, rng_q);
+            }
+            if (rng_q.d != ref.d || rng_q.q != ref.q || rng_q.sum16 != ref.sum16) {
+                std::fprintf(stderr, "FAIL quantize_x_range mismatch vs quantize_x (blk=%d, cols=%d)\n", blk, cols);
+                ++failures;
+            }
+        }
+        // Subnormal positive activations (d = 1e-37 / 127 => 1/d overflows to +inf): must keep +127, not flip to -127.
+        {
+            std::vector<float> sub(32, 1e-37f);
+            tqllm::cpu::Xq xq;
+            tqllm::cpu::quantize_x(sub.data(), 32, xq, 32, /*fill_qk=*/false);
+            bool ok = (xq.d.size() == 1 && xq.d[0] > 0.f && std::isfinite(xq.d[0]));
+            for (int8_t v : xq.q) ok = ok && (v == 127);
+            for (int16_t s : xq.sum16) ok = ok && (s == 16 * 127);
+            if (!ok) {
+                std::fprintf(stderr, "FAIL subnormal positive quantize_x sign/magnitude (d=%.3e q0=%d)\n",
+                             xq.d.empty() ? -1.f : xq.d[0], xq.q.empty() ? 0 : int(xq.q[0]));
+                ++failures;
+            }
+        }
+        // Non-finite inputs (NaN and +Inf) must zero cleanly without producing garbage.
+        for (float bad_v : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+            std::vector<float> bad(32, 1.0f);
+            bad[7] = bad_v;
+            tqllm::cpu::Xq xq;
+            tqllm::cpu::quantize_x(bad.data(), 32, xq, 32, /*fill_qk=*/false);
+            bool ok = (xq.d.size() == 1 && xq.d[0] == 0.f);
+            for (int8_t v : xq.q) ok = ok && (v == 0);
+            for (int16_t s : xq.sum16) ok = ok && (s == 0);
+            if (!ok) {
+                std::fprintf(stderr, "FAIL non-finite quantize_x did not zero block\n");
+                ++failures;
+            }
+        }
+        // Invalid range arguments throw invalid_argument.
+        {
+            std::vector<float> x(64, 1.0f);
+            tqllm::cpu::Xq xq;
+            tqllm::cpu::quantize_x_prepare(xq, 64, 32);
+            bool threw_align = false, threw_oob = false;
+            try { tqllm::cpu::quantize_x_range(x.data(), 16, 32, xq); } catch (const std::invalid_argument &) { threw_align = true; }
+            try { tqllm::cpu::quantize_x_range(x.data(), 32, 64, xq); } catch (const std::invalid_argument &) { threw_oob = true; }
+            if (!threw_align || !threw_oob) {
+                std::fprintf(stderr, "FAIL quantize_x_range bounds/alignment validation\n");
+                ++failures;
+            }
+        }
     }
     if (failures) return 1;
     std::puts("cpu_kquant: ok");

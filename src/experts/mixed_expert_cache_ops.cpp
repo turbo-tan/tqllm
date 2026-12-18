@@ -1323,6 +1323,7 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
 
     size_t total_need = 0;
     for (int p = 0; p < 3; ++p) {
+        if (!bank.stride[p]) continue;
         total_need += expert_bank_piece_span(bank.stride[p] * size_t(s.scratch_slots));
         if (bank.aux_stride[p]) total_need += expert_bank_piece_span(bank.aux_stride[p] * size_t(s.scratch_slots));
     }
@@ -1332,6 +1333,7 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
     char * base = s.scratch_dev;
     std::array<Mat, 3> mats{};
     for (int p = 0; p < 3; ++p) {
+        if (!bank.stride[p]) { mats[size_t(p)] = {}; continue; }
         Mat m = bank.matrices[p];
         m.rows = (m.rows / bank.cap) * s.scratch_slots;
         m.p = base;
@@ -1378,6 +1380,7 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
         const int slot = slot_base + i;
         size_t po = 0;
         for (int p = 0; p < 3; ++p) {
+            if (!bank.stride[p]) continue;
             char * dp = static_cast<char *>(const_cast<void *>(mats[size_t(p)].p)) + size_t(slot) * bank.stride[p];
             dsts.push_back(dp);
             srcs.push_back(src + po);

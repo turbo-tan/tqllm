@@ -66,4 +66,33 @@ inline std::vector<StackedExpertWave> stacked_expert_waves(const std::vector<int
     return waves;
 }
 
+// Resolve expert bank layout (stride + aux_stride) for one projection tensor; false when unsupported.
+// Uses WeightFormat capabilities directly so any plain-basis quantized format with grouped expert kernels
+// (K-quants, IQ1..IQ4, Q8_0, MXFP4, NVFP4G, X3) banks without hardcoded type lists.
+inline bool expert_proj_layout(const GgufTensor & t, const WeightFormat *& wf, size_t & stride, size_t & aux_stride) {
+    wf = nullptr;
+    stride = 0;
+    aux_stride = 0;
+    wf = expert_weight_format(t.type);
+    if (!wf || wf->basis() != Basis::Plain || t.ne.size() < 2) return false;
+    const WeightFormat * rf = wf->runtime_expert_format();
+    if (!rf || !rf->has_expert_matvec()) return false;
+    const int cols = int(t.ne[0]), rows = int(t.ne[1]);
+    if (rows <= 0 || cols <= 0) return false;
+    if (t.ne.size() == 3 && t.ne[2] && (t.bytes % t.ne[2]) == 0 &&
+        wf->expert_slot_layout(t.type, rows, cols, size_t(t.bytes / t.ne[2]), stride))
+        return stride != 0;
+    if (!wf->has_load_into()) return false;
+    const int kid = rf->expert_kernel_id();
+    if (kid >= 0) {
+        const int align = (kid == 14 || kid == 15 || kid == 16 || kid == 18) ? 128 : 256;
+        if ((cols % align) != 0) return false;
+    }
+    const size_t row = wf->row_bytes(cols);
+    if (!row) return false;
+    stride = row * size_t(rows);
+    aux_stride = wf->aux_row_bytes(cols) * size_t(rows);
+    return stride != 0;
+}
+
 }  // namespace tqllm

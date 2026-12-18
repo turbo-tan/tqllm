@@ -1,23 +1,17 @@
 #pragma once
 #include "monitor.hpp"
 #include "tqllm/model.hpp"
-#include "image_cache_key.hpp"
 #include "tqllm/tokenizer.hpp"
 #include "jinja_template.hpp"
 #include <third_party/nlohmann/json.hpp>
-#if TQLLM_WITH_CUDA
-#include <src/vision/vision.hpp>
-#include <src/vision/image_format.hpp>
-#endif
 #include <src/core/debug.hpp>
 #include "json_out.hpp"
+#include "mistral_tools.hpp"
+#include "thinking_budget.hpp"
 #include "readouts.hpp"
 #include "tool_opener.hpp"
 #include "reply_text.hpp"
-
-#if TQLLM_WITH_CUDA
-#include <cuda_runtime.h>
-#endif
+#include "vision_expand.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -59,6 +53,8 @@ struct ServeOptions {
     bool think_off_ends_at_close = false;
     bool keep_high = false;  // Inkling-2: template-native effort levels + Inkling-2 bare-name tool-call extraction
     bool verbatim_effort = false;  // template has its own reasoning_effort levels (e.g. DeepSeek-V4.1 low/medium/high/max/1..100, no xhigh): pass verbatim without changing tool-call parsing
+    bool mistral_tools = false;   // Mistral Tekken v15: [TOOL_CALLS]<name>[ARGS]<json> special-token tool calls
+    bool mistral_effort = false;  // Mistral NemoChonk: low/high/max effort mapping + validation
 };
 inline ServeOptions & serve_options() {  // set by tqserve's main before the first request
     static ServeOptions o;
@@ -235,6 +231,7 @@ struct ChatRequest {
     bool tools = false;  // tool schemas were rendered: parse <tool_call> blocks in the output
     std::map<std::string, std::set<std::string>> string_params;  // per tool: parameters the schema types as strings
     bool thinking = false;  // prompt opens a <think> block: split the output into reasoning_content / content
+    bool mistral_may_think = false;  // Mistral [/INST] prompt where model may emit [THINK]...[/THINK]
     bool answer_open = false;  // the prompt opened the answer message (think_off_ends_at_close): think_close ends the reply
     // reasoning budget, llama.cpp semantics: -1 unlimited, 0 end thinking immediately, N > 0 at most N thinking tokens, then the
     // message + end-of-thinking tag are forced and the answer continues. budget_set / message_set: the request named them
@@ -498,11 +495,9 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 }
             }
             const bool verbatim = serve_options().keep_high || serve_options().verbatim_effort;
+            if (serve_options().mistral_effort && req_eff && req_eff->kind != tqllm::Json::String && req_eff->kind != tqllm::Json::Null) { req.error = "reasoning_effort must be low, high or max"; return req; }
             const bool request_num_effort = verbatim && req_eff && req_eff->kind == tqllm::Json::Number;
-            if (req_eff && req_eff->kind == tqllm::Json::String) {
-                effort = req_eff->str;
-                effort_named = true;
-            }
+            if (req_eff && req_eff->kind == tqllm::Json::String) effort = req_eff->str, effort_named = true;
             // a request that names a thinking level (low / high / xhigh ...) and does not say enable_thinking asks to think
             if (request_num_effort) {
                 if (!thinking_named) req.thinking = (req_eff->num > 0);
@@ -516,7 +511,11 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     effort = "low";
                     effort_named = true;
                 }
-            if (!verbatim) {  // the native Qwen levels; verbatim: the template's own levels, passed unchanged
+            if (serve_options().mistral_effort && !effort_named && !(thinking_named && !req.thinking) && default_kwargs && default_kwargs->kind == tqllm::Json::Object)
+                if (const auto * de = default_kwargs->get("reasoning_effort"); de && de->kind == tqllm::Json::String) effort = de->str, effort_named = true;
+            if (serve_options().mistral_effort) {
+                if (!(req.error = normalize_mistral_effort(effort, req.thinking, effort_named)).empty()) return req;
+            } else if (!verbatim) {  // the native Qwen levels; verbatim: the template's own levels, passed unchanged
                 if (effort == "minimal") effort = "low";
                 if (effort == "none") effort = "off";
                 if (effort == "high" || effort == "max") effort = "xhigh";
@@ -554,12 +553,13 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 // active reasoning_effort (e.g. Qwen4).
                 const bool server_kwargs_effort = default_kwargs && default_kwargs->kind == tqllm::Json::Object &&
                                                   default_kwargs->get("reasoning_effort");
-                const bool verbatim_req = verbatim && req_eff &&
+                const bool verbatim_req = verbatim && !serve_options().mistral_effort && req_eff &&
                                           (req_eff->kind == tqllm::Json::Number || req_eff->kind == tqllm::Json::String);
                 if (verbatim_req) {
                     put("reasoning_effort", *req_eff);
-                } else if ((effort_named || (!server_kwargs_effort && req.thinking)) &&
-                           (verbatim || !(effort_named && effort == "medium")) && (req.thinking || effort == "off")) {
+                } else if (serve_options().mistral_effort ||
+                           ((effort_named || (!server_kwargs_effort && req.thinking)) &&
+                            (verbatim || !(effort_named && effort == "medium")) && (req.thinking || effort == "off"))) {
                     tqllm::Json ev;
                     ev.kind = tqllm::Json::String;
                     ev.str = effort;
@@ -612,6 +612,8 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     req.prompt_text += serve_options().think_off.empty() ? close_open_thinking(req.prompt_text) : serve_options().think_off;
                     req.answer_open = !serve_options().think_off.empty() && serve_options().think_off_ends_at_close;
                 }
+                if (serve_options().mistral_tools && close_open_thinking(req.prompt_text).empty())
+                    req.mistral_may_think = req.thinking || (serve_options().mistral_effort && effort != "low"), req.thinking = false;
                 req.ok = true;
                 return req;
             }
@@ -812,11 +814,12 @@ struct DecodeResult {
     std::vector<std::vector<double>> readout_lp;
     std::string text;
     std::string reasoning;  // thinking text (before </think>) when the request thinks
+    bool think_opened = false, think_closed = false;
     std::vector<ToolCall> tool_calls;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
     uint32_t completion_tokens = 0;
-    std::vector<uint32_t> token_ids;  // generated ids before EOS, when the request set return_token_ids
+    std::vector<uint32_t> token_ids, raw_token_ids;  // visible ids (when return_token_ids) / raw ids (continuation phases)
     // engine timings (llama.cpp `timings` fields): prefill / decode wall time, speculative drafts proposed / accepted
     double prefill_ms = 0, decode_ms = 0;
     uint64_t draft_n = 0, draft_accepted = 0;
@@ -830,7 +833,7 @@ inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std
 // {"tokens", "token_logprobs", "top_logprobs", "text_offset"}; both with "tqllm_token_logprobs": [{id, token, logprob}] for
 // logprob_token_ids. Entries also carry the token "id" (tqLLM extension).
 inline void logprobs_json(std::string & out, const FirstLogprobs & f, bool chat) {
-    auto num = [](double v) { char b[40]; std::snprintf(b, sizeof b, "%.9g", v); return std::string(b); };
+    auto num = [](double v) { if (!std::isfinite(v)) return std::string("null"); char b[40]; std::snprintf(b, sizeof b, "%.9g", v); return std::string(b); };
     auto entry = [&](const TokenLogprob & t, bool bytes) {
         std::string e = "{\"id\":" + std::to_string(t.id) + ",\"token\":";
         jstr(e, t.token);
@@ -963,6 +966,7 @@ inline std::string next_prompt_prefix(const std::string & body, const DecodeResu
 }
 inline size_t tool_stream_limit(std::string_view t, ToolOpenerScan &scan) {
     if (serve_options().keep_high) return 0;  // Inkling-2: a call starts with its bare name, so the answer streams at the end
+    if (serve_options().mistral_tools) return t.size();  // Mistral tool calls open on atomic [TOOL_CALLS] token, never XML/DSML
     return orphan_tool_tail(t.substr(0, scan.scan(t, true).at), true);
 }
 
@@ -979,146 +983,17 @@ inline void set_timings(DecodeResult & r, const uint64_t * st) {
     r.prefill_ms = double(st[4]) / 1000.0;
 }
 
-inline void resolve_thinking_budget(ChatRequest & parsed, int32_t server_budget, const std::string & server_message,
-                                    uint32_t answer_reserve) {
-    if (!parsed.budget_set) parsed.thinking_budget = server_budget;
-    if (!parsed.message_set) parsed.budget_message = server_message;
-    if (parsed.thinking_budget > 0 && answer_reserve > 0) {  // keep room for the answer after the thinking budget
-        const uint64_t want = static_cast<uint64_t>(parsed.thinking_budget) + answer_reserve;
-        if (parsed.max_tokens < want) parsed.max_tokens = static_cast<uint32_t>(std::min<uint64_t>(want, 0xFFFFFFFFull));
-    } else if (parsed.thinking && !parsed.budget_set && parsed.thinking_budget < 0 && answer_reserve > 0 &&
-               parsed.max_tokens > 256) {
-        // Unbounded budget with tight max_tokens (e.g. BFCL/SWE/MATH): reserve room for the final answer / tool call.
-        const uint32_t reserve = std::min<uint32_t>(answer_reserve, std::max<uint32_t>(256u, parsed.max_tokens / 4u));
-        parsed.thinking_budget = static_cast<int32_t>(parsed.max_tokens - reserve);
-    }
-    if (parsed.thinking_budget == 0) {  // budget 0: end thinking immediately (llama.cpp): force message + end tag
-        parsed.prompt_text += parsed.budget_message + serve_options().think_close;
-        parsed.thinking = false;
-    }
+inline bool chat_budget_eligible(const ChatRequest & parsed) {
+    return parsed.thinking || (parsed.chat && serve_options().mistral_tools && (parsed.mistral_may_think || parsed.budget_set));
+}
+inline void resolve_thinking_budget(ChatRequest & parsed, int32_t server_budget, const std::string & server_message, uint32_t answer_reserve) {
+    resolve_thinking_budget_impl(parsed, server_budget, server_message, answer_reserve, chat_budget_eligible(parsed),
+                                 serve_options().think_open, serve_options().think_close, close_open_thinking);
 }
 
-// Server-wide vision encoder (--mmproj); requests encode under the mutex (the encoder reuses its buffers).
-struct Vision {
-#if TQLLM_WITH_CUDA
-    std::unique_ptr<tqllm::VisionEncoder> enc;
-    cudaStream_t stream = nullptr;
-#endif
-    std::mutex mu;
-    uint32_t pad_id = 0;  // <|image_pad|>
-};
-inline Vision *& vision() {
-    static Vision * v = nullptr;
-    return v;
-}
-
-// Image embeddings of one request: device memory owned here until the job ends.
-struct PreparedImages {
-    std::vector<tqllm::Model::PromptImage> spans;
-    std::shared_ptr<void> mem;
-};
-
-inline bool base64_decode(const std::string & in, size_t from, std::vector<uint8_t> & out) {
-    auto val = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+' || c == '-') return 62;
-        if (c == '/' || c == '_') return 63;
-        return -1;
-    };
-    uint32_t acc = 0;
-    int bits = 0;
-    for (size_t i = from; i < in.size(); ++i) {
-        const char c = in[i];
-        if (c == '=' || c == '\n' || c == '\r' || c == ' ') continue;
-        const int v = val(c);
-        if (v < 0) return false;
-        acc = (acc << 6) | uint32_t(v);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back(uint8_t(acc >> bits));
-        }
-    }
-    return true;
-}
-
-// Each <|image_pad|> of the prompt becomes the image's nx * ny placeholders; embeddings land in `images`.
-// room: the engine lends device memory for each encode (expert banks, given back once the images are encoded, also when
-// one fails). Callers pass it only while no step runs: np 1 holds the generation lock, the scheduler (np > 1) prepares
-// image requests on its engine thread. nullptr: the encode takes what is free.
 inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> & prompt, PreparedImages & images,
                                  tqllm::Model * room = nullptr) {
-#if !TQLLM_WITH_CUDA
-    (void) req; (void) prompt; (void) images; (void) room;
-    return "image input needs a CUDA build of tqserve";
-#else
-    auto * v = vision();
-    if (!v) return "this server has no vision encoder (start tqserve with --mmproj)";
-    std::vector<size_t> pads;
-    for (size_t i = 0; i < prompt.size(); ++i)
-        if (prompt[i] == v->pad_id) pads.push_back(i);
-    if (pads.size() != req.images.size()) return "image placeholders in the text do not match the images";
-    struct Enc { int nx, ny; float * d; uint64_t key; };
-    std::vector<Enc> enc;
-    auto owned = std::make_shared<std::vector<float *>>();
-    owned->reserve(req.images.size());
-    images.mem = std::shared_ptr<void>(owned.get(), [owned](void *) {
-        for (float * p : *owned) cudaFree(p);
-    });
-    {
-        std::lock_guard<std::mutex> lock(v->mu);
-        struct Lent {  // declared after the lock: the banks come back before another request may encode
-            tqllm::Model * m;
-            int n = 0;
-            ~Lent() { if (n) m->return_device_memory(); }
-        } lent{room};
-        for (const auto & url : req.images) {
-            const auto comma = url.find(',');
-            if (url.rfind("data:", 0) != 0 || comma == std::string::npos || url.find(";base64") > comma)
-                return "image_url must be a base64 data: URI";
-            std::vector<uint8_t> bytes, rgb;
-            int w = 0, h = 0, nx = 0, ny = 0;
-            if (!base64_decode(url, comma + 1, bytes))
-                return "cannot decode image: the data: URI is not valid base64";
-            if (!tqllm::decode_image(bytes.data(), bytes.size(), rgb, w, h)) {
-                // Name what the bytes are, so a WebP or HEIC says so instead of failing silently.
-                const auto format = tqllm::sniff_image_format(bytes.data(), bytes.size());
-                std::string why = std::string("cannot decode image (") + tqllm::image_format_name(format) + ")";
-                if (format == tqllm::ImageFormat::webp || format == tqllm::ImageFormat::heic ||
-                    format == tqllm::ImageFormat::avif)
-                    why += ": this build reads PNG, JPEG, GIF, BMP and TGA; convert the picture first";
-                return why;
-            }
-            tqllm::VisionEncoder::MakeRoom make_room;
-            if (room) make_room = [&lent](size_t need, size_t extra) { lent.n += lent.m->lend_device_memory(need + extra); };
-            const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny, make_room);
-            const size_t n = size_t(nx) * size_t(ny) * size_t(v->enc->embd());
-            float * d = nullptr;
-            if (cudaMalloc(&d, n * sizeof(float)) != cudaSuccess) return "out of device memory for image embeddings";
-            owned->push_back(d);
-            if (cudaMemcpyAsync(d, e, n * sizeof(float), cudaMemcpyDeviceToDevice, v->stream) != cudaSuccess ||
-                cudaStreamSynchronize(v->stream) != cudaSuccess) return "vision encoder failed";
-            const uint64_t key = tqllm::hash_image_rgb(w, h, nx, ny, rgb.data(), rgb.size());
-            enc.push_back({nx, ny, d, key});
-        }
-    }
-    std::vector<uint32_t> out;
-    out.reserve(prompt.size());
-    size_t k = 0;
-    for (size_t i = 0; i < prompt.size(); ++i) {
-        if (k < pads.size() && i == pads[k]) {
-            const auto & e = enc[k++];
-            images.spans.push_back({uint32_t(out.size()), e.nx, e.ny, e.d, e.key});
-            out.insert(out.end(), size_t(e.nx) * size_t(e.ny), v->pad_id);
-        } else {
-            out.push_back(prompt[i]);
-        }
-    }
-    prompt = std::move(out);
-    return {};
-#endif
+    return expand_image_urls(req.images, prompt, images, room);
 }
 
 // Tokenizes the prompt and sets the generation budget; result.error is set when the request cannot run.
@@ -1189,13 +1064,15 @@ struct AnswerEnd {  // spec loops: the answer message ended (answer_open), so de
 };
 inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, const std::vector<uint32_t> & output,
                             DecodeResult & result) {
-    if (!req.thinking && !opens_thinking(tokenizer, output)) return;
-    static const auto think_end = tokenizer.encode(serve_options().think_close);
+    if (!req.thinking && (req.continuation == 2 || !opens_thinking(tokenizer, output))) return;
+    result.think_opened = true;
+    const auto think_end = tokenizer.encode(serve_options().think_close);
     const auto at = think_end.size() == 1 ? std::find(output.begin(), output.end(), think_end[0]) : output.end();
+    result.think_closed = (at != output.end());
     result.reasoning = trim(tokenizer.decode({output.begin(), at}));
     result.text = at == output.end() ? std::string() : tokenizer.decode({at + 1, output.end()});
-    for (const auto & stop : req.stop)
-        if (const auto p = stop.empty() ? std::string::npos : result.text.find(stop); p != std::string::npos) result.text.resize(p);
+    if (const size_t p = mistral_find_earliest_stop(result.text, req.stop); p != std::string::npos)
+        result.text.resize(p), result.finish_reason = "stop";
     result.text = trim(result.text);
 }
 // A reply that ended before max_tokens with no EOS token in it: the engine stopped at end-of-sequence (or a stop rule),
@@ -1233,17 +1110,18 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
         if (result.finish_reason == "length" && stopped_without_eos(gen, req.max_tokens, req.ignore_eos, repeat_limit()))
             result.finish_reason = "stop";
         if (req.return_token_ids) result.token_ids = output;
+        if (req.continuation != 0) result.raw_token_ids = gen;
         result.text = tokenizer.decode(output);
-        for (const auto & stop : req.stop) {
-            if (stop.empty()) continue;
-            if (const auto at = result.text.find(stop); at != std::string::npos) {
-                result.text.resize(at);
-                result.finish_reason = "stop";
-            }
-        }
+        const std::string pre_stop_finish = result.finish_reason;
         split_reasoning(tokenizer, req, output, result);
-        if (req.tools) {  // the prose before a tool call is trimmed; trim without one too, so a stream can match before it knows
-            extract_tool_calls(result, &req.string_params);
+        if (!result.think_opened)
+            if (const size_t at = mistral_find_earliest_stop(result.text, req.stop); at != std::string::npos)
+                result.text.resize(at), result.finish_reason = "stop";
+        const bool defer_tool = (req.continuation == 1 && pre_stop_finish == "length");
+        if (req.tools && (serve_options().mistral_tools || !defer_tool)) {
+            if (serve_options().mistral_tools)
+                (void)apply_mistral_tool_calls(tokenizer, output, serve_options().think_close, req.stop, pre_stop_finish, defer_tool, result);
+            else extract_tool_calls(result, &req.string_params);
             result.text = trim(result.text);
         }
     }
@@ -1295,7 +1173,8 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         if (req.observation) req.observation->decoding();
         if (req.top_logprobs >= 0) {
             const auto & first = model.spec_tokens(0);
-            read_first_logprobs(tokenizer, model, req, first.empty() ? 0u : first[0], result);
+            const uint32_t chosen = !first.empty() ? first[0] : (tokenizer.eos_id() != ~0u ? tokenizer.eos_id() : 0u);
+            read_first_logprobs(tokenizer, model, req, chosen, result);
         }
         RepeatGuard guard;
         AnswerEnd end{answer_end_id(tokenizer, req)};
@@ -1343,6 +1222,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     const int64_t end = answer_end_id(tokenizer, req);
     for (uint32_t i = 0; i < count; ++i) {
         ++result.completion_tokens;
+        if (req.continuation != 0) result.raw_token_ids.push_back(next);
         if ((tokenizer.is_eog(next) && !req.ignore_eos) || (int64_t(next) == end && !opens_thinking(tokenizer, output))) {
             result.finish_reason = "stop";
             break;
@@ -1351,25 +1231,29 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         if (req.observation) req.observation->tokens(static_cast<uint32_t>(output.size()));
         if (guard.check(output)) break;
         result.text = tokenizer.decode(output);
-        bool stopped = false;
-        for (const auto & stop : req.stop) {
-            if (stop.empty()) continue;
-            const auto at = result.text.find(stop);
-            if (at != std::string::npos) {
-                result.text.resize(at);
-                stopped = true;
+        if (!req.stop.empty()) {
+            const bool th = req.thinking || (req.continuation != 2 && opens_thinking(tokenizer, output));
+            auto from = output.begin();
+            if (th) { const auto te = tokenizer.encode(serve_options().think_close); const auto at = te.size() == 1 ? std::find(output.begin(), output.end(), te[0]) : output.end(); from = at == output.end() ? output.end() : (at + 1); }
+            const std::string ans = from == output.begin() ? result.text : tokenizer.decode({from, output.end()});
+            if (const size_t at = mistral_find_earliest_stop(ans, req.stop); at != std::string::npos) {
+                if (from == output.begin()) result.text.resize(at);
+                result.finish_reason = "stop";
                 break;
             }
-        }
-        if (stopped) {
-            result.finish_reason = "stop";
-            break;
         }
         if (i + 1 < count) next = model.forward(next, static_cast<uint32_t>(prompt.size()) + i, true);
     }
     if (req.return_token_ids) result.token_ids = output;
+    const std::string pre_stop_finish = result.finish_reason;
     split_reasoning(tokenizer, req, output, result);
-    if (req.tools) extract_tool_calls(result, &req.string_params);
+    const bool defer_tool = (req.continuation == 1 && pre_stop_finish == "length");
+    if (req.tools && (serve_options().mistral_tools || !defer_tool)) {
+        if (serve_options().mistral_tools)
+            (void)apply_mistral_tool_calls(tokenizer, output, serve_options().think_close, req.stop, pre_stop_finish, defer_tool, result);
+        else extract_tool_calls(result, &req.string_params);
+        result.text = trim(result.text);
+    }
     return result;
 }
 
@@ -1681,26 +1565,27 @@ public:
         think_id_ = te.size() == 1 ? int64_t(te[0]) : -1;
         end_id_ = answer_end_id(tok_, req);
         thinking_ = req.thinking;
-        if (!serve_options().think_open.empty()) {
-            const auto to = tok_.encode(serve_options().think_open);
-            open_id_ = to.size() == 1 ? int64_t(to[0]) : -1;
-        }
+        if (!serve_options().think_open.empty())
+            if (const auto to = tok_.encode(serve_options().think_open); to.size() == 1) open_id_ = int64_t(to[0]);
+        if (req.tools && serve_options().mistral_tools && tok_.special_id("[ARGS]") != ~0u)
+            if (const uint32_t tcid = tok_.special_id("[TOOL_CALLS]"); tcid != ~0u) tool_calls_id_ = int64_t(tcid);
     }
-    // One delta per new token (clients count deltas as tokens). Incremental: each token's bytes are appended once and
-    // only the still-unstable tail (incomplete UTF-8, a possible stop or tool-marker prefix, trailing whitespace) is looked
-    // at again, so a stream costs O(n) in its length; the deltas equal update_reference(), which re-finishes the prefix.
-    bool update(const std::vector<uint32_t> & gen) {
-        for (size_t k = std::min(seen_ + 1, gen.size()); k <= gen.size() && k > seen_; ++k) {
-            take(gen[k - 1]);
+    // Feed `n` new raw tokens incrementally (O(n) total across Phase 1, forced-close tokens, and Phase 2).
+    bool append(const uint32_t * ids, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            take(ids[i]);
             if (thinking_ && !emit_view(view(rraw_, rlead_, rlast_), sr_, true)) return false;
             const std::string_view text = answer_view();
-            if (text.size() == answer_size_) continue;  // a trimmed answer can stay unchanged as whitespace arrives
+            if (text.size() == answer_size_) continue;
             answer_size_ = text.size();
-            if (req_.tools) {
-                const size_t last = text.empty() ? 0 : alast_ - alead_;
-                if (!emit_view(text.substr(0, tool_delta_limit(text, tool_scan_, last)), sc_, false)) return false;
-            } else if (!emit_view(text, sc_, false)) return false;
+            const std::string_view out = req_.tools ? text.substr(0, tool_delta_limit(text, tool_scan_, text.empty() ? 0 : alast_ - alead_)) : text;
+            if (!emit_view(out, sc_, false)) return false;
         }
+        return true;
+    }
+    bool update(const std::vector<uint32_t> & gen) {  // O(n) incremental; matches update_reference()
+        const size_t from = std::min(seen_, gen.size());
+        if (!append(gen.data() + from, gen.size() - from)) return false;
         seen_ = std::max(seen_, gen.size());
         return true;
     }
@@ -1708,8 +1593,15 @@ public:
     bool update_reference(const std::vector<uint32_t> & gen) {
         for (size_t k = std::min(seen_ + 1, gen.size()); k <= gen.size() && k > seen_; ++k) {
             DecodeResult r;
-            finish(tok_, plain_, std::vector<uint32_t>(gen.begin(), gen.begin() + std::ptrdiff_t(k)), r);
-            if (!thinking_ && open_id_ >= 0) thinking_ = opens_thinking(tok_, r.token_ids);
+            std::vector<uint32_t> prefix(gen.begin(), gen.begin() + std::ptrdiff_t(k));
+            if (req_.tools && tool_calls_id_ >= 0) {
+                std::vector<uint32_t> vis; vis.reserve(prefix.size());
+                for (uint32_t id : prefix) { if (!tok_.is_eog(id)) vis.push_back(id); else if (!plain_.ignore_eos) break; }
+                strip_mistral_tool_prefix(vis, tool_calls_id_, think_id_, plain_.thinking || (plain_.continuation != 2 && opens_thinking(tok_, vis)));
+                prefix = std::move(vis);
+            }
+            finish(tok_, plain_, prefix, r);
+            if (!thinking_ && open_id_ >= 0) thinking_ = (plain_.continuation != 2 && opens_thinking(tok_, r.token_ids));
             if (!emit(r.reasoning, sr_, true, false)) return false;
             if (req_.tools) { if (!emit_tool_text(r.text, sc_)) return false; }
             else if (!emit(r.text, sc_, false, false)) return false;
@@ -1798,10 +1690,12 @@ private:
         if (done_) return;
         if (tok_.is_eog(t)) {if (!req_.ignore_eos) done_ = true; return;}  // ignore_eos: counted, not printed
         // the reply opens a thinking message (opens_thinking(): within its first 3 tokens, nothing printed before it)
-        if (!thinking_ && taken_ < 3 && open_id_ >= 0 && int64_t(t) == open_id_ && araw_.empty()) thinking_ = true;
+        if (!thinking_ && req_.continuation != 2 && taken_ < 3 && open_id_ >= 0 && int64_t(t) == open_id_ && araw_.empty()) thinking_ = true;
         if (!thinking_ && int64_t(t) == end_id_) {done_ = true; return;}  // answer_open: the answer message ended
         ++taken_;
         if (thinking_ && !in_answer_ && think_id_ >= 0 && int64_t(t) == think_id_) {in_answer_ = true; return;}
+        if ((!thinking_ || in_answer_) && tool_calls_id_ >= 0 && int64_t(t) == tool_calls_id_) {in_tool_calls_ = true; return;}
+        if (in_tool_calls_) return;
         std::string & raw = thinking_ && !in_answer_ ? rraw_ : araw_;
         const size_t from = raw.size();
         raw += tok_.decode({t});
@@ -1900,8 +1794,8 @@ private:
     size_t hold_ = 0, seen_ = 0, answer_size_ = 0;
     bool role_sent_ = false;
     // incremental update() state
-    int64_t think_id_ = -1, end_id_ = -1;
-    bool done_ = false, in_answer_ = false, thinking_ = false;  // thinking_: the request thinks, or the reply opened a thinking message
+    int64_t think_id_ = -1, end_id_ = -1, tool_calls_id_ = -1;
+    bool done_ = false, in_answer_ = false, thinking_ = false, in_tool_calls_ = false;  // thinking_: the request thinks, or the reply opened a thinking message
     int64_t open_id_ = -1;
     size_t taken_ = 0;
     std::string rraw_, araw_;

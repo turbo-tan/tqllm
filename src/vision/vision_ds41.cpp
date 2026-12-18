@@ -141,8 +141,10 @@ std::vector<float> host_f32(const GgufFile & f, const std::string & name, size_t
     return out;
 }
 
-// Separable Pillow bicubic resampling (a = -0.5, 22-bit fixed-point weights, downscale antialias support).
-std::vector<uint8_t> resize_pil_bicubic(const uint8_t * rgb, int in_w, int in_h, int out_w, int out_h) {
+}  // namespace
+
+// Separable Pillow bicubic resampling (a = -0.5, 22-bit fixed-point weights, downscale antialiasing).
+std::vector<uint8_t> vis_resize_pil_bicubic(const uint8_t * rgb, int in_w, int in_h, int out_w, int out_h) {
     if (out_w <= 0 || out_h <= 0 || out_w > 65536 || out_h > 65536)
         throw std::runtime_error("vision: invalid resize target");
     if (in_w == out_w && in_h == out_h)
@@ -252,6 +254,8 @@ std::vector<uint8_t> resize_pil_bicubic(const uint8_t * rgb, int in_w, int in_h,
     }
     return out;
 }
+
+namespace {
 
 struct Ds41Lin {
     Dev w, b;  // w: [out][in] BF16 (sm_80+) or FP16 (Volta); b: optional FP32 [out]
@@ -396,7 +400,7 @@ public:
             else
                 new_w = std::clamp(ds41_round_half_even(double(w) / double(h) * double(best_h)), 1, best_w);
         }
-        std::vector<uint8_t> resized = resize_pil_bicubic(rgb, w, h, new_w, new_h);
+        std::vector<uint8_t> resized = vis_resize_pil_bicubic(rgb, w, h, new_w, new_h);
         std::vector<uint8_t> canvas;
         const uint8_t * final_rgb = resized.data();
         if (new_w != best_w || new_h != best_h) {

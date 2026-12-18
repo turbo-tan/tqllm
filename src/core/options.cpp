@@ -179,7 +179,14 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
     }
     else if (a == "--lora-scale") o.lora_scale = std::stof(value());
     else if (a == "--lora-init-without-apply") o.lora_init_without_apply = true;
-    else if (a == "--mtp") o.native_mtp = true;
+    else if (a == "--mtp") {
+        o.native_mtp = true;
+        if (o.no_mtp) throw std::invalid_argument("--mtp and --no-mtp are exclusive");
+    }
+    else if (a == "--no-mtp") {
+        o.no_mtp = true;
+        if (o.native_mtp) throw std::invalid_argument("--mtp and --no-mtp are exclusive");
+    }
     else if (a == "--loop-adapter") {
         o.loop_adapter = value();
         if (o.loop_adapter.empty()) throw std::invalid_argument("--loop-adapter needs a file or directory");
@@ -235,7 +242,7 @@ const char * engine_options_usage() {
            "          [--prefill-arena-mb N (3800)] [--dense-cache-mb N (600)] [--prefill-borrow auto|all|N (auto)]\n"
            "          Flash-Next: [--ablate FILE (directional ablation from a TQAB file; docs/reference/options.md)]\n"
            "          Looped models: [--loop-adapter FILE [--loop-passes N] [--loop-cd-omega F]] [--self-spec [--self-draft-adapter FILE]]\n"
-           "          [-fit on|off (on)] [-fitt MiB free after loading (768; 256 under WSL)] [-fitc smallest context the fit may set (4096)] [--mtp (draft with the model's own MTP head; text-only, greedy or sampled, --np 1) (not with -md)] [-fitl on|off (on: pick KV / context / prefill buffers to fit and announce them; off: refuse instead)] [--gemm-rows N (prefill FP16 weight blocks of N rows; 0 whole matrices)]\n"
+           "          [-fit on|off (on)] [-fitt MiB free after loading (768; 256 under WSL)] [-fitc smallest context the fit may set (4096)] [--mtp (draft with the model's own MTP head; text-only, greedy or sampled, --np 1) (not with -md)] [--no-mtp (disable native MTP where it defaults on, e.g. NemoChonk)] [-fitl on|off (on: pick KV / context / prefill buffers to fit and announce them; off: refuse instead)] [--gemm-rows N (prefill FP16 weight blocks of N rows; 0 whole matrices)]\n"
            "          [--slot-reserve MiB free per parallel slot (128)] [--graph-cache captured CUDA graphs kept (256)] [--graph-keep-mb MiB: a graph miss also evicts while less is free (384)]\n";
 }
 
@@ -256,6 +263,8 @@ void check_env_flags(const char * tool) {
     if (retired) std::exit(2);
 }
 Drafters drafters(const EngineOptions & o) {
+    if (o.native_mtp && o.no_mtp)
+        throw std::runtime_error("--mtp and --no-mtp are exclusive");
     if (!o.draft_model.empty() && o.native_mtp)
         throw std::runtime_error("-md (DFlash2) and --mtp (MTP head) are exclusive: pick one drafter");
     return {!o.draft_model.empty(), o.native_mtp};

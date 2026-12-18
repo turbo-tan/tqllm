@@ -245,6 +245,10 @@ GgufTensor gguf_expert_slice(const GgufTensor & t, uint64_t idx, const std::stri
     s.offset = t.offset + idx * per_expert_bytes;
     s.file = t.file;
     s.bytes = per_expert_bytes;
+    if (t.make_slice) {
+        const auto ms = t.make_slice;
+        s.make = [ms, idx] { return ms(idx); };
+    }
     return s;
 }
 

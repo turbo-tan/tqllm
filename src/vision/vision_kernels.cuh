@@ -12,7 +12,7 @@ namespace tqllm_cuda {
 void vis_layer_norm(const float * x, const float * w, const float * b, float * y, int n, int d, float eps, cudaStream_t);
 // y = RMSNorm(x) * w per row of d
 void vis_rms_norm(const float * x, const float * w, float * y, int n, int d, float eps, cudaStream_t);
-// y[i][j] += b[j]; with gelu: y = gelu_tanh(y + b)
+// y[i][j] += (b ? b[j] : 0); with gelu: y = gelu_tanh(y + (b ? b : 0))
 void vis_bias(float * y, const float * b, int n, int d, bool gelu, cudaStream_t);
 // y[i][j] = gelu_erf(y[i][j] + (b ? b[j] : 0))
 void vis_bias_gelu_erf(float * y, const float * b, int n, int d, cudaStream_t);
@@ -25,6 +25,9 @@ void vis_f32_to_bf16(const float * x, __nv_bfloat16 * y, int64_t n, cudaStream_t
 // rotary on q (columns [0, heads * hd)) and k (next heads * hd) of qkv rows (stride ld): pair (j, j + hd / 2), angle
 // pos[r][0] * base^(-4j / hd) for j < hd / 4, else pos[r][1] * base^(-4(j - hd / 4) / hd) (ggml rope VISION mode)
 void vis_rope(float * qkv, const int * pos, int n, int heads, int hd, int ld, float base, cudaStream_t);
+// Mistral/Pixtral interleaved 2D rotary on q and k of qkv rows (stride ld): adjacent complex pair (2j, 2j + 1),
+// angle pos[r][0] * base^(-4j / hd) for j < hd / 4 (freqs[::2]), else pos[r][1] * base^(-(4(j - hd / 4) + 2) / hd) (freqs[1::2]).
+void vis_rope_pixtral(float * qkv, const int * pos, int n, int heads, int hd, int ld, float base, cudaStream_t);
 // in-place softmax of each row (cols contiguous)
 void vis_softmax_rows(float * s, int rows, int cols, cudaStream_t);
 // DeepSeek-V4.1 3x3 (merge x merge) zero-padded spatial unfold: x[ph, pw, d] -> out[ny * nx, d * merge * merge]
@@ -34,6 +37,10 @@ void vis_unfold_merge(const float * x, float * out, int ph, int pw, int d, int m
 // [img_start] + (row r: grid[r * nx .. +nx], image_newline)_{r=0..ny-1} + [img_end] -> out[ny * (nx + 1) + 2, proj].
 void vis_assemble_ds41(const float * grid, const float * img_start, const float * image_newline, const float * img_end,
                        float * out, int nx, int ny, int proj, cudaStream_t);
+// Mistral/Pixtral reading-order sentinel assembly:
+// (row r: grid[r * nx .. +nx], img_break)_{r=0..ny-2} + (grid[(ny-1)*nx .. +nx], img_end) -> out[ny * (nx + 1), proj].
+void vis_assemble_pixtral(const float * grid, const float * img_break, const float * img_end,
+                          float * out, int nx, int ny, int proj, cudaStream_t);
 
 // prompt embeddings: row j of x (width h) <- img[tab[4 j]] where tab[4 j] >= 0 (image tokens; tab layout as the
 // M-RoPE positions: [n][4] = source row, t, h, w)

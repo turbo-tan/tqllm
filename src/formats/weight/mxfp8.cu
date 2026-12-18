@@ -60,6 +60,12 @@ __global__ void mxfp8_dequant_h_k(const uint8_t * __restrict__ w, __half * out, 
     }
 }
 
+__device__ __forceinline__ uint32_t load_u32_safe(const uint8_t * p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) return __ldg(reinterpret_cast<const uint32_t *>(p));
+    return uint32_t(__ldg(p)) | (uint32_t(__ldg(p + 1)) << 8) |
+           (uint32_t(__ldg(p + 2)) << 16) | (uint32_t(__ldg(p + 3)) << 24);
+}
+
 // any k % 32: a warp per row, 4 weights per lane per 128-column step (one column per launch slot as above)
 template <int N, bool F32>
 __global__ void mxfp8_matvec_any_k(const uint8_t * __restrict__ w, const __half * __restrict__ x, void * y, int rows, int k, int ldy) {
@@ -68,7 +74,7 @@ __global__ void mxfp8_matvec_any_k(const uint8_t * __restrict__ w, const __half 
     const uint8_t * wr = w + size_t(row) * (k + k / 32);
     float acc[N] = {};
     for (int i = lane * 4; i < k; i += 128) {
-        const uint32_t q = __ldg(reinterpret_cast<const uint32_t *>(wr + i));
+        const uint32_t q = load_u32_safe(wr + i);
         const float s = e8m0(__ldg(wr + k + i / 32));
         const float wf[4] = {e4m3(uint8_t(q)) * s, e4m3(uint8_t(q >> 8)) * s, e4m3(uint8_t(q >> 16)) * s, e4m3(uint8_t(q >> 24)) * s};
 #pragma unroll
@@ -97,7 +103,7 @@ __global__ void mxfp8_expert_matvec_k(const uint8_t * __restrict__ w, const __ha
     const __half * xr = x + size_t(per_expert ? a : a / topk) * k;
     float acc = 0.0f;
     for (int i = lane * 4; i < k; i += 128) {
-        const uint32_t q = __ldg(reinterpret_cast<const uint32_t *>(wr + i));
+        const uint32_t q = load_u32_safe(wr + i);
         const float s = e8m0(__ldg(wr + k + i / 32));
         const __half2 x01 = *reinterpret_cast<const __half2 *>(xr + i), x23 = *reinterpret_cast<const __half2 *>(xr + i + 2);
         acc += (e4m3(uint8_t(q)) * __low2float(x01) + e4m3(uint8_t(q >> 8)) * __high2float(x01) + e4m3(uint8_t(q >> 16)) * __low2float(x23) +

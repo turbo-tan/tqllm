@@ -66,6 +66,7 @@ struct EngineOptions {
     std::string hot_map;       // --hot-map FILE: MiniMax routing counts; the busiest experts are preloaded, the rest stay on disk
     std::string ablate;        // --ablate FILE: Flash-Next directional ablation from a TQAB file (docs/reference/options.md); empty: off
     bool native_mtp = false;   // --mtp: draft with the model's own MTP (nextn) head, no -md (text-only, greedy, --np 1; depth 4 by default)
+    bool no_mtp = false;       // --no-mtp: opt out of native MTP drafting on engines that enable it by default (e.g. NemoChonk)
     std::string loop_adapter;  // --loop-adapter FILE: recurrent core loop adapter (.safetensors + .json sidecar)
     int loop_passes = 0;       // --loop-passes N: recurrent core passes (0: adapter JSON default, >= 1: explicit override)
     float loop_cd_omega = -1.f; // --loop-cd-omega F: think-gated LoopCD-Hidden weight (< 0: adapter JSON default, 0: off)

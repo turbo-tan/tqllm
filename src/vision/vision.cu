@@ -61,7 +61,7 @@ __global__ void rms_norm_k(const float * x, const float * w, float * y, int d, f
 __global__ void bias_k(float * y, const float * b, int64_t n, int d, bool gelu) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float v = y[i] + b[i % d];
+    float v = b ? (y[i] + b[i % d]) : y[i];
     if (gelu) v = 0.5f * v * (1.f + tanhf(0.7978845608028654f * v * (1.f + 0.044715f * v * v)));
     y[i] = v;
 }
@@ -141,6 +141,17 @@ __global__ void assemble_ds41_k(const float * grid, const float * img_start, con
     for (int i = threadIdx.x; i < proj; i += blockDim.x) dst[i] = src[i];
 }
 
+__global__ void assemble_pixtral_k(const float * grid, const float * img_break, const float * img_end,
+                                   float * out, int nx, int ny, int proj) {
+    const int row = int(blockIdx.x);
+    const int gy = row / (nx + 1);
+    const int gx = row % (nx + 1);
+    const float * src = (gx < nx) ? (grid + int64_t(gy * nx + gx) * proj)
+                                  : ((gy + 1 < ny) ? img_break : img_end);
+    float * dst = out + int64_t(row) * proj;
+    for (int i = threadIdx.x; i < proj; i += blockDim.x) dst[i] = src[i];
+}
+
 // one block per row, one thread per (head, pair) of q and of k
 __global__ void rope_k(float * qkv, const int * pos, int heads, int hd, int ld, float base) {
     const int r = blockIdx.x, half = hd / 2, quarter = hd / 4;
@@ -156,6 +167,25 @@ __global__ void rope_k(float * qkv, const int * pos, int heads, int hd, int ld, 
         const float x0 = v[j], x1 = v[j + half];
         v[j] = x0 * c - x1 * s;
         v[j + half] = x0 * s + x1 * c;
+    }
+}
+
+__global__ void rope_pixtral_k(float * qkv, const int * pos, int heads, int hd, int ld, float base) {
+    const int r = blockIdx.x, half = hd / 2, quarter = hd / 4;
+    float * row = qkv + int64_t(r) * ld;
+    for (int t = threadIdx.x; t < 2 * heads * half; t += blockDim.x) {
+        const int m = t / (heads * half), h = (t / half) % heads, j = t % half;  // m: 0 = q, 1 = k
+        const bool is_h = (j < quarter);
+        const float p = float(pos[2 * r + (is_h ? 0 : 1)]);
+        const int e = is_h ? j : (j - quarter);
+        const float exp_num = is_h ? float(4 * e) : float(4 * e + 2);
+        const float theta = p * powf(base, -exp_num / float(hd));
+        float s, c;
+        sincosf(theta, &s, &c);
+        float * v = row + m * heads * hd + h * hd;
+        const float x0 = v[2 * j], x1 = v[2 * j + 1];
+        v[2 * j]     = x0 * c - x1 * s;
+        v[2 * j + 1] = x0 * s + x1 * c;
     }
 }
 
@@ -213,6 +243,10 @@ void vis_f32_to_bf16(const float * x, __nv_bfloat16 * y, int64_t n, cudaStream_t
 void vis_rope(float * qkv, const int * pos, int n, int heads, int hd, int ld, float base, cudaStream_t s) {
     rope_k<<<n, 256, 0, s>>>(qkv, pos, heads, hd, ld, base);
 }
+void vis_rope_pixtral(float * qkv, const int * pos, int n, int heads, int hd, int ld, float base, cudaStream_t s) {
+    if (n <= 0 || heads <= 0 || hd <= 0) return;
+    rope_pixtral_k<<<unsigned(n), 256, 0, s>>>(qkv, pos, heads, hd, ld, base);
+}
 void vis_unfold_merge(const float * x, float * out, int ph, int pw, int d, int merge, cudaStream_t s) {
     if (ph <= 0 || pw <= 0 || d <= 0 || merge <= 0) return;
     const int nx = (pw + merge - 1) / merge;
@@ -224,6 +258,12 @@ void vis_assemble_ds41(const float * grid, const float * img_start, const float 
     if (nx <= 0 || ny <= 0 || proj <= 0) return;
     const int n_out = ny * (nx + 1) + 2;
     assemble_ds41_k<<<unsigned(n_out), 256, 0, s>>>(grid, img_start, image_newline, img_end, out, nx, ny, proj);
+}
+void vis_assemble_pixtral(const float * grid, const float * img_break, const float * img_end,
+                          float * out, int nx, int ny, int proj, cudaStream_t s) {
+    if (nx <= 0 || ny <= 0 || proj <= 0) return;
+    const int n_out = ny * (nx + 1);
+    assemble_pixtral_k<<<unsigned(n_out), 256, 0, s>>>(grid, img_break, img_end, out, nx, ny, proj);
 }
 void mm_scatter(__nv_bfloat16 * x, const int * tab, int n, const __nv_bfloat16 * img, int h, cudaStream_t s) {
     scatter_k<<<n, 256, 0, s>>>(x, tab, img, h);

@@ -285,6 +285,12 @@ void test_jinja_reasoning_effort() {
           "jinja: a top-level request medium keeps the server chat_template_kwargs effort");
     check(effort_kw(R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"reasoning_effort":"medium"}})") == "low",
           "jinja: a chat_template_kwargs medium keeps the server chat_template_kwargs effort");
+    {  // Non-Mistral server default_kwargs with reasoning_effort="off" must pass through without hitting native validator
+        const tqllm::Json off_kw = tqllm::parse_json(R"({"reasoning_effort":"off"})");
+        seen.clear();
+        const auto r = tqserve::parse_request(plain, 512, "", true, true, "medium", &stub, &off_kw);
+        check(r.ok && seen == "off", "jinja: server chat_template_kwargs effort=off passes through unchanged: " + seen);
+    }
     {  // Templates with native effort levels (e.g. DeepSeek-V4.1: low/medium/high/max/1..100, no xhigh) pass verbatim
        // without touching tool-call parsing.
         auto & so = tqserve::serve_options();

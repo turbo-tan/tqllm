@@ -246,7 +246,10 @@ void dequant_nvfp4g_row(const uint8_t * raw_row, int cols, float * out) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    bool run_bench = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--bench") == 0) run_bench = true;
     std::mt19937 rng(42);
     const uint32_t types[] = {
         tqllm::GGML_Q2_K, tqllm::GGML_Q3_K,
@@ -263,7 +266,7 @@ int main() {
     check(tqllm::cpu::iq_bank_row_bytes(tqllm::GGML_NVFP4G, 128) == 64, "NVFP4G accepts cols=128");
 
     const int rows = 40;
-    const int r0 = 7, r1 = 36;  // odd-length sub-range (29 rows): exercises 2-row lockstep single-row tail
+    const int r0 = 7, r1 = 36;  // odd-length sub-range (29 rows)
     std::normal_distribution<float> nd(0.f, 1.f);
 
     for (uint32_t ty : types) {
@@ -321,13 +324,110 @@ int main() {
         const double rel_simd = max_simd_err / std::max(1.0, max_ref_scale);
         std::printf("type %3u (cols=%d): scalar-vs-dequant rel=%.2e, avx2-vs-scalar rel=%.2e\n",
                     ty, cols, rel_ref, rel_simd);
-        if (rel_ref > 1e-4) {
+        if (!std::isfinite(rel_ref) || rel_ref > 1e-4) {
             std::fprintf(stderr, "FAIL type %u: scalar-vs-dequant rel=%.3e > 1e-4\n", ty, rel_ref);
             ++g_failures;
         }
-        if (rel_simd > 1e-5) {
+        if (!std::isfinite(rel_simd) || rel_simd > 1e-5) {
             std::fprintf(stderr, "FAIL type %u: avx2-vs-scalar rel=%.3e > 1e-5\n", ty, rel_simd);
             ++g_failures;
+        }
+
+        // Q8_K int8-activation AVX2 path: check accuracy vs exact FP32 reference across m = 1..kMaxM,
+        // bitwise agreement of every token t in [0, m) against singleton m = 1, all-zero inputs, and validation.
+        if (tqllm::cpu::iq_bank_q8_supported(ty)) {
+            const int act_blk = tqllm::cpu::iq_bank_q8_act_block(ty);
+            check(act_blk == (ty == tqllm::GGML_IQ4_NL ? 32 : 256), "iq_bank_q8_act_block matches format");
+            std::vector<tqllm::cpu::Xq> xqs(kMaxM);
+            std::vector<std::vector<float>> y_solo(kMaxM, std::vector<float>(static_cast<size_t>(r1 - r0), -99.f));
+            for (int t = 0; t < kMaxM; ++t) {
+                tqllm::cpu::quantize_x(xs[size_t(t)].data(), cols, xqs[size_t(t)], act_blk, /*fill_qk=*/false);
+                const tqllm::cpu::Xq * sxp = &xqs[size_t(t)];
+                float * syp = y_solo[size_t(t)].data();
+                tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), cols, &sxp, 1, r0, r1, &syp);
+            }
+
+            double sum_err2 = 0.0, sum_ref2 = 0.0;
+            for (int m = 1; m <= kMaxM; ++m) {
+                std::vector<const tqllm::cpu::Xq *> xqp(static_cast<size_t>(m), nullptr);
+                std::vector<std::vector<float>> yq(static_cast<size_t>(m), std::vector<float>(static_cast<size_t>(r1 - r0), -99.f));
+                std::vector<float *> yqp(static_cast<size_t>(m), nullptr);
+                for (int t = 0; t < m; ++t) {
+                    xqp[size_t(t)] = &xqs[size_t(t)];
+                    yqp[size_t(t)] = yq[size_t(t)].data();
+                }
+                tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), cols, xqp.data(), m, r0, r1, yqp.data());
+                for (int t = 0; t < m; ++t) {
+                    check(std::memcmp(yq[size_t(t)].data(), y_solo[size_t(t)].data(),
+                                      size_t(r1 - r0) * sizeof(float)) == 0,
+                          "q8 batched token matches singleton m=1 bit-identically");
+                    for (int i = 0; i < r1 - r0; ++i) {
+                        const double ex = exact[size_t(t)][size_t(i)];
+                        const double qv = yq[size_t(t)][size_t(i)];
+                        const double d = qv - ex;
+                        sum_err2 += d * d;
+                        sum_ref2 += ex * ex;
+                    }
+                }
+            }
+            const double q8_rel_rms = std::sqrt(sum_err2 / std::max(1e-12, sum_ref2));
+            std::printf("type %3u q8 (act_blk=%3d): rel_rms=%.2e\n", ty, act_blk, q8_rel_rms);
+            if (!std::isfinite(q8_rel_rms) || q8_rel_rms > 1.5e-2) {
+                std::fprintf(stderr, "FAIL type %u: q8 rel_rms=%.3e > 1.5e-2\n", ty, q8_rel_rms);
+                ++g_failures;
+            }
+
+            // All-zero input vector must produce exact zero outputs.
+            {
+                std::vector<float> zeros(size_t(cols), 0.f);
+                tqllm::cpu::Xq zq;
+                tqllm::cpu::quantize_x(zeros.data(), cols, zq, act_blk, /*fill_qk=*/false);
+                const tqllm::cpu::Xq * zxp = &zq;
+                std::vector<float> zy(static_cast<size_t>(r1 - r0), -1.f);
+                float * zyp = zy.data();
+                tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), cols, &zxp, 1, r0, r1, &zyp);
+                bool all_zero = true;
+                for (float v : zy) all_zero = all_zero && (v == 0.f);
+                check(all_zero, "q8 all-zero activation yields exact zero output");
+            }
+
+            // Validation: mismatched Xq::block, truncated buffers, and null row pointers must throw.
+            auto expect_q8_throw = [&](const tqllm::cpu::Xq * xp_arg, float * yp_arg, const char * msg) {
+                bool threw_v = false;
+                try {
+                    tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), cols, &xp_arg, 1, 0, 1, &yp_arg);
+                } catch (const std::invalid_argument &) {
+                    threw_v = true;
+                }
+                check(threw_v, msg);
+            };
+            float yq0[1] = {};
+            tqllm::cpu::Xq bad_blk;
+            tqllm::cpu::quantize_x(xs[0].data(), cols, bad_blk, act_blk == 256 ? 32 : 256, false);
+            expect_q8_throw(&bad_blk, yq0, "q8 mismatched Xq::block throws invalid_argument");
+            expect_q8_throw(&xqs[0], nullptr, "q8 null y[j] throws invalid_argument");
+            expect_q8_throw(nullptr, yq0, "q8 null x[j] throws invalid_argument");
+            tqllm::cpu::Xq bad_q = xqs[0]; bad_q.q.pop_back();
+            expect_q8_throw(&bad_q, yq0, "q8 truncated Xq::q throws invalid_argument");
+            tqllm::cpu::Xq bad_d = xqs[0]; bad_d.d.pop_back();
+            expect_q8_throw(&bad_d, yq0, "q8 truncated Xq::d throws invalid_argument");
+            if (ty == tqllm::GGML_IQ1_S || ty == tqllm::GGML_Q2_K || ty == tqllm::GGML_Q3_K) {
+                tqllm::cpu::Xq bad_s16 = xqs[0]; bad_s16.sum16.pop_back();
+                expect_q8_throw(&bad_s16, yq0, "q8 truncated Xq::sum16 throws invalid_argument");
+            }
+        } else if (ty == tqllm::GGML_NVFP4G) {
+            tqllm::cpu::Xq xq;
+            tqllm::cpu::quantize_x(xs[0].data(), cols, xq, 256, false);
+            const tqllm::cpu::Xq * xqp = &xq;
+            float yq0[1] = {};
+            float * yqp0 = yq0;
+            bool threw_nv = false;
+            try {
+                tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), cols, &xqp, 1, 0, 1, &yqp0);
+            } catch (const std::invalid_argument &) {
+                threw_nv = true;
+            }
+            check(threw_nv, "q8 rejects FP32-only NVFP4G");
         }
 
         // Validation: null aux must throw.
@@ -343,22 +443,39 @@ int main() {
         check(threw, "null aux throws invalid_argument");
     }
 
-    // Single-thread throughput on DS41-shaped gate/up matrices (2304 x 5120) for UD-Q2_K_XL hot types.
-    for (uint32_t ty : {tqllm::GGML_IQ2_S, tqllm::GGML_IQ3_XXS, tqllm::GGML_IQ3_S}) {
-        const int R = 2304, C = 5120;
-        std::vector<uint8_t> raw, W, aux;
-        make_raw_and_bank(ty, R, C, rng, raw, W, aux);
-        std::vector<float> x(size_t(C), 0.1f), y(size_t(R), 0.f);
-        const float * xp = x.data();
-        float * yp = y.data();
-        tqllm::cpu::iq_bank_matmul(ty, W.data(), aux.data(), C, &xp, 1, 0, R, &yp);
-        const auto t0 = std::chrono::steady_clock::now();
-        constexpr int kReps = 10;
-        for (int i = 0; i < kReps; ++i)
-            tqllm::cpu::iq_bank_matmul(ty, W.data(), aux.data(), C, &xp, 1, 0, R, &yp);
-        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / kReps;
-        const double bytes = double(W.size() + aux.size());
-        std::printf("perf type %2u %dx%d M=1 (1 thread): %.2f ms (%.1f GB/s)\n", ty, R, C, sec * 1e3, bytes / sec / 1e9);
+    // Optional single-thread throughput sweep on DS41-shaped gate/up matrices (2304 x 5120); pass `--bench`.
+    if (run_bench) {
+        for (uint32_t ty : {tqllm::GGML_IQ1_S, tqllm::GGML_IQ2_XXS, tqllm::GGML_IQ2_XS, tqllm::GGML_IQ2_S,
+                            tqllm::GGML_IQ3_XXS, tqllm::GGML_IQ3_S, tqllm::GGML_Q2_K}) {
+            const int R = 2304, C = 5120;
+            std::vector<uint8_t> raw, W, aux;
+            make_raw_and_bank(ty, R, C, rng, raw, W, aux);
+            std::vector<float> x(size_t(C), 0.1f), y(size_t(R), 0.f);
+            float * yp = y.data();
+            const double bytes = double(W.size() + aux.size());
+            if (tqllm::cpu::iq_bank_q8_supported(ty)) {
+                tqllm::cpu::Xq xq;
+                tqllm::cpu::quantize_x(x.data(), C, xq, tqllm::cpu::iq_bank_q8_act_block(ty), false);
+                const tqllm::cpu::Xq * xqp = &xq;
+                tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), C, &xqp, 1, 0, R, &yp);
+                const auto t1 = std::chrono::steady_clock::now();
+                constexpr int kReps = 10;
+                for (int i = 0; i < kReps; ++i)
+                    tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), C, &xqp, 1, 0, R, &yp);
+                const double sec_q8 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() / kReps;
+                std::printf("perf type %2u %dx%d M=1 (1t): Q8_K %.2f ms (%.1f GB/s)\n",
+                            ty, R, C, sec_q8 * 1e3, bytes / sec_q8 / 1e9);
+            } else {
+                const float * xp = x.data();
+                tqllm::cpu::iq_bank_matmul(ty, W.data(), aux.data(), C, &xp, 1, 0, R, &yp);
+                const auto t0 = std::chrono::steady_clock::now();
+                constexpr int kReps = 10;
+                for (int i = 0; i < kReps; ++i)
+                    tqllm::cpu::iq_bank_matmul(ty, W.data(), aux.data(), C, &xp, 1, 0, R, &yp);
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / kReps;
+                std::printf("perf type %2u %dx%d M=1 (1t): FP32 %.2f ms (%.1f GB/s)\n", ty, R, C, sec * 1e3, bytes / sec / 1e9);
+            }
+        }
     }
 
     if (g_failures) return 1;

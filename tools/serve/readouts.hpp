@@ -86,7 +86,7 @@ inline bool parse_readout_batch(const tqllm::Json & prompt, const tqllm::Json * 
 
 // ,"readouts":[{"pos":p,"logprobs":[{"id":i,"logprob":x}, ...]}, ...]  (lp[r][j]: readout r's ids[j])
 inline void readouts_json(std::string & out, const std::vector<Readout> & ro, const std::vector<std::vector<double>> & lp) {
-    auto num = [](double v) { char b[40]; std::snprintf(b, sizeof b, "%.9g", v); return std::string(b); };
+    auto num = [](double v) { if (!std::isfinite(v)) return std::string("null"); char b[40]; std::snprintf(b, sizeof b, "%.9g", v); return std::string(b); };
     out += "\"readouts\":[";
     for (size_t r = 0; r < ro.size(); ++r) {
         out += (r ? ",{\"pos\":" : "{\"pos\":") + std::to_string(ro[r].pos) + ",\"logprobs\":[";

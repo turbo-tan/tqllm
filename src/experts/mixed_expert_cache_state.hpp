@@ -349,6 +349,7 @@ struct MixedExpertCache::State {
         if (!packed_src) return;
         size_t poff = 0;
         for (int p = 0; p < 3; ++p) {
+            if (!bank.stride[p]) continue;
             const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
             size_t slot = 0;
             if (bank.matrices[p].fmt &&
@@ -486,6 +487,7 @@ struct MixedExpertCache::State {
                 for (int p = 0; p < 3; ++p) {
                     const auto & mat = bank.matrices[p];
                     const size_t data = bank.stride[p], aux = bank.aux_stride[p];
+                    if (!data) continue;
                     checked(cudaMemcpyAsync(home, static_cast<const char *>(mat.p) + size_t(j) * data, data, cudaMemcpyDeviceToHost, stream));
                     home += data;
                     if (aux) {
@@ -556,10 +558,17 @@ struct MixedExpertCache::State {
         return p;
     }
     void validate(const ExpertPayload & p, int layer, int projection, const Bank * bank = nullptr) const {
+        const auto invalid = [] { throw std::invalid_argument("mixed cache: source shape, type or byte count differs"); };
+        if (projection == 0 && !p.bytes.data && p.bytes.size == 0) {
+            // Optional empty gate projection for 2-matrix MoE (e.g. squared-ReLU NemoChonk: up + down only).
+            const auto saved = saved_piece.find(layer);
+            if ((bank && bank->stride[0] != 0) || (!bank && saved != saved_piece.end() && saved->second[0] != 0))
+                invalid();
+            return;
+        }
         uint64_t block = 0, bytes = 0;
         const int cols = projection == 2 ? ff : hidden, rows = projection == 2 ? hidden : ff;
         const auto * format = expert_weight_format(p.type);
-        const auto invalid = [] { throw std::invalid_argument("mixed cache: source shape, type or byte count differs"); };
         if (!format || format->basis() != Basis::Plain || !p.bytes.data || (bank && p.type != bank->types[projection]))
             invalid();
         size_t slot = 0;
@@ -599,6 +608,7 @@ struct MixedExpertCache::State {
             // a bank that grows and keeps every expert it held: its slots copied as they are (six copies, not six per
             // expert: a regrow after a 128K prompt spent ~10 ms per bank on per-expert copies); the new slots start empty
             for (int p = 0; p < 3; ++p) {
+                if (!old.stride[p]) continue;
                 checked(cudaMemcpyAsync(const_cast<void *>(bank->matrices[p].p), old.matrices[p].p, size_t(old.cap) * old.stride[p], cudaMemcpyDeviceToDevice, stream));
                 if (old.aux_stride[p])
                     checked(cudaMemcpyAsync(const_cast<void *>(bank->matrices[p].aux), old.matrices[p].aux, size_t(old.cap) * old.aux_stride[p], cudaMemcpyDeviceToDevice, stream));
@@ -611,6 +621,7 @@ struct MixedExpertCache::State {
             while (k + run < keep.size() && size_t(from[k + run]) == size_t(from[k]) + run) ++run;
             const size_t j = size_t(from[k]);
             for (int p = 0; p < 3; ++p) {
+                if (!old.stride[p]) continue;
                 checked(cudaMemcpyAsync(static_cast<char *>(const_cast<void *>(bank->matrices[p].p)) + k * bank->stride[p],
                                         static_cast<const char *>(old.matrices[p].p) + j * old.stride[p], run * old.stride[p], cudaMemcpyDeviceToDevice, stream));
                 if (old.aux_stride[p])
@@ -643,9 +654,10 @@ struct MixedExpertCache::State {
             }
             char * base = static_cast<char *>(const_cast<void *>(upload(nullptr, bytes, bank->memory, layer, total - bytes)));
             for (int p = 0; p < 3; ++p) {
-                bank->types[p] = st[p]; bank->raw_stride[p] = sample[p].bytes.size;
-                bank->stride[p] = sp[2 * p]; bank->aux_stride[p] = sp[2 * p + 1];
-                Mat m = sm[p]; m.rows = m.rows / c->second * capacity;
+                bank->types[p] = st[size_t(p)]; bank->raw_stride[p] = sample[p].bytes.size;
+                bank->stride[p] = sp[size_t(2 * p)]; bank->aux_stride[p] = sp[size_t(2 * p + 1)];
+                if (!bank->stride[p]) { bank->matrices[p] = {}; continue; }
+                Mat m = sm[size_t(p)]; m.rows = m.rows / c->second * capacity;
                 m.p = base; base += expert_bank_piece_span(bank->stride[p] * size_t(capacity));
                 m.aux = nullptr; if (bank->aux_stride[p]) { m.aux = base; base += expert_bank_piece_span(bank->aux_stride[p] * size_t(capacity)); }
                 bank->matrices[p] = m;
@@ -659,6 +671,7 @@ struct MixedExpertCache::State {
         std::array<size_t, 6> probed_piece{};
         bool all_fast_bank = true;
         for (int p = 0; p < 3 && all_fast_bank; ++p) {
+            if (p == 0 && !sample[0].bytes.data && sample[0].bytes.size == 0) continue;
             const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
             if (sample[p].bytes.size > budget / capacity) throw std::invalid_argument("mixed cache: raw bank exceeds budget");
             const auto * format = expert_weight_format(sample[p].type);
@@ -701,6 +714,11 @@ struct MixedExpertCache::State {
             for (int p = 0; p < 3; ++p) {
                 const size_t st = probed_piece[size_t(2 * p)];
                 const size_t ax = probed_piece[size_t(2 * p + 1)];
+                if (!st) {
+                    bank->types[p] = 0; bank->raw_stride[p] = 0; bank->stride[p] = 0; bank->aux_stride[p] = 0;
+                    bank->matrices[p] = {};
+                    continue;
+                }
                 const size_t st_b = st * size_t(capacity);
                 const size_t ax_b = ax * size_t(capacity);
                 const size_t span = expert_bank_piece_span(st_b) + (ax_b ? expert_bank_piece_span(ax_b) : 0);
@@ -717,6 +735,11 @@ struct MixedExpertCache::State {
             }
         } else {
             for (int p = 0; p < 3; ++p) {
+                if (p == 0 && !sample[0].bytes.data && sample[0].bytes.size == 0) {
+                    bank->types[0] = 0; bank->raw_stride[0] = 0; bank->stride[0] = 0; bank->aux_stride[0] = 0;
+                    bank->matrices[0] = {};
+                    continue;
+                }
                 const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
                 if (sample[p].bytes.size > budget / capacity) throw std::invalid_argument("mixed cache: raw bank exceeds budget");
                 bank->types[p] = sample[p].type; bank->raw_stride[p] = sample[p].bytes.size;
@@ -775,6 +798,7 @@ template <class Bank, class F>
 inline size_t for_each_bank_plane(const Bank & bank, int slot, F && fn) {
     size_t off = 0;
     for (int p = 0; p < 3; ++p) {
+        if (!bank.stride[p]) continue;
         const auto & d = bank.matrices[p];
         fn(static_cast<char *>(const_cast<void *>(d.p)) + size_t(slot) * bank.stride[p], off, bank.stride[p]);
         off += bank.stride[p];

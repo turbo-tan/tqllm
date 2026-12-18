@@ -15,14 +15,17 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <mutex>
 #include <new>
 #include <thread>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -33,6 +36,133 @@
 #endif
 
 namespace tqllm {
+
+// Parsed TQLLM_HOST_TIER environment variable shared across MoE engines (DeepSeek-V4.1, NemoChonk).
+struct HostTierEnv {
+    enum Mode { Auto, Off, CapGiB };
+    Mode mode = Auto;
+    size_t cap_bytes = 0;  // total host-wide cap when mode == CapGiB
+};
+
+inline HostTierEnv parse_host_tier_env(const char * val, const char * err_prefix = "tqllm") {
+    HostTierEnv out{};
+    if (!val) return out;
+    std::string s(val);
+    size_t b = 0, e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+    s = s.substr(b, e - b);
+    for (char & c : s)
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    if (s.empty() || s == "auto") return out;
+    if (s == "off" || s == "0" || s == "false" || s == "no") {
+        out.mode = HostTierEnv::Off;
+        return out;
+    }
+    char * end = nullptr;
+    const double gib = std::strtod(s.c_str(), &end);
+    if (end != s.c_str() && *end == '\0' && std::isfinite(gib) && gib >= 0.0) {
+        if (gib == 0.0) {
+            out.mode = HostTierEnv::Off;
+            return out;
+        }
+        out.mode = HostTierEnv::CapGiB;
+        const double clamped = std::min(gib, 4096.0);
+        out.cap_bytes = static_cast<size_t>(std::ldexp(clamped, 30));
+        return out;
+    }
+    throw std::invalid_argument(std::string(err_prefix) + ": invalid TQLLM_HOST_TIER='" + std::string(val) +
+                                "' (expected auto, off, 0, or positive GiB)");
+}
+
+struct HostTierPlan {
+    size_t chunk_bytes = 0;
+    int elastic_chunks = 0;   // elastic chunks attached/detached dynamically
+    size_t want_bytes = 0;    // elastic_chunks * chunk_bytes
+    size_t reserve_bytes = 0; // host RAM kept available beside pinned chunks
+    size_t vram_overhead = 0; // approximate CUDA host-mapping page-table VRAM
+};
+
+// Minimum number of attached elastic chunks required to satisfy both aggregate block count and
+// per-size-class minimums. Returns INT_MAX when any active layer has zero blocks per chunk.
+inline int host_tier_min_chunks(size_t min_total_blocks, size_t total_per_chunk,
+                                const std::vector<size_t> & layer_slot_bytes,
+                                const std::vector<int> & layer_per_chunk,
+                                size_t min_class_blocks) {
+    if (!total_per_chunk) return std::numeric_limits<int>::max();
+    size_t need = (min_total_blocks + total_per_chunk - 1) / total_per_chunk;
+    for (size_t ll = 0; ll < layer_slot_bytes.size(); ++ll) {
+        if (!layer_slot_bytes[ll]) continue;
+        if (ll >= layer_per_chunk.size() || layer_per_chunk[ll] <= 0)
+            return std::numeric_limits<int>::max();
+        const size_t pc = size_t(layer_per_chunk[ll]);
+        need = std::max(need, (min_class_blocks + pc - 1) / pc);
+    }
+    return int(std::min<size_t>(need, size_t(std::numeric_limits<int>::max())));
+}
+
+// Number of additional chunks to attach given current available RAM and the minimum viable total chunks.
+// Returns 0 whenever RAM cannot reach min_viable_chunks, preventing repeated alloc/free thrashing.
+inline int host_tier_attach_chunks(int attached_now, int max_chunks, int min_viable_chunks,
+                                   uint64_t avail_bytes, uint64_t fit_need, uint64_t chunk_bytes) {
+    if (!chunk_bytes || attached_now >= max_chunks || min_viable_chunks > max_chunks) return 0;
+    if (avail_bytes < fit_need + chunk_bytes) return 0;
+    const uint64_t room = (avail_bytes - fit_need) / chunk_bytes;
+    const int add = int(std::min<uint64_t>(room, uint64_t(max_chunks - attached_now)));
+    return (attached_now + add >= min_viable_chunks) ? add : 0;
+}
+
+// Shared elastic pinned host expert-tier sizing policy (DeepSeek-V4.1, NemoChonk):
+// - Disabled when TQLLM_HOST_TIER=off or in auto mode under WSL2.
+// - Reserves clamp(host_total / 20, min_reserve, max_reserve), capping host-wide pinned RAM in auto mode
+//   at <= 60 % (or <= 88 % with direct I/O / 75 % without when model tensors or routed experts exceed host_total).
+// - Splits usable RAM proportionally to each rank's expert bytes/weight on single-node multi-GPU.
+inline HostTierPlan plan_host_tier(size_t host_avail, size_t host_total,
+                                   size_t rank_experts_bytes, size_t model_experts_bytes,
+                                   int local_ranks, int world_ranks, size_t min_bytes,
+                                   size_t chunk_bytes, size_t min_reserve, size_t max_reserve,
+                                   size_t pt_bytes_per_gib,
+                                   HostTierEnv env = {}, bool wsl = false,
+                                   double rank_tier_weight = 0.0, double total_tier_weight = 0.0,
+                                   size_t extra_host_reserved = 0,
+                                   bool direct_io_supported = true,
+                                   bool model_exceeds_ram = false) {
+    HostTierPlan plan{};
+    plan.chunk_bytes = chunk_bytes;
+    if (!chunk_bytes || env.mode == HostTierEnv::Off || (env.mode == HostTierEnv::Auto && wsl)) return plan;
+    plan.reserve_bytes = host_total ? std::clamp(host_total / 20, min_reserve, max_reserve) : max_reserve;
+    if (!rank_experts_bytes || host_avail <= plan.reserve_bytes) return plan;
+    size_t usable = host_avail - plan.reserve_bytes;
+    if (env.mode == HostTierEnv::Auto && host_total > 0) {
+        const size_t cap_pct =
+            (model_exceeds_ram || model_experts_bytes > host_total) ? (direct_io_supported ? 88u : 75u) : 60u;
+        usable = std::min(usable, (host_total * cap_pct) / 100u);
+    } else if (env.mode == HostTierEnv::CapGiB) {
+        usable = std::min(usable, env.cap_bytes);
+    }
+    const int loc = std::max(1, local_ranks);
+    const int wrd = std::max(loc, world_ranks);
+    size_t per_rank = usable / size_t(loc);
+    if (loc > 1 && loc == wrd) {
+        if (total_tier_weight > 0.0 && rank_tier_weight > 0.0) {
+            const double share = std::clamp(rank_tier_weight / total_tier_weight, 0.0, 1.0);
+            per_rank = std::min(usable, size_t(double(usable) * share));
+        } else if (model_experts_bytes >= rank_experts_bytes && model_experts_bytes > 0) {
+            const double share = double(rank_experts_bytes) / double(model_experts_bytes);
+            per_rank = std::min(usable, size_t(double(usable) * share));
+        }
+    }
+    if (extra_host_reserved > 0)
+        per_rank = per_rank > extra_host_reserved ? (per_rank - extra_host_reserved) : 0;
+    const size_t raw_want = std::min(per_rank, rank_experts_bytes);
+    const size_t aligned = (raw_want / chunk_bytes) * chunk_bytes;
+    if (aligned < min_bytes || aligned < chunk_bytes) return plan;
+    plan.elastic_chunks = int(aligned / chunk_bytes);
+    plan.want_bytes = size_t(plan.elastic_chunks) * chunk_bytes;
+    const size_t gib_unit = size_t(1024) * size_t(1024) * size_t(1024);
+    plan.vram_overhead = ((plan.want_bytes + gib_unit - 1u) / gib_unit) * pt_bytes_per_gib;
+    return plan;
+}
 
 // A class gets bytes in proportion to its layers' total packed bytes. Dividing by the
 // class's block size cancels it out, leaving this exact floor block count.
@@ -349,6 +479,18 @@ public:
     void restore(const std::vector<int> & bs) {
         for (int b : bs) { auto & x = blocks_.at(size_t(b)); if (!x.off) continue; x.off = false; x.used = 0; --off_; free_push_front({b, 0}); }
     }
+    // Non-allocating range restore for transactional chunk attachment (no heap allocations, never throws).
+    void restore_range(int begin, int end) noexcept {
+        for (int b = begin; b < end; ++b) {
+            if (b < 0 || size_t(b) >= blocks_.size()) continue;
+            auto & x = blocks_[size_t(b)];
+            if (!x.off) continue;
+            x.off = false;
+            x.used = 0;
+            --off_;
+            free_push_front({b, 0});
+        }
+    }
     bool retired(int b) const { return blocks_.at(size_t(b)).off; }
     // epochs: mark() closes the current epoch (the caller records an event on its copy stream right after); complete(e):
     // every copy issued in epochs before e has finished
@@ -655,11 +797,15 @@ public:
     size_t chunk_bytes() const { return chunk_bytes_; }
     bool attached(int chunk) const { return chunk_mem_.at(size_t(chunk)) != nullptr; }
     int attached_chunks() const { int n = 0; for (char * m : chunk_mem_) n += m != nullptr; return n; }
-    // chunk `chunk`'s blocks in use, in `memory` (chunk_bytes, caller-owned, pinned)
+    // chunk `chunk`'s blocks in use, in `memory` (chunk_bytes, caller-owned, pinned).
+    // Transactional & non-allocating: cannot throw after publishing `chunk_mem_[chunk]`.
     void attach(int chunk, char * memory) {
         if (!memory || attached(chunk)) throw std::logic_error("host tier: attach of an attached chunk or of no memory");
         chunk_mem_[size_t(chunk)] = memory;
-        for (auto & c : classes_) c->index.restore(chunk_blocks(*c, chunk));
+        for (auto & c : classes_) {
+            const int lo = c->base_blocks + chunk * c->per_chunk;
+            c->index.restore_range(lo, lo + c->per_chunk);
+        }
     }
     // chunk `chunk`'s experts dropped and its memory returned; no copy may still touch it (the caller drained them) and no
     // block may be pinned

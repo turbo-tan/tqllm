@@ -43,4 +43,7 @@ public:
 // JPEG / PNG / BMP / GIF (first frame) / ... -> RGB8; false if the bytes are not an image
 bool decode_image(const void * data, size_t bytes, std::vector<uint8_t> & rgb, int & w, int & h);
 
+// True when `path` is a NemoChonk HF checkpoint directory containing embedded Pixtral vision weights.
+bool has_nemochonk_embedded_vision(const std::string & path);
+
 }  // namespace tqllm

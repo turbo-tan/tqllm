@@ -54,30 +54,19 @@ __device__ __forceinline__ void unpack32(uint4 q, __half2 w[16]) {
 }
 
 // Dot 16 unpacked __half2 weights (scale `d`) with 32 FP16 activations `x` using exact FP32 accumulation.
+// Loads one uint4 (8 FP16 values) at a time to minimize live register pressure in multi-column kernels.
 __device__ __forceinline__ float dot32_unpacked(const __half2 w[16], float d, const __half * __restrict__ x) {
-    const uint4 x0 = __ldg(reinterpret_cast<const uint4 *>(x));
-    const uint4 x1 = __ldg(reinterpret_cast<const uint4 *>(x + 8));
-    const uint4 x2 = __ldg(reinterpret_cast<const uint4 *>(x + 16));
-    const uint4 x3 = __ldg(reinterpret_cast<const uint4 *>(x + 24));
-    const __half2 * xp0 = reinterpret_cast<const __half2 *>(&x0);
-    const __half2 * xp1 = reinterpret_cast<const __half2 *>(&x1);
-    const __half2 * xp2 = reinterpret_cast<const __half2 *>(&x2);
-    const __half2 * xp3 = reinterpret_cast<const __half2 *>(&x3);
     float s = 0.f;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float2 a0 = __half22float2(w[i]);
-        const float2 b0 = __half22float2(xp0[i]);
-        s = __fmaf_rn(a0.x, b0.x, __fmaf_rn(a0.y, b0.y, s));
-        const float2 a1 = __half22float2(w[4 + i]);
-        const float2 b1 = __half22float2(xp1[i]);
-        s = __fmaf_rn(a1.x, b1.x, __fmaf_rn(a1.y, b1.y, s));
-        const float2 a2 = __half22float2(w[8 + i]);
-        const float2 b2 = __half22float2(xp2[i]);
-        s = __fmaf_rn(a2.x, b2.x, __fmaf_rn(a2.y, b2.y, s));
-        const float2 a3 = __half22float2(w[12 + i]);
-        const float2 b3 = __half22float2(xp3[i]);
-        s = __fmaf_rn(a3.x, b3.x, __fmaf_rn(a3.y, b3.y, s));
+    for (int g = 0; g < 4; ++g) {
+        const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(x + (g << 3)));
+        const __half2 * xp = reinterpret_cast<const __half2 *>(&xv);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 a = __half22float2(w[(g << 2) + i]);
+            const float2 b = __half22float2(xp[i]);
+            s = __fmaf_rn(a.x, b.x, __fmaf_rn(a.y, b.y, s));
+        }
     }
     return s * d;
 }

@@ -10,6 +10,10 @@ void route(const float * logits, const float * bias, int * ids, float * w, int e
                 cudaStream_t s, int n = 1);
 void route_sqrt_softplus(const float *logits, const float *bias, int *ids, float *w, int experts, int k,
                          bool norm, float scale, cudaStream_t s, int n);
+// Generalized sigmoid top-k routing (supports up to 2048 experts, k <= 64, score- or logit-space bias,
+// deterministic smaller-index tie breaking, and NaN/-Inf safe selection).
+void route_sigmoid_topk(const float * logits, const float * bias, int * ids, float * w,
+                        int experts, int k, bool norm, float scale, bool bias_on_logits, int n, cudaStream_t s);
 // the same routing over the split-k partials of a router matvec instead of over summed logits: partial
 // [(t * experts + e) * splits + sp] is what a split-k router pass writes (mm_mv_f32_splitk). The block sums its
 // expert's splits in the ascending order router_sum_k used and runs the same top-k walk, so logits / ids / w are the

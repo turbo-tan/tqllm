@@ -817,17 +817,36 @@ __attribute__((target("avx2,fma,f16c"))) void q8_rows_avx2(const uint8_t * W, co
 }
 
 
-__attribute__((target("avx2"))) void quantize_x_block_avx2(const float * x, int len, float & delta,
+__attribute__((target("avx2"))) bool quantize_x_block_avx2(const float * x, int len, float & delta,
                                                            int8_t * quant, int16_t * sums, int sum_count) {
     const __m256 sign = _mm256_set1_ps(-0.f);
     __m256 maximum = _mm256_setzero_ps();
-    for (int i = 0; i < len; i += 8)
-        maximum = _mm256_max_ps(maximum, _mm256_andnot_ps(sign, _mm256_loadu_ps(x + i)));
+    __m256 nan_mask = _mm256_setzero_ps();
+    for (int i = 0; i < len; i += 8) {
+        const __m256 v = _mm256_andnot_ps(sign, _mm256_loadu_ps(x + i));
+        maximum = _mm256_max_ps(maximum, v);
+        nan_mask = _mm256_or_ps(nan_mask, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+    }
     auto pair = _mm_max_ps(_mm256_castps256_ps128(maximum), _mm256_extractf128_ps(maximum, 1));
     pair = _mm_max_ps(pair, _mm_movehl_ps(pair, pair));
     pair = _mm_max_ss(pair, _mm_shuffle_ps(pair, pair, 1));
-    delta = _mm_cvtss_f32(pair) / 127.f;
-    const __m256 inverse = _mm256_set1_ps(delta > 0.f ? 1.f / delta : 0.f);
+    const float amax = _mm_cvtss_f32(pair);
+    if (_mm256_movemask_ps(nan_mask) != 0 || !(amax > 0.f) || !std::isfinite(amax)) {
+        delta = 0.f;
+        std::memset(quant, 0, size_t(len));
+        std::fill(sums, sums + sum_count, int16_t{0});
+        return true;
+    }
+    const float d = amax / 127.f;
+    if (!(d > 0.f)) {
+        delta = 0.f;
+        std::memset(quant, 0, size_t(len));
+        std::fill(sums, sums + sum_count, int16_t{0});
+        return true;
+    }
+    if (d < std::numeric_limits<float>::min()) return false;  // subnormal scale: let scalar fallback divide in double
+    delta = d;
+    const __m256 inverse = _mm256_set1_ps(1.f / d);
     const __m128i ones8 = _mm_set1_epi8(1), ones16 = _mm_set1_epi16(1);
     int group = 0;
     for (; group < len / 16; ++group) {
@@ -843,6 +862,7 @@ __attribute__((target("avx2"))) void quantize_x_block_avx2(const float * x, int 
         sums[group] = int16_t(_mm_cvtsi128_si32(sum));
     }
     std::fill(sums + group, sums + sum_count, int16_t{0});
+    return true;
 }
 
 bool have_avx2() {
@@ -867,41 +887,95 @@ void matvec(BlockFn f, int bb, const uint8_t * W, int cols, const Xq & x, int r0
         y[r - r0] = s;
     }
 }
+void quantize_x_block_impl(const float * xb, int len, float & delta, int8_t * quant, int16_t * sums, int sum_count) {
+    if (len < 0 || sum_count < (len + 15) / 16)
+        throw std::invalid_argument("cpu_kquant: invalid quantize_x_block dimensions");
+    if (len == 0) {
+        delta = 0.f;
+        std::fill(sums, sums + sum_count, int16_t{0});
+        return;
+    }
+#ifdef TQ_KQ_X86
+    if (have_avx2() && (len % 16) == 0 && quantize_x_block_avx2(xb, len, delta, quant, sums, sum_count))
+        return;
+#endif
+    float amax = 0.f;
+    bool all_finite = true;
+    for (int i = 0; i < len; ++i) {
+        const float a = std::fabs(xb[i]);
+        if (!std::isfinite(a)) { all_finite = false; break; }
+        if (a > amax) amax = a;
+    }
+    if (!all_finite || !(amax > 0.f)) {
+        delta = 0.f;
+        std::memset(quant, 0, size_t(len));
+        std::fill(sums, sums + sum_count, int16_t{0});
+        return;
+    }
+    const float d = amax / 127.f;
+    if (!(d > 0.f)) {
+        delta = 0.f;
+        std::memset(quant, 0, size_t(len));
+        std::fill(sums, sums + sum_count, int16_t{0});
+        return;
+    }
+    const bool normal_d = d >= std::numeric_limits<float>::min();
+    const float id = normal_d ? (1.f / d) : 0.f;
+    delta = d;
+    for (int g = 0; g < sum_count; ++g) {
+        const int base = 16 * g;
+        if (base >= len) { sums[g] = 0; continue; }
+        const int n = std::min(16, len - base);
+        int s = 0;
+        for (int i = 0; i < n; ++i) {
+            const int v = normal_d ? int(std::lrintf(xb[base + i] * id))
+                                   : int(std::lrint(double(xb[base + i]) / double(d)));
+            quant[base + i] = int8_t(std::clamp(v, -127, 127));
+            s += quant[base + i];
+        }
+        sums[g] = int16_t(s);
+    }
+}
 }  // namespace
 
-void quantize_x(const float * x, int cols, Xq & out, int block) {
-    if (block != 32 && block != 256) throw std::invalid_argument("unsupported expert activation block");
+void quantize_x_prepare(Xq & out, int cols, int block) {
+    if (cols < 0 || (block != 32 && block != 256))
+        throw std::invalid_argument("unsupported expert activation block");
     const int nb = (cols + block - 1) / block;
     const int sum_count = block / 16;
     out.block = block;
     out.cols = cols;
     out.q.resize(size_t(cols));
     out.d.resize(size_t(nb));
-    out.sum16.resize(size_t(nb) * sum_count);
-    for (int k = 0; k < nb; ++k) {
-        const float * xb = x + block * k;
-        const int len = std::min(block, cols - block * k);
-#ifdef TQ_KQ_X86
-        if (have_avx2()) {
-            quantize_x_block_avx2(xb, len, out.d[size_t(k)], out.q.data() + block * k, out.sum16.data() + sum_count * k, sum_count);
-            continue;
-        }
-#endif
-        float amax = 0.f;
-        for (int i = 0; i < len; ++i) amax = std::max(amax, std::fabs(xb[i]));
-        const float d = amax / 127.f, id = d > 0.f ? 1.f / d : 0.f;
-        out.d[size_t(k)] = d;
-        for (int g = 0; g < sum_count; ++g) {
-            int s = 0;
-            if (16 * g >= len) { out.sum16[size_t(sum_count * k + g)] = 0; continue; }
-            for (int i = 0; i < 16; ++i) {
-                const int v = int(std::lrintf(xb[16 * g + i] * id));
-                out.q[size_t(block * k + 16 * g + i)] = int8_t(std::clamp(v, -127, 127));
-                s += out.q[size_t(block * k + 16 * g + i)];
-            }
-            out.sum16[size_t(sum_count * k + g)] = int16_t(s);
-        }
+    out.sum16.resize(size_t(nb) * size_t(sum_count));
+    out.qk.clear();
+}
+
+void quantize_x_range(const float * x, int col0, int len, Xq & out) {
+    if (out.block != 32 && out.block != 256)
+        throw std::invalid_argument("unsupported expert activation block");
+    if (col0 < 0 || len < 0 || (col0 % out.block) != 0 || col0 > out.cols || len > out.cols - col0)
+        throw std::invalid_argument("cpu_kquant: invalid quantize_x_range bounds");
+    if (len == 0) return;
+    if (!x) throw std::invalid_argument("cpu_kquant: null activation pointer");
+    const int block = out.block;
+    const int sum_count = block / 16;
+    const int k0 = col0 / block;
+    const int nb = (len + block - 1) / block;
+    for (int i = 0; i < nb; ++i) {
+        const int k = k0 + i;
+        const int off = i * block;
+        const int blen = std::min(block, len - off);
+        quantize_x_block_impl(x + off, blen, out.d[size_t(k)],
+                              out.q.data() + size_t(col0 + off),
+                              out.sum16.data() + size_t(k) * size_t(sum_count), sum_count);
     }
+}
+
+void quantize_x(const float * x, int cols, Xq & out, int block, bool fill_qk) {
+    quantize_x_prepare(out, cols, block);
+    quantize_x_range(x, 0, cols, out);
+    if (!fill_qk || block != 256) return;
     // K order (kpack.hpp): per 64 values, byte i of each 32-value group's nibbles holds element P(i) (low) and P(i) + 4
     out.qk.resize(size_t(cols));
     for (int b = 0; b < cols / 64; ++b)

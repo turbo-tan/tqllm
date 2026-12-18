@@ -1,6 +1,7 @@
 // Shared MoE kernels (moe_common.cuh).
 #include "moe_common.cuh"
 #include <cfloat>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -225,6 +226,89 @@ __global__ void expert_matvec_f32_k(const float *weights, const float *x, float 
     sum = block_sum(sum, scratch);
     if (threadIdx.x == 0) y[size_t(assignment) * rows + row] = sum;
 }
+
+__device__ __forceinline__ bool route_better_gen(float av, int ai, float bv, int bi) {
+    if (ai < 0) return false;
+    if (bi < 0) return true;
+    return av > bv || (av == bv && ai < bi);
+}
+
+// Generalized single-block-per-token exact top-K sigmoid router (up to 2048 experts, K <= 64, NaN/-Inf safe).
+__global__ void route_sigmoid_topk_k(const float * __restrict__ logits, const float * __restrict__ bias,
+                                     int * __restrict__ top_ids, float * __restrict__ top_weights,
+                                     int n_expert, int top_k, bool norm_weights, float routed_scale,
+                                     bool bias_on_logits) {
+    const int t = blockIdx.x;
+    const float * lt = logits + size_t(t) * size_t(n_expert);
+    extern __shared__ float sh[];
+    float * s_probs = sh;
+    float * s_sel = sh + n_expert;
+    uint8_t * s_picked = reinterpret_cast<uint8_t *>(sh + 2 * n_expert);
+
+    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
+        const float l = lt[e];
+        const float p = sigm(l);
+        const float b = bias ? bias[e] : 0.0f;
+        const float sv = (bias_on_logits ? l : p) + b;
+        s_probs[e] = isnan(p) ? 0.0f : p;
+        s_sel[e] = isnan(sv) ? -INFINITY : sv;
+        s_picked[e] = 0;
+    }
+    __syncthreads();
+
+    __shared__ float w_best_val[32];
+    __shared__ int w_best_idx[32];
+    __shared__ int picked_ids[64];
+    __shared__ float picked_probs[64];
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int n_warps = blockDim.x >> 5;
+
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -INFINITY;
+        int best_i = -1;
+        for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
+            if (s_picked[e]) continue;
+            const float v = s_sel[e];
+            if (route_better_gen(v, e, best_v, best_i)) { best_v = v; best_i = e; }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+            const int oi = __shfl_down_sync(0xffffffffu, best_i, off);
+            if (route_better_gen(ov, oi, best_v, best_i)) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0) { w_best_val[warp] = best_v; w_best_idx[warp] = best_i; }
+        __syncthreads();
+        if (warp == 0) {
+            float bv = (lane < n_warps) ? w_best_val[lane] : -INFINITY;
+            int bi = (lane < n_warps) ? w_best_idx[lane] : -1;
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+                const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+                if (route_better_gen(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) {
+                picked_ids[k] = bi;
+                picked_probs[k] = s_probs[bi];
+                s_picked[bi] = 1;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        float wsum = 0.0f;
+        for (int k = 0; k < top_k; ++k) wsum += picked_probs[k];
+        const float inv = (norm_weights && wsum > 1e-20f) ? (1.0f / wsum) : 1.0f;
+        int * out_ids = top_ids + size_t(t) * size_t(top_k);
+        float * out_w = top_weights + size_t(t) * size_t(top_k);
+        for (int k = 0; k < top_k; ++k) {
+            out_ids[k] = picked_ids[k];
+            out_w[k] = picked_probs[k] * inv * routed_scale;
+        }
+    }
+}
 }  // namespace
 
 void route(const float * logits, const float * bias, int * ids, float * w, int experts, int k, bool norm, float scale,
@@ -265,9 +349,22 @@ void moe_sum(const float *y, const float *w, const float *shared, float *out, in
     moe_sum_k<<<dim3(unsigned(n), blocks(hidden, 256)), 256, 0, s>>>(y, w, shared, out, k, hidden);
     check_launch("moe_common FP32 sum: ");
 }
+
 void expert_matvec_f32(const float *weights, const float *x, float *y, int rows, int cols,
                        const int *ids, int n, int k, bool per_expert_input, cudaStream_t s) {
     expert_matvec_f32_k<<<dim3(rows, n * k), 128, 0, s>>>(weights, x, y, rows, cols, ids, k, per_expert_input);
     check_launch("moe_common FP32 expert matvec: ");
+}
+
+void route_sigmoid_topk(const float * logits, const float * bias, int * ids, float * w,
+                        int experts, int k, bool norm, float scale, bool bias_on_logits, int n, cudaStream_t s) {
+    if (n <= 0 || experts <= 0 || k <= 0) return;
+    if (k > 64 || k > experts || experts > 2048)
+        throw std::invalid_argument("moe_common::route_sigmoid_topk: unsupported experts=" + std::to_string(experts) +
+                                    " k=" + std::to_string(k));
+    const int threads = (experts >= 256) ? 256 : 128;
+    const size_t smem = size_t(2 * experts) * sizeof(float) + size_t(experts) * sizeof(uint8_t);
+    route_sigmoid_topk_k<<<n, threads, smem, s>>>(logits, bias, ids, w, experts, k, norm, scale, bias_on_logits);
+    check_launch("moe_common route_sigmoid_topk: ");
 }
 }  // namespace tqllm_cuda::moe_common

@@ -18,7 +18,10 @@ struct Xq {
     std::vector<float> d;
     std::vector<int16_t> sum16;
 };
-void quantize_x(const float * x, int cols, Xq & out, int block = 256);  // block 32 only for Q8_0/MXFP4/NVFP4
+void quantize_x(const float * x, int cols, Xq & out, int block = 256, bool fill_qk = true);  // block 32 only for Q8_0/MXFP4/NVFP4/IQ4_NL
+// Split preparation + disjoint range quantization for multi-threaded callers (e.g. parallel SwiGLU + quantize).
+void quantize_x_prepare(Xq & out, int cols, int block = 256);
+void quantize_x_range(const float * x, int col0, int len, Xq & out);
 
 // GGML type ids: Q8_0 8, Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, MXFP4 39 (per 32: 1 B E8M0 + 16 B E2M1),
 // NVFP4 40 (ggml's: per 64, 4 UE4M3 scales; no K-quant mins).
@@ -38,6 +41,9 @@ inline constexpr int kq_col_align(uint32_t type) {
 }
 inline constexpr int kq_act_block(uint32_t type) {
     return (type == 8 || type == 39 || type == 40 || type == kQ8e || type == kMxfp4Split) ? 32 : 256;
+}
+inline constexpr bool kq_needs_qk(uint32_t type) {
+    return type == kK4 || type == kK5 || type == kK6;
 }
 inline constexpr int64_t kq_gguf_row_bytes(uint32_t type, int cols) {
     if (cols <= 0 || (cols % kq_col_align(type)) != 0) return 0;

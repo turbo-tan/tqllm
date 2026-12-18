@@ -31,7 +31,11 @@ inline TemplateEffortInfo detect_template_effort(std::string_view src) {
                                     (src.find("\"max\"") != std::string_view::npos || src.find("'max'") != std::string_view::npos);
     const bool has_else_max = !mentions_xhigh &&
                               (src.find("else 'max'") != std::string_view::npos || src.find("else \"max\"") != std::string_view::npos);
-    info.has_max = has_effort_map_max || has_else_max;
+    const bool has_list_max = !mentions_xhigh &&
+                              (src.find("'low'") != std::string_view::npos || src.find("\"low\"") != std::string_view::npos) &&
+                              (src.find("'high'") != std::string_view::npos || src.find("\"high\"") != std::string_view::npos) &&
+                              (src.find("'max'") != std::string_view::npos || src.find("\"max\"") != std::string_view::npos);
+    info.has_max = has_effort_map_max || has_else_max || has_list_max;
     if (!mentions_xhigh || has_effort_map_max) {
         info.verbatim = true;
         info.default_effort = has_else_max ? "max" : "high";

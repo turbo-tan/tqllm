@@ -84,6 +84,37 @@ int main() {
     ok(bw >= 14 && bh >= 14 && ds41_image_token_count(bh, bw, 14, 3) <= 1024,
        "ds41 60000x60000 image plans safely without 32-bit pixel overflow");
 
+    // NemoChonk (Pixtral ViT + 2x2 PatchMerger + [IMG_BREAK]/[IMG_END]): patch=14, merge=2, align=28, max_image_size=1540
+    ok(nemochonk_image_token_count(1540, 1540, 14, 2) == 55 * 56,
+       "nemochonk 1540x1540 token count: ny*(nx + 1) = 55 * 56 = 3080");
+    ok(nemochonk_image_token_count(28, 56, 14, 2) == 1 * 3,
+       "nemochonk 28x56 token count: 1*(2 + 1) = 3");
+    nemochonk_plan_image_grid(1540, 1540, 14, 2, 1540, 3080, bw, bh);
+    ok(bw == 1540 && bh == 1540, "nemochonk 1540x1540 keeps exact aligned size");
+    nemochonk_plan_image_grid(3080, 1540, 14, 2, 1540, 3080, bw, bh);
+    ok(bw == 1540 && bh == 784 && (bw % 28) == 0 && (bh % 28) == 0 &&
+       nemochonk_image_token_count(bh, bw, 14, 2) <= 3080,
+       "nemochonk 3080x1540 downscales aspect-preserving to max_image_size=1540 and aligns to 28");
+    nemochonk_plan_image_grid(100, 100, 14, 2, 1540, 3080, bw, bh);
+    ok(bw == 112 && bh == 112, "nemochonk 100x100 rounds up to multiple of 28 without upscaling to 1540");
+    nemochonk_plan_image_grid(1540, 1540, 14, 2, 1540, 256, bw, bh);
+    ok((bw % 28) == 0 && (bh % 28) == 0 && nemochonk_image_token_count(bh, bw, 14, 2) <= 256 &&
+       nemochonk_image_token_count(bh, bw, 14, 2) > 180,
+       "nemochonk max_tokens cap shrinks grid cleanly");
+    nemochonk_plan_image_grid(60000, 60000, 14, 2, 1540, 3080, bw, bh);
+    ok(bw >= 28 && bh >= 28 && bw <= 1540 && bh <= 1540 && nemochonk_image_token_count(bh, bw, 14, 2) <= 3080,
+       "nemochonk 60000x60000 image plans safely without overflow");
+    const NemoChonkVisionShape nc_sh{2048, 6144, 14, 3072, 2, 1024};
+    const auto nc_b = nemochonk_vision_buffers(nc_sh, 52, 52);  // 728x728
+    ok(nc_b.total() == nc_b.layer_w + nc_b.small_w + nc_b.cols + nc_b.pos + nc_b.x + nc_b.t + nc_b.qkv +
+                       nc_b.a + nc_b.g + nc_b.u + nc_b.h + nc_b.s + nc_b.out,
+       "nemochonk buffer total is the sum of all transient device buffers");
+    ok(nemochonk_vision_encode_need(nc_sh, 52, 52) == nc_b.total() + 2 * nc_b.out + kVisionMarginBytes,
+       "nemochonk need includes streaming layer buffer, scratch, output copies, and margin");
+    ok(nemochonk_vision_encode_need(nc_sh, 0, 0) == kVisionMarginBytes, "nemochonk empty image needs only margin");
+    ok(nemochonk_vision_encode_need(nc_sh, 110, 110) >= nemochonk_vision_encode_need(nc_sh, 52, 52),
+       "nemochonk need grows monotonically with patch grid");
+
     if (fails) std::printf("vision_plan: %d FAILED\n", fails);
     return fails ? 1 : 0;
 }

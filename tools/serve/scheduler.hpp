@@ -329,7 +329,8 @@ private:
         if (job->req.observation) job->req.observation->decoding();
         if (job->req.top_logprobs >= 0) {
             const auto & first = model_.spec_tokens(s);
-            read_first_logprobs(tokenizer_, model_, job->req, first.empty() ? 0u : first[0], job->result);
+            const uint32_t chosen = !first.empty() ? first[0] : (tokenizer_.eos_id() != ~0u ? tokenizer_.eos_id() : 0u);
+            read_first_logprobs(tokenizer_, model_, job->req, chosen, job->result);
         }
         // the prefill picked the first token: stream it now, not after every admitted prompt is prefilled
         // and the first batched step has run (8 prompts at once: each waited for all eight prefills)

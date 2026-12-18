@@ -1,0 +1,915 @@
+// GPU kernel unit tests for NemoChonk:
+//   - Wide Residual 3-stream init / read+RMSNorm / write (diagonal & general 3x3)
+//   - Clamped squared-ReLU (F32 & BF16->FP16)
+//   - Router top-K (score-space & logit-space bias, tie-break, renorm * scale)
+//   - GDP Conv1d + 3-Householder Recurrence on EXACT production shape (H=24, dk=128, dv=64, R=3)
+//   - DSA Lightning Indexer (with tied scores) + Dense/Sparse NoPE MQA (n_head=16, head_dim=256, idx_dim=128)
+//   - 2-matrix HostTierCpuExec ClampedReluSqr MXFP4 parity vs FP32 reference
+#include "common_kernels.cuh"
+#include "dequant.hpp"
+#include "device_caps.hpp"
+#include "gguf.hpp"
+#include "host_tier_cpu_exec.hpp"
+#include "moe_common.cuh"
+#include "nemochonk_kernels.cuh"
+#include "quant_kernels.cuh"
+#include "weight_format.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <vector>
+
+#define CHECK(cond)                                                                             \
+    do {                                                                                        \
+        if (!(cond)) {                                                                          \
+            std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond);     \
+            std::abort();                                                                       \
+        }                                                                                       \
+    } while (0)
+
+using namespace tqllm;
+using namespace tqllm::nemochonk_cuda;
+
+namespace {
+
+struct Rng {
+    uint64_t s = 0x123456789abcdef0ull;
+    uint32_t next() {
+        s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+        return uint32_t((s * 2685821657736338717ull) >> 32);
+    }
+    float u(float scale = 1.0f) { return (float(next()) / float(0xffffffffu) * 2.0f - 1.0f) * scale; }
+    std::vector<float> vec(size_t n, float scale = 0.5f) {
+        std::vector<float> v(n);
+        for (float & x : v) x = u(scale);
+        return v;
+    }
+};
+
+template <typename T>
+struct DevBuf {
+    T * p = nullptr;
+    size_t n = 0;
+    explicit DevBuf(size_t count) : n(count) {
+        CHECK(cudaMalloc(&p, count * sizeof(T)) == cudaSuccess);
+    }
+    ~DevBuf() { if (p) cudaFree(p); }
+    void upload(const std::vector<T> & v) {
+        CHECK(v.size() <= n);
+        CHECK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess);
+    }
+    std::vector<T> download(size_t count) const {
+        std::vector<T> out(count);
+        CHECK(cudaMemcpy(out.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost) == cudaSuccess);
+        return out;
+    }
+};
+
+double max_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    CHECK(a.size() == b.size());
+    double m = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        CHECK(std::isfinite(a[i]) && std::isfinite(b[i]));
+        m = std::max(m, std::fabs(double(a[i]) - double(b[i])));
+    }
+    return m;
+}
+
+void test_wide_residual_and_clamped_relu() {
+    Rng rng;
+    const int T = 4, S = 3, H = 256;
+    const auto emb = rng.vec(size_t(T * H), 1.0f);
+    const auto w_read = rng.vec(S, 0.8f);
+    const auto w_write = rng.vec(S, 0.8f);
+    const auto mix = rng.vec(size_t(S * S), 0.5f);
+    auto norm_w = rng.vec(H, 0.2f);
+    for (float & x : norm_w) x += 1.0f;
+    const auto upd = rng.vec(size_t(T * H), 0.5f);
+
+    // CPU oracle
+    std::vector<float> streams(size_t(T * S * H));
+    for (int t = 0; t < T; ++t)
+        for (int s = 0; s < S; ++s)
+            std::memcpy(streams.data() + (t * S + s) * H, emb.data() + t * H, size_t(H) * 4);
+    std::vector<float> ref_read(size_t(T * H));
+    for (int t = 0; t < T; ++t) {
+        double ss = 0.0;
+        for (int d = 0; d < H; ++d) {
+            float acc = 0.0f;
+            for (int s = 0; s < S; ++s) acc += w_read[size_t(s)] * streams[size_t((t * S + s) * H + d)];
+            ref_read[size_t(t * H + d)] = acc;
+            ss += double(acc) * double(acc);
+        }
+        const float inv = float(1.0 / std::sqrt(ss / double(H) + 1e-5));
+        for (int d = 0; d < H; ++d) ref_read[size_t(t * H + d)] *= inv * norm_w[size_t(d)];
+    }
+    std::vector<float> ref_streams = streams;
+    for (int t = 0; t < T; ++t) {
+        for (int d = 0; d < H; ++d) {
+            float tmp[3];
+            for (int s = 0; s < S; ++s) {
+                float acc = w_write[size_t(s)] * upd[size_t(t * H + d)];
+                for (int k = 0; k < S; ++k) acc += mix[size_t(s * S + k)] * ref_streams[size_t((t * S + k) * H + d)];
+                tmp[s] = acc;
+            }
+            for (int s = 0; s < S; ++s) ref_streams[size_t((t * S + s) * H + d)] = tmp[s];
+        }
+    }
+
+    DevBuf<float> d_emb(emb.size()), d_st(streams.size()), d_wr(S), d_ww(S), d_mix(S * S), d_nw(H), d_out(T * H), d_upd(T * H);
+    d_emb.upload(emb); d_wr.upload(w_read); d_ww.upload(w_write); d_mix.upload(mix); d_nw.upload(norm_w); d_upd.upload(upd);
+
+    hc_init_streams(d_emb.p, d_st.p, S, H, T, nullptr);
+    hc_read_rmsnorm(d_st.p, d_wr.p, d_nw.p, d_out.p, nullptr, H, 1e-5f, T, nullptr);
+    hc_write_inplace(d_st.p, d_upd.p, d_mix.p, d_ww.p, H, T, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    CHECK(max_diff(ref_read, d_out.download(ref_read.size())) < 1e-5);
+    CHECK(max_diff(ref_streams, d_st.download(ref_streams.size())) < 1e-5);
+
+    // Clamped ReLU^2 test (including negatives, moderate positives, and saturated large positives > 16)
+    const std::vector<float> x = {-5.0f, -0.01f, 0.0f, 0.5f, 4.0f, 16.0f, 100.0f, 1000.0f};
+    std::vector<float> ref_act(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        if (x[i] <= 0.0f) ref_act[i] = 0.0f;
+        else { float c = 16.0f * std::tanh(x[i] / 16.0f); ref_act[i] = c * c; }
+    }
+    DevBuf<float> d_x(x.size()), d_act(x.size());
+    d_x.upload(x);
+    clamped_relu_sqr_f32(d_x.p, d_act.p, nullptr, int(x.size()), 16.0f, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(max_diff(ref_act, d_act.download(x.size())) < 1e-4);
+    std::fprintf(stderr, "nemochonk-cuda: wide_residual + clamped_relu_sqr OK\n");
+}
+
+void test_router_topk() {
+    Rng rng;
+    const int T = 3, E = 512, K = 10;
+    const auto logits = rng.vec(size_t(T * E), 2.0f);
+    const auto bias = rng.vec(E, 0.2f);
+    DevBuf<float> d_l(logits.size()), d_b(E), d_w(size_t(T * K));
+    DevBuf<int> d_id(size_t(T * K));
+    d_l.upload(logits); d_b.upload(bias);
+
+    for (bool bias_on_logits : {false, true}) {
+        tqllm_cuda::moe_common::route_sigmoid_topk(d_l.p, d_b.p, d_id.p, d_w.p, E, K, true, 3.16f, bias_on_logits, T, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto ids = d_id.download(size_t(T * K));
+        const auto wts = d_w.download(size_t(T * K));
+        for (int t = 0; t < T; ++t) {
+            std::vector<float> probs(E), sel(E);
+            std::vector<int> ord(E);
+            for (int e = 0; e < E; ++e) {
+                const float l = logits[size_t(t * E + e)];
+                probs[size_t(e)] = 1.0f / (1.0f + std::exp(-l));
+                sel[size_t(e)] = (bias_on_logits ? l : probs[size_t(e)]) + bias[size_t(e)];
+                ord[size_t(e)] = e;
+            }
+            std::partial_sort(ord.begin(), ord.begin() + K, ord.end(), [&](int a, int b) {
+                if (sel[size_t(a)] != sel[size_t(b)]) return sel[size_t(a)] > sel[size_t(b)];
+                return a < b;
+            });
+            double ws = 0.0;
+            for (int k = 0; k < K; ++k) ws += double(probs[size_t(ord[size_t(k)])]);
+            for (int k = 0; k < K; ++k) {
+                CHECK(ids[size_t(t * K + k)] == ord[size_t(k)]);
+                const float exp_w = float(double(probs[size_t(ord[size_t(k)])]) / ws * 3.16);
+                CHECK(std::fabs(wts[size_t(t * K + k)] - exp_w) < 1e-5f);
+            }
+        }
+    }
+    std::fprintf(stderr, "nemochonk-cuda: router_topk (E=512, K=10) OK\n");
+}
+
+void test_router_topk_nan_and_neginf() {
+    const int T = 3, E = 128, K = 10;
+    std::vector<float> logits(size_t(T * E), 0.0f);
+    std::vector<float> bias(E, 0.0f);
+    // Token 0: all NaN; Token 1: all -Inf; Token 2: 3 finite + rest -Inf/-FLT_MAX
+    for (int e = 0; e < E; ++e) {
+        logits[size_t(e)] = std::numeric_limits<float>::quiet_NaN();
+        logits[size_t(E + e)] = -std::numeric_limits<float>::infinity();
+        logits[size_t(2 * E + e)] = (e == 7 || e == 19 || e == 100) ? float(e) * 0.01f : -3.402823466e+38f;
+    }
+    DevBuf<float> d_l(logits.size()), d_b(E), d_w(size_t(T * K));
+    DevBuf<int> d_id(size_t(T * K));
+    d_l.upload(logits);
+    d_b.upload(bias);
+    tqllm_cuda::moe_common::route_sigmoid_topk(d_l.p, d_b.p, d_id.p, d_w.p, E, K, true, 3.16f, true, T, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const auto ids = d_id.download(size_t(T * K));
+    const auto wts = d_w.download(size_t(T * K));
+    for (int t = 0; t < T; ++t) {
+        std::vector<uint8_t> seen(size_t(E), 0);
+        for (int k = 0; k < K; ++k) {
+            const int id = ids[size_t(t * K + k)];
+            CHECK(id >= 0 && id < E);
+            CHECK(!seen[size_t(id)]);
+            seen[size_t(id)] = 1;
+            CHECK(std::isfinite(wts[size_t(t * K + k)]));
+        }
+    }
+    CHECK(ids[size_t(2 * K + 0)] == 100 && ids[size_t(2 * K + 1)] == 19 && ids[size_t(2 * K + 2)] == 7);
+    std::fprintf(stderr, "nemochonk-cuda: router_topk NaN/-Inf safety OK\n");
+}
+
+void test_argmax_finite_rows() {
+    const int n_rows = 4, V = 1024;
+    std::vector<float> logits(size_t(n_rows * V), -1.0f);
+    // Row 0: tie at indices 17 and 513 -> lowest index (17) must win
+    logits[17] = 5.5f;
+    logits[513] = 5.5f;
+    // Row 1: +Inf and NaN must be ignored; finite winner at 400
+    logits[size_t(V + 3)] = std::numeric_limits<float>::infinity();
+    logits[size_t(V + 9)] = std::numeric_limits<float>::quiet_NaN();
+    logits[size_t(V + 400)] = 2.25f;
+    // Row 2: all NaN -> -1
+    for (int i = 0; i < V; ++i) logits[size_t(2 * V + i)] = std::numeric_limits<float>::quiet_NaN();
+    // Row 3: all +/-Inf -> -1
+    for (int i = 0; i < V; ++i)
+        logits[size_t(3 * V + i)] = (i & 1) ? std::numeric_limits<float>::infinity() : -std::numeric_limits<float>::infinity();
+
+    DevBuf<float> d_l(logits.size());
+    DevBuf<int> d_out(n_rows);
+    d_l.upload(logits);
+    tqllm_cuda::common::argmax_finite_rows(d_l.p, V, n_rows, d_out.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const auto got = d_out.download(n_rows);
+    CHECK(got[0] == 17);
+    CHECK(got[1] == 400);
+    CHECK(got[2] == -1);
+    CHECK(got[3] == -1);
+    std::fprintf(stderr, "nemochonk-cuda: argmax_finite_rows (ties, NaN, +/-Inf) OK\n");
+}
+
+void test_layernorm_production_dim() {
+    Rng rng;
+    const int T = 4, D = 3072;
+    const float eps = 1e-6f;
+    const auto x = rng.vec(size_t(T * D), 2.0f);
+    auto w = rng.vec(D, 0.2f);
+    for (float & v : w) v += 1.0f;
+    const auto b = rng.vec(D, 0.3f);
+
+    std::vector<float> ref(size_t(T * D));
+    for (int t = 0; t < T; ++t) {
+        double sum = 0.0;
+        for (int d = 0; d < D; ++d) sum += double(x[size_t(t * D + d)]);
+        const double mean = sum / double(D);
+        double var = 0.0;
+        for (int d = 0; d < D; ++d) {
+            const double diff = double(x[size_t(t * D + d)]) - mean;
+            var += diff * diff;
+        }
+        const double inv = 1.0 / std::sqrt(var / double(D) + double(eps));
+        for (int d = 0; d < D; ++d)
+            ref[size_t(t * D + d)] = float((double(x[size_t(t * D + d)]) - mean) * inv * double(w[size_t(d)]) + double(b[size_t(d)]));
+    }
+
+    DevBuf<float> d_x(x.size()), d_w(D), d_b(D), d_out(ref.size());
+    d_x.upload(x); d_w.upload(w); d_b.upload(b);
+    layernorm_f32(d_x.p, d_w.p, d_b.p, d_out.p, nullptr, D, eps, T, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const double d_ln = max_diff(ref, d_out.download(ref.size()));
+    std::fprintf(stderr, "nemochonk-cuda: layernorm_f32 (D=%d, T=%d) max_diff=%.7f\n", D, T, d_ln);
+    CHECK(d_ln < 1e-5);
+}
+
+// Tests the specialized 128x64 register-resident GDP kernel at EXACT NemoChonk Nano production dimensions!
+void test_gdp_128x64_production_shape() {
+    Rng rng;
+    const int H = 24, dk = 128, dv = 64, R = 3, ck = 4, T = 6;
+    const int q_dim = H * dk, k_dim = R * H * dk, v_dim = R * H * dv;
+    const int ch = q_dim + k_dim + v_dim;
+
+    const auto q_raw = rng.vec(size_t(T * q_dim), 0.3f);
+    const auto k_raw = rng.vec(size_t(T * k_dim), 0.3f);
+    const auto v_raw = rng.vec(size_t(T * v_dim), 0.3f);
+    const auto gate = rng.vec(size_t(T * H * dv), 0.5f);
+    const auto alpha = rng.vec(size_t(T * H), 0.5f);
+    const auto beta = rng.vec(size_t(T * R * H), 0.5f);
+    const auto conv_w = rng.vec(size_t(ch * ck), 0.25f);
+    auto ssm_a = rng.vec(H, 0.3f);
+    for (float & x : ssm_a) x = -std::exp(x);
+    const auto dt_bias = rng.vec(H, 0.2f);
+    auto ssm_norm = rng.vec(size_t(H * dv), 0.1f);
+    for (float & x : ssm_norm) x += 1.0f;
+
+    // CPU reference
+    std::vector<float> conv_st(size_t(ch * (ck - 1)), 0.0f);
+    std::vector<float> S_cpu(size_t(H * dk * dv), 0.0f);
+    std::vector<float> ref_out(size_t(T * H * dv), 0.0f);
+    std::vector<float> qkv(static_cast<size_t>(ch)), act(static_cast<size_t>(ch)),
+                       kn(static_cast<size_t>(dk)), qn(static_cast<size_t>(dk)), mem(static_cast<size_t>(dv));
+    auto silu = [](float x) { return x / (1.0f + std::exp(-x)); };
+    auto sig = [](float x) { return 1.0f / (1.0f + std::exp(-x)); };
+    auto sp = [](float x) { return x > 20.f ? x : std::log1p(std::exp(x)); };
+    const float q_scale = 1.0f / std::sqrt(float(dk));
+
+    for (int t = 0; t < T; ++t) {
+        std::memcpy(qkv.data(), q_raw.data() + size_t(t * q_dim), size_t(q_dim) * 4);
+        std::memcpy(qkv.data() + q_dim, k_raw.data() + size_t(t * k_dim), size_t(k_dim) * 4);
+        std::memcpy(qkv.data() + q_dim + k_dim, v_raw.data() + size_t(t * v_dim), size_t(v_dim) * 4);
+        for (int c = 0; c < ch; ++c) {
+            float * st = conv_st.data() + size_t(c * (ck - 1));
+            const float * w = conv_w.data() + size_t(c * ck);
+            float acc = qkv[size_t(c)] * w[ck - 1];
+            for (int j = 0; j < ck - 1; ++j) acc += st[j] * w[j];
+            for (int j = 0; j + 1 < ck - 1; ++j) st[j] = st[j + 1];
+            st[ck - 2] = qkv[size_t(c)];
+            act[size_t(c)] = silu(acc);
+        }
+        for (int h = 0; h < H; ++h) {
+            float * sh = S_cpu.data() + size_t(h * dk * dv);
+            const float decay = std::exp(sp(alpha[size_t(t * H + h)] + dt_bias[size_t(h)]) * ssm_a[size_t(h)]);
+            for (int idx = 0; idx < dk * dv; ++idx) sh[idx] *= decay;
+            for (int r = 0; r < R; ++r) {
+                const float * kr = act.data() + q_dim + size_t((r * H + h) * dk);
+                const float * vr = act.data() + q_dim + k_dim + size_t((r * H + h) * dv);
+                double ss = 0.0;
+                for (int i = 0; i < dk; ++i) ss += double(kr[i]) * double(kr[i]);
+                const float ik = float(1.0 / std::sqrt(ss + 1e-6));
+                for (int i = 0; i < dk; ++i) kn[size_t(i)] = kr[i] * ik;
+                const float b = sig(beta[size_t((t * R + r) * H + h)]);
+                std::fill(mem.begin(), mem.end(), 0.0f);
+                for (int i = 0; i < dk; ++i)
+                    for (int j = 0; j < dv; ++j) mem[size_t(j)] += sh[i * dv + j] * kn[size_t(i)];
+                for (int j = 0; j < dv; ++j) mem[size_t(j)] = b * (vr[j] - mem[size_t(j)]);
+                for (int i = 0; i < dk; ++i)
+                    for (int j = 0; j < dv; ++j) sh[i * dv + j] += kn[size_t(i)] * mem[size_t(j)];
+            }
+            const float * qh = act.data() + size_t(h * dk);
+            double qss = 0.0;
+            for (int i = 0; i < dk; ++i) qss += double(qh[i]) * double(qh[i]);
+            const float iq = float(1.0 / std::sqrt(qss + 1e-6)) * q_scale;
+            for (int i = 0; i < dk; ++i) qn[size_t(i)] = qh[i] * iq;
+            float * oh = ref_out.data() + size_t((t * H + h) * dv);
+            double oss = 0.0;
+            for (int j = 0; j < dv; ++j) {
+                double acc = 0.0;
+                for (int i = 0; i < dk; ++i) acc += double(sh[i * dv + j]) * double(qn[size_t(i)]);
+                oh[j] = float(acc) * silu(gate[size_t((t * H + h) * dv + j)]);
+                oss += double(oh[j]) * double(oh[j]);
+            }
+            const float io = float(1.0 / std::sqrt(oss / double(dv) + 1e-5));
+            for (int j = 0; j < dv; ++j) oh[j] *= io * ssm_norm[size_t(h * dv + j)];
+        }
+    }
+
+    DevBuf<float> d_qr(q_raw.size()), d_kr(k_raw.size()), d_vr(v_raw.size());
+    DevBuf<float> d_qa(q_raw.size()), d_ka(k_raw.size()), d_va(v_raw.size());
+    DevBuf<float> d_g(gate.size()), d_al(alpha.size()), d_be(beta.size());
+    DevBuf<float> d_cw(conv_w.size()), d_cs(size_t(ch * (ck - 1))), d_a(H), d_dt(H), d_sn(size_t(H * dv));
+    DevBuf<float> d_s(size_t(H * dk * dv)), d_out(ref_out.size());
+    d_qr.upload(q_raw); d_kr.upload(k_raw); d_vr.upload(v_raw);
+    d_g.upload(gate); d_al.upload(alpha); d_be.upload(beta);
+    d_cw.upload(conv_w); d_a.upload(ssm_a); d_dt.upload(dt_bias); d_sn.upload(ssm_norm);
+
+    // 1) Multi-token chunk launch (T = 6)
+    CHECK(cudaMemset(d_cs.p, 0, d_cs.n * 4) == cudaSuccess);
+    CHECK(cudaMemset(d_s.p, 0, d_s.n * 4) == cudaSuccess);
+    gdp_conv1d_silu(d_qr.p, d_kr.p, d_vr.p, d_cw.p, d_cs.p, d_qa.p, d_ka.p, d_va.p, H, dk, dv, R, ck, T, nullptr);
+    gdp_recurrence_mamba2(d_qa.p, d_ka.p, d_va.p, d_g.p, d_al.p, d_be.p, d_a.p, d_dt.p, d_sn.p,
+                          d_s.p, d_out.p, H, dk, dv, R, 0.0f, 1e-5f, T, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const double d_chunk = max_diff(ref_out, d_out.download(ref_out.size()));
+    const double d_state = max_diff(S_cpu, d_s.download(S_cpu.size()));
+    std::fprintf(stderr, "nemochonk-cuda: GDP 24x128x64 chunk max_diff=%.7f state_diff=%.7f\n", d_chunk, d_state);
+    CHECK(d_chunk < 1e-4);
+    CHECK(d_state < 1e-4);
+
+    // 2) Single-token incremental steps (6 x n=1) == chunk (n=6)
+    CHECK(cudaMemset(d_cs.p, 0, d_cs.n * 4) == cudaSuccess);
+    CHECK(cudaMemset(d_s.p, 0, d_s.n * 4) == cudaSuccess);
+    for (int t = 0; t < T; ++t) {
+        gdp_conv1d_silu(d_qr.p + t * q_dim, d_kr.p + t * k_dim, d_vr.p + t * v_dim, d_cw.p, d_cs.p,
+                        d_qa.p + t * q_dim, d_ka.p + t * k_dim, d_va.p + t * v_dim, H, dk, dv, R, ck, 1, nullptr);
+        gdp_recurrence_mamba2(d_qa.p + t * q_dim, d_ka.p + t * k_dim, d_va.p + t * v_dim,
+                              d_g.p + t * H * dv, d_al.p + t * H, d_be.p + t * R * H,
+                              d_a.p, d_dt.p, d_sn.p, d_s.p, d_out.p + t * H * dv, H, dk, dv, R, 0.0f, 1e-5f, 1, nullptr);
+    }
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(max_diff(ref_out, d_out.download(ref_out.size())) < 1e-4);
+}
+
+void test_dsa_indexer_and_sparse_mqa() {
+    Rng rng;
+    auto round_bf16 = [](float x) -> float {
+        return __bfloat162float(__float2bfloat16_rn(x));
+    };
+
+    const int n_head = 16, head_dim = 256, idx_h = 4, idx_d = 128, top_k = 16, seq = 48;
+    const auto k_all = rng.vec(size_t(seq * head_dim), 0.3f);
+    const auto v_all = rng.vec(size_t(seq * head_dim), 0.3f);
+    auto ik_all = rng.vec(size_t(seq * idx_d), 0.3f);
+    // Inject deliberate ties (all-zero indexer keys at positions 10..15) to verify deterministic ascending tie-break!
+    for (int j = 10; j <= 15; ++j) std::fill_n(ik_all.data() + size_t(j * idx_d), idx_d, 0.0f);
+    // Quantize CPU oracle IK to BF16 to match BF16 ik_cache exactly.
+    std::vector<float> ik_bf16(ik_all.size());
+    for (size_t i = 0; i < ik_all.size(); ++i) ik_bf16[i] = round_bf16(ik_all[i]);
+
+    const auto q = rng.vec(size_t(n_head * head_dim), 0.3f);
+    const auto iq = rng.vec(size_t(idx_h * idx_d), 0.3f);
+    const auto iw = rng.vec(idx_h, 0.5f);
+
+    // CPU oracle at pos = seq - 1
+    const float w_scale = 1.0f / std::sqrt(float(idx_h * idx_d));
+    std::vector<std::pair<float, int>> scored(seq);
+    for (int j = 0; j < seq; ++j) {
+        float s = 0.0f;
+        for (int h = 0; h < idx_h; ++h) {
+            float dot = 0.0f;
+            for (int d = 0; d < idx_d; ++d) dot += iq[size_t(h * idx_d + d)] * ik_bf16[size_t(j * idx_d + d)];
+            if (dot > 0.0f) s += dot * (iw[size_t(h)] * w_scale);
+        }
+        scored[size_t(j)] = {s, j};
+    }
+    std::stable_sort(scored.begin(), scored.end(), [](const auto & a, const auto & b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    });
+    std::vector<int> ref_topk(top_k);
+    for (int i = 0; i < top_k; ++i) ref_topk[size_t(i)] = scored[size_t(i)].second;
+    std::sort(ref_topk.begin(), ref_topk.end());
+
+    const float scale = 1.0f / std::sqrt(float(head_dim));
+    std::vector<float> ref_out(size_t(n_head * head_dim), 0.0f);
+    for (int h = 0; h < n_head; ++h) {
+        std::vector<float> sc(top_k);
+        float mx = -1e30f;
+        for (int i = 0; i < top_k; ++i) {
+            const int j = ref_topk[size_t(i)];
+            float dot = 0.0f;
+            for (int d = 0; d < head_dim; ++d) dot += q[size_t(h * head_dim + d)] * k_all[size_t(j * head_dim + d)];
+            sc[size_t(i)] = dot * scale;
+            mx = std::max(mx, sc[size_t(i)]);
+        }
+        float sum = 0.0f;
+        for (float & v : sc) { v = std::exp(v - mx); sum += v; }
+        for (int i = 0; i < top_k; ++i) {
+            const float p = sc[size_t(i)] / sum;
+            const int j = ref_topk[size_t(i)];
+            for (int d = 0; d < head_dim; ++d) ref_out[size_t(h * head_dim + d)] += p * v_all[size_t(j * head_dim + d)];
+        }
+    }
+
+    DevBuf<float> d_k_in(k_all.size()), d_v_in(v_all.size()), d_ik_in(ik_all.size());
+    DevBuf<__nv_bfloat16> d_kc(k_all.size()), d_vc(v_all.size()), d_ikc(ik_all.size());
+    DevBuf<float> d_q(q.size()), d_iq(iq.size()), d_iw(iw.size()), d_scores(seq), d_out(ref_out.size());
+    DevBuf<int> d_topk(top_k);
+    d_k_in.upload(k_all); d_v_in.upload(v_all); d_ik_in.upload(ik_all);
+    d_q.upload(q); d_iq.upload(iq); d_iw.upload(iw);
+
+    dsa_kv_write(d_k_in.p, d_v_in.p, d_ik_in.p, d_kc.p, d_vc.p, d_ikc.p, head_dim, idx_d, 0, seq, nullptr);
+    dsa_indexer_topk(d_iq.p, d_iw.p, d_ikc.p, d_scores.p, d_topk.p, idx_h, idx_d, seq - 1, 1, top_k, nullptr);
+    dsa_sparse_mqa(d_q.p, d_kc.p, d_vc.p, d_topk.p, d_out.p, n_head, head_dim, seq - 1, 1, top_k, scale, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    auto gpu_topk = d_topk.download(top_k);
+    CHECK(gpu_topk == ref_topk);  // already in exact ascending order!
+    const double d_mqa = max_diff(ref_out, d_out.download(ref_out.size()));
+    std::fprintf(stderr, "nemochonk-cuda: DSA 16x256 indexer+sparse MQA max_diff=%.6f\n", d_mqa);
+    CHECK(d_mqa < 5e-3);
+
+    // Multi-block long-context top-K (> 16384) + Split-K 16x256 sparse MQA parity (with ties across blocks!)
+    const int long_seq = 20000, long_k = 2048, n_tok = 3;
+    std::vector<float> l_k(size_t(long_seq * head_dim)), l_v(size_t(long_seq * head_dim)), l_ik(size_t(long_seq * idx_d));
+    for (size_t i = 0; i < l_k.size(); ++i) {
+        l_k[i] = 0.25f * std::sin(float(i % 257) * 0.13f + float(i / 256) * 0.01f);
+        l_v[i] = 0.25f * std::cos(float(i % 257) * 0.11f + float(i / 256) * 0.02f);
+    }
+    for (int j = 0; j < long_seq; ++j) {
+        const bool tie_band = (j >= 1000 && j < 4000);
+        for (int d = 0; d < idx_d; ++d) {
+            l_ik[size_t(j * idx_d + d)] = tie_band ? 0.0f : (0.3f * std::sin(float(j * 7 + d * 13) * 0.01f));
+        }
+    }
+    const auto l_q = rng.vec(size_t(n_tok * n_head * head_dim), 0.3f);
+    const auto l_iq = rng.vec(size_t(n_tok * idx_h * idx_d), 0.3f);
+    const auto l_iw = rng.vec(size_t(n_tok * idx_h), 0.5f);
+
+    DevBuf<float> dl_k(l_k.size()), dl_v(l_v.size()), dl_ik(l_ik.size());
+    DevBuf<__nv_bfloat16> dl_kc(l_k.size()), dl_vc(l_v.size()), dl_ikc(l_ik.size());
+    DevBuf<float> dl_q(l_q.size()), dl_iq(l_iq.size()), dl_iw(l_iw.size());
+    DevBuf<float> dl_scores(size_t(n_tok) * size_t(long_seq));
+    DevBuf<int> dl_topk_1b(size_t(n_tok * long_k)), dl_topk_mb(size_t(n_tok * long_k));
+    DevBuf<uint32_t> dl_topk_scr(size_t(n_tok) * size_t(kDsaTopkScratchStride));
+    DevBuf<float> dl_out_nosplit(l_q.size()), dl_out_split(l_q.size());
+    DevBuf<float> dl_mqa_scr(size_t(n_tok) * size_t(kDsaMqaMaxSplits) * 16u * size_t(kDsaMqaSplitStride));
+    dl_k.upload(l_k); dl_v.upload(l_v); dl_ik.upload(l_ik);
+    dl_q.upload(l_q); dl_iq.upload(l_iq); dl_iw.upload(l_iw);
+
+    dsa_kv_write(dl_k.p, dl_v.p, dl_ik.p, dl_kc.p, dl_vc.p, dl_ikc.p, head_dim, idx_d, 0, long_seq, nullptr);
+    // Compare single-block vs 32-block multi-block top-K bit-for-bit
+    dsa_indexer_topk(dl_iq.p, dl_iw.p, dl_ikc.p, dl_scores.p, dl_topk_1b.p, idx_h, idx_d,
+                     long_seq - n_tok, n_tok, long_k, nullptr, nullptr);
+    dsa_indexer_topk(dl_iq.p, dl_iw.p, dl_ikc.p, dl_scores.p, dl_topk_mb.p, idx_h, idx_d,
+                     long_seq - n_tok, n_tok, long_k, nullptr, dl_topk_scr.p);
+    // Compare non-split vs Split-K 16x256 sparse MQA
+    dsa_sparse_mqa(dl_q.p, dl_kc.p, dl_vc.p, dl_topk_mb.p, dl_out_nosplit.p,
+                   n_head, head_dim, long_seq - n_tok, n_tok, long_k, scale, nullptr, nullptr);
+    dsa_sparse_mqa(dl_q.p, dl_kc.p, dl_vc.p, dl_topk_mb.p, dl_out_split.p,
+                   n_head, head_dim, long_seq - n_tok, n_tok, long_k, scale, nullptr, dl_mqa_scr.p);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    CHECK(dl_topk_1b.download(size_t(n_tok * long_k)) == dl_topk_mb.download(size_t(n_tok * long_k)));
+    const double d_split = max_diff(dl_out_nosplit.download(l_q.size()), dl_out_split.download(l_q.size()));
+    std::fprintf(stderr, "nemochonk-cuda: DSA 20K multi-block topk=EXACT, Split-K 16x256 MQA diff=%.7f\n", d_split);
+    CHECK(d_split < 1e-5);
+}
+
+void test_2mat_host_tier_cpu_exec_mxfp4() {
+    // Directly verifies our 2-matrix ClampedReluSqr extension in HostTierCpuExec on GGML_MXFP4 split blocks!
+    Rng rng;
+    const int L = 128, F = 256;
+    const WeightFormat * wf = expert_weight_format(GGML_MXFP4);
+    CHECK(wf && wf->has_load_into());
+
+    auto make_raw_mxfp4 = [&](int rows, int cols) {
+        const int nb = cols / 32;
+        std::vector<char> raw(size_t(rows) * size_t(nb) * 17u);
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                char * dst = raw.data() + (size_t(r) * size_t(nb) + size_t(b)) * 17u;
+                dst[0] = char(uint8_t(125));  // E8M0 scale = 2^-2 = 0.25
+                for (int j = 0; j < 16; ++j) dst[1 + j] = char(uint8_t(rng.next() & 0xffu));
+            }
+        }
+        return raw;
+    };
+    const auto raw_up = make_raw_mxfp4(F, L);
+    const auto raw_dn = make_raw_mxfp4(L, F);
+
+    const size_t up_st = wf->row_bytes(L) * size_t(F);
+    const size_t up_ax = wf->aux_row_bytes(L) * size_t(F);
+    const size_t dn_st = wf->row_bytes(F) * size_t(L);
+    const size_t dn_ax = wf->aux_row_bytes(F) * size_t(L);
+    std::vector<char> block(up_st + up_ax + dn_st + dn_ax);
+    Mat m_up{}, m_dn{};
+    CHECK(wf->load_into(raw_up.data(), raw_up.size(), F, L, block.data(), up_st, block.data() + up_st, up_ax, m_up));
+    CHECK(wf->load_into(raw_dn.data(), raw_dn.size(), L, F, block.data() + up_st + up_ax, dn_st,
+                         block.data() + up_st + up_ax + dn_st, dn_ax, m_dn));
+
+    HostTierCpuLayerDesc desc{};
+    desc.gate_type = 0;
+    desc.up_type = GGML_MXFP4;
+    desc.down_type = GGML_MXFP4;
+    desc.piece[0] = 0; desc.piece[1] = 0;
+    desc.piece[2] = up_st; desc.piece[3] = up_ax;
+    desc.piece[4] = dn_st; desc.piece[5] = dn_ax;
+    desc.activation = HostTierMoeAct::ClampedReluSqr;
+    desc.relu_clamp = 16.0f;
+    CHECK(HostTierCpuExec::supports_layer(desc, L, F));
+
+    // Reference FP32
+    std::vector<float> w_up(size_t(F * L)), w_dn(size_t(L * F));
+    dequantize_host(GGML_MXFP4, raw_up.data(), w_up.data(), int64_t(w_up.size()));
+    dequantize_host(GGML_MXFP4, raw_dn.data(), w_dn.data(), int64_t(w_dn.size()));
+    const auto x = rng.vec(L, 0.5f);
+    std::vector<float> hid(F);
+    for (int f = 0; f < F; ++f) {
+        float acc = 0.0f;
+        for (int i = 0; i < L; ++i) acc += x[size_t(i)] * w_up[size_t(f * L + i)];
+        if (acc <= 0.0f) hid[size_t(f)] = 0.0f;
+        else { float c = 16.0f * std::tanh(acc / 16.0f); hid[size_t(f)] = c * c; }
+    }
+    std::vector<float> ref_y(L, 0.0f);
+    for (int o = 0; o < L; ++o) {
+        float acc = 0.0f;
+        for (int f = 0; f < F; ++f) acc += hid[size_t(f)] * w_dn[size_t(o * F + f)];
+        ref_y[size_t(o)] = acc;
+    }
+
+    HostTierCpuExec exec(L, F, 4);
+    std::vector<uint16_t> out_bf16(L, 0);
+    HostTierCpuAssignment asg{0, 0, 0, block.data()};
+    exec.run(desc, x.data(), 1, &asg, 1, out_bf16.data());
+    std::vector<float> got_y(L);
+    for (int i = 0; i < L; ++i) {
+        const uint32_t u = uint32_t(out_bf16[size_t(i)]) << 16;
+        std::memcpy(&got_y[size_t(i)], &u, 4);
+    }
+
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int i = 0; i < L; ++i) {
+        dot += double(ref_y[size_t(i)]) * double(got_y[size_t(i)]);
+        na += double(ref_y[size_t(i)]) * double(ref_y[size_t(i)]);
+        nb += double(got_y[size_t(i)]) * double(got_y[size_t(i)]);
+    }
+    const double cos = dot / (std::sqrt(na) * std::sqrt(nb));
+    std::fprintf(stderr, "nemochonk-cuda: 2-matrix HostTierCpuExec MXFP4 ClampedReluSqr cos=%.6f\n", cos);
+    CHECK(cos > 0.999);
+
+    // Small positive relu_clamp (1e-6f) must still clamp (not fall back to unclamped x^2).
+    desc.relu_clamp = 1e-6f;
+    exec.run(desc, x.data(), 1, &asg, 1, out_bf16.data());
+    for (int i = 0; i < L; ++i) {
+        const uint32_t u = uint32_t(out_bf16[size_t(i)]) << 16;
+        float v = 0.0f;
+        std::memcpy(&v, &u, 4);
+        CHECK(std::isfinite(v) && std::fabs(v) < 1e-6f);
+    }
+}
+
+void test_mtp_cat_norms_and_hc_raw_out() {
+    Rng rng;
+    const int n = 4, H = 256, S = 3;
+    const float eps = 1e-5f;
+    const auto emb = rng.vec(size_t(n * H), 1.0f);
+    const auto h = rng.vec(size_t(n * H), 1.0f);
+    auto enorm = rng.vec(H, 0.2f);
+    auto hnorm = rng.vec(H, 0.2f);
+    for (float & x : enorm) x += 1.0f;
+    for (float & x : hnorm) x += 1.0f;
+
+    auto rms_ref = [&](const std::vector<float> & x, const std::vector<float> & w, int t) {
+        double ss = 0.0;
+        for (int d = 0; d < H; ++d) {
+            const double v = x[size_t(t * H + d)];
+            ss += v * v;
+        }
+        const float inv = float(1.0 / std::sqrt(ss / double(H) + double(eps)));
+        std::vector<float> out(static_cast<size_t>(H));
+        for (int d = 0; d < H; ++d) out[size_t(d)] = x[size_t(t * H + d)] * inv * w[size_t(d)];
+        return out;
+    };
+
+    DevBuf<float> d_emb(size_t(n * H)), d_h(size_t(n * H)), d_en(H), d_hn(H), d_out(size_t(n * 2 * H));
+    DevBuf<__half> d_outh(size_t(n * 2 * H));
+    d_emb.upload(emb);
+    d_h.upload(h);
+    d_en.upload(enorm);
+    d_hn.upload(hnorm);
+
+    for (bool h_first : {false, true}) {
+        mtp_cat_norms_f32(d_emb.p, d_h.p, d_en.p, d_hn.p, d_out.p, d_outh.p, H, eps, h_first, n, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto got = d_out.download(size_t(n * 2 * H));
+        const auto goth = d_outh.download(size_t(n * 2 * H));
+        std::vector<float> ref(size_t(n * 2 * H));
+        for (int t = 0; t < n; ++t) {
+            const auto re = rms_ref(emb, enorm, t);
+            const auto rh = rms_ref(h, hnorm, t);
+            const int oe = h_first ? H : 0;
+            const int oh = h_first ? 0 : H;
+            std::copy(re.begin(), re.end(), ref.begin() + ptrdiff_t(t * 2 * H + oe));
+            std::copy(rh.begin(), rh.end(), ref.begin() + ptrdiff_t(t * 2 * H + oh));
+        }
+        CHECK(max_diff(got, ref) < 1e-5);
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(std::fabs(__half2float(goth[i]) - ref[i]) < 5e-3f);
+        }
+    }
+
+    // hc_read_rmsnorm with raw_out != nullptr (both norm_w != nullptr and norm_w == nullptr).
+    const auto streams = rng.vec(size_t(n * S * H), 1.0f);
+    const auto w_read = rng.vec(S, 0.8f);
+    DevBuf<float> d_st(size_t(n * S * H)), d_wr(S), d_y(size_t(n * H)), d_raw(size_t(n * H));
+    d_st.upload(streams);
+    d_wr.upload(w_read);
+    hc_read_rmsnorm(d_st.p, d_wr.p, d_en.p, d_y.p, nullptr, H, eps, n, nullptr, d_raw.p);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const auto got_raw1 = d_raw.download(size_t(n * H));
+    const auto got_y1 = d_y.download(size_t(n * H));
+    std::vector<float> ref_raw(size_t(n * H));
+    for (int t = 0; t < n; ++t) {
+        for (int d = 0; d < H; ++d) {
+            ref_raw[size_t(t * H + d)] =
+                w_read[0] * streams[size_t((t * S + 0) * H + d)] +
+                w_read[1] * streams[size_t((t * S + 1) * H + d)] +
+                w_read[2] * streams[size_t((t * S + 2) * H + d)];
+        }
+    }
+    CHECK(max_diff(got_raw1, ref_raw) < 1e-5);
+    for (int t = 0; t < n; ++t) {
+        const auto ry = rms_ref(ref_raw, enorm, t);
+        const std::vector<float> gy(got_y1.begin() + ptrdiff_t(t * H), got_y1.begin() + ptrdiff_t((t + 1) * H));
+        CHECK(max_diff(gy, ry) < 1e-5);
+    }
+
+    // raw_out-only mode (norm_w == nullptr, out_f32 == nullptr).
+    CHECK(cudaMemset(d_raw.p, 0, size_t(n * H) * sizeof(float)) == cudaSuccess);
+    hc_read_rmsnorm(d_st.p, d_wr.p, nullptr, nullptr, nullptr, H, eps, n, nullptr, d_raw.p);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(max_diff(d_raw.download(size_t(n * H)), ref_raw) < 1e-5);
+}
+
+void test_mxfp4_subwarp_tail_rows() {
+    // Regression guard for kW=8 sub-warp specialization (k <= 768) when rows % 4 != 0:
+    // trailing warp has active and exited 8-lane sub-warps; verifies zero warp-shuffle UB
+    // and bit-exact matvec == dedup across nc = 1, 2, 3.
+    const WeightFormat * wf = expert_weight_format(GGML_MXFP4);
+    CHECK(wf != nullptr && wf->has_expert_dedup());
+
+    const int E = 3, rows = 13, k = 768;  // rows % 4 == 1, nb = 24 <= 24 -> kW = 8
+    const size_t raw_exp_b = size_t(rows) * size_t(k / 32) * 17u;
+    const size_t st_b = wf->row_bytes(k) * size_t(rows);
+    const size_t ax_b = wf->aux_row_bytes(k) * size_t(rows);
+    CHECK(st_b > 0 && ax_b > 0);
+
+    std::vector<char> host_w(size_t(E) * st_b, 0), host_aux(size_t(E) * ax_b, 0);
+    std::vector<float> ref_w(size_t(E) * size_t(rows) * size_t(k), 0.0f);
+    uint32_t seed = 0x51a7c0deu;
+    auto next_u8 = [&]() -> uint8_t {
+        seed = seed * 1664525u + 1013904223u;
+        return uint8_t(seed >> 24);
+    };
+    for (int e = 0; e < E; ++e) {
+        std::vector<char> raw(raw_exp_b);
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < k / 32; ++b) {
+                char * blk = raw.data() + (size_t(r) * size_t(k / 32) + size_t(b)) * 17u;
+                blk[0] = char(uint8_t(125 + (next_u8() % 5)));
+                for (int j = 1; j < 17; ++j) blk[j] = char(next_u8());
+            }
+        }
+        Mat tmp{};
+        CHECK(wf->load_into(raw.data(), raw.size(), rows, k,
+                            host_w.data() + size_t(e) * st_b, st_b,
+                            host_aux.data() + size_t(e) * ax_b, ax_b, tmp));
+        dequantize_host(GGML_MXFP4, raw.data(),
+                        ref_w.data() + size_t(e) * size_t(rows) * size_t(k),
+                        int64_t(rows) * int64_t(k));
+    }
+
+    DevBuf<uint8_t> d_w(host_w.size()), d_aux(host_aux.size());
+    CHECK(cudaMemcpy(d_w.p, host_w.data(), host_w.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_aux.p, host_aux.data(), host_aux.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+    Mat m{d_w.p, GGML_MXFP4, rows, k, d_aux.p, wf};
+
+    // 3 tokens, topk = 2 -> assignments: tok0:(e0,e1), tok1:(e0,e2), tok2:(e0,e1) -> nc=3 for e0, nc=2 for e1, nc=1 for e2
+    const int n_tok = 3, topk = 2, n_asg = n_tok * topk;
+    Rng rng;
+    const auto x_f = rng.vec(size_t(n_tok * k), 0.5f);
+    std::vector<__half> x_h(x_f.size());
+    for (size_t i = 0; i < x_f.size(); ++i) x_h[i] = __float2half(x_f[i]);
+    DevBuf<__half> d_x(x_h.size());
+    d_x.upload(x_h);
+
+    const std::vector<int> ids = {0, 1, 0, 2, 0, 1};
+    DevBuf<int> d_ids{size_t(n_asg)};
+    d_ids.upload(ids);
+    DevBuf<__nv_bfloat16> d_ymv(size_t(n_asg * rows)), d_ydd(size_t(n_asg * rows));
+    wf->expert_matvec(m, d_x.p, d_ymv.p, rows, d_ids.p, n_tok, topk, false, nullptr);
+
+    // Build dedup map: group 0 = e0 (nc=3), group 1 = e1 (nc=2), group 2 = e2 (nc=1)
+    std::vector<int> dmap(3u * size_t(tqllm_cuda::kDedupStride), 0);
+    auto set_grp = [&](int g, int e, std::initializer_list<int> toks, std::initializer_list<int> outs) {
+        int * r = dmap.data() + size_t(g) * size_t(tqllm_cuda::kDedupStride);
+        r[0] = e;
+        r[1] = int(toks.size());
+        int c = 0;
+        for (int t : toks) r[2 + c++] = t;
+        c = 0;
+        for (int o : outs) r[2 + tqllm_cuda::kDedupCols + c++] = o;
+    };
+    set_grp(0, 0, {0, 1, 2}, {0, 2, 4});
+    set_grp(1, 1, {0, 2}, {1, 5});
+    set_grp(2, 2, {1}, {3});
+    DevBuf<int> d_dmap(dmap.size());
+    d_dmap.upload(dmap);
+    wf->expert_matvec_dedup(m, d_x.p, d_ydd.p, rows, d_dmap.p, 3, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    const auto got_mv = d_ymv.download(size_t(n_asg * rows));
+    const auto got_dd = d_ydd.download(size_t(n_asg * rows));
+    for (int a = 0; a < n_asg; ++a) {
+        const int tok = a / topk;
+        const int e = ids[size_t(a)];
+        for (int r = 0; r < rows; ++r) {
+            const size_t idx = size_t(a * rows + r);
+            // Bit-identical matvec vs dedup
+            uint16_t b_mv = 0, b_dd = 0;
+            std::memcpy(&b_mv, &got_mv[idx], 2);
+            std::memcpy(&b_dd, &got_dd[idx], 2);
+            CHECK(b_mv == b_dd);
+            float ref = 0.0f;
+            for (int c = 0; c < k; ++c) {
+                ref += __half2float(x_h[size_t(tok * k + c)]) * ref_w[(size_t(e) * size_t(rows) + size_t(r)) * size_t(k) + size_t(c)];
+            }
+            CHECK(std::fabs(__bfloat162float(got_mv[idx]) - ref) < 0.05f * (1.0f + std::fabs(ref)));
+        }
+    }
+}
+
+void test_mtp_draft_prob_kernels() {
+    Rng rng;
+    const int V = 8192;
+    auto logits = rng.vec(size_t(V), 1.5f);
+    logits[123] = NAN;
+    logits[456] = INFINITY;
+    logits[789] = -INFINITY;
+    logits[2048] = 6.5f;
+    logits[5000] = 6.5f;  // tie: lowest index (2048) must win
+
+    double m = -INFINITY;
+    for (float v : logits) if (std::isfinite(v)) m = std::max(m, double(v));
+    double denom = 0.0;
+    for (float v : logits) if (std::isfinite(v)) denom += std::exp(double(v) - m);
+    const double ref_p1 = 1.0 / denom;
+
+    const float temp = 0.7f, inv_t = 1.0f / temp;
+    const int pick = 1000;
+    double ms = -INFINITY;
+    for (float v : logits) if (std::isfinite(v)) ms = std::max(ms, double(v) * inv_t);
+    double ds = 0.0;
+    for (float v : logits) if (std::isfinite(v)) ds += std::exp(double(v) * inv_t - ms);
+    const double ref_ps = std::exp(double(logits[pick]) * inv_t - ms) / ds;
+
+    DevBuf<float> d_logits(static_cast<size_t>(V)), d_prob(1);
+    DevBuf<int> d_id(1);
+    d_logits.upload(logits);
+    argmax_top1_prob(d_logits.p, V, d_id.p, d_prob.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(d_id.download(1)[0] == 2048);
+    CHECK(std::fabs(double(d_prob.download(1)[0]) - ref_p1) < 1e-5);
+
+    d_id.upload(std::vector<int>{pick});
+    token_softmax_prob(d_logits.p, V, d_id.p, inv_t, d_prob.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(std::fabs(double(d_prob.download(1)[0]) - ref_ps) < 1e-5);
+
+    // Cross-warp tie: index 1023 (warp 31) vs index 1024 (warp 0) -> lower index 1023 must win
+    logits[2048] = 0.0f;
+    logits[5000] = 0.0f;
+    logits[1023] = 9.0f;
+    logits[1024] = 9.0f;
+    d_logits.upload(logits);
+    argmax_top1_prob(d_logits.p, V, d_id.p, d_prob.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(d_id.download(1)[0] == 1023);
+
+    // Extreme tiny temperature (inv_temp = 1e38f and +INFINITY): two tied max logits -> prob = 0.5, non-max -> 0.0
+    d_id.upload(std::vector<int>{1023});
+    token_softmax_prob(d_logits.p, V, d_id.p, 1e38f, d_prob.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(std::fabs(d_prob.download(1)[0] - 0.5f) < 1e-5f);
+    token_softmax_prob(d_logits.p, V, d_id.p, INFINITY, d_prob.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(std::fabs(d_prob.download(1)[0] - 0.5f) < 1e-5f);
+
+    // Invalid inv_temp <= 0 and out-of-range picked_id -> 0.0f
+    token_softmax_prob(d_logits.p, V, d_id.p, -1.0f, d_prob.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(d_prob.download(1)[0] == 0.0f);
+    d_id.upload(std::vector<int>{-1});
+    token_softmax_prob(d_logits.p, V, d_id.p, 1.0f, d_prob.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(d_prob.download(1)[0] == 0.0f);
+
+    // Small vocab (V=1 and V=100, inactive warps) + all-negative logits
+    std::vector<float> tiny_neg(100, -50.0f);
+    tiny_neg[7] = -40.0f;
+    d_logits.upload(tiny_neg);
+    argmax_top1_prob(d_logits.p, 1, d_id.p, d_prob.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(d_id.download(1)[0] == 0 && std::fabs(d_prob.download(1)[0] - 1.0f) < 1e-6f);
+    argmax_top1_prob(d_logits.p, 100, d_id.p, d_prob.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(d_id.download(1)[0] == 7 && d_prob.download(1)[0] > 0.99f);
+
+    // All-NaN logits must return -1 and prob 0.0f on both kernels
+    std::vector<float> all_nan(size_t(V), NAN);
+    d_logits.upload(all_nan);
+    argmax_top1_prob(d_logits.p, V, d_id.p, d_prob.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(d_id.download(1)[0] == -1 && d_prob.download(1)[0] == 0.0f);
+    d_id.upload(std::vector<int>{0});
+    token_softmax_prob(d_logits.p, V, d_id.p, 1.0f, d_prob.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(d_prob.download(1)[0] == 0.0f);
+    std::fprintf(stderr, "nemochonk-cuda: argmax_top1_prob + token_softmax_prob OK\n");
+}
+
+}  // namespace
+
+int main() {
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) return 77;
+    tqllm::skip_test_without_mma("nemochonk-cuda");
+
+    test_wide_residual_and_clamped_relu();
+    test_router_topk();
+    test_router_topk_nan_and_neginf();
+    test_argmax_finite_rows();
+    test_layernorm_production_dim();
+    test_gdp_128x64_production_shape();
+    test_dsa_indexer_and_sparse_mqa();
+    test_2mat_host_tier_cpu_exec_mxfp4();
+    test_mtp_cat_norms_and_hc_raw_out();
+    test_mtp_draft_prob_kernels();
+    test_mxfp4_subwarp_tail_rows();
+
+    std::printf("nemochonk-cuda: PASS (%d GPU(s) detected)\n", ndev);
+    return 0;
+}

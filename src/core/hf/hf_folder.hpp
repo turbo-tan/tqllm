@@ -68,6 +68,9 @@ public:
     // `tensor` E4M3, `tensor`_scale E8M0 per 32 along a row -> GGML_MXFP8 rows. The same values, no requantisation.
     GgufTensor nvfp4_experts(const std::string & tensor, uint64_t row0 = 0, uint64_t stride = 1, uint64_t nrows = 0) const;
     GgufTensor mxfp8_experts(const std::string & tensor, uint64_t row0 = 0, uint64_t stride = 1, uint64_t nrows = 0) const;
+    // Per-expert Mistral/compressed-tensors MXFP4 matrices (`module`.weight U8 [rows, cols/2] interleaved nibbles +
+    // `module`.weight_scale U8 [rows, cols/32] E8M0) stacked into one lazy [cols, rows, experts] GGML_MXFP4 tensor.
+    GgufTensor mxfp4_expert_list(const std::vector<std::string> & modules) const;
     // The modules stacked along the rows (a sharded per-layer token embedding): built on read, gathered by row, warmed.
     GgufTensor q4_rows(const std::vector<std::string> & modules) const;
     // An affine 4-bit or stored matrix dequantised to `type` (BF16 / F32 / F16), rows [row0, row0 + nrows) (0: all).
@@ -77,6 +80,8 @@ public:
                       const BlockOrder & rows = {}) const;
     // tokenizer.json (or tiktoken.model fallback) + tokenizer_config.json (+ chat_template.jinja): GGUF tokenizer keys.
     void tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, const fitq::File * fitq = nullptr) const;
+    // Mistral tekken.json (v15 / Tekken BPE ranks + reserved special tokens): GGUF tokenizer keys (tiktoken_ranks=1).
+    void tekken_tokenizer(GgufFile & f, uint64_t vocab) const;
 
 private:
     struct ShardMaps;

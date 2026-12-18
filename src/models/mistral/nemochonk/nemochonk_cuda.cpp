@@ -1,0 +1,826 @@
+#include "nemochonk_cuda_impl.hpp"
+
+#include "device_free_cuda.hpp"
+#include "prefill_observer.hpp"
+#include "tp_comm.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+#include <utility>
+
+namespace tqllm {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+uint64_t elapsed_us(Clock::time_point a, Clock::time_point b) {
+    return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
+}
+
+}  // namespace
+
+void NemoChonkCuda::require_usable() const {
+    if (unusable)
+        throw std::runtime_error("nemochonk: engine unusable after stream drain or split shutdown failure");
+}
+
+void NemoChonkCuda::validate(const uint32_t * ids, uint32_t pos, size_t n) const {
+    require_usable();
+    if (pos > capacity || n > capacity - pos)
+        throw std::invalid_argument("nemochonk: tokens exceed context capacity");
+    if (pos && (!valid || pos != position))
+        throw std::invalid_argument("nemochonk: forward requires consecutive positions or restart at pos 0");
+    if (n && std::any_of(ids, ids + n, [&](uint32_t id) { return id >= vocab(); }))
+        throw std::invalid_argument("nemochonk: token ID outside vocabulary");
+}
+
+void NemoChonkCuda::synchronize() {
+    nemochonk_check(cudaGetLastError(), "launching CUDA kernels");
+    nemochonk_check(cudaStreamSynchronize(s()), "synchronizing CUDA stream");
+}
+
+void NemoChonkCuda::set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence) {
+    samp.temperature = temperature > 0.0f ? temperature : 0.0f;
+    samp.top_p = (top_p > 0.0f && top_p <= 1.0f) ? top_p : 1.0f;
+    samp.top_k = top_k > 0 ? top_k : 0;
+    samp.seed = seed;
+    samp.presence = presence > 0.0f ? presence : 0.0f;
+}
+
+void NemoChonkCuda::set_penalties(float repeat, float frequency) {
+    samp.repeat = repeat > 0.0f ? repeat : 1.0f;
+    samp.frequency = frequency > 0.0f ? frequency : 0.0f;
+}
+
+void NemoChonkCuda::set_continuation(int phase) {
+    if (phase == 2) {
+        if (continuation_phase != 2) {
+            const size_t r0 = generated.size() > size_t(kPresenceLastN) ? generated.size() - size_t(kPresenceLastN) : 0;
+            cont_recent.assign(generated.begin() + ptrdiff_t(r0), generated.end());
+        }
+        continuation_phase = 2;
+    } else {
+        continuation_phase = phase;
+        cont_recent.clear();
+    }
+}
+
+void NemoChonkCuda::drain_idle() {
+    if (unusable) return;
+    if (!mm_img_host.empty() && active_images.empty() && pending_images.empty()) {
+        mm_img_host.clear();
+        mm_img_host.shrink_to_fit();
+    }
+    if (bank && bank->refill_queued()) {
+        try {
+            (void)bank->drip_refill(size_t(64) << 20);
+        } catch (...) {
+            for (int l = 0; l < n_local_moe; ++l) {
+                try { bank->queue_refill(l, {}); } catch (...) {}
+            }
+        }
+    }
+    if (tp) return;  // multi-GPU ranks coordinate host-tier attachment during setup
+    fit_host_tier();
+}
+
+void NemoChonkCuda::set_prompt_images(const std::vector<PromptImage> & images) {
+    require_usable();
+    pending_images.clear();
+    if (images.empty()) {
+        if (active_images.empty() && !mm_img_host.empty()) {
+            mm_img_host.clear();
+            mm_img_host.shrink_to_fit();
+        }
+        return;
+    }
+    try {
+        std::vector<PromptImage> sorted = images;
+        std::sort(sorted.begin(), sorted.end(), [](const PromptImage & a, const PromptImage & b) {
+            return a.at < b.at;
+        });
+
+        // Symmetric validation across all ranks BEFORE any NCCL exchange.
+        uint64_t prev_end = 0;
+        size_t total_rows = 0;
+        for (const auto & im : sorted) {
+            if (im.nx <= 0 || im.ny <= 0)
+                throw std::invalid_argument("nemochonk: invalid prompt image dimensions");
+            const uint64_t count = uint64_t(im.nx) * uint64_t(im.ny);
+            if (count == 0 || count > uint64_t(capacity) || uint64_t(im.at) > uint64_t(capacity) - count)
+                throw std::invalid_argument("nemochonk: prompt image exceeds context capacity");
+            if (uint64_t(im.at) < prev_end)
+                throw std::invalid_argument("nemochonk: overlapping prompt images");
+            prev_end = uint64_t(im.at) + count;
+            total_rows += size_t(count);
+        }
+
+        const bool need_nccl_mtp = tp && mtp_enabled && tp->world() > 1;
+        const bool need_buf = (lo == 0) || (hi == cfg.n_layer && mtp.loaded);
+        if (lo == 0) {
+            for (const auto & im : sorted) {
+                if (!im.emb) {
+                    // On multi-GPU --mtp, peer ranks already passed validation and will wait on NCCL recv.
+                    if (need_nccl_mtp) {
+                        unusable = true;
+                        tp->shutdown();
+                    }
+                    throw std::invalid_argument("nemochonk: missing prompt image embeddings on rank 0");
+                }
+            }
+        }
+
+        const int H = cfg.hidden;
+        if (need_buf) {
+            mm_img_host.resize(total_rows * size_t(H));
+        }
+
+        std::vector<NemoChonkPendingImage> pending;
+        pending.reserve(sorted.size());
+        size_t row0 = 0;
+        for (const auto & im : sorted) {
+            const uint32_t count = uint32_t(uint64_t(im.nx) * uint64_t(im.ny));
+            if (lo == 0) {
+                nemochonk_check(cudaMemcpyAsync(mm_img_host.data() + row0 * size_t(H), im.emb,
+                                                size_t(count) * size_t(H) * sizeof(float),
+                                                cudaMemcpyDeviceToHost, s()),
+                                "copying prompt image embeddings to host");
+            }
+            pending.push_back({im.at, count, int32_t(im.nx), int32_t(im.ny), row0, im.key});
+            row0 += size_t(count);
+        }
+        if (lo == 0) synchronize();
+
+        if (need_nccl_mtp) {
+            const int last = tp->world() - 1;
+            if (tp->rank() == 0 || tp->rank() == last) {
+                for (size_t off = 0; off < total_rows; off += size_t(chunk)) {
+                    const size_t rows = std::min(size_t(chunk), total_rows - off);
+                    const size_t bytes = rows * size_t(H) * sizeof(float);
+                    float * host_ptr = mm_img_host.data() + off * size_t(H);
+                    if (tp->rank() == 0) {
+                        nemochonk_check(cudaMemcpyAsync(x_buf, host_ptr, bytes, cudaMemcpyHostToDevice, s()),
+                                        "staging prompt image slice for NCCL");
+                    }
+                    tp->group_begin();
+                    if (tp->rank() == 0) tp->send(x_buf, bytes, last, s());
+                    if (tp->rank() == last) tp->recv(x_buf, bytes, 0, s());
+                    tp->group_end();
+                    if (tp->rank() == last) {
+                        nemochonk_check(cudaMemcpyAsync(host_ptr, x_buf, bytes, cudaMemcpyDeviceToHost, s()),
+                                        "receiving prompt image slice from NCCL");
+                    }
+                    synchronize();
+                }
+            }
+            if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank during image transfer");
+        }
+        pending_images = std::move(pending);
+    } catch (const std::invalid_argument &) {
+        throw;
+    } catch (...) {
+        pending_images.clear();
+        if (active_images.empty() && !mm_img_host.empty()) {
+            mm_img_host.clear();
+            mm_img_host.shrink_to_fit();
+        }
+        if (tp) {
+            unusable = true;
+            tp->shutdown();
+        }
+        if (!drain_streams()) unusable = true;
+        throw;
+    }
+}
+
+int NemoChonkCuda::lend_device_memory(size_t bytes) {
+    if (!bytes || unusable) return 0;
+    synchronize();
+    if (device_free_bytes() >= bytes || !bank) return 0;
+    int lent = 0;
+    for (int l : bank->banks_lru()) {
+        if (device_free_bytes() >= bytes) break;
+        if (!bank->bank_ready(l)) continue;
+        vision_lent[l] = bank->hot_resident_experts(l);
+        if (l >= 0 && size_t(l) < moe_full_gen.size()) moe_full_gen[size_t(l)] = 0;
+        bank->queue_refill(l, {});
+        bank->release_bank(l);
+        ++lent;
+    }
+    return lent;
+}
+
+void NemoChonkCuda::return_device_memory() noexcept {
+    if (vision_lent.empty() || !bank || unusable) {
+        vision_lent.clear();
+        return;
+    }
+    try {
+        (void)cudaDeviceSynchronize();
+        for (const auto & kv : vision_lent) {
+            const int l = kv.first;
+            const auto & hot = kv.second;
+            if (!bank->bank_ready(l) && !hot.empty()) {
+                const size_t seed_n = std::min<size_t>(hot.size(), size_t(std::max(cfg.n_expert_used, 32)));
+                bank->prepare_for_compute(l, std::vector<int>(hot.begin(), hot.begin() + ptrdiff_t(seed_n)));
+                if (seed_n < hot.size()) {
+                    bank->queue_refill(l, std::vector<int>(hot.begin() + ptrdiff_t(seed_n), hot.end()));
+                }
+            }
+        }
+    } catch (...) {
+        // Remaining lent layers fall back to lazy rebuild on first use.
+    }
+    vision_lent.clear();
+}
+
+bool NemoChonkCuda::first_logits(std::vector<float> & out) const {
+    if (!first_logits_ready || !scores) return false;
+    out.resize(size_t(cfg.vocab));
+    if (cudaMemcpy(out.data(), scores, out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+        return false;
+    return mask_nonfinite_logits(out.data(), int(out.size()));
+}
+
+uint32_t NemoChonkCuda::step(uint32_t id, uint32_t pos, bool sample, float * capture) {
+    validate(&id, pos, 1);
+    if (pos == 0) clear_pending_verify();
+    else if (verify_pending.active)
+        throw std::logic_error("nemochonk: step() called with an uncommitted verify()");
+    pc_drop_all();
+    if (host_tier && !host_tier_fitted_once) fit_host_tier();
+    first_logits_ready = false;
+    return forward(&id, int(pos), 1, sample, capture, /*is_prefill=*/false, /*need_logits_on_rank0=*/true,
+                   /*client=*/false);
+}
+
+void NemoChonkCuda::verify(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next) {
+    if (!tokens || !next || n < 1 || n > kNemoChonkVerifyMax)
+        throw std::invalid_argument("nemochonk: verify requires 1.." + std::to_string(kNemoChonkVerifyMax) + " tokens");
+    validate(tokens, pos, size_t(n));
+    if (pos == 0) clear_pending_verify();
+    else if (verify_pending.active)
+        throw std::logic_error("nemochonk: verify() called before committing prior verify()");
+    pc_drop_all();
+    if (host_tier && !host_tier_fitted_once) fit_host_tier();
+    first_logits_ready = false;
+    forward_verify(tokens, int(pos), n, next, /*client=*/false);
+}
+
+void NemoChonkCuda::commit(int k) {
+    commit_verify(k);
+}
+
+bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t pos) {
+    auto staged_images = std::move(pending_images);
+    pending_images.clear();
+    active_images.clear();
+    validate(ids.data(), pos, ids.size());
+    if (pos == 0) clear_pending_verify();
+    else if (verify_pending.active)
+        throw std::logic_error("nemochonk: prefill_state() called with an uncommitted verify()");
+    for (const auto & im : staged_images) {
+        if (uint64_t(im.at) < uint64_t(pos) || uint64_t(im.at) + uint64_t(im.count) > uint64_t(pos) + uint64_t(ids.size()))
+            throw std::invalid_argument("nemochonk: prompt image spans outside prefill_state range");
+    }
+    pc_drop_all();
+    if (host_tier && !host_tier_fitted_once) fit_host_tier();
+    first_logits_ready = false;
+    active_images = std::move(staged_images);
+    try {
+        for (size_t i = 0; i < ids.size(); i += size_t(chunk)) {
+            if (!tp && prefill_cancelled()) {
+                active_images.clear();
+                mm_img_host.clear();
+                mm_img_host.shrink_to_fit();
+                valid = false;
+                throw PrefillCancelled();
+            }
+            const int n = int(std::min<size_t>(size_t(chunk), ids.size() - i));
+            (void)forward(ids.data() + i, int(pos + i), n, /*sample=*/false, nullptr, /*is_prefill=*/true,
+                          /*need_logits_on_rank0=*/false, /*client=*/false);
+            if ((!tp || tp->rank() == 0) && prefill_observer) {
+                try { prefill_observer(uint32_t(i + size_t(n)), uint32_t(ids.size()), 0); } catch (...) {}
+            }
+        }
+        active_images.clear();
+        if (!mm_img_host.empty()) {
+            mm_img_host.clear();
+            mm_img_host.shrink_to_fit();
+        }
+        return true;
+    } catch (...) {
+        active_images.clear();
+        if (!mm_img_host.empty()) {
+            mm_img_host.clear();
+            mm_img_host.shrink_to_fit();
+        }
+        throw;
+    }
+}
+
+void NemoChonkCuda::pc_drop_all() noexcept {
+    pc_seq.clear();
+    pc_imgs.clear();
+    pc_live = false;
+    mtp_live_ok = false;
+    mtp_pending_count = 0;
+    pc_snap.pos = 0;
+    pc_snap.mtp_valid = false;
+    pc_sys.pos = 0;
+    pc_sys.mtp_valid = false;
+    pc_anchor.pos = 0;
+    pc_anchor.mtp_valid = false;
+}
+
+void NemoChonkCuda::ensure_prefix_snap_buf(PrefixSnap & snap) {
+    if (!gdp_states.empty()) {
+        const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
+        const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
+        const size_t total = gdp_states.size() * (conv_elems + s_elems);
+        if (snap.gdp_elems < total) {
+            void * p = nullptr;
+            if (cudaMallocHost(&p, total * sizeof(float)) == cudaSuccess) {
+                snap.gdp_pinned.reset(p);
+                snap.gdp_fallback.clear();
+            } else {
+                (void)cudaGetLastError();
+                snap.gdp_pinned.reset();
+                snap.gdp_fallback.resize(total);
+            }
+            snap.gdp_elems = total;
+        }
+    }
+    if (mtp.loaded && !snap.mtp_h_ptr()) {
+        const size_t h_elems = size_t(cfg.hidden);
+        void * p = nullptr;
+        if (cudaMallocHost(&p, h_elems * sizeof(float)) == cudaSuccess) {
+            snap.mtp_h_pinned.reset(p);
+            snap.mtp_h_fallback.clear();
+        } else {
+            (void)cudaGetLastError();
+            snap.mtp_h_pinned.reset();
+            snap.mtp_h_fallback.resize(h_elems);
+        }
+    }
+}
+
+void NemoChonkCuda::save_prefix_snap(PrefixSnap & snap, uint32_t at_pos) {
+    ensure_prefix_snap_buf(snap);
+    if (!gdp_states.empty()) {
+        const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
+        const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
+        const size_t conv_b = conv_elems * sizeof(float);
+        const size_t s_b = s_elems * sizeof(float);
+        float * dst = snap.gdp_ptr();
+        for (const auto & gs : gdp_states) {
+            nemochonk_check(cudaMemcpyAsync(dst, gs.conv, conv_b, cudaMemcpyDeviceToHost, s()),
+                            "saving GDP conv prefix snapshot");
+            dst += conv_elems;
+            nemochonk_check(cudaMemcpyAsync(dst, gs.s, s_b, cudaMemcpyDeviceToHost, s()),
+                            "saving GDP state prefix snapshot");
+            dst += s_elems;
+        }
+    }
+    const bool mtp_ok = mtp_enabled && spec_draft_limit > 0;
+    if (mtp.loaded && mtp_ok) {
+        nemochonk_check(cudaMemcpyAsync(snap.mtp_h_ptr(), mtp.h_prev_last, size_t(cfg.hidden) * sizeof(float),
+                                        cudaMemcpyDeviceToHost, s()),
+                        "saving MTP prefix snapshot");
+    }
+    snap.pos = at_pos;
+    snap.mtp_valid = mtp_ok;
+}
+
+void NemoChonkCuda::restore_prefix_snap(const PrefixSnap & snap) {
+    if (!gdp_states.empty()) {
+        const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
+        const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
+        const size_t conv_b = conv_elems * sizeof(float);
+        const size_t s_b = s_elems * sizeof(float);
+        const float * src = snap.gdp_ptr();
+        for (auto & gs : gdp_states) {
+            nemochonk_check(cudaMemcpyAsync(gs.conv, src, conv_b, cudaMemcpyHostToDevice, s()),
+                            "restoring GDP conv prefix snapshot");
+            src += conv_elems;
+            nemochonk_check(cudaMemcpyAsync(gs.s, src, s_b, cudaMemcpyHostToDevice, s()),
+                            "restoring GDP state prefix snapshot");
+            src += s_elems;
+        }
+    }
+    if (mtp.loaded && spec_draft_limit > 0) {
+        nemochonk_check(cudaMemcpyAsync(mtp.h_prev_last, snap.mtp_h_ptr(), size_t(cfg.hidden) * sizeof(float),
+                                        cudaMemcpyHostToDevice, s()),
+                        "restoring MTP prefix snapshot");
+        mtp.kv_pos = int(snap.pos) - 1;
+        mtp.has_prev_h = true;
+        mtp.pending_toks.clear();
+    }
+}
+
+uint32_t NemoChonkCuda::compute_prefix_reuse(const std::vector<uint32_t> & prompt,
+                                             const std::vector<ImageSpanKey> & cur_imgs,
+                                             bool need_mtp) const {
+    if (!prompt_cache_on || unusable || verify_pending.active || pf_session.active) return 0;
+    if (prompt.size() <= 1 || prompt.size() > size_t(capacity) || pc_seq.empty()) return 0;
+    const bool live_ok = pc_live && valid && pc_seq.size() == size_t(position) && (!need_mtp || mtp_live_ok);
+    const uint32_t snap_p = (!need_mtp || pc_snap.mtp_valid) ? pc_snap.pos : 0u;
+    const uint32_t sys_p = (!need_mtp || pc_sys.mtp_valid) ? pc_sys.pos : 0u;
+    const uint32_t anchor_p = (!need_mtp || pc_anchor.mtp_valid) ? pc_anchor.pos : 0u;
+    return pc_shared_prefix(pc_seq, pc_imgs, live_ok, snap_p, sys_p, anchor_p, prompt, cur_imgs);
+}
+
+uint32_t NemoChonkCuda::prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const {
+    return slot == 0 ? compute_prefix_reuse(prompt, {}, mtp_enabled) : 0u;
+}
+
+uint32_t NemoChonkCuda::prefix_reuse(int slot, const std::vector<uint32_t> & prompt,
+                                     const std::vector<PromptImage> & images) const {
+    return slot == 0 ? compute_prefix_reuse(prompt, make_image_span_keys(images), mtp_enabled) : 0u;
+}
+
+void NemoChonkCuda::spec_abort(int) {
+    pf_session = PrefillSession{};
+    pending_images.clear();
+    active_images.clear();
+    mm_img_host.clear();
+    mm_img_host.shrink_to_fit();
+    pc_drop_all();
+    clear_pending_verify();
+    generated.clear();
+    cont_recent.clear();
+    continuation_phase = 0;
+    copy_idx.reset();
+    mtp.kv_pos = 0;
+    mtp.has_prev_h = false;
+    mtp.pending_toks.clear();
+    spec_steps = spec_drafted = spec_accepted = 0;
+    spec_reject_streak = 0;
+    first_logits_ready = false;
+    valid = false;
+}
+
+void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32_t limit, int drafts) {
+    auto staged_images = std::move(pending_images);
+    pending_images.clear();
+    active_images.clear();
+    if (ids.empty()) throw std::invalid_argument("nemochonk: empty prompt");
+    validate(ids.data(), 0, ids.size());
+    for (const auto & im : staged_images) {
+        if (uint64_t(im.at) + uint64_t(im.count) > uint64_t(ids.size())) {
+            throw std::invalid_argument("nemochonk: prompt image spans past end of prompt");
+        }
+    }
+    try {
+        if (host_tier && !host_tier_fitted_once) fit_host_tier();
+        clear_pending_verify();
+        active_images = std::move(staged_images);
+        std::vector<ImageSpanKey> cur_imgs;
+        cur_imgs.reserve(active_images.size());
+        for (const auto & im : active_images) {
+            cur_imgs.push_back({im.at, im.count, im.nx, im.ny, im.key});
+        }
+        spec_steps = spec_drafted = spec_accepted = 0;
+        spec_reject_streak = 0;
+        // MTP (when enabled) or SuffixCopy speculative drafting when drafts >= 0.
+        // Default MTP adapts between 1 and 4 tokens with confidence early-stop (override fixed depth with --draft-max N).
+        spec_draft_explicit = (drafts > 0);
+        const int def_draft = mtp_enabled ? std::min(4, kNemoChonkVerifyMax - 1) : 4;
+        spec_draft_limit = (drafts < 0) ? 0
+                         : (drafts == 0) ? def_draft
+                         : std::min(drafts, kNemoChonkVerifyMax - 1);
+        mtp_cur_depth = (mtp_enabled && !spec_draft_explicit)
+                            ? std::min(2, spec_draft_limit)
+                            : spec_draft_limit;
+        const bool need_mtp = mtp_enabled && spec_draft_limit > 0;
+
+        uint32_t resume = compute_prefix_reuse(ids, cur_imgs, need_mtp);
+        if (resume > 0) {
+            if (pc_live && valid && resume == uint32_t(pc_seq.size()) && (!need_mtp || mtp_live_ok)) {
+                if (need_mtp && mtp.loaded) mtp_catchup_for_live_resume(resume);
+            } else if (resume == pc_snap.pos && (!need_mtp || pc_snap.mtp_valid)) {
+                restore_prefix_snap(pc_snap);
+            } else if (resume == pc_anchor.pos && (!need_mtp || pc_anchor.mtp_valid)) {
+                restore_prefix_snap(pc_anchor);
+            } else if (resume == pc_sys.pos && (!need_mtp || pc_sys.mtp_valid)) {
+                restore_prefix_snap(pc_sys);
+            } else {
+                resume = 0;
+            }
+        }
+        if (pc_snap.pos > resume) {
+            pc_snap.pos = 0;
+            pc_snap.mtp_valid = false;
+        }
+        if (pc_anchor.pos > resume) {
+            pc_anchor.pos = 0;
+            pc_anchor.mtp_valid = false;
+        }
+        if (pc_sys.pos > resume) {
+            pc_sys.pos = 0;
+            pc_sys.mtp_valid = false;
+        }
+        if (resume == 0) {
+            pc_seq.clear();
+            pc_imgs.clear();
+            mtp.kv_pos = 0;
+            mtp.has_prev_h = false;
+            mtp.pending_toks.clear();
+            position = 0;
+        } else {
+            pc_seq.resize(resume);
+            pc_imgs = clip_image_spans(pc_imgs, resume);
+            position = resume;
+            valid = true;
+            if (!need_mtp) {
+                mtp.kv_pos = 0;
+                mtp.has_prev_h = false;
+                mtp.pending_toks.clear();
+            }
+            if (!tp || tp->rank() == 0) {
+                std::fprintf(stderr, "nemochonk: prompt cache: %u of %zu prompt tokens reused\n", resume, ids.size());
+            }
+        }
+        pc_live = false;
+        mtp_live_ok = false;
+        mtp_pending_count = 0;
+
+        auto inside_image = [&](size_t p) {
+            for (const auto & im : cur_imgs) {
+                if (uint64_t(im.at) < uint64_t(p) && uint64_t(p) < uint64_t(im.at) + uint64_t(im.count)) return true;
+            }
+            return false;
+        };
+        size_t sys_target = 0;
+        if (prompt_cache_on && tok_inst != ~0u) {
+            for (size_t i = 1; i < ids.size(); ++i) {
+                if (ids[i] == tok_inst) {
+                    if (i >= 256u && i > size_t(resume) && !inside_image(i)) sys_target = i;
+                    break;
+                }
+            }
+        }
+        size_t anchor_target = 0;
+        if (prompt_cache_on && tok_inst_end != ~0u) {
+            for (size_t i = ids.size(); i-- > 0;) {
+                if (ids[i] == tok_inst_end) {
+                    const size_t a = i + 1;
+                    if (a > 0 && a < ids.size()) {
+                        if (a <= size_t(resume)) {
+                            if (a == size_t(pc_snap.pos) && a != size_t(pc_anchor.pos) && a != size_t(pc_sys.pos)) {
+                                std::swap(pc_snap, pc_anchor);
+                                pc_snap.pos = 0;
+                                pc_snap.mtp_valid = false;
+                            }
+                        } else if (a != sys_target && !inside_image(a)) {
+                            anchor_target = a;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        copy_idx.reset();
+        if (!mtp_enabled && spec_draft_limit > 0) copy_idx.append(ids.data(), ids.size());
+
+        generated.clear();
+        first_logits_ready = false;
+        generation_limit = uint32_t(std::min<size_t>(size_t(limit), size_t(capacity) - ids.size() + 1u));
+        pf_session = PrefillSession{};
+        pf_session.active = true;
+        pf_session.prompt = ids;
+        pf_session.img_keys = std::move(cur_imgs);
+        pf_session.offset = size_t(resume);
+        pf_session.cached = size_t(resume);
+        pf_session.sys_target = sys_target;
+        pf_session.anchor_target = anchor_target;
+        pf_session.start = Clock::now();
+    } catch (...) {
+        fail();
+        throw;
+    }
+}
+
+bool NemoChonkCuda::spec_prefill_step() {
+    if (!pf_session.active) return false;
+    require_usable();
+    if (!tp && prefill_cancelled()) {
+        spec_abort(0);
+        throw PrefillCancelled();
+    }
+    try {
+        const size_t total = pf_session.prompt.size();
+        size_t end = std::min<size_t>(pf_session.offset + size_t(chunk), total);
+        if (pf_session.sys_target > pf_session.offset && pf_session.sys_target < end) end = pf_session.sys_target;
+        if (pf_session.anchor_target > pf_session.offset && pf_session.anchor_target < end) end = pf_session.anchor_target;
+        const int n = int(end - pf_session.offset);
+        const int pos = int(pf_session.offset);
+        const bool is_last = (end == total);
+
+        const uint32_t tok = forward(pf_session.prompt.data() + pf_session.offset, pos, n,
+                                     /*sample=*/is_last, nullptr, /*is_prefill=*/true,
+                                     /*need_logits_on_rank0=*/is_last, /*client=*/true,
+                                     /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0);
+        pf_session.offset = end;
+        if (end == pf_session.sys_target) save_prefix_snap(pc_sys, uint32_t(end));
+        if (end == pf_session.anchor_target) save_prefix_snap(pc_anchor, uint32_t(end));
+        if ((!tp || tp->rank() == 0) && prefill_observer) {
+            try { prefill_observer(uint32_t(pf_session.offset), uint32_t(total), uint32_t(pf_session.cached)); } catch (...) {}
+        }
+        if (!is_last) return true;
+
+        if (prompt_cache_on) {
+            save_prefix_snap(pc_snap, uint32_t(total));
+            pc_seq = pf_session.prompt;
+            pc_imgs = pf_session.img_keys;
+            pc_live = true;
+        }
+
+        pending_token = tok;
+        first_logits_ready = (scores != nullptr);
+        if (mtp_enabled && spec_draft_limit > 0) {
+            if (mtp.loaded) {
+                nemochonk_check(cudaMemcpyAsync(mtp.h_in, mtp.h_prev_last, size_t(cfg.hidden) * sizeof(float),
+                                                cudaMemcpyDeviceToDevice, s()), "staging initial MTP h_in");
+                mtp.pending_toks = {pending_token};
+            }
+            mtp_pending_count = 1;
+            mtp_live_ok = true;
+        }
+        if (generation_limit > 0 && (ignore_eos || pending_token != eos())) {
+            generated.push_back(pending_token);
+            if (!mtp_enabled && spec_draft_limit > 0) copy_idx.append(pending_token);
+        }
+        prefill_done = Clock::now();
+        prefill_us = elapsed_us(pf_session.start, prefill_done);
+        pf_session = PrefillSession{};
+        if (!active_images.empty()) {
+            active_images.clear();
+            if (!mm_img_host.empty()) {
+                mm_img_host.clear();
+                mm_img_host.shrink_to_fit();
+            }
+        }
+        if (first_token_hook) first_token_hook();
+        return false;
+    } catch (...) {
+        fail();
+        throw;
+    }
+}
+
+void NemoChonkCuda::spec_begin(const std::vector<uint32_t> & ids, uint32_t limit, int drafts) {
+    spec_prefill_begin(ids, limit, drafts);
+    while (spec_prefill_step()) {}
+}
+
+bool NemoChonkCuda::spec_advance() {
+    require_usable();
+    if (!valid) throw std::logic_error("nemochonk: spec_advance() called in invalid state");
+    first_logits_ready = false;
+    if (generated.empty() || generated.size() >= generation_limit || position >= capacity) return false;
+    if (!ignore_eos && pending_token == eos()) return false;
+
+    try {
+        const size_t rem_gen = size_t(generation_limit) - generated.size();
+        const size_t rem_ctx = size_t(capacity - position);
+        const int target_draft = (mtp_enabled && !spec_draft_explicit) ? mtp_cur_depth : spec_draft_limit;
+        const int max_draft = (target_draft > 0 && rem_gen > 1 && rem_ctx > 1)
+                                  ? int(std::min<size_t>({size_t(target_draft), rem_gen - 1, rem_ctx - 1}))
+                                  : 0;
+
+        std::vector<uint32_t> draft;
+        if (max_draft > 0) {
+            if (mtp_enabled) {
+                mtp_draft_tokens(max_draft, draft, /*client=*/true);
+            } else if (spec_reject_streak < 3) {
+                draft = copy_idx.propose(max_draft);
+                if (int(draft.size()) > max_draft) draft.resize(size_t(max_draft));
+            }
+        }
+
+        if (draft.empty()) {
+            const uint32_t fed_tok = pending_token;
+            const uint32_t next = forward(&fed_tok, int(position), 1, /*sample=*/true, nullptr,
+                                          /*is_prefill=*/false, /*need_logits_on_rank0=*/false, /*client=*/true);
+            if (pc_live) pc_seq.push_back(fed_tok);
+            ++spec_steps;
+            pending_token = next;
+            if (mtp_enabled && spec_draft_limit > 0) {
+                if (mtp_pending_count < kNemoChonkVerifyMax) {
+                    if (mtp.loaded) {
+                        const size_t cur_p = mtp.pending_toks.size();
+                        nemochonk_check(cudaMemcpyAsync(mtp.h_in + cur_p * size_t(cfg.hidden), mtp.h_prev_last,
+                                                        size_t(cfg.hidden) * sizeof(float),
+                                                        cudaMemcpyDeviceToDevice, s()), "staging single-step MTP h_in");
+                        mtp.pending_toks.push_back(next);
+                    }
+                    ++mtp_pending_count;
+                } else {
+                    if (mtp.loaded) mtp.pending_toks.clear();
+                    mtp_pending_count = 0;
+                    mtp_live_ok = false;
+                }
+            }
+            if (!ignore_eos && next == eos()) return false;
+            generated.push_back(next);
+            if (!mtp_enabled && spec_draft_limit > 0) copy_idx.append(next);
+            if (spec_reject_streak > 0) --spec_reject_streak;
+            return generated.size() < generation_limit && position < capacity;
+        }
+
+        // Multi-token MTP / SuffixCopy verify + exact GDP rollback on partial acceptance
+        std::vector<uint32_t> block;
+        block.reserve(1 + draft.size());
+        block.push_back(pending_token);
+        block.insert(block.end(), draft.begin(), draft.end());
+
+        std::vector<uint32_t> next_ids(block.size());
+        forward_verify(block.data(), int(position), int(block.size()), next_ids.data(), /*client=*/true);
+
+        int accepted = 0;
+        for (size_t i = 0; i < draft.size(); ++i) {
+            if (!ignore_eos && next_ids[i] == eos()) break;
+            if (next_ids[i] == draft[i]) ++accepted;
+            else break;
+        }
+        const int commit_k = 1 + accepted;
+        commit_verify(commit_k);
+        if (pc_live) pc_seq.insert(pc_seq.end(), block.begin(), block.begin() + commit_k);
+        if (mtp_enabled && spec_draft_limit > 0) {
+            if (mtp.loaded) mtp_record_verify_commit(next_ids.data(), accepted);
+            mtp_pending_count = commit_k;
+        }
+
+        ++spec_steps;
+        spec_drafted += uint64_t(draft.size());
+        spec_accepted += uint64_t(accepted);
+        spec_reject_streak = (accepted == 0) ? (spec_reject_streak + 1) : 0;
+        if (mtp_enabled && !spec_draft_explicit && spec_draft_limit >= 2) {
+            const int d_used = int(draft.size());
+            if (accepted == d_used && d_used == mtp_cur_depth) {
+                mtp_cur_depth = std::min(spec_draft_limit, mtp_cur_depth + 1);
+            } else if (accepted == 0 && spec_reject_streak >= 2) {
+                mtp_cur_depth = std::max(1, mtp_cur_depth - 1);
+            } else if (accepted + 2 <= d_used) {
+                mtp_cur_depth = std::max(2, mtp_cur_depth - 1);
+            }
+        }
+
+        bool hit_eos = false;
+        for (int i = 0; i < commit_k && generated.size() < generation_limit; ++i) {
+            const uint32_t tok = next_ids[size_t(i)];
+            pending_token = tok;
+            if (!ignore_eos && tok == eos()) {
+                hit_eos = true;
+                break;
+            }
+            generated.push_back(tok);
+            if (!mtp_enabled && spec_draft_limit > 0) copy_idx.append(tok);
+        }
+        return !hit_eos && generated.size() < generation_limit && position < capacity;
+    } catch (...) {
+        fail();
+        throw;
+    }
+}
+
+std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
+    if (stats) {
+        stats[0] = spec_steps;
+        stats[1] = spec_drafted;
+        stats[2] = spec_accepted;
+        stats[3] = elapsed_us(prefill_done, Clock::now());
+        stats[4] = prefill_us;
+    }
+    return generated;
+}
+
+std::vector<uint32_t> NemoChonkCuda::generate_spec(const std::vector<uint32_t> & ids, uint32_t limit,
+                                                   int drafts, uint64_t * stats) {
+    spec_begin(ids, limit, drafts);
+    while (spec_advance()) {}
+    return spec_finish(stats);
+}
+
+std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfig cfg, uint32_t context,
+                                              LayerRange range, std::shared_ptr<TpComm> comm,
+                                              size_t expert_budget, size_t keep_free,
+                                              size_t * planned_experts, size_t host_avail,
+                                              bool enable_mtp, bool prompt_cache) {
+    return std::make_unique<NemoChonkCuda>(g, std::move(cfg), context, range, std::move(comm),
+                                           expert_budget, keep_free, planned_experts, host_avail,
+                                           enable_mtp, prompt_cache);
+}
+
+void nemochonk_fit_host_tier(Engine & engine) {
+    if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) nc->fit_host_tier();
+}
+
+int nemochonk_bank_capacity(const Engine & engine, int layer) {
+    if (const auto * nc = dynamic_cast<const NemoChonkCuda *>(&engine)) return nc->bank_capacity_for_layer(layer);
+    return 0;
+}
+
+}  // namespace tqllm
