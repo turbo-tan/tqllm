@@ -527,7 +527,14 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // a thinking budget's phase 2 continues phase 1's own state (continuation_reuse), chat or not, cache on or off: it is
     // read as the last reply's state (live), and the slot's kept states (snapshot, grid) stay as phase 1 left them
     const int held = cur_imgs.empty() && S().model_ ? tqllm::flashnext::continuation_reuse(continuation_, S().held_, S().held_seq_, prompt) : 0;
+    if (continuation_ == 2) {
+        size_t d = 0; while (d < S().held_seq_.size() && d < prompt.size() && int64_t(S().held_seq_[d]) == int64_t(prompt[d])) ++d;
+        if (held) std::fprintf(stderr, "tqllm: thinking budget: the answer continues the thinking's state (%d of %zu prompt tokens held)\n", held, prompt.size());
+        else std::fprintf(stderr, "tqllm: thinking budget: the answer reads its prompt again (held %d of %zu tokens, the prompt matches %zu)\n",
+                          S().held_, S().held_seq_.size(), d);
+    }
     S().held_seq_.clear(); S().held_ = 0;
+    if (continuation_ == 1 && cur_imgs.empty()) S().held_seq_.assign(prompt.begin(), prompt.end());  // spec_finish adds the output
     const int held_snap = held ? S().snap_ : 0;  // phase 1's kept snapshot (prompt cache on), kept through phase 2
     // a chat prompt (turn chunks) resumes only at a kept message start, never from the last reply's own state (live_)
     const bool chat_prompt = turns() && turn_prompt(prompt, f_.cp->run.im_start);

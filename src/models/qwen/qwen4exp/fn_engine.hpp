@@ -325,14 +325,13 @@ public:
                          (unsigned long long) S().steps_, (unsigned long long) f_.cache->prefetched(), (unsigned long long) f_.cache->prefetch_used(),
                          (unsigned long long) s.pf_pending, (unsigned long long) s.pf_running, (unsigned long long) s.pf_waited_unread, (unsigned long long) s.pf_skipped);
         }
-        // thinking budget phase 1: its state (prompt ++ output, the last token not yet read) stays for phase 2
-        S().held_seq_.clear(); S().held_ = 0;
-        if (continuation_ == 1 && S().model_ && !S().out_.empty() && S().ctx_.size() >= S().plen_) {
-            S().held_seq_.assign(S().ctx_.begin(), S().ctx_.begin() + long(S().plen_));
+        // thinking budget phase 1: its state (its prompt, kept by spec_begin, ++ output; the last token not yet read) stays
+        // for phase 2
+        if (continuation_ == 1 && S().model_ && !S().out_.empty() && !S().held_seq_.empty() && S().held_seq_.size() == S().plen_) {
             S().held_seq_.insert(S().held_seq_.end(), S().out_.begin(), S().out_.end());
             S().held_ = S().model_->position + 1 == int(S().held_seq_.size()) ? S().model_->position : 0;
-            if (!S().held_) S().held_seq_.clear();
         }
+        if (!S().held_) S().held_seq_.clear();
         if (!caching()) {
             S().live_ = S().snap_ = 0;
             S().seq_.clear();
