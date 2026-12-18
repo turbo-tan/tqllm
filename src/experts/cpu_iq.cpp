@@ -412,17 +412,54 @@ void scalar_chunk(uint32_t type, const uint8_t * W, const uint8_t * aux, int col
 
 #ifdef TQ_IQ_X86
 
-// 8 KiB L1-resident sign-bit XOR masks: lane j is 0x80000000 when bit j of mask is set, else 0.
-alignas(32) constexpr std::array<std::array<uint32_t, 8>, 256> kSignMask8 = [] {
-    std::array<std::array<uint32_t, 8>, 256> t{};
-    for (int sg = 0; sg < 256; ++sg)
+// 32-byte-aligned FP32 grid LUTs + sign XOR masks (L1D-resident) so AVX2 inner loops decode 8 weights in
+// 2 instructions (vmovaps + vxorps [mem]) instead of vmovq + vpmovzxbd + vcvtdq2ps + sign-table + shift.
+struct alignas(16) Float4 { float v[4]; };
+struct alignas(32) Float8 { float v[8]; };
+struct alignas(32) Mask8  { uint32_t v[8]; };
+
+const std::array<Mask8, 256> kSignMask8 = [] {
+    std::array<Mask8, 256> t{};
+    for (size_t sg = 0; sg < 256; ++sg)
         for (int j = 0; j < 8; ++j)
-            t[size_t(sg)][size_t(j)] = ((sg >> j) & 1) ? 0x80000000u : 0u;
+            t[sg].v[j] = ((sg >> j) & 1u) ? 0x80000000u : 0u;
     return t;
 }();
 
+// 4 KiB direct 7-bit sign-index -> AVX2 sign-flip mask (eliminates kSignsIq2Xs indirection in IQ2_XXS/IQ2_XS/IQ3_XXS).
+const std::array<Mask8, 128> kSignMaskIq2Xs = [] {
+    std::array<Mask8, 128> t{};
+    for (size_t i = 0; i < 128; ++i) t[i] = kSignMask8[kSignsIq2Xs[i]];
+    return t;
+}();
+
+template <class Vec, class T, size_t N>
+std::array<Vec, N> make_grid_f32(const T (&src)[N]) {
+    constexpr int lanes = int(sizeof(Vec) / sizeof(float));
+    std::array<Vec, N> t{};
+    for (size_t i = 0; i < N; ++i) {
+        const T g = src[i];
+        for (int j = 0; j < lanes; ++j) t[i].v[j] = float((g >> (8 * j)) & 0xFFu);
+    }
+    return t;
+}
+
+const auto kIq2XxsGridF32 = make_grid_f32<Float8>(kIq2XxsGrid);
+const auto kIq2XsGridF32  = make_grid_f32<Float8>(kIq2XsGrid);
+const auto kIq2SGridF32   = make_grid_f32<Float8>(kIq2SGrid);
+const auto kIq3XxsGridF32 = make_grid_f32<Float4>(kIq3XxsGrid);
+const auto kIq3SGridF32   = make_grid_f32<Float4>(kIq3SGrid);
+
 __attribute__((target("avx2,fma,f16c"), always_inline))
 inline float h2f_avx2(const uint8_t * p) { return _cvtsh_ss(rd16(p)); }
+
+__attribute__((target("avx2,fma,f16c"), always_inline))
+inline float iq1m_decode_d_avx2(const uint8_t * ap, uint16_t sc[4]) {
+    sc[0] = rd16(ap + 16); sc[1] = rd16(ap + 18); sc[2] = rd16(ap + 20); sc[3] = rd16(ap + 22);
+    const uint16_t u = uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) |
+                                ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
+    return _cvtsh_ss(u);
+}
 
 __attribute__((target("avx2,fma,f16c"), always_inline))
 inline float hsum256_ps(__m256 v) {
@@ -434,21 +471,34 @@ inline float hsum256_ps(__m256 v) {
     return _mm_cvtss_f32(lo);
 }
 
-template <int N>
 __attribute__((target("avx2,fma,f16c"), always_inline))
-inline void dot8_u8_signed_avx2(uint64_t g, uint8_t sg, const float * const * x, int col, __m256 (&sub)[N]) {
-    const __m256 w = _mm256_xor_ps(
-        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(int64_t(g)))),
-        _mm256_castsi256_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(kSignMask8[sg].data()))));
-    for (int t = 0; t < N; ++t) sub[t] = _mm256_fmadd_ps(w, _mm256_loadu_ps(x[t] + col), sub[t]);
+inline __m256 xor_sign8_avx2(__m256 mag, uint8_t sg) {
+    return _mm256_xor_ps(mag, _mm256_castsi256_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(kSignMask8[sg].v))));
 }
 
-template <int N>
 __attribute__((target("avx2,fma,f16c"), always_inline))
-inline void dot8_i8_delta_avx2(uint64_t g, __m256 vdelta, const float * const * x, int col, __m256 (&sub)[N]) {
-    const __m256 w = _mm256_add_ps(
-        _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_cvtsi64_si128(int64_t(g)))), vdelta);
-    for (int t = 0; t < N; ++t) sub[t] = _mm256_fmadd_ps(w, _mm256_loadu_ps(x[t] + col), sub[t]);
+inline __m256 xor_sign7_avx2(__m256 mag, uint32_t sidx) {
+    return _mm256_xor_ps(mag, _mm256_castsi256_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(kSignMaskIq2Xs[sidx].v))));
+}
+
+__attribute__((target("avx2,fma,f16c"), always_inline))
+inline __m256 load_i8_f32_avx2(const uint64_t * ptr) {
+    return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(ptr))));
+}
+
+__attribute__((target("avx2,fma,f16c"), always_inline))
+inline __m256 load_iq3_f32_avx2(const Float4 * grid, uint32_t i0, uint32_t i1) {
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_load_ps(grid[i0].v)), _mm_load_ps(grid[i1].v), 1);
+}
+
+template <int N, bool First = false>
+__attribute__((target("avx2,fma,f16c"), always_inline))
+inline void dot8_w_avx2(__m256 w, const float * const * x, int col, __m256 (&sub)[N]) {
+    if constexpr (First) {
+        for (int t = 0; t < N; ++t) sub[t] = _mm256_mul_ps(w, _mm256_loadu_ps(x[t] + col));
+    } else {
+        for (int t = 0; t < N; ++t) sub[t] = _mm256_fmadd_ps(w, _mm256_loadu_ps(x[t] + col), sub[t]);
+    }
 }
 
 template <int N>
@@ -474,24 +524,63 @@ __attribute__((target("avx2,fma,f16c")))
 void iq2xxs_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                  const float * const * x, int r0, int r1, float * const * y) {
     const int nb = cols / 256;
-    for (int r = r0; r < r1; ++r) {
-        const uint8_t * rw = W + int64_t(r) * nb * 64;
-        const uint8_t * ra = aux + int64_t(r) * nb * 4;
+    const int64_t rb = int64_t(nb) * 64;
+    const int64_t ab = int64_t(nb) * 4;
+    const Float8 * grid = kIq2XxsGridF32.data();
+    int r = r0;
+    if constexpr (N == 1) {
+        const float * x0 = x[0];
+        float * y0 = y[0];
+        for (; r + 2 <= r1; r += 2) {
+            const uint8_t * rw0 = W + int64_t(r + 0) * rb, * ra0 = aux + int64_t(r + 0) * ab;
+            const uint8_t * rw1 = W + int64_t(r + 1) * rb, * ra1 = aux + int64_t(r + 1) * ab;
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t * wb0 = rw0 + int64_t(b) * 64, * wb1 = rw1 + int64_t(b) * 64;
+                const float d0 = h2f_avx2(ra0 + int64_t(b) * 4) * 0.25f;
+                const float d1 = h2f_avx2(ra1 + int64_t(b) * 4) * 0.25f;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint32_t a0_0 = rd32(wb0 + ib * 8), a1_0 = rd32(wb0 + ib * 8 + 4);
+                    const uint32_t a0_1 = rd32(wb1 + ib * 8), a1_1 = rd32(wb1 + ib * 8 + 4);
+                    const float * xb = x0 + b * 256 + ib * 32;
+                    __m256 s0, s1;
+                    {
+                        const __m256 xv = _mm256_loadu_ps(xb);
+                        s0 = _mm256_mul_ps(xor_sign7_avx2(_mm256_load_ps(grid[a0_0 & 0xFFu].v), a1_0 & 127u), xv);
+                        s1 = _mm256_mul_ps(xor_sign7_avx2(_mm256_load_ps(grid[a0_1 & 0xFFu].v), a1_1 & 127u), xv);
+                    }
+                    for (int l = 1; l < 4; ++l) {
+                        const __m256 xv = _mm256_loadu_ps(xb + l * 8);
+                        s0 = _mm256_fmadd_ps(xor_sign7_avx2(_mm256_load_ps(grid[(a0_0 >> (8 * l)) & 0xFFu].v), (a1_0 >> (7 * l)) & 127u), xv, s0);
+                        s1 = _mm256_fmadd_ps(xor_sign7_avx2(_mm256_load_ps(grid[(a0_1 >> (8 * l)) & 0xFFu].v), (a1_1 >> (7 * l)) & 127u), xv, s1);
+                    }
+                    acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * (0.5f + float(a1_0 >> 28))), s0, acc0);
+                    acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * (0.5f + float(a1_1 >> 28))), s1, acc1);
+                }
+            }
+            y0[r - r0 + 0] = hsum256_ps(acc0);
+            y0[r - r0 + 1] = hsum256_ps(acc1);
+        }
+    }
+    for (; r < r1; ++r) {
+        const uint8_t * rw = W + int64_t(r) * rb;
+        const uint8_t * ra = aux + int64_t(r) * ab;
         __m256 acc[N];
         for (int t = 0; t < N; ++t) acc[t] = _mm256_setzero_ps();
         for (int b = 0; b < nb; ++b) {
             const uint8_t * wb = rw + int64_t(b) * 64;
-            const float d = h2f_avx2(ra + int64_t(b) * 4);
+            const float d = h2f_avx2(ra + int64_t(b) * 4) * 0.25f;
             for (int ib = 0; ib < 8; ++ib) {
                 const uint32_t a0 = rd32(wb + ib * 8);
                 const uint32_t a1 = rd32(wb + ib * 8 + 4);
-                const float db = d * (0.5f + float(a1 >> 28)) * 0.25f;
+                const float db = d * (0.5f + float(a1 >> 28));
                 __m256 sub[N];
-                for (int t = 0; t < N; ++t) sub[t] = _mm256_setzero_ps();
-                for (int l = 0; l < 4; ++l) {
-                    dot8_u8_signed_avx2<N>(kIq2XxsGrid[(a0 >> (8 * l)) & 0xFFu],
-                                           kSignsIq2Xs[(a1 >> (7 * l)) & 127u],
-                                           x, b * 256 + ib * 32 + l * 8, sub);
+                dot8_w_avx2<N, true>(xor_sign7_avx2(_mm256_load_ps(grid[a0 & 0xFFu].v), a1 & 127u),
+                                     x, b * 256 + ib * 32, sub);
+                for (int l = 1; l < 4; ++l) {
+                    dot8_w_avx2<N>(xor_sign7_avx2(_mm256_load_ps(grid[(a0 >> (8 * l)) & 0xFFu].v),
+                                                  (a1 >> (7 * l)) & 127u),
+                                   x, b * 256 + ib * 32 + l * 8, sub);
                 }
                 flush_sub<N>(acc, sub, db);
             }
@@ -505,28 +594,65 @@ __attribute__((target("avx2,fma,f16c")))
 void iq2xs_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                 const float * const * x, int r0, int r1, float * const * y) {
     const int nb = cols / 256;
-    for (int r = r0; r < r1; ++r) {
-        const uint8_t * rw = W + int64_t(r) * nb * 64;
-        const uint8_t * ra = aux + int64_t(r) * nb * 12;
+    const int64_t rb = int64_t(nb) * 64;
+    const int64_t ab = int64_t(nb) * 12;
+    const Float8 * grid = kIq2XsGridF32.data();
+    int r = r0;
+    if constexpr (N == 1) {
+        const float * x0 = x[0];
+        float * y0 = y[0];
+        for (; r + 2 <= r1; r += 2) {
+            const uint8_t * rw0 = W + int64_t(r + 0) * rb, * ra0 = aux + int64_t(r + 0) * ab;
+            const uint8_t * rw1 = W + int64_t(r + 1) * rb, * ra1 = aux + int64_t(r + 1) * ab;
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t * wb0 = rw0 + int64_t(b) * 64, * ap0 = ra0 + int64_t(b) * 12;
+                const uint8_t * wb1 = rw1 + int64_t(b) * 64, * ap1 = ra1 + int64_t(b) * 12;
+                const float d0 = h2f_avx2(ap0) * 0.25f, d1 = h2f_avx2(ap1) * 0.25f;
+                const uint8_t * sc0 = ap0 + 4, * sc1 = ap1 + 4;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const float * xb = x0 + b * 256 + ib * 32;
+                    for (int h = 0; h < 2; ++h) {
+                        const int li0 = h * 2, li1 = h * 2 + 1;
+                        const uint16_t qa0 = rd16(wb0 + ib * 8 + li0 * 2), qb0 = rd16(wb0 + ib * 8 + li1 * 2);
+                        const uint16_t qa1 = rd16(wb1 + ib * 8 + li0 * 2), qb1 = rd16(wb1 + ib * 8 + li1 * 2);
+                        const __m256 xva = _mm256_loadu_ps(xb + li0 * 8);
+                        __m256 s0 = _mm256_mul_ps(xor_sign7_avx2(_mm256_load_ps(grid[qa0 & 511u].v), qa0 >> 9), xva);
+                        __m256 s1 = _mm256_mul_ps(xor_sign7_avx2(_mm256_load_ps(grid[qa1 & 511u].v), qa1 >> 9), xva);
+                        const __m256 xvb = _mm256_loadu_ps(xb + li1 * 8);
+                        s0 = _mm256_fmadd_ps(xor_sign7_avx2(_mm256_load_ps(grid[qb0 & 511u].v), qb0 >> 9), xvb, s0);
+                        s1 = _mm256_fmadd_ps(xor_sign7_avx2(_mm256_load_ps(grid[qb1 & 511u].v), qb1 >> 9), xvb, s1);
+                        const int sh = h * 4;
+                        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * (0.5f + float((sc0[ib] >> sh) & 0xFu))), s0, acc0);
+                        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * (0.5f + float((sc1[ib] >> sh) & 0xFu))), s1, acc1);
+                    }
+                }
+            }
+            y0[r - r0 + 0] = hsum256_ps(acc0);
+            y0[r - r0 + 1] = hsum256_ps(acc1);
+        }
+    }
+    for (; r < r1; ++r) {
+        const uint8_t * rw = W + int64_t(r) * rb;
+        const uint8_t * ra = aux + int64_t(r) * ab;
         __m256 acc[N];
         for (int t = 0; t < N; ++t) acc[t] = _mm256_setzero_ps();
         for (int b = 0; b < nb; ++b) {
             const uint8_t * wb = rw + int64_t(b) * 64;
             const uint8_t * ap = ra + int64_t(b) * 12;
-            const float d = h2f_avx2(ap);
+            const float d = h2f_avx2(ap) * 0.25f;
             const uint8_t * sc = ap + 4;
             for (int ib = 0; ib < 8; ++ib) {
-                const float db[2] = {d * (0.5f + float(sc[ib] & 0xFu)) * 0.25f,
-                                     d * (0.5f + float(sc[ib] >> 4)) * 0.25f};
+                const float db[2] = {d * (0.5f + float(sc[ib] & 0xFu)),
+                                     d * (0.5f + float(sc[ib] >> 4))};
                 for (int h = 0; h < 2; ++h) {
+                    const uint16_t qa = rd16(wb + ib * 8 + (h * 2) * 2);
+                    const uint16_t qb = rd16(wb + ib * 8 + (h * 2 + 1) * 2);
                     __m256 sub[N];
-                    for (int t = 0; t < N; ++t) sub[t] = _mm256_setzero_ps();
-                    for (int l = 0; l < 2; ++l) {
-                        const int li = h * 2 + l;
-                        const uint16_t q = rd16(wb + ib * 8 + li * 2);
-                        dot8_u8_signed_avx2<N>(kIq2XsGrid[q & 511u], kSignsIq2Xs[q >> 9],
-                                               x, b * 256 + ib * 32 + li * 8, sub);
-                    }
+                    dot8_w_avx2<N, true>(xor_sign7_avx2(_mm256_load_ps(grid[qa & 511u].v), qa >> 9),
+                                         x, b * 256 + ib * 32 + (h * 2) * 8, sub);
+                    dot8_w_avx2<N>(xor_sign7_avx2(_mm256_load_ps(grid[qb & 511u].v), qb >> 9),
+                                   x, b * 256 + ib * 32 + (h * 2 + 1) * 8, sub);
                     flush_sub<N>(acc, sub, db[h]);
                 }
             }
@@ -540,30 +666,71 @@ __attribute__((target("avx2,fma,f16c")))
 void iq2s_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                const float * const * x, int r0, int r1, float * const * y) {
     const int nb = cols / 256;
-    for (int r = r0; r < r1; ++r) {
-        const uint8_t * rw = W + int64_t(r) * nb * 64;
-        const uint8_t * ra = aux + int64_t(r) * nb * 20;
+    const int64_t rb = int64_t(nb) * 64;
+    const int64_t ab = int64_t(nb) * 20;
+    const Float8 * grid = kIq2SGridF32.data();
+    int r = r0;
+    if constexpr (N == 1) {
+        const float * x0 = x[0];
+        float * y0 = y[0];
+        for (; r + 2 <= r1; r += 2) {
+            const uint8_t * rw0 = W + int64_t(r + 0) * rb, * ra0 = aux + int64_t(r + 0) * ab;
+            const uint8_t * rw1 = W + int64_t(r + 1) * rb, * ra1 = aux + int64_t(r + 1) * ab;
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t * wb0 = rw0 + int64_t(b) * 64, * ap0 = ra0 + int64_t(b) * 20;
+                const uint8_t * wb1 = rw1 + int64_t(b) * 64, * ap1 = ra1 + int64_t(b) * 20;
+                const float d0 = h2f_avx2(ap0) * 0.25f, d1 = h2f_avx2(ap1) * 0.25f;
+                const uint8_t * qh0 = ap0 + 2, * sc0 = ap0 + 10;
+                const uint8_t * qh1 = ap1 + 2, * sc1 = ap1 + 10;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint32_t qhb0 = qh0[ib], qhb1 = qh1[ib];
+                    const uint8_t * qs0 = wb0 + ib * 8, * qs1 = wb1 + ib * 8;
+                    const float * xb = x0 + b * 256 + ib * 32;
+                    for (int h = 0; h < 2; ++h) {
+                        const int li0 = h * 2, li1 = h * 2 + 1;
+                        const int s_a = 8 - 2 * li0, s_b = 8 - 2 * li1;
+                        const __m256 xva = _mm256_loadu_ps(xb + li0 * 8);
+                        __m256 s0 = _mm256_mul_ps(xor_sign8_avx2(_mm256_load_ps(grid[qs0[li0] | ((qhb0 << s_a) & 0x300u)].v), qs0[4 + li0]), xva);
+                        __m256 s1 = _mm256_mul_ps(xor_sign8_avx2(_mm256_load_ps(grid[qs1[li0] | ((qhb1 << s_a) & 0x300u)].v), qs1[4 + li0]), xva);
+                        const __m256 xvb = _mm256_loadu_ps(xb + li1 * 8);
+                        s0 = _mm256_fmadd_ps(xor_sign8_avx2(_mm256_load_ps(grid[qs0[li1] | ((qhb0 << s_b) & 0x300u)].v), qs0[4 + li1]), xvb, s0);
+                        s1 = _mm256_fmadd_ps(xor_sign8_avx2(_mm256_load_ps(grid[qs1[li1] | ((qhb1 << s_b) & 0x300u)].v), qs1[4 + li1]), xvb, s1);
+                        const int sh = h * 4;
+                        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * (0.5f + float((sc0[ib] >> sh) & 0xFu))), s0, acc0);
+                        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * (0.5f + float((sc1[ib] >> sh) & 0xFu))), s1, acc1);
+                    }
+                }
+            }
+            y0[r - r0 + 0] = hsum256_ps(acc0);
+            y0[r - r0 + 1] = hsum256_ps(acc1);
+        }
+    }
+    for (; r < r1; ++r) {
+        const uint8_t * rw = W + int64_t(r) * rb;
+        const uint8_t * ra = aux + int64_t(r) * ab;
         __m256 acc[N];
         for (int t = 0; t < N; ++t) acc[t] = _mm256_setzero_ps();
         for (int b = 0; b < nb; ++b) {
             const uint8_t * wb = rw + int64_t(b) * 64;
             const uint8_t * ap = ra + int64_t(b) * 20;
-            const float d = h2f_avx2(ap);
+            const float d = h2f_avx2(ap) * 0.25f;
             const uint8_t * qh = ap + 2, * sc = ap + 10;
             for (int ib = 0; ib < 8; ++ib) {
-                const float db[2] = {d * (0.5f + float(sc[ib] & 0xFu)) * 0.25f,
-                                     d * (0.5f + float(sc[ib] >> 4)) * 0.25f};
+                const float db[2] = {d * (0.5f + float(sc[ib] & 0xFu)),
+                                     d * (0.5f + float(sc[ib] >> 4))};
                 const uint32_t qhb = qh[ib];
                 const uint8_t * qs = wb + ib * 8;
                 const uint8_t * sg = qs + 4;
                 for (int h = 0; h < 2; ++h) {
+                    const int li0 = h * 2, li1 = h * 2 + 1;
+                    const uint32_t i0 = qs[li0] | ((qhb << (8 - 2 * li0)) & 0x300u);
+                    const uint32_t i1 = qs[li1] | ((qhb << (8 - 2 * li1)) & 0x300u);
                     __m256 sub[N];
-                    for (int t = 0; t < N; ++t) sub[t] = _mm256_setzero_ps();
-                    for (int l = 0; l < 2; ++l) {
-                        const int li = h * 2 + l;
-                        const uint32_t idx = qs[li] | ((qhb << (8 - 2 * li)) & 0x300u);
-                        dot8_u8_signed_avx2<N>(kIq2SGrid[idx], sg[li], x, b * 256 + ib * 32 + li * 8, sub);
-                    }
+                    dot8_w_avx2<N, true>(xor_sign8_avx2(_mm256_load_ps(grid[i0].v), sg[li0]),
+                                         x, b * 256 + ib * 32 + li0 * 8, sub);
+                    dot8_w_avx2<N>(xor_sign8_avx2(_mm256_load_ps(grid[i1].v), sg[li1]),
+                                   x, b * 256 + ib * 32 + li1 * 8, sub);
                     flush_sub<N>(acc, sub, db[h]);
                 }
             }
@@ -577,25 +744,63 @@ __attribute__((target("avx2,fma,f16c")))
 void iq3xxs_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                  const float * const * x, int r0, int r1, float * const * y) {
     const int nb = cols / 256;
-    for (int r = r0; r < r1; ++r) {
-        const uint8_t * rw = W + int64_t(r) * nb * 96;
-        const uint8_t * ra = aux + int64_t(r) * nb * 4;
+    const int64_t rb = int64_t(nb) * 96;
+    const int64_t ab = int64_t(nb) * 4;
+    const Float4 * grid = kIq3XxsGridF32.data();
+    int r = r0;
+    if constexpr (N == 1) {
+        const float * x0 = x[0];
+        float * y0 = y[0];
+        for (; r + 2 <= r1; r += 2) {
+            const uint8_t * rw0 = W + int64_t(r + 0) * rb, * ra0 = aux + int64_t(r + 0) * ab;
+            const uint8_t * rw1 = W + int64_t(r + 1) * rb, * ra1 = aux + int64_t(r + 1) * ab;
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t * wb0 = rw0 + int64_t(b) * 96, * wb1 = rw1 + int64_t(b) * 96;
+                const float d0 = h2f_avx2(ra0 + int64_t(b) * 4) * 0.5f;
+                const float d1 = h2f_avx2(ra1 + int64_t(b) * 4) * 0.5f;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint8_t * qs0 = wb0 + ib * 12, * qs1 = wb1 + ib * 12;
+                    const uint32_t a0 = rd32(qs0 + 8), a1 = rd32(qs1 + 8);
+                    const float * xb = x0 + b * 256 + ib * 32;
+                    __m256 s0, s1;
+                    {
+                        const __m256 xv = _mm256_loadu_ps(xb);
+                        s0 = _mm256_mul_ps(xor_sign7_avx2(load_iq3_f32_avx2(grid, qs0[0], qs0[1]), a0 & 127u), xv);
+                        s1 = _mm256_mul_ps(xor_sign7_avx2(load_iq3_f32_avx2(grid, qs1[0], qs1[1]), a1 & 127u), xv);
+                    }
+                    for (int l = 1; l < 4; ++l) {
+                        const __m256 xv = _mm256_loadu_ps(xb + l * 8);
+                        s0 = _mm256_fmadd_ps(xor_sign7_avx2(load_iq3_f32_avx2(grid, qs0[2 * l], qs0[2 * l + 1]), (a0 >> (7 * l)) & 127u), xv, s0);
+                        s1 = _mm256_fmadd_ps(xor_sign7_avx2(load_iq3_f32_avx2(grid, qs1[2 * l], qs1[2 * l + 1]), (a1 >> (7 * l)) & 127u), xv, s1);
+                    }
+                    acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * (0.5f + float(a0 >> 28))), s0, acc0);
+                    acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * (0.5f + float(a1 >> 28))), s1, acc1);
+                }
+            }
+            y0[r - r0 + 0] = hsum256_ps(acc0);
+            y0[r - r0 + 1] = hsum256_ps(acc1);
+        }
+    }
+    for (; r < r1; ++r) {
+        const uint8_t * rw = W + int64_t(r) * rb;
+        const uint8_t * ra = aux + int64_t(r) * ab;
         __m256 acc[N];
         for (int t = 0; t < N; ++t) acc[t] = _mm256_setzero_ps();
         for (int b = 0; b < nb; ++b) {
             const uint8_t * wb = rw + int64_t(b) * 96;
-            const float d = h2f_avx2(ra + int64_t(b) * 4);
+            const float d = h2f_avx2(ra + int64_t(b) * 4) * 0.5f;
             for (int ib = 0; ib < 8; ++ib) {
                 const uint8_t * qs = wb + ib * 12;
                 const uint32_t a = rd32(qs + 8);
-                const float db = d * (0.5f + float(a >> 28)) * 0.5f;
+                const float db = d * (0.5f + float(a >> 28));
                 __m256 sub[N];
-                for (int t = 0; t < N; ++t) sub[t] = _mm256_setzero_ps();
-                for (int l = 0; l < 4; ++l) {
-                    const uint64_t g = uint64_t(kIq3XxsGrid[qs[2 * l]]) |
-                                       (uint64_t(kIq3XxsGrid[qs[2 * l + 1]]) << 32);
-                    dot8_u8_signed_avx2<N>(g, kSignsIq2Xs[(a >> (7 * l)) & 127u],
-                                           x, b * 256 + ib * 32 + l * 8, sub);
+                dot8_w_avx2<N, true>(xor_sign7_avx2(load_iq3_f32_avx2(grid, qs[0], qs[1]), a & 127u),
+                                     x, b * 256 + ib * 32, sub);
+                for (int l = 1; l < 4; ++l) {
+                    dot8_w_avx2<N>(xor_sign7_avx2(load_iq3_f32_avx2(grid, qs[2 * l], qs[2 * l + 1]),
+                                                  (a >> (7 * l)) & 127u),
+                                   x, b * 256 + ib * 32 + l * 8, sub);
                 }
                 flush_sub<N>(acc, sub, db);
             }
@@ -609,9 +814,51 @@ __attribute__((target("avx2,fma,f16c")))
 void iq3s_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                const float * const * x, int r0, int r1, float * const * y) {
     const int nb = cols / 256;
-    for (int r = r0; r < r1; ++r) {
-        const uint8_t * rw = W + int64_t(r) * nb * 96;
-        const uint8_t * ra = aux + int64_t(r) * nb * 16;
+    const int64_t rb = int64_t(nb) * 96;
+    const int64_t ab = int64_t(nb) * 16;
+    const Float4 * grid = kIq3SGridF32.data();
+    int r = r0;
+    if constexpr (N == 1) {
+        const float * x0 = x[0];
+        float * y0 = y[0];
+        for (; r + 2 <= r1; r += 2) {
+            const uint8_t * rw0 = W + int64_t(r + 0) * rb, * ra0 = aux + int64_t(r + 0) * ab;
+            const uint8_t * rw1 = W + int64_t(r + 1) * rb, * ra1 = aux + int64_t(r + 1) * ab;
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t * wb0 = rw0 + int64_t(b) * 96, * ap0 = ra0 + int64_t(b) * 16;
+                const uint8_t * wb1 = rw1 + int64_t(b) * 96, * ap1 = ra1 + int64_t(b) * 16;
+                const float d0 = h2f_avx2(ap0), d1 = h2f_avx2(ap1);
+                const uint8_t * qh0 = ap0 + 2, * sc0 = ap0 + 10;
+                const uint8_t * qh1 = ap1 + 2, * sc1 = ap1 + 10;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint32_t qhb0 = qh0[ib], qhb1 = qh1[ib];
+                    const uint8_t * qs0 = wb0 + ib * 12, * qs1 = wb1 + ib * 12;
+                    const float * xb = x0 + b * 256 + ib * 32;
+                    __m256 s0, s1;
+                    {
+                        const __m256 xv = _mm256_loadu_ps(xb);
+                        s0 = _mm256_mul_ps(xor_sign8_avx2(load_iq3_f32_avx2(grid, qs0[0] | ((qhb0 & 1u) << 8), qs0[1] | ((qhb0 & 2u) << 7)), qs0[8]), xv);
+                        s1 = _mm256_mul_ps(xor_sign8_avx2(load_iq3_f32_avx2(grid, qs1[0] | ((qhb1 & 1u) << 8), qs1[1] | ((qhb1 & 2u) << 7)), qs1[8]), xv);
+                    }
+                    for (int l = 1; l < 4; ++l) {
+                        const __m256 xv = _mm256_loadu_ps(xb + l * 8);
+                        s0 = _mm256_fmadd_ps(xor_sign8_avx2(load_iq3_f32_avx2(grid, qs0[2 * l] | (((qhb0 >> (2 * l)) & 1u) << 8), qs0[2 * l + 1] | (((qhb0 >> (2 * l + 1)) & 1u) << 8)), qs0[8 + l]), xv, s0);
+                        s1 = _mm256_fmadd_ps(xor_sign8_avx2(load_iq3_f32_avx2(grid, qs1[2 * l] | (((qhb1 >> (2 * l)) & 1u) << 8), qs1[2 * l + 1] | (((qhb1 >> (2 * l + 1)) & 1u) << 8)), qs1[8 + l]), xv, s1);
+                    }
+                    const int sh = 4 * (ib & 1);
+                    const int si = ib >> 1;
+                    acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * float(1 + 2 * ((sc0[si] >> sh) & 0xFu))), s0, acc0);
+                    acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * float(1 + 2 * ((sc1[si] >> sh) & 0xFu))), s1, acc1);
+                }
+            }
+            y0[r - r0 + 0] = hsum256_ps(acc0);
+            y0[r - r0 + 1] = hsum256_ps(acc1);
+        }
+    }
+    for (; r < r1; ++r) {
+        const uint8_t * rw = W + int64_t(r) * rb;
+        const uint8_t * ra = aux + int64_t(r) * ab;
         __m256 acc[N];
         for (int t = 0; t < N; ++t) acc[t] = _mm256_setzero_ps();
         for (int b = 0; b < nb; ++b) {
@@ -625,12 +872,13 @@ void iq3s_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                 const uint8_t * qs = wb + ib * 12;
                 const uint8_t * sg = qs + 8;
                 __m256 sub[N];
-                for (int t = 0; t < N; ++t) sub[t] = _mm256_setzero_ps();
-                for (int l = 0; l < 4; ++l) {
-                    const uint32_t g0 = kIq3SGrid[qs[2 * l] | (((qhb >> (2 * l)) & 1u) << 8)];
-                    const uint32_t g1 = kIq3SGrid[qs[2 * l + 1] | (((qhb >> (2 * l + 1)) & 1u) << 8)];
-                    dot8_u8_signed_avx2<N>(uint64_t(g0) | (uint64_t(g1) << 32), sg[l],
-                                           x, b * 256 + ib * 32 + l * 8, sub);
+                dot8_w_avx2<N, true>(xor_sign8_avx2(load_iq3_f32_avx2(grid, qs[0] | ((qhb & 1u) << 8), qs[1] | ((qhb & 2u) << 7)), sg[0]),
+                                     x, b * 256 + ib * 32, sub);
+                for (int l = 1; l < 4; ++l) {
+                    const uint32_t i0 = qs[2 * l] | (((qhb >> (2 * l)) & 1u) << 8);
+                    const uint32_t i1 = qs[2 * l + 1] | (((qhb >> (2 * l + 1)) & 1u) << 8);
+                    dot8_w_avx2<N>(xor_sign8_avx2(load_iq3_f32_avx2(grid, i0, i1), sg[l]),
+                                   x, b * 256 + ib * 32 + l * 8, sub);
                 }
                 flush_sub<N>(acc, sub, db);
             }
@@ -644,9 +892,49 @@ __attribute__((target("avx2,fma,f16c")))
 void iq1s_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                const float * const * x, int r0, int r1, float * const * y) {
     const int nb = cols / 256;
-    for (int r = r0; r < r1; ++r) {
-        const uint8_t * rw = W + int64_t(r) * nb * 32;
-        const uint8_t * ra = aux + int64_t(r) * nb * 20;
+    const int64_t rb = int64_t(nb) * 32;
+    const int64_t ab = int64_t(nb) * 20;
+    const __m256 vpos = _mm256_set1_ps(0.125f), vneg = _mm256_set1_ps(-0.125f);
+    int r = r0;
+    if constexpr (N == 1) {
+        const float * x0 = x[0];
+        float * y0 = y[0];
+        for (; r + 2 <= r1; r += 2) {
+            const uint8_t * rw0 = W + int64_t(r + 0) * rb, * ra0 = aux + int64_t(r + 0) * ab;
+            const uint8_t * rw1 = W + int64_t(r + 1) * rb, * ra1 = aux + int64_t(r + 1) * ab;
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t * wb0 = rw0 + int64_t(b) * 32, * ap0 = ra0 + int64_t(b) * 20;
+                const uint8_t * wb1 = rw1 + int64_t(b) * 32, * ap1 = ra1 + int64_t(b) * 20;
+                const float d0 = h2f_avx2(ap0), d1 = h2f_avx2(ap1);
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint16_t qh0 = rd16(ap0 + 2 + 2 * ib), qh1 = rd16(ap1 + 2 + 2 * ib);
+                    const __m256 vd0 = (qh0 & 0x8000u) ? vneg : vpos;
+                    const __m256 vd1 = (qh1 & 0x8000u) ? vneg : vpos;
+                    const uint8_t * qs0 = wb0 + ib * 4, * qs1 = wb1 + ib * 4;
+                    const float * xb = x0 + b * 256 + ib * 32;
+                    __m256 s0, s1;
+                    {
+                        const __m256 xv = _mm256_loadu_ps(xb);
+                        s0 = _mm256_mul_ps(_mm256_add_ps(load_i8_f32_avx2(&kIq1SGrid[qs0[0] | ((qh0 & 7u) << 8)]), vd0), xv);
+                        s1 = _mm256_mul_ps(_mm256_add_ps(load_i8_f32_avx2(&kIq1SGrid[qs1[0] | ((qh1 & 7u) << 8)]), vd1), xv);
+                    }
+                    for (int l = 1; l < 4; ++l) {
+                        const __m256 xv = _mm256_loadu_ps(xb + l * 8);
+                        s0 = _mm256_fmadd_ps(_mm256_add_ps(load_i8_f32_avx2(&kIq1SGrid[qs0[l] | (((qh0 >> (3 * l)) & 7u) << 8)]), vd0), xv, s0);
+                        s1 = _mm256_fmadd_ps(_mm256_add_ps(load_i8_f32_avx2(&kIq1SGrid[qs1[l] | (((qh1 >> (3 * l)) & 7u) << 8)]), vd1), xv, s1);
+                    }
+                    acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * float(2 * ((qh0 >> 12) & 7) + 1)), s0, acc0);
+                    acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * float(2 * ((qh1 >> 12) & 7) + 1)), s1, acc1);
+                }
+            }
+            y0[r - r0 + 0] = hsum256_ps(acc0);
+            y0[r - r0 + 1] = hsum256_ps(acc1);
+        }
+    }
+    for (; r < r1; ++r) {
+        const uint8_t * rw = W + int64_t(r) * rb;
+        const uint8_t * ra = aux + int64_t(r) * ab;
         __m256 acc[N];
         for (int t = 0; t < N; ++t) acc[t] = _mm256_setzero_ps();
         for (int b = 0; b < nb; ++b) {
@@ -656,13 +944,14 @@ void iq1s_avx2(const uint8_t * W, const uint8_t * aux, int cols,
             for (int ib = 0; ib < 8; ++ib) {
                 const uint16_t qh = rd16(ap + 2 + 2 * ib);
                 const float dl = d * float(2 * ((qh >> 12) & 7) + 1);
-                const __m256 vdelta = _mm256_set1_ps((qh & 0x8000u) ? -0.125f : 0.125f);
+                const __m256 vdelta = (qh & 0x8000u) ? vneg : vpos;
                 const uint8_t * qs = wb + ib * 4;
                 __m256 sub[N];
-                for (int t = 0; t < N; ++t) sub[t] = _mm256_setzero_ps();
-                for (int l = 0; l < 4; ++l) {
-                    dot8_i8_delta_avx2<N>(kIq1SGrid[qs[l] | (((qh >> (3 * l)) & 7u) << 8)],
-                                          vdelta, x, b * 256 + ib * 32 + l * 8, sub);
+                dot8_w_avx2<N, true>(_mm256_add_ps(load_i8_f32_avx2(&kIq1SGrid[qs[0] | ((qh & 7u) << 8)]), vdelta),
+                                     x, b * 256 + ib * 32, sub);
+                for (int l = 1; l < 4; ++l) {
+                    dot8_w_avx2<N>(_mm256_add_ps(load_i8_f32_avx2(&kIq1SGrid[qs[l] | (((qh >> (3 * l)) & 7u) << 8)]), vdelta),
+                                   x, b * 256 + ib * 32 + l * 8, sub);
                 }
                 flush_sub<N>(acc, sub, dl);
             }
@@ -676,39 +965,70 @@ __attribute__((target("avx2,fma,f16c")))
 void iq1m_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                const float * const * x, int r0, int r1, float * const * y) {
     const int nb = cols / 256;
+    const int64_t rb = int64_t(nb) * 32;
+    const int64_t ab = int64_t(nb) * 24;
     const __m256 vpos = _mm256_set1_ps(0.125f), vneg = _mm256_set1_ps(-0.125f);
-    for (int r = r0; r < r1; ++r) {
-        const uint8_t * rw = W + int64_t(r) * nb * 32;
-        const uint8_t * ra = aux + int64_t(r) * nb * 24;
+    int r = r0;
+    if constexpr (N == 1) {
+        const float * x0 = x[0];
+        float * y0 = y[0];
+        for (; r + 2 <= r1; r += 2) {
+            const uint8_t * rw0 = W + int64_t(r + 0) * rb, * ra0 = aux + int64_t(r + 0) * ab;
+            const uint8_t * rw1 = W + int64_t(r + 1) * rb, * ra1 = aux + int64_t(r + 1) * ab;
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t * wb0 = rw0 + int64_t(b) * 32, * ap0 = ra0 + int64_t(b) * 24;
+                const uint8_t * wb1 = rw1 + int64_t(b) * 32, * ap1 = ra1 + int64_t(b) * 24;
+                uint16_t sc0[4], sc1[4];
+                const float d0 = iq1m_decode_d_avx2(ap0, sc0), d1 = iq1m_decode_d_avx2(ap1, sc1);
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint8_t * qs0 = wb0 + ib * 4, * qh0 = ap0 + ib * 2;
+                    const uint8_t * qs1 = wb1 + ib * 4, * qh1 = ap1 + ib * 2;
+                    const float * xb = x0 + b * 256 + ib * 32;
+                    const int si = ib >> 1, sh0 = 6 * (ib & 1);
+                    for (int h = 0; h < 2; ++h) {
+                        const uint8_t q0 = qh0[h], q1 = qh1[h];
+                        const __m256 xva = _mm256_loadu_ps(xb + h * 16);
+                        __m256 s0 = _mm256_mul_ps(_mm256_add_ps(load_i8_f32_avx2(&kIq1SGrid[qs0[2 * h] | ((q0 << 8) & 0x700u)]), (q0 & 0x08u) ? vneg : vpos), xva);
+                        __m256 s1 = _mm256_mul_ps(_mm256_add_ps(load_i8_f32_avx2(&kIq1SGrid[qs1[2 * h] | ((q1 << 8) & 0x700u)]), (q1 & 0x08u) ? vneg : vpos), xva);
+                        const __m256 xvb = _mm256_loadu_ps(xb + h * 16 + 8);
+                        s0 = _mm256_fmadd_ps(_mm256_add_ps(load_i8_f32_avx2(&kIq1SGrid[qs0[2 * h + 1] | ((q0 << 4) & 0x700u)]), (q0 & 0x80u) ? vneg : vpos), xvb, s0);
+                        s1 = _mm256_fmadd_ps(_mm256_add_ps(load_i8_f32_avx2(&kIq1SGrid[qs1[2 * h + 1] | ((q1 << 4) & 0x700u)]), (q1 & 0x80u) ? vneg : vpos), xvb, s1);
+                        const int sh = sh0 + h * 3;
+                        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * float(2 * ((sc0[si] >> sh) & 7) + 1)), s0, acc0);
+                        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * float(2 * ((sc1[si] >> sh) & 7) + 1)), s1, acc1);
+                    }
+                }
+            }
+            y0[r - r0 + 0] = hsum256_ps(acc0);
+            y0[r - r0 + 1] = hsum256_ps(acc1);
+        }
+    }
+    for (; r < r1; ++r) {
+        const uint8_t * rw = W + int64_t(r) * rb;
+        const uint8_t * ra = aux + int64_t(r) * ab;
         __m256 acc[N];
         for (int t = 0; t < N; ++t) acc[t] = _mm256_setzero_ps();
         for (int b = 0; b < nb; ++b) {
             const uint8_t * wb = rw + int64_t(b) * 32;
             const uint8_t * ap = ra + int64_t(b) * 24;
-            const uint16_t sc[4] = {rd16(ap + 16), rd16(ap + 18), rd16(ap + 20), rd16(ap + 22)};
-            const uint16_t u = uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) |
-                                        ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
-            const float d = _cvtsh_ss(u);
+            uint16_t sc[4];
+            const float d = iq1m_decode_d_avx2(ap, sc);
             for (int ib = 0; ib < 8; ++ib) {
                 const uint8_t * qs = wb + ib * 4;
                 const uint8_t * qh = ap + ib * 2;
-                const float dl[2] = {d * float(2 * ((sc[ib >> 1] >> (6 * (ib & 1) + 0)) & 7) + 1),
-                                     d * float(2 * ((sc[ib >> 1] >> (6 * (ib & 1) + 3)) & 7) + 1)};
-                const uint16_t idx[4] = {uint16_t(qs[0] | ((qh[0] << 8) & 0x700u)),
-                                         uint16_t(qs[1] | ((qh[0] << 4) & 0x700u)),
-                                         uint16_t(qs[2] | ((qh[1] << 8) & 0x700u)),
-                                         uint16_t(qs[3] | ((qh[1] << 4) & 0x700u))};
-                const bool neg[4] = {(qh[0] & 0x08u) != 0, (qh[0] & 0x80u) != 0,
-                                     (qh[1] & 0x08u) != 0, (qh[1] & 0x80u) != 0};
+                const int si = ib >> 1, sh0 = 6 * (ib & 1);
                 for (int h = 0; h < 2; ++h) {
+                    const uint8_t q = qh[h];
+                    const float dl = d * float(2 * ((sc[si] >> (sh0 + h * 3)) & 7) + 1);
                     __m256 sub[N];
-                    for (int t = 0; t < N; ++t) sub[t] = _mm256_setzero_ps();
-                    for (int l = 0; l < 2; ++l) {
-                        const int li = h * 2 + l;
-                        dot8_i8_delta_avx2<N>(kIq1SGrid[idx[li]], neg[li] ? vneg : vpos,
-                                              x, b * 256 + ib * 32 + li * 8, sub);
-                    }
-                    flush_sub<N>(acc, sub, dl[h]);
+                    dot8_w_avx2<N, true>(_mm256_add_ps(load_i8_f32_avx2(&kIq1SGrid[qs[2 * h] | ((q << 8) & 0x700u)]),
+                                                       (q & 0x08u) ? vneg : vpos),
+                                         x, b * 256 + ib * 32 + h * 16, sub);
+                    dot8_w_avx2<N>(_mm256_add_ps(load_i8_f32_avx2(&kIq1SGrid[qs[2 * h + 1] | ((q << 4) & 0x700u)]),
+                                                 (q & 0x80u) ? vneg : vpos),
+                                   x, b * 256 + ib * 32 + h * 16 + 8, sub);
+                    flush_sub<N>(acc, sub, dl);
                 }
             }
         }
@@ -1006,12 +1326,14 @@ void iq_bank_matmul(uint32_t gguf_type, const uint8_t * W, const uint8_t * aux, 
         throw std::invalid_argument("cpu_iq: invalid matmul arguments");
 #ifdef TQ_IQ_X86
     if (have_avx2()) {
-        if (m == 5) { dispatch_avx2_n<5>(gguf_type, W, aux, cols, x, r0, r1, y); return; }
         int j = 0;
-        for (; j + 4 <= m; j += 4) dispatch_avx2_n<4>(gguf_type, W, aux, cols, x + j, r0, r1, y + j);
-        if (m - j == 3) { dispatch_avx2_n<3>(gguf_type, W, aux, cols, x + j, r0, r1, y + j); return; }
-        if (m - j == 2) { dispatch_avx2_n<2>(gguf_type, W, aux, cols, x + j, r0, r1, y + j); return; }
-        if (j < m) dispatch_avx2_n<1>(gguf_type, W, aux, cols, x + j, r0, r1, y + j);
+        for (; j + 6 <= m; j += 6) dispatch_avx2_n<6>(gguf_type, W, aux, cols, x + j, r0, r1, y + j);
+        const int rem = m - j;
+        if (rem == 5) { dispatch_avx2_n<5>(gguf_type, W, aux, cols, x + j, r0, r1, y + j); return; }
+        if (rem == 4) { dispatch_avx2_n<4>(gguf_type, W, aux, cols, x + j, r0, r1, y + j); return; }
+        if (rem == 3) { dispatch_avx2_n<3>(gguf_type, W, aux, cols, x + j, r0, r1, y + j); return; }
+        if (rem == 2) { dispatch_avx2_n<2>(gguf_type, W, aux, cols, x + j, r0, r1, y + j); return; }
+        if (rem == 1) dispatch_avx2_n<1>(gguf_type, W, aux, cols, x + j, r0, r1, y + j);
         return;
     }
 #endif

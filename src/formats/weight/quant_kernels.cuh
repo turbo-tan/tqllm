@@ -45,9 +45,18 @@ void release_expert_mt(int fmt, int mt) noexcept;
 // projection fuse the SwiGLU into its epilogue (act = half silu(gate) * up, nothing stored in y). Activations quantised to q8_1 tiles once per
 // input row (mmq_quantize_act: rows 0..rows-1; _rows: a pass's groups only); the GEMM reads slot z's columns
 // groups[z cap + j] (j < counts[z]), input row groups[] / div, writes y[groups[] * rows + r] (bf16).
+// MMQ q8_1 activation scale/sum layout for u4h format `fmt` (matches mmq_get_q8_1_ds_layout):
+//   0 = D4   (one FP32 scale per 32 weights: Q3_K, Q6_K, Q8_0, IQ2_*, IQ3_*, IQ4_*)
+//   1 = DS4  (FP16 scale + sum per 32 weights: Q4_K, Q5_K, IQ1_S)
+//   2 = D2S6 (FP16 scale per 64 weights + 6x FP16 sums per 16 weights: Q2_K)
+inline int mmq_act_layout(int fmt) {
+    if (fmt == 12) return 2;
+    if (fmt == 1 || fmt == 6 || fmt == 11) return 1;
+    return 0;
+}
 size_t mmq_act_bytes(int rows, int k);
-void mmq_quantize_act(const __half * x, int rows, int k, void * yq, cudaStream_t, bool ds4 = false);  // ds4: IQ1_S's scale + sum layout
-void mmq_quantize_act_rows(const __half * x, int rows, int k, const int * rows_of, const int * counts, int cap, int slots, void * yq, cudaStream_t, bool ds4 = false);
+void mmq_quantize_act(const __half * x, int rows, int k, void * yq, cudaStream_t, int layout = 0);
+void mmq_quantize_act_rows(const __half * x, int rows, int k, const int * rows_of, const int * counts, int cap, int slots, void * yq, cudaStream_t, int layout = 0);
 int mmq_max_tiles(int cap, int slots);
 inline int mmq_device_tiles_bound(int total_assigns, int slots, int jb) {
     return (jb > 0 && slots > 0 && total_assigns > 0) ? (total_assigns + slots * (jb - 1)) / jb : 0;
@@ -57,7 +66,6 @@ void mmq_build_resident_pass(const int * routed, int total_assigns, const int * 
 void mmq_build_tiles_device(const int * counts, int slots, int jb, int2 * tiles, int tiles_bound, cudaStream_t);
 size_t mmq_warm();  // load the MMQ kernels now; returns the device bytes it cost
 bool mmq_supports(int fmt, int k);
-inline bool mmq_needs_ds4(int fmt) { return fmt == 1 || fmt == 6 || fmt == 11; }  // Q4_K, Q5_K, IQ1_S: scale + sum layout
 bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tiled, int rows, int k, const int * counts,
                      const int * counts_host, const int * groups, int cap, int slots, int div, const void * yq, int ny,
                      __nv_bfloat16 * y, int2 * tiles, int tiles_cap, cudaStream_t,

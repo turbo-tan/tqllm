@@ -23,10 +23,27 @@ static bool run_case(int fmt, int K, int ROWS, int SLOTS, int A, float clamp = 0
     std::mt19937 rng(clamp > 0.f ? 19 : 7); std::uniform_int_distribution<int> nib(0, 255); std::normal_distribution<float> nd(0.f, 1.f);
     // tqLLM IQ4_NL bank: per expert [ROWS][NB] blocks of 16 nibble bytes (natural order) + a half scale per block
     const bool iq3s = fmt == 4;
-    std::vector<uint8_t> codes(size_t(SLOTS) * ROWS * NB * (iq3s ? 12 : 16)); for (auto & b : codes) b = uint8_t(nib(rng));
-    std::vector<uint8_t> aux(iq3s ? size_t(SLOTS) * ROWS * (K / 256) * 16 : size_t(SLOTS) * ROWS * NB * 2);
-    if (iq3s) for (size_t i = 0; i < aux.size(); i += 16) { const __half d = __float2half(0.002f + 0.01f * std::abs(nd(rng))); std::memcpy(&aux[i], &d, 2); for (int j = 2; j < 16; ++j) aux[i + j] = uint8_t(nib(rng)); }
-    else for (size_t i = 0; i < aux.size(); i += 2) { const __half d = __float2half(0.01f + 0.05f * std::abs(nd(rng))); std::memcpy(&aux[i], &d, 2); }
+    const int bpb = (fmt == 2 || fmt == 4) ? 12 : (fmt == 9 || fmt == 12) ? 8 : 16;
+    const int rec_b = fmt == 4 ? 16 : fmt == 9 ? 12 : (fmt == 2 || fmt == 12) ? 20 : 0;
+    std::vector<uint8_t> codes(size_t(SLOTS) * ROWS * NB * size_t(bpb)); for (auto & b : codes) b = uint8_t(nib(rng));
+    std::vector<uint8_t> aux(rec_b ? size_t(SLOTS) * ROWS * (K / 256) * size_t(rec_b) : size_t(SLOTS) * ROWS * NB * 2);
+    if (iq3s || fmt == 9) {
+        for (size_t i = 0; i < aux.size(); i += size_t(rec_b)) {
+            const __half d = __float2half(0.002f + 0.01f * std::abs(nd(rng)));
+            std::memcpy(&aux[i], &d, 2);
+            for (int j = 2; j < rec_b; ++j) aux[i + size_t(j)] = uint8_t(nib(rng));
+        }
+    } else if (fmt == 2 || fmt == 12) {
+        for (size_t i = 0; i < aux.size(); i += 20) {
+            for (int j = 0; j < 16; ++j) aux[i + size_t(j)] = fmt == 2 ? uint8_t(int8_t(int(nib(rng) % 63) - 31)) : uint8_t(nib(rng));
+            const __half d = __float2half(0.005f + 0.01f * std::abs(nd(rng)));
+            const __half m = __float2half(0.003f + 0.01f * std::abs(nd(rng)));
+            std::memcpy(&aux[i + 16], &d, 2);
+            std::memcpy(&aux[i + 18], fmt == 12 ? &m : &d, 2);
+        }
+    } else {
+        for (size_t i = 0; i < aux.size(); i += 2) { const __half d = __float2half(0.01f + 0.05f * std::abs(nd(rng))); std::memcpy(&aux[i], &d, 2); }
+    }
     const float x_scale = clamp > 0.f ? 3.f : 1.f, g_scale = clamp > 0.f ? 6.f : 2.f;
     std::vector<__half> x(size_t(A) * K); for (auto & v : x) v = __float2half(x_scale * nd(rng));
     std::vector<__nv_bfloat16> gate(size_t(A) * ROWS); for (auto & g : gate) g = __float2bfloat16(g_scale * nd(rng));
@@ -40,7 +57,7 @@ static bool run_case(int fmt, int K, int ROWS, int SLOTS, int A, float clamp = 0
     uint8_t * dcodes = upload(codes); uint8_t * dscales = upload(aux); __half * dx = upload(x); __nv_bfloat16 * dgate = upload(gate);
     int * dcounts = upload(counts); int * dgroups = upload(groups);
     void * yq; check(cudaMalloc(&yq, tqllm_cuda::mmq_act_bytes(A, K)));
-    tqllm_cuda::mmq_quantize_act(dx, A, K, yq, nullptr);
+    tqllm_cuda::mmq_quantize_act(dx, A, K, yq, nullptr, tqllm_cuda::mmq_act_layout(fmt));
     const int ntiles = tqllm_cuda::mmq_max_tiles(cap, SLOTS); int2 * tiles; check(cudaMalloc(&tiles, size_t(ntiles) * sizeof(int2)));
     __nv_bfloat16 * dup; __half * act_ref, * act_fused;
     check(cudaMalloc(&dup, size_t(A) * ROWS * 2)); check(cudaMalloc(&act_ref, size_t(A) * ROWS * 2)); check(cudaMalloc(&act_fused, size_t(A) * ROWS * 2));
@@ -81,6 +98,10 @@ int main() {
     pass = run_case(4, 2560, 640, 48, 2000, 7.0f) && pass;  // IQ3_S clamped SwiGLU
     pass = run_case(4, 640, 2560, 48, 2000) && pass;    // IQ3_S down shape
     pass = run_case(14, 640, 2560, 48, 2000) && pass;   // IQ4_NL down shape (Flash-Next IQ4_XS file: ffn_down_exps IQ4_NL [640])
+    pass = run_case(9, 512, 256, 6, 200, 7.0f) && pass;  // IQ2_XS clamped SwiGLU
+    pass = run_case(2, 512, 256, 6, 200, 7.0f) && pass;  // Q3_K clamped SwiGLU
+    pass = run_case(12, 512, 256, 6, 200) && pass;       // Q2_K (D2S6) unclamped SwiGLU
+    pass = run_case(12, 512, 256, 6, 200, 7.0f) && pass; // Q2_K (D2S6) clamped SwiGLU
     std::printf(pass ? "MMQ_FUSED_SWIGLU PASS\n" : "MMQ_FUSED_SWIGLU FAIL\n");
     return pass ? 0 : 1;
 }

@@ -82,20 +82,20 @@ public:
         uint64_t hits = 0, misses = 0, taken_free = 0, evictions = 0, fences = 0, released = 0, refused = 0, retired = 0;
         uint64_t bypassed = 0;
     };
-    HostTierIndex(int layers, int experts, int blocks)
+    static constexpr uint16_t kMaxFreq = 15;
+    HostTierIndex(int layers, int experts, int blocks, int class_layers = 0)
         : layers_(layers), experts_(experts), where_(size_t(layers) * size_t(experts), -1),
           layer_resident_(size_t(layers), 0), blocks_(size_t(blocks)), free_buf_(size_t(blocks)) {
         if (layers < 1 || experts < 1 || blocks < 0) throw std::invalid_argument("host tier: invalid shape");
+        const int eff_layers = (class_layers > 0 && class_layers < layers) ? class_layers : layers;
+        age_period_ = std::max<uint64_t>(1024, uint64_t(eff_layers) * uint64_t(experts_) * 2u);
         pinned_.reserve(size_t(blocks));
         for (int b = 0; b < blocks; ++b) free_buf_[size_t(b)] = {b, 0};
         free_size_ = size_t(blocks);
     }
     void set_frequency_admission(bool on) {
         freq_mode_ = on;
-        if (on && freq_.empty()) {
-            freq_.assign(size_t(layers_) * size_t(experts_), 0);
-            age_period_ = std::max<uint64_t>(4096, uint64_t(layers_) * uint64_t(experts_) * 2u);
-        }
+        if (on && freq_.empty()) freq_.assign(size_t(layers_) * size_t(experts_), 0);
     }
     bool frequency_admission() const { return freq_mode_; }
     void credit(int layer, int expert, uint16_t weight = 1) {
@@ -279,7 +279,7 @@ public:
         if (!freq_mode_) return take(layer, expert, fence);
         const size_t k = key(layer, expert);
         if (where_[k] >= 0) throw std::logic_error("host tier: take of a held expert");
-        if (hint_freq > freq_[k]) freq_[k] = hint_freq;
+        ensure_min_freq(layer, expert, hint_freq);
         if (int b = take_free_or_released_safe(); b >= 0) {
             assign_block(b, layer, k, /*for_cpu=*/false);
             return b;
@@ -302,7 +302,8 @@ public:
     void ensure_min_freq(int layer, int expert, uint16_t min_freq) {
         if (!freq_mode_ || !min_freq) return;
         const size_t k = key(layer, expert);
-        if (min_freq > freq_[k]) freq_[k] = min_freq;
+        const uint16_t clamped = std::min<uint16_t>(min_freq, kMaxFreq);
+        if (clamped > freq_[k]) freq_[k] = clamped;
     }
     // the expert went to the GPU: its block is the first one taken once the copy that read it has completed (exclusive
     // under pressure), but it keeps the expert until then, so a bank eviction finds it here and copies nothing back
@@ -375,8 +376,9 @@ private:
     }
     void note_freq(size_t k, uint16_t weight) {
         const uint32_t next = uint32_t(freq_[k]) + uint32_t(weight);
-        freq_[k] = uint16_t(std::min<uint32_t>(65535u, next));
-        if (++freq_ops_ >= age_period_) {
+        freq_[k] = uint16_t(std::min<uint32_t>(kMaxFreq, next));
+        freq_ops_ += uint64_t(weight);
+        if (freq_ops_ >= age_period_) {
             freq_ops_ = 0;
             for (uint16_t & f : freq_) f = uint16_t(f >> 1);
         }
@@ -617,7 +619,7 @@ public:
             const int blocks = base_blocks[k];
             const int per_chunk = chunk_blocks[k];
             const int all = blocks + per_chunk * int(chunk_mem_.size());
-            classes_.push_back(std::make_unique<Class>(Class{HostTierIndex(layers, experts, all), sizes[k], at, blocks, per_chunk, chunk_at, int(counts[k])}));
+            classes_.push_back(std::make_unique<Class>(Class{HostTierIndex(layers, experts, all, int(counts[k])), sizes[k], at, blocks, per_chunk, chunk_at, int(counts[k])}));
             at += size_t(blocks) * sizes[k]; chunk_at += size_t(per_chunk) * sizes[k];
             std::vector<int> elastic; for (int b = blocks; b < all; ++b) elastic.push_back(b);
             classes_.back()->index.retire(elastic);
@@ -690,6 +692,14 @@ public:
     size_t block_bytes(int layer) const { return cls(layer).bytes; }
     // the expert's bytes if held (touched), else null
     const char * find(int layer, int expert) { auto & c = cls(layer); const int b = c.index.find(layer, expert); return b < 0 ? nullptr : block(c, b); }
+    // Same as find(), plus pins the block until unpin_all() so interleaved demotions in the same batch cannot evict it.
+    const char * find_pinned(int layer, int expert) {
+        auto & c = cls(layer);
+        const int b = c.index.find(layer, expert);
+        if (b < 0) return nullptr;
+        c.index.pin(b);
+        return block(c, b);
+    }
     int peek(int layer, int expert) const { return cls(layer).index.peek(layer, expert); }
     // Side-effect-free pointer lookup for an already-ensured expert (no hit-stat increment).
     const char * peek_ptr(int layer, int expert) const { const auto & c = cls(layer); const int b = c.index.peek(layer, expert); return b < 0 ? nullptr : block(c, b); }

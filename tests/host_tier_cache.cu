@@ -589,8 +589,309 @@ static void run_promote_async() {
     check(cudaFreeHost(c1));
 }
 
+__global__ void delay_stream_k(unsigned long long cycles) {
+    const unsigned long long t0 = clock64();
+    while (clock64() - t0 < cycles) {}
+}
+
+static void run_promote_async_batch() {
+    int dev = 0, coherent = 0; check(cudaGetDevice(&dev));
+    if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) coherent = 0;
+    if (coherent) return;  // async drip promotion targets discrete PCIe GPUs
+    const int layers = 3, experts = 12, slots = 4, hidden = 256, ff = 256;
+    uint64_t qk = 0, qb = 0; require(gguf_block_layout(GGML_IQ3_S, qk, qb), "promote_async_batch layout");
+    std::mt19937 rng(901);
+    std::vector<std::array<std::vector<char>, 3>> raw(static_cast<size_t>(layers * experts));
+    std::vector<std::vector<char>> packed(static_cast<size_t>(layers * experts));
+    for (int l = 0; l < layers; ++l) {
+        for (int e = 0; e < experts; ++e) {
+            const size_t idx = size_t(l * experts + e);
+            for (int p = 0; p < 3; ++p) {
+                raw[idx][size_t(p)].resize(size_t(hidden) * ff / qk * qb);
+                for (auto & b : raw[idx][size_t(p)]) b = char(rng() & 255);
+                for (size_t o = 0; o < raw[idx][size_t(p)].size(); o += qb) {
+                    const auto s = __float2half_rn(0.01f);
+                    std::memcpy(raw[idx][size_t(p)].data() + o, &s, 2);
+                }
+            }
+            std::array<ExpertPayload, 3> pl;
+            for (int p = 0; p < 3; ++p)
+                pl[size_t(p)] = {GGML_IQ3_S, {raw[idx][size_t(p)].data(), raw[idx][size_t(p)].size()}};
+            for (const auto & part : repack_expert(pl, hidden, ff, false))
+                packed[idx].insert(packed[idx].end(), part.begin(), part.end());
+        }
+    }
+    const size_t block = packed[0].size();
+    auto payload = [&](int l, int e) {
+        const size_t idx = size_t(l * experts + e);
+        std::array<ExpertPayload, 3> pl;
+        for (int p = 0; p < 3; ++p)
+            pl[size_t(p)] = {GGML_IQ3_S, {raw[idx][size_t(p)].data(), raw[idx][size_t(p)].size()}};
+        return pl;
+    };
+
+    // Elastic 2-chunk shared-class HostTier (6 blocks total across 3 layers -> forces shared-class contention).
+    const size_t chunk_b = 3u * block;
+    char * c0 = nullptr; char * c1 = nullptr;
+    check(cudaMallocHost(reinterpret_cast<void **>(&c0), chunk_b));
+    check(cudaMallocHost(reinterpret_cast<void **>(&c1), chunk_b));
+    HostExpertTier tier(layers, experts, std::vector<size_t>(size_t(layers), block), nullptr, 0,
+                        [&](int l, int e, char * dst) { std::memcpy(dst, packed[size_t(l * experts + e)].data(), block); },
+                        2, chunk_b, 2);
+    tier.attach(0, c0);
+    tier.attach(1, c1);
+
+    __half * dx = nullptr; __nv_bfloat16 * dy_ref = nullptr; __nv_bfloat16 * dy_got = nullptr;
+    int * dids = nullptr;
+    check(cudaMalloc(reinterpret_cast<void **>(&dx), size_t(hidden) * sizeof(__half)));
+    check(cudaMalloc(reinterpret_cast<void **>(&dy_ref), size_t(ff) * sizeof(__nv_bfloat16)));
+    check(cudaMalloc(reinterpret_cast<void **>(&dy_got), size_t(ff) * sizeof(__nv_bfloat16)));
+    check(cudaMalloc(reinterpret_cast<void **>(&dids), sizeof(int)));
+    std::vector<__half> hx(static_cast<size_t>(hidden));
+    for (int i = 0; i < hidden; ++i) hx[size_t(i)] = __float2half_rn(0.01f * float((i % 11) - 5));
+    check(cudaMemcpy(dx, hx.data(), size_t(hidden) * sizeof(__half), cudaMemcpyHostToDevice));
+
+    // Capture bitwise GPU reference for expert 8 on layers 0, 1, 2.
+    std::vector<std::vector<uint16_t>> ref_out(static_cast<size_t>(layers), std::vector<uint16_t>(static_cast<size_t>(ff)));
+    {
+        MixedExpertCache ref(layers, experts, hidden, ff, experts, size_t(128) << 20, payload, nullptr);
+        for (int l = 0; l < layers; ++l) {
+            const auto sl = ref.prepare(l, {8}); ref.wait_misses();
+            check(cudaMemcpy(dids, sl.data(), sizeof(int), cudaMemcpyHostToDevice));
+            const auto g = ref.gate();
+            g.fmt->expert_matvec(g, dx, dy_ref, ff, dids, 1, 1, false, nullptr);
+            check(cudaDeviceSynchronize());
+            check(cudaMemcpy(ref_out[size_t(l)].data(), dy_ref, size_t(ff) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        }
+    }
+
+    {
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(128) << 20, payload, nullptr);
+        cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+        cache.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true, /*decode_exclusive=*/true);
+        cache.set_adaptive_heat(true);
+        cache.set_miss_stream(ms);
+        for (int l = 0; l < layers; ++l) {
+            (void) cache.prepare(l, {0, 1, 2, 3});
+            cache.wait_misses();
+        }
+        check(cudaDeviceSynchronize());
+        tier.complete(tier.mark() + 1);
+        // Preload expert 8 on all 3 layers into HostTier RAM (3 of 6 shared-class blocks).
+        for (int l = 0; l < layers; ++l) {
+            HostExpertTier::CpuLaneFetch f{};
+            cache.begin_cpu_lane_fetch(l, {8}, f);
+            cache.finish_cpu_lane_fetch(f);
+            cache.release_host_tier_pins();
+            require(tier.peek(l, 8) >= 0, "promote_async_batch: preloaded expert 8 into HostTier");
+        }
+        check(cudaDeviceSynchronize());
+        tier.complete(tier.mark() + 1);
+
+        // Warm expert 8 on all 3 layers until plan_cpu_lane_promotions proposes async promotion with positive gain.
+        std::vector<MixedExpertCache::AsyncPromoteItem> batch;
+        for (int l = 0; l < layers; ++l) {
+            std::vector<int> ap;
+            float gain = 0.0f;
+            for (int step = 0; step < 30 && ap.empty(); ++step) {
+                (void) cache.prepare(l, {0, 1, 2});
+                const auto eager = cache.plan_cpu_lane_promotions(l, {8}, 1, false, true, 1, true, &ap, &gain);
+                require(eager.empty(), "promote_async_batch: full bank never returns eager promote when async requested");
+            }
+            require(ap.size() == 1 && ap[0] == 8 && gain >= 1.5f,
+                    "promote_async_batch: proposed async promotion with meaningful relative gain");
+            batch.push_back({l, ap[0], false});
+        }
+
+        // Fill the remaining 3 HostTier blocks with non-VRAM experts so promoting layers 0 & 1 requires live
+        // shared-class D2H demotions while both source blocks (0,8) and (1,8) live in the same class.
+        for (int l = 0; l < layers; ++l) {
+            HostExpertTier::CpuLaneFetch f{};
+            cache.begin_cpu_lane_fetch(l, {9}, f);
+            cache.finish_cpu_lane_fetch(f);
+            cache.release_host_tier_pins();
+        }
+        check(cudaDeviceSynchronize());
+        tier.complete(tier.mark() + 1);
+
+        std::vector<std::vector<int>> before_res(static_cast<size_t>(layers));
+        for (int l = 0; l < layers; ++l) before_res[size_t(l)] = cache.resident_experts(l);
+
+        // 1) Byte-budget cap (2 * block): admits layers 0 and 1, skips layer 2.
+        const int issued = cache.promote_async_batch(batch, 2u * block);
+        require(issued == 2, "promote_async_batch: max_bytes=2*block admits exactly 2 layers");
+        require(cache.resident(0, 8) && cache.resident(1, 8) && !cache.resident(2, 8),
+                "promote_async_batch: layers 0 & 1 promoted, layer 2 paced out");
+
+        // Verify both promoted layers produce bitwise-exact GPU output (each bank waits on its own bank.ready).
+        for (int l = 0; l < 2; ++l) {
+            const auto sl = cache.prepare(l, {8});
+            require(cache.last_missed().size() == 1 && cache.last_missed()[0] == 0,
+                    "promote_async_batch: promoted expert is a VRAM hit");
+            check(cudaMemcpy(dids, sl.data(), sizeof(int), cudaMemcpyHostToDevice));
+            const auto g = cache.gate();
+            g.fmt->expert_matvec(g, dx, dy_got, ff, dids, 1, 1, false, nullptr);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> got_out(static_cast<size_t>(ff));
+            check(cudaMemcpy(got_out.data(), dy_got, size_t(ff) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            require(std::memcmp(got_out.data(), ref_out[size_t(l)].data(), size_t(ff) * sizeof(uint16_t)) == 0,
+                    "promote_async_batch: promoted layer GPU output matches reference bitwise");
+        }
+        // Verify evicted residents on layers 0 & 1 were actually demoted into HostTier (direct peek_ptr + zero reload).
+        require(cache.quiesce_drip_noexcept(), "promote_async_batch: quiesce before verifying demoted bytes");
+        const uint64_t loads_before_check = tier.stats().loads;
+        for (int l = 0; l < 2; ++l) {
+            int ev = -1;
+            for (int id : before_res[size_t(l)]) if (!cache.resident(l, id)) { ev = id; break; }
+            require(ev >= 0, "promote_async_batch: layer evicted one cold resident");
+            const char * dem_ptr = tier.peek_ptr(l, ev);
+            require(dem_ptr != nullptr &&
+                        std::memcmp(dem_ptr, packed[size_t(l * experts + ev)].data(), block) == 0,
+                    "promote_async_batch: evicted resident demoted directly into HostTier with exact bytes");
+            HostExpertTier::CpuLaneFetch f{};
+            cache.begin_cpu_lane_fetch(l, {ev}, f);
+            cache.finish_cpu_lane_fetch(f);
+            require(f.ptrs.size() == 1 && f.ptrs[0] == dem_ptr,
+                    "promote_async_batch: CPU-lane fetch serves demoted HostTier block directly");
+            cache.release_host_tier_pins();
+        }
+        require(tier.stats().loads == loads_before_check,
+                "promote_async_batch: reading demoted residents triggered zero storage reloads");
+
+        // 2) Warm (2, 9) until it genuinely qualifies for promotion, then submit a delayed layer-2 promotion
+        //    with max_bytes=1 (always admits >= 1 valid item) so bank 2 is deterministically pending when
+        //    plan_cpu_lane_promotions runs (verifying zero downgrade to synchronous eager promotion).
+        check(cudaDeviceSynchronize());
+        tier.complete(tier.mark() + 1);
+        for (int e : {8, 9}) {
+            if (tier.peek(2, e) < 0) {
+                HostExpertTier::CpuLaneFetch f2{};
+                cache.begin_cpu_lane_fetch(2, {e}, f2);
+                cache.finish_cpu_lane_fetch(f2);
+                cache.release_host_tier_pins();
+            }
+            require(tier.peek(2, e) >= 0, "promote_async_batch: layer 2 candidate resident in HostTier");
+        }
+        {
+            std::vector<int> ap_warm;
+            for (int step = 0; step < 30 && ap_warm.empty(); ++step) {
+                (void) cache.prepare(2, {0, 1, 2});
+                const auto eager_w = cache.plan_cpu_lane_promotions(2, {9}, 1, false, true, 1, true, &ap_warm);
+                require(eager_w.empty(), "promote_async_batch: warming (2, 9) stays async");
+            }
+            require(ap_warm.size() == 1 && ap_warm[0] == 9,
+                    "promote_async_batch: (2, 9) is genuinely eligible for promotion before pending test");
+        }
+        check(cudaDeviceSynchronize());
+        tier.complete(tier.mark() + 1);
+        delay_stream_k<<<1, 1>>>(25000000ULL);
+        const int issued2 = cache.promote_async_batch({{2, 8, false}, {0, 9, false}}, /*max_bytes=*/1);
+        require(issued2 == 1 && cache.resident(2, 8) && !cache.resident(0, 9),
+                "promote_async_batch: max_bytes=1 admits exactly 1 valid item");
+        require(!cache.can_promote_async(2),
+                "promote_async_batch: layer 2 bank.ready is deterministically pending behind compute stream");
+        {
+            std::vector<int> ap_check;
+            const auto eager_check = cache.plan_cpu_lane_promotions(2, {9}, 1, false, true, 1, true, &ap_check);
+            require(eager_check.empty() && ap_check.empty(),
+                    "promote_async_batch: pending full bank suppresses synchronous eager downgrade for eligible candidate");
+        }
+        require(cache.quiesce_drip_noexcept(), "promote_async_batch: quiesce after layer 2 promotion");
+        require(cache.can_promote_async(2),
+                "promote_async_batch: can_promote_async reaps completed bank.ready without prepare()");
+
+        // 3) P0 regression: promote_async_batch followed immediately by prepare() with a miss on the same bank
+        //    must order miss_stream behind bank.ready so H2D/D2H on miss_stream never races s.drip.
+        check(cudaDeviceSynchronize());
+        tier.complete(tier.mark() + 1);
+        for (int e : {10, 11}) {
+            if (tier.peek(0, e) < 0) {
+                HostExpertTier::CpuLaneFetch fe{};
+                cache.begin_cpu_lane_fetch(0, {e}, fe);
+                cache.finish_cpu_lane_fetch(fe);
+                cache.release_host_tier_pins();
+            }
+        }
+        check(cudaDeviceSynchronize());
+        tier.complete(tier.mark() + 1);
+        delay_stream_k<<<1, 1>>>(15000000ULL);
+        require(cache.promote_async_batch({{0, 10, false}}, 0) == 1,
+                "promote_async_batch: queue layer 0 expert 10 before immediate prepare miss");
+        // Immediately prepare both in-flight promoted expert 10 and missing expert 11 without quiesce_drip.
+        const auto sl_race = cache.prepare(0, {10, 11});
+        cache.wait_misses();
+        require(sl_race.size() == 2 && cache.resident(0, 10) && cache.resident(0, 11),
+                "promote_async_batch: immediate prepare with miss keeps both promoted and missed experts");
+        for (int idx_e = 0; idx_e < 2; ++idx_e) {
+            const int eid = idx_e == 0 ? 10 : 11;
+            std::vector<uint16_t> ref_e(static_cast<size_t>(ff));
+            {
+                MixedExpertCache ref1(layers, experts, hidden, ff, experts, size_t(128) << 20, payload, nullptr);
+                const auto rsl = ref1.prepare(0, {eid}); ref1.wait_misses();
+                check(cudaMemcpy(dids, rsl.data(), sizeof(int), cudaMemcpyHostToDevice));
+                const auto rg = ref1.gate();
+                rg.fmt->expert_matvec(rg, dx, dy_ref, ff, dids, 1, 1, false, nullptr);
+                check(cudaDeviceSynchronize());
+                check(cudaMemcpy(ref_e.data(), dy_ref, size_t(ff) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            }
+            check(cudaMemcpy(dids, &sl_race[size_t(idx_e)], sizeof(int), cudaMemcpyHostToDevice));
+            const auto g = cache.gate();
+            g.fmt->expert_matvec(g, dx, dy_got, ff, dids, 1, 1, false, nullptr);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> got_e(static_cast<size_t>(ff));
+            check(cudaMemcpy(got_e.data(), dy_got, size_t(ff) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            require(std::memcmp(got_e.data(), ref_e.data(), size_t(ff) * sizeof(uint16_t)) == 0,
+                    "promote_async_batch: miss_stream ordered behind bank.ready produces bitwise-exact output");
+        }
+
+        // Verify zero leaked ordinary pins on elastic detach.
+        require(cache.quiesce_drip_noexcept(), "promote_async_batch: quiesce before detach");
+        check(cudaDeviceSynchronize());
+        tier.complete(tier.mark() + 1);
+        char * detached = tier.detach(1);
+        require(detached == c1, "promote_async_batch: elastic detach succeeds with zero leaked pins");
+        tier.attach(1, detached);
+
+        cache.set_miss_stream(nullptr);
+        check(cudaStreamDestroy(ms));
+    }
+
+    // 4) P1 regression: 1-slot bank containing A protects already-resident A when promote_async(0, {A, B}) is called.
+    {
+        MixedExpertCache one_slot(layers, experts, hidden, ff, /*slots=*/1, size_t(128) << 20, payload, nullptr);
+        cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+        one_slot.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/true, /*scan_bypass=*/false);
+        one_slot.set_miss_stream(ms);
+        (void) one_slot.prepare(0, {0});
+        one_slot.wait_misses();
+        check(cudaDeviceSynchronize());
+        tier.complete(tier.mark() + 1);
+        {
+            HostExpertTier::CpuLaneFetch f1{};
+            one_slot.begin_cpu_lane_fetch(0, {1}, f1);
+            one_slot.finish_cpu_lane_fetch(f1);
+            one_slot.release_host_tier_pins();
+        }
+        check(cudaDeviceSynchronize());
+        tier.complete(tier.mark() + 1);
+        const int blocked = one_slot.promote_async(0, {0, 1}, false);
+        require(blocked == 0 && one_slot.resident(0, 0) && !one_slot.resident(0, 1),
+                "promote_async_batch: 1-slot bank protects already-resident requested expert");
+        const int swapped = one_slot.promote_async(0, {1}, false);
+        require(swapped == 1 && one_slot.resident(0, 1) && !one_slot.resident(0, 0),
+                "promote_async_batch: 1-slot bank promotes B when resident A is not requested");
+        require(one_slot.quiesce_drip_noexcept(), "promote_async_batch: 1-slot quiesce");
+        one_slot.set_miss_stream(nullptr);
+        check(cudaStreamDestroy(ms));
+    }
+
+    check(cudaFree(dids)); check(cudaFree(dy_got)); check(cudaFree(dy_ref)); check(cudaFree(dx));
+    check(cudaFreeHost(c0));
+    check(cudaFreeHost(c1));
+}
+
 int main() {
-    try { run(48, 40, false); run(8, 60, true); run(8, 60, true, false); run_scan_bypass(false, true); run_scan_bypass(true, true); run_scan_bypass(false, true, true); run_scan_bypass(false, false); run_cpu_lane_api(); run_transient_scratch(); run_promote_async(); }
+    try { run(48, 40, false); run(8, 60, true); run(8, 60, true, false); run_scan_bypass(false, true); run_scan_bypass(true, true); run_scan_bypass(false, true, true); run_scan_bypass(false, false); run_cpu_lane_api(); run_transient_scratch(); run_promote_async(); run_promote_async_batch(); }
     catch (const std::exception & e) { std::fprintf(stderr, "host_tier_cache: FAIL %s\n", e.what()); return 1; }
     std::printf("host_tier_cache: ok\n");
     return 0;

@@ -128,12 +128,22 @@ public:
     std::vector<int> plan_cpu_lane_promotions(int layer, const std::vector<int> & cpu_miss_ids,
                                               int n_tokens, bool defer_heat, bool has_gpu_hits,
                                               int max_promote = 1, bool require_in_tier = false,
-                                              std::vector<int> * async_promote = nullptr);
+                                              std::vector<int> * async_promote = nullptr,
+                                              float * async_promote_gain = nullptr);
     // True when `layer` can run non-blocking background VRAM promotions on the cache's low-priority drip stream.
     bool can_promote_async(int layer) const;
+    struct AsyncPromoteItem {
+        int layer = -1;
+        int expert_id = -1;
+        bool defer_heat = false;
+    };
     // Queue non-blocking background D2H+H2D VRAM promotions for RAM-resident `expert_ids` on `layer` after
     // compute on `stream` finishes. Keeps at most one async promotion in flight across the cache; returns count issued.
     int promote_async(int layer, const std::vector<int> & expert_ids, bool defer_heat = false);
+    // Queue a paced batch of background D2H+H2D VRAM promotions across one or more layers in a single drip flight
+    // (bounded by `max_bytes` when non-zero; always admits at least one valid item). Records per-layer `bank.ready`
+    // events and a single `drip_done` / `tier_epoch(drip)` at completion.
+    int promote_async_batch(const std::vector<AsyncPromoteItem> & items, size_t max_bytes = 0);
     // Non-throwing drain of the background drip/async-promotion stream (for engine error cleanup & stream drains).
     bool quiesce_drip_noexcept() noexcept;
     // Async CPU-lane fetch: pins RAM-resident hits immediately in `out.ptrs` and kicks off background

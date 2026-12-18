@@ -804,14 +804,17 @@ void MixedExpertCache::commit_verify_heat(int layer, const int * committed_ids, 
 std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std::vector<int> & cpu_miss_ids,
                                                             int n_tokens, bool defer_heat, bool has_gpu_hits,
                                                             int max_promote, bool require_in_tier,
-                                                            std::vector<int> * async_promote) {
+                                                            std::vector<int> * async_promote,
+                                                            float * async_promote_gain) {
     auto & s = *state_;
     std::vector<int> promote;
     if (async_promote) async_promote->clear();
+    if (async_promote_gain) *async_promote_gain = 0.0f;
     if (layer < 0 || layer >= s.layers || cpu_miss_ids.empty()) return promote;
     const auto it = s.banks.find(layer);
     if (it == s.banks.end()) return cpu_miss_ids;  // bank not built yet: let GPU prepare() initialize it
     auto & bank = *it->second;
+    (void) State::reap_ready(bank);
 
     // Deduplicate incoming CPU misses while preserving order.
     std::vector<int> uniq;
@@ -841,33 +844,41 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
         const int take = std::min<int>(cap, int(uniq.size()));
         promote.assign(uniq.begin(), uniq.begin() + take);
     } else if (max_promote > 0 && use_adaptive) {
-        // Full bank: promote at most `max_promote` genuinely hot RAM-resident candidates that beat the
-        // coldest VRAM resident with hysteresis and recent decayed heat, keeping VRAM responsive across
-        // topic shifts without stalling GPU on NVMe reads.
-        float min_vram = 1e30f;
-        bool has_victim = false;
-        for (int j = 0; j < bank.cap; ++j) {
-            const int e = bank.ids[size_t(j)];
-            if (e < 0 || bank.dripping[size_t(j)]) continue;
-            const float sc = s.policy.blended(layer, e);
-            if (!has_victim || sc < min_vram) {
-                min_vram = sc;
-                has_victim = true;
+        const bool async_capable = s.async_promote_capable();
+        // When the caller opted into non-blocking async promotion on an async-capable GPU, never downgrade
+        // a still-pending bank to synchronous blocking `promote`: skip this layer until its drip finishes.
+        if (!(async_promote && async_capable && bank.pending)) {
+            // Full bank: promote at most `max_promote` genuinely hot RAM-resident candidates that beat the
+            // coldest VRAM resident with hysteresis and recent decayed heat, keeping VRAM responsive across
+            // topic shifts without stalling GPU on NVMe reads.
+            float min_vram = 1e30f;
+            bool has_victim = false;
+            for (int j = 0; j < bank.cap; ++j) {
+                const int e = bank.ids[size_t(j)];
+                if (e < 0 || bank.dripping[size_t(j)]) continue;
+                const float sc = s.policy.blended(layer, e);
+                if (!has_victim || sc < min_vram) {
+                    min_vram = sc;
+                    has_victim = true;
+                }
             }
-        }
-        if (has_victim) {
-            const float thresh = std::max(0.85f, min_vram * 1.50f);
-            std::vector<std::pair<float, int>> cands;
-            for (int id : uniq) {
-                if (require_in_tier && s.tier && s.tier->peek(layer, id) < 0) continue;
-                const float recent_heat = s.heat_of(layer, id);
-                const float sc = s.policy.blended(layer, id);
-                if (recent_heat >= 1.2f && sc > thresh) cands.push_back({sc, id});
+            if (has_victim) {
+                const float thresh = std::max(0.85f, min_vram * 1.50f);
+                std::vector<std::pair<float, int>> cands;
+                for (int id : uniq) {
+                    if (require_in_tier && s.tier && s.tier->peek(layer, id) < 0) continue;
+                    const float recent_heat = s.heat_of(layer, id);
+                    const float sc = s.policy.blended(layer, id);
+                    if (recent_heat >= 1.2f && sc > thresh) cands.push_back({sc, id});
+                }
+                std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+                const bool use_async = (async_promote && async_capable);
+                std::vector<int> & dst = use_async ? *async_promote : promote;
+                for (size_t i = 0; i < cands.size() && int(dst.size()) < max_promote; ++i)
+                    dst.push_back(cands[i].second);
+                if (use_async && async_promote_gain && !dst.empty())
+                    *async_promote_gain = cands[0].first / std::max(0.25f, min_vram);
             }
-            std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
-            std::vector<int> & dst = (async_promote && can_promote_async(layer)) ? *async_promote : promote;
-            for (size_t i = 0; i < cands.size() && int(dst.size()) < max_promote; ++i)
-                dst.push_back(cands[i].second);
         }
     }
 
@@ -923,9 +934,10 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
 
 bool MixedExpertCache::can_promote_async(int layer) const {
     const auto & s = *state_;
-    if (!s.tier || !s.registered || !s.miss_stream || host_coherent()) return false;
+    if (!s.async_promote_capable()) return false;
     const auto it = s.banks.find(layer);
-    return it != s.banks.end() && !it->second->pending;
+    if (it == s.banks.end()) return false;
+    return State::reap_ready(*it->second);
 }
 
 bool MixedExpertCache::quiesce_drip_noexcept() noexcept {
@@ -941,11 +953,19 @@ bool MixedExpertCache::quiesce_drip_noexcept() noexcept {
 }
 
 int MixedExpertCache::promote_async(int layer, const std::vector<int> & expert_ids, bool defer_heat) {
+    if (expert_ids.empty()) return 0;
+    std::vector<AsyncPromoteItem> items;
+    items.reserve(expert_ids.size());
+    for (int id : expert_ids) items.push_back({layer, id, defer_heat});
+    return promote_async_batch(items, /*max_bytes=*/0);
+}
+
+int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & items, size_t max_bytes) {
     auto & s = *state_;
-    if (!can_promote_async(layer) || expert_ids.empty()) return 0;
+    if (items.empty() || !s.async_promote_capable()) return 0;
     if (s.drip_flying) {
         const cudaError_t q = cudaEventQuery(s.drip_done);
-        if (q == cudaErrorNotReady) return 0;  // keep at most 1 async promotion in flight across the rank
+        if (q == cudaErrorNotReady) return 0;  // keep at most 1 async promotion flight across the rank
         checked(q);
         s.drip_flying = false;
         s.drip_unmark();
@@ -958,159 +978,237 @@ int MixedExpertCache::promote_async(int layer, const std::vector<int> & expert_i
     if (!s.drip_done) checked(cudaEventCreateWithFlags(&s.drip_done, cudaEventDisableTiming));
     s.tier_poll();
     struct UnpinTier { HostExpertTier * t; ~UnpinTier() { if (t) t->unpin_all(); } } unpin_tier{s.tier};
-    State::Bank & bank = *s.banks.at(layer);
+
     const bool use_adaptive = s.adaptive_heat && !host_coherent() && s.policy.layers > 0;
     const bool tier_do_demote = s.tier_copy_back || s.tier_decode_exclusive;
     const bool tier_do_release = s.tier_decode_exclusive;
-    const size_t exp_b = State::expert_bytes(bank);
 
-    const size_t max_items = expert_ids.size();
-    std::vector<void *> back_dst, h2d_dst;
-    std::vector<const void *> back_src, h2d_src;
-    std::vector<size_t> back_bytes, h2d_bytes;
-    std::vector<int> demoted;
     struct Commit {
         int slot, old_id, id;
         uint64_t old_age, old_pf_age;
         uint8_t old_spec;
     };
-    std::vector<Commit> commits;
-    back_dst.reserve(max_items * 6u);
-    back_src.reserve(max_items * 6u);
-    back_bytes.reserve(max_items * 6u);
-    h2d_dst.reserve(max_items * 6u);
-    h2d_src.reserve(max_items * 6u);
-    h2d_bytes.reserve(max_items * 6u);
-    demoted.reserve(max_items);
-    commits.reserve(max_items);
-
-    auto is_protected = [&](int e) {
-        return e >= 0 && std::find(expert_ids.begin(), expert_ids.end(), e) != expert_ids.end();
+    struct Selected {
+        int id = -1;
+        bool defer_heat = false;
+        const char * packed_src = nullptr;
+    };
+    struct LayerGroup {
+        int layer = -1;
+        State::Bank * bank = nullptr;
+        size_t exp_b = 0;
+        std::vector<Selected> want;
+        std::vector<void *> back_dst, h2d_dst;
+        std::vector<const void *> back_src, h2d_src;
+        std::vector<size_t> back_bytes, h2d_bytes;
+        std::vector<Commit> commits;
+        bool h2d_started = false;
     };
 
-    bool h2d_started = false;
-    try {
-        for (int id : expert_ids) {
-            if (id < 0 || id >= s.experts) continue;
-            if (std::find(bank.ids.begin(), bank.ids.end(), id) != bank.ids.end()) continue;
-            if (s.tier->peek(layer, id) < 0) continue;
-            const char * packed_src = s.tier->find(layer, id);
-            if (!packed_src) continue;
-            s.validate_prepacked(bank, packed_src);
+    // Phase 1: filter valid candidates up to `max_bytes` (always admitting at least one valid item)
+    // and touch every source block in HostTier BEFORE any demote() so no demotion in a shared size class
+    // can evict another selected item's source block within this batch.
+    std::vector<LayerGroup> groups;
+    size_t selected_bytes = 0;
+    size_t selected_count = 0;
+    for (const auto & item : items) {
+        if (item.layer < 0 || item.layer >= s.layers || item.expert_id < 0 || item.expert_id >= s.experts) continue;
+        const auto bit = s.banks.find(item.layer);
+        if (bit == s.banks.end()) continue;
+        State::Bank & bank = *bit->second;
+        if (!State::reap_ready(bank)) continue;
+        if (std::find(bank.ids.begin(), bank.ids.end(), item.expert_id) != bank.ids.end()) continue;
+        if (s.tier->peek(item.layer, item.expert_id) < 0) continue;
 
-            int target = -1;
-            bool skipped_drip = false;
-            if (use_adaptive) {
-                static const std::vector<uint8_t> no_protected;
-                target = s.policy.pick_victim(layer, bank.ids, bank.ages, bank.dripping, is_protected,
-                                              no_protected, false, skipped_drip, &bank.in_use);
-            } else {
-                double vt = 0.0;
-                for (int pass = 0; pass < 2 && target < 0; ++pass) {
-                    for (int j = 0; j < bank.cap; ++j) {
-                        const int old = bank.ids[size_t(j)];
-                        if (is_protected(old) || bank.dripping[size_t(j)]) continue;
-                        if (pass == 0 && bank.in_use[size_t(j)]) continue;
-                        if (old < 0) { target = j; break; }
-                        const double vj = s.heat_of(layer, old);
-                        if (target < 0 || vj < vt || (vj == vt && bank.ages[size_t(j)] < bank.ages[size_t(target)])) {
-                            target = j;
-                            vt = vj;
+        auto git = std::find_if(groups.begin(), groups.end(),
+                                [&](const LayerGroup & g) { return g.layer == item.layer; });
+        if (git != groups.end()) {
+            const bool dup = std::any_of(git->want.begin(), git->want.end(),
+                                         [&](const Selected & x) { return x.id == item.expert_id; });
+            if (dup) continue;
+        }
+        const size_t exp_b = State::expert_bytes(bank);
+        if (selected_count > 0 && max_bytes > 0) {
+            if (selected_bytes >= max_bytes) break;
+            if (selected_bytes + exp_b > max_bytes) continue;
+        }
+
+        const char * packed_src = s.tier->find_pinned(item.layer, item.expert_id);
+        if (!packed_src) continue;
+        s.validate_prepacked(bank, packed_src);
+        if (git == groups.end()) {
+            groups.push_back(LayerGroup{});
+            git = groups.end() - 1;
+            git->layer = item.layer;
+            git->bank = &bank;
+            git->exp_b = exp_b;
+        }
+        git->want.push_back({item.expert_id, item.defer_heat, packed_src});
+        selected_bytes += exp_b;
+        ++selected_count;
+    }
+    if (selected_count == 0) return 0;
+
+    std::vector<std::pair<int, int>> demoted;
+    demoted.reserve(selected_count);
+    int total_commits = 0;
+    try {
+        // Phase 2: pick victims, allocate demotion homes, and update bank metadata per layer group.
+        for (auto & grp : groups) {
+            const int layer = grp.layer;
+            State::Bank & bank = *grp.bank;
+            const size_t n_want = grp.want.size();
+            grp.back_dst.reserve(n_want * 6u);
+            grp.back_src.reserve(n_want * 6u);
+            grp.back_bytes.reserve(n_want * 6u);
+            grp.h2d_dst.reserve(n_want * 6u);
+            grp.h2d_src.reserve(n_want * 6u);
+            grp.h2d_bytes.reserve(n_want * 6u);
+            grp.commits.reserve(n_want);
+
+            // Protect every expert requested for this layer (including already-resident IDs filtered in Phase 1).
+            auto is_protected = [&](int e) {
+                if (e < 0) return false;
+                return std::any_of(items.begin(), items.end(), [&](const AsyncPromoteItem & req) {
+                    return req.layer == layer && req.expert_id == e;
+                });
+            };
+            for (const auto & sel : grp.want) {
+                if (std::find(bank.ids.begin(), bank.ids.end(), sel.id) != bank.ids.end()) continue;
+                int target = -1;
+                bool skipped_drip = false;
+                if (use_adaptive) {
+                    static const std::vector<uint8_t> no_protected;
+                    target = s.policy.pick_victim(layer, bank.ids, bank.ages, bank.dripping, is_protected,
+                                                  no_protected, false, skipped_drip, &bank.in_use);
+                } else {
+                    double vt = 0.0;
+                    for (int pass = 0; pass < 2 && target < 0; ++pass) {
+                        for (int j = 0; j < bank.cap; ++j) {
+                            const int old = bank.ids[size_t(j)];
+                            if (is_protected(old) || bank.dripping[size_t(j)]) continue;
+                            if (pass == 0 && bank.in_use[size_t(j)]) continue;
+                            if (old < 0) { target = j; break; }
+                            const double vj = s.heat_of(layer, old);
+                            if (target < 0 || vj < vt || (vj == vt && bank.ages[size_t(j)] < bank.ages[size_t(target)])) {
+                                target = j;
+                                vt = vj;
+                            }
                         }
                     }
                 }
-            }
-            if (target < 0) continue;
-            const int old_id = bank.ids[size_t(target)];
-            if (tier_do_demote && old_id >= 0) {
-                const uint16_t hint = s.demote_freq_hint(layer, old_id);
-                if (char * home = s.tier->demote(layer, old_id, s.tier_fence, hint)) {
-                    demoted.push_back(old_id);
-                    const size_t d2h_b = for_each_bank_plane(bank, target, [&](char * dev, size_t po, size_t bytes) {
-                        back_dst.push_back(home + po);
-                        back_src.push_back(dev);
-                        back_bytes.push_back(bytes);
-                    });
-                    ++s.counters.demote_copies;
-                    s.counters.demote_bytes += d2h_b;
-                } else if (s.tier->peek(layer, old_id) >= 0) {
-                    ++s.counters.demote_skipped;
+                if (target < 0) continue;
+                const int old_id = bank.ids[size_t(target)];
+                if (tier_do_demote && old_id >= 0) {
+                    const uint16_t hint = s.demote_freq_hint(layer, old_id);
+                    if (char * home = s.tier->demote(layer, old_id, s.tier_fence, hint)) {
+                        demoted.push_back({layer, old_id});
+                        const size_t d2h_b = for_each_bank_plane(bank, target, [&](char * dev, size_t po, size_t bytes) {
+                            grp.back_dst.push_back(home + po);
+                            grp.back_src.push_back(dev);
+                            grp.back_bytes.push_back(bytes);
+                        });
+                        ++s.counters.demote_copies;
+                        s.counters.demote_bytes += d2h_b;
+                    } else if (s.tier->peek(layer, old_id) >= 0) {
+                        ++s.counters.demote_skipped;
+                    }
                 }
+                const size_t off = for_each_bank_plane(bank, target, [&](char * dev, size_t po, size_t bytes) {
+                    grp.h2d_dst.push_back(dev);
+                    grp.h2d_src.push_back(sel.packed_src + po);
+                    grp.h2d_bytes.push_back(bytes);
+                    ++s.counters.miss_copies;
+                });
+                s.counters.transfer_bytes += off;
+                s.counters.miss_copy_bytes += off;
+                if (old_id >= 0) ++s.counters.evictions;
+                ++s.counters.misses;
+
+                grp.commits.push_back({target, old_id, sel.id, bank.ages[size_t(target)], bank.pf_age[size_t(target)],
+                                       bank.speculative[size_t(target)]});
+                s.note_evict(layer, bank, target);
+                s.note_fetch(layer, sel.id, grp.exp_b);
+                bank.ids[size_t(target)] = sel.id;
+                bank.ages[size_t(target)] = sel.defer_heat ? 0 : ++s.clock;
+                bank.pf_age[size_t(target)] = 0;
+                bank.speculative[size_t(target)] = 0;
+                bank.inflight[size_t(target)] = 1;
+                ++total_commits;
             }
-            const size_t off = for_each_bank_plane(bank, target, [&](char * dev, size_t po, size_t bytes) {
-                h2d_dst.push_back(dev);
-                h2d_src.push_back(packed_src + po);
-                h2d_bytes.push_back(bytes);
-                ++s.counters.miss_copies;
-            });
-            s.counters.transfer_bytes += off;
-            s.counters.miss_copy_bytes += off;
-            if (old_id >= 0) ++s.counters.evictions;
-            ++s.counters.misses;
-
-            commits.push_back({target, old_id, id, bank.ages[size_t(target)], bank.pf_age[size_t(target)],
-                               bank.speculative[size_t(target)]});
-            s.note_evict(layer, bank, target);
-            s.note_fetch(layer, id, exp_b);
-            bank.ids[size_t(target)] = id;
-            bank.ages[size_t(target)] = defer_heat ? 0 : ++s.clock;
-            bank.pf_age[size_t(target)] = 0;
-            bank.speculative[size_t(target)] = 0;
-            bank.inflight[size_t(target)] = 1;
         }
-        if (commits.empty()) return 0;
+        if (total_commits == 0) return 0;
 
-        // Order background D2H+H2D after this layer's compute on `s.stream` and any prior copies on `s.miss_stream`.
-        if (!bank.released) checked(cudaEventCreateWithFlags(&bank.released, cudaEventDisableTiming));
-        checked(cudaEventRecord(bank.released, s.stream));
-        bank.used = true;
-        checked(cudaStreamWaitEvent(s.drip, bank.released, 0));
+        // Phase 3: order background D2H+H2D after compute on `s.stream` and prior copies on `s.miss_stream`,
+        // then submit each layer's copies and record per-layer `bank.ready` events before one `drip_done` / epoch.
         if (s.miss_stream) {
             if (!s.order_ev) checked(cudaEventCreateWithFlags(&s.order_ev, cudaEventDisableTiming));
             checked(cudaEventRecord(s.order_ev, s.miss_stream));
             checked(cudaStreamWaitEvent(s.drip, s.order_ev, 0));
         }
-        if (!back_dst.empty()) {
-            checked(tqllm_cuda::memcpy_batch_async(back_dst.data(), back_src.data(), back_bytes.data(),
-                                                   back_dst.size(), s.drip, true));
+        cudaEvent_t last_released = nullptr;
+        for (auto & grp : groups) {
+            if (grp.commits.empty()) continue;
+            State::Bank & bank = *grp.bank;
+            if (!bank.released) checked(cudaEventCreateWithFlags(&bank.released, cudaEventDisableTiming));
+            checked(cudaEventRecord(bank.released, s.stream));
+            bank.used = true;
+            last_released = bank.released;
         }
-        if (!h2d_dst.empty()) {
-            h2d_started = true;
-            checked(tqllm_cuda::memcpy_batch_async(h2d_dst.data(), h2d_src.data(), h2d_bytes.data(),
-                                                   h2d_dst.size(), s.drip, true));
+        if (last_released) checked(cudaStreamWaitEvent(s.drip, last_released, 0));
+        for (auto & grp : groups) {
+            if (grp.commits.empty()) continue;
+            State::Bank & bank = *grp.bank;
+            if (!grp.back_dst.empty()) {
+                checked(tqllm_cuda::memcpy_batch_async(grp.back_dst.data(), grp.back_src.data(), grp.back_bytes.data(),
+                                                       grp.back_dst.size(), s.drip, true));
+            }
+            if (!grp.h2d_dst.empty()) {
+                grp.h2d_started = true;
+                checked(tqllm_cuda::memcpy_batch_async(grp.h2d_dst.data(), grp.h2d_src.data(), grp.h2d_bytes.data(),
+                                                       grp.h2d_dst.size(), s.drip, true));
+            }
+            if (!bank.ready) checked(cudaEventCreateWithFlags(&bank.ready, cudaEventDisableTiming));
+            checked(cudaEventRecord(bank.ready, s.drip));
+            bank.pending = true;
         }
-        if (tier_do_release) {
-            for (const auto & c : commits) s.tier->release(layer, c.id);
-        }
-        if (!bank.ready) checked(cudaEventCreateWithFlags(&bank.ready, cudaEventDisableTiming));
-        checked(cudaEventRecord(bank.ready, s.drip));
-        bank.pending = true;
         checked(cudaEventRecord(s.drip_done, s.drip));
         s.drip_flying = true;
-        s.tier_epoch(s.drip);
-        return int(commits.size());
-    } catch (...) {
-        if (s.drip) cudaStreamSynchronize(s.drip);
-        for (const auto & c : commits) {
-            if (bank.ids[size_t(c.slot)] == c.id) {
-                if (h2d_started) {
-                    // H2D submission may have overwritten slot contents: invalidate instead of restoring old_id.
-                    bank.ids[size_t(c.slot)] = -1;
-                    bank.ages[size_t(c.slot)] = 0;
-                    bank.pf_age[size_t(c.slot)] = 0;
-                    bank.speculative[size_t(c.slot)] = 0;
-                } else {
-                    bank.ids[size_t(c.slot)] = c.old_id;
-                    bank.ages[size_t(c.slot)] = c.old_age;
-                    bank.pf_age[size_t(c.slot)] = c.old_pf_age;
-                    bank.speculative[size_t(c.slot)] = c.old_spec;
-                }
-                bank.inflight[size_t(c.slot)] = 0;
+        if (tier_do_release) {
+            for (const auto & grp : groups) {
+                for (const auto & c : grp.commits) s.tier->release(grp.layer, c.id);
             }
         }
-        bank.pending = false;
-        s.drip_flying = false;
-        for (int old_id : demoted) s.tier->discard(layer, old_id);
+        s.tier_epoch(s.drip);
+        return total_commits;
+    } catch (...) {
+        const bool drip_synced = !s.drip || cudaStreamSynchronize(s.drip) == cudaSuccess;
+        for (auto & grp : groups) {
+            State::Bank & bank = *grp.bank;
+            for (const auto & c : grp.commits) {
+                if (bank.ids[size_t(c.slot)] == c.id) {
+                    if (grp.h2d_started || !drip_synced) {
+                        // H2D submission may have overwritten slot contents (or drip failed to drain):
+                        // invalidate instead of restoring old_id.
+                        bank.ids[size_t(c.slot)] = -1;
+                        bank.ages[size_t(c.slot)] = 0;
+                        bank.pf_age[size_t(c.slot)] = 0;
+                        bank.speculative[size_t(c.slot)] = 0;
+                    } else {
+                        bank.ids[size_t(c.slot)] = c.old_id;
+                        bank.ages[size_t(c.slot)] = c.old_age;
+                        bank.pf_age[size_t(c.slot)] = c.old_pf_age;
+                        bank.speculative[size_t(c.slot)] = c.old_spec;
+                    }
+                    bank.inflight[size_t(c.slot)] = 0;
+                }
+            }
+            if (drip_synced) bank.pending = false;
+        }
+        if (drip_synced) {
+            s.drip_flying = false;
+            for (const auto & [l, old_id] : demoted) s.tier->discard(l, old_id);
+        }
         throw;
     }
 }

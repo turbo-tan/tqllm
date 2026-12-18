@@ -129,7 +129,7 @@ int proj_vec_width(const ResolvedProj & rp, size_t w_bytes, int rows, int cols) 
         const int kh = cpu::x3_body_kh(rows, cols, w_bytes);
         return (kh >= 4 && kh <= 6) ? 6 : 5;
     }
-    if (rp.kind == ProjKind::IqBank) return 5;
+    if (rp.kind == ProjKind::IqBank) return 6;
     if (rp.type == cpu::kK4 || rp.type == cpu::kK5 || rp.type == cpu::kK6) return 1;
     if (rp.type == GGML_MXFP4 || rp.type == cpu::kMxfp4Split) return 5;
     if (rp.type == GGML_Q8_0 || rp.type == cpu::kQ8e) return 4;

@@ -61,6 +61,9 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     if (bank && bank->pending) {
         checked(cudaStreamWaitEvent(s.stream, bank->ready, 0));
         if (s.stream != cudaStreamPerThread) checked(cudaStreamWaitEvent(cudaStreamPerThread, bank->ready, 0));
+        if (s.miss_stream) checked(cudaStreamWaitEvent(s.miss_stream, bank->ready, 0));
+        if (s.own_miss && s.own_miss != s.miss_stream) checked(cudaStreamWaitEvent(s.own_miss, bank->ready, 0));
+        checked(s.raw_repack.wait_event(bank->ready));
         bank->pending = false; std::fill(bank->inflight.begin(), bank->inflight.end(), 0);
     }
     if (bank) for (int j = 0; j < bank->cap; ++j) if (is_needed(bank->ids[j])) {

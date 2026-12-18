@@ -1143,7 +1143,7 @@ private:
         // int8 tensor-core GEMM (llama.cpp's MMQ on our banks) when all three projections have it: gate / up read the
         // tokens quantised once (group entry = assignment, row = entry / topk), down the assignments' activations
         const int ig = Y.e_gate.fmt->gemm_f32_id(), iu = Y.e_up.fmt->gemm_f32_id(), id = Y.e_down.fmt->gemm_f32_id();
-        if (tqllm_cuda::mmq_supports(ig, H_) && tqllm_cuda::mmq_supports(iu, H_) && tqllm_cuda::mmq_supports(id, effl_)) {
+        if (ig == iu && tqllm_cuda::mmq_supports(ig, H_) && tqllm_cuda::mmq_supports(iu, H_) && tqllm_cuda::mmq_supports(id, effl_)) {
             std::vector<int> ch(static_cast<size_t>(experts_));
             ck(cudaMemcpyAsync(ch.data(), moe_counts_.p, ch.size() * sizeof(int), cudaMemcpyDeviceToHost, stream_));
             ck(cudaStreamSynchronize(stream_));
@@ -1155,11 +1155,11 @@ private:
             };
             // IQ1_S reads each 32-value block's sum (DS4 layout); gate and up share one format per layer
             if (ig != iu) throw std::runtime_error("minimax: gate and up in different formats");
-            tqllm_cuda::mmq_quantize_act(xh, n, H_, mq_x_.p, stream_, ig == 11);
+            tqllm_cuda::mmq_quantize_act(xh, n, H_, mq_x_.p, stream_, tqllm_cuda::mmq_act_layout(ig));
             mmq(Y.e_gate, ig, effl_, mq_x_.p, n, topk_, ye_g_);
             mmq(Y.e_up, iu, effl_, mq_x_.p, n, topk_, ye_u_);
             tqllm_cuda::mm_swigluoai_bf16(ye_g_, ye_u_, act_.as<__half>(), A * effl_, alpha_, limit_, stream_);
-            tqllm_cuda::mmq_quantize_act(act_.as<__half>(), A, effl_, mq_a_.p, stream_, id == 11);
+            tqllm_cuda::mmq_quantize_act(act_.as<__half>(), A, effl_, mq_a_.p, stream_, tqllm_cuda::mmq_act_layout(id));
             mmq(Y.e_down, id, H_, mq_a_.p, A, 1, yd_.as<bf16>());
             ffn(Y.sh_gate_up, Y.sh_down, xn_.as<float>(), sh_.as<float>(), n);
             tqllm_cuda::moe_common::moe_sum(yd_.as<bf16>(), d_w_.as<float>(), sh_.as<float>(), fo_.as<float>(), topk_, H_, stream_, n);

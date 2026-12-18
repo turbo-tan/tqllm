@@ -59,9 +59,7 @@ void Ds41CancelGate::follow() {
 void Ds41Cuda::finish_prefill_cancel(bool broadcast) {
     valid = false;
     generated.clear();
-    cached_tokens.clear();
-    cached_images.clear();
-    pending_images.clear();
+    clear_session_state();
     first_logits_ready = false;
     if (!broadcast) {
         if (tp) {
@@ -916,9 +914,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
     Ds41CancelGate gate{tp.get(), is_prefill};
     auto fail = [&]() noexcept {
         valid = false;
-        cached_tokens.clear();
-        cached_images.clear();
-        pending_images.clear();
+        clear_session_state();
         // Ready may be downstream of a peer receive. Signal the split before blocking on either stream.
         if (tp) tp->shutdown();
         first_logits_ready = false;
@@ -939,6 +935,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                              build_window_image_mask(pf_session.images, pos, n, img_mask);
         if (pos == 0) history.clear();
         if (lo == 0) {
+            pending_async_promotes.clear();
             gate.check();
             if (has_img) {
                 std::vector<int64_t> rows(static_cast<size_t>(n));
@@ -971,9 +968,10 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             lap(Ds41Prof::embed);
         } else {
             gate.follow();
-            // Hide background refill of borrowed banks behind the upstream rank's forward pass during decode.
+            // Hide background refill and paced async promotions behind the upstream rank's forward pass during decode.
             const auto t_wait0 = std::chrono::steady_clock::now();
-            if (decode) drip_refill_quietly(current_peer_drip_budget());
+            if (decode) run_peer_wait_work();
+            else pending_async_promotes.clear();
             relay(incoming, false, pos, n);
             // Block (0% CPU) until upstream peer relay completes so idle local ranks never spin-steal
             // a physical CPU core from the active rank's HostTierCpuExec worker pool.
@@ -1074,8 +1072,8 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             relay(outgoing, true, pos, n);
             lap(Ds41Prof::relay_send);
             t_post_relay = std::chrono::steady_clock::now();
-            // Downstream rank is now running its layers; refill empty slots of borrowed banks in parallel.
-            if (decode) drip_refill_quietly(current_peer_drip_budget());
+            // Downstream rank is now running its layers; refill empty slots of borrowed banks or flush paced promotions.
+            if (decode) run_peer_wait_work();
         }
         uint32_t next = 0;
         if (hi == cfg.n_layer && (sample || capture)) {
@@ -1104,6 +1102,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
         else synchronize();
         lap(Ds41Prof::head);
         if (tp && !tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
+        if (decode && lo == 0 && hi == cfg.n_layer) flush_deferred_async_promotes();
         position = uint32_t(pos + n);
         record_cached(ids, uint32_t(pos), n);
         valid = true;
