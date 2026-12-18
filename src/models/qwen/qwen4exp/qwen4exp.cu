@@ -1989,3 +1989,5 @@ void fn_add_broadcast_f32(const float * src, float * dst, int h, int hc, int n, 
     fn_add_broadcast_f32_k<<<grid, 256, 0, s>>>(src, dst, h, hc, n);
 }
 } // namespace tqllm_cuda
+
+[[maybe_unused]] static const int tq_ci_probe_cu = 2;  // CI timing probe, reverted
