@@ -559,7 +559,7 @@ std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoCho
     if (o_in.tp_rank > 0 && o_in.tp_peer.empty())
         throw std::invalid_argument("--split layer: rank " + std::to_string(o_in.tp_rank) + " needs --tp-peer");
     auto comm = std::make_shared<TpComm>(o_in.tp_rank, o_in.tp_world, o_in.tp_peer.empty() ? "127.0.0.1" : o_in.tp_peer,
-                                         o_in.tp_port, "nemochonk-v1");
+                                         o_in.tp_port, "nemochonk-v2");
     try {
         EngineOptions o = o_in;
         const uint64_t margin = fit_margin(o.fit, o.fit_target_mb, false);
@@ -603,6 +603,15 @@ std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoCho
             int32_t ready = 1;
             std::vector<int32_t> bar(size_t(comm->world()), 0);
             comm->ctl_all_gather(&ready, bar.data(), sizeof ready);
+            // Pass 1: calibrate CPU/DDR/PCIe one rank at a time BEFORE any rank pins host RAM via
+            // cudaMallocHost, eliminating cross-rank contention and kernel page-compaction jitter.
+            for (int turn = comm->world() - 1; turn >= 0; --turn) {
+                if (comm->rank() == turn) nemochonk_calibrate_cpu_lane(e);
+                int32_t t_id = turn;
+                comm->ctl_all_gather(&t_id, bar.data(), sizeof t_id);
+            }
+            // Pass 2: attach elastic host-tier chunks one rank at a time (heaviest downstream rank first)
+            // so concurrent local ranks do not race on cudaMallocHost or starve the downstream rank.
             for (int turn = comm->world() - 1; turn >= 0; --turn) {
                 if (comm->rank() == turn) nemochonk_fit_host_tier(e);
                 int32_t t_id = turn;
@@ -644,7 +653,10 @@ void register_builtin_engines() {
                                                    return make_nemochonk_engine(g, cfg, ctx, {0, layers}, {}, 0, margin,
                                                                                 planned, 0, use_mtp, reuse);
                                                },
-                                               [](Engine & e) { nemochonk_fit_host_tier(e); });
+                                               [](Engine & e) {
+                                                   nemochonk_calibrate_cpu_lane(e);
+                                                   nemochonk_fit_host_tier(e);
+                                               });
                      }, false});
     register_engine({"deepseek41", [](const std::filesystem::path &p) {
                          return (p.extension() == ".gguf" && gguf_architecture(p.string()) == "deepseek41") ||

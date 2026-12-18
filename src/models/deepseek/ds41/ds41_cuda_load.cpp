@@ -872,65 +872,8 @@ void Ds41Cuda::calibrate_cpu_lane_once() {
     if (cpu_lane_calibrated || !cpu_exec) return;
     cpu_lane_calibrated = true;
 
-    int coherent = 0;
-    {
-        int dev = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess)
-            coherent = 0;
-    }
-    // 1) Measure actual pinned-host -> device PCIe H2D link speed (~15 ms).
-    // Warm up the link first and take the upper quartile of 5 bursts so a GPU that idled into P8
-    // (low PCIe gen) while waiting on another rank's startup never poisons the measured link rate.
-    pcie_h2d_gbps = 12.0;
-    if (!coherent) {
-        constexpr size_t kProbeBytes = size_t(16) << 20;
-        constexpr int kWarmups = 4;
-        constexpr int kSamples = 5;
-        void *h_tmp = nullptr, *d_tmp = nullptr;
-        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-        const bool ok_alloc = cudaMallocHost(&h_tmp, kProbeBytes) == cudaSuccess &&
-                              cudaMalloc(&d_tmp, kProbeBytes) == cudaSuccess &&
-                              cudaEventCreate(&ev0) == cudaSuccess &&
-                              cudaEventCreate(&ev1) == cudaSuccess;
-        if (ok_alloc) {
-            std::memset(h_tmp, 0, kProbeBytes);
-            cudaStream_t ps = miss_stream ? miss_stream.get() : s();
-            bool ok = true;
-            for (int w = 0; w < kWarmups && ok; ++w)
-                ok = cudaMemcpyAsync(d_tmp, h_tmp, kProbeBytes, cudaMemcpyHostToDevice, ps) == cudaSuccess;
-            if (ok) ok = cudaStreamSynchronize(ps) == cudaSuccess;
-            std::vector<double> samples;
-            samples.reserve(size_t(kSamples));
-            for (int r = 0; r < kSamples && ok; ++r) {
-                const bool ok_copy = cudaEventRecord(ev0, ps) == cudaSuccess &&
-                                     cudaMemcpyAsync(d_tmp, h_tmp, kProbeBytes, cudaMemcpyHostToDevice, ps) == cudaSuccess &&
-                                     cudaMemcpyAsync(d_tmp, h_tmp, kProbeBytes, cudaMemcpyHostToDevice, ps) == cudaSuccess &&
-                                     cudaEventRecord(ev1, ps) == cudaSuccess &&
-                                     cudaEventSynchronize(ev1) == cudaSuccess;
-                float ms = 0.0f;
-                if (ok_copy && cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms > 0.05f) {
-                    samples.push_back((2.0 * double(kProbeBytes)) / (double(ms) * 1.0e6));
-                } else {
-                    ok = false;
-                }
-            }
-            if (!samples.empty()) {
-                std::sort(samples.begin(), samples.end());
-                // Upper quartile (index 3 of 5) filters P-state ramp-up without trusting a single outlier.
-                const double gbps = samples[(samples.size() * 3u) / 4u];
-                pcie_h2d_gbps = std::clamp(gbps, 4.0, 128.0);
-            } else {
-                (void) cudaGetLastError();
-            }
-        } else {
-            (void) cudaGetLastError();
-        }
-        if (ev0) (void) cudaEventDestroy(ev0);
-        if (ev1) (void) cudaEventDestroy(ev1);
-        if (d_tmp) (void) cudaFree(d_tmp);
-        if (h_tmp) (void) cudaFreeHost(h_tmp);
-    }
+    // 1) Measure actual pinned-host -> device PCIe H2D link speed (~15 ms on discrete GPUs).
+    pcie_h2d_gbps = measure_pcie_h2d_gbps(miss_stream ? miss_stream.get() : s());
 
     // 2) Measure sustained host DDR streaming read bandwidth (~5 ms).
     host_ddr_gbps = cpu_exec->measure_ddr_gbps();
