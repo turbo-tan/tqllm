@@ -69,6 +69,19 @@ inline size_t kv_fill_host_pages(size_t written, size_t page, size_t share, size
     const size_t w = (written + page - 1) / page, s = share / page;
     return std::min(w, std::max(front, w > s ? w - s : 0));
 }
+// --prompt-cache, one request's start once its reused prefix `reused` is final: which of the slot's kept states it can no
+// longer read, so they go before the plan reads the free memory. The snapshot (recurrent / conv / PLE state at snap_) is
+// read only by a restore (reused > 0); the grid and block states only while the K/V below them is kept. The plan's room
+// was measured at start with none of them on the device, so one left in place is device memory the plan neither counts
+// nor releases.
+struct KeptStateDrops { bool snapshot = false, grid = false, block = false; };
+inline KeptStateDrops kept_states_unread(int reused, int grid_snap, int block_snap) {
+    KeptStateDrops d;
+    d.snapshot = reused <= 0;  // a new conversation (its last one is in the park, on the host, when there is one)
+    d.grid = reused <= 0 || reused < grid_snap;
+    d.block = reused <= 0 || reused < block_snap;
+    return d;
+}
 struct MemShape {
     int attention_layers = 0;  // layers with QSA indexer keys
     int kv_heads = 0, head_dim = 0, index_dim = 0;
