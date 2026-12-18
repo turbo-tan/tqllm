@@ -29,6 +29,16 @@ struct Qwen4ExpConfig {
 // value dim), ssm_alpha = value heads.
 struct MergedSplit { std::string merged, a, b; uint64_t rows_b = 0; };
 std::vector<MergedSplit> qwen4exp_merged_splits(int blocks, int hc, uint64_t ssm_inner, uint64_t ssm_heads);
+// The other direction, for engines that read the merged matrix (Vulkan): where its rows come from in this file. Either the
+// merged tensor itself (parts = {merged}) or, in a file that stores the split pair (tqLLM's own converts, e.g. the v2
+// Qwen4-35B-A3B files), parts = {a, b}: a's rows then b's, concatenated byte for byte (row-major, so the stacked image is
+// the merged tensor's). Both halves must have one type, the same columns and b must have rows_b rows; otherwise, or when
+// neither form is in the file, throws naming both.
+struct StackedSource { std::vector<std::string> parts; uint32_t type = 0; uint64_t cols = 0, rows = 0; };
+StackedSource qwen4exp_stacked_source(const GgufFile &, const MergedSplit &);
+// Bytes of one row of a host-gathered row table (the PLE n-gram table) of `cols` weights, or 0 when the host does not
+// decode that type row by row (dequantize_host): F32 / F16 / BF16 / Q8_0 (v1 files) and IQ4_NL (v2 files).
+size_t qwen4exp_table_row_bytes(uint32_t type, uint64_t cols);
 Qwen4ExpConfig qwen4exp_config(const GgufFile &);
 
 // One instance per sequence. Rejected speculative tokens are removed before the next append.

@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -160,6 +161,7 @@ public:
         }
         width_ = uint32_t(2 * kh_ * dk_ + vh_ * dv_);
         const uint32_t H = uint32_t(hidden_), HC = H * uint32_t(hc_);
+        for (auto & s : qwen4exp_merged_splits(blocks, hc_, uint64_t(vh_) * dv_, uint64_t(vh_))) stacked_.emplace(s.merged, std::move(s));
         tables_ = dev_.device_buffer(vk::iq_tables().size() * 4);
         { const auto t = vk::iq_tables(); dev_.upload(tables_, 0, t.data(), t.size() * 4); }
 
@@ -287,7 +289,8 @@ public:
             owner->advise_random("per_layer_token_embd.weight");
             ngram_bytes_ = owner->tensor("per_layer_token_embd.weight").data;
             ngram_dim_ = uint32_t(ngram_->ne.at(0));
-            if (ngram_->type != GGML_Q8_0 && ngram_->type != GGML_BF16 && ngram_->type != GGML_F32)
+            ngram_row_bytes_ = qwen4exp_table_row_bytes(ngram_->type, ngram_dim_);
+            if (!ngram_row_bytes_)
                 throw std::invalid_argument("not built for Vulkan: n-gram table type " + std::to_string(ngram_->type));
             if (ngram_dim_ != uint32_t(cfg_.ple_dim))
                 throw std::invalid_argument("qwen4exp: n-gram row width != PLE dim per head");
@@ -779,6 +782,10 @@ private:
     std::unique_ptr<MappedGguf> ngram_map_;
     const char * ngram_bytes_ = nullptr;
     uint32_t ngram_dim_ = 0;
+    size_t ngram_row_bytes_ = 0;  // one n-gram row in the file (qwen4exp_table_row_bytes: Q8_0, IQ4_NL, ...)
+    // merged matrices the shaders read as one (hc down + inject, qkv + gate, beta + alpha), by merged name: a file that
+    // stores the split pair has its rows stacked at load (qwen4exp_stacked_source), as the CUDA and Metal paths read either
+    std::map<std::string, MergedSplit> stacked_;
     Buffer ple_in_, pk_, pkn_, pqn_, pval_, pgate_, pgn_;
     std::unique_ptr<vk::VkDflash2> drafter_;
     Buffer feat_;
@@ -788,36 +795,51 @@ private:
 
     // ---- loading ----
     Mat matrix(const std::string & name, uint32_t cols, uint32_t rows) {
-        const auto & t = tensor_at(map_.file(), name);
-        if (t.ne.size() != 2 || t.ne[0] != cols || t.ne[1] != rows)
-            throw std::invalid_argument("qwen4exp tensor shape: " + name + " " + gguf_shape_string(t));
-        if (!vk::iq_type(t.type) && !mat_suffix(t.type))
-            throw std::invalid_argument("not built for Vulkan: " + name + " has weight type " + std::to_string(t.type));
-        if (vk::iq_type(t.type) && cols % 256) throw std::invalid_argument("not built for Vulkan: " + name + " columns");
+        // the file's tensor, or for a merged name in a file with the split pair, the pair's rows stacked (one host copy,
+        // freed after the upload; Q8_0 / Q6_K are re-laid out below over the stacked blocks, as for a merged tensor)
+        StackedSource src;
+        if (const auto st = stacked_.find(name); st != stacked_.end()) src = qwen4exp_stacked_source(map_.file(), st->second);
+        else {
+            const auto & t = tensor_at(map_.file(), name);
+            if (t.ne.size() != 2) throw std::invalid_argument("qwen4exp tensor shape: " + name + " " + gguf_shape_string(t));
+            src = {{name}, t.type, t.ne[0], t.ne[1]};
+        }
+        if (src.cols != cols || src.rows != rows)
+            throw std::invalid_argument("qwen4exp tensor shape: " + name + " [" + std::to_string(src.cols) + ", " + std::to_string(src.rows) + "]");
+        if (!vk::iq_type(src.type) && !mat_suffix(src.type))
+            throw std::invalid_argument("not built for Vulkan: " + name + " has weight type " + std::to_string(src.type));
+        if (vk::iq_type(src.type) && cols % 256) throw std::invalid_argument("not built for Vulkan: " + name + " columns");
+        std::vector<char> joined;
+        GgufBytes bytes = map_.tensor(src.parts[0]);
+        if (src.parts.size() > 1) {
+            for (const auto & part : src.parts) { const auto b = map_.tensor(part); joined.insert(joined.end(), b.data, b.data + b.size); }
+            bytes = {joined.data(), joined.size()};
+        }
+        if (bytes.size != row_bytes(src.type, cols) * rows) throw std::invalid_argument("qwen4exp tensor bytes: " + name);
+        const auto release = [&] { for (const auto & part : src.parts) map_.release_tensor(part); };
         Mat m;
-        m.type = t.type; m.cols = cols; m.rows = rows; m.words = row_words(t.type, cols);
-        const auto bytes = map_.tensor(name);
-        if (t.type == GGML_Q8_0) {
+        m.type = src.type; m.cols = cols; m.rows = rows; m.words = row_words(src.type, cols);
+        if (src.type == GGML_Q8_0) {
             const size_t blocks = size_t(rows) * cols / 32;
             const auto q8 = vk::q8_split(reinterpret_cast<const unsigned char *>(bytes.data), blocks);
             m.d_word = vk::q8_d_word(blocks);
             m.buf = dev_.device_buffer(q8.size());
             dev_.upload(m.buf, 0, q8.data(), q8.size());
-            map_.release_tensor(name);
+            release();
             return m;
         }
-        if (t.type == GGML_Q6_K) {
+        if (src.type == GGML_Q6_K) {
             const size_t blocks = size_t(rows) * cols / 256;
             const auto split = vk::q6k_split(reinterpret_cast<const unsigned char *>(bytes.data), blocks);
             vk::q6k_regions(blocks, m.scales_word, m.d_word);
             m.buf = dev_.device_buffer(split.size());
             dev_.upload(m.buf, 0, split.data(), split.size());
-            map_.release_tensor(name);
+            release();
             return m;
         }
         m.buf = dev_.device_buffer((bytes.size + 3) / 4 * 4);
         dev_.upload(m.buf, 0, bytes.data, bytes.size);
-        map_.release_tensor(name);
+        release();
         return m;
     }
     // router rows (F32) then the shared-expert gate row, one F32 matrix
@@ -892,7 +914,7 @@ private:
 #ifdef __linux__
         static const size_t page = size_t(sysconf(_SC_PAGESIZE));
         if (rows.empty() || page == 0) return;
-        const size_t rb = row_bytes(ngram_->type, ngram_dim_);
+        const size_t rb = ngram_row_bytes_;
         std::vector<int32_t> sorted(rows.begin(), rows.end());
         std::sort(sorted.begin(), sorted.end());
         sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
@@ -907,7 +929,7 @@ private:
 #endif
     }
     void dequant_ple_rows(const std::vector<int32_t> & rows, float * out) const {
-        const size_t rb = row_bytes(ngram_->type, ngram_dim_);
+        const size_t rb = ngram_row_bytes_;
         for (size_t h = 0; h < rows.size(); ++h)
             dequantize_host(ngram_->type, ngram_bytes_ + rb * size_t(rows[h]), out + h * ngram_dim_, ngram_dim_);
     }
