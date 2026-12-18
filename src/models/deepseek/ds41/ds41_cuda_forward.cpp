@@ -326,7 +326,8 @@ void Ds41Cuda::compress(const Ds41Layer &w, int layer, const float *freq, int po
 void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *freq, int wpos, int n,
                                    const float *x_in, const float *qr_in, float *iw_out,
                                    int *tk_ids, int *tk_counts, uint8_t *cand, int cand_stride,
-                                   const __half *x_in_h, const int *pos_dev, int max_valid_cap) {
+                                   const __half *x_in_h, const int *pos_dev, int max_valid_cap,
+                                   const Ds41IndexScratch *pf_idx) {
     const int ratio = cfg.compress_ratios[layer], source = cfg.kv_src_of[layer], rd = cfg.rope_dim;
     const bool candidate_source = layer == cfg.candidate_source_layer;
     const bool masked = cfg.candidate_source_layer >= 0 && layer > cfg.candidate_source_layer;
@@ -343,6 +344,45 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
         pre_dq = w.iq.mat.fmt && n > w.iq.mat.fmt->max_matvec_cols() && dequant_once(w.iq.mat);
     }
     ds41_check(cudaMemsetAsync(tk_ids, 0, size_t(n) * cfg.indexer_top_k * sizeof(int), s()), "clearing indexer IDs");
+
+    if (pf_idx && pf_idx->scores_buf && pf_idx->aux_buf && !pos_dev && need_iq && n >= 256 &&
+        max_visible <= max_compressed) {
+        auto align64 = [](size_t v) { return (v + 63u) & ~size_t(63u); };
+        const int scores_stride = int((size_t(max_visible) + 7u) & ~size_t(7u));
+        const int bmax_stride_win = candidate_source
+            ? int(((size_t(max_visible) - 1u) / size_t(cfg.candidate_block_size) + 1u + 7u) & ~size_t(7u))
+            : 0;
+        const size_t per_tok_aux = size_t(ih) * size_t(id) + size_t(bmax_stride_win);
+        const void *ik_ptr = compressed[source].row_raw(0, false, 0);
+        const size_t max_t_scores = pf_idx->scores_floats / size_t(scores_stride);
+        const size_t max_t_aux = (pf_idx->aux_floats > 64u) ? ((pf_idx->aux_floats - 64u) / per_tok_aux) : 0u;
+        const int big_T = int(std::min<size_t>({size_t(n), size_t(512), max_t_scores, max_t_aux}));
+        if (big_T > index_group) {
+            float *ext_iq = pf_idx->aux_buf;
+            const size_t iq_floats = align64(size_t(big_T) * size_t(ih) * size_t(id));
+            float *ext_bmax = candidate_source ? (pf_idx->aux_buf + iq_floats) : nullptr;
+            for (int d = 0; d < n; d += big_T) {
+                const int nd = std::min(big_T, n - d);
+                const int mv = (wpos + d + nd) / ratio;
+                if (mv && (candidate_source || mv > cfg.indexer_top_k)) {
+                    project_with_dequant(w.iq.mat, qr_in + size_t(d) * cfg.q_lora_rank, ext_iq, nd, pre_dq);
+                    ds41_rope_tail(ext_iq, ih, id, rd, freq, wpos + d, 1, false, nd, s(), pos_dev, 0);
+                    if (reference_quant) ds41_fp4_round(ext_iq, nd * ih, id, 32, false, s());
+                }
+                uint8_t *cand_d = cand ? cand + size_t(d) * size_t(cand_stride) : nullptr;
+                ds41_indexer_select(ext_iq, iw_out + size_t(d) * ih, ik_ptr, cand_d, cand_d,
+                                    tk_ids + size_t(d) * cfg.indexer_top_k, tk_counts + d,
+                                    pf_idx->scores_buf, ext_bmax, ih, id, cfg.indexer_top_k,
+                                    cfg.candidate_block_size, cfg.candidate_top_k_blocks,
+                                    candidate_source, masked, ratio, wpos + d,
+                                    scores_stride, cand_stride, nd, s(), bmax_stride_win,
+                                    compact_ckv, compact_ckv && reference_quant, pos_dev, max_visible);
+            }
+            lap(Ds41Prof::index);
+            return;
+        }
+    }
+
     for (int d = 0; d < n; d += chunk) {
         const int nd = std::min(chunk, n - d);
         const int mv = (wpos + d + nd) / ratio;
