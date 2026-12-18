@@ -550,7 +550,8 @@ struct NemoChonkCuda final : Engine {
     void project_2mat_experts(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
                               int n, int topk, __nv_bfloat16 * out_b);
     void project_2mat_experts_gemm(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
-                                   int n, int topk, int n_slots, __nv_bfloat16 * out_b);
+                                   int n, int topk, int n_slots, __nv_bfloat16 * out_b,
+                                   const int * host_counts = nullptr);
     void project_2mat_experts_dedup(const Mat & u, const Mat & d, const __half * xh,
                                     const std::vector<int> & slot_ids, const std::vector<int> & asg_ids,
                                     int topk, int * h_gu, int * h_dn, int * h_slots, int * h_asg,

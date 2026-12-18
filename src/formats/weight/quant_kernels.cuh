@@ -508,6 +508,10 @@ void mxfp4_expert_matvec_dedup2(const void * wa, const void * auxa, const void *
 void mxfp4_expert_gemm(const void * w, const void * aux, const __half * x, __nv_bfloat16 * y,
                        int rows, int k, const int * counts, const int * groups, int capacity,
                        int experts, int topk, bool per_expert_input, cudaStream_t);
+void mxfp4_expert_gemm_with_host_counts(const void * w, const void * aux, const __half * x, __nv_bfloat16 * y,
+                                        int rows, int k, const int * counts, const int * host_counts,
+                                        const int * groups, int capacity, int experts, int topk,
+                                        bool per_expert_input, cudaStream_t);
 // FP8T: rows of k E4M3 bytes, one F32 scale per row (k % 64 == 0); 1..16 columns, tensor cores; ldy 0 = rows
 void fp8t_matvec(const void * w, const float * scale, const __half * x, void * y, bool f32_out, int rows, int k, int n,
                  cudaStream_t, int ldy);

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace tqllm {
@@ -241,12 +242,17 @@ inline uint64_t nemochonk_super_prefill_dev_bytes(int tokens, int latent_dim, in
 }
 
 // Transient host RAM required for a layer-outer super-window of `tokens` tokens:
-// h_host [tokens, hc_mult, hidden] FP32 + pinned_ids [tokens, K] int + 4-slot pinned staging ring.
-inline uint64_t nemochonk_super_prefill_host_bytes(int tokens, int hidden, int hc_mult, int top_k, int chunk = 512) {
+// h_host [tokens, hc_mult, hidden] FP32 + pinned_ids [tokens, K] int + 4-slot pinned staging ring + optional NVMe ring.
+inline uint64_t nemochonk_super_prefill_host_bytes(int tokens, int hidden, int hc_mult, int top_k, int chunk = 512,
+                                                   uint64_t nvme_stage_bytes = 0) {
     if (tokens <= 0 || hidden <= 0 || hc_mult <= 0 || top_k <= 0) return 0;
     const uint64_t t = uint64_t(tokens);
     const uint64_t stage_b = 4u * uint64_t(std::max(1, chunk)) * uint64_t(hc_mult) * uint64_t(hidden) * 4u;
-    return t * (uint64_t(hc_mult) * uint64_t(hidden) * 4u + uint64_t(top_k) * 4u) + stage_b + (uint64_t(16) << 20);
+    const uint64_t base = t * (uint64_t(hc_mult) * uint64_t(hidden) * 4u + uint64_t(top_k) * 4u) + stage_b +
+                          (uint64_t(16) << 20);
+    return (nvme_stage_bytes > std::numeric_limits<uint64_t>::max() - base)
+               ? std::numeric_limits<uint64_t>::max()
+               : (base + nvme_stage_bytes);
 }
 
 // Pick the largest layer-outer super-window in [2 * chunk .. min(total, max_win)] that fits within
@@ -255,7 +261,7 @@ inline uint64_t nemochonk_super_prefill_host_bytes(int tokens, int hidden, int h
 inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
                                          int hidden, int hc_mult, int latent_dim, int top_k,
                                          uint64_t free_vram, uint64_t avail_host_ram,
-                                         int n_expert = 512) {
+                                         int n_expert = 512, uint64_t nvme_stage_bytes = 0) {
     if (chunk <= 0 || total < 2 * chunk || max_win < 2 * chunk) return 0;
     const int capped = std::min(total, max_win);
     const int batch_cap = chunk * std::max(1, top_k);
@@ -266,7 +272,7 @@ inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
     const uint64_t h_lim = avail_host_ram - kHostSpare;
     for (int w = capped; w >= 2 * chunk;) {
         if (nemochonk_super_prefill_dev_bytes(w, latent_dim, top_k, batch_cap, n_expert, chunk) <= v_lim &&
-            nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k, chunk) <= h_lim) {
+            nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k, chunk, nvme_stage_bytes) <= h_lim) {
             return w;
         }
         if (w == 2 * chunk) break;

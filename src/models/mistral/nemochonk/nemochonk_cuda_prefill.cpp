@@ -43,6 +43,14 @@ struct SuperExtPinGuard {
     }
 };
 
+struct SuperReadIntoGuard {
+    MixedExpertCache * cache = nullptr;
+    HostExpertTier::ReadIntoJob job;
+    ~SuperReadIntoGuard() noexcept {
+        if (cache && job.active) cache->abort_host_tier_read_into(job);
+    }
+};
+
 struct NemoChonkSuperWork {
     struct EventFree { void operator()(cudaEvent_t e) const { cudaEventDestroy(e); } };
     using EventPtr = std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>;
@@ -87,11 +95,31 @@ struct NemoChonkSuperWork {
     std::array<bool, 2> meta_pending{false, false};
     EventPtr embed_ev;
 
+    // Double-buffered pinned host staging ring for 3-stage async NVMe -> PCIe -> GPU super-window waves.
+    std::array<NemoChonkHostAlloc, 2> nvme_stage_mem;
+    std::array<char *, 2> nvme_stage{nullptr, nullptr};
+    std::array<EventPtr, 2> nvme_h2d_ev;
+    std::array<bool, 2> nvme_h2d_pending{false, false};
+    size_t nvme_slot_stride = 0;
+    int nvme_wave_cap = 0;
+    bool nvme_stage_ready = false;
+
     ~NemoChonkSuperWork() noexcept {
+        for (int b = 0; b < 2; ++b) {
+            if (nvme_h2d_pending[size_t(b)] && nvme_h2d_ev[size_t(b)])
+                (void)cudaEventSynchronize(nvme_h2d_ev[size_t(b)].get());
+            if (h_in_pending[size_t(b)] && h_in_ev[size_t(b)])
+                (void)cudaEventSynchronize(h_in_ev[size_t(b)].get());
+            if (h_out_pending[size_t(b)] && h_out_ev[size_t(b)])
+                (void)cudaEventSynchronize(h_out_ev[size_t(b)].get());
+            if (meta_pending[size_t(b)] && meta_ev[size_t(b)])
+                (void)cudaEventSynchronize(meta_ev[size_t(b)].get());
+        }
         if (h_host) std::free(h_host);
     }
 
-    void allocate(int tokens, int chunk, int H, int S, int L, int E, int K, cudaStream_t stream) {
+    void allocate(int tokens, int chunk, int H, int S, int L, int E, int K, cudaStream_t stream,
+                  int nvme_wave_slots = 0, size_t max_expert_slot_bytes = 0) {
         W = tokens;
         batch_cap = chunk * K;
         max_group_ints = size_t(E) * size_t(chunk);
@@ -199,6 +227,40 @@ struct NemoChonkSuperWork {
         nemochonk_check(cudaEventCreateWithFlags(&eev, cudaEventBlockingSync | cudaEventDisableTiming),
                         "creating super-window embed event");
         embed_ev.reset(eev);
+
+        if (nvme_wave_slots > 0 && max_expert_slot_bytes > 0) {
+            const size_t stride = (max_expert_slot_bytes + 4095u) & ~size_t(4095u);
+            const size_t buf_b = size_t(nvme_wave_slots) * stride;
+            bool nvme_ok = true;
+            for (int b = 0; b < 2 && nvme_ok; ++b) {
+                void * p = nullptr;
+                if (cudaMallocHost(&p, buf_b) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    nvme_ok = false;
+                    break;
+                }
+                nvme_stage_mem[size_t(b)].reset(p);
+                nvme_stage[size_t(b)] = static_cast<char *>(p);
+                cudaEvent_t ev = nullptr;
+                if (cudaEventCreateWithFlags(&ev, cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    nvme_ok = false;
+                    break;
+                }
+                nvme_h2d_ev[size_t(b)].reset(ev);
+            }
+            if (nvme_ok) {
+                nvme_slot_stride = stride;
+                nvme_wave_cap = nvme_wave_slots;
+                nvme_stage_ready = true;
+            } else {
+                for (int b = 0; b < 2; ++b) {
+                    nvme_h2d_ev[size_t(b)].reset();
+                    nvme_stage_mem[size_t(b)].reset();
+                    nvme_stage[size_t(b)] = nullptr;
+                }
+            }
+        }
     }
 };
 
@@ -287,12 +349,27 @@ int NemoChonkCuda::choose_super_window(int total) const {
     const bool multi_gpu = tp && tp->world() > 1;
     const int max_win = kNemoChonkSuperMaxPartialRam;
 
-    const int local_w = can_super
+    const size_t max_slot_b = max_moe_slot_bytes;
+    const int scr_half_est = (bank && host_tier_scan_bypass && host_tier_enabled_in_bank && host_tier)
+                                 ? (bank->transient_scratch_slots() / 2)
+                                 : 0;
+    const uint64_t nvme_ring_b = (scr_half_est > 0 && max_slot_b > 0)
+                                     ? 2u * uint64_t(scr_half_est) * uint64_t((max_slot_b + 4095u) & ~size_t(4095u))
+                                     : 0u;
+
+    int local_w = can_super
         ? nemochonk_choose_super_window(total, chunk, max_win, cfg.hidden, cfg.hc_mult,
                                         cfg.moe_latent_dim, cfg.n_expert_used,
                                         uint64_t(eff_free_vram), uint64_t(avail_host),
-                                        cfg.n_expert)
+                                        cfg.n_expert, nvme_ring_b)
         : 0;
+    if (can_super && local_w == 0 && nvme_ring_b > 0) {
+        // Optional NVMe staging falls back cleanly on OOM; never force tight-RAM hosts out of super-window.
+        local_w = nemochonk_choose_super_window(total, chunk, max_win, cfg.hidden, cfg.hc_mult,
+                                                cfg.moe_latent_dim, cfg.n_expert_used,
+                                                uint64_t(eff_free_vram), uint64_t(avail_host),
+                                                cfg.n_expert, 0u);
+    }
 
     if (!multi_gpu) {
         return (local_needs_super && local_w >= 2 * chunk) ? local_w : 0;
@@ -326,7 +403,11 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         const int H = cfg.hidden, S = cfg.hc_mult, L = cfg.moe_latent_dim;
         const int E = cfg.n_expert, K = cfg.n_expert_used, F = cfg.ff_exp_default;
         const size_t h_stride = size_t(S) * size_t(H);
-        sp.allocate(W, chunk, H, S, L, E, K, s());
+        const size_t max_slot_b = max_moe_slot_bytes;
+        const int nvme_wave_slots = (bank && host_tier_scan_bypass && host_tier_enabled_in_bank && host_tier)
+                                        ? (bank->transient_scratch_slots() / 2)
+                                        : 0;
+        sp.allocate(W, chunk, H, S, L, E, K, s(), nvme_wave_slots, max_slot_b);
 
         if (wpos == 0) reset_recurrent_state();
 
@@ -669,7 +750,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     run_loaded_lot(bank->bank_mat(mi, 1), bank->bank_mat(mi, 2), act_ids, act_slots, E, nullptr);
                 } else {
                     const int bank_cap = bank->slots(mi);
-                    const bool ready = bank->bank_ready(mi);
+                    bool ready = bank->bank_ready(mi);
                     // Credit window routing statistics so ARC-Heat retains the hottest experts in VRAM and
                     // frequency-based HostTier admission admits hot experts on topic shifts.
                     const int tail_start = std::max(0, W - 256) * K;
@@ -695,21 +776,95 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         return buckets[size_t(a)].size() > buckets[size_t(b)].size();
                     });
 
+                    // On the very first cold super-window (lazy bank not yet built), bootstrap the VRAM bank
+                    // with up to min(bank_cap, 8) hottest tail+total experts so `bank_ready(mi)` flips true
+                    // and the remaining ~E-8 cold experts run through the 3-stage NVMe||RAM||PCIe||GPU pipeline.
+                    bool bootstrapped_cold = false;
+                    if (!ready && sp.nvme_stage_ready && host_tier_scan_bypass &&
+                        host_tier_enabled_in_bank && host_tier && bank->transient_scratch_slots() >= 2 &&
+                        !cold_uniq.empty()) {
+                        const size_t n_seed = std::min<size_t>(cold_uniq.size(), size_t(std::min(bank_cap, 8)));
+                        std::vector<std::pair<int64_t, int>> seed_cands;
+                        seed_cands.reserve(cold_uniq.size());
+                        for (int e : cold_uniq) {
+                            const int64_t sc = int64_t(tail_cnt[size_t(e)]) * 4 + int64_t(total_cnt[size_t(e)]);
+                            seed_cands.push_back({sc, e});
+                        }
+                        std::partial_sort(seed_cands.begin(), seed_cands.begin() + ptrdiff_t(n_seed),
+                                          seed_cands.end(), [](const auto & a, const auto & b) {
+                                              if (a.first != b.first) return a.first > b.first;
+                                              return a.second < b.second;
+                                          });
+                        std::vector<int> seed_lot;
+                        std::vector<uint8_t> in_seed(size_t(E), 0u);
+                        seed_lot.reserve(n_seed);
+                        for (size_t i = 0; i < n_seed; ++i) {
+                            seed_lot.push_back(seed_cands[i].second);
+                            in_seed[size_t(seed_cands[i].second)] = 1u;
+                        }
+                        cold_uniq.erase(std::remove_if(cold_uniq.begin(), cold_uniq.end(),
+                                                       [&](int e) { return in_seed[size_t(e)] != 0u; }),
+                                        cold_uniq.end());
+                        const auto seed_slots = bank->prepare_prefill_lot(mi, seed_lot, 0, /*protect_scan=*/false);
+                        run_loaded_lot(bank->up(), bank->down(), seed_lot, seed_slots, bank_cap,
+                                       [&]() { bank->wait_misses(); });
+                        ready = bank->bank_ready(mi);
+                        bootstrapped_cold = ready;
+                    }
+
                     const int scan_slots = ExpertHeatPolicy::scan_slots_for(bank_cap);
                     const bool protect_vram = ready && scan_slots >= 2;
                     const bool protect_scan = protect_vram || host_tier_scan_bypass;
                     const int cold_wave = protect_vram ? std::max(1, std::min(bank_cap, scan_slots))
                                                        : std::max(1, bank_cap);
 
-                    // Partition cold experts into RAM-resident (8+8 transient GPU scratch, 0 VRAM evictions)
-                    // and NVMe/overflow bank lots (bounded to 8 experts on partial-RAM to match 8 ReadPool threads).
-                    SuperExtPinGuard pin_guard;
-                    std::vector<int> scr_cold_ids, lot_cold_ids;
-                    std::vector<const char *> scr_cold_ptrs;
                     const int scr_slots = (ready && host_tier_enabled_in_bank && host_tier)
                                               ? bank->transient_scratch_slots()
                                               : 0;
                     const int scr_half = scr_slots / 2;
+                    const bool use_nvme_pipe = sp.nvme_stage_ready && host_tier_scan_bypass &&
+                                               scr_half > 0 && scr_half <= sp.nvme_wave_cap &&
+                                               size_t(mi) < moe_slot_bytes.size() &&
+                                               moe_slot_bytes[size_t(mi)] > 0 &&
+                                               moe_slot_bytes[size_t(mi)] <= sp.nvme_slot_stride;
+
+                    // When streaming cold NVMe waves through transient scratch (0 VRAM writes), reserve up to
+                    // min(8, scan_slots) hottest tail missing experts for one final bank lot on cold prompts so
+                    // VRAM banks warm up for immediate decode with zero duplicate reads or compute.
+                    std::vector<int> hot_lot;
+                    if (use_nvme_pipe && !incremental_warm && !bootstrapped_cold && protect_vram && !cold_uniq.empty()) {
+                        std::vector<std::pair<int64_t, int>> tail_cands;
+                        tail_cands.reserve(cold_uniq.size());
+                        for (int e : cold_uniq) {
+                            if (tail_cnt[size_t(e)] > 0 || total_cnt[size_t(e)] >= 4) {
+                                const int64_t sc = int64_t(tail_cnt[size_t(e)]) * 4 + int64_t(total_cnt[size_t(e)]);
+                                tail_cands.push_back({sc, e});
+                            }
+                        }
+                        const size_t n_hot = std::min<size_t>(tail_cands.size(), size_t(std::min(8, scan_slots)));
+                        if (n_hot > 0) {
+                            std::partial_sort(tail_cands.begin(), tail_cands.begin() + ptrdiff_t(n_hot),
+                                              tail_cands.end(), [](const auto & a, const auto & b) {
+                                                  if (a.first != b.first) return a.first > b.first;
+                                                  return a.second < b.second;
+                                              });
+                            std::vector<uint8_t> in_hot(size_t(E), 0u);
+                            hot_lot.reserve(n_hot);
+                            for (size_t i = 0; i < n_hot; ++i) {
+                                hot_lot.push_back(tail_cands[i].second);
+                                in_hot[size_t(tail_cands[i].second)] = 1u;
+                            }
+                            cold_uniq.erase(std::remove_if(cold_uniq.begin(), cold_uniq.end(),
+                                                           [&](int e) { return in_hot[size_t(e)] != 0u; }),
+                                            cold_uniq.end());
+                        }
+                    }
+
+                    // Partition cold experts into RAM-resident (8+8 transient GPU scratch, 0 VRAM evictions)
+                    // and NVMe/overflow cold experts.
+                    SuperExtPinGuard pin_guard;
+                    std::vector<int> scr_cold_ids, lot_cold_ids;
+                    std::vector<const char *> scr_cold_ptrs;
                     if (scr_half > 0 && !cold_uniq.empty()) {
                         const int active_blocks = host_tier->class_active_blocks(mi);
                         const int rem_pin = std::max(0, active_blocks - std::max(cold_wave, K));
@@ -739,62 +894,165 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         lot_cold_ids = cold_uniq;
                     }
 
-                    auto stage_scr_wave = [&](size_t wi, int grp) -> MixedExpertCache::TransientScratchBatch {
-                        const size_t beg = wi * size_t(scr_half);
-                        const size_t cnt = std::min(size_t(scr_half), scr_cold_ids.size() - beg);
-                        std::vector<int> we(scr_cold_ids.begin() + ptrdiff_t(beg),
-                                            scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
-                        std::vector<const char *> wp(scr_cold_ptrs.begin() + ptrdiff_t(beg),
-                                                     scr_cold_ptrs.begin() + ptrdiff_t(beg + cnt));
-                        return bank->stage_transient_scratch(mi, we, wp, grp);
-                    };
+                    const size_t n_scr_waves = (scr_half > 0 && !scr_cold_ids.empty())
+                        ? (scr_cold_ids.size() + size_t(scr_half) - 1u) / size_t(scr_half)
+                        : 0u;
 
-                    const size_t n_scr_waves = scr_cold_ids.empty()
-                        ? 0u
-                        : (scr_cold_ids.size() + size_t(scr_half) - 1u) / size_t(scr_half);
-                    MixedExpertCache::TransientScratchBatch cur_scr{};
-                    if (n_scr_waves > 0) cur_scr = stage_scr_wave(0, 0);
+                    if (use_nvme_pipe && !lot_cold_ids.empty()) {
+                        // 3-stage interleaved NVMe -> PCIe -> GPU pipeline:
+                        // - Keep 1 NVMe wave reading asynchronously on ReadPool into pinned nvme_stage[0..1]
+                        //   (or directly into free/released HostTier blocks during cold startup).
+                        // - Overlap NVMe reads with res_uniq AND interleave RAM-cold waves (scr_cold_ids)
+                        //   into the PCIe/GPU gaps while NVMe reads, double-buffering GPU transient scratch (8+8).
+                        const size_t n_nvme_waves = (lot_cold_ids.size() + size_t(scr_half) - 1u) / size_t(scr_half);
+                        cudaStream_t h2d_stream = bank_miss_stream ? bank_miss_stream : s();
+                        SuperReadIntoGuard nvme_guard{bank.get(), {}};
 
-                    if (!res_uniq.empty()) {
-                        const auto lot_slots = bank->prepare_prefill_lot(mi, res_uniq, 0, false);
-                        run_loaded_lot(bank->up(), bank->down(), res_uniq, lot_slots, bank_cap,
-                                       [&]() { bank->wait_misses(); });
-                    }
-                    if (n_scr_waves > 0) {
-                        for (size_t wi = 0; wi < n_scr_waves; ++wi) {
-                            const int grp = int(wi & 1u);
-                            MixedExpertCache::TransientScratchBatch next_scr{};
-                            if (wi + 1u < n_scr_waves) next_scr = stage_scr_wave(wi + 1u, int((wi + 1u) & 1u));
+                        auto launch_nvme_wave = [&](size_t nwi) {
+                            const int slot = int(nwi & 1u);
+                            if (sp.nvme_h2d_pending[size_t(slot)] && sp.nvme_h2d_ev[size_t(slot)]) {
+                                nemochonk_check(cudaEventSynchronize(sp.nvme_h2d_ev[size_t(slot)].get()),
+                                                "waiting for prior NVMe staging H2D");
+                                sp.nvme_h2d_pending[size_t(slot)] = false;
+                            }
+                            const size_t beg = nwi * size_t(scr_half);
+                            const size_t cnt = std::min(size_t(scr_half), lot_cold_ids.size() - beg);
+                            std::vector<int> we(lot_cold_ids.begin() + ptrdiff_t(beg),
+                                                lot_cold_ids.begin() + ptrdiff_t(beg + cnt));
+                            bank->begin_host_tier_read_into(mi, we, sp.nvme_stage[size_t(slot)],
+                                                            sp.nvme_slot_stride, /*admit_free=*/true, nvme_guard.job);
+                        };
+
+                        // Start NVMe wave 0 immediately so it overlaps with res_uniq!
+                        launch_nvme_wave(0);
+
+                        if (!res_uniq.empty()) {
+                            const auto lot_slots = bank->prepare_prefill_lot(mi, res_uniq, 0, false);
+                            run_loaded_lot(bank->up(), bank->down(), res_uniq, lot_slots, bank_cap,
+                                           [&]() { bank->wait_misses(); });
+                        }
+
+                        struct StagedWave {
+                            MixedExpertCache::TransientScratchBatch batch{};
+                            std::vector<int> ids;
+                            std::vector<int> slots;
+                            int grp = 0;
+                        };
+                        size_t scr_wi = 0, nvme_wi = 0;
+                        auto stage_next_wave = [&](int grp, StagedWave & out) -> bool {
+                            if (scr_wi >= n_scr_waves && nvme_wi >= n_nvme_waves) return false;
+                            const bool take_nvme = (nvme_wi < n_nvme_waves) &&
+                                                   (scr_wi >= n_scr_waves || bank->host_tier_read_into_done(nvme_guard.job));
+                            if (take_nvme) {
+                                const size_t cur_nwi = nvme_wi++;
+                                const int slot = int(cur_nwi & 1u);
+                                bank->finish_host_tier_read_into(nvme_guard.job);
+                                std::vector<const char *> w_ptrs = std::move(nvme_guard.job.ptrs);
+                                SuperExtPinGuard wave_pin{bank.get(), mi, std::move(nvme_guard.job.ext_blocks)};
+                                const size_t beg = cur_nwi * size_t(scr_half);
+                                const size_t cnt = std::min(size_t(scr_half), lot_cold_ids.size() - beg);
+                                out.ids.assign(lot_cold_ids.begin() + ptrdiff_t(beg),
+                                               lot_cold_ids.begin() + ptrdiff_t(beg + cnt));
+                                out.batch = bank->stage_transient_scratch(mi, out.ids, w_ptrs, grp);
+                                wave_pin.unpin_now();
+                                nemochonk_check(cudaEventRecord(sp.nvme_h2d_ev[size_t(slot)].get(), h2d_stream),
+                                                "recording NVMe staging H2D event");
+                                sp.nvme_h2d_pending[size_t(slot)] = true;
+                                out.grp = grp;
+                                out.slots.resize(cnt);
+                                for (size_t i = 0; i < cnt; ++i) out.slots[i] = out.batch.slot_base + int(i);
+                                if (nvme_wi < n_nvme_waves) launch_nvme_wave(nvme_wi);
+                                return true;
+                            }
+                            const size_t cur_swi = scr_wi++;
+                            const size_t beg = cur_swi * size_t(scr_half);
+                            const size_t cnt = std::min(size_t(scr_half), scr_cold_ids.size() - beg);
+                            out.ids.assign(scr_cold_ids.begin() + ptrdiff_t(beg),
+                                           scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
+                            std::vector<const char *> wp(scr_cold_ptrs.begin() + ptrdiff_t(beg),
+                                                         scr_cold_ptrs.begin() + ptrdiff_t(beg + cnt));
+                            out.batch = bank->stage_transient_scratch(mi, out.ids, wp, grp);
+                            out.grp = grp;
+                            out.slots.resize(cnt);
+                            for (size_t i = 0; i < cnt; ++i) out.slots[i] = out.batch.slot_base + int(i);
+                            return true;
+                        };
+
+                        StagedWave cur{};
+                        bool have_cur = stage_next_wave(0, cur);
+                        while (have_cur) {
+                            StagedWave next{};
+                            const bool have_next = stage_next_wave(cur.grp ^ 1, next);
+                            run_loaded_lot(cur.batch.up, cur.batch.down, cur.ids, cur.slots, scr_slots,
+                                           [&]() { bank->wait_transient_scratch(cur.grp); });
+                            bank->release_transient_scratch(cur.grp);
+                            cur = std::move(next);
+                            have_cur = have_next;
+                        }
+                        pin_guard.unpin_now();
+                    } else {
+                        auto stage_scr_wave = [&](size_t wi, int grp) -> MixedExpertCache::TransientScratchBatch {
                             const size_t beg = wi * size_t(scr_half);
                             const size_t cnt = std::min(size_t(scr_half), scr_cold_ids.size() - beg);
-                            std::vector<int> wave_ids(scr_cold_ids.begin() + ptrdiff_t(beg),
-                                                      scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
-                            std::vector<int> wave_slots(cnt);
-                            for (size_t i = 0; i < cnt; ++i) wave_slots[i] = cur_scr.slot_base + int(i);
-                            run_loaded_lot(cur_scr.up, cur_scr.down, wave_ids, wave_slots, scr_slots,
-                                           [&]() { bank->wait_transient_scratch(grp); });
-                            bank->release_transient_scratch(grp);
-                            if (wi + 1u < n_scr_waves) cur_scr = next_scr;
+                            std::vector<int> we(scr_cold_ids.begin() + ptrdiff_t(beg),
+                                                scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
+                            std::vector<const char *> wp(scr_cold_ptrs.begin() + ptrdiff_t(beg),
+                                                         scr_cold_ptrs.begin() + ptrdiff_t(beg + cnt));
+                            return bank->stage_transient_scratch(mi, we, wp, grp);
+                        };
+
+                        MixedExpertCache::TransientScratchBatch cur_scr{};
+                        if (n_scr_waves > 0) cur_scr = stage_scr_wave(0, 0);
+
+                        if (!res_uniq.empty()) {
+                            const auto lot_slots = bank->prepare_prefill_lot(mi, res_uniq, 0, false);
+                            run_loaded_lot(bank->up(), bank->down(), res_uniq, lot_slots, bank_cap,
+                                           [&]() { bank->wait_misses(); });
                         }
-                        // All transient scratch DMAs are fenced via stage_transient_scratch -> tier_epoch();
-                        // unpin now so lot_cold_ids below can use the full HostTier class capacity.
-                        pin_guard.unpin_now();
+                        if (n_scr_waves > 0) {
+                            for (size_t wi = 0; wi < n_scr_waves; ++wi) {
+                                const int grp = int(wi & 1u);
+                                MixedExpertCache::TransientScratchBatch next_scr{};
+                                if (wi + 1u < n_scr_waves) next_scr = stage_scr_wave(wi + 1u, int((wi + 1u) & 1u));
+                                const size_t beg = wi * size_t(scr_half);
+                                const size_t cnt = std::min(size_t(scr_half), scr_cold_ids.size() - beg);
+                                std::vector<int> wave_ids(scr_cold_ids.begin() + ptrdiff_t(beg),
+                                                          scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
+                                std::vector<int> wave_slots(cnt);
+                                for (size_t i = 0; i < cnt; ++i) wave_slots[i] = cur_scr.slot_base + int(i);
+                                run_loaded_lot(cur_scr.up, cur_scr.down, wave_ids, wave_slots, scr_slots,
+                                               [&]() { bank->wait_transient_scratch(grp); });
+                                bank->release_transient_scratch(grp);
+                                if (wi + 1u < n_scr_waves) cur_scr = next_scr;
+                            }
+                            // All transient scratch DMAs are fenced via stage_transient_scratch -> tier_epoch();
+                            // unpin now so lot_cold_ids / hot_lot below can use the full HostTier class capacity.
+                            pin_guard.unpin_now();
+                        }
+
+                        const int rem_blocks = (host_tier_enabled_in_bank && host_tier)
+                            ? std::max(0, host_tier->class_active_blocks(mi) - int(pin_guard.ext_blocks.size()))
+                            : cold_wave;
+                        const int avail_blocks = (host_tier_enabled_in_bank && host_tier)
+                            ? std::max(1, rem_blocks / ((!host_tier_scan_bypass && host_tier_copy_back) ? 2 : 1))
+                            : cold_wave;
+                        int eff_lot = std::max(1, std::min(cold_wave, avail_blocks));
+                        if (host_tier_scan_bypass) eff_lot = std::min(eff_lot, 8);
+                        for (size_t off = 0; off < lot_cold_ids.size(); off += size_t(eff_lot)) {
+                            const size_t cnt = std::min(size_t(eff_lot), lot_cold_ids.size() - off);
+                            std::vector<int> batch(lot_cold_ids.begin() + ptrdiff_t(off),
+                                                   lot_cold_ids.begin() + ptrdiff_t(off + cnt));
+                            const auto lot_slots = bank->prepare_prefill_lot(mi, batch, 0, protect_scan);
+                            run_loaded_lot(bank->up(), bank->down(), batch, lot_slots, bank_cap,
+                                           [&]() { bank->wait_misses(); });
+                        }
                     }
 
-                    const int rem_blocks = (host_tier_enabled_in_bank && host_tier)
-                        ? std::max(0, host_tier->class_active_blocks(mi) - int(pin_guard.ext_blocks.size()))
-                        : cold_wave;
-                    const int avail_blocks = (host_tier_enabled_in_bank && host_tier)
-                        ? std::max(1, rem_blocks / ((!host_tier_scan_bypass && host_tier_copy_back) ? 2 : 1))
-                        : cold_wave;
-                    int eff_lot = std::max(1, std::min(cold_wave, avail_blocks));
-                    if (host_tier_scan_bypass) eff_lot = std::min(eff_lot, 8);
-                    for (size_t off = 0; off < lot_cold_ids.size(); off += size_t(eff_lot)) {
-                        const size_t cnt = std::min(size_t(eff_lot), lot_cold_ids.size() - off);
-                        std::vector<int> batch(lot_cold_ids.begin() + ptrdiff_t(off),
-                                               lot_cold_ids.begin() + ptrdiff_t(off + cnt));
-                        const auto lot_slots = bank->prepare_prefill_lot(mi, batch, 0, protect_scan);
-                        run_loaded_lot(bank->up(), bank->down(), batch, lot_slots, bank_cap,
+                    // Shared non-scan VRAM warmup epilogue for hot_lot (runs even when lot_cold_ids was empty).
+                    if (!hot_lot.empty()) {
+                        pin_guard.unpin_now();
+                        const auto lot_slots = bank->prepare_prefill_lot(mi, hot_lot, 0, /*protect_scan=*/false);
+                        run_loaded_lot(bank->up(), bank->down(), hot_lot, lot_slots, bank_cap,
                                        [&]() { bank->wait_misses(); });
                     }
                 }
@@ -866,6 +1124,71 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         fail();
         throw;
     }
+}
+
+void NemoChonkCuda::mtp_ingest_prefill(const uint32_t * ids, int pos, int n) {
+    if (!mtp.loaded || n <= 0) return;
+    const int H = cfg.hidden;
+    if (pos == 0) {
+        mtp.kv_pos = 0;
+        mtp.has_prev_h = false;
+        mtp.pending_toks.clear();
+    }
+    // streams_buf is free after final trunk readout + head projection; stage shifted h_in [0..m-1] there.
+    if (pos == 0) {
+        if (n > 1) {
+            run_mtp_layer(mtp.h_trunk_buf, ids + 1, 0, n - 1, /*is_prefill=*/true, nullptr, /*compute_logits=*/false, 1);
+            mtp.kv_pos = n - 1;
+        }
+    } else {
+        nemochonk_check(cudaMemcpyAsync(streams_buf, mtp.h_prev_last, size_t(H) * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, s()), "staging MTP prev hidden");
+        if (n > 1) {
+            nemochonk_check(cudaMemcpyAsync(streams_buf + size_t(H), mtp.h_trunk_buf,
+                                            size_t(n - 1) * size_t(H) * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, s()), "staging MTP chunk hidden");
+        }
+        run_mtp_layer(streams_buf, ids, pos - 1, n, /*is_prefill=*/true, nullptr, /*compute_logits=*/false, pos);
+        mtp.kv_pos = pos + n - 1;
+    }
+    nemochonk_check(cudaMemcpyAsync(mtp.h_prev_last, mtp.h_trunk_buf + size_t(n - 1) * size_t(H),
+                                    size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, s()),
+                    "saving MTP last trunk hidden");
+    mtp.has_prev_h = true;
+}
+
+void NemoChonkCuda::mtp_record_verify_commit(const uint32_t * next_ids, int accepted) {
+    if (!mtp.loaded) return;
+    const int H = cfg.hidden;
+    const int count = accepted + 1;
+    nemochonk_check(cudaMemcpyAsync(mtp.h_in, mtp.h_trunk_buf, size_t(count) * size_t(H) * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, s()), "staging committed trunk h for MTP");
+    mtp.pending_toks.assign(next_ids, next_ids + count);
+}
+
+void NemoChonkCuda::mtp_catchup_for_live_resume(uint32_t resume_pos) {
+    if (!mtp.loaded || resume_pos == 0) return;
+    const int H = cfg.hidden;
+    const int pcnt = int(mtp.pending_toks.size());
+    if (pcnt <= 0) {
+        throw std::logic_error("nemochonk: MTP live resume missing pending token state");
+    }
+    const int catchup = pcnt - 1;
+    if (mtp.kv_pos + catchup != int(resume_pos) - 1) {
+        throw std::logic_error("nemochonk: MTP live resume cursor mismatch (" + std::to_string(mtp.kv_pos) +
+                               " + " + std::to_string(catchup) + " != " + std::to_string(int(resume_pos) - 1) + ")");
+    }
+    if (catchup > 0) {
+        run_mtp_layer(mtp.h_in, mtp.pending_toks.data(), mtp.kv_pos, catchup, /*is_prefill=*/false,
+                      nullptr, /*compute_logits=*/false);
+        synchronize();
+        mtp.kv_pos += catchup;
+    }
+    nemochonk_check(cudaMemcpyAsync(mtp.h_prev_last, mtp.h_in + size_t(catchup) * size_t(H),
+                                    size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, s()),
+                    "restoring MTP live h_prev_last");
+    mtp.has_prev_h = true;
+    mtp.pending_toks.clear();
 }
 
 }  // namespace tqllm

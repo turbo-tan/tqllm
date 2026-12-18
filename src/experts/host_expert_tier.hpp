@@ -12,23 +12,22 @@
 // mark); a block touched in an earlier epoch whose copies may still fly is reused only after fence() (the caller drains
 // what it submitted). A block touched in the open epoch is never reused in it (its copy may not be submitted yet).
 // Blocks pinned during one cache call are never taken by that call.
+#include "host_expert_tier_plan.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <exception>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <new>
-#include <thread>
-#include <functional>
-#include <limits>
-#include <memory>
 #include <stdexcept>
-#include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 #if defined(__linux__)
 #include <pthread.h>
@@ -36,242 +35,6 @@
 #endif
 
 namespace tqllm {
-
-// Parsed TQLLM_HOST_TIER environment variable shared across MoE engines (DeepSeek-V4.1, NemoChonk).
-struct HostTierEnv {
-    enum Mode { Auto, Off, CapGiB };
-    Mode mode = Auto;
-    size_t cap_bytes = 0;  // total host-wide cap when mode == CapGiB
-};
-
-inline HostTierEnv parse_host_tier_env(const char * val, const char * err_prefix = "tqllm") {
-    HostTierEnv out{};
-    if (!val) return out;
-    std::string s(val);
-    size_t b = 0, e = s.size();
-    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
-    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
-    s = s.substr(b, e - b);
-    for (char & c : s)
-        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    if (s.empty() || s == "auto") return out;
-    if (s == "off" || s == "0" || s == "false" || s == "no") {
-        out.mode = HostTierEnv::Off;
-        return out;
-    }
-    char * end = nullptr;
-    const double gib = std::strtod(s.c_str(), &end);
-    if (end != s.c_str() && *end == '\0' && std::isfinite(gib) && gib >= 0.0) {
-        if (gib == 0.0) {
-            out.mode = HostTierEnv::Off;
-            return out;
-        }
-        out.mode = HostTierEnv::CapGiB;
-        const double clamped = std::min(gib, 4096.0);
-        out.cap_bytes = static_cast<size_t>(std::ldexp(clamped, 30));
-        return out;
-    }
-    throw std::invalid_argument(std::string(err_prefix) + ": invalid TQLLM_HOST_TIER='" + std::string(val) +
-                                "' (expected auto, off, 0, or positive GiB)");
-}
-
-struct HostTierPlan {
-    size_t chunk_bytes = 0;
-    int elastic_chunks = 0;   // elastic chunks attached/detached dynamically
-    size_t want_bytes = 0;    // elastic_chunks * chunk_bytes
-    size_t reserve_bytes = 0; // host RAM kept available beside pinned chunks
-    size_t vram_overhead = 0; // approximate CUDA host-mapping page-table VRAM
-};
-
-// Minimum number of attached elastic chunks required to satisfy both aggregate block count and
-// per-size-class minimums. Returns INT_MAX when any active layer has zero blocks per chunk.
-inline int host_tier_min_chunks(size_t min_total_blocks, size_t total_per_chunk,
-                                const std::vector<size_t> & layer_slot_bytes,
-                                const std::vector<int> & layer_per_chunk,
-                                size_t min_class_blocks) {
-    if (!total_per_chunk) return std::numeric_limits<int>::max();
-    size_t need = (min_total_blocks + total_per_chunk - 1) / total_per_chunk;
-    for (size_t ll = 0; ll < layer_slot_bytes.size(); ++ll) {
-        if (!layer_slot_bytes[ll]) continue;
-        if (ll >= layer_per_chunk.size() || layer_per_chunk[ll] <= 0)
-            return std::numeric_limits<int>::max();
-        const size_t pc = size_t(layer_per_chunk[ll]);
-        need = std::max(need, (min_class_blocks + pc - 1) / pc);
-    }
-    return int(std::min<size_t>(need, size_t(std::numeric_limits<int>::max())));
-}
-
-// Number of additional chunks to attach given current available RAM and the minimum viable total chunks.
-// Returns 0 whenever RAM cannot reach min_viable_chunks, preventing repeated alloc/free thrashing.
-inline int host_tier_attach_chunks(int attached_now, int max_chunks, int min_viable_chunks,
-                                   uint64_t avail_bytes, uint64_t fit_need, uint64_t chunk_bytes) {
-    if (!chunk_bytes || attached_now >= max_chunks || min_viable_chunks > max_chunks) return 0;
-    if (avail_bytes < fit_need + chunk_bytes) return 0;
-    const uint64_t room = (avail_bytes - fit_need) / chunk_bytes;
-    const int add = int(std::min<uint64_t>(room, uint64_t(max_chunks - attached_now)));
-    return (attached_now + add >= min_viable_chunks) ? add : 0;
-}
-
-// Shared elastic pinned host expert-tier sizing policy (DeepSeek-V4.1, NemoChonk):
-// - Disabled when TQLLM_HOST_TIER=off or in auto mode under WSL2.
-// - Reserves clamp(host_total / 20, min_reserve, max_reserve), capping host-wide pinned RAM in auto mode
-//   at <= 60 % (or <= 88 % with direct I/O / 75 % without when model tensors or routed experts exceed host_total).
-// - Splits usable RAM proportionally to each rank's expert bytes/weight on single-node multi-GPU.
-inline HostTierPlan plan_host_tier(size_t host_avail, size_t host_total,
-                                   size_t rank_experts_bytes, size_t model_experts_bytes,
-                                   int local_ranks, int world_ranks, size_t min_bytes,
-                                   size_t chunk_bytes, size_t min_reserve, size_t max_reserve,
-                                   size_t pt_bytes_per_gib,
-                                   HostTierEnv env = {}, bool wsl = false,
-                                   double rank_tier_weight = 0.0, double total_tier_weight = 0.0,
-                                   size_t extra_host_reserved = 0,
-                                   bool direct_io_supported = true,
-                                   bool model_exceeds_ram = false) {
-    HostTierPlan plan{};
-    plan.chunk_bytes = chunk_bytes;
-    if (!chunk_bytes || env.mode == HostTierEnv::Off || (env.mode == HostTierEnv::Auto && wsl)) return plan;
-    plan.reserve_bytes = host_total ? std::clamp(host_total / 20, min_reserve, max_reserve) : max_reserve;
-    if (!rank_experts_bytes || host_avail <= plan.reserve_bytes) return plan;
-    size_t usable = host_avail - plan.reserve_bytes;
-    if (env.mode == HostTierEnv::Auto && host_total > 0) {
-        const size_t cap_pct =
-            (model_exceeds_ram || model_experts_bytes > host_total) ? (direct_io_supported ? 88u : 75u) : 60u;
-        usable = std::min(usable, (host_total * cap_pct) / 100u);
-    } else if (env.mode == HostTierEnv::CapGiB) {
-        usable = std::min(usable, env.cap_bytes);
-    }
-    const int loc = std::max(1, local_ranks);
-    const int wrd = std::max(loc, world_ranks);
-    size_t per_rank = usable / size_t(loc);
-    if (loc > 1 && loc == wrd) {
-        if (total_tier_weight > 0.0 && rank_tier_weight > 0.0) {
-            const double share = std::clamp(rank_tier_weight / total_tier_weight, 0.0, 1.0);
-            per_rank = std::min(usable, size_t(double(usable) * share));
-        } else if (model_experts_bytes >= rank_experts_bytes && model_experts_bytes > 0) {
-            const double share = double(rank_experts_bytes) / double(model_experts_bytes);
-            per_rank = std::min(usable, size_t(double(usable) * share));
-        }
-    }
-    if (extra_host_reserved > 0)
-        per_rank = per_rank > extra_host_reserved ? (per_rank - extra_host_reserved) : 0;
-    const size_t raw_want = std::min(per_rank, rank_experts_bytes);
-    const size_t aligned = (raw_want / chunk_bytes) * chunk_bytes;
-    if (aligned < min_bytes || aligned < chunk_bytes) return plan;
-    plan.elastic_chunks = int(aligned / chunk_bytes);
-    plan.want_bytes = size_t(plan.elastic_chunks) * chunk_bytes;
-    const size_t gib_unit = size_t(1024) * size_t(1024) * size_t(1024);
-    plan.vram_overhead = ((plan.want_bytes + gib_unit - 1u) / gib_unit) * pt_bytes_per_gib;
-    return plan;
-}
-
-// Whether combined VRAM banks + pinned host tier cover less than 85% of this rank's routed experts.
-inline bool host_tier_partial_ram(size_t tier_bytes, size_t rank_experts_bytes,
-                                  size_t vram_bank_bytes = 0) {
-    if (!tier_bytes || !rank_experts_bytes) return false;
-    if (tier_bytes >= rank_experts_bytes) return false;
-    const size_t covered = vram_bank_bytes <= rank_experts_bytes - tier_bytes
-                               ? (tier_bytes + vram_bank_bytes)
-                               : rank_experts_bytes;
-    const size_t thresh = (rank_experts_bytes / 100u) * 85u + ((rank_experts_bytes % 100u) * 85u) / 100u;
-    return covered < thresh;
-}
-
-// Whether a partial-RAM pinned host tier covers < 40% of this rank's experts and should copy back VRAM evictions.
-inline bool host_tier_needs_copy_back(size_t tier_bytes, size_t rank_experts_bytes,
-                                      size_t vram_bank_bytes = 0) {
-    if (!host_tier_partial_ram(tier_bytes, rank_experts_bytes, vram_bank_bytes)) return false;
-    const size_t thresh40 = (rank_experts_bytes / 100u) * 40u + ((rank_experts_bytes % 100u) * 40u) / 100u;
-    return tier_bytes < thresh40;
-}
-
-// Whether HostTier alone covers < 85% while VRAM banks + HostTier combined reach >= 85% (disjoint L1+L2 coverage).
-inline bool host_tier_disjoint_copy_back(size_t tier_bytes, size_t rank_experts_bytes,
-                                         size_t vram_bank_bytes) {
-    if (!tier_bytes || !rank_experts_bytes || !vram_bank_bytes || tier_bytes >= rank_experts_bytes) return false;
-    return host_tier_partial_ram(tier_bytes, rank_experts_bytes, 0) &&
-           !host_tier_partial_ram(tier_bytes, rank_experts_bytes, vram_bank_bytes);
-}
-
-// Multi-GPU HostTier split weights proportional to each rank's non-VRAM expert deficit.
-inline void host_tier_deficit_weights(size_t rank_experts_bytes, size_t model_experts_bytes,
-                                      size_t rank_vram_est_bytes, int local_ranks,
-                                      double & rank_weight, double & total_weight) {
-    rank_weight = double(rank_experts_bytes);
-    total_weight = double(model_experts_bytes);
-    if (local_ranks <= 1 || model_experts_bytes <= rank_experts_bytes) return;
-    const size_t my_def = rank_experts_bytes > rank_vram_est_bytes ? (rank_experts_bytes - rank_vram_est_bytes) : 0;
-    const size_t cluster_vram = std::min(model_experts_bytes, size_t(local_ranks) * rank_vram_est_bytes);
-    const size_t tot_def = model_experts_bytes > cluster_vram ? (model_experts_bytes - cluster_vram) : 0;
-    if (tot_def > 0 && my_def > 0 && my_def <= tot_def) {
-        rank_weight = double(my_def);
-        total_weight = double(tot_def);
-    }
-}
-
-// Whether HostExpertTier loads should bypass/drop OS page cache (O_DIRECT + fadvise DONTNEED).
-inline bool host_tier_should_discard_pages(bool partial_ram, size_t attached_bytes,
-                                           size_t rank_experts_bytes, size_t model_experts_bytes,
-                                           uint64_t host_total_ram, bool model_exceeds_ram = false) {
-    if (partial_ram) return true;
-    if (!attached_bytes || !host_total_ram) return false;
-    if (model_exceeds_ram || model_experts_bytes > host_total_ram) return true;
-    const double scale = (rank_experts_bytes > 0 && model_experts_bytes > rank_experts_bytes)
-        ? (double(model_experts_bytes) / double(rank_experts_bytes))
-        : 1.0;
-    const double est_all_pinned = double(attached_bytes) * scale;
-    return (est_all_pinned + double(model_experts_bytes)) > double(host_total_ram);
-}
-
-// Whether the host OS supports direct/page-cache-dropping expert reads (O_DIRECT / FADV_DONTNEED).
-inline constexpr bool host_tier_os_direct_io_supported() noexcept {
-#if defined(_WIN32)
-    return false;
-#else
-    return true;
-#endif
-}
-
-// A class gets bytes in proportion to its layers' total packed bytes. Dividing by the
-// class's block size cancels it out, leaving this exact floor block count.
-inline int host_tier_class_blocks(size_t bytes, size_t class_layers, size_t layer_bytes_sum) {
-    return int(bytes / layer_bytes_sum * class_layers +
-               (bytes % layer_bytes_sum) * class_layers / layer_bytes_sum);
-}
-
-// Distribute `bytes` across distinct size classes `sizes[k]` (with `counts[k]` layers each) proportionally,
-// then pack leftover slack with largest-remainder deficit so multi-class chunks do not waste ~1 block/class.
-inline std::vector<int> host_tier_pack_class_blocks(size_t bytes, const std::vector<size_t> & sizes,
-                                                    const std::vector<size_t> & counts) {
-    std::vector<int> blocks(sizes.size(), 0);
-    if (!bytes || sizes.empty() || sizes.size() != counts.size()) return blocks;
-    size_t layer_bytes_sum = 0;
-    for (size_t k = 0; k < sizes.size(); ++k) layer_bytes_sum += sizes[k] * counts[k];
-    if (!layer_bytes_sum) return blocks;
-    size_t used = 0;
-    for (size_t k = 0; k < sizes.size(); ++k) {
-        if (!sizes[k] || !counts[k]) continue;
-        blocks[k] = host_tier_class_blocks(bytes, counts[k], layer_bytes_sum);
-        used += size_t(blocks[k]) * sizes[k];
-    }
-    size_t rem = bytes > used ? (bytes - used) : 0;
-    for (;;) {
-        size_t best = sizes.size();
-        double best_deficit = -1e30;
-        for (size_t k = 0; k < sizes.size(); ++k) {
-            if (!sizes[k] || !counts[k] || sizes[k] > rem) continue;
-            const double target_blocks = double(bytes) * double(counts[k]) / double(layer_bytes_sum);
-            const double deficit = (target_blocks - double(blocks[k])) / double(counts[k]);
-            if (best == sizes.size() || deficit > best_deficit) {
-                best = k;
-                best_deficit = deficit;
-            }
-        }
-        if (best == sizes.size()) break;
-        ++blocks[best];
-        rem -= sizes[best];
-    }
-    return blocks;
-}
 
 class HostTierIndex {
 public:
@@ -353,6 +116,50 @@ public:
         auto & p = blocks_.at(size_t(b)).ext_pins;
         if (p <= 0) throw std::logic_error("host tier: unpin_ext of unpinned block");
         --p;
+    }
+    void unpin_ext_noexcept(int b) noexcept {
+        if (b < 0 || size_t(b) >= blocks_.size()) return;
+        auto & p = blocks_[size_t(b)].ext_pins;
+        if (p > 0) --p;
+    }
+    void promote_pin_to_ext(int b) {
+        auto & x = blocks_.at(size_t(b));
+        if (x.pins > 0) {
+            --x.pins;
+            if (x.pins == 0) pinned_.erase(std::remove(pinned_.begin(), pinned_.end(), b), pinned_.end());
+        }
+        ++x.ext_pins;
+    }
+    // Reserve a safe free or released block with ext_pins = 1 WITHOUT publishing where_[k] = b yet,
+    // so concurrent readers/caches never observe half-filled async ReadPool buffers before commit.
+    int reserve_prefill_admit(bool allow_free, bool allow_released) {
+        int b = -1;
+        if (allow_free) b = take_free_safe();
+        if (b < 0 && allow_released) b = take_released_safe();
+        if (b >= 0) ++blocks_[size_t(b)].ext_pins;
+        return b;
+    }
+    // Publish a reserved block once its async read completes cleanly; keeps ext_pins unchanged.
+    // Returns false if (layer, expert) became resident via another path in the meantime.
+    bool commit_reserved_admit(int b, int layer, int expert) {
+        const size_t k = key(layer, expert);
+        if (where_[k] >= 0) return false;
+        auto & x = blocks_.at(size_t(b));
+        if (x.key >= 0 || x.off) return false;
+        if (freq_mode_ && freq_[k] == 0) note_freq(k, 1);
+        x.key = int64_t(k);
+        where_[k] = b;
+        ++resident_;
+        ++layer_resident_[size_t(layer)];
+        touch(b);
+        return true;
+    }
+    // Release an unpublished reserved block back to the free list (non-allocating for noexcept rollback).
+    void cancel_reserved_admit(int b) noexcept {
+        if (b < 0 || size_t(b) >= blocks_.size()) return;
+        unpin_ext_noexcept(b);
+        auto & x = blocks_[size_t(b)];
+        if (x.key < 0 && !x.off && !x.linked) free_push_front({b, 0});
     }
     void touch_dma(int layer, int expert) {
         const int b = where_[key(layer, expert)];
@@ -1007,7 +814,7 @@ public:
     bool cpu_lane_fetch_active() const noexcept { return cpu_lane_fetch_owner_ != nullptr; }
     void begin_cpu_lane_fetch(int layer, const std::vector<int> & ids, const std::function<void()> & fence,
                               CpuLaneFetch & out) {
-        if (cpu_lane_fetch_owner_ != nullptr || out.async_active || !out.miss_pos.empty())
+        if (cpu_lane_fetch_owner_ != nullptr || read_into_owner_ != nullptr || out.async_active || !out.miss_pos.empty())
             throw std::logic_error("host tier: overlapping cpu lane fetch");
         out = CpuLaneFetch{};
         out.layer = layer;
@@ -1079,8 +886,12 @@ public:
             return;
         }
         out.t0 = std::chrono::steady_clock::now();
-        if (readers_ > 1 && pool_dispatch_.try_lock()) {
-            std::unique_lock<std::mutex> lk(pool_dispatch_, std::adopt_lock);
+        if (readers_ > 1 && try_acquire_pool()) {
+            struct PoolGuard {
+                HostExpertTier * self;
+                bool armed = true;
+                ~PoolGuard() noexcept { if (armed) self->release_pool(); }
+            } pool_guard{this, true};
             start_pool_locked();
             ReadPool & p = *pool_;
             const size_t n_miss = out.miss_pos.size();
@@ -1120,7 +931,7 @@ public:
                 st->all_done = true;
                 st->cv.notify_all();
             };
-            // No-throw publication: transfer lock and work to ReadPool atomically.
+            // No-throw publication: transfer pool ownership and work to ReadPool atomically.
             out.stream = std::move(st);
             async_job_ = std::move(job);
             p.on_all_done = std::move(on_done);
@@ -1129,7 +940,6 @@ public:
             p.remaining_workers.store(p.workers.size(), std::memory_order_relaxed);
             p.job = &async_job_;
             p.error = nullptr;
-            async_lock_ = std::move(lk);
             {
                 std::lock_guard<std::mutex> plk(p.mu);
                 p.active = p.workers.size();
@@ -1137,6 +947,7 @@ public:
             }
             p.cv_work.notify_all();
             out.async_active = true;
+            pool_guard.armed = false;
         }
         cpu_lane_fetch_owner_ = &out;
         guard.armed = false;
@@ -1157,7 +968,7 @@ public:
             p.on_all_done = nullptr;
             async_job_ = nullptr;
             out.async_active = false;
-            if (async_lock_.owns_lock()) async_lock_.unlock();
+            release_pool();
             if (has_layer(out.layer)) {
                 auto & c = cls(out.layer);
                 const auto & st = out.stream;
@@ -1236,7 +1047,7 @@ public:
             failed = std::move(p.failed);
             async_job_ = nullptr;
             out.async_active = false;
-            if (async_lock_.owns_lock()) async_lock_.unlock();
+            release_pool();
         } else {
             const size_t total_jobs = n_miss * P;
             failed.assign(total_jobs, 0u);
@@ -1277,6 +1088,7 @@ public:
             if (!miss_failed(m)) out.ptrs[idx] = out.miss_dsts[m];
         }
         if (cpu_lane_fetch_owner_ == &out) cpu_lane_fetch_owner_ = nullptr;
+        std::vector<size_t> done_pos = std::move(out.miss_pos);
         out.miss_pos.clear();
         out.miss_blocks.clear();
         out.miss_dsts.clear();
@@ -1291,7 +1103,7 @@ public:
             stats_.load_ms += ms;
             if (track_unique_reads_) {
                 for (size_t m = 0; m < n_miss; ++m) {
-                    if (!miss_failed(m)) note_storage_read_locked(out.layer, out.ids[out.miss_pos[m]], c.bytes);
+                    if (!miss_failed(m)) note_storage_read_locked(out.layer, out.ids[done_pos[m]], c.bytes);
                 }
             }
         }
@@ -1409,6 +1221,335 @@ public:
             guard.armed = false;
         }
         return n_staged > 0;
+    }
+    // Async prefill-wave reader: reads missing experts on ReadPool into caller-owned pinned staging
+    // (or directly into free/released HostTier blocks when `admit_free` is true and layer is under its fair share).
+    // Any existing RAM hits or newly admitted blocks are returned ext-pinned in `out.ext_blocks`; the caller
+    // must call `unpin_ext_blocks(layer, out.ext_blocks)` once GPU H2D has touched/epoch-fenced them.
+    struct ReadIntoJob {
+        int layer = -1;
+        std::vector<int> ids;
+        std::vector<const char *> ptrs;                  // populated on finish_read_into (and RAM hits on begin)
+        std::vector<int> ext_blocks;                     // ext-pinned HostTier blocks (hits + admitted)
+        std::vector<size_t> miss_pos;                    // first index in `ids` per unique disk read
+        std::vector<int> miss_blocks;                    // >= 0: reserved HostTier block (unpublished, ext-pinned); -1: caller staging
+        std::vector<char *> miss_dsts;                   // destination pointer per unique disk read
+        std::vector<std::pair<size_t, size_t>> dup_miss; // (idx in ids, idx in miss_pos)
+        std::shared_ptr<std::atomic<int64_t>> done_ns;   // steady_clock completion timestamp set by ReadPool
+        bool active = false;
+        bool async_active = false;
+        std::chrono::steady_clock::time_point t0{};
+    };
+    bool read_into_active() const noexcept { return read_into_owner_ != nullptr; }
+    bool read_into_done(const ReadIntoJob & out) const noexcept {
+        if (!out.active || read_into_owner_ != &out) return false;
+        if (out.miss_pos.empty()) return true;
+        if (!out.async_active || !pool_) return false;
+        return pool_->remaining_workers.load(std::memory_order_acquire) == 0;
+    }
+    void begin_read_into(int layer, const std::vector<int> & ids, char * stage_buf, size_t stage_stride,
+                         bool admit_free, ReadIntoJob & out) {
+        if (read_into_owner_ != nullptr || cpu_lane_fetch_owner_ != nullptr || out.active || out.async_active)
+            throw std::logic_error("host tier: overlapping async read_into");
+        out = ReadIntoJob{};
+        out.layer = layer;
+        out.ids = ids;
+        out.ptrs.assign(ids.size(), nullptr);
+        if (ids.empty()) return;
+        auto & c = cls(layer);
+        const size_t stride = stage_stride ? stage_stride : c.bytes;
+        if (stride < c.bytes) throw std::invalid_argument("host tier: read_into stage_stride smaller than block");
+        std::vector<std::pair<int, size_t>> miss_map;
+        miss_map.reserve(ids.size());
+        out.miss_pos.reserve(ids.size());
+        out.miss_blocks.reserve(ids.size());
+        out.miss_dsts.reserve(ids.size());
+        out.dup_miss.reserve(ids.size());
+        out.ext_blocks.reserve(ids.size());
+        struct RollbackGuard {
+            HostTierIndex * idx;
+            ReadIntoJob * job;
+            std::vector<int> hit_ext;
+            bool armed = true;
+            ~RollbackGuard() noexcept {
+                if (!armed) return;
+                for (int b : hit_ext) idx->unpin_ext_noexcept(b);
+                for (int b : job->miss_blocks) {
+                    if (b >= 0) idx->cancel_reserved_admit(b);
+                }
+                job->ptrs.clear();
+                job->ext_blocks.clear();
+                job->miss_pos.clear();
+                job->miss_blocks.clear();
+                job->miss_dsts.clear();
+                job->dup_miss.clear();
+                job->done_ns.reset();
+                job->active = false;
+                job->async_active = false;
+            }
+        } guard{&c.index, &out, {}, true};
+        guard.hit_ext.reserve(ids.size());
+        // Pass 1: validate IDs and ext-pin existing RAM hits before reserving any released blocks,
+        // preventing an earlier miss in the same wave from evicting a later released RAM hit.
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const int id = ids[i];
+            if (id < 0 || id >= experts_) throw std::out_of_range("host tier: expert out of range");
+            if (c.index.peek(layer, id) >= 0) {
+                const int b = c.index.find_cpu(layer, id);
+                c.index.pin_ext(b);
+                guard.hit_ext.push_back(b);
+                out.ext_blocks.push_back(b);
+                out.ptrs[i] = block(c, b);
+            }
+        }
+        // Pass 2: deduplicate misses and reserve unpublished free/released blocks (committed only on finish_read_into).
+        const int share = c.layer_count > 0 ? (c.index.active() / c.layer_count) : 0;
+        int n_reserved = 0;
+        size_t staged_i = 0;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (out.ptrs[i]) continue;
+            const int id = ids[i];
+            auto it = std::find_if(miss_map.begin(), miss_map.end(), [&](const auto & kv) { return kv.first == id; });
+            if (it != miss_map.end()) {
+                out.dup_miss.push_back({i, it->second});
+                continue;
+            }
+            int admitted_b = -1;
+            if (admit_free && (c.layer_count <= 1 || c.index.layer_resident(layer) + n_reserved < share)) {
+                admitted_b = c.index.reserve_prefill_admit(/*allow_free=*/true, /*allow_released=*/true);
+                if (admitted_b >= 0) ++n_reserved;
+            }
+            const size_t m_idx = out.miss_pos.size();
+            miss_map.push_back({id, m_idx});
+            out.miss_pos.push_back(i);
+            out.miss_blocks.push_back(admitted_b);
+            if (admitted_b >= 0) {
+                out.miss_dsts.push_back(block(c, admitted_b));
+            } else {
+                if (!stage_buf) throw std::invalid_argument("host tier: null stage_buf for read_into");
+                out.miss_dsts.push_back(stage_buf + (staged_i++) * stride);
+            }
+        }
+        out.active = true;
+        if (out.miss_pos.empty()) {
+            read_into_owner_ = &out;
+            guard.armed = false;
+            return;
+        }
+        out.t0 = std::chrono::steady_clock::now();
+        if (readers_ > 1 && try_acquire_pool()) {
+            struct PoolGuard {
+                HostExpertTier * self;
+                bool armed = true;
+                ~PoolGuard() noexcept { if (armed) self->release_pool(); }
+            } pool_guard{this, true};
+            start_pool_locked();
+            ReadPool & p = *pool_;
+            const size_t n_miss = out.miss_pos.size();
+            const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;
+            const size_t total_jobs = n_miss * P;
+            struct Payload {
+                std::vector<int> ids;
+                std::vector<char *> dsts;
+            };
+            auto pay = std::make_shared<Payload>();
+            pay->ids.resize(n_miss);
+            for (size_t m = 0; m < n_miss; ++m) pay->ids[m] = out.ids[out.miss_pos[m]];
+            pay->dsts = out.miss_dsts;
+            auto done_ns = std::make_shared<std::atomic<int64_t>>(0);
+            p.failed.assign(total_jobs, 0u);
+            std::function<void(size_t)> job = [this, layer, P, pay](size_t t) {
+                const size_t m = t / P;
+                if (P > 1) part_load_(layer, pay->ids[m], int(t % P), pay->dsts[m]);
+                else load_(layer, pay->ids[m], pay->dsts[m]);
+            };
+            std::function<void()> on_done = [done_ns]() {
+                done_ns->store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
+            };
+            out.done_ns = std::move(done_ns);
+            async_job_ = std::move(job);
+            p.on_all_done = std::move(on_done);
+            p.total_jobs = total_jobs;
+            p.next.store(0, std::memory_order_relaxed);
+            p.remaining_workers.store(p.workers.size(), std::memory_order_relaxed);
+            p.job = &async_job_;
+            p.error = nullptr;
+            {
+                std::lock_guard<std::mutex> plk(p.mu);
+                p.active = p.workers.size();
+                ++p.gen;
+            }
+            p.cv_work.notify_all();
+            out.async_active = true;
+            pool_guard.armed = false;
+        }
+        read_into_owner_ = &out;
+        guard.armed = false;
+    }
+    void abort_read_into(ReadIntoJob & out) noexcept {
+        if (!out.active || read_into_owner_ != &out) return;
+        if (out.async_active && pool_) {
+            ReadPool & p = *pool_;
+            p.next.store(p.total_jobs, std::memory_order_relaxed);
+            {
+                std::unique_lock<std::mutex> lk(p.mu);
+                p.cv_done.wait(lk, [&] { return p.active == 0; });
+            }
+            p.job = nullptr;
+            p.on_all_done = nullptr;
+            async_job_ = nullptr;
+            out.async_active = false;
+            release_pool();
+        }
+        if (has_layer(out.layer)) {
+            auto & c = cls(out.layer);
+            for (int b : out.ext_blocks) c.index.unpin_ext_noexcept(b);
+            for (int b : out.miss_blocks) {
+                if (b >= 0) c.index.cancel_reserved_admit(b);
+            }
+        }
+        read_into_owner_ = nullptr;
+        out.active = false;
+        out.ids.clear();
+        out.ptrs.clear();
+        out.ext_blocks.clear();
+        out.miss_pos.clear();
+        out.miss_blocks.clear();
+        out.miss_dsts.clear();
+        out.dup_miss.clear();
+        out.done_ns.reset();
+    }
+    void finish_read_into(ReadIntoJob & out) {
+        if (!out.active) {
+            if (read_into_owner_ == &out) read_into_owner_ = nullptr;
+            return;
+        }
+        if (read_into_owner_ != &out)
+            throw std::logic_error("host tier: finish_read_into handle mismatch");
+        if (out.miss_pos.empty()) {
+            read_into_owner_ = nullptr;
+            out.active = false;
+            return;
+        }
+        auto & c = cls(out.layer);
+        const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;
+        const size_t n_miss = out.miss_pos.size();
+        std::exception_ptr error;
+        std::vector<uint8_t> failed;
+        bool main_helped = false;
+        if (out.async_active) {
+            ReadPool & p = *pool_;
+            for (size_t i; (i = p.next.fetch_add(1, std::memory_order_relaxed)) < p.total_jobs;) {
+                main_helped = true;
+                try { async_job_(i); } catch (...) {
+                    std::lock_guard<std::mutex> g(p.err_mu);
+                    if (!p.error) p.error = std::current_exception();
+                    p.failed[i] = 1u;
+                }
+            }
+            {
+                std::unique_lock<std::mutex> lk(p.mu);
+                p.cv_done.wait(lk, [&] { return p.active == 0; });
+            }
+            p.job = nullptr;
+            p.on_all_done = nullptr;
+            error = p.error;
+            failed = std::move(p.failed);
+            async_job_ = nullptr;
+            out.async_active = false;
+            release_pool();
+        } else {
+            const size_t total_jobs = n_miss * P;
+            failed.assign(total_jobs, 0u);
+            for (size_t t = 0; t < total_jobs; ++t) {
+                try {
+                    const size_t m = t / P;
+                    const int id = out.ids[out.miss_pos[m]];
+                    char * dst = out.miss_dsts[m];
+                    if (P > 1) part_load_(out.layer, id, int(t % P), dst);
+                    else load_(out.layer, id, dst);
+                } catch (...) {
+                    if (!error) error = std::current_exception();
+                    failed[t] = 1u;
+                }
+            }
+        }
+        const int64_t end_ns = (!main_helped && out.done_ns)
+                                   ? out.done_ns->load(std::memory_order_acquire)
+                                   : 0;
+        const auto t_end = (end_ns > 0)
+                               ? std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(end_ns))
+                               : std::chrono::steady_clock::now();
+        const double ms = std::max(0.0, std::chrono::duration<double, std::milli>(t_end - out.t0).count());
+        auto miss_failed = [&](size_t m) noexcept -> bool {
+            const size_t beg = m * P;
+            const size_t end = std::min(failed.size(), beg + P);
+            for (size_t t = beg; t < end; ++t) if (failed[t]) return true;
+            return false;
+        };
+        uint64_t n_admit = 0, n_stream = 0;
+        for (size_t m = 0; m < n_miss; ++m) {
+            if (miss_failed(m)) {
+                if (out.miss_blocks[m] >= 0) c.index.cancel_reserved_admit(out.miss_blocks[m]);
+                continue;
+            }
+            const int id = out.ids[out.miss_pos[m]];
+            if (out.miss_blocks[m] >= 0) {
+                const int b = out.miss_blocks[m];
+                if (c.index.commit_reserved_admit(b, out.layer, id)) {
+                    out.ptrs[out.miss_pos[m]] = out.miss_dsts[m];
+                    out.ext_blocks.push_back(b);
+                    ++n_admit;
+                } else {
+                    // Already admitted concurrently by an interleaved call: drop reserved duplicate and reuse live block.
+                    c.index.cancel_reserved_admit(b);
+                    const int cur_b = c.index.find_cpu(out.layer, id);
+                    if (cur_b >= 0) {
+                        c.index.pin_ext(cur_b);
+                        out.ext_blocks.push_back(cur_b);
+                        out.miss_dsts[m] = block(c, cur_b);
+                        out.ptrs[out.miss_pos[m]] = out.miss_dsts[m];
+                    }
+                }
+            } else {
+                out.ptrs[out.miss_pos[m]] = out.miss_dsts[m];
+                ++n_stream;
+            }
+        }
+        for (const auto & [idx, m] : out.dup_miss) {
+            if (!miss_failed(m)) out.ptrs[idx] = out.miss_dsts[m];
+        }
+        if (error) {
+            // Roll back all ext pins so callers don't leak pins on rethrow.
+            for (int b : out.ext_blocks) c.index.unpin_ext_noexcept(b);
+            out.ext_blocks.clear();
+        }
+        read_into_owner_ = nullptr;
+        out.active = false;
+        std::vector<size_t> done_pos = std::move(out.miss_pos);
+        out.miss_pos.clear();
+        out.miss_blocks.clear();
+        out.miss_dsts.clear();
+        out.dup_miss.clear();
+        out.done_ns.reset();
+        {
+            std::lock_guard<std::mutex> hold(stat_lock_);
+            stats_.loads += n_admit;
+            stats_.load_bytes += n_admit * uint64_t(c.bytes);
+            stats_.stream_reads += n_stream;
+            stats_.stream_read_bytes += n_stream * uint64_t(c.bytes);
+            stats_.load_ms += ms;
+            if (track_unique_reads_) {
+                try {
+                    for (size_t m = 0; m < n_miss; ++m) {
+                        if (!miss_failed(m)) note_storage_read_locked(out.layer, out.ids[done_pos[m]], c.bytes);
+                    }
+                } catch (...) {
+                    // Stats tracking is best-effort; never leak caller ext_pins on OOM.
+                }
+            }
+        }
+        if (error) std::rethrow_exception(error);
     }
     // reads experts straight into caller memory (a prefill stream ring), the tier unchanged
     void read_into(int layer, const std::vector<int> & ids, const std::vector<char *> & dst) {
@@ -1665,8 +1806,11 @@ private:
             throw;
         }
         bool ran_pool = false;
-        if (n > 1 && readers_ > 1 && pool_dispatch_.try_lock()) {
-            std::lock_guard<std::mutex> hold(pool_dispatch_, std::adopt_lock);
+        if (n > 1 && readers_ > 1 && try_acquire_pool()) {
+            struct PoolGuard {
+                HostExpertTier * self;
+                ~PoolGuard() noexcept { self->release_pool(); }
+            } pool_guard{this};
             bool pool_ready = false;
             try {
                 start_pool_locked();
@@ -1756,13 +1900,15 @@ private:
         }
     }
     const CpuLaneFetch * cpu_lane_fetch_owner_ = nullptr;
+    const ReadIntoJob * read_into_owner_ = nullptr;
     Stats stats_; mutable std::mutex stat_lock_;  // read_into runs on a prefetch thread beside the cache's reads (the index is the caller's thread only)
     bool track_unique_reads_ = false;
     uint64_t req_read_gen_ = 1, phase_read_gen_ = 1;
     uint64_t req_unique_reads_ = 0, req_unique_bytes_ = 0, phase_unique_reads_ = 0, phase_unique_bytes_ = 0;
     std::vector<std::pair<uint64_t, uint64_t>> read_gen_vec_;
-    std::mutex pool_dispatch_;
-    std::unique_lock<std::mutex> async_lock_;
+    bool try_acquire_pool() noexcept { return !pool_busy_.exchange(true, std::memory_order_acq_rel); }
+    void release_pool() noexcept { pool_busy_.store(false, std::memory_order_release); }
+    std::atomic<bool> pool_busy_{false};
     std::function<void(size_t)> async_job_;
     std::unique_ptr<ReadPool> pool_;
 #if defined(__linux__)

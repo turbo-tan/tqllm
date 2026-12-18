@@ -1237,6 +1237,175 @@ void test_super_window_kernels() {
     CHECK(diff < 1e-5);
 }
 
+void test_mxfp4_expert_gemm() {
+    Rng rng;
+    static constexpr float kE2m1[16] = {
+        0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f,
+        0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f,
+    };
+    auto e8m0_cpu = [](uint8_t e) -> float {
+        return std::ldexp(1.0f, int(e) - 128);
+    };
+
+    struct Case { int rows, k, experts, topk; bool per_expert; bool exhaustive; };
+    const Case cases[] = {
+        {195, 96, 6, 2, false, true},      // non-128-multiple & odd rows (scalar epilogue, exhaustive oracle over all warps)
+        {132, 32, 4, 1, false, true},      // nb == 1 (k=32) + mixed vectorized/scalar M-tiles + pure subnormal/overflow E8M0 rows
+        {256, 1536, 8, 1, true, false},    // Flash latent dim k=1536 (vectorized uint2 epilogue, multi-tile)
+    };
+    for (const auto & tc : cases) {
+        const int nb = tc.k / 32;
+        const size_t total_rows = size_t(tc.experts) * size_t(tc.rows);
+        std::vector<uint8_t> h_w(total_rows * size_t(tc.k / 2));
+        std::vector<uint8_t> h_aux(total_rows * size_t(nb));
+        for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = uint8_t(rng.next() & 0xFFu);
+        for (size_t r = 0; r < total_rows; ++r) {
+            const int local_r = int(r % size_t(tc.rows));
+            for (int b = 0; b < nb; ++b) {
+                uint8_t sc = uint8_t(120 + (rng.next() % 9));
+                // Dedicated all-subnormal / FP16-underflowing rows and FP16-overflowing rows (scale applied in FP32)
+                if (local_r == 1) sc = uint8_t(100 + (b % 5));       // 2^-28 .. 2^-24 (would underflow to 0 in FP16)
+                else if (local_r == 2) sc = uint8_t(b & 1);          // true FP32 subnormal e8m0 (0 -> 2^-128, 1 -> 2^-127)
+                else if (local_r == 3) sc = 142u;                    // 2^+14 (would overflow FP16 with E2M1=12 -> 196608)
+                h_aux[r * size_t(nb) + size_t(b)] = sc;
+            }
+        }
+
+        // Counts include 0 (empty expert), 1, 17, 64, and 79 (> BN=64 -> 2 tiles for same expert)
+        std::vector<int> counts(size_t(tc.experts), 0);
+        const int pattern[] = {0, 79, 1, 64, 0, 17, 5, 65};
+        int total_asg = 0;
+        int cap = 0;
+        for (int e = 0; e < tc.experts; ++e) {
+            counts[size_t(e)] = pattern[e % 8];
+            total_asg += counts[size_t(e)];
+            cap = std::max(cap, counts[size_t(e)]);
+        }
+        const int n_xrows = tc.per_expert ? total_asg : ((total_asg + tc.topk - 1) / tc.topk + 1);
+        std::vector<int> groups(size_t(tc.experts) * size_t(cap), -1);
+        int next_a = 0;
+        for (int e = 0; e < tc.experts; ++e) {
+            for (int j = 0; j < counts[size_t(e)]; ++j) {
+                groups[size_t(e) * size_t(cap) + size_t(j)] = next_a++;
+            }
+        }
+        // Inject a negative sentinel entry inside an active expert group to test `a < 0` handling
+        int skip_a = -1;
+        if (tc.experts >= 2 && counts[1] > 10) {
+            skip_a = groups[size_t(cap) + 5u];
+            groups[size_t(cap) + 5u] = -1;
+        }
+        std::vector<__half> h_x(size_t(n_xrows) * size_t(tc.k));
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            const float v = (float(int(rng.next() % 2001) - 1000) / 1000.0f) * 0.5f;
+            h_x[i] = __float2half_rn(v);
+        }
+
+        DevBuf<uint8_t> d_w(h_w.size()), d_aux(h_aux.size());
+        DevBuf<__half> d_x(h_x.size());
+        DevBuf<int> d_counts(counts.size()), d_groups(groups.size());
+        DevBuf<__nv_bfloat16> d_y_std(size_t(total_asg) * size_t(tc.rows));
+        DevBuf<__nv_bfloat16> d_y_cmp(size_t(total_asg) * size_t(tc.rows));
+        d_w.upload(h_w); d_aux.upload(h_aux); d_x.upload(h_x);
+        d_counts.upload(counts); d_groups.upload(groups);
+        CHECK(cudaMemset(d_y_std.p, 0, size_t(total_asg) * size_t(tc.rows) * sizeof(__nv_bfloat16)) == cudaSuccess);
+        CHECK(cudaMemset(d_y_cmp.p, 0, size_t(total_asg) * size_t(tc.rows) * sizeof(__nv_bfloat16)) == cudaSuccess);
+
+        // Compact path must work with counts == nullptr when host_counts != nullptr
+        tqllm_cuda::mxfp4_expert_gemm(d_w.p, d_aux.p, d_x.p, d_y_std.p, tc.rows, tc.k,
+                                      d_counts.p, d_groups.p, cap, tc.experts, tc.topk, tc.per_expert, nullptr);
+        tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_w.p, d_aux.p, d_x.p, d_y_cmp.p, tc.rows, tc.k,
+                                                       nullptr, counts.data(), d_groups.p, cap,
+                                                       tc.experts, tc.topk, tc.per_expert, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+        const auto y_std = d_y_std.download(size_t(total_asg) * size_t(tc.rows));
+        const auto y_cmp = d_y_cmp.download(size_t(total_asg) * size_t(tc.rows));
+        for (size_t i = 0; i < y_std.size(); ++i) {
+            CHECK(std::memcmp(&y_std[i], &y_cmp[i], sizeof(__nv_bfloat16)) == 0);
+        }
+        if (skip_a >= 0) {
+            for (int r = 0; r < tc.rows; ++r) {
+                CHECK(__bfloat162float(y_cmp[size_t(skip_a) * size_t(tc.rows) + size_t(r)]) == 0.0f);
+            }
+        }
+
+        double max_rel = 0.0;
+        double max_sub_rel = 0.0;
+        for (int e = 0; e < tc.experts; ++e) {
+            const int cnt = counts[size_t(e)];
+            for (int j = 0; j < cnt; ++j) {
+                if (!tc.exhaustive && j != 0 && j != 1 && j != 33 && j != 63 && j != 64 && j != cnt - 1) continue;
+                const int a = groups[size_t(e) * size_t(cap) + size_t(j)];
+                if (a < 0) continue;
+                const int xr = tc.per_expert ? a : (a / tc.topk);
+                for (int r = 0; r < tc.rows; ++r) {
+                    if (!tc.exhaustive && r != 0 && r != 1 && r != 2 && r != 3 && r != 37 && r != 127 && r != 128 && r != tc.rows - 1) continue;
+                    const size_t ridx = size_t(e) * size_t(tc.rows) + size_t(r);
+                    double ref = 0.0;
+                    for (int b = 0; b < nb; ++b) {
+                        const float sc = e8m0_cpu(h_aux[ridx * size_t(nb) + size_t(b)]);
+                        double bsum = 0.0;
+                        const uint8_t * wp = h_w.data() + ridx * size_t(tc.k / 2) + size_t(b) * 16u;
+                        const __half * xp = h_x.data() + size_t(xr) * size_t(tc.k) + size_t(b) * 32u;
+                        for (int q = 0; q < 16; ++q) {
+                            bsum += double(kE2m1[wp[q] & 0xFu]) * double(__half2float(xp[q]));
+                            bsum += double(kE2m1[wp[q] >> 4]) * double(__half2float(xp[16 + q]));
+                        }
+                        ref += double(sc) * bsum;
+                    }
+                    const float got = __bfloat162float(y_cmp[size_t(a) * size_t(tc.rows) + size_t(r)]);
+                    if (r == 1 || r == 2) {
+                        // Subnormal / FP16-underflow rows: check true relative error against ref (not clamped at 1.0)
+                        const double s_err = std::fabs(double(got) - ref) / std::max(1e-36, std::fabs(ref));
+                        if (std::fabs(ref) > 1e-35) max_sub_rel = std::max(max_sub_rel, s_err);
+                    } else {
+                        const double err = std::fabs(double(got) - ref) / std::max(1.0, std::fabs(ref));
+                        max_rel = std::max(max_rel, err);
+                    }
+                }
+            }
+        }
+        std::fprintf(stderr, "nemochonk-cuda: mxfp4_expert_gemm [%dx%d per_exp=%d] exact std==compact, max_rel=%.6f sub_rel=%.6f\n",
+                     tc.rows, tc.k, tc.per_expert ? 1 : 0, max_rel, max_sub_rel);
+        CHECK(max_rel < 1e-2);
+        CHECK(max_sub_rel < 2e-2);
+    }
+
+    // Multi-batch flush test (> 256 active tiles) + counts > capacity clamping + 16-byte alignment rejection
+    {
+        const int E = 300, rows = 32, k = 32, cap = 1;
+        std::vector<uint8_t> h_w(size_t(E) * size_t(rows) * size_t(k / 2), 0x11u);  // all +1.0 E2M1
+        std::vector<uint8_t> h_aux(size_t(E) * size_t(rows), 128u);                 // scale 1.0
+        std::vector<__half> h_x(size_t(E) * size_t(k), __float2half_rn(0.5f));
+        std::vector<int> counts(size_t(E), 5);  // > cap=1 to test clamping
+        std::vector<int> groups(size_t(E), 0);
+        for (int e = 0; e < E; ++e) groups[size_t(e)] = e;
+        DevBuf<uint8_t> d_w(h_w.size()), d_aux(h_aux.size());
+        DevBuf<__half> d_x(h_x.size());
+        DevBuf<int> d_counts(counts.size()), d_groups(groups.size());
+        DevBuf<__nv_bfloat16> d_y(size_t(E) * size_t(rows));
+        d_w.upload(h_w); d_aux.upload(h_aux); d_x.upload(h_x);
+        d_counts.upload(counts); d_groups.upload(groups);
+        tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_w.p, d_aux.p, d_x.p, d_y.p, rows, k,
+                                                       nullptr, counts.data(), d_groups.p, cap, E, 1, true, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto y_mb = d_y.download(size_t(E) * size_t(rows));
+        for (int e = 0; e < E; ++e) {
+            // 32 elements of 1.0 * 0.5 = 16.0
+            CHECK(std::fabs(__bfloat162float(y_mb[size_t(e) * size_t(rows)]) - 16.0f) < 0.25f);
+        }
+        bool caught_align = false;
+        try {
+            tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_w.p, d_aux.p, d_x.p + 1, d_y.p, rows, k,
+                                                           nullptr, counts.data(), d_groups.p, cap, E, 1, true, nullptr);
+        } catch (const std::invalid_argument &) {
+            caught_align = true;
+        }
+        CHECK(caught_align);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1257,6 +1426,7 @@ int main() {
     test_mtp_draft_prob_kernels();
     test_super_window_kernels();
     test_mxfp4_subwarp_tail_rows();
+    test_mxfp4_expert_gemm();
 
     std::printf("nemochonk-cuda: PASS (%d GPU(s) detected)\n", ndev);
     return 0;

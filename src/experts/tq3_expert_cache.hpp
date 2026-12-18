@@ -159,6 +159,13 @@ public:
     void pin_host_tier_ram_hits_ext(int layer, const std::vector<int> & expert_ids,
                                     std::vector<const char *> & out_ptrs, std::vector<int> & out_blocks);
     void unpin_host_tier_ext(int layer, const std::vector<int> & blocks);
+    // Async NVMe read-into staging through HostExpertTier, synchronized with prior bank D2H demotions and epochs.
+    void begin_host_tier_read_into(int layer, const std::vector<int> & expert_ids,
+                                   char * stage_buf, size_t stage_stride, bool admit_free,
+                                   HostExpertTier::ReadIntoJob & out);
+    bool host_tier_read_into_done(const HostExpertTier::ReadIntoJob & out) const noexcept;
+    void finish_host_tier_read_into(HostExpertTier::ReadIntoJob & out);
+    void abort_host_tier_read_into(HostExpertTier::ReadIntoJob & out) noexcept;
     // Shared double-buffered transient GPU scratch bank for co-executing RAM-hit misses on GPU in parallel
     // with the CPU lane without evicting or demoting hot VRAM bank residents.
     struct TransientScratchBatch {

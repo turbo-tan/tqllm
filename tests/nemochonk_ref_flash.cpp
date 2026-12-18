@@ -202,6 +202,15 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
     // Verify step-down from w in (2*chunk, 4*chunk) does not skip 2*chunk
     const uint64_t fit_2c = (uint64_t(256) << 20) + nemochonk_super_prefill_dev_bytes(1024, 1536, 10, 5120, 512, 512);
     CHECK(nemochonk_choose_super_window(1536, 512, 16384, 5632, 3, 1536, 10, fit_2c, uint64_t(6) << 30, 512) == 1024);
+    // Verify nvme_stage_bytes accounting and uint64_t saturation
+    const uint64_t h_base = nemochonk_super_prefill_host_bytes(1024, 5632, 3, 10, 512, 0);
+    const uint64_t nvme_ring = uint64_t(180) << 20;
+    CHECK(nemochonk_super_prefill_host_bytes(1024, 5632, 3, 10, 512, nvme_ring) == h_base + nvme_ring);
+    CHECK(nemochonk_super_prefill_host_bytes(1024, 5632, 3, 10, 512, std::numeric_limits<uint64_t>::max()) ==
+          std::numeric_limits<uint64_t>::max());
+    const uint64_t tight_host = (uint64_t(512) << 20) + h_base + (uint64_t(16) << 20);
+    CHECK(nemochonk_choose_super_window(2048, 512, 16384, 5632, 3, 1536, 10, uint64_t(1) << 30, tight_host, 512, 0) == 1024);
+    CHECK(nemochonk_choose_super_window(2048, 512, 16384, 5632, 3, 1536, 10, uint64_t(1) << 30, tight_host, 512, nvme_ring) == 0);
     NemoChonkCpuRef ref_fl(g_fl, cfg_fl);
     const auto logits_fl = ref_fl.forward_sequence(ids);
     CHECK(logits_fl.size() == ids.size() * size_t(V));

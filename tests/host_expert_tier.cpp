@@ -1089,6 +1089,107 @@ void deficit_weighted_class_packing() {
             "deficit weighting narrows combined VRAM+HostTier expert coverage gap across classes");
 }
 
+void async_read_into_and_admit() {
+    const int L = 2, E = 16, B = 6;  // share = 3 blocks per layer
+    const size_t kBlk = 256;
+    std::vector<char> mem(size_t(B) * kBlk);
+    std::vector<char> stage(8 * kBlk, 0);
+    std::atomic<int> loads{0};
+    std::atomic<int> fail_id{-1};
+    HostExpertTier tier(L, E, std::vector<size_t>(size_t(L), kBlk), mem.data(), mem.size(),
+                        [&](int l, int e, char * dst) {
+                            if (e == fail_id.load()) throw std::runtime_error("injected read_into error");
+                            ++loads;
+                            std::memset(dst, (l * 31 + e + 1) & 127, kBlk);
+                        },
+                        4);
+    tier.set_frequency_admission(true);
+    tier.set_track_unique_reads(true);
+
+    // 1) admit_free=true: admits 3 experts up to layer 0 fair share (3), streams 4th into caller stage, handles dup ID.
+    //    Verify deferred publication (peek < 0 while in flight), unpin_all immunity, and cross-exclusion with cpu_lane_fetch.
+    HostExpertTier::ReadIntoJob job;
+    tier.begin_read_into(0, {1, 2, 3, 4, 2}, stage.data(), kBlk, /*admit_free=*/true, job);
+    require(tier.read_into_active(), "read_into_active true while job in flight");
+    require(tier.peek(0, 1) < 0 && tier.peek(0, 2) < 0 && tier.peek(0, 3) < 0,
+            "reserved admit_free blocks stay unpublished until finish_read_into");
+    tier.unpin_all();  // must not drop ext_pins on reserved blocks
+    {
+        HostExpertTier::CpuLaneFetch cf;
+        bool overlap_threw = false;
+        try { tier.begin_cpu_lane_fetch(0, {1}, nullptr, cf); } catch (const std::logic_error &) { overlap_threw = true; }
+        require(overlap_threw, "begin_cpu_lane_fetch rejects overlapping read_into");
+    }
+    tier.finish_read_into(job);
+    require(!tier.read_into_active() && !job.active && !tier.read_into_done(job), "read_into inactive after finish");
+    require(job.ptrs.size() == 5 && job.ptrs[1] == job.ptrs[4], "duplicate ID shares pointer");
+    require(job.ext_blocks.size() == 3 && tier.layer_resident(0) == 3, "admitted 3 blocks up to fair share");
+    for (int i = 0; i < 4; ++i) {
+        const char expect = char((i + 2) & 127);
+        require(job.ptrs[size_t(i)] && job.ptrs[size_t(i)][0] == expect && job.ptrs[size_t(i)][kBlk - 1] == expect,
+                "read_into bytes match for admitted and staged experts");
+    }
+    require(loads.load() == 4 && tier.stats().loads == 3 && tier.stats().stream_reads == 1,
+            "stats split loads (3) vs stream_reads (1)");
+    require(tier.unique_read_stats().req_unique == 4, "unique storage read tracking counts 4 unique experts");
+
+    // Verify abort_read_into() on a finished handle is a no-op and does NOT steal ext_pins from live holders.
+    tier.abort_read_into(job);
+    tier.unpin_ext_blocks(0, job.ext_blocks);  // would throw if abort_read_into had decremented ext_pins!
+
+    // 2) Already-resident hit + streaming miss: hit does NOT re-read disk and returns ext-pinned block.
+    tier.begin_read_into(0, {1, 5}, stage.data(), kBlk, /*admit_free=*/true, job);
+    tier.finish_read_into(job);
+    require(loads.load() == 5 && job.ext_blocks.size() == 1, "resident hit skips disk read and stays ext-pinned");
+    require(job.ptrs[0][0] == char(2) && job.ptrs[1][0] == char(6), "hit and streamed miss bytes match");
+    tier.unpin_ext_blocks(0, job.ext_blocks);
+
+    // 3) Multi-part loader (set_part_loader(2, ...)) + partial part failure rollback + verify 0 leaked ext_pins.
+    std::atomic<int> fail_part_id{-1};
+    tier.set_part_loader(2, [&](int l, int e, int part, char * dst) {
+        if (e == fail_part_id.load() && part == 1) throw std::runtime_error("injected part 1 error");
+        std::memset(dst + size_t(part) * (kBlk / 2), (l * 31 + e + 1 + part * 7) & 127, kBlk / 2);
+    });
+    fail_part_id.store(9);
+    bool threw = false;
+    try {
+        tier.begin_read_into(1, {8, 9}, stage.data(), kBlk, /*admit_free=*/true, job);
+        tier.finish_read_into(job);
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    fail_part_id.store(-1);
+    require(threw && !tier.read_into_active() && job.ext_blocks.empty(), "error rollback clears active state and ext pins");
+    require(tier.peek(1, 9) < 0 && tier.peek(1, 8) >= 0, "failed part-1 admitted block dropped while succeeded block kept");
+
+    // 4) abort_read_into cleans up safely and allows subsequent multi-part reads.
+    tier.begin_read_into(1, {10, 11}, stage.data(), kBlk, /*admit_free=*/true, job);
+    tier.abort_read_into(job);
+    require(!tier.read_into_active() && tier.peek(1, 10) < 0 && tier.peek(1, 11) < 0,
+            "abort_read_into drops aborted admitted blocks");
+    tier.begin_read_into(1, {10}, stage.data(), kBlk, /*admit_free=*/true, job);
+    tier.finish_read_into(job);
+    require(job.ptrs[0][0] == char((31 + 10 + 1) & 127) && job.ptrs[0][kBlk - 1] == char((31 + 10 + 8) & 127),
+            "subsequent 2-part read_into succeeds after abort");
+    tier.unpin_ext_blocks(1, job.ext_blocks);
+
+    // 5) Exercise readers == 1 sync path + finish_cpu_lane_fetch unique_read_stats regression check.
+    std::vector<char> mem1(2 * kBlk);
+    HostExpertTier tier1(1, 8, {kBlk}, mem1.data(), mem1.size(),
+                         [&](int, int e, char * dst) { std::memset(dst, (e + 3) & 127, kBlk); }, 1);
+    tier1.set_track_unique_reads(true);
+    HostExpertTier::ReadIntoJob job1;
+    tier1.begin_read_into(0, {0, 1, 2}, stage.data(), kBlk, /*admit_free=*/false, job1);
+    require(!tier1.read_into_done(job1), "sync readers==1 job reports !read_into_done before finish");
+    tier1.finish_read_into(job1);
+    require(job1.ext_blocks.empty() && job1.ptrs[2][0] == char(5), "admit_free=false streams all misses cleanly");
+    HostExpertTier::CpuLaneFetch cf1;
+    tier1.begin_cpu_lane_fetch(0, {4, 5}, nullptr, cf1);
+    tier1.finish_cpu_lane_fetch(cf1);
+    require(tier1.unique_read_stats().req_unique == 5, "cpu_lane_fetch + read_into unique stats count all 5 experts");
+    tier1.unpin_all();
+}
+
 int main() {
     try {
         lru_order(); unfenced_blocks_wait(); fence_covers_submitted_only(); pins_hold(); released_blocks(); released_stays(); ensure_reads_once(); size_classes(); demote_once();
@@ -1096,7 +1197,7 @@ int main() {
         frequency_admission_and_bypass(); chunk_slack_packing(); async_cpu_lane_fetch(); ext_pins_and_touch_dma();
         streaming_cpu_lane_fetch(); fair_prefill_scan_lot_admission(); freq_gated_nonblocking_demote();
         exception_safety_and_abort_cleanup(); multiclass_freq_aging_and_find_pinned();
-        unique_storage_read_tracking(); deficit_weighted_class_packing();
+        unique_storage_read_tracking(); deficit_weighted_class_packing(); async_read_into_and_admit();
     } catch (const std::exception & e) { std::fprintf(stderr, "host_expert_tier: FAIL %s\n", e.what()); return 1; }
     std::printf("host_expert_tier: ok\n");
     return 0;

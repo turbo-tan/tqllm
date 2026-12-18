@@ -427,8 +427,8 @@ uint64_t MixedExpertCache::prefetch_used() const { return state_->prefetch_used;
 void MixedExpertCache::set_prepacked(Prepacked p, bool registered) { state_->prepacked = std::move(p); state_->registered = registered; }
 void MixedExpertCache::set_host_tier(HostExpertTier * tier, bool prefetch, bool copy_back, bool scan_bypass, bool decode_exclusive) {
     auto & s = *state_;
-    if (s.tier && s.tier->cpu_lane_fetch_active())
-        throw std::logic_error("mixed cache: cannot replace host tier during active cpu lane fetch");
+    if (s.tier && (s.tier->cpu_lane_fetch_active() || s.tier->read_into_active()))
+        throw std::logic_error("mixed cache: cannot replace host tier during active async fetch");
     s.drip_quiesce();
     if (s.tier || !s.tier_evs.empty() || s.scratch_done_valid[0] || s.scratch_done_valid[1]) {
         checked(cudaStreamSynchronize(s.stream));
@@ -1216,7 +1216,8 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
 void MixedExpertCache::begin_cpu_lane_fetch(int layer, const std::vector<int> & expert_ids,
                                             HostExpertTier::CpuLaneFetch & out) {
     auto & s = *state_;
-    if (out.async_active || !out.miss_pos.empty() || (s.tier && s.tier->cpu_lane_fetch_active()))
+    if (out.async_active || !out.miss_pos.empty() ||
+        (s.tier && (s.tier->cpu_lane_fetch_active() || s.tier->read_into_active())))
         throw std::logic_error("mixed cache: overlapping cpu lane fetch");
     out = HostExpertTier::CpuLaneFetch{};
     if (!s.tier || layer < 0 || layer >= s.layers || expert_ids.empty()) {
@@ -1276,6 +1277,40 @@ void MixedExpertCache::pin_host_tier_ram_hits_ext(int layer, const std::vector<i
 void MixedExpertCache::unpin_host_tier_ext(int layer, const std::vector<int> & blocks) {
     auto & s = *state_;
     if (s.tier && layer >= 0 && layer < s.layers && !blocks.empty()) s.tier->unpin_ext_blocks(layer, blocks);
+}
+
+void MixedExpertCache::begin_host_tier_read_into(int layer, const std::vector<int> & expert_ids,
+                                                 char * stage_buf, size_t stage_stride, bool admit_free,
+                                                 HostExpertTier::ReadIntoJob & out) {
+    auto & s = *state_;
+    if (out.active || out.async_active ||
+        (s.tier && (s.tier->read_into_active() || s.tier->cpu_lane_fetch_active())))
+        throw std::logic_error("mixed cache: overlapping host tier read_into");
+    if (!s.tier || layer < 0 || layer >= s.layers || expert_ids.empty()) {
+        out = HostExpertTier::ReadIntoJob{};
+        out.layer = layer;
+        out.ids = expert_ids;
+        out.ptrs.assign(expert_ids.size(), nullptr);
+        return;
+    }
+    s.sync_layer_ready_host(layer);
+    s.tier_poll();
+    s.tier->begin_read_into(layer, expert_ids, stage_buf, stage_stride, admit_free, out);
+}
+
+bool MixedExpertCache::host_tier_read_into_done(const HostExpertTier::ReadIntoJob & out) const noexcept {
+    auto & s = *state_;
+    return s.tier ? s.tier->read_into_done(out) : false;
+}
+
+void MixedExpertCache::finish_host_tier_read_into(HostExpertTier::ReadIntoJob & out) {
+    auto & s = *state_;
+    if (s.tier) s.tier->finish_read_into(out);
+}
+
+void MixedExpertCache::abort_host_tier_read_into(HostExpertTier::ReadIntoJob & out) noexcept {
+    auto & s = *state_;
+    if (s.tier) s.tier->abort_read_into(out);
 }
 
 size_t MixedExpertCache::init_transient_scratch(int num_slots, size_t max_slot_bytes) {
