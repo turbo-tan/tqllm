@@ -1026,6 +1026,34 @@ int main() {
                        && std::vector<int>(std::find(cold.begin(), cold.end(), 24576) + 1, cold.end()) == resumed;
             }
             check(same, "a longer version of the message: its cold read ends a chunk at the kept boundary and continues as the resumed read");
+            {   // #241 r4: one message growing turn by turn (each prompt = the last one's text + more + a new question), grid
+                // 24576 (RTX 5080). Each turn resumes at the grid state the last one kept, when it is below the shared text;
+                // a read resumed exactly at its last boundary keeps that state again (it kept none: 60.6K read afresh)
+                const int G5 = 24576;
+                int kept = 0;
+                std::vector<int> reused;
+                for (int gen5 : {14700, 29800, 45200, 60600, 91400}) {
+                    const int from = kept > 0 && kept < gen5 ? kept : 0;
+                    reused.push_back(from);
+                    kept = turn_grid_keep({gen5}, from, gen5, G5);
+                }
+                check(reused == std::vector<int>({0, 0, 24576, 24576, 49152}),
+                      "#241 r4: a growing message reuses the last kept grid state every turn (it alternated 0 / 24576 / 0 / 49152)");
+                // #241 r4: the thinking budget's phase 2 (prompt + thinking + closing tag) continues phase 1's own state
+                const std::vector<int> p1 = {1, 2, 3, 4}, out1 = {5, 6, 7};  // phase 1: prompt, then 3 tokens (7 not yet read)
+                std::vector<int> held_seq = p1; held_seq.insert(held_seq.end(), out1.begin(), out1.end());
+                const int held = 6;  // the model's position after phase 1
+                const std::vector<int> p2 = {1, 2, 3, 4, 5, 6, 7, 90, 91};  // + the closing tag
+                check(continuation_reuse(2, held, held_seq, p2) == 6, "#241 r4: phase 2 reads only from phase 1's last token (it read all of its prompt)");
+                check(continuation_reuse(1, held, held_seq, p2) == 0 && continuation_reuse(0, held, held_seq, p2) == 0 &&
+                          continuation_reuse(2, 0, held_seq, p2) == 0 &&
+                          continuation_reuse(2, held, held_seq, std::vector<int>{1, 2, 3, 4, 5, 8, 7, 90}) == 0 &&
+                          continuation_reuse(2, held, held_seq, std::vector<int>{1, 2, 3, 4, 5, 6}) == 0,
+                      "no continuation: another phase, nothing held, the thinking re-encoded to other tokens, or a shorter prompt");
+                check(turn_grid_keep({gen}, 0, gen, G) == 24576 && turn_grid_keep({gen}, 24576, gen, G) == 24576 &&
+                          turn_grid_keep({gen}, 30000, gen, G) == 0 && turn_grid_keep({}, 0, 5000, G) == 0 && turn_grid_keep({1500, 3000}, 1500, 2524, 1024) == 0,
+                      "the grid state kept: past the resume point, or the resume point when it is the last boundary; none at a message start");
+            }
             check(turn_block_kept_at(s1, 0, gen, G, 2048) == 30720 && turn_block_kept_at(s1, 30720, gen, G, 2048) == 0,
                   "the third kept state: the message's last selection-block boundary, past the resume point");
             check(turn_block_kept_at({}, 0, 24577, G, 2048) == 0 && turn_block_kept_at({}, 0, 27000, G, 2048) == 26624,
