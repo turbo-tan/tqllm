@@ -332,6 +332,66 @@ __global__ void k_hc_post_gen(const float * y, const float * res, const float * 
     }
 }
 
+template <int HC>
+__global__ void k_hc_post_from_bf16_fixed_f4(const float4 * y, const uint2 * res_bf16,
+                                             const float * __restrict__ post,
+                                             const float * __restrict__ comb, float4 * out, int H4) {
+    const int d4 = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (d4 >= H4) return;
+    const int t = int(blockIdx.y);
+    const float4 yd = y[size_t(t) * size_t(H4) + size_t(d4)];
+    const float * pt = post + size_t(t) * HC;
+    const float * ct = comb + size_t(t) * HC * HC;
+    const uint2 * rt = res_bf16 + size_t(t) * HC * size_t(H4) + size_t(d4);
+    float4 rv[HC];
+#pragma unroll
+    for (int r = 0; r < HC; ++r) {
+        const uint2 packed = rt[size_t(r) * size_t(H4)];
+        const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162 *>(&packed.x);
+        const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162 *>(&packed.y);
+        const float2 f0 = __bfloat1622float2(lo);
+        const float2 f1 = __bfloat1622float2(hi);
+        rv[r] = make_float4(f0.x, f0.y, f1.x, f1.y);
+    }
+    float4 * ot = out + size_t(t) * HC * size_t(H4) + size_t(d4);
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float pc = pt[c];
+        float ax = pc * yd.x, ay = pc * yd.y, az = pc * yd.z, aw = pc * yd.w;
+#pragma unroll
+        for (int r = 0; r < HC; ++r) {
+            const float cr = ct[r * HC + c];
+            ax += cr * rv[r].x;
+            ay += cr * rv[r].y;
+            az += cr * rv[r].z;
+            aw += cr * rv[r].w;
+        }
+        ot[size_t(c) * size_t(H4)] = make_float4(ax, ay, az, aw);
+    }
+}
+
+__global__ void k_hc_post_from_bf16_gen(const float * y, const __nv_bfloat16 * res_bf16,
+                                        const float * post, const float * comb,
+                                        float * out, int hc, int H, int T) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = size_t(T) * size_t(H);
+    if (idx >= total) return;
+    const int t = int(idx / size_t(H));
+    const int d = int(idx - size_t(t) * size_t(H));
+    const float yd = y[idx];
+    const float * pt = post + size_t(t) * size_t(hc);
+    const float * ct = comb + size_t(t) * size_t(hc) * size_t(hc);
+    const __nv_bfloat16 * rt = res_bf16 + size_t(t) * size_t(hc) * size_t(H) + d;
+    float rv[kMaxHc];
+    for (int r = 0; r < hc; ++r) rv[r] = __bfloat162float(rt[size_t(r) * size_t(H)]);
+    float * ot = out + size_t(t) * size_t(hc) * size_t(H) + d;
+    for (int c = 0; c < hc; ++c) {
+        float acc = pt[c] * yd;
+        for (int r = 0; r < hc; ++r) acc += ct[r * hc + c] * rv[r];
+        ot[size_t(c) * size_t(H)] = acc;
+    }
+}
+
 __global__ void k_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const float * freqs,
                             int pos0, int pos_step, float sgn, int T, const int * d_pos, int div_ratio) {
     const int half = rd / 2;
@@ -774,6 +834,29 @@ void ds41_hc_post(const float * y, const float * res, const float * post, const 
     } else {
         k_hc_post_gen<<<grd, blk, 0, s>>>(y, res, post, comb, out, hc, H, T);
     }
+}
+
+void ds41_hc_post_from_bf16(const float * y, const __nv_bfloat16 * res_bf16, const float * post,
+                            const float * comb, float * out, int hc, int H, int T, cudaStream_t s) {
+    const size_t n = size_t(T) * size_t(H);
+    if (!n || hc <= 0) return;
+    if (hc > kMaxHc) throw std::runtime_error("ds41_hc_post_from_bf16: hc out of range");
+    if (hc == 4 && T <= 65535 && (H & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(y) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(res_bf16) & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
+        const int H4 = H >> 2;
+        const size_t n4 = size_t(T) * size_t(H4);
+        const unsigned blk = n4 <= 16384u ? 64u : 256u;
+        const dim3 grd(unsigned((size_t(H4) + blk - 1u) / blk), unsigned(T));
+        k_hc_post_from_bf16_fixed_f4<4><<<grd, blk, 0, s>>>(
+            reinterpret_cast<const float4 *>(y), reinterpret_cast<const uint2 *>(res_bf16),
+            post, comb, reinterpret_cast<float4 *>(out), H4);
+        return;
+    }
+    const unsigned blk = n <= 16384u ? 64u : 256u;
+    const unsigned grd = unsigned((n + blk - 1u) / blk);
+    k_hc_post_from_bf16_gen<<<grd, blk, 0, s>>>(y, res_bf16, post, comb, out, hc, H, T);
 }
 
 void ds41_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const float * freqs,

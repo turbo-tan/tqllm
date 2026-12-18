@@ -29,6 +29,11 @@ void ds41_hc_mixes(const float * h, const float * raw_mix, const float * scale, 
 void ds41_hc_post(const float * y, const float * res, const float * post, const float * comb,
                   float * out, int hc, int H, int T, cudaStream_t s);
 
+// Fused BF16 residual read + mHC post combine:
+// out[t, c, d] = post[t, c] * y[t, d] + sum_{r=0}^{hc-1} comb[t, r, c] * float(res_bf16[t, r, d])
+void ds41_hc_post_from_bf16(const float * y, const __nv_bfloat16 * res_bf16, const float * post,
+                            const float * comb, float * out, int hc, int H, int T, cudaStream_t s);
+
 // Apply forward or inverse RoPE on the tail [stride_d - rd, stride_d) of v[T, rows_per_tok, stride_d],
 // using position pos0 + t * pos_step for token t (or *d_pos with optional div_ratio floor when d_pos != nullptr).
 void ds41_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const float * freqs,
