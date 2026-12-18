@@ -1,4 +1,5 @@
 #include "nemochonk_kernels.cuh"
+#include "common_kernels.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -6,14 +7,12 @@
 namespace tqllm::nemochonk_cuda {
 namespace {
 
+using tqllm_cuda::common::warp_sum;
+
 constexpr float kNegInf = -3.402823466e+38f;
 
-__device__ __forceinline__ float warp_sum(float v) {
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
-    return v;
-}
-
 __device__ __forceinline__ uint32_t float_to_order_key(float f) {
+    if (isnan(f)) return 0u;  // sort NaN lowest so it never displaces finite scores
     if (f == 0.0f) f = 0.0f;  // canonicalize -0.0f -> +0.0f
     const uint32_t u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
@@ -77,8 +76,7 @@ __global__ void dsa_mqa_k(const float * __restrict__ q, const __nv_bfloat16 * __
             const int d = i * 32 + lane;
             if (d < head_dim) dot += q_reg[i] * __bfloat162float(kj[d]);
         }
-        dot = warp_sum(dot);
-        const float sc = __shfl_sync(0xffffffffu, dot, 0);
+        const float sc = warp_sum(dot);
 
         const float m_new = fmaxf(m_w, sc);
         const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
@@ -112,7 +110,8 @@ __global__ void dsa_mqa_k(const float * __restrict__ q, const __nv_bfloat16 * __
     float w1 = (s_l[1] > 0.0f) ? expf(s_m[1] - m_all) : 0.0f;
     float w2 = (s_l[2] > 0.0f) ? expf(s_m[2] - m_all) : 0.0f;
     float w3 = (s_l[3] > 0.0f) ? expf(s_m[3] - m_all) : 0.0f;
-    float inv_l = 1.0f / (s_l[0] * w0 + s_l[1] * w1 + s_l[2] * w2 + s_l[3] * w3);
+    const float denom = s_l[0] * w0 + s_l[1] * w1 + s_l[2] * w2 + s_l[3] * w3;
+    const float inv_l = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
 
     float * oh = out + (size_t(t) * size_t(n_head) + size_t(h)) * size_t(head_dim);
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
@@ -221,49 +220,32 @@ __global__ void dsa_select_topk_k(const float * __restrict__ scores_buf, int * _
     if (tx == 0) write_pos = 0u;
     __syncthreads();
 
-    // Pass 1: collect all strictly greater entries in ascending j order
-    for (int base = 0; base < valid; base += 256) {
-        const int j = base + tx;
-        const uint32_t flag = (j < valid && float_to_order_key(sc[j]) > thresh) ? 1u : 0u;
-        block_flags[tx] = flag;
-        __syncthreads();
-        // Inclusive scan over 256 flags (Blelloch / Hillis-Steele)
-        for (int off = 1; off < 256; off <<= 1) {
-            const uint32_t v = (tx >= off) ? block_flags[tx - off] : 0u;
+    // Pass 0: strictly greater (> thresh); Pass 1: ties (== thresh) in ascending j order until top_k filled.
+    for (int eq_pass = 0; eq_pass < 2; ++eq_pass) {
+        for (int base = 0; base < valid && (!eq_pass || int(write_pos) < top_k); base += 256) {
+            const int j = base + tx;
+            uint32_t flag = 0u;
+            if (j < valid) {
+                const uint32_t key = float_to_order_key(sc[j]);
+                flag = (eq_pass ? (key == thresh) : (key > thresh)) ? 1u : 0u;
+            }
+            block_flags[tx] = flag;
             __syncthreads();
-            block_flags[tx] += v;
+            for (int off = 1; off < 256; off <<= 1) {
+                const uint32_t v = (tx >= off) ? block_flags[tx - off] : 0u;
+                __syncthreads();
+                block_flags[tx] += v;
+                __syncthreads();
+            }
+            const uint32_t base_out = write_pos;
+            if (flag) {
+                const uint32_t dst = base_out + block_flags[tx] - 1u;
+                if (int(dst) < top_k) out_row[dst] = j;
+            }
             __syncthreads();
-        }
-        const uint32_t base_out = write_pos;
-        if (flag) {
-            const uint32_t dst = base_out + block_flags[tx] - 1u;
-            if (int(dst) < top_k) out_row[dst] = j;
-        }
-        __syncthreads();
-        if (tx == 0) write_pos = base_out + block_flags[255];
-        __syncthreads();
-    }
-
-    // Pass 2: collect ties == thresh in deterministic ascending j order until top_k filled
-    for (int base = 0; base < valid && int(write_pos) < top_k; base += 256) {
-        const int j = base + tx;
-        const uint32_t flag = (j < valid && float_to_order_key(sc[j]) == thresh) ? 1u : 0u;
-        block_flags[tx] = flag;
-        __syncthreads();
-        for (int off = 1; off < 256; off <<= 1) {
-            const uint32_t v = (tx >= off) ? block_flags[tx - off] : 0u;
-            __syncthreads();
-            block_flags[tx] += v;
+            if (tx == 0) write_pos = min(uint32_t(top_k), base_out + block_flags[255]);
             __syncthreads();
         }
-        const uint32_t base_out = write_pos;
-        if (flag) {
-            const uint32_t dst = base_out + block_flags[tx] - 1u;
-            if (int(dst) < top_k) out_row[dst] = j;
-        }
-        __syncthreads();
-        if (tx == 0) write_pos = min(uint32_t(top_k), base_out + block_flags[255]);
-        __syncthreads();
     }
 }
 

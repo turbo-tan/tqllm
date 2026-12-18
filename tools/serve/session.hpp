@@ -60,7 +60,8 @@ struct ServeOptions {
     bool think_off_ends_at_close = false;
     bool keep_high = false;  // Inkling-2: template-native effort levels + Inkling-2 bare-name tool-call extraction
     bool verbatim_effort = false;  // template has its own reasoning_effort levels (e.g. DeepSeek-V4.1 low/medium/high/max/1..100, no xhigh): pass verbatim without changing tool-call parsing
-    bool mistral_tools = false;  // Mistral Tekken v15 (NemoChonk): [TOOL_CALLS]<name>[ARGS]<json> special-token tool calls + low/high/max effort
+    bool mistral_tools = false;   // Mistral Tekken v15: [TOOL_CALLS]<name>[ARGS]<json> special-token tool calls
+    bool mistral_effort = false;  // Mistral NemoChonk: low/high/max effort mapping + validation
 };
 inline ServeOptions & serve_options() {  // set by tqserve's main before the first request
     static ServeOptions o;
@@ -518,16 +519,14 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     effort = "low";
                     effort_named = true;
                 }
+            if (!effort_named && default_kwargs && default_kwargs->kind == tqllm::Json::Object)
+                if (const auto * de = default_kwargs->get("reasoning_effort"); de && de->kind == tqllm::Json::String) effort = de->str;
             if (!verbatim) {  // the native Qwen levels; verbatim: the template's own levels, passed unchanged
                 if (effort == "minimal") effort = "low";
                 if (effort == "none") effort = "off";
                 if (effort == "high" || effort == "max") effort = "xhigh";
-            } else if (serve_options().mistral_tools) {
-                // Mistral NemoChonk template accepts only low, high, max (no medium/off/none/xhigh).
-                if (!req.thinking && !effort_named) effort = "low";
-                if (effort == "medium") effort = "high";
-                else if (effort == "off" || effort == "none" || effort == "minimal") effort = "low";
-                else if (effort == "xhigh") effort = "max";
+            } else if (serve_options().mistral_effort) {
+                if (req.error = normalize_mistral_effort(effort, thinking_named, req.thinking, effort_named); !req.error.empty()) return req;
             }
             std::string effort_text;
             if (req.thinking && !verbatim) {
@@ -562,11 +561,11 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 // active reasoning_effort (e.g. Qwen4).
                 const bool server_kwargs_effort = default_kwargs && default_kwargs->kind == tqllm::Json::Object &&
                                                   default_kwargs->get("reasoning_effort");
-                const bool verbatim_req = verbatim && !serve_options().mistral_tools && req_eff &&
+                const bool verbatim_req = verbatim && !serve_options().mistral_effort && req_eff &&
                                           (req_eff->kind == tqllm::Json::Number || req_eff->kind == tqllm::Json::String);
                 if (verbatim_req) {
                     put("reasoning_effort", *req_eff);
-                } else if (serve_options().mistral_tools ||
+                } else if (serve_options().mistral_effort ||
                            ((effort_named || (!server_kwargs_effort && req.thinking)) &&
                             (verbatim || !(effort_named && effort == "medium")) && (req.thinking || effort == "off"))) {
                     tqllm::Json ev;
@@ -996,13 +995,15 @@ inline void resolve_thinking_budget(ChatRequest & parsed, int32_t server_budget,
     if (parsed.thinking_budget > 0 && answer_reserve > 0) {  // keep room for the answer after the thinking budget
         const uint64_t want = static_cast<uint64_t>(parsed.thinking_budget) + answer_reserve;
         if (parsed.max_tokens < want) parsed.max_tokens = static_cast<uint32_t>(std::min<uint64_t>(want, 0xFFFFFFFFull));
-    } else if (parsed.thinking && !parsed.budget_set && parsed.thinking_budget < 0 && answer_reserve > 0 &&
+    } else if ((parsed.thinking || serve_options().mistral_tools) && !parsed.budget_set && parsed.thinking_budget < 0 && answer_reserve > 0 &&
                parsed.max_tokens > 256) {
         // Unbounded budget with tight max_tokens (e.g. BFCL/SWE/MATH): reserve room for the final answer / tool call.
         const uint32_t reserve = std::min<uint32_t>(answer_reserve, std::max<uint32_t>(256u, parsed.max_tokens / 4u));
         parsed.thinking_budget = static_cast<int32_t>(parsed.max_tokens - reserve);
     }
     if (parsed.thinking_budget == 0) {  // budget 0: end thinking immediately (llama.cpp): force message + end tag
+        if ((parsed.thinking || serve_options().mistral_tools) && close_open_thinking(parsed.prompt_text).empty())
+            parsed.prompt_text += serve_options().think_open;
         parsed.prompt_text += parsed.budget_message + serve_options().think_close;
         parsed.thinking = false;
     }
@@ -1253,10 +1254,14 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
         }
         split_reasoning(tokenizer, req, output, result);
         if (req.tools) {  // the prose before a tool call is trimmed; trim without one too, so a stream can match before it knows
-            if (!extract_mistral_tool_calls_impl<decltype(&trim), decltype(&opens_thinking), ToolCall>(
-                    tokenizer, req, output, result, serve_options().think_close, &trim, &opens_thinking)) {
-                extract_tool_calls(result, &req.string_params);
-            }
+            const auto mt = serve_options().mistral_tools
+                ? parse_mistral_tool_calls(tokenizer, output, req.thinking || opens_thinking(tokenizer, output), serve_options().think_close, req.stop)
+                : MistralToolParse{};
+            if (mt.handled) {
+                result.text = mt.prose;
+                result.finish_reason = mt.stop_hit ? "stop" : "tool_calls";
+                for (const auto & [n, a] : mt.calls) result.tool_calls.push_back({n, a});
+            } else extract_tool_calls(result, &req.string_params);
             result.text = trim(result.text);
         }
     }
@@ -1694,14 +1699,10 @@ public:
         think_id_ = te.size() == 1 ? int64_t(te[0]) : -1;
         end_id_ = answer_end_id(tok_, req);
         thinking_ = req.thinking;
-        if (!serve_options().think_open.empty()) {
-            const auto to = tok_.encode(serve_options().think_open);
-            open_id_ = to.size() == 1 ? int64_t(to[0]) : -1;
-        }
-        if (req.tools) {
-            const uint32_t tcid = tok_.special_id("[TOOL_CALLS]");
-            tool_calls_id_ = (tcid != ~0u) ? int64_t(tcid) : -1;
-        }
+        if (!serve_options().think_open.empty())
+            if (const auto to = tok_.encode(serve_options().think_open); to.size() == 1) open_id_ = int64_t(to[0]);
+        if (req.tools && serve_options().mistral_tools)
+            if (const uint32_t tcid = tok_.special_id("[TOOL_CALLS]"); tcid != ~0u) tool_calls_id_ = int64_t(tcid);
     }
     // One delta per new token (clients count deltas as tokens). Incremental: each token's bytes are appended once and
     // only the still-unstable tail (incomplete UTF-8, a possible stop or tool-marker prefix, trailing whitespace) is looked

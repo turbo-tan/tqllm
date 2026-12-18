@@ -375,11 +375,17 @@ HfFolder::HfFolder(const std::string & path, const fitq::File * fitq) : dir_(pat
 
 HfFolder::~HfFolder() = default;
 
-std::string HfFolder::architecture() const {
-    const Json * a = root_.get("architectures");
-    if (a && a->kind == Json::Array && !a->arr.empty()) return a->arr[0].str;
-    if (root_.get("gdp") && root_.get("hybrid_layer_pattern") && root_.get("moe")) return "NemoChonkMistral";
+namespace {
+std::string hf_root_arch(const Json & root) {
+    const Json * a = root.get("architectures");
+    if (a && a->kind == Json::Array && !a->arr.empty() && a->arr[0].kind == Json::String) return a->arr[0].str;
+    if (root.get("gdp") && root.get("hybrid_layer_pattern") && root.get("moe")) return "NemoChonkMistral";
     return {};
+}
+}  // namespace
+
+std::string HfFolder::architecture() const {
+    return hf_root_arch(root_);
 }
 double HfFolder::num(const char * key) const { return need(*cfg_, key).num; }
 const Json * HfFolder::section(const char * key) const {
@@ -643,12 +649,17 @@ void HfFolder::tekken_tokenizer(GgufFile & f, uint64_t vocab) const {
 
     std::vector<std::string> tokens(vocab);
     std::vector<double> types(vocab, 5);  // unused padding
+    uint64_t unk_id = 0, bos_id = 1, eos_id = 2, pad_id = 11;
     if (const Json * sps = root.get("special_tokens"); sps && sps->kind == Json::Array) {
         for (const Json & sp : sps->arr) {
             const uint64_t rank = uint64_t(need(sp, "rank").num);
             if (rank >= vocab) continue;
             const std::string & tok_str = need(sp, "token_str").str;
             tokens[size_t(rank)] = tok_str;
+            if (tok_str == "<unk>") unk_id = rank;
+            else if (tok_str == "<s>") bos_id = rank;
+            else if (tok_str == "</s>") eos_id = rank;
+            else if (tok_str == "<pad>") pad_id = rank;
             // Keep placeholder <SPECIAL_N> slots as unused padding (type 5) so encode() only scans active specials.
             if (tok_str.size() > 10 && tok_str.compare(0, 9, "<SPECIAL_") == 0 && tok_str.back() == '>') {
                 types[size_t(rank)] = 5.0;
@@ -676,10 +687,10 @@ void HfFolder::tekken_tokenizer(GgufFile & f, uint64_t vocab) const {
     f.kv["tokenizer.ggml.token_type"].arr = std::move(types);
     f.kv["tokenizer.ggml.merges"].strs = {};
     f.kv["tqllm.tokenizer.tiktoken_ranks"].num = 1;
-    f.kv["tokenizer.ggml.unknown_token_id"].num = 0;
-    f.kv["tokenizer.ggml.bos_token_id"].num = 1;
-    f.kv["tokenizer.ggml.eos_token_id"].num = 2;
-    f.kv["tokenizer.ggml.padding_token_id"].num = 11;
+    f.kv["tokenizer.ggml.unknown_token_id"].num = double(unk_id);
+    f.kv["tokenizer.ggml.bos_token_id"].num = double(bos_id);
+    f.kv["tokenizer.ggml.eos_token_id"].num = double(eos_id);
+    f.kv["tokenizer.ggml.padding_token_id"].num = double(pad_id);
     f.kv["tokenizer.ggml.add_bos_token"].num = 1;
     f.kv["tokenizer.ggml.add_eos_token"].num = 0;
     if (hf_has_sidecar(dir_, nullptr, "chat_template.jinja")) {
@@ -913,15 +924,25 @@ GgufTensor HfFolder::mxfp4_expert_list(const std::vector<std::string> & modules)
         const SafeTensor sc = at(modules[i] + ".weight_scale");
         if (w.dtype != "U8" || sc.dtype != "U8" || w.shape.size() != 2 || sc.shape.size() != 2)
             throw std::runtime_error("hf: " + modules[i] + " is not an MXFP4 U8 weight + U8 weight_scale matrix");
-        const uint64_t r = w.shape[0], c = w.shape[1] * 2;
-        if (c == 0 || (c % 32) != 0 || sc.shape[0] != r || sc.shape[1] != c / 32)
+        const uint64_t r = w.shape[0];
+        if (r == 0 || w.shape[1] == 0 || w.shape[1] > (std::numeric_limits<uint64_t>::max() / 2u))
+            throw std::runtime_error("hf: " + modules[i] + " invalid MXFP4 weight shape");
+        const uint64_t c = w.shape[1] * 2u;
+        if ((c % 32u) != 0 || sc.shape[0] != r || sc.shape[1] != c / 32u)
             throw std::runtime_error("hf: " + modules[i] + " MXFP4 scale shape mismatch");
+        const uint64_t nb_i = c / 32u;
+        if (r > std::numeric_limits<uint64_t>::max() / (nb_i * 17u))
+            throw std::runtime_error("hf: " + modules[i] + " MXFP4 tensor size overflow");
+        if (w.bytes != r * w.shape[1] || sc.bytes != r * nb_i)
+            throw std::runtime_error("hf: " + modules[i] + " MXFP4 payload size mismatch (truncated safetensors)");
         if (i == 0) { rows = r; cols = c; }
         else if (r != rows || c != cols) throw std::runtime_error("hf: " + modules[i] + " MXFP4 expert shape differs");
         pairs->push_back({w, sc});
     }
-    const uint64_t nb = cols / 32;
+    const uint64_t nb = cols / 32u;
     const uint64_t per = rows * nb * 17u;
+    if (modules.size() > std::numeric_limits<uint64_t>::max() / per)
+        throw std::runtime_error("hf: MXFP4 expert list byte size overflow");
     GgufTensor t;
     t.type = GGML_MXFP4;
     t.ne = {cols, rows, modules.size()};
@@ -1063,27 +1084,14 @@ GgufTensor hf_tensor_values(const SafeTensor & s, const std::string & n, uint32_
 std::string hf_folder_arch(const std::string & path) {
     std::error_code ec;
     if (!fs::is_directory(path, ec)) return {};
-    const fs::path cfg_path = fs::path(path) / "config.json";
-    if (fs::exists(cfg_path, ec)) {
+    for (const char * name : {"config.json", "params.json"}) {
+        const fs::path p = fs::path(path) / name;
+        if (!fs::exists(p, ec)) continue;
         try {
-            const std::string text = slurp(cfg_path);
-            const Json root = Parser(text).parse();
-            const Json * a = root.get("architectures");
-            const HfArch * h = a && a->kind == Json::Array && !a->arr.empty() ? hf_arch(a->arr[0].str) : nullptr;
+            const Json root = Parser(slurp(p)).parse();
+            const std::string a = hf_root_arch(root);
+            const HfArch * h = a.empty() ? nullptr : hf_arch(a);
             return h ? h->arch : std::string();
-        } catch (const std::exception &) {
-            return {};
-        }
-    }
-    const fs::path params_path = fs::path(path) / "params.json";
-    if (fs::exists(params_path, ec)) {
-        try {
-            const std::string text = slurp(params_path);
-            const Json root = Parser(text).parse();
-            if (root.get("gdp") && root.get("hybrid_layer_pattern") && root.get("moe")) {
-                const HfArch * h = hf_arch("NemoChonkMistral");
-                return h ? h->arch : std::string();
-            }
         } catch (const std::exception &) {
             return {};
         }

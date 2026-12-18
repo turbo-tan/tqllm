@@ -325,17 +325,29 @@ void one_slot(int slots, const char * what) {
 void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context,
                            const EngineOptions & o, uint64_t margin) {
     uint64_t layout = 14695981039346656037ull;
-    auto add = [&](int v) { layout = (layout ^ uint32_t(v)) * 1099511628211ull; };
-    for (int v : {cfg.n_layer, cfg.hidden, cfg.hc_mult, cfg.n_head, cfg.head_dim, cfg.idx_n_head,
-                  cfg.idx_head_dim, cfg.idx_top_k, cfg.gdp_n_head, cfg.gdp_dk, cfg.gdp_dv, cfg.n_expert,
-                  cfg.n_expert_used, cfg.moe_latent_dim, cfg.vocab,
+    auto add_u32 = [&](uint32_t v) { layout = (layout ^ v) * 1099511628211ull; };
+    auto add_f32 = [&](float f) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        add_u32(bits);
+    };
+    for (int v : {cfg.n_layer, cfg.hidden, cfg.hc_mult, cfg.n_head, cfg.n_kv_head, cfg.head_dim,
+                  cfg.idx_n_head, cfg.idx_head_dim, cfg.idx_top_k, cfg.gdp_n_head, cfg.gdp_dk, cfg.gdp_dv,
+                  cfg.gdp_conv_k, cfg.gdp_r, cfg.n_expert, cfg.n_expert_used, cfg.n_expert_shared,
+                  cfg.moe_latent_dim, cfg.ff_dense_default, cfg.ff_exp_default, cfg.vocab,
+                  cfg.expert_weights_norm ? 1 : 0, cfg.router_bias_on_logits ? 1 : 0,
                   int(g.num("tokenizer.ggml.eos_token_id", 2))}) {
-        add(v);
+        add_u32(uint32_t(v));
+    }
+    for (float f : {cfg.rms_eps, cfg.idx_norm_eps, cfg.gdp_decay_min, cfg.hc_max_forget,
+                    cfg.routed_scale, cfg.relu_clamp}) {
+        add_f32(f);
     }
     for (const auto & lc : cfg.layers) {
-        add(lc.is_gdp ? 1 : 0);
-        add(lc.has_dense_ffn ? 1 : 0);
-        add(lc.has_moe ? 1 : 0);
+        add_u32(uint32_t((lc.is_gdp ? 1 : 0) | (lc.has_dense_ffn ? 2 : 0) | (lc.has_moe ? 4 : 0)));
+        add_u32(uint32_t(lc.n_kv_heads));
+        add_u32(uint32_t(lc.ff_dense));
+        add_u32(uint32_t(lc.ff_exp));
     }
     const std::array<uint64_t, 5> mine{context, o.fit, o.fit_min_ctx, margin, layout};
     std::vector<uint64_t> ranks(mine.size() * size_t(comm.world()));
@@ -381,7 +393,7 @@ std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoCho
         }
         const size_t shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
 
-        std::vector<uint64_t> cost = nemochonk_split_costs(g, cfg, c, total_budget);
+        std::vector<uint64_t> cost = nemochonk_split_costs(plan, total_budget);
         if (!cost.empty()) cost.back() += plan.head_bytes;
         const auto ranges = agree_split(*comm, cost, fixed, fr, o.split_at);
         const LayerRange range = ranges[size_t(o.tp_rank)];
@@ -395,11 +407,6 @@ std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoCho
             int32_t ready = 1;
             std::vector<int32_t> bar(size_t(comm->world()), 0);
             comm->ctl_all_gather(&ready, bar.data(), sizeof ready);
-            for (int turn = comm->world() - 1; turn >= 0; --turn) {
-                if (comm->rank() == turn) nemochonk_calibrate_cpu_lane(e);
-                int32_t t_id = turn;
-                comm->ctl_all_gather(&t_id, bar.data(), sizeof t_id);
-            }
             for (int turn = comm->world() - 1; turn >= 0; --turn) {
                 if (comm->rank() == turn) nemochonk_fit_host_tier(e);
                 int32_t t_id = turn;
@@ -458,6 +465,7 @@ void register_builtin_engines() {
                                 hf_folder_arch(p.string()) == "nemochonk";
                      }, [](const std::string & m, const std::string &, uint32_t c, int slots, const EngineOptions & o) {
                          one_slot(slots, "NemoChonk");
+                         tqllm::require_mma("NemoChonk (CUDA engine)");
                          if (o.split_experts || (o.tp_world > 1 && !o.split_layers))
                              throw std::invalid_argument("NemoChonk uses --split layer for multiple GPUs");
                          if (!o.lora.empty())

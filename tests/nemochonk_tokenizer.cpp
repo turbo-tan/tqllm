@@ -1,6 +1,7 @@
 // Unit tests for Tekken v15 (tekken-num3) pre-tokenizer, Maya-L auto-detect,
 // Mistral [THINK]/[/THINK]/[TOOL_CALLS]/[ARGS] serving & StreamWriter, and NemoChonk Jinja effort detection.
 #include "jinja_template.hpp"
+#include "os_file.hpp"
 #include "session.hpp"
 #include "tqllm/tokenizer.hpp"
 
@@ -171,6 +172,19 @@ void check_num3_grouping(const tqllm::Tokenizer & tok) {
     CHECK(tok.special_id("[/THINK]") == 4u);
     CHECK(tok.special_id("[TOOL_CALLS]") == 5u);
     CHECK(tok.special_id("[ARGS]") == 6u);
+
+    // Long numeric run (10,000 digits): must run in O(n) and group as 1 + 3333 * 3 digits.
+    std::string big;
+    big.reserve(10000);
+    for (int i = 0; i < 10000; ++i) big.push_back(char('1' + (i % 3)));  // "123123..." -> 1, 231, 231... or 1 + 3333 triples
+    // Use "123" repeated 3333 times with leading "1" -> "1" + 3333 x "123" (all in synthetic vocab!)
+    big = "1";
+    for (int i = 0; i < 3333; ++i) big += "123";
+    const auto tbig = tok.encode(big);
+    CHECK(tbig.size() == 3334u);
+    CHECK(tok.decode({tbig[0]}) == "1");
+    CHECK(tok.decode({tbig[1]}) == "123");
+    CHECK(tok.decode({tbig.back()}) == "123");
 }
 
 void test_mistral_serving(const tqllm::Tokenizer & tok) {
@@ -179,6 +193,7 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
     so.think_open = "[THINK]";
     so.think_close = "[/THINK]";
     so.mistral_tools = true;
+    so.mistral_effort = true;
     so.verbatim_effort = true;
 
     // Sequence: [THINK] reason [/THINK] Sure! [TOOL_CALLS] get_weather [ARGS] {"city":"Paris"} [TOOL_CALLS] get_time [ARGS] {"tz":"UTC"} </s>
@@ -301,13 +316,105 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         CHECK(r2.finish_reason == "stop");
     }
 
+    // Stop boundary before [TOOL_CALLS]: tool call must NOT escape STOP (both finish() and StreamWriter).
+    {
+        std::vector<uint32_t> stopped;
+        auto push_s = [&](const std::vector<uint32_t> & v) { stopped.insert(stopped.end(), v.begin(), v.end()); };
+        push_s(tok.encode("Sure! STOP"));
+        stopped.push_back(tok.special_id("[TOOL_CALLS]"));
+        push_s(tok.encode("get_weather"));
+        stopped.push_back(tok.special_id("[ARGS]"));
+        push_s(tok.encode(R"({"city":"Paris"})"));
+        stopped.push_back(tok.eos_id());
+
+        tqserve::ChatRequest sreq = req;
+        sreq.thinking = false;
+        sreq.stop = {"STOP"};
+        tqserve::DecodeResult sres;
+        tqserve::finish(tok, sreq, stopped, sres);
+        CHECK(sres.finish_reason == "stop");
+        CHECK(sres.tool_calls.empty());
+        CHECK(sres.text == "Sure!");
+
+        std::string s_sse, s_content;
+        tqserve::StreamWriter sw2(tok, sreq, "nemochonk", [&](const std::string & chunk) {
+            s_sse += chunk;
+            if (chunk.rfind("data: {", 0) == 0) {
+                const auto nl = chunk.find('\n');
+                const auto j = tqllm::parse_json(chunk.substr(6, nl == std::string::npos ? std::string::npos : nl - 6));
+                if (const auto * ch = j.get("choices"); ch && ch->kind == tqllm::Json::Array && !ch->arr.empty())
+                    if (const auto * d = ch->arr[0].get("delta"); d && d->kind == tqllm::Json::Object)
+                        if (const auto * c = d->get("content"); c && c->kind == tqllm::Json::String) s_content += c->str;
+            }
+            return true;
+        });
+        for (size_t k = 1; k <= stopped.size(); ++k)
+            CHECK(sw2.update(std::vector<uint32_t>(stopped.begin(), stopped.begin() + ptrdiff_t(k))));
+        CHECK(sw2.close(sres));
+        CHECK(s_content == "Sure!");
+        CHECK(s_sse.find("get_weather") == std::string::npos);
+        CHECK(s_sse.find("\"tool_calls\"") == std::string::npos);
+    }
+
+    // Truncated before [ARGS] and malformed JSON arguments must NOT be emitted as tool_calls.
+    {
+        std::vector<uint32_t> trunc;
+        auto push_t = [&](const std::vector<uint32_t> & v) { trunc.insert(trunc.end(), v.begin(), v.end()); };
+        trunc.push_back(tok.special_id("[TOOL_CALLS]"));
+        push_t(tok.encode("get_weather"));
+        tqserve::ChatRequest treq = req;
+        treq.thinking = false;
+        treq.max_tokens = uint32_t(trunc.size());
+        tqserve::DecodeResult tres;
+        tqserve::finish(tok, treq, trunc, tres);
+        CHECK(tres.tool_calls.empty());
+        CHECK(tres.finish_reason == "length");
+
+        trunc.push_back(tok.special_id("[ARGS]"));
+        push_t(tok.encode(R"({"city":"Par)"));
+        treq.max_tokens = uint32_t(trunc.size());
+        tqserve::DecodeResult bres;
+        tqserve::finish(tok, treq, trunc, bres);
+        CHECK(bres.tool_calls.empty());
+        CHECK(bres.finish_reason == "length");
+    }
+
+    // Server default_kwargs effort precedence, enable_thinking=false -> low, invalid effort -> HTTP 400, and budget=0.
+    {
+        const tqllm::Json srv_kw = tqllm::parse_json(R"({"reasoning_effort":"max"})");
+        const auto pr_srv = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}]})",
+            64, "", true, true, "high", &renderer, &srv_kw);
+        CHECK(pr_srv.ok);
+        CHECK(pr_srv.prompt_text.find("\"max\"") != std::string::npos);
+
+        const auto pr_off = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"enable_thinking":false}})",
+            64, "", true, true, "high", &renderer, nullptr);
+        CHECK(pr_off.ok);
+        CHECK(pr_off.prompt_text.find("\"low\"") != std::string::npos);
+
+        const auto pr_bad = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"bogus"})",
+            64, "", true, true, "high", &renderer, nullptr);
+        CHECK(!pr_bad.ok);
+        CHECK(pr_bad.error.find("low, high or max") != std::string::npos);
+
+        auto pr_b0 = pr_srv;
+        tqserve::resolve_thinking_budget(pr_b0, 0, "Done.", 128);
+        CHECK(!pr_b0.thinking);
+        CHECK(pr_b0.prompt_text.find("[/INST][THINK]Done.[/THINK]") != std::string::npos);
+    }
+
     so = saved_so;
 }
 
 }  // namespace
 
 int main() {
-    const auto dir = std::filesystem::temp_directory_path() / "tqllm_test_nemochonk_tok";
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("tqllm_test_nemochonk_tok_" + std::to_string(tqllm::os::process_id()));
+    std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
 
     // 1. Canonical tekken-num3 GGUF

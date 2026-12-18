@@ -16,7 +16,6 @@ struct NemoChonkVramPlan {
     uint64_t max_expert_slot_bytes = 0;  // single expert (up + down) bank bytes
     uint64_t kv_total_bytes = 0;         // BF16 K + BF16 V + FP32 indexer K across all attention layers
     uint64_t gdp_state_bytes = 0;        // FP32 recurrent S [H, D_k, D_v] + conv1d history across all GDP layers
-    bool host_tok_embd = false;          // keep token_embd on host to free VRAM for expert banks
     std::vector<uint64_t> layer_non_expert_bytes;
     std::vector<uint64_t> layer_expert_bytes;
 };
@@ -87,9 +86,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
 }
 
 // Per-layer split weights for `--split layer`: balances dense + KV + proportional expert share across ranks.
-inline std::vector<uint64_t> nemochonk_split_costs(const GgufFile & g, const NemoChonkConfig & cfg,
-                                                   uint32_t context, uint64_t total_free_budget = 0) {
-    const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, context);
+inline std::vector<uint64_t> nemochonk_split_costs(const NemoChonkVramPlan & plan, uint64_t total_free_budget = 0) {
+    const size_t n_layer = plan.layer_non_expert_bytes.size();
     const uint64_t fixed = plan.non_expert_bytes + plan.head_bytes;
     double exp_frac = 1.0;
     if (total_free_budget > fixed && plan.routed_expert_bytes > 0) {
@@ -97,23 +95,13 @@ inline std::vector<uint64_t> nemochonk_split_costs(const GgufFile & g, const Nem
     } else if (total_free_budget > 0 && total_free_budget <= fixed) {
         exp_frac = 0.15;
     }
-    std::vector<uint64_t> costs(size_t(cfg.n_layer), 1u);
-    for (int i = 0; i < cfg.n_layer; ++i) {
-        const uint64_t c = plan.layer_non_expert_bytes[size_t(i)] +
-                           uint64_t(double(plan.layer_expert_bytes[size_t(i)]) * exp_frac);
-        costs[size_t(i)] = std::max<uint64_t>(c, 1u);
+    std::vector<uint64_t> costs(n_layer, 1u);
+    for (size_t i = 0; i < n_layer; ++i) {
+        const uint64_t c = plan.layer_non_expert_bytes[i] +
+                           uint64_t(double(plan.layer_expert_bytes[i]) * exp_frac);
+        costs[i] = std::max<uint64_t>(c, 1u);
     }
     return costs;
-}
-
-// Per-layer slot count given a rank's VRAM budget for routed experts.
-inline int nemochonk_plan_bank_slots(int n_local_moe_layers, int n_experts, int min_active_slots,
-                                     uint64_t slot_bytes, uint64_t expert_vram_budget) {
-    if (n_local_moe_layers <= 0 || slot_bytes == 0 || n_experts <= 0) return 0;
-    const uint64_t per_layer_budget = expert_vram_budget / uint64_t(n_local_moe_layers);
-    const uint64_t fit = per_layer_budget / slot_bytes;
-    const int floor_slots = std::min(n_experts, std::max(min_active_slots, 16));
-    return int(std::clamp<uint64_t>(fit, uint64_t(floor_slots), uint64_t(n_experts)));
 }
 
 }  // namespace tqllm

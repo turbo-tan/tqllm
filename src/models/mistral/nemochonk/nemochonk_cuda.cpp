@@ -52,7 +52,7 @@ void NemoChonkCuda::set_penalties(float repeat, float frequency) {
 }
 
 void NemoChonkCuda::drain_idle() {
-    if (unusable) return;
+    if (unusable || tp) return;  // multi-GPU ranks coordinate host-tier attachment during setup
     fit_host_tier(/*allow_reattach=*/true);
 }
 
@@ -92,6 +92,10 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
     if (host_tier && !host_tier_fitted_once) fit_host_tier(true);
     first_logits_ready = false;
     for (size_t i = 0; i < ids.size(); i += size_t(chunk)) {
+        if ((!tp || tp->rank() == 0) && prefill_cancelled()) {
+            valid = false;
+            throw PrefillCancelled();
+        }
         const int n = int(std::min<size_t>(size_t(chunk), ids.size() - i));
         (void)forward(ids.data() + i, int(pos + i), n, /*sample=*/false, nullptr, /*is_prefill=*/true,
                       /*need_logits_on_rank0=*/false, /*client=*/false);
@@ -140,6 +144,10 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
 bool NemoChonkCuda::spec_prefill_step() {
     if (!pf_session.active) return false;
     require_usable();
+    if (!tp && prefill_cancelled()) {
+        spec_abort(0);
+        throw PrefillCancelled();
+    }
     const size_t total = pf_session.prompt.size();
     const int n = int(std::min<size_t>(size_t(chunk), total - pf_session.offset));
     const int pos = int(pf_session.offset);
@@ -261,10 +269,6 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               size_t * planned_experts, size_t host_avail) {
     return std::make_unique<NemoChonkCuda>(g, std::move(cfg), context, range, std::move(comm),
                                            expert_budget, keep_free, planned_experts, host_avail);
-}
-
-void nemochonk_calibrate_cpu_lane(Engine & engine) {
-    if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) nc->calibrate_cpu_lane_once();
 }
 
 void nemochonk_fit_host_tier(Engine & engine) {

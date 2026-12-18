@@ -1,15 +1,17 @@
 // CPU reference, 3-format equivalence (llama.cpp GGUF == Maya-L GGUF == native HF safetensors),
 // VRAM/split planner, and (when NEMOCHONK_TEST_CUDA is defined) full CUDA engine parity + GDP verify/commit rollback.
 #include "dequant.hpp"
+#include "expert_bank_plan.hpp"
 #include "gguf.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_cpu_ref.hpp"
 #include "nemochonk_plan.hpp"
+#include "os_file.hpp"
 
 #ifdef NEMOCHONK_TEST_CUDA
+#include "device_caps.hpp"
 #include "engine.hpp"
 #include "nemochonk_cuda.hpp"
-#include "os_file.hpp"
 #include "tqllm/model.hpp"
 #include <cuda_runtime.h>
 #include <future>
@@ -621,7 +623,10 @@ TripleFixtures build_triple_fixtures(const std::filesystem::path & root) {
 double max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
     CHECK(a.size() == b.size());
     double m = 0.0;
-    for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(double(a[i]) - double(b[i])));
+    for (size_t i = 0; i < a.size(); ++i) {
+        CHECK(std::isfinite(a[i]) && std::isfinite(b[i]));
+        m = std::max(m, std::fabs(double(a[i]) - double(b[i])));
+    }
     return m;
 }
 
@@ -629,6 +634,7 @@ double cosine_sim(const std::vector<float> & a, const std::vector<float> & b) {
     CHECK(a.size() == b.size());
     double dot = 0.0, na = 0.0, nb = 0.0;
     for (size_t i = 0; i < a.size(); ++i) {
+        CHECK(std::isfinite(a[i]) && std::isfinite(b[i]));
         dot += double(a[i]) * double(b[i]);
         na += double(a[i]) * double(a[i]);
         nb += double(b[i]) * double(b[i]);
@@ -643,12 +649,91 @@ void test_plan_math(const GgufFile & g, const NemoChonkConfig & cfg) {
     CHECK(plan.max_expert_slot_bytes > 0);
     CHECK(plan.kv_total_bytes > 0);
     CHECK(plan.gdp_state_bytes > 0);
-    const auto costs = nemochonk_split_costs(g, cfg, 64, uint64_t(4) << 30);
+    const auto costs = nemochonk_split_costs(plan, uint64_t(4) << 30);
     CHECK(costs.size() == size_t(cfg.n_layer));
     for (uint64_t c : costs) CHECK(c > 0);
-    // 2x3090 realistic slot budgeting math check: 14 MoE layers/GPU, 512 experts, 3.3 MiB/slot, 16 GiB expert VRAM
-    const int slots = nemochonk_plan_bank_slots(14, 512, 10, uint64_t(3450000), uint64_t(16) << 30);
-    CHECK(slots >= 340 && slots <= 370);
+    // 2x3090 realistic slot budgeting math check via production expert_layer_slots():
+    // 14 MoE layers/GPU, 512 experts, 3.45 MB/slot, 16 GiB expert VRAM -> ~355 slots/layer.
+    const std::vector<size_t> slot_bytes(14, size_t(3450000));
+    const std::vector<double> spread(14, 0.0);
+    const auto eplan = expert_layer_slots(size_t(16) << 30, slot_bytes, spread, 10, 512);
+    CHECK(eplan.slots.size() == 14u);
+    CHECK(eplan.slots[0] >= 340 && eplan.slots[0] <= 370);
+}
+
+void test_config_bounds_rejection(const GgufFile & base) {
+    auto expect_throw = [](const GgufFile & bad) {
+        bool threw = false;
+        try { (void)nemochonk_parse_config(bad); } catch (const std::exception &) { threw = true; }
+        CHECK(threw);
+    };
+    {
+        GgufFile bad = base;
+        bad.kv["nemochonk.attention.key_length"].num = 640;  // > 512 kernel register limit
+        expect_throw(bad);
+    }
+    {
+        GgufFile bad = base;
+        bad.kv["nemochonk.expert_used_count"].num = 65;  // > 64 kernel smem limit
+        expect_throw(bad);
+    }
+    {
+        GgufFile bad = base;
+        bad.kv["nemochonk.expert_feed_forward_length"].arr = {0.0, 0.0, 128.0, 256.0};  // heterogeneous ff_exp
+        expect_throw(bad);
+    }
+    {
+        GgufFile bad = base;
+        bad.kv["nemochonk.feed_forward_length"].arr = {128.0, 0.0, 128.0, 0.0};  // dense + MoE on layer 2
+        expect_throw(bad);
+    }
+    {
+        GgufFile bad = base;
+        bad.kv["nemochonk.attention.head_count_kv"].arr = {0.0, 2.0, 0.0, 1.0};  // non-MQA (>1 KV head)
+        expect_throw(bad);
+    }
+}
+
+void test_truncated_hf_mxfp4_rejected(const std::filesystem::path & hf_src, const std::filesystem::path & root_dir) {
+    const auto bad_dir = root_dir / "hf_truncated";
+    std::filesystem::remove_all(bad_dir);
+    std::filesystem::copy(hf_src, bad_dir, std::filesystem::copy_options::recursive);
+    // Rewrite consolidated.safetensors header so an MXFP4 expert weight tensor has valid shape but a 1-byte-short payload.
+    const auto sf_path = bad_dir / "consolidated.safetensors";
+    std::ifstream in(sf_path, std::ios::binary);
+    CHECK(in.good());
+    uint64_t hlen = 0;
+    in.read(reinterpret_cast<char *>(&hlen), 8);
+    CHECK(in.good() && hlen > 0);
+    std::string hdr(static_cast<size_t>(hlen), '\0');
+    in.read(hdr.data(), std::streamsize(hlen));
+    std::vector<char> body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    const size_t key_pos = hdr.find("experts.0.w1.weight\"");
+    CHECK(key_pos != std::string::npos);
+    const size_t off_pos = hdr.find("\"data_offsets\":[", key_pos);
+    CHECK(off_pos != std::string::npos);
+    const size_t comma = hdr.find(',', off_pos);
+    const size_t rbr = hdr.find(']', comma);
+    CHECK(comma != std::string::npos && rbr != std::string::npos);
+    const uint64_t end_off = std::stoull(hdr.substr(comma + 1, rbr - comma - 1));
+    CHECK(end_off > 1);
+    hdr.replace(comma + 1, rbr - comma - 1, std::to_string(end_off - 1));
+    const uint64_t new_hlen = uint64_t(hdr.size());
+    std::ofstream out(sf_path, std::ios::binary | std::ios::trunc);
+    CHECK(out.good());
+    out.write(reinterpret_cast<const char *>(&new_hlen), 8);
+    out.write(hdr.data(), std::streamsize(hdr.size()));
+    out.write(body.data(), std::streamsize(body.size()));
+    out.close();
+
+    bool threw = false;
+    try {
+        (void)gguf_open(bad_dir.string());
+    } catch (const std::exception & e) {
+        threw = std::string(e.what()).find("payload size mismatch") != std::string::npos;
+    }
+    CHECK(threw);
 }
 
 #ifdef NEMOCHONK_TEST_CUDA
@@ -684,6 +769,25 @@ void test_cuda_parity_for(const std::string & label, const std::filesystem::path
     const double diff_pf = max_abs_diff(step_last, pf_last);
     std::fprintf(stderr, "nemochonk-parity [%s] prefill vs step: max_abs=%.6f\n", label.c_str(), diff_pf);
     CHECK(diff_pf < 1e-2);
+
+    // 2b. Longer chunked prefill (12 tokens > kNemoChonkVerifyMax = 8) exercises grouped mxfp4_expert_gemm!
+    {
+        const std::vector<uint32_t> long_ids = {3, 17, 5, 42, 9, 31, 12, 4, 22, 8, 19, 11};
+        std::vector<float> step12_last(V);
+        for (size_t t = 0; t < long_ids.size(); ++t) {
+            (void)eng->step(long_ids[t], uint32_t(t), /*sample=*/(t + 1 == long_ids.size()), nullptr);
+        }
+        CHECK(cudaMemcpy(step12_last.data(), eng->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+        const std::vector<uint32_t> pfx11(long_ids.begin(), long_ids.end() - 1);
+        CHECK(eng->prefill_state(pfx11, 0));
+        (void)eng->step(long_ids.back(), uint32_t(pfx11.size()), /*sample=*/true, nullptr);
+        std::vector<float> pf12_last(V);
+        CHECK(cudaMemcpy(pf12_last.data(), eng->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+        const double diff_pf12 = max_abs_diff(step12_last, pf12_last);
+        std::fprintf(stderr, "nemochonk-parity [%s] 12-tok prefill GEMM vs step: max_abs=%.6f\n", label.c_str(), diff_pf12);
+        CHECK(diff_pf12 < 2e-2);
+    }
 
     // 3. Verify(4) + Commit(2) GDP rollback exactness:
     //    Run 2 steps (pos 0, 1), then verify 4 tokens (pos 2, 3, 4, 5), commit only k=2 (pos 2, 3),
@@ -742,6 +846,22 @@ void test_cuda_parity_for(const std::string & label, const std::filesystem::path
             uint64_t st_1gpu[5] = {};
             gen_1gpu = model.spec_finish(st_1gpu);
             CHECK(gen_1gpu.size() == 6);
+
+            // 5b. Seeded penalized speculative verify parity (drafts=4 vs drafts=-1):
+            //     Repeating prompt primes SuffixCopy drafts so verify(n>=2) runs with repeat/freq/presence penalties.
+            const std::vector<uint32_t> rep_prompt = {3, 17, 5, 42, 3, 17, 5, 42, 3, 17, 5};
+            model.set_sampling(0.8f, 0.95f, 16, 12345ull, 0.5f);
+            model.set_penalties(1.25f, 0.4f);
+            model.spec_begin(rep_prompt, 8, -1);
+            while (model.spec_advance()) {}
+            const auto gen_no_draft = model.spec_finish(nullptr);
+
+            model.set_sampling(0.8f, 0.95f, 16, 12345ull, 0.5f);
+            model.set_penalties(1.25f, 0.4f);
+            model.spec_begin(rep_prompt, 8, 4);
+            while (model.spec_advance()) {}
+            const auto gen_with_draft = model.spec_finish(nullptr);
+            CHECK(gen_no_draft == gen_with_draft);
         }
 
         // 6. 2-GPU --split layer parity over real NCCL / TpComm when 2+ GPUs are present!
@@ -788,7 +908,13 @@ void test_cuda_parity_for(const std::string & label, const std::filesystem::path
 }  // namespace
 
 int main() {
-    const auto dir = std::filesystem::temp_directory_path() / "tqllm_test_nemochonk_ref";
+#ifdef NEMOCHONK_TEST_CUDA
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) return 77;
+    tqllm::skip_test_without_mma("nemochonk-cuda-parity");
+#endif
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("tqllm_test_nemochonk_ref_" + std::to_string(os::process_id()));
     std::filesystem::remove_all(dir);
     const auto fx = build_triple_fixtures(dir);
 
@@ -800,6 +926,8 @@ int main() {
     nemochonk_validate_schema(g_llama, cfg_llama);
     CHECK(cfg_llama.dialect == NemoChonkDialect::LlamaCpp);
     test_plan_math(g_llama, cfg_llama);
+    test_config_bounds_rejection(g_llama);
+    test_truncated_hf_mxfp4_rejected(fx.hf_dir, dir);
 
     NemoChonkCpuRef ref_llama(g_llama, cfg_llama);
     const auto logits_seq = ref_llama.forward_sequence(ids);
@@ -835,11 +963,6 @@ int main() {
     CHECK(diff_hf < 1e-5);
 
 #ifdef NEMOCHONK_TEST_CUDA
-    int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
-        std::filesystem::remove_all(dir);
-        return 77;  // CTest skip when no GPU
-    }
     test_cuda_parity_for("llama.cpp-gguf", fx.gguf_llama, ids, logits_seq);
     test_cuda_parity_for("maya-gguf", fx.gguf_maya, ids, logits_seq);
     test_cuda_parity_for("native-hf", fx.hf_dir, ids, logits_seq);

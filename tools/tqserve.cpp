@@ -589,14 +589,11 @@ int main(int argc, char ** argv) {
             so.keep_high = true;
         }
         if (tokenizer.special_id("[THINK]") != ~0u && tokenizer.special_id("[/THINK]") != ~0u &&
-            tokenizer.special_id("[TOOL_CALLS]") != ~0u) {  // Mistral NemoChonk (Tekken v15): [THINK]/[/THINK], [TOOL_CALLS]/[ARGS], low|high|max
+            tokenizer.special_id("[TOOL_CALLS]") != ~0u) {  // Mistral Tekken v15 (NemoChonk): [THINK]/[/THINK], [TOOL_CALLS]/[ARGS]
             auto & so = tqserve::serve_options();
             so.think_open = "[THINK]";
             so.think_close = "[/THINK]";
             so.mistral_tools = true;
-            so.verbatim_effort = true;
-            if (!effort_set) effort = "high";
-            if (!reasoning_set) reasoning = true;
         }
         std::string plugins_json;  // /health "plugins" (only when --plugin was given)
 #if !TQLLM_WITH_CUDA
@@ -982,6 +979,10 @@ int main(int argc, char ** argv) {
             if (te.verbatim && !tqserve::serve_options().keep_high) {
                 tqserve::serve_options().verbatim_effort = true;
                 if (!effort_set) effort = te.default_effort;
+                if (tqserve::serve_options().mistral_tools && te.has_max &&
+                    src.find("'medium'") == std::string::npos && src.find("\"medium\"") == std::string::npos) {
+                    tqserve::serve_options().mistral_effort = true;
+                }
             }
             // Match Hugging Face / vLLM / llama.cpp defaults when --reasoning is not passed explicitly: templates
             // with <think> or enable_thinking think by default unless a request disables it.
@@ -998,10 +999,10 @@ int main(int argc, char ** argv) {
 
         if (monitor) {  // levels: the template's reasoning_effort, or the native Qwen layout where the server writes the effort text
             if (tqserve::serve_options().verbatim_effort) {
-                std::vector<std::string> lvls = tqserve::serve_options().mistral_tools
+                std::vector<std::string> lvls = tqserve::serve_options().mistral_effort
                     ? std::vector<std::string>{"low", "high"}
                     : std::vector<std::string>{"low", "medium", "high"};
-                if (template_has_max || tqserve::serve_options().mistral_tools) lvls.push_back("max");
+                if (template_has_max || tqserve::serve_options().mistral_effort) lvls.push_back("max");
                 monitor->reasoning(reasoning, lvls, effort);
             } else {
                 std::string def = effort == "minimal" ? "low" : (effort == "high" || effort == "max") ? "xhigh" : effort;
@@ -1325,7 +1326,7 @@ int main(int argc, char ** argv) {
                         observe_result(r.observation, result);
                         return result;
                     };
-                    if (parsed.thinking && parsed.thinking_budget > 0 && static_cast<uint32_t>(parsed.thinking_budget) < parsed.max_tokens) {
+                    if ((parsed.thinking || tqserve::serve_options().mistral_tools) && parsed.thinking_budget > 0 && static_cast<uint32_t>(parsed.thinking_budget) < parsed.max_tokens) {
                         auto phase1 = parsed;  // thinking budget, streamed: phase 1 deltas, then phase 2 continues the answer
                         phase1.max_tokens = parsed.thinking_budget;
                         phase1.continuation = 1;
@@ -1345,8 +1346,14 @@ int main(int argc, char ** argv) {
                             phase2.thinking = false;
                             phase2.continuation = 2;
                             phase2.max_tokens = parsed.max_tokens - std::min(parsed.max_tokens, first.completion_tokens);
-                            phase2.prompt_text += closed ? first.reasoning + "\n" + tqserve::serve_options().think_close + "\n\n" + first.text
-                                                         : first.reasoning + tqserve::serve_options().think_close;  // llama.cpp: message + end tag forced
+                            if (closed && first.reasoning.empty()) {
+                                phase2.prompt_text += first.text;
+                            } else {
+                                if (tqserve::close_open_thinking(phase2.prompt_text).empty())
+                                    phase2.prompt_text += tqserve::serve_options().think_open;
+                                phase2.prompt_text += closed ? first.reasoning + "\n" + tqserve::serve_options().think_close + "\n\n" + first.text
+                                                             : first.reasoning + tqserve::serve_options().think_close;  // llama.cpp: message + end tag forced
+                            }
                             tqserve::StreamWriter w2(tokenizer, phase2, name, send);
                             w2.mark_role_sent();
                             auto more = phase2.max_tokens > 0 ? run_stream(phase2, w2) : tqserve::DecodeResult{};
@@ -1406,7 +1413,7 @@ int main(int argc, char ** argv) {
                                 break;
                             }
                         }
-                    } else if (parsed.thinking && parsed.thinking_budget > 0 && static_cast<uint32_t>(parsed.thinking_budget) < parsed.max_tokens) {
+                    } else if ((parsed.thinking || tqserve::serve_options().mistral_tools) && parsed.thinking_budget > 0 && static_cast<uint32_t>(parsed.thinking_budget) < parsed.max_tokens) {
                         // thinking budget (Qwen's method): think for at most N tokens; if the block is still open, close it with
                         // the documented sentence and continue the answer from prompt + thinking (one extra prefill)
                         auto phase1 = parsed;
@@ -1420,8 +1427,14 @@ int main(int argc, char ** argv) {
                             phase2.continuation = 2;
                             phase2.max_tokens = parsed.max_tokens - std::min(parsed.max_tokens, generated.completion_tokens);
                             if (!closed) generated.reasoning = tqserve::trim_incomplete_utf8(generated.reasoning) + parsed.budget_message;
-                            phase2.prompt_text += generated.reasoning;
-                            phase2.prompt_text += closed ? "\n" + tqserve::serve_options().think_close + "\n\n" + generated.text : tqserve::serve_options().think_close;
+                            if (closed && generated.reasoning.empty()) {
+                                phase2.prompt_text += generated.text;
+                            } else {
+                                if (tqserve::close_open_thinking(phase2.prompt_text).empty())
+                                    phase2.prompt_text += tqserve::serve_options().think_open;
+                                phase2.prompt_text += generated.reasoning;
+                                phase2.prompt_text += closed ? "\n" + tqserve::serve_options().think_close + "\n\n" + generated.text : tqserve::serve_options().think_close;
+                            }
                             auto more = phase2.max_tokens > 0 ? run(phase2) : tqserve::DecodeResult{};
                             if (!more.error.empty()) generated.error = more.error;
                             else {

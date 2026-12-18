@@ -1,10 +1,13 @@
 #include "nemochonk_kernels.cuh"
+#include "common_kernels.cuh"
 
 #include <cmath>
 #include <cstdint>
 
 namespace tqllm::nemochonk_cuda {
 namespace {
+
+using tqllm_cuda::common::block_sum;
 
 constexpr float kGdpL2Eps = 1e-6f;
 
@@ -20,26 +23,6 @@ __device__ __forceinline__ float softplus_dev(float x) {
     if (x > 20.0f) return x;
     if (x < -20.0f) return expf(x);
     return log1pf(expf(x));
-}
-
-__device__ __forceinline__ float warp_sum(float v) {
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
-    return v;
-}
-
-__device__ __forceinline__ float block_sum_128(float v, float * smem4) {
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    v = warp_sum(v);
-    if (lane == 0) smem4[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        float acc = (lane < 4) ? smem4[lane] : 0.0f;
-        acc = warp_sum(acc);
-        if (lane == 0) smem4[0] = acc;
-    }
-    __syncthreads();
-    return smem4[0];
 }
 
 __global__ void gdp_conv1d_silu_k(const float * __restrict__ q_raw, const float * __restrict__ k_raw,
@@ -137,7 +120,7 @@ __global__ void gdp_recurrence_128x64_k(const float * __restrict__ q_act, const 
         for (int r = 0; r < R; ++r) {
             const size_t rh = (size_t(t) * size_t(R) + size_t(r)) * size_t(H) + size_t(h);
             const float kv = k_act[rh * 128u + size_t(tx)];
-            const float kss = block_sum_128(kv * kv, s_red);
+            const float kss = block_sum(kv * kv, s_red);
             s_qk[tx] = kv * rsqrtf(kss + kGdpL2Eps);
             if (tx < 64) s_v[tx] = v_act[rh * 64u + size_t(tx)];
             __syncthreads();
@@ -155,10 +138,12 @@ __global__ void gdp_recurrence_128x64_k(const float * __restrict__ q_act, const 
             __syncthreads();
         }
 
+        if (!gdp_out) continue;
+
         // Readout after r = R - 1 with L2-normalized q scaled by 1/sqrt(128)
         const size_t th = size_t(t) * size_t(H) + size_t(h);
         const float qv = q_act[th * 128u + size_t(tx)];
-        const float qss = block_sum_128(qv * qv, s_red);
+        const float qss = block_sum(qv * qv, s_red);
         s_qk[tx] = qv * rsqrtf(qss + kGdpL2Eps) * q_scale;
         __syncthreads();
 
@@ -175,7 +160,7 @@ __global__ void gdp_recurrence_128x64_k(const float * __restrict__ q_act, const 
             s_o[tx] = val;
             osq = val * val;
         }
-        const float oss = block_sum_128(osq, s_red);
+        const float oss = block_sum(osq, s_red);
         if (tx < 64) {
             const float inv_o = rsqrtf(oss / 64.0f + rms_eps);
             gdp_out[th * 64u + size_t(tx)] = s_o[tx] * inv_o * ssm_norm[size_t(h) * 64u + size_t(tx)];
@@ -225,7 +210,7 @@ __global__ void gdp_recurrence_generic_k(const float * __restrict__ q_act, const
                 s_qk[i] = kv;
                 kss_p += kv * kv;
             }
-            const float inv_k = rsqrtf(block_sum_128(kss_p, s_red) + kGdpL2Eps);
+            const float inv_k = rsqrtf(block_sum(kss_p, s_red) + kGdpL2Eps);
             for (int i = tx; i < dk; i += blockDim.x) s_qk[i] *= inv_k;
             __syncthreads();
 
@@ -245,6 +230,8 @@ __global__ void gdp_recurrence_generic_k(const float * __restrict__ q_act, const
             __syncthreads();
         }
 
+        if (!gdp_out) continue;
+
         const size_t th = size_t(t) * size_t(H) + size_t(h);
         float qss_p = 0.0f;
         for (int i = tx; i < dk; i += blockDim.x) {
@@ -252,7 +239,7 @@ __global__ void gdp_recurrence_generic_k(const float * __restrict__ q_act, const
             s_qk[i] = qv;
             qss_p += qv * qv;
         }
-        const float inv_q = rsqrtf(block_sum_128(qss_p, s_red) + kGdpL2Eps) * q_scale;
+        const float inv_q = rsqrtf(block_sum(qss_p, s_red) + kGdpL2Eps) * q_scale;
         for (int i = tx; i < dk; i += blockDim.x) s_qk[i] *= inv_q;
         __syncthreads();
 
@@ -264,7 +251,7 @@ __global__ void gdp_recurrence_generic_k(const float * __restrict__ q_act, const
             s_o[j] = val;
             oss_p += val * val;
         }
-        const float inv_o = rsqrtf(block_sum_128(oss_p, s_red) / float(dv) + rms_eps);
+        const float inv_o = rsqrtf(block_sum(oss_p, s_red) / float(dv) + rms_eps);
         for (int j = tx; j < dv; j += blockDim.x) {
             gdp_out[th * size_t(dv) + size_t(j)] = s_o[j] * inv_o * ssm_norm[size_t(h) * size_t(dv) + size_t(j)];
         }

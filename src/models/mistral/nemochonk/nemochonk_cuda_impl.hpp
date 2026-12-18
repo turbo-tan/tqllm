@@ -4,6 +4,7 @@
 #include "gumbel_gpu.hpp"
 #include "host_expert_tier.hpp"
 #include "host_tier_cpu_exec.hpp"
+#include "kv_store.hpp"
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_plan.hpp"
 #include "os_file.hpp"
@@ -14,7 +15,6 @@
 #include <cublas_v2.h>
 
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -42,15 +42,20 @@ struct NemoChonkHostFree {
 using NemoChonkAlloc = std::unique_ptr<void, NemoChonkDeviceFree>;
 using NemoChonkHostAlloc = std::unique_ptr<void, NemoChonkHostFree>;
 
+struct NemoChonkKv {
+    std::unique_ptr<KvPool> pool;
+    std::unique_ptr<KvStore> store;
+    void init(KvMemory & mem, int layers, int rows, size_t key_row, size_t value_row = 0);
+    void * base(int layer, bool key) const { return store ? store->base(layer, key) : nullptr; }
+};
+
 // Lightweight host-side streaming row reader for token_embd.weight (supports GGUF and HF safetensors).
 class NemoChonkEmbedReader {
 public:
     void open(const GgufFile & g, const std::string & name);
-    bool is_open() const { return open_; }
     void gather_f32(const uint32_t * ids, size_t n, float * dst) const;
 
 private:
-    bool open_ = false;
     std::string path_;
     std::shared_ptr<os::ReadFile> file_;
     uint32_t type_ = 0;
@@ -121,7 +126,7 @@ struct NemoChonkLayer {
 struct NemoChonkGdpState {
     float * conv = nullptr;  // [channels * (conv_k - 1)] FP32
     float * s = nullptr;     // [H * dk * dv] FP32
-    // Verify rollback snapshot (allocated on demand when verify() is called)
+    // Verify rollback snapshot (allocated transactionally on demand when verify() is called)
     float * snap_conv = nullptr;
     float * snap_s = nullptr;
     float * ver_q_raw = nullptr;
@@ -129,13 +134,12 @@ struct NemoChonkGdpState {
     float * ver_v_raw = nullptr;
     float * ver_alpha = nullptr;
     float * ver_beta = nullptr;
-    float * ver_gate = nullptr;
 };
 
 struct NemoChonkAttnCache {
-    __nv_bfloat16 * k = nullptr;  // [capacity * head_dim] BF16
-    __nv_bfloat16 * v = nullptr;  // [capacity * head_dim] BF16
-    float * ik = nullptr;         // [capacity * idx_head_dim] FP32
+    __nv_bfloat16 * k = nullptr;  // [capacity * head_dim] BF16 (backed by KvMemory)
+    __nv_bfloat16 * v = nullptr;  // [capacity * head_dim] BF16 (backed by KvMemory)
+    float * ik = nullptr;         // [capacity * idx_head_dim] FP32 (backed by KvMemory)
 };
 
 struct NemoChonkCuda final : Engine {
@@ -177,8 +181,7 @@ struct NemoChonkCuda final : Engine {
     uint32_t context() const override { return capacity; }
     size_t kv_device_bytes() const override { return kv_bytes_total; }
 
-    // Calibration & host-tier attachment (called from builtin_cuda.cpp after --fit settles)
-    void calibrate_cpu_lane_once();
+    // Host-tier attachment (called from builtin_cuda.cpp after --fit settles)
     void fit_host_tier(bool allow_reattach = true);
     int bank_capacity_for_layer(int layer) const;
 
@@ -197,6 +200,7 @@ struct NemoChonkCuda final : Engine {
     bool ignore_eos = false;
     bool full_logits_ = false;
     bool first_logits_ready = false;
+    bool verify_snapshots_ready = false;
 
     SamplingParams samp{};
     std::vector<uint32_t> generated;
@@ -223,7 +227,6 @@ struct NemoChonkCuda final : Engine {
         bool active = false;
         uint32_t pos = 0;
         int n = 0;
-        std::vector<uint32_t> tokens;
         std::vector<std::vector<int>> moe_routes;  // [n_local_moe][n * K]
     } verify_pending;
 
@@ -237,10 +240,14 @@ struct NemoChonkCuda final : Engine {
     cudaStream_t s() const { return stream.get(); }
     void synchronize_blocking(const char * what);
     bool drain_streams() noexcept;
+    void fail() noexcept;
 
-    // Owned GPU / pinned-host allocations
+    // Owned GPU / pinned-host allocations + KvMemory pools
     std::vector<NemoChonkAlloc> memory;
     std::vector<NemoChonkHostAlloc> host_memory;
+    std::unique_ptr<KvMemory> kv_memory;
+    NemoChonkKv dsa_kv;
+    NemoChonkKv dsa_ik_kv;
     void * allocate(size_t bytes);
     void * allocate_host(size_t bytes);
     template <class T = float> T * alloc(size_t count) { return static_cast<T *>(allocate(count * sizeof(T))); }
@@ -270,9 +277,7 @@ struct NemoChonkCuda final : Engine {
     int host_tier_max_chunks = 0;
     bool host_tier_fitted_once = false;
     bool host_tier_enabled_in_bank = false;
-    bool cpu_lane_calibrated = false;
-    double pcie_h2d_gbps = 12.0;
-    double host_ddr_gbps = 30.0;
+    bool host_tier_partial_ram = false;
     std::unique_ptr<MixedExpertCache> bank;
     cudaStream_t bank_miss_stream = nullptr;
     std::unique_ptr<HostExpertTier> host_tier;
@@ -327,18 +332,19 @@ struct NemoChonkCuda final : Engine {
     float * dsa_iq = nullptr;
     float * dsa_iw = nullptr;
     float * dsa_fused_out = nullptr;
-    float * dsa_idx_scores = nullptr;  // [chunk, capacity] (allocated lazily if seq > top_k)
+    NemoChonkAlloc dsa_idx_scores_mem;  // replaceable owner (never leaks on growth)
+    float * dsa_idx_scores = nullptr;   // allocated lazily if seq > top_k
     size_t dsa_idx_scores_cap = 0;
-    int * dsa_topk_ids = nullptr;      // [chunk, idx_top_k]
+    int * dsa_topk_ids = nullptr;       // [chunk, idx_top_k]
 
-    // MoE fused pre-projection + grouped GEMM + dedup maps
+    // MoE fused pre-projection + grouped GEMM + dedup maps (2 slices: primary + fallback)
     float * moe_pre_out = nullptr;     // [chunk, n_expert + latent_dim]
     int * moe_slot_counts = nullptr;   // [n_expert]
     int * moe_slot_groups = nullptr;   // [n_expert * chunk]
     int * dmap_gu = nullptr;           // [kNemoChonkVerifyMax * K * kDedupStride]
     int * dmap_dn = nullptr;           // [kNemoChonkVerifyMax * K * kDedupStride]
-    int * pinned_dmap_gu = nullptr;    // [n_local_moe * 2 * kNemoChonkVerifyMax * K * kDedupStride]
-    int * pinned_dmap_dn = nullptr;    // [n_local_moe * 2 * kNemoChonkVerifyMax * K * kDedupStride]
+    int * pinned_dmap_gu = nullptr;    // [2 * kNemoChonkVerifyMax * K * kDedupStride]
+    int * pinned_dmap_dn = nullptr;    // [2 * kNemoChonkVerifyMax * K * kDedupStride]
 
     // Quantized matmul & expert scratch
     __half * input_half = nullptr;
@@ -358,8 +364,8 @@ struct NemoChonkCuda final : Engine {
     // Pinned host staging
     float * pinned_embed = nullptr;           // [chunk, hidden]
     int * pinned_experts = nullptr;           // [chunk, K]
-    int * pinned_slots = nullptr;             // [chunk, K]
-    int * pinned_asg = nullptr;               // [chunk, K]
+    int * pinned_slots = nullptr;             // [max(chunk * K, 2 * kNemoChonkVerifyMax * K)]
+    int * pinned_asg = nullptr;               // [max(chunk * K, 2 * kNemoChonkVerifyMax * K)]
     __half * pinned_cpu_x = nullptr;          // [chunk, latent_dim]
     uint16_t * pinned_cpu_out = nullptr;      // [chunk * K, latent_dim]
     int * pinned_cpu_asg = nullptr;           // [chunk * K]
@@ -378,11 +384,13 @@ struct NemoChonkCuda final : Engine {
     // Forward helpers
     void require_usable() const;
     void validate(const uint32_t * ids, uint32_t pos, size_t n) const;
+    bool mat_wants_half(const Mat & m, int n) const;
     void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n);
+    void project_head_rows(const float * x_in, const __half * x_h, float * out, int n);
     void run_gdp_layer(const NemoChonkLayer & w, int pos, int n, const __half * x_h, bool save_verify);
     void run_dsa_layer(const NemoChonkLayer & w, int pos, int n, const __half * x_h);
-    void run_dense_ffn(const NemoChonkLayer & w, int n, const __half * x_h);
-    void run_shared_expert(const NemoChonkLayer & w, int n, const __half * x_h);
+    void run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify);
+    void run_2mat_ffn(const Mat & up, const Mat & down, float * out, int n, const __half * x_h);
     void project_2mat_experts(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
                               int n, int topk, __nv_bfloat16 * out_b);
     void project_2mat_experts_gemm(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
@@ -391,8 +399,9 @@ struct NemoChonkCuda final : Engine {
                                     const std::vector<int> & slot_ids, const std::vector<int> & asg_ids,
                                     int topk, int * h_gu, int * h_dn, int * h_slots, int * h_asg,
                                     __nv_bfloat16 * out_b);
-    void run_block_moe_decode(const NemoChonkLayer & w, int blk, int pos);
-    void run_block_moe_batch(const NemoChonkLayer & w, int blk, int pos, int n, bool is_prefill, bool save_verify);
+    bool run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids, bool save_verify);
+    void run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify);
+    void run_trunk(const uint32_t * ids, int pos, int n, bool is_prefill, bool save_verify, float * capture);
     void relay_streams(bool send, int n);
     uint32_t pick_next_token(uint32_t token_pos, bool need_logits_on_rank0, bool client);
     uint32_t forward(const uint32_t * ids, int pos, int n, bool sample, float * capture,

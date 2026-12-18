@@ -85,13 +85,11 @@ struct NemoChonkLayerCfg {
 
 struct NemoChonkConfig {
     NemoChonkDialect dialect = NemoChonkDialect::LlamaCpp;
-    std::string arch = "nemochonk";
 
     int n_layer = 0;          // paired trunk blocks (40 for Nano 95B)
     int n_layer_nextn = 0;    // 0 or 1 (optional embedded MTP)
     int hidden = 0;           // 3072
     int vocab = 0;            // 262144
-    int max_context = 1048576;
 
     // Attention (NoPE Sparse MQA)
     int n_head = 0;           // 16
@@ -99,7 +97,6 @@ struct NemoChonkConfig {
     int head_dim = 256;       // 256
     float rms_eps = 1e-5f;
     float idx_norm_eps = 1e-6f;
-    float rope_theta = 10000.0f;
 
     // DSA Lightning Indexer
     int idx_n_head = 4;

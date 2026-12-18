@@ -6,6 +6,7 @@
 //   - DSA Lightning Indexer (with tied scores) + Dense/Sparse NoPE MQA (n_head=16, head_dim=256, idx_dim=128)
 //   - 2-matrix HostTierCpuExec ClampedReluSqr MXFP4 parity vs FP32 reference
 #include "dequant.hpp"
+#include "device_caps.hpp"
 #include "gguf.hpp"
 #include "host_tier_cpu_exec.hpp"
 #include "nemochonk_kernels.cuh"
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -73,7 +75,10 @@ struct DevBuf {
 double max_diff(const std::vector<float> & a, const std::vector<float> & b) {
     CHECK(a.size() == b.size());
     double m = 0.0;
-    for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(double(a[i]) - double(b[i])));
+    for (size_t i = 0; i < a.size(); ++i) {
+        CHECK(std::isfinite(a[i]) && std::isfinite(b[i]));
+        m = std::max(m, std::fabs(double(a[i]) - double(b[i])));
+    }
     return m;
 }
 
@@ -181,6 +186,71 @@ void test_router_topk() {
         }
     }
     std::fprintf(stderr, "nemochonk-cuda: router_topk (E=512, K=10) OK\n");
+}
+
+void test_router_topk_nan_and_neginf() {
+    const int T = 3, E = 128, K = 10;
+    std::vector<float> logits(size_t(T * E), 0.0f);
+    std::vector<float> bias(E, 0.0f);
+    // Token 0: all NaN; Token 1: all -Inf; Token 2: 3 finite + rest -Inf/-FLT_MAX
+    for (int e = 0; e < E; ++e) {
+        logits[size_t(e)] = std::numeric_limits<float>::quiet_NaN();
+        logits[size_t(E + e)] = -std::numeric_limits<float>::infinity();
+        logits[size_t(2 * E + e)] = (e == 7 || e == 19 || e == 100) ? float(e) * 0.01f : -3.402823466e+38f;
+    }
+    DevBuf<float> d_l(logits.size()), d_b(E), d_w(size_t(T * K));
+    DevBuf<int> d_id(size_t(T * K));
+    d_l.upload(logits);
+    d_b.upload(bias);
+    router_topk(d_l.p, d_b.p, d_id.p, d_w.p, E, K, true, 3.16f, true, T, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const auto ids = d_id.download(size_t(T * K));
+    const auto wts = d_w.download(size_t(T * K));
+    for (int t = 0; t < T; ++t) {
+        std::vector<uint8_t> seen(size_t(E), 0);
+        for (int k = 0; k < K; ++k) {
+            const int id = ids[size_t(t * K + k)];
+            CHECK(id >= 0 && id < E);
+            CHECK(!seen[size_t(id)]);
+            seen[size_t(id)] = 1;
+            CHECK(std::isfinite(wts[size_t(t * K + k)]));
+        }
+    }
+    CHECK(ids[size_t(2 * K + 0)] == 100 && ids[size_t(2 * K + 1)] == 19 && ids[size_t(2 * K + 2)] == 7);
+    std::fprintf(stderr, "nemochonk-cuda: router_topk NaN/-Inf safety OK\n");
+}
+
+void test_layernorm_production_dim() {
+    Rng rng;
+    const int T = 4, D = 3072;
+    const float eps = 1e-6f;
+    const auto x = rng.vec(size_t(T * D), 2.0f);
+    auto w = rng.vec(D, 0.2f);
+    for (float & v : w) v += 1.0f;
+    const auto b = rng.vec(D, 0.3f);
+
+    std::vector<float> ref(size_t(T * D));
+    for (int t = 0; t < T; ++t) {
+        double sum = 0.0;
+        for (int d = 0; d < D; ++d) sum += double(x[size_t(t * D + d)]);
+        const double mean = sum / double(D);
+        double var = 0.0;
+        for (int d = 0; d < D; ++d) {
+            const double diff = double(x[size_t(t * D + d)]) - mean;
+            var += diff * diff;
+        }
+        const double inv = 1.0 / std::sqrt(var / double(D) + double(eps));
+        for (int d = 0; d < D; ++d)
+            ref[size_t(t * D + d)] = float((double(x[size_t(t * D + d)]) - mean) * inv * double(w[size_t(d)]) + double(b[size_t(d)]));
+    }
+
+    DevBuf<float> d_x(x.size()), d_w(D), d_b(D), d_out(ref.size());
+    d_x.upload(x); d_w.upload(w); d_b.upload(b);
+    layernorm_f32(d_x.p, d_w.p, d_b.p, d_out.p, nullptr, D, eps, T, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const double d_ln = max_diff(ref, d_out.download(ref.size()));
+    std::fprintf(stderr, "nemochonk-cuda: layernorm_f32 (D=%d, T=%d) max_diff=%.7f\n", D, T, d_ln);
+    CHECK(d_ln < 1e-5);
 }
 
 // Tests the specialized 128x64 register-resident GDP kernel at EXACT NemoChonk Nano production dimensions!
@@ -462,9 +532,12 @@ void test_2mat_host_tier_cpu_exec_mxfp4() {
 int main() {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) return 77;
+    tqllm::skip_test_without_mma("nemochonk-cuda");
 
     test_wide_residual_and_clamped_relu();
     test_router_topk();
+    test_router_topk_nan_and_neginf();
+    test_layernorm_production_dim();
     test_gdp_128x64_production_shape();
     test_dsa_indexer_and_sparse_mqa();
     test_2mat_host_tier_cpu_exec_mxfp4();

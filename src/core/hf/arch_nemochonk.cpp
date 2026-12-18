@@ -3,7 +3,6 @@
 // in place as a canonical llama.cpp-compatible `nemochonk` GgufFile: no conversion, no second copy on disk.
 // Routed MXFP4 experts stay compressed and are repacked lazily per expert (interleaved -> split-half GGML_MXFP4).
 #include "hf_arch.hpp"
-#include "safetensors.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -137,61 +136,24 @@ std::string req_str(const Json & parent, const char * key) {
     return v->str;
 }
 
-float bf16_to_f32(uint16_t v) {
-    const uint32_t u = uint32_t(v) << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-float f16_to_f32(uint16_t h) {
-    const uint32_t s = uint32_t(h >> 15) << 31, e = (h >> 10) & 31, m = h & 1023;
-    uint32_t u;
-    if (e == 0) {
-        if (!m) u = s;
-        else { float f = std::ldexp(float(m), -24); std::memcpy(&u, &f, 4); u |= s; }
-    } else if (e == 31) {
-        u = s | 0x7f800000u | (m << 13);
-    } else {
-        u = s | ((e + 112) << 23) | (m << 13);
-    }
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-std::vector<float> read_floats(const SafeTensor & s) {
-    const auto raw = safetensors_read(s);
-    const size_t n = (s.dtype == "F32") ? (raw.size() / 4) : (raw.size() / 2);
-    std::vector<float> out(n);
-    for (size_t i = 0; i < n; ++i) {
-        if (s.dtype == "F32") {
-            std::memcpy(&out[i], raw.data() + 4 * i, 4);
-        } else {
-            uint16_t v = 0;
-            std::memcpy(&v, raw.data() + 2 * i, 2);
-            out[i] = (s.dtype == "BF16") ? bf16_to_f32(v) : f16_to_f32(v);
-        }
-    }
-    return out;
-}
-
 float fn_sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 float fn_two_sigmoid(float x) { return 2.0f / (1.0f + std::exp(-x)); }
 float fn_neg_exp(float x) { return -std::exp(x); }
 
 // Diagonal wide-residual retention matrix: diag(1 - max_forget * sigmoid(-r)) as F32 [n_stream, n_stream].
-GgufTensor make_hc_mix(const SafeTensor & ret_logit, int n_stream, float max_forget) {
+GgufTensor make_hc_mix(const HfFolder & h, const std::string & name, int n_stream, float max_forget) {
+    const GgufTensor src = h.values(name, GGML_F32, {uint64_t(n_stream)});
     GgufTensor t;
     t.type = GGML_F32;
     t.ne = {uint64_t(n_stream), uint64_t(n_stream)};
     t.bytes = uint64_t(n_stream) * uint64_t(n_stream) * sizeof(float);
-    t.make = [ret_logit, n_stream, max_forget] {
-        const auto v = read_floats(ret_logit);
-        if (int(v.size()) != n_stream) throw std::runtime_error("nemochonk hf: retention_logit size mismatch");
-        std::vector<float> mat(size_t(n_stream * n_stream), 0.0f);
+    t.make = [src, n_stream, max_forget] {
+        const auto raw = src.make();
+        std::vector<float> mat(size_t(n_stream) * size_t(n_stream), 0.0f);
         for (int s = 0; s < n_stream; ++s) {
-            mat[size_t(s * n_stream + s)] = 1.0f - max_forget * fn_sigmoid(-v[size_t(s)]);
+            float v = 0.0f;
+            std::memcpy(&v, raw.data() + size_t(s) * sizeof(float), sizeof(float));
+            mat[size_t(s) * size_t(n_stream) + size_t(s)] = 1.0f - max_forget * fn_sigmoid(-v);
         }
         std::vector<char> out(mat.size() * sizeof(float));
         std::memcpy(out.data(), mat.data(), out.size());
@@ -215,48 +177,26 @@ HfBlockOrder householder_order(int H, int R, uint64_t block) {
 }
 
 // Merge q_conv1d [H*d, k], reordered k_conv1d [H*R*d, k], reordered v_conv1d [H*R*v, k] -> F32 [k, total_channels].
-GgufTensor make_merged_conv1d(const SafeTensor & q_st, const SafeTensor & k_st, const SafeTensor & v_st,
-                              int H, int d, int v_dim, int R, int conv_k) {
+GgufTensor make_merged_conv1d(const HfFolder & h, const std::string & q_name, const std::string & k_name,
+                              const std::string & v_name, int H, int d, int v_dim, int R, int conv_k) {
     const uint64_t ch_q = uint64_t(H) * uint64_t(d);
     const uint64_t ch_k = uint64_t(H) * uint64_t(R) * uint64_t(d);
     const uint64_t ch_v = uint64_t(H) * uint64_t(R) * uint64_t(v_dim);
     const uint64_t total_ch = ch_q + ch_k + ch_v;
+    const GgufTensor qt = h.values(q_name, GGML_F32, {ch_q, uint64_t(conv_k)});
+    const GgufTensor kt = h.values(k_name, GGML_F32, {ch_k, uint64_t(conv_k)}, nullptr, householder_order(H, R, uint64_t(d)));
+    const GgufTensor vt = h.values(v_name, GGML_F32, {ch_v, uint64_t(conv_k)}, nullptr, householder_order(H, R, uint64_t(v_dim)));
     GgufTensor t;
     t.type = GGML_F32;
     t.ne = {uint64_t(conv_k), total_ch};
     t.bytes = total_ch * uint64_t(conv_k) * sizeof(float);
-    t.make = [q_st, k_st, v_st, H, d, v_dim, R, conv_k, ch_q, ch_k, ch_v, total_ch] {
-        const auto q = read_floats(q_st);
-        const auto k = read_floats(k_st);
-        const auto v = read_floats(v_st);
-        if (q.size() != ch_q * uint64_t(conv_k) || k.size() != ch_k * uint64_t(conv_k) ||
-            v.size() != ch_v * uint64_t(conv_k)) {
-            throw std::runtime_error("nemochonk hf: conv1d tensor shape mismatch");
-        }
-        std::vector<float> merged(size_t(total_ch * uint64_t(conv_k)));
-        size_t dst_ch = 0;
-        std::memcpy(merged.data(), q.data(), q.size() * sizeof(float));
-        dst_ch += size_t(ch_q);
-        for (int r = 0; r < R; ++r) {
-            for (int h = 0; h < H; ++h) {
-                const size_t src_ch = size_t((h * R + r) * d);
-                std::memcpy(merged.data() + dst_ch * size_t(conv_k),
-                            k.data() + src_ch * size_t(conv_k),
-                            size_t(d * conv_k) * sizeof(float));
-                dst_ch += size_t(d);
-            }
-        }
-        for (int r = 0; r < R; ++r) {
-            for (int h = 0; h < H; ++h) {
-                const size_t src_ch = size_t((h * R + r) * v_dim);
-                std::memcpy(merged.data() + dst_ch * size_t(conv_k),
-                            v.data() + src_ch * size_t(conv_k),
-                            size_t(v_dim * conv_k) * sizeof(float));
-                dst_ch += size_t(v_dim);
-            }
-        }
-        std::vector<char> out(merged.size() * sizeof(float));
-        std::memcpy(out.data(), merged.data(), out.size());
+    t.make = [qt, kt, vt] {
+        const auto qb = qt.make(), kb = kt.make(), vb = vt.make();
+        std::vector<char> out;
+        out.reserve(qb.size() + kb.size() + vb.size());
+        out.insert(out.end(), qb.begin(), qb.end());
+        out.insert(out.end(), kb.begin(), kb.end());
+        out.insert(out.end(), vb.begin(), vb.end());
         return out;
     };
     return t;
@@ -385,7 +325,6 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     f.kv[A + "expert_shared_count"].num = double(n_expert_shared);
     f.kv[A + "expert_weights_scale"].num = double(routed_scale);
     f.kv[A + "expert_weights_norm"].num = (renorm == "NORMALIZED_SIGMOID") ? 1.0 : 0.0;
-    f.kv[A + "expert_gating_func"].num = 2.0;  // SIGMOID
     f.kv[A + "router_bias_space"].str = bias_space;
     f.kv[A + "squared_relu_tanh_clamp_scale"].num = double(relu_clamp);
     f.kv[A + "hybrid_layer_pattern"].str = pattern;
@@ -420,7 +359,7 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
         T[d + "attn_norm.weight"] = h.norm(sm + "attention_norm.weight", false);
         T[d + "hc_attn_read.weight"] = h.values(sm + "attention_connection.reader.read_logit", GGML_F32, {uint64_t(n_stream)}, fn_sigmoid);
         T[d + "hc_attn_write.weight"] = h.values(sm + "attention_connection.writer.write_logit", GGML_F32, {uint64_t(n_stream)}, fn_two_sigmoid);
-        T[d + "hc_attn_mix.weight"] = make_hc_mix(h.at(sm + "attention_connection.writer.discount.retention_logit"), n_stream, max_forget);
+        T[d + "hc_attn_mix.weight"] = make_hc_mix(h, sm + "attention_connection.writer.discount.retention_logit", n_stream, max_forget);
 
         if (blk.is_gdp) {
             T[d + "attn_q.weight"] = h.matrix(sm + "attention.wq");
@@ -434,10 +373,8 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
             T[d + "ssm_dt.bias"] = h.norm(sm + "attention.decay.dt_bias", false);
             T[d + "ssm_norm.weight"] = h.norm(sm + "attention.o_norm.weight", false);
             T[d + "ssm_conv1d.weight"] = make_merged_conv1d(
-                h.at(sm + "attention.q_conv1d.weight"),
-                h.at(sm + "attention.k_conv1d.weight"),
-                h.at(sm + "attention.v_conv1d.weight"),
-                gdp_h, gdp_dk, gdp_dv, gdp_r, gdp_conv);
+                h, sm + "attention.q_conv1d.weight", sm + "attention.k_conv1d.weight",
+                sm + "attention.v_conv1d.weight", gdp_h, gdp_dk, gdp_dv, gdp_r, gdp_conv);
         } else {
             T[d + "attn_q.weight"] = h.matrix(sm + "attention.wq");
             T[d + "attn_k.weight"] = h.matrix(sm + "attention.wk");
@@ -452,39 +389,37 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
             T[d + "indexer.proj.weight"] = h.matrix(sm + "attention.indexer.weights_proj");
         }
 
-        if (blk.has_dense) {
-            const std::string sf = "layers." + std::to_string(blk.dense_megatron) + ".";
+        if (blk.has_dense || blk.has_moe) {
+            const std::string sf = blk.has_dense ? ("layers." + std::to_string(blk.dense_megatron) + ".") : sm;
             T[d + "ffn_norm.weight"] = h.norm(sf + "ffn_norm.weight", false);
             T[d + "hc_ffn_read.weight"] = h.values(sf + "ffn_connection.reader.read_logit", GGML_F32, {uint64_t(n_stream)}, fn_sigmoid);
             T[d + "hc_ffn_write.weight"] = h.values(sf + "ffn_connection.writer.write_logit", GGML_F32, {uint64_t(n_stream)}, fn_two_sigmoid);
-            T[d + "hc_ffn_mix.weight"] = make_hc_mix(h.at(sf + "ffn_connection.writer.discount.retention_logit"), n_stream, max_forget);
-            T[d + "ffn_up.weight"] = h.matrix(sf + "ffn.ffn.w1");
-            T[d + "ffn_down.weight"] = h.matrix(sf + "ffn.ffn.w2");
-        } else if (blk.has_moe) {
-            T[d + "ffn_norm.weight"] = h.norm(sm + "ffn_norm.weight", false);
-            T[d + "hc_ffn_read.weight"] = h.values(sm + "ffn_connection.reader.read_logit", GGML_F32, {uint64_t(n_stream)}, fn_sigmoid);
-            T[d + "hc_ffn_write.weight"] = h.values(sm + "ffn_connection.writer.write_logit", GGML_F32, {uint64_t(n_stream)}, fn_two_sigmoid);
-            T[d + "hc_ffn_mix.weight"] = make_hc_mix(h.at(sm + "ffn_connection.writer.discount.retention_logit"), n_stream, max_forget);
-            T[d + "hc_moe_read.weight"] = h.values(sm + "shortcut_moe_reader.read_logit", GGML_F32, {uint64_t(n_stream)}, fn_sigmoid);
-            T[d + "ffn_pre_exp_norm.weight"] = h.norm(sm + "shortcut_moe_pre_norm.weight", false);
-            T[d + "ffn_gate_inp.weight"] = h.matrix(sm + "gate");
-            T[d + "exp_probs_b.bias"] = h.norm(sm + "router_biases", false);
-            T[d + "ffn_latent_down.weight"] = h.matrix(sm + "routed_expert_down_proj");
-            T[d + "ffn_latent_up.weight"] = h.matrix(sm + "routed_expert_up_proj");
-            T[d + "ffn_routed_norm.weight"] = h.norm(sm + "routed_expert_norm.weight", false);
-            T[d + "ffn_up_shexp.weight"] = h.matrix(sm + "shared_experts.w1");
-            T[d + "ffn_down_shexp.weight"] = h.matrix(sm + "shared_experts.w2");
+            T[d + "hc_ffn_mix.weight"] = make_hc_mix(h, sf + "ffn_connection.writer.discount.retention_logit", n_stream, max_forget);
+            if (blk.has_dense) {
+                T[d + "ffn_up.weight"] = h.matrix(sf + "ffn.ffn.w1");
+                T[d + "ffn_down.weight"] = h.matrix(sf + "ffn.ffn.w2");
+            } else {
+                T[d + "hc_moe_read.weight"] = h.values(sm + "shortcut_moe_reader.read_logit", GGML_F32, {uint64_t(n_stream)}, fn_sigmoid);
+                T[d + "ffn_pre_exp_norm.weight"] = h.norm(sm + "shortcut_moe_pre_norm.weight", false);
+                T[d + "ffn_gate_inp.weight"] = h.matrix(sm + "gate");
+                T[d + "exp_probs_b.bias"] = h.norm(sm + "router_biases", false);
+                T[d + "ffn_latent_down.weight"] = h.matrix(sm + "routed_expert_down_proj");
+                T[d + "ffn_latent_up.weight"] = h.matrix(sm + "routed_expert_up_proj");
+                T[d + "ffn_routed_norm.weight"] = h.norm(sm + "routed_expert_norm.weight", false);
+                T[d + "ffn_up_shexp.weight"] = h.matrix(sm + "shared_experts.w1");
+                T[d + "ffn_down_shexp.weight"] = h.matrix(sm + "shared_experts.w2");
 
-            std::vector<std::string> w1_mods, w2_mods;
-            w1_mods.reserve(size_t(n_expert));
-            w2_mods.reserve(size_t(n_expert));
-            for (int e = 0; e < n_expert; ++e) {
-                const std::string ep = sm + "experts." + std::to_string(e) + ".";
-                w1_mods.push_back(ep + "w1");
-                w2_mods.push_back(ep + "w2");
+                std::vector<std::string> w1_mods, w2_mods;
+                w1_mods.reserve(size_t(n_expert));
+                w2_mods.reserve(size_t(n_expert));
+                for (int e = 0; e < n_expert; ++e) {
+                    const std::string ep = sm + "experts." + std::to_string(e) + ".";
+                    w1_mods.push_back(ep + "w1");
+                    w2_mods.push_back(ep + "w2");
+                }
+                T[d + "ffn_up_exps.weight"] = h.mxfp4_expert_list(w1_mods);
+                T[d + "ffn_down_exps.weight"] = h.mxfp4_expert_list(w2_mods);
             }
-            T[d + "ffn_up_exps.weight"] = h.mxfp4_expert_list(w1_mods);
-            T[d + "ffn_down_exps.weight"] = h.mxfp4_expert_list(w2_mods);
         }
     }
 

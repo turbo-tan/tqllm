@@ -6,29 +6,18 @@
 #include "nemochonk_config.hpp"
 
 #include <cstdint>
-#include <functional>
-#include <string>
 #include <vector>
 
 namespace tqllm {
 
 class NemoChonkCpuRef {
 public:
-    using TraceFn = std::function<void(int blk, const char * tag, const float * data, size_t count)>;
-
     NemoChonkCpuRef(const GgufFile & g, NemoChonkConfig cfg);
-    explicit NemoChonkCpuRef(const GgufFile & g);
 
-    const NemoChonkConfig & config() const { return cfg_; }
-    int pos() const { return pos_; }
-
-    // Optional debug trace hook called with intermediate FP32 tensors (e.g. "attn_out", "l_out").
-    void set_trace(TraceFn fn) { trace_ = std::move(fn); }
-
-    // Reset incremental GDP recurrent state, conv1d history, and DSA KV/indexer caches (pos -> 0).
+    // Reset incremental GDP recurrent state, conv1d history, and DSA KV/indexer caches.
     void reset();
 
-    // Incremental single-token forward at current position; advances pos_ by 1 and returns [vocab] FP32 logits.
+    // Incremental single-token forward at current position; returns [vocab] FP32 logits.
     std::vector<float> step(int32_t token);
 
     // Whole-sequence forward from position 0 (independent of incremental state): returns [T * vocab] FP32 logits.
@@ -59,13 +48,14 @@ private:
     void run_dsa_mqa(int blk, const float * x, size_t T, AttnState & st, float * out) const;
     void run_dense_ffn(int blk, const float * x, size_t T, float * out) const;
     void run_moe(int blk, const float * shared_in, const float * shortcut_in, size_t T, float * out) const;
+    std::vector<float> forward_tokens(const std::vector<int32_t> & tokens,
+                                      std::vector<GdpState> & gdps,
+                                      std::vector<AttnState> & attns) const;
 
     const GgufFile & g_;
     NemoChonkConfig cfg_;
-    TraceFn trace_;
 
     // Incremental state for step()
-    int pos_ = 0;
     std::vector<GdpState> inc_gdp_;
     std::vector<AttnState> inc_attn_;
 };

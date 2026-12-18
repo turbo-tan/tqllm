@@ -12,15 +12,15 @@ namespace tqllm::nemochonk_cuda {
 // Replicate embeddings [n, hidden] into 3-stream wide residual [n, hc_mult, hidden].
 void hc_init_streams(const float * emb, float * streams, int hc_mult, int hidden, int n, cudaStream_t s);
 
-// Fused wide-residual weighted read + RMSNorm:
-//   raw[t, d] = sum_{s=0..hc_mult-1} w_read[s] * streams[t, s, d]
+// Fused 3-stream wide-residual weighted read + RMSNorm:
+//   raw[t, d] = sum_{s=0..2} w_read[s] * streams[t, s, d]
 //   out_f32[t, d] = rms_norm(raw[t], norm_w, eps)
 //   if out_h != nullptr: out_h[t, d] = __float2half(out_f32[t, d])
 void hc_read_rmsnorm(const float * streams, const float * w_read, const float * norm_w,
                      float * out_f32, __half * out_h, int hc_mult, int hidden, float eps, int n, cudaStream_t s);
 
-// In-place wide-residual write:
-//   streams_new[t, s, d] = sum_{k=0..hc_mult-1} mix[s * hc_mult + k] * streams[t, k, d] + w_write[s] * update[t, d]
+// In-place 3-stream wide-residual write:
+//   streams_new[t, s, d] = sum_{k=0..2} mix[s * 3 + k] * streams[t, k, d] + w_write[s] * update[t, d]
 void hc_write_inplace(float * streams, const float * update, const float * mix, const float * w_write,
                       int hc_mult, int hidden, int n, cudaStream_t s);
 
@@ -37,9 +37,6 @@ void clamped_relu_sqr_bf16_to_half(const __nv_bfloat16 * in, __half * out,
 // FP32 -> BF16 cast for native cuBLAS BF16 GEMM inputs.
 void f32_to_bf16(const float * src, __nv_bfloat16 * dst, int count, cudaStream_t s);
 
-// Elementwise FP32 add: out[i] = a[i] + b[i].
-void add_f32(const float * a, const float * b, float * out, int count, cudaStream_t s);
-
 // Scatter [count, width] BF16 rows into dst[dst_idx[r], :].
 void scatter_rows_bf16(const __nv_bfloat16 * src, const int * dst_idx, __nv_bfloat16 * dst,
                        int count, int width, cudaStream_t s);
@@ -50,16 +47,6 @@ void split_5_f32(const float * src, float * d0, int w0, float * d1, int w1, floa
                  float * d3, int w3, float * d4, int w4, int n, cudaStream_t s);
 void split_6_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2,
                  float * d3, int w3, float * d4, int w4, float * d5, int w5, int n, cudaStream_t s);
-
-// Fused MTP input preparation: out[t, 0..H-1] = rmsnorm(e[t], norm_e), out[t, H..2H-1] = rmsnorm(h[t], norm_h).
-void rmsnorm_concat_f32(const float * e, const float * norm_e, const float * h, const float * norm_h,
-                        float * out_f32, __half * out_h, int hidden, float eps, int n, cudaStream_t s);
-
-// Fused residual add + RMSNorm: sum_out[t] = a[t] + b[t]; norm_f32[t] = rmsnorm(sum_out[t], norm_w, eps).
-// sum_out may alias a or b (or be nullptr if only normalized output is needed).
-void add_rmsnorm_f32(const float * a, const float * b, const float * norm_w,
-                     float * sum_out, float * norm_f32, __half * norm_h,
-                     int hidden, float eps, int n, cudaStream_t s);
 
 // NemoChonk router: sigmoid(logits) + bias (score or logit space) -> top-K + optional renorm * routed_scale.
 void router_topk(const float * logits, const float * bias, int * top_ids, float * top_weights,
@@ -83,7 +70,7 @@ void gdp_conv1d_silu(const float * q_raw, const float * k_raw, const float * v_r
                      int H, int dk, int dv, int R, int conv_k, int n, cudaStream_t s);
 
 // Fused 3-Householder rectangular recurrence (S [H, dk, dv] FP32) + Mamba2 gate + per-head RMSNorm.
-// Updates state in place and writes gdp_out [n, H * dv] FP32.
+// Updates state in place. When `gdp_out == nullptr` (verify rollback replay), skips readout/gate/norm.
 void gdp_recurrence_mamba2(const float * q_act, const float * k_act, const float * v_act,
                            const float * gate_raw, const float * alpha_raw, const float * beta_raw,
                            const float * ssm_a, const float * dt_bias, const float * ssm_norm,
