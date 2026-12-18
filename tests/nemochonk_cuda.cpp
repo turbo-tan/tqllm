@@ -802,6 +802,52 @@ void test_mxfp4_subwarp_tail_rows() {
     }
 }
 
+void test_mtp_draft_prob_kernels() {
+    Rng rng;
+    const int V = 8192;
+    auto logits = rng.vec(size_t(V), 1.5f);
+    logits[123] = NAN;
+    logits[456] = INFINITY;
+    logits[789] = -INFINITY;
+    logits[2048] = 6.5f;
+    logits[5000] = 6.5f;  // tie: lowest index (2048) must win
+
+    double m = -INFINITY;
+    for (float v : logits) if (std::isfinite(v)) m = std::max(m, double(v));
+    double denom = 0.0;
+    for (float v : logits) if (std::isfinite(v)) denom += std::exp(double(v) - m);
+    const double ref_p1 = 1.0 / denom;
+
+    const float temp = 0.7f, inv_t = 1.0f / temp;
+    const int pick = 1000;
+    double ms = -INFINITY;
+    for (float v : logits) if (std::isfinite(v)) ms = std::max(ms, double(v) * inv_t);
+    double ds = 0.0;
+    for (float v : logits) if (std::isfinite(v)) ds += std::exp(double(v) * inv_t - ms);
+    const double ref_ps = std::exp(double(logits[pick]) * inv_t - ms) / ds;
+
+    DevBuf<float> d_logits(static_cast<size_t>(V)), d_prob(1);
+    DevBuf<int> d_id(1);
+    d_logits.upload(logits);
+    argmax_top1_prob(d_logits.p, V, d_id.p, d_prob.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(d_id.download(1)[0] == 2048);
+    CHECK(std::fabs(double(d_prob.download(1)[0]) - ref_p1) < 1e-5);
+
+    d_id.upload(std::vector<int>{pick});
+    token_softmax_prob(d_logits.p, V, d_id.p, inv_t, d_prob.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(std::fabs(double(d_prob.download(1)[0]) - ref_ps) < 1e-5);
+
+    // All-NaN logits must return -1 and prob 0.0f
+    std::vector<float> all_nan(size_t(V), NAN);
+    d_logits.upload(all_nan);
+    argmax_top1_prob(d_logits.p, V, d_id.p, d_prob.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(d_id.download(1)[0] == -1 && d_prob.download(1)[0] == 0.0f);
+    std::fprintf(stderr, "nemochonk-cuda: argmax_top1_prob + token_softmax_prob OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -818,6 +864,7 @@ int main() {
     test_dsa_indexer_and_sparse_mqa();
     test_2mat_host_tier_cpu_exec_mxfp4();
     test_mtp_cat_norms_and_hc_raw_out();
+    test_mtp_draft_prob_kernels();
     test_mxfp4_subwarp_tail_rows();
 
     std::printf("nemochonk-cuda: PASS (%d GPU(s) detected)\n", ndev);

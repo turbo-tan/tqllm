@@ -1,0 +1,220 @@
+#pragma once
+// Server-wide vision encoder state, 512 MiB host-RAM LRU embedding cache, and prompt image expansion.
+#include "tqllm/model.hpp"
+#include "image_cache_key.hpp"
+#if TQLLM_WITH_CUDA
+#include <src/vision/vision.hpp>
+#include <src/vision/image_format.hpp>
+#include <cuda_runtime.h>
+#endif
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace tqserve {
+
+// Server-wide vision encoder (--mmproj); requests encode under the mutex (the encoder reuses its buffers).
+struct Vision {
+#if TQLLM_WITH_CUDA
+    std::unique_ptr<tqllm::VisionEncoder> enc;
+    cudaStream_t stream = nullptr;
+#endif
+    struct CachedImage {
+        uint64_t h1 = 0, h2 = 0;  // 128-bit content hash over decoded raw image bytes
+        size_t raw_len = 0;
+        int nx = 0, ny = 0;
+        uint64_t key = 0;
+        uint64_t last_use = 0;
+        std::vector<float> host_emb;
+    };
+    static constexpr size_t kMaxCacheBytes = size_t(512) << 20;  // 512 MiB host RAM LRU cache
+    std::vector<CachedImage> cache;
+    size_t cache_bytes = 0;
+    uint64_t cache_tick = 0;
+    std::mutex mu;
+    uint32_t pad_id = 0;  // <|image_pad|>
+};
+inline Vision *& vision() {
+    static Vision * v = nullptr;
+    return v;
+}
+
+// Image embeddings of one request: device memory owned here until the job ends.
+struct PreparedImages {
+    std::vector<tqllm::Model::PromptImage> spans;
+    std::shared_ptr<void> mem;
+};
+
+inline bool base64_decode(const std::string & in, size_t from, std::vector<uint8_t> & out) {
+    auto val = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+' || c == '-') return 62;
+        if (c == '/' || c == '_') return 63;
+        return -1;
+    };
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = from; i < in.size(); ++i) {
+        const char c = in[i];
+        if (c == '=' || c == '\n' || c == '\r' || c == ' ') continue;
+        const int v = val(c);
+        if (v < 0) return false;
+        acc = (acc << 6) | uint32_t(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(uint8_t(acc >> bits));
+        }
+    }
+    return true;
+}
+
+// Each <|image_pad|> of the prompt becomes the image's nx * ny placeholders; embeddings land in `images`.
+// room: the engine lends device memory for each encode (expert banks, given back once the images are encoded, also when
+// one fails). Callers pass it only while no step runs: np 1 holds the generation lock, the scheduler (np > 1) prepares
+// image requests on its engine thread. nullptr: the encode takes what is free.
+inline std::string expand_image_urls(const std::vector<std::string> & urls, std::vector<uint32_t> & prompt,
+                                     PreparedImages & images, tqllm::Model * room = nullptr) {
+#if !TQLLM_WITH_CUDA
+    (void) urls; (void) prompt; (void) images; (void) room;
+    return "image input needs a CUDA build of tqserve";
+#else
+    auto * v = vision();
+    if (!v) return "this server has no vision encoder (start tqserve with --mmproj)";
+    std::vector<size_t> pads;
+    for (size_t i = 0; i < prompt.size(); ++i)
+        if (prompt[i] == v->pad_id) pads.push_back(i);
+    if (pads.size() != urls.size()) return "image placeholders in the text do not match the images";
+    struct Enc { int nx, ny; float * d; uint64_t key; };
+    std::vector<Enc> enc;
+    auto owned = std::make_shared<std::vector<float *>>();
+    owned->reserve(urls.size());
+    images.mem = std::shared_ptr<void>(owned.get(), [owned](void *) {
+        for (float * p : *owned) cudaFree(p);
+    });
+    {
+        std::lock_guard<std::mutex> lock(v->mu);
+        struct Lent {  // declared after the lock: the banks come back before another request may encode
+            tqllm::Model * m;
+            int n = 0;
+            ~Lent() { if (n) m->return_device_memory(); }
+        } lent{room};
+        for (const auto & url : urls) {
+            const auto comma = url.find(',');
+            if (url.rfind("data:", 0) != 0 || comma == std::string::npos || url.find(";base64") > comma)
+                return "image_url must be a base64 data: URI";
+            std::vector<uint8_t> bytes;
+            if (!base64_decode(url, comma + 1, bytes))
+                return "cannot decode image: the data: URI is not valid base64";
+
+            // 128-bit dual FNV-1a hash + byte length over decoded image bytes for collision-safe LRU cache lookup.
+            uint64_t h1 = 14695981039346656037ull;
+            uint64_t h2 = 1099511628211ull ^ uint64_t(bytes.size());
+            for (uint8_t b : bytes) {
+                h1 = (h1 ^ uint64_t(b)) * 1099511628211ull;
+                h2 = (h2 ^ uint64_t(b)) * 0x9e3779b97f4a7c15ull;
+                h2 ^= h2 >> 33;
+            }
+            tqllm::VisionEncoder::MakeRoom make_room;
+            if (room) make_room = [&lent](size_t need, size_t extra) { lent.n += lent.m->lend_device_memory(need + extra); };
+
+            auto alloc_dev_emb = [&](size_t emb_bytes) -> float * {
+                float * d = nullptr;
+                if (cudaMalloc(&d, emb_bytes) == cudaSuccess) return d;
+                (void)cudaGetLastError();
+                if (make_room) {
+                    make_room(emb_bytes, size_t(16) << 20);
+                    if (cudaMalloc(&d, emb_bytes) == cudaSuccess) return d;
+                    (void)cudaGetLastError();
+                }
+                return nullptr;
+            };
+
+            Vision::CachedImage * hit = nullptr;
+            for (auto & c : v->cache) {
+                if (c.raw_len == bytes.size() && c.h1 == h1 && c.h2 == h2) {
+                    hit = &c;
+                    break;
+                }
+            }
+            if (hit) {
+                hit->last_use = ++v->cache_tick;
+                const size_t emb_bytes = hit->host_emb.size() * sizeof(float);
+                float * d = alloc_dev_emb(emb_bytes);
+                if (!d) return "out of device memory for image embeddings";
+                owned->push_back(d);
+                if (cudaMemcpyAsync(d, hit->host_emb.data(), emb_bytes, cudaMemcpyHostToDevice, v->stream) != cudaSuccess ||
+                    cudaStreamSynchronize(v->stream) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return "vision encoder failed";
+                }
+                enc.push_back({hit->nx, hit->ny, d, hit->key});
+                continue;
+            }
+
+            std::vector<uint8_t> rgb;
+            int w = 0, h = 0, nx = 0, ny = 0;
+            if (!tqllm::decode_image(bytes.data(), bytes.size(), rgb, w, h)) {
+                // Name what the bytes are, so a WebP or HEIC says so instead of failing silently.
+                const auto format = tqllm::sniff_image_format(bytes.data(), bytes.size());
+                std::string why = std::string("cannot decode image (") + tqllm::image_format_name(format) + ")";
+                if (format == tqllm::ImageFormat::webp || format == tqllm::ImageFormat::heic ||
+                    format == tqllm::ImageFormat::avif)
+                    why += ": this build reads PNG, JPEG, GIF, BMP and TGA; convert the picture first";
+                return why;
+            }
+            const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny, make_room);
+            const size_t n = size_t(nx) * size_t(ny) * size_t(v->enc->embd());
+            const size_t emb_bytes = n * sizeof(float);
+            float * d = alloc_dev_emb(emb_bytes);
+            if (!d) return "out of device memory for image embeddings";
+            owned->push_back(d);
+            if (cudaMemcpyAsync(d, e, emb_bytes, cudaMemcpyDeviceToDevice, v->stream) != cudaSuccess ||
+                cudaStreamSynchronize(v->stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return "vision encoder failed";
+            }
+            const uint64_t key = tqllm::hash_image_rgb(w, h, nx, ny, rgb.data(), rgb.size());
+            if (emb_bytes > 0 && emb_bytes <= Vision::kMaxCacheBytes) {
+                std::vector<float> host_emb(n);
+                if (cudaMemcpyAsync(host_emb.data(), d, emb_bytes, cudaMemcpyDeviceToHost, v->stream) == cudaSuccess &&
+                    cudaStreamSynchronize(v->stream) == cudaSuccess) {
+                    while (!v->cache.empty() && v->cache_bytes + emb_bytes > Vision::kMaxCacheBytes) {
+                        auto oldest = std::min_element(v->cache.begin(), v->cache.end(),
+                            [](const Vision::CachedImage & a, const Vision::CachedImage & b) { return a.last_use < b.last_use; });
+                        v->cache_bytes -= oldest->host_emb.size() * sizeof(float);
+                        v->cache.erase(oldest);
+                    }
+                    v->cache.push_back({h1, h2, bytes.size(), nx, ny, key, ++v->cache_tick, std::move(host_emb)});
+                    v->cache_bytes += emb_bytes;
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+            enc.push_back({nx, ny, d, key});
+        }
+    }
+    std::vector<uint32_t> out;
+    out.reserve(prompt.size());
+    size_t k = 0;
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        if (k < pads.size() && i == pads[k]) {
+            const auto & e = enc[k++];
+            images.spans.push_back({uint32_t(out.size()), e.nx, e.ny, e.d, e.key});
+            out.insert(out.end(), size_t(e.nx) * size_t(e.ny), v->pad_id);
+        } else {
+            out.push_back(prompt[i]);
+        }
+    }
+    prompt = std::move(out);
+    return {};
+#endif
+}
+
+}  // namespace tqserve

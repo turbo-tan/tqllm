@@ -250,6 +250,149 @@ __global__ void moe_combine_rmsnorm_k(const T * __restrict__ routed_lat, const f
 
 }  // namespace
 
+__device__ __forceinline__ void combine_online_argmax(float & vA, int & iA, float & lA,
+                                                      float vB, int iB, float lB) {
+    if (iB < 0) return;
+    if (iA < 0) {
+        vA = vB; iA = iB; lA = lB;
+        return;
+    }
+    if (vB > vA || (vB == vA && iB < iA)) {
+        lA = lA * expf(vA - vB) + lB;
+        vA = vB;
+        iA = iB;
+    } else {
+        lA += lB * expf(vB - vA);
+    }
+}
+
+__global__ void __launch_bounds__(1024) argmax_top1_prob_k(const float * __restrict__ logits, int vocab,
+                                                           int * __restrict__ out_id, float * __restrict__ out_prob) {
+    const int tx = threadIdx.x;
+    const int lane = tx & 31;
+    const int warp = tx >> 5;
+
+    float bv = -INFINITY;
+    int bi = -1;
+    float ls = 0.0f;
+    for (int i = tx; i < vocab; i += 1024) {
+        const float v = logits[i];
+        if (!isfinite(v)) continue;
+        if (bi < 0) {
+            bv = v; bi = i; ls = 1.0f;
+        } else if (v > bv) {
+            ls = ls * expf(bv - v) + 1.0f;
+            bv = v; bi = i;
+        } else {
+            ls += expf(v - bv);
+        }
+    }
+
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        const float ol = __shfl_xor_sync(0xffffffffu, ls, o);
+        combine_online_argmax(bv, bi, ls, ov, oi, ol);
+    }
+
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ float sl[32];
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+        sl[warp] = ls;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        bv = sv[lane];
+        bi = si[lane];
+        ls = sl[lane];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            const float ol = __shfl_xor_sync(0xffffffffu, ls, o);
+            combine_online_argmax(bv, bi, ls, ov, oi, ol);
+        }
+        if (lane == 0) {
+            out_id[0] = bi;
+            out_prob[0] = (bi >= 0 && ls > 0.0f) ? (1.0f / ls) : 0.0f;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(1024) token_softmax_prob_k(const float * __restrict__ logits, int vocab,
+                                                             const int * __restrict__ picked_id, float inv_temp,
+                                                             float * __restrict__ out_prob) {
+    const int tx = threadIdx.x;
+    const int lane = tx & 31;
+    const int warp = tx >> 5;
+
+    float bv = -INFINITY;
+    int bi = -1;
+    float ls = 0.0f;
+    for (int i = tx; i < vocab; i += 1024) {
+        const float raw = logits[i];
+        if (!isfinite(raw)) continue;
+        const float v = raw * inv_temp;
+        if (!isfinite(v)) continue;
+        if (bi < 0) {
+            bv = v; bi = i; ls = 1.0f;
+        } else if (v > bv) {
+            ls = ls * expf(bv - v) + 1.0f;
+            bv = v; bi = i;
+        } else {
+            ls += expf(v - bv);
+        }
+    }
+
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        const float ol = __shfl_xor_sync(0xffffffffu, ls, o);
+        combine_online_argmax(bv, bi, ls, ov, oi, ol);
+    }
+
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ float sl[32];
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+        sl[warp] = ls;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        bv = sv[lane];
+        bi = si[lane];
+        ls = sl[lane];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            const float ol = __shfl_xor_sync(0xffffffffu, ls, o);
+            combine_online_argmax(bv, bi, ls, ov, oi, ol);
+        }
+        if (lane == 0) {
+            const int pid = picked_id[0];
+            float p = 0.0f;
+            if (bi >= 0 && ls > 0.0f && pid >= 0 && pid < vocab) {
+                const float rv = logits[pid];
+                if (isfinite(rv)) {
+                    const float sv_p = rv * inv_temp;
+                    if (isfinite(sv_p)) p = expf(sv_p - bv) / ls;
+                }
+            }
+            out_prob[0] = p;
+        }
+    }
+}
+
 void hc_init_streams(const float * emb, float * streams, int hc_mult, int hidden, int n, cudaStream_t s) {
     if (n <= 0 || hidden <= 0) return;
     const int total = n * hidden;
@@ -274,6 +417,19 @@ void mtp_cat_norms_f32(const float * emb, const float * h, const float * enorm_w
     const int threads = (hidden >= 512) ? 256 : 128;
     mtp_cat_norms_f32_k<<<n, threads, 0, s>>>(emb, h, enorm_w, hnorm_w, out_f32, out_h, hidden, eps, h_first);
     check_launch("mtp_cat_norms_f32");
+}
+
+void argmax_top1_prob(const float * logits, int vocab, int * out_id, float * out_prob, cudaStream_t s) {
+    if (vocab <= 0 || !logits || !out_id || !out_prob) return;
+    argmax_top1_prob_k<<<1, 1024, 0, s>>>(logits, vocab, out_id, out_prob);
+    check_launch("argmax_top1_prob");
+}
+
+void token_softmax_prob(const float * logits, int vocab, const int * picked_id, float inv_temp,
+                        float * out_prob, cudaStream_t s) {
+    if (vocab <= 0 || !logits || !picked_id || !out_prob) return;
+    token_softmax_prob_k<<<1, 1024, 0, s>>>(logits, vocab, picked_id, inv_temp, out_prob);
+    check_launch("token_softmax_prob");
 }
 
 void hc_write_inplace(float * streams, const float * update, const float * mix, const float * w_write,

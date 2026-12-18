@@ -28,9 +28,12 @@
 
 namespace tqllm {
 
-inline constexpr int kNemoChonkChunk = 256;
+inline constexpr int kNemoChonkChunk = 512;
 inline constexpr int kNemoChonkIdxChunk = 32;  // max rows in dsa_idx_scores (caps 400K scratch to 51 MiB)
 inline constexpr int kNemoChonkVerifyMax = 8;
+inline constexpr int kNemoChonkCpuSmallMax = 16;     // decode/verify + small incremental prefill CPU-lane threshold
+inline constexpr int kNemoChonkCpuPfMaxAsg = 1024;   // max concurrent CPU-lane assignments per big prefill chunk
+inline constexpr float kNemoChonkMtpDraftTau = 0.35f;  // adaptive MTP early-stop confidence threshold
 inline constexpr size_t kNemoChonkHostTierChunk = size_t(512) << 20;  // 512 MiB elastic chunks
 inline constexpr size_t kNemoChonkMinDecodeReserve = size_t(384) << 20;
 
@@ -173,6 +176,8 @@ struct NemoChonkMtp {
     float * h_cur = nullptr;           // [hidden] running MTP hidden state across draft steps
     float * h_in = nullptr;            // [kNemoChonkVerifyMax, hidden] staged (h_trunk[0..accepted])
     float * pinned_embed = nullptr;    // [chunk, hidden] dedicated pinned host buffer (avoids trunk DMA race)
+    float * d_draft_prob = nullptr;    // [1] device top-1 / sampled softmax probability for adaptive early-stop
+    float * h_draft_prob = nullptr;    // [1] pinned host staging for draft probability
 
     int kv_pos = 0;                    // committed MTP KV cursor
     bool has_prev_h = false;
@@ -327,7 +332,8 @@ struct NemoChonkCuda final : Engine {
     struct EventFree { void operator()(cudaEvent_t ev) const { cudaEventDestroy(ev); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev, cpu_out_ev;
+    bool cpu_out_pending = false;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
     cudaStream_t s() const { return stream.get(); }
     void synchronize_blocking(const char * what);
@@ -500,7 +506,7 @@ struct NemoChonkCuda final : Engine {
                                     const std::vector<int> & slot_ids, const std::vector<int> & asg_ids,
                                     int topk, int * h_gu, int * h_dn, int * h_slots, int * h_asg,
                                     __nv_bfloat16 * out_b, int dmap_off = 0);
-    bool run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids, bool save_verify);
+    bool run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids, bool save_verify, bool is_prefill);
     void run_moe_routed_experts(const NemoChonkLayer & w, const float * lat_p, int n,
                                 bool is_prefill, bool save_verify, bool overlap_ready);
     void run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify);

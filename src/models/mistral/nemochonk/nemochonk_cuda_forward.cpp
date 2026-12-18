@@ -386,7 +386,8 @@ void NemoChonkCuda::project_2mat_experts_dedup(const Mat & u, const Mat & d, con
     }
 }
 
-bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids, bool save_verify) {
+bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids,
+                                        bool save_verify, bool is_prefill) {
     const int K = cfg.n_expert_used, L = cfg.moe_latent_dim;
     const int total_asg = n * K;
     std::vector<int> raw_miss_ids, uniq_hit_ids;
@@ -400,7 +401,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
     if (raw_miss_ids.empty()) return false;
     std::sort(uniq_hit_ids.begin(), uniq_hit_ids.end());
     const int n_uniq_hits = int(std::unique(uniq_hit_ids.begin(), uniq_hit_ids.end()) - uniq_hit_ids.begin());
-    const int max_prom = std::min(std::min(2, n), std::max(0, bank->slots(mi) - n_uniq_hits));
+    const int max_prom = is_prefill ? 0 : std::min(std::min(2, n), std::max(0, bank->slots(mi) - n_uniq_hits));
 
     std::vector<int> async_prom;
     const auto sync_prom = bank->plan_cpu_lane_promotions(
@@ -507,6 +508,10 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
             cpu_out_asg.push_back(miss_asg[i]);
         }
         if (!cpu_asgs.empty()) {
+            if (cpu_out_pending && cpu_out_ev) {
+                nemochonk_check(cudaEventSynchronize(cpu_out_ev.get()), "waiting for prior CPU-lane output upload");
+                cpu_out_pending = false;
+            }
             const size_t x_elems = size_t(n) * size_t(L);
             if (cpu_x_f32.size() < x_elems) cpu_x_f32.resize(x_elems);
             HostTierCpuExec::f16_to_f32(reinterpret_cast<const uint16_t *>(pinned_cpu_x), cpu_x_f32.data(), x_elems);
@@ -534,10 +539,14 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
                                         cudaMemcpyHostToDevice, s()), "uploading CPU expert outputs");
         nemochonk_check(cudaMemcpyAsync(cpu_asg_dev_ids, pinned_cpu_asg, size_t(nc) * sizeof(int),
                                         cudaMemcpyHostToDevice, s()), "uploading CPU asg IDs");
+        if (cpu_out_ev) {
+            nemochonk_check(cudaEventRecord(cpu_out_ev.get(), s()), "recording CPU-lane output upload event");
+            cpu_out_pending = true;
+        }
         nemochonk_cuda::scatter_rows_bf16(cpu_out_dev_b, cpu_asg_dev_ids, expert_down_b, nc, L, s());
     }
 
-    if (!async_prom.empty() && bank->can_promote_async(mi)) {
+    if (!is_prefill && !async_prom.empty() && bank->can_promote_async(mi)) {
         (void)bank->promote_async(mi, async_prom, save_verify);
     }
     return true;
@@ -549,7 +558,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
     const int E = cfg.n_expert, K = cfg.n_expert_used;
     const int mi = w.moe_idx;
     const bool unbanked = (w.float_experts[0].p != nullptr);
-    const bool use_cpu = !unbanked && !is_prefill && n <= kNemoChonkVerifyMax && bank != nullptr &&
+    const bool use_cpu = !unbanked && n <= kNemoChonkCpuSmallMax && bank != nullptr &&
                          cpu_lane_active(mi) && bank->bank_ready(mi);
     const bool lu_h = mat_wants_half(w.latent_up, n);
 
@@ -577,7 +586,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
             verify_pending.moe_routes[size_t(mi)] = host_ids;
         }
 
-        const bool handled = use_cpu && run_cpu_lane_misses(mi, n, host_ids, save_verify);
+        const bool handled = use_cpu && run_cpu_lane_misses(mi, n, host_ids, save_verify, is_prefill);
         if (!handled) {
             if (n == 1 && !save_verify) {
                 const auto slots = is_prefill
@@ -636,10 +645,102 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         if (ready && bank->resident(mi, e)) res_uniq.push_back(e);
                         else cold_uniq.push_back(e);
                     }
+
+                    // Stream cold prefill experts through the ARC-Heat scan window so long prefills do not evict
+                    // hot decode experts from VRAM, and keep scan_bypass active whenever host_tier_partial_ram is set.
+                    const int scan_slots = ExpertHeatPolicy::scan_slots_for(bank_cap);
+                    const bool protect_vram = ready && scan_slots >= 2;
+                    const bool protect_scan = protect_vram || host_tier_partial_ram;
+                    int cold_wave = protect_vram ? std::min(wave_slots, scan_slots) : wave_slots;
+                    if (!protect_scan && host_tier_enabled_in_bank && host_tier) {
+                        cold_wave = std::min(cold_wave, std::max(K, host_tier->class_active_blocks(mi)));
+                    }
+
+                    // Concurrent CPU-lane prefill: offload the lightest RAM-resident cold experts asynchronously
+                    // onto the CPU worker pool while the GPU executes VRAM-resident + heavy cold waves in parallel.
+                    struct AsyncCpuPrefillGuard {
+                        HostTierCpuExec * exec = nullptr;
+                        MixedExpertCache * cache = nullptr;
+                        int layer = -1;
+                        std::vector<int> ext_blocks;
+                        ~AsyncCpuPrefillGuard() {
+                            if (exec && exec->async_active()) {
+                                try { exec->wait_async(); } catch (...) {}
+                            }
+                            if (cache && !ext_blocks.empty()) {
+                                try { cache->unpin_host_tier_ext(layer, ext_blocks); } catch (...) {}
+                            }
+                        }
+                    } async_cpu_guard;
+
+                    std::vector<int> gpu_cold_uniq = cold_uniq;
+                    std::vector<int> cpu_pf_out_asg;
+                    if (overlap_ready && ready && cpu_lane_active(mi) && !cold_uniq.empty() &&
+                        pinned_cpu_x && pinned_cpu_out && pinned_cpu_asg && cpu_out_dev_b && cpu_asg_dev_ids) {
+                        std::vector<std::vector<int>> buckets(static_cast<size_t>(E));
+                        for (int a = 0; a < total_asg; ++a) {
+                            const int e = host_ids[size_t(a)];
+                            if (e >= 0 && e < E && !bank->resident(mi, e)) buckets[size_t(e)].push_back(a);
+                        }
+                        std::vector<int> by_load = cold_uniq;
+                        std::sort(by_load.begin(), by_load.end(), [&](int a, int b) {
+                            return buckets[size_t(a)].size() < buckets[size_t(b)].size();
+                        });
+                        const int active_blocks = host_tier->class_active_blocks(mi);
+                        const int pin_budget = std::max(0, active_blocks - std::max(cold_wave, K));
+                        const size_t max_cpu_exp = std::min<size_t>(by_load.size() / 3u, size_t(pin_budget));
+                        std::vector<int> cpu_cand;
+                        cpu_cand.reserve(max_cpu_exp);
+                        size_t planned_asg = 0;
+                        for (int e : by_load) {
+                            if (cpu_cand.size() >= max_cpu_exp) break;
+                            const size_t cnt = buckets[size_t(e)].size();
+                            if (cnt == 0 || cnt > 16u || planned_asg + cnt > size_t(kNemoChonkCpuPfMaxAsg)) break;
+                            cpu_cand.push_back(e);
+                            planned_asg += cnt;
+                        }
+                        if (!cpu_cand.empty()) {
+                            std::vector<const char *> cpu_ptrs;
+                            bank->pin_host_tier_ram_hits_ext(mi, cpu_cand, cpu_ptrs, async_cpu_guard.ext_blocks);
+                            async_cpu_guard.cache = bank.get();
+                            async_cpu_guard.layer = mi;
+
+                            std::vector<uint8_t> on_cpu(size_t(E), 0);
+                            std::vector<HostTierCpuAssignment> cpu_asgs;
+                            cpu_asgs.reserve(planned_asg);
+                            cpu_pf_out_asg.reserve(planned_asg);
+                            for (size_t i = 0; i < cpu_cand.size(); ++i) {
+                                if (i >= cpu_ptrs.size() || !cpu_ptrs[i]) continue;
+                                const int e = cpu_cand[i];
+                                on_cpu[size_t(e)] = 1;
+                                for (int a : buckets[size_t(e)]) {
+                                    cpu_asgs.push_back({a / K, int(cpu_asgs.size()), e, cpu_ptrs[i]});
+                                    cpu_pf_out_asg.push_back(a);
+                                }
+                            }
+                            if (!cpu_asgs.empty()) {
+                                gpu_cold_uniq.clear();
+                                gpu_cold_uniq.reserve(cold_uniq.size());
+                                for (int e : cold_uniq) {
+                                    if (!on_cpu[size_t(e)]) gpu_cold_uniq.push_back(e);
+                                }
+                                if (cpu_out_pending && cpu_out_ev) {
+                                    nemochonk_check(cudaEventSynchronize(cpu_out_ev.get()),
+                                                    "waiting for prior CPU-lane output upload");
+                                    cpu_out_pending = false;
+                                }
+                                async_cpu_guard.exec = cpu_exec.get();
+                                cpu_exec->start_async_f16(moe_cpu_desc[size_t(mi)],
+                                                          reinterpret_cast<const uint16_t *>(pinned_cpu_x), n,
+                                                          std::move(cpu_asgs), pinned_cpu_out);
+                            }
+                        }
+                    }
+
                     auto run_expert_lot = [&](const std::vector<int> & lot_experts, bool need_sync_before,
-                                              bool protect_scan) -> bool {
+                                              bool protect) -> bool {
                         if (lot_experts.empty()) return true;
-                        const auto lot_slots = bank->prepare_prefill_lot(mi, lot_experts, 0, protect_scan);
+                        const auto lot_slots = bank->prepare_prefill_lot(mi, lot_experts, 0, protect);
                         bank->wait_misses();
                         const Mat u = bank->up(), d = bank->down();
                         if (!u.fmt || !d.fmt ||
@@ -660,21 +761,33 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         if (!run_expert_lot(res_uniq, false, false)) did_res_first = false;
                         else ran_any = true;
                     }
-                    // Stream cold prefill experts through the ARC-Heat scan window so long prefills do not evict
-                    // hot decode experts from VRAM, and keep scan_bypass active whenever host_tier_partial_ram is set.
-                    const int scan_slots = ExpertHeatPolicy::scan_slots_for(bank_cap);
-                    const bool protect_vram = ready && scan_slots >= 2;
-                    const bool protect_scan = protect_vram || host_tier_partial_ram;
-                    int cold_wave = protect_vram ? std::min(wave_slots, scan_slots) : wave_slots;
-                    if (!protect_scan && host_tier_enabled_in_bank && host_tier) {
-                        cold_wave = std::min(cold_wave, std::max(K, host_tier->class_active_blocks(mi)));
-                    }
-                    for (size_t off = 0; did_res_first && off < cold_uniq.size(); off += size_t(cold_wave)) {
-                        const size_t cnt = std::min(size_t(cold_wave), cold_uniq.size() - off);
-                        std::vector<int> batch(cold_uniq.begin() + ptrdiff_t(off),
-                                               cold_uniq.begin() + ptrdiff_t(off + cnt));
+                    const int avail_blocks = host_tier_enabled_in_bank && host_tier
+                        ? std::max(K, host_tier->class_active_blocks(mi) - int(async_cpu_guard.ext_blocks.size()))
+                        : cold_wave;
+                    const int eff_cold_wave = std::max(1, std::min(cold_wave, avail_blocks));
+                    for (size_t off = 0; did_res_first && off < gpu_cold_uniq.size(); off += size_t(eff_cold_wave)) {
+                        const size_t cnt = std::min(size_t(eff_cold_wave), gpu_cold_uniq.size() - off);
+                        std::vector<int> batch(gpu_cold_uniq.begin() + ptrdiff_t(off),
+                                               gpu_cold_uniq.begin() + ptrdiff_t(off + cnt));
                         if (!run_expert_lot(batch, ran_any, protect_scan)) did_res_first = false;
                         else ran_any = true;
+                    }
+                    if (!cpu_pf_out_asg.empty()) {
+                        cpu_exec->wait_async();
+                        if (did_res_first) {
+                            const int nc = int(cpu_pf_out_asg.size());
+                            std::copy_n(cpu_pf_out_asg.data(), nc, pinned_cpu_asg);
+                            nemochonk_check(cudaMemcpyAsync(cpu_out_dev_b, pinned_cpu_out,
+                                                            size_t(nc) * size_t(L) * sizeof(__nv_bfloat16),
+                                                            cudaMemcpyHostToDevice, s()), "uploading CPU prefill outputs");
+                            nemochonk_check(cudaMemcpyAsync(cpu_asg_dev_ids, pinned_cpu_asg, size_t(nc) * sizeof(int),
+                                                            cudaMemcpyHostToDevice, s()), "uploading CPU prefill asg IDs");
+                            if (cpu_out_ev) {
+                                nemochonk_check(cudaEventRecord(cpu_out_ev.get(), s()), "recording CPU prefill upload event");
+                                cpu_out_pending = true;
+                            }
+                            nemochonk_cuda::scatter_rows_bf16(cpu_out_dev_b, cpu_asg_dev_ids, expert_down_b, nc, L, s());
+                        }
                     }
                 }
 
@@ -724,15 +837,15 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
     project(w.latent_up, routed_norm_buf, lu_h ? input_half : nullptr, routed_out_buf, n);
 }
 
-// Unified Shortcut-MoE block (decode n == 1, verify n = 2..8, and chunked prefill n = 1..256).
+// Unified Shortcut-MoE block (decode n == 1, verify n = 2..8, and chunked prefill n = 1..512).
 void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify) {
     const int H = cfg.hidden, L = cfg.moe_latent_dim;
     const int E = cfg.n_expert, K = cfg.n_expert_used;
     const int mi = w.moe_idx;
     const bool unbanked = (w.float_experts[0].p != nullptr);
     const bool overlap_ready = !unbanked && bank != nullptr;
-    const bool use_cpu = overlap_ready && !is_prefill && n <= kNemoChonkVerifyMax &&
-                         cpu_lane_active(mi) && bank->bank_ready(mi);
+    const bool use_cpu = overlap_ready && cpu_lane_active(mi) && bank->bank_ready(mi) &&
+                         (n <= kNemoChonkCpuSmallMax || (is_prefill && bank->slots(mi) < E));
 
     // 1. Pre-mixer shortcut readout + router + latent_down (MUST read streams_buf before mixer writes it!)
     const bool sc_h = w.moe_pre_fused.p ? mat_wants_half(w.moe_pre_fused, n)
@@ -829,8 +942,8 @@ void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int
     // 2. Pre-attention Shortcut-MoE readout + router + latent_down from mtp.x_buf
     const bool unbanked = (mw.float_experts[0].p != nullptr);
     const bool overlap_ready = !unbanked && bank != nullptr;
-    const bool use_cpu = overlap_ready && !is_prefill && n <= kNemoChonkVerifyMax &&
-                         cpu_lane_active(mw.moe_idx) && bank->bank_ready(mw.moe_idx);
+    const bool use_cpu = overlap_ready && cpu_lane_active(mw.moe_idx) && bank->bank_ready(mw.moe_idx) &&
+                         (n <= kNemoChonkCpuSmallMax || (is_prefill && bank->slots(mw.moe_idx) < E));
     const bool sc_h = mw.moe_pre_fused.p ? mat_wants_half(mw.moe_pre_fused, n)
                                          : (mat_wants_half(mw.router, n) || mat_wants_half(mw.latent_down, n));
     common::rmsnorm(mtp.x_buf, mw.ffn_pre_exp_norm, shortcut_buf, sc_h ? input_half : nullptr, H, cfg.rms_eps, s(), n);
@@ -984,21 +1097,41 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
             }
             return recent;
         };
-        auto pick_draft = [&](uint32_t tok_pos, const std::vector<uint32_t> & drafted) -> uint32_t {
+        auto pick_draft = [&](uint32_t tok_pos, const std::vector<uint32_t> & drafted,
+                              bool want_prob, float & out_prob) -> uint32_t {
+            out_prob = 1.0f;
+            const bool do_prob = want_prob && mtp.d_draft_prob && mtp.h_draft_prob;
             if (!use_sampling) {
-                common::argmax_finite_rows(scores, cfg.vocab, 1, next_token, s());
-                nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, sizeof(int),
-                                                cudaMemcpyDeviceToHost, s()), "reading MTP argmax draft");
-                synchronize();
+                if (do_prob) {
+                    nemochonk_cuda::argmax_top1_prob(scores, cfg.vocab, next_token, mtp.d_draft_prob, s());
+                    nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, sizeof(int),
+                                                    cudaMemcpyDeviceToHost, s()), "reading MTP argmax draft");
+                    nemochonk_check(cudaMemcpyAsync(mtp.h_draft_prob, mtp.d_draft_prob, sizeof(float),
+                                                    cudaMemcpyDeviceToHost, s()), "reading MTP draft prob");
+                    synchronize();
+                    out_prob = *mtp.h_draft_prob;
+                } else {
+                    common::argmax_finite_rows(scores, cfg.vocab, 1, next_token, s());
+                    nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, sizeof(int),
+                                                    cudaMemcpyDeviceToHost, s()), "reading MTP argmax draft");
+                    synchronize();
+                }
                 return (pinned_next_tokens[0] >= 0 && pinned_next_tokens[0] < cfg.vocab) ? uint32_t(pinned_next_tokens[0]) : 0u;
             }
             if (use_gpu_gumbel) {
                 if (!gumbel_sampler) gumbel_sampler = std::make_unique<GumbelGpuSampler>();
                 const auto recent = build_recent(drafted);
                 gumbel_sampler->sample_rows(scores, cfg.vocab, 1, samp, &tok_pos, recent, nullptr, next_token, s());
+                if (do_prob) {
+                    nemochonk_cuda::token_softmax_prob(scores, cfg.vocab, next_token,
+                                                       1.0f / samp.temperature, mtp.d_draft_prob, s());
+                    nemochonk_check(cudaMemcpyAsync(mtp.h_draft_prob, mtp.d_draft_prob, sizeof(float),
+                                                    cudaMemcpyDeviceToHost, s()), "reading MTP sampled prob");
+                }
                 nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, sizeof(int),
                                                 cudaMemcpyDeviceToHost, s()), "reading MTP gumbel draft");
                 synchronize();
+                if (do_prob) out_prob = *mtp.h_draft_prob;
                 return (pinned_next_tokens[0] >= 0 && pinned_next_tokens[0] < cfg.vocab) ? uint32_t(pinned_next_tokens[0]) : 0u;
             }
             host_logits.resize(size_t(cfg.vocab));
@@ -1007,7 +1140,18 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
             synchronize();
             if (!mask_nonfinite_logits(host_logits.data(), cfg.vocab)) return 0u;
             const auto recent = build_recent(drafted);
-            return sample_reference(host_logits.data(), cfg.vocab, samp, recent, gumbel_key(samp.seed, tok_pos));
+            const uint32_t tok = sample_reference(host_logits.data(), cfg.vocab, samp, recent, gumbel_key(samp.seed, tok_pos));
+            if (want_prob && samp.temperature > 0.0f) {
+                const float inv_t = 1.0f / samp.temperature;
+                float m = -INFINITY;
+                for (float v : host_logits) if (std::isfinite(v)) m = std::max(m, v * inv_t);
+                double denom = 0.0;
+                for (float v : host_logits) if (std::isfinite(v)) denom += std::exp(double(v * inv_t - m));
+                if (denom > 0.0 && tok < uint32_t(cfg.vocab) && std::isfinite(host_logits[tok])) {
+                    out_prob = float(std::exp(double(host_logits[tok] * inv_t - m)) / denom);
+                }
+            }
+            return tok;
         };
 
         std::vector<uint32_t> drafted;
@@ -1026,17 +1170,20 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
                           mtp.h_cur, /*compute_logits=*/true);
             mtp.kv_pos += bn;
             mtp.pending_toks.clear();
-            drafted.push_back(pick_draft(position + 1u, {}));
+            const bool adaptive_tau = !spec_draft_explicit;
+            float prob = 1.0f;
+            drafted.push_back(pick_draft(position + 1u, {}, adaptive_tau && count > 1, prob));
 
             // Steps d = 1 .. count - 1: autoregressive MTP rollout (speculative KV positions overwritten next step)
             for (int d = 1; d < count; ++d) {
+                if (adaptive_tau && prob < kNemoChonkMtpDraftTau) break;
                 const uint32_t prev_tok = drafted.back();
                 if (!ignore_eos && prev_tok == eos()) break;
                 const int tmp_kv = mtp.kv_pos + (d - 1);
                 if (tmp_kv >= int(capacity)) break;
                 run_mtp_layer(mtp.h_cur, &prev_tok, tmp_kv, 1, /*is_prefill=*/false,
                               mtp.h_cur, /*compute_logits=*/true);
-                drafted.push_back(pick_draft(position + 1u + uint32_t(d), drafted));
+                drafted.push_back(pick_draft(position + 1u + uint32_t(d), drafted, adaptive_tau && (d + 1 < count), prob));
             }
         }
         if (cpu_exec) cpu_exec->park();

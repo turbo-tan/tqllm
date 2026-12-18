@@ -42,6 +42,7 @@ struct TextEngine final : tqllm::Engine {
 struct FailingImage final : tqllm::VisionEncoder {
     bool during_encode;
     bool attach;
+    int encode_calls = 0;
     float * embedding = nullptr;
     FailingImage(bool during_encode, bool attach) : during_encode(during_encode), attach(attach) {}
     ~FailingImage() override { if (embedding) cudaFree(embedding); }
@@ -52,9 +53,15 @@ struct FailingImage final : tqllm::VisionEncoder {
     size_t encode_bytes(const tqllm::VisionImage &) const override { return 0; }
     const float * encode(const tqllm::VisionImage &, int & nx, int & ny, const MakeRoom &) override {
         vision_entered = true;
+        ++encode_calls;
         if (attach) {
-            if (cudaMalloc(&embedding, size_t(embd()) * sizeof(float)) != cudaSuccess)
-                throw std::runtime_error("fixture could not allocate an embedding");
+            if (!embedding) {
+                if (cudaMalloc(&embedding, size_t(embd()) * sizeof(float)) != cudaSuccess)
+                    throw std::runtime_error("fixture could not allocate an embedding");
+                std::vector<float> vals(size_t(embd()), 1.25f);
+                if (cudaMemcpy(embedding, vals.data(), vals.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+                    throw std::runtime_error("fixture could not initialize embedding");
+            }
             nx = ny = 1;
             return embedding;
         }
@@ -75,6 +82,32 @@ struct FailingImage final : tqllm::VisionEncoder {
 int main(int argc, char ** argv) try {
     if (argc != 2) throw std::runtime_error("expected a vision failure mode");
     const std::string mode = argv[1];
+    if (mode == "cache") {
+        tqserve::Vision vision;
+        auto * enc_raw = new FailingImage(false, true);
+        vision.enc.reset(enc_raw);
+        vision.pad_id = 2;
+        tqserve::vision() = &vision;
+
+        tqserve::ChatRequest image;
+        image.images = {"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"};
+        std::vector<uint32_t> p1 = {1, 2, 3}, p2 = {1, 2, 3};
+        tqserve::PreparedImages im1, im2;
+        const std::string e1 = tqserve::expand_images(image, p1, im1, nullptr);
+        const std::string e2 = tqserve::expand_images(image, p2, im2, nullptr);
+        if (!e1.empty() || !e2.empty()) throw std::runtime_error("expand_images failed: " + e1 + " / " + e2);
+        if (enc_raw->encode_calls != 1)
+            throw std::runtime_error("expected 1 encode call on repeated image, got " + std::to_string(enc_raw->encode_calls));
+        if (im1.spans.size() != 1 || im2.spans.size() != 1 || im1.spans[0].key != im2.spans[0].key)
+            throw std::runtime_error("cached image span/key mismatch");
+        std::vector<float> h1(256), h2(256);
+        if (cudaMemcpy(h1.data(), im1.spans[0].emb, 256 * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(h2.data(), im2.spans[0].emb, 256 * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+            throw std::runtime_error("failed reading cached embeddings");
+        if (h1 != h2 || h1[0] != 1.25f) throw std::runtime_error("cached image embeddings differ");
+        std::puts("PASS: repeated vision image hits host-RAM embedding cache (1 encode call)");
+        return 0;
+    }
     const bool attach = mode == "attach" || mode == "attach-stream";
     const bool stream = mode == "direct-stream" || mode == "attach-stream";
     const bool direct = mode == "direct" || stream || attach;

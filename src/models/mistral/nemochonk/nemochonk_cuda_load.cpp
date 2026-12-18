@@ -142,6 +142,7 @@ bool NemoChonkCuda::drain_streams() noexcept {
     const auto miss_err = bank_miss_stream ? cudaStreamSynchronize(bank_miss_stream)
                                            : (miss_stream ? cudaStreamSynchronize(miss_stream.get()) : cudaSuccess);
     const bool drip_ok = bank ? bank->quiesce_drip_noexcept() : true;
+    cpu_out_pending = false;
     return main_err == cudaSuccess && miss_err == cudaSuccess && drip_ok;
 }
 
@@ -227,6 +228,9 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     nemochonk_check(cudaEventCreateWithFlags(&sev, cudaEventBlockingSync | cudaEventDisableTiming),
                     "creating blocking sync CUDA event");
     sync_ev.reset(sev);
+    cudaEvent_t cev = nullptr;
+    nemochonk_check(cudaEventCreateWithFlags(&cev, cudaEventDisableTiming), "creating CPU-lane output CUDA event");
+    cpu_out_ev.reset(cev);
 
     cublasHandle_t new_blas = nullptr;
     const cublasStatus_t blas_st = cublasCreate(&new_blas);
@@ -682,8 +686,8 @@ void NemoChonkCuda::allocate_state() {
         if (any_moe_fused) moe_pre_out = alloc<float>(C * (E + L));
         moe_slot_counts = alloc<int>(E);
         moe_slot_groups = alloc<int>(E * C);
-        const size_t max_ver_asg = size_t(kNemoChonkVerifyMax) * K;
-        const size_t dmap_elems = max_ver_asg * size_t(tqllm_cuda::kDedupStride);
+        const size_t max_small_asg = size_t(kNemoChonkCpuSmallMax) * K;
+        const size_t dmap_elems = max_small_asg * size_t(tqllm_cuda::kDedupStride);
         dmap_gu = alloc<int>(dmap_elems);
         dmap_dn = alloc<int>(dmap_elems);
         expert_lat_h = alloc<__half>(C * L);
@@ -693,8 +697,8 @@ void NemoChonkCuda::allocate_state() {
         expert_down_b = alloc<__nv_bfloat16>(C * K * L);
         expert_tmp_b = alloc<__nv_bfloat16>(K * L);
         pinned_experts = alloc_host<int>(C * K);
-        pinned_slots = alloc_host<int>(std::max(C * K, max_ver_asg));
-        pinned_asg = alloc_host<int>(max_ver_asg);
+        pinned_slots = alloc_host<int>(std::max(C * K, max_small_asg));
+        pinned_asg = alloc_host<int>(max_small_asg);
         pinned_dmap_gu = alloc_host<int>(dmap_elems);
         pinned_dmap_dn = alloc_host<int>(dmap_elems);
     }
@@ -707,6 +711,8 @@ void NemoChonkCuda::allocate_state() {
         mtp.h_cur = alloc<float>(H);
         mtp.h_in = alloc<float>(size_t(kNemoChonkVerifyMax) * H);
         mtp.pinned_embed = alloc_host<float>(C * H);
+        mtp.d_draft_prob = alloc<float>(1);
+        mtp.h_draft_prob = alloc_host<float>(1);
     }
     if (lo == 0) {
         pinned_embed = alloc_host<float>(C * H);
@@ -993,8 +999,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             ht_plan.want_bytes = 0;
             ht_plan.vram_overhead = 0;
         } else if (HostTierCpuExec::default_threads() > 0) {
-            const size_t max_tok = size_t(std::min(chunk, kNemoChonkVerifyMax));
-            const size_t max_asg = max_tok * size_t(cfg.n_expert_used);
+            const size_t small_asg = size_t(std::min(chunk, kNemoChonkCpuSmallMax)) * size_t(cfg.n_expert_used);
+            const size_t max_asg = std::max(small_asg, size_t(kNemoChonkCpuPfMaxAsg));
             cpu_lane_dev_vram = max_asg * (size_t(cfg.moe_latent_dim) * sizeof(__nv_bfloat16) + sizeof(int));
         }
     }
@@ -1121,15 +1127,15 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             }
         }
         if (n_cpu > 0) {
-            const size_t max_tok = size_t(std::min(chunk, kNemoChonkVerifyMax));
-            const size_t max_asg = max_tok * size_t(cfg.n_expert_used);
+            const size_t small_tok = size_t(std::min(chunk, kNemoChonkCpuSmallMax));
+            const size_t max_asg = std::max(small_tok * size_t(cfg.n_expert_used), size_t(kNemoChonkCpuPfMaxAsg));
             const size_t L = size_t(cfg.moe_latent_dim);
-            pinned_cpu_x = alloc_host<__half>(max_tok * L);
+            pinned_cpu_x = alloc_host<__half>(size_t(chunk) * L);
             pinned_cpu_out = alloc_host<uint16_t>(max_asg * L);
             pinned_cpu_asg = alloc_host<int>(max_asg);
             cpu_out_dev_b = alloc<__nv_bfloat16>(max_asg * L);
             cpu_asg_dev_ids = alloc<int>(max_asg);
-            cpu_x_f32.resize(max_tok * L);
+            cpu_x_f32.resize(small_tok * L);
             cpu_exec = std::make_unique<HostTierCpuExec>(cfg.moe_latent_dim, cfg.ff_exp_default, cpu_threads);
         }
     }

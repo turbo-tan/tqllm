@@ -16,6 +16,7 @@
 #include "readouts.hpp"
 #include "tool_opener.hpp"
 #include "reply_text.hpp"
+#include "vision_expand.hpp"
 
 #if TQLLM_WITH_CUDA
 #include <cuda_runtime.h>
@@ -999,127 +1000,9 @@ inline void resolve_thinking_budget(ChatRequest & parsed, int32_t server_budget,
                                  serve_options().think_open, serve_options().think_close, close_open_thinking);
 }
 
-// Server-wide vision encoder (--mmproj); requests encode under the mutex (the encoder reuses its buffers).
-struct Vision {
-#if TQLLM_WITH_CUDA
-    std::unique_ptr<tqllm::VisionEncoder> enc;
-    cudaStream_t stream = nullptr;
-#endif
-    std::mutex mu;
-    uint32_t pad_id = 0;  // <|image_pad|>
-};
-inline Vision *& vision() {
-    static Vision * v = nullptr;
-    return v;
-}
-
-// Image embeddings of one request: device memory owned here until the job ends.
-struct PreparedImages {
-    std::vector<tqllm::Model::PromptImage> spans;
-    std::shared_ptr<void> mem;
-};
-
-inline bool base64_decode(const std::string & in, size_t from, std::vector<uint8_t> & out) {
-    auto val = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+' || c == '-') return 62;
-        if (c == '/' || c == '_') return 63;
-        return -1;
-    };
-    uint32_t acc = 0;
-    int bits = 0;
-    for (size_t i = from; i < in.size(); ++i) {
-        const char c = in[i];
-        if (c == '=' || c == '\n' || c == '\r' || c == ' ') continue;
-        const int v = val(c);
-        if (v < 0) return false;
-        acc = (acc << 6) | uint32_t(v);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back(uint8_t(acc >> bits));
-        }
-    }
-    return true;
-}
-
-// Each <|image_pad|> of the prompt becomes the image's nx * ny placeholders; embeddings land in `images`.
-// room: the engine lends device memory for each encode (expert banks, given back once the images are encoded, also when
-// one fails). Callers pass it only while no step runs: np 1 holds the generation lock, the scheduler (np > 1) prepares
-// image requests on its engine thread. nullptr: the encode takes what is free.
 inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> & prompt, PreparedImages & images,
                                  tqllm::Model * room = nullptr) {
-#if !TQLLM_WITH_CUDA
-    (void) req; (void) prompt; (void) images; (void) room;
-    return "image input needs a CUDA build of tqserve";
-#else
-    auto * v = vision();
-    if (!v) return "this server has no vision encoder (start tqserve with --mmproj)";
-    std::vector<size_t> pads;
-    for (size_t i = 0; i < prompt.size(); ++i)
-        if (prompt[i] == v->pad_id) pads.push_back(i);
-    if (pads.size() != req.images.size()) return "image placeholders in the text do not match the images";
-    struct Enc { int nx, ny; float * d; uint64_t key; };
-    std::vector<Enc> enc;
-    auto owned = std::make_shared<std::vector<float *>>();
-    owned->reserve(req.images.size());
-    images.mem = std::shared_ptr<void>(owned.get(), [owned](void *) {
-        for (float * p : *owned) cudaFree(p);
-    });
-    {
-        std::lock_guard<std::mutex> lock(v->mu);
-        struct Lent {  // declared after the lock: the banks come back before another request may encode
-            tqllm::Model * m;
-            int n = 0;
-            ~Lent() { if (n) m->return_device_memory(); }
-        } lent{room};
-        for (const auto & url : req.images) {
-            const auto comma = url.find(',');
-            if (url.rfind("data:", 0) != 0 || comma == std::string::npos || url.find(";base64") > comma)
-                return "image_url must be a base64 data: URI";
-            std::vector<uint8_t> bytes, rgb;
-            int w = 0, h = 0, nx = 0, ny = 0;
-            if (!base64_decode(url, comma + 1, bytes))
-                return "cannot decode image: the data: URI is not valid base64";
-            if (!tqllm::decode_image(bytes.data(), bytes.size(), rgb, w, h)) {
-                // Name what the bytes are, so a WebP or HEIC says so instead of failing silently.
-                const auto format = tqllm::sniff_image_format(bytes.data(), bytes.size());
-                std::string why = std::string("cannot decode image (") + tqllm::image_format_name(format) + ")";
-                if (format == tqllm::ImageFormat::webp || format == tqllm::ImageFormat::heic ||
-                    format == tqllm::ImageFormat::avif)
-                    why += ": this build reads PNG, JPEG, GIF, BMP and TGA; convert the picture first";
-                return why;
-            }
-            tqllm::VisionEncoder::MakeRoom make_room;
-            if (room) make_room = [&lent](size_t need, size_t extra) { lent.n += lent.m->lend_device_memory(need + extra); };
-            const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny, make_room);
-            const size_t n = size_t(nx) * size_t(ny) * size_t(v->enc->embd());
-            float * d = nullptr;
-            if (cudaMalloc(&d, n * sizeof(float)) != cudaSuccess) return "out of device memory for image embeddings";
-            owned->push_back(d);
-            if (cudaMemcpyAsync(d, e, n * sizeof(float), cudaMemcpyDeviceToDevice, v->stream) != cudaSuccess ||
-                cudaStreamSynchronize(v->stream) != cudaSuccess) return "vision encoder failed";
-            const uint64_t key = tqllm::hash_image_rgb(w, h, nx, ny, rgb.data(), rgb.size());
-            enc.push_back({nx, ny, d, key});
-        }
-    }
-    std::vector<uint32_t> out;
-    out.reserve(prompt.size());
-    size_t k = 0;
-    for (size_t i = 0; i < prompt.size(); ++i) {
-        if (k < pads.size() && i == pads[k]) {
-            const auto & e = enc[k++];
-            images.spans.push_back({uint32_t(out.size()), e.nx, e.ny, e.d, e.key});
-            out.insert(out.end(), size_t(e.nx) * size_t(e.ny), v->pad_id);
-        } else {
-            out.push_back(prompt[i]);
-        }
-    }
-    prompt = std::move(out);
-    return {};
-#endif
+    return expand_image_urls(req.images, prompt, images, room);
 }
 
 // Tokenizes the prompt and sets the generation budget; result.error is set when the request cannot run.

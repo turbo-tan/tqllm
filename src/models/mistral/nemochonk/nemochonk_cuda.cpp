@@ -760,8 +760,12 @@ bool NemoChonkCuda::spec_advance() {
             const int d_used = int(draft.size());
             if (accepted == d_used && d_used == mtp_cur_depth) {
                 mtp_cur_depth = std::min(spec_draft_limit, mtp_cur_depth + 1);
+            } else if (accepted == 0 && spec_reject_streak >= 2) {
+                mtp_cur_depth = std::max(1, mtp_cur_depth - 1);
             } else if (accepted + 2 <= d_used) {
                 mtp_cur_depth = std::max(2, mtp_cur_depth - 1);
+            } else if (mtp_cur_depth < 2 && accepted >= 1) {
+                mtp_cur_depth = 2;
             }
         }
 

@@ -25,6 +25,13 @@ void hc_read_rmsnorm(const float * streams, const float * w_read, const float * 
 void mtp_cat_norms_f32(const float * emb, const float * h, const float * enorm_w, const float * hnorm_w,
                        float * out_f32, __half * out_h, int hidden, float eps, bool h_first, int n, cudaStream_t s);
 
+// Single-pass online softmax + argmax over `logits[vocab]` (skips non-finite values, lowest-index tie-break).
+void argmax_top1_prob(const float * logits, int vocab, int * out_id, float * out_prob, cudaStream_t s);
+
+// Single-pass softmax probability of `picked_id[0]` at temperature `1 / inv_temp` over `logits[vocab]`.
+void token_softmax_prob(const float * logits, int vocab, const int * picked_id, float inv_temp,
+                        float * out_prob, cudaStream_t s);
+
 // In-place 3-stream wide-residual write:
 //   streams_new[t, s, d] = sum_{k=0..2} mix[s * 3 + k] * streams[t, k, d] + w_write[s] * update[t, d]
 void hc_write_inplace(float * streams, const float * update, const float * mix, const float * w_write,
