@@ -2,7 +2,7 @@
 
 [Supported models](../SUPPORTED.md) / [Documentation](../README.md)
 
-> **Status:** Synthetic 3-format CPU/GPU/2-GPU parity, native `--mtp`, and the full release coherence gate (`tools/coherence_gate.py`, 9/9 checks including 30K needle, tools, thinking, and sampling) pass on 2x RTX 3090 (`mistralai/NemoChonk-Nano-95B-A7B-Preview`).
+> **Status:** Synthetic 3-format CPU/GPU/2-GPU parity, native `--mtp`, multimodal Pixtral vision (OCR, spatial shapes, multi-image, 1540×1540 max-res), and the full release coherence gate (`tools/coherence_gate.py`, 9/9 checks including 30K needle, tools, thinking, and sampling) pass on 2x RTX 3090 (`mistralai/NemoChonk-Nano-95B-A7B-Preview`).
 
 ## Overview
 
@@ -19,7 +19,7 @@ NemoChonk is Mistral's hybrid linear-recurrent + sparse-attention Latent Shortcu
 
 ## Checkpoint formats
 
-All three lossless / standard formats are wired into the engine (verified on synthetic parity fixtures; full 95B release coherence gate pending):
+All three lossless / standard formats are wired into the engine (3-format synthetic parity verified; official HF 95B folder verified live on 2x RTX 3090):
 
 1. **Official Mistral HF consolidated folder** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 63.3 GB): pass the folder path directly to `tqserve` or `nemochonk-ref` (`params.json` + `tekken.json` + `consolidated.safetensors` or `consolidated.safetensors.index.json` with all referenced shards). Routed MXFP4 experts stay compressed and are repacked lazily per expert from Mistral interleaved nibbles to `GGML_MXFP4` split-half.
 2. **Maya-L lossless GGUF** (`peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF`): raw Megatron tensor layout (`layers.0..71.*`), normalized automatically on load.
