@@ -15,6 +15,7 @@ public:
     void update(std::span<const uint8_t> bytes);
     void update(std::string_view text);
     std::string hex() const;
+    std::array<uint8_t, 32> digest() const;  // finalizes a copy, like hex()
 
 private:
     void compress(const uint8_t * block);

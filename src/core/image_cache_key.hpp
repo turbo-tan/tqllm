@@ -2,6 +2,7 @@
 // Prompt-cache identity for vision prompts: placeholder tokens (<|image_pad|>) are identical across pictures
 // of the same grid size, so cached prefixes also match each image's placement, grid, and content digest.
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -21,25 +22,22 @@ struct ImageSpanKey {
     bool operator!=(const ImageSpanKey & o) const { return !(*this == o); }
 };
 
-// 64-bit content digest over decoded RGB pixels and target patch grid (never returns 0; 0 means unkeyed).
-inline uint64_t hash_image_rgb(int w, int h, int nx, int ny, const uint8_t * rgb, size_t bytes) {
-    uint64_t x = 14695981039346656037ull;
-    auto mix = [&](uint64_t v) {
-        x ^= v;
-        x *= 1099511628211ull;
-    };
-    mix(uint64_t(uint32_t(w)));
-    mix(uint64_t(uint32_t(h)));
-    mix(uint64_t(uint32_t(nx)));
-    mix(uint64_t(uint32_t(ny)));
-    for (size_t i = 0; i < bytes; ++i) mix(uint64_t(rgb[i]));
-    x ^= x >> 30;
-    x *= 0xbf58476d1ce4e5b9ull;
-    x ^= x >> 27;
-    x *= 0x94d049bb133111ebull;
-    x ^= x >> 31;
-    return x ? x : 1ull;
-}
+// Content key over decoded RGB pixels and target patch grid (never returns 0; 0 means unkeyed). The first 64 bits
+// of a SHA-256, not a fast hash: on a shared server a request must not be able to craft an image whose key equals
+// another request's (#264), and a SHA-256 prefix needs ~2^64 work for that where FNV-1a needed none.
+// Defined in image_cache_key.cpp (CUDA translation units include this header; the SHA-256 code is C++20).
+uint64_t hash_image_rgb(int w, int h, int nx, int ny, const uint8_t * rgb, size_t bytes);
+
+// Identity of an encoded image (the request's raw file bytes) for the server's embedding cache: full SHA-256 plus
+// length, compared in full on lookup, so two different files never share cached embeddings (#264).
+struct ImageBytesDigest {
+    std::array<uint8_t, 32> sha{};
+    size_t len = 0;
+    bool operator==(const ImageBytesDigest & o) const { return len == o.len && sha == o.sha; }
+    bool operator!=(const ImageBytesDigest & o) const { return !(*this == o); }
+};
+
+ImageBytesDigest image_bytes_digest(const uint8_t * data, size_t n);
 
 template <class PromptImageLike>
 inline std::vector<ImageSpanKey> make_image_span_keys(const std::vector<PromptImageLike> & ims) {
