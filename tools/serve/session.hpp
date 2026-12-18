@@ -1,14 +1,9 @@
 #pragma once
 #include "monitor.hpp"
 #include "tqllm/model.hpp"
-#include "image_cache_key.hpp"
 #include "tqllm/tokenizer.hpp"
 #include "jinja_template.hpp"
 #include <third_party/nlohmann/json.hpp>
-#if TQLLM_WITH_CUDA
-#include <src/vision/vision.hpp>
-#include <src/vision/image_format.hpp>
-#endif
 #include <src/core/debug.hpp>
 #include "json_out.hpp"
 #include "mistral_tools.hpp"
@@ -17,10 +12,6 @@
 #include "tool_opener.hpp"
 #include "reply_text.hpp"
 #include "vision_expand.hpp"
-
-#if TQLLM_WITH_CUDA
-#include <cuda_runtime.h>
-#endif
 
 #include <algorithm>
 #include <cctype>

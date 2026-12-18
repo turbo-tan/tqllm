@@ -816,6 +816,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     };
 
     std::vector<size_t> slot_bytes(size_t(n_local_moe), 0);
+    moe_res_first_eligible.assign(size_t(n_local_moe), 0);
     auto projs = std::make_shared<std::vector<std::array<ExpertProj, 3>>>(size_t(n_local_moe));
     std::map<std::string, const MappedGguf *> shard;
     std::vector<std::tuple<const WeightFormat *, int, int>> warmed;
@@ -884,6 +885,9 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         // p = 0 (gate) intentionally empty for 2-matrix NemoChonk MoE; p = 1 (up), p = 2 (down).
         bind_proj(1, up_name, tu, wfu, stu, axu);
         bind_proj(2, dn_name, td, wfd, std_, axd);
+        moe_res_first_eligible[size_t(mi)] =
+            (wfu && wfd && (tu.type == GGML_MXFP4 || wfu->u4h_id() >= 0) &&
+             (td.type == GGML_MXFP4 || wfd->u4h_id() >= 0)) ? 1 : 0;
     };
 
     for (int blk = lo; blk < hi; ++blk) {

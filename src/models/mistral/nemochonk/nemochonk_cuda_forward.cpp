@@ -558,7 +558,8 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
     const int E = cfg.n_expert, K = cfg.n_expert_used;
     const int mi = w.moe_idx;
     const bool unbanked = (w.float_experts[0].p != nullptr);
-    const bool use_cpu = !unbanked && n <= kNemoChonkCpuSmallMax && bank != nullptr &&
+    const bool use_cpu = !unbanked && overlap_ready && n <= kNemoChonkCpuSmallMax &&
+                         n * K <= HostTierCpuExec::kMaxAssign && bank != nullptr &&
                          cpu_lane_active(mi) && bank->bank_ready(mi);
     const bool lu_h = mat_wants_half(w.latent_up, n);
 
@@ -675,7 +676,8 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
 
                     std::vector<int> gpu_cold_uniq = cold_uniq;
                     std::vector<int> cpu_pf_out_asg;
-                    if (overlap_ready && ready && cpu_lane_active(mi) && !cold_uniq.empty() &&
+                    const bool res_first_ok = size_t(mi) < moe_res_first_eligible.size() && moe_res_first_eligible[size_t(mi)] != 0;
+                    if (res_first_ok && overlap_ready && ready && cpu_lane_active(mi) && !cold_uniq.empty() &&
                         pinned_cpu_x && pinned_cpu_out && pinned_cpu_asg && cpu_out_dev_b && cpu_asg_dev_ids) {
                         std::vector<std::vector<int>> buckets(static_cast<size_t>(E));
                         for (int a = 0; a < total_asg; ++a) {
@@ -701,9 +703,9 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         }
                         if (!cpu_cand.empty()) {
                             std::vector<const char *> cpu_ptrs;
-                            bank->pin_host_tier_ram_hits_ext(mi, cpu_cand, cpu_ptrs, async_cpu_guard.ext_blocks);
                             async_cpu_guard.cache = bank.get();
                             async_cpu_guard.layer = mi;
+                            bank->pin_host_tier_ram_hits_ext(mi, cpu_cand, cpu_ptrs, async_cpu_guard.ext_blocks);
 
                             std::vector<uint8_t> on_cpu(size_t(E), 0);
                             std::vector<HostTierCpuAssignment> cpu_asgs;
@@ -746,7 +748,12 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         if (!u.fmt || !d.fmt ||
                             (u.type != GGML_MXFP4 && u.fmt->u4h_id() < 0) ||
                             (d.type != GGML_MXFP4 && d.fmt->u4h_id() < 0)) return false;
-                        if (need_sync_before) synchronize();
+                        if (need_sync_before) {
+                            if (cpu_exec && cpu_exec->async_active())
+                                synchronize_blocking("waiting for prior prefill expert lot");
+                            else
+                                synchronize();
+                        }
                         std::vector<int> slot_of(size_t(E), -1);
                         for (size_t i = 0; i < lot_experts.size(); ++i) slot_of[size_t(lot_experts[i])] = lot_slots[i];
                         for (int a = 0; a < total_asg; ++a) pinned_slots[a] = slot_of[size_t(host_ids[size_t(a)])];
@@ -1016,6 +1023,13 @@ void NemoChonkCuda::mtp_ingest_prefill(const uint32_t * ids, int pos, int n) {
         mtp.pending_toks.clear();
     }
     // streams_buf is free after final trunk readout + head projection; stage shifted h_in [0..m-1] there.
+    struct CpuParkGuard {
+        HostTierCpuExec * exec = nullptr;
+        ~CpuParkGuard() { if (exec) exec->park(); }
+    } park_guard{cpu_exec.get()};
+    const int mtp_n = (pos == 0) ? (n - 1) : n;
+    const HostTierCpuExec::ScopedCallerPin caller_pin(
+        (mtp_n > 0 && mtp_n <= kNemoChonkCpuSmallMax) ? cpu_exec.get() : nullptr);
     if (pos == 0) {
         if (n > 1) {
             run_mtp_layer(mtp.h_trunk_buf, ids + 1, 0, n - 1, /*is_prefill=*/true, nullptr, /*compute_logits=*/false, 1);
@@ -1138,17 +1152,31 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
             nemochonk_check(cudaMemcpyAsync(host_logits.data(), scores, size_t(cfg.vocab) * sizeof(float),
                                             cudaMemcpyDeviceToHost, s()), "reading MTP host logits");
             synchronize();
-            if (!mask_nonfinite_logits(host_logits.data(), cfg.vocab)) return 0u;
+            if (!mask_nonfinite_logits(host_logits.data(), cfg.vocab)) {
+                out_prob = 0.0f;
+                return 0u;
+            }
             const auto recent = build_recent(drafted);
             const uint32_t tok = sample_reference(host_logits.data(), cfg.vocab, samp, recent, gumbel_key(samp.seed, tok_pos));
-            if (want_prob && samp.temperature > 0.0f) {
-                const float inv_t = 1.0f / samp.temperature;
-                float m = -INFINITY;
-                for (float v : host_logits) if (std::isfinite(v)) m = std::max(m, v * inv_t);
-                double denom = 0.0;
-                for (float v : host_logits) if (std::isfinite(v)) denom += std::exp(double(v * inv_t - m));
-                if (denom > 0.0 && tok < uint32_t(cfg.vocab) && std::isfinite(host_logits[tok])) {
-                    out_prob = float(std::exp(double(host_logits[tok] * inv_t - m)) / denom);
+            if (want_prob) {
+                out_prob = 0.0f;
+                if (samp.temperature > 0.0f) {
+                    const double inv_t = 1.0 / double(samp.temperature);
+                    const bool inf_t = std::isinf(inv_t);
+                    float m = -INFINITY;
+                    for (float v : host_logits) if (std::isfinite(v)) m = std::max(m, v);
+                    if (std::isfinite(m)) {
+                        double denom = 0.0;
+                        for (float v : host_logits) {
+                            if (!std::isfinite(v)) continue;
+                            denom += (v >= m) ? 1.0 : (inf_t ? 0.0 : std::exp((double(v) - double(m)) * inv_t));
+                        }
+                        if (denom > 0.0 && tok < uint32_t(cfg.vocab) && std::isfinite(host_logits[tok])) {
+                            const float tv = host_logits[tok];
+                            const double num = (tv >= m) ? 1.0 : (inf_t ? 0.0 : std::exp((double(tv) - double(m)) * inv_t));
+                            out_prob = float(num / denom);
+                        }
+                    }
                 }
             }
             return tok;
@@ -1241,12 +1269,13 @@ void NemoChonkCuda::run_trunk(const uint32_t * ids, int pos, int n, bool is_pref
     } else {
         relay_streams(/*send=*/false, n);
         // Block (0% CPU) until upstream peer relay completes so idle local ranks never spin-steal
-        // physical CPU cores from the active rank's HostTierCpuExec worker pool.
-        if (n <= kNemoChonkVerifyMax) synchronize_blocking("waiting for incoming peer relay");
+        // physical CPU cores from the active rank's HostTierCpuExec worker pool (decode, incremental, or async prefill).
+        if (cpu_exec || n <= kNemoChonkCpuSmallMax) synchronize_blocking("waiting for incoming peer relay");
     }
 
     {
-        const HostTierCpuExec::ScopedCallerPin caller_pin(cpu_exec.get());
+        // Only pin the main thread to pin_cpus_[0] when synchronous CPU-lane runs on it (avoid colliding with async_thread_ on n > 16).
+        const HostTierCpuExec::ScopedCallerPin caller_pin(n <= kNemoChonkCpuSmallMax ? cpu_exec.get() : nullptr);
         for (int blk = lo; blk < hi; ++blk) {
             const auto & w = local[size_t(blk - lo)];
             if (w.has_moe) {

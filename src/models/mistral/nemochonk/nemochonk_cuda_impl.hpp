@@ -381,6 +381,7 @@ struct NemoChonkCuda final : Engine {
     std::unique_ptr<HostTierCpuExec> cpu_exec;
     std::vector<HostTierCpuLayerDesc> moe_cpu_desc;
     std::vector<uint8_t> moe_cpu_eligible;
+    std::vector<uint8_t> moe_res_first_eligible;
     std::vector<float> cpu_x_f32;
 
     bool cpu_lane_active(int moe_idx) const {
@@ -441,10 +442,10 @@ struct NemoChonkCuda final : Engine {
     float * moe_pre_out = nullptr;     // [chunk, n_expert + latent_dim]
     int * moe_slot_counts = nullptr;   // [n_expert]
     int * moe_slot_groups = nullptr;   // [n_expert * chunk]
-    int * dmap_gu = nullptr;           // [kNemoChonkVerifyMax * K * kDedupStride]
-    int * dmap_dn = nullptr;           // [kNemoChonkVerifyMax * K * kDedupStride]
-    int * pinned_dmap_gu = nullptr;    // [kNemoChonkVerifyMax * K * kDedupStride]
-    int * pinned_dmap_dn = nullptr;    // [kNemoChonkVerifyMax * K * kDedupStride]
+    int * dmap_gu = nullptr;           // [kNemoChonkCpuSmallMax * K * kDedupStride]
+    int * dmap_dn = nullptr;           // [kNemoChonkCpuSmallMax * K * kDedupStride]
+    int * pinned_dmap_gu = nullptr;    // [kNemoChonkCpuSmallMax * K * kDedupStride]
+    int * pinned_dmap_dn = nullptr;    // [kNemoChonkCpuSmallMax * K * kDedupStride]
 
     // Quantized matmul & expert scratch
     __half * input_half = nullptr;
@@ -464,12 +465,12 @@ struct NemoChonkCuda final : Engine {
     float * pinned_embed = nullptr;           // [chunk, hidden]
     int * pinned_experts = nullptr;           // [chunk, K]
     int * pinned_slots = nullptr;             // [chunk * K]
-    int * pinned_asg = nullptr;               // [kNemoChonkVerifyMax * K]
-    __half * pinned_cpu_x = nullptr;          // [kNemoChonkVerifyMax, latent_dim]
-    uint16_t * pinned_cpu_out = nullptr;      // [kNemoChonkVerifyMax * K, latent_dim]
-    int * pinned_cpu_asg = nullptr;           // [kNemoChonkVerifyMax * K]
-    __nv_bfloat16 * cpu_out_dev_b = nullptr;  // [kNemoChonkVerifyMax * K, latent_dim]
-    int * cpu_asg_dev_ids = nullptr;          // [kNemoChonkVerifyMax * K]
+    int * pinned_asg = nullptr;               // [kNemoChonkCpuSmallMax * K]
+    __half * pinned_cpu_x = nullptr;          // [chunk, latent_dim]
+    uint16_t * pinned_cpu_out = nullptr;      // [max(kNemoChonkCpuSmallMax * K, kNemoChonkCpuPfMaxAsg), latent_dim]
+    int * pinned_cpu_asg = nullptr;           // [max(kNemoChonkCpuSmallMax * K, kNemoChonkCpuPfMaxAsg)]
+    __nv_bfloat16 * cpu_out_dev_b = nullptr;  // [max(kNemoChonkCpuSmallMax * K, kNemoChonkCpuPfMaxAsg), latent_dim]
+    int * cpu_asg_dev_ids = nullptr;          // [max(kNemoChonkCpuSmallMax * K, kNemoChonkCpuPfMaxAsg)]
     int * pinned_next_tokens = nullptr;       // [kNemoChonkVerifyMax]
 
     // Setup helpers

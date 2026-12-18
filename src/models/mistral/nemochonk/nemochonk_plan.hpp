@@ -111,8 +111,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
             add_m(NemoChonkRole::FfnUpShexp);
             add_m(NemoChonkRole::FfnDownShexp);
         }
-        // MTP activation scratch (5 * chunk * H + 10 * H floats, chunk <= 256)
-        const uint64_t mtp_scratch = (5u * std::min<uint64_t>(context, 256u) + 10u) * uint64_t(cfg.hidden) * 4u;
+        // MTP activation scratch (5 * chunk * H + 10 * H floats, chunk <= 512)
+        const uint64_t mtp_scratch = (5u * std::min<uint64_t>(context, 512u) + 10u) * uint64_t(cfg.hidden) * 4u;
         mtp_dense += mtp_scratch;
         const uint64_t up_b = nemochonk_tensor_bytes_safe(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpExps));
         const uint64_t dn_b = nemochonk_tensor_bytes_safe(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps));

@@ -482,7 +482,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         spec_steps = spec_drafted = spec_accepted = 0;
         spec_reject_streak = 0;
         // MTP (when enabled) or SuffixCopy speculative drafting when drafts >= 0.
-        // Default MTP adapts between 2 and 4 tokens based on acceptance (override fixed depth with --draft-max N).
+        // Default MTP adapts between 1 and 4 tokens with confidence early-stop (override fixed depth with --draft-max N).
         spec_draft_explicit = (drafts > 0);
         const int def_draft = mtp_enabled ? std::min(4, kNemoChonkVerifyMax - 1) : 4;
         spec_draft_limit = (drafts < 0) ? 0
@@ -764,8 +764,6 @@ bool NemoChonkCuda::spec_advance() {
                 mtp_cur_depth = std::max(1, mtp_cur_depth - 1);
             } else if (accepted + 2 <= d_used) {
                 mtp_cur_depth = std::max(2, mtp_cur_depth - 1);
-            } else if (mtp_cur_depth < 2 && accepted >= 1) {
-                mtp_cur_depth = 2;
             }
         }
 

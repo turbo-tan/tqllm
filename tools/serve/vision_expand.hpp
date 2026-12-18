@@ -9,9 +9,12 @@
 #endif
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -32,6 +35,7 @@ struct Vision {
         std::vector<float> host_emb;
     };
     static constexpr size_t kMaxCacheBytes = size_t(512) << 20;  // 512 MiB host RAM LRU cache
+    size_t max_cache_bytes = kMaxCacheBytes;
     std::vector<CachedImage> cache;
     size_t cache_bytes = 0;
     uint64_t cache_tick = 0;
@@ -86,18 +90,14 @@ inline std::string expand_image_urls(const std::vector<std::string> & urls, std:
     return "image input needs a CUDA build of tqserve";
 #else
     auto * v = vision();
-    if (!v) return "this server has no vision encoder (start tqserve with --mmproj)";
+    if (!v || !v->enc) return "this server has no vision encoder (start tqserve with --mmproj)";
     std::vector<size_t> pads;
     for (size_t i = 0; i < prompt.size(); ++i)
         if (prompt[i] == v->pad_id) pads.push_back(i);
     if (pads.size() != urls.size()) return "image placeholders in the text do not match the images";
     struct Enc { int nx, ny; float * d; uint64_t key; };
     std::vector<Enc> enc;
-    auto owned = std::make_shared<std::vector<float *>>();
-    owned->reserve(urls.size());
-    images.mem = std::shared_ptr<void>(owned.get(), [owned](void *) {
-        for (float * p : *owned) cudaFree(p);
-    });
+    std::shared_ptr<void> committed_mem;
     {
         std::lock_guard<std::mutex> lock(v->mu);
         struct Lent {  // declared after the lock: the banks come back before another request may encode
@@ -105,6 +105,12 @@ inline std::string expand_image_urls(const std::vector<std::string> & urls, std:
             int n = 0;
             ~Lent() { if (n) m->return_device_memory(); }
         } lent{room};
+        // Declared after `lent`: on any partial failure, earlier image allocations are freed BEFORE ~Lent() refills banks.
+        auto owned = std::make_shared<std::vector<float *>>();
+        owned->reserve(urls.size());
+        std::shared_ptr<void> mem_guard(owned.get(), [owned](void *) {
+            for (float * p : *owned) cudaFree(p);
+        });
         for (const auto & url : urls) {
             const auto comma = url.find(',');
             if (url.rfind("data:", 0) != 0 || comma == std::string::npos || url.find(";base64") > comma)
@@ -113,7 +119,7 @@ inline std::string expand_image_urls(const std::vector<std::string> & urls, std:
             if (!base64_decode(url, comma + 1, bytes))
                 return "cannot decode image: the data: URI is not valid base64";
 
-            // 128-bit dual FNV-1a hash + byte length over decoded image bytes for collision-safe LRU cache lookup.
+            // 128-bit hash (FNV-1a + golden-ratio xorshift mixer) + byte length over decoded image bytes.
             uint64_t h1 = 14695981039346656037ull;
             uint64_t h2 = 1099511628211ull ^ uint64_t(bytes.size());
             for (uint8_t b : bytes) {
@@ -122,17 +128,28 @@ inline std::string expand_image_urls(const std::vector<std::string> & urls, std:
                 h2 ^= h2 >> 33;
             }
             tqllm::VisionEncoder::MakeRoom make_room;
-            if (room) make_room = [&lent](size_t need, size_t extra) { lent.n += lent.m->lend_device_memory(need + extra); };
+            if (room) {
+                make_room = [&lent](size_t need, size_t extra) {
+                    const size_t total = (extra > std::numeric_limits<size_t>::max() - need)
+                        ? std::numeric_limits<size_t>::max() : (need + extra);
+                    lent.n += lent.m->lend_device_memory(total);
+                };
+            }
 
-            auto alloc_dev_emb = [&](size_t emb_bytes) -> float * {
+            auto alloc_dev_emb = [&](size_t emb_bytes, std::string & err_out) -> float * {
                 float * d = nullptr;
-                if (cudaMalloc(&d, emb_bytes) == cudaSuccess) return d;
+                cudaError_t err = cudaMalloc(&d, emb_bytes);
+                if (err == cudaSuccess) return d;
                 (void)cudaGetLastError();
-                if (make_room) {
+                if (err == cudaErrorMemoryAllocation && make_room) {
                     make_room(emb_bytes, size_t(16) << 20);
-                    if (cudaMalloc(&d, emb_bytes) == cudaSuccess) return d;
+                    err = cudaMalloc(&d, emb_bytes);
+                    if (err == cudaSuccess) return d;
                     (void)cudaGetLastError();
                 }
+                err_out = (err == cudaErrorMemoryAllocation)
+                    ? "out of device memory for image embeddings"
+                    : (std::string("vision encoder failed: ") + cudaGetErrorString(err));
                 return nullptr;
             };
 
@@ -146,8 +163,9 @@ inline std::string expand_image_urls(const std::vector<std::string> & urls, std:
             if (hit) {
                 hit->last_use = ++v->cache_tick;
                 const size_t emb_bytes = hit->host_emb.size() * sizeof(float);
-                float * d = alloc_dev_emb(emb_bytes);
-                if (!d) return "out of device memory for image embeddings";
+                std::string alloc_err;
+                float * d = alloc_dev_emb(emb_bytes, alloc_err);
+                if (!d) return alloc_err;
                 owned->push_back(d);
                 if (cudaMemcpyAsync(d, hit->host_emb.data(), emb_bytes, cudaMemcpyHostToDevice, v->stream) != cudaSuccess ||
                     cudaStreamSynchronize(v->stream) != cudaSuccess) {
@@ -170,36 +188,51 @@ inline std::string expand_image_urls(const std::vector<std::string> & urls, std:
                 return why;
             }
             const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny, make_room);
-            const size_t n = size_t(nx) * size_t(ny) * size_t(v->enc->embd());
+            const int embd = v->enc->embd();
+            if (nx <= 0 || ny <= 0 || embd <= 0) return "vision encoder failed";
+            const size_t max_sz = std::numeric_limits<size_t>::max();
+            if (size_t(nx) > max_sz / size_t(ny)) return "out of device memory for image embeddings";
+            const size_t grid = size_t(nx) * size_t(ny);
+            if (grid > max_sz / (size_t(embd) * sizeof(float))) return "out of device memory for image embeddings";
+            const size_t n = grid * size_t(embd);
             const size_t emb_bytes = n * sizeof(float);
-            float * d = alloc_dev_emb(emb_bytes);
-            if (!d) return "out of device memory for image embeddings";
+            std::string alloc_err;
+            float * d = alloc_dev_emb(emb_bytes, alloc_err);
+            if (!d) return alloc_err;
             owned->push_back(d);
-            if (cudaMemcpyAsync(d, e, emb_bytes, cudaMemcpyDeviceToDevice, v->stream) != cudaSuccess ||
+            if (!e || cudaMemcpyAsync(d, e, emb_bytes, cudaMemcpyDeviceToDevice, v->stream) != cudaSuccess ||
                 cudaStreamSynchronize(v->stream) != cudaSuccess) {
                 (void)cudaGetLastError();
                 return "vision encoder failed";
             }
             const uint64_t key = tqllm::hash_image_rgb(w, h, nx, ny, rgb.data(), rgb.size());
-            if (emb_bytes > 0 && emb_bytes <= Vision::kMaxCacheBytes) {
-                std::vector<float> host_emb(n);
-                if (cudaMemcpyAsync(host_emb.data(), d, emb_bytes, cudaMemcpyDeviceToHost, v->stream) == cudaSuccess &&
-                    cudaStreamSynchronize(v->stream) == cudaSuccess) {
-                    while (!v->cache.empty() && v->cache_bytes + emb_bytes > Vision::kMaxCacheBytes) {
-                        auto oldest = std::min_element(v->cache.begin(), v->cache.end(),
-                            [](const Vision::CachedImage & a, const Vision::CachedImage & b) { return a.last_use < b.last_use; });
-                        v->cache_bytes -= oldest->host_emb.size() * sizeof(float);
-                        v->cache.erase(oldest);
+            if (emb_bytes > 0 && emb_bytes <= v->max_cache_bytes) {
+                try {
+                    std::vector<float> host_emb(n);
+                    const cudaError_t cp = cudaMemcpyAsync(host_emb.data(), d, emb_bytes, cudaMemcpyDeviceToHost, v->stream);
+                    const cudaError_t sy = (cp == cudaSuccess) ? cudaStreamSynchronize(v->stream) : cp;
+                    if (sy == cudaSuccess) {
+                        while (!v->cache.empty() && v->cache_bytes > v->max_cache_bytes - emb_bytes) {
+                            auto oldest = std::min_element(v->cache.begin(), v->cache.end(),
+                                [](const Vision::CachedImage & a, const Vision::CachedImage & b) { return a.last_use < b.last_use; });
+                            v->cache_bytes -= oldest->host_emb.size() * sizeof(float);
+                            v->cache.erase(oldest);
+                        }
+                        v->cache.push_back({h1, h2, bytes.size(), nx, ny, key, ++v->cache_tick, std::move(host_emb)});
+                        v->cache_bytes += emb_bytes;
+                    } else {
+                        (void)cudaGetLastError();
+                        if (cudaPeekAtLastError() != cudaSuccess) return "vision encoder failed";
                     }
-                    v->cache.push_back({h1, h2, bytes.size(), nx, ny, key, ++v->cache_tick, std::move(host_emb)});
-                    v->cache_bytes += emb_bytes;
-                } else {
-                    (void)cudaGetLastError();
+                } catch (const std::bad_alloc &) {
+                    // Optional host-RAM cache: skip caching under host RAM pressure without failing the request.
                 }
             }
             enc.push_back({nx, ny, d, key});
         }
+        committed_mem = std::move(mem_guard);
     }
+    images.mem = std::move(committed_mem);
     std::vector<uint32_t> out;
     out.reserve(prompt.size());
     size_t k = 0;

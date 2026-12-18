@@ -87,25 +87,68 @@ int main(int argc, char ** argv) try {
         auto * enc_raw = new FailingImage(false, true);
         vision.enc.reset(enc_raw);
         vision.pad_id = 2;
+        vision.max_cache_bytes = 2u * 256u * sizeof(float);  // room for 2 cached images -> exercises LRU eviction
         tqserve::vision() = &vision;
+        struct ResetVision { ~ResetVision() { tqserve::vision() = nullptr; } } reset_v;
 
-        tqserve::ChatRequest image;
-        image.images = {"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"};
-        std::vector<uint32_t> p1 = {1, 2, 3}, p2 = {1, 2, 3};
-        tqserve::PreparedImages im1, im2;
-        const std::string e1 = tqserve::expand_images(image, p1, im1, nullptr);
-        const std::string e2 = tqserve::expand_images(image, p2, im2, nullptr);
-        if (!e1.empty() || !e2.empty()) throw std::runtime_error("expand_images failed: " + e1 + " / " + e2);
+        // Three distinct 1x1 PNGs (red, green, blue)
+        const std::string png_a = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        const std::string png_a_ws = "data:image/png;base64, iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1Pe\nAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC ";
+        const std::string png_b = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC";
+        const std::string png_c = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+
+        // 1) Cold insert A + whitespace-normalized hit A + duplicate A in one prompt -> still 1 encode call
+        tqserve::ChatRequest req1, req2, req_dup;
+        req1.images = {png_a};
+        req2.images = {png_a_ws};
+        req_dup.images = {png_a, png_a};
+        std::vector<uint32_t> p1 = {1, 2, 3}, p2 = {1, 2, 3}, pd = {1, 2, 3, 2, 4};
+        tqserve::PreparedImages im1, im2, imd;
+        const std::string e1 = tqserve::expand_images(req1, p1, im1, nullptr);
+        const std::string e2 = tqserve::expand_images(req2, p2, im2, nullptr);
+        const std::string ed = tqserve::expand_images(req_dup, pd, imd, nullptr);
+        if (!e1.empty() || !e2.empty() || !ed.empty())
+            throw std::runtime_error("expand_images failed: " + e1 + " / " + e2 + " / " + ed);
         if (enc_raw->encode_calls != 1)
-            throw std::runtime_error("expected 1 encode call on repeated image, got " + std::to_string(enc_raw->encode_calls));
-        if (im1.spans.size() != 1 || im2.spans.size() != 1 || im1.spans[0].key != im2.spans[0].key)
-            throw std::runtime_error("cached image span/key mismatch");
+            throw std::runtime_error("expected 1 encode call on repeated/whitespace/dup image, got " + std::to_string(enc_raw->encode_calls));
+        if (im1.spans.size() != 1 || im2.spans.size() != 1 || imd.spans.size() != 2 ||
+            im1.spans[0].key != im2.spans[0].key || im1.spans[0].emb == im2.spans[0].emb)
+            throw std::runtime_error("cached image span/key/buffer mismatch");
         std::vector<float> h1(256), h2(256);
         if (cudaMemcpy(h1.data(), im1.spans[0].emb, 256 * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
             cudaMemcpy(h2.data(), im2.spans[0].emb, 256 * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
             throw std::runtime_error("failed reading cached embeddings");
         if (h1 != h2 || h1[0] != 1.25f) throw std::runtime_error("cached image embeddings differ");
-        std::puts("PASS: repeated vision image hits host-RAM embedding cache (1 encode call)");
+
+        // 2) Insert B (cache=[A,B]), touch A (LRU order: B oldest, A newest), insert C -> evicts B, keeps A!
+        tqserve::ChatRequest req_b, req_c;
+        req_b.images = {png_b};
+        req_c.images = {png_c};
+        std::vector<uint32_t> pb = {1, 2, 3}, pa2 = {1, 2, 3}, pc = {1, 2, 3}, pa3 = {1, 2, 3}, pb2 = {1, 2, 3};
+        tqserve::PreparedImages imb, ima2, imc, ima3, imb2;
+        if (!tqserve::expand_images(req_b, pb, imb, nullptr).empty()) throw std::runtime_error("B encode failed");
+        if (enc_raw->encode_calls != 2) throw std::runtime_error("expected encode_calls=2 after B");
+        if (!tqserve::expand_images(req1, pa2, ima2, nullptr).empty()) throw std::runtime_error("A touch failed");
+        if (enc_raw->encode_calls != 2) throw std::runtime_error("expected A cache hit before C");
+        if (!tqserve::expand_images(req_c, pc, imc, nullptr).empty()) throw std::runtime_error("C encode failed");
+        if (enc_raw->encode_calls != 3 || vision.cache.size() != 2 || vision.cache_bytes != vision.max_cache_bytes)
+            throw std::runtime_error("expected LRU cap of 2 images after C");
+        if (!tqserve::expand_images(req1, pa3, ima3, nullptr).empty()) throw std::runtime_error("A post-evict failed");
+        if (enc_raw->encode_calls != 3) throw std::runtime_error("expected A to remain cached after B eviction");
+        if (!tqserve::expand_images(req_b, pb2, imb2, nullptr).empty()) throw std::runtime_error("B re-encode failed");
+        if (enc_raw->encode_calls != 4) throw std::runtime_error("expected B to be evicted and re-encoded");
+
+        // 3) Multi-image partial failure must not leave partial GPU allocations in images.mem
+        tqserve::ChatRequest req_fail;
+        req_fail.images = {png_a, "data:image/png;base64,!!!invalid!!!"};
+        std::vector<uint32_t> pf = {1, 2, 3, 2, 4};
+        tqserve::PreparedImages imf;
+        if (tqserve::expand_images(req_fail, pf, imf, nullptr).empty())
+            throw std::runtime_error("expected partial-failure image request to return error");
+        if (imf.mem != nullptr || !imf.spans.empty())
+            throw std::runtime_error("partial-failure expand_images leaked images.mem");
+
+        std::puts("PASS: vision host-RAM LRU cache (hit, whitespace, dup, LRU eviction, partial-fail cleanup)");
         return 0;
     }
     const bool attach = mode == "attach" || mode == "attach-stream";
