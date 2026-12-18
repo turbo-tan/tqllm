@@ -216,12 +216,45 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                 if (plan.host_bytes > avail_extra_host) alloc_ok = false;
             }
         }
+        if (alloc_ok && shape.need_topk && cfg.indexer_top_k > 0) {
+            const size_t tk_elems = std::min(size_t(win_cap) * size_t(cfg.indexer_top_k),
+                                             (16u * 1024u * 1024u) / sizeof(int));
+            const size_t tk_bytes = align256(tk_elems * sizeof(int));
+            cudaEvent_t te0 = nullptr, te1 = nullptr;
+            void *tp0 = nullptr, *tp1 = nullptr;
+            if (cudaEventCreateWithFlags(&te0, cudaEventDisableTiming) == cudaSuccess &&
+                cudaEventCreateWithFlags(&te1, cudaEventDisableTiming) == cudaSuccess &&
+                cudaMallocHost(&tp0, tk_bytes) == cudaSuccess &&
+                cudaMallocHost(&tp1, tk_bytes) == cudaSuccess) {
+                sp->tk_pin_elems = tk_elems;
+                sp->tk_pin_ev[0].reset(te0);
+                sp->tk_pin_ev[1].reset(te1);
+                sp->tk_pin_slab[0].reset(tp0);
+                sp->tk_pin_slab[1].reset(tp1);
+                sp->tk_pin[0] = static_cast<int *>(tp0);
+                sp->tk_pin[1] = static_cast<int *>(tp1);
+            } else {
+                if (tp0) (void)cudaFreeHost(tp0);
+                if (tp1) (void)cudaFreeHost(tp1);
+                if (te0) (void)cudaEventDestroy(te0);
+                if (te1) (void)cudaEventDestroy(te1);
+                (void)cudaGetLastError();
+            }
+        }
         if (alloc_ok) {
-            const size_t ids_bytes = align256(t * K * sizeof(int));
-            const size_t pageable_bytes = align256(plan.host_bytes);
+            const size_t pinned_bytes = align256(t * K * sizeof(int)) +
+                                        align256(t * hc * sizeof(float)) +
+                                        align256(t * hc * sizeof(float)) +
+                                        align256(t * hc * hc * sizeof(float)) +
+                                        (shape.need_topk ? align256(t * sizeof(int)) : 0u);
+            const size_t pageable_bytes = std::max<size_t>(
+                256u,
+                align256(t * hc * H * (sp->h_bf16 ? sizeof(__nv_bfloat16) : sizeof(float))) +
+                    (shape.need_topk ? align256(t * size_t(cfg.indexer_top_k) * sizeof(int)) : 0u) +
+                    ((shape.need_cand && cand_stride > 0) ? align256(t * size_t(cand_stride)) : 0u));
             void *ids_p = nullptr;
             void *hp = std::malloc(pageable_bytes);
-            if (!hp || cudaMallocHost(&ids_p, ids_bytes) != cudaSuccess) {
+            if (!hp || cudaMallocHost(&ids_p, pinned_bytes) != cudaSuccess) {
                 if (hp) std::free(hp);
                 if (ids_p) (void)cudaFreeHost(ids_p);
                 (void)cudaGetLastError();
@@ -229,7 +262,18 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
             } else {
                 sp->host_slab.reset(static_cast<uint8_t *>(hp));
                 sp->pinned_ids_slab.reset(ids_p);
-                sp->pinned_ids = static_cast<int *>(ids_p);
+                auto *cur_pin = static_cast<uint8_t *>(ids_p);
+                auto take_pin = [&](auto *&ptr, size_t count) {
+                    using Elem = std::remove_pointer_t<std::remove_reference_t<decltype(ptr)>>;
+                    ptr = reinterpret_cast<Elem *>(cur_pin);
+                    cur_pin += align256(count * sizeof(Elem));
+                };
+                take_pin(sp->pinned_ids, t * K);
+                take_pin(sp->pre_host, t * hc);
+                take_pin(sp->post_host, t * hc);
+                take_pin(sp->comb_host, t * hc * hc);
+                if (shape.need_topk) take_pin(sp->tk_counts_host, t);
+
                 auto *cur = static_cast<uint8_t *>(hp);
                 auto take = [&](auto *&ptr, size_t count) {
                     using Elem = std::remove_pointer_t<std::remove_reference_t<decltype(ptr)>>;
@@ -238,13 +282,7 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                 };
                 if (sp->h_bf16) take(sp->h_bf16_host, t * hc * H);
                 else take(sp->h_host, t * hc * H);
-                take(sp->pre_host, t * hc);
-                take(sp->post_host, t * hc);
-                take(sp->comb_host, t * hc * hc);
-                if (shape.need_topk) {
-                    take(sp->tk_counts_host, t);
-                    take(sp->tk_ids_host, t * size_t(cfg.indexer_top_k));
-                }
+                if (shape.need_topk) take(sp->tk_ids_host, t * size_t(cfg.indexer_top_k));
                 if (shape.need_cand && cand_stride > 0) take(sp->cand_host, t * size_t(cand_stride));
             }
         }
@@ -317,8 +355,30 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
 
         bool slot_used[2] = {false, false};
         int slot_cur = 0;
+        bool tk_used[2] = {false, false};
+        int tk_cur = 0;
         bool in_free_pending = false;
         int prev_d2h_wi = -1;
+
+        auto upload_topk_ids = [&](const int *src, int nw, const char *what) {
+            const size_t total_elems = size_t(nw) * size_t(cfg.indexer_top_k);
+            if (!sp.tk_pin[0] || !sp.tk_pin[1] || !sp.tk_pin_elems || total_elems == 0) {
+                ds41_check(cudaMemcpyAsync(pf.topk_ids, src, total_elems * sizeof(int), cudaMemcpyHostToDevice, s()),
+                           what);
+                return;
+            }
+            for (size_t off = 0; off < total_elems; off += sp.tk_pin_elems) {
+                const size_t chunk_elems = std::min(sp.tk_pin_elems, total_elems - off);
+                const int b = tk_cur & 1;
+                if (tk_used[b]) ds41_check(cudaEventSynchronize(sp.tk_pin_ev[b].get()), "waiting for pinned topk slot");
+                std::memcpy(sp.tk_pin[b], src + off, chunk_elems * sizeof(int));
+                ds41_check(cudaMemcpyAsync(pf.topk_ids + off, sp.tk_pin[b], chunk_elems * sizeof(int),
+                                           cudaMemcpyHostToDevice, s()), what);
+                ds41_check(cudaEventRecord(sp.tk_pin_ev[b].get(), s()), "recording pinned topk slot event");
+                tk_used[b] = true;
+                ++tk_cur;
+            }
+        };
 
         auto stage_h_h2d = [&](int wi_idx) {
             cudaStream_t ps = sp.pipe_stream.get();
@@ -479,11 +539,8 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         ds41_check(cudaMemcpyAsync(pf.topk_counts, sp.tk_counts_host + size_t(woff),
                                                    size_t(nw) * sizeof(int), cudaMemcpyHostToDevice, s()),
                                    "uploading super-window topk counts");
-                        ds41_check(cudaMemcpyAsync(pf.topk_ids,
-                                                   sp.tk_ids_host + size_t(woff) * size_t(cfg.indexer_top_k),
-                                                   size_t(nw) * size_t(cfg.indexer_top_k) * sizeof(int),
-                                                   cudaMemcpyHostToDevice, s()),
-                                   "uploading super-window topk ids");
+                        upload_topk_ids(sp.tk_ids_host + size_t(woff) * size_t(cfg.indexer_top_k), nw,
+                                        "uploading super-window topk ids");
                     }
                     if (cfg.is_topk_source(l) && cfg.candidate_source_layer >= 0 &&
                         l > cfg.candidate_source_layer && sp.cand_host && cand_row_bytes > 0) {
@@ -764,11 +821,8 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                     ds41_check(cudaMemcpyAsync(pf.topk_counts, sp.tk_counts_host + size_t(woff),
                                                size_t(nw) * sizeof(int), cudaMemcpyHostToDevice, s()),
                                "uploading outgoing super-window topk counts");
-                    ds41_check(cudaMemcpyAsync(pf.topk_ids,
-                                               sp.tk_ids_host + size_t(woff) * size_t(cfg.indexer_top_k),
-                                               size_t(nw) * size_t(cfg.indexer_top_k) * sizeof(int),
-                                               cudaMemcpyHostToDevice, s()),
-                               "uploading outgoing super-window topk ids");
+                    upload_topk_ids(sp.tk_ids_host + size_t(woff) * size_t(cfg.indexer_top_k), nw,
+                                    "uploading outgoing super-window topk ids");
                 }
                 if (outgoing.candidates && sp.cand_host && cand_row_bytes > 0) {
                     ds41_check(cudaMemcpyAsync(pf.cand, sp.cand_host + size_t(woff) * cand_row_bytes,

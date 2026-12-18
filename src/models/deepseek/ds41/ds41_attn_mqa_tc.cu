@@ -34,6 +34,11 @@ __device__ __forceinline__ void split_f32_to_h2(float a, float b, uint32_t & hi,
     lo = *reinterpret_cast<const uint32_t *>(&l);
 }
 
+__device__ __forceinline__ uint32_t pack_h2_clamped(float a, float b) {
+    const __half2 h = __floats2half2_rn(clamp_h16(a), clamp_h16(b));
+    return *reinterpret_cast<const uint32_t *>(&h);
+}
+
 // Positive E4M3FN scale decode to exact FP16 (codes 1..126 are exact FP16 normals; 127 is +Inf sentinel).
 __device__ __forceinline__ __half decode_e4m3_pos_h(uint32_t u) {
     u &= 0x7fu;
@@ -56,8 +61,8 @@ __device__ __forceinline__ __half decode_e4m3_pos_h(uint32_t u) {
 // 16 heads per CTA, 8 warps (256 threads), 64 dims/warp, 16 KV rows per tile.
 // Under reference_quant, CKV (E2M1*E4M3, <=6 sig bits) is exact in FP16 and SWA (E4M3*E8M0, <=4 sig bits) is exact
 // above the FP16 subnormal floor (<=3e-8 abs error below); Q = Q_hi + Q_lo and P = P_hi + P_lo give ~22-24 bit precision.
-template <bool CKV_FP4, bool SWA_FP16>
-__global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
+template <bool CKV_FP4, bool SWA_FP16, bool DUAL_FP16 = true, int MIN_CTAS = 2>
+__global__ void __launch_bounds__(256, MIN_CTAS) k_mqa_tc_512(
         const float * __restrict__ q, const float * __restrict__ sinks,
         const void * __restrict__ swa_ring, const void * __restrict__ ckv_cache,
         const int * __restrict__ topk_ids, const int * __restrict__ topk_counts,
@@ -81,7 +86,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
     __shared__ __half kv_s[kTcTileN][kTcLdKv];  // 16,640 B
     __shared__ float s_part[8][16][16];         //  8,192 B
     __shared__ __half p_s_hi[16][16];           //    512 B
-    __shared__ __half p_s_lo[16][16];           //    512 B
+    __shared__ __half p_s_lo[DUAL_FP16 ? 16 : 1][DUAL_FP16 ? 16 : 1];  // 512 B (or 2 B when single-FP16)
     __shared__ float m_s[16];                   //     64 B
     __shared__ float den_s[16];                 //     64 B
     __shared__ float alpha_s[16];               //     64 B
@@ -108,10 +113,17 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
         const int h_hi = h0 + group + 8;
         const float * p_lo = (h_lo < nh) ? (q + (size_t(t) * nh + h_lo) * kTcDim) : nullptr;
         const float * p_hi = (h_hi < nh) ? (q + (size_t(t) * nh + h_hi) * kTcDim) : nullptr;
-        split_f32_to_h2(p_lo ? p_lo[d0] : 0.0f, p_lo ? p_lo[d0 + 1] : 0.0f, q_hi[ks][0], q_lo[ks][0]);
-        split_f32_to_h2(p_hi ? p_hi[d0] : 0.0f, p_hi ? p_hi[d0 + 1] : 0.0f, q_hi[ks][1], q_lo[ks][1]);
-        split_f32_to_h2(p_lo ? p_lo[d0 + 8] : 0.0f, p_lo ? p_lo[d0 + 9] : 0.0f, q_hi[ks][2], q_lo[ks][2]);
-        split_f32_to_h2(p_hi ? p_hi[d0 + 8] : 0.0f, p_hi ? p_hi[d0 + 9] : 0.0f, q_hi[ks][3], q_lo[ks][3]);
+        if constexpr (DUAL_FP16) {
+            split_f32_to_h2(p_lo ? p_lo[d0] : 0.0f, p_lo ? p_lo[d0 + 1] : 0.0f, q_hi[ks][0], q_lo[ks][0]);
+            split_f32_to_h2(p_hi ? p_hi[d0] : 0.0f, p_hi ? p_hi[d0 + 1] : 0.0f, q_hi[ks][1], q_lo[ks][1]);
+            split_f32_to_h2(p_lo ? p_lo[d0 + 8] : 0.0f, p_lo ? p_lo[d0 + 9] : 0.0f, q_hi[ks][2], q_lo[ks][2]);
+            split_f32_to_h2(p_hi ? p_hi[d0 + 8] : 0.0f, p_hi ? p_hi[d0 + 9] : 0.0f, q_hi[ks][3], q_lo[ks][3]);
+        } else {
+            q_hi[ks][0] = pack_h2_clamped(p_lo ? p_lo[d0] : 0.0f, p_lo ? p_lo[d0 + 1] : 0.0f);
+            q_hi[ks][1] = pack_h2_clamped(p_hi ? p_hi[d0] : 0.0f, p_hi ? p_hi[d0 + 1] : 0.0f);
+            q_hi[ks][2] = pack_h2_clamped(p_lo ? p_lo[d0 + 8] : 0.0f, p_lo ? p_lo[d0 + 9] : 0.0f);
+            q_hi[ks][3] = pack_h2_clamped(p_hi ? p_hi[d0 + 8] : 0.0f, p_hi ? p_hi[d0 + 9] : 0.0f);
+        }
     }
 
     float acc[8][4];
@@ -224,14 +236,18 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
                 const int c_ld = d0 + ((lane & 8) ? 8 : 0);
                 tqllm_dev::ldsm<2, false>(b, &kv_s[r_ld][c_ld]);
                 tqllm_dev::mma_f16(s0, q_hi[ks][0], q_hi[ks][1], q_hi[ks][2], q_hi[ks][3], b[0], b[1]);
-                tqllm_dev::mma_f16(s0, q_lo[ks][0], q_lo[ks][1], q_lo[ks][2], q_lo[ks][3], b[0], b[1]);
+                if constexpr (DUAL_FP16) {
+                    tqllm_dev::mma_f16(s0, q_lo[ks][0], q_lo[ks][1], q_lo[ks][2], q_lo[ks][3], b[0], b[1]);
+                }
             }
             {
                 const int r_ld = 8 + (lane & 7);
                 const int c_ld = d0 + ((lane & 8) ? 8 : 0);
                 tqllm_dev::ldsm<2, false>(b, &kv_s[r_ld][c_ld]);
                 tqllm_dev::mma_f16(s1, q_hi[ks][0], q_hi[ks][1], q_hi[ks][2], q_hi[ks][3], b[0], b[1]);
-                tqllm_dev::mma_f16(s1, q_lo[ks][0], q_lo[ks][1], q_lo[ks][2], q_lo[ks][3], b[0], b[1]);
+                if constexpr (DUAL_FP16) {
+                    tqllm_dev::mma_f16(s1, q_lo[ks][0], q_lo[ks][1], q_lo[ks][2], q_lo[ks][3], b[0], b[1]);
+                }
             }
         }
         s_part[warp][group][2 * tg] = s0[0];
@@ -268,9 +284,11 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
                 den_s[h_loc] = den_s[h_loc] * alpha + psum;
             }
             const __half ph = __float2half_rn(pw);
-            const float pf = __half2float(ph);
             p_s_hi[h_loc][r_loc] = ph;
-            p_s_lo[h_loc][r_loc] = __float2half_rn(isfinite(pf) ? (pw - pf) : 0.0f);
+            if constexpr (DUAL_FP16) {
+                const float pf = __half2float(ph);
+                p_s_lo[h_loc][r_loc] = __float2half_rn(isfinite(pf) ? (pw - pf) : 0.0f);
+            }
         }
         __syncthreads();
 
@@ -289,7 +307,9 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
             const int r_ld = lane & 15;
             const int c_ld = (lane & 16) ? 8 : 0;
             tqllm_dev::ldsm<4, false>(ph, &p_s_hi[r_ld][c_ld]);
-            tqllm_dev::ldsm<4, false>(pl, &p_s_lo[r_ld][c_ld]);
+            if constexpr (DUAL_FP16) {
+                tqllm_dev::ldsm<4, false>(pl, &p_s_lo[r_ld][c_ld]);
+            }
         }
         #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
@@ -297,7 +317,9 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
             uint32_t v[2];
             tqllm_dev::ldsm<2, true>(v, &kv_s[lane & 15][col_n]);
             tqllm_dev::mma_f16(acc[nt], ph[0], ph[1], ph[2], ph[3], v[0], v[1]);
-            tqllm_dev::mma_f16(acc[nt], pl[0], pl[1], pl[2], pl[3], v[0], v[1]);
+            if constexpr (DUAL_FP16) {
+                tqllm_dev::mma_f16(acc[nt], pl[0], pl[1], pl[2], pl[3], v[0], v[1]);
+            }
         }
         __syncthreads();
     }
@@ -630,7 +652,8 @@ bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const v
 bool ds41_sparse_attn_mqa_tc(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                              const int * topk_ids, const int * topk_counts, float * out,
                              int nh, int D, int win, int ring_cap, int pos0, int max_topk,
-                             float scale, bool has_ckv, int T, cudaStream_t s, bool ckv_fp4, bool swa_fp16) {
+                             float scale, bool has_ckv, int T, cudaStream_t s, bool ckv_fp4, bool swa_fp16,
+                             bool fast_fp16) {
     const bool aligned16 = (reinterpret_cast<uintptr_t>(swa_ring) & 15) == 0 &&
                            (!ckv_cache || (reinterpret_cast<uintptr_t>(ckv_cache) & 15) == 0);
     if (D != kTcDim || nh < kTcHeads || T <= 1 || T > 65535 || pos0 < 0 || pos0 > INT_MAX - T ||
@@ -639,12 +662,22 @@ bool ds41_sparse_attn_mqa_tc(const float * q, const float * sinks, const void * 
         return false;
     if (!ckv_fp4) return false;
     const dim3 grid(unsigned((nh + kTcHeads - 1) / kTcHeads), unsigned(T));
-    if (swa_fp16) {
-        k_mqa_tc_512<true, true><<<grid, 256, 0, s>>>(
+    if (fast_fp16) {
+        if (swa_fp16) {
+            k_mqa_tc_512<true, true, false, 3><<<grid, 256, 0, s>>>(
+                q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
+                nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap);
+        } else {
+            k_mqa_tc_512<true, false, false, 3><<<grid, 256, 0, s>>>(
+                q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
+                nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap);
+        }
+    } else if (swa_fp16) {
+        k_mqa_tc_512<true, true, true, 2><<<grid, 256, 0, s>>>(
             q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
             nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap);
     } else {
-        k_mqa_tc_512<true, false><<<grid, 256, 0, s>>>(
+        k_mqa_tc_512<true, false, true, 2><<<grid, 256, 0, s>>>(
             q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
             nh, win, ring_cap, pos0, max_topk, scale, has_ckv, pos0 % ring_cap);
     }

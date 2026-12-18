@@ -1226,6 +1226,9 @@ void Ds41Cuda::allocate_state() {
         for (const Mat &gm : w.oa.groups)
             if (gm.fmt) dequant = std::max(dequant, size_t(gm.rows) * gm.cols);
     }
+    if (cfg.n_experts > 0 && cfg.hidden >= 1024 && cfg.ff_exp >= 1024)
+        dequant = std::max(dequant, size_t(cfg.hidden) * size_t(cfg.ff_exp));
+    dequant_half_elems = dequant;
     dequant_half = alloc<__half>(dequant);
     if (hi == cfg.n_layer) scores = alloc(size_t(kDs41VerifyMax) * size_t(cfg.vocab));
     else if (lo == 0) scores = alloc(cfg.vocab);

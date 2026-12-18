@@ -204,6 +204,17 @@ __global__ void swiglu_clamp_bf16_k(const __nv_bfloat16 * g, const __nv_bfloat16
     out[i] = __float2half((gate / (1.0f + expf(-gate))) * up);
 }
 
+__global__ void swiglu_clamp_f16_k(const __half * g, const __half * u, __half * out, int n, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gate = __half2float(g[i]), up = __half2float(u[i]);
+    if (limit > 1e-6f) {
+        gate = fminf(gate, limit);
+        up = fminf(fmaxf(up, -limit), limit);
+    }
+    out[i] = __float2half((gate / (1.0f + expf(-gate))) * up);
+}
+
 template<class T>
 __global__ void moe_sum_k(const T * y, const float * w, const float * shared, float * out, int k, int hidden) {
     const int j = blockIdx.y * blockDim.x + threadIdx.x, t = blockIdx.x;
@@ -337,6 +348,11 @@ void route_partial(const float * partial, float * logits, const float * bias, in
 void swiglu_clamp_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out,
                        int n, float limit, cudaStream_t s) {
     swiglu_clamp_bf16_k<<<blocks(n, 256), 256, 0, s>>>(g, u, out, n, limit);
+}
+void swiglu_clamp_f16(const __half * g, const __half * u, __half * out,
+                      int n, float limit, cudaStream_t s) {
+    if (n <= 0) return;
+    swiglu_clamp_f16_k<<<blocks(n, 256), 256, 0, s>>>(g, u, out, n, limit);
 }
 void moe_sum(const __nv_bfloat16 * y, const float * w, const float * shared, float * out, int k, int hidden,
                  cudaStream_t s, int n) {
