@@ -43,7 +43,9 @@ __device__ __forceinline__ int block_excl_scan_256(int flag, int * warp_totals, 
 // when the chosen bin contains exactly the remaining K elements (same selected ID set as running all 4 passes).
 // Outputs thresh (sortable u32 of K-th largest) and eq_take (how many ties at thresh to take, lower index first).
 __device__ void radix_topk_threshold(const float * arr, int N, int K, uint32_t * hist,
-                                     uint32_t & thresh_out, int & eq_take_out) {
+                                     uint32_t & thresh_out, int & eq_take_out,
+                                     const int * active_blks = nullptr, int blk_size = 0,
+                                     int valid_len_cap = 0) {
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_mask;
     __shared__ uint32_t s_warp[8];
@@ -70,11 +72,13 @@ __device__ void radix_topk_threshold(const float * arr, int N, int K, uint32_t *
         const int rem = s_rem;
         const int gt = s_gt;  // snapshot shared state before the chosen thread updates it below
         for (int base = 0; base < N; base += 256) {
-            const int k = base + tid;
+            const int i = base + tid;
             bool active = false;
             uint32_t bin = 0u;
-            if (k < N) {
-                const uint32_t u = float_to_sortable_u32(arr[k]);
+            if (i < N) {
+                const int src_k = active_blks ? (active_blks[i / blk_size] * blk_size + (i % blk_size)) : i;
+                const float val = (active_blks && src_k >= valid_len_cap) ? -INFINITY : arr[src_k];
+                const uint32_t u = float_to_sortable_u32(val);
                 if ((u & msk) == pref) {
                     active = true;
                     bin = (u >> shift) & 0xFFu;
@@ -346,9 +350,11 @@ __global__ void k_idx_cand_blocks(const float * scores, float * bmax_buf, uint8_
 }
 
 __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_count_out,
-                           int top_k, int ratio, int pos0, int max_valid_stride, const int * d_pos) {
+                           int top_k, int ratio, int pos0, int max_valid_stride, const int * d_pos,
+                           const uint8_t * cand_blk_in, int cand_blk_size, int max_blocks_stride) {
     __shared__ uint32_t hist[256];
     __shared__ int warp_tot[8];
+    __shared__ int active_blks[2048];
 
     const int t = blockIdx.x;
     const int p0 = d_pos ? *d_pos : pos0;
@@ -363,19 +369,60 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
         return;
     }
 
+    const int * use_active = nullptr;
+    int scan_N = valid_len;
+    if (cand_blk_in && cand_blk_size > 0 && max_blocks_stride > 0) {
+        const uint8_t * crow = cand_blk_in + size_t(t) * size_t(max_blocks_stride);
+        const int nb = min(max_blocks_stride, (valid_len + cand_blk_size - 1) / cand_blk_size);
+        int n_act = 0;
+        bool overflow = false;
+        for (int base = 0; base < nb; base += 256) {
+            const int b = base + int(threadIdx.x);
+            const bool keep = (b < nb) && (crow[b] != 0);
+            int b_off = 0;
+            const int blk_act = block_excl_scan_256(keep ? 1 : 0, warp_tot, b_off);
+            if (n_act + blk_act > 2048) {
+                overflow = true;
+                break;
+            }
+            if (keep) active_blks[n_act + b_off] = b;
+            n_act += blk_act;
+        }
+        __syncthreads();
+        if (!overflow && n_act > 0 && n_act * cand_blk_size < valid_len) {
+            const int last_blk = active_blks[n_act - 1];
+            const int rem = valid_len % cand_blk_size;
+            const int tail_trim = (last_blk == nb - 1 && rem != 0) ? (cand_blk_size - rem) : 0;
+            const int act_keys = n_act * cand_blk_size - tail_trim;
+            if (act_keys >= k_take) {
+                use_active = active_blks;
+                scan_N = n_act * cand_blk_size;
+            }
+        }
+    }
+
     const float * sc = scores + size_t(t) * max_valid_stride;
     uint32_t thresh = 0u;
     int eq_take = 0;
-    radix_topk_threshold(sc, valid_len, k_take, hist, thresh, eq_take);
+    radix_topk_threshold(sc, scan_N, k_take, hist, thresh, eq_take, use_active, cand_blk_size, valid_len);
+    if (use_active && thresh == float_to_sortable_u32(-INFINITY)) {
+        use_active = nullptr;
+        scan_N = valid_len;
+        radix_topk_threshold(sc, scan_N, k_take, hist, thresh, eq_take);
+    }
 
     int eq_seen = 0;
     int out_written = 0;
-    for (int base = 0; base < valid_len; base += 256) {
-        const int k = base + threadIdx.x;
-        const bool in_range = k < valid_len;
-        const uint32_t u = in_range ? float_to_sortable_u32(sc[k]) : 0u;
-        const int is_gt = in_range && (u > thresh);
-        const int is_eq = in_range && (u == thresh);
+    for (int base = 0; base < scan_N; base += 256) {
+        const int idx = base + int(threadIdx.x);
+        const bool in_range = idx < scan_N;
+        const int k = (in_range && use_active)
+            ? (use_active[idx / cand_blk_size] * cand_blk_size + (idx % cand_blk_size))
+            : idx;
+        const bool valid_k = in_range && (k < valid_len);
+        const uint32_t u = valid_k ? float_to_sortable_u32(sc[k]) : 0u;
+        const int is_gt = valid_k && (u > thresh);
+        const int is_eq = valid_k && (u == thresh);
         int eq_off = 0;
         const int blk_eq = block_excl_scan_256(is_eq, warp_tot, eq_off);
         const int take = is_gt || (is_eq && (eq_seen + eq_off < eq_take));
@@ -551,7 +598,8 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
                                                       max_valid_stride, max_blocks_stride, bm_stride, d_pos);
     }
     k_idx_topk<<<unsigned(T), 256, 0, s>>>(scores_scratch, topk_out, topk_count_out,
-                                           top_k, ratio, pos0, max_valid_stride, d_pos);
+                                           top_k, ratio, pos0, max_valid_stride, d_pos,
+                                           use_cand_mask ? cand_blk_in : nullptr, cand_blk_size, max_blocks_stride);
 }
 
 void ds41_sparse_attn(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,

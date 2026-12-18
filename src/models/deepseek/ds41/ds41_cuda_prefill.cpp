@@ -83,9 +83,14 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
         }
     }
 
-    if (e.cfg.is_topk_source(l))
+    if (e.cfg.is_topk_source(l)) {
+        const Ds41IndexScratch idx_sc{
+            pf.q, pf.q ? size_t(pf.attn_chunk) * size_t(heads) * size_t(D) : 0,
+            pf.attended, pf.attended ? size_t(pf.attn_chunk) * size_t(heads) * size_t(D) : 0,
+        };
         e.index_select_window(w, l, freq, wpos, n, pf.y, pf.qr, pf.iw, pf.topk_ids, pf.topk_counts, pf.cand,
-                              pf.cand_stride, pf.xh);
+                              pf.cand_stride, pf.xh, nullptr, 0, (pf.q && pf.attended) ? &idx_sc : nullptr);
+    }
     if (sub_prof) sub_lap(t_sub, sub_prof->attn_pre_ms);
 
     const bool multi_attn = n > attn_chunk;

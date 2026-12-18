@@ -313,6 +313,13 @@ Ds41Matrix ds41_load_matrix(const GgufFile &g, const std::string &name, int grou
 Ds41Matrix ds41_load_grouped_matrix(const GgufFile &g, const std::string &prefix, int groups, bool allow_tile_dense,
                                     const Upload &put, cudaStream_t stream, const char *err_prefix);
 
+struct Ds41IndexScratch {
+    float *scores_buf = nullptr;
+    size_t scores_floats = 0;
+    float *aux_buf = nullptr;
+    size_t aux_floats = 0;
+};
+
 struct Ds41Cuda final : Engine {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
              size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse,
@@ -775,7 +782,8 @@ struct Ds41Cuda final : Engine {
     void index_select_window(const Ds41Layer &w, int layer, const float *freq, int wpos, int n,
                              const float *x_in, const float *qr_in, float *iw_out,
                              int *tk_ids, int *tk_counts, uint8_t *cand, int cand_stride,
-                             const __half *x_in_h = nullptr, const int *pos_dev = nullptr, int max_valid_cap = 0);
+                             const __half *x_in_h = nullptr, const int *pos_dev = nullptr, int max_valid_cap = 0,
+                             const Ds41IndexScratch *pf_idx = nullptr);
     void attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
                              float *att, float *mid, float *gin, float *gout, float *y_out,
                              const __half *const *oa_dq = nullptr, const __half *ob_dq = nullptr,
